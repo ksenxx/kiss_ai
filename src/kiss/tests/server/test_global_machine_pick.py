@@ -25,24 +25,39 @@ import shutil
 import tempfile
 import threading
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
+from kiss.server.commands import _CommandsMixin
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence, run_workers
+from kiss.tests.server.pause import Pause, Pauses, any_call, noted
+
+
+async def _close_writer(writer: LocalWriter) -> None:
+    """Close one client connection and wait for it to be gone."""
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except (ConnectionError, OSError):
+        pass  # the daemon closed it first
 
 
 class TestGlobalMachinePick(IsolatedAsyncioTestCase):
     """Two local connections (= two surfaces) sharing one machine pick."""
 
     async def asyncSetUp(self) -> None:
+        # Cleanups, each registered as its resource is taken, not
+        # asyncTearDown: unittest skips the tear-down when the set-up
+        # fails.  ``config.json`` itself is put back by the shared
+        # ``_isolated_shared_config`` fixture.
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
         from kiss.tests.local_ws import _generate_self_signed_cert
@@ -55,28 +70,16 @@ class TestGlobalMachinePick(IsolatedAsyncioTestCase):
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        # Registered before the start: one that fails part-way is stopped too.
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-        self._writers: list[LocalWriter] = []
-
-    async def asyncTearDown(self) -> None:
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        vc.save_config({"last_machine": ""})
 
     async def _connect(self) -> tuple[LocalReader, LocalWriter]:
         """Open one local connection (simulates one surface)."""
         reader, writer = await open_local_connection(
             self.server, limit=16 * 1024 * 1024,
         )
-        self._writers.append(writer)
+        self.addAsyncCleanup(_close_writer, writer)  # before the daemon stops
         return reader, writer
 
     async def _send(self, writer: LocalWriter, cmd: dict[str, Any]) -> None:
@@ -90,14 +93,20 @@ class TestGlobalMachinePick(IsolatedAsyncioTestCase):
         max_events: int = 100,
         timeout: float = 5.0,
     ) -> dict[str, Any]:
-        """Read events until *predicate* matches or the budget expires."""
-        for _ in range(max_events):
-            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-            assert line, "connection closed unexpectedly"
-            msg = json.loads(line.decode("utf-8"))
-            assert isinstance(msg, dict)
-            if predicate(msg):
-                return msg
+        """Read events until *predicate* matches, within one *timeout* for them all.
+
+        Raises:
+            TimeoutError: *timeout* seconds passed with no match.
+            AssertionError: *max_events* events passed with no match.
+        """
+        async with asyncio.timeout(timeout):
+            for _ in range(max_events):
+                line = await reader.readline()
+                assert line, "connection closed unexpectedly"
+                msg = json.loads(line.decode("utf-8"))
+                assert isinstance(msg, dict)
+                if predicate(msg):
+                    return msg
         raise AssertionError(
             f"predicate never matched within {max_events} events",
         )
@@ -165,43 +174,52 @@ class TestGlobalMachinePick(IsolatedAsyncioTestCase):
         """Commands run on a thread pool, so two surfaces' picks can
         race.  The broadcast goes out under the config lock: the LAST
         ``machineChanged`` every client sees names the persisted pick,
-        so no surface is left showing a pick ``config.json`` lost."""
-        reader, _writer = await self._connect()
+        so no surface is left showing a pick ``config.json`` lost.
+
+        The ``configData`` reply to a ``getConfig`` sent once every pick
+        has returned is the fence: it is sent under the same config lock,
+        and a connection's frames go out in the order they were queued,
+        so it follows the broadcasts of them all and ends the read,
+        however long a loaded event loop takes to deliver them."""
+        reader, writer = await self._connect()
         backend = self.server._agent_server
         names = ["gpu-box", "office", "lab", "rack-7"]
-        barrier = threading.Barrier(len(names) * 4)
+        # Bounded: a worker that could not start breaks it for the others.
+        barrier = threading.Barrier(len(names) * 4, timeout=20)
 
         def pick(i: int) -> None:
             barrier.wait()
             backend._cmd_set_machine({"type": "setMachine", "machine": names[i % len(names)]})
 
-        threads = [threading.Thread(target=pick, args=(i,)) for i in range(len(names) * 4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        # Joined off the loop: a broadcast the picks make may need it.
+        errors = await asyncio.to_thread(
+            run_workers, [partial(pick, i) for i in range(len(names) * 4)], 60,
+        )
+        self.assertEqual(errors, [])
         persisted = vc.load_config().get("last_machine")
         self.assertIn(persisted, names)
+        await self._send(writer, {"type": "getConfig"})
         seen: list[str] = []
-        deadline = asyncio.get_running_loop().time() + 5.0
-        while asyncio.get_running_loop().time() < deadline:
-            try:
-                ev = await self._drain_until(
-                    reader, lambda m: m.get("type") == "machineChanged", timeout=0.5,
-                )
-            except TimeoutError:
-                break
-            seen.append(str(ev["machine"]))
+        async with asyncio.timeout(30):
+            while True:
+                ev = await self._drain_until(reader, self._selection, timeout=30)
+                if ev["type"] == "configData":
+                    break
+                seen.append(str(ev["machine"]))
         self.assertTrue(seen, "at least one pick was broadcast")
         self.assertEqual(seen[-1], persisted, "the last broadcast names the persisted pick")
+        self.assertEqual(ev["config"]["last_machine"], persisted)
+
+    @staticmethod
+    def _selection(msg: dict[str, Any]) -> bool:
+        """Predicate: a ``machineChanged``, or this daemon's ``configData``."""
+        return msg.get("type") == "machineChanged" or (
+            msg.get("type") == "configData" and not msg.get("forwarded")
+        )
 
     async def _next_selection(self, reader: LocalReader) -> str:
         """The machine the next ``machineChanged`` or ``configData`` puts a surface on."""
-        ev = await self._drain_until(
-            reader,
-            lambda m: m.get("type") == "machineChanged"
-            or (m.get("type") == "configData" and not m.get("forwarded")),
-        )
+        ev = await self._drain_until(reader, self._selection)
         picked = ev["type"] == "machineChanged"
         return str(ev["machine"] if picked else ev["config"]["last_machine"])
 
@@ -212,20 +230,28 @@ class TestGlobalMachinePick(IsolatedAsyncioTestCase):
         ``config.json``, and another surface picks a machine.  The
         requesting surface adopts ``machineChanged`` and ``configData``
         ``last_machine`` alike: the last one it receives must name the
-        persisted pick, as on the other surface.
+        persisted pick, as on the other surface.  The reply is let go
+        only once the pick's command has started to run.
         """
         reader_a, writer_a = await self._connect()
         reader_b, writer_b = await self._connect()
         picked = self._machine_changed("gpu-box")
-        with Pause(vc.get_current_api_keys.__code__, lambda _locals: True) as reply:
+        reply = Pause(vc.get_current_api_keys.__code__, any_call)
+        entered = threading.Event()
+        admitted = Pause(_CommandsMixin._cmd_set_machine.__code__, partial(noted, entered))
+        with Pauses(reply, admitted):
             await self._send(writer_a, {"type": "getConfig"})
             self.assertTrue(await asyncio.to_thread(reply.paused.wait, 10))
             await self._send(writer_b, {"type": "setMachine", "machine": "gpu-box"})
+            self.assertTrue(
+                await asyncio.to_thread(entered.wait, 10), "the pick never started to run",
+            )
             try:  # the pick lands inside the window (the defect) or waits for the reply
                 await self._drain_until(reader_b, picked, timeout=1.0)
             except TimeoutError:
                 reply.release()
                 await self._drain_until(reader_b, picked)
+        self.assertFalse(reply.expired, "the held reply was let go by its own timeout")
         adopted = [await self._next_selection(reader_a) for _ in range(2)]
         self.assertEqual(adopted[-1], "gpu-box", f"surface A ends on a superseded pick: {adopted}")
         self.assertEqual(vc.load_config().get("last_machine"), "gpu-box")

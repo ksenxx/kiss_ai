@@ -14,8 +14,11 @@ API.  Muse-auth mode is covered in ``test_muse_auth_channels.py``.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Iterator
+from functools import partial
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -30,6 +33,9 @@ from kiss.agents.third_party_agents.slack.slack_sea import (
     _list_workspaces,
     _load_config,
     _make_backend,
+    _remove_workspace,
+    _store_grant,
+    accounts,
 )
 from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, tools_by_name
 from kiss.tests.agents.third_party_agents.recording_http import recording_server
@@ -42,6 +48,7 @@ from kiss.tests.agents.third_party_agents.slack_oauth_test_utils import (
     start_sign_in,
 )
 from kiss.tests.conftest import occupy_loopback_port
+from kiss.tests.server.pause import Pause
 
 
 @pytest.fixture()
@@ -209,6 +216,52 @@ def test_rejected_or_failed_sign_in_keeps_the_stored_token(
     assert cfg is not None and cfg["access_token"] == "xoxp-access-1"
     assert json.loads(tools["check_slack_auth"]())["ok"] is True
     assert _last_auth_test(server) == ("/api/auth.test", "Bearer xoxp-access-1")
+
+
+def _storing(frame_locals: dict[str, Any]) -> bool:
+    """Match the ``_store_grant`` call of a finished Slack sign-in."""
+    return "grant" in frame_locals
+
+
+def _finish_into(finish: Any, result: list[dict[str, Any]]) -> None:
+    """Call *finish* and append its decoded answer to *result*."""
+    result.append(json.loads(finish()))
+
+
+def test_clear_or_removal_during_a_finish_is_not_undone(
+    slack: tuple[SlackOAuthState, SlackApiServer],
+) -> None:
+    """A clear or a workspace removal while a finished sign-in is stored stays done.
+
+    The finish takes its session out of the registry before it validates
+    and stores, so the clear (or the Connectors disconnect) had no session
+    to cancel and the late store brought the workspace back.
+    """
+    oauth, _server = slack
+    agent = SlackAgent()
+    tools = auth_tools(agent)
+    for undo in (tools["clear_slack_auth"], partial(_remove_workspace, "default")):
+        started = start_sign_in(tools, oauth)
+        query = parse_qs(urlsplit(started["verification_uri"]).query)
+        requests.get(  # the user's browser after Allow
+            query["redirect_uri"][0],
+            params={"code": "test-code", "state": query["state"][0]},
+            timeout=10,
+        )
+        result: list[dict[str, Any]] = []
+        signer = threading.Thread(
+            target=_finish_into, args=(tools["finish_slack_auth"], result), daemon=True
+        )
+        with Pause(_store_grant.__code__, _storing) as pause:
+            signer.start()
+            assert pause.paused.wait(30.0)
+            undo()
+            pause.release()
+            signer.join(30.0)
+        assert not signer.is_alive()
+        assert result[0]["ok"] is False and "cleared or replaced" in result[0]["error"]
+        assert _load_config("default") is None and accounts() == []
+        assert not agent._is_authenticated()
 
 
 def test_answer_without_user_token_is_refused(

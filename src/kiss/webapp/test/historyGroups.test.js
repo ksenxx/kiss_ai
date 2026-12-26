@@ -159,6 +159,11 @@ async function main() {
     ];
   }
 
+  /** The two-chat page after chat C's newer task arrived on top. */
+  function page2() {
+    return [session('C', 'c1', todayNoon + 60), ...page1()];
+  }
+
   /** Park changed history data while a mouse press holds its original row. */
   function pressedRefresh() {
     const {win, posted} = makePage();
@@ -169,10 +174,7 @@ async function main() {
       new win.MouseEvent('mousedown', {bubbles: true, cancelable: true}),
     );
     send(win, {type: 'tasks_updated'});
-    sendHistory(win, posted, 0, [
-      session('C', 'c1', todayNoon + 60),
-      ...page1(),
-    ]);
+    sendHistory(win, posted, 0, page2());
     return {win, posted, rowBefore};
   }
 
@@ -417,14 +419,16 @@ async function main() {
     [gA, gB] = groups(win);
     assert.strictEqual(title(gA), 'Fix login');
     assert.strictEqual(title(gB), 'Untitled');
-    // The header carries no tooltip (the full summary is not repeated
-    // on hover), also after its Show details chevron repaints it.
+    // The header's tooltip is its title in full, which a narrow row
+    // cuts (not the summary's other lines, and not a second time as the
+    // browser's own tooltip), also after its Show details chevron
+    // repaints it.
     const header = gA.querySelector('.history-chat-header');
     const chevron = gA.querySelector('.history-chat-collapse');
     for (const state of ['true', 'false']) {
       chevron.click();
       assert.strictEqual(chevron.getAttribute('aria-expanded'), state);
-      assert.ok(!header.hasAttribute('data-tooltip'), 'no data-tooltip');
+      assert.strictEqual(header.dataset.tooltip, 'Fix login');
       assert.ok(!header.hasAttribute('title'), 'no title attribute');
     }
     win.close();
@@ -449,7 +453,8 @@ async function main() {
     // The search's results equal the loaded page, so the reply lands
     // in the identical-refresh fast path: no rebuild, same nodes.
     sendHistory(win, posted, 0, page1());
-    [gA, gB] = groups(win);
+    assert.strictEqual(groups(win)[0], gA, 'the fast path keeps A');
+    assert.strictEqual(groups(win)[1], gB, 'the fast path keeps B');
     assert.ok(
       !collapsed(gA),
       'a search expands A even though the user collapsed it before',
@@ -489,10 +494,7 @@ async function main() {
 
   await test('History: keyboard focus on a chat header survives a changed-data rebuild', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const header = groups(win)[0].querySelector('.history-chat-header');
     header.focus();
     assert.strictEqual(win.document.activeElement, header);
@@ -564,10 +566,7 @@ async function main() {
 
   await test('History: changed data still rebuilds the rows', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const rowBefore = firstRow(win);
     send(win, {type: 'tasks_updated'});
     sendHistory(win, posted, 0, [
@@ -704,10 +703,7 @@ async function main() {
 
   await test('History: a rebuild is deferred during a TOUCH press (pointer events)', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const rowBefore = firstRow(win);
     const grace = interceptTouchGrace(win);
     // Touch: only pointer events fire while the finger is down; the
@@ -716,11 +712,7 @@ async function main() {
       new win.MouseEvent('pointerdown', {bubbles: true, cancelable: true}),
     );
     send(win, {type: 'tasks_updated'});
-    sendHistory(win, posted, 0, [
-      session('C', 'c1', todayNoon + 60),
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page2());
     assert.strictEqual(
       firstRow(win),
       rowBefore,
@@ -759,21 +751,14 @@ async function main() {
 
   await test('History: a reused touch pointer ID does not release a newer touch', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const rowBefore = firstRow(win);
     const grace = interceptTouchGrace(win);
     // Touch 1 presses, a changed page lands and is parked, the finger
     // lifts (arming the 300ms compatibility-event grace timer) ...
     rowBefore.dispatchEvent(touchPointer(win, 'pointerdown', 7));
     send(win, {type: 'tasks_updated'});
-    sendHistory(win, posted, 0, [
-      session('C', 'c1', todayNoon + 60),
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page2());
     rowBefore.dispatchEvent(touchPointer(win, 'pointerup', 7));
     // ... and touch 2 begins INSIDE the grace period, with the browser
     // reusing pointer ID 7 for the new contact.  Touch 1's grace timer
@@ -835,10 +820,7 @@ async function main() {
 
   await test('History: a rebuild is deferred while a keyboard activation (Space) is held', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const rowBefore = firstRow(win);
     const fav = rowBefore.querySelector('.sidebar-item-favorite');
     fav.focus();
@@ -853,11 +835,7 @@ async function main() {
       }),
     );
     send(win, {type: 'tasks_updated'});
-    sendHistory(win, posted, 0, [
-      session('C', 'c1', todayNoon + 60),
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page2());
     assert.strictEqual(
       firstRow(win),
       rowBefore,
@@ -919,10 +897,7 @@ async function main() {
 
   await test('History: a press whose release never arrives cannot park the panel forever', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const rowBefore = firstRow(win);
     // Source Control is behind the Explorer's tab, so it arms no
     // task-news debounce timer of its own among the ones under test.
@@ -937,11 +912,7 @@ async function main() {
         new win.MouseEvent('mousedown', {bubbles: true, cancelable: true}),
       );
       send(win, {type: 'tasks_updated'});
-      sendHistory(win, posted, 0, [
-        session('C', 'c1', todayNoon + 60),
-        session('A', 'a1', todayNoon),
-        session('B', 'b1', todayNoon - 600),
-      ]);
+      sendHistory(win, posted, 0, page2());
       assert.strictEqual(
         firstRow(win),
         rowBefore,
@@ -991,10 +962,7 @@ async function main() {
 
   await test('History: a favourite click alone arms the reconciliation refetch', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const {timers, restore} = interceptTimers(win, 9500, 10500);
     const realNow = win.Date.now;
     try {
@@ -1016,10 +984,7 @@ async function main() {
       );
       // The (failed) write never happened on the daemon: past the
       // bound its contrary value rules again.
-      sendHistory(win, posted, 0, [
-        session('A', 'a1', todayNoon),
-        session('B', 'b1', todayNoon - 600),
-      ]);
+      sendHistory(win, posted, 0, page1());
       assert.ok(
         !firstRow(win)
           .querySelector('.sidebar-item-favorite')
@@ -1035,19 +1000,12 @@ async function main() {
 
   await test('History: hiding the page mid-press releases the guard', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const rowBefore = firstRow(win);
     // A touch press, then the page is hidden before any release event.
     rowBefore.dispatchEvent(touchPointer(win, 'pointerdown', 3));
     send(win, {type: 'tasks_updated'});
-    sendHistory(win, posted, 0, [
-      session('C', 'c1', todayNoon + 60),
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page2());
     assert.strictEqual(firstRow(win), rowBefore, 'parked during the press');
     Object.defineProperty(win.document, 'hidden', {
       value: true,
@@ -1065,10 +1023,7 @@ async function main() {
 
   await test('History: a cancelled press (drag/scroll) releases the guard without a mouseup', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const rowBefore = firstRow(win);
     // Chromium can emit pointerdown -> mousedown -> dragstart ->
     // pointercancel with NO mouseup (dragging selected row text): the
@@ -1083,11 +1038,7 @@ async function main() {
       new win.MouseEvent('pointercancel', {bubbles: true, cancelable: true}),
     );
     send(win, {type: 'tasks_updated'});
-    sendHistory(win, posted, 0, [
-      session('C', 'c1', todayNoon + 60),
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page2());
     assert.notStrictEqual(
       firstRow(win),
       rowBefore,
@@ -1149,45 +1100,31 @@ async function main() {
     const rowBefore = firstRow(win);
     // A clock shift that stays on the same local day changes no label,
     // so the fast path keeps the node.
-    const realNow = win.Date.now;
-    win.Date.now = () => realNow() + 60000;
-    try {
-      send(win, {type: 'tasks_updated'});
-      sendHistory(win, posted, 0, page1());
-      assert.strictEqual(
-        firstRow(win),
-        rowBefore,
-        'a same-day clock change keeps the node',
-      );
-    } finally {
-      win.Date.now = realNow;
-    }
+    freezeClock(win, todayNoon * 1000 + 60000);
+    send(win, {type: 'tasks_updated'});
+    sendHistory(win, posted, 0, page1());
+    assert.strictEqual(
+      firstRow(win),
+      rowBefore,
+      'a same-day clock change keeps the node',
+    );
     // A wall-clock correction across local midnight must relabel
     // "Today"/"Yesterday", so the fast path is off on a new local day.
-    const origToDateString = win.Date.prototype.toDateString;
-    win.Date.prototype.toDateString = function () {
-      return 'Fri Jan 01 2100';
-    };
-    try {
-      send(win, {type: 'tasks_updated'});
-      sendHistory(win, posted, 0, page1());
-      assert.notStrictEqual(
-        firstRow(win),
-        rowBefore,
-        'a new local day must rebuild (separator labels changed)',
-      );
-    } finally {
-      win.Date.prototype.toDateString = origToDateString;
-    }
+    freezeClock(win, (todayNoon + DAY) * 1000);
+    send(win, {type: 'tasks_updated'});
+    sendHistory(win, posted, 0, page1());
+    assert.notStrictEqual(
+      firstRow(win),
+      rowBefore,
+      'a new local day must rebuild (separator labels changed)',
+    );
+    assert.strictEqual(listShape(win)[0], 'sep:Yesterday');
     win.close();
   });
 
   await test('History: the favourite overlay plans a refetch so its expiry is visible without broadcasts', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     // Capture the expiry timer main.js arms at the toggle (and keeps
     // serving while a page still disagrees inside the bound).
     const {timers: longTimers, fire, restore} = interceptTimers(
@@ -1234,10 +1171,7 @@ async function main() {
 
   await test('History: the expiry refetch serves the EARLIEST pending favourite deadline', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const realNow = win.Date.now;
     const {timers, restore} = interceptTimers(win, 3001, 19999);
     try {
@@ -1312,10 +1246,7 @@ async function main() {
 
   await test('History: an agreeing page retires the overlay and cancels its refetch', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const {timers: armed, cleared, restore} = interceptTimers(
       win,
       9500,
@@ -1344,10 +1275,7 @@ async function main() {
 
   await test('History: a parked page cannot acknowledge its own favourite overlay', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const realNow = win.Date.now;
     const {timers: armed, cleared, restore} = interceptTimers(
       win,
@@ -1414,10 +1342,7 @@ async function main() {
 
   await test('History: the favourite overlay expires so the daemon becomes authoritative again', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     click(win, firstRow(win).querySelector('.sidebar-item-favorite'));
     // Within the bound, a contrary (pre-write) page keeps the star.
     send(win, {type: 'tasks_updated'});
@@ -1455,10 +1380,7 @@ async function main() {
 
   await test('History: an optimistic favourite survives a page deferred across its own click', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const favBtn = firstRow(win).querySelector('.sidebar-item-favorite');
     // Press the star; while the button is held, a refresh lands that
     // predates the toggle (star still off) with an unrelated change.
@@ -1522,19 +1444,17 @@ async function main() {
 
   await test('History: keyboard focus moves to the same task after a changed-data rebuild', async () => {
     const {win, posted} = makePage();
-    sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon),
-      session('B', 'b1', todayNoon - 600),
-    ]);
+    sendHistory(win, posted, 0, page1());
     const rows = all(win, '#history-list .sidebar-item');
     rows[1].focus();
     send(win, {type: 'tasks_updated'});
     sendHistory(win, posted, 0, [
-      session('A', 'a1', todayNoon, {steps: 7}),
-      session('B', 'b1', todayNoon - 600),
+      session('A', 'a1', todayNoon),
+      session('B', 'b1', todayNoon - 600, {steps: 7}),
     ]);
     const rowsAfter = all(win, '#history-list .sidebar-item');
-    assert.notStrictEqual(rowsAfter[1], rows[1], 'rows were rebuilt');
+    assert.strictEqual(rowsAfter[0], rows[0], 'the unchanged row stayed');
+    assert.notStrictEqual(rowsAfter[1], rows[1], 'the changed row was rebuilt');
     assert.strictEqual(
       win.document.activeElement,
       rowsAfter[1],
@@ -1558,13 +1478,38 @@ async function main() {
     win.close();
   });
 
+  await test('History: a chat that changed keeps its place among the chats of its instant', async () => {
+    const {win, posted} = makePage();
+    const listed = extra => [
+      session('A', 'a1', todayNoon, extra),
+      session('B', 'b1', todayNoon),
+    ];
+    sendHistory(win, posted, 0, listed());
+    const panels = all(win, '#history-list .history-chat-group');
+    send(win, {type: 'tasks_updated'});
+    sendHistory(win, posted, 0, listed({steps: 7}));
+    // B's panel stayed and A's was built after it: the daemon's order
+    // decides between the two, not where the list holds them.
+    const after = all(win, '#history-list .history-chat-group');
+    assert.deepStrictEqual(
+      after.map(panel => panel.dataset.chatId),
+      ['A', 'B'],
+    );
+    assert.ok(after[0] !== panels[0] && after[1] === panels[1]);
+    win.close();
+  });
+
   await test('History: a locale change makes the next refresh rebuild (row times are localized)', async () => {
     const {win, posted} = makePage();
     sendHistory(win, posted, 0, page1());
     const rowBefore = firstRow(win);
+    // Only the locale changes: every other resolved option stays as it
+    // was, so the rebuild can only come from the locale.
     const origDtf = win.Intl.DateTimeFormat;
+    const real = origDtf().resolvedOptions();
+    const locale = real.locale === 'de-DE' ? 'en-US' : 'de-DE';
     win.Intl.DateTimeFormat = function () {
-      return {resolvedOptions: () => ({locale: 'de-DE', timeZone: 'UTC'})};
+      return {resolvedOptions: () => Object.assign({}, real, {locale})};
     };
     try {
       send(win, {type: 'tasks_updated'});
@@ -1637,7 +1582,7 @@ async function main() {
     sendHistory(win, posted, 0, []);
     assert.strictEqual(all(win, '.history-day-sep').length, 0);
     assert.ok(
-      /No conversations yet/.test(byId(win, 'history-list').textContent),
+      /No chats yet/.test(byId(win, 'history-list').textContent),
     );
     win.close();
   });
@@ -1709,6 +1654,10 @@ async function main() {
     // 2026-01-09T23:30Z are two days in UTC, one day in Los Angeles.
     const savedTz = process.env.TZ;
     process.env.TZ = 'UTC';
+    // A fixed "now" days after the fixture, so neither day is Today or
+    // Yesterday whatever the host date.
+    const anchorNoon = Date.UTC(2026, 0, 15, 12) / 1000;
+    freezeClock(win, anchorNoon * 1000);
     try {
       const t1 = Date.UTC(2026, 0, 10, 0, 30) / 1000;
       const t2 = Date.UTC(2026, 0, 9, 23, 30) / 1000;
@@ -1728,7 +1677,7 @@ async function main() {
         'one local day after the zone change',
       );
       assert.deepStrictEqual(listShape(win).slice(0, 3), [
-        'sep:' + dayLabel(t1, todayNoon),
+        'sep:' + dayLabel(t1, anchorNoon),
         'chat:B[task b1]',
         'chat:C[task c1]',
       ]);

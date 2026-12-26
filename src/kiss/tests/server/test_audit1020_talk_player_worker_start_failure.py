@@ -71,23 +71,28 @@ def test_talk_admitted_before_a_failed_worker_start_plays_on_retry(
     """The talk is replayable after the worker could not be started for it."""
     played = tmp_path / "played.txt"
     script = tmp_path / "player.sh"
-    script.write_text(f"#!/bin/sh\necho played >> {shlex.quote(str(played))}\n")
+    script.write_text(f'#!/bin/sh\ncat "$1" >> {shlex.quote(str(played))}\n')
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("KISS_SORCAR_PLAY_CMD", shlex.quote(str(script)))
     monkeypatch.delenv("KISS_SORCAR_PLAY_TIMEOUT", raising=False)
     player = TalkPlayer()
-    event = {"talkId": "talk-1", "audioB64": MP3_B64, "audioMime": "audio/mpeg"}
+    event = {"talkId": "talk-1", "audioB64": base64.b64encode(b"talk ").decode("ascii")}
+    last = {"talkId": "last", "audioB64": base64.b64encode(b"last ").decode("ascii")}
+    try:
+        with nproc_limit_lowered_to_one(), pytest.raises(RuntimeError):
+            player.play(event)
 
-    with nproc_limit_lowered_to_one(), pytest.raises(RuntimeError):
         player.play(event)
-
-    player.play(event)
-    deadline = time.monotonic() + 30.0
-    while time.monotonic() < deadline and not played.exists():
-        time.sleep(0.05)
-    assert played.exists(), "the re-sent talk was deduped against the failed admission"
-    time.sleep(0.5)  # a queued leftover from the failed start would play it twice
-    assert played.read_text().count("played") == 1
+        # The clips play in order: once the last one is in, a queued leftover
+        # of the failed start would have played the talk a second time.
+        player.play(last)
+        assert _wait_for(lambda: played.exists() and "last" in played.read_text(), 30.0)
+        assert played.read_text() == "talk last ", (
+            "the re-sent talk was deduped against the failed admission, or played twice"
+        )
+    finally:
+        player.shutdown()
+    assert not player._worker or not player._worker.is_alive()
 
 
 def test_a_worker_start_cut_short_by_a_stop_leaves_one_drainer(
@@ -118,19 +123,21 @@ def test_a_worker_start_cut_short_by_a_stop_leaves_one_drainer(
     # A spawned thread comes alive once it gets the GIL: with a long switch
     # interval that is when this thread next blocks, inside the second play.
     interval = sys.getswitchinterval()
-    sys.setswitchinterval(5)
-    time.sleep(0.05)  # threads that asked for the GIL under the old interval get it here
-    sys.setprofile(stop_once_spawned)
+    profile = sys.getprofile()  # a profiler of the caller's, restored after the hook
+    spawned = None
     try:
-        with pytest.raises(KeyboardInterrupt):
-            player.play({"talkId": "cancelled", "audioB64": MP3_B64})
-        sys.setprofile(None)
-        spawned = player._worker
-        player.play({"talkId": "second", "audioB64": MP3_B64})
-    finally:
-        sys.setprofile(None)
-        sys.setswitchinterval(interval)
-    try:
+        sys.setswitchinterval(5)
+        time.sleep(0.05)  # threads that asked for the GIL under the old interval get it here
+        sys.setprofile(stop_once_spawned)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                player.play({"talkId": "cancelled", "audioB64": MP3_B64})
+            sys.setprofile(profile)
+            spawned = player._worker
+            player.play({"talkId": "second", "audioB64": MP3_B64})
+        finally:
+            sys.setprofile(profile)
+            sys.setswitchinterval(interval)
         player.play({"talkId": "third", "audioB64": MP3_B64})
         workers = {spawned, player._worker}
         assert _wait_for(lambda: sum(w in threading.enumerate() for w in workers) == 1, 10.0), (
@@ -142,6 +149,7 @@ def test_a_worker_start_cut_short_by_a_stop_leaves_one_drainer(
     finally:
         gate.write_text("go")
         player.shutdown()
+    assert not any(w and w.is_alive() for w in (spawned, player._worker))
 
 
 def test_a_stop_as_a_talk_is_admitted_does_not_silence_it(
@@ -164,24 +172,27 @@ def test_a_stop_as_a_talk_is_admitted_does_not_silence_it(
     first = {"talkId": "first", "audioB64": base64.b64encode(b"first ").decode("ascii")}
     last = {"talkId": "last", "audioB64": base64.b64encode(b"last ").decode("ascii")}
 
+    profile = sys.getprofile()  # a profiler of the caller's, restored after the hook
+
     def stop_once_recorded(frame: FrameType, event: str, arg: object) -> None:
         if event == "return" and frame.f_code is TalkPlayer._admit_locked.__code__:
-            sys.setprofile(None)
+            sys.setprofile(profile)
             inject_stop(threading.current_thread())  # the runner's Stop
 
-    sys.setprofile(stop_once_recorded)
     try:
-        with pytest.raises(KeyboardInterrupt):
-            player.play(first)
-    finally:
-        sys.setprofile(None)
-    try:
+        sys.setprofile(stop_once_recorded)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                player.play(first)
+        finally:
+            sys.setprofile(profile)
         player.play(first)  # sent again: the same talk
         player.play(last)
         assert _wait_for(lambda: played.exists() and "last" in played.read_text(), 30.0)
         assert played.read_text() == "first last "
     finally:
         player.shutdown()
+    assert not player._worker or not player._worker.is_alive()
 
 
 # A player that holds the device for a minute unless it is stopped; ``started`` names its pid.

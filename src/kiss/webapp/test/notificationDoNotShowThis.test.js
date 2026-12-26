@@ -4,8 +4,7 @@
 // add your name here
 //
 // The "Do not show this again" checkbox of a notification that offers it
-// (`dontShowAgain: true`: the "VS Code extension removed" notice and the
-// phone swipe hint, see swipeHintOnMobile.test.js):
+// (`dontShowAgain: true`: the "VS Code extension removed" notice):
 //
 // * The toast renders a checkbox labelled "Do not show this again" under its
 //   message; a toast without the flag has none.

@@ -6,27 +6,14 @@
 'use strict';
 
 const assert = require('assert');
+const {send, sendEmptyWorkDir, rowsByTitle} = require('./simplify2_harness');
 const {
-  makePage: makeHarnessPage,
-  send,
-  sendEmptyWorkDir,
-  rowsByTitle,
-} = require('./simplify2_harness');
-const {
-  freezeClockAndStyle,
+  makeFrozenStyledPage: makePage,
   makeRow,
   historyRows,
   openChatsPanel,
   pressFilterOption,
 } = require('./history_helpers');
-
-const FROZEN_NOW_MS = 1_700_500_000_000;
-
-function makePage() {
-  return makeHarnessPage({
-    beforeScripts: win => freezeClockAndStyle(win, FROZEN_NOW_MS),
-  });
-}
 
 function indicatorOf(row) {
   return (

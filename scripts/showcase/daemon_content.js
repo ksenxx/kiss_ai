@@ -227,16 +227,25 @@
   function pageNamed(url) {
     return Object.keys(browser.pages).find(name => browser.pages[name].url === url);
   }
+  // remote_views.py: namespaced, split_tab_id, _stamped.  A page of a
+  // registered machine's browser has the tab id browser__N@machine here,
+  // and every event of it names the machine (main.js: openBrowserTab
+  // labels the tab with it).
+  function stamped(event) {
+    const at = event.tab_id.lastIndexOf('@');
+    if (at >= 0) event.machine = event.tab_id.slice(at + 1);
+    return event;
+  }
   // browser_tab.py: the browserState event; main.js: applyBrowserState.
   function browserState(tab) {
     const page = browser.pages[tab.history[tab.index]];
-    return {type: 'browserState', tab_id: tab.id, url: page.url, title: page.title,
-      canGoBack: tab.index > 0, canGoForward: tab.index < tab.history.length - 1};
+    return stamped({type: 'browserState', tab_id: tab.id, url: page.url, title: page.title,
+      canGoBack: tab.index > 0, canGoForward: tab.index < tab.history.length - 1});
   }
   // browser_tab.py: the browserFrame event; browserTab.js: view.frame.
   function frameEvent(tab, picture) {
-    return {type: 'browserFrame', tab_id: tab.id, data: picture, width: tab.viewport.width,
-      height: tab.viewport.height};
+    return stamped({type: 'browserFrame', tab_id: tab.id, data: picture,
+      width: tab.viewport.width, height: tab.viewport.height});
   }
   // No frame until the storyboard has stored the pictures; a page an agent
   // shows has no stored picture.
@@ -249,20 +258,25 @@
     browser.frames = frames;
     for (const tab of browserTabs.values()) browserFrame(tab).forEach(daemon.emit);
   }
-  // browser_tab.py: _open, _open_event; main.js: openBrowserTab.
-  function openTab(name) {
+  // browser_tab.py: _open, _open_event; main.js: openBrowserTab.  The
+  // page is one of the browser of `machine`, a registered machine, or of
+  // the daemon's own ('').
+  function openTab(name, machine) {
     browserCount += 1;
-    const tab = {id: 'browser__' + browserCount, history: [name], index: 0, viewport: null};
+    const tab = {id: 'browser__' + browserCount + (machine ? '@' + machine : ''),
+      history: [name], index: 0, viewport: null};
     browserTabs.set(tab.id, tab);
-    const announcement = {type: 'openBrowserTab', tab_id: tab.id, url: 'about:blank', title: '',
-      browser: browser.name, isDefaultBrowser: true, note: '', focus: true, popup: false,
-      canGoBack: false, canGoForward: false};
+    const announcement = stamped({type: 'openBrowserTab', tab_id: tab.id,
+      url: 'about:blank', title: '', browser: browser.name, isDefaultBrowser: true, note: '',
+      focus: true, popup: false, canGoBack: false, canGoForward: false});
     return [announcement, browserState(tab)];
   }
+  // The Browser app of a chat bound to a registered machine opens the page
+  // in that machine's browser: its command names the machine.
   function browserOpen(command) {
     const name = pageNamed(browserUrl(command.url || ''));
     if (!name) return {type: 'browserError', tab_id: '', text: 'Cannot open ' + command.url};
-    const events = openTab(name);
+    const events = openTab(name, command.machine || '');
     if (command.openId) events[0].openId = command.openId;
     return events;
   }
@@ -287,9 +301,11 @@
   // viewer did on the picture.
 
   // The tab of data.browser.pages[name] opens by itself; the viewport of
-  // content.viewport is this tab's once it has reported one.
-  function showPage(name) {
-    const events = openTab(name);
+  // content.viewport is this tab's once it has reported one.  The agent of
+  // a task that runs on a registered machine shows a page of the browser of
+  // that `machine` ('' for the daemon's own).
+  function showPage(name, machine) {
+    const events = openTab(name, machine);
     shown = events[0].tab_id;
     content.viewport = null;
     events.forEach(daemon.emit);
@@ -309,7 +325,7 @@
   // closeBrowserTab event; main.js: its case of handleEvent.
   function hidePage() {
     browserTabs.delete(shown);
-    daemon.emit({type: 'closeBrowserTab', tab_id: shown});
+    daemon.emit(stamped({type: 'closeBrowserTab', tab_id: shown}));
     shown = '';
   }
 

@@ -70,6 +70,7 @@ function main() {
       'clicking a file item inserts the @-mention',
     );
     assert.strictEqual(picker(win).style.display, 'none', 'picker closes');
+    win.close();
   }
 
   // --- main-input completion picker ------------------------------------
@@ -97,6 +98,7 @@ function main() {
       'clicking a completion accepts it into the input',
     );
     assert.strictEqual(picker(win).style.display, 'none', 'picker closes');
+    win.close();
   }
 
   console.log('  ok - both autocomplete dropdowns share identical structure');

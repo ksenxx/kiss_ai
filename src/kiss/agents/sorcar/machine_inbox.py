@@ -25,11 +25,12 @@ login's ``PATH``:
    deletes it.  A daemon that does not answer in time is not running any
    more, or is of a version that has no inbox.
 
-The daemon looks into the inbox every few seconds (:func:`take_requests`),
-answers each request (:func:`put_reply`) and sweeps what a login left
-behind.  The directory belongs to the account alone, so what lands in it
-comes from that account, like every other file of the machine home.  The
-daemon holds it to that (:func:`inbox`, :func:`_is_private`): a link in
+The daemon looks into the inbox every few seconds, takes the requests
+out of it one at a time (:func:`take_request`), answers each
+(:func:`put_reply`) and sweeps what a login left behind.  The directory
+belongs to the account alone, so what lands in it comes from that
+account, like every other file of the machine home.  The daemon holds
+it to that (:func:`inbox`, :func:`_is_private`): a link in
 its place, a directory of another account or one that others can enter
 is neither read nor swept.
 """
@@ -214,8 +215,12 @@ def _removed(entry: os.DirEntry[str]) -> bool:
     return True
 
 
-def take_requests(folder: Path) -> list[tuple[str, Any]]:
-    """Take the requests waiting in the inbox *folder* out of it.
+def take_request(folder: Path) -> tuple[str, Any] | None:
+    """Take the oldest request waiting in the inbox *folder* out of it.
+
+    One at a time: a request that is taken is in no inbox any more, so
+    the daemon that took it answers it before it stops, and the ones it
+    has not taken wait there for the next daemon.
 
     Every file older than :data:`STALE_SECONDS` is deleted unread: a
     request whose login gave up before a daemon ran, a reply nobody
@@ -227,19 +232,19 @@ def take_requests(folder: Path) -> list[tuple[str, Any]]:
         folder: The inbox (:func:`inbox`).
 
     Returns:
-        The id of each request and what it holds, oldest first; ``None``
-        for a file that is not a request (:func:`_read_request`), which
-        the daemon answers with an error.  The files are gone: one
-        that cannot be deleted is not taken, or it would be taken at
-        every look.
+        The id of the request and what it holds (``None`` for a file
+        that is not a request (:func:`_read_request`), which the
+        daemon answers with an error), or ``None`` when no request
+        waits.  The file is gone: one that cannot be deleted is not
+        taken, or it would be taken at every look.
     """
     if not _is_private(folder):
-        return []
+        return None
     try:
         entries = list(os.scandir(folder))
     except OSError:
-        return []
-    now, found = time.time(), []
+        return None
+    now, waiting = time.time(), []
     for entry in entries:
         try:
             written = entry.stat(follow_symlinks=False).st_mtime
@@ -249,15 +254,17 @@ def take_requests(folder: Path) -> list[tuple[str, Any]]:
         if now - written > STALE_SECONDS:
             _removed(entry)
         elif kind == "request" and _ID.fullmatch(request_id):
-            request = _read_request(Path(entry.path))
-            if _removed(entry):
-                found.append((written, request_id, request))
-    return [(request_id, request) for _written, request_id, request in sorted(found, key=_age)]
+            waiting.append((written, request_id, entry))
+    for _written, request_id, entry in sorted(waiting, key=_age):
+        request = _read_request(Path(entry.path))
+        if _removed(entry):
+            return request_id, request
+    return None
 
 
-def _age(found: tuple[float, str, Any]) -> float:
-    """Return when the request *found* was written (the sort key of :func:`take_requests`)."""
-    return found[0]
+def _age(waiting: tuple[float, str, os.DirEntry[str]]) -> float:
+    """Return when the request *waiting* was written (the sort key of :func:`take_request`)."""
+    return waiting[0]
 
 
 def put_reply(folder: Path, request_id: str, reply: dict[str, Any]) -> None:

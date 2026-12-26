@@ -33,7 +33,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from kiss.core import stop_signal
+from kiss.core import stop_signal, user_context
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.model import collect_transcription_fees, open_transcription_fees
 from kiss.core.models.model_info import _lookup_model_info
@@ -100,19 +100,21 @@ def ping_stop_event() -> threading.Event | None:
 
 
 def ping_cancelled() -> bool:
-    """Return whether the keep-alive that the calling thread pings for was stopped.
+    """Return whether the keep-alive that the calling thread pings for, or its task, was stopped.
 
     For a model to ask once the request of a ping is built: the tool
     call may have ended meanwhile, and what was still to be transcribed
     then is missing from the request.  A ping sent then would pay for a
     prefix no request reads, right before the next request of the
-    model's owner goes through the same client.
+    model's owner goes through the same client.  A task stopped while a
+    transcript was in flight sends no ping either (the ping thread's
+    stop event is the task's: :meth:`PromptCacheKeepAlive._run`).
 
     Returns:
         ``False`` on a thread that is no keep-alive's.
     """
     stop = ping_stop_event()
-    return stop is not None and stop.is_set()
+    return stop is not None and (stop.is_set() or stop_signal.stop_requested())
 
 
 def keep_alive_max_pings(model_name: str) -> int:
@@ -320,7 +322,14 @@ class PromptCacheKeepAlive:
                 if self._owner_stopped():
                     logger.debug("Prompt-cache keep-alive ping aborted by the task's stop")
                 else:
-                    logger.warning("Prompt-cache keep-alive ping failed; giving up: %s", e)
+                    # The error's text is the provider's, and can quote the
+                    # request the ping sent again: a guest's task has its
+                    # kind logged (this thread works for the guest who
+                    # started it in a daemon that serves guests).
+                    logger.warning(
+                        "Prompt-cache keep-alive ping failed; giving up: %s",
+                        user_context.log_error(e),
+                    )
                 return
             if response is None:
                 return

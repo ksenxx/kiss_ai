@@ -22,6 +22,7 @@ and standard-library imports are unconstrained.
 from __future__ import annotations
 
 import ast
+import importlib.util
 from pathlib import Path
 
 import kiss
@@ -100,41 +101,87 @@ def _static_str(node: ast.expr) -> str | None:
     return None
 
 
-def _dynamic_import_target(node: ast.Call) -> str | None:
+def _importlib_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Return the names a file binds to ``importlib`` and to ``import_module``.
+
+    Args:
+        tree: The parsed file.
+
+    Returns:
+        ``(module_names, function_names)``: the names (aliases included)
+        bound by ``import importlib [as x]``, by ``import importlib.util``
+        (which binds ``importlib``, unlike ``import importlib.util as u``)
+        and by ``from importlib import import_module [as y]``.
+    """
+    modules: set[str] = set()
+    functions: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "importlib" or (not a.asname and a.name.startswith("importlib.")):
+                    modules.add(a.asname or "importlib")
+        elif isinstance(node, ast.ImportFrom) and node.module == "importlib" and not node.level:
+            functions.update(a.asname or a.name for a in node.names if a.name == "import_module")
+    return modules, functions
+
+
+def _call_argument(node: ast.Call, position: int, keyword: str) -> ast.expr | None:
+    """Return the argument of *node* at *position* or passed as *keyword*."""
+    if len(node.args) > position:
+        return node.args[position]
+    return next((k.value for k in node.keywords if k.arg == keyword), None)
+
+
+def _dynamic_import_target(
+    node: ast.Call, bindings: tuple[set[str], set[str]], package: str,
+) -> str | None:
     """Return the module path of a dynamic import call, if resolvable.
 
-    Recognises ``importlib.import_module(...)``, ``import_module(...)``
-    and ``__import__(...)``, reading the module from the first
-    positional argument or the ``name=`` keyword.  The argument is
-    constant-folded by :func:`_static_str`, so string concatenation and
-    f-strings are caught rather than silently ignored.  Genuinely
-    dynamic arguments (a variable, a dict lookup) cannot be resolved
-    statically; the runtime import tests cover those.
+    Recognises ``__import__(...)`` and ``import_module(...)`` called
+    through a name the file bound to ``importlib`` (``importlib.import_module``,
+    ``il.import_module`` after ``import importlib as il``) or to the
+    function itself (``from importlib import import_module as im``); a
+    method of another object that happens to be called ``import_module``
+    is not an import.  The module comes from the first positional
+    argument or ``name=``, constant-folded by :func:`_static_str`, so
+    concatenation and f-strings are caught.  A relative name
+    (``".x"``) is resolved against the static ``package`` argument (or
+    ``__package__``, the file's own package).  Genuinely dynamic
+    arguments (a variable, a dict lookup) cannot be resolved statically;
+    the runtime import tests cover those.
 
     Args:
         node: The ``ast.Call`` node to inspect.
+        bindings: The file's :func:`_importlib_bindings`.
+        package: The package the file's own module belongs to.
 
     Returns:
-        The module path, or ``None`` when the call is not a recognised
-        dynamic import with a statically knowable argument.
+        The absolute module path, or ``None`` when the call is not a
+        recognised dynamic import with a statically knowable argument.
     """
-    func_name = ""
-    if isinstance(node.func, ast.Name):
-        func_name = node.func.id
-    elif isinstance(node.func, ast.Attribute):
-        func_name = node.func.attr
-    if func_name not in ("import_module", "__import__"):
+    modules, functions = bindings
+    func = node.func
+    if isinstance(func, ast.Name) and func.id == "__import__":
+        argument = _call_argument(node, 0, "name")
+        return None if argument is None else _static_str(argument)
+    is_import_module = (isinstance(func, ast.Name) and func.id in functions) or (
+        isinstance(func, ast.Attribute)
+        and func.attr == "import_module"
+        and isinstance(func.value, ast.Name)
+        and func.value.id in modules
+    )
+    if not is_import_module:
         return None
-
-    argument: ast.expr | None = node.args[0] if node.args else None
-    if argument is None:
-        for keyword in node.keywords:
-            if keyword.arg == "name":
-                argument = keyword.value
-                break
-    if argument is None:
-        return None
-    return _static_str(argument)
+    argument = _call_argument(node, 0, "name")
+    name = None if argument is None else _static_str(argument)
+    if name is None or not name.startswith("."):
+        return name
+    package_node = _call_argument(node, 1, "package")
+    if isinstance(package_node, ast.Name) and package_node.id == "__package__":
+        anchor: str | None = package
+    else:
+        anchor = None if package_node is None else _static_str(package_node)
+    return None if not anchor else importlib.util.resolve_name(name, anchor)
 
 
 def _kiss_imports(path: Path) -> list[tuple[int, str]]:
@@ -151,6 +198,8 @@ def _kiss_imports(path: Path) -> list[tuple[int, str]]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     module_name = _module_name_for(path)
     is_package = path.name == "__init__.py"
+    package = module_name if is_package else module_name.rpartition(".")[0]
+    bindings = _importlib_bindings(tree)
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -165,7 +214,7 @@ def _kiss_imports(path: Path) -> list[tuple[int, str]]:
             if target == "kiss" or target.startswith("kiss."):
                 found.append((node.lineno, target))
         elif isinstance(node, ast.Call):
-            dyn = _dynamic_import_target(node)
+            dyn = _dynamic_import_target(node, bindings, package)
             if dyn is not None and (dyn == "kiss" or dyn.startswith("kiss.")):
                 found.append((node.lineno, dyn))
     return found
@@ -194,6 +243,25 @@ def _violations(layer_dir: Path, allowed_prefixes: tuple[str, ...]) -> list[str]
                 rel = path.relative_to(SRC_ROOT.parent)
                 bad.append(f"{rel}:{lineno} imports {target}")
     return bad
+
+
+def test_the_scanner_sees_dynamic_imports_through_importlib_bindings_only() -> None:
+    """Each call is resolved through the names its file binds to ``importlib``."""
+    cases = {
+        "import importlib\nimportlib.import_module('kiss.agents')": "kiss.agents",
+        "import importlib.util\nimportlib.import_module('kiss.agents')": "kiss.agents",
+        "import importlib.util as u\nu.import_module('kiss.agents')": None,
+        "import importlib as il\nil.import_module('..agents', 'kiss.core')": "kiss.agents",
+        "from importlib import import_module as fetch\nfetch('kiss.agents.sorcar')": (
+            "kiss.agents.sorcar"
+        ),
+        "import importlib\nother.import_module('kiss.agents')": None,
+    }
+    for source, expected in cases.items():
+        tree = ast.parse(source)
+        call = next(node for node in ast.walk(tree) if isinstance(node, ast.Call))
+        found = _dynamic_import_target(call, _importlib_bindings(tree), "kiss.core")
+        assert found == expected, source
 
 
 def test_core_depends_only_on_core() -> None:

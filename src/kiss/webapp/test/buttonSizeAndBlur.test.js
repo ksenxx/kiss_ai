@@ -49,15 +49,11 @@ function openFileTab(win) {
   });
 }
 
-function cssRule(win, selector) {
-  for (const sheet of win.document.styleSheets) {
-    for (const rule of sheet.cssRules) {
-      if (!rule.selectorText) continue;
-      const parts = rule.selectorText.split(',').map(s => s.trim());
-      if (parts.includes(selector)) return rule.style;
-    }
-  }
-  return null;
+/** The computed styles of every element of *win* that *selector* matches. */
+function rendered(win, selector) {
+  const els = Array.from(win.document.querySelectorAll(selector));
+  assert.ok(els.length, 'the page must render ' + selector);
+  return els.map(el => win.getComputedStyle(el));
 }
 
 // The page's root font size (--theme-font-size), so a --fs-* token
@@ -77,8 +73,8 @@ function assertAtLeast(actual, min, what) {
   );
 }
 
-// Send and Stop have the size of the other buttons of the composer's
-// row: 28px for a mouse, 36px for a finger.
+// Send and Stop are the composer's two round buttons, one size: 34px
+// for a mouse, 36px for a finger.
 function assertSendAndStopAre(win, size) {
   for (const id of ['send-btn', 'stop-btn']) {
     const button = win.getComputedStyle(win.document.getElementById(id));
@@ -96,14 +92,11 @@ function testInputFooterButtonsHaveTheirSizes() {
   const {win} = makePage(installRemoteTokenCss);
   const doc = win.document;
 
-  assertSendAndStopAre(win, 28);
-  const sendSvg = cssRule(win, '#send-btn svg');
-  assert.ok(sendSvg, 'main.css must size #send-btn svg');
-  assertAtLeast(sendSvg.width, 15, '#send-btn svg width');
-
-  const stopSvg = cssRule(win, '#stop-btn svg');
-  assert.ok(stopSvg, 'main.css must size #stop-btn svg');
-  assertAtLeast(stopSvg.width, 15, '#stop-btn svg width');
+  assertSendAndStopAre(win, 34);
+  for (const sel of ['#send-btn svg', '#stop-btn svg']) {
+    for (const svg of rendered(win, sel))
+      assertAtLeast(svg.width, 15, sel + ' width');
+  }
 
   for (const id of ['menu-btn', 'upload-btn', 'tricks-btn', 'voice-btn']) {
     const svg = doc.querySelector('#' + id + ' svg');
@@ -145,7 +138,9 @@ function testNewChatAndMoreButtonsAreBigger() {
 }
 
 function testCloseButtonsAreBigger() {
-  const {win} = makePage();
+  // Both stylesheets and the remote-chat body class, as the server
+  // serves the page, so a remote-codex.css override is measured too.
+  const {win} = makePage(installRemoteTokenCss);
   const doc = win.document;
 
   openFileTab(win);
@@ -153,25 +148,18 @@ function testCloseButtonsAreBigger() {
     doc.querySelector('.chat-tab-close'),
     'tab bar must render a tab-header X button',
   );
-  const tabClose = cssRule(win, '.chat-tab-close');
-  assert.ok(tabClose, 'main.css must style .chat-tab-close');
-  assertAtLeast(tabClose.width, 20, '.chat-tab-close width');
-  assertAtLeast(tabClose.height, 20, '.chat-tab-close height');
-  assertAtLeast(tabClose.fontSize, 16, '.chat-tab-close font-size');
-
-  for (const sel of ['#input-clear-btn', '#input-autocomplete-btn']) {
-    const rule = cssRule(win, sel);
-    assert.ok(rule, 'main.css must style ' + sel);
-    assertAtLeast(rule.width, 16, sel + ' width');
-    assertAtLeast(rule.height, 16, sel + ' height');
-    assertAtLeast(rule.fontSize, 16, sel + ' font-size');
+  for (const [sel, min] of [
+    ['.chat-tab-close', 20],
+    ['#input-clear-btn', 16],
+    ['#input-autocomplete-btn', 16],
+    ['.search-clear-btn', 18],
+  ]) {
+    for (const style of rendered(win, sel)) {
+      assertAtLeast(style.width, min, sel + ' width');
+      assertAtLeast(style.height, min, sel + ' height');
+      assertAtLeast(style.fontSize, 16, sel + ' font-size');
+    }
   }
-
-  const searchClear = cssRule(win, '.search-clear-btn');
-  assert.ok(searchClear, 'main.css must style .search-clear-btn');
-  assertAtLeast(searchClear.width, 18, '.search-clear-btn width');
-  assertAtLeast(searchClear.height, 18, '.search-clear-btn height');
-  assertAtLeast(searchClear.fontSize, 16, '.search-clear-btn font-size');
 
   showTips(win, ['# Tip 1\nHello']);
   const panel = doc.querySelector('kiss-tips-panel');
@@ -234,11 +222,7 @@ function testButtonsLoseFocusAfterClick() {
 
   // The X goes first: the new-chat button leaves the file tab it is on.
   openFileTab(win);
-  for (const sel of [
-    '.chat-tab-close',
-    '#new-chat-btn',
-    '#more-btn',
-  ]) {
+  for (const sel of ['.chat-tab-close', '#new-chat-btn', '#more-btn']) {
     const el = doc.querySelector(sel);
     assert.ok(el, sel + ' must exist');
     clickAndAssertBlurred(win, el, sel);

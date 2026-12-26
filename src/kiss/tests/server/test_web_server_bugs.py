@@ -21,7 +21,6 @@ No mocks/patches: a real :class:`RemoteAccessServer` (and its real
 from __future__ import annotations
 
 import asyncio
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -58,8 +57,10 @@ class _ServerTestBase(IsolatedAsyncioTestCase):
         await self.server._server_api.ready(cmd, ctx)
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        self.tmpdir = self.enterContext(
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True),
+        )
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
@@ -70,6 +71,7 @@ class _ServerTestBase(IsolatedAsyncioTestCase):
             keyfile=str(keyfile),
             url_file=Path(self.tmpdir) / "remote-url.json",
         )
+        self.addAsyncCleanup(self._join_orphan_sweep)
         self.server._loop = asyncio.get_running_loop()
         self.run_cmds: list[dict[str, Any]] = []
 
@@ -80,12 +82,12 @@ class _ServerTestBase(IsolatedAsyncioTestCase):
         self.broadcasts: list[dict[str, Any]] = []
         self.server._printer.broadcast = self.broadcasts.append  # type: ignore[method-assign, assignment]
 
-    async def asyncTearDown(self) -> None:
+    async def _join_orphan_sweep(self) -> None:
+        """Wait (bounded) for the server's orphan sweep before the history store goes."""
         sweep = self.server._agent_server._orphan_sweep_thread
-        if sweep is not None and sweep.is_alive():
+        if sweep is not None:
             await asyncio.to_thread(sweep.join, 30)
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+            self.assertFalse(sweep.is_alive(), "orphan sweep still running after 30 s")
 
 
 class TestReadyMalformedRestoredTabs(_ServerTestBase):

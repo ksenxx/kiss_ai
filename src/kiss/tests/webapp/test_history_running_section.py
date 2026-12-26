@@ -18,10 +18,12 @@ Set HISTORY_JS_COVERAGE to a directory under tmp/ to collect Chromium coverage.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
 import re
+import shlex
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
@@ -42,6 +44,7 @@ from kiss.tests.server.parallel_agent_harness import (
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
 from kiss.tests.webapp.test_content_tab_file_links import _open_page
 from kiss.tests.webapp.test_history_filter_menu import open_filter_options, pick_filter_option
+from kiss.tests.webapp.test_history_pinned import _DAY, _noon_today, _open
 
 
 def _seed(harness: _ServerHarness, title: str, chat: str, timestamp: float) -> str:
@@ -78,7 +81,7 @@ def _respond(release: Path, _request: dict[str, Any]) -> dict[str, Any]:
     return tool_call_response(
         "Bash",
         {
-            "command": f"while [ ! -f '{release}' ]; do sleep 0.2; done",
+            "command": f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.2; done",
             "description": "Wait for the release file",
             "timeout_seconds": 60,
         },
@@ -86,18 +89,31 @@ def _respond(release: Path, _request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _start_live_task(
-    pool: ThreadPoolExecutor,
+    stack: contextlib.ExitStack,
     harness: _ServerHarness,
-    model: StandInModelServer,
     prompt: str,
     chat_id: str,
     started: threading.Event,
-    cancel: threading.Event,
-) -> Future[Any]:
-    """Start a real daemon task of *chat_id* that waits for the release file (``_respond``)."""
-    return pool.submit(
+) -> tuple[Future[Any], Path]:
+    """Start a real daemon task of *chat_id* that waits for its release file (``_respond``).
+
+    Returns the task and the release file.  Each thing it starts is
+    undone by *stack* from the moment it exists, an undo that fails
+    included: the task is released and cancelled, its thread joined
+    and its stand-in model stopped, before the harness stops.
+    """
+    release = harness.work_dir / "release-history-task"
+    model = StandInModelServer(partial(_respond, release))
+    stack.callback(model.stop)
+    pool = ThreadPoolExecutor(max_workers=1)
+    stack.callback(pool.shutdown, wait=True, cancel_futures=True)
+    cancel = threading.Event()
+    stack.callback(cancel.set)
+    stack.callback(release.touch)
+    task = pool.submit(
         run,
         prompt,
+        user_initiated=True,  # A user's prompt belongs in the default history, unlike an API job.
         chat_id=chat_id,
         model=STANDIN_MODEL,
         model_config=model.model_config,
@@ -118,6 +134,7 @@ def _start_live_task(
         timeout=600,
         stop_on_timeout=True,
     )
+    return task, release
 
 
 def _assert_live(task: Future[Any]) -> None:
@@ -161,26 +178,28 @@ def _load_more(page, count: int) -> None:
 
 @pytest.mark.parametrize("flat", [False, True], ids=["grouped", "flat"])
 def test_running_history_section_lifecycle(flat: bool) -> None:
-    """An old live task is pinned, survives paging, and returns on completion."""
-    harness = _ServerHarness()
-    release = harness.work_dir / "release-history-task"
-    started = threading.Event()
-    cancel = threading.Event()
-    today = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
-    yesterday = (today - dt.timedelta(days=1)).timestamp()
-    prompt = "section-live: wait for the release file"
-    model = StandInModelServer(partial(_respond, release))
-    pool = ThreadPoolExecutor(max_workers=1)
-    task = _start_live_task(
-        pool, harness, model, prompt, "running-section-chat", started, cancel,
-    )
-    try:
+    """An old live task is pinned, survives paging, and returns on completion.
+
+    The page's clock is in a zone where it is just past noon
+    (``_open``): the seeded rows of today and the live task, which
+    completes during the test, are all of the page's today.
+    """
+    with contextlib.ExitStack() as stack:
+        harness = _ServerHarness()
+        stack.callback(harness.stop)
+        started = threading.Event()
+        today = _noon_today()
+        yesterday = today - _DAY
+        prompt = "section-live: wait for the release file"
+        task, release = _start_live_task(
+            stack, harness, prompt, "running-section-chat", started,
+        )
         assert started.wait(60), "the real daemon task must start"
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
                 headless=True, args=["--ignore-certificate-errors"]
             )
-            context, page, _ = _open_page(browser, harness)
+            context, page = _open(browser, harness)
             coverage_dir = os.environ.get("HISTORY_JS_COVERAGE")
             profiler = context.new_cdp_session(page) if coverage_dir else None
             if profiler:
@@ -198,17 +217,10 @@ def test_running_history_section_lifecycle(flat: bool) -> None:
                     str(row["id"]) for row in persistence._load_history() if row["task"] == prompt
                 )
                 _date(live_id, yesterday)
-                _seed(
-                    harness,
-                    "section-live companion",
-                    "running-section-chat",
-                    today.timestamp() - 60,
-                )
-                _seed(harness, "section-live newest", "newest-chat", today.timestamp())
+                _seed(harness, "section-live companion", "running-section-chat", today - 60)
+                _seed(harness, "section-live newest", "newest-chat", today)
                 for i in range(52):
-                    _seed(
-                        harness, f"other completed {i}", "other-chat", today.timestamp() - 120 - i
-                    )
+                    _seed(harness, f"other completed {i}", "other-chat", today - 120 - i)
                 _seed(harness, "older completed", "older-chat", yesterday - 60)
                 # This is the production refresh signal for changed persisted history.
                 harness.server._printer.broadcast({"type": "tasks_updated"})
@@ -316,25 +328,18 @@ def test_running_history_section_lifecycle(flat: bool) -> None:
                 ).to_have_count(0)
                 expect(live).to_be_visible()
                 expect(page.locator("#history-list .sidebar-item")).to_have_count(3)
-                # Launched yesterday but completed just now: the panel sorts
-                # by completion time, so the live task lands in Today, placed
-                # by when it finished relative to the seeded noon rows.
+                # Launched yesterday but completed just now, after the
+                # seeded noon rows: the panel sorts by completion time, so
+                # the live task leads Today.
                 end_ms = persistence._get_db().execute(
                     "SELECT end_ts FROM task_history WHERE id = ?", (live_id,),
                 ).fetchone()[0]
-                assert end_ms > 0
-                done = end_ms / 1000.0
-                if flat:
-                    expected = ["Today", "section-live newest", "section-live companion"]
-                    expected.insert(
-                        sum(done < ts for ts in (today.timestamp(), today.timestamp() - 60)) + 1,
-                        prompt,
-                    )
-                elif done > today.timestamp():
-                    expected = ["Today", "running-section-chat", "newest-chat"]
-                else:
-                    expected = ["Today", "newest-chat", "running-section-chat"]
-                assert _shape(page) == expected
+                assert end_ms / 1000.0 > today
+                assert _shape(page) == (
+                    ["Today", prompt, "section-live newest", "section-live companion"]
+                    if flat
+                    else ["Today", "running-section-chat", "newest-chat"]
+                )
                 assert not errors, json.dumps([str(error) for error in errors])
             finally:
                 if profiler and coverage_dir:
@@ -345,12 +350,6 @@ def test_running_history_section_lifecycle(flat: bool) -> None:
                     )
                 context.close()
                 browser.close()
-    finally:
-        release.touch()
-        cancel.set()
-        pool.shutdown(wait=True, cancel_futures=True)
-        harness.stop()
-        model.stop()
 
 
 def test_running_task_on_screen_is_marked_and_found_in_the_list() -> None:
@@ -364,21 +363,18 @@ def test_running_task_on_screen_is_marked_and_found_in_the_list() -> None:
     had unfolded, folds again; back on screen, the running chat is
     marked and unfolded anew.  Nothing is marked once the task is over.
     """
-    harness = _ServerHarness()
-    release = harness.work_dir / "release-history-task"
-    started = threading.Event()
-    cancel = threading.Event()
-    now = dt.datetime.now().timestamp()
-    chat = "marked-live-chat"
-    prompt = "marked-live: wait for the release file"
-    paper = persistence._save_project("", "Paper", "", None)
-    _seed(harness, "marked-live earlier", chat, now - 500)
-    _seed(harness, "marked idle", "marked-idle-chat", now - 400)
-    persistence._set_chat_project(chat, paper)
-    model = StandInModelServer(partial(_respond, release))
-    pool = ThreadPoolExecutor(max_workers=1)
-    task = _start_live_task(pool, harness, model, prompt, chat, started, cancel)
-    try:
+    with contextlib.ExitStack() as stack:
+        harness = _ServerHarness()
+        stack.callback(harness.stop)
+        started = threading.Event()
+        now = dt.datetime.now().timestamp()
+        chat = "marked-live-chat"
+        prompt = "marked-live: wait for the release file"
+        paper = persistence._save_project("", "Paper", "", None)
+        _seed(harness, "marked-live earlier", chat, now - 500)
+        _seed(harness, "marked idle", "marked-idle-chat", now - 400)
+        persistence._set_chat_project(chat, paper)
+        task, release = _start_live_task(stack, harness, prompt, chat, started)
         assert started.wait(60), "the real daemon task must start"
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
@@ -454,9 +450,3 @@ def test_running_task_on_screen_is_marked_and_found_in_the_list() -> None:
             finally:
                 context.close()
                 browser.close()
-    finally:
-        release.touch()
-        cancel.set()
-        pool.shutdown(wait=True, cancel_futures=True)
-        harness.stop()
-        model.stop()

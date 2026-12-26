@@ -83,10 +83,25 @@ def remote(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RemoteDaemon]:
 
 @pytest.fixture(autouse=True)
 def _empty_registry() -> Iterator[None]:
-    """Every test starts and ends with no registered machine and no cached link."""
+    """Every test starts and ends with no registered machine and no cached link.
+
+    A test that failed inside its Pause or lock window skipped its
+    joins: its workers (released when the window closed) are reaped
+    here, before the registry is cleared under them.  Only the workers
+    the test started are waited for, and one still running fails the
+    test instead of having the registry cleared under it.
+    """
     require_test_home()
     mach.save_machines([])
+    before = set(threading.enumerate())
     yield
+    running = []
+    for thread in set(threading.enumerate()) - before:
+        if thread.name in {"adder", "remover", "dialler", "writer"}:
+            thread.join(2 * mach.REGISTRY_LOCK_TIMEOUT)
+            if thread.is_alive():
+                running.append(thread.name)
+    assert running == [], f"workers of the test still run: {running}"
     mach.save_machines([])
 
 
@@ -404,10 +419,15 @@ def test_an_older_versions_entry_is_registered_once_the_registry_lock_is_free(
     legacy = _older_versions_entry(remote, "waitbox")
     dialled: dict[str, object] = {}
     with _registry_locked_during_the_first_dial(legacy, dialled) as dialler:
-        # A second of asking for the lock, with the entry enrolled.
-        dialler.join(1.0)
-        assert dialler.is_alive() and dialled == {}, "answered while the registry was locked"
-        assert mach.load_machines() == [legacy]
+        # The dial's first slice runs out with the entry enrolled: it asks for the lock again.
+        asking_again = Pause(
+            mach.registry_lock.__wrapped__.__code__,  # type: ignore[attr-defined]
+            _on_thread("dialler"),
+        )
+        with asking_again:
+            assert asking_again.paused.wait(30), "the dial did not ask for the lock again"
+            assert dialler.is_alive() and dialled == {}, "answered while the registry was locked"
+            assert mach.load_machines() == [legacy]
     assert _said(dialled) == "pong"
     (enrolled,) = mach.load_machines()
     assert enrolled.key and enrolled == mach.Machine("waitbox", remote.url, key=enrolled.key)

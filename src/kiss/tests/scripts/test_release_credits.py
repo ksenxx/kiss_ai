@@ -11,26 +11,12 @@ that ``scripts/credits.txt`` puts ``Co-authored-by`` trailers on the named
 release only, and that dropping a credit removes its trailer again.
 """
 
-import subprocess
-from pathlib import Path
-
 from kiss.tests.conftest import posix_only
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
-CREDITS_TEST_SCRIPT = REPO_ROOT / "scripts" / "test_release_credits.sh"
+from kiss.tests.scripts.shell_suite import run_suite
 
 pytestmark = posix_only("runs the bash release credits suite from scripts/")
 
 
 def test_public_history_identities_and_credits() -> None:
     """The credits suite must pass end to end."""
-    result = subprocess.run(
-        ["bash", str(CREDITS_TEST_SCRIPT)],
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-        timeout=600,
-        check=False,
-    )
-    assert result.returncode == 0, f"credits suite failed:\n{result.stdout}\n{result.stderr}"
-    assert "ALL TESTS PASSED" in result.stdout
+    run_suite("test_release_credits.sh")

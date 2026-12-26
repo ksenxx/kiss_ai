@@ -36,6 +36,7 @@ from collections.abc import Callable
 from typing import Any, TypeGuard
 
 from kiss.core import config as config_module
+from kiss.core import user_context
 from kiss.core.kiss_error import KISSError
 from kiss.core.locked import locked_call
 from kiss.core.models.decisions_model import (
@@ -45,7 +46,7 @@ from kiss.core.models.decisions_model import (
     noul,
     score,
 )
-from kiss.core.models.model_info import MODEL_INFO, calculate_cost, model
+from kiss.core.models.model_info import _callers_entry, calculate_cost, model
 
 DEFAULT_DECISIONS_MODEL = "openrouter/~typesafe/jev-latest"
 
@@ -82,7 +83,7 @@ def decisions_tool_available() -> bool:
 
     if not load_config().get("classify_with_decisions", True):
         return False
-    info = MODEL_INFO.get(DEFAULT_DECISIONS_MODEL)
+    info = _callers_entry(DEFAULT_DECISIONS_MODEL)
     return bool(config_module.DEFAULT_CONFIG.OPENROUTER_API_KEY) and (
         info is not None and info.is_decisions_supported
     )
@@ -320,12 +321,16 @@ def make_decide_tool(
         try:
             response = decisions_model.decide(state, parsed)
         except KISSError as e:
+            # Of what the endpoint answered, as the adapter reports it, a guest on a key the
+            # owner shared reads the kind and the status alone; the adapter's own words
+            # (the guest may not use the model, a closed adapter) are theirs to read.
+            error = user_context.model_error(e, decisions_model, e.args[0])
             # A 2xx reply without ``answers`` was still charged for.
             charged = decisions_model.take_partial_usage_response()
             if not isinstance(charged, dict):
-                return f"Error: {e.args[0]}", None
+                return f"Error: {error}", None
             cost, input_tokens, output_tokens = decision_usage(decisions_model, charged)
-            return f"Error: {e.args[0]}", (cost, input_tokens + output_tokens)
+            return f"Error: {error}", (cost, input_tokens + output_tokens)
         text, cost, tokens = format_decision(decisions_model, response)
         return text, (cost, tokens)
 

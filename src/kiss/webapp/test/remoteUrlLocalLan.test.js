@@ -16,6 +16,7 @@ const {
   makePage: makeSharedPage,
   send,
   stubRaf,
+  byId,
 } = require('./simplify2_harness');
 
 function makePage() {
@@ -27,10 +28,9 @@ const {makeRunner} = require('./ui_antipattern_harness');
 
 const {test, report} = makeRunner();
 
-function barsIn(win, containerId) {
-  const container = win.document.getElementById(containerId);
-  assert.ok(container, `#${containerId} must exist`);
-  return Array.from(container.querySelectorAll('.remote-url-bar')).map(bar => ({
+/** The URL bars of #remote-url: the label and the address of each. */
+function barsIn(win) {
+  return Array.from(byId(win, 'remote-url').querySelectorAll('.remote-url-bar')).map(bar => ({
     label: bar.querySelector('.remote-url-label').textContent,
     url: bar.querySelector('.remote-url-link').getAttribute('href'),
   }));
@@ -41,10 +41,8 @@ function barsIn(win, containerId) {
 // must end with one hint telling the user how to trust that CA, linking
 // /ca.crt on the LAN URL (what a phone can reach).  An explicitly
 // configured certificate (no localCa) has no CA to offer: no hint.
-function hintIn(win, containerId) {
-  const hints = win.document
-    .getElementById(containerId)
-    .querySelectorAll('.remote-url-tls-hint');
+function hintIn(win) {
+  const hints = byId(win, 'remote-url').querySelectorAll('.remote-url-tls-hint');
   return hints.length === 1 ? hints[0] : null;
 }
 
@@ -57,7 +55,7 @@ async function main() {
       loopbackUrl: 'https://127.0.0.1:8787',
       lanUrls: ['https://192.168.1.42:8787', 'https://10.0.0.7:8787'],
     });
-    const bars = barsIn(win, 'remote-url');
+    const bars = barsIn(win);
     assert.strictEqual(bars.length, 4, '#remote-url must show 4 URL bars');
     assert.strictEqual(bars[0].url, 'https://random-words.trycloudflare.com');
     assert.strictEqual(bars[1].url, 'https://127.0.0.1:8787');
@@ -77,7 +75,7 @@ async function main() {
       loopbackUrl: 'https://127.0.0.1:8787',
       lanUrls: ['https://192.168.1.42:8787'],
     });
-    const bars = barsIn(win, 'remote-url');
+    const bars = barsIn(win);
     assert.strictEqual(bars.length, 3);
     assert.strictEqual(bars[0].url, 'https://localhost:8787');
     assert.strictEqual(bars[1].url, 'https://127.0.0.1:8787');
@@ -93,7 +91,7 @@ async function main() {
       loopbackUrl: 'https://127.0.0.1:8787',
       lanUrls: ['https://127.0.0.1:8787', 'https://192.168.1.9:8787', ''],
     });
-    const bars = barsIn(win, 'remote-url');
+    const bars = barsIn(win);
     assert.strictEqual(bars.length, 2, 'primary URL must not repeat');
     assert.strictEqual(bars[0].url, 'https://127.0.0.1:8787');
     assert.strictEqual(bars[1].url, 'https://192.168.1.9:8787');
@@ -106,7 +104,7 @@ async function main() {
       type: 'remote_url',
       url: 'https://legacy.trycloudflare.com',
     });
-    const bars = barsIn(win, 'remote-url');
+    const bars = barsIn(win);
     assert.strictEqual(bars.length, 1);
     assert.strictEqual(bars[0].url, 'https://legacy.trycloudflare.com');
     win.close();
@@ -121,7 +119,7 @@ async function main() {
       loopbackUrl: 'https://127.0.0.1:8787',
       lanUrls: ['https://192.168.0.5:8787'],
     });
-    const bars = barsIn(win, 'remote-url');
+    const bars = barsIn(win);
     assert.strictEqual(bars.length, 3);
     assert.strictEqual(bars[0].url, 'https://ntfy.sh/some-topic');
     assert.strictEqual(
@@ -141,7 +139,7 @@ async function main() {
       loopbackUrl: 'https://127.0.0.1:8787',
       lanUrls: [],
     });
-    const bars = barsIn(win, 'remote-url');
+    const bars = barsIn(win);
     assert.strictEqual(bars.length, 1, 'only the loopback URL renders');
     assert.strictEqual(bars[0].url, 'https://127.0.0.1:8787');
     win.close();
@@ -156,7 +154,7 @@ async function main() {
       lanUrls: ['https://192.168.0.5:8787/', 'https://10.0.0.7:8787'],
       localCa: true,
     });
-    const hint = hintIn(win, 'remote-url');
+    const hint = hintIn(win);
     assert.ok(hint, '#remote-url shows exactly one TLS hint');
     assert.ok(hint.textContent.includes('kiss-web --trust-ca'));
     assert.strictEqual(
@@ -177,7 +175,7 @@ async function main() {
       lanUrls: [],
       localCa: true,
     });
-    const hint = hintIn(win, 'remote-url');
+    const hint = hintIn(win);
     assert.ok(hint);
     assert.strictEqual(
       hint.querySelector('a').getAttribute('href'),
@@ -193,7 +191,6 @@ async function main() {
       url: 'https://legacy.trycloudflare.com',
       localCa: true,
     });
-    assert.strictEqual(hintIn(win, 'remote-url'), null);
     assert.strictEqual(
       win.document.querySelectorAll('.remote-url-tls-hint').length,
       0,
@@ -210,7 +207,7 @@ async function main() {
       lanUrls: ['https://192.168.0.5:8787'],
     });
     assert.strictEqual(
-      barsIn(win, 'remote-url').length,
+      barsIn(win).length,
       3,
       'bars still render',
     );
@@ -232,7 +229,7 @@ async function main() {
       localCa: true,
     });
     assert.strictEqual(
-      barsIn(win, 'remote-url').length,
+      barsIn(win).length,
       3,
       'bars render on a host',
     );
@@ -246,7 +243,7 @@ async function main() {
     });
     const container = win.document.getElementById('remote-url');
     assert.strictEqual(
-      barsIn(win, 'remote-url').length,
+      barsIn(win).length,
       0,
       'no URL bar in Docker',
     );
@@ -265,7 +262,7 @@ async function main() {
       inDocker: 'true',
     });
     assert.strictEqual(
-      barsIn(win, 'remote-url').length,
+      barsIn(win).length,
       1,
       'bars back on a host',
     );

@@ -21,12 +21,16 @@ from __future__ import annotations
 
 import json
 import unittest
-from typing import Any
+
+import pytest
 
 from kiss.core import config as core_config
 from kiss.core import user_config
-from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import make_capturing_server
+
+# The shared config.json is restored after each test by the autouse
+# ``_isolated_shared_config`` fixture of tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("clean_registry")
 
 
 class TestPartialSaveConfigBudget(unittest.TestCase):
@@ -34,29 +38,14 @@ class TestPartialSaveConfigBudget(unittest.TestCase):
 
     def setUp(self) -> None:
         self._cfg_path = user_config.CONFIG_PATH
-        self._saved = (
-            self._cfg_path.read_bytes() if self._cfg_path.exists() else None
-        )
-        self._saved_budget = core_config.DEFAULT_CONFIG.max_budget
-
-    def tearDown(self) -> None:
-        if self._saved is None:
-            self._cfg_path.unlink(missing_ok=True)
-        else:
-            self._cfg_path.write_bytes(self._saved)
-        core_config.DEFAULT_CONFIG.max_budget = self._saved_budget
-        agent_state.agent_states.clear()
-
-    def _write_config(self, data: dict[str, Any]) -> None:
+        saved_budget = core_config.DEFAULT_CONFIG.max_budget
+        self.addCleanup(setattr, core_config.DEFAULT_CONFIG, "max_budget", saved_budget)
         self._cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        self._cfg_path.write_text(json.dumps(data))
+        self._cfg_path.write_text(json.dumps({"max_budget": 7}))
 
     def test_partial_payload_keeps_configured_budget(self) -> None:
         """saveConfig without max_budget keeps the on-disk budget live."""
-        self._write_config({"max_budget": 7})
-        server = AgentServer()
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
+        server, _ = make_capturing_server()
 
         server._handle_command(
             {"type": "saveConfig", "config": {"use_web_browser": True}},
@@ -68,10 +57,7 @@ class TestPartialSaveConfigBudget(unittest.TestCase):
 
     def test_payload_with_budget_still_applies(self) -> None:
         """A payload that DOES carry max_budget updates the live value."""
-        self._write_config({"max_budget": 7})
-        server = AgentServer()
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
+        server, _ = make_capturing_server()
 
         server._handle_command(
             {"type": "saveConfig", "config": {"max_budget": 12}},
@@ -79,6 +65,3 @@ class TestPartialSaveConfigBudget(unittest.TestCase):
 
         self.assertEqual(core_config.DEFAULT_CONFIG.max_budget, 12.0)
 
-
-if __name__ == "__main__":
-    unittest.main()

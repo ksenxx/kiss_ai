@@ -10,8 +10,14 @@
 
 'use strict';
 
-const {makePage, send, readyTabId} = require('./simplify2_harness');
-const {key} = require('./ui_antipattern_harness');
+const {
+  makePage,
+  send,
+  readyTabId,
+  byId,
+  sendTabsState,
+} = require('./simplify2_harness');
+const {typeAndEnter} = require('./attachment_helpers');
 
 // The windows of the pages opened here, which the runner of a suite
 // closes (makeRunner({windows})).
@@ -28,10 +34,6 @@ function openPage(opts) {
   windows.push(page.win);
   send(page.win, {type: 'daemonStatus', connected: true});
   return Object.assign(page, {tab: readyTabId(page.posted)});
-}
-
-function byId(win, id) {
-  return win.document.getElementById(id);
 }
 
 /** The daemon's replay of a chat into tab `tabId`, with `extra` fields. */
@@ -56,13 +58,6 @@ function status(win, tabId, extra) {
   send(win, Object.assign({type: 'status', tabId, running: false}, extra));
 }
 
-/** Put `text` in the text box and press Enter there. */
-function typeAndEnter(win, text) {
-  const inp = byId(win, 'task-input');
-  inp.value = text;
-  key(win, inp, 'Enter');
-}
-
 /** The messages of `types` the page posted since index `from`. */
 function sentSince(posted, from, types) {
   return posted.slice(from).filter(m => types.includes(m.type));
@@ -81,20 +76,25 @@ function askUser(tabId, question, answerer) {
   return ev;
 }
 
-/** The agent's call of the tool that asks `question`, as a transcript has it. */
-function questionCall(question) {
-  return {
+/**
+ * The agent's call of the tool that asks `question`, as a transcript has
+ * it: call `callId` (41 unless given), of tab `tabId` when one is given.
+ */
+function questionCall(question, tabId, callId = 41) {
+  const ev = {
     type: 'tool_call',
     name: 'ask_user_question',
     extras: {question},
-    callId: 41,
+    callId,
     ts: Date.now(),
   };
+  if (tabId !== undefined) ev.tabId = tabId;
+  return ev;
 }
 
 /** The agent of tab `tabId` asks `question`: its Question panel, then the ask. */
 function ask(win, tabId, question, answerer) {
-  send(win, Object.assign(questionCall(question), {tabId}));
+  send(win, questionCall(question, tabId));
   send(win, askUser(tabId, question, answerer));
 }
 
@@ -109,10 +109,7 @@ function written(posted, from) {
 
 /** The daemon's tab registry now lists the chat tabs `ids`. */
 function registryLists(win, ids) {
-  send(win, {
-    type: 'tabs_state',
-    tabs: ids.map(id => ({tabId: id, chatId: '', title: 'new chat'})),
-  });
+  sendTabsState(win, ids.map(tabId => ({tabId})));
 }
 
 /**

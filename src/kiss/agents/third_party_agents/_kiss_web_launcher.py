@@ -80,11 +80,12 @@ def _ensure_api_server() -> str:
     global _API_SERVER, _API_SERVER_ENDPOINT, _API_SERVER_THREAD
     with _API_SERVER_LOCK:
         if _API_SERVER is None:
-            from kiss.server.web_server import RemoteAccessServer
+            from kiss.server.web_server import RemoteAccessServer, use_daemon_executor
 
             private_dir = tempfile.mkdtemp(prefix="kiss-tp-api-")
             endpoint_file = str(Path(private_dir) / "sorcar-local.json")
             loop = asyncio.new_event_loop()
+            use_daemon_executor(loop)  # the loop is this daemon's alone
             thread = threading.Thread(
                 target=loop.run_forever,
                 name="kiss-tp-api-server",
@@ -234,8 +235,7 @@ class KissWebChatAgent(BaseChannelAgent):
     persistent daemon chat.  Like every channel agent it never runs
     anything itself — the inherited ``run()`` submits the task through
     :func:`kiss.server.sorcar.run` via :func:`run_agent_via_kiss_web`,
-    which records the YAML result in ``last_run_result`` plus the
-    cost / token / step totals.  This module defines no SEA class, so
+    which records the cost and token totals.  This module defines no SEA class, so
     the carrier adds no channel tools of its own;
     the channel runner passes the channel module's path as *sea_path*
     so the launch still gets that channel's tools.
@@ -281,6 +281,7 @@ def run_agent_via_kiss_web(
     web_tools: bool | None = None,
     is_parallel: bool = True,
     cron_job: bool | None = None,
+    user_initiated: bool = False,
 ) -> str:
     """Launch *agent*'s task through :func:`kiss.server.sorcar.run`.
 
@@ -312,10 +313,8 @@ def run_agent_via_kiss_web(
     The passed *agent* instance is never executed — the daemon builds
     its own chat agent.  The instance serves as the carrier of channel
     identity: the launcher propagates the daemon chat id onto it (so
-    the channel runner can resume the conversation), records the YAML
-    result in
-    ``agent.last_run_result``, and copies the task's cost / token /
-    step totals onto the instance for CLI run stats.
+    the channel runner can resume the conversation) and copies the
+    task's cost and token totals onto the instance for CLI run stats.
 
     Args:
         agent: The third-party agent instance supplying the channel
@@ -332,12 +331,12 @@ def run_agent_via_kiss_web(
         web_tools: Per-task browser-tool enablement override. ``None``
             uses the kiss-web config default.
         is_parallel: Whether the agent may spawn parallel sub-agents.
-        cron_job: Whether the run is a cron run (a row the CHATS list
-            hides unless its Cron chip is on).  ``None`` leaves it to
+        user_initiated: True for a user's CLI prompt, not a gateway
+            tick. The latter's tasks are hidden by the Cron chip even
+            though they answer people and are not scheduled jobs.
+        cron_job: Whether the run is a scheduled job. ``None`` leaves it to
             :func:`kiss.server.sorcar.run`, which says yes inside a cron
-            command job.  The channel runner passes ``False``: its tick
-            is such a job, but the tasks it starts answer a person's
-            message.
+            command job. The channel runner passes ``False``.
 
     Returns:
         YAML string with 'success' and 'summary' keys.
@@ -365,12 +364,10 @@ def run_agent_via_kiss_web(
 
     prompt = prompt_template
     if not prompt.strip():
-        result_yaml = str(yaml.safe_dump(
+        return str(yaml.safe_dump(
             {"success": False, "summary": "Task failed: empty prompt"},
             sort_keys=False,
         ))
-        agent.last_run_result = result_yaml
-        return result_yaml
     chat_id = agent.chat_id if isinstance(agent, KissWebChatAgent) else ""
     # The agent's channel tools (auth tools + authenticated backend
     # methods) are built inside the daemon: it imports the agent's
@@ -403,19 +400,17 @@ def run_agent_via_kiss_web(
         use_web_tools=web_tools,
         is_parallel=is_parallel,
         cron_job=cron_job,
+        user_initiated=user_initiated,
         workspace=agent.workspace,
         provenance=provenance,
         timeout=None,
         endpoint_file=endpoint,
     )
-    result_yaml = str(yaml.safe_dump(
+    if result.chat_id and isinstance(agent, KissWebChatAgent):
+        agent._chat_id = result.chat_id
+    agent.budget_used = result.cost
+    agent.total_tokens_used = result.tokens
+    return str(yaml.safe_dump(
         {"success": result.success, "summary": result_summary(result)},
         sort_keys=False,
     ))
-    if result.chat_id and isinstance(agent, KissWebChatAgent):
-        agent._chat_id = result.chat_id
-    agent.last_run_result = result_yaml
-    agent.budget_used = result.cost
-    agent.total_tokens_used = result.tokens
-    agent.total_steps = result.steps
-    return result_yaml

@@ -21,9 +21,11 @@ own container is counted and removed.
 
 from __future__ import annotations
 
+import select
 import subprocess
 import sys
 from collections.abc import Iterator
+from contextlib import closing, suppress
 
 import docker
 import docker.errors
@@ -36,43 +38,85 @@ from kiss.tests.agents.sorcar.docker_test_containers import (
     is_docker_available,
     remove_new_image_containers,
 )
+from kiss.tests.conftest import source_pinned_env
 
 pytestmark = [
     pytest.mark.slow,
     pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not running"),
 ]
 
-#: Starts a container from a second process and prints its id; the
-#: container is left running so the parent can inspect it.
+#: Starts a container from a second process once a line arrives on its
+#: standard input, prints its id as the only line of its standard output
+#: (anything else it prints goes to standard error), and stays alive until
+#: its standard input ends; the container is left running so the parent can
+#: inspect it.
 _CHILD_SCRIPT = f"""
+import os
+import sys
 from kiss.agents.sorcar.docker_manager import DockerManager
+out = os.fdopen(os.dup(1), "w")
+os.dup2(2, 1)
+sys.stdin.readline()
 mgr = DockerManager({IMAGE!r}, mount_shared_volume=False)
 mgr.open()
-print(mgr.container.id)
+out.write(mgr.container.id + "\\n")
+out.flush()
+sys.stdin.read()
 """
 
 
 @pytest.fixture
 def foreign_container_id() -> Iterator[str]:
-    """The id of a container that another Python process started and owns."""
-    proc = subprocess.run(
-        [sys.executable, "-c", _CHILD_SCRIPT], capture_output=True, text=True,
-        timeout=300, check=True,
-    )
-    container_id = proc.stdout.strip().splitlines()[-1]
-    try:
-        yield container_id
-    finally:
+    """The id of a container that another Python process started and owns.
+
+    The cleanup removes the container whose id the child printed.  When
+    the child timed out, failed or printed no id, it removes the containers
+    carrying the child's owner label (the label is on a container from its
+    creation on) that did not carry it before the child was let open its
+    own: those were left by an earlier process with the same pid and are
+    not the test's.  The child is neither let exit nor reaped before the
+    cleanup, so no other process can take its pid, and with it the label,
+    in between.
+    """
+    with closing(docker.from_env()) as client, subprocess.Popen(
+        [sys.executable, "-c", _CHILD_SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        text=True, env=source_pinned_env(),
+    ) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
+        filters: dict[str, str | list[str] | bool] = {
+            "label": f"{OWNER_LABEL}={owner_label_value().rsplit(':', 1)[0]}:{proc.pid}",
+            "ancestor": IMAGE,
+        }
         try:
-            docker.from_env().api.remove_container(container_id, force=True)
-        except Exception:
-            pass
+            stale = {c.id for c in client.containers.list(all=True, sparse=True, filters=filters)}
+            container_id = ""
+            try:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+                if select.select([proc.stdout], [], [], 300)[0]:
+                    container_id = proc.stdout.readline().strip()
+                assert container_id, "the child printed no container id"
+                yield container_id
+            finally:
+                if container_id:
+                    doomed = [container_id]
+                else:
+                    listed = client.containers.list(all=True, sparse=True, filters=filters)
+                    doomed = [c.id for c in listed if c.id and c.id not in stale]
+                for doomed_id in doomed:
+                    with suppress(docker.errors.NotFound):
+                        client.api.remove_container(doomed_id, force=True)
+        finally:
+            proc.kill()  # the Popen's exit then reaps it
 
 
-def test_open_labels_container_with_this_process(foreign_container_id: str) -> None:
+def test_open_labels_container_with_this_process(
+    foreign_container_id: str, request: pytest.FixtureRequest,
+) -> None:
     """A container this process opens carries ``kiss.owner=host:pid``; a
     container another process opened carries that process's value."""
     client = docker.from_env()
+    request.addfinalizer(client.close)
     before = image_container_ids(client)
     mgr = DockerManager(IMAGE, mount_shared_volume=False)
     try:
@@ -90,10 +134,13 @@ def test_open_labels_container_with_this_process(foreign_container_id: str) -> N
         remove_new_image_containers(client, before)
 
 
-def test_helpers_ignore_containers_of_other_processes(foreign_container_id: str) -> None:
+def test_helpers_ignore_containers_of_other_processes(
+    foreign_container_id: str, request: pytest.FixtureRequest,
+) -> None:
     """``image_container_ids`` counts only this process's containers and
     ``remove_new_image_containers`` leaves the foreign container running."""
     client = docker.from_env()
+    request.addfinalizer(client.close)
     before = image_container_ids(client)
     assert foreign_container_id not in before
     mgr = DockerManager(IMAGE, mount_shared_volume=False)

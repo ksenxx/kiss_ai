@@ -26,12 +26,20 @@ const {
   readyTabId,
   statusMetrics: metrics,
 } = require('./simplify2_harness');
+const {makeRunner} = require('./ui_antipattern_harness');
 
 const VIEWPORT = 500;
 const DEFAULT_HEIGHT = 400;
 
+// Every page built; the runner closes them when each test has ended,
+// pass or fail.
+const windows = [];
+const {test, report} = makeRunner({windows});
+
 function makePage() {
-  return makeHarnessPage({sourceUrl: 'visibletask-main.js'});
+  const page = makeHarnessPage({sourceUrl: 'visibletask-main.js'});
+  windows.push(page.win);
+  return page;
 }
 
 // #output is a VIEWPORT-tall scroller whose children stack by their
@@ -229,6 +237,12 @@ function setHeight(el, h) {
   el.dataset.testHeight = String(h);
 }
 
+// The "Loading next task…" strip shows once the task has taken
+// ADJACENT_LOADER_WAIT_MS (main.js) to load: wait until it does.
+function nextLoaderShows(win) {
+  return new Promise(resolve => win.setTimeout(resolve, 300));
+}
+
 function mainChildren(O) {
   return Array.prototype.filter.call(
     O.children,
@@ -263,9 +277,6 @@ function testPanelNamesTheTaskFillingTheScreen() {
 
   scrollTo(win, O, topOf(O, next));
   assert.strictEqual(shownTask(win), 'Next task', 'top of the next task');
-
-  win.close();
-  console.log('PASS the panel names the task that fills the screen');
 }
 
 // The bottom-most task can never be scrolled to the top of the viewport:
@@ -282,8 +293,6 @@ function testLastTaskNamedWhenScrolledToBottom() {
     'Last task',
     'the panel must name the last task once it owns most of the viewport',
   );
-  win.close();
-  console.log('PASS the last task is named when the scroller hits the bottom');
 }
 
 // The mirror image: a sliver of the last task at the bottom edge must NOT
@@ -299,8 +308,6 @@ function testSliverOfLastTaskDoesNotStealThePanel() {
     'Main task',
     'a 60px sliver must not rename the panel',
   );
-  win.close();
-  console.log('PASS a sliver of the last task does not steal the panel');
 }
 
 // The same clamp exists at the top: a short first task cannot be pushed
@@ -316,8 +323,6 @@ function testFirstTaskNamedWhenScrolledToTop() {
     'First task',
     'the panel must name the first task at the very top',
   );
-  win.close();
-  console.log('PASS the first task is named when the scroller hits the top');
 }
 
 // Every task of the thread tells its own metrics: the status row stays
@@ -338,8 +343,6 @@ function testEveryTaskTellsItsOwnMetrics() {
   scrollTo(win, O, 0);
   assert.strictEqual(shownTask(win), 'Main task');
   assert.deepStrictEqual(metrics(win), MAIN_METRICS);
-  win.close();
-  console.log('PASS every task of the thread tells its own metrics');
 }
 
 // Every region of the thread opens with its own task panel: the tab's
@@ -384,14 +387,12 @@ function testEveryRegionOpensWithItsTaskPanel() {
     null,
     'no fixed task panel sits above the transcript',
   );
-  win.close();
-  console.log('PASS every region of the thread opens with its task panel');
 }
 
 // The thread reads on without a stop: scrolling near the top fetches
 // the previous task before the reader reaches it, near the bottom the
 // next one; a reply without a task closes that end for good.
-function testScrollingNearAnEdgePrefetchesTheNeighbour() {
+async function testScrollingNearAnEdgePrefetchesTheNeighbour() {
   const {win, O, posted, tabId} = setup({});
   const requests = () => posted.filter(m => m.type === 'getAdjacentTask');
   mainChildren(O).forEach(el => setHeight(el, 1000));
@@ -401,6 +402,12 @@ function testScrollingNearAnEdgePrefetchesTheNeighbour() {
     [['next', '50']],
     'near the bottom the next task is fetched',
   );
+  assert.strictEqual(
+    win.document.getElementById('adjacent-loader'),
+    null,
+    'a task that is there at once needs no loading strip',
+  );
+  await nextLoaderShows(win);
   assert.strictEqual(
     O.lastElementChild.id,
     'adjacent-loader',
@@ -452,8 +459,6 @@ function testScrollingNearAnEdgePrefetchesTheNeighbour() {
     [['prev', '49']],
     'the next fetch continues from the oldest task on screen',
   );
-  win.close();
-  console.log('PASS scrolling near an edge prefetches the neighbour');
 }
 
 // A transcript too short to scroll never fires a scroll event: pushing
@@ -483,8 +488,6 @@ function testEdgePushFetchesAtOnce() {
     ['next', 'prev'],
     'one push past the top fetches the previous task at once',
   );
-  win.close();
-  console.log('PASS an edge push fetches the neighbour at once');
 }
 
 // A running task is the newest of its chat: nothing is fetched below it,
@@ -505,8 +508,6 @@ function testRunningTaskHasNoNextTask() {
     ['prev'],
     'the previous task still joins the thread above a running task',
   );
-  win.close();
-  console.log('PASS a running task has no next task');
 }
 
 // A history click lands the reader ON the clicked task: its region is
@@ -543,8 +544,6 @@ function testHistoryClickPinsTheClickedTask() {
   );
   scrollTo(win, O, 0);
   assert.strictEqual(shownTask(win), 'Main task', 'a real scroll ends it');
-  win.close();
-  console.log('PASS a history click pins the clicked task');
 }
 
 // A history row whose chat is not open gets a fresh tab that shows the
@@ -599,8 +598,6 @@ function testHistoryTabSurvivesTheWelcomeReset() {
     'a blank tab shows the welcome screen',
   );
   assert.ok(!O.querySelector('.task-panel'), 'a blank tab has no task panel');
-  win.close();
-  console.log('PASS a history tab survives the daemon welcome reset');
 }
 
 // The daemon echoes every submitted prompt as setTaskText, queued
@@ -641,8 +638,6 @@ function testFollowupEchoDoesNotRenameTheTaskOnScreen() {
   assert.strictEqual(shownTask(win), 'Queued follow-up');
   assert.strictEqual(panelText(), 'Queued follow-up');
   assert.strictEqual(O.querySelectorAll('.task-panel').length, 1);
-  win.close();
-  console.log('PASS a follow-up echo does not rename the task on screen');
 }
 
 // Walking the whole transcript one scroll step at a time: the panel must
@@ -680,13 +675,11 @@ function testPanelAlwaysNamesAnOnScreenTask() {
         '", which is off screen',
     );
   }
-  win.close();
-  console.log('PASS every scroll position names an on-screen task');
 }
 
 // Overscrolling past the end appends a "Loading next task…" strip. That
 // strip is chrome, not transcript, and must not shadow the task under it.
-function testLoaderIsNotTranscript() {
+async function testLoaderIsNotTranscript() {
   const {win, O, posted} = setup({next: ['Last task']});
   setHeight(taskEl(O, 'Last task'), 300);
 
@@ -697,6 +690,7 @@ function testLoaderIsNotTranscript() {
     posted.some(m => m.type === 'getAdjacentTask' && m.direction === 'next'),
     'the overscroll must ask the backend for the following task',
   );
+  await nextLoaderShows(win);
   const loader = win.document.getElementById('adjacent-loader');
   assert.ok(loader && loader.parentNode === O, 'the loader joined #output');
   setHeight(loader, 40);
@@ -707,8 +701,6 @@ function testLoaderIsNotTranscript() {
     'Last task',
     'the loading strip must not shadow the task it is loading past',
   );
-  win.close();
-  console.log('PASS the adjacent-task loading strip is not transcript');
 }
 
 // A transcript shorter than the viewport cannot be scrolled, so splicing
@@ -735,8 +727,6 @@ function testSplicedInTaskRenamesThePanelWithoutAScroll() {
     'Last task',
     'the freshly spliced-in task owns the screen and must be named',
   );
-  win.close();
-  console.log('PASS a spliced-in task renames the panel without a scroll');
 }
 
 // Reading a neighbour is a viewing position, not a change of identity.
@@ -789,8 +779,6 @@ function testTabRoundTripNamesTheTabsOwnTaskAndMetrics() {
     LAST_FIGURES,
     'the neighbour came back with its own figures in its line',
   );
-  win.close();
-  console.log("PASS a tab round trip names the tab's own task and metrics");
 }
 
 // The live task keeps streaming while the reader studies a neighbour.
@@ -833,8 +821,6 @@ function testLiveMetricsDoNotOverrideTheVisibleTask() {
     fresh,
     'the live task keeps its fresh numbers once it is back on screen',
   );
-  win.close();
-  console.log('PASS live metrics do not override the visible task');
 }
 
 // A live event that carries only some of the numbers must not adopt the
@@ -856,8 +842,6 @@ function testPartialLiveMetricsKeepTheLiveTasksOwnNumbers() {
     {tokens: 'Tokens: 1.23K', budget: 'Cost: $1.20', steps: 'Steps: 3'},
     "an event without a step count must not adopt the neighbour's",
   );
-  win.close();
-  console.log('PASS partial live metrics keep the live task’s own numbers');
 }
 
 // Step counting happens on ordinary streaming events, which carry no
@@ -888,8 +872,6 @@ function testLiveStepCountDoesNotRepaintTheNeighboursLine() {
     'Steps: 1',
     'the live task must show its own step count once it is back on screen',
   );
-  win.close();
-  console.log('PASS a live step does not repaint the neighbour’s line');
 }
 
 // Replaying a neighbour's transcript renders that task's steps. It must
@@ -922,13 +904,13 @@ function testAdjacentReplayLeavesTheLiveStepCountAlone() {
     'Steps: 2',
     'the live counter must carry on from its own value',
   );
-  win.close();
-  console.log('PASS an adjacent replay leaves the live step count alone');
 }
 
-// Another tab streaming in the background renders through the very same
-// machinery. It must not touch what the reader is looking at.
-function testHiddenTabStreamLeavesTheVisibleRowAlone() {
+// The reader studies the neighbour of the first tab while a second,
+// hidden tab receives the messages *feedHidden(win, hiddenTabId)* sends.
+// Neither the visible status row nor the neighbour's line may change,
+// and the visible tab's own numbers are back once it is scrolled to.
+function checkHiddenTabLeavesTheVisibleRowAlone(feedHidden) {
   const {win, O} = setupMeteredLast(600);
   const first = win._testApi.getActiveTabId();
   win._testApi.createNewTab();
@@ -938,19 +920,10 @@ function testHiddenTabStreamLeavesTheVisibleRowAlone() {
   setHeight(last, 600);
   scrollToBottom(win, O);
   assert.strictEqual(shownTask(win), 'Last task', 'reading the neighbour');
+  assert.deepStrictEqual(figuresOf(win, last), LAST_FIGURES);
 
-  send(win, {
-    type: 'system_output',
-    tabId: hidden,
-    text: 'the hidden tab talks\n',
-  });
-  send(win, {
-    type: 'usage_info',
-    tabId: hidden,
-    total_tokens: 55555,
-    cost: '9.99',
-    total_steps: 99,
-  });
+  feedHidden(win, hidden);
+  assert.strictEqual(shownTask(win), 'Last task', 'the panel must not move');
   assert.deepStrictEqual(
     metrics(win),
     MAIN_METRICS,
@@ -967,24 +940,28 @@ function testHiddenTabStreamLeavesTheVisibleRowAlone() {
   assert.deepStrictEqual(
     metrics(win),
     MAIN_METRICS,
-    'the visible tab keeps its own numbers while another tab streams',
+    'the visible tab keeps its own numbers',
   );
-  win.close();
-  console.log('PASS a hidden tab’s stream leaves the visible row alone');
 }
 
-// A whole transcript replayed into a hidden tab is the same story at a
-// larger scale.
-function testHiddenTabReplayLeavesTheVisibleRowAlone() {
-  const {win, O} = setupMeteredLast(600);
-  const first = win._testApi.getActiveTabId();
-  win._testApi.createNewTab();
-  const hidden = win._testApi.getActiveTabId();
-  clickTab(win, first);
-  const last = taskEl(O, 'Last task');
-  setHeight(last, 600);
-  scrollToBottom(win, O);
+/** Live output and usage streamed into the hidden tab. */
+function streamIntoHiddenTab(win, hidden) {
+  send(win, {
+    type: 'system_output',
+    tabId: hidden,
+    text: 'the hidden tab talks\n',
+  });
+  send(win, {
+    type: 'usage_info',
+    tabId: hidden,
+    total_tokens: 55555,
+    cost: '9.99',
+    total_steps: 99,
+  });
+}
 
+/** A whole transcript replayed into the hidden tab. */
+function replayIntoHiddenTab(win, hidden) {
   send(win, {
     type: 'task_events',
     tabId: hidden,
@@ -996,26 +973,18 @@ function testHiddenTabReplayLeavesTheVisibleRowAlone() {
       {type: 'system_output', text: 'hidden replay\n'},
     ],
   });
-  assert.strictEqual(shownTask(win), 'Last task', 'the panel must not move');
-  assert.deepStrictEqual(
-    metrics(win),
-    MAIN_METRICS,
-    "a hidden tab's replay must not write on the visible status row",
-  );
-  assert.deepStrictEqual(
-    figuresOf(win, last),
-    LAST_FIGURES,
-    'nor on the line of the neighbour on screen',
-  );
+}
 
-  scrollTo(win, O, 0);
-  assert.deepStrictEqual(
-    metrics(win),
-    MAIN_METRICS,
-    'the visible tab keeps its own numbers after the replay',
-  );
-  win.close();
-  console.log('PASS a hidden tab’s replay leaves the visible row alone');
+// Another tab streaming in the background renders through the very same
+// machinery. It must not touch what the reader is looking at.
+function testHiddenTabStreamLeavesTheVisibleRowAlone() {
+  checkHiddenTabLeavesTheVisibleRowAlone(streamIntoHiddenTab);
+}
+
+// A whole transcript replayed into a hidden tab is the same story at a
+// larger scale.
+function testHiddenTabReplayLeavesTheVisibleRowAlone() {
+  checkHiddenTabLeavesTheVisibleRowAlone(replayIntoHiddenTab);
 }
 
 // A sub-agent's subagentDone closes its tab while it is on screen and
@@ -1098,8 +1067,6 @@ function testSubagentDoneShowsTheParentsOwnNumbers() {
     {tokens: 'Tokens: 111', budget: 'Cost: $1.11', steps: 'Steps: 11'},
     'the tab that came on screen must keep its own numbers',
   );
-  win.close();
-  console.log("PASS a sub-agent's end shows the parent's own numbers");
 }
 
 // With no neighbouring task loaded there is nothing to disambiguate: the
@@ -1108,8 +1075,6 @@ function testPanelUnchangedWithoutAdjacentTasks() {
   const {win, O} = setup({});
   scrollToBottom(win, O);
   assert.strictEqual(shownTask(win), 'Main task');
-  win.close();
-  console.log('PASS the panel is untouched when no neighbour is loaded');
 }
 
 async function main() {
@@ -1139,22 +1104,8 @@ async function main() {
     testSubagentDoneShowsTheParentsOwnNumbers,
     testPanelUnchangedWithoutAdjacentTasks,
   ];
-  const failures = [];
-  for (const t of tests) {
-    try {
-      await t();
-    } catch (e) {
-      failures.push(t.name + ': ' + e.message);
-      console.error('FAIL ' + t.name + ': ' + e.message);
-    }
-  }
-  if (failures.length) {
-    console.error(
-      '\n' + failures.length + ' visible-task label test(s) failed',
-    );
-    process.exit(1);
-  }
-  console.log('\nALL visible-task label tests passed');
+  for (const t of tests) await test(t.name, t);
+  report('visibleTaskLabel');
 }
 
 main().catch(e => {

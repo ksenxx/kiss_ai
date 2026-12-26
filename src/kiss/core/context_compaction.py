@@ -359,7 +359,11 @@ def expand_stubs(
                 f"Argument {key!r} carries a compaction stub inside a longer text; a stub is "
                 "harness bookkeeping, not content.  Pass the text itself (the original of a "
                 "stub is restored only when the whole argument is that stub).")
-        original = table.originals.get(int(head.group(1))) if head.group(1) else None
+        # An id of more digits than the table's newest is none of its ids
+        # (and ``int`` refuses to convert thousands of digits).
+        stub_id = head.group(1) or ""
+        held = 0 < len(stub_id) <= len(str(len(table.originals)))
+        original = table.originals.get(int(stub_id)) if held else None
         if original is None:
             return args, [], (
                 f"Argument {key!r} is a compaction stub that this session's compaction table "
@@ -587,8 +591,10 @@ TURN_REMOVAL_NOTE = (
     "a file again rather than recall it.]"
 )
 """The user note that stands where the removed turns were."""
-TURN_REMOVAL_HEAD = re.compile(r"^\[Harness: the first (\d+) turns of this session were removed")
-"""Recognises an earlier removal's note, which the next removal absorbs."""
+EARLIER_REMOVAL_NOTE = re.compile(
+    re.escape(TURN_REMOVAL_NOTE).replace(r"\{turns\}", "([1-9][0-9]{0,8})")
+)
+"""The whole text of an earlier removal's note, which the next removal absorbs."""
 
 
 def _is_model_item(message: Any) -> bool:
@@ -656,15 +662,16 @@ def plan_turn_removal(conversation: list[Any]) -> TurnRemoval | None:
     stop = starts[len(starts) - KEEP_RECENT_TURNS]
     turns = len(starts) - KEEP_RECENT_TURNS
     # An earlier removal's note just before the first turn is absorbed, so
-    # one note tells how many turns are gone in all.
-    earlier = conversation[start - 1] if start > 0 else None
-    head = (
-        TURN_REMOVAL_HEAD.match(str(earlier.get("content", "")))
-        if isinstance(earlier, dict) else None
-    )
-    if head is not None and isinstance(earlier, dict) and earlier.get("role") == "user":
-        start -= 1
-        turns += int(head.group(1))
+    # one note tells how many turns are gone in all.  Only the whole text of
+    # a note in a user message after the task is one: the task (the first
+    # user message) stays whatever it says, and so does text quoting a note.
+    users = [m for m in conversation[:start] if isinstance(m, dict) and m.get("role") == "user"]
+    if len(users) > 1 and users[-1] is conversation[start - 1]:
+        content = users[-1].get("content")
+        earlier = EARLIER_REMOVAL_NOTE.fullmatch(content) if isinstance(content, str) else None
+        if earlier is not None:
+            start -= 1
+            turns += int(earlier.group(1))
     note = TURN_REMOVAL_NOTE.format(turns=turns)
     removed = sum(_json_chars(item) for item in conversation[start:stop])
     return TurnRemoval(start, stop, turns, removed - len(note), note)

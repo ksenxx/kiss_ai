@@ -6,7 +6,7 @@
 
 Each HTTP emulator answers requests on one handler thread per connection,
 so two requests that touch the same state must not see each other
-half-way.  ``Pause`` (a ``sys.settrace`` hook, nothing replaced) puts the
+half-way.  ``Pause`` (a ``sys.monitoring`` hook, nothing replaced) puts the
 second request inside the first one's window for sure.
 
 The IRC listener helper is served by the test thread itself; its
@@ -20,7 +20,6 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from typing import Any
 
 import pytest
 import requests
@@ -31,12 +30,7 @@ from kiss.tests.agents.third_party_agents.test_muse_connect_flows import (
     _AuthHandler,
     _AuthServer,
 )
-from kiss.tests.server.pause import Pause
-
-
-def _any_call(frame_locals: dict[str, Any]) -> bool:
-    """Match every call of the paused code object."""
-    return True
+from kiss.tests.server.pause import Pause, any_call
 
 
 def test_matrix_registration_reads_its_own_request_body() -> None:
@@ -50,7 +44,7 @@ def test_matrix_registration_reads_its_own_request_body() -> None:
     with (
         recording_server(_AuthHandler, _AuthServer) as server,
         ThreadPoolExecutor(max_workers=1) as pool,
-        Pause(_AuthHandler._register_matrix_client.__code__, _any_call) as pause,
+        Pause(_AuthHandler._register_matrix_client.__code__, any_call) as pause,
     ):
         registration = pool.submit(
             requests.post, f"{server.base_url}/mas/oauth2/registration", json=metadata, timeout=30
@@ -79,6 +73,24 @@ def test_irc_read_lines_names_a_client_that_hung_up() -> None:
             read_lines(conn, "USER ")
 
 
+def test_irc_read_lines_keeps_the_next_line_and_a_split_character() -> None:
+    """Lines one segment carries are read one call each; a split UTF-8 character is whole.
+
+    The helper used to read 4 KB at a time and drop what followed the
+    matching line, and to decode each segment on its own.
+    """
+    with closing(IRCServer()) as server:
+        with (
+            socket.create_connection(("127.0.0.1", server.port), timeout=5) as client,
+            server.accept() as conn,
+        ):
+            client.sendall(b"NICK bot\r\nUSER bot 0 * :Bot\r\nPRIVMSG #c :caf\xc3")
+            assert read_lines(conn, "NICK ") == ["NICK bot"]
+            assert read_lines(conn, "USER ") == ["USER bot 0 * :Bot"]
+            client.sendall(b"\xa9\r\n")
+            assert read_lines(conn, "PRIVMSG ") == ["PRIVMSG #c :café"]
+
+
 def _chatter(client: socket.socket, stop: threading.Event, give_up_at: float) -> None:
     """Send unrelated IRC lines every 10 ms until *stop* or *give_up_at*, then hang up."""
     while not stop.is_set() and time.monotonic() < give_up_at:
@@ -101,14 +113,16 @@ def test_irc_read_lines_gives_up_at_its_deadline_while_the_client_keeps_talking(
             target=_chatter, args=(client, stop, time.monotonic() + 3), daemon=True
         )
         thread.start()
-        try:
-            with server.accept() as conn:
+        with server.accept() as conn:
+            try:
                 started = time.monotonic()
                 with pytest.raises(
                     AssertionError, match=r"no line starting with 'USER ' within 0.3 s"
                 ):
                     read_lines(conn, "USER ", timeout=0.3)
                 assert time.monotonic() - started < 2
-        finally:
-            stop.set()
-            thread.join(timeout=5)
+            finally:
+                # Stopped while *conn* is open: a send never meets a closed peer.
+                stop.set()
+                thread.join(timeout=5)
+        assert not thread.is_alive()

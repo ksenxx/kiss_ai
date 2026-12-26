@@ -17,5 +17,5 @@ gateRegions({
   testFile: ['taskPanelSettingsInfo.test.js', 'taskPanelBudget.test.js'],
   mark: 'taskinfo',
   label: 'task-settings info',
-  targets: [{file: 'main.js', sourceUrl: 'taskinfo-main.js', regions: 8}],
+  targets: [{file: 'main.js', sourceUrl: 'taskinfo-main.js', regions: 9}],
 });

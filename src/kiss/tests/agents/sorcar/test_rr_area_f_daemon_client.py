@@ -65,3 +65,6 @@ class TestResolveAgentPath:
         with pytest.raises(ValueError, match=r"does not exist") as exc:
             resolve_sea_path(str(tmp_path / "absent.py"))
         assert str(exc.value).startswith("SEA ")
+        # A ``~user`` that names no user is a missing file, not a RuntimeError.
+        with pytest.raises(ValueError, match=r"does not exist"):
+            resolve_sea_path("~nosuchuser781243/x_sea.py")

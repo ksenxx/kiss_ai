@@ -45,19 +45,19 @@ from pathlib import Path
 import pytest
 
 from kiss.core.kiss_error import KISSError
-from kiss.core.models import claude_code_model as cc_module
-from kiss.core.models import codex_model as cx_module
-from kiss.core.models.claude_code_model import ClaudeCodeModel, _find_claude_cli
-from kiss.core.models.codex_model import CodexModel, _find_codex_cli
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
+from kiss.core.models.claude_code_model import ClaudeCodeModel
+from kiss.core.models.codex_model import CodexModel
 from kiss.tests.conftest import IS_WINDOWS, install_cli_script, posix_only
 
 _PS = "/bin/ps"
 # Windows has no ``ps``; CIM lists every process with its parent pid.
+# ``Stop`` turns a CIM error into a nonzero exit instead of an empty list.
 _LIST_CHILDREN_PS1 = (
+    "$ErrorActionPreference = 'Stop'; "
     "Get-CimInstance Win32_Process -Filter 'ParentProcessId={me}'"
     " | ForEach-Object ProcessId"
 )
+_LIST_TIMEOUT_SECONDS = 30
 
 
 def install_cli(
@@ -65,13 +65,12 @@ def install_cli(
 ) -> Path:
     """Install an executable stand-in CLI and let the adapter discover it.
 
-    The directory-level ``conftest`` stubs the two locator functions so
-    offline tests can build a command line; restoring the real locator
-    here is what makes the adapter run the script below instead.
+    Put in front of the directory-level ``conftest``'s unscripted
+    stand-ins on ``PATH``, it is what the adapter's lookup finds.
 
     Args:
         tmp_path: The test's temporary directory, which becomes ``PATH``.
-        monkeypatch: The fixture used to set ``PATH`` and restore the locator.
+        monkeypatch: The fixture used to set ``PATH``.
         name: ``"claude"`` or ``"codex"``.
         body: Python source for the stand-in, without a shebang.
 
@@ -83,11 +82,16 @@ def install_cli(
     # Prepended, not replaced: the stand-in still wins the lookup, and the
     # supervisor's Windows tree kill (``taskkill``) stays reachable.
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    if name == "claude":
-        monkeypatch.setattr(cc_module, "_find_claude_cli", _find_claude_cli)
-    else:
-        monkeypatch.setattr(cx_module, "_find_codex_cli", _find_codex_cli)
     return script
+
+
+def cli_model(name: str, timeout: float) -> ClaudeCodeModel | CodexModel:
+    """Build the CLI adapter *name* (``"claude"`` or ``"codex"``) with a turn *timeout*."""
+    return (
+        CodexModel("codex/default", model_config={"timeout": timeout})
+        if name == "codex"
+        else ClaudeCodeModel("cc/opus", model_config={"timeout": timeout})
+    )
 
 
 def child_pids() -> set[int]:
@@ -101,22 +105,26 @@ def child_pids() -> set[int]:
     """
     me = os.getpid()
     if IS_WINDOWS:
-        lister = subprocess.Popen(
-            ["powershell", "-NoProfile", "-Command", _LIST_CHILDREN_PS1.format(me=me)],
-            stdout=subprocess.PIPE,
-            text=True,
-        )
-        listing, _ = lister.communicate()
-        return {int(pid) for pid in listing.split() if pid.isdigit()} - {lister.pid}
-    lister = subprocess.Popen(
-        [_PS, "-o", "pid=,ppid=", "-ax"], stdout=subprocess.PIPE, text=True
-    )
-    listing, _ = lister.communicate()
-    pids: set[int] = set()
-    for line in listing.splitlines():
-        fields = line.split()
-        if len(fields) >= 2 and fields[1].isdigit() and int(fields[1]) == me:
-            pids.add(int(fields[0]))
+        command = ["powershell", "-NoProfile", "-Command", _LIST_CHILDREN_PS1.format(me=me)]
+    else:
+        command = [_PS, "-o", "pid=,ppid=", "-ax"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as lister:
+        try:
+            listing, _ = lister.communicate(timeout=_LIST_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            lister.kill()
+            lister.communicate()
+            raise AssertionError(f"{command[0]} hung listing processes") from None
+    # An empty listing from a failed command would read as "nothing leaked".
+    assert lister.returncode == 0, f"{command[0]} exited {lister.returncode}"
+    if IS_WINDOWS:
+        pids = {int(pid) for pid in listing.split() if pid.isdigit()}
+    else:
+        pids = {
+            int(fields[0])
+            for fields in map(str.split, listing.splitlines())
+            if len(fields) >= 2 and fields[1] == str(me)
+        }
     return pids - {lister.pid}
 
 
@@ -242,6 +250,25 @@ _ONE_EVENT_THEN_QUIET_CLAUDE = """
           flush=True)
     time.sleep(60)
 """
+
+
+def healthy_turn(name: str) -> str:
+    """Return a stand-in CLI body that answers ``hello`` and ends its turn.
+
+    Args:
+        name: ``"claude"`` or ``"codex"``.
+
+    Returns:
+        The body for :func:`install_cli`: the turn's terminal event takes
+        the place of the silence of ``_ONE_EVENT_THEN_QUIET_*``.
+    """
+    if name == "codex":
+        return _ONE_EVENT_THEN_QUIET_CODEX.replace(
+            "time.sleep(60)", 'print(json.dumps({"type": "turn.completed"}), flush=True)'
+        )
+    return _ONE_EVENT_THEN_QUIET_CLAUDE.replace(
+        "time.sleep(60)", 'print(json.dumps({"type": "result"}), flush=True)'
+    )
 
 
 class TestC2ProcessAndDescriptorLeaks:
@@ -379,34 +406,14 @@ class TestC5StalledPromptWrite:
     the Stop button can be observed, because both are only polled while
     reading the child's *output*.
     """
-    _BIG_PROMPT = "x" * 4_000_000
-
-    @staticmethod
-    def _model(name: str, timeout: int) -> ClaudeCodeModel | CodexModel:
-        """Build the adapter under test with the given turn timeout."""
-        return (
-            CodexModel("codex/default", model_config={"timeout": timeout})
-            if name == "codex"
-            else ClaudeCodeModel("cc/opus", model_config={"timeout": timeout})
-        )
 
     @pytest.mark.parametrize("name", ["codex", "claude"])
     def test_a_prompt_that_fits_the_pipe_still_completes_the_turn(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
     ) -> None:
         """The bounded write must not disturb an ordinary, healthy turn."""
-        # Healthy: the turn's terminal event takes the place of the silence.
-        body = (
-            _ONE_EVENT_THEN_QUIET_CODEX.replace(
-                "time.sleep(60)", 'print(json.dumps({"type": "turn.completed"}), flush=True)'
-            )
-            if name == "codex"
-            else _ONE_EVENT_THEN_QUIET_CLAUDE.replace(
-                "time.sleep(60)", 'print(json.dumps({"type": "result"}), flush=True)'
-            )
-        )
-        install_cli(tmp_path, monkeypatch, name, body)
-        model = self._model(name, timeout=20)
+        install_cli(tmp_path, monkeypatch, name, healthy_turn(name))
+        model = cli_model(name, timeout=20)
         model.initialize("hi")
 
         before_pids = child_pids()

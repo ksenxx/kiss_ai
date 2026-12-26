@@ -1178,6 +1178,16 @@ function runRowChangedBeforeItsAnswer() {
   assert.deepStrictEqual(texts(p.doc), ['B']);
   assert.strictEqual(addBox(p), '', 'BUG: the draft of a deleted promptlet is back');
   p.win.close();
+  // A draft that waited for another row's editor takes it when that
+  // editor closes with an unchanged Save, as with Cancel (P263-16).
+  p = panelOf(['A', 'B']);
+  p.save(0, 'X');
+  click(p.win, rows(p.doc)[1].querySelector('.sidebar-item-edit'));
+  p.refuse(['A', 'B']);
+  key(p.win, editor(rows(p.doc)[1]), 'Enter');
+  assert.strictEqual(editors(p), 1, 'BUG: the refused draft stays hidden');
+  assert.strictEqual(editor(rows(p.doc)[0]).value, 'X');
+  p.win.close();
   // An error is no answer to an edit whose result said it was made:
   // its text is not a draft to hand back when an editor closes.
   p = panelOf(['A', 'B']);

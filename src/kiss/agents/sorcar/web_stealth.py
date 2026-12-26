@@ -79,7 +79,18 @@ accepted: the site answers every page opened cold with the check and
 remembers the browser for it, and serves the same page to a browser that
 opened its front page first (:func:`front_page_url`) -- unless that
 browser reports UTC, a server's timezone, from an address in Iowa
-(:func:`browser_timezone`).  Four groups of helpers, all consumed by
+(:func:`browser_timezone`).  On 24 Dec 2026 medium.com answered pages
+opened in a fresh browser with Cloudflare's block page (HTTP 403,
+"Sorry, you have been blocked"), which the tool waited on for 12 s and
+reported as final.  It is not: the page carries Cloudflare's Precursor
+script, which is given a ``cf_clearance`` cookie, and the page asked for
+again with it is the ordinary challenge, mostly the block page once
+more with a newer clearance, and then the content -- what a person gets
+by opening the page again (:func:`untried_clearance`).  justia.com's
+block page, new that day and shown to an un-automated Google Chrome
+too, came back with its clearance unchanged: it is reported after a
+5 s wait with advice that names no check to complete
+(:func:`block_advice`).  Four groups of helpers, all consumed by
 :mod:`kiss.agents.sorcar.web_use_tool`:
 
 * **Engine**: :func:`playwright_api` prefers Patchright, a patched
@@ -103,7 +114,9 @@ browser reports UTC, a server's timezone, from an address in Iowa
   :func:`press_and_hold_box` / :func:`press_and_hold_full` describing
   how each vendor's page is waited on and pressed, and
   :func:`front_page_url` / :func:`perimeterx_cookies` /
-  :data:`FORGET_PERIMETERX_JS` how HUMAN's check is started over.
+  :data:`FORGET_PERIMETERX_JS` how HUMAN's check is started over, and
+  :func:`untried_clearance` when a page Cloudflare blocked is asked for
+  again.
 """
 
 from __future__ import annotations
@@ -135,9 +148,14 @@ from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse, urlsplit
 
 from kiss.agents.sorcar import http_deadline
-from kiss.core import guest, user_context
+from kiss.core import user_context
 from kiss.core.locked import locked
-from kiss.core.processes import exited_unreaped, pid_handed_on, terminate_process_group
+from kiss.core.processes import (
+    child_environ,
+    exited_unreaped,
+    pid_handed_on,
+    terminate_process_group,
+)
 from kiss.core.tool_interrupt import call_without_injection, raise_if_interrupted
 
 logger = logging.getLogger(__name__)
@@ -189,7 +207,12 @@ def playwright_api() -> ModuleType:
 _DRIVER_START = threading.local()
 
 
-def start_driver(start: Callable[[], Any], env: dict[str, str]) -> Any:
+def start_driver(
+    start: Callable[[], Any],
+    env: dict[str, str],
+    command: Callable[[list[str], dict[str, str]], tuple[list[str], dict[str, str], str | None]]
+    | None = None,
+) -> Any:
     """Call *start*, the ``start`` of a sync Playwright manager, so that its driver gets *env*.
 
     The package starts its Node driver with a copy of this process's
@@ -198,30 +221,40 @@ def start_driver(start: Callable[[], Any], env: dict[str, str]) -> Any:
     keys, and its temporary files (downloads, a profile it makes itself)
     belong in the guest's store, which it finds through ``TMPDIR``; the
     browser the driver launches inherits what the driver has unless the
-    launch names an environment.
+    launch names an environment.  A guest's driver is also not started
+    as the package starts it: *command* turns that start into one
+    inside the guest's sandbox (:func:`kiss.core.guest.browser_command`).
 
     Args:
         start: Starts the driver on the calling thread and returns the
             Playwright object.
         env: The driver's complete environment; the variables the
             package adds for its driver are added to it.
+        command: Given the command the package starts its driver with
+            and that environment, returns the command and the
+            environment to start instead and the folder to start it in
+            (``None``: this process's).  ``None`` starts the driver as
+            the package does.
 
     Returns:
         What *start* returned.
 
     Raises:
-        RuntimeError: The driver started without taking *env* (a layout
-            of the package this module does not know): the caller must
-            stop it.
+        RuntimeError: The driver started without taking *env* or
+            *command* (a layout of the package this module does not
+            know): the caller must stop it.
     """
     _DRIVER_START.env = env
+    _DRIVER_START.command = command
     try:
         playwright = start()
-        if _DRIVER_START.env is not None:
-            raise RuntimeError("the Playwright driver did not take the environment it was given")
+        if _DRIVER_START.env is not None or _DRIVER_START.command is not None:
+            raise RuntimeError(
+                "the Playwright driver did not take the environment and the command it was given"
+            )
         return playwright
     finally:
-        _DRIVER_START.env = None
+        _DRIVER_START.env = _DRIVER_START.command = None
 
 
 def _hand_drivers_their_environment(api: ModuleType) -> None:
@@ -231,16 +264,53 @@ def _hand_drivers_their_environment(api: ModuleType) -> None:
     environment with (:func:`playwright_api` calls this once per
     process): a start made through :func:`start_driver` gets that call's
     environment plus what the package itself sets for its driver, every
-    other start what it got before.
+    other start what it got before.  The transport's ``asyncio``, whose
+    ``create_subprocess_exec`` starts the driver, is wrapped the same
+    way for the command of such a start (:class:`_DriverSpawner`).
     """
     pkg = api.__name__.split(".")[0]
     try:
         transport = import_module(f"{pkg}._impl._transport")
         original = transport.get_driver_env
+        spawner = _DriverSpawner(transport.asyncio)
     except (ImportError, AttributeError):  # pragma: no cover — another API layout
         logger.debug("No driver environment to hand over in %s", pkg, exc_info=True)
         return
     setattr(transport, "get_driver_env", partial(_driver_env, original))
+    setattr(transport, "asyncio", spawner)
+
+
+class _DriverSpawner:
+    """``asyncio`` as the package's transport names it, but for the start of a driver.
+
+    Everything is asyncio's own.  ``create_subprocess_exec``, which the
+    transport starts its driver with, starts what the command of
+    :func:`start_driver` makes of that start when the calling thread
+    has one, and what it was asked to start otherwise.
+    """
+
+    def __init__(self, real: ModuleType) -> None:
+        self._real = real
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    async def create_subprocess_exec(self, *argv: str, **options: Any) -> Any:
+        """``asyncio.create_subprocess_exec``, for the command :func:`start_driver` names.
+
+        Args:
+            *argv: The driver and its arguments.
+            **options: As for ``asyncio.create_subprocess_exec``.
+
+        Returns:
+            The started process.
+        """
+        command = getattr(_DRIVER_START, "command", None)
+        if command is None:
+            return await self._real.create_subprocess_exec(*argv, **options)
+        _DRIVER_START.command = None
+        words, options["env"], options["cwd"] = command(list(argv), options.get("env") or {})
+        return await self._real.create_subprocess_exec(*words, **options)
 
 
 def _driver_env(packages: Callable[[], dict[str, str]]) -> dict[str, str]:
@@ -282,23 +352,46 @@ class _DispatcherGuard:
     never restored): sync calls on one object can overlap across
     greenlets -- an event handler's call while a navigation is pending
     -- and finish in any order, so a per-call swap would leak.
+
+    The call given up that way leaves its task on the loop, which from
+    then on reports through :func:`_log_given_up`.
     """
 
-    __slots__ = ("_fiber",)
+    __slots__ = ("_fiber", "_loop")
 
-    def __init__(self, fiber: object) -> None:
+    def __init__(self, fiber: object, loop: Any) -> None:
         self._fiber = fiber
+        self._loop = loop
 
     def switch(self, *args: object, **kwargs: object) -> object:
         """Run the dispatcher; raise instead of returning once it has finished."""
         fiber: object = self._fiber
         result = fiber.switch(*args, **kwargs)  # type: ignore[attr-defined]
         if getattr(fiber, "dead", False):
+            self._loop.set_exception_handler(_log_given_up)
             raise _sync_api_error(DRIVER_EXITED_MESSAGE)
         return result
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._fiber, name)
+
+
+def _log_given_up(loop: object, context: dict[str, Any]) -> None:
+    """Exception handler of a sync API loop whose driver has exited: a debug line.
+
+    The call under which the dispatcher finished is given up with its
+    task still on the loop: failed with the closed pipe before anybody
+    was switched to for its result, or pending for good.  asyncio reports
+    such a task when it is collected (``Task exception was never
+    retrieved``, ``Task was destroyed but it is pending!``): an ERROR in
+    the log of whatever the process is doing by then, for an exit the
+    caller has been told of.
+    """
+    logger.debug(
+        "Left by the exited Playwright driver: %s",
+        context.get("message"),
+        exc_info=context.get("exception"),
+    )
 
 
 def _sync_api_error(message: str) -> Exception:
@@ -320,6 +413,15 @@ def _guard_sync_api_against_dead_driver(api: ModuleType) -> None:
     request) and every later one hangs the calling thread for good,
     which no watchdog on the browser process can unwedge.  Applied once
     per process; the tool then discards the dead driver and relaunches.
+
+    A call is refused the same way while the loop is open but does not
+    run on the calling thread.  A Stop raised in the loop's frames ends
+    the loop, and the sync API (1.64) would run it again for the next
+    call, on whatever the Stop left of it: the call a ``finally`` of the
+    stopped one makes then waits for good when the Stop took the wakeup
+    of the driver's pipe reader.  A call from another thread cannot
+    switch to the greenlet, and the sync API leaves that thread with
+    the loop as its running one.  A closed loop refuses the call itself.
     """
     pkg = api.__name__.split(".")[0]
     try:
@@ -333,9 +435,13 @@ def _guard_sync_api_against_dead_driver(api: ModuleType) -> None:
 
     def _sync(self: object, coro: object) -> object:
         fiber = self._dispatcher_fiber  # type: ignore[attr-defined]
+        loop = self._loop  # type: ignore[attr-defined]
         if not isinstance(fiber, _DispatcherGuard):
-            fiber = self._dispatcher_fiber = _DispatcherGuard(fiber)  # type: ignore[attr-defined]
-        if getattr(fiber, "dead", False):
+            fiber = _DispatcherGuard(fiber, loop)
+            self._dispatcher_fiber = fiber  # type: ignore[attr-defined]
+        here = threading.get_ident()
+        left = not loop.is_closed() and getattr(loop, "_thread_id", here) != here
+        if left or getattr(fiber, "dead", False):
             close = getattr(coro, "close", None)
             if close is not None:
                 close()
@@ -458,7 +564,9 @@ exit 1
 """
 
 
-def external_app_guard(unattended: bool, shim_dir: Path) -> dict[str, str]:
+def external_app_guard(
+    unattended: bool, shim_dir: Path, path: str | None = None
+) -> dict[str, str]:
     """Return the environment changes that keep a Chromium launch from asking about app links.
 
     An *unattended* browser (headless, headed on an Xvfb display nobody
@@ -469,9 +577,17 @@ def external_app_guard(unattended: bool, shim_dir: Path) -> dict[str, str]:
     nobody answers, which takes every click and key from the page.
     Sign-in pages offer to go on in the browser instead.
 
+    A stand-in that cannot be written is logged for the user the
+    calling code runs for (:mod:`kiss.core.user_context`): with the
+    directory and the error's text for the owner, with the length of
+    the one and the kind of the other for a guest, whose directory is
+    in the guest's store.
+
     Args:
         unattended: True when no human watches the browser's own window.
         shim_dir: Directory that holds the stand-in, created when missing.
+        path: The ``PATH`` the directory goes first on; ``None`` for
+            this process's.  A guest's browser has one of its own.
 
     Returns:
         ``{"PATH": ...}`` to merge into the browser's environment, or
@@ -485,12 +601,14 @@ def external_app_guard(unattended: bool, shim_dir: Path) -> dict[str, str]:
     try:
         _install_stand_in(shim_dir / "xdg-settings")
     except OSError as exc:
+        folder = str(shim_dir)
         logger.warning(
             "browser: no xdg-settings stand-in in %s, a link to a desktop "
-            "application may block its page: %s", shim_dir, exc,
+            "application may block its page: %s",
+            user_context.log_text(folder, len(folder)), user_context.log_error(exc),
         )
         return {}
-    return {"PATH": os.pathsep.join([str(shim_dir), os.environ.get("PATH") or os.defpath])}
+    return {"PATH": os.pathsep.join([str(shim_dir), path or os.environ.get("PATH") or os.defpath])}
 
 
 def _install_stand_in(shim: Path) -> None:
@@ -684,7 +802,10 @@ _TIMEZONE_CACHE_SECS = 24 * 3600.0
 # How long "nobody could tell" is believed: the network may be back.
 _TIMEZONE_RETRY_SECS = 600.0
 _ZONE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){1,2}")
-_TIMEZONE_LOCK = threading.Lock()
+# Held for a whole lookup, so that the launches of other tasks wait for its
+# answer instead of asking too; an ``RLock`` for the owner check of
+# :func:`~kiss.core.locked.locked`.
+_TIMEZONE_LOCK = threading.RLock()
 # This process's answer (``None``: nobody could tell) and the
 # ``time.monotonic()`` until which it is believed; ``None`` before the
 # first one.
@@ -784,6 +905,7 @@ def _remember_timezone(cache: Path, zone: str) -> None:
             scratch.unlink(missing_ok=True)
 
 
+@locked(_TIMEZONE_LOCK)
 def browser_timezone(cache: Path | None = None) -> str | None:
     """Return the timezone to launch Chromium in, or ``None`` for the machine's own.
 
@@ -800,6 +922,11 @@ def browser_timezone(cache: Path | None = None) -> str | None:
     for ten minutes) and given to Chromium through ``TZ``.  A machine with
     a zone of its own keeps it: that is a person's setting.
 
+    Task threads launching browsers at once make one lookup: the others
+    wait for its answer, taking the lock in slices
+    (:func:`~kiss.core.locked.locked`), so a Stop ends a waiting launch
+    while the lookup is still under way.
+
     Args:
         cache: File remembering the answer between processes (JSON), or
             ``None`` to remember it in this process only.
@@ -812,17 +939,16 @@ def browser_timezone(cache: Path | None = None) -> str | None:
     global _TIMEZONE
     if not machine_clock_is_utc():
         return None
-    with _TIMEZONE_LOCK:
-        now = time.monotonic()
-        if _TIMEZONE is None or now >= _TIMEZONE[1]:
-            zone = _cached_timezone(cache) if cache is not None else None
-            if zone is None:
-                zone = _lookup_timezone()
-                if zone is not None and cache is not None:
-                    _remember_timezone(cache, zone)
-            believed = _TIMEZONE_RETRY_SECS if zone is None else _TIMEZONE_CACHE_SECS
-            _TIMEZONE = (zone, now + believed)
-        return _TIMEZONE[0]
+    now = time.monotonic()
+    if _TIMEZONE is None or now >= _TIMEZONE[1]:
+        zone = _cached_timezone(cache) if cache is not None else None
+        if zone is None:
+            zone = _lookup_timezone()
+            if zone is not None and cache is not None:
+                _remember_timezone(cache, zone)
+        believed = _TIMEZONE_RETRY_SECS if zone is None else _TIMEZONE_CACHE_SECS
+        _TIMEZONE = (zone, now + believed)
+    return _TIMEZONE[0]
 
 
 # ---------------------------------------------------------------------------
@@ -830,9 +956,8 @@ def browser_timezone(cache: Path | None = None) -> str | None:
 # ---------------------------------------------------------------------------
 
 _XVFB_LOCK = threading.RLock()
-# The running Xvfb of each user of this process, by the user's address
-# (``""`` for the owner): the wrapper's process and the display's name.
-_XVFB: dict[str, tuple[subprocess.Popen[bytes], str]] = {}
+_XVFB_PROC: subprocess.Popen[bytes] | None = None
+_XVFB_DISPLAY: str | None = None
 _XVFB_START_TIMEOUT_SECS = 15.0
 # One blocking slice of the caller's wait for the display: where its Stop lands.
 _XVFB_WAIT_SLICE_SECS = 0.1
@@ -850,18 +975,19 @@ _XVFB_WRAPPER = (
 
 
 def virtual_display() -> str | None:
-    """Return the ``DISPLAY`` of the calling user's Xvfb in this process, starting it on demand.
+    """Return the ``DISPLAY`` of a process-wide Xvfb, starting it on demand.
 
     Chromium's headless mode is what most bot-protection vendors detect
     first, so on Linux the tool runs a *headed* Chromium on an invisible
     X server instead.  One Xvfb is shared by every browser this process
-    launches for one user and is torn down at interpreter exit (or, if
-    the process is killed, by the wrapper shell loop within two seconds).
-    A guest of the machine (:mod:`kiss.core.user_context`) has an Xvfb
-    of their own, started as a helper of the daemon
-    (:func:`kiss.core.guest.helper`): the windows of one X display share
-    its clipboard and can read each other.  On 5 Dec 2026 a Chromium
-    pasted what another Chromium on the same Xvfb had copied.
+    launches and is torn down at interpreter exit (or, if the process is
+    killed, by the wrapper shell loop within two seconds).
+    A guest of the machine (:mod:`kiss.core.user_context`) has no
+    display: the windows of one X display share its clipboard and can
+    read each other (on 5 Dec 2026 a Chromium pasted what another
+    Chromium on the same Xvfb had copied), and a guest's browser runs
+    inside the guest's sandbox (:func:`kiss.core.guest.browser_command`),
+    which reaches no X server.
 
     The browser tools call this on the task thread, where the runner's
     Stop is an exception raised at any check point of the bytecode:
@@ -876,20 +1002,18 @@ def virtual_display() -> str | None:
 
     Returns:
         A display name such as ``":1"``, or ``None`` when this is not
-        Linux or the ``Xvfb`` binary is not installed (the caller then
-        falls back to real headless mode).
+        Linux, the ``Xvfb`` binary is not installed or the caller runs
+        for a guest (the caller then falls back to real headless mode).
 
     Raises:
         ToolCallInterrupted: When the calling thread's tool call was
             interrupted while the display was starting.
     """
+    if user_context.current() is not None:
+        return None
     abandoned = threading.Event()
     provided: queue.SimpleQueue[str | BaseException | None] = queue.SimpleQueue()
-    provider = threading.Thread(
-        target=_provide_display,
-        args=(provided, abandoned, user_context.current()),
-        daemon=True,
-    )
+    provider = threading.Thread(target=_provide_display, args=(provided, abandoned), daemon=True)
     try:
         # The start waits on the one Python-level lock of this wait: a Stop
         # raised as it takes that lock would leave the thread never run.
@@ -930,30 +1054,25 @@ def _await_display(
 
 
 def _provide_display(
-    provided: queue.SimpleQueue[str | BaseException | None],
-    abandoned: threading.Event,
-    user: user_context.UserContext | None,
+    provided: queue.SimpleQueue[str | BaseException | None], abandoned: threading.Event
 ) -> None:
-    """Thread body of :func:`virtual_display`: queue the display of *user* on *provided*.
+    """Thread body of :func:`virtual_display`: queue the shared display on *provided*.
 
     Args:
         provided: Receives the display, ``None``, or the error raised.
         abandoned: Set once the caller stopped waiting.
-        user: The guest the caller runs for; ``None`` for the owner.
     """
     try:
         with _XVFB_LOCK:
-            display = _shared_display(abandoned, user)
+            display = _shared_display(abandoned)
     except BaseException as error:  # the caller's to report
         provided.put(error)
     else:
         provided.put(display)
 
 
-def _shared_display(
-    abandoned: threading.Event, user: user_context.UserContext | None
-) -> str | None:
-    """Return the display of the running Xvfb of *user*, starting one when none runs.
+def _shared_display(abandoned: threading.Event) -> str | None:
+    """Return the display of the running Xvfb, starting one when none runs.
 
     Called with ``_XVFB_LOCK`` held, on the thread of :func:`_provide_display`.
 
@@ -961,21 +1080,19 @@ def _shared_display(
         abandoned: Set once the caller of :func:`virtual_display` stopped
             waiting: no Xvfb is started for it, and one that has not
             reported its display yet is given up.
-        user: The guest whose display it is; ``None`` for the owner's.
 
     Returns:
         What :func:`virtual_display` returns.
     """
-    name = "" if user is None else user.user
-    running = _XVFB.get(name)
-    if running is not None and not exited_unreaped(running[0]):
-        return running[1]
-    exited = _XVFB.pop(name, None)
-    if exited is not None and not pid_handed_on(exited[0]):
+    global _XVFB_PROC, _XVFB_DISPLAY
+    if _XVFB_PROC is not None and not exited_unreaped(_XVFB_PROC):
+        return _XVFB_DISPLAY
+    exited, _XVFB_PROC, _XVFB_DISPLAY = _XVFB_PROC, None, None
+    if exited is not None and not pid_handed_on(exited):
         # A wrapper killed from outside could not take its Xvfb along.  Only
         # watched here, it is not reaped yet, so its group id still names that
         # group (one somebody else reaped is forgotten without a signal).
-        terminate_process_group(exited[0])
+        terminate_process_group(exited)
     if abandoned.is_set() or not sys.platform.startswith("linux") or shutil.which("Xvfb") is None:
         return None
     read_fd = write_fd = -1
@@ -984,18 +1101,15 @@ def _shared_display(
     try:
         try:
             read_fd, write_fd = os.pipe()
-            # A helper of the daemon whoever it is for: the command is this
-            # module's own, and a guest's gets none of the machine's API keys.
-            with user_context.use(user), guest.helper():
-                proc = subprocess.Popen(
-                    ["sh", "-c", _XVFB_WRAPPER, "xvfb", str(os.getpid()), str(write_fd)],
-                    pass_fds=(write_fd,),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                    env=guest.helper_env(),
-                )
+            proc = subprocess.Popen(
+                ["sh", "-c", _XVFB_WRAPPER, "xvfb", str(os.getpid()), str(write_fd)],
+                pass_fds=(write_fd,),
+                env=child_environ(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
             # Forgotten before it is closed: after an error at the close, the
             # ``finally`` must not close a number that may be another thread's by then.
             fd, write_fd = write_fd, -1
@@ -1007,17 +1121,18 @@ def _shared_display(
             logger.warning("could not start Xvfb; falling back to headless", exc_info=True)
             return None
         if display is not None:
-            _XVFB[name] = (proc, display)
+            _XVFB_DISPLAY = display
+            _XVFB_PROC = proc
     finally:
         # Both pipe ends are ours to close whether or not Popen raised.
         if write_fd >= 0:
             os.close(write_fd)
         if read_fd >= 0:
             os.close(read_fd)
-        if proc is not None and name not in _XVFB and not pid_handed_on(proc):
+        if proc is not None and _XVFB_PROC is not proc and not pid_handed_on(proc):
             # Timed out, abandoned, failed or exited: the wrapper (and its
-            # Xvfb) must not outlive this call unowned, since ``_XVFB``
-            # does not hold it and nothing could reap it.  A wrapper that
+            # Xvfb) must not outlive this call unowned, since ``_XVFB_PROC``
+            # is still ``None`` and nothing could reap it.  A wrapper that
             # ``_read_display_number`` saw exit was only watched, not reaped:
             # its group id is still its own, and what it left running in the
             # group (its Xvfb, when it was killed from outside) goes too.
@@ -1067,16 +1182,16 @@ def _read_display_number(
 
 
 def stop_virtual_display() -> None:
-    """Stop every Xvfb of this process (the owner's and each guest's), if any is running.
+    """Stop the process-wide Xvfb, if one is running.
 
     Registered once with :mod:`atexit` at import; also callable directly so
-    a test or a long-lived daemon can release the X servers early.  The
+    a test or a long-lived daemon can release the X server early.  The
     next :func:`virtual_display` call starts a fresh one.
     """
+    global _XVFB_PROC, _XVFB_DISPLAY
     with _XVFB_LOCK:
-        running = list(_XVFB.values())
-        _XVFB.clear()
-    for proc, _display in running:
+        proc, _XVFB_PROC, _XVFB_DISPLAY = _XVFB_PROC, None, None
+    if proc is not None:
         terminate_process_group(proc)
 
 
@@ -1180,6 +1295,10 @@ def typing_duration_secs(chunks: list[tuple[str, int]]) -> float:
 # or "You don't have permission" appears in ordinary articles and must not
 # trigger the challenge wait.
 CLOUDFLARE_CHALLENGE = "Cloudflare challenge"
+# Cloudflare's answer to a request a firewall rule of the site denies:
+# HTTP 403, title "Attention Required! | Cloudflare", heading "Sorry, you
+# have been blocked".  Nothing on it can be pressed or completed.
+CLOUDFLARE_BLOCK = "Cloudflare block"
 ANUBIS_CHECK = "Anubis proof-of-work check"
 PERIMETERX_CHECK = "PerimeterX press-and-hold check"
 # AWS WAF's two interstitials (https://docs.aws.amazon.com/waf/latest/developerguide/waf-captcha-and-challenge-actions.html):
@@ -1198,7 +1317,7 @@ STACK_OVERFLOW_CAPTCHA = "Stack Overflow 'Human verification' CAPTCHA"
 REDDIT_BLOCK = "Reddit network-policy block"
 
 _TITLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Cloudflare block", re.compile(r"^Attention Required! \| Cloudflare$", re.I)),
+    (CLOUDFLARE_BLOCK, re.compile(r"^Attention Required! \| Cloudflare$", re.I)),
     (CLOUDFLARE_CHALLENGE, re.compile(r"^Just a moment\.\.\.$", re.I)),
     (ANUBIS_CHECK, re.compile(r"^Making sure you're not a bot!?$", re.I)),
     ("Akamai block", re.compile(r"^Access Denied$", re.I)),
@@ -1220,8 +1339,11 @@ _BODY_PATTERNS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"IP address:", re.I),
     ),
     (
-        "Cloudflare block",
-        re.compile(r"Sorry, you have been blocked", re.I),
+        # The headline opens the block page's text.  Further down it is a
+        # quotation: Google's results for a search on the wording were
+        # taken for the block page on 24 Dec 2026.
+        CLOUDFLARE_BLOCK,
+        re.compile(r"^\s*Sorry, you have been blocked", re.I),
         re.compile(r"Ray ID|Cloudflare", re.I),
     ),
     (
@@ -1390,6 +1512,13 @@ _ANUBIS_WAIT_SECS = 45.0
 # puzzle stays until a person solves it.  A short grace for a page in
 # the middle of reloading itself, then it is reported.
 _PUZZLE_WAIT_SECS = 3.0
+# Cloudflare's block page shows nothing that changes, but the script it
+# carries (Precursor, JavaScript Detections before it) reports to
+# Cloudflare and may be given a clearance cookie, with which the page is
+# asked for again (:func:`untried_clearance`).  When a cookie came, it
+# followed the page within 0.25 s (20 loads, 24 Dec 2026); the wait is
+# for that cookie alone, with room for a slow answer.
+_BLOCK_WAIT_SECS = 5.0
 
 
 def challenge_wait_secs(vendor: str) -> float:
@@ -1400,16 +1529,73 @@ def challenge_wait_secs(vendor: str) -> float:
 
     Returns:
         Seconds; longer for Anubis, whose proof-of-work is CPU-bound,
-        shorter for AWS WAF's puzzle, which no wait clears, none for
-        Reddit's static 403 page.
+        shorter for AWS WAF's puzzle, which no wait clears, and for
+        Cloudflare's block page, where only a clearance cookie is
+        waited for, none for Reddit's static 403 page.
     """
     if vendor == ANUBIS_CHECK:
         return _ANUBIS_WAIT_SECS
     if vendor == AWS_WAF_CAPTCHA:
         return _PUZZLE_WAIT_SECS
+    if vendor == CLOUDFLARE_BLOCK:
+        return _BLOCK_WAIT_SECS
     if vendor == REDDIT_BLOCK:
         return 0.0
     return _CHALLENGE_WAIT_SECS
+
+
+# The cookie in which Cloudflare keeps what a browser has been cleared
+# for (https://developers.cloudflare.com/cloudflare-challenges/concepts/clearance/).
+CLEARANCE_COOKIE = "cf_clearance"
+# How many clearances one blocked page is asked for again with in all.  A
+# blog that medium.com hosts took three (24 Dec 2026), and a request can go
+# out with the clearance the page was itself answered on, before the
+# page's script was given its own: one more for each.
+_BLOCK_REOPENS = 6
+# ... and how many of them in a row the block page may answer.  On
+# medium.com it answered none of the requests made with a new clearance
+# (eight browsers), and Precursor is given a new clearance every time it
+# runs: the first limit alone would ask a page that stays blocked six times.
+_BLOCK_REPEATS = 2
+
+
+def untried_clearance(cookies: list[dict[str, Any]], tried: set[str], repeats: int) -> str | None:
+    """Return the Cloudflare clearance a blocked page has not been asked for with, if any.
+
+    Cloudflare's block page is not always its last word.  The page can
+    carry Cloudflare's Precursor script, whose results "can update
+    session state stored in the cf_clearance cookie"
+    (https://developers.cloudflare.com/cloudflare-challenges/precursor/),
+    and nothing on it reloads.  Asked for again with that cookie,
+    medium.com answered with the ordinary managed challenge; the form
+    the solved challenge posts, with a clearance of its own, mostly with
+    the block page once more, whose script was given a third clearance;
+    and the request with that one with the content (in five fresh
+    browsers of five, after one or two such requests, 24 Dec 2026).  A
+    block that stays sets no clearance (medicalcollegekolkata.in) or
+    comes back with the same one (justia.com, four requests in 100 s):
+    asking again changes nothing, and the two limits end it for a page
+    that would hand out a new clearance every time.
+
+    Args:
+        cookies: The browser's cookies for the blocked page, as
+            Playwright lists them (``name`` and ``value`` keys).
+        tried: The clearances the page has been asked for with already.
+        repeats: How many of the last of those requests, in a row, the
+            block page answered.
+
+    Returns:
+        The value of a ``cf_clearance`` cookie that is not in *tried*,
+        or ``None`` when there is none, when the block page answered
+        :data:`_BLOCK_REPEATS` requests in a row, or when
+        :data:`_BLOCK_REOPENS` clearances have been tried.
+    """
+    if repeats >= _BLOCK_REPEATS or len(tried) >= _BLOCK_REOPENS:
+        return None
+    for cookie in cookies:
+        if cookie.get("name") == CLEARANCE_COOKIE and cookie.get("value") not in tried:
+            return str(cookie.get("value"))
+    return None
 
 
 def press_hold_secs(vendor: str) -> float:
@@ -1475,6 +1661,11 @@ _SHOW_BROWSER_ADVICE = (
     "for the same information."
 )
 _BLOCK_ADVICE: dict[str, str] = {
+    CLOUDFLARE_BLOCK: (
+        "Cloudflare denies the request under a firewall rule of the site's owner, often "
+        "for this network's IP address, and the page has no check a person could "
+        "complete. Use another source for the same information."
+    ),
     REDDIT_BLOCK: (
         "Reddit refuses this network's IP address for visitors who are not logged in, "
         "on every reddit.com host (old.reddit.com and the .json API included), which no "
@@ -1498,8 +1689,9 @@ def block_advice(vendor: str) -> str:
     Returns:
         One or two sentences: why the page will not clear and what to do
         instead, for the pages that rate the network's address (Reddit,
-        Stack Overflow's reCAPTCHA); the generic ``show_browser()`` advice
-        otherwise.
+        Stack Overflow's reCAPTCHA) and for Cloudflare's block page, which
+        the user could not get past either; the generic ``show_browser()``
+        advice otherwise.
     """
     return _BLOCK_ADVICE.get(vendor, _SHOW_BROWSER_ADVICE)
 
@@ -1630,7 +1822,7 @@ def _press_and_hold_bar(page: Any, widget: dict[str, float]) -> tuple[Any, dict[
                 return frame, bar
         except error:
             # The frame detached or navigated under the read.
-            logger.debug("press-and-hold frame unreadable", exc_info=True)
+            user_context.log_failure(logger, "press-and-hold frame unreadable", level=logging.DEBUG)
             continue
         return frame, box
     return None
@@ -1667,7 +1859,9 @@ def _frame_text(frame: Any) -> str | None:
     try:
         return str(frame.locator("body").inner_text(timeout=_BAR_TEXT_TIMEOUT_MS))
     except playwright_api().Error:
-        logger.debug("press-and-hold frame text unreadable", exc_info=True)
+        user_context.log_failure(
+            logger, "press-and-hold frame text unreadable", level=logging.DEBUG
+        )
         return None
 
 

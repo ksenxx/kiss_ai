@@ -75,17 +75,20 @@ import copy
 import datetime
 import json
 import logging
+import math
 import os
 import re
 import ssl
+import stat
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from concurrent.futures import Future
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -187,16 +190,6 @@ def _cap_context_length(ctx: int) -> int:
     return ctx
 
 
-def _is_excluded_provider(name: str) -> bool:
-    """Return True if ``name`` belongs to a permanently excluded provider.
-
-    One of the two conditions behind :func:`_is_excluded_model`, which
-    drops such entries from upstream fetches and marks any leftover catalog
-    entries as deprecated so they are removed from ``MODEL_INFO.json``.
-    """
-    return name.startswith(_EXCLUDED_PREFIXES)
-
-
 def _settle(outcome: Future[Any], function: Callable[..., Any], args: tuple[Any, ...]) -> None:
     """Record ``function(*args)``, or the exception it raised, in *outcome*."""
     try:
@@ -254,20 +247,27 @@ def _fetch_json(req: Request, deadline: float) -> Any:
     return json.loads(b"".join(chunks))
 
 
-def api_get(url: str, headers: dict[str, str] | None = None) -> Any:
+def api_get(url: str, headers: dict[str, str] | None = None, deadline: float = math.inf) -> Any:
     """Return the JSON document at *url*: three attempts, each bounded as a whole.
 
     An attempt that fails, or is still running after
     :data:`_LISTING_DEADLINE_SECONDS`, is retried; the last failure is raised.
+
+    Args:
+        url: The document's address.
+        headers: The request headers.
+        deadline: A ``time.monotonic()`` moment that bounds every attempt
+            and the pauses between them (a paged listing's, see
+            :class:`_PageCursors`); once it is near, the failure is raised.
     """
     req = Request(url, headers=headers or {})
     for pause in (1.0, 2.0, None):  # seconds before the next attempt; None after the last
+        end = min(time.monotonic() + _LISTING_DEADLINE_SECONDS, deadline)
         try:
-            deadline = time.monotonic() + _LISTING_DEADLINE_SECONDS
-            return _call_with_deadline(_fetch_json, (req, deadline), _LISTING_DEADLINE_SECONDS)
+            return _call_with_deadline(_fetch_json, (req, end), max(0.0, end - time.monotonic()))
         except Exception:
             logger.debug("Exception caught", exc_info=True)
-            if pause is None:
+            if pause is None or time.monotonic() + pause >= deadline:
                 raise
             time.sleep(pause)
 
@@ -290,7 +290,9 @@ class _PageCursors:
 
     def __init__(self) -> None:
         self._followed: set[str] = set()
-        self._deadline = time.monotonic() + _PAGED_LISTING_DEADLINE_SECONDS
+        # The time.monotonic() moment the whole listing ends at: every page
+        # request is bounded by it too (api_get's deadline).
+        self.deadline = time.monotonic() + _PAGED_LISTING_DEADLINE_SECONDS
 
     def follow(self, cursor: str | None) -> str:
         """Return *cursor*, which a page named as the way to the next one, to request it.
@@ -303,7 +305,7 @@ class _PageCursors:
             raise RuntimeError("the listing has more pages but names no cursor")
         if cursor in self._followed:
             raise RuntimeError(f"the listing repeats its page cursor {cursor!r}")
-        if time.monotonic() > self._deadline:
+        if time.monotonic() > self.deadline:
             raise TimeoutError("the listing still has pages at its deadline")
         self._followed.add(cursor)
         return cursor
@@ -373,7 +375,7 @@ def openrouter_cache_prices(pricing: dict[str, Any]) -> dict[str, float]:
     ``model_info._apply_cache_pricing`` leaves such entries alone.  A
     field OpenRouter omits (``None`` / ``""``) is left out of the result
     so ``calculate_cost`` falls back to the input (or text output) price
-    for it.
+    for it, and so is one that is no catalog price (:func:`_per_1m`).
 
     Args:
         pricing: The ``pricing`` object of one ``/api/v1/models`` entry.
@@ -385,11 +387,27 @@ def openrouter_cache_prices(pricing: dict[str, Any]) -> dict[str, float]:
     """
     prices: dict[str, float] = {}
     for api_field, catalog_field in _OPENROUTER_CACHE_PRICE_FIELDS:
-        raw = pricing.get(api_field)
-        if raw is None or raw == "":
-            continue
-        prices[catalog_field] = round(float(raw) * 1_000_000, 6)
+        price = _per_1m(pricing.get(api_field))
+        if price is not None:
+            prices[catalog_field] = price
     return prices
+
+
+def _per_1m(raw: Any) -> float | None:
+    """Return OpenRouter's per-token price *raw* per 1M tokens, rounded to 6 decimals.
+
+    ``None`` when *raw* is no price the catalog loader accepts
+    (``model_info._is_price``): missing or blank, not a number, the "-1"
+    of a router priced per request, infinite or out of range.  Such a
+    figure, published, would make the whole catalog fail its import.
+    """
+    from kiss.core.models.model_info import _is_price
+
+    try:
+        price = round(float(raw) * 1_000_000, 6)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return price if _is_price(price) else None
 
 
 # OpenRouter override price keys (USD per token) -> catalog prompt-tier
@@ -431,7 +449,7 @@ def openrouter_prompt_tiers(pricing: dict[str, Any]) -> dict[str, list[dict[str,
     condition (time-of-day ``utc_*`` windows, or keys this importer does
     not know) are skipped, as OpenRouter's docs ask, so the base price
     applies to them.  An entry with a missing, non-numeric or negative
-    price is skipped too.
+    price (:func:`_per_1m`) is skipped too.
 
     Args:
         pricing: The ``pricing`` object of one ``/api/v1/models`` entry.
@@ -465,13 +483,10 @@ def openrouter_prompt_tiers(pricing: dict[str, Any]) -> dict[str, list[dict[str,
             raw = override.get(api_field)
             if raw is None or raw == "":
                 continue
-            try:
-                per_million = float(raw) * 1_000_000
-            except (TypeError, ValueError, OverflowError):
+            per_million = _per_1m(raw)
+            if per_million is None:
                 break
-            if not 0 <= per_million < float("inf"):
-                break
-            tier[catalog_field] = round(per_million, 6)
+            tier[catalog_field] = per_million
         else:
             if len(tier) > 1:
                 tiers.append(tier)
@@ -494,24 +509,43 @@ class OpenRouterModels(dict[str, dict]):
         self.listed: set[bool] = set()
 
 
+def _listing_rows(document: Any, rows_key: str, id_key: str) -> list[dict]:
+    """Return the model rows of the vendor listing *document* (one page of it).
+
+    Args:
+        document: The listing's JSON document.
+        rows_key: The key of its row list (``data``, ``models``).
+        id_key: The key of the model id in each row (``id``, ``name``, ``slug``).
+
+    Raises:
+        ValueError: When the document is no listing.  One that reports an
+            ``error`` is none, whatever rows come with it: they are the
+            part that could be read, and a model missing among them is not
+            gone.  Neither is one without a row list, or with a row that
+            names no model (not a mapping, or without a non-blank string
+            id): which models it lists cannot be told from what it garbled.
+    """
+    if not isinstance(document, dict) or document.get("error"):
+        raise ValueError(f"the listing reports an error: {str(document)[:200]}")
+    rows = document.get(rows_key)
+    if not isinstance(rows, list):
+        raise ValueError(f"the listing has no {rows_key!r} list")
+    for row in rows:
+        model_id = row.get(id_key) if isinstance(row, dict) else None
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ValueError(f"the listing has a row without a model {id_key!r}: {row!r}")
+    return rows
+
+
 def _openrouter_rows(document: Any) -> list[dict]:
     """Return the model rows of an OpenRouter listing *document*: none unless it is one.
 
-    A document that reports an ``error`` is no listing, whatever rows come
-    with it: they are the part that could be read, and a model missing
-    among them is not gone.  Neither is a document with a row that names
-    no model (not a mapping, or without a non-blank string ``id``): which
-    models it lists cannot be told from what it garbled.
+    See :func:`_listing_rows` for what is none.
     """
-    if not isinstance(document, dict) or document.get("error"):
+    try:
+        return _listing_rows(document, "data", "id")
+    except ValueError:
         return []
-    rows = document.get("data")
-    if not isinstance(rows, list):
-        return []
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
-            return []
-    return rows
 
 
 def fetch_openrouter(verbose: bool = False) -> OpenRouterModels:
@@ -608,16 +642,31 @@ def _openrouter_price_fields(pricing: dict[str, Any]) -> dict[str, Any]:
         ``input_price_per_1M`` and ``output_price_per_1M`` (6 decimals),
         plus the cache/image/audio prices and ``prompt_tiers`` it publishes,
         no cache-read price above the input price it applies with (see
-        :func:`_cap_cache_reads_at_input`).
+        :func:`_cap_cache_reads_at_input`).  A sheet whose prompt or
+        completion price is no catalog price (:func:`_per_1m`; OpenRouter
+        lists a router whose price varies by request at "-1" per token) is
+        :data:`_UNPRICED`: the model is listed, but its figures price nothing.
     """
+    inp, out = _per_1m(pricing.get("prompt")), _per_1m(pricing.get("completion"))
+    if inp is None or out is None:
+        return dict(_UNPRICED)
     sheet = {
-        "input_price_per_1M": round(float(pricing.get("prompt") or "0") * 1_000_000, 6),
-        "output_price_per_1M": round(float(pricing.get("completion") or "0") * 1_000_000, 6),
+        "input_price_per_1M": inp,
+        "output_price_per_1M": out,
         **openrouter_cache_prices(pricing),
         **openrouter_prompt_tiers(pricing),
     }
     _cap_cache_reads_at_input(sheet)
     return sheet
+
+
+_UNPRICED = {"input_price_per_1M": -1.0, "output_price_per_1M": -1.0}
+"""The price fields of an OpenRouter model listed without a usable price sheet.
+
+Negative, so no reader takes them for a price: :func:`compute_changes`
+leaves such a model's catalog prices alone, and :func:`_lookup_openrouter_pricing`
+reports the twin of a vendor model as unpriced.
+"""
 
 
 def _cap_cache_reads_at_input(sheet: dict[str, Any]) -> None:
@@ -640,10 +689,7 @@ def _cap_cache_reads_at_input(sheet: dict[str, Any]) -> None:
     is held to the input price in force, by lowering it where it is set
     (the base sheet or the tier).  No key is added and no price is raised;
     a regime that takes its cache-read price from the same place (a tier
-    without one of its own) is billed the lowered price as well.  A
-    regime whose input price is negative is left alone: OpenRouter lists
-    a router whose price varies by request (``openrouter/auto``) at "-1"
-    per token, which is no price to cap at.
+    without one of its own) is billed the lowered price as well.
 
     Args:
         sheet: Catalog price fields of one price sheet; updated in place.
@@ -657,7 +703,7 @@ def _cap_cache_reads_at_input(sheet: dict[str, Any]) -> None:
             input_price = tier.get("input_price_per_1M", input_price)
             if "cache_read_price_per_1M" in tier:
                 holder = tier
-        if input_price >= 0 and holder.get("cache_read_price_per_1M", 0.0) > input_price:
+        if holder.get("cache_read_price_per_1M", 0.0) > input_price:
             holder["cache_read_price_per_1M"] = input_price
 
 
@@ -688,13 +734,22 @@ def _openrouter_standard_endpoint_pricing(model_id: str) -> dict[str, Any] | Non
     Returns:
         The ``pricing`` object with the lowest prompt price (then the lowest
         completion price, then the first listed), or ``None`` when the model
-        lists no such endpoint.
+        lists no such endpoint or has no endpoint listing at all (HTTP 404,
+        which is said on a line of its own).
 
     Raises:
         Exception: When the listing cannot be fetched (:func:`api_get`) or a
             price in it is not a number.
     """
-    document = api_get(f"{OPENROUTER_MODELS_URL}/{model_id}/endpoints")
+    try:
+        document = api_get(f"{OPENROUTER_MODELS_URL}/{model_id}/endpoints")
+    except HTTPError as exc:
+        if exc.code != 404:
+            raise
+        # OpenRouter's answer about this one model, not an outage: on 2026-12-21
+        # openai/gpt-5.6-cyber's 404 ended the lookups of every model after it.
+        print(f"  {model_id}: no endpoint listing at OpenRouter, its listed price stands")
+        return None
     data = document.get("data") if isinstance(document, dict) else None
     endpoints = data.get("endpoints") if isinstance(data, dict) else None
     sheets: list[dict[str, Any]] = [
@@ -741,10 +796,10 @@ def prefer_standard_endpoint_prices(openrouter: dict[str, dict]) -> list[str]:
     anything reads a price from it.  The headline stands in every other
     case: an open-weight model (its hosts compete on price, regional ones
     included), a free or per-request-priced one, a ``:variant``, a model
-    with no serving standard-tier endpoint, a headline that is already the
-    cheapest, and an endpoint listing that cannot be read (after the first
-    such failure no further model is looked up in this run, so an outage
-    costs one request's retries).
+    with no serving standard-tier endpoint or no endpoint listing (HTTP 404),
+    a headline that is already the cheapest, and an endpoint listing that
+    cannot be read (after the first such failure no further model is looked
+    up in this run, so an outage costs one request's retries).
 
     Args:
         openrouter: :func:`fetch_openrouter`'s listing; updated in place.
@@ -782,7 +837,7 @@ def prefer_standard_endpoint_prices(openrouter: dict[str, dict]) -> list[str]:
         ):
             for field in _OPENROUTER_PRICE_FIELDS:
                 fetched.pop(field, None)
-            fetched.update(json.loads(json.dumps(own)))  # an alias and its target share ``own``
+            fetched.update(copy.deepcopy(own))  # an alias and its target share ``own``
             replaced.append(name)
     return replaced
 
@@ -808,16 +863,15 @@ def fetch_gemini(verbose: bool = False) -> dict[str, dict]:
     models: dict[str, dict] = {}
     # The listing is paged: every page after the first is reached through
     # its predecessor's ``nextPageToken``.  A page that cannot be fetched
-    # raises (like the first page), so a partial listing never reaches
-    # find_deprecated_models, which would retire every model on the
-    # pages it did not see.
+    # or read (:func:`_listing_rows`) raises (like the first page), so a
+    # partial listing never reaches find_deprecated_models, which would
+    # retire every model on the pages it did not see.
     cursors = _PageCursors()
     query = {"key": api_key}
     while True:
-        data = api_get(f"{GEMINI_MODELS_URL}?{urlencode(query)}")
-        for m in data.get("models", []):  # pragma: no branch
-            raw_name = m.get("name", "")
-            model_id = raw_name.replace("models/", "")
+        data = api_get(f"{GEMINI_MODELS_URL}?{urlencode(query)}", deadline=cursors.deadline)
+        for m in _listing_rows(data, "models", "name"):  # pragma: no branch
+            model_id = m["name"].replace("models/", "")
             if not model_id.startswith("gemini-"):  # pragma: no branch
                 continue
             if any(s in model_id for s in skip_fragments):  # pragma: no branch
@@ -856,9 +910,9 @@ def fetch_anthropic(verbose: bool = False) -> dict[str, dict]:
     cursors = _PageCursors()
     url = ANTHROPIC_MODELS_URL
     while True:
-        data = api_get(url, headers=headers)
-        for m in data.get("data", []):  # pragma: no branch
-            model_id = m.get("id", "")
+        data = api_get(url, headers=headers, deadline=cursors.deadline)
+        for m in _listing_rows(data, "data", "id"):  # pragma: no branch
+            model_id = m["id"]
             if not model_id.startswith("claude-"):  # pragma: no branch
                 continue
             models[model_id] = {"source": "anthropic"}
@@ -908,9 +962,9 @@ def fetch_openai(verbose: bool = False) -> dict[str, dict]:
         "search-api",
     )
     models: dict[str, dict] = {}
-    for m in data.get("data", []):  # pragma: no branch
-        model_id = m.get("id", "")
-        if not model_id or not model_id.startswith(_OPENAI_PREFIXES):  # pragma: no branch
+    for m in _listing_rows(data, "data", "id"):  # pragma: no branch
+        model_id = m["id"]
+        if not model_id.startswith(_OPENAI_PREFIXES):  # pragma: no branch
             continue
         if any(f in model_id for f in skip_fragments):  # pragma: no branch
             continue
@@ -974,13 +1028,15 @@ def _bedrock_listings(verbose: bool) -> tuple[list[dict], list[dict]] | None:
         return None
     if verbose:  # pragma: no branch
         print(f"  Fetching Bedrock models ({client.meta.region_name})...")
-    foundation: list[dict] = client.list_foundation_models(byProvider="Anthropic")["modelSummaries"]
+    foundation = _listing_rows(
+        client.list_foundation_models(byProvider="Anthropic"), "modelSummaries", "modelId"
+    )
     profiles: list[dict] = []
     cursors = _PageCursors()
     page: dict[str, Any] = {"typeEquals": "SYSTEM_DEFINED", "maxResults": 1000}
     while True:
         response = client.list_inference_profiles(**page)
-        profiles.extend(response.get("inferenceProfileSummaries", []))
+        profiles.extend(_listing_rows(response, "inferenceProfileSummaries", "inferenceProfileId"))
         if not response.get("nextToken"):
             return foundation, profiles
         page["nextToken"] = cursors.follow(response["nextToken"])
@@ -1083,10 +1139,16 @@ def get_current_model_info() -> dict[str, dict]:
     twin has a price.
     """
     from kiss.core.models.model_info import _build_model_info_entry
+    from kiss.core.utils import read_text_waiting_for_writer
 
-    path = MODEL_INFO_PATH if MODEL_INFO_PATH.exists() else DEFAULT_MODEL_INFO_PATH
+    try:
+        # The read itself finds out whether the target is there: a look
+        # first would miss it while Windows publishes an update of it.
+        catalog = json.loads(read_text_waiting_for_writer(MODEL_INFO_PATH, regular_only=True))
+    except FileNotFoundError:
+        catalog = _read_model_info_json(DEFAULT_MODEL_INFO_PATH)
     current: dict[str, dict] = {}
-    for name, raw in _read_model_info_json(path).items():
+    for name, raw in catalog.items():
         info = _build_model_info_entry(raw)
         entry = {
             "context_length": info.context_length,
@@ -1176,6 +1238,15 @@ place of that status, and the SDK raises it with the stream's status.
 """
 
 
+def _probe_error_status(error: BaseException) -> int | None:
+    """Read an HTTP status or a gateway's numeric error code from a model probe."""
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    # OpenAI 3 turns even a gateway's numeric stream code into a string.
+    if isinstance(status, str) and re.fullmatch(r"[0-9]{3}", status):
+        return int(status)
+    return status if isinstance(status, int) else None
+
+
 def _is_inconclusive_probe_error(exc: Exception) -> bool:
     """Return True when a failed probe says nothing about the model's capability.
 
@@ -1195,11 +1266,12 @@ def _is_inconclusive_probe_error(exc: Exception) -> bool:
     with the status 200 was reported inside a stream, and its type
     decides (:data:`_ANTHROPIC_ENDPOINT_ERRORS`).  An adapter
     wraps the SDK's error in its own (``raise KISSError(...) from err``),
-    so the ``__cause__`` chain is walked, outermost verdict first;
-    everything else falls back to the Responses probe's test of a
+    so the ``__cause__`` chain is walked, outermost verdict first.  Each
+    error of the chain is first put to the Responses probe's test of a
     transient error, which also knows a failure the vendor's server
     reported inside the stream (a 5xx or 429 of a request already
-    accepted) by the provider's code on the error.
+    accepted) by the provider's code on the error, and OpenRouter's
+    "Provider returned error", which it may report as its own 400.
 
     Args:
         exc: The exception a probe caught.
@@ -1207,6 +1279,8 @@ def _is_inconclusive_probe_error(exc: Exception) -> bool:
     import httpx
     from anthropic import APIConnectionError as AnthropicConnectionError
     from openai import APIConnectionError as OpenAIConnectionError
+
+    from kiss.scripts.update_responses_api_support import _is_transient_error
 
     transport = (
         TimeoutError,
@@ -1217,22 +1291,18 @@ def _is_inconclusive_probe_error(exc: Exception) -> bool:
     )
     error: BaseException | None = exc
     while error is not None:
-        if isinstance(error, transport):
+        if isinstance(error, transport) or _is_transient_error(error):
             return True
-        status = getattr(error, "status_code", None)
+        status = _probe_error_status(error)
         if status == 200:
             return getattr(error, "type", None) in _ANTHROPIC_ENDPOINT_ERRORS
         if status is None:
-            status = getattr(error, "code", None)
-        if not isinstance(status, int):
             match = re.search(r"\bHTTP (\d{3})\b", str(error))
             status = int(match.group(1)) if match else None
         if status is not None:
             return status in (401, 402, 403, 408, 429) or status >= 500
         error = error.__cause__
-    from kiss.scripts.update_responses_api_support import _is_transient_error
-
-    return _is_transient_error(exc)
+    return False
 
 
 def _probe_credential_configured(model_name: str) -> bool:
@@ -1677,12 +1747,17 @@ def _default_effort(model_name: str, thinking: str | None) -> str | None:
 
 
 def detect_thinking_level(
-    model_name: str, model_config: dict[str, Any] | None = None
+    model_name: str,
+    model_config: dict[str, Any] | None = None,
+    abandoned: threading.Event | None = None,
 ) -> str | None:
     """Detect the highest ``reasoning_effort`` level the model accepts.
 
     ``model_config`` is passed to the ``model()`` factory beside the
     probed level; :func:`test_model_capabilities` pins the transport with it.
+    It also passes ``abandoned``, the event it sets once it has stopped
+    waiting for the model's probes: no further level is asked for then, and
+    the answer is :data:`UNVERIFIED`.
 
     Probes each level of the model's vendor scale (see
     :func:`_thinking_scale_for`) in descending order — ``max``, ``xhigh``,
@@ -1802,6 +1877,8 @@ def detect_thinking_level(
     if is_openai and not _wants_responses_api(_lookup_model_info(model_name), model_config):
         scale = _THINKING_LEVELS  # Chat Completions: no ``max``
     for level in reversed(scale):
+        if abandoned is not None and abandoned.is_set():
+            return UNVERIFIED
         try:
             m = create_model(
                 model_name,
@@ -1933,7 +2010,10 @@ def test_function_calling(
 
 
 def test_responses_api(
-    model_name: str, fc: bool, thinking: str | None = UNVERIFIED
+    model_name: str,
+    fc: bool,
+    thinking: str | None = UNVERIFIED,
+    abandoned: threading.Event | None = None,
 ) -> bool | None:
     """Live-probe whether *model_name* works over the OpenAI v2 Responses API.
 
@@ -1955,12 +2035,18 @@ def test_responses_api(
             verified for the configuration it is published beside.
             :data:`UNVERIFIED` keeps the stored level: the runtime
             catalog's default is asked for.
+        abandoned: The event :func:`test_model_capabilities` sets once it
+            has stopped waiting for the model's probes: the request under
+            way is then the probe's last (no retry, no further turn).
 
     Returns:
         True when every applicable probe passed, False when the endpoint
         definitively rejected the model, and ``None`` when nothing could
         be verified (missing or rejected vendor key, exhausted transient
         endpoint errors) — callers must not flip a stored flag on ``None``.
+
+    Raises:
+        TimeoutError: When *abandoned* was set before the probe's last request.
     """
     from kiss.scripts.update_responses_api_support import (
         _RUNTIME_DEFAULT,
@@ -1968,7 +2054,7 @@ def test_responses_api(
     )
 
     effort = _RUNTIME_DEFAULT if thinking == UNVERIFIED else _default_effort(model_name, thinking)
-    result = probe_responses_support(model_name, fc=fc, thinking=effort)
+    result = probe_responses_support(model_name, fc=fc, thinking=effort, abandoned=abandoned)
     if not result.conclusive:
         return None
     return result.supported
@@ -2011,15 +2097,18 @@ def test_model_capabilities(
         trouble left the capability untested; callers keep the stored
         value then (a probe that was never answered is not a verdict),
         also for a model whose probes are still running after
-        :data:`_CAPABILITY_DEADLINE_SECONDS`.
+        :data:`_CAPABILITY_DEADLINE_SECONDS`; those start no further
+        probe once the one under way returns (:func:`_pause`).
     """
     if verbose:  # pragma: no branch
         print(f"    Testing {model_name}...", end="", flush=True)
+    abandoned = threading.Event()
     try:
         results: dict[str, Any] = _call_with_deadline(
-            _probe_capabilities, (model_name, decisions), _CAPABILITY_DEADLINE_SECONDS
+            _probe_capabilities, (model_name, decisions, abandoned), _CAPABILITY_DEADLINE_SECONDS
         )
     except TimeoutError:
+        abandoned.set()
         results = {
             "dec": None,
             "gen": None,
@@ -2033,15 +2122,34 @@ def test_model_capabilities(
     return results
 
 
-def _probe_capabilities(model_name: str, decisions: bool) -> dict[str, Any]:
+def _pause(abandoned: threading.Event, seconds: float = 0.5) -> None:
+    """Wait *seconds* between two probes of one model, unless its check was abandoned.
+
+    Raises:
+        TimeoutError: When :func:`test_model_capabilities` stopped waiting
+            for the probes.  Their results are dropped, so the thread that
+            runs them sends the vendor no further request.
+    """
+    if abandoned.wait(seconds):
+        raise TimeoutError("the capability check was abandoned")
+
+
+def _probe_capabilities(
+    model_name: str, decisions: bool, abandoned: threading.Event
+) -> dict[str, Any]:
     """Run the probes of :func:`test_model_capabilities` and return its result.
 
     Prints nothing: the caller may have given up on this thread by then.
+    It sets *abandoned* when it has, and no probe starts after that
+    (:func:`_pause`; :func:`detect_thinking_level` asks for no further level,
+    :func:`test_responses_api` sends no retry and no further turn).
     """
     from kiss.core.models.model_info import _lookup_model_info, _wants_responses_api
 
     results: dict[str, Any] = {}
     configured = _probe_credential_configured(model_name)
+    # The lookup may have outlasted the caller: no probe starts then.
+    _pause(abandoned, 0)
     if decisions:
         results.update(
             gen=False,
@@ -2065,17 +2173,18 @@ def _probe_capabilities(model_name: str, decisions: bool) -> dict[str, Any]:
         # is no verdict on the model: Chat Completions decides whether it
         # still generates and carries the probes that follow.
         chat_only = {"use_responses_api": False}
+        _pause(abandoned, 0)
         results["gen"] = test_generate(model_name, chat_only)
-    time.sleep(0.5)
+    _pause(abandoned)
 
     results["emb"] = test_embedding(model_name)
-    time.sleep(0.5)
+    _pause(abandoned)
 
     if results["gen"]:  # pragma: no branch
         results["fc"] = test_function_calling(model_name, chat_only)
-        time.sleep(0.5)
-        results["thinking"] = detect_thinking_level(model_name, chat_only)
-        time.sleep(0.5)
+        _pause(abandoned)
+        results["thinking"] = detect_thinking_level(model_name, chat_only, abandoned)
+        _pause(abandoned)
         if chat_only:
             # The refusal above is the verdict on the v2 route.
             results["use_responses_api"] = False
@@ -2106,13 +2215,14 @@ def _probe_capabilities(model_name: str, decisions: bool) -> dict[str, Any]:
                 and not mirrored
                 and not _wants_responses_api(_lookup_model_info(model_name), None)
             )
-            if refused_off_v2 and test_responses_api(model_name, True, level):
+            if refused_off_v2 and test_responses_api(model_name, True, level, abandoned):
                 # The tool round-trip passed on the route the entry is
                 # written with: that is the verdict.
                 results["fc"] = results["use_responses_api"] = True
             else:
+                _pause(abandoned, 0)
                 results["use_responses_api"] = test_responses_api(
-                    model_name, results["fc"], level
+                    model_name, results["fc"], level, abandoned
                 )
             if (
                 results["use_responses_api"]
@@ -2122,10 +2232,11 @@ def _probe_capabilities(model_name: str, decisions: bool) -> dict[str, Any]:
             ):
                 # Measured on Chat Completions, where OpenAI has no ``max``;
                 # the entry is written for /v1/responses, where it may.
-                top = detect_thinking_level(model_name, {"use_responses_api": True})
+                _pause(abandoned, 0)
+                top = detect_thinking_level(model_name, {"use_responses_api": True}, abandoned)
                 if top in _OPENAI_THINKING_LEVELS:
                     results["thinking"] = top
-        time.sleep(0.5)
+        _pause(abandoned)
     elif results["gen"] is None:
         # Endpoint outage or missing key: nothing about the model was
         # verified, so no dependent capability gets a verdict either.
@@ -2140,6 +2251,15 @@ def _probe_capabilities(model_name: str, decisions: bool) -> dict[str, Any]:
         results["thinking"] = None
         results["use_responses_api"] = None
     return results
+
+
+def _openrouter_kinds(row: dict) -> set[bool]:
+    """Return which OpenRouter listings (``decisions`` True or False) may name catalog *row*."""
+    if row.get("dec"):
+        return {True}
+    if row.get("gen", True) or row.get("emb", False) or row.get("fc", True):
+        return {False}
+    return {True, False}
 
 
 def find_deprecated_models(
@@ -2169,14 +2289,16 @@ def find_deprecated_models(
       (which already filters out expired models).  The list is two
       listings, text and decisions models (:func:`fetch_openrouter`): one
       that named no model (:class:`OpenRouterModels`) retires nothing of
-      its kind.
+      its kind.  A row with every capability off may be a decisions model
+      whose probe failed as well as a text model, so only both listings
+      retire it.
     - It's a claude- model not returned by the Anthropic models API and not an
       alias (aliases don't have date suffixes and resolve to snapshot versions).
     - It's a gemini- model not returned by the Gemini models API.
     - It's an OpenAI model (gpt-/o1-/o3-/o4-/codex-) not returned by the
       OpenAI models API and not an alias whose dated snapshots still exist.
     """
-    from kiss.core.models.model_info import _OPENAI_PREFIXES, _XHIGH_SUFFIX
+    from kiss.core.models.model_info import _OPENAI_PREFIXES
 
     deprecated: list[dict] = []
     # The listings that named a model: a live one (among *openrouter*, all a
@@ -2188,7 +2310,7 @@ def find_deprecated_models(
         if _is_excluded_model(name):  # pragma: no branch
             deprecated.append({"name": name, "reason": "excluded model"})
             continue
-        if name.endswith(_XHIGH_SUFFIX) or current[name].get("alias_of"):
+        if _alias_base_name(name, current[name]) is not None:
             continue
         if name.startswith("codex/"):  # pragma: no branch
             slug = name.removeprefix("codex/")
@@ -2213,9 +2335,7 @@ def find_deprecated_models(
                     deprecated.append({"name": name, "reason": reason})
             continue
         if name.startswith("openrouter/"):  # pragma: no branch
-            if (  # pragma: no branch
-                name not in openrouter and bool(current[name].get("dec")) in openrouter_listings
-            ):
+            if name not in openrouter and _openrouter_kinds(current[name]) <= openrouter_listings:
                 base_name = name.split("/")[-1]
                 if ":" in base_name:  # pragma: no branch
                     continue
@@ -2309,12 +2429,12 @@ def _is_excluded_gpt_codex(name: str) -> bool:
 def _is_excluded_model(name: str) -> bool:
     """Return True if ``name`` must never appear in ``MODEL_INFO.json``.
 
-    Union of :func:`_is_excluded_provider` and :func:`_is_excluded_openai_pro`.
-    Applied when vendor listings are fetched, when deprecated entries are
-    collected, and in scrub-only mode, so an excluded model is neither added
-    nor kept.
+    A permanently excluded provider (:data:`_EXCLUDED_PREFIXES`) or an
+    OpenAI ``-pro`` model (:func:`_is_excluded_openai_pro`).  Applied when
+    vendor listings are fetched, when deprecated entries are collected, and
+    in scrub-only mode, so an excluded model is neither added nor kept.
     """
-    return _is_excluded_provider(name) or _is_excluded_openai_pro(name)
+    return name.startswith(_EXCLUDED_PREFIXES) or _is_excluded_openai_pro(name)
 
 
 def _strip_date_suffix(name: str) -> str:
@@ -2377,7 +2497,7 @@ def fetch_codex_supported_slugs(verbose: bool = False) -> set[str]:
         print("  Fetching Codex supported models...")
     try:
         data = api_get(_CODEX_MODELS_JSON_URL)
-        slugs = {m["slug"] for m in data.get("models", []) if m.get("slug")}
+        slugs = {m["slug"] for m in _listing_rows(data, "models", "slug")}
         if verbose:  # pragma: no branch
             print(f"    Found {len(slugs)} supported Codex slugs")
         return slugs
@@ -2689,7 +2809,7 @@ def _add_bedrock_candidates(
         updates: Receives ``{"name", "changes", "source"}`` records.
         new_models: Receives the candidate dicts for new ids.
     """
-    from kiss.core.models.model_info import bedrock_price_factor
+    from kiss.core.models.model_info import _is_price, bedrock_price_factor
 
     updates[:] = [upd for upd in updates if upd["name"] not in bedrock]
     new_models[:] = [nm for nm in new_models if nm["name"] not in bedrock]
@@ -2698,9 +2818,23 @@ def _add_bedrock_candidates(
     for name, fetched in sorted(bedrock.items()):
         twin = _bedrock_twin_entry(fetched, current, openrouter, new_by_name, update_by_name)
         factor = bedrock_price_factor(name)
+        cur = current.get(name)
+        # A twin listed without a window (0) gives none: the mirror keeps its
+        # own, else takes the vendor default.
+        default_ctx = (cur or {}).get("context_length") or _DEFAULT_CONTEXT_LENGTH_BY_SOURCE[
+            _bedrock_direct(fetched)[1]
+        ]
+        # The twin's sheet is one to mirror unless the twin has none: an
+        # OpenRouter twin listed unpriced, or a direct candidate of this run
+        # that waits for its prices (``needs_pricing``, $0, no sibling).
+        priced = (
+            twin is not None
+            and "input_price_per_1M" in twin
+            and not (twin.get("needs_pricing") and not _priced_as(twin))
+        )
         if twin is None:
             mirrored: dict[str, Any] = {
-                "context_length": _DEFAULT_CONTEXT_LENGTH_BY_SOURCE[_bedrock_direct(fetched)[1]],
+                "context_length": default_ctx,
                 "input_price_per_1M": 0.0,
                 "output_price_per_1M": 0.0,
                 "fc": True,
@@ -2708,10 +2842,19 @@ def _add_bedrock_candidates(
                 "gen": True,
             }
         else:
+            inp = round(twin.get("input_price_per_1M", 0.0) * factor, 6)
+            out = round(twin.get("output_price_per_1M", 0.0) * factor, 6)
+            if not (priced and _is_price(inp) and _is_price(out)):
+                # No sheet to mirror, or a premium past the loader's ceiling:
+                # the mirror keeps its own prices (and its marker, below); a
+                # new one has none yet.
+                priced = False
+                inp = (cur or {}).get("input_price_per_1M", 0.0)
+                out = (cur or {}).get("output_price_per_1M", 0.0)
             mirrored = {
-                "context_length": _cap_context_length(twin["context_length"]),
-                "input_price_per_1M": round(twin["input_price_per_1M"] * factor, 6),
-                "output_price_per_1M": round(twin["output_price_per_1M"] * factor, 6),
+                "context_length": _cap_context_length(twin["context_length"] or default_ctx),
+                "input_price_per_1M": inp,
+                "output_price_per_1M": out,
                 "fc": twin.get("fc", True),
                 "emb": twin.get("emb", False),
                 "gen": twin.get("gen", True),
@@ -2719,7 +2862,6 @@ def _add_bedrock_candidates(
         # The mirror of a twin priced as a sibling is an estimate as well,
         # marked like its twin until the twin has a price of its own.
         sibling = _priced_as(twin) if twin is not None else ""
-        cur = current.get(name)
         if cur is not None:
             if twin is not None:
                 changed = {f: v for f, v in mirrored.items() if cur.get(f) != v}
@@ -2727,7 +2869,7 @@ def _add_bedrock_candidates(
                 # differs: an update that moves the figures (another
                 # region's factor) would otherwise read as the model's
                 # own price and clear the marker.
-                comment = _mirror_comment(sibling, mirrored, cur)
+                comment = _mirror_comment(sibling, mirrored, cur) if priced else None
                 if comment is not None and (changed or cur.get("comment") != comment):
                     changed["comment"] = comment
                 if changed:
@@ -2953,6 +3095,28 @@ def _bedrock_id_twin_key(name: str, names: Iterable[str]) -> str | None:
     return _bedrock_twin_key(bedrock_claude_name(name) or bedrock_openai_name(name) or "", names)
 
 
+def _moved_twin(name: str, moved: Collection[str]) -> str | None:
+    """Return the direct twin of the mirror entry ``name`` among ``moved``, None without one.
+
+    ``moved`` are the models the catalog holds otherwise than this run
+    planned on (see :func:`apply_updates_to_file`).  The twin is resolved
+    as the mirror syncs resolve it, so a name that is no mirror (it is no
+    ``bedrock/`` id, OpenRouter Claude or Gemini slug or ``cc/`` key) has
+    none.
+    """
+    if not moved:
+        return None
+    for twin_key in (
+        _bedrock_id_twin_key,
+        _openrouter_claude_twin_key,
+        _openrouter_gemini_twin_key,
+        _claude_code_twin_key,
+    ):
+        if (key := twin_key(name, moved)) is not None:
+            return key
+    return None
+
+
 def _mirror_bases(
     prefix: str | tuple[str, ...], current: dict[str, dict], new_models: list[dict]
 ) -> list[str]:
@@ -2960,7 +3124,7 @@ def _mirror_bases(
     return [
         name
         for name in sorted(set(current) | {nm["name"] for nm in new_models})
-        if name.startswith(prefix) and not (current.get(name) or {}).get("alias_of")
+        if name.startswith(prefix) and _alias_base_name(name, current.get(name) or {}) is None
     ]
 
 
@@ -3114,15 +3278,19 @@ def _lookup_openrouter_pricing(
     base name with hyphenated minor versions rewritten to dotted form, since
     Anthropic IDs use hyphens where OpenRouter slugs use dots (e.g.
     ``claude-fable-5-1`` → ``openrouter/anthropic/claude-fable-5.1``).
+    A twin listed without a price sheet (:data:`_UNPRICED`) is returned
+    without price fields, which every caller reads as "no price yet".
     """
     prefix = _VENDOR_OR_PREFIX.get(source)
     if not prefix:  # pragma: no branch
         return None
     base = _strip_date_suffix(model_name)
     for candidate in dict.fromkeys((model_name, base, _dot_version(base))):
-        or_key = f"{prefix}{candidate}"
-        if or_key in openrouter:
-            return openrouter[or_key]
+        twin = openrouter.get(f"{prefix}{candidate}")
+        if twin is not None:
+            if twin["input_price_per_1M"] < 0 or twin["output_price_per_1M"] < 0:
+                return {f: v for f, v in twin.items() if f not in _UNPRICED}
+            return twin
     return None
 
 
@@ -3361,6 +3529,12 @@ def compute_changes(
     entry leaves with a cache-read price above the input price in force
     with it (:func:`_cap_cache_reads_at_input`).
 
+    A listed id is new also where the catalog holds a generated effort
+    alias under its name (:func:`_is_replaceable_alias`): the listing's
+    prices are that model's, not the alias's, so the id becomes a
+    candidate that replaces the alias when it is written, and the alias
+    gets no update.
+
     A model new in the Gemini, Anthropic or OpenAI listing takes its price
     from its OpenRouter twin.  Without a priced twin it is flagged
     ``needs_pricing`` and takes the prices of its nearest priced sibling
@@ -3370,15 +3544,30 @@ def compute_changes(
     """
     updates: list[dict] = []
     new_models: list[dict] = []
+    listed = (
+        openrouter.keys()
+        | gemini.keys()
+        | anthropic.keys()
+        | openai.keys()
+        | (bedrock or {}).keys()
+        | {f"codex/{slug}" for slug in codex_slugs or ()}
+        | {f"cc/{name}" for name in anthropic}
+    )
+    current = {
+        name: entry
+        for name, entry in current.items()
+        if not (name in listed and _is_replaceable_alias(name, entry))
+    }
 
     for name, fetched in openrouter.items():
         if ":" in name.split("/")[-1]:
             continue
-        if fetched["input_price_per_1M"] < 0 or fetched["output_price_per_1M"] < 0:
-            # OpenRouter lists a router whose price varies by request at "-1"
-            # per token.  That is no price: it replaces none and prices no new
-            # entry (the catalog loader refuses a negative one for the whole
-            # file), and the router, being listed, is not retired either.
+        # Listed without a price sheet (_UNPRICED: a router priced per
+        # request, a sheet missing or out of range).  That is no price: it
+        # replaces none and prices no new entry, and the model, being
+        # listed, is not retired either; its window still counts.
+        unpriced = fetched["input_price_per_1M"] < 0 or fetched["output_price_per_1M"] < 0
+        if unpriced and name not in current:
             continue
         if name in current:
             cur = current[name]
@@ -3388,14 +3577,15 @@ def compute_changes(
                 ctx and ctx != cur["context_length"]
             ):
                 changed["context_length"] = ctx
-            if _price_changed(cur["input_price_per_1M"], fetched["input_price_per_1M"]):
-                changed["input_price_per_1M"] = fetched["input_price_per_1M"]
-            if _price_changed(cur["output_price_per_1M"], fetched["output_price_per_1M"]):
-                changed["output_price_per_1M"] = fetched["output_price_per_1M"]
-            changed.update(_cache_price_changes(cur, fetched))
-            changed.update(_prompt_tier_changes(cur, fetched))
-            changed.update(_capped_cache_reads({**cur, **changed}))
-            if changed:  # pragma: no branch
+            if not unpriced:
+                if _price_changed(cur["input_price_per_1M"], fetched["input_price_per_1M"]):
+                    changed["input_price_per_1M"] = fetched["input_price_per_1M"]
+                if _price_changed(cur["output_price_per_1M"], fetched["output_price_per_1M"]):
+                    changed["output_price_per_1M"] = fetched["output_price_per_1M"]
+                changed.update(_cache_price_changes(cur, fetched))
+                changed.update(_prompt_tier_changes(cur, fetched))
+                changed.update(_capped_cache_reads({**cur, **changed}))
+            if changed:
                 updates.append({"name": name, "changes": changed, "source": "openrouter"})
         else:
             if _is_excluded_model(name) or _is_excluded_gpt_codex(name):
@@ -3651,6 +3841,26 @@ def _alias_base_name(name: str, entry: dict[str, Any]) -> str | None:
     return None
 
 
+def _is_replaceable_alias(name: str, entry: dict[str, Any] | None) -> bool:
+    """Return True when ``entry`` is a generated alias that a model listed as ``name`` replaces.
+
+    A vendor may list a model under the very name the catalog generated
+    for an effort alias (``openrouter/openai/o3-mini-high`` beside
+    ``o3-mini`` at ``high``).  The name is that model's then: it is
+    admitted as a new model (:func:`compute_changes`), probed under its own
+    id (:func:`_probe_new_models`) and written in the alias's place
+    (:func:`apply_updates_to_file`).  No model's own name ends in
+    ``-xhigh`` (:func:`_alias_base_name`), so such an alias stays one.
+
+    Args:
+        name: The catalog key.
+        entry: The entry under it, ``None`` when there is none.
+    """
+    from kiss.core.models.model_info import _XHIGH_SUFFIX
+
+    return bool(entry and entry.get("alias_of")) and not name.endswith(_XHIGH_SUFFIX)
+
+
 def _expected_alias_entry(base_name: str, base: dict[str, Any], level: str) -> dict[str, Any]:
     """Return the generated ``-{level}`` sibling expected for ``base``.
 
@@ -3890,7 +4100,9 @@ def catalog_lock(path: Path) -> AbstractContextManager[bool]:
     it whatever ``KISS_HOME`` each runs under; ``.gitignore`` keeps the
     sidecar of the tracked default catalog out of the repository and the
     wheel.  A dry run takes no lock: it writes nothing, and the atomic
-    replacement lets it read without one.
+    replacement lets it read without one.  A writer waits at most
+    :data:`CATALOG_LOCK_TIMEOUT` for another: one that wedged (its output
+    pipe full, say) costs the others a ``TimeoutError``, not a hang.
 
     Args:
         path: The catalog file whose writers to serialize.
@@ -3898,18 +4110,57 @@ def catalog_lock(path: Path) -> AbstractContextManager[bool]:
     from kiss.core.file_lock import exclusive_file_lock
 
     catalog = path.resolve()
-    return exclusive_file_lock(catalog.with_name(f".{catalog.name}.lock"))
+    return exclusive_file_lock(
+        catalog.with_name(f".{catalog.name}.lock"), timeout=CATALOG_LOCK_TIMEOUT
+    )
+
+
+CATALOG_LOCK_TIMEOUT = 120.0
+"""Seconds a catalog writer waits for :func:`catalog_lock`.
+
+A holder reads, edits and publishes a file of a few hundred KB and probes
+nothing meanwhile, so it holds the lock for well under a second.
+"""
+
+
+@contextmanager
+def _catalog_write(path: Path, dry_run: bool = False) -> Iterator[list[str]]:
+    """Hold :func:`catalog_lock` for the block and print its progress lines afterwards.
+
+    The block appends what it has to report to the yielded list instead of
+    printing it.  The lines are printed once the lock is released, also
+    when the block raised: a writer whose output nobody reads (a full
+    pipe) then stops after its publish, the lock free, and not in the
+    middle of its read-modify-write.
+
+    Args:
+        path: The catalog file the block reads and publishes.
+        dry_run: Take no lock (see :func:`catalog_lock`).
+    """
+    progress: list[str] = []
+    try:
+        with nullcontext() if dry_run else catalog_lock(path):
+            yield progress
+    finally:
+        for line in progress:
+            print(line)
 
 
 def _read_model_info_json(path: Path) -> dict[str, dict]:
     """Read MODEL_INFO.json into a name → entry-dict mapping.
 
     Returns an empty dict when the file doesn't exist yet (lets the script
-    bootstrap a brand new JSON file from scratch).
+    bootstrap a brand new JSON file from scratch).  The read waits out a
+    catalog that is being replaced (Windows) and refuses what is no
+    regular file: a FIFO would block it, the lock held, until a writer came.
     """
-    if not path.exists():  # pragma: no branch
+    from kiss.core.utils import read_text_waiting_for_writer
+
+    try:
+        text = read_text_waiting_for_writer(path, regular_only=True)
+    except FileNotFoundError:
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+    return json.loads(text)  # type: ignore[no-any-return]
 
 
 def _has_context_cap_changes(data: dict[str, dict]) -> bool:
@@ -4049,7 +4300,7 @@ def _write_model_info_json(path: Path, data: dict[str, dict]) -> None:
     _normalize_openrouter_fallbacks(data)
     sorted_data = dict(sorted(data.items()))
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, json.dumps(sorted_data, indent=2) + "\n")
+    atomic_write_text(path, json.dumps(sorted_data, indent=2, allow_nan=False) + "\n")
 
 
 # What the live probes decide (test_model_capabilities); the rest of an entry
@@ -4062,7 +4313,11 @@ def _capabilities(data: dict[str, dict], name: str) -> tuple[Any, ...]:
 
     ``thinking`` is the highest level recorded for the model: a base row
     stores at most ``high``, and its generated aliases the levels above
-    (:func:`_stored_max_thinking_level`).
+    (:func:`_stored_max_thinking_level`).  The row's own level and
+    ``alias_of`` come with it: splitting a row stored at ``max`` leaves the
+    highest as it was but moves the row's default effort, and a row that
+    became an alias routes elsewhere, so a verdict reached on the row
+    before either is not one for it after.
     """
     entry = data[name]
     return (
@@ -4071,8 +4326,18 @@ def _capabilities(data: dict[str, dict], name: str) -> tuple[Any, ...]:
         entry.get("fc", True),
         bool(entry.get("dec")),
         _stored_max_thinking_level(data, name, entry) or entry.get("thinking"),
+        entry.get("thinking"),
+        entry.get("alias_of"),
         bool(entry.get("use_responses_api")),
     )
+
+
+_PRICE_FIELDS = ("input_price_per_1M", "output_price_per_1M", *_REMOVABLE_PRICE_FIELDS)
+
+
+def _prices(entry: dict) -> tuple[Any, ...]:
+    """Return the price sheet of *entry*: every :data:`_PRICE_FIELDS` value, an absent one None."""
+    return tuple(entry.get(field) for field in _PRICE_FIELDS)
 
 
 def apply_updates_to_file(
@@ -4111,10 +4376,19 @@ def apply_updates_to_file(
             it sets the ``comment`` itself (the mirror of an estimate,
             see :func:`_add_bedrock_candidates`).  A candidate
             whose name is in the catalog read under the lock was published
-            by another updater meanwhile and is skipped.
+            by another updater meanwhile and is skipped.  A generated
+            effort alias under a candidate's name gives way to it
+            (:func:`_is_replaceable_alias`), whether it was published
+            before the vendor listed the id or generated in this pass
+            with the candidate's base: the name is the listed model's,
+            and its entry does not inherit the alias's marker.
         deprecated: ``[{"name": str, "reason": str}]``; removed by name.
             An update that targets a deprecated name is skipped so the
-            removal is not undone in the same run.
+            removal is not undone in the same run.  A model another
+            updater republished meanwhile (other capabilities or prices
+            than *current* holds) is kept unless its provider or kind is
+            excluded (reason ``"excluded model"``): the listing that
+            dropped it is older than the one that priced it.
         current: The catalog snapshot the updates were computed from.
             It seeds the entry of an update while the catalog file does
             not exist yet.  An update whose entry an existing catalog no
@@ -4124,27 +4398,65 @@ def apply_updates_to_file(
             (:data:`_CAPABILITY_FIELDS`) for the model meanwhile, the
             update's own capability changes are skipped: its verdicts are
             on the row that was probed (a Responses flag verified without
-            tools must not reach the row that now calls them).
+            tools must not reach the row that now calls them).  Likewise
+            its price changes are skipped where another updater published
+            other prices: half of one price sheet patched onto the other
+            would be a sheet no vendor listed.  A mirror entry (a
+            ``bedrock/`` id, an OpenRouter Claude or Gemini slug, a
+            ``cc/`` key) copies its direct twin as this run planned to
+            leave it.  Where the catalog holds that twin otherwise
+            (republished and not retired here, or added by another
+            updater: a candidate of this run, or a model *current* does
+            not hold) or no longer holds it (another updater removed
+            it), the mirror's update or candidate is skipped whole: the
+            next run mirrors the twin that was published.
         dry_run: When True, print what would change and return without
             touching disk.
     """
-    with nullcontext() if dry_run else catalog_lock(MODEL_INFO_PATH):
+    with _catalog_write(MODEL_INFO_PATH, dry_run) as progress:
         seeding = not MODEL_INFO_PATH.exists()
         data = _read_model_info_json(MODEL_INFO_PATH)
         published = {name: _capabilities(data, name) for name in data}
+        published_prices = {name: _prices(entry) for name, entry in data.items()}
+        published_windows = {name: entry.get("context_length") for name, entry in data.items()}
+        # The published names that are a model's own (a candidate may replace the others).
+        taken = {name for name, entry in data.items() if not _is_replaceable_alias(name, entry)}
         _normalize_thinking_splits(data)
 
+        republished = {
+            name
+            for name in current.keys() & published.keys()
+            if published[name] != _capabilities(current, name)
+            or published_prices[name] != _prices(current[name])
+            or published_windows[name] != current[name].get("context_length")
+        }
         deprecated_names = {d["name"] for d in deprecated}
         before = len(data)
-        for name in deprecated_names:
+        for dep in deprecated:
+            name = dep["name"]
+            if dep.get("reason") != "excluded model" and name in republished:
+                progress.append(f"    {name}: republished since it was listed as gone, kept")
+                continue
             data.pop(name, None)
             _pop_generated_aliases(data, name)
         removed = before - len(data)
+        # The models the catalog holds otherwise than this run planned on: republished and
+        # still here, or added by another updater (under a candidate's name, or one the
+        # snapshot does not hold); ``gone``: removed by another.
+        moved = (
+            (republished & data.keys())
+            | (taken & {nm["name"] for nm in new_models})
+            | (taken - current.keys())
+        )
+        gone = set() if seeding else current.keys() - published.keys() - deprecated_names
 
         applied = 0
         for upd in updates:  # pragma: no branch
             name = upd["name"]
             if name in deprecated_names or (name not in data and not seeding):
+                continue
+            if (twin := _moved_twin(name, moved | gone)) is not None:
+                progress.append(f"    {name}: its twin {twin} changed meanwhile, update skipped")
                 continue
             cur = current.get(name, {})
             entry = data.get(name) or _build_entry(
@@ -4164,8 +4476,19 @@ def apply_updates_to_file(
                 and name in published
                 and published[name] != _capabilities(current, name)
             ):
-                print(f"    {name}: capabilities changed since they were probed, verdicts skipped")
+                progress.append(
+                    f"    {name}: capabilities changed since they were probed, verdicts skipped"
+                )
                 changes = {f: v for f, v in changes.items() if f not in _CAPABILITY_FIELDS}
+            if (
+                name in current
+                and name in published_prices
+                and published_prices[name] != _prices(current[name])
+            ):
+                progress.append(
+                    f"    {name}: prices changed since they were fetched, price changes skipped"
+                )
+                changes = {f: v for f, v in changes.items() if f not in _PRICE_FIELDS}
             for field, value in changes.items():  # pragma: no branch
                 if field == "thinking" and value is None:  # pragma: no branch
                     entry.pop("thinking", None)
@@ -4193,9 +4516,12 @@ def apply_updates_to_file(
 
         added = 0
         for nm in new_models:  # pragma: no branch
-            if nm["name"] in published:
+            if nm["name"] in taken:
                 # Another updater added the model while this run probed it:
                 # its entry and aliases are newer than this candidate.
+                continue
+            if (twin := _moved_twin(nm["name"], moved | gone)) is not None:
+                progress.append(f"    {nm['name']}: its twin {twin} changed meanwhile, not added")
                 continue
             comment = "NEW"
             if nm.get("needs_pricing"):
@@ -4216,15 +4542,19 @@ def apply_updates_to_file(
             )
             entry.update(_cache_price_changes({}, nm))
             entry.update(_prompt_tier_changes({}, nm))
+            if _is_replaceable_alias(nm["name"], data.get(nm["name"])):
+                del data[nm["name"]]  # else the model's entry would take the alias's marker
             _write_entry_with_thinking_split(data, nm["name"], entry)
             added += 1
 
-        print(f"\n  Removed {removed} deprecated, applied {applied} updates, added {added} new")
+        progress.append(
+            f"\n  Removed {removed} deprecated, applied {applied} updates, added {added} new"
+        )
         if dry_run:
-            print("  (dry-run, no files modified)")
+            progress.append("  (dry-run, no files modified)")
             return
         _write_model_info_json(MODEL_INFO_PATH, data)
-        print(f"  Written to {MODEL_INFO_PATH}")
+        progress.append(f"  Written to {MODEL_INFO_PATH}")
 
 
 # Runtime routing label (from model_info.get_model_provider) -> README
@@ -4282,11 +4612,11 @@ def sync_catalog_docs() -> bool:
     is not reentrant: callers release theirs first.
     """
     changed = False
-    with catalog_lock(MODEL_INFO_PATH):
+    with _catalog_write(MODEL_INFO_PATH) as progress:
         for path in (README_PATH, MODELS_PATH):
             if path.exists():
                 file_changed = sync_readme_catalog(path, MODEL_INFO_PATH)
-                print(f"  {path.name} updated: {file_changed} ({path})")
+                progress.append(f"  {path.name} updated: {file_changed} ({path})")
                 changed = changed or file_changed
     return changed
 
@@ -4402,20 +4732,19 @@ def _run_scrub_only(dry_run: bool = False) -> None:
     print("=" * 60)
     print("Model Info Updater (scrub-only mode)")
     print("=" * 60)
-    with nullcontext() if dry_run else catalog_lock(MODEL_INFO_PATH):
+    with _catalog_write(MODEL_INFO_PATH, dry_run) as progress:
         data = _read_model_info_json(MODEL_INFO_PATH)
-        print(f"\n[1/3] Loaded {len(data)} entries from {MODEL_INFO_PATH}")
+        progress.append(f"\n[1/3] Loaded {len(data)} entries from {MODEL_INFO_PATH}")
         removed = [name for name in list(data) if _is_excluded_model(name)]
-        print(f"\n[2/3] {len(removed)} excluded entries to remove:")
-        for name in removed:
-            print(f"    {name}")
+        progress.append(f"\n[2/3] {len(removed)} excluded entries to remove:")
+        progress.extend(f"    {name}" for name in removed)
         if dry_run:
-            print("  (dry-run, no files modified)")
+            progress.append("  (dry-run, no files modified)")
             return
         for name in removed:
             data.pop(name, None)
         _write_model_info_json(MODEL_INFO_PATH, data)
-        print(f"  Written to {MODEL_INFO_PATH}")
+        progress.append(f"  Written to {MODEL_INFO_PATH}")
     if _writes_default_catalog():
         print("\n[3/3] Syncing README.md totals and MODELS.md model lists...")
         sync_catalog_docs()
@@ -4437,7 +4766,10 @@ def _probe_new_models(new_models: list[dict], verbose: bool = False) -> list[dic
     models are dropped, and so is one the user's ``MY_MODELS.json`` defines
     too: it would be probed with the settings of that entry, as a known
     model would in the retest of :func:`main`, so it is left for the run
-    that finds the entry gone.
+    that finds the entry gone.  A candidate listed under the name of a
+    generated effort alias (:func:`_is_replaceable_alias`) is probed as
+    the model the listing names: the alias leaves the loaded table of this
+    process first, where it would send its base's id with the level.
 
     Args:
         new_models: Candidate dicts from :func:`compute_changes`; mutated
@@ -4447,7 +4779,7 @@ def _probe_new_models(new_models: list[dict], verbose: bool = False) -> list[dic
     Returns:
         The candidates that passed (or were exempt from) probing.
     """
-    from kiss.core.models.model_info import _read_my_models
+    from kiss.core.models.model_info import MODEL_INFO, _read_my_models
 
     user_defined = _read_my_models()
     for nm in new_models:
@@ -4458,6 +4790,9 @@ def _probe_new_models(new_models: list[dict], verbose: bool = False) -> list[dic
             # Without a capability the candidate is dropped below.
             nm["gen"] = nm["emb"] = nm["dec"] = False
             continue
+        loaded = MODEL_INFO.get(nm["name"])
+        if loaded is not None and loaded.alias_of:
+            del MODEL_INFO[nm["name"]]
         caps = test_model_capabilities(
             nm["name"], verbose=verbose, decisions=nm.get("is_decisions", False)
         )
@@ -4580,6 +4915,13 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.model_info is not None:
+        args.model_info = args.model_info.expanduser()
+        try:
+            regular = stat.S_ISREG(args.model_info.stat().st_mode)
+        except FileNotFoundError:  # a first write, or a replacement the reads wait out
+            regular = True
+        if not regular:  # every read refuses it (regular_only): say so before any work
+            parser.error(f"--model-info {args.model_info} is not a regular file")
         # An explicit --model-info retargets the module-global write path
         # (left untouched otherwise, so a caller that pre-set the global
         # keeps its target).  The env override makes
@@ -4602,12 +4944,12 @@ def main() -> None:
             # holding only the entries this very run happened to touch.
             # Under the target's lock, a concurrent writer that created
             # the target meanwhile is not overwritten by the seed.
-            with catalog_lock(MODEL_INFO_PATH):
+            with _catalog_write(MODEL_INFO_PATH) as progress:
                 if not MODEL_INFO_PATH.exists():
                     _write_model_info_json(
                         MODEL_INFO_PATH, _read_model_info_json(DEFAULT_MODEL_INFO_PATH)
                     )
-                    print(f"Seeded {MODEL_INFO_PATH} from {DEFAULT_MODEL_INFO_PATH}")
+                    progress.append(f"Seeded {MODEL_INFO_PATH} from {DEFAULT_MODEL_INFO_PATH}")
 
     if args.scrub_only:
         _run_scrub_only(dry_run=args.dry_run)
@@ -4707,12 +5049,12 @@ def main() -> None:
 
     if args.test_existing:  # pragma: no branch
         print("\n  Re-testing existing models...")
-        from kiss.core.models.model_info import _XHIGH_SUFFIX, _read_my_models
+        from kiss.core.models.model_info import MODEL_INFO, _read_my_models
 
         overridden = _read_my_models()
         update_by_name = {upd["name"]: upd for upd in updates}
         for name, cur in current.items():  # pragma: no branch
-            if name.endswith(_XHIGH_SUFFIX) or cur.get("alias_of") or name in deprecated_names:
+            if _alias_base_name(name, cur) is not None or name in deprecated_names:
                 continue
             if name.startswith("bedrock/"):
                 # A mirror of its claude-* or gpt-* twin: the twin's retest
@@ -4723,15 +5065,33 @@ def main() -> None:
                 # MY_MODELS.json entry: no verdict on the catalog's.
                 print(f"    {name}: overridden in MY_MODELS.json, stored capabilities kept")
                 continue
-            caps = test_model_capabilities(
-                name, verbose=args.verbose, decisions=cur.get("dec", False)
-            )
+            loaded = MODEL_INFO.get(name)
+            if (loaded is not None and loaded.alias_of is not None) or (
+                cur.get("thinking"),
+                bool(cur.get("use_responses_api")),
+            ) != ((loaded.thinking, bool(loaded.use_responses_api)) if loaded else (None, False)):
+                # The probes run at the default effort, on the route and under
+                # the id of the table this process loaded.  That is not this
+                # row (the catalog was replaced since, or the runtime reads
+                # another one): a Responses flag verified at ``low`` is no
+                # verdict on ``high``, and one verified for the model a loaded
+                # alias stands for is none on the model now listed under the
+                # alias's name.
+                print(f"    {name}: loaded with other settings, stored capabilities kept")
+                continue
+            # The listing that names the model decides its probe, also after
+            # a conclusive rejection cleared ``dec`` (the text probe cannot
+            # reach a decisions model, so the flag could never come back);
+            # the stored flag only for a model no listing names.
+            listed = openrouter_models.get(name)
+            decisions = bool(listed.get("decisions") if listed is not None else cur.get("dec"))
+            caps = test_model_capabilities(name, verbose=args.verbose, decisions=decisions)
             # None (or UNVERIFIED for the level) means the probe never ran
             # or died on endpoint or credential trouble — a stored value
             # must survive an unexecuted probe.  Each capability is judged
             # by its own probe (OpenAI answers 403 to the generation probe
             # of an embedder); a decisions entry has just the one.
-            if cur.get("dec") and caps.get("dec") is None:
+            if decisions and caps.get("dec") is None:
                 print(f"    {name}: probe inconclusive, stored capabilities kept")
                 continue
             flags_changed = [
@@ -4794,14 +5154,26 @@ def main() -> None:
                 existing["changes"]["dec"] = bool(caps.get("dec"))
                 print(f"    {name}: dec changed {bool(cur.get('dec'))} -> {bool(caps.get('dec'))}")
 
-    if bedrock_models:
-        # Again, from the twins as the probes and retests left them.
-        _add_bedrock_candidates(bedrock_models, current, openrouter_models, updates, new_models)
-        _sync_bedrock_thinking(bedrock_models, current, updates, new_models)
-    _sync_openrouter_claude_thinking(current, updates, new_models)
-    _sync_openrouter_gemini_thinking(current, updates, new_models)
-    _sync_openrouter_openai_thinking(openrouter_models, current, updates, new_models)
-    _sync_claude_code_thinking(current, updates, new_models)
+    # Again, from the twins as the probes and retests left them, and as the
+    # retirements leave them: a retired direct model and its aliases are
+    # no twin for a mirror that is still listed.
+    # An accepted candidate's name in the snapshot is the generated alias it replaces.
+    replaced = {nm["name"] for nm in new_models}
+    surviving = {
+        name: entry
+        for name, entry in current.items()
+        if name not in deprecated_names
+        and name not in replaced
+        and _alias_base_name(name, entry) not in deprecated_names
+    }
+    listed = {name: row for name, row in bedrock_models.items() if name not in deprecated_names}
+    if listed:
+        _add_bedrock_candidates(listed, surviving, openrouter_models, updates, new_models)
+        _sync_bedrock_thinking(listed, surviving, updates, new_models)
+    _sync_openrouter_claude_thinking(surviving, updates, new_models)
+    _sync_openrouter_gemini_thinking(surviving, updates, new_models)
+    _sync_openrouter_openai_thinking(openrouter_models, surviving, updates, new_models)
+    _sync_claude_code_thinking(surviving, updates, new_models)
 
     print("\n[6/6] Applying changes...")
     apply_updates_to_file(updates, new_models, deprecated, current, dry_run=args.dry_run)

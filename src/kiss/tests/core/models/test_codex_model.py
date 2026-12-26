@@ -23,9 +23,8 @@ from kiss.core.models.codex_model import (
 from kiss.core.models.model import Attachment
 from kiss.core.models.model_info import MODEL_INFO, model
 from kiss.scripts.update_models import SUBSCRIPTION_INCOMPATIBLE_CODEX_SLUGS
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 from kiss.tests.conftest import IS_WINDOWS, posix_only
-from kiss.tests.core.models.test_cli_subprocess_lifecycle import install_cli
+from kiss.tests.core.models.test_cli_subprocess_lifecycle import healthy_turn, install_cli
 
 _has_codex = shutil.which("codex") is not None
 
@@ -51,9 +50,7 @@ _CODEX_MODEL_NAMES = (
 # catalog. Derived from the updater's exclusion set so the two cannot
 # drift (a refresh once resurrected them when this list was standalone).
 _SUBSCRIPTION_INCOMPATIBLE_NAMES = tuple(
-    sorted(
-        f"codex/{slug}" for slug in SUBSCRIPTION_INCOMPATIBLE_CODEX_SLUGS
-    )
+    sorted(f"codex/{slug}" for slug in SUBSCRIPTION_INCOMPATIBLE_CODEX_SLUGS)
 )
 
 
@@ -146,14 +143,12 @@ class TestUiCandidatePaths:
 
     def test_includes_macos_system_app_bundle(self) -> None:
         assert (
-            "/Applications/Codex.app/Contents/Resources/codex"
-            in codex_module._UI_CANDIDATE_PATHS
+            "/Applications/Codex.app/Contents/Resources/codex" in codex_module._UI_CANDIDATE_PATHS
         )
 
     def test_includes_macos_user_app_bundle(self) -> None:
         assert (
-            "~/Applications/Codex.app/Contents/Resources/codex"
-            in codex_module._UI_CANDIDATE_PATHS
+            "~/Applications/Codex.app/Contents/Resources/codex" in codex_module._UI_CANDIDATE_PATHS
         )
 
     def test_includes_windows_install_path(self) -> None:
@@ -167,7 +162,6 @@ class TestUiCandidatePaths:
 
 
 class TestCliModelName:
-
     def test_default_strips_to_default(self) -> None:
         m = CodexModel("codex/default")
         assert m._cli_model == "default"
@@ -182,7 +176,6 @@ class TestCliModelName:
 
 
 class TestBuildCliArgs:
-
     def test_default_omits_model_flag(self) -> None:
         m = CodexModel("codex/default")
         args = m._build_cli_args("/tmp/sys.md")
@@ -227,7 +220,6 @@ class TestBuildCliArgs:
 
 
 class TestBuildPrompt:
-
     def test_single_user_message(self) -> None:
         m = CodexModel("codex/default")
         m.initialize("hello there")
@@ -252,7 +244,6 @@ class TestBuildPrompt:
 
 
 class TestParseStreamEvents:
-
     def test_agent_message_emits_text_and_calls_callback(self) -> None:
         tokens: list[str] = []
         m = CodexModel("codex/default", token_callback=tokens.append)
@@ -350,24 +341,43 @@ class TestParseStreamEvents:
 
 
 class TestGenerateAndProcessWithTools:
-
-    @pytest.mark.slow
-    def test_system_prompt_restored_when_originally_empty(self) -> None:
+    def test_system_prompt_restored_when_originally_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        install_cli(tmp_path, monkeypatch, "codex", healthy_turn("codex"))
         m = CodexModel("codex/default")
         m.initialize("test")
-        try:
-            m.generate_and_process_with_tools({"finish": lambda result: result})
-        except Exception:
-            pass
+        calls, content, _ = m.generate_and_process_with_tools({"finish": lambda result: result})
+        assert (calls, content) == ([], "hello")
         assert "system_instruction" not in m.model_config
+
+    def test_a_reasoning_item_streams_as_thinking_before_the_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A real CLI turn's reasoning summary reaches the thinking callback."""
+        item = {"type": "item.completed", "item": {"type": "reasoning", "text": "**Plan**"}}
+        body = healthy_turn("codex").replace(
+            "    sys.stdin.read()\n", f"    sys.stdin.read()\n    print({json.dumps(item)!r})\n"
+        )
+        install_cli(tmp_path, monkeypatch, "codex", body)
+        events: list[object] = []
+        m = CodexModel(
+            "codex/default", token_callback=events.append, thinking_callback=events.append
+        )
+        m.initialize("test")
+        content, _ = m.generate()
+        assert content == "hello"
+        assert events == [True, "Plan", False, "hello"]
 
 
 class TestTokenExtraction:
-
     def test_extract_from_non_dict(self) -> None:
         m = CodexModel("codex/default")
         assert m.extract_input_output_token_counts_from_response("bad") == (
-            0, 0, 0, 0,
+            0,
+            0,
+            0,
+            0,
         )
 
     def test_extract_subtracts_cached_from_input(self) -> None:
@@ -554,6 +564,30 @@ class TestModelInfoEntries:
             assert name not in MODEL_INFO
 
 
+def _is_reasoning_with_text(line: str) -> bool:
+    """Whether a raw codex JSONL *line* completes a reasoning item carrying any text.
+
+    Any item type naming reasoning and any text field count, so a
+    spelling the parser does not know yet still counts as a summary.
+    """
+    try:
+        event = json.loads(line)
+    except ValueError:  # a progress line or a torn write, which the stream reader skips too
+        return False
+    if not isinstance(event, dict) or event.get("type") != "item.completed":
+        return False
+    item = event.get("item")
+    return (
+        isinstance(item, dict)
+        and "reasoning" in str(item.get("type"))
+        and any(
+            isinstance(value, str) and value.strip()
+            for key, value in item.items()
+            if key not in ("id", "type", "status")
+        )
+    )
+
+
 @requires_codex_cli
 @pytest.mark.slow
 @pytest.mark.live_cli
@@ -591,16 +625,39 @@ class TestGenerateIntegration:
         assert len(tokens) > 0
 
     @pytest.mark.timeout(600)
-    def test_generate_streams_reasoning_as_thinking(self) -> None:
+    def test_generate_streams_reasoning_as_thinking(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A turn that needs reasoning shows its summary titles as thinking.
 
         The backend sends Codex summaries as bold titles only; they must
         reach the thinking callback, as plain text, before the answer.
         The model skips the summary when it reasons briefly (about one
         turn in eight on this prompt), so up to four turns are tried.
+        The real CLI runs behind a script that copies its JSONL to a
+        file, so a turn is skipped only when its raw output carried no
+        reasoning item with text, not when the parser dropped one.
         """
-        events: list[object] = []
+        jsonl = tmp_path / "turn.jsonl"
+        install_cli(
+            tmp_path,
+            monkeypatch,
+            "codex",
+            f"""
+            import subprocess, sys
+            child = subprocess.Popen([{shutil.which("codex")!r}, *sys.argv[1:]],
+                                     stdout=subprocess.PIPE)
+            with open({str(jsonl)!r}, "ab") as copy:
+                for line in child.stdout:
+                    copy.write(line)
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.flush()
+            sys.exit(child.wait())
+        """,
+        )
         for _ in range(4):
+            jsonl.write_bytes(b"")
+            events: list[object] = []
             m = CodexModel(
                 "codex/default",
                 token_callback=events.append,
@@ -613,8 +670,11 @@ class TestGenerateIntegration:
             )
             content, _ = m.generate()
             assert content
-            if True in events:
+            if any(_is_reasoning_with_text(line) for line in jsonl.read_text().splitlines()):
                 break
+        else:
+            pytest.skip("codex sent no reasoning summary in four turns")
+        assert True in events, "the turn's reasoning summary never reached the thinking callback"
         start = events.index(True)
         thinking = events[start + 1]
         assert events[start + 2] is False
@@ -655,9 +715,7 @@ class TestGenerateIntegration:
             """
             return result
 
-        function_calls, content, _response = m.generate_and_process_with_tools(
-            {"finish": finish}
-        )
+        function_calls, content, _response = m.generate_and_process_with_tools({"finish": finish})
         assert content
         if function_calls:
             assert function_calls[0]["name"] == "finish"

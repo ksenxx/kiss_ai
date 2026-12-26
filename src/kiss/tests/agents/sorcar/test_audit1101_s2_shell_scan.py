@@ -57,8 +57,12 @@ def _programs(command: str) -> list[str]:
 
 
 def _bash(command: str) -> str:
-    """What bash prints for *command*, with ``S2_UNSET`` unset."""
-    env = {key: value for key, value in os.environ.items() if key != "S2_UNSET"}
+    """What bash prints for *command* in a minimal environment (``S2_UNSET`` is not in it).
+
+    Not the test process's: its ``BASH_ENV``, exported functions or
+    ``SHELLOPTS`` would change what the oracle answers.
+    """
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/"), "LC_ALL": "C"}
     return subprocess.run(["bash", "-c", command], capture_output=True, text=True, check=True,
                           timeout=10, env=env).stdout
 
@@ -196,6 +200,18 @@ def test_a_scan_past_the_nesting_limit_refuses_rather_than_fails_open(
     assert _programs(within) == [":", "cat"]
     assert heredoc_guard(within, "/w", lambda path: True) == HEREDOC_VERDICT.format(
         path="/w/tracked.txt")
+    # Audit P154-3: a flat pipeline of groups nests nothing, yet the guard follows the
+    # here-document one frame per group; past the stack it returns the limit's verdict as
+    # the tool's refusal rather than raising RecursionError out of the guard.
+    piped = "cat <<'EOF' " + "| { cat; } " * 1_000 + "| tee tracked.txt\nREPLACEMENT\nEOF"
+    assert heredoc_guard(piped, "/w", lambda path: True) == TOO_DEEP_VERDICT
+    tools = UsefulTools(work_dir=str(tmp_path))
+    assert tools.Bash(piped, "piped", timeout_seconds=5) == TOO_DEEP_VERDICT
+    with pytest.raises(TooDeepError):
+        heredoc_targets(piped)
+    short = "cat <<'EOF' " + "| { cat; } " * 5 + "| tee tracked.txt\nREPLACEMENT\nEOF"
+    assert heredoc_targets(short) == ["tracked.txt"]
+    assert target.read_text() == "ORIGINAL\n"
 
 
 def test_nested_expansions_count_toward_the_nesting_limit() -> None:
@@ -1030,6 +1046,17 @@ _SKIPPED = (
     (f"(cat() {{ :; }}); cat > victim {_OWNED}", "victim"),
     (f"cat() {{ :; }} | true; cat > victim {_OWNED}", "victim"),
     (f"if false; then cat() {{ :; }}; fi; cat > victim {_OWNED}", "victim"),
+    # Audit 2026-12-21 P163-1b: so may one after ``&&``, or in a brace group after it:
+    # bash then runs the builtin of that name
+    (f"false && cd() {{ :; }}; cd sub; cat > victim {_OWNED}", "sub/victim"),
+    (f"false && {{ cd() {{ :; }}; }}; cd sub; cat > victim {_OWNED}", "sub/victim"),
+    ("false && mapfile() { :; }; mapfile -C 'cat > victim #' -c 1 lines <<'EOF'\n"
+     "first\nowned\nEOF\n", "victim"),
+    # P163 review: so may an assignment after ``&&`` in a group whose list ends at its closer
+    (f'T=victim; {{ false && {{ T=new; }} }}; cat > "$T" {_OWNED}', "victim"),
+    # P163 second review: and when the and-list ends in a pipeline
+    (f"false && cd sub && true | true; cat > victim {_OWNED}", "victim"),
+    (f'T=victim; false && T=new && true | true; cat > "$T" {_OWNED}', "victim"),
     (f'set -o posix; T=new; T=victim :; cat > "$T" {_OWNED}', "victim"),
     (f"bash --posix -c 'T=new; T=victim :; cat > \"$T\"' {_OWNED}", "victim"),
     (f'shopt -s failglob\nT=victim\n: nosuch*; T=new\ncat > "$T" {_OWNED}', "victim"),
@@ -1043,12 +1070,13 @@ def test_what_bash_skips_is_not_taken_for_run(tmp_path: Path) -> None:
     redirection fails, leaves a body at ``return``, ``break`` and ``continue``, and runs
     another text under ``posix`` or ``failglob``: the state the scan kept (a directory, a
     variable, a function named ``cat``) was not the shell's, and the existing file was
-    rewritten.  What may not have run is in doubt from there to the end of the line."""
+    rewritten.  What may not have run is in doubt from there to the end of the line.
+    (The verdict is asked where only the file bash rewrites exists.)"""
     for command, written in _SKIPPED:
         if _oracle_runs(command):
             assert _overwritten(tmp_path, command, ["victim", "sub/victim"]) == {written}, command
             assert (tmp_path / written).read_text() == "owned\n", command
-        assert _verdict(command, {"victim", "sub/victim"}) is not None, command
+        assert _verdict(command, {written}) is not None, command
 
 
 #: FX45 (review of FX12, S13/F3): no startup variable reaches these child shells with a value.
@@ -1305,6 +1333,45 @@ def test_a_function_call_sets_what_its_body_sets(tmp_path: Path) -> None:
         assert _overwritten(tmp_path, command, [written, "victim"]) == {written}, command
         assert heredoc_guard(command, str(tmp_path), os.path.lexists) == _UNRESOLVED(
             path=target), command
+    # Audit 2026-12-21 P163-1: a function named as ``readarray`` is the function, with ``-C``
+    # too: the scan looked up a function ``eval`` for it, and failed or followed that one
+    for defined in ("", "eval() { :; }; "):
+        command = f"{defined}readarray() {{ cat > victim; }}; readarray -C cb lines {_OWNED}"
+        assert _overwritten(tmp_path, command, ["victim"]) == {"victim"}, command
+        assert _verdict(command, {"victim"}) == HEREDOC_VERDICT.format(path="/w/victim"), command
+    # P163-1c: an ``unset`` removes a function, and the builtin of its name runs again;
+    # ``-v`` names a variable, and the function stays
+    for unset, written in (("unset -f cd", "sub/victim"), ("N=cd; unset $N", "sub/victim"),
+                           ("unset -v cd", "victim")):
+        command = f"cd() {{ :; }}; {unset}; cd sub; cat > victim {_OWNED}"
+        assert _overwritten(tmp_path, command, ["victim", "sub/victim"]) == {written}, command
+        assert _verdict(command, {written}) is not None, command
+    assert _verdict(command, {"sub/victim"}) is None, command
+    # P163 review: what bash keeps defined stays known.  A call after ``&&`` runs only when
+    # the definition before it ran; an ``unset`` in a body not called, in a subshell or a
+    # pipeline stage ends there; a plain ``unset`` of a set variable unsets the variable
+    # (and of its name twice, the function too; ``unset -f`` leaves the variable); an
+    # ``unset`` in a backtick substitution or a child shell ends there too
+    both = ["victim", "sub/victim"]
+    for kept in ("true && cd() { :; } && cd sub &&", "true && { cd() { :; }; } && cd sub &&",
+                 "cd() { :; }; cleanup() { unset -f cd; }; cd sub;",
+                 "cd() { :; }; (unset -f cd); cd sub;", "cd() { :; }; unset -f cd | cat; cd sub;",
+                 "cd() { :; }; cd=text; unset cd; cd sub;",
+                 "cd() { :; }; { :; } && unset -f cd & cd sub;",
+                 "cd() { :; }; : \"`unset -f cd`\"; cd sub;",
+                 "cd() { :; }; bash -c 'unset -f cd'; cd sub;",
+                 "cd=text; unset -f cd; cd() { :; }; unset cd; cd sub;",
+                 "cd() { :; }; cd=text; cleanup() { unset -f cd; }; unset cd; cd sub;"):
+        command = f"{kept} cat > victim {_OWNED}"
+        assert _overwritten(tmp_path, command, both) == {"victim"}, command
+        assert _verdict(command, {"sub/victim"}) is None, command
+        assert _verdict(command, {"victim"}) == HEREDOC_VERDICT.format(path="/w/victim"), command
+    for forgotten in ("cd() { :; }; cd=text; unset cd cd", "false && cd() { :; } || true",
+                      "{ false && cd() { :; } }", "false && cd() { :; } && true | true",
+                      "false && { cd() { :; }; } && true | true"):
+        command = f"{forgotten}; cd sub; cat > victim {_OWNED}"
+        assert _overwritten(tmp_path, command, both) == {"sub/victim"}, command
+        assert _verdict(command, {"sub/victim"}) is not None, command
     for body in ('echo "$@"', "V=1 | cat", "( cd src; T=x )"):
         kept = f'T=victim; log() {{ {body}; }}; log x; cat > "$T" {_OWNED}'
         assert _overwritten(tmp_path, kept, ["victim"]) == {"victim"}, kept
@@ -1591,6 +1658,9 @@ _DESCRIPTOR_SPELLINGS = (
     f"exec 3>>victim; exec 1>&3-; cat {_OWNED}", f"exec 3>>victim; {{ cat; }} >&3- {_OWNED}",
     f"exec 1<>victim; cat {_OWNED}", f"cat 01<>victim {_OWNED}", f"exec 01>>victim; cat {_OWNED}",
     f"exec 13>>victim; cat >&13 {_OWNED}", f"exec 3>>victim; exec 1<&3; cat {_OWNED}",
+    # Audit 2026-12-21 P163-2: zeros past the 4300 digits Python converts to an integer
+    f"exec {'0' * 4300}3>>victim; cat >&3 {_OWNED}",
+    f"exec 3>>victim; cat >&{'0' * 4300}3 {_OWNED}",
     # the output still goes down the pipe: descriptor 11 is not the standard output, a
     # name of the standard output is the pipe, and so is a copy of it put back
     *(f"cat {sink} <<'EOF' | tee victim >/dev/null\nowned\nEOF\n"

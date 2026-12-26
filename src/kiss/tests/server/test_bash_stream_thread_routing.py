@@ -16,8 +16,8 @@ from __future__ import annotations
 
 import functools
 import itertools
+import shlex
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -25,28 +25,15 @@ from typing import Any
 from kiss.agents.sorcar import task_digest
 from kiss.agents.sorcar.docker_manager import _timeout_message, _with_exit_code
 from kiss.agents.sorcar.useful_tools import UsefulTools, sleep_alternative
-from kiss.server.json_printer import JsonPrinter
+from kiss.tests.agents.sorcar.conftest import job_id
+from kiss.tests.server.parallel_agent_harness import TaskCapturePrinter
+from kiss.tests.server.pause import Pause
 
 
-class _CapturingPrinter(JsonPrinter):
-    """JsonPrinter that additionally captures every broadcast event.
-
-    Per project test policy the transport is captured by subclassing
-    ``broadcast()`` (see ``test_printer_equivalence.py``); the base
-    class recording/persistence path still runs unchanged.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.captured: list[dict[str, Any]] = []
-        self._captured_lock = threading.Lock()
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        """Record the (taskId-injected) event and capture a copy."""
-        event = self._inject_task_id(event)
-        with self._captured_lock:
-            self.captured.append(dict(event))
-        super().broadcast(event)
+def _opens(gate: Path, _frame_locals: dict[str, Any]) -> bool:
+    """Create *gate* and let the call go on: a *matching* of :class:`Pause`."""
+    gate.touch()
+    return False
 
 
 class BashStreamTaskRoutingTest(unittest.TestCase):
@@ -56,7 +43,7 @@ class BashStreamTaskRoutingTest(unittest.TestCase):
 
     def _run_bash_with_streaming(
         self,
-    ) -> tuple[_CapturingPrinter, list[dict[str, Any]], str]:
+    ) -> tuple[TaskCapturePrinter, list[dict[str, Any]], str]:
         """Run a streaming Bash command through a real JsonPrinter.
 
         Mirrors the production wiring: the agent thread sets the
@@ -68,7 +55,7 @@ class BashStreamTaskRoutingTest(unittest.TestCase):
         Returns:
             Tuple of (printer, recorded display events, Bash result).
         """
-        printer = _CapturingPrinter()
+        printer = TaskCapturePrinter()
         printer._thread_local.task_id = self.TASK_ID
         printer.start_recording()
 
@@ -93,7 +80,11 @@ class BashStreamTaskRoutingTest(unittest.TestCase):
         what the chat page replays into the tool panel's bash sub panel
         and what gets persisted to history — was missing the output.
         """
-        _, events, result = self._run_bash_with_streaming()
+        # Every broadcast ``system_output`` event must carry ``taskId`` too:
+        # an event without it is treated by ``WebPrinter`` as a global system
+        # event and sent verbatim to EVERY connected client (the "garbage in
+        # the chat page" symptom).
+        printer, events, result = self._run_bash_with_streaming()
         self.assertIn("hello_stream", result)
         self.assertIn("world_stream", result)
         sys_out = "".join(
@@ -101,15 +92,6 @@ class BashStreamTaskRoutingTest(unittest.TestCase):
         )
         self.assertIn("hello_stream", sys_out)
         self.assertIn("world_stream", sys_out)
-
-    def test_streamed_events_carry_the_task_id(self) -> None:
-        """Every broadcast ``system_output`` event must carry ``taskId``.
-
-        An event without ``taskId`` is treated by ``WebPrinter`` as a
-        global system event and is sent verbatim to EVERY connected
-        client — that is the "garbage in the chat page" symptom.
-        """
-        printer, _, _ = self._run_bash_with_streaming()
         sys_events = [
             e for e in printer.captured if e.get("type") == "system_output"
         ]
@@ -132,7 +114,7 @@ class StreamedResultStatusTest(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.printer = _CapturingPrinter()
+        self.printer = TaskCapturePrinter()
         self.printer._thread_local.task_id = "task-status"
         self.printer.start_recording()
         self.tools = UsefulTools(
@@ -151,9 +133,19 @@ class StreamedResultStatusTest(unittest.TestCase):
         return self._record(self.returned)
 
     def _waited(self) -> str:
-        """Return the note of a long sleep spent waiting on a job, as the tools write it."""
-        self.tools.Bash("sleep 0.2", "job", background=True)
-        note = self.tools.Bash("sleep 40; true", "waits", timeout_seconds=60)
+        """Return the note of a long sleep spent waiting on a job, as the tools write it.
+
+        The job runs until the wait on it begins: one that ended first,
+        under load, made the sleep run as written, for 40 seconds.
+        """
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        gate = Path(folder.name, "gate")
+        command = f"until [ -e {shlex.quote(gate.as_posix())} ]; do sleep 0.05; done"
+        job = job_id(self.tools.Bash(command, "job", background=True))
+        self.addCleanup(self.tools.bash_job, job, action="kill")
+        with Pause(UsefulTools._wait_on_job.__code__, functools.partial(_opens, gate)):
+            note = self.tools.Bash("sleep 40; true", "waits", timeout_seconds=60)
         # On a line of its own (audit 2026-11-21 G1): glued to the result, it joined the
         # exit code, an ``until`` verdict or the output's last line.
         shape = r"\A\nWaited on job \w+ for up to 40 s instead of sleeping \(.+\)\.\n\Z"

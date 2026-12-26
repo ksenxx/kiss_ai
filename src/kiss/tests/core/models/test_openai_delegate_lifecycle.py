@@ -35,11 +35,12 @@ from __future__ import annotations
 
 import json
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 import pytest
 
+from kiss.core import stop_signal
 from kiss.core.context_compaction import apply_compaction, plan_compaction
 from kiss.core.models.model_info import (
     custom_model_config,
@@ -54,9 +55,10 @@ from kiss.tests.core.models.openai_sse_harness import (
     Reply,
     Request,
     ScriptedOpenAIServer,
+    StreamRecorder,
     responses_event,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, on_thread
 
 _MODEL = "gpt-delegate-under-test"
 _REASONING_TEXT = "weighing the options"
@@ -267,30 +269,13 @@ def _run_tool_turn(model: OpenAICompatibleModel) -> None:
     )
 
 
-class _Printer:
-    """Collects what one run's printer would have rendered."""
-
-    def __init__(self) -> None:
-        """Start with empty transcripts."""
-        self.tokens: list[str] = []
-        self.thinking: list[bool] = []
-
-    def token(self, text: str) -> None:
-        """Record a streamed token."""
-        self.tokens.append(text)
-
-    def bracket(self, is_start: bool) -> None:
-        """Record a thinking-bracket transition."""
-        self.thinking.append(is_start)
-
-
 class TestDelegateCallbacksFollowTheModel:
     """I1: the cached delegate must stream to the *current* printer."""
 
     def test_second_run_streams_to_the_new_printer(self) -> None:
         """Rebinding the model's callbacks must reach the delegate."""
         with ScriptedOpenAIServer(_ToolTurnPolicy()) as server:
-            first = _Printer()
+            first = StreamRecorder()
             model = _make_chat_model(
                 server.base_url, first.token, first.bracket
             )
@@ -300,7 +285,7 @@ class TestDelegateCallbacksFollowTheModel:
 
             # Exactly what KISSAgent._reset does when the same model
             # instance is reused for the next task.
-            second = _Printer()
+            second = StreamRecorder()
             model.token_callback = second.token
             model.thinking_callback = second.bracket
             model.reset_conversation()
@@ -621,7 +606,7 @@ def test_a_built_model_keeps_its_id_for_delegated_turns_and_embeddings() -> None
 @pytest.mark.parametrize("streaming", [False, True])
 def test_delegated_turn_returns_the_tool_call(streaming: bool) -> None:
     """Both transports must still parse the delegated tool call."""
-    printer = _Printer()
+    printer = StreamRecorder()
     with ScriptedOpenAIServer(_ToolTurnPolicy()) as server:
         model = _make_chat_model(
             server.base_url,
@@ -640,6 +625,19 @@ def test_delegated_turn_returns_the_tool_call(streaming: bool) -> None:
     assert model.take_partial_usage_response() is None, "a returned response is billed again"
 
 
+def _tool_turn_into(
+    model: OpenAICompatibleModel, stop: threading.Event, errors: list[BaseException]
+) -> None:
+    """Thread body: one delegated tool turn of *model* under *stop*, what it raised in *errors*."""
+    stop_signal.set_thread_stop_event(stop)
+    try:
+        model.generate_and_process_with_tools({"echo": echo}, tools_schema=_TOOLS)
+    except BaseException as error:  # noqa: BLE001 - the error is the result
+        errors.append(error)
+    finally:
+        stop_signal.set_thread_stop_event(None)
+
+
 def test_a_forced_stop_after_the_delegate_returned_still_bills_its_response() -> None:
     """A forced Stop while the owner files the delegated turn loses no usage (audit C8/F2).
 
@@ -649,14 +647,24 @@ def test_a_forced_stop_after_the_delegate_returned_still_bills_its_response() ->
     held as it appends the assistant message.
     """
     filing_code = OpenAICompatibleModel._append_assistant_turn.__code__
-    with ScriptedOpenAIServer(_ToolTurnPolicy()) as server, ThreadPoolExecutor(1) as task:
+    errors: list[BaseException] = []
+    stop = threading.Event()
+    with ScriptedOpenAIServer(_ToolTurnPolicy()) as server:
         model = _make_chat_model(server.base_url)
-        thread_id = task.submit(threading.get_ident).result(10)
-        with Pause(filing_code, lambda _locals: True) as filing:
-            turn = task.submit(model.generate_and_process_with_tools, {"echo": echo}, _TOOLS)
-            assert filing.paused.wait(10), "the delegated turn never came back"
-            assert inject_async_exception(thread_id, KeyboardInterrupt) == 1  # the runner's Stop
-        assert isinstance(turn.exception(10), KeyboardInterrupt), "the Stop was ignored"
+        turn = threading.Thread(target=_tool_turn_into, args=(model, stop, errors), daemon=True)
+        try:
+            with Pause(filing_code, partial(on_thread, turn)) as filing:
+                turn.start()
+                assert filing.paused.wait(10), "the delegated turn never came back"
+                assert inject_async_exception(turn.ident or -1, KeyboardInterrupt) == 1  # a Stop
+        except BaseException:
+            stop.set()  # the turn may be in a request the Pause's release does not end
+            raise
+        finally:
+            if turn.ident is not None:
+                turn.join(10)
+    assert not turn.is_alive(), "the stopped turn never returned"
+    assert errors and isinstance(errors[0], KeyboardInterrupt), f"the Stop was ignored: {errors}"
     billed = model.take_partial_usage_response()
     assert billed is not None, "the delegated response was lost to the bill"
     assert model.extract_input_output_token_counts_from_response(billed)[:2] == (5, 4)

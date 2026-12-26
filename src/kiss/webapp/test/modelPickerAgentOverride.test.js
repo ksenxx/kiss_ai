@@ -26,6 +26,8 @@ const {
   stubRaf,
   clickTab,
   twoTabs,
+  modelLabel: label,
+  pickModel: pickFromDropdown,
 } = require('./simplify2_harness');
 
 const USER_MODEL = 'claude-opus-5';
@@ -46,32 +48,12 @@ function makePage() {
   });
 }
 
-function label(win) {
-  // Strip the U+200E marks refreshModelLabel adds for the pill's
-  // leading-truncation (RTL line) rendering.
-  return win.document
-    .getElementById('model-name')
-    .textContent.replace(/\u200e/g, '');
-}
-
-/** Deliver the daemon's model list with `selected` as its default model. */
+/**
+ * Deliver the daemon's model list with `selected` as its default model,
+ * in records of its own: the page counts a pick in them.
+ */
 function sendModels(win, selected) {
-  send(win, {type: 'models', models: MODEL_LIST, selected: selected});
-}
-
-/** Open the picker and click *model*. */
-function pickFromDropdown(win, model) {
-  win.document
-    .getElementById('model-btn')
-    .dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
-  const items = Array.from(
-    win.document.querySelectorAll('#model-list .model-item'),
-  );
-  const wanted = items.find(
-    el => el.textContent.replace(/\u200e/g, '').indexOf(model) === 0,
-  );
-  assert.ok(wanted, 'the model list must offer ' + model);
-  wanted.dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
+  send(win, {type: 'models', models: MODEL_LIST.map(m => ({...m})), selected});
 }
 
 /** Submit a prompt and return the `submit` message the page posted. */

@@ -16,27 +16,14 @@ replaced by a capture-list helper.
 
 from __future__ import annotations
 
-import threading
+import tempfile
 import unittest
-from typing import Any
+from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
-
-
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]]]:
-    """Build a AgentServer whose broadcasts are captured in a list."""
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def capture(event: dict[str, Any]) -> None:
-        with lock:
-            events.append(event)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    return server, events
+from kiss.tests.server.conftest import init_repo
+from kiss.tests.server.conftest import make_capturing_server as _make_server
 
 
 class TestUnknownCommandErrorRouted(unittest.TestCase):
@@ -58,10 +45,6 @@ class TestUnknownCommandErrorRouted(unittest.TestCase):
 
 class TestWorktreeProgressRouted(unittest.TestCase):
     def test_worktree_progress_carries_tab_id(self) -> None:
-        import subprocess
-        import tempfile
-        from pathlib import Path as _Path
-
         server, events = _make_server()
         agent = ChatSorcarAgent("Sorcar")
         state = agent_state.AgentState(
@@ -70,16 +53,8 @@ class TestWorktreeProgressRouted(unittest.TestCase):
         agent_state.register(state)
         try:
             with tempfile.TemporaryDirectory() as td:
-                repo = _Path(td)
-                for cmd in (
-                    ["init", "-b", "main"],
-                    ["config", "user.email", "t@t.com"],
-                    ["config", "user.name", "T"],
-                    ["commit", "--allow-empty", "-m", "init"],
-                ):
-                    subprocess.run(
-                        ["git", "-C", td, *cmd], check=True, capture_output=True,
-                    )
+                repo = Path(td)
+                init_repo(repo)
                 agent.work_dir = td
                 assert "Created worktree" in agent.create_worktree()
                 wt_work_dir = agent._wt_work_dir

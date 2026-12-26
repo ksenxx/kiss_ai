@@ -124,9 +124,15 @@ def children() -> Iterator[list[subprocess.Popen[bytes]]]:
                 child.wait(timeout=60)
 
 
-def _spawn(children: list[subprocess.Popen[bytes]], *command: str) -> subprocess.Popen[bytes]:
-    """Start *command* as a child process that the ``children`` fixture ends."""
-    children.append(subprocess.Popen(command))
+def _spawn(children: list[subprocess.Popen[bytes]], *args: str) -> subprocess.Popen[bytes]:
+    """Start Python with *args* as a child process that the ``children`` fixture ends.
+
+    The interpreter itself, not ``sys.executable``: a venv's python.exe
+    may be only a launcher, whose end leaves the interpreter it started
+    (the listener) running.  The child scripts need no package of the venv.
+    """
+    python = getattr(sys, "_base_executable", "") or sys.executable
+    children.append(subprocess.Popen([python, *args]))
     return children[-1]
 
 
@@ -164,6 +170,9 @@ def test_is_kiss_web_tells_the_daemon_of_an_app(tmp_path: Path) -> None:
     elsewhere = line_of([str(app / ".." / "other" / "kiss-web.exe")])
     assert windows_install.is_kiss_web(elsewhere, tmp_path / "other")
     assert not windows_install.is_kiss_web(elsewhere, app)
+    # Windows separates words at a space or a tab only: a no-break space is part of a name.
+    unbroken = line_of([str(tmp_path / "no\u00a0break" / "kiss-web.exe")])
+    assert windows_install.is_kiss_web(unbroken, tmp_path / "no\u00a0break")
     for line in (
         "",
         r"C:\Windows\System32\svchost.exe -k netsvcs",
@@ -176,6 +185,8 @@ def test_is_kiss_web_tells_the_daemon_of_an_app(tmp_path: Path) -> None:
         # Nor is a program a Python for a name that starts like one, or for its ``-m``.
         line_of(["python-editor.exe", str(app / "kiss-web-script.py")]),
         line_of([str(scripts / "worker.exe"), "-m", "kiss.server.web_server"]),
+        # An unclosed quote runs to the end of the line, in the same word.
+        f'python.exe {tmp_path / "kiss-web"}"hook.py',
     ):
         assert not windows_install.is_kiss_web(line, None)
         assert not windows_install.is_kiss_web(line, app)
@@ -258,6 +269,10 @@ def test_daemon_home_is_the_state_directory_of_the_logon_command(tmp_path: Path)
     python = r"C:\Users\me\.s10s\s10s\.venv\Scripts\pythonw.exe"
     logon = f'"{python}" -m kiss.server.windows_install start-daemon'
     assert windows_install.daemon_home(logon) == PureWindowsPath(r"C:\Users\me\.s10s")
+    unbroken = python.replace("me", "m\u00a0e")
+    assert windows_install.daemon_home(
+        subprocess.list2cmdline([unbroken, "-m", "kiss.server.windows_install", "start-daemon"])
+    ) == PureWindowsPath("C:\\Users\\m\u00a0e\\.s10s")
     assert windows_install.daemon_home("") is None
     # Not a logon command, and one whose interpreter is not in an app's environment.
     # Nor one with other words after it than the installer writes: Windows starts the
@@ -306,8 +321,8 @@ def test_end_processes_tells_of_the_one_that_does_not_end(
     tmp_path: Path, children: list[subprocess.Popen[bytes]]
 ) -> None:
     """Processes that end are waited for; one still running after the time given is an error."""
-    ends = _spawn(children, sys.executable, "-c", "import time; time.sleep(600)")
-    stays = _spawn(children, sys.executable, "-c", _STAYS, str(tmp_path / "ready"))
+    ends = _spawn(children, "-c", "import time; time.sleep(600)")
+    stays = _spawn(children, "-c", _STAYS, str(tmp_path / "ready"))
     _wait_for_file(tmp_path / "ready", stays)
     # A child that ended is gone once it is waited for: this thread does, for two minutes.
     reaper = threading.Thread(target=ends.wait, kwargs={"timeout": 120}, daemon=True)
@@ -315,7 +330,7 @@ def test_end_processes_tells_of_the_one_that_does_not_end(
     windows_install.end_processes([ends.pid], timeout=60)
     reaper.join(timeout=60)
     assert ends.returncode == -signal.SIGTERM
-    windows_install.end_processes([ends.pid], timeout=0)  # gone already: nothing to end
+    windows_install.end_processes([], timeout=0)  # nothing to end
     with pytest.raises(OSError, match=rf"process {stays.pid}\) is still running, 0\.3 seconds"):
         windows_install.end_processes([stays.pid], timeout=0.3)
     assert stays.poll() is None
@@ -375,10 +390,16 @@ def _register(workdir: Path, home: Path, run_key: str) -> str:
         return command
 
 
-def _read_workdir_until(done: threading.Event, state: Path, seen: set[Path]) -> None:
-    """Add to *seen* the work directory recorded in *state*, read again and again until *done*."""
+def _read_workdir_until(
+    done: threading.Event, state: Path, seen: list[Path], reading: threading.Event,
+) -> None:
+    """Append to *seen* the work directory recorded in *state*, read again and again until *done*.
+
+    *reading* is set once the first read is in.
+    """
     while not done.is_set():
-        seen.add(windows_install.service_workdir(state))
+        seen.append(windows_install.service_workdir(state))
+        reading.set()
 
 
 @windows_only
@@ -394,18 +415,22 @@ def test_a_logon_reads_one_work_directory_while_it_is_registered_again(
     first.mkdir()
     second.mkdir()
     _register(first, home, scratch_key)
-    done, seen = threading.Event(), set[Path]()
-    reader = threading.Thread(target=_read_workdir_until, args=(done, home, seen))
+    done, reading, seen = threading.Event(), threading.Event(), list[Path]()
+    reader = threading.Thread(target=_read_workdir_until, args=(done, home, seen, reading))
     reader.start()
     try:
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
+        assert reading.wait(timeout=60), "the reader has not read the record in a minute"
+        before = len(seen)
+        for _ in range(100):
             for workdir in (second, first):
                 _register(workdir, home, scratch_key)
+        during = len(seen) - before
     finally:
         done.set()
         reader.join(timeout=60)
-    assert seen and seen <= {first, second}
+    assert not reader.is_alive()
+    assert during > 0, "no read while the record was registered again"
+    assert set(seen) <= {first, second}
 
 
 @windows_only
@@ -488,8 +513,8 @@ def test_stop_daemon_ends_only_the_kiss_web_of_the_app(
     port = find_free_port()
     ready, named = tmp_path / "ready", app / "docs" / "kiss-web"
     named.parent.mkdir()
-    daemon = _spawn(children, sys.executable, str(script), "127.0.0.1", str(port), str(ready))
-    bystander = _spawn(children, sys.executable, str(other), "127.0.0.2", str(port), str(named))
+    daemon = _spawn(children, str(script), "127.0.0.1", str(port), str(ready))
+    bystander = _spawn(children, str(other), "127.0.0.2", str(port), str(named))
     _wait_for_file(ready, daemon)
     _wait_for_file(named, bystander)
     assert len(windows_install.listeners(port)) == 2

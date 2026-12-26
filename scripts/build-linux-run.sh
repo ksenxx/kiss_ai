@@ -28,7 +28,8 @@
 # archive into ~/.kiss/kiss_pkg and runs that install.sh, which downloads
 # uv, Python, the Python packages and Chromium (about 1 GB, so the
 # machine must be online), builds the app in ~/.kiss/kiss, starts the
-# kiss-web daemon and opens the app's window.
+# kiss-web daemon and opens the app's window.  The app is installed
+# compiled, and install.sh deletes the unpacked sources when it is done.
 #
 # It builds on macOS and on Linux, with tar and gzip alone.
 

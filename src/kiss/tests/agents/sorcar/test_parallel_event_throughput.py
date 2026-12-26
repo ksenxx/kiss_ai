@@ -13,6 +13,7 @@ threads).
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import threading
@@ -20,32 +21,16 @@ import time
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.persistence_helpers import close_db
-
-
-def _redirect(tmpdir: str) -> tuple:
-    """Point persistence at a temp DB and force a fresh writer thread."""
-    saved = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    close_db()
-    return saved
-
-
-def _restore(saved: tuple) -> None:
-    close_db()
-    (th._DB_PATH, th._KISS_DIR) = saved
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 class TestParallelEventThroughput:
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
+        self.saved = redirect_db(Path(self.tmpdir) / ".kiss")
 
     def teardown_method(self) -> None:
-        _restore(self.saved)
+        restore_db(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_parallel_writers_persist_all_events_with_dense_seq(self) -> None:
@@ -54,35 +39,33 @@ class TestParallelEventThroughput:
         n_threads = 8
         n_events = 500
 
-        def worker() -> None:
+        def worker(w: int) -> None:
             for i in range(n_events):
                 th._queue_chat_event(
-                    {"type": "text_delta", "tabId": "t1", "content": f"x{i}"},
+                    {"type": "text_delta", "tabId": "t1", "content": f"w{w}-x{i}"},
                     task_id=task_id,
                 )
 
-        threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+        threads = [
+            threading.Thread(target=worker, args=(w,), daemon=True) for w in range(n_threads)
+        ]
         for t in threads:
             t.start()
         for t in threads:
-            t.join()
+            t.join(timeout=60)
+        assert not any(t.is_alive() for t in threads), "a producer is stuck in the queue"
         th._flush_chat_events()
 
         db = th._get_db()
-        row = db.execute(
-            "SELECT COUNT(*) AS c FROM events WHERE task_id = ?",
+        rows = db.execute(
+            "SELECT seq, event_json FROM events WHERE task_id = ? ORDER BY seq",
             (task_id,),
-        ).fetchone()
-        assert row["c"] == n_threads * n_events
-
-        seqs = [
-            r["seq"]
-            for r in db.execute(
-                "SELECT seq FROM events WHERE task_id = ? ORDER BY seq",
-                (task_id,),
-            ).fetchall()
-        ]
-        assert seqs == list(range(n_threads * n_events))
+        ).fetchall()
+        assert [r["seq"] for r in rows] == list(range(n_threads * n_events))
+        contents = [json.loads(r["event_json"])["content"] for r in rows]
+        for w in range(n_threads):  # every producer's events, once each, in its order
+            mine = [c for c in contents if c.startswith(f"w{w}-")]
+            assert mine == [f"w{w}-x{i}" for i in range(n_events)]
 
         has_events = db.execute(
             "SELECT has_events FROM task_history WHERE id = ?",
@@ -138,20 +121,25 @@ class TestParallelEventThroughput:
     def test_append_chat_event_flushes_pending_queued_events(self) -> None:
         """Synchronous append must land AFTER prior queued events."""
         task_id, _ = th._add_task("order-task", "")
-        for i in range(20):
-            th._queue_chat_event(
-                {"type": "text_delta", "tabId": "t1", "content": f"q{i}"},
+        db = th._get_db()
+        # Holding the queue's condition keeps the writer away until the append's flush waits
+        # on it: only that flush can write the 20 queued events and the appended one.
+        with th._pending_cond:
+            for i in range(20):
+                th._queue_chat_event(
+                    {"type": "text_delta", "tabId": "t1", "content": f"q{i}"},
+                    task_id=task_id,
+                )
+            assert th._pending_count() == 20
+            th._append_chat_event(
+                {"type": "task_done", "tabId": "t1", "content": "final"},
                 task_id=task_id,
             )
-        th._append_chat_event(
-            {"type": "task_done", "tabId": "t1", "content": "final"},
-            task_id=task_id,
-        )
-        db = th._get_db()
-        rows = db.execute(
-            "SELECT seq, event_json FROM events WHERE task_id = ? ORDER BY seq",
-            (task_id,),
-        ).fetchall()
+            assert th._pending_count() == 0
+            rows = db.execute(
+                "SELECT seq, event_json FROM events WHERE task_id = ? ORDER BY seq",
+                (task_id,),
+            ).fetchall()
         assert len(rows) == 21
         assert rows[-1]["seq"] == 20
         assert '"task_done"' in rows[-1]["event_json"]
@@ -159,13 +147,23 @@ class TestParallelEventThroughput:
     def test_save_task_result_drains_queue_first(self) -> None:
         """``_save_task_result`` must see every queued event in history."""
         task_id, _ = th._add_task("result-task", "")
-        for i in range(50):
-            th._queue_chat_event(
-                {"type": "text_delta", "tabId": "t1", "content": f"q{i}"},
-                task_id=task_id,
-            )
-        th._save_task_result("done", task_id=task_id)
         db = th._get_db()
+        # A TEMP trigger: one stored in the history file cannot read the events file.
+        db.execute(  # the result is written only after the 50 events are
+            "CREATE TEMP TRIGGER result_after_events BEFORE UPDATE OF result ON task_history"
+            " WHEN (SELECT COUNT(*) FROM events WHERE task_id = NEW.id) < 50"
+            " BEGIN SELECT RAISE(ABORT, 'the result came before the events'); END",
+        )
+        # Holding the queue's condition keeps the writer from taking a batch until the save's
+        # flush waits on it: all 50 events are still queued when the save starts.
+        with th._pending_cond:
+            for i in range(50):
+                th._queue_chat_event(
+                    {"type": "text_delta", "tabId": "t1", "content": f"q{i}"},
+                    task_id=task_id,
+                )
+            assert th._pending_count() == 50
+            th._save_task_result("done", task_id=task_id)
         count = db.execute(
             "SELECT COUNT(*) FROM events WHERE task_id = ?", (task_id,),
         ).fetchone()[0]

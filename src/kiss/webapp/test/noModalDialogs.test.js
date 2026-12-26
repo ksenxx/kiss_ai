@@ -15,13 +15,15 @@
 // no native dialog was asked on the way.
 //
 // What came after them is driven open the same way, each piece by the
-// control that opens it, in noModalDialogsLater.test.js, which reads
-// the scripts and the stylesheets as well.
+// control that opens it, in noModalDialogsLater.test.js.
 //
-// The pages are then read, so that none can be built again: no page
-// the app ships carries a dialog, in its markup or in a script written
-// into it (a <script> block, an on* attribute, a javascript: URL), nor
-// a control that says it opens one (aria-haspopup).
+// That none can be built again is the lint's to say
+// (scripts/lint-no-modal-dialogs.js, `npm run lint`): it reads the
+// scripts, the stylesheets and the pages the app ships.  What its
+// reading of a page sees is shown here on a page written for it: a
+// dialog in the markup or in a script written into the page (a <script>
+// block, an on* attribute, a javascript: URL), and a control that says
+// it opens one (aria-haspopup).
 //
 // What needs a layout (each sits in the flow next to its control, the
 // page beside it still takes clicks, nothing covers the viewport) and
@@ -78,8 +80,10 @@ async function main() {
 
     h.openExplorer(win, posted, []);
     h.runMenuItem(win, h.explorerRow(win, h.WD), 'Add Folder to Explorer...');
-    assert.ok(!h.byId(win, 'folder-picker').hidden, 'the picker is open');
-    inline('the folder picker');
+    const picker = h.byId(win, 'folder-picker');
+    assert.ok(!picker.hidden, 'the picker is open');
+    assert.ok(picker.closest('#content-pane .kapp-tab-view #explorer-app'));
+    inline("the Explorer app's folder picker");
 
     h.send(win, {type: 'signin', providers: [{id: 'g', label: 'Google'}]});
     assert.strictEqual(h.byId(win, 'signin-modal').style.display, 'flex');
@@ -95,16 +99,8 @@ async function main() {
     win.close();
   });
 
-  await test('no page the app ships carries a modal dialog, in its markup or in a script written into it', () => {
-    const pages = fs.readdirSync(MEDIA).filter(f => f.endsWith('.html'));
-    assert.ok(pages.includes('chat.html') && pages.includes('appStart.html'));
-    const read = page => fs.readFileSync(path.join(MEDIA, page), 'utf8');
-    assert.deepStrictEqual(
-      pages.flatMap(page => pageFindings(page, read(page))),
-      [],
-    );
-    // The reading sees each place a page can carry one in, however the
-    // attribute is written.
+  await test('the lint sees a modal dialog in each place a page can carry one in', () => {
+    // However the attribute is written; a comment carries none.
     const sample = [
       '<!-- <dialog> in a comment is none -->',
       '<div aria-modal="true"></div>',

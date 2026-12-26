@@ -14,7 +14,9 @@ task's id.
 
 from __future__ import annotations
 
+import contextlib
 import time
+from functools import partial
 from typing import Any
 
 import pytest
@@ -22,16 +24,17 @@ import pytest
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _add_task, _get_db
 from kiss.agents.sorcar.sorcar_agent import _agent_usage, _attribute_sub_usage
-from kiss.server import agent_state
+from kiss.server import agent_state, task_update
 from kiss.server.agent_state import AgentState
 from kiss.server.merge_flow import _MergeFlowMixin
 from kiss.tests.server.parallel_agent_harness import CapturePrinter
+from kiss.tests.server.pause import Pause
 
 pytestmark = pytest.mark.usefixtures("clean_registry")
 
 
-class _Flow(_MergeFlowMixin):
-    """The merge-flow mixin with the printer its usage method uses."""
+class CapturingMergeFlow(_MergeFlowMixin):
+    """The merge-flow mixin with the printer its usage method uses (shared by the merge suites)."""
 
     def __init__(self) -> None:
         self.capture = CapturePrinter()
@@ -66,11 +69,17 @@ def _merged_agent(task_id: str) -> tuple[ChatSorcarAgent, tuple[float, int, int]
     return agent, before
 
 
+def _merge_tab(agent: ChatSorcarAgent, task_id: str) -> None:
+    """Register *agent* as the agent of the tab ``merge-tab``, as a Merge finds it."""
+    agent_state.register(AgentState(task_id, agent=agent, tab_id="merge-tab", server_owned=True))
+
+
 def test_finished_ancestors_get_the_merge_spend() -> None:
     parent = _task(finished=True)
     child = _task(finished=True, parent=parent)
     agent, before = _merged_agent(child)
-    flow = _Flow()
+    _merge_tab(agent, child)
+    flow = CapturingMergeFlow()
 
     flow._persist_merge_agent_usage(agent, before, "merge-tab")
 
@@ -91,8 +100,48 @@ def test_a_running_ancestor_banks_the_merge_spend() -> None:
     agent_state.register(AgentState(parent, agent=parent_agent, is_task_active=True))
     agent, before = _merged_agent(child)
 
-    _Flow()._persist_merge_agent_usage(agent, before, "merge-tab")
+    CapturingMergeFlow()._persist_merge_agent_usage(agent, before, "merge-tab")
 
     assert _row(child) == (140, 0.75, 5)
     assert _row(parent) == (100, 0.5, 3)
     assert _agent_usage(parent_agent) == (0.25, 40, 2)
+
+
+def _close(state: AgentState, _frame_locals: dict[str, Any]) -> bool:
+    """The user closes the tab of *state* as the merge's spend is about to be charged."""
+    with agent_state.STATE_LOCK:
+        state.frontend_closed = True
+    return False
+
+
+@pytest.mark.parametrize("tab", ["same", "rebound", "closed", "closed as charged"])
+def test_the_merge_tab_gets_the_totals_after_its_subscription_lapsed(tab: str) -> None:
+    """A Merge pressed minutes after its task ended still updates its tab's status row.
+
+    The task's viewers are retired a few minutes after it ends, and a
+    printer that manages subscriptions sent the new totals to none of
+    them: the tab that pressed Merge kept the old cost.  A tab that
+    runs another agent by then is not sent the old task's totals, nor
+    one the user closed while the merge ran (its state is kept until
+    the merge ends).
+    """
+    child = _task(finished=True)
+    agent, before = _merged_agent(child)
+    _merge_tab(ChatSorcarAgent("newer") if tab == "rebound" else agent, child)
+    state = agent_state.find_by_tab("merge-tab")
+    assert state is not None
+    state.frontend_closed = tab == "closed"
+    flow = CapturingMergeFlow()
+    flow.capture.subscribe_tab(child, "merge-tab")
+    flow.capture.cleanup_task(child, 0)  # the viewers' linger is over
+
+    closing = (
+        Pause(task_update.charge_side_channel_usage.__code__, partial(_close, state))
+        if tab == "closed as charged" else contextlib.nullcontext()
+    )
+    with closing:
+        flow._persist_merge_agent_usage(agent, before, "merge-tab")
+
+    assert _row(child) == (140, 0.75, 5)
+    sent = [(e["tabId"], e["total_tokens"]) for e in flow.capture.events_of_type("usage_info")]
+    assert sent == ([("merge-tab", 140)] if tab == "same" else [])

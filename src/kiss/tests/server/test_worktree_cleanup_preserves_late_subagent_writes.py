@@ -11,8 +11,6 @@ real cleanup path.  Nothing is mocked or patched.
 
 from __future__ import annotations
 
-import subprocess
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -20,6 +18,8 @@ import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import _WorktreeCleanupOutcome
+from kiss.server import agent_state
+from kiss.tests.server.conftest import run_git
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     CapturePrinter,
@@ -48,26 +48,33 @@ def env() -> Iterator[IsolatedKissHome]:
 
 def _branch_file(repo: Path, branch: str, name: str) -> str:
     """Return *name*'s content on *branch*, or ``""`` when absent."""
-    done = subprocess.run(
-        ["git", "show", f"{branch}:{name}"],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    done = run_git(repo, "show", f"{branch}:{name}")
     return done.stdout if done.returncode == 0 else ""
 
 
-def test_cleanup_commits_and_removes_the_worktree(
-    env: IsolatedKissHome,
-) -> None:
-    """The cleanup commits the worktree's changes and removes it without waiting."""
+@pytest.fixture
+def standin() -> Iterator[StandInModelServer]:
+    """A local model endpoint, stopped whatever the test does after it starts."""
     server = StandInModelServer(lambda request: finish_response("quick"))
-    printer = CapturePrinter()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+def test_cleanup_commits_and_removes_the_worktree(
+    env: IsolatedKissHome, standin: StandInModelServer,
+) -> None:
+    """The cleanup commits the worktree's changes and removes it without waiting.
+
+    A sub-task of the parent is registered as still running for the
+    whole cleanup: a cleanup that waited for the parent's live
+    sub-agents would never return while it is.
+    """
     parent = ChatSorcarAgent("clean-cleanup")
-    parent.printer = printer
+    parent.printer = CapturePrinter()
     parent.model_name = STANDIN_MODEL
-    parent.model_config = server.model_config
+    parent.model_config = standin.model_config
 
     wt_work_dir = parent._try_setup_worktree(env.repo, str(env.repo))
     assert wt_work_dir is not None
@@ -76,14 +83,21 @@ def test_cleanup_commits_and_removes_the_worktree(
     parent.work_dir = str(wt_work_dir)
     (wt_work_dir / "only-output.txt").write_text("work\n", encoding="utf-8")
 
+    parent_state = agent_state.AgentState("late-parent", agent=parent, is_task_active=True)
+    child_state = agent_state.AgentState(
+        "late-child", agent=ChatSorcarAgent("late-child"),
+        parent_task_id="late-parent", is_task_active=True,
+    )
+    agent_state.register(parent_state)
+    agent_state.register(child_state)
     try:
-        started = time.monotonic()
         outcome, leftover = parent._commit_and_clean_worktree(wt)
-        elapsed = time.monotonic() - started
+        child_still_running = child_state.is_task_active
     finally:
-        server.stop()
+        agent_state.unregister("late-child", child_state)
+        agent_state.unregister("late-parent", parent_state)
 
+    assert child_still_running
     assert outcome is _WorktreeCleanupOutcome.COMMITTED_AND_REMOVED, leftover
     assert not wt.wt_dir.exists()
-    assert elapsed < 5.0, "a cleanup must not wait for anything"
     assert _branch_file(env.repo, wt.branch, "only-output.txt") == "work\n"

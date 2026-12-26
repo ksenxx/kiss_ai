@@ -304,13 +304,19 @@
 
   /**
    * Whether *box* is nobody's to serve: it holds a secret, is marked
-   * off by itself or by an element around it, or is in a popover or
-   * a <dialog>.
+   * off by itself or by an element around it, is in a popover or a
+   * <dialog>, or an element around it was closed off (`inert`: so
+   * the page says that a part of it leaves, KissPresence of
+   * media/main.js, or is out of reach).  The browser takes the
+   * keyboard from a box that was closed off only with its next
+   * frame: served until then, its layer would still take a press
+   * and a key for a box that is on its way out.
    */
   function barred(box) {
     return (
       box.hasAttribute('data-key') ||
-      box.closest('[popover], dialog, [data-autocomplete="off"]') !== null
+      box.closest('[popover], dialog, [data-autocomplete="off"], [inert]') !==
+        null
     );
   }
 
@@ -358,6 +364,18 @@
   }
 
   /**
+   * The first *size* UTF-16 units of *text*, one fewer when the cut
+   * would split a surrogate pair: half an emoji is no text a name or
+   * a save can hold.
+   */
+  function head(text, size) {
+    const cut = text.slice(0, size);
+    return /[\uD800-\uDBFF]$/.test(cut) && cut.length < text.length
+      ? cut.slice(0, -1)
+      : cut;
+  }
+
+  /**
    * Whether the text of the served box is one to continue: the ghost
    * text of its kind is on, no list is open, Escape did not send the
    * ghost text away since the last keystroke, the caret ends a text
@@ -382,7 +400,7 @@
    * and the list under the box from its left end; over it, or from
    * its right end, where the window has more room there.
    */
-  function place() {
+  function lay() {
     const box = served.box;
     const at = box.getBoundingClientRect();
     layer.style.left = at.left + 'px';
@@ -541,9 +559,7 @@
     const box = served.box;
     const kept = box.value.length - (end - start);
     const fits =
-      box.maxLength < 0
-        ? text
-        : text.slice(0, Math.max(0, box.maxLength - kept));
+      box.maxLength < 0 ? text : head(text, Math.max(0, box.maxLength - kept));
     box.setRangeText(fits, start, end, 'end');
     box.dispatchEvent(new global.Event('input', {bubbles: true}));
   }
@@ -609,12 +625,31 @@
     request();
   }
 
+  /** Hide the layer: no box is served. */
+  function hideLayer() {
+    layer.hidden = true;
+  }
+
+  /**
+   * Hide the layer with *hide*: at once for all the page reads of it,
+   * while a picture of it fades out where it stands (leavePicture).
+   */
+  function leave(hide) {
+    leavePicture();
+    hide();
+  }
+
+  /** *el* was just shown: it fades in where the page has its presence helper. */
+  function come(el) {
+    if (global.KissPresence) global.KissPresence.come(el);
+  }
+
   /** The box lost the keyboard, or left the page: nothing is shown. */
   function close() {
     if (!served) return;
     clearTimeout(served.timer);
     served = null;
-    layer.hidden = true;
+    leave(hideLayer);
     list.hidden = true;
     locks.disconnect();
     changes.disconnect();
@@ -624,8 +659,8 @@
   /**
    * Serve *box*, which has the keyboard, when it is a box to serve:
    * the layer is the last of the page again (over what was added
-   * since, a notification included) and copies how the box sets its
-   * text.
+   * since, a notification included; raise) and copies how the box
+   * sets its text.
    */
   function serve(box) {
     close();
@@ -654,7 +689,7 @@
       mirror.style.setProperty(name, style.getPropertyValue(name));
     }
     mirror.classList.toggle('kiss-ta-line', box.tagName === 'INPUT');
-    doc.body.appendChild(layer);
+    raise();
     layer.hidden = false;
     paintButton();
     paint();
@@ -668,6 +703,7 @@
       characterData: true,
     });
     follow(box);
+    come(layer);
   }
 
   /** An element took the keyboard. */
@@ -763,9 +799,11 @@
     const offer = String(ev.suggestion || '');
     // A box of one line takes the first line of what is offered.
     const line = box.tagName === 'INPUT' ? offer.split('\n')[0] : offer;
-    served.ghost = line.slice(0, room(box));
+    served.ghost = head(line, room(box));
     served.query = box.value;
     paint();
+    // No keystroke brings the daemon's answer: it fades in.
+    if (served.ghost) come(mirror.lastChild);
   }
 
   /** The setting changed in another window of this browser. */
@@ -821,8 +859,9 @@
 
   /**
    * A finger left the served box: a swipe to the right takes the ghost
-   * text and is the box's alone (on a swipe it hears, the page of a
-   * phone steps to its next screen: mobileSwipe.js).  The swipe is
+   * text and is the box's alone: its default prevented, it is no swipe
+   * of the page (mobileSwipe.js, which still hears the lift and lets
+   * go of the card the finger drew along).  The swipe is
    * that of the one finger that went down, over the ghost text shown
    * since then: the lift of another finger moved nothing, and a ghost
    * text that came under the finger was not what it swiped at.
@@ -836,7 +875,6 @@
     const dy = e.changedTouches[0].clientY - from.y;
     if (dx < SWIPE || dx < Math.abs(dy)) return;
     e.preventDefault();
-    e.stopPropagation();
     takeGhost();
   }
 
@@ -872,15 +910,18 @@
 
   /**
    * The frame after the page moved: the layer lies over the box
-   * again, and looks again in the next frame while the box moves on
-   * (an animation).
+   * again, and looks again in the next frame while the box moves on:
+   * it lay elsewhere in this frame, or an animation carries it
+   * (gliding: the first frame of a glide shows the box where it was).
+   * A layer that is away is not shown and follows nothing: onSeen
+   * lays it over the box that is back in view.
    */
   function settle() {
     following = false;
-    if (!served) return;
+    if (!served || away()) return;
     const was = layer.style.cssText;
     place();
-    if (layer.style.cssText !== was) onMoved();
+    if (layer.style.cssText !== was || gliding()) onMoved();
   }
 
   global.addEventListener('focusin', onFocusIn, true);
@@ -921,10 +962,11 @@
   };
   // textAutocomplete-coverage:end
 
-  // What follows needs the layout of a real browser, which jsdom has
-  // none of: where an element is, what is under a point, how much of
-  // a box is in view (src/kiss/tests/webapp/test_text_autocomplete.py
-  // measures it in Chromium).
+  // What follows needs the layout and the animations of a real
+  // browser, which jsdom has none of: where an element is, what is
+  // under a point, how much of a box is in view, a picture that fades
+  // (src/kiss/tests/webapp/test_text_autocomplete.py measures it in
+  // Chromium).
 
   // The button's side at most, in px (the composer's), and at least.
   const SIDE = 24;
@@ -952,13 +994,165 @@
     const last = entries[entries.length - 1];
     const gone = last.intersectionRatio < IN_VIEW;
     if (!served || last.target !== served.box || gone === away()) return;
-    layer.classList.toggle('kiss-ta-away', gone);
+    if (gone) {
+      leave(sendAway);
+    } else {
+      layer.classList.remove('kiss-ta-away');
+      come(layer);
+    }
+    // Puts the layer where the box is now (settle left it meanwhile).
     refresh();
   }
 
-  /** Watch how much of *box* is in view while it is served. */
+  /** Hide the layer while too little of the served box is in view. */
+  function sendAway() {
+    layer.classList.add('kiss-ta-away');
+  }
+
+  /**
+   * Whether the elements around *box* cut so much of it off that the
+   * layer is not to show (IN_VIEW): a list that scrolled the box
+   * under its edge, a panel that folded over it.  The observer tells
+   * the same, but only after the frame is drawn (onSeen).  An element
+   * cuts the box when it lets nothing overflow it and the box is laid
+   * out in it: the element a box of `position: absolute` is placed in
+   * is its `offsetParent`, a box of `position: fixed` is in none, and
+   * an element that makes no block of its own cuts nothing.  The
+   * elements' outer edges are taken, and a box that has no area is
+   * cut only where it lies beyond one of them, so that no box the
+   * observer has in view is called cut.
+   */
+  function cut(box) {
+    const at = box.getBoundingClientRect();
+    let left = at.left;
+    let top = at.top;
+    let right = at.right;
+    let bottom = at.bottom;
+    for (let el = box; el;) {
+      const position = global.getComputedStyle(el).position;
+      if (position === 'fixed') break;
+      el = position === 'absolute' ? el.offsetParent : el.parentElement;
+      if (!el || el === doc.body) break;
+      const style = global.getComputedStyle(el);
+      if (style.display === 'inline' || style.display === 'contents') continue;
+      const its = el.getBoundingClientRect();
+      if (style.overflowX !== 'visible') {
+        left = Math.max(left, its.left);
+        right = Math.min(right, its.right);
+      }
+      if (style.overflowY !== 'visible') {
+        top = Math.max(top, its.top);
+        bottom = Math.min(bottom, its.bottom);
+      }
+    }
+    const whole = at.width * at.height;
+    const inside = Math.max(0, right - left) * Math.max(0, bottom - top);
+    return right < left || bottom < top || inside < IN_VIEW * whole;
+  }
+
+  /**
+   * Put the layer where the served box is (lay), unless the box was
+   * just cut off there (cut) or is not drawn at all (it left the
+   * page, a panel around it is not displayed, and it is measured at
+   * the window's corner): the layer does not go on with a box that
+   * left its list, over whatever the page shows where the box is laid
+   * out now.  It stays where the box was last seen, and leaves there
+   * once the observer tells that the box is gone (onSeen).  Every way
+   * to the layer's place goes through here: a frame after the page
+   * moved (settle), and what repaints the layer (paint).  A browser
+   * that cannot tell what is in view lays the layer wherever the box
+   * is.
+   */
+  function place() {
+    const box = served.box;
+    if (seen && (!box.getClientRects().length || cut(box))) return;
+    lay();
+  }
+
+  /**
+   * Whether an animation is on its way on the served box or on what
+   * holds it: the box may be drawn elsewhere in the next frame
+   * although the page tells nothing then (a glide a script started
+   * fires no event, and none of its frames changes the page).  A
+   * browser that cannot list its animations follows the box by what
+   * the page tells alone.
+   */
+  function gliding() {
+    return Boolean(doc.getAnimations) && doc.getAnimations().some(carries);
+  }
+
+  /**
+   * Whether *animation* is a glide of the served box or of what holds
+   * it: one that runs and ends.  One that never ends (the app's
+   * backdrop drifts for as long as a task runs, a pulse) is none: the
+   * layer would look again in every frame for as long as it runs.
+   */
+  function carries(animation) {
+    const effect = animation.effect;
+    return (
+      animation.playState === 'running' &&
+      effect.getComputedTiming().endTime !== Infinity &&
+      effect.target.contains(served.box)
+    );
+  }
+
+  /**
+   * The layer is about to be hidden (leave): its picture stays where
+   * it stands, a copy of all it shows (the ghost text, the button, the
+   * open list) that fades out and is gone (KissPresence.remove of
+   * media/main.js, which loads after this file and is therefore
+   * looked up here; the helper closes the copy off from the pointer,
+   * the keyboard and a screen reader, and nothing in it has an id).
+   * The layer itself is free at once: what it is told from then on (a
+   * box to lie over, a text to show, a list to close) changes nothing
+   * of the picture, and it comes to its next box from nothing.  The
+   * picture sets out as the layer is seen, scrolled as far: where the
+   * layer or its ghost text still fade in, their copies go on from
+   * there (KissPresence.follow), and the list does not fade in again
+   * as one that opens does.  It is the last of the page, as the layer
+   * was when it came (raise).  No picture on a page without the
+   * helper, where nothing may animate, and of a layer that is not
+   * shown.
+   */
+  function leavePicture() {
+    const presence = global.KissPresence;
+    if (!presence || presence.atOnce(layer) || layer.hidden || away()) return;
+    const picture = layer.cloneNode(true);
+    const [text, , rows] = picture.children;
+    picture.setAttribute('aria-hidden', 'true');
+    rows.style.opacity = global.getComputedStyle(list).opacity;
+    rows.style.animation = 'none';
+    doc.body.appendChild(picture);
+    text.scrollTop = mirror.scrollTop;
+    text.scrollLeft = mirror.scrollLeft;
+    rows.scrollTop = list.scrollTop;
+    presence.follow(text.lastChild, mirror.lastChild);
+    presence.follow(picture, layer);
+    presence.remove(picture);
+  }
+
+  /**
+   * Make the layer the last of the page, but for the pictures it left
+   * at the page's end (leavePicture): they stay after it, so that a
+   * page that looks for the layer or a part of it finds the layer's
+   * own first.
+   */
+  function raise() {
+    let last = doc.body.lastElementChild;
+    while (last && last.matches('.kiss-ta-layer[data-leaving]')) {
+      last = last.previousElementSibling;
+    }
+    if (last === layer) return;
+    doc.body.insertBefore(layer, last ? last.nextSibling : doc.body.firstChild);
+  }
+
+  /**
+   * Watch how much of *box* is in view while it is served.  A box
+   * that takes the keyboard cut off (cut) has no layer until it is in
+   * view: place laid none over it.
+   */
   function follow(box) {
-    layer.classList.remove('kiss-ta-away');
+    layer.classList.toggle('kiss-ta-away', seen !== null && cut(box));
     if (seen) seen.observe(box);
   }
 
@@ -1017,7 +1211,11 @@
       const its = over.getBoundingClientRect();
       // Something that covers the box (a menu) is in nobody's way.
       if (its.left <= at.left || its.width > at.width / 2) break;
-      right = at.right - its.left + 2;
+      // For a finger the control takes its presses in a box that
+      // begins before its rect (its ::before, "Touch targets" of
+      // main.css): the button stands before that.
+      const reach = parseFloat(global.getComputedStyle(over, '::before').left);
+      right = at.right - its.left - Math.min(0, reach || 0) + 2;
     }
     button.style.pointerEvents = '';
     const spot = {

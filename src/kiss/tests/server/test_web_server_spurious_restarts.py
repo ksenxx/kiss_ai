@@ -65,6 +65,7 @@ from kiss.server.web_server import (
     RemoteAccessServer,
     _get_local_ips,
 )
+from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
 from kiss.tests.server.pause import Pause
 
 
@@ -88,8 +89,75 @@ def _restore_config(orig: str | None) -> None:
         CONFIG_PATH.write_text(orig)
 
 
+def _reap(proc: subprocess.Popen[str]) -> None:
+    """End a stand-in started by :func:`_spawn_tunnel_stand_in`: close its stdin, then kill."""
+    assert proc.stdin is not None
+    proc.stdin.close()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def _spawn_tunnel_stand_in(test: unittest.TestCase) -> subprocess.Popen[str]:
+    """Start a child that lives until its stdin closes, reaped at *test*'s cleanup."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    test.addCleanup(_reap, proc)
+    return proc
+
+
+class _WatchdogTest(IsolatedAsyncioTestCase):
+    """A server tracking a live stand-in tunnel past its startup grace.
+
+    The metrics probe answers :attr:`probe_result`; a live tunnel
+    implies a configured password, as the watchdog terminates a
+    tracked tunnel when ``remote_password`` is empty.
+    """
+
+    probe_result: bool | None = False
+
+    async def asyncSetUp(self) -> None:
+        self.addCleanup(_restore_config, _config_with_password())
+        self.addCleanup(
+            setattr, ws_mod, "_probe_tunnel_ready", ws_mod._probe_tunnel_ready,
+        )
+        ws_mod._probe_tunnel_ready = self._probe  # type: ignore[assignment]
+        self.server = RemoteAccessServer(use_tunnel=False)
+        self.server._loop = asyncio.get_running_loop()
+        self.addCleanup(setattr, self.server, "_tunnel_proc", None)
+        self._proc = self.adopt_stand_in()
+        self.server._tunnel_unhealthy_ticks = 0
+        self.restart_calls: list[float] = []
+
+    def _probe(self, _port: int) -> bool | None:
+        return self.probe_result
+
+    def adopt_stand_in(self) -> subprocess.Popen[str]:
+        """Track a fresh stand-in as the server's tunnel, past its startup grace.
+
+        Returns:
+            The stand-in process.
+        """
+        proc = _spawn_tunnel_stand_in(self)
+        self.server._tunnel_proc = proc
+        self.server._tunnel_metrics_port = 1
+        self.server._tunnel_started_at = time.monotonic() - _TUNNEL_STARTUP_GRACE - 1
+        return proc
+
+    async def record_restart(self) -> None:
+        """Stand in for ``_restart_tunnel_url``: record the call."""
+        self.restart_calls.append(time.monotonic())
+
+
 @pytest.mark.usefixtures("signed_in")
-class TestUnreachableMetricsDoesNotCountAsUnhealthy(IsolatedAsyncioTestCase):
+class TestUnreachableMetricsDoesNotCountAsUnhealthy(_WatchdogTest):
     """The "metrics endpoint unreachable" path must NOT count as unhealthy.
 
     Reproduces the chief remaining quick-tunnel URL-rotation cause: a
@@ -100,39 +168,7 @@ class TestUnreachableMetricsDoesNotCountAsUnhealthy(IsolatedAsyncioTestCase):
     no-op for the unhealthy counter and the public URL is preserved.
     """
 
-    async def asyncSetUp(self) -> None:
-        self._loop = asyncio.get_event_loop()
-        self._proc = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        # A live tunnel implies a configured password: the watchdog
-        # now TERMINATES a tracked tunnel when remote_password is
-        # empty, which would short-circuit the logic under test here.
-        self._orig_config = _config_with_password()
-        self.server = RemoteAccessServer(use_tunnel=False)
-        self.server._loop = self._loop
-        self.server._tunnel_proc = self._proc
-        self.server._tunnel_metrics_port = 1
-        self.server._tunnel_started_at = (
-            time.monotonic() - _TUNNEL_STARTUP_GRACE - 1
-        )
-        self.server._tunnel_unhealthy_ticks = 0
-        self._orig_probe = ws_mod._probe_tunnel_ready
-        ws_mod._probe_tunnel_ready = lambda _port: None  # type: ignore[assignment]
-
-    async def asyncTearDown(self) -> None:
-        _restore_config(self._orig_config)
-        ws_mod._probe_tunnel_ready = self._orig_probe  # type: ignore[assignment]
-        if self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-        self.server._tunnel_proc = None
+    probe_result = None
 
     async def test_unknown_state_is_a_noop(self) -> None:
         """Many consecutive ``UNKNOWN`` probes must not trigger any restart."""
@@ -149,7 +185,7 @@ class TestUnreachableMetricsDoesNotCountAsUnhealthy(IsolatedAsyncioTestCase):
 
 
 @pytest.mark.usefixtures("signed_in")
-class TestConfirmedZeroStillRestarts(IsolatedAsyncioTestCase):
+class TestConfirmedZeroStillRestarts(_WatchdogTest):
     """A confirmed ``readyConnections == 0`` must still drive a force-restart.
 
     The tri-valued probe is only a no-op for ``None`` (unknown).  A
@@ -159,44 +195,8 @@ class TestConfirmedZeroStillRestarts(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        self._loop = asyncio.get_event_loop()
-        self._proc = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        # A live tunnel implies a configured password: the watchdog
-        # now TERMINATES a tracked tunnel when remote_password is
-        # empty, which would short-circuit the logic under test here.
-        self._orig_config = _config_with_password()
-        self.server = RemoteAccessServer(use_tunnel=False)
-        self.server._loop = self._loop
-        self.server._tunnel_proc = self._proc
-        self.server._tunnel_metrics_port = 1
-        self.server._tunnel_started_at = (
-            time.monotonic() - _TUNNEL_STARTUP_GRACE - 1
-        )
-        self.server._tunnel_unhealthy_ticks = 0
-        self._orig_probe = ws_mod._probe_tunnel_ready
-        ws_mod._probe_tunnel_ready = lambda _port: False  # type: ignore[assignment]
-
-        self.restart_calls: list[float] = []
-
-        async def fake_restart() -> None:
-            self.restart_calls.append(time.monotonic())
-
-        self.server._restart_tunnel_url = fake_restart  # type: ignore[method-assign]
-
-    async def asyncTearDown(self) -> None:
-        _restore_config(self._orig_config)
-        ws_mod._probe_tunnel_ready = self._orig_probe  # type: ignore[assignment]
-        if self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+        await super().asyncSetUp()
+        self.server._restart_tunnel_url = self.record_restart  # type: ignore[method-assign]
 
     async def test_confirmed_zero_increments_and_restarts(self) -> None:
         """``False`` (confirmed) increments ticks; at the limit, restart fires."""
@@ -220,18 +220,17 @@ class TestLinkLocalAndMappedIpsFiltered(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self._orig_getaddrinfo = socket.getaddrinfo
-        self._orig_socket = socket.socket
+        self.addCleanup(setattr, socket, "getaddrinfo", socket.getaddrinfo)
+        self.addCleanup(setattr, socket, "socket", socket.socket)
 
         class _NoUdpSocket:
             def __init__(self, *_args: object, **_kwargs: object) -> None:
                 raise OSError("UDP discovery disabled in test")
 
         setattr(socket, "socket", _NoUdpSocket)  # noqa: B010
-
-    def tearDown(self) -> None:
-        setattr(socket, "socket", self._orig_socket)  # noqa: B010
-        setattr(socket, "getaddrinfo", self._orig_getaddrinfo)  # noqa: B010
+        # Registered last, so its lookup threads end before the socket
+        # functions they call are restored.
+        _use_private_hostname_lookup(self)
 
     def test_link_local_excluded(self) -> None:
         """A link-local address must not appear in the result."""
@@ -296,6 +295,29 @@ class TestLinkLocalAndMappedIpsFiltered(unittest.TestCase):
         self.assertEqual(ips, frozenset())
 
 
+def _join_hostname_lookups() -> None:
+    """Wait (bounded) for every running hostname lookup thread to end."""
+    for thread in threading.enumerate():
+        if thread.name == "hostname-lookup":
+            thread.join(10)
+            assert not thread.is_alive(), "a hostname lookup outlived its test"
+
+
+def _use_private_hostname_lookup(test: unittest.TestCase) -> None:
+    """Give *test* a fresh ``_HOSTNAME_LOOKUP``, its last answer shared with no other test.
+
+    The shared one is put back untouched once the test's lookup
+    threads have ended.
+    """
+    _join_hostname_lookups()
+    test.addCleanup(setattr, ws_mod, "_HOSTNAME_LOOKUP", ws_mod._HOSTNAME_LOOKUP)
+    test.addCleanup(_join_hostname_lookups)
+    ws_mod._HOSTNAME_LOOKUP = ws_mod._HostnameLookup()
+
+
+_EARLIER_ANSWER = "192.0.2.7"  # TEST-NET-1: never this host's own address
+
+
 def _resolves_own_name(frame_locals: dict[str, Any]) -> bool:
     """Whether a ``socket.getaddrinfo`` frame looks up this host's own name."""
     return bool(frame_locals.get("host") == socket.gethostname())
@@ -309,8 +331,14 @@ class TestStalledResolverDoesNotHoldTheCaller(unittest.TestCase):
     and every watchdog tick for good.
     """
 
+    def setUp(self) -> None:
+        _use_private_hostname_lookup(self)
+        # The answer of a lookup that finished earlier, seeded rather
+        # than resolved: a real baseline lookup slower than the bounded
+        # wait would change the cache after the test read it.
+        ws_mod._HOSTNAME_LOOKUP._ips = frozenset({_EARLIER_ANSWER})
+
     def test_callers_return_and_share_one_lookup(self) -> None:
-        known = _get_local_ips()
         # The real lookup is held inside ``socket.getaddrinfo`` (the
         # stdlib's Python wrapper), as by a resolver that never answers.
         with (
@@ -329,8 +357,17 @@ class TestStalledResolverDoesNotHoldTheCaller(unittest.TestCase):
         # Both callers got the addresses of the last lookup that
         # finished, and the second waited for the first's lookup rather
         # than start its own: a dead resolver holds one thread.
-        self.assertEqual(results, [known, known])
+        self.assertIn(_EARLIER_ANSWER, results[0])
+        self.assertEqual(results[1], results[0])
         self.assertEqual(len(lookups), 1)
+
+    @pytest.mark.skipif(not thread_start_can_be_starved(), reason="Thread.start cannot be starved")
+    def test_no_thread_for_the_lookup_leaves_the_last_answer(self) -> None:
+        """A lookup thread that cannot start used to raise out of the daemon's start."""
+        with nproc_limit_lowered_to_one():
+            starved = ws_mod._HOSTNAME_LOOKUP.ips(), _get_local_ips()
+        self.assertEqual(starved[0], frozenset({_EARLIER_ANSWER}))
+        self.assertIn(_EARLIER_ANSWER, starved[1])
 
 
 class TestIpDebounceTickConstant(unittest.TestCase):
@@ -345,7 +382,7 @@ class TestIpDebounceTickConstant(unittest.TestCase):
 
 
 @pytest.mark.usefixtures("signed_in")
-class TestChronicMetricsFlakeCoolsDown(IsolatedAsyncioTestCase):
+class TestChronicMetricsFlakeCoolsDown(_WatchdogTest):
     """A chronically-flaky ``/ready`` endpoint must not loop force-restarts.
 
     Reproduces the worst remaining failure mode: a cloudflared whose
@@ -360,74 +397,29 @@ class TestChronicMetricsFlakeCoolsDown(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        self._loop = asyncio.get_event_loop()
-        self._procs: list[subprocess.Popen[str]] = []
-        first_proc = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        self._procs.append(first_proc)
-        # A live tunnel implies a configured password: the watchdog
-        # now TERMINATES a tracked tunnel when remote_password is
-        # empty, which would short-circuit the logic under test here.
-        self._orig_config = _config_with_password()
-        self.server = RemoteAccessServer(use_tunnel=False)
-        self.server._loop = self._loop
-        self.server._tunnel_proc = first_proc
-        self.server._tunnel_metrics_port = 1
-        self.server._tunnel_started_at = (
-            time.monotonic() - _TUNNEL_STARTUP_GRACE - 1
-        )
-        self.server._tunnel_unhealthy_ticks = 0
-        self._orig_probe = ws_mod._probe_tunnel_ready
-        ws_mod._probe_tunnel_ready = lambda _port: False  # type: ignore[assignment]
+        await super().asyncSetUp()
+        self.server._restart_tunnel_url = self._respawn_unhealthy  # type: ignore[method-assign]
 
-        self.restart_calls: list[float] = []
-
-        async def fake_restart() -> None:
-            """Simulate a successful respawn that is *also* immediately unhealthy."""
-            self.restart_calls.append(time.monotonic())
-            new_proc = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(30)"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            self._procs.append(new_proc)
-            self.server._tunnel_proc = new_proc
-            self.server._tunnel_metrics_port = 1
-            self.server._tunnel_started_at = (
-                time.monotonic() - _TUNNEL_STARTUP_GRACE - 1
-            )
-
-        self.server._restart_tunnel_url = fake_restart  # type: ignore[method-assign]
-
-    async def asyncTearDown(self) -> None:
-        _restore_config(self._orig_config)
-        ws_mod._probe_tunnel_ready = self._orig_probe  # type: ignore[assignment]
-        for proc in self._procs:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        self.server._tunnel_proc = None
+    async def _respawn_unhealthy(self) -> None:
+        """Simulate a successful respawn that is *also* immediately unhealthy."""
+        await self.record_restart()
+        self.adopt_stand_in()
 
     async def test_force_restart_loop_is_bounded_by_cooldown(self) -> None:
-        """Many ticks of confirmed-unhealthy must restart at most once.
+        """A second crossing of the unhealthy limit inside the cool-down does not restart.
 
-        Real wall-clock time barely advances during this test, so the
-        60 s initial cool-down covers the entire run.  Without the
-        cool-down the watchdog would restart cloudflared exactly
-        ``ticks // _TUNNEL_UNHEALTHY_LIMIT_QUICK`` times — at least
-        dozens in the loop below.  With the cool-down it restarts once
-        and then defers every subsequent force-restart.
+        The first crossing restarts and starts the 60 s initial
+        cool-down; the ticks of one more crossing take far less than
+        that, so the cool-down is still outstanding when the limit is
+        crossed again.  Without it the watchdog restarts twice.
         """
-        for _ in range(_TUNNEL_UNHEALTHY_LIMIT_QUICK * 50):
+        for _ in range(_TUNNEL_UNHEALTHY_LIMIT_QUICK):
             await self.server._check_and_restart_tunnel()
+        self.assertEqual(len(self.restart_calls), 1)
+        cooldown_end = self.server._tunnel_force_restart_next_allowed
+        for _ in range(_TUNNEL_UNHEALTHY_LIMIT_QUICK):
+            await self.server._check_and_restart_tunnel()
+        self.assertLess(time.monotonic(), cooldown_end, "the cool-down expired mid-test")
         self.assertEqual(
             len(self.restart_calls), 1,
             f"Expected exactly one force-restart within the initial "
@@ -460,7 +452,7 @@ class TestChronicMetricsFlakeCoolsDown(IsolatedAsyncioTestCase):
             - _TUNNEL_FORCE_RESTART_RESET_AFTER_HEALTHY
             - 5
         )
-        ws_mod._probe_tunnel_ready = lambda _port: True  # type: ignore[assignment]
+        self.probe_result = True
 
         await self.server._check_and_restart_tunnel()
 
@@ -491,21 +483,7 @@ class TestChronicMetricsFlakeCoolsDown(IsolatedAsyncioTestCase):
                 self.server._tunnel_unhealthy_ticks = (
                     _TUNNEL_UNHEALTHY_LIMIT_QUICK - 1
                 )
-                if (
-                    self.server._tunnel_proc is None
-                    or self.server._tunnel_proc.poll() is not None
-                ):
-                    new_proc = subprocess.Popen(
-                        [sys.executable, "-c", "import time; time.sleep(30)"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                    )
-                    self._procs.append(new_proc)
-                    self.server._tunnel_proc = new_proc
-                self.server._tunnel_started_at = (
-                    time.monotonic() - _TUNNEL_STARTUP_GRACE - 1
-                )
+                self.adopt_stand_in()
 
                 before = time.monotonic()
                 await self.server._check_and_restart_tunnel()

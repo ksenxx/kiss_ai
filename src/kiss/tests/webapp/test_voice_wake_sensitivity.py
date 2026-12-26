@@ -14,92 +14,59 @@ defaults the slider to 80.  The TTS helpers come from
 
 from __future__ import annotations
 
-import asyncio
-import shutil
-import tempfile
-import threading
 import unittest
-from pathlib import Path
 
 import pytest
 
 from kiss.tests.conftest import goto_retrying_network_change
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.server.conftest import start_threaded_tls_daemon
 from kiss.tests.server.voice_tts import HAVE_MAC_TTS, _say_wav
+from kiss.tests.webapp.test_voice_wake_word import (
+    _FINALS_JS,
+    _launch_chromium_with_mic,
+    _open_listening_page,
+)
+
+# Reads what woke the listener so far and, in the same task, drags the
+# slider to 85: a wake the page records later came at 85.
+_WAKES_THEN_85_JS = """() => {
+  const wakes = window.__wakes.slice();
+  const s = document.getElementById('cfg-voice-sensitivity');
+  s.value = '85';
+  s.dispatchEvent(new Event('input', {bubbles: true}));
+  return wakes;
+}"""
 
 
 @unittest.skipUnless(HAVE_MAC_TTS, "requires macOS `say` and `afconvert`")
+@pytest.mark.usefixtures("stand_in_microphone")
 class TestSensitivitySliderBrowser(unittest.TestCase):
     """Dragging the settings-panel slider changes what real spoken
     audio wakes the in-browser (remote webapp) listener."""
 
     def setUp(self) -> None:
-        from kiss.server.web_server import RemoteAccessServer
-
-        self.tmpdir = Path(tempfile.mkdtemp())
+        self.server, _, tmpdir = start_threaded_tls_daemon(self, "kiss-wake-sensitivity-")
         # Said without a pause, the greeting and the wake phrase land in
         # one grammar final ("hey sir hey sore car"), which only the
-        # trailing-alias match (sensitivity >= 75) accepts.
-        self.wav = _say_wav(
-            self.tmpdir, "hey", "hey there Hey Sorcar [[slnc 1500]]"
-        )
-        self.port = find_free_port()
-
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True,
-        )
-        self.loop_thread.start()
-
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            url_file=self.tmpdir / "remote-url.json",
-            local_endpoint_file=self.tmpdir / "sorcar-local.json",
-        )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_async(), self.loop,
-        ).result(timeout=60)
-
-    def tearDown(self) -> None:
-        try:
-            asyncio.run_coroutine_threadsafe(
-                self.server.stop_async(), self.loop,
-            ).result(timeout=30)
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self.loop_thread.join(timeout=10)
-            self.loop.close()
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
+        # trailing-alias match (sensitivity >= 75) accepts.  The pause
+        # comes first: the stand-in microphone plays the recording from
+        # the moment it opens, and the listener hears it from its first
+        # audio block on, some 100 ms later.  A recording that began
+        # with the greeting lost the start of its first saying; the
+        # grammar recognizer then wrote what was left of that greeting
+        # as noise ("[unk] hey sore car"), and the wake phrase after at
+        # most 0.35 s of noise wakes at every sensitivity (voice.js
+        # ``wakeWithLeadingNoise``).
+        self.wav = _say_wav(tmpdir, "hey", "[[slnc 1500]] hey there Hey Sorcar")
 
     @pytest.mark.slow
     def test_slider_changes_browser_wake_sensitivity(self) -> None:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(
-                headless=True,
-                args=[
-                    "--use-fake-device-for-media-stream",
-                    "--use-fake-ui-for-media-stream",
-                    f"--use-file-for-fake-audio-capture={self.wav}",
-                    "--autoplay-policy=no-user-gesture-required",
-                    "--mute-audio",
-                ],
-            )
+            browser = _launch_chromium_with_mic(pw, self.wav)
             try:
-                context = browser.new_context(ignore_https_errors=True)
-                context.add_init_script(
-                    "localStorage.setItem('kissVoiceEnabled', '1');"
-                    "localStorage.setItem('kissVoiceSensitivity', '50');"
-                )
-                page = context.new_page()
-                goto_retrying_network_change(
-                    page,
-                    f"https://127.0.0.1:{self.port}/",
-                    wait_until="load",
-                    timeout=60_000,
-                )
+                page = _open_listening_page(browser, self.server.port, 50)
                 slider = page.evaluate(
                     "(() => { const s = document.getElementById("
                     "'cfg-voice-sensitivity'); return s &&"
@@ -109,29 +76,13 @@ class TestSensitivitySliderBrowser(unittest.TestCase):
                 self.assertEqual(slider["value"], "50")
                 self.assertEqual(slider["min"], "0")
                 self.assertEqual(slider["max"], "100")
-                page.evaluate(
-                    "window.__sawWake = false;"
-                    "const btn = document.getElementById('voice-btn');"
-                    "new MutationObserver(() => {"
-                    "  if (btn.classList.contains('voice-triggered'))"
-                    "    window.__sawWake = true;"
-                    "}).observe(btn, {attributes: true});"
-                )
-                page.wait_for_function(
-                    "document.getElementById('voice-btn')"
-                    ".classList.contains('voice-listening')",
-                    timeout=300_000,
-                )
-                page.wait_for_timeout(10_000)
-                self.assertFalse(
-                    page.evaluate("window.__sawWake"),
-                    "audio must not wake at sensitivity 50",
-                )
-                page.evaluate(
-                    "const s = document.getElementById("
-                    "'cfg-voice-sensitivity');"
-                    "s.value = '85';"
-                    "s.dispatchEvent(new Event('input', {bubbles: true}));"
+                # Chromium loops the WAV: two finals of each recognizer
+                # that heard the greeting mean one whole saying of it
+                # was decoded at 50.
+                for kind in ("result", "free-result"):
+                    page.wait_for_function(_FINALS_JS, arg=[kind, "hey", 2], timeout=300_000)
+                self.assertEqual(
+                    page.evaluate(_WAKES_THEN_85_JS), [], "audio must not wake at sensitivity 50",
                 )
                 self.assertEqual(
                     page.evaluate(
@@ -140,14 +91,13 @@ class TestSensitivitySliderBrowser(unittest.TestCase):
                     "85",
                     "slider must persist the sensitivity",
                 )
-                page.wait_for_function(
-                    "window.__sawWake === true", timeout=120_000
-                )
+                page.wait_for_function("window.__wakes.length > 0", timeout=120_000)
+                self.assertEqual(set(page.evaluate("window.__wakes")), {"85"})
                 fresh = browser.new_context(ignore_https_errors=True)
                 fresh_page = fresh.new_page()
                 goto_retrying_network_change(
                     fresh_page,
-                    f"https://127.0.0.1:{self.port}/",
+                    f"https://127.0.0.1:{self.server.port}/",
                     wait_until="load",
                     timeout=60_000,
                 )

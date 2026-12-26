@@ -17,7 +17,6 @@ the merge.
 from __future__ import annotations
 
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, cast
@@ -32,6 +31,7 @@ from kiss.agents.sorcar.git_worktree import (
     _git,
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 
 def _redirect_db(tmpdir: str) -> tuple:
@@ -49,32 +49,11 @@ def _restore_db(saved: tuple) -> None:
 
 
 def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "test@test.com"],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "Test"],
-        capture_output=True, check=True,
-    )
-    (path / "fileA.txt").write_text("original A\n")
-    (path / "fileB.txt").write_text("original B\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True, check=True,
-    )
-    return path
+    """Create a git repo on ``main`` with ``fileA.txt`` and ``fileB.txt`` committed."""
+    return make_repo(path, {"fileA.txt": "original A\n", "fileB.txt": "original B\n"})
 
 
-def _patch_super_run(
-    return_value: str = "success: true\nsummary: test done\n",
-) -> Any:
+def _patch_super_run() -> Any:
     """Replace the LLM-driven parent ``run`` with a stub that isolates
     the task in a worktree (as the real agent's ``create_worktree`` tool
     call would) and finishes without ``commit_and_merge``."""
@@ -86,7 +65,7 @@ def _patch_super_run(
         agent._enter_work_dir(str(kwargs.get("work_dir") or ""))
         message = agent.create_worktree()
         assert agent._wt_pending, message
-        return return_value
+        return "success: true\nsummary: test done\n"
 
     parent_class.run = fake_run
     return original
@@ -102,8 +81,10 @@ class TestDirtyWorkingTreeMerge:
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.db_saved = _redirect_db(self.tmpdir)
+        # The repo first: a setup that fails gets no teardown, so nothing
+        # global (history database, parent ``run``) is redirected before it.
         self.repo = _make_repo(Path(self.tmpdir) / "repo")
+        self.db_saved = _redirect_db(self.tmpdir)
         self.original_run = _patch_super_run()
 
     def teardown_method(self) -> None:
@@ -122,37 +103,35 @@ class TestDirtyWorkingTreeMerge:
         This simulates what happened when the user's editor had modified
         a file in the main repo while the agent was working in a worktree.
         """
-        agent = self._agent()
-        agent.run(prompt_template="task1", work_dir=str(self.repo))
-        wt_dir = agent._wt_dir
-        assert wt_dir is not None
-
-        (wt_dir / "fileB.txt").write_text("modified B by agent\n")
-
-        (self.repo / "fileB.txt").write_text("user edit to B\n")
-
-        msg = agent.merge()
-        assert "Successfully merged" in msg
-
-        content = (self.repo / "fileB.txt").read_text()
-        assert content
+        self._merge_over_a_user_edit("fileB.txt", staged=False)
 
     def test_squash_merge_fails_with_staged_overlap(self) -> None:
         """squash_merge_branch fails when main index has staged changes
         that overlap with the merge (e.g., after a previous commit failure).
         """
+        self._merge_over_a_user_edit("fileA.txt", staged=True)
+
+    def _merge_over_a_user_edit(self, name: str, *, staged: bool) -> None:
+        """Merge a task's edit of *name* over the user's own: neither is lost.
+
+        The task's version is committed; the user's waits in the stash the
+        merge result names, to be popped by hand.
+        """
         agent = self._agent()
         agent.run(prompt_template="task1", work_dir=str(self.repo))
         wt_dir = agent._wt_dir
         assert wt_dir is not None
-
-        (wt_dir / "fileA.txt").write_text("modified A by agent\n")
-
-        (self.repo / "fileA.txt").write_text("staged edit to A\n")
-        _git("add", "fileA.txt", cwd=self.repo)
+        (wt_dir / name).write_text("the task's version\n")
+        (self.repo / name).write_text("the user's edit\n")
+        if staged:
+            _git("add", name, cwd=self.repo)
 
         msg = agent.merge()
-        assert "Successfully merged" in msg
+        assert "Successfully merged" in msg, msg
+        assert "git stash pop" in msg, msg
+        assert _git("show", f"HEAD:{name}", cwd=self.repo).stdout == "the task's version\n"
+        stashed = _git("show", f"stash@{{0}}:{name}", cwd=self.repo).stdout
+        assert stashed == "the user's edit\n"
 
     @pytest.mark.slow
     def test_squash_merge_succeeds_with_non_overlapping_dirty(self) -> None:

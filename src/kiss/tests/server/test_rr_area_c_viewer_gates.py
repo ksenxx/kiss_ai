@@ -35,7 +35,7 @@ from typing import Any
 
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import clear_agent_states, make_capturing_server
 
 
 def _noop() -> None:
@@ -46,22 +46,11 @@ class _ViewerGateTestBase(unittest.TestCase):
     """Shared server + event-recorder setup."""
 
     def setUp(self) -> None:
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
-
-        def recording_broadcast(event: dict[str, Any]) -> None:
-            with self._events_lock:
-                self.events.append(event)
-
-        self.server.printer.broadcast = recording_broadcast  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
+        self.server, self.events = make_capturing_server()
+        self.addCleanup(clear_agent_states)
 
     def _events_for_tab(self, tab_id: str) -> list[dict[str, Any]]:
-        with self._events_lock:
-            return [e for e in self.events if e.get("tabId") == tab_id]
+        return [e for e in self.events if e.get("tabId") == tab_id]
 
     def _register_starting_state(
         self, task_key: str, chat_id: str, tab_id: str,

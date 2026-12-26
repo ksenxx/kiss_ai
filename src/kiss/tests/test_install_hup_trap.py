@@ -24,13 +24,15 @@ from __future__ import annotations
 
 import os
 import select
+import shlex
 import signal
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, wait_for
 from kiss.tests.test_install_open_webapp import install_sh_block, install_sh_function
 
 pytestmark = posix_only("runs the HUP trap of install.sh under bash in a PTY")
@@ -43,7 +45,7 @@ def _hup_script(log: Path, outcome: Path) -> str:
     return "\n".join(
         [
             "set -eu",
-            f"LOG_FILE={log}",
+            f"LOG_FILE={shlex.quote(str(log))}",
             install_sh_block("kiss-hup-trap"),
             install_sh_function("print_box"),
             install_sh_function("print_password_box"),
@@ -54,10 +56,13 @@ def _hup_script(log: Path, outcome: Path) -> str:
             'while [ "$TERMINAL_GONE" = 0 ] && [ "$i" -lt 100 ]; do',
             "    sleep 0.1 || true; i=$((i + 1))",
             "done",
-            f'"{sys.executable}" -c \'import sys; print("stdin read:", repr(sys.stdin.read()))\'',
+            f"{shlex.quote(sys.executable)} -c "
+            "'import sys; print(\"stdin read:\", repr(sys.stdin.read()))'",
             'echo "fd3 write ok" >&3',
             "print_password_box s3cr3t-pw",
-            f'echo "exit-status 0" > "{outcome}"',
+            # Renamed into place: the test never reads a half-written outcome.
+            f'echo "exit-status 0" > {shlex.quote(f"{outcome}.tmp")}',
+            f"mv {shlex.quote(f'{outcome}.tmp')} {shlex.quote(str(outcome))}",
         ]
     )
 
@@ -71,23 +76,39 @@ def _run_in_pty_and_hang_up(script: Path, outcome: Path) -> None:
 
     pid, master = pty.fork()
     if pid == 0:  # pragma: no cover - child process
-        # An ignored SIGHUP survives exec (pytest under ``nohup`` ignores it):
-        # the leader would then outlive the hang-up and bash, which cannot
-        # trap a signal ignored at entry, would never see it.
-        signal.signal(signal.SIGHUP, signal.SIG_DFL)
-        os.execv(sys.executable, [sys.executable, "-c", leader])
+        try:
+            # An ignored SIGHUP survives exec (pytest under ``nohup`` ignores
+            # it): the leader would then outlive the hang-up and bash, which
+            # cannot trap a signal ignored at entry, would never see it.
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+            os.execv(sys.executable, [sys.executable, "-c", leader])
+        finally:
+            os._exit(127)  # a failed exec must not go on running pytest
     seen = b""
-    deadline = time.time() + 20
-    while b"ready" not in seen and time.time() < deadline:
-        readable, _, _ = select.select([master], [], [], 0.5)
-        if readable:
-            seen += os.read(master, 4096)
-    assert b"ready" in seen, seen
-    os.close(master)
-    os.waitpid(pid, 0)
-    deadline = time.time() + 20
-    while not outcome.exists() and time.time() < deadline:
-        time.sleep(0.1)
+    try:
+        deadline = time.monotonic() + 20
+        while b"ready" not in seen and time.monotonic() < deadline:
+            readable, _, _ = select.select([master], [], [], 0.5)
+            if readable:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:  # EIO (Linux): the leader exited before the script was ready
+                    chunk = b""
+                if not chunk:
+                    break
+                seen += chunk
+        assert b"ready" in seen, seen
+    finally:
+        os.close(master)  # the hang-up
+        if not wait_for(partial(_reaped, pid), timeout=20):
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+    assert wait_for(outcome.exists, timeout=20), "the script did not finish after the hang-up"
+
+
+def _reaped(pid: int) -> bool:
+    """Reap the exited child *pid* without blocking; return whether it had exited."""
+    return os.waitpid(pid, os.WNOHANG)[0] != 0
 
 
 def test_children_and_fd3_survive_the_terminal_closing(tmp_path: Path) -> None:
@@ -114,16 +135,18 @@ def test_password_box_goes_to_the_terminal_while_it_is_there(tmp_path: Path) -> 
     script = "\n".join(
         [
             "set -eu",
-            f"LOG_FILE={log}",
+            f"LOG_FILE={shlex.quote(str(log))}",
             install_sh_block("kiss-hup-trap"),
             install_sh_function("print_box"),
             install_sh_function("print_password_box"),
             "exec 3>&1",
-            f'exec >>"{log}" 2>&1',
+            'exec >>"$LOG_FILE" 2>&1',
             "print_password_box s3cr3t-pw",
         ]
     )
-    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+    result = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True, timeout=60,
+    )
 
     assert "Remote access password:  s3cr3t-pw" in result.stdout
     assert "s3cr3t-pw" not in log.read_text(encoding="utf-8")

@@ -4,7 +4,7 @@
 # add your name here
 """Audit 2026-09-03 (server-core): a Stop landing in untrusted setup code.
 
-``_stop_task``'s watchdog cancels a run by injecting an asynchronous
+``_signal_stop``'s watchdog cancels a run by injecting an asynchronous
 ``KeyboardInterrupt`` into the task thread.  The untrusted-code
 loader — ``load_layers`` (which resolves the SEA's ``settings()``)
 and ``apply_sea`` (which runs its ``prompt()``) —
@@ -52,10 +52,7 @@ Branch-coverage notes for the fix (``_stop_interrupt_wrapped``):
 
 from __future__ import annotations
 
-import asyncio
-import json
 import os
-import shutil
 import tempfile
 import textwrap
 import threading
@@ -64,91 +61,20 @@ from pathlib import Path
 from typing import Any
 from unittest import TestCase
 
-from websockets.exceptions import ConnectionClosed
-
-from kiss.agents.sorcar import local_endpoint
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.task_runner import _stop_interrupt_wrapped
-from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.parallel_agent_harness import (
+    LocalJsonClient,
+    blocking_sea_script,
+    join_workers,
+    parked_worker,
+    rmtree_when_drained,
+    serve_local_daemon,
+)
 
 _STOP_LABEL = "Task stopped by user"
-
-
-class _LocalClient:
-    """JSON client of the server's local endpoint, reading on a thread."""
-
-    def __init__(self, endpoint_file: Path) -> None:
-        self.ws = local_endpoint.connect(endpoint_file)
-        self.events: list[dict[str, Any]] = []
-        self._cond = threading.Condition()
-        threading.Thread(target=self._reader, daemon=True).start()
-
-    def _reader(self) -> None:
-        while True:
-            try:
-                message = self.ws.recv()
-            except (ConnectionClosed, OSError):
-                return
-            with self._cond:
-                self.events.append(json.loads(message))
-                self._cond.notify_all()
-
-    def send(self, cmd: dict[str, Any]) -> None:
-        self.ws.send(json.dumps(cmd))
-
-    def wait_for(
-        self,
-        event_type: str,
-        tab_id: str,
-        timeout: float = 30.0,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        """Return the first *event_type* event for *tab_id* matching *fields*."""
-        deadline = time.monotonic() + timeout
-        with self._cond:
-            while True:
-                for ev in self.events:
-                    if (
-                        ev.get("type") == event_type
-                        and ev.get("tabId") == tab_id
-                        and all(ev.get(k) == v for k, v in fields.items())
-                    ):
-                        return ev
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError(
-                        f"no {event_type!r} for {tab_id!r}; got "
-                        f"{[e.get('type') for e in self.events]}",
-                    )
-                self._cond.wait(remaining)
-
-    def close(self) -> None:
-        self.ws.close()
-
-
-_BLOCKING_GETTER = textwrap.dedent(
-    """
-    import pathlib
-    import time
-
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def {getter}(self, value):
-            \"\"\"Block until interrupted; raise if released or timed out.\"\"\"
-            (_DIR / "entered-{marker}").write_text("1", encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release").exists():
-                    raise RuntimeError("released before the stop landed")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the stop")
-    """
-)
 
 _BROKEN_GETTER = textwrap.dedent(
     """
@@ -170,57 +96,35 @@ class TestStopWrappedInterrupt(TestCase):
         os.environ.setdefault("KISS_WORKDIR", "/tmp")
         agent_state.agent_states.clear()
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-audit0903-wrap-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(rmtree_when_drained, self.tmp)
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
-        self.remote = RemoteAccessServer(
-            local_endpoint_file=self.tmp / "sorcar-local.json",
-            work_dir=str(self.work_dir),
+        # Shut down (pending handler tasks settled) even when the start
+        # fails; the loop is stopped, joined and closed.
+        self.enterContext(
+            serve_local_daemon(str(self.tmp / "sorcar-local.json"), str(self.work_dir)),
         )
-        asyncio.run_coroutine_threadsafe(
-            self.remote.start_private_async(), self.loop,
-        ).result(timeout=30)
-        self.client = _LocalClient(self.tmp / "sorcar-local.json")
-
-    def tearDown(self) -> None:
-        # Release any still-blocked getter so its worker thread exits
-        # (the getter raises on release, failing the run in setup, so
-        # no model call can ever happen).
-        (self.tmp / "release").write_text("1", encoding="utf-8")
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        self.client.close()
-        # ``stop_async`` closes the listener and joins the accepted
-        # handlers' ``finally`` blocks instead of stopping the loop
-        # under them, which would leak pending handler tasks ("Task
-        # was destroyed but it is pending!") into later tests.
-        asyncio.run_coroutine_threadsafe(
-            self.remote.stop_async(), self.loop,
-        ).result(timeout=60)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        agent_state.agent_states.clear()
+        self.client = LocalJsonClient(self.tmp / "sorcar-local.json")
+        self.addCleanup(self.client.close)
+        # Cleanups run last-first: release any still-blocked getter (it
+        # raises on release, failing the run in setup, so no model call
+        # can ever happen), then join the workers pinned while parked,
+        # failing before the registry is cleared.
+        self.workers: list[threading.Thread] = []
+        self.addCleanup(join_workers, self.workers, 30.0)
+        self.addCleanup((self.tmp / "release").write_text, "1", encoding="utf-8")
 
     def _write_script(self, name: str, getter: str, marker: str) -> str:
         path = self.tmp / name
         path.write_text(
-            _BLOCKING_GETTER.format(getter=getter, marker=marker),
+            blocking_sea_script(
+                signature=f"{getter}(self, value)",
+                entered=f"entered-{marker}",
+                on_release='raise RuntimeError("released before the stop landed")',
+            ),
             encoding="utf-8",
         )
         return str(path)
-
-    def _wait_marker(self, marker: str) -> None:
-        deadline = time.monotonic() + 30
-        entered = self.tmp / f"entered-{marker}"
-        while not entered.exists():
-            if time.monotonic() > deadline:
-                raise AssertionError(f"{entered} never appeared")
-            time.sleep(0.02)
 
     def _run_and_stop(self, tab_id: str, marker: str, **run_fields: Any) -> None:
         """Send a real ``run``, park it in the getter, and stop it."""
@@ -236,7 +140,9 @@ class TestStopWrappedInterrupt(TestCase):
             "autoCommit": False,
             **run_fields,
         })
-        self._wait_marker(marker)
+        entered = self.tmp / f"entered-{marker}"
+        self.assertTrue(wait_for(entered.exists, 30.0), f"{entered} never appeared")
+        self.workers.append(parked_worker(tab_id))
         # The stop mirrors daemon_client's frames: same tab, same
         # client-minted run token — the run-token guard must accept it.
         self.client.send({
@@ -291,6 +197,13 @@ class TestStopWrappedInterrupt(TestCase):
         self.assertIn("script bug", result["text"])
         self.assertFalse(result["success"])
         self.client.wait_for("status", tab_id, running=False)
+        # Once the connection is gone, a wait for an event that never
+        # came fails at once instead of waiting out its timeout.
+        self.client.ws.close()
+        started = time.monotonic()
+        with self.assertRaisesRegex(AssertionError, "connection closed"):
+            self.client.wait_for("stop_ack", tab_id, timeout=30.0)
+        self.assertLess(time.monotonic() - started, 10.0)
 
 
 class TestStopInterruptWrappedPredicate(TestCase):

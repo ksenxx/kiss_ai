@@ -23,9 +23,10 @@ Covers, over REAL objects (no mocks, patches, or fakes):
   contract as every sibling cleanup path).
 * A21-3 (audit 2026-11-07): a ``_schedule_send`` that loses the race
   with the loop's close (``is_running`` seen True, the loop closed
-  before ``run_coroutine_threadsafe`` hands the coroutine over) drops
-  the send AND closes the unscheduled coroutine, instead of leaking
-  it to the collector's "coroutine ... was never awaited" warning.
+  before the wake-up that hands the send over) drops the send AND
+  leaves nothing of it behind: no coroutine for the collector's
+  "coroutine ... was never awaited" warning, no pending future, no
+  backlog, and no open bundle or outbox that a later frame would join.
 * A22-1 (audit 2026-11-07): a ``ready`` resumes the tabs bound AFTER
   its wait for the connection's CHATS page, so a tab closed on another
   surface during that wait is not resumed (and reopened) from a stale
@@ -41,48 +42,88 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
-import random
 import shutil
-import sys
 import tempfile
 import threading
 import time
 import unittest
 import warnings
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import kiss.agents.sorcar.persistence as th
 import kiss.server.web_server as ws_mod
-from kiss.server import agent_state
+from kiss.core.locked import locked_call
 from kiss.server.server import AgentServer
+from kiss.server.sorcar import ServerApi
+from kiss.server.tab_registry import TabRegistry
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    recv_until,
+    redirect_persistence,
+    restore_persistence,
+    run_workers,
+)
+from kiss.tests.server.pause import Pause, Pauses, any_call, noted
+
+
+def _queueing_again_on(
+    idents: set[int], queued: list[None], frame_locals: dict[str, Any],
+) -> bool:
+    """Match, on one of the threads *idents*, the ``locked_call`` that queues its second send.
+
+    A *matching* of :class:`Pause` on ``locked_call``: the thread is held
+    before it takes the printer's lock, so the loop and the removal can.
+    Each queueing of the threads is counted in *queued*.
+    """
+    fn = frame_locals.get("fn")
+    if threading.get_ident() not in idents or getattr(fn, "__name__", "") != "_queue_send":
+        return False
+    queued.append(None)
+    return len(queued) == 2
+
+
+def _noted_after(
+    earlier: threading.Event, called: threading.Event, _frame_locals: dict[str, Any],
+) -> bool:
+    """Note a call made once *earlier* is set and let it go on: a *matching* of Pause."""
+    if earlier.is_set():
+        called.set()
+    return False
+
+
+def _resume_of(tab_id: str, seen: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note a ``_run_cmd`` of a ``resumeSession`` for *tab_id*, let it go on: a Pause matching."""
+    cmd = frame_locals.get("cmd")
+    if isinstance(cmd, dict) and cmd.get("type") == "resumeSession" and cmd.get("tabId") == tab_id:
+        seen.set()
+    return False
 
 
 class TestFixer6LiveServer(unittest.IsolatedAsyncioTestCase):
     """E2E tests over a real running RemoteAccessServer (local WSS)."""
 
     async def asyncSetUp(self) -> None:
-        agent_state.agent_states.clear()
+        # Each cleanup is registered before the next step that can fail
+        # (unittest skips asyncTearDown when the set-up fails); they run
+        # in reverse, so the client connections close before the server
+        # stops and the server stops before the database is restored.
+        clear_agent_states()
+        self.addCleanup(clear_agent_states)
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-fixer6-live-")
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect_local(
         self,
@@ -104,20 +145,36 @@ class TestFixer6LiveServer(unittest.IsolatedAsyncioTestCase):
         writer.write(json.dumps(msg).encode("utf-8") + b"\n")
         await writer.drain()
 
-    async def _drain_until(
-        self,
-        reader: LocalReader,
-        wanted_type: str,
-        max_events: int = 50,
-        timeout: float = 5.0,
-    ) -> dict[str, Any]:
-        for _ in range(max_events):
-            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-            assert line, "local connection closed unexpectedly"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == wanted_type:
-                return msg
-        raise AssertionError(f"no {wanted_type!r} event observed")
+    async def _frames_until_pong(
+        self, reader: LocalReader, writer: LocalWriter,
+    ) -> list[dict[str, Any]]:
+        """Send a ``ping``; return the frames received before its ``pong``.
+
+        A connection's commands are dispatched one after the other, so
+        the ``pong`` comes once every earlier command (a ``ready``'s
+        registry sync and replays) is done.
+        """
+        await self._send(writer, {"type": "ping"})
+        frames: list[dict[str, Any]] = []
+        async with asyncio.timeout(30):
+            while (frame := json.loads(await reader.readline()))["type"] != "pong":
+                frames.append(frame)
+        return frames
+
+    async def _after_scheduled_sends(self) -> None:
+        """Return once every send handed to the server's loop so far has taken its first step.
+
+        A hand-off wakes the loop with ``call_soon_threadsafe``, and that
+        wake-up starts the sends queued for it, each up to its first wait
+        (``_start_sends``; the few sends of these tests fit its one slice
+        of time): a callback queued the same way after it, and from there
+        with ``call_soon``, runs after those first steps.
+        """
+        loop = self.server._printer._loop
+        assert loop is not None and loop is asyncio.get_running_loop()
+        done = loop.create_future()
+        loop.call_soon_threadsafe(loop.call_soon, done.set_result, None)
+        await asyncio.wait_for(done, 10)
 
     async def _server_side_writer(self) -> Any:
         """Return the server-side connection of the latest local client."""
@@ -151,7 +208,7 @@ class TestFixer6LiveServer(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(writer, printer._pending_sends)
         data = json.dumps({"type": "notice", "text": "straggler"})
         await asyncio.to_thread(printer._schedule_send, writer, data)
-        await asyncio.sleep(0.3)
+        await self._after_scheduled_sends()
         with printer._ws_lock:
             self.assertNotIn(
                 writer, printer._send_locks,
@@ -162,24 +219,37 @@ class TestFixer6LiveServer(unittest.IsolatedAsyncioTestCase):
     async def test_send_lock_no_leak_under_connect_disconnect_stress(
         self,
     ) -> None:
-        """Concurrent sends + removals never leave orphaned send locks."""
+        """A removal landing inside a send's hand-off leaves no orphaned send lock.
+
+        The sender is held in the hand-off of its second send, before it
+        takes the printer's lock to queue it (:class:`Pause` on the
+        ``locked_call`` of ``_queue_send``; the queueing of a send, its
+        wake-up of the loop and its tracking are one hold of that lock):
+        the first send's start on the loop and the removal both land in
+        that window, and the sender's later sends come after the removal.
+        """
         printer = self.server._printer
         data = json.dumps({"type": "notice", "text": "x", "tabId": "t"})
-        for _ in range(10):
+        for _ in range(3):
             await self._connect_local()
             writer = await self._server_side_writer()
 
-            def hammer(w: Any = writer) -> None:
+            senders: set[int] = set()
+
+            def hammer(w: Any = writer, senders: set[int] = senders) -> None:
+                senders.add(threading.get_ident())
                 for _ in range(5):
-                    time.sleep(random.uniform(0.0, 0.01))
                     printer._schedule_send(w, data)
 
-            t = threading.Thread(target=hammer)
-            t.start()
-            await asyncio.sleep(random.uniform(0.0, 0.01))
-            printer.remove_client(writer)
-            await asyncio.to_thread(t.join)
-        await asyncio.sleep(0.3)
+            pause = Pause(locked_call.__code__, partial(_queueing_again_on, senders, []))
+            with pause:
+                sender = asyncio.ensure_future(asyncio.to_thread(run_workers, [hammer], 30))
+                self.assertTrue(await asyncio.to_thread(pause.paused.wait, 10))
+                await self._after_scheduled_sends()
+                printer.remove_client(writer)
+            self.assertEqual(await sender, [])
+            self.assertFalse(pause.expired)
+        await self._after_scheduled_sends()
         with printer._ws_lock:
             orphans = set(printer._send_locks) - set(printer._pending_sends)
         self.assertFalse(
@@ -200,12 +270,12 @@ class TestFixer6LiveServer(unittest.IsolatedAsyncioTestCase):
                 ],
             },
         )
-        focus = await self._drain_until(reader, "focusInput")
+        focus = await recv_until(reader.readline, "focusInput", 10)
         self.assertEqual(focus.get("tabId"), "")
         await self._send(
             writer, {"type": "ready", "tabId": "t-after", "restoredTabs": []},
         )
-        focus = await self._drain_until(reader, "focusInput")
+        focus = await recv_until(reader.readline, "focusInput", 10)
         self.assertEqual(focus.get("tabId"), "t-after")
 
     async def test_ready_malformed_restored_entry_does_not_abort_loop(
@@ -213,18 +283,14 @@ class TestFixer6LiveServer(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Entries after a malformed restoredTabs entry are still processed.
 
-        The session resume of the LATER (valid) restored tab must
-        still be dispatched to the backend — a malformed entry before
-        it must not abort the restored-tab loop.
+        The LATER (valid) restored tab is still bound to its chat and
+        that chat replayed to the connection, once — a malformed entry
+        before it must not abort the restored-tab loop.
         """
-        dispatched: list[dict[str, Any]] = []
-        orig_run_cmd = self.server._run_cmd
-
-        async def recording_run_cmd(cmd: dict[str, Any]) -> None:
-            dispatched.append(dict(cmd))
-            await orig_run_cmd(cmd)
-
-        self.server._run_cmd = recording_run_cmd  # type: ignore[method-assign]
+        task_id, chat_id = await asyncio.to_thread(th._add_task, "restored chat task")
+        await asyncio.to_thread(
+            th._append_chat_event, {"type": "text_delta", "text": "R"}, task_id=task_id,
+        )
         reader, writer = await self._connect_local()
         await self._send(
             writer,
@@ -233,26 +299,21 @@ class TestFixer6LiveServer(unittest.IsolatedAsyncioTestCase):
                 "tabId": "t-main",
                 "restoredTabs": [
                     {"tabId": ["evil"], "chatId": {"also": "bad"}},
-                    {"tabId": "rt-later", "chatId": "chat-rt-later"},
+                    {"tabId": "rt-later", "chatId": chat_id},
                 ],
             },
         )
-        await self._drain_until(reader, "focusInput")
-        resumes: list[dict[str, Any]] = []
-        for _ in range(100):
-            resumes = [
-                c for c in dispatched if c.get("type") == "resumeSession"
-            ]
-            if resumes:
-                break
-            await asyncio.sleep(0.05)
+        frames = await self._frames_until_pong(reader, writer)
+        registry = self.server._agent_server.tab_registry
+        self.assertIn(("rt-later", chat_id), [tab[:2] for tab in registry.bound_tabs()])
+        replays = [
+            f for f in frames if f["type"] == "task_events" and f.get("chat_id") == chat_id
+        ]
         self.assertEqual(
-            len(resumes), 1,
-            "the resume of the restored tab after the malformed entry "
-            "was not dispatched — the restored-tab loop aborted",
+            [f.get("tabId") for f in replays], ["rt-later"],
+            "the restored tab after the malformed entry was not replayed "
+            "exactly once — the restored-tab loop aborted or repeated",
         )
-        self.assertEqual(resumes[0].get("tabId"), "rt-later")
-        self.assertEqual(resumes[0].get("chatId"), "chat-rt-later")
 
     async def test_tab_closed_during_the_history_wait_is_not_resumed(self) -> None:
         """A22-1 (audit 2026-11-07), the ready handler's part: the resumes a ``ready``
@@ -261,7 +322,9 @@ class TestFixer6LiveServer(unittest.IsolatedAsyncioTestCase):
         during that wait (up to 3 s) was resumed from the stale snapshot, and the
         replay's publication reopened it on every surface.  The page's reply is
         held in its worker thread (:class:`Pause` on the real ``_get_history``)
-        while the tab is closed."""
+        and the tab closed once the ready is in its wait for it (the entry of
+        ``await_history_reply``, after the sync) and before it re-reads the
+        registry (``bound_tabs``)."""
         task_id, chat_id = await asyncio.to_thread(th._add_task, "chat A task")
         await asyncio.to_thread(
             th._append_chat_event, {"type": "text_delta", "text": "A"}, task_id=task_id,
@@ -269,23 +332,41 @@ class TestFixer6LiveServer(unittest.IsolatedAsyncioTestCase):
         registry = self.server._agent_server.tab_registry
         registry.update_tab("t-stale", chat_id=chat_id, create=True)
         reader, writer = await self._connect_local()
-        pause = Pause(AgentServer._get_history.__code__, lambda _locals: True)
-        with pause:
+        waiting = threading.Event()
+        reread = threading.Event()
+        stale_resume = threading.Event()
+        page = Pause(AgentServer._get_history.__code__, any_call)
+        with Pauses(
+            page,
+            Pause(ServerApi.await_history_reply.__code__, partial(noted, waiting)),
+            Pause(TabRegistry.bound_tabs.__code__, partial(_noted_after, waiting, reread)),
+            Pause(
+                RemoteAccessServer._run_cmd.__code__,
+                partial(_resume_of, "t-stale", stale_resume),
+            ),
+        ):
             await self._send(writer, {"type": "getHistory", "offset": 0, "generation": 1})
-            self.assertTrue(await asyncio.to_thread(pause.paused.wait, 10))
+            self.assertTrue(await asyncio.to_thread(page.paused.wait, 10))
             await self._send(writer, {"type": "ready", "tabId": "t-stale", "restoredTabs": []})
-            # ``focusInput`` is sent right before the registry sync; the
-            # ready is then waiting for the held page.
-            await self._drain_until(reader, "focusInput")
-            await asyncio.sleep(0.3)
+            self.assertTrue(await asyncio.to_thread(waiting.wait, 10))
             self.server._agent_server._close_tab("t-stale")
             self.assertFalse(registry.has_tab("t-stale"))
-        for _ in range(40):
-            await asyncio.sleep(0.05)
-            self.assertFalse(
-                registry.has_tab("t-stale"),
-                "the ready resumed the stale snapshot and reopened the closed tab",
-            )
+            self.assertFalse(reread.is_set(), "the ready re-read the registry before the close")
+            page.release()
+            frames = await self._frames_until_pong(reader, writer)
+        self.assertFalse(page.expired)
+        self.assertTrue(reread.is_set(), "the ready did not re-read the registry after its wait")
+        self.assertFalse(
+            stale_resume.is_set(), "the ready dispatched a resume of the closed tab",
+        )
+        self.assertFalse(
+            registry.has_tab("t-stale"),
+            "the ready resumed the stale snapshot and reopened the closed tab",
+        )
+        self.assertEqual(
+            [f for f in frames if f["type"] == "task_events" and f.get("chat_id") == chat_id],
+            [], "the closed tab's chat was replayed from the stale snapshot",
+        )
 
 
 class TestAuthFailureBookkeeping(unittest.TestCase):
@@ -365,40 +446,82 @@ class TestTeardownWithDuckTypedPrinter(unittest.TestCase):
 
 
 class TestScheduleSendOnClosingLoop(unittest.TestCase):
-    """A send that loses the race with the loop's close leaks no coroutine."""
+    """A send that loses the race with the loop's close leaks no coroutine and stays nowhere."""
 
-    def test_coroutine_is_closed_when_the_loop_closes_under_the_handoff(self) -> None:
-        """The real loop is stopped and closed at the exact hand-off statement."""
+    def test_nothing_is_left_of_a_send_when_the_loop_closes_under_the_handoff(self) -> None:
+        """The real loop is stopped and closed at the exact hand-off statement.
+
+        The send is for a registered client that takes bundles: one
+        that stayed the client's open bundle, or in an open outbox,
+        would take the frames queued later with it.
+
+        This is the one test that runs the lines of ``_queue_send``
+        that drop such a send; the :class:`Pause` that closes the loop
+        at the entry of the wake-up leaves a coverage run's tracing of
+        them in place.
+        """
         loop = asyncio.new_event_loop()
         thread = threading.Thread(target=loop.run_forever, daemon=True)
+        # Cleanups run in reverse: stop and join the loop's thread, then close it.
+        self.addCleanup(_close_stopped, loop, thread)
+        self.addCleanup(_stop_loop, loop, thread)
         thread.start()
+        running = threading.Event()
+        loop.call_soon_threadsafe(running.set)
+        self.assertTrue(running.wait(10), "the loop never ran")
         printer = ws_mod.WebPrinter()
         printer._loop = loop
-        handoff = asyncio.run_coroutine_threadsafe.__code__
-
-        def _close_loop_at_handoff(frame: Any, event: str, arg: Any) -> Any:
-            # Held at the entry of ``run_coroutine_threadsafe``: the
-            # coroutine exists, ``is_running`` was True a moment ago.
-            if event == "call" and frame.f_code is handoff:
-                sys.settrace(None)
-                loop.call_soon_threadsafe(loop.stop)
-                thread.join(10)
-                loop.close()
-            return None
-
+        endpoint = cast(Any, object())
+        printer.add_client(endpoint, bundle=True)
+        # At the entry of the wake-up that hands the send to this loop
+        # the send is made and ``is_running`` was True a moment ago.
+        closing = Pause(
+            type(loop).call_soon_threadsafe.__code__, partial(_close_at_handoff, loop, thread),
+        )
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            sys.settrace(_close_loop_at_handoff)
-            try:
-                printer._schedule_send(cast(Any, object()), json.dumps({"type": "notice"}))
-            finally:
-                sys.settrace(None)
+            with closing:
+                printer._schedule_send(endpoint, json.dumps({"type": "notice"}))
             gc.collect()
         self.assertTrue(loop.is_closed(), "the hand-off was not held at the closed loop")
         with printer._ws_lock:
-            self.assertEqual(printer._pending_sends, {})
-        leaked = [str(w.message) for w in caught if "never awaited" in str(w.message)]
-        self.assertEqual(leaked, [], "the unscheduled _locked_send coroutine leaked")
+            self.assertEqual(printer._pending_sends, {endpoint: set()})
+            self.assertEqual(printer._send_backlog, {})
+            self.assertEqual(printer._open_bundles, {})
+            self.assertIsNone(printer._outbox)
+        leaked = [
+            str(w.message) for w in caught
+            if "never awaited" in str(w.message) and "_locked_send" in str(w.message)
+        ]
+        self.assertEqual(leaked, [], "a _locked_send coroutine leaked")
+
+
+def _stop_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
+    """Stop *loop*, run by *thread*, and join *thread* (bounded); a closed loop is left alone."""
+    if not loop.is_closed():
+        loop.call_soon_threadsafe(loop.stop)
+    thread.join(10)
+
+
+def _close_stopped(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
+    """Close *loop* once *thread*, which ran it, has ended."""
+    assert not thread.is_alive(), "the loop's thread is still running"
+    loop.close()
+
+
+def _close_at_handoff(
+    loop: asyncio.AbstractEventLoop, thread: threading.Thread, frame_locals: dict[str, Any],
+) -> bool:
+    """Stop and close *loop* when a wake-up of it starts, never holding it: Pause matching.
+
+    The wake-up this makes to stop the loop is not matched: no hook of
+    ``sys.monitoring`` is called on a thread that is in one.
+    """
+    if frame_locals.get("self") is loop and not loop.is_closed():
+        _stop_loop(loop, thread)
+        if not thread.is_alive():
+            loop.close()
+    return False
 
 
 if __name__ == "__main__":

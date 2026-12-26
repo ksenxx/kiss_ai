@@ -35,9 +35,9 @@ import functools
 import os
 import subprocess
 import sys
+import threading
 import tracemalloc
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -54,6 +54,7 @@ from kiss.agents.sorcar.edit_guards import (
     shell_view_target,
 )
 from kiss.agents.sorcar.useful_tools import UsefulTools, sleep_guard
+from kiss.tests.agents.seas.conftest import HERMETIC_GIT_WITH_IDENTITY, git
 from kiss.tests.conftest import posix_only
 
 SOURCE = "".join(f"line {i}\n" for i in range(1, 31))
@@ -70,11 +71,7 @@ def work(tmp_path: Path) -> Path:
 
 
 def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "protocol.file.allow=always",
-         "-c", "commit.gpgsign=false", *args],
-        cwd=cwd, check=True, capture_output=True,
-    )
+    git(cwd, "-c", "protocol.file.allow=always", *args, env=HERMETIC_GIT_WITH_IDENTITY)
 
 
 def _repo(path: Path, readme: str) -> Path:
@@ -279,13 +276,8 @@ def test_output_shows_file_reads_only_the_ends_of_a_big_file(tmp_path: Path) -> 
         file.truncate(64_000_000)
         file.seek(0, os.SEEK_END)
         file.write(b"\nlast line\n")
-    tracemalloc.start()
-    try:
-        assert output_shows_file("last line\n", sparse)
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    assert peak < 40_000_000, peak
+    shown, peak = _peak_growth(output_shows_file, "last line\n", sparse)
+    assert shown and peak < 40_000_000, peak
 
 
 @posix_only("the host Bash tool runs bash")
@@ -304,16 +296,49 @@ def test_a_tail_of_a_big_file_counts_as_a_read(tmp_path: Path) -> None:
     assert big.read_text().endswith("edited last line\n")
 
 
+def _peak_growth(call: Callable[..., object], *args: object) -> tuple[object, int]:
+    """Return ``call(*args)`` and the traced memory peak it grew by over what was held.
+
+    A session already tracing (``-X tracemalloc``) keeps its own peak out of
+    the figure, and goes on tracing.
+    """
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        held = tracemalloc.get_traced_memory()[0]
+        result = call(*args)
+        return result, tracemalloc.get_traced_memory()[1] - held
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+
+def _collect(results: list[object], call: Callable[..., object], *args: object) -> None:
+    """Append ``call(*args)`` to *results*."""
+    results.append(call(*args))
+
+
 def _answer_without_a_writer(fifo: Path, call: Callable[..., object], *args: object) -> object:
-    """Return ``call(*args)``, which must not wait for a writer of *fifo* (10 s at most)."""
-    with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(call, *args)
-        try:
-            return future.result(timeout=10)
-        finally:
-            # A reader still waiting in ``open`` gets its writer, so the pool can end.
-            with contextlib.suppress(OSError):  # ENXIO: no reader is waiting
-                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+    """Return ``call(*args)``, which must not wait for a writer of *fifo* (10 s at most).
+
+    The call runs in a daemon thread: one a regression leaves waiting (in
+    ``open`` before or after the wake-up below, or anywhere else) fails the
+    test and is abandoned, never joined.
+    """
+    results: list[object] = []
+    worker = threading.Thread(target=_collect, args=(results, call, *args), daemon=True)
+    worker.start()
+    worker.join(10)
+    if worker.is_alive():
+        # A reader waiting in ``open`` gets its writer and ends; a result it
+        # publishes after the deadline does not count.
+        with contextlib.suppress(OSError):  # ENXIO: no reader is waiting
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        pytest.fail(f"{call.__name__} waited for a writer of {fifo}")
+    assert results, f"{call.__name__} raised instead of answering"
+    return results[0]
 
 
 @posix_only("named pipes")
@@ -337,13 +362,8 @@ def test_a_fifo_that_took_the_files_name_is_not_waited_for(tmp_path: Path) -> No
     with (worktree / ".git").open("wb") as file:
         file.write(b"gitdir: /x/\0y/.git/worktrees/wt\n")
         file.truncate(64_000_000)  # sparse
-    tracemalloc.start()
-    try:
-        assert repo_read_key(worktree / "a.txt") == f"{worktree}::a.txt"
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    assert peak < 4_000_000, peak
+    key, peak = _peak_growth(repo_read_key, worktree / "a.txt")
+    assert key == f"{worktree}::a.txt" and peak < 4_000_000, peak
     assert "hello" in UsefulTools(work_dir=str(worktree)).Read(str(worktree / "a.txt"))
 
 

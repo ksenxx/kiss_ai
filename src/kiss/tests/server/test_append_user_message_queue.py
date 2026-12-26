@@ -33,29 +33,18 @@ role of ``model`` for the drain (it just records each
 from __future__ import annotations
 
 import threading
-import time
 from typing import Any
+
+import pytest
 
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core.models.model import Model
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import clear_agent_states
+from kiss.tests.server.conftest import make_capturing_server
 
-
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]]]:
-    """Spin up a real :class:`AgentServer` whose broadcasts land in a list."""
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def capture(event: dict[str, Any]) -> None:
-        with lock:
-            events.append(event)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    return server, events
+pytestmark = pytest.mark.usefixtures("clean_registry")
 
 
 def _register_active_state(task_id: str, tab_id: str) -> AgentState:
@@ -110,14 +99,8 @@ def _bridge_printer(
 class TestAppendUserMessageHandler:
     """``_cmd_append_user_message`` queues prompts for active tabs."""
 
-    def setup_method(self) -> None:
-        clear_agent_states()
-
-    def teardown_method(self) -> None:
-        clear_agent_states()
-
     def test_queues_prompt_and_echoes_when_task_active(self) -> None:
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = _register_active_state("task-1", "tab-1")
 
         server._cmd_append_user_message(
@@ -148,7 +131,7 @@ class TestAppendUserMessageHandler:
         goes with it: the run's own end already lowered the tab, and a
         successor run may have raised it again.
         """
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = _register_active_state("task-idle", "tab-idle")
         # The task finished (``_release_run_state``) before the message
         # typed into it arrived.
@@ -167,7 +150,7 @@ class TestAppendUserMessageHandler:
         assert errors[0]["tabId"] == "tab-idle"
 
     def test_dropped_when_tab_missing(self) -> None:
-        server, events = _make_server()
+        server, events = make_capturing_server()
         server._cmd_append_user_message(
             {"tabId": "ghost-tab", "prompt": "ignored"},
         )
@@ -180,7 +163,7 @@ class TestAppendUserMessageHandler:
         assert [(e["code"], e["tabId"]) for e in errors] == [("prompt_refused", "ghost-tab")]
 
     def test_empty_prompt_ignored(self) -> None:
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = _register_active_state("task-2", "tab-2")
 
         for blank in ("", "   ", "\n\t  \n"):
@@ -192,7 +175,7 @@ class TestAppendUserMessageHandler:
         assert [e for e in events if e.get("type") == "prompt"] == []
 
     def test_non_string_prompt_ignored(self) -> None:
-        server, _events = _make_server()
+        server, _events = make_capturing_server()
         st = _register_active_state("task-3", "tab-3")
 
         for bad in (None, 42, ["list"], {"prompt": "x"}):
@@ -213,12 +196,6 @@ class TestAppendUserMessageHandler:
 
 class TestDrainPendingUserMessages:
     """``SorcarAgent._drain_pending_user_messages`` injects + clears."""
-
-    def setup_method(self) -> None:
-        clear_agent_states()
-
-    def teardown_method(self) -> None:
-        clear_agent_states()
 
     def test_drain_injects_each_message_and_clears_queue(self) -> None:
         printer, st = _bridge_printer("task-d1", ["msg1", "msg2", "msg3"])
@@ -254,7 +231,7 @@ class TestDrainPendingUserMessages:
 
     def test_drain_via_printer_bridge_for_unknown_task_is_noop(self) -> None:
         """A printer thread with no bound task drains nothing."""
-        server, _events = _make_server()
+        server, _events = make_capturing_server()
         server.printer._thread_local.task_id = "ghost-task"
         try:
             agent = _make_drain_agent(printer=server.printer)
@@ -266,7 +243,7 @@ class TestDrainPendingUserMessages:
 
     def test_queue_then_drain_roundtrip(self) -> None:
         """End-to-end: command handler queues, printer bridge drains."""
-        server, _events = _make_server()
+        server, _events = make_capturing_server()
         st = _register_active_state("task-rt", "tab-rt")
 
         server._cmd_append_user_message(
@@ -313,7 +290,7 @@ class TestDrainPendingUserMessages:
         """
         import queue
 
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = _register_active_state("task-id", "tab-id")
         server._cmd_append_user_message(
             {"tabId": "tab-id", "prompt": "steer it", "promptId": "p-1"},
@@ -398,12 +375,6 @@ class _PreStepHookRecordingModel:
 class TestPreStepHookIntegration:
     """``KISSAgent.pre_step_hook`` invokes the drain before each model call."""
 
-    def setup_method(self) -> None:
-        clear_agent_states()
-
-    def teardown_method(self) -> None:
-        clear_agent_states()
-
     def _make_kiss_agent(self, model_obj: Any) -> Any:
         from kiss.core.kiss_agent import KISSAgent
 
@@ -483,12 +454,6 @@ class TestPreStepHookInstalledByPerformTask:
     values the moment the parent ``perform_task`` takes over.
     """
 
-    def setup_method(self) -> None:
-        clear_agent_states()
-
-    def teardown_method(self) -> None:
-        clear_agent_states()
-
     def _run_and_capture(self, printer: Any) -> dict[str, Any]:
         from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 
@@ -563,15 +528,9 @@ class TestSteeringMessageWrappedForModel:
     echoes back); the wrapping happens at drain time.
     """
 
-    def setup_method(self) -> None:
-        clear_agent_states()
-
-    def teardown_method(self) -> None:
-        clear_agent_states()
-
     def test_queued_steering_message_is_wrapped_end_to_end(self) -> None:
         """End-to-end: frontend command → queue → drain → wrapped."""
-        server, _events = _make_server()
+        server, _events = make_capturing_server()
         st = _register_active_state("task-wrap", "tab-wrap")
 
         server._cmd_append_user_message(
@@ -622,12 +581,6 @@ class TestSteeringMessageWrappedForModel:
 class TestFinishBlockedWhilePending:
     """``finish`` is rejected while a queued follow-up is undrained."""
 
-    def setup_method(self) -> None:
-        clear_agent_states()
-
-    def teardown_method(self) -> None:
-        clear_agent_states()
-
     def test_finish_blocked_when_message_pending(self) -> None:
         printer, _st = _bridge_printer("task-fb", ["steer me"])
         agent = _make_drain_agent(printer=printer)
@@ -650,7 +603,7 @@ class TestFinishBlockedWhilePending:
         )
 
     def test_finish_blocked_when_bridge_message_pending(self) -> None:
-        server, _events = _make_server()
+        server, _events = make_capturing_server()
         st = _register_active_state("task-guard", "tab-guard")
         st.pending_user_messages.append("bridge steer")
 
@@ -667,12 +620,6 @@ class TestFinishBlockedWhilePending:
 
 class TestPendingMessagesClearedOnTaskFinish:
     """Lingering queued messages must not leak across successive tasks."""
-
-    def setup_method(self) -> None:
-        clear_agent_states()
-
-    def teardown_method(self) -> None:
-        clear_agent_states()
 
     def test_agent_state_default_is_empty_list(self) -> None:
         st = AgentState("task-x", tab_id="tab-x")
@@ -751,17 +698,14 @@ class TestPendingMessagesClearedOnTaskFinish:
         assert st.is_task_active is False
 
         # The re-dispatched follow-up run replaces the tab's state
-        # (``_cmd_run`` unregisters the finished one).
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            with server._state_lock:
-                nxt = agent_state.find_by_tab(tab_id)
-                thread = nxt.task_thread if nxt is not None else None
-            if thread is not None:
-                thread.join(timeout=max(0.0, deadline - time.time()))
-                break
-            time.sleep(0.02)
-        nxt = agent_state.find_by_tab(tab_id)
+        # (``_cmd_run`` unregisters the finished one) before the
+        # original worker returns, so it is registered now; its thread
+        # may already have finished and cleared ``task_thread``.
+        with server._state_lock:
+            nxt = agent_state.find_by_tab(tab_id)
+            thread = nxt.task_thread if nxt is not None else None
+        if thread is not None:
+            thread.join(timeout=15)
         assert nxt is not None and nxt.task_thread is None
         assert nxt.last_user_prompt == "queued during task\n\nalso queued"
         assert nxt.pending_user_messages == []

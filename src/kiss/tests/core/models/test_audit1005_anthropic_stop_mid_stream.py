@@ -120,16 +120,12 @@ class _PingingHandler(BaseHTTPRequestHandler):
         """Silence the default stderr access log."""
 
 
-class _DaemonServer(ThreadingHTTPServer):
-    daemon_threads = True
-
-
 @pytest.fixture
 def endpoint() -> Generator[str]:
     """A real endpoint that never finishes its reply on its own."""
     release = threading.Event()
     handler = type("_Handler", (_PingingHandler,), {"release": release})
-    server = _DaemonServer(("127.0.0.1", 0), handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield f"http://127.0.0.1:{server.server_port}"

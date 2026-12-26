@@ -118,14 +118,18 @@ class TestBudgetOffsetParity(unittest.TestCase):
         assert _events_of(printer, "usage_info")[0]["cost"] == "N/A"
         assert _events_of(printer, "result")[0]["cost"] == "N/A"
 
-    def test_malformed_dollar_cost_result_path_passes_through(self) -> None:
-        """`_broadcast_result` swallows ValueError for malformed '$' costs."""
+    def test_malformed_dollar_cost_passes_through_both_paths(self) -> None:
+        """A malformed '$' cost is passed through verbatim by `result` and
+        `usage_info` alike; `print()` must not raise ValueError."""
         printer = _make_task_printer("PARITY-BAD")
         printer.budget_offset = 1.0
 
-        printer.print("done", type="result", total_tokens=0, cost="$abc", step_count=0)
+        for cost in ("$abc", "$1,25"):
+            printer.print("usage", type="usage_info", total_tokens=0, cost=cost, total_steps=0)
+            printer.print("done", type="result", total_tokens=0, cost=cost, step_count=0)
 
-        assert _events_of(printer, "result")[0]["cost"] == "$abc"
+        assert [e["cost"] for e in _events_of(printer, "usage_info")] == ["$abc", "$1,25"]
+        assert [e["cost"] for e in _events_of(printer, "result")] == ["$abc", "$1,25"]
 
 
 
@@ -192,7 +196,6 @@ class TestBashStreamFlush(unittest.TestCase):
         printer.print("two", type="bash_stream")
         printer.print("three", type="bash_stream")
         printer.print("Bash", type="tool_call", tool_input={})
-        time.sleep(0.3)
 
         texts = [e["text"] for e in _events_of(printer, "system_output")]
         assert "".join(texts) == "onetwothree", texts
@@ -204,11 +207,20 @@ class TestBashStreamFlush(unittest.TestCase):
         printer = _make_task_printer("BASH-TIMER")
 
         printer.print("first", type="bash_stream")
-        printer.print("later", type="bash_stream")
-        time.sleep(0.35)
+        bs = printer._bash_state
+        # A last flush in the future makes buffering of the next chunk certain.
+        bs.last_flush = time.monotonic() + 3600
+        # Holding flush_lock keeps the timer from taking the text (and
+        # clearing bs.timer) before it is read here.
+        with bs.flush_lock:
+            printer.print("later", type="bash_stream")
+            timer = bs.timer
+        assert timer is not None, "the second chunk must be buffered on a timer"
+        timer.join(10)
+        assert not timer.is_alive(), "bash flush timer hung"
 
         texts = [e["text"] for e in _events_of(printer, "system_output")]
-        assert "".join(texts) == "firstlater", texts
+        assert texts == ["first", "later"], texts
         for ev in _events_of(printer, "system_output"):
             assert ev["taskId"] == "BASH-TIMER", ev
 
@@ -222,42 +234,48 @@ class TestBashStreamFlush(unittest.TestCase):
         printer = _make_task_printer(task)
         chunks = [f"<{i:06d}>" for i in range(120)]
         done = threading.Event()
+        self.addCleanup(done.set)
+        errors: list[BaseException] = []
 
         def producer() -> None:
             printer._thread_local.task_id = task
-            for chunk in chunks:
-                printer.print(chunk, type="bash_stream")
-                time.sleep(random.random() * 0.02)
-            done.set()
+            try:
+                for chunk in chunks:
+                    printer.print(chunk, type="bash_stream")
+                    time.sleep(random.random() * 0.02)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                done.set()
 
         def flusher() -> None:
             printer._thread_local.task_id = task
-            while not done.is_set():
-                printer._flush_bash()
-                time.sleep(random.random() * 0.02)
+            try:
+                while not done.is_set():
+                    printer._flush_bash()
+                    time.sleep(random.random() * 0.02)
+            except BaseException as exc:
+                errors.append(exc)
 
-        threads = [threading.Thread(target=producer), threading.Thread(target=flusher)]
+        threads = [
+            threading.Thread(target=producer, daemon=True),
+            threading.Thread(target=flusher, daemon=True),
+        ]
         for t in threads:
             t.start()
+        deadline = time.monotonic() + 30
         for t in threads:
-            t.join(timeout=30)
-            assert not t.is_alive(), "bash race worker hung"
+            t.join(max(0.0, deadline - time.monotonic()))
+        assert not any(t.is_alive() for t in threads), "bash race worker hung"
+        assert not errors, errors
         printer._flush_bash()
-        time.sleep(0.3)
 
         payloads = [e["text"] for e in _events_of(printer, "system_output")]
-        seen: list[str] = []
-        for payload in payloads:
-            tokens = _TOKEN_RE.findall(payload)
-            assert "".join(tokens) == payload, payload
-            assert tokens == sorted(tokens), payload
-            seen.extend(tokens)
-        assert sorted(seen) == chunks, (
+        seen = [t for payload in payloads for t in _TOKEN_RE.findall(payload)]
+        assert "".join(payloads) == "".join(chunks), (
             f"missing={set(chunks) - set(seen)} dup_or_extra="
             f"{[t for t in seen if seen.count(t) > 1 or t not in chunks]}"
         )
-        reassembled = "".join(sorted(payloads))
-        assert reassembled == "".join(chunks), reassembled
 
 
 

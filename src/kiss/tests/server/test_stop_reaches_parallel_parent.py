@@ -7,11 +7,11 @@
 Post-mortem ``reports/stop_button_delay_2026-08-05.html`` (task
 ``709ebce3``): a stop the daemon could not route used to disappear
 behind a disabled ``logger.debug``, so the UI could not tell a pending
-stop from a discarded one.  ``_stop_task`` now answers every click
+stop from a discarded one.  ``_signal_stop`` now answers every click
 with a ``stop_ack`` event, accepted or not.
 
 Real threads, the real agent-state registry and the production
-``AgentServer._stop_task``.
+``AgentServer._signal_stop``.
 """
 
 from __future__ import annotations
@@ -21,22 +21,27 @@ from typing import Any
 
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import make_capturing_server, stop_task
 
 
 class TestStopIsAlwaysAcknowledged:
     """No Stop click may vanish without a word."""
 
-    def _server_with_capture(self) -> tuple[AgentServer, list[dict[str, Any]]]:
-        server = AgentServer()
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-        return server, events
-
     def test_stop_on_a_running_tab_is_acknowledged(self) -> None:
         """The click is acknowledged before the task even reacts."""
-        server, events = self._server_with_capture()
-        tab_id = "stop-ack-running"
+        server = AgentServer()
+        events: list[dict[str, Any]] = []
         stop_event = threading.Event()
+        #: Whether the task's stop event was already set at each ack.
+        set_at_ack: list[bool] = []
+
+        def capture(event: dict[str, Any]) -> None:
+            if event.get("type") == "stop_ack":
+                set_at_ack.append(stop_event.is_set())
+            events.append(event)
+
+        server.printer.broadcast = capture  # type: ignore[assignment]
+        tab_id = "stop-ack-running"
         state = agent_state.AgentState(
             "task-stop-ack",
             tab_id=tab_id,
@@ -46,13 +51,14 @@ class TestStopIsAlwaysAcknowledged:
         )
         agent_state.register(state)
         try:
-            server._stop_task(tab_id)
+            stop_task(server, tab_id)
         finally:
             agent_state.unregister(state.task_id, state)
         acks = [e for e in events if e.get("type") == "stop_ack"]
         assert acks == [
             {"type": "stop_ack", "accepted": True, "tabId": tab_id},
         ]
+        assert set_at_ack == [False], "the ack must precede the task's stop event"
         assert stop_event.is_set()
 
     def test_stop_with_nothing_to_stop_says_so(self) -> None:
@@ -62,8 +68,8 @@ class TestStopIsAlwaysAcknowledged:
         stop the agent had simply not reached yet, which is what makes
         people click again.
         """
-        server, events = self._server_with_capture()
-        server._stop_task("stop-ack-nothing-running")
+        server, events = make_capturing_server()
+        stop_task(server, "stop-ack-nothing-running")
         acks = [e for e in events if e.get("type") == "stop_ack"]
         assert acks == [
             {
@@ -75,6 +81,6 @@ class TestStopIsAlwaysAcknowledged:
 
     def test_stop_without_a_tab_id_is_still_ignored(self) -> None:
         """A missing tabId is a frontend bug, not a stop-everything."""
-        server, events = self._server_with_capture()
-        server._stop_task("")
+        server, events = make_capturing_server()
+        stop_task(server, "")
         assert [e for e in events if e.get("type") == "stop_ack"] == []

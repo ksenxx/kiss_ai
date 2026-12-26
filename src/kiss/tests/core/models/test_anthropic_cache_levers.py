@@ -38,9 +38,10 @@ from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.model import SYSTEM_CACHE_BREAK
 from kiss.core.models.model_info import calculate_cost
 from kiss.core.models.model_info import model as build_model
+from kiss.tests.conftest import wait_for
 from kiss.tests.core import local_anthropic_provider as provider
 from kiss.tests.core import local_anthropic_server as anthropic_server
-from kiss.tests.core.test_prompt_cache_keepalive import slow_tool
+from kiss.tests.core.models.test_bedrock_cost_end_to_end import register_retired_bedrock_entries
 from kiss.tests.core.test_reasoning_context_policy import (
     _blocks,
     _cache_rewrites,
@@ -287,6 +288,8 @@ def test_a_prefix_shorter_than_the_models_minimum_is_not_cached(
         # answers a ``ttl`` on them as Bedrock does: with a 400.
         ("bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0", FIVE_MINUTES),
         ("bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0", FIVE_MINUTES),
+        # A name with no parsable family (Claude 3's numeric slot); Bedrock
+        # has retired it, so the test puts its catalog entry back.
         ("bedrock/us.anthropic.claude-3-haiku-20240307-v1:0", FIVE_MINUTES),
     ],
 )
@@ -294,6 +297,7 @@ def test_only_a_model_that_takes_a_one_hour_lifetime_is_asked_for_one(
     monkeypatch: pytest.MonkeyPatch, model: str, lifetime: dict[str, str]
 ) -> None:
     monkeypatch.setattr(DEFAULT_CONFIG, "cache_long_prefix", True)
+    register_retired_bedrock_entries(monkeypatch)
     _agent, (request,), _recorder = _run(monkeypatch, model, system_prompt=_system("- Tail\n"))
     assert [block.get("cache_control") for block in request["system"]] == [lifetime, lifetime, None]
 
@@ -571,6 +575,25 @@ def test_bedrock_refuses_an_automatic_breakpoint() -> None:
             )
 
 
+class _PingWaiter:
+    """A long tool call that ends once the provider has billed two keep-alive pings."""
+
+    def __init__(self, requests: list[dict[str, Any]]) -> None:
+        self.requests = requests
+
+    def _billed_pings(self) -> bool:
+        return sum("_usage" in r for r in self.requests if not r.get("stream")) >= 2
+
+    def slow_tool(self, timeout_seconds: int) -> str:
+        """Wait for two billed pings (standing in for a long build) and report it.
+
+        Args:
+            timeout_seconds: Declared timeout; only its size matters to the keep-alive.
+        """
+        assert wait_for(self._billed_pings, timeout=60), self.requests
+        return f"waited with timeout {timeout_seconds}"
+
+
 @pytest.mark.parametrize("model", [API, BEDROCK])
 def test_a_keep_alive_ping_reads_the_shared_parts_and_writes_none_of_them(
     monkeypatch: pytest.MonkeyPatch, model: str
@@ -581,9 +604,14 @@ def test_a_keep_alive_ping_reads_the_shared_parts_and_writes_none_of_them(
         anthropic_server.tool_use_message("slow_tool", {"timeout_seconds": 600}, 0, "toolu_1"),
         *FINISH,
     ]
-    _agent, requests, _recorder = _run(
-        monkeypatch, model, script, system_prompt=_system("- Tail\n"), tools=[slow_tool]
-    )
+    # The tool waits on the provider's record instead of sleeping a fixed
+    # second, so a loaded machine cannot end the call before any ping.
+    with anthropic_server.serve(script, cache=provider.PromptCache()) as (url, requests):
+        _point_at(monkeypatch, url)
+        KISSAgent("cache-levers").run(
+            model_name=model, prompt_template="Finish now.", max_budget=500.0, verbose=False,
+            system_prompt=_system("- Tail\n"), tools=[_PingWaiter(requests).slow_tool],
+        )
     step, *pings = requests[:-1]
     assert pings and step["stream"] and not any(ping.get("stream") for ping in pings)
     # A ping sends the blocks of the step, lifetimes included, so it reads

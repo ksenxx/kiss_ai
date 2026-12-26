@@ -22,19 +22,17 @@ manual ``git cherry-pick`` / ``git merge`` resolution commands.
 from __future__ import annotations
 
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, cast
 
-import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
     MergeResult,
     _git,
 )
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase, make_repo
+from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve, tool_call_body
 
 MAIN_LOG = "# Task: bug hunt iteration 7\n" + "- found bug\n" * 50
 BRANCH_LOG = "# Task: forensic analysis\n- daemon was killed by SIGTERM\n"
@@ -57,26 +55,8 @@ INJECTIONS_BRANCH = INJECTIONS_BASELINE.replace(".  Then use", ". Then use")
 
 
 def _make_repo(path: Path) -> Path:
-    """Create a git repo with PROGRESS.md and a source file committed."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", str(path)], capture_output=True, check=True)
-    for key, val in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, val],
-            capture_output=True,
-            check=True,
-        )
-    (path / "PROGRESS.md").write_text("# Task: older task\n- step 1\n")
-    (path / "code.py").write_text("x = 1\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
+    """Create a hermetic git repo with PROGRESS.md and a source file committed."""
+    return make_repo(path, {"PROGRESS.md": "# Task: older task\n- step 1\n", "code.py": "x = 1\n"})
 
 
 def _commit_all(cwd: Path, message: str) -> None:
@@ -301,57 +281,20 @@ class TestScratchMergeDriverOps:
         assert (self.repo / "agent_work.py").read_text() == "y = 2\n"
 
 
-def _redirect_db(tmpdir: str) -> tuple[Path, Path]:
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore_db(saved: tuple[Path, Path]) -> None:
-    th._close_thread_db()
-    (th._DB_PATH, th._KISS_DIR) = saved
-
-
-def _patch_super_run() -> Any:
-    """Replace the model-driven run with one that only calls ``create_worktree``."""
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    original = parent_class.run
-
-    def fake_run(self_agent: Any, **kwargs: object) -> str:
-        self_agent.work_dir = kwargs["work_dir"]
-        self_agent.create_worktree()
-        return "success: true\nsummary: test done\n"
-
-    parent_class.run = fake_run
-    return original
-
-
-def _unpatch_super_run(original: Any) -> None:
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    parent_class.run = original
-
-
-class TestAgentMergeWithDivergentProgress:
+class TestAgentMergeWithDivergentProgress(TempDbTestBase):
     """End-to-end: ChatSorcarAgent.merge() survives PROGRESS.md drift."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.db_saved = _redirect_db(self.tmpdir)
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-        self.original_run = _patch_super_run()
-
-    def teardown_method(self) -> None:
-        _unpatch_super_run(self.original_run)
-        _restore_db(self.db_saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_merge_succeeds_despite_divergent_progress_md(self) -> None:
-        """The incident scenario through the real agent merge path."""
+        """The incident scenario through a real scripted run and the agent merge path."""
+        self.repo = _make_repo(Path(self.tmpdir) / "repo")
         agent = ChatSorcarAgent("test")
-        agent.run(prompt_template="task1", work_dir=str(self.repo))
+        script = [tool_call_body("create_worktree", {}, 1000), finish_body("done", 1000)]
+        with serve(script) as (url, _requests):
+            agent.run(
+                prompt_template="task1", work_dir=str(self.repo), model_name=MODEL,
+                model_config={"base_url": url, "api_key": "local"}, max_steps=10,
+                max_budget=1.0, use_memory=False, verbose=False, web_tools=False,
+            )
         wt_dir = agent._wt_dir
         assert wt_dir is not None
 

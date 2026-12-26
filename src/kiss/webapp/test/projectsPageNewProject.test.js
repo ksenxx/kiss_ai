@@ -23,6 +23,7 @@ const assert = require('assert');
 const {send, click, byId} = require('./simplify2_harness');
 const {makeRunner, all} = require('./ui_antipattern_harness');
 const {installTokenisedCss} = require('./designTokens');
+const {LEADING_PROJECT_ROWS} = require('./pageVariant_helpers');
 const {
   windows,
   CONFIG,
@@ -86,10 +87,12 @@ test('the Projects row, between the "+ New" and Settings rows, opens the Project
     'the keyboard is in the name box',
   );
 
-  // The rows, in order: the pin (set in the corner by main.css), the
-  // name, the description, the budget with the model and the folder,
-  // the fallback model of a refused request, the check boxes, the
-  // groups that fold, then Cancel and Save.
+  // The rows, in order: the ones a build of the page puts first
+  // (pageVariant_helpers.js; hidden for a new project), the pin (set
+  // in the corner by main.css), the name, the description, the budget
+  // with the model and the folder, the fallback model of a refused
+  // request, the check boxes, the groups that fold, then Cancel and
+  // Save.
   installTokenisedCss(win, 'main.css');
   assert.strictEqual(
     win.getComputedStyle(newButton).display,
@@ -98,6 +101,10 @@ test('the Projects row, between the "+ New" and Settings rows, opens the Project
   );
   const sheet = byId(win, 'settings-panel');
   const rows = Array.from(panel.children);
+  for (const leading of LEADING_PROJECT_ROWS) {
+    const row = rows.shift();
+    assert.ok(row.classList.contains(leading) && row.hidden, leading);
+  }
   assert.ok(rows[0].classList.contains('project-pin-btn'));
   assert.strictEqual(rows[0].getAttribute('aria-pressed'), 'false');
   assert.ok(rows[1].querySelector('input.project-name'));

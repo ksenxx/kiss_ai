@@ -33,6 +33,7 @@ from typing import Any
 
 import pytest
 
+from kiss.core import stop_signal
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import BudgetExceededError, KISSError, ModelRefusalError
@@ -224,18 +225,36 @@ def test_a_stop_as_the_answered_request_is_torn_down_keeps_its_fee(
             inject_async_exception(threading.get_ident(), KeyboardInterrupt)
 
     with collect_transcription_fees() as fees:
+        previous = sys.getprofile()
         sys.setprofile(stop_as_the_watchdog_is_left)
         try:
             with pytest.raises(KeyboardInterrupt):
                 transcribe_audio(_clip(), "audio/wav")
         finally:
-            sys.setprofile(None)
+            sys.setprofile(previous)
         assert fees == [pytest.approx(_FEE)]
 
         whisper.status = 400
         with pytest.raises(RuntimeError, match="Audio transcription failed"):
             transcribe_audio(_clip(), "audio/wav")
     assert fees == [pytest.approx(_FEE)]
+
+
+def test_a_stop_pressed_before_the_request_sends_no_audio(whisper: type[_Whisper]) -> None:
+    """A Stop set while the client was got ready is found before the clip leaves the machine.
+
+    The watchdog first looks 100 ms after it is armed: a fast endpoint
+    had answered by then, and the stopped task's audio was sent and paid.
+    """
+    stop = threading.Event()
+    stop.set()
+    stop_signal.set_thread_stop_event(stop)
+    try:
+        with collect_transcription_fees() as fees, pytest.raises(KeyboardInterrupt):
+            transcribe_audio(_clip(), "audio/wav")
+    finally:
+        stop_signal.set_thread_stop_event(None)
+    assert whisper.bodies == [] and fees == []
 
 
 def test_the_fee_joins_the_first_call_once_and_a_remembered_clip_costs_nothing(

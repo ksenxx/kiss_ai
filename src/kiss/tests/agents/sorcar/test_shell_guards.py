@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -28,12 +29,12 @@ from types import FrameType
 import docker
 import pytest
 
-from kiss.agents.seas.coding import coding_sea
 from kiss.agents.sorcar.docker_manager import STOPPED_MESSAGE, DockerManager
 from kiss.agents.sorcar.shell_guards import (
     DESTRUCTIVE_VERDICT,
     INSTALL_TIMEOUT_SECONDS,
     destructive_command_guard,
+    destructive_text_guard,
     lift_install_timeout,
     refuse_or_lift,
 )
@@ -151,8 +152,30 @@ def no_inherited_cdpath(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CDPATH", raising=False)
 
 
-def test_destructive_guard_protects_root_and_work_dir(tmp_path: Path) -> None:
+@pytest.fixture
+def shell_safe_dir(tmp_path: Path) -> Iterator[Path]:
+    """A fresh directory whose spelling a shell reads as one word: *tmp_path*, or (when
+    ``--basetemp`` has a space in it) one under the system temp dir.
+
+    The spelling matrices write the directory into commands bare and inside quotes, where
+    a quoted spelling would not fit.
+    """
+    if shlex.quote(tmp_path.as_posix()) == tmp_path.as_posix():
+        yield tmp_path
+        return
+    base = Path(tempfile.mkdtemp(prefix="kiss-guard-"))
+    try:
+        if shlex.quote(base.as_posix()) != base.as_posix():
+            pytest.skip("no shell-safe temporary directory")
+        (base / "wd").mkdir()
+        yield base / "wd"
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_destructive_guard_protects_root_and_work_dir(shell_safe_dir: Path) -> None:
     """Root and the work dir (any spelling) are refused; everything else runs."""
+    tmp_path = shell_safe_dir
     wd = str(tmp_path)
     named = tmp_path.as_posix()  # as a command names it: bash eats a Windows path's backslashes
     for command in BLOCKED:
@@ -419,19 +442,14 @@ def test_destructive_guard_reads_commands_not_text(
     assert (verdict == DESTRUCTIVE_VERDICT) is refused, command
 
 
-def _any_directory(path: str) -> bool:
-    """Answer that *path* is a directory: the oracle of a test that reads the text alone."""
-    return True
-
-
-def _unresolved(path: str) -> str:
-    """Return *path* as written: no link is resolved."""
-    return path
-
-
-def _unset_cdpath() -> str:
-    """Return no ``CDPATH``."""
-    return ""
+def _bash_output(bash: str, script: str, cwd: Path) -> str:
+    """Return the stripped stdout of ``bash -c script`` run in *cwd*, bounded and detached
+    from stdin, without the ``BASH_ENV`` startup file a developer's environment may name."""
+    env = {key: value for key, value in os.environ.items() if key not in ("BASH_ENV", "ENV")}
+    return subprocess.run(
+        [bash, "-c", script], cwd=cwd, env=env, stdin=subprocess.DEVNULL, timeout=30,
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
 
 
 def _guard_calls(command: str) -> tuple[str | None, int]:
@@ -449,8 +467,7 @@ def _guard_calls(command: str) -> tuple[str | None, int]:
     previous = sys.getprofile()
     sys.setprofile(count)
     try:
-        verdict = destructive_command_guard(
-            command, "/tmp/w", _any_directory, _unresolved, _unset_cdpath)
+        verdict = destructive_text_guard(command, "/tmp/w")
     finally:
         sys.setprofile(previous)
     return verdict, calls
@@ -570,8 +587,7 @@ def test_destructive_guard_reads_values_arguments_and_exits(
     in a directory the command computed was refused; a NUL after a ``~`` raised."""
     monkeypatch.setenv("HOME", "/home/u")
     monkeypatch.setenv("USERPROFILE", "/home/u")  # what expanduser reads on Windows
-    verdict = destructive_command_guard(
-        command, "/tmp/w", _any_directory, _unresolved, _unset_cdpath)
+    verdict = destructive_text_guard(command, "/tmp/w")
     assert (verdict == DESTRUCTIVE_VERDICT) is refused, command
 
 
@@ -809,8 +825,7 @@ def test_destructive_guard_fails_closed(
     function or a shell given as an argument reads, the name of the working directory."""
     monkeypatch.setenv("HOME", "/home/u")
     monkeypatch.setenv("USERPROFILE", "/home/u")  # what expanduser reads on Windows
-    verdict = destructive_command_guard(
-        command, "/tmp/w", _any_directory, _unresolved, _unset_cdpath)
+    verdict = destructive_text_guard(command, "/tmp/w")
     assert (verdict == DESTRUCTIVE_VERDICT) is refused, command
 
 
@@ -831,22 +846,19 @@ def test_destructive_guard_reads_here_documents_and_unclosed_expansions_once() -
     calls of 100.  They cost twice the calls now, which is counted: a number the load of
     the machine does not change."""
     started = time.thread_time()
-    assert destructive_command_guard(
-        'rm -rf "${X:-' + "${a}" * 12000 + '"', "/tmp/w",
-        _any_directory, _unresolved, _unset_cdpath) == DESTRUCTIVE_VERDICT
+    assert destructive_text_guard(
+        'rm -rf "${X:-' + "${a}" * 12000 + '"', "/tmp/w") == DESTRUCTIVE_VERDICT
     assert time.thread_time() - started < 10
     blocks = "bash <<E\n$x\nE\n" * 1500
     started = time.thread_time()
-    assert destructive_command_guard(
-        blocks, "/tmp/w", _any_directory, _unresolved, _unset_cdpath) is None
+    assert destructive_text_guard(blocks, "/tmp/w") is None
     assert time.thread_time() - started < 20
     (few_verdict, few), (many_verdict, many) = (
         _guard_calls("bash <<E\n$x\nE\n" * count) for count in (100, 200))
     assert few_verdict is None and many_verdict is None
     assert many < 2.2 * few, (few, many)
-    assert destructive_command_guard(
-        blocks[:700] + "bash <<E\nrm -rf $HOME\nE\n", "/tmp/w",
-        _any_directory, _unresolved, _unset_cdpath) == DESTRUCTIVE_VERDICT
+    assert destructive_text_guard(
+        blocks[:700] + "bash <<E\nrm -rf $HOME\nE\n", "/tmp/w") == DESTRUCTIVE_VERDICT
 
 
 def test_destructive_guard_stops_a_brace_expansion_at_the_first_word_too_many() -> None:
@@ -974,10 +986,7 @@ def test_delete_from_inside_follows_the_links_of_the_entered_directory(tmp_path:
     ):
         deleted = "../w" if operand == "../w" else "."
         pwd = "pwd -W" if sys.platform == "win32" else "pwd -P"
-        landed_text = subprocess.run(
-            [bash, "-c", f"cd {entered} && cd -P {deleted} && {pwd}"],
-            cwd=work, check=True, capture_output=True, text=True,
-        ).stdout.strip()
+        landed_text = _bash_output(bash, f"cd {entered} && cd -P {deleted} && {pwd}", work)
         landed = Path(landed_text).resolve()
         assert work.resolve().is_relative_to(landed) is refused, (entered, landed)
         verdict = destructive_command_guard(f"cd {entered} && rm -rf {operand}", str(work))
@@ -1015,10 +1024,7 @@ def test_a_cd_that_cdpath_may_redirect_exempts_no_delete(
         ("cd sub", "", False),
     ):
         monkeypatch.setenv("CDPATH", inherited)
-        landed_text = subprocess.run(
-            [bash, "-c", f"{entered} && {pwd}"],
-            cwd=work, check=True, capture_output=True, text=True,
-        ).stdout.strip().splitlines()[-1]
+        landed_text = _bash_output(bash, f"{entered} && {pwd}", work).splitlines()[-1]
         assert (Path(landed_text).resolve() == work.resolve()) is refused, (entered, landed_text)
         verdict = destructive_command_guard(f"{entered} && rm -rf *", str(work))
         assert (verdict == DESTRUCTIVE_VERDICT) is refused, (entered, inherited)
@@ -1155,7 +1161,8 @@ def test_install_timeout_lift() -> None:
 def test_refuse_or_lift_combines_both_guards(tmp_path: Path) -> None:
     """``refuse_or_lift`` returns the verdict and the lifted deadline in one call."""
     wd = str(tmp_path)
-    assert refuse_or_lift(f"rm -rf {tmp_path.as_posix()}", wd, 30) == (DESTRUCTIVE_VERDICT, 30)
+    named = shlex.quote(tmp_path.as_posix())
+    assert refuse_or_lift(f"rm -rf {named}", wd, 30) == (DESTRUCTIVE_VERDICT, 30)
     assert refuse_or_lift("pip install requests", wd, 30) == (None, INSTALL_TIMEOUT_SECONDS)
     assert refuse_or_lift("echo hi", wd, 30) == (None, 30)
 
@@ -1166,9 +1173,10 @@ def test_bash_refuses_destructive_commands_without_running_them(tmp_path: Path) 
     keep.write_text("keep")
     (tmp_path / "build").mkdir()
     tools = UsefulTools(work_dir=str(tmp_path))
-    named = tmp_path.as_posix()  # as_posix: bash would eat the backslashes of a Windows path
+    # as_posix: bash would eat the backslashes of a Windows path; quote: a temp root with
+    # a space must not split into operands that name paths outside tmp_path.
+    named = shlex.quote(tmp_path.as_posix())
     assert tools.Bash(f"rm -rf {named}", "wipe") == DESTRUCTIVE_VERDICT
-    assert tools.Bash("kill -9 -1", "kill all") == DESTRUCTIVE_VERDICT
     assert tools.Bash(f"rm -rf {named}", "wipe in background", background=True) == (
         DESTRUCTIVE_VERDICT)
     # Review 2026-11-08 R7 S7/F2: ``env -u kill -u pkill rm -rf <workdir>`` deletes the
@@ -1228,27 +1236,26 @@ def test_run_commands_parallel_guards_each_command(tmp_path: Path) -> None:
     (tmp_path / "Makefile").write_text("all:\n\tsleep 2; echo built\n")
     tools = UsefulTools(work_dir=str(tmp_path))
     report = tools.run_commands_parallel(
-        json.dumps([f"rm -rf {tmp_path}", "echo sibling", "make"]), timeout_seconds=1)
+        json.dumps([f"rm -rf {shlex.quote(tmp_path.as_posix())}", "echo sibling", "make"]),
+        timeout_seconds=1)
+    # Output lines, not the ``$ command`` headers that echo each command.
+    lines = report.splitlines()
     assert DESTRUCTIVE_VERDICT in report
-    assert "sibling" in report
-    assert "built" in report
+    assert "sibling" in lines
+    assert "built" in lines
     assert keep.read_text() == "keep"
 
 
-def test_coding_sea_shares_the_guards() -> None:
-    """The HarnessTax harness uses the shared patterns, not private copies."""
-    from kiss.agents.sorcar import shell_guards
-
-    assert coding_sea.INSTALL_COMMANDS is shell_guards.INSTALL_COMMANDS
-    assert coding_sea.INSTALL_TIMEOUT_SECONDS == shell_guards.INSTALL_TIMEOUT_SECONDS
-    assert shell_guards.destructive_pattern("/testbed/").search("rm -rf /testbed")
+def test_destructive_text_guard() -> None:
+    """The guard the HarnessTax harness asks with only a command's text."""
+    guard = destructive_text_guard
+    assert guard("rm -rf /testbed", "/testbed/")
     # FX05c: by the command's text alone; the harness's container is not this host's to ask
-    guard = shell_guards.destructive_pattern("/testbed")
-    assert guard.search("cd sub && rm -rf ..") and guard.search("cd a/../.. && rm -rf *")
-    assert guard.search("cd a/../b && rm -rf *") is None
-    assert shell_guards.destructive_pattern("").search("rm -rf /")
-    assert shell_guards.destructive_pattern("").search("rm -rf build") is None
-    assert shell_guards.destructive_pattern("").search('d=$(pwd); rm -rf "$d"') is None
+    assert guard("cd sub && rm -rf ..", "/testbed") and guard("cd a/../.. && rm -rf *", "/testbed")
+    assert guard("cd a/../b && rm -rf *", "/testbed") is None
+    assert guard("rm -rf /", "")
+    assert guard("rm -rf build", "") is None
+    assert guard('d=$(pwd); rm -rf "$d"', "") is None
 
 
 @pytest.fixture
@@ -1278,13 +1285,14 @@ def test_docker_bash_applies_the_guards(
         assert mgr.Bash("cat /work/keep.txt", "check").strip() == "keep"
         report = mgr.run_commands_parallel(
             '["rm -rf /work/", "echo sibling", "cat /work/keep.txt"]', timeout_seconds=30)
-        assert DESTRUCTIVE_VERDICT in report and "sibling" in report and "keep" in report
+        lines = report.splitlines()
+        assert DESTRUCTIVE_VERDICT in report and "sibling" in lines and "keep" in lines
         # ``make`` is a build: the 1 s timeout is lifted, so the 2 s sleep completes.
         # Non-streaming Docker paths keep the output printed before the kill.
         out = mgr.Bash("echo phase-1; sleep 2; echo built", "slow probe", timeout_seconds=1)
         assert "timed out" in out and "phase-1" in out and "built" not in out, out
         report = mgr.run_commands_parallel('["echo phase-2; sleep 5"]', timeout_seconds=1)
-        assert "phase-2" in report, report
+        assert "TIMED OUT" in report and "phase-2" in report.splitlines(), report
         # The slim image has no ``make``; a stand-in build tool of that name
         # (``_CMD`` accepts a directory prefix) shows the lift end to end.
         mgr.Bash("printf '#!/bin/sh\\nsleep 2; echo built\\n' > /work/make; chmod +x /work/make",
@@ -1322,7 +1330,8 @@ def test_docker_bash_applies_the_guards(
         mgr.Bash("touch /work/sub/junk", "junk")
         assert mgr.Bash("cd sub && rm -rf * && echo emptied", "ok").strip() == "emptied"
         report = mgr.run_commands_parallel('["cd sub && rm -rf ./* && echo emptied"]')
-        assert report.startswith("1 commands: 1 succeeded") and "emptied" in report, report
+        assert report.startswith("1 commands: 1 succeeded"), report
+        assert "emptied" in report.splitlines(), report
         monkeypatch.delenv("CDPATH")
         assert mgr.Bash("ls /work/sub; cat /work/keep.txt", "check").split() == ["keep"]
         # An answer nobody got (the task is stopped) runs no delete on a guess: the

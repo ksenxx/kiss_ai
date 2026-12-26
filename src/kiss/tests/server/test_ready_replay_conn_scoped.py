@@ -45,8 +45,10 @@ These tests drive a real :class:`RemoteAccessServer` over real
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 
 from websockets.asyncio.client import ClientConnection
@@ -69,6 +71,19 @@ def _bound_to(tab_id: str, chat_id: str) -> Any:
         row.get("tabId") == tab_id and row.get("chatId") == chat_id
         for row in ev.get("tabs", [])
     )
+
+
+def _has_all(expected: tuple[tuple[str, str], ...], got: list[dict[str, Any]]) -> bool:
+    """Whether an event of every (type, tab) of *expected* is in *got*."""
+    return all(
+        any(ev.get("type") == kind and tab in (ev.get("tabId"), ev.get("tab_id")) for ev in got)
+        for kind, tab in expected
+    )
+
+
+def _arrived(*expected: tuple[str, str]) -> Callable[[list[dict[str, Any]]], bool]:
+    """An *until* of ``_collect``: an event of every (type, tab) of *expected* came."""
+    return functools.partial(_has_all, expected)
 
 
 def _seed_subagent_row(parent_task_id: str, chat_id: str, text: str) -> str:
@@ -96,22 +111,34 @@ class TestReadyReplayConnScoped(TabMirroringBase):
     """``ready``-driven replays are private to the requesting client."""
 
     async def _collect(
-        self, ws: ClientConnection, wanted: set[str], timeout: float = 1.5,
+        self, ws: ClientConnection, wanted: set[str],
+        until: Callable[[list[dict[str, Any]]], bool] | None = None, quiet: float = 1.5,
     ) -> list[dict[str, Any]]:
-        """Return every event of a *wanted* type *ws* gets within *timeout*."""
+        """Return every event of a *wanted* type *ws* gets.
+
+        With *until*, events are read until it holds for the ones
+        collected (30 s at most, failing the test when it never holds),
+        so a slow replay is waited for; then, and without *until* from
+        the start, for *quiet* seconds more, so an event that should not
+        come shows up too.
+        """
         got: list[dict[str, Any]] = []
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return got
+        satisfied = until is None
+        deadline = time.monotonic() + (quiet if satisfied else 30.0)
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
             except TimeoutError:
-                return got
+                break
             ev = json.loads(raw)
             if ev.get("type") in wanted:
                 got.append(dict(ev))
+            if not satisfied and until is not None and until(got):
+                satisfied = True
+                deadline = time.monotonic() + quiet
+        if not satisfied:
+            self.fail(f"the expected events never all came; got {got!r}")
+        return got
 
     async def _bind_tab(
         self, ws: ClientConnection, tab_id: str, chat_id: str,
@@ -188,7 +215,10 @@ class TestReadyReplayConnScoped(TabMirroringBase):
         ws_b = await self._connect_ok()
         await self._ready(ws_b, tab_id="tab-2")
         got = await self._collect(
-            ws_b, {"task_events", "replay_deferred", "status"}, timeout=2.0,
+            ws_b, {"task_events", "replay_deferred", "status"},
+            until=_arrived(
+                ("task_events", "tab-2"), ("replay_deferred", "tab-1"), ("status", "tab-1"),
+            ),
         )
         replays = [ev for ev in got if ev.get("type") == "task_events"]
         self.assertEqual(
@@ -243,7 +273,8 @@ class TestReadyReplayConnScoped(TabMirroringBase):
         ws_b = await self._connect_ok()
         await self._ready(ws_b)
         got = await self._collect(
-            ws_b, {"task_events", "replay_deferred"}, timeout=2.0,
+            ws_b, {"task_events", "replay_deferred"},
+            until=_arrived(("replay_deferred", "tab-1")),
         )
         self.assertEqual(
             [(ev.get("type"), ev.get("tabId")) for ev in got],
@@ -353,7 +384,9 @@ class TestReadyReplayConnScoped(TabMirroringBase):
         ws_b = await self._connect_ok()
         await self._ready(ws_b, tab_id="tab-p")
         kinds = {"task_events", "openSubagentTab", "replay_deferred"}
-        got_b = await self._collect(ws_b, kinds)
+        got_b = await self._collect(ws_b, kinds, until=_arrived(
+            ("task_events", "tab-p"), ("openSubagentTab", sub_tab), ("replay_deferred", sub_tab),
+        ))
         # The parent's transcript is replayed; the child's tab is
         # announced and its transcript offered, not sent.
         self.assertEqual(
@@ -413,11 +446,19 @@ class TestReadyReplayConnScoped(TabMirroringBase):
         ws_a = await self._connect_ok()
         await self._ready(ws_a)
         await self._bind_tab(ws_a, "tab-p", chat_id)
-        await self._collect(ws_a, kinds)  # what A's own click brought
+        # What A's own click brought, up to its last frames (the running
+        # child's offer and the finished child's end): a late frame of it
+        # must not pass for one B's ready sent A.
+        await self._collect(ws_a, kinds, until=_arrived(
+            ("replay_deferred", sub_tab), ("subagentDone", f"tab-p__sub_{done_id}"),
+        ))
 
         ws_b = await self._connect_ok()
         await self._ready(ws_b, tab_id="elsewhere")
-        got_b = await self._collect(ws_b, kinds)
+        got_b = await self._collect(ws_b, kinds, until=_arrived(
+            ("openSubagentTab", sub_tab), ("replay_deferred", "tab-p"),
+            ("replay_deferred", sub_tab), ("subagentDone", f"tab-p__sub_{done_id}"),
+        ))
         self.assertEqual(
             [ev.get("tabId") for ev in got_b if ev.get("type") == "task_events"],
             [],
@@ -474,6 +515,7 @@ class TestReadyReplayConnScoped(TabMirroringBase):
         await self._ready(ws_b, tab_id="elsewhere")
         got_b = await self._collect(
             ws_b, {"task_events", "openSubagentTab", "replay_deferred"},
+            until=_arrived(("replay_deferred", "tab-p")),
         )
         self.assertEqual(
             [(ev.get("type"), ev.get("tabId"), ev.get("latestTaskId")) for ev in got_b],
@@ -501,6 +543,10 @@ class TestReadyReplayConnScoped(TabMirroringBase):
         _task_id, chat_id = self._seed_chat("Legacy chat", [
             {"type": "prompt", "text": "legacy prompt"},
         ])
+        # A peer that shows no chat tab and says so (another daemon's
+        # stream of this machine's terminals and browser pages).  The
+        # first to connect: a replay for it would be sent before A's.
+        ws_views = await self._connect_ok(views=True)
         ws_a = await self._connect_ok()
         await self._ready(ws_a)
 
@@ -524,6 +570,13 @@ class TestReadyReplayConnScoped(TabMirroringBase):
         assert replay_a is not None
         texts = [e.get("text") for e in replay_a.get("events", [])]
         self.assertIn("legacy prompt", texts)
+        # The views peer learns of the tab and is sent no transcript.
+        await self._send(ws_views, {"type": "ping"})
+        kinds: list[str] = []
+        while "pong" not in kinds:
+            kinds.append(json.loads(await asyncio.wait_for(ws_views.recv(), 5))["type"])
+        self.assertIn("tabs_state", kinds)
+        self.assertNotIn("task_events", kinds)
 
     def _hold_seeded_replay(self, tab_id: str, chat_id: str) -> Pause:
         """Hold the executor at the replay a seeding ``ready`` queued for *tab_id*.
@@ -599,6 +652,12 @@ class TestReadyReplayConnScoped(TabMirroringBase):
             self.assertIsNotNone(await self._wait_for_event(
                 ws_b, "tabs_state", pred=_bound_to(tab, new_chat),
             ))
+            # B's resume is broadcast: A gets the new chat from it
+            # once, before the held replay runs.
+            self.assertIsNotNone(await self._wait_for_event(
+                ws_a, "task_events",
+                pred=lambda ev: ev.get("tabId") == tab and ev.get("chat_id") == new_chat,
+            ))
             pause.release()
             stale = await self._wait_for_event(
                 ws_b, "tabs_state", pred=_bound_to(tab, old_chat), timeout=2.0,
@@ -610,12 +669,16 @@ class TestReadyReplayConnScoped(TabMirroringBase):
                 [chat for t, chat, _task in registry.bound_tabs() if t == tab],
                 [new_chat],
             )
-            # The ready's client resumed from the stale snapshot: what it
-            # gets is the chat the tab shows now, never the old one.
-            old_replay_a = await self._wait_for_event(
-                ws_a, "task_events", timeout=2.0,
-                pred=lambda ev: ev.get("tabId") == tab and ev.get("chat_id") == old_chat,
+            # The ready's client resumed from the stale snapshot: what its
+            # replay gets is the chat the tab shows now, never the old one.
+            replay_a = await self._wait_for_event(
+                ws_a, "task_events", pred=lambda ev: ev.get("tabId") == tab,
             )
-            self.assertIsNone(
-                old_replay_a, "the ready's client received the stale chat's transcript",
+            assert replay_a is not None, "the ready's client got no replay of the tab"
+            self.assertEqual(
+                replay_a.get("chat_id"), new_chat,
+                "the ready's client received the stale chat's transcript",
+            )
+            self.assertIn(
+                "new transcript", [e.get("text") for e in replay_a.get("events", [])],
             )

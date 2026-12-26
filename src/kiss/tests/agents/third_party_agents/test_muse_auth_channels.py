@@ -108,7 +108,7 @@ from kiss.tests.agents.third_party_agents.slack_oauth_test_utils import (
     sign_in,
 )
 from kiss.tests.conftest import posix_only
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import LineStep, Pause
 
 _REAL_SLACK_TOKEN = "xoxb-real-secret-slack"
 _REAL_FIRECRAWL_KEY = "fc-real-secret-key"
@@ -460,6 +460,11 @@ def test_firecrawl_rotation_and_clear_via_tools(muse_env: Path, api_server: _Api
 
     assert "cleared" in tools["clear_firecrawl_auth"]()
     assert not vault_has_credentials("firecrawl")
+    # The same agent's next request says no key is stored; it sent an empty bearer.
+    sent = len(api_server.requests)
+    after = json.loads(agent._backend.firecrawl_scrape("https://example.com"))
+    assert after["ok"] is False and "No Firecrawl credential" in after["error"]
+    assert len(api_server.requests) == sent
 
 
 def test_brave_header_kind_credential_swap(muse_env: Path, api_server: _ApiServer) -> None:
@@ -514,6 +519,91 @@ def test_brave_rotation_and_clear_via_tools(muse_env: Path, api_server: _ApiServ
 
     assert "cleared" in tools["clear_brave_search_auth"]()
     assert not vault_has_credentials("brave_search")
+    # The same agent's next request says no key is stored; it sent an empty bearer.
+    sent = len(api_server.requests)
+    after = json.loads(agent._backend.brave_web_search("q"))
+    assert after["ok"] is False and "No Brave Search credential" in after["error"]
+    assert len(api_server.requests) == sent
+
+
+def _firecrawl_signed_in(base_url: str) -> tuple[Any, dict[str, Any]]:
+    """Return a Firecrawl agent signed in with Muse-auth for the API at *base_url*, and tools."""
+    from kiss.agents.third_party_agents.firecrawl.firecrawl_sea import FirecrawlAgent
+
+    agent = FirecrawlAgent()
+    tools = auth_tools(agent)
+    assert json.loads(tools["authenticate_firecrawl"]("fc-key", base_url))["ok"] is True
+    return agent, tools
+
+
+def _brave_signed_in(base_url: str) -> tuple[Any, dict[str, Any]]:
+    """Return a Brave Search agent signed in with Muse-auth for *base_url*, and its tools."""
+    from kiss.agents.third_party_agents.brave.brave_sea import BraveSearchAgent
+
+    agent = BraveSearchAgent()
+    tools = auth_tools(agent)
+    assert json.loads(tools["authenticate_brave_search"]("brave-key"))["ok"] is True
+    agent._backend._base_url = f"{base_url}/res/v1"
+    return agent, tools
+
+
+def _firecrawl_request(agent: Any) -> None:
+    agent._backend.firecrawl_scrape("https://example.com")
+
+
+def _brave_request(agent: Any) -> None:
+    agent._backend.brave_web_search("q")
+
+
+@pytest.mark.parametrize(
+    ("signed_in", "request_through", "clear", "code"),
+    [
+        (
+            _firecrawl_signed_in,
+            _firecrawl_request,
+            "clear_firecrawl_auth",
+            FirecrawlChannelBackend._request.__code__,
+        ),
+        (
+            _brave_signed_in,
+            _brave_request,
+            "clear_brave_search_auth",
+            BraveSearchChannelBackend._get.__code__,
+        ),
+    ],
+)
+def test_a_clear_during_a_request_never_sends_the_surrogate_out(
+    muse_env: Path,
+    api_server: _ApiServer,
+    signed_in: Any,
+    request_through: Any,
+    clear: str,
+    code: Any,
+) -> None:
+    """A clear that lands before any line of a request leaves no Muse surrogate at the API.
+
+    The request either goes through the boundary session it was wired
+    with (which swaps the surrogate for the real key, or refuses it once
+    cleared) or is refused before it is sent.
+    """
+    step = 0
+    while True:
+        agent, tools = signed_in(api_server.base_url)
+        held = LineStep(step, code)
+        call = functools.partial(request_through, agent)
+        # Daemon: a request a failed wait leaves held cannot hold the session open.
+        request = threading.Thread(target=held.run, args=(call,), daemon=True)
+        request.start()
+        assert held.held.wait(30), "the request neither reached the line nor ended"
+        assert "cleared" in tools[clear]()
+        held.release()
+        request.join(30)
+        assert not request.is_alive()
+        assert all("muse-sgt." not in json.dumps(seen["headers"]) for seen in api_server.requests)
+        if not held.reached:
+            break
+        step += 1
+    assert step > 5  # every line of the request was tried
 
 
 def test_brave_refused_rotation_keeps_the_enrolled_key(
@@ -1117,7 +1207,7 @@ def test_stop_is_not_sent_to_a_listener_that_took_over(muse_env: Path) -> None:
     teardown_muse_env()
     status = {"ok": True, "protocol": PROTOCOL_VERSION}
     first, first_stopped = _start_fake_daemon(status, honors_stop=True)
-    with Pause(muse_client._raw_op.__code__, _sending_stop) as pause, ThreadPoolExecutor(1) as pool:
+    with ThreadPoolExecutor(1) as pool, Pause(muse_client._raw_op.__code__, _sending_stop) as pause:
         stopping = pool.submit(muse_client.stop_daemon)
         assert pause.paused.wait(10.0)
         with _stopping_listener(first, first_stopped):

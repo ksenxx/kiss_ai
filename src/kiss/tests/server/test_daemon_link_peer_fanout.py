@@ -21,7 +21,9 @@ every frame sealed; dialled by hand, so that the test reads every
 frame the daemon sends it), a link peer that authenticated with the
 password (the link of a version from before machines had keys), and a
 plain local peer.  The link peers get the replies to their own
-requests and global events; only the plain peer gets task copies.
+requests, and the one that the password admitted the owner's global
+events as well (a machine's link gets none); only the plain peer gets
+task copies.
 The link peers deliberately keep the old 1 MiB frame limit: a 2 MB
 transcript sent to the password peer would close its socket, which is
 exactly what the later ``ping`` proves did not happen.  A machine's
@@ -43,8 +45,13 @@ import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar import local_endpoint, machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.core import pqc
-from kiss.server import agent_state
+from kiss.server import users
 from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    redirect_persistence,
+    restore_persistence,
+)
 
 ONE_MIB = 1024 * 1024
 BIG_TEXT = "x" * (2 * ONE_MIB)
@@ -92,42 +99,40 @@ async def _recv_until(ws: Peer, wanted: str, seconds: float) -> dict[str, Any] |
 
 
 async def _frames_until(ws: Peer, wanted: str, seconds: float) -> list[str]:
-    """Return the raw frames *ws* receives up to its first *wanted* event."""
+    """Return the raw frames *ws* receives up to its first *wanted* event.
+
+    One deadline of *seconds* covers the whole drain: unrelated frames
+    do not restart it.
+    """
     frames: list[str] = []
-    while not frames or json.loads(frames[-1]).get("type") != wanted:
-        frames.append(str(await asyncio.wait_for(ws.recv(), seconds)))
+    async with asyncio.timeout(seconds):
+        while not frames or json.loads(frames[-1]).get("type") != wanted:
+            frames.append(str(await ws.recv()))
     return frames
 
 
 class TestDaemonLinkPeerFanout(IsolatedAsyncioTestCase):
-    """Task copies skip link peers; replies and global events reach them."""
+    """Task copies skip link peers; replies reach them, global events the password's link only."""
 
     async def asyncSetUp(self) -> None:
-        agent_state.agent_states.clear()
+        # Cleanups run in reverse: the daemon stops before persistence and the folder go.
+        clear_agent_states()
+        self.addCleanup(clear_agent_states)
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-link-fanout-")
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
         endpoint = local_endpoint.read_endpoint(Path(self.server._local_endpoint_file))
         assert endpoint is not None, "daemon endpoint file missing"
         self.endpoint = endpoint
         self.ssl_ctx = local_endpoint.client_ssl_context(endpoint)
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self.saved
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _open(self, max_size: int | None) -> ClientConnection:
         """Open a socket to the daemon that accepts frames up to *max_size*; closed at the end."""
@@ -154,8 +159,8 @@ class TestDaemonLinkPeerFanout(IsolatedAsyncioTestCase):
         then the signed finish and the daemon's ``auth_ok``, sealed.
         """
         key = pqc.new_sign_key()
+        self.addCleanup(mach.save_machines, *mach._registry())
         mach.save_machines([mach.Machine("other", key=machine_channel.encoded(key.public))])
-        self.addCleanup(mach.save_machines, [])
         ws = await self._open(ONE_MIB)
         hello, kem = machine_channel.new_hello("other", key.public)
         await ws.send(json.dumps({"type": "auth", "machine": hello.fields()}))
@@ -217,25 +222,33 @@ class TestDaemonLinkPeerFanout(IsolatedAsyncioTestCase):
         assert transcript is not None
         self.assertGreater(len(json.dumps(transcript)), ONE_MIB)
 
-        # Global events reach every peer, link peers included: both an
-        # unstamped one and one sent verbatim with an empty ``tabId``
-        # stamp (``tabs_state``, the snapshot a ``ready`` is answered
-        # with).
+        # Global events reach the owner's peers, the link that the owner's
+        # password admitted included: both an unstamped one and one sent
+        # verbatim with an empty ``tabId`` stamp (``tabs_state``, the
+        # snapshot a ``ready`` is answered with).
         await asyncio.to_thread(printer.broadcast, {"type": "tasks_updated"})
         await asyncio.to_thread(
             printer.broadcast, {"type": "tabs_state", "tabs": [], "tabId": ""},
         )
-        # What the machine's link was sent up to the first of them holds
-        # no task copy (the transcript, deflated for it, would have
-        # fitted its socket).
-        sent = await _frames_until(machine_link, "tasks_updated", 5.0)
+        # What the password's link was sent up to the first of them holds
+        # no task copy, not even the small token.
+        sent = await _frames_until(password_link, "tasks_updated", 5.0)
         self.assertFalse(
             {"text_delta", "task_events"} & {json.loads(frame).get("type") for frame in sent},
         )
-        self.assertIsNotNone(await _recv_until(machine_link, "tabs_state", 5.0))
-        for ws in (password_link, plain):
-            self.assertIsNotNone(await _recv_until(ws, "tasks_updated", 5.0))
-            self.assertIsNotNone(await _recv_until(ws, "tabs_state", 5.0))
+        self.assertIsNotNone(await _recv_until(password_link, "tabs_state", 5.0))
+        self.assertIsNotNone(await _recv_until(plain, "tasks_updated", 5.0))
+        self.assertIsNotNone(await _recv_until(plain, "tabs_state", 5.0))
+        # The link of a registered machine, whose daemon may be another
+        # person's, is sent the answers to what it asks and nothing else:
+        # up to its next answer no task copy (the transcript, deflated for
+        # it, would have fitted its socket) and no global event.
+        await machine_link.send(json.dumps({"type": "ping"}))
+        sent = await _frames_until(machine_link, "pong", 5.0)
+        self.assertFalse(
+            {"text_delta", "task_events", "tasks_updated", "tabs_state"}
+            & {json.loads(frame).get("type") for frame in sent},
+        )
 
         # Both link peers are still alive and answer: neither the token
         # nor the 2 MB transcript was pushed at them (the transcript
@@ -269,17 +282,51 @@ class TestDaemonLinkPeerFanout(IsolatedAsyncioTestCase):
             listed = await _recv_until(ws, "projects", 10.0)
             assert listed is not None, "every page must get the new list"
             self.assertEqual([p["settings"] for p in listed["projects"]], [own])
-        # What the link peer was sent up to the next global event: no
-        # list, and the key in no frame.
-        await asyncio.to_thread(self.server._printer.broadcast, {"type": "tasks_updated"})
-        frames = await _frames_until(link, "tasks_updated", 10.0)
+        # What the link peer was sent up to the answer to what it asks
+        # next: no list, and the key in no frame.
+        await link.send(json.dumps({"type": "ping"}))
+        frames = await _frames_until(link, "pong", 10.0)
         self.assertNotIn("projects", [json.loads(frame).get("type") for frame in frames])
         self.assertNotIn(key, "".join(frames))
-        # It can still ask for the list itself, as for the settings.
-        await link.send(json.dumps({"type": "getProjects"}))
+        # It can still ask for the list itself, as for the settings, in the
+        # name of its owner: this machine is signed in nowhere and takes the
+        # owner of a daemon that has it registered for its own.
+        await link.send(json.dumps({"type": "getProjects", "user": ""}))
         asked = await _recv_until(link, "projects", 10.0)
         assert asked is not None
         self.assertEqual(asked["chatProjects"], {})
+
+    async def test_a_machines_link_that_names_no_user_is_nobody(self) -> None:
+        """What a registered machine sends for no user is refused, save a daemon's own business.
+
+        This daemon took a command of a machine's link that names no user for
+        its owner's: it answered the list of projects with their keys and made
+        a tab the owner's.  Such a command is refused in the words anybody but
+        the owner reads.  A ``ping`` that names no tab is answered, without
+        the machine's name and what it is made of, and the machine that asks
+        to be forgotten is.
+        """
+        link = await self._link()
+        nobodys: tuple[dict[str, Any], ...] = (
+            {"type": "getProjects"},
+            {"type": "openTab", "tabId": "tab-x", "title": "X", "ack": "x1"},
+            {"type": "ping", "tabId": "tab-x"},
+        )
+        for cmd in nobodys:
+            await link.send(json.dumps(cmd))
+            await link.send(json.dumps({"type": "ping"}))
+            answers = [json.loads(frame) for frame in await _frames_until(link, "pong", 10.0)]
+            self.assertEqual(
+                [(event["type"], event.get("text")) for event in answers[:-1]],
+                [("error", users.OWNER_ONLY)], cmd,
+            )
+        await link.send(json.dumps({"type": "ping", "specs": True}))
+        pong = await _recv_until(link, "pong", 5.0)
+        assert pong is not None
+        self.assertEqual((pong["machine"], pong["user"], "specs" in pong), ("", "", False))
+        await link.send(json.dumps({"type": "machineForget"}))
+        self.assertIsNotNone(await _recv_until(link, "machineForgotten", 10.0))
+        self.assertEqual(mach.load_machines(), [])
 
     def _enter_project_as_a_run(self, task_id: str, chat_id: str, project_id: str) -> None:
         """Put *chat_id* in *project_id* from a thread bound to *task_id*, as its run does."""

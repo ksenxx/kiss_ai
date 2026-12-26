@@ -47,16 +47,14 @@ class TestGhostSuffixQuotesSurvive(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.server = AgentServer()
         self.events: list[dict[str, Any]] = []
         self.server.printer.broadcast = self.events.append  # type: ignore[assignment,method-assign]
 
     def tearDown(self) -> None:
         agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _ghost_suggestion(self, query: str) -> str:
         self.server._complete_seq_latest[""] = 1

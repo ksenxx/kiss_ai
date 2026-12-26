@@ -44,6 +44,7 @@ from kiss.tests.agents.third_party_agents.email_test_utils import (
     _ImapLiteServer,
     _make_ssl_context,
     _TlsLiteServer,
+    raw_plain,
 )
 from kiss.tests.agents.third_party_agents.irc_test_utils import IRCServer, read_lines
 from kiss.tests.agents.third_party_agents.muse_test_utils import wait_until
@@ -54,19 +55,7 @@ from kiss.tests.agents.third_party_agents.recording_daemon import (
 
 _REPLY_TEXT = "handled your request"
 
-_RAW_MAIL = (
-    b"From: Alice Example <alice@example.com>\r\n"
-    b"To: bot@example.com\r\n"
-    b"Subject: Need help\r\n"
-    b"Date: Mon, 01 Jan 2024 12:00:00 +0000\r\n"
-    b"Message-ID: <need-help-1@example.com>\r\n"
-    b'Content-Type: text/plain; charset="utf-8"\r\n'
-    b"\r\n"
-    b"Hi bot, please help.\r\n"
-)
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
+_RAW_MAIL = raw_plain(**{"Subject": "Need help", "Message-ID": "<need-help-1@example.com>"})
 
 
 class _SmtpLiteServer(_TlsLiteServer):
@@ -379,6 +368,57 @@ class TestEmailIdentity:
             state_path=state,
         )
         return runner.run_once()
+
+
+class TestFoldedHeaders:
+    """A header its sender folded over two lines is read as one line."""
+
+    def test_mail_with_folded_headers_is_answered_to_its_sender(
+        self,
+        mail_stack: tuple[EmailChannelBackend, _ImapLiteServer, _SmtpLiteServer],
+        daemon: RecordingDaemon,
+    ) -> None:
+        """The reply to such a mail is sent, to the address the folded ``From`` names.
+
+        The parser leaves a folded header folded.  The line break of a
+        folded ``Subject`` went into the reply's subject, which
+        ``EmailMessage`` refuses: the reply was never sent.  A display
+        name folded inside its quotes had its first word taken for the
+        sender's address, so the reply had no recipient, and a no-reply
+        sender written that way was answered.
+        """
+        backend, imap, smtp = mail_stack
+        folded = _RAW_MAIL.replace(b"Need help", b"Need help\r\n with a folded subject")
+        imap.add_message(folded, "<need-help-1@example.com>")
+        quoted = _RAW_MAIL.replace(b"Alice Example", b'"Alice\r\n Example"')
+        imap.add_message(
+            quoted.replace(b"need-help-1", b"need-help-2"), "<need-help-2@example.com>"
+        )
+        robot = quoted.replace(b"alice@", b"noreply@")
+        imap.add_message(robot.replace(b"need-help-1", b"need-help-3"), "<need-help-3@example.com>")
+        runner = ChannelRunner(backend=backend, channel_name="", agent_name="RR Email Test")
+        assert runner.run_once() == 2
+        assert len(daemon.launched_prompts) == 2
+        answered = [
+            (
+                "alice@example.com",
+                "Re: Need help with a folded subject",
+                "<need-help-1@example.com>",
+            ),
+            ("alice@example.com", "Re: Need help", "<need-help-2@example.com>"),
+        ]
+        assert _replies(smtp) == answered
+        # A reply that an earlier process kept with the folded subject it had read is sent too.
+        kept = {
+            "from": "bob@example.com",
+            "subject": "Need help\r\n again",
+            "message_id": "<need-help-4@example.com>",
+            "account": "bot@example.com",
+        }
+        backend.reply_route("", "1.4.000000000000", kept)
+        backend.send_message("", _REPLY_TEXT, "1.4.000000000000")
+        late = ("bob@example.com", "Re: Need help again", "<need-help-4@example.com>")
+        assert _replies(smtp) == [*answered, late]
 
 
 class TestEmailAckMessage:

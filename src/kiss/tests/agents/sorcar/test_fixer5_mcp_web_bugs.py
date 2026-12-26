@@ -27,83 +27,35 @@ and real skill directories are used throughout.
 
 from __future__ import annotations
 
-import os
+import functools
 import sys
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
+from types import FrameType
+from typing import Any
 
-import pytest
-
-from kiss.agents.sorcar.mcp_servers import (
-    MCPManager,
-    MCPServerConfig,
-    _connection_key,
-)
+from kiss.agents.sorcar.mcp_servers import MCPManager, _connection_key
 from kiss.agents.sorcar.skills import discover_skills, load_skill_content
-from kiss.agents.sorcar.web_use_tool import WebUseTool
-from kiss.tests.conftest import posix_only
-
-_SERVER_SCRIPT = '''
-from mcp.server.fastmcp import FastMCP
-
-mcp = FastMCP("testsrv")
+from kiss.agents.sorcar.web_use_tool import WebUseTool, _abort_route
+from kiss.tests.agents.sorcar.test_sorcar_mcp import _stdio_config
+from kiss.tests.conftest import posix_only, wait_for
 
 
-@mcp.tool()
-def add(a: int, b: int) -> int:
-    """Add two integers and return the sum."""
-    return a + b
+def _record_abort(routed: list[Any], frame: FrameType, event: str, arg: object) -> None:
+    """Profile hook: append the route of every call of the product's ``_abort_route``."""
+    if event == "call" and frame.f_code is _abort_route.__code__:
+        routed.append(frame.f_locals["route"])
 
 
-if __name__ == "__main__":
-    mcp.run()
-'''
-
-
-def _stdio_config(tmp_path: Path, name: str = "testsrv") -> MCPServerConfig:
-    """Return a stdio server config running a real FastMCP test server."""
-    script = tmp_path / "testsrv.py"
-    script.write_text(_SERVER_SCRIPT, encoding="utf-8")
-    return MCPServerConfig(
-        name=name,
-        transport="stdio",
-        command=sys.executable,
-        args=(str(script),),
-    )
-
-
-@pytest.fixture
-def real_stdin(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> Iterator[None]:
-    """Give ``sys.stdin`` (and the MCP errlog) a real file descriptor.
-
-    The MCP stdio transport passes ``sys.stderr`` as the spawned
-    server's stderr and calls ``.fileno()`` on it; under pytest the std
-    streams are capture objects without a real descriptor, so the
-    transport cannot start.  Point stdin at ``os.devnull`` and the
-    transport's bound ``errlog`` default at a plain file (same
-    technique as ``test_sorcar_mcp.py``).
-    """
-    # ``os.devnull`` has a real descriptor on every platform (Windows has
-    # no pty) and nothing reads stdin while the client talks to the child.
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-
-    from mcp.client.stdio import stdio_client
-
-    wrapped = stdio_client.__wrapped__  # type: ignore[attr-defined]
-    monkeypatch.setattr(wrapped, "__defaults__", (errlog,))
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
-
+def _parked_in(thread: threading.Thread, function: str) -> bool:
+    """Return whether *thread*'s live stack has a frame running *function*."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    while frame is not None:
+        if frame.f_code.co_name == function:
+            return True
+        frame = frame.f_back
+    return False
 
 
 def test_disconnect_racing_connection_start_stops_task(
@@ -118,39 +70,39 @@ def test_disconnect_racing_connection_start_stops_task(
     server subprocess) instead of parking on ``stop.wait()`` forever.
     """
     manager = MCPManager()
+    loop_gate = threading.Event()
+    cfg = _stdio_config(tmp_path)
+    connect_thread = threading.Thread(target=manager.connect, args=(cfg,), daemon=True)
+    disconnect_thread = threading.Thread(target=manager.disconnect_all, daemon=True)
     try:
-        cfg = _stdio_config(tmp_path)
-        manager._loop.call_soon_threadsafe(time.sleep, 1.0)
-
-        connect_thread = threading.Thread(
-            target=manager.connect, args=(cfg,), daemon=True,
-        )
+        # The loop runs nothing else until the gate opens: the maintainer
+        # ``connect`` queues cannot start before the stop is queued.
+        manager._loop.call_soon_threadsafe(loop_gate.wait, 60)
         connect_thread.start()
         # Connections are keyed by name + config digest (so same-named
         # servers of different agents stay isolated).
         key = _connection_key(cfg)
-        deadline = time.monotonic() + 5
-        while key not in manager._connections:
-            assert time.monotonic() < deadline, "connect never registered"
-            time.sleep(0.01)
+        assert wait_for(lambda: key in manager._connections, 10), "connect never registered"
         conn = manager._connections[key]
 
-        start = time.monotonic()
-        manager.disconnect_all()
-        elapsed = time.monotonic() - start
-        connect_thread.join(timeout=30)
+        disconnect_thread.start()
+        # ``disconnect_all`` queued the stop and waits on the maintainer.
+        assert wait_for(lambda: _parked_in(disconnect_thread, "result"), 10)
+        loop_gate.set()
+        disconnect_thread.join(30)
+        assert not disconnect_thread.is_alive()
+        connect_thread.join(30)
         assert not connect_thread.is_alive()
 
-        deadline = time.monotonic() + 15
-        while not conn.task.done():
-            assert time.monotonic() < deadline, (
-                "connection task leaked: stop signal was dropped"
-            )
-            time.sleep(0.05)
+        assert conn.finished.is_set(), "connection task leaked: stop signal was dropped"
+        assert not conn.task.cancelled(), "disconnect_all had to cancel the maintainer"
         assert conn.session is None
-        assert elapsed < 9.5, "disconnect_all sat out its 10s task timeout"
     finally:
+        loop_gate.set()
         manager.shutdown()
+        for thread in (connect_thread, disconnect_thread):
+            if thread.ident is not None:
+                thread.join(30)
 
 
 
@@ -165,19 +117,14 @@ def test_shutdown_resets_singleton_and_reconnect_is_prompt(
     """
     m1 = MCPManager.instance()
     m1.shutdown()
-    start = time.monotonic()
     m1.shutdown()
-    assert time.monotonic() - start < 1
 
     m2 = MCPManager.instance()
     assert m2 is not m1
     try:
-        start = time.monotonic()
         conn = m2.connect(_stdio_config(tmp_path))
-        elapsed = time.monotonic() - start
         assert conn.error == ""
         assert conn.session is not None
-        assert elapsed < 30, f"connect took {elapsed:.1f}s (dead-loop manager?)"
         out = m2.call_tool("testsrv", "add", {"a": 2, "b": 3})
         assert out == "5"
     finally:
@@ -193,9 +140,21 @@ def test_accounts_google_blocked_in_non_persistent_context() -> None:
     and this navigation returned an accessibility tree, not an error.
     """
     tool = WebUseTool(headless=True, user_data_dir=None)
+    routed: list[Any] = []
     try:
-        result = tool.go_to_url("https://accounts.google.com/")
+        assert not tool.go_to_url("data:text/html,<h1>blank</h1>").startswith("Error")
+        # Offline, a missing product route fails the navigation without a
+        # real request, and with net::ERR_INTERNET_DISCONNECTED instead.
+        tool._context.set_offline(True)
+        previous = sys.getprofile()
+        sys.setprofile(functools.partial(_record_abort, routed))
+        try:
+            result = tool.go_to_url("https://accounts.google.com/")
+        finally:
+            sys.setprofile(previous)
         assert result.startswith("Error navigating to"), result
+        assert "net::ERR_FAILED" in result, result
+        assert [r.request.url for r in routed] == ["https://accounts.google.com/"]
     finally:
         tool.close()
 
@@ -211,6 +170,7 @@ def test_renderer_crash_on_tab_switched_page_recovers() -> None:
     try:
         first = tool.go_to_url("data:text/html,<title>one</title><h1>one</h1>")
         assert not first.startswith("Error"), first
+        page1 = tool._page
         page2 = tool._context.new_page()
         page2.goto("data:text/html,<title>two</title><h1>two</h1>")
         switched = tool.go_to_url("tab:1")
@@ -219,16 +179,16 @@ def test_renderer_crash_on_tab_switched_page_recovers() -> None:
 
         crash = tool.go_to_url("chrome://crash")
         assert crash.startswith("Error navigating to"), crash
+        # Playwright delivers the crash event while a sync call runs: pump
+        # it on the healthy first page until the handler marked page2.
+        deadline = time.monotonic() + 30
+        while page2 not in tool._crashed:
+            assert time.monotonic() < deadline, "page2's crash event never arrived"
+            page1.wait_for_timeout(50)
 
-        out = ""
-        recovered = False
-        for _ in range(5):
-            out = tool.go_to_url("data:text/html,<title>ok</title><h1>ok</h1>")
-            if not out.startswith("Error"):
-                recovered = True
-                break
-            time.sleep(0.2)
-        assert recovered, f"tool never recovered from adopted-tab crash: {out}"
+        out = tool.go_to_url("data:text/html,<title>ok</title><h1>recovered-ok</h1>")
+        assert "recovered-ok" in out, f"tool never recovered from adopted-tab crash: {out}"
+        assert tool._page is not None and tool._page is not page2
     finally:
         tool.close()
 

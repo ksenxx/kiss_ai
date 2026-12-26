@@ -2,19 +2,22 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (the `harness` module fixture is imported from
+#   kiss.tests.server.test_content_tab_file_links and is intentionally
+#   shadowed by test parameters of the same name)
 """End-to-end tests: the webapp identifies itself as the brand's standalone app.
 
 The page links the brand icons (favicon, Apple touch icon) and a web app
 manifest; ``/manifest.webmanifest`` names the app after the brand and
 asks for ``display: standalone``, so a Chromium app-mode window
 (``kiss-app``) and a browser's "install as app" show the product's name
-and icon.  The branded case runs the same server code from a Seamless
+and icon.  Every request goes over HTTPS to a real daemon listening on
+loopback; the branded case starts the same server code from a Seamless
 Loop copy of the package (:mod:`kiss.tests.branded_package`).
 """
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
@@ -22,31 +25,49 @@ import re
 import struct
 import subprocess
 import sys
+import urllib.request
+from email.message import Message
+from html.parser import HTMLParser
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
 import pytest
-from websockets.asyncio.server import ServerConnection
-from websockets.datastructures import Headers
-from websockets.http11 import Request
 
 from kiss.core.brand import BRAND, PRODUCT_NAME
 from kiss.server import web_server
 from kiss.tests.branded_package import BRAND_ICON_PNG, SEAMLESS_LOOP, make_branded_package
+from kiss.tests.server.conftest import no_verify_ssl
+from kiss.tests.server.test_content_tab_file_links import (  # noqa: F401  (module fixture)
+    harness,
+)
 
 
-def _get(path: str) -> tuple[int, Headers, bytes]:
-    """GET *path* from a fresh server as a loopback client; return status, headers, body."""
-    server = web_server.RemoteAccessServer(host="127.0.0.1", port=0)
-    conn = SimpleNamespace(remote_address=("127.0.0.1", 0))
-    response = asyncio.run(
-        server._process_request(
-            cast(ServerConnection, conn), Request(path=path, headers=Headers())
-        ),
-    )
-    assert response is not None
-    return response.status_code, response.headers, bytes(response.body or b"")
+def _get(base_url: str, path: str) -> tuple[int, Message, bytes]:
+    """GET *path* from the daemon at *base_url*; return status, headers, body."""
+    with urllib.request.urlopen(base_url + path, timeout=30, context=no_verify_ssl()) as resp:
+        return resp.status, resp.headers, resp.read()
+
+
+class _FirstChildOfStrip(HTMLParser):
+    """Record the first element inside ``<div id="top-strip">``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_strip = False
+        self.first: tuple[str, dict[str, str | None]] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Note the strip's opening tag, then the first element after it."""
+        if self.first is not None:
+            return
+        if self.in_strip:
+            self.first = (tag, dict(attrs))
+        elif tag == "div" and ("id", "top-strip") in attrs:
+            self.in_strip = True
+
+    def handle_endtag(self, tag: str) -> None:
+        """An end tag before any child closes an empty strip: stop looking."""
+        if self.first is None:
+            self.in_strip = False
 
 
 def _media_url(name: str) -> str:
@@ -54,28 +75,42 @@ def _media_url(name: str) -> str:
     return f"/media/{name}?v={digest}"
 
 
-# The same requests, run from a branded copy of the package in a subprocess.
+# The same requests, sent to a daemon a branded copy of the package starts
+# on loopback in a subprocess.
 _BRANDED_PROBE = """
-import asyncio, json, sys
-from types import SimpleNamespace
-from websockets.datastructures import Headers
-from websockets.http11 import Request
+import asyncio, json, ssl, sys, urllib.request
+from pathlib import Path
 from kiss.server import web_server
 
-def get(path):
-    server = web_server.RemoteAccessServer(host="127.0.0.1", port=0)
-    conn = SimpleNamespace(remote_address=("127.0.0.1", 0))
-    r = asyncio.run(server._process_request(conn, Request(path=path, headers=Headers())))
-    return r.status_code, bytes(r.body or b"")
+CTX = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
 
-status, manifest = get("/manifest.webmanifest")
-icon_src = json.loads(manifest)["icons"][0]["src"]
-icon_status, icon = get(icon_src)
-_, html = get("/")
-json.dump({
-    "status": status, "manifest": json.loads(manifest), "icon_status": icon_status,
-    "icon_hex": icon.hex(), "html": html.decode(),
-}, sys.stdout)
+def get(port, path):
+    url = f"https://127.0.0.1:{port}{path}"
+    with urllib.request.urlopen(url, timeout=30, context=CTX) as resp:
+        return resp.status, resp.read()
+
+async def main():
+    tmp = Path(sys.argv[1])  # the test's own directory
+    server = web_server.RemoteAccessServer(
+        host="127.0.0.1", port=0, work_dir=str(tmp),
+        url_file=tmp / "remote-url.json", local_endpoint_file=tmp / "sorcar-local.json",
+    )
+    await server.start_async()
+    try:
+        status, manifest = await asyncio.to_thread(get, server.port, "/manifest.webmanifest")
+        icon_src = json.loads(manifest)["icons"][0]["src"]
+        icon_status, icon = await asyncio.to_thread(get, server.port, icon_src)
+        _, html = await asyncio.to_thread(get, server.port, "/")
+    finally:
+        await server.stop_async()
+    json.dump({
+        "status": status, "manifest": json.loads(manifest), "icon_status": icon_status,
+        "icon_hex": icon.hex(), "html": html.decode(),
+    }, sys.stdout)
+
+asyncio.run(main())
 """
 
 
@@ -91,11 +126,17 @@ def test_page_links_brand_icons_and_the_manifest() -> None:
     assert f'<link rel="apple-touch-icon" href="{_media_url("kiss-icon.png")}">' in head
     # An iPhone's Home Screen names the app by its short name.
     assert '<meta name="apple-mobile-web-app-title" content="Sorcar">' in head
-    # The strip along the bottom of the page starts with the app's icon.
-    strip = html[html.index('<div id="bottom-strip">') :]
-    icon = _media_url("kiss-icon.png")
-    assert strip.split("\n")[2].strip() == (
-        f'<img id="bottom-strip-icon" src="{icon}" alt="" aria-hidden="true">'
+    # The strip along the top of the page starts with the app's icon.
+    strip = _FirstChildOfStrip()
+    strip.feed(html)
+    assert strip.first == (
+        "img",
+        {
+            "id": "top-strip-icon",
+            "src": _media_url("kiss-icon.png"),
+            "alt": "",
+            "aria-hidden": "true",
+        },
     )
     assert '<link rel="manifest" href="/manifest.webmanifest">' in head
     # The icons are part of the offline app shell the service worker precaches.
@@ -103,9 +144,9 @@ def test_page_links_brand_icons_and_the_manifest() -> None:
     assert _media_url("kiss-icon.svg") in shell and _media_url("kiss-icon.png") in shell
 
 
-def test_manifest_names_the_brand_and_asks_for_a_standalone_window() -> None:
+def test_manifest_names_the_brand_and_asks_for_a_standalone_window(harness) -> None:
     """``/manifest.webmanifest`` is served with the brand's name, tagline and icons."""
-    status, headers, body = _get("/manifest.webmanifest")
+    status, headers, body = _get(harness.base_url, "/manifest.webmanifest")
     assert status == 200
     assert headers["Content-Type"] == "application/manifest+json; charset=utf-8"
     assert headers["Cache-Control"] == "no-cache, no-store, must-revalidate"
@@ -119,7 +160,7 @@ def test_manifest_names_the_brand_and_asks_for_a_standalone_window() -> None:
     # palette, which is what the page paints first.
     canvas = re.search(
         r"body\.remote-chat\.light-theme \{[^}]*?--theme-editor-background: (#[0-9a-f]{6});",
-        _get("/")[2].decode(),
+        _get(harness.base_url, "/")[2].decode(),
     )
     assert canvas, "the page inlines no light palette"
     assert manifest["background_color"] == manifest["theme_color"] == canvas.group(1)
@@ -128,7 +169,7 @@ def test_manifest_names_the_brand_and_asks_for_a_standalone_window() -> None:
         {"src": _media_url("kiss-icon.svg"), "sizes": "any", "type": "image/svg+xml"},
     ]
     for icon in manifest["icons"]:
-        icon_status, icon_headers, icon_body = _get(icon["src"])
+        icon_status, icon_headers, icon_body = _get(harness.base_url, icon["src"])
         assert icon_status == 200
         assert icon_headers["Content-Type"] == icon["type"]
         assert (
@@ -157,7 +198,7 @@ def test_branded_install_serves_its_own_name_and_icon(tmp_path: Path) -> None:
         **{k: os.environ[k] for k in ("SYSTEMROOT",) if k in os.environ},
     }
     proc = subprocess.run(
-        [sys.executable, "-c", _BRANDED_PROBE],
+        [sys.executable, "-c", _BRANDED_PROBE, str(tmp_path)],
         capture_output=True,
         text=True,
         env=env,

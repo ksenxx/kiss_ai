@@ -150,6 +150,31 @@ def test_replay_ignores_junk_legacy_timestamps() -> None:
     json.dumps(events, allow_nan=False)
 
 
+def test_merged_stored_deltas_take_the_time_of_their_first_row() -> None:
+    """Stored deltas that a replay merges are one event with the fields of the first row.
+
+    The rows that joined it are not sent, so the merged event alone is
+    stamped: its ``ts`` is the first row's time, and junk in that
+    row's ``_timestamp`` is dropped as from any other event.
+    """
+    events = _coalesced_replay_events([
+        {"type": "text_delta", "text": "a", "_timestamp": 10.5},
+        {"type": "text_delta", "text": "b", "_timestamp": 20.0},
+        {"type": "text_delta", "text": "c", "_timestamp": float("nan")},
+        {"type": "tool_call", "name": "Bash", "_timestamp": 30.0},
+        {"type": "system_output", "text": "o1", "_timestamp": b"\x00"},
+        {"type": "system_output", "text": "o2", "_timestamp": 40.0},
+    ])
+    assert events == [
+        {"type": "text_delta", "text": "abc", "_timestamp": 10.5, "ts": 10500},
+        {"type": "tool_call", "name": "Bash", "_timestamp": 30.0, "ts": 30000},
+        {"type": "system_output", "text": "o1o2"},
+    ]
+    assert [list(ev) for ev in events[:2]] == [
+        ["type", "text", "_timestamp", "ts"], ["type", "name", "_timestamp", "ts"],
+    ]
+
+
 def test_replay_non_list_events_returns_empty() -> None:
     """A malformed (non-list) events payload coalesces to []."""
     assert _coalesced_replay_events("not-a-list") == []

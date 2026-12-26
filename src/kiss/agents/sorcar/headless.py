@@ -9,7 +9,9 @@ a training loop that runs a SEA headless::
 
     from kiss.agents.sorcar.headless import run_sea
 
-    outcome = run_sea("weather", "What is the weather in Paris?", max_budget=0.5)
+    outcome = run_sea(
+        "weather", "What is the weather in Paris?", max_budget=0.5, save_trajectories=True
+    )
     print(outcome.success, outcome.result)
     for path in outcome.trajectory_paths:
         path.unlink()
@@ -25,7 +27,8 @@ file the run saved — the agent's own and those of the helper agents it
 created (session executors, the summarizer, the task classifier, ...)
 — collected as they were written
 (:func:`~kiss.core.base.collecting_trajectories`), not guessed from a
-naming convention; ``save_trajectories=False`` writes none.
+naming convention.  Trajectory files are written only with
+``save_trajectories=True``; by default the run writes none.
 
 Needs an API key in the environment or in ``$KISS_HOME/api_keys.env``
 (loaded by :func:`run_sea`, which also applies the settings saved in
@@ -47,6 +50,7 @@ import yaml
 
 from kiss.agents.sorcar.sea_apply import NO_TOOLS_PROFILE
 from kiss.agents.sorcar.sea_commands import evaluate_sea, get_command, list_commands, sea_layers
+from kiss.agents.sorcar.sea_files import sea_stem
 from kiss.agents.sorcar.sea_settings import SeaError, anchored_work_dir
 from kiss.agents.sorcar.sorcar_agent import (
     SorcarAgent,
@@ -79,7 +83,7 @@ class SeaRunResult:
         total_tokens_used: Tokens the run used, helper agents included.
         total_steps: Model calls the run made, helper agents included.
         trajectory_paths: Every trajectory file the run saved, in the
-            order of the saves; empty under ``save_trajectories=False``.
+            order of the saves; empty unless ``save_trajectories=True``.
     """
 
     result: str
@@ -119,7 +123,7 @@ def run_sea(
     work_dir: str = "",
     max_budget: float | None = None,
     budget_cap: float | None = None,
-    save_trajectories: bool = True,
+    save_trajectories: bool = False,
     verbose: bool = False,
     printer: Printer | None = None,
 ) -> SeaRunResult:
@@ -127,7 +131,7 @@ def run_sea(
 
     Args:
         sea: A registered SEA name (``sh``, ``weather``) or the path of a
-            SEA file (``<name>/<name>_sea.py``).
+            source or compiled SEA file.
         task: The task text; the SEA's ``prompt(task)`` shapes it.
         model: The model when the SEA's ``model`` setting names none
             (default: the configured default model).
@@ -140,8 +144,8 @@ def run_sea(
             ``max_budget`` setting names, and the budget of a run for
             which neither names one (default: no cap): what a harness
             that runs scripts it did not write may spend on one.
-        save_trajectories: Whether the run writes trajectory files; with
-            ``False`` there is nothing to delete afterwards.
+        save_trajectories: Whether the run writes trajectory files
+            (default: no files, nothing to delete afterwards).
         verbose: Whether the run prints to the console (when *printer*
             is ``None``).
         printer: The printer the run's events go to, if any.
@@ -169,7 +173,8 @@ def run_sea(
     if budget_cap is not None and (budget is None or budget > budget_cap):
         budget = budget_cap
     with collecting_trajectories(save=save_trajectories) as scope:
-        agent = SorcarAgent(sea_path.stem)
+        name = sea_stem(sea_path)
+        agent = SorcarAgent(name)
         result, error, model_name = "", "", ""
         try:
             tool_profile = canonical_tool_profile(settings.get("tool_profile", ""))
@@ -211,7 +216,7 @@ def run_sea(
                 verbose=verbose if printer is None else None,
             )
         except Exception as exc:
-            logger.warning("Headless run of %s failed", sea_path.stem, exc_info=True)
+            logger.warning("Headless run of %s failed", name, exc_info=True)
             error = f"{type(exc).__name__}: {exc}"
     budget_used, total_tokens_used, total_steps = agent.usage_snapshot()
     return SeaRunResult(

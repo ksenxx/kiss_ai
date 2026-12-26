@@ -28,17 +28,12 @@ local bare origin (no network, no mocks), following
 ``test_bootstrap_legacy_vsix_unbrick.py``.
 """
 
-import os
 import shutil
-import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
 from kiss.tests.conftest import posix_only
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
-SCRIPT = REPO_ROOT / "scripts" / "install.sh"
+from kiss.tests.scripts.bootstrap_sandbox import BootstrapSandbox, git
 
 pytestmark = posix_only("runs the real bash bootstrap scripts/install.sh")
 VSIX_REL = "src/kiss/agents/vscode/kiss-sorcar.vsix"
@@ -52,70 +47,33 @@ exit 0
 """
 
 
-def _git(repo: Path, *args: str, env: dict[str, str]) -> str:
-    """Run git in *repo* with the sandbox env, returning stripped stdout."""
-    result = subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
-         "-C", str(repo), *args],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-class BootstrapRewrittenHistoryTest(unittest.TestCase):
+class BootstrapRewrittenHistoryTest(BootstrapSandbox):
     """scripts/install.sh updates v2026.9.0-era clones across a history rewrite."""
 
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="kiss-bootstrap-90-"))
-        self.home = self.tmp / "home"
-        self.home.mkdir()
-        self.env = {
-            **{
-                k: v
-                for k, v in os.environ.items()
-                if k not in ("KISS_HOME", "KISS_UPDATE_LOCK_HELD")
-            },
-            "HOME": str(self.home),
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
-        self.origin = self.tmp / "origin.git"
-        subprocess.run(
-            ["git", "init", "--bare", "-q", "-b", "main", str(self.origin)],
-            check=True, capture_output=True, env=self.env,
-        )
+        super().setUp()
         # Release v1 mirrors the public repo at v2026.9.0: the VSIX is NOT
         # tracked (it was a gitignored local build artifact back then), and
         # version tags point at the pre-rewrite history.
         self.seed = self.tmp / "seed"
         (self.seed / Path(VSIX_REL).parent).mkdir(parents=True)
-        _git(self.seed, "init", "-q", "-b", "main", env=self.env)
+        git(self.seed, "init", "-q", "-b", "main", env=self.env)
         (self.seed / ".gitignore").write_text("*.vsix\n")
         (self.seed / "install.sh").write_text(STUB_INSTALL_SH.format(tag="v1"))
         (self.seed / "install.sh").chmod(0o755)
-        _git(self.seed, "add", ".gitignore", "install.sh", env=self.env)
-        _git(self.seed, "commit", "-q", "-m", "Release 2026.9.0", env=self.env)
-        _git(self.seed, "tag", "v0.1.10", env=self.env)
-        _git(self.seed, "tag", "v2026.9.0", env=self.env)
-        _git(self.seed, "push", "-q", "--tags", str(self.origin), "main",
-             env=self.env)
+        git(self.seed, "add", ".gitignore", "install.sh", env=self.env)
+        git(self.seed, "commit", "-q", "-m", "Release 2026.9.0", env=self.env)
+        git(self.seed, "tag", "v0.1.10", env=self.env)
+        git(self.seed, "tag", "v2026.9.0", env=self.env)
+        git(self.seed, "push", "-q", "--tags", str(self.origin), "main",
+            env=self.env)
         # The v2026.9.0 install: a clone of that release (tags included)
         # plus the locally built, untracked-and-ignored VSIX on disk.
-        (self.home / ".kiss").mkdir()
-        self.clone = self.home / ".kiss" / "kiss_ai"
-        subprocess.run(
-            ["git", "clone", "-q", str(self.origin), str(self.clone)],
-            check=True, capture_output=True, env=self.env,
-        )
+        self.clone = self._clone()
         # Empty directories are not cloned, so recreate the build dir the
         # old installer's npm package step would have created.
         (self.clone / VSIX_REL).parent.mkdir(parents=True)
         (self.clone / VSIX_REL).write_bytes(LOCAL_BUILD)
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _publish_rewritten_release(self) -> None:
         """Force-push a rewritten history and re-point every tag at it.
@@ -125,30 +83,18 @@ class BootstrapRewrittenHistoryTest(unittest.TestCase):
         the VSIX tracked, like every post-9.0 release), and the existing
         tags are re-pointed at rewritten commits.
         """
-        _git(self.seed, "checkout", "-q", "--orphan", "rewrite", env=self.env)
+        git(self.seed, "checkout", "-q", "--orphan", "rewrite", env=self.env)
         (self.seed / "install.sh").write_text(STUB_INSTALL_SH.format(tag="v2"))
         (self.seed / VSIX_REL).write_bytes(RELEASE_V2)
-        _git(self.seed, "add", ".gitignore", "install.sh", env=self.env)
-        _git(self.seed, "add", "-f", VSIX_REL, env=self.env)
-        _git(self.seed, "commit", "-q", "-m", "Release 2026.9.9", env=self.env)
-        _git(self.seed, "tag", "-f", "v0.1.10", env=self.env)
-        _git(self.seed, "tag", "-f", "v2026.9.0", env=self.env)
-        _git(self.seed, "push", "-q", "--force", str(self.origin),
-             "rewrite:main", env=self.env)
-        _git(self.seed, "push", "-q", "--force", "--tags", str(self.origin),
-             env=self.env)
-
-    def _run_bootstrap(self) -> subprocess.CompletedProcess[str]:
-        """Run the real scripts/install.sh in the sandbox HOME."""
-        return subprocess.run(
-            ["bash", str(SCRIPT)],
-            cwd=self.tmp,
-            env=self.env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        git(self.seed, "add", ".gitignore", "install.sh", env=self.env)
+        git(self.seed, "add", "-f", VSIX_REL, env=self.env)
+        git(self.seed, "commit", "-q", "-m", "Release 2026.9.9", env=self.env)
+        git(self.seed, "tag", "-f", "v0.1.10", env=self.env)
+        git(self.seed, "tag", "-f", "v2026.9.0", env=self.env)
+        git(self.seed, "push", "-q", "--force", str(self.origin),
+            "rewrite:main", env=self.env)
+        git(self.seed, "push", "-q", "--force", "--tags", str(self.origin),
+            env=self.env)
 
     def test_v2026_9_0_clone_updates_across_history_rewrite(self) -> None:
         """A v2026.9.0-era clone must reset to the rewritten release tip.
@@ -163,8 +109,8 @@ class BootstrapRewrittenHistoryTest(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(
-            _git(self.clone, "rev-parse", "HEAD", env=self.env),
-            _git(self.origin, "rev-parse", "main", env=self.env),
+            git(self.clone, "rev-parse", "HEAD", env=self.env),
+            git(self.origin, "rev-parse", "main", env=self.env),
             f"clone is not at the rewritten tip — the bootstrap did not "
             f"update:\n{output}",
         )
@@ -173,7 +119,7 @@ class BootstrapRewrittenHistoryTest(unittest.TestCase):
             "the release-shipped VSIX must replace the old local build",
         )
         self.assertEqual(
-            _git(self.clone, "status", "--porcelain", env=self.env), "",
+            git(self.clone, "status", "--porcelain", env=self.env), "",
         )
         self.assertEqual(
             (self.home / ".kiss" / "install-ran").read_text(),
@@ -185,8 +131,8 @@ class BootstrapRewrittenHistoryTest(unittest.TestCase):
         # NEXT release's rewrite clobbers them all over again.
         for tag in ("v0.1.10", "v2026.9.0"):
             self.assertEqual(
-                _git(self.clone, "rev-parse", tag, env=self.env),
-                _git(self.origin, "rev-parse", tag, env=self.env),
+                git(self.clone, "rev-parse", tag, env=self.env),
+                git(self.origin, "rev-parse", tag, env=self.env),
                 f"tag {tag} was not re-pointed to the rewritten history",
             )
 

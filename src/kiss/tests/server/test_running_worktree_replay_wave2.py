@@ -45,8 +45,13 @@ class TestRunningWorktreeReplay(unittest.TestCase):
     """Every attach to a running worktree task re-sends its worktree."""
 
     def setUp(self) -> None:
+        # Each resource is undone by a cleanup registered as it is
+        # acquired (LIFO: the state goes first, then the worktree, then
+        # the history DB and the directory), so a failing setup step or
+        # a failing discard still restores the global DB paths.
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-running-wt-replay-")
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.repo = str(Path(self.tmpdir) / "repo")
         init_repo(self.repo)
         self.printer = WebPrinter()
@@ -54,19 +59,21 @@ class TestRunningWorktreeReplay(unittest.TestCase):
         self.server.work_dir = self.repo
         task_id, self.chat_id = th._add_task("change things in a worktree")
         self.agent = ChatSorcarAgent("agent")
+        self.addCleanup(self._discard_worktree)
         self.state = AgentState(
             str(task_id), agent=self.agent, chat_id=self.chat_id,
             tab_id="tab-w", is_task_active=True,
         )
         agent_state.register(self.state)
+        self.addCleanup(self._unregister_state)
 
-    def tearDown(self) -> None:
+    def _unregister_state(self) -> None:
         self.state.is_task_active = False
         agent_state.unregister(self.state.task_id, self.state)
+
+    def _discard_worktree(self) -> None:
         if self.agent._wt_pending:
             self.agent.discard()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _create_worktree(self) -> str:
         """Isolate the agent in a worktree of the repo; return its work dir."""

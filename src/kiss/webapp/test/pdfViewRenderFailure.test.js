@@ -33,8 +33,11 @@ if (typeof vm.SyntheticModule !== 'function') {
       '--no-warnings',
       __filename,
     ],
-    {stdio: 'inherit'},
+    // run-all.js's deadline does not cover a direct run: a child stuck
+    // (e.g. at exit) is killed rather than left to block this one.
+    {stdio: 'inherit', timeout: 120000, killSignal: 'SIGKILL'},
   );
+  if (run.status !== 0) console.error('child failed:', run.error || run.signal);
   process.exit(run.status === null ? 1 : run.status);
 }
 
@@ -51,6 +54,10 @@ const {
 } = require('./transport_page_helpers');
 
 const MEDIA = path.join(__dirname, '..', 'media');
+
+// Every page made, closed when the suite ends: a viewer left with a
+// draw or a document free in flight keeps its 60 s watchdog armed.
+const WINDOWS = [];
 
 // The collector, run by hand to tell what a viewer has let go of.
 v8.setFlagsFromString('--expose-gc');
@@ -82,7 +89,7 @@ function fakePage(renders) {
 
 /**
  * What a loaded document keeps in the page, as the pinned pdf.js does
- * (pdfjs-dist 6.3.289, legacy/build/pdf.mjs): the fonts its FontLoader
+ * (pdfjs-dist 6.5.438, legacy/build/pdf.mjs): the fonts its FontLoader
  * adds to document.fonts and the hidden <div><svg><defs> its
  * DOMFilterFactory appends to the body.  The loading task holds both as
  * `_transport.fontLoader` and `_transport.filterFactory`, and only frees
@@ -128,6 +135,7 @@ function makePage(renders, opts) {
     url: 'https://localhost/',
   });
   const win = dom.window;
+  WINDOWS.push(win);
   const ctx = dom.getInternalVMContext();
   win.document.fonts = new Set(); // jsdom has no FontFaceSet
   win.fetch = () =>
@@ -353,6 +361,9 @@ async function testDeadWorker() {
   drawn.holder.querySelector('.pdf-zoom-in').click();
   assert.strictEqual(draws.length, 2, 'the zoom draws again');
   assert.ok(box.querySelector('canvas'), 'the first draw is on show');
+  // The zoom's draw is answered just as the worker dies: its success
+  // runs after the failure and must paint nothing.
+  draws[1].resolve();
   dying.workers[0].emitError({message: 'out of memory'});
   assert.ok(drawn.holder.querySelector('.content-binary-note'));
   assert.strictEqual(boxes.childElementCount, 0, 'no page box is kept');
@@ -366,15 +377,15 @@ async function testDeadWorker() {
     null,
     'the page that left the screen keeps no bitmap',
   );
-  // The failed viewer draws nothing any more: a zoom asked the dead
-  // worker for the page again, and a draw answered late leaves the note.
+  // The failed viewer draws nothing any more: a zoom asks the dead
+  // worker for nothing, and the draw answered late leaves the note.
   // A zoom gesture over the note is the browser's.
   drawn.holder.querySelector('.pdf-zoom-in').click();
-  draws[1].resolve();
   await settle();
   assert.strictEqual(draws.length, 2, 'no draw is asked of a dead worker');
   assert.ok(drawn.holder.querySelector('.content-binary-note'));
   assert.strictEqual(drawn.holder.querySelector('canvas'), null);
+  assert.strictEqual(box.querySelector('canvas'), null, 'nor its old box');
   collect();
   assert.deepStrictEqual(
     held.map(ref => ref.deref()),
@@ -446,6 +457,10 @@ async function testSilentWorker() {
       [60000],
       'one clock runs while the worker owes ' + owed,
     );
+    // The draw is answered just as the clock gives up on the worker:
+    // its success runs after the failure.
+    const box = holder.querySelector('.pdf-page');
+    if (renders[0]) renders[0].resolve();
     fireTimer(clock[0]);
     const note = holder.querySelector('.content-binary-note');
     assert.ok(note, 'the silence fails the viewer: ' + owed);
@@ -454,9 +469,9 @@ async function testSilentWorker() {
     assert.strictEqual(holder.querySelector('.pdf-zoom-in').disabled, true);
     assert.deepStrictEqual(pendingTimers(timers), [], 'no timer is left');
     // The draw answered after all repaints nothing.
-    if (renders[0]) renders[0].resolve();
     await settle();
     assert.strictEqual(holder.querySelector('canvas'), null);
+    if (box) assert.strictEqual(box.querySelector('canvas'), null);
     assert.strictEqual(holder.querySelectorAll('.content-binary-note').length, 1);
     viewer.dispose();
     assert.strictEqual(holder.childElementCount, 0, 'the viewer is gone');
@@ -569,6 +584,37 @@ async function testKeysStayWithTheirScroller() {
   assert.strictEqual(pressKey(win, body, 'PageDown'), false, 'pointed away again');
 }
 
+/**
+ * A zoom pressed while the document loads did nothing visible: the
+ * arrival of the pages reset the scale to the fitted width but left
+ * fit-width off, so the next resize no longer refitted the page.
+ * A pinch begun while it loads scaled from the scale the fitted one
+ * replaced.  Zooming waits for the pages.
+ */
+async function testZoomWhileLoading() {
+  const renders = [];
+  const {win, resizes} = makePage(renders);
+  const {holder} = mount(win);
+  const scroller = holder.querySelector('.pdf-scroller');
+  let width = 600;
+  Object.defineProperty(scroller, 'clientWidth', {get: () => width});
+  const zoomLevel = holder.querySelector('.pdf-zoom-level');
+  const fingers = (type, apart) => {
+    const ev = new win.Event(type, {cancelable: true});
+    ev.touches = [{clientX: 0, clientY: 0}, {clientX: apart, clientY: 0}];
+    scroller.dispatchEvent(ev);
+  };
+  holder.querySelector('.pdf-zoom-in').click();
+  fingers('touchstart', 100);
+  await waitFor(() => renders.length === 1, 'the page is drawn');
+  assert.strictEqual(zoomLevel.textContent, '100%', 'fits the 600px width');
+  fingers('touchmove', 101);
+  assert.strictEqual(zoomLevel.textContent, '100%', 'the early pinch counts for nothing');
+  width = 300;
+  resizes[0]();
+  assert.strictEqual(zoomLevel.textContent, '50%', 'still fits the width');
+}
+
 async function main() {
   const renders = [];
   const {win} = makePage(renders);
@@ -651,10 +697,15 @@ async function main() {
   await testSilentWorker();
   await testFailedLoad();
   await testKeysStayWithTheirScroller();
+  await testZoomWhileLoading();
   console.log('pdfViewRenderFailure.test.js passed');
 }
 
-main().catch(err => {
-  console.error(err);
-  process.exit(1);
-});
+main()
+  .catch(err => {
+    console.error(err);
+    process.exitCode = 1;
+  })
+  .finally(() => {
+    for (const win of WINDOWS) win.close();
+  });

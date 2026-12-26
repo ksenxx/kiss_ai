@@ -24,11 +24,12 @@ headless Chromium launches against a temp profile — never the user's real
 
 import functools
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -36,134 +37,185 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar.web_use_tool import WebUseTool, _read_lock_pid
-from kiss.core.file_lock import exclusive_file_lock
-from kiss.tests.conftest import posix_only
-from kiss.tests.server.pause import Pause
+from kiss.core.file_lock import exclusive_file_lock, lock_exclusive
+from kiss.core.processes import (
+    kill_env_marked,
+    pid_alive,
+    popen_process_group,
+    run_process_group,
+    terminate_process_group,
+)
+from kiss.tests.conftest import posix_only, source_pinned_env
+from kiss.tests.server.pause import Pause, Pauses
 
-#: Driver run in two concurrent processes.  Both wait on a barrier file so
-#: they enter the profile-resolution window together, then each reports the
-#: profile directory its Chromium actually holds: the ``--user-data-dir`` of
-#: the browser's own command line, read over CDP (``SystemInfo.getInfo``).
-#: Chromium's ``SingletonLock`` would name it on POSIX only (Windows Chromium
-#: holds a ``lockfile`` instead), and a second Chromium opening the same
-#: profile replaces the first one's lock, so a doubly opened profile would
-#: show as held by one process only.
-_BROWSER_DRIVER = """
-import re, sys, time
+#: Never a live process: above every POSIX pid_max (Linux caps it at 2**22,
+#: macOS at 99998).  A reaped child's pid would do only until it is reused.
+_DEAD_PID = 2**22 + 1
+
+#: The children's wait for a file the test writes: bounded, so a test that
+#: failed (or died) before writing it strands no child.
+_WAIT_FOR = """
+import os, sys, time
 from pathlib import Path
 
+
+def wait_for(path, timeout=300):
+    deadline = time.monotonic() + timeout
+    while not os.path.exists(path):
+        if time.monotonic() > deadline:
+            sys.exit(f"timed out waiting for {path}")
+        time.sleep(0.02)
+"""
+
+#: Driver run in two concurrent processes.  Both wait for ``<gate>.go`` so
+#: they enter the profile-resolution window together, then each writes to
+#: ``<me>.open`` the command line of its Chromium, read over CDP
+#: (``SystemInfo.getInfo``), and keeps the browser open until
+#: ``<gate>.release``: the ``--user-data-dir`` there is the profile it
+#: holds while the other holds its own.  Chromium's ``SingletonLock`` would
+#: name it on POSIX only (Windows Chromium holds a ``lockfile`` instead),
+#: and a second Chromium opening the same profile replaces the first one's
+#: lock, so a doubly opened profile would show as held by one process only.
+_BROWSER_DRIVER = (
+    _WAIT_FOR
+    + """
 from kiss.agents.sorcar.web_use_tool import WebUseTool, _cdp_call
 
-profile, barrier, tag = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
-Path(str(barrier) + "." + tag).write_text("ready")
-while not barrier.exists():
-    time.sleep(0.02)
-
+profile, gate, me = sys.argv[1:4]
+Path(me + ".ready").write_text("")
+wait_for(gate + ".go")
 tool = WebUseTool(user_data_dir=profile, headless=True)
 try:
     tree = tool.go_to_url("data:text/html,<h1>profile lock</h1>")
+    assert "profile lock" in tree, tree
     browser = tool._context.browser
     cdp = _cdp_call(browser, browser._impl_obj.new_browser_cdp_session())
     command_line = _cdp_call(browser, cdp.send("SystemInfo.getInfo"))["commandLine"]
-    # Windows quotes an argument with spaces in it; the test's paths have none.
-    held = re.search(r'--user-data-dir="?([^" ]+)', command_line)
-    print("PROFILE=" + (held.group(1) if held else ""))
-    print("OK=" + str("profile lock" in tree))
-    time.sleep(3)
+    Path(me + ".part").write_text(command_line, encoding="utf-8")
+    os.replace(me + ".part", me + ".open")
+    wait_for(gate + ".release")
 finally:
     tool.close()
 """
+)
 
-#: Driver that takes the shared inter-process file lock and records the
-#: interval it held it, so overlapping intervals prove the lock is broken.
-_LOCK_DRIVER = """
-import sys, time
-from pathlib import Path
-
+#: Driver that holds the shared inter-process file lock from writing
+#: ``<gate>.held`` until the test writes ``<gate>.release``.
+_LOCK_HOLDER = (
+    _WAIT_FOR
+    + """
 from kiss.core.file_lock import exclusive_file_lock
 
-lock_path, out_path, barrier = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-Path(str(barrier) + "." + out_path.name).write_text("ready")
-while not barrier.exists():
-    time.sleep(0.02)
-
-with exclusive_file_lock(lock_path):
-    start = time.time()
-    time.sleep(1.0)
-    out_path.write_text(f"{start} {time.time()}")
+lock_path, gate = sys.argv[1:3]
+with exclusive_file_lock(Path(lock_path)):
+    Path(gate + ".held").write_text("")
+    wait_for(gate + ".release")
 """
+)
 
 
-def _spawn(script: Path, *args: str, env_home: Path) -> subprocess.Popen:
-    """Start a real child interpreter running *script* with an isolated home."""
-    env = os.environ.copy()
-    env["KISS_HOME"] = str(env_home)
-    return subprocess.Popen(
-        [sys.executable, str(script), *args],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
+def _spawn(procs: list[subprocess.Popen], script: Path, *args: str, log: Path) -> None:
+    """Start a child interpreter running *script* in its own process group, add it to *procs*.
+
+    Its output goes to *log*; its home is the folder *script* is in.
+    """
+    env = {**os.environ, "KISS_HOME": str(script.parent)}
+    with open(log, "w") as out:
+        procs.append(
+            popen_process_group(
+                [sys.executable, str(script), *args], stdout=out, stderr=subprocess.STDOUT, env=env
+            )
+        )
 
 
-def _release_barrier(barrier: Path, tags: list[str]) -> None:
-    """Wait until every child signalled readiness, then open the barrier."""
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        if all(Path(f"{barrier}.{tag}").exists() for tag in tags):
-            barrier.write_text("go")
-            return
+def _logs(folder: Path) -> str:
+    """The children's output: every ``*.log`` in *folder*."""
+    return "\n".join(log.read_text() for log in sorted(folder.glob("*.log")))
+
+
+@contextmanager
+def _children(gate: Path) -> Iterator[list[subprocess.Popen]]:
+    """A list for :func:`_spawn`; its children are released and ended at the end.
+
+    The end writes ``<gate>.go`` and ``<gate>.release`` (a failed test
+    has not), gives each child 120 s to exit and ends the process
+    group of one still running.
+    """
+    procs: list[subprocess.Popen] = []
+    try:
+        yield procs
+    finally:
+        for name in ("go", "release"):
+            Path(f"{gate}.{name}").write_text("")
+        for proc in procs:
+            try:
+                proc.wait(120)
+            except subprocess.TimeoutExpired:
+                terminate_process_group(proc)
+
+
+def _await(prefixes: list[Path], suffix: str, procs: list[subprocess.Popen]) -> None:
+    """Wait up to 300 s for every ``<prefix><suffix>`` file; fail once a child of *procs* exits."""
+    deadline = time.monotonic() + 300
+    while not all(Path(f"{prefix}{suffix}").exists() for prefix in prefixes):
+        exited = [proc.returncode for proc in procs if proc.poll() is not None]
+        assert not exited, f"a child exited ({exited}) first:\n{_logs(prefixes[0].parent)}"
+        assert time.monotonic() < deadline, f"no {suffix} file:\n{_logs(prefixes[0].parent)}"
         time.sleep(0.02)
-    raise AssertionError("children never signalled readiness")
 
 
 def test_file_lock_excludes_other_processes(tmp_path):
-    """The shared helper really serialises two OS processes."""
-    script = tmp_path / "lock_driver.py"
-    script.write_text(_LOCK_DRIVER, encoding="utf-8")
-    lock_path = tmp_path / "shared.lock"
-    barrier = tmp_path / "barrier"
-    outs = [tmp_path / "a.txt", tmp_path / "b.txt"]
+    """The shared helper's lock, held by another OS process, is not this one's to take."""
+    script = tmp_path / "lock_holder.py"
+    script.write_text(_LOCK_HOLDER, encoding="utf-8")
+    lock_path, gate = tmp_path / "shared.lock", tmp_path / "gate"
+    with _children(gate) as procs:
+        _spawn(procs, script, str(lock_path), str(gate), log=tmp_path / "holder.log")
+        _await([gate], ".held", procs)
+        with exclusive_file_lock(lock_path, blocking=False) as free:
+            assert not free, "this process took the lock another one holds"
+        Path(f"{gate}.release").write_text("")
+        assert procs[0].wait(120) == 0, _logs(tmp_path)
+    with exclusive_file_lock(lock_path, blocking=False) as free:
+        assert free, "the lock outlived its holder"
 
-    procs = [
-        _spawn(script, str(lock_path), str(out), str(barrier), env_home=tmp_path) for out in outs
+
+def _held_profiles(command_line: str, profile: Path) -> list[str]:
+    """Which of *profile* and its first two variants *command_line*'s ``--user-data-dir`` names.
+
+    Matched whole, the path quoted or not (Windows quotes one with a
+    space in it), so a path with spaces is neither cut short nor taken
+    for the variant it is a prefix of.
+    """
+    candidates = [str(profile), f"{profile}_1", f"{profile}_2"]
+    return [
+        path
+        for path in candidates
+        if re.search(f'--user-data-dir="?{re.escape(path)}"?(?:\\s|$)', command_line)
     ]
-    _release_barrier(barrier, [out.name for out in outs])
-    for proc in procs:
-        stdout, stderr = proc.communicate(timeout=120)
-        assert proc.returncode == 0, stderr or stdout
-
-    spans = []
-    for out in outs:
-        start, end = (float(v) for v in out.read_text().split())
-        spans.append((start, end))
-    spans.sort()
-    assert spans[0][1] <= spans[1][0], f"lock holders overlapped: {spans}"
 
 
 def test_two_processes_never_share_one_browser_profile(tmp_path):
-    """Concurrent kiss processes must not open the same profile directory."""
+    """Concurrent kiss processes must not open the same profile directory.
+
+    Both browsers are open when their profiles are read: each child
+    keeps its own until the test has both command lines.
+    """
     script = tmp_path / "browser_driver.py"
     script.write_text(_BROWSER_DRIVER, encoding="utf-8")
-    profile = tmp_path / "browser_profile"
-    barrier = tmp_path / "barrier"
-
-    procs = [
-        _spawn(script, str(profile), str(barrier), tag, env_home=tmp_path) for tag in ("one", "two")
-    ]
-    _release_barrier(barrier, ["one", "two"])
-
-    profiles = []
-    for proc in procs:
-        stdout, stderr = proc.communicate(timeout=300)
-        assert proc.returncode == 0, stderr or stdout
-        assert "OK=True" in stdout, stdout
-        line = next(li for li in stdout.splitlines() if li.startswith("PROFILE="))
-        profiles.append(line.split("=", 1)[1])
-
-    assert len(set(profiles)) == 2, f"both processes opened the same Chromium profile: {profiles}"
-    assert str(profile) in profiles, profiles
+    profile = tmp_path / "browser profile"
+    gate, children = tmp_path / "gate", [tmp_path / "one", tmp_path / "two"]
+    with _children(gate) as procs:
+        for me in children:
+            _spawn(procs, script, str(profile), str(gate), str(me), log=Path(f"{me}.log"))
+        _await(children, ".ready", procs)
+        Path(f"{gate}.go").write_text("")
+        _await(children, ".open", procs)
+        held = [_held_profiles(Path(f"{me}.open").read_text("utf-8"), profile) for me in children]
+    assert [proc.returncode for proc in procs] == [0, 0], _logs(tmp_path)
+    assert [len(paths) for paths in held] == [1, 1], held
+    assert held[0] != held[1], f"both processes opened the same Chromium profile: {held}"
+    assert [str(profile)] in held, held
 
 
 def _cleans(profile: str, entry: dict[str, Any]) -> bool:
@@ -171,36 +223,121 @@ def _cleans(profile: str, entry: dict[str, Any]) -> bool:
     return bool(entry["profile_dir"] == profile)
 
 
-def _open_then_close(tool: WebUseTool, opened: threading.Event, close: threading.Event) -> None:
-    """Thread body: launch *tool*'s browser, set *opened*, close the tool once *close* is set."""
-    try:
-        tool._ensure_browser()
-        opened.set()
-        close.wait(120)
-    finally:
-        tool.close()
+def _isolated_launch_test(test: Callable[..., None]) -> Callable[..., None]:
+    """Keep a wedged browser launcher (and its descendants) out of the pytest process."""
+
+    @functools.wraps(test)
+    def run(tmp_path: Path, **kwargs: Any) -> None:
+        home = str(tmp_path / "child-home")
+        try:
+            result = run_process_group(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, tempfile; from pathlib import Path; tmp = tempfile.gettempdir(); "
+                    f"import {__name__} as t; "
+                    "os.environ['TMPDIR'] = tempfile.tempdir = tmp; "
+                    f"t.{test.__name__}.__wrapped__(Path({str(tmp_path)!r}), **{kwargs!r})",
+                ],
+                timeout=420,
+                env=source_pinned_env(KISS_HOME=home, KISS_BROWSER_SCENARIO=home),
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+        finally:
+            # Chromium/Xvfb may start a new session, outside the child's group.
+            kill_env_marked(f"KISS_BROWSER_SCENARIO={home}")
+
+    return run
 
 
 @contextmanager
 def _launches(
     tools: list[WebUseTool],
-) -> Iterator[tuple[list[threading.Thread], list[threading.Event]]]:
-    """A thread that launches each of *tools* and the event set once its browser is open.
+) -> Iterator[tuple[list[threading.Thread], list[threading.Event], float]]:
+    """Owners stay alive until explicit release under one shared scenario deadline.
 
-    The tools are closed and the threads that were started joined at the end.
+    A missed deadline is a worker failure, not a silent early close. Cleanup
+    collects worker errors and checks every started thread even when yield raises.
+    The surrounding isolated scenario bounds a launcher that cannot be joined.
     """
     opened, close = [threading.Event() for _ in tools], threading.Event()
+    errors: list[BaseException] = []
+    deadline = time.monotonic() + 240
+
+    def owner(tool: WebUseTool, event: threading.Event) -> None:
+        try:
+            try:
+                tool._ensure_browser()
+                event.set()
+                assert close.wait(max(0, deadline - time.monotonic())), "owner was not released"
+            finally:
+                tool.close()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            event.set()  # wake the receiver on launch failure too
+
     threads = [
-        threading.Thread(target=_open_then_close, args=(tool, event, close))
+        threading.Thread(target=owner, args=(tool, event), daemon=True)
         for tool, event in zip(tools, opened)
     ]
     try:
-        yield threads, opened
+        yield threads, opened, deadline
+        assert time.monotonic() < deadline, "profile scenario exceeded its deadline"
     finally:
         close.set()
+        cleanup_deadline = time.monotonic() + 60
         for thread in threads:
             if thread.ident is not None:
-                thread.join(60)
+                thread.join(max(0, cleanup_deadline - time.monotonic()))
+        if any(thread.is_alive() for thread in threads):
+            errors.append(AssertionError("a launch outlived its close"))
+        if errors:
+            raise BaseExceptionGroup("profile launch workers failed", errors)
+
+
+@posix_only("real browser launch worker cleanup")
+@_isolated_launch_test
+def test_launches_joins_on_parent_failure(tmp_path):
+    """An assertion in the receiving thread still releases, closes and joins its owner."""
+    tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
+    threads: list[threading.Thread] = []
+    pid: int | None = None
+    with pytest.raises(RuntimeError, match="parent failed"):
+        with _launches([tool]) as (threads, opened, deadline):
+            threads[0].start()
+            assert opened[0].wait(max(0, deadline - time.monotonic()))
+            pid = tool._browser_pid
+            assert pid is not None and pid_alive(pid)
+            raise RuntimeError("parent failed")
+    assert not threads[0].is_alive()
+    assert pid is not None and not pid_alive(pid)
+
+
+@posix_only("real browser launch worker failure")
+@_isolated_launch_test
+def test_launches_propagates_worker_failure(tmp_path):
+    """A real invalid profile path reports its exception instead of timing out silently."""
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("file")
+    tool = WebUseTool(user_data_dir=str(blocked / "profile"), headless=True)
+    threads: list[threading.Thread] = []
+    with pytest.raises(BaseExceptionGroup, match="profile launch workers failed") as caught:
+        with _launches([tool]) as (threads, opened, deadline):
+            threads[0].start()
+            assert opened[0].wait(max(0, deadline - time.monotonic()))
+    assert not threads[0].is_alive()
+    assert any(isinstance(error, OSError) for error in caught.value.exceptions), caught.value
+
+
+def _enters_wait(
+    thread: threading.Thread, lock: str, reached: threading.Event, frame_locals: dict[str, Any]
+) -> bool:
+    """A :class:`Pause` hook that holds nothing: set *reached* when *thread* comes to *lock*."""
+    name = getattr(frame_locals["target"], "name", "")
+    if threading.current_thread() is thread and os.path.realpath(name) == lock:
+        reached.set()
+    return False
 
 
 @functools.cache
@@ -230,24 +367,36 @@ def _second_launch_waits(tools: list[WebUseTool], cleaned: Path, ends_in: str) -
     browser is launched once (:func:`_learn_user_agent`).
     """
     _learn_user_agent()
-    with _launches(tools) as (launches, opened):
-        cleanup = WebUseTool._clean_singleton_locks.__code__
-        with Pause(cleanup, functools.partial(_cleans, str(cleaned))) as held:
+    contended = os.path.realpath(f"{os.path.realpath(cleaned)}.lock")  # the first one's
+    reached = threading.Event()
+    with _launches(tools) as (launches, opened, deadline):
+        held = Pause(
+            WebUseTool._clean_singleton_locks.__code__,
+            functools.partial(_cleans, str(cleaned)),
+        )
+        waits = Pause(
+            lock_exclusive.__code__,
+            functools.partial(_enters_wait, launches[1], contended, reached),
+        )
+        with Pauses(held, waits):
             launches[0].start()
             assert held.paused.wait(60), "the first launch never reached the profile's cleanup"
             launches[1].start()
-            deadline = time.monotonic() + 60
-            while tools[1]._playwright is None and time.monotonic() < deadline:  # its driver starts
-                time.sleep(0.01)
+            assert reached.wait(45), "the second launch never came to the first one's lock"
+            with exclusive_file_lock(Path(contended), blocking=False) as free:
+                assert not free, "the lock the second launch came to is not held"
             assert not opened[1].wait(2), "the second launch did not wait for the lock"
+            assert not held.expired, "the first launch's hold ran out"
             held.release()
-            assert opened[0].wait(120) and opened[1].wait(120)
+            for event in opened:
+                assert event.wait(max(0, deadline - time.monotonic())), "browser did not open"
         assert tools[0]._browser_pid and tools[1]._browser_pid
         assert _read_lock_pid(str(cleaned)) == tools[0]._browser_pid
         assert _read_lock_pid(ends_in) == tools[1]._browser_pid
 
 
 @posix_only("a symlink to the profile; Chromium's SingletonLock names the profile's holder")
+@_isolated_launch_test
 def test_a_profile_and_a_link_to_it_are_one_profile_to_the_guard(tmp_path):
     """A launch through a symlink to a profile waits for the launch that has the profile (S18/F1).
 
@@ -267,6 +416,7 @@ def test_a_profile_and_a_link_to_it_are_one_profile_to_the_guard(tmp_path):
 
 @posix_only("Chromium's SingletonLock names the profile's holder; a symlink to a profile")
 @pytest.mark.parametrize("linked", [False, True], ids=["named", "linked"])
+@_isolated_launch_test
 def test_a_variant_and_the_profile_it_also_is_are_one_profile_to_the_guard(tmp_path, linked):
     """A launch that moves on to ``<profile>_1`` holds off one of that directory as a profile.
 
@@ -292,6 +442,7 @@ def test_a_variant_and_the_profile_it_also_is_are_one_profile_to_the_guard(tmp_p
 
 
 @posix_only("Chromium's SingletonLock names the profile's holder")
+@_isolated_launch_test
 def test_a_variant_under_launch_as_a_profile_is_neither_deleted_nor_chosen(tmp_path):
     """A launch leaves ``<profile>_1`` alone while another tool launches it as its profile.
 
@@ -302,24 +453,24 @@ def test_a_variant_under_launch_as_a_profile_is_neither_deleted_nor_chosen(tmp_p
     held where it removes the singleton files, the profile's lock its own.
     """
     base, variant = tmp_path / "data", tmp_path / "data_1"
-    reaped = subprocess.Popen(["true"])
-    reaped.wait()
-    for path, pid in ((base, os.getpid()), (variant, reaped.pid)):  # a live browser's, a dead one's
+    for path, pid in ((base, os.getpid()), (variant, _DEAD_PID)):  # a live browser's, a dead one's
         path.mkdir()
         (path / "SingletonLock").symlink_to(f"testhost-{pid}")
     (variant / "logins").write_text("stored")
     tools = [WebUseTool(user_data_dir=str(path), headless=True) for path in (variant, base)]
-    with _launches(tools) as (launches, opened):
+    with _launches(tools) as (launches, opened, deadline):
         cleanup = WebUseTool._clean_singleton_locks.__code__
         with Pause(cleanup, functools.partial(_cleans, str(variant))) as held:
             launches[0].start()
             assert held.paused.wait(60), "the profile's own launch never reached its cleanup"
             launches[1].start()
-            assert opened[1].wait(120), "the launch of the busy profile found no variant"
+            # Pause expires after 60 s; never spend 120 s claiming this hold is live.
+            assert opened[1].wait(45), "the launch of the busy profile found no variant"
             assert (variant / "logins").exists(), "the profile of a launch under way was deleted"
             assert _read_lock_pid(f"{base}_2") == tools[1]._browser_pid
+            assert not held.expired, "the profile's own launch went on before the other opened"
             held.release()
-            assert opened[0].wait(120)
+            assert opened[0].wait(max(0, deadline - time.monotonic()))
         assert _read_lock_pid(str(variant)) == tools[0]._browser_pid
 
 

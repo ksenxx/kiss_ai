@@ -13,12 +13,11 @@ the settings panel's manual "Git Commit" command and runs
 ``_commit_main_tree`` directly (see
 ``test_settings_git_commit_button.py``).
 
-These tests drive :class:`AgentServer` with real ``git`` state — no
-mocks, no test doubles.  The LLM call for commit-message generation is
-replaced with a deterministic override of the module-level
-``generate_commit_message_from_diff`` function in ``merge_flow``,
-since this is a module-level extension point, not a mock / patch of
-dependency internals.
+These tests drive :class:`AgentServer` with real ``git`` state and a
+real (capturing) printer — no mocks, no test doubles.  The real
+commit-message generator runs with every provider hidden
+(:class:`OfflineFastModel`), so it takes its documented fallback
+subject without leaving the machine.
 """
 
 from __future__ import annotations
@@ -28,10 +27,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import kiss.server.merge_flow as _merge_flow_module
+from kiss.agents.sorcar.commit_message import FALLBACK_SUBJECT
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import wait_for
 from kiss.tests.server.conftest import init_repo, run_git
+from kiss.tests.server.parallel_agent_harness import CapturePrinter, OfflineFastModel
 
 
 class _ServerHarness(unittest.TestCase):
@@ -39,49 +40,28 @@ class _ServerHarness(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         init_repo(self.tmpdir)
-        self.server = AgentServer()
+        self.enterContext(OfflineFastModel())
+        self.printer = CapturePrinter()
+        self.server = AgentServer(self.printer)
         self.server.work_dir = self.tmpdir
-        self.events: list[dict] = []
-        self._orig_gen = _merge_flow_module.generate_commit_message_from_diff
-
-        def capture(event: dict) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        _merge_flow_module.generate_commit_message_from_diff = self._orig_gen
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(agent_state.agent_states.clear)
 
     def _types(self) -> list[str]:
-        return [e["type"] for e in self.events]
+        with self.printer._capture_lock:
+            return [e["type"] for e in self.printer.captured]
 
     def _event(self, type_: str) -> dict:
-        for e in self.events:
-            if e["type"] == type_:
-                return e
-        raise AssertionError(f"No event of type {type_!r}: {self._types()}")
+        events = self.printer.events_of_type(type_)
+        if not events:
+            raise AssertionError(f"No event of type {type_!r}: {self._types()}")
+        return events[0]
 
 
 class TestAutocommitChanges(_ServerHarness):
     """``_commit_main_tree`` stages everything (including untracked),
     generates a commit message, and commits to the current branch."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self._messages: list[str] = []
-
-        def fake_compose(
-            diff_text: str,
-            user_prompt: str | None = None,
-            task_result: str | None = None,
-        ) -> str:
-            self._messages.append(diff_text)
-            return "feat: deterministic test commit"
-
-        _merge_flow_module.generate_commit_message_from_diff = fake_compose  # type: ignore[assignment]
 
     def test_commit_stages_and_commits_tracked_and_untracked(self) -> None:
         Path(self.tmpdir, "seed.txt").write_text("updated seed\n")
@@ -95,14 +75,12 @@ class TestAutocommitChanges(_ServerHarness):
         status = run_git(self.tmpdir, "status", "--porcelain").stdout.strip()
         assert status == ""
         log = run_git(self.tmpdir, "log", "-1", "--pretty=%s").stdout.strip()
-        assert log == "feat: deterministic test commit"
+        assert log == FALLBACK_SUBJECT
         show = run_git(
             self.tmpdir, "show", "--name-only", "--pretty=", "HEAD",
         ).stdout
         assert "seed.txt" in show
         assert "new.txt" in show
-        assert len(self._messages) == 1
-        assert "seed.txt" in self._messages[0] or "new.txt" in self._messages[0]
 
         evt = self._event("autocommit_done")
         assert evt["success"] is True
@@ -148,7 +126,6 @@ class TestAutocommitChanges(_ServerHarness):
         evt = self._event("autocommit_done")
         assert evt["success"] is True
         assert evt["committed"] is False
-        assert self._messages == []
 
     def test_commit_in_non_git_dir_reports_failure(self) -> None:
         non_git = tempfile.mkdtemp()
@@ -186,19 +163,13 @@ class TestRemovedCommandsAreUnknown(_ServerHarness):
         """``autocommitAction`` is live again (the settings panel's
         manual "Git Commit" button) and must not be rejected as an
         unknown command."""
-        import time
-
         before = run_git(self.tmpdir, "rev-parse", "HEAD").stdout.strip()
         self.server._handle_command(
             {"type": "autocommitAction", "tabId": "t1",
              "workDir": self.tmpdir},
         )
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            if any(e["type"] == "autocommit_done" for e in self.events):
-                break
-            time.sleep(0.05)
-        assert "error" not in self._types(), self.events
+        assert wait_for(lambda: bool(self.printer.events_of_type("autocommit_done")), 30.0)
+        assert "error" not in self._types(), self.printer.captured
         evt = self._event("autocommit_done")
         assert evt["success"] is True
         assert evt["committed"] is False

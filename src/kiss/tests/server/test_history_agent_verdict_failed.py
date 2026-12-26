@@ -13,115 +13,120 @@ text, so the panel showed a green tick next to a task the tab strip
 showed as a red cross (seen with ``/machine add ksen@host``, whose
 usage error is reported through ``success=False``).
 
-This test drives the real ``AgentServer._run_task`` with an agent
-whose ``run`` returns the YAML result of such a finish, then asserts
-the ``getHistory`` session carries ``failed: True`` and the ``failed``
-tag; a ``success: true`` run through the same path stays successful.
+The tests run a real ``AgentServer`` and the real agent against a local
+OpenAI-compatible endpoint whose only answer is a ``finish`` tool call
+with the scripted verdict, then assert the ``getHistory`` session
+carries ``failed: True`` and the ``failed`` tag; a ``success: true``
+run through the same path stays successful.
 """
 
 from __future__ import annotations
 
-import re
-import shutil
-import tempfile
-import unittest
-from pathlib import Path
+import threading
+from collections.abc import Iterator
 from typing import Any
 
-from kiss.agents.sorcar import persistence as th
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.persistence import _add_task
-from kiss.core.models.model_info import get_available_models
-from kiss.server import agent_state
-from kiss.server.server import AgentServer
-from kiss.tests.persistence_helpers import close_db
+import pytest
 
+from kiss.agents.sorcar import persistence as th
+from kiss.core.models import model_info
+from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import clear_tab_states
+from kiss.tests.server.parallel_agent_harness import (
+    CapturePrinter,
+    IsolatedKissHome,
+    StandInModelServer,
+    join_task_threads,
+    tool_call_response,
+)
+
+_TAB = "tab-verdict-failed"
+_MODEL = "verdict-failed-local-model"
+_WAIT_S = 90.0
 _SUMMARY = "<p>Expected <code>add &lt;name&gt; &lt;address&gt; [password]</code>.</p>"
 
 
-class TestHistoryAgentVerdictFailed(unittest.TestCase):
-    """``getHistory`` must flag a ``finish(success=False)`` run as failed."""
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-verdict-failed-")
-        self._orig_db_path = th._DB_PATH  # type: ignore[attr-defined]
-        close_db()
-        th._DB_PATH = Path(self.tmpdir) / "history.db"  # type: ignore[attr-defined]
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-
-        def capture(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
-        close_db()
-        th._DB_PATH = self._orig_db_path  # type: ignore[attr-defined]
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _run(self, prompt: str, verdict: str) -> dict[str, Any]:
-        """Run *prompt* through ``_run_task`` with a scripted result.
-
-        Returns the ``getHistory`` session of that task.
-        """
-        available = get_available_models()
-        if not available:
-            self.skipTest("no models available in this environment")
-        work_dir = Path(self.tmpdir) / re.sub(r"[^\w.-]", "_", prompt)
-        work_dir.mkdir()
-        tab_id = f"tab-{prompt}"
-        agent = ChatSorcarAgent("Sorcar")
-        state = agent_state.AgentState(
-            f"state-{prompt}", agent=agent, tab_id=tab_id, server_owned=True,
+@pytest.fixture
+def home(monkeypatch: pytest.MonkeyPatch) -> Iterator[IsolatedKissHome]:
+    """Isolated ``KISS_HOME`` (private history) with a private model registry."""
+    monkeypatch.setenv("KISS_DISABLE_TASK_CLASSIFIER", "1")
+    isolated = IsolatedKissHome("kiss-verdict-failed-")
+    try:
+        isolated.write_config()
+        monkeypatch.setattr(
+            model_info, "USER_MY_MODELS_PATH", isolated.kiss_home / "MY_MODELS.json",
         )
-        agent_state.register(state)
+        clear_tab_states(_TAB)
+        yield isolated
+    finally:
+        clear_tab_states(_TAB)
+        isolated.cleanup()
 
-        def scripted_run(**kwargs: object) -> str:
-            task_id, chat_id = _add_task(prompt)
-            agent._last_task_id = task_id
-            callback = kwargs.get("_on_task_id_allocated")
-            assert callable(callback)
-            callback(task_id, chat_id)
-            return f"success: {verdict}\nsummary: '{_SUMMARY}'\n"
 
-        agent.run = scripted_run  # type: ignore[method-assign, assignment]
-        self.server._run_task({
+def _run(home: IsolatedKissHome, prompt: str, success: str) -> dict[str, Any]:
+    """Run *prompt* on a model that finishes with *success*; return its history session."""
+    lock = threading.Lock()
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: dict[str, Any]) -> dict[str, Any]:
+        with lock:
+            requests.append(request)
+        return tool_call_response(
+            "finish", {"success": success, "summary_in_html": _SUMMARY},
+        )
+
+    endpoint = StandInModelServer(respond)
+    try:
+        error = model_info.save_custom_model(
+            _MODEL, endpoint=endpoint.url, api_key="kiss-test-key",
+        )
+        assert error is None, error
+        printer = CapturePrinter()
+        server = AgentServer(printer=printer)
+        server._cmd_run({
             "type": "run",
+            "tabId": _TAB,
             "prompt": prompt,
-            "tabId": tab_id,
-            "workDir": str(work_dir),
+            "workDir": str(home.repo),
+            "model": _MODEL,
             "useWorktree": False,
             "autoCommit": False,
-            "model": available[0],
+            "useWebTools": False,
+            "classifyTasks": False,
         })
-        self.events.clear()
-        self.server._handle_command({"type": "getHistory"})
-        histories = [e for e in self.events if e.get("type") == "history"]
-        assert histories, "getHistory broadcast no history event"
-        sessions: list[dict[str, Any]] = [
-            s for s in histories[-1]["sessions"] if s["title"] == prompt
-        ]
-        assert sessions, f"no history row for {prompt!r}"
-        return sessions[0]
-
-    def test_finish_success_false_is_failed_in_history(self) -> None:
-        session = self._run("/machine add ksen@host", "false")
-        self.assertTrue(session["failed"])
-        self.assertIn("failed", session["tags"])
-        row = th._get_db().execute(
-            "SELECT result, success FROM task_history WHERE id = ?",
-            (session["task_id"],),
-        ).fetchone()
-        self.assertEqual(row["result"], _SUMMARY)
-        self.assertEqual(row["success"], 0)
-
-    def test_finish_success_true_is_not_failed_in_history(self) -> None:
-        session = self._run("/machine add gcp1 https://host:8787", "true")
-        self.assertFalse(session["failed"])
-        self.assertNotIn("failed", session["tags"])
+        stragglers = join_task_threads(_WAIT_S)
+        assert not stragglers, f"task threads still alive after {_WAIT_S}s: {stragglers}"
+        assert requests, "the agent never called the model"
+        server._handle_command({"type": "getHistory"})
+    finally:
+        endpoint.stop()
+        model_info.delete_custom_model(_MODEL)
+    histories = printer.events_of_type("history")
+    assert len(histories) == 1, histories
+    sessions: list[dict[str, Any]] = [
+        s for s in histories[0]["sessions"] if s["title"] == prompt
+    ]
+    assert len(sessions) == 1, histories[0]["sessions"]
+    return sessions[0]
 
 
-if __name__ == "__main__":
-    unittest.main()
+def _stored(task_id: str) -> tuple[str, int]:
+    """The persisted ``result`` text and ``success`` flag of *task_id*."""
+    row = th._get_db().execute(
+        "SELECT result, success FROM task_history WHERE id = ?", (task_id,),
+    ).fetchone()
+    return row["result"], row["success"]
+
+
+def test_finish_success_false_is_failed_in_history(home: IsolatedKissHome) -> None:
+    session = _run(home, "report a usage error", "false")
+    assert session["failed"] is True
+    assert "failed" in session["tags"]
+    assert _stored(session["task_id"]) == (_SUMMARY, 0)
+
+
+def test_finish_success_true_is_not_failed_in_history(home: IsolatedKissHome) -> None:
+    session = _run(home, "finish successfully", "true")
+    assert session["failed"] is False
+    assert "failed" not in session["tags"]
+    assert _stored(session["task_id"]) == (_SUMMARY, 1)

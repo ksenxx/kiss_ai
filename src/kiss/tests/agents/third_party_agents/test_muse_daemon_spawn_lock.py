@@ -20,13 +20,14 @@ exited between two scans), and by that poll, which also bounds the wait.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import select
-import signal
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -39,12 +40,13 @@ from kiss.agents.third_party_agents.muse_auth.client import (
     _daemon_protocol,
     ensure_daemon,
 )
+from kiss.core.processes import kill_env_marked
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
-    _process_running,
     muse_daemons_of,
     setup_muse_env,
     teardown_muse_env,
 )
+from kiss.tests.conftest import source_pinned_env
 
 _CALLERS = 8
 MUSE_POLICY = {"defaults": {"read": "allow", "write": "ask"}}
@@ -66,6 +68,8 @@ def _record_daemon_starts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pa
     A ``sitecustomize`` first on ``PYTHONPATH`` (inherited by the callers
     and by the daemons they spawn) runs at interpreter start, before the
     daemon can probe the socket and exit, so the record is lossless.
+    This checkout's source follows it, so the callers and daemons run the
+    code under test, not another checkout's editable install.
 
     Args:
         monkeypatch: Sets ``PYTHONPATH`` and the record's path for the test.
@@ -80,8 +84,8 @@ def _record_daemon_starts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pa
     starts = tmp_path / "daemon_starts"
     starts.touch()
     monkeypatch.setenv("MUSE_DAEMON_STARTS", str(starts))
-    inherited = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(site), *inherited]))
+    pinned = source_pinned_env()["PYTHONPATH"]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(site), pinned]))
     return starts
 
 
@@ -141,27 +145,28 @@ def _finished(worker: subprocess.Popen[str] | threading.Thread) -> bool:
     return worker.poll() is not None
 
 
-def _kill_daemons(kiss_home: str) -> None:
-    """SIGKILL any daemon of ``kiss_home`` still alive and wait for it to exit.
+@contextlib.contextmanager
+def _daemons_cleaned_up(kiss_home: str) -> Iterator[None]:
+    """Run the block, then stop the daemon and ``SIGKILL`` every process of ``kiss_home``.
 
     The daemons are grandchildren of pytest (the callers spawned them),
     so the subprocess reaper does not track them, and
     ``teardown_muse_env`` can only stop a daemon that already listens.
-    After a normal run nothing is left; after a failure this removes
-    daemons that never bound or that a killed caller left behind.
+    The forced sweep runs even when that graceful stop fails; it removes
+    daemons that never bound, that a killed caller left behind, or that
+    did not stop.  ``kill_env_marked`` holds each process by a pidfd
+    before matching its environment, so a recycled pid is never signalled.
 
     Args:
-        kiss_home: The ``KISS_HOME`` value that identifies this test's daemons.
+        kiss_home: The ``KISS_HOME`` value that identifies this test's processes.
     """
-    pids = muse_daemons_of(kiss_home)
-    for pid in pids:
+    try:
+        yield
+    finally:
         try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline and any(_process_running(pid) for pid in pids):
-        time.sleep(0.02)
+            teardown_muse_env()
+        finally:
+            kill_env_marked(f"KISS_HOME={kiss_home}")
 
 
 @pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="needs Linux /proc")
@@ -176,34 +181,34 @@ def test_concurrent_callers_spawn_one_daemon(
     # Spawning happens inside the try so a failure while spawning still kills
     # the callers already started, which would otherwise wait on the barrier.
     callers: list[subprocess.Popen[str]] = []
-    try:
-        for _ in range(_CALLERS):
-            callers.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", _CALLER_SCRIPT, str(barrier)],
-                    stdout=subprocess.PIPE,
-                    text=True,
+    with _daemons_cleaned_up(kiss_home):
+        try:
+            for _ in range(_CALLERS):
+                callers.append(
+                    subprocess.Popen(
+                        [sys.executable, "-c", _CALLER_SCRIPT, str(barrier)],
+                        stdout=subprocess.PIPE,
+                        text=True,
+                    )
                 )
-            )
-        deadline = time.monotonic() + _DEADLINE_S
-        for caller in callers:
-            assert caller.stdout is not None
-            remaining = max(0.0, deadline - time.monotonic())
-            assert select.select([caller.stdout], [], [], remaining)[0], "caller never got ready"
-            assert caller.stdout.readline().strip() == "ready"
-        barrier.touch()
-        seen = _watch_daemons(kiss_home, callers)
-        outputs = [caller.communicate(timeout=30)[0] for caller in callers]
-    finally:
-        for caller in callers:
-            if caller.poll() is None:
-                caller.kill()
-            caller.wait()
-            if caller.stdout is not None:
-                caller.stdout.close()
+            deadline = time.monotonic() + _DEADLINE_S
+            for caller in callers:
+                assert caller.stdout is not None
+                remaining = max(0.0, deadline - time.monotonic())
+                ready = select.select([caller.stdout], [], [], remaining)[0]
+                assert ready, "caller never got ready"
+                assert caller.stdout.readline().strip() == "ready"
+            barrier.touch()
+            seen = _watch_daemons(kiss_home, callers)
+            outputs = [caller.communicate(timeout=30)[0] for caller in callers]
+        finally:
+            for caller in callers:
+                if caller.poll() is None:
+                    caller.kill()
+                caller.wait()
+                if caller.stdout is not None:
+                    caller.stdout.close()
         running = _daemon_protocol() == PROTOCOL_VERSION
-        teardown_muse_env()
-        _kill_daemons(kiss_home)
 
     assert all(caller.returncode == 0 for caller in callers), outputs
     assert all(out.strip() == "ok" for out in outputs), outputs
@@ -234,16 +239,18 @@ def test_concurrent_threads_spawn_one_daemon(
         threading.Thread(target=_call_after_barrier, args=(start, errors), daemon=True)
         for _ in range(_CALLERS)
     ]
-    try:
-        for thread in threads:
-            thread.start()
-        seen = _watch_daemons(kiss_home, threads)
-        running = _daemon_protocol() == PROTOCOL_VERSION
-    finally:
-        for thread in threads:
-            thread.join(timeout=30)
-        teardown_muse_env()
-        _kill_daemons(kiss_home)
+    with _daemons_cleaned_up(kiss_home):
+        try:
+            for thread in threads:
+                thread.start()
+            seen = _watch_daemons(kiss_home, threads)
+            running = _daemon_protocol() == PROTOCOL_VERSION
+        finally:
+            # A partial start leaves the started threads at the barrier: abort it.
+            start.abort()
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join(timeout=30)
 
     assert errors == []
     assert running
@@ -268,12 +275,9 @@ def test_the_daemon_takes_no_code_from_the_working_directory(
     planted.mkdir(parents=True)
     (planted / "__init__.py").write_text(f"open({str(marker)!r}, 'w').close()\n")
     monkeypatch.chdir(planted.parent)
-    try:
+    with _daemons_cleaned_up(kiss_home):
         ensure_daemon()
         running = _daemon_protocol() == PROTOCOL_VERSION
-    finally:
-        teardown_muse_env()
-        _kill_daemons(kiss_home)
 
     assert not marker.exists(), "the daemon imported the planted kiss package"
     assert running

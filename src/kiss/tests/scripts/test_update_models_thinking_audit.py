@@ -18,10 +18,9 @@ today must stay behind :func:`kiss.scripts.update_models.detect_thinking_level`'
 gate, with zero network activity, and every family the gate lets
 through must dispatch to a scale (via
 :func:`kiss.scripts.update_models._thinking_scale_for`) whose top rung
-matches vendor documentation — plus the positive path for the three
-newer families (Grok effort, GLM-5.2, gpt-oss): catalog-shape
-lock-ins, descending-probe fallback behavior, and wire-shape tests
-that verify ``reasoning_effort`` reaches the outgoing request payload.
+matches vendor documentation — plus the descending-probe fallback
+behavior of the newer families (Grok effort, GLM-5.2) and of OpenAI's
+own models.
 
 The four gaps identified during the November 2026 audit
 (``reports/reasoning_effort_alias_audit.html``) — A: xAI Grok effort
@@ -43,18 +42,31 @@ attempt — no real HTTP is issued in any of these tests.
 
 from __future__ import annotations
 
+import dataclasses
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
 
+from kiss.tests.core.models.openai_sse_harness import (
+    Reply,
+    Request,
+    ScriptedOpenAIServer,
+    delta_chunk,
+    responses_event,
+)
 from kiss.tests.core.models.test_update_models_thinking_audit import ALL_LEVELS, MOONSHOT_LEVELS
+from kiss.tests.core.test_update_models_thinking_audit import (
+    _v2_response,
+    _wire_effort,
+)
 
 # Levels expected on the five vendor scale shapes supported by
 # ``update_models.py`` (OpenAI, Moonshot, Grok effort, Grok-3-mini,
 # GLM-5.2).  Kept in sync with the module constants so a refactor that
 # renames or reorders them is caught here immediately.
 OPENAI_LEVELS = ("low", "medium", "high", "xhigh")
-GROK_3_MINI_LEVELS = ("low", "high")
 
 
 # ---------------------------------------------------------------------------
@@ -62,38 +74,66 @@ GROK_3_MINI_LEVELS = ("low", "high")
 # ---------------------------------------------------------------------------
 
 
-class _RecordingModelStub:
-    """Stand-in for ``kiss.core.models.model_info.model``.
+class _EffortEndpoint:
+    """Responder of a local vendor endpoint that accepts only some effort levels.
 
-    Records every ``(model_name, model_config)`` invocation into
-    :attr:`calls` and then raises ``RuntimeError`` so the probe loop's
-    ``except Exception`` swallows the call.  The recording lets a test
-    assert whether the gate in ``detect_thinking_level`` reached the
-    probe at all — an empty ``calls`` list means the gate held; a
-    non-empty list means the gate leaked.
+    A request whose effort (``reasoning_effort`` on Chat Completions,
+    ``reasoning.effort`` on ``/v1/responses``) is outside :attr:`accepted`
+    gets the vendors' HTTP 400; every other request gets a streamed "hello"
+    answer in the transport's shape (the probe always streams).
     """
 
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
+    def __init__(self, accepted: tuple[str, ...]) -> None:
+        self.accepted = accepted
 
-    def __call__(self, model_name: str, **kwargs: Any) -> Any:
-        self.calls.append({"model_name": model_name, "kwargs": kwargs})
-        raise RuntimeError("gate leaked; stub refuses to make network calls")
+    def __call__(self, request: Request) -> Reply:
+        """Answer *request* with a completion, or a 400 for a refused effort."""
+        effort = _wire_effort(request)
+        if effort and effort not in self.accepted:
+            error = {
+                "message": f"Invalid value for reasoning_effort: {effort}",
+                "type": "invalid_request_error",
+                "param": "reasoning_effort",
+            }
+            return Reply(status=400, json_body={"error": error})
+        model_id = request.body.get("model", "")
+        if request.path.endswith("/responses"):
+            done = {"response": _v2_response(model_id)}
+            return Reply(sse_chunks=[responses_event("response.completed", done)])
+        text = delta_chunk("chatcmpl-wire", model_id, {"content": "hello"}, "stop")
+        return Reply(sse_chunks=[text, b"data: [DONE]\n\n"])
 
 
-@pytest.fixture
-def gate_probe(monkeypatch: pytest.MonkeyPatch) -> _RecordingModelStub:
-    """Patch model factory so ``detect_thinking_level`` cannot touch the wire.
+@contextmanager
+def _effort_wire(
+    monkeypatch: pytest.MonkeyPatch, accepted: tuple[str, ...] = ()
+) -> Iterator[ScriptedOpenAIServer]:
+    """Serve every HTTP route a probe can take from one local endpoint.
 
-    Any test using this fixture must assert on ``gate_probe.calls`` to
-    document its expectation about whether the gate should have admitted
-    the model or short-circuited.
+    The ``openrouter`` and ``openai`` vendors and the Gemini SDK are pointed
+    at a :class:`ScriptedOpenAIServer` answering through
+    :class:`_EffortEndpoint`, with dummy keys: the real factory, adapters,
+    SDKs and sockets carry each probe, and ``server.requests`` is what left.
+    Loopback is exempted from every ambient proxy, which would otherwise
+    swallow the probes and leave ``server.requests`` empty.
     """
-    stub = _RecordingModelStub()
-    monkeypatch.setattr("kiss.core.models.model_info.model", stub)
-    return stub
+    from kiss.core import config as config_module
+    from kiss.core.models import model_info
+    from kiss.tests.scripts.test_update_models_decisions import _loopback_bypass
 
+    for name, value in _loopback_bypass().items():
+        monkeypatch.setenv(name, value)
 
+    with ScriptedOpenAIServer(_EffortEndpoint(accepted)) as server:
+        providers = tuple(
+            dataclasses.replace(p, base_url=server.base_url)
+            for p in model_info.OPENAI_COMPATIBLE_PROVIDERS
+        )
+        monkeypatch.setattr(model_info, "OPENAI_COMPATIBLE_PROVIDERS", providers)
+        for key in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+            monkeypatch.setattr(config_module.DEFAULT_CONFIG, key, "test-key", raising=False)
+        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", server.base_url.removesuffix("/v1"))
+        yield server
 
 
 # ---------------------------------------------------------------------------
@@ -226,87 +266,32 @@ class TestDetectThinkingLevelGateHolds:
     @pytest.mark.parametrize(
         "name",
         [
+            # OpenRouter-routed Claude and the Claude Code CLI.  Direct ``claude-*``
+            # keys are probed: ``AnthropicModel`` maps the effort to ``output_config``.
             "openrouter/anthropic/claude-opus-4",
             "openrouter/~anthropic/claude-latest",
             "cc/opus",
             "cc/sonnet",
             "cc/haiku",
-        ],
-    )
-    def test_openrouter_anthropic_and_claude_code_are_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """OpenRouter-routed Claude and the Claude Code CLI are never probed.
-
-        Direct ``claude-*`` keys ARE probed (``AnthropicModel`` maps
-        ``reasoning_effort`` to ``output_config.effort``); see
-        :class:`TestAnthropicEffortLadder`.
-        """
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
+            # OpenRouter answers 200 at every level for OpenAI models: the listing
+            # has the ladder.
             "openrouter/openai/gpt-6.3-astra",
             "openrouter/openai/gpt-oss-120b",
             "openrouter/~openai/gpt-sol-latest",
-        ],
-    )
-    def test_openrouter_openai_routes_are_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """OpenRouter answers 200 at every level for OpenAI models: the listing has the ladder."""
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
+            # OpenRouter Google routes.  Direct ``gemini-*`` keys, ``-pro`` included,
+            # are probed (``test_thinking_probe_runs_for_gemini_pro_models``).
             "openrouter/google/gemini-3.6-pro",
             "openrouter/google/gemini-3.6-flash",
             "openrouter/~google/gemini-latest",
-        ],
-    )
-    def test_openrouter_google_routes_are_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """OpenRouter Google routes are never probed with effort.
-
-        Direct ``gemini-*`` keys ARE probed, their ``-pro`` models included: see
-        ``test_thinking_probe_runs_for_gemini_pro_models``.
-        """
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
+            # Codex CLI routes set the effort through ``model_reasoning_effort``,
+            # not per call.
             "codex/gpt-5.5",
             "codex/gpt-5.6-sol",
             "codex/default",
             "codex/codex-auto-review",
-        ],
-    )
-    def test_codex_cli_routes_are_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """Codex CLI routes control reasoning via ``model_reasoning_effort``,
-        not per-call — must not be probed."""
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
+            # Kimi K2.x uses ``thinking.type`` and v1 has no thinking.  The OpenRouter
+            # spellings share K3's prefix but stay behind ``_is_kimi_k3_family``: a
+            # gateway that drops ``reasoning_effort`` would fake a level.
             "kimi-k2-0905-preview",
             "kimi-k2-thinking",
             "kimi-k2.5",
@@ -323,27 +308,7 @@ class TestDetectThinkingLevelGateHolds:
             "moonshotai/Kimi-K2.7-Code",
             "openrouter/moonshotai/kimi-k2-thinking",
             "openrouter/moonshotai/kimi-k2-instruct-0905",
-        ],
-    )
-    def test_moonshot_non_k3_are_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """Kimi K2.x uses ``thinking.type``, v1 has no thinking.
-
-        The OpenRouter spellings share the ``openrouter/moonshotai/``
-        prefix with K3 but must stay behind the K3-only guard
-        ``_is_kimi_k3_family`` — probing them through a gateway that
-        silently drops ``reasoning_effort`` would fabricate a phantom
-        level in the catalog.
-        """
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
+            # DeepSeek R1 thinks inside ``<think>`` blocks: no effort selector.
             "deepseek-ai/DeepSeek-R1",
             "deepseek-ai/DeepSeek-R1-0528",
             "deepseek-ai/DeepSeek-R1-0528-tput",
@@ -355,22 +320,8 @@ class TestDetectThinkingLevelGateHolds:
             "deepseek-ai/DeepSeek-V4-Pro",
             "openrouter/deepseek/deepseek-r1",
             "openrouter/deepseek/deepseek-v3.1",
-        ],
-    )
-    def test_deepseek_r1_and_v3_family_are_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """DeepSeek R1 emits chain-of-thought inside ``<think>`` blocks in the
-        completion; there is no ``reasoning_effort`` selector.  ``-pro``
-        entries are also caught by the substring filter."""
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
+            # Qwen takes ``enable_thinking`` + ``thinking_budget``, never an effort
+            # enum; the entries free of ``-pro``/``-max`` markers stay out too.
             "Qwen/Qwen3-235B-A22B-Thinking-2507",
             "Qwen/Qwen3-Next-80B-A3B-Thinking",
             "Qwen/Qwen3.5-397B-A17B",
@@ -385,25 +336,8 @@ class TestDetectThinkingLevelGateHolds:
             "openrouter/qwen/qwen3.7-plus",
             "openrouter/qwen/qwen3-max-thinking",
             "openrouter/qwen/qwen3-vl-8b-thinking",
-        ],
-    )
-    def test_qwen_thinking_family_is_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """Alibaba Qwen uses ``enable_thinking`` + ``thinking_budget``, never
-        an effort enum.  OpenRouter's Qwen models do not advertise
-        ``supported_efforts`` in ``/api/v1/models``.  The ``-pro`` and
-        ``-max`` substring filters also help exclude some of these but
-        even the entries free of those markers must stay gated out."""
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None, name
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            # Boolean-only Grok models — must never be probed for effort.
+            # Boolean-only Grok models.  Only the effort family (grok-4.5, grok-4.3,
+            # grok-3-mini) is probed; never add it here.
             "openrouter/x-ai/grok-4",
             "openrouter/x-ai/grok-4-fast",
             "openrouter/x-ai/grok-4-fast-reasoning",
@@ -421,27 +355,6 @@ class TestDetectThinkingLevelGateHolds:
             "openrouter/x-ai/grok-beta",
             "openrouter/x-ai/grok-vision-beta",
             "openrouter/~x-ai/grok-latest",
-        ],
-    )
-    def test_grok_non_effort_models_are_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """Grok models with only ``reasoning.enabled`` boolean, or no reasoning
-        control at all, must never be probed with ``reasoning_effort``.
-
-        This test locks in that even with Grok effort family gating in
-        place (Gap A landed: ``grok-4.5``, ``grok-4.3``, ``grok-3-mini``),
-        the boolean-only siblings stay out — this parametrization must
-        NOT be extended to include the effort-family models.
-        """
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
             # Every GLM other than 5.2: thinking.type boolean only, no ladder.
             "glm-4-32b-0414-128k",
             "glm-4.5",
@@ -467,24 +380,6 @@ class TestDetectThinkingLevelGateHolds:
             "openrouter/z-ai/glm-5-turbo",
             "openrouter/z-ai/glm-5.1",
             "openrouter/z-ai/glm-5v-turbo",
-        ],
-    )
-    def test_non_5_2_glm_family_is_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """Every GLM except 5.2 uses only ``thinking.type: enabled/disabled``.
-
-        Must stay gated out now that Gap B has landed (only 5.2 got
-        effort-family gating).
-        """
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None, name
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
             # Llama/Mistral/Meta/Nvidia families — no effort surface.
             "meta-llama/Llama-3-70b-chat-hf",
             "meta-llama/Llama-3.1-405B-Instruct",
@@ -507,21 +402,8 @@ class TestDetectThinkingLevelGateHolds:
             "openrouter/microsoft/phi-4",
             "openrouter/meta/llama-4",
             "openrouter/inception/mercury",
-        ],
-    )
-    def test_generic_non_reasoning_families_are_gated_out(
-        self, gate_probe: _RecordingModelStub, name: str
-    ) -> None:
-        """The long-tail of non-reasoning models."""
-        import kiss.scripts.update_models as mod
-
-        assert mod.detect_thinking_level(name) is None, name
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            # Name filters: OpenAI's -pro models, chat-latest, -image
+            # Name filters: OpenAI's -pro models, chat-latest and -image, documented
+            # to reject ``reasoning_effort``.
             "gpt-5.5-chat-latest",
             "gpt-image-2",
             "openrouter/openai/gpt-image-2",
@@ -530,354 +412,75 @@ class TestDetectThinkingLevelGateHolds:
             "openrouter/openai/o3-pro",
         ],
     )
-    def test_name_filters_stay_effective(
-        self, gate_probe: _RecordingModelStub, name: str
+    def test_gated_out_models_are_never_probed(
+        self, monkeypatch: pytest.MonkeyPatch, name: str
     ) -> None:
-        """OpenAI's ``-pro`` models and the ``chat-latest`` and ``-image``
-        variants are documented to reject ``reasoning_effort``: never probed.
+        """No probe request leaves for a route without a per-call effort ladder.
+
+        The endpoint accepts every level, so a leaked probe would also return
+        one.  The names no vendor routes any more (direct Moonshot, z-ai and
+        Together spellings) and the CLI routes (``cc/``, ``codex/``) cannot
+        send HTTP at all: for them the check is that the answer is ``None``.
         """
         import kiss.scripts.update_models as mod
 
-        assert mod.detect_thinking_level(name) is None, name
-        assert gate_probe.calls == [], f"Gate leaked for {name}"
+        with _effort_wire(monkeypatch, ALL_LEVELS) as server:
+            assert mod.detect_thinking_level(name) is None, name
+            assert server.requests == [], f"Gate leaked for {name}"
 
 
 # ---------------------------------------------------------------------------
-# Catalog-shape lock-ins — freeze the *current* correct on-disk state so a
-# regression in ``update_models.py`` or a bad JSON hand-edit doesn't
-# silently lose aliases.
+# Probe fallback over the wire.  The local endpoint refuses the levels
+# outside ``accepted`` with HTTP 400, as the vendors do; the requests it
+# received pin the descending order, the stop on the first success and
+# each family's scale.  The Grok rows are gap A of the audit, the GLM-5.2
+# rows gap B (gaps C and D: the Together route is gone, and the
+# OpenRouter ``gpt-oss`` aliases are read off the listing).
 # ---------------------------------------------------------------------------
 
 
-
-
-# ---------------------------------------------------------------------------
-# Audit-gap lock-ins.  Each of the four gaps (A/B/C/D) identified in
-# ``reports/reasoning_effort_alias_audit.html`` §2 was fixed in a follow-up
-# to the audit and is now pinned by a positive assertion (except C, whose
-# Together route was removed from the product).  These tests
-# started life as strict expected-failure tripwires (see git history at
-# the audit-landing commit) — the moment the gap fix landed each
-# tripwire started passing, which under strict mode forced the fixer
-# to promote the assertions to plain positives.  Keeping the same test
-# names lets ``git log`` follow the transition.
-# ---------------------------------------------------------------------------
-
-
-class TestAuditGapTripwires:
-    """Positive lock-ins for the four audit gaps, now fixed.
-
-    Each docstring still records the gap letter (A/B/C/D) from the audit
-    report so a bisector can jump straight to the corresponding
-    recommended-fix section.
-    """
-
-    def test_gap_a_grok_effort_family_admitted_to_probe(
-        self, gate_probe: _RecordingModelStub, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Post-fix: ``detect_thinking_level`` for grok-4.5 / grok-4.3
-        must reach the probe (recorded in ``gate_probe.calls``)."""
-        import kiss.scripts.update_models as mod
-
-        # Also stub out the probe attachments helper so it doesn't try to
-        # go read any image file — the gate is the only thing under test.
-        monkeypatch.setattr(mod, "_probe_attachments", lambda name: {})
-        mod.detect_thinking_level("openrouter/x-ai/grok-4.5")
-        mod.detect_thinking_level("openrouter/x-ai/grok-4.3")
-        # Both should have been sent to the probe loop.
-        recorded = [c["model_name"] for c in gate_probe.calls]
-        assert "openrouter/x-ai/grok-4.5" in recorded
-        assert "openrouter/x-ai/grok-4.3" in recorded
-
-    def test_gap_a_grok_3_mini_uses_two_level_scale(self) -> None:
-        """Post-fix: ``_thinking_scale_for("openrouter/x-ai/grok-3-mini")``
-        must return the 2-level ladder ``("low", "high")`` — not the
-        default OpenAI ladder — because grok-3-mini rejects ``medium``.
-        """
-        import kiss.scripts.update_models as mod
-
-        scale = mod._thinking_scale_for("openrouter/x-ai/grok-3-mini")
-        assert scale == ("low", "high"), (
-            f"grok-3-mini must use ('low','high'); got {scale!r}"
-        )
-        assert scale == mod._thinking_scale_for(
-            "openrouter/x-ai/grok-3-mini-beta"
-        ), "grok-3-mini-beta must share the same 2-level scale as grok-3-mini"
-
-    def test_gap_a_grok_4_5_uses_three_level_scale(self) -> None:
-        """Post-fix: grok-4.5 / grok-4.3 use ``('low','medium','high')``
-        — never ``xhigh`` (xAI's ladder tops at ``high``), never ``max``."""
-        import kiss.scripts.update_models as mod
-
-        for name in (
-            "openrouter/x-ai/grok-4.5",
-            "openrouter/x-ai/grok-4.3",
-        ):
-            scale = mod._thinking_scale_for(name)
-            assert scale == ("low", "medium", "high"), (
-                f"{name!r} must use ('low','medium','high'); got {scale!r}"
-            )
-
-    def test_gap_b_glm_5_2_admitted_to_probe(
-        self, gate_probe: _RecordingModelStub, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Post-fix: ``detect_thinking_level`` for GLM-5.2 must reach the probe."""
-        import kiss.scripts.update_models as mod
-
-        monkeypatch.setattr(mod, "_probe_attachments", lambda name: {})
-        mod.detect_thinking_level("openrouter/z-ai/glm-5.2")
-        recorded = [c["model_name"] for c in gate_probe.calls]
-        assert "openrouter/z-ai/glm-5.2" in recorded
-
-    def test_gap_b_glm_5_2_uses_two_level_scale(self) -> None:
-        """Post-fix: ``_thinking_scale_for`` on the GLM-5.2 key returns the
-        2-level ``('high', 'max')`` scale — never the OpenAI ladder."""
-        import kiss.scripts.update_models as mod
-
-        name = "openrouter/z-ai/glm-5.2"
-        scale = mod._thinking_scale_for(name)
-        assert scale == ("high", "max"), (
-            f"{name!r} must use ('high', 'max'); got {scale!r}"
-        )
-
-    def test_gap_b_only_5_2_admitted_other_glms_still_gated_out(
-        self, gate_probe: _RecordingModelStub, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Post-fix: GLM-5.2 admitted, every other GLM still gated out."""
-        import kiss.scripts.update_models as mod
-
-        monkeypatch.setattr(mod, "_probe_attachments", lambda name: {})
-        # First: confirm 5.2 gets in.
-        mod.detect_thinking_level("openrouter/z-ai/glm-5.2")
-        recorded_before = [c["model_name"] for c in gate_probe.calls]
-        assert "openrouter/z-ai/glm-5.2" in recorded_before
-
-        # Then: confirm every other GLM still gated out.
-        gate_probe.calls.clear()
-        for other in (
-            "zai-org/GLM-4.6",
-            "zai-org/GLM-4.7",
-            "zai-org/GLM-5",
-            "zai-org/GLM-5.1",
-            "openrouter/z-ai/glm-4.5",
-            "openrouter/z-ai/glm-4.6",
-            "openrouter/z-ai/glm-4.7",
-            "openrouter/z-ai/glm-5",
-            "openrouter/z-ai/glm-5.1",
-            "openrouter/z-ai/glm-5v-turbo",
-        ):
-            assert mod.detect_thinking_level(other) is None, other
-        assert gate_probe.calls == [], (
-            "Non-5.2 GLMs must not reach the probe after gap B fix"
-        )
-
-
-
-# ---------------------------------------------------------------------------
-# Catalog-shape lock-ins for the newer effort families (Grok 4.5/4.3,
-# GLM-5.2, gpt-oss).  Same pattern as the Kimi K3 lock-ins above:
-# exact-alias existence, byte-for-byte field parity with the base aside
-# from ``thinking`` / ``alias_of``, and no off-scale suffixes.
-# ---------------------------------------------------------------------------
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Probe fallback behavior — successful-probe tests through the real
-# ``detect_thinking_level`` loop with a controllable model factory.  The
-# stub accepts a configurable set of levels: accepted levels return a
-# model whose ``generate()`` succeeds, everything else raises (like a
-# vendor HTTP 400).  This locks in both the descending probe order and
-# the stop-on-first-success semantics for every new vendor scale.
-# ---------------------------------------------------------------------------
-
-
-class _StubProbeModel:
-    """Minimal model object returned by :class:`_ProbeFactoryStub`."""
-
-    def initialize(self, *args: Any, **kwargs: Any) -> None:
-        """Accept any prompt/attachments without doing anything."""
-
-    def generate(self) -> tuple[str, Any]:
-        """Return a non-empty completion so the probe records a success."""
-        return "hello", None
-
-
-class _ProbeFactoryStub:
-    """``create_model`` stand-in whose success depends on the effort level.
-
-    Records the ``reasoning_effort`` of every probe attempt in
-    :attr:`attempts` (in call order).  When the level is in
-    ``accepted_levels`` the returned model generates successfully;
-    otherwise the factory raises, emulating a vendor HTTP 400 for an
-    unsupported level (``detect_thinking_level`` treats any exception as
-    a rejection and walks down the scale).
-    """
-
-    def __init__(self, accepted_levels: tuple[str, ...] = ()) -> None:
-        self.accepted_levels = accepted_levels
-        self.attempts: list[str] = []
-
-    def __call__(self, model_name: str, **kwargs: Any) -> _StubProbeModel:
-        level = str((kwargs.get("model_config") or {}).get("reasoning_effort"))
-        self.attempts.append(level)
-        if level in self.accepted_levels:
-            return _StubProbeModel()
-        raise RuntimeError(f"reasoning_effort={level!r} rejected by test stub")
-
-
-def _probe_with_stub(
+@pytest.mark.parametrize(
+    ("name", "model_config", "accepted", "level", "attempts"),
+    [
+        # Grok effort family (3-level: low, medium, high).
+        ("openrouter/x-ai/grok-4.5", None, ("high",), "high", ["high"]),
+        ("openrouter/x-ai/grok-4.3", None, ("high",), "high", ["high"]),
+        ("openrouter/x-ai/grok-4.5", None, ("medium",), "medium", ["high", "medium"]),
+        ("openrouter/x-ai/grok-4.5", None, (), None, ["high", "medium", "low"]),
+        # grok-3-mini (2-level: low, high): xAI rejects ``medium``.
+        ("openrouter/x-ai/grok-3-mini", None, ("high",), "high", ["high"]),
+        ("openrouter/x-ai/grok-3-mini-beta", None, (), None, ["high", "low"]),
+        # GLM-5.2 (2-level: high, max).
+        ("openrouter/z-ai/glm-5.2", None, ("max",), "max", ["max"]),
+        ("openrouter/z-ai/glm-5.2", None, ("high",), "high", ["max", "high"]),
+        ("openrouter/z-ai/glm-5.2", None, (), None, ["max", "high"]),
+        # OpenAI asks for ``max`` over /v1/responses only.  The route is pinned in
+        # the config, so a catalog without the model's Responses flag
+        # (``KISS_MODEL_INFO_PATH``, a user overlay) cannot drop ``max``.
+        (
+            "gpt-6.3-astra",
+            {"use_responses_api": True},
+            ("low",),
+            "low",
+            ["max", "xhigh", "high", "medium", "low"],
+        ),
+        # No Responses flag in the catalog: Chat Completions, which has no ``max``.
+        ("gpt-7-unlisted", None, ("low", "medium", "high", "max"), "high", ["xhigh", "high"]),
+    ],
+)
+def test_probe_walks_the_vendor_scale_down(
     monkeypatch: pytest.MonkeyPatch,
-    model_name: str,
-    accepted_levels: tuple[str, ...],
-) -> tuple[str | None, list[str]]:
-    """Run ``detect_thinking_level`` against a controllable probe stub.
-
-    Returns the detected level and the ordered list of levels attempted.
-    """
+    name: str,
+    model_config: dict[str, Any] | None,
+    accepted: tuple[str, ...],
+    level: str | None,
+    attempts: list[str],
+) -> None:
+    """Each request carries the base model and the next lower level of its scale."""
     import kiss.scripts.update_models as mod
 
-    stub = _ProbeFactoryStub(accepted_levels)
-    monkeypatch.setattr("kiss.core.models.model_info.model", stub)
-    monkeypatch.setattr(mod, "_probe_attachments", lambda name: None)
-    return mod.detect_thinking_level(model_name), stub.attempts
-
-
-class TestProbeFallbackBehavior:
-    """``detect_thinking_level`` walks each new vendor scale descending."""
-
-    # --- Grok effort family (3-level: low, medium, high) -----------------
-
-    def test_grok_4_5_accepts_high_stops_immediately(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Top level accepted → returns 'high' after a single attempt."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "openrouter/x-ai/grok-4.5", accepted_levels=("high",)
-        )
-        assert level == "high"
-        assert attempts == ["high"], (
-            "The probe must try the top of the Grok scale first and stop "
-            f"on success; attempted {attempts}"
-        )
-
-    def test_grok_4_5_falls_back_to_medium(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """'high' rejected, 'medium' accepted → returns 'medium'."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "openrouter/x-ai/grok-4.5", accepted_levels=("medium",)
-        )
-        assert level == "medium"
-        assert attempts == ["high", "medium"], (
-            f"The probe must walk high → medium and stop; attempted {attempts}"
-        )
-
-    def test_grok_4_5_all_rejected_walks_full_scale(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Everything rejected → None after exactly high, medium, low."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "openrouter/x-ai/grok-4.5", accepted_levels=()
-        )
-        assert level is None
-        assert attempts == ["high", "medium", "low"], (
-            "Every level of the Grok scale (and only those) must be tried "
-            f"in descending order; attempted {attempts}"
-        )
-
-    # --- grok-3-mini (2-level: low, high — no medium!) --------------------
-
-    def test_grok_3_mini_accepts_high_never_tries_medium(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """grok-3-mini top level accepted → 'high' with a single attempt."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "openrouter/x-ai/grok-3-mini", accepted_levels=("high",)
-        )
-        assert level == "high"
-        assert attempts == ["high"]
-
-    def test_grok_3_mini_all_rejected_skips_medium(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The 2-level mini scale must be honored: high, low — NO medium."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "openrouter/x-ai/grok-3-mini-beta", accepted_levels=()
-        )
-        assert level is None
-        assert attempts == ["high", "low"], (
-            "grok-3-mini must never be probed with 'medium' (the API "
-            f"rejects it); attempted {attempts}"
-        )
-        assert "medium" not in attempts
-
-    # --- GLM-5.2 (2-level: high, max) --------------------------------------
-
-    def test_glm_5_2_accepts_max_stops_immediately(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Top level 'max' accepted → returns 'max' after one attempt."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "openrouter/z-ai/glm-5.2", accepted_levels=("max",)
-        )
-        assert level == "max"
-        assert attempts == ["max"], (
-            f"The probe must try GLM-5.2's top level 'max' first; attempted {attempts}"
-        )
-
-    def test_glm_5_2_falls_back_to_high(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """'max' rejected, 'high' accepted → returns 'high'."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "openrouter/z-ai/glm-5.2", accepted_levels=("high",)
-        )
-        assert level == "high"
-        assert attempts == ["max", "high"]
-
-    def test_glm_5_2_all_rejected_never_tries_low_or_medium(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Everything rejected → None after exactly max, high (no low/medium)."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "openrouter/z-ai/glm-5.2", accepted_levels=()
-        )
-        assert level is None
-        assert attempts == ["max", "high"], (
-            "GLM-5.2's scale is exactly (high, max); 'low' and 'medium' "
-            f"must never be probed; attempted {attempts}"
-        )
-
-    # --- OpenAI's own models (five levels; ``max`` over /v1/responses only) ---
-
-    def test_openai_on_the_responses_route_walks_down_from_max(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Only 'low' accepted → full descending walk down the OpenAI ladder."""
-        level, attempts = _probe_with_stub(monkeypatch, "gpt-6.3-astra", accepted_levels=("low",))
-        assert level == "low"
-        assert attempts == ["max", "xhigh", "high", "medium", "low"]
-
-    def test_openai_on_chat_completions_is_not_asked_for_max(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A model the catalog has no Responses flag for starts at xhigh: Chat has no max."""
-        level, attempts = _probe_with_stub(
-            monkeypatch, "gpt-7-unlisted", accepted_levels=("low", "medium", "high", "max")
-        )
-        assert level == "high"
-        assert attempts == ["xhigh", "high"]
-
-
-# ---------------------------------------------------------------------------
-# Wire-shape tests — one per vendor route.  A real ``generate()`` through
-# each new family's catalog alias must carry the base model id and the
-# alias's ``reasoning_effort`` in the outgoing request payload.  Mirrors
-# the in-process endpoint-emulator pattern of
-# ``test_update_models_moonshot_thinking.py``: only provider ``base_url``
-# constants and API keys are redirected; the code under test (catalog
-# alias resolution, ``OpenAICompatibleModel`` request building, HTTP
-# transport) runs unmodified.
-# ---------------------------------------------------------------------------
+    with _effort_wire(monkeypatch, accepted) as server:
+        assert mod.detect_thinking_level(name, model_config) == level
+        sent = server.requests
+    assert [_wire_effort(request) for request in sent] == attempts
+    assert {request.body["model"] for request in sent} == {name.removeprefix("openrouter/")}

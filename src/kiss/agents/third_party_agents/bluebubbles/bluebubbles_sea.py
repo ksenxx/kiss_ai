@@ -37,6 +37,7 @@ from kiss.core.config import kiss_home
 
 _BB_DIR = kiss_home() / "third_party_agents" / "bluebubbles"
 _MAX_PAGE = 1000  # the longest page a BlueBubbles message query serves; a longer one is refused
+_MAX_GROUP = 10 * _MAX_PAGE  # the most messages of one millisecond a poll reads
 
 _PLATFORM_ERROR = json.dumps(
     {
@@ -315,7 +316,9 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
         returned whole, by one poll, however much longer than ``limit``
         it is.  Returns the messages (oldest first) filtered to
         ``channel_id`` and the max ``dateCreated`` returned as the new
-        cursor; a refused request returns nothing and keeps the cursor.
+        cursor; a refused request returns nothing and keeps the cursor,
+        and so does a group that has not ended after ``_MAX_GROUP``
+        messages (a server that serves a full page at any offset).
         """
         try:
             cursor = int(float(oldest)) if oldest not in ("", "0") else 0
@@ -323,6 +326,8 @@ class BlueBubblesChannelBackend(ToolMethodBackend):
             while cursor and len(page) == limit and _created(rows[0]) == _created(rows[-1]):
                 # One millisecond fills every page so far: the page after
                 # them, as long as all of them, shows where that group ends.
+                if len(rows) >= _MAX_GROUP:
+                    raise RuntimeError("The messages of one millisecond do not end")
                 limit = min(len(rows), _MAX_PAGE)
                 page = self._message_page(channel_id, cursor, limit, len(rows))
                 rows = rows + page

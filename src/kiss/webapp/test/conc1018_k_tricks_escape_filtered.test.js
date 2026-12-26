@@ -75,6 +75,18 @@ function main() {
   const back = editorOf(doc);
   assert.ok(back, 'the editor row is back');
   assert.strictEqual(back.value, 'My unsaved draft');
+
+  // The editor of a closed promptlet sheet is no popup of Settings:
+  // Escape in Settings closes Settings.
+  click(win, doc.getElementById('tricks-panel-close'));
+  const settings = doc.getElementById('settings-panel');
+  click(win, doc.getElementById('settings-row'));
+  assert.ok(settings.classList.contains('open'));
+  escape(win, doc.getElementById('cfg-max-budget'));
+  assert.ok(
+    !settings.classList.contains('open'),
+    'BUG: a hidden promptlet editor kept Settings open',
+  );
   win.close();
   console.log(
     '  ok - Escape closes the promptlet sheet when its editor is filtered out',

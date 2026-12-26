@@ -21,10 +21,13 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import subprocess
+import sys
 
 import pytest
 
 from kiss.scripts import make_chat_sounds as sounds
+from kiss.tests.conftest import source_pinned_env
 
 
 def _rms(samples: list[float]) -> float:
@@ -190,4 +193,10 @@ def test_main_refuses_without_the_encoder(capsys: pytest.CaptureFixture[str]) ->
     before = [out.read_bytes() for out in outs]
     assert sounds.main() == 1
     assert "uv run --with lameenc" in capsys.readouterr().err
+    # Run as a script, it is the module of this name that refuses.
+    script = subprocess.run(
+        [sys.executable, "-m", "kiss.scripts.make_chat_sounds"],
+        capture_output=True, text=True, timeout=120, env=source_pinned_env(),
+    )
+    assert script.returncode == 1 and "uv run --with lameenc" in script.stderr
     assert [out.read_bytes() for out in outs] == before

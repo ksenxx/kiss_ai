@@ -14,6 +14,7 @@ from __future__ import annotations
 import _thread
 import contextlib
 import enum
+import errno
 import functools
 import hashlib
 import logging
@@ -32,9 +33,10 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_IMODE, S_ISDIR, S_ISLNK, S_ISREG
 from typing import IO, Any
 
+from kiss.agents.sorcar import project_files
 from kiss.core import guest, singularity
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.html_to_markdown import html_to_markdown
@@ -175,38 +177,59 @@ class GitDirUnwritableError(KISSError):
     """A repository's git dir holds no lock file and takes none: nothing is run on it."""
 
 
-def _open_lock_fd(path: str, flags: int, *, work_dir: str) -> int:
-    """The opener of :func:`_open_lock_file`: an open that does not wait.
+def _open_lock_fd(path: str, flags: int, *, folder: int | None, at: str) -> int:
+    """The opener of :func:`_open_lock_file`: an open in the open git dir that does not wait.
 
     A FIFO put where the lock file goes would hold a plain open until
-    its other end is opened, before the bounded wait for the lock starts.
+    its other end is opened, before the bounded wait for the lock
+    starts; a link put there is not followed.  Nothing follows the
+    open here: the file object of the caller owns the descriptor next.
 
     Raises:
-        guest.Refused: As :func:`kiss.core.guest.open_file`.
-        OSError: As ``os.open``.
+        OSError: As ``os.open`` (``ELOOP`` for a link at the name).
     """
-    return guest.open_file(path, flags | getattr(os, "O_NONBLOCK", 0), work_dir)
+    flags |= getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(at + os.path.basename(path), flags, 0o666, dir_fd=folder)
+
+
+def _open_lock_into(
+    opened: list[IO[str]], lock_path: str, mode: str, opener: Callable[[str, int], int]
+) -> None:
+    """Open *lock_path* in *mode* through *opener* and put the file in *opened*.
+
+    The one step of :func:`_open_lock_file` that a Stop does not split:
+    raised as the opener returns, it would leave the descriptor to nobody.
+    """
+    opened.append(open(lock_path, mode, encoding="utf-8", opener=opener))
 
 
 def _open_lock_file(lock_path: str, mode: str, git_common: Path) -> IO[str]:
-    """Open *lock_path*, a regular file, in *mode* for :func:`_open_reclaim_lock`.
+    """Open *lock_path*, a regular file of *git_common*, in *mode* for :func:`_open_reclaim_lock`.
 
-    The file object owns the descriptor before the file is looked at:
-    whatever ends the look (a Stop included) closes it.
+    The git dir is opened first, through no link, and the file in it
+    (:func:`_folder`): the lock is made and taken in that folder, never
+    where a link put in the git dir leads.  The file object owns the
+    descriptor before a Stop can be raised
+    (:func:`~kiss.core.tool_interrupt.call_without_injection`) and
+    before the file is looked at: whatever ends the look closes it.
 
     Raises:
-        guest.Refused: As :func:`kiss.core.guest.open_file`.
-        OSError: As ``open``, or *lock_path* is no regular file.
+        guest.Refused: The git dir is not one the current guest may work in.
+        OSError: As ``open``, a link is at the file's name or on the way
+            to it, or *lock_path* is no regular file.
     """
-    opener = functools.partial(_open_lock_fd, work_dir=str(git_common))
-    handle = open(lock_path, mode, encoding="utf-8", opener=opener)
+    opened: list[IO[str]] = []
     try:
-        if not S_ISREG(os.fstat(handle.fileno()).st_mode):
+        with _folder(git_common) as (folder, at):
+            opener = functools.partial(_open_lock_fd, folder=folder, at=at)
+            call_without_injection(_open_lock_into, opened, lock_path, mode, opener)
+        if not S_ISREG(os.fstat(opened[0].fileno()).st_mode):
             raise OSError(f"{lock_path} is not a regular file")
     except BaseException:
-        handle.close()
+        if opened:
+            opened[0].close()
         raise
-    return handle
+    return opened[0]
 
 
 def _open_reclaim_lock(lock_path: str, git_common: Path) -> IO[str] | None:
@@ -222,12 +245,14 @@ def _open_reclaim_lock(lock_path: str, git_common: Path) -> IO[str] | None:
         git_common: The repository's common git dir.
 
     Returns:
-        The open file, or ``None`` when the git dir is not the guest's.
+        The open file, or ``None`` when the git dir is not the guest's,
+        or a link is where a guest's lock file goes.
 
     Raises:
         GitDirUnwritableError: No lock file is there and none can be
-            made.  The git dir's own folders may be writable all the
-            same, so that is no leave to go on unlocked.
+            made: the git dir takes none, or a link is at the file's
+            name or on the way to it.  The git dir's own folders may be
+            writable all the same, so that is no leave to go on unlocked.
         KISSError: The lock file is there and cannot be opened: going on
             without it would run beside a process that holds it.
     """
@@ -241,11 +266,14 @@ def _open_reclaim_lock(lock_path: str, git_common: Path) -> IO[str] | None:
         return _open_lock_file(lock_path, "r", git_common)
     except guest.Refused:
         return None
-    except FileNotFoundError:
-        raise GitDirUnwritableError(
-            f"cannot create the repository lock {lock_path}: {unwritable}"
-        ) from None
     except OSError as exc:
+        linked = exc.errno in (errno.ELOOP, errno.ENOTDIR)
+        if linked and guest.active():
+            return None
+        if linked or isinstance(exc, FileNotFoundError):
+            raise GitDirUnwritableError(
+                f"cannot create the repository lock {lock_path}: {unwritable}"
+            ) from None
         raise KISSError(f"cannot open the repository lock {lock_path}: {exc}") from None
 
 
@@ -289,7 +317,11 @@ def _reclaim_process_lock(
     guest may not write: a guest's repository says itself where its
     common dir is, and the daemon makes no file, and takes no lock, in a
     folder of somebody else, nor through a symbolic link put where the
-    lock file goes (:func:`kiss.core.guest.open_file`).
+    lock file goes (:func:`_folder`).  For the owner such a link is a
+    git dir that takes no lock file (:class:`GitDirUnwritableError`),
+    but for the owner's own ``.git`` that names a git dir kept
+    elsewhere (:func:`_own_link`): that git dir holds the lock file,
+    the one of the checkout and of its linked worktrees.
 
     Args:
         repo: Git repo root path.
@@ -574,15 +606,29 @@ def _repo_lock_key(checkout: Path) -> str:
     checkout of a guest of the machine (:mod:`kiss.core.guest`) whose
     files name a git dir the guest may not write: it is the repository
     of somebody else, whose lock a guest's git command does not hold.
+
+    A ``.git`` and a ``commondir`` file are opened in their folder, and
+    that through no link (:func:`_path_in`): *checkout* is resolved
+    once, here, and a git dir is taken as its ``.git`` file names it.
+    The rest is looked at and not opened.  So a link on the way to a
+    git dir (one above the repository, in a name written before it was
+    there) has no file read where it leads, and the lock is still the
+    one of the git dir that git itself uses there.  A ``.git`` that is
+    the owner's own link (:func:`_own_link`) is what it names, the
+    git dir or the file that points to one, as it is for git.
     """
     path = checkout.resolve()
     for directory in (path, *path.parents):
         # A checkout's git dir is ``.git``, or what a ``.git`` file points to (a linked
         # worktree's, a git dir kept apart); *directory* may be a git dir itself.
-        pointer = (_path_in(directory / ".git") or ".git").removeprefix("gitdir: ")
-        for git_dir in (directory / pointer, directory):
-            # A linked worktree's git dir names the one all checkouts share.
-            shared = git_dir / (_path_in(git_dir / "commondir") or ".")
+        pointer = _path_in(_own_link(directory / ".git")) or ".git"
+        for git_dir in (directory / pointer.removeprefix("gitdir: "), directory):
+            # A linked worktree's git dir names the one all checkouts share: two folders
+            # up, as git writes it, where the name is there and not read through no link.
+            named = _path_in(git_dir / "commondir")
+            if named is None and os.path.lexists(git_dir / "commondir"):
+                named = "../.."
+            shared = git_dir / (named or ".")
             if os.path.lexists(git_dir / "HEAD") and os.path.isdir(shared / "objects"):
                 key = str(shared.resolve())
                 return str(path) if guest.writable(key, key) else key
@@ -593,10 +639,21 @@ def _path_in(file: Path) -> str | None:
     """Return the path *file* holds, or ``None`` when there is no such file to read.
 
     As git reads it: less every line end at the end of the file, then up to a NUL.
+    The file is opened by its name in its folder, which is opened
+    through no link (:func:`_folder`: for a guest, a folder of the
+    guest's); a link at the name is not followed and nothing but a
+    regular file is opened (:func:`_open_file`).  So a file elsewhere
+    that a link leads to is no pointer, whether the link is at the name
+    or on the way to it, and a pipe put at the name is not waited at.
     """
     try:
-        return os.fsdecode(file.read_bytes()).rstrip("\r\n").partition("\0")[0]
-    except OSError:  # missing, a directory, unreadable
+        with (
+            _folder(file.parent) as (folder, at),
+            _held(_open_file, folder, at + file.name, os.O_RDONLY) as opened,
+            open(opened, "rb", closefd=False) as pointer,
+        ):
+            return os.fsdecode(pointer.read()).rstrip("\r\n").partition("\0")[0]
+    except OSError:  # missing, a directory, a link at it or on the way to it, unreadable
         return None
 
 
@@ -716,10 +773,72 @@ def _git_common_dir(repo: Path) -> Path | None:
     # Only git's record terminator goes: ``strip()`` would turn a separate
     # git dir named ``metadata `` (``git init --separate-git-dir``) into
     # its neighbour ``metadata``.
-    git_common = Path(result.stdout.removesuffix("\n"))
-    if not git_common.is_absolute():  # pragma: no branch
-        git_common = (repo / git_common).resolve()
-    return git_common
+    return _git_path(repo, result.stdout.removesuffix("\n"))
+
+
+def _git_path(repo: Path, answer: str) -> Path:
+    """Return the path *answer* that git named for the checkout *repo*, absolute.
+
+    Git names a path of the git dir from the checkout (``.git``,
+    ``.git/index``) or in full.  The folder of *repo* is resolved, as a
+    repository may be reached through a link above it, and so is a
+    ``.git`` that is the owner's own link to a git dir kept elsewhere
+    (:func:`_own_link`): git names such a git dir by the link from
+    the checkout and by its real path from a linked worktree, and the
+    daemon names it one way, the real one.  Nothing else that git named
+    is resolved: an ``index`` that is a link leads elsewhere, and what
+    the daemon itself does in the git dir follows no link
+    (:func:`_folder`).
+    """
+    named = Path(os.path.normpath(os.path.join(os.path.realpath(repo), answer)))
+    for entry in (*reversed(named.parents), named):
+        if entry.is_symlink():  # the first link on the way: nothing below it is resolved
+            return _own_link(entry) / named.relative_to(entry) if entry.name == ".git" else named
+    return named
+
+
+def _own_link(entry: Path) -> Path:
+    """Return what the owner's own link at *entry* names, or *entry* itself.
+
+    Tools lay a repository out with symbolic links, and git follows
+    them: a checkout's ``.git`` leads to a git dir kept elsewhere (the
+    ``repo`` tool keeps it in ``.repo/projects``), a git dir's ``info``
+    to the one of the repository it shares (``git-new-workdir``, older
+    releases of ``repo``).  Such a link is the owner's own layout where
+    nobody else can write it, a place on the way it leads or the place
+    it leads to
+    (:func:`kiss.agents.sorcar.project_files.others_write`): it is then
+    resolved here, once, where the daemon names the git dir or its
+    ``info``, and what the daemon does below the folder it names still
+    follows no link (:func:`_folder`).  The way is resolved before the
+    question is asked, so that whoever could write it by then is
+    counted: a folder that was lent stays on record until its user
+    says it is theirs alone again.  No other entry of a repository is
+    passed here: a link anywhere else is refused for everybody.
+
+    A link that somebody else can write or could turn elsewhere, and
+    any link for a guest of the machine (:mod:`kiss.core.guest`), comes
+    back as it is: it is refused as every other link.  So does one that
+    the system itself does not follow to the end (it leads nowhere, or
+    through more links than are followed to one file): git reads
+    nothing through such a link either, and the question is asked of
+    the links that are followed.
+
+    Args:
+        entry: The ``.git`` of a folder or the ``info`` of a git dir;
+            anything, or nothing, may be there.
+
+    Returns:
+        The real path that the link leads to, or *entry* itself.
+    """
+    if guest.active() or not entry.is_symlink():
+        return entry
+    real = Path(os.path.realpath(entry))
+    try:
+        followed = os.path.samefile(entry, real)
+    except OSError:
+        followed = False
+    return real if followed and not project_files.others_write(str(entry)) else entry
 
 
 def _git(
@@ -897,7 +1016,9 @@ def _own_index(repo: Path, tree: str) -> Iterator[dict[str, str]]:
     It starts as a copy of the index of *repo*, date included: its
     stat data tells an untouched file without reading it, and its date
     which of them to read anyway (one written within the same second).
-    The index of *repo* is not touched.
+    The index of *repo* is not touched, and no link at its name or on
+    the way to it is followed (:func:`_copy_index`): such an index is
+    not copied.
 
     Raises:
         _GitStepError: git could not read *tree* into it; its error is logged.
@@ -906,7 +1027,8 @@ def _own_index(repo: Path, tree: str) -> Iterator[dict[str, str]]:
     with tempfile.TemporaryDirectory() as scratch:
         env = {"GIT_INDEX_FILE": os.path.join(scratch, "index")}
         with contextlib.suppress(OSError):  # without the copy every file is read
-            shutil.copy2(repo / index.stdout.removesuffix("\n"), env["GIT_INDEX_FILE"])
+            named = _git_path(repo, index.stdout.removesuffix("\n"))
+            _copy_index(named, env["GIT_INDEX_FILE"], os.O_EXCL)
         _git_step(repo, env, "read-tree", "--reset", tree)
         yield env
 
@@ -919,21 +1041,129 @@ def _locked_index(repo: Path) -> Iterator[tuple[Path, Path]]:
     native link can still identify and remove our lock; a pre-existing foreign
     lock never matches it. The candidate lives beside index so its final rename
     is atomic even when the ordinary scratch directory is on another filesystem.
+    The link is of the file made here, never of what a symbolic link put in its
+    place leads to (``os.link`` follows one by default): a program that can write
+    the git dir would get a file from elsewhere on the machine named there.
+    Both are named in the folder of the index, opened through no link
+    (:func:`_folder`): nothing is made or removed where a link put on the way leads.
+
+    Raises:
+        OSError: A link, or no folder, is on the way to the index; or as ``os.link``.
+        _GitStepError: git could not name the index; its error is logged.
     """
-    index = Path(_git_step(repo, {}, "rev-parse", "--git-path", "index").strip())
-    if not index.is_absolute():
-        index = repo / index
+    index = _git_path(repo, _git_step(repo, {}, "rev-parse", "--git-path", "index").strip())
     lock = Path(str(index) + ".lock")
-    with tempfile.TemporaryDirectory(prefix="kiss-index-", dir=index.parent) as scratch:
-        owner = Path(scratch) / "owner"
-        owner.touch()
+    owner = f"kiss-index-{uuid.uuid4().hex}"
+    with _folder(index.parent) as (folder, at):
         try:
-            os.link(owner, lock)
+            _write_new(folder, at + owner, "")
+            os.link(
+                at + owner, at + lock.name,
+                src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False,
+            )
             yield index, lock
         finally:
             with contextlib.suppress(FileNotFoundError):
-                if lock.samefile(owner):
-                    lock.unlink()
+                held = os.stat(at + lock.name, dir_fd=folder, follow_symlinks=False)
+                made = os.stat(at + owner, dir_fd=folder, follow_symlinks=False)
+                if os.path.samestat(held, made):
+                    os.unlink(at + lock.name, dir_fd=folder)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(at + owner, dir_fd=folder)
+
+
+def _late_files(checkout: Path, ignore_submodules: str, *options: str) -> str:
+    """What ``git status`` finds in *checkout*, untracked files included whatever its config says.
+
+    Args:
+        checkout: The directory to look at.
+        ignore_submodules: The ``--ignore-submodules=`` option of the look.
+        options: Git's own options, put before the command (``--work-tree=.``).
+
+    Returns:
+        The porcelain lines; a line naming the failure when git fails,
+        so nothing unverified reads as clean.
+    """
+    late = _git(
+        *options, "-c", "status.showUntrackedFiles=normal",
+        "status", "--porcelain", ignore_submodules, cwd=checkout,
+    )
+    if late.returncode != 0:
+        return f"git status failed: {late.stderr.strip()}"
+    return late.stdout.strip()
+
+
+def _populated_submodules(top: Path) -> list[Path] | None:
+    """The checked-out submodules of *top*, nested ones included, as paths relative to it.
+
+    Returns:
+        Their paths, or ``None`` when git cannot read one of the indexes.
+    """
+    found: list[Path] = []
+    pending = [Path()]
+    while pending:
+        sub = pending.pop()
+        listed = _git("ls-files", "-z", "--stage", cwd=top / sub)
+        if listed.returncode != 0:
+            return None
+        for entry in listed.stdout.split("\0"):
+            mode, _, path = entry.partition("\t")
+            if mode.startswith("160000 ") and (top / sub / path / ".git").exists():
+                found.append(sub / path)
+                pending.append(sub / path)
+    return found
+
+
+def _holds_marked_files(top: Path) -> bool:
+    """Whether a file git was told not to compare is on disk in *top* or a submodule of it.
+
+    A file marked assume-unchanged (a lowercase tag) or skip-worktree
+    (``S``) is compared by no ``git status``, ``git diff`` or ``git
+    worktree remove``: one that is on disk may hold an edit.  The files
+    a sparse checkout leaves out are marked so too, and are not on
+    disk.  The submodules are those checked out on disk, whatever
+    git's ``submodule.<name>.active`` says (:func:`_populated_submodules`).
+
+    Returns:
+        True also when git cannot read an index.
+    """
+    submodules = _populated_submodules(top)
+    if submodules is None:
+        return True
+    for sub in (Path(), *submodules):
+        listed = _git("ls-files", "-v", "-z", cwd=top / sub)
+        if listed.returncode != 0:
+            return True
+        for entry in listed.stdout.split("\0"):
+            if entry[:1].islower() or entry[:1] == "S":
+                if os.path.lexists(top / sub / entry[2:]):
+                    return True
+    return False
+
+
+def _moved_submodules(checkout: Path) -> str:
+    """The checked-out submodules of *checkout* whose ``HEAD`` is not the commit its index has.
+
+    A commit made in a submodule shows in no status that leaves
+    submodules out, and in none of the submodule's own.  Git runs with
+    ``--work-tree=.``: the checkout may be moved aside.
+
+    Returns:
+        Their paths, one a line; a line naming the failure when git
+        fails, so nothing unverified reads as unmoved.
+    """
+    listed = _git("--work-tree=.", "ls-files", "-z", "--stage", cwd=checkout)
+    if listed.returncode != 0:
+        return f"git ls-files failed: {listed.stderr.strip()}"
+    moved = []
+    for entry in listed.stdout.split("\0"):
+        info, _, path = entry.partition("\t")
+        mode, _, rest = info.partition(" ")
+        if mode == "160000" and (checkout / path / ".git").exists():
+            head = _git("--work-tree=.", "rev-parse", "--verify", "HEAD", cwd=checkout / path)
+            if head.returncode != 0 or head.stdout.strip() != rest.split(" ")[0]:
+                moved.append(path)
+    return "\n".join(moved)
 
 
 def _end_git(
@@ -1217,6 +1447,600 @@ def _under_symlink(root: Path, rel: str) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class _Source:
+    """An entry of the main worktree as it was opened for :meth:`GitWorktreeOps.copy_dirty_state`.
+
+    Attributes:
+        kind: ``"link"``, ``"file"`` or ``"folder"``; ``""`` for anything
+            else and for nothing.
+        fd: The descriptor the file or folder was opened by, which the
+            caller closes; -1 where there is none (a link, nothing,
+            Windows).
+        target: Where a link points.
+    """
+
+    kind: str
+    fd: int = -1
+    target: str = ""
+
+
+def _open_entry(folder: int, name: str) -> _Source:
+    """Open the entry *name* of the open folder *folder* as it is, following no link.
+
+    What the entry is, is said by what was opened and not by the look
+    at the name before: a program at work in the folder cannot put a
+    link there in between and have it followed.  That look keeps what
+    is neither a regular file nor a folder nor a link (a pipe, a
+    socket, a device) from being opened at all: it is nothing to copy.
+    Nor is an entry that is gone, or no longer what the look found.
+
+    Raises:
+        OSError: The file or folder cannot be opened (its permissions).
+    """
+    try:
+        mode = os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode
+        if S_ISLNK(mode):
+            return _Source("link", target=os.readlink(name, dir_fd=folder))
+        if not (S_ISREG(mode) or S_ISDIR(mode)):
+            return _Source("")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+        fd = os.open(name, flags, dir_fd=folder)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ELOOP, errno.EINVAL, errno.ENXIO):
+            return _Source("")
+        raise
+    mode = os.fstat(fd).st_mode
+    if S_ISREG(mode) or S_ISDIR(mode):
+        return _Source("file" if S_ISREG(mode) else "folder", fd)
+    os.close(fd)
+    return _Source("")
+
+
+def _open_folder(name: str, folder: int | None = None) -> int:
+    """Open the folder *name* to reach what it holds, following no link at its name.
+
+    *name* is an entry of the open folder *folder*, or a path where
+    there is none.  It is opened for the way through it where the
+    system has such a descriptor (``O_PATH``): a folder that may be
+    entered and not listed is on a way all the same, as it is for a
+    path.  Where it has none (macOS) the folder is opened to be read,
+    which a folder that may only be entered refuses.
+
+    Raises:
+        OSError: No folder is at the name (a link, a file, nothing), or
+            it may not be reached.
+    """
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", os.O_RDONLY)
+    return os.open(name, flags, dir_fd=folder)
+
+
+def _lies_below(inner: int, folder: int, through: list[str]) -> bool:
+    """Whether the open folder *inner* lies right below the folders *through* of the open *folder*.
+
+    *inner* was opened by a path through folders that were not opened
+    themselves, so a link at one of their names was followed.  Its own
+    parents tell: each folder above it (``..``, which no program can
+    point elsewhere) has to be the very one its name finds, the name
+    not followed.
+
+    Raises:
+        OSError: A folder of *through* went, or *inner* may not be entered.
+    """
+    above = ""
+    for depth in range(len(through), 0, -1):
+        above = os.path.join(above, os.pardir)
+        named = os.stat(os.path.join(*through[:depth]), dir_fd=folder, follow_symlinks=False)
+        if not os.path.samestat(named, os.stat(above, dir_fd=inner)):
+            return False
+    return True
+
+
+def _open_way(folder: int, names: Iterable[str]) -> int:
+    """Open the folder that *names* lead to from the open folder *folder*, following no link.
+
+    Each folder is opened in the one above it (:func:`_open_folder`),
+    and the caller closes the last.  Where the system has no descriptor
+    for the way alone (no ``O_PATH``), a folder that may be entered and
+    not read does not open: it is gone through by its name, as a path
+    goes, and the next folder that opens has to lie right below it
+    (:func:`_lies_below`), so a link put at that name leads nowhere.
+    The last folder is always opened: what is read or written in it is
+    never reached by a name alone.
+
+    Raises:
+        OSError: No folder is at a name (a link, a file, nothing), a
+            link was at a name gone through, or a folder may not be
+            reached (the last one: not opened).
+    """
+    at = os.dup(folder)
+    through: list[str] = []
+    try:
+        for name in names:
+            way = os.path.join(*through, name)
+            try:
+                inner = _open_folder(way, at)
+            except PermissionError:
+                if hasattr(os, "O_PATH"):
+                    raise
+                through.append(name)
+                continue
+            above, at = at, inner
+            try:
+                if through and not _lies_below(at, above, through):
+                    raise OSError(errno.ELOOP, "a link was on the way", way)
+            finally:
+                os.close(above)
+            through = []
+        if through:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), os.path.join(*through))
+    except BaseException:
+        os.close(at)
+        raise
+    return at
+
+
+def _open_path(path: Path) -> int:
+    """Open the folder *path* through every folder above it: the open of :func:`_opened`.
+
+    Through :func:`_held`, which closes the folder.
+
+    Raises:
+        OSError: A link, or no folder, is on the way.
+    """
+    way = Path(os.path.abspath(path))
+    root = _open_folder(way.anchor)
+    try:
+        return _open_way(root, way.parts[1:])
+    except OSError as e:
+        raise OSError(e.errno, f"no folder without a link leads to {path}: {e.filename}") from e
+    finally:
+        os.close(root)
+
+
+def _opened(path: Path) -> contextlib.AbstractContextManager[int]:
+    """Open the folder *path* for the block, through every folder above it and following no link.
+
+    The repository and its worktree may lie where a program is at work
+    (a guest's, in a folder lent to guests) that moves a folder on the
+    way aside and puts a link at its name: by its path, the dirty
+    state would then be read or written wherever that link points.
+    So no link leads to what is opened here, and it stays the same
+    folder while the entries are copied, whatever its path becomes.
+
+    Raises:
+        OSError: A link, or no folder, is on the way.
+    """
+    return _held(_open_path, path)
+
+
+def _open_source(root: int | None, repo: Path, rel: str) -> _Source:
+    """Open the entry *rel* of the main worktree, open as *root*, to copy it, following no link.
+
+    Every folder on the way is opened in the one above it
+    (:func:`_open_way`) and has to be a folder itself; the entry is
+    opened in the last one (:func:`_open_entry`).  So a name that a
+    program swaps for a link while the dirty state is copied leads to
+    no file outside the repository, and a way that does not lead to
+    the entry (a link on it, a folder that went) has nothing to copy.
+
+    On Windows no descriptor names a folder (*root* is ``None``), and
+    no guest's program runs there: the entry of *repo* is looked at by
+    name and not opened.
+
+    Raises:
+        OSError: A folder on the way may not be entered, or the entry
+            cannot be opened (:func:`_open_entry`).
+    """
+    if root is None:
+        src = repo / rel
+        if src.is_symlink():
+            return _Source("link", target=os.readlink(src))
+        return _Source("file" if src.is_file() else "folder" if src.is_dir() else "")
+    *above, name = Path(rel).parts
+    try:
+        folder = _open_way(root, above)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return _Source("")
+        raise
+    try:
+        return _open_entry(folder, name)
+    finally:
+        os.close(folder)
+
+
+def _mode(folder: int | None, name: str) -> int:
+    """Return the mode of the entry *name* of the open folder *folder*, a link not followed.
+
+    0 where there is no such entry.  Here and below, *name* is the
+    entry's path where no descriptor names a folder (*folder* is
+    ``None``: Windows).
+    """
+    try:
+        return os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return 0
+
+
+def _remove_entry(folder: int | None, name: str) -> bool:
+    """Remove the entry *name* of the open folder *folder* and say whether there was one.
+
+    A link goes and is not followed; a folder goes with all it holds.
+    """
+    mode = _mode(folder, name)
+    if S_ISDIR(mode):
+        shutil.rmtree(name, dir_fd=folder)
+    elif mode:
+        os.unlink(name, dir_fd=folder)
+    return mode != 0
+
+
+def _open_target(
+    root: int | None, wt_dir: Path, rel: str, make: bool
+) -> tuple[int | None, str] | None:
+    """Return the folder of the worktree that the entry *rel* lies in, open, and its name in it.
+
+    The folder is reached from *root*, the open worktree, through every
+    folder on the way, each opened in the one above it: a program at
+    work in the worktree cannot put a link on the way and have the
+    entry written, or removed, where that link points.  With *make* a
+    folder that is missing is made.  The caller closes the folder.
+
+    Where no descriptor names a folder (*root* is ``None``: Windows)
+    the entry is named by its path in *wt_dir*, with no folder.
+
+    Returns:
+        ``None`` where the entry has no folder: a link is on the way
+        (the entry of that link installs it in the worktree, and takes
+        the stale folder with it), or, without *make*, no folder is.
+
+    Raises:
+        OSError: With *make*, a file is on the way; or a folder cannot
+            be opened or made.
+    """
+    *above, name = Path(rel).parts
+    if root is None:
+        if _under_symlink(wt_dir, rel):
+            return None
+        if make:
+            (wt_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        return None, str(wt_dir / rel)
+    folder = os.dup(root)
+    for part in above:
+        try:
+            mode = _mode(folder, part)
+            if S_ISLNK(mode) or not (make or S_ISDIR(mode)):
+                return None
+            if not mode:
+                os.mkdir(part, dir_fd=folder)
+            inner = _open_folder(part, folder)
+        finally:
+            os.close(folder)
+        folder = inner
+    return folder, name
+
+
+def _remove_target(root: int | None, wt_dir: Path, rel: str) -> bool:
+    """Remove the entry *rel* of the worktree, reached as :func:`_open_target` reaches it."""
+    with _kept(_place_fd, _open_target, root, wt_dir, rel, make=False) as place:
+        return place is not None and _remove_entry(*place)
+
+
+def _copy_file(
+    source: int, src: Path, folder: int | None, name: str, flags: int = os.O_CREAT | os.O_EXCL
+) -> None:
+    """Copy the open regular file *source* to the file *name* of the open folder *folder*.
+
+    As ``shutil.copy2`` copies *src*, with its mode and times and less
+    the extended attributes: the bytes come from the descriptor, so a
+    link put at *src* since is not followed, and the copy is opened in
+    its folder (:func:`_open_file`, with *flags*: a new file, unless
+    they say to empty the one that is there), so a link put at its
+    name or on the way to it is not written through.  Without a
+    descriptor (-1: Windows) the file is copied by its name.
+    """
+    if source == -1:
+        shutil.copy2(str(src), name)
+        return
+    status = os.fstat(source)
+    with (
+        _held(_open_file, folder, name, os.O_WRONLY | flags) as created,
+        open(created, "wb", closefd=False) as written,
+        open(source, "rb", closefd=False) as read,
+    ):
+        shutil.copyfileobj(read, written)
+        written.flush()  # a write after this would change the times set now
+        os.chmod(created, S_IMODE(status.st_mode))
+        os.utime(created, ns=(status.st_atime_ns, status.st_mtime_ns))
+
+
+def _copy_folder(source: int, src: Path, folder: int | None, name: str) -> None:
+    """Copy what the open folder *source* holds into the folder *name* of the open folder *folder*.
+
+    As ``shutil.copytree`` copies *src* but for ``.git`` entries (links
+    as links, into a folder that is there; a file or a link at the name
+    goes first).  Every entry is opened in the descriptor of its folder
+    (:func:`_open_entry`) and written in the descriptor of the folder
+    it goes to: a file or a folder that became a link since the folder
+    was listed is copied as that link and not followed, and a folder of
+    the copy that became a link is not written through.  What is
+    neither file, folder nor link is left out, as it is at the top of
+    the worktree.  Without a descriptor (-1: Windows) the tree is
+    copied by name.
+    """
+    if not S_ISDIR(_mode(folder, name)):
+        _remove_entry(folder, name)
+        os.mkdir(name, dir_fd=folder)
+    if source == -1:
+        shutil.copytree(
+            str(src), name, dirs_exist_ok=True, symlinks=True,
+            ignore=shutil.ignore_patterns(".git"),
+        )
+        return
+    with _held(
+        os.open, name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder
+    ) as copy:
+        for inner in os.listdir(source):
+            if inner == ".git":
+                continue
+            with _kept(_source_fd, _open_entry, source, inner) as entry:
+                if entry.kind == "folder":
+                    _copy_folder(entry.fd, src / inner, copy, inner)
+                elif entry.kind:
+                    _remove_entry(copy, inner)
+                    if entry.kind == "link":
+                        os.symlink(entry.target, inner, dir_fd=copy)
+                    else:
+                        _copy_file(entry.fd, src / inner, copy, inner)
+        status = os.fstat(source)
+        os.chmod(copy, S_IMODE(status.st_mode))
+        os.utime(copy, ns=(status.st_atime_ns, status.st_mtime_ns))
+
+
+class _NotTheGuestsError(guest.Refused, PermissionError):
+    """A folder is not one the current guest may work in: the daemon does nothing in it."""
+
+
+def _below_real(repo: Path, path: Path) -> Path:
+    """Return *path*, which lies below *repo*, as it lies below the real folder of *repo*.
+
+    A repository may be reached through a link above it.  Its folder is
+    resolved here, once, and what the daemon then does in the
+    repository goes by that path: :func:`_folder` follows no link, so
+    one put below the repository is refused and not resolved.  A *path*
+    that is not below *repo* (a worktree kept elsewhere) is a tree of
+    its own: the folder that holds it is resolved, its own name is not.
+    """
+    way, real = Path(os.path.abspath(path)), os.path.realpath(repo)
+    for root in (os.path.abspath(repo), real):
+        with contextlib.suppress(ValueError):
+            return Path(real, way.relative_to(root))
+    return Path(os.path.realpath(way.parent), way.name)
+
+
+@contextmanager
+def _folder(top: Path, *below: str, make: bool = False) -> Iterator[tuple[int | None, str]]:
+    """Open the folder that the names *below* lead to from the folder *top*, for the block.
+
+    What the daemon itself makes, reads, writes, renames, links or removes
+    in a repository, its git dir or a worktree goes through here: the
+    daemon has the rights of the account whoever it works for, and a
+    program at work in such a tree (a guest's, in a folder lent to
+    guests) can put a link there, so that by a path the daemon would
+    act wherever the link points.  *top* is opened through every folder
+    above it (:func:`_opened`) and each name of *below* in the folder
+    above it, a link followed nowhere; the entry is then named in the
+    open folder (``dir_fd``), with a call that follows no link at the
+    name.  With *make*, a folder of *below* that is missing is made.
+
+    For a guest of the machine *top* is also a folder the guest may
+    work in (:func:`kiss.core.guest.writable`): a repository says
+    itself where its git dir is, and the daemon does nothing for a
+    guest in a folder of somebody else.  The guest's store is held
+    open for the block (:func:`kiss.core.guest.store_held`), as it is
+    where the daemon writes a file for a guest elsewhere: nothing is
+    made beside a store that was sealed meanwhile.
+
+    Yields:
+        The open folder and the text that goes before the name of an
+        entry: ``""``.  Where no descriptor names a folder (Windows,
+        which runs no program of a guest) the folder is ``None`` and
+        the text is its path with the separator: the entry goes by its
+        path, as in :func:`_mode`.
+
+    Raises:
+        OSError: A link, or no folder, is on the way; a folder cannot
+            be opened or made; or the folder is not the guest's
+            (:class:`_NotTheGuestsError`).
+    """
+    way = os.path.abspath(top)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(guest.store_held())
+            refusal = guest.writable(way, way)
+        except guest.Refused as closed:
+            refusal = str(closed)
+        if refusal:
+            raise _NotTheGuestsError(errno.EACCES, refusal)
+        if IS_WINDOWS:
+            way = os.path.join(way, *below)
+            if make:
+                os.makedirs(way, exist_ok=True)
+            yield None, os.path.join(way, "")
+            return
+        with _held(_open_below, top, below, make) as folder:
+            yield folder, ""
+
+
+def _open_below(top: Path, below: Iterable[str], make: bool) -> int:
+    """Open the folder that the names *below* lead to from *top*: the open of :func:`_folder`.
+
+    Through :func:`_held`, which closes the folder.
+    """
+    with _opened(top) as root:
+        folder = os.dup(root)
+    try:
+        for name in below:
+            if make:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, dir_fd=folder)
+            folder, above = _open_folder(name, folder), folder
+            os.close(above)
+    except BaseException:
+        os.close(folder)
+        raise
+    return folder
+
+
+def _open_into[**P, T](
+    got: list[T], fds: list[int], fd_of: Callable[[T], int],
+    opened: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs,
+) -> None:
+    """Put what ``opened(*args, **kwargs)`` returns in *got*, its descriptor in *fds*."""
+    got.append(opened(*args, **kwargs))
+    fds.append(fd_of(got[0]))
+
+
+@contextmanager
+def _kept[**P, T](
+    fd_of: Callable[[T], int], opened: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> Iterator[T]:
+    """Run the block with what ``opened(*args, **kwargs)`` returns, then close its descriptor.
+
+    *fd_of* tells the descriptor of what was opened, -1 where it has
+    none.  The Stop of a tool call is an exception raised in its thread
+    as a call returns (:mod:`kiss.core.tool_interrupt`).  Raised as an
+    open returns, before any statement owns what was opened, it would
+    leave the descriptor open for as long as the daemon runs.  So the
+    open is one step that a Stop does not split
+    (:func:`~kiss.core.tool_interrupt.call_without_injection`), and it
+    puts its descriptor where the end of the block finds it.
+    """
+    got: list[T] = []
+    fds: list[int] = []
+    try:
+        call_without_injection(_open_into, got, fds, fd_of, opened, *args, **kwargs)
+        yield got[0]
+    finally:
+        if fds and fds[0] != -1:
+            os.close(fds[0])
+
+
+def _held[**P](
+    opened: Callable[P, int], /, *args: P.args, **kwargs: P.kwargs
+) -> contextlib.AbstractContextManager[int]:
+    """Run the block with the descriptor that ``opened(*args, **kwargs)`` returns, then close it.
+
+    :func:`_kept` for an open that returns the bare descriptor.
+    """
+    return _kept(int, opened, *args, **kwargs)
+
+
+def _source_fd(source: _Source) -> int:
+    """Return the descriptor of *source*, as :func:`_kept` asks for it."""
+    return source.fd
+
+
+def _place_fd(place: tuple[int | None, str] | None) -> int:
+    """Return the folder of what :func:`_open_target` returned, as :func:`_kept` asks for it."""
+    return -1 if place is None or place[0] is None else place[0]
+
+
+def _open_file(folder: int | None, name: str, flags: int) -> int:
+    """Open the regular file *name* of the open folder *folder*, following no link at its name.
+
+    Nor does the open wait for the other end of a pipe put there.
+    Through :func:`_held`, which closes the descriptor.
+
+    Raises:
+        OSError: A link is at the name, what opened is no regular file,
+            or as ``os.open``.
+    """
+    for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, flag, 0)
+    fd = os.open(name, flags, 0o666, dir_fd=folder)
+    try:
+        if not S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", name)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _write_new(folder: int | None, name: str, text: str) -> None:
+    """Make the file *name* of the open folder *folder* and write *text* to it.
+
+    Raises:
+        FileExistsError: Something is at the name already, a link included.
+        OSError: As ``os.open``.
+    """
+    with (
+        _held(_open_file, folder, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL) as made,
+        open(made, "w", encoding="utf-8", closefd=False) as file,
+    ):
+        file.write(text)
+
+
+def _names(folder: int | None, at: str) -> list[str]:
+    """Return the names of the entries of the open folder *folder* (:func:`_folder` gave both)."""
+    if folder is None:
+        return os.listdir(at)
+    with _held(os.open, ".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=folder) as listed:
+        return os.listdir(listed)
+
+
+def _copy_regular(
+    folder: int | None, name: str, to_folder: int | None, to_name: str, flags: int
+) -> None:
+    """Copy the regular file *name* of the open folder *folder* to *to_name* of *to_folder*.
+
+    As :func:`_copy_file`, mode and times included, and a link at
+    neither name is followed.  A folder that is ``None`` is none: its
+    name is a path (a file of the daemon's own; any file on Windows).
+    """
+    if IS_WINDOWS:
+        shutil.copy2(name, to_name)
+        return
+    with _held(_open_file, folder, name, os.O_RDONLY) as source:
+        _copy_file(source, Path(name), to_folder, to_name, flags)
+
+
+def _copy_index(index: Path, copy: str, flags: int) -> None:
+    """Copy the index file *index* of a repository to the daemon's own file *copy*, date included.
+
+    The folder of the index is opened through no link and the index in
+    it (:func:`_folder`): a link put at its name gives the daemon no
+    other file to read.  *flags* say whether *copy* is new
+    (``os.O_EXCL``) or emptied (``os.O_TRUNC``).
+
+    Raises:
+        OSError: A link, or no regular file, is at the name or on the
+            way to it; or the file cannot be copied.
+    """
+    with _folder(index.parent) as (folder, at):
+        _copy_regular(folder, at + index.name, None, copy, os.O_CREAT | flags)
+
+
+def _replace_index(copy: str, index: Path) -> None:
+    """Put what the daemon's own file *copy* holds in the place of the index file *index*.
+
+    Through the ``index.lock`` held beside it (:func:`_locked_index`),
+    as git does: the lock is written and renamed in the open folder of
+    the index, so a link put at the lock's name meanwhile is not written
+    through, and a link at the index goes with the rename.
+
+    Raises:
+        OSError: A link, or no regular file, is at the lock's name or on
+            the way to it; or the file cannot be written or renamed.
+    """
+    lock = index.name + ".lock"
+    with _folder(index.parent) as (folder, at):
+        _copy_regular(None, copy, folder, at + lock, os.O_TRUNC)
+        os.replace(at + lock, at + index.name, src_dir_fd=folder, dst_dir_fd=folder)
+
+
 def _file_id(path: Path) -> tuple[int, int] | None:
     """Return the device and inode of the file at *path* itself, ``None`` where no file is.
 
@@ -1486,7 +2310,9 @@ class GitWorktreeOps:
                 cwd=repo,
             )
         if result.returncode != 0:
-            if not GitWorktreeOps._is_linked_worktree(repo, wt_dir):
+            # Resolved once: the folder that is looked at is the one that goes.
+            real = _below_real(repo, wt_dir)
+            if not GitWorktreeOps._is_linked_worktree(repo, real):
                 logger.error(
                     "worktree remove failed: %s; not deleting %s, which git "
                     "does not list as a linked worktree of %s",
@@ -1497,7 +2323,7 @@ class GitWorktreeOps:
                 "worktree remove failed: %s; deleting directory directly",
                 result.stderr.strip(),
             )
-            GitWorktreeOps._rmtree_reporting_leftovers(wt_dir)
+            GitWorktreeOps._rmtree_reporting_leftovers(real)
             GitWorktreeOps.prune(repo)
 
     @staticmethod
@@ -1541,33 +2367,43 @@ class GitWorktreeOps:
     def _remove_moved_aside(repo: Path, wt_dir: Path) -> str:
         """Remove a clean worktree git keeps only for its checked-out submodules.
 
-        The directory is found clean, moved aside in one step, looked
-        at once more there, where no path leads to it any longer, and
+        The directory is found clean, submodules included, moved aside
+        in one step, looked at once more there (the worktree and each
+        of its submodules), where no path leads to it any longer, and
         only then deleted: a file written after the first look is found
-        by the second one, which puts the worktree back.
+        by the second one, which puts the worktree back.  It is moved
+        in the folder that holds it, opened through no link
+        (:func:`_folder`): a link put on the way moves nothing where it
+        leads.
 
         Returns:
             ``""`` once the worktree is gone, else what keeps it.
         """
-        leftover = GitWorktreeOps.status_porcelain(wt_dir)
-        if leftover:
-            return leftover
-        aside = wt_dir.with_name(f"{wt_dir.name}.removing")
+        # Every submodule is looked into, whatever ``submodule.<name>.ignore``
+        # or ``diff.ignoreSubmodules`` hides from the user's own status.
+        leftover = _late_files(wt_dir, "--ignore-submodules=none")
+        submodules = _populated_submodules(wt_dir)
+        if leftover or submodules is None:
+            return leftover or "git cannot list the checked-out submodules"
+        real = _below_real(repo, wt_dir)
+        aside = real.with_name(f"{real.name}.removing")
         try:
-            wt_dir.rename(aside)
+            with _folder(real.parent) as (folder, at):
+                os.rename(at + real.name, at + aside.name, src_dir_fd=folder, dst_dir_fd=folder)
+                # Each checkout is looked at on its own: a submodule's git
+                # directory names its old path as its work tree.  Its files are
+                # looked at there, the commits of its submodules from it.
+                for checkout in (aside, *(aside / sub for sub in submodules)):
+                    late = _late_files(
+                        checkout, "--ignore-submodules=all", "--work-tree=.",
+                    ) or _moved_submodules(checkout)
+                    if late:
+                        os.rename(
+                            at + aside.name, at + real.name, src_dir_fd=folder, dst_dir_fd=folder,
+                        )
+                        return late
         except OSError as exc:
             return f"git worktree remove failed: {exc}"
-        # The submodules were found clean above and their git
-        # directories name the old path, so only the worktree's own
-        # files are looked at here.
-        late = _git(
-            "-c", "status.showUntrackedFiles=normal",
-            "status", "--porcelain", "--ignore-submodules=all",
-            cwd=aside,
-        )
-        if late.returncode != 0 or late.stdout.strip():
-            aside.rename(wt_dir)
-            return late.stdout.strip() or f"git status failed: {late.stderr.strip()}"
         GitWorktreeOps._rmtree_reporting_leftovers(aside)
         GitWorktreeOps.prune(repo)
         return ""
@@ -1582,11 +2418,23 @@ class GitWorktreeOps:
         used to linger silently under ``.kiss-worktrees/``.  The error
         names the directory so the user knows it needs ``sudo rm -rf``.
 
+        The folder that holds *path* is opened through no link
+        (:func:`_folder`) and the directory deleted in it by its name:
+        with a link on the way, or at the name, nothing is deleted
+        where it leads, and the error says so.
+
         Args:
-            path: Directory to delete.
+            path: Directory to delete, the links above its tree
+                resolved (:func:`_below_real`).
         """
-        shutil.rmtree(str(path), ignore_errors=True)
-        if path.exists():
+        try:
+            with _folder(path.parent) as (folder, at):
+                shutil.rmtree(at + path.name, ignore_errors=True, dir_fd=folder)
+                left = _mode(folder, at + path.name)
+        except OSError as exc:
+            logger.error("Not deleting %s: %s", path, exc)
+            return
+        if left:
             logger.error(
                 "Could not delete %s completely; files remain (not owned "
                 "by this user, e.g. written by a root container) — remove "
@@ -2758,7 +3606,7 @@ class GitWorktreeOps:
         _git("config", "--remove-section", f"branch.{branch}", cwd=repo)
 
     @staticmethod
-    def delete_branch(repo: Path, branch: str) -> bool:
+    def delete_branch(repo: Path, branch: str, *, tip: str = "") -> bool:
         """Delete a branch, its git config section and its preserve marker (best-effort).
 
         Uses ``-D`` (force): every caller deletes an agent-owned branch
@@ -2770,15 +3618,33 @@ class GitWorktreeOps:
         Args:
             repo: Git repo root path.
             branch: Branch name to delete.
+            tip: The commit the branch was verified at: it is deleted
+                only while it is still there (``git update-ref -d``
+                with its old value) and no worktree has it checked out,
+                so a commit or a checkout another git user made since
+                is not deleted with it.
 
         Returns:
-            True if the branch was deleted (or never existed), False
-            if git refused ``-D`` — typically because the branch is the
-            current HEAD of a worktree and cannot be deleted without
-            first switching away.
+            True if the branch was deleted (or, without *tip*, never
+            existed), False if git refused — typically because the
+            branch is the current HEAD of a worktree and cannot be
+            deleted without first switching away, or it left *tip*.
         """
-        result = _git("branch", "-D", branch, cwd=repo)
-        if result.returncode != 0 and GitWorktreeOps.branch_exists(repo, branch):
+        if tip:
+            ref = f"refs/heads/{branch}"
+            if GitWorktreeOps._maybe_checked_out(repo, ref):
+                logger.warning("Branch '%s' is kept: it is checked out or git cannot tell", branch)
+                return False
+            result = _git("update-ref", "-d", ref, tip, cwd=repo)
+            if result.returncode == 0 and GitWorktreeOps._maybe_checked_out(repo, ref):
+                # A checkout of the branch landed as it was deleted: it
+                # gets its commit back (only if nobody made the branch anew).
+                _git("update-ref", ref, tip, "", cwd=repo)
+                logger.warning("Branch '%s' is kept: it was checked out as it was deleted", branch)
+                return False
+        else:
+            result = _git("branch", "-D", branch, cwd=repo)
+        if result.returncode != 0 and (tip or GitWorktreeOps.branch_exists(repo, branch)):
             logger.warning(
                 "Failed to delete branch '%s': %s",
                 branch,
@@ -2786,12 +3652,19 @@ class GitWorktreeOps:
             )
             return False
         GitWorktreeOps._remove_branch_config_section(repo, branch)
-        marker = GitWorktreeOps._preserve_marker_path(repo, branch)
-        if marker is not None:
-            with contextlib.suppress(OSError):
-                marker.unlink()
+        with contextlib.suppress(OSError):
+            GitWorktreeOps.remove_preserve_marker(repo, branch)
         _volatile_preserve_claims.discard((str(repo.resolve()), branch))
         return True
+
+    @staticmethod
+    def _maybe_checked_out(repo: Path, ref: str) -> bool:
+        """Whether a worktree of *repo* has *ref* checked out, or git cannot tell.
+
+        A worktree whose branch was deleted under it still names it.
+        """
+        listed = _git("worktree", "list", "--porcelain", cwd=repo)
+        return listed.returncode != 0 or f"branch {ref}" in listed.stdout.splitlines()
 
     @staticmethod
     def branch_exists(repo: Path, branch: str) -> bool:
@@ -2859,12 +3732,23 @@ class GitWorktreeOps:
         processes read a file without the entry and both append it,
         duplicating the line on every racing pair of runs.
 
+        The file is opened in ``info/``, and that in the git dir, through
+        no link (:func:`_folder`): a link put at the file's name or on
+        the way to it gets no line written where it leads.  An ``info``
+        that is the owner's own link (:func:`_own_link`) is the folder
+        it names, where git itself reads the file.
+
         Args:
             repo: Git repo root path.
             filename: File under ``info/`` (e.g. ``"exclude"``).
             entry: The exact line to ensure is present.
             stale: An exact line an older release wrote in *entry*'s
                 place; it is removed in the same locked rewrite.
+
+        Raises:
+            OSError: The file cannot be opened or written; a link is at
+                its name; or a link other than the owner's own (above)
+                is on the way to it.
         """
         locked_call(
             repo_lock(repo), GitWorktreeOps._append_info_line_locked,
@@ -2879,11 +3763,14 @@ class GitWorktreeOps:
         git_common = _git_common_dir(repo)
         if git_common is None:  # pragma: no cover — not a git repo
             raise OSError(f"{repo} is not a git repository")
-        info_file = git_common / "info" / filename
-        info_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(
-            info_file, "a+", encoding="utf-8", errors="surrogateescape",
-        ) as f, _file_lock(f):
+        appending = os.O_RDWR | os.O_CREAT | os.O_APPEND
+        named = _own_link(git_common / "info")
+        with (
+            _folder(named.parent, named.name, make=True) as (folder, inside),
+            _held(_open_file, folder, inside + filename, appending) as info,
+            open(info, "a+", encoding="utf-8", errors="surrogateescape", closefd=False) as f,
+            _file_lock(f),
+        ):
             f.seek(0)
             content = f.read()
             # Git splits these files on "\n" only; ``splitlines`` would
@@ -2978,7 +3865,9 @@ class GitWorktreeOps:
         Each ignored directory named ``node_modules`` reported by ``git
         ls-files --ignored --directory`` in *repo* is linked at the same
         relative path of *wt_dir* when that path is still free and its
-        parent exists.  ``.gitignore`` patterns ending in ``/``
+        parent is a folder of the worktree, reached through no link:
+        the link is made in that folder, opened so (:func:`_folder`),
+        never where a link put on the way leads.  ``.gitignore`` patterns ending in ``/``
         (``node_modules/``) match directories only, not symlinks, so the
         bare pattern ``node_modules`` is added to ``info/exclude`` (shared
         by every worktree of the repository) to keep the link out of
@@ -2996,7 +3885,8 @@ class GitWorktreeOps:
 
         Raises:
             OSError: If ``info/exclude`` cannot be written (no link is
-                created then) or a symlink cannot be made.
+                created then) or a symlink cannot be made (a link put
+                on the way to it since the look included).
         """
         result = _git(
             "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
@@ -3013,15 +3903,18 @@ class GitWorktreeOps:
             dst = wt_dir / rel
             if not src.is_dir() or dst.is_symlink() or dst.exists() or not dst.parent.is_dir():
                 continue
-            wanted.append(rel)
+            if not _under_symlink(wt_dir, entry):
+                wanted.append(rel)
         if not wanted:
             return []
         # The exclusion goes in first: a link created before it would be a
         # plain untracked symlink that ``git add -A`` stages, so when the
         # exclude file cannot be written (OSError propagates) no link is made.
         GitWorktreeOps._append_info_line(repo, "exclude", "node_modules")
+        root = _below_real(repo, wt_dir)
         for rel in wanted:
-            os.symlink((repo / rel).resolve(), wt_dir / rel)
+            with _folder(root, *rel.parent.parts) as (folder, at):
+                os.symlink((repo / rel).resolve(), at + rel.name, dir_fd=folder)
         return wanted
 
     @staticmethod
@@ -3064,6 +3957,11 @@ class GitWorktreeOps:
         environment"), and the text is its ``bin``, a file, so that
         ``python -m venv`` builds nothing there either.
 
+        Each blocker is made new in its folder, opened through no link
+        (:func:`_folder`): a link put at the name or on the way to it
+        since the look is not written through, and a name taken since
+        gets no blocker, as one taken before.
+
         Args:
             repo: Git repo root path (the main checkout).
             wt_dir: The new worktree's root.
@@ -3078,7 +3976,8 @@ class GitWorktreeOps:
             that path gets none.
 
         Raises:
-            OSError: If ``info/exclude`` or a file cannot be written.
+            OSError: If ``info/exclude`` or a file cannot be written, or
+                a link is on the way to it.
         """
         environment = repo / ".venv"
         if not environment.is_dir():
@@ -3097,14 +3996,44 @@ class GitWorktreeOps:
             "check-ignore", "-z", "--stdin", cwd=wt_dir, input="\0".join(free),
         ).stdout.split("\0")
         text = OWN_ENVIRONMENT_BLOCKER.format(environment=environment, worktree=wt_dir)
+        root = _below_real(repo, wt_dir)
         for path in free:
-            blocker = wt_dir / path
-            if path not in ignored:
-                blocker.mkdir()
-                (blocker / ".gitignore").write_text("*\n", encoding="utf-8")
-                blocker = blocker / "bin"
-            blocker.write_text(text, encoding="utf-8")
+            *above, name = Path(path).parts
+            with contextlib.suppress(FileExistsError), _folder(root, *above) as (folder, at):
+                if path in ignored:
+                    _write_new(folder, at + name, text)
+                    continue
+                os.mkdir(at + name, dir_fd=folder)
+                with _folder(root, *above, name) as (blocker, inside):
+                    _write_new(blocker, inside + ".gitignore", "*\n")
+                    _write_new(blocker, inside + "bin", text)
         return True
+
+    @staticmethod
+    def make_work_dir(repo: Path, wt_dir: Path, work_dir: Path) -> None:
+        """Make the folder *work_dir* of the worktree *wt_dir*, and the folders above it there.
+
+        Git checks out tracked files only, so the folder a task works
+        in may be missing in a worktree.  Each folder is made in the
+        one above it, opened through no link (:func:`_folder`): a link
+        put on the way gets no folder made where it leads.  The task
+        then works in *work_dir* by its path, so that path has to name
+        the folder made here: a link put on the way since leads
+        elsewhere, and is refused like one that was there before.
+
+        Args:
+            repo: Git repo root path (the main checkout).
+            wt_dir: The worktree's root.
+            work_dir: The folder to make: *wt_dir* or a folder below it.
+
+        Raises:
+            OSError: A link or a file is on the way, or a folder cannot
+                be made.
+        """
+        below = work_dir.relative_to(wt_dir).parts
+        with _folder(_below_real(repo, wt_dir), *below, make=True) as (folder, _at):
+            if folder is not None and not os.path.samestat(os.fstat(folder), os.stat(work_dir)):
+                raise OSError(errno.ELOOP, "a link was put on the way", str(work_dir))
 
     @staticmethod
     def ensure_scratch_merge_driver(repo: Path) -> None:
@@ -3322,7 +4251,8 @@ class GitWorktreeOps:
         that decision durable across process restarts.
 
         The marker is a file of its own under the repo's git dir
-        (:meth:`_preserve_marker_path`), created with one ``touch``: it
+        (:meth:`_preserve_marker_path`), created once, in its folder
+        opened through no link (:func:`_folder`): it
         contends with nothing, neither a repo lock (a live owner's
         worktree is never reclaimed by another process, and waiting for
         one would park the caller behind a sibling's merge for as long
@@ -3331,7 +4261,8 @@ class GitWorktreeOps:
         holding that file.  The file goes away with the branch
         (:meth:`delete_branch`).
 
-        When the write fails all the same (an unwritable git dir) the
+        When the write fails all the same (an unwritable git dir, a
+        link where the markers are kept) the
         decision is recorded in the process-local
         :data:`_volatile_preserve_claims` instead, so within this
         process :meth:`load_preserve_marker` already reports the branch
@@ -3350,8 +4281,9 @@ class GitWorktreeOps:
         path = GitWorktreeOps._preserve_marker_path(repo, branch)
         if path is not None:
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch()
+                with _folder(path.parent.parent, path.parent.name, make=True) as (folder, at):
+                    with contextlib.suppress(FileExistsError):  # the marker is there
+                        _write_new(folder, at + path.name, "")
                 saved = True
             except OSError:
                 logger.warning(
@@ -3381,6 +4313,28 @@ class GitWorktreeOps:
         return GitWorktreeOps._preserve_marker_on_disk(repo, branch, claims)
 
     @staticmethod
+    def remove_preserve_marker(repo: Path, branch: str) -> None:
+        """Remove the durable preserve-for-review marker of *branch*, if there is one.
+
+        The folder of the markers is opened through no link
+        (:func:`_folder`) and the marker removed in it: nothing is
+        removed where a link put in the git dir leads.
+
+        Args:
+            repo: Git repo root path.
+            branch: The worktree branch name.
+
+        Raises:
+            OSError: The marker cannot be removed, or a link is on the
+                way to it.
+        """
+        path = GitWorktreeOps._preserve_marker_path(repo, branch)
+        if path is None:  # pragma: no cover — not a git repo
+            return
+        with contextlib.suppress(FileNotFoundError), _folder(path.parent) as (folder, at):
+            os.unlink(at + path.name, dir_fd=folder)
+
+    @staticmethod
     def _preserve_marker_on_disk(
         repo: Path, branch: str, claims: dict[str, str] | None = None,
     ) -> bool | None:
@@ -3390,8 +4344,9 @@ class GitWorktreeOps:
         config key earlier versions wrote.  False only for a marker
         file that is verified missing: one that cannot be looked at (a
         git dir git did not name, a ``kiss-preserve/`` this user may
-        not search) is ``None``, which the reclaim of an orphan must
-        not take for "not preserved".
+        not search, a link at ``kiss-preserve`` or on the way to it,
+        which is not followed: :func:`_folder`) is ``None``, which the
+        reclaim of an orphan must not take for "not preserved".
 
         Args:
             repo: Git repo root path.
@@ -3404,12 +4359,14 @@ class GitWorktreeOps:
         if path is None:
             return None
         try:
-            path.stat()
-        except (FileNotFoundError, NotADirectoryError):
-            return False
+            with _folder(path.parent.parent) as (folder, at):
+                kept = _mode(folder, at + path.parent.name)
+            if S_ISDIR(kept):
+                with _folder(path.parent) as (folder, at):
+                    return _mode(folder, at + path.name) != 0
         except OSError:
             return None
-        return True
+        return None if S_ISLNK(kept) else False
 
     @staticmethod
     def _preserve_marker_path(repo: Path, branch: str) -> Path | None:
@@ -3454,13 +4411,15 @@ class GitWorktreeOps:
             existing: Every ``kiss/wt-*`` branch of *repo*.
         """
         marker_dir = GitWorktreeOps._preserve_marker_dir(repo)
-        if marker_dir is None or not marker_dir.is_dir():
+        if marker_dir is None:  # pragma: no cover — not a git repo
             return
-        for marker in marker_dir.iterdir():
-            branch = urllib.parse.unquote(marker.name)
-            if branch.startswith(_WORKTREE_BRANCH_PREFIX) and branch not in existing:
-                with contextlib.suppress(OSError):
-                    marker.unlink()
+        # No folder of markers that is reached through no link and can be listed: none is swept.
+        with contextlib.suppress(OSError), _folder(marker_dir) as (folder, at):
+            for name in _names(folder, at):
+                branch = urllib.parse.unquote(name)
+                if branch.startswith(_WORKTREE_BRANCH_PREFIX) and branch not in existing:
+                    with contextlib.suppress(OSError):
+                        os.unlink(at + name, dir_fd=folder)
 
     @staticmethod
     def _bounded_identity(identity: str) -> str:
@@ -3716,21 +4675,6 @@ class GitWorktreeOps:
         return not GitWorktreeOps._branch_is_expendable(repo, branch)
 
     @staticmethod
-    def _remove_path(path: Path) -> None:
-        """Remove *path* whatever it is (symlink, dir, file, or absent).
-
-        Checks ``is_symlink()`` first because ``is_dir()``/``exists()``
-        follow symlinks: a symlink to a directory must be unlinked, not
-        rmtree'd, and a broken symlink reports ``exists() == False``.
-        """
-        if path.is_symlink():
-            path.unlink()
-        elif path.is_dir():
-            shutil.rmtree(str(path))
-        elif path.exists():
-            path.unlink()
-
-    @staticmethod
     def copy_dirty_state(repo: Path, wt_dir: Path) -> bool:
         """Copy uncommitted/staged/untracked files from main worktree.
 
@@ -3752,9 +4696,15 @@ class GitWorktreeOps:
             OSError: If ``git status`` itself fails (timeout, corrupt
                 index, ...), or a dirty tracked submodule is in the way
                 (its content cannot be snapshotted into the worktree's
-                gitlink), so the caller falls back to direct execution
-                instead of silently running without the user's dirty
-                state.
+                gitlink), or dirty state cannot be read or written, or,
+                where there is dirty state to copy and the system is
+                not Windows, a link is on the way to *repo* or *wt_dir*
+                (the dirty state is read and written through folders
+                opened one in the other, never where a link leads), so
+                the caller falls back to direct execution instead of
+                silently running without the user's dirty state.  A
+                clean main worktree returns False before either tree is
+                opened, and Windows copies by path.
         """
         status = _git("status", "--porcelain", "-z", "-uall", cwd=repo)
         if status.returncode != 0:
@@ -3764,74 +4714,98 @@ class GitWorktreeOps:
             )
         if not status.stdout.strip():
             return False
+        entries = _porcelain_entries(status.stdout)
+        if IS_WINDOWS:  # no descriptor names a folder there: the entries go by their paths
+            return GitWorktreeOps._mirror_entries(entries, None, None, repo, wt_dir)
+        with _opened(repo) as root, _opened(wt_dir) as target:
+            return GitWorktreeOps._mirror_entries(entries, root, target, repo, wt_dir)
 
+    @staticmethod
+    def _mirror_entries(
+        entries: list[tuple[str, str | None, str]],
+        root: int | None, target: int | None, repo: Path, wt_dir: Path,
+    ) -> bool:
+        """Mirror the dirty *entries* of the main worktree *repo* into the worktree *wt_dir*.
+
+        The loop of :meth:`copy_dirty_state`, which opens the two trees
+        for it: *root* is the main worktree and *target* the worktree,
+        both ``None`` where no descriptor names a folder (Windows).
+        Every entry is read in *root* and written in *target* through
+        the folders on its way, following no link
+        (:func:`_open_source`, :func:`_open_target`).
+
+        Returns:
+            True if anything was copied or removed.
+        """
         copied = False
-        for code, old_name, fname in _porcelain_entries(status.stdout):
+        for code, old_name, fname in entries:
             # Only a rename (``R``) vacates ``old_name``: a copy (``C``)
             # leaves its source in place, and that source's own entry
             # may already have mirrored it.
-            if old_name is not None and "R" in code and not _under_symlink(wt_dir, old_name):
-                old_dst = wt_dir / old_name
-                if old_dst.is_symlink() or old_dst.exists():
-                    GitWorktreeOps._remove_path(old_dst)
-                    copied = True
+            if old_name is not None and "R" in code:
+                copied |= _remove_target(target, wt_dir, old_name)
 
-            if _under_symlink(repo, fname) or _under_symlink(wt_dir, fname):
+            if _under_symlink(repo, fname):
                 # The entry's ancestor is (or became) a symlink: the
                 # ancestor's own entry installs the link in *wt_dir* and
                 # takes the stale real directory with it.
                 continue
             src = repo / fname
-            dst = wt_dir / fname
-
-            if src.is_symlink():
-                GitWorktreeOps._remove_path(dst)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                os.symlink(os.readlink(src), dst)
-                copied = True
-            elif src.is_file():
-                GitWorktreeOps._remove_path(dst)
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(src), str(dst))
-                copied = True
-            elif src.is_dir() and not code.startswith("?"):
-                # A dirty TRACKED submodule shows up in porcelain output
-                # as the submodule directory itself (worktree code M/m).
-                # Mirroring its working tree (minus .git) into the new
-                # worktree's uninitialized gitlink directory would flatten
-                # it into files git never sees there: edits to them reach
-                # neither status nor auto-commit, and the finalizer would
-                # remove the worktree with their only copy.  Refuse the
-                # snapshot instead; the caller falls back to running in
-                # the user's checkout.
-                index_entry = _git("ls-files", "--stage", "-z", "--", fname, cwd=repo)
-                if index_entry.stdout.startswith("160000 "):
-                    raise OSError(
-                        f"cannot snapshot the dirty submodule {fname!r} of "
-                        f"{repo} into a worktree"
-                    )
-                # Any other tracked directory entry is a tracked file the
-                # user replaced by a directory (`` D foo`` next to
-                # ``?? foo/x``): mirror it so the worktree's stale file
-                # makes way for the untracked files under it.
-                # Untracked directory entries (``?? dir/``) are embedded
-                # foreign repos/worktrees — git refuses to recurse into
-                # them and they must not be mirrored (copying e.g. an
-                # agent worktree under the repo into itself recurses
-                # until "File name too long").
-                if dst.is_symlink() or dst.is_file():
-                    GitWorktreeOps._remove_path(dst)
-                dst.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(
-                    str(src), str(dst), dirs_exist_ok=True, symlinks=True,
-                    ignore=shutil.ignore_patterns(".git"),
+            # Opened before anything of the worktree's copy goes, and copied
+            # from what was opened: a link put at the name meanwhile is not
+            # followed.  The folder of the copy is opened in the same way:
+            # nothing is written or removed where a link in the worktree leads.
+            with contextlib.ExitStack() as held:
+                source = held.enter_context(_kept(_source_fd, _open_source, root, repo, fname))
+                mirrored = source.kind in ("link", "file") or (
+                    source.kind == "folder" and not code.startswith("?")
                 )
-                copied = True
-            elif dst.is_symlink() or (dst.exists() and not (dst.is_dir() and src.exists())):
-                # Deleted in the main worktree, or an untracked directory
-                # entry landing on a non-directory: drop the stale copy.
-                GitWorktreeOps._remove_path(dst)
-                copied = True
+                place = held.enter_context(
+                    _kept(_place_fd, _open_target, target, wt_dir, fname, mirrored)
+                )
+                if place is None:
+                    continue
+                folder, name = place
+                if source.kind == "link":
+                    _remove_entry(folder, name)
+                    os.symlink(source.target, name, dir_fd=folder)
+                    copied = True
+                elif source.kind == "file":
+                    _remove_entry(folder, name)
+                    _copy_file(source.fd, src, folder, name)
+                    copied = True
+                elif mirrored:
+                    # A dirty TRACKED submodule shows up in porcelain output
+                    # as the submodule directory itself (worktree code M/m).
+                    # Mirroring its working tree (minus .git) into the new
+                    # worktree's uninitialized gitlink directory would flatten
+                    # it into files git never sees there: edits to them reach
+                    # neither status nor auto-commit, and the finalizer would
+                    # remove the worktree with their only copy.  Refuse the
+                    # snapshot instead; the caller falls back to running in
+                    # the user's checkout.
+                    index_entry = _git("ls-files", "--stage", "-z", "--", fname, cwd=repo)
+                    if index_entry.stdout.startswith("160000 "):
+                        raise OSError(
+                            f"cannot snapshot the dirty submodule {fname!r} of "
+                            f"{repo} into a worktree"
+                        )
+                    # Any other tracked directory entry is a tracked file the
+                    # user replaced by a directory (`` D foo`` next to
+                    # ``?? foo/x``): mirror it so the worktree's stale file
+                    # makes way for the untracked files under it.
+                    # Untracked directory entries (``?? dir/``) are embedded
+                    # foreign repos/worktrees — git refuses to recurse into
+                    # them and they must not be mirrored (copying e.g. an
+                    # agent worktree under the repo into itself recurses
+                    # until "File name too long").
+                    _copy_folder(source.fd, src, folder, name)
+                    copied = True
+                elif (mode := _mode(folder, name)) and not (S_ISDIR(mode) and source.kind):
+                    # Deleted in the main worktree, or an untracked directory
+                    # entry landing on a non-directory: drop the stale copy.
+                    _remove_entry(folder, name)
+                    copied = True
 
         return copied
 
@@ -4338,8 +5312,8 @@ class GitWorktreeOps:
                 changed = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
                 if not changed:
                     return True
-                with _locked_index(repo) as (index, lock):
-                    shutil.copy2(index, env["GIT_INDEX_FILE"])
+                with _locked_index(repo) as (index, _lock):
+                    _copy_index(index, env["GIT_INDEX_FILE"], os.O_TRUNC)
                     actual = GitWorktreeOps._index_entries(
                         _git_step(repo, env, "ls-files", "--stage", "-z"),
                     )
@@ -4369,8 +5343,7 @@ class GitWorktreeOps:
                             "staged directory/file overlap in %s; not replacing it", repo,
                         )
                         return False
-                    shutil.copy2(env["GIT_INDEX_FILE"], lock)
-                    os.replace(lock, index)
+                    _replace_index(env["GIT_INDEX_FILE"], index)
             _git(
                 "hook", "run", "--ignore-missing", "post-index-change", "--", "1", "0",
                 cwd=repo, env=hook_env,
@@ -4732,10 +5705,12 @@ class GitWorktreeOps:
     def abort_conflicted_merge(repo: Path, before: str, head_before: str) -> bool:
         """Take back a conflicted merge that was not completed, and nothing but the merge.
 
-        Drops any sequencer state (the resolver's: the user had none
-        when the merge began, see :meth:`operation_in_progress`) and
-        puts the branch back on *head_before* (undoing any commit the
-        resolver made on its own — see :meth:`finish_conflicted_merge`).
+        With a merge in place, drops any sequencer state (the
+        resolver's: the user had none when the merge began, see
+        :meth:`operation_in_progress`; with none in place no resolver
+        ran, and a sequence is the user's) and puts the branch back on
+        *head_before* (undoing any commit the resolver made on its own
+        — see :meth:`finish_conflicted_merge`).
         The paths the merge left unmerged (:meth:`begin_conflicted_merge`
         took note of them) then go back to *head_before* whatever they
         hold by now, since the resolver worked there, the paths it
@@ -4775,9 +5750,9 @@ class GitWorktreeOps:
                 "nothing is taken back", repo,
             )
             return False
-        _git("cherry-pick", "--quit", cwd=repo)
         taken_back = True
         if merge is not None:
+            _git("cherry-pick", "--quit", cwd=repo)
             written, conflicted, on_branch = merge
             head = head_before or "HEAD"
             ref = f"refs/heads/{on_branch}" if on_branch else "HEAD"
@@ -5046,24 +6021,33 @@ class GitWorktreeOps:
         the new directory and its ``.git`` file — so a worktree in the
         making is never mistaken for a husk.
 
+        ``.kiss-worktrees/`` is opened through no link (:func:`_folder`)
+        and its entries are looked at and deleted in it: where a link
+        is at its name, no husk is looked for.
+
         Args:
             repo: Git repo root path.
             registered_worktrees: :meth:`registered_worktrees` of *repo*,
                 listed by the caller under the same locks.
         """
-        root = repo / _WORKTREE_SUBDIR
-        if not root.is_dir():
-            return
+        root = _below_real(repo, repo / _WORKTREE_SUBDIR)
         registered = {wt_dir.resolve() for wt_dir, _branch in registered_worktrees}
-        for entry in root.iterdir():
-            if not entry.name.startswith(_WORKTREE_SLUG_PREFIX):
-                continue
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-            if entry.resolve() in registered or (entry / ".git").exists():
-                continue
-            logger.info("Removing unregistered worktree husk %s", entry)
-            GitWorktreeOps._rmtree_reporting_leftovers(entry)
+        try:
+            with _folder(root) as (folder, at):
+                husks = [
+                    root / name
+                    for name in _names(folder, at)
+                    if name.startswith(_WORKTREE_SLUG_PREFIX)
+                    and S_ISDIR(_mode(folder, at + name))
+                    and (root / name).resolve() not in registered
+                    and not _mode(folder, at + os.path.join(name, ".git"))
+                ]
+        except OSError as exc:  # no such folder; a link at its name
+            logger.debug("No worktree husk is looked for in %s: %s", root, exc)
+            return
+        for husk in husks:
+            logger.info("Removing unregistered worktree husk %s", husk)
+            GitWorktreeOps._rmtree_reporting_leftovers(husk)
 
     @staticmethod
     def registered_worktrees(repo: Path) -> list[tuple[Path, str]]:
@@ -5142,9 +6126,20 @@ class GitWorktreeOps:
                 return index > 0 and GitWorktreeOps._holds_no_other_checkout(repo, wt_dir)
         return (
             bool(records)
-            and wt_dir.name.startswith(_WORKTREE_SLUG_PREFIX)
-            and _same_path(wt_dir.parent, repo / _WORKTREE_SUBDIR)
+            and GitWorktreeOps._is_made_here(repo, wt_dir)
             and not os.path.lexists(wt_dir / ".git")
+        )
+
+    @staticmethod
+    def _is_made_here(repo: Path, wt_dir: Path) -> bool:
+        """Whether *wt_dir* is where a worktree of *repo* is made: ``.kiss-worktrees/kiss_wt-*``.
+
+        By its names below the real folder of *repo* (:func:`_below_real`):
+        a link at ``.kiss-worktrees`` makes no folder elsewhere one of them.
+        """
+        made = _below_real(repo, repo / _WORKTREE_SUBDIR)
+        return wt_dir.name.startswith(_WORKTREE_SLUG_PREFIX) and (
+            _below_real(repo, wt_dir).parent == made
         )
 
     @staticmethod
@@ -5153,30 +6148,35 @@ class GitWorktreeOps:
 
         A registration outlives its directory: a worktree moved aside by
         hand leaves its path, still listed, to another project.  No
-        ``.git`` or an empty directory is the corrupt worktree; a file
+        ``.git`` or an empty directory is the corrupt worktree, where a
+        worktree of *repo* is made (:meth:`_is_made_here`): elsewhere
+        the registration alone, a file of the git dir that a program
+        at work in the repository can write, says nothing of the
+        folder it names.  A file
         is its link when it names an entry of *repo*'s ``worktrees/``
         whose ``gitdir`` names the file back.  A git dir, the link of
-        another repository and one that cannot be read are not.
+        another repository and one that cannot be read are not.  Both
+        files are read through no link (:func:`_path_in`), the entry
+        where git says *repo* keeps it: an entry that is a link
+        elsewhere vouches for nothing.
         """
         dot_git = wt_dir / ".git"
         if not os.path.lexists(dot_git):
-            return True
+            return GitWorktreeOps._is_made_here(repo, wt_dir)
         try:
             if dot_git.is_dir():
-                return not dot_git.is_symlink() and not any(dot_git.iterdir())
+                empty = not dot_git.is_symlink() and not any(dot_git.iterdir())
+                return empty and GitWorktreeOps._is_made_here(repo, wt_dir)
         except OSError:  # a directory that cannot be listed
             return False
         pointer = _path_in(dot_git) or ""
-        common = _git("rev-parse", "--git-common-dir", cwd=repo)
-        if not pointer.startswith("gitdir: ") or common.returncode != 0:
+        common = _git_common_dir(repo)
+        if not pointer.startswith("gitdir: ") or common is None:
             return False
         admin = wt_dir / pointer.removeprefix("gitdir: ")
-        back = _path_in(admin / "gitdir")
-        return (
-            back is not None
-            and _same_path(admin.parent, repo / common.stdout.removesuffix("\n") / "worktrees")
-            and _same_path(admin / back, dot_git)
-        )
+        entry = common / "worktrees" / admin.name
+        back = _path_in(entry / "gitdir")
+        return back is not None and _same_path(admin, entry) and _same_path(entry / back, dot_git)
 
     @staticmethod
     def reclaim_orphaned_worktrees(

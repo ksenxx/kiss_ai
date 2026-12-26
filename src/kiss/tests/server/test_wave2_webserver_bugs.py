@@ -66,7 +66,8 @@ from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import posix_only
+from kiss.tests import subprocess_reaper
+from kiss.tests.conftest import posix_only, source_pinned_env
 from kiss.tests.server.conftest import environ, redirect_persistence, restore_persistence
 
 
@@ -159,6 +160,13 @@ else:
 """
 
 
+def _reap(proc: subprocess.Popen[str]) -> None:
+    """Kill *proc* if it still runs, drain and close its pipes, and wait for it (bounded)."""
+    if proc.poll() is None:
+        proc.kill()
+    proc.communicate(timeout=30)
+
+
 class TestF3VoiceModelCrossProcessRace(unittest.TestCase):
     """F3: two real processes downloading the model concurrently."""
 
@@ -172,24 +180,29 @@ class TestF3VoiceModelCrossProcessRace(unittest.TestCase):
         server_thread = threading.Thread(
             target=httpd.serve_forever, daemon=True
         )
+        self.addCleanup(httpd.server_close)
         server_thread.start()
+        self.addCleanup(server_thread.join, 10)
         self.addCleanup(httpd.shutdown)
         url = f"http://127.0.0.1:{httpd.server_address[1]}/model.tar.gz"
         script = Path(tmpdir) / "child.py"
         script.write_text(_F3_CHILD_SCRIPT)
-        with environ(KISS_HOME=tmpdir):  # the home the two children inherit
+        with environ(KISS_HOME=tmpdir):
             cache = ws_mod._voice_model_cache_path()
-            procs = [
-                subprocess.Popen(
-                    [sys.executable, str(script), url],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    cwd=os.getcwd(),
-                )
-                for _ in range(2)
-            ]
-        results = [p.communicate(timeout=120) for p in procs]
+        child_env = source_pinned_env(KISS_HOME=tmpdir)
+        procs: list[subprocess.Popen[str]] = []
+        for _ in range(2):
+            proc = subprocess.Popen(
+                [sys.executable, str(script), url],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=child_env,
+            )
+            self.addCleanup(_reap, proc)
+            procs.append(proc)
+        deadline = time.monotonic() + 120
+        results = [p.communicate(timeout=max(1.0, deadline - time.monotonic())) for p in procs]
         outs = [out.strip() for out, _err in results]
         self.assertEqual(
             outs,
@@ -339,20 +352,41 @@ class TestF8SpawnCloudflaredRetries(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_retry_exhaustion_reaps_intermediates(self) -> None:
+        """Every failed attempt but the last is waited for and its stderr closed."""
         server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
-        server._spawn_cloudflared(["--url", "http://127.0.0.1:1"], retries=3)
+        # Observe the real Popen objects this thread starts during the
+        # spawn: the subprocess reaper records each in the innermost
+        # bucket of the launching thread.
+        bucket = subprocess_reaper._open_bucket(threading.get_ident())
+        try:
+            # No systemd-run prefix: its own retries would make the count host-dependent.
+            server._spawn_cloudflared(
+                ["--url", "http://127.0.0.1:1"], retries=3, launch_prefix=[],
+            )
+        finally:
+            subprocess_reaper._close_bucket(bucket)
+            launched = [entry.proc for entry in bucket]
+            for child in launched:
+                self.addCleanup(_reap, child)
+        attempts = [p for p in launched if cast(list[str], p.args)[0] == "cloudflared"]
+        self.assertEqual(len(attempts), 3)
         proc = server._tunnel_proc
-        assert proc is not None
-        self.addCleanup(proc.stderr.close if proc.stderr else lambda: None)
-        self.assertIsNotNone(proc.returncode)
-        self.assertEqual(proc.returncode, 1)
-        assert proc.stderr is not None
-        self.assertFalse(proc.stderr.closed)
+        self.assertIs(proc, attempts[-1])
+        # Every attempt was waited for (``returncode`` is set only by the
+        # spawner's own ``poll``/``wait``: a dropped child stays a zombie).
+        self.assertEqual([p.returncode for p in attempts], [1, 1, 1])
+        # The intermediates' stderr pipes were closed; the last one is
+        # left open for the caller's URL-parsing path.
+        self.assertEqual(
+            [p.stderr is not None and p.stderr.closed for p in attempts],
+            [True, True, False],
+        )
+        assert proc is not None and proc.stderr is not None
         self.assertEqual(proc.stderr.read(), "")
 
 
@@ -361,27 +395,24 @@ class TestF5AndF10LiveServer(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         agent_state.agent_states.clear()
+        self.addCleanup(agent_state.agent_states.clear)
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-w2f5-live-")
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
-        await self.server.start_async()
         self._stopped = False
+        self.addAsyncCleanup(self._stop_server)  # also stops a half-started server
+        await self.server.start_async()
 
     async def _stop_server(self) -> None:
         if not self._stopped:
             self._stopped = True
             await self.server.stop_async()
-
-    async def asyncTearDown(self) -> None:
-        await self._stop_server()
-        restore_persistence(self.saved)
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
     async def test_f5_voice_model_unavailable_returns_502(self) -> None:

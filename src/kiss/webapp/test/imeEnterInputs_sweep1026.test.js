@@ -22,7 +22,12 @@ const {
   stubRaf,
   typeInto,
 } = require('./simplify2_harness');
-const {sendHistory, makeRow} = require('./history_helpers');
+const {
+  sendHistory,
+  makeRow,
+  openChatsPage,
+  chatHeader,
+} = require('./history_helpers');
 const {key, IME_FORMS} = require('./ui_antipattern_harness');
 
 function testTricksAddBox() {
@@ -50,15 +55,13 @@ function testTricksAddBox() {
 }
 
 function testHistoryRenameBox() {
-  const {win, posted} = buildPage({bodyClass: 'remote-chat'});
-  win.document.getElementById('sidebar').classList.add('open');
-  send(win, {type: 'configData', config: {work_dir: ''}, apiKeys: {}});
+  const {win, posted} = openChatsPage();
   sendHistory(win, posted, [
     makeRow({id: 'A', task_id: 1, chat_summary: 'Fix the login bug'}),
   ]);
   win.document.querySelector('#history-list .history-chat-rename').click();
-  const titleEl = win.document.querySelector(
-    '#history-list .history-chat-group[data-chat-id="A"] > .history-chat-header > .history-chat-title',
+  const titleEl = chatHeader(win, 'A').querySelector(
+    ':scope > .history-chat-title',
   );
   const input = titleEl.querySelector('input');
   assert.ok(input, 'the pencil opened the rename box');

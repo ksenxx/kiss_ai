@@ -23,7 +23,6 @@ const {
   send,
   readyTabId,
   lastMsg,
-  stubMonaco,
 } = require('./simplify2_harness');
 const {
   openSettings,
@@ -124,10 +123,7 @@ function testTouchedSettingsSheetSavesOnlyTheTouchedFields() {
 }
 
 async function testMonacoFailureKeepsTheReloadButton() {
-  const {win} = makeChatPage({
-    bodyClass: 'remote-chat',
-    beforeScripts: w => stubMonaco(w, false),
-  });
+  const {win} = makeChatPage({bodyClass: 'remote-chat'});
   send(win, {type: 'configData', config: {work_dir: '/ws'}, apiKeys: {}});
   send(win, {
     type: 'fileContent',

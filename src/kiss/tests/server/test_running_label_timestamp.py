@@ -4,21 +4,21 @@
 # add your name here
 
 
-"""Server-only tests extracted from ``kiss.tests.webapp.test_running_label_timestamp``.
+"""Server-side tests of the running label's start/end timestamps.
 
-Moved here because their full dependency closure touches only
-kiss.core, kiss.agents.sorcar and kiss.server (task: relocate
-core+sorcar+server-only test methods to tests/server).
+The browser side of the same clock is covered by
+``src/kiss/webapp/test/resumedRunningTaskClock.test.js``.
 """
 
 
 from __future__ import annotations
 
-import re
+import threading
 from pathlib import Path
 
-import kiss.server
+from kiss.agents.sorcar import daemon_client
 from kiss.server import web_server
+from kiss.tests.server.test_run_agent_subagent_tab import OFFLINE_RUN, DaemonLocalHarness
 
 
 def test_task_runner_persists_start_end_ts_to_extra():
@@ -44,79 +44,49 @@ def test_task_runner_persists_start_end_ts_to_extra():
     assert payload["endTs"] == 456, "payload must carry endTs"
 
 
-# Placement-independent: resolve the server sources from the package
-# rather than from this test file's location.
-TASK_RUNNER = Path(kiss.server.__file__).parent / "task_runner.py"
-SERVER_PY = Path(kiss.server.__file__).parent / "server.py"
-
-
 def _read(p: Path) -> str:
     assert p.is_file(), f"missing: {p}"
     return p.read_text()
 
 
-def test_task_runner_broadcasts_start_ts_on_status_running():
-    """The run of a task (``_run_task_as_sender``, the body of
-    ``_run_task``) must include ``startTs`` (agent's true start time,
-    ms since epoch) on the ``status: running=True`` broadcast so the
-    frontend can anchor its timer to the agent clock."""
-    src = _read(TASK_RUNNER)
-    m = re.search(r"def _run_task_as_sender\(", src)
-    assert m, "_run_task_as_sender not found"
-    rest = src[m.end():]
-    next_def = re.search(r"\n    def\s", rest)
-    body = rest[: next_def.start()] if next_def else rest
-    assert '"running": True' in body, (
-        "expected the running=True broadcast in _run_task body"
-    )
-    assert '"startTs"' in body, (
-        "_run_task must add startTs (ms since epoch) to the "
-        "status: running=True broadcast"
-    )
+class RunTimestampFramesTest(DaemonLocalHarness):
+    """A real daemon run's frames carry the agent clock's start and end."""
 
+    def test_running_status_and_task_done_carry_start_and_end_ts(self) -> None:
+        """``status: running`` has ``startTs``; ``task_done`` repeats it beside ``endTs``.
 
-def test_task_runner_broadcasts_end_ts_on_task_end():
-    """The ``task_end_event`` broadcast must carry ``startTs`` and
-    ``endTs`` so the frontend can compute the duration without
-    relying on its own wall clock."""
-    src = _read(TASK_RUNNER)
-    assert "**task_end_event" in src, (
-        "expected broadcast({**task_end_event, ...}) site"
-    )
-    for m in re.finditer(
-        r"\.broadcast\(\{\*\*task_end_event[^}]*\}\)", src,
-    ):
-        chunk = m.group(0)
-        assert '"startTs"' in chunk, (
-            "task_end_event broadcast must include startTs"
+        The frontend anchors its "Running …" timer to the first and
+        computes the duration from the second, never from its own clock.
+        """
+        self._install_stub({}, threading.Event(), child_marker="\0no child")
+        received = self._open_viewer()
+        result = daemon_client.run(
+            "time this run", work_dir=self.repo, endpoint_file=self.endpoint_file,
+            timeout=60, **OFFLINE_RUN,
         )
-        assert '"endTs"' in chunk, (
-            "task_end_event broadcast must include endTs"
+        assert result.success is True, result
+        self._fence_viewer(received)
+        tab = next(
+            str(e["tabId"]) for e in received
+            if e.get("type") == "status" and str(e.get("tabId", "")).startswith("api-")
         )
-
-
-def test_get_history_emits_start_ts_per_session():
-    """Every history row must carry ``startTs`` (from the row's
-    ``timestamp`` column converted to ms) and ``endTs`` (from the
-    persisted ``extra.endTs`` or 0 if still running)."""
-    src = _read(SERVER_PY)
-    m = re.search(r"def _get_history\(\s*self,", src)
-    assert m, "_get_history not found"
-    rest = src[m.end():]
-    next_def = re.search(r"\n    def\s", rest)
-    body = rest[: next_def.start()] if next_def else rest
-    assert 'session["startTs"]' in body, (
-        "_get_history must set session['startTs'] (ms since epoch)"
-    )
-    assert 'session["endTs"]' in body, (
-        "_get_history must set session['endTs'] (ms since epoch or 0)"
-    )
+        running = [
+            e for e in received
+            if e.get("type") == "status" and e.get("tabId") == tab and e.get("running") is True
+        ]
+        done = [e for e in received if e.get("type") == "task_done" and e.get("tabId") == tab]
+        assert len(running) == 1 and len(done) == 1, (running, done)
+        start_ts = running[0]["startTs"]
+        assert isinstance(start_ts, int) and start_ts > 0, running
+        assert done[0]["startTs"] == start_ts, done
+        assert done[0]["endTs"] >= start_ts, done
+        assert received.index(running[0]) < received.index(done[0])
 
 
 def test_built_html_loads_main_js():
     """Smoke check: the served HTML still references main.js so the
-    frontend timestamp handling (pinned by the static main.js checks in
-    ``kiss.tests.webapp.test_running_label_timestamp``) is
+    frontend timestamp handling (driven by
+    ``webapp/test/resumedRunningTaskClock.test.js``) is
     actually delivered to the chat page."""
     html = web_server._build_html()  # type: ignore[attr-defined]
     assert "main.js" in html

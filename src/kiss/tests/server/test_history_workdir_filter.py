@@ -17,21 +17,19 @@ directories adopted before, newest first, those that still exist).
 from __future__ import annotations
 
 import os
-import re
-import shutil
-import tempfile
-import time
+from collections.abc import Iterator
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
 
 import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
 from kiss.server import web_server
-from kiss.tests.server.conftest import (
-    make_capturing_server,
-    redirect_persistence,
-    restore_persistence,
-)
+from kiss.tests.server.conftest import make_capturing_server
 
 from .test_history_chat_first_task import _history_sessions
+from .test_history_tag_filter import _SelectOptions
 from .test_recent_work_dirs import _IsolatedConfig
 
 
@@ -47,17 +45,9 @@ def _ids(rows: list[th._HistoryEntry]) -> list[str]:
     return [str(r["id"]) for r in rows]
 
 
+@pytest.mark.usefixtures("history_db")
 class TestWorkDirFilterQueries:
     """``_load_history`` (with and without ``query``) filters by work_dir in SQL."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_load_history_keeps_only_rows_of_the_directory(self) -> None:
         kiss_a = _task("Fix the parser", "/home/u/kiss")
@@ -97,17 +87,14 @@ class TestGetHistoryCommand:
     """The ``getHistory`` command threads ``workDir`` down to the query
     and the page-one reply lists the chat header's directories."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-        self.cfg = _IsolatedConfig()
-        self.cfg.enter(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        self.cfg.exit()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _isolated_config(self, history_db: Path) -> Iterator[None]:
+        """Run in the ``history_db`` home with a private ``config.json``."""
+        self.tmpdir = str(history_db)
+        cfg = _IsolatedConfig()
+        cfg.enter(self.tmpdir)
+        yield
+        cfg.exit()
 
     def test_command_filters_and_lists_work_dirs(self) -> None:
         kiss = os.path.join(self.tmpdir, "kiss")
@@ -123,9 +110,7 @@ class TestGetHistoryCommand:
         # The directories chosen as the working directory so far, as the
         # chat header's drop-down lists them: paper was chosen last.
         vc.record_recent_work_dir(gone)
-        time.sleep(0.01)
         vc.record_recent_work_dir(kiss)
-        time.sleep(0.01)
         vc.record_recent_work_dir(paper)
         os.rmdir(gone)
         server, events = make_capturing_server()
@@ -211,11 +196,52 @@ class TestDropdownMarkup:
 
     def test_chat_html_has_the_workdir_select(self) -> None:
         html = (web_server.MEDIA_DIR / "chat.html").read_text(encoding="utf-8")
-        select = re.search(r'<select id="hf-workdir".*?</select>', html, re.S)
-        assert select is not None
-        assert re.findall(r'<option value="([^"]*)"', select.group(0)) == [""]
-        assert re.search(
-            r'<button[^>]*class="fg-row" data-fg="workdir"[^>]*popovertarget="fg-workdir"[^>]*>'
-            r'<span class="fg-row-name">Work dir</span>',
-            html,
-        )
+        options = _SelectOptions("hf-workdir")
+        options.feed(html)
+        options.close()
+        assert options.found, "chat.html has no <select id=hf-workdir>"
+        assert options.values == [""]
+        row = _MenuRow("workdir")
+        row.feed(html)
+        row.close()
+        assert row.attrs is not None, "chat.html has no <button data-fg=workdir>"
+        assert "fg-row" in (row.attrs.get("class") or "").split()
+        assert row.attrs.get("popovertarget") == "fg-workdir"
+        assert row.name.strip() == "Work dir"
+
+
+class _MenuRow(HTMLParser):
+    """Find a Filter and group menu row ``<button data-fg=...>`` as a browser parses it.
+
+    Records the button's attributes and the text of its ``fg-row-name``
+    span; attribute order, quoting and layout do not matter.
+    """
+
+    def __init__(self, fg: str) -> None:
+        super().__init__()
+        self._fg = fg
+        self._in_row = False
+        self._in_name = False
+        self.attrs: dict[str, str | None] | None = None
+        self.name = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Enter the wanted button, or its name span."""
+        attributes = dict(attrs)
+        if tag == "button" and attributes.get("data-fg") == self._fg:
+            self.attrs = attributes
+            self._in_row = True
+        elif tag == "span" and self._in_row:
+            self._in_name = "fg-row-name" in (attributes.get("class") or "").split()
+
+    def handle_data(self, data: str) -> None:
+        """Collect the name span's text."""
+        if self._in_name:
+            self.name += data
+
+    def handle_endtag(self, tag: str) -> None:
+        """Leave the span or the button."""
+        if tag == "span":
+            self._in_name = False
+        elif tag == "button":
+            self._in_row = False

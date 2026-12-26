@@ -55,17 +55,17 @@ itself: it deletes ``select.poll`` AND ``select.select`` from the live
 ``select`` module — exactly what a native Windows interpreter looks like
 to this code path, minus the OS — and proves a real child still receives
 the whole prompt.  Nothing in the code under test is patched; only the
-stdlib module object is temporarily stripped, with a ``try/finally``
-restore.  This gate is unavoidable on Linux CI: fd pressure catches a
-reintroduced ``select.select`` (it raises above FD_SETSIZE) but can
-never catch a reintroduced ``select.poll``, which works fine on any
+stdlib module object is stripped, in a child interpreter of its own so
+no other thread of the test session loses it.  This gate is unavoidable
+on Linux CI: fd pressure catches a reintroduced ``select.select`` (it
+raises above FD_SETSIZE) but can never catch a reintroduced ``select.poll``, which works fine on any
 Linux descriptor.
 """
 
 import contextlib
 import json
 import os
-import select
+import subprocess
 import sys
 import textwrap
 from collections.abc import Iterator
@@ -73,10 +73,9 @@ from pathlib import Path
 
 import pytest
 
-from kiss.core.models import claude_code_model as cc_module
-from kiss.core.models.claude_code_model import ClaudeCodeModel, _find_claude_cli
+from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.model import _CLIProcess
-from kiss.tests.conftest import IS_WINDOWS, install_cli_script
+from kiss.tests.conftest import IS_WINDOWS, install_cli_script, source_pinned_env
 
 # How high the occupied descriptors reach; comfortably past FD_SETSIZE
 # (1024) so every pipe subprocess.Popen creates lands above it.
@@ -103,9 +102,7 @@ def _descriptors_above_fd_setsize() -> Iterator[None]:
     if soft < _FD_CEILING + 64:
         if hard != resource.RLIM_INFINITY and hard < _FD_CEILING + 64:
             pytest.skip(f"RLIMIT_NOFILE hard limit {hard} is too low")
-        resource.setrlimit(
-            resource.RLIMIT_NOFILE, (_FD_CEILING + 64, hard)
-        )
+        resource.setrlimit(resource.RLIMIT_NOFILE, (_FD_CEILING + 64, hard))
     held: list[int] = []
     try:
         while True:
@@ -169,9 +166,7 @@ def _echo_length_cli(tmp_path: Path, sleep_first: float = 0.0) -> str:
 class TestPromptSurvivesAboveFdSetsize:
     """The stdin writer must not depend on the descriptor being < 1024."""
 
-    def test_small_prompt_arrives_intact_above_fd_1024(
-        self, tmp_path: Path
-    ) -> None:
+    def test_small_prompt_arrives_intact_above_fd_1024(self, tmp_path: Path) -> None:
         prompt = "hello from a busy daemon"
         cli = _echo_length_cli(tmp_path)
         with _cli_above_fd_setsize(cli) as proc:
@@ -179,9 +174,7 @@ class TestPromptSurvivesAboveFdSetsize:
             received = [line.strip() for line in proc.lines()]
         assert received == [str(len(prompt.encode("utf-8")))]
 
-    def test_slow_reader_gets_the_whole_big_prompt_above_fd_1024(
-        self, tmp_path: Path
-    ) -> None:
+    def test_slow_reader_gets_the_whole_big_prompt_above_fd_1024(self, tmp_path: Path) -> None:
         # The child sleeps before draining stdin, so the pipe buffer
         # fills and the writer's readiness poller must time out and
         # retry (the "not yet writable" branch) many times.
@@ -191,9 +184,7 @@ class TestPromptSurvivesAboveFdSetsize:
             received = [line.strip() for line in proc.lines()]
         assert received == [str(len(_BIG_PROMPT))]
 
-    def test_child_that_closes_stdin_early_still_replies(
-        self, tmp_path: Path
-    ) -> None:
+    def test_child_that_closes_stdin_early_still_replies(self, tmp_path: Path) -> None:
         # The child closes its stdin without reading it, so the writer's
         # os.write hits EPIPE mid-prompt (the pipe buffer is far smaller
         # than the prompt).  That is the legitimate "child exited before
@@ -230,9 +221,6 @@ class TestPromptSurvivesAboveFdSetsize:
             """,
         )
         monkeypatch.setenv("PATH", str(tmp_path))
-        # Undo the directory's autouse locator stub (it points at a fake
-        # /usr/bin/claude); this test spawns the real stand-in above.
-        monkeypatch.setattr(cc_module, "_find_claude_cli", _find_claude_cli)
         prompt = "audit0903: the prompt must reach the CLI"
         model = ClaudeCodeModel("cc/opus", model_config={"timeout": _TURN_TIMEOUT})
         model.initialize(prompt)
@@ -283,27 +271,38 @@ class TestNoSelectApiInvolved:
     code under test is patched — and drives a real slow-reading child
     with a prompt far larger than the pipe buffer.  On the ``select.poll``
     regression the writer thread died with ``AttributeError``, stdin
-    closed after zero bytes, and the child reported ``0``.  Both are back
-    before the process is closed: on Linux ``Popen.wait(timeout)`` of
-    Python 3.15 itself waits on a pidfd with ``select.poll``.
+    closed after zero bytes, and the child reported ``0``.  The stripping
+    happens in a child interpreter: every other thread of this process
+    needs ``select`` (``Popen.wait(timeout)`` of Python 3.15 waits on a
+    pidfd with ``select.poll``).
     """
 
-    def test_big_prompt_delivered_without_select_poll_or_select(
-        self, tmp_path: Path
-    ) -> None:
+    def test_big_prompt_delivered_without_select_poll_or_select(self, tmp_path: Path) -> None:
         cli = _echo_length_cli(tmp_path, sleep_first=0.5)
-        saved = {
-            name: getattr(select, name)
-            for name in ("poll", "select")
-            if hasattr(select, name)
-        }
-        with _CLIProcess([cli], "Fake CLI", _TURN_TIMEOUT) as proc:
-            try:
-                for name in saved:
-                    delattr(select, name)
-                proc.send_prompt(_BIG_PROMPT)
-                received = [line.strip() for line in proc.lines()]
-            finally:
-                for name, value in saved.items():
-                    setattr(select, name, value)
-        assert received == [str(len(_BIG_PROMPT))]
+        result = subprocess.run(
+            [sys.executable, "-c", _WITHOUT_SELECT, cli, str(len(_BIG_PROMPT))],
+            env=source_pinned_env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == [str(len(_BIG_PROMPT))]
+
+
+# One prompt sent with ``select.poll`` and ``select.select`` gone; prints the child's lines.
+_WITHOUT_SELECT = """
+import json, select, sys
+from kiss.core.models.model import _CLIProcess
+
+cli, size = sys.argv[1], int(sys.argv[2])
+saved = {name: getattr(select, name) for name in ("poll", "select") if hasattr(select, name)}
+with _CLIProcess([cli], "Fake CLI", 30) as proc:
+    for name in saved:
+        delattr(select, name)
+    proc.send_prompt("y" * size)
+    received = [line.strip() for line in proc.lines()]
+    for name, value in saved.items():  # Popen.wait(timeout) in close() polls a pidfd
+        setattr(select, name, value)
+print(json.dumps(received))
+"""

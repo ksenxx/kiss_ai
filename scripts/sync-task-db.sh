@@ -4,9 +4,13 @@
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
 #
-# Sync the task database (~/.kiss/history.db) between this machine and a remote
-# host in *both* directions, so the History panel on either machine lists every
-# task either machine ever ran.
+# Sync the task database (~/.kiss/history.db and, where the release keeps the
+# events in a file of their own, ~/.kiss/events.db beside it) between this
+# machine and a remote host in *both* directions, so the History panel on
+# either machine lists every task either machine ever ran.  A whole copy this
+# script makes of a database holds those two files' rows and not what the
+# machine moved to its archive (history.old.db and events.old.db), and a
+# database it replaces leaves that archive where it is.
 #
 # Usage:  scripts/sync-task-db.sh user@ip-address [local-project-dir remote-project-dir]
 #
@@ -27,8 +31,10 @@
 #      above what the other side holds), and nothing here is deleted or
 #      overwritten wholesale: the web apps on both machines keep running
 #      throughout.  When this machine has no database at all, the remote
-#      takes a consistent snapshot (``VACUUM INTO``), which is downloaded in
-#      full instead, verified, and put in place.
+#      takes a consistent snapshot (``VACUUM INTO``; one file that holds the
+#      events too, wherever the remote keeps them), which is downloaded in
+#      full instead, verified, and put in place.  A remote that several
+#      people sign in to cuts the snapshot down to its owner's tasks first.
 #   2. here -> remote.  The mirror image: a delta of this machine's rows,
 #      minus the tasks still in flight here, its work directories re-pointed
 #      at the deployment, merged into the remote's database in place.
@@ -78,7 +84,9 @@
 #     A probe that did not run authorises nothing.  Whatever file
 #     it replaces is kept as ~/.kiss/history.db.replaced-<time>, complete: the
 #     pages that were still only in its -wal are folded into it first, and if
-#     they cannot be, that -wal is kept alongside instead.  An older backup is
+#     they cannot be, that -wal is kept alongside instead.  The events file of
+#     a database that has one is kept with it, under the same stamp, as
+#     ~/.kiss/events.db.replaced-<time>.  An older backup is
 #     never written over, and the tables no sync moves — that machine's own
 #     usage counters — are carried from that file into the database which
 #     replaced it.
@@ -87,6 +95,17 @@
 #     says go ahead anyway, and SORCAR_LIVE_TASK_WINDOW sets how recent a
 #     task's newest event has to be for the task to count as running (300
 #     seconds by default; 0 turns the check off).
+#   * What somebody else ran on a machine that several people sign in to
+#     stays on that machine.  Its web app keeps, beside the history, a file
+#     that says which tasks are its owner's (``own-rows.json``).  A delta
+#     carries the owner's tasks alone, and so does every whole copy this
+#     script moves: the snapshot of a first download and the upload of the
+#     fallback are cut down by sync_db.py on the machine that made them,
+#     before any of them travels, and the database they were taken from is
+#     left as it is.  The database of such a machine is never replaced
+#     either: a file made here could not hold what its other users ran, so
+#     the fallback is refused there and rows reach it by the merge alone.
+#     Where the file cannot be read, nothing travels on that path.
 #   * A pass that could not finish leaves both databases as they were, says so,
 #     and makes the script exit non-zero.
 #
@@ -101,7 +120,10 @@
 #     ``VACUUM INTO`` instead yields one self-contained file holding one
 #     consistent point in time.  It rewrites the whole database, so it is
 #     taken only when a whole database has to travel -- never for the delta
-#     merge, which reads the live database at one instant on its own.
+#     merge, which reads the live database at one instant on its own.  A
+#     database that keeps its events in events.db is two such trios; its
+#     events are added to that one file (see "A consistent, self-contained
+#     copy of a live database" below).
 #   * A kiss-web left running on the remote from an earlier deploy holds the
 #     old database open.  Deleting the file underneath it makes it create a
 #     fresh empty one; the upload then lands on that same inode, and the first
@@ -169,6 +191,11 @@ DB="$KISS_DIR/history.db"
 # apart by its schema and sets it aside (see src/kiss/scripts/legacy_task_db.py).
 RENAMED="$(python3 "$LEGACY_TASK_DB" "$KISS_DIR" adopt)" || die "Could not rename $KISS_DIR/sorcar.db."
 [[ -z "$RENAMED" ]] || info "$RENAMED"
+# A link that leads to no file this user can see -- to a disk that is not
+# there, into a directory that cannot be entered -- is not "no history here
+# yet": the download of pass 1 would take the name from the history it leads to.
+[[ -f "$DB" || ! -L "$DB" ]] \
+    || die "$DB is a link that leads to no file this machine can read. Nothing was synced."
 # Where the remote leaves the snapshot pass 1 reads.  Expanded by the remote
 # shell, so it is written with a literal $HOME everywhere below.
 REMOTE_SNAPSHOT='$HOME/.kiss/history.db.outgoing'
@@ -182,6 +209,10 @@ OMIT_LIVE_TASKS="$TMP_DIR/omit-live-tasks.py"
 # Run on a whole-database snapshot before it travels (see "What never
 # travels" below).
 OMIT_PROJECTS="$TMP_DIR/omit-projects.py"
+# The Python that knows the files of a task database: put in front of the
+# lines that use it, here and on the remote (see "A consistent,
+# self-contained copy of a live database" below).
+TASK_DB_PY="$TMP_DIR/task-db.py"
 export RELOCATE OMIT_LIVE_TASKS RUNNING_TASKS LIVE_TASK_WINDOW
 
 # One exit path for everything that has to be undone, armed before any of it
@@ -215,17 +246,69 @@ incomplete() {
     INCOMPLETE=1
 }
 
+# One sync of a machine's task database at a time.  The remote half keeps two
+# scratch files at fixed names (history.db.outgoing and history.db.incoming):
+# a second deploy to the same machine would overwrite them, and
+# scripts/check-remote-disk-space.sh removes them as leftovers.  A python3 on
+# the remote holds flock(2) on ~/.kiss/history.db.sync.lock until its stdin,
+# fd 8 of this run, closes (cleanup, or this run dying) or its connection
+# drops; the kernel lets go of the lock with the process.
+#
+# That connection can drop while this run's other commands still get
+# through, so the lock alone does not keep a run that lost it off the files.
+# The holder writes a token of its own into the lock file, and whoever takes
+# the lock next writes over it (a sync its own token, the disk check
+# nothing): each remote command of this run on the scratch files starts with
+# SYNC_FENCE, which ends it unless the token is still this run's.
+SYNC_LOCK_WAIT_TENTHS="${KISS_SYNC_LOCK_WAIT_TENTHS:-6000}"
+SYNC_LOCK_PID=""
+SYNC_FENCE='exit 1;'
+REMOTE_SYNC_LOCK='python3 -c "import fcntl, os, secrets, sys; f = open(os.path.expanduser(\"~/.kiss/history.db.sync.lock\"), \"a\"); fcntl.flock(f, fcntl.LOCK_EX); token = secrets.token_hex(8); f.truncate(0); f.write(token); f.flush(); print(\"held\", token, flush=True); sys.stdin.read()"'
+# The web app this run stopped is started again under the lock, after this
+# run let go of it: a sync that took the lock over may be between stopping
+# the app and swapping the database in, and the start waits for it to end
+# (at most WAIT seconds) instead of opening the database under its swap.
+REMOTE_START_WEB_APP='python3 -c "import fcntl, os, signal, subprocess; signal.alarm(int(os.environ[\"WAIT\"])); f = open(os.path.expanduser(\"~/.kiss/history.db.sync.lock\"), \"a\"); fcntl.flock(f, fcntl.LOCK_EX); signal.alarm(0); subprocess.run([\"systemctl\", \"--user\", \"start\", \"kiss-web.service\"], capture_output=True)"'
+
+# Take the remote's sync lock, waiting for another deploy's sync to end for
+# at most SYNC_LOCK_WAIT_TENTHS tenths of a second.  False when the lock is
+# not held: the remote is busy, out of reach, or has no python3.
+hold_sync_lock() {
+    local tenths answer
+    mkfifo "$TMP_DIR/sync-lock.in"
+    ssh "$TARGET" 'mkdir -p "$HOME/.kiss" && '"$REMOTE_SYNC_LOCK" \
+        < "$TMP_DIR/sync-lock.in" > "$TMP_DIR/sync-lock.out" 2>/dev/null &
+    SYNC_LOCK_PID=$!
+    exec 8> "$TMP_DIR/sync-lock.in"
+    for (( tenths = 0; tenths < SYNC_LOCK_WAIT_TENTHS; tenths++ )); do
+        answer="$(cat "$TMP_DIR/sync-lock.out" 2>/dev/null)"
+        if [[ "$answer" =~ ^held\ ([0-9a-f]+)$ ]]; then
+            SYNC_FENCE='[ "$(cat "$HOME/.kiss/history.db.sync.lock")" = '"${BASH_REMATCH[1]}"' ] || exit 1;'
+            return 0
+        fi
+        kill -0 "$SYNC_LOCK_PID" 2>/dev/null || return 1
+        sleep 0.1
+    done
+    warn "Another deploy has been syncing the task database on $TARGET for" \
+         "$(( SYNC_LOCK_WAIT_TENTHS / 10 )) s."
+    return 1
+}
+
 cleanup() {
     if (( REMOTE_SNAPSHOT_MADE )); then
-        ssh "$TARGET" "rm -f \"$REMOTE_SNAPSHOT\"" >/dev/null 2>&1 \
+        ssh "$TARGET" "$SYNC_FENCE rm -f \"$REMOTE_SNAPSHOT\"" >/dev/null 2>&1 \
             || warn "Could not remove $TARGET:$REMOTE_SNAPSHOT — delete it by hand."
     fi
     if (( REMOTE_INCOMING_MADE )); then
-        ssh "$TARGET" 'rm -f "$HOME/.kiss/history.db.incoming"' >/dev/null 2>&1 \
+        ssh "$TARGET" "$SYNC_FENCE"' rm -f "$HOME/.kiss/history.db.incoming"' >/dev/null 2>&1 \
             || warn "Could not remove $TARGET:~/.kiss/history.db.incoming — delete it by hand."
     fi
+    if [[ -n "$SYNC_LOCK_PID" ]]; then
+        exec 8>&-
+        kill "$SYNC_LOCK_PID" 2>/dev/null || true
+    fi
     if (( REMOTE_WEB_APP_STOPPED )); then
-        ssh "$TARGET" 'systemctl --user start kiss-web.service >/dev/null 2>&1 || true' \
+        ssh "$TARGET" "WAIT=$(( SYNC_LOCK_WAIT_TENTHS / 10 + 1 )) $REMOTE_START_WEB_APP" \
             || warn "Could not start the web app on $TARGET — start it by hand."
     fi
     rm -rf "$TMP_DIR"
@@ -233,13 +316,249 @@ cleanup() {
 trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
+# A consistent, self-contained copy of a live database
+#
+# A whole database travels as one file, whichever release wrote it.  One that
+# is one file, history.db, is copied by ``VACUUM INTO``.  A release that keeps
+# the events in a file of their own (events.db beside history.db, see
+# src/kiss/agents/sorcar/db_files.py) has a database of two files, each
+# written on its own, so its copy is made in two steps: the history file by
+# ``VACUUM INTO``, and then the tables of the events file, added to that copy
+# with the ids and the indexes they have and with the declaration ``events``
+# has in a database that is one file.  The result is such a database: every
+# script and every release reads it as one, and a release that keeps two
+# files makes two of it when it opens it.  It holds the live pair only: what
+# the daily pass moved to the archive (history.old.db and events.old.db)
+# stays on its machine.
+#
+# The two steps read one moment.  This process takes the write lock of both
+# files before the first and holds them until the second has its view of the
+# events file, so no transaction is committed to either file in between: the
+# tasks of the copy and the events added to it are as they were together.  A
+# journal replayed between the steps rewrites the events of a finished task,
+# and would otherwise leave the row of before it beside the events of after
+# it.  Writers wait for as long as the history file takes to copy -- the small
+# one of the two, the events are not in it -- and no longer: the events are
+# copied from that view once the locks are released.
+#
+# No event is copied whose task is not in the copy.  Events without a task row
+# are a state the database is in every day: those a task wrote after the daily
+# pass archived it, and those of a deleted task that are not purged yet.
+#
+# timeout: an agent may be writing to the same database, and the snapshot only
+# needs to wait out its current commit.
+# ---------------------------------------------------------------------------
+cat > "$TASK_DB_PY" <<'PY'
+"""The files of a task database, for the Python this script runs here and on the remote."""
+import os
+import pathlib
+import sqlite3
+import sys
+import time
+
+# What ``events`` is declared as in a database that is one file.
+EVENTS_DDL = """CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL REFERENCES task_history(id),
+    seq INTEGER NOT NULL,
+    event_json TEXT NOT NULL,
+    timestamp REAL NOT NULL
+)"""
+
+
+def events_file(history):
+    """The events file of the history file *history* (events_db_path of db_files.py)."""
+    if os.path.islink(history):
+        history = os.path.realpath(history)
+    folder, name = os.path.split(history)
+    if name.startswith("history"):
+        return os.path.join(folder, "events" + name[len("history"):])
+    return os.path.join(folder, name + ".events")
+
+
+def read_only(path):
+    """The file: URI that opens *path* read-only.
+
+    as_uri() escapes the path, so that a '#', '?' or '%' in it stays part of
+    the file's name instead of starting the URI's fragment, its query or an
+    escape.
+    """
+    return pathlib.Path(path).absolute().as_uri() + "?mode=ro"
+
+
+def tables(con, schema="main"):
+    """The names of the tables of the database *con* knows as *schema*."""
+    return {row[0] for row in con.execute(
+        f"SELECT name FROM {schema}.sqlite_master WHERE type = 'table'")}
+
+
+def opened(uri):
+    """A connection by the file: URI *uri* that has read its database, and so has its files open."""
+    con = sqlite3.connect(uri, uri=True)
+    try:
+        con.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.Error:
+        con.close()
+        raise
+    return con
+
+
+def lacks_its_wal(path):
+    """Whether *path* is a WAL database with no -wal file, and with no journal to roll back."""
+    path = os.path.realpath(path)  # SQLite keeps both beside the file a link leads to
+    try:
+        with open(path, "rb") as file:
+            header = file.read(20)
+    except OSError:
+        return False
+    return header[18:] == b"\x02\x02" and not (
+        os.path.lexists(path + "-wal") or os.path.lexists(path + "-journal"))
+
+
+def connect_read_only(path):
+    """A connection that can only read the database file *path*, and has read it.
+
+    SQLite reads a WAL database through its -wal file, and a read-only
+    connection creates an empty one where there is none: the last program to
+    close the database deleted it.  The SQLite of the python3 a Mac comes with
+    does not, and cannot open such a database ("unable to open database
+    file"), which says nothing about the database.  There a connection that
+    may write reads once, which has SQLite create the file, and is closed once
+    the read-only one is open beside it.  It runs nothing else and is not the
+    last to close, so it folds no -wal in and deletes none; and it is opened
+    only where there is no -wal whose rows it could move and no journal it
+    could roll back.
+    """
+    uri = pathlib.Path(path).absolute().as_uri()
+    try:
+        return opened(uri + "?mode=ro")
+    except sqlite3.OperationalError:
+        if not lacks_its_wal(path):
+            raise
+    creator = opened(uri + "?mode=rw")
+    try:
+        return opened(uri + "?mode=ro")
+    finally:
+        creator.close()
+
+
+def tables_of(path):
+    """The names of the tables of the database file *path*."""
+    con = connect_read_only(path)
+    try:
+        return tables(con)
+    finally:
+        con.close()
+
+
+def take_write_locks(live):
+    """Take the write lock of every file of *live*, never waiting for one while holding another.
+
+    A writer that locks the same files in another order is then kept waiting
+    by this process only while it holds them all, never while it waits for one.
+    """
+    live.execute("PRAGMA busy_timeout = 0")
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            live.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
+
+
+def add_events(copy):
+    """Give *copy* the tables of ``ev``, for the tasks it holds.
+
+    Run in one transaction of *copy*, the connection of a copy of the history
+    file that has the events file attached as ``ev`` (see snapshot).
+    """
+    # The index that keeps a release which knows one file only from creating
+    # the table in a history file: this file is to hold the table.
+    copy.execute("DROP INDEX IF EXISTS main.events")
+    declared = copy.execute(
+        "SELECT name, sql FROM ev.sqlite_master"
+        " WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()
+    if "events" not in {name for name, _ in declared}:
+        raise SystemExit("the events file holds no events table")
+    for name, sql in declared:
+        table = '"%s"' % name.replace('"', '""')
+        copy.execute(EVENTS_DDL if name == "events" else sql)
+        columns = {row[1] for row in copy.execute(f"PRAGMA ev.table_info({table})")}
+        # The plus keeps the scan in the order of the rows, which is the order
+        # they are best written in; all but a few of them are copied.
+        of_a_task_copied = (" WHERE +task_id IN (SELECT id FROM main.task_history)"
+                            if "task_id" in columns else "")
+        copy.execute(f"INSERT INTO main.{table} SELECT * FROM ev.{table}" + of_a_task_copied)
+    for (sql,) in copy.execute(
+            "SELECT sql FROM ev.sqlite_master"
+            " WHERE type = 'index' AND sql IS NOT NULL").fetchall():
+        copy.execute(sql)
+    # The ids the events file has given out, so that the next one is new here too.
+    if "sqlite_sequence" in tables(copy, "ev"):
+        copy.execute(
+            "DELETE FROM main.sqlite_sequence WHERE name IN (SELECT name FROM ev.sqlite_sequence)")
+        copy.execute("INSERT INTO main.sqlite_sequence SELECT name, seq FROM ev.sqlite_sequence")
+
+
+def snapshot(database, target):
+    """Copy the live task database *database* to the one file *target*, complete in itself."""
+    for suffix in ("", "-journal", "-wal", "-shm"):  # what a run that died left
+        if os.path.lexists(target + suffix):
+            os.unlink(target + suffix)
+    live = sqlite3.connect(database, timeout=60, isolation_level=None)
+    events = events_file(database)
+    one_file = "events" in tables(live)
+    two_files = not one_file and os.path.isfile(events)
+    if two_files:
+        # Held from before the history file is copied until the events file
+        # is seen: what is read of the two is then of one moment.
+        locks = sqlite3.connect(database, isolation_level=None)
+        locks.execute("ATTACH DATABASE ? AS ev", (events,))
+        take_write_locks(locks)
+    live.execute("VACUUM INTO ?", (target,))
+    if one_file and "events" not in tables_of(target):
+        # The web app gave the events their file between the two looks at the
+        # database: the copy is its history file alone, taken without a lock.
+        raise SystemExit("the database became two files while it was copied; sync again")
+    if two_files:
+        copy = sqlite3.connect(pathlib.Path(target).absolute().as_uri(),
+                               uri=True, isolation_level=None)
+        copy.execute("ATTACH DATABASE ? AS ev", (read_only(events),))
+        copy.execute("BEGIN")
+        copy.execute("SELECT count(*) FROM ev.sqlite_master").fetchone()
+        locks.close()
+        add_events(copy)
+        copy.execute("COMMIT")
+        copy.close()
+    live.close()
+PY
+
+snapshot_local_db() {
+    { cat "$TASK_DB_PY"; echo 'snapshot(sys.argv[1], sys.argv[2])'; } \
+        | python3 - "$DB" "$SNAPSHOT"
+}
+
+# ---------------------------------------------------------------------------
 # What the two sides have
 #
 # A delta merge needs a database with the two history tables (task_history
-# and events; chat_summaries is optional and skipped where absent) on the
+# and events, the latter in the events file where the database has one;
+# chat_summaries is optional and skipped where absent) on the
 # receiving end.  A missing or unreadable one (first deploy, torn earlier upload) or a
 # database without those tables is reported here and decides both passes:
 # pass 1 has nothing to bring back, and pass 2 falls back to a full upload.
+#
+# ``unreadable`` is what SQLite itself calls no database or a damaged one, and
+# nothing else.  A file it could not get into -- one that cannot be opened, is
+# locked, or waits for a writer to roll a journal back -- may hold every task
+# of that machine: the probe says ``cannot read``, the file and SQLite's
+# reason, and the sync ends there with both databases as they were.  A name
+# that cannot be followed (a link to a disk that is not there, or into a
+# directory that cannot be entered) gets the same answer: ``missing`` is a
+# name that nothing has.
 #
 # ``unknown`` -- the probe itself did not run, so this says nothing about what
 # is on the remote -- is deliberately a state of its own: a dropped connection
@@ -249,30 +568,74 @@ step "Looking at the task database on $TARGET ..."
 # A remote that has not started version 2026.10.2 yet still holds the
 # database as sorcar.db: it is renamed first (as this machine's was above), so
 # that the probe and both passes look at the file that holds the history.
-if REMOTE_RENAMED="$(ssh "$TARGET" 'python3 - "$HOME/.kiss" adopt' < "$LEGACY_TASK_DB" 2>/dev/null)"; then
+if ! hold_sync_lock; then
+    REMOTE_DB_STATE=unknown
+elif REMOTE_RENAMED="$(ssh "$TARGET" 'python3 - "$HOME/.kiss" adopt' < "$LEGACY_TASK_DB" 2>/dev/null)"; then
     [[ -z "$REMOTE_RENAMED" ]] || info "$TARGET: $REMOTE_RENAMED"
-    REMOTE_DB_STATE="$(ssh "$TARGET" 'python3 -' <<'PY' 2>/dev/null || echo unknown
-import os
-import pathlib
-import sqlite3
+    REMOTE_DB_STATE="$(cat "$TASK_DB_PY" - <<'PY' | ssh "$TARGET" 'python3 -' 2>/dev/null || echo unknown
+import stat
 
 path = os.path.expanduser("~/.kiss/history.db")
-if not os.path.isfile(path):
-    print("missing")
+# Said after the state: whether a file that says whose the tasks are lies
+# beside the history (see "Whose rows a whole copy holds" below).
+rule = " rule" if os.path.lexists(os.path.join(os.path.dirname(path), "own-rows.json")) else ""
+
+
+def is_file(file):
+    """Whether *file* is a regular file; a name that cannot be followed ends the probe."""
+    try:
+        return stat.S_ISREG(os.stat(file).st_mode)
+    except OSError as error:
+        if not os.path.lexists(file):
+            return False
+        print(f"cannot read {file}: {error.strerror}")
+        raise SystemExit
+
+
+if not is_file(path):
+    print("missing" + rule)
     raise SystemExit
-try:
-    con = sqlite3.connect(pathlib.Path(path).absolute().as_uri() + "?mode=ro", uri=True)
-    tables = {row[0] for row in con.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'")}
-    con.close()
-except sqlite3.Error:
-    print("unreadable")
-    raise SystemExit
-print("ok" if {"task_history", "events"} <= tables else "incompatible")
+
+
+def tables_or_answer(file):
+    """The tables of *file*; where SQLite cannot read it, the answer that says so ends the probe."""
+    try:
+        return tables_of(file)
+    except sqlite3.Error as error:
+        # "file is not a database" and "database disk image is malformed" are
+        # raised as DatabaseError itself; what could not be opened or was
+        # locked is raised as a subclass of it.
+        if type(error) is sqlite3.DatabaseError:
+            print("unreadable" + rule)
+        else:
+            print(f"cannot read {file}: {error}")
+        raise SystemExit
+
+
+found = tables_or_answer(path)
+if "events" not in found and is_file(events_file(path)):
+    # A release that keeps the events in a file of their own: the table is
+    # there, or the database has none for a merge to write to.  An events
+    # file that cannot be read is said as a history file that cannot be.
+    found |= tables_or_answer(events_file(path)) & {"events"}
+print(("ok" if {"task_history", "events"} <= found else "incompatible") + rule)
 PY
 )"
 else
     REMOTE_DB_STATE=unknown
+fi
+if [[ "$REMOTE_DB_STATE" == "cannot read "* ]]; then
+    # The first line is the answer; a connection that died after it left more.
+    REMOTE_DB_STATE="${REMOTE_DB_STATE%%$'\n'*}"
+    die "Could not read the task database on $TARGET (${REMOTE_DB_STATE#cannot read })." \
+        "It may hold tasks, so it was left as it is and nothing was synced."
+fi
+# Set when the remote keeps a file beside its history that says whose the
+# tasks are: several people may use that machine.
+REMOTE_HAS_RULE=0
+if [[ "$REMOTE_DB_STATE" == *" rule" ]]; then
+    REMOTE_HAS_RULE=1
+    REMOTE_DB_STATE="${REMOTE_DB_STATE% rule}"
 fi
 # A connection that dies mid-command can leave a line of output behind before
 # the "unknown" appended above, so only a whole, recognised answer counts as
@@ -282,20 +645,6 @@ case "$REMOTE_DB_STATE" in
     ok|missing|unreadable|incompatible) ;;
     *) REMOTE_DB_STATE=unknown ;;
 esac
-
-# ---------------------------------------------------------------------------
-# A consistent, self-contained copy of a live database
-#
-# timeout: an agent may be writing to the same database, and the snapshot only
-# needs to wait out its current commit.
-# ---------------------------------------------------------------------------
-snapshot_local_db() {
-    python3 -c 'import sqlite3, sys
-con = sqlite3.connect(sys.argv[1], timeout=60)
-con.execute("VACUUM INTO ?", (sys.argv[2],))
-con.close()' "$DB" "$SNAPSHOT" \
-        && python3 "$OMIT_PROJECTS" "$SNAPSHOT"
-}
 
 # ---------------------------------------------------------------------------
 # What never travels
@@ -349,6 +698,35 @@ with con:
     con.execute("DROP TABLE IF EXISTS chat_owners")
 con.close()
 PY
+
+# ---------------------------------------------------------------------------
+# Whose rows a whole copy holds
+#
+# A machine that several people sign in to keeps what each of them ran apart,
+# and its web app leaves beside the history, in ``own-rows.json``, which of
+# the tasks are its owner's (see src/kiss/scripts/sync_db.py).  A delta holds
+# the owner's tasks alone.  A snapshot is a copy of the whole database, so
+# sync_db.py cuts it down to what a delta would carry, on the machine that
+# made it, before it is sent anywhere -- on the remote for a first sync's
+# download, here for the fallback's upload -- and never touches the database
+# the snapshot was taken from.  It answers ``one`` where every task is the
+# owner's, and ``several`` with the number of tasks kept and the number taken
+# out where it cut the copy down.  That is the first thing done to a snapshot:
+# the helper above, which changes rows, then runs on the owner's alone, and a
+# trigger that somebody left in the history has gone with the cut before it
+# could note another user's row in a table that travels.
+#
+# This script does not read that file.  It looks whether one is there -- the
+# commands it sends to the remote anyway say so (the probe above, the
+# snapshot of a first sync, the stop of the web app before a replacement) --
+# and only then asks sync_db.py, so a machine without the file is synced by
+# the very commands that synced it before.
+# Where the file is there and nothing can go by it (it is damaged, or
+# sync_db.py is missing from this checkout), the copy does not travel.
+# ---------------------------------------------------------------------------
+own_rows_only() {
+    [[ -f "$SYNC_DB" ]] && python3 "$SYNC_DB" --own-rows-only "$@"
+}
 
 # ---------------------------------------------------------------------------
 # What is done to the rows before they travel
@@ -530,17 +908,74 @@ pull_from_remote() {
 # database that appeared meanwhile (a web app starting up as this ran) is
 # merged into rather than replaced.
 # ---------------------------------------------------------------------------
+# The snapshot holds its events itself.  What is found here without a history
+# file is not this database's: an events file, which the web app would take
+# for the events of the tasks arriving, and the -wal and -shm of a history
+# file that is gone, which SQLite would read into the file arriving.  Each is
+# renamed with replaced-<time> after the name of its database
+# (events.db.replaced-<time>, history.db.replaced-<time>-wal), never deleted
+# -- a -wal and -shm before their file, so that no file is ever left beside a
+# -wal that is not its own.  A rename that fails puts back the ones made, and
+# so does a snapshot that cannot be put in place (put_orphans_back): no file
+# is left without the ones it had beside it.
+ORPHANS_STAMP=""
+set_orphans_aside() {
+    local name suffix
+    ORPHANS_STAMP="replaced-$(date -u +%Y%m%dT%H%M%SZ)"
+    # Never over what was kept before under one of the names of this second.
+    while [[ -n "$(ls -d -- "$DB.$ORPHANS_STAMP"{,-wal,-shm} \
+                         "$KISS_DIR/events.db.$ORPHANS_STAMP"{,-wal,-shm} 2>/dev/null)" ]]; do
+        ORPHANS_STAMP="$ORPHANS_STAMP+"
+    done
+    for name in "$DB" "$KISS_DIR/events.db"; do
+        for suffix in -wal -shm ""; do
+            # Not what has the history file's own name: the snapshot goes there.
+            [[ "$name$suffix" != "$DB" && -e "$name$suffix" ]] || continue
+            mv "$name$suffix" "$name.$ORPHANS_STAMP$suffix" || { put_orphans_back; return 1; }
+        done
+    done
+}
+
+put_orphans_back() {
+    local name suffix
+    for name in "$KISS_DIR/events.db" "$DB"; do
+        for suffix in "" -wal -shm; do
+            [[ "$name$suffix" != "$DB" && -e "$name.$ORPHANS_STAMP$suffix" ]] || continue
+            mv "$name.$ORPHANS_STAMP$suffix" "$name$suffix" || true
+        done
+    done
+}
+
 download_remote_db() {
-    local expected got held applied incoming="$TMP_DIR/incoming.db"
+    local expected got held applied own left kept incoming="$TMP_DIR/incoming.db"
+    # The snapshot's number of tasks, and whether the remote says whose they are.
+    local counted='^[0-9]+( rule)?$'
     step "Snapshotting the task database on $TARGET ..."
     REMOTE_SNAPSHOT_MADE=1
-    if ! expected="$(ssh "$TARGET" 'python3 -' < "$TMP_DIR/remote-snapshot.py")" \
-            || [[ ! "$expected" =~ ^[0-9]+$ ]]; then
+    if ! expected="$(ssh "$TARGET" "$SYNC_FENCE python3 -" < "$TMP_DIR/remote-snapshot.py")" \
+            || [[ ! "$expected" =~ $counted ]]; then
         incomplete "Could not snapshot the task database on $TARGET" \
                    "(no space in ~/.kiss, or a stuck writer?) — nothing brought back."
         return 0
     fi
-    if ! ssh "$TARGET" "python3 - \"$REMOTE_SNAPSHOT\"" < "$OMIT_PROJECTS"; then
+    # Several people may use the remote: its snapshot is cut down to its
+    # owner's tasks there, before any of it comes here and before anything
+    # else is done to it (see "Whose rows a whole copy holds").
+    if [[ "$expected" == *" rule" ]]; then
+        expected="${expected% rule}"
+        if ! own="$(own_rows_only "$TARGET:~/.kiss/history.db" \
+                        "$TARGET:~${REMOTE_SNAPSHOT#\$HOME}")"; then
+            incomplete "Could not tell which of the tasks on $TARGET are its owner's" \
+                       "— nothing brought back, so what other people ran there stays there."
+            return 0
+        fi
+        if [[ "$own" == several* ]]; then
+            read -r _ expected left <<< "$own"
+            info "$left task(s) that other people ran on $TARGET stay there:" \
+                 "only its owner's tasks travel."
+        fi
+    fi
+    if ! ssh "$TARGET" "$SYNC_FENCE python3 - \"$REMOTE_SNAPSHOT\"" < "$OMIT_PROJECTS"; then
         incomplete "Could not take $TARGET's projects out of its snapshot" \
                    "— nothing brought back, so their API keys stay there."
         return 0
@@ -550,14 +985,14 @@ download_remote_db() {
     REMOTE_FINGERPRINT_AT_PULL="$(remote_fingerprint "$REMOTE_SNAPSHOT")"
     relocation_ready || return 0
     if [[ -n "$LOCAL_DIR" && -n "$REMOTE_DIR" ]] \
-            && ! ssh "$TARGET" "python3 - \"$REMOTE_SNAPSHOT\" $(shquote "$REMOTE_DIR") \
+            && ! ssh "$TARGET" "$SYNC_FENCE python3 - \"$REMOTE_SNAPSHOT\" $(shquote "$REMOTE_DIR") \
                 $(shquote "$LOCAL_DIR")" < "$RELOCATE" >/dev/null; then
         incomplete "Could not re-point $TARGET's work directories at $LOCAL_DIR" \
                    "— nothing brought back, so its paths cannot overwrite yours."
         return 0
     fi
     step "Downloading $expected task(s) from $TARGET ..."
-    ssh "$TARGET" "gzip -1 -c \"$REMOTE_SNAPSHOT\"" | gzip -dc > "$incoming" \
+    ssh "$TARGET" "$SYNC_FENCE gzip -1 -c \"$REMOTE_SNAPSHOT\"" | gzip -dc > "$incoming" \
         || { incomplete "Downloading the task database from $TARGET failed."; return 0; }
     got="$(python3 -c 'import pathlib, sqlite3, sys
 uri = pathlib.Path(sys.argv[1]).absolute().as_uri() + "?mode=ro&immutable=1"
@@ -593,7 +1028,20 @@ print(con.execute("SELECT count(*) FROM task_history").fetchone()[0])' "$incomin
     got=$((got - applied))
     mkdir -p "$KISS_DIR" && chmod 700 "$KISS_DIR"
     if [[ ! -f "$DB" ]]; then
-        mv "$incoming" "$DB"
+        if ! set_orphans_aside; then
+            incomplete "Could not move what $KISS_DIR holds without a history file" \
+                       "out of the way — $TARGET's tasks were left there."
+            return 0
+        fi
+        if ! mv "$incoming" "$DB"; then
+            put_orphans_back
+            incomplete "Could not put the task database of $TARGET in place at $DB" \
+                       "— its tasks were left there."
+            return 0
+        fi
+        for kept in "$KISS_DIR/events.db.$ORPHANS_STAMP"{,-wal,-shm} "$DB.$ORPHANS_STAMP"-{wal,shm}; do
+            [[ ! -e "$kept" ]] || info "Found here without a history file, and kept: $kept."
+        done
         info "Task database created at $DB from $TARGET ($got task(s))."
         PULL_COMPLETE=1
         return 0
@@ -645,9 +1093,25 @@ push_to_remote() {
 # holds, which the upload verifies on arrival, in SNAPSHOT_TASKS.
 SNAPSHOT_TASKS=""
 snapshot_outgoing_db() {
+    local own left no_snapshot="Could not snapshot $DB (no space in $TMP_DIR, or a stuck writer?)."
     step "Snapshotting $DB ..."
-    snapshot_local_db \
-        || die "Could not snapshot $DB (no space in $TMP_DIR, or a stuck writer?)."
+    snapshot_local_db || die "$no_snapshot"
+    # Several people may use this machine: the upload is cut down to its
+    # owner's tasks before anything else is done to it (see "Whose rows a
+    # whole copy holds").
+    if [[ -e "$KISS_DIR/own-rows.json" || -L "$KISS_DIR/own-rows.json" ]]; then
+        if ! own="$(own_rows_only "$DB" "$SNAPSHOT")"; then
+            incomplete "Could not tell which of the tasks in $DB are its owner's" \
+                       "— nothing was sent, so what other people ran here stays here."
+            return 1
+        fi
+        if [[ "$own" == several* ]]; then
+            read -r _ _ left <<< "$own"
+            info "$left task(s) that other people ran on this machine stay here:" \
+                 "only its owner's tasks travel."
+        fi
+    fi
+    python3 "$OMIT_PROJECTS" "$SNAPSHOT" || die "$no_snapshot"
     if ! bash "$PREPARE_DELTA" "$SNAPSHOT" "$LOCAL_DIR" "$REMOTE_DIR"; then
         incomplete "The snapshot of $DB could not be prepared for $TARGET — nothing was sent."
         return 1
@@ -676,7 +1140,37 @@ snapshot_outgoing_db() {
 #
 # A probe that did not run (``unknown``) says nothing about the remote, so it
 # never authorises a replacement.
+#
+# Nor is the database of a machine that several people use ever replaced, in
+# whatever state it is.  What its other users ran never comes here -- pass 1
+# brings its owner's tasks alone -- and with the database would go what the
+# web app there keeps in it of the users whose history is locked away under a
+# key of their own.  Rows reach such a machine by the merge and by nothing
+# else; one that has no database yet gets one when its web app starts.
 # ---------------------------------------------------------------------------
+# Is the remote's history its owner's alone?  sync_db.py says, where the file
+# that tells whose the tasks are was seen there (see "Whose rows a whole copy
+# holds").  Asked twice, as the fingerprint below is: before the replacement is
+# decided on, of a machine where the probe saw the file, and again once the
+# web app is stopped and nobody can be let in there any more, of a machine
+# where the command that stopped it saw the file too.
+remote_history_is_one_users() {
+    local own
+    (( REMOTE_HAS_RULE )) || return 0
+    if ! own="$(own_rows_only "$TARGET:~/.kiss/history.db")"; then
+        incomplete "Cannot tell whether the tasks on $TARGET are all its owner's," \
+                   "so its database was left as it is."
+        return 1
+    fi
+    [[ "$own" != "one" ]] || return 0
+    incomplete "Refusing to replace the task database on $TARGET: several people" \
+               "use that machine, and a database made here would hold its owner's" \
+               "tasks alone — what the others ran there would be gone. Nothing" \
+               "there was changed. Fix what the warnings above report and sync" \
+               "again; a machine without a database gets one when its web app starts."
+    return 1
+}
+
 # Has the remote's database stood still since pass 1 read it?  Asked twice: once
 # before the replacement is decided on, and again once the web app is stopped
 # and nothing there can write any more -- the second answer is the one that
@@ -706,11 +1200,13 @@ remote_unchanged_since_pull() {
 }
 
 may_replace_remote_db() {
+    remote_history_is_one_users || return 1
     case "$REMOTE_DB_STATE" in
         missing) return 0 ;;
         unreadable|incompatible)
             warn "The database on $TARGET is $REMOTE_DB_STATE — replacing it," \
-                 "and keeping it as ~/.kiss/history.db.replaced-<time>."
+                 "and keeping it as ~/.kiss/history.db.replaced-<time> (its events" \
+                 "file, where it has one, as ~/.kiss/events.db.replaced-<time>)."
             return 0
             ;;
     esac
@@ -721,7 +1217,8 @@ may_replace_remote_db() {
         # never seen, and the replacement would throw it away.
         remote_unchanged_since_pull || return 1
         warn "Replacing the database on $TARGET wholesale; its own tasks are" \
-             "already here, and it is kept as ~/.kiss/history.db.replaced-<time>."
+             "already here, and it is kept as ~/.kiss/history.db.replaced-<time>" \
+             "(its events file, where it has one, as ~/.kiss/events.db.replaced-<time>)."
         return 0
     fi
     incomplete "Refusing to replace the task database on $TARGET: its tasks" \
@@ -740,7 +1237,7 @@ may_replace_remote_db() {
 # driven by a test harness, the developer's own).
 # ---------------------------------------------------------------------------
 upload_whole_db() {
-    local tasks="$1" running backup
+    local tasks="$1" running backup events_backup kept prepared=0
     # Stopping the web app kills the task it is running: the agent stops
     # mid-step and the steps it had left are gone.  A task counts as running
     # when its newest event is younger than the window (see
@@ -767,7 +1264,8 @@ upload_whole_db() {
             return 0
         fi
     fi
-    # The upload lands as a second file beside the database it replaces, so
+    # The upload lands as a second file beside the database it replaces (one
+    # file that holds the events too, so its size is that of both), so
     # the room for it has to be there before anything is stopped: a
     # transfer that dies half-way with "No space left on device" leaves the
     # remote without a web app for nothing, and (until this check) with a
@@ -794,14 +1292,25 @@ upload_whole_db() {
     fi
     step "Stopping the remote web app so nothing holds its database open ..."
     REMOTE_WEB_APP_STOPPED=1
-    ssh "$TARGET" 'mkdir -p "$HOME/.kiss" && chmod 700 "$HOME/.kiss"
+    # The last line looks once more for the file that says whose the tasks are,
+    # and says with status 3 that it is there: a web app that was started on
+    # the remote since the probe may have left one.
+    ssh "$TARGET" "$SYNC_FENCE"' mkdir -p "$HOME/.kiss" && chmod 700 "$HOME/.kiss"
                    systemctl --user stop kiss-web.service >/dev/null 2>&1 || true
                    home_re=$(printf %s "$HOME" | sed "s/[][\\.^\$*+?(){}|\/]/\\\\&/g")
                    pkill -f "$home_re/.*kiss-web" >/dev/null 2>&1 || true
                    sleep 1
-                   rm -f "$HOME"/.kiss/history.db.incoming' \
-        || die "Could not prepare $TARGET for the upload."
+                   rm -f "$HOME"/.kiss/history.db.incoming || exit 1
+                   [ ! -e "$HOME/.kiss/own-rows.json" ] && [ ! -L "$HOME/.kiss/own-rows.json" ] || exit 3' \
+        || prepared=$?
+    case "$prepared" in
+        0) ;;
+        3) REMOTE_HAS_RULE=1 ;;
+        *) die "Could not prepare $TARGET for the upload." ;;
+    esac
 
+    # Asked again now that nobody can be let in there any more.
+    remote_history_is_one_users || return 0
     # Nothing there can write any more, so this answer cannot go stale between
     # here and the swap.  It is the one that makes the replacement safe rather
     # than merely likely to be safe: whatever a last-second task wrote there
@@ -830,10 +1339,10 @@ upload_whole_db() {
     step "Uploading $tasks tasks to $TARGET ..."
     REMOTE_INCOMING_MADE=1
     gzip -1 -c "$SNAPSHOT" \
-        | ssh "$TARGET" 'gzip -dc > "$HOME/.kiss/history.db.incoming"' \
+        | ssh "$TARGET" "$SYNC_FENCE"' gzip -dc > "$HOME/.kiss/history.db.incoming"' \
         || die "Uploading the task database to $TARGET failed."
 
-    if ! ssh "$TARGET" "EXPECTED='$tasks' bash -s" > "$TMP_DIR/swap.out" <<'SWAP'
+    if ! ssh "$TARGET" "EXPECTED='$tasks' FENCE=$(shquote "$SYNC_FENCE") bash -s" > "$TMP_DIR/swap.out" <<'SWAP'
 set -e
 cd "$HOME/.kiss"
 got=$(python3 -c 'import sqlite3
@@ -869,20 +1378,40 @@ print(con.execute("SELECT count(*) FROM task_history").fetchone()[0])')
 # still complete if the last step below cannot be taken.  Either way the old
 # -wal is gone before the new database takes its place: a -wal left beside a
 # database it does not belong to is how a database gets corrupted.
-if [ -f history.db ]; then
-    backup="history.db.replaced-$(date -u +%Y%m%dT%H%M%SZ)"
-    while [ -e "$backup" ]; do backup="$backup+"; done
-    folded=1
-    if [ -f history.db-wal ]; then
-        python3 -c 'import sqlite3, sys
-con = sqlite3.connect("history.db", timeout=30)
+#
+# A database whose events are in a file of their own is replaced as the pair
+# it is.  The file arriving holds its events itself, and an events.db left
+# beside it would be taken for them by the web app, so that file is kept too,
+# under the stamp of the history file's backup: events.db.replaced-<time>,
+# which is where every reader of history.db.replaced-<time> looks for it.  It
+# is renamed rather than linked -- nothing may be left under its name -- with
+# its -wal folded in first where that can be done, and what is left of its
+# -wal and -shm renamed before it, so that no file is ever beside a -wal that
+# is not its own.  It goes back under its name if the last step cannot be
+# taken.  An events.db found here without a history.db is kept the same way.
+# The archive (history.old.db and events.old.db) is that machine's own and
+# stays as it is.
+#
+# Fold the -wal of the database $1 into it; fails when frames are left in it.
+fold_wal() {
+    python3 -c 'import sqlite3, sys
+con = sqlite3.connect(sys.argv[1], timeout=30)
 try:
     busy, frames, _ = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
 finally:
     con.close()
 # TRUNCATE leaves an empty log behind when it folded everything in, so
 # anything else -- a busy reader, frames still in the log -- means it did not.
-sys.exit(0 if busy == 0 and frames <= 0 else 1)' 2>/dev/null || folded=0
+sys.exit(0 if busy == 0 and frames <= 0 else 1)' "$1" 2>/dev/null
+}
+stamp="replaced-$(date -u +%Y%m%dT%H%M%SZ)"
+while [ -e "history.db.$stamp" ] || [ -e "events.db.$stamp" ]; do stamp="$stamp+"; done
+events_backup="events.db.$stamp"
+if [ -f history.db ]; then
+    backup="history.db.$stamp"
+    folded=1
+    if [ -f history.db-wal ]; then
+        fold_wal history.db || folded=0
     fi
     ln history.db "$backup" 2>/dev/null || cp -p history.db "$backup" \
         || { echo "ERROR: cannot keep a copy of the database being replaced" >&2; exit 1; }
@@ -892,20 +1421,44 @@ sys.exit(0 if busy == 0 and frames <= 0 else 1)' 2>/dev/null || folded=0
     fi
     echo "SORCAR_DB_BACKUP=$backup"
 fi
+# Once more right before the steps that change the database: a sync that took
+# the lock over since may have put its own upload in history.db.incoming.  It
+# ends the script here, while the events file still has its name.
+eval "$FENCE"
+put_events_back() {
+    for suffix in "" -wal -shm; do
+        [ ! -e "$events_backup$suffix" ] || mv "$events_backup$suffix" "events.db$suffix" || true
+    done
+}
+if [ -f events.db ] && [ -f events.db-wal ]; then
+    fold_wal events.db || true
+fi
+for suffix in -wal -shm ""; do
+    [ -e "events.db$suffix" ] || continue
+    if ! mv "events.db$suffix" "$events_backup$suffix"; then
+        put_events_back
+        echo "ERROR: cannot keep the events file of the database being replaced" >&2
+        exit 1
+    fi
+done
 # The -shm is an index into the -wal, and the local endpoint file describes a
 # daemon that is gone; neither says anything about the database arriving.
-rm -f history.db-wal history.db-shm sorcar-local.json
-# The one step that takes the old database away.  If it cannot be taken, the old
-# database is still here under its own name -- and gets its -wal back, so that
-# what is here is the database that was here, whole.
-if ! mv -f history.db.incoming history.db; then
+# Then the one step that takes the old database away.  If either cannot be
+# done, the old database is still here under its own name -- and gets its -wal
+# and its events file back, so that what is here is the database that was
+# here, whole.  Nothing else stands between the events file leaving its name
+# and this: no command whose failure would end the script in between.
+if ! rm -f history.db-wal history.db-shm sorcar-local.json \
+        || ! mv -f history.db.incoming history.db; then
     # No backup means there was no database here to put back.
     if [ -n "${backup:-}" ] && [ -f "$backup-wal" ]; then
         cp -p "$backup-wal" history.db-wal || true
     fi
+    put_events_back
     echo "ERROR: cannot put the new database in place; the previous one is still here" >&2
     exit 1
 fi
+[ ! -e "$events_backup" ] || echo "SORCAR_EVENTS_BACKUP=$events_backup"
 SWAP
     then
         die "The upload did not verify on $TARGET — its previous database was kept."
@@ -914,10 +1467,17 @@ SWAP
     # remove any more.
     REMOTE_INCOMING_MADE=0
     backup="$(sed -n 's/^SORCAR_DB_BACKUP=//p' "$TMP_DIR/swap.out" | tail -1)"
+    events_backup="$(sed -n 's/^SORCAR_EVENTS_BACKUP=//p' "$TMP_DIR/swap.out" | tail -1)"
+    # The name comes back from the remote: only one the swap gives is repeated.
+    [[ "$events_backup" =~ ^events\.db\.replaced-[0-9A-Za-z]+\+*$ ]] || events_backup=""
     info "Task database replaced on $TARGET ($tasks tasks)."
     if [[ -n "$backup" ]]; then
-        info "The database it replaced is kept as ~/.kiss/$backup."
-        carry_over_counters "$backup"
+        kept="~/.kiss/$backup${events_backup:+ and ~/.kiss/$events_backup}"
+        info "The database it replaced is kept as $kept."
+        carry_over_counters "$backup" "$kept"
+    elif [[ -n "$events_backup" ]]; then
+        info "The events file found there without a history file is kept as" \
+             "~/.kiss/$events_backup."
     fi
 }
 
@@ -936,17 +1496,18 @@ SWAP
 # the history -- what the two passes exist for -- is already in place.
 # ---------------------------------------------------------------------------
 carry_over_counters() {
-    local backup="$1"
+    # The history file the replacement kept, and the files that database is kept as.
+    local backup="$1" kept="$2"
     # The name comes back from the remote, and goes into a remote command line.
     [[ "$backup" =~ ^history\.db\.replaced-[0-9A-Za-z]+\+*$ ]] \
         || { warn "'$backup' is not a name this script gave a backup — leaving it alone."
              return 0; }
     [[ -f "$CARRY_OVER" ]] || { warn "$CARRY_OVER is missing — the usage counters" \
-        "of the replaced database were left in ~/.kiss/$backup."; return 0; }
+        "of the replaced database were left in $kept."; return 0; }
     if ! ssh "$TARGET" "python3 - \"\$HOME/.kiss/$backup\" \"\$HOME/.kiss/history.db\"" \
             < "$CARRY_OVER"; then
         warn "Could not carry the usage counters of the replaced database over;" \
-             "they are in ~/.kiss/$backup on $TARGET."
+             "they are in $kept on $TARGET."
     fi
 }
 
@@ -955,22 +1516,20 @@ carry_over_counters() {
 # file rather than a heredoc inside a command substitution so that a failing
 # ssh can be caught instead of aborting the whole sync.
 # ---------------------------------------------------------------------------
-cat > "$TMP_DIR/remote-snapshot.py" <<'PY'
-"""Copy this machine's live task database to a self-contained snapshot."""
-import os
-import pathlib
-import sqlite3
-
+cat "$TASK_DB_PY" - > "$TMP_DIR/remote-snapshot.py" <<'PY'
+# Copy this machine's live task database to a self-contained snapshot.
 database = os.path.expanduser("~/.kiss/history.db")
-snapshot = database + ".outgoing"
-if os.path.exists(snapshot):
-    os.unlink(snapshot)
-con = sqlite3.connect(database, timeout=60)
-con.execute("VACUUM INTO ?", (snapshot,))
+target = database + ".outgoing"
+snapshot(database, target)
+con = sqlite3.connect(read_only(target), uri=True)
+tasks = con.execute("SELECT count(*) FROM task_history").fetchone()[0]
 con.close()
-con = sqlite3.connect(pathlib.Path(snapshot).absolute().as_uri() + "?mode=ro", uri=True)
-print(con.execute("SELECT count(*) FROM task_history").fetchone()[0])
-con.close()
+# Said after the count: whether a file that says whose the tasks are lies
+# beside the history.  Looked for once the snapshot is taken: a machine says
+# who its users are before one of them records a task, so a snapshot that
+# holds somebody else's task was taken with the file in place.
+rule = os.path.lexists(os.path.join(os.path.dirname(database), "own-rows.json"))
+print(f"{tasks} rule" if rule else tasks)
 PY
 
 case "$REMOTE_DB_STATE" in
@@ -990,7 +1549,7 @@ esac
 # The remote's snapshot has served its purpose; do not leave a copy of the
 # database lying around while the upload below needs the same disk.
 if (( REMOTE_SNAPSHOT_MADE )); then
-    ssh "$TARGET" "rm -f \"$REMOTE_SNAPSHOT\"" >/dev/null 2>&1 \
+    ssh "$TARGET" "$SYNC_FENCE rm -f \"$REMOTE_SNAPSHOT\"" >/dev/null 2>&1 \
         && REMOTE_SNAPSHOT_MADE=0 \
         || warn "Could not remove $TARGET:$REMOTE_SNAPSHOT yet."
 fi

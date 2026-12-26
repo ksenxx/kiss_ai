@@ -58,6 +58,7 @@ const {
 const {
   makeRunner,
   key,
+  showApp,
   openExplorer,
   explorerRow,
   runMenuItem,
@@ -130,6 +131,7 @@ function saveButton(form) {
 async function main() {
   await test('the Connectors refresh button neither sends nor spins while disconnected', () => {
     const {win, posted} = makePage();
+    showApp(win, 'connectors');
     send(win, {type: 'cronJobs', jobs: []});
     send(win, {type: 'daemonStatus', connected: false});
     posted.length = 0;
@@ -333,6 +335,7 @@ async function main() {
 
   await test('Schedule editor: one update per save, across a repeated Enter and the poll; a refusal or a drop releases it; a save while disconnected is refused with a note', () => {
     const {win, posted} = makePage();
+    showApp(win, 'schedule');
     const list = byId(win, 'meta-schedule-list');
     const jobs = [
       {id: 'a', name: 'Digest', schedule: 'every 5m', what: 'x', enabled: true},

@@ -319,6 +319,8 @@ _TOO_LONG = 10**_MAX_DIGITS
 """What a longer run of digits reads as: more than any claim or figure number."""
 _MAX_RANGE = 1000
 """Figures the numeric ranges of one text are expanded to (:func:`_figure_ids`)."""
+_MAX_TABLE_PADDING = 10_000
+"""Empty cells padding the rows of one pipe table to its widest row (:func:`table_rows`)."""
 _MAX_LINKS = 20_000
 """Dependencies of a claim on an earlier claim that the claim gates follow in one draft.
 
@@ -678,14 +680,15 @@ def _antecedent_sections(
     claims: list[tuple[int, int, str]],
     parents: dict[int, list[int]],
     findings: list[tuple[int, str, str]],
-    unread: int,
+    unread: int | None,
 ) -> list[str]:
     """Return the two sections of the antecedent problems among *findings*.
 
     ``antecedent basis problems`` fails on a term that a claim outside the chain
     introduces (``definiteness.introducing_claims``; the line names that claim) and on
-    claim *unread*, from which the scan did not read (0: it read every claim): its line
-    says that the scan did not run there, which is no gap found and no pass either.
+    the claim at position *unread* of *claims*, from which the scan did not read
+    (``None``: it read every claim): its line says that the scan did not run there, which
+    is no gap found and no pass either.
     ``antecedent basis to check`` lists the other problems.  A problem that a multiple
     dependent claim has through several of its parents is one line that names them
     (``via claims 1 to 3``), not a line for each.
@@ -693,12 +696,13 @@ def _antecedent_sections(
     lines = {n: line for n, line, _ in claims}
     gaps = _antecedent_gaps(findings)
     to_fix, to_check = [], []
-    if unread:
+    if unread is not None:
+        number, at, _ = claims[unread]
         # First of the hits: the report lists only the first ``_MAX_ITEMS`` of a gate.
         to_fix.append(
-            f"the scan did not run on claim {unread} (L{lines[unread]}) and the claims after it: "
+            f"the scan did not run on claim {number} (L{at}) and the claims after it: "
             f"more than {definiteness.MAX_ANTECEDENT_WORK} characters of claims and their "
-            "parents' phrases"
+            "parents' chains"
         )
     sources = definiteness.introducing_claims(claims, parents, gaps)
     for (n, problem, via), source in zip(gaps, sources):
@@ -728,7 +732,8 @@ def claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
     Args:
         draft: The parsed draft, or one made of extracted claims (``check_patent_claims``
             of ``/review_patent``): only its ``CLAIMS`` section is read.
-        jurisdiction: ``"US"`` or ``"EP"``.  It sets the fee thresholds and whether the
+        jurisdiction: ``"US"`` or ``"EP"`` in any case, ``"EPO"`` for ``"EP"``.  It sets
+            the fee thresholds and whether the
             multiple-dependent-claim rules of 37 CFR 1.75(c) fail the gate (``"US"``) or
             are only listed, and adds the two-part-form list outside the US.
 
@@ -746,6 +751,7 @@ def claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
         other than the parent's and acts recited in a system claim.  Last the lists of
         ``said``, missing transitions and dependent claims without a further limitation.
     """
+    jurisdiction = {"EPO": "EP"}.get(jurisdiction.upper(), jurisdiction.upper())
     claims = draft.claims
     texts = {n: t for n, _, t in claims}
     report: list[str] = []
@@ -900,28 +906,6 @@ def claim_gates(draft: Draft, jurisdiction: str) -> list[str]:
 def _found(findings: list[tuple[int, str, str]], *categories: str) -> list[str]:
     """Return ``claim N: <words>`` for the *findings* of *categories*, in claim order."""
     return [f"claim {n}: {words}" for n, category, words in findings if category in categories]
-
-
-def claim_findings(draft: Draft) -> list[tuple[int, str, str]]:
-    """Return the 35 U.S.C. 112(b) findings of the claims of *draft*.
-
-    Each is ``(claim number, category, words)`` with a category of
-    ``definiteness.CATEGORIES``: what :func:`claim_gates` prints under its two
-    antecedent sections (one finding for each parent a multiple dependent claim has
-    the problem through) and under its lists of indefinite and undefined terms,
-    means-plus-function wording, a class other than the parent's and acts recited in
-    a system claim.  A claim set with more than ``_MAX_LINKS`` dependencies gets none
-    (:func:`claim_gates` fails it earlier).
-    """
-    defined = sorted(n for n, _, _ in draft.claims)
-    parents: dict[int, list[int]] = {}
-    links = 0
-    for n, _, text in draft.claims:
-        parents[n] = _resolve(n, claim_parents(text, n)[0], defined)[0]
-        links += len(parents[n])
-        if links > _MAX_LINKS:
-            return []
-    return definiteness.findings(draft.claims, parents)[0]
 
 
 def _claim_hits(claims: list[tuple[int, int, str]], pattern: str) -> list[str]:
@@ -1212,7 +1196,9 @@ def table_rows(paragraph: str) -> list[list[str]]:
 
     A table is a header line, a ``---|---`` separator line and data lines that each
     contain an unescaped pipe; outer pipes are optional.  The separator line is
-    dropped and every row is padded to the width of the widest row.
+    dropped and every row is padded to the width of the widest row.  A table that
+    needs more than ``_MAX_TABLE_PADDING`` empty cells for it (one ragged row of pipes
+    is enough) raises ``ValueError``: its rows are not what the draft means to file.
     """
     lines = [line.strip() for line in paragraph.splitlines() if line.strip()]
     if len(lines) < 2 or not _TABLE_SEPARATOR.fullmatch(lines[1]):
@@ -1221,6 +1207,12 @@ def table_rows(paragraph: str) -> list[list[str]]:
         return []
     rows = [_table_cells(line) for line in lines[:1] + lines[2:]]
     width = max(len(row) for row in rows)
+    missing = len(rows) * width - sum(len(row) for row in rows)
+    if missing > _MAX_TABLE_PADDING:
+        raise ValueError(
+            f"the table headed {lines[0][:60]!r} lacks {missing} cells of its widest row "
+            f"(limit {_MAX_TABLE_PADDING}); give each row the same cells"
+        )
     return [row + [""] * (width - len(row)) for row in rows]
 
 
@@ -1236,7 +1228,8 @@ def blocks(draft: Draft) -> list[tuple[str, str]]:
     never a table, whatever pipes its lines have).
     A table or a display is part of the paragraph above it and has no number of its
     own (37 CFR 1.52(b)(6)).  Figures are not blocks: the specification must not
-    contain drawings (37 CFR 1.58(a)); ``build_patent`` puts them on sheets.
+    contain drawings (37 CFR 1.58(a)); ``build_patent`` puts them on sheets.  A table
+    too ragged to pad raises :func:`table_rows`'s ``ValueError``.
     """
     out: list[tuple[str, str]] = [("title", _plain(draft.title))]
     for name, _ in draft.order:
@@ -1363,7 +1356,8 @@ def write_docx(path: Path, parts: list[tuple[str, str]]) -> int:
         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
         f"<w:body>{''.join(body)}{_DOCX_SECTION}</w:body></w:document>"
     )
-    staged = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    # A short name, as ``_pdf``'s job name: a longer one than *path*'s may be too long.
+    staged = path.with_name(f"kiss-{uuid.uuid4().hex}.tmp")
     try:
         with zipfile.ZipFile(staged, "x", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("[Content_Types].xml", _DOCX_TYPES)
@@ -1450,11 +1444,15 @@ def _tex(text: str) -> str:
 _TEX_HEAD = (
     "\\documentclass[12pt]{article}\n"
     "\\usepackage[letterpaper,top=2cm,left=2.5cm,right=2cm,bottom=2cm]{geometry}\n"
-    "\\usepackage[T1]{fontenc}\n\\usepackage{amssymb}\n\\usepackage{graphicx}\n"
-    "\\usepackage{tabularx}\n"
+    "\\usepackage[T1]{fontenc}\n\\IfFileExists{lmodern.sty}{\\usepackage{lmodern}}{}\n"
+    "\\usepackage{amssymb}\n\\usepackage{graphicx}\n\\usepackage{tabularx}\n"
     "\\renewcommand{\\baselinestretch}{1.5}\n\\setlength{\\parindent}{0pt}\n"
     "\\setlength{\\parskip}{0.6em}\n\\begin{document}\n"
 )
+"""The preamble of both PDFs.  Latin Modern is taken where it is installed: the default
+fonts of the T1 encoding are outlines only in the ``cm-super`` package, and a TeX without
+it sets the PDF in bitmaps whose text cannot be searched, copied or read back (the
+``check_patent_claims`` of /review_patent reports an unreadable file)."""
 
 
 def _tex_table(text: str) -> str:
@@ -1588,8 +1586,9 @@ def build_patent(draft_path: str, tex_bin: str = "") -> str:
         ``.aux`` or ``.log``; the PDF of a LaTeX run that failed is not written.
         Nothing is written, and the one line returned says why, when a file of the
         build is the draft itself (a ``.tex`` or ``.docx`` passed as the draft, a link
-        to it), when the draft repeats a section or when a claim number is too long
-        to be one.
+        to it), when the draft repeats a section, when a claim number is too long
+        to be one or when a table's rows lack more than ``_MAX_TABLE_PADDING`` cells
+        of its widest row.
     """
     path = Path(draft_path).expanduser().resolve()
     if not path.is_file():
@@ -1611,7 +1610,10 @@ def build_patent(draft_path: str, tex_bin: str = "") -> str:
                     f"not built: claim number of more than {_MAX_DIGITS} digits "
                     f"({', '.join(long)}); number the claims 1, 2, 3"
                 )
-            parts = blocks(draft)
+            try:
+                parts = blocks(draft)
+            except ValueError as e:  # a table too ragged to pad
+                return f"not built: {e}"
             docx = path.with_suffix(".docx")
             numbered = write_docx(docx, parts)
             report = [f"docx: {docx}"]
@@ -1632,6 +1634,8 @@ def build_patent(draft_path: str, tex_bin: str = "") -> str:
             return "\n".join(report)
     except TimeoutError:
         return _busy(path.parent)
+    except OSError as e:  # a folder the build lock cannot open
+        return f"not built: {e}"
 
 
 class WritePatentSea(BaseSea):

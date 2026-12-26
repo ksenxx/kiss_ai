@@ -51,6 +51,28 @@ STOPPED_REPLY: dict[str, Any] = {"exit_code": -1, "output": ""}
 PROBE_TIMEOUT_S = 15
 #: Seconds :meth:`ExecBridgeServer.confirm_lost` waits before it probes a sandbox again.
 LOST_CONFIRM_S = 10.0
+#: Killed tokens :attr:`ExecBridgeServer.cancelled` remembers; the oldest go first.
+CANCELLED_CAP = 1024
+
+
+def is_deadline_error(error: BaseException) -> bool:
+    """Whether *error* is a command deadline: ``TimeoutError`` or a provider's "timed out".
+
+    Harbor's Docker and Podman environments raise ``RuntimeError("Command
+    timed out after N seconds")`` instead of ``TimeoutError``.
+    """
+    return isinstance(error, TimeoutError) or "timed out" in str(error).lower()
+
+
+def is_deadline_reply(result: Any, timeout_sec: int) -> bool:
+    """Whether a provider's *result* reports the *timeout_sec* deadline instead of raising it.
+
+    Harbor's GKE and ACK environments return exit 124 with exactly the
+    stderr ``Command timed out after <timeout_sec> seconds``; a command's
+    own exit 124 (from ``timeout``, say) is passed on as it is.
+    """
+    return bool(result.return_code == 124
+                and result.stderr == f"Command timed out after {timeout_sec} seconds")
 
 
 async def kill_tagged(environment: Any, token: str) -> None:
@@ -73,9 +95,9 @@ async def exec_once(
     ``return_code``.
 
     The command runs tagged with *token*; a timeout (``asyncio.TimeoutError``
-    or a provider error naming the deadline) kills the tagged tree and is
-    reported as a ``null`` exit code with whatever output is available
-    (none, for most providers).
+    or a provider error naming the deadline, :func:`is_deadline_error`)
+    kills the tagged tree and is reported as a ``null`` exit code with
+    whatever output is available (none, for most providers).
 
     Args:
         environment: Harbor's running environment.
@@ -84,16 +106,20 @@ async def exec_once(
         token: The tag for the command's process tree (a fresh one when empty).
     """
     token = token or uuid.uuid4().hex
+    timeout_sec = max(1, int(timeout))
     try:
         result = await asyncio.wait_for(
-            environment.exec(tagged_command(command, token), timeout_sec=max(1, int(timeout))),
+            environment.exec(tagged_command(command, token), timeout_sec=timeout_sec),
             timeout=timeout + 30,
         )
-    except TimeoutError:
-        await kill_tagged(environment, token)
-        return {"exit_code": None, "output": ""}
-    except Exception as error:  # the sandbox is gone or the provider failed
+    except Exception as error:  # a deadline, the sandbox gone or the provider failed
+        if is_deadline_error(error):
+            await kill_tagged(environment, token)
+            return {"exit_code": None, "output": ""}
         return {"exit_code": 255, "output": f"exec failed: {type(error).__name__}: {error}"}
+    if is_deadline_reply(result, timeout_sec):
+        await kill_tagged(environment, token)
+        return {"exit_code": None, "output": result.stdout or ""}
     output = (result.stdout or "") + (result.stderr or "")
     return {"exit_code": int(result.return_code), "output": output}
 
@@ -109,8 +135,10 @@ class ExecBridgeServer:
     command (or before its ``/exec`` request has even been read), when a
     single sweep of the tagged tree finds nothing.  The token is therefore
     remembered in :attr:`cancelled` (an ``/exec`` that arrives later for it
-    never starts) and, while its exec is still pending, a reaper thread
-    sweeps again every :data:`REAP_INTERVAL_S` until the exec ends, as
+    never starts; the last :data:`CANCELLED_CAP` killed tokens are kept, as
+    a ``/kill`` may also come after its command ended) and, while its exec
+    is still pending, a reaper thread sweeps again every
+    :data:`REAP_INTERVAL_S` until the exec ends and once after, as
     :class:`kiss.agents.sorcar.docker_manager.DockerManager` does for a
     start the Docker daemon delayed past the deadline.
     """
@@ -126,11 +154,14 @@ class ExecBridgeServer:
         self.loop = loop
         self.lock = threading.Lock()
         self.pending: dict[str, Future[dict[str, Any]]] = {}
-        self.cancelled: set[str] = set()
+        self.cancelled: dict[str, None] = {}
         #: The error of the exec that found the environment gone (a sandbox the
         #: provider shut down; :meth:`alive` failed right after), ``""`` while
         #: it answers; cleared by a later command or probe that succeeds.
         self.lost = ""
+        #: Advanced (under :attr:`lock`) whenever the environment answers, so a
+        #: failed probe that started before the answer cannot report a loss.
+        self.generation = 0
         bridge = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -168,7 +199,6 @@ class ExecBridgeServer:
                 self.wfile.write(data)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.daemon_threads = True
         self.thread = threading.Thread(
             target=self.server.serve_forever, name=SERVER_THREAD_NAME, daemon=True,
         )
@@ -186,7 +216,7 @@ class ExecBridgeServer:
         """
         with self.lock:
             if token in self.cancelled:
-                self.cancelled.discard(token)
+                del self.cancelled[token]
                 return STOPPED_REPLY
             future = asyncio.run_coroutine_threadsafe(
                 exec_once(self.environment, command, timeout, token), self.loop)
@@ -200,31 +230,47 @@ class ExecBridgeServer:
         finally:
             with self.lock:
                 self.pending.pop(token, None)
-                self.cancelled.discard(token)
+                self.cancelled.pop(token, None)
         if reply["exit_code"] == 255:
             # The environment itself is gone (the provider shut the sandbox
             # down): every later command would fail the same way, so the trial
             # runner ends the trial instead of letting the agent retry for hours.
+            generation = self.generation
             if not self.lost and not self.alive():
-                self.lost = str(reply["output"])
+                with self.lock:
+                    if generation == self.generation and not self.lost:
+                        self.lost = str(reply["output"])
         elif isinstance(reply["exit_code"], int) and reply["exit_code"] >= 0:
-            self.lost = ""  # the command ran: an earlier failure was a passing one
+            self.answered()  # the command ran: an earlier failure was a passing one
         return reply
 
-    async def confirm_lost(self) -> bool:
-        """Whether the environment recorded as lost is still gone after :data:`LOST_CONFIRM_S`.
+    def answered(self) -> None:
+        """Record that the environment answered: clear :attr:`lost`, advance :attr:`generation`."""
+        with self.lock:
+            self.lost = ""
+            self.generation += 1
+
+    async def confirm_lost(self) -> str:
+        """Return the loss of the environment if it is still gone after :data:`LOST_CONFIRM_S`.
 
         Runs on the environment's loop (the trial runner's side, not the
         server thread).  A probe that succeeds clears :attr:`lost`: the earlier
         failures were a passing provider error, and the trial goes on.
+
+        Returns:
+            The :attr:`lost` error the failed probe confirmed: ``""`` when not
+            lost, or when the environment answered a command while the probe
+            was in flight (the sandbox recovered).
         """
         await asyncio.sleep(LOST_CONFIRM_S)
+        generation = self.generation
         if not self.lost:
-            return False
+            return ""
         if (await exec_once(self.environment, "true", PROBE_TIMEOUT_S))["exit_code"] == 0:
-            self.lost = ""
-            return False
-        return True
+            self.answered()
+            return ""
+        with self.lock:
+            return self.lost if generation == self.generation else ""
 
     def alive(self) -> bool:
         """Whether the environment still runs commands (a ``true`` exec succeeds).
@@ -257,18 +303,25 @@ class ExecBridgeServer:
         provider completes after the first sweep is killed as well.
         """
         with self.lock:
-            self.cancelled.add(token)
+            self.cancelled[token] = None
+            while len(self.cancelled) > CANCELLED_CAP:
+                del self.cancelled[next(iter(self.cancelled))]
             future = self.pending.get(token)
         self.sweep(token)
-        if future is not None and not future.done():
+        if future is not None:  # a launch done during the sweep above still gets its last one
             threading.Thread(target=self.reap, args=(token, future), daemon=True,
                              name=f"exec-bridge-reaper-{token[:8]}").start()
 
     def reap(self, token: str, future: Future[dict[str, Any]]) -> None:
-        """Reaper thread body: sweep *token*'s tree every half second until *future* ends."""
+        """Reaper thread body: sweep *token*'s tree every half second until *future* ends.
+
+        One more sweep after the end kills what a launch that completed
+        between two sweeps left running in the background.
+        """
         while not future.done():
             time.sleep(REAP_INTERVAL_S)
             self.sweep(token)
+        self.sweep(token)
 
     def close(self) -> None:
         """Stop serving; commands still running on the environment are not interrupted."""

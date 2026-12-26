@@ -8,9 +8,9 @@
 // highlight.js scatters each path over several token spans.
 //
 // A GNU `ls -ld "$PWD"/*` listing ("-rw-rw-r--  1 ksen ksen  71830
-// Sep 15 07:29 /home/ksen/kiss/API.md") auto-detects as Swift, whose
+// Sep 15 07:29 /home/ksen/kiss/API.md") was detected as Swift, whose
 // grammar tokenizes "/home/" and "/kiss/" as regexp literals.  The
-// path then lives in five text nodes, linkifyFilePaths() only ever saw
+// path then spanned several text nodes, linkifyFilePaths() only saw
 // the fragments, and the reader got an inert path (plus a useless
 // "/home/" link).  The whole path must be one link, and the block must
 // stay highlighted.
@@ -23,16 +23,16 @@ const os = require('os');
 const path = require('path');
 const harness = require('./simplify2_harness');
 const {send, click: clickEl, answerCheckPaths} = harness;
-const {findLinks, existsOnRealFs} = require('./file_link_helpers');
+const {
+  findLinks,
+  existsOnRealFs,
+  checkPathCommands,
+} = require('./file_link_helpers');
 
-// Fixture tree on disk, addressed through the virtual prefix
-// VIRTUAL_ROOT ("/home/tester/kiss") that the real listing used: hljs
-// auto-detection is content-driven, and it is the "/home/<user>/..."
-// listing that scores as Swift and gets its paths tokenized.  The fake
-// host maps VIRTUAL_ROOT onto the tmp tree and stats the real files,
-// so existence verdicts still come from the filesystem.
+// Use a deep checkout path: highlight.js 11.13 detects shorter listings
+// as CSS, leaving their paths unsplit. Map it to real files on disk.
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiss-splitpath-'));
-const VIRTUAL_ROOT = '/home/tester/kiss';
+const VIRTUAL_ROOT = '/home/tester/repos/berkeley/kiss/src/kiss/agents/sorcar';
 const apiFile = VIRTUAL_ROOT + '/API.md';
 const readmeFile = VIRTUAL_ROOT + '/README.md';
 const dockerFile = VIRTUAL_ROOT + '/Dockerfile';
@@ -42,11 +42,6 @@ const missingFile = VIRTUAL_ROOT + '/missing.lock';
 function realPath(virtual) {
   return path.join(tmpDir, virtual.slice(VIRTUAL_ROOT.length));
 }
-
-fs.writeFileSync(realPath(apiFile), 'api\n');
-fs.writeFileSync(realPath(readmeFile), 'readme\n');
-fs.writeFileSync(realPath(dockerFile), 'FROM scratch\n');
-fs.mkdirSync(realPath(cacheDir));
 
 function checkPathsOnRealFs(msg) {
   const results = {};
@@ -102,7 +97,15 @@ function summaryHtml() {
   );
 }
 
-function assertListingLinks(win, label) {
+function assertListingLinks(win, posted, label) {
+  // The page asks the host about the whole paths only: a fragment such
+  // as "/home/" must not even be a candidate (the host could find it).
+  const checked = new Set(checkPathCommands(posted).flatMap(c => c.paths));
+  assert.deepStrictEqual(
+    [...checked].sort(),
+    [apiFile, readmeFile, dockerFile, cacheDir, missingFile].sort(),
+    label + ': only the whole listing paths are checked',
+  );
   const code = win.document.querySelector('#output .rc-body pre code');
   assert.ok(code, label + ': result code block must exist');
   assert.ok(
@@ -163,7 +166,7 @@ function assertListingLinks(win, label) {
 function testLiveLsListingPathsClickable() {
   const {win, posted} = makePage();
   send(win, {type: 'result', summary: summaryHtml(), success: true});
-  assertListingLinks(win, 'live');
+  assertListingLinks(win, posted, 'live');
   clickEl(win, findLinks(win, readmeFile)[0]);
   const opens = posted.filter(m => m.type === 'openFile');
   assert.strictEqual(opens.length, 1, 'live: link must open on click');
@@ -188,7 +191,7 @@ function testReplayedLsListingPathsClickable() {
       },
     ],
   });
-  assertListingLinks(win, 'replay');
+  assertListingLinks(win, posted, 'replay');
   clickEl(win, findLinks(win, cacheDir)[0]);
   const opens = posted.filter(m => m.type === 'openFile');
   assert.strictEqual(opens.length, 1, 'replay: directory link must open');
@@ -290,6 +293,10 @@ function runTests() {
 }
 
 try {
+  fs.writeFileSync(realPath(apiFile), 'api\n');
+  fs.writeFileSync(realPath(readmeFile), 'readme\n');
+  fs.writeFileSync(realPath(dockerFile), 'FROM scratch\n');
+  fs.mkdirSync(realPath(cacheDir));
   runTests();
   console.log('highlightSplitPathFileLinks.test.js: all tests passed');
 } finally {

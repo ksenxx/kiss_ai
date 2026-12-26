@@ -34,7 +34,7 @@ from typing import Any
 
 from kiss.core import user_context
 from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.utils import rmtree_force
+from kiss.core.utils import read_bytes_waiting_for_writer, rmtree_force
 
 logger = logging.getLogger(__name__)
 
@@ -140,7 +140,8 @@ def _enter_boot(path: Path, marker: Path, boot: str) -> None:
     may be an earlier boot's, and a process that reads the boot id would
     empty the directory of what this one makes next.  A marker that
     cannot be read may be one too: nothing is emptied for it, and it is
-    replaced or deleted alike.
+    replaced or deleted alike.  A named pipe there is such a marker, and
+    one that cannot be replaced (:func:`_open_marker`).
 
     Raises:
         OSError: When the marker could be neither written nor deleted.
@@ -154,11 +155,21 @@ def _enter_boot(path: Path, marker: Path, boot: str) -> None:
     if recorded:
         _empty(path)
     try:
-        marker.write_text(boot, encoding="utf-8")
+        with open(marker, "w", encoding="utf-8", opener=_open_marker) as file:
+            file.write(boot)
     except OSError:
         if recorded != "":
             marker.unlink(missing_ok=True)
         raise
+
+
+def _open_marker(path: str, flags: int) -> int:
+    """Opener for ``open``, to write the marker: a named pipe there fails at once (``ENXIO``).
+
+    A plain open of a pipe to write to it waits for a reader, which the
+    marker never has.
+    """
+    return os.open(path, flags | getattr(os, "O_NONBLOCK", 0), 0o666)
 
 
 def _os_temp_dir() -> Path:
@@ -257,10 +268,11 @@ def _recorded_boot(marker: Path) -> str | None:
 
     ``""`` when no file there holds one (nothing is there, or what is
     there is no text or a directory), ``None`` when a file is there and
-    could not be read: it may name an earlier boot.
+    could not be read: it may name an earlier boot.  Only a regular file
+    is read: a named pipe has no writer, and opening it would never return.
     """
     try:
-        return marker.read_text(encoding="utf-8").strip()
+        return read_bytes_waiting_for_writer(marker, regular_only=True).decode("utf-8").strip()
     except (FileNotFoundError, ValueError):
         return ""
     except OSError:

@@ -54,18 +54,24 @@ Branch-coverage notes for ``main()``:
 from __future__ import annotations
 
 import os
-import select
-import sqlite3
+import selectors
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
+from kiss.agents.sorcar import db_files
 from kiss.tests.conftest import IS_WINDOWS
 
 # Runs main() exactly as the installed `sorcar` console script does.
 _BOOTSTRAP = "from kiss.agents.sorcar.sorcar_agent import main; main()"
+# The same on a machine without the Codex desktop app, whose ``codex`` is found without
+# ``PATH`` (``codex_model.find_codex_executable``): an empty ``PATH`` does not hide it.
+_BOOTSTRAP_WITHOUT_CODEX_APP = (
+    "from kiss.core.models import codex_model; codex_model._UI_CANDIDATE_PATHS = (); " + _BOOTSTRAP
+)
 
 _HAS_OPENAI_KEY = bool(os.getenv("OPENAI_API_KEY"))
 
@@ -75,9 +81,8 @@ def _run_cli(
     *,
     env: dict[str, str],
     cwd: str,
-    stdin: int | None = subprocess.DEVNULL,
     input_text: str | None = None,
-    timeout: float = 600.0,
+    bootstrap: str = _BOOTSTRAP,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``main()`` in a real subprocess with the given CLI arguments.
 
@@ -85,22 +90,21 @@ def _run_cli(
         args: Command-line arguments for the ``sorcar`` script.
         env: Full environment for the subprocess.
         cwd: Working directory for the subprocess.
-        stdin: Stdin redirection when *input_text* is None.
-        input_text: Text piped to the subprocess's stdin.
-        timeout: Seconds to wait before failing the test.
+        input_text: Text piped to the subprocess's stdin (None: no stdin).
+        bootstrap: The Python text that calls ``main()``.
 
     Returns:
         The completed process with captured text output.
     """
     return subprocess.run(
-        [sys.executable, "-c", _BOOTSTRAP, *args],
+        [sys.executable, "-c", bootstrap, *args],
         env=env,
         cwd=cwd,
-        stdin=stdin if input_text is None else None,
+        stdin=subprocess.DEVNULL if input_text is None else None,
         input=input_text,
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=600,
     )
 
 
@@ -251,16 +255,28 @@ class TestArgumentHandling:
         assert "budget" in proc.stderr
 
     def test_no_model_available_exits_one(self, tmp_path: Path) -> None:
-        # Scrub every provider credential and any claude/codex CLI from
-        # PATH: get_default_model() returns "No model" and main() must
-        # exit 1 with a clear message instead of starting an agent.
+        # Scrub every provider credential (the Bedrock bearer token is
+        # not an *API_KEY* name, and the autouse AWS fixture keeps it)
+        # and put only an empty directory on PATH, so no claude/codex
+        # CLI is found (nor the Codex desktop app's, which the child
+        # is started without): get_default_model() returns "No model"
+        # and main() must exit 1 with a clear message instead of
+        # starting an agent.
         env = _base_env(tmp_path)
         for key in list(env):
             if "API_KEY" in key:
                 del env[key]
-        env["PATH"] = "/usr/bin:/bin"
+        env.pop("AWS_BEARER_TOKEN_BEDROCK", None)
         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
-        proc = _run_cli(["-t", "do something"], env=env, cwd=str(tmp_path))
+        empty_bin = tmp_path / "empty-bin"
+        empty_bin.mkdir()
+        env["PATH"] = str(empty_bin)
+        proc = _run_cli(
+            ["-t", "do something"],
+            env=env,
+            cwd=str(tmp_path),
+            bootstrap=_BOOTSTRAP_WITHOUT_CODEX_APP,
+        )
         assert proc.returncode == 1
         assert "no model available" in proc.stderr
 
@@ -432,13 +448,14 @@ class TestRealAgentRuns:
             cwd=str(tmp_path),
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        db = sqlite3.connect(str(tmp_path / ".kiss" / "history.db"))
+        db = db_files.connect(str(tmp_path / ".kiss" / "history.db"))
         try:
             rows = db.execute(
-                "SELECT id, result, success, cost, end_ts FROM task_history"
+                "SELECT id, result, success, cost, end_ts, is_cron FROM task_history"
             ).fetchall()
             assert len(rows) == 1, rows
-            task_id, result, success, cost, end_ts = rows[0]
+            task_id, result, success, cost, end_ts, is_cron = rows[0]
+            assert is_cron == 0, rows
             assert "recorded" in result, rows
             assert success == 1, rows
             assert cost > 0.0 and end_ts > 0, rows
@@ -471,32 +488,44 @@ class TestFailureOnATerminal:
         env = _base_env(tmp_path)
         env["COLUMNS"] = "200"  # the reason on one line, whatever the pty's size
         master, slave = pty.openpty()
-        proc = subprocess.Popen(
-            [sys.executable, "-c", _BOOTSTRAP, "-m", "gpt-4o-mini",
-             "--work-dir", str(blocker / "work"), "-t", "say hi"],
-            env=env,
-            cwd=str(tmp_path),
-            stdin=subprocess.DEVNULL,
-            stdout=slave,
-            stderr=subprocess.DEVNULL,
-        )
-        os.close(slave)
         shown = b""
+        # One deadline for the reads and the exit: a child that keeps
+        # printing cannot hold the test past it.
+        deadline = time.monotonic() + 120
         try:
-            # Until the child closes the terminal: EIO on Linux, EOF elsewhere.
-            while select.select([master], [], [], 120)[0]:
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                shown += chunk
-            status = proc.wait(timeout=120)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", _BOOTSTRAP, "-m", "gpt-4o-mini",
+                     "--work-dir", str(blocker / "work"), "-t", "say hi"],
+                    env=env,
+                    cwd=str(tmp_path),
+                    stdin=subprocess.DEVNULL,
+                    stdout=slave,
+                    stderr=subprocess.DEVNULL,
+                )
+            finally:
+                os.close(slave)
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(master, selectors.EVENT_READ)
+                    # Until the child closes the terminal: EIO on Linux,
+                    # EOF elsewhere.
+                    while len(shown) < 1 << 20 and sel.select(
+                        max(deadline - time.monotonic(), 0)
+                    ):
+                        try:
+                            chunk = os.read(master, 65536)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        shown += chunk
+                status = proc.wait(timeout=max(deadline - time.monotonic(), 0))
+            finally:
+                proc.kill()
+                proc.wait(timeout=30)
         finally:
             os.close(master)
-            proc.kill()
-            proc.wait()
         text = shown.decode(errors="replace")
         assert status == 1, text
         assert "Status: FAILED" in text, text

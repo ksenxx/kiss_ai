@@ -15,20 +15,12 @@ local Gemini endpoint, switches key, and runs another.
 
 from __future__ import annotations
 
-from collections.abc import Generator
-
 import pytest
 
 from kiss.core.models.gemini_model import GeminiModel
-from kiss.tests.core.models.gemini_sse_harness import GeminiScript, chunk, serve, text_part
+from kiss.tests.core.models.gemini_sse_harness import GeminiScript, chunk, text_part
 
 _MODEL = "gemini-pool-under-test"
-
-
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
 
 
 def _turn(model: GeminiModel, script: GeminiScript, prompt: str, answer: str) -> None:

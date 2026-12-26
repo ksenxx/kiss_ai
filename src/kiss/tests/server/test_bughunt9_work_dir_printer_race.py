@@ -75,24 +75,30 @@ def test_racing_set_work_dir_keeps_printer_and_server_consistent() -> None:
     for i in range(40):
         dirs = (f"/ws/a{i}", f"/ws/b{i}")
         barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
 
         def worker(target_dir: str) -> None:
-            barrier.wait()
-            server._handle_command(
-                {
-                    "type": "setWorkDir",
-                    "workDir": target_dir,
-                    "connId": target_dir,
-                }
-            )
+            try:
+                barrier.wait(timeout=10)
+                server._handle_command(
+                    {
+                        "type": "setWorkDir",
+                        "workDir": target_dir,
+                        "connId": target_dir,
+                    }
+                )
+            except BaseException as exc:  # reported by the test thread below
+                errors.append(exc)
 
         threads = [
-            threading.Thread(target=worker, args=(d,)) for d in dirs
+            threading.Thread(target=worker, args=(d,), daemon=True) for d in dirs
         ]
         for t in threads:
             t.start()
         for t in threads:
-            t.join()
+            t.join(timeout=10)
+        assert not any(t.is_alive() for t in threads), f"iteration {i}: worker hung"
+        assert not errors, f"iteration {i}: worker failed: {errors!r}"
 
         with server._state_lock:
             server_dir = server.work_dir

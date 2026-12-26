@@ -19,27 +19,15 @@
 
 const assert = require('assert');
 const h = require('./ui_antipattern_harness');
-const {queueRaf} = require('./simplify2_harness');
+const {queueRaf, fakeGeometry} = require('./simplify2_harness');
 
 const {test, report} = h.makeRunner();
 
 /** Give #output a 1000 px tall content in a 200 px viewport; the test
  *  grows the content through the returned `sh`. */
 function giveScrollGeometry(out) {
-  const geo = {sh: 1000};
-  Object.defineProperty(out, 'scrollHeight', {
-    get: () => geo.sh,
-    configurable: true,
-  });
-  Object.defineProperty(out, 'clientHeight', {value: 200, configurable: true});
-  let top = 0;
-  Object.defineProperty(out, 'scrollTop', {
-    get: () => top,
-    set: v => {
-      top = v;
-    },
-    configurable: true,
-  });
+  const geo = {sh: 1000, ch: 200};
+  fakeGeometry(out, geo);
   return geo;
 }
 

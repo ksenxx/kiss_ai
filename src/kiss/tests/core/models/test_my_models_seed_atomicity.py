@@ -30,57 +30,97 @@ roughly one read in five is torn; post-fix the count must be exactly 0.
 
 from __future__ import annotations
 
+import errno
 import json
-import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from kiss.core.utils import seed_file_atomically
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import IS_WINDOWS, is_root, source_pinned_env, wait_for
 
 # chmod 0o500 on a directory denies nothing on Windows (only the
-# read-only flag exists there), so the permission-denial cases are POSIX.
-_chmod_denial = posix_only("chmod 0o500 directory does not deny writes on Windows")
+# read-only flag exists there), nor to root (DAC override).
+_chmod_denial = pytest.mark.skipif(
+    IS_WINDOWS or is_root(), reason="chmod 0o500 does not deny writes to this user"
+)
 
 _DURATION_S = 3.0
 _READERS = 3
 
-_SEEDER = """
+# Every stress child signals it has imported (argv[2]) and starts its
+# window only on the common start signal (argv[3]).  A reader acknowledges
+# its first read of the seeded file (``<its ready flag>.read``); the seeder
+# seeds past its window until every reader has acknowledged, completes one
+# more round, and then marks its end (argv[4]).  So each reader made a read
+# between two completed publications, and it counts only reads made before
+# that end mark.
+_START = """
 import sys, time
+from pathlib import Path
+
+def started_window():
+    Path(sys.argv[2]).touch()
+    limit = time.monotonic() + 60
+    while not Path(sys.argv[3]).exists():
+        if time.monotonic() > limit:
+            sys.exit("no start signal")
+        time.sleep(0.01)
+    return time.monotonic() + float(sys.argv[1])
+"""
+
+_SEEDER = _START + """
 from kiss.core.models.model_info import USER_MY_MODELS_PATH, _seed_my_models_file
 
-deadline = time.monotonic() + float(sys.argv[1])
+deadline = started_window()
+limit = deadline + 60
+me = Path(sys.argv[2])
+acks = [
+    flag.with_suffix(".read")
+    for flag in me.parent.glob("ready-*")
+    if not flag.suffix and flag != me
+]
 rounds = 0
-while time.monotonic() < deadline:
-    while True:
-        try:
-            USER_MY_MODELS_PATH.unlink(missing_ok=True)
-            break
-        except PermissionError:
-            # Windows: a reader still holds the file open; retry at once
-            # (a sleep would hand the readers the file for most of the run).
-            continue
+acked_at = None
+while acked_at is None or rounds <= acked_at:
+    if time.monotonic() > limit:
+        sys.exit("a reader never read the seeded file")
+    try:
+        USER_MY_MODELS_PATH.unlink(missing_ok=True)
+    except PermissionError:
+        # Windows: a reader still holds the file open; retry at once
+        # (a sleep would hand the readers the file for most of the run).
+        continue
     _seed_my_models_file()
     rounds += 1
+    if acked_at is None and time.monotonic() >= deadline and all(a.exists() for a in acks):
+        acked_at = rounds
+Path(sys.argv[4]).touch()
 print(rounds)
 """
 
-_READER = """
-import json, sys, time
+_READER = _START + """
+import json
 from kiss.core.models.model_info import USER_MY_MODELS_PATH
 
-deadline = time.monotonic() + float(sys.argv[1])
+limit = started_window() + 60
+seeder_done = Path(sys.argv[4])
+ack = Path(sys.argv[2]).with_suffix(".read")
 seen = torn = 0
-while time.monotonic() < deadline:
+while not seeder_done.exists():
+    if time.monotonic() > limit:
+        sys.exit("the seeder never finished")
     try:
         text = USER_MY_MODELS_PATH.read_text(encoding="utf-8")
     except OSError:
         continue
     seen += 1
+    if seen == 1:
+        ack.touch()
     try:
         json.loads(text)
     except json.JSONDecodeError:
@@ -89,19 +129,66 @@ print(json.dumps({"seen": seen, "torn": torn}))
 """
 
 
-def _child(source: str, home: Path) -> subprocess.Popen[str]:
-    """Start a real child process rooted at a throwaway ``HOME``."""
-    env = dict(os.environ)
-    env["HOME"] = str(home)
-    env["USERPROFILE"] = str(home)  # what Path.home() reads on Windows
-    env["KISS_HOME"] = str(home / ".kiss")
-    return subprocess.Popen(
-        [sys.executable, "-c", source, str(_DURATION_S)],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+def _home_env(home: Path) -> dict[str, str]:
+    """A child environment rooted at a throwaway ``HOME`` that imports this checkout."""
+    # USERPROFILE is what Path.home() reads on Windows.
+    return source_pinned_env(HOME=str(home), USERPROFILE=str(home), KISS_HOME=str(home / ".kiss"))
+
+
+def _run(source: str, home: Path) -> str:
+    """Run *source* in a real child rooted at *home* and return its stdout."""
+    child = subprocess.run(
+        [sys.executable, "-c", source],
+        env=_home_env(home),
+        capture_output=True,
         text=True,
+        timeout=60,
     )
+    assert child.returncode == 0, child.stderr
+    return child.stdout
+
+
+def _stress(home: Path, sources: list[str]) -> list[str]:
+    """Run the *sources* as children whose windows start together; return their stdouts."""
+    start = home / "start"
+    done = home / "seeder-done"
+    ready = [home / f"ready-{index}" for index in range(len(sources))]
+    children: list[subprocess.Popen[str]] = []
+    try:
+        for source, flag in zip(sources, ready, strict=True):
+            children.append(
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        source,
+                        str(_DURATION_S),
+                        str(flag),
+                        str(start),
+                        str(done),
+                    ],
+                    env=_home_env(home),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        assert wait_for(
+            lambda: all(f.exists() for f in ready) or any(c.poll() is not None for c in children),
+            timeout=60,
+        )
+        start.touch()
+        outputs = []
+        for child in children:
+            out, err = child.communicate(timeout=_DURATION_S + 60)
+            assert child.returncode == 0, err
+            outputs.append(out)
+        return outputs
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=30)
 
 
 class TestMyModelsSeedIsAtomic:
@@ -112,21 +199,15 @@ class TestMyModelsSeedIsAtomic:
         home = tmp_path / "home"
         (home / ".kiss").mkdir(parents=True)
 
-        seeder = _child(_SEEDER, home)
-        readers = [_child(_READER, home) for _ in range(_READERS)]
-        seeder_out, seeder_err = seeder.communicate(timeout=_DURATION_S + 60)
-        results = []
-        for reader in readers:
-            out, err = reader.communicate(timeout=_DURATION_S + 60)
-            assert reader.returncode == 0, err
-            results.append(json.loads(out))
+        seeder_out, *reader_outs = _stress(home, [_SEEDER] + [_READER] * _READERS)
+        results = [json.loads(out) for out in reader_outs]
 
-        assert seeder.returncode == 0, seeder_err
         # Sanity floor only: a fully parallel suite on Windows (14 pytest
         # processes, each seed an fsync'd write) leaves the seeder a few
         # dozen rounds in the window, which still contends with 3 readers.
         assert int(seeder_out) > 20, "the seeder barely ran; test is not loading"
-        assert sum(r["seen"] for r in results) > 20, "readers never saw the file"
+        assert all(r["seen"] > 0 for r in results), "a reader never raced the seeder"
+        assert sum(r["seen"] for r in results) > 20, "readers never raced the seeder"
         torn = sum(r["torn"] for r in results)
         assert torn == 0, (
             f"{torn} reads observed an existing but unparseable "
@@ -159,10 +240,7 @@ print(json.dumps({
     "user_entry_survived": list(_read_my_models()),
 }))
 """
-        child = _child(source, home)
-        out, err = child.communicate(timeout=60)
-        assert child.returncode == 0, err
-        result = json.loads(out)
+        result = json.loads(_run(source, home))
 
         assert result["seeded_default"] is True
         assert result["user_entry_survived"] == ["mine/custom"]
@@ -180,10 +258,7 @@ from kiss.core.models.model_info import USER_MY_MODELS_PATH, _read_my_models
 print(json.dumps({"models": list(_read_my_models()),
                   "exists": USER_MY_MODELS_PATH.exists()}))
 """
-            child = _child(source, home)
-            out, err = child.communicate(timeout=60)
-            assert child.returncode == 0, err
-            assert json.loads(out) == {"models": [], "exists": False}
+            assert json.loads(_run(source, home)) == {"models": [], "exists": False}
         finally:
             (home / ".kiss").chmod(0o700)
 
@@ -201,8 +276,8 @@ class TestAtomicSeedHelper:
         torn: list[int] = []
 
         def seed(path: Path, start: threading.Barrier) -> None:
-            start.wait(timeout=10)
             try:
+                start.wait(timeout=10)
                 seed_file_atomically(path, self._PAYLOAD)
             except BaseException as exc:  # noqa: BLE001 — reported below
                 errors.append(exc)
@@ -216,8 +291,10 @@ class TestAtomicSeedHelper:
             ]
             for thread in threads:
                 thread.start()
+            deadline = time.monotonic() + 10
             for thread in threads:
-                thread.join(timeout=10)
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            assert not any(t.is_alive() for t in threads), f"round {round_index} hung"
             if path.read_text(encoding="utf-8") != self._PAYLOAD:
                 torn.append(round_index)
 
@@ -237,7 +314,18 @@ class TestAtomicSeedHelper:
         """
         path = tmp_path / "asset.txt"
         target = tmp_path / "absent-target.txt"
-        path.symlink_to(target)
+        try:
+            path.symlink_to(target)
+        except OSError as exc:
+            # WinError 1314: Windows without the symlink privilege; EPERM and
+            # EOPNOTSUPP: a filesystem without symlinks.  Anything else is real.
+            unsupported = getattr(exc, "winerror", None) == 1314 or exc.errno in (
+                errno.EPERM,
+                errno.EOPNOTSUPP,
+            )
+            if not unsupported:
+                raise
+            pytest.skip(f"this user cannot create symlinks: {exc}")
         assert path.exists() is False
 
         seed_file_atomically(path, self._PAYLOAD)

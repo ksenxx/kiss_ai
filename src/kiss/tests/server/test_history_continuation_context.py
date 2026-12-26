@@ -32,15 +32,16 @@ re-setting ``tab.chat_id = X``, but a later ``_cmd_run`` overwrites
 ``tab.chat_id`` with the tab id passed in the command and the chat
 context lookup ends up pointing at a chat id that has no rows.
 
-The test patches the LLM step so no real API calls are made; it
-captures the ``prompt_template`` actually passed to the underlying
-agent and asserts the prior task text appears verbatim.
+The runs are real, their model a local stand-in that calls ``finish``;
+the test reads the prompt in the request that model receives and
+asserts the prior task text appears verbatim.
 """
 
 from __future__ import annotations
 
 import shutil
 import tempfile
+import threading
 import unittest
 from typing import Any, cast
 
@@ -49,191 +50,107 @@ from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.server.conftest import (
     init_repo,
+    join_run_workers,
     make_recording_server,
-    patch_sorcar_parent_run,
     redirect_persistence,
     restore_persistence,
-    restore_sorcar_parent_run,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    PromptLog,
+    StandInModelServer,
 )
 
 
-class _PromptCapture:
-    """Captures the ``prompt_template`` argument the underlying agent
-    receives, then returns a canned YAML success result so the task
-    completes synchronously without any LLM calls."""
-
-    def __init__(self) -> None:
-        self.prompts: list[str] = []
-        self.summaries = ["first done", "second done"]
-
-    def fake_run(self, agent_self: object, **kwargs: object) -> str:
-        self.prompts.append(str(kwargs.get("prompt_template", "")))
-        printer = kwargs.get("printer")
-        summary = (
-            self.summaries.pop(0) if self.summaries else "done"
-        )
-        if printer is not None and hasattr(printer, "broadcast"):
-            cast(Any, printer).broadcast({
-                "type": "result",
-                "text": summary,
-                "success": True,
-            })
-        return f"success: true\nsummary: {summary}\n"
-
-
 def _run_and_wait(server: AgentServer, tab_id: str, prompt: str,
-                  work_dir: str) -> None:
+                  work_dir: str, model_config: dict[str, Any]) -> None:
+    """Run *prompt* in *tab_id* on the stand-in model and join its worker, however fast it ends.
+
+    The worker is found among the threads alive after the command, not
+    through the tab's state, which a fast run clears before a lookup.
+    """
+    earlier = set(threading.enumerate())
     server._handle_command({
         "type": "run", "prompt": prompt,
-        "model": "claude-opus-4-6", "workDir": work_dir,
+        "model": STANDIN_MODEL, "modelConfig": model_config,
+        "classifyTasks": False, "workDir": work_dir,
         "tabId": tab_id,
     })
-    state = agent_state.find_by_tab(tab_id)
-    assert state is not None
-    t = state.task_thread
-    assert t is not None
-    # The run is faked, but the thread still sets a git worktree up,
-    # which takes a while on a loaded Windows box.
-    t.join(timeout=60)
-    assert not t.is_alive()
+    join_run_workers(earlier, timeout=60)
 
 
 class TestHistoryContinuationContext(unittest.TestCase):
     """After loading a finished task from history and starting a new
-    task in the same tab, the augmented prompt must include the prior
-    task and its result."""
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-        init_repo(self.tmpdir)
-        self.server, self.events, self.lock = make_recording_server()
-        self.capture = _PromptCapture()
-        self.original_run = patch_sorcar_parent_run(self.capture.fake_run)
-
-    def tearDown(self) -> None:
-        restore_sorcar_parent_run(self.original_run)
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_new_task_after_history_load_includes_prior_context(
-        self,
-    ) -> None:
-        first_tab = "tab-first"
-        _run_and_wait(self.server, first_tab, "remember the magic word: banana",
-                      self.tmpdir)
-        first_prompt = self.capture.prompts[0]
-        assert "Previous tasks and results" not in first_prompt
-        assert "banana" in first_prompt
-
-        rows = th._load_history(limit=10)
-        assert rows, "expected first task to be persisted"
-        first_row = rows[0]
-        chat_id = str(first_row["chat_id"])
-        task_id = cast(str, first_row["id"])
-        assert chat_id, "expected non-empty chat_id"
-
-        history_tab = "tab_" + chat_id
-        self.server._handle_command(
-            {"type": "newChat", "tabId": history_tab}
-        )
-        self.server._handle_command({
-            "type": "resumeSession",
-            "id": chat_id,
-            "taskId": task_id,
-            "tabId": history_tab,
-        })
-
-        viewed_chat = self.server._tab_chat_views.get(history_tab, "")
-        assert viewed_chat == chat_id, \
-            f"tab chat view={viewed_chat!r}, expected {chat_id!r}"
-
-        _run_and_wait(self.server, history_tab,
-                      "what was the magic word?", self.tmpdir)
-
-        assert len(self.capture.prompts) >= 2, \
-            f"expected at least 2 runs, got {len(self.capture.prompts)}"
-        second_prompt = self.capture.prompts[1]
-        assert "Previous tasks and results" in second_prompt, (
-            "second prompt should include the chat-history preamble "
-            f"but was:\n{second_prompt}"
-        )
-        assert "banana" in second_prompt, (
-            "second prompt should include the prior task text "
-            f"'banana' but was:\n{second_prompt}"
-        )
-        assert "### Result 1" in second_prompt, (
-            "second prompt should include the prior result row "
-            f"but was:\n{second_prompt}"
-        )
-        assert "what was the magic word?" in second_prompt
-
-
-class TestHistoryContinuationWhenTabIdMismatch(unittest.TestCase):
-    """When the frontend opens a fresh tab for a finished chat and the
-    tab id is NOT equal to the chat id (e.g. because the chat id is
-    already taken by another open tab, so ``createNewTab`` allocated a
-    fresh uuid instead of the preset chat id), the new task must still
-    carry the prior chat context.
-
-    This reproduces the bug where ``_cmd_run`` overwrites the chat id
-    set by ``_replay_session`` with the incoming ``tabId``, breaking
-    the link to the persisted chat session.
+    task in a tab, the augmented prompt must include the prior task and
+    its result, whether the tab id is derived from the chat id or is a
+    fresh uuid (``createNewTab`` allocates one when the chat id is
+    already taken by another open tab).  The second shape reproduces
+    the bug where ``_cmd_run`` overwrote the chat id set by
+    ``_replay_session`` with the incoming ``tabId``.
     """
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(restore_persistence, self.saved)
+        self.addCleanup(self._clear_states)
         init_repo(self.tmpdir)
+        self.capture = PromptLog("first done", "second done")
+        self.standin = StandInModelServer(self.capture)
+        self.addCleanup(self.standin.stop)
         self.server, self.events, self.lock = make_recording_server()
-        self.capture = _PromptCapture()
-        self.original_run = patch_sorcar_parent_run(self.capture.fake_run)
 
-    def tearDown(self) -> None:
-        restore_sorcar_parent_run(self.original_run)
+    @staticmethod
+    def _clear_states() -> None:
         with agent_state.STATE_LOCK:
             agent_state.agent_states.clear()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_followup_with_distinct_tab_id_keeps_context(self) -> None:
-        first_tab = "tab-original"
-        _run_and_wait(self.server, first_tab,
-                      "remember the magic word: pineapple",
-                      self.tmpdir)
+    def _resume_then_follow_up(self, word: str, tab_from_chat: bool) -> None:
+        """Run a task naming *word*, open it in a new tab, and ask a follow-up there.
+
+        The new tab's id is derived from the chat id when *tab_from_chat*,
+        else a fresh one unrelated to it.
+        """
+        _run_and_wait(self.server, "tab-first", f"remember the magic word: {word}",
+                      self.tmpdir, self.standin.model_config)
+        first_prompt = self.capture.prompts[0]
+        self.assertNotIn("Previous tasks and results", first_prompt)
+        self.assertIn(word, first_prompt)
+
         rows = th._load_history(limit=10)
-        assert rows
+        self.assertTrue(rows, "expected first task to be persisted")
         chat_id = str(rows[0]["chat_id"])
         task_id = cast(str, rows[0]["id"])
+        self.assertTrue(chat_id, "expected non-empty chat_id")
+        self.assertIn("first done", str(rows[0].get("result", "")))
 
-        history_tab = "tab-viewer"
-        self.server._handle_command(
-            {"type": "newChat", "tabId": history_tab}
-        )
+        history_tab = "tab_" + chat_id if tab_from_chat else "tab-viewer"
+        self.server._handle_command({"type": "newChat", "tabId": history_tab})
         self.server._handle_command({
             "type": "resumeSession",
             "id": chat_id,
             "taskId": task_id,
             "tabId": history_tab,
         })
-        viewed_chat = self.server._tab_chat_views.get(history_tab, "")
-        assert viewed_chat == chat_id, \
-            f"replay should have populated chat view; got {viewed_chat!r}"
+        self.assertEqual(self.server._tab_chat_views.get(history_tab, ""), chat_id)
 
-        _run_and_wait(self.server, history_tab,
-                      "what was the magic word?", self.tmpdir)
-        assert len(self.capture.prompts) >= 2
+        _run_and_wait(self.server, history_tab, "what was the magic word?", self.tmpdir,
+                      self.standin.model_config)
+
+        self.assertEqual(len(self.capture.prompts), 2)
         second_prompt = self.capture.prompts[1]
-        assert "Previous tasks and results" in second_prompt, (
-            "follow-up prompt should carry chat context even when "
-            "tab_id != chat_id, but was:\n" + second_prompt
-        )
-        assert "pineapple" in second_prompt, (
-            "follow-up prompt should reference the prior task text "
-            "'pineapple', but was:\n" + second_prompt
-        )
+        self.assertIn("Previous tasks and results", second_prompt)
+        self.assertIn(word, second_prompt)
+        self.assertIn("### Result 1", second_prompt)
+        self.assertIn("first done", second_prompt)
+        self.assertIn("what was the magic word?", second_prompt)
+
+    def test_new_task_after_history_load_includes_prior_context(self) -> None:
+        self._resume_then_follow_up("banana", tab_from_chat=True)
+
+    def test_followup_with_distinct_tab_id_keeps_context(self) -> None:
+        self._resume_then_follow_up("pineapple", tab_from_chat=False)
 
 
 if __name__ == "__main__":

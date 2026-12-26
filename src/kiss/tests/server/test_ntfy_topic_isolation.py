@@ -30,6 +30,7 @@ import hashlib
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -39,9 +40,10 @@ from unittest import IsolatedAsyncioTestCase, mock
 
 from kiss.core.user_config import save_config
 from kiss.server.web_server import RemoteAccessServer, _get_machine_topic
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, stops_after_stale_readiness
 from kiss.tests.server._ntfy_emulator import NtfyServerContext, unroutable_base_url
 from kiss.tests.server.conftest import find_free_port, sign_in
+from kiss.tests.server.parallel_agent_harness import restore_env
 
 
 def _production_default_home_topic() -> str:
@@ -123,14 +125,21 @@ class TestTunnelRestartPostsToInjectedEndpoint(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
+        # Each cleanup is registered as its resource is acquired, so a
+        # setup that fails half-way releases what it had; the server's
+        # own stop (watchdog, then tunnel, reaped) runs first.
         self._kiss_home = tempfile.mkdtemp(prefix="kiss-ntfy-e2e-home-")
-        self._old_kiss_home = os.environ.get("KISS_HOME")
+        self.addCleanup(shutil.rmtree, self._kiss_home, ignore_errors=True)
+        self.addCleanup(restore_env, "KISS_HOME", os.environ.get("KISS_HOME"))
         os.environ["KISS_HOME"] = self._kiss_home
         save_config({"remote_password": "test-pw"})
         sign_in(self._kiss_home)
         self.ntfy = NtfyServerContext()
+        self.addCleanup(self.ntfy.stop)
         self._tmpdir = tempfile.mkdtemp(prefix="kiss-ntfy-e2e-bin-")
+        self.addCleanup(shutil.rmtree, self._tmpdir, ignore_errors=True)
         self._old_path = os.environ.get("PATH", "")
+        self.addCleanup(restore_env, "PATH", self._old_path)
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=find_free_port(),
@@ -138,24 +147,7 @@ class TestTunnelRestartPostsToInjectedEndpoint(IsolatedAsyncioTestCase):
             ntfy_base_url=self.ntfy.base_url,
         )
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        os.environ["PATH"] = self._old_path
-        if self.server._tunnel_proc is not None:
-            self.server._tunnel_proc.terminate()
-            try:
-                self.server._tunnel_proc.wait(timeout=5)
-            except Exception:
-                self.server._tunnel_proc.kill()
-            self.server._tunnel_proc = None
-        await self.server.stop_async()
-        self.ntfy.stop()
-        if self._old_kiss_home is None:
-            os.environ.pop("KISS_HOME", None)
-        else:
-            os.environ["KISS_HOME"] = self._old_kiss_home
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
-        shutil.rmtree(self._kiss_home, ignore_errors=True)
+        self.addAsyncCleanup(self.server.stop_async)
 
     async def _restart_dead_tunnel(self) -> None:
         """Run the watchdog's tunnel check on a dead tunnel, a script ``cloudflared`` on PATH."""
@@ -172,7 +164,10 @@ class TestTunnelRestartPostsToInjectedEndpoint(IsolatedAsyncioTestCase):
         os.environ["PATH"] = self._tmpdir + ":" + self._old_path
 
         dead: subprocess.Popen[str] = subprocess.Popen(["true"], text=True)
-        dead.wait()
+        # Reaped even when the wait below times out (a no-op once it has exited).
+        self.addCleanup(dead.wait, 30)
+        self.addCleanup(dead.kill)
+        dead.wait(timeout=30)
         self.server._tunnel_proc = dead
         self.server.use_tunnel = True
 
@@ -210,6 +205,25 @@ class TestTunnelRestartPostsToInjectedEndpoint(IsolatedAsyncioTestCase):
         await self.server._check_and_restart_tunnel()
         self.assertEqual(len(self.ntfy.posts), 1)
         self.assertIn("https://isolation-e2e.trycloudflare.com", self.ntfy.posts[0][1])
+
+
+class TestEmulatorEndpoints(unittest.TestCase):
+    """The emulator's own endpoints never race other tests or hang a teardown."""
+
+    def test_unroutable_port_refuses_and_stays_reserved(self) -> None:
+        """Connects are refused and no other socket can take the port meanwhile
+        (a bound-then-closed port could be bound by any test)."""
+        port = int(unroutable_base_url().rsplit(":", 1)[1])
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        with socket.socket() as rival, self.assertRaises(OSError):
+            rival.bind(("127.0.0.1", port))
+
+    def test_stop_returns_when_the_announced_connection_is_gone(self) -> None:
+        """``stop`` ends the serving loop without waiting for a new client."""
+        ntfy = NtfyServerContext()
+        port = ntfy.server.server_address[1]
+        self.assertTrue(stops_after_stale_readiness(port, ntfy.stop))
 
 
 if __name__ == "__main__":

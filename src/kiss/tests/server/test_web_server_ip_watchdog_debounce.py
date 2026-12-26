@@ -32,16 +32,17 @@ The fix:
 4. When the baseline is empty (initial discovery failed at startup),
    adopt the first non-empty result without restarting.
 
-The tests below drive ``_watchdog`` directly with
-``TUNNEL_CHECK_INTERVAL`` set to ``0`` and ``_get_local_ips``
-monkey-patched to return controlled sequences.
+The debounce decisions are driven tick by tick through
+:meth:`RemoteAccessServer._watchdog_check_ip_change` on a real running
+server, so every decision (and the exact threshold) is asserted; one
+wiring test runs the live ``_watchdog`` loop to show that a confirmed
+change ends it with the listener closed.
 """
 
 from __future__ import annotations
 
 import asyncio
 import tempfile
-import time
 from unittest import IsolatedAsyncioTestCase
 
 import kiss.server.web_server as ws_mod
@@ -50,293 +51,132 @@ from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server._ntfy_emulator import unroutable_base_url
 from kiss.tests.server.conftest import find_free_port
 
-_WATCHDOG_TIMEOUT = 30.0
-"""Upper bound on one watchdog run: ~10 ticks of a few process listings each, even under load."""
+BASE = frozenset({"192.168.1.42"})
+NEW = frozenset({"10.0.0.7"})
+OTHER = frozenset({"172.20.0.5"})
+EMPTY: frozenset[str] = frozenset()
+TICKS = ws_mod._IP_CHANGE_DEBOUNCE_TICKS
 
 
-class _IpSequence:
-    """Callable that returns successive frozensets from a fixed list.
-
-    Behaviour after the scripted list is exhausted depends on
-    ``cycle``: when ``False`` (the default), the *last* entry is
-    repeated forever — convenient for tests that want a transient
-    flake followed by a stable steady state.  When ``True`` the
-    whole list cycles indefinitely — used by the oscillation test
-    where we need the A↔B alternation to continue past the scripted
-    prefix.
-    """
-
-    def __init__(
-        self,
-        values: list[frozenset[str]],
-        *,
-        cycle: bool = False,
-    ) -> None:
-        self.values = values
-        self.calls = 0
-        self.cycle = cycle
-
-    def __call__(self) -> frozenset[str]:
-        if self.cycle:
-            idx = self.calls % len(self.values)
-        else:
-            idx = min(self.calls, len(self.values) - 1)
-        self.calls += 1
-        return self.values[idx]
+def _restore_config(original: str | None) -> None:
+    """Put the user config back as it was before the test."""
+    if original is not None:
+        CONFIG_PATH.write_text(original)
+    else:
+        CONFIG_PATH.unlink(missing_ok=True)
 
 
 class _IpWatchdogTestBase(IsolatedAsyncioTestCase):
-    """Common setup/teardown for IP-watchdog debounce tests.
+    """A real :class:`RemoteAccessServer` on ``127.0.0.1`` without its own watchdog.
 
-    Each test starts a real :class:`RemoteAccessServer` bound to a
-    free port on ``127.0.0.1`` (so all the underlying TLS / WebSocket
-    plumbing exercises the same code path the daemon does in
-    production), then cancels the auto-started ``_watchdog_task`` and
-    drives ``_watchdog()`` manually with a tight tick interval and a
-    scripted ``_get_local_ips`` sequence.
+    The auto-started ``_watchdog_task`` is cancelled so only the test
+    feeds IP readings to the server.
     """
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        self.addCleanup(_restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None)
         save_config({"remote_password": ""})
-
+        work_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(work_dir.cleanup)
         self.server = RemoteAccessServer(
             host="127.0.0.1",
-            port=self.port,
-            work_dir=tempfile.mkdtemp(),
+            port=find_free_port(),
+            work_dir=work_dir.name,
             ntfy_base_url=unroutable_base_url(),
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-        if self.server._watchdog_task is not None:
-            self.server._watchdog_task.cancel()
-            try:
-                await self.server._watchdog_task
-            except asyncio.CancelledError:
-                pass
+        task = self.server._watchdog_task
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             self.server._watchdog_task = None
 
-        self._orig_interval = ws_mod.TUNNEL_CHECK_INTERVAL
-        ws_mod.TUNNEL_CHECK_INTERVAL = 0
-        self._orig_get_local_ips = ws_mod._get_local_ips
+    def _feed(self, readings: list[frozenset[str]]) -> list[bool]:
+        """Return the restart decision of each reading, fed in order."""
+        return [self.server._watchdog_check_ip_change(ips) for ips in readings]
 
-    async def asyncTearDown(self) -> None:
-        ws_mod.TUNNEL_CHECK_INTERVAL = self._orig_interval
-        ws_mod._get_local_ips = self._orig_get_local_ips  # type: ignore[assignment]
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
-    async def _run_watchdog_briefly(self, seq: _IpSequence, ticks: int | None = None) -> bool:
-        """Run the watchdog for *ticks* polls of *seq*; report whether it restarted.
-
-        *ticks* defaults to the scripted prefix of *seq* plus
-        :data:`~kiss.server.web_server._IP_CHANGE_DEBOUNCE_TICKS`
-        steady-state polls, enough for any candidate the prefix leaves
-        pending to be confirmed or dropped.  Returns ``True`` iff the
-        watchdog returned from its main ``while True:`` loop — which
-        only happens when the IP-change
-        branch confirms a real change and calls
-        ``self._ws_server.close(); return``.  Returns ``False`` when the
-        watchdog was still ticking after polling ``_get_local_ips``
-        *ticks* times (it is then cancelled here so test teardown is
-        clean).  Any other exception raised by the coroutine is
-        propagated.
-
-        Counting ticks rather than waiting a fixed time: a tick also
-        lists the host's processes and windows (the macOS app sweep),
-        which costs tens of milliseconds each and more under load, so
-        a wall-clock window either cuts the debounce short or runs
-        vacuously few ticks.  :data:`_WATCHDOG_TIMEOUT` bounds a
-        watchdog that stops polling.
-        """
-        if ticks is None:
-            ticks = len(seq.values) + ws_mod._IP_CHANGE_DEBOUNCE_TICKS
-        task = asyncio.create_task(self.server._watchdog())
-        deadline = time.monotonic() + _WATCHDOG_TIMEOUT
-        while not task.done() and seq.calls < ticks and time.monotonic() < deadline:
-            await asyncio.sleep(0.01)
-        if task.done():
-            exc = task.exception()
-            if exc is not None:
-                raise exc
-            return True
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        self.assertGreaterEqual(
-            seq.calls, ticks, f"watchdog polled only {seq.calls} times in {_WATCHDOG_TIMEOUT}s"
-        )
-        return False
-
-
-class TestSpuriousRestartFromTransientEmpty(_IpWatchdogTestBase):
-    """The classic flake: a single tick where ``_get_local_ips`` is empty.
-
-    Before the fix this caused an immediate spurious restart on
-    every LAN-only deployment whenever the host's network stack
-    hiccuped (DHCP renewal, VPN flap, post-sleep DNS).
-    """
-
-    async def test_single_empty_tick_does_not_restart(self) -> None:
-        """A single ``frozenset()`` reading must NOT close the server."""
-        real_ips = frozenset({"192.168.1.42"})
-        self.server._last_ips = real_ips
-        seq = _IpSequence([
-            real_ips, frozenset(), real_ips, real_ips, real_ips, real_ips,
-        ])
-        ws_mod._get_local_ips = seq  # type: ignore[assignment]
-
-        restarted = await self._run_watchdog_briefly(seq)
-
-        diag = (
-            f"seq.calls={seq.calls}, "
-            f"_last_ips={self.server._last_ips}, "
-            f"_pending={self.server._pending_ip_change}, "
-            f"count={self.server._pending_ip_change_count}"
-        )
-        self.assertFalse(
-            restarted,
-            f"Watchdog spuriously restarted after a single empty "
-            f"IP reading; {diag}",
-        )
-        self.assertEqual(self.server._last_ips, real_ips)
+    def _assert_no_pending(self) -> None:
         self.assertIsNone(self.server._pending_ip_change)
         self.assertEqual(self.server._pending_ip_change_count, 0)
 
 
-class TestSpuriousRestartFromSingleDivergentTick(_IpWatchdogTestBase):
-    """Single divergent (but non-empty) tick must not trigger a restart.
+class TestDebounceDecisions(_IpWatchdogTestBase):
+    """Each scripted reading sequence leads to the expected decisions."""
 
-    Mimics the case where ``getaddrinfo`` briefly resolves to a
-    different interface (e.g. a Docker bridge that appeared for one
-    poll) before stabilising back to the real LAN address.
-    """
+    async def test_transient_readings_never_restart(self) -> None:
+        """An empty or one-off divergent reading, or A/B flapping, keeps the baseline."""
+        flapping = [NEW, OTHER] * (2 * TICKS)
+        short_run = [NEW] * (TICKS - 1)
+        cases = {
+            "single empty tick": [BASE, EMPTY, BASE, BASE],
+            "single divergent tick": [BASE, OTHER, BASE, BASE],
+            "one short of the threshold, then back": short_run + [BASE],
+            # The empty tick resets the count: the second run is short too.
+            "short run broken by an empty tick": short_run + [EMPTY] + short_run,
+            "alternating candidates": flapping,
+        }
+        for name, readings in cases.items():
+            with self.subTest(name):
+                self.server._last_ips = BASE
+                self.server._pending_ip_change = None
+                self.server._pending_ip_change_count = 0
+                self.assertEqual(self._feed(readings), [False] * len(readings))
+                self.assertEqual(self.server._last_ips, BASE)
+                self.assertTrue(self.server._ws_server.is_serving())
+        self.assertEqual(self.server._pending_ip_change, OTHER)
+        self.assertEqual(self.server._pending_ip_change_count, 1)
+        self._feed([BASE])
+        self._assert_no_pending()
 
-    async def test_single_divergent_tick_does_not_restart(self) -> None:
-        """One off-set reading must not cross the debounce threshold."""
-        real_ips = frozenset({"192.168.1.42"})
-        bogus_ips = frozenset({"172.17.0.1"})
-        self.server._last_ips = real_ips
-        seq = _IpSequence([
-            real_ips, bogus_ips, real_ips, real_ips, real_ips, real_ips,
-        ])
-        ws_mod._get_local_ips = seq  # type: ignore[assignment]
+    async def test_sustained_change_restarts_exactly_at_threshold(self) -> None:
+        """The TICKS-th consecutive reading of the same new set closes the listener."""
+        self.server._last_ips = BASE
+        self.assertEqual(self._feed([NEW] * (TICKS - 1)), [False] * (TICKS - 1))
+        self.assertEqual(self.server._pending_ip_change_count, TICKS - 1)
+        self.assertEqual(self.server._last_ips, BASE)
+        self.assertTrue(self.server._ws_server.is_serving())
+        with self.assertLogs("kiss.server.web_server", level="INFO") as logs:
+            self.assertTrue(self.server._watchdog_check_ip_change(NEW))
+        self.assertIn("restarting server", "\n".join(logs.output))
+        self.assertEqual(self.server._last_ips, NEW)
+        self._assert_no_pending()
+        self.assertFalse(self.server._ws_server.is_serving())
 
-        restarted = await self._run_watchdog_briefly(seq)
-
-        self.assertFalse(
-            restarted,
-            "Watchdog spuriously restarted after a single divergent tick",
-        )
-        self.assertEqual(self.server._last_ips, real_ips)
-        self.assertIsNone(self.server._pending_ip_change)
-        self.assertEqual(self.server._pending_ip_change_count, 0)
-
-
-class TestSustainedIpChangeStillRestarts(_IpWatchdogTestBase):
-    """A real, sustained IP change must still trigger a restart."""
-
-    async def test_sustained_change_restarts(self) -> None:
-        """Two-or-more consecutive ticks of the new IP set restart."""
-        old_ips = frozenset({"192.168.1.42"})
-        new_ips = frozenset({"10.0.0.7"})
-        self.server._last_ips = old_ips
-        seq = _IpSequence([new_ips, new_ips, new_ips, new_ips, new_ips])
-        ws_mod._get_local_ips = seq  # type: ignore[assignment]
-
-        restarted = await self._run_watchdog_briefly(seq)
-
-        self.assertTrue(
-            restarted,
-            "Watchdog failed to restart after a sustained IP change",
-        )
-        self.assertEqual(self.server._last_ips, new_ips)
-
-
-class TestTunnelModeDoesNotRestart(_IpWatchdogTestBase):
-    """In tunnel mode the watchdog only logs; it never restarts."""
-
-    async def test_tunnel_mode_no_restart_on_sustained_change(self) -> None:
-        """Even with a confirmed change, ``use_tunnel=True`` keeps running."""
-        old_ips = frozenset({"192.168.1.42"})
-        new_ips = frozenset({"10.0.0.7"})
-        self.server._last_ips = old_ips
+    async def test_tunnel_mode_adopts_without_restart(self) -> None:
+        """A confirmed change in tunnel mode re-publishes the URLs and keeps serving."""
+        self.server._last_ips = BASE
         self.server.use_tunnel = True
-        seq = _IpSequence([new_ips, new_ips, new_ips, new_ips, new_ips])
-        ws_mod._get_local_ips = seq  # type: ignore[assignment]
+        self.server._republish_task = None
+        self.assertEqual(self._feed([NEW] * (TICKS + 2)), [False] * (TICKS + 2))
+        self.assertEqual(self.server._last_ips, NEW)
+        self._assert_no_pending()
+        self.assertTrue(self.server._ws_server.is_serving())
+        assert self.server._republish_task is not None
+        await asyncio.wait_for(self.server._republish_task, 10)
 
-        restarted = await self._run_watchdog_briefly(seq)
-
-        self.assertFalse(
-            restarted,
-            "Watchdog restarted in tunnel mode, but cloudflared "
-            "should handle the edge-reconnection itself",
-        )
-        self.assertEqual(self.server._last_ips, new_ips)
-
-
-class TestEmptyBaselineRecoversWithoutRestart(_IpWatchdogTestBase):
-    """A server that started before the network came up.
-
-    The constructor seeds ``_last_ips`` from
-    :func:`_get_local_ips`, which can return ``frozenset()`` when
-    invoked too early (e.g. inside an OS-level launchd login script
-    that runs before Wi-Fi associates).  The first successful poll
-    must adopt the discovered set as the new baseline without firing
-    a restart — there is nothing to migrate from.
-    """
-
-    async def test_empty_baseline_adopts_without_restart(self) -> None:
-        """First non-empty reading replaces the empty baseline silently."""
-        real_ips = frozenset({"192.168.1.42"})
-        self.server._last_ips = frozenset()
-        seq = _IpSequence([real_ips, real_ips, real_ips, real_ips, real_ips])
-        ws_mod._get_local_ips = seq  # type: ignore[assignment]
-
-        restarted = await self._run_watchdog_briefly(seq)
-
-        self.assertFalse(
-            restarted,
-            "Watchdog restarted while adopting the first non-empty "
-            "baseline; this would force a needless restart on every "
-            "boot where the network is slow to come up",
-        )
-        self.assertEqual(self.server._last_ips, real_ips)
+    async def test_empty_baseline_adopts_first_reading(self) -> None:
+        """A server that booted before the network came up adopts the first real set."""
+        self.server._last_ips = EMPTY
+        self.server._republish_task = None
+        self.assertEqual(self._feed([EMPTY, BASE, BASE]), [False, False, False])
+        self.assertEqual(self.server._last_ips, BASE)
+        self._assert_no_pending()
+        self.assertTrue(self.server._ws_server.is_serving())
+        assert self.server._republish_task is not None
+        await asyncio.wait_for(self.server._republish_task, 10)
 
 
-class TestFlappingSetsNeverConfirm(_IpWatchdogTestBase):
-    """If two different new sets alternate, neither must reach quorum.
+class TestLiveWatchdogRestarts(_IpWatchdogTestBase):
+    """The live watchdog loop feeds the probe's readings to the debounce."""
 
-    The debounce requires :data:`_IP_CHANGE_DEBOUNCE_TICKS`
-    *consecutive* ticks of the *same* candidate.  An alternating
-    A, B, A, B, ... pattern (e.g. a dual-NIC laptop where the
-    default route ping-pongs between interfaces) must never confirm.
-    """
-
-    async def test_alternating_candidates_never_confirm(self) -> None:
-        """A↔B oscillation never crosses the debounce threshold."""
-        base_ips = frozenset({"192.168.1.42"})
-        cand_a = frozenset({"10.0.0.7"})
-        cand_b = frozenset({"172.20.0.5"})
-        self.server._last_ips = base_ips
-        seq = _IpSequence([cand_a, cand_b], cycle=True)
-        ws_mod._get_local_ips = seq  # type: ignore[assignment]
-
-        restarted = await self._run_watchdog_briefly(
-            seq, ticks=3 * ws_mod._IP_CHANGE_DEBOUNCE_TICKS
-        )
-
-        self.assertFalse(
-            restarted,
-            "Watchdog confirmed a change despite oscillating "
-            "candidates that never repeated consecutively",
-        )
-        self.assertEqual(self.server._last_ips, base_ips)
+    async def test_sustained_change_ends_the_watchdog(self) -> None:
+        """A watchdog seeing a new IP set every tick returns with the listener closed."""
+        self.server._last_ips = BASE
+        self.addCleanup(setattr, ws_mod, "TUNNEL_CHECK_INTERVAL", ws_mod.TUNNEL_CHECK_INTERVAL)
+        self.addCleanup(setattr, ws_mod, "_get_local_ips", ws_mod._get_local_ips)
+        ws_mod.TUNNEL_CHECK_INTERVAL = 0
+        ws_mod._get_local_ips = lambda: NEW  # type: ignore[assignment]
+        await asyncio.wait_for(self.server._watchdog(), 60)
+        self.assertEqual(self.server._last_ips, NEW)
+        self.assertFalse(self.server._ws_server.is_serving())

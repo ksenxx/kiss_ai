@@ -39,12 +39,14 @@ instead of mocked):
 
 from __future__ import annotations
 
+import errno
 import functools
 import gzip
 import inspect
 import json
 import os
 import queue
+import shlex
 import socket
 import sys
 import tempfile
@@ -56,15 +58,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from kiss.agents.third_party_agents.github.github_sea import GitHubChannelBackend
 from kiss.agents.third_party_agents.muse_auth import __main__ as muse_cli
+from kiss.agents.third_party_agents.muse_auth import bounded_http
 from kiss.agents.third_party_agents.muse_auth import client as muse_client
 from kiss.agents.third_party_agents.muse_auth._common import (
+    MAX_FRAME_BYTES,
     action_class,
+    builtin_hosts,
     listener_alive,
     muse_auth_dir,
     muse_auth_enabled,
+    recv_frame,
     socket_path,
 )
 from kiss.agents.third_party_agents.muse_auth.client import (
@@ -77,9 +84,12 @@ from kiss.agents.third_party_agents.muse_auth.client import (
     vault_has_credentials,
 )
 from kiss.agents.third_party_agents.muse_auth.daemon import MuseAuthDaemon
+from kiss.agents.third_party_agents.muse_auth.sentinel import Decision, Sentinel
+from kiss.agents.third_party_agents.muse_auth.vault import CredentialVault
 from kiss.core import user_context
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     MuseApiHandler,
+    _daemon_pid,
     bearer_of,
     loopback_policy,
     set_policy,
@@ -91,8 +101,8 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     recording_server,
     serve_recording,
 )
-from kiss.tests.conftest import posix_only
-from kiss.tests.server.pause import Pause
+from kiss.tests.conftest import posix_only, source_pinned_env, thread_start_can_be_starved
+from kiss.tests.server.pause import Pause, logged, on_thread
 
 _REAL_DRIVE_TOKEN = "real-secret-token-drive"
 _REAL_GITHUB_TOKEN = "ghp_real_secret_token"
@@ -208,7 +218,25 @@ def test_write_needs_grant_once_consumed(muse_env: Path, api_server: RecordingSe
     assert "muse_auth grant google_drive write" in json.dumps(denied)
     assert not any(r["method"] == "POST" for r in api_server.requests)
 
-    muse_client.grant("google_drive", "write", "once")
+    # The command the denial names is one the user can run as it is.
+    reason = json.loads((muse_auth_dir() / "audit.jsonl").read_text().splitlines()[-1])["reason"]
+    command = shlex.split(reason.split("Ask the user to run: ", 1)[1])
+    assert command[:5] == ["uv", "run", "python", "-m", muse_cli.__package__]
+    assert muse_cli.main(command[5:]) == 0
+    # A write already out of time is not sent, and leaves the once grant to the next one.
+    late = muse_client._op(
+        {
+            "op": "http_request",
+            "service": "google_drive",
+            "method": "POST",
+            "url": backend.base_url + "/files",
+            "headers": {"Authorization": f"Bearer {backend.token}"},
+            "timeout": 30.0,
+            "deadline": time.monotonic() - 1.0,
+        }
+    )
+    assert late["ok"] is False and "out of time" in late["error"]
+    assert not any(r["method"] == "POST" for r in api_server.requests)
     allowed = backend.create_folder("allowed")
     assert allowed["ok"] is True
     assert any(r["method"] == "POST" for r in api_server.requests)
@@ -515,6 +543,80 @@ def test_notion_rotation_is_one_enrollment(muse_env: Path) -> None:
     assert vault_has_credentials("notion") and other._muse and agent._backend._muse
 
 
+def test_notion_failed_clear_keeps_the_wired_backend(muse_env: Path) -> None:
+    """A Notion sign-out that cannot reach the vault leaves the backend sending its surrogate.
+
+    With a file where the daemon's folder belongs no daemon can be
+    started; the sign-in stays, so the backend must keep its token.
+    A clear that succeeds retires the backend: its next request wires
+    afresh and finds no credential.
+    """
+    from kiss.agents.third_party_agents.notion.notion_sea import NotionAgent
+    from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
+
+    agent = NotionAgent()
+    tools = auth_tools(agent)
+    assert json.loads(tools["authenticate_notion"]("ntn_kept"))["ok"] is True
+    surrogate = agent._backend._token
+    assert surrogate.startswith("muse-sgt.notion.")
+    teardown_muse_env()
+    folder = muse_auth_dir()
+    held = folder.rename(folder.with_name("muse_auth.held"))
+    folder.write_text("")
+    try:
+        with pytest.raises(OSError):
+            tools["clear_notion_auth"]()
+    finally:
+        folder.unlink()
+        held.rename(folder)
+    assert agent._backend._token == surrogate and agent._backend._muse
+    assert "cleared" in tools["clear_notion_auth"]()
+    assert agent._backend._token == "" and not agent._backend._muse
+    assert "No Notion credential" in json.loads(agent._backend.notion_list_users())["error"]
+
+
+def _innermost_frame_is(thread: threading.Thread, name: str) -> bool:
+    """Whether *thread* runs (or blocks in a C call made by) a function called *name*."""
+    frame = sys._current_frames().get(thread.ident or -1)
+    return frame is not None and frame.f_code.co_name == name
+
+
+def test_notion_clear_and_sign_in_of_one_agent_end_consistent(
+    isolated_kiss_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clear and a sign-in of the same agent run whole, one after the other.
+
+    The test holds the backend's wiring lock while both start: a clear
+    that removed the config before taking it would blank the token of
+    the sign-in that lands meanwhile, leaving a stored config the agent
+    does not use.
+    """
+    from kiss.agents.third_party_agents.notion.notion_sea import NotionAgent, _config
+    from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
+
+    monkeypatch.setenv("KISS_MUSE_AUTH", "0")
+    agent = NotionAgent()
+    tools = auth_tools(agent)
+    assert json.loads(tools["authenticate_notion"]("ntn_old"))["ok"] is True
+    with agent._backend._wire_lock:
+        clearing = threading.Thread(target=tools["clear_notion_auth"], daemon=True)
+        clearing.start()
+        # Its own frame innermost: the clear waits on the lock (a clear that
+        # removed the config first gets there only after the removal).
+        innermost = functools.partial(_innermost_frame_is, clearing, "clear_notion_auth")
+        assert wait_until(innermost, timeout=10.0)
+        signing_in = threading.Thread(
+            target=tools["authenticate_notion"], args=("ntn_new",), daemon=True
+        )
+        signing_in.start()
+        innermost = functools.partial(_innermost_frame_is, signing_in, "authenticate_notion")
+        assert wait_until(innermost, timeout=10.0)
+    clearing.join(10.0)
+    signing_in.join(10.0)
+    assert not clearing.is_alive() and not signing_in.is_alive()
+    assert (_config.load() or {}).get("token", "") == agent._backend._token
+
+
 def test_channel_main_loads_api_keys_env_first(
     isolated_kiss_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -563,7 +665,10 @@ def test_govee_cli_loads_api_keys_env_first(
     from kiss.core import config as core_config
 
     monkeypatch.setenv("KISS_MUSE_AUTH", "1")  # forced on, so the file must switch it off
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # setenv first: a delenv of an absent variable records no undo, and
+    # govee.main sets it below, so it would leak into later tests.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
     monkeypatch.setattr(core_config.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "")
     assert muse_auth_enabled()
     (isolated_kiss_home / "api_keys.env").write_text(
@@ -601,7 +706,11 @@ def test_cli_entrypoints_survive_missing_fcntl(isolated_kiss_home: Path) -> None
         "print('govee-usage-ok')\n"
     )
     result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", code],
+        env=source_pinned_env(),
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr
     assert "govee-usage-ok" in result.stdout
@@ -783,6 +892,62 @@ def test_policy_deny_and_malformed_policy(muse_env: Path, api_server: RecordingS
     # Default read=allow, but 127.0.0.1 is no longer allowlisted.
     assert result["ok"] is False
     assert "allowlist" in json.dumps(result)
+
+
+def _decide_write(sentinel: Sentinel, out: list[Decision]) -> None:
+    """Decide one Drive write to the loopback API into *out*."""
+    out.append(sentinel.decide("google_drive", "POST", "http://127.0.0.1:1/drive/v3/files"))
+
+
+def _held_decision(sentinel: Sentinel, code: Any, meanwhile: Callable[[], object]) -> str:
+    """Decide a write held at the entry of *code* while *meanwhile* runs; return the verdict."""
+    out: list[Decision] = []
+    worker = threading.Thread(target=_decide_write, args=(sentinel, out), daemon=True)
+    with Pause(code, functools.partial(on_thread, worker)) as pause:
+        worker.start()
+        assert pause.paused.wait(10.0)
+        meanwhile()
+    worker.join(10.0)
+    return out[0].verdict
+
+
+def test_sentinel_decides_on_one_snapshot_and_keeps_unreadable_grants(muse_env: Path) -> None:
+    """A decision reads one policy and the grants as they are when read; bad grants stay.
+
+    A policy saved during a decision gave it the old policy's hosts and the
+    new one's rule; a TTL was told against the time before the grants lock
+    was waited for; and an unreadable grants file read as none, so the next
+    grant overwrote every approval in it.
+    """
+    vault = CredentialVault()
+    sentinel = Sentinel(vault.enrolled_hosts, vault.enrolled_insecure_hosts)
+    policy_file = muse_auth_dir() / "policy.json"
+    loopback = json.dumps({"services": {"google_drive": {"extra_hosts": ["127.0.0.1"]}}})
+    policy_file.write_text(loopback)
+    allow_writes_elsewhere = functools.partial(
+        policy_file.write_text, json.dumps({"services": {"google_drive": {"write": "allow"}}})
+    )
+    assert _held_decision(sentinel, builtin_hosts.__code__, allow_writes_elsewhere) == "ask"
+
+    policy_file.write_text(loopback)
+    sentinel.add_grant("google_drive", "write", "ttl", ttl=1.0)
+    lapse = functools.partial(time.sleep, 1.2)
+    assert _held_decision(sentinel, Sentinel._load_grants.__code__, lapse) == "ask"
+    grants_file = muse_auth_dir() / "grants.json"
+    assert json.loads(grants_file.read_text()) == {"grants": []}  # the lapsed grant is purged
+
+    sentinel.add_grant("google_drive", "write", "perpetual")
+    for damaged in (grants_file.read_text()[:-3], '{"grants": [{"id": "g1"}]}', "null"):
+        grants_file.write_text(damaged)
+        for change in (
+            functools.partial(sentinel.add_grant, "google_drive", "read", "once"),
+            functools.partial(sentinel.revoke_grants, "google_drive"),
+        ):
+            with pytest.raises(ValueError, match="grants"):
+                change()
+        out: list[Decision] = []
+        _decide_write(sentinel, out)
+        assert out[0].verdict == "ask" and grants_file.read_text() == damaged
 
 
 def test_caller_headers_preserved_at_boundary(muse_env: Path, api_server: RecordingServer) -> None:
@@ -1046,6 +1211,78 @@ def test_boundary_answer_is_read_within_the_timeout(muse_env: Path) -> None:
             assert _TrickleHandler.hung_up_after.get(timeout=15.0) < 2.5, slow
 
 
+@functools.cache
+def _huge_gzip() -> bytes:
+    """Return a gzip body that decodes to a whole frame's worth of bytes."""
+    return gzip.compress(bytes(MAX_FRAME_BYTES), compresslevel=1)
+
+
+class _HugeGzipHandler(MuseApiHandler):
+    """Emulated API whose small gzip answer decodes to more than a reply frame can carry."""
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        """Record the request and send the packed answer."""
+        self.record_full_request()
+        packed = _huge_gzip()
+        self.send_response(200)
+        self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(packed)))
+        self.end_headers()
+        self.wfile.write(packed)
+
+
+def test_boundary_refuses_an_answer_too_large_for_its_reply(muse_env: Path) -> None:
+    """An answer larger than a reply frame can carry is refused by the daemon, in so many words.
+
+    The daemon decoded all of it, encoded it and sent a frame the client
+    then refused to read: a transport failure, after the daemon had held
+    several times the answer's size.
+    """
+    with recording_server(_HugeGzipHandler) as server:
+        store_credentials("google_drive", _google_info(_REAL_DRIVE_TOKEN), [])
+        handle = mint_surrogate("google_drive")
+        assert handle is not None
+        with pytest.raises(MuseAuthError, match="larger than the .* bytes a reply can carry"):
+            MuseBoundarySession("google_drive").get(
+                f"http://127.0.0.1:{server.server_address[1]}/huge",
+                headers={"Authorization": f"Bearer {handle.token}"},
+                timeout=30.0,
+            )
+
+
+_STALLED_HOST = "lookup-that-stalls.invalid"
+
+
+def _is_the_stalled_lookup(frame_locals: dict[str, Any]) -> bool:
+    """Match the resolver's lookup of :data:`_STALLED_HOST` (not the numeric-address check)."""
+    return frame_locals["host"] == _STALLED_HOST and not frame_locals["flags"]
+
+
+def _get_within(url: str, seconds: float) -> None:
+    """GET *url* with a session that has *seconds* for it in all."""
+    with bounded_http.session_within(seconds) as session:
+        session.get(url, timeout=30.0)
+
+
+def test_session_within_ends_a_stalled_name_lookup_at_its_deadline() -> None:
+    """A name lookup that hangs ends with the session's time, not with the resolver's.
+
+    The connection was urllib3's own, whose ``getaddrinfo`` takes no
+    timeout: the request waited for as long as the resolver did.
+    """
+    started = time.monotonic()
+    with Pause(socket.getaddrinfo.__code__, _is_the_stalled_lookup) as lookup:
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                request = pool.submit(_get_within, f"http://{_STALLED_HOST}/", 0.3)
+                assert lookup.paused.wait(10.0)
+                with pytest.raises(requests.Timeout):
+                    request.result(5.0)
+                assert time.monotonic() - started < 3.0
+            finally:
+                lookup.release()
+
+
 def _any_call(_frame_locals: dict[str, Any]) -> bool:
     """Match every call: a *matching* of :class:`Pause`."""
     return True
@@ -1070,7 +1307,7 @@ def test_boundary_request_out_of_time_at_the_gate_is_not_sent(muse_env: Path) ->
             assert handle is not None
             session = MuseBoundarySession("google_drive")
             gate = inspect.unwrap(MuseAuthDaemon._generation_gate).__code__
-            with Pause(gate, _any_call) as pause, ThreadPoolExecutor(1) as pool:
+            with ThreadPoolExecutor(1) as pool, Pause(gate, _any_call) as pause:
                 request = pool.submit(
                     session.get,
                     f"http://127.0.0.1:{server.server_address[1]}/hop/5",
@@ -1086,6 +1323,100 @@ def test_boundary_request_out_of_time_at_the_gate_is_not_sent(muse_env: Path) ->
     finally:
         daemon._stop.set()
         runner.join(10.0)
+
+
+def _read_set_after(reads: list[dict[str, Any]], start: float) -> bool:
+    """Whether a logged ``recv_frame`` call got a deadline set after *start*."""
+    return any((r["deadline"] or 0.0) > start + 120.0 for r in reads)
+
+
+def _connect_when_listening(path: Path, timeout: float) -> socket.socket:
+    """Return a client socket connected to *path* once its listener accepts."""
+    deadline = time.monotonic() + timeout
+    while True:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(30.0)
+        try:
+            client.connect(str(path))
+            return client
+        except (FileNotFoundError, ConnectionRefusedError):
+            client.close()
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
+
+
+def _reread_within_deadline(reads: list[dict[str, Any]], sent: float) -> bool:
+    """Whether a logged read waits less than its deadline left at *sent*: a read after it."""
+    return any(r["deadline"] and r["sock"].gettimeout() < r["deadline"] - sent for r in reads)
+
+
+def test_daemon_reads_a_frame_against_one_deadline(muse_env: Path) -> None:
+    """A frame that comes in pieces has 120s in all, not 120s again for each piece.
+
+    The daemon left every read to the connection's timeout, which a
+    sender trickling its frame restarted with each piece: it could keep
+    a worker, and one of the 64 slots, for as long as it liked.
+    """
+    teardown_muse_env()  # the daemon of this test runs here, where its reads can be watched
+    daemon = MuseAuthDaemon()
+    runner = threading.Thread(target=daemon.run, daemon=True)
+    runner.start()
+    reads: list[dict[str, Any]] = []
+    try:
+        # The client is the only connection: a readiness probe's worker could
+        # be the one whose read is logged after the client connects.
+        connected = time.monotonic()
+        with (
+            Pause(recv_frame.__code__, functools.partial(logged, reads)),
+            _connect_when_listening(socket_path(), timeout=10.0) as client,
+        ):
+            assert wait_until(functools.partial(_read_set_after, reads, connected), timeout=30.0)
+            sent = time.monotonic()
+            client.sendall(b'{"op": ')
+            # The read of the rest has only what was left of the deadline then.
+            assert wait_until(functools.partial(_reread_within_deadline, reads, sent))
+            client.sendall(b'"status"}\n')
+            assert recv_frame(client)["ok"] is True
+    finally:
+        daemon._stop.set()
+        runner.join(10.0)
+
+
+@pytest.mark.skipif(
+    not thread_start_can_be_starved(), reason="Thread.start cannot be starved on this host"
+)
+def test_daemon_serves_on_when_it_has_no_thread_for_a_connection(muse_env: Path) -> None:
+    """A connection the daemon cannot start a worker for is turned away; the daemon serves on.
+
+    The failed thread start ended the serve loop, and the daemon that
+    every connector of the home shares exited with it.
+    """
+    import resource  # POSIX only, like the daemon
+
+    muse_client.ensure_daemon()
+    pid = _daemon_pid()
+    assert pid is not None
+    try:  # another process's limit: prlimit is Linux-only and may be denied
+        limits = resource.prlimit(pid, resource.RLIMIT_NPROC)
+        resource.prlimit(pid, resource.RLIMIT_NPROC, (0, limits[1]))  # no new thread
+    except AttributeError as exc:
+        pytest.skip(f"no prlimit on this host: {exc!r}")
+    except OSError as exc:
+        # Unsupported or denied is the host; ESRCH (a daemon gone) is a failure.
+        if not isinstance(exc, PermissionError) and exc.errno not in (
+            errno.ENOSYS,
+            errno.EOPNOTSUPP,
+        ):
+            raise
+        pytest.skip(f"cannot lower the daemon's RLIMIT_NPROC: {exc!r}")
+    try:
+        assert muse_client._raw_op({"op": "status"}, timeout=5.0) is None
+    finally:
+        resource.prlimit(pid, resource.RLIMIT_NPROC, limits)
+    reply = muse_client._raw_op({"op": "status"}, timeout=5.0)
+    assert reply is not None and reply["ok"] is True
+    assert _daemon_pid() == pid
 
 
 _LEGACY_GITHUB_TOKEN = "ghp_legacy_token_from_config"

@@ -263,8 +263,9 @@ async function run() {
     }
 
     // The working directory is the daemon's one global value: the shim
-    // queues a pre-auth setWorkDir like any other frame and remembers
-    // nothing about it in sessionStorage.
+    // holds a pre-auth setWorkDir (once-only: sent once, after the boot
+    // batch is confirmed) and remembers nothing about it in
+    // sessionStorage.
     api.postMessage({type: 'setWorkDir', workDir: '/w'});
     assert.strictEqual(
       window.sessionStorage.getItem('sorcar-work-dir'),
@@ -300,19 +301,20 @@ async function run() {
     try {
       assert.deepStrictEqual(
         s0.sent.map(d => JSON.parse(d).type),
-        ['setWorkDir', 'ping'],
-        'the queued frame once, then the probe: no work-dir replay',
+        ['ping'],
+        'the probe of the empty batch: the held frame waits for its pong',
       );
+      // The server took the boot batch: nothing is owed to a later
+      // socket, and the held setWorkDir goes out once, as posted.
+      s0.fireMessage({type: 'pong'});
       assert.ok(
-        /"workDir":"\/w"/.test(s0.sent[0]),
-        'the queued setWorkDir goes out as posted',
+        /"workDir":"\/w"/.test(s0.sent[1]),
+        'the held setWorkDir goes out as posted',
       );
       ok('auth_ok flushes the queue once, with no work-dir replay of its own');
     } catch (err) {
       fail('auth_ok flush broken', err);
     }
-    // The server took the boot batch: nothing is owed to a later socket.
-    s0.fireMessage({type: 'pong'});
 
     api.postMessage({type: 'setWorkDir'});
     assert.strictEqual(
@@ -322,7 +324,7 @@ async function run() {
     );
     assert.deepStrictEqual(
       s0.sent.map(d => JSON.parse(d).type),
-      ['setWorkDir', 'ping', 'setWorkDir'],
+      ['ping', 'setWorkDir', 'setWorkDir'],
       'an authenticated frame goes straight to the socket',
     );
 
@@ -669,7 +671,7 @@ async function run() {
       sockets[1].fireOpen();
       assert.deepStrictEqual(
         JSON.parse(sockets[1].sent[0]),
-        {type: 'auth', password: 'pw2', parts: true},
+        {type: 'auth', password: 'pw2', parts: true, bundle: true, slices: true},
         'the reconnect carries the typed password',
       );
       ok(
@@ -795,12 +797,16 @@ async function run() {
     // flushed at DOMContentLoaded, not lost.  The lost dispatch left
     // the "KISS Sorcar Server is starting ..." overlay up forever
     // whenever auth_ok beat the main.js fetch.
-    const {window, sockets} = page();
+    const pg = page();
+    const {window, sockets} = pg;
     // Eval the shim WITHOUT the parser-finished simulation: jsdom
     // keeps readyState 'loading' here, exactly like a real page whose
     // later body scripts are still being fetched.
     window.eval(shimJs + '\n//# sourceURL=ws-shim.js');
-    const sock = sockets[0];
+    // The first connection fails during the parse: all that the shim
+    // said about the connection is flushed, not its first word alone.
+    sockets[0].fireClose();
+    const sock = fireReconnect(pg);
     sock.fireOpen();
     sock.fireMessage({type: 'auth_ok'});
 
@@ -845,7 +851,9 @@ async function run() {
     // reached main.js out of order.  jsdom flips readyState and fires
     // DOMContentLoaded in one step, so the gap is reproduced by
     // reporting 'interactive' before the event is dispatched.
-    const {window, sockets} = page();
+    const {window, sockets, timers} = page();
+    const waiting = ms =>
+      timers.find(t => t.fn.name === '_deliverWaiting' && t.ms === ms);
     const seen = [];
     window.addEventListener('message', ev => seen.push(ev.data.type));
     window.eval(shimJs + '\n//# sourceURL=ws-shim.js');
@@ -866,16 +874,111 @@ async function run() {
       window.document.dispatchEvent(
         new window.Event('DOMContentLoaded', {bubbles: true}),
       );
+      // The app is drawn before it is filled: DOMContentLoaded hands
+      // out the connection's state (it uncovers the app); the daemon's
+      // frames, and one that arrives meanwhile, wait for the frame that
+      // draws it, or for a second in a page that draws none (the
+      // timer run here by hand).
+      sock.fireMessage({type: 'models', models: []});
       assert.deepStrictEqual(
         seen,
-        ['daemonStatus', 'tabsState'],
+        ['daemonStatus'],
+        'only the connection state is handed out at DOMContentLoaded',
+      );
+      waiting(1000).fn();
+      assert.deepStrictEqual(
+        seen,
+        ['daemonStatus', 'tabsState', 'models'],
         'a frame from the interactive gap flushes AFTER the earlier queued frames',
+      );
+      for (let i = 0; i < 400 && !(waiting(0) || {}).ran; i++) await tick();
+      assert.ok(waiting(0).ran, 'the frame that draws the app came');
+      sock.fireMessage({type: 'tabsState', tabs: []});
+      assert.strictEqual(
+        seen.length,
+        4,
+        'that frame hands out nothing twice, and nothing waits after it',
       );
       ok(
         'frames arriving between readyState interactive and DOMContentLoaded keep their order',
       );
     } catch (err) {
       fail('pre-parse ordering broken', err);
+    }
+    window.close();
+  }
+
+  for (const hidden of [false, true]) {
+    // The Chats list of a long history takes the page longer to handle
+    // than all the frames behind it: a page that draws gets those from
+    // a further timer, behind the picture of the list, and a frame
+    // that arrives meanwhile waits behind them.  A hidden page draws
+    // nothing and runs its timers once a second: it gets all in one go.
+    const {window, sockets, timers} = page();
+    const waiting = ms =>
+      timers.find(
+        t => t.fn.name === '_deliverWaiting' && t.ms === ms && !t.ran,
+      );
+    Object.defineProperty(window.document, 'hidden', {get: () => hidden});
+    const seen = [];
+    // What handling each frame costs the app, in ms of the page's clock.
+    const cost = {tabsState: 7, history: 8};
+    let now = FROZEN_NOW_MS;
+    window.Date.now = () => now;
+    window.addEventListener('message', ev => {
+      seen.push(ev.data.type);
+      now += cost[ev.data.type] || 0;
+    });
+    window.eval(shimJs + '\n//# sourceURL=ws-shim.js');
+    const sock = sockets[0];
+    sock.fireOpen();
+    sock.fireMessage({type: 'auth_ok'});
+    for (const type of ['tabsState', 'history', 'models', 'configData']) {
+      sock.fireMessage({type});
+    }
+    const first = ['daemonStatus', 'tabsState', 'history'];
+    const rest = ['models', 'configData', 'focusInput'];
+    try {
+      window.document.dispatchEvent(
+        new window.Event('DOMContentLoaded', {bubbles: true}),
+      );
+      waiting(1000).fn();
+      if (hidden) {
+        assert.deepStrictEqual(
+          seen,
+          first.concat(rest.slice(0, 2)),
+          'a hidden page is handed everything at once',
+        );
+        assert.strictEqual(waiting(0), undefined, 'and no further timer');
+      } else {
+        assert.deepStrictEqual(
+          seen,
+          first,
+          'the frames behind one that took long wait; a shorter one holds nothing up',
+        );
+        sock.fireMessage({type: 'focusInput'});
+        assert.deepStrictEqual(
+          seen,
+          first,
+          'a frame that arrives meanwhile waits',
+        );
+        waiting(0).fn();
+        assert.deepStrictEqual(
+          seen,
+          first.concat(rest),
+          'a further timer hands out the rest, in the order of arrival',
+        );
+      }
+      sock.fireMessage({type: 'tabsState'});
+      waiting(1000).fn();
+      assert.strictEqual(
+        seen.filter(type => type === 'tabsState').length,
+        2,
+        'a frame that arrives afterwards is handed out at once, nothing twice',
+      );
+      ok(`a long frame among those that waited (hidden page: ${hidden})`);
+    } catch (err) {
+      fail(`frames behind a long one (hidden page: ${hidden})`, err);
     }
     window.close();
   }
@@ -1293,19 +1396,25 @@ async function run() {
   {
     // A page script or stylesheet that fails to load while the document
     // is parsing (a server restart mid-load, a network change aborting
-    // the fetch) reloads the page, up to three times per 30 s; any
+    // the fetch) reloads the page, up to three times in a row; any
     // other error event is ignored.  jsdom keeps readyState 'loading'
     // until a later macrotask, so the synchronous part below runs
     // while the document still counts as parsing.  Each reload starts
     // a fresh document with a fresh guard instance, which re-evaluating
     // the guard script stands in for (the sessionStorage of the tab,
-    // where the reload stamps live, survives a reload).
+    // where the reload count lives, survives a reload).
     const reloads = [];
     const dom = buildDom({reloads});
     const {window} = dom;
     const doc = window.document;
     installFakeWebSocket(window, [], {connecting: true});
-    const STAMPS = 'sorcar-asset-reloads';
+    const COUNT = 'sorcar-asset-reloads';
+    const abandoned = [];
+    window.addEventListener('kiss-load-abandoned', e => abandoned.push(e));
+    const overlayWords = () =>
+      [...doc.getElementById('kiss-server-loading').children].map(
+        el => el.textContent,
+      );
     // A document has one guard: the previous instance's capture-phase
     // error listener goes before the next instance is installed.
     let guardListener = null;
@@ -1328,8 +1437,8 @@ async function run() {
       doc.head.appendChild(el);
       el.dispatchEvent(new window.Event('error'));
     }
-    function stamps() {
-      return JSON.parse(window.sessionStorage.getItem(STAMPS)) || [];
+    function count() {
+      return window.sessionStorage.getItem(COUNT);
     }
     try {
       assert.strictEqual(doc.readyState, 'loading');
@@ -1350,14 +1459,14 @@ async function run() {
       );
       failLoad('script', {src: '/media/main.js'});
       assert.strictEqual(reloads.length, 1, 'a failed page script reloads');
-      assert.strictEqual(stamps().length, 1, 'the reload is time-stamped');
+      assert.strictEqual(count(), '1', 'the reload is counted');
       failLoad('link', {rel: 'stylesheet', href: '/media/remote-codex.css'});
       assert.strictEqual(
         reloads.length,
         1,
         'a second asset of the same document failing does not reload again',
       );
-      assert.strictEqual(stamps().length, 1, '... nor takes a second stamp');
+      assert.strictEqual(count(), '1', '... nor counts a second one');
       // The reloaded document's remote-codex.css fails too (the network
       // change outlasted the first reload).
       newDocumentGuard();
@@ -1369,50 +1478,52 @@ async function run() {
       );
       newDocumentGuard();
       failLoad('script', {src: '/media/api.js'});
-      assert.strictEqual(reloads.length, 3, 'a third reload within 30 s');
-      assert.strictEqual(stamps().length, 3);
+      assert.strictEqual(reloads.length, 3, 'a third reload in a row');
+      assert.strictEqual(count(), '3');
+      // However long each asset took to fail (no time window): the
+      // fourth document in a row is not reloaded.  Its stylesheet's
+      // failure stays visible; its script's document, which cannot
+      // boot, is given up with the Reload button.
+      const frozenNow = window.Date.now;
+      window.Date.now = () => FROZEN_NOW_MS + 3600000;
       newDocumentGuard();
+      failLoad('link', {rel: 'stylesheet', href: '/media/main.css'});
+      assert.deepStrictEqual([reloads.length, abandoned.length], [3, 0]);
       failLoad('script', {src: '/media/main.js'});
-      assert.strictEqual(
-        reloads.length,
-        3,
-        'a fourth failure within 30 s does not reload: the failure stays visible',
+      window.Date.now = frozenNow;
+      assert.deepStrictEqual(
+        [reloads.length, abandoned.length, overlayWords()],
+        [3, 1, ['The page did not finish loading.', 'Reload']],
+        'a fourth script failure in a row gives the document up',
       );
-      window.sessionStorage.setItem(
-        STAMPS,
-        JSON.stringify([
-          FROZEN_NOW_MS - 31000,
-          FROZEN_NOW_MS - 31000,
-          FROZEN_NOW_MS - 31000,
-        ]),
-      );
+      // A document that parses with an asset failed gives no reload
+      // back; one that parses cleanly does.
+      doc.dispatchEvent(new window.Event('DOMContentLoaded'));
+      assert.strictEqual(count(), '3');
+      newDocumentGuard();
+      doc.dispatchEvent(new window.Event('DOMContentLoaded'));
+      assert.strictEqual(count(), null, 'a clean parse resets the count');
       newDocumentGuard();
       failLoad('link', {rel: 'stylesheet', href: '/media/remote-codex.css'});
-      assert.strictEqual(
-        reloads.length,
-        4,
-        'the reload budget is back once the 30 s window has passed',
-      );
-      assert.strictEqual(
-        stamps().length,
-        1,
-        'the stamps older than 30 s are dropped',
-      );
+      assert.strictEqual(reloads.length, 4, 'the reload budget is back');
       const realGetItem = window.Storage.prototype.getItem;
       window.Storage.prototype.getItem = function () {
         throw new Error('SecurityError');
       };
       newDocumentGuard();
+      failLoad('link', {rel: 'stylesheet', href: '/media/remote-codex.css'});
+      assert.deepStrictEqual([reloads.length, abandoned.length], [4, 1]);
       failLoad('script', {src: '/media/main.js'});
       window.Storage.prototype.getItem = realGetItem;
-      assert.strictEqual(
-        reloads.length,
-        4,
-        'without storage there is no loop guard, so no reload',
+      assert.deepStrictEqual(
+        [reloads.length, abandoned.length],
+        [4, 2],
+        'without storage there is no loop guard: no reload, and a ' +
+          'failed script gives the document up',
       );
       await tick();
       assert.notStrictEqual(doc.readyState, 'loading');
-      window.sessionStorage.removeItem(STAMPS);
+      window.sessionStorage.removeItem(COUNT);
       newDocumentGuard();
       failLoad('script', {src: '/media/main.js'});
       failLoad('link', {rel: 'stylesheet', href: '/media/highlight-dark.css'});
@@ -1423,7 +1534,7 @@ async function run() {
           'sheet) never reload',
       );
       ok(
-        'a page asset failing to load mid-parse reloads up to three times per 30 s',
+        'a page asset failing to load mid-parse reloads up to three times in a row',
       );
     } catch (err) {
       fail('asset load-error recovery broken', err);
@@ -1581,24 +1692,11 @@ async function run() {
   {
     const pg = page();
     const {window, sockets} = pg;
-    // The setTimeout wrappers record which ids the shim arms and clears
-    // around real timers, so the backoff cancellation below is checked
-    // by id instead of by sleeping shorter than the (1 s or longer)
-    // backoff it would have to catch; the 1 s overlay tick runs on the
-    // fake interval clock (`clock.tick`).
-    const armed = [];
-    const cleared = [];
-    const realSetTimeout = window.setTimeout;
-    const realClearTimeout = window.clearTimeout;
-    window.setTimeout = function (fn, ms) {
-      const id = realSetTimeout(fn, ms);
-      armed.push(id);
-      return id;
-    };
-    window.clearTimeout = function (id) {
-      cleared.push(id);
-      return realClearTimeout(id);
-    };
+    // The page's timer record (pg.timers) tells which timers the shim
+    // arms and clears around real ones, so the backoff cancellation
+    // below is checked on its record instead of by sleeping shorter than
+    // the (1 s or longer) backoff it would have to catch; the 1 s overlay
+    // tick runs on the fake interval clock (`clock.tick`).
     const clock = fakeIntervals(window);
     bootShim(window);
     const doc = window.document;
@@ -1627,14 +1725,14 @@ async function run() {
       assert.strictEqual(retry.textContent, 'Retry now');
       // Close the in-flight attempt so a backoff timer is pending when
       // the user clicks: Retry now must drop that timer and connect.
-      const armedBefore = armed.length;
+      const armedBefore = pg.timers.length;
       sockets[sockets.length - 1].fireClose();
       assert.strictEqual(
-        armed.length,
+        pg.timers.length,
         armedBefore + 1,
         'closing the in-flight attempt arms exactly one backoff timer',
       );
-      const backoffId = armed[armed.length - 1];
+      const backoff = pg.timers[pg.timers.length - 1];
       const before = sockets.length;
       retry.click();
       assert.strictEqual(
@@ -1643,7 +1741,7 @@ async function run() {
         'Retry now opens a new socket at once instead of waiting for the backoff',
       );
       assert.ok(
-        cleared.includes(backoffId),
+        backoff.cleared,
         'the pending backoff timer was cancelled, so no second attempt follows',
       );
       const sock = sockets[sockets.length - 1];
@@ -1843,6 +1941,8 @@ async function run() {
         type: 'auth',
         password: 'wrong',
         parts: true,
+        bundle: true,
+        slices: true,
       });
       // The typed guess is not stored until the server accepts it.
       assert.strictEqual(
@@ -2281,6 +2381,8 @@ async function run() {
           type: 'auth',
           password: pwd,
           parts: true,
+          bundle: true,
+          slices: true,
         });
         sock.fireMessage({type: 'auth_ok'});
         await tick();
@@ -2316,7 +2418,7 @@ async function run() {
       s1.fireOpen();
       assert.deepStrictEqual(
         JSON.parse(s1.sent[0]),
-        {type: 'auth', password: 'pw4', parts: true},
+        {type: 'auth', password: 'pw4', parts: true, bundle: true, slices: true},
         'the cached password reconnects',
       );
       s1.fireMessage({type: 'auth_ok'});
@@ -2356,6 +2458,8 @@ async function run() {
         type: 'auth',
         password: 'saved',
         parts: true,
+        bundle: true,
+        slices: true,
       });
       sock.fireMessage({type: 'auth_ok'});
       await tick();

@@ -22,15 +22,26 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import pytest
-
-from kiss.core import config as config_module
-from kiss.core.models.model_info import declared_fallback, get_fallback_model
 from kiss.scripts.update_models import _has_thinking_normalization_changes
+from kiss.tests.scripts.test_update_models_responses_api import _keyless_env
 
 _REPO = Path(__file__).resolve().parents[4]
 _SCRIPT = _REPO / "src" / "kiss" / "scripts" / "update_models.py"
 _BUNDLED = _REPO / "src" / "kiss" / "core" / "models" / "MODEL_INFO.json"
+
+# Prints, for the model names in argv[1], the declared and the effective
+# fallback without the OpenRouter key, then the effective one with it.
+_RUNTIME_CHILD = """
+import json, sys
+from kiss.core import config
+from kiss.core.models.model_info import declared_fallback, get_fallback_model
+
+names = json.loads(sys.argv[1])
+config.DEFAULT_CONFIG.OPENROUTER_API_KEY = ""
+keyless = [[declared_fallback(n), get_fallback_model(n)] for n in names]
+config.DEFAULT_CONFIG.OPENROUTER_API_KEY = "sk-or-test"
+print(json.dumps({"keyless": keyless, "keyed": [get_fallback_model(n) for n in names]}))
+"""
 
 
 def _model(**extra: Any) -> dict[str, Any]:
@@ -59,9 +70,7 @@ def _catalog() -> dict[str, dict[str, Any]]:
         # A dated snapshot without a dated OpenRouter slug gets the undated
         # one; its hand-set fallback is dropped: the twin replaces it.
         "claude-zeta-9-1-20991231": _model(fallback="claude-zeta-9-1"),
-        "claude-zeta-9-1-20991231-low": _model(
-            thinking="low", alias_of="claude-zeta-9-1-20991231"
-        ),
+        "claude-zeta-9-1-20991231-low": _model(thinking="low", alias_of="claude-zeta-9-1-20991231"),
         # OpenAI: the dated OpenRouter slug wins over the undated one, and a
         # real id ending in an effort level is a model of its own.
         "gpt-zeta-2099-01-01": _model(),
@@ -135,9 +144,12 @@ def test_vendor_models_get_their_openrouter_twin(tmp_path: Path) -> None:
     assert _scrub(path) == written  # the fallbacks published are final
 
 
-def test_bundled_catalog_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bundled_catalog_is_normalized(tmp_path: Path) -> None:
     """The shipped catalog carries every OpenRouter fallback, and at run time
-    each is used only with the OpenRouter key and is nobody's declared one."""
+    each is used only with the OpenRouter key and is nobody's declared one.
+
+    The run-time part is a child that loads the shipped catalog with a fresh
+    home (no ``MY_MODELS.json`` overrides), not this process's registry."""
     data = json.loads(_BUNDLED.read_text(encoding="utf-8"))
     assert not _has_thinking_normalization_changes(data)
     twins = {
@@ -150,12 +162,17 @@ def test_bundled_catalog_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
     assert twins["gpt-4.1-mini-2025-04-14"] == "openrouter/openai/gpt-4.1-mini"
     for name, twin in twins.items():
         assert "/" not in name and twin in data and "fallback" not in data[name], name
-    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "")
-    for name in twins:
-        assert declared_fallback(name) is None, name
-        assert get_fallback_model(name) is None, name
-    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "sk-or-test")
-    assert {name: get_fallback_model(name) for name in twins} == twins
+    proc = subprocess.run(
+        [sys.executable, "-c", _RUNTIME_CHILD, json.dumps(list(twins))],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=_keyless_env(tmp_path / "home", _BUNDLED),
+        check=True,
+    )
+    runtime = json.loads(proc.stdout.splitlines()[-1])
+    assert runtime["keyless"] == [[None, None]] * len(twins)
+    assert dict(zip(twins, runtime["keyed"], strict=True)) == twins
     # One stale fallback alone makes an otherwise idle run publish.
     del data["claude-fable-5"]["openrouter_fallback"]
     assert _has_thinking_normalization_changes(data)

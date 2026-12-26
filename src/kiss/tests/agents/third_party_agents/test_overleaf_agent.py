@@ -22,6 +22,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import shutil
 import socket
 import stat
@@ -50,18 +51,21 @@ from kiss.agents.third_party_agents.overleaf.overleaf_sea import (
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.processes import pid_alive
 from kiss.core.stop_signal import set_thread_stop_event
+from kiss.tests.agents.seas.conftest import hermetic_git_env
 from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, wait_until
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
     serving,
 )
+from kiss.tests.server.pause import Pause
 
 _COOKIE = "s%3Aabc123.sig"
 _GIT_TOKEN = "olp_gittoken"
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-# How long project "pbeat" keeps answering every heartbeat echo with another heartbeat.
-_HEARTBEAT_SECONDS = 5.0
+# How long project "pbeat" keeps answering every heartbeat echo with another heartbeat:
+# far longer than the join timeout of the test, so its close comes while beats still do.
+_HEARTBEAT_SECONDS = 60.0
 
 _PROFILE = {"id": "u1", "email": "ada@example.com", "first_name": "Ada", "last_name": "Lovelace"}
 
@@ -252,6 +256,7 @@ class _OverleafServer(RecordingServer):
         self.uploads: list[dict[str, Any]] = []
         self.ws_received: list[str] = []
         self.ws_threads: list[threading.Thread] = []
+        self.ws_closed_beating = False  # a close frame came while heartbeats were still sent
         self.csrf = "tok-1"
         self.dev_csrf = True
         self.login_page = False
@@ -415,6 +420,7 @@ class _OverleafHandler(RecordingHandler):
         while (received := _ws_recv(self.rfile)) is not None:
             opcode, data = received
             if opcode == 8:
+                self.server.ws_closed_beating = time.monotonic() < beat_until
                 _ws_send(self.wfile, 8, data)
                 break
             self.server.ws_received.append(data.decode())
@@ -450,9 +456,6 @@ def backend(overleaf_server):
     b = OverleafChannelBackend()
     b._configure(_COOKIE, _GIT_TOKEN, base_url + "/")
     return b, server
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 def _requests_to(server: Any, method: str, path: str) -> list[dict[str, Any]]:
@@ -776,14 +779,14 @@ def test_realtime_join_times_out_while_heartbeats_keep_arriving(backend) -> None
     depends on where the last heartbeat falls; both raise the same error.
     """
     b, server = backend
-    started = time.monotonic()
-    with pytest.raises(TimeoutError, match="0.5 seconds"):
-        fetch_file_tree(b._session, b._host, "pbeat", 0.5)
-    assert time.monotonic() - started < _HEARTBEAT_SECONDS
+    # A timeout with room to open the two connections on a loaded machine.
+    with pytest.raises(TimeoutError, match="did not send the project within 3.0 seconds"):
+        fetch_file_tree(b._session, b._host, "pbeat", 3.0)
     assert server.ws_received.count("2::") >= 2  # heartbeats were answered meanwhile
     (handler_thread,) = server.ws_threads
     handler_thread.join(timeout=10.0)
     assert not handler_thread.is_alive()  # the connection was closed on the way out
+    assert server.ws_closed_beating  # ... while the server still sent heartbeats
 
 
 def test_realtime_emulator_survives_client_dropping_connection(
@@ -1176,6 +1179,16 @@ def _call_into(out: list[Any], target: Any, *args: Any) -> None:
     out.append(target(*args))
 
 
+def _locking(
+    thread: threading.Thread, file_name: str, asked: threading.Event, frame_locals: dict[str, Any]
+) -> bool:
+    """Note *thread* asking for the lock of the open file *file_name*: a matching of Pause."""
+    name = str(getattr(frame_locals["target"], "name", ""))
+    if threading.current_thread() is thread and os.path.basename(name) == file_name:
+        asked.set()
+    return False
+
+
 def test_download_waits_for_another_writer_of_its_output(backend, tmp_path: Path) -> None:
     """A download neither empties nor writes an output that another writer is producing.
 
@@ -1191,11 +1204,12 @@ def test_download_waits_for_another_writer_of_its_output(backend, tmp_path: Path
         args=(done, b.overleaf_download_file, "p1", "logo.png", str(output)),
         daemon=True,
     )
+    asked = threading.Event()
     with open(output, "a+b") as other:  # another download, about to write
         lock_exclusive(other)
-        download.start()
-        download.join(1.0)
-        assert download.is_alive()
+        with Pause(lock_exclusive.__code__, partial(_locking, download, output.name, asked)):
+            download.start()
+            assert asked.wait(30)  # the download waits for the lock from here on
         # Read through the open file that holds the lock: Windows lets no other one read it.
         other.seek(0)
         assert other.read() == b"the previous complete version"
@@ -1204,6 +1218,7 @@ def test_download_waits_for_another_writer_of_its_output(backend, tmp_path: Path
         other.flush()
         unlock(other)
     download.join(10.0)
+    assert not download.is_alive()
     assert json.loads(done[0])["ok"] is True
     assert len(output.read_bytes()) == 7  # the logo alone, not the logo inside the other file
 
@@ -1215,18 +1230,11 @@ def _run_git(*args: str, cwd: Path | None = None) -> str:
 
 
 @pytest.fixture()
-def git_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Give git a neutral identity and config independent of the developer's."""
+def git_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give git a neutral identity, config, templates and hooks, none of the developer's."""
     if shutil.which("git") is None:
         pytest.skip("git binary not available")
-    gitconfig = tmp_path / "gitconfig"
-    gitconfig.write_text("")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
-        monkeypatch.setenv(var, "Test")
-    for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
-        monkeypatch.setenv(var, "test@example.com")
+    hermetic_git_env(monkeypatch)
 
 
 def test_git_clone_and_sync(backend, git_env, tmp_path: Path) -> None:
@@ -1266,12 +1274,14 @@ def test_git_clone_and_sync(backend, git_env, tmp_path: Path) -> None:
     waiter = threading.Thread(
         target=_call_into, args=(held, b.overleaf_git_sync, str(clone), "Second"), daemon=True
     )
+    asked = threading.Event()
     with overleaf_mod._sync_lock(str(clone / ".git")):
-        waiter.start()
-        waiter.join(1.0)
-        assert waiter.is_alive()
+        with Pause(lock_exclusive.__code__, partial(_locking, waiter, "kiss-sync.lock", asked)):
+            waiter.start()
+            assert asked.wait(30)  # the waiter asks for the held lock
         assert _run_git("status", "--porcelain", cwd=clone).strip() == "?? new.tex"
     waiter.join(60.0)
+    assert not waiter.is_alive()
     assert json.loads(held[0])["ok"] is True
     assert _run_git("log", "-1", "--format=%s", cwd=bare).strip() == "Second"
 
@@ -1339,6 +1349,7 @@ def test_git_sync_holds_its_work_tree_and_ends_with_the_task(
     # A commit hook that never ends by itself: the sync that reaches it holds its work tree.
     pid_file = tmp_path / "hook.pid"
     hook = work / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)  # a git installed without templates makes no hooks folder
     new = f"'{pid_file}.new'"  # the pid file appears whole
     hook.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > {new}\nmv {new} '{pid_file}'\nwait\n")
     hook.chmod(0o755)
@@ -1351,23 +1362,34 @@ def test_git_sync_holds_its_work_tree_and_ends_with_the_task(
         holder = threading.Thread(
             target=_sync_as_task, args=(first, stops[0], b, held), daemon=True
         )
-        holder.start()
-        assert wait_until(pid_file.exists, 30.0)  # the first sync is in its commit
         waiter = threading.Thread(
             target=_sync_as_task, args=(second, stops[1], b, again), daemon=True
         )
-        waiter.start()
-        waiter.join(1.0)
-        assert waiter.is_alive()  # the second waits for it
-        stops[1].set()
-        waiter.join(15.0)
-        assert "another sync is still running" in second[0]["error"]
-        sleeper = int(pid_file.read_text())
-        stops[0].set()
-        holder.join(15.0)
-        assert first[0]["ok"] is False and "task was stopped" in first[0]["error"]
-        assert wait_until(partial(_exited, sleeper))  # the hook's child went with git
-        pid_file.unlink()
+        asked = threading.Event()
+        try:
+            holder.start()
+            assert wait_until(pid_file.exists, 30.0)  # the first sync is in its commit
+            locking = partial(_locking, waiter, "kiss-sync.lock", asked)
+            with Pause(lock_exclusive.__code__, locking):
+                waiter.start()
+                assert asked.wait(30)  # the second asks for the lock the first holds
+            stops[1].set()
+            waiter.join(15.0)
+            assert not waiter.is_alive()
+            assert "another sync is still running" in second[0]["error"]
+            sleeper = int(pid_file.read_text())
+            stops[0].set()
+            holder.join(15.0)
+            assert not holder.is_alive()
+            assert first[0]["ok"] is False and "task was stopped" in first[0]["error"]
+            assert wait_until(partial(_exited, sleeper))  # the hook's child went with git
+            pid_file.unlink()
+        finally:  # a Stop ends git and the hook's sleeper on every way out
+            for stop in stops:
+                stop.set()
+            for worker in (holder, waiter):
+                if worker.ident is not None:
+                    worker.join(15.0)
 
 
 def test_git_failures_and_missing_token(backend, git_env, tmp_path: Path) -> None:

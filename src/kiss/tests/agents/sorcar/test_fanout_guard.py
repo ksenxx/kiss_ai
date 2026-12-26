@@ -38,17 +38,16 @@ from kiss.core.config import DEFAULT_CONFIG
 NO_DAEMON = "Error: the sorcar agent task could not run"
 
 
-def _dispatched_children(result: str, count: int) -> list[str]:
-    """The per-child results of a ``run_parallel`` call that was
-    dispatched (not refused): a YAML list of *count* strings, each the
-    child's own dispatch error from the missing daemon."""
+def _dispatched_children(result: str, count: int) -> None:
+    """Assert a ``run_parallel`` call was dispatched (not refused): its
+    result is a YAML list of *count* strings, each the child's own
+    dispatch error from the missing daemon."""
     assert not result.startswith("Error:"), result
     children = yaml.safe_load(result)
     assert isinstance(children, list) and len(children) == count, result
     for child in children:
         assert isinstance(child, str) and child.startswith(NO_DAEMON), child
         assert "reviewer sub-agent" not in child
-    return children
 
 
 def _run_parallel_tool(agent: SorcarAgent):
@@ -174,7 +173,8 @@ class TestRunParallelToolArguments:
 
     def test_mixed_review_and_plain_tasks_are_all_dispatched(self) -> None:
         """A review task and a plain task in one call each get their own
-        child; the result keeps the tasks' order."""
+        child and neither is refused.  The children's results here are
+        identical dispatch errors, so their order is not observable."""
         run_parallel = _run_parallel_tool(SorcarAgent("guard-mixed"))
         result = run_parallel('["Review the diff for regressions", "Run the tests"]')
         _dispatched_children(result, 2)

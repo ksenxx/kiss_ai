@@ -57,15 +57,16 @@ _CONTEXT_LENGTH_OVERRIDES: dict[str, int] = {
 def anthropic_models() -> dict[str, Any]:
     """Return {model_id: SDK ModelInfo} from Anthropic's live ``/v1/models``.
 
-    Skips the whole module if no API key is present or if the network
-    call fails (offline runner).
+    Skips the whole module if no API key is present or if the call fails
+    on the network or is refused (offline runner, bad key): one try of at
+    most 30 s, not the SDK's default three of 600 s.
     """
     if not os.environ.get("ANTHROPIC_API_KEY"):
         pytest.skip("ANTHROPIC_API_KEY not set; live Anthropic API not reachable")
     try:
-        client = anthropic.Anthropic()
-        page = client.models.list(limit=1000)
-    except Exception as e:  # noqa: BLE001 - want to skip on ANY network / auth error
+        with anthropic.Anthropic(timeout=30.0, max_retries=0) as client:
+            page = client.models.list(limit=1000)
+    except (anthropic.APIConnectionError, anthropic.APIStatusError) as e:
         pytest.skip(f"Anthropic /v1/models not reachable: {e!r}")
     return {m.id: m for m in page.data}
 

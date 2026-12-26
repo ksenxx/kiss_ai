@@ -45,6 +45,7 @@ from kiss.tests.core.models.test_cli_subprocess_lifecycle import (  # noqa: F401
     _ONE_EVENT_THEN_QUIET_CODEX,
     _PS,
     child_pids,
+    cli_model,
     install_cli,
 )
 
@@ -219,11 +220,7 @@ class TestC2ProcessAndDescriptorLeaks:
     ) -> None:
         """Twenty timed-out calls must not accumulate zombies or descriptors."""
         install_cli(tmp_path, monkeypatch, name, _SLEEPS_FOREVER)
-        model: ClaudeCodeModel | CodexModel = (
-            CodexModel("codex/default", model_config={"timeout": 0.2})
-            if name == "codex"
-            else ClaudeCodeModel("cc/opus", model_config={"timeout": 0.2})
-        )
+        model = cli_model(name, timeout=0.2)
         model.initialize("hi")
 
         before_pids = child_pids()
@@ -247,11 +244,7 @@ class TestC5EarlyExitDuringPromptWrite:
     ) -> None:
         """A megabyte prompt to a dead CLI must raise KISSError, not OSError."""
         install_cli(tmp_path, monkeypatch, name, _EXITS_WITHOUT_READING_STDIN)
-        model: ClaudeCodeModel | CodexModel = (
-            CodexModel("codex/default", model_config={"timeout": 10})
-            if name == "codex"
-            else ClaudeCodeModel("cc/opus", model_config={"timeout": 10})
-        )
+        model = cli_model(name, timeout=10)
         model.initialize("x" * 1_500_000)
 
         with pytest.raises(KISSError, match="exit 2"):
@@ -270,22 +263,13 @@ class TestC5StalledPromptWrite:
     """
     _BIG_PROMPT = "x" * 4_000_000
 
-    @staticmethod
-    def _model(name: str, timeout: int) -> ClaudeCodeModel | CodexModel:
-        """Build the adapter under test with the given turn timeout."""
-        return (
-            CodexModel("codex/default", model_config={"timeout": timeout})
-            if name == "codex"
-            else ClaudeCodeModel("cc/opus", model_config={"timeout": timeout})
-        )
-
     @pytest.mark.parametrize("name", ["codex", "claude"])
     def test_a_stalled_prompt_write_ends_at_the_turn_deadline(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
     ) -> None:
         """The configured timeout must fire even before the child reads."""
         install_cli(tmp_path, monkeypatch, name, _ALIVE_BUT_NEVER_READS_STDIN)
-        model = self._model(name, timeout=2)
+        model = cli_model(name, timeout=2)
         model.initialize(self._BIG_PROMPT)
 
         before_pids = child_pids()
@@ -308,7 +292,7 @@ class TestC5StalledPromptWrite:
     ) -> None:
         """Stop must unwind a prompt write the child is not draining."""
         install_cli(tmp_path, monkeypatch, name, _ALIVE_BUT_NEVER_READS_STDIN)
-        model = self._model(name, timeout=120)
+        model = cli_model(name, timeout=120)
         model.initialize(self._BIG_PROMPT)
 
         before_pids = child_pids()
@@ -337,11 +321,7 @@ class TestI6StopAndStallClassification:
             else _ONE_EVENT_THEN_QUIET_CLAUDE
         )
         install_cli(tmp_path, monkeypatch, name, body)
-        model: ClaudeCodeModel | CodexModel = (
-            CodexModel("codex/default", model_config={"timeout": 20})
-            if name == "codex"
-            else ClaudeCodeModel("cc/opus", model_config={"timeout": 20})
-        )
+        model = cli_model(name, timeout=20)
         model.initialize("hi")
 
         before_pids = child_pids()
@@ -372,11 +352,7 @@ class TestI6StopAndStallClassification:
             else _ONE_EVENT_THEN_QUIET_CLAUDE
         )
         install_cli(tmp_path, monkeypatch, name, body)
-        model: ClaudeCodeModel | CodexModel = (
-            CodexModel("codex/default", model_config={"timeout": 1})
-            if name == "codex"
-            else ClaudeCodeModel("cc/opus", model_config={"timeout": 1})
-        )
+        model = cli_model(name, timeout=1)
         model.initialize("hi")
 
         with pytest.raises(TimeoutError) as excinfo:

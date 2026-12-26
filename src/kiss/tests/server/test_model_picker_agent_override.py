@@ -40,11 +40,22 @@ from kiss.server.server import AgentServer
 from kiss.tests.conftest import executor_of
 from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.conftest import init_repo
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
 
 
 def _model_picks(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return only the ``modelPick`` events, in emission order."""
     return [e for e in events if e.get("type") == "modelPick"]
+
+
+def _emit(printer: MemoryPrinter, task_id: str, tab_id: str, model: str) -> None:
+    """Broadcast an agent pick of *model* as the thread of task *task_id* does.
+
+    The calling thread is bound to *task_id* on this test's own printer
+    (its thread-local state is per printer), so no worker thread is needed.
+    """
+    printer.adopt_thread_binding(task_id)
+    printer.broadcast_agent_model_pick(model, tab_id)
 
 
 class _SwitchingAgent(ChatSorcarAgent):
@@ -72,7 +83,8 @@ class _SwitchingAgent(ChatSorcarAgent):
     ) -> str:
         """Switch this agent's model, then end the task."""
         self.started.set()
-        self.proceed.wait(timeout=60)
+        if not self.proceed.wait(timeout=60):
+            raise KeyboardInterrupt("the test never released the agent")
         self._use_web_tools = False
         # The real loop builds the live model on the executor here; do
         # the same so `set_model` runs its actual model-swap path rather
@@ -104,25 +116,12 @@ class _QuietAgent(ChatSorcarAgent):
 class TestAgentModelPickFanout(unittest.TestCase):
     """``broadcast_agent_model_pick`` reaches every tab watching the task."""
 
-    def _emit(self, printer: MemoryPrinter, task_id: str, tab_id: str,
-              model: str) -> None:
-        """Broadcast an agent pick from a worker thread bound to *task_id*."""
-
-        def runner() -> None:
-            printer._thread_local.task_id = task_id
-            printer.broadcast_agent_model_pick(model, tab_id)
-
-        worker = threading.Thread(target=runner)
-        worker.start()
-        worker.join(timeout=5)
-        self.assertFalse(worker.is_alive(), "broadcast worker hung")
-
     def test_launcher_and_viewers_each_get_one_copy(self) -> None:
         printer = MemoryPrinter()
         printer.subscribe_tab("TASK1", "launcher")
         printer.subscribe_tab("TASK1", "viewer")
 
-        self._emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
+        _emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
 
         picks = _model_picks(printer.emitted)
         self.assertEqual(
@@ -139,7 +138,7 @@ class TestAgentModelPickFanout(unittest.TestCase):
         """A task nobody else is watching still updates its own tab."""
         printer = MemoryPrinter()
 
-        self._emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
+        _emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
 
         self.assertEqual(
             [p["tabId"] for p in _model_picks(printer.emitted)], ["launcher"],
@@ -150,7 +149,7 @@ class TestAgentModelPickFanout(unittest.TestCase):
         otherwise sit on the wrong label until the task ended."""
         printer = MemoryPrinter()
         printer.subscribe_tab("TASK1", "launcher")
-        self._emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
+        _emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
         printer.emitted.clear()
 
         printer.subscribe_tab("TASK1", "latecomer")
@@ -172,7 +171,7 @@ class TestAgentModelPickFanout(unittest.TestCase):
 
     def test_a_caught_up_tab_gets_its_picker_back(self) -> None:
         printer = MemoryPrinter()
-        self._emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
+        _emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
         printer.subscribe_tab("TASK1", "latecomer")
         printer.emitted.clear()
 
@@ -185,7 +184,7 @@ class TestAgentModelPickFanout(unittest.TestCase):
         """Once the task is gone its override must not be handed to a
         tab that opens the conversation from history."""
         printer = MemoryPrinter()
-        self._emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
+        _emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
         printer.cleanup_task("TASK1", subscriber_linger_seconds=0)
         printer.emitted.clear()
 
@@ -195,7 +194,7 @@ class TestAgentModelPickFanout(unittest.TestCase):
 
     def test_a_closed_tab_stops_gating_the_restore(self) -> None:
         printer = MemoryPrinter()
-        self._emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
+        _emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
         printer.cleanup_tab("launcher")
         printer.emitted.clear()
 
@@ -213,7 +212,7 @@ class TestAgentModelPickFanout(unittest.TestCase):
         printer._recordings["TASK1"] = []
         printer.subscribe_tab("TASK1", "launcher")
 
-        self._emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
+        _emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
 
         self.assertEqual(
             printer._recordings["TASK1"],
@@ -224,7 +223,7 @@ class TestAgentModelPickFanout(unittest.TestCase):
     def test_a_daemon_with_no_model_at_all_says_nothing(self) -> None:
         """Nothing sensible to show beats showing an empty picker."""
         printer = MemoryPrinter()
-        self._emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
+        _emit(printer, "TASK1", "launcher", "gpt-5.6-sol")
         printer.emitted.clear()
 
         printer.restore_model_pick("", "launcher")
@@ -235,7 +234,7 @@ class TestAgentModelPickFanout(unittest.TestCase):
         printer = MemoryPrinter()
         printer.subscribe_tab("TASK1", "launcher")
 
-        self._emit(printer, "TASK1", "launcher", "")
+        _emit(printer, "TASK1", "launcher", "")
 
         self.assertEqual(_model_picks(printer.emitted), [])
 
@@ -245,14 +244,7 @@ class TestSubagentPickerHandback(unittest.TestCase):
 
     def test_switching_subagent_tab_is_restored(self) -> None:
         printer = MemoryPrinter()
-
-        def switch() -> None:
-            printer._thread_local.task_id = "SUBTASK"
-            printer.broadcast_agent_model_pick("gpt-5.6-sol", "tab__sub_0")
-
-        worker = threading.Thread(target=switch)
-        worker.start()
-        worker.join(timeout=5)
+        _emit(printer, "SUBTASK", "tab__sub_0", "gpt-5.6-sol")
         printer.emitted.clear()
 
         _broadcast_subagent_done(printer, ["tab__sub_0"], "SUBTASK", "claude-opus-5")
@@ -302,17 +294,8 @@ class _ServerTestCase(unittest.TestCase):
         user_config.CONFIG_DIR = kiss_dir
         user_config.CONFIG_PATH = kiss_dir / "config.json"
         init_repo(self.tmpdir)
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
-        real_broadcast = self.server.printer.broadcast
-
-        def capture(event: dict[str, Any]) -> None:
-            with self._events_lock:
-                self.events.append(dict(event))
-            real_broadcast(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
+        self.printer = CapturePrinter()
+        self.server = AgentServer(self.printer)
 
     def tearDown(self) -> None:
         agent_state.agent_states.clear()
@@ -333,8 +316,7 @@ class _ServerTestCase(unittest.TestCase):
 
     def picks(self) -> list[dict[str, Any]]:
         """Snapshot the captured ``modelPick`` events."""
-        with self._events_lock:
-            return _model_picks(self.events)
+        return self.printer.events_of_type("modelPick")
 
 
 class TestAgentOverrideAndRestore(_ServerTestCase):
@@ -430,16 +412,17 @@ class TestAgentOverrideAndRestore(_ServerTestCase):
         agent = _SwitchingAgent(self.agent_target)
         agent.proceed.clear()
         worker = self._start_task("tab-run", agent)
-        self.assertTrue(agent.started.wait(timeout=60), "task never started")
-
-        # A second window joins the live task, exactly as a
-        # history-resume click does.
-        task_id = getattr(agent, "_last_task_id", None)
-        self.assertTrue(task_id, "task id was never allocated")
-        self.server.printer.subscribe_tab(task_id, "tab-viewer")
-        agent.proceed.set()
-
-        worker.join(timeout=120)
+        try:
+            self.assertTrue(agent.started.wait(timeout=60), "task never started")
+            # A second window joins the live task, exactly as a
+            # history-resume click does.
+            task_id = getattr(agent, "_last_task_id", None)
+            self.assertTrue(task_id, "task id was never allocated")
+            self.server.printer.subscribe_tab(task_id, "tab-viewer")
+        finally:
+            # Released and joined before tearDown restores the shared state.
+            agent.proceed.set()
+            worker.join(timeout=120)
         self.assertFalse(worker.is_alive(), "task worker never finished")
 
         viewer_picks = [p for p in self.picks() if p["tabId"] == "tab-viewer"]

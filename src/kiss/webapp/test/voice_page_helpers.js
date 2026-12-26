@@ -19,6 +19,7 @@ const {
   makePage,
   send,
   settle,
+  clickTab,
   stubRaf,
   captureTimers,
   MEDIA,
@@ -42,7 +43,6 @@ function makeFakeModel(state) {
   model.KaldiRecognizer = class FakeRecognizer {
     constructor(sampleRate, grammar) {
       this.id = 'rec-' + nextId++;
-      this.sampleRate = sampleRate;
       this.grammar = grammar;
       this.handlers = {};
       this.removed = false;
@@ -70,7 +70,6 @@ function makeFakeModel(state) {
  */
 function makeTrack(win, state, log) {
   const track = new win.EventTarget();
-  track.kind = 'audio';
   track.label = 'Test mic';
   track.readyState = 'live';
   track.getSettings = () => ({});
@@ -247,14 +246,14 @@ function makeVoicePage(opts) {
     if (options.debug) win.localStorage.setItem('kissVoiceDebug', '1');
     if (options.beforeScripts) options.beforeScripts(win);
   }
-  const {win, posted, getState} = makePage({
+  const {win, posted, getState, setLive} = makePage({
     beforeScripts,
     extraScripts: ['voice.js'].concat(options.extraScripts || []),
     sourceUrl: options.sourceUrl,
   });
   // The stubs write to `page` itself (resolveModel), so it is returned,
   // not copied.
-  return Object.assign(page, {win, posted, getState});
+  return Object.assign(page, {win, posted, getState, setLive});
 }
 
 /** The mic trigger button. */
@@ -284,6 +283,18 @@ async function startMic(page) {
 async function startPipeline(page) {
   micBtn(page.win).click();
   await startMic(page);
+}
+
+/**
+ * A default chat page (makeVoicePage()) with its pipeline live.  The page
+ * is pushed onto *windows* before the pipeline starts, so a failed start
+ * still leaves the window to the runner's cleanup.
+ */
+async function makeLiveVoicePage(windows) {
+  const page = makeVoicePage();
+  windows.push(page.win);
+  await startPipeline(page);
+  return page;
 }
 
 /**
@@ -379,6 +390,21 @@ function speakRound(page) {
 }
 
 /**
+ * Speak round A on tab `first`, turn the mic off (cancelling it while
+ * its transcript is on its way), move to tab `second` and turn the mic
+ * back on.  Returns round A's tag.
+ */
+async function cancelRoundThenMoveTab(page, first, second) {
+  clickTab(page.win, first);
+  await startPipeline(page);
+  const roundA = speakRound(page);
+  micBtn(page.win).click(); // mic off: round A is cancelled
+  clickTab(page.win, second);
+  await startPipeline(page);
+  return roundA;
+}
+
+/**
  * Dictate `text`: speak a round, then deliver the daemon's transcript of
  * it, tagged as the daemon tags it.  `extra` adds its `speaker` /
  * `language` fields.
@@ -445,6 +471,42 @@ function makeBareVoicePage(cfg, beforeScript) {
 }
 
 /**
+ * The page-facing half of a Worker stand-in for jsdom (which has none):
+ * the listener bookkeeping, the record of what the page posted
+ * (`posted`) and `terminate()` (`terminated`).  Each instance is pushed
+ * onto *workers*.  A suite subclasses it to play the worker's side of
+ * the vosk protocol; `dispatch(type, event)` hands `event` to the page's
+ * `type` listeners at once.
+ */
+class FakeWorkerBase {
+  constructor(workers) {
+    this.listeners = new Map();
+    this.posted = [];
+    this.terminated = false;
+    workers.push(this);
+  }
+  addEventListener(type, cb) {
+    const list = this.listeners.get(type) || [];
+    list.push(cb);
+    this.listeners.set(type, list);
+  }
+  removeEventListener(type, cb) {
+    const list = this.listeners.get(type) || [];
+    const i = list.indexOf(cb);
+    if (i >= 0) list.splice(i, 1);
+  }
+  postMessage(msg) {
+    this.posted.push(msg);
+  }
+  terminate() {
+    this.terminated = true;
+  }
+  dispatch(type, event) {
+    for (const cb of (this.listeners.get(type) || []).slice()) cb(event);
+  }
+}
+
+/**
  * A bare jsdom window running only media/vosk.js, its Worker the fake
  * `workerFactory(workers, null)` returns (`workers` collects the workers
  * it makes), with a `URL.createObjectURL` where jsdom has none.  Returns
@@ -474,10 +536,12 @@ module.exports = {
   makeBareVoiceWindow,
   makeBareVoicePage,
   makeVoskWindow,
+  FakeWorkerBase,
   micBtn,
   settle,
   startMic,
   startPipeline,
+  makeLiveVoicePage,
   feed,
   lastProcessor,
   lastRecognizer,
@@ -486,6 +550,7 @@ module.exports = {
   wake,
   speak,
   speakRound,
+  cancelRoundThenMoveTab,
   dictate,
   fireTimer,
 };

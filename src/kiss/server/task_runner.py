@@ -84,6 +84,7 @@ from kiss.agents.sorcar.sea_commands import (
     sea_layers,
     slash_command,
 )
+from kiss.agents.sorcar.sea_files import sea_stem
 from kiss.agents.sorcar.sorcar_agent import (
     _notify_subagent_done,
     canonical_tool_profile,
@@ -92,6 +93,7 @@ from kiss.agents.sorcar.sorcar_agent import (
     resolve_tool_profile,
 )
 from kiss.agents.sorcar.task_classifier import classification_enabled
+from kiss.agents.third_party_agents.app_tools import make_app_tools
 from kiss.core import config as config_module
 from kiss.core import guest, tool_interrupt, user_context
 from kiss.core.llm_reply import LLMReply
@@ -99,6 +101,7 @@ from kiss.core.locked import _race_delay, locked_call
 from kiss.core.models.model import Attachment, framework_flags_over
 from kiss.core.models.model_info import (
     _strip_thinking_alias,
+    claude_alias_level,
     custom_model_config,
     get_available_models,
     get_default_model,
@@ -118,6 +121,7 @@ from kiss.server.json_printer import (
     continued_task_of,
     epoch_of,
     name_prompts,
+    origin_of,
     owner_wrote,
     prompt_ids_of,
     reaches_agent,
@@ -285,8 +289,8 @@ def _state_owns_thread(
     shield a wedged task thread from a legitimate stop.
 
     Args:
-        state: The state object resolved at ``_stop_task`` time.
-        thread: The task thread captured at ``_stop_task`` time.
+        state: The state object resolved at ``_signal_stop`` time.
+        thread: The task thread captured at ``_signal_stop`` time.
 
     Returns:
         ``True`` when the registry entry is unchanged, still owns
@@ -494,8 +498,8 @@ def _pending_message_reruns(state: AgentState) -> list[tuple[str, list[Attachmen
     """Under ``STATE_LOCK``: *state*'s undrained steering messages as ``(prompt, files)`` re-runs.
 
     Consecutive plain messages of one sender (a user, under one epoch
-    of their stamp) make one prompt of that
-    sender's, joined by blank lines in the order they were typed, with
+    of their stamp) and origin make one prompt of that sender's, joined
+    by blank lines in the order they were typed, with
     their files combined, under the ids of them all and the budget of
     the last one sent with a budget
     (:class:`IdentifiedPrompt`); a message of another sender starts a
@@ -507,23 +511,23 @@ def _pending_message_reruns(state: AgentState) -> list[tuple[str, list[Attachmen
     :func:`_queue_message`.
     """
     reruns: list[tuple[str, list[Attachment]]] = []
-    joinable = False  # the last re-run is a plain prompt, which a plain message of its sender joins
-    last = ("", "")  # the sender of the last re-run
+    last: tuple[str, str, tuple[bool, bool]] | None = None
     for text, files in zip(
         state.pending_user_messages, state.pending_user_attachments, strict=True
     ):
         tagged = contains_task_tags(text)
-        sender = (user_of(text), epoch_of(text))
-        if joinable and not tagged and sender == last:
+        key = (user_of(text), epoch_of(text), origin_of(text))
+        if not tagged and key == last:
             prompt, pooled = reruns[-1]
+            user, epoch, origin = key
             joined = IdentifiedPrompt(
-                f"{prompt}\n\n{text}", (*prompt_ids_of(prompt), *prompt_ids_of(text)), "", *sender,
-                budget_of(text) or budget_of(prompt),
+                f"{prompt}\n\n{text}", (*prompt_ids_of(prompt), *prompt_ids_of(text)),
+                "", user, epoch, budget_of(text) or budget_of(prompt), origin,
             )
             reruns[-1] = (joined, pooled + list(files))
         else:
             reruns.append((text, list(files)))
-        joinable, last = not tagged, sender
+        last = None if tagged else key
     return reruns
 
 
@@ -823,8 +827,9 @@ def _prompt_of(cmd: dict[str, Any]) -> Any:
     value that is no short string is not one, and is not echoed.  A
     text also remembers its sender (``user`` and ``userEpoch``, the
     stamps of ``ServerApi.dispatch``;
-    :func:`~kiss.server.json_printer.sent_by`), and the budget its
-    sender set by hand for the task it starts: the ``maxBudget`` of an
+    :func:`~kiss.server.json_printer.sent_by`), whether the launch was
+    automatic or scheduled (:func:`~kiss.server.json_printer.origin_of`),
+    and the budget its sender set by hand: the ``maxBudget`` of an
     ``appendUserMessage``, which the page's Task Info writes, and of a
     ``run`` that marks it as the user's
     (:func:`~kiss.agents.sorcar.run_config.user_budget`).
@@ -848,9 +853,10 @@ def _prompt_of(cmd: dict[str, Any]) -> Any:
         else user_budget(cmd)
     )
     user, epoch = cmd.get("user"), cmd.get("userEpoch")
+    origin = (bool(cmd.get("automatic")), bool(cmd.get("cronJob")))
     return sent_by(
-        IdentifiedPrompt(prompt, ids, max_budget=budget)
-        if (ids or budget is not None) and isinstance(prompt, str)
+        IdentifiedPrompt(prompt, ids, max_budget=budget, origin=origin)
+        if (ids or budget is not None or any(origin)) and isinstance(prompt, str)
         else prompt,
         user if isinstance(user, str) else "", epoch if isinstance(epoch, str) else "",
     )
@@ -1435,6 +1441,12 @@ def _run_folder(viewer: access.Viewer, requested: str) -> str:
     which reads the guest context of the calling thread).  Blocking for
     a guest (reads the history).
 
+    A caller asks about the folder that was named for the task, not
+    about the daemon's: for no folder the owner's answer is ``''`` (the
+    caller takes the daemon's, which the owner chose) and a guest's is
+    the work folder of the guest's home, also where the guest may work
+    in the daemon's.
+
     Args:
         viewer: Who the task acts for.
         requested: The folder asked for; may be empty.
@@ -1464,7 +1476,13 @@ class _TaskRunnerMixin:
         def revoke(self, grantee: str | None = None) -> None: ...
         def _end_void_writes(self) -> None: ...
         def _publish_chat_project(
-            self, chat_id: str, project_id: str, *, left: str = "", global_events: bool = False,
+            self,
+            chat_id: str,
+            project_id: str,
+            *,
+            left: str = "",
+            global_events: bool = False,
+            move_id: str = "",
         ) -> None: ...
         def _registry_update_tab(
             self,
@@ -1481,6 +1499,8 @@ class _TaskRunnerMixin:
             published: list[int] | None = None,
         ) -> int: ...
         def _shown_view_locked(self, tab_id: str) -> tuple[str, str]: ...
+        def _launching_tab_headless(self, tab_id: str, state: AgentState) -> bool: ...
+        def _headless_client_task(self, tab_id: str, state: AgentState) -> str: ...
         def _dispose_if_closed(self, tab_id: str) -> None: ...
         def _cmd_run(self, cmd: dict[str, Any]) -> None: ...
         def _refuse_run(
@@ -1491,11 +1511,36 @@ class _TaskRunnerMixin:
         def _broadcast_early_files(self, cmd: dict[str, Any], tab_id: str) -> None: ...
         def _refuse_unanswered_prompts(self, tab_id: str, prompts: list[str]) -> None: ...
         def _shown_own_state_locked(self, tab_id: str) -> AgentState | None: ...
+        def _printer_cleanup_tab(
+            self, tab_id: str, keep_task_id: str = "", headless: bool = False,
+        ) -> None: ...
+        def _replay_session(
+            self,
+            chat_id: str,
+            tab_id: str = "",
+            task_id: str | None = None,
+            conn_id: str = "",
+            replay_id: str = "",
+            recovery: bool = False,
+            lazy: bool = False,
+            marker: dict[str, Any] | None = None,
+            compact: bool = False,
+            refresh: bool = False,
+        ) -> None: ...
+        def _broadcast_replay_status(
+            self,
+            tab_id: str,
+            replay_scope: dict[str, Any],
+            chat_id: str = "",
+            task_id: str = "",
+            recovery: bool = False,
+            admissions: int | None = None,
+        ) -> None: ...
         def _present_pending_worktree(
             self,
             tab_id: str,
             *,
-            discard_if_empty: bool = True,
+            announce_discard: bool = False,
         ) -> bool: ...
         def _refresh_files_after_task(self, work_dir: str = "") -> None: ...
 
@@ -1711,9 +1756,10 @@ class _TaskRunnerMixin:
         An outer try/finally guarantees that ``status: running: False``
         is **always** broadcast when this method exits, regardless of
         which code-path is taken.  The ENTIRE body runs inside it
-        (C-RC2): the SEA override executes untrusted user
-        code of unbounded duration, so ``_stop_task``'s watchdog can
-        inject a ``KeyboardInterrupt`` before the run reaches the
+        (C-RC2), all but the names its handlers read: the first wait
+        for the state lock can last, and the SEA override executes
+        untrusted user code of unbounded duration, so a Stop's watchdog
+        can inject a ``KeyboardInterrupt`` before the run reaches the
         status broadcast; unwinding outside the try/finally would skip
         clearing ``state.task_thread`` and the ``running=False``
         broadcast, bricking the tab (``_cmd_run`` queues instead of
@@ -1725,13 +1771,10 @@ class _TaskRunnerMixin:
                 (:meth:`_sender_context`): the caller leaves it after
                 this method's cleanup.
         """
+        # What the handlers below read is set first.  A Stop meanwhile is
+        # held (``_cmd_run``'s ``hold_injection``) and raised inside the
+        # try, where the hold ends.
         tab_id = cmd.get("tabId", "")
-        # The run's start is its admission (``_cmd_run``), which stamped
-        # the run's state with it; now, for a caller that made none.
-        admitted = agent_state.get(str(cmd.get("_state_key", "") or ""))
-        start_ms = admitted.run_start_ms if admitted is not None else 0
-        start_ms = start_ms or int(time.time() * 1000)
-        cmd["_start_ms"] = start_ms
         # The command as submitted: ``_apply_sea`` rewrites ``cmd`` in
         # place (a ``/xxx text`` slash command becomes a run of the SEA
         # ``xxx`` with ``seaPath`` set, a picker model becomes a real
@@ -1751,6 +1794,16 @@ class _TaskRunnerMixin:
         override_chat_id: str | None = None
         published: list[int] = []
         try:
+            # The run's start is its admission (``_cmd_run``), which stamped
+            # the run's state with it; now, for a caller that made none.
+            # The lookup waits for the state lock ``_cmd_run`` started this
+            # thread and put its hold on under: past it the hold is there
+            # to end, and a Stop that came meanwhile is raised here.
+            admitted = agent_state.get(str(cmd.get("_state_key", "") or ""))
+            tool_interrupt.release_injection()
+            start_ms = admitted.run_start_ms if admitted is not None else 0
+            start_ms = start_ms or int(time.time() * 1000)
+            cmd["_start_ms"] = start_ms
             if cmd.pop("_pre_cancelled", False):
                 # ``_cmd_run`` observed an accepted stop / shutdown
                 # sweep before ``thread.start()`` (audit0903 F1/F2):
@@ -1958,6 +2011,17 @@ class _TaskRunnerMixin:
                 client_task_id,
                 self._own_model(tab_id, project_model),
             )
+            # A list said the task runs for as long as its thread was
+            # installed (``_get_history``), the one read at the notice
+            # of its result too (``_persist_subtask_row``): whoever
+            # lists the task reads again now that it is over.  The
+            # pages of its tab's user do so at the ``status`` above;
+            # no ``status`` goes to a user the chat is shared with who
+            # has it in no tab, nor to a machine that lists this one.
+            # A sub-agent's row is in no list.
+            end_event = cmd.pop("_end_event", None)
+            if end_event is not None and not end_event["subagent"]:
+                self.printer.broadcast({"type": "tasks_updated", "tabId": ""})
             # A run_agent child's completion signal goes out only now,
             # with the thread slot released: a parent replay that read
             # the state as live before this point re-checks it after
@@ -1974,7 +2038,7 @@ class _TaskRunnerMixin:
                 tab_id,
                 project_model,
                 client_task_id=client_task_id,
-                end_event=cmd.pop("_end_event", None),
+                end_event=end_event,
             )
             # End this thread's stop binding HERE too, not only in
             # ``_run_task_inner``'s cleanup: that cleanup belongs to
@@ -2069,7 +2133,10 @@ class _TaskRunnerMixin:
         ran_for = self._sender(cmd).viewer
         for prompt, files in reruns:
             own = _own_message(ran_for, cmd.get("userEpoch"), prompt)
+            # A typed message and a programmatic run can wait in the
+            # same queue. Neither inherits the original run's origin.
             followup = dict(base if own else routing)
+            followup["automatic"], followup["cronJob"] = origin_of(prompt)
             followup["prompt"] = str(prompt)
             followup["promptIds"] = prompt_ids_of(prompt)
             followup["user"] = user_of(prompt)
@@ -2570,8 +2637,9 @@ class _TaskRunnerMixin:
                 # run's early-failure ``Timer(cleanup_task)`` can never
                 # name this one (C3-F2).  It is this run's sender's now.
                 agent_state.rekey(existing, key or uuid.uuid4().hex)
-                # Nor did this run publish the tab: the token is the last run's.
+                # Nor did this run publish the tab: the tokens are the last run's.
                 existing.publication = None
+                existing.published = []
                 existing.sender = _sender_stamps(cmd)
             existing.task_thread = threading.current_thread()
             # A reused idle state carries the PREVIOUS run's
@@ -2734,6 +2802,34 @@ class _TaskRunnerMixin:
         )
         published.clear()
 
+    def _replay_chat_left(self, chat_id: str, tab_ids: list[str]) -> None:
+        """Thread body: replay *chat_id*, which a run left for its script's chat, to *tab_ids*.
+
+        A replay of the chat that committed while the run was still the
+        chat's subscribed its tab to the run and told it the chat was
+        running; the run took both back as it left
+        (:meth:`_put_run_on_chat_locked`).  Replayed as a tab whose
+        client asks again is (``refresh``), the tab shows the chat as
+        it is now, follows what it runs and is told so; one that shows
+        another view by now is replayed that view.  Not on the run's
+        thread: a replay takes ``_state_lock`` in ``with`` blocks,
+        which leak the lock where a Stop is injected
+        (:mod:`kiss.core.locked`).
+        """
+        try:
+            for tab_id in tab_ids:
+                try:
+                    self._replay_session(chat_id, tab_id, refresh=True)
+                except Exception:
+                    # A history that cannot be read: the tab keeps what
+                    # it shows, and the others are replayed all the same.
+                    logger.warning(
+                        "Tab %s could not be replayed chat %s, which its run left",
+                        tab_id, chat_id, exc_info=True,
+                    )
+        finally:
+            _close_thread_db()
+
     def _put_run_on_chat_locked(
         self,
         state: AgentState,
@@ -2756,6 +2852,17 @@ class _TaskRunnerMixin:
         (``_shown_own_state_locked``), and a Stop landing between the
         two writes would find no task in the tab.  The view of a tab
         bound elsewhere already stays the other chat's.
+
+        The tabs that follow the run and show the chat it leaves stop
+        following it here, so nothing it says from now on reaches
+        them, and are told so (the status of a replay that attached to
+        nothing live, :meth:`_broadcast_replay_status`).  A thread
+        started in this hold then replays them that chat
+        (:meth:`_replay_chat_left`).  A Stop is injected under this
+        lock (:func:`inject_if_owned`), so none lands between the run
+        leaving the chat and its tabs being told, where it left them
+        told for good that their chat was running; nor does a replay
+        that fails, or cannot be started, leave them so.
         """
         tab_is_the_runs = published is None or (
             published > 0 and self.tab_registry.generation(tab_id) == published
@@ -2764,9 +2871,39 @@ class _TaskRunnerMixin:
             not state.chat_id or self._tab_chat_views.get(tab_id, state.chat_id) == state.chat_id
         ):
             self._tab_chat_views[tab_id] = chat_id
+        left = state.chat_id
+        left_viewers: list[str] = []
+        if left != chat_id and not state.is_subagent:
+            # A replay of *chat_id* attached before now did not see the
+            # run, and one of the chat the run leaves read a run that
+            # is not that chat's any more (``_admitted_since_locked``).
+            agent_state.admit_to_chat_locked(chat_id)
+            if left:
+                agent_state.admit_to_chat_locked(left)
+                left_viewers = [
+                    viewer for viewer in self.printer.viewer_tab_ids(state.task_id)
+                    if self._tab_chat_views.get(viewer) == left
+                ]
+                for viewer in left_viewers:
+                    self._printer_cleanup_tab(viewer)
+                    self._broadcast_replay_status(viewer, {})
         state.chat_id = chat_id
         if tab_is_the_runs:
             self._announce_chat_override_locked(cmd, tab_id, chat_id)
+        if left_viewers:
+            try:
+                threading.Thread(
+                    target=self._replay_chat_left, args=(left, left_viewers),
+                    name="kiss-chat-left", daemon=True,
+                ).start()
+            except RuntimeError:
+                # Thread exhaustion ("can't start new thread"), the regime
+                # ``_enforce_stop`` survives: the run goes on, and the tabs
+                # keep the transcript they have until they ask again.
+                logger.warning(
+                    "The tabs %s could not be replayed chat %s, which their run left",
+                    left_viewers, left, exc_info=True,
+                )
 
     def _announce_chat_override_locked(
         self, cmd: dict[str, Any], tab_id: str, chat_id: str,
@@ -2866,9 +3003,12 @@ class _TaskRunnerMixin:
         existing directory named by its absolute path, or is a
         file-system root, is passed over with a warning.
 
-        A guest's task runs in the folder so settled when it is the
-        guest's to work in, and else in the work folder of the guest's
-        home (:func:`_run_folder`).
+        The daemon's folder is the owner's choice and the default of
+        the owner's tasks alone.  A guest's task runs in the folder its
+        command, its tab or its project names when that is the guest's
+        to work in, and else in the work folder of the guest's home
+        (:func:`_run_folder`): also when none of them names a folder,
+        whether or not the guest may work in the daemon's.
 
         Args:
             cmd: The ``run`` command, completed in place.
@@ -2890,10 +3030,10 @@ class _TaskRunnerMixin:
             ):
                 logger.warning(
                     "The project's default folder %s cannot be used; the task runs in %s",
-                    folder, self.work_dir,
+                    folder, _run_folder(self._sender(cmd).viewer, "") or self.work_dir,
                 )
                 folder = ""
-            cmd["workDir"] = folder or self.work_dir
+            cmd["workDir"] = folder
         if not cmd.get("model") and settings.get("default_model"):
             cmd["model"] = settings["default_model"]
         cmd["workDir"] = _run_folder(self._sender(cmd).viewer, cmd["workDir"]) or self.work_dir
@@ -3165,10 +3305,12 @@ class _TaskRunnerMixin:
         That is the task the page names (wire field ``continueTaskId``,
         :func:`_continued_task_named`: a CHATS click on a task the tab
         already showed, which asks the daemon for nothing) or else the
-        task the tab was opened at
-        (:meth:`_take_opened_task_pin_locked`).  The pin is consumed
-        either way: the page's click is the later one.  A task the
-        run's sender may not read is not continued.
+        task the tab was opened at when the run was admitted
+        (``_opened_task``, stamped by ``_cmd_run``: a replay may unpin
+        the tab during the run's setup), for a direct caller's run the
+        one it is opened at now (:meth:`_take_opened_task_pin_locked`).
+        The pin is consumed either way: the page's click is the later
+        one.  A task the run's sender may not read is not continued.
 
         Args:
             cmd: The ``run`` command.
@@ -3180,7 +3322,7 @@ class _TaskRunnerMixin:
             last task (the last its sender may read).
         """
         opened = locked_call(self._state_lock, self._take_opened_task_pin_locked, tab_id, chat_id)
-        task_id = _continued_task_named(cmd) or opened
+        task_id = _continued_task_named(cmd) or cmd.pop("_opened_task", opened)
         if task_id and not self._sender(cmd).mode("task", task_id):
             return ""
         return task_id
@@ -3188,11 +3330,13 @@ class _TaskRunnerMixin:
     def _subscribe_launching_tab_locked(self, task_id: str, chat_id: str, tab_id: str) -> None:
         """Under ``_state_lock``: subscribe the launching *tab_id* to *task_id*'s stream.
 
-        Headless when the tab is closed on every surface already (its
-        state is ``frontend_closed``: a close in the run's setup
-        window, or during an earlier subtask of a sequential run),
-        so the close's decision stands and the tab stays no viewer —
-        its copies reach the local client that addressed it only
+        Headless when the tab shows on no surface
+        (:meth:`_launching_tab_headless`).  One closed on every surface
+        already (its state is ``frontend_closed``: a close in the run's
+        setup window, or during an earlier subtask of a sequential run)
+        stays no viewer, so the close's decision stands —
+        its copies go to local clients and to the streams that
+        addressed the tab, no page of this daemon
         (:meth:`JsonPrinter.cleanup_tab`).  Decided under the lock the
         close marks the tab closed under
         (``_drop_tab_state_locked``) and a reopen commits its
@@ -3208,6 +3352,12 @@ class _TaskRunnerMixin:
         :meth:`_subscribe_idle_viewer_locked`, except that a tab with
         no chat view is this run's (a direct ``_run_task`` caller's).
 
+        Nor when the tab is closed and no connected client addressed
+        it (:meth:`_headless_client_task`): the close keeps the
+        subscription for those clients alone and the end of the last
+        of them releases it (``drop_connection_state``), so the copies
+        of a row allocated afterwards would be sent for nobody.
+
         Args:
             task_id: The task's allocated ``task_history`` row id.
             chat_id: The chat the task runs on.
@@ -3216,10 +3366,16 @@ class _TaskRunnerMixin:
         if self._tab_chat_views.get(tab_id, chat_id) != chat_id:
             return
         state = agent_state.find_by_tab(tab_id)
+        if (
+            state is not None
+            and state.frontend_closed
+            and not self._headless_client_task(tab_id, state)
+        ):
+            return
         self.printer.subscribe_tab(
             task_id,
             tab_id,
-            headless=state is not None and state.frontend_closed,
+            headless=state is not None and self._launching_tab_headless(tab_id, state),
         )
 
     def _run_task_inner(self, cmd: dict[str, Any]) -> None:
@@ -3237,7 +3393,7 @@ class _TaskRunnerMixin:
         viewer = self._sender(cmd).viewer
         if not _in_context_of(viewer):
             raise guest.Refused("This task was not started as the user who sent it.")
-        work_dir = _run_folder(viewer, cmd.get("workDir") or self.work_dir) or self.work_dir
+        work_dir = _run_folder(viewer, cmd.get("workDir") or "") or self.work_dir
         active_file = cmd.get("activeFile")
         if not viewer.owner and (
             not isinstance(active_file, str) or guest.readable(active_file, work_dir)
@@ -3299,12 +3455,12 @@ class _TaskRunnerMixin:
             _raw_sea_path.strip() if isinstance(_raw_sea_path, str) else "",
         )
         # Recorded in the row's ``sea`` column (see ChatSorcarAgent.sea_name).
-        agent.sea_name = Path(str(_raw_sea_path).strip()).stem if _sea_run else ""
-        # Recorded in the row's ``is_cron`` column (the CHATS list's Cron
-        # chip); ``cronJob`` was settled from the submitted command in
-        # ``_run_task``.  Set unconditionally: a reused agent must not
-        # keep a previous run's marking.
+        agent.sea_name = sea_stem(Path(str(_raw_sea_path).strip())) if _sea_run else ""
+        # Set both parts of the history mark on every run: the scheduler
+        # flag from ``_run_task`` and the command origin from dispatch.
+        # A reused agent must not keep a previous run's marking.
         agent.is_cron_job = bool(cmd.get("cronJob"))
+        agent.automatic = cmd.get("automatic")
         # Recorded in the row's ``user`` column (see ChatSorcarAgent.user):
         # whose command this is, as ``ServerApi.dispatch`` stamped it.  A
         # sub-task runs for its parent's user, as its row will say
@@ -3455,19 +3611,38 @@ class _TaskRunnerMixin:
             and _effective_config is _raw_model_config
             else endpoint_is_own(_own_config, _effective_config)
         )
-        _endpoint_run = bool(
-            _effective_config and _effective_config.get("base_url") and is_known_model(model)
-        )
+        _has_endpoint = bool(_effective_config and _effective_config.get("base_url"))
+        _endpoint_run = _has_endpoint and is_known_model(model)
         available = get_available_models()
         # An effort alias the catalog does not list runs as its base model.
-        # Codex is the adapter that applies its level, so only a ``codex/``
-        # alias (``codex/gpt-6-astra-xhigh``) is admitted on its base.
+        # Codex applies its level, and so does every Claude adapter (the
+        # suffix of a Claude name is always its effort), so only a
+        # ``codex/`` alias (``codex/gpt-6-astra-xhigh``) or a Claude one
+        # (``claude-opus-5-6-high``) is admitted on its base, under a name
+        # that has a price: an alias only a registry entry without prices
+        # names is no model, and its first call was sent and not billed.
         runnable = model in available or (
-            model.startswith("codex/") and _strip_thinking_alias(model) in available
+            (model.startswith("codex/") or bool(claude_alias_level(model)))
+            and _strip_thinking_alias(model) in available
+            and is_known_model(model)
         )
         if not _endpoint_run and (not available or (model and not runnable)):
             refusal = "No model available.  Set at least one API key in the environment."
-            if available:
+            if model and _has_endpoint:
+                # The run has its endpoint and lacks only a price: the picker
+                # lists the settings' custom endpoint as ``custom/<tail>``
+                # whether or not the registry prices that name, and no
+                # vendor key would admit it.  The entry may be absent, or
+                # present without a field its price needs (the settings
+                # refuse to add a second entry of the name), hence both
+                # remedies.
+                refusal = (
+                    f'No model available under the name "{model}": its endpoint is set,'
+                    " but MY_MODELS.json has no complete entry for it (prices and a"
+                    " context length), so its runs cannot be priced.  Add it as a custom"
+                    " model in the settings, or complete its entry in that file."
+                )
+            elif available:
                 # Other models are usable and only the run's own is not (a
                 # router's pick, a typo): name it instead of asking for an
                 # API key the user may already have.
@@ -3624,6 +3799,9 @@ class _TaskRunnerMixin:
             # its own ``<task>`` blocks, a queued follow-up's own, who
             # may be another user.
             subtask_users: list[str] = [agent.user] * len(subtasks)
+            # The same user can type a task into an automatic run, or
+            # queue a programmatic run behind a task they typed.
+            subtask_origins = [(agent.automatic, agent.is_cron_job)] * len(subtasks)
             # ``load_config()`` fills every key from ``DEFAULTS``, so a
             # literal fallback here would be unreachable code that can
             # only drift away from the one authoritative default.
@@ -3755,6 +3933,8 @@ class _TaskRunnerMixin:
                 if subtask_parents[subtask_index]:
                     agent.resume_from_task_id(subtask_parents[subtask_index])
                 agent.user = subtask_users[subtask_index]
+                if not parent_task_id:  # sub-agents keep the parent's cron setting
+                    agent.automatic, agent.is_cron_job = subtask_origins[subtask_index]
                 agent.run_config = subtask_records[subtask_index]
                 # Each subtask's row and failure banner carry that
                 # subtask's OWN usage: ``agent.run`` zeroes the
@@ -3806,6 +3986,7 @@ class _TaskRunnerMixin:
                         ),
                         web_tools=(_agent_web if _agent_web is not None else _cfg_web),
                         live_browser=self.browser_tabs,
+                        app_tools=make_app_tools,
                         use_memory=_agent_memory,
                         compaction=_agent_compaction,
                         model_config=_effective_config,
@@ -4003,6 +4184,7 @@ class _TaskRunnerMixin:
                     subtask_sent.extend(wire_entries(files) for files in queued_files)
                     subtask_parents.extend(continued_task_of(t) for t in queued_followups)
                     subtask_users.extend(user_of(t) for t in queued_followups)
+                    subtask_origins.extend(origin_of(t) for t in queued_followups)
                     subtask_budgets.extend(
                         budget_of(t) or _queued_budget for t in queued_followups
                     )
@@ -4151,22 +4333,12 @@ class _TaskRunnerMixin:
                     # branch for the user to Merge / Discard / keep,
                     # never merged behind their back, and the next run
                     # on this tab preserves it on its branch.  A
-                    # worktree without tracked changes has nothing to
-                    # review: its branch is dropped.
+                    # worktree without changes has nothing to review:
+                    # it is discarded, and the pages are told how that
+                    # went (a discard that the repository's lock refuses
+                    # leaves the worktree pending).
                     try:
-                        if not self._present_pending_worktree(tab_id, discard_if_empty=False):
-                            branch = agent._wt_branch
-                            message = agent.discard()
-                            self.printer.broadcast(
-                                {
-                                    "type": "worktree_result",
-                                    "tabId": tab_id,
-                                    "action": "discard",
-                                    "branch": branch,
-                                    "success": not agent._wt_pending,
-                                    "message": message,
-                                }
-                            )
+                        self._present_pending_worktree(tab_id, announce_discard=True)
                     except BaseException:
                         logger.debug("Worktree presentation error", exc_info=True)
                 locked_call(self._state_lock, setattr, state, "is_task_active", False)
@@ -4352,7 +4524,7 @@ class _TaskRunnerMixin:
             )
         except RuntimeError:
             # Thread exhaustion ("can't start new thread") — the same
-            # regime ``_stop_task``'s inline fallback and ``_cmd_run``'s
+            # regime ``_enforce_stop``'s inline fallback and ``_cmd_run``'s
             # spawn-failure handler already survive.  The timer was this
             # recording's ONLY releaser, so drop it now instead of
             # leaking it forever; the caller's ``result`` broadcast
@@ -4568,6 +4740,8 @@ class _TaskRunnerMixin:
         sub_info = getattr(agent, "_subagent_info", None)
         if sub_info:
             extra["subagent"] = sub_info
+        if agent is not None and agent.is_cron_row:
+            extra["is_cron"] = True
         # The loaded task, else the chat's last, of those the row's
         # sender may read.
         extra["chat_parent_id"] = _next_task_parent_among(
@@ -4695,7 +4869,7 @@ class _TaskRunnerMixin:
         otherwise indistinguishable at the ``except KeyboardInterrupt``
         site:
 
-        * the user clicking "Stop" (:meth:`_stop_task`), and
+        * the user clicking "Stop" (:meth:`_signal_stop`), and
         * a graceful server shutdown on ``SIGTERM`` — e.g. a daemon /
           LaunchAgent restart triggered by a KISS Sorcar extension
           update — which routes through
@@ -4842,34 +5016,46 @@ class _TaskRunnerMixin:
         work_dir: str,
         task_text: str,
     ) -> None:
-        """Under ``_state_lock``: subscribe an idle *viewer_tab_id* to *task_id*'s stream.
+        """Under ``_state_lock``: subscribe *viewer_tab_id*, which shows the chat, to *task_id*.
 
         The viewer the scan found is re-validated in this hold, since
         the lock was released in between: a tab closed or moved to
         another chat meanwhile is skipped (its teardown already
-        dropped its subscriptions and nothing would drop this one),
-        as is a tab whose own run started.  A viewer subscribed to
-        *previous_task_id* is already watching this run and only
-        gains the new row: like the launcher's, its transcript runs
-        on across the subtasks.
+        dropped its subscriptions and nothing would drop this one;
+        one closed at work keeps its view until its run ends, and is
+        told by ``frontend_closed``), as is a tab that shows a run of
+        its own.  A viewer subscribed to *previous_task_id* is
+        already watching this run and only gains the new row: like
+        the launcher's, its transcript runs on across the subtasks.
+
+        A tab follows the run it shows.  One whose own run goes on
+        unseen, because a replay bound the tab to this chat
+        (``_shown_own_state_locked``), is a viewer like an idle tab:
+        skipped for being at work, it was shown the task the run was
+        on at that replay and nothing after it, and nothing at all of
+        a run started in the chat since.  Its ``status`` stays its own
+        run's (``_viewer_owns_other_busy_run``).
         """
         if self._tab_chat_views.get(viewer_tab_id) != chat_id:
             return
-        viewer_state = agent_state.find_by_tab(viewer_tab_id)
+        owner = agent_state.find_by_tab(viewer_tab_id)
+        if owner is not None and owner.frontend_closed:
+            return
+        watching_run = previous_task_id in self.printer.tasks_for_tab(viewer_tab_id)
+        shown_own = self._shown_own_state_locked(viewer_tab_id)
         # ``busy()``, not ``is_task_active`` (C-RC1): the
         # worker raises the flag only after its thread starts
         # (S3-05), so a tab whose OWN task is in that startup
         # window would otherwise be subscribed to this OTHER
         # task's stream — its replayed content cleared and its
         # status hijacked by a task it never launched.
-        if viewer_state is not None and viewer_state.busy():
+        if not watching_run and shown_own is not None and shown_own.busy():
             return
         # A tab follows the task only when its user may read it: a chat
         # is shown task by task, and somebody who holds a share of one
         # task of it is not shown the next.  The task has its row.
         if not access.may_follow(self._tab_viewer(viewer_tab_id), task_id, ""):
             return
-        watching_run = previous_task_id in self.printer.tasks_for_tab(viewer_tab_id)
         self.printer.subscribe_tab(task_id, viewer_tab_id)
         if watching_run:
             return
@@ -4881,7 +5067,8 @@ class _TaskRunnerMixin:
         if work_dir:
             start["workDir"] = work_dir
         self.printer.broadcast(start)
-        self.printer.broadcast({**viewer_status, "tabId": viewer_tab_id})
+        if owner is None or not owner.busy():
+            self.printer.broadcast({**viewer_status, "tabId": viewer_tab_id})
 
     def _resolve_running_state(
         self,
@@ -4890,7 +5077,7 @@ class _TaskRunnerMixin:
     ) -> AgentState | None:
         """Resolve *tab_id* to the running task state a stop-like command targets.
 
-        Shared by :meth:`_stop_task` (whole-task Stop) and
+        Shared by :meth:`_signal_stop` (whole-task Stop) and
         ``_cmd_interrupt_tool`` (per-panel Stop).  Callers hold
         ``self._state_lock``.
 
@@ -4910,7 +5097,7 @@ class _TaskRunnerMixin:
             tab_id: The tab the command names.
             run_token: When non-empty, only a state created by the
                 ``run`` carrying this client-minted ``taskId``
-                qualifies (see :meth:`_stop_task`).
+                qualifies (see :meth:`_signal_stop`).
 
         Returns:
             The owning state, or ``None`` when no running task is
@@ -5000,51 +5187,33 @@ class _TaskRunnerMixin:
             )
         return accepted
 
-    def _stop_task(self, tab_id: str = "", run_token: str = "") -> None:
-        """Signal the agent to stop.
-
-        Sets the cooperative stop event and, if the task thread doesn't
-        exit promptly, forces a ``KeyboardInterrupt`` in the task thread
-        using ``ctypes.pythonapi.PyThreadState_SetAsyncExc``.  This
-        handles the case where the agent is blocked in an LLM API call
-        or other I/O and never reaches a cooperative ``_check_stop()``
-        call.
-
-        When *tab_id* is a subscriber (multi-viewer) tab that has no
-        ``stop_event`` of its own, the method resolves through the
-        printer's subscriber mapping to locate the source tab that owns
-        the running task and stops that instead.  This lets a second
-        browser client viewing a running task via history-click stop it.
-
-        Args:
-            tab_id: The tab to stop.  When falsy (empty string), the
-                call is a no-op — a missing ``tabId`` at this layer
-                indicates a frontend bug that should not silently
-                stop every tab's task.
-            run_token: When non-empty, the stop only applies if the
-                resolved owner state was created by the ``run``
-                command carrying this client-minted ``taskId``
-                (``AgentState.client_run_token``).  Used by the abort
-                cascade of ``daemon_client.run`` so a stop that
-                arrives late — after its own run finished and a NEWER
-                run reused the same synthetic ``api-…`` tab — is
-                rejected instead of killing the innocent new run.
-                Empty (UI stops) preserves the tab-only behavior.
-        """
-        self._enforce_stop(tab_id, self._signal_stop(tab_id, run_token))
-
     def _signal_stop(
         self, tab_id: str, run_token: str, state: AgentState | None = None,
     ) -> Callable[[], None] | None:
-        """Acknowledge and signal the Stop of :meth:`_stop_task`; return its watchdog.
+        """Acknowledge a Stop and signal the task it is for; return its watchdog.
 
-        A caller that checks the task and stops it in one hold of
-        ``_state_lock`` (``_cmd_stop``) calls this in that hold and
-        :meth:`_enforce_stop` after it.
+        The task's cooperative stop event is set.  A task thread that
+        does not honour it (blocked in a model request or other I/O,
+        it reaches no ``_check_stop()``) is interrupted by the returned
+        watchdog, which the caller starts with :meth:`_enforce_stop`
+        once it holds ``_state_lock`` no longer: ``_cmd_stop`` checks
+        the task and calls this in one hold of that lock.
+
+        A *tab_id* that only views a running task (a second browser
+        window, a history click) is resolved to the task it shows
+        (:meth:`_resolve_running_state`).
 
         Args:
-            tab_id: As for :meth:`_stop_task`.
-            run_token: As for :meth:`_stop_task`.
+            tab_id: The tab to stop.  Empty stops nothing: a missing
+                ``tabId`` is a frontend bug that must not stop every
+                tab's task.
+            run_token: When non-empty, only the run whose ``run``
+                command carried this client-minted ``taskId``
+                (``AgentState.client_run_token``) is stopped.  The
+                abort cascade of ``daemon_client.run`` sends it, so
+                that a stop arriving after its own run finished and a
+                NEWER run reused the same synthetic ``api-…`` tab
+                stops nothing.  Empty for a UI stop.
             state: When given, the running task to stop, whatever
                 *tab_id* shows: the caller found it by something else
                 than its tab (whose task it is) and holds
@@ -5238,7 +5407,7 @@ class _TaskRunnerMixin:
         # the ``clear`` broadcast run in between).  ``Thread.join``
         # raises on a thread that has not started, so the watchdog
         # WAITS for the start instead of crashing (or, before the
-        # ident-aware ``_stop_task`` check, never being armed at all).
+        # ident-aware ``_signal_stop`` check, never being armed at all).
         # Ownership is re-checked while waiting: ``_cmd_run``'s
         # pre-start handshake routes a stopped run through terminal
         # cancellation without starting it (clearing
@@ -5279,7 +5448,9 @@ class _TaskRunnerMixin:
         for its answer.
         """
         if q is not None:
-            agent_state.drain_queue(q)
+            # The queue's lock, like the one a slice of the wait takes
+            # (:meth:`_await_user_response`), is not left to an injected Stop.
+            tool_interrupt.call_without_injection(agent_state.drain_queue, q)
         call = tool_interrupt.current_tool_call()
         if call is not None and call.interrupted:
             return
@@ -5325,7 +5496,9 @@ class _TaskRunnerMixin:
         interrupt = tool_interrupt.current_tool_interrupt_event()
         while True:
             with suppress(queue.Empty):
-                return q.get(timeout=0.1)
+                # A Stop is injected into this thread: raised as a slice takes
+                # the queue's lock, it would leave that lock held.
+                return tool_interrupt.call_without_injection(q.get, timeout=0.1)
             if stop.is_set():
                 raise KeyboardInterrupt("Stopped while waiting for user")
             if interrupt is not None and interrupt.is_set():

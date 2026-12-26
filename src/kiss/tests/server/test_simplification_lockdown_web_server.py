@@ -54,7 +54,7 @@ from kiss.server.web_server import (
     _version_tuple,
 )
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import no_verify_ssl
 
 _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
@@ -79,43 +79,48 @@ def _parse_http_response(raw: bytes) -> tuple[int, dict[str, str], bytes]:
 
 
 class _ServerTestBase(IsolatedAsyncioTestCase):
-    """Start a real RemoteAccessServer on a private port for each test."""
+    """Start a real RemoteAccessServer on an OS-assigned port for each test."""
+
+    #: False runs the daemon on its default (auto-generated) certificate.
+    explicit_cert = True
 
     async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss_lockdown_")
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        certfile: str | None = None
+        keyfile: str | None = None
+        if self.explicit_cert:
+            certfile = str(Path(self.tmpdir) / "cert.pem")
+            keyfile = str(Path(self.tmpdir) / "key.pem")
+            _generate_self_signed_cert(Path(certfile), Path(keyfile))
         self.server = RemoteAccessServer(
             host="127.0.0.1",
-            port=self.port,
+            port=0,
             work_dir=self.tmpdir,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
+            certfile=certfile,
+            keyfile=keyfile,
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.port = self.server.port
 
     async def _raw_request(self, payload: bytes) -> bytes:
-        """Send raw HTTPS bytes to the server and read until EOF."""
-        reader, writer = await asyncio.open_connection(
-            "127.0.0.1", self.port, ssl=no_verify_ssl(),
-            limit=16 * 1024 * 1024,
-        )
-        try:
-            writer.write(payload)
-            await writer.drain()
-            return await asyncio.wait_for(reader.read(), timeout=10)
-        finally:
-            writer.close()
-            with contextlib.suppress(Exception):
-                await writer.wait_closed()
+        """Send raw HTTPS bytes to the server and read until EOF, all within 10 s."""
+        async with asyncio.timeout(10):
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", self.port, ssl=no_verify_ssl(),
+                limit=16 * 1024 * 1024,
+            )
+            try:
+                writer.write(payload)
+                await writer.drain()
+                return await reader.read()
+            finally:
+                writer.close()
+                with contextlib.suppress(Exception):
+                    await writer.wait_closed()
 
     async def _http_get(self, path: str) -> tuple[int, dict[str, str], bytes]:
         """GET *path* over raw HTTPS (no client-side path normalization)."""
@@ -185,6 +190,28 @@ class TestHttpEndpointMatrix(_ServerTestBase):
         self.assertIn('class="remote-chat light-theme"', html)
 
 
+class TestHttpWireDefaultCert(_ServerTestBase):
+    """The same wire protocol on the daemon's own certificate and other headers."""
+
+    explicit_cert = False
+
+    async def test_get_root_with_localhost_host_serves_html(self) -> None:
+        """GET / with ``Host: localhost`` serves the chat page."""
+        payload = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        status, headers, body = _parse_http_response(await self._raw_request(payload))
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
+        self.assertIn(b"<html", body[:4096].lower())
+
+    async def test_head_without_connection_close_ends_the_reply(self) -> None:
+        """HEAD / without ``Connection: close`` still gets the 200 reply and EOF."""
+        payload = b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n"
+        status, headers, body = _parse_http_response(await self._raw_request(payload))
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-length"], "0")
+        self.assertEqual(body, b"")
+
+
 class TestClientOnlyCommandsDropped(_ServerTestBase):
     """Client-only commands (such as ``openFile``) must be silently dropped."""
 
@@ -200,24 +227,30 @@ class TestClientOnlyCommandsDropped(_ServerTestBase):
         with a ``fileContent`` carrying its own ``error`` field for a
         missing file; it must never surface as an ``error`` event.
         """
+        missing = str(Path(self.tmpdir) / "never-created.txt")
         reader, writer = await open_local_connection(
             self.server, limit=16 * 1024 * 1024,
         )
         try:
             for cmd in (
-                {"type": "openFile", "path": "/tmp/nonexistent.txt"},
+                {"type": "openFile", "path": missing},
                 {"type": "unknownCmdLockdownXyz"},
             ):
                 writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
             await writer.drain()
             seen: list[dict[str, object]] = []
-            for _ in range(20):
-                line = await asyncio.wait_for(reader.readline(), timeout=5.0)
-                self.assertTrue(line, "local channel closed before the error sentinel")
-                msg = json.loads(line.decode("utf-8"))
-                seen.append(msg)
-                if msg.get("type") == "error":
-                    break
+            async with asyncio.timeout(10):
+                while not (
+                    any(m.get("type") == "error" for m in seen)
+                    and any(m.get("type") == "fileContent" for m in seen)
+                ):
+                    line = await reader.readline()
+                    self.assertTrue(line, f"local channel closed early: {seen}")
+                    seen.append(json.loads(line.decode("utf-8")))
+            contents = [m for m in seen if m.get("type") == "fileContent"]
+            self.assertEqual(len(contents), 1, seen)
+            self.assertEqual(contents[0].get("path"), missing)
+            self.assertTrue(contents[0].get("error"), contents[0])
             errors = [m for m in seen if m.get("type") == "error"]
             self.assertEqual(
                 len(errors), 1, f"expected exactly one error event, got {seen}",

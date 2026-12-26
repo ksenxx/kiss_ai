@@ -35,7 +35,9 @@ seconds of the timeout to run the same statement.
 
 from __future__ import annotations
 
+import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -49,6 +51,7 @@ from kiss.tests.conftest import posix_only
 REPO = Path(__file__).resolve().parents[4]
 INSTALLERS = (REPO / "install.sh", REPO / "scripts" / "install.sh")
 ON_A_MAC = sys.platform == "darwin"
+PROBE_TIMEOUT = 60  # seconds; a probe runs in well under one
 mac_only = pytest.mark.skipif(not ON_A_MAC, reason="the Python guard acts on macOS only")
 
 
@@ -72,6 +75,7 @@ def developer_dir_after_import(path: str, inherited: str | None = None) -> str:
         capture_output=True,
         text=True,
         check=True,
+        timeout=PROBE_TIMEOUT,
     )
     return result.stdout.strip()
 
@@ -141,14 +145,24 @@ def developer_tools_block(installer: Path) -> str:
 def developer_dir_after_block(path: str) -> str:
     """Return ``DEVELOPER_DIR`` after the installers' block has run with ``PATH`` *path*."""
     script = f'{developer_tools_block(INSTALLERS[0])}\necho "${{DEVELOPER_DIR:-}}"\n'
-    result = subprocess.run(
+    # Its own process group: a stuck grandchild (an ``xcode-select`` stand-in)
+    # is killed with the shell at the deadline instead of outliving the test.
+    with subprocess.Popen(
         ["/bin/bash", "-euo", "pipefail", "-c", script],
         env={"PATH": path},
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        check=True,
-    )
-    return result.stdout.strip()
+        start_new_session=True,
+    ) as shell:
+        try:
+            stdout, stderr = shell.communicate(timeout=PROBE_TIMEOUT)
+        finally:
+            if shell.poll() is None:
+                os.killpg(shell.pid, signal.SIGKILL)
+                shell.communicate()
+    assert shell.returncode == 0, stderr
+    return stdout.strip()
 
 
 @posix_only("the installers are bash scripts")

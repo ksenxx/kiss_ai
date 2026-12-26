@@ -115,7 +115,7 @@ def sandbox(tmp_path: Path):
     try:
         yield box
     finally:
-        box.kill_daemons()
+        box.stop_daemons()
 
 
 def _start_daemon(sandbox: Sandbox, release: Path) -> subprocess.Popen[bytes]:

@@ -158,17 +158,22 @@ async function shareCalls(act) {
   assert.ok(!process.env.NODE_V8_COVERAGE, 'not a suite for a coverage gate');
   const session = new Session();
   session.connect();
-  await session.post('Profiler.enable');
-  await session.post('Profiler.startPreciseCoverage', {callCount: true});
-  act();
-  const {result} = await session.post('Profiler.takePreciseCoverage');
-  await session.post('Profiler.stopPreciseCoverage');
-  session.disconnect();
+  let result;
+  try {
+    await session.post('Profiler.enable');
+    await session.post('Profiler.startPreciseCoverage', {callCount: true});
+    act();
+    ({result} = await session.post('Profiler.takePreciseCoverage'));
+    await session.post('Profiler.stopPreciseCoverage');
+  } finally {
+    session.disconnect();
+  }
   let calls = 0;
   for (const script of result) {
     if (script.url !== 'share.js') continue;
     for (const fn of script.functions) calls += fn.ranges[0].count;
   }
+  assert.ok(calls > 0, 'share.js calls are counted');
   return calls;
 }
 
@@ -425,6 +430,22 @@ async function run() {
     assert.deepStrictEqual([tabLabels(win).length, built()], [1, 1]);
     click(header); // expands: both come back
     assert.deepStrictEqual([tabLabels(win).length, built()], [3, 3]);
+    // A fold over two fan-outs (the second one the grandchild's) closes
+    // all their tabs with one build of the strip, not one per fan-out.
+    const panel = header.parentElement;
+    const second = panel.cloneNode(true);
+    second.setAttribute('data-rp-subagents', 'grand-1');
+    const fold = doc.createElement('div');
+    fold.className = 'collapsible';
+    fold.innerHTML = '<div class="collapse-header">Trajectory</div>';
+    panel.before(fold);
+    fold.append(panel, second);
+    click(second.querySelector('.collapse-header'));
+    click(second.querySelector('.collapse-header'));
+    assert.strictEqual(tabLabels(win).length, 4);
+    built();
+    click(fold.querySelector('.collapse-header'));
+    assert.deepStrictEqual([tabLabels(win).length, built()], [1, 1]);
     strip.disconnect();
   });
 

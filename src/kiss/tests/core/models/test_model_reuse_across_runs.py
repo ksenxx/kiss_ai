@@ -47,15 +47,13 @@ from kiss.tests.core.models.openai_sse_harness import (
     Request,
     ScriptedOpenAIServer,
     chat_chunk,
+    run_bounded,
 )
 
 _MODEL = "gpt-reuse-under-test"
 
 
 _STALL_TIMEOUT = 2.0
-
-
-_DEADLINE = 30.0
 
 
 _MODEL_CONFIG: dict[str, Any] = {"stream_stall_timeout": _STALL_TIMEOUT}
@@ -129,31 +127,6 @@ def _make_model(
     )
 
 
-def _run_bounded(call: Any) -> BaseException | None:
-    """Run *call* on a worker thread bounded by :data:`_DEADLINE`.
-
-    Args:
-        call: The zero-argument turn to run.
-
-    Returns:
-        The exception it raised, or ``None`` when it returned.
-    """
-    outcome: dict[str, BaseException] = {}
-
-    def target() -> None:
-        try:
-            call()
-        except BaseException as exc:  # noqa: BLE001 — reported to the test
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    worker.join(_DEADLINE)
-    if worker.is_alive():
-        pytest.fail(f"turn still running after {_DEADLINE}s")
-    return outcome.get("error")
-
-
 def _stream_dies_mid_reasoning(server: ScriptedOpenAIServer) -> OpenAICompatibleModel:
     """Run a turn that dies mid-reasoning and return the reused adapter.
 
@@ -169,7 +142,7 @@ def _stream_dies_mid_reasoning(server: ScriptedOpenAIServer) -> OpenAICompatible
         thinking_callback=lambda _s: None,
     )
     model.initialize("Think, then answer.")
-    error = _run_bounded(model.generate)
+    [error] = run_bounded(model.generate)
     assert error is not None, "the cut stream should have failed the turn"
     return model
 
@@ -226,7 +199,7 @@ class TestThinkingBracketIsForgottenOnReset:
 
         policy.mode = "quiet"
         model.initialize("Answer plainly.")
-        error = _run_bounded(model.generate)
+        [error] = run_bounded(model.generate)
 
         assert isinstance(error, TimeoutError), f"got {error!r}"
         assert thinking == [], (

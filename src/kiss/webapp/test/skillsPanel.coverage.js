@@ -3,15 +3,10 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// Coverage gate: requires 100% line coverage of the right sidebar's
-// Skills · Extensions · Plugins subpanel code in media/main.js (the
-// region fenced by
-// `// skillspanel-coverage:start` / `// skillspanel-coverage:end`) when
-// running the functional jsdom suite in test/skillsPanel.test.js.  A
-// line counts as covered only when every byte of its code ran, so an
-// untaken `return`, `||` operand or `?:` arm on a line that otherwise
-// ran fails the gate too: full line coverage here is full branch
-// coverage.
+// The Skills, Extensions and Plugins apps share their search and
+// installation code in the skillspanel region of media/main.js.
+// The functional jsdom suite must cover every code byte, including
+// both arms of a conditional and every short-circuit operand.
 
 'use strict';
 

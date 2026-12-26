@@ -17,6 +17,10 @@
 // reply replaces or keeps it), a relabel while page one is in flight
 // leaves the flight alone (its reply renders with the labels), and
 // page one of the plain view is written back for the next load.
+// A list that groups by project (the default) paints the kept rows
+// when the daemon has listed its projects, whatever the last visit
+// knew of them: painted before, the rows would be pushed down by the
+// panels of the projects.
 //
 // The page kept is its user's own.  A browser's storage outlives a
 // sign-in, and several people may sign in to one machine from one
@@ -37,9 +41,11 @@ const {
   groupedSession,
   lastGetHistory,
   rowTitles,
+  freezeClock,
 } = require('./history_helpers');
 const {PAPER, press} = require('./historyProjects_helpers');
 const {
+  AUTH_MODAL,
   newDom,
   loadPageScripts,
   readShimJs,
@@ -51,18 +57,18 @@ const {
 } = require('./transport_page_helpers');
 
 const CACHE_KEY = 'sorcar-history-page1';
+const FROZEN_NOW_MS = 1_700_500_000_000;
+// The daemon's word that it has no project, for which the kept rows
+// of a list that groups by project wait.
+const NO_PROJECTS = {type: 'projects', projects: [], chatProjects: {}};
+// What a browser stores whose list groups by chat, and for the flat
+// list: neither has a panel of a project, and both paint the kept
+// rows at boot.
+const BY_CHAT = {'kissSorcar.historyByProject': '0'};
+const FLAT = {'kissSorcar.historyLegacyView': '1'};
 // Where media/transport.js keeps what the daemon last let this browser
 // in with: the owner's remote password or a user's session token.
 const SIGN_IN_KEY = 'sorcar-remote-pwd';
-
-// The password view the daemon builds into chat.html, as far as the
-// transport uses it.
-const AUTH_MODAL = `<div id="auth-modal" style="display:none;">
-  <input id="auth-modal-input" type="password">
-  <div id="auth-modal-error" role="alert"></div>
-  <button id="auth-modal-ok"></button>
-  <button id="auth-modal-cancel"></button>
-</div>`;
 
 const ALICES = [session(5, 'alice plan'), session(6, 'alice notes')];
 const ALICES_ROWS = ['alice notes', 'alice plan'];
@@ -110,13 +116,19 @@ function reply(generation, sessions, extra) {
 
 /**
  * A desktop-width page (the sidebar opens itself at boot, as on a
- * laptop) whose storage holds `cached` as the last page one.
+ * laptop) whose storage holds `cached` as the last page one, and
+ * `view` (BY_CHAT, FLAT) where the list does not group by project.
  */
-function openDesktopPage(cached) {
+function openDesktopPage(cached, view) {
   return makePage({
     beforeScripts: win => {
       fakeMatchMedia(win, true);
+      // Page one's 30 s stall bound must not end a flight mid-test.
+      freezeClock(win, FROZEN_NOW_MS);
       if (cached) win.localStorage.setItem(CACHE_KEY, JSON.stringify(cached));
+      Object.keys(view || {}).forEach(key => {
+        win.localStorage.setItem(key, view[key]);
+      });
     },
   });
 }
@@ -126,8 +138,12 @@ function testCachedRowsPaintBeforeTheFirstReply() {
     sessions: CACHED,
     machineLabels: {box: 'The box'},
   });
-  // Painted at boot, before the daemon said anything: the rows, with
-  // the machine chip labelled as the cached reply labelled it.
+  // The list groups by project: nothing is painted until the daemon
+  // has listed its projects.
+  assert.deepStrictEqual(rowTitles(win), [], 'not before the projects');
+  send(win, NO_PROJECTS);
+  // Painted before the daemon's first page: the rows, with the
+  // machine chip labelled as the cached reply labelled it.
   assert.deepStrictEqual(rowTitles(win), ['old box task', 'old local']);
   assert.deepStrictEqual(chips(win), ['The box']);
   // One page-one request went out, and no page two from cached rows.
@@ -150,6 +166,20 @@ function testCachedRowsPaintBeforeTheFirstReply() {
   console.log('  ok - cached rows paint before the first reply');
 }
 
+function testAListWithoutProjectPanelsPaintsAtBoot() {
+  for (const view of [BY_CHAT, FLAT]) {
+    const {win} = openDesktopPage({sessions: CACHED, machineLabels: {}}, view);
+    // Before the daemon said anything.
+    assert.deepStrictEqual(
+      rowTitles(win),
+      ['old box task', 'old local'],
+      Object.keys(view)[0],
+    );
+    win.close();
+  }
+  console.log('  ok - a list without project panels paints the cached rows at boot');
+}
+
 // A row that ran here cannot name its machine before the daemon has:
 // the daemon's first word names the cached rows, whichever reply
 // carries it (a history reply's own name is the next test's).
@@ -169,6 +199,7 @@ function testTheDaemonsNameReachesTheCachedRows() {
       sessions: CACHED,
       machineLabels: {box: 'The box'},
     });
+    send(win, NO_PROJECTS);
     assert.deepStrictEqual(localChips(win), ['this machine']);
     send(win, naming);
     assert.deepStrictEqual(localChips(win), ['myhost'], naming.type);
@@ -180,6 +211,7 @@ function testTheDaemonsNameReachesTheCachedRows() {
 
 function testAReplyEqualToTheCacheKeepsTheRows() {
   const {win, posted} = openDesktopPage({sessions: CACHED, machineLabels: {}});
+  send(win, NO_PROJECTS);
   const before = Array.from(
     win.document.querySelectorAll('#history-list .sidebar-item'),
   );
@@ -211,7 +243,8 @@ function testTheFirstRequestAsksForAsManyRowsAsTheLastVisitHeld() {
     sessions: rows(900, 200),
     machineLabels: {},
   });
-  // The rows that filled the panel last time are asked for at once.
+  // The rows that filled the panel last time are asked for at once,
+  // while they wait for the daemon's projects.
   const boot = ofType(posted, 'getHistory');
   assert.deepStrictEqual(boot.map(r => [r.offset, r.limit]), [[0, 200]]);
   send(win, reply(boot[0].generation, rows(900, 200), {limit: 200}));
@@ -258,27 +291,71 @@ function testNothingIsPaintedWithoutACacheOrOverAFilteredView() {
   console.log('  ok - no paint without a cache; a filtered reply is not kept');
 }
 
-function testACacheIsNotPaintedOverRowsOrIntoAFilteredView() {
-  // The sidebar opens from the burger on a phone-width page: rows
-  // already on screen (the search's) are left alone.
-  const {win, posted} = makePage({
+/**
+ * A phone-width page (the sidebar opens from the burger) whose storage
+ * holds CACHED as the last page one, with `query` typed in the search.
+ * The daemon has listed its projects by then: the kept rows wait for
+ * nothing.
+ */
+function openPhonePageSearching(query) {
+  const page = makePage({
     beforeScripts: win => {
       fakeMatchMedia(win, false);
+      freezeClock(win, FROZEN_NOW_MS);
       win.localStorage.setItem(
         CACHE_KEY,
         JSON.stringify({sessions: CACHED, machineLabels: {}}),
       );
     },
   });
+  send(page.win, NO_PROJECTS);
+  typeSearch(page.win, query);
+  return page;
+}
+
+function typeSearch(win, query) {
   const search = win.document.getElementById('history-search');
-  search.value = 'box';
+  search.value = query;
   search.dispatchEvent(new win.Event('input', {bubbles: true}));
+}
+
+function openDrawer(win) {
   win.document.getElementById('menu-btn').click();
   assert.ok(win.document.getElementById('sidebar').classList.contains('open'));
+}
+
+function testACacheIsNotPaintedOverRowsOrIntoAFilteredView() {
+  // Opening the sidebar paints no cache into a filtered view...
+  let {win, posted} = openPhonePageSearching('box');
+  const asked = ofType(posted, 'getHistory').length;
+  openDrawer(win);
   assert.deepStrictEqual(rowTitles(win), [], 'a filtered view paints no cache');
-  assert.ok(ofType(posted, 'getHistory').length >= 1);
+  assert.ok(ofType(posted, 'getHistory').length > asked, 'the drawer asks for rows');
+  assert.strictEqual(
+    lastGetHistory(posted).query,
+    'box',
+    'opening the drawer asks for the rows of the search already typed',
+  );
   win.close();
-  console.log('  ok - the cache is not painted into a filtered view');
+  // ...nor over the rows already on screen: the search's result stays
+  // while the cleared search's own request is still out.
+  ({win, posted} = openPhonePageSearching('box'));
+  send(win, reply(lastGetHistory(posted).generation, FRESH.slice(1)));
+  const row = win.document.querySelector('#history-list .sidebar-item');
+  typeSearch(win, '');
+  assert.strictEqual(lastGetHistory(posted).query, '');
+  assert.deepStrictEqual(rowTitles(win), ['new box task']);
+  openDrawer(win);
+  assert.deepStrictEqual(rowTitles(win), ['new box task'], 'no cache paint');
+  assert.strictEqual(
+    win.document.querySelector('#history-list .sidebar-item'),
+    row,
+    'the row on screen is the same node',
+  );
+  win.close();
+  console.log(
+    '  ok - the cache is not painted over rows or into a filtered view',
+  );
 }
 
 function testARelabelDuringTheFlightDoesNotDiscardTheReply() {
@@ -304,11 +381,14 @@ function testARelabelDuringTheFlightDoesNotDiscardTheReply() {
   send(win, reply(first.generation, FRESH));
   assert.deepStrictEqual(rowTitles(win), ['new box task', 'new local']);
   assert.deepStrictEqual(chips(win), ['The box']);
-  // The connect's refresh was folded into the flight and goes out now
-  // as the only request; while it is in flight a relabel still waits.
-  const folded = ofType(posted, 'getHistory');
-  assert.strictEqual(folded.length, 1, 'the folded refresh goes out once');
-  assert.strictEqual(folded[0].offset, 0);
+  // The connection's announcement folded no refresh into the flight.
+  // Task news asks for the list again; while that request is in
+  // flight a relabel still waits.
+  assert.strictEqual(ofType(posted, 'getHistory').length, 0, 'the connect asks once');
+  send(win, {type: 'tasks_updated'});
+  const again = ofType(posted, 'getHistory');
+  assert.strictEqual(again.length, 1, 'the refresh goes out once');
+  assert.strictEqual(again[0].offset, 0);
   send(win, {
     type: 'machines',
     machines: [
@@ -317,7 +397,7 @@ function testARelabelDuringTheFlightDoesNotDiscardTheReply() {
     ],
   });
   assert.strictEqual(ofType(posted, 'getHistory').length, 1, 'still one request');
-  send(win, reply(folded[0].generation, FRESH));
+  send(win, reply(again[0].generation, FRESH));
   assert.deepStrictEqual(chips(win), ['Box again']);
   // Once nothing is in flight, a relabel refetches as before.
   posted.length = 0;
@@ -374,9 +454,13 @@ async function signIn(win, sock, credential, asked) {
   say(sock, {type: 'pong'});
 }
 
-/** The daemon answers the page's last request with `sessions` as page one. */
+/**
+ * The daemon answers the page's last request for the list's own rows
+ * with `sessions` as page one (a project page's request names its
+ * project and is numbered apart).
+ */
 function list(sock, sessions) {
-  const asked = frames(sock).filter(f => f.type === 'getHistory');
+  const asked = frames(sock).filter(f => f.type === 'getHistory' && !f.project);
   say(sock, reply(asked[asked.length - 1].generation, sessions));
 }
 
@@ -457,13 +541,21 @@ async function testTheCachedPageIsPaintedForItsOwnSignInAlone() {
     !left[CACHE_KEY].includes('token-alice'),
     'the page one is kept without a copy of the credential',
   );
-  // Her next page paints her rows before the daemon said anything,
-  // and keeps them once it let her in.
-  const again = await openRemotePage(left);
+  // Her next page paints her rows before the daemon said anything
+  // where its list groups by chat, and keeps them once it let her in.
+  const again = await openRemotePage(Object.assign({}, left, BY_CHAT));
   assert.deepStrictEqual(rowTitles(again.win), ALICES_ROWS);
   say(again.sockets[0], {type: 'auth_ok'});
   assert.deepStrictEqual(rowTitles(again.win), ALICES_ROWS);
   again.win.close();
+  // A list that groups by project paints them when the daemon, which
+  // let her in, has listed its projects.
+  const grouped = await openRemotePage(left);
+  assert.deepStrictEqual(rowTitles(grouped.win), []);
+  say(grouped.sockets[0], {type: 'auth_ok'});
+  say(grouped.sockets[0], NO_PROJECTS);
+  assert.deepStrictEqual(rowTitles(grouped.win), ALICES_ROWS);
+  grouped.win.close();
   // A page of that browser paints none of them, and drops them, when
   // another user is signed in, or nobody; when the page one names no
   // sign-in though one is stored (an older page kept it, which did
@@ -489,15 +581,18 @@ async function testTheCachedPageIsPaintedForItsOwnSignInAlone() {
     ),
   };
   for (const who of Object.keys(others)) {
-    const {win} = await openRemotePage(others[who]);
+    const {win} = await openRemotePage(Object.assign({}, others[who], BY_CHAT));
     assert.deepStrictEqual(rowTitles(win), [], who);
     assert.strictEqual(win.localStorage.getItem(CACHE_KEY), null, who);
     win.close();
   }
-  // Text that is no page one paints nothing either.
-  const odd = await openRemotePage({[CACHE_KEY]: '{'});
-  assert.deepStrictEqual(rowTitles(odd.win), []);
-  odd.win.close();
+  // Text that is no page one paints nothing either, nor does a page
+  // one that holds no rows.
+  for (const text of ['{', '{}']) {
+    const odd = await openRemotePage(Object.assign({[CACHE_KEY]: text}, BY_CHAT));
+    assert.deepStrictEqual(rowTitles(odd.win), [], text);
+    odd.win.close();
+  }
   console.log('  ok - the cached page one is painted for its sign-in alone');
 }
 
@@ -517,14 +612,14 @@ async function testTheCachedPageGoesWhenItsUserSignsOut() {
   assert.deepStrictEqual(rowTitles(win), [], 'her rows must go too');
   // Bob signs in on that page: none of her rows while his are on
   // their way, and what the daemon lists for him is kept as his: his
-  // next page paints it.
+  // next page, whose list groups by chat, paints it at boot.
   await waitForSocket(sockets, 2);
   sockets[1].onopen();
   await signIn(win, sockets[1], 'token-bob');
   assert.deepStrictEqual(rowTitles(win), [], 'Bob is in, not listed yet');
   list(sockets[1], BOBS);
   assert.deepStrictEqual(rowTitles(win), ['bob draft']);
-  const next = await openRemotePage(leftBy(page));
+  const next = await openRemotePage(Object.assign(leftBy(page), BY_CHAT));
   assert.deepStrictEqual(rowTitles(next.win), ['bob draft']);
   next.win.close();
   console.log('  ok - the cached page one goes when its user signs out');
@@ -534,19 +629,26 @@ async function testRowsPaintedForASignInThatIsOverAreTakenBack() {
   // Alice's session ended while no page of the browser was open
   // (signed out on another device, taken off the list): the browser
   // still holds her token and her page one.  A page one kept before
-  // anybody signed in is nobody's either once somebody does.
+  // anybody signed in is nobody's either once somebody does.  Where
+  // the list groups by project her rows wait for the daemon's
+  // projects, and are not painted when it lists Bob's.
+  const alices = leftBy(await signedInPage('token-alice', ALICES));
   const browsers = {
-    'a stored sign-in the daemon refuses': leftBy(
-      await signedInPage('token-alice', ALICES),
+    'a stored sign-in the daemon refuses': Object.assign({}, alices, BY_CHAT),
+    'a page one from before the sign-in': Object.assign(
+      {[CACHE_KEY]: JSON.stringify({sessions: ALICES, machineLabels: {}})},
+      BY_CHAT,
     ),
-    'a page one from before the sign-in': {
-      [CACHE_KEY]: JSON.stringify({sessions: ALICES, machineLabels: {}}),
-    },
+    'rows that wait for the projects': alices,
   };
   for (const which of Object.keys(browsers)) {
     const {win, sockets} = await openRemotePage(browsers[which]);
-    // Painted at boot, behind the loading overlay.
-    assert.deepStrictEqual(rowTitles(win), ALICES_ROWS, which);
+    // Painted at boot, behind the loading overlay, unless they wait.
+    assert.deepStrictEqual(
+      rowTitles(win),
+      browsers[which] === alices ? [] : ALICES_ROWS,
+      which,
+    );
     const app = win.document.getElementById('app');
     assert.strictEqual(app.style.display, 'none', which);
     await signIn(win, sockets[0], 'token-bob', () => {
@@ -555,7 +657,9 @@ async function testRowsPaintedForASignInThatIsOverAreTakenBack() {
       assert.strictEqual(app.style.display, '', which);
       assert.deepStrictEqual(rowTitles(win), [], which);
     });
-    // Bob is in, and the daemon has not listed his chats yet.
+    // Bob is in, and the daemon has listed his projects, not his
+    // chats yet.
+    say(sockets[0], NO_PROJECTS);
     assert.deepStrictEqual(rowTitles(win), [], which);
     assert.ok(
       win.document.querySelector('#history-list .sidebar-empty'),
@@ -679,6 +783,7 @@ async function testNothingKeepsTheRowsOfASignInThatIsOver() {
 
 async function main() {
   testCachedRowsPaintBeforeTheFirstReply();
+  testAListWithoutProjectPanelsPaintsAtBoot();
   testTheDaemonsNameReachesTheCachedRows();
   testAReplyEqualToTheCacheKeepsTheRows();
   testTheFirstRequestAsksForAsManyRowsAsTheLastVisitHeld();

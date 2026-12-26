@@ -696,7 +696,8 @@ def prepare_profile(
     None, and nothing prepared, when a browser has the directory, or
     takes it while this launch waits; when another launch still holds
     the lock after *timeout* seconds; when the lock file cannot be
-    opened.  The browser is started all the same.
+    opened or the system refuses to lock it.  The browser is started
+    all the same.
     """
     try:
         lock = os.open(
@@ -706,7 +707,11 @@ def prepare_profile(
         return None
     deadline = time.monotonic() + timeout
     while profile_browser_pid(profile_dir) is None:
-        if lock_exclusive(lock, blocking=False):
+        try:
+            taken = lock_exclusive(lock, blocking=False)
+        except OSError:  # refused, not contended (a file system without locks)
+            break
+        if taken:
             disable_profile_picker(profile_dir)
             if url:
                 allow_window_management(profile_dir, brand_slug(), url)
@@ -1154,13 +1159,16 @@ def _probe(command: list[str], timeout: float) -> subprocess.CompletedProcess[st
 
     The probes of a sweep (:func:`sweep_windowless_app`) share the time
     the sweep has: each gets what is left of it, and none is started
-    once it is over.
+    once it is over.  Bytes of the output that are no UTF-8 (``ps``
+    lists the command line of every process) read as U+FFFD.
     """
     timeout = min(timeout, getattr(_sweep, "deadline", math.inf) - time.monotonic())
     if timeout <= 0:
         return None
     try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=timeout
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
 

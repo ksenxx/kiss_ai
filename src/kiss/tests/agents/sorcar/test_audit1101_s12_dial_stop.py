@@ -39,6 +39,7 @@ socket open with nobody to close it: the dial now hangs it up.
 from __future__ import annotations
 
 import inspect
+import os
 import socket
 import ssl
 import sys
@@ -84,6 +85,77 @@ def _parked_in(ident: int, code: CodeType) -> bool:
     return False
 
 
+def _shut_down(ws: ClientConnection) -> bool:
+    """Whether *ws*'s connection is closed or shut down, looked at without any of its locks.
+
+    A mutex of the socket a Stop left held (CPython 3.14) keeps its
+    reader from ever closing it; the test never releases a lock it
+    cannot know nobody holds.  A send of nothing, on a copy of the
+    descriptor, fails on a shut-down connection and moves no byte on
+    a live one.  A descriptor that changed between the look and the copy
+    was closed (and may since name another socket): that counts as shut.
+    """
+    fd = ws.socket.fileno()
+    try:
+        raw = socket.socket(fileno=os.dup(fd))
+    except OSError:  # the reader closed the socket
+        return True
+    with raw:
+        if ws.socket.fileno() != fd:
+            return True
+        try:
+            raw.send(b"")
+        except OSError:
+            return True
+    return False
+
+
+class _AuthWait:
+    """A *matching* of :class:`Pause`: hold the auth wait, noting its socket and thread."""
+
+    def __init__(self) -> None:
+        self.sockets: list[ClientConnection] = []
+        self.readers: list[int] = []  # the thread that reads the daemon's answer
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        """Note the waiting socket and thread, and hold the thread."""
+        self.sockets.append(frame_locals["ws"])
+        self.readers.append(threading.get_ident())
+        return True
+
+    def close(self) -> None:
+        """Shut the sockets noted down: a failing run must end, not hang on their locks."""
+        for ws in self.sockets:
+            local_endpoint.hang_up(ws)
+
+
+def _stop_in_the_auth_receive(
+    recv_auth_reply: CodeType, worker: threading.Thread, auth: _AuthWait,
+) -> None:
+    """Stop *worker* as its auth receive waits for the frame mutex; its socket must close.
+
+    The handshake is held after the auth frame went out, while the
+    reply is awaited: the socket is open and nobody's yet.
+    """
+    with Pause(recv_auth_reply, auth) as held:
+        worker.start()
+        assert held.paused.wait(30), "the auth wait was not reached"
+        ws = auth.sockets[0]
+        mutex = ws.recv_messages.mutex
+        assert mutex.acquire(timeout=10)
+    try:
+        assert _parked_in(auth.readers[0], type(ws.recv_messages).get.__code__)
+        assert inject_keyboard_interrupt(worker.ident or 0) == 1
+    finally:
+        mutex.release()
+    worker.join(10)
+    assert not worker.is_alive(), "the Stop left the client blocked"
+    ws.recv_events_thread.join(10)
+    assert ws.state.name == "CLOSED"
+    assert not ws.recv_events_thread.is_alive()
+    assert not mutex.locked()
+
+
 def test_stop_while_waiting_for_auth_ok_closes_the_socket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -93,8 +165,7 @@ def test_stop_while_waiting_for_auth_ok_closes_the_socket(
     """
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "local"))
     daemon = start_remote_daemon(tmp_path / "remote", password="pw", env={"HOME": str(tmp_path)})
-    sockets: list[ClientConnection] = []
-    readers: list[int] = []  # the thread that reads the daemon's answer
+    auth = _AuthWait()
     outcome: dict[str, Any] = {}
     try:
         machine = mach.add_and_introduce("box", daemon.url, "pw").machine
@@ -108,42 +179,16 @@ def test_stop_while_waiting_for_auth_ok_closes_the_socket(
             finally:
                 link.close()
 
-        def capture_auth_wait(frame_locals: dict[str, Any]) -> bool:
-            sockets.append(frame_locals["ws"])
-            readers.append(threading.get_ident())
-            return True
-
         worker = threading.Thread(target=requester, name=REQUESTER, daemon=True)
-        # Hold the handshake after the auth frame went out, while the
-        # reply is awaited: the socket is open and nobody's yet.
-        with Pause(mach.recv_auth_reply.__code__, capture_auth_wait) as held:
-            worker.start()
-            assert held.paused.wait(30), "the auth wait was not reached"
-            ws = sockets[0]
-            mutex = ws.recv_messages.mutex
-            assert mutex.acquire(timeout=10)
-        try:
-            assert _parked_in(readers[0], type(ws.recv_messages).get.__code__)
-            assert inject_keyboard_interrupt(worker.ident or 0) == 1
-        finally:
-            mutex.release()
-        worker.join(10)
-        assert not worker.is_alive(), "the Stop left the requester blocked"
+        _stop_in_the_auth_receive(mach.recv_auth_reply.__code__, worker, auth)
         assert outcome == {"error": "KeyboardInterrupt"}
         assert link._ws is None
-        ws.recv_events_thread.join(10)
-        assert ws.state.name == "CLOSED"
-        assert not ws.recv_events_thread.is_alive()
-        assert not mutex.locked()
         # The link re-connects at once afterwards: a Stop is no machine
         # failure, so it started no back-off.
         assert link.request({"type": "ping"}, "pong")["type"] == "pong"
         link.close()
     finally:
-        for ws in sockets:
-            if ws.recv_messages.mutex.locked():  # the leak: a failing run must end, not hang
-                ws.recv_messages.mutex.release()
-            ws.close()
+        auth.close()
         mach.close_links()
         daemon.stop()
 
@@ -295,8 +340,7 @@ def test_stop_while_a_local_client_waits_for_auth_ok_closes_the_socket(
     """
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "local"))
     daemon = start_remote_daemon(tmp_path / "remote", env={"HOME": str(tmp_path)})
-    sockets: list[ClientConnection] = []
-    readers: list[int] = []  # the thread that reads the daemon's answer
+    auth = _AuthWait()
     outcome: dict[str, Any] = {}
     try:
         endpoint_file = daemon.home / local_endpoint.LOCAL_ENDPOINT_FILE
@@ -307,43 +351,12 @@ def test_stop_while_a_local_client_waits_for_auth_ok_closes_the_socket(
             except BaseException as exc:
                 outcome["error"] = type(exc).__name__
 
-        def capture_auth_wait(frame_locals: dict[str, Any]) -> bool:
-            sockets.append(frame_locals["ws"])
-            readers.append(threading.get_ident())
-            return True
-
         worker = threading.Thread(target=client, name=REQUESTER, daemon=True)
-        with Pause(local_endpoint.recv_auth_reply.__code__, capture_auth_wait) as held:
-            worker.start()
-            assert held.paused.wait(30), "the auth wait was not reached"
-            ws = sockets[0]
-            mutex = ws.recv_messages.mutex
-            assert mutex.acquire(timeout=10)
-        try:
-            assert _parked_in(readers[0], type(ws.recv_messages).get.__code__)
-            assert inject_keyboard_interrupt(worker.ident or 0) == 1
-        finally:
-            mutex.release()
-        worker.join(10)
-        assert not worker.is_alive(), "the Stop left the client blocked"
+        _stop_in_the_auth_receive(local_endpoint.recv_auth_reply.__code__, worker, auth)
         assert outcome == {"error": "KeyboardInterrupt"}
-        ws.recv_events_thread.join(10)
-        assert ws.state.name == "CLOSED"
-        assert not ws.recv_events_thread.is_alive()
-        assert not mutex.locked()
     finally:
-        for ws in sockets:
-            if ws.recv_messages.mutex.locked():  # the leak: a failing run must end, not hang
-                ws.recv_messages.mutex.release()
-            ws.close()
+        auth.close()
         daemon.stop()
-
-
-def _release_held(ws: ClientConnection) -> None:
-    """Release the mutexes of *ws* that a Stop left held (CPython 3.14, see the test above)."""
-    for mutex in (ws.recv_messages.mutex, ws.protocol_mutex):
-        if mutex.locked():
-            mutex.release()
 
 
 @pytest.fixture
@@ -361,8 +374,7 @@ def kept(
         try:
             yield link, ws
         finally:
-            _release_held(ws)  # a failing run must end, not hang
-            ws.close()
+            local_endpoint.hang_up(ws)  # a failing run must end, not hang on its locks
             link.close()
     finally:
         mach.close_links()
@@ -404,13 +416,7 @@ def _assert_the_stop_cost_the_link_that_socket_only(
     """*link* forgot *ws*, shut it down and backed nothing off; its next ping ends in *then*."""
     assert link._ws is None, "the link kept the socket the Stop cut short"
     assert link._health == mach.LinkHealth(), "a Stop is no failure of the machine"
-    ws.recv_events_thread.join(1)
-    if ws.recv_events_thread.is_alive():
-        # The Stop left a mutex of the socket held, and its reader waits for
-        # it: released, the reader shows whether its connection was shut down.
-        _release_held(ws)
-        ws.recv_events_thread.join(10)
-    assert not ws.recv_events_thread.is_alive(), "the socket the link forgot stayed connected"
+    assert _shut_down(ws), "the socket the link forgot stayed connected"
     later: dict[str, Any] = {}
     after = threading.Thread(target=_ping, args=(link, "pong", 5.0, later), daemon=True)
     after.start()

@@ -20,20 +20,19 @@ The daemon is real (local transport, fake PyPI endpoint, a stub
 from __future__ import annotations
 
 import asyncio
-import errno
 import json
 import os
 import time
-import unittest
 from pathlib import Path
 
-from kiss.server.install_problems import NOTICE_DAYS, PROBLEMS_FILE
+from kiss.server.install_problems import NOTICE_DAYS, install_problems_notice
 from kiss.server.vscode_retired import (
     NOTICE_ID,
     VSCODE_RETIRED_DISMISSED,
     VSCODE_RETIRED_FLAG,
 )
 from kiss.tests.local_ws import LocalReader, LocalWriter
+from kiss.tests.server.pause import Pause, any_call
 from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
 
 INSTALL_SH = """#!/bin/bash
@@ -145,16 +144,21 @@ class TestVscodeRetired(_UpdateCheckTestBase):
         self._writers.append(writer_b)
         await self._send_ready(writer_b, "tab-b")
         await self._wait_for_event(reader_b, "tabs_state")
-        # Window A ticks "Do not show this again".
+        # Window A ticks "Do not show this again", and pings right behind it.
         writer_a.write(
             json.dumps({"type": "dismissNotice", "id": NOTICE_ID}).encode("utf-8") + b"\n"
+            + json.dumps({"type": "ping"}).encode("utf-8") + b"\n"
         )
         await writer_a.drain()
-        # Both windows get the close for that toast...
-        for reader in (reader_a, reader_b):
-            close = await self._wait_for_event(reader, "notification")
+        # Both windows get the close for that toast, window A before the
+        # answer to its ping: what a command said to its window comes
+        # before the ``pong`` of a ``ping`` sent after the command...
+        answer = await self._events_until(reader_a, "pong")
+        closes = [ev for ev in answer if ev.get("type") == "notification"]
+        closes.append(await self._wait_for_event(reader_b, "notification"))
+        for close in closes:
             close.pop("ts", None)
-            self.assertEqual(close, {"type": "notification", "id": NOTICE_ID, "close": True})
+        self.assertEqual(closes, [{"type": "notification", "id": NOTICE_ID, "close": True}] * 2)
         # ...the choice is on disk...
         marker = self.home / VSCODE_RETIRED_DISMISSED
         self.assertTrue(marker.is_file())
@@ -165,100 +169,69 @@ class TestVscodeRetired(_UpdateCheckTestBase):
         (self.home / VSCODE_RETIRED_FLAG).write_text("2026-10-16T00:00:00Z\n")
         self.assertEqual(self._notices(await self._ready_events()), [])
 
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "the scheduling barrier is a named pipe")
     async def test_a_ready_under_way_does_not_bring_a_dismissed_notice_back(self) -> None:
         """A ``ready`` that read the markers before the dismissal sends no notice after its close.
 
-        The page recreates a toast it is sent after the ``close``.  The
-        barrier holding window B's ``ready`` between its look at the
-        dismissal marker and its sends is a real named pipe: the
-        bootstrap worker reads ``.install-problems`` right after that
-        look, and opening a pipe blocks until the other end is opened.
+        The page recreates a toast it is sent after the ``close``.
+        Window B's ``ready`` is held between its look at the dismissal
+        marker and its sends: at the read of ``.install-problems``,
+        which the bootstrap worker makes right after that look.
         """
         (self.home / VSCODE_RETIRED_FLAG).write_text("2026-10-15T00:00:00Z\n")
         reader_a, writer_a = await self._connect_local()
         self._writers.append(writer_a)
         await self._send_ready(writer_a, "tab-a")
         await self._wait_for_event(reader_a, "tabs_state")
-        pipe = self.home / PROBLEMS_FILE
-        os.mkfifo(pipe)
-        try:
-            reader_b, writer_b = await self._connect_local()
-            self._writers.append(writer_b)
-            await self._send_ready(writer_b, "tab-b")
-            barrier = await self._write_end_once_read(pipe)
-            try:
-                # Window B's ready is parked with the notice in hand; A dismisses it.
-                writer_a.write(
-                    json.dumps({"type": "dismissNotice", "id": NOTICE_ID}).encode("utf-8") + b"\n"
-                )
-                await writer_a.drain()
-                closed = await self._wait_for_event(reader_a, "notification")
-                self.assertIs(closed.get("close"), True)  # the close went out to every window
-            finally:
-                os.close(barrier)  # end of file: no install problems, B's ready goes on
-            # The bootstrap events go out in one step (tipsData, then the
-            # notice): the tabs_state after them ends B's answer.
-            events = await self._events_until(reader_b, "tipsData")
-            events += await self._events_until(reader_b, "tabs_state")
-        finally:
-            # No worker may stay parked on the pipe: both ends, then gone.
-            both_ends = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
-            pipe.unlink()
-            os.close(both_ends)
+        with Pause(install_problems_notice.__code__, any_call) as read:
+            reader_b = await self._ready_held_at(read)
+            # Window B's ready is parked with the notice in hand; A dismisses it.
+            writer_a.write(
+                json.dumps({"type": "dismissNotice", "id": NOTICE_ID}).encode("utf-8") + b"\n"
+            )
+            await writer_a.drain()
+            closed = await self._wait_for_event(reader_a, "notification")
+            self.assertIs(closed.get("close"), True)  # the close went out to every window
+        # The bootstrap events go out in one step (tipsData, then the
+        # notice): the tabs_state after them ends B's answer.
+        events = await self._events_until(reader_b, "tipsData")
+        events += await self._events_until(reader_b, "tabs_state")
         notices = self._notices(events)
         for notice in notices:
             notice.pop("ts", None)
         self.assertEqual(notices, [{"type": "notification", "id": NOTICE_ID, "close": True}])
 
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "the scheduling barrier is a named pipe")
     async def test_a_ready_under_way_does_not_send_an_older_promptlet_list_last(self) -> None:
         """A promptlet another window adds during a ``ready`` stays in that page's Inject panel.
 
         The panel shows the last ``tricksData`` it was sent.  Window B's
-        ``ready`` is held at the same pipe while window A adds a
+        ``ready`` is held at the same read while window A adds a
         promptlet, whose list goes to every window.
         """
         reader_a, writer_a = await self._connect_local()
         self._writers.append(writer_a)
         await self._send_ready(writer_a, "tab-a")
         await self._wait_for_event(reader_a, "tabs_state")
-        pipe = self.home / PROBLEMS_FILE
-        os.mkfifo(pipe)
-        try:
-            reader_b, writer_b = await self._connect_local()
-            self._writers.append(writer_b)
-            await self._send_ready(writer_b, "tab-b")
-            barrier = await self._write_end_once_read(pipe)
-            try:
-                writer_a.write(
-                    json.dumps({"type": "addTrick", "text": "Added meanwhile."}).encode("utf-8")
-                    + b"\n"
-                )
-                await writer_a.drain()
-                await self._wait_for_event(reader_a, "tricksData")
-            finally:
-                os.close(barrier)
-            events = await self._events_until(reader_b, "tipsData")
-        finally:
-            both_ends = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
-            pipe.unlink()
-            os.close(both_ends)
+        with Pause(install_problems_notice.__code__, any_call) as read:
+            reader_b = await self._ready_held_at(read)
+            writer_a.write(
+                json.dumps({"type": "addTrick", "text": "Added meanwhile."}).encode("utf-8")
+                + b"\n"
+            )
+            await writer_a.drain()
+            await self._wait_for_event(reader_a, "tricksData")
+        events = await self._events_until(reader_b, "tipsData")
         lists = [ev["tricks"] for ev in events if ev.get("type") == "tricksData"]
         last = lists[-1]
         assert isinstance(last, list)
         self.assertIn("Added meanwhile.", last, lists)
 
-    async def _write_end_once_read(self, pipe: Path) -> int:
-        """Open *pipe* for writing once a reader waits on it; return the descriptor."""
-        deadline = asyncio.get_running_loop().time() + 10
-        while True:
-            try:
-                return os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
-            except OSError as exc:  # ENXIO: nobody reads it yet
-                self.assertEqual(exc.errno, errno.ENXIO)
-            self.assertLess(asyncio.get_running_loop().time(), deadline, "no ready read the pipe")
-            await asyncio.sleep(0.02)
+    async def _ready_held_at(self, read: Pause) -> LocalReader:
+        """Connect window B and send its ``ready``; return its reader once *read* holds it."""
+        reader, writer = await self._connect_local()
+        self._writers.append(writer)
+        await self._send_ready(writer, "tab-b")
+        self.assertTrue(await asyncio.to_thread(read.paused.wait, 30), "no ready read the record")
+        return reader
 
     async def test_dismiss_notice_ignores_other_ids(self) -> None:
         (self.home / VSCODE_RETIRED_FLAG).write_text("2026-10-15T00:00:00Z\n")
@@ -271,11 +244,11 @@ class TestVscodeRetired(_UpdateCheckTestBase):
             + b"\n"
         )
         await writer.drain()
-        # No marker, no close: the next ping answer arrives first.
+        # No marker, no close: nothing but other events comes before the ping's answer.
         writer.write(json.dumps({"type": "ping"}).encode("utf-8") + b"\n")
         await writer.drain()
-        line = await asyncio.wait_for(reader.readline(), timeout=5.0)
-        self.assertNotEqual(json.loads(line.decode("utf-8")).get("type"), "notification")
+        events = await self._events_until(reader, "pong")
+        self.assertEqual([ev for ev in events if ev.get("type") == "notification"], [])
         self.assertFalse((self.home / VSCODE_RETIRED_DISMISSED).exists())
         self.assertEqual(len(self._notices(await self._ready_events())), 1)
 

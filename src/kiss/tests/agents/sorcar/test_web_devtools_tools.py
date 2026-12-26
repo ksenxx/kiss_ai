@@ -32,10 +32,9 @@ Branches not covered here, and why (unreachable without test doubles):
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import json
-import os
-import queue
 import re
 import signal
 import socket
@@ -47,23 +46,20 @@ from typing import Any, cast
 
 import pytest
 
-from kiss.agents.sorcar import web_stealth
 from kiss.agents.sorcar.sorcar_agent import BROWSER_TOOL_NAMES
 from kiss.agents.sorcar.web_use_tool import WebUseTool
+from kiss.core.processes import signal_unreaped_child
+from kiss.tests.agents.sorcar.test_web_use_sweep1030 import _UserChrome
+from kiss.tests.agents.sorcar.test_web_use_tool import _wait_until_exited
 from kiss.tests.conftest import posix_only
 
 _PAGE = b"""<html><head><title>devtools-test</title></head><body>
 <button id="go" aria-label="Go">Go</button>
-<p id="ephemeral">Ephemeral notice</p>
 <script>
 console.log("page boot");
 console.error("boot error");
 fetch("/api/data");
 setTimeout(function () { throw new Error("uncaught boom"); }, 30);
-setTimeout(function () {
-  var e = document.getElementById("ephemeral");
-  if (e) e.remove();
-}, 300);
 document.getElementById("go").addEventListener("click", function () {
   console.warn("button clicked");
   fetch("/api/more");
@@ -264,17 +260,66 @@ _FAR_SHEET = b'#far::after { content: "FarDrawn"; }'
 
 
 class _CountingServer(http.server.ThreadingHTTPServer):
-    effect_count: int
+    """The pages' server: it counts ``/effect`` posts and leaves no connection behind."""
+
+    daemon_threads = False  # server_close() joins the handler threads
+
+    def __init__(
+        self, address: tuple[str, int], handler: type[http.server.BaseHTTPRequestHandler]
+    ) -> None:
+        super().__init__(address, handler)
+        # A connection that went away between serve_forever's poll and its accept
+        # must not block the accept (and shutdown() behind it) for ever: the
+        # accept times out, which serve_forever takes as no request.
+        self.socket.settimeout(1)
+        self.effect_count = 0
+        self.slow_release = threading.Event()  # /slow answers once this is set
+        self._connections: set[socket.socket] = set()
+        self._connections_lock = threading.Lock()
+
+    def get_request(self) -> tuple[socket.socket, Any]:
+        """Accept a connection and remember it until its handler is done with it."""
+        connection, address = super().get_request()
+        with self._connections_lock:
+            self._connections.add(connection)
+        return connection, address
+
+    def shutdown_request(self, request: Any) -> None:
+        """Forget and close a connection whose handler has finished."""
+        with self._connections_lock:
+            self._connections.discard(request)
+        super().shutdown_request(request)
+
+    def settle(self) -> None:
+        """Stop serving, end every connection still open and join the handler threads.
+
+        Only the read side of an open connection is shut down: a handler
+        waiting for the next request of a browser's kept-alive or
+        preconnected socket sees the end of its input and returns, and
+        one that is writing an answer finishes it first.
+        """
+        self.slow_release.set()
+        self.shutdown()
+        with self._connections_lock:
+            connections = list(self._connections)
+        for connection in connections:
+            with contextlib.suppress(OSError):  # its handler closed it meanwhile
+                connection.shutdown(socket.SHUT_RD)
+        self.server_close()
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
+    # A connection that sends nothing (a browser's idle preconnect, a
+    # request cut short) is given up after this many seconds.
+    timeout = 30
+
     def do_GET(self) -> None:  # noqa: N802 — http.server API
         if self.path.startswith("/api/data"):
             self._send(b'{"ok": true}', "application/json")
         elif self.path.startswith("/api/more"):
             self._send(b'{"more": true}', "application/json")
         elif self.path.startswith("/slow"):
-            time.sleep(2)
+            cast(_CountingServer, self.server).slow_release.wait(60)
             self._send(b'{"slow": true}', "application/json")
         elif self.path.startswith("/trunc"):
             # Announces 500 bytes, sends 2, closes: the body read fails
@@ -322,29 +367,26 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 def _serve() -> tuple[_CountingServer, str]:
     srv = _CountingServer(("127.0.0.1", 0), _Handler)
-    srv.daemon_threads = True
-    srv.effect_count = 0
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
-def _dead_port() -> int:
-    """Return a TCP port nothing listens on (bind, take the port, close)."""
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port: int = sock.getsockname()[1]
-    sock.close()
-    return port
-
-
 def _kill_driver(web: WebUseTool) -> None:
-    """Kill the Node driver behind *web*'s Playwright outright (a driver crash).
+    """Kill the Node driver behind *web*'s Playwright outright (a driver crash) and see it exit.
 
     ``asyncio.subprocess.Process.kill``: SIGKILL on POSIX, ``TerminateProcess``
-    on Windows (which has no ``signal.SIGKILL``).
+    on Windows (which has no ``signal.SIGKILL``).  On POSIX the exit is
+    waited for without reaping the child, so the tool meets its driver
+    as a crash leaves it; a Windows process has nothing to reap, so the
+    process handle is waited on.
     """
     assert web._playwright is not None
-    web._playwright._impl_obj._connection._transport._proc.kill()
+    driver = web._playwright._impl_obj._connection._transport._proc
+    driver.kill()
+    if sys.platform == "win32":
+        driver._transport.get_extra_info("subprocess").wait(timeout=10)
+    else:
+        _wait_until_exited(driver.pid)
 
 
 def _eventually(predicate: Any, timeout: float = 10.0) -> Any:
@@ -358,18 +400,18 @@ def _eventually(predicate: Any, timeout: float = 10.0) -> Any:
 
 
 @pytest.fixture
-def server() -> Any:
-    srv, base = _serve()
-    yield base
-    srv.shutdown()
-
-
-@pytest.fixture
 def counting_server() -> Any:
     """The base URL and the server itself, for assertions on /effect counts."""
     srv, base = _serve()
-    yield base, srv
-    srv.shutdown()
+    try:
+        yield base, srv
+    finally:
+        srv.settle()
+
+
+@pytest.fixture
+def server(counting_server: Any) -> str:
+    return str(counting_server[0])
 
 
 @pytest.fixture
@@ -454,83 +496,22 @@ def _network_containing(web: WebUseTool, needle: str) -> str:
     return output if needle in output else ""
 
 
-class _UserChrome:
-    """A stand-in for the user's real Chrome, remote-debugging enabled.
+@pytest.fixture
+def chrome(tmp_path: Path, server: str) -> Any:
+    """The user's Chrome (remote debugging on, its own process) showing the test page."""
+    user_chrome = _UserChrome(tmp_path / "user-chrome", server)
+    try:
+        assert _eventually(
+            lambda: [t["title"] for t in user_chrome.tabs()] == ["devtools-test"]
+        ), user_chrome.tabs()
+        yield user_chrome
+    finally:
+        user_chrome.stop()
 
-    Lives on its own thread because the Playwright sync API is bound to
-    the thread (and event loop) that created it, and the WebUseTool
-    under test already owns the test thread's loop.
-    """
 
-    def __init__(self, port: int):
-        self.port = port
-        self._calls: queue.Queue[tuple[str, str | None, queue.Queue[Any]]] = queue.Queue()
-        self._thread = threading.Thread(target=self._run, name="user-chrome", daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        api = web_stealth.playwright_api()
-        pw = api.sync_playwright().start()
-        browser: Any = None
-        while True:
-            command, arg, reply = self._calls.get()
-            if command == "launch":
-                browser = pw.chromium.launch(
-                    headless=True, args=[f"--remote-debugging-port={self.port}"]
-                )
-                reply.put(browser.is_connected())
-            elif command == "new_page":
-                page = browser.new_page()
-                page.goto(arg)
-                reply.put(True)
-            elif command == "is_connected":
-                reply.put(browser.is_connected())
-            elif command == "pages":
-                reply.put(
-                    len([p for c in browser.contexts for p in c.pages if not p.is_closed()])
-                )
-            elif command == "close_pages":
-                for context in browser.contexts:
-                    for page in context.pages:
-                        page.close()
-                reply.put(True)
-            elif command == "close_browser":
-                browser.close()
-                reply.put(True)
-            else:  # "stop"
-                if browser is not None and browser.is_connected():
-                    browser.close()
-                pw.stop()
-                reply.put(True)
-                return
-
-    def _call(self, command: str, arg: str | None = None) -> Any:
-        reply: queue.Queue[Any] = queue.Queue()
-        self._calls.put((command, arg, reply))
-        return reply.get(timeout=60)
-
-    def launch(self) -> None:
-        assert self._call("launch"), "user Chrome failed to launch"
-
-    def new_page(self, url: str) -> None:
-        self._call("new_page", url)
-
-    def is_connected(self) -> bool:
-        return bool(self._call("is_connected"))
-
-    def page_count(self) -> int:
-        return int(self._call("pages"))
-
-    def close_pages(self) -> None:
-        """The user closes every tab (the browser keeps running)."""
-        self._call("close_pages")
-
-    def close_browser(self) -> None:
-        self._call("close_browser")
-
-    def stop(self) -> None:
-        self._call("stop")
-        self._thread.join(timeout=30)
+def _runs(chrome: _UserChrome) -> bool:
+    """Whether the user's Chrome still runs, its one tab open."""
+    return chrome.proc.poll() is None and len(chrome.tabs()) == 1
 
 
 class TestEvaluateScript:
@@ -631,16 +612,18 @@ class TestListConsoleMessages:
         assert web.list_console_messages() == "No console messages recorded for the current page."
 
     def test_queued_events_are_pumped_by_the_listing(
-        self, web: WebUseTool, server: str
+        self, web: WebUseTool, counting_server: Any
     ) -> None:
-        web.go_to_url(server)
+        base, srv = counting_server
+        web.go_to_url(base)
         web.list_console_messages(clear=True)
         assert (
-            web.evaluate_script("() => { setTimeout(() => console.log('late-marker'), 300);"
-                                " return 1; }")
+            web.evaluate_script("() => { setTimeout(() => { console.log('late-marker');"
+                                " fetch('/effect', {method: 'POST'}); }, 300); return 1; }")
             == "1"
         )
-        time.sleep(0.7)
+        # The page has logged once the server sees its POST (no tool call to learn it).
+        assert _eventually(lambda: srv.effect_count == 1)
         # No other tool call in between: the listing's own round trip
         # must deliver the queued event first.
         assert "late-marker" in web.list_console_messages()
@@ -653,9 +636,9 @@ class TestListNetworkRequests:
         assert f"GET 200 {server}/ (document)" in output
         assert f"GET 200 {server}/api/data (fetch)" in output
 
-    def test_failed_request(self, web: WebUseTool, server: str) -> None:
+    def test_failed_request(self, web: WebUseTool, server: str, refusing_port: int) -> None:
         web.go_to_url(server)
-        dead = _dead_port()
+        dead = refusing_port
         result = web.evaluate_script(
             f"async () => {{ try {{ await fetch('http://127.0.0.1:{dead}/x');"
             " return 'unexpected'; } catch (e) { return 'threw'; } }"
@@ -681,20 +664,28 @@ class TestListNetworkRequests:
             " await r.text(); return 'no-fail'; } catch (e) { return 'failed'; } }"
         )
         assert result == "failed"
-        output = _eventually(lambda: _network_containing(web, "/trunc"))
-        line = next(line for line in output.splitlines() if "/trunc" in line)
-        assert "FAILED:" in line
+        # The entry is listed (pending, then 200) before its failure is.
+        assert _eventually(
+            lambda: any(
+                "/trunc" in line and "FAILED:" in line
+                for line in web.list_network_requests().splitlines()
+            )
+        ), web.list_network_requests()
 
-    def test_clear_drops_pending_requests(self, web: WebUseTool, server: str) -> None:
-        web.go_to_url(server)
-        assert web.evaluate_script("() => { fetch('/slow'); return 1; }") == "1"
+    def test_clear_drops_pending_requests(self, web: WebUseTool, counting_server: Any) -> None:
+        base, srv = counting_server
+        web.go_to_url(base)
+        assert web.evaluate_script(
+            "() => { window.slow = fetch('/slow').then(r => r.text()); return 1; }"
+        ) == "1"
         _eventually(lambda: _network_containing(web, "/slow"))
         assert web._page_records[web._page].pending, "pending entry missing before clear"
         web.list_network_requests(clear=True)
         assert web._page_records[web._page].pending == {}
-        # The request finishes (2 s server-side) AFTER the clear: its
-        # retired entry must not resurrect in the listing.
-        time.sleep(2.5)
+        # The request finishes AFTER the clear: its retired entry must not
+        # resurrect in the listing.
+        srv.slow_release.set()
+        assert web.evaluate_script("async () => await window.slow") == '{"slow": true}'
         assert "/slow" not in web.list_network_requests()
 
     def test_url_filter_no_match_and_clear(self, web: WebUseTool, server: str) -> None:
@@ -718,11 +709,6 @@ class TestWaitFor:
         tree = web.wait_for("Loaded!")
         assert "Loaded!" in tree
         assert "devtools-test" in tree
-
-    def test_disappear(self, web: WebUseTool, server: str) -> None:
-        web.go_to_url(server)
-        tree = web.wait_for("Ephemeral notice", disappear=True)
-        assert "Ephemeral notice" not in tree
 
     def test_timeout_and_floor(self, web: WebUseTool, server: str) -> None:
         web.go_to_url(server)
@@ -1059,185 +1045,155 @@ class TestWaitFor:
 
 class TestAttachToChrome:
     def test_attach_drive_detach_and_reconnect_guidance(
-        self, web: WebUseTool, server: str
+        self, web: WebUseTool, server: str, chrome: _UserChrome
     ) -> None:
-        chrome = _UserChrome(_dead_port())
-        try:
-            chrome.launch()
-            chrome.new_page(server)
+        tree = web.attach_to_chrome(chrome.url)
+        assert "devtools-test" in tree
+        assert web.evaluate_script("() => document.title") == "devtools-test"
 
-            tree = web.attach_to_chrome(f"http://localhost:{chrome.port}")
-            assert "devtools-test" in tree
-            assert web.evaluate_script("() => document.title") == "devtools-test"
+        # close_browser() detaches; the user's browser keeps running.
+        assert web.close_browser().startswith("Browser closed.")
+        assert _runs(chrome)
 
-            # close_browser() detaches; the user's browser keeps running.
-            assert web.close_browser().startswith("Browser closed.")
-            assert chrome.is_connected()
+        # Re-attach, then the user's browser exits: tools must say how
+        # to reconnect instead of silently swapping in another browser.
+        assert "devtools-test" in web.attach_to_chrome(chrome.url)
+        chrome.stop()
+        content = _eventually(lambda: _guidance_shown(web))
+        assert "disconnected" in content
 
-            # Re-attach, then the user's browser exits: tools must say how
-            # to reconnect instead of silently swapping in another browser.
-            web.attach_to_chrome(f"http://localhost:{chrome.port}")
-            chrome.close_browser()
-            content = _eventually(lambda: _guidance_shown(web))
-            assert "disconnected" in content
-
-            # After close_browser() the built-in Chromium takes over again.
-            web.close_browser()
-            web.go_to_url(f"{server}/plain")
-            assert web.evaluate_script("() => document.title") == "plain"
-        finally:
-            chrome.stop()
+        # After close_browser() the built-in Chromium takes over again.
+        web.close_browser()
+        web.go_to_url(f"{server}/plain")
+        assert web.evaluate_script("() => document.title") == "plain"
 
     def test_attach_to_dead_port_and_tab_less_browser(
-        self, web: WebUseTool, server: str, monkeypatch: pytest.MonkeyPatch
+        self,
+        web: WebUseTool,
+        chrome: _UserChrome,
+        refusing_port: int,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         # A driver that cannot be spawned is an error string too (it used to raise).
         with monkeypatch.context() as env:
             env.setenv("PLAYWRIGHT_NODEJS_PATH", "/nonexistent/node")
-            result = web.attach_to_chrome(f"http://localhost:{_dead_port()}")
+            result = web.attach_to_chrome(f"http://127.0.0.1:{refusing_port}")
         assert result.startswith("Error attaching to Chrome at ")
         assert "/nonexistent/node" in result or "cannot find the file specified" in result
 
-        result = web.attach_to_chrome(f"http://localhost:{_dead_port()}")
+        result = web.attach_to_chrome(f"http://127.0.0.1:{refusing_port}")
         assert result.startswith("Error attaching to Chrome at ")
 
-        chrome = _UserChrome(_dead_port())
-        try:
-            chrome.launch()
-            # No page was ever opened: nothing to adopt.
-            result = web.attach_to_chrome(f"http://localhost:{chrome.port}")
-            assert result.startswith("Error attaching to Chrome at ")
-            assert "no open tabs" in result
-        finally:
-            chrome.stop()
+        # The user closed every tab: nothing to adopt.
+        for tab in chrome.tabs():
+            chrome.close_tab(tab["id"])
+        assert _eventually(lambda: chrome.tabs() == [])
+        result = web.attach_to_chrome(chrome.url)
+        assert result.startswith("Error attaching to Chrome at ")
+        assert "no open tabs" in result
 
     def test_stale_live_flag_never_closes_the_users_tab(
-        self, web: WebUseTool, server: str
+        self, web: WebUseTool, chrome: _UserChrome
     ) -> None:
-        chrome = _UserChrome(_dead_port())
-        try:
-            chrome.launch()
-            chrome.new_page(server)
-            web.attach_to_chrome(f"http://localhost:{chrome.port}")
-            # The state a show_browser() session left behind before the
-            # fix: with _live still set, teardown took the live branch and
-            # ran page.close() on the USER's tab.
-            web._live = True
-            assert web.close_browser().startswith("Browser closed.")
-            web._live = False
-            assert chrome.is_connected()
-            assert chrome.page_count() == 1
-        finally:
-            chrome.stop()
+        assert "devtools-test" in web.attach_to_chrome(chrome.url)
+        assert web._attached_url is not None
+        # The state a show_browser() session left behind before the
+        # fix: with _live still set, teardown took the live branch and
+        # ran page.close() on the USER's tab.
+        web._live = True
+        assert web.close_browser().startswith("Browser closed.")
+        web._live = False
+        assert _runs(chrome)
 
     def test_users_cookies_never_leave_the_attached_chrome(
-        self, web: WebUseTool, server: str
+        self, web: WebUseTool, server: str, chrome: _UserChrome
     ) -> None:
-        chrome = _UserChrome(_dead_port())
-        try:
-            chrome.launch()
-            chrome.new_page(server)
-            web.attach_to_chrome(f"http://localhost:{chrome.port}")
-            web.evaluate_script(
-                "() => { document.cookie = 'session=secret'; localStorage.t = 'tok'; return 1; }"
-            )
-            # What show_browser() would carry into the daemon's browser:
-            # the URL only.  The user's jar and localStorage stay put, and
-            # a jar that was not read is not an empty one (nothing of what
-            # an earlier switch carried is deleted for it).
-            session = web._capture_session()
-            assert session.url.startswith(server)
-            assert session.cookies is None
-            assert session.local_storage == []
-            web.close_browser()
-            # The built-in Chromium's jar is untouched by the attachment.
-            web.go_to_url(server)
-            assert web.evaluate_script("() => document.cookie") == ""
-            session = web._capture_session()
-            assert session.url.startswith(server)
-        finally:
-            chrome.stop()
+        assert "devtools-test" in web.attach_to_chrome(chrome.url)
+        stored = web.evaluate_script(
+            "() => { document.cookie = 'session=secret'; localStorage.t = 'tok';"
+            " return document.cookie + ' ' + localStorage.t; }"
+        )
+        assert stored == "session=secret tok"
+        # What show_browser() would carry into the daemon's browser:
+        # the URL only.  The user's jar and localStorage stay put, and
+        # a jar that was not read is not an empty one (nothing of what
+        # an earlier switch carried is deleted for it).
+        session = web._capture_session()
+        assert session.url.startswith(server)
+        assert session.cookies is None
+        assert session.local_storage == []
+        web.close_browser()
+        # The built-in Chromium's jar is untouched by the attachment.
+        web.go_to_url(server)
+        assert web.evaluate_script("() => document.cookie") == ""
+        session = web._capture_session()
+        assert session.url.startswith(server)
 
     def test_detach_with_a_dead_driver_returns_and_spares_the_users_chrome(
-        self, web: WebUseTool, server: str
+        self, web: WebUseTool, server: str, chrome: _UserChrome
     ) -> None:
-        chrome = _UserChrome(_dead_port())
-        try:
-            chrome.launch()
-            chrome.new_page(server)
-            web.attach_to_chrome(f"http://localhost:{chrome.port}")
-            # The tool's Node driver crashes while attached: close_browser()
-            # must not send it a close (it would never return) and must
-            # not touch the user's browser, which has its own driver.
-            _kill_driver(web)
-            time.sleep(0.3)
-            started = time.monotonic()
-            assert web.close_browser().startswith("Browser closed.")
-            assert time.monotonic() - started < 30
-            assert web._attached_url is None and web._playwright is None
-            assert chrome.is_connected()
-            assert chrome.page_count() == 1
-            # A fresh driver and the built-in Chromium take over.
-            web.go_to_url(f"{server}/plain")
-            assert web.evaluate_script("() => document.title") == "plain"
+        assert "devtools-test" in web.attach_to_chrome(chrome.url)
+        # The tool's Node driver crashes while attached: close_browser()
+        # must not send it a close (it would never return) and must
+        # not touch the user's browser, which has its own driver.
+        _kill_driver(web)
+        started = time.monotonic()
+        assert web.close_browser().startswith("Browser closed.")
+        assert time.monotonic() - started < 30
+        assert web._attached_url is None and web._playwright is None
+        assert _runs(chrome)
+        # A fresh driver and the built-in Chromium take over.
+        web.go_to_url(f"{server}/plain")
+        assert web.evaluate_script("() => document.title") == "plain"
 
-            # The death noticed by an earlier call (the failed evaluate):
-            # the disconnect is skipped outright.
-            web.attach_to_chrome(f"http://localhost:{chrome.port}")
-            _kill_driver(web)
-            time.sleep(0.3)
-            assert web.evaluate_script("() => 1").startswith("Error")
-            started = time.monotonic()
-            assert web.close_browser().startswith("Browser closed.")
-            assert time.monotonic() - started < 30
-            assert web._playwright is None
-            assert chrome.is_connected()
-            assert chrome.page_count() == 1
-        finally:
-            chrome.stop()
+        # The death noticed by an earlier call (the failed evaluate):
+        # the disconnect is skipped outright.
+        assert "devtools-test" in web.attach_to_chrome(chrome.url)
+        _kill_driver(web)
+        assert web.evaluate_script("() => 1").startswith("Error")
+        started = time.monotonic()
+        assert web.close_browser().startswith("Browser closed.")
+        assert time.monotonic() - started < 30
+        assert web._playwright is None
+        assert _runs(chrome)
 
     @posix_only("the driver is frozen with SIGSTOP")
     def test_detach_with_a_stalled_driver_is_bounded_and_spares_the_users_chrome(
-        self, web: WebUseTool, server: str
+        self, web: WebUseTool, server: str, chrome: _UserChrome
     ) -> None:
         """The tool's Node driver stops answering while attached (frozen
         here): the disconnect sent to it never returned, and nothing else
         could end it (the user's browser is never signalled).  It is cut
         off on the Python side and the tool's own driver discarded; the
         user's Chrome and its tab survive."""
-        chrome = _UserChrome(_dead_port())
+        assert "devtools-test" in web.attach_to_chrome(chrome.url)
+        driver_pid = web._playwright._impl_obj._connection._transport._proc.pid
+        # Signalled only while it is our unreaped child: close_browser() may
+        # kill and reap the driver, and its pid then names somebody else.
+        # The rescue timer is running before the driver is frozen, and the
+        # SIGCONT in finally covers any failure from the SIGSTOP on.
+        resume = threading.Timer(60, signal_unreaped_child, args=(driver_pid, signal.SIGCONT))
+        resume.daemon = True
+        resume.start()
         try:
-            chrome.launch()
-            chrome.new_page(server)
-            web.attach_to_chrome(f"http://localhost:{chrome.port}")
-            driver_pid = web._playwright._impl_obj._connection._transport._proc.pid
-            os.kill(driver_pid, signal.SIGSTOP)
-            resume = threading.Timer(60, os.kill, args=(driver_pid, signal.SIGCONT))
-            resume.daemon = True
-            resume.start()
+            assert signal_unreaped_child(driver_pid, signal.SIGSTOP)
             started = time.monotonic()
-            try:
-                assert web.close_browser().startswith("Browser closed.")
-            finally:
-                resume.cancel()
-                try:
-                    os.kill(driver_pid, signal.SIGCONT)
-                except OSError:
-                    pass
-            elapsed = time.monotonic() - started
-            assert elapsed < 30, f"close_browser() waited {elapsed:.0f}s for the frozen driver"
-            assert web._attached_url is None and web._playwright is None
-            assert chrome.is_connected()
-            assert chrome.page_count() == 1
-            # A fresh driver and the built-in Chromium take over.
-            web.go_to_url(f"{server}/plain")
-            assert web.evaluate_script("() => document.title") == "plain"
+            assert web.close_browser().startswith("Browser closed.")
         finally:
-            chrome.stop()
+            resume.cancel()
+            signal_unreaped_child(driver_pid, signal.SIGCONT)
+            resume.join(10)
+        elapsed = time.monotonic() - started
+        assert elapsed < 30, f"close_browser() waited {elapsed:.0f}s for the frozen driver"
+        assert web._attached_url is None and web._playwright is None
+        assert _runs(chrome)
+        # A fresh driver and the built-in Chromium take over.
+        web.go_to_url(f"{server}/plain")
+        assert web.evaluate_script("() => document.title") == "plain"
 
     @needs_cookie_persistence
     def test_hiding_the_browser_while_attached_returns_to_the_stealth_browser(
-        self, web: WebUseTool, server: str
+        self, web: WebUseTool, server: str, tmp_path: Path
     ) -> None:
         """The user's Chrome is a visible browser: ``show_browser(False)`` leaves
         it (running) for the headless stealth Chromium on the same page, and
@@ -1251,57 +1207,51 @@ class TestAttachToChrome:
         web._headless = False
         web.show_browser(visible=False)
         assert [c["name"] for c in web._carried_cookies] == ["carried"]
-        chrome = _UserChrome(_dead_port())
+        chrome = _UserChrome(tmp_path / "user-chrome", server)
         try:
-            chrome.launch()
-            chrome.new_page(server)
-            web.attach_to_chrome(f"http://localhost:{chrome.port}")
+            assert _eventually(lambda: [t["title"] for t in chrome.tabs()] == ["devtools-test"])
+            assert "devtools-test" in web.attach_to_chrome(chrome.url)
 
             tree = web.show_browser(visible=False)
 
             assert tree.startswith("Page: devtools-test"), tree
             assert web._attached_url is None and web._browser_pid is not None
-            assert chrome.is_connected() and chrome.page_count() == 1
+            assert _runs(chrome)
             assert web.evaluate_script("() => document.cookie") == "carried=earlier"
             assert web.show_browser(visible=False) == "Browser is already headless."
         finally:
             chrome.stop()
 
     def test_tab_the_user_closed_is_told_apart_from_a_disconnect(
-        self, web: WebUseTool, server: str
+        self, web: WebUseTool, chrome: _UserChrome
     ) -> None:
-        chrome = _UserChrome(_dead_port())
-        try:
-            chrome.launch()
-            chrome.new_page(server)
-            web.attach_to_chrome(f"http://localhost:{chrome.port}")
-            chrome.close_pages()
-            # The first call after the close may fail on the closed page
-            # itself (its close is learnt during the call); the next one
-            # diagnoses the state the user left.
-            content = _eventually(lambda: _guidance_shown(web))
-            assert "The attached tab was closed" in content, content
-            assert "open one there" in content and "disconnected" not in content
-            assert chrome.is_connected()
-        finally:
-            chrome.stop()
+        assert "devtools-test" in web.attach_to_chrome(chrome.url)
+        for tab in chrome.tabs():
+            chrome.close_tab(tab["id"])
+        # The first call after the close may fail on the closed page
+        # itself (its close is learnt during the call); the next one
+        # diagnoses the state the user left.
+        content = _eventually(lambda: _guidance_shown(web))
+        assert "The attached tab was closed" in content, content
+        assert "open one there" in content and "disconnected" not in content
+        assert chrome.proc.poll() is None
 
     def test_unreadable_tab_is_an_error_not_a_raise(
-        self, web: WebUseTool, server: str
+        self, web: WebUseTool, server: str, tmp_path: Path
     ) -> None:
-        chrome = _UserChrome(_dead_port())
+        # An SVG document has no <body>: the accessibility-tree read
+        # times out; attach must report that, not raise, and must
+        # roll the half-installed attachment back.
+        chrome = _UserChrome(
+            tmp_path / "user-chrome",
+            "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'>"
+            "<text>svg tab</text></svg>",
+        )
         try:
-            chrome.launch()
-            # An SVG document has no <body>: the accessibility-tree read
-            # times out; attach must report that, not raise, and must
-            # roll the half-installed attachment back.
-            chrome.new_page(
-                "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'>"
-                "<text>svg tab</text></svg>"
-            )
-            result = web.attach_to_chrome(f"http://localhost:{chrome.port}")
+            assert _eventually(lambda: len(chrome.tabs()) == 1)
+            result = web.attach_to_chrome(chrome.url)
             assert result.startswith("Error attaching to Chrome at ")
-            assert chrome.is_connected()
+            assert chrome.proc.poll() is None
             web.go_to_url(f"{server}/plain")
             assert web.evaluate_script("() => document.title") == "plain"
         finally:

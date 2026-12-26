@@ -12,6 +12,7 @@ loop-prevention and auth-header code paths against it.
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
 import threading
@@ -23,10 +24,6 @@ import pytest
 import requests
 
 import kiss.agents.third_party_agents.ntfy.ntfy_sea as ntfy_agent_mod
-from kiss.agents.third_party_agents._channel_agent_utils import (
-    config_file_lock,
-    write_private_file,
-)
 from kiss.agents.third_party_agents.ntfy.ntfy_sea import (
     NtfyAgent,
     NtfyChannelBackend,
@@ -119,9 +116,6 @@ class _NtfyHandler(RecordingHandler):
 def emulator() -> Iterator[_NtfyServer]:
     """Run a local ntfy emulator on a free port for the duration of a test."""
     yield from serve_recording(_NtfyHandler, _NtfyServer)
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 def _authenticated_agent(emulator: _NtfyServer, topic: str = "alerts", token: str = "") -> Any:
@@ -240,6 +234,14 @@ def test_cursor_of_an_older_version_serves_no_message_again(emulator: _NtfyServe
     # The agent's own tool still reads from that second on.
     listed = json.loads(agent._backend.poll_topic(since=legacy))
     assert [m["text"] for m in listed["messages"]] == ["handled", "new"]
+    # That second's messages are passed over however many outnumber the limit.
+    emulator.messages["alerts"] = [
+        {"id": f"same{n}", "time": 123, "event": "message", "topic": "alerts", "message": "old"}
+        for n in (1, 2, 3)
+    ] + [{"id": "later", "time": 124, "event": "message", "topic": "alerts", "message": "later"}]
+    messages, cursor = agent._backend.poll_messages("", "123", limit=2)
+    assert ([m["text"] for m in messages], cursor) == (["later"], "later")
+    assert agent._backend.poll_messages("", "123", limit=1)[0][0]["text"] == "later"
 
 
 def test_echo_tagged_messages_are_from_bot(emulator: _NtfyServer) -> None:
@@ -370,17 +372,41 @@ def test_messages_of_one_second_get_a_chat_each(emulator: _NtfyServer) -> None:
     assert cursor == "ev2"
 
 
-def test_token_scrub_waits_for_a_save_under_way() -> None:
-    """The scrub reads the config under its lock: a save made meanwhile is not replaced."""
-    _config.save({"topic": "before", "token": "old"})
-    scrub = threading.Thread(target=ntfy_agent_mod._scrub_config_token)
-    with config_file_lock(_config.path):  # another agent, in the middle of its save
-        scrub.start()
-        scrub.join(0.5)
-        assert scrub.is_alive()
-        write_private_file(_config.path, json.dumps({"topic": "after", "token": "new"}))
-    scrub.join(10)
-    assert json.loads(_config.path.read_text()) == {"topic": "after"}
+def test_publish_during_a_sign_in_sends_one_configuration(emulator: _NtfyServer) -> None:
+    """A publish that a sign-in overtakes sends the old topic and token or the new, never a mix.
+
+    The publish is held before each of its lines in turn while the
+    backend is signed in to another topic with another token.
+    """
+    from kiss.tests.server.pause import LineStep
+
+    agent = NtfyAgent()
+    sign_in = tools_by_name(agent)["authenticate_ntfy"]
+    step = 0
+    while True:
+        assert json.loads(sign_in("alerts", server=emulator.base_url, token="old"))["ok"]
+        emulator.messages.clear()
+        emulator.auth_headers.clear()
+        hold = LineStep(step, NtfyChannelBackend.publish_notification.__code__)
+        note = functools.partial(agent._backend.publish_notification, "note")
+        publish = threading.Thread(target=hold.run, args=(note,), daemon=True)
+        publish.start()
+        try:
+            assert hold.held.wait(10)
+            assert json.loads(sign_in("other", server=emulator.base_url, token="new"))["ok"]
+        finally:
+            hold.release()
+            # Longer than the client's 30-second request timeout.
+            publish.join(40)
+        assert not publish.is_alive(), "the publish never finished"
+        sent = [(topic, m["message"]) for topic, ms in emulator.messages.items() for m in ms]
+        assert (sent, emulator.auth_headers) in (
+            ([("alerts", "note")], ["Bearer old"]),
+            ([("other", "note")], ["Bearer new"]),
+        )
+        if not hold.reached:
+            break
+        step += 1
 
 
 def test_make_backend_exits_when_unconfigured() -> None:

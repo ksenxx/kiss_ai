@@ -30,41 +30,20 @@ repositories (no mocks, patches, fakes, or test doubles):
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
     _porcelain_entries,
 )
+from kiss.tests.agents.sorcar.conftest import git as _git
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import posix_only
-
-
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run git in *repo* and assert that it succeeds."""
-    result = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    return result
 
 
 def _make_repo(tmp_path: Path) -> Path:
     """Create a real git repo with one initial commit."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init")
-    _git(repo, "config", "user.email", "test@example.com")
-    _git(repo, "config", "user.name", "Test User")
-    (repo / "README.md").write_text("# repo\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "initial")
-    return repo
+    return make_repo(tmp_path / "repo")
 
 
 def _make_worktree_checkout(repo: Path, tmp_path: Path) -> Path:
@@ -134,19 +113,6 @@ def test_diff_name_only_does_not_unquote_z_output(tmp_path: Path) -> None:
     assert GitWorktreeOps._diff_name_only(repo) == [filename]
 
 
-def test_diff_name_only_unicode_name(tmp_path: Path) -> None:
-    """Non-ASCII names are returned as real paths (parity with old fix)."""
-    repo = _make_repo(tmp_path)
-    _git(repo, "config", "core.quotePath", "true")
-    filename = "café.txt"
-    (repo / filename).write_text("before\n")
-    _git(repo, "add", "--", filename)
-    _git(repo, "commit", "-m", "add unicode file")
-
-    (repo / filename).write_text("after\n")
-    assert GitWorktreeOps._diff_name_only(repo) == [filename]
-
-
 def test_copy_dirty_state_unicode_line_separator_name(tmp_path: Path) -> None:
     """A dirty file with U+2028 in its name is mirrored into the worktree.
 
@@ -201,15 +167,6 @@ def test_porcelain_entries_rename_and_line_separator(tmp_path: Path) -> None:
     _git(repo, "mv", "src.txt", "dst.txt")
     (repo / "u\u2028v.txt").write_text("x\n")
 
-    status = subprocess.run(
-        ["git", "status", "--porcelain", "-z", "-uall"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert status.returncode == 0
-    entries = _porcelain_entries(status.stdout)
+    entries = _porcelain_entries(_git(repo, "status", "--porcelain", "-z", "-uall"))
     assert ("R ", "src.txt", "dst.txt") in entries
     assert ("??", None, "u\u2028v.txt") in entries

@@ -32,7 +32,29 @@ const STRIP_BUTTONS = [
 ];
 // The tiles of the Apps tab (#meta-launcher) and the rows over the
 // Chats list, in document order.
-const APP_TILES = ['terminal-btn', 'browser-btn', 'office-btn'];
+const APP_TILES = [
+  'terminal-btn',
+  'browser-btn',
+  'documents-btn',
+  'presentations-btn',
+  'spreadsheets-btn',
+  'meetings-btn',
+  'drive-btn',
+  'calendar-btn',
+  'chat-btn',
+];
+// The apps added after the server's tiles in both editions: id and label.
+const CONTENT_APP_TILES = [
+  ['explorer-app-btn', 'Explorer'],
+  ['source-control-app-btn', 'Source Control'],
+  ['machines-app-btn', 'Machines'],
+  ['skills-app-btn', 'Skills'],
+  ['extensions-app-btn', 'Extensions'],
+  ['plugins-app-btn', 'Plugins'],
+  ['connectors-app-btn', 'Connectors'],
+  ['schedule-app-btn', 'Schedule'],
+  ['spend-app-btn', 'Spend'],
+];
 const CHATS_ROWS = ['new-chat-row', 'projects-row', 'settings-row'];
 
 // The pages made so far, for a suite's runner to close.
@@ -90,6 +112,7 @@ function buttonName(btn) {
 module.exports = {
   STRIP_BUTTONS,
   APP_TILES,
+  CONTENT_APP_TILES,
   CHATS_ROWS,
   windows,
   makeStripPage,

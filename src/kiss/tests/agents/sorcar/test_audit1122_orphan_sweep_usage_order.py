@@ -107,11 +107,12 @@ class TestOrphanSweepUsageOrder(unittest.TestCase):
     def test_last_usage_event_holds_a_charge_made_as_the_sweep_committed(self) -> None:
         seen: list[object] = []
         gap = _SweepGap(threading.Thread(target=_charge_late, args=(seen,), daemon=True))
+        previous = sys.getprofile()
         sys.setprofile(gap)
         try:
             self.assertEqual(th._recover_orphaned_tasks(set(), time.time()), 1)
         finally:
-            sys.setprofile(None)
+            sys.setprofile(previous)
         # The charge found the sweep's $2 committed, and ended before the sweep published.
         self.assertEqual(seen, [(12.0, 1200, 12)])
         self.assertFalse(gap.charge.is_alive())

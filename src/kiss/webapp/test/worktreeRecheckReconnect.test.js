@@ -49,8 +49,8 @@ function testReconnectReissuesPostWorktreeRecheck() {
   const {win, posted} = makePage();
   const discarded = path.join(tmpDir, 'discarded.txt');
   const merged = path.join(tmpDir, 'reports', 'merged.html');
-  fs.writeFileSync(discarded, 'x\n');
   try {
+    fs.writeFileSync(discarded, 'x\n');
     // Two links resolve to opposite verdicts: `discarded` exists (the
     // span is promoted to data-path), `merged` does not (the span is
     // demoted to data-path-missing).
@@ -115,10 +115,8 @@ function testReconnectReissuesPostWorktreeRecheck() {
       'the merged report must become clickable after the reconnect',
     );
   } finally {
-    fs.rmSync(discarded, {force: true});
-    fs.rmSync(path.dirname(merged), {recursive: true, force: true});
+    win.close();
   }
-  win.close();
   console.log('  ok - reconnect reissues the post-worktree recheck');
 }
 

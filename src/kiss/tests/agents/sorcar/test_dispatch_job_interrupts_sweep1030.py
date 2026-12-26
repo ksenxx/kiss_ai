@@ -78,8 +78,12 @@ def _job_kwargs(tmp_path: Path) -> dict[str, Any]:
 
 
 def _interrupted(call: Callable[[], object], trace: Any) -> bool:
-    """Run *call* on a worker thread traced by *trace*; return whether a Stop interrupted it."""
-    outcome: list[str] = []
+    """Run *call* on a worker thread traced by *trace*; return whether a Stop interrupted it.
+
+    Any other exception of *call* is re-raised here, so it fails the test
+    instead of reading as a sweep that ran to its end.
+    """
+    outcome: list[object] = []
 
     def body() -> None:
         sys.settrace(trace)
@@ -88,6 +92,8 @@ def _interrupted(call: Callable[[], object], trace: Any) -> bool:
             outcome.append("returned")
         except (KeyboardInterrupt, ToolCallInterrupted):
             outcome.append("interrupted")
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the test thread
+            outcome.append(exc)
         finally:
             sys.settrace(None)
 
@@ -95,7 +101,10 @@ def _interrupted(call: Callable[[], object], trace: Any) -> bool:
     worker.start()
     worker.join(60)
     assert not worker.is_alive()
-    return outcome == ["interrupted"]
+    assert len(outcome) == 1, outcome
+    if isinstance(outcome[0], BaseException):
+        raise outcome[0]
+    return outcome[0] == "interrupted"
 
 
 class _StopAtLine:
@@ -360,5 +369,7 @@ def test_a_stop_on_a_job_events_lock_leaves_the_lock_free(
         ended.join(5.0)
         assert not ended.is_alive(), "kill_jobs_of hung on the finished job's cancel"
     finally:
-        job.cancel.set()
+        # is_set() reads the flag without the lock a failed case may have stranded.
+        if not job.cancel.is_set():
+            job.cancel.set()
         agent_dispatch.forget_agent_job(job)

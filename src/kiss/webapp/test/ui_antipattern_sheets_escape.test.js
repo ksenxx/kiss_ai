@@ -9,7 +9,7 @@
 // button for Promptlets, whose own item is hidden with its menu); an inner
 // popup (promptlet editor, server-reset confirm) consumes Escape first,
 // and so do the composer's autocomplete, the list of a drop-down of
-// the bottom strip and the Connectors search box that holds a text,
+// the top strip and the Connectors search box that holds a text,
 // which the sheets no longer cover; both toggles expose their state
 // through aria-expanded.  Each test fails on the old code.
 'use strict';
@@ -132,36 +132,57 @@ async function main() {
     win.close();
   });
 
-  await test('the Connectors search box that holds a text consumes Escape; the settings stay open', () => {
+  await test('the composer\'s open "..." menu consumes Escape; the settings stay open', () => {
     const {win} = h.makePage();
-    const settingsRow = h.byId(win, 'settings-row');
-    h.click(win, settingsRow);
-    // The settings cover nothing: the Connectors tab beside them takes
-    // the typing.
-    const box = h.byId(win, 'meta-apps-query');
-    const type = text => {
-      box.focus();
-      box.value = text;
-      box.dispatchEvent(new win.Event('input', {bubbles: true}));
-    };
-    type('sl');
+    h.click(win, h.byId(win, 'settings-row'));
+    // The settings block nothing: the "..." button beside them takes
+    // the press, and its menu opens after them.
+    const moreBtn = h.byId(win, 'more-btn');
+    h.click(win, moreBtn);
+    assert.ok(isOpen(win, 'more-menu'), 'precondition: menu open');
+    assert.ok(isOpen(win, 'settings-panel'), 'precondition: sheet open');
+    win.document.querySelector('#more-menu .more-menu-item').focus();
     escape(win);
-    assert.strictEqual(box.value, '', 'Escape empties the box');
-    assert.strictEqual(win.document.activeElement, box);
+    assert.ok(!isOpen(win, 'more-menu'), 'Escape closes the menu');
+    assert.strictEqual(win.document.activeElement, moreBtn);
     assert.ok(isOpen(win, 'settings-panel'), 'the settings stay open');
     escape(win);
     assert.ok(!isOpen(win, 'settings-panel'), 'the next Escape closes them');
-    // Pressed elsewhere, the key is not the box's: the text stays.
-    h.click(win, settingsRow);
-    type('sl');
-    h.byId(win, 'settings-panel-close').focus();
-    escape(win);
-    assert.ok(!isOpen(win, 'settings-panel'), 'Escape closes the settings');
-    assert.strictEqual(box.value, 'sl');
     win.close();
   });
 
-  await test('the open list of a drop-down of the bottom strip consumes Escape; the settings stay open', async () => {
+  await test('the search box of the Connectors app or of the Apps subpanel that holds a text consumes Escape; the settings stay open', () => {
+    const {win} = h.makePage();
+    const settingsRow = h.byId(win, 'settings-row');
+    // The settings cover nothing: the Connectors tab and the side
+    // panel beside them take the typing.
+    for (const id of ['meta-apps-query', 'meta-launcher-query']) {
+      h.click(win, settingsRow);
+      const box = h.byId(win, id);
+      const type = text => {
+        box.focus();
+        box.value = text;
+        box.dispatchEvent(new win.Event('input', {bubbles: true}));
+      };
+      type('sl');
+      escape(win);
+      assert.strictEqual(box.value, '', 'Escape empties the box');
+      assert.strictEqual(win.document.activeElement, box);
+      assert.ok(isOpen(win, 'settings-panel'), 'the settings stay open');
+      escape(win);
+      assert.ok(!isOpen(win, 'settings-panel'), 'the next Escape closes them');
+      // Pressed elsewhere, the key is not the box's: the text stays.
+      h.click(win, settingsRow);
+      type('sl');
+      h.byId(win, 'settings-panel-close').focus();
+      escape(win);
+      assert.ok(!isOpen(win, 'settings-panel'), 'Escape closes the settings');
+      assert.strictEqual(box.value, 'sl');
+    }
+    win.close();
+  });
+
+  await test('the open list of a drop-down of the top strip consumes Escape; the settings stay open', async () => {
     // The wide page with the lists of the strip's drop-downs
     // (media/searchSelect.js, as chat.html loads it).
     const {win} = harness.makePage({
@@ -184,7 +205,7 @@ async function main() {
     await harness.flushMicrotasks();
     h.click(win, h.byId(win, 'settings-row'));
     assert.ok(isOpen(win, 'settings-panel'), 'precondition: sheet open');
-    // The settings cover nothing: the strip under the composer is in
+    // The settings cover nothing: the strip along the top of the window is in
     // reach, and the list of each of its drop-downs opens.
     for (const id of ['chat-workdir', 'chat-machine']) {
       const button = harness.stripButton(win, id);

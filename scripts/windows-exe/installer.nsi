@@ -16,9 +16,12 @@
 ;
 ; The payload (a copy of the sources, with install.sh) goes to
 ; %USERPROFILE%\.kiss\kiss_pkg, where the Mac package puts it too; then
-; setup.ps1 runs its install.sh with Git Bash.  Run with /S it installs
-; without showing a window and exits with a status other than 0 when
-; the install failed.
+; setup.ps1 runs its install.sh with Git Bash, a customer's install:
+; it deletes the payload once the app is installed.  The uninstaller is
+; written into that directory afterwards, and is what install.sh leaves
+; there in every later update (remove_source_tree).  Run with /S it
+; installs without showing a window and exits with a status other than
+; 0 when the install failed.
 
 Unicode true
 ManifestDPIAware true
@@ -92,12 +95,17 @@ Section "Install"
         Abort "${PRODUCT} could not be installed."
     ${EndIf}
 
+    ; install.sh has deleted the payload, and its directory where
+    ; nothing kept it open.
+    CreateDirectory "$INSTDIR"
     WriteUninstaller "$INSTDIR\uninstall.exe"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "KISS Sorcar"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://kisssorcar.github.io/"
-    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\scripts\windows-exe\kiss-sorcar.ico"
+    ; The uninstaller carries the app's icon (MUI_UNICON); the icon file
+    ; of the payload is gone.
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\uninstall.exe"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$PROFILE\.kiss\kiss"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
     WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'

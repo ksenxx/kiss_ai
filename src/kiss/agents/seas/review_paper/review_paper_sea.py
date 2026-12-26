@@ -367,7 +367,14 @@ _REVIEW_GATES: tuple[tuple[str, str, int, str], ...] = tuple(
         -1,
         "state what you checked and what you found",
     ),
-    ("markdown headings", r"(?m)^\s*#+\s*[A-Za-z]", 0, "plain-text headings on their own line"),
+    # ``[^\S\n]`` and not ``\s``: a run of empty lines (``_unwrap`` leaves one per absorbed
+    # line) is not rescanned from every line start, and a hit names its own line.
+    (
+        "markdown headings",
+        r"(?m)^[^\S\n]*#+[^\S\n]*[A-Za-z]",
+        0,
+        "plain-text headings on their own line",
+    ),
 )
 """The word gates of a review: the paper gates minus "draft talk", plus reviewer tells."""
 
@@ -507,7 +514,7 @@ def _unwrap(review: str, headings: tuple[str, ...] = _HEADINGS) -> str:
     absorbed become empty, so the ``L<n>`` numbers of the gates still point
     into the file.  Bullets and *headings* start their own paragraph.
     """
-    out: list[str] = []
+    out: list[list[str]] = []  # each line's pieces, joined once at the end, not per line
     head = -1
     for line in review.splitlines():
         if not line.strip() or _heading(line, headings):
@@ -515,11 +522,12 @@ def _unwrap(review: str, headings: tuple[str, ...] = _HEADINGS) -> str:
         elif head < 0 or _BULLET.match(line):
             head = len(out)
         else:
-            out[head] = f"{out[head].rstrip()} {line.strip()}"
-            out.append("")
+            out[head][-1] = out[head][-1].rstrip()
+            out[head].append(line.strip())
+            out.append([""])
             continue
-        out.append(line)
-    return "\n".join(out)
+        out.append([line])
+    return "\n".join(" ".join(pieces) for pieces in out)
 
 
 def _heading(line: str, headings: tuple[str, ...] = _HEADINGS) -> str | None:
@@ -551,11 +559,24 @@ def _parts(review: str, headings: tuple[str, ...] = _HEADINGS) -> dict[str, tupl
     return parts
 
 
-def _structure(review: str) -> list[str]:
-    """Return the structure gate lines: headings in order, summary length, bullets."""
-    parts = _parts(review)
-    present = [h for h in _HEADINGS if h in parts]
-    lines = _section("headings missing", [h for h in _HEADINGS if h not in parts], 0)
+def _heading_gates(
+    parts: dict[str, tuple[int, list[str]]], headings: tuple[str, ...], low: int, high: int
+) -> list[str]:
+    """Return the gate lines for missing and out-of-order *headings* and the Summary's length.
+
+    Args:
+        parts: The review split by ``_parts`` at *headings*.
+        headings: The headings the review must have, in order.
+        low: Fewest sentences the Summary may have.
+        high: Most sentences the Summary may have.
+
+    Returns:
+        The ``headings missing`` block, a ``headings out of order`` line when the
+        headings present are not in order, and a ``summary sentences`` line when the
+        Summary is present.
+    """
+    present = [h for h in headings if h in parts]
+    lines = _section("headings missing", [h for h in headings if h not in parts], 0)
     starts = [parts[h][0] for h in present]
     if starts != sorted(starts):
         where = ", ".join(f"{h} L{parts[h][0]}" for h in present)
@@ -563,7 +584,15 @@ def _structure(review: str) -> list[str]:
     if "Summary" in parts:
         text = " ".join(parts["Summary"][1]).strip()
         count = len([s for s in _SENTENCE_END.split(text) if s.strip()])
-        lines.append(f"summary sentences: {count} (2 to 3) {_verdict(2 <= count <= 3)}")
+        ok = low <= count <= high
+        lines.append(f"summary sentences: {count} ({low} to {high}) {_verdict(ok)}")
+    return lines
+
+
+def _structure(review: str) -> list[str]:
+    """Return the structure gate lines: headings in order, summary length, bullets."""
+    parts = _parts(review)
+    lines = _heading_gates(parts, _HEADINGS, 2, 3)
     for heading in ("Strengths", "Weaknesses"):
         if heading in parts:
             bullets = sum(1 for line in parts[heading][1] if _BULLET.match(line))
@@ -573,16 +602,16 @@ def _structure(review: str) -> list[str]:
         words = len(" ".join(parts["Detailed review"][1]).split())
         lines.append(f"detailed review words: {words} (at least 100) {_verdict(words >= 100)}")
     if "Scores" in parts:
-        missing = _unscored_dimensions("\n".join(parts["Scores"][1]))
+        missing = _unscored_dimensions("\n".join(parts["Scores"][1]), _DIMENSIONS)
         note = "one '<dimension>: N/10' line per dimension, N from 1 to 10"
         lines += _section("dimensions unscored", missing, 0, note)
     return lines
 
 
-def _unscored_dimensions(scores: str) -> list[str]:
-    """Return the dimensions without a ``<name>: N/10`` line, N in 1 to 10, in *scores*."""
+def _unscored_dimensions(scores: str, dimensions: tuple[str, ...]) -> list[str]:
+    """Return the *dimensions* without a ``<name>: N/10`` line, N in 1 to 10, in *scores*."""
     missing = []
-    for name in _DIMENSIONS:
+    for name in dimensions:
         found = re.search(rf"(?im)^\s*{re.escape(name)}\s*:\s*(\d{{1,2}})\s*/\s*10\b", scores)
         if found is None or not 1 <= int(found.group(1)) <= 10:
             missing.append(name)
@@ -631,20 +660,40 @@ def check_review(review_path: str, word_limit: int = DEFAULT_WORD_LIMIT) -> str:
     )
     proxy = "a rough proxy for the causal-evidence check"
     lines.append(f"evidence words: {len(evidence)} ({proxy}) {status}; {detail}")
-    # The word gates run on unwrapped paragraphs so a phrase split by a hard line
-    # break still counts; the line numbers name the paragraph's first line.
-    unwrapped = _unwrap(review)
+    lines += _text_gates(review, _HEADINGS, {}, "the paper")
+    lines.append(f"summary: {_failed_gates(lines[1:])} gate(s) failed")
+    return "\n".join(lines)
+
+
+def _text_gates(
+    review: str, headings: tuple[str, ...], notes: dict[str, str], source: str
+) -> list[str]:
+    """Return the word gates, duplicated sentences and non-ASCII lines of *review*.
+
+    The word gates run on unwrapped paragraphs so a phrase split by a hard line
+    break still counts; the line numbers name the paragraph's first line.
+
+    Args:
+        review: The text of the review.
+        headings: The review's headings, which start their own paragraph.
+        notes: Notes replacing those of ``_REVIEW_GATES``, by gate name.
+        source: What a non-ASCII line may quote (``the paper``).
+
+    Returns:
+        One ``_section`` block per gate.
+    """
+    unwrapped = _unwrap(review, headings)
+    lines: list[str] = []
     for name, pattern, limit, note in _REVIEW_GATES:
-        lines += _section(name, _hits(unwrapped, pattern), limit, note)
+        lines += _section(name, _hits(unwrapped, pattern), limit, notes.get(name, note))
     lines += _section("duplicated sentences", _duplicated_sentences(unwrapped), 0)
     non_ascii = [
         f"L{i}: {line.strip()[:100]}"
         for i, line in enumerate(review.splitlines(), 1)
         if any(ord(c) > 127 for c in line)
     ]
-    lines += _section("non-ASCII lines", non_ascii, -1, "plain ASCII unless quoting the paper")
-    lines.append(f"summary: {_failed_gates(lines[1:])} gate(s) failed")
-    return "\n".join(lines)
+    lines += _section("non-ASCII lines", non_ascii, -1, f"plain ASCII unless quoting {source}")
+    return lines
 
 
 DISPATCH_TIMEOUT_SECONDS = 7200

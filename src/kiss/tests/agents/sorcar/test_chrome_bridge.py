@@ -41,7 +41,8 @@ import threading
 import time
 import traceback
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ from websockets.client import ClientProtocol
 from websockets.exceptions import ConnectionClosed
 from websockets.frames import Frame, Opcode
 from websockets.sync.client import connect
+from websockets.sync.server import Server
 from websockets.uri import parse_uri
 
 from kiss.agents.sorcar import chrome_bridge, my_chrome
@@ -66,7 +68,7 @@ from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.user_config import load_config, save_config
-from kiss.tests.conftest import IS_WINDOWS, posix_only
+from kiss.tests.conftest import IS_WINDOWS, posix_only, source_pinned_env, wait_for
 from kiss.tests.lock_injection import inject
 
 _TINY_PNG_B64 = (
@@ -98,6 +100,9 @@ class ExtensionPeer:
     publish, so the pong to one ping is the sign; returning on ``hello_ok``
     let a ``bridge.call`` right after it find no connection.  A test that
     holds the publish back itself passes ``wait_published=False``.
+
+    A responder that fails (an assertion about the command) closes the
+    socket, which wakes the call at once, and :meth:`close` raises it.
     """
 
     def __init__(
@@ -108,28 +113,37 @@ class ExtensionPeer:
         wait_published: bool = True,
     ):
         self.ws = connect(f"ws://127.0.0.1:{port}")
-        challenge = json.loads(self.ws.recv(timeout=5))
-        assert challenge["type"] == "challenge"
-        nonce = challenge["nonce"]
-        self.ws.send(json.dumps(_hello(token, nonce)))
-        hello = json.loads(self.ws.recv(timeout=5))
-        assert hello["type"] == "hello_ok"
-        assert hello["proof"] == _proof(nonce, token)  # server proves itself too
         self.incoming: queue.Queue[Any] = queue.Queue()
+        self.failure: BaseException | None = None
         self._responder = responder
         self._published = threading.Event()
-        if wait_published:
-            self.ws.send(json.dumps({"type": "ping"}))
-        else:  # no ping of the constructor's: every pong is the test's own
-            self._published.set()
         self._thread = threading.Thread(target=self._pump, daemon=True)
-        self._thread.start()
-        assert self._published.wait(5), "the bridge never served this connection"
+        try:
+            challenge = json.loads(self.ws.recv(timeout=5))
+            assert challenge["type"] == "challenge"
+            nonce = challenge["nonce"]
+            self.ws.send(json.dumps(_hello(token, nonce)))
+            hello = json.loads(self.ws.recv(timeout=5))
+            assert hello["type"] == "hello_ok"
+            assert hello["proof"] == _proof(nonce, token)  # server proves itself too
+            if wait_published:
+                self.ws.send(json.dumps({"type": "ping"}))
+            else:  # no ping of the constructor's: every pong is the test's own
+                self._published.set()
+            self._thread.start()
+            assert self._published.wait(5), "the bridge never served this connection"
+        except BaseException:
+            self.close()
+            raise
 
     def _pump(self) -> None:
         try:
             while True:
-                msg = json.loads(self.ws.recv(timeout=30))
+                try:
+                    raw = self.ws.recv(timeout=30)
+                except TimeoutError:
+                    return  # idle for 30 s
+                msg = json.loads(raw)
                 if msg == {"type": "pong"} and not self._published.is_set():
                     self._published.set()  # the constructor's ping, not a test's
                 elif self._responder is not None and isinstance(msg.get("id"), int):
@@ -139,7 +153,12 @@ class ExtensionPeer:
                         self.reply(msg["id"], error=str(e))
                 else:
                     self.incoming.put(msg)
-        except Exception:  # noqa: BLE001 - closed: signal with None
+        except ConnectionClosed:
+            pass
+        except BaseException as exc:  # noqa: BLE001 - raised by close()
+            self.failure = exc
+            self.ws.close()
+        finally:
             self.incoming.put(None)
 
     def next_command(self, timeout: float = 10.0) -> dict[str, Any]:
@@ -155,6 +174,24 @@ class ExtensionPeer:
 
     def close(self) -> None:
         self.ws.close()
+        if self._thread.ident is not None:
+            self._thread.join(15)
+            assert not self._thread.is_alive(), "the peer's reader never ended"
+        if self.failure is not None:
+            raise self.failure
+
+
+class BindRecorder(ChromeBridge):
+    """A bridge that keeps the server it bound: a test checks that its socket was closed.
+
+    Connecting to the port instead could reach whatever bound it since.
+    """
+
+    bound: Server | None = None
+
+    def _bind(self) -> Server:
+        self.bound = super()._bind()
+        return self.bound
 
 
 @pytest.fixture(autouse=True)
@@ -173,8 +210,9 @@ def _fresh_bridge_state():
     (extension_dir() / CONFIG_FILE_NAME).unlink(missing_ok=True)
 
 
-@pytest.fixture
-def bridge():
+@pytest.fixture(name="bridge")
+def bridge_fixture() -> Iterator[ChromeBridge]:
+    """A started bridge on a free port that publishes no config file."""
     b = ChromeBridge(port=0, write_config=False)
     b.start()
     yield b
@@ -252,7 +290,7 @@ def test_an_extension_chrome_loaded_before_this_install_is_refused_and_named(
         assert "switch on Developer mode if it is off" in str(refused.value)
         # The extension of this install is taken, and with it the complaint is over.
         ExtensionPeer(b.port, b.token).close()
-        assert _eventually(lambda: not b.extension_connected)
+        assert wait_for(lambda: not b.extension_connected)
         with pytest.raises(ChromeBridgeError, match="is not connected") as absent:
             b.call("list_tabs", timeout=1.0)
         assert "keep Developer mode on" in str(absent.value)
@@ -352,13 +390,16 @@ def test_a_command_frame_leaves_the_extension_time_to_answer_its_deadline(
     """
     peer = ExtensionPeer(bridge.port, bridge.token)
     try:
+        started = time.monotonic()
         t, box = _call_in_thread(bridge, "list_tabs", timeout=timeout)
         cmd = peer.next_command()
+        elapsed_ms = (time.monotonic() - started) * 1000
         peer.reply(cmd["id"], result=[])
         t.join(timeout=10)
         assert box["result"] == []
-        # The frame is written a moment after the call began, with what is left by then.
-        assert given_ms - 100 <= cmd["timeout_ms"] <= given_ms
+        # The frame is written a moment after the call began, with what is left by then
+        # (a smaller budget never takes a larger margin).
+        assert given_ms - elapsed_ms - 1 <= cmd["timeout_ms"] <= given_ms
     finally:
         peer.close()
 
@@ -399,7 +440,7 @@ def test_a_stop_while_waiting_for_the_reply_ends_the_wait_within_a_slice(
     thread.start()
     try:
         peer.next_command()  # the frame is on the wire: the caller now waits for the reply
-        assert _eventually(lambda: _parked_in_a_wait_of(thread, "result"))
+        assert wait_for(lambda: _parked_in_a_wait_of(thread, "result"))
         started = time.monotonic()
         assert inject(thread) == 1
         thread.join(5)
@@ -413,13 +454,13 @@ def test_a_stop_while_waiting_for_the_reply_ends_the_wait_within_a_slice(
         peer.close()
     # The wait for an extension to connect (the first call of a bridge it
     # has not found yet) is sliced the same way.
-    assert _eventually(lambda: not bridge.extension_connected)
+    assert wait_for(lambda: not bridge.extension_connected)
     caught.clear()
     waiter = threading.Thread(
         target=_catching, args=(caught, bridge.wait_for_extension, 30.0), daemon=True,
     )
     waiter.start()
-    assert _eventually(lambda: _parked_in_a_wait_of(waiter, "wait_for_extension"))
+    assert wait_for(lambda: _parked_in_a_wait_of(waiter, "wait_for_extension"))
     started = time.monotonic()
     assert inject(waiter) == 1
     waiter.join(5)
@@ -486,22 +527,28 @@ class StalledPeer:
     """
 
     def __init__(self, bridge: ChromeBridge):
+        self._writer: threading.Thread | None = None  # fill_pipe's, off Linux
         self.sock = socket.socket()
         # An explicit size pins the buffer: the kernel grows an unpinned
         # one while the pipe fills, and a write that found it full fits
         # a moment later.
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
-        self.sock.connect(("127.0.0.1", bridge.port))
-        self.proto = ClientProtocol(parse_uri(f"ws://127.0.0.1:{bridge.port}"))
-        self.events: deque[Any] = deque()
-        self.proto.send_request(self.proto.connect())
-        self._flush()
-        assert self._next_event().status_code == 101
-        assert self.proto.handshake_exc is None
-        nonce = self.recv_json()["nonce"]
-        self.send_json(_hello(bridge.token, nonce))
-        assert self.recv_json()["type"] == "hello_ok"
-        assert bridge.wait_for_extension(5)
+        self.sock.settimeout(10)  # a missing frame fails the test instead of hanging it
+        try:
+            self.sock.connect(("127.0.0.1", bridge.port))
+            self.proto = ClientProtocol(parse_uri(f"ws://127.0.0.1:{bridge.port}"))
+            self.events: deque[Any] = deque()
+            self.proto.send_request(self.proto.connect())
+            self._flush()
+            assert self._next_event().status_code == 101
+            assert self.proto.handshake_exc is None
+            nonce = self.recv_json()["nonce"]
+            self.send_json(_hello(bridge.token, nonce))
+            assert self.recv_json()["type"] == "hello_ok"
+            assert bridge.wait_for_extension(5)
+        except BaseException:
+            self.sock.close()
+            raise
 
     def _flush(self) -> None:
         for data in self.proto.data_to_send():
@@ -512,7 +559,9 @@ class StalledPeer:
         # forgets them: one read can carry the handshake response and the
         # challenge frame together, so the events are queued.
         while not self.events:
-            self.proto.receive_data(self.sock.recv(65536))
+            data = self.sock.recv(65536)
+            assert data, "the bridge closed the connection"
+            self.proto.receive_data(data)
             self.events.extend(self.proto.events_received())
         return self.events.popleft()
 
@@ -528,13 +577,14 @@ class StalledPeer:
 
         The next write of a single byte on the bridge's side then blocks in
         ``sendall``: the state a stalled extension leaves the bridge in.
-        The writes go through a non-blocking duplicate of the bridge's
-        socket (``MSG_DONTWAIT`` does not exist on Windows, and macOS
-        still blocks a large send that finds the buffer partly full).  The
-        flag is shared with the bridge's socket, so the writes start only
-        once the bridge's reader is parked in a blocking ``recv``
-        (:func:`_wait_until_reader_parked`), and the socket is blocking
-        again before this returns.  Filled in
+        On Linux the writes are ``MSG_DONTWAIT`` sends on the bridge's
+        socket, which leave its blocking mode alone.  Elsewhere
+        (``MSG_DONTWAIT`` does not exist on Windows, and macOS still
+        blocks a large send that finds the buffer partly full) a daemon
+        thread makes blocking sends on a duplicate of the bridge's socket,
+        whose mode is never changed (it is shared with the bridge's), until
+        one of them stays blocked; it ends when the connection is shut
+        down or this peer aborts.  On Linux, filled in
         rounds: this peer's kernel still opens its window a little after
         a write found no room (its window updates ride delayed acks, at
         most 200 ms apart), so a round ends only when a one-byte probe
@@ -543,26 +593,55 @@ class StalledPeer:
         conn = bridge._conn
         assert conn is not None
         conn.ws.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)  # pinned too
-        _wait_until_reader_parked(conn.ws.recv_events_thread)
-        with conn.ws.socket.dup() as sock:
-            sock.setblocking(False)
-            try:
-                while True:
-                    try:
-                        sock.send(b"\0" * 65536)
-                        continue
-                    except BlockingIOError:
-                        time.sleep(0.3)
-                    try:
-                        sock.send(b"\0")
-                    except BlockingIOError:
-                        return
-            finally:
-                sock.setblocking(True)
+        if sys.platform == "linux":
+            _fill(conn.ws.socket, socket.MSG_DONTWAIT)
+            return
+        sent = [0]
+        self._writer = threading.Thread(
+            target=_write_zeros, args=(conn.ws.socket.dup(), sent), daemon=True
+        )
+        self._writer.start()
+        deadline = time.monotonic() + 30
+        while True:
+            before = sent[0]
+            time.sleep(0.5)
+            if sent[0] == before and self._writer.is_alive():
+                return  # a send stayed blocked: the pipe is full
+            assert self._writer.is_alive(), "the bridge's socket failed while filling"
+            assert time.monotonic() < deadline, "the peer kept draining the pipe"
 
     def abort(self) -> None:
         """Close with data unread: the bridge's blocked write fails at once."""
         self.sock.close()
+        if self._writer is not None:
+            self._writer.join(10)
+            assert not self._writer.is_alive(), "a filling write outlived the connection"
+
+
+def _write_zeros(sock: socket.socket, sent: list[int]) -> None:
+    """Make blocking sends of zeros on *sock*, counting bytes in *sent*, until one fails."""
+    with sock:
+        try:
+            while True:
+                sent[0] += sock.send(b"\0" * 65536)
+        except OSError:
+            pass  # the connection was shut down or the peer went away
+
+
+def _fill(sock: socket.socket, flags: int) -> None:
+    """Send zeros on *sock* until a one-byte probe still finds no room 0.3 s later."""
+    deadline = time.monotonic() + 30
+    while True:
+        assert time.monotonic() < deadline, "the peer kept draining the pipe"
+        try:
+            sock.send(b"\0" * 65536, flags)
+            continue
+        except BlockingIOError:
+            time.sleep(0.3)
+        try:
+            sock.send(b"\0", flags)
+        except BlockingIOError:
+            return
 
 
 def _line_at(thread: threading.Thread | None, function: str) -> str:
@@ -573,34 +652,6 @@ def _line_at(thread: threading.Thread | None, function: str) -> str:
     if frame is None:
         return ""
     return linecache.getline(frame.f_code.co_filename, frame.f_lineno)
-
-
-def _reader_at_recv(reader: threading.Thread) -> bool:
-    """Whether websockets' *reader* thread waits for the socket in ``recv_events``.
-
-    websockets 15 blocks in ``socket.recv`` there; 17 waits in a selector
-    first, whose frames lie under that of ``recv_events``.
-    """
-    line = _line_at(reader, "recv_events")
-    return "socket.recv(" in line or "poller.select()" in line
-
-
-def _wait_until_reader_parked(reader: threading.Thread) -> None:
-    """Wait until websockets' *reader* thread is parked waiting for the socket.
-
-    On the ``recv`` line in two samples 50 ms apart, with nothing
-    arriving: the thread is inside the call, which chose to block when
-    it was entered, so a non-blocking flag set afterwards cannot reach it.
-    (Parked in websockets 17's selector, it reads only once data is there.)
-    """
-    deadline = time.monotonic() + 10
-    while True:
-        if _reader_at_recv(reader):
-            time.sleep(0.05)
-            if _reader_at_recv(reader):
-                return
-        assert time.monotonic() < deadline, "the bridge's reader never blocked in recv"
-        time.sleep(0.01)
 
 
 @pytest.mark.skipif(
@@ -624,7 +675,7 @@ def test_a_pong_the_extension_stopped_reading_is_cut_and_the_connection_dropped(
     try:
         stalled.fill_pipe(bridge)
         stalled.send_json({"type": "ping"})
-        assert _eventually(lambda: not bridge.extension_connected, timeout=10.0)
+        assert wait_for(lambda: not bridge.extension_connected, timeout=10.0)
         peer = ExtensionPeer(bridge.port, bridge.token, responder=lambda cmd: "answered")
         try:
             assert bridge.call("list_tabs", timeout=5) == "answered"
@@ -648,23 +699,28 @@ def test_a_pong_written_as_its_deadline_passes_keeps_the_connection(bridge: Chro
     stalled = StalledPeer(bridge)
     fired, written = threading.Event(), threading.Event()
     watchdogs: list[threading.Thread] = []
+    conn = bridge._conn
+    assert conn is not None
 
     def park(frame: Any, event: str, arg: Any) -> None:
-        if event == "call" and frame.f_code is chrome_bridge._cut_socket.__code__:
+        if (
+            event == "call"
+            and frame.f_code is chrome_bridge._cut_socket.__code__
+            and frame.f_locals["sock"] is conn.ws.socket  # this connection's watchdog only
+        ):
             watchdogs.append(threading.current_thread())
             fired.set()
             written.wait(30)
 
-    conn = bridge._conn
-    assert conn is not None
     try:
         stalled.fill_pipe(bridge)
+        earlier = threading.getprofile()
         threading.setprofile(park)  # for the watchdog's thread, started by the pong's write
         try:
             stalled.send_json({"type": "ping"})
             assert fired.wait(chrome_bridge._PONG_TIMEOUT_SECS + 10), "the watchdog never fired"
         finally:
-            threading.setprofile(None)
+            threading.setprofile(earlier)
         stalled.sock.settimeout(0.2)
         deadline = time.monotonic() + 10
         while not conn.lock.acquire(blocking=False):  # held by the pong's write
@@ -714,7 +770,8 @@ def test_stop_does_not_wait_for_a_peer_that_stopped_reading(bridge: ChromeBridge
         assert not bridge.extension_connected
     finally:
         stalled.abort()
-        stopper.join(30)
+        if stopper.ident is not None:
+            stopper.join(30)
 
 
 def test_a_handshake_in_flight_cannot_connect_a_stopped_bridge() -> None:
@@ -875,22 +932,29 @@ def _at_home(
     Returns:
         What the last of them printed and what all of them logged.
     """
-    env = os.environ | {"HOME": str(home), "USERPROFILE": str(home), "KISS_HOME": str(state)}
-    running = [
-        subprocess.Popen(
-            [sys.executable, "-c", script],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for _ in range(processes)
-    ]
+    # Pinned to this checkout's sources: a child that inherits no absolute
+    # source path imports whatever ``kiss`` is installed, another checkout's.
+    env = source_pinned_env(HOME=str(home), USERPROFILE=str(home), KISS_HOME=str(state))
+    running: list[subprocess.Popen[str]] = []
     printed, logged = "", ""
-    for process in running:
-        printed, errors = process.communicate(timeout=120)
-        assert process.returncode == 0, errors
-        logged += errors
+    try:
+        for _ in range(processes):  # all started before any is waited for
+            running.append(subprocess.Popen(
+                [sys.executable, "-c", script],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ))
+        for process in running:
+            printed, errors = process.communicate(timeout=120)
+            assert process.returncode == 0, errors
+            logged += errors
+    finally:
+        for process in running:  # a launch, a wait or an assertion failed: reap the rest
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=30)
     return printed.strip(), logged
 
 
@@ -1087,15 +1151,15 @@ def test_a_stop_during_the_lazy_start_leaves_no_orphan_bridge(at: str) -> None:
     ``instance()`` deferred to as "another KISS process".
     """
     caught: list[str] = []
-    ports: list[int] = []
+    servers: list[Server] = []
 
     def stop_at(frame: Any, event: str, arg: Any) -> None:
         if at == "publication" and event == "call" and frame.f_code.co_name == "info":
             if frame.f_back.f_code is ChromeBridge.start.__code__:  # start's final log line
-                ports.append(frame.f_back.f_locals["self"].port)
+                servers.append(frame.f_back.f_locals["self"]._server)
                 raise KeyboardInterrupt
         if at == "registration" and event == "c_call" and arg is atexit.register:
-            ports.append(frame.f_locals["bridge"].port)
+            servers.append(frame.f_locals["bridge"]._server)
             raise KeyboardInterrupt
 
     def worker() -> None:
@@ -1114,8 +1178,7 @@ def test_a_stop_during_the_lazy_start_leaves_no_orphan_bridge(at: str) -> None:
     assert caught == ["KeyboardInterrupt"]
     assert ChromeBridge._instance is None
     assert not (extension_dir() / CONFIG_FILE_NAME).exists()  # withdrawn with the server
-    with pytest.raises(OSError):  # nothing serves the stranded port any more
-        socket.create_connection(("127.0.0.1", ports[0]), timeout=2).close()
+    assert servers[0].socket.fileno() == -1  # nothing serves the stranded port any more
     again = ChromeBridge.instance()  # not "another KISS process already serves"
     assert again.port != 0 and _config() == {"port": again.port, "token": again.token}
 
@@ -1154,14 +1217,14 @@ def test_second_process_defers_to_a_live_bridge_and_daemon_takes_over() -> None:
         # loop opens itself after start() has returned: opened after the
         # count, it was held against the refused starts.
         serving = daemon._server_thread
-        assert _eventually(lambda: "poller.select()" in _line_at(serving, "serve_forever"))
+        assert wait_for(lambda: "poller.select()" in _line_at(serving, "serve_forever"))
         open_fds = 0 if IS_WINDOWS else len(os.listdir("/dev/fd"))
         for _ in range(3):
             cli = ChromeBridge(write_config=True)
             with pytest.raises(ChromeBridgeError, match=f"port {daemon.port}"):
                 cli.start()
             assert cli.port == 0
-        assert IS_WINDOWS or _eventually(lambda: len(os.listdir("/dev/fd")) <= open_fds)
+        assert IS_WINDOWS or wait_for(lambda: len(os.listdir("/dev/fd")) <= open_fds)
         assert _config()["token"] == daemon.token
         # A restarted daemon (its predecessor still up during the overlap)
         # takes the file over...
@@ -1169,10 +1232,10 @@ def test_second_process_defers_to_a_live_bridge_and_daemon_takes_over() -> None:
         successor.start(takeover=True)
         try:
             assert _config() == {"port": successor.port, "token": successor.token}
-        finally:
             # ...and the predecessor's stop leaves the newer file alone.
             daemon.stop()
             assert _config()["token"] == successor.token
+        finally:
             successor.stop()
         assert not (extension_dir() / CONFIG_FILE_NAME).exists()
     finally:
@@ -1220,50 +1283,93 @@ def test_a_stop_while_the_serving_loop_starts_ends_the_loop_quietly() -> None:
         bridge.stop()
 
 
-def test_two_lazy_starts_at_once_publish_exactly_one_bridge() -> None:
+# Five rounds of two bridges started at the same moment.  Each round prints,
+# as one JSON line, what each start did (the port and token it serves, or its
+# error), the config published once both returned, and whether the two stops
+# left a config behind.  A start that never returns ends the process with an
+# error: its threads are daemons, none outlives it.  So does an error that
+# ended a thread of a bridge, which would otherwise reach stderr alone.
+_TWO_STARTS_AT_ONCE = """
+import json
+import threading
+from kiss.agents.sorcar.chrome_bridge import CONFIG_FILE_NAME, ChromeBridge, extension_dir
+
+
+def start(bridge, gate, starts, index):
+    try:
+        gate.wait()
+        bridge.start()
+        starts[index] = {"port": bridge.port, "token": bridge.token}
+    except Exception as e:  # reported to the test, not lost with the thread
+            starts[index] = {"error": f"{type(e).__name__}: {e}"}
+
+
+def record(args):
+    uncaught.append(f"{args.thread.name if args.thread else '?'}: {args.exc_value!r}")
+
+
+uncaught = []
+threading.excepthook = record
+config = extension_dir() / CONFIG_FILE_NAME
+for _ in range(5):
+    bridges = [ChromeBridge(write_config=True) for _ in range(2)]
+    starts = [None, None]
+    gate = threading.Barrier(2, timeout=10)
+    threads = [
+        threading.Thread(target=start, args=(bridges[i], gate, starts, i), daemon=True)
+        for i in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    if any(thread.is_alive() for thread in threads):
+        raise SystemExit(f"a start never returned: {starts}")
+    published = json.loads(config.read_text()) if config.exists() else None
+    for bridge in bridges:  # the loser's stop withdraws nothing of the winner's
+        bridge.stop()
+    if uncaught:
+        raise SystemExit(f"errors ended threads of the bridges: {uncaught}")
+    print(json.dumps({"starts": starts, "published": published, "left": config.exists()}))
+"""
+
+
+def test_two_lazy_starts_at_once_publish_exactly_one_bridge(tmp_path: Path) -> None:
     """Two CLI runs start their bridge together: one publishes, the other defers to it.
 
     The "is another bridge live?" probe and the publication are one critical
     section; apart, both starts found no live bridge and both published, and
     the one whose file lost served a port the extension never reads.
+
+    The starts run in a process of their own whose home is a temporary
+    folder, killed when it outlives its deadline: a start that hangs (what
+    the critical section could do) cannot be stopped from outside, and as
+    a thread of this process it published its config and installed the
+    extension, late, into the state directory of the tests that followed.
     """
-    for _ in range(5):
-        bridges = [ChromeBridge(write_config=True) for _ in range(2)]
-        errors: list[ChromeBridgeError | None] = [None, None]
-        gate = threading.Barrier(2)
-
-        def run(index: int) -> None:
-            gate.wait()
-            try:
-                bridges[index].start()
-            except ChromeBridgeError as e:
-                errors[index] = e
-
-        threads = [threading.Thread(target=run, args=(index,)) for index in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(30)
-        winners = [b for b, e in zip(bridges, errors, strict=True) if e is None]
-        try:
-            assert len(winners) == 1, errors
-            assert _config() == {"port": winners[0].port, "token": winners[0].token}
-            assert f"port {winners[0].port}" in str(next(e for e in errors if e is not None))
-        finally:
-            for b in winners:
-                b.stop()
-        assert not (extension_dir() / CONFIG_FILE_NAME).exists()
+    home = tmp_path / "home"
+    home.mkdir()
+    printed, logged = _at_home(home, home / ".kiss", _TWO_STARTS_AT_ONCE)
+    rounds = [json.loads(line) for line in printed.splitlines()]
+    assert len(rounds) == 5, (printed, logged)
+    for outcome in rounds:
+        winners = [start for start in outcome["starts"] if "error" not in start]
+        assert len(winners) == 1, outcome
+        assert outcome["published"] == winners[0], outcome
+        refusal = next(start["error"] for start in outcome["starts"] if "error" in start)
+        assert refusal.startswith("ChromeBridgeError: "), outcome
+        assert f"port {winners[0]['port']}" in refusal, outcome
+        assert not outcome["left"], outcome
 
 
 def test_stale_config_of_a_dead_bridge_is_replaced() -> None:
     dead = ChromeBridge(write_config=True)
     dead.start()
-    dead_port = dead.port
-    assert dead._server is not None
-    dead._server.shutdown()  # the process died: no stop(), the file stays
-    dead._server = None
+    stale = (extension_dir() / CONFIG_FILE_NAME).read_text()
+    dead.stop()  # the process died: nothing serves the port, and its file stays
+    (extension_dir() / CONFIG_FILE_NAME).write_text(stale)
     try:
-        assert _config()["port"] == dead_port
+        assert _config()["port"] == dead.port
         b = ChromeBridge(write_config=True)
         b.start()  # no takeover needed: nothing answers on the stale port
         try:
@@ -1307,20 +1413,27 @@ def test_garbage_config_is_replaced() -> None:
         b.stop()
 
 
+def _connect_into(late: Future[ExtensionPeer], bridge: ChromeBridge) -> None:
+    """Connect an extension peer to *bridge*, settling *late* with it or the failure."""
+    try:
+        late.set_result(ExtensionPeer(bridge.port, bridge.token))
+    except BaseException as exc:  # noqa: BLE001 - raised by the test's result()
+        late.set_exception(exc)
+
+
 def test_wait_for_extension(bridge: ChromeBridge) -> None:
     assert bridge.wait_for_extension(0.1) is False
-    peer_box: dict[str, ExtensionPeer] = {}
-    timer = threading.Timer(
-        0.3, lambda: peer_box.setdefault("peer", ExtensionPeer(bridge.port, bridge.token))
-    )
+    late: Future[ExtensionPeer] = Future()
+    timer = threading.Timer(0.3, _connect_into, (late, bridge))
     timer.start()
     try:
         assert bridge.wait_for_extension(5.0) is True
         assert bridge.extension_connected
     finally:
-        timer.join()
-        peer_box["peer"].close()
-    assert _eventually(lambda: not bridge.extension_connected)
+        timer.join(15)
+        assert not timer.is_alive(), "the peer never connected"
+        late.result(timeout=0).close()  # raises what the constructor raised
+    assert wait_for(lambda: not bridge.extension_connected)
     assert bridge.wait_for_extension(0.1) is False  # cleared with the connection
 
 
@@ -1351,13 +1464,6 @@ def test_start_if_enabled_follows_the_setting() -> None:
     assert ChromeBridge._instance is None
     assert not (extension_dir() / CONFIG_FILE_NAME).exists()
     ChromeBridge.shutdown()  # a no-op without a bridge
-
-
-def _eventually(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while not predicate() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    return predicate()
 
 
 # -- use_my_chrome (WebUseTool) --------------------------------------------

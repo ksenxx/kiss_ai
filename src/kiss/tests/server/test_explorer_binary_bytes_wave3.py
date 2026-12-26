@@ -16,18 +16,12 @@ Real git repositories in a temporary directory; no mocks.
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from kiss.server.explorer import git_file_at, git_file_diff
-
-_ENV = {
-    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-    "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
-    "PATH": "/usr/bin:/bin:/usr/local/bin",
-}
+from kiss.tests.server.conftest import init_repo, run_git_checked
 
 # 5000 two-byte characters put the NUL at byte 10000, character 5000.
 NUL_PAST_8_KIB = "é" * 5000 + "\0 then text\n"
@@ -38,19 +32,15 @@ NUL_IN_8_KIB = "é" * 4000 + "\0 then text\n"
 def _commit(repo: Path, name: str, data: bytes) -> str:
     """Commit *data* as *name* in *repo* and return the new HEAD sha."""
     (repo / name).write_bytes(data)
-    for args in (("add", "-A"), ("commit", "-q", "-m", name)):
-        subprocess.run(["git", "-C", str(repo), *args], check=True, env=_ENV, capture_output=True)
-    head = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        check=True, env=_ENV, capture_output=True, text=True,
-    )
-    return head.stdout.strip()
+    run_git_checked(repo, "add", "-A")
+    run_git_checked(repo, "commit", "-q", "-m", name)
+    return run_git_checked(repo, "rev-parse", "HEAD").strip()
 
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    """An empty repository on branch ``main``."""
-    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True, env=_ENV)
+    """A repository on branch ``main`` (bounded git calls, :func:`init_repo`)."""
+    init_repo(tmp_path)
     return tmp_path
 
 

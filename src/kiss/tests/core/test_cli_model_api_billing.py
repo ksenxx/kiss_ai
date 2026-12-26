@@ -23,7 +23,6 @@ Run with::
 import json
 import logging
 import os
-import queue
 import subprocess
 import sys
 import threading
@@ -34,7 +33,7 @@ from typing import Any
 
 import pytest
 
-from kiss.core import processes, stop_signal, tool_interrupt
+from kiss.core import processes, stop_signal
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import KISSError
@@ -51,11 +50,26 @@ TASK = "Say the word."
 
 # A stand-in CLI: reads the prompt on stdin, prints the events listed in
 # its JSON file (one per line) and exits 0, or with the code of an
-# ``{"type": "exit", "code": N}`` entry (a CLI that dies mid-turn).
+# ``{"type": "exit", "code": N}`` entry (a CLI that dies mid-turn).  As
+# ``codex app-server`` it appends the ``CODEX_API_KEY`` it was given to
+# ``<events>.asked`` and lists the model named in ``<events-stem>.default``
+# (none when that file is missing) as the default.
 _FAKE_CLI = """#!/usr/bin/env python3
-import json, pathlib, sys
+import json, os, pathlib, sys
+events = pathlib.Path({events_path!r})
+if sys.argv[1:2] == ["app-server"]:
+    with open(f"{{events}}.asked", "a") as asked:
+        asked.write(os.environ.get("CODEX_API_KEY", "") + "\\n")
+    default = events.with_suffix(".default")
+    data = [{{"id": default.read_text(), "isDefault": True}}] if default.exists() else []
+    for line in sys.stdin:
+        rpc_id = json.loads(line).get("id")
+        if rpc_id is not None:
+            result = {{}} if rpc_id == 1 else {{"data": data}}
+            print(json.dumps({{"id": rpc_id, "result": result}}), flush=True)
+    sys.exit(0)
 sys.stdin.read()
-for event in json.loads(pathlib.Path({events_path!r}).read_text()):
+for event in json.loads(events.read_text()):
     if event.get("type") == "exit":
         sys.exit(event["code"])
     print(json.dumps(event), flush=True)
@@ -140,7 +154,12 @@ def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def fake_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A fake ``codex`` on PATH with an API key in the environment."""
+    """A fake ``codex`` on PATH with an API key in the environment.
+
+    An inherited ``CODEX_API_KEY`` would win over the test's
+    ``OPENAI_API_KEY`` (and be recorded by the stand-in): it is removed.
+    """
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-test")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
     monkeypatch.setattr(DEFAULT_CONFIG, "CODEX_ACCESS_TOKEN", "")
@@ -840,7 +859,6 @@ def test_codex_api_key_turn_on_an_unresolved_cli_default_model_warns_once_and_st
     be priced: it stays at the catalog's $0 with one warning per model
     instance."""
     monkeypatch.setattr(DEFAULT_CONFIG, "codex_use_subscription", False)
-    monkeypatch.setattr(codex_model, "codex_default_model", lambda env: None)
     fake_codex.write_text(json.dumps(_codex_turn()))
     model = CodexModel("codex/default", {"work_dir": str(tmp_path), "timeout": 30})
     model.conversation = [{"role": "user", "content": TASK}]
@@ -852,11 +870,7 @@ def test_codex_api_key_turn_on_an_unresolved_cli_default_model_warns_once_and_st
     warnings = [r for r in caplog.records if "no price for 'default'" in r.getMessage()]
     assert len(warnings) == 1
     assert model.extract_cost_from_response("not a dict") is None
-
-
-def _no_resolver(env: dict[str, str]) -> str | None:
-    """A ``codex_default_model`` that must not run."""
-    raise AssertionError("a subscription turn resolved the default model")
+    assert Path(f"{fake_codex}.asked").read_text() == "sk-openai-test\n", "asked once"
 
 
 def test_codex_api_key_turn_on_the_cli_default_model_is_billed_at_that_model(
@@ -866,18 +880,13 @@ def test_codex_api_key_turn_on_the_cli_default_model_is_billed_at_that_model(
     reports: an API-billed turn costs what that model costs, a turn cut
     after ``turn.completed`` too, and a subscription turn never asks."""
     monkeypatch.setattr(DEFAULT_CONFIG, "codex_use_subscription", False)
-    asked: list[dict[str, str]] = []
-
-    def resolve_default(env: dict[str, str], timeout: float = 15.0) -> str:
-        asked.append(env)
-        return "gpt-5.5"
-
-    monkeypatch.setattr(codex_model, "codex_default_model", resolve_default)
+    fake_codex.with_suffix(".default").write_text("gpt-5.5")
+    asked = Path(f"{fake_codex}.asked")
     fake_codex.write_text(json.dumps(_codex_turn()))
     expected = calculate_cost("gpt-5.5", *_CODEX_COUNTS)
     assert expected > 0
     assert _run_agent("codex/default", tmp_path).budget_used == pytest.approx(expected)
-    assert asked and asked[0]["CODEX_API_KEY"] == "sk-openai-test"
+    assert asked.read_text() == "sk-openai-test\n"
 
     fake_codex.write_text(json.dumps([*_codex_turn(), {"type": "exit", "code": 1}]))
     model = CodexModel("codex/default", {"work_dir": str(tmp_path), "timeout": 30})
@@ -889,19 +898,39 @@ def test_codex_api_key_turn_on_the_cli_default_model_is_billed_at_that_model(
     assert model.extract_cost_from_response(partial) == pytest.approx(expected)
 
     monkeypatch.setattr(DEFAULT_CONFIG, "codex_use_subscription", True)
-    monkeypatch.setattr(codex_model, "codex_default_model", _no_resolver)
+    monkeypatch.setattr(codex_model, "_default_model_cache", {})  # a lookup would ask again
     fake_codex.write_text(json.dumps(_codex_turn()))
     assert _run_agent("codex/default", tmp_path).budget_used == 0.0
+    assert asked.read_text() == "sk-openai-test\n", "a subscription turn never asks"
 
+
+# What the stand-in app server starts in "escaped-writer" mode, in a session of
+# its own and with the server's stdout: once the server's pid file is gone it
+# writes to that pipe and records whether anybody still held its read end.
+_ESCAPED_WRITER = """
+import os, pathlib, sys, time
+pid_path = pathlib.Path(sys.argv[1])
+give_up = time.monotonic() + 30
+while pid_path.exists() and time.monotonic() < give_up:
+    time.sleep(0.01)
+try:
+    os.write(1, b"late\\n")
+    outcome = "written"
+except BrokenPipeError:
+    outcome = "broken pipe"
+pid_path.with_suffix(".outcome").write_text(outcome)
+"""
 
 # A stand-in ``codex app-server``: records its pid, then answers the
 # JSON-RPC lines on stdin as *mode* says until stdin closes.
 _FAKE_APP_SERVER = """#!/usr/bin/env python3
-import json, os, pathlib, sys, time
+import json, os, pathlib, subprocess, sys, time
 pathlib.Path({pid_path!r}).write_text(str(os.getpid()))
 mode = {mode!r}
 if mode == "exit":
     sys.exit(1)
+if mode == "escaped-writer":
+    subprocess.Popen([sys.executable, "-c", {writer!r}, {pid_path!r}], start_new_session=True)
 if mode == "close-stdin":
     sys.stdin.readline()
     os.close(0)  # before answering: the client's next write breaks the pipe
@@ -909,8 +938,21 @@ if mode == "close-stdin":
     time.sleep(60)
 for line in sys.stdin:
     rpc_id = json.loads(line).get("id")
-    if mode == "hang" or rpc_id is None or (mode, rpc_id) == ("hang-on-list", 2):
+    if mode in ("hang", "escaped-writer") or rpc_id is None:
         continue
+    if (mode, rpc_id) == ("hang-on-list", 2):
+        continue
+    while (mode, rpc_id) == ("flood", 2):  # notifications without end, never the reply
+        print(json.dumps({{"method": "notification"}}))
+    default = [{{"id": "gpt-6.1-sol", "isDefault": True}}]
+    if (mode, rpc_id) == ("same-chunk", 2):  # a notification and the reply in one write
+        notice = json.dumps({{"method": "notification"}})
+        reply = json.dumps({{"id": 2, "result": {{"data": default}}}})
+        os.write(1, f"{{notice}}\\n{{reply}}\\n".encode())
+        continue
+    if (mode, rpc_id) == ("ok-at-eof", 2):  # the reply ends with EOF, not a line break
+        sys.stdout.write(json.dumps({{"id": 2, "result": {{"data": default}}}}))
+        sys.exit(0)
     if mode == "garbage":
         print("not json", flush=True)
         print(json.dumps({{"id": rpc_id, "result": "nope"}}), flush=True)
@@ -935,7 +977,8 @@ def _install_app_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: s
     bin_dir.mkdir(exist_ok=True)
     pid_path = tmp_path / f"app-server-{mode}.pid"
     install_cli_script(
-        bin_dir / "codex", _FAKE_APP_SERVER.format(pid_path=str(pid_path), mode=mode)
+        bin_dir / "codex",
+        _FAKE_APP_SERVER.format(pid_path=str(pid_path), mode=mode, writer=_ESCAPED_WRITER),
     )
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     return pid_path
@@ -969,14 +1012,18 @@ def test_codex_default_model_asks_the_app_server_and_caches_the_answer(
     _assert_reaped(hang_pid_path)
 
 
-@pytest.mark.parametrize("mode", ["hang", "garbage", "no-default", "exit", "close-stdin"])
+@pytest.mark.parametrize(
+    "mode", ["hang", "garbage", "no-default", "exit", "close-stdin", "flood"]
+)
 def test_codex_default_model_is_none_when_the_app_server_does_not_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """A server that hangs, answers garbage, flags no default, dies, or
-    stops reading before the second request (a broken pipe) yields
-    ``None`` within the timeout, and the server is killed.  The failure
-    is cached (briefly): a fixed server is not asked again yet."""
+    """A server that hangs, answers garbage, flags no default, dies,
+    stops reading before the second request (a broken pipe), or answers
+    it with notifications without end (they are not read past the
+    deadline) yields ``None`` within the timeout, and the server is
+    killed.  The failure is cached (briefly): a fixed server is not
+    asked again yet."""
     monkeypatch.setattr(codex_model, "_default_model_cache", {})
     pid_path = _install_app_server(tmp_path, monkeypatch, mode)
     env = {**os.environ}
@@ -1028,19 +1075,88 @@ def test_codex_default_model_ends_on_a_stop_while_the_app_server_is_silent(
     assert codex_model.codex_default_model(env) == "gpt-6.1-sol", "the stop was cached as a failure"
 
 
-def test_codex_default_model_deadline_holds_against_a_notification_backlog() -> None:
-    """Queued notifications are not read past the deadline, and a reply
-    that is only reached after it is not accepted."""
-    import queue
+def test_codex_default_model_takes_a_last_reply_that_eof_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server writes its ``model/list`` reply without a line break and exits: the
+    reply, ended by EOF, is still read."""
+    monkeypatch.setattr(codex_model, "_default_model_cache", {})
+    pid_path = _install_app_server(tmp_path, monkeypatch, "ok-at-eof")
+    assert codex_model.codex_default_model(dict(os.environ)) == "gpt-6.1-sol"
+    _assert_reaped(pid_path)
 
-    lines: queue.Queue[str | None] = queue.Queue()
-    for _ in range(100_000):
-        lines.put('{"method": "notification"}')
-    lines.put('{"id": 2, "result": {"data": []}}')
+
+def _the_reply_is_next(frame_locals: dict[str, Any]) -> bool:
+    """Whether the resolver's reader resumes with the ``model/list`` reply next in line."""
+    return any(b'"id": 2' in line for line in frame_locals.get("pending", ()))
+
+
+@pytest.mark.parametrize("ending", ["stop", "deadline"])
+def test_codex_default_model_takes_no_reply_after_a_stop_or_its_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """The server writes a notification and the ``model/list`` reply in one write, so
+    one read takes both.  A Stop, or the deadline, that comes once the notification was
+    taken ends the resolver without the reply: Stop and deadline are checked per line,
+    not per read.  Nothing is cached after a Stop; after the deadline the failure is."""
+    monkeypatch.setattr(codex_model, "_default_model_cache", {})
+    pid_path = _install_app_server(tmp_path, monkeypatch, "same-chunk")
+    stop = threading.Event()
+    outcome: list[Any] = []
+    timeout = 5.0
+
+    def resolve() -> None:
+        stop_signal.set_thread_stop_event(stop)
+        try:
+            outcome.append(codex_model.codex_default_model(dict(os.environ), timeout=timeout))
+        except KeyboardInterrupt as error:
+            outcome.append(error)
+        finally:
+            stop_signal.set_thread_stop_event(None)
+
+    task = threading.Thread(target=resolve, daemon=True)
     started = time.monotonic()
-    assert codex_model._await_rpc_result(lines, 2, started + 0.001) is None
-    assert lines.qsize() > 90_000, "stopped reading at the deadline"
-    assert codex_model._await_rpc_result(lines, 2, started - 1) is None
+    with Pause(codex_model._rpc_lines.__code__, _the_reply_is_next) as held:
+        task.start()
+        assert held.paused.wait(timeout), "the reader never held the reply"
+        if ending == "stop":
+            stop.set()
+        else:
+            # Past the resolver's deadline, which it set after *started*.
+            time.sleep(max(0.0, started + timeout + 1.0 - time.monotonic()))
+    task.join(10)
+    assert not task.is_alive()
+    _assert_reaped(pid_path)
+    if ending == "stop":
+        assert isinstance(outcome[0], KeyboardInterrupt), outcome
+        assert codex_model._default_model_cache == {}
+    else:
+        assert outcome == [None], "a reply was taken past the deadline"
+
+
+def test_codex_default_model_releases_a_pipe_an_escaped_descendant_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The app server started a process in a session of its own, which the
+    kill of the server's group does not reach and which holds the server's
+    stdout.  The resolver read that pipe with a plain read on a thread of
+    its own: the thread, the pipe and every line the descendant wrote
+    stayed for as long as the descendant ran.  The resolver now reads the
+    pipe itself, against its deadline, and closes it: no thread is left,
+    and the descendant's next write finds the pipe broken."""
+    monkeypatch.setattr(codex_model, "_default_model_cache", {})
+    pid_path = _install_app_server(tmp_path, monkeypatch, "escaped-writer")
+    threads = set(threading.enumerate())
+    assert codex_model.codex_default_model(dict(os.environ), timeout=0.5) is None
+    left = set(threading.enumerate()) - threads
+    _assert_reaped(pid_path)
+    pid_path.unlink()  # the descendant writes now
+    outcome = pid_path.with_suffix(".outcome")
+    give_up = time.monotonic() + 10
+    while not (outcome.exists() and outcome.read_text()) and time.monotonic() < give_up:
+        time.sleep(0.01)
+    assert not left, f"a reader was left on the pipe: {left}"
+    assert outcome.read_text() == "broken pipe", "the resolver still held the pipe"
 
 
 def test_codex_default_model_late_failure_keeps_a_concurrent_success(
@@ -1075,55 +1191,42 @@ def test_codex_default_model_late_failure_keeps_a_concurrent_success(
     assert calls == ["slow", "fast"], "served from the cache"
 
 
-@pytest.mark.parametrize(
-    ("callee", "error"),
-    [
-        (threading.Thread.start, RuntimeError("can't start new thread")),
-        (queue.Queue.__init__, KeyboardInterrupt("stop")),
-    ],
-    ids=["reader-cannot-start", "stop-at-the-line-queue"],
-)
-def test_codex_default_model_ends_the_app_server_when_its_reader_cannot_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, callee: Any, error: BaseException
+@pytest.mark.parametrize("at", ["call", "return"])
+def test_codex_default_model_ends_the_app_server_on_a_stop_at_its_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, at: str
 ) -> None:
-    """A ``Thread.start`` that fails once the app-server is spawned (no
-    thread left) still kills and reaps the server: the spawn is owned by
-    the resolver's cleanup before any fallible step runs.  A Stop raised
-    where the resolver makes its line queue (it was made between the
-    spawn and that cleanup) leaves no server running either."""
+    """A Stop raised as the call that spawns the app-server returns to the
+    resolver still kills and reaps the server and closes its pipes: the
+    resolver holds the ``Popen`` from before the spawn, which runs inside
+    the ``try`` that cleans up (it was a call ahead of that ``try``, whose
+    result the Stop left unbound).  A Stop raised as that call starts
+    finds no server to end."""
     monkeypatch.setattr(codex_model, "_default_model_cache", {})
     _install_app_server(tmp_path, monkeypatch, "hang")
-    spawned: list[subprocess.Popen[str]] = []
+    spawned: list[subprocess.Popen[bytes]] = []
 
-    def fail_the_reader_start(frame: FrameType, event: str, arg: Any) -> None:
-        caller = frame.f_back
-        # The reader is started with the task's Stop held back, and through
-        # the stand-in a daemon started in this process leaves on
-        # ``threading.Thread.start`` (``user_context.inherit_in_threads``).
-        while caller and caller.f_code in (
-            tool_interrupt.call_without_injection.__code__, threading.Thread.start.__code__,
-        ):
+    def stop_at_the_spawn(frame: FrameType, event: str, arg: Any) -> None:
+        caller: FrameType | None = frame
+        while caller and caller.f_code is not codex_model._query_default_model.__code__:
             caller = caller.f_back
-        if event == "return" and frame.f_code is processes.popen_process_group.__code__:
-            spawned.append(arg)
-        elif (
-            event == "call"
-            and frame.f_code is callee.__code__
-            and caller is not None
-            and caller.f_code is codex_model._query_default_model.__code__
-        ):
+        if caller and event == at and frame.f_code is processes.start_process_group.__code__:
             sys.setprofile(None)
-            raise error
+            if at == "return":
+                spawned.append(frame.f_locals["proc"])
+            raise KeyboardInterrupt("stop")
 
-    sys.setprofile(fail_the_reader_start)
+    sys.setprofile(stop_at_the_spawn)
     try:
-        with pytest.raises(type(error), match=str(error)):
+        with pytest.raises(KeyboardInterrupt, match="stop"):
             codex_model.codex_default_model(dict(os.environ))
     finally:
         sys.setprofile(None)
-    for server in spawned:  # none when the Stop was raised before the spawn
+    assert len(spawned) == (at == "return")
+    for server in spawned:
+        assert server.stdin is not None and server.stdout is not None
         try:
             assert server.poll() is not None, "the app-server nobody reads must be ended"
+            assert server.stdin.closed and server.stdout.closed
         finally:
             if server.poll() is None:
                 processes.kill_process_tree(server)

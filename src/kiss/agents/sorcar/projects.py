@@ -91,8 +91,8 @@ SOUND_KEYS: tuple[str, ...] = ("send_sound", "finish_sound", "victory_sound")
 ``send_sound`` and ``finish_sound`` are the boxes of the page's "Message
 sent" and "Chat finished".  ``victory_sound`` is the one box there was
 for both: a page reads it for the sound a project does not name
-(``media/main.js`` ``projectSound``) and sends the two in its place when
-the project is saved (``media/projects.js`` ``ownSettings``).
+(``media/main.js`` ``projectSound``), and a save that changes one of the
+two stores both in its place (``persistence._project_with_changes``).
 """
 
 SOUND_CHOICE_KEYS: tuple[str, ...] = ("send_sound_choice", "finish_sound_choice")
@@ -349,7 +349,7 @@ def overlay_fields(settings: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
-def register_keys(settings: dict[str, Any]) -> None:
+def register_keys(settings: dict[str, Any], own: bool = True) -> None:
     """Have the API keys of project *settings* replaced in tool output from now on.
 
     They are stored in ``history.db``, which a task can query, and are
@@ -358,11 +358,25 @@ def register_keys(settings: dict[str, Any]) -> None:
 
     Args:
         settings: A project's settings, stored or about to be.
+        own: Whether the project is of whoever the calling code runs for
+            (the one who saves it): the live output of their commands, and
+            of nobody else's, waits at an end that may begin one of its keys
+            (:func:`kiss.core.secret_redaction.add_secrets`).
     """
-    add_secrets(_api_keys(settings))
+    add_secrets(_api_keys(settings), own)
 
 
 def register_secrets() -> None:
-    """Have the API keys of every stored project replaced in tool output (:func:`register_keys`)."""
-    for project in persistence._list_projects():
-        register_keys(project["settings"])
+    """Have the API keys of every stored project replaced in tool output (:func:`register_keys`).
+
+    The keys of the projects that whoever the calling code runs for created
+    are that caller's own, by the rule of :func:`run_settings`.  Those of
+    everybody else's projects are replaced where they stand whole, and no
+    live output of the caller's waits for them.
+    """
+    stored = persistence._list_projects()
+    creators = persistence._project_owners([project["id"] for project in stored])
+    guest = user_context.current()
+    caller = guest.user if guest is not None else ""
+    for project in stored:
+        register_keys(project["settings"], creators.get(project["id"]) == caller)

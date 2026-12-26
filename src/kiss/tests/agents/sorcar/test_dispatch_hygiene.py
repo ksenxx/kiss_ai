@@ -160,6 +160,12 @@ class TestUnknownAgentHints:
         for name in ("worker", "subagent", "helper"):
             assert str(resolve_agent(name, "")).startswith(f"Error: unknown agent '{name}'")
 
+    def test_unknown_user_path_is_an_error_string(self) -> None:
+        """A ``~user`` that names no user is a missing path, not a RuntimeError."""
+        out = resolve_agent("~nosuchuser781243/x_sea.py", "")
+        assert isinstance(out, str) and out.startswith("Error: "), out
+        assert str(Path("~nosuchuser781243/x_sea.py")) in out  # named with the OS's separator
+
     def test_misspelled_channel_gets_a_suggestion(self) -> None:
         channels = available_channels()
         if not channels:

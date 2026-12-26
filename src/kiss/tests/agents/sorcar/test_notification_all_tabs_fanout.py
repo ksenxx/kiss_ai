@@ -32,63 +32,48 @@ lingering subscriber tab via the agent's explicit ``_last_task_id``.
 
 from __future__ import annotations
 
-import subprocess
+import functools
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps
+from kiss.agents.sorcar.commit_message import fallback_commit_message
+from kiss.agents.sorcar.git_worktree import GitWorktree
+from kiss.agents.sorcar.sorcar_agent import auto_commit_changes
+from kiss.tests.agents.sorcar.test_merge_message_task_and_result import (
+    _create_worktree,
+    _make_repo,
+)
 from kiss.tests.conftest import seed_worktree
 
 
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        check=True,
-    )
-    return path
+def _fallback_message(_commit_dir: Path, user_prompt: str | None, task_result: str | None) -> str:
+    """The message of a commit no model wrote (:func:`fallback_commit_message`)."""
+    return fallback_commit_message(user_prompt, task_result)
 
 
-class _LLMUnavailable:
-    """Force the commit-message LLM helper through its fallback.
+def commit_without_llm(agent: ChatSorcarAgent) -> bool:
+    """Commit *agent*'s worktree as ``_commit_worktree`` does, with no model call.
 
-    Patches :class:`kiss.core.kiss_agent.KISSAgent` to a class whose
-    ``run`` raises, so tests stay hermetic.  Reverts on exit.
+    The real :func:`auto_commit_changes` with the agent's real bound
+    ``_broadcast_commit_notification`` as its notifier; only the message
+    is the one the generator falls back to, so the test stays hermetic.
+
+    Returns:
+        True if a commit was created.
     """
-
-    def __enter__(self) -> _LLMUnavailable:
-        import kiss.core.kiss_agent as kiss_agent_mod
-
-        self._orig = kiss_agent_mod.KISSAgent
-
-        class _RaisingAgent:
-            def __init__(self, *_a: Any, **_kw: Any) -> None:
-                pass
-
-            def run(self, *_a: Any, **_kw: Any) -> str:
-                raise RuntimeError("no LLM in test")
-
-        kiss_agent_mod.KISSAgent = _RaisingAgent  # type: ignore[misc, assignment]
-        return self
-
-    def __exit__(self, *_exc: Any) -> None:
-        import kiss.core.kiss_agent as kiss_agent_mod
-
-        kiss_agent_mod.KISSAgent = self._orig  # type: ignore[misc]
+    user_prompt, task_result = agent._commit_context()
+    return auto_commit_changes(
+        agent.worktrees[0].wt_dir,
+        user_prompt,
+        _fallback_message,
+        notify_fn=functools.partial(
+            agent._broadcast_commit_notification, f"autocommit-{time.time_ns()}"
+        ),
+        task_result=task_result,
+    )
 
 
 def _setup_worktree_agent(
@@ -97,20 +82,11 @@ def _setup_worktree_agent(
     """Build a real on-disk worktree backed by a ``ChatSorcarAgent``.
 
     Returns ``(agent, wt_dir)`` with ``agent._wt`` populated so
-    ``_commit_worktree`` runs end-to-end.
+    :func:`commit_without_llm` runs end-to-end.
     """
     repo = _make_repo(tmp / "repo")
     branch = f"kiss/wt-fanout-{branch_slug}"
-    wt_dir = repo / ".kiss-worktrees" / branch.replace("/", "_")
-    assert GitWorktreeOps.create(repo, branch, wt_dir)
-    subprocess.run(
-        ["git", "-C", str(wt_dir), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(wt_dir), "config", "user.name", "T"],
-        check=True,
-    )
+    wt_dir = _create_worktree(repo, branch)
     agent = ChatSorcarAgent("test")
     seed_worktree(agent, GitWorktree(
         repo_root=repo,
@@ -147,8 +123,7 @@ class TestPrimitiveLessPrinterDegradation:
             agent._tab_id = "tab-solo"
             agent._last_task_id = "7171"
 
-            with _LLMUnavailable():
-                assert agent._commit_worktree(agent.worktrees[0]) is True
+            assert commit_without_llm(agent) is True
 
             notifs = [
                 e for e in printer.events if e.get("type") == "notification"

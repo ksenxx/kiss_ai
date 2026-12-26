@@ -31,6 +31,11 @@ Branches that no test of this module reaches, and why:
 * ``office_ai._start_transcription``: the thread of a sound that cannot start
   (``RuntimeError`` when the process is out of threads).  Only a process that is really out of
   threads takes it, and then the test's own threads would not start either.
+* ``ai.js``, ``listen``: ``unread``, a page that is handed the microphone and cannot set up
+  its reading (``new AudioContext()`` or the nodes of the context throw).  No configuration of
+  Chromium makes that happen: the ``AudioContext`` of a headless Chromium without an audio
+  output, with ``--disable-features=WebAudio`` or ``--disable-blink-features=AudioContext``
+  is made and runs.  Only a page whose ``AudioContext`` a test replaced would take the line.
 * ``ai.js``, ``listen``: the request to run an ``AudioContext`` that was made suspended
   (``context.resume()``, as the Baby TV's recorder has it).  Chromium lets a page that hears
   its microphone start one without a press, so the context of a page that was just given the
@@ -42,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import io
 import json
 import math
@@ -59,18 +65,23 @@ from websockets.asyncio.client import ClientConnection
 
 from kiss.server import office_ai, speech
 from kiss.tests.agents.sorcar.local_model_server import ScriptedHandler, serve, text_body
+from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     _request,
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.webapp.test_office_ai import (
+    ANSWERED,
     _files_kept,
     _nonce,
     _open_office,
+    _raw_errors,
     _signed_in,
     _tell,
+    _turn,
     _until,
+    opens_the_office_tile,
 )
 from kiss.tests.webapp.test_office_tab import (
     BIN,
@@ -95,7 +106,6 @@ DENIED = (
     "The browser did not let this page hear the microphone. Allow the microphone for this site."
 )
 NO_MICROPHONE = "No microphone was found. Connect one."
-UNREAD = "The browser could not read the microphone."
 OLD = "This KISS Sorcar cannot write down speech for the office yet. Update KISS Sorcar."
 
 CAPTIONS = "OfficeSlides.ed.parts.present.captions.state()"
@@ -132,6 +142,28 @@ NOTES = """(() => {
 command), whether their microphone is lit, whether the line under them says that the page
 listens, whether the keyboard is in them, and their lines."""
 STORED = "OfficeSlides.ed.deck.slides().map((one) => one.attrs.notes || '')"
+ASKS_SEEN = """() => {
+  window.asked = [];
+  window.probed = 0;
+  addEventListener('message', ({data}) => {
+    if (data && data.kissVoiceProbe) probed = data.kissVoiceProbe;
+    else if (data && data.kissOfficeAi === 1 && data.id) asked.push([data.type, data.id]);
+  });
+}"""
+"""Keeps, in the Sorcar page, the type and the id of every request that the office's frame
+posts to it from now on (``asked``), and the last probe it posted (``probed``); it changes
+nothing of what the page does with them."""
+ENDS_SEEN = """() => {
+  window.ended = [];
+  addEventListener('message', ({data}) => {
+    if (data && data.kissOfficeAi === 1 && ['heard', 'error'].includes(data.type)) {
+      ended.push([data.id, data.type, data.text || '']);
+    }
+  });
+}"""
+"""Keeps, in the office's frame, the id, the type and the words of every last event of a sound
+that the Sorcar page posts to it from now on (``ended``).  ``ai.js`` listens first: what it
+does at such an event (send the next sound that waits) is done once the event is kept."""
 
 
 class Scribe(ScriptedHandler):
@@ -396,9 +428,16 @@ async def _crowd(ws_url: str, scribe: list[dict[str, Any]]) -> list[dict[str, An
             for number in range(sounds):
                 await page.send(_transcribe(f"{tab}.{number}", spoken, bridge=tab))
         refused = await _answers(page, 2)
-        while len(scribe) < 32:  # every sound that has a place is with the speech-to-text
-            await asyncio.sleep(0.02)
-        Scribe.lines = None
+        try:
+            deadline = time.monotonic() + 30
+            while len(scribe) < 32:  # every sound that has a place is with the speech-to-text
+                assert time.monotonic() < deadline, f"{len(scribe)} sounds were sent on"
+                with contextlib.suppress(TimeoutError):  # recv() is safe to cancel
+                    event = json.loads(await asyncio.wait_for(page.recv(), 0.05))
+                    # A third refusal or an answer: fewer than 32 sounds can be waiting.
+                    assert event.get("type") != "officeAiReply", event
+        finally:
+            Scribe.lines = None  # the sounds that wait are answered, whatever happened
         heard = await _answers(page, 32)
         await page.send(_transcribe("after", spoken))
         return refused + heard + await _answers(page, 1)
@@ -426,13 +465,18 @@ def _new_deck(browser: Any, harness: ExplorerHarness, office: str) -> tuple[Any,
     presentation open in the editor.
     """
     context, page, framed = _open_office(browser, harness, office)
-    _make_deck(page, framed)
+    try:
+        _make_deck(page, framed)
+    except BaseException:  # the caller gets no context to close
+        context.close()
+        raise
     return context, page, framed
 
 
 def _make_deck(page: Page, framed: Frame) -> None:
     """Make a presentation in the Drive that the office's frame shows, as a user does, and
-    wait until it is open in the editor."""
+    wait until it is open in the editor; the pages keep the sounds asked and answered from
+    then on (``ASKS_SEEN``, ``ENDS_SEEN``)."""
     framed.get_by_role("button", name="New", exact=True).click()
     framed.get_by_role("menuitem", name="New presentation", exact=True).click()
     named = framed.get_by_role("dialog", name="New presentation")
@@ -443,6 +487,8 @@ def _make_deck(page: Page, framed: Frame) -> None:
         "Boolean(window.OfficeSlides && OfficeSlides.ed && OfficeSlides.ed.deck.slide("
         "OfficeSlides.ed.slideId) && document.querySelector('.sl-stage .ks-slide'))",
     )
+    page.evaluate(ASKS_SEEN)
+    framed.evaluate(ENDS_SEEN)
 
 
 def _wait(framed: Frame | Page, script: str, want: Any, seconds: float = 30) -> None:
@@ -469,19 +515,67 @@ def _sounds(scribe: list[dict[str, Any]], count: int) -> None:
         time.sleep(0.02)
 
 
-def _told(framed: Frame, scribe: list[dict[str, Any]], words: str = "") -> None:
-    """Every sound that waits for its words gets *words* (none by default), and the office's
-    page has heard the answer to each when this returns.  For a page that listens no more."""
-    time.sleep(0.3)  # a sound that was on its way when the listening ended has arrived
-    assert Scribe.lines is not None
-    Scribe.lines.extend([f"en\n{words}"] * (len(scribe) - len(Scribe.lines)))
+def _asked_sounds(page: Page, framed: Frame) -> list[str]:
+    """The ids of every sound that the office's frame has sent the Sorcar page so far.
+
+    The frame posts a probe after what it sent before this call; the page gets the posts of
+    one window in the order they were made, so once it has the probe it has every sound."""
+    probe = page.evaluate("window.probed") + 1
+    framed.evaluate("(probe) => parent.postMessage({kissVoiceProbe: probe}, '*')", probe)
+    _wait(page, "window.probed", probe)
+    return [sound for kind, sound in page.evaluate("window.asked") if kind == "transcribe"]
+
+
+def _told(page: Page, framed: Frame, scribe: list[dict[str, Any]], words: str = "") -> None:
+    """Every sound that waits for its words gets *words* (none by default), also one that
+    comes meanwhile, and the office's frame has had the last event of every sound it sent when
+    this returns.  For a page that listens no more."""
     deadline = time.monotonic() + 30
-    while office_ai._hearing:
-        assert time.monotonic() < deadline, office_ai._hearing
-        time.sleep(0.02)
-    # The daemon's events reach the page in the order they were sent: after this answer the
-    # page has those of the sounds.
-    framed.evaluate("Office.ai.models().then(() => true)")
+    while True:
+        assert Scribe.lines is not None
+        Scribe.lines.extend([f"en\n{words}"] * (len(scribe) - len(Scribe.lines)))
+        # Read first: a sound that the end of another lets the frame send is sent before the
+        # frame notes that end, so it is among the sounds asked after this.
+        ended = {sound for sound, _kind, _text in framed.evaluate("window.ended")}
+        asked = _asked_sounds(page, framed)
+        if set(asked) <= ended:
+            return
+        assert time.monotonic() < deadline, (asked, ended)
+        time.sleep(0.05)
+
+
+def _heard(framed: Frame, words: str) -> None:
+    """Wait until the office's frame has been told that a sound holds *words*, and has run
+    what it does with them (a browser turn later)."""
+    said = (
+        "window.ended.some(([, kind, text]) => kind === 'heard' && text === "
+        f"{json.dumps(words)})"
+    )
+    _wait(framed, said, True)
+    _turn(framed)
+
+
+def _sound_is(sound: str, frame_locals: dict[str, Any]) -> bool:
+    """Whether ``_run_transcription`` writes down the sound *sound* of its page: a *matching*
+    of ``Pause``, bound with ``partial``."""
+    return bool(frame_locals["reply"].args[3] == sound)
+
+
+def _sound_held(sound: str) -> Pause:
+    """The daemon's thread of the sound *sound*, held before it asks the speech-to-text."""
+    return Pause(office_ai._run_transcription.__code__, functools.partial(_sound_is, sound))
+
+
+def _sounds_gated(
+    after: int, gate: threading.Event, late: list[str], frame_locals: dict[str, Any]
+) -> bool:
+    """Hold each thread of ``_run_transcription`` that writes down a sound numbered after
+    *after* until *gate* is set, for 60 s at most (*late* gets the sounds held that long): a
+    *matching* of ``Pause``, bound with ``partial``, that never pauses."""
+    sound = frame_locals["reply"].args[3]
+    if int(sound) > after and not gate.wait(60):
+        late.append(sound)
+    return False
 
 
 def _refuse_second(framed: Frame) -> int:
@@ -504,7 +598,7 @@ def _notes(framed: Frame, *names: str) -> list[Any]:
     return [said[name] for name in names]
 
 
-@needs_office
+@opens_the_office_tile
 def test_what_is_no_sound_is_refused_by_each_page(
     browser: Any, harness: ExplorerHarness, office: str, scribe: list[dict[str, Any]]
 ) -> None:
@@ -520,22 +614,14 @@ def test_what_is_no_sound_is_refused_by_each_page(
         # A frame that does not ask through Office.ai: the Sorcar page looks at the sound
         # itself.  Neither of these could be put on the page's connection: a BigInt is no JSON,
         # and the text is larger than a frame the daemon takes from a page (64 MiB).
-        raw = framed.evaluate(
-            """async (nonce) => {
-          const answers = new Promise((resolve) => {
-            const heard = [];
-            addEventListener('message', ({data}) => {
-              if (['number', 'long'].includes(data.id)) heard.push([data.id, data.error.code]);
-              if (heard.length === 2) resolve(heard);
-            });
-          });
-          const ask = (id, audio) =>
-            parent.postMessage({kissOfficeAi: 1, nonce, type: 'transcribe', id, audio}, '*');
-          ask('number', 5n);
-          ask('long', 'A'.repeat(70 << 20));
-          return answers;
-        }""",
+        raw = _raw_errors(
+            framed,
             _nonce(page),
+            ["number", "long"],
+            """(ask) => {
+          ask({type: 'transcribe', id: 'number', audio: 5n});
+          ask({type: 'transcribe', id: 'long', audio: 'A'.repeat(70 << 20)});
+        }""",
         )
         assert raw == [["number", "bad_request"], ["long", "too_large"]] and scribe == []
         spoken = base64.b64encode(SPOKEN).decode()
@@ -548,7 +634,7 @@ def test_what_is_no_sound_is_refused_by_each_page(
         context.close()
 
 
-@needs_office
+@opens_the_office_tile
 def test_a_show_is_captioned_with_what_is_said(
     browser: Any, harness: ExplorerHarness, office: str, scribe: list[dict[str, Any]]
 ) -> None:
@@ -568,42 +654,71 @@ def test_a_show_is_captioned_with_what_is_said(
     try:
         ready = "[Office.ai.available, Office.limits.capture, Office.ai.limits.audio_chars]"
         assert framed.evaluate(ready) == [True, True, LIMITS["audio_chars"]]
-        Scribe.lines = [None, f"bn\n{BENGALI}"]  # the second utterance is written down first
         framed.evaluate(  # (void: Playwright would call the function that ``on`` returns)
             "window.seen = []; "
             "void OfficeSlides.ed.on('captions', (now) => window.seen.push(now.text))"
         )
-        page.keyboard.press("F5")
-        _until(framed, "Boolean(document.querySelector('.sl-present'))")
-        page.keyboard.press("Control+Shift+C")
-        _wait(framed, f"{CAPTIONS}.status", "Listening…")
-        (one,) = framed.evaluate(BOXES)
-        assert [one[name] for name in ("shown", "note", "text", "lang")] == [
-            True, True, "Listening…", "en",
-        ]
-        # The switch of the show's bar is lit.  The box stands above the bar while the pointer
-        # moves, and near the edge of the slide once the bar is gone.
-        switch = framed.locator(BAR).get_by_role("button", name="Captions", exact=True)
-        page.mouse.move(700, 300)
-        page.mouse.move(710, 310)
-        foot, bar = framed.evaluate(
-            "[document.querySelector('.sl-captions-box').getBoundingClientRect().bottom,"
-            f" document.querySelector('{BAR}').getBoundingClientRect().top]"
-        )
-        assert switch.get_attribute("aria-pressed") == "true" and foot <= bar
-        _wait(framed, "Boolean(document.querySelector('.sl-present-awake'))", False)
-        (one,) = framed.evaluate(BOXES)
-        (_, top, _, tall), (_, high) = one["box"], one["area"]
-        assert abs(top + tall - 0.94 * high) <= 2
-        _sounds(scribe, 2)
-        Scribe.lines[0] = f"hi\n{HINDI}"
+        # The ids of the frame's requests count up: the utterances of the show are the three
+        # after the list of the models.
+        framed.evaluate(ANSWERED.format(promise="Office.ai.models().then(() => true)"))
+        ((kind, last),) = page.evaluate("window.asked.slice(-1)")
+        first, second = (str(int(last) + step) for step in (1, 2))
+        assert kind == "models"
+        # The daemon holds the first utterance before it is written down, and every one after
+        # the second (the microphone goes on): the second is the first that the speech-to-text
+        # hears, the first the second, and the later ones wait until the first had its words.
+        Scribe.lines = [f"bn\n{BENGALI}"]
+        held = _sound_held(first)
+        gate, late = threading.Event(), list[str]()
+        later = functools.partial(_sounds_gated, int(second), gate, late)
+        code = office_ai._run_transcription.__code__
+        with Pauses(held, Pause(code, later)), contextlib.ExitStack() as gates:
+            gates.callback(gate.set)  # the later utterances go on, whatever happens
+            page.keyboard.press("F5")
+            _until(framed, "Boolean(document.querySelector('.sl-present'))")
+            page.keyboard.press("Control+Shift+C")
+            _wait(framed, f"{CAPTIONS}.status", "Listening…")
+            (one,) = framed.evaluate(BOXES)
+            assert [one[name] for name in ("shown", "note", "text", "lang")] == [
+                True,
+                True,
+                "Listening…",
+                "en",
+            ]
+            # The switch of the show's bar is lit.  The box stands above the bar while the
+            # pointer moves, and near the edge of the slide once the bar is gone.
+            switch = framed.locator(BAR).get_by_role("button", name="Captions", exact=True)
+            page.mouse.move(700, 300)
+            page.mouse.move(710, 310)
+            foot, bar = framed.evaluate(
+                "[document.querySelector('.sl-captions-box').getBoundingClientRect().bottom,"
+                f" document.querySelector('{BAR}').getBoundingClientRect().top]"
+            )
+            assert switch.get_attribute("aria-pressed") == "true" and foot <= bar
+            _wait(framed, "Boolean(document.querySelector('.sl-present-awake'))", False)
+            (one,) = framed.evaluate(BOXES)
+            (_, top, _, tall), (_, high) = one["box"], one["area"]
+            assert abs(top + tall - 0.94 * high) <= 2
+            # The words of the second utterance reach the page first: they wait for the first.
+            assert held.paused.wait(30)
+            _wait(framed, f"window.ended.some(([sound]) => sound === '{second}')", True)
+            _turn(framed)
+            assert set(framed.evaluate("window.seen")) <= {""}
+            Scribe.lines.append(f"hi\n{HINDI}")
+            held.release()
+            _sounds(scribe, 2)  # the first utterance is heard before the later ones
+            gate.set()
+        assert not held.expired and late == []
         both = f"{HINDI} {BENGALI}"
         _wait(framed, f"{CAPTIONS}.text", both)
         assert framed.evaluate("[...new Set(window.seen)]") == ["", HINDI, both]
         assert framed.evaluate(f"{CAPTIONS}.lang") == "bn"
         (one,) = framed.evaluate(BOXES)
         assert [one[name] for name in ("shown", "note", "text", "lang")] == [
-            True, False, both, "bn",
+            True,
+            False,
+            both,
+            "bn",
         ]
         (left, _, width, _), (wide, high) = one["box"], one["area"]
         assert abs(left + width / 2 - wide / 2) <= 1 and width <= 0.82 * wide + 1  # in the middle
@@ -611,11 +726,13 @@ def test_a_show_is_captioned_with_what_is_said(
         assert (sound.getframerate(), sound.getnchannels(), sound.getsampwidth()) == (16000, 1, 2)
         assert 0.9 <= sound.getnframes() / 16000 <= 1.9  # half a second of buzz and its pause
         letters = {}
-        for size in ("small", "large", "huge"):
-            framed.evaluate(f"OfficeSlides.ed.parts.present.captions.set('size', '{size}')")
+        # The settings of the captions, as the menu beside their button chooses them.
+        rows = "OfficeSlides.ed.parts.present.captions.items()"
+        for size, label in (("small", "Small"), ("large", "Large"), ("huge", "Extra large")):
+            framed.evaluate(f"{rows}[0].sub().find((one) => one.name === '{label}').run()")
             letters[size] = framed.evaluate(BOXES)[0]["letters"]
         assert letters["small"] < letters["large"] < letters["huge"]
-        framed.evaluate("OfficeSlides.ed.parts.present.captions.set('place', 'top')")
+        framed.evaluate(f"{rows}[1].sub().find((one) => one.name === 'Top').run()")
         (one,) = framed.evaluate(BOXES)
         assert abs(one["box"][1] - 0.06 * high) <= 2
         # The show ends: nothing is heard.  The next one, with the window of the audience, is
@@ -624,7 +741,7 @@ def test_a_show_is_captioned_with_what_is_said(
         _until(framed, "!document.querySelector('.sl-present')")
         rests = {"size": "huge", "place": "top", "lang": "", "status": "", "text": ""}
         assert framed.evaluate(CAPTIONS) == {"on": True, **rests}
-        _told(framed, scribe, "said in the first show")
+        _told(page, framed, scribe, "said in the first show")
         # The switch of the menu, while no show runs: off, and on again for the next show.
         row = framed.get_by_role("menuitemcheckbox", name="Captions")
         for checked in ("true", "false"):
@@ -667,9 +784,10 @@ def test_a_show_is_captioned_with_what_is_said(
         assert framed.evaluate(CAPTIONS) == {"on": False, **rests}
         assert switch.get_attribute("aria-pressed") == "false"
         assert [box["shown"] for box in framed.evaluate(BOXES) + hall.evaluate(BOXES)] == [
-            False, False,
+            False,
+            False,
         ]
-        _told(framed, scribe, "said before they went off")
+        _told(page, framed, scribe, "said before they went off")
         assert framed.evaluate(f"{CAPTIONS}.text") == ""
         page.keyboard.press("Control+Shift+C")
         _wait(framed, f"{CAPTIONS}.status", "Listening…")
@@ -687,9 +805,10 @@ def test_a_show_is_captioned_with_what_is_said(
         assert framed.evaluate("[...new Set(window.seen)]") == ["said before it", ""]
         assert framed.evaluate(f"{CAPTIONS}.on") is False
         assert [box["shown"] for box in framed.evaluate(BOXES) + hall.evaluate(BOXES)] == [
-            False, False,
+            False,
+            False,
         ]
-        _told(framed, scribe)
+        _told(page, framed, scribe)
         heard = len(scribe)
         time.sleep(2.5)  # longer than an utterance and its pause: the microphone is given back
         assert len(scribe) == heard and framed.evaluate(TOASTS) == [failed]
@@ -706,41 +825,38 @@ def test_a_show_is_captioned_with_what_is_said(
         context.close()
 
 
-HANDED = """(unread) => {
-  const ask = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-  window.given = [];
-  navigator.mediaDevices.getUserMedia = async (what) => {
-    const stream = await ask(what);
-    window.given.push(...stream.getTracks());
-    return stream;
-  };
-  if (unread) {
-    window.AudioContext = function () { throw new DOMException('No audio.', 'NotSupportedError'); };
-  }
-}"""
-"""Keeps the tracks of every microphone that the browser hands the office's page, in
-``window.given``; with *unread*, no ``AudioContext`` can be made in that page any more, as in
-a browser that cannot read the microphone it hands over."""
+INPUTS = (
+    "navigator.mediaDevices.enumerateDevices()"
+    ".then((all) => all.filter((one) => one.kind === 'audioinput').length)"
+)
+"""How many microphones the browser of a page knows of."""
 LISTENED = """new Promise((resolve) => {
   const told = [];
+  const end = () => {
+    listening.drop();
+    resolve(told);
+  };
   const onError = ({code, message}) => {
     told.push([code, message]);
-    setTimeout(resolve, 300, told);
+    setTimeout(end, 300);
   };
-  Office.ai.listen({ onStart: () => told.push('start'), onText: () => told.push('text'), onError });
+  const listening = Office.ai.listen({
+    onStart: () => told.push('start'), onText: () => told.push('text'), onError,
+  });
+  setTimeout(end, 30000);  // what was told, should the listening not fail
 })"""
-"""What ``Office.ai.listen`` tells a caller of the test's own, until a moment after it failed."""
+"""What ``Office.ai.listen`` tells a caller of the test's own, until a moment after it failed
+(30 s at most); the listening is dropped then, whatever it was told."""
 
 
-@needs_office
+@opens_the_office_tile
 @pytest.mark.parametrize(
     ("flags", "code", "why"),
     [
         (["--use-fake-device-for-media-stream"], "denied", DENIED),
         ([], "no_microphone", NO_MICROPHONE),
-        (GIVEN, "no_microphone", UNREAD),
     ],
-    ids=["denied", "none", "unread"],
+    ids=["denied", "none"],
 )
 def test_a_browser_that_gives_no_microphone_says_what_is_missing(
     browser: Any,
@@ -751,15 +867,15 @@ def test_a_browser_that_gives_no_microphone_says_what_is_missing(
     code: str,
     why: str,
 ) -> None:
-    """A browser in which nobody answers the question for the microphone, one that has no
-    microphone (a browser without Chromium's test microphone, on a machine that has none),
-    and one that hands its microphone over and cannot read it (no ``AudioContext`` can be made
-    in its page): the captions and the voice typing say in a sentence what is missing, once,
-    and stay off, and a microphone that was handed over is given back."""
+    """A browser in which nobody answers the question for the microphone, and one that has no
+    microphone (a browser without Chromium's test microphone, on a machine that has none): the
+    captions and the voice typing say in a sentence what is missing, once, and stay off, and
+    nothing is sent to be written down."""
     other = browser.browser_type.launch(args=["--ignore-certificate-errors", *flags])
     try:
         _, page, framed = _new_deck(other, harness, office)
-        framed.evaluate(HANDED, why == UNREAD)
+        if code == "no_microphone" and framed.evaluate(INPUTS):
+            pytest.skip("this machine has a microphone: Chromium finds it without its test one")
         page.keyboard.press("F5")
         _until(framed, "Boolean(document.querySelector('.sl-present'))")
         page.keyboard.press("Control+Shift+C")
@@ -771,10 +887,8 @@ def test_a_browser_that_gives_no_microphone_says_what_is_missing(
         page.keyboard.press("Control+Shift+S")
         _wait(framed, TOASTS, [f"{why} Captions are off.", f"Voice typing has stopped. {why}"])
         assert _notes(framed, "on", "lit", "listening") == [False, False, False]
-        # A caller hears of it once, and no microphone that the browser handed over stays open.
-        assert framed.evaluate(LISTENED) == [[code, why]]
-        given = framed.evaluate("window.given.map((track) => track.readyState)")
-        assert given == ["ended"] * (3 if why == UNREAD else 0) and scribe == []
+        # A caller hears of it once.
+        assert framed.evaluate(LISTENED) == [[code, why]] and scribe == []
     finally:
         other.close()
 
@@ -836,7 +950,7 @@ def test_a_sorcar_from_before_the_bridge_took_sound_is_to_be_updated(
         context.close()
 
 
-@needs_office
+@opens_the_office_tile
 def test_the_speaker_notes_are_typed_by_voice(
     browser: Any, harness: ExplorerHarness, office: str, scribe: list[dict[str, Any]]
 ) -> None:
@@ -865,8 +979,18 @@ def test_the_speaker_notes_are_typed_by_voice(
             """(async () => {
           for (const press of [1, 2]) OfficeSlides.ed.run('tools.voice-notes');
           await null;  // the notes have asked for the microphone: this question is behind theirs
-          const own = await navigator.mediaDevices.getUserMedia({audio: true});
-          for (const track of own.getTracks()) track.stop();
+          // Given back whenever it comes; waited for 10 s at most.
+          const own = navigator.mediaDevices.getUserMedia({audio: true});
+          own.then((stream) => { for (const track of stream.getTracks()) track.stop(); }, () => {});
+          let timer = 0;
+          const late = new Promise((_, fail) => {
+            timer = setTimeout(() => fail(new Error('no microphone in 10 s')), 10000);
+          });
+          try {
+            await Promise.race([own, late]);
+          } finally {
+            clearTimeout(timer);
+          }
         })()"""
         )
         assert _notes(framed, "on", "lit", "listening") == [False] * 3
@@ -920,14 +1044,14 @@ def test_the_speaker_notes_are_typed_by_voice(
         _wait(framed, NOTES, {**listens, "lines": written})
         framed.evaluate("document.activeElement.blur()")  # the keyboard goes nowhere: at once
         assert _notes(framed, "on", "lit", "listening") == [False, False, False]
-        _told(framed, scribe)
+        _told(page, framed, scribe)
         framed.evaluate("document.querySelector('.sl-app').focus()")
         page.keyboard.press("Control+Shift+S")
         _wait(framed, f"{NOTES}.listening", True)
         _sounds(scribe, len(Scribe.lines) + 1)
         framed.evaluate(f"OfficeSlides.ed.go('{second}')")  # another slide: it is over at once,
         assert _notes(framed, "on", "lit", "listening", "lines") == [False, False, False, []]
-        _told(framed, scribe, "never written")  # and what was said is given up
+        _told(page, framed, scribe, "never written")  # and what was said is given up
         after = whole.replace("typed", "typed and on one")
         assert framed.evaluate(STORED) == [after, ""] and _notes(framed, "lines") == [[]]
         # So is what a dictation that the user ended had still to write: its words are not for
@@ -937,7 +1061,7 @@ def test_the_speaker_notes_are_typed_by_voice(
         _sounds(scribe, len(Scribe.lines) + 1)
         page.keyboard.press("Control+Shift+S")
         framed.evaluate(f"OfficeSlides.ed.go('{first}')")
-        _told(framed, scribe, "late")
+        _told(page, framed, scribe, "late")
         assert framed.evaluate(STORED) == [after, ""] and _notes(framed, "lines") == [written]
         framed.evaluate(f"OfficeSlides.ed.go('{second}')")
         # While an input method composes in the notes the words wait, and follow what it wrote.
@@ -947,8 +1071,7 @@ def test_the_speaker_notes_are_typed_by_voice(
         composed = {"text": "にほん", "selectionStart": 3, "selectionEnd": 3}
         ime.send("Input.imeSetComposition", composed)
         _say("spoken")
-        _sounds(scribe, len(Scribe.lines))
-        time.sleep(0.5)  # the words have come to the page, which holds them back
+        _heard(framed, "spoken")  # the words have come to the page, which holds them back
         assert "spoken" not in "".join(_notes(framed, "lines")[0])
         ime.send("Input.insertText", {"text": "日本"})
         _wait(framed, f"{NOTES}.lines.at(-1).endsWith('日本 spoken')", True)
@@ -959,7 +1082,7 @@ def test_the_speaker_notes_are_typed_by_voice(
         assert _notes(framed, "on", "lit") == [False, False]
         shown = "document.querySelector('.sl-film-voice').checkVisibility()"
         assert framed.evaluate(shown) is False
-        _told(framed, scribe)
+        _told(page, framed, scribe)
         # The row of the menu Tools, which an editor as narrow as the Office tab has behind the
         # button More: the notes open again for it and take the keyboard.  The dictation goes
         # on while the keyboard is in the palette: words that come then are typed nowhere.
@@ -976,13 +1099,12 @@ def test_the_speaker_notes_are_typed_by_voice(
         field = framed.get_by_role("combobox", name="Commands")
         written = _notes(framed, "lines")[0]
         _say("left out")
-        _sounds(scribe, len(Scribe.lines))
-        time.sleep(0.5)  # the words have come to the page
+        _heard(framed, "left out")  # the words have come to the page
         assert _notes(framed, "on", "lines") == [True, written] and field.input_value() == ""
         field.fill("voice type")
         page.keyboard.press("Enter")
         _wait(framed, f"{NOTES}.on", False)
-        _told(framed, scribe)
+        _told(page, framed, scribe)
         page.keyboard.press("Control+Shift+S")
         _wait(framed, f"{NOTES}.listening", True)
         framed.get_by_role("button", name="More", exact=True).click()
@@ -1029,7 +1151,7 @@ def _apart(a: list[int], b: list[int]) -> bool:
     return a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1]
 
 
-@needs_office
+@opens_the_office_tile
 def test_plain_notes_are_typed_by_voice_in_a_window_of_any_size(
     browser: Any, harness: ExplorerHarness, office: str, scribe: list[dict[str, Any]]
 ) -> None:
@@ -1063,7 +1185,7 @@ def test_plain_notes_are_typed_by_voice_in_a_window_of_any_size(
         assert _notes(framed, "on", "held") == [True, False]
         framed.evaluate("document.querySelector('.sl-app').focus()")  # and on the slide: no more
         _wait(framed, f"{NOTES}.on", False)
-        _told(framed, scribe)
+        _told(page, framed, scribe)
         page.set_viewport_size({"width": 1440, "height": 900})
         for wide, high in SIZES:
             page.evaluate(SIZED, [wide, high])
@@ -1082,7 +1204,7 @@ def test_plain_notes_are_typed_by_voice_in_a_window_of_any_size(
             assert all(_apart(got[a], got[b]) for a, b in pairs), got
             page.keyboard.press("Control+Shift+S")
             _wait(framed, f"{NOTES}.on", False)
-            _told(framed, scribe)
+            _told(page, framed, scribe)
         page.keyboard.press("Control+Shift+S")
         _wait(framed, f"{NOTES}.listening", True)
         framed.evaluate("OfficeSlides.ed.setMode('grid')")  # the grid covers the notes

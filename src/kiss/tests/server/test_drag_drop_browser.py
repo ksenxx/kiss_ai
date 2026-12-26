@@ -32,10 +32,8 @@ import contextlib
 import json
 import socket
 import struct
-import subprocess
 import sys
 import threading
-import time
 import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -45,8 +43,8 @@ import pytest
 from playwright.sync_api import Frame, Page, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from kiss.tests.conftest import goto_retrying_network_change
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.conftest import goto_retrying_network_change, wait_for
+from kiss.tests.server.conftest import assert_repo_root, find_free_port, run_git_checked
 from kiss.tests.server.test_remote_webapp_offline_shell import _LiveServer
 
 pytestmark = pytest.mark.timeout(240)
@@ -297,17 +295,21 @@ def live(tmp_path: Path, silent: _Silent) -> Iterator[_LiveServer]:
         "</body></html>\n"
     )
     (root / "paper.md").write_text("# Paper\n\n![the chart](pic.png)\n")
-    for command in (
-        ["git", "init", "-q"],
-        ["git", "add", "notes.txt", "docs"],
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "one"],
-    ):
-        subprocess.run(command, cwd=root, check=True)
+    run_git_checked(root, "init", "-q")
+    assert_repo_root(root)
+    run_git_checked(root, "add", "notes.txt", "docs")
+    run_git_checked(
+        root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false",
+        "commit", "-q", "-m", "one",
+    )
     (root / "notes.txt").write_text("hello notes, changed\n")
     server = _LiveServer(root, find_free_port())
-    server.start()
-    yield server
-    server.stop()
+    # stop() also ends a server whose start ran past start()'s deadline.
+    try:
+        server.start()
+        yield server
+    finally:
+        server.stop()
 
 
 # What a drag shows while it starts: the pill a drag of several things
@@ -326,6 +328,14 @@ _COARSE_CLOCK = {
     "privacy.resistFingerprinting.reduceTimerPrecision.jitter": False,
 }
 
+# A Firefox that takes no authority from the machine's own trust store.  The
+# daemon of a test has a CA of its own, with a key of its own, under the name
+# of the CA a developer's keychain trusts (`KISS Sorcar Local CA <host>`).
+# Firefox on macOS, which reads the keychain, then refused every page of the
+# daemon (`Page.goto: SEC_ERROR_UNKNOWN`) whatever `ignore_https_errors`
+# said; a CA under another name, or this setting, lets the pages through.
+_NO_ROOTS_OF_THE_MACHINE = {"security.enterprise_roots.enabled": False}
+
 
 @contextlib.contextmanager
 def _chat_page(
@@ -339,7 +349,9 @@ def _chat_page(
         if not Path(getattr(p, engine).executable_path).is_file():
             pytest.skip(f"Playwright's {engine} is not installed")
         args = ["--ignore-certificate-errors"] if engine == "chromium" else []
-        browser = getattr(p, engine).launch(args=args, firefox_user_prefs=prefs)
+        browser = getattr(p, engine).launch(
+            args=args, firefox_user_prefs={**_NO_ROOTS_OF_THE_MACHINE, **(prefs or {})}
+        )
         try:
             context = browser.new_context(
                 ignore_https_errors=True, viewport={"width": 1400, "height": 900}
@@ -352,13 +364,9 @@ def _chat_page(
                 page, f"https://127.0.0.1:{live.port}/", wait_until="domcontentloaded"
             )
             page.wait_for_function("document.getElementById('app').style.display === ''")
-            # A first load folds the sections of the side panel.
-            if page.evaluate(
-                "document.getElementById('meta-explorer').classList.contains('collapsed')"
-            ):
-                page.click("#meta-explorer .meta-section-toggle")
-            page.click("#meta-explorer-tab")
-            page.wait_for_selector(_row(live.tmp_path / "notes.txt"))
+            _open_explorer(page)
+            # Wait for the new content pane to settle before measuring rows.
+            page.locator(_row(live.tmp_path / "notes.txt")).hover()
             yield page
             assert errors == []
         finally:
@@ -370,6 +378,13 @@ def page(request: pytest.FixtureRequest, live: _LiveServer) -> Iterator[Page]:
     """The chat page of *live* in one engine (_chat_page)."""
     with _chat_page(live, request.param) as chat:
         yield chat
+
+
+def _open_explorer(page: Page) -> None:
+    """Open the Explorer app or return to it from a file or terminal."""
+    if not page.locator(".kapp-tab-view #explorer-app").is_visible():
+        page.click("#explorer-app-btn")
+        page.wait_for_selector(".kapp-tab-view #explorer-app")
 
 
 def _row(path: Path) -> str:
@@ -385,20 +400,39 @@ def _centre(page: Page, selector: str) -> tuple[float, float]:
     return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
 
 
+def _press(page: Page, x: float, y: float) -> None:
+    """Press the mouse at the point (x, y) of the page, once the page answers a press there.
+
+    The window answers no press while the picture it showed blends
+    into the one with another pane (main.js blendPane: the 120 ms
+    after the first file opens beside the chat).  Nobody presses what
+    they have not seen yet; a script would.
+    """
+    page.mouse.move(x, y)
+    page.wait_for_function(
+        "([x, y]) => document.elementFromPoint(x, y) !== document.documentElement", arg=[x, y]
+    )
+    page.mouse.down()
+
+
+def _rest_on_tab(page: Page, selector: str) -> None:
+    """Hold a drag over a content tab until the page switches to it."""
+    x, y = _centre(page, selector)
+    page.mouse.move(x, y, steps=8)
+    page.wait_for_selector(f'{selector}[aria-selected="true"]', timeout=5000)
+    page.mouse.move(x + 2, y + 1)
+
+
 def _drag(page: Page, source: str, target: str, hold: str = "", rest_on: str = "") -> None:
     """Drag *source* onto *target* with the mouse, *hold* down, resting on *rest_on* on the way."""
     x, y = _centre(page, source)
-    page.mouse.move(x, y)
-    page.mouse.down()
+    _press(page, x, y)
     page.mouse.move(x + 6, y + 6, steps=3)
     if hold:
         page.keyboard.down(hold)
     if rest_on:
-        rx, ry = _centre(page, rest_on)
-        page.mouse.move(rx, ry, steps=8)
-        # A tab opens under a drag that rests on it for 700 ms.
-        page.wait_for_timeout(1000)
-        page.mouse.move(rx + 2, ry + 1)
+        _rest_on_tab(page, rest_on)
+        page.wait_for_selector(target)
     tx, ty = _centre(page, target)
     page.mouse.move(tx, ty, steps=12)
     page.mouse.up()
@@ -454,12 +488,41 @@ _REPLAY_JS = """sel => {
     }, 300);
   </` + `script>`;
 }"""
+# Run in the page: every label the drag's ghost shows, in turn, goes
+# into window.__ghostLabels (a label shown again in a row once).
+_GHOST_LABELS_JS = """() => {
+  window.__ghostLabels = [];
+  new MutationObserver(() => {
+    const ghost = document.querySelector('.kiss-drag-label.following');
+    const label = ghost ? ghost.textContent : '';
+    const seen = window.__ghostLabels;
+    if (label && seen[seen.length - 1] !== label) seen.push(label);
+  }).observe(document.body, {subtree: true, childList: true, characterData: true});
+}"""
+# Run in the page, on the preview's selector: as _REPLAY_JS, the
+# preview's document plays the bridge; it tells of a drag, and of its
+# release when the page posts it 'end' (the release came in the frame).
+_END_LATER_JS = """sel => {
+  const frame = document.querySelector(sel);
+  const nonce = /\\(window,"([0-9a-f]+)","[0-9a-f]+"\\);/.exec(frame.srcdoc)[1];
+  frame.srcdoc = `<!doctype html><h1>Played</h1><script>
+    const channel = new MessageChannel();
+    parent.postMessage(
+      {kissPreviewDragPort: true, nonce: '${nonce}'}, '*', [channel.port2]);
+    const port = channel.port1;
+    port.postMessage(
+      {t: 'start', n: 1, picture: false, url: 'https://link.test/', x: 20, y: 20});
+    addEventListener('message', e => {
+      if (e.data === 'end') port.postMessage({t: 'end', n: 1, x: 20, y: 20});
+    });
+  </` + `script>`;
+}"""
 
 
 def _show(page: Page, path: Path) -> Frame:
     """Open the file at *path* from the Explorer; the frame of its preview, once on show."""
+    _open_explorer(page)
     page.click(_row(path))
-    # The preview of a file opened before stays on show until this tab is.
     page.wait_for_selector(
         f'#content-tab-bar .chat-tab[aria-selected="true"]:has-text("{path.name}")'
     )
@@ -506,8 +569,7 @@ def _in_preview(page: Page, selector: str) -> tuple[float, float]:
 
 def _pick_up(page: Page, start: tuple[float, float]) -> None:
     """Press the mouse at *start* and move it far enough for a drag to begin."""
-    page.mouse.move(*start)
-    page.mouse.down()
+    _press(page, *start)
     page.mouse.move(start[0] + 6, start[1] + 6, steps=3)
 
 
@@ -529,10 +591,7 @@ def _chip_names(page: Page) -> list[str]:
 
 def _until(holds: Callable[[], Any], what: str) -> None:
     """Wait until *holds* is true of the disk; *what* names it in a failure."""
-    deadline = time.monotonic() + 20
-    while not holds():
-        assert time.monotonic() < deadline, what
-        time.sleep(0.05)
+    assert wait_for(holds, timeout=20), what
 
 
 def _wait_for_chips(page: Page, paths: list[str]) -> None:
@@ -608,7 +667,8 @@ def test_things_of_the_explorer_dropped_on_the_chat(page: Page, live: _LiveServe
     tx, ty = _centre(page, "#task-input")
     page.mouse.move(tx, ty, steps=10)
     page.wait_for_function(
-        "document.querySelector('#input-container.drop-ready .drop-hint').textContent !== ''"
+        "(document.querySelector('#input-container.drop-ready .drop-hint')?.textContent"
+        " ?? '') !== ''"
     )
     assert page.evaluate("window.__pill") == "2 items"
     page.mouse.up()
@@ -687,30 +747,31 @@ def test_files_of_the_computer(page: Page, live: _LiveServer) -> None:
 def test_terminal_takes_the_paths_dropped_on_it(page: Page, live: _LiveServer) -> None:
     """A dropped file or folder is typed into the shell as a word; a tab opens under a drag."""
     root = live.tmp_path
-    page.click("#meta-launcher-tab")
     page.click("#terminal-btn")
     page.wait_for_selector(".terminal-view .xterm")
-    page.click("#meta-explorer-tab")
+    terminal_tab = '#content-tab-bar .chat-tab:has-text("Terminal")'
     page.click(".terminal-view")
     page.keyboard.type("cat ")
-    _drag(page, _row(root / "notes.txt"), ".terminal-view")
+    _open_explorer(page)
+    _drag(page, _row(root / "notes.txt"), ".terminal-view", rest_on=terminal_tab)
     _wait_for_terminal(page, f"cat {root / 'notes.txt'}")
     page.keyboard.press("Enter")
     _wait_for_terminal(page, "hello notes, changed")
     page.keyboard.type("ls -d ")
-    _drag(page, _row(root / "my folder"), ".terminal-view")
+    _open_explorer(page)
+    _drag(page, _row(root / "my folder"), ".terminal-view", rest_on=terminal_tab)
     _wait_for_terminal(page, f"ls -d '{root / 'my folder'}'")
     page.keyboard.press("Enter")
 
-    # With a file on show, the terminal's tab opens under a drag that
-    # rests on it, and takes the drop.
+    # A file on show can also be dragged by its tab over the terminal tab.
+    _open_explorer(page)
     page.click(_row(root / "pic.png"))
     page.wait_for_selector("img.content-image")
-    terminal_tab = '#content-tab-bar .chat-tab:has-text("Terminal")'
     assert page.get_attribute(terminal_tab, "aria-selected") == "false"
-    _drag(page, _row(root / "docs"), ".terminal-view", rest_on=terminal_tab)
+    picture_tab = '#content-tab-bar .chat-tab:has-text("pic.png")'
+    _drag(page, picture_tab, ".terminal-view", rest_on=terminal_tab)
     assert page.get_attribute(terminal_tab, "aria-selected") == "true"
-    _wait_for_terminal(page, str(root / "docs"))
+    _wait_for_terminal(page, str(root / "pic.png"))
 
 
 def test_pictures_tabs_and_changed_files_dropped_on_the_chat(
@@ -725,7 +786,8 @@ def test_pictures_tabs_and_changed_files_dropped_on_the_chat(
     _wait_for_chips(page, [picture])
     _drag(page, '#content-tab-bar .chat-tab:has-text("pic.png")', "#task-input")
     _wait_for_chips(page, [picture, picture])
-    page.click("#meta-scm-tab")
+    page.click("#source-control-app-btn")
+    page.wait_for_selector(".kapp-tab-view #source-control-app")
     page.wait_for_selector('.scm-row[data-scm-path$="notes.txt"]')
     _drag(page, '.scm-row[data-scm-path$="notes.txt"]', "#task-input")
     _wait_for_chips(page, [picture, picture, str(root / "notes.txt")])
@@ -746,7 +808,7 @@ def test_pictures_and_links_of_a_preview_are_dragged_out(page: Page, live: _Live
     page.mouse.move(*composer, steps=12)
     page.wait_for_selector(f"{_GHOST} img")
     page.wait_for_function(
-        "document.querySelector('#input-container.drop-ready .drop-hint').textContent"
+        "document.querySelector('#input-container.drop-ready .drop-hint')?.textContent"
         " === 'Drop to attach'"
     )
     ghost = page.locator(_GHOST).bounding_box()
@@ -775,12 +837,16 @@ def test_pictures_and_links_of_a_preview_are_dragged_out(page: Page, live: _Live
     page.mouse.click(*_in_preview(page, "#site"))
     assert frame.evaluate("window.clicks") == 2
 
-    # A folder of the Explorer takes the picture as a file.
-    _drag_between(page, _in_preview(page, "#chart"), _centre(page, _row(root / "docs")))
+    # Resting the picture on the Explorer tab reveals the folder that takes it.
+    _pick_up(page, _in_preview(page, "#chart"))
+    _rest_on_tab(page, '#content-tab-bar .chat-tab:has-text("Explorer")')
+    page.mouse.move(*_centre(page, _row(root / "docs")), steps=12)
+    page.mouse.up()
     _until(lambda: (root / "docs" / "pic.png").exists(), "the picture was not uploaded")
     assert (root / "docs" / "pic.png").read_bytes() == (root / "pic.png").read_bytes()
 
     # Escape calls the drag off: nothing is dropped where the button is let go.
+    page.click('#content-tab-bar .chat-tab:has-text("report.html")')
     _pick_up(page, _in_preview(page, "#inline"))
     page.mouse.move(*composer, steps=12)
     page.wait_for_selector(_GHOST)
@@ -828,6 +894,8 @@ def test_a_hostile_preview_cannot_make_up_a_drag_or_move_its_drop(
 ) -> None:
     """Made-up events and messages drop nothing; a real drag is dropped where the mouse is."""
     root = live.tmp_path
+    # Measure the folder before the preview hides the Explorer tab.
+    docs = _centre(page, _row(root / "docs"))
     frame = _open_preview(page, root / "hostile.html")
     composer = _centre(page, "#task-input")
     # The file can be edited, so its preview holds both bridges: the
@@ -848,7 +916,6 @@ def test_a_hostile_preview_cannot_make_up_a_drag_or_move_its_drop(
     # own scripts, as being over a folder of the Explorer.
     box = page.locator(_PREVIEW).bounding_box()
     assert box
-    docs = _centre(page, _row(root / "docs"))
     frame.evaluate("lie => { window.lie = lie; window.realDrag = true; }", {
         "clientX": docs[0] - box["x"],
         "clientY": docs[1] - box["y"],
@@ -864,6 +931,7 @@ def test_a_hostile_preview_cannot_make_up_a_drag_or_move_its_drop(
 def test_a_preview_that_leaves_its_document_gets_no_port(page: Page, live: _LiveServer) -> None:
     """A page that puts a document of its own in its frame has nothing to make up a drag on."""
     root = live.tmp_path
+    docs = _centre(page, _row(root / "docs"))
     for name in ("leaves.html", "rewrites.html"):
         frame = _show(page, root / name)
         frame.wait_for_selector("h1:has-text('Gone')")
@@ -875,7 +943,7 @@ def test_a_preview_that_leaves_its_document_gets_no_port(page: Page, live: _Live
         )
         aims = [
             {"x": x - left, "y": y - top}
-            for x, y in (_centre(page, "#task-input"), _centre(page, _row(root / "docs")))
+            for x, y in (_centre(page, "#task-input"), docs)
         ]
         frame.evaluate("aims => { window.aims = aims; }", aims)
         # Some twenty rounds of made-up hellos and drags.
@@ -1014,19 +1082,13 @@ def test_a_drag_out_of_a_preview_goes_on_when_its_tab_is_left(
 ) -> None:
     """A tab opens under the drag and hides the preview: the drop still lands where it is let go."""
     root = live.tmp_path
-    page.click("#meta-launcher-tab")
     page.click("#terminal-btn")
     page.wait_for_selector(".terminal-view .xterm")
-    page.click("#meta-explorer-tab")
     frame = _open_preview(page, root / "report.html")
     terminal_tab = '#content-tab-bar .chat-tab:has-text("Terminal")'
     assert page.get_attribute(terminal_tab, "aria-selected") == "false"
     _pick_up(page, _in_preview(page, "#chart"))
-    page.mouse.move(*_centre(page, terminal_tab), steps=8)
-    _until(
-        lambda: page.get_attribute(terminal_tab, "aria-selected") == "true",
-        "the terminal's tab did not open under the drag",
-    )
+    _rest_on_tab(page, terminal_tab)
     assert page.locator(_PREVIEW).count() == 0
     page.mouse.move(*_centre(page, "#task-input"), steps=12)
     page.wait_for_selector(f"{_GHOST} img")
@@ -1062,13 +1124,35 @@ def test_a_document_gone_from_a_preview_tells_of_no_drag(page: Page, live: _Live
     document now in the frame is the one that goes on.
     """
     _open_preview(page, live.tmp_path / "report.html")
+    page.evaluate(_GHOST_LABELS_JS)
     page.evaluate(_REPLAY_JS, _PREVIEW)
-    page.wait_for_selector(_GHOST)
-    # Time for what the older port had on its way.
-    page.wait_for_timeout(500)
-    assert page.locator(_GHOST).text_content() == "https://newer.test/"
+    newer = "https://newer.test/"
     # Nothing answers for the drag: it is given up.
-    page.wait_for_selector(_GHOST, state="detached")
+    page.wait_for_function(
+        "([ghost, newer]) => !document.querySelector(ghost)"
+        " && window.__ghostLabels.includes(newer)",
+        arg=[_GHOST, newer],
+    )
+    labels: list[str] = page.evaluate("window.__ghostLabels")
+    # Once the newer drag shows, no drag of the older port replaces it.
+    assert set(labels[labels.index(newer):]) == {newer}, labels
+    assert _chip_names(page) == []
+
+
+def test_a_release_told_after_its_preview_left_the_screen_ends_the_drag(
+    page: Page, live: _LiveServer
+) -> None:
+    """The release in a preview is told once it is hidden: the drag is over all the same."""
+    _open_preview(page, live.tmp_path / "report.html")
+    page.evaluate(_END_LATER_JS, _PREVIEW)
+    page.wait_for_selector(_GHOST)
+    page.evaluate(
+        "sel => { const f = document.querySelector(sel);"
+        " f.style.display = 'none'; f.contentWindow.postMessage('end', '*'); }",
+        _PREVIEW,
+    )
+    # No pointer comes to the page: only the frame's word can end it.
+    page.wait_for_selector(_GHOST, state="detached", timeout=3000)
     assert _chip_names(page) == []
 
 

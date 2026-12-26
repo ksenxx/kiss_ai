@@ -40,6 +40,8 @@ This module imports nothing of ``kiss``, so every module may import it.
 from __future__ import annotations
 
 import functools
+import logging
+import sys
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -86,6 +88,60 @@ def log_text(text: str, limit: int = 200) -> str:
         limit: How many characters of it the owner's log gets.
     """
     return text[:limit] if current() is None else f"<{len(text)} characters of a guest's task>"
+
+
+def log_error(error: object) -> str:
+    """Return what the machine's log may say of *error*, met by work on the task at hand.
+
+    Its text for the owner.  For a guest only what kind of error it
+    is: the text of an error can quote what it was raised over (the
+    answer of a model to what the guest wrote or said, a line of a
+    file of theirs), and the log is the machine's.
+
+    Args:
+        error: An exception, or what a service reported as its error.
+    """
+    return str(error) if current() is None else f"<{type(error).__name__} of a guest's task>"
+
+
+def log_value(value: object) -> object:
+    """Return what the machine's log may say of *value*, a field of a provider's answer.
+
+    The value itself for the owner.  For a guest only its type: a
+    field that is to hold a number or a fixed code holds whatever the
+    provider wrote there, and the log is the machine's.  So it is with
+    a field of the request that the guest's page filled in, such as
+    the type of an attachment.
+
+    Args:
+        value: What the answer, or the request, holds where a number or
+            a code belongs.
+    """
+    return value if current() is None else f"<{type(value).__name__} of a guest's task>"
+
+
+def log_failure(
+    log: logging.Logger, message: str, *args: object, level: int = logging.WARNING,
+) -> None:
+    """Log that work on the task at hand failed; called while its exception is handled.
+
+    For the owner the message and the traceback, as
+    ``log.warning(message, *args, exc_info=True)`` writes them.  For a
+    guest the message and what :func:`log_error` says of the
+    exception: a traceback ends with the text of the exception and of
+    every one it was raised from.
+
+    Args:
+        log: The logger of the calling module.
+        message: What failed, a ``%`` format string.
+        *args: The arguments of *message*.
+        level: The level to log at.
+    """
+    if current() is None:
+        log.log(level, message, *args, exc_info=True, stacklevel=2)
+    else:
+        # The kind of the error is an identifier: no "%" for *args* to fill.
+        log.log(level, f"{message}: {log_error(sys.exception())}", *args, stacklevel=2)
 
 
 @contextmanager
@@ -210,3 +266,94 @@ def inherit_in_threads() -> None:
     setattr(threading.Thread, "start", _start_for_starter)
     setattr(ThreadPoolExecutor, "submit", _submit_for_submitter)
     setattr(Future, "add_done_callback", _add_done_callback_for_caller)
+
+
+def quoting_provider[E: BaseException](error: E) -> E:
+    """Mark *error* as one whose text holds a provider's own words, and return it.
+
+    The adapter of a model writes most of its errors itself: a stream
+    that ended early, a model the caller may not use.  Into some it puts
+    what the provider answered (the message of a failed response, the
+    body of an HTTP error) or the address the request went to.  Such an
+    error is marked where it is made, and :func:`model_error` then
+    treats it like an error of the provider's SDK.
+
+    Args:
+        error: The error the adapter is about to raise.
+    """
+    setattr(error, "quotes_provider", True)
+    return error
+
+
+def handed_out(config: dict[str, Any]) -> dict[str, Any]:
+    """Return *config*, which hands the caller the address and the key of a custom model.
+
+    A custom model of the machine is its owner's.  The run of a guest
+    whom the owner shares it with is handed its configuration, keeps it,
+    and builds its models on it later.  So what is lent is noted here,
+    where it is handed out, and not where a model is first built on it:
+    the owner may have removed the model, or taken the share back, in
+    between (``multiuser.model_access.lend``).  Nothing is noted on a
+    machine of one user.
+
+    Args:
+        config: The configuration, as
+            :func:`kiss.core.models.model_info.custom_model_config` and
+            :func:`kiss.core.user_config.build_model_config` make it.
+    """
+    # Here only: this module imports nothing of ``kiss`` when it is loaded.
+    from kiss.core import singularity
+
+    private = singularity.module("multiuser.model_access")
+    if private is not None:
+        private.lend(config)
+    return config
+
+
+def model_error(error: BaseException, model: Any, text: str = "") -> str:
+    """Return what the user of the task at hand may read of *error*, which a model call raised.
+
+    The error's text for the owner, and for a guest whose call was made
+    with credentials of their own.  A guest's call on a key or a custom
+    model that the owner shared is answered for the owner's account:
+    what the provider writes of a failure can name the owner's
+    organisation, limits and use, and part of the key.  Of such an
+    error the guest reads its kind and its HTTP status alone.  That
+    holds for whatever is not a :class:`~kiss.core.kiss_error.KISSError`
+    (the error of a provider's SDK), and for a ``KISSError`` that is
+    marked as holding the provider's words (:func:`quoting_provider`).
+    Any other ``KISSError`` is in the daemon's own words (why the guest
+    may not use a model, a stream that ended early) and is the guest's
+    to read.
+
+    Args:
+        error: What the model call raised: the provider's answer, as
+            its SDK or the model's adapter reports it.
+        model: The model that made the call.  Whose credentials the
+            call carried is what is noted on it where it takes them
+            (``Model.built_for``), whatever the guest holds by now.
+            ``None`` when no model is known: a guest's call then
+            counts as made with the owner's credentials, as does one of
+            a model the factory did not build.
+        text: The error as the caller words it; ``str(error)`` when empty.
+    """
+    text = text or str(error)
+    if current() is None:
+        return text
+    # Here only: this module imports nothing of ``kiss`` when it is loaded.
+    from kiss.core import singularity
+    from kiss.core.kiss_error import KISSError
+
+    if isinstance(error, KISSError) and not getattr(error, "quotes_provider", False):
+        return text
+    private = singularity.module("multiuser.model_access")
+    built = getattr(model, "built_for", None)
+    if private is not None and not private.on_owners_credentials(built):
+        return text
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    answered = f" (HTTP {status})" if isinstance(status, int) and 100 <= status < 600 else ""
+    return (
+        f"{type(error).__name__}{answered} on a key or an endpoint that the owner of this "
+        "machine shared with you; the provider's message is about the owner's account and "
+        "is not shown"
+    )

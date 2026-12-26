@@ -21,15 +21,18 @@ KISS_HOME.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Iterator
-from typing import Any
+from functools import partial
+from typing import IO, Any
 
 import pytest
 import yaml
@@ -54,15 +57,17 @@ from kiss.agents.sorcar.task_classifier import (
     remember_classification,
 )
 from kiss.core.base import SYSTEM_PROMPT, SYSTEM_PROMPT_LITE
+from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_error import BudgetExceededError
-from kiss.server.json_printer import JsonPrinter
-from kiss.tests.conftest import clear_classification_cache, posix_only
+from kiss.tests.conftest import clear_classification_cache, posix_only, source_pinned_env
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
+    CapturePrinter,
     IsolatedKissHome,
     StandInModelServer,
     finish_response,
 )
+from kiss.tests.server.pause import Pause, noted
 
 MODEL = "claude-haiku-4-5"
 
@@ -228,19 +233,35 @@ def _verdict_body(is_simple: bool) -> dict[str, Any]:
     }
 
 
+def _is_classifier_request(request: dict[str, Any]) -> bool:
+    """Whether *request* is the classifier's (its prompt names the verdict key)."""
+    return "is_simple" in json.dumps(request.get("messages", []))
+
+
 class _CountingClassifierEndpoint:
-    """A stand-in model endpoint that counts the classifier's requests."""
+    """A stand-in model endpoint that records its requests.
+
+    The classifier's requests get the verdict ``is_simple=verdict``;
+    any other request (an agent's step) gets a successful finish call.
+    """
 
     def __init__(self, is_simple: bool = True) -> None:
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
-        self._verdict = is_simple
+        self.verdict = is_simple
         self.server = StandInModelServer(self._respond)
 
     def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             self.requests.append(request)
-        return _verdict_body(self._verdict)
+        if _is_classifier_request(request):
+            return _verdict_body(self.verdict)
+        return finish_response("<p>ok</p>")
+
+    def classifier_calls(self) -> int:
+        """Return how many of the recorded requests were the classifier's."""
+        with self._lock:
+            return sum(map(_is_classifier_request, self.requests))
 
     @property
     def model_config(self) -> dict[str, Any]:
@@ -510,23 +531,19 @@ def test_cache_key_changes_with_prompt_prefix() -> None:
 def test_cache_key_covers_api_key_and_header_routing(
     env: IsolatedKissHome, endpoint: _CountingClassifierEndpoint,
 ) -> None:
-    """Same model, same endpoint, different credentials or headers: the
-    second request must reach the model and may get its own verdict."""
+    """Same model, same endpoint, different credentials or headers: each
+    variant misses the other's memo and reaches the model again."""
     config_a = endpoint.model_config
     first = classify_task(task="route", model_name=STANDIN_MODEL, model_config=config_a)
     assert first.classification == TaskClassification(is_simple=True)
-    other = _CountingClassifierEndpoint(is_simple=False)
-    try:
-        config_b = {**other.model_config, "api_key": "kiss-other-account"}
-        second = classify_task(task="route", model_name=STANDIN_MODEL, model_config=config_b)
-        assert len(other.requests) == 1
-        assert second.classification == TaskClassification(is_simple=False)
-        config_c = {**config_a, "extra_headers": {"X-Route": "b"}}
-        third = classify_task(task="route", model_name=STANDIN_MODEL, model_config=config_c)
-        assert third.steps == 1
-        assert len(endpoint.requests) == 2
-    finally:
-        other.stop()
+    config_b = {**config_a, "api_key": "kiss-other-account"}
+    second = classify_task(task="route", model_name=STANDIN_MODEL, model_config=config_b)
+    assert second.steps == 1
+    assert len(endpoint.requests) == 2
+    config_c = {**config_a, "extra_headers": {"X-Route": "b"}}
+    third = classify_task(task="route", model_name=STANDIN_MODEL, model_config=config_c)
+    assert third.steps == 1
+    assert len(endpoint.requests) == 3
 
 
 def test_expired_memo_is_re_asked(
@@ -642,6 +659,32 @@ print("done", flush=True)
 """
 
 
+def _owned_child(stack: contextlib.ExitStack, *args: str) -> subprocess.Popen[str]:
+    """Start ``python -c *args`` on this checkout's sources, killed and reaped by *stack*."""
+    child = stack.enter_context(subprocess.Popen(
+        [sys.executable, "-c", *args],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=source_pinned_env(),
+    ))
+    stack.callback(child.kill)  # runs before the Popen's exit closes its pipes and reaps it
+    return child
+
+
+def _put_line(stream: IO[str], lines: queue.Queue[str]) -> None:
+    """Put the next line of *stream* (``""`` at its end) into *lines*."""
+    lines.put(stream.readline())
+
+
+def _next_line(child: subprocess.Popen[str], timeout: float = 60) -> str:
+    """Return the next line *child* prints, stripped; fail the test after *timeout* seconds."""
+    assert child.stdout is not None
+    lines: queue.Queue[str] = queue.Queue()
+    threading.Thread(target=_put_line, args=(child.stdout, lines), daemon=True).start()
+    try:
+        return lines.get(timeout=timeout).strip()
+    except queue.Empty:
+        pytest.fail(f"the child printed no line within {timeout} s")
+
+
 def test_concurrent_processes_keep_every_memo(env: IsolatedKissHome) -> None:
     """Two processes memoising at once lose none of their verdicts.
 
@@ -649,16 +692,10 @@ def test_concurrent_processes_keep_every_memo(env: IsolatedKissHome) -> None:
     race) memoises 50 verdicts; every read-merge-write of the file is
     a cross-process transaction, so the file ends with all 100.
     """
-    writers = [
-        subprocess.Popen(
-            [sys.executable, "-c", _WRITER_PROCESS, who],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-        )
-        for who in ("a", "b")
-    ]
-    try:
+    with contextlib.ExitStack() as stack:
+        writers = [_owned_child(stack, _WRITER_PROCESS, who) for who in ("a", "b")]
         for writer in writers:
-            assert writer.stdout is not None and writer.stdout.readline().strip() == "loaded"
+            assert _next_line(writer) == "loaded"
         for writer in writers:
             assert writer.stdin is not None
             writer.stdin.write("go\n")
@@ -666,9 +703,6 @@ def test_concurrent_processes_keep_every_memo(env: IsolatedKissHome) -> None:
         for writer in writers:
             out, _ = writer.communicate(timeout=120)
             assert writer.returncode == 0 and out.strip() == "done"
-    finally:
-        for writer in writers:
-            writer.kill()
     stored = json.loads((env.kiss_home / CLASSIFIER_CACHE_FILENAME).read_text(encoding="utf-8"))
     missing = [
         f"{who}-{k}" for who in ("a", "b") for k in range(50)
@@ -713,12 +747,13 @@ def _stop_at_replace(frame: Any, event: str, arg: object) -> None:
 
 def test_stopped_or_failed_cache_write_leaves_no_temp_file(env: IsolatedKissHome) -> None:
     """A Stop or ``OSError`` at the cache rename leaves no temp file; only the Stop propagates."""
+    previous = sys.getprofile()
     sys.setprofile(_stop_at_replace)
     try:
         with pytest.raises(KeyboardInterrupt):
             remember_classification("t", "m", None, TaskClassification(is_simple=True))
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
     assert not [name for name in os.listdir(env.kiss_home) if name.endswith(".tmp")]
     (env.kiss_home / CLASSIFIER_CACHE_FILENAME).mkdir()  # the rename onto a directory fails
     remember_classification("u", "m", None, TaskClassification(is_simple=True))
@@ -752,40 +787,40 @@ def test_wedged_lock_holder_costs_a_bounded_wait(env: IsolatedKissHome) -> None:
 
     cache_path = tc_module._cache_path()
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    holder = subprocess.Popen(
-        [sys.executable, "-c", _HOLD_LOCK, str(cache_path.with_name(cache_path.name + ".lock"))],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    )
     bound = CLASSIFIER_CACHE_LOCK_TIMEOUT_SECONDS + 20
     memo = threading.Thread(
         target=remember_classification, args=("t", "m", None, TaskClassification(True)),
     )
     lookups: list[TaskClassification | None] = []
     lookup = threading.Thread(target=lambda: lookups.append(cached_classification("u", "m")))
+    # The memo thread holds _cache_lock from its file-lock attempt on.
+    in_file_wait = threading.Event()
     try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
-        started = time.monotonic()
-        memo.start()
-        # The memo thread is inside the file wait once it holds _cache_lock.
-        while tc_module._cache_lock.acquire(blocking=False):
-            tc_module._cache_lock.release()
-            assert time.monotonic() - started < bound, "the memo never took _cache_lock"
-            time.sleep(0.01)
-        lookup.start()
-        memo.join(bound)
-        assert not memo.is_alive(), "remember_classification is still waiting for the lock"
-        assert time.monotonic() - started >= CLASSIFIER_CACHE_LOCK_TIMEOUT_SECONDS
-        lookup.join(bound)
-        assert not lookup.is_alive(), "cached_classification is still waiting"
-        assert lookups == [None]
-        # The memo went to the mirror only: the file was never written.
-        assert cached_classification("t", "m") == TaskClassification(True)
-        assert not cache_path.exists()
+        with contextlib.ExitStack() as stack:
+            lock_file = str(cache_path.with_name(cache_path.name + ".lock"))
+            holder = _owned_child(stack, _HOLD_LOCK, lock_file)
+            assert _next_line(holder) == "held"
+            started = time.monotonic()
+            with Pause(
+                exclusive_file_lock.__wrapped__.__code__,  # type: ignore[attr-defined]
+                partial(noted, in_file_wait),
+            ):
+                memo.start()
+                assert in_file_wait.wait(bound), "the memo never tried the file lock"
+            lookup.start()
+            memo.join(bound)
+            assert not memo.is_alive(), "remember_classification is still waiting for the lock"
+            assert time.monotonic() - started >= CLASSIFIER_CACHE_LOCK_TIMEOUT_SECONDS
+            lookup.join(bound)
+            assert not lookup.is_alive(), "cached_classification is still waiting"
+            assert lookups == [None]
+            # The memo went to the mirror only: the file was never written.
+            assert cached_classification("t", "m") == TaskClassification(True)
+            assert not cache_path.exists()
     finally:
-        holder.kill()
-        holder.wait(30)
-        memo.join(bound)
-        lookup.join(bound)
+        for thread in (memo, lookup):
+            if thread.ident is not None:  # started
+                thread.join(bound)
 
 
 # ---------------------------------------------------------------------------
@@ -1042,19 +1077,8 @@ def test_fold_classifier_usage_banks_and_resets(
     assert agent.budget_used == pytest.approx(0.25)
 
 
-class _CapturePrinter(JsonPrinter):
-    """A real ``JsonPrinter`` whose broadcast events are collected."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict] = []
-
-    def broadcast(self, event: dict) -> None:  # type: ignore[override]
-        self.events.append(dict(event))
-
-
 def _run_with_preloaded_classifier_spend(
-    env: IsolatedKissHome, printer: _CapturePrinter,
+    env: IsolatedKissHome, printer: CapturePrinter,
 ) -> tuple[SorcarAgent, BaseException | None]:
     """Run a zero-session ``SorcarAgent`` whose classifier already spent $0.25.
 
@@ -1090,9 +1114,9 @@ def test_fold_emits_the_cumulative_cost_for_the_ui(
     """The fold runs after the run's last event, so the run must publish
     the new total: the UI's "Cost:" otherwise omits the classifier's
     spend while the persisted task cost includes it."""
-    printer = _CapturePrinter()
+    printer = CapturePrinter()
     agent, _raised = _run_with_preloaded_classifier_spend(env, printer)
-    event = printer.events[-1]
+    event = printer.captured[-1]
     assert event["type"] == "usage_info"
     assert event["cost"] == "$0.2500"
     assert event["total_tokens"] == 123
@@ -1106,7 +1130,7 @@ def test_stopped_run_still_cleans_up_before_the_fold_event(
 ) -> None:
     """Printing raises the task's stop when it is set; the run's cleanup
     must already be done by then and the spend must stay banked."""
-    printer = _CapturePrinter()
+    printer = CapturePrinter()
     printer._thread_local.stop_event = threading.Event()
     printer._thread_local.stop_event.set()
     agent, raised = _run_with_preloaded_classifier_spend(env, printer)
@@ -1131,25 +1155,38 @@ def test_zero_classifier_spend_emits_no_extra_event(env: IsolatedKissHome) -> No
 # ---------------------------------------------------------------------------
 
 
-def _run_minimal_sorcar(agent: SorcarAgent, task: str, **kwargs: Any) -> str:
-    """Run *agent* on *task* with the smallest tool surface that still carries the edit tools.
+def _run_small(
+    agent: SorcarAgent,
+    env: IsolatedKissHome,
+    task: str,
+    endpoint: _CountingClassifierEndpoint | None = None,
+    **overrides: Any,
+) -> str:
+    """Run *agent* on *task* in *env*'s scratch repo, on a small budget and the edit tools.
 
     A run without the edit tools is a fixed toolset and runs on
     SYSTEM_LITE.md regardless of the classifier, so the ``edit`` profile
     keeps the classification verdict in charge of the prompt choice.
+    The run talks to *endpoint* when given, else to the live
+    :data:`MODEL`; *overrides* replace any of the run's arguments.
     """
-    return agent.run(
-        model_name=MODEL,
-        prompt_template=task,
-        tool_profile="edit",
-        use_memory=False,
-        web_tools=False,
-        is_parallel=False,
-        max_steps=8,
-        max_budget=2.0,
-        verbose=False,
-        **kwargs,
+    model: dict[str, Any] = (
+        {"model_name": MODEL} if endpoint is None
+        else {"model_name": STANDIN_MODEL, "model_config": endpoint.model_config}
     )
+    return agent.run(**{
+        "prompt_template": task,
+        "work_dir": str(env.repo),
+        "tool_profile": "edit",
+        "use_memory": False,
+        "web_tools": False,
+        "is_parallel": False,
+        "max_steps": 8,
+        "max_budget": 2.0,
+        "verbose": False,
+        **model,
+        **overrides,
+    })
 
 
 @live_api
@@ -1157,9 +1194,7 @@ def _run_minimal_sorcar(agent: SorcarAgent, task: str, **kwargs: Any) -> str:
 def test_simple_task_runs_with_lite_prompt(env: IsolatedKissHome) -> None:
     """A simple task's run uses SYSTEM_LITE.md as its base prompt."""
     agent = SorcarAgent("clf-lite-prompt")
-    result = _run_minimal_sorcar(
-        agent, _SIMPLE_TASK + " Call the finish tool with the answer.",
-    )
+    result = _run_small(agent, env, _SIMPLE_TASK + " Call the finish tool with the answer.")
     assert yaml.safe_load(result)["success"] is True, result
     assert agent.system_prompt.startswith(SYSTEM_PROMPT_LITE)
     assert not agent.system_prompt.startswith(SYSTEM_PROMPT)
@@ -1170,22 +1205,17 @@ def test_simple_task_runs_with_lite_prompt(env: IsolatedKissHome) -> None:
     assert agent._task_classification is None
 
 
-@live_api
-@requires_anthropic
 def test_non_simple_verdict_keeps_full_prompt(
-    env: IsolatedKissHome,
+    env: IsolatedKissHome, endpoint: _CountingClassifierEndpoint,
 ) -> None:
-    """An is_simple=False verdict keeps the full SYSTEM.md prompt."""
+    """A seeded is_simple=False verdict keeps the full SYSTEM.md prompt, unasked."""
     agent = SorcarAgent("clf-full-prompt")
     agent._classification_attempted = True
     agent._task_classification = TaskClassification(is_simple=False)
-    # The full prompt tells the model to report success only for a checked
-    # task, so the instruction names the success value it must pass.
-    result = _run_minimal_sorcar(
-        agent, "Call the finish tool with success=true and the summary DONE.",
-    )
+    result = _run_small(agent, env, _SIMPLE_TASK, endpoint)
     assert yaml.safe_load(result)["success"] is True, result
     assert agent.system_prompt.startswith(SYSTEM_PROMPT)
+    assert endpoint.requests and endpoint.classifier_calls() == 0
 
 
 @live_api
@@ -1196,34 +1226,23 @@ def test_disabled_classifier_keeps_full_prompt(
     """With classify_tasks off, every task keeps the full prompt."""
     env.write_config(classify_tasks=False)
     agent = SorcarAgent("clf-off-prompt")
-    result = _run_minimal_sorcar(
-        agent, _SIMPLE_TASK + " Call the finish tool with the answer.",
-    )
+    result = _run_small(agent, env, _SIMPLE_TASK + " Call the finish tool with the answer.")
     assert yaml.safe_load(result)["success"] is True, result
     assert agent.system_prompt.startswith(SYSTEM_PROMPT)
 
 
-@live_api
-@requires_anthropic
 def test_base_system_prompt_override_beats_verdict(
-    env: IsolatedKissHome,
+    env: IsolatedKissHome, endpoint: _CountingClassifierEndpoint,
 ) -> None:
     """A caller-supplied base prompt wins over the lite selection."""
     agent = SorcarAgent("clf-custom-prompt")
     agent._classification_attempted = True
     agent._task_classification = TaskClassification(is_simple=True)
     custom = "You are a terse assistant. Use the finish tool to answer."
-    # The instruction names the success value, as the sibling tests do: a
-    # live model asked only for "the word DONE" occasionally reports
-    # success=false, and this test is about prompt selection, not about the
-    # model's judgement of whether DONE counts as a completed task.
-    result = _run_minimal_sorcar(
-        agent,
-        "Call the finish tool with success=true and the word DONE.",
-        base_system_prompt=custom,
-    )
+    result = _run_small(agent, env, _SIMPLE_TASK, endpoint, base_system_prompt=custom)
     assert yaml.safe_load(result)["success"] is True, result
     assert agent.system_prompt.startswith(custom)
+    assert endpoint.requests and endpoint.classifier_calls() == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1271,9 +1290,7 @@ def test_classify_task_for_run_preseeds_prompt_selection(
     # The run's own prompt is a SIMPLE task: if the run re-classified
     # it, the lite prompt would be selected.  The seeded non-simple
     # verdict must win and keep the full prompt.
-    result = _run_minimal_sorcar(
-        agent, _SIMPLE_TASK + " Call the finish tool with the answer.",
-    )
+    result = _run_small(agent, env, _SIMPLE_TASK + " Call the finish tool with the answer.")
     assert yaml.safe_load(result)["success"] is True, result
     assert agent.system_prompt.startswith(SYSTEM_PROMPT)
     assert not agent.system_prompt.startswith(SYSTEM_PROMPT_LITE)
@@ -1312,13 +1329,8 @@ def test_classify_task_for_run_enabled_override_beats_config(
 # ---------------------------------------------------------------------------
 
 
-def _is_classifier_request(request: dict[str, Any]) -> bool:
-    """Whether *request* is the classifier's (its prompt names the verdict key)."""
-    return "is_simple" in json.dumps(request.get("messages", []))
-
-
 def test_classifier_sees_substituted_template_arguments(
-    env: IsolatedKissHome,
+    env: IsolatedKissHome, endpoint: _CountingClassifierEndpoint,
 ) -> None:
     """{placeholder} templates are substituted before classification.
 
@@ -1327,46 +1339,22 @@ def test_classifier_sees_substituted_template_arguments(
     run will execute — the template with its arguments filled in —
     never the raw ``{task}`` placeholder.
     """
-    seen: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def respond(request: dict[str, Any]) -> dict[str, Any]:
-        with lock:
-            seen.append(request)
-        if _is_classifier_request(request):
-            return _verdict_body(False)
-        return finish_response("<p>ok</p>")
-
-    server = StandInModelServer(respond)
-    try:
-        clear_classification_cache()
-        agent = ChatSorcarAgent("clf-substitution")
-        result = agent.run(
-            model_name=STANDIN_MODEL,
-            prompt_template="{task}",
-            arguments={"task": _DEV_TASK},
-            model_config=server.model_config,
-            work_dir=str(env.repo),
-            use_memory=False,
-            web_tools=False,
-            is_parallel=False,
-            max_steps=4,
-            max_budget=1.0,
-            verbose=False,
-            tool_profile="edit",
-        )
-    finally:
-        server.stop()
+    endpoint.verdict = False
+    result = _run_small(
+        ChatSorcarAgent("clf-substitution"), env, "{task}", endpoint,
+        arguments={"task": _DEV_TASK},
+    )
     assert yaml.safe_load(result)["success"] is True, result
-    with lock:
-        classifier_requests = [json.dumps(r["messages"]) for r in seen if _is_classifier_request(r)]
-    assert len(classifier_requests) == 1, seen
+    classifier_requests = [
+        json.dumps(r["messages"]) for r in endpoint.requests if _is_classifier_request(r)
+    ]
+    assert len(classifier_requests) == 1, endpoint.requests
     assert _DEV_TASK in classifier_requests[0]
     assert "{task}" not in classifier_requests[0]
 
 
 def test_chat_agent_classifies_only_when_the_verdict_can_choose_the_prompt(
-    env: IsolatedKissHome,
+    env: IsolatedKissHome, endpoint: _CountingClassifierEndpoint,
 ) -> None:
     """A run that cannot edit files always gets SYSTEM_LITE.md, so
     ``ChatSorcarAgent.run`` must not pay for a classification whose
@@ -1375,58 +1363,31 @@ def test_chat_agent_classifies_only_when_the_verdict_can_choose_the_prompt(
     ``edit`` profile keeps it.  A run with the caller's own base prompt,
     which replaces both, skips it too (audit 2026-11-10 L/L01-F1)."""
     custom = "You answer with the finish tool."
-    seen: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def respond(request: dict[str, Any]) -> dict[str, Any]:
-        with lock:
-            seen.append(request)
-        if _is_classifier_request(request):
-            return _verdict_body(False)
-        return finish_response("<p>ok</p>")
-
-    server = StandInModelServer(respond)
-    try:
-        cases: list[tuple[type[SorcarAgent], dict[str, Any], bool]] = [
-            (ChatSorcarAgent, {"append_basic_tools": False}, False),
-            (ChatSorcarAgent, {"tool_profile": "review"}, False),
-            (ChatSorcarAgent, {"tool_profile": "edit"}, True),
-            (SorcarAgent, {"tool_profile": "edit", "base_system_prompt": custom}, False),
-            (ChatSorcarAgent, {"tool_profile": "edit", "base_system_prompt": custom}, False),
-        ]
-        for agent_class, kwargs, classified in cases:
-            with lock:
-                seen.clear()
-            clear_classification_cache()
-            agent = agent_class("clf-chat-gate")
-            result = agent.run(
-                model_name=STANDIN_MODEL,
-                prompt_template=_DEV_TASK,
-                model_config=server.model_config,
-                work_dir=str(env.repo),
-                use_memory=False,
-                web_tools=False,
-                is_parallel=False,
-                max_steps=4,
-                max_budget=1.0,
-                verbose=False,
-                **kwargs,
-            )
-            assert yaml.safe_load(result)["success"] is True, (kwargs, result)
-            with lock:
-                classifier_calls = sum(map(_is_classifier_request, seen))
-                assert len(seen) > classifier_calls, (kwargs, seen)
-            assert classifier_calls == (1 if classified else 0), kwargs
-            assert agent.system_prompt.startswith(
-                kwargs.get("base_system_prompt")
-                or (SYSTEM_PROMPT if classified else SYSTEM_PROMPT_LITE)
-            ), kwargs
-    finally:
-        server.stop()
+    endpoint.verdict = False
+    cases: list[tuple[type[SorcarAgent], dict[str, Any], bool]] = [
+        (ChatSorcarAgent, {"tool_profile": "", "append_basic_tools": False}, False),
+        (ChatSorcarAgent, {"tool_profile": "review"}, False),
+        (ChatSorcarAgent, {}, True),
+        (SorcarAgent, {"base_system_prompt": custom}, False),
+        (ChatSorcarAgent, {"base_system_prompt": custom}, False),
+    ]
+    for agent_class, kwargs, classified in cases:
+        endpoint.requests.clear()
+        clear_classification_cache()
+        agent = agent_class("clf-chat-gate")
+        result = _run_small(agent, env, _DEV_TASK, endpoint, **kwargs)
+        assert yaml.safe_load(result)["success"] is True, (kwargs, result)
+        classifier_calls = endpoint.classifier_calls()
+        assert len(endpoint.requests) > classifier_calls, (kwargs, endpoint.requests)
+        assert classifier_calls == (1 if classified else 0), kwargs
+        assert agent.system_prompt.startswith(
+            kwargs.get("base_system_prompt")
+            or (SYSTEM_PROMPT if classified else SYSTEM_PROMPT_LITE)
+        ), kwargs
 
 
 def test_task_settings_say_when_the_classifier_called_the_task_simple(
-    env: IsolatedKissHome,
+    env: IsolatedKissHome, endpoint: _CountingClassifierEndpoint,
 ) -> None:
     """The run's ``task_settings`` event carries ``simple: True`` for a
     task the pre-run classifier called simple and no such key for one it
@@ -1434,53 +1395,30 @@ def test_task_settings_say_when_the_classifier_called_the_task_simple(
     tools): the chat page takes a task that is not simple into compact
     mode at its first progress report (``compactSwitchDue`` in
     ``media/main.js``)."""
-    verdict = [True]
-
-    def respond(request: dict[str, Any]) -> dict[str, Any]:
-        if _is_classifier_request(request):
-            return _verdict_body(verdict[0])
-        return finish_response("<p>ok</p>")
-
-    server = StandInModelServer(respond)
-    try:
-        cases: list[tuple[bool, str, bool]] = [
-            (True, "edit", True),
-            (False, "edit", False),
-            (True, "review", False),
-        ]
-        for is_simple, profile, says_simple in cases:
-            verdict[0] = is_simple
-            clear_classification_cache()
-            printer = _CapturePrinter()
-            result = ChatSorcarAgent("clf-settings").run(
-                model_name=STANDIN_MODEL,
-                prompt_template=_DEV_TASK,
-                model_config=server.model_config,
-                work_dir=str(env.repo),
-                tool_profile=profile,
-                use_memory=False,
-                web_tools=False,
-                is_parallel=False,
-                max_steps=4,
-                max_budget=1.0,
-                printer=printer,
-                verbose=False,
-            )
-            assert yaml.safe_load(result)["success"] is True, (profile, result)
-            settings = [
-                event["settings"]
-                for event in printer.events
-                if event["type"] == "task_settings"
-            ]
-            assert len(settings) == 1, (profile, printer.events)
-            assert settings[0].get("simple") == (True if says_simple else None), (
-                is_simple, profile, settings[0],
-            )
-    finally:
-        server.stop()
+    cases: list[tuple[bool, str, bool]] = [
+        (True, "edit", True),
+        (False, "edit", False),
+        (True, "review", False),
+    ]
+    for is_simple, profile, says_simple in cases:
+        endpoint.verdict = is_simple
+        clear_classification_cache()
+        printer = CapturePrinter()
+        result = _run_small(
+            ChatSorcarAgent("clf-settings"), env, _DEV_TASK, endpoint,
+            tool_profile=profile, printer=printer,
+        )
+        assert yaml.safe_load(result)["success"] is True, (profile, result)
+        settings = [event["settings"] for event in printer.events_of_type("task_settings")]
+        assert len(settings) == 1, (profile, printer.captured)
+        assert settings[0].get("simple") == (True if says_simple else None), (
+            is_simple, profile, settings[0],
+        )
 
 
-def test_preseed_is_gated_like_the_run_it_describes(env: IsolatedKissHome) -> None:
+def test_preseed_is_gated_like_the_run_it_describes(
+    env: IsolatedKissHome, endpoint: _CountingClassifierEndpoint,
+) -> None:
     """A driver's pre-seed pays for a classification only when the run would.
 
     Told the run's settings, ``classify_task_for_run`` applies the run's
@@ -1492,64 +1430,36 @@ def test_preseed_is_gated_like_the_run_it_describes(env: IsolatedKissHome) -> No
     """
     custom = "You answer with the finish tool."
     task = "Look over the parser module."
-    seen: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def respond(request: dict[str, Any]) -> dict[str, Any]:
-        with lock:
-            seen.append(request)
-        if _is_classifier_request(request):
-            return _verdict_body(False)
-        return finish_response("<p>ok</p>")
-
-    server = StandInModelServer(respond)
-    try:
-        cases: list[tuple[bool, dict[str, Any], bool, bool]] = [
-            # (the driver describes the run, the run's settings, a reviewer's child, classified)
-            (True, {"tool_profile": ""}, False, True),
-            (True, {"tool_profile": "review"}, False, False),
-            (True, {"tool_profile": "", "append_basic_tools": False}, False, False),
-            (True, {"tool_profile": "", "base_system_prompt": custom}, False, False),
-            (True, {"tool_profile": ""}, True, False),
-            (True, {"tool_profile": "edit"}, True, True),
-            (False, {"tool_profile": "edit"}, True, True),
-        ]
-        for described, settings, reviewer, classified in cases:
-            case = (described, settings, reviewer)
-            with lock:
-                seen.clear()
-            clear_classification_cache()
-            agent = SorcarAgent("clf-preseed-gate")
-            if reviewer:
-                agent._subagent_info = {"reviewer": True}
-            agent.classify_task_for_run(
-                STANDIN_MODEL, task, server.model_config, enabled=True,
-                **(settings if described else {}),
-            )
-            with lock:
-                assert sum(map(_is_classifier_request, seen)) == (1 if classified else 0), case
-            result = agent.run(
-                model_name=STANDIN_MODEL,
-                prompt_template=task,
-                model_config=server.model_config,
-                work_dir=str(env.repo),
-                use_memory=False,
-                web_tools=False,
-                is_parallel=False,
-                max_steps=4,
-                max_budget=1.0,
-                verbose=False,
-                **settings,
-            )
-            assert yaml.safe_load(result)["success"] is True, (case, result)
-            with lock:
-                assert sum(map(_is_classifier_request, seen)) == (1 if classified else 0), case
-            assert agent.system_prompt.startswith(
-                settings.get("base_system_prompt")
-                or (SYSTEM_PROMPT if classified else SYSTEM_PROMPT_LITE)
-            ), case
-    finally:
-        server.stop()
+    endpoint.verdict = False
+    cases: list[tuple[bool, dict[str, Any], bool, bool]] = [
+        # (the driver describes the run, the run's settings, a reviewer's child, classified)
+        (True, {"tool_profile": ""}, False, True),
+        (True, {"tool_profile": "review"}, False, False),
+        (True, {"tool_profile": "", "append_basic_tools": False}, False, False),
+        (True, {"tool_profile": "", "base_system_prompt": custom}, False, False),
+        (True, {"tool_profile": ""}, True, False),
+        (True, {"tool_profile": "edit"}, True, True),
+        (False, {"tool_profile": "edit"}, True, True),
+    ]
+    for described, settings, reviewer, classified in cases:
+        case = (described, settings, reviewer)
+        endpoint.requests.clear()
+        clear_classification_cache()
+        agent = SorcarAgent("clf-preseed-gate")
+        if reviewer:
+            agent._subagent_info = {"reviewer": True}
+        agent.classify_task_for_run(
+            STANDIN_MODEL, task, endpoint.model_config, enabled=True,
+            **(settings if described else {}),
+        )
+        assert endpoint.classifier_calls() == (1 if classified else 0), case
+        result = _run_small(agent, env, task, endpoint, **settings)
+        assert yaml.safe_load(result)["success"] is True, (case, result)
+        assert endpoint.classifier_calls() == (1 if classified else 0), case
+        assert agent.system_prompt.startswith(
+            settings.get("base_system_prompt")
+            or (SYSTEM_PROMPT if classified else SYSTEM_PROMPT_LITE)
+        ), case
 
 
 def test_classifier_spend_counts_against_the_run_budget(

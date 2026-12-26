@@ -16,19 +16,15 @@ read-write lock, making concurrent access safe.
 
 from __future__ import annotations
 
-import json
-import random
-import shutil
 import sqlite3
-import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from typing import Any
 
-import kiss.agents.sorcar.persistence as th
+import pytest
+
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import (
     _add_task,
@@ -36,7 +32,12 @@ from kiss.agents.sorcar.persistence import (
     _load_chat_context,
     _save_task_result,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
+from kiss.tests.server.parallel_agent_harness import StandInModelServer, finish_response
+
+# Each worker of a concurrent scenario waits here until all have started, so their
+# reads and writes overlap; a worker that never comes breaks the barrier, not the test run.
+_BARRIER_SECONDS = 30
 
 
 def _retry_on_busy[T](op: Callable[[], T], attempts: int = 8) -> T:
@@ -61,100 +62,32 @@ def _retry_on_busy[T](op: Callable[[], T], attempts: int = 8) -> T:
     assert last is not None
     raise last
 
-def _finish_response(model: str = "gpt-4o-mini") -> dict:
-    """OpenAI chat-completion body that calls ``finish``."""
-    return {
-        "id": "chatcmpl-fin",
-        "object": "chat.completion",
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "call_fin",
-                            "type": "function",
-                            "function": {
-                                "name": "finish",
-                                "arguments": json.dumps(
-                                    {"success": "true", "summary_in_html": "done"}
-                                ),
-                            },
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-    }
+
+@pytest.fixture
+def model_config() -> Iterator[dict[str, Any]]:
+    """The ``model_config`` of a local model server that answers every request with ``finish``."""
+    server = StandInModelServer(_finish)
+    try:
+        yield server.model_config
+    finally:
+        server.stop()
 
 
-class _FinishHandler(BaseHTTPRequestHandler):
-    """Returns a ``finish`` tool call for every POST request."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        cl = int(self.headers.get("Content-Length", 0))
-        if cl:
-            self.rfile.read(cl)
-        body = json.dumps(_finish_response()).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+def _finish(request: dict[str, Any]) -> dict[str, Any]:
+    """Answer any chat-completions *request* with a ``finish`` tool call."""
+    return finish_response()
 
 
-def _start_server() -> tuple[ThreadingHTTPServer, str]:
-    """Start a local HTTP server and return ``(server, base_url)``."""
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FinishHandler)
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    return srv, f"http://127.0.0.1:{srv.server_port}/v1"
-
-
-def _redirect(tmpdir: str) -> tuple:
-    """Point the persistence module at a temp directory and reset the conn."""
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved: tuple) -> None:
-    (th._DB_PATH, th._KISS_DIR) = saved
-
-
-
-class TestSequentialSharedChatId:
+class TestSequentialSharedChatId(TempDbTestBase):
     """Multiple sequential ChatSorcarAgents with the same chat_id share history."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-        self.srv, self.url = _start_server()
-
-    def teardown_method(self) -> None:
-        self.srv.shutdown()
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_sequential_agents_accumulate_in_same_chat(self) -> None:
+    def test_sequential_agents_accumulate_in_same_chat(
+        self, model_config: dict[str, Any]
+    ) -> None:
         """Three agents run sequentially with the same chat_id.
 
         All three tasks should appear under one chat session.
         """
-        model_config = {"base_url": self.url, "api_key": "test-key"}
-
         agent1 = ChatSorcarAgent("seq-1")
         agent1.run(
             prompt_template="task alpha",
@@ -193,34 +126,8 @@ class TestSequentialSharedChatId:
         for entry in context:
             assert entry["result"] == "<p>done</p>"
 
-    def test_results_are_persisted_for_each_agent(self) -> None:
-        """Each agent's result is individually persisted under the shared chat."""
-        model_config = {"base_url": self.url, "api_key": "test-key"}
 
-        agent1 = ChatSorcarAgent("r-1")
-        agent1.run(
-            prompt_template="compute alpha",
-            model_name="gpt-4o-mini",
-            model_config=model_config,
-            work_dir=self.tmpdir,
-        )
-        chat_id = agent1.chat_id
-
-        agent2 = ChatSorcarAgent("r-2")
-        agent2.resume_chat_by_id(chat_id)
-        agent2.run(
-            prompt_template="compute bravo",
-            model_name="gpt-4o-mini",
-            model_config=model_config,
-            work_dir=self.tmpdir,
-        )
-
-        context = _load_chat_context(chat_id)
-        assert len(context) == 2
-        assert all(e["result"] == "<p>done</p>" for e in context)
-
-
-class TestParallelFlowSimulation:
+class TestParallelFlowSimulation(TempDbTestBase):
     """Simulate the run_parallel flow: parent + sequential sub-agents.
 
     A ``run_parallel`` child is a ``ChatSorcarAgent`` sub-task that
@@ -229,25 +136,12 @@ class TestParallelFlowSimulation:
     concurrency issues.
     """
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-        self.srv, self.url = _start_server()
-
-    def teardown_method(self) -> None:
-        self.srv.shutdown()
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_parent_then_sub_agents_share_chat_id(self) -> None:
+    def test_parent_then_sub_agents_share_chat_id(self, model_config: dict[str, Any]) -> None:
         """Parent runs, then sub-agents with same chat_id accumulate in session.
 
         Replicates the run_parallel flow: parent establishes
         chat_id, sub-agents resume it.
         """
-        model_config = {"base_url": self.url, "api_key": "test-key"}
-
         parent = ChatSorcarAgent("parent")
         parent.run(
             prompt_template="parent task",
@@ -280,9 +174,10 @@ class TestParallelFlowSimulation:
         for st in sub_tasks:
             assert st in recorded_tasks
 
-    def test_no_parent_chat_id_means_separate_sessions(self) -> None:
+    def test_no_parent_chat_id_means_separate_sessions(
+        self, model_config: dict[str, Any]
+    ) -> None:
         """Without a shared chat_id, each agent starts its own session."""
-        model_config = {"base_url": self.url, "api_key": "test-key"}
         task_names = ["independent-a", "independent-b"]
 
         agents = []
@@ -301,10 +196,8 @@ class TestParallelFlowSimulation:
             f"Expected 2 distinct chat_ids, got {len(chat_ids)}: {chat_ids}"
         )
 
-    def test_sub_agent_sees_parent_context_in_prompt(self) -> None:
+    def test_sub_agent_sees_parent_context_in_prompt(self, model_config: dict[str, Any]) -> None:
         """Sub-agent's prompt includes parent's task/result from chat history."""
-        model_config = {"base_url": self.url, "api_key": "test-key"}
-
         parent = ChatSorcarAgent("parent")
         parent.run(
             prompt_template="initial setup task",
@@ -323,17 +216,8 @@ class TestParallelFlowSimulation:
         assert "follow-up task" in prompt
 
 
-class TestChatContextVisibleToSubAgents:
+class TestChatContextVisibleToSubAgents(TempDbTestBase):
     """Sub-agents can see prior chat context when building their prompts."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_sub_agent_sees_prior_tasks_in_prompt(self) -> None:
         """A sub-agent with a shared chat_id sees prior tasks in build_chat_prompt."""
@@ -377,7 +261,10 @@ class TestChatContextVisibleToSubAgents:
         assert "result-b" in prompt2
 
 
-class TestConcurrentThreadPoolExecutor:
+# A worker stuck on the read/write lock would also hold the pool's shutdown: the thread
+# method ends the whole pytest process after the deadline instead of hanging it.
+@pytest.mark.timeout(300, method="thread")
+class TestConcurrentThreadPoolExecutor(TempDbTestBase):
     """Concurrent sub-agents via ThreadPoolExecutor with shared chat_id.
 
     These tests verify that the persistence module's per-thread SQLite
@@ -385,24 +272,13 @@ class TestConcurrentThreadPoolExecutor:
     and writes from multiple agent threads.
     """
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-        self.srv, self.url = _start_server()
-
-    def teardown_method(self) -> None:
-        self.srv.shutdown()
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_concurrent_agents_accumulate_in_shared_chat(self) -> None:
+    def test_concurrent_agents_accumulate_in_shared_chat(
+        self, model_config: dict[str, Any]
+    ) -> None:
         """Multiple agents run concurrently via ThreadPoolExecutor.
 
         All tasks must appear in the shared chat_id's history.
         """
-        model_config = {"base_url": self.url, "api_key": "test-key"}
-
         parent = ChatSorcarAgent("parent")
         parent.run(
             prompt_template="parent task",
@@ -414,9 +290,10 @@ class TestConcurrentThreadPoolExecutor:
         assert chat_id
 
         sub_tasks = [f"concurrent-task-{i}" for i in range(5)]
+        start = threading.Barrier(len(sub_tasks), timeout=_BARRIER_SECONDS)
 
         def run_sub(task_name: str) -> str:
-            time.sleep(random.uniform(0.01, 0.08))
+            start.wait()
             agent = ChatSorcarAgent(f"P-{task_name}")
             agent.resume_chat_by_id(chat_id)
             return agent.run(
@@ -448,16 +325,16 @@ class TestConcurrentThreadPoolExecutor:
         """
         chat_id = _allocate_chat_id()
         errors: list[str] = []
+        start = threading.Barrier(10, timeout=_BARRIER_SECONDS)
 
         def writer(idx: int) -> None:
-            time.sleep(random.uniform(0.01, 0.05))
             try:
+                start.wait()
                 task_id, _ = _retry_on_busy(
                     lambda: _add_task(
                         f"concurrent-write-{idx}", chat_id=chat_id,
                     )
                 )
-                time.sleep(random.uniform(0.005, 0.02))
                 _retry_on_busy(
                     lambda: _save_task_result(
                         result=f"result-{idx}", task_id=task_id,
@@ -466,7 +343,7 @@ class TestConcurrentThreadPoolExecutor:
             except Exception as exc:
                 errors.append(f"writer-{idx}: {exc}")
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=10) as pool:
             list(pool.map(writer, range(10)))
 
         assert not errors, f"Concurrent write errors: {errors}"
@@ -485,15 +362,21 @@ class TestConcurrentThreadPoolExecutor:
         chat_id = _allocate_chat_id()
         read_errors: list[str] = []
         write_errors: list[str] = []
+        start = threading.Barrier(16, timeout=_BARRIER_SECONDS)
+        task_added = threading.Event()
+        task_seen = threading.Event()
 
         def writer(idx: int) -> None:
-            time.sleep(random.uniform(0.005, 0.03))
             try:
+                start.wait()
                 task_id, _ = _retry_on_busy(
                     lambda: _add_task(
                         f"rw-task-{idx}", chat_id=chat_id,
                     )
                 )
+                task_added.set()
+                # No result is saved until a reader has seen a task: reads overlap the writes.
+                assert task_seen.wait(_BARRIER_SECONDS), "no reader observed a written task"
                 _retry_on_busy(
                     lambda: _save_task_result(
                         result=f"rw-result-{idx}", task_id=task_id,
@@ -503,15 +386,18 @@ class TestConcurrentThreadPoolExecutor:
                 write_errors.append(f"writer-{idx}: {exc}")
 
         def reader(idx: int) -> None:
-            time.sleep(random.uniform(0.005, 0.03))
             try:
+                start.wait()
+                assert task_added.wait(_BARRIER_SECONDS), "no writer added a task"
                 ctx = _retry_on_busy(lambda: _load_chat_context(chat_id))
+                assert ctx, "a read after a committed task saw an empty chat"
                 for entry in ctx:
                     assert entry["task"] is not None
+                task_seen.set()
             except Exception as exc:
                 read_errors.append(f"reader-{idx}: {exc}")
 
-        with ThreadPoolExecutor(max_workers=12) as pool:
+        with ThreadPoolExecutor(max_workers=16) as pool:
             futures = []
             for i in range(8):
                 futures.append(pool.submit(writer, i))
@@ -521,27 +407,27 @@ class TestConcurrentThreadPoolExecutor:
 
         assert not write_errors, f"Write errors: {write_errors}"
         assert not read_errors, f"Read errors: {read_errors}"
+        assert task_seen.is_set()
 
         context = _load_chat_context(chat_id)
         assert len(context) == 8
 
-    def test_concurrent_agents_with_random_sleep(self) -> None:
-        """Stress test: 8 concurrent agents with random delays.
+    def test_concurrent_agents_with_random_sleep(self, model_config: dict[str, Any]) -> None:
+        """Stress test: 8 concurrent agents released together.
 
-        Each agent adds a random sleep before persisting to maximize
-        the chance of interleaved DB operations.
+        All agents start at once to maximize interleaved DB operations.
         """
-        model_config = {"base_url": self.url, "api_key": "test-key"}
         chat_id = _allocate_chat_id()
         t0, chat_id = _add_task("seed-task", chat_id=chat_id)
         _save_task_result(result="seed-result", task_id=t0)
 
         task_names = [f"stress-{i}" for i in range(8)]
         errors: list[str] = []
+        start = threading.Barrier(len(task_names), timeout=_BARRIER_SECONDS)
 
         def run_agent(name: str) -> None:
-            time.sleep(random.uniform(0.01, 0.08))
             try:
+                start.wait()
                 agent = ChatSorcarAgent(f"S-{name}")
                 agent.resume_chat_by_id(chat_id)
                 agent.run(

@@ -183,8 +183,15 @@ class TestSaveJsonConfig:
         config = ChannelConfig(tmp_path / "chan", ("api_key",))
         config.path.parent.mkdir(parents=True)
         config.path.write_bytes(raw)
-        assert config.load() is None
-        assert config.load_metadata() is None
-        assert config.load_secret("api_key") == ""
-        config.scrub_secrets(("api_key",))
+        # The default limit, whatever limit this interpreter was started with
+        # (``-X int_max_str_digits=0`` would make the long integer JSON).
+        limit = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(4300)
+        try:
+            assert config.load() is None
+            assert config.load_metadata() is None
+            assert config.load_secret("api_key") == ""
+            config.scrub_secrets(("api_key",))
+        finally:
+            sys.set_int_max_str_digits(limit)
         assert config.path.read_bytes() == raw  # nothing to scrub: the file is left as it is

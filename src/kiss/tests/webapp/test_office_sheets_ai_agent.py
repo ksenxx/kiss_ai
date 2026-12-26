@@ -31,7 +31,9 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Frame, Locator, Page, expect
 
+from kiss.server import office_ai
 from kiss.tests.conftest import requires_anthropic_api_key
+from kiss.tests.server.pause import Pause, any_call
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     harness,  # noqa: F401  (module fixture used by param name)
@@ -41,17 +43,24 @@ from kiss.tests.webapp.test_office_ai import (
     OTHER,
     ROUTER,
     ROUTERS,
+    _carried,
     _chats_settle_at,
     _drop_pages,
+    _listen,
     _open_office,
     _spent,
     _until,
     routers_picked,
+    spent_at_least,
 )
+from kiss.tests.webapp.test_office_sheets_ai_cells import _answered, _enter
+from kiss.tests.webapp.test_office_slides_ai import OWN, SECOND, _next_user
 from kiss.tests.webapp.test_office_tab import (
     BIN,
-    login,  # noqa: F401  (fixture of ``office``)
+    USER,
+    login,  # noqa: F401  (fixture used by param name, and of ``office``)
     office,  # noqa: F401  (fixture used by param name)
+    the_tile_opens_the_office,
 )
 from kiss.tests.webapp.test_remote_terminal_tab import (
     browser,  # noqa: F401  (module fixture used by param name)
@@ -63,6 +72,7 @@ pytestmark = [
     pytest.mark.skipif(
         not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries"
     ),
+    the_tile_opens_the_office,  # every test opens the office from the tile
 ]
 
 PATIENCE = 180_000  # the milliseconds a model has for one request of the user
@@ -86,11 +96,12 @@ BUDGET = (
 FLORINS = "Money is counted in florins here. Never say dollars or euros."
 THREE = "What do all three items cost together, one of each, and in which currency? One sentence."
 STORED_MODEL = "kiss-office-ai-agent-model"  # where the page keeps the model its user chose
-# What the browser keeps for the assistant, by the first part of each key (the user and the
+CELLS_MODEL = "kiss-office-ai-cells-model"  # and the one its user chose for the AI cells
+# What the browser keeps for the assistant, by the first part of each key (whose it is and the
 # spreadsheet follow it).
 STORE = """() => Object.fromEntries(Object.keys(localStorage)
   .filter((key) => key.startsWith('kiss-office-ai-agent-'))
-  .map((key) => [key.split(':')[0], localStorage.getItem(key)]))"""
+  .map((key) => [key.split('/')[0], localStorage.getItem(key)]))"""
 IDLE = "Boolean(window.OfficeSheets) && OfficeSheets.idle()"
 GO = "([r, c]) => OfficeSheets.commands.context().selection.go(r, c)"
 # The rows of a block from A1 on, as one step of the workbook's user.
@@ -194,16 +205,42 @@ def _shop(page: Page, framed: Frame) -> None:
     _until(framed, IDLE)
 
 
-def _assistant(framed: Frame) -> Locator:
-    """Open the assistant with the button of the title row and choose the model; its panel."""
+def _picker(framed: Frame, usual: str) -> Locator:
+    """Open the assistant with the button of the title row: the picker of its model, once the
+    bridge has listed the models. The first choice names the user's default, *usual*, then."""
     framed.get_by_role("button", name="Ask AI").click()
     panel = framed.get_by_role("complementary", name="Assistant")
     picker = panel.get_by_label("Model of the assistant")
-    # The first choice names the user's default once the bridge has listed the models.
-    expect(picker.locator("option").first).to_have_text(f"Sorcar\u2019s choice ({MODEL})")
+    expect(picker.locator("option").first).to_have_text(f"Sorcar\u2019s choice ({usual})")
+    return picker
+
+
+def _assistant(framed: Frame) -> Locator:
+    """Open the assistant with the button of the title row and choose the model; its panel."""
+    picker = _picker(framed, MODEL)
     assert picker.locator("option").count() > 2
     picker.select_option(MODEL)
-    return panel
+    return framed.get_by_role("complementary", name="Assistant")
+
+
+def _cells_picker(page: Page, framed: Frame, usual: str) -> Locator:
+    """Ask a cell a question, which brings the chip of the AI cells, and open the chip: the
+    picker of the model of the cells, once its first choice names the user's default, *usual*."""
+    framed.evaluate(GO, [5, 0])
+    framed.evaluate("() => OfficeSheets.commands.context().focus()")
+    _enter(page, framed, '=AI("Is 3 greater than 2?")')
+    _answered(framed, 1)
+    framed.get_by_role("button", name="AI in cells: every answer is in.").click()
+    box = framed.get_by_role("dialog", name="AI in cells")
+    picker = box.get_by_role("combobox", name="Model for AI cells")
+    expect(picker.locator("option").first).to_have_text(f"Sorcar's choice ({usual})")
+    return picker
+
+
+def _kept(framed: Frame, key: str) -> str | None:
+    """What the browser keeps under *key* for the user of the page; None for nothing."""
+    kept: str | None = framed.evaluate(f"(name) => localStorage.getItem(({OWN})(name))", key)
+    return kept
 
 
 def _ask(panel: Locator, text: str) -> None:
@@ -277,7 +314,7 @@ def test_a_question_is_answered_from_the_cells_with_references_and_its_cost(
     finally:
         context.close()
     after = _spent(harness)
-    assert after["cost"] - before["cost"] >= spent
+    assert spent_at_least(after["cost"] - before["cost"], spent), (after, before, spent)
 
 
 def test_a_change_is_drafted_for_review_and_lands_as_one_step_when_accepted(
@@ -382,51 +419,59 @@ def test_an_answer_shows_as_it_is_written_and_stop_ends_the_model_at_once(
         expect(box).to_be_focused()
         assert box.evaluate("(one) => one.selectionStart") == len(waits)
 
-        _ask(panel, ESSAY)
-        assert _chats_settle_at(1)  # the daemon is asking the model
-        # The box keeps the keyboard while the assistant works: what is typed there waits (Enter
-        # sends nothing, and it stops nothing either).
-        expect(box).to_be_focused()
-        box.fill("And lakes?")
-        box.press("Enter")
-        expect(box).to_have_value("And lakes?")
-        expect(panel.locator(".sheet-ai-reply")).to_have_count(2)
-        expect(panel.locator(".sheet-ai-reply").nth(1)).to_have_attribute("data-state", "working")
-        # However often the panel is closed while the request runs, one message says that the
-        # assistant keeps working: none is left behind to stop a later request.
-        working = framed.get_by_role("status").filter(has_text="The assistant keeps working")
-        box.press("Escape")
-        # Ctrl+J opens a panel that is closed: one that is still closing would not tell
-        expect(panel).to_be_hidden()
-        expect(working).to_have_count(1)
-        page.keyboard.press("Control+j")
-        expect(box).to_have_value("And lakes?")  # what was typed is there again
-        box.press("Escape")
-        expect(panel).to_be_hidden()
-        expect(working).to_have_count(1)
-        # A request made meanwhile (words typed into the command palette) is neither asked nor
-        # lost: it waits in the box under what was typed there, and a message says why.
-        # Enter runs what the palette offers first: the keys wait until it offers the request.
-        page.keyboard.press("Control+k")
-        expect(options.first).to_be_visible()
-        page.keyboard.type("which item is the cheapest")
-        expect(options).to_have_text([re.compile("^Ask AI: which item is the cheapest")])
-        page.keyboard.press("Enter")
-        expect(box).to_have_value("And lakes?\nwhich item is the cheapest")
-        expect(
-            framed.get_by_role("status").filter(has_text="The assistant is still working.")
-        ).to_have_text(
-            "The assistant is still working. Your request is in the box: "
-            "send it when the answer is there."
-        )
-        expect(panel.locator(".sheet-ai-reply")).to_have_count(2)
-        expect(panel.locator(".sheet-ai-reply").nth(1)).to_have_attribute("data-state", "working")
-        box.fill("")
-        panel.get_by_role("button", name="Stop").click()
-        reply = panel.locator(".sheet-ai-reply").nth(1)
-        expect(reply).to_have_attribute("data-state", "stopped")
-        expect(reply.locator(".sheet-ai-meta")).to_contain_text("Stopped")
-        assert _chats_settle_at(0, 10)
+        # The daemon's worker of the request is held before it asks the model, so the request
+        # is still working at every step below however fast a model would answer.
+        with Pause(office_ai._run_chat.__code__, any_call) as held:
+            _ask(panel, ESSAY)
+            assert held.paused.wait(30)  # the daemon has taken the request
+            # The box keeps the keyboard while the assistant works: what is typed there waits
+            # (Enter sends nothing, and it stops nothing either).
+            expect(box).to_be_focused()
+            box.fill("And lakes?")
+            box.press("Enter")
+            expect(box).to_have_value("And lakes?")
+            expect(panel.locator(".sheet-ai-reply")).to_have_count(2)
+            expect(panel.locator(".sheet-ai-reply").nth(1)).to_have_attribute(
+                "data-state", "working"
+            )
+            # However often the panel is closed while the request runs, one message says that
+            # the assistant keeps working: none is left behind to stop a later request.
+            working = framed.get_by_role("status").filter(has_text="The assistant keeps working")
+            box.press("Escape")
+            # Ctrl+J opens a panel that is closed: one that is still closing would not tell
+            expect(panel).to_be_hidden()
+            expect(working).to_have_count(1)
+            page.keyboard.press("Control+j")
+            expect(box).to_have_value("And lakes?")  # what was typed is there again
+            box.press("Escape")
+            expect(panel).to_be_hidden()
+            expect(working).to_have_count(1)
+            # A request made meanwhile (words typed into the command palette) is neither asked
+            # nor lost: it waits in the box under what was typed there, and a message says why.
+            # Enter runs what the palette offers first: the keys wait until it offers it.
+            page.keyboard.press("Control+k")
+            expect(options.first).to_be_visible()
+            page.keyboard.type("which item is the cheapest")
+            expect(options).to_have_text([re.compile("^Ask AI: which item is the cheapest")])
+            page.keyboard.press("Enter")
+            expect(box).to_have_value("And lakes?\nwhich item is the cheapest")
+            expect(
+                framed.get_by_role("status").filter(has_text="The assistant is still working.")
+            ).to_have_text(
+                "The assistant is still working. Your request is in the box: "
+                "send it when the answer is there."
+            )
+            expect(panel.locator(".sheet-ai-reply")).to_have_count(2)
+            expect(panel.locator(".sheet-ai-reply").nth(1)).to_have_attribute(
+                "data-state", "working"
+            )
+            box.fill("")
+            panel.get_by_role("button", name="Stop").click()
+            reply = panel.locator(".sheet-ai-reply").nth(1)
+            expect(reply).to_have_attribute("data-state", "stopped")
+            expect(reply.locator(".sheet-ai-meta")).to_contain_text("Stopped")
+        assert not held.expired
+        assert _chats_settle_at(0, 10)  # the stopped worker never asks the model
         _ask(panel, "Reply with the single word: pong")
         expect(_ended(panel, 2).locator(".sheet-ai-answer")).to_contain_text(
             re.compile("pong", re.I)
@@ -434,11 +479,13 @@ def test_an_answer_shows_as_it_is_written_and_stop_ends_the_model_at_once(
 
         # A new chat while the model works ends that request, and the next one is answered:
         # what the model reads then has nothing of the request that was left.
-        _ask(panel, ESSAY)
-        assert _chats_settle_at(1)
-        panel.get_by_role("button", name="New chat").click()
-        expect(panel.locator(".sheet-ai-reply")).to_have_count(0)
-        expect(panel.get_by_role("button", name="Ask", exact=True)).to_be_visible()
+        with Pause(office_ai._run_chat.__code__, any_call) as held:
+            _ask(panel, ESSAY)
+            assert held.paused.wait(30)
+            panel.get_by_role("button", name="New chat").click()
+            expect(panel.locator(".sheet-ai-reply")).to_have_count(0)
+            expect(panel.get_by_role("button", name="Ask", exact=True)).to_be_visible()
+        assert not held.expired
         assert _chats_settle_at(0, 10)
         _ask(panel, "Reply with the single word: ping")
         expect(_ended(panel, 0).locator(".sheet-ai-answer")).to_contain_text(
@@ -642,7 +689,8 @@ def test_a_model_the_user_has_no_more_gives_way_to_sorcars_choice(
     monkeypatch.setenv("KISS_MODEL", MODEL)
     context, page, framed = _open_office(browser, harness, office)
     try:
-        framed.evaluate("(key) => localStorage.setItem(key, 'a-model-of-last-year')", STORED_MODEL)
+        keep = f"(key) => localStorage.setItem(({OWN})(key), 'a-model-of-last-year')"
+        framed.evaluate(keep, STORED_MODEL)
         _shop(page, framed)
         page.keyboard.press("Control+k")
         page.keyboard.type("reply with the single word pong")
@@ -652,7 +700,61 @@ def test_a_model_the_user_has_no_more_gives_way_to_sorcars_choice(
         expect(reply.locator(".sheet-ai-answer")).to_contain_text(re.compile("pong", re.I))
         expect(reply.locator(".sheet-ai-meta")).to_contain_text(MODEL)
         expect(panel.get_by_label("Model of the assistant")).to_have_value("")
-        assert framed.evaluate("(key) => localStorage.getItem(key)", STORED_MODEL) == ""
+        assert _kept(framed, STORED_MODEL) == ""
+    finally:
+        context.close()
+
+
+def test_the_models_that_one_user_chose_are_not_the_choice_of_the_next_user_of_the_browser(
+    browser,
+    harness: ExplorerHarness,
+    office: str,
+    login: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Two users of one browser reach the office at one address, where the browser keeps what
+    the office's pages store in one place. The first chooses a model for the AI cells of a
+    spreadsheet and one for its assistant, and leaves. The machine is signed in as the next,
+    who opens the office in that browser: the chip of the cells and the assistant name the
+    model that Sorcar would take, and what they ask names none to the daemon, although the
+    browser also held both choices under no user's name, as a page left them before a choice
+    had an owner: nobody reads those, and they are gone. The first, back in that browser,
+    finds the models she chose."""
+    monkeypatch.setenv("KISS_MODEL", MODEL)
+    both = (CELLS_MODEL, STORED_MODEL)
+    cells = "OfficeSheets.commands.context().aiCells.model()"  # the model that cells are asked with
+    context, page, framed = _open_office(browser, harness, office)
+    try:
+        _shop(page, framed)
+        _cells_picker(page, framed, MODEL).select_option(OTHER)
+        page.keyboard.press("Escape")
+        _picker(framed, MODEL).select_option(OTHER)
+        for key in both:  # nobody's: no user is named with it
+            framed.evaluate("([key, model]) => localStorage.setItem(key, model)", [key, OTHER])
+        page.close()
+        page, framed = _next_user(context, harness, office, login, SECOND, tmp_path)
+        _listen(page, framed)
+        _shop(page, framed)
+        assert framed.evaluate(cells) == ""
+        expect(_cells_picker(page, framed, MODEL)).to_have_value("")
+        page.keyboard.press("Escape")
+        picker = _picker(framed, MODEL)
+        expect(picker).to_have_value("")
+        panel = framed.get_by_role("complementary", name="Assistant")
+        _ask(panel, "Reply with the single word pong. Call no tool.")
+        expect(_ended(panel, 0).locator(".sheet-ai-meta")).to_contain_text(MODEL)
+        assert _carried(page, framed) == (["", ""], [MODEL, MODEL])
+        expect(picker).to_have_value("")
+        held = "(keys) => keys.map((key) => localStorage.getItem(key))"
+        assert framed.evaluate(held, both) == [None, None]
+        assert not any(_kept(framed, key) for key in both)  # the next user chose none
+        page.close()
+        page, framed = _next_user(context, harness, office, login, USER, tmp_path)
+        framed.get_by_role("grid", name="Files").get_by_text("Shop", exact=True).dblclick()
+        expect(_picker(framed, MODEL)).to_have_value(OTHER)
+        assert framed.evaluate(cells) == OTHER
+        assert [_kept(framed, key) for key in both] == [OTHER, OTHER]
     finally:
         context.close()
 
@@ -687,7 +789,7 @@ def test_a_router_of_sorcars_picker_is_chosen_and_its_model_answers(
             expect(reply.locator(".sheet-ai-answer")).to_contain_text(re.compile("pong", re.I))
             expect(reply.locator(".sheet-ai-meta")).to_contain_text(MODEL)  # what answered
             expect(picker).to_have_value(ROUTER)
-            assert framed.evaluate("(key) => localStorage.getItem(key)", STORED_MODEL) == ROUTER
+            assert _kept(framed, STORED_MODEL) == ROUTER
         finally:
             context.close()
 
@@ -703,12 +805,17 @@ def test_a_daemon_that_goes_away_is_told_and_the_request_can_be_tried_again(
     try:
         _shop(page, framed)
         panel = _assistant(framed)
-        _ask(panel, "Which item is the cheapest? One sentence.")
-        harness.run(_drop_pages(harness))
-        reply = _ended(panel, 0, "failed")
-        expect(reply.get_by_role("alert")).to_contain_text(
-            "KISS Sorcar stopped answering while the assistant worked. Try again in a moment."
-        )
+        # The daemon has taken the request, and its worker is held before the model is asked,
+        # when the pages are dropped: the request is in flight then, not unsent nor answered.
+        with Pause(office_ai._run_chat.__code__, any_call) as held:
+            _ask(panel, "Which item is the cheapest? One sentence.")
+            assert held.paused.wait(30)
+            harness.run(_drop_pages(harness))
+            reply = _ended(panel, 0, "failed")
+            expect(reply.get_by_role("alert")).to_contain_text(
+                "KISS Sorcar stopped answering while the assistant worked. Try again in a moment."
+            )
+        assert not held.expired
         assert _chats_settle_at(0, 10)
         # The Sorcar page connects again by itself.
         page.wait_for_function(
@@ -795,6 +902,9 @@ def test_a_question_about_the_selected_cells_starts_from_their_menu(
     context, page, framed = _open_office(browser, harness, office)
     try:
         _shop(page, framed)
+        # Move off Drive's New spreadsheet row before testing the keyboard:
+        # the cell menu appears under that same point in the frame.
+        page.mouse.move(5, 5)
         framed.evaluate(GO, [1, 1])
         framed.evaluate("() => OfficeSheets.commands.context().focus()")
         page.keyboard.press("Shift+ArrowDown")

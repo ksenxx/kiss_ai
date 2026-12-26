@@ -19,131 +19,65 @@ the bridge now flushes before it unregisters.
 Real pieces throughout: ``ChatSorcarAgent.run`` under a ``JsonPrinter``
 against a local streaming OpenAI-compatible endpoint that asks for one
 ``Bash`` call, the production ``Bash`` tool running a real shell
-command, the run's real stop event (the one ``AgentServer._stop_task``
+command, the run's real stop event (the one ``AgentServer._signal_stop``
 sets), the real agent-state registry and the real sqlite event store.
-The Stop is pressed by a trace of the run's own thread at the first
-stop check of the ``Bash`` tool's wait that finds the second fragment
-accepted into the buffer: the one point the test means, reached
-whatever the machine's load, where a thread polling the buffer against
-the 100 ms timer could miss it.
+The command copies a FIFO to its output and a trace of the run's own
+thread feeds it one marked line at a time from the stop check of the
+``Bash`` tool's wait, until the printer buffers one: a line that comes
+100 ms or more after the last flush is flushed at once, so no single
+line is sure to be buffered on a loaded machine.  The Stop is pressed
+at the first stop check that finds a line accepted into the buffer,
+and the timer's own flush is held from then until the transcript was
+read: only the run's unwinding can have filed the line.
 """
 
 from __future__ import annotations
 
-import functools
 import json
+import os
+import shlex
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
-from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.useful_tools import _stop_requested
+from kiss.agents.sorcar.useful_tools import UsefulTools, _stop_requested
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
-from kiss.tests.agents.sorcar.local_model_server import MODEL
+from kiss.tests.agents.sorcar.local_model_server import (
+    MODEL,
+    StreamingHandler,
+    serve,
+    tool_call_body,
+)
 from kiss.tests.agents.sorcar.test_audit1101r2_sorcar_a_append_mode import AppendWhen
+from kiss.tests.conftest import posix_only
+from kiss.tests.server.pause import Pause
+from kiss.tests.server.test_audit_v5_json_printer_result import _on_timer
+
+_LINES = 50
+"""The marked lines offered at most: one in a row of 50 is buffered whatever the load."""
 
 
-class _OneBashCallModel(BaseHTTPRequestHandler):
-    """A streaming OpenAI-compatible endpoint: one ``Bash`` call, then ``finish``.
+def _one_bash_call(command: str) -> list[bytes]:
+    """The model's replies: one ``Bash`` call of *command*, then ``finish`` forever.
 
-    The ``finish`` bounds a run the Stop never ended: it then returns
-    after the command's own 20 s and fails the test on the missing
-    ``KeyboardInterrupt`` instead of running the command over and over.
+    The ``finish`` bounds a run the Stop never ended: the command is
+    killed at its 30 s deadline, and the run then returns and fails the
+    test on the missing ``KeyboardInterrupt`` instead of running the
+    command over and over.  A deadline under the auto-detach grace: the
+    command runs in the foreground and streams line by line (the detach
+    path polls its log every 0.2 s, one piece per poll).
     """
-
-    command = ""
-    requests = 0
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        pass
-
-    def do_POST(self) -> None:  # noqa: N802
-        self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
-        cls = type(self)
-        cls.requests += 1
-        if cls.requests == 1:
-            # A deadline under the auto-detach grace: the command runs
-            # in the foreground and streams line by line (the detach
-            # path polls its log every 0.2 s, one piece per poll).
-            name, arguments = "Bash", {
-                "command": cls.command, "description": "stream two fragments",
-                "timeout_seconds": 30,
-            }
-        else:
-            name, arguments = "finish", {
-                "success": True, "is_continue": False, "summary_in_html": "done",
-            }
-        call = {
-            "index": 0, "id": f"call-{cls.requests}", "type": "function",
-            "function": {"name": name, "arguments": json.dumps(arguments)},
-        }
-        base = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": MODEL}
-        chunks = [
-            {**base, "choices": [{
-                "index": 0, "delta": {"role": "assistant", "tool_calls": [call]},
-                "finish_reason": None,
-            }]},
-            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
-            {**base, "choices": [], "usage": {
-                "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2,
-            }},
-        ]
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        for chunk in chunks:
-            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
-
-
-@contextmanager
-def _serve_one_bash_call(command: str) -> Iterator[str]:
-    """Serve :class:`_OneBashCallModel` asking for *command* on a local port."""
-    handler = type("Handler", (_OneBashCallModel,), {"command": command})
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=30)
-
-
-def _pending_bash_output(printer: JsonPrinter, task_id: str) -> list[str]:
-    """Return the fragments *printer* holds for *task_id*, accepted but not yet flushed."""
-    with printer._bash_lock:
-        bs = printer._bash_states.get(task_id)
-        return list(bs.buffer) if bs is not None else []
-
-
-def _tail_pending_at_stop_check(
-    printer: JsonPrinter, agent: ChatSorcarAgent, seen: list[str], frame: FrameType,
-) -> bool:
-    """Whether *frame* is the ``Bash`` wait's stop check with ``TAIL`` accepted but not flushed.
-
-    The wait (``_consume_stream``) calls ``_stop_requested`` right after
-    it printed a line and before it waits for the next, so this holds
-    first at the moment the test means.  *seen* receives the pending
-    fragments then: the Stop lands on them.
-    """
-    if frame.f_code is not _stop_requested.__code__:
-        return False
-    pending = _pending_bash_output(printer, agent.last_task_id)
-    if "TAIL\n" not in pending:
-        return False
-    seen.extend(pending)
-    return True
+    bash = {"command": command, "description": "stream marked lines", "timeout_seconds": 30}
+    finish = {"success": True, "is_continue": False, "summary_in_html": "done"}
+    return [
+        tool_call_body("Bash", bash, prompt_tokens=1),
+        tool_call_body("finish", finish, prompt_tokens=1),
+    ]
 
 
 def _persisted_output(task_id: str) -> str:
@@ -156,38 +90,99 @@ def _persisted_output(task_id: str) -> str:
     return "".join(e.get("text", "") for e in events if e["type"] == "system_output")
 
 
-def test_stopped_bridge_run_persists_its_buffered_bash_output(tmp_path: Path) -> None:
-    """The fragment accepted right before the Stop lands in the task's transcript.
+class _MarkedLines:
+    """Offers the run's command one marked line at a time until the printer buffers one.
 
-    The shell prints ``HEAD`` and ``TAIL`` in one write, so the two
-    lines reach the tool's wait back to back on the run's thread:
-    ``HEAD`` is flushed at once (nothing was flushed in the last 100 ms)
-    and ``TAIL`` right after it is accepted into the buffer, timer
-    pending.  The wait's next stop check finds ``TAIL`` pending and the
-    trace sets the run's stop event there; the wait sees the Stop,
-    kills the shell (by then ``exec``'d into its ``sleep``) and drains
-    the pipe, and the run unwinds on the Stop's ``KeyboardInterrupt``
-    long before the buffer's timer fires, with ``TAIL`` still pending.
+    The run's own thread writes into the FIFO the command copies to its
+    output, from the stop check of the ``Bash`` tool's wait
+    (``_consume_stream`` makes one right after every line it printed,
+    and every 0.2 s without one): the next line once the transcript
+    holds every line offered so far (each of them was flushed at once,
+    100 ms or more after the flush before it, and none is on its way),
+    and none once a line is accepted into the buffer.  The Stop pressed
+    at that check finds nothing more in the pipe, so the buffered line
+    is left to the run's unwinding alone.
+
+    Args:
+        printer: The run's printer.
+        agent: The run's agent.
+        fifo: The writing end of the FIFO the command reads.
     """
-    # ``exec``: the Stop's group kill lands the instant the lines are out,
+
+    def __init__(self, printer: JsonPrinter, agent: ChatSorcarAgent, fifo: int) -> None:
+        self.printer = printer
+        self.agent = agent
+        self.fifo = fifo
+        self.offered: list[str] = []  # every line written to the FIFO, in order
+        self.pending: list[str] = []  # the printer's buffer the Stop landed on
+        self.timer: threading.Timer | None = None  # the flush timer of that buffer
+
+    def buffered_at_stop_check(self, frame: FrameType) -> bool:
+        """Whether *frame* is the wait's stop check with a line accepted but not flushed.
+
+        A check that finds every offered line flushed offers the next one instead.
+        """
+        caller = frame.f_back
+        if frame.f_code is not _stop_requested.__code__ or caller is None:
+            return False
+        if caller.f_code is not UsefulTools._consume_stream.__code__:
+            return False
+        task_id = self.agent.last_task_id
+        with self.printer._bash_lock:
+            state = self.printer._bash_states.get(task_id)
+            if state is not None and state.buffer:
+                self.pending, self.timer = list(state.buffer), state.timer
+                return True
+        if len(self.offered) < _LINES and _persisted_output(task_id) == "".join(self.offered):
+            self.offered.append(f"LINE {len(self.offered)}\n")
+            os.write(self.fifo, self.offered[-1].encode())
+        return False
+
+
+@posix_only("a FIFO")
+def test_stopped_bridge_run_persists_its_buffered_bash_output(tmp_path: Path) -> None:
+    """The line accepted right before the Stop lands in the task's transcript.
+
+    The first line the command prints is flushed at once (nothing was
+    flushed before it); a later one that reaches the printer within
+    100 ms of the last flush is accepted into the buffer, timer pending.
+    The wait's next stop check finds it pending and the trace sets the
+    run's stop event there; the wait sees the Stop, kills the command
+    and drains the pipe (empty: no line was offered after that one),
+    and the run unwinds on the Stop's ``KeyboardInterrupt``.  The
+    timer's flush is held at its entry meanwhile, so the transcript
+    read right after the run tells what the unwinding filed, and the
+    released timer then finds nothing left to send.
+    """
+    fifo_path = tmp_path / "lines"
+    os.mkfifo(fifo_path)
+    # Both ends in one descriptor: the open does not wait for the command,
+    # and the command never reads an end of file (the Stop kills it).
+    fifo = os.open(fifo_path, os.O_RDWR)
+    # ``exec``: the Stop's group kill lands the instant the line is out,
     # and a child the shell is forking right then can be missed by the
-    # kill (and hold the pipe through the drain's 5 s); the exec'd sleep
+    # kill (and hold the pipe through the drain's 5 s); the exec'd cat
     # is the one process of the group.
-    command = "printf 'HEAD\\nTAIL\\n'; exec sleep 20"
+    command = f"exec cat {shlex.quote(str(fifo_path))}"
     printer = JsonPrinter()
     stop = threading.Event()
     # The run's thread is bound to its stop event before the agent is
     # built (the agent captures it at construction for its tools), the
     # way the task runner and the task-update thread bind theirs.
     printer._thread_local.stop_event = stop
-    seen_pending: list[str] = []
     try:
         agent = ChatSorcarAgent("bridge-stop-flush")
-        tail_pending = functools.partial(_tail_pending_at_stop_check, printer, agent, seen_pending)
-        with _serve_one_bash_call(command) as url, AppendWhen(tail_pending, stop.set) as pressed:
-            with pytest.raises(KeyboardInterrupt):
+        lines = _MarkedLines(printer, agent, fifo)
+        with (
+            serve(_one_bash_call(command), StreamingHandler) as (url, _requests),
+            Pause(JsonPrinter.flush_bash_output.__code__, _on_timer) as timer_flush,
+        ):
+            with (
+                AppendWhen(lines.buffered_at_stop_check, stop.set) as pressed,
+                pytest.raises(KeyboardInterrupt),
+            ):
                 agent.run(
-                    "stream two fragments, then get stopped",
+                    "stream marked lines, then get stopped",
                     model_name=MODEL,
                     model_config={"base_url": url, "api_key": "local"},
                     printer=printer,
@@ -197,15 +192,23 @@ def test_stopped_bridge_run_persists_its_buffered_bash_output(tmp_path: Path) ->
                     is_parallel=False,
                     max_budget=1.0,
                 )
+            assert pressed.made == 1, "the Stop was never pressed"
+            task_id = agent.last_task_id
+            assert task_id
+            # The Stop landed on the one line accepted but not yet flushed...
+            assert lines.pending == lines.offered[-1:]
+            # ...and the run's unwinding filed it under the task after the
+            # lines flushed before it: the timer's flush is still held.
+            assert _persisted_output(task_id) == "".join(lines.offered)
     finally:
         printer._thread_local.stop_event = None
-    assert pressed.made == 1, "the Stop was never pressed"
-    # The Stop landed while TAIL was accepted but not yet flushed.
-    assert seen_pending == ["TAIL\n"]
-    task_id = agent.last_task_id
-    assert task_id
-    # Both accepted fragments were persisted under the task...
-    assert _persisted_output(task_id) == "HEAD\nTAIL\n"
+        os.close(fifo)
+    assert not timer_flush.expired, "the run outlived the hold of the timer's flush"
+    assert lines.timer is not None
+    lines.timer.join(10)
+    assert not lines.timer.is_alive(), "the flush timer did not finish"
+    # The released timer sent nothing more...
+    assert _persisted_output(task_id) == "".join(lines.offered)
     # ...and the run's per-task state is freed all the same.
     assert agent_state.get(task_id) is None
     assert task_id not in printer._bash_states

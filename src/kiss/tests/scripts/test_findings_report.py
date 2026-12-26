@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 
 from kiss.scripts import findings_report
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, source_pinned_env
 
 FIXED = {
     "file": "src/kiss/core/a.py", "line": 12, "kind": "bug", "status": "fixed",
@@ -52,7 +52,7 @@ def test_the_report_counts_and_lists_every_finding_open_ones_first(
     run = subprocess.run(
         [sys.executable, "-m", "kiss.scripts.findings_report", str(first), str(second),
          str(empty), "-o", str(out)],
-        capture_output=True, text=True, timeout=120, check=False,
+        env=source_pinned_env(), capture_output=True, text=True, timeout=120, check=False,
     )
     assert (run.returncode, run.stdout, run.stderr) == (0, "", "")
     report = out.read_text(encoding="utf-8")

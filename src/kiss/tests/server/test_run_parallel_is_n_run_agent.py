@@ -15,18 +15,13 @@ collects the result the child finishes with afterwards.
 
 from __future__ import annotations
 
-import asyncio
 import re
 import sqlite3
 import threading
-from collections.abc import Iterator
 from contextlib import closing
 from typing import Any
 
-import pytest
-
 from kiss.server import sorcar
-from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     IsolatedKissHome,
@@ -35,41 +30,17 @@ from kiss.tests.server.parallel_agent_harness import (
     request_text,
     tool_call_response,
 )
+from kiss.tests.server.test_run_parallel_agent import (  # noqa: F401 - the shared fixtures
+    daemon,
+    env,
+)
 
 JOB_ID = re.compile(r"\bagent-[0-9a-f]{8}\b")
 
 
-@pytest.fixture
-def env() -> Iterator[IsolatedKissHome]:
-    home = IsolatedKissHome(prefix="kiss-run-parallel-n-run-agent-")
-    home.write_config(classify_tasks=False)
-    try:
-        yield home
-    finally:
-        home.cleanup()
-
-
-@pytest.fixture
-def daemon(env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    endpoint_file = str(env.tmpdir / "sorcar-local.json")
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", endpoint_file)
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
-    server = RemoteAccessServer(local_endpoint_file=endpoint_file, work_dir=str(env.repo))
-    asyncio.run_coroutine_threadsafe(server.start_private_async(), loop).result(timeout=30)
-    try:
-        yield endpoint_file
-    finally:
-        asyncio.run_coroutine_threadsafe(server.stop_async(), loop).result(timeout=15)
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=5)
-        loop.close()
-
-
-def _task_rows(env: IsolatedKissHome) -> list[tuple[str, str, str]]:
+def _task_rows(home: IsolatedKissHome) -> list[tuple[str, str, str]]:
     """Return ``(task_id, parent_task_id, task)`` of every persisted task."""
-    with closing(sqlite3.connect(env.kiss_home / "history.db")) as db:
+    with closing(sqlite3.connect(home.kiss_home / "history.db")) as db:
         return [
             (str(a), str(b or ""), str(c))
             for a, b, c in db.execute("SELECT id, parent_task_id, task FROM task_history")
@@ -77,7 +48,7 @@ def _task_rows(env: IsolatedKissHome) -> list[tuple[str, str, str]]:
 
 
 def test_children_are_sub_tasks_sharing_the_budget_and_results_keep_task_order(
-    env: IsolatedKissHome, daemon: str,
+    env: IsolatedKissHome, daemon: str,  # noqa: F811 - the imported fixtures
 ) -> None:
     parent_requests: list[dict[str, Any]] = []
     children: list[str] = []
@@ -129,7 +100,7 @@ def test_children_are_sub_tasks_sharing_the_budget_and_results_keep_task_order(
 
 
 def test_timeout_returns_job_notices_without_stopping_the_children(
-    env: IsolatedKissHome, daemon: str,
+    env: IsolatedKissHome, daemon: str,  # noqa: F811 - the imported fixtures
 ) -> None:
     release = threading.Event()
     parent_requests: list[dict[str, Any]] = []
@@ -169,6 +140,9 @@ def test_timeout_returns_job_notices_without_stopping_the_children(
             timeout=300,
         )
     finally:
+        # A parent that failed before releasing the children must not
+        # leave them blocked in the responder.
+        release.set()
         model.stop()
     assert result.success is True, result
     notices = request_text(parent_requests[1])

@@ -31,7 +31,7 @@ This is an end-to-end test: a real ``run`` command goes through
 ``AgentServer._handle_command`` against a real on-disk git repo, the
 model is a local stand-in endpoint whose script calls the agent's own
 ``create_worktree`` tool, writes partial pptx bytes with a real Bash
-call and then stops the task through the server's ``_stop_task`` (the
+call and then stops the task as the server's ``stop`` command does (the
 user clicking Stop).  Then ``server._close_tab`` is called to simulate
 the user closing the chat tab.  Assertions are made on the git repo's
 on-disk state (branch list, file contents on main vs on the wt branch).
@@ -41,14 +41,15 @@ No mocks or test doubles.
 from __future__ import annotations
 
 import os
-import subprocess
 import unittest
 from pathlib import Path
 from typing import Any
 
+from kiss.core.processes import run_process_group
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import run_git
+from kiss.tests.agents.sorcar.conftest import HERMETIC_GIT
+from kiss.tests.server.conftest import kiss_wt_branches, run_git, stop_task
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     CapturePrinter,
@@ -56,8 +57,10 @@ from kiss.tests.server.parallel_agent_harness import (
     OfflineFastModel,
     StandInModelServer,
     finish_response,
+    join_task_threads,
     tool_call_response,
 )
+from kiss.tests.server.test_worktree_tools_e2e import discard_pending_worktrees
 
 _GOOD_PPTX_BYTES: bytes = b"GOOD-DECK\x00" + os.urandom(8192)
 _PARTIAL_PREFIX: bytes = b"PARTIAL\x00"
@@ -75,22 +78,13 @@ def _seed_pptx(repo: str) -> None:
     run_git(repo, "commit", "-q", "-m", "seed: add good slides.pptx")
 
 
-def _list_kiss_wt_branches(repo: str) -> list[str]:
-    """Return all ``kiss/wt-*`` branches still present in *repo*."""
-    result = run_git(repo, "branch", "--list", "kiss/wt-*")
-    return [
-        line.strip().lstrip("+* ").strip()
-        for line in result.stdout.splitlines()
-        if line.strip()
-    ]
-
-
 def _file_bytes_on_branch(repo: str, branch: str, path: str) -> bytes:
-    """Read *path* from *branch*'s tip without checking it out."""
-    result = subprocess.run(
-        ["git", "-C", repo, "show", f"{branch}:{path}"],
-        capture_output=True, check=False,
+    """Read *path* from *branch*'s tip without checking it out; raise if git fails."""
+    result = run_process_group(
+        ["git", "-C", repo, "show", f"{branch}:{path}"], 60,
+        env={**os.environ, **HERMETIC_GIT}, text=False,
     )
+    result.check_returncode()
     return result.stdout
 
 
@@ -99,29 +93,33 @@ class _WorktreeStopBase(unittest.TestCase):
     """Fresh git repo + isolated KISS home + stand-in model per test."""
 
     def setUp(self) -> None:
+        # Each acquisition registers its cleanup at once, so a failure
+        # later in setUp still undoes it.
         self.home = IsolatedKissHome(prefix="kiss-wt-stop-test-")
+        self.addCleanup(self.home.cleanup)
         self.repo = str(self.home.repo)
         _seed_pptx(self.repo)
         self.home.write_config(max_budget=5.0, use_web_browser=False)
-        self.offline = OfflineFastModel()
-        self.offline.__enter__()
+        self.enterContext(OfflineFastModel())
         self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
         self.printer = CapturePrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = self.repo
+        self.addCleanup(self._quiesce_then_discard)
         self.tab_id = "tab-stop-test"
         self.model_calls = 0
 
-    def tearDown(self) -> None:
-        for state in agent_state.snapshot():
-            if state.agent is not None and state.agent._wt_pending:
-                try:
-                    state.agent.discard()
-                except Exception:  # pragma: no cover — cleanup best-effort
-                    pass
-        self.standin.stop()
-        self.offline.__exit__(None, None, None)
-        self.home.cleanup()
+    def _quiesce_then_discard(self) -> None:
+        """Stop and join every task thread; discard the worktrees only once none runs."""
+        stragglers = join_task_threads(30)
+        for tab_id, _thread in stragglers:
+            stop_task(self.server, tab_id)
+        if stragglers and join_task_threads(30):
+            # A live task still uses its worktree: leave it to the
+            # harness's leftover guard rather than delete it under it.
+            return
+        discard_pending_worktrees()
 
     def _types(self) -> list[str]:
         with self.printer._capture_lock:
@@ -145,7 +143,7 @@ class _WorktreeStopBase(unittest.TestCase):
                 ),
                 "description": "write partial slides.pptx",
             })
-        self.server._stop_task(self.tab_id)
+        stop_task(self.server, self.tab_id)
         return finish_response("the deck is updated")
 
 
@@ -171,7 +169,7 @@ class TestUserStopPreservesMainBranch(_WorktreeStopBase):
                ``_handle_command``; the scripted model calls
                ``create_worktree``, writes partial bytes to
                ``slides.pptx`` with Bash, and the user clicks Stop
-               (``_stop_task``) while the model answers next; the
+               (``stop_task``) while the model answers next; the
                worker thread is joined.
             3. ``server._close_tab(tab_id)`` simulates the user
                closing the chat tab afterward — the point where the
@@ -200,10 +198,9 @@ class TestUserStopPreservesMainBranch(_WorktreeStopBase):
         })
         state = agent_state.find_by_tab(tab_id)
         assert state is not None
-        thread = state.task_thread
-        assert thread is not None
-        thread.join(timeout=60)
-        assert not thread.is_alive(), "the task never finished"
+        # The worker clears ``task_thread`` as it ends, so the run may be
+        # over already: join_task_threads handles both cases.
+        assert join_task_threads(60) == [], "the task never finished"
 
         assert "task_stopped" in self._types() or (
             "task_interrupted" in self._types()
@@ -232,7 +229,7 @@ class TestUserStopPreservesMainBranch(_WorktreeStopBase):
             "closing the tab left the main working tree dirty"
         )
 
-        branches = _list_kiss_wt_branches(self.repo)
+        branches = kiss_wt_branches(self.repo)
         assert len(branches) == 1, (
             "Expected exactly one kiss/wt-* branch preserved for "
             "manual recovery; got: "

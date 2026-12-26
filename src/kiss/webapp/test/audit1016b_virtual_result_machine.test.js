@@ -22,12 +22,7 @@
 const assert = require('assert');
 const H = require('./ui_antipattern_harness');
 
-const {WD, SHA_A, makePage, send, sleep, ofType, runMenuItem} = H;
-
-/** The open content tabs, copied into this realm's Array for deepStrictEqual. */
-function contentTabs(win) {
-  return [...win._testApi.openTabs()].filter(t => t.isContentTab);
-}
+const {WD, SHA_A, makePage, send, sleep, ofType, runMenuItem, fileTabs} = H;
 
 /**
  * Give the page's recording Monaco stub the diff editor a gitShow diff
@@ -56,7 +51,7 @@ function stubDiffEditor(created) {
  */
 async function shownTexts(win, created) {
   await sleep(0);
-  return contentTabs(win).map(t => {
+  return fileTabs(win).map(t => {
     const view = win.document.querySelector(
       `.content-tab-view[data-tab-id="${t.id}"]`,
     );
@@ -68,6 +63,7 @@ async function shownTexts(win, created) {
 
 /** Run "Open Changes" on *row* and return the gitShow request it posted. */
 function askOpenChanges(win, posted, row) {
+  H.showApp(win, 'source-control');
   const before = ofType(posted, 'gitShow').length;
   runMenuItem(win, row, 'Open Changes');
   const reqs = ofType(posted, 'gitShow');
@@ -111,7 +107,7 @@ async function testCommitPatchPerMachine() {
   const row = H.openScm(win, posted);
   // Local first.
   send(win, showReply(askOpenChanges(win, posted, row), '', 'local patch'));
-  let tabs = contentTabs(win);
+  let tabs = fileTabs(win);
   assert.strictEqual(tabs.length, 1, 'the local patch opened a tab');
   assert.strictEqual(tabs[0].ownerBrowseMachine, '', 'on this machine');
   // The same commit of the same repository path answered by gpu-box is
@@ -120,7 +116,7 @@ async function testCommitPatchPerMachine() {
     win,
     showReply(askOpenChanges(win, posted, row), 'gpu-box', 'remote patch'),
   );
-  tabs = contentTabs(win);
+  tabs = fileTabs(win);
   assert.strictEqual(
     tabs.length,
     2,
@@ -149,7 +145,7 @@ async function testCommitPatchPerMachine() {
     ['local again', 'remote again'],
     'the gpu-box repeat refreshed the gpu-box tab only',
   );
-  tabs = contentTabs(win);
+  tabs = fileTabs(win);
   assert.deepStrictEqual(
     tabs.map(t => t.ownerBrowseMachine),
     ['', 'gpu-box'],
@@ -164,9 +160,9 @@ async function testFileDiffPerMachine() {
   stubDiffEditor(created);
   const row = H.openScm(win, posted);
   send(win, diffReply(askOpenChanges(win, posted, row), '', 'local\n'));
-  assert.strictEqual(contentTabs(win).length, 1, 'the local diff opened');
+  assert.strictEqual(fileTabs(win).length, 1, 'the local diff opened');
   send(win, diffReply(askOpenChanges(win, posted, row), 'gpu-box', 'remote\n'));
-  const tabs = contentTabs(win);
+  const tabs = fileTabs(win);
   assert.strictEqual(
     tabs.length,
     2,
@@ -182,7 +178,7 @@ async function testFileDiffPerMachine() {
     'remote\n',
   ]);
   send(win, diffReply(askOpenChanges(win, posted, row), 'gpu-box', 'again\n'));
-  assert.strictEqual(contentTabs(win).length, 2, 'a repeat reuses its tab');
+  assert.strictEqual(fileTabs(win).length, 2, 'a repeat reuses its tab');
   assert.deepStrictEqual(
     await shownTexts(win, created),
     ['local\n', 'again\n'],
@@ -213,10 +209,10 @@ async function testChunkedFilesPerMachine() {
   };
   send(win, piece('', 'A_HEAD-', true));
   send(win, piece('gpu-box', 'B_HEAD-', true));
-  assert.strictEqual(contentTabs(win).length, 0, 'no tab until a last piece');
+  assert.strictEqual(fileTabs(win).length, 0, 'no tab until a last piece');
   send(win, piece('', 'A_TAIL'));
   send(win, piece('gpu-box', 'B_TAIL'));
-  const tabs = contentTabs(win);
+  const tabs = fileTabs(win);
   assert.deepStrictEqual(
     tabs.map(t => t.ownerBrowseMachine),
     ['', 'gpu-box'],

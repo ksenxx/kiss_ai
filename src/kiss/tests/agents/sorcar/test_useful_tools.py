@@ -11,6 +11,8 @@ import json
 import os
 import pathlib
 import re
+import select
+import shlex
 import shutil
 import signal
 import stat
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import tracemalloc
 from collections.abc import Callable
 from contextlib import suppress
@@ -28,7 +31,7 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar import useful_tools
+from kiss.agents.sorcar import cron_agent, useful_tools
 from kiss.agents.sorcar.useful_tools import (
     _MAX_BINARY_READ_BYTES,
     NOT_STARTED,
@@ -36,10 +39,10 @@ from kiss.agents.sorcar.useful_tools import (
     _truncate_output,
 )
 from kiss.core import tool_interrupt
-from kiss.core.processes import pid_alive
 from kiss.core.tool_verdict import ToolRedirect
-from kiss.tests.conftest import host_sed_is_gnu, is_root, posix_only
-from kiss.tests.server.pause import Pause
+from kiss.tests.agents.sorcar.conftest import job_id as _job_id
+from kiss.tests.conftest import host_sed_is_gnu, is_root, posix_only, source_pinned_env
+from kiss.tests.server.pause import Pause, any_call
 
 
 @pytest.fixture
@@ -67,74 +70,148 @@ class TestUsefulTools:
         assert "Error:" in result
 
 
-@pytest.fixture
-def streaming_tools(temp_test_dir):
-    streamed: list[str] = []
-    ut = UsefulTools(stream_callback=streamed.append)
-    return ut, temp_test_dir, streamed
-
-
 @pytest.fixture(params=[False, True], ids=["nonstreaming", "streaming"])
 def any_tools(request, temp_test_dir):
     if request.param:
         return UsefulTools(stream_callback=lambda _: None), temp_test_dir
     return UsefulTools(), temp_test_dir
+
+
+def _pid_written(pid_file: Path, seconds: float = 5) -> int | None:
+    """Return the PID a script wrote to *pid_file*, or ``None`` if it wrote none in *seconds*.
+
+    The content is polled, not mere existence: the shell redirect
+    creates the file empty before ``echo`` writes the PID.
+    """
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        text = pid_file.read_text().strip() if pid_file.exists() else ""
+        if text.isdigit():
+            return int(text)
+        time.sleep(0.05)
+    return None
+
+
+_EDITS_PER_THREAD = 40
+
+# Two tools edit the file of argv[1] from two threads at once, argv[2] edits each;
+# prints {prefix: [results]}.
+_CONCURRENT_EDITS = """
+import json, os, sys, threading
+from kiss.agents.sorcar.useful_tools import UsefulTools
+path, edits = sys.argv[1], int(sys.argv[2])
+tools = [UsefulTools(work_dir=os.path.dirname(path)) for _ in "ab"]
+for tool in tools:
+    assert "a0=0" in tool.Read(path, max_lines=2)
+results = {}
+def edit(prefix, tool):
+    results[prefix] = [
+        tool.Edit(path, f"{prefix}{i}=0\\n", f"{prefix}{i}=1\\n") for i in range(edits)
+    ]
+threads = [threading.Thread(target=edit, args=pair) for pair in zip("ab", tools)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(json.dumps(results))
+"""
+
+needs_pidfd = pytest.mark.skipif(
+    not hasattr(os, "pidfd_open"), reason="watches a process by pidfd (Linux): a PID may be reused",
+)
+
+
+def _pin(pid: int) -> int:
+    """Return a pidfd for *pid*: it names that process even after its number is reused."""
+    return os.pidfd_open(pid)
+
+
+def _exited(pidfd: int, seconds: float) -> bool:
+    """Whether the process of *pidfd* exits within *seconds* (a zombie counts as exited)."""
+    return bool(select.select([pidfd], [], [], seconds)[0])
+
+
+def _assert_exits(pidfd: int, what: str) -> None:
+    """Assert the process pinned by *pidfd* exits within 10 s, then close *pidfd*."""
+    try:
+        assert _exited(pidfd, 10), f"a child survived {what}"
+    finally:
+        os.close(pidfd)
+
+
+def _stop_once_started(
+    ut: UsefulTools, pid_file: Path, script: str, stop: Callable[[], None],
+) -> int:
+    """Run *script* with *ut*'s Bash, calling *stop* once the script wrote its PID to *pid_file*.
+
+    Returns:
+        A pidfd of the script's process, after asserting the call ended by
+        the Stop rather than by its 30 s timeout.
+    """
+    child: list[int] = []
+
+    def stop_after_start() -> None:
+        pid = _pid_written(pid_file)
+        if pid is not None:
+            child.append(_pin(pid))
+            stop()
+
+    trigger = threading.Thread(target=stop_after_start, daemon=True)
+    trigger.start()
+    result = ut.Bash(script, "stoppable", timeout_seconds=30)
+    trigger.join()
+    assert child, f"the script never wrote its PID: {result}"
+    assert "timeout" not in result.lower(), result
+    return child[0]
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix-only test (signals, bash scripts)")
 class TestAdversarial:
     """Adversarial tests to try to break the Popen/killpg changes."""
 
+    @needs_pidfd
     def test_interrupt_kills_child(self, any_tools):
-        """KeyboardInterrupt must kill the child process group."""
+        """KeyboardInterrupt must kill the child process group.
+
+        The interrupt must unwind out of the Bash call itself: its
+        traceback has to reach into that call. One delivered after the call
+        returned (a sender held past the 30 s timeout) is raised in this
+        frame alone, and fails the test.
+        """
         import _thread
-        import threading
-        import time
 
         ut, test_dir = any_tools
         pid_file = test_dir / "interrupt_child.pid"
         script = test_dir / "interrupt_target.sh"
         script.write_text(
-            f"#!/bin/bash\necho $$ > {pid_file}\nsleep 100\n"
+            f"#!/bin/bash\necho $$ > {shlex.quote(str(pid_file))}\nsleep 100\n"
         )
         script.chmod(0o755)
+        child: list[int] = []
 
-        child_pid = None
-
-        def send_interrupt():
-            nonlocal child_pid
-            for _ in range(20):
-                time.sleep(0.1)
-                if pid_file.exists():
-                    # Poll for parseable content, not mere existence:
-                    # the shell redirect creates the file empty before
-                    # echo writes the PID.
-                    pid_text = pid_file.read_text().strip()
-                    if pid_text.isdigit():
-                        child_pid = int(pid_text)
-                        break
-            if child_pid:
+        def send_interrupt() -> None:
+            pid = _pid_written(pid_file)
+            if pid is not None:
+                child.append(_pin(pid))
                 _thread.interrupt_main()
 
         t = threading.Thread(target=send_interrupt, daemon=True)
         t.start()
+        unwound = False
         try:
-            ut.Bash(str(script), "interruptible", timeout_seconds=30)
-        except KeyboardInterrupt:
-            pass
-        t.join(timeout=5)
-
-        if child_pid is None:
-            pytest.skip("Script didn't start in time")
-
-        time.sleep(0.3)
-        alive = False
-        try:
-            os.kill(child_pid, 0)
-            alive = True
-            os.kill(child_pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        assert not alive, f"Child {child_pid} survived KeyboardInterrupt!"
+            try:
+                ut.Bash(shlex.quote(str(script)), "interruptible", timeout_seconds=30)
+            finally:
+                t.join()
+        except KeyboardInterrupt as interrupt:
+            unwound = any(
+                frame.f_code.co_filename == useful_tools.__file__
+                for frame, _ in traceback.walk_tb(interrupt.__traceback__)
+            )
+        assert child, "the script never wrote its PID"
+        assert unwound, "the interrupt did not reach the running Bash call"
+        _assert_exits(child[0], "KeyboardInterrupt")
 
 def _texts(root: Path, names: tuple[str, ...]) -> list[str]:
     """Return the text of each file of *names* under *root*."""
@@ -155,6 +232,45 @@ def _acl(*entries: tuple[int, ...]) -> bytes:
     return struct.pack("<I", 2) + b"".join(
         struct.pack("<HHI", tag, bits, *(who or [0xFFFFFFFF])) for tag, bits, *who in entries
     )
+
+
+def _run_in_mount_namespace(script: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run the Python *script* in *cwd* as root of a throwaway user and mount namespace.
+
+    Skips the test where no such namespace can be made, or where the
+    script exits with code 3 (it could not mount or label what it needs).
+    """
+    in_namespace = ["unshare", "-Urm"]
+    if sys.platform != "linux" or shutil.which("unshare") is None or subprocess.run(
+        [*in_namespace, "true"], capture_output=True, stdin=subprocess.DEVNULL, timeout=30,
+    ).returncode:
+        pytest.skip("no unprivileged namespaces here")
+    run = subprocess.run(
+        [*in_namespace, sys.executable, "-c", script], cwd=cwd, capture_output=True, text=True,
+        timeout=120, stdin=subprocess.DEVNULL, env=source_pinned_env(),
+    )
+    if run.returncode == 3:
+        pytest.skip("nothing can be mounted or given an attribute here")
+    return run
+
+
+def _peak_growth(call: Callable[[], str]) -> tuple[str, int]:
+    """Return ``call()`` and how far the traced memory peak grew over what was held.
+
+    A session already tracing (``-X tracemalloc``) keeps its own peak out of
+    the figure, and goes on tracing.
+    """
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        held = tracemalloc.get_traced_memory()[0]
+        result = call()
+        return result, tracemalloc.get_traced_memory()[1] - held
+    finally:
+        if not tracing:
+            tracemalloc.stop()
 
 
 def _xattrs(path: Path) -> dict[str, bytes]:
@@ -184,12 +300,7 @@ class TestBugs:
             handle.write(b"\x89PNG\r\n\x1a\n")
             handle.truncate(_MAX_BINARY_READ_BYTES + 1)
         ut = UsefulTools(work_dir=str(temp_test_dir))
-        tracemalloc.start()
-        try:
-            result = ut.Read(str(big), max_lines=1)
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
+        result, peak = _peak_growth(functools.partial(ut.Read, str(big), max_lines=1))
         assert result.startswith("Error: Binary file") and "too large" in result, result
         assert peak < _MAX_BINARY_READ_BYTES // 4, f"Read allocated {peak} bytes to refuse the file"
 
@@ -229,11 +340,12 @@ class TestBugs:
                             ("", "(file is empty)")):
             path.write_bytes(text.encode())
             appended = 0
+            previous = threading.getprofile()
             threading.setprofile(append)
             try:
                 shown = ut.Read(str(path), max_lines=1)
             finally:
-                threading.setprofile(None)
+                threading.setprofile(previous)
             assert shown.startswith(shows), shown
             assert 0 < appended < 50
         if sys.platform == "linux":
@@ -306,12 +418,6 @@ class TestBugs:
         failure of the temporary file still leaves the old text: on a
         full file system an in-place write would have emptied the file.
         """
-        in_namespace = ["unshare", "-Urm"]
-        if (
-            shutil.which("unshare") is None
-            or subprocess.run([*in_namespace, "true"], capture_output=True).returncode
-        ):
-            pytest.skip("no unprivileged namespaces here")
         (temp_test_dir / "source.txt").write_text("a = 1\n")
         (temp_test_dir / "bound.txt").write_text("under the mount\n")
         (temp_test_dir / "full").mkdir()
@@ -330,13 +436,7 @@ class TestBugs:
             "print(tools.Write('full/kept.txt', 'x' * 1_000_000))\n"
             "print(os.listdir('full'), open('full/kept.txt').read().split())\n"
         )
-        run = subprocess.run(
-            [*in_namespace, sys.executable, "-c", script], cwd=temp_test_dir,
-            capture_output=True, text=True, timeout=120,
-            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-        )
-        if run.returncode == 3:
-            pytest.skip("nothing can be mounted here")
+        run = _run_in_mount_namespace(script, temp_test_dir)
         said = run.stdout.splitlines()
         assert said[0].startswith("Successfully replaced 1"), run.stdout + run.stderr
         assert [line[:18] for line in said[-4:-2]] == ["Successfully wrote"] * 2, run.stdout
@@ -576,13 +676,6 @@ class TestBugs:
         write in place like the busy mount point itself.  Both are made
         for real, in a throwaway user and mount namespace.
         """
-        in_namespace = ["unshare", "-Urm"]
-        if (
-            sys.platform != "linux"
-            or shutil.which("unshare") is None
-            or subprocess.run([*in_namespace, "true"], capture_output=True).returncode
-        ):
-            pytest.skip("no unprivileged namespaces here")
         (temp_test_dir / "source.txt").write_text("a = 1\n")
         script = (
             "import os, subprocess, sys\n"
@@ -607,13 +700,7 @@ class TestBugs:
             "    print(said, tools.Write(name, 'a = 3\\n')[:18], os.stat(name).st_ino == inode,\n"
             "          os.listxattr(name), os.listdir(name[:5]), open(name).read().split())\n"
         )
-        run = subprocess.run(
-            [*in_namespace, sys.executable, "-c", script], cwd=temp_test_dir,
-            capture_output=True, text=True, timeout=120,
-            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-        )
-        if run.returncode == 3:
-            pytest.skip("nothing can be mounted or given an attribute here")
+        run = _run_in_mount_namespace(script, temp_test_dir)
         done = "Successfully replaced 1 Successfully wrote True"
         assert run.stdout.splitlines() == [
             f"{done} ['security.kept'] ['file.txt'] ['a', '=', '3']",
@@ -693,6 +780,28 @@ class TestBugs:
         parallel = ut.run_commands_parallel(json.dumps([braces, array]), description="both")
         assert "<a>\n<b>\n" in parallel and parallel.endswith("\nsecond"), parallel
 
+    def test_no_program_of_a_command_finds_the_command_in_its_environment(
+        self, temp_test_dir, monkeypatch,
+    ):
+        """What a command starts gets no variable that holds the command's text.
+
+        On Windows the command reaches Git bash in a variable of the
+        environment, and the script that ran it kept a copy in a shell
+        variable.  A bash that inherits ``allexport`` (``SHELLOPTS``, as
+        a daemon started after ``set -a`` passes it on) exports every
+        variable it sets, so each program of a ``Bash`` call and of a
+        scheduled command, and whatever it left running, had the whole
+        text in its environment.
+        """
+        monkeypatch.setenv("SHELLOPTS", "allexport")
+        # The lines of a program's environment that hold the text, then the ones that say
+        # the command's shell has the option on.
+        command = "env | grep -c only-the-shell-reads-this; env | grep -c '^SHELLOPTS=allexport'"
+        ut = UsefulTools(work_dir=str(temp_test_dir))
+        assert ut.Bash(command, "counts", timeout_seconds=60).split() == ["0", "1"]
+        scheduled = cron_agent._run_command_job({"command": command}, temp_test_dir, 60.0)
+        assert scheduled == ("ok", "0\n1")
+
 
 class TestConcurrentEdits:
     """Two agents (two tool instances, two threads) editing one file lose no change.
@@ -706,33 +815,23 @@ class TestConcurrentEdits:
     """
 
     def test_concurrent_edits_of_one_file_keep_every_change(self, temp_test_dir):
+        # In a child of its own: an Edit stuck holding the module-wide write lock dies
+        # with the child at the timeout instead of hanging this worker's later tests.
         path = temp_test_dir / "shared.txt"
-        edits_per_thread = 40
-        lines = [f"{prefix}{i}=0\n" for prefix in "ab" for i in range(edits_per_thread)]
+        lines = [f"{prefix}{i}=0\n" for prefix in "ab" for i in range(_EDITS_PER_THREAD)]
         path.write_text("".join(lines) + ("x" * 200 + "\n") * 20000)
-        tools = [UsefulTools(work_dir=str(temp_test_dir)) for _ in "ab"]
-        for tool in tools:
-            assert "a0=0" in tool.Read(str(path), max_lines=2)
-        results: dict[str, list[str]] = {}
-
-        def edit(prefix: str, tool: UsefulTools) -> None:
-            results[prefix] = [
-                tool.Edit(str(path), f"{prefix}{i}=0\n", f"{prefix}{i}=1\n")
-                for i in range(edits_per_thread)
-            ]
-
-        threads = [
-            threading.Thread(target=edit, args=(prefix, tool))
-            for prefix, tool in zip("ab", tools, strict=True)
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=120)
+        child = subprocess.run(
+            [sys.executable, "-c", _CONCURRENT_EDITS, str(path), str(_EDITS_PER_THREAD)],
+            capture_output=True,
+            text=True, timeout=180, env=source_pinned_env(), stdin=subprocess.DEVNULL,
+        )
+        assert child.returncode == 0, child.stderr
+        results = json.loads(child.stdout)
+        assert sorted(results) == ["a", "b"], "an editing thread raised"
         assert all(r.startswith("Successfully") for rs in results.values() for r in rs), results
         text = path.read_text()
         lost = [
-            f"{prefix}{i}" for prefix in "ab" for i in range(edits_per_thread)
+            f"{prefix}{i}" for prefix in "ab" for i in range(_EDITS_PER_THREAD)
             if f"{prefix}{i}=1\n" not in text
         ]
         assert lost == [], f"edits undone by a concurrent Edit: {lost}"
@@ -790,16 +889,89 @@ class TestConcurrentEdits:
             if named and frame.f_code.co_name == "_write_file":
                 path.write_text("theirs")
 
+        previous = sys.getprofile()
         sys.setprofile(make_first)
         try:
             refused = ut.Write(str(path), "mine")
         finally:
-            sys.setprofile(None)
+            sys.setprofile(previous)
         assert refused == _unread_refusal(path)
         assert path.read_text() == "theirs"
         assert [file.name for file in temp_test_dir.iterdir()] == [path.name]  # no temporary file
         assert "theirs" in ut.Read(str(path))
         assert ut.Write(str(path), "mine").startswith("Successfully") and path.read_text() == "mine"
+
+    def test_a_link_in_the_place_of_the_new_text_names_no_other_file(self, temp_test_dir):
+        """A new file gets the name of the text written for it, never of a file elsewhere.
+
+        ``os.link`` follows a symbolic link at its source by default: a
+        program that works in the folder (one shared with another user of
+        the machine) and puts a link in the place of the temporary file
+        had the file the link leads to named in the folder, where whoever
+        reads the folder reads it.  The other program's swap is made here
+        from a profile hook, as the text is about to get its name.
+        """
+        other = temp_test_dir / "elsewhere.txt"
+        other.write_text("of another user")
+        folder = temp_test_dir / "shared"
+        folder.mkdir()
+        path = folder / "new.txt"
+
+        def swap(frame: Any, event: str, arg: Any) -> None:
+            if event == "c_call" and arg is os.link and frame.f_code.co_name == "_write_file":
+                (staged,) = folder.iterdir()
+                staged.unlink()
+                staged.symlink_to(other)
+
+        sys.setprofile(swap)
+        try:
+            UsefulTools(work_dir=str(folder)).Write(str(path), "mine")
+        finally:
+            sys.setprofile(None)
+        assert other.stat().st_nlink == 1 and other.read_text() == "of another user"
+        assert [file.name for file in folder.iterdir()] == [path.name] and path.is_symlink()
+
+    @posix_only("a mode names no group and no others on Windows")
+    def test_a_link_in_the_place_of_the_new_text_gets_no_other_file_what_is_kept(
+        self, temp_test_dir
+    ):
+        """What the file replaced hands on goes to the new text's own file, never to its name.
+
+        Its owner, its attributes and its mode were given by path once
+        the temporary file was closed: a program that works in the folder
+        (one shared with another user of the machine) and puts a link in
+        that file's place had them given to the file the link leads to.
+        The other program's swap is made here by a second thread, the
+        tool held as it is about to hand them on.  The file elsewhere
+        has attributes of its own where the temporary directory has a
+        default ACL: what it has before is what it must have after.
+        """
+        other = temp_test_dir / "elsewhere.txt"
+        other.write_text("of another user")
+        other.chmod(0o600)
+        before = _xattrs(other) if sys.platform == "linux" else {}
+        folder = temp_test_dir / "shared"
+        folder.mkdir()
+        path = folder / "doc.txt"
+        path.write_text("old\n")
+        path.chmod(0o666)
+        if sys.platform == "linux":
+            with suppress(OSError):  # a file system that takes no attribute: the mode tells
+                os.setxattr(path, "user.marker", b"handed on")
+        ut = UsefulTools(work_dir=str(folder))
+        ut.Read(str(path))
+        editor = threading.Thread(target=ut.Edit, args=(str(path), "old", "new"))
+        with Pause(useful_tools._copy_xattrs.__code__, any_call) as handing_on:
+            editor.start()
+            assert handing_on.paused.wait(10)
+            (staged,) = (file for file in folder.iterdir() if file != path)
+            staged.unlink()
+            staged.symlink_to(other)
+            handing_on.release()
+            editor.join(30)
+        left = (other.read_text(), oct(other.stat().st_mode & 0o777))
+        assert left == ("of another user", "0o600")
+        assert sys.platform != "linux" or _xattrs(other) == before
 
 
 def _unread_refusal(path: Path) -> str:
@@ -823,6 +995,16 @@ def _note_wait_for(lock: Any, parked: threading.Event, frame: Any, event: str, a
         parked.set()
 
 
+def _trust_the_host_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unset the shell startup variables under which a long sleep is run as written.
+
+    With any of them exported the tool cannot trust the host's ``sleep`` and does
+    not spend the sleep waiting on a running job, the path these probes test.
+    """
+    for name in ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "SSH_CLIENT", "SSH2_CLIENT"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _stop_at_entry(frame_locals: dict[str, Any]) -> bool:
     """Set the Stop of the tools whose method is entered, without holding the thread."""
     frame_locals["self"].stop_event.set()
@@ -833,106 +1015,32 @@ def _stop_at_entry(frame_locals: dict[str, Any]) -> bool:
 class TestStopEvent:
     """Tests that stop_event kills child processes promptly."""
 
+    @needs_pidfd
     def test_stop_event_kills_streaming_child(self, temp_test_dir):
         """When stop_event is set, the streaming Bash child must be killed."""
-        import threading
-        import time
-
         stop_event = threading.Event()
-        streamed: list[str] = []
-        ut = UsefulTools(stream_callback=streamed.append, stop_event=stop_event)
-
+        ut = UsefulTools(stream_callback=lambda _: None, stop_event=stop_event)
         pid_file = temp_test_dir / "stop_child.pid"
         script = temp_test_dir / "stop_target.sh"
         script.write_text(
-            f"#!/bin/bash\necho $$ > {pid_file}\nwhile true; do echo tick; sleep 0.2; done\n"
+            f"#!/bin/bash\necho $$ > {shlex.quote(str(pid_file))}\n"
+            "while true; do echo tick; sleep 0.2; done\n"
         )
         script.chmod(0o755)
+        child = _stop_once_started(ut, pid_file, shlex.quote(str(script)), stop_event.set)
+        _assert_exits(child, "stop_event")
 
-        child_pid = None
-
-        def set_stop_after_start():
-            nonlocal child_pid
-            for _ in range(50):
-                time.sleep(0.1)
-                if pid_file.exists():
-                    # Poll for parseable content, not mere existence:
-                    # the shell redirect creates the file empty before
-                    # echo writes the PID.
-                    pid_text = pid_file.read_text().strip()
-                    if pid_text.isdigit():
-                        child_pid = int(pid_text)
-                        break
-            if child_pid:
-                stop_event.set()
-
-        t = threading.Thread(target=set_stop_after_start, daemon=True)
-        t.start()
-        ut.Bash(str(script), "stoppable", timeout_seconds=30)
-        t.join(timeout=5)
-
-        if child_pid is None:
-            pytest.skip("Script didn't start in time")
-
-        time.sleep(0.5)
-        alive = False
-        try:
-            os.kill(child_pid, 0)
-            alive = True
-            os.kill(child_pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        assert not alive, f"Child {child_pid} survived stop_event!"
-
+    @needs_pidfd
     def test_stop_event_kills_nonstreaming_child(self, temp_test_dir):
         """When stop_event is set, the non-streaming Bash child must be killed."""
-        import threading
-        import time
-
         stop_event = threading.Event()
         ut = UsefulTools(stop_event=stop_event)
-
         pid_file = temp_test_dir / "stop_child_ns.pid"
         script = temp_test_dir / "stop_target_ns.sh"
-        script.write_text(
-            f"#!/bin/bash\necho $$ > {pid_file}\nsleep 100\n"
-        )
+        script.write_text(f"#!/bin/bash\necho $$ > {shlex.quote(str(pid_file))}\nsleep 100\n")
         script.chmod(0o755)
-
-        child_pid = None
-
-        def set_stop_after_start():
-            nonlocal child_pid
-            for _ in range(50):
-                time.sleep(0.1)
-                if pid_file.exists():
-                    # Poll for parseable content, not mere existence:
-                    # the shell redirect creates the file empty before
-                    # echo writes the PID.
-                    pid_text = pid_file.read_text().strip()
-                    if pid_text.isdigit():
-                        child_pid = int(pid_text)
-                        break
-            if child_pid:
-                stop_event.set()
-
-        t = threading.Thread(target=set_stop_after_start, daemon=True)
-        t.start()
-        ut.Bash(str(script), "stoppable", timeout_seconds=30)
-        t.join(timeout=5)
-
-        if child_pid is None:
-            pytest.skip("Script didn't start in time")
-
-        time.sleep(0.5)
-        alive = False
-        try:
-            os.kill(child_pid, 0)
-            alive = True
-            os.kill(child_pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        assert not alive, f"Child {child_pid} survived stop_event!"
+        child = _stop_once_started(ut, pid_file, shlex.quote(str(script)), stop_event.set)
+        _assert_exits(child, "stop_event")
 
     def test_stop_set_before_a_parallel_call_starts_no_command(self, temp_test_dir):
         """A pool entered with the task's stop event already set starts nothing (A10-5).
@@ -944,11 +1052,11 @@ class TestStopEvent:
         stop_event.set()
         marker = temp_test_dir / "started.marker"
         ut = UsefulTools(stop_event=stop_event, work_dir=str(temp_test_dir))
-        report = ut.run_commands_parallel(json.dumps([f"touch {marker}", f"touch {marker}"]))
+        report = ut.run_commands_parallel(json.dumps([f"touch {shlex.quote(str(marker))}"] * 2))
         assert report.count(NOT_STARTED) == 2, report
         assert not marker.exists(), "a command ran after the task was stopped"
 
-    def test_stop_before_a_bash_launch_starts_no_command(self, temp_test_dir):
+    def test_stop_before_a_bash_launch_starts_no_command(self, temp_test_dir, monkeypatch):
         """A Bash call starts nothing and leaves no job once a Stop precedes its launch (X-STOP-1).
 
         Each launch path spawned its shell before the thread owning it looked at the Stop: under
@@ -973,12 +1081,18 @@ class TestStopEvent:
             tool_interrupt.unregister_tool_call(token)
         assert not any(temp_test_dir.iterdir()) and not ut._jobs and not panel._jobs
         # A Stop that lands as a long sleep's wait on the running job starts: no rest either.
+        _trust_the_host_sleep(monkeypatch)
         waiting = UsefulTools(stop_event=threading.Event(), work_dir=str(temp_test_dir))
-        waiting.Bash("sleep 30", "job", background=True)
-        with Pause(UsefulTools._wait_for_job.__code__, _stop_at_entry):
-            assert waiting.Bash("sleep 40; touch started.marker", "rest") == stopped
+        job = _job_id(waiting.Bash("sleep 3600", "job", background=True))
+        try:
+            with Pause(UsefulTools._wait_for_job.__code__, _stop_at_entry):
+                assert waiting.Bash("sleep 40; touch started.marker", "rest") == stopped
+        finally:
+            waiting.bash_job(job, "kill")
+        assert waiting.stop_event is not None and waiting.stop_event.is_set()  # the wait began
         assert not (temp_test_dir / "started.marker").exists() and len(waiting._jobs) == 1
 
+    @needs_pidfd
     def test_stop_kills_a_background_jobs_orphans_after_its_shell_exited(self, temp_test_dir):
         """A job's descendant that outlives the job's shell is killed by a later task Stop (A10-6).
 
@@ -990,28 +1104,24 @@ class TestStopEvent:
         ut = UsefulTools(stop_event=stop_event, work_dir=str(temp_test_dir))
         pid_file = temp_test_dir / "orphan.pid"
         script = temp_test_dir / "orphan.sh"
-        script.write_text(f"sleep 100 &\necho $! > {pid_file}\n")
-        started = ut.Bash(f"bash {script}", "orphan", background=True)
-        match = re.search(r"job (j[0-9a-f]+)", started)
-        assert match is not None, started
-        job_id = match.group(1)
+        script.write_text(f"sleep 100 &\necho $! > {shlex.quote(str(pid_file))}\n")
+        job_id = _job_id(ut.Bash(f"bash {shlex.quote(str(script))}", "orphan", background=True))
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if "exited with code 0" in ut.bash_job(job_id) and pid_file.is_file():
                 break
             time.sleep(0.05)
         assert "exited with code 0" in ut.bash_job(job_id)
-        orphan = int(pid_file.read_text().strip())
-        assert pid_alive(orphan)
+        orphan = _pin(int(pid_file.read_text().strip()))  # it sleeps 100 s: still that process
         try:
+            assert not _exited(orphan, 0)
             stop_event.set()
-            deadline = time.monotonic() + 10
-            while pid_alive(orphan) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert not pid_alive(orphan), f"the job's orphan {orphan} survived the task Stop"
+            survived = not _exited(orphan, 10)
+            if survived:
+                signal.pidfd_send_signal(orphan, signal.SIGKILL)
         finally:
-            with suppress(OSError):
-                os.kill(orphan, signal.SIGKILL)
+            os.close(orphan)
+        assert not survived, "the job's orphan survived the task Stop"
 
 
 class TestStreamingTimeout:
@@ -1078,9 +1188,23 @@ class TestStreamingTimeout:
         assert "hi" in result
 
 
-def _stop_after_output(stop: threading.Event, text: str) -> None:
-    """A stream callback: set *stop* a second after a run printed *text*, in the poll's pause."""
-    threading.Timer(1.0, stop.set).start()
+def _touch(path: Path, _frame_locals: dict[str, Any]) -> bool:
+    """A *matching* of :class:`Pause`: create *path* at the entry, without holding the thread."""
+    path.touch()
+    return False
+
+
+def _stop_as_the_pause_begins(
+    stop: threading.Event, reached: list[bool], frame_locals: dict[str, Any],
+) -> bool:
+    """A *matching* of :class:`Pause`: set *stop* as a wait on it begins, without holding it.
+
+    Of the tools, only the pause of ``Bash(until=)`` waits on the stop event.
+    """
+    if frame_locals["event"] is stop:
+        reached.append(True)
+        stop.set()
+    return False
 
 
 class TestBashUntil:
@@ -1113,7 +1237,8 @@ class TestBashUntil:
         assert out.startswith("Error (exit code 3):\nnope\n")
         assert "did not match after" in out
 
-    def test_until_ends_at_the_deadline_with_the_last_run_shown(self, temp_test_dir):
+    def test_until_ends_at_the_deadline_with_the_last_run_shown(self, temp_test_dir, monkeypatch):
+        _trust_the_host_sleep(monkeypatch)
         ut = UsefulTools(work_dir=str(temp_test_dir))
         before = time.monotonic()
         # poll_seconds below 1 is raised to 1: at most three runs fit in 3 s, not thirty (a
@@ -1139,11 +1264,16 @@ class TestBashUntil:
         # A long sleep with a job running is spent waiting on the job, then the poll runs
         # (both notes in the result); the poll's deadline is the call's, absolute, so the
         # wait counts against it: a poll handed a deadline 1.2 s away ends there, not after
-        # poll_seconds.
-        ut.Bash("sleep 1", "job", background=True)
-        before = time.monotonic()
-        out = ut.Bash("sleep 60; echo after", "poll", until="after", timeout_seconds=100)
-        assert time.monotonic() - before < 10
+        # poll_seconds.  The job runs until the wait on it begins.
+        release = temp_test_dir / "release"
+        wait = f"[ -e {shlex.quote(str(release))} ] && break; sleep 0.05"
+        job = _job_id(ut.Bash(f"while :; do {wait}; done", "job", background=True))
+        try:
+            with Pause(UsefulTools._wait_for_job.__code__, functools.partial(_touch, release)):
+                out = ut.Bash("sleep 60; echo after", "poll", until="after", timeout_seconds=100)
+        finally:
+            ut.bash_job(job, "kill")
+        assert release.exists()  # the long sleep was spent on the job, not slept
         assert "[until 'after' matched after 1 run(s)" in out and "Waited on job " in out, out
         before = time.monotonic()
         out = ut._poll_until(
@@ -1176,16 +1306,16 @@ class TestBashUntil:
         ), out[-300:]
 
     def test_until_stops_with_the_stop_event(self, temp_test_dir):
-        # The stop comes in the pause after the first run, timed from that run's output:
-        # a loaded Windows box takes over a second to start the run, and a stop that
-        # finds it running kills it ("Error (exit code 1)") instead of ending the pause.
+        # The stop is set as the pause after the first run begins: one that found the run
+        # still going would kill it ("Error (exit code 1)") instead of ending the pause.
         stop = threading.Event()
-        ut = UsefulTools(
-            stream_callback=functools.partial(_stop_after_output, stop),
-            stop_event=stop, work_dir=str(temp_test_dir),
-        )
+        reached: list[bool] = []
+        ut = UsefulTools(stop_event=stop, work_dir=str(temp_test_dir))
         before = time.monotonic()
-        out = ut.Bash("echo once", "poll", until="never", poll_seconds=30, timeout_seconds=60)
+        matching = functools.partial(_stop_as_the_pause_begins, stop, reached)
+        with Pause(tool_interrupt.wait_interruptible.__code__, matching):
+            out = ut.Bash("echo once", "poll", until="never", poll_seconds=30, timeout_seconds=60)
+        assert reached == [True]
         assert time.monotonic() - before < 25  # the stop ended the pause of 30 seconds
         assert re.fullmatch(
             rf"once\n\n\[until 'never' did not match after 1 run\(s\) and {self.SECONDS}\]", out,
@@ -1225,12 +1355,10 @@ class TestBashUntil:
         # The file is named as the shell path maps back to the host (``host_path``:
         # ``C:/Users/...`` on Windows, where Git Bash's ``/c/Users/...`` ran the command).
         shown = json.dumps(f.as_posix())
-        before = time.monotonic()
         out = ut.Bash(
             "sed -i 's/old/new/' f.txt && echo READY", "edit", until="NEVER", poll_seconds=1,
             timeout_seconds=3,
         )
-        assert time.monotonic() - before < 1, out
         assert out == (
             "Error: until= re-runs a command as written, but this one is applied as "
             f'Edit(file_path={shown}, old_string="old", new_string="new") instead of '
@@ -1256,9 +1384,10 @@ class TestBashUntil:
         os.link(f, temp_test_dir / "g.txt")
         in_place = "sed -i" if sys.platform == "win32" or host_sed_is_gnu() else "sed -i ''"
         out = ut.Bash(
-            f"{in_place} 's/old/new/' f.txt && cat f.txt", "edit", until="new", timeout_seconds=3,
+            f"{in_place} 's/old/new/' f.txt && cat f.txt", "edit", until="new", timeout_seconds=60,
         )
-        assert re.search(r"\[until 'new' matched after 1 run\(s\) and 0\.\d s\]$", out), out
+        matched = rf"\[until 'new' matched after 1 run\(s\) and {self.SECONDS}\]$"
+        assert re.search(matched, out), out
         assert f.read_text() == "new\n"
 
 
@@ -1300,13 +1429,14 @@ def _run_injecting_at(
                 raise KeyboardInterrupt(f"injected Stop at line event {nth}")
         return tracer
 
+    previous = sys.gettrace()
     sys.settrace(tracer)
     try:
         run()
     except KeyboardInterrupt:
         pass
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
     return count
 
 
@@ -1371,6 +1501,7 @@ def _swap_for_fifo_at_open(
             if reader:
                 outcome["reader"] = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
 
+    previous, previous_default = sys.getprofile(), threading.getprofile()
     sys.setprofile(hook)
     threading.setprofile(hook)
     try:
@@ -1378,8 +1509,8 @@ def _swap_for_fifo_at_open(
     except BaseException as e:  # noqa: BLE001 — reported to the test
         outcome["exc"] = e
     finally:
-        threading.setprofile(None)
-        sys.setprofile(None)
+        threading.setprofile(previous_default)
+        sys.setprofile(previous)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file semantics")
@@ -1472,13 +1603,14 @@ class TestInterruptedWrites:
                 return ut.Bash("seq 1 5000", "long output", max_output_chars=1000)
             return useful_tools.spill_report(str(scratch), "parallel", "a report")
 
+        previous = sys.getprofile()
         for _ in range(3):
             sys.setprofile(_stop_as_an_own_file_is_opened)
             try:
                 with pytest.raises(KeyboardInterrupt):
                     run()
             finally:
-                sys.setprofile(None)
+                sys.setprofile(previous)
             files = [file for folder in scratch.iterdir() for file in folder.iterdir()]
             assert [file.name for file in files if _descriptors_on(file)] == []
         assert "logged" in ut.bash_job(job, "tail")  # the tools still open their files

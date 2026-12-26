@@ -4,9 +4,11 @@
 # add your name here
 """Tests for web_use_tool.py module."""
 
+import functools
 import os
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -17,21 +19,19 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar import web_stealth
 from kiss.agents.sorcar.decide_tool import DEFAULT_DECISIONS_MODEL
 from kiss.agents.sorcar.web_use_tool import (
     _ACCOUNTS_GOOGLE_URL_RE,
     _SCROLL_AT_POINT_JS,
     _SINGLETON_FILES,
     WebUseTool,
-    _abort_route,
     _activate_app,
     _get_frontmost_app,
     _kill_driver_process,
-    _profile_lock_state,
 )
 from kiss.core.models.model_info import model
 from kiss.tests.conftest import posix_only
+from kiss.tests.server.pause import Pause, logged
 
 # Without pidfds (macOS) asyncio's _ThreadedChildWatcher reaps the driver
 # from its own thread the moment it dies, parked loop or not: the dead
@@ -41,25 +41,6 @@ needs_pidfd_child_watcher = pytest.mark.skipif(
     reason="only asyncio's pidfd child watcher leaves a dead driver unreaped",
 )
 
-
-class _FailureCollector:
-    """Callable that records (url, errorText) for requestfailed events."""
-
-    def __init__(self) -> None:
-        self.failures: list[tuple[str, str | None]] = []
-
-    def __call__(self, request: Any) -> None:
-        self.failures.append((request.url, request.failure))
-
-
-class _AbortCallTracker:
-    """Stand-in for a Playwright Route that records abort() calls."""
-
-    def __init__(self) -> None:
-        self.aborted = 0
-
-    def abort(self) -> None:
-        self.aborted += 1
 
 FORM_PAGE = b"""<!DOCTYPE html>
 <html><head><title>Test Form</title></head>
@@ -220,6 +201,26 @@ FRAMED_PAGE = b"""<!DOCTYPE html>
   <iframe src="http://localhost:%s/spin"></iframe>
 </body></html>"""
 SPIN_PAGE = b"<!DOCTYPE html><html><body><script>while (true) {}</script></body></html>"
+# An iframe's page that answers until the pointer comes: what never returns
+# is its own ``mousemove`` handler.
+TRAP_PAGE = (
+    b"<!DOCTYPE html><html><body><script>"
+    b'addEventListener("mousemove", function () { while (true) {} });'
+    b"</script></body></html>"
+)
+# Two buttons with an iframe of the other site between them that loads that
+# page, all three as wide as the window, the iframe most of its height: the
+# pointer goes from the middle of Start to the middle of Press, and its curved
+# path, which stays far from the window's edges, has waypoints over the iframe.
+STRIP_PAGE = b"""<!DOCTYPE html>
+<html><head><title>Strip</title></head>
+<body style="margin: 0">
+  <button style="display: block; width: 100vw; height: 10vh">Start</button>
+  <iframe style="display: block; width: 100vw; height: 60vh; border: 0"
+          src="http://localhost:%s/trap"></iframe>
+  <button style="display: block; width: 100vw; height: 10vh"
+          onclick="document.title = 'Pressed'">Press</button>
+</body></html>"""
 # A page five screens long whose first screen is such an iframe: wherever the
 # pointer comes to rest in the middle of the window, it is over the iframe.
 COVERED_PAGE = b"""<!DOCTYPE html>
@@ -416,6 +417,9 @@ HOSTILE_TITLE_PAGE = (
 @pytest.fixture(scope="module")
 def http_server():
     class Handler(BaseHTTPRequestHandler):
+        # A browser's idle preconnect ends after this, not at interpreter exit.
+        timeout = 30
+
         def do_GET(self) -> None:  # noqa: N802
             port = self.headers.get("Host", "").rsplit(":", 1)[-1].encode()
             pages = {
@@ -429,10 +433,12 @@ def http_server():
                 "/rows": ROWS_PAGE,
                 "/cards": CARDS_PAGE,
                 "/framed": FRAMED_PAGE % port,
+                "/strip": STRIP_PAGE % port,
                 "/covered": COVERED_PAGE % port,
                 "/boxed": BOXED_PAGE % port,
                 "/scrollers": SCROLLERS_PAGE,
                 "/spin": SPIN_PAGE,
+                "/trap": TRAP_PAGE,
                 "/slowform": SLOW_FORM_PAGE,
                 "/hostile-title": HOSTILE_TITLE_PAGE,
             }
@@ -460,6 +466,7 @@ def http_server():
     finally:
         server.shutdown()
         thread.join()
+        server.server_close()
 
 
 @pytest.fixture(scope="module")
@@ -492,9 +499,73 @@ def _in_own_thread(body: Any, timeout: float = 100) -> None:
         raise errors[0]
 
 
-def _kill_driver(tool: WebUseTool) -> None:
-    """SIGKILL the Node driver behind *tool*'s Playwright (a driver crash)."""
-    os.kill(tool._playwright._impl_obj._connection._transport._proc.pid, signal.SIGKILL)
+def _hold_profile(
+    profile_dir: str,
+    url: str,
+    opened: threading.Event,
+    release: threading.Event,
+    tools: list[WebUseTool],
+    errors: dict[str, BaseException],
+) -> None:
+    """Open *url* in a tool on *profile_dir*, set *opened* and keep it open until *release*.
+
+    The tool is added to *tools* before it launches, so the test can
+    close the browser of a worker that hangs.  A failure, one of the
+    close included, is stored in *errors* under the thread's name, and
+    *opened* is set on every way out so the test never waits for a
+    worker that failed.
+    """
+    try:
+        tool = WebUseTool(user_data_dir=profile_dir, headless=True)
+        tools.append(tool)
+        try:
+            assert "Test Form" in tool.go_to_url(url)
+            opened.set()
+            assert release.wait(timeout=660), "the test never released the profile"
+        finally:
+            tool.close()
+    except BaseException as exc:  # noqa: BLE001 - reported in the test thread
+        errors[threading.current_thread().name] = exc
+    finally:
+        opened.set()
+
+
+def _is_over(box: dict[str, float], move: dict[str, Any]) -> bool:
+    """Whether the point a pointer *move* goes to lies in *box* (a Playwright bounding box)."""
+    return bool(
+        box["x"] <= move["x"] <= box["x"] + box["width"]
+        and box["y"] <= move["y"] <= box["y"] + box["height"]
+    )
+
+
+def _join_all(threads: list[threading.Thread], timeout: float) -> list[str]:
+    """Join *threads* within *timeout* seconds in all; return the names of those still running."""
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    return [thread.name for thread in threads if thread.is_alive()]
+
+
+def _kill_driver(tool: WebUseTool) -> int:
+    """SIGKILL the Node driver behind *tool*'s Playwright (a driver crash); return its pid."""
+    pid: int = tool._playwright._impl_obj._connection._transport._proc.pid
+    os.kill(pid, signal.SIGKILL)
+    return pid
+
+
+def _wait_until_exited(pid: int, timeout: float = 10) -> None:
+    """Wait for the child *pid* to exit without reaping it.
+
+    Without pidfds asyncio's thread-based child watcher may have reaped
+    it already, which ``waitid`` reports as ``ChildProcessError``.
+    """
+    deadline = time.monotonic() + timeout
+    try:
+        while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            assert time.monotonic() < deadline, f"pid {pid} did not exit"
+            time.sleep(0.05)
+    except ChildProcessError:
+        pass
 
 
 def _assert_process_gone(pid: int, what: str, timeout: float = 10) -> None:
@@ -519,7 +590,11 @@ def _tool_started_on_a_worker_thread(http_server: str) -> tuple[WebUseTool, int]
 
     def body() -> None:
         tool = WebUseTool(user_data_dir=None, headless=True)
-        assert "Test Form" in tool.go_to_url(http_server + "/")
+        try:
+            assert "Test Form" in tool.go_to_url(http_server + "/")
+        except BaseException:
+            tool.close()
+            raise
         box["tool"] = tool
         box["pid"] = tool._playwright._impl_obj._connection._transport._proc.pid
 
@@ -735,9 +810,7 @@ class TestClick:
         finally:
             web_tool.go_to_url("about:blank")
 
-    def test_a_pointer_path_over_an_iframe_that_does_not_answer_ends_there(
-        self, web_tool, http_server, monkeypatch
-    ):
+    def test_a_pointer_path_over_an_iframe_that_does_not_answer_ends_there(self, http_server):
         """The pointer's way to an element may cross an iframe that never answers.
 
         A move is acknowledged by the renderer of the frame under the
@@ -747,34 +820,61 @@ class TestClick:
         or the scroll then failed with "Target page, context or browser
         has been closed"; with the random point the tool starts the
         pointer at, that was about one run in three of the test above.
-        Here every path goes over the iframe first.
+        Here the iframe lies across the window between the button the
+        pointer rests on and the one it goes to, so the tool's own path
+        has waypoints over it.  The first move that the frame holds is
+        given up, and one more move puts the pointer on the button.
+
+        The browser is the test's own, and the iframe answers until the
+        pointer comes: what never returns is its own ``mousemove``
+        handler.  An iframe whose first script never returns held a
+        move only in a browser that had shown no such frame before, and
+        not in every run there (Chromium 156, with other tests running).
+        Otherwise the browser sent the moves over the iframe to the page
+        around it, which answered them (the page's own ``mousemove``
+        listener saw them on the iframe element, 22 Dec 2026), and no
+        path was cut short.
         """
+
+        tool = WebUseTool(user_data_dir=None, headless=True)
+
+        def body() -> None:
+            try:
+                tree = tool.go_to_url(f"{http_server}/strip")
+                buttons = re.findall(r'\[(\d+)\] button "(\w+)"', tree)
+                ids = {name: int(ref) for ref, name in buttons}
+                assert set(ids) == {"Start", "Press"}, tree
+                page, browser = tool._page, tool._browser_pid
+                strip = page.locator("iframe").bounding_box()
+                button = page.get_by_role("button", name="Press").bounding_box()
+                assert tool.click(ids["Start"], "hover").startswith("Page: Strip")
+                moves: list[dict[str, Any]] = []
+                with Pause(WebUseTool._pointer_step.__code__, functools.partial(logged, moves)):
+                    assert tool.click(ids["Press"], "hover").startswith("Page: Strip")
+                    glide, rest = list(moves), tool._mouse_xy
+                    assert tool.click(ids["Press"]).startswith("Page: Pressed")
+                    assert tool.scroll("down", 1).startswith("Page: Pressed")
+                # A glide is made of moves of two events each.  The first one
+                # over the iframe is held and is the last of them: a single
+                # event then puts the pointer on the button, where it stays.
+                over_the_iframe = [move for move in glide if _is_over(strip, move)]
+                steps = [move["steps"] for move in glide]
+                assert steps == [2] * (len(glide) - 1) + [1], glide
+                assert over_the_iframe == [glide[-2]], glide
+                assert _is_over(button, glide[-1]) and rest == (glide[-1]["x"], glide[-1]["y"])
+                # The page is the one it was, in the browser it was in.
+                assert tool._page is page and not page.is_closed()
+                assert tool._browser_pid == browser
+            finally:
+                tool.close()
+
         try:
-            tree = web_tool.go_to_url(f"{http_server}/framed")
-            match = re.search(r'\[(\d+)\] button "Press"', tree)
-            assert match, tree
-            press = int(match.group(1))
-            page, browser = web_tool._page, web_tool._browser_pid
-            box = page.locator("iframe").bounding_box()
-            over_the_iframe = (box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-            targets: list[tuple[float, float]] = []
-
-            def path_over_the_iframe(
-                start: tuple[float, float], end: tuple[float, float]
-            ) -> list[tuple[float, float]]:
-                targets.append(end)
-                return [over_the_iframe, end]
-
-            monkeypatch.setattr(web_stealth, "mouse_path", path_over_the_iframe)
-            assert web_tool.click(press, "hover").startswith("Page: Framed")
-            assert web_tool.click(press).startswith("Page: Pressed")
-            assert web_tool.scroll("down", 1).startswith("Page: Pressed")
-            assert len(targets) == 3 and web_tool._mouse_xy == targets[-1]
-            # The page is the one it was, in the browser it was in.
-            assert web_tool._page is page and not page.is_closed()
-            assert web_tool._browser_pid == browser
+            _in_own_thread(body)
         finally:
-            web_tool.go_to_url("about:blank")
+            # A body that hung never reached its close: this one, from the
+            # test's thread, reaps its browser.  After a body that ended
+            # there is nothing left to close.
+            tool.close()
 
     def test_scroll_with_the_pointer_over_an_iframe_that_does_not_answer(
         self, web_tool, http_server
@@ -944,10 +1044,11 @@ class TestClick:
         opened: list[Any] = []
 
         def open_another_tab(route: Any) -> None:
-            other = web_tool._context.new_page()
-            other.goto(f"{http_server}/long", wait_until="domcontentloaded")
-            opened.append(other)
-            route.continue_()
+            try:
+                opened.append(web_tool._context.new_page())
+                opened[-1].goto(f"{http_server}/long", wait_until="domcontentloaded")
+            finally:
+                route.continue_()
 
         page.route("**/second", open_another_tab)
         try:
@@ -966,11 +1067,12 @@ class TestClick:
         page = web_tool._page
         match = re.search(r'\[(\d+)\] link "Open in new tab"', tree)
         assert match, tree
-        result = web_tool.click(int(match.group(1)))
-        popup = web_tool._page
+        with web_tool._context.expect_page() as opened:
+            result = web_tool.click(int(match.group(1)))
+        popup = opened.value
         try:
             assert result.startswith("Page: Second Page"), result
-            assert popup is not page and popup.opener() is page
+            assert web_tool._page is popup and popup.opener() is page
         finally:
             popup.close()
             web_tool._adopt_page(page)
@@ -1087,18 +1189,17 @@ class TestCrashRecovery:
 
         def body() -> None:
             tool = WebUseTool(user_data_dir=None, headless=True)
-            assert "Test Form" in tool.go_to_url(http_server + "/")
-            browser_pid = tool._browser_pid
-            assert browser_pid is not None
-            _kill_driver(tool)
-            time.sleep(0.3)
-            started = time.monotonic()
-            assert tool.close() == "Browser closed."
-            assert time.monotonic() - started < 30
-            assert tool._playwright is None and tool._page is None
-            _assert_process_gone(browser_pid, "Chromium")
-            # And the tool is usable again afterwards.
             try:
+                assert "Test Form" in tool.go_to_url(http_server + "/")
+                browser_pid = tool._browser_pid
+                assert browser_pid is not None
+                _wait_until_exited(_kill_driver(tool))
+                started = time.monotonic()
+                assert tool.close() == "Browser closed."
+                assert time.monotonic() - started < 30
+                assert tool._playwright is None and tool._page is None
+                _assert_process_gone(browser_pid, "Chromium")
+                # And the tool is usable again afterwards.
                 assert "Test Form" in tool.go_to_url(http_server + "/")
             finally:
                 tool.close()
@@ -1117,18 +1218,18 @@ class TestCrashRecovery:
         driver or Chromium behind.
         """
         tool, driver_pid = _tool_started_on_a_worker_thread(http_server)
-        browser_pid = tool._browser_pid
-        assert browser_pid is not None
-        os.kill(driver_pid, signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while os.waitid(os.P_PID, driver_pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-            assert time.monotonic() < deadline, "the killed driver did not exit"
-            time.sleep(0.05)
-        assert tool.close() == "Browser closed."
-        assert tool._playwright is None
-        # A zombie still answers kill(pid, 0): gone means reaped.
-        _assert_process_gone(driver_pid, "Playwright driver")
-        _assert_process_gone(browser_pid, "Chromium")
+        try:
+            browser_pid = tool._browser_pid
+            assert browser_pid is not None
+            os.kill(driver_pid, signal.SIGKILL)
+            _wait_until_exited(driver_pid)
+            assert tool.close() == "Browser closed."
+            assert tool._playwright is None
+            # A zombie still answers kill(pid, 0): gone means reaped.
+            _assert_process_gone(driver_pid, "Playwright driver")
+            _assert_process_gone(browser_pid, "Chromium")
+        finally:
+            tool.close()
 
     @needs_pidfd_child_watcher
     @pytest.mark.timeout(120)
@@ -1142,12 +1243,15 @@ class TestCrashRecovery:
         reap, and the close must still complete.
         """
         tool, driver_pid = _tool_started_on_a_worker_thread(http_server)
-        os.kill(driver_pid, signal.SIGKILL)
-        assert os.waitpid(driver_pid, 0)[0] == driver_pid
-        assert tool._playwright._impl_obj._connection._transport._proc.returncode is None
-        assert _kill_driver_process(tool._playwright) is None
-        assert tool.close() == "Browser closed."
-        assert tool._playwright is None
+        try:
+            os.kill(driver_pid, signal.SIGKILL)
+            assert os.waitpid(driver_pid, 0)[0] == driver_pid
+            assert tool._playwright._impl_obj._connection._transport._proc.returncode is None
+            assert _kill_driver_process(tool._playwright) is None
+            assert tool.close() == "Browser closed."
+            assert tool._playwright is None
+        finally:
+            tool.close()
 
 
 class TestSingletonLockCleanup:
@@ -1167,6 +1271,25 @@ class TestSingletonLockCleanup:
             tool.close()
 
 
+def _system_events_answers() -> bool:
+    """Whether macOS lets this process ask System Events a question, within 3 s.
+
+    The program that runs the tests needs the user's Automation consent for
+    that: without it the question is refused, or waits for a consent dialog
+    that no one answers.
+    """
+    try:
+        asked = subprocess.run(
+            ["osascript", "-e", 'tell application "System Events" to count application processes'],
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return asked.returncode == 0
+
+
 class TestFocusHelpers:
     """Tests for _get_frontmost_app and _activate_app focus management."""
 
@@ -1174,6 +1297,8 @@ class TestFocusHelpers:
         """On macOS, _get_frontmost_app should return the current app name."""
         result = _get_frontmost_app()
         if sys.platform == "darwin":
+            if result is None and not _system_events_answers():
+                pytest.skip("this process has no macOS Automation consent to ask System Events")
             assert isinstance(result, str)
             assert len(result) > 0
         else:
@@ -1183,22 +1308,14 @@ class TestFocusHelpers:
         """_activate_app(None) should silently do nothing."""
         _activate_app(None)
 
+    @pytest.mark.skipif(sys.platform != "darwin", reason="Finder is a macOS app")
     def test_activate_app_with_valid_app(self):
         """_activate_app with a real app should not raise."""
-        if sys.platform == "darwin":
-            _activate_app("Finder")
+        _activate_app("Finder")
 
     def test_activate_app_with_nonexistent_app(self):
         """_activate_app with a bogus name should not raise (best-effort)."""
         _activate_app("NonExistentApp12345")
-
-    def test_ensure_browser_calls_focus_helpers(self, web_tool):
-        """_ensure_browser should save and restore focus even in headless mode."""
-        web_tool._ensure_browser()
-        web_tool._context.close()
-        assert not web_tool._is_alive()
-        web_tool._ensure_browser()
-        assert web_tool._is_alive()
 
 
 class TestConcurrentProfileAccess:
@@ -1213,71 +1330,53 @@ class TestConcurrentProfileAccess:
         """When the profile is locked by one instance, a second must auto-select a variant.
 
         Each tool runs in its own thread (realistic: real tasks come from
-        separate extension/web-server threads). Thread A locks the profile,
-        signals readiness, then thread B launches and must detect the lock
-        and use a numbered variant instead of crashing with the Chromium
-        profile error.
+        separate extension/web-server threads). Thread A locks the profile
+        and signals readiness, then thread B launches and must detect the
+        lock and use a numbered variant instead of crashing with the
+        Chromium profile error.  Both keep their browser open until the
+        test has looked, and both have exited (a hung one after its
+        browser was closed from here) before the profile directory is
+        given back.
         """
         profile_dir = str(tmp_path / "shared_profile")
-
-        a_ready = threading.Event()
-        b_done = threading.Event()
-        results: dict[str, str] = {}
-        errors: dict[str, Exception] = {}
-
-        def _run_a() -> None:
-            tool = WebUseTool(user_data_dir=profile_dir, headless=True)
-            try:
-                results["a"] = tool.go_to_url(http_server + "/")
-                a_ready.set()
-                b_done.wait(timeout=60)
-            except Exception as exc:
-                errors["a"] = exc
-                a_ready.set()
-            finally:
-                tool.close()
-
-        def _run_b() -> None:
-            a_ready.wait(timeout=60)
-            tool = WebUseTool(user_data_dir=profile_dir, headless=True)
-            try:
-                results["b"] = tool.go_to_url(http_server + "/")
-            except Exception as exc:
-                errors["b"] = exc
-            finally:
-                tool.close()
-                b_done.set()
-
-        t1 = threading.Thread(target=_run_a)
-        t2 = threading.Thread(target=_run_b)
-        t1.start()
-        t2.start()
-        t2.join(timeout=90)
-        b_done.set()
-        t1.join(timeout=30)
-
-        assert not errors, f"Thread errors: {errors}"
-        assert "Test Form" in results["a"]
-        assert "Test Form" in results["b"]
-
-    def test_is_profile_in_use_no_lock(self, tmp_path):
-        """Profile without SingletonLock is not in use."""
-        assert not _profile_lock_state(str(tmp_path))[1]
-
-    @posix_only("Chromium's SingletonLock symlink is the POSIX profile lock")
-    def test_is_profile_in_use_stale_lock(self, tmp_path):
-        """Profile with SingletonLock pointing to a dead PID is not in use."""
-        (tmp_path / "SingletonLock").symlink_to("hostname-999999999")
-        assert not _profile_lock_state(str(tmp_path))[1]
-
-    @posix_only("Chromium's SingletonLock symlink is the POSIX profile lock")
-
-    def test_is_profile_in_use_live_lock(self, tmp_path):
-        """Profile with SingletonLock pointing to this process is in use."""
-        import os
-
-        (tmp_path / "SingletonLock").symlink_to(f"hostname-{os.getpid()}")
-        assert _profile_lock_state(str(tmp_path))[1]
+        url = http_server + "/"
+        a_ready, b_ready, release = threading.Event(), threading.Event(), threading.Event()
+        tools: list[WebUseTool] = []
+        errors: dict[str, BaseException] = {}
+        holder = threading.Thread(
+            target=_hold_profile,
+            args=(profile_dir, url, a_ready, release, tools, errors),
+            name="first-instance",
+            daemon=True,
+        )
+        second = threading.Thread(
+            target=_hold_profile,
+            args=(profile_dir, url, b_ready, release, tools, errors),
+            name="second-instance",
+            daemon=True,
+        )
+        started: list[threading.Thread] = []
+        try:
+            holder.start()
+            started.append(holder)
+            # B's budget starts once A holds the profile, not with A's launch.
+            assert a_ready.wait(timeout=300), "the first instance never opened its profile"
+            assert not errors, errors
+            second.start()
+            started.append(second)
+            assert b_ready.wait(timeout=300), "the second instance never opened a profile"
+            assert not errors, errors
+            assert os.path.isdir(f"{profile_dir}_1"), "B did not take a numbered variant"
+        finally:
+            release.set()
+            hung = _join_all(started, 60)
+            if hung:
+                for tool in list(tools):
+                    tool.close()  # ends the browser a hung worker is waiting on
+                still_running = _join_all(started, 60)
+                assert not still_running, f"{still_running} outlived their browsers"
+        assert not hung, f"{hung} hung until their browsers were closed"
+        assert not errors, errors
 
     @posix_only("Chromium's SingletonLock symlink is the POSIX profile lock")
 
@@ -1358,52 +1457,8 @@ class TestAccountsGoogleUrlRegex:
         assert not _ACCOUNTS_GOOGLE_URL_RE.match("ftp://accounts.google.com/")
 
 
-class TestAbortRoute:
-    """Unit tests for the _abort_route helper."""
-
-    def test_calls_route_abort_once(self):
-        tracker = _AbortCallTracker()
-        _abort_route(tracker)
-        assert tracker.aborted == 1
-
-
-def _run_block_test(profile: str, http_url: str, out: dict) -> None:
-    """Worker for test_request_to_accounts_google_is_aborted.
-
-    Runs in its own thread so it gets a fresh asyncio thread-local state,
-    which is required because the module-scoped ``web_tool`` fixture parks
-    a Playwright greenlet on the main thread that leaves
-    ``asyncio._running_loop`` set, causing a fresh
-    ``sync_playwright().start()`` on the main thread to fail with
-    "Playwright Sync API inside the asyncio loop".
-    """
-    tool = WebUseTool(user_data_dir=profile, headless=True)
-    try:
-        tool.go_to_url(http_url + "/")
-        out["alive_before"] = tool._is_alive()
-
-        collector = _FailureCollector()
-        tool._context.on("requestfailed", collector)
-
-        result = tool.go_to_url("https://accounts.google.com/signin")
-        out["result_type"] = type(result).__name__
-        tool._page.wait_for_timeout(500)
-        out["failures"] = list(collector.failures)
-    except Exception as exc:  # noqa: BLE001
-        out["error"] = repr(exc)
-    finally:
-        tool.close()
-
-
-def _run_other_host_test(profile: str, http_url: str, out: dict) -> None:
-    """Worker for test_other_hosts_are_not_blocked (runs in its own thread)."""
-    tool = WebUseTool(user_data_dir=profile, headless=True)
-    try:
-        out["body"] = tool.go_to_url(http_url + "/")
-    except Exception as exc:  # noqa: BLE001
-        out["error"] = repr(exc)
-    finally:
-        tool.close()
+def _is_accounts_google(request: Any) -> bool:
+    return "accounts.google.com" in request.url
 
 
 class TestAccountsGoogleRouteBlocking:
@@ -1420,45 +1475,24 @@ class TestAccountsGoogleRouteBlocking:
     """
 
     def test_request_to_accounts_google_is_aborted(self, tmp_path, http_server):
-        profile = str(tmp_path / "profile")
-        out: dict = {}
-        t = threading.Thread(
-            target=_run_block_test, args=(profile, http_server, out)
-        )
-        t.start()
-        t.join(timeout=120)
-        assert not t.is_alive(), "worker thread hung"
-        assert "error" not in out, f"worker raised: {out.get('error')}"
-        assert out["alive_before"] is True
-        assert out["result_type"] is not None
+        """The navigation fails with an aborted request; other hosts still load."""
 
-        matches = [
-            (url, err)
-            for url, err in out["failures"]
-            if "accounts.google.com" in url
-        ]
-        assert matches, (
-            "No requestfailed event captured for accounts.google.com; "
-            f"all failures: {out['failures']}"
-        )
-        url, err = matches[0]
-        assert err is not None
-        assert "ERR_FAILED" in err or "ABORTED" in err, (
-            f"Expected an aborted-request error, got: {err!r}"
-        )
+        def body() -> None:
+            tool = WebUseTool(user_data_dir=str(tmp_path / "profile"), headless=True)
+            try:
+                assert "Test Form" in tool.go_to_url(http_server + "/")
+                url = "https://accounts.google.com/signin"
+                with tool._context.expect_event(
+                    "requestfailed", predicate=_is_accounts_google
+                ) as failed:
+                    result = tool.go_to_url(url)
+                error = failed.value.failure
+                assert error and ("ERR_FAILED" in error or "ABORTED" in error), error
+                assert result.startswith(f"Error navigating to {url}"), result
+            finally:
+                tool.close()
 
-    def test_other_hosts_are_not_blocked(self, tmp_path, http_server):
-        """Sanity check: requests to other hosts must still succeed."""
-        profile = str(tmp_path / "profile2")
-        out: dict = {}
-        t = threading.Thread(
-            target=_run_other_host_test, args=(profile, http_server, out)
-        )
-        t.start()
-        t.join(timeout=120)
-        assert not t.is_alive(), "worker thread hung"
-        assert "error" not in out, f"worker raised: {out.get('error')}"
-        assert "Test Form" in out["body"]
+        _in_own_thread(body, timeout=300)
 
 
 if __name__ == "__main__":

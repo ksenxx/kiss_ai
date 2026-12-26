@@ -17,14 +17,12 @@ runs and is gone once it stops.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import shutil
 import signal
 import tempfile
 from pathlib import Path
-from typing import Any
 from unittest import IsolatedAsyncioTestCase, TestCase
 
 from websockets.asyncio.client import connect
@@ -36,7 +34,7 @@ from kiss.server.web_server import (
     RemoteAccessServer,
 )
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import find_free_port, no_verify_ssl, recv_until
 
 
 class TestLocalChannelOnEveryPlatform(IsolatedAsyncioTestCase):
@@ -95,12 +93,7 @@ class TestLocalChannelOnEveryPlatform(IsolatedAsyncioTestCase):
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
-            while True:
-                msg: dict[str, Any] = json.loads(
-                    await asyncio.wait_for(ws.recv(), 30),
-                )
-                if msg.get("type") == "auth_ok":
-                    return
+            await recv_until(ws.recv, "auth_ok")
 
     async def test_wss_serves_remote_and_local_clients(self) -> None:
         records = await self._start_capturing_logs()
@@ -125,8 +118,9 @@ class TestLocalChannelOnEveryPlatform(IsolatedAsyncioTestCase):
                 json.dumps({"type": "ping"}).encode() + b"\n",
             )
             await writer.drain()
-            line = await asyncio.wait_for(reader.readline(), 30)
-            self.assertTrue(line, "local client got no reply")
+            # A heartbeat or startup update is not the reply: wait for the
+            # pong itself (EOF fails json.loads instead of passing).
+            await recv_until(reader.readline, "pong")
         finally:
             writer.close()
             await writer.wait_closed()

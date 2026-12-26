@@ -22,66 +22,10 @@ The fix captures thinking-block text into
 """
 
 import json
-import os
-import subprocess
+from pathlib import Path
 from typing import Any
 
-from kiss.core.models.claude_code_model import ClaudeCodeModel
-
-
-class _FakeStdout:
-    def __init__(self, data: str) -> None:
-        self._lines = data.splitlines(keepends=True)
-        self._pos = 0
-
-    def __iter__(self) -> "_FakeStdout":
-        return self
-
-    def __next__(self) -> str:
-        if self._pos >= len(self._lines):
-            raise StopIteration
-        line = self._lines[self._pos]
-        self._pos += 1
-        return line
-
-    def read(self) -> str:
-        rest = "".join(self._lines[self._pos :])
-        self._pos = len(self._lines)
-        return rest
-
-    def close(self) -> None:
-        pass
-
-
-def _build_fake_popen_class(events: list[dict[str, Any]]) -> type:
-    """Build a FakePopen class that returns the given events as stdout."""
-    stream_data = "\n".join(json.dumps(e) for e in events) + "\n"
-
-    class FakePopen:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self.returncode = 0
-            # No OS process backs this fake; pid 0 never names one, so
-            # _CLIProcess.close() on Windows gets ProcessLookupError from
-            # kill_process_group instead of taskkill-ing a stranger.
-            self.pid = 0
-            self.stdin = open(os.devnull, "wb")
-            self.stdout = _FakeStdout(stream_data)
-            self.stderr = _FakeStdout("")
-            self._terminated = False
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-        def poll(self) -> int | None:
-            return 0 if self._terminated else None
-
-        def terminate(self) -> None:
-            self._terminated = True
-
-        def kill(self) -> None:
-            self._terminated = True
-
-    return FakePopen
+from kiss.tests.core.models.conftest import run_tool_turn
 
 
 def _bash_tool_call_json() -> str:
@@ -235,28 +179,14 @@ def _make_events_no_tool_calls_anywhere() -> list[dict[str, Any]]:
 class TestCCToolCallsInsideThinking:
     """The agent must receive tool calls even when they are emitted in thinking."""
 
-    def _run(self, events: list[dict[str, Any]]) -> tuple[Any, str, ClaudeCodeModel]:
-        m = ClaudeCodeModel("cc/opus")
-        m.initialize("test")
-        fake_popen = _build_fake_popen_class(events)
-        original_popen = subprocess.Popen
-        subprocess.Popen = fake_popen  # type: ignore[assignment,misc]
-        try:
-            function_calls, content, _ = m.generate_and_process_with_tools(
-                {"Bash": lambda command: "ok"}
-            )
-        finally:
-            subprocess.Popen = original_popen  # type: ignore[assignment,misc]
-        return function_calls, content, m
-
-    def test_tool_call_emitted_only_in_thinking_is_extracted(self) -> None:
+    def test_tool_call_emitted_only_in_thinking_is_extracted(self, fake_claude: Path) -> None:
         """Regression: tool_calls JSON inside thinking_delta must reach the agent.
 
         Before the fix this returned an empty ``function_calls`` list and
         the cc/opus agent stalled on the Yosemite trip-planning prompt.
         """
-        function_calls, content, m = self._run(
-            _make_events_tool_call_only_in_thinking()
+        function_calls, content, _, m = run_tool_turn(
+            fake_claude, _make_events_tool_call_only_in_thinking()
         )
 
         assert content == ""
@@ -273,23 +203,23 @@ class TestCCToolCallsInsideThinking:
             "command": "ls"
         }
 
-    def test_visible_text_wins_when_both_blocks_have_tool_calls(self) -> None:
+    def test_visible_text_wins_when_both_blocks_have_tool_calls(self, fake_claude: Path) -> None:
         """Only the visible text's tool calls run when both blocks carry one.
 
         The text block carries ``{"command": "ls"}`` and the thinking block
         carries ``{"command": "WRONG"}``, a draft the model revised: the
         thinking is parsed only when the text calls no tool.
         """
-        function_calls, content, _ = self._run(
-            _make_events_tool_call_in_text_and_thinking()
+        function_calls, _, _, _ = run_tool_turn(
+            fake_claude, _make_events_tool_call_in_text_and_thinking()
         )
 
         assert [fc["arguments"]["command"] for fc in function_calls] == ["ls"]
 
-    def test_no_tool_calls_anywhere_returns_empty(self) -> None:
+    def test_no_tool_calls_anywhere_returns_empty(self, fake_claude: Path) -> None:
         """When neither block has tool_calls, function_calls is empty."""
-        function_calls, content, m = self._run(
-            _make_events_no_tool_calls_anywhere()
+        function_calls, content, _, m = run_tool_turn(
+            fake_claude, _make_events_no_tool_calls_anywhere()
         )
 
         assert function_calls == []

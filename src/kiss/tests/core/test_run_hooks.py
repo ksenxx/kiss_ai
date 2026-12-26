@@ -22,33 +22,20 @@ speaking the OpenAI chat-completions protocol — no mocks or patches.
 from __future__ import annotations
 
 import json
+import socket
 import threading
-from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.tool_verdict import ALLOW, Verdict, refuse
+from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
 
 _USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 
 _PROMPT = "Verify the build is green and report the status."
-
-
-def _text_response(text: str) -> dict[str, Any]:
-    """OpenAI-compatible response with text only, no tool calls."""
-    return {
-        "id": "chatcmpl-test",
-        "object": "chat.completion",
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": _USAGE,
-    }
 
 
 def _multi_tool_call_response(
@@ -90,73 +77,75 @@ def _tool_call_response(
     return _multi_tool_call_response(text, [(name, arguments or {})])
 
 
+class _TurnResponder:
+    """Answers the agent's requests by turn number, one request per turn.
+
+    The server is threaded, so a retried request can overlap the one it
+    retries; the lock gives each its own turn and log slot (the reply is
+    built under it, but written to the network after it is released).
+    """
+
+    def __init__(
+        self,
+        respond: Callable[[int, dict[str, Any]], dict[str, Any]],
+        requests_log: list[dict[str, Any]] | None,
+    ) -> None:
+        self.respond = respond
+        self.requests_log = requests_log
+        self.turn = 0
+        self.lock = threading.Lock()
+
+    def __call__(self, request: Request) -> Reply:
+        """Log the request body and build the reply of the current turn."""
+        with self.lock:
+            if self.requests_log is not None:
+                self.requests_log.append(request.body)
+            reply = self.respond(self.turn, request.body)
+            self.turn += 1
+        if reply.get("__status__"):
+            error = {"error": {"message": "synthetic failure"}}
+            return Reply(status=int(reply["__status__"]), json_body=error)
+        return Reply(json_body=reply)
+
+
+@contextmanager
 def _serve(
     respond: Callable[[int, dict[str, Any]], dict[str, Any]],
     requests_log: list[dict[str, Any]] | None = None,
-) -> HTTPServer:
-    """Start a local chat-completions server; ``respond(turn, request)`` builds each reply.
+) -> Iterator[str]:
+    """Serve chat completions locally; ``respond(turn, request)`` builds each reply.
 
     Args:
         respond: Builds the JSON reply for the given zero-based turn and request.
         requests_log: When given, every parsed request body is appended to it.
 
-    Returns:
-        The started ``HTTPServer`` (call ``shutdown()`` when done).
+    Yields:
+        The server's ``/v1`` base URL; on exit the listener is closed, every
+        open connection shut down and every thread of the server joined.
     """
-    turn_counter = [0]
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            content_length = int(self.headers.get("Content-Length", 0))
-            request = json.loads(self.rfile.read(content_length)) if content_length else {}
-            if requests_log is not None:
-                requests_log.append(request)
-            reply = respond(turn_counter[0], request)
-            turn_counter[0] += 1
-            if reply.get("__status__"):
-                status = int(reply["__status__"])
-                body = json.dumps({"error": {"message": "synthetic failure"}}).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            body = json.dumps(reply).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+    responder = _TurnResponder(respond, requests_log)
+    with ScriptedOpenAIServer(responder, joined=True) as server:
+        yield server.base_url
 
 
 def _run_agent(
-    server: HTTPServer,
+    base_url: str,
     tools: list[Callable[..., Any]],
-    max_steps: int = 30,
     llm_call_hook: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
     tool_call_hook: Callable[[str, dict[str, Any]], Verdict] | None = None,
+    tool_call_guard: Callable[[str, dict[str, Any]], str | None] | None = None,
 ) -> tuple[str, KISSAgent]:
     """Run a real KISSAgent against the local server and return (result, agent)."""
     agent = KISSAgent("test-run-hooks")
+    agent.tool_call_guard = tool_call_guard
     result = agent.run(
         model_name="gpt-4o-mini",
         prompt_template=_PROMPT,
         tools=tools,
-        max_steps=max_steps,
+        max_steps=30,
         max_budget=5.0,
         verbose=False,
-        model_config={
-            "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
-            "api_key": "sk-test",
-        },
+        model_config={"base_url": base_url, "api_key": "sk-test"},
         llm_call_hook=llm_call_hook,
         tool_call_hook=tool_call_hook,
     )
@@ -199,13 +188,8 @@ class TestLLMCallHook:
             return _tool_call_response("Done.", "finish", {"result": "GREEN"})
 
         counter = _CountingTool()
-        server = _serve(respond)
-        try:
-            result, _ = _run_agent(
-                server, [counter.make()], llm_call_hook=llm_call_hook
-            )
-        finally:
-            server.shutdown()
+        with _serve(respond) as base_url:
+            result, _ = _run_agent(base_url, [counter.make()], llm_call_hook=llm_call_hook)
 
         assert result == "GREEN"
         assert len(seen) == 2, f"Hook must run before each LLM call, ran {len(seen)}x"
@@ -240,11 +224,8 @@ class TestLLMCallHook:
         def respond(turn: int, request: dict[str, Any]) -> dict[str, Any]:
             return _tool_call_response("Done.", "finish", {"result": "OK_DONE"})
 
-        server = _serve(respond, requests_log)
-        try:
-            result, _ = _run_agent(server, [], llm_call_hook=llm_call_hook)
-        finally:
-            server.shutdown()
+        with _serve(respond, requests_log) as base_url:
+            result, _ = _run_agent(base_url, [], llm_call_hook=llm_call_hook)
 
         assert result == "OK_DONE"
         sent = requests_log[0]["messages"]
@@ -268,11 +249,8 @@ class TestLLMCallHook:
         def respond(turn: int, request: dict[str, Any]) -> dict[str, Any]:
             return _tool_call_response("Done.", "finish", {"result": "APPENDED"})
 
-        server = _serve(respond, requests_log)
-        try:
-            result, _ = _run_agent(server, [], llm_call_hook=llm_call_hook)
-        finally:
-            server.shutdown()
+        with _serve(respond, requests_log) as base_url:
+            result, _ = _run_agent(base_url, [], llm_call_hook=llm_call_hook)
 
         assert result == "APPENDED"
         sent_contents = [str(m.get("content", "")) for m in requests_log[0]["messages"]]
@@ -297,11 +275,8 @@ class TestLLMCallHook:
                 return {"__status__": 500}
             return _tool_call_response("Done.", "finish", {"result": "RECOVERED"})
 
-        server = _serve(respond)
-        try:
-            result, _ = _run_agent(server, [], llm_call_hook=llm_call_hook)
-        finally:
-            server.shutdown()
+        with _serve(respond) as base_url:
+            result, _ = _run_agent(base_url, [], llm_call_hook=llm_call_hook)
 
         assert result == "RECOVERED"
         assert len(seen) == 2, f"Hook must run once per agent LLM step, ran {len(seen)}x"
@@ -332,13 +307,8 @@ class TestToolCallHook:
             return _tool_call_response("Done.", "finish", {"result": "ALL_GREEN"})
 
         counter = _CountingTool()
-        server = _serve(respond)
-        try:
-            result, _ = _run_agent(
-                server, [counter.make()], tool_call_hook=tool_call_hook
-            )
-        finally:
-            server.shutdown()
+        with _serve(respond) as base_url:
+            result, _ = _run_agent(base_url, [counter.make()], tool_call_hook=tool_call_hook)
 
         assert result == "ALL_GREEN"
         assert counter.executions == 1, "A None verdict must let the tool run"
@@ -369,13 +339,8 @@ class TestToolCallHook:
             return _tool_call_response("Done.", "finish", {"result": "GAVE_UP"})
 
         counter = _CountingTool()
-        server = _serve(respond, requests_log)
-        try:
-            result, _ = _run_agent(
-                server, [counter.make()], tool_call_hook=tool_call_hook
-            )
-        finally:
-            server.shutdown()
+        with _serve(respond, requests_log) as base_url:
+            result, _ = _run_agent(base_url, [counter.make()], tool_call_hook=tool_call_hook)
 
         assert result == "GAVE_UP"
         assert counter.executions == 0, "A blocked tool must never execute"
@@ -403,11 +368,8 @@ class TestToolCallHook:
         def respond(turn: int, request: dict[str, Any]) -> dict[str, Any]:
             return _tool_call_response("Done.", "finish", {"result": "HOOKED_DONE"})
 
-        server = _serve(respond)
-        try:
-            result, agent = _run_agent(server, [], tool_call_hook=tool_call_hook)
-        finally:
-            server.shutdown()
+        with _serve(respond) as base_url:
+            result, agent = _run_agent(base_url, [], tool_call_hook=tool_call_hook)
 
         assert result == "HOOKED_DONE"
         assert finish_attempts[0] == 3
@@ -435,25 +397,10 @@ class TestToolCallHook:
 
         counter = _CountingTool()
         requests_log: list[dict[str, Any]] = []
-        server = _serve(respond, requests_log)
-        try:
-            agent = KISSAgent("test-guard-and-hook")
-            agent.tool_call_guard = guard
-            result = agent.run(
-                model_name="gpt-4o-mini",
-                prompt_template=_PROMPT,
-                tools=[counter.make()],
-                max_steps=30,
-                max_budget=5.0,
-                verbose=False,
-                model_config={
-                    "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
-                    "api_key": "sk-test",
-                },
-                tool_call_hook=tool_call_hook,
+        with _serve(respond, requests_log) as base_url:
+            result, _ = _run_agent(
+                base_url, [counter.make()], tool_call_hook=tool_call_hook, tool_call_guard=guard
             )
-        finally:
-            server.shutdown()
 
         assert result == "GUARDED"
         assert counter.executions == 0, "The guard's block must still suppress the tool"
@@ -491,25 +438,10 @@ class TestToolCallHook:
 
         counter = _CountingTool()
         requests_log: list[dict[str, Any]] = []
-        server = _serve(respond, requests_log)
-        try:
-            agent = KISSAgent("test-hook-precedence")
-            agent.tool_call_guard = guard
-            result = agent.run(
-                model_name="gpt-4o-mini",
-                prompt_template=_PROMPT,
-                tools=[counter.make()],
-                max_steps=30,
-                max_budget=5.0,
-                verbose=False,
-                model_config={
-                    "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
-                    "api_key": "sk-test",
-                },
-                tool_call_hook=tool_call_hook,
+        with _serve(respond, requests_log) as base_url:
+            result, _ = _run_agent(
+                base_url, [counter.make()], tool_call_hook=tool_call_hook, tool_call_guard=guard
             )
-        finally:
-            server.shutdown()
 
         assert result == "HOOK_WINS"
         assert counter.executions == 0
@@ -556,13 +488,8 @@ class TestToolCallHook:
             return _tool_call_response("Done.", "finish", {"result": "MIXED"})
 
         requests_log: list[dict[str, Any]] = []
-        server = _serve(respond, requests_log)
-        try:
-            result, _ = _run_agent(
-                server, [check_build], tool_call_hook=tool_call_hook
-            )
-        finally:
-            server.shutdown()
+        with _serve(respond, requests_log) as base_url:
+            result, _ = _run_agent(base_url, [check_build], tool_call_hook=tool_call_hook)
 
         assert result == "MIXED"
         assert executed == ["stable"], f"Only the allowed call may run, ran {executed}"
@@ -575,3 +502,87 @@ class TestToolCallHook:
         ]
         assert any("build of stable" in c for c in tool_messages)
         assert any(rejection in c for c in tool_messages)
+
+
+def _post(port: int, body: bytes, replies: list[bytes]) -> None:
+    """POST *body* to the chat-completions path of *port* and append the reply."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
+        client.sendall(_raw_post(body, len(body)))
+        replies.append(client.recv(65536))
+
+
+def _raw_post(body: bytes, length: int) -> bytes:
+    """A chat-completions POST announcing *length* body bytes and carrying *body*."""
+    head = f"POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\nContent-Length: {length}\r\n\r\n"
+    return head.encode() + body
+
+
+def _port(base_url: str) -> int:
+    """The port of a ``http://127.0.0.1:<port>/v1`` URL."""
+    return int(base_url.rsplit(":", 1)[1].split("/")[0])
+
+
+def _echo_turn(turn: int, request: dict[str, Any]) -> dict[str, Any]:
+    """Reply with the turn the request was given."""
+    return {"turn": turn}
+
+
+class TestServeFixture:
+    """The local endpoint every hook test runs against."""
+
+    def test_overlapping_requests_get_their_own_turns(self) -> None:
+        """A request arriving while an earlier one is being answered gets the
+        next turn, not the same one."""
+        first_entered = threading.Event()
+        turns: list[int] = []
+        overlapped: list[bool] = []
+        server: ScriptedOpenAIServer
+
+        def respond(turn: int, request: dict[str, Any]) -> dict[str, Any]:
+            turns.append(turn)
+            if len(turns) == 1:
+                first_entered.set()
+                # The server records a request before it calls the responder:
+                # hold the first answer until the second one has arrived.
+                deadline = time.monotonic() + 10
+                while len(server.requests) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                overlapped.append(len(server.requests) == 2)
+            return {"turn": turn}
+
+        replies: list[bytes] = []
+        with ScriptedOpenAIServer(_TurnResponder(respond, None), joined=True) as server:
+            port = _port(server.base_url)
+            first = threading.Thread(target=_post, args=(port, b"{}", replies))
+            first.start()
+            assert first_entered.wait(timeout=10)
+            _post(port, b"{}", replies)
+            first.join(timeout=10)
+        assert overlapped == [True], "the second request never arrived during the first"
+        assert turns == [0, 1]
+        assert len(replies) == 2 and all(r.startswith(b"HTTP/1.1 200") for r in replies)
+
+    def test_teardown_retires_a_handler_parked_on_an_unfinished_request(self) -> None:
+        """A handler waiting for the rest of a request body is ended at exit:
+        completing the body afterwards is answered by nobody and logs nothing."""
+        requests_log: list[dict[str, Any]] = []
+        with _serve(_echo_turn, requests_log) as base_url:
+            client = socket.create_connection(("127.0.0.1", _port(base_url)), timeout=10)
+            client.sendall(_raw_post(b"{}", 2))
+            # A whole reply proves a handler serves this connection before the
+            # partial POST, and leaves nothing of it unread.
+            reply = b""
+            while not reply.endswith(b'{"turn": 0}'):
+                chunk = client.recv(65536)
+                assert chunk, f"connection ended mid-reply: {reply!r}"
+                reply += chunk
+            assert reply.startswith(b"HTTP/1.1 200")
+            client.sendall(_raw_post(b"{", 50))
+        with client:
+            try:
+                client.sendall(b"}" + b" " * 48)
+                late = client.recv(65536)
+            except OSError:
+                late = b""
+        assert late == b""
+        assert requests_log == [{}]

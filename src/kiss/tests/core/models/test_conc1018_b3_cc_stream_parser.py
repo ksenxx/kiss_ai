@@ -17,15 +17,13 @@ assistant content showed only the first block.  Only the content the
 parser returns is parsed now.
 
 The F2 test runs the real ``ClaudeCodeModel.generate_and_process_with_tools``
-against a fake ``claude`` on PATH; it is marked ``live_cli`` only to opt
-out of the CLI-locator stub of this directory and never spawns the real
-CLI.
+against the ``fake_claude`` stand-in of this directory's conftest and
+never spawns the real CLI.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -35,7 +33,19 @@ import pytest
 
 from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.model import _parse_text_based_tool_calls
-from kiss.tests.conftest import install_cli_script
+
+
+def _parse_within_cpu_budget(m: ClaudeCodeModel, lines: list[str]) -> str:
+    """Parse *lines* with the early stop on; fail when that costs over 3 s of CPU.
+
+    This thread's CPU time, not wall time: the parse is synchronous, and a
+    scheduler stall on a loaded machine is not a rescan of the text.
+    """
+    started = time.thread_time()
+    content, _ = m._parse_stream_events(iter(lines), stop_on_tool_calls=True)
+    elapsed = time.thread_time() - started
+    assert elapsed < 3.0, f"parsing took {elapsed:.1f}s of CPU"
+    return content
 
 
 def _stream_event(event: dict[str, Any]) -> str:
@@ -97,11 +107,8 @@ class TestF1LinearTimeToolCallDetection:
         text = _write_call_text(64)
         lines = _text_delta_lines(text, 16) + [json.dumps({"type": "result", "result": text})]
         m = _model()
-        started = time.perf_counter()
-        content, _result = m._parse_stream_events(iter(lines), stop_on_tool_calls=True)
-        elapsed = time.perf_counter() - started
         # The old parser needed about 30 s here (7.9 s for 32 KB).
-        assert elapsed < 3.0, f"parsing took {elapsed:.1f}s"
+        content = _parse_within_cpu_budget(m, lines)
         assert m._stopped_for_tool_calls is True
         assert content == text
         calls = _parse_text_based_tool_calls(content)
@@ -309,10 +316,7 @@ class TestUnmatchedProseBraceBeforeTheBlock:
         text = 'Pass {"cmd" and then run:\n' + _write_call_text(64)
         m = _model()
         lines = _text_delta_lines(text, 16) + [json.dumps({"type": "result", "result": text})]
-        started = time.perf_counter()
-        content, _ = m._parse_stream_events(iter(lines), stop_on_tool_calls=True)
-        elapsed = time.perf_counter() - started
-        assert elapsed < 3.0, f"parsing took {elapsed:.1f}s"
+        content = _parse_within_cpu_budget(m, lines)
         assert content == text
         assert m._stopped_for_tool_calls is True
 
@@ -323,10 +327,7 @@ class TestUnmatchedProseBraceBeforeTheBlock:
         assert len(text) > 64 * 1024
         m = _model()
         lines = _text_delta_lines(text, 16) + [json.dumps({"type": "result", "result": text})]
-        started = time.perf_counter()
-        content, _ = m._parse_stream_events(iter(lines), stop_on_tool_calls=True)
-        elapsed = time.perf_counter() - started
-        assert elapsed < 3.0, f"parsing took {elapsed:.1f}s"
+        content = _parse_within_cpu_budget(m, lines)
         assert content == text
         assert m._stopped_for_tool_calls is True
         assert _parse_text_based_tool_calls(content)[0]["arguments"]["rows"] == rows
@@ -348,35 +349,10 @@ class TestUnmatchedProseBraceBeforeTheBlock:
         assert len(text) > 256 * 1024
         m = _model()
         lines = _text_delta_lines(text, 16) + [json.dumps({"type": "result", "result": text})]
-        started = time.perf_counter()
-        content, _ = m._parse_stream_events(iter(lines), stop_on_tool_calls=True)
-        elapsed = time.perf_counter() - started
-        assert elapsed < 3.0, f"parsing took {elapsed:.1f}s"
+        content = _parse_within_cpu_budget(m, lines)
         assert content == text
         assert m._stopped_for_tool_calls is True
         assert [c["name"] for c in _parse_text_based_tool_calls(content)] == ["store_payload"]
-
-
-# A Python program, not a shell script: Windows cannot run a shebang
-# file, so ``install_cli_script`` wraps it in the ``claude.cmd`` shim
-# ``shutil.which`` finds there (a bare ``claude`` left the real,
-# logged-out CLI first on PATH).
-_FAKE_CLAUDE = """#!/usr/bin/env python3
-import sys
-sys.stdin.read()
-sys.stdout.write(open({events!r}, encoding="utf-8").read())
-"""
-
-
-@pytest.fixture
-def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Put a ``claude`` on PATH that answers with the events in the returned file."""
-    events = tmp_path / "events.jsonl"
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    install_cli_script(bin_dir / "claude", _FAKE_CLAUDE.format(events=str(events)))
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    return events
 
 
 def _bash(command: str) -> str:
@@ -384,7 +360,6 @@ def _bash(command: str) -> str:
     return "ok"
 
 
-@pytest.mark.live_cli
 class TestF2OnlyTheReturnedContentIsParsed:
     """A tool_calls block the parser cut off is not executed."""
 

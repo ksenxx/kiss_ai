@@ -14,6 +14,7 @@ Every test drives real directories on disk; nothing is mocked.
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import logging
 import os
@@ -21,13 +22,13 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kiss.server import file_index
+from kiss.server import autocomplete, file_index
 from kiss.server.file_index import (
     _BULK_DATA_MIN_FILES,
     MATCH_CAP,
@@ -38,8 +39,15 @@ from kiss.server.file_index import (
     FileView,
 )
 from kiss.server.server import AgentServer
-from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only
-from kiss.tests.server.conftest import EntryGate, local_view, touch
+from kiss.tests.conftest import (
+    IS_WINDOWS,
+    is_root,
+    nproc_limit_lowered_to_one,
+    posix_only,
+    thread_start_can_be_starved,
+)
+from kiss.tests.server.conftest import local_view, touch
+from kiss.tests.server.pause import Pause
 
 #: Scans the tree named on the command line with at most 256 MiB more memory than the
 #: interpreter holds by then, and prints what a ``.gitignore`` reader raised, whether the
@@ -59,6 +67,25 @@ grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
 print(raised, grown < 64 * 1024, sorted(index.paths))
 """
 
+#: Scans the tree named on the command line, touches its ``src`` folder, rescans it
+#: with no file descriptor left (``scandir`` fails with EMFILE) and once more with the
+#: limit restored, and prints what the last two scans listed.  The limit is set in this
+#: child: in the test process it would also starve every other thread opening a file.
+_SCAN_WITH_NO_DESCRIPTOR_LEFT = """\
+import json, os, resource, sys
+from kiss.server.file_index import FileIndex
+root = sys.argv[1]
+first = FileIndex.scan(root)
+changed = first.listings["src"][0] + 60 * 10**9  # touched since, and quiet again
+os.utime(os.path.join(root, "src"), ns=(changed, changed))
+limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (0, limits[1]))
+during = FileIndex.scan(root, {}, first)
+resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+after = FileIndex.scan(root, {}, during)
+print(json.dumps([during.paths, "src" in during.listings, after.paths]))
+"""
+
 
 def _wait(pred: Callable[[], bool], timeout: float = 10.0) -> None:
     """Poll *pred* until it holds or *timeout* seconds elapse."""
@@ -68,6 +95,80 @@ def _wait(pred: Callable[[], bool], timeout: float = 10.0) -> None:
             return
         time.sleep(0.01)
     raise AssertionError("condition not met in time")
+
+
+def _worker_looks_up(work_dir: str, frame_locals: dict[str, Any]) -> bool:
+    """``_picker`` entered for *work_dir* by a thread other than the one sending commands."""
+    return (
+        threading.current_thread() is not threading.main_thread()
+        and frame_locals.get("work_dir") == work_dir
+    )
+
+
+def _reads_below(
+    root: Path, threads: list[threading.Thread], hold: bool, frame_locals: dict[str, Any],
+) -> bool:
+    """Note a ``_read_file_into`` thread reading below *root*; hold it when *hold*.
+
+    A *matching* of :class:`Pause`, bound with ``partial``; a read of
+    another folder (some other registry's worker) is let go unnoted.
+    """
+    if not str(frame_locals.get("path", "")).startswith(str(root)):
+        return False
+    threads.append(threading.current_thread())
+    return hold
+
+
+def _reading_below(root: Path, threads: list[threading.Thread], hold: bool) -> Pause:
+    """A :class:`Pause` on the ``.gitignore`` reads below *root* (:func:`_reads_below`)."""
+    matching = functools.partial(_reads_below, root, threads, hold)
+    return Pause(file_index._read_file_into.__code__, matching)
+
+
+def _note_thread(threads: list[threading.Thread], _frame_locals: dict[str, Any]) -> bool:
+    """Note the calling thread and let it go: a recording *matching* of :class:`Pause`."""
+    threads.append(threading.current_thread())
+    return False
+
+
+def _on_root(root: str, frame_locals: dict[str, Any]) -> bool:
+    """Match a call whose ``root`` argument is *root*: a *matching* of :class:`Pause`."""
+    return frame_locals.get("root") == root
+
+
+def _hold(entered: threading.Event, gate: threading.Event) -> None:
+    """A registry callback that holds the worker: signal *entered*, wait for *gate*."""
+    entered.set()
+    assert gate.wait(10.0), "the held worker was never released"
+
+
+def _note_index(reg: FileIndexRegistry, root: str, out: list[FileIndex]) -> None:
+    """A registry callback that notes the index *root* is answered from."""
+    out.append(reg._indexes[root])
+
+
+def _wait_idle(reg: FileIndexRegistry, fence_root: Path) -> None:
+    """Wait until *reg*'s worker has run every job queued before this call.
+
+    A completion of another root, *fence_root*, queued behind them.
+    """
+    idle = threading.Event()
+    reg.ensure(str(fence_root), idle.set)
+    assert idle.wait(10.0), "the worker never got to the fence"
+
+
+def _builds_of(root: Path, caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The build log lines of *root* alone among *caplog*'s records."""
+    prefix = f"file index of {root}:"
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)]
+
+
+@pytest.fixture
+def registry(tmp_path: Path) -> Iterator[FileIndexRegistry]:
+    """A registry with ``tmp_path / "home"`` as home, stopped however the test ends."""
+    reg = _registry(tmp_path, tmp_path / "home")
+    yield reg
+    reg.stop()
 
 
 def _texts(items: list[dict[str, str]]) -> list[str]:
@@ -144,11 +245,14 @@ class TestScan:
         ``MAX_DEPTH`` and a home scan took a minute.
         """
         touch(tmp_path, "a.py", "AppData/Local/cache.bin", "src/b.py")
-        subprocess.run(["attrib", "+h", str(tmp_path / "AppData")], check=True)
+        subprocess.run(
+            ["attrib", "+h", str(tmp_path / "AppData")],
+            check=True, stdin=subprocess.DEVNULL, timeout=60,
+        )
         subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(tmp_path / "Application Data"),
              str(tmp_path / "AppData" / "Local")],
-            check=True, capture_output=True,
+            check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=60,
         )
         index = FileIndex.scan(str(tmp_path))
         assert set(index.paths) == {"a.py", "Application Data", "src/", "src/b.py"}
@@ -204,16 +308,13 @@ class TestScan:
         same = FileIndex.scan(str(tmp_path), first.listings)
         assert not same.relisted
         assert same.paths == first.paths
-        time.sleep(0.02)
         touch(tmp_path, "a/three.py")
         (tmp_path / "b" / "two.py").unlink()
         changed = FileIndex.scan(str(tmp_path), first.listings)
         assert changed.relisted
         assert "a/three.py" in changed.paths and "b/two.py" not in changed.paths
         assert changed.listings["a"][1] == ["one.py", "three.py"]
-        assert changed.listings["b"] == (first.listings["b"][0], [], []) or (
-            changed.listings["b"][1] == []
-        )
+        assert changed.listings["b"][1:] == ([], [])
         # A file created right behind a scan, in the clock tick its directory
         # was listed in, leaves the mtime where that scan saw it: not lost ...
         for n in range(10):
@@ -278,21 +379,16 @@ class TestScan:
     def test_directory_that_could_not_be_listed_is_listed_once_it_can(self, tmp_path: Path) -> None:
         # With no descriptor left ``scandir`` fails (EMFILE), and that passes:
         # an empty listing recorded for the directory would outlive it.
-        import resource
-
         touch(tmp_path, "src/a.py")
         _settle(tmp_path)
-        first = FileIndex.scan(str(tmp_path))
-        changed = first.listings["src"][0] + 60 * 10**9  # touched since, and quiet again
-        os.utime(tmp_path / "src", ns=(changed, changed))
-        limits = resource.getrlimit(resource.RLIMIT_NOFILE)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (0, limits[1]))
-        try:
-            during = FileIndex.scan(str(tmp_path), {}, first)
-        finally:
-            resource.setrlimit(resource.RLIMIT_NOFILE, limits)
-        assert during.paths == ["src/"] and "src" not in during.listings
-        assert FileIndex.scan(str(tmp_path), {}, during).paths == ["src/", "src/a.py"]
+        child = subprocess.run(
+            [sys.executable, "-c", _SCAN_WITH_NO_DESCRIPTOR_LEFT, str(tmp_path)],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert child.returncode == 0, child.stderr
+        during, listed_src, after = json.loads(child.stdout)
+        assert during == ["src/"] and not listed_src
+        assert after == ["src/", "src/a.py"]
 
     def test_directories_below_max_depth_are_listed_but_not_descended(
         self, tmp_path: Path,
@@ -439,14 +535,16 @@ class TestScan:
             with open(tmp_path / name / ".gitignore", "wb") as ignore:
                 ignore.write(b"out\n")
                 ignore.truncate(size)  # the rest is a hole: no disk is used
-        threads = threading.active_count()
-        started = time.monotonic()
-        paths = set(FileIndex.scan(str(tmp_path)).paths)
-        assert time.monotonic() - started < file_index._READ_DEADLINE, "the scan waited for a pipe"
+        readers: list[threading.Thread] = []
+        with _reading_below(tmp_path, readers, False):
+            paths = set(FileIndex.scan(str(tmp_path)).paths)
         assert {"pipe/out/x.py", "huge/out/x.py", "binary/out/x.py"} <= paths
         assert "full/out/" not in paths, "an ignore file of the longest length is still read"
-        assert not {str(tmp_path / name) for name in ("pipe", "huge")} & file_index._refused
-        assert threading.active_count() == threads, "a reader thread was left behind"
+        assert not {str(tmp_path / name) for name in ("pipe", "huge")} & file_index._refused, (
+            "the scan waited a pipe or a huge file out"
+        )
+        assert len(readers) == 4, "one reader per .gitignore"
+        assert [t for t in readers if t.is_alive()] == [], "a reader thread was left behind"
 
     @pytest.mark.skipif(sys.platform != "linux", reason="the child's memory is capped via /proc")
     def test_gitignore_linked_to_an_endless_device_costs_no_memory(self, tmp_path: Path) -> None:
@@ -486,7 +584,8 @@ class TestScan:
         and no further wait on the next scan.
         """
         touch(tmp_path, "a.py", "proj/main.py", "proj/sub/x.py", "proj/.gitignore")
-        held = EntryGate(file_index._read_file_into.__code__)
+        readers: list[threading.Thread] = []
+        held = _reading_below(tmp_path, readers, True)
         proj = str(tmp_path / "proj")
         # The listing the daemon reloaded, which lists ``.gitignore`` as a
         # plain file: the scan must read it to learn the rules below.
@@ -495,12 +594,13 @@ class TestScan:
             "proj": (os.stat(proj).st_mtime_ns, [".gitignore", "main.py"], ["sub"]),
             "proj/sub": (os.stat(tmp_path / "proj" / "sub").st_mtime_ns, ["x.py"], []),
         }
-        threading.setprofile(held)  # carried by the reader thread the scan starts
         try:
-            started = time.monotonic()
-            index = FileIndex.scan(str(tmp_path), listings)
-            elapsed = time.monotonic() - started
-            assert held.reached.is_set(), "the scan read no .gitignore"
+            with held:
+                started = time.monotonic()
+                index = FileIndex.scan(str(tmp_path), listings)
+                elapsed = time.monotonic() - started
+            assert held.paused.is_set(), "the scan read no .gitignore"
+            assert not held.expired
             assert file_index._READ_DEADLINE <= elapsed < file_index._READ_DEADLINE + 3.0
             assert index.paths == ["a.py", "proj/"]
             assert proj in file_index._refused
@@ -513,9 +613,11 @@ class TestScan:
             assert again.paths == ["a.py", "proj/"]
             assert not again.relisted
         finally:
-            threading.setprofile(None)
-            held.release.set()  # the reader thread reads the file and ends
+            held.release()  # the reader thread reads the file and ends
+            for reader in readers:
+                reader.join(10)
             file_index._refused.discard(proj)
+        assert [t for t in readers if t.is_alive()] == []
 
 
 class TestSearch:
@@ -628,11 +730,11 @@ class TestSearch:
 
 
 class TestRegistry:
-    def test_root_resolution(self, tmp_path: Path) -> None:
+    def test_root_resolution(self, tmp_path: Path, registry: FileIndexRegistry) -> None:
         home = tmp_path / "home"
         touch(home, "proj/a.py", "proj/.gitignore", "proj/ignored/b.py", ".hidden/c.py")
         (home / "proj" / ".gitignore").write_text("ignored\n")
-        reg = _registry(tmp_path, home)
+        reg = registry
         assert reg.root_for(str(home)) == (str(home), "")
         assert reg.root_for(str(home / "proj")) == (str(home), "proj/")
         assert reg.root_for(str(home / "proj" / "ignored")) == (str(home), "proj/ignored/"), (
@@ -650,35 +752,34 @@ class TestRegistry:
             str(home / "proj" / "ignored"), "",
         )
         assert reg.root_for(str(home / "proj")) == (str(home), "proj/")
-        reg.stop()
 
-    def test_ensure_builds_in_background_and_refresh_rescans(self, tmp_path: Path) -> None:
+    def test_ensure_builds_in_background_and_refresh_rescans(
+        self, tmp_path: Path, registry: FileIndexRegistry,
+    ) -> None:
         home = tmp_path / "home"
         touch(home, "proj/a.py")
-        reg = _registry(tmp_path, home)
+        reg = registry
         assert local_view(reg, str(home / "proj")) is None
         view = _build(reg, str(home / "proj"))
         assert view.paths == ["a.py"]
         reg.refresh(str(tmp_path / "unknown"))
         assert local_view(reg, str(tmp_path / "unknown")) is None, "refresh never indexes new roots"
-        time.sleep(0.02)
         touch(home, "proj/b.py")
         reg.refresh(str(home / "proj"))
         _wait(lambda: (local_view(reg, str(home / "proj")) or view).paths == ["a.py", "b.py"])
-        reg.stop()
 
-    def test_stale_view_schedules_a_refresh(self, tmp_path: Path) -> None:
+    def test_stale_view_schedules_a_refresh(
+        self, tmp_path: Path, registry: FileIndexRegistry,
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "a.py")
-        reg = _registry(tmp_path, tmp_path / "home")
+        reg = registry
         _build(reg, str(root))
-        time.sleep(0.02)
         touch(root, "b.py")
         assert local_view(reg, str(root)).paths == ["a.py"]  # type: ignore[union-attr]
         reg._indexes[str(root)].built_at -= file_index.STALE_AFTER + 1
         assert local_view(reg, str(root)).paths == ["a.py"], "the stale view is served at once"  # type: ignore[union-attr]
         _wait(lambda: local_view(reg, str(root)).paths == ["a.py", "b.py"])  # type: ignore[union-attr]
-        reg.stop()
 
     def test_listings_persist_across_registries(self, tmp_path: Path) -> None:
         root = tmp_path / "root"
@@ -724,108 +825,164 @@ class TestRegistry:
         assert (tmp_path / "nodir" / "x" / "c.json").exists()
         file_index._save_listings(root / "a.py" / "c.json", str(root), {})
 
-    def test_failed_scan_installs_empty_index_and_still_calls_back(self, tmp_path: Path) -> None:
+    def test_failed_scan_installs_empty_index_and_still_calls_back(
+        self, tmp_path: Path, registry: FileIndexRegistry,
+    ) -> None:
+        assert _build(registry, str(tmp_path / "missing")).paths == []
+
+    def test_gitignore_reader_that_cannot_start_keeps_the_index(self, tmp_path: Path) -> None:
+        """Thread exhaustion in a rescan costs a ``.gitignore`` its rules, not the root its index.
+
+        The helper thread that reads a ``.gitignore`` could not be
+        started (real ``RLIMIT_NPROC`` exhaustion), the ``RuntimeError``
+        left the scan, and the registry published an empty index over
+        the one it had.  Now the directory is listed under the rules
+        above it, and the next scan reads the file.
+        """
+        if not thread_start_can_be_starved():
+            pytest.skip("RLIMIT_NPROC cannot starve Thread.start on this host")
+        root = tmp_path / "root"
+        touch(root, "a.py", "proj/out/x.py")
+        ignore = root / "proj" / ".gitignore"
+        ignore.write_text("out\n")
         reg = _registry(tmp_path, tmp_path / "home")
-        missing = tmp_path / "missing"
-        view = _build(reg, str(missing))
-        assert view.paths == []
-        reg.stop()
+        try:
+            listed = ["a.py", "proj/", "proj/.gitignore"]
+            assert sorted(_build(reg, str(root)).paths) == listed
+            ignore.write_text("out\n")  # written again: its rules are derived again
+            with nproc_limit_lowered_to_one():
+                starved = _build(reg, str(root))
+            assert sorted(starved.paths) == [*listed, "proj/out/", "proj/out/x.py"]
+            assert sorted(_build(reg, str(root)).paths) == listed
+        finally:
+            reg.stop()
 
     def test_duplicate_refreshes_are_coalesced(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, registry: FileIndexRegistry,
     ) -> None:
         root = tmp_path / "root"
         touch(root, "a.py")
-        reg = _registry(tmp_path, tmp_path / "home")
+        reg = registry
         _build(reg, str(root))
-        # Block the worker so the refreshes queue up behind this job.
-        gate = threading.Event()
-        reg.ensure(str(root), gate.wait)
-        for _ in range(5):
-            reg.refresh(str(root))
-        with caplog.at_level(logging.INFO, logger="kiss.server.file_index"):
+        # Hold the worker in another root's callback so the refreshes
+        # queue up behind it, with the fence behind them.
+        entered, gate = threading.Event(), threading.Event()
+        reg.ensure(str(tmp_path / "holder"), functools.partial(_hold, entered, gate))
+        try:
+            assert entered.wait(10.0), "the worker never ran the holding callback"
+            with caplog.at_level(logging.INFO, logger="kiss.server.file_index"):
+                caplog.clear()
+                for _ in range(5):
+                    reg.refresh(str(root))
+                idle = threading.Event()
+                reg.ensure(str(tmp_path / "fence"), idle.set)
+                gate.set()
+                assert idle.wait(10.0)
+        finally:
             gate.set()
-            done = threading.Event()
-            reg.ensure(str(root), done.set)
-            assert done.wait(10.0)
-        builds = [r for r in caplog.records if r.getMessage().startswith("file index of")]
-        assert len(builds) == 1, [r.getMessage() for r in builds]
-        reg.stop()
+        builds = _builds_of(root, caplog)
+        assert len(builds) == 1, builds
 
     def test_stale_requests_during_a_refresh_do_not_rescan_again(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, registry: FileIndexRegistry,
     ) -> None:
         # Picker requests keep arriving while the refresh a stale index
         # triggered is still walking the tree; the index they are served
         # is still the stale one, which must not queue a second walk
         # behind the running one (nobody asked for newer content).
         root = tmp_path / "root"
-        touch(root, *(f"d{i}/f.py" for i in range(2000)))
-        reg = _registry(tmp_path, tmp_path / "home")
+        touch(root, "a.py")
+        reg = registry
         _build(reg, str(root))
         stale = reg._indexes[str(root)]
         stale.built_at -= file_index.STALE_AFTER + 1
+        walk = Pause(FileIndex.scan.__code__, functools.partial(_on_root, str(root)))
+        with caplog.at_level(logging.INFO, logger="kiss.server.file_index"), walk:
+            caplog.clear()
+            assert reg.picker_for(str(root)) is not None
+            assert walk.paused.wait(10.0), "the stale view queued no refresh"
+            for _ in range(5):
+                assert reg.picker_for(str(root)) is not None
+            walk.release()
+            _wait_idle(reg, tmp_path / "other")
+        assert not walk.expired
+        assert reg._indexes[str(root)] is not stale
+        builds = _builds_of(root, caplog)
+        assert len(builds) == 1, builds
 
-        with caplog.at_level(logging.INFO, logger="kiss.server.file_index"):
-            deadline = time.monotonic() + 10.0
-            while reg._indexes[str(root)] is stale:
-                assert time.monotonic() < deadline, "no refresh"
-                reg.picker_for(str(root))
-                time.sleep(0.001)
-            # Queued behind any job the requests above left: when it
-            # has run, so has every rescan of ``root``.
-            idle = threading.Event()
-            reg.ensure(str(tmp_path / "other"), idle.set)
-            assert idle.wait(10.0)
-        builds = [r for r in caplog.records if r.getMessage().startswith(f"file index of {root}")]
-        assert len(builds) == 1, [r.getMessage() for r in builds]
-        reg.stop()
-
-    def test_callback_exception_does_not_kill_the_worker(self, tmp_path: Path) -> None:
+    def test_callback_exception_does_not_kill_the_worker(
+        self, tmp_path: Path, registry: FileIndexRegistry,
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "a.py")
-        reg = _registry(tmp_path, tmp_path / "home")
 
         def boom() -> None:
             raise RuntimeError("callback failed")
 
-        reg.ensure(str(root), boom)
-        assert _build(reg, str(root)).paths == ["a.py"]
-        reg.stop()
+        registry.ensure(str(root), boom)
+        assert _build(registry, str(root)).paths == ["a.py"]
 
-    def test_stop_ignores_later_requests_and_queued_callbacks(self, tmp_path: Path) -> None:
+    def test_stop_ignores_later_requests_and_queued_callbacks(
+        self, tmp_path: Path, registry: FileIndexRegistry,
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "a.py")
-        reg = _registry(tmp_path, tmp_path / "home")
-        gate = threading.Event()
-        reg.ensure(str(root), gate.wait)
+        reg = registry
+        entered, gate = threading.Event(), threading.Event()
+        reg.ensure(str(root), functools.partial(_hold, entered, gate))
         ran = threading.Event()
-        assert reg.ensure(str(root), ran.set)
-        reg.stop()
-        gate.set()
-        reg._worker.join(5.0)  # type: ignore[union-attr]
+        # stop() joins the worker, which the first callback holds: it runs
+        # on its own thread, and the callback is let go once it took effect.
+        stopper = threading.Thread(target=reg.stop, daemon=True)
+        try:
+            assert entered.wait(10.0), "the worker never ran the first callback"
+            assert reg.ensure(str(root), ran.set)
+            stopper.start()
+            _wait(lambda: reg._stopped)
+        finally:
+            gate.set()
+            if stopper.ident is not None:
+                stopper.join(10.0)
+        assert not stopper.is_alive(), "stop() never returned"
+        assert reg._worker is not None
+        reg._worker.join(10.0)
+        assert not reg._worker.is_alive()
         assert not ran.is_set(), "a job queued before stop() must not run after it"
-        assert reg.ensure(str(tmp_path), lambda: pytest.fail("must not run")) is False
+        assert reg.ensure(str(tmp_path), ran.set) is False
         assert local_view(reg, str(tmp_path)) is None
-        reg.stop()
+        assert not ran.is_set()
 
-    def test_refresh_queued_during_a_scan_is_not_skipped(self, tmp_path: Path) -> None:
+    def test_refresh_queued_during_a_scan_is_not_skipped(
+        self, tmp_path: Path, registry: FileIndexRegistry,
+    ) -> None:
+        """A refresh asked for while a rescan runs is not satisfied by that rescan.
+
+        The rescan has listed the root and waits for its ``.gitignore``
+        (the reader is held at its entry, the file was written again so
+        it is read) when a file is added and a refresh asked for: the
+        index that rescan publishes lacks the file, so the refresh must
+        run another.
+        """
         root = tmp_path / "root"
-        touch(root, "a.py")
-        reg = _registry(tmp_path, tmp_path / "home")
+        touch(root, "a.py", ".gitignore")
+        reg = registry
         _build(reg, str(root))
-        index = reg._indexes[str(root)]
-        # A refresh queued while the scan that produced ``index`` was
-        # already running must not be treated as satisfied by it.
-        reg._jobs.put((str(root), index.built_at + 1e-6, None))
-        time.sleep(0.02)
-        touch(root, "b.py")
-        done = threading.Event()
-        reg.ensure(str(root), done.set)
-        assert done.wait(10.0)
-        assert reg._indexes[str(root)] is not index
+        (root / ".gitignore").write_text("")
+        readers: list[threading.Thread] = []
+        held = _reading_below(root, readers, True)
+        with held:
+            reg.refresh(str(root))
+            assert held.paused.wait(10.0), "the rescan read no .gitignore"
+            touch(root, "b.py")
+            reg.refresh(str(root))
+            held.release()
+            _wait_idle(reg, tmp_path / "other")
+        assert not held.expired
+        assert local_view(reg, str(root)).paths == ["a.py", "b.py", ".gitignore"]  # type: ignore[union-attr]
 
-    def test_refresh_during_the_first_scan_of_a_root_is_not_lost(self, tmp_path: Path) -> None:
+    def test_refresh_during_the_first_scan_of_a_root_is_not_lost(
+        self, tmp_path: Path, registry: FileIndexRegistry,
+    ) -> None:
         """A change made while a root is scanned for the first time reaches the picker.
 
         The scan has listed the root and waits for its ``.gitignore`` (the
@@ -836,26 +993,21 @@ class TestRegistry:
         """
         root = tmp_path / "root"
         touch(root, "early.py", ".gitignore")
-        reg = _registry(tmp_path, tmp_path / "home")
-        held = EntryGate(file_index._read_file_into.__code__)
-        threading.setprofile(held)  # carried by the worker and the reader thread it starts
-        try:
+        reg = registry
+        readers: list[threading.Thread] = []
+        held = _reading_below(root, readers, True)
+        with held:
             reg.ensure(str(root))
-            assert held.reached.wait(10.0), "the scan read no .gitignore"
+            assert held.paused.wait(10.0), "the scan read no .gitignore"
             touch(root, "late.py")
             reg.refresh(str(root))
-            held.release.set()
-            idle = threading.Event()
-            reg.ensure(str(tmp_path / "other"), idle.set)
-            assert idle.wait(10.0)
-            assert local_view(reg, str(root)).paths == ["early.py", "late.py", ".gitignore"]  # type: ignore[union-attr]
-        finally:
-            threading.setprofile(None)
-            held.release.set()
-            reg.stop()
+            held.release()
+            _wait_idle(reg, tmp_path / "other")
+        assert not held.expired
+        assert local_view(reg, str(root)).paths == ["early.py", "late.py", ".gitignore"]  # type: ignore[union-attr]
 
     def test_a_root_that_is_forgotten_keeps_nothing_also_of_a_scan_that_runs(
-        self, tmp_path: Path
+        self, tmp_path: Path, registry: FileIndexRegistry,
     ) -> None:
         """``forget_roots`` drops the index and the persisted listings of the roots it is told.
 
@@ -866,29 +1018,26 @@ class TestRegistry:
         root, other, cache = tmp_path / "root", tmp_path / "other", tmp_path / "cache"
         touch(root, "a.py", ".gitignore")
         touch(other, "b.py")
-        reg = _registry(tmp_path, tmp_path / "home")
+        reg = registry
         gone = [str(root)].__contains__
-        held = EntryGate(file_index._read_file_into.__code__)
-        threading.setprofile(held)  # carried by the worker and the reader thread it starts
-        try:
+        readers: list[threading.Thread] = []
+        held = _reading_below(root, readers, True)
+        with held:
             scanned = threading.Event()
             reg.ensure(str(root), scanned.set)
-            assert held.reached.wait(10.0), "the scan read no .gitignore"
+            assert held.paused.wait(10.0), "the scan read no .gitignore"
             reg.forget_roots(gone)
-            held.release.set()
+            held.release()
             assert scanned.wait(10.0)
-            assert local_view(reg, str(root)) is None and list(cache.glob("*.json")) == []
-            assert _build(reg, str(other)).paths == ["b.py"]
-            assert _build(reg, str(root)).paths == ["a.py", ".gitignore"]
-            assert len(list(cache.glob("*.json"))) == 2
-            reg.forget_roots(gone)
-            assert local_view(reg, str(root)) is None
-            assert local_view(reg, str(other)).paths == ["b.py"]  # type: ignore[union-attr]
-            assert len(list(cache.glob("*.json"))) == 1
-        finally:
-            threading.setprofile(None)
-            held.release.set()
-            reg.stop()
+        assert not held.expired
+        assert local_view(reg, str(root)) is None and list(cache.glob("*.json")) == []
+        assert _build(reg, str(other)).paths == ["b.py"]
+        assert _build(reg, str(root)).paths == ["a.py", ".gitignore"]
+        assert len(list(cache.glob("*.json"))) == 2
+        reg.forget_roots(gone)
+        assert local_view(reg, str(root)) is None
+        assert local_view(reg, str(other)).paths == ["b.py"]  # type: ignore[union-attr]
+        assert len(list(cache.glob("*.json"))) == 1
 
     @posix_only("named pipes")
     def test_listings_cache_that_is_no_file_is_not_waited_on(self, tmp_path: Path) -> None:
@@ -915,7 +1064,7 @@ class TestRegistry:
             reg.stop()
 
     def test_refresh_absorbed_by_a_job_older_than_the_running_scan_is_not_lost(
-        self, tmp_path: Path,
+        self, tmp_path: Path, registry: FileIndexRegistry,
     ) -> None:
         # The worker is held where it reads the persisted listings, between
         # taking the first job and starting its scan, where the second job is
@@ -923,27 +1072,21 @@ class TestRegistry:
         # it, but the refresh it absorbs comes after the scan.
         root = tmp_path / "root"
         touch(root, "a.py")
-        reg = _registry(tmp_path, tmp_path / "home")
-        held = EntryGate(file_index._load_listings.__code__)
+        reg = registry
+        held = Pause(file_index._load_listings.__code__, functools.partial(_on_root, str(root)))
 
         def change_behind_the_scan() -> None:
             touch(root, "b.py")
             reg.refresh(str(root))
 
-        threading.setprofile(held)  # carried by the worker thread the first request starts
-        try:
+        with held:
             reg.ensure(str(root), change_behind_the_scan)
-            assert held.reached.wait(10.0), "the worker never read the listings"
+            assert held.paused.wait(10.0), "the worker never read the listings"
             reg.ensure(str(root))
-            held.release.set()  # no listings, so the scan starts
-            idle = threading.Event()
-            reg.ensure(str(tmp_path / "other"), idle.set)
-            assert idle.wait(10.0)
-            assert local_view(reg, str(root)).paths == ["a.py", "b.py"]  # type: ignore[union-attr]
-        finally:
-            threading.setprofile(None)
-            held.release.set()
-            reg.stop()
+            held.release()  # no listings, so the scan starts
+            _wait_idle(reg, tmp_path / "other")
+        assert not held.expired
+        assert local_view(reg, str(root)).paths == ["a.py", "b.py"]  # type: ignore[union-attr]
 
     def test_default_cache_dir_follows_kiss_home(self, tmp_path: Path) -> None:
         from kiss.core.config import kiss_home
@@ -965,7 +1108,6 @@ class TestRegistry:
         touch(root, "old.py", "proj/.gitignore", "proj/out/gen.py", "proj/src/a.py")
         (root / "proj" / ".gitignore").write_text("out\n")
         assert "proj/out/" not in _persist(tmp_path, root)
-        time.sleep(0.02)
         touch(root, "new.py")
         (root / "old.py").unlink()
 
@@ -995,7 +1137,9 @@ class TestRegistry:
         finally:
             second.stop()
 
-    def test_request_queued_while_listings_load_still_rescans(self, tmp_path: Path) -> None:
+    def test_request_queued_while_listings_load_still_rescans(
+        self, tmp_path: Path, registry: FileIndexRegistry,
+    ) -> None:
         """A request that arrives while the persisted listings load gets a real scan.
 
         The worker has taken the first request off ``_pending`` when the
@@ -1010,37 +1154,29 @@ class TestRegistry:
         root = tmp_path / "root"
         touch(root, "old.py")
         _persist(tmp_path, root)
-        time.sleep(0.02)
         touch(root, "new.py")
         (root / "old.py").unlink()
 
-        second = _registry(tmp_path, tmp_path / "home")
-        gate = threading.Event()
+        second = registry
         answered: list[FileIndex] = []
-
-        def on_ready() -> None:
-            answered.append(second._indexes[str(root)])
-
-        try:
-            # Hold the worker so the two requests below queue up behind
-            # this job: the second stands in for a request that arrived
-            # while the listings loaded, stamped before the trusted index.
-            second.ensure(str(tmp_path / "other"), gate.wait)
+        on_ready = functools.partial(_note_index, second, str(root), answered)
+        # The worker is held where it loads the persisted listings, after
+        # it took the first request off ``_pending``: the second request
+        # arrives there, stamped before the trusted index exists.
+        held = Pause(file_index._load_listings.__code__, functools.partial(_on_root, str(root)))
+        with held:
             second.ensure(str(root), on_ready)
-            second._jobs.put((str(root), time.monotonic(), on_ready))
-            gate.set()
+            assert held.paused.wait(10.0), "the worker never loaded the listings"
+            second.ensure(str(root), on_ready)
+            held.release()
             _wait(lambda: len(answered) == 2)
-            assert "old.py" in answered[0].paths, "the first request is answered from the listings"
-            assert "new.py" in answered[1].paths and "old.py" not in answered[1].paths, (
-                "the second request waited for the real scan"
-            )
-            idle = threading.Event()
-            second.ensure(str(tmp_path / "idle"), idle.set)
-            assert idle.wait(10.0)
-            assert second._indexes[str(root)] is answered[1], "no further rescan was needed"
-        finally:
-            gate.set()
-            second.stop()
+        assert not held.expired
+        assert "old.py" in answered[0].paths, "the first request is answered from the listings"
+        assert "new.py" in answered[1].paths and "old.py" not in answered[1].paths, (
+            "the second request waited for the real scan"
+        )
+        _wait_idle(second, tmp_path / "idle")
+        assert second._indexes[str(root)] is answered[1], "no further rescan was needed"
 
     def test_persisted_listing_of_a_refused_directory_is_dropped_from_the_cache(
         self, tmp_path: Path,
@@ -1116,26 +1252,41 @@ class TestRegistry:
 
 
 class _Server:
-    """A ``AgentServer`` with a recording printer and a private registry."""
+    """A ``AgentServer`` with a recording printer and a private registry.
 
-    def __init__(self, tmp_path: Path, home: Path, work_dir: str) -> None:
+    Each one is added to *made* (the ``servers`` fixture), whose
+    teardown stops its registry however the test ends.
+    """
+
+    def __init__(
+        self, tmp_path: Path, home: Path, work_dir: str, made: list[_Server],
+    ) -> None:
         self.server = AgentServer()
         self.server.work_dir = work_dir
         self.server._file_index.stop()
         self.server._file_index = _registry(tmp_path, home)
-        self.events: list[dict[str, Any]] = []
+        made.append(self)
+        self.tmp_path = tmp_path
+        self._events: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self.server.printer.broadcast = self._record  # type: ignore[method-assign]
 
     def _record(self, event: dict[str, Any]) -> None:
         with self._lock:
-            self.events.append(dict(event))
+            self._events.append(dict(event))
+
+    def clear(self) -> None:
+        """Forget every event recorded so far."""
+        with self._lock:
+            self._events.clear()
 
     def files_events(self) -> list[dict[str, Any]]:
+        """A snapshot of the ``files`` events recorded since the last :meth:`clear`."""
         with self._lock:
-            return [e for e in self.events if e.get("type") == "files"]
+            return [e for e in self._events if e.get("type") == "files"]
 
     def populated(self) -> list[dict[str, Any]]:
+        """The non-loading ``files`` events of :meth:`files_events`."""
         return [e for e in self.files_events() if not e.get("loading")]
 
     def get_files(
@@ -1147,18 +1298,44 @@ class _Server:
         })
 
     def wait_populated(self, n: int = 1) -> dict[str, Any]:
+        """Wait for the *n*-th non-loading ``files`` event and return it."""
         _wait(lambda: len(self.populated()) >= n)
         return self.populated()[n - 1]
 
-    def stop(self) -> None:
-        self.server._file_index.stop()
+    def hold_worker(self, entered: threading.Event, gate: threading.Event) -> None:
+        """Queue a job of another root that holds the worker (:func:`_hold`)."""
+        holding = functools.partial(_hold, entered, gate)
+        self.server._file_index.ensure(str(self.tmp_path / "unrelated"), holding)
+
+    def idle(self) -> None:
+        """Wait until the worker has run every job queued so far and the jobs those queue.
+
+        The first fence runs after every job queued before it; a job
+        those queue while they run (a second round) may land behind it,
+        and the second fence runs after that.  The worker's reply
+        callback emits before it releases its token, so a token check
+        waits for this first.
+        """
+        _wait_idle(self.server._file_index, self.tmp_path / "fence")
+        _wait_idle(self.server._file_index, self.tmp_path / "fence")
+
+
+@pytest.fixture
+def servers() -> Iterator[list[_Server]]:
+    """The ``_Server``s a test makes, their registries stopped however it ends."""
+    made: list[_Server] = []
+    yield made
+    for s in made:
+        s.server._file_index.stop()
 
 
 class TestServerWiring:
-    def test_cold_request_emits_loading_then_populated_reply(self, tmp_path: Path) -> None:
+    def test_cold_request_emits_loading_then_populated_reply(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "alpha.py", "sub/beta.py")
-        s = _Server(tmp_path, tmp_path / "home", str(root))
+        s = _Server(tmp_path, tmp_path / "home", str(root), servers)
         s.get_files("be", str(root))
         first = s.files_events()[0]
         assert first["loading"] is True and first["files"] == []
@@ -1166,50 +1343,57 @@ class TestServerWiring:
         reply = s.wait_populated()
         assert _texts(reply["files"]) == ["./sub/beta.py"]
         assert reply["prefix"] == "be" and reply["connId"] == "c1" and reply["tabId"] == "t1"
+        s.idle()
         assert s.server._files_latest_request == {}
-        s.stop()
 
-    def test_cold_request_on_a_stopped_registry_releases_its_token(self, tmp_path: Path) -> None:
+    def test_cold_request_on_a_stopped_registry_releases_its_token(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "a.py")
-        s = _Server(tmp_path, tmp_path / "home", str(root))
+        s = _Server(tmp_path, tmp_path / "home", str(root), servers)
         s.server._file_index.stop()
         s.get_files("", str(root))
         assert [e["loading"] for e in s.files_events()] == [True]
         assert s.server._files_latest_request == {}, "nobody will answer, so no token may linger"
 
-    def test_warm_request_is_answered_synchronously(self, tmp_path: Path) -> None:
+    def test_warm_request_is_answered_synchronously(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "alpha.py", "sub/beta.py")
-        s = _Server(tmp_path, tmp_path / "home", str(root))
+        s = _Server(tmp_path, tmp_path / "home", str(root), servers)
         _build(s.server._file_index, str(root))
         s.get_files("", str(root))
         assert [e.get("loading") for e in s.files_events()] == [None]
         assert _texts(s.files_events()[0]["files"]) == ["./alpha.py", "./sub/", "./sub/beta.py"]
         assert s.server._files_latest_request == {}
-        s.stop()
 
-    def test_empty_work_dir_falls_back_to_the_daemon_work_dir(self, tmp_path: Path) -> None:
+    def test_empty_work_dir_falls_back_to_the_daemon_work_dir(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "only.py")
-        s = _Server(tmp_path, tmp_path / "home", str(root))
+        s = _Server(tmp_path, tmp_path / "home", str(root), servers)
         s.get_files("", "")
         assert _texts(s.wait_populated()["files"]) == ["./only.py"]
-        s.stop()
 
-    def test_non_string_prefix_is_treated_as_empty(self, tmp_path: Path) -> None:
+    def test_non_string_prefix_is_treated_as_empty(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "only.py")
-        s = _Server(tmp_path, tmp_path / "home", str(root))
+        s = _Server(tmp_path, tmp_path / "home", str(root), servers)
         s.server._handle_command({"type": "getFiles", "prefix": {"a": 1}, "workDir": str(root)})
         reply = s.wait_populated()
         assert reply["prefix"] == "" and _texts(reply["files"]) == ["./only.py"]
-        s.stop()
 
-    def test_tab_below_home_is_served_by_the_home_index(self, tmp_path: Path) -> None:
+    def test_tab_below_home_is_served_by_the_home_index(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         home = tmp_path / "home"
         touch(home, "notes.md", "proj/a.py", "proj/src/b.py", "other/c.py")
-        s = _Server(tmp_path, home, str(home))
+        s = _Server(tmp_path, home, str(home), servers)
         s.get_files("", str(home / "proj"))
         items = s.wait_populated()["files"]
         assert _texts(items[:3]) == ["./a.py", "./src/", "./src/b.py"]
@@ -1222,79 +1406,141 @@ class TestServerWiring:
         assert "~/proj/src/b.py" in _texts(s.populated()[1]["files"])
         assert s.populated()[1]["tabId"] == "t2"
         assert set(s.server._file_index._indexes) == {str(home)}
-        s.stop()
 
     def test_gitignored_tab_below_home_gets_its_own_index_in_a_second_round(
-        self, tmp_path: Path,
+        self, tmp_path: Path, servers: list[_Server],
     ) -> None:
         home = tmp_path / "home"
         touch(home, ".gitignore", "scratch/work.py", "proj/a.py")
         (home / ".gitignore").write_text("scratch\n")
-        s = _Server(tmp_path, home, str(home))
+        s = _Server(tmp_path, home, str(home), servers)
         s.get_files("", str(home / "scratch"))
         reply = s.wait_populated()
         assert _texts(reply["files"]) == ["./work.py", "~/proj/", "~/proj/a.py", "~/.gitignore"]
         assert set(s.server._file_index._indexes) == {str(home), str(home / "scratch")}
+        s.idle()
         assert s.server._files_latest_request == {}
-        s.stop()
 
-    def test_superseded_cold_request_is_dropped(self, tmp_path: Path) -> None:
+    def test_superseded_cold_request_is_dropped(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "abc.py", "abd.py")
-        s = _Server(tmp_path, tmp_path / "home", str(root))
-        gate = threading.Event()
-        s.server._file_index.ensure(str(tmp_path / "unrelated"), gate.wait)
-        s.get_files("ab", str(root))
-        s.get_files("abd", str(root))
-        assert len(s.files_events()) == 2 and all(e["loading"] for e in s.files_events())
-        gate.set()
-        reply = s.wait_populated()
-        time.sleep(0.2)
+        s = _Server(tmp_path, tmp_path / "home", str(root), servers)
+        usage_reads: list[threading.Thread] = []
+        counting = Pause(
+            autocomplete._file_usage.__code__, functools.partial(_note_thread, usage_reads),
+        )
+        entered, gate = threading.Event(), threading.Event()
+        try:
+            with counting:
+                s.hold_worker(entered, gate)
+                assert entered.wait(10.0), "the worker never reached the holding job"
+                s.get_files("ab", str(root))
+                s.get_files("abd", str(root))
+                assert len(s.files_events()) == 2 and all(e["loading"] for e in s.files_events())
+                gate.set()
+                reply = s.wait_populated()
+                s.idle()
+        finally:
+            gate.set()
+        assert len(usage_reads) == 1, "the superseded request is dropped before it ranks"
         assert len(s.populated()) == 1
         assert reply["prefix"] == "abd" and _texts(reply["files"]) == ["./abd.py"]
         assert s.server._files_latest_request == {}
-        s.stop()
 
-    def test_superseded_second_round_is_abandoned(self, tmp_path: Path) -> None:
+    def test_superseded_cold_subdirectory_request_builds_no_view(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
+        """A request superseded before the worker reaches it looks nothing up."""
+        home = tmp_path / "home"
+        touch(home, "b.py", "project/a.py")
+        s = _Server(tmp_path, home, str(home), servers)
+        entered, gate = threading.Event(), threading.Event()
+        try:
+            s.hold_worker(entered, gate)
+            assert entered.wait(10.0), "the worker never reached the holding job"
+            s.get_files("a", str(home / "project"))
+            s.get_files("", str(home))
+            gate.set()
+            s.wait_populated()
+            s.idle()
+        finally:
+            gate.set()
+        assert len(s.populated()) == 1
+        views = s.server._file_index._indexes[str(home)]._views
+        assert [sub for sub, _ in views] == [""]
+
+    def test_superseded_second_round_is_abandoned(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         home = tmp_path / "home"
         touch(home, ".gitignore", "scratch/work.py")
         (home / ".gitignore").write_text("scratch\n")
-        s = _Server(tmp_path, home, str(home))
-        gate = threading.Event()
-        s.server._file_index.ensure(str(tmp_path / "unrelated"), gate.wait)
-        # Both requests queue behind the gate; the second supersedes the
-        # first before the worker builds anything, so when the first
-        # round finds ``scratch`` uncovered it must not start a second.
-        s.get_files("w", str(home / "scratch"))
-        s.get_files("", str(home))
-        gate.set()
-        reply = s.wait_populated()
-        time.sleep(0.2)
+        s = _Server(tmp_path, home, str(home), servers)
+        entered, gate = threading.Event(), threading.Event()
+        try:
+            s.hold_worker(entered, gate)
+            assert entered.wait(10.0), "the worker never reached the holding job"
+            # Both requests queue behind the held job; the second supersedes
+            # the first before the worker builds anything, so when the first
+            # round finds ``scratch`` uncovered it must not start a second.
+            s.get_files("w", str(home / "scratch"))
+            s.get_files("", str(home))
+            gate.set()
+            reply = s.wait_populated()
+            s.idle()
+        finally:
+            gate.set()
         assert len(s.populated()) == 1
         assert reply["prefix"] == "" and _texts(reply["files"]) == ["./.gitignore"]
         assert str(home / "scratch") not in s.server._file_index._indexes
         assert s.server._files_latest_request == {}
-        s.stop()
 
-    def test_connections_have_independent_tokens(self, tmp_path: Path) -> None:
+    def test_second_round_superseded_during_the_lookup_is_abandoned(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
+        home = tmp_path / "home"
+        touch(home, ".gitignore", "scratch/work.py")
+        (home / ".gitignore").write_text("scratch\n")
+        s = _Server(tmp_path, home, str(home), servers)
+        scratch = str(home / "scratch")
+        looking_up = Pause(
+            autocomplete._AutocompleteMixin._picker.__code__,
+            functools.partial(_worker_looks_up, scratch),
+        )
+        with looking_up:
+            s.get_files("w", scratch)
+            assert looking_up.paused.wait(10), "the first round never looked the work dir up"
+            s.get_files("", str(home))  # warm now: answered at once
+            looking_up.release()
+            s.idle()
+        assert not looking_up.expired
+        assert [e["prefix"] for e in s.populated()] == [""]
+        assert scratch not in s.server._file_index._indexes
+        assert s.server._files_latest_request == {}
+
+    def test_connections_have_independent_tokens(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "a.py")
-        s = _Server(tmp_path, tmp_path / "home", str(root))
+        s = _Server(tmp_path, tmp_path / "home", str(root), servers)
         s.get_files("", str(root), conn_id="c1")
         s.get_files("", str(root), conn_id="c2")
         s.wait_populated(2)
         assert {e["connId"] for e in s.populated()} == {"c1", "c2"}
-        s.stop()
 
-    def test_refresh_after_task_picks_up_new_files(self, tmp_path: Path) -> None:
+    def test_refresh_after_task_picks_up_new_files(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         root = tmp_path / "root"
         touch(root, "a.py")
-        s = _Server(tmp_path, tmp_path / "home", str(root))
+        s = _Server(tmp_path, tmp_path / "home", str(root), servers)
         s.server._refresh_files_after_task(str(root))
-        time.sleep(0.1)
+        s.idle()
         assert local_view(s.server._file_index, str(root)) is None, "never-indexed roots stay alone"
         _build(s.server._file_index, str(root))
-        time.sleep(0.02)
         touch(root, "new_test.py")
         s.server._refresh_files_after_task(str(root))
         reg = s.server._file_index
@@ -1302,19 +1548,19 @@ class TestServerWiring:
         assert s.files_events() == [], "no unsolicited files event"
         s.get_files("new", str(root))
         assert _texts(s.files_events()[0]["files"]) == ["./new_test.py"]
-        s.stop()
 
-    def test_set_work_dir_prewarms_the_new_directory(self, tmp_path: Path) -> None:
+    def test_set_work_dir_prewarms_the_new_directory(
+        self, tmp_path: Path, servers: list[_Server],
+    ) -> None:
         old, new = tmp_path / "old", tmp_path / "new"
         touch(old, "o.py")
         touch(new, "n.py")
-        s = _Server(tmp_path, tmp_path / "home", str(old))
+        s = _Server(tmp_path, tmp_path / "home", str(old), servers)
         s.server._handle_command({"type": "setWorkDir", "workDir": str(new)})
         assert s.server.work_dir == str(new)
         _wait(lambda: local_view(s.server._file_index, str(new)) is not None)
         s.get_files("", "")
         assert _texts(s.files_events()[0]["files"]) == ["./n.py"]
-        s.stop()
 
 
 def test_home_default_is_the_users_home() -> None:

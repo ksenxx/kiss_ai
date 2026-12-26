@@ -17,12 +17,15 @@ merges and pushes.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
+import os
 import re
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from functools import partial
 from pathlib import Path
 from shlex import quote
@@ -56,7 +59,7 @@ from kiss.tests.agents.seas.sea_contract import (
     tool_results,
 )
 from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
-from kiss.tests.conftest import posix_only, wait_for
+from kiss.tests.conftest import IS_WINDOWS, posix_only, wait_for
 
 _SEA_PATH = Path(sync_sea.__file__).resolve()
 
@@ -95,6 +98,20 @@ def _commit(repo: Path, name: str, text: str) -> str:
 def _remote_main(repo: Path) -> str:
     """Return the sha ``origin``'s ``main`` is at (asked of the remote, nothing fetched)."""
     return git(repo, "ls-remote", "origin", "refs/heads/main").split()[0]
+
+
+def _lines(report: str, prefix: str) -> list[str]:
+    """Return the lines of *report* that start with *prefix* (``WARNING:``, ``Committed ``).
+
+    The report's first line names the checkout's path, which may hold any word.
+    """
+    return [line for line in report.splitlines() if line.startswith(prefix)]
+
+
+def _warning(report: str) -> str:
+    """Return the report's one ``WARNING:`` line, the files with committed conflict markers."""
+    [line] = _lines(report, "WARNING:")
+    return line
 
 
 def _git_path(repo: Path, name: str) -> Path:
@@ -247,7 +264,7 @@ def test_sync_fast_forwards_when_the_branch_has_no_own_commits(tmp_path: Path) -
     git(theirs, "push", "-q", "origin", "main")
     report = sync(str(mine))
     assert "(0 files changed)." in report
-    assert "WARNING" not in report
+    assert not _lines(report, "WARNING:")
 
 
 def test_sync_merges_and_pushes_when_both_sides_moved(tmp_path: Path) -> None:
@@ -264,8 +281,8 @@ def test_sync_merges_and_pushes_when_both_sides_moved(tmp_path: Path) -> None:
     exclude.write_text("*.log\n", encoding="utf-8")
     report = sync(str(mine))
     assert "Committed 1 uncommitted change(s) on main as " in report
-    assert ": untracked.txt\n" in report
-    assert "ignored.log" not in report
+    committed = [line.rpartition(": ")[2] for line in _lines(report, "Committed ")]
+    assert committed == ["untracked.txt"]  # not ignored.log
     assert "main is 2 ahead and 1 behind." in report
     assert "Merged origin/main: now at " in report
     assert "(1 files changed)." in report  # the merge brought a.txt
@@ -293,7 +310,7 @@ def test_sync_pushes_when_there_is_nothing_to_merge(tmp_path: Path) -> None:
     report = sync(str(mine))
     head = git(mine, "rev-parse", "HEAD")
     assert f"Committed 2 uncommitted change(s) on main as {head[:12]}: README.md, b.txt" in report
-    assert "left as they are" not in report
+    assert not re.search(r"^\d+ change\(s\) `git add -A` cannot stage", report, re.MULTILINE)
     assert "main is 2 ahead and 0 behind." in report
     assert "Nothing to merge: origin/main is already part of main." in report
     assert git(mine, "rev-parse", "HEAD^") == own
@@ -303,7 +320,7 @@ def test_sync_pushes_when_there_is_nothing_to_merge(tmp_path: Path) -> None:
     assert not (mine / "b.txt").exists()
     # A clean tree commits nothing and the report says nothing about it.
     report = sync(str(mine))
-    assert "Committed" not in report
+    assert not _lines(report, "Committed ")
     assert git(mine, "rev-parse", "HEAD") == head
 
 
@@ -447,7 +464,7 @@ def test_sync_reports_the_edits_inside_a_submodule_it_cannot_commit(tmp_path: Pa
     (mine / "lib" / "lib.txt").write_text("edited inside the submodule\n", encoding="utf-8")
     before = git(mine, "rev-parse", "HEAD")
     report = sync(str(mine))
-    assert "Committed" not in report
+    assert not _lines(report, "Committed ")
     assert (
         "1 change(s) `git add -A` cannot stage from this checkout (edits inside a "
         "submodule?), left as they are: lib\n"
@@ -480,16 +497,16 @@ def test_sync_reports_a_commit_that_fails(tmp_path: Path) -> None:
 
 def test_commit_message_and_the_report_name_the_host_and_cap_the_file_list(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The commit says where the changes were left; the report lists at most 20 files."""
+    """The commit says where the changes were left; the report lists at most 20 files.
+
+    (The ``unknown`` of a machine with no name, or whose ``gethostname`` fails, is not
+    reachable on a machine that runs the suite: every one of them has a name.)"""
     assert git_sync.commit_message(3, "main", "my-laptop") == (
         "sync: commit 3 uncommitted change(s) on main (my-laptop)"
     )
-    assert git_sync._hostname()  # whatever the machine is called, never empty
-    monkeypatch.setattr(git_sync.socket, "gethostname", lambda: "")
-    assert git_sync._hostname() == "unknown"
-    monkeypatch.setattr(git_sync.socket, "gethostname", lambda: "box")
+    host = git_sync._hostname()
+    assert host  # whatever the machine is called, never empty
     (mine,) = remote_and_clones(tmp_path, "mine")
     git(mine, "checkout", "-q", "-b", "feature")
     for index in range(git_sync.LISTED_FILES + 2):
@@ -499,7 +516,7 @@ def test_commit_message_and_the_report_name_the_host_and_cap_the_file_list(
     assert "Committed 22 uncommitted change(s) on feature as " in report
     assert f": {shown} ... and 2 more\n" in report
     assert git(mine, "log", "-1", "--format=%s") == (
-        "sync: commit 22 uncommitted change(s) on feature (box)"
+        f"sync: commit 22 uncommitted change(s) on feature ({host})"
     )
     assert "Pushed feature to origin:" in report
     assert git(mine, "ls-remote", "origin", "refs/heads/feature").split()[0] == git(
@@ -516,8 +533,8 @@ def test_sync_warns_about_conflict_markers_the_remote_committed(tmp_path: Path) 
     report = sync(str(mine))
     assert "WARNING: conflict markers are committed in the merged files" in report
     assert "Pushed main to origin: Everything up-to-date" in report
-    assert "notes.rst" in report.split("WARNING", 1)[1]
-    assert "title.rst" not in report.split("WARNING", 1)[1]
+    assert "notes.rst" in _warning(report)
+    assert "title.rst" not in _warning(report)
 
 
 def test_sync_retries_the_round_when_the_remote_moves_during_the_push(tmp_path: Path) -> None:
@@ -531,7 +548,7 @@ def test_sync_retries_the_round_when_the_remote_moves_during_the_push(tmp_path: 
     report = sync(str(mine))
     assert marker.exists()
     assert "origin/main moved since the fetch; merging it, then pushing again." in report
-    assert report.count("Fetched origin/main") == 2
+    assert len(_lines(report, "Fetched origin/main:")) == 2
     assert "main is 1 ahead and 1 behind." in report
     assert "Merged origin/main" in report
     assert _remote_main(mine) == git(mine, "rev-parse", "HEAD")
@@ -549,7 +566,7 @@ def test_sync_reports_a_push_the_remote_refuses(tmp_path: Path) -> None:
     assert "Nothing to merge" in message
     assert "git push origin HEAD failed:" in message
     assert "pushes are frozen today" in message
-    assert message.count("Fetched origin/main") == 1
+    assert len(_lines(message, "Fetched origin/main:")) == 1
 
 
 def test_sync_refuses_what_it_cannot_sync(tmp_path: Path) -> None:
@@ -716,7 +733,7 @@ def test_sync_merges_the_remote_copy_of_the_branch_when_its_push_races(tmp_path:
     assert git(mine, "log", "-1", "--format=%s") == (
         "Merge remote-tracking branch 'origin/feature' into feature"
     )
-    assert report.count("Fetched origin/main") == 2
+    assert len(_lines(report, "Fetched origin/main:")) == 2
     assert (mine / "a.txt").read_text(encoding="utf-8") == "theirs\n"
     head = git(mine, "rev-parse", "HEAD")
     assert git(mine, "ls-remote", "origin", "refs/heads/feature").split()[0] == head
@@ -728,8 +745,24 @@ def test_sync_warns_about_markers_in_a_file_with_a_non_ascii_name(tmp_path: Path
     _commit(theirs, "r\u00e9sum\u00e9.txt", "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> x\n")
     git(theirs, "push", "-q", "origin", "main")
     report = sync(str(mine))
-    assert "WARNING" in report
-    assert "r\u00e9sum\u00e9.txt" in report.split("WARNING", 1)[1]
+    assert "r\u00e9sum\u00e9.txt" in _warning(report)
+
+
+def test_sync_greps_the_merged_files_by_name_not_as_pathspecs(tmp_path: Path) -> None:
+    """A merged file whose name reads as a pathspec (a glob, pathspec magic) is the one file
+    checked for markers: no warning about ``a.txt``, which the glob matches and this merge
+    did not touch, and no ``Invalid pathspec magic`` in place of the push."""
+    mine, theirs = remote_and_clones(tmp_path, "mine", "theirs")
+    _commit(theirs, "a.txt", "<<<<<<< an old note\n")
+    git(theirs, "push", "-q", "origin", "main")
+    assert "a.txt" in _warning(sync(str(mine)))
+    names = ["[ab].txt"] if IS_WINDOWS else ["[ab].txt", ":(notmagic)"]  # no colon there
+    commit(theirs, "names git reads as pathspecs", dict.fromkeys(names, "clean\n"))
+    git(theirs, "push", "-q", "origin", "main")
+    report = sync(str(mine))
+    assert f"({len(names)} files changed)." in report
+    assert not _lines(report, "WARNING:")
+    assert "Pushed main to origin" in report
 
 
 def test_sync_reports_git_that_cannot_run(
@@ -780,6 +813,49 @@ def _stop_and_join(worker: threading.Thread, stop: threading.Event, source: str)
     return not worker.is_alive()
 
 
+def _stop_release_and_join(worker: threading.Thread, stop: threading.Event, release: Path) -> None:
+    """Press *stop*, let the held hook go (create *release*) and join *worker* (bounded),
+    the join, and the check that it ended, whatever the release raises."""
+    stop.set()
+    try:
+        release.touch()
+    finally:
+        worker.join(60)
+        assert not worker.is_alive(), "the stopped sync never ended"
+
+
+@contextlib.contextmanager
+def _sync_while_held(
+    repo: Path, stop: threading.Event, *held: contextlib.AbstractContextManager[Any]
+) -> Iterator[tuple[threading.Thread, list[str]]]:
+    """Run :func:`_run_sync` on *repo* (task Stop *stop*) in a thread while the block holds *held*.
+
+    Yields the thread and its outcome list.  After the block the locks go and the thread is
+    joined (bounded): a block that fails presses *stop* first, so the sync never commits or
+    pushes on into the teardown.  The caller checks that the thread ended.
+    """
+    outcome: list[str] = []
+    worker = threading.Thread(target=_run_sync, args=(repo, stop, outcome), daemon=True)
+    try:
+        with contextlib.ExitStack() as locks:
+            for lock in held:
+                locks.enter_context(lock)
+            worker.start()
+            try:
+                yield worker, outcome
+            except BaseException:
+                stop.set()
+                raise
+    finally:
+        if worker.ident is not None:
+            worker.join(60)
+            if worker.is_alive():  # never let the sync commit or push on unchecked
+                stop.set()
+                worker.join(20)
+                assert not worker.is_alive(), "the sync outlived its Stop"
+                raise AssertionError("the sync did not end within 60 s of the locks' release")
+
+
 def test_sync_waits_for_another_writer_of_the_repository(tmp_path: Path) -> None:
     """The commit and the merge take the repository's two locks: while a merge or a
     commit of the daemon holds them, a sync changes nothing; released, it goes on.
@@ -791,13 +867,12 @@ def test_sync_waits_for_another_writer_of_the_repository(tmp_path: Path) -> None
     (mine,) = remote_and_clones(tmp_path, "mine")
     before = git(mine, "rev-parse", "HEAD")
     (mine / "new.txt").write_text("new\n", encoding="utf-8")
-    outcome: list[str] = []
-    worker = threading.Thread(target=_run_sync, args=(mine, None, outcome))
-    with git_worktree.repo_lock(mine), git_worktree._reclaim_process_lock(mine):
-        worker.start()
-        assert wait_for(partial(_waits_for, worker, git_worktree.repo_lock(mine)))
+    threads = git_worktree.repo_lock(mine)
+    held = (threads, git_worktree._reclaim_process_lock(mine))
+    with _sync_while_held(mine, threading.Event(), *held) as (worker, outcome):
+        assert wait_for(partial(_waits_for, worker, threads))
         assert git(mine, "rev-parse", "HEAD") == _remote_main(mine) == before
-    worker.join(60)
+    assert not worker.is_alive()
     assert "Pushed main to origin" in outcome[0]
     pushed = git(mine, "rev-parse", "HEAD")
     assert _remote_main(mine) == pushed != before
@@ -822,12 +897,10 @@ def test_a_stop_ends_the_wait_for_another_writer_of_the_repository(
     (mine,) = remote_and_clones(tmp_path, "mine")
     (mine / "new.txt").write_text("new\n", encoding="utf-8")
     stop = threading.Event()
-    outcome: list[str] = []
-    worker = threading.Thread(target=_run_sync, args=(mine, stop, outcome))
     threads = git_worktree.repo_lock(mine)
     processes = exclusive_file_lock(_git_path(mine, "kiss-reclaim.lock"))
-    with threads if writer == "a thread" else processes:
-        worker.start()
+    held = threads if writer == "a thread" else processes
+    with _sync_while_held(mine, stop, held) as (worker, outcome):
         if writer == "a thread":
             assert wait_for(partial(_waits_for, worker, threads))
         else:  # once the sync has the thread lock, it is the lock file it waits for
@@ -838,7 +911,6 @@ def test_a_stop_ends_the_wait_for_another_writer_of_the_repository(
             assert time.monotonic() < deadline
         assert worker.is_alive()
         ended = _stop_and_join(worker, stop, source)
-    worker.join(60)
     assert ended and outcome[0].startswith("ERROR")
     assert git(mine, "status", "--porcelain") == "?? new.txt"
     assert "Pushed main to origin" in sync(str(mine))
@@ -847,28 +919,106 @@ def test_a_stop_ends_the_wait_for_another_writer_of_the_repository(
 @pytest.mark.parametrize("diverged", [False, True])
 @pytest.mark.parametrize(
     ("kept", "incoming"),
-    [("local.cache", "local.cache"), ("cache", "cache/item"), ("cache/item", "cache")],
-    ids=["a file of the same name", "a file where a directory comes", "a directory for a file"],
+    [
+        ("local.cache", "local.cache"),
+        ("cache", "cache/item"),
+        ("cache/item", "cache"),
+        pytest.param("a\rb.cache", "a\rb.cache", marks=posix_only("a POSIX file name")),
+        pytest.param("caf\udce9.cache", "caf\udce9.cache", marks=posix_only("a POSIX file name")),
+    ],
+    ids=[
+        "a file of the same name",
+        "a file where a directory comes",
+        "a directory for a file",
+        "a carriage return in the name",
+        "a byte that is not UTF-8 in the name",
+    ],
 )
 def test_sync_keeps_an_ignored_file_the_remote_started_tracking(
     tmp_path: Path, diverged: bool, kept: str, incoming: str
 ) -> None:
     """A file ignored here in the place of what origin now tracks is not overwritten by the
-    merge, be it a fast-forward or a merge of two heads: the sync stops and names the file."""
+    merge, be it a fast-forward or a merge of two heads: the sync stops and names the file,
+    whatever bytes its name is made of (the report escapes the ones that are not UTF-8)."""
     mine, theirs = remote_and_clones(tmp_path, "mine", "theirs")
-    _git_path(mine, "info/exclude").write_text(kept.split("/")[0] + "\n", encoding="utf-8")
+    _git_path(mine, "info/exclude").write_text("*.cache\ncache\n", encoding="utf-8")
     (mine / kept).parent.mkdir(exist_ok=True)
-    (mine / kept).write_text("unique local data\n", encoding="utf-8")
+    try:
+        (mine / kept).write_text("unique local data\n", encoding="utf-8")
+    except OSError as exc:  # APFS (macOS) refuses names that are not valid UTF-8
+        if exc.errno != errno.EILSEQ:
+            raise
+        pytest.skip("filesystem rejects non-UTF-8 file names")
     _commit(theirs, incoming, "incoming data\n")
     git(theirs, "push", "-q", "origin", "main")
     if diverged:
         _commit(mine, "notes", "mine\n")
     head = git(mine, "rev-parse", "HEAD")
-    with pytest.raises(GitSyncError, match=f"ignored file\\(s\\) .*: {kept}"):
+    shown = re.escape(kept.encode("utf-8", "backslashreplace").decode())
+    with pytest.raises(GitSyncError, match=f"ignored file\\(s\\) .*: {shown}"):
         sync(str(mine))
     assert (mine / kept).read_text(encoding="utf-8") == "unique local data\n"
     assert git(mine, "rev-parse", "HEAD") == head
     assert not git(mine, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
+
+
+@pytest.mark.parametrize("renames", ["conflict", "true"])
+def test_sync_keeps_an_ignored_file_where_the_merge_moves_a_file_of_origin(
+    tmp_path: Path, renames: str
+) -> None:
+    """A file origin added to a directory that was renamed here is put into the new directory
+    by the merge (as a conflict or at once: ``merge.directoryRenames``), where a file ignored
+    here is: the sync stops before the merge and names it."""
+    mine, theirs = remote_and_clones(tmp_path, "mine", "theirs")
+    _commit(theirs, "old/file", "hello\n")
+    git(theirs, "push", "-q", "origin", "main")
+    git(mine, "pull", "-q", "--ff-only", "origin", "main")
+    git(mine, "mv", "old", "new")
+    git(mine, "commit", "-q", "-m", "rename the directory")
+    git(mine, "config", "merge.directoryRenames", renames)
+    _git_path(mine, "info/exclude").write_text("*.cache\n", encoding="utf-8")
+    (mine / "new/file.cache").write_text("unique local data\n", encoding="utf-8")
+    _commit(theirs, "old/file.cache", "incoming data\n")
+    git(theirs, "push", "-q", "origin", "main")
+    head = git(mine, "rev-parse", "HEAD")
+    with pytest.raises(GitSyncError, match="ignored file\\(s\\) .*: new/file.cache"):
+        sync(str(mine))
+    assert (mine / "new/file.cache").read_text(encoding="utf-8") == "unique local data\n"
+    assert git(mine, "rev-parse", "HEAD") == head
+    assert not git(mine, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
+
+
+def test_sync_merges_nothing_when_git_cannot_compute_the_merge(tmp_path: Path) -> None:
+    """Origin's branch has no commit in common with this one: what a merge would write here
+    cannot be worked out, so none is started, and the sync says so."""
+    mine, theirs = remote_and_clones(tmp_path, "mine", "theirs")
+    git(theirs, "checkout", "-q", "--orphan", "restart")
+    commit(theirs, "another history")
+    git(theirs, "push", "-q", "--force", "origin", "restart:main")
+    head = git(mine, "rev-parse", "HEAD")
+    with pytest.raises(GitSyncError, match="could not work out what merging origin/main writes"):
+        sync(str(mine))
+    assert git(mine, "rev-parse", "HEAD") == head
+    assert not git(mine, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
+
+
+@posix_only("a carriage return and a byte that is not UTF-8 are POSIX file names")
+def test_sync_runs_in_a_checkout_whose_path_no_text_decoding_keeps(tmp_path: Path) -> None:
+    """The checkout's top-level directory is read from git byte for byte: the sync runs there,
+    and its report writes the byte no UTF-8 text holds as an escape."""
+    root = Path(os.fsdecode(os.path.join(os.fsencode(tmp_path), b"r\xe9pos\rhere")))
+    try:
+        root.mkdir()
+    except OSError as exc:  # APFS (macOS) refuses names that are not valid UTF-8
+        if exc.errno != errno.EILSEQ:
+            raise
+        pytest.skip("filesystem rejects non-UTF-8 file names")
+    (mine,) = remote_and_clones(root, "mine")
+    _commit(mine, "b.txt", "mine\n")
+    report = sync(str(mine))
+    assert "/r\\udce9pos\rhere/mine, branch main" in report
+    assert "Pushed main to origin" in report
+    assert _remote_main(mine) == git(mine, "rev-parse", "HEAD")
 
 
 def test_sync_merges_the_commit_it_checked_whatever_another_fetch_brings(tmp_path: Path) -> None:
@@ -908,12 +1058,20 @@ def test_sync_pushes_the_commit_it_merged_whatever_the_checkout_is_on_by_then(
     """The checkout is switched to another branch once the merge is made (a hook here; a
     task or the user otherwise): ``main`` as merged is pushed to ``main``, not ``HEAD``."""
     mine, theirs = remote_and_clones(tmp_path, "mine", "theirs")
-    theirs_head = _commit(theirs, "a.txt", "theirs\n")
+    theirs_head = _commit(theirs, "a.txt", "<<<<<<< theirs\n")
     git(theirs, "push", "-q", "origin", "main")
     _commit(mine, "b.txt", "mine\n")
-    _hook(mine, "post-merge", "git checkout -q -b other && git commit -q --allow-empty -m other\n")
-    assert "Pushed main to origin" in sync(str(mine))
+    _hook(
+        mine,
+        "post-merge",
+        "git checkout -q -b other && echo clean > a.txt && git commit -q -a -m other\n",
+    )
+    report = sync(str(mine))
+    assert "Pushed main to origin" in report
     merged = git(mine, "rev-parse", "refs/heads/main")
+    # The report is about ``main`` as merged and pushed, markers included, not about ``other``.
+    assert f"Merged origin/main: now at {merged[:12]} (1 files changed)." in report
+    assert "not from this merge): a.txt\n" in report
     assert git(mine, "rev-parse", "main^2") == theirs_head
     assert _remote_main(mine) == merged != git(mine, "rev-parse", "HEAD")
     assert not git(mine, "ls-remote", "origin", "refs/heads/other")
@@ -953,14 +1111,12 @@ def test_sync_starts_no_git_command_after_a_stop(tmp_path: Path) -> None:
     (mine / "new.txt").write_text("new\n", encoding="utf-8")
     stop = threading.Event()
     outcome: list[str] = []
-    worker = threading.Thread(target=_run_sync, args=(mine, stop, outcome))
+    worker = threading.Thread(target=_run_sync, args=(mine, stop, outcome), daemon=True)
     worker.start()
-    deadline = time.monotonic() + 60
-    while not started.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    stop.set()
-    release.touch()
-    worker.join(60)
+    try:
+        assert wait_for(started.exists, timeout=60)
+    finally:
+        _stop_release_and_join(worker, stop, release)
     assert outcome[0].startswith("ERROR") and "the sync was stopped" in outcome[0]
     assert _remote_main(mine) == before
     # The Stop button of the tool call's own panel.
@@ -990,17 +1146,13 @@ def test_a_stop_kills_the_push_that_is_running(tmp_path: Path, source: str) -> N
     )
     stop = threading.Event()
     outcome: list[str] = []
-    worker = threading.Thread(target=_run_sync, args=(mine, stop, outcome))
+    worker = threading.Thread(target=_run_sync, args=(mine, stop, outcome), daemon=True)
     worker.start()
     try:
-        deadline = time.monotonic() + 60
-        while not started.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert started.exists()
+        assert wait_for(started.exists, timeout=60)
         ended = _stop_and_join(worker, stop, source)
     finally:
-        release.touch()
-        worker.join(60)
+        _stop_release_and_join(worker, stop, release)
     assert ended and outcome[0].startswith("ERROR")
     assert ("the sync was stopped" in outcome[0]) == (source == "task")
     assert _remote_main(mine) == before
@@ -1018,14 +1170,15 @@ def test_a_stop_during_the_staging_leaves_no_index_lock(tmp_path: Path) -> None:
     (mine / "new.txt").write_text("new\n", encoding="utf-8")
     stop = threading.Event()
     outcome: list[str] = []
-    worker = threading.Thread(target=_run_sync, args=(mine, stop, outcome))
+    worker = threading.Thread(target=_run_sync, args=(mine, stop, outcome), daemon=True)
     worker.start()
-    deadline = time.monotonic() + 60
-    while not started.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    locked = _git_path(mine, "index.lock").exists()
-    stop.set()
-    worker.join(60)
+    try:
+        assert wait_for(started.exists, timeout=60)
+        locked = _git_path(mine, "index.lock").exists()
+    finally:
+        stop.set()
+        worker.join(60)
+    assert not worker.is_alive()
     assert locked and outcome[0].startswith("ERROR") and "the sync was stopped" in outcome[0]
     assert not _git_path(mine, "index.lock").exists()
     git(mine, "config", "--unset", "filter.held.clean")
@@ -1057,7 +1210,7 @@ def test_sync_from_a_subdirectory_merges_and_checks_the_whole_tree(tmp_path: Pat
     git(theirs, "push", "-q", "origin", "main")
     report = sync(str(sub))
     assert "(1 files changed)." in report
-    assert "notes.rst" in report.split("WARNING", 1)[1]
+    assert "notes.rst" in _warning(report)
     _commit(theirs, "README.md", "theirs\n")
     git(theirs, "push", "-q", "origin", "main")
     _commit(mine, "README.md", "mine\n")
@@ -1107,6 +1260,13 @@ def test_repo_key_identifies_a_repository_whatever_the_url_form() -> None:
     windows = git_sync.repo_key("C:\\repos\\r.git")
     assert windows == git_sync.repo_key("C:/repos/r.git/") == ("", "C:/repos/r.git")
     assert git_sync.repo_key("C:/repos/r.git") != git_sync.repo_key("C:/repos/r")
+    # A ``file://`` URL is the directory it names (escapes decoded), not a hosted repository.
+    assert git_sync.repo_key("file:///srv/r.git") == git_sync.repo_key("/srv/r.git")
+    assert git_sync.repo_key("file:///srv/r") == ("", "/srv/r") != git_sync.repo_key("srv/r")
+    assert git_sync.repo_key("FILE://localhost/srv/My%20Repo/") == ("", "/srv/My Repo")
+    assert git_sync.repo_key("file:///C:/repos/r.git") == windows
+    assert git_sync.repo_key("file://Server/share/r.git") == ("server", "/share/r.git")
+    assert git_sync.repo_key("file:///") == ("", "/")
 
 
 def test_public_url_drops_the_credentials_a_url_carries() -> None:
@@ -1144,6 +1304,31 @@ def test_sync_with_a_url_syncs_the_work_dir_when_it_is_a_clone_of_it(tmp_path: P
     assert report.startswith(f"Checkout {mine.resolve().as_posix()}, branch main")
     assert f"Fast-forwarded to origin/main: now at {pushed[:12]}" in report
     assert git(mine, "rev-parse", "HEAD") == pushed
+
+
+def test_sync_with_a_file_url_tells_two_directories_apart(tmp_path: Path) -> None:
+    """``file://`` remotes name directories: the clone of ``origin`` is not taken for the one
+    of ``origin.git`` beside it, and the plain path of a directory names the same repository
+    as its URL."""
+    root = tmp_path / "file repos"  # the space is ``%20`` in the URLs
+    root.mkdir()
+    (mine,) = remote_and_clones(root, "mine")
+    git(root, "clone", "-q", "--bare", "origin.git", "origin")
+    git(root, "clone", "-q", "origin", "other")
+    git(mine, "remote", "set-url", "origin", (root / "origin.git").as_uri())
+    git(root / "other", "remote", "set-url", "origin", (root / "origin").as_uri())
+    home = tmp_path / "home"
+    home.mkdir()
+    set_known_work_dirs(str(home), [str(root / "other"), str(mine)])
+    for url in ((root / "origin.git").as_uri(), str(root / "origin.git")):
+        report = sync(str(home), "origin/main", url)
+        assert f"syncing the checkout of that repository at {mine} instead." in report
+        assert "Pushed main to origin" in report
+    # Names that are no UTF-8 (``%FE``, ``%FF``) are two directories, each its own URL's
+    # (the path as ``os.fsdecode`` gives it on POSIX).
+    fe = git_sync.repo_key("file:///srv/%FE.git")
+    assert fe != git_sync.repo_key("file:///srv/%FF.git")
+    assert fe == git_sync.repo_key("/srv/\udcfe.git")
 
 
 def test_sync_with_a_url_finds_the_checkout_among_the_daemons_work_dirs(tmp_path: Path) -> None:

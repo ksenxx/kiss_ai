@@ -22,21 +22,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import tempfile
-from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import connect
 
-import kiss.core.user_config as vc
-from kiss.server.web_server import (
-    _MAX_LINE_BYTES,
-    RemoteAccessServer,
-)
-from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.server.web_server import _MAX_LINE_BYTES
+from kiss.tests.server.conftest import no_verify_ssl, recv_until, start_tls_daemon
 
 MALFORMED_WORK_DIRS: tuple[Any, ...] = (123, ["x"], {"x": 1}, True)
 
@@ -45,52 +37,21 @@ class TestMalformedWorkDirUsesGlobal(IsolatedAsyncioTestCase):
     """Non-string ``workDir`` resolves to the global dir, never leaks."""
 
     async def asyncSetUp(self) -> None:
-        # resolve(): the server replies with resolved paths, and on macOS
-        # mkdtemp returns /var/... which is a symlink to /private/var/...
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-pinned-wd-")).resolve()
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
-        vc.CONFIG_DIR = self.tmpdir / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
-        self.dir_a = self.tmpdir / "window-a"
-        self.dir_b = self.tmpdir / "window-b"
+        # The daemon's work dir ``repo`` is directory B, the global one.
+        self.server, root = await start_tls_daemon(self, "kiss-pinned-wd-")
+        self.dir_a = root / "window-a"
+        self.dir_b = root / "repo"
         self.dir_a.mkdir()
-        self.dir_b.mkdir()
         # newline="\n": the reply must echo the bytes on disk, so the
         # fixture must not let Windows text mode turn "\n" into "\r\n".
         (self.dir_a / "only-in-a.txt").write_text("A\n", encoding="utf-8", newline="\n")
         (self.dir_b / "only-in-b.txt").write_text("B\n", encoding="utf-8", newline="\n")
-        certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=self.tmpdir / "remote-url.json",
-            local_endpoint_file=self.tmpdir / "sorcar-local.json",
-            work_dir=str(self.dir_b),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _auth(self, ws: Any) -> None:
+        """Authenticate *ws*; the daemon's first reply must be ``auth_ok``."""
         await ws.send(json.dumps({"type": "auth", "password": ""}))
-        while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-            if msg.get("type") == "auth_ok":
-                return
-
-    @staticmethod
-    async def _recv_type(ws: Any, reply_type: str) -> dict[str, Any]:
-        while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-            if msg.get("type") == reply_type:
-                return dict(msg)
+        reply = json.loads(await asyncio.wait_for(ws.recv(), 30))
+        self.assertEqual(reply.get("type"), "auth_ok", reply)
 
     async def _global_roundtrip(
         self, payloads: list[dict[str, Any]], reply_type: str,
@@ -98,7 +59,7 @@ class TestMalformedWorkDirUsesGlobal(IsolatedAsyncioTestCase):
         """Window A picks A, then window B picks B (the global directory
         is now B for both), then send *payloads* from A and return A's
         first reply of *reply_type*."""
-        url = f"wss://127.0.0.1:{self.port}/ws"
+        url = f"wss://127.0.0.1:{self.server.port}/ws"
         # The daemon's frame limit, not the library's 1 MiB default: the
         # ``ready`` fan-out replays the whole composer history, which
         # holds every prompt the process's earlier tests submitted.
@@ -117,7 +78,7 @@ class TestMalformedWorkDirUsesGlobal(IsolatedAsyncioTestCase):
             await ws_a.send(json.dumps(
                 {"type": "checkPaths", "paths": ["only-in-a.txt"], "tabId": "a"},
             ))
-            probe_a = await self._recv_type(ws_a, "pathsExist")
+            probe_a = await recv_until(ws_a.recv, "pathsExist")
             self.assertEqual(probe_a["results"], {"only-in-a.txt": True})
             await ws_b.send(json.dumps(
                 {"type": "setWorkDir", "workDir": str(self.dir_b)},
@@ -125,14 +86,14 @@ class TestMalformedWorkDirUsesGlobal(IsolatedAsyncioTestCase):
             await ws_b.send(json.dumps(
                 {"type": "checkPaths", "paths": ["only-in-b.txt"], "tabId": "b"},
             ))
-            probe_b = await self._recv_type(ws_b, "pathsExist")
+            probe_b = await recv_until(ws_b.recv, "pathsExist")
             self.assertEqual(probe_b["results"], {"only-in-b.txt": True})
             self.assertEqual(
                 self.server._agent_server.work_dir, str(self.dir_b),
             )
             for payload in payloads:
                 await ws_a.send(json.dumps(payload))
-            return await self._recv_type(ws_a, reply_type)
+            return await recv_until(ws_a.recv, reply_type)
 
     async def test_open_file_uses_global_for_every_malformed_work_dir(
         self,

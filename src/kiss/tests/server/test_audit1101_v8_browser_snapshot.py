@@ -19,16 +19,16 @@ A real daemon, two real local clients and a real headless Chromium.
 from __future__ import annotations
 
 import os
-import time
-from pathlib import Path
+import threading
 from typing import Any
 
 from kiss.agents.sorcar import web_stealth
+from kiss.server.browser_tab import BrowserTabService
+from kiss.server.standalone_app import playwright_chromium
 from kiss.server.web_server import WebPrinter
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.parallel_agent_harness import restore_env
+from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
-
-_PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
 
 
 def _folded_tabs(client: Client) -> list[str]:
@@ -48,21 +48,22 @@ class BrowserSnapshotAgreesWithCloseTest(TwoClientHarness):
     """Both surfaces end with the daemon's page set, whichever order the race lands in."""
 
     def setUp(self) -> None:
-        if not _PLAYWRIGHT_CACHE.is_dir():
-            self.skipTest("Playwright browsers are not installed")
-        self._saved_headless = os.environ.get("KISS_HEADLESS")
+        if playwright_chromium() is None:
+            self.skipTest("Playwright's Chromium is not installed")
+        # A cleanup, not tearDown: it also runs when the daemon's setUp fails.
+        self.addCleanup(restore_env, "KISS_HEADLESS", os.environ.get("KISS_HEADLESS"))
         os.environ["KISS_HEADLESS"] = "1"
         super().setUp()
         self.service = self.server._agent_server.browser_tabs
 
     def tearDown(self) -> None:
-        self.service.shutdown()
-        web_stealth.stop_virtual_display()
-        if self._saved_headless is None:
-            os.environ.pop("KISS_HEADLESS", None)
-        else:
-            os.environ["KISS_HEADLESS"] = self._saved_headless
-        super().tearDown()
+        try:
+            self.service.shutdown()
+        finally:
+            try:
+                web_stealth.stop_virtual_display()
+            finally:
+                super().tearDown()
 
     def test_close_landing_inside_a_snapshot_leaves_no_ghost_tab(self) -> None:
         a = self.open_client("a")
@@ -71,21 +72,34 @@ class BrowserSnapshotAgreesWithCloseTest(TwoClientHarness):
         tab = self.wait_event(a, "openBrowserTab")["tab_id"]
         self.wait_event(b, "openBrowserTab", tab_id=tab)
 
+        holders: list[threading.Thread] = []
+        close_submitted = threading.Event()
+
         def is_snapshot(frame_locals: dict[str, Any]) -> bool:
             event = frame_locals.get("event")
-            return isinstance(event, dict) and event.get("type") == "browserTabs"
+            if isinstance(event, dict) and event.get("type") == "browserTabs":
+                holders.append(threading.current_thread())
+                return True
+            return False
+
+        def notes_close(frame_locals: dict[str, Any]) -> bool:
+            request = frame_locals.get("request")
+            if getattr(request, "__func__", None) is BrowserTabService._close:
+                if frame_locals.get("args") == (tab,):
+                    close_submitted.set()
+            return False
 
         # Held where the captured snapshot is handed to the printer.
-        with Pause(WebPrinter.broadcast.__code__, is_snapshot) as hold:
+        hold = Pause(WebPrinter.broadcast.__code__, is_snapshot)
+        with Pauses(hold, Pause(BrowserTabService._submit.__code__, notes_close)):
             a.send({"type": "browserList"})
             self.assertTrue(hold.paused.wait(30), "the snapshot was never captured")
+            # On the loop every close is announced from, the close cannot
+            # run until the snapshot is sent; captured off it, the close
+            # could overtake the held snapshot.
+            self.assertIs(holders[0], self.service._thread, "snapshot sent off the loop")
             b.send({"type": "browserClose", "tab_id": tab})
-            # Lands inside the window when the snapshot was captured off
-            # the browser loop; a snapshot captured on the loop holds
-            # the close back until the release, and this wait runs out.
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and tab in self.service._pages:
-                time.sleep(0.05)
+            self.assertTrue(close_submitted.wait(30), "the close was never submitted")
             hold.release()
             self.wait_event(a, "browserTabs")
             self.wait_event(a, "closeBrowserTab", tab_id=tab)

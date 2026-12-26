@@ -19,8 +19,8 @@ Reproduces the 2026-08-01 production failure where a task died with
 The fix makes ``ensure_html()`` fall back to HTML-escaped ``<p>`` output
 when ``markdown_it`` cannot be imported, so error reporting always works.
 
-Each test runs a real, separate Python interpreter in which
-``markdown_it`` is genuinely unimportable (a ``MetaPathFinder`` installed
+The tests read the results of one real, separate Python interpreter in
+which ``markdown_it`` is genuinely unimportable (a ``MetaPathFinder`` installed
 at process start raises ``ModuleNotFoundError`` for it) — no mocks or
 monkeypatching of the code under test.
 """
@@ -32,7 +32,10 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
 import yaml
+
+from kiss.tests.conftest import source_pinned_env
 
 # Python source executed in a fresh interpreter.  It makes `markdown_it`
 # truly unimportable in that process (a MetaPathFinder that raises for
@@ -87,31 +90,35 @@ _SUBPROCESS_SCRIPT = textwrap.dedent(
 )
 
 
-def _run_without_markdown_it() -> dict[str, object]:
-    """Run the scenario script in a fresh interpreter and parse its JSON."""
+@pytest.fixture(scope="module")
+def without_markdown_it() -> dict[str, object]:
+    """Run the scenario script once in a fresh interpreter and parse its JSON."""
     proc = subprocess.run(
         [sys.executable, "-c", _SUBPROCESS_SCRIPT],
         capture_output=True,
         text=True,
         timeout=120,
+        env=source_pinned_env(),
     )
     assert proc.returncode == 0, (
         f"subprocess failed (rc={proc.returncode}):\n"
         f"stdout={proc.stdout}\nstderr={proc.stderr}"
     )
     out: dict[str, object] = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["blocked"] is True, "markdown_it was importable; bad test env"
     return out
 
 
-def test_finish_does_not_raise_when_markdown_it_is_missing() -> None:
+def test_finish_does_not_raise_when_markdown_it_is_missing(
+    without_markdown_it: dict[str, object],
+) -> None:
     """finish() must return a YAML result, not raise, without markdown_it.
 
     This is the exact production error path: RelentlessAgent calls
     ``finish(False, False, str(exc))`` to report a startup failure, and
     that call must succeed even when markdown_it is not installed.
     """
-    out = _run_without_markdown_it()
-    assert out["blocked"] is True, "markdown_it was importable; bad test env"
+    out = without_markdown_it
     assert out["finish_raised"] is None, (
         "finish() crashed while reporting an error, masking the original "
         f"exception: {out['finish_raised']}"
@@ -129,10 +136,11 @@ def test_finish_does_not_raise_when_markdown_it_is_missing() -> None:
     assert parsed["summary"].startswith("<")
 
 
-def test_ensure_html_falls_back_to_escaped_html_without_markdown_it() -> None:
+def test_ensure_html_falls_back_to_escaped_html_without_markdown_it(
+    without_markdown_it: dict[str, object],
+) -> None:
     """ensure_html() must degrade to escaped HTML instead of raising."""
-    out = _run_without_markdown_it()
-    assert out["blocked"] is True
+    out = without_markdown_it
     assert out["ensure_raised"] is None, (
         f"ensure_html() raised without markdown_it: {out['ensure_raised']}"
     )
@@ -143,10 +151,11 @@ def test_ensure_html_falls_back_to_escaped_html_without_markdown_it() -> None:
     assert "&amp;" in fallback
 
 
-def test_ensure_html_passthrough_still_works_without_markdown_it() -> None:
+def test_ensure_html_passthrough_still_works_without_markdown_it(
+    without_markdown_it: dict[str, object],
+) -> None:
     """HTML input needs no conversion, so it must work unchanged."""
-    out = _run_without_markdown_it()
-    assert out["ensure_html_passthru"] == "<p>already html</p>"
+    assert without_markdown_it["ensure_html_passthru"] == "<p>already html</p>"
 
 
 def test_ensure_html_still_renders_markdown_when_available() -> None:

@@ -44,7 +44,14 @@ still-running background event-writer thread) left behind by those
 tests can keep writing into the orphaned old file while these tests
 read a fresh, empty database — producing order-dependent failures such
 as ``sqlite3.OperationalError: no such table: task_history``.  The
-autouse reset below mirrors ``tests/server/conftest.py``.
+autouse reset imported below is the one of ``tests/persistence_helpers.py``,
+which ``tests/server/conftest.py`` imports too.
+
+Shared Chromium
+---------------
+
+The ``_browser`` fixture launches one headless Chromium per test
+module for the Playwright page tests of this folder.
 """
 
 from __future__ import annotations
@@ -52,22 +59,19 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
+from playwright.sync_api import Browser, sync_playwright
 
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import (  # noqa: F401  (autouse fixture)
+    _reset_persistence_connection_cache,
+)
 
 
-@pytest.fixture(autouse=True)
-def _reset_persistence_connection_cache() -> Iterator[None]:
-    """Reset the persistence layer's cached sqlite connections before each test.
-
-    ``close_db()`` stops and drains the background event
-    writer, clears the sequence/HasEvents caches, bumps the global
-    connection generation counter (lazily invalidating EVERY thread's
-    cached connection, not just this thread's), and closes the current
-    thread's connection.  The next ``_get_db()`` call therefore
-    reconnects against the CURRENT ``persistence._DB_PATH`` and
-    re-creates the schema, eliminating the test-order-dependent
-    ``task_history`` failures described in the module docstring.
-    """
-    close_db()
-    yield
+@pytest.fixture(scope="module")
+def _browser() -> Iterator[Browser]:
+    """Launch one headless Chromium for every test in the module."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            yield browser
+        finally:
+            browser.close()

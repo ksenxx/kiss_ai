@@ -23,7 +23,15 @@ may not read.  A link asks for no sign-in, so it also keeps who sent
 that command: the opener is told at every request, and opens nothing
 for somebody the daemon works for no longer.  The links are
 kept in memory only, at most :data:`MAX_LINKS`, the oldest dropped
-first.
+first, and none is kept for a user whose files were deleted
+(:meth:`FileLinks.forget_user`) or whom the daemon works for no
+longer: what a link is made of (the file's path, the work folder, who
+asked, the context of the command) is that user's.  Whether it still
+works for the sender is one question, asked of a link when it is
+filed (:meth:`FileLinks.issue`), at every request for it
+(:meth:`FileLinks.open`) and when the links are looked through after
+somebody went (:meth:`FileLinks.forget_senders`): which of the three
+comes first does not matter.
 """
 
 from __future__ import annotations
@@ -52,13 +60,23 @@ class FileLinks:
         self._links: OrderedDict[
             str, tuple[Path, str, dict[str, Any], contextvars.Context],
         ] = OrderedDict()
+        # The links being issued, until it is known that their sender is still worked for
+        # (:meth:`issue`): nobody has their token yet, and they take no link's place.
+        self._undecided: dict[str, tuple[Path, str, dict[str, Any], contextvars.Context]] = {}
         self._lock = threading.Lock()
 
-    def issue(self, path: Path, work_dir: str, sender: dict[str, Any]) -> str:
+    def issue(
+        self, path: Path, work_dir: str, sender: dict[str, Any],
+        gone: Callable[[dict[str, Any]], object],
+    ) -> str:
         """File *path* under a new token and return the token.
 
         Called in the context of the command that asked for the file:
-        the link keeps a copy of it to open the file in.
+        the link keeps a copy of it to open the file in.  No link is
+        kept for a sender that *gone* names or whose links were
+        dropped while it was asked (the token returned is then one no
+        link has), nor for one that it cannot be asked about: what
+        *gone* raises is raised here.
 
         Args:
             path: The resolved file ``openFile`` found the requester may read.
@@ -68,25 +86,50 @@ class FileLinks:
             sender: The stamps of that command that say who sent it
                 (``user``, ``isOwner``, ``userEpoch``): whose the link
                 is, which the opener is told at every request.
+            gone: Says whether the daemon works for a sender no longer,
+                by the sender's stamps: the question the opener goes
+                by (:meth:`open`) and the links are looked through
+                with (:meth:`forget_senders`).  Asked without the lock
+                (it may block), while the link waits apart from those
+                that can be opened, where it pushes out nobody's link
+                and the look through the links finds it: a sender who
+                went while the file was read is seen here, or their
+                link is by the look that follows their going,
+                whichever comes later.
         """
         token = secrets.token_urlsafe(32)
         with self._lock:
-            self._links[token] = (path, work_dir, sender, contextvars.copy_context())
-            while len(self._links) > MAX_LINKS:
-                self._links.popitem(last=False)
+            self._undecided[token] = (path, work_dir, sender, contextvars.copy_context())
+        kept = False
+        try:
+            kept = not gone(sender)
+        finally:
+            with self._lock:
+                # None: dropped meanwhile, with the links of its sender.
+                link = self._undecided.pop(token, None)
+                if kept and link is not None:
+                    self._links[token] = link
+                    while len(self._links) > MAX_LINKS:
+                        self._links.popitem(last=False)
         return token
 
     def open(
-        self, token: str, opener: Callable[[Path, str, dict[str, Any]], BinaryIO],
+        self, token: str, opener: Callable[[Path, str, dict[str, Any]], BinaryIO | None],
     ) -> tuple[Path, BinaryIO] | None:
         """Open the file filed under *token*; ``None`` when no link has the token.
+
+        A link whose sender the daemon works for no longer is none
+        from the request that finds it so: the opener says it, what
+        the link was made of is dropped, and the answer is that of a
+        token no link has.
 
         Args:
             token: The link's token.
             opener: Opens a resolved file for a work folder and the
                 sender the link was issued to, as
                 ``RemoteAccessServer._open_linked_file`` does; run in
-                the context the link was issued in.
+                the context the link was issued in.  It answers
+                ``None`` for a sender the daemon works for no longer.
 
         Returns:
             The file's path and its open file.
@@ -102,7 +145,62 @@ class FileLinks:
         path, work_dir, sender, context = link
         # A copy: one context cannot be entered by two threads at once,
         # and a player asks for several parts of its file at a time.
-        return path, context.copy().run(opener, path, work_dir, sender)
+        file = context.copy().run(opener, path, work_dir, sender)
+        if file is None:
+            with self._lock:
+                # None: a link that newer ones pushed out meanwhile.
+                self._links.pop(token, None)
+            return None
+        return path, file
+
+    def forget_user(self, user: str) -> None:
+        """Drop every link that was issued to *user*: nothing of them is kept.
+
+        For the module that deletes all a machine keeps for a guest
+        (``multiuser``, :mod:`kiss.core.singularity`): the path of each
+        file the guest was given a link to, its work folder and the
+        context of the command go with the files.  Such a link is
+        answered as a token no link has from then on (:meth:`open`),
+        one that is being issued is not kept (:meth:`issue`), and the
+        guest's next ``openFile`` issues a new one.
+
+        Args:
+            user: The guest's address, as the stamps of the guest's
+                commands have it (``user``).
+        """
+        with self._lock:
+            for links in (self._links, self._undecided):
+                theirs = [token for token, link in links.items() if link[2].get("user") == user]
+                for token in theirs:
+                    del links[token]
+
+    def forget_senders(self, gone: Callable[[dict[str, Any]], object]) -> None:
+        """Drop the links of every sender that *gone* names: nothing of them is kept.
+
+        For the module that knows when the daemon works for somebody
+        no longer (``multiuser``, :mod:`kiss.core.singularity`): a
+        guest who was taken off the machine, or whose address went to
+        another holder.  None is filed for such a sender
+        (:meth:`issue`) and a request for such a link drops it
+        (:meth:`open`); this drops the links that nobody asks for.
+
+        Args:
+            gone: Says whether the links of a sender go, by the stamps
+                the links were issued with (:meth:`issue`).  Asked
+                once for each link, without the lock: it may block.
+        """
+        with self._lock:
+            senders = [
+                (token, link[2])
+                for links in (self._links, self._undecided)
+                for token, link in links.items()
+            ]
+        theirs = [token for token, sender in senders if gone(sender)]
+        with self._lock:
+            for token in theirs:
+                # In one of the two, or in neither: newer links pushed it out meanwhile.
+                self._links.pop(token, None)
+                self._undecided.pop(token, None)
 
 
 def counts_bytes(header: str) -> bool:

@@ -17,8 +17,7 @@
 //   chat is brought home, and follow a pick of another directory on
 //   the machine (the `set` reply) and the daemon's tabMachine binding;
 // * a file opened from the machine's Explorer is saved and reloaded on
-//   the machine, and the views keep browsing the machine while that
-//   content tab is shown.
+//   the machine, and the Explorer still browses it when reopened.
 
 /* global require */
 
@@ -39,8 +38,9 @@ const {
 } = require('./simplify2_harness');
 const {
   all,
-  showSection,
-  showPane,
+  showApp,
+  scmBadge,
+  fileTabs,
   menuItem,
   rightClick,
   toast: toastById,
@@ -49,12 +49,10 @@ const {
   overwriteId,
   makeRunner,
 } = require('./ui_antipattern_harness');
-const {
-  trackWindow,
-  closeWindows,
-  answerListing,
-  rootRows,
-} = require('./workdir_helpers');
+const {answerListing, rootRows} = require('./workdir_helpers');
+
+// Every page a test builds; the runner closes them once it has ended.
+const windows = [];
 
 // `created` is the harness's recording Monaco's list of the editors in
 // creation order (`created[i].editor`: a suite types into them and reads
@@ -66,8 +64,7 @@ function makePage() {
     extraScripts: ['contentContextMenu.js', 'treeContextMenu.js'],
     beforeScripts: w => {
       stubRaf(w);
-      // The desktop layout docks the task-info panel, so the views are on
-      // screen as soon as their section is expanded.
+      // Desktop: the Apps grid stays beside the content pane.
       fakeMatchMedia(w, true);
       created = stubMonaco(w);
       // A folder added to this daemon's Explorer earlier (Add Folder to
@@ -75,7 +72,7 @@ function makePage() {
       w.localStorage.setItem('kiss-explorer-roots', JSON.stringify(['/extra']));
     },
   });
-  trackWindow(win);
+  windows.push(win);
   return {win, posted, created};
 }
 
@@ -113,9 +110,7 @@ const DIR = {name: 'pkg', path: '/srv/proj/pkg', isDir: true};
 
 /**
  * A page on this daemon's /work/ws (with /extra added to the Explorer
- * earlier), the views' section expanded and both views loaded: the
- * Explorer, whose tab is left picked, and Source Control, whose tab
- * was picked for a moment.
+ * earlier), both apps loaded and Explorer left on screen.
  */
 function boot() {
   const made = makePage();
@@ -129,14 +124,14 @@ function boot() {
     machine: 'laptop',
   });
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   answerListing(win, posted, '/work/ws', '', [
     {name: 'home.txt', path: '/work/ws/home.txt', isDir: false},
   ]);
   assert.deepStrictEqual(rootPaths(win), ['/work/ws', '/extra']);
-  showPane(win, 'meta-scm-tab');
+  showApp(win, 'source-control');
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, undefined);
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   posted.length = 0;
   return made;
 }
@@ -316,7 +311,7 @@ function testTheExplorerShowsTheMachinesFolder() {
 
 function testSourceControlShowsTheMachinesRepository() {
   const {win, posted} = boot();
-  showPane(win, 'meta-scm-tab');
+  showApp(win, 'source-control');
   goToBox(win);
   const status = msgs(posted, 'gitStatus');
   const log = msgs(posted, 'gitLog');
@@ -353,12 +348,12 @@ function testSourceControlShowsTheMachinesRepository() {
   assert.strictEqual(msgs(posted, 'gitStatus')[0].workDir, '/srv/other');
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, 'gpu-box');
   assert.strictEqual(msgs(posted, 'listDir').length, 0);
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   answerListing(win, posted, '/srv/other', 'gpu-box', []);
   assert.deepStrictEqual(rootPaths(win), ['/srv/other']);
   assert.strictEqual(msgs(posted, 'listDir')[0].machine, 'gpu-box');
   // Home: this daemon's repository, unstamped.
-  showPane(win, 'meta-scm-tab');
+  showApp(win, 'source-control');
   posted.length = 0;
   pickMachine(win, '');
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, undefined);
@@ -375,13 +370,13 @@ function testTheDaemonsBindingMovesTheViews() {
   answerListing(win, posted, '/srv/proj', 'gpu-box', []);
   assert.deepStrictEqual(rootPaths(win), ['/srv/proj']);
   assert.strictEqual(msgs(posted, 'listDir')[0].machine, 'gpu-box');
-  showPane(win, 'meta-scm-tab');
+  showApp(win, 'source-control');
   assert.strictEqual(msgs(posted, 'gitStatus')[0].machine, 'gpu-box');
   answerScm(win, posted, 'gpu-box', 'box-main', 'first');
-  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '1');
+  assert.strictEqual(scmBadge(win).textContent, '1');
   // A machine that cannot be asked leaves the views empty, not on
   // this daemon's folders, and not waiting on gpu-box's for ever.
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   posted.length = 0;
   send(win, {type: 'tabMachine', tabId: tab, machine: 'office'});
   assert.ok(held(win, 'explorer-tree'), 'kept while office is asked');
@@ -394,14 +389,14 @@ function testTheDaemonsBindingMovesTheViews() {
   });
   assert.deepStrictEqual(rootPaths(win), []);
   assert.ok(!held(win, 'explorer-tree'), 'nothing left to wait for');
-  // The header's count was of gpu-box's repository: it went too,
-  // behind the Explorer's tab as the Source Control view is.
-  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '');
-  showPane(win, 'meta-scm-tab');
+  // The tile's count went with gpu-box's repository, even with
+  // Explorer showing instead of Source Control.
+  assert.strictEqual(scmBadge(win).textContent, '');
+  showApp(win, 'source-control');
   assert.deepStrictEqual(waitingTexts(win, '#scm-body'), []);
   assert.strictEqual(msgs(posted, 'listDir').length, 0);
   assert.strictEqual(msgs(posted, 'gitStatus').length, 0);
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   send(win, {type: 'tabMachine', tabId: tab, machine: ''});
   assert.deepStrictEqual(rootPaths(win), ['/work/ws', '/extra']);
 }
@@ -450,7 +445,7 @@ function testAnUnchangedWorkspaceIsNeverBlanked() {
   assert.ok(!held(win, 'explorer-tree'), 'back in reach');
 
   // The same two with Source Control on show.
-  showPane(win, 'meta-scm-tab');
+  showApp(win, 'source-control');
   answerScm(win, posted, 'gpu-box', 'box-main', 'box commit');
   const commitRow = byId(win, 'scm-graph').firstElementChild;
   assert.ok(commitRow, 'Source Control shows the machine');
@@ -468,7 +463,7 @@ function testAnUnchangedWorkspaceIsNeverBlanked() {
   assert.deepStrictEqual(waitingTexts(win), []);
   assert.strictEqual(byId(win, 'scm-branch').textContent, 'box-main');
   // The Explorer, behind its tab meanwhile, comes back as it was.
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   assert.strictEqual(rowFor(win, '/srv/proj/main.py'), fileRow, 'same row');
   assert.ok(!held(win, 'explorer-tree'));
 }
@@ -479,12 +474,12 @@ function testAListingAskedAheadIsNotShownOnceTheChatMovedOn() {
   send(win, {type: 'tabMachine', tabId: tab, machine: 'gpu-box'});
   send(win, BOX_DIRS);
   assert.ok(held(win, 'explorer-tree'), "waiting for the machine's folder");
-  // The Explorer is folded away and the chat comes back to this daemon:
-  // a folded view follows nothing, so the listing is still awaited.
-  click(win, byId(win, 'meta-explorer').querySelector('.meta-section-toggle'));
+  // Switch away while the listing is in flight. The hidden Explorer
+  // does not follow the chat back to this daemon until shown again.
+  showApp(win, 'source-control');
   send(win, {type: 'tabMachine', tabId: tab, machine: ''});
   answerListing(win, posted, '/srv/proj', 'gpu-box', [DIR, FILE]);
-  showSection(win, 'meta-explorer');
+  showApp(win, 'explorer');
   assert.deepStrictEqual(rootPaths(win), ['/work/ws', '/extra']);
   assert.strictEqual(rowFor(win, '/srv/proj/main.py'), undefined);
   assert.ok(!held(win, 'explorer-tree'), 'the tree is back in reach');
@@ -492,7 +487,7 @@ function testAListingAskedAheadIsNotShownOnceTheChatMovedOn() {
 
 function testSourceControlKeepsItsRowsUntilTheNextWorkspaceAnswers() {
   const {win, posted} = boot();
-  showPane(win, 'meta-scm-tab');
+  showApp(win, 'source-control');
   // A list that has shown nothing yet has nothing to keep: it says
   // it is loading.
   assert.deepStrictEqual(waitingTexts(win, '#scm-graph'), ['Loading...']);
@@ -545,15 +540,15 @@ async function testAFileOfTheMachineIsSavedAndReloadedThere() {
     version: 'v1',
   });
   await waitFor(() => created.length === 1, 'the file opened as a content tab');
-  const content = win._testApi.openTabs().find(t => t.isContentTab);
-  assert.ok(content, 'the content tab exists');
-  // Shown as the active tab (the desktop layout's content pane shows
-  // it alongside the chat): the views keep browsing the machine.
-  win._testApi.switchToTab(content.id);
+  const [content] = fileTabs(win);
+  assert.strictEqual(content.contentPath, '/srv/proj/main.py');
+  // Switching from the file back to Explorer keeps the same machine.
+  showApp(win, 'explorer');
   posted.length = 0;
   click(win, byId(win, 'explorer-refresh'));
   assert.strictEqual(msgs(posted, 'listDir')[0].machine, 'gpu-box');
   assert.strictEqual(msgs(posted, 'listDir')[0].path, '/srv/proj');
+  win._testApi.switchToTab(content.id);
   created[0].editor._type('print(2)\n');
   posted.length = 0;
   click(win, win.document.querySelector('.content-save-btn'));
@@ -650,7 +645,7 @@ async function testTheSamePathOnTwoMachinesIsTwoFiles() {
     () => created.length === 2,
     "the machine's file opened as its own tab",
   );
-  const contentTabs = win._testApi.openTabs().filter(t => t.isContentTab);
+  const contentTabs = fileTabs(win);
   assert.strictEqual(contentTabs.length, 2, 'two tabs for the two files');
   assert.strictEqual(created[0].editor.getModel().getValue(), 'home\n');
   assert.strictEqual(created[1].editor.getModel().getValue(), 'box\n');
@@ -683,7 +678,7 @@ async function testTheSamePathOnTwoMachinesIsTwoFiles() {
     version: 'o1',
   });
   await waitFor(() => created.length === 3, 'the local file opened');
-  const local = win._testApi.openTabs().filter(t => t.isContentTab)[2];
+  const local = fileTabs(win)[2];
   win._testApi.switchToTab(local.id);
   posted.length = 0;
   created[2].editor._type('out 2\n');
@@ -821,7 +816,7 @@ function testAnActionKeepsTheMachineItWasPickedOn() {
 function testAHomeChatSendsNothingStamped() {
   const {win, posted} = boot();
   click(win, byId(win, 'explorer-refresh'));
-  showPane(win, 'meta-scm-tab');
+  showApp(win, 'source-control');
   click(win, byId(win, 'scm-refresh'));
   const stamped = posted.filter(m => m && m.machine !== undefined);
   assert.deepStrictEqual(stamped, []);
@@ -866,12 +861,9 @@ const tests = [
   ['a home chat sends nothing stamped', testAHomeChatSendsNothingStamped],
 ];
 
-const {test, report} = makeRunner();
+const {test, report} = makeRunner({windows});
 
 (async () => {
-  for (const [name, fn] of tests) {
-    await test(name, fn);
-    closeWindows();
-  }
+  for (const [name, fn] of tests) await test(name, fn);
   report('sidebarViewsFollowMachine');
 })();

@@ -62,6 +62,7 @@ code the tests FAIL fast instead of hanging CI.
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 from collections.abc import Callable, Generator
@@ -197,6 +198,8 @@ class _StallState:
         stall_first_n: Requests 1..N stall; later requests answer
             normally.  Use a huge value to stall every request.
         request_count: Number of POSTs received so far.
+        dripping: Set once a ``"header_drip"`` reply has sent its
+            partial header.
     """
 
     def __init__(self) -> None:
@@ -209,6 +212,7 @@ class _StallState:
         self.stall_first_n = 10**9
         self.request_count = 0
         self.stop = threading.Event()
+        self.dripping = threading.Event()
 
     def next_request_stalls(self) -> bool:
         with self.lock:
@@ -239,6 +243,7 @@ class _StallHandler(BaseHTTPRequestHandler):
             # fires, and no response exists yet for the stream watchdog.
             self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Pad: ")
             self.wfile.flush()
+            _STATE.dripping.set()
             while not _STATE.stop.wait(timeout=0.03):
                 try:
                     self._write_chunks([b"a"])
@@ -271,19 +276,56 @@ class _StallHandler(BaseHTTPRequestHandler):
         pass
 
 
-class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
+class _StallServer(ThreadingHTTPServer):
+    """A server whose close ends every handler before joining its thread.
+
+    server_close() joins every request thread (non-daemon handlers), so none
+    of them can still touch the shared ``_STATE`` after the next test resets
+    it.  A handler waits on ``_STATE.stop`` or on its socket; shutting the
+    accepted sockets down first ends a read of a request the client never
+    finished sending, so the join is bounded.
+    """
+
+    daemon_threads = False
+
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler]) -> None:
+        super().__init__(address, handler)
+        self.connections: list[socket.socket] = []
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """Record the accepted socket, then serve it on its own thread."""
+        self.connections.append(request)
+        super().process_request(request, client_address)
+
+    def server_close(self) -> None:
+        """Shut every accepted socket down, then close and join the handlers."""
+        for connection in self.connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:  # the handler already closed it
+                pass
+        super().server_close()
 
 
 @pytest.fixture
 def stall_server() -> Generator[str]:
     _STATE.reset()
-    server = _DaemonThreadingHTTPServer(("127.0.0.1", 0), _StallHandler)
+    server = _StallServer(("127.0.0.1", 0), _StallHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    _STATE.stop.set()
-    server.shutdown()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        _STATE.stop.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(5.0)
+
+
+def _set_when(trigger: threading.Event, target: threading.Event) -> None:
+    """Set *target* as soon as *trigger* is set, if that happens within the budget."""
+    if trigger.wait(_FAST_FAIL_BUDGET):
+        target.set()
 
 
 def _run_bounded(fn: Callable[[], Any], deadline: float = _FAST_FAIL_BUDGET) -> Any:
@@ -366,9 +408,7 @@ class TestAdapterAbortsStalledStream:
         must raise an actionable ``TimeoutError`` within seconds."""
         m = _make_model(monkeypatch, stall_server)
         outcome = _run_bounded(
-            lambda: m.generate_and_process_with_tools(
-                {}, tools_schema=[_OPENAI_FINISH_TOOL]
-            )
+            lambda: m.generate_and_process_with_tools({}, tools_schema=[_OPENAI_FINISH_TOOL])
         )
         _assert_stall_timeout_error(outcome)
 
@@ -390,9 +430,7 @@ class TestAdapterAbortsStalledStream:
         _STATE.mode = "no_headers"
         m = _make_model(monkeypatch, stall_server)
         outcome = _run_bounded(
-            lambda: m.generate_and_process_with_tools(
-                {}, tools_schema=[_OPENAI_FINISH_TOOL]
-            )
+            lambda: m.generate_and_process_with_tools({}, tools_schema=[_OPENAI_FINISH_TOOL])
         )
         _assert_stall_timeout_error(outcome)
         assert _STATE.request_count == 2
@@ -425,9 +463,14 @@ class TestAdapterAbortsStalledStream:
             finally:
                 stop_signal.set_thread_stop_event(None)
 
-        threading.Timer(0.5, stop.set).start()
-        outcome = _run_bounded(generate_under_stop, deadline=5.0)
+        stopper = threading.Thread(target=_set_when, args=(_STATE.dripping, stop), daemon=True)
+        stopper.start()
+        outcome = _run_bounded(generate_under_stop)
+        # Pressed only once the headers were trickling; without the Stop
+        # the header deadline would end the turn with a TimeoutError.
+        assert _STATE.dripping.is_set()
         assert isinstance(outcome, KeyboardInterrupt), f"expected the Stop, got {outcome!r}"
+        stopper.join(_FAST_FAIL_BUDGET)
 
     def test_ping_only_stream_times_out_fast(
         self, monkeypatch: pytest.MonkeyPatch, stall_server: str
@@ -439,9 +482,7 @@ class TestAdapterAbortsStalledStream:
         _STATE.mode = "ping_only"
         m = _make_model(monkeypatch, stall_server)
         outcome = _run_bounded(
-            lambda: m.generate_and_process_with_tools(
-                {}, tools_schema=[_OPENAI_FINISH_TOOL]
-            )
+            lambda: m.generate_and_process_with_tools({}, tools_schema=[_OPENAI_FINISH_TOOL])
         )
         _assert_stall_timeout_error(outcome)
 
@@ -462,9 +503,7 @@ class TestAdapterAbortsStalledStream:
             thinking_callback=thinking_events.append,
         )
         outcome = _run_bounded(
-            lambda: m.generate_and_process_with_tools(
-                {}, tools_schema=[_OPENAI_FINISH_TOOL]
-            )
+            lambda: m.generate_and_process_with_tools({}, tools_schema=[_OPENAI_FINISH_TOOL])
         )
         _assert_stall_timeout_error(outcome)
         assert "Let me think…" in "".join(tokens)
@@ -478,9 +517,7 @@ class TestAdapterAbortsStalledStream:
         m = _make_model(monkeypatch, stall_server)
         before = [dict(msg) for msg in m.conversation]
         outcome = _run_bounded(
-            lambda: m.generate_and_process_with_tools(
-                {}, tools_schema=[_OPENAI_FINISH_TOOL]
-            )
+            lambda: m.generate_and_process_with_tools({}, tools_schema=[_OPENAI_FINISH_TOOL])
         )
         _assert_stall_timeout_error(outcome)
         assert m.conversation == before

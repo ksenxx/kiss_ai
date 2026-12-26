@@ -6,40 +6,39 @@
 
 ``_park_until_stopped`` skips the idle ping while a call is in flight,
 but a call that starts AFTER the ping was sent and before the server
-answers it is not protected: a server busy in that call's sync handler
-cannot answer, the ping times out, and the session is unwound under the
-live call.  A ping that times out while a call is in flight is now
+answers it is not protected: a server busy in a sync handler cannot
+answer, the ping times out, and the session is unwound under the live
+call.  A ping that times out while a call is in flight is now
 inconclusive (the server is busy, not dead) and the task keeps parking;
 a dead server is caught by the call's own timeout.
 
-Real FastMCP stdio subprocess, real signals.  The server is paused with
-SIGSTOP and its stdin is copied to a file by ``tee``, so the test SEES
-the ping request go out (unanswerable) before it starts the call, and
-sees the call request go out before the ping deadline: the interleaving
-is observed, not assumed.
+Real FastMCP stdio subprocess, no signal and no pid.  The server's loop
+is kept busy by a handler that returns once the test creates a file; it
+is called on the session itself, past the manager, so the manager counts
+no call in flight and its health loop pings a server that cannot answer.
+The loop thread is held as the deadline of that ping fires, the manager's
+call is leased while it is held, and only then is the timeout decided:
+the interleaving is placed, not left to the scheduler.
 """
 
 from __future__ import annotations
 
-import os
-import signal
+import asyncio
 import sys
 import threading
-import time
-from collections.abc import Iterator
+from asyncio.timeouts import Timeout
+from functools import partial
 from pathlib import Path
-
-import pytest
+from typing import Any
 
 from kiss.agents.sorcar.mcp_servers import MCPManager, MCPServerConfig, _connection_key
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.pause import Pause, Pauses
 
 _SERVER_SCRIPT = '''
-import os, sys
+import os, time
 
 from mcp.server.fastmcp import FastMCP
-
-open(sys.argv[1], "w").write(str(os.getpid()))
 
 mcp = FastMCP("psrv")
 
@@ -50,96 +49,116 @@ def add(a: int, b: int) -> int:
     return a + b
 
 
+@mcp.tool()
+async def busy_until(path: str) -> str:
+    """Keep the server's loop busy, no request answered, until *path* exists."""
+    deadline = time.monotonic() + 120  # a server whose test died frees itself
+    while not os.path.exists(path) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return "free"
+
+
 if __name__ == "__main__":
     mcp.run()
 '''
 
-_HEALTH_INTERVAL = 0.5
+_HEALTH_INTERVAL = 3.0  # also the ping timeout
 
 
-@pytest.fixture
-def real_stdin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
-    """Give ``sys.stdin`` and the MCP errlog real descriptors (as test_mcp_connection_lifecycle)."""
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
+class _HealthLoop:
+    """What the health loop on *loop_thread* does, noted at the waits it starts.
+
+    Its two methods are matchers of a :class:`Pause`, run on the entering thread.
+    """
+
+    def __init__(self, loop_thread: threading.Thread) -> None:
+        self._loop_thread = loop_thread
+        self._pinging = False  # the wait the loop is in is a ping's, not a park
+        self._ping_expired = False
+        self.parked_busy = threading.Event()  # parked again after a ping that expired
+
+    def starts_wait(self, frame_locals: dict[str, Any]) -> bool:
+        """Note the wait the loop starts, a ping or a park; never hold it.
+
+        A park that follows the expired ping is the busy branch: a ping
+        that times out with no call in flight raises instead.
+        """
+        if threading.current_thread() is self._loop_thread:
+            awaited = getattr(frame_locals.get("fut"), "__qualname__", "")
+            if awaited == "ClientSession.send_ping":
+                self._pinging = True
+            elif awaited == "Event.wait":
+                self._pinging = False
+                if self._ping_expired:
+                    self.parked_busy.set()
+        return False
+
+    def ping_expires(self, _frame_locals: dict[str, Any]) -> bool:
+        """Hold the loop thread as the deadline of its outstanding ping fires."""
+        if threading.current_thread() is self._loop_thread and self._pinging:
+            self._ping_expired = True
+            return True
+        return False
 
 
-def _wait_for_pid_file(pid_file: Path, timeout: float = 30) -> int:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            return int(pid_file.read_text())
-        except (OSError, ValueError):
-            time.sleep(0.05)
-    raise AssertionError(f"server never wrote {pid_file}")
+def _leased(conn: Any) -> bool:
+    """Whether the manager counts a call in flight on *conn*."""
+    return bool(conn.in_flight == 1)
 
 
-def _wait_for_request(stdin_copy: Path, method: str, timeout: float = 30) -> None:
-    """Block until a JSON-RPC request with *method* was written to the server's stdin."""
-    needle = f'"method":"{method}"'
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            if needle in stdin_copy.read_text(encoding="utf-8").replace(" ", ""):
-                return
-        except OSError:
-            pass
-        time.sleep(0.01)
-    raise AssertionError(f"no {method} request reached the server's stdin within {timeout}s")
+def _add(manager: MCPManager, key: str, answer: list[str]) -> None:
+    """Call the server's ``add`` through the manager, as an agent's tool call does."""
+    answer.append(manager.call_tool(key, "add", {"a": 1, "b": 2}))
 
 
-@posix_only("the server is paused with SIGSTOP; stdin is copied with tee")
 def test_a_ping_outstanding_when_a_call_starts_does_not_tear_down_the_session(
     tmp_path: Path, real_stdin: None,
 ) -> None:
-    """Observed order: ping sent to a paused server; call sent; ping deadline; server resumed."""
+    """Placed order: ping unanswered; its deadline fires; call leased; timeout decided."""
     script = tmp_path / "psrv.py"
     script.write_text(_SERVER_SCRIPT, encoding="utf-8")
-    pid_file = tmp_path / "pid"
-    stdin_copy = tmp_path / "stdin_copy.jsonl"
+    free = tmp_path / "free"
     config = MCPServerConfig(
-        name="psrv", transport="stdio", command="sh",
-        args=("-c", 'exec tee "$1" | exec "$2" "$3" "$4"', "psrv",
-              str(stdin_copy), sys.executable, str(script), str(pid_file)),
+        name="psrv", transport="stdio", command=sys.executable, args=(str(script),),
     )
     key = _connection_key(config)
     manager = MCPManager(
         idle_timeout_s=3600, max_connections=2, health_interval_s=_HEALTH_INTERVAL,
     )
-    pid = None
+    answer: list[str] = []
+    caller = threading.Thread(target=_add, args=(manager, key, answer), daemon=True)
+    health = _HealthLoop(manager._thread)
+    # vars(): the type stubs do not declare the private deadline callback.
+    expiry = Pause(vars(Timeout)["_on_timeout"].__code__, health.ping_expires)
     try:
-        conn = manager.connect(config)
-        assert conn.session is not None, conn.error
-        pid = _wait_for_pid_file(pid_file)
-        os.kill(pid, signal.SIGSTOP)  # from here on no request is answered
-        _wait_for_request(stdin_copy, "ping")  # the idle ping is outstanding
-        answer: list[str] = []
-        caller = threading.Thread(
-            target=lambda: answer.append(manager.call_tool(key, "add", {"a": 1, "b": 2})),
-            daemon=True,
-        )
-        caller.start()
-        _wait_for_request(stdin_copy, "tools/call")  # the call is in flight
-        time.sleep(_HEALTH_INTERVAL + 0.5)  # the outstanding ping has timed out by now
-        os.kill(pid, signal.SIGCONT)
+        with Pauses(expiry, Pause(asyncio.wait_for.__code__, health.starts_wait)):
+            conn = manager.connect(config)
+            assert conn.session is not None, conn.error
+            # Past the manager: nothing is in flight for it, so its health loop pings.
+            busy = asyncio.run_coroutine_threadsafe(
+                conn.session.call_tool("busy_until", {"path": str(free)}), manager._loop,
+            )
+            assert expiry.paused.wait(30), "no ping of the busy server expired"
+            caller.start()
+            assert wait_for(partial(_leased, conn)), "the call never leased the connection"
+            expiry.release()  # the timeout is decided with the call in flight
+            assert health.parked_busy.wait(30), (
+                f"the ping timeout unwound the session: {conn.error}"
+            )
+            assert not expiry.expired, "the timeout was decided before the call was leased"
+        free.touch()
         caller.join(timeout=60)
         assert not caller.is_alive(), "the in-flight call was stranded by the ping timeout"
         assert answer == ["3"], f"the in-flight call was broken by the ping: {answer}"
+        assert not busy.result(timeout=30).isError
         assert not conn.error, conn.error
         assert conn.session is not None, "the busy connection was torn down"
         assert manager._connections.get(key) is conn
         assert manager.call_tool(key, "add", {"a": 2, "b": 2}) == "4"
     finally:
-        if pid is not None:
-            try:
-                os.kill(pid, signal.SIGCONT)
-            except OSError:
-                pass
-        manager.shutdown()
+        free.touch()  # a failed run frees the server too
+        try:
+            manager.shutdown()
+        finally:
+            if caller.ident is not None:
+                caller.join(timeout=10)

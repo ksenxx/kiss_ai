@@ -51,10 +51,13 @@ class TestH9AutocompleteNonBlocking(unittest.TestCase):
 
         broadcasts: list[dict] = []
         lock = threading.Lock()
+        populated = threading.Event()
 
         def capture(msg: dict[str, Any]) -> None:
             with lock:
                 broadcasts.append(dict(msg))
+            if msg.get("type") == "files" and not msg.get("loading"):
+                populated.set()
 
         server = AgentServer()
         server.printer.broadcast = capture  # type: ignore[method-assign, assignment]
@@ -62,27 +65,33 @@ class TestH9AutocompleteNonBlocking(unittest.TestCase):
         server._file_index.stop()
         registry = FileIndexRegistry(home=str(tmpdir / "home"), cache_dir=tmpdir / "cache")
         server._file_index = registry
+        # Park the worker: it builds ``other_root`` and then blocks in
+        # the callback until the gate opens, so a build of ``work_dir``
+        # cannot start before that.
+        worker_parked = threading.Event()
+        gate = threading.Event()
+        gate_timed_out: list[bool] = []
+
+        def park_worker() -> None:
+            worker_parked.set()
+            if not gate.wait(timeout=60):
+                gate_timed_out.append(True)
+
+        command = threading.Thread(
+            target=server._handle_command,
+            args=({"type": "getFiles", "prefix": "a", "workDir": str(work_dir)},),
+            daemon=True,
+        )
         try:
-            # Park the worker: it builds ``other_root`` and then blocks in
-            # the callback until the gate opens, so a build of ``work_dir``
-            # cannot start before that.
-            worker_parked = threading.Event()
-            gate = threading.Event()
-
-            def park_worker() -> None:
-                worker_parked.set()
-                gate.wait(timeout=10)
-
             registry.ensure(str(other_root), park_worker)
             self.assertTrue(worker_parked.wait(5.0), "worker never reached the gate")
 
-            t0 = time.monotonic()
-            server._handle_command(
-                {"type": "getFiles", "prefix": "a", "workDir": str(work_dir)},
-            )
-            dt = time.monotonic() - t0
-            self.assertLess(dt, 0.5,
-                            f"getFiles blocked for {dt:.2f}s while the index worker was busy")
+            # A handler that waited for the worker would stay parked
+            # until the gate opens, which only this thread does.
+            command.start()
+            command.join(timeout=10)
+            self.assertFalse(command.is_alive(), "getFiles blocked on the busy index worker")
+            self.assertFalse(gate_timed_out, "the gate opened on its own timeout")
             with lock:
                 seen = list(broadcasts)
             self.assertEqual(len(seen), 1, f"expected only the loading placeholder; got {seen}")
@@ -92,22 +101,16 @@ class TestH9AutocompleteNonBlocking(unittest.TestCase):
             self.assertEqual(seen[0]["prefix"], "a")
 
             gate.set()
-            deadline = time.monotonic() + 5.0
-            populated: list[dict] = []
-            while time.monotonic() < deadline and not populated:
-                with lock:
-                    populated = [
-                        m for m in broadcasts
-                        if m["type"] == "files" and not m.get("loading")
-                    ]
-                time.sleep(0.01)
-            self.assertEqual(
-                len(populated), 1,
-                f"no populated reply after the gate opened: {broadcasts}",
-            )
-            self.assertEqual(populated[0]["prefix"], "a")
-            self.assertEqual([f["text"] for f in populated[0]["files"]], ["./a.py"])
+            self.assertTrue(populated.wait(10), f"no populated reply: {broadcasts}")
+            with lock:
+                replies = [m for m in broadcasts if m["type"] == "files" and not m.get("loading")]
+            self.assertEqual(len(replies), 1, replies)
+            self.assertEqual(replies[0]["prefix"], "a")
+            self.assertEqual([f["text"] for f in replies[0]["files"]], ["./a.py"])
         finally:
+            gate.set()
+            if command.ident is not None:  # started
+                command.join(timeout=10)
             registry.stop()
             shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -179,30 +182,31 @@ class TestM4AwaitUserResponseEmptyQueue(unittest.TestCase):
     wait method must raise ``KeyboardInterrupt`` instead of looping forever."""
 
     def test_returns_promptly_when_queue_is_none(self) -> None:
-        from kiss.server import task_runner as tr
+        from kiss.tests.server.conftest import make_capturing_server
 
-        class FakePrinter:
-            class TL:
-                pass
-            _thread_local = TL()
-            _lock = threading.Lock()
-            _subscribers: dict[str, set[str]] = {}
+        server, _ = make_capturing_server()
+        stop = threading.Event()
+        raised: list[BaseException] = []
 
-        class FakeServer(tr._TaskRunnerMixin):
-            def __init__(self) -> None:
-                self.printer = FakePrinter()  # type: ignore[assignment]
-                self.printer._thread_local.stop_event = threading.Event()
-                self.printer._thread_local.task_id = "ghost-tab"
-                self._state_lock = threading.RLock()
+        def wait_for_answer() -> None:
+            # A task thread: the stop event is thread-local.
+            server.printer._thread_local.stop_event = stop
+            try:
+                server._await_user_response(None)
+            except BaseException as exc:
+                raised.append(exc)
 
-        srv = FakeServer()
-        t0 = time.time()
-        with self.assertRaises(KeyboardInterrupt):
-            srv._await_user_response(None)
-        dt = time.time() - t0
-        self.assertLess(dt, 1.0,
-                        f"_await_user_response took {dt:.2f}s with no queue — "
-                        "must raise immediately, not loop")
+        worker = threading.Thread(target=wait_for_answer, daemon=True)
+        worker.start()
+        try:
+            worker.join(timeout=10)
+            self.assertFalse(worker.is_alive(), "the wait looped with no answer queue")
+        finally:
+            stop.set()
+            worker.join(timeout=10)
+        self.assertEqual(len(raised), 1, raised)
+        self.assertIsInstance(raised[0], KeyboardInterrupt)
+        self.assertIn("answer queue is missing", str(raised[0]))
 
 
 

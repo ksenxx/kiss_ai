@@ -39,13 +39,23 @@ def _wt(i: int) -> GitWorktree:
     )
 
 
-def _grow_and_shrink(agent: SorcarAgent, stop: threading.Event) -> None:
-    """Task thread: isolate one more repository, then retire one, repeatedly."""
+def _grow_and_shrink(
+    agent: SorcarAgent, stop: threading.Event, mutated: threading.Event,
+    errors: list[BaseException],
+) -> None:
+    """Task thread: isolate one more repository, then retire one, repeatedly.
+
+    Sets *mutated* after the first store and pop; an exception goes to *errors*.
+    """
     i = _RESIDENT
-    while not stop.is_set():
-        i += 1
-        agent._wts[Path(f"/repo{i}")] = _wt(i)
-        agent._wts.pop(Path(f"/repo{i}"), None)
+    try:
+        while not stop.is_set():
+            i += 1
+            agent._wts[Path(f"/repo{i}")] = _wt(i)
+            agent._wts.pop(Path(f"/repo{i}"), None)
+            mutated.set()
+    except BaseException as exc:  # noqa: BLE001 — relayed to the test thread
+        errors.append(exc)
 
 
 def test_worktree_readers_survive_concurrent_wts_mutation(tmp_path: Path) -> None:
@@ -54,21 +64,28 @@ def test_worktree_readers_survive_concurrent_wts_mutation(tmp_path: Path) -> Non
     for i in range(_RESIDENT):
         agent._wts[Path(f"/repo{i}")] = _wt(i)
     first = agent._wts[Path("/repo0")]
-    stop = threading.Event()
-    writer = threading.Thread(target=_grow_and_shrink, args=(agent, stop), daemon=True)
+    stop, mutated = threading.Event(), threading.Event()
+    errors: list[BaseException] = []
+    writer = threading.Thread(
+        target=_grow_and_shrink, args=(agent, stop, mutated, errors), daemon=True,
+    )
     old_interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
     try:
         writer.start()
-        for _ in range(_ROUNDS):
-            # work_dir is outside every worktree: ``_wt`` scans them all.
-            assert agent._wt is first
-            assert "kiss/wt-0" in agent._live_worktree_branches()
-            state = agent._continuation_state()
-            assert "- Active worktree (unmerged" in state
-            assert str(first.wt_dir) in state
+        try:
+            assert mutated.wait(10), f"the writer never mutated _wts: {errors}"
+            for _ in range(_ROUNDS):
+                # work_dir is outside every worktree: ``_wt`` scans them all.
+                assert agent._wt is first
+                assert "kiss/wt-0" in agent._live_worktree_branches()
+                state = agent._continuation_state()
+                assert "- Active worktree (unmerged" in state
+                assert str(first.wt_dir) in state
+        finally:
+            stop.set()
+            writer.join(timeout=10)
     finally:
-        stop.set()
-        writer.join(timeout=10)
         sys.setswitchinterval(old_interval)
     assert not writer.is_alive()
+    assert errors == []

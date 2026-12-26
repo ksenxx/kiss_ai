@@ -19,28 +19,28 @@
 // browserTab.js; the coalescing assertion guards what must stay.
 
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
 const {JSDOM} = require('jsdom');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {MEDIA, queueRaf} = require('./simplify2_harness');
+const {mountBrowserTab, queueRaf} = require('./simplify2_harness');
+const {freezeClock} = require('./history_helpers');
 
-const {test, report} = makeRunner();
+// Each case's window, closed when the case ends.
+const windows = [];
+const {test, report} = makeRunner({windows});
+
+// The view's clock stays here: two presses are one double click within
+// 400 ms of it, which a slow run must not turn into two single clicks.
+const FROZEN_NOW_MS = 1_700_500_000_000;
 
 function makeView() {
   const dom = new JSDOM('<!DOCTYPE html><body></body>', {
     runScripts: 'outside-only',
   });
   const win = dom.window;
+  windows.push(win);
+  freezeClock(win, FROZEN_NOW_MS);
   const {frames, run: runFrames} = queueRaf(win);
-  win.eval(fs.readFileSync(path.join(MEDIA, 'browserTab.js'), 'utf8'));
-  const sent = [];
-  const view = win.BrowserTabView.create('tab-1', {
-    send: msg => sent.push(JSON.parse(JSON.stringify(msg))),
-  });
-  win.document.body.appendChild(view.el);
-  const screen = view.el.querySelector('.browser-screen');
-  return {win, view, sent, screen, frames, runFrames};
+  return {win, ...mountBrowserTab(win), frames, runFrames};
 }
 
 function pointer(win, screen, type, x, y, buttons, button) {
@@ -586,10 +586,7 @@ async function main() {
   report('audit1101_W6_browser_pointer_order');
 }
 
-main().then(
-  () => process.exit(0),
-  err => {
-    console.error(err);
-    process.exit(1);
-  },
-);
+main().catch(err => {
+  console.error(err);
+  process.exit(1);
+});

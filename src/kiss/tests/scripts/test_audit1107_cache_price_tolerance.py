@@ -304,7 +304,12 @@ def test_long_prompt_audio_bills_at_the_tier_rate(
 
 
 def test_uplift_scales_an_explicit_audio_rate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A long-context uplift scales a registered audio rate like the text rate."""
+    """A long-context uplift scales a registered audio rate like the text rate.
+
+    The entry stands under a name of the Gemini 3.1 Pro family, whose
+    prompts over 200K tokens bill at 2x the input and 1.5x the output rate.
+    """
+    name = "gemini-3.1-pro-audit1107-uplift-audio"
     info = model_info.ModelInfo(
         200_000,
         2.0,
@@ -315,13 +320,12 @@ def test_uplift_scales_an_explicit_audio_rate(monkeypatch: pytest.MonkeyPatch) -
         audio_input_price_per_million=4.0,
         audio_output_price_per_million=20.0,
     )
-    monkeypatch.setitem(model_info.MODEL_INFO, "audit1107-uplift-audio", info)
-    monkeypatch.setattr(model_info, "_long_context_uplift", lambda _name: (200_000, 2.0, 1.5))
+    monkeypatch.setitem(model_info.MODEL_INFO, name, info)
+    assert model_info.calculate_cost(name, 0, 0, num_audio_input_tokens=300_000) == pytest.approx(
+        0.3 * 8.0
+    )
     assert model_info.calculate_cost(
-        "audit1107-uplift-audio", 0, 0, num_audio_input_tokens=300_000
-    ) == pytest.approx(0.3 * 8.0)
-    assert model_info.calculate_cost(
-        "audit1107-uplift-audio",
+        name,
         100_000,
         0,
         num_audio_input_tokens=150_000,

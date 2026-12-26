@@ -31,15 +31,10 @@ import yaml
 
 from kiss.agents.sorcar import cron_agent, persistence
 from kiss.agents.sorcar.cron_agent import cron_job, load_jobs, running_job_ids, tick
-from kiss.tests.persistence_helpers import use_home
-
-
-@pytest.fixture(autouse=True)
-def _isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Point KISS_HOME at a per-test temp dir so the job store is isolated."""
-    use_home(monkeypatch, tmp_path)
-    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
-    return tmp_path
+from kiss.tests.agents.sorcar.test_cron_agent import (
+    _isolated_kiss_home,  # noqa: F401  (an autouse fixture)
+)
+from kiss.tests.conftest import is_root
 
 
 def _wait_until_idle() -> None:
@@ -85,7 +80,8 @@ def test_one_shot_whose_claim_cannot_be_saved_never_runs_twice(tmp_path: Path) -
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32", reason="chmod cannot make a directory unwritable on Windows"
+    sys.platform == "win32" or is_root(),
+    reason="chmod cannot make a directory unwritable on Windows, nor to root",
 )
 def test_run_now_that_cannot_claim_the_job_starts_nothing(tmp_path: Path) -> None:
     """Run now started the job's thread before the job was claimed: when the claim then
@@ -101,7 +97,10 @@ def test_run_now_that_cannot_claim_the_job_starts_nothing(tmp_path: Path) -> Non
         f"print(apply_job_action('run_now', {job_id!r}))"
     )
     jobs = load_jobs()
-    jobs[0]["command"] = f"{shlex.quote(sys.executable)} -c {shlex.quote(again)} >> {runs}"
+    jobs[0]["command"] = (
+        f"{shlex.quote(sys.executable)} -c {shlex.quote(again)}"
+        f" >> {shlex.quote(runs.as_posix())}"
+    )
     cron_agent.save_jobs(jobs)
     cron_agent._runs_dir().mkdir()
     cron_agent._output_dir().mkdir()
@@ -110,10 +109,10 @@ def test_run_now_that_cannot_claim_the_job_starts_nothing(tmp_path: Path) -> Non
     try:
         with pytest.raises(PermissionError):
             cron_agent.apply_job_action("run_now", job_id)
-        _wait_until_idle()
-        assert not runs.exists(), "the job ran although it could not be claimed"
     finally:
         cron_dir.chmod(0o700)
+        _wait_until_idle()  # no run outlives the test, even one that should not have started
+    assert not runs.exists(), "the job ran although it could not be claimed"
     # The directory is writable again: the job runs, claimed by then.
     assert cron_agent.apply_job_action("run_now", job_id) == ""
     _wait_until_idle()

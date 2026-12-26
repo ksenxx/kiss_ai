@@ -6,14 +6,14 @@
 
 Spin up a real :class:`kiss.server.web_server.RemoteAccessServer` on a
 loopback local endpoint and drive ``kiss.server.sorcar.run``
-against it.  The only replaced boundary is the LLM itself: the
-per-session executor's :meth:`kiss.core.kiss_agent.KISSAgent.run` is
-swapped for a stub that records the ``tools`` it was handed, so the
-daemon's full run pipeline — ``run`` command dispatch → worker thread →
-SEA overrides → ``ChatSorcarAgent.run`` →
+against it.  The only stand-in is the LLM itself: a loopback model
+server (:class:`RecordingModel`) answers the real per-session executor
+(:meth:`kiss.core.kiss_agent.KISSAgent.run`) and records the ``tools``
+its requests offer, so the daemon's full run pipeline — ``run`` command
+dispatch → worker thread → SEA overrides → ``ChatSorcarAgent.run`` →
 ``SorcarAgent.perform_task`` tool assembly →
-``RelentlessAgent.perform_task``'s ``finish`` prepend — executes for
-real without any model API calls.
+``RelentlessAgent.perform_task``'s ``finish`` prepend → the executor's
+model loop — executes for real without any model API calls.
 
 Contract under test: without a SEA, or with one defining
 ``tools()``, the agent gets the built-in basic toolset (plus the
@@ -27,135 +27,121 @@ ignored.
 
 from __future__ import annotations
 
-import asyncio
-import json
-import shutil
-import tempfile
 import textwrap
 import threading
 import unittest
-import uuid
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from kiss.agents.sorcar import local_endpoint
 from kiss.agents.sorcar import persistence as _persistence
-from kiss.core import user_config
 from kiss.core.kiss_agent import KISSAgent
-from kiss.core.kiss_error import KISSError
 from kiss.server import sorcar
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import init_repo
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    LocalDaemonTestCase,
+    StandInModelServer,
+    finish_response,
+    request_text,
+    tool_call_response,
+    tool_names,
+)
+from kiss.tests.server.pause import Pause
+
+# Text of the failed-session summarizer's prompt, and the summary the stand-in writes for it.
+_DIGEST_MARK = "scripted digest of the ended session"
+_PROGRESS = "prior progress"
 
 
-class DaemonRunApiHarness(unittest.TestCase):
+class RecordingModel:
+    """The stand-in model of a suite's real runs: records the agent's requests, ends every session.
+
+    Every request is in ``received``, in order of arrival.
+    A request that offers tools is a task executor's (``executor_requests``)
+    or, when its prompt carries the hand-off digest, the failed-session
+    summarizer's (``summarizer_requests``).  Any other request is a side
+    call of the daemon (classifier, commit message, follow-up proposer)
+    and gets an empty answer.
+
+    The executor's first replies make the tool calls of ``script``, one per
+    request, before it finishes.  With ``overflow_call`` set, the first
+    executor session makes that tool call twice and the second reply reports
+    a prompt past the model's context limit: the session ends there and the
+    summarizer hands its progress to a second session, which finishes.  While
+    ``release`` is an
+    unset event, no request is answered.
+    """
+
+    def __init__(self) -> None:
+        self.script: list[tuple[str, dict[str, Any]]] = []
+        self.overflow_call: tuple[str, dict[str, Any]] | None = None
+        self.release: threading.Event | None = None
+        self.received: list[dict[str, Any]] = []
+        self.executor_requests: list[dict[str, Any]] = []
+        self.summarizer_requests: list[dict[str, Any]] = []
+
+    def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Answer one model request (see the class docstring)."""
+        self.received.append(request)
+        if self.release is not None:
+            self.release.wait(timeout=60)
+        if not tool_names(request):
+            return finish_response()
+        text = request_text(request)
+        if _DIGEST_MARK in text:
+            self.summarizer_requests.append(request)
+            return tool_call_response("finish", {"result": _PROGRESS})
+        self.executor_requests.append(request)
+        if len(self.executor_requests) <= len(self.script):
+            return tool_call_response(*self.script[len(self.executor_requests) - 1])
+        if self.overflow_call is None or _PROGRESS in text:
+            return finish_response("agent ok")
+        reply = tool_call_response(*self.overflow_call)
+        if len(self.executor_requests) == 2:
+            reply["usage"]["prompt_tokens"] = 100_000
+        return reply
+
+
+class DaemonRunApiHarness(LocalDaemonTestCase):
     """Shared real-daemon harness for ``sorcar.run`` end-to-end suites.
 
-    Owns the temporary repo + local daemon lifecycle, the recording
-    executor-LLM stub, and the raw local-connection ``run`` driver.  Test suites
-    (this module's ``append_basic_tools`` tests, the
-    ``append_to_system_prompt``/``append_to_prompt`` tests in
+    The isolated home and the local daemon's lifecycle are
+    :class:`LocalDaemonTestCase`'s (its cleanups join the task threads,
+    stop the daemon and only then restore the home); this class adds
+    the stand-in model every run's real executor talks to (the daemon's
+    default model is a loopback :class:`RecordingModel`), the recorder
+    of what the real executor's sessions are entered with and the raw
+    local-connection ``run`` driver.  Test suites (this module's ``append_basic_tools``
+    tests, the ``append_to_system_prompt``/``append_to_prompt`` tests in
     ``test_append_to_prompts``) subclass it and add only test methods.
     """
 
+    home_prefix = "sorcar_append_basic_"
+    #: False for a suite whose runs name a model endpoint of their own: its
+    #: daemon keeps the catalog's default model.
+    stand_in_default_model = True
+    recording_model: RecordingModel
+    model_server: StandInModelServer
+
     def setUp(self) -> None:
+        self._calls: list[dict[str, Any]] | None = None
+        if self.stand_in_default_model:
+            # Started before the daemon, so it outlives the task threads joined at cleanup.
+            self.recording_model = RecordingModel()
+            self.model_server = StandInModelServer(self.recording_model)
+            self.addCleanup(self.model_server.stop)
+        super().setUp()
+        if self.stand_in_default_model:
+            self.home.write_config(
+                last_model=STANDIN_MODEL,
+                custom_endpoint=self.model_server.url,
+                custom_api_key="kiss-test",
+            )
         # Resolved: macOS mkdtemp returns a symlinked /var/... path while
         # the worktree machinery canonicalizes the repo, so un-resolved
         # paths break startswith checks.
-        self.tmpdir = str(
-            Path(tempfile.mkdtemp(prefix="sorcar_append_basic_")).resolve()
-        )
-        self.endpoint_file = str(Path(self.tmpdir) / "sorcar-local.json")
-        self.repo = str(Path(self.tmpdir) / "repo")
-        Path(self.repo).mkdir(parents=True, exist_ok=True)
-        init_repo(self.repo)
-
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved_persistence = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
-        self._saved_config_override = (
-            vars(user_config).get("CONFIG_DIR"),
-            vars(user_config).get("CONFIG_PATH"),
-        )
-        user_config.CONFIG_DIR = kiss_dir
-        user_config.CONFIG_PATH = kiss_dir / "config.json"
-
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True,
-        )
-        self.loop_thread.start()
-        self.server = RemoteAccessServer(
-            local_endpoint_file=self.endpoint_file, work_dir=self.repo,
-        )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_private_async(), self.loop,
-        ).result(timeout=30)
-
-        self._original_executor_run = KISSAgent.run
-
-    def tearDown(self) -> None:
-        cast(Any, KISSAgent).run = self._original_executor_run
-        from kiss.server import agent_state
-
-        for state in agent_state.snapshot():
-            if state.agent is not None and state.agent._wt_pending:
-                try:
-                    state.agent.discard()
-                except Exception:  # pragma: no cover — best-effort cleanup
-                    pass
-        agent_state.agent_states.clear()
-
-        async def _shutdown() -> None:
-            ws_server = self.server._ws_server
-            if ws_server is not None:
-                ws_server.close()
-                await ws_server.wait_closed()
-            local_endpoint.remove_endpoint_if_owned(
-                self.server._local_endpoint_file, self.server._local_token,
-            )
-            pending = [
-                t for t in asyncio.all_tasks()
-                if t is not asyncio.current_task()
-            ]
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-
-        try:
-            asyncio.run_coroutine_threadsafe(
-                _shutdown(), self.loop,
-            ).result(timeout=5)
-        except Exception:
-            pass
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-
-        close_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_persistence
-        saved_dir, saved_path = self._saved_config_override
-        if saved_dir is None:
-            if "CONFIG_DIR" in vars(user_config):
-                delattr(user_config, "CONFIG_DIR")
-        else:
-            user_config.CONFIG_DIR = saved_dir
-        if saved_path is None:
-            if "CONFIG_PATH" in vars(user_config):
-                delattr(user_config, "CONFIG_PATH")
-        else:
-            user_config.CONFIG_PATH = saved_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.tmpdir = str(Path(self.tmpdir).resolve())
+        self.repo = str(Path(self.repo).resolve())
+        self.start_daemon()
 
     def _write_py(self, name: str, content: str) -> str:
         """Write a Python file under the test tmpdir and return its path.
@@ -171,19 +157,15 @@ class DaemonRunApiHarness(unittest.TestCase):
         path.write_text(textwrap.dedent(content))
         return str(path)
 
-    def _install_executor_stub(
-        self,
-        calls: list[dict[str, Any]],
-        fail_first_executor: bool = False,
-    ) -> None:
-        """Swap the executor LLM loop for a stub recording its tool names.
+    def _record_sessions(self, calls: list[dict[str, Any]]) -> None:
+        """Record in *calls* what every agentic session of the real agent is entered with.
 
-        ``RelentlessAgent.perform_task`` creates a fresh
-        :class:`KISSAgent` per sub-session and hands it the fully
-        assembled ``tools`` list — the exact list this suite must
-        assert on — so the stub replaces that executor's ``run`` and
-        everything above it (``SorcarAgent.perform_task`` included)
-        executes for real.
+        The entry of the real :meth:`KISSAgent.run` is watched for the
+        rest of the test (nothing is replaced) and the session then runs
+        on the stand-in model.  ``RelentlessAgent.perform_task`` creates a
+        fresh :class:`KISSAgent` per sub-session and hands it the fully
+        assembled ``tools`` list, the exact list a suite asserts on.  A
+        later call only names the list the next sessions are recorded in.
 
         Args:
             calls: List receiving, per agentic ``KISSAgent.run``
@@ -192,85 +174,40 @@ class DaemonRunApiHarness(unittest.TestCase):
                 task-executor calls carry ``task_description``, the
                 failure-path trajectory summarizer carries
                 ``digest``), the call's ``system_prompt``,
-                and the ``llm_call_hook`` / ``tool_call_hook``
+                the ``bash_work_dir`` the built-in ``Bash`` tool is bound
+                to (``None`` without one), and the ``llm_call_hook`` / ``tool_call_hook``
                 callables handed to the session (``None`` when the
                 run carries no SEA hook).
-            fail_first_executor: When True, the FIRST task-executor
-                session raises a retryable :class:`KISSError` after
-                two steps, driving ``RelentlessAgent.perform_task``
-                into its failed-session summarizer branch before the
-                second session succeeds.
         """
+        if self._calls is None:
+            self.enterContext(Pause(KISSAgent.run.__code__, self._noted_session))
+        self._calls = calls
 
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                # The daemon runs one-shot non-agentic ``KISSAgent``
-                # sessions off the task thread — e.g. the follow-up
-                # proposer AFTER the task's status ended.  Answer them
-                # with the empty-fallback response WITHOUT touching the
-                # recording list: a non-empty answer would make the
-                # proposer's daemon thread persist chat events into the
-                # test's SQLite database while ``tearDown`` is closing
-                # it and deleting the temp tree (a reproducible native
-                # crash), and recording would let a straggler thread
-                # contaminate a later test's ``calls`` list.
-                return ""
-            arguments = dict(kwargs.get("arguments") or {})
-            tools = kwargs.get("tools") or []
-            calls.append({
-                "tool_names": [
-                    getattr(t, "__name__", "?") for t in tools
-                ],
-                "arguments": arguments,
-                "system_prompt": str(kwargs.get("system_prompt") or ""),
-                "llm_call_hook": kwargs.get("llm_call_hook"),
-                "tool_call_hook": kwargs.get("tool_call_hook"),
+    def _noted_session(self, frame_locals: dict[str, Any]) -> bool:
+        """Note what an agentic session is entered with and let it go on: a *matching* of ``Pause``.
+
+        A one-shot side call of the daemon (not agentic: the follow-up
+        proposer after the task's end, say) is not recorded: its thread
+        may be a straggler of an earlier test.
+        """
+        if frame_locals["is_agentic"]:
+            tools = frame_locals["tools"] or []
+            bash = next((t for t in tools if getattr(t, "__name__", "") == "Bash"), None)
+            assert self._calls is not None
+            self._calls.append({
+                "tool_names": [getattr(t, "__name__", "?") for t in tools],
+                "arguments": dict(frame_locals["arguments"] or {}),
+                "system_prompt": frame_locals["system_prompt"],
+                "bash_work_dir": getattr(getattr(bash, "__self__", None), "work_dir", None),
+                "llm_call_hook": frame_locals["llm_call_hook"],
+                "tool_call_hook": frame_locals["tool_call_hook"],
             })
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0001
-            if "task_description" not in arguments:
-                # The failed-session trajectory summarizer.
-                self_agent.step_count = 1
-                return "success: false\nis_continue: true\nsummary: prior progress\n"
-            executor_index = sum(
-                1 for c in calls if "task_description" in c["arguments"]
-            )
-            if fail_first_executor and executor_index == 1:
-                # Retryable failure: a plain KISSError (no cause) after
-                # more than one step continues into the next
-                # sub-session instead of aborting the task.
-                self_agent.step_count = 2
-                raise KISSError("injected retryable failure")
-            self_agent.step_count = 1
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:  # pragma: no branch
-                printer.print(
-                    raw, type="result", step_count=1, total_tokens=1,
-                    cost="$0.0001",
-                )
-            return raw
+        return False
 
-        cast(Any, KISSAgent).run = stub_run
-
-    def _executor_tool_names(
-        self, calls: list[dict[str, Any]],
-    ) -> list[str]:
-        """Return the tool names of the task-executor ``KISSAgent`` call.
-
-        Args:
-            calls: The record list filled by the executor stub.
-
-        Returns:
-            The ``tool_names`` of the (single) call whose arguments
-            carry ``task_description`` — the executor session
-            ``RelentlessAgent.perform_task`` spawned for the task.
-        """
-        executor_calls = [
-            c for c in calls if "task_description" in c["arguments"]
-        ]
-        assert len(executor_calls) == 1, calls
-        return list(executor_calls[0]["tool_names"])
+    def _requested_tool_names(self) -> list[str]:
+        """Return the tools the single executor request of a real run offered the model."""
+        (request,) = self.recording_model.executor_requests
+        return tool_names(request)
 
     def _write_tools_agent(
         self, returns: str = "[client_tool]", only_script_tools: bool = False,
@@ -336,35 +273,7 @@ class DaemonRunApiHarness(unittest.TestCase):
             events_out: Optional list receiving every event the daemon
                 emitted for this run's tab, in order.
         """
-        tab_id = f"raw-{uuid.uuid4().hex}"
-        ws = local_endpoint.connect(Path(self.endpoint_file), open_timeout=60)
-        try:
-            cmd = {
-                "type": "run",
-                "prompt": "raw client task",
-                "tabId": tab_id,
-                "taskId": uuid.uuid4().hex,
-                "workDir": self.repo,
-                "model": "",
-                "useWebTools": False,
-                **extra_cmd,
-            }
-            ws.send(json.dumps(cmd))
-            started = False
-            while True:
-                event = json.loads(ws.recv(timeout=60))
-                if event.get("tabId") != tab_id:
-                    continue
-                if events_out is not None:
-                    events_out.append(event)
-                if event.get("type") != "status":
-                    continue
-                if event.get("running"):
-                    started = True
-                elif started:
-                    return
-        finally:
-            ws.close()
+        self.raw_run({"useWebTools": False, **extra_cmd}, events_out)
 
 
 class AppendBasicToolsApiTest(DaemonRunApiHarness):
@@ -372,7 +281,8 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
 
     Covers both an additive script (the basic toolset stays) and one
     whose ``settings()`` picks the ``none`` tool profile (only finish
-    + the script's tools).
+    + the script's tools).  Every run is the real agent on the stand-in
+    model: the tool lists are the ones its requests offered the model.
     """
 
     def test_tools_method_keeps_basic_tools(self) -> None:
@@ -383,8 +293,6 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
         run_parallel, number_of_cores), the script's tool, AND
         ``finish``.
         """
-        calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
         result = sorcar.run(
             "task with basic tools",
             work_dir=self.repo,
@@ -394,7 +302,7 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
             timeout=60,
         )
         assert result.success is True
-        names = self._executor_tool_names(calls)
+        names = self._requested_tool_names()
         for basic in (
             "Bash", "Read", "Edit", "Write", "summary", "run_agent",
             "ask_user_question", "talk", "set_model", "run_parallel",
@@ -404,30 +312,8 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
         assert "finish" in names
         assert "client_tool" in names
 
-    def test_none_profile_only_finish_and_script_tools(self) -> None:
-        """A ``none``-profile script leaves only finish + its tools.
-
-        The executor's tool list must be EXACTLY ``finish`` (prepended
-        by ``RelentlessAgent.perform_task``) followed by the tools the
-        script's ``tools()`` returned — no Bash, no summary, no
-        run_agent, nothing else.
-        """
-        calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
-        result = sorcar.run(
-            "task with only script tools",
-            work_dir=self.repo,
-            sea_path=self._write_tools_agent(only_script_tools=True),
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-        )
-        assert result.success is True
-        assert self._executor_tool_names(calls) == ["finish", "client_tool"]
-
     def test_none_profile_empty_tools_only_finish(self) -> None:
         """A ``none``-profile script whose ``tools()`` is empty: finish only."""
-        calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
         result = sorcar.run(
             "task with no tools at all",
             work_dir=self.repo,
@@ -436,7 +322,7 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
             timeout=60,
         )
         assert result.success is True
-        assert self._executor_tool_names(calls) == ["finish"]
+        assert self._requested_tool_names() == ["finish"]
 
     def test_agent_script_none_profile_is_the_whole_tool_set(self) -> None:
         """The ``none`` tool profile strips the run down to finish + the script's tools.
@@ -474,8 +360,6 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
 
             ''',
         )
-        calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
         result = sorcar.run(
             "script strips basic tools",
             work_dir=self.repo,
@@ -484,48 +368,7 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
             timeout=60,
         )
         assert result.success is True
-        assert self._executor_tool_names(calls) == ["finish", "script_tool"]
-
-    def test_agent_script_tools_extends_the_basic_toolset(self) -> None:
-        """A script ``tools()`` adds its tools to the basic toolset.
-
-        The executor sees Bash/Read/... plus ``finish`` and the
-        script's tool.
-        """
-        sea_path = self._write_py(
-            "add_tools_agent.py",
-            '''
-            """SEA adding a tool to the basic toolset."""
-
-            from kiss.agents.seas.base.base_sea import BaseSea
-
-
-            def script_tool() -> str:
-                """Return a marker."""
-                return "script"
-
-
-            class Sea(BaseSea):
-                def tools(self, tools):
-                    """Add script_tool to the basic toolset."""
-                    return tools + [script_tool]
-
-
-            ''',
-        )
-        calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
-        result = sorcar.run(
-            "script adds to basic tools",
-            work_dir=self.repo,
-            sea_path=sea_path,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-        )
-        assert result.success is True
-        names = self._executor_tool_names(calls)
-        for expected in ("Bash", "Read", "Edit", "Write", "finish", "script_tool"):
-            assert expected in names, f"{expected} missing from {names}"
+        assert self._requested_tool_names() == ["finish", "script_tool"]
 
     def test_agent_script_tools_path_fails_task(self) -> None:
         """A ``tools()`` returning a file path stops the task loudly."""
@@ -545,7 +388,7 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
             ''',
         )
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "script with broken tools()",
             work_dir=self.repo,
@@ -554,7 +397,9 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
             timeout=60,
         )
         assert result.success is False
-        assert calls == [], "no executor session may start for a broken script"
+        assert calls == [], "no session may start for a broken script"
+        # Nor did a request offering tools (an executor's, a summarizer's) reach the model.
+        assert not any(tool_names(request) for request in self.recording_model.received)
         # The hook runs lazily inside ``SorcarAgent.perform_task``, so
         # the diagnostics are the task's persisted result (the daemon
         # broadcasts no ``result`` event for an agent that RETURNED a
@@ -569,31 +414,55 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
         """A restricted run's failure path gets the summarizer too: it has no tool but ``finish``.
 
         A ``none``-profile run promises that NO LLM session gets tools
-        beyond ``finish`` and the caller's own.  The failed-session
-        summarizer writes from the scripted hand-off digest in its
-        prompt with ``finish`` as its only tool, so it keeps that
-        promise and the restricted run no longer continues from the
-        bare failure text.
+        beyond ``finish`` and the caller's own.  The first session ends
+        at the context limit after two calls of the caller's tool; the
+        failed-session summarizer writes from the scripted hand-off
+        digest in its prompt with ``finish`` as its only tool, so it
+        keeps that promise and the second session continues from its
+        summary instead of the bare failure text.
         """
+        self._restricted_failure("[client_tool]", ["finish", "client_tool"])
+
+    def test_tool_less_failure_uses_the_tool_less_summarizer(self) -> None:
+        """A restricted run whose SEA adds no tool at all hands off the same way.
+
+        Every session of it, the two executors' and the summarizer's, is
+        offered ``finish`` alone; the call the stand-in makes of a tool
+        nobody offered is answered as an unknown tool and the session
+        still ends at the context limit.
+        """
+        self._restricted_failure("[]", ["finish"])
+
+    def _restricted_failure(self, returns: str, offered: list[str]) -> None:
+        """Run a ``none``-profile SEA adding *returns*; its first session fails: check the hand-off.
+
+        Args:
+            returns: The list expression the SEA's ``tools()`` adds.
+            offered: The tools each executor session must be offered, in order.
+        """
+        self.recording_model.overflow_call = ("client_tool", {"x": 1})
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls, fail_first_executor=True)
+        self._record_sessions(calls)
         result = sorcar.run(
             "restricted task whose first session fails",
             work_dir=self.repo,
-            sea_path=self._write_tools_agent("[]", only_script_tools=True),
+            sea_path=self._write_tools_agent(returns, only_script_tools=True),
             endpoint_file=self.endpoint_file,
             timeout=60,
         )
         assert result.success is True
-        executor_calls = [
-            c for c in calls if "task_description" in c["arguments"]
-        ]
-        assert len(executor_calls) == 2, calls
-        for call in executor_calls:
-            assert call["tool_names"] == ["finish"]
-        summarizer_calls = [c for c in calls if "digest" in c["arguments"]]
-        assert len(summarizer_calls) == 1, calls
-        assert summarizer_calls[0]["tool_names"] == ["finish"]
+        # Two requests of the first session, one of the second.
+        requests = self.recording_model.executor_requests
+        assert [tool_names(request) for request in requests] == [offered] * 3
+        assert _PROGRESS in request_text(requests[2])
+        (summarizer,) = self.recording_model.summarizer_requests
+        assert tool_names(summarizer) == ["finish"]
+        # The sessions the agent entered: two executors' around the summarizer's one.
+        executors = [call for call in calls if "task_description" in call["arguments"]]
+        assert [call["tool_names"] for call in executors] == [offered] * 2, calls
+        (summarized,) = [call for call in calls if "digest" in call["arguments"]]
+        assert summarized["tool_names"] == ["finish"]
+        assert len(calls) == 3, calls
 
     def test_default_failure_uses_summarizer(self) -> None:
         """The default (basic-tools) failure path keeps its summarizer.
@@ -604,8 +473,7 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
         continuation result; the hand-off digest is in its prompt)
         before the second sub-session continues.
         """
-        calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls, fail_first_executor=True)
+        self.recording_model.overflow_call = ("number_of_cores", {})
         result = sorcar.run(
             "default task whose first session fails",
             work_dir=self.repo,
@@ -614,10 +482,10 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
             timeout=60,
         )
         assert result.success is True
-        summarizer_calls = [c for c in calls if "digest" in c["arguments"]]
-        assert len(summarizer_calls) == 1, calls
-        assert summarizer_calls[0]["tool_names"] == ["finish"]
-        assert "## Task\n" in summarizer_calls[0]["arguments"]["digest"]
+        assert len(self.recording_model.executor_requests) == 3
+        (summarizer,) = self.recording_model.summarizer_requests
+        assert tool_names(summarizer) == ["finish"]
+        assert "## Task\n" in request_text(summarizer)
 
     def test_absent_wire_field_defaults_true(self) -> None:
         """A raw command without ``appendBasicTools`` keeps the basics.
@@ -625,13 +493,25 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
         Every client (the chat page's ``submit`` path, the Python client)
         omits the field — their agents must keep the full toolset.
         """
-        calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
         self._raw_daemon_run({})
-        names = self._executor_tool_names(calls)
+        names = self._requested_tool_names()
         assert "Bash" in names
         assert "summary" in names
         assert "finish" in names
+
+    def test_raw_run_fails_at_its_deadline_when_the_run_never_ends(self) -> None:
+        """A run that never reports its end fails the raw client at its deadline.
+
+        The model's answer is held, so the daemon keeps the task running;
+        the raw client must give up at its one deadline instead of blocking.
+        Releasing the answer lets the task end before the daemon stops.
+        """
+        release = threading.Event()
+        self.addCleanup(release.set)  # runs before the daemon's task threads are joined
+        self.recording_model.release = release
+        with self.assertRaisesRegex(AssertionError, "never ended"):
+            self.raw_run({"useWebTools": False}, deadline_seconds=1.0)
+        release.set()
 
     def test_client_sent_wire_fields_are_ignored(self) -> None:
         """``appendBasicTools`` / ``toolsHook`` sent by a client are ignored.
@@ -648,10 +528,9 @@ class AppendBasicToolsApiTest(DaemonRunApiHarness):
             {"appendBasicTools": False, "toolsHook": ["/some/tools.py"]},
             {"toolsHook": "/some/tools.py", "systemPromptHook": "x", "tools": "/some/tools.py"},
         ):
-            calls: list[dict[str, Any]] = []
-            self._install_executor_stub(calls)
+            self.recording_model.executor_requests.clear()
             self._raw_daemon_run(extra)
-            names = self._executor_tool_names(calls)
+            names = self._requested_tool_names()
             assert "Bash" in names, extra
             assert "summary" in names, extra
             assert "finish" in names, extra

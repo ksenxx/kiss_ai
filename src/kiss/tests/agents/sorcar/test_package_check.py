@@ -459,8 +459,10 @@ def test_names_past_what_a_check_follows_make_every_file_one_a_program_uses(
     the folder it would be installed in, where a path has two
     meanings.
     """
-    letters = itertools.product(string.ascii_lowercase, repeat=3)
-    short = ["d/" + "".join(name) for name in itertools.islice(letters, 5_000)]
+    names = ("".join(letters) for letters in itertools.product(string.ascii_lowercase, repeat=3))
+    # Windows opens aux, con, nul and prn as devices: the files stay ordinary files everywhere.
+    portable = (name for name in names if name not in {"aux", "con", "nul", "prn"})
+    short = ["d/" + name for name in itertools.islice(portable, 5_000)]
     for number, (count, times, severity) in enumerate((
         (2_500, 1, "medium"), (5_000, 1, "critical"), (1, 20, "medium"), (1, 400, "critical"),
     )):

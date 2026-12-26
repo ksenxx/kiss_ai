@@ -28,10 +28,7 @@ FIXTURE = (
 
 def recorded_runs(runs: list[list[dict]]) -> list[list[dict]]:
     """Return what the daemon's recorder keeps of each of ``runs``."""
-    kept: list[list[dict]] = json.loads(
-        json.dumps([JsonPrinter._filter_and_coalesce(run) for run in runs])
-    )
-    return kept
+    return [JsonPrinter._filter_and_coalesce(run) for run in runs]
 
 
 def test_fixture_matches_the_daemon_recorder() -> None:

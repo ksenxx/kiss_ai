@@ -8,13 +8,15 @@ These tests avoid mocks while exercising internal transformations and
 conversation handling without making external API calls.
 """
 
+import contextlib
 import functools
 import gc
 import json
 import os
 import socket
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -30,8 +32,9 @@ from kiss.core.models.gemini_model import (
     _ResponseTrackingHttpxClient,
 )
 from kiss.core.tool_interrupt import inject_async_exception
-from kiss.tests.core.models.gemini_sse_harness import chunk, serve, text_part
-from kiss.tests.server.pause import Pause
+from kiss.tests.core.models.gemini_sse_harness import GeminiScript, chunk, text_part
+from kiss.tests.core.models.test_abortable_network_backend import _to_port
+from kiss.tests.server.pause import Pause, any_call
 
 
 class TestGeminiModelConversationConversion:
@@ -67,7 +70,9 @@ class TestGeminiModelConversationConversion:
         assert any(content.role == "model" for content in contents)
         assert any(content.role == "user" for content in contents)
 
-    def test_a_tool_result_nested_too_deep_is_sent_as_its_text(self, monkeypatch):
+    def test_a_tool_result_nested_too_deep_is_sent_as_its_text(
+        self, monkeypatch: pytest.MonkeyPatch, gemini_endpoint: tuple[str, GeminiScript]
+    ) -> None:
         """A result too deep to decode, or to send parsed, goes out as text (audit A/C4-F7).
 
         ``json.loads`` raises ``RecursionError`` near 10,000 open brackets, and
@@ -76,25 +81,23 @@ class TestGeminiModelConversationConversion:
         """
         shallow = [1, {"still": ["parsed"]}]
         results = ["[" * 100_000, "[" * 2_000 + "]" * 2_000, json.dumps(shallow)]
-        endpoint = serve()
-        base_url, script = next(endpoint)
-        try:
-            monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
-            model = GeminiModel("gemini-3-flash-preview", api_key="test")
-            model.initialize("Read the files.")
-            calls = [{"id": name, "function": {"name": "Read", "arguments": {}}} for name in "abc"]
-            model.conversation.append({"role": "assistant", "content": "", "tool_calls": calls})
-            for name, result in zip("abc", results):
-                model.conversation.append({"role": "tool", "tool_call_id": name, "content": result})
-            script.play([chunk([text_part("All read.")], finish_reason="STOP")])
-            assert model.generate()[0] == "All read."
-        finally:
-            endpoint.close()
+        base_url, script = gemini_endpoint
+        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
+        model = GeminiModel("gemini-3-flash-preview", api_key="test")
+        model.initialize("Read the files.")
+        calls = [{"id": name, "function": {"name": "Read", "arguments": {}}} for name in "abc"]
+        model.conversation.append({"role": "assistant", "content": "", "tool_calls": calls})
+        for name, result in zip("abc", results):
+            model.conversation.append({"role": "tool", "tool_call_id": name, "content": result})
+        script.play([chunk([text_part("All read.")], finish_reason="STOP")])
+        assert model.generate()[0] == "All read."
         turns = script.requests[-1]["contents"][-3:]
         sent = [turn["parts"][0]["functionResponse"]["response"] for turn in turns]
         assert sent == [{"result": results[0]}, {"result": results[1]}, {"result": shallow}]
 
-    def test_a_non_finite_number_is_sent_as_its_name(self, monkeypatch):
+    def test_a_non_finite_number_is_sent_as_its_name(
+        self, monkeypatch: pytest.MonkeyPatch, gemini_endpoint: tuple[str, GeminiScript]
+    ) -> None:
         """A NaN or infinity in a tool result or a replayed call's arguments goes out as a string.
 
         Python's decoder accepts ``NaN``, ``Infinity`` and a number that
@@ -102,20 +105,16 @@ class TestGeminiModelConversationConversion:
         JSON, so Gemini answered 400 ``Invalid JSON payload`` to that request
         and to every later one of the conversation.
         """
-        endpoint = serve()
-        base_url, script = next(endpoint)
-        try:
-            monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
-            model = GeminiModel("gemini-3-flash-preview", api_key="test")
-            model.initialize("Train, then report.")
-            call = {"id": "a", "function": {"name": "train", "arguments": '{"lr": NaN}'}}
-            model.conversation.append({"role": "assistant", "content": "", "tool_calls": [call]})
-            result = '{"loss": NaN, "best": [1e999, -Infinity], "epochs": 3}'
-            model.conversation.append({"role": "tool", "tool_call_id": "a", "content": result})
-            script.play([chunk([text_part("Diverged.")], finish_reason="STOP")])
-            assert model.generate()[0] == "Diverged."
-        finally:
-            endpoint.close()
+        base_url, script = gemini_endpoint
+        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
+        model = GeminiModel("gemini-3-flash-preview", api_key="test")
+        model.initialize("Train, then report.")
+        call = {"id": "a", "function": {"name": "train", "arguments": '{"lr": NaN}'}}
+        model.conversation.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        result = '{"loss": NaN, "best": [1e999, -Infinity], "epochs": 3}'
+        model.conversation.append({"role": "tool", "tool_call_id": "a", "content": result})
+        script.play([chunk([text_part("Diverged.")], finish_reason="STOP")])
+        assert model.generate()[0] == "Diverged."
         request = script.requests[-1]
         json.dumps(request, allow_nan=False)  # raises for a bare NaN or Infinity on the wire
         call_turn, result_turn = request["contents"][-2:]
@@ -182,8 +181,10 @@ class _TricklingEmbeddings(BaseHTTPRequestHandler):
         self.send_response_only(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.arrived[text].set()
         try:
+            self.wfile.write(b" ")
+            self.wfile.flush()
+            self.arrived[text].set()  # the reply has started to trickle
             while not self.release[text].wait(0.02):
                 self.wfile.write(b" ")
                 self.wfile.flush()
@@ -205,35 +206,61 @@ def test_a_trickling_embedding_ends_at_its_own_stop_or_deadline(
     arrived = {text: threading.Event() for text in "ABC"}
     release = {text: threading.Event() for text in "ABC"}
     handler = type("_Handler", (_TricklingEmbeddings,), {"arrived": arrived, "release": release})
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", f"http://127.0.0.1:{server.server_port}")
-    model = GeminiModel("gemini-embedding-001", api_key="test")
-    impatient = GeminiModel("gemini-embedding-001", api_key="test", model_config={"timeout": 0.5})
-    for embedder in (model, impatient):
-        embedder.initialize("")  # as the memory tools' ModelEmbedder does
-    stop = threading.Event()
-    # A's thread has the stop event bound the way the runner binds a task thread's.
-    stopped = ThreadPoolExecutor(1, initializer=stop_signal.set_thread_stop_event, initargs=(stop,))
-    others = ThreadPoolExecutor(2)
-    try:
+    with contextlib.ExitStack() as cleanup:  # unwinds last-registered first
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cleanup.callback(server.server_close)
+        server.daemon_threads = True
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        cleanup.callback(serving.join, 10)
+        cleanup.callback(server.shutdown)
+        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+        model = GeminiModel("gemini-embedding-001", api_key="test")
+        # Room for C to reach the endpoint first; then its reply trickles past the deadline.
+        impatient = GeminiModel(
+            "gemini-embedding-001", api_key="test", model_config={"timeout": 3.0}
+        )
+        for embedder in (model, impatient):
+            embedder.initialize("")  # as the memory tools' ModelEmbedder does
+        stop = threading.Event()
+        # A's thread has the stop event bound the way the runner binds a task thread's.
+        stopped = ThreadPoolExecutor(
+            1, initializer=stop_signal.set_thread_stop_event, initargs=(stop,)
+        )
+        cleanup.callback(stopped.shutdown)
+        others = ThreadPoolExecutor(2)
+        cleanup.callback(others.shutdown)
+        cleanup.callback(_set_all, release.values())
         a = stopped.submit(model.get_embedding, "A")
         b = others.submit(model.get_embedding, "B")
-        c = others.submit(impatient.get_embedding, "C")
-        assert arrived["A"].wait(10) and arrived["B"].wait(10), "a request never arrived"
+        c = others.submit(_failure_and_seconds, impatient.get_embedding, "C")
+        assert all(arrived[text].wait(10) for text in "ABC"), "a request never arrived"
         stop.set()
         assert isinstance(a.exception(10), KeyboardInterrupt), "the Stop did not cut A"
-        assert isinstance(c.exception(10), KISSError), "the deadline did not cut C"
+        c_error, c_seconds = c.result(10)
+        assert isinstance(c_error, KISSError), "the deadline did not cut C"
+        # C's gate stays closed: only its 3 s deadline can have ended it.
+        assert c_seconds >= 2.9, f"C failed after {c_seconds:.2f}s, before its deadline"
         release["B"].set()
         assert b.result(10) == [0.1, 0.2], "A's Stop or C's deadline cut B"
-    finally:
-        for event in release.values():
-            event.set()
-        stopped.shutdown()
-        others.shutdown()
-        server.shutdown()
-        server.server_close()
+
+
+def _failure_and_seconds(
+    call: Callable[[str], object], text: str
+) -> tuple[BaseException | None, float]:
+    """Run ``call(text)``; return what it raised (None if nothing) and how long it took."""
+    started = time.monotonic()
+    try:
+        call(text)
+    except BaseException as error:  # noqa: BLE001 — the caller judges the failure
+        return error, time.monotonic() - started
+    return None, time.monotonic() - started
+
+
+def _set_all(events: Iterable[threading.Event]) -> None:
+    """Set every one of *events*."""
+    for event in events:
+        event.set()
 
 
 class _WholeEmbeddings(BaseHTTPRequestHandler):
@@ -348,11 +375,6 @@ def test_an_embedding_ends_at_a_stop_set_before_it_or_just_before_its_reply(
     assert len(endpoint.seen) == (0 if already_set else 1), "sent after the Stop"
 
 
-def _always(_frame_locals: dict[str, object]) -> bool:
-    """A :class:`Pause` matcher: hold the first thread that enters the hooked function."""
-    return True
-
-
 def test_a_stop_between_taking_the_idle_client_and_the_request_leaves_it_closed(
     endpoint: type[_WholeEmbeddings],
 ) -> None:
@@ -373,7 +395,7 @@ def test_a_stop_between_taking_the_idle_client_and_the_request_leaves_it_closed(
         ThreadPoolExecutor(
             1, initializer=stop_signal.set_thread_stop_event, initargs=(stop,)
         ) as task,  # bound to the Stop the way the runner binds a task thread
-        Pause(_EmbeddingClient.close.__code__, _always) as closing,
+        Pause(_EmbeddingClient.close.__code__, any_call) as closing,
     ):
         thread_id = task.submit(threading.get_ident).result(10)
         failed = task.submit(model.get_embedding, "stopped")
@@ -386,11 +408,6 @@ def test_a_stop_between_taking_the_idle_client_and_the_request_leaves_it_closed(
     assert endpoint.closed.acquire(timeout=10), "the client taken at the Stop kept its connection"
     assert model.get_embedding("again") == [0.1, 0.2]
     assert len(endpoint.accepted) == 2, "the slot held no usable client"
-
-
-def _looking_up(port: int | None, frame_locals: dict[str, object]) -> bool:
-    """A :class:`Pause` matcher for ``socket.getaddrinfo``: the lookup of a connect to *port*."""
-    return frame_locals.get("port") == port
 
 
 @pytest.mark.parametrize("stopped", [False, True], ids=["deadline", "stop"])
@@ -406,7 +423,10 @@ def test_an_embedding_ends_while_its_endpoint_is_still_being_looked_up(
     config = {} if stopped else {"timeout": 0.3}
     model = GeminiModel("gemini-embedding-001", api_key="test", model_config=config)
     model.initialize("")
-    looking_up = functools.partial(_looking_up, urlsplit(os.environ["GOOGLE_GEMINI_BASE_URL"]).port)
+    port = urlsplit(os.environ["GOOGLE_GEMINI_BASE_URL"]).port
+    assert port is not None
+    looking_up = functools.partial(_to_port, port)
+    earlier = set(threading.enumerate())
     with (
         ThreadPoolExecutor(
             1, initializer=stop_signal.set_thread_stop_event, initargs=(endpoint.stop,)
@@ -419,6 +439,11 @@ def test_an_embedding_ends_while_its_endpoint_is_still_being_looked_up(
             endpoint.stop.set()
         error = call.exception(5)
     assert isinstance(error, KeyboardInterrupt if stopped else KISSError), error
+    # The lookup has returned: its connect thread may still be bringing a connection up.
+    for thread in set(threading.enumerate()) - earlier:
+        if thread.name == "model-connect":
+            thread.join(20)
+            assert not thread.is_alive(), "the abandoned connect never ended"
     assert endpoint.seen == [], "the request was sent after it was cut"
 
 
@@ -456,7 +481,7 @@ def test_a_stop_injected_once_the_reply_is_back_leaves_the_client_idle_or_closed
             initializer=stop_signal.set_thread_stop_event,
             initargs=(endpoint.stop if closing else None,),
         ) as task,
-        Pause(hook.__code__, _always if closing else _AfterReply(endpoint.stop, int(held))) as at,
+        Pause(hook.__code__, any_call if closing else _AfterReply(endpoint.stop, int(held))) as at,
     ):
         thread_id = task.submit(threading.get_ident).result(10)
         failed = task.submit(model.get_embedding, "stop")

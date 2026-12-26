@@ -31,6 +31,7 @@ real (deliberately wedged) asyncio event loop.  No mocks.
 from __future__ import annotations
 
 import asyncio
+import http.server
 import json
 import os
 import signal
@@ -39,13 +40,20 @@ import sys
 import tempfile
 import time
 import unittest
+from functools import partial
 from pathlib import Path
 
-from kiss.core.processes import pid_alive
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server import web_server as ws
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import install_fake_cloudflared, posix_only
+from kiss.tests.conftest import (
+    install_fake_cloudflared,
+    posix_only,
+    serve_http,
+    source_pinned_env,
+    wait_for,
+)
+from kiss.tests.server import test_cloudflared_survives_shutdown as survives_shutdown
 
 # Driver process: stands in for a kiss-web daemon whose event loop is
 # wedged (a callback blocking the loop thread — the exact scenario the
@@ -59,31 +67,34 @@ from kiss.tests.conftest import install_fake_cloudflared, posix_only
 # shim is not spawned within that window (the failsafe would only
 # reach ``_detach_tunnel`` after 30s), the SIGKILL closes the pipe's
 # only read end, and the child dies of EPIPE on its next stderr write.
+# The child appends one byte to the heartbeat file (argv[1]) after every
+# stderr write that went through and exits once the stop file (argv[2])
+# exists: the test watches it make progress and ends it without a signal.
 _DRIVER = r"""
 import asyncio, subprocess, sys, threading, time
 
 from kiss.server.web_server import RemoteAccessServer
-
-child_pid_file = sys.argv[1]
 
 server = RemoteAccessServer(use_tunnel=False)
 
 child = subprocess.Popen(
     [
         sys.executable, "-u", "-c",
-        "import sys, time\n"
-        "while True:\n"
+        "import os, sys, time\n"
+        "beat, stop = sys.argv[1:3]\n"
+        "while not os.path.exists(stop):\n"
         "    sys.stderr.write('x' * 200 + '\\n')\n"
         "    sys.stderr.flush()\n"
+        "    with open(beat, 'a') as f:\n"
+        "        f.write('.')\n"
         "    time.sleep(0.005)\n",
+        *sys.argv[1:3],
     ],
     stdout=subprocess.DEVNULL,
     stderr=subprocess.PIPE,
     text=True,
     start_new_session=True,
 )
-with open(child_pid_file, "w") as f:
-    f.write(str(child.pid))
 
 server._tunnel_proc = child
 server._tunnel_metrics_port = 19999
@@ -115,35 +126,47 @@ while True:
 """
 
 
+def _beats(heartbeat: Path) -> int:
+    """Return how many stderr writes the driver's child has completed."""
+    try:
+        return heartbeat.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def _beating_past(heartbeat: Path, seen: int) -> bool:
+    """Return whether the child completed more than *seen* stderr writes."""
+    return _beats(heartbeat) > seen
+
+
 class TestEarlyDetachOnSigterm(unittest.TestCase):
     """cloudflared survives SIGTERM->SIGKILL even with a wedged loop."""
 
     @posix_only("SIGTERM handler, start_new_session and SIGPIPE detach shim")
     def test_child_survives_sigterm_then_sigkill(self) -> None:
         """The drain shim must exist BEFORE slow cleanup, not after."""
-        child_pid: int | None = None
         with tempfile.TemporaryDirectory() as tmp:
-            pid_file = Path(tmp) / "child.pid"
+            heartbeat = Path(tmp) / "child.beat"
+            stop = Path(tmp) / "child.stop"
             driver_path = Path(tmp) / "driver.py"
             driver_path.write_text(_DRIVER)
 
             proc = subprocess.Popen(
-                [sys.executable, str(driver_path), str(pid_file)],
+                [sys.executable, str(driver_path), str(heartbeat), str(stop)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
                 start_new_session=True,
+                env=source_pinned_env(),
             )
             try:
                 self.assertTrue(
-                    self._wait_for_line(proc, "READY", timeout=30.0),
+                    survives_shutdown.TestCloudflaredSurvivesKissWebShutdown._wait_for_line(
+                        proc, "READY", timeout=30.0,
+                    ),
                     "driver never reached READY",
                 )
-                deadline = time.monotonic() + 10.0
-                while not pid_file.exists() and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                child_pid = int(pid_file.read_text().strip())
-                self.assertTrue(pid_alive(child_pid))
+                self.assertTrue(wait_for(partial(_beating_past, heartbeat, 0), 10.0))
 
                 # The installer's escalation, compressed: SIGTERM, a
                 # short grace (far below the 30s loop-unwind failsafe,
@@ -155,81 +178,57 @@ class TestEarlyDetachOnSigterm(unittest.TestCase):
                 proc.wait(timeout=10.0)
 
                 # The child writes stderr every 5ms; without the drain
-                # shim its pipe write returns EPIPE within moments of
-                # the driver's death.  Give it ample time to prove it.
-                time.sleep(3.0)
+                # shim its next pipe write fails with EPIPE and it beats
+                # at most once more.  A hundred more writes prove it lives.
+                seen = _beats(heartbeat)
                 self.assertTrue(
-                    pid_alive(child_pid),
+                    wait_for(partial(_beating_past, heartbeat, seen + 100), 30.0),
                     "cloudflared stand-in died after SIGTERM->SIGKILL: "
                     "the tunnel was NOT detached before slow cleanup",
                 )
             finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-                if child_pid is not None and pid_alive(child_pid):
-                    try:
-                        os.kill(child_pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError, OSError):
-                        pass
-
-    @staticmethod
-    def _wait_for_line(
-        proc: subprocess.Popen[str], needle: str, timeout: float,
-    ) -> bool:
-        """Block until *proc* prints a stdout line containing *needle*."""
-        deadline = time.monotonic() + timeout
-        assert proc.stdout is not None
-        while time.monotonic() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                if proc.poll() is not None:
-                    return False
-                continue
-            if needle in line:
-                return True
-        return False
+                stop.touch()
+                proc.kill()
+                proc.wait(timeout=10.0)
+                proc.stdout.close()  # type: ignore[union-attr]
 
 
 class TestNoTunnelSpawnDuringShutdown(unittest.TestCase):
     """Once shutdown starts, the watchdog must never (re)start a tunnel."""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self._config_snapshot = (
-            CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
-        )
-        # A remote password is what normally authorizes tunnel spawns.
+        self._tmp = self.enterContext(tempfile.TemporaryDirectory())
+        # A remote password is what normally authorizes tunnel spawns
+        # (the shared config.json is put back by ``_isolated_shared_config``).
         save_config({"remote_password": "secret"})
         # Point PATH at an empty dir so that even a regression cannot
         # spawn a real cloudflared on the machine running the tests.
-        self._old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = self._tmp.name
-
-    def tearDown(self) -> None:
-        os.environ["PATH"] = self._old_path
-        if self._config_snapshot is None:
-            CONFIG_PATH.unlink(missing_ok=True)
-        else:
-            CONFIG_PATH.write_text(self._config_snapshot)
-        self._tmp.cleanup()
+        self.addCleanup(os.environ.__setitem__, "PATH", os.environ.get("PATH", ""))
+        os.environ["PATH"] = self._tmp
 
     def _make_server(self) -> RemoteAccessServer:
         server = RemoteAccessServer(use_tunnel=True)
         server._shutdown_initiated = True
-        server._url_file = Path(self._tmp.name) / "remote-url.json"
+        server._url_file = Path(self._tmp) / "remote-url.json"
         return server
 
     def test_check_and_restart_tunnel_noop_during_shutdown(self) -> None:
-        """The watchdog tick is a no-op once shutdown has started."""
+        """The watchdog tick is a no-op once shutdown has started.
+
+        Its tracked tunnel process has exited: any tick that gets past
+        the shutdown guard at its top reaps it and clears the record.
+        """
         server = self._make_server()
+        dead = subprocess.Popen([sys.executable, "-c", "pass"], text=True)
+        dead.wait(timeout=30)
+        server._tunnel_proc = dead
 
         async def run() -> None:
             server._loop = asyncio.get_running_loop()
             await server._check_and_restart_tunnel()
 
         asyncio.run(run())
-        self.assertIsNone(server._tunnel_proc)
+        self.assertIs(server._tunnel_proc, dead, "the tick ran during shutdown")
         self.assertFalse(
             server._url_file.exists(),
             "watchdog tick during shutdown attempted a tunnel restart "
@@ -257,8 +256,6 @@ class TestAdoptionPreservesUrlAcrossRestart(unittest.TestCase):
 
     def test_url_identical_across_two_adoptions(self) -> None:
         """Two successive adoptions of one healthy cloudflared agree."""
-        import http.server
-        import threading
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 (http.server API)
@@ -280,46 +277,42 @@ class TestAdoptionPreservesUrlAcrossRestart(unittest.TestCase):
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        port = httpd.server_address[1]
-
-        old_pidfile = ws._CLOUDFLARED_PIDFILE
-        tmp = tempfile.TemporaryDirectory()
-        ws._CLOUDFLARED_PIDFILE = Path(tmp.name) / "cloudflared.pid"
+        port = serve_http(self, Handler)
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(setattr, ws, "_CLOUDFLARED_PIDFILE", ws._CLOUDFLARED_PIDFILE)
+        ws._CLOUDFLARED_PIDFILE = tmp / "cloudflared.pid"
         # The adoption path verifies the recorded pid's identity by
         # executable name, so the stand-in is the interpreter installed
         # under the name ``cloudflared`` (a symlink would do on POSIX,
-        # but Windows reports its *target* as the process image).
-        fake = install_fake_cloudflared(Path(tmp.name), "import time; time.sleep(60)\n")
-        proc = subprocess.Popen(
-            [str(fake)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        # but Windows reports its *target* as the process image).  It
+        # leaves a file once it runs: a healthy cloudflared is one that
+        # is up, and Windows keeps the DLL of a process killed while it
+        # was still being loaded in use for a moment after the process
+        # has ended, so the folder could not be removed.
+        up = tmp / "up"
+        fake = install_fake_cloudflared(
+            tmp, f"import time\nopen({str(up)!r}, 'w').close()\ntime.sleep(60)\n",
         )
-        try:
-            ws._save_cloudflared_pidfile(proc.pid, port, None)
+        proc = self.enterContext(
+            subprocess.Popen([str(fake)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        )
+        self.addCleanup(proc.kill)  # before the context's exit waits for it
+        self.assertTrue(wait_for(up.exists, 30.0), "the stand-in cloudflared did not start")
+        ws._save_cloudflared_pidfile(proc.pid, port, None)
 
-            first = ws._try_adopt_existing_cloudflared()
-            self.assertIsNotNone(first)
-            pid1, port1, url1 = first  # type: ignore[misc]
-            # Mirror what _setup_server does after a successful adoption.
-            ws._save_cloudflared_pidfile(pid1, port1, url1)
+        first = ws._try_adopt_existing_cloudflared()
+        self.assertIsNotNone(first)
+        pid1, port1, url1 = first  # type: ignore[misc]
+        # Mirror what _setup_server does after a successful adoption.
+        ws._save_cloudflared_pidfile(pid1, port1, url1)
 
-            second = ws._try_adopt_existing_cloudflared()
-            self.assertEqual(
-                second, first,
-                "a second kiss-web adoption changed the public URL",
-            )
-            self.assertEqual(url1, "https://stable.trycloudflare.com")
-            self.assertIsNone(proc.poll())
-        finally:
-            ws._CLOUDFLARED_PIDFILE = old_pidfile
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            httpd.shutdown()
-            tmp.cleanup()
+        second = ws._try_adopt_existing_cloudflared()
+        self.assertEqual(
+            second, first,
+            "a second kiss-web adoption changed the public URL",
+        )
+        self.assertEqual(url1, "https://stable.trycloudflare.com")
+        self.assertIsNone(proc.poll())
 
 
 if __name__ == "__main__":

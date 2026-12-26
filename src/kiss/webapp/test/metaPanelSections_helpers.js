@@ -5,19 +5,18 @@
 //
 // Helpers shared by the suites of the side panel's sections
 // (metaPanelSections*.test.js): a chat page with its section bodies
-// laid out, and how a section, its body, its tabs and the separator
-// after it stand.
+// laid out, and how a section, its body and its separator stand.
 
 'use strict';
 
 const assert = require('assert');
 const {
   makePage: makeChatPage,
+  byId,
   send,
   click,
   stubRaf,
   fakeMatchMedia,
-  flushMicrotasks,
 } = require('./simplify2_harness');
 
 // A third panel, added the way chat.html documents it: one more
@@ -57,8 +56,9 @@ function layOutSectionBodies(win, height) {
  * runs (so a stored collapse state or height is restored at boot);
  * `url: null` opens an OPAQUE origin, where jsdom's localStorage throws
  * SecurityError exactly as a browser's does; *extraSection* adds a
- * third section the way chat.html documents it; *bodyHeight* lays the
- * section bodies out that tall (layOutSectionBodies) instead of
+ * third section the way chat.html documents it; *preparePanel* can
+ * supply a page variant before the scripts attach their controls;
+ * *bodyHeight* lays the bodies out that tall (layOutSectionBodies) instead of
  * leaving them jsdom's 0px.
  */
 function makePage(opts) {
@@ -66,6 +66,7 @@ function makePage(opts) {
     storage = {},
     url = 'https://localhost/',
     extraSection = false,
+    preparePanel,
     tips = undefined,
     bodyHeight = 0,
   } = opts || {};
@@ -74,10 +75,9 @@ function makePage(opts) {
   const observers = [];
   function beforeScripts(win) {
     pages.push(win);
-    if (extraSection)
-      win.document
-        .getElementById('meta-panel')
-        .insertAdjacentHTML('beforeend', EXTRA_SECTION);
+    const panel = win.document.getElementById('meta-panel');
+    if (extraSection) panel.insertAdjacentHTML('beforeend', EXTRA_SECTION);
+    if (preparePanel) preparePanel(panel);
     if (url) {
       for (const [k, v] of Object.entries(storage))
         win.localStorage.setItem(k, v);
@@ -108,10 +108,6 @@ function makePage(opts) {
   return {win, posted, observers};
 }
 
-function el(win, id) {
-  return win.document.getElementById(id);
-}
-
 function toggleOf(section) {
   return section.querySelector('.meta-section-toggle');
 }
@@ -129,40 +125,27 @@ function sections(win) {
   );
 }
 
-/** The sections that fold together: every one but the pinned Recommendations. */
-function foldable(win) {
-  return sections(win).filter(
-    s => !s.classList.contains('meta-section-pinned'),
-  );
-}
-
-/** A section's state: its class and, where it has a toggle, what that says. */
+/** A section's state: its class and what its chevron says. */
 function assertExpanded(section, expanded) {
   assert.strictEqual(
     section.classList.contains('collapsed'),
     !expanded,
     section.id + ' collapsed class',
   );
-  const toggle = toggleOf(section);
-  if (toggle)
-    assert.strictEqual(
-      toggle.getAttribute('aria-expanded'),
-      expanded ? 'true' : 'false',
-      section.id + ' aria-expanded',
-    );
+  assert.strictEqual(
+    toggleOf(section).getAttribute('aria-expanded'),
+    String(expanded),
+    section.id + ' aria-expanded',
+  );
 }
 
-/**
- * A body's layout from its inline flex: 'equal' (an equal share,
- * flex-grow 1, basis 0) or '<px>' (a dragged height).
- */
+/** A body's share of free space (3 or 1) or its dragged height in px. */
 function bodyLayout(body) {
-  if (body.style.flexGrow === '1') {
-    assert.strictEqual(body.style.flexBasis, '0px');
-    return 'equal';
-  }
-  assert.strictEqual(body.style.flexGrow, '0');
-  return body.style.flexBasis;
+  const {flexGrow, flexShrink, flexBasis} = body.style;
+  assert.strictEqual(flexShrink, '1');
+  if (flexGrow === '0') return flexBasis;
+  assert.strictEqual(flexBasis, '0px');
+  return Number(flexGrow);
 }
 
 function assertResizer(r, state) {
@@ -223,73 +206,16 @@ function startOnChat(win, tabId) {
   send(win, {type: 'status', running: true, tabId, startTs: 1});
 }
 
-/**
- * Take the panel's first section (#meta-users), the workspace's (Apps
- * · Explorer · Source Control) and Connectors · Schedule · Spend out
- * of the stack (the `hidden` attribute, which the page watches to
- * re-apply the layout), leaving only Skills · Extensions · Plugins:
- * the page itself keeps Recommendations hidden until its machine has
- * answered.
- * (Skills · Extensions · Plugins is the section left because it is
- * the same, with its one body, on the released page and on the whole
- * product, whose #meta-users has three panes.)
- */
-async function hideGlobalSections(win) {
-  for (const id of ['meta-users', 'meta-explorer', 'meta-apps'])
-    el(win, id).hidden = true;
-  await flushMicrotasks();
-}
-
-/** The tabs of a tabbed section, in the order of its strip. */
-function tabsOf(section) {
-  return Array.from(section.querySelectorAll('.meta-tabs > .meta-tab'));
-}
-
-/**
- * *tab* is the picked one of its section: the strip's selected tab
- * and its one Tab stop, its pane alone on show, and of what names a
- * pane (data-pane: a header button, a search row) only what names
- * that one.
- */
-function assertTabPicked(win, tab) {
-  const section = tab.closest('.meta-section');
-  const paneId = tab.getAttribute('aria-controls');
-  for (const other of tabsOf(section)) {
-    const picked = other === tab;
-    assert.strictEqual(
-      other.getAttribute('aria-selected'),
-      String(picked),
-      other.id + ' aria-selected',
-    );
-    assert.strictEqual(other.tabIndex, picked ? 0 : -1, other.id + ' tabindex');
-    assert.strictEqual(
-      el(win, other.getAttribute('aria-controls')).hidden,
-      !picked,
-      other.id + ' pane',
-    );
-  }
-  for (const part of section.querySelectorAll('[data-pane]'))
-    assert.strictEqual(
-      part.hidden,
-      part.dataset.pane !== paneId,
-      part.id + ' shows with ' + part.dataset.pane,
-    );
-}
-
 module.exports = {
   pages,
   makePage,
-  el,
+  el: byId,
   toggleOf,
   resizerAfter,
   sections,
-  foldable,
   assertExpanded,
   bodyLayout,
   assertResizer,
   showTaskUpdate,
   startOnChat,
-  hideGlobalSections,
-  tabsOf,
-  assertTabPicked,
 };

@@ -18,22 +18,22 @@ replay path.  Nothing is mocked or patched.
 from __future__ import annotations
 
 import json
-import os
-import shutil
-import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
-import time
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 
+import psutil
 import pytest
 
 import kiss.agents.sorcar.persistence as persistence
+from kiss.agents.sorcar import db_files
 from kiss.core.file_lock import lock_exclusive
 from kiss.tests.agents.sorcar.test_cost_audit_20261023 import _llm_call
+from kiss.tests.conftest import source_pinned_env, wait_for
+from kiss.tests.persistence_helpers import close_db, use_home
 
 # How long the parent waits for the child to finish appending before it
 # releases the database lock.  A process that is free to append does so
@@ -60,27 +60,17 @@ open(appended, "w").close()
 
 
 @pytest.fixture
-def kiss_home() -> Iterator[Path]:
-    """Point persistence at a throwaway KISS_HOME for this test."""
-    home = Path(tempfile.mkdtemp(prefix="kiss-journal-xproc-"))
-    saved_env = os.environ.get("KISS_HOME")
-    saved = (persistence._DB_PATH, persistence._KISS_DIR)
-    os.environ["KISS_HOME"] = str(home)
-    persistence._KISS_DIR = home
-    persistence._DB_PATH = home / "history.db"
-    try:
-        yield home
-    finally:
-        persistence._close_thread_db()
-        (
-            persistence._DB_PATH,
-            persistence._KISS_DIR,
-        ) = saved
-        if saved_env is None:
-            os.environ.pop("KISS_HOME", None)
-        else:
-            os.environ["KISS_HOME"] = saved_env
-        shutil.rmtree(home, ignore_errors=True)
+def kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Point persistence at a throwaway KISS_HOME for this test.
+
+    ``close_db`` stops the event writer and closes the connections of
+    exited threads (a replay thread's) before the paths are restored.
+    """
+    home = tmp_path / "kiss-home"
+    use_home(monkeypatch, home)
+    monkeypatch.setattr(persistence, "_KISS_DIR", home)
+    yield home
+    close_db()
 
 
 def _journalled_event(task_id: str, text: str) -> tuple[str, str, float, str]:
@@ -130,14 +120,37 @@ def _journal_residue(home: Path) -> list[str]:
     )
 
 
-def _wait_for(path: Path, timeout: float) -> bool:
-    """Wait until *path* exists, returning whether it appeared."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.exists():
-            return True
-        time.sleep(0.01)
-    return path.exists()
+def _claimed(sidecar: Path) -> bool:
+    """Return True once a replay has renamed *sidecar* to its ``.consumed-*`` snapshot."""
+    return not sidecar.exists() and any(sidecar.parent.glob(sidecar.name + ".consumed-*"))
+
+
+def _contending(pid: int, lock_file: Path, appended: Path) -> bool:
+    """Whether process *pid* has *lock_file* open (it is taking that lock) or *appended* exists.
+
+    The second covers a regression that appends without the lock: it never opens the file.
+    On Windows *pid* is the venv's launcher and the interpreter is its child, so the
+    children are looked at as well.
+    """
+    if appended.exists():
+        return True
+    try:
+        launched = psutil.Process(pid)
+        return any(
+            Path(file.path) == lock_file
+            for process in (launched, *launched.children(recursive=True))
+            for file in process.open_files()
+        )
+    except psutil.Error:
+        return False
+
+
+def _replay_recording_errors(errors: list[BaseException]) -> None:
+    """Replay the journal; an exception goes to *errors* for the test thread."""
+    try:
+        persistence._replay_failed_events()
+    except BaseException as exc:  # noqa: BLE001 — relayed to the test thread
+        errors.append(exc)
 
 
 def test_replay_never_deletes_another_processs_journalled_events(
@@ -155,45 +168,65 @@ def test_replay_never_deletes_another_processs_journalled_events(
     started = kiss_home / "child-started"
     appended = kiss_home / "child-appended"
 
+    errors: list[BaseException] = []
+    replay_thread = threading.Thread(
+        target=_replay_recording_errors, args=(errors,), name="journal-replay", daemon=True,
+    )
+    child: subprocess.Popen[str] | None = None
+    out = err = ""
     # Hold the database's write lock so the replay blocks *after* it has
     # taken its snapshot of the sidecar — the exact window in which
     # another process appends.
-    holder = sqlite3.connect(str(persistence._DB_PATH), timeout=30)
-    holder.execute("PRAGMA busy_timeout=30000")
-    holder.execute("BEGIN IMMEDIATE")
-    holder.execute(
-        "INSERT INTO events (task_id, seq, event_json, timestamp) "
-        "VALUES (?, ?, ?, ?)",
-        (local_task, 900, json.dumps({"type": "text", "text": "lock"}), 1.0),
-    )
-
-    replay_thread = threading.Thread(
-        target=persistence._replay_failed_events,
-        name="journal-replay",
-        daemon=True,
-    )
-    replay_thread.start()
-
-    child = subprocess.Popen(
-        [
-            sys.executable, "-c", _CHILD_SCRIPT,
-            str(started), str(appended), other_task,
-        ],
-        env={**os.environ, "KISS_HOME": str(kiss_home)},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    holder = db_files.connect(str(persistence._DB_PATH), timeout=30)
     try:
-        assert _wait_for(started, timeout=60), "the second process never ran"
-        _wait_for(appended, timeout=_APPEND_GRACE_S)
+        holder.execute("PRAGMA busy_timeout=30000")
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute(
+            "INSERT INTO events (task_id, seq, event_json, timestamp) "
+            "VALUES (?, ?, ?, ?)",
+            (local_task, 900, json.dumps({"type": "text", "text": "lock"}), 1.0),
+        )
+        replay_thread.start()
+        try:
+            # The peer starts only once the replay has claimed the sidecar.
+            assert wait_for(partial(_claimed, sidecar), timeout=60), (
+                f"the replay never claimed the journal: {errors}"
+            )
+            child = subprocess.Popen(
+                [
+                    sys.executable, "-c", _CHILD_SCRIPT,
+                    str(started), str(appended), other_task,
+                ],
+                env=source_pinned_env(KISS_HOME=str(kiss_home)),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert wait_for(started.exists, timeout=60), "the second process never ran"
+            # The peer's append overlaps the blocked replay: it is taking the journal's
+            # lock (or appended without it) while the replay's snapshot is still pending.
+            lock_file = Path(str(sidecar) + ".lock").resolve()
+            assert wait_for(
+                partial(_contending, child.pid, lock_file, appended), 60,
+            ), "the second process never tried to append"
+            assert replay_thread.is_alive() and any(
+                kiss_home.glob(sidecar.name + ".consumed-*")
+            ), f"the replay ended before the peer's append: {errors}"
+            wait_for(appended.exists, timeout=_APPEND_GRACE_S)
+        finally:
+            holder.rollback()
+            if child is not None:
+                try:
+                    out, err = child.communicate(timeout=120)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    out, err = child.communicate()
+            replay_thread.join(timeout=120)
     finally:
-        holder.rollback()
         holder.close()
-        out, err = child.communicate(timeout=120)
-        assert child.returncode == 0, f"child failed: {out}\n{err}"
-        replay_thread.join(timeout=120)
-        assert not replay_thread.is_alive()
+    assert child is not None and child.returncode == 0, f"child failed: {out}\n{err}"
+    assert not replay_thread.is_alive()
+    assert errors == []
 
     # Whatever the interleaving was, nothing may be lost: drain the
     # journal until it is empty and both batches must be in the events
@@ -278,8 +311,8 @@ def test_nothing_is_lost_while_the_database_keeps_refusing_writes(
     )
 
     db = persistence._get_db()
-    db.execute(
-        "CREATE TRIGGER reject_events BEFORE INSERT ON events "
+    db.execute(  # a trigger lives in the file of its table
+        f"CREATE TRIGGER {db_files.events_schema(db)}.reject_events BEFORE INSERT ON events "
         "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
     )
     try:
@@ -315,8 +348,8 @@ def test_a_live_batch_does_not_overtake_a_journalled_one(kiss_home: Path) -> Non
     """
     task_id, _chat = persistence._add_task("ordered transcript")
     db = persistence._get_db()
-    db.execute(
-        "CREATE TRIGGER refuse_earlier BEFORE INSERT ON events "
+    db.execute(  # a trigger lives in the file of its table
+        f"CREATE TRIGGER {db_files.events_schema(db)}.refuse_earlier BEFORE INSERT ON events "
         "WHEN NEW.event_json LIKE '%earlier%' "
         "BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END"
     )

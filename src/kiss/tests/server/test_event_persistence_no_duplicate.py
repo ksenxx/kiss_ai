@@ -15,34 +15,22 @@ history.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 from typing import Any
 
-import kiss.agents.sorcar.persistence as th
+import pytest
+
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import (
     _add_task,
     _flush_chat_events,
     _load_chat_events_by_task_id,
 )
-from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
+@pytest.mark.usefixtures("history_db", "clean_registry")
 class TestEventPersistenceNoDuplicate:
     """``_persist_event`` writes each event exactly once to the DB."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_broadcast_persists_each_event_exactly_once(self) -> None:
         printer = JsonPrinter()

@@ -36,6 +36,7 @@ from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
     MergeResult,
 )
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import posix_only
 
 
@@ -49,23 +50,6 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _make_repo(path: Path) -> Path:
-    """Create a fresh git repo on branch ``main`` with one commit."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    _git(path, "config", "user.email", "test@test.com").check_returncode()
-    _git(path, "config", "user.name", "Test").check_returncode()
-    _git(path, "config", "commit.gpgsign", "false").check_returncode()
-    (path / "README.md").write_text("# Test\n")
-    _git(path, "add", ".").check_returncode()
-    _git(path, "commit", "-m", "initial").check_returncode()
-    return path
-
-
 class TestB1ArrowFilenameNotARename:
     """A dirty file literally named ``x -> y`` is NOT a rename entry."""
 
@@ -74,7 +58,7 @@ class TestB1ArrowFilenameNotARename:
         self, tmp_path: Path
     ) -> None:
         """``copy_dirty_state`` mirrors 'x -> y' and keeps tracked x."""
-        repo = _make_repo(tmp_path / "repo")
+        repo = make_repo(tmp_path / "repo")
         (repo / "x").write_text("tracked x\n")
         (repo / "y").write_text("tracked y\n")
         _git(repo, "add", ".")
@@ -104,7 +88,7 @@ class TestB1ArrowFilenameNotARename:
     @posix_only("'>' and tab are illegal in Windows file names")
     def test_modified_arrow_file_is_copied(self, tmp_path: Path) -> None:
         """A tracked, modified file named 'a -> b' is mirrored verbatim."""
-        repo = _make_repo(tmp_path / "repo")
+        repo = make_repo(tmp_path / "repo")
         (repo / "a -> b").write_text("v1\n")
         (repo / "a").write_text("plain a\n")
         _git(repo, "add", ".")
@@ -124,7 +108,7 @@ class TestB1ArrowFilenameNotARename:
 
     def test_real_rename_is_still_mirrored(self, tmp_path: Path) -> None:
         """A genuine staged rename (plain names) is still handled."""
-        repo = _make_repo(tmp_path / "repo")
+        repo = make_repo(tmp_path / "repo")
         (repo / "old.txt").write_text("content\n")
         _git(repo, "add", ".")
         _git(repo, "commit", "-m", "add old.txt")
@@ -147,7 +131,7 @@ class TestB1ArrowFilenameNotARename:
         (audit S4/F3).  The modified source sorts before the copy, so the
         source was already mirrored when the copy entry was processed and
         a rename-style removal of ``old_name`` deleted it."""
-        repo = _make_repo(tmp_path / "repo")
+        repo = make_repo(tmp_path / "repo")
         original = "".join(f"original line {i}\n" for i in range(200))
         (repo / "a-source.txt").write_text(original)
         _git(repo, "add", ".")
@@ -177,7 +161,7 @@ class TestB2QuotedRenameSplit:
 
     def test_rename_with_tabs_both_sides_quoted(self, tmp_path: Path) -> None:
         """git mv 'a\\tb.txt' -> 'c\\td.txt' is mirrored into the worktree."""
-        repo = _make_repo(tmp_path / "repo")
+        repo = make_repo(tmp_path / "repo")
         old = "a\tb.txt"
         new = "c\td.txt"
         (repo / old).write_text("tabbed content\n")
@@ -208,7 +192,7 @@ class TestB2QuotedRenameSplit:
 
     def test_rename_only_new_side_quoted(self, tmp_path: Path) -> None:
         """git mv plain.txt -> 'c\\td.txt' (only target quoted) works."""
-        repo = _make_repo(tmp_path / "repo")
+        repo = make_repo(tmp_path / "repo")
         new = "c\td2.txt"
         (repo / "plain.txt").write_text("plain content\n")
         _git(repo, "add", ".")
@@ -226,7 +210,7 @@ class TestB2QuotedRenameSplit:
 
     def test_rename_only_old_side_quoted(self, tmp_path: Path) -> None:
         """git mv 'a\\tb2.txt' -> plain2.txt (only source quoted) works."""
-        repo = _make_repo(tmp_path / "repo")
+        repo = make_repo(tmp_path / "repo")
         old = "a\tb2.txt"
         (repo / old).write_text("was tabbed\n")
         _git(repo, "add", ".")
@@ -250,7 +234,7 @@ class TestB3StashBeforeCheckout:
         self, tmp_path: Path
     ) -> None:
         """Dirty edits on another branch no longer cause CHECKOUT_FAILED."""
-        repo = _make_repo(tmp_path / "repo")
+        repo = make_repo(tmp_path / "repo")
         (repo / "base.txt").write_text("base v1\n")
         _git(repo, "add", ".")
         _git(repo, "commit", "-m", "add base.txt")
@@ -302,7 +286,7 @@ class TestB3StashBeforeCheckout:
         self, tmp_path: Path
     ) -> None:
         """Regression guard: dirty edits on the original branch itself."""
-        repo = _make_repo(tmp_path / "repo")
+        repo = make_repo(tmp_path / "repo")
         (repo / "base.txt").write_text("base v1\n")
         _git(repo, "add", ".")
         _git(repo, "commit", "-m", "add base.txt")

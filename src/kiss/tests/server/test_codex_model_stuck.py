@@ -58,7 +58,6 @@ class TestCodexModelStuckBug:
             th._KISS_DIR = kiss_dir
             th._DB_PATH = kiss_dir / "history.db"
 
-            os.environ.setdefault("KISS_WORKDIR", tmpdir)
             server = AgentServer()
 
             events: list[dict[str, Any]] = []

@@ -20,23 +20,18 @@ emission into ``printer.emitted`` for inspection.
 
 from __future__ import annotations
 
-import threading
-
 from kiss.tests.server._memory_printer import MemoryPrinter
 
 
 def _emit_on(printer: MemoryPrinter, task_id: str, event: dict) -> None:
-    """Set the thread-local task_id and broadcast *event* — exactly the
-    pattern an agent thread uses on every broadcast."""
+    """Bind the calling thread to *task_id* and broadcast *event* — exactly
+    the pattern an agent thread uses on every broadcast.
 
-    def runner() -> None:
-        printer._thread_local.task_id = task_id
-        printer.broadcast(event)
-
-    t = threading.Thread(target=runner)
-    t.start()
-    t.join(timeout=5)
-    assert not t.is_alive(), "broadcast worker hung"
+    The binding is thread-local state of this test's own printer, so no
+    worker thread is needed.
+    """
+    printer.adopt_thread_binding(task_id)
+    printer.broadcast(event)
 
 
 class TestMultiViewerFanout:

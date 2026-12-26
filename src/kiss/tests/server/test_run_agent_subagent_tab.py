@@ -29,25 +29,38 @@ persistence — executes for real.
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
-import shutil
-import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
 from typing import Any, cast
 
 from kiss.agents.sorcar import daemon_client
 from kiss.agents.sorcar import persistence as _persistence
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core import user_config
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import make_test_tls, open_local_connection
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import init_repo
+from kiss.tests.server.conftest import join_run_workers
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    IsolatedKissHome,
+    join_task_threads,
+    run_on_loop,
+    shutdown_server,
+    stop_loop,
+)
 
 PARENT_TAB_ID = "webtab-parent-1"
+
+# The ``daemon_client.run`` arguments that get a scripted run admitted with no
+# provider credentials: a known model with an endpoint of its own is an endpoint
+# run (``task_runner``), and the stubbed ``run`` never calls that endpoint.
+OFFLINE_RUN: dict[str, Any] = {
+    "model": STANDIN_MODEL,
+    "model_config": {"base_url": "http://127.0.0.1:9/v1", "api_key": "kiss-test-key"},
+    "auto_classify": False,
+}
 
 
 def _viewer_sub_tab_id(child_task_id: str) -> str:
@@ -72,95 +85,64 @@ class DaemonLocalHarness(unittest.TestCase):
     SERVER: type[RemoteAccessServer] = RemoteAccessServer
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="run_agent_subtab_")
-        self.endpoint_file = Path(self.tmpdir) / "sorcar-local.json"
-        self.repo = str(Path(self.tmpdir) / "repo")
-        Path(self.repo).mkdir(parents=True, exist_ok=True)
-        init_repo(self.repo)
-
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved_persistence = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
-        self._saved_config_override = (
-            vars(user_config).get("CONFIG_DIR"),
-            vars(user_config).get("CONFIG_PATH"),
-        )
-        user_config.CONFIG_DIR = kiss_dir
-        user_config.CONFIG_PATH = kiss_dir / "config.json"
+        # Every resource is undone by a cleanup registered as soon as it
+        # exists, so a failing (or skipping) setup step still releases what
+        # came before it.  Cleanups run in reverse: the daemon stops first
+        # (its sweep stops and joins the workers while their home and the
+        # stubbed ``run`` are still in place), a worker that outlives it
+        # fails the test, then ``run`` is restored, the loop is closed, and
+        # the home goes last (kept while a straggler may still write it).
+        self.home = IsolatedKissHome(prefix="run_agent_subtab_")
+        self._earlier_threads = set(threading.enumerate())
+        self.addCleanup(self.home.cleanup)
+        self.tmpdir = str(self.home.tmpdir)
+        self.repo = str(self.home.repo)
+        self.endpoint_file = self.home.tmpdir / "sorcar-local.json"
 
         self.loop = asyncio.new_event_loop()
         self.loop_thread = threading.Thread(
             target=self.loop.run_forever, daemon=True,
         )
         self.loop_thread.start()
-        certfile, keyfile, _ca = make_test_tls(Path(self.tmpdir))
+        self.addCleanup(stop_loop, self.loop, self.loop_thread)
+        self._viewer_writer: Any | None = None
+        self._viewer_drain: Any | None = None
+        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
+        self._original_run = self._parent_class.run
+        self.addCleanup(setattr, self._parent_class, "run", self._original_run)
+        self.addCleanup(self._join_tasks)
+        certfile, keyfile, _ca = make_test_tls(self.home.tmpdir)
         self.server = self.SERVER(
             local_endpoint_file=self.endpoint_file,
             certfile=str(certfile), keyfile=str(keyfile),
             work_dir=self.repo,
         )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_private_async(), self.loop,
-        ).result(timeout=30)
+        # Registered before the start is awaited, so a start that fails or
+        # times out is still shut down.
+        self.addCleanup(self._shutdown_server)
+        run_on_loop(self.loop, self.server.start_private_async(), timeout=30)
 
-        self._viewer_writer: Any | None = None
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
+    def _shutdown_server(self) -> None:
+        # ``self.server`` is read now: a suite may have replaced it.
+        shutdown_server(self.server, self.loop)
 
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        from kiss.server import agent_state
+    def _join_tasks(self) -> None:
+        """Join every task worker this test started; a straggler fails the test.
 
-        agent_state.agent_states.clear()
-
-        async def _shutdown() -> None:
-            if self._viewer_writer is not None:
-                try:
-                    self._viewer_writer.close()
-                except Exception:
-                    pass
-            await self.server.stop_async()
-            pending = [
-                t for t in asyncio.all_tasks()
-                if t is not asyncio.current_task()
-            ]
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-
-        try:
-            asyncio.run_coroutine_threadsafe(
-                _shutdown(), self.loop,
-            ).result(timeout=5)
-        except Exception:
-            pass
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-
-        close_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_persistence
-        saved_dir, saved_path = self._saved_config_override
-        if saved_dir is None:
-            if "CONFIG_DIR" in vars(user_config):
-                delattr(user_config, "CONFIG_DIR")
-        else:
-            user_config.CONFIG_DIR = saved_dir
-        if saved_path is None:
-            if "CONFIG_PATH" in vars(user_config):
-                delattr(user_config, "CONFIG_PATH")
-        else:
-            user_config.CONFIG_PATH = saved_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        The registered slots are joined first (a run admitted but not yet
+        started included), then every ``_run_task`` thread started since
+        ``setUp``: a worker releases its slot before its last broadcasts
+        (a dispatch's final ``subagentDone``, its run's end), so the slots
+        alone miss that tail.  Either join keeps a straggler as a leftover
+        worker, so its home is not deleted under it.
+        """
+        stragglers = join_task_threads(30.0)
+        join_run_workers(self._earlier_threads, 30.0)
+        if stragglers:
+            raise AssertionError(
+                f"task threads still alive after 30s: {stragglers}; "
+                f"the home {self.tmpdir} is left in place"
+            )
 
     def _open_viewer(self) -> list[dict[str, Any]]:
         """Open a chat-page-like local connection and drain its events."""
@@ -186,7 +168,7 @@ class DaemonLocalHarness(unittest.TestCase):
                 except json.JSONDecodeError:
                     continue
 
-        asyncio.run_coroutine_threadsafe(_drain(), self.loop)
+        self._viewer_drain = asyncio.run_coroutine_threadsafe(_drain(), self.loop)
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             with self.server._printer._ws_lock:
@@ -207,6 +189,29 @@ class DaemonLocalHarness(unittest.TestCase):
             timeout=5,
         )
 
+    def _fence_viewer(self, received: list[dict[str, Any]]) -> None:
+        """Return once *received* holds every frame the daemon sent the viewer so far.
+
+        The task threads are joined first, so their last broadcasts are
+        made; the reply to a request sent after that is written behind
+        all of them (a connection's frames go out in order).
+        """
+        self._join_tasks()
+        drain = self._viewer_drain
+        assert drain is not None, "no viewer is open"
+
+        def _replies() -> int:
+            return sum(1 for e in list(received) if e.get("type") == "inputHistory")
+
+        seen = _replies()
+        self._send_from_viewer({"type": "getInputHistory"})
+        self._wait_for(
+            lambda: _replies() > seen or drain.done(), what="the viewer's fence reply",
+        )
+        if drain.done():
+            drain.result()
+            raise AssertionError("the viewer connection closed before the fence")
+
     @staticmethod
     def _wait_for(
         predicate: Any, timeout: float = 15.0, what: str = "condition",
@@ -224,17 +229,20 @@ class DaemonLocalHarness(unittest.TestCase):
         registry_during_child: dict[str, Any],
         child_release: threading.Event,
         child_marker: str,
+        hold: float = 30.0,
     ) -> None:
-        """Stub the LLM boundary; the child run blocks on *child_release*."""
+        """Stub the LLM boundary; the child run blocks on *child_release*.
+
+        ``registry_during_child["tabs"]`` is written last before the
+        child blocks: once it is there, the "before" measurement is done.
+        A child not released within *hold* seconds fails its run.  A test
+        that fails still releases the child (a cleanup).
+        """
+        self.addCleanup(child_release.set)
 
         def stub_run(self_agent: Any, **kwargs: Any) -> str:
             prompt = str(kwargs.get("prompt_template", ""))
             if child_marker in prompt:
-                registry_during_child["tabs"] = [
-                    dict(entry)
-                    for entry in
-                    self.server._agent_server.tab_registry.snapshot()
-                ]
                 # What a NESTED spawn (the child calling run_parallel
                 # or run_agent itself) would use as its parent tab —
                 # before any client watches the child, and after the
@@ -242,7 +250,13 @@ class DaemonLocalHarness(unittest.TestCase):
                 registry_during_child["nested_parent_before"] = (
                     self_agent._subagent_parent_tab_id()
                 )
-                child_release.wait(timeout=30)
+                registry_during_child["tabs"] = [
+                    dict(entry)
+                    for entry in
+                    self.server._agent_server.tab_registry.snapshot()
+                ]
+                if not child_release.wait(timeout=hold):
+                    raise AssertionError("the test never released the child run")
                 registry_during_child["nested_parent_after"] = (
                     self_agent._subagent_parent_tab_id()
                 )
@@ -281,6 +295,7 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
             work_dir=self.repo,
             endpoint_file=self.endpoint_file,
             timeout=60,
+            **OFFLINE_RUN,
         )
         assert parent.success is True
         assert parent.task_id
@@ -300,14 +315,18 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
         child_out: dict[str, Any] = {}
 
         def dispatch_child() -> None:
-            child_out["result"] = daemon_client.run(
-                child_marker,
-                work_dir=self.repo,
-                parent_task_id=parent.task_id,
-                parent_tab_id=PARENT_TAB_ID,
-                endpoint_file=self.endpoint_file,
-                timeout=60,
-            )
+            try:
+                child_out["result"] = daemon_client.run(
+                    child_marker,
+                    work_dir=self.repo,
+                    parent_task_id=parent.task_id,
+                    parent_tab_id=PARENT_TAB_ID,
+                    endpoint_file=self.endpoint_file,
+                    timeout=60,
+                    **OFFLINE_RUN,
+                )
+            except BaseException as exc:  # handed to the test thread below
+                child_out["error"] = exc
 
         dispatcher = threading.Thread(target=dispatch_child, daemon=True)
         dispatcher.start()
@@ -348,7 +367,9 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
 
             # 3. A client opening the sub-agent tab subscribes it to
             #    the child's stream (what media/main.js does on
-            #    ``new_tab``): the fan-out then targets that tab.
+            #    ``new_tab``): the fan-out then targets that tab.  The
+            #    child is held until the viewer has the running-tab
+            #    announcement (the subscription alone is provisional).
             viewer_sub_tab_id = _viewer_sub_tab_id(child_task_id)
             self._send_from_viewer({
                 "type": "resumeSession",
@@ -356,14 +377,23 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
                 "tabId": viewer_sub_tab_id,
             })
             self._wait_for(
-                lambda: viewer_sub_tab_id
-                in self.server._printer._fanout_targets(child_task_id),
-                what="viewer sub-agent tab subscription",
+                lambda: any(
+                    e.get("type") == "openSubagentTab"
+                    and e.get("tab_id") == viewer_sub_tab_id
+                    for e in list(received)
+                ),
+                what="the viewer's running sub-agent tab announcement",
             )
+            assert viewer_sub_tab_id in self.server._printer._fanout_targets(child_task_id)
         finally:
+            # Joined here, before any cleanup stops the daemon, even when
+            # a check above failed: the client must not outlive it.  A
+            # failed dispatch is the cause of any check that failed above.
             child_release.set()
-        dispatcher.join(timeout=60)
-        assert not dispatcher.is_alive(), "child dispatch never returned"
+            dispatcher.join(timeout=60)
+            assert not dispatcher.is_alive(), "child dispatch never returned"
+            if "error" in child_out:
+                raise AssertionError("the child dispatch failed") from child_out["error"]
         child = child_out["result"]
         assert child.success is True
         assert child.task_id == child_task_id
@@ -386,14 +416,15 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
         )
         # Exactly one completion per watching tab: the normal-path
         # signal and its exception-path backstop must never both fire.
-        time.sleep(0.3)
-        done_events = [
-            e for e in list(received) if e.get("type") == "subagentDone"
-        ]
-        done_ids = [str(e.get("tab_id")) for e in done_events]
-        assert len(done_ids) == len(set(done_ids)), (
-            f"subagentDone double-fired: {done_ids!r}"
+        self._fence_viewer(received)
+        done = collections.Counter(
+            (str(e.get("tab_id")), str(e.get("task_id")))
+            for e in list(received) if e.get("type") == "subagentDone"
         )
+        api_tab = next(tab for tab, _ in done if tab.startswith("api-"))
+        assert done == {
+            (viewer_sub_tab_id, child_task_id): 1, (api_tab, child_task_id): 1,
+        }, f"subagentDone is not one per watching tab: {done!r}"
 
         # 4b. A nested spawn made by the child must be parented under
         #     the tab every chat client gave the child — never the hidden
@@ -499,6 +530,7 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
             work_dir=self.repo,
             endpoint_file=self.endpoint_file,
             timeout=60,
+            **OFFLINE_RUN,
         )
         assert parent.success is True
 
@@ -510,31 +542,31 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
             parent_tab_id=PARENT_TAB_ID,
             endpoint_file=self.endpoint_file,
             timeout=60,
+            **OFFLINE_RUN,
         )
         assert child.success is True
 
-        def _new_tab_task_ids() -> set[str]:
-            return {
-                str(e.get("task_id"))
-                for e in list(received)
-                if e.get("type") == "new_tab"
-                and e.get("parent_tab_id") == PARENT_TAB_ID
-            }
-
-        def _done_count() -> int:
-            return sum(
-                1 for e in list(received)
-                if e.get("type") == "subagentDone"
-                and str(e.get("tab_id", "")).startswith("api-")
-            )
-
-        # One new_tab per subtask row, and one completion per row
-        # (both target the dispatch's api- id here: no client tab ever
-        # subscribed to either child row).
-        self._wait_for(
-            lambda: len(_new_tab_task_ids()) == 2 and _done_count() == 2,
-            what="two new_tab broadcasts and two subagentDone signals",
+        # One new_tab per subtask row, and exactly one completion per
+        # row for the row's own sub-agent tab id (the one a page opened
+        # from ``new_tab`` holds).  The dispatch's api- id, a tab no
+        # page shows, is told once, as the run ends with its last row.
+        self._fence_viewer(received)
+        new_tab_ids = collections.Counter(
+            str(e.get("task_id"))
+            for e in list(received)
+            if e.get("type") == "new_tab" and e.get("parent_tab_id") == PARENT_TAB_ID
         )
+        assert len(new_tab_ids) == 2 and set(new_tab_ids.values()) == {1}, new_tab_ids
+        done = collections.Counter(
+            (str(e.get("tab_id")), str(e.get("task_id")))
+            for e in list(received) if e.get("type") == "subagentDone"
+        )
+        api_tab = next(tab for tab, _ in done if tab.startswith("api-"))
+        _, last_row = new_tab_ids
+        assert done == {
+            **{(_viewer_sub_tab_id(task_id), task_id): 1 for task_id in new_tab_ids},
+            (api_tab, last_row): 1,
+        }, f"subagentDone is not one per row's tab and one for the dispatch: {done!r}"
         # Both rows nest under the calling task.
         nested_ids = {
             str(row.get("task_id"))
@@ -542,7 +574,7 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
                 parent.task_id,
             )
         }
-        assert _new_tab_task_ids() <= nested_ids
+        assert set(new_tab_ids) <= nested_ids
 
     def test_parentless_dispatch_keeps_top_level_tab(self) -> None:
         """Without a parent, the dispatch keeps its registry tab and
@@ -561,6 +593,7 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
             work_dir=self.repo,
             endpoint_file=self.endpoint_file,
             timeout=60,
+            **OFFLINE_RUN,
         )
         assert result.success is True
         api_tabs = [
@@ -570,11 +603,7 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
         assert len(api_tabs) == 1, (
             f"an ordinary run must keep its registry tab, got {api_tabs!r}"
         )
-        # The terminal broadcasts have flushed by the time the client's
-        # result event arrived (same ordering the subagentDone assertion
-        # of the parented test relies on); give the viewer stream a
-        # moment to drain before the negative check.
-        time.sleep(0.5)
+        self._fence_viewer(received)
         leaked = [
             e for e in list(received)
             if e.get("type") in ("new_tab", "subagentDone")
@@ -636,6 +665,7 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
             work_dir=self.repo,
             endpoint_file=self.endpoint_file,
             timeout=60,
+            **OFFLINE_RUN,
         )
         assert parent.success is True
 
@@ -653,6 +683,7 @@ class RunAgentSubagentTabTest(DaemonLocalHarness):
                 parent_reviewer=parent_reviewer,
                 endpoint_file=self.endpoint_file,
                 timeout=60,
+                **OFFLINE_RUN,
             )
             assert child.success is True
 

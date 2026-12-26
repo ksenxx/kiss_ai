@@ -458,7 +458,8 @@ def test_run_options_are_forwarded_to_daemon(tmp_path: Path, daemon: RecordingDa
             "auto_classify": false,
             "use_memory": "true",
             "add_to_system_prompt": "Answer in French.",
-            "add_to_prompt": "Cite sources."
+            "add_to_prompt": "Cite sources.",
+            "docker_image": "record-only:review"
         }""",
         tool_profile=" review ",
     )
@@ -472,11 +473,7 @@ def test_run_options_are_forwarded_to_daemon(tmp_path: Path, daemon: RecordingDa
     assert sent["appendToSystemPrompt"] == "Answer in French."
     assert sent["appendToPrompt"] == "Cite sources."
     assert sent["toolProfile"] == "review"
-    # ``options['docker_image']`` is accepted by the parser, but
-    # ``dispatch_result`` forwards only the calling task's live
-    # container (``inherit_from_parent``), so an explicit value is
-    # dropped; it is not asserted here until the dispatcher either
-    # forwards it or stops accepting the key.
+    assert sent["dockerImage"] == "record-only:review"
 
     # Path mode honours an explicit browser request too; ``null`` and
     # ``""`` mean "not passed", so the defaults stand.

@@ -18,14 +18,14 @@ that window:
   the in-flight ``_cmd_run`` then reached ``thread.start()`` AFTER the
   shutdown sweep, so the run's untrusted setup executed with no
   watchdog and its history row was abandoned (review Finding 1).
-* ``_stop_task`` accepts the stop and arms a start-waiting watchdog,
+* ``_signal_stop`` accepts the stop and arms a start-waiting watchdog,
   but the watchdog gives up after 30 s; a ``_cmd_run`` stalled longer
   than that in the registry write then started the run with nothing
   left to enforce the accepted stop (review Finding 2).
 
 The fix is a start/cancel handshake owned by ``_cmd_run``: immediately
 before ``thread.start()`` it atomically (under ``STATE_LOCK``, the
-same lock the sweep and ``_stop_task`` flag under) observes the
+same lock the sweep and ``_signal_stop`` flag under) observes the
 stop/shutdown state and routes a pre-cancelled run straight through
 terminal cancellation — the worker thread is never started and the
 run's untrusted setup never executes.
@@ -64,52 +64,30 @@ a real thread whose bootstrap dwells between the two steps.
 
 from __future__ import annotations
 
-import asyncio
-import json
 import os
-import shutil
-import tempfile
-import textwrap
 import threading
 import time
 from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest import TestCase
 
-from kiss.agents.sorcar import local_endpoint
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.tab_registry import TabRegistry
-from kiss.server.task_runner import _state_owns_thread, _TaskRunnerMixin
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import connect_local
+from kiss.server.task_runner import (
+    _state_owns_thread,
+    _TaskRunnerMixin,
+    wait_for_thread_start,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    LocalDaemonTestCase,
+    LocalJsonClient,
+    blocking_sea_script,
+)
+from kiss.tests.server.pause import Pause, noted_on
 
 _STOP_LABEL = "Task stopped by user"
 _SHUTDOWN_LABEL = "Task interrupted by server restart/shutdown"
-
-_BLOCKING_SCRIPT = textwrap.dedent(
-    """
-    import pathlib
-    import time
-
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def settings(self, settings):
-            \"\"\"Block until released; raise so no model is ever invoked.\"\"\"
-            (_DIR / "entered").write_text("1", encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release").exists():
-                    raise RuntimeError("released before the stop landed")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the stop")
-    """
-)
 
 
 class _ParkingTabRegistry(TabRegistry):
@@ -159,130 +137,41 @@ class _RaisingTabRegistry(TabRegistry):
         return super().update_tab(tab_id, **kwargs)
 
 
-class _LocalClient:
-    """JSON-frame client of the server's local endpoint, driven on *loop*.
-
-    The connection and its reader task live on the server's event loop
-    (the test thread talks to them through
-    ``run_coroutine_threadsafe``); events are collected under a
-    condition the test thread waits on.
-    """
-
-    def __init__(self, endpoint_file: str, loop: asyncio.AbstractEventLoop) -> None:
-        self.loop = loop
-        self.events: list[dict[str, Any]] = []
-        self._cond = threading.Condition()
-        self.ws = asyncio.run_coroutine_threadsafe(
-            connect_local(Path(endpoint_file), open_timeout=30), loop,
-        ).result(timeout=30)
-        asyncio.run_coroutine_threadsafe(self._reader(), loop)
-
-    async def _reader(self) -> None:
-        while True:
-            try:
-                message = await self.ws.recv()
-            except Exception:
-                return
-            with self._cond:
-                self.events.append(json.loads(message))
-                self._cond.notify_all()
-
-    def send(self, cmd: dict[str, Any]) -> None:
-        asyncio.run_coroutine_threadsafe(
-            self.ws.send(json.dumps(cmd)), self.loop,
-        ).result(timeout=30)
-
-    def wait_for(
-        self,
-        event_type: str,
-        tab_id: str,
-        timeout: float = 30.0,
-        **fields: Any,
-    ) -> dict[str, Any]:
-        """Return the first *event_type* event for *tab_id* matching *fields*."""
-        deadline = time.monotonic() + timeout
-        with self._cond:
-            while True:
-                for ev in self.events:
-                    if (
-                        ev.get("type") == event_type
-                        and ev.get("tabId") == tab_id
-                        and all(ev.get(k) == v for k, v in fields.items())
-                    ):
-                        return ev
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError(
-                        f"no {event_type!r} for {tab_id!r}; got "
-                        f"{[e.get('type') for e in self.events]}",
-                    )
-                self._cond.wait(remaining)
-
-    def close(self) -> None:
-        asyncio.run_coroutine_threadsafe(self.ws.close(), self.loop).result(timeout=10)
-
-
-class TestPrestartShutdownAndStopHandshake(TestCase):
+class TestPrestartShutdownAndStopHandshake(LocalDaemonTestCase):
     """A run must never start after a shutdown sweep or an accepted stop."""
+
+    home_prefix = "kiss-audit0903-prestart-"
 
     def setUp(self) -> None:
         os.environ.setdefault("KISS_WORKDIR", "/tmp")
         agent_state.agent_states.clear()
-        self.tmp = Path(tempfile.mkdtemp(prefix="kiss-audit0903-prestart-"))
-        # A cleanup, not tearDown: it also runs when the server start below
-        # or the drain in tearDown times out.
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        super().setUp()
+        self.tmp = Path(self.tmpdir)
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
         self.script = self.tmp / "agent.py"
-        self.script.write_text(_BLOCKING_SCRIPT, encoding="utf-8")
-        self.endpoint_file = str(self.tmp / "sorcar-local.json")
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
-        self.remote = RemoteAccessServer(
-            local_endpoint_file=self.endpoint_file, work_dir=str(self.work_dir),
-        )
+        self.script.write_text(blocking_sea_script(), encoding="utf-8")
         self.registry: _ParkingTabRegistry | None = None
-        asyncio.run_coroutine_threadsafe(
-            self.remote.start_private_async(), self.loop,
-        ).result(timeout=30)
-        self.client1 = _LocalClient(self.endpoint_file, self.loop)
-        self.client2 = _LocalClient(self.endpoint_file, self.loop)
+        # The daemon's cleanups (task join, shutdown, loop stop and close)
+        # are registered as each resource is acquired; the gates are
+        # released first, before the task threads are joined.
+        self.start_daemon()
+        self.addCleanup(self._release_gates)
+        self.client1 = LocalJsonClient(self.endpoint_file)
+        self.addCleanup(self.client1.close)
+        self.client2 = LocalJsonClient(self.endpoint_file)
+        self.addCleanup(self.client2.close)
 
-    def tearDown(self) -> None:
+    def _release_gates(self) -> None:
         (self.tmp / "release").write_text("1", encoding="utf-8")
         if self.registry is not None:
             self.registry.unpark.set()
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        self.client1.close()
-        self.client2.close()
-
-        async def _drain() -> None:
-            ws_server = self.remote._ws_server
-            if ws_server is not None:
-                ws_server.close()
-                try:
-                    await asyncio.wait_for(ws_server.wait_closed(), timeout=10)
-                except TimeoutError:
-                    pass
-            local_endpoint.remove_endpoint_if_owned(
-                self.remote._local_endpoint_file, self.remote._local_token,
-            )
-
-        asyncio.run_coroutine_threadsafe(_drain(), self.loop).result(timeout=15)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        agent_state.agent_states.clear()
 
     def _park_registry(self, tab_id: str) -> _ParkingTabRegistry:
         """Swap in a registry that parks *tab_id*'s run publication."""
         registry = _ParkingTabRegistry(self.tmp / "tabs.json", tab_id)
         self.registry = registry
-        self.remote._agent_server.tab_registry = registry
+        self.server._agent_server.tab_registry = registry
         return registry
 
     def _send_run(self, tab_id: str, run_token: str) -> None:
@@ -312,7 +201,7 @@ class TestPrestartShutdownAndStopHandshake(TestCase):
 
         def _sweep() -> None:
             try:
-                self.remote._stop_active_agent_tasks()
+                self.server._stop_active_agent_tasks()
             except BaseException as exc:  # noqa: BLE001 — recorded for assertion
                 sweep_error.append(exc)
 
@@ -372,7 +261,7 @@ class TestPrestartShutdownAndStopHandshake(TestCase):
         that will never start.
         """
         tab_id = "prestart-raise-tab"
-        server = self.remote._agent_server
+        server = self.server._agent_server
         server.tab_registry = _RaisingTabRegistry(
             self.tmp / "tabs-raise.json", tab_id,
         )
@@ -433,11 +322,17 @@ class TestPrestartShutdownAndStopHandshake(TestCase):
 
 
 class _SlowStartThread(threading.Thread):
-    """Real thread that dwells between publishing its ident and its started flag."""
+    """Real thread that parks between publishing its ident and its started flag."""
+
+    def __init__(self) -> None:
+        super().__init__(target=time.sleep, args=(0,), daemon=True)
+        self.parked = threading.Event()
+        self.go = threading.Event()
 
     def _set_native_id(self) -> None:
-        """Stretch the step ``_bootstrap_inner`` runs between the two."""
-        time.sleep(0.3)
+        """Park in the step ``_bootstrap_inner`` runs between the two until *go*."""
+        self.parked.set()
+        self.go.wait(timeout=30)
         super()._set_native_id()  # type: ignore[misc]
 
 
@@ -447,9 +342,18 @@ def _start_under_state_lock(thread: threading.Thread) -> None:
         thread.start()
 
 
+def _run_watchdog(
+    worker: threading.Thread, state: AgentState, errors: list[BaseException],
+) -> None:
+    try:
+        _TaskRunnerMixin._force_stop_thread(worker, partial(_state_owns_thread, state, worker))
+    except BaseException as exc:  # noqa: BLE001 — recorded for assertion
+        errors.append(exc)
+
+
 def test_stop_watchdog_waits_out_a_worker_that_is_still_starting() -> None:
     """The watchdog joins a starting worker only once ``start()`` has returned."""
-    worker = _SlowStartThread(target=time.sleep, args=(0,), daemon=True)
+    worker = _SlowStartThread()
     state = AgentState(
         "slow-start-task",
         tab_id="slow-start-tab",
@@ -459,16 +363,29 @@ def test_stop_watchdog_waits_out_a_worker_that_is_still_starting() -> None:
     )
     agent_state.register(state)
     starter = threading.Thread(target=_start_under_state_lock, args=(worker,), daemon=True)
+    errors: list[BaseException] = []
+    watchdog = threading.Thread(target=_run_watchdog, args=(worker, state, errors), daemon=True)
+    entered = threading.Event()
     try:
         starter.start()
-        deadline = time.monotonic() + 30
-        while worker.ident is None:
-            assert time.monotonic() < deadline, "worker never published its ident"
-            time.sleep(0.001)
+        assert worker.parked.wait(timeout=30), "the worker never reached its bootstrap"
+        # Inside the window: the ident is published, ``start()`` has not returned.
+        assert worker.ident is not None
+        assert starter.is_alive()
+        with Pause(wait_for_thread_start.__code__, partial(noted_on, watchdog, entered)):
+            watchdog.start()
+            assert entered.wait(timeout=30), "the watchdog never entered its start check"
+        worker.go.set()
+        watchdog.join(timeout=30)
+        assert not watchdog.is_alive(), "the watchdog never returned"
         # Raised "cannot join thread before it is started" before the fix.
-        _TaskRunnerMixin._force_stop_thread(worker, partial(_state_owns_thread, state, worker))
+        assert errors == []
         worker.join(timeout=30)
         assert not worker.is_alive()
     finally:
+        worker.go.set()
         starter.join(timeout=30)
+        if watchdog.ident is not None:
+            watchdog.join(timeout=30)
         agent_state.unregister(state.task_id)
+    assert not starter.is_alive()

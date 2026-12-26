@@ -8,215 +8,162 @@ User-visible bug
 ----------------
 When a task is started from the chat page, the task's panel
 does not appear in the History sidebar until the task FINISHES.
-Pressing Run shows the task in the active tab, but the History
-sidebar list still lacks the row for the new task — only after the
-task ends does the row appear.
 
 Root cause (pre-fix)
 --------------------
-The frontend's ``refreshHistory()`` is triggered by either:
-
-* a ``tasks_updated`` broadcast (handled in main.js), OR
-* a ``status running=True`` broadcast (its handler also calls
-  ``refreshHistory()``).
-
-``status running=True`` is emitted by ``web_server._run_task_inner``
-BEFORE the agent run actually starts — which means BEFORE
-``ChatSorcarAgent.run`` calls ``persistence._add_task`` to insert
-the ``task_history`` row.  ``refreshHistory`` then queries history
-while the row does not yet exist in the DB.  No ``tasks_updated``
-broadcast is emitted at start time; the only existing
-``tasks_updated`` broadcast lives in
-``server/task_runner.py`` and fires AT THE END of the task.  Net
-effect: the sidebar gets one refresh request before the row exists
-and the next refresh trigger arrives only when the task finishes.
+The frontend's ``refreshHistory()`` is triggered by a ``tasks_updated``
+broadcast or by ``status running=True``.  The status is sent before
+``ChatSorcarAgent.run`` inserts the ``task_history`` row, and the only
+``tasks_updated`` came at the END of the task, so the sidebar's one
+refresh at start found no row.
 
 Fix under test
 --------------
-``ChatSorcarAgent.run`` must emit ``{"type": "tasks_updated"}``
-through its printer immediately after ``_add_task`` has committed
-the row, so the frontend can refresh and pick up the new row while
-the task is still running.
+``ChatSorcarAgent.run`` emits ``{"type": "tasks_updated"}`` right after
+``_add_task`` has committed the row.
 
-This test drives the full production code path:
-
-1. Real ``AgentServer`` over an in-process printer that captures
-   every broadcast event (and the timestamp of each broadcast
-   relative to the agent run lifecycle).
-2. Issue a ``run`` command exactly as the chat page does.
-3. Patch the underlying ``SorcarAgent.run`` so it blocks on a
-   ``threading.Event`` — simulating an agent that is RUNNING but
-   has not yet produced a result.  While blocked, the test asserts
-   that:
-
-   a. ``_add_task`` has already inserted the row into
-      ``task_history`` (the row is visible via the public
-      ``persistence._load_history`` API), and
-   b. a ``tasks_updated`` broadcast has been emitted by the agent
-      (covering the new sidebar refresh path).
-
-4. Release the block, let the task finish, and tear down.
+The run is real: a real ``AgentServer`` and agent whose model is a
+loopback endpoint (no API key needed) that holds the agent's first call,
+so the task is provably still running while the test looks.
 """
 
 from __future__ import annotations
 
+import functools
 import shutil
 import tempfile
 import threading
-import time
 import unittest
 from typing import Any, cast
 
 import kiss.agents.sorcar.persistence as th
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
+from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import wait_for
+from kiss.tests.persistence_helpers import keep_leftover_worker, retire_when_drained
 from kiss.tests.server.conftest import (
+    PersistenceState,
+    clear_agent_states,
     init_repo,
     redirect_persistence,
     restore_persistence,
-    restore_sorcar_parent_run,
 )
+from kiss.tests.server.parallel_agent_harness import STANDIN_MODEL
+from kiss.tests.server.test_sent_file_previews import _GatedModel
 
 
-class _BlockingFakeAgentRun:
-    """Replacement for ``SorcarAgent``'s parent ``run`` that blocks on
-    a release event so the test can observe the in-flight task state.
-
-    Records when ``run`` is entered and exited so assertions can
-    distinguish broadcasts emitted DURING the run from those emitted
-    after the run returns.
-    """
-
-    def __init__(self) -> None:
-        self.entered_event = threading.Event()
-        self.release_event = threading.Event()
-        self.entered_at_count: int | None = None
-        self.exit_at_count: int | None = None
-
-    def install(self, broadcast_counter: list[int]) -> Any:
-        parent = cast(Any, SorcarAgent.__mro__[1])
-        original = parent.run
-
-        def _run_proxy(self_agent: object, **kwargs: object) -> str:
-            self.entered_at_count = broadcast_counter[0]
-            self.entered_event.set()
-            self.release_event.wait(timeout=10)
-            printer = kwargs.get("printer")
-            if printer is not None and hasattr(printer, "broadcast"):
-                cast(Any, printer).broadcast({
-                    "type": "result", "text": "done", "success": True,
-                })
-            self.exit_at_count = broadcast_counter[0]
-            return "success: true\nsummary: done\n"
-
-        parent.run = _run_proxy
-        return original
-
-
-class TestTaskStartRefreshesHistory(unittest.TestCase):
-    """Starting a task must broadcast ``tasks_updated`` so the History
-    sidebar refreshes while the task is still running."""
+class HeldRunCase(unittest.TestCase):
+    """A real task run whose first model call is held until cleanup."""
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        try:
+            saved = redirect_persistence(self.tmpdir)
+        except BaseException:
+            shutil.rmtree(self.tmpdir)
+            raise
+        # Deferred while a worker that outlived its join runs (see _join).
+        self.addCleanup(retire_when_drained, functools.partial(_retire, saved, self.tmpdir))
         init_repo(self.tmpdir)
+        self.model = _GatedModel()
+        self.addCleanup(self.model.stop)
+        self.model.hold()
 
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-        self.events_lock = threading.Lock()
-        self.broadcast_counter = [0]
+    def start_held_run(self, server: AgentServer, tab_id: str, prompt: str) -> None:
+        """Start a run on *tab_id* and return once its model call is held.
 
-        printer = self.server.printer
-        real_broadcast = printer.broadcast
-
-        def capture(event: dict[str, Any]) -> None:
-            ev = printer._inject_task_id(event)
-            with printer._lock:
-                printer._record_event(ev)
-            printer._persist_event(ev)
-            with self.events_lock:
-                self.broadcast_counter[0] += 1
-                self.events.append({
-                    **ev, "_seq": self.broadcast_counter[0],
-                })
-            try:
-                real_broadcast(event)
-            except Exception:
-                pass
-
-        printer.broadcast = capture  # type: ignore[assignment]
-
-        self.blocker = _BlockingFakeAgentRun()
-        self.original_run = self.blocker.install(self.broadcast_counter)
-
-    def tearDown(self) -> None:
-        self.blocker.release_event.set()
-        state = agent_state.find_by_tab("tab-start")
-        if state is not None and state.task_thread is not None:
-            state.task_thread.join(timeout=10)
-        restore_sorcar_parent_run(self.original_run)
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        agent_state.agent_states.clear()
-
-    def _filter(self, ev_type: str) -> list[dict[str, Any]]:
-        with self.events_lock:
-            return [e for e in self.events if e.get("type") == ev_type]
-
-    def test_starting_task_broadcasts_tasks_updated_before_finish(
-        self,
-    ) -> None:
-        """While the agent is RUNNING, ``tasks_updated`` must have been
-        broadcast AND the new row must be present in ``task_history``.
+        Cleanups registered here release the model and join the worker,
+        asserting it ended, before the model and persistence are torn down.
         """
-        tab_id = "tab-start"
-        self.server._handle_command({
+        server._handle_command({
             "type": "run",
-            "prompt": "starting task that should appear in history",
-            "model": "claude-opus-4-6",
+            "prompt": prompt,
+            "model": STANDIN_MODEL,
+            "modelConfig": self.model.model_config,
             "workDir": self.tmpdir,
             "tabId": tab_id,
         })
+        state = agent_state.find_by_tab(tab_id)
+        assert state is not None
+        # Read once: the worker clears its slot as it ends.
+        thread = state.task_thread
+        assert thread is not None
+        self.addCleanup(self._join, thread)
+        self.addCleanup(self.model.release)
+        assert wait_for(self._model_called), "the run never called the model"
 
-        assert self.blocker.entered_event.wait(timeout=10), (
-            "patched parent ``SorcarAgent.run`` was never invoked; "
-            "did ``_run_task_inner`` fail to start the agent?"
-        )
-        entered_seq = self.blocker.entered_at_count
-        assert entered_seq is not None
+    def _model_called(self) -> bool:
+        return bool(self.model.requests)
+
+    @staticmethod
+    def _join(thread: threading.Thread) -> None:
+        thread.join(timeout=30)
+        if thread.is_alive():
+            keep_leftover_worker(thread)
+            raise AssertionError("task worker did not end after the model was released")
+
+
+def _retire(saved: PersistenceState, tmpdir: str) -> None:
+    """Empty the registry, restore persistence and delete *tmpdir*."""
+    clear_agent_states()
+    try:
+        restore_persistence(saved)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+class _CapturingPrinter(JsonPrinter):
+    """Real :class:`JsonPrinter` that also keeps every broadcast event."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[dict[str, Any]] = []
+        self.events_lock = threading.Lock()
+
+    def broadcast(self, event: dict[str, Any]) -> None:
+        """Keep *event*, then broadcast it."""
+        with self.events_lock:
+            self.events.append(event)
+        super().broadcast(event)
+
+    def of_type(self, ev_type: str) -> list[dict[str, Any]]:
+        """Return the events of *ev_type* broadcast so far."""
+        with self.events_lock:
+            return [e for e in self.events if e.get("type") == ev_type]
+
+
+class TestTaskStartRefreshesHistory(HeldRunCase):
+    """Starting a task must broadcast ``tasks_updated`` so the History
+    sidebar refreshes while the task is still running."""
+
+    def test_starting_task_broadcasts_tasks_updated_before_finish(self) -> None:
+        """While the agent is RUNNING, ``tasks_updated`` must have been
+        broadcast AND the new row must be present in ``task_history``.
+        """
+        printer = _CapturingPrinter()
+        server = AgentServer(printer=printer)
+        prompt = "starting task that should appear in history"
+        self.start_held_run(server, "tab-start", prompt)
 
         rows = th._load_history(limit=10)
         assert rows, "expected at least one task_history row at start"
-        assert rows[0]["task"] == (
-            "starting task that should appear in history"
-        ), f"unexpected task text in row: {rows[0]}"
+        assert rows[0]["task"] == prompt, f"unexpected task text in row: {rows[0]}"
         running_task_id = cast(str, rows[0]["id"])
 
-        with self.events_lock:
-            tasks_updated_before_run = [
-                e for e in self.events
-                if e.get("type") == "tasks_updated"
-                and int(e.get("_seq", 0)) <= int(entered_seq)
-            ]
-        assert tasks_updated_before_run, (
-            "no ``tasks_updated`` broadcast was emitted before the "
-            "agent run started.  The History sidebar therefore "
-            "cannot pick up the new running task until the task "
-            "ENDS, which is the user-visible bug.  Broadcasts seen "
-            "so far: "
-            f"{[e.get('type') for e in self.events]}"
+        assert printer.of_type("tasks_updated"), (
+            "no ``tasks_updated`` broadcast while the agent is running, so the "
+            "History sidebar cannot show the task until it ENDS.  Broadcasts: "
+            f"{[e.get('type') for e in printer.events]}"
         )
 
-        before = len(self._filter("history"))
-        self.server._get_history(query=None, offset=0)
-        history_events = self._filter("history")
+        before = len(printer.of_type("history"))
+        server._get_history(query=None, offset=0)
+        history_events = printer.of_type("history")
         assert len(history_events) > before, (
             "_get_history did not emit a fresh ``history`` broadcast"
         )
-        latest = history_events[-1]
-        sessions = latest.get("sessions") or []
+        sessions = history_events[-1].get("sessions") or []
         assert any(
             isinstance(s, dict) and s.get("task_id") == running_task_id
             for s in sessions
@@ -224,16 +171,6 @@ class TestTaskStartRefreshesHistory(unittest.TestCase):
             f"running task {running_task_id} missing from history "
             f"sidebar response while task is running: {sessions}"
         )
-
-        self.blocker.release_event.set()
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            state = agent_state.find_by_tab(tab_id)
-            if state is None or state.task_thread is None:
-                break
-            if not state.task_thread.is_alive():
-                break
-            time.sleep(0.05)
 
 
 if __name__ == "__main__":

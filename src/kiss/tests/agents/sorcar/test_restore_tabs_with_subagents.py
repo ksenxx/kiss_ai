@@ -25,25 +25,8 @@ side of all three is in ``tests/server/test_restore_tabs_with_subagents.py``.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
-from pathlib import Path
-
 import kiss.agents.sorcar.persistence as th
-
-
-def _redirect(tmpdir: str) -> tuple[Path, Path]:
-    """Redirect the persistence DB to a temp dir; return saved state."""
-    saved = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return saved
-
-
-def _restore(saved: tuple[Path, Path]) -> None:
-    th._DB_PATH, th._KISS_DIR = saved
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
 def _seed_parent_with_subagents(
@@ -100,19 +83,10 @@ def _seed_parent_with_subagents(
     return parent_id, sub_ids
 
 
-class TestLatestChatEventsSkipSubagentRows:
+class TestLatestChatEventsSkipSubagentRows(TempDbTestBase):
     """``_load_latest_chat_events_by_chat_id`` must return the latest
     NON-sub-agent row: chat-id-only resumes always target the parent
     session, while sub-agent rows are loaded explicitly by task id."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_latest_skips_trailing_subagent_rows(self) -> None:
         chat_id = "chat-restart-2"

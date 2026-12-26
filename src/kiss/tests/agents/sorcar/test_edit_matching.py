@@ -151,3 +151,11 @@ def test_nearest_region_of_a_long_text_is_found_at_once() -> None:
     wanted = "x = 1\n" * 20_000 + "changed\n"
     assert nearest_region(same, wanted) == (1, 20_001, "x = 1\n" * 20_001)
     assert time.monotonic() - started < 15
+    # Audit P154-1: a large stale block among similar lines; one comparison of an 18 kB
+    # window took 1.5 s and the windows within the character budget took 5 s together.
+    lines = [f"value_{n} = compute(alpha, beta) + {n}\n" for n in range(2_000)]
+    stale = "".join(line.replace(" + ", " + 1 + ") for line in lines[1_000:1_400])
+    started = time.monotonic()
+    region = nearest_region("".join(lines), stale)
+    assert time.monotonic() - started < 3
+    assert region is not None and region[:2] == (1_001, 1_400)

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import os
 import shutil
@@ -58,13 +59,21 @@ from websockets.exceptions import ConnectionClosed
 from kiss.agents.sorcar import local_endpoint, persistence, sea_commands
 from kiss.core.config import kiss_home
 from kiss.server import agent_state
+from kiss.server.task_runner import _TaskRunnerMixin
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
+from kiss.tests.conftest import in_call, wait_for
+from kiss.tests.persistence_helpers import retire_when_drained
+from kiss.tests.server.conftest import clear_agent_states, join_run_workers
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     StandInModelServer,
     finish_response,
+    join_task_threads,
+    shutdown_server,
+    stop_loop,
 )
+from kiss.tests.server.pause import Pause, noted
 
 _HELP_TEXT = "slowhelp: the help text"
 
@@ -99,7 +108,8 @@ class _LocalClient:
         self.ws = local_endpoint.connect(endpoint_file)
         self.events: list[dict[str, Any]] = []
         self._cond = threading.Condition()
-        threading.Thread(target=self._reader, daemon=True).start()
+        self._thread = threading.Thread(target=self._reader, daemon=True)
+        self._thread.start()
 
     def _reader(self) -> None:
         while True:
@@ -145,7 +155,16 @@ class _LocalClient:
                 self._cond.wait(remaining)
 
     def close(self) -> None:
+        """Close the connection and join the reader thread, failing if it does not end."""
         self.ws.close()
+        self._thread.join(timeout=10)
+        assert not self._thread.is_alive(), "the client's reader outlived its connection"
+
+
+def _retire(tmp: Path) -> None:
+    """Empty the task registry and delete the test's directory *tmp*."""
+    clear_agent_states()
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _help_results() -> Counter[str]:
@@ -204,10 +223,13 @@ class TestEarlyReturnRuns(TestCase):
     """``/slowhelp help`` runs end like a run whose subtask loop finished."""
 
     def setUp(self) -> None:
+        # Each cleanup is registered as what it undoes is set up; they run
+        # in reverse: the task workers end first, the registry is cleared
+        # and the directory removed last, once every worker has ended.
         os.environ.setdefault("KISS_WORKDIR", "/tmp")
-        agent_state.agent_states.clear()
+        clear_agent_states()
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-early-return-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(retire_when_drained, functools.partial(_retire, self.tmp))
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
         sea = self.tmp / "seas" / "slowhelp" / "slowhelp_sea.py"
@@ -223,30 +245,76 @@ class TestEarlyReturnRuns(TestCase):
         sea_commands.refresh_registry()
         assert sea_commands.get_command("slowhelp") == sea.resolve()
         self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        loop_thread.start()
+        self.addCleanup(stop_loop, self.loop, loop_thread)
         self.remote = RemoteAccessServer(
             local_endpoint_file=self.tmp / "sorcar-local.json",
             work_dir=str(self.work_dir),
         )
+        self.addCleanup(shutdown_server, self.remote, self.loop)
         asyncio.run_coroutine_threadsafe(
             self.remote.start_private_async(), self.loop,
         ).result(timeout=30)
         self.client = _LocalClient(self.tmp / "sorcar-local.json")
+        self.addCleanup(self.client.close)
+        self.earlier = set(threading.enumerate())
+        self.addCleanup(self._release_and_join_workers)
 
-    def tearDown(self) -> None:
+    def _release_and_join_workers(self) -> None:
+        """Release ``description()`` and join every task worker, failing on a straggler.
+
+        The registered threads are joined first (one still to start is
+        waited for), then every ``_run_task`` worker this test started,
+        so a finishing run whose slot is cleared and the re-run it
+        dispatches are joined too.  A straggler is kept as a leftover:
+        the registry and the directory are then retired once it ends.
+        """
         (self.sea_dir / "release").write_text("1", encoding="utf-8")
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        self.client.close()
-        asyncio.run_coroutine_threadsafe(
-            self.remote.stop_async(), self.loop,
-        ).result(timeout=60)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        agent_state.agent_states.clear()
+        stragglers = join_task_threads(30)
+        join_run_workers(self.earlier)
+        self.assertEqual(stragglers, [], "a task thread outlived its 30 s join")
+
+    def _wait_runs_ended(self, tab_id: str, runs: int) -> None:
+        """Wait until *tab_id* has been reported not running *runs* times."""
+        wait_for(
+            lambda: sum(not e["running"] for e in self.client.matching("status", tab_id)) >= runs,
+            timeout=60,
+        )
+
+    def _assert_each_message_ran_with_its_file(
+        self,
+        endpoint: _RecordingEndpoint,
+        tab_id: str,
+        expected: list[tuple[str, list[bytes]]],
+    ) -> None:
+        """Once the re-run has ended, check it asked the model once per message, in order.
+
+        A subtask's prompt recaps the earlier ones, so the message a
+        request is for is the marker present that appears last in it; a
+        request carrying none of the markers fails rather than being
+        taken for the first one.  The help answer and the three
+        subtasks all succeed, the tab running twice.
+        """
+        self._wait_runs_ended(tab_id, 2)
+        self.assertEqual(
+            [e["running"] for e in self.client.matching("status", tab_id)],
+            [True, False, True, False],
+        )
+        self.assertEqual(
+            [e["success"] for e in self.client.matching("result", tab_id)],
+            [True, True, True, True],
+        )
+        markers = [text for text, _images in expected]
+        received = []
+        for text, images in endpoint.user_messages():
+            present = [marker for marker in markers if marker in text]
+            self.assertTrue(present, f"a request carries none of the messages: {text!r}")
+            received.append((max(present, key=text.rfind), images))
+        self.assertEqual(
+            received, expected,
+            "BUG: a message typed during the help run was dropped or got another's file",
+        )
 
     def _run_help(self, tab_id: str, **overrides: Any) -> None:
         """Send a real ``/slowhelp help`` run and park it in ``description()``.
@@ -270,11 +338,7 @@ class TestEarlyReturnRuns(TestCase):
             **overrides,
         })
         entered = self.sea_dir / "entered"
-        deadline = time.monotonic() + 30
-        while not entered.exists():
-            if time.monotonic() > deadline:
-                raise AssertionError("description() never ran")
-            time.sleep(0.02)
+        self.assertTrue(wait_for(entered.exists, timeout=30), "description() never ran")
 
     def test_task_followup_typed_during_help_runs_next(self) -> None:
         """A ``<task>`` message typed while ``description()`` runs becomes the tab's next run."""
@@ -302,11 +366,7 @@ class TestEarlyReturnRuns(TestCase):
             "No model available", rerun["text"],
             "BUG: the <task> follow-up accepted during the help run was dropped",
         )
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and (
-            sum(not e["running"] for e in self.client.matching("status", tab_id)) < 2
-        ):
-            time.sleep(0.05)
+        self._wait_runs_ended(tab_id, 2)
         self.assertEqual(
             [e["running"] for e in self.client.matching("status", tab_id)],
             [True, False, True, False],
@@ -348,39 +408,11 @@ class TestEarlyReturnRuns(TestCase):
         # The plain prompt is re-run as the tab's next run and the two
         # follow-ups queue on it in order, each with its own file: the
         # endpoint sees three model calls, one per message.
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and len(endpoint.user_messages()) < 3:
-            time.sleep(0.05)
-        # A subtask's prompt recaps the earlier ones, so the message a
-        # request is for is the marker that appears last in it.
-        received = [
-            (max((plain, task_a, task_b), key=text.rfind), images)
-            for text, images in endpoint.user_messages()
-        ]
-        self.assertEqual(
-            received,
-            [
-                (plain, [b"png-of-plain"]),
-                (task_a, [b"png-of-a"]),
-                (task_b, [b"png-of-b"]),
-            ],
-            "BUG: a message typed during the help run was dropped or got another's file",
-        )
-        # One run, three subtasks: the help answer and three results,
-        # the tab running twice.
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and (
-            sum(not e["running"] for e in self.client.matching("status", tab_id)) < 2
-        ):
-            time.sleep(0.05)
-        self.assertEqual(
-            [e["running"] for e in self.client.matching("status", tab_id)],
-            [True, False, True, False],
-        )
-        self.assertEqual(
-            [e["success"] for e in self.client.matching("result", tab_id)],
-            [True, True, True, True],
-        )
+        self._assert_each_message_ran_with_its_file(endpoint, tab_id, [
+            (plain, [b"png-of-plain"]),
+            (task_a, [b"png-of-a"]),
+            (task_b, [b"png-of-b"]),
+        ])
 
     def test_followups_typed_after_queue_closed_each_run_with_own_file(self) -> None:
         """A plain prompt and ``<task>`` messages typed after closure all run with their own files.
@@ -419,11 +451,10 @@ class TestEarlyReturnRuns(TestCase):
             (self.sea_dir / "release").write_text("1", encoding="utf-8")
             # The queue closes before the help row's insert, which
             # then parks on the lock with the run still active.
-            deadline = time.monotonic() + 30
-            while not state.followup_queue_closed:
-                if time.monotonic() > deadline:
-                    raise AssertionError("the follow-up queue never closed")
-                time.sleep(0.02)
+            self.assertTrue(
+                wait_for(lambda: state.followup_queue_closed, timeout=30),
+                "the follow-up queue never closed",
+            )
             for prompt, name in ((f"<task>{task_a}</task>", "a"), (f"<task>{task_b}</task>", "b")):
                 self.client.send({
                     "type": "run",
@@ -439,9 +470,7 @@ class TestEarlyReturnRuns(TestCase):
             # The acknowledgment is sent on receipt, before the message
             # is queued: wait for the queue itself.
             queued = [plain, f"<task>{task_a}</task>", f"<task>{task_b}</task>"]
-            deadline = time.monotonic() + 30
-            while state.pending_user_messages != queued and time.monotonic() < deadline:
-                time.sleep(0.02)
+            wait_for(lambda: state.pending_user_messages == queued, timeout=30)
             self.assertEqual(state.pending_user_messages, queued)
             self.assertEqual(state.queued_followup_tasks, [])
         finally:
@@ -451,32 +480,11 @@ class TestEarlyReturnRuns(TestCase):
         self.assertEqual(result["text"], _HELP_TEXT)
         # The plain prompt is re-run as the tab's next run and the two
         # tagged messages queue on it in order, each with its own file.
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and (
-            sum(not e["running"] for e in self.client.matching("status", tab_id)) < 2
-        ):
-            time.sleep(0.05)
-        received = [
-            (max((plain, task_a, task_b), key=text.rfind), images)
-            for text, images in endpoint.user_messages()
-        ]
-        self.assertEqual(
-            received,
-            [
-                (plain, [b"png-of-plain"]),
-                (task_a, [b"png-of-a"]),
-                (task_b, [b"png-of-b"]),
-            ],
-            "BUG: a message typed after the queue closed was dropped or got another's file",
-        )
-        self.assertEqual(
-            [e["running"] for e in self.client.matching("status", tab_id)],
-            [True, False, True, False],
-        )
-        self.assertEqual(
-            [e["success"] for e in self.client.matching("result", tab_id)],
-            [True, True, True, True],
-        )
+        self._assert_each_message_ran_with_its_file(endpoint, tab_id, [
+            (plain, [b"png-of-plain"]),
+            (task_a, [b"png-of-a"]),
+            (task_b, [b"png-of-b"]),
+        ])
 
     def test_stop_during_help_persistence_is_not_injected(self) -> None:
         """A Stop while the help row is written yields the help answer, not a second result."""
@@ -499,27 +507,46 @@ class TestEarlyReturnRuns(TestCase):
         # Queued and echoed (its autocomplete record is a database write
         # of its own, which must not meet the lock below).
         self.client.wait_for("prompt", tab_id, text=followup)
+        state = agent_state.find_by_tab(tab_id)
+        assert state is not None
+        worker = state.task_thread
+        assert worker is not None
         # Park the help row's insert in SQLite's busy wait: a second
         # connection holds the database's write lock.
         blocker = sqlite3.connect(str(persistence._DB_PATH), timeout=30)
         blocker.execute("BEGIN IMMEDIATE")
+        watchdog_entered = threading.Event()
         try:
             (self.sea_dir / "release").write_text("1", encoding="utf-8")
-            # ``description()`` returns within 20 ms of the release and
-            # the runner reaches ``_add_task`` right after; the stop
-            # then lands while the insert waits on the lock.
-            time.sleep(0.5)
-            self.client.send({"type": "stop", "tabId": tab_id, "taskId": f"tok-{tab_id}"})
-            ack = self.client.wait_for("stop_ack", tab_id)
-            self.assertTrue(ack["accepted"])
-            # The watchdog joins 1 s and then injects unless the stop
-            # was acknowledged; hold the lock past that point.
-            time.sleep(2.5)
+            # The Stop lands while the worker's help-row insert waits on the lock.
+            self.assertTrue(
+                wait_for(lambda: in_call(worker, "_add_task"), timeout=30),
+                "the help row's insert never started",
+            )
+            with Pause(
+                _TaskRunnerMixin._force_stop_thread.__code__,
+                functools.partial(noted, watchdog_entered),
+            ):
+                self.client.send({"type": "stop", "tabId": tab_id, "taskId": f"tok-{tab_id}"})
+                ack = self.client.wait_for("stop_ack", tab_id)
+                self.assertTrue(ack["accepted"])
+                # The watchdog joins the worker for 1 s, then injects
+                # unless the stop was acknowledged: it has made that
+                # check once it has returned, the lock still held.
+                self.assertTrue(watchdog_entered.wait(30), "no Stop watchdog was started")
+            self.assertTrue(
+                wait_for(
+                    lambda: not any(
+                        in_call(t, "_force_stop_thread") for t in threading.enumerate()
+                    ),
+                    timeout=30,
+                ),
+                "the Stop watchdog never returned",
+            )
+            self.assertTrue(worker.is_alive(), "the worker ended before the lock was released")
             # With the answer complete, the follow-up stays queued with
             # its file for the leftover re-dispatch (the stop then drops
             # it, as it drops a plain leftover prompt).
-            state = agent_state.find_by_tab(tab_id)
-            assert state is not None
             self.assertTrue(state.stop_acknowledged)
             self.assertTrue(state.followup_queue_closed)
             self.assertEqual(state.queued_followup_tasks, ["follow-up with a file"])

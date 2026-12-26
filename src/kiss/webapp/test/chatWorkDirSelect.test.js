@@ -4,7 +4,7 @@
 // add your name here
 
 // End-to-end (JSDOM) tests for the working directory drop-down of the
-// bottom strip ("machine > directory" along the bottom of the window): it
+// top strip ("machine > directory" along the top of the window): it
 // lists the directory the next task runs in (selected), every other
 // directory selected so far (configData.recent_work_dirs, most recent
 // first) and a final "Choose ..." entry that opens a folder picker.
@@ -31,8 +31,6 @@
 'use strict';
 
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
 const {
   makePage,
   runTests,
@@ -49,6 +47,8 @@ const {
   rootRows,
   answerListing,
   answerWorkDirCheck,
+  pickProject,
+  submitPrompt,
 } = require('./workdir_helpers');
 const {
   click,
@@ -56,11 +56,10 @@ const {
   tabIds: openTabIds,
   pickMachine,
   stripButton,
-  MEDIA,
 } = require('./simplify2_harness');
 const {MACHINES} = require('./settings_helpers');
 const {showPane, key} = require('./ui_antipattern_harness');
-const {cssRule, installTokenisedCss} = require('./designTokens');
+const {installTokenisedCss} = require('./designTokens');
 
 const NOW = Date.now() / 1000;
 const RECENTS = [
@@ -234,16 +233,6 @@ function testPickTakenBackAfterTheExplorerMoved() {
   );
 }
 
-/** Submit *text* from the composer; the posted `submit` message. */
-function submitPrompt(win, posted, text) {
-  const before = msgs(posted, 'submit').length;
-  byId(win, 'task-input').value = text;
-  click(win, byId(win, 'send-btn'));
-  const sent = msgs(posted, 'submit');
-  assert.strictEqual(sent.length, before + 1, 'one submit is posted');
-  return sent[sent.length - 1];
-}
-
 /** Bring a background chat on screen the way the Chats panel's pick does. */
 function switchToChat(win, tabId) {
   assert.ok(openTabIds(win).includes(tabId), 'tab ' + tabId + ' is open');
@@ -255,16 +244,22 @@ function switchToChat(win, tabId) {
 function testStripShowsMachineThenDirectory() {
   const {win} = makePage();
   loadMainCss(win);
-  const strip = byId(win, 'bottom-strip');
-  const sep = byId(win, 'bottom-strip-sep');
+  const strip = byId(win, 'top-strip');
+  const sep = byId(win, 'top-strip-sep');
   assert.strictEqual(
     Array.from(strip.children, el => el.id).join(','),
-    'bottom-strip-icon,chat-machine-wrap,bottom-strip-sep,chat-workdir-wrap,chat-project-sep,chat-project-wrap',
+    'top-strip-icon,chat-machine-wrap,top-strip-sep,chat-workdir-wrap,chat-project-sep,chat-project-wrap',
     'the app\'s icon, machine, ">", directory -- in that order -- then the project',
   );
-  // The strip is the last thing in the flow of the window, under the
-  // composer.
-  assert.strictEqual(strip.previousElementSibling, byId(win, 'input-area'));
+  // The strip is the first thing in the window, over everything else
+  // the app shows.  The slot of the Stop of a phone's folded composer,
+  // which follows the composer, takes no room in the flow (it is off
+  // here, and floats over the transcript on a phone).
+  assert.strictEqual(strip.parentElement, byId(win, 'app'));
+  assert.strictEqual(strip.previousElementSibling, null);
+  const stopSlot = byId(win, 'drawer-stop-slot');
+  assert.strictEqual(win.getComputedStyle(stopSlot).display, 'none');
+  assert.strictEqual(stopSlot.previousElementSibling, byId(win, 'input-area'));
   // The project's drop-down is off the row while no project exists
   // (projectsPage.test.js covers it).
   for (const id of ['chat-project-sep', 'chat-project-wrap']) {
@@ -288,19 +283,8 @@ function testStripShowsMachineThenDirectory() {
       ['kiss-sr-only', 'strip-select-label'],
     );
   });
-  // jsdom computes no ::after pseudo-element, so the one thing that
-  // matters for behaviour (the chevron is drawn by the button itself,
-  // so a click on it presses the button) is read from the stylesheet
-  // rule.
-  assert.ok(
-    /content:\s*''/.test(
-      cssRule(
-        fs.readFileSync(path.join(MEDIA, 'main.css'), 'utf8'),
-        '.strip-select-btn::after',
-      ),
-    ),
-    "the chevron is the button's own",
-  );
+  // That a click on the chevron presses the button is measured in a
+  // real browser: test_pane_layout.py, _assert_chevrons_follow_the_names.
   for (const id of ['chat-machine', 'chat-workdir']) {
     const select = byId(win, id);
     assert.ok(select.hidden, id + ': the select is never shown');
@@ -369,7 +353,7 @@ function testMachineAloneOffersChoose() {
   const {win} = makePage();
   send(win, {type: 'configData', machine: 'box', config: {}});
   assert.ok(
-    !byId(win, 'bottom-strip-sep').hidden,
+    !byId(win, 'top-strip-sep').hidden,
     '"box: No working directory"',
   );
   assert.deepStrictEqual(optionLabels(win), [
@@ -770,6 +754,85 @@ function testRemotePickerChoiceSupersedesAPendingCheck() {
   assert.ok(/\/new-choice$/.test(currentDir(win)), 'the newer choice stays');
 }
 
+/** Open "Choose ...", type *dir* into its path box and press "Select
+ *  Folder": the dialog asks the daemon to list *dir* first. */
+function selectTypedFolder(win, posted, dir) {
+  pick(win, CHOOSE);
+  const picker = byId(win, 'folder-picker');
+  const opened = msgs(posted, 'listDir').pop();
+  send(win, {type: 'dirListing', token: opened.token, path: opened.path});
+  picker.querySelector('.folder-picker-input').value = dir;
+  click(win, picker.querySelector('.folder-picker-select'));
+  const listing = msgs(posted, 'listDir').pop();
+  assert.strictEqual(listing.path, dir);
+  assert.ok(/^picker:/.test(listing.token));
+  return listing;
+}
+
+function testTypedSelectIsTheChatsFolderCheck() {
+  // A "Select Folder" of a typed path waits for the daemon to list it,
+  // as a drop-down pick does: a prompt sent meanwhile waits for the
+  // folder instead of starting in the one being left, and a newer
+  // drop-down pick for the chat supersedes it in either reply order.
+  const {win, posted} = makePage();
+  send(win, {
+    type: 'configData',
+    config: {work_dir: '/work/ws', recent_work_dirs: RECENTS},
+  });
+  const picker = () => byId(win, 'folder-picker');
+  let listing = selectTypedFolder(win, posted, '/typed');
+  byId(win, 'task-input').value = 'list the files';
+  click(win, byId(win, 'send-btn'));
+  assert.strictEqual(msgs(posted, 'submit').length, 0, 'the prompt waits');
+  send(win, {type: 'dirListing', token: listing.token, path: '/typed'});
+  assert.ok(picker().hidden);
+  assert.strictEqual(currentDir(win), '/typed');
+  assert.deepStrictEqual(
+    msgs(posted, 'submit').map(m => m.workDir),
+    ['/typed'],
+    'the prompt goes out in the folder picked',
+  );
+
+  // Closed before its listing came, the Select takes nothing and the
+  // prompt stays in the box.
+  listing = selectTypedFolder(win, posted, '/closed');
+  byId(win, 'task-input').value = 'again';
+  click(win, byId(win, 'send-btn'));
+  click(win, picker().querySelector('.folder-picker-cancel'));
+  send(win, {type: 'dirListing', token: listing.token, path: '/closed'});
+  assert.strictEqual(msgs(posted, 'submit').length, 1);
+  assert.strictEqual(byId(win, 'task-input').value, 'again');
+  assert.strictEqual(currentDir(win), '/typed');
+
+  // A drop-down pick made while the Select waits is the newer gesture,
+  // whether its reply comes first or last.
+  for (const dropDownFirst of [false, true]) {
+    const picks = msgs(posted, 'pickWorkDir').length;
+    const dir = dropDownFirst ? '/home/u/middle' : '/home/u/newest';
+    listing = selectTypedFolder(win, posted, '/stale');
+    pick(win, dir);
+    if (dropDownFirst) answerWorkDirCheck(win, posted, dir);
+    send(win, {type: 'dirListing', token: listing.token, path: '/stale'});
+    if (!dropDownFirst) answerWorkDirCheck(win, posted, dir);
+    assert.deepStrictEqual(
+      msgs(posted, 'pickWorkDir')
+        .slice(picks)
+        .map(m => m.workDir),
+      [dir],
+      'the older Select takes nothing',
+    );
+    assert.strictEqual(currentDir(win), dir);
+    closeFolderPickerIfOpen(win);
+  }
+}
+
+/** Press Cancel on the folder picker when it is open. */
+function closeFolderPickerIfOpen(win) {
+  const picker = byId(win, 'folder-picker');
+  if (picker && !picker.hidden)
+    click(win, picker.querySelector('.folder-picker-cancel'));
+}
+
 /** Pick *dir* through the daemon round trip (drop-down -> listDir ->
  *  dirListing -> the chat's folder, told to the daemon as the tab's
  *  with pickWorkDir). */
@@ -884,13 +947,6 @@ function testPickIsTheChatsOwn() {
     0,
     'no pick ever changed the default',
   );
-}
-
-/** Pick project *id* ('' for none) in the strip's project drop-down. */
-function pickProject(win, id) {
-  const select = byId(win, 'chat-project');
-  select.value = id;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
 }
 
 // A chat in a project runs in its project's default folder, whatever
@@ -1147,11 +1203,10 @@ function testOrphanedFileTabBrowsesTheGlobalDir() {
   send(win, {type: 'tabs_state', tabs: [{tabId: owner, chatId: 'chat-1'}]});
   send(win, {type: 'tabs_state', tabs: []});
   assert.ok(!openTabIds(win).includes(owner), 'the owning chat is closed');
-  // The file is shown beside the task-info panel, whose Explorer and
-  // Source Control views follow the new workspace on their own: the
-  // view whose tab is the picked one at once, the other one, only
-  // marked stale meanwhile, when its tab is picked.
-  click(win, byId(win, 'meta-scm-tab'));
+  // The Explorer and Source Control apps follow the new workspace on
+  // their own: the app on show at once, the other one, only marked
+  // stale meanwhile, when it is opened.
+  showPane(win, 'meta-scm-tab');
   const before = msgs(posted, 'listDir').length;
   send(win, {type: 'workDirChanged', workDir: '/new'});
   assert.strictEqual(
@@ -1161,15 +1216,102 @@ function testOrphanedFileTabBrowsesTheGlobalDir() {
   );
   const status = msgs(posted, 'gitStatus').pop();
   assert.strictEqual(status.workDir, '/new');
-  click(win, byId(win, 'meta-explorer-tab'));
+  showPane(win, 'meta-explorer-tab');
   const listing = msgs(posted, 'listDir').pop();
   assert.strictEqual(listing.path, '/new');
   assert.strictEqual(listing.workDir, '/new');
 }
 
+/**
+ * Whether the strip shows its line (the machine, the folder, the
+ * project): main.css hides its parts until the body is
+ * `settings-known`.
+ */
+function stripShown(win) {
+  return win.document.body.classList.contains('settings-known');
+}
+
+// The daemon's list of its projects, which it sends before its
+// settings: it has none.
+const NO_PROJECTS = {type: 'projects', projects: [], chatProjects: {}};
+
+function testFirstMessageThatNamesTheFolderShowsIt() {
+  // Told its projects alone, the strip shows nothing, and a snapshot
+  // whose tabs have no folder names none.  (What a page that is told
+  // nothing shows after two seconds is test_chat_smoothness.py's.)
+  const tabs = makePage().win;
+  const tabId = tabs._testApi.getActiveTabId();
+  send(tabs, NO_PROJECTS);
+  send(tabs, {type: 'tabs_state', tabs: [{tabId, chatId: 'chat-1'}]});
+  assert.ok(!stripShown(tabs));
+  // The folder of the chat's tab: shown, in place of "No working
+  // directory".
+  send(tabs, {
+    type: 'tabs_state',
+    tabs: [{tabId, chatId: 'chat-1', workDir: '/tab/dir'}],
+  });
+  assert.deepStrictEqual(
+    [stripShown(tabs), currentDir(tabs)],
+    [true, '/tab/dir'],
+  );
+
+  // The daemon's default folder.
+  const changed = makePage().win;
+  send(changed, NO_PROJECTS);
+  send(changed, {type: 'workDirChanged', workDir: '/default/dir'});
+  assert.deepStrictEqual(
+    [stripShown(changed), currentDir(changed)],
+    [true, '/default/dir'],
+  );
+
+  // A folder told before the projects waits for them: the line is in
+  // the middle of the strip, where a project that came later would
+  // move it.
+  const early = makePage().win;
+  send(early, {type: 'workDirChanged', workDir: '/default/dir'});
+  assert.ok(!stripShown(early));
+  send(early, NO_PROJECTS);
+  assert.deepStrictEqual(
+    [stripShown(early), currentDir(early)],
+    [true, '/default/dir'],
+  );
+
+  // The daemon's settings, whether or not they name a folder.
+  const settings = makePage().win;
+  send(settings, NO_PROJECTS);
+  send(settings, {type: 'configData', config: {}});
+  assert.deepStrictEqual(
+    [stripShown(settings), currentDir(settings)],
+    [true, ''],
+  );
+
+  // The folder of the machine the chat runs on, and of no other.
+  const remote = makePage().win;
+  const reply = {
+    type: 'machineWorkDirs',
+    machine: 'gpu-box',
+    workDir: '/gpu/ws',
+    recentWorkDirs: [{path: '/gpu/ws', ts: NOW}],
+  };
+  send(remote, NO_PROJECTS);
+  send(remote, {type: 'machines', machines: MACHINES, checkedAt: 1});
+  send(remote, reply);
+  assert.ok(!stripShown(remote));
+  pickMachine(remote, 'gpu-box');
+  send(remote, reply);
+  assert.deepStrictEqual(
+    [stripShown(remote), currentDir(remote)],
+    [true, '/gpu/ws'],
+  );
+}
+
 const tests = [
   ['strip: machine, ">", directory', testStripShowsMachineThenDirectory],
   ['strip: nothing known offers "Choose ..."', testMachineAloneOffersChoose],
+  [
+    'the strip shows its line once the page is told the folder of the chat and the projects',
+    testFirstMessageThatNamesTheFolderShowsIt,
+  ],
   [
     'recents newest first after the current one',
     testRecentsListNewestFirstAfterTheCurrentOne,
@@ -1208,6 +1350,10 @@ const tests = [
   [
     'an orphaned file tab browses the global directory',
     testOrphanedFileTabBrowsesTheGlobalDir,
+  ],
+  [
+    'a typed Select Folder holds a prompt sent meanwhile and yields to a newer drop-down pick',
+    testTypedSelectIsTheChatsFolderCheck,
   ],
   [
     'two refusals in one millisecond are two toasts',

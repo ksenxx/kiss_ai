@@ -53,15 +53,13 @@ def _review_record(model: str, cost: float) -> dict[str, object]:
             "model": model, "cost_usd": cost, "tokens": 10, "round": 1, "findings": 0}
 
 
-def _task(cost: float, tokens: int, events: list[dict[str, object]],
-          finished: bool = True) -> str:
+def _task(cost: float, tokens: int, events: list[dict[str, object]]) -> str:
     extra: dict[str, object] = {"model": FABLE}
     task_id, _ = th._add_task(f"task {cost}", "", extra)
     for event in events:
         th._queue_chat_event(event, task_id)
-    final: dict[str, object] = {"cost": cost, "tokens": tokens, "steps": 1}
-    if finished:
-        final["endTs"] = int(time.time() * 1000)
+    final: dict[str, object] = {
+        "cost": cost, "tokens": tokens, "steps": 1, "endTs": int(time.time() * 1000)}
     th._flush_chat_events()
     th._save_task_extra(final, task_id=task_id)
     _set_timestamp(task_id, 1_790_000_000.0)

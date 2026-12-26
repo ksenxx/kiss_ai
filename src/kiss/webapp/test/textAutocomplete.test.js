@@ -140,6 +140,7 @@ onPage(
       {type: 'completions'},
     ]) {
       reply(page, ' the bug', over);
+      assert.strictEqual(ghost(page), '', JSON.stringify(over));
     }
     const forged = {
       type: 'ghost',
@@ -150,7 +151,9 @@ onPage(
     page.win.dispatchEvent(
       new page.win.MessageEvent('message', {data: forged, source: frame}),
     );
+    assert.strictEqual(ghost(page), '', 'a frame of the page');
     page.win.dispatchEvent(new page.win.MessageEvent('message', {data: null}));
+    assert.strictEqual(ghost(page), '');
     reply(page, undefined);
     assert.strictEqual(ghost(page), '');
 
@@ -217,6 +220,17 @@ onPage(
     key(page, title, 'Tab');
     assert.strictEqual(title.value, 'fix the bug an');
     assert.deepStrictEqual(rest(page), []);
+    // Nor half an emoji: a cut that would split one stops before it,
+    // in the ghost text and in what Tab puts into a box that takes
+    // less since.
+    offer(page, title, 'fix', ' the bug a\u{1F9EA}!');
+    assert.strictEqual(ghost(page), ' the bug a');
+    offer(page, title, 'fix', ' \u{1F9EA}');
+    assert.strictEqual(ghost(page), ' \u{1F9EA}');
+    title.maxLength = 5;
+    key(page, title, 'Tab');
+    assert.strictEqual(title.value, 'fix ');
+    title.maxLength = 14;
 
     // Ghost text continues the text the daemon was asked about.  Once
     // the page put another text in the box (a repaint, which tells
@@ -587,11 +601,17 @@ onPage(
     // steps once a space followed the word: seconds for this one, at
     // every keystroke, where a look back from the caret takes none.
     const word = 'p'.repeat(100000);
-    const began = Date.now();
+    // The main thread's CPU time, not the wall clock: a machine under
+    // load that deschedules the process is no slow pattern.  (Node
+    // before 22.19 has only the process-wide counter.)
+    const cpuUsage = process.threadCpuUsage || process.cpuUsage;
+    const began = cpuUsage.call(process);
     type(page, box, word + ' ');
     setPeople();
     type(page, box, word + ' a');
-    assert.ok(Date.now() - began < 2000, 'no keystroke freezes the page');
+    const spent = cpuUsage.call(process, began);
+    const ms = (spent.user + spent.system) / 1000;
+    assert.ok(ms < 2000, 'no keystroke freezes the page: ' + ms + ' ms');
     // The word at the caret is found as before, after a long one too.
     setPeople(PEOPLE);
     const at = word.length + 1;
@@ -1125,7 +1145,6 @@ onPage(
       '#cfg-remote-password',
       '#cfg-tunnel-url',
       '#cfg-custom-endpoint',
-      '.machines-rename-input',
       '.machines-add-form [name="name"]',
       '#task-input',
     ]) {
@@ -1250,7 +1269,9 @@ onPage(
     );
     // A word no file is called: the people alone.  An address typed from
     // its start goes whole, and no second space is put before one.
-    mention(page, 'cc ann@ex now', []);
+    const asked = page.posted.length;
+    harness.typeInto(win, inp, 'cc ann@ex now');
+    assert.deepStrictEqual(ofType(page.posted.slice(asked), 'getFiles'), []);
     assert.deepStrictEqual(composerList(page), []);
     inp.setSelectionRange(9, 9);
     mention(page, 'cc ann@ex now', []);

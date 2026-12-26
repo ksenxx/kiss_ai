@@ -101,6 +101,7 @@ class _NotingRelentlessAgent(RelentlessAgent):
         return super()._summarize_failed_session(executor, session, exc)
 
 
+@pytest.mark.live_api
 @requires_openai_api_key
 class TestRelentlessRecovery(ShrunkContextMixin):
     """Reproduces defect D4 end-to-end: RelentlessAgent must recover from a

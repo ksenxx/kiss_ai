@@ -3,6 +3,22 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
+// The talk queue when the browser fails the page in a way a real
+// browser cannot be made to here: the clip's load is aborted, the
+// autoplay policy refuses `play()` (headless Chromium resolves it on
+// an untouched page whatever its policy flag says), the refused clip's
+// element reports its error only while the next clip is sounding, the
+// browser has no `Audio`, or its constructor throws.  Each must end in
+// silence and leave the queue usable.  JSDOM has no media pipeline, so
+// the players are the stand-ins of speech_helpers.js, which fire the
+// failure.
+//
+// What a real browser does produce (clips sounding one after another
+// in the order sent, each to its end; an event without a clip; a clip
+// that cannot be decoded, whose error and rejected `play()` move the
+// queue on once) is played by Chromium with real clips in
+// src/kiss/tests/webapp/test_talk_audio_queue_live.py.
+
 'use strict';
 
 const assert = require('assert');
@@ -22,57 +38,8 @@ function talkEv(id, text, extra) {
   );
 }
 
-function testSecondAudioWaitsForFirstEnded() {
-  const {win} = makePage({beforeScripts: stubRaf});
-  const players = installAudio(win, Promise.resolve());
-
-  send(win, talkEv('q1', 'first clip', {audioB64: B64}));
-  send(win, talkEv('q2', 'second clip', {audioB64: B64}));
-
-  assert.strictEqual(
-    players.length >= 1 && players[0].playCalls,
-    1,
-    'first clip plays immediately',
-  );
-  const playedEarly = players.length > 1 && players[1].playCalls > 0;
-  assert.ok(
-    !playedEarly,
-    'second clip must NOT play before the first fires ended ' +
-      '(overlapping audio)',
-  );
-
-  players[0].fire('ended');
-  assert.strictEqual(players.length, 2, 'second clip created after ended');
-  assert.strictEqual(
-    players[1].playCalls,
-    1,
-    'second clip plays after the first ends',
-  );
-  assert.strictEqual(players[1].src, 'data:audio/mpeg;base64,' + B64);
-  win.close();
-  console.log('PASS: second audio clip waits for the first to end');
-}
-
-function testThreeAudioClipsPlayInFifoOrder() {
-  const {win} = makePage({beforeScripts: stubRaf});
-  const players = installAudio(win, Promise.resolve());
-
-  send(win, talkEv('f1', 'one', {audioB64: B64}));
-  send(win, talkEv('f2', 'two', {audioB64: B64}));
-  send(win, talkEv('f3', 'three', {audioB64: B64}));
-
-  assert.strictEqual(players.length, 1, 'only the first clip started');
-  players[0].fire('ended');
-  assert.strictEqual(players.length, 2, 'then the second');
-  players[1].fire('ended');
-  assert.strictEqual(players.length, 3, 'then the third');
-  assert.strictEqual(players[2].playCalls, 1);
-  win.close();
-  console.log('PASS: three audio clips play strictly one after another');
-}
-
-/** A media failure event (`error`, `abort`) on the playing clip advances to the next one. */
-function testMediaFailureAdvancesQueue(eventName) {
+/** An `abort` of the playing clip advances to the next one. */
+function testAbortedClipAdvancesQueue() {
   const {win} = makePage({beforeScripts: stubRaf});
   const spoken = installSpeech(win);
   const players = installAudio(win, Promise.resolve());
@@ -80,61 +47,16 @@ function testMediaFailureAdvancesQueue(eventName) {
   send(win, talkEv('e1', 'broken clip', {audioB64: B64}));
   send(win, talkEv('e2', 'next clip', {audioB64: B64}));
 
-  players[0].fire(eventName);
+  players[0].fire('abort');
   assert.strictEqual(
     players.length,
     2,
-    'a media ' + eventName + ' must advance to the next clip',
+    'a media abort must advance to the next clip',
   );
   assert.strictEqual(players[1].playCalls, 1);
-  assertNoSpeech(spoken, 'audio ' + eventName + ' event');
+  assertNoSpeech(spoken, 'audio abort event');
   win.close();
-  console.log('PASS: audio ' + eventName + ' event advances the talk queue');
-}
-
-function testClipLessTalkIsSilentAndAdvancesQueue() {
-  const {win} = makePage({beforeScripts: stubRaf});
-  const spoken = installSpeech(win);
-  const players = installAudio(win, Promise.resolve());
-
-  send(win, talkEv('m1', 'audio first', {audioB64: B64}));
-  send(win, talkEv('m2', 'no clip — must be skipped silently'));
-  send(win, talkEv('m3', 'audio third', {audioB64: B64}));
-
-  assert.strictEqual(
-    players.length,
-    1,
-    'the queued clips wait for the first to end',
-  );
-  players[0].fire('ended');
-  assert.strictEqual(
-    players.length,
-    2,
-    'a clip-less talk must complete at once and advance the queue',
-  );
-  assert.strictEqual(players[1].src, 'data:audio/mpeg;base64,' + B64);
-  assertNoSpeech(spoken, 'clip-less talk');
-  win.close();
-  console.log('PASS: clip-less talk stays silent and advances the queue');
-}
-
-function testLeadingClipLessTalkDoesNotDelayAudio() {
-  const {win} = makePage({beforeScripts: stubRaf});
-  const spoken = installSpeech(win);
-  const players = installAudio(win, Promise.resolve());
-
-  send(win, talkEv('s1', 'no clip here'));
-  send(win, talkEv('s2', 'audio second', {audioB64: B64}));
-
-  assert.strictEqual(
-    players.length,
-    1,
-    'audio must start immediately after the silent clip-less talk',
-  );
-  assert.strictEqual(players[0].playCalls, 1);
-  assertNoSpeech(spoken, 'leading clip-less talk');
-  win.close();
-  console.log('PASS: a leading clip-less talk never delays the next clip');
+  console.log('PASS: audio abort event advances the talk queue');
 }
 
 async function testRejectedPlayDegradesSilentlyThenAdvances() {
@@ -169,6 +91,11 @@ async function testRejectedPlayDegradesSilentlyThenAdvances() {
   }
 }
 
+/**
+ * The element of a clip whose `play()` was refused reports its error
+ * late, while the next clip sounds: the queue moved on at the refusal
+ * and must not move on again.
+ */
 async function testLateErrorAfterRejectedPlayDoesNotDoubleAdvance() {
   const {win} = makePage({beforeScripts: stubRaf});
   try {
@@ -250,12 +177,7 @@ function testThrowingAudioConstructorDegradesToSilence() {
 }
 
 async function main() {
-  testSecondAudioWaitsForFirstEnded();
-  testThreeAudioClipsPlayInFifoOrder();
-  testMediaFailureAdvancesQueue('error');
-  testMediaFailureAdvancesQueue('abort');
-  testClipLessTalkIsSilentAndAdvancesQueue();
-  testLeadingClipLessTalkDoesNotDelayAudio();
+  testAbortedClipAdvancesQueue();
   await testRejectedPlayDegradesSilentlyThenAdvances();
   await testLateErrorAfterRejectedPlayDoesNotDoubleAdvance();
   testMissingAudioApiDegradesToSilence();

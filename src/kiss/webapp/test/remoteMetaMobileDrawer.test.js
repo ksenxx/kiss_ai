@@ -22,40 +22,24 @@
 'use strict';
 
 const assert = require('assert');
-const {
-  makePage: makeHarnessPage,
-  send,
-  stubRaf,
-  fakeIntervals,
-  waitFor,
-  fakeMatchMedia,
-  click,
-  byId,
-} = require('./simplify2_harness');
+const {send, waitFor, click, byId} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {
   POLL_MS,
+  makeDrawerPage,
+  clickTaskInfo,
   drawerOpen,
   pollCount,
   lastPoll,
 } = require('./remote_drawer_helpers');
 
-const {test, report} = makeRunner();
+const windows = [];
+const {test, report} = makeRunner({windows});
 
+/** A phone-width page, or a desktop-width one with `desktopMatches`. */
 function makePage(opts) {
   const {desktopMatches = false} = opts || {};
-  let setDesktop;
-  let timers;
-  const {win, posted} = makeHarnessPage({
-    bodyClass: 'remote-chat',
-    extraScripts: ['marked.min.js'],
-    beforeScripts(win) {
-      stubRaf(win);
-      setDesktop = fakeMatchMedia(win, desktopMatches);
-      timers = fakeIntervals(win);
-    },
-  });
-  return {win, posted, setDesktop, tick: timers.tick};
+  return makeDrawerPage(windows, desktopMatches);
 }
 
 async function main() {
@@ -129,25 +113,24 @@ async function main() {
     send(win, {type: 'status', running: true});
     send(win, {type: 'setTaskText', text: 'do something'});
     send(win, {type: 'clear', chat_id: 'chat-1'});
-    wv.tick(POLL_MS);
+    wv.clock.tick(POLL_MS);
     assert.strictEqual(
       pollCount(wv),
       0,
       'the docked desktop panel polls nothing for a running task',
     );
-    click(win, win.document.querySelector('#output > #task-info > .tc-h'));
+    clickTaskInfo(win);
     assert.strictEqual(
       pollCount(wv),
       1,
       'the open Task Info line polls with no drawer involved',
     );
-    wv.tick(POLL_MS);
+    wv.clock.tick(POLL_MS);
     assert.strictEqual(pollCount(wv), 2, 'and keeps polling');
     assert.ok(!('workDir' in lastPoll(wv)));
   });
 
   report('remoteMetaMobileDrawer');
-  process.exit(0);
 }
 
 main().catch(e => {

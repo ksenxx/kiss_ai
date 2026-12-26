@@ -32,12 +32,12 @@ from kiss.agents.sorcar import sea_commands
 from kiss.agents.sorcar.persistence import _get_db, _rw_lock
 from kiss.agents.sorcar.sea_commands import slash_command_task
 from kiss.core.config import kiss_home
-from kiss.core.kiss_agent import KISSAgent
 from kiss.server import agent_state, sorcar
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
-from kiss.tests.agents.sorcar.conftest import isolated_sea_registry, reset_sea_registry
-from kiss.tests.server.test_append_basic_tools import DaemonRunApiHarness
+from kiss.tests.agents.sorcar.conftest import isolated_sea_registry, seed_seas_md
+from kiss.tests.server.parallel_agent_harness import STANDIN_MODEL
+from kiss.tests.server.test_sea_model_entries import SeaModelHarness
 
 
 class _CapturePrinter(JsonPrinter):
@@ -60,24 +60,12 @@ def _make_server() -> tuple[AgentServer, _CapturePrinter]:
 def _reset_registry() -> Iterator[None]:
     """Isolate the SEA command registry between tests.
 
-    Also removes the ``SEAS.md`` :func:`_seed_seas_md` wrote into the
+    Also removes the ``SEAS.md`` :func:`seed_seas_md` wrote into the
     session-wide ``$KISS_HOME`` so it cannot shadow bundled commands
     for later tests in the same process.
     """
     with isolated_sea_registry():
         yield
-
-
-def _seed_seas_md(folder: Path, name: str, body: str = "# stub\n") -> Path:
-    """Create ``<folder>/<name>/<name>_sea.py`` holding *body* and point ``SEAS.md`` at it."""
-    sea = folder / name / f"{name}_sea.py"
-    sea.parent.mkdir(parents=True, exist_ok=True)
-    sea.write_text(body, encoding="utf-8")
-    home = kiss_home()
-    home.mkdir(parents=True, exist_ok=True)
-    (home / "SEAS.md").write_text(str(folder) + "\n", encoding="utf-8")
-    sea_commands.refresh_registry()
-    return sea.resolve()
 
 
 def test_get_sea_commands_emits_sea_commands_event() -> None:
@@ -115,7 +103,7 @@ def test_get_sea_commands_conn_id_stamping() -> None:
 
 def test_get_sea_commands_reflects_seas_md(tmp_path: Path) -> None:
     """A folder listed in ``SEAS.md`` MUST appear in the reply."""
-    sea = _seed_seas_md(tmp_path / "seas", "customcmd")
+    sea = seed_seas_md(tmp_path / "seas", "customcmd")
     assert sea.name == "customcmd_sea.py"
     server, printer = _make_server()
     server._handle_command({"type": "getSeaCommands"})
@@ -132,7 +120,7 @@ def test_slash_command_task_splits_a_registered_command(tmp_path: Path) -> None:
     SEA becomes the run's ``seaPath`` and the text its ``prompt``.
     No ``run_agent`` directive is built any more.
     """
-    sea = _seed_seas_md(tmp_path / "user-seas", "notify")
+    sea = seed_seas_md(tmp_path / "user-seas", "notify")
     result = slash_command_task('/notify send "hi" now')
     assert result is not None
     task_text, resolved = result
@@ -142,7 +130,7 @@ def test_slash_command_task_splits_a_registered_command(tmp_path: Path) -> None:
 
 def test_slash_command_task_leaves_plain_prompt_untouched(tmp_path: Path) -> None:
     """A non-command prompt, an unknown command, a bare command and ``help`` run as usual."""
-    _seed_seas_md(
+    seed_seas_md(
         tmp_path / "user-seas",
         "notify",
         "from kiss.agents.seas.base.base_sea import BaseSea\n\nclass NotifySea(BaseSea):\n"
@@ -161,34 +149,6 @@ def test_slash_command_task_leaves_plain_prompt_untouched(tmp_path: Path) -> Non
     assert slash_command_task("/notify HELP") is None
 
 
-def test_slash_command_with_embedded_task_tags_runs_atomically(
-    tmp_path: Path,
-) -> None:
-    """A ``/xxx <task>...</task>`` prompt runs the SEA on the WHOLE trailing text.
-
-    Regression for a bug where the task-tag splitter (``parse_task_tags``)
-    consumed the embedded ``<task>`` blocks before the slash command
-    was recognised.  The runner detects the slash prefix on the raw
-    prompt FIRST (:meth:`TaskRunner._run_task`), so the embedded
-    ``<task>`` markers reach the SEA verbatim and the SEA (not the
-    runner) decides what they mean.
-    """
-    from kiss.server.task_runner import parse_task_tags
-
-    sea = _seed_seas_md(tmp_path / "user-seas", "atomic")
-    raw_prompt = "/atomic <task>send first</task><task>send second</task>"
-
-    # Sanity: the tag splitter alone would read two subtasks out of it.
-    parsed = parse_task_tags(raw_prompt)
-    assert len(parsed) == 2, "sanity: task-tag splitter reads two subtasks"
-
-    hit = slash_command_task(raw_prompt)
-    assert hit is not None
-    task_text, resolved = hit
-    assert resolved == sea
-    assert task_text == "<task>send first</task><task>send second</task>"
-
-
 def _history_rows() -> list[dict[str, Any]]:
     """Return ``(id, task, parent_task_id)`` of every persisted task row."""
     with _rw_lock.read_lock():
@@ -204,49 +164,23 @@ def _marker_tool(note: str) -> str:
     return note
 
 
-class SlashCommandRunTest(DaemonRunApiHarness):
+def _live_user_prompts() -> list[str]:
+    """Return what the live tabs show as their user prompt while the LLM works."""
+    return [s.last_user_prompt for s in agent_state.snapshot() if s.last_user_prompt]
+
+
+class SlashCommandRunTest(SeaModelHarness):
     """``/xxx text`` runs the SEA directly in the tab's own run, against a real daemon."""
+
+    run_observers = {"live_user_prompts": _live_user_prompts}
 
     def setUp(self) -> None:
         super().setUp()
-        reset_sea_registry()
-        self.addCleanup(reset_sea_registry)
         self.addCleanup((kiss_home() / "SEAS.md").unlink, missing_ok=True)
-
-    def _record_runs(self, runs: list[dict[str, Any]]) -> None:
-        """Replace the executor LLM loop with a stub recording what the LLM is given."""
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                return ""  # follow-up proposer etc.: silent, unrecorded
-            arguments = dict(kwargs.get("arguments") or {})
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0001
-            self_agent.step_count = 1
-            if "task_description" not in arguments:
-                return "result: prior progress\n"
-            runs.append({
-                "system_prompt": str(kwargs.get("system_prompt") or ""),
-                "prompt": str(arguments["task_description"]),
-                "tool_names": [t.__name__ for t in (kwargs.get("tools") or [])],
-                # What the live tab shows while the LLM works.
-                "live_user_prompts": [
-                    s.last_user_prompt for s in agent_state.snapshot() if s.last_user_prompt
-                ],
-            })
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:  # pragma: no branch
-                printer.print(
-                    raw, type="result", step_count=1, total_tokens=1, cost="$0.0001",
-                )
-            return raw
-
-        KISSAgent.run = stub_run  # type: ignore[assignment,method-assign]
 
     def test_slash_command_runs_the_sea_directly_in_the_tabs_run(self) -> None:
         """The LLM's task is the trailing text; tab, state and history keep ``/xxx text``."""
-        _seed_seas_md(
+        seed_seas_md(
             Path(self.tmpdir) / "user-seas", "notify",
             """
 from kiss.agents.seas.base.base_sea import BaseSea
@@ -269,6 +203,7 @@ class Sea(BaseSea):
         result = sorcar.run(
             raw_prompt, work_dir=self.repo,
             endpoint_file=self.endpoint_file, timeout=60,
+            model=STANDIN_MODEL, model_config=self.model_server.model_config,
         )
         assert result.success is True, result
         # ONE LLM run — no relay turn that would then spawn a sub-agent.
@@ -286,11 +221,27 @@ class Sea(BaseSea):
         assert [r["task"] for r in rows] == [raw_prompt], rows
         assert rows[0]["parent_task_id"] in ("", None), rows
 
+        # Embedded ``<task>`` tags reach the SEA verbatim, in one run: the slash
+        # prefix is read on the raw prompt before the task-tag splitter could cut
+        # the text into two subtasks.
+        tagged = "/notify <task>send first</task><task>send second</task>"
+        result = sorcar.run(
+            tagged, work_dir=self.repo,
+            endpoint_file=self.endpoint_file, timeout=60,
+            model=STANDIN_MODEL, model_config=self.model_server.model_config,
+        )
+        assert result.success is True, result
+        assert len(runs) == 2, runs
+        assert runs[1]["prompt"] == (
+            "# Task\n<task>send first</task><task>send second</task>"
+        ), runs[1]["prompt"]
+        assert [r["task"] for r in _history_rows()] == [raw_prompt, tagged]
+
     def _seed_counting_sea(self, name: str, prompt_method: str) -> Path:
         """Register ``/<name>`` as a SEA that appends a line to a counter file each
         time its file is executed; return the counter file."""
         counter = Path(self.tmpdir) / f"{name}-executions.txt"
-        _seed_seas_md(
+        seed_seas_md(
             Path(self.tmpdir) / "user-seas", name,
             f"""
 from pathlib import Path
@@ -319,6 +270,7 @@ class Sea(BaseSea):
         result = sorcar.run(
             "/counted", work_dir=self.repo,
             endpoint_file=self.endpoint_file, timeout=60,
+            model=STANDIN_MODEL, model_config=self.model_server.model_config,
         )
         assert result.success is True, result
         assert len(runs) == 1, runs
@@ -338,6 +290,7 @@ class Sea(BaseSea):
         result = sorcar.run(
             "/plain", work_dir=self.repo,
             endpoint_file=self.endpoint_file, timeout=60,
+            model=STANDIN_MODEL, model_config=self.model_server.model_config,
         )
         assert result.success is True, result
         assert len(runs) == 1, runs
@@ -354,6 +307,8 @@ class Sea(BaseSea):
             "picker",
             "    def register_as_model(self):\n"
             "        return True\n\n"
+            "    def settings(self, settings):\n"
+            f"        return settings | {{'model': {STANDIN_MODEL!r}}}\n\n"
             "    def system_prompt(self, system_prompt):\n"
             "        return system_prompt + '\\\\n\\\\nPICKER-PROTOCOL'\n",
         )
@@ -371,6 +326,7 @@ class Sea(BaseSea):
         result = sorcar.run(
             "/plain", model="picker", work_dir=self.repo,
             endpoint_file=self.endpoint_file, timeout=60,
+            model_config=self.model_server.model_config,
         )
         assert result.success is True, result
         assert len(runs) == 1, runs
@@ -397,6 +353,7 @@ class Sea(BaseSea):
         first = sorcar.run(
             "Later, use /plain on the notes.", work_dir=self.repo,
             endpoint_file=self.endpoint_file, timeout=60,
+            model=STANDIN_MODEL, model_config=self.model_server.model_config,
         )
         assert first.success is True, first
         assert runs[0]["prompt"].endswith(
@@ -408,6 +365,7 @@ class Sea(BaseSea):
         follow_up = sorcar.run(
             "/plain", work_dir=self.repo, chat_id=first.chat_id,
             endpoint_file=self.endpoint_file, timeout=60,
+            model=STANDIN_MODEL, model_config=self.model_server.model_config,
         )
         assert follow_up.success is True, follow_up
         assert len(runs) == 2, runs

@@ -56,7 +56,9 @@ from kiss.core.file_lock import unlock
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     HoldAt,
+    asking_for_config_lock,
     auth_tools,
+    finish_tool,
     loopback_policy,
     tools_by_name,
     traced_worker,
@@ -146,8 +148,6 @@ def discord_server(
         monkeypatch.setenv("DISCORD_OAUTH_BASE", server.base_url)
         monkeypatch.setenv("DISCORD_API_BASE", f"{server.base_url}/api/v10")
         monkeypatch.setenv("KISS_DISCORD_CLIENT_ID", "kiss-discord-app")
-        monkeypatch.setenv("KISS_HEADLESS", "1")
-        monkeypatch.setenv("KISS_MUSE_AUTH", "0")
         yield server
         ConsentSession.cancel_active("discord")
 
@@ -192,7 +192,7 @@ def test_sign_in_stores_token_and_webhook(discord_server: _DiscordServer) -> Non
     assert query["scope"] == "identify guilds webhook.incoming"
     assert query["code_challenge_method"] == "S256"
 
-    done = json.loads(tools["finish_discord_auth"]())
+    done = finish_tool(tools["finish_discord_auth"])
     assert done["ok"] is True and done["username"] == "alice"
     assert done["webhook_channel_id"] == "555" and done["webhook_guild_id"] == "777"
     assert "hook-secret-token" not in json.dumps(done)
@@ -235,7 +235,7 @@ def test_user_sign_in_refuses_bot_only_features(discord_server: _DiscordServer) 
     agent = DiscordAgent()
     tools = auth_tools(agent)
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     backend = agent._backend
     for result in (
         backend.list_channels("777"),
@@ -282,18 +282,19 @@ def test_finish_denied_and_rejected(
         pending = json.loads(tools["finish_discord_auth"]())
     assert pending["ok"] is False and pending["status"] == "pending"
     assert "has not been approved yet" in pending["error"]
-    requests.get(
+    refused = requests.get(
         _oauth_apps.LOOPBACK_REDIRECT_URI,
         params={"error": "access_denied", "state": state},
         timeout=10,
     )
-    denied = json.loads(tools["finish_discord_auth"]())
+    assert refused.status_code == 200
+    denied = finish_tool(tools["finish_discord_auth"])
     assert denied["ok"] is False and "access_denied" in denied["error"]
 
     for bad in ("bad", "html-token"):
         discord_server.token_answer = {**discord_server.token_answer, "access_token": bad}
         _approve(_start(tools))
-        rejected = json.loads(tools["finish_discord_auth"]())
+        rejected = finish_tool(tools["finish_discord_auth"])
         assert rejected["ok"] is False and "rejected the new token" in rejected["error"]
     assert not _config.path.exists() and not _webhook_config.path.exists()
 
@@ -305,7 +306,7 @@ def test_finish_reports_unreachable_api(
     monkeypatch.setenv("DISCORD_API_BASE", f"http://127.0.0.1:{refusing_port}/api/v10")
     tools = auth_tools(DiscordAgent())
     _approve(_start(tools))
-    result = json.loads(tools["finish_discord_auth"]())
+    result = finish_tool(tools["finish_discord_auth"])
     assert result["ok"] is False and "unreachable" in result["error"]
     assert not _config.path.exists()
 
@@ -315,7 +316,7 @@ def test_webhook_failures_hide_the_url(discord_server: _DiscordServer, refusing_
     agent = DiscordAgent()
     tools = auth_tools(agent)
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     stored = _webhook_config.load() or {}
     for url in (
         f"{discord_server.base_url}/api/webhooks/901/wrong-secret",
@@ -328,6 +329,14 @@ def test_webhook_failures_hide_the_url(discord_server: _DiscordServer, refusing_
     # A webhook file that does not name the stored sign-in is not that sign-in's webhook.
     _webhook_config.save({**stored, "sign_in": "another"})
     assert "No Discord webhook is stored" in agent._backend.post_message("555", "hi")
+    # A sign-in stored before sign-ins were tagged names none on either side: still one pair.
+    profile = json.loads(_config.path.read_text())
+    del profile["sign_in"]
+    _config.path.write_text(json.dumps(profile))
+    _webhook_config.save({key: value for key, value in stored.items() if key != "sign_in"})
+    untagged = DiscordAgent()
+    assert json.loads(untagged._backend.post_message("555", "hi"))["ok"] is True
+    assert json.loads(auth_tools(untagged)["check_discord_auth"]())["webhook_channel_id"] == "555"
 
 
 def test_storage_failure_is_reported(
@@ -339,7 +348,7 @@ def test_storage_failure_is_reported(
     blocker = _config.path.parent
     shutil.rmtree(blocker)  # the sign-in that started keeps its generation in there
     blocker.write_text("not a directory")
-    result = json.loads(tools["finish_discord_auth"]())
+    result = finish_tool(tools["finish_discord_auth"])
     assert result["ok"] is False and "storing the sign-in failed" in result["error"]
 
 
@@ -351,7 +360,7 @@ def test_sign_in_without_webhook_and_bot_token_path(discord_server: _DiscordServ
     agent = DiscordAgent()
     tools = auth_tools(agent)
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["webhook_channel_id"] == ""
+    assert finish_tool(tools["finish_discord_auth"])["webhook_channel_id"] == ""
     assert not _webhook_config.path.exists()
     assert "webhook_channel_id" not in json.loads(tools["check_discord_auth"]())
 
@@ -386,7 +395,7 @@ def test_legacy_expired_token_is_refreshed_on_load(discord_server: _DiscordServe
     """Loading an expired legacy user token rotates it with the public client."""
     tools = auth_tools(DiscordAgent())
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     _expire_stored_token()
     discord_server.token_answer = {
         "access_token": "rotated-user-token",
@@ -421,7 +430,7 @@ def test_legacy_refused_refresh_keeps_the_old_token(
     """A refused or unreachable refresh leaves config.json and the token alone."""
     tools = auth_tools(DiscordAgent())
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     expired = _expire_stored_token()
 
     # Discord answers the refresh grant with an error body.
@@ -447,14 +456,14 @@ def test_second_sign_in_without_webhook_clears_the_old_webhook(
     agent = DiscordAgent()
     tools = auth_tools(agent)
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["webhook_channel_id"] == "555"
+    assert finish_tool(tools["finish_discord_auth"])["webhook_channel_id"] == "555"
     assert _webhook_config.path.exists()
 
     discord_server.token_answer = {
         k: v for k, v in discord_server.token_answer.items() if k != "webhook"
     }
     _approve(_start(tools))
-    done = json.loads(tools["finish_discord_auth"]())
+    done = finish_tool(tools["finish_discord_auth"])
     assert done["ok"] is True and done["webhook_channel_id"] == ""
     assert not _webhook_config.path.exists()
     missing = json.loads(agent._backend.post_message("555", "hi"))
@@ -519,11 +528,11 @@ def test_clear_during_validation_is_not_undone(
     _approve(_start(tools))
     hold = HoldAt(discord_sea._probe_user.__code__, timeout=120)
     with traced_worker(hold) as pool:
-        finishing = pool.submit(tools["finish_discord_auth"])
+        finishing = pool.submit(finish_tool, tools["finish_discord_auth"])
         assert hold.held.wait(10)
         assert clear() == "Discord authentication cleared."
         hold.release.set()
-        result = json.loads(finishing.result(timeout=20))
+        result = finishing.result(timeout=20)
     assert result["ok"] is False and "cleared or replaced" in result["error"]
     assert not _config.path.exists() and not _webhook_config.path.exists()
 
@@ -539,17 +548,17 @@ def test_newer_sign_in_wins_over_one_still_being_validated(discord_server: _Disc
     older = HoldAt(discord_sea._probe_user.__code__)
     newer = HoldAt(discord_sea._probe_user.__code__)
     with traced_worker(older) as older_pool:
-        finishing_older = older_pool.submit(first["finish_discord_auth"])
+        finishing_older = older_pool.submit(finish_tool, first["finish_discord_auth"])
         assert older.held.wait(10)
         discord_server.token_answer = {**discord_server.token_answer, "refresh_token": "refresh-b"}
         _approve(_start(second))
         with traced_worker(newer) as newer_pool:
-            finishing_newer = newer_pool.submit(second["finish_discord_auth"])
+            finishing_newer = newer_pool.submit(finish_tool, second["finish_discord_auth"])
             assert newer.held.wait(10)
             older.release.set()
-            late = json.loads(finishing_older.result(timeout=20))
+            late = finishing_older.result(timeout=20)
             newer.release.set()
-            stored = json.loads(finishing_newer.result(timeout=20))
+            stored = finishing_newer.result(timeout=20)
     assert late["ok"] is False and "cleared or replaced" in late["error"]
     assert stored["ok"] is True
     assert json.loads(_config.path.read_text())["refresh_token"] == "refresh-b"
@@ -560,20 +569,26 @@ def test_of_two_sign_ins_started_at_once_the_later_one_can_be_stored(
 ) -> None:
     """Two overlapping starts leave one active sign-in, and it is the one that is stored.
 
-    The first start is held where it builds its session (the hold ends
-    after a second), its generation named.  The second used to run to its
-    end meanwhile; the first then replaced it as the active sign-in, with
-    a generation the second had superseded: neither could be stored.
+    The first start is held where it builds its session, its generation
+    named, until the second has asked for the account's lock.  The second
+    used to run to its end meanwhile; the first then replaced it as the
+    active sign-in, with a generation the second had superseded: neither
+    could be stored.
     """
     first, second = auth_tools(DiscordAgent()), auth_tools(DiscordAgent())
-    hold = HoldAt(_device_auth.LoopbackPkceSession.__init__.__code__, timeout=1.0)
-    with traced_worker(hold) as pool:
+    hold = HoldAt(_device_auth.LoopbackPkceSession.__init__.__code__)
+    with ThreadPoolExecutor(1) as other, traced_worker(hold) as pool:
         starting = pool.submit(_start, first)
         assert hold.held.wait(10)
-        later = _start(second)
+        with asking_for_config_lock(_webhook_config.path) as asked:
+            starting_later = other.submit(_start, second)
+            assert asked.wait(10)
+        assert not starting_later.done()
+        hold.release.set()
         assert json.loads(starting.result(timeout=20))["status"] == "consent_required"
+        later = starting_later.result(timeout=20)
     _approve(later)
-    assert json.loads(second["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(second["finish_discord_auth"])["ok"] is True
 
 
 def _stop_at_the_first_call(seen: list[int], _frame_locals: dict[str, Any]) -> bool:
@@ -595,7 +610,7 @@ def test_sign_in_stopped_after_its_profile_is_saved_keeps_its_webhook(
     """
     tools = auth_tools(DiscordAgent())
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     answer = discord_server.token_answer
     discord_server.token_answer = {
         **answer,
@@ -606,7 +621,7 @@ def test_sign_in_stopped_after_its_profile_is_saved_keeps_its_webhook(
     stop = functools.partial(_stop_at_the_first_call, [])
     with Pause(unlock.__code__, stop), ThreadPoolExecutor(1) as pool:
         with pytest.raises(KeyboardInterrupt):
-            pool.submit(tools["finish_discord_auth"]).result(timeout=20)
+            pool.submit(finish_tool, tools["finish_discord_auth"]).result(timeout=20)
     assert json.loads(_config.path.read_text())["refresh_token"] == "refresh-b"
     status = json.loads(auth_tools(DiscordAgent())["check_discord_auth"]())
     assert status["webhook_channel_id"] == "666"
@@ -618,20 +633,25 @@ def test_clear_that_follows_a_sign_in_being_stored_is_not_undone(
     """A clear that arrives while a sign-in is being stored leaves the agent signed out.
 
     The finish is held where it releases the lock of ``config.json``,
-    its profile saved (the hold ends after a second).  It used to wire
-    the agent's backend after it had left the account's lock, and the
-    clear reset the backend before it took that lock: the finish signed
-    the cleared agent in again.
+    its profile saved, until the clear has asked for the account's lock.
+    It used to wire the agent's backend after it had left the account's
+    lock, and the clear reset the backend before it took that lock: the
+    finish signed the cleared agent in again.
     """
     agent = DiscordAgent()
     tools = auth_tools(agent)
     _approve(_start(tools))
-    hold = HoldAt(unlock.__code__, timeout=1.0)
-    with traced_worker(hold) as pool:
-        finishing = pool.submit(tools["finish_discord_auth"])
+    hold = HoldAt(unlock.__code__)
+    with ThreadPoolExecutor(1) as other, traced_worker(hold) as pool:
+        finishing = pool.submit(finish_tool, tools["finish_discord_auth"])
         assert hold.held.wait(10)
-        assert tools["clear_discord_auth"]() == "Discord authentication cleared."
-        assert json.loads(finishing.result(timeout=20))["ok"] is True
+        with asking_for_config_lock(_webhook_config.path) as asked:
+            clearing = other.submit(tools["clear_discord_auth"])
+            assert asked.wait(10)
+        assert not clearing.done()
+        hold.release.set()
+        assert finishing.result(timeout=20)["ok"] is True
+        assert clearing.result(timeout=20) == "Discord authentication cleared."
     assert not agent._is_authenticated() and not agent._backend._user_auth
     assert not _config.path.exists() and not _webhook_config.path.exists()
 
@@ -644,7 +664,7 @@ def test_bot_token_ends_the_webhook_of_the_user_sign_in(discord_server: _Discord
     """
     tools = auth_tools(DiscordAgent())
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     user_backend = DiscordAgent()._backend  # of the user sign-in, made before the bot token
     assert json.loads(tools["authenticate_discord"](bot_token=_BOT_TOKEN))["ok"] is True
     assert "webhook_channel_id" not in json.loads(tools["check_discord_auth"]())
@@ -668,7 +688,7 @@ def test_overlapping_sign_ins_store_one_sign_in(discord_server: _DiscordServer) 
     _approve(_start(first))
     hold = HoldAt(config_file_lock.__wrapped__.__code__, path=_webhook_config.path)  # type: ignore[attr-defined]
     with traced_worker(hold) as pool:
-        finishing = pool.submit(first["finish_discord_auth"])
+        finishing = pool.submit(finish_tool, first["finish_discord_auth"])
         assert hold.held.wait(10)
         answer = discord_server.token_answer
         discord_server.token_answer = {
@@ -677,9 +697,9 @@ def test_overlapping_sign_ins_store_one_sign_in(discord_server: _DiscordServer) 
             "webhook": {**answer["webhook"], "channel_id": "666"},
         }
         _approve(_start(second))
-        assert json.loads(second["finish_discord_auth"]())["ok"] is True
+        assert finish_tool(second["finish_discord_auth"])["ok"] is True
         hold.release.set()
-        late = json.loads(finishing.result(timeout=20))
+        late = finishing.result(timeout=20)
     assert late["ok"] is False and "cleared or replaced" in late["error"]
     profile = json.loads(_config.path.read_text())["refresh_token"]
     webhook = (_webhook_config.load() or {}).get("channel_id")
@@ -697,7 +717,7 @@ def test_status_read_across_a_replaced_sign_in_is_not_a_mix_of_the_two(
     """
     first, second = auth_tools(DiscordAgent()), auth_tools(DiscordAgent())
     _approve(_start(first))
-    assert json.loads(first["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(first["finish_discord_auth"])["ok"] is True
     hold = HoldAt(DiscordChannelBackend._get.__code__)
     with traced_worker(hold) as pool:
         checking = pool.submit(first["check_discord_auth"])
@@ -705,10 +725,19 @@ def test_status_read_across_a_replaced_sign_in_is_not_a_mix_of_the_two(
         webhook = {**discord_server.token_answer["webhook"], "channel_id": "666"}
         discord_server.token_answer = {**discord_server.token_answer, "webhook": webhook}
         _approve(_start(second))
-        assert json.loads(second["finish_discord_auth"]())["ok"] is True
+        assert finish_tool(second["finish_discord_auth"])["ok"] is True
         hold.release.set()
         status = json.loads(checking.result(timeout=20))
     assert status["ok"] is False and "changed during this check" in status["error"]
+    # An agent built before the second sign-in was stored still holds the first one's
+    # token.  Its check read the account of that token and the channel of the second
+    # sign-in: nothing changed during the check, so it answered ok with the two mixed.
+    stale = auth_tools(DiscordAgent())
+    _approve(_start(second))
+    assert finish_tool(second["finish_discord_auth"])["ok"] is True
+    replaced = json.loads(stale["check_discord_auth"]())
+    assert replaced["ok"] is False and "replaced after this agent loaded it" in replaced["error"]
+    assert json.loads(second["check_discord_auth"]())["webhook_channel_id"] == "666"
 
 
 def test_failed_webhook_write_keeps_the_previous_sign_in(discord_server: _DiscordServer) -> None:
@@ -716,13 +745,13 @@ def test_failed_webhook_write_keeps_the_previous_sign_in(discord_server: _Discor
     agent = DiscordAgent()
     tools = auth_tools(agent)
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     before = _config.path.read_text()
     discord_server.token_answer = {**discord_server.token_answer, "refresh_token": "refresh-b"}
     _approve(_start(tools))
     shutil.rmtree(_webhook_config.path.parent)
     _webhook_config.path.parent.write_text("not a directory")
-    result = json.loads(tools["finish_discord_auth"]())
+    result = finish_tool(tools["finish_discord_auth"])
     assert result["ok"] is False and "storing the sign-in failed" in result["error"]
     assert _config.path.read_text() == before
     # Where the webhook cannot even be locked, the user's tool and a new sign-in answer so.
@@ -737,7 +766,7 @@ def test_rejected_bot_token_keeps_the_user_sign_in(discord_server: _DiscordServe
     agent = DiscordAgent()
     tools = auth_tools(agent)
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     assert json.loads(tools["authenticate_discord"](bot_token="wrong-token"))["ok"] is False
     assert (agent._backend._token, agent._backend._user_auth) == (_USER_TOKEN, True)
     assert json.loads(tools["check_discord_auth"]())["auth"] == "user"
@@ -777,8 +806,6 @@ def test_prompt_describes_click_allow_sign_in() -> None:
     assert "developers/applications" not in prompt
 
 
-# ``muse_env`` is requested after ``discord_server`` so its ``KISS_MUSE_AUTH=1``
-# overrides the emulator fixture's legacy-mode ``0``.
 MUSE_POLICY = loopback_policy("discord")
 
 
@@ -810,7 +837,7 @@ def test_muse_sign_in_uses_vault(discord_server: _DiscordServer, muse_env: Path)
     agent = DiscordAgent()
     tools = auth_tools(agent)
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     assert vault_has_credentials("discord")
     sign_in = (_webhook_config.load() or {})["sign_in"]  # the two files name one sign-in
     assert json.loads(_config.path.read_text()) == {"auth_mode": "user", "sign_in": sign_in}
@@ -835,24 +862,28 @@ def test_muse_clear_during_the_first_use_of_a_backend_is_not_undone(
 ) -> None:
     """A clear that arrives while an agent's backend is wired on its first use leaves it cleared.
 
-    The first use is held where it builds the boundary session (the hold
-    ends after a second).  The backend used to be wired after the lock of
-    ``config.json`` was left: the clear ran in between, and the first use
-    then marked the cleared backend as wired.
+    The first use is held where it builds the boundary session, until the
+    clear has asked for the lock of ``config.json``.  The backend used to
+    be wired after that lock was left: the clear ran in between, and the
+    first use then marked the cleared backend as wired.
     """
     from kiss.agents.third_party_agents.muse_auth.client import MuseBoundarySession
 
     tools = auth_tools(DiscordAgent())
     _approve(_start(tools))
-    assert json.loads(tools["finish_discord_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_discord_auth"])["ok"] is True
     agent = DiscordAgent()  # wired on its first use
-    hold = HoldAt(MuseBoundarySession.__init__.__code__, timeout=1.0)
-    with traced_worker(hold) as pool:
+    hold = HoldAt(MuseBoundarySession.__init__.__code__)
+    with ThreadPoolExecutor(1) as other, traced_worker(hold) as pool:
         using = pool.submit(agent._backend.list_guilds)
         assert hold.held.wait(10)
-        assert auth_tools(agent)["clear_discord_auth"]() == "Discord authentication cleared."
+        with asking_for_config_lock(_config.path) as asked:
+            clearing = other.submit(auth_tools(agent)["clear_discord_auth"])
+            assert asked.wait(10)
+        assert not clearing.done()
         hold.release.set()
         using.result(timeout=20)
+        assert clearing.result(timeout=20) == "Discord authentication cleared."
     backend = agent._backend
     assert not backend._muse and not backend._token and not agent._is_authenticated()
 

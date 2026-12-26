@@ -15,19 +15,8 @@
 
 const assert = require('assert');
 const {makePage, send} = require('./simplify2_harness');
-
+const {key, IME_FORMS} = require('./ui_antipattern_harness');
 const {submits} = require('./attachment_helpers');
-
-function enter(win, inp, init) {
-  const ev = new win.KeyboardEvent('keydown', {
-    key: 'Enter',
-    bubbles: true,
-    cancelable: true,
-    ...init,
-  });
-  inp.dispatchEvent(ev);
-  return ev;
-}
 
 function main() {
   const {win, posted} = makePage();
@@ -38,10 +27,9 @@ function main() {
   });
   const inp = win.document.getElementById('task-input');
   inp.value = '変換中';
-  for (const init of [{isComposing: true}, {keyCode: 229}]) {
-    const ev = enter(win, inp, init);
+  for (const init of IME_FORMS) {
     assert.ok(
-      !ev.defaultPrevented,
+      key(win, inp, 'Enter', init),
       'composition Enter is left to the IME: ' + JSON.stringify(init),
     );
     assert.strictEqual(
@@ -51,8 +39,7 @@ function main() {
     );
     assert.strictEqual(inp.value, '変換中', 'the composer keeps its text');
   }
-  const plain = enter(win, inp, {});
-  assert.ok(plain.defaultPrevented, 'a plain Enter is the send key');
+  assert.ok(!key(win, inp, 'Enter'), 'a plain Enter is the send key');
   assert.strictEqual(submits(posted).length, 1, 'a plain Enter posts once');
   assert.strictEqual(submits(posted)[0].prompt, '変換中');
   win.close();

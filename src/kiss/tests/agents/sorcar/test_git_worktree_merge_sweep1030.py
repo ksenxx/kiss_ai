@@ -23,25 +23,27 @@ F4  ``sweep_orphaned_state`` deleted a pending task branch whose
     yet: one of a live agent of this process (``exclude_branches``) or
     one owned by another live process (its owner stamp).
 
-The Stop is landed with a ``sys.settrace`` hook that raises
-``KeyboardInterrupt`` at the first bytecode of a function of the real
-code path, which is where the runner's asynchronously injected Stop can
-land; nothing is replaced.  Real git repositories, real git config and
+The Stop is landed with a :class:`Pause` matcher that raises
+``KeyboardInterrupt`` at the entry of a function of the real code path,
+which is where the runner's asynchronously injected Stop can land;
+nothing is replaced.  Real git repositories, real git config and
 a real second process otherwise.
 """
 
 from __future__ import annotations
 
 import functools
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
-from types import CodeType, FrameType
+from types import CodeType
 from typing import Any
 
 import pytest
@@ -60,26 +62,15 @@ from kiss.agents.sorcar.merge_conflict_resolver import (
     run_merge_sea,
 )
 from kiss.core import tool_interrupt
+from kiss.core.processes import kill_process_tree, popen_process_group, run_process_group
+from kiss.tests.agents.sorcar.conftest import HERMETIC_GIT, make_repo
+from kiss.tests.agents.sorcar.conftest import git as _git
+from kiss.tests.conftest import source_pinned_env
 from kiss.tests.server.pause import Pause
 
 
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-
-
 def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
-    _git(path, "config", "user.email", "t@t.com")
-    _git(path, "config", "user.name", "T")
-    (path / "f.txt").write_text("a\nb\nc\n")
-    _git(path, "add", ".")
-    _git(path, "commit", "-qm", "initial")
+    make_repo(path, {"f.txt": "a\nb\nc\n"})
     GitWorktreeOps.prepare_repo(path)
     return path
 
@@ -118,25 +109,26 @@ def _conflicting_worktree(repo: Path) -> GitWorktree:
     )
 
 
-class _StopAt:
-    """``sys.settrace`` hook raising the runner's Stop when *code* is entered.
+class _StopOnce:
+    """A :class:`Pause` matcher raising the runner's Stop the first time the caller enters.
 
-    CPython uninstalls a trace function that raises, so the hook fires once.
-    With *injected* the Stop is delivered the way the stop watchdog
-    delivers it (``inject_async_exception``), once.
+    Only the thread that built it is stopped.  With *injected* the Stop is
+    delivered the way the stop watchdog delivers it (``inject_async_exception``).
     """
 
-    def __init__(self, code: CodeType, injected: bool = False) -> None:
-        self._code = code
+    def __init__(self, injected: bool) -> None:
         self._injected = injected
+        self._thread = threading.current_thread()
         self.fired = False
 
-    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
-        if event == "call" and frame.f_code is self._code and not self.fired:
-            self.fired = True
-            if not self._injected:
-                raise KeyboardInterrupt("Stop")
-            tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        if self.fired or threading.current_thread() is not self._thread:
+            return False
+        self.fired = True
+        if not self._injected:
+            raise KeyboardInterrupt("Stop")
+        tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+        return False
 
 
 def _no_merge_agent(parent_agent: Any, prompt: str, repo: Path) -> None:
@@ -160,14 +152,9 @@ def _resolve_with_stop_at(
     injected: bool = False,
 ) -> None:
     """Run ``resolve_merge_conflict`` with a Stop landing at the entry of *code*."""
-    stop = _StopAt(code, injected)
-    previous = sys.gettrace()  # coverage's tracer, when measuring
-    sys.settrace(stop)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            resolve_merge_conflict(None, wt, "change line b", "changed line b", run_agent)
-    finally:
-        sys.settrace(previous)
+    stop = _StopOnce(injected)
+    with Pause(code, stop), pytest.raises(KeyboardInterrupt):
+        resolve_merge_conflict(None, wt, "change line b", "changed line b", run_agent)
     assert stop.fired, "the Stop never landed"
 
 
@@ -235,7 +222,9 @@ def test_stop_in_the_rollback_of_an_unresolved_merge_restores_the_checkout(
 def _user_picks_elsewhere(branch: str, parent_agent: Any, prompt: str, repo: Path) -> None:
     """A merge agent during whose run the user leaves the branch for a conflicting cherry-pick."""
     _git(repo, "checkout", "-qf", "-b", "user-side")
-    subprocess.run(["git", "-C", str(repo), "cherry-pick", branch], capture_output=True)
+    run_process_group(  # conflicts, so it exits nonzero
+        ["git", "-C", str(repo), "cherry-pick", branch], 60, env={**os.environ, **HERMETIC_GIT},
+    )
 
 
 @pytest.mark.parametrize("stopped", [False, True])
@@ -364,30 +353,43 @@ def test_sweep_keeps_an_excluded_branch_whose_worktree_was_removed(repo: Path) -
 
 
 _PEER = textwrap.dedent("""
-    import sys
+    import os, sys
     from pathlib import Path
     from kiss.agents.sorcar.git_worktree import _WORKTREE_SUBDIR, GitWorktreeOps
-    repo = Path(sys.argv[1])
+    repo, ready = Path(sys.argv[1]), Path(sys.argv[2])
     branch = GitWorktreeOps.new_task_branch(repo)
     wt_dir = repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
-    assert GitWorktreeOps.create(repo, branch, wt_dir)
+    if not GitWorktreeOps.create(repo, branch, wt_dir):
+        sys.exit("the worktree was not created")
     GitWorktreeOps.remove(repo, wt_dir)
-    print(branch, flush=True)
-    sys.stdin.readline()
+    ready.with_suffix(".tmp").write_text(branch)
+    os.replace(ready.with_suffix(".tmp"), ready)
+    sys.stdin.readline()  # ends at the parent's line or at EOF
 """)
+
+
+def _wait_for_ready(peer: subprocess.Popen[str], ready: Path) -> str:
+    """The branch *peer* published in *ready*, waited for at most 60 s while it lives."""
+    deadline = time.monotonic() + 60
+    while not ready.exists():
+        assert peer.poll() is None, f"the peer exited with {peer.returncode}"
+        assert time.monotonic() < deadline, "the peer never published its branch"
+        time.sleep(0.05)
+    return ready.read_text()
 
 
 def test_sweep_keeps_a_live_peer_process_branch_whose_worktree_was_removed(
     repo: Path,
 ) -> None:
     """Another live process's branch between worktree removal and merge is not debris."""
-    peer = subprocess.Popen(
-        [sys.executable, "-c", _PEER, str(repo)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ready = repo.parent / "peer-ready"
+    peer = popen_process_group(
+        [sys.executable, "-c", _PEER, str(repo), str(ready)],
+        stdin=subprocess.PIPE, text=True, env=source_pinned_env(),
     )
+    assert peer.stdin is not None
     try:
-        assert peer.stdout is not None and peer.stdin is not None
-        branch = peer.stdout.readline().strip()
+        branch = _wait_for_ready(peer, ready)
         assert branch.startswith("kiss/wt-"), branch
 
         assert GitWorktreeOps.sweep_orphaned_state(repo) == 0
@@ -397,9 +399,10 @@ def test_sweep_keeps_a_live_peer_process_branch_whose_worktree_was_removed(
         peer.stdin.close()
         assert peer.wait(timeout=60) == 0
     finally:
+        peer.stdin.close()
         if peer.poll() is None:
-            peer.kill()
-            peer.wait()
+            kill_process_tree(peer)
+            peer.wait(timeout=30)
     # Its owner is gone: the branch is plumbing debris now.
     assert GitWorktreeOps.sweep_orphaned_state(repo) == 1
     assert not GitWorktreeOps.branch_exists(repo, branch)

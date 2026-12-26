@@ -18,14 +18,20 @@ and ``cumulative-layout-shift`` (a task with a ``skills_dir``).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from websockets.asyncio.server import ServerConnection
@@ -35,8 +41,9 @@ from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.sea_apply import SETTING_FIELDS
 from kiss.benchmarks.terminal_bench import daemon, run, summarize, trial
 from kiss.core import key_store
+from kiss.core.file_lock import exclusive_file_lock, lock_exclusive
 from kiss.tests.agents.sorcar.test_dispatch_stop_cascade import _RecordingDaemon
-from kiss.tests.conftest import IS_WINDOWS, posix_only
+from kiss.tests.conftest import IS_WINDOWS, posix_only, source_pinned_env, wait_for
 from kiss.tests.persistence_helpers import use_home
 
 
@@ -95,21 +102,29 @@ def test_summarize_scores_job_against_dataset(tmp_path: Path) -> None:
     assert overall["tasks_solved_at_least_once"] == 1 and overall["errors"] == 2
     assert overall["cost_usd"] == 4.0 and overall["tokens"] == 2000
 
+    assert summarize.job_attempts(job) == 1  # Harbor leaves out n_attempts at its default
+
     markdown = summarize.to_markdown(summary)
-    assert "**16.7%** (1 of 6 attempts, 3 tasks x 2 attempts)" in markdown
+    assert "**16.7%** (1 of 6 attempts passed, 3 tasks x 2 attempts)" in markdown
     assert "| alpha | 1 | 2 | 4.00 | 10, 10 | AgentTimeoutError |" in markdown
     assert "| gamma | 0 | 0 | 0.00 | - |  |" in markdown
 
 
-def test_summarize_without_dataset_and_zero_attempts(tmp_path: Path) -> None:
+def test_summarize_scores_partial_rewards_over_the_trials_run(tmp_path: Path) -> None:
+    """The overall score sums the rewards (a partial one too) like the per-task means, and a
+    task with more trials than ``attempts`` is scored over all of them."""
     job = tmp_path / "job"
+    assert summarize.summarize([job], None, attempts=0)["overall"]["mean_reward"] == 0.0
     write_trial(job, "alpha", "a1", 1.0, 0.25)
-    summary = summarize.summarize([job], None, attempts=0)
-    assert list(summary["tasks"]) == ["alpha"]
-    assert summary["tasks"]["alpha"]["mean_reward"] == 0.0
-    assert summary["overall"]["mean_reward"] == 0.0
+    write_trial(job, "beta", "b1", 0.5, 0.25)
+    write_trial(job, "beta", "b2", 0.0, 0.25)
     summary = summarize.summarize([job], None, attempts=1)
-    assert summary["overall"]["mean_reward"] == 1.0
+    assert list(summary["tasks"]) == ["alpha", "beta"]
+    assert summary["tasks"]["beta"]["mean_reward"] == 0.25
+    assert summary["overall"]["attempts_scored"] == 3
+    assert summary["overall"]["mean_reward"] == pytest.approx(1.5 / 3)
+    # no config.json: the largest number of trials of one task
+    assert summarize.job_attempts(job) == 2
 
 
 def test_summarize_rerun_job_replaces_a_task(tmp_path: Path) -> None:
@@ -134,6 +149,22 @@ def test_summarize_cli_writes_files(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert json.loads((job / "summary.json").read_text())["overall"]["attempts_passed"] == 1
     assert (job / "summary.md").read_text().startswith("# job\n")
     assert "**100.0%**" in capsys.readouterr().out
+    # without --attempts, the -k the job was launched with (Harbor's config.json)
+    (job / "config.json").write_text(json.dumps({"n_attempts": 4}))
+    assert summarize.main([str(job)]) == 0
+    assert json.loads((job / "summary.json").read_text())["overall"]["attempts_per_task"] == 4
+    assert "**25.0%**" in (job / "summary.md").read_text()
+    # A reader holding .summary.lock sees one run's pair: the writer waits for it.
+    with exclusive_file_lock(job / ".summary.lock"):
+        writer = threading.Thread(target=summarize.main, args=([str(job), "--attempts", "1"],))
+        writer.start()
+        writer.join(timeout=1)
+        assert writer.is_alive()
+        assert "**25.0%**" in (job / "summary.md").read_text()
+        assert json.loads((job / "summary.json").read_text())["overall"]["attempts_per_task"] == 4
+    writer.join(timeout=60)
+    assert "**100.0%**" in (job / "summary.md").read_text()
+    assert json.loads((job / "summary.json").read_text())["overall"]["attempts_per_task"] == 1
 
 
 def test_harbor_command_for_kiss_agent_and_oracle(tmp_path: Path) -> None:
@@ -141,8 +172,6 @@ def test_harbor_command_for_kiss_agent_and_oracle(tmp_path: Path) -> None:
                    "-x", "other/full-name", "--budget-usd", "12.5", "--home", "/h"]
     with pytest.raises(SystemExit):
         run.main(["--jobs-dir", str(tmp_path)])  # --job-name is required
-    # The KISS agent needs a running daemon: its endpoint file is missing here.
-    assert run.main(parser_args) == 2
 
     cmd = run.harbor_command(run.build_parser().parse_args(parser_args))
     assert cmd[:4] == ["uv", "run", "harbor", "run"]
@@ -184,11 +213,24 @@ def test_run_main_launches_oracle_command(tmp_path: Path, monkeypatch: pytest.Mo
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     argv_file = tmp_path / "argv"
-    (fake_bin / "uv").write_text(f"#!/bin/sh\necho \"$@\" > {argv_file}\nexit 7\n")
+    (fake_bin / "uv").write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(argv_file))}\nexit 7\n")
     (fake_bin / "uv").chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    # The KISS agent needs a running daemon: none at all, or a dead one whose endpoint
+    # file nothing answers on, stops the launcher before it runs Harbor.
+    kiss_args = ["--job-name", "k", "--jobs-dir", str(tmp_path)]
+    assert run.main([*kiss_args, "--home", str(tmp_path / "no-home")]) == 2
+    stale = tmp_path / "stale-home"
+    stale.mkdir()
+    stand_in = _RecordingDaemon(mode="drop")
+    (stale / daemon.ENDPOINT_FILE).write_text(stand_in.endpoint_file.read_text())
+    stand_in.close()
+    assert run.main([*kiss_args, "--home", str(stale)]) == 2
+    assert not argv_file.exists()
+
     assert run.main(["--job-name", "o", "--agent", "oracle", "--jobs-dir", str(tmp_path)]) == 7
-    argv = argv_file.read_text().split()
+    argv = argv_file.read_text().splitlines()
     assert argv[:3] == ["run", "harbor", "run"]
     assert "--job-name" in argv and argv[argv.index("-a") + 1] == "oracle"
 
@@ -216,10 +258,76 @@ def test_prepare_home_copies_keys_and_writes_config(tmp_path: Path,
     config = json.loads((home / "config.json").read_text())
     assert config["use_web_browser"] is False and config["use_memory"] is False
     assert config["classify_tasks"] is False and config["work_dir"] == str(work_dir)
-    # A second call keeps the existing copies and repository.
+    assert "auto_commit_mode" not in config and "is_worktree" not in config
+    # A second call keeps the existing copies, repository and settings it does not set.
     (home / "api_keys.env").write_text("X=2\n")
+    (home / "config.json").write_text(json.dumps({**config, "custom": 1, "use_memory": True}))
+    if not IS_WINDOWS:  # the private catalog is kept without reading the source again
+        (tmp_path / ".kiss" / "MODEL_INFO.json").chmod(0)
     assert daemon.prepare_home(home) == work_dir
     assert (home / "api_keys.env").read_text() == "X=2\n"
+    config = json.loads((home / "config.json").read_text())
+    assert config["custom"] == 1 and config["use_memory"] is False
+    (tmp_path / ".kiss" / "MODEL_INFO.json").chmod(0o644)
+
+
+@posix_only("the gating git is a sh script")
+def test_concurrent_prepare_home_initialises_git_once(tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second start on a home whose first start is inside ``git init`` waits for it."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    real_git = shutil.which("git")
+    assert real_git
+    fake_bin, inits, release = tmp_path / "bin", tmp_path / "inits", tmp_path / "release"
+    fake_bin.mkdir()
+    # The held init gives up after 120 s on its own: a test that fails before
+    # its release leaves no git waiting for ever.
+    (fake_bin / "git").write_text(
+        "#!/bin/sh\n"
+        f'if [ "$3" = init ]; then echo init >> {shlex.quote(str(inits))}\n'  # git -C <dir> init
+        f"  i=0; while [ ! -e {shlex.quote(str(release))} ] && [ $i -lt 2400 ]; do\n"
+        "    sleep 0.05; i=$((i + 1)); done; fi\n"
+        f'exec {shlex.quote(real_git)} "$@"\n')
+    (fake_bin / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    home = tmp_path / "bench home"
+    heads: list[bool] = []
+    workers = [threading.Thread(target=_prepare_into, args=(home, heads), daemon=True)
+               for _ in range(2)]
+    try:
+        workers[0].start()
+        # the first start is inside git init, before .git exists
+        assert wait_for(inits.exists, timeout=60)
+        workers[1].start()
+        # unguarded, the second start would find no .git and init as well
+        assert wait_for(lambda: _waits_for_lock(workers[1], home / ".prepare_home.lock"),
+                        timeout=60)
+        assert inits.read_text() == "init\n"
+    finally:
+        release.touch()
+        for worker in workers:
+            if worker.is_alive():
+                worker.join(timeout=60)
+    assert not any(worker.is_alive() for worker in workers)
+    assert heads == [True, True] and inits.read_text() == "init\n"
+
+
+def _waits_for_lock(thread: threading.Thread, lock_path: Path) -> bool:
+    """Whether *thread* is in ``lock_exclusive`` for the lock file at *lock_path*."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    while frame is not None:
+        if frame.f_code is lock_exclusive.__code__ and (
+                Path(frame.f_locals["target"].name) == lock_path):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _prepare_into(home: Path, heads: list[bool]) -> None:
+    """Prepare *home*; record whether its scratch repository has a usable HEAD on return."""
+    work_dir = daemon.prepare_home(home)
+    head = subprocess.run(["git", "-C", str(work_dir), "rev-parse", "HEAD"], capture_output=True)
+    heads.append(head.returncode == 0)
 
 
 def _parent_pid(pid: int) -> int:
@@ -246,8 +354,6 @@ def test_daemon_runs_no_cron_scheduler(tmp_path: Path, monkeypatch: pytest.Monke
     and must leave the marker alone, so the user's next daemon start does
     not adopt from the benchmark home.
     """
-    import socket
-
     user_home = tmp_path / ".kiss"
     job = {"id": "abcd1234", "name": "Run the tests", "prompt": "", "command": "pytest -q",
            "schedule": "every 2h", "deliver": "none", "model_name": "", "max_budget": "",
@@ -259,16 +365,13 @@ def test_daemon_runs_no_cron_scheduler(tmp_path: Path, monkeypatch: pytest.Monke
     marker = tmp_path / ".kiss-web-home"
     marker.write_text(f"{user_home}\n")
     home = tmp_path / ".kiss-tb"
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    env = source_pinned_env(HOME=str(tmp_path), USERPROFILE=str(tmp_path))
     env.pop("KISS_HOME", None)
     log = tmp_path / "daemon.log"
     with log.open("w") as log_file:
         proc = subprocess.Popen(
             [sys.executable, "-m", "kiss.benchmarks.terminal_bench.daemon",
-             "--home", str(home), "--port", str(port)],
+             "--home", str(home), "--port", "0"],  # the port the OS picks
             env=env, stdout=subprocess.DEVNULL, stderr=log_file, text=True,
         )
     try:
@@ -294,7 +397,8 @@ def test_daemon_runs_no_cron_scheduler(tmp_path: Path, monkeypatch: pytest.Monke
     assert "adopted" not in log.read_text() and "seeded" not in log.read_text()
 
 
-def test_run_trial_records_daemon_failure(tmp_path: Path) -> None:
+def test_run_trial_records_daemon_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                         refusing_port: int) -> None:
     """Without a daemon the client raises; the trial records the error and no spend."""
     config = {"container": "c0ffee", "workdir": "/app", "prompt": "do it",
               "model": "claude-opus-5-5", "max_budget": 1.0}
@@ -323,12 +427,62 @@ def test_run_trial_records_daemon_failure(tmp_path: Path) -> None:
     metrics = trial.run_trial(tmp_path, config, tmp_path / "missing.json", threading.Event())
     assert metrics["submitted"] == "none"  # the checkpoint predates this run's offset
     config_path = tmp_path / "config.json"
+    # No docker on PATH: the job sweep before the checks must reach no real container.
+    monkeypatch.setenv("PATH", "")
     assert coding_sea.submit_best_checkpoint(config_path) == "kept"  # no verifier to run
-    (tmp_path / "trajectory.jsonl").write_text(
-        '{"event": "checkpoint", "name": "verified", "verified": true, "exit_code": 0}\n')
-    config_path.write_text(json.dumps({**config, "container": "exec:http://127.0.0.1:9/",
+    bridge = f"exec:http://127.0.0.1:{refusing_port}/"
+    config_path.write_text(json.dumps({**config, "container": bridge,
                                        "trajectory": str(tmp_path / "trajectory.jsonl")}))
     assert coding_sea.submit_best_checkpoint(config_path) == "kept"  # unreachable bridge
+
+
+@posix_only("the fake docker is a sh script")
+def test_main_container_reaps_a_hung_docker_lookup(tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ``docker ps`` that hangs is killed and reaped, on its timeout and on a cancellation."""
+    harbor_agent = pytest.importorskip("kiss.benchmarks.terminal_bench.harbor_agent")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    pid_file = tmp_path / "pid"
+    (fake_bin / "docker").write_text(
+        f"#!/bin/sh\necho $$ > {shlex.quote(str(pid_file))}\nexec sleep 60\n")
+    (fake_bin / "docker").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    environment = SimpleNamespace(session_id="trial-1")
+
+    # Long enough for a loaded host to start the fake and have it write its pid.
+    monkeypatch.setattr(harbor_agent, "DOCKER_PS_TIMEOUT_S", 3)
+    with pytest.raises(TimeoutError):
+        asyncio.run(harbor_agent.main_container(environment))
+    with pytest.raises(ProcessLookupError):  # gone, not a zombie
+        os.kill(int(pid_file.read_text()), 0)
+
+    monkeypatch.setattr(harbor_agent, "DOCKER_PS_TIMEOUT_S", 60)
+    pid_file.unlink()
+
+    async def cancelled_lookup() -> None:
+        lookup = asyncio.ensure_future(harbor_agent.main_container(environment))
+        try:
+            async with asyncio.timeout(60):
+                while not pid_file.exists() or not pid_file.read_text().strip():
+                    if lookup.done():  # it failed before the fake started: say why
+                        lookup.result()
+                        pytest.fail("the lookup ended without running docker")
+                    await asyncio.sleep(0.02)
+        except BaseException:
+            lookup.cancel()
+            await asyncio.gather(lookup, return_exceptions=True)
+            raise
+        lookup.cancel()
+        for _ in range(3):  # the lookup reaches its cleanup wait ...
+            await asyncio.sleep(0)
+        assert lookup.cancel()  # ... and is cancelled again there
+        with pytest.raises(asyncio.CancelledError):
+            await lookup
+        with pytest.raises(ProcessLookupError):  # reaped before the lookup returned
+            os.kill(int(pid_file.read_text()), 0)
+
+    asyncio.run(cancelled_lookup())
 
 
 def test_harbor_agent_declares_name_version_and_options() -> None:
@@ -348,6 +502,11 @@ def test_harbor_agent_declares_name_version_and_options() -> None:
     ])
     assert "- playwright (transport sse): http://playwright-mcp:3080/sse" in note
     assert "- fs (transport stdio): npx server-fs /app" in note
+    spaced = harbor_agent.mcp_note([
+        MCPServerConfig(name="s", transport="stdio", command="node", args=["/my dir/s.js"])])
+    assert "- s (transport stdio): node '/my dir/s.js'" in spaced
+    skills = asyncio.run(harbor_agent.skills_note(_FindEnvironment(), "/skills"))
+    assert skills.endswith("\n- /skills/my skill/SKILL.md\n- /skills/z/SKILL.md")
     defaults = harbor_agent.SeaHarborAgent(logs_dir=Path("/tmp/x"), model_name="m")
     assert defaults.options.home == str(daemon.DEFAULT_HOME)
     assert defaults.options.finish_gate is True and defaults.options.budget_usd == 100.0
@@ -378,7 +537,7 @@ def test_vanilla_agent_options_and_daemon_failure(tmp_path: Path) -> None:
     from harbor.models.agent.context import AgentContext  # type: ignore[import-untyped]
 
     context = AgentContext()
-    agent.record(context, metrics)
+    trial.record_metrics(context, tmp_path, metrics)
     assert context.cost_usd == 0.0 and context.metadata == metrics
     assert json.loads((tmp_path / "result.json").read_text())["error"] == metrics["error"]
 
@@ -388,7 +547,8 @@ class _SpendThenDropDaemon(_RecordingDaemon):
 
     async def _handle(self, ws: ServerConnection) -> None:
         run_cmd = json.loads(await ws.recv())
-        self.run_cmd = run_cmd
+        if run_cmd.get("type") == "run":  # not the client's later ``resumeSession`` question
+            self.run_cmd = run_cmd
         tab_id = run_cmd.get("tabId", "")
         await ws.send(json.dumps({"type": "status", "running": True, "tabId": tab_id}))
         await ws.send(json.dumps({"type": "usage_info", "tabId": tab_id, "cost": "$1.2500",
@@ -417,7 +577,93 @@ def test_vanilla_trial_sends_its_restrictions_and_keeps_the_spend_of_a_lost_run(
     assert metrics["cost_usd"] == 1.25 and metrics["tokens"] == 1234 and metrics["steps"] == 7
 
 
+def test_sea_trial_of_a_lost_run_keeps_its_spend_and_restores_nothing(tmp_path: Path) -> None:
+    """A lost connection whose run the daemon cannot say is over keeps the spend so far, and
+    no checkpoint is restored under a task that may still be writing the work tree."""
+    (tmp_path / "trajectory.jsonl").write_text("")
+    config = {"container": "c0ffee", "workdir": "/app", "prompt": "do it",
+              "model": "claude-opus-5-5", "max_budget": 1.0}
+    stand_in = _SpendThenDropDaemon(mode="drop")
+    try:
+        metrics = trial.run_trial(tmp_path, config, stand_in.endpoint_file, threading.Event())
+    finally:
+        stand_in.close()
+    assert metrics["error"].startswith("ConnectionLostError") and metrics["cost_usd"] == 1.25
+    assert metrics["submitted"] == "none: the task may still be running"
+
+
+def _report_once_cancelled(cancel: threading.Event, confirmed: threading.Event) -> dict[str, Any]:
+    """A trial body: wait for *cancel* and the stop's *confirmed*, then report the spend and
+    the thread it ran on."""
+    assert cancel.wait(60) and confirmed.wait(60)
+    return {"cost_usd": 0.5, "thread": threading.current_thread().name}
+
+
+def test_stopped_trial_records_its_spend_through_a_second_cancellation() -> None:
+    """Trials run on threads of their own; a cancelled agent's wait for the stopped trial
+    absorbs a further cancellation and returns the trial's metrics."""
+
+    cancel, confirmed = threading.Event(), threading.Event()
+
+    async def main() -> dict[str, Any]:
+        job = trial.in_trial_thread(_report_once_cancelled, cancel, confirmed)
+        waiter = asyncio.ensure_future(trial.stopped_metrics(job, cancel))
+        async with asyncio.timeout(60):
+            while not cancel.is_set():  # the waiter stopped the trial and waits for it
+                await asyncio.sleep(0.01)
+        assert waiter.cancel()  # Harbor cancels again while the stop is confirmed
+        confirmed.set()
+        async with asyncio.timeout(60):
+            return await waiter
+
+    try:
+        metrics = asyncio.run(main())
+    finally:
+        confirmed.set()  # the trial thread never outlives a failed test
+    assert metrics["cost_usd"] == 0.5 and metrics["thread"].startswith("kiss-trial")
+
+
+def _wait_with_peers(started: list[int], release: threading.Event) -> int:
+    """A trial body: count itself started, then block until *release*."""
+    started.append(1)
+    assert release.wait(60)
+    return 1
+
+
+def test_every_admitted_trial_starts_while_its_peers_still_run() -> None:
+    """More trials than the loop's default pool can run at once all reach the daemon at once."""
+    pool_cap = 4
+    trials = 4 * pool_cap
+
+    async def main() -> int:
+        # A default pool of a known cap stands for any pool a trial might queue on.
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(pool_cap))
+        started: list[int] = []
+        release = threading.Event()
+        jobs: list[asyncio.Future[int]] = []
+        try:
+            for _ in range(trials):
+                jobs.append(trial.in_trial_thread(_wait_with_peers, started, release))
+            assert wait_for(lambda: len(started) == trials, timeout=60)  # none waits for a peer
+        finally:
+            release.set()
+            async with asyncio.timeout(60):
+                ended = await asyncio.gather(*jobs, return_exceptions=True)
+        return sum(ended)  # type: ignore[arg-type]
+
+    assert asyncio.run(main()) == trials
+
+
+class _FindEnvironment:
+    """An environment whose ``find`` lists two skills, one with a space in its path."""
+
+    async def exec(self, command: str, timeout_sec: int | None = None) -> Any:
+        return SimpleNamespace(stdout="/skills/my skill/SKILL.md\n/skills/z/SKILL.md\n",
+                               return_code=0)
+
+
 def test_daemon_module_help_runs() -> None:
     out = subprocess.run([sys.executable, "-m", "kiss.benchmarks.terminal_bench.daemon", "--help"],
-                         capture_output=True, text=True, check=True)
+                         capture_output=True, text=True, check=True, timeout=120,
+                         env=source_pinned_env())
     assert "--home" in out.stdout and "--port" in out.stdout

@@ -32,12 +32,16 @@ liveness, creation cut-off).
 from __future__ import annotations
 
 import json
+import shutil
 import sys
+import tempfile
 import threading
 import time
+from pathlib import Path
 from unittest import TestCase
 
 from kiss.agents.sorcar import persistence as _persistence
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 def _insert_sentinel_row(task: str, chat_id: str = "orphan-chat") -> str:
@@ -95,9 +99,10 @@ def _owner_of(task_id: str) -> str:
     return str(row["owner"] or "")
 
 
-def _set_owner(task_id: str, owner: str) -> None:
+def _set_timestamp(task_id: str, timestamp: float) -> None:
+    """Date the row of *task_id* explicitly, so a cut-off never ties with it."""
     _persistence._get_db().execute(
-        "UPDATE task_history SET owner = ? WHERE id = ?", (owner, task_id),
+        "UPDATE task_history SET timestamp = ? WHERE id = ?", (timestamp, task_id),
     )
 
 
@@ -111,7 +116,19 @@ def _row_result(task_id: str) -> str:
 
 
 class TestOrphanTaskRecovery(TestCase):
-    """Verify the sweep's row-protection rules without a server boot."""
+    """Verify the sweep's row-protection rules without a server boot.
+
+    Every test sweeps a private database, so the counts it asserts are
+    its own rows only.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="kiss_orphan_"))
+        self.saved = redirect_db(self.tmp / ".kiss")
+
+    def tearDown(self) -> None:
+        restore_db(self.saved)
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_active_task_ids_are_excluded(self) -> None:
         """Calling ``_recover_orphaned_tasks`` with an explicit
@@ -138,7 +155,7 @@ class TestOrphanTaskRecovery(TestCase):
         # it, exactly like the in-flight task it models.
         _disown(orphan_id)
         n = _persistence._recover_orphaned_tasks({active_id})
-        assert n >= 1, "at least the orphan row must be rewritten"
+        assert n == 1, "exactly the orphan row must be rewritten"
         assert _row_result(active_id) == "Agent Failed Abruptly", (
             "active row was clobbered by the sweep"
         )
@@ -165,25 +182,19 @@ class TestOrphanTaskRecovery(TestCase):
             "actually dead",
             chat_id="recovery-test-chat-4b-orphan",
         )
-        owner = _owner_of(active_id)
         _disown(active_id)
         _disown(orphan_id)
-        try:
-            n = _persistence._recover_orphaned_tasks({active_id})
-            assert n >= 1, "at least the orphan row must be rewritten"
-            assert _row_result(active_id) == "Agent Failed Abruptly", (
-                "regression: a row named in active_task_ids was swept "
-                "once its owner token was gone — an in-flight task "
-                "whose cleanup finally has not run yet would be "
-                "mislabeled as 'process killed'"
-            )
-            assert _row_result(orphan_id) != "Agent Failed Abruptly", (
-                "orphan row was not swept"
-            )
-        finally:
-            # Leave no disowned sentinel row behind: the database is
-            # shared by every test in this module.
-            _set_owner(active_id, owner)
+        n = _persistence._recover_orphaned_tasks({active_id})
+        assert n == 1, "exactly the orphan row must be rewritten"
+        assert _row_result(active_id) == "Agent Failed Abruptly", (
+            "regression: a row named in active_task_ids was swept "
+            "once its owner token was gone — an in-flight task "
+            "whose cleanup finally has not run yet would be "
+            "mislabeled as 'process killed'"
+        )
+        assert _row_result(orphan_id) != "Agent Failed Abruptly", (
+            "orphan row was not swept"
+        )
 
     def test_live_owner_row_is_exempt_from_sweep(self) -> None:
         """A row owned by a LIVE process is never rewritten.
@@ -233,10 +244,12 @@ class TestOrphanTaskRecovery(TestCase):
         # covers the cut-off in isolation from ownership.
         _disown(orphan_id)
         cutoff = time.time()
+        _set_timestamp(orphan_id, cutoff - 1)
         fresh_id = _insert_sentinel_row(
             "task started after boot",
             chat_id="recovery-test-chat-6-fresh",
         )
+        _set_timestamp(fresh_id, cutoff + 1)
         _persistence._recover_orphaned_tasks(set(), created_before=cutoff)
         assert _row_result(orphan_id) == (
             "Task terminated unexpectedly (process killed)"
@@ -266,25 +279,21 @@ class TestOrphanTaskRecovery(TestCase):
         )
         _disown(orphan_id)
         cutoff = time.time()
+        _set_timestamp(orphan_id, cutoff - 1)
         fresh_id = _insert_sentinel_row(
             "task started after boot",
             chat_id="recovery-test-chat-6b-fresh",
         )
-        owner = _owner_of(fresh_id)
+        _set_timestamp(fresh_id, cutoff + 1)
         _disown(fresh_id)
-        try:
-            _persistence._recover_orphaned_tasks(set(), created_before=cutoff)
-            assert _row_result(orphan_id) == (
-                "Task terminated unexpectedly (process killed)"
-            ), "pre-boot orphan row must still be swept"
-            assert _row_result(fresh_id) == "Agent Failed Abruptly", (
-                "regression: the sweep clobbered a post-cut-off "
-                "sentinel row once ownership stopped shielding it"
-            )
-        finally:
-            # Leave no disowned sentinel row behind: the database is
-            # shared by every test in this module.
-            _set_owner(fresh_id, owner)
+        _persistence._recover_orphaned_tasks(set(), created_before=cutoff)
+        assert _row_result(orphan_id) == (
+            "Task terminated unexpectedly (process killed)"
+        ), "pre-boot orphan row must still be swept"
+        assert _row_result(fresh_id) == "Agent Failed Abruptly", (
+            "regression: the sweep clobbered a post-cut-off "
+            "sentinel row once ownership stopped shielding it"
+        )
 
     def test_a_live_task_reusing_a_probed_rowid_is_not_rewritten(self) -> None:
         """A task started on a swept candidate's freed rowid keeps its sentinel.
@@ -293,11 +302,13 @@ class TestOrphanTaskRecovery(TestCase):
         In that gap the user can delete the dead candidate and start a
         new task: ``task_history`` has no AUTOINCREMENT, so the INSERT
         reuses the freed rowid, and the newcomer carries the sentinel
-        too.  The transaction's re-check must tell it (different id,
-        newer timestamp) from the probed dead row, or a running task is
-        labelled "process killed" and loses the sentinel the shutdown
-        safety net conditions on.  ``sys.settrace`` is thread-local:
-        it parks only the sweep thread at its first liveness probe.
+        too.  The transaction's re-check must tell it (different id)
+        from the probed dead row, or a running task is labelled
+        "process killed" and loses the sentinel the shutdown safety net
+        conditions on.  The newcomer is dated before the cut-off, so
+        only the id re-check can save it.  ``sys.settrace`` is
+        thread-local: it parks only the sweep thread at the liveness
+        probe of the private database's single candidate.
         """
         dead_id = _insert_sentinel_row(
             "dead candidate", chat_id="recovery-test-chat-10-dead",
@@ -308,36 +319,46 @@ class TestOrphanTaskRecovery(TestCase):
             "SELECT rowid FROM task_history WHERE id = ?", (dead_id,),
         ).fetchone()[0]
         cutoff = time.time()
+        _set_timestamp(dead_id, cutoff - 1)
         parked, resume = threading.Event(), threading.Event()
         probe = _persistence._owner_is_alive.__code__
+        outcome: list[object] = []
 
         def trace(frame, event, arg):  # type: ignore[no-untyped-def]
             if frame.f_code is probe and event == "call" and not parked.is_set():
                 parked.set()
-                assert resume.wait(timeout=15)
+                # A timeout raises into the sweep, which records it in outcome.
+                assert resume.wait(timeout=60), "the test never resumed the sweep"
             return None
 
         def sweep() -> None:
             sys.settrace(trace)
             try:
-                _persistence._recover_orphaned_tasks(set(), created_before=cutoff)
+                outcome.append(
+                    _persistence._recover_orphaned_tasks(set(), created_before=cutoff))
+            except BaseException as exc:  # reported by the main thread below
+                outcome.append(exc)
             finally:
                 sys.settrace(None)
                 _persistence._close_thread_db()
 
         thread = threading.Thread(target=sweep, daemon=True)
         thread.start()
-        assert parked.wait(timeout=15), "the sweep never probed a candidate's owner"
-        assert _persistence._delete_task(dead_id) == 1
-        live_id = _insert_sentinel_row(
-            "started while the sweep probed", chat_id="recovery-test-chat-10-live",
-        )
-        live_rowid = db.execute(
-            "SELECT rowid FROM task_history WHERE id = ?", (live_id,),
-        ).fetchone()[0]
-        resume.set()
-        thread.join(30)
+        try:
+            assert parked.wait(timeout=15), "the sweep never probed a candidate's owner"
+            assert _persistence._delete_task(dead_id) == 1
+            live_id = _insert_sentinel_row(
+                "started while the sweep probed", chat_id="recovery-test-chat-10-live",
+            )
+            _set_timestamp(live_id, cutoff - 1)
+            live_rowid = db.execute(
+                "SELECT rowid FROM task_history WHERE id = ?", (live_id,),
+            ).fetchone()[0]
+        finally:
+            resume.set()
+            thread.join(30)
         assert not thread.is_alive(), "the sweep did not finish"
+        assert outcome == [0], f"the sweep did not complete normally: {outcome}"
         assert live_rowid == dead_rowid, "precondition: SQLite did not reuse the rowid"
         assert _row_result(live_id) == "Agent Failed Abruptly", (
             "regression: the sweep rewrote a live task that reused the "
@@ -362,7 +383,7 @@ class TestOrphanTaskRecovery(TestCase):
             2000.0,
             str(_persistence._DB_PATH),
         )])
-        assert _persistence._recover_orphaned_tasks(set()) >= 1
+        assert _persistence._recover_orphaned_tasks(set()) == 1
         db = _persistence._get_db()
         end_ts = db.execute(
             "SELECT end_ts FROM task_history WHERE id = ?", (orphan_id,),
@@ -388,11 +409,6 @@ class TestOrphanTaskRecovery(TestCase):
         tags; a chat summary that never saw it end).
         """
         chat_id = "recovery-test-chat-10-terminal"
-        # The session database is shared: an unfinished row an earlier test
-        # left behind turns dead-owned once a test redirects ``_KISS_DIR``
-        # and back (the owner token is re-minted).  Sweep those first so the
-        # counts below are this test's rows only.
-        _persistence._recover_orphaned_tasks(set())
         shutdown_id = _insert_sentinel_row("interrupted by shutdown", chat_id=chat_id)
         assert _persistence._shutdown_persist_in_flight_results({shutdown_id}) == 1
         done_id = _insert_sentinel_row("finished before its metadata", chat_id=chat_id)

@@ -33,27 +33,35 @@ when none was received, masking the real summary persisted in
 
 This test drives ``_run_task`` end-to-end with a stub agent that
 raises a non-``Exception`` ``BaseException`` and asserts that the
-broadcast captured includes a single ``type: result`` event whose
-``text`` matches the recomputed summary (NOT the literal
-``"(no result)"`` fallback string and NOT empty).
+broadcast captured includes a single unsuccessful ``type: result``
+event naming the exception (NOT the literal ``"(no result)"``
+fallback string and NOT empty).  The run names a custom model served
+by a local stand-in endpoint, so the admission guard lets it reach the
+raising agent without any provider credentials.
 """
 
 from __future__ import annotations
 
 import os
 import queue
-import shutil
-import tempfile
 import threading
-import time
-from pathlib import Path
 from typing import Any
 from unittest import TestCase
 
 from kiss.agents.sorcar import persistence as _persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.core.models import model_info
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
+from kiss.tests.server.conftest import make_capturing_server
+from kiss.tests.server.parallel_agent_harness import (
+    IsolatedKissHome,
+    StandInModelServer,
+    finish_response,
+    restore_env,
+)
+
+MODEL = "outer-baseexception-local-model"
 
 
 class _CustomBaseException(BaseException):
@@ -65,11 +73,9 @@ class _CustomBaseException(BaseException):
     """
 
 
-def _make_server() -> Any:
-    os.environ.setdefault("KISS_WORKDIR", "/tmp")
-    from kiss.server.server import AgentServer
-
-    return AgentServer()
+def _answer_finish(_request: dict[str, Any]) -> dict[str, Any]:
+    """The stand-in endpoint's reply; the stub agent never calls it."""
+    return finish_response()
 
 
 def _drive_run_task_with_base_exception(
@@ -80,20 +86,12 @@ def _drive_run_task_with_base_exception(
 ) -> list[dict[str, Any]]:
     """Drive ``_run_task`` with a stub agent that raises *exc*; collect events.
 
-    Returns the full ordered list of broadcasts captured by overriding
-    ``server.printer.broadcast`` so the test can assert on the
+    Returns the full ordered list of broadcasts captured by
+    :func:`make_capturing_server` so the test can assert on the
     presence (or absence) of a ``type: result`` event for the outer-
     BaseException unwind.
     """
-    server = _make_server()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def capture(event: dict[str, Any]) -> None:
-        with lock:
-            events.append(dict(event))
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
+    server, events = make_capturing_server()
 
     agent = ChatSorcarAgent("Sorcar")
     state = AgentState(
@@ -132,6 +130,7 @@ def _drive_run_task_with_base_exception(
         args=({
             "type": "run",
             "prompt": "reproduce-no-result-on-outer-baseexception",
+            "model": MODEL,
             "tabId": tab_id,
             "workDir": work_dir,
             "isParallel": False,
@@ -145,22 +144,47 @@ def _drive_run_task_with_base_exception(
     task_thread.start()
     task_thread.join(timeout=15)
     assert not task_thread.is_alive(), "task thread did not finish"
-    time.sleep(0.1)
-    with lock:
-        return list(events)
+    return list(events)
+
+
+def _only_result(events: list[dict[str, Any]], exc_name: str) -> dict[str, Any]:
+    """The one ``type: result`` event of *events*: unsuccessful and naming *exc_name*."""
+    result_events = [e for e in events if e.get("type") == "result"]
+    assert len(result_events) == 1, (
+        "the outer BaseException path must broadcast exactly one `type: result` "
+        "event, or the chat page falls back to `(no result)` in main.js; "
+        f"observed types: {[e.get('type') for e in events]!r}"
+    )
+    result = result_events[0]
+    assert result.get("success") is False, result
+    assert exc_name in result.get("text", ""), result
+    return result
 
 
 class TestOuterBaseExceptionEmitsResult(TestCase):
     """The outer-BaseException path must surface a ``type: result`` event."""
 
     def setUp(self) -> None:
-        self._tmpdir = tempfile.mkdtemp(prefix="kiss-no-result-")
-        self._work_dir = str(Path(self._tmpdir) / "wd")
-        Path(self._work_dir).mkdir()
+        home = IsolatedKissHome("kiss-no-result-")
+        self.addCleanup(home.cleanup)
+        home.write_config()
+        self._work_dir = str(home.repo)
+        self.addCleanup(
+            restore_env, "KISS_DISABLE_TASK_CLASSIFIER",
+            os.environ.get("KISS_DISABLE_TASK_CLASSIFIER"),
+        )
+        os.environ["KISS_DISABLE_TASK_CLASSIFIER"] = "1"
+        self.addCleanup(setattr, model_info, "USER_MY_MODELS_PATH", model_info.USER_MY_MODELS_PATH)
+        model_info.USER_MY_MODELS_PATH = home.kiss_home / "MY_MODELS.json"
+        endpoint = StandInModelServer(_answer_finish)
+        self.addCleanup(endpoint.stop)
+        assert model_info.save_custom_model(
+            MODEL, endpoint=endpoint.url, api_key="kiss-test-key",
+        ) is None
+        self.addCleanup(model_info.delete_custom_model, MODEL)
 
     def tearDown(self) -> None:
         agent_state.agent_states.clear()
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def test_custom_baseexception_emits_result_event(self) -> None:
         """A non-``Exception`` ``BaseException`` must produce a result event.
@@ -175,46 +199,17 @@ class TestOuterBaseExceptionEmitsResult(TestCase):
             tab_id="no-result-1",
             work_dir=self._work_dir,
         )
-        result_events = [e for e in events if e.get("type") == "result"]
-        assert result_events, (
-            "outer BaseException path did not broadcast a `type: result` "
-            "event; the chat page will fall back to `(no result)` "
-            f"in main.js. Broadcast types observed: "
-            f"{[e.get('type') for e in events]!r}"
-        )
-        texts = [e.get("text", "") for e in result_events]
-        assert all(texts), (
-            f"`type: result` event has empty `text`: {result_events!r}"
-        )
-        assert all(t != "(no result)" for t in texts), (
-            f"`type: result` event carries the literal fallback: "
-            f"{result_events!r}"
-        )
-        assert any("_CustomBaseException" in t for t in texts), (
-            f"expected exception type in result `text`, got {texts!r}"
-        )
-        assert all(e.get("success") is False for e in result_events), (
-            f"result event missing success=False: {result_events!r}"
-        )
+        _only_result(events, "_CustomBaseException")
 
     def test_system_exit_emits_result_event(self) -> None:
         """``SystemExit`` from the agent run is also a ``BaseException``.
 
-        The same broadcast guarantee applies; the recovered text must
-        be non-empty and not the ``(no result)`` fallback.
+        The same broadcast guarantee applies: one unsuccessful result
+        that names ``SystemExit``.
         """
         events = _drive_run_task_with_base_exception(
             SystemExit("simulated stray sys.exit"),
             tab_id="no-result-2",
             work_dir=self._work_dir,
         )
-        result_events = [e for e in events if e.get("type") == "result"]
-        assert result_events, (
-            "SystemExit path did not broadcast a `type: result` event; "
-            f"observed types: {[e.get('type') for e in events]!r}"
-        )
-        for ev in result_events:
-            text = ev.get("text", "")
-            assert text and text != "(no result)", (
-                f"SystemExit result event has bad text: {ev!r}"
-            )
+        _only_result(events, "SystemExit")

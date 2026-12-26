@@ -1,19 +1,22 @@
 # Author: Koushik Sen (ksen@berkeley.edu)
-"""The Office tile of the Apps tab on the real page of a live daemon (``kiss/server/office.py``).
+"""The tiles of KISS Office in the Apps tab on the real page of a live daemon.
 
-Without a sign-in to a tunnel server the daemon's refusal is shown as an
-error notification and no tab opens.  Signed in to a real ``kiss-relay``
-that fronts a real ``kiss-office``, the tile opens a tab whose sandboxed
-iframe shows the office to the machine's user; an office that a reverse
-proxy serves under the page's own origin is not framed.  Those tests need
+Documents, Presentations and Spreadsheets each open an untitled file in a
+new tab, which is no file of the Drive until its user changes it. Drive
+shows the files. The Office switcher navigates between apps
+without creating files, and the Meetings entry opens the page's own app.
+Without a tunnel sign-in, the daemon reports an error and no tab opens.
+An office served under the page's own origin is not framed.
+The signed-in tests run a real ``kiss-relay`` and ``kiss-office``. They need
 the two binaries (``OFFICE_BIN_DIR``: a directory holding ``kiss-relay``
 and ``kiss-office``, as the tests of ``singularity/office`` take it) and
 are skipped without them.  The daemon asks the office for one connection
 at a time and for eight in all: an office that does not answer shows it.
 The office also serves KISS Connect, where a user signs the connectors
 in: its token endpoint is one a sign-in may renew at, and a release,
-which has no KISS Connect, says so to the commands of its tab.
-The tests that press the tile need the whole product's: a release has
+which has no KISS Connect, says so to the commands of its tab; it has
+no sync with Google either (``googleSync``), and says so too.
+The tests that press a tile need the whole product's: a release has
 one in its place that asks the daemon for nothing
 (``test_released_page.py``).  Nothing is mocked.
 
@@ -26,8 +29,10 @@ threads takes it, and then the test's own threads would not start either.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import functools
+import http.server
 import json
 import os
 import re
@@ -41,14 +46,18 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import psutil
 import pytest
+from playwright.sync_api import expect
 from websockets.asyncio.client import ClientConnection, connect
 
 from kiss.agents.third_party_agents.muse_auth._common import valid_token_endpoint
 from kiss.core import singularity
 from kiss.core.config import machine_home
+from kiss.core.file_lock import lock_exclusive
 from kiss.core.utils import atomic_write_text
-from kiss.server.office import _pin, is_connect_token_endpoint, pins_path
+from kiss.server.office import OfficeError, _pin, is_connect_token_endpoint, pins_path
+from kiss.tests.conftest import find_free_port, wait_for
 from kiss.tests.server.conftest import no_verify_ssl
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_explorer_scm_commands import (
@@ -62,9 +71,9 @@ from kiss.tests.webapp.test_remote_terminal_tab import (
 from kiss.tests.webapp.test_workspace_sections import _show_view
 
 BIN = os.environ.get("OFFICE_BIN_DIR", "")
-# On the tests that press the Office tile: it is the working one.
+# On the tests that press a tile of the office: it is the working one.
 the_tile_opens_the_office = pytest.mark.skipif(
-    not singularity.installed(), reason="the Office tile of a release asks the daemon for nothing",
+    not singularity.installed(), reason="the office tiles of a release ask the daemon for nothing",
 )
 WEB = Path(__file__).resolve().parents[4] / "singularity" / "office" / "web"
 USER = "ada@example.com"
@@ -74,8 +83,8 @@ SANDBOX = (
 )
 ALLOW = "clipboard-write; fullscreen; camera; microphone; screen-wake-lock"
 COPY = "navigator.clipboard.writeText('copied').then(() => 'written', (error) => error.message)"
-OPEN = json.dumps({"type": "officeOpen", "theme": "dark"})
-REFUSAL = ".kiss-notification[data-notification-id='office-open-error']"
+OPEN = json.dumps({"type": "officeOpen", "theme": "dark", "app": "sheet", "request": "click-1"})
+REFUSAL = ".kiss-notification[data-notification-id='office-open-error-doc']"
 A_RELEASE_IS_ASKED = """
 import json, threading
 from kiss.core import singularity
@@ -96,32 +105,71 @@ class Told(JsonPrinter):
 assert not singularity.installed()
 printer = Told()
 server = AgentServer(printer=printer)
-server._cmd_connect_open({"type": "connectOpen", "connId": "page-1", "theme": "dark"})
+server._cmd_connect_open(
+    {"type": "connectOpen", "connId": "page-1", "theme": "dark", "request": "click-1"},
+)
 server._cmd_connect_sync({"type": "connectSync", "connId": "page-2"})
+server._cmd_google_sync({"type": "googleSync", "connId": "page-3", "app": "drive"})
+server._cmd_google_sync_note(
+    {"type": "googleSyncNote", "connId": "page-3", "app": "doc", "natives": {"file": "node"}})
 for thread in threading.enumerate():
-    if thread.name == "connect":
+    if thread.name in ("connect", "google-sync"):
         thread.join(60)
-told = [event for event in printer.events if event["type"].startswith("connect")]
-print(json.dumps(sorted([event["type"], event["connId"], event["error"]] for event in told)))
+told = [event for event in printer.events if event["type"].startswith(("connect", "google"))]
+print(json.dumps(sorted(
+    [event["type"], event["connId"], event["error"], event.get("request")] for event in told
+)))
 """
-"""What a daemon without the private package answers to the two commands of the Connect tab."""
+"""What a daemon without the private package answers to the commands of the Connect tab and of
+the sync with Google."""
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
+def _relay_admin(data: Path, *command: str) -> str:
+    """Run ``kiss-relay admin`` *command* on the tunnel server's *data*; what it prints."""
+    return subprocess.run(
+        [str(Path(BIN) / "kiss-relay"), "admin", "-data", str(data), *command],
+        capture_output=True, text=True, check=True, timeout=60,
+    ).stdout.strip()
 
 
-def _wait_for_office(url: str) -> None:
+def _end(proc: subprocess.Popen[bytes]) -> None:
+    """Stop *proc* and reap it: killed when it has not ended ten seconds after it was asked."""
+    proc.terminate()
+    try:
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def _listens(proc: subprocess.Popen[bytes], ports: list[int]) -> bool:
+    """Whether *proc* itself listens on every one of *ports*."""
+    try:
+        held = psutil.Process(proc.pid).net_connections("tcp")
+    except psutil.NoSuchProcess:
+        return False
+    mine = {one.laddr.port for one in held if one.status == psutil.CONN_LISTEN}
+    return set(ports) <= mine
+
+
+def _wait_for_office(url: str, owned: list[tuple[subprocess.Popen[bytes], list[int]]]) -> bool:
+    """Wait until the office answers at *url*; ``False`` as soon as a child ended.
+
+    Each child of *owned* has to listen on its ports itself: a child that ended (one whose
+    port was taken) or not bound yet is not stood in for by another listener.
+    """
     deadline = time.monotonic() + 20
     while True:
+        if any(proc.poll() is not None for proc, _ in owned):
+            return False
         try:
-            urllib.request.urlopen(url + "/healthz", timeout=5).close()
-            return
+            if all(_listens(proc, ports) for proc, ports in owned):
+                urllib.request.urlopen(url + "/healthz", timeout=5).close()
+                return True
         except OSError:
-            assert time.monotonic() < deadline, "kiss-office did not start behind kiss-relay"
-            time.sleep(0.05)
+            pass
+        assert time.monotonic() < deadline, "kiss-office did not start behind kiss-relay"
+        time.sleep(0.05)
 
 
 @pytest.fixture
@@ -153,35 +201,52 @@ def office_behind_relay(
     *more* are further arguments of ``kiss-office``: ``--capture`` for an office whose
     pages may hear the microphone.
     """
-    relay_bin, data = str(Path(BIN) / "kiss-relay"), tmp_path / "relay"
-    url, backend = f"http://127.0.0.1:{_free_port()}", f"127.0.0.1:{_free_port()}"
-    added = subprocess.run(
-        [relay_bin, "admin", "-data", str(data), "add", "alpha"],
-        capture_output=True, text=True, check=True,
-    )
-    relay_args = [
-        "server", "-zone", "office.test", "-api-listen", url.removeprefix("http://"),
-        "-sni-listen", f"127.0.0.1:{_free_port()}", "-frps-vhost", "", "-data", str(data),
-        "-allowed-users", str(data / "none"), "-office", f"http://{backend}",
-    ]
-    office_args = ["--listen", backend, "--relay", url, "--data", str(tmp_path / "office"), *more]
+    data = tmp_path / "relay"
+    # The machine is its user's at the relay: the office opens on a machine's word for its
+    # owner alone, and a machine that is added without one has none.
+    token = _relay_admin(data, "add", "alpha", USER)
     env = {**os.environ, "CLOUDFLARE_DNS_API_TOKEN": "none", "CLOUDFLARE_DNS_ZONE_ID": "none"}
-    quiet = subprocess.DEVNULL
-    procs = [
-        subprocess.Popen([relay_bin, *relay_args], env=env, stdout=quiet, stderr=quiet),
-        subprocess.Popen(
-            [str(Path(BIN) / "kiss-office"), *office_args, "--web", str(WEB)],
-            stdout=quiet, stderr=quiet,
-        ),
-    ]
-    try:
-        _wait_for_office(url + "/office")
-        _sign_in(login, monkeypatch, url, added.stdout.strip())
-        yield url + "/office"
-    finally:
-        for proc in procs:
-            proc.terminate()
-            proc.wait(10)
+    for _attempt in range(3):  # a port taken by another process: the pair starts anew
+        # Leased ports (find_free_port): no other test process is handed one meanwhile.
+        api, sni, backend = find_free_port(), find_free_port(), find_free_port()
+        url = f"http://127.0.0.1:{api}"
+        relay_args = [
+            "server", "-zone", "office.test", "-api-listen", f"127.0.0.1:{api}",
+            "-sni-listen", f"127.0.0.1:{sni}", "-frps-vhost", "", "-data", str(data),
+            "-allowed-users", str(data / "none"), "-office", f"http://127.0.0.1:{backend}",
+        ]
+        office_args = [
+            "--listen", f"127.0.0.1:{backend}", "--relay", url,
+            "--data", str(tmp_path / "office"), *more,
+        ]
+        commands = [
+            ([str(Path(BIN) / "kiss-relay"), *relay_args], env, [api, sni]),
+            ([str(Path(BIN) / "kiss-office"), *office_args, "--web", str(WEB)], None, [backend]),
+        ]
+        with contextlib.ExitStack() as running:  # each child started is ended, whatever fails
+            owned = []
+            for command, its_env, ports in commands:
+                quiet = subprocess.DEVNULL
+                proc = subprocess.Popen(command, env=its_env, stdout=quiet, stderr=quiet)
+                running.callback(_end, proc)
+                owned.append((proc, ports))
+            if _wait_for_office(url + "/office", owned):
+                _sign_in(login, monkeypatch, url, token)
+                yield url + "/office"
+                return
+    raise AssertionError("kiss-relay or kiss-office ended at its start three times")
+
+
+def hand_over(tmp_path: Path, login: Path, user: str) -> None:
+    """The machine of ``office_behind_relay(tmp_path, ...)`` changes hands: sign it in as *user*.
+
+    As after a new sign-in under the machine's name, the relay knows the machine as *user*'s
+    and by a new token, which *login* names from then on; the token before is nobody's.
+    """
+    _relay_admin(tmp_path / "relay", "remove", "alpha")
+    token = _relay_admin(tmp_path / "relay", "add", "alpha", user)
+    saved = json.loads(login.read_text())
+    login.write_text(json.dumps({**saved, "email": user, "token": token}))
 
 
 @pytest.fixture
@@ -195,22 +260,77 @@ def _saving_the_pins(held: dict[str, object]) -> bool:
     return held["target"] == pins_path()
 
 
+def _locking_or_ended(worker: threading.Thread) -> bool:
+    """Whether *worker* ended or waits in the file lock of the office keys."""
+    frame = sys._current_frames().get(worker.ident or 0)
+    while frame is not None and frame.f_code is not lock_exclusive.__code__:
+        frame = frame.f_back
+    return frame is not None or not worker.is_alive()
+
+
 def test_keys_of_two_offices_saved_at_once_are_both_kept() -> None:
     """An office's key saved while another worker saves the key of another office is not lost."""
     assert os.environ.get("KISS_HOME") == str(machine_home()) and not pins_path().exists()
     pins = {f"https://{name}.example/office": name * 96 for name in "ab"}
     workers = [threading.Thread(target=_pin, args=pin) for pin in pins.items()]
     try:
-        with Pause(atomic_write_text.__code__, _saving_the_pins) as first_save:
-            workers[0].start()
-            assert first_save.paused.wait(30)
-            workers[1].start()
-            workers[1].join(1)  # ends at once where nothing makes it wait for the first
-        for worker in workers:
-            worker.join(30)
+        try:
+            with Pause(atomic_write_text.__code__, _saving_the_pins) as first_save:
+                workers[0].start()
+                assert first_save.paused.wait(30)
+                workers[1].start()
+                # It waits for the first at the lock, or ends at once where nothing makes it wait.
+                assert wait_for(functools.partial(_locking_or_ended, workers[1]))
+        finally:  # the hold is released (Pause's exit) before the joins
+            for worker in workers:
+                if worker.ident is not None:
+                    worker.join(30)
+            assert not any(worker.is_alive() for worker in workers)
         assert json.loads(pins_path().read_text()) == pins
-    finally:
-        pins_path().unlink(missing_ok=True)
+        # Keys that cannot be read are not replaced: the office is refused and the file kept.
+        for unreadable in ("{", "[" * 100_000 + "]" * 100_000):  # the last: nested too deep
+            pins_path().write_text(unreadable)
+            with pytest.raises(OfficeError, match="cannot be read or saved; repair or delete"):
+                _pin("https://c.example/office", "c" * 96)
+            assert pins_path().read_text() == unreadable
+    finally:  # whatever failed: the file is gone once no worker can write it any more
+        if not any(worker.is_alive() for worker in workers):
+            pins_path().unlink(missing_ok=True)
+
+
+class _Healthy(http.server.BaseHTTPRequestHandler):
+    """Answers every GET with 200, as any web server's health page does."""
+
+    def do_GET(self) -> None:  # noqa: N802
+        """Answer 200 with no body."""
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - http.server API
+        """Log nothing."""
+
+
+@pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
+def test_another_listener_on_the_port_of_the_office_does_not_stand_in_for_it(
+    tmp_path: Path,
+) -> None:
+    """Another process's web server answers health on the port the office is started on: the
+    office, whose port is taken, ends, and that answer is not taken for the office's."""
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Healthy) as other:
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        port = other.server_address[1]
+        office = [
+            str(Path(BIN) / "kiss-office"), "--listen", f"127.0.0.1:{port}",
+            "--relay", "http://127.0.0.1:9", "--data", str(tmp_path), "--web", str(WEB),
+        ]
+        quiet = subprocess.DEVNULL
+        proc = subprocess.Popen(office, stdout=quiet, stderr=quiet)
+        try:
+            assert _wait_for_office(f"http://127.0.0.1:{port}", [(proc, [port])]) is False
+        finally:
+            _end(proc)
+            other.shutdown()
 
 
 def test_the_kiss_connect_of_this_machines_office_is_a_token_endpoint(
@@ -242,7 +362,10 @@ def test_the_kiss_connect_of_this_machines_office_is_a_token_endpoint(
 
 
 def test_a_release_has_no_kiss_connect_and_says_so(tmp_path: Path) -> None:
-    """Without the private package the commands of the Connect tab are answered with why not."""
+    """Without the private package the commands of the Connect tab are answered with why not.
+
+    So is a sync with Google; what a page notes of one is taken and answered with nothing.
+    """
     env = {
         **os.environ, "KISS_SINGULARITY": "0", "KISS_HOME": str(tmp_path),
         "PYTHONPATH": str(Path(singularity.__file__).parents[2]),
@@ -254,7 +377,9 @@ def test_a_release_has_no_kiss_connect_and_says_so(tmp_path: Path) -> None:
     assert done.returncode == 0, done.stderr
     why = "This installation has no KISS Connect."
     assert json.loads(done.stdout.splitlines()[-1]) == [
-        ["connectLink", "page-1", why], ["connectSynced", "page-2", why],
+        # The link echoes the click's token, for the page to open it in that click's chat.
+        ["connectLink", "page-1", why, "click-1"], ["connectSynced", "page-2", why, None],
+        ["googleSynced", "page-3", "This installation has no sync with Google.", None],
     ]
 
 
@@ -263,9 +388,10 @@ def test_office_button_without_a_sign_in_says_why(browser, harness: ExplorerHarn
     context, page = _open_page(browser, harness)
     try:
         _show_view(page, "launcher")
-        page.click("#office-btn")
+        page.click("#documents-btn")
         toast = page.locator(REFUSAL)
         toast.wait_for(timeout=30000)
+        assert "Documents: " in toast.inner_text()
         assert "needs this machine to be signed in to a KISS tunnel server" in toast.inner_text()
         assert page.locator("iframe.office-frame").count() == 0
     finally:
@@ -281,16 +407,17 @@ def test_office_button_opens_the_office_in_a_sandboxed_frame(
     try:
         light = page.evaluate("document.body.classList.contains('light-theme')")
         _show_view(page, "launcher")
-        page.click("#office-btn")
+        page.click("#documents-btn")
         frame = page.locator("#content-tab-area .office-tab-view > iframe.office-frame")
         frame.wait_for(state="visible", timeout=30000)
-        assert "Office" in page.locator("#content-tab-list .active").inner_text()
+        assert "Documents" in page.locator("#content-tab-list .active").inner_text()
+        assert frame.get_attribute("title") == "KISS Documents"
         assert frame.get_attribute("sandbox") == SANDBOX
         assert frame.get_attribute("allow") == ALLOW
         assert frame.get_attribute("referrerpolicy") == "no-referrer"
         # The daemon's link, and the nonce of the AI bridge the page adds (test_office_ai.py).
         link = re.escape(office) + r"/#t=[\w-]+&k=[0-9a-f]{96}&theme="
-        link += ("light" if light else "dark") + "&ai=[0-9a-f]{32}"
+        link += ("light" if light else "dark") + "&home=doc&new=doc&ai=[0-9a-f]{32}"
         assert re.fullmatch(link, frame.get_attribute("src") or "")
         # The frame fills the tab's view.
         view = page.locator("#content-tab-area .office-tab-view").bounding_box()
@@ -306,12 +433,116 @@ def test_office_button_opens_the_office_in_a_sandboxed_frame(
         context.grant_permissions(["clipboard-write"])
         said: list[str] = []
         page.on("console", lambda message: said.append(message.text))
-        inside.get_by_label("Search in Drive").click()
+        inside.get_by_role("button", name="Back", exact=True).click()
+        inside.get_by_label("Search documents").click()
         framed = next(one for one in page.frames if one.url.startswith(office))
         assert framed.evaluate(COPY) == "written"
         framed.evaluate("window.print()")
         page.evaluate("() => new Promise(requestAnimationFrame)")
         assert [text for text in said if "print()" in text] == []
+    finally:
+        context.close()
+
+
+def _office_app(page, name: str):
+    """The frame of the office app *name* ("Documents") on *page*, once its tab is the one on
+    show and the office inside it is that app, online."""
+    frame = page.locator(f"#content-tab-area iframe.office-frame[title='KISS {name}']")
+    frame.wait_for(state="visible", timeout=30000)
+    assert name in page.locator("#content-tab-list .active").inner_text()
+    inside = page.frame_locator(f"iframe.office-frame[title='KISS {name}']")
+    inside.locator("body[data-status='online']").wait_for(timeout=30000)
+    assert inside.locator(".brand-name").inner_text() == f"KISS {name}"
+    return inside
+
+
+def _switch(inside, name: str) -> None:
+    """Press the app *name* in the switcher of the office *inside* a frame.  Meetings is there
+    once the page around the frame has answered the office's hello."""
+    apps = inside.get_by_role("navigation", name="Apps")
+    apps.get_by_role("button", name="Meetings").wait_for(timeout=30000)
+    apps.get_by_role("button", name=name).click()
+
+
+@the_tile_opens_the_office
+@pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
+def test_app_tiles_open_new_files_and_drive_lists_the_changed_one(
+    browser, harness: ExplorerHarness, office: str,  # noqa: F811
+) -> None:
+    """Every press opens a new file in its editor, keeping previous editors open. None of them
+    is in the Drive until its user changes it: the document that gets a line is the one file
+    that the Drive lists, under the name that the line gave it. Drive only lists files."""
+    context, page = _open_page(browser, harness)
+    try:
+        _show_view(page, "launcher")
+        current = page.frame_locator("iframe.office-frame:visible")
+        for app, kind in [("Documents", "document"), ("Presentations", "presentation"),
+                          ("Spreadsheets", "spreadsheet"), ("Documents", "document")]:
+            page.click(f"#{app.lower()}-btn")
+            editor = page.locator(f"iframe.office-frame[title='KISS {app}']:visible")
+            expect(editor).to_have_count(1, timeout=15000)
+            title = "Name of the presentation" if app == "Presentations" else "Title"
+            expect(current.get_by_role("textbox", name=title, exact=True)).to_have_value(
+                f"Untitled {kind}", timeout=15000,
+            )
+            back = "Back" if app == "Documents" else "Back to Drive"
+            expect(current.get_by_role("button", name=back, exact=True)).to_be_visible()
+        assert page.locator("iframe.office-frame[title='KISS Documents']").count() == 2
+        current.get_by_role("textbox", name="Document").click()
+        page.keyboard.type("Minutes")
+        expect(current.get_by_role("textbox", name="Title", exact=True)).to_have_value(
+            "Minutes", timeout=15000,
+        )
+        page.click("#drive-btn")
+        files = current.get_by_role("grid", name="Files")
+        expect(files.locator(".name > .text")).to_have_text(["Minutes"], timeout=15000)
+        page.click("#drive-btn")
+        expect(files).to_be_visible()
+        assert page.locator("iframe.office-frame").count() == 5
+    finally:
+        context.close()
+
+
+@the_tile_opens_the_office
+@pytest.mark.skipif(not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries")
+def test_the_office_switcher_reuses_open_apps_without_creating_files(
+    browser, harness: ExplorerHarness, office: str,  # noqa: F811
+) -> None:
+    context, page = _open_page(browser, harness)
+    try:
+        frames = page.locator("#content-tab-area iframe.office-frame")
+        _show_view(page, "launcher")
+        page.click("#documents-btn")
+        documents = _office_app(page, "Documents")
+        documents.get_by_role("button", name="Back", exact=True).click()
+        page.click("#spreadsheets-btn")
+        spreadsheets = _office_app(page, "Spreadsheets")
+        assert "&home=sheet&new=sheet&ai=" in (frames.last.get_attribute("src") or "")
+        spreadsheets.get_by_role("button", name="Back to Drive", exact=True).click()
+        _switch(spreadsheets, "Documents")
+        _office_app(page, "Documents")
+        # The switcher in the office's header marks its app and asks the page for another:
+        # the tab of an app that has one is shown, and the frame that asked stays what it is.
+        marked = documents.get_by_role("navigation", name="Apps").locator("[aria-current=page]")
+        assert marked.get_attribute("aria-label") == "Documents"
+        _switch(documents, "Spreadsheets")
+        _office_app(page, "Spreadsheets")
+        assert documents.locator(".brand-name").inner_text() == "KISS Documents"
+        assert frames.count() == 2
+        # The switcher opens an app without a tab at its home, not a new file.
+        _switch(spreadsheets, "Presentations")
+        presentations = _office_app(page, "Presentations")
+        expect(presentations.get_by_label("Search presentations")).to_be_visible()
+        assert "&new=" not in (frames.last.get_attribute("src") or "")
+        assert frames.count() == 3
+        # Meetings is the page's own app: its tile is pressed.
+        page.evaluate("""() => {
+          window.meetings = 0;
+          document.getElementById('meetings-btn').addEventListener('click', () => meetings++);
+        }""")
+        _switch(presentations, "Meetings")
+        page.wait_for_function("window.meetings === 1")
+        assert frames.count() == 3
     finally:
         context.close()
 
@@ -326,24 +557,94 @@ async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
 
 
 async def _front(
-    relay: int, daemon: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    relay: int,
+    daemon: int,
+    handlers: set[asyncio.Task[None]],
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
 ) -> None:
     """Serve a browser's connection: ``/office`` from the port *relay*, the rest from *daemon*.
 
     What a reverse proxy does that gives a self-hosted office and the Sorcar page one origin.
     A request that is no WebSocket handshake goes on with ``Connection: close``: a connection
-    then carries one request, and one of the two serves it.
+    then carries one request, and one of the two serves it.  The task serving it is in
+    *handlers* while it runs, for `_shut` to end.
     """
-    with contextlib.suppress(asyncio.IncompleteReadError):  # a connection the browser did not use
-        head = await reader.readuntil(b"\r\n\r\n")
-        if b"\r\nupgrade: websocket" not in head.lower():
-            head = re.sub(rb"(?i)\r\nconnection:[^\r]*", b"", head)
-            head = head.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
-        port = relay if head.split(b" ")[1].startswith(b"/office") else daemon
-        back_reader, back_writer = await asyncio.open_connection("127.0.0.1", port)
-        back_writer.write(head)
-        await asyncio.gather(_carry(reader, back_writer), _carry(back_reader, writer))
-    writer.close()
+    task = asyncio.current_task()
+    assert task is not None
+    handlers.add(task)
+    task.add_done_callback(handlers.discard)
+    try:
+        with contextlib.suppress(asyncio.IncompleteReadError):  # a connection not used
+            head = await reader.readuntil(b"\r\n\r\n")
+            if b"\r\nupgrade: websocket" not in head.lower():
+                head = re.sub(rb"(?i)\r\nconnection:[^\r]*", b"", head)
+                head = head.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
+            port = relay if head.split(b" ")[1].startswith(b"/office") else daemon
+            back_reader, back_writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                back_writer.write(head)
+                await asyncio.gather(_carry(reader, back_writer), _carry(back_reader, writer))
+            finally:  # a cancel at the gather skips the closes of _carry
+                back_writer.transport.abort()  # a backend that reads nothing never drains
+    finally:
+        writer.close()
+
+
+async def _shut(front: asyncio.Server, handlers: set[asyncio.Task[None]]) -> None:
+    """Stop *front*: no new connection, the open ones dropped, and their *handlers* ended."""
+    front.close()
+    front.abort_clients()
+    for task in handlers:
+        task.cancel()
+    if handlers:
+        _, pending = await asyncio.wait(handlers, timeout=10)
+        assert not pending, pending
+    await asyncio.wait_for(front.wait_closed(), 10)
+
+
+async def _shut_a_front_whose_backend_reads_nothing() -> bytes:
+    """Shut a `_front` while a large request is stuck on its backend; return what it got."""
+    loop = asyncio.get_running_loop()
+    with socket.create_server(("127.0.0.1", 0)) as back:
+        back.setblocking(False)
+        port = back.getsockname()[1]
+        handlers: set[asyncio.Task[None]] = set()
+        serve = functools.partial(_front, port, port, handlers)
+        front = await asyncio.start_server(serve, "127.0.0.1", 0)
+        _, writer = await asyncio.open_connection("127.0.0.1", front.sockets[0].getsockname()[1])
+        writer.write(b"POST / HTTP/1.1\r\nContent-Length: 67108864\r\n\r\n")
+        held, _ = await asyncio.wait_for(loop.sock_accept(back), 10)
+        with held:
+            got = await asyncio.wait_for(loop.sock_recv(held, 1 << 10), 10)  # then reads no more
+            # The client sends its body in pieces until one is not taken: the front is stuck
+            # on the backend and reads no more.  (The bytes a client has not sent yet do not
+            # tell: Windows takes a write of any size from the program at once.)
+            stuck = False
+            for _ in range(1 << 10):
+                writer.write(bytes(1 << 16))
+                try:
+                    await asyncio.wait_for(writer.drain(), 1)
+                except TimeoutError:
+                    stuck = True
+                    break
+            assert stuck and handlers
+            await _shut(front, handlers)
+            assert not handlers
+            writer.transport.abort()
+            while data := await asyncio.wait_for(loop.sock_recv(held, 1 << 20), 10):
+                got += data  # the front's end of the connection closed: what it sent, then EOF
+        return got
+
+
+def test_a_front_whose_backend_reads_nothing_is_shut_with_its_handlers() -> None:
+    """A front that the client floods while the backend reads nothing is stuck writing to the
+    backend; ``_shut`` still ends its handlers, and the backend sees its connection close.
+    (On a thread of its own: Playwright's sync API keeps a loop running on this one.)"""
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        got = pool.submit(asyncio.run, _shut_a_front_whose_backend_reads_nothing()).result(60)
+    assert got.startswith(b"POST / HTTP/1.1\r\nContent-Length: 67108864\r\nConnection: close")
+    assert len(got) < (1 << 26)
 
 
 @the_tile_opens_the_office
@@ -353,30 +654,39 @@ def test_an_office_of_the_pages_own_origin_is_not_framed(
 ) -> None:
     relay = urlsplit(office).port
     assert relay is not None
-    serve = functools.partial(_front, relay, harness.port)
+    handlers: set[asyncio.Task[None]] = set()
+    serve = functools.partial(_front, relay, harness.port, handlers)
     front = harness.run(asyncio.start_server(serve, "127.0.0.1", 0))
-    origin = f"http://127.0.0.1:{front.sockets[0].getsockname()[1]}"
-    monkeypatch.setenv("KISS_OFFICE_URL", origin + "/office")
-    context = browser.new_context(viewport={"width": 1300, "height": 800})
-    page = context.new_page()
     try:
-        page.goto(origin + "/")
-        page.wait_for_selector("#task-input", state="visible", timeout=30000)
-        _show_view(page, "launcher")
-        page.click("#office-btn")
-        page.locator(f"iframe.office-frame, {REFUSAL}").first.wait_for(timeout=30000)
-        assert page.locator("iframe.office-frame").count() == 0
-        assert "must be served from another origin" in page.locator(REFUSAL).inner_text()
+        origin = f"http://127.0.0.1:{front.sockets[0].getsockname()[1]}"
+        monkeypatch.setenv("KISS_OFFICE_URL", origin + "/office")
+        context = browser.new_context(viewport={"width": 1300, "height": 800})
+        try:
+            page = context.new_page()
+            page.goto(origin + "/")
+            page.wait_for_selector("#task-input", state="visible", timeout=30000)
+            _show_view(page, "launcher")
+            page.click("#documents-btn")
+            page.locator(f"iframe.office-frame, {REFUSAL}").first.wait_for(timeout=30000)
+            assert page.locator("iframe.office-frame").count() == 0
+            assert "must be served from another origin" in page.locator(REFUSAL).inner_text()
+        finally:
+            context.close()
     finally:
-        context.close()
-        harness.loop.call_soon_threadsafe(front.close)
+        harness.run(_shut(front, handlers))
 
 
 async def _heard(page: ClientConnection) -> str:
-    """Return the error of the daemon's next answer to an ``officeOpen`` of *page*."""
+    """Return the error of the daemon's next answer to an ``officeOpen`` of *page*.
+
+    Every answer, refusals included, names the app the page asked for and echoes the
+    click's ``request`` token.
+    """
     while True:
         event = json.loads(await asyncio.wait_for(page.recv(), 10))
         if event.get("type") == "officeLink":
+            assert event["app"] == "sheet", event
+            assert event.get("request") == "click-1", event
             return str(event.get("error"))
 
 

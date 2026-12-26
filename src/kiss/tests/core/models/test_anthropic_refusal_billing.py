@@ -46,8 +46,8 @@ from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.model_info import calculate_cost
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer, sse
 from kiss.tests.core.models.test_bedrock_claude import (
-    _AWS_FIELDS,
     _BEDROCK_CONTENT_TYPE,
+    _set_aws,
     bedrock_stream,
 )
 from kiss.tests.core.models.test_bedrock_cost_end_to_end import _RecordingPrinter
@@ -132,9 +132,7 @@ def _refused_twice(
     monkeypatch.setenv(model_families.PIN_TASK_MODEL_ENV, "1")
     chunks = [sse(event["type"], event) for event in events]
     if model.startswith("bedrock/"):
-        for field in _AWS_FIELDS:
-            monkeypatch.setattr(config_module.DEFAULT_CONFIG, field, "")
-        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "AWS_BEARER_TOKEN_BEDROCK", "token")
+        _set_aws(monkeypatch, AWS_BEARER_TOKEN_BEDROCK="token")
         server = ScriptedAnthropicServer(bedrock_stream(chunks), content_type=_BEDROCK_CONTENT_TYPE)
         monkeypatch.setenv("ANTHROPIC_BEDROCK_BASE_URL", server.base_url)
     else:

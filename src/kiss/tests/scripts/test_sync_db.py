@@ -12,6 +12,8 @@ the resulting files back with plain SQL.  Nothing is mocked.
 from __future__ import annotations
 
 import functools
+import io
+import json
 import os
 import shlex
 import shutil
@@ -21,15 +23,22 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
-from kiss.agents.sorcar import history_columns, persistence
+from kiss.agents.sorcar import db_files, history_archive, history_columns, persistence
+from kiss.core.processes import run_process_group
 from kiss.scripts import sync_db
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import is_root, posix_only, source_pinned_env
+from kiss.tests.persistence_helpers import close_db
+from kiss.tests.scripts.ssh_stand_in import REAL_SSH, log_in_to
+from kiss.tests.ssh_server import SSHD, start_sshd
 
-REMOTE_HOST = os.environ.get("KISS_SYNC_TEST_HOST", "ksen@34.42.88.157")
+# A live ssh host for test_remote_round_trip, given only on purpose (``user@host``).
+REMOTE_HOST = os.environ.get("KISS_SYNC_TEST_HOST", "")
 
 TASK_DDL = """
 CREATE TABLE task_history (
@@ -174,25 +183,24 @@ def append_events(
 
 
 def sync(
-    *args: str, env: dict[str, str] | None = None, timeout: float | None = None
+    *args: str, env: dict[str, str] | None = None, timeout: float = 120
 ) -> subprocess.CompletedProcess[str]:
-    """Run the sync_db command line.
+    """Run the sync_db command line of this checkout.
 
     Args:
         *args: Command-line arguments after the module name.
-        env: Environment of the process; the current one when ``None``.
+        env: Environment of the process; :func:`source_pinned_env` when ``None``.
         timeout: Seconds after which the run counts as hung (``TimeoutExpired``).
 
     Returns:
         The completed process, with text stdout and stderr.
     """
-    return subprocess.run(
+    # On a timeout the whole group (its ssh and --edit-delta children) is killed, and
+    # pipes a detached descendant still holds are closed rather than drained.
+    return run_process_group(
         [sys.executable, "-m", "kiss.scripts.sync_db", *args],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-        timeout=timeout,
+        timeout,
+        env=source_pinned_env() if env is None else env,
     )
 
 
@@ -518,7 +526,10 @@ def test_a_database_moved_away_before_it_is_opened_is_not_recreated(
     moved = tmp_path / victim
     command = [sys.executable, "-c", VANISH_AT_OPEN, str(moved), str(source), str(target), *flags]
 
-    done = subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
+    done = subprocess.run(
+        command, capture_output=True, text=True, check=False, env=source_pinned_env(),
+        timeout=120,
+    )
 
     assert done.returncode == 1, done.stderr
     assert "unable to open database" in done.stderr
@@ -783,7 +794,8 @@ def test_a_synced_row_keeps_the_machine_it_ran_on(tmp_path: Path) -> None:
     src.execute("ALTER TABLE task_history ADD COLUMN machine TEXT DEFAULT ''")
     add_task(src, "here")
     add_task(src, "lab-task")
-    src.execute("UPDATE task_history SET machine = 'lab' WHERE id = 'lab-task'")
+    lab = f"not-{sync_db.host_name()}"  # never this machine's name
+    src.execute("UPDATE task_history SET machine = ? WHERE id = 'lab-task'", (lab,))
     src.close()
     make_db(target).close()
 
@@ -791,10 +803,10 @@ def test_a_synced_row_keeps_the_machine_it_ran_on(tmp_path: Path) -> None:
 
     assert done.returncode == 0, done.stderr
     assert rows(target, "SELECT id, machine FROM task_history ORDER BY id") == [
-        ("here", ""), ("lab-task", "lab"),
+        ("here", ""), ("lab-task", lab),
     ]
     assert rows(source, "SELECT id, machine FROM task_history ORDER BY id") == [
-        ("here", ""), ("lab-task", "lab"),
+        ("here", ""), ("lab-task", lab),
     ]
 
 
@@ -846,9 +858,6 @@ def test_a_column_add_column_cannot_express_is_refused(tmp_path: Path) -> None:
     sync stops before touching anything rather than guess a value."""
     source, target = tmp_path / "src.db", tmp_path / "dst.db"
     src = make_db(source)
-    src.execute(
-        "CREATE TABLE task_history_new AS SELECT *, 'x' AS strict FROM task_history"
-    )
     src.executescript(
         """
         DROP TABLE task_history;
@@ -859,7 +868,6 @@ def test_a_column_add_column_cannot_express_is_refused(tmp_path: Path) -> None:
             strict TEXT NOT NULL,
             parent_task_id TEXT DEFAULT ''
         );
-        DROP TABLE task_history_new;
         """
     )
     src.execute(
@@ -878,49 +886,57 @@ def test_a_column_add_column_cannot_express_is_refused(tmp_path: Path) -> None:
     assert "strict" not in column_info(target, "task_history")
 
 
-def keep_migrating(source: Path, begun: threading.Event, done: threading.Event) -> None:
-    """Rename a task column of *source* every millisecond, each a new schema, until *done*."""
-    conn = sqlite3.connect(source, isolation_level=None, timeout=60.0)
-    try:
-        number = 0
-        while not done.wait(0.001):
-            conn.execute(f"ALTER TABLE task_history RENAME COLUMN m{number} TO m{number + 1}")
-            number += 1
-            begun.set()
-    finally:
-        conn.close()
+class MigrateAfterTheSchemaCopy:
+    """A ``sys.setprofile`` hook that renames a task column of a source database once.
+
+    The rename is committed from another connection the moment the extract's
+    ``_create_delta_tables`` returns, between its copy of the schema and of the rows.
+    """
+
+    def __init__(self, source: Path) -> None:
+        """Watch for the schema copy of an extract from *source*, a WAL-mode database."""
+        self.source = source
+        self.migrated = False
+
+    def __call__(self, frame: Any, event: str, arg: object) -> None:
+        """Commit the rename on the first return from ``_create_delta_tables``."""
+        del arg
+        schema_copy = sync_db._create_delta_tables.__code__
+        if event == "return" and frame.f_code is schema_copy and not self.migrated:
+            self.migrated = True
+            conn = sqlite3.connect(self.source, isolation_level=None, timeout=60.0)
+            try:
+                conn.execute("ALTER TABLE task_history RENAME COLUMN m0 TO m1")
+            finally:
+                conn.close()
 
 
 def test_a_source_migrated_during_the_extract_is_read_at_one_instant(tmp_path: Path) -> None:
     """The extract takes the schema and the rows of a live source from one snapshot.
 
-    Another connection keeps changing the schema of the WAL-mode source, and a large
-    manifest holds the extract between its copy of the schema and its copy of the rows:
-    read apart, the rows named a column the delta's table did not have and the sync died.
+    Another connection renames a column of the WAL-mode source between the extract's
+    copy of the schema and its copy of the rows: read apart, the rows named a column
+    the delta's table did not have and the sync died.
     """
-    source, target, manifest = tmp_path / "src.db", tmp_path / "dst.db", tmp_path / "have.gz"
+    source, target = tmp_path / "src.db", tmp_path / "dst.db"
     src = make_db(source)
     src.execute("PRAGMA journal_mode=WAL")
     src.execute("ALTER TABLE task_history ADD COLUMN m0 TEXT DEFAULT ''")
     add_task(src, "a", events=1)
     src.close()
     make_db(target).close()
-    with open(manifest, "wb") as handle:
-        sync_db.write_json_gz({"tasks": {f"t{n}": None for n in range(100_000)}}, handle)
     runner = sync_db.Runner("python3", None, [])
     ends = sync_db.Location(str(source)), sync_db.Location(str(target))
-    begun, done = threading.Event(), threading.Event()
-    migration = threading.Thread(target=keep_migrating, args=(source, begun, done))
-    migration.start()
+    gate, profiler = MigrateAfterTheSchemaCopy(source), sys.getprofile()
+    sys.setprofile(gate)
     try:
-        assert begun.wait(60)
-        sync_db.synchronize(*ends, runner, target_manifest=str(manifest))
-        assert migration.is_alive()  # the schema kept changing until the sync was over
+        sync_db.synchronize(*ends, runner)
     finally:
-        done.set()
-        migration.join(60)
-    assert not migration.is_alive()
+        sys.setprofile(profiler)
+    assert gate.migrated
+    assert "m1" in column_info(source, "task_history")  # the rename was committed
     assert task_ids(target) == ["a"] and event_keys(target) == [("a", 1)]
+    assert "m0" in column_info(target, "task_history")
 
 
 def test_dry_run_reports_what_a_real_run_would_do(tmp_path: Path) -> None:
@@ -1121,24 +1137,35 @@ def test_without_rowid_event_table(tmp_path: Path) -> None:
 
 
 def test_column_named_rowid_is_not_confused(tmp_path: Path) -> None:
-    """A real column called ``rowid`` does not break the fast path."""
+    """A real column called ``rowid``, which shadows SQLite's own, does not break the fast path.
+
+    ALTER TABLE cannot add a column of that name, so the tables are created with it.
+    """
     source, target = tmp_path / "src.db", tmp_path / "dst.db"
+    ddl = TASK_DDL
+    for last_column in ("parent_task_id TEXT DEFAULT ''", "timestamp REAL NOT NULL"):
+        ddl = ddl.replace(f"    {last_column}\n);", f"    {last_column},\n    rowid TEXT\n);")
     for path in (source, target):
-        conn = make_db(path)
-        conn.execute("ALTER TABLE events ADD COLUMN rowid_ TEXT DEFAULT ''")
-        conn.execute("ALTER TABLE task_history ADD COLUMN rowid_ TEXT DEFAULT ''")
+        conn = sqlite3.connect(path, isolation_level=None)
+        conn.executescript(ddl + UNIQUE_EVENT_INDEX + ";")
         conn.close()
     src = sqlite3.connect(source, isolation_level=None)
     add_task(src, "a", events=2)
-    src.execute("UPDATE events SET rowid_ = 'kept'")
+    src.execute("UPDATE events SET rowid = 'event-' || seq")
+    src.execute("UPDATE task_history SET rowid = 'task-a'")
     src.close()
 
     done = sync(str(source), str(target))
 
     assert done.returncode == 0, done.stderr
-    assert rows(target, "SELECT DISTINCT rowid_ FROM events") == [("kept",)]
+    assert rows(target, "SELECT rowid FROM task_history") == [("task-a",)]
+    assert rows(target, "SELECT seq, rowid FROM events ORDER BY seq") == [
+        (1, "event-1"), (2, "event-2"),
+    ]
+    assert rows(target, "SELECT count(DISTINCT id), typeof(id) FROM events") == [(2, "integer")]
 
 
+@pytest.mark.skipif(is_root(), reason="root writes to a file whatever its mode")
 def test_dry_run_needs_a_writable_target(tmp_path: Path) -> None:
     """A read-only target is reported instead of failing obscurely."""
     source, target = tmp_path / "src.db", tmp_path / "dst.db"
@@ -1178,35 +1205,101 @@ def test_a_target_that_cannot_grow_fails_with_the_cause(tmp_path: Path) -> None:
     done = subprocess.run(
         ["bash", "-c", f'ulimit -f {kibibytes}; exec "$@"', "bash",
          sys.executable, "-m", "kiss.scripts.sync_db", str(source), str(target)],
-        capture_output=True, text=True, check=False, timeout=120,
+        capture_output=True, text=True, check=False, env=source_pinned_env(), timeout=120,
     )
     assert done.returncode == 1
     assert done.stderr.rstrip().endswith("sync_db: disk I/O error"), done.stderr
     assert task_ids(target) == sorted(f"d{number}" for number in range(40))
 
 
-@posix_only("needs the OpenSSH client")
+# An ssh stand-in that runs the remote command here.  A sync that works goes through a real
+# login (:func:`real_ssh`); this one is rewritten into the faults no ``sshd`` of a test can be
+# made to produce: a remote shell that prints when it starts, a stream cut short, a remote
+# file-size limit.
+FAKE_SSH = """#!/bin/bash
+while [ "$1" = -o ] || [ "$1" = -p ]; do shift 2; done
+shift                       # drop the host argument
+exec bash -c "$1"
+"""
+
+# An ssh stand-in that writes its arguments, one a line, to ``<itself>.argv`` and fails.
+RECORDING_SSH = '#!/bin/bash\nprintf "%s\\n" "$@" > "$0.argv"\nexit 255\n'
+
+
+def ssh_stand_in(tmp_path: Path, body: str = FAKE_SSH) -> tuple[Path, dict[str, str]]:
+    """Install a bash script as the ``ssh`` the sync command line finds first on its PATH.
+
+    Args:
+        tmp_path: Directory the script's ``bin`` folder is made in.
+        body: The script; a test may rewrite the returned file, which keeps its mode.
+
+    Returns:
+        The script's path and the environment that puts it on the PATH.
+    """
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.parent.mkdir()
+    ssh.write_text(body)
+    ssh.chmod(0o755)
+    return ssh, source_pinned_env(PATH=f"{ssh.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+@pytest.fixture
+def real_ssh(tmp_path: Path) -> Iterator[tuple[str, dict[str, str]]]:
+    """A remote machine behind an ``sshd`` of the test's own, reached by the real ``ssh``.
+
+    The remote phases so run as in a real sync: in a login of their own, under the
+    system's ``python3``.  The test is skipped where there is no ``sshd`` or no
+    ``ssh``; the server is stopped at the end.
+
+    Returns:
+        The login to name as the host of a database, and the environment that puts
+        the client on the PATH.
+    """
+    if not (SSHD and REAL_SSH):
+        pytest.skip("no sshd or ssh here")
+    workdir = tmp_path / "sshd"
+    bindir, home = workdir / "bin", workdir / "home"
+    for directory in (bindir, home):
+        directory.mkdir(parents=True)
+    server = start_sshd(workdir, None, home=home)
+    try:
+        login = log_in_to(bindir, server, home)
+        yield login, source_pinned_env(PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    finally:
+        server.stop()
+
+
+@posix_only("drives the script with a bash ssh stand-in and the OpenSSH client")
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs the OpenSSH client")
 def test_a_host_that_never_answers_the_ssh_handshake_fails_the_sync(tmp_path: Path) -> None:
     """The real ``ssh`` gives up on a host that takes the connection and then says nothing.
 
     Nothing accepts on the listener, so ssh connects, sends its banner and waits for the
-    host's: for ever before it had a connect deadline.  The caller's own ``-o`` still wins
-    over that default, one second instead of ten.  (The deadline for a connection that dies
-    later, ServerAliveInterval, needs a real sshd to test.)
+    host's: for ever before it had a connect deadline.  The command line puts the caller's
+    own ``-o`` ahead of that default of ten seconds, and ssh takes the first value it is
+    given, so the caller's one second wins.  The real ssh reads no configuration file
+    (``-F /dev/null``), whose options could lead it past the listener or silence its
+    diagnostic.  (The deadline for a connection that dies later, ServerAliveInterval,
+    needs a real sshd to test.)
     """
     source = tmp_path / "src.db"
     make_db(source).close()
+    recorder, env = ssh_stand_in(tmp_path, RECORDING_SSH)
+
+    recorded = sync(str(source), "127.0.0.1:/x.db", "-o", "ConnectTimeout=1", env=env)
+
+    assert "_manifest failed on 127.0.0.1 (exit 255)" in recorded.stderr
+    argv = Path(f"{recorder}.argv").read_text().splitlines()
+    assert argv.index("ConnectTimeout=1") < argv.index("ConnectTimeout=10")
+    real = shlex.quote(shutil.which("ssh") or "")
+    recorder.write_text(f'#!/bin/bash\nexec {real} -F /dev/null "$@"\n')
     with socket.create_server(("127.0.0.1", 0)) as silent:
-        args = (str(source), "127.0.0.1:/x.db", "--port", str(silent.getsockname()[1]))
-        started = time.monotonic()
-        default = sync(*args, timeout=60)
-        between = time.monotonic()
-        explicit = sync(*args, "-o", "ConnectTimeout=1", timeout=60)
-        explicit_seconds = time.monotonic() - between
-    for done in (default, explicit):
-        assert done.returncode == 1 and "timed out" in done.stderr, done.stderr
-        assert "_manifest failed on 127.0.0.1 (exit 255)" in done.stderr
-    assert explicit_seconds < between - started - 5
+        port = str(silent.getsockname()[1])
+        done = sync(
+            str(source), "127.0.0.1:/x.db", "--port", port, "-o", "ConnectTimeout=1", env=env
+        )
+    assert done.returncode == 1 and "timed out" in done.stderr, done.stderr
+    assert "_manifest failed on 127.0.0.1 (exit 255)" in done.stderr
 
 
 def ssh_available() -> bool:
@@ -1262,9 +1355,13 @@ def remote_run(script: str, argument: str, stdin: str = "") -> str:
 
 def test_remote_round_trip(tmp_path: Path) -> None:
     """Push rows to a remote database, then pull them back down."""
+    if not REMOTE_HOST:
+        pytest.skip("KISS_SYNC_TEST_HOST names no live ssh host")
     if not ssh_available():
         pytest.skip(f"no ssh access to {REMOTE_HOST}")
-    remote_db = f"/tmp/kiss-sync-test-{os.getpid()}.db"
+    make_dir = "import sys,tempfile\nprint(tempfile.mkdtemp(prefix=sys.argv[1]))\n"
+    remote_dir = remote_run(make_dir, "kiss-sync-test-").strip()
+    remote_db = f"{remote_dir}/history.db"
     local = tmp_path / "local.db"
     back = tmp_path / "back.db"
     src = make_db(local)
@@ -1272,8 +1369,8 @@ def test_remote_round_trip(tmp_path: Path) -> None:
     add_task(src, "r2", steps=1, events=1)
     src.close()
     make_db(back).close()
-    remote_run(REMOTE_SCHEMA_SCRIPT, remote_db, TASK_DDL + UNIQUE_EVENT_INDEX + ";")
     try:
+        remote_run(REMOTE_SCHEMA_SCRIPT, remote_db, TASK_DDL + UNIQUE_EVENT_INDEX + ";")
         push = sync(str(local), f"{REMOTE_HOST}:{remote_db}")
         assert push.returncode == 0, push.stderr
         assert "2 task row(s) added, 4 event row(s) added" in push.stdout
@@ -1289,32 +1386,30 @@ def test_remote_round_trip(tmp_path: Path) -> None:
             "print(sorted({r[0] for r in c.execute('SELECT machine FROM task_history')}))\n"
             "c.execute(\"INSERT INTO task_history (id, timestamp, task) VALUES ('r3', 1, 'r3')\")\n"
             "c.commit()\n"
-            "print(socket.gethostname().split('.')[0])\n",
+            "print(socket.gethostname().strip().split('.')[0] or 'localhost')\n",
             remote_db,
         ).split()
 
         pull = sync(f"{REMOTE_HOST}:{remote_db}", str(back))
         assert pull.returncode == 0, pull.stderr
     finally:
-        remote_run("import os,sys\nos.remove(sys.argv[1])\n", remote_db)
+        remote_run("import shutil,sys\nshutil.rmtree(sys.argv[1])\n", remote_dir)
 
-    assert stamped[0] == repr([sync_db.host_name()])
+    # A merge clears the stamp of rows that ran on its own machine; a host that shares
+    # this machine's short name (the loopback host) clears both sides' stamps.
+    here, there = sync_db.host_name(), stamped[1]
+    assert stamped[0] == repr(["" if there == here else here])
     # Back home r1 and r2 are this machine's own rows again; r3 ran there.
     assert rows(back, "SELECT id, machine FROM task_history ORDER BY id") == [
-        ("r1", ""), ("r2", ""), ("r3", stamped[1]),
+        ("r1", ""), ("r2", ""), ("r3", "" if there == here else there),
     ]
     assert event_keys(back) == [("r1", 1), ("r1", 2), ("r1", 3), ("r2", 1)]
 
 
-FAKE_SSH = """#!/bin/bash
-while [ "$1" = -o ] || [ "$1" = -p ]; do shift 2; done
-shift                       # drop the host argument
-exec bash -c "$1"
-"""
-
-
-@posix_only("drives the script with a bash ssh stand-in")
-def test_a_script_too_long_for_one_raw_argument_still_runs_on_the_remote(tmp_path: Path) -> None:
+@posix_only("drives the script against a POSIX login")
+def test_a_script_too_long_for_one_raw_argument_still_runs_on_the_remote(
+    tmp_path: Path, real_ssh: tuple[str, dict[str, str]]
+) -> None:
     """A remote phase travels in one command-line argument, which Linux caps at 128 KiB.
 
     The checkout here is the real one with the script grown by some 10 KB of comments:
@@ -1333,11 +1428,7 @@ def test_a_script_too_long_for_one_raw_argument_still_runs_on_the_remote(tmp_pat
     script.write_text(
         real.read_text() + "".join(f"# {line}\n" for line in columns_source.splitlines())
     )
-    ssh = tmp_path / "bin" / "ssh"
-    ssh.parent.mkdir()
-    ssh.write_text(FAKE_SSH)
-    ssh.chmod(0o755)
-    env = {**os.environ, "PATH": f"{ssh.parent}{os.pathsep}{os.environ['PATH']}"}
+    login, env = real_ssh
     local, remote, back = (tmp_path / name for name in ("local.db", "remote.db", "back.db"))
     src = make_db(local)
     add_task(src, "r1", events=2, chat_id="c1", task="Plot the results")
@@ -1347,8 +1438,8 @@ def test_a_script_too_long_for_one_raw_argument_still_runs_on_the_remote(tmp_pat
     dst.close()
     make_db(back).close()
     for source, target in (
-        (str(local), f"me@fakehost:{remote}"),
-        (f"me@fakehost:{remote}", str(back)),
+        (str(local), f"{login}:{remote}"),
+        (f"{login}:{remote}", str(back)),
     ):
         done = subprocess.run(
             [sys.executable, str(script), source, target],
@@ -1364,7 +1455,7 @@ def test_a_machine_without_an_ssh_client_fails_like_any_other_sync_error(tmp_pat
     """An ssh that cannot be started is reported in one line with exit status 1, not a traceback."""
     local = tmp_path / "local.db"
     make_db(local).close()
-    done = sync(str(local), "me@fakehost:/remote.db", env={**os.environ, "PATH": str(tmp_path)})
+    done = sync(str(local), "me@fakehost:/remote.db", env=source_pinned_env(PATH=str(tmp_path)))
     assert done.returncode == 1
     assert done.stderr.splitlines()[-1].startswith("sync_db: cannot run ssh: "), done.stderr
     assert "Traceback" not in done.stderr
@@ -1380,10 +1471,7 @@ def test_a_remote_shell_that_prints_fails_like_any_other_sync_error(tmp_path: Pa
     that refuses the delta is not such a stream's fault and keeps its
     own words.
     """
-    ssh = tmp_path / "bin" / "ssh"
-    ssh.parent.mkdir()
-    ssh.touch(mode=0o755)
-    env = {**os.environ, "PATH": f"{ssh.parent}{os.pathsep}{os.environ['PATH']}"}
+    ssh, env = ssh_stand_in(tmp_path)
     local, remote = tmp_path / "local.db", tmp_path / "remote.db"
     for path in (local, remote):
         conn = make_db(path)
@@ -1552,9 +1640,10 @@ def test_chat_summaries_without_the_expected_columns_are_refused(tmp_path: Path)
 def test_chat_summaries_need_the_summary_code_next_to_the_script(tmp_path: Path) -> None:
     """A copy of the script without the checkout's shipped modules stops rather than guesses.
 
-    The merge reads the carry-over script first (what a deletion takes
-    with it); the chat-summary phase then reads the column module (the
-    target's ``chat_summaries`` columns) before the summary module.
+    Every phase reads the module that names the files of a database
+    first; the merge then reads the carry-over script (what a deletion
+    takes with it); the chat-summary phase then reads the column module
+    (the target's ``chat_summaries`` columns) before the summary module.
     """
     source, target = tmp_path / "src.db", tmp_path / "dst.db"
     src = make_db(source)
@@ -1566,17 +1655,21 @@ def test_chat_summaries_need_the_summary_code_next_to_the_script(tmp_path: Path)
     stray = tmp_path / "scripts" / "sync_db.py"
     stray.parent.mkdir()
     shutil.copy(sync_db.__file__, stray)
-    for missing in ("carry_over_tables.py", "history_columns.py"):
+    checkout = Path(sync_db.__file__).parent.parent
+    for missing in ("db_files", "carry_over_tables", "history_columns"):
+        module = Path(sync_db.SHIPPED_MODULES[missing])
         done = subprocess.run(
             [sys.executable, str(stray), str(source), str(target)],
             capture_output=True,
             text=True,
             check=False,
+            timeout=120,
         )
         assert done.returncode == 1
-        assert "cannot read" in done.stderr and missing in done.stderr
+        assert "cannot read" in done.stderr and module.name in done.stderr
         assert task_ids(target) == []
-        shutil.copy(Path(sync_db.__file__).with_name("carry_over_tables.py"), stray.parent)
+        (tmp_path / module).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(checkout / module, tmp_path / module)
 
 
 EDIT_SCRIPT = (
@@ -1683,7 +1776,7 @@ def test_edit_delta_sees_the_source_columns_and_a_quoted_path(tmp_path: Path) ->
     # cmd.exe even in a word without spaces).
     temp = tmp_path / "a&b c"
     temp.mkdir()
-    env = {**os.environ, "TMPDIR": str(temp), "TEMP": str(temp), "TMP": str(temp)}
+    env = source_pinned_env(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
 
     done = sync(
         str(source),
@@ -2361,3 +2454,1068 @@ def test_owners_are_not_worked_out_from_tasks_that_record_no_user(tmp_path: Path
     assert done.returncode == 0, done.stderr
     assert task_ids(target) == ["t1"]
     assert rows(target, "SELECT * FROM chat_owners") == []
+
+
+def two_histories(root: Path) -> tuple[Path, Path]:
+    """Make a source with the tasks ``a`` and ``b`` and a target with ``c``, each in a home.
+
+    Returns:
+        The two databases, each a ``history.db`` in a directory of its own.
+    """
+    source, target = root / "source" / "history.db", root / "target" / "history.db"
+    for database, tasks in ((source, {"a": 2, "b": 1}), (target, {"c": 1})):
+        database.parent.mkdir(parents=True)
+        conn = make_db(database)
+        for task_id, events in tasks.items():
+            add_task(conn, task_id, events=events)
+        conn.close()
+    return source, target
+
+
+def test_a_history_of_one_user_is_synced_as_ever_whether_or_not_a_file_says_so(
+    tmp_path: Path,
+) -> None:
+    """Beside a history that is its owner's alone lies no ``own-rows.json``, or one that says so.
+
+    Every row travels either way, with the report of ever, and the
+    target is told to give up nothing.
+    """
+    outcomes = []
+    for name, rule in (("no-file", None), ("says-so", '{"own": "", "params": []}')):
+        source, target = two_histories(tmp_path / name)
+        if rule is not None:
+            for database in (source, target):
+                (database.parent / sync_db.OWN_ROWS_FILE).write_text(rule)
+
+        done = sync(str(source), str(target))
+
+        assert done.returncode == 0, done.stderr
+        outcomes.append((
+            done.stdout.replace(str(tmp_path / name), "").split(" [delta")[0],
+            rows(target, "SELECT * FROM task_history ORDER BY id"),
+            event_keys(target),
+            rows(target, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"),
+        ))
+    assert outcomes[0] == outcomes[1]
+    report, _, events, tables = outcomes[0]
+    assert "2 task row(s) added, 3 event row(s) added, 0 chat summary row(s) refreshed" in report
+    assert "taken back" not in report
+    assert events == [("a", 1), ("a", 2), ("b", 1), ("c", 1)]
+    assert ("taken_back",) not in tables
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        None,
+        "",
+        "not json",
+        "[]",
+        '{"own": "AND 1 "}',
+        '{"own": 1, "params": []}',
+        '{"own": "AND nonsense( ", "params": []}',
+        "-> nowhere",
+    ],
+)
+def test_a_file_that_does_not_say_whose_the_rows_are_stops_the_sync(
+    tmp_path: Path, rule: str | None
+) -> None:
+    """Nothing is read from or merged into a history whose ``own-rows.json`` cannot be gone by.
+
+    The file is a directory (*rule* is ``None``), is empty, is no
+    JSON, holds no condition with its parameters, or one SQLite does
+    not take, or is a link that leads nowhere (the last *rule*).
+    Without the file the same two histories sync.
+
+    The reader refuses any name that is there after nothing opened
+    under it, so also a file that a daemon puts in such a link's place
+    between the two looks.  That instant lies between two statements
+    of the reader and cannot be staged without a stand-in for one of
+    them, so the link alone is tested here.
+    """
+    for side in (0, 1):
+        histories = two_histories(tmp_path / f"damaged-{side}")
+        said = histories[side].parent / sync_db.OWN_ROWS_FILE
+        if rule is None:
+            said.mkdir()
+        elif rule == "-> nowhere":
+            try:
+                said.symlink_to("no-such-file")
+            except OSError as exc:  # Windows without the privilege to make links
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                pytest.skip("this user may not create symbolic links")
+        else:
+            said.write_text(rule)
+
+        done = sync(*map(str, histories))
+
+        assert done.returncode != 0
+        assert f"cannot tell whose the rows of {histories[side]} are" in done.stderr
+        assert task_ids(histories[1]) == ["c"]
+        if rule is None:
+            said.rmdir()
+        else:
+            said.unlink()
+        assert sync(*map(str, histories)).returncode == 0
+        assert task_ids(histories[1]) == ["a", "b", "c"]
+
+
+SEVERAL = '{"own": "AND user NOT IN (?) ", "params": ["guest@example.org"]}'
+"""An ``own-rows.json`` of a machine that somebody else than its owner uses."""
+THEIRS = b"PRIVATE-GUEST"
+"""What every row says that is the guest's, or about what the guest ran."""
+
+
+def a_history_of_two_users(home: Path) -> tuple[Path, Path]:
+    """Make a history in *home* that its rule calls the owner's in part, and a whole copy of it.
+
+    The owner ran ``mine`` in the chat ``both``; the guest ran
+    ``theirs`` in that chat and ``alone`` in one of the guest's own.  A
+    task without an id and an event of no task lie there too.  Around
+    them: the usage tallies, a deletion record, and what a delta never
+    held: a table and a view of this machine's own, the planner's
+    statistics, and a trigger with the name of a table, which writes
+    what is deleted into the deletion records.
+
+    Returns:
+        The history and the copy, a snapshot as ``VACUUM INTO`` makes it.
+    """
+    home.mkdir(parents=True)
+    database, copy = home / "history.db", home / "history.db.outgoing"
+    (home / sync_db.OWN_ROWS_FILE).write_text(SEVERAL)
+    conn = make_db(database)
+    conn.execute("ALTER TABLE task_history ADD COLUMN user TEXT DEFAULT ''")
+    add_chats(conn, ("both", "PRIVATE-GUEST said last", 9), ("guests", "PRIVATE-GUEST notes", 9))
+    add_task(conn, "mine", events=2, chat_id="both", task="Plot the results")
+    add_task(conn, "theirs", events=1, chat_id="both", task="PRIVATE-GUEST errand")
+    add_task(conn, "alone", events=1, chat_id="guests", task="PRIVATE-GUEST notes")
+    add_task(conn, None, task="PRIVATE-GUEST without an id")
+    conn.execute(
+        "UPDATE task_history SET user = 'guest@example.org' WHERE id IN ('theirs', 'alone')"
+    )
+    _tombstone(conn, "deleted_tasks", "deleted-once", 5.0)
+    conn.executescript("""
+        INSERT INTO events (task_id, seq, event_json, timestamp)
+            VALUES ('gone', 1, 'PRIVATE-GUEST event of no task', 1);
+        INSERT INTO model_usage (model, count) VALUES ('PRIVATE-GUEST model', 3);
+        INSERT INTO frequent_tasks (task, count) VALUES ('PRIVATE-GUEST errand', 2);
+        CREATE TABLE vault_items (id TEXT PRIMARY KEY);
+        INSERT INTO vault_items VALUES ('PRIVATE-GUEST item');
+        CREATE VIEW guests_tasks AS SELECT * FROM task_history WHERE user != '';
+        CREATE TRIGGER events AFTER DELETE ON task_history BEGIN
+            INSERT INTO deleted_tasks VALUES ('PRIVATE-GUEST ' || old.task, 1);
+        END;
+        ANALYZE;
+    """)
+    conn.execute("VACUUM INTO ?", (str(copy),))
+    conn.close()
+    return database, copy
+
+
+def test_own_rows_only_cuts_a_copy_down_to_what_a_delta_carries_of_the_history(
+    tmp_path: Path,
+) -> None:
+    """The owner's tasks and their events stay in the copy, and the history is not written to.
+
+    The chat rows are worked out again from the tasks that stay, the
+    tables a replacement fills again are empty and so is the note of
+    the highest row number each table gave out, every other table,
+    view and trigger is gone, and the file says nothing of the guest
+    in a page that no row uses.
+    """
+    database, copy = a_history_of_two_users(tmp_path / "home")
+    before = database.read_bytes()
+
+    done = sync("--own-rows-only", str(database), str(copy))
+
+    assert (done.returncode, done.stdout, done.stderr) == (0, "several 1 3\n", "")
+    assert rows(copy, "SELECT type, name FROM sqlite_master WHERE type != 'index' ORDER BY 2") == [
+        ("table", name)
+        for name in (
+            "chat_summaries", "deleted_tasks", "events", "frequent_tasks",
+            "model_usage", "sqlite_sequence", "task_history",
+        )
+    ]
+    assert task_ids(copy) == ["mine"]
+    assert event_keys(copy) == [("mine", 1), ("mine", 2)]
+    assert chats(copy) == [("both", "Plot the results", 1000000)]
+    tallies = "SELECT (SELECT COUNT(*) FROM model_usage), (SELECT COUNT(*) FROM frequent_tasks)"
+    assert rows(copy, tallies) == [(0, 0)] and rows(database, tallies) == [(1, 1)]
+    ever = "SELECT name, seq FROM sqlite_sequence ORDER BY name"
+    assert rows(copy, ever) == [] and rows(database, ever) == [("events", 5), ("model_usage", 1)]
+    assert rows(copy, "SELECT id FROM deleted_tasks") == [("deleted-once",)]
+    assert THEIRS not in copy.read_bytes()
+    assert database.read_bytes() == before and THEIRS in before
+
+
+def test_own_rows_only_cuts_down_a_copy_that_can_hold_no_row_of_a_chat(tmp_path: Path) -> None:
+    """A copy without the chat table, or from before tasks named their parent, gets no chat rows.
+
+    The guest's task goes from it all the same, and what the chat
+    table said of the chat the guest wrote in last.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / sync_db.OWN_ROWS_FILE).write_text(SEVERAL)
+    for name, has_chat_table in (("no-chat-table.db", False), ("no-parents.db", True)):
+        copy = home / name
+        conn = make_db(copy)
+        conn.execute("ALTER TABLE task_history ADD COLUMN user TEXT DEFAULT ''")
+        if has_chat_table:
+            conn.execute("ALTER TABLE task_history DROP COLUMN parent_task_id")
+            add_chats(conn, ("both", "PRIVATE-GUEST said last", 9))
+        add_task(conn, "mine", events=1, chat_id="both")
+        add_task(conn, "theirs", events=1, chat_id="both", task="PRIVATE-GUEST errand")
+        conn.execute("UPDATE task_history SET user = 'guest@example.org' WHERE id = 'theirs'")
+        conn.close()
+
+        done = sync("--own-rows-only", str(home / "history.db"), str(copy))
+
+        assert (done.returncode, done.stdout, done.stderr) == (0, "several 1 1\n", "")
+        assert task_ids(copy) == ["mine"] and event_keys(copy) == [("mine", 1)]
+        assert rows(copy, "SELECT name FROM sqlite_master WHERE name = 'chat_summaries'") == (
+            [("chat_summaries",)] if has_chat_table else []
+        )
+        assert not has_chat_table or chats(copy) == []
+        assert THEIRS not in copy.read_bytes()
+
+
+def test_own_rows_only_says_whose_the_rows_are_and_opens_no_database_to_say_it(
+    tmp_path: Path,
+) -> None:
+    """``one`` without a rule and under one that names nobody; ``several`` under one that does.
+
+    The history need not be there: the rule lies beside where it
+    would be, and a copy is cut down by it all the same.
+    """
+    _, copy = a_history_of_two_users(tmp_path / "elsewhere")
+    home = tmp_path / "home"
+    home.mkdir()
+    database, rule = home / "history.db", home / sync_db.OWN_ROWS_FILE
+    nobody = '{"own": "", "params": []}'
+    for said, answer in ((None, "one"), (SEVERAL, "several"), (nobody, "one")):
+        if said is not None:
+            rule.write_text(said)
+        done = sync("--own-rows-only", str(database))
+        assert (done.returncode, done.stdout, done.stderr) == (0, f"{answer}\n", "")
+    done = sync("--own-rows-only", str(database), str(home / "no-such-copy.db"))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "one\n", "")
+    assert sorted(path.name for path in home.iterdir()) == [sync_db.OWN_ROWS_FILE]
+
+    rule.write_text(SEVERAL)
+    done = sync("--own-rows-only", str(database), str(copy))
+
+    assert (done.returncode, done.stdout, done.stderr) == (0, "several 1 3\n", "")
+    assert task_ids(copy) == ["mine"]
+
+
+def test_own_rows_only_refuses_what_it_cannot_cut_down_and_leaves_the_history_alone(
+    tmp_path: Path,
+) -> None:
+    """Each refusal is one line and exit status 1; a command line that asks for more is usage."""
+    database, copy = a_history_of_two_users(tmp_path / "home")
+    linked, rule = database.with_name("linked.db"), database.with_name(sync_db.OWN_ROWS_FILE)
+    os.link(database, linked)
+    torn = tmp_path / "torn.db"
+    torn.write_text("not a database at all\n" * 200)
+    before, whole = database.read_bytes(), [None, "alone", "mine", "theirs"]
+    for copies, said, complaint in (
+        ((str(database),), SEVERAL, "is the history itself, not a copy of it"),
+        ((str(linked),), SEVERAL, "is the history itself, not a copy of it"),
+        ((str(tmp_path / "no-such-copy.db"),), SEVERAL, "database not found"),
+        ((str(torn),), SEVERAL, "file is not a database"),
+        (("me@elsewhere:/copy.db",), SEVERAL, "is not on the machine of"),
+        ((), "not json", "cannot tell whose the rows of"),
+        ((str(copy),), '{"own": "AND nonsense( ", "params": []}', "cannot tell whose the rows of"),
+    ):
+        rule.write_text(said)
+
+        done = sync("--own-rows-only", str(database), *copies)
+
+        assert (done.returncode, done.stdout) == (1, "")
+        assert done.stderr.startswith("sync_db: ") and complaint in done.stderr
+        assert done.stderr.count("\n") == 1
+        assert database.read_bytes() == before
+    assert task_ids(copy) == whole
+    for more in (["--full"], ["--dry-run"], ["--edit-delta", "true"]):
+        done = sync("--own-rows-only", str(database), str(copy), *more)
+        assert done.returncode == 2
+        assert "--own-rows-only goes with none of --full, --dry-run and --edit-delta" in done.stderr
+    done = sync(str(database))
+    assert done.returncode == 2 and "the following arguments are required: target" in done.stderr
+    assert task_ids(copy) == whole
+
+
+@posix_only("drives the script against a POSIX login and with a bash ssh stand-in")
+def test_own_rows_only_cuts_the_copy_down_on_the_machine_that_holds_it(
+    tmp_path: Path, real_ssh: tuple[str, dict[str, str]]
+) -> None:
+    """Over ssh the phase runs where the history and its copy are, with the modules it is sent.
+
+    The remote shell that prints when it starts is the stand-in's (see ``FAKE_SSH``).
+    """
+    database, copy = a_history_of_two_users(tmp_path / "remote")
+    login, env = real_ssh
+
+    done = sync("--own-rows-only", f"{login}:{database}", f"{login}:{copy}", env=env)
+
+    assert (done.returncode, done.stdout) == (0, "several 1 3\n"), done.stderr
+    assert task_ids(copy) == ["mine"] and THEIRS not in copy.read_bytes()
+    assert chats(copy) == [("both", "Plot the results", 1000000)]
+
+    _, env = ssh_stand_in(tmp_path, FAKE_SSH.replace("exec ", "echo Welcome\nexec "))
+    done = sync("--own-rows-only", f"me@fakehost:{database}", env=env)
+
+    assert done.returncode == 1
+    assert "does the remote shell print when it starts?" in done.stderr
+
+
+# --------------------------------------------------------------------------
+# the office's daily spend rows of two machines
+# --------------------------------------------------------------------------
+
+HOST_NAME = """import socket
+
+
+def gethostname() -> str:
+    return "{host}"
+
+
+socket.gethostname = gethostname
+"""
+"""The ``sitecustomize`` of a machine of the tests: its programs run here under its host name."""
+BOOK = """
+import sys
+
+from kiss.agents.sorcar import persistence
+from kiss.server import office_ai
+
+office_ai._account("owner@example.com", "one-model", int(sys.argv[1]), float(sys.argv[2]))
+print(persistence._current_db_path())
+"""
+"""What a machine's daemon does for a chat of the office: it books the call's spend."""
+
+
+def machine(root: Path, host: str) -> dict[str, str]:
+    """Return the environment of the programs of machine *host*, its KISS home under *root*.
+
+    They import the machine's ``sitecustomize`` and then this checkout's ``kiss``
+    (:func:`source_pinned_env`).
+    """
+    site = root / host / "site"
+    site.mkdir(parents=True)
+    (site / "sitecustomize.py").write_text(HOST_NAME.format(host=host))
+    env = source_pinned_env(KISS_HOME=str(root / host / ".kiss"))
+    env["PYTHONPATH"] = f"{site}{os.pathsep}{env['PYTHONPATH']}"
+    return env
+
+
+def book(env: dict[str, str], tokens: int, cost: float) -> Path:
+    """Book one call of the office on the machine of *env*; return the path of its history."""
+    done = subprocess.run(
+        [sys.executable, "-c", BOOK, str(tokens), str(cost)],
+        capture_output=True, text=True, check=False, env=env, timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    return Path(done.stdout.splitlines()[-1])
+
+
+def phase(env: dict[str, str], name: str, database: Path, *args: str, data: bytes = b"") -> bytes:
+    """Run one phase of a sync as a program of the machine that holds *database*."""
+    done = subprocess.run(
+        [sys.executable, "-m", "kiss.scripts.sync_db", name, str(database), *args],
+        input=data, capture_output=True, check=False, env=env, timeout=120,
+    )
+    assert done.returncode == 0, done.stderr.decode()
+    return done.stdout
+
+
+def sync_machines(source: tuple[dict[str, str], Path], target: tuple[dict[str, str], Path]) -> dict:
+    """Sync *source* into *target* as two machines do: each phase runs where its database is.
+
+    Args:
+        source: The environment of the source's machine and its history.
+        target: The same of the target.
+
+    Returns:
+        The statistics of the merge.
+    """
+    manifest = phase(target[0], sync_db.PHASE_MANIFEST, target[1])
+    delta = phase(source[0], sync_db.PHASE_EXTRACT, source[1], data=manifest)
+    stats: dict = json.loads(phase(target[0], sync_db.PHASE_MERGE, target[1], "commit", data=delta))
+    return stats
+
+
+def test_two_machines_keep_both_office_spend_rows_of_a_day(tmp_path: Path) -> None:
+    """What two machines spent on one model on one day is on both after a sync either way.
+
+    The same owner asks the same model on the same day on two machines.  Each
+    machine books its calls to a row of its own (its host name is in the row's
+    id), so a sync either way gives each machine the other's row.  Until
+    2026-12-22 both rows had one id: the sync took the other machine's row for
+    one it already had, and each machine showed only its own spend.
+    """
+    alpha_env, beta_env = machine(tmp_path, "alpha"), machine(tmp_path, "beta")
+    alpha = (alpha_env, book(alpha_env, 100, 1.25))
+    beta = (beta_env, book(beta_env, 200, 2.5))
+    spend = "SELECT machine, cost, tokens, steps FROM task_history ORDER BY machine"
+
+    assert sync_machines(alpha, beta)["tasks_inserted"] == 1
+    assert sync_machines(beta, alpha)["tasks_inserted"] == 1
+
+    assert rows(alpha[1], spend) == [("", 1.25, 100, 1), ("beta", 2.5, 200, 1)]
+    assert rows(beta[1], spend) == [("", 2.5, 200, 1), ("alpha", 1.25, 100, 1)]
+
+    # A call made after the rows travelled is booked where it was made, not
+    # onto the copy of the other machine's row.
+    book(alpha_env, 60, 0.75)
+    assert rows(alpha[1], spend) == [("", 2.0, 160, 2), ("beta", 2.5, 200, 1)]
+
+
+# --------------------------------------------------------------------------
+# a database of this release: its events in a file of their own, and an archive
+# --------------------------------------------------------------------------
+
+DAY = 86400.0
+"""Seconds.  The daemon archives a chat nobody used for ``history_archive.LIVE_DAYS`` days."""
+NOTHING = "0 task row(s) added, 0 event row(s) added"
+"""What a sync says of the tasks and the events when it brought none."""
+NO_TABLE = "SELECT type FROM sqlite_master WHERE name = 'events'"
+"""What a history file holds under the name ``events``: an index, where its events lie apart."""
+
+
+class Machines:
+    """The machines of one test: a KISS home each, written by the web app's own code.
+
+    That code works on one database at a time, so a test moves it from
+    home to home (:meth:`use`) and closes the database before the
+    script runs (:meth:`stop`), as on a machine whose daemon is stopped.
+    """
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Keep where the homes go and what puts the web app's settings back after the test."""
+        self.root = root
+        self.monkeypatch = monkeypatch
+
+    def use(self, name: str) -> Path:
+        """Make the web app's code work in the home of machine *name*; return its history file.
+
+        The first call for a name makes the database as a daemon does
+        when it starts: a history file and an events file beside it.
+        """
+        close_db()
+        home = self.root / name
+        home.mkdir(exist_ok=True)
+        self.monkeypatch.setattr(persistence, "_KISS_DIR", home)
+        self.monkeypatch.setattr(persistence, "_DB_PATH", home / "history.db")
+        self.monkeypatch.setattr(persistence, "_owner_state", None)
+        persistence._get_db()
+        return home / "history.db"
+
+    def stop(self) -> None:
+        """Close the database the web app's code has open."""
+        close_db()
+
+
+@pytest.fixture
+def machines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Machines]:
+    """Give the test machines whose databases the web app's code makes and fills."""
+    yield Machines(tmp_path, monkeypatch)
+    close_db()
+
+
+def write_events(task_id: str, prompt: str, numbers: range) -> None:
+    """Write the events *numbers* of a task on the machine in use: each says ``<prompt> <n>``."""
+    for number in numbers:
+        persistence._append_chat_event(
+            {"type": "text", "text": f"{prompt} {number}"}, task_id=task_id
+        )
+
+
+def run_task(prompt: str, events: int, chat_id: str = "") -> str:
+    """Run a task to its end on the machine in use, in a chat of its own or in *chat_id*."""
+    task_id, _ = persistence._add_task(prompt, chat_id=chat_id)
+    write_events(task_id, prompt, range(events))
+    persistence._save_task_result(f"done {prompt}", task_id, success=True)
+    persistence._save_task_extra({"endTs": int(time.time() * 1000)}, task_id=task_id)
+    persistence._flush_chat_events()
+    return task_id
+
+
+def texts(task_id: str) -> list[str]:
+    """What the web app shows of a task on the machine in use: its events' texts, in order."""
+    session = persistence._load_chat_events_by_task_id(task_id)
+    assert session is not None
+    return [event["text"] for event in cast("list[dict[str, str]]", session["events"])]
+
+
+def archive_all() -> int:
+    """Run the daemon's pass over the machine in use as in 45 days; return the tasks it moved."""
+    return history_archive.run(now=time.time() + 45 * DAY).tasks
+
+
+def files_of(history: Path) -> tuple[Path, Path, Path, Path]:
+    """The history file and the events file of a database, then the two files of its archive."""
+    old = db_files.archive_db_path(str(history))
+    return (
+        history,
+        Path(db_files.events_db_path(str(history))),
+        Path(old),
+        Path(db_files.events_db_path(old)),
+    )
+
+
+def folder(history: Path) -> dict[str, bytes]:
+    """Every file beside a history file, itself included, with what it holds."""
+    return {path.name: path.read_bytes() for path in history.parent.iterdir() if path.is_file()}
+
+
+def test_two_databases_of_this_release_sync_as_the_two_files_each_is(machines: Machines) -> None:
+    """Events are read from the source's events file and written into the target's.
+
+    The source is only read: no file beside it changes and none appears.
+    The target's history file gets no ``events`` table, which would hide
+    its events file from the web app.  A second sync finds nothing to
+    bring, and the other direction works the same way.
+    """
+    source = machines.use("source")
+    apple = run_task("apple", 3)
+    target = machines.use("target")
+    banana = run_task("banana", 2)
+    machines.stop()
+    before = folder(source)
+
+    done = sync(str(source), str(target))
+
+    assert done.returncode == 0, done.stderr
+    assert "1 task row(s) added, 3 event row(s) added" in done.stdout
+    assert folder(source) == before
+    history, events, old, _ = files_of(target)
+    assert task_ids(history) == sorted([apple, banana]) and not old.exists()
+    assert event_keys(events) == sorted(
+        [(apple, 0), (apple, 1), (apple, 2), (banana, 0), (banana, 1)]
+    )
+    assert rows(history, NO_TABLE) == [("index",)]
+    assert NOTHING in sync(str(source), str(target)).stdout
+    assert "1 task row(s) added, 2 event row(s) added" in sync(str(target), str(source)).stdout
+    machines.use("source")
+    assert texts(banana) == ["banana 0", "banana 1"] and texts(apple)[2] == "apple 2"
+
+
+def test_a_database_of_an_earlier_release_syncs_with_one_of_this_release(
+    machines: Machines, tmp_path: Path
+) -> None:
+    """One side keeps its events in the history file, the other in a file of their own.
+
+    Either way the rows arrive where the receiving side keeps them,
+    neither side's files are rearranged, and a second sync finds
+    nothing to bring.
+    """
+    earlier = tmp_path / "earlier.db"
+    conn = make_db(earlier)
+    add_task(conn, "old-a", events=2)
+    conn.close()
+    current = machines.use("current")
+    new = run_task("new", 1)
+    machines.stop()
+
+    forth, back = sync(str(earlier), str(current)), sync(str(current), str(earlier))
+
+    assert (forth.returncode, back.returncode) == (0, 0), forth.stderr + back.stderr
+    history, events, _, _ = files_of(current)
+    assert task_ids(history) == task_ids(earlier) == sorted(["old-a", new])
+    assert event_keys(events) == event_keys(earlier) == sorted(
+        [("old-a", 1), ("old-a", 2), (new, 0)]
+    )
+    assert rows(history, NO_TABLE) == [("index",)]
+    assert not files_of(earlier)[1].exists()
+    assert NOTHING in sync(str(earlier), str(current)).stdout
+    assert NOTHING in sync(str(current), str(earlier)).stdout
+    machines.use("current")
+    assert texts(new) == ["new 0"]
+
+
+def test_what_the_target_archived_is_not_sent_again(machines: Machines) -> None:
+    """A task in the target's archive is one the target holds: a sync brings nothing of it.
+
+    Nothing is written beside the archive, where the daemon would take
+    it for rows to merge back, and the archive itself is not written.
+    ``--full``, which asks the target for no list of what it holds,
+    changes none of that.
+    """
+    source = machines.use("source")
+    task = run_task("apple", 3)
+    target = machines.use("target")
+    machines.stop()
+    assert "1 task row(s) added, 3 event row(s) added" in sync(str(source), str(target)).stdout
+    machines.use("target")
+    assert archive_all() == 1
+    machines.stop()
+    history, events, old, old_events = files_of(target)
+    archive = old.read_bytes(), old_events.read_bytes()
+    assert (task_ids(history), task_ids(old)) == ([], [task])
+
+    for flags in ((), ("--full",)):
+        done = sync(str(source), str(target), *flags)
+
+        assert done.returncode == 0, done.stderr
+        assert NOTHING in done.stdout, flags
+        assert (task_ids(history), event_keys(events)) == ([], [])
+        assert (old.read_bytes(), old_events.read_bytes()) == archive
+
+
+def test_what_the_source_archived_travels_with_the_rest(machines: Machines) -> None:
+    """A sync reads the source's archive as well, and leaves every file of the source as it is."""
+    source = machines.use("source")
+    old_task = run_task("cherry", 2)
+    assert archive_all() == 1
+    new_task = run_task("date", 1)
+    target = machines.use("target")
+    machines.stop()
+    before = folder(source)
+    assert task_ids(source) == [new_task]
+
+    done = sync(str(source), str(target))
+
+    assert done.returncode == 0, done.stderr
+    assert "2 task row(s) added, 3 event row(s) added" in done.stdout
+    assert folder(source) == before
+    history, events, old, _ = files_of(target)
+    assert task_ids(history) == sorted([old_task, new_task]) and not old.exists()
+    assert event_keys(events) == sorted([(old_task, 0), (old_task, 1), (new_task, 0)])
+    assert NOTHING in sync(str(source), str(target)).stdout
+    machines.use("target")
+    assert texts(old_task) == ["cherry 0", "cherry 1"]
+
+
+def mover_of(history: Path) -> sqlite3.Connection:
+    """Open the four files of a database on one connection, as its daemon does to move a chat."""
+    conn = sqlite3.connect(history, isolation_level=None, check_same_thread=False)
+    for schema, file in zip(("evdb", "old", "oldev"), files_of(history)[1:]):
+        conn.execute(f"ATTACH DATABASE ? AS {schema}", (str(file),))
+    return conn
+
+
+def sent(source: Path, target: Path) -> tuple[int, int]:
+    """Sync *source* into *target* in this process; return the task and event rows added."""
+    ends = sync_db.Location(str(source)), sync_db.Location(str(target))
+    stats = sync_db.synchronize(*ends, sync_db.Runner("python3", None, []))
+    return stats["tasks_inserted"], stats["events_inserted"]
+
+
+@pytest.mark.parametrize("phase", [sync_db.PHASE_MANIFEST, sync_db.PHASE_EXTRACT])
+def test_a_chat_between_two_commits_of_its_move_is_read_where_it_arrives(
+    machines: Machines, phase: str
+) -> None:
+    """A database is read at a moment at which no writer is between two of its commits.
+
+    Here a writer has the chat out of the archive and not yet in the
+    live files, as files read a statement apart show it when a daemon
+    brings it back in between: it was in neither place, a manifest
+    did not list it and an extract left it behind.  Both wait until
+    the writer has ended.
+    """
+    home = machines.use("home")
+    task = run_task("apple", 3)
+    assert archive_all() == 1
+    peer = machines.use("peer")
+    machines.stop()
+    mover = mover_of(home)
+    mover.execute("BEGIN")
+    mover.execute("INSERT INTO main.task_history SELECT * FROM old.task_history")
+    mover.execute("INSERT INTO evdb.events SELECT * FROM oldev.events")
+    archive = db_files.connect(str(files_of(home)[2]), isolation_level=None)
+    archive.execute("DELETE FROM task_history")
+    archive.execute("DELETE FROM events")
+    archive.close()
+    ends = threading.Timer(0.3, mover.execute, ["COMMIT"])
+    ends.start()
+    try:
+        if phase == sync_db.PHASE_MANIFEST:
+            manifest = io.BytesIO()
+            sync_db.phase_manifest(str(home), [], io.BytesIO(), manifest)
+            manifest.seek(0)
+            assert sync_db.read_json_gz(manifest)["tasks"] == {task: 2}
+        else:
+            assert sent(home, peer) == (1, 3)
+    finally:
+        ends.join()
+        mover.close()
+
+
+def test_an_archive_made_while_a_read_waits_for_its_maker_is_read_too(
+    machines: Machines, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Which files a database is made of is decided at the moment its read begins.
+
+    The first chat of a machine to grow old goes into an archive made
+    for it.  Here that is one transaction, under way when the files of
+    the database are looked for: there is no archive then, and the
+    chat is in it once the writer has ended.  A writer that has not
+    ended when the wait is over is "could not read", not a view of
+    the files, also where it ends before the next try would be made.
+    (That SQLite refuses a lock for another reason than a writer, or
+    than a file that may only be read, is not reachable from a test.)
+    """
+    home = machines.use("home")
+    run_task("apple", 3)
+    peer = machines.use("peer")
+    machines.stop()
+    mover = mover_of(home)
+    mover.execute("BEGIN IMMEDIATE")
+    mover.execute("CREATE TABLE old.task_history AS SELECT * FROM main.task_history")
+    mover.execute("CREATE TABLE oldev.events AS SELECT * FROM evdb.events")
+    mover.execute("DELETE FROM main.task_history")
+    mover.execute("DELETE FROM evdb.events")
+    ends = threading.Timer(0.3, mover.execute, ["COMMIT"])
+    ends.start()
+    try:
+        assert sent(home, peer) == (1, 3)
+        ends.join()
+
+        mover.execute("BEGIN IMMEDIATE")
+        ends = threading.Timer(3.5, mover.execute, ["ROLLBACK"])
+        ends.start()
+        monkeypatch.setattr(sync_db, "LOCK_WAIT_SECONDS", 0.2)
+        monkeypatch.setattr(sync_db, "LOCK_PAUSE_SECONDS", 5.0)
+        with pytest.raises(sync_db.SyncError, match="locked"):
+            sent(home, peer)
+        ends.cancel()
+    finally:
+        ends.join()
+        mover.close()
+
+
+@posix_only("a file is made read-only with chmod")
+def test_a_source_that_may_only_be_read_is_read_as_any_reader_sees_it(machines: Machines) -> None:
+    """No write lock can be had on its files, which are read without one.
+
+    Also once the files may be written again while the ones SQLite left
+    beside them for the reader that could not write may not.
+    """
+    source = machines.use("source")
+    run_task("cherry", 2)
+    assert archive_all() == 1
+    run_task("date", 1)
+    targets = machines.use("first"), machines.use("second")
+    machines.stop()
+    for mode, target in zip((0o444, 0o600), targets):
+        for file in files_of(source):
+            file.chmod(mode)
+
+        done = sync(str(source), str(target))
+
+        assert done.returncode == 0, done.stderr
+        assert "2 task row(s) added, 3 event row(s) added" in done.stdout
+
+
+def test_events_of_a_task_the_target_archived_wait_in_its_live_events_for_the_daemon(
+    machines: Machines,
+) -> None:
+    """New events of an archived task go into the target's live events file, and only they.
+
+    The archive is not written and the task's row is not copied out of
+    it.  Until the daemon's next pass the task's events lie in two
+    files: a sync from that database gives a third machine the task
+    with each event once.  The pass then brings the chat back whole.
+    A deletion the target records of the id from before the task began
+    keeps them out no more than it kept the row out: they were dropped
+    at every sync once the row was in the archive.
+    """
+    source = machines.use("source")
+    task = run_task("apple", 3)
+    target, third = machines.use("target"), machines.use("third")
+    machines.stop()
+    assert sync(str(source), str(target)).returncode == 0
+    machines.use("target")
+    assert archive_all() == 1
+    machines.use("source")
+    write_events(task, "apple", range(3, 5))
+    persistence._flush_chat_events()
+    machines.stop()
+    history, events, old, old_events = files_of(target)
+    archive = old.read_bytes(), old_events.read_bytes()
+    conn = sqlite3.connect(history, isolation_level=None)
+    conn.execute("INSERT INTO deleted_tasks (id, deleted_ts) VALUES (?, 1.0)", (task,))
+    conn.close()
+
+    done = sync(str(source), str(target))
+
+    assert done.returncode == 0, done.stderr
+    assert "0 task row(s) added, 2 event row(s) added" in done.stdout
+    assert (task_ids(history), event_keys(events)) == ([], [(task, 3), (task, 4)])
+    assert (old.read_bytes(), old_events.read_bytes()) == archive
+    assert NOTHING in sync(str(source), str(target)).stdout
+    assert "1 task row(s) added, 5 event row(s) added" in sync(str(target), str(third)).stdout
+    assert event_keys(files_of(third)[1]) == [(task, seq) for seq in range(5)]
+
+    machines.use("target")
+    history_archive.run()
+    assert texts(task) == [f"apple {number}" for number in range(5)]
+    machines.stop()
+    assert (task_ids(history), task_ids(old)) == ([task], [])
+
+
+def test_a_deletion_reaches_a_task_the_target_archived(machines: Machines) -> None:
+    """The record of a deletion goes into the target's live history file; its daemon acts on it.
+
+    The archive is not the sync's to write: the task stays there until
+    the daemon's next pass, which deletes what a recorded deletion
+    applies to.  Until then the task does not travel back to the
+    machine it was deleted on.
+    """
+    source = machines.use("source")
+    gone, kept = run_task("apple", 3), run_task("banana", 1)
+    target = machines.use("target")
+    machines.stop()
+    assert sync(str(source), str(target)).returncode == 0
+    machines.use("target")
+    assert archive_all() == 2
+    machines.use("source")
+    assert persistence._delete_task(gone) == 1
+    machines.stop()
+    history, _, old, old_events = files_of(target)
+
+    done = sync(str(source), str(target))
+
+    assert done.returncode == 0, done.stderr
+    assert rows(history, "SELECT id FROM deleted_tasks") == [(gone,)]
+    assert task_ids(old) == sorted([gone, kept])
+    assert NOTHING in sync(str(target), str(source)).stdout
+    assert task_ids(source) == [kept]
+
+    machines.use("target")
+    history_archive.run()
+    machines.stop()
+    assert (task_ids(history), task_ids(old)) == ([], [kept])
+    assert {key[0] for key in event_keys(old_events)} == {kept}
+
+
+def test_what_lies_beside_a_history_is_its_database_as_far_as_it_holds_the_tables(
+    machines: Machines,
+) -> None:
+    """An archive without its events file still gives its tasks; an empty file is no archive.
+
+    The tasks of such an archive travel without events, and as a
+    target it is sent the events it lacks, into its live events file.
+    Nothing that is missing is created, and the empty file stays empty.
+    """
+    source = machines.use("source")
+    old_task = run_task("cherry", 2)
+    assert archive_all() == 1
+    new_task = run_task("date", 1)
+    whole, bare, last = (machines.use(name) for name in ("whole", "bare", "last"))
+    machines.stop()
+    assert "2 task row(s) added, 3 event row(s) added" in sync(str(source), str(whole)).stdout
+    _, events, old, old_events = files_of(source)
+
+    old_events.unlink()
+
+    assert "2 task row(s) added, 1 event row(s) added" in sync(str(source), str(bare)).stdout
+    assert task_ids(bare) == sorted([old_task, new_task])
+    assert "0 task row(s) added, 2 event row(s) added" in sync(str(whole), str(source)).stdout
+    assert event_keys(events) == sorted([(old_task, 0), (old_task, 1), (new_task, 0)])
+    assert not old_events.exists()
+
+    old.write_bytes(b"")
+
+    assert "1 task row(s) added, 1 event row(s) added" in sync(str(source), str(last)).stdout
+    assert task_ids(last) == [new_task] and old.read_bytes() == b""
+
+
+def test_a_database_whose_events_are_nowhere_is_refused_from_either_side(
+    machines: Machines,
+) -> None:
+    """A history file of this release without its events is no database a sync can use.
+
+    The script says so and creates no events file in place of the one
+    that is gone; an empty file under its name holds no events either.
+    """
+    broken = machines.use("broken")
+    run_task("apple", 1)
+    sound = machines.use("sound")
+    machines.stop()
+    events = files_of(broken)[1]
+    for left in (b"", None):
+        events.unlink()
+        if left is not None:
+            events.write_bytes(left)
+        for pair in ((broken, sound), (sound, broken)):
+            done = sync(*map(str, pair))
+
+            assert (done.returncode, done.stdout) == (1, "")
+            assert "table 'events' is missing from the" in done.stderr
+        assert events.read_bytes() == left if events.exists() else left is None
+    assert task_ids(sound) == []
+
+
+def test_a_history_that_stays_one_file_has_no_archive_whatever_lies_beside_it(
+    machines: Machines, tmp_path: Path
+) -> None:
+    """Nothing of such a history is archived, so files with an archive's names are not its own."""
+    other = machines.use("other")
+    run_task("stray", 1)
+    assert archive_all() == 1
+    target = machines.use("target")
+    machines.stop()
+    history = tmp_path / "vault" / "history.db"
+    history.parent.mkdir()
+    conn = make_db(history)
+    conn.execute("CREATE TABLE vault_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    add_task(conn, "kept", events=1)
+    conn.close()
+    for theirs, beside in zip(files_of(other)[2:], files_of(history)[2:]):
+        shutil.copy(theirs, beside)
+
+    done = sync(str(history), str(target))
+
+    assert done.returncode == 0, done.stderr
+    assert "1 task row(s) added, 1 event row(s) added" in done.stdout
+    assert task_ids(target) == ["kept"]
+
+
+def test_a_new_task_of_a_chat_the_target_archived_joins_it_on_the_daemons_next_pass(
+    machines: Machines,
+) -> None:
+    """A task that arrives for an archived chat gets its row in the live files, and only there.
+
+    The chat then has a row in either place, the live one worked out
+    from the new task alone.  The daemon's next pass makes one chat of
+    the two, with every task and the title its user gave it.
+    """
+    home = machines.use("home")
+    first = run_task("first", 2)
+    chat = rows(home, "SELECT chat_id FROM task_history")[0][0]
+    assert persistence._set_chat_summary(chat, "My title")
+    peer = machines.use("peer")
+    machines.stop()
+    assert sync(str(home), str(peer)).returncode == 0
+    machines.use("home")
+    assert archive_all() == 1
+    machines.use("peer")
+    second = run_task("second", 1, chat_id=chat)
+    machines.stop()
+    history, _, old, _ = files_of(home)
+
+    done = sync(str(peer), str(home))
+
+    assert "1 task row(s) added, 1 event row(s) added" in done.stdout, done.stderr
+    assert (task_ids(history), task_ids(old)) == ([second], [first])
+    machines.use("home")
+    history_archive.run()
+    machines.stop()
+    assert (task_ids(history), task_ids(old)) == (sorted([first, second]), [])
+    assert rows(history, "SELECT user_summary FROM chat_summaries") == [("My title",)]
+
+
+def test_what_is_shared_of_a_chat_the_target_archived_stays_until_the_chat_goes(
+    machines: Machines,
+) -> None:
+    """A merge takes a deleted chat's shares only once neither place holds a task of it.
+
+    The chat was deleted once, started again and archived since: the
+    target records the old deletion, and its live history file, where
+    the chat's share, its owner row and the message that waits in it
+    stay, holds no task of it.  Deleted again, the chat keeps them
+    until the daemon's pass takes its task out of the archive.
+    """
+    chat = "c" * 32
+    access = " UNION ALL ".join(
+        f"SELECT '{table}' FROM {table} WHERE {column} = '{chat}'"
+        for table, column in (
+            ("shares", "object_id"), ("chat_owners", "chat_id"), ("write_requests", "chat_id")
+        )
+    )
+    source = machines.use("source")
+    first = run_task("apple", 1, chat)
+    target = machines.use("target")
+    machines.stop()
+    assert sync(str(source), str(target)).returncode == 0
+    machines.use("source")
+    assert persistence._delete_task(first) == 1
+    again = run_task("apricot", 1, chat)
+    machines.stop()
+    assert sync(str(source), str(target)).returncode == 0
+    history, _, old, _ = files_of(target)
+    assert rows(history, "SELECT chat_id FROM deleted_chats") == [(chat,)]
+    conn = sqlite3.connect(history, isolation_level=None)
+    conn.execute(
+        "INSERT INTO shares VALUES ('chat', ?, 'bob@example.org', 'ask', '', 1.0)", (chat,)
+    )
+    conn.execute(
+        "INSERT INTO write_requests VALUES (?, 'bob@example.org', 0, 0, 'waits', '{}', 1.0)",
+        (chat,),
+    )
+    conn.close()
+    machines.use("target")
+    assert archive_all() == 1
+    machines.use("source")
+    run_task("banana", 1)
+    machines.stop()
+
+    done = sync(str(source), str(target))
+
+    assert "1 task row(s) added" in done.stdout, done.stderr
+    assert task_ids(old) == [again]
+    assert rows(history, access) == [("shares",), ("chat_owners",), ("write_requests",)]
+    machines.use("source")
+    assert persistence._delete_task(again) == 1
+    machines.stop()
+    assert sync(str(source), str(target)).returncode == 0
+    assert task_ids(old) == [again]
+    assert rows(history, access) == [("shares",), ("chat_owners",), ("write_requests",)]
+    machines.use("target")
+    history_archive.run()
+    machines.stop()
+    assert task_ids(old) == [] and again not in task_ids(history)
+    assert rows(history, access) == []
+
+
+def test_a_share_of_an_archived_task_stays_where_the_archive_knows_no_chats(
+    machines: Machines,
+) -> None:
+    """A task the archive holds keeps its share also when the archive's rows name no chat."""
+    source = machines.use("source")
+    run_task("apple", 1)
+    target = machines.use("target")
+    conn = persistence._get_db()
+    conn.execute("INSERT INTO deleted_tasks VALUES ('held', 1.0)")
+    conn.execute("INSERT INTO shares VALUES ('task', 'held', 'bob@example.org', 'read', '', 1.0)")
+    machines.stop()
+    history, _, old, _ = files_of(target)
+    conn = sqlite3.connect(old, isolation_level=None)
+    conn.execute(
+        "CREATE TABLE task_history (id TEXT PRIMARY KEY, timestamp REAL, task TEXT, machine TEXT)"
+    )
+    conn.execute("INSERT INTO task_history VALUES ('held', 2.0, 'started again since', '')")
+    conn.close()
+
+    done = sync(str(source), str(target))
+
+    assert "1 task row(s) added" in done.stdout, done.stderr
+    assert rows(history, "SELECT object_id FROM shares") == [("held",)]
+
+
+def test_own_rows_only_refuses_a_copy_of_the_history_file_alone(machines: Machines) -> None:
+    """A copy of the history file of a database of this release holds none of its events.
+
+    Cut down, it would travel as a history whose tasks never said a
+    word.  The script says what the copy lacks, and leaves it and the
+    database as they are.
+    """
+    database = machines.use("home")
+    run_task("mine", 2)
+    machines.stop()
+    copy = database.with_name("history.db.outgoing")
+    conn = sqlite3.connect(database, isolation_level=None)
+    conn.execute("VACUUM INTO ?", (str(copy),))
+    conn.close()
+    database.with_name(sync_db.OWN_ROWS_FILE).write_text(SEVERAL)
+    before = folder(database)
+
+    done = sync("--own-rows-only", str(database), str(copy))
+
+    assert (done.returncode, done.stdout) == (1, "")
+    assert f"{copy} holds no 'events' table" in done.stderr and done.stderr.count("\n") == 1
+    assert folder(database) == before

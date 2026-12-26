@@ -81,6 +81,11 @@ GRACE_SECONDS = 60.0
 # after the SIGKILL as long again to be collected before it is given up on.
 _HANGUP_TIMEOUT = 2.0
 _READ_CHUNK = 65536
+# Input waits for the shell in pieces of ``_INPUT_CHUNK`` bytes, at most
+# ``_MAX_QUEUED_INPUT`` of them (64 MiB, one largest frame) per shell:
+# what a shell that stopped reading is sent beyond that is dropped.
+_INPUT_CHUNK = 65536
+_MAX_QUEUED_INPUT = 1024
 _MAX_DIM = 1000
 
 
@@ -142,7 +147,9 @@ class _Session:
     decoder: codecs.IncrementalDecoder = field(
         default_factory=lambda: codecs.getincrementaldecoder("utf-8")(errors="replace")
     )
-    writes: queue.Queue[bytes | None] = field(default_factory=queue.Queue)
+    writes: queue.Queue[bytes | None] = field(
+        default_factory=lambda: queue.Queue(_MAX_QUEUED_INPUT)
+    )
     ended: threading.Event = field(default_factory=threading.Event)
     # Hangs the shell up ``GRACE_SECONDS`` after the disconnect;
     # cancelled when the page re-attaches or the shell is hung up.
@@ -293,6 +300,12 @@ class TerminalService:
             try:
                 session = self._spawn(tab_id, conn_id, work_dir, cols, rows)
                 session.user = opening.user
+            except guest.Refused as exc:
+                # A guest whose shell is not to be started (their files
+                # were closed since the command was let in, or nothing
+                # sandboxes it): no failed spawn, the sentence as it is.
+                self._error(tab_id, conn_id, str(exc))
+                return
             except Exception as exc:  # noqa: BLE001 — reported to the tab
                 logger.warning("terminal spawn failed: %s", exc, exc_info=True)
                 self._error(tab_id, conn_id, f"The shell could not be started: {exc}")
@@ -341,7 +354,17 @@ class TerminalService:
                 except UnicodeEncodeError:
                     # A JS paste can contain an unpaired surrogate.
                     encoded = data.encode("utf-8", errors="replace")
-                session.writes.put(encoded)
+                pieces = [
+                    encoded[start:start + _INPUT_CHUNK]
+                    for start in range(0, len(encoded), _INPUT_CHUNK)
+                ]
+                # A shell that stopped reading loses a frame that does not
+                # fit, whole: a paste cut short would lose its bracketed-paste
+                # end.  Only this method puts while the shell lives, under
+                # the lock, and the writer only takes: the room cannot shrink.
+                if session.writes.qsize() + len(pieces) <= _MAX_QUEUED_INPUT:
+                    for piece in pieces:
+                        session.writes.put_nowait(piece)
 
     def resize(self, tab_id: str, conn_id: str, cols: Any, rows: Any) -> None:
         """Set the pty window size (the shell gets ``SIGWINCH``).
@@ -639,7 +662,9 @@ class TerminalService:
         try:
             with selectors.DefaultSelector() as ready:
                 ready.register(session.fd, selectors.EVENT_WRITE)
-                while (data := session.writes.get()) is not None:
+                # Ends at the sentinel or at any item taken after the
+                # reader's ``ended``: a full queue has no room for the sentinel.
+                while (data := session.writes.get()) is not None and not session.ended.is_set():
                     if broken:
                         continue
                     while data and not session.ended.is_set():
@@ -724,7 +749,10 @@ class TerminalService:
                     session.conn_id,
                 )
             session.ended.set()
-            session.writes.put(None)
+            try:
+                session.writes.put_nowait(None)
+            except queue.Full:
+                pass  # the writer ends at its next item, seeing ``ended``
             self._wait_out_lingering(session.pid)
 
     def _read(self, session: _Session) -> bytes:

@@ -17,14 +17,15 @@ from __future__ import annotations
 
 import shutil
 import tempfile
-import time
 import unittest
 from pathlib import Path
-from typing import Any, cast
 
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import clear_agent_states, make_capturing_server
+
+# Should the drop ever break, the run this names is refused before any
+# model call, so no provider is ever reached.
+_UNKNOWN_MODEL = "bughunt4-no-such-model"
 
 
 class TestRunEmptyTabId(unittest.TestCase):
@@ -32,41 +33,12 @@ class TestRunEmptyTabId(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt4-emptytab-")
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-
-        def capture_broadcast(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture_broadcast  # type: ignore[assignment]
-
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-
-        def stub_run(self_agent: object, **kwargs: object) -> str:
-            return "success: true\nsummary: ok\n"
-
-        self._parent_class.run = stub_run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _run_cmd(self, cmd: dict[str, Any]) -> None:
-        self.server._cmd_run(cmd)
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            with agent_state.STATE_LOCK:
-                threads = [
-                    st.task_thread
-                    for st in agent_state.agent_states.values()
-                ]
-            if not any(t is not None and t.is_alive() for t in threads):
-                break
-            time.sleep(0.02)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(clear_agent_states)
+        self.server, self.events = make_capturing_server()
 
     def _assert_dropped(self) -> None:
+        """The drop is synchronous: ``_cmd_run`` returned with nothing registered."""
         assert not agent_state.agent_states, (
             "BUG: a run command without a tabId registered an AgentState; "
             "empty tab ids are unaddressable, so this entry (and its "
@@ -82,27 +54,27 @@ class TestRunEmptyTabId(unittest.TestCase):
     def test_missing_tab_id_is_dropped(self) -> None:
         work_dir = str(Path(self.tmpdir) / "plain")
         Path(work_dir).mkdir()
-        self._run_cmd({
+        self.server._cmd_run({
             "type": "run",
             "prompt": "bughunt4 empty tab id task",
             "workDir": work_dir,
             "useWorktree": False,
             "autoCommit": False,
-            "model": "",
+            "model": _UNKNOWN_MODEL,
         })
         self._assert_dropped()
 
     def test_explicit_empty_tab_id_is_dropped(self) -> None:
         work_dir = str(Path(self.tmpdir) / "plain2")
         Path(work_dir).mkdir()
-        self._run_cmd({
+        self.server._cmd_run({
             "type": "run",
             "prompt": "bughunt4 explicit empty tab id task",
             "tabId": "",
             "workDir": work_dir,
             "useWorktree": False,
             "autoCommit": False,
-            "model": "",
+            "model": _UNKNOWN_MODEL,
         })
         self._assert_dropped()
 

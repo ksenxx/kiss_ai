@@ -25,10 +25,8 @@
 const assert = require('assert');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {
-  newAuthDom,
   bootShim,
-  installFakeWebSocket,
-  installFakeTimers,
+  connectingPage,
   openNextSocket,
   frames,
   settle,
@@ -40,12 +38,9 @@ const {test, report} = makeRunner();
 
 /** A page on the real shim; sockets are born CONNECTING, timers recorded. */
 function newPage() {
-  const {window} = newAuthDom('https://example.test/');
-  const sockets = [];
-  installFakeWebSocket(window, sockets, {connecting: true});
-  const timers = installFakeTimers(window);
-  bootShim(window);
-  return {window, doc: window.document, sockets, timers};
+  const page = connectingPage();
+  bootShim(page.window);
+  return {...page, doc: page.window.document};
 }
 
 function dialogShown(doc) {
@@ -119,7 +114,7 @@ async function main() {
     assert.strictEqual(sockets.length, 4, 'the second Unlock reconnects');
     sockets[3].fireOpen();
     assert.deepStrictEqual(frames(sockets[3]), [
-      {type: 'auth', password: 'typed-pw', parts: true},
+      {type: 'auth', password: 'typed-pw', parts: true, bundle: true, slices: true},
     ]);
     sockets[3].fireMessage({type: 'auth_ok'});
     assert.ok(!dialogShown(doc), 'auth_ok closes the dialog');
@@ -137,7 +132,7 @@ async function main() {
       const s = openNextSocket(sockets, timers, 2);
       s.fireOpen();
       assert.deepStrictEqual(frames(s), [
-        {type: 'auth', password: 'typed-pw', parts: true},
+        {type: 'auth', password: 'typed-pw', parts: true, bundle: true, slices: true},
       ]);
       s.fireMessage({type: 'auth_required'}); // how a wrong FIRST auth is answered
       assert.strictEqual(errorLine(doc), 'That password is not correct. Try again.');
@@ -174,6 +169,8 @@ async function main() {
         type: 'auth',
         password: 'typed-pw',
         parts: true,
+        bundle: true,
+        slices: true,
       });
       assert.strictEqual(errorLine(doc), '');
       s.fireMessage({type: 'auth_ok'});
@@ -192,7 +189,9 @@ async function main() {
     sockets[0].fireClose();
     const s = openNextSocket(sockets, timers, 0); // the lockout is over
     s.fireOpen();
-    assert.deepStrictEqual(frames(s), [{type: 'auth', password: '', parts: true}]);
+    assert.deepStrictEqual(
+      frames(s), [{type: 'auth', password: '', parts: true, bundle: true, slices: true}],
+    );
     page.window.close();
   });
 
@@ -209,7 +208,7 @@ async function main() {
       await unlock(doc, 'newer-pw'); // the re-armed dialog, before the answer
       s.fireMessage({type: 'auth_ok'}); // the server accepted typed-pw
       assert.deepStrictEqual(frames(s), [
-        {type: 'auth', password: 'typed-pw', parts: true},
+        {type: 'auth', password: 'typed-pw', parts: true, bundle: true, slices: true},
         {password: 'typed-pw', type: 'ready'},
         {password: 'typed-pw', type: 'ping'},
       ]);
@@ -234,8 +233,8 @@ async function main() {
       await unlock(doc, 'newer-pw');
       s.fireMessage({type: 'auth_required'}); // typed-pw was wrong
       assert.deepStrictEqual(frames(s), [
-        {type: 'auth', password: 'typed-pw', parts: true},
-        {type: 'auth', password: 'newer-pw', parts: true},
+        {type: 'auth', password: 'typed-pw', parts: true, bundle: true, slices: true},
+        {type: 'auth', password: 'newer-pw', parts: true, bundle: true, slices: true},
       ]);
       assert.strictEqual(errorLine(doc), '', 'newer-pw is not called wrong');
       const refusal = 'That password is not correct. Try again.';
@@ -245,7 +244,7 @@ async function main() {
       const next = openNextSocket(sockets, timers, 3);
       next.fireOpen();
       assert.deepStrictEqual(frames(next), [
-        {type: 'auth', password: '', parts: true},
+        {type: 'auth', password: '', parts: true, bundle: true, slices: true},
       ]);
       page.window.close();
     },
@@ -267,7 +266,7 @@ async function main() {
       await unlock(doc, 'typed-pw');
       s.fireMessage({type: 'auth_ok'});
       assert.deepStrictEqual(frames(s), [
-        {type: 'auth', password: 'other-tab-pw', parts: true},
+        {type: 'auth', password: 'other-tab-pw', parts: true, bundle: true, slices: true},
         {password: 'other-tab-pw', type: 'ready'},
         {password: 'other-tab-pw', type: 'ping'},
       ]);

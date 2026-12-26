@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from kiss.agents.third_party_agents.muse_auth._common import muse_auth_dir
+from kiss.agents.third_party_agents.muse_auth._common import muse_auth_dir, socket_path
 from kiss.agents.third_party_agents.muse_auth.client import enrolled_services
 from kiss.tests.agents.third_party_agents.muse_test_utils import muse_daemons_of
 
@@ -29,7 +29,7 @@ def test_enrolled_services_lists_the_vault_without_spawning_a_daemon(
 
     assert enrolled_services() == ["github", "slack-acme-0123abcd"]
 
-    assert not (muse_auth_dir() / "authd.sock").exists(), "a daemon socket appeared"
+    assert not socket_path().exists(), "a daemon socket appeared"
     assert muse_daemons_of(isolated_kiss_home) == set(), "a status probe spawned muse_auth.daemon"
 
 
@@ -41,4 +41,5 @@ def test_enrolled_services_is_empty_when_the_vault_is_absent(isolated_kiss_home:
     """
     muse_auth_dir().mkdir(parents=True, exist_ok=True)
     assert enrolled_services() == []
-    assert not (muse_auth_dir() / "authd.sock").exists()
+    assert not socket_path().exists()
+    assert muse_daemons_of(isolated_kiss_home) == set()

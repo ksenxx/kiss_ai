@@ -23,11 +23,15 @@ for:
    the next reload re-prompts instead of silently retrying a stale
    value.
 
-These tests pin the exact JS strings used by the shim so a future
-refactor that accidentally reverts to ``sessionStorage`` (or otherwise
-breaks cross-visit persistence) fails loudly.
+The shim's side runs in the page that ``_build_html()`` generates, with
+its real ``main.js`` and ``transport.js``, in headless Chromium (the
+``_real_tabs`` fixture of ``test_ui_antipattern_web_server.py``: only
+the wire is the test's, which plays the server): a password the server
+accepted is sent by the next tab and the next load, a refused one is
+forgotten, the page's own state stays the tab's, and ``prompt()`` is
+never called.
 
-They also drive a real WebSocket handshake against a live
+The tests also drive a real WebSocket handshake against a live
 ``RemoteAccessServer`` to confirm that re-supplying a cached password
 authenticates without a second prompt, matching the contract the JS
 shim relies on.
@@ -39,78 +43,125 @@ import asyncio
 import json
 import tempfile
 import unittest
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
+from playwright.sync_api import Dialog, expect
 from websockets.asyncio.client import connect
 
 from kiss.core.user_config import CONFIG_PATH, save_config
-from kiss.server.web_server import (
-    MEDIA_DIR,
-    RemoteAccessServer,
-    _build_html,
-)
+from kiss.server.web_server import RemoteAccessServer, _build_html
+from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.server.conftest import FORWARDED_VISITOR, find_free_port, no_verify_ssl
+from kiss.tests.server.test_ui_antipattern_web_server import (
+    _REAL_PAGE_TIMEOUT_MS,
+    PAGE_URL,
+    _answer,
+    _await_frame,
+    _caught_up,
+    _expect_screen,
+    _pump_until,
+    _real_tabs,  # noqa: F401  (the fixture)
+    _RealPage,
+    _require_password,
+    _stored_password,
+)
 
-_TRANSPORT_JS = (MEDIA_DIR / "transport.js").read_text(encoding="utf-8")
+_PASSWORD = "correct-horse-battery-staple"
+_DRAFT = "a prompt typed in this tab and not sent"
 
 
-class TestShimUsesLocalStorageForPassword(unittest.TestCase):
-    """Static assertions on the JS shim's password storage choice."""
+def _note_dialog(dialogs: list[str], dialog: Dialog) -> None:
+    """Keep the kind of the browser's own *dialog* (a ``prompt()`` raises one) and close it."""
+    dialogs.append(dialog.type)
+    dialog.dismiss()
 
-    def test_password_read_uses_local_storage(self) -> None:
-        """The auth on-open path reads the password from localStorage."""
-        self.assertIn("const _PASSWORD_KEY = 'sorcar-remote-pwd';", _TRANSPORT_JS)
-        self.assertIn(
-            "localStorage.getItem(_PASSWORD_KEY)",
-            _TRANSPORT_JS,
-            "Shim must read the cached remote password from localStorage so "
-            "the password survives tab close / browser restart.",
-        )
 
-    def test_password_write_uses_local_storage(self) -> None:
-        """The auth_ok handler persists the accepted password to localStorage."""
-        self.assertIn("localStorage.setItem(_PASSWORD_KEY, pwd)", _TRANSPORT_JS)
-        self.assertIn(
-            "if (_authPassword) _storePassword(_authPassword);",
-            _TRANSPORT_JS,
-            "Shim must write the accepted password to localStorage so "
-            "subsequent visits skip the prompt.",
-        )
+def _open_tab(tabs: Callable[[], _RealPage], dialogs: list[str]) -> _RealPage:
+    """Open the page in one more tab of the profile; its browser dialogs are noted in *dialogs*."""
+    real = tabs()
+    real.page.on("dialog", partial(_note_dialog, dialogs))
+    return real
 
-    def test_password_clear_on_auth_required(self) -> None:
-        """Stale cached password is removed when the server rejects it."""
-        self.assertIn("localStorage.removeItem(_PASSWORD_KEY)", _TRANSPORT_JS)
-        self.assertIn(
-            "_forgetStoredPassword();",
-            _TRANSPORT_JS,
-            "Shim must clear the cached password on auth_required so a stale "
-            "wrong password does not silently retry forever.",
-        )
 
-    def test_password_never_uses_session_storage(self) -> None:
-        """The password key must not appear in any sessionStorage call."""
-        for line in _TRANSPORT_JS.splitlines():
-            if "sorcar-remote-pwd" in line or "_PASSWORD_KEY" in line:
-                self.assertNotIn(
-                    "sessionStorage",
-                    line,
-                    "Password storage line must not use sessionStorage: "
-                    f"{line!r}",
-                )
+def _load_again(real: _RealPage) -> int:
+    """Load the page again in its tab; return the number of the socket that the new load opens."""
+    opened = len(_caught_up(real).sockets)
+    goto_retrying_network_change(real.page, PAGE_URL)
+    return opened
 
-    def test_state_still_uses_session_storage(self) -> None:
-        """Per-tab chat page state must stay in sessionStorage."""
-        self.assertIn(
-            "sessionStorage.getItem('sorcar-state')",
-            _TRANSPORT_JS,
-            "Chat page state should remain per-tab (sessionStorage), not "
-            "shared across tabs.",
-        )
-        self.assertIn(
-            "sessionStorage.setItem('sorcar-state', JSON.stringify(s))",
-            _TRANSPORT_JS,
-        )
+
+def _first_frame(real: _RealPage, index: int) -> dict[str, Any] | None:
+    """The first frame the page sent on its socket number *index*, once it has sent one."""
+    sent = real.frames[index] if len(real.frames) > index else []
+    return sent[0] if sent else None
+
+
+def _probe(real: _RealPage, index: int) -> str:
+    """The password the page's socket number *index* opened with: that of its first frame."""
+    frame: dict[str, Any] = _pump_until(
+        real, partial(_first_frame, real, index), f"the first frame of socket {index}"
+    )
+    assert frame["type"] == "auth", frame
+    return str(frame["password"])
+
+
+def test_an_accepted_password_signs_in_the_next_tab_and_load(
+    _real_tabs: Callable[[], _RealPage],  # noqa: F811  (the fixture)
+) -> None:
+    """Stored in ``localStorage``: shared by the profile's tabs and kept across loads.
+
+    The page's own state (here the prompt typed into its composer) stays
+    in ``sessionStorage``: the tab's reload keeps it, another tab starts
+    without it.
+    """
+    dialogs: list[str] = []
+    first = _open_tab(_real_tabs, dialogs)
+    socket = _require_password(first)  # its probe carried no password
+    first.page.fill("#auth-modal-input", _PASSWORD)
+    first.page.click("#auth-modal-ok")
+    _await_frame(first, type="auth", password=_PASSWORD)
+    _answer(socket, type="auth_ok")
+    _expect_screen(first.page, overlay="hidden", app=True)
+    first.page.fill("#task-input", _DRAFT)
+
+    assert _probe(first, _load_again(first)) == _PASSWORD
+    expect(first.page.locator("#task-input")).to_have_value(_DRAFT)
+    assert _DRAFT in json.dumps(first.page.evaluate("acquireTransport().getState()"))
+    second = _open_tab(_real_tabs, dialogs)
+    assert _probe(second, 0) == _PASSWORD
+    assert second.page.evaluate("acquireTransport().getState()") is None
+    expect(second.page.locator("#task-input")).to_have_value("")
+    assert _probe(second, _load_again(second)) == _PASSWORD
+    assert dialogs == [], "the shim asked through prompt()"
+
+
+def test_a_refused_stored_password_is_forgotten(
+    _real_tabs: Callable[[], _RealPage],  # noqa: F811  (the fixture)
+) -> None:
+    """A stored password the server refuses is dropped: the next load probes with none."""
+    dialogs: list[str] = []
+    real = _open_tab(_real_tabs, dialogs)
+    page = real.page
+    page.evaluate("localStorage.setItem('sorcar-remote-pwd', 'stale-wrong')")
+    stale = _load_again(real)
+    assert _probe(real, stale) == "stale-wrong"
+    _answer(real.sockets[stale], type="auth_required")
+    expect(page.locator("#auth-modal")).to_be_visible(timeout=_REAL_PAGE_TIMEOUT_MS)
+    assert _stored_password(page) is None
+    fresh = _load_again(real)
+    assert _probe(real, fresh) == ""
+    # A page without the password view has nowhere to ask, not even
+    # prompt(): the overlay says that a password is needed.
+    page.evaluate("document.getElementById('auth-modal').remove()")
+    _answer(real.sockets[fresh], type="auth_required")
+    expect(page.locator("#kiss-server-loading-msg")).to_have_text(
+        "A password is needed to use this server.", timeout=_REAL_PAGE_TIMEOUT_MS
+    )
+    _expect_screen(page, overlay="full", app=False)
+    assert dialogs == [], "the shim asked through prompt()"
 
 
 class TestShimEmbeddedInHtml(unittest.TestCase):
@@ -147,24 +198,6 @@ class TestCustomAuthModal(unittest.TestCase):
             r'<input\s+type="password"\s+id="auth-modal-input"',
         )
 
-    def test_shim_invokes_custom_auth_modal(self) -> None:
-        """The auth_required handler must drive ``_showAuthModal``."""
-        self.assertIn("_showAuthModal", _TRANSPORT_JS)
-        self.assertRegex(_TRANSPORT_JS, r"_showAuthModal\(\)\.then\(")
-
-    def test_shim_never_asks_through_the_native_prompt(self) -> None:
-        """The shim has no ``prompt()`` call, not even as a fallback.
-
-        A page without the password view's nodes has nowhere to ask:
-        the shim keeps it gated (the guard below settles the question
-        with no answer) instead of opening the browser's own dialog.
-        """
-        self.assertIn("if (!modal || !input", _TRANSPORT_JS)
-        self.assertNotRegex(
-            _TRANSPORT_JS, r"""prompt\(['"]""",
-            "the shim must not ask for the password with prompt()",
-        )
-
 
 class TestCachedPasswordReauthenticates(IsolatedAsyncioTestCase):
     """End-to-end: replaying the cached password succeeds without prompt."""
@@ -175,14 +208,12 @@ class TestCachedPasswordReauthenticates(IsolatedAsyncioTestCase):
         self._orig_config: str | None = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
-        save_config(
-            {"remote_password": "correct-horse-battery-staple"},
-        )
+        save_config({"remote_password": _PASSWORD})
 
         self._server = RemoteAccessServer(
             host="127.0.0.1",
             port=self._port,
-            work_dir=tempfile.mkdtemp(),
+            work_dir=self.enterContext(tempfile.TemporaryDirectory()),
             use_tunnel=False,
         )
         await self._server.start_async()
@@ -212,10 +243,9 @@ class TestCachedPasswordReauthenticates(IsolatedAsyncioTestCase):
         path sends it and the server responds ``auth_ok`` without any
         ``auth_required`` round trip.
         """
-        cached_pwd = "correct-horse-battery-staple"
         for visit in range(2):
             async with await self._ws_connect() as ws:
-                await ws.send(json.dumps({"type": "auth", "password": cached_pwd}))
+                await ws.send(json.dumps({"type": "auth", "password": _PASSWORD}))
                 resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
                 self.assertEqual(
                     resp["type"],
@@ -235,9 +265,7 @@ class TestCachedPasswordReauthenticates(IsolatedAsyncioTestCase):
                 "Server must signal the shim to clear/replace the cached "
                 "password when it no longer matches.",
             )
-            await ws.send(
-                json.dumps({"type": "auth", "password": "correct-horse-battery-staple"})
-            )
+            await ws.send(json.dumps({"type": "auth", "password": _PASSWORD}))
             resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
             self.assertEqual(resp["type"], "auth_ok")
 

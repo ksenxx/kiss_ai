@@ -38,6 +38,7 @@ These tests drive a REAL browser (Playwright Chromium) against a REAL
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import os
 import struct
@@ -47,13 +48,15 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import sync_playwright
 
+from kiss.agents.sorcar.local_endpoint import bundle_frames
 from kiss.server import file_links, web_server
-from kiss.tests.conftest import goto_retrying_network_change, posix_only
+from kiss.tests.conftest import compact_mode_off, goto_retrying_network_change, posix_only
 from kiss.tests.server.test_content_tab_file_links import (
     _ws_request,
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.server.test_open_external_command import (
+    recorded,
     recorder,  # noqa: F401  (fixture the opener fixture depends on)
 )
 from kiss.tests.server.test_open_in_browser import (
@@ -67,6 +70,14 @@ from kiss.tests.server.test_scm_worktrees_and_actions import _PDF_BYTES
 _OPEN_TAB_COUNT_JS = "window._testApi.openTabs().length"
 # The content tab the content pane shows (split layout).
 _ACTIVE_CONTENT_TAB = "#content-tab-list .chat-tab.content-tab.active"
+# True once the content pane shows sample.py's code (Monaco renders
+# spaces as U+00A0).
+_SAMPLE_CODE_SHOWN_JS = """() => {
+     const area = document.getElementById('content-tab-area');
+     if (!area) return false;
+     const text = area.innerText.replace(/\u00a0/g, ' ');
+     return text.includes('def greet');
+   }"""
 
 
 @pytest.fixture(scope="module")
@@ -88,14 +99,30 @@ def _explorer_file_row(name: str) -> str:
     return f".explorer-row.is-file[data-explorer-path$='{sep}{name}']"
 
 
-def _open_page(browser, harness):
+def _abort(route) -> None:
+    route.abort()
+
+
+def _open_page(
+    browser,
+    harness,
+    *,
+    compact_off: bool = False,
+    abort_cdn: bool = False,
+    received: list[dict] | None = None,
+):
     """Open the webapp, wait for auth, and record every sent WS frame.
+
+    With *compact_off* the fresh profile starts with Compact mode off
+    (:func:`kiss.tests.conftest.compact_mode_off`); with *abort_cdn*
+    every ``cdn.jsdelivr.net`` request fails, so viewers fall back;
+    a *received* list collects the JSON frames the daemon sends.
+    A setup failure closes the context before it propagates.
 
     Returns ``(context, page, sent_frames)`` where *sent_frames* is a
     live list of JSON-decoded frames the page sent over the WebSocket.
     """
     context = browser.new_context(ignore_https_errors=True)
-    page = context.new_page()
     sent_frames: list[dict] = []
 
     def _on_ws(ws) -> None:
@@ -105,11 +132,29 @@ def _open_page(browser, harness):
             except Exception:
                 pass
 
-        ws.on("framesent", _on_sent)
+        def _on_received(payload) -> None:
+            for frame in bundle_frames(payload):
+                try:
+                    received.append(json.loads(frame))  # type: ignore[union-attr]
+                except Exception:
+                    pass
 
-    page.on("websocket", _on_ws)
-    goto_retrying_network_change(page, harness.base_url + "/")
-    _wait_ready(page)
+        ws.on("framesent", _on_sent)
+        if received is not None:
+            ws.on("framereceived", _on_received)
+
+    try:
+        if compact_off:
+            compact_mode_off(context)
+        if abort_cdn:
+            context.route("https://cdn.jsdelivr.net/**", _abort)
+        page = context.new_page()
+        page.on("websocket", _on_ws)
+        goto_retrying_network_change(page, harness.base_url + "/")
+        _wait_ready(page)
+    except BaseException:
+        context.close()
+        raise
     return context, page, sent_frames
 
 
@@ -123,6 +168,21 @@ def _wait_ready(page) -> None:
         "() => !!(window._testApi && window._testApi.getActiveTabId())",
         timeout=30000,
     )
+
+
+def _delete(path: Path) -> None:
+    """Delete the file *path* and wait until its name is gone.
+
+    Windows keeps the name of a deleted file for as long as another
+    program still holds the file, and refuses every open of it until
+    then: asked for it meanwhile, the daemon reports that refusal
+    ("Permission denied"), not a file that is not found.
+    """
+    path.unlink()
+    deadline = time.monotonic() + 30
+    while path.exists():
+        assert time.monotonic() < deadline, f"{path} is still there after its delete"
+        time.sleep(0.05)
 
 
 def _inject_file_link(page, path: str, link_id: str) -> None:
@@ -143,6 +203,18 @@ def _inject_file_link(page, path: str, link_id: str) -> None:
     )
 
 
+def _hold_route(held: list, route) -> None:
+    """Keep *route* unanswered in *held* until the test settles it."""
+    held.append(route)
+
+
+def _note_partial_clip(parts: list[str], response) -> None:
+    """Append the Content-Range of *response* to *parts* when it is a
+    206 (partial) answer for a ``/file/.../clip.mp4`` link."""
+    if response.status == 206 and "/file/" in response.url and response.url.endswith("/clip.mp4"):
+        parts.append(response.headers.get("content-range", ""))
+
+
 def _recorded_clip_and_picture(page) -> tuple[bytes, bytes]:
     """A one-second MP4 video and a 4x4 PNG picture the browser of
     *page* makes from a canvas (MediaRecorder; no video tool needed)."""
@@ -152,20 +224,27 @@ def _recorded_clip_and_picture(page) -> tuple[bytes, bytes]:
              canvas.width = 64;
              canvas.height = 48;
              const ctx = canvas.getContext('2d');
-             const recorder = new MediaRecorder(canvas.captureStream(30), {
-               mimeType: 'video/mp4',
-             });
+             const stream = canvas.captureStream(30);
+             const recorder = new MediaRecorder(stream, {mimeType: 'video/mp4'});
              const parts = [];
              recorder.ondataavailable = e => parts.push(e.data);
-             const stopped = new Promise(r => (recorder.onstop = r));
-             recorder.start();
-             for (let i = 0; i < 30; i++) {
-               ctx.fillStyle = `hsl(${i * 12}, 80%, 50%)`;
-               ctx.fillRect(0, 0, 64, 48);
-               await new Promise(r => setTimeout(r, 33));
+             const stopped = new Promise((resolve, reject) => {
+               recorder.onstop = resolve;
+               recorder.onerror = e => reject(e.error || new Error('recorder error'));
+               setTimeout(() => reject(new Error('recorder did not stop in 15 s')), 15000);
+             });
+             try {
+               recorder.start();
+               for (let i = 0; i < 30; i++) {
+                 ctx.fillStyle = `hsl(${i * 12}, 80%, 50%)`;
+                 ctx.fillRect(0, 0, 64, 48);
+                 await new Promise(r => setTimeout(r, 33));
+               }
+               recorder.stop();
+               await stopped;
+             } finally {
+               stream.getTracks().forEach(t => t.stop());
              }
-             recorder.stop();
-             await stopped;
              const bytes = new Uint8Array(await new Blob(parts).arrayBuffer());
              let binary = '';
              bytes.forEach(b => (binary += String.fromCharCode(b)));
@@ -228,16 +307,7 @@ class TestContentTabFileLinks:
             assert page.locator("#model-picker").is_visible()
             assert page.locator("#send-btn").is_visible()
             assert page.input_value("#task-input") == "my precious draft"
-            page.wait_for_function(
-                """() => {
-                     const area = document.getElementById('content-tab-area');
-                     if (!area) return false;
-                     // Monaco renders spaces as U+00A0.
-                     const text = area.innerText.replace(/\u00a0/g, ' ');
-                     return text.includes('def greet');
-                   }""",
-                timeout=30000,
-            )
+            page.wait_for_function(_SAMPLE_CODE_SHOWN_JS, timeout=30000)
             monaco_used = page.locator(
                 "#content-tab-area .monaco-editor",
             ).count() > 0
@@ -307,21 +377,19 @@ class TestContentTabFileLinks:
         page spans several fileContent frames (``more`` on every one
         but the last), which the webapp joins: the last paragraph,
         from the last frame, renders along with the first."""
-        from kiss.server import web_server
-
         big = harness.work_dir / "reports" / "chat-long-run-7.html"
         made_dir = not big.parent.exists()
-        big.parent.mkdir(exist_ok=True)
         filler = "<p>" + "y" * 1000 + "</p>\n"
-        big.write_text(
-            "<!DOCTYPE html><html><body><h1 id=\"marker\">KISS-BIG-MARKER</h1>\n"
-            + filler * (2 * web_server._FILE_CONTENT_CHUNK_CHARS // len(filler) + 1)
-            + "<p id=\"last\">KISS-LAST-PIECE</p></body></html>\n",
-            encoding="utf-8",
-        )
-        assert big.stat().st_size > 2 * web_server._FILE_CONTENT_CHUNK_CHARS
         context, page, sent = _open_page(browser, harness)
         try:
+            big.parent.mkdir(exist_ok=True)
+            big.write_text(
+                "<!DOCTYPE html><html><body><h1 id=\"marker\">KISS-BIG-MARKER</h1>\n"
+                + filler * (2 * web_server._FILE_CONTENT_CHUNK_CHARS // len(filler) + 1)
+                + "<p id=\"last\">KISS-LAST-PIECE</p></body></html>\n",
+                encoding="utf-8",
+            )
+            assert big.stat().st_size > 2 * web_server._FILE_CONTENT_CHUNK_CHARS
             _inject_file_link(page, str(big), "lnk-big-html")
             page.click("#lnk-big-html")
             page.wait_for_selector(
@@ -356,7 +424,7 @@ class TestContentTabFileLinks:
             assert "activeFileContent" in complete and complete["activeFileContent"] is None
         finally:
             context.close()
-            big.unlink()
+            big.unlink(missing_ok=True)
             if made_dir:
                 big.parent.rmdir()
 
@@ -502,7 +570,8 @@ class TestContentTabFileLinks:
         document = harness.work_dir / "minutes.docx"
         document.write_bytes(b"PK\x03\x04\x00")
         (harness.work_dir / "viewer.noapp").write_bytes(b"\0")
-        context, page, sent = _open_page(browser, harness)
+        received: list[dict] = []
+        context, page, sent = _open_page(browser, harness, received=received)
         open_button = page.locator(
             "#content-tab-area .content-tab-view:visible "
             ".content-file-info-btn:has-text('Open with Default App')",
@@ -512,13 +581,16 @@ class TestContentTabFileLinks:
             _inject_file_link(page, "viewer.noapp", "lnk-noapp")
             page.click("#lnk-docx")
             open_button.click(timeout=30000)
-            deadline = time.time() + 30
-            while not opener.exists():
-                assert time.time() < deadline, "the opener was never started"
-                time.sleep(0.05)
-            assert opener.read_text(encoding="utf-8").splitlines() == [str(document)]
-            # The daemon's answer follows the opener's exit: no toast comes.
-            page.wait_for_timeout(1500)
+            assert recorded(opener, 1) == [str(document)]
+            # The daemon's answer follows the opener's exit: it says the
+            # file opened, and no toast comes while its tab is shown.
+            deadline = time.monotonic() + 30
+            while not [f for f in received if f.get("type") == "openWithDefaultAppResult"]:
+                assert time.monotonic() < deadline, "no openWithDefaultAppResult came"
+                page.wait_for_timeout(50)
+            reply = next(f for f in received if f.get("type") == "openWithDefaultAppResult")
+            request = next(f for f in sent if f.get("type") == "openWithDefaultApp")
+            assert reply["opened"] is True and reply["token"] == request["token"], reply
             assert page.locator(".kiss-notification-error").count() == 0
             page.click("#lnk-noapp")
             page.locator(
@@ -539,18 +611,19 @@ class TestContentTabFileLinks:
     ) -> None:
         """A click on an Explorer row opens the file in a content tab,
         whatever its type: code in an editor, a picture drawn, a video
-        playing from its /file/ link (with byte ranges), a PDF in the
-        pdf.js viewer, and a binary file described with its download.
-        Each tab is screenshotted into the test's temporary folder."""
+        playing from its /file/ link (answered with byte ranges), a PDF
+        in the pdf.js viewer's shell (its drawing is
+        test_sidebar_menus' concern), and a binary file described with
+        its download.  Each tab is screenshotted into the test's
+        temporary folder."""
         context, page, sent = _open_page(browser, harness)
+        clip_parts: list[str] = []
+        page.on("response", functools.partial(_note_partial_clip, clip_parts))
         try:
             clip, png = _recorded_clip_and_picture(page)
             (harness.work_dir / "clip.mp4").write_bytes(clip)
             (harness.work_dir / "dot.png").write_bytes(png)
             (harness.work_dir / "report.pdf").write_bytes(_PDF_BYTES)
-            if page.locator("#meta-explorer.collapsed").count():
-                page.click("#meta-explorer .meta-section-toggle")
-            page.click("#meta-explorer-tab")
             checks = {
                 "sample.py": """() => (window.monaco && monaco.editor.getModels()
                      .some(m => m.getValue().includes('def greet'))) ||
@@ -573,19 +646,19 @@ class TestContentTabFileLinks:
                    }""",
             }
             for n, (name, shown) in enumerate(checks.items(), start=1):
+                # Each file takes focus. The tile returns to the same Explorer tab.
+                page.click("#explorer-app-btn")
+                page.wait_for_selector(".kapp-tab-view #explorer-app")
                 page.locator(_explorer_file_row(name)).click(timeout=30000)
                 page.locator(
                     _ACTIVE_CONTENT_TAB + f" .chat-tab-label:text-is('{name}')",
                 ).wait_for(timeout=30000)
                 page.wait_for_function(shown, timeout=30000)
-                assert page.locator("#content-tab-list .chat-tab.content-tab").count() == n
+                assert page.locator("#content-tab-list .chat-tab.content-tab").count() == n + 1
                 page.screenshot(path=str(tmp_path / f"explorer-{name}.png"))
             assert page.locator(".kiss-notification-error").count() == 0
             # The player streamed the clip in byte ranges from its link.
-            assert page.evaluate(
-                """() => performance.getEntriesByType('resource')
-                     .some(e => e.name.includes('/file/') && e.name.endsWith('/clip.mp4'))""",
-            )
+            assert clip_parts, "no 206 answer for the clip's /file/ link"
             download = page.locator(".content-tab-view a.content-file-info-btn")
             with page.expect_download() as saved:
                 download.click()
@@ -596,6 +669,8 @@ class TestContentTabFileLinks:
             for name in ("clip.mp4", "dot.png", "report.pdf"):
                 (harness.work_dir / name).unlink(missing_ok=True)
 
+    # A whole-test bound: the scenario waits on media loads many times.
+    @pytest.mark.timeout(300)
     def test_player_whose_link_is_gone_asks_again_and_plays_on(
         self, browser, harness,
     ) -> None:
@@ -617,14 +692,13 @@ class TestContentTabFileLinks:
             + b"data" + struct.pack("<I", len(samples)) + samples
         )
         assert len(sound) > web_server._FILE_LINK_CHUNK_BYTES
-        (harness.work_dir / "long.wav").write_bytes(sound)
-        context, page, sent = _open_page(browser, harness)
         errors: list[str] = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
+        context, page, sent = _open_page(browser, harness)
         try:
-            if page.locator("#meta-explorer.collapsed").count():
-                page.click("#meta-explorer .meta-section-toggle")
-            page.click("#meta-explorer-tab")
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            (harness.work_dir / "long.wav").write_bytes(sound)
+            page.click("#explorer-app-btn")
+            page.wait_for_selector(".kapp-tab-view #explorer-app")
             page.locator(_explorer_file_row("long.wav")).click(timeout=30000)
             loaded = """() => {
                  const a = document.querySelector('.content-tab-view audio.content-media');
@@ -652,7 +726,8 @@ class TestContentTabFileLinks:
                 timeout=30000,
             )
             assert page.locator(".content-tab-view .content-file-info").count() == 0
-            toast = page.locator(".kiss-notification-error")
+            # The error on screen: one that was closed fades out, marked.
+            toast = page.locator(".kiss-notification-error:not([data-leaving])")
             assert toast.count() == 0
             # It plays, so its next lost link is asked for again.  The
             # file is deleted first.  A player that has not asked for a
@@ -662,11 +737,12 @@ class TestContentTabFileLinks:
                 """async () => {
                      const a = document.querySelector('.content-tab-view audio.content-media');
                      a.muted = true;
-                     await a.play();
+                     await Promise.race([a.play(), new Promise((_, reject) =>
+                       setTimeout(() => reject(new Error('play() did not settle')), 15000))]);
                      a.pause();
                    }""",
             )
-            (harness.work_dir / "long.wav").unlink()
+            _delete(harness.work_dir / "long.wav")
             for _ in range(file_links.MAX_LINKS):
                 harness.run(_ws_request(harness, other))
             page.evaluate(
@@ -702,7 +778,7 @@ class TestContentTabFileLinks:
             page.click(".content-tab-view .content-refresh-btn")
             page.wait_for_function(loaded, timeout=30000)
             assert note.count() == 0
-            (harness.work_dir / "long.wav").unlink()
+            _delete(harness.work_dir / "long.wav")
             for _ in range(file_links.MAX_LINKS):
                 harness.run(_ws_request(harness, other))
             page.evaluate(
@@ -715,7 +791,8 @@ class TestContentTabFileLinks:
                      });
                      a.addEventListener('playing', () => { window.lostPlaying = !!a.error; });
                      a.muted = true;
-                     await a.play();
+                     await Promise.race([a.play(), new Promise((_, reject) =>
+                       setTimeout(() => reject(new Error('play() did not settle')), 15000))]);
                    }""",
             )
             toast.wait_for(timeout=30000)
@@ -729,8 +806,10 @@ class TestContentTabFileLinks:
             assert page.evaluate("window.lostPlaying") is True
             assert errors == []
         finally:
-            context.close()
-            (harness.work_dir / "long.wav").unlink(missing_ok=True)
+            try:
+                context.close()
+            finally:
+                (harness.work_dir / "long.wav").unlink(missing_ok=True)
 
     def test_relative_path_resolves_against_work_dir(
         self, browser, harness,
@@ -741,16 +820,7 @@ class TestContentTabFileLinks:
             _inject_file_link(page, "sample.py", "lnk-rel")
             page.click("#lnk-rel")
             page.wait_for_selector(".chat-tab.content-tab", timeout=30000)
-            page.wait_for_function(
-                """() => {
-                     const area = document.getElementById('content-tab-area');
-                     if (!area) return false;
-                     // Monaco renders spaces as U+00A0.
-                     const text = area.innerText.replace(/\u00a0/g, ' ');
-                     return text.includes('def greet');
-                   }""",
-                timeout=30000,
-            )
+            page.wait_for_function(_SAMPLE_CODE_SHOWN_JS, timeout=30000)
         finally:
             context.close()
 
@@ -773,20 +843,33 @@ class TestContentTabFileLinks:
         finally:
             context.close()
 
-    # Waits until the content tab shows the code AROUND *marker* (a
-    # `xNNN = NNN` line of longcode.py). Monaco virtualizes its DOM, so
-    # innerText holds only the lines near the scroll position — seeing
-    # the marker (and, when asked, NOT seeing `x1 =`, the first line)
-    # proves the view actually jumped. The pre/code fallback renders
-    # everything at once, so there the scroll offset is asserted instead.
-    _JUMPED_TO_LINE_JS = """([marker, awayFromTop]) => {
+    # Waits until the shown content tab shows the code AROUND *marker*
+    # (`xNNN`, a line of longcode.py). Monaco virtualizes its DOM, so
+    # innerText holds only the lines near the scroll position: seeing
+    # the marker and NOT seeing `x1 =`, the first line, proves the view
+    # jumped. The pre/code fallback renders every line, so there the
+    # marker's text must lie inside the pre's visible box.
+    _JUMPED_TO_LINE_JS = """marker => {
          const area = document.getElementById('content-tab-area');
          if (!area) return false;
-         const pre = area.querySelector('.content-code-fallback');
-         if (pre) return !awayFromTop || pre.scrollTop > 0;
+         const pre = [...area.querySelectorAll('.content-code-fallback')]
+           .find(p => p.getClientRects().length > 0);
+         if (pre) {
+           const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+           for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+             const at = node.data.indexOf(marker);
+             if (at < 0) continue;
+             const range = document.createRange();
+             range.setStart(node, at);
+             range.setEnd(node, at + marker.length);
+             const line = range.getBoundingClientRect();
+             const box = pre.getBoundingClientRect();
+             return line.height > 0 && line.top >= box.top && line.bottom <= box.bottom;
+           }
+           return false;
+         }
          const text = area.innerText.replace(/\\u00a0/g, ' ');
-         if (!text.includes(marker)) return false;
-         return !awayFromTop || !text.includes('x1 =');
+         return text.includes(marker) && !text.includes('x1 =');
        }"""
 
     def _write_long_file(self, harness) -> str:
@@ -807,7 +890,7 @@ class TestContentTabFileLinks:
             page.click("#lnk-jump")
             page.wait_for_selector(".chat-tab.content-tab", timeout=30000)
             page.wait_for_function(
-                self._JUMPED_TO_LINE_JS, arg=["x250 =", True], timeout=30000,
+                self._JUMPED_TO_LINE_JS, arg="x250", timeout=30000,
             )
             open_file = [f for f in sent if f.get("type") == "openFile"]
             assert open_file and open_file[-1]["line"] == 250
@@ -827,8 +910,7 @@ class TestContentTabFileLinks:
             page.click("#lnk-clamp")
             page.wait_for_selector(".chat-tab.content-tab", timeout=30000)
             page.wait_for_function(
-                self._JUMPED_TO_LINE_JS, arg=["x300 = 300", True],
-                timeout=30000,
+                self._JUMPED_TO_LINE_JS, arg="x300", timeout=30000,
             )
         finally:
             context.close()
@@ -838,64 +920,83 @@ class TestContentTabFileLinks:
     ) -> None:
         """With the Monaco CDN unreachable the pre/code fallback still
         honors the ``:NN`` suffix by scrolling to the line."""
-        context = browser.new_context(ignore_https_errors=True)
-        # Abort every CDN request so ensureMonaco() fails fast and the
+        # Every CDN request fails, so ensureMonaco() fails fast and the
         # pre/code fallback renders instead.
-        context.route(
-            "https://cdn.jsdelivr.net/**",
-            lambda route: route.abort(),
-        )
-        page = context.new_page()
+        context, page, sent = _open_page(browser, harness, abort_cdn=True)
         try:
-            goto_retrying_network_change(page, harness.base_url + "/")
-            _wait_ready(page)
             path = self._write_long_file(harness)
             _inject_file_link(page, path + ":250", "lnk-fb")
             page.click("#lnk-fb")
             page.wait_for_selector(
                 "#content-tab-area .content-code-fallback", timeout=30000,
             )
-            page.wait_for_function(
-                """() => {
-                     const pre = document.querySelector(
-                       '#content-tab-area .content-code-fallback');
-                     return pre && pre.scrollTop > 0;
-                   }""",
-                timeout=30000,
-            )
+            page.wait_for_function(self._JUMPED_TO_LINE_JS, arg="x250", timeout=30000)
         finally:
             context.close()
 
     def test_hidden_open_jumps_when_tab_shown(self, browser, harness) -> None:
         """Hiding the content tab while the code is still loading must
         not lose the jump: the pending line is revealed when the tab
-        becomes visible again."""
+        becomes visible again.  The editor's loader request is held
+        until the tab is hidden, then failed, so the code (the pre/code
+        fallback) renders behind a display:none surface."""
+        held: list = []
         context, page, sent = _open_page(browser, harness)
         try:
+            page.route("**/vs/loader.js", functools.partial(_hold_route, held))
+            # Record, when the code's fallback first attaches, whether
+            # its view was hidden then (no layout boxes).
+            page.evaluate(
+                """() => new MutationObserver((records, observer) => {
+                     const pre = document.querySelector('.content-code-fallback');
+                     if (!pre) return;
+                     window.__fallbackDrawnHidden =
+                       pre.closest('.content-tab-view').getClientRects().length === 0;
+                     observer.disconnect();
+                   }).observe(document.body, {childList: true, subtree: true})""",
+            )
             path = self._write_long_file(harness)
             _inject_file_link(page, path + ":250", "lnk-bg")
             page.click("#lnk-bg")
             page.wait_for_selector(_ACTIVE_CONTENT_TAB, timeout=30000)
-            # Hide the content tab immediately by opening another file
-            # over it in the content pane (the chat pane stays; a
-            # content tab is never swapped out for the chat in the
-            # split layout) — the editor then loads (or already loaded)
-            # behind a display:none surface.
+            # Hide the content tab by opening another file over it in
+            # the content pane (the chat pane stays; a content tab is
+            # never swapped out for the chat in the split layout).
             _inject_file_link(page, str(harness.work_dir / "page.html"), "lnk-bg-2")
             page.click("#lnk-bg-2")
             page.wait_for_selector(
                 "#content-tab-list .chat-tab.content-tab.active:has-text('page.html')",
                 timeout=30000,
             )
-            page.wait_for_timeout(2000)
+            deadline = time.monotonic() + 30
+            while not held:
+                assert time.monotonic() < deadline, "the editor loader was never requested"
+                page.wait_for_timeout(50)
+            code_tab = page.locator(
+                "#content-tab-list .chat-tab.content-tab:has-text('longcode.py')",
+            )
+            code_view = page.locator(
+                f"#content-tab-area .content-tab-view"
+                f"[data-tab-id='{code_tab.get_attribute('data-tab-id')}']",
+            )
+            assert code_view.is_hidden()
+            held.pop().abort()
+            code_view.locator(".content-code-fallback").wait_for(
+                state="attached", timeout=30000,
+            )
+            # ensureMonaco's own 10 s timeout can render the fallback
+            # before the loader is failed; either way it must have been
+            # drawn behind the hidden surface.
+            assert page.evaluate("() => window.__fallbackDrawnHidden") is True
+            assert code_view.is_hidden()
             page.click(
                 "#content-tab-list .chat-tab.content-tab:has-text('longcode.py')"
                 " .chat-tab-label",
             )
-            page.wait_for_function(
-                self._JUMPED_TO_LINE_JS, arg=["x250 =", True], timeout=30000,
-            )
+            page.wait_for_function(self._JUMPED_TO_LINE_JS, arg="x250", timeout=30000)
         finally:
+            while held:
+                held.pop().abort()
             context.close()
 
     def test_clicking_same_link_twice_reuses_tab(

@@ -11,7 +11,7 @@ with Claude Code compatibility: a *skill* is a directory containing a
 efficiency:
 
 1. **Catalog** — only each skill's name and description are embedded in
-   the ``skill`` tool's description (~50-100 tokens per skill).
+   the ``skill`` tool's definition (~50-100 tokens per skill).
 2. **Instructions** — the full ``SKILL.md`` body is loaded into context
    only when the agent activates the skill by calling the tool.
 3. **Resources** — bundled files (``scripts/``, ``references/``,
@@ -34,6 +34,15 @@ Discovery paths (low → high precedence; later wins on a name clash):
 * ``<work_dir>/.claude/skills/``, ``<work_dir>/.agents/skills/``, and
   ``<work_dir>/.kiss/skills/`` — project skills (override user skills).
 
+A skills folder of the user's or of the project that another user of
+this machine can write
+(:func:`kiss.agents.sorcar.project_files.others_write`) holds no skill
+of the caller's: whoever wrote one would instruct the caller's tasks.
+It is not read, so its skills are in no catalog, replace no skill and
+cannot be activated, and :func:`skill_refusals` says so.  The question
+is put before a reading and once more after it, so what was read of a
+folder that became somebody else's to write meanwhile is dropped.
+
 Pattern-based permissions control which skills the agent may load.  The
 ``skill_permissions`` key in ``$KISS_HOME/config.json`` maps wildcard
 patterns to ``"allow"`` or ``"deny"`` (e.g. ``{"*": "allow",
@@ -46,6 +55,7 @@ from __future__ import annotations
 
 import errno
 import fnmatch
+import io
 import logging
 import os
 import re
@@ -58,9 +68,11 @@ from xml.sax.saxutils import escape as xml_escape
 
 import yaml
 
+from kiss.agents.sorcar import project_files
 from kiss.agents.sorcar.useful_tools import _open_regular, _unstopped
 from kiss.core import guest
 from kiss.core.config import machine_home
+from kiss.core.tool_schema import tool_schema
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +100,9 @@ _MAX_FLOW_DEPTH = 32
 #: The characters of a frontmatter block that one step of a
 #: :class:`ReadBudget` pays for (of a package's TOML and JSON files too).
 _PARSED_CHARS_PER_STEP = 8
+
+#: The characters of a description, as the Agent Skills standard caps one.
+_MAX_DESCRIPTION = 1024
 
 
 @dataclass
@@ -174,7 +189,7 @@ class _FrontmatterLoader(yaml.SafeLoader):
 
 
 @_unstopped
-def _read_regular_file(path: Path, work_dir: str = "") -> str:
+def _read_regular_file(path: Path, work_dir: str = "", limit: int = -1) -> str:
     """Return the UTF-8 text of *path*, which must be a regular file.
 
     ``Path.read_text`` on a FIFO (or a device) named ``SKILL.md``
@@ -190,17 +205,25 @@ def _read_regular_file(path: Path, work_dir: str = "") -> str:
         path: The file to read.
         work_dir: The work folder the read is one of, for a guest of the
             machine (:func:`_guest_work_dir`); ``""`` for none.
+        limit: The most bytes the file may have, counted as it is
+            read, so a file replaced or grown since a look at its size
+            is bounded too; negative for no limit.
 
     Raises:
-        OSError: *path* is missing, unreadable or not a regular file
-            (``PermissionError`` for one a guest may not read).
+        OSError: *path* is missing, unreadable, not a regular file
+            (``PermissionError`` for one a guest may not read) or
+            longer than *limit*.
         UnicodeDecodeError: The content is not UTF-8.
     """
     fd = _open_regular(path, os.O_RDONLY, work_dir)
     if fd is None:
         raise OSError(errno.EINVAL, "not a regular file", str(path))
-    with open(fd, encoding="utf-8-sig") as file:
-        return file.read()
+    with open(fd, "rb") as file:
+        data = file.read(limit + 1 if limit >= 0 else -1)
+    if len(data) > limit >= 0:
+        raise OSError(errno.EFBIG, f"longer than {limit} bytes", str(path))
+    # Decoded as a text-mode read of the file decodes it: line ends made "\n".
+    return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig").read()
 
 
 def _frontmatter_block(text: str) -> re.Match[str] | None:
@@ -218,7 +241,7 @@ def _frontmatter_block(text: str) -> re.Match[str] | None:
 
 
 def parse_frontmatter(
-    path: Path, budget: ReadBudget | None = None, work_dir: str = "",
+    path: Path, budget: ReadBudget | None = None, work_dir: str = "", limit: int = -1,
 ) -> tuple[dict[str, Any], str] | None:
     """Read *path* and split its YAML frontmatter from the Markdown body.
 
@@ -229,16 +252,18 @@ def parse_frontmatter(
             block that needs more than it has is empty metadata.
         work_dir: The work folder the read is one of, for a guest of the
             machine (:func:`_guest_work_dir`); ``""`` for none.
+        limit: The most bytes the file may have (:func:`_read_regular_file`);
+            negative for no limit.
 
     Returns:
         A ``(meta, body)`` pair — *meta* is the frontmatter mapping
         (empty when the block is absent, malformed YAML, or not a
         mapping) and *body* is the text after the frontmatter block
         (the whole text when no block is present) — or ``None`` when
-        the file is unreadable.
+        the file is unreadable or longer than *limit*.
     """
     try:
-        text = _read_regular_file(path, work_dir)
+        text = _read_regular_file(path, work_dir, limit)
     except (OSError, UnicodeDecodeError):
         logger.debug("unreadable definition file: %s", path, exc_info=True)
         return None
@@ -274,7 +299,7 @@ def collapse_whitespace(value: object) -> str:
 
     A YAML block scalar may span lines; the one-line
     ``<available_skills>`` catalog embedded in the ``skill`` tool's
-    description requires single-line strings.
+    definition requires single-line strings.
 
     Args:
         value: Any value; ``None``/falsy becomes ``""``.
@@ -406,6 +431,68 @@ def _guest_work_dir(source: str, work_dir: str) -> str:
     return work_dir if source.endswith("project") else ""
 
 
+_AS_OWN = ", and a skill there would instruct your tasks as a skill of your own does."
+"""Why a skill that another user can write is not loaded."""
+_NOT_LOADED = "The skills of {path} were not loaded: " + project_files.OTHERS_WRITE + _AS_OWN
+"""What is said of a skills folder that another user can write."""
+_LINK_NOT_LOADED = (
+    "The skill {name} of {path} was not loaded: " + project_files.OTHERS_WRITE + _AS_OWN
+)
+"""What is said of a skill that a link leads to such a place for."""
+
+
+def _others_link(source: str, skill_md: Path) -> bool:
+    """Whether a link leads to the skill *skill_md* of *source*, to where another user can write.
+
+    A skills folder of the user's or of the project is asked about
+    before anything of it is read
+    (:func:`kiss.agents.sorcar.project_files.others_write`), and the
+    answer holds for every skill of it that no link leads out of the
+    folder for.  One that is a link, or whose folder is one, is asked
+    about by itself, before it is read and after.  The skills that come
+    installed are the machine's: none of them is asked about.
+    """
+    return (
+        source != "bundled"
+        and (skill_md.parent.is_symlink() or skill_md.is_symlink())
+        and project_files.others_write(str(skill_md))
+    )
+
+
+def _others_part(skill: Skill) -> bool:
+    """Whether a link leads to the file of the package part *skill*, to where others can write.
+
+    The folder of the installed packages is lent to nobody, and a
+    package that a link leads out of it for is asked about before it
+    is read (:func:`~kiss.agents.sorcar.packages.package_skills`).  A
+    file of a package may be such a link by itself, and the folder a
+    link leads to may be handed on while the package is read, so each
+    part is asked about once it was read
+    (:func:`kiss.agents.sorcar.project_files.others_write_by_link`).
+    """
+    if not project_files.others_write_by_link(skill.path):
+        return False
+    led = project_files.OTHERS_WRITE.format(folder=project_files.LINKED)
+    logger.debug("no part %s of the %s in %s: %s", skill.name, skill.source, skill.root, led)
+    return True
+
+
+def _others_skill(skill: Skill, work_dir: str) -> bool:
+    """Whether another user can write the skill *skill* found from *work_dir*, or could before.
+
+    What :func:`discover_skills` asks about a skills folder, about a
+    link to a skill and about a part of a package, asked of one skill
+    after it was read: a yes means that somebody else may have written
+    what the reading took.
+    """
+    if skill.root:
+        return _others_part(skill)
+    root = skill_dirs(work_dir).get(skill.source)
+    return root is not None and (
+        project_files.others_write(str(root)) or _others_link(skill.source, Path(skill.path))
+    )
+
+
 def _description(raw: object, body: str) -> str:
     """Return a definition's one-line description: *raw*, else the first paragraph of *body*.
 
@@ -415,7 +502,9 @@ def _description(raw: object, body: str) -> str:
         body: The definition's text.
 
     Returns:
-        The description, ``""`` when the definition has neither.
+        The description, cut to :data:`_MAX_DESCRIPTION` characters (the
+        catalog every request to a model carries holds it); ``""`` when
+        the definition has neither.
     """
     # A scalar only: an alias tree (lists sharing lists) is a few hundred
     # bytes of YAML and gigabytes as text.  A scalar with no text counts
@@ -425,7 +514,8 @@ def _description(raw: object, body: str) -> str:
         description = "" if isinstance(raw, (list, dict, set)) else collapse_whitespace(raw)
     except ValueError:
         description = ""
-    return description or collapse_whitespace(body.strip().split("\n\n", 1)[0])
+    description = description or collapse_whitespace(body.strip().split("\n\n", 1)[0])
+    return description[:_MAX_DESCRIPTION]
 
 
 def _parse_skill_file(path: Path, name: str, source: str, work_dir: str = "") -> Skill | None:
@@ -467,15 +557,24 @@ def _parse_skill_file(path: Path, name: str, source: str, work_dir: str = "") ->
 def _load_skill_files(
     root: Path, pattern: str, name_of: Callable[[Path], str], source: str, work_dir: str = "",
 ) -> dict[str, Skill]:
-    """Parse every ``SKILL.md`` matching *pattern* under *root*, named by *name_of*."""
+    """Parse every ``SKILL.md`` matching *pattern* under *root*, named by *name_of*.
+
+    A skill that a link leads elsewhere for is asked about before it is
+    read, and once more when all were read (:func:`_others_link`).
+    """
     skills: dict[str, Skill] = {}
     if not root.is_dir():
         return skills
     for skill_md in sorted(root.glob(pattern)):
+        if _others_link(source, skill_md):
+            continue
         skill = _parse_skill_file(skill_md, name_of(skill_md), source, work_dir)
         if skill is not None:
             skills[skill.name] = skill
-    return skills
+    return {
+        name: skill for name, skill in skills.items()
+        if not _others_link(source, Path(skill.path))
+    }
 
 
 def _dir_skill_name(skill_md: Path) -> str:
@@ -567,6 +666,17 @@ def discover_skills(work_dir: str) -> dict[str, Skill]:
     project skills: ``~/.kiss`` is the stock brand's global home, whose
     live counterpart is :func:`user_skills_dir`.
 
+    A directory of the user's or of the project that another user of
+    this machine can write is not read
+    (:func:`kiss.agents.sorcar.project_files.others_write`), and a skill
+    that a link leads to such a place for is not either
+    (:func:`_others_link`): a skill of the same name from an earlier
+    directory stays.  The question is "can they, or could they before",
+    so a directory that gave skills is asked about once more after it
+    was read, and its skills are dropped when it became somebody else's
+    to write meanwhile.  :func:`skill_refusals` says which.  A part of
+    a package is asked about after it was read too (:func:`_others_part`).
+
     Skills denied by the ``skill_permissions`` config rules are
     excluded entirely (hidden from the catalog rather than blocked at
     activation time).
@@ -581,9 +691,15 @@ def discover_skills(work_dir: str) -> dict[str, Skill]:
     from kiss.agents.sorcar.packages import package_skills
 
     skills = _load_bundled_skills(bundled_skills_dir())
-    skills.update(package_skills())
+    skills.update(
+        (name, part) for name, part in package_skills().items() if not _others_part(part)
+    )
     for source, root in skill_dirs(work_dir).items():
-        skills.update(_load_skills_dir(root, source, _guest_work_dir(source, work_dir)))
+        if project_files.others_write(str(root)):
+            continue
+        found = _load_skills_dir(root, source, _guest_work_dir(source, work_dir))
+        if found and not project_files.others_write(str(root)):
+            skills.update(found)
     rules = load_permission_rules("skill_permissions")
     if rules:
         skills = {
@@ -592,6 +708,102 @@ def discover_skills(work_dir: str) -> dict[str, Skill]:
             if skill_permission(name, rules) == "allow"
         }
     return skills
+
+
+def skill_refusals(work_dir: str) -> list[str]:
+    """Return which skills of the user's folders and of *work_dir*'s were not loaded, to be read.
+
+    A sentence for each skills directory that :func:`discover_skills`
+    does not read because another user of this machine can write it,
+    and for each skill of another directory that a link leads to such a
+    place for.  Each names the folder.  Nothing of a refused directory
+    is read for it.  A guest of the machine is told of the project's
+    directories only: the others are the owner's, which no guest reads.
+    Of a directory that is not there nothing is said (:func:`_is_there`).
+
+    Args:
+        work_dir: The project directory.
+
+    Returns:
+        The sentences; none on a machine of one user, and none where
+        nobody but the caller can write.
+    """
+    told: list[str] = []
+    for source, root in skill_dirs(work_dir).items():
+        if guest.active() and not source.endswith("project"):
+            continue
+        if not project_files.others_write(str(root)):
+            told += _link_refusals(source, root)
+        elif _is_there(root, work_dir):
+            told.append(_NOT_LOADED.format(path=root, folder=_place(root)))
+    return told
+
+
+def user_skill_refusal(name: str) -> str:
+    """Return why a skill *name* of the caller's own skills folder is not loaded, ``""`` if it is.
+
+    The sentence of :func:`skill_refusals` for that folder
+    (:func:`user_skills_dir`), or for a link in the skill's place, with
+    no look at whether the folder or the skill is there: what is asked
+    before a skill is put there.
+
+    Args:
+        name: The skill's name, the name of its folder.
+    """
+    root = user_skills_dir()
+    if project_files.others_write(str(root)):
+        return _NOT_LOADED.format(path=root, folder=_place(root))
+    if _others_link("user", root / name / "SKILL.md"):
+        return _LINK_NOT_LOADED.format(name=name, path=root, folder=project_files.LINKED)
+    return ""
+
+
+def _is_there(root: Path, work_dir: str) -> bool:
+    """Whether there is something at the skills folder *root*, as far as the caller is to know.
+
+    A link there counts and is not followed.  A guest of the machine is
+    told so only where the folder that holds *root* is one they may
+    read with *work_dir* as the work folder
+    (:func:`kiss.core.guest.open_file`): a link they put in that
+    folder's place tells them nothing of what there is where it leads.
+    """
+    if not guest.active():
+        return os.path.lexists(root)
+    try:
+        holder = guest.open_file(root.parent, os.O_RDONLY | os.O_DIRECTORY, work_dir)
+    except (OSError, guest.Refused):
+        return False
+    try:
+        os.lstat(root.name, dir_fd=holder)
+    except OSError:
+        return False
+    finally:
+        os.close(holder)
+    return True
+
+
+def _place(root: Path) -> str:
+    """Return what a sentence calls the place of the skills folder *root* that others can write."""
+    led = os.path.realpath(root) != os.path.abspath(root)
+    return project_files.LINKED if led else "that folder"
+
+
+def _link_refusals(source: str, root: Path) -> list[str]:
+    """Return a sentence for each skill of the folder *root* that :func:`_others_link` holds for.
+
+    A folder of *root* that is a link is asked about without a look at
+    what it leads to: whether a skill is there is not the caller's to
+    learn from a sentence.
+    """
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    return [
+        _LINK_NOT_LOADED.format(name=name, path=root, folder=project_files.LINKED)
+        for name in names
+        if _others_link(source, root / name / "SKILL.md")
+    ]
 
 
 def _catalog_xml(skills: dict[str, Skill]) -> str:
@@ -768,17 +980,19 @@ def load_skill_content(skill: Skill, work_dir: str = "") -> str:
         the file has become unreadable.
     """
     # Imported here: ``packages`` imports this module.
-    from kiss.agents.sorcar.packages import load_part, substitute
+    from kiss.agents.sorcar.packages import _texts, load_part, substitute
 
     if skill.part != "skill":
         return load_part(skill, work_dir)
     guest_dir = _guest_work_dir(skill.source, work_dir)
-    parsed = parse_frontmatter(Path(skill.path), work_dir=guest_dir)
-    if parsed is None:
+    if skill.root:  # a package's: read as the package installed now lists it
+        texts = _texts(skill)
+        body = substitute(skill, texts[0].strip(), work_dir) if texts else None
+    else:
+        parsed = parse_frontmatter(Path(skill.path), work_dir=guest_dir)
+        body = None if parsed is None else parsed[1].strip()
+    if body is None:
         return f"Error: skill file is no longer readable: {skill.path}"
-    body = parsed[1].strip()
-    if skill.root:
-        body = substitute(skill, body, work_dir)
     skill_dir = skill.directory
     parts = [body, ""]
     parts.append(f"Skill directory: {skill_dir}")
@@ -800,10 +1014,27 @@ def make_skill_tool(work_dir: str, agent: Any = None) -> Callable[[str], str] | 
     """Build the ``skill`` tool for the agent running in *work_dir*.
 
     The available skills are embedded — name and description only — in
-    the tool's docstring, so the agent can choose a relevant skill
-    without paying the token cost of every skill's full instructions
-    (progressive disclosure).  Calling the tool loads the named skill's
-    complete ``SKILL.md`` body.
+    the description of the tool's ``name`` parameter, so the agent can
+    choose a relevant skill without paying the token cost of every
+    skill's full instructions (progressive disclosure).  Calling the
+    tool loads the named skill's complete ``SKILL.md`` body.
+
+    The tool declares its schema: a derived one carries the first line
+    of the docstring only, which left the list out of every request.
+    The list is not in the description of the tool itself, which some
+    OpenAI models reject past 1024 characters.
+
+    The catalog is the one of the task's set-up.  A folder that becomes
+    another user's to write while the task runs keeps its rows there,
+    read while it was the caller's alone; a call asks again, before it
+    reads the skill (:func:`discover_skills`) and after
+    (:func:`_others_skill`), so none of them is activated any more.
+    The answer to a name that is no skill's begins with what was not
+    loaded (:func:`skill_refusals`) and ends, as before, with the names
+    of the skills there are.  A skill that became somebody else's to
+    write while the call read it is answered that way too; the names
+    are then those of a discovery after it, where a skill of the same
+    name from another folder may be among them for the next call.
 
     Args:
         work_dir: The project directory whose skills to expose.
@@ -831,28 +1062,39 @@ def make_skill_tool(work_dir: str, agent: Any = None) -> Callable[[str], str] | 
         current_dir = str(live) if live else work_dir
         current = discover_skills(current_dir)
         found = current.get(name)
-        if found is None:
-            available = ", ".join(sorted(current)) or "(none)"
-            return (
-                f"Error: unknown or unavailable skill {name!r}. "
-                f"Available skills: {available}"
-            )
-        return load_skill_content(found, current_dir)
+        if found is not None:
+            content = load_skill_content(found, current_dir)
+            if not _others_skill(found, current_dir):
+                return content
+            current = discover_skills(current_dir)
+        available = ", ".join(sorted(current)) or "(none)"
+        unknown = f"Error: unknown or unavailable skill {name!r}. Available skills: {available}"
+        return "\n".join((*skill_refusals(current_dir), unknown))
 
-    skill.__doc__ = (
-        "Load a skill's full instructions into the conversation.\n\n"
+    purpose = (
+        "Load a skill's full instructions into the conversation. "
         "Skills provide specialized instructions for specific tasks. "
-        "When the current task matches a skill's description below, "
-        "call this tool with the skill's name to load its complete "
-        "SKILL.md instructions before proceeding. Bundled resource "
-        "files listed in the result can be read or executed on demand "
-        "with the file and bash tools.\n\n"
-        f"{_catalog_xml(skills)}\n\n"
-        "Args:\n"
-        "    name: The name of the skill to load, exactly as listed in "
-        "available_skills.\n\n"
+        "When the current task matches the description of a skill in "
+        "available_skills (listed for the name parameter), call this "
+        "tool with that skill's name to load its complete SKILL.md "
+        "instructions before proceeding. Bundled resource files listed "
+        "in the result can be read or executed on demand with the file "
+        "and bash tools."
+    )
+    name_doc = (
+        "The name of the skill to load, exactly as listed in "
+        f"available_skills:\n{_catalog_xml(skills)}"
+    )
+    skill.__doc__ = (
+        f"{purpose}\n\n"
+        f"Args:\n    name: {name_doc}\n\n"
         "Returns:\n"
         "    The skill's full instructions, its directory, and a "
         "listing of its bundled resource files."
     )
-    return skill
+    parameters = {
+        "type": "object",
+        "properties": {"name": {"type": "string", "description": name_doc}},
+        "required": ["name"],
+    }
+    return tool_schema(parameters, description=purpose)(skill)

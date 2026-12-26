@@ -20,7 +20,6 @@ import pytest
 import kiss.core.models as models_pkg
 from kiss.core.models.model import (
     Attachment,
-    Model,
     _build_text_based_tools_prompt,
     _parse_text_based_tool_calls,
     _python_type_to_json_schema,
@@ -40,31 +39,7 @@ from kiss.core.models.model_info import (
     model,
     openai_compatible_provider_for_base_url,
 )
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
-
-
-class _ConcreteModel(Model):
-    """Minimal concrete Model used to exercise base-class helpers."""
-
-    def initialize(self, prompt: str, attachments: list[Attachment] | None = None) -> None:
-        """Store the prompt as the first user message."""
-        self.conversation = [{"role": "user", "content": prompt}]
-
-    def generate(self) -> tuple[str, Any]:
-        """Not used in these offline tests."""
-        raise NotImplementedError
-
-    def generate_and_process_with_tools(self, function_map, tools_schema=None):
-        """Not used in these offline tests."""
-        raise NotImplementedError
-
-    def extract_input_output_token_counts_from_response(self, response):
-        """Not used in these offline tests."""
-        raise NotImplementedError
-
-    def get_embedding(self, text: str, embedding_model: str | None = None) -> list[float]:
-        """Not used in these offline tests."""
-        raise NotImplementedError
+from kiss.tests.core.models.test_simplify_models_regr_oai import make_v1
 
 
 def _sample_tool(path: str, count: int = 3, tags: list[str] | None = None) -> str:
@@ -351,18 +326,28 @@ def test_parse_text_based_tool_calls() -> None:
 
 
 def test_build_text_based_tools_prompt() -> None:
-    """The tools prompt lists each tool with its params and first doc line."""
+    """The tools prompt lists each tool with its params and first doc line.
+
+    This module's annotations are runtime objects: a generic keeps its
+    arguments (``list[str].__name__`` is the bare ``list``).
+    """
+
+    def submit(items: list[dict[str, int]]) -> None:
+        """Submit items."""
+
     assert _build_text_based_tools_prompt({}) == ""
-    prompt = _build_text_based_tools_prompt({"_sample_tool": _sample_tool})
+    prompt = _build_text_based_tools_prompt({"_sample_tool": _sample_tool, "submit": submit})
     assert "**_sample_tool**: Read a file." in prompt
     assert "- path (str)" in prompt
     assert "- count (int)" in prompt
+    assert "- tags (list[str] | None)" in prompt
+    assert "- items (list[dict[str, int]])" in prompt
     assert '"tool_calls"' in prompt
 
 
 def test_function_to_openai_tool_schema() -> None:
     """Signatures + docstrings convert to a full OpenAI tool schema."""
-    m = _ConcreteModel("m")
+    m = make_v1()
     schema = m._build_openai_tools_schema({"_sample_tool": _sample_tool})
     assert len(schema) == 1
     fn = schema[0]["function"]
@@ -400,7 +385,7 @@ def test_bare_collection_annotations_are_advertised_as_object_and_array() -> Non
         """
         return f"{payload.get('id')}:{len(rows)}"
 
-    props = _ConcreteModel("m")._function_to_openai_tool(accept)["function"]["parameters"][
+    props = make_v1()._function_to_openai_tool(accept)["function"]["parameters"][
         "properties"
     ]
     assert props["payload"] == {"type": "object", "description": "The record."}
@@ -424,7 +409,7 @@ def test_variadic_parameters_are_not_advertised_as_arguments() -> None:
         """
         return query
 
-    parameters = _ConcreteModel("m")._function_to_openai_tool(search)["function"]["parameters"]
+    parameters = make_v1()._function_to_openai_tool(search)["function"]["parameters"]
     assert list(parameters["properties"]) == ["query", "limit"]
     assert parameters["required"] == ["query"]
     prompt = _build_text_based_tools_prompt({"search": search})
@@ -460,7 +445,7 @@ def test_function_to_openai_tool_resolves_pep563_string_annotations() -> None:
         "ratio": "float",
         "return": "str",
     }
-    m = _ConcreteModel("m")
+    m = make_v1()
     props = m._function_to_openai_tool(pep563_tool)["function"]["parameters"]["properties"]
     assert props["path"]["type"] == "string"
     assert props["count"]["type"] == "integer"
@@ -504,7 +489,7 @@ def test_python_type_to_json_schema_variants() -> None:
 
 def test_add_message_and_usage_info() -> None:
     """Usage info is appended to user messages and tool results only."""
-    m = _ConcreteModel("m")
+    m = make_v1()
     m.add_message_to_conversation("assistant", "hi")
     assert m.conversation[-1] == {"role": "assistant", "content": "hi"}
     m.set_usage_info_for_messages("[usage: 42]")
@@ -516,7 +501,7 @@ def test_add_message_and_usage_info() -> None:
 
 def test_tool_call_id_matching_and_results() -> None:
     """Tool results attach to the last assistant message's tool_call ids."""
-    m = _ConcreteModel("m")
+    m = make_v1()
     m.initialize("go")
     m.add_message_to_conversation("assistant", "calling")
     m._replace_last_assistant_with_tool_calls(
@@ -544,7 +529,7 @@ def test_tool_call_id_matching_and_results() -> None:
 
 def test_find_tool_calls_from_responses_items() -> None:
     """Trailing Responses-API function_call items are recognized, answered ones skipped."""
-    m = _ConcreteModel("m")
+    m = make_v1()
     m.conversation = [
         {"role": "user", "content": "go"},
         {"type": "reasoning", "summary": []},
@@ -591,6 +576,18 @@ def test_responses_items_to_chat_messages() -> None:
     }
     assert out[2] == {"role": "tool", "tool_call_id": "c1", "content": "res"}
     assert out[3] == {"role": "assistant", "content": "already chat format"}
+
+    # Consecutive calls join one assistant message; the caller's message and
+    # its list are left as they were.
+    theirs = {"role": "assistant", "content": "", "tool_calls": [{"id": "c0"}]}
+    calls = [{"type": "function_call", "call_id": f"c{n}", "name": "f"} for n in (1, 2, 3)]
+    first, tool, second = responses_items_to_chat_messages(
+        [theirs, *calls, {"type": "function_call_output", "call_id": "c1"}, *calls[:2]]
+    )
+    assert [call["id"] for call in first["tool_calls"]] == ["c0", "c1", "c2", "c3"]
+    assert theirs == {"role": "assistant", "content": "", "tool_calls": [{"id": "c0"}]}
+    assert tool["role"] == "tool"
+    assert [call["id"] for call in second["tool_calls"]] == ["c1", "c2"]
 
 
 def test_binary_attachment_roundtrip() -> None:

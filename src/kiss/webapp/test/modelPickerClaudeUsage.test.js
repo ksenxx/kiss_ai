@@ -27,6 +27,7 @@ const {
   click,
   byId,
   ofType,
+  pickModel: pick,
 } = require('./simplify2_harness');
 const {MACHINES} = require('./settings_helpers');
 const {test, report} = require('./ui_antipattern_harness').makeRunner();
@@ -163,7 +164,8 @@ function usagePage(model) {
     },
     sourceUrl: 'ccusage-main.js',
   });
-  send(page.win, {type: 'models', models: MODEL_LIST, selected: model});
+  // Each page its own records: the page counts a pick in them.
+  send(page.win, {type: 'models', models: MODEL_LIST.map(m => ({...m})), selected: model});
   return {win: page.win, posted: page.posted, timers, time};
 }
 
@@ -204,20 +206,6 @@ function asks(posted, from) {
   return ofType(posted.slice(from), 'getClaudeCodeUsage').map(m =>
     'machine' in m ? m.machine : '(this daemon)',
   );
-}
-
-/** Open the picker and click *model*. */
-function pick(win, model) {
-  click(win, byId(win, 'model-btn'));
-  const item = Array.from(
-    win.document.querySelectorAll('#model-list .model-item'),
-  ).find(
-    el =>
-      el.querySelector('.model-item-name').textContent.replace(/\u200e/g, '') ===
-      model,
-  );
-  assert.ok(item, 'the picker offers ' + model);
-  click(win, item);
 }
 
 /**
@@ -379,7 +367,7 @@ async function main() {
       type: 'models',
       forwarded: true,
       machine: 'gpu-box',
-      models: MODEL_LIST,
+      models: MODEL_LIST.map(m => ({...m})),
       selected: 'cc/sonnet',
     });
     const from = posted.length;
@@ -517,7 +505,7 @@ async function main() {
       type: 'models',
       forwarded: true,
       machine: 'gpu-box',
-      models: MODEL_LIST,
+      models: MODEL_LIST.map(m => ({...m})),
       selected: 'cc/sonnet',
     });
     assert.strictEqual(

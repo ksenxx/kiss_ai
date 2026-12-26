@@ -27,7 +27,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -36,13 +35,14 @@ from kiss.core.memoryfield.index import hashed_embedding
 from kiss.core.memoryfield.tools import MemoryTools
 from kiss.tests.lock_injection import ignore_thread_interrupt, inject
 
-EMBED_SECONDS = 1.0
-STOP_AFTER_SECONDS = 0.3
+EMBEDDING = threading.Event()
+RELEASE = threading.Event()
 
 
-def slow_embedding(text: str) -> list[float]:
-    """The offline hashed embedding, as slow as one network request per text."""
-    time.sleep(EMBED_SECONDS)
+def held_embedding(text: str) -> list[float]:
+    """The offline hashed embedding: signals :data:`EMBEDDING`, then waits for :data:`RELEASE`."""
+    EMBEDDING.set()
+    RELEASE.wait(60)
     return hashed_embedding(text)
 
 
@@ -53,11 +53,10 @@ def _pool_threads() -> list[str]:
     ]
 
 
-def run_child() -> None:
-    """Stop a first-time search during its sync, wait out the abandoned worker, report."""
+def run_child(root: str) -> None:
+    """Stop a first search inside its sync's embedding, wait out the abandoned worker, report."""
     threading.excepthook = ignore_thread_interrupt
-    root = Path(tempfile.mkdtemp(prefix="kiss-abandoned-search-"))
-    tools = MemoryTools(root / "memory", embed=slow_embedding)
+    tools = MemoryTools(Path(root) / "memory", embed=held_embedding)
     tools.memory.write("page", "a page the first search has to embed")
     outcome: list[object] = []
 
@@ -69,11 +68,13 @@ def run_child() -> None:
 
     worker = threading.Thread(target=call, daemon=True)
     worker.start()
-    time.sleep(STOP_AFTER_SECONDS)
-    assert worker.is_alive(), "the search finished before the stop"
-    assert inject(worker) == 1
-    worker.join(5.0)
-    assert not worker.is_alive(), "the stop did not land while the sync ran"
+    try:
+        assert EMBEDDING.wait(30), "the search never started embedding"
+        assert inject(worker) == 1
+        worker.join(5.0)
+        assert not worker.is_alive(), "the stop did not land while the sync ran"
+    finally:
+        RELEASE.set()
     assert isinstance(outcome[0], KeyboardInterrupt), outcome
     # The abandoned pool workers finish their embedding and exit.
     deadline = time.monotonic() + 20.0
@@ -82,10 +83,16 @@ def run_child() -> None:
     print(json.dumps({"pool_threads": _pool_threads(), "numpy_imported": "numpy" in sys.modules}))
 
 
-def test_a_stopped_search_does_not_search_after_its_sync() -> None:
+def test_a_stopped_search_does_not_search_after_its_sync(tmp_path: Path) -> None:
+    # Imported here: the child imports this module, and the conftest imports numpy.
+    from kiss.tests.conftest import source_pinned_env
+
     completed = subprocess.run(
-        [sys.executable, "-c", f"import {__name__} as m; m.run_child()"],
-        capture_output=True, text=True, timeout=120, check=False,
+        [
+            sys.executable, "-c", f"import sys, {__name__} as m; m.run_child(sys.argv[1])",
+            str(tmp_path),
+        ],
+        capture_output=True, text=True, timeout=120, check=False, env=source_pinned_env(),
     )
     assert completed.returncode == 0, completed.stderr
     report = json.loads(completed.stdout.strip().splitlines()[-1])

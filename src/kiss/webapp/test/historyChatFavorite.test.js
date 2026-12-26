@@ -15,10 +15,8 @@
 
 const assert = require('assert');
 const {
-  send,
   click,
   sleep,
-  stubRaf,
   ofType,
   plain,
   byId,
@@ -27,27 +25,15 @@ const {
 const {
   sendHistory,
   makeRow,
-  openChatsPage,
+  openFrozenChatsPage: openPage,
+  refreshHistory: refresh,
+  passOptimisticBound,
   chatHeader,
   chatTabs,
   rowByTitle,
   visibleTitles,
   pressFilterOption,
-  freezeClock,
 } = require('./history_helpers');
-
-const FROZEN_NOW_MS = 1_700_500_000_000;
-
-// The page's clock stands still: a click's star is shielded from stale
-// refetches for 10 s of it, so a stalled run must not let the host's
-// clock end the shield between a click and the reply that follows it
-// (the bound scenarios move the clock themselves).
-function openPage() {
-  return openChatsPage(win => {
-    stubRaf(win);
-    freezeClock(win, FROZEN_NOW_MS);
-  });
-}
 
 /** A finished row of chat `chat` titled `title`; `extra` on top. */
 function row(chat, title, extra) {
@@ -86,12 +72,6 @@ function writes(posted) {
   return plain(ofType(posted, 'setChatFavorite'));
 }
 
-/** Answer a `tasks_updated` nudge's refetch with `sessions`. */
-function refresh(win, posted, sessions) {
-  send(win, {type: 'tasks_updated'});
-  sendHistory(win, posted, sessions);
-}
-
 function testTheHeaderStarShowsTheChatsStar() {
   const {win, posted} = openPage();
   // B's row comes from a daemon that does not send the field yet; the
@@ -103,17 +83,27 @@ function testTheHeaderStarShowsTheChatsStar() {
     row('', 'loose'),
   ]);
   assert.ok(lit(win, 'A'), 'a starred chat shows a lit star');
-  assert.strictEqual(star(win, 'A').getAttribute('aria-label'), 'Unfavourite chat');
+  assert.strictEqual(
+    star(win, 'A').getAttribute('aria-label'),
+    'Unfavourite chat',
+  );
   assert.strictEqual(star(win, 'A').dataset.tooltip, 'Unfavourite chat');
   assert.ok(!lit(win, 'B'), 'an unstarred chat shows an unlit star');
-  assert.strictEqual(star(win, 'B').getAttribute('aria-label'), 'Favourite chat');
+  assert.strictEqual(
+    star(win, 'B').getAttribute('aria-label'),
+    'Favourite chat',
+  );
   assert.strictEqual(star(win, 'B').dataset.tooltip, 'Favourite chat');
   assert.notStrictEqual(
     star(win, 'A').innerHTML,
     star(win, 'B').innerHTML,
     'the lit star is the filled icon',
   );
-  assert.strictEqual(star(win, ''), null, 'a row of no chat has no chat to star');
+  assert.strictEqual(
+    star(win, ''),
+    null,
+    'a row of no chat has no chat to star',
+  );
   assert.deepStrictEqual(chatFlags(win, ['a2', 'a1', 'b1', 'loose']), [
     '1',
     '1',
@@ -147,12 +137,20 @@ function testAClickStarsTheChatAtOnce() {
     ['1', '1', '0'],
     "the chat's rows, and only they, are a starred chat's",
   );
-  assert.strictEqual(chatTabs(win).length, tabsBefore, 'the star opens no chat');
+  assert.strictEqual(
+    chatTabs(win).length,
+    tabsBefore,
+    'the star opens no chat',
+  );
   assert.strictEqual(ofType(posted, 'resumeSession').length, 0);
 
   // A refetch from BEFORE the write landed: the daemon still says no.
   refresh(win, posted, page(false));
-  assert.strictEqual(chatHeader(win, 'A'), header, 'the same page kept the header');
+  assert.strictEqual(
+    chatHeader(win, 'A'),
+    header,
+    'the same page kept the header',
+  );
   assert.ok(lit(win, 'A'), 'the optimistic star is still shown');
   // The write landed: the daemon agrees; still the same header.
   refresh(win, posted, page(true));
@@ -172,7 +170,10 @@ function testAClickStarsTheChatAtOnce() {
     'a second click takes the star off',
   );
   assert.ok(!lit(win, 'A'));
-  assert.strictEqual(star(win, 'A').getAttribute('aria-label'), 'Favourite chat');
+  assert.strictEqual(
+    star(win, 'A').getAttribute('aria-label'),
+    'Favourite chat',
+  );
   win.close();
   console.log('  ok - a click stars the chat at once and tells the daemon');
 }
@@ -184,21 +185,7 @@ function testAStarTheDaemonNeverStoredGoesAtTheBound() {
   click(win, star(win, 'A'));
   // The write may fail and no refresh may ever arrive: the click itself
   // plans the refetch that brings the daemon's value back.
-  const refetch = timers.filter(t => t.ms > 9500 && t.ms < 10500);
-  assert.strictEqual(refetch.length, 1, 'the click planned the refetch');
-  const realNow = win.Date.now;
-  win.Date.now = () => realNow() + 10200;
-  try {
-    const asked = ofType(posted, 'getHistory').length;
-    refetch[0].cb();
-    assert.ok(
-      ofType(posted, 'getHistory').length > asked,
-      'the refetch went out with no page in between',
-    );
-    sendHistory(win, posted, page(false));
-  } finally {
-    win.Date.now = realNow;
-  }
+  passOptimisticBound(win, posted, timers, page(false));
   assert.ok(!lit(win, 'A'), "past the bound the daemon's value rules");
   assert.deepStrictEqual(chatFlags(win, ['a2', 'a1']), ['0', '0']);
   win.close();
@@ -212,11 +199,12 @@ async function testAParkedPagePastTheBoundAgreesOnEveryRow() {
   // A page from before the write arrives while a row is pressed: it is
   // overlaid with the click's star and parked.
   const pressed = rowByTitle(win, 'b1');
+  const starred = rowByTitle(win, 'a2');
   pressed.dispatchEvent(
     new win.MouseEvent('mousedown', {bubbles: true, cancelable: true}),
   );
   refresh(win, posted, page(false, {steps: 3}));
-  assert.strictEqual(rowByTitle(win, 'b1'), pressed, 'the page is parked');
+  assert.strictEqual(rowByTitle(win, 'a2'), starred, 'the page is parked');
   // The press outlasts the overlay's bound: the page that lands shows
   // the daemon's value on EVERY row of the chat, not on the first only.
   const realNow = win.Date.now;
@@ -229,7 +217,10 @@ async function testAParkedPagePastTheBoundAgreesOnEveryRow() {
   } finally {
     win.Date.now = realNow;
   }
-  assert.notStrictEqual(rowByTitle(win, 'b1'), pressed, 'the page landed');
+  // The chat that changed was built anew; the row that was pressed,
+  // of a chat that did not, is the element it was.
+  assert.notStrictEqual(rowByTitle(win, 'a2'), starred, 'the page landed');
+  assert.strictEqual(rowByTitle(win, 'b1'), pressed, 'the pressed row stayed');
   assert.ok(!lit(win, 'A'));
   assert.deepStrictEqual(chatFlags(win, ['a2', 'a1']), ['0', '0']);
   win.close();

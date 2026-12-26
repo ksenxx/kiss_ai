@@ -18,23 +18,17 @@ per-connection request token in ``media/main.js`` can tell them apart.
 The picker flashes the file list and then goes empty, and stays empty
 until the next keystroke.
 
-Making the race deterministic
------------------------------
+Making the check deterministic
+------------------------------
 
 Nothing here is mocked: a real ``AgentServer``, a real work_dir on
-disk and the real scan thread are used.  The one arrangement is that
-the server is given a printer whose delivery of the *placeholder* is
-slow — a real subscriber that is momentarily busy, expressed as a
-:class:`JsonPrinter` subclass exactly like the shared
-:class:`MemoryPrinter`.  That is enough to decide the race by
-construction rather than by luck:
-
-* with the scan started first, the placeholder's slow delivery gives
-  the scan all the time it needs, so the populated reply is recorded
-  first and the placeholder lands on top of it — the bug; and
-* with the placeholder emitted first, its delivery finishes before the
-  scan is even started, so the order is correct no matter how fast
-  either side is.
+disk and the real scan thread are used.  The printer looks at the
+server's real :class:`FileIndexRegistry` when the placeholder is
+delivered: the build of the work_dir must not have been requested yet
+(not queued, not running, not published).  That holds by construction
+with the placeholder emitted first and fails whatever the timing with
+the scan requested first, without any delay.  (The warm-cache case is
+``test_file_index.py::TestServerWiring::test_warm_request_is_answered_synchronously``.)
 """
 
 from __future__ import annotations
@@ -42,17 +36,13 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from typing import Any
 
+from kiss.server.file_index import FileIndexRegistry
 from kiss.server.server import AgentServer
 from kiss.tests.server._memory_printer import MemoryPrinter
-
-#: How long the placeholder's delivery is held up.  Only an upper
-#: bound: the wait ends as soon as a populated reply is recorded.
-_PLACEHOLDER_DELIVERY_SECONDS = 2.0
 
 
 def _texts(event: dict[str, Any]) -> list[str]:
@@ -60,23 +50,36 @@ def _texts(event: dict[str, Any]) -> list[str]:
     return [str(entry.get("text", "")) for entry in event.get("files", [])]
 
 
-class SlowPlaceholderPrinter(MemoryPrinter):
-    """A recorder whose delivery of the ``loading`` reply is slow."""
+def _build_requested(registry: FileIndexRegistry, root: str) -> bool:
+    """Whether a build of *root* was requested: queued, running or published."""
+    with registry._lock:
+        return (
+            root in registry._pending
+            or registry._building == root
+            or root in registry._indexes
+        )
+
+
+class OrderCheckingPrinter(MemoryPrinter):
+    """A recorder that notes, at the placeholder, whether the build was requested."""
 
     def __init__(self) -> None:
         """Initialise the recorder and its populated-reply signal."""
         super().__init__()
+        self.registry: FileIndexRegistry | None = None
+        self.root = ""
+        self.build_requested_at_placeholder: bool | None = None
         self.populated_delivered = threading.Event()
 
     def broadcast(self, event: dict[str, Any]) -> None:
-        """Record *event*, delaying an empty ``loading`` file list.
+        """Record *event*, and the registry's state at a ``loading`` reply.
 
         Args:
             event: The event dictionary to emit.
         """
         is_files = event.get("type") == "files"
-        if is_files and event.get("loading"):
-            self.populated_delivered.wait(_PLACEHOLDER_DELIVERY_SECONDS)
+        if is_files and event.get("loading") and self.registry is not None:
+            self.build_requested_at_placeholder = _build_requested(self.registry, self.root)
         super().broadcast(event)
         if is_files and not event.get("loading"):
             self.populated_delivered.set()
@@ -87,77 +90,36 @@ class TestGetFilesLoadingPlaceholderOrdering(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-getfiles-order-")
-        self.printer = SlowPlaceholderPrinter()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.printer = OrderCheckingPrinter()
         self.server = AgentServer(self.printer)
+        # Cleanups run last-in first-out: the worker stops before its tree goes.
+        self.addCleanup(self.server._file_index.stop)
         self.server.work_dir = self.tmpdir
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _make_work_dir(self, name: str) -> str:
-        """Create a tiny work_dir whose scan finishes almost instantly."""
-        wd = Path(self.tmpdir) / name
-        wd.mkdir()
-        Path(wd, "alpha.py").write_text("x\n")
-        return str(wd)
-
-    def _files_events(self, conn_id: str) -> list[dict[str, Any]]:
-        """Recorded ``files`` events addressed to *conn_id*."""
-        return [
-            ev
-            for ev in list(self.printer.emitted)
-            if ev.get("type") == "files" and ev.get("connId") == conn_id
-        ]
-
-    def _await_two_replies(self, conn_id: str) -> list[dict[str, Any]]:
-        """Wait for both replies of a cold-cache request."""
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            if len(self._files_events(conn_id)) >= 2:
-                break
-            time.sleep(0.005)
-        return self._files_events(conn_id)
-
     def test_placeholder_is_never_emitted_after_the_real_list(self) -> None:
-        """The last ``files`` event of a request must be the real one."""
-        work_dir = self._make_work_dir("cold")
-        self.server._get_files(
-            "", work_dir=work_dir, conn_id="conn1", tab_id="tab1",
-        )
-        events = self._await_two_replies("conn1")
+        """The placeholder goes out before the build is requested; the real list is last."""
+        work_dir = Path(self.tmpdir) / "cold"
+        work_dir.mkdir()
+        (work_dir / "alpha.py").write_text("x\n")
+        registry = self.server._file_index
+        self.printer.registry = registry
+        self.printer.root = registry.root_for(str(work_dir))[0]
 
-        assert len(events) == 2, (
-            f"expected a placeholder and a populated reply, got {events}"
-        )
-        assert events[0].get("loading") is True, (
-            "the empty loading placeholder was emitted AFTER the "
-            f"populated list, so the picker is left showing nothing: "
-            f"{events}"
-        )
-        assert events[1].get("loading") is None, (
-            f"the placeholder must not be the final reply: {events}"
-        )
-        assert _texts(events[1]) == ["./alpha.py"], (
-            f"the scan reply lost its files: {events}"
-        )
+        self.server._get_files("", work_dir=str(work_dir), conn_id="conn1", tab_id="tab1")
 
-    def test_warm_cache_answers_synchronously_without_a_placeholder(
-        self,
-    ) -> None:
-        """A second request is served from the cache, in one event."""
-        work_dir = self._make_work_dir("warm")
-        self.server._get_files(
-            "", work_dir=work_dir, conn_id="warm1", tab_id="tab1",
+        assert self.printer.build_requested_at_placeholder is False, (
+            "the scan was requested before the loading placeholder was "
+            "emitted, so a quick scan's populated list can be overwritten "
+            "by the empty placeholder"
         )
-        self._await_two_replies("warm1")
-
-        self.server._get_files(
-            "", work_dir=work_dir, conn_id="warm2", tab_id="tab1",
-        )
-        events = self._files_events("warm2")
-        assert len(events) == 1, f"expected a single reply, got {events}"
-        assert events[0].get("loading") is None
-        assert _texts(events[0]) == ["./alpha.py"]
+        assert self.printer.populated_delivered.wait(15), "no populated reply arrived"
+        events = [
+            ev for ev in list(self.printer.emitted)
+            if ev.get("type") == "files" and ev.get("connId") == "conn1"
+        ]
+        assert [ev.get("loading") for ev in events] == [True, None], events
+        assert _texts(events[1]) == ["./alpha.py"], f"the scan reply lost its files: {events}"
 
 
 if __name__ == "__main__":

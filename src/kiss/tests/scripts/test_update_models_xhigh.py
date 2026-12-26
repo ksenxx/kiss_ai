@@ -14,14 +14,15 @@ populated end-to-end by update_models.py:
    variants known to reject it (OpenAI's ``-pro``, ``-chat-latest``,
    ``-image``) and for unrelated prefixes (OpenRouter non-OpenAI),
    so we never waste an API call on them.
-3. ``get_current_model_info`` surfaces the ``thinking`` level for every
-   model in ``MODEL_INFO`` and matches each model's ``thinking`` field.
+3. ``get_current_model_info`` surfaces the stored ``thinking`` level of
+   every entry of the catalog the run updates.
 """
 
 from kiss.core.config import DEFAULT_CONFIG
-from kiss.core.models.model_info import MODEL_INFO
+from kiss.scripts import update_models
 from kiss.scripts.update_models import (
     _build_entry,
+    _read_model_info_json,
     _write_entry_with_thinking_split,
     get_current_model_info,
 )
@@ -77,27 +78,6 @@ def test_thinking_probe_skipped_for_codex_models():
     assert _probe("codex/gpt-5.5") is None
 
 
-def test_thinking_probe_runs_for_claude_models(monkeypatch):
-    """Direct ``claude-*`` models are probed: the adapter maps
-    ``reasoning_effort`` to Anthropic ``output_config.effort``."""
-    seen: list[str] = []
-
-    class _Stub:
-        def __init__(self, name, model_config=None, **kw):
-            assert model_config is not None
-            seen.append(model_config["reasoning_effort"])
-
-        def initialize(self, *a, **kw):
-            pass
-
-        def generate(self):
-            return "hi", None
-
-    monkeypatch.setattr("kiss.core.models.model_info.model", _Stub)
-    assert _probe("claude-opus-5-5") == "max"
-    assert seen == ["max"]
-
-
 def test_gemini_probe_creates_thinking_level_aliases(monkeypatch):
     """A direct ``gemini-*`` model is probed on the low … xhigh scale through a local
     Gemini endpoint.  A model that refuses ``XHIGH`` (``gemini-4-argon``) gets the
@@ -109,12 +89,12 @@ def test_gemini_probe_creates_thinking_level_aliases(monkeypatch):
     for base_url, script in serve():
         monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
         script.play([chunk([text_part("Hello.")], finish_reason="STOP")])
-        script.refuse_levels = {"xhigh"}
+        script.refuse_levels = {"XHIGH"}
         assert _probe("gemini-4-argon") == "high"
         script.refuse_levels = set()
         assert _probe("gemini-4-neon") == "xhigh"
         asked = [sent["generationConfig"]["thinkingConfig"] for sent in script.requests]
-        assert [config["thinking_level"] for config in asked] == ["xhigh", "HIGH", "xhigh"]
+        assert [config["thinking_level"] for config in asked] == ["XHIGH", "HIGH", "XHIGH"]
 
     for name, level, expected in (
         ("gemini-4-argon", "high", ("low", "medium", "high")),
@@ -142,10 +122,10 @@ def test_thinking_probe_runs_for_gemini_pro_models(monkeypatch):
     for base_url, script in serve():
         monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
         script.play([chunk([text_part("Hello.")], finish_reason="STOP")])
-        script.refuse_levels = {"xhigh"}
+        script.refuse_levels = {"XHIGH"}
         assert _probe("gemini-3.1-pro-preview") == "high"
         asked = [sent["generationConfig"]["thinkingConfig"] for sent in script.requests]
-        assert [config["thinking_level"] for config in asked] == ["xhigh", "HIGH"]
+        assert [config["thinking_level"] for config in asked] == ["XHIGH", "HIGH"]
         assert "/models/gemini-3.1-pro-preview:" in script.paths[-1]
 
 
@@ -178,11 +158,16 @@ def test_thinking_probe_skipped_for_embedding_models():
 
 
 def test_get_current_model_info_exposes_thinking_field():
-    """Every model in MODEL_INFO must surface its thinking level verbatim."""
+    """Every entry of the target catalog surfaces its stored thinking level verbatim.
+
+    The comparison is with the file the run updates, not ``MODEL_INFO``: that
+    table also holds the user's models and overrides, which the snapshot leaves out.
+    """
+    on_disk = _read_model_info_json(update_models.MODEL_INFO_PATH)
     snapshot = get_current_model_info()
-    for name, info in MODEL_INFO.items():
-        assert "thinking" in snapshot[name]
-        assert snapshot[name]["thinking"] == info.thinking
+    assert snapshot.keys() == on_disk.keys()
+    for name, raw in on_disk.items():
+        assert snapshot[name]["thinking"] == raw.get("thinking"), name
 
 
 def test_get_current_model_info_marks_gpt_5_5_thinking_xhigh():

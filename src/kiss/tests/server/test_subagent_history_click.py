@@ -37,25 +37,26 @@ Spec
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 import threading
+
+import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
-from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
-def _make_server() -> tuple[AgentServer, list[dict]]:
-    """Create a AgentServer whose broadcasts go into an in-memory list."""
+def make_replay_server() -> tuple[AgentServer, list[dict]]:
+    """Create an AgentServer whose broadcasts are recorded for replay and captured.
+
+    Each event gets its task id injected and is recorded into the
+    printer's replay buffer (not persisted again), then appended to the
+    returned list.
+    """
     server = AgentServer()
     events: list[dict] = []
     lock = threading.Lock()
-
-    real_broadcast = JsonPrinter.broadcast
 
     def capture(event: dict) -> None:
         ev = server.printer._inject_task_id(event)
@@ -65,11 +66,10 @@ def _make_server() -> tuple[AgentServer, list[dict]]:
             events.append(ev)
 
     server.printer.broadcast = capture  # type: ignore[assignment]
-    _ = real_broadcast
     return server, events
 
 
-def _seed_subagent_row(
+def seed_subagent_row(
     *,
     parent_task_id: str,
     chat_id: str,
@@ -100,28 +100,35 @@ def _seed_subagent_row(
     return task_id
 
 
+def register_running(
+    task_id: str, *, chat_id: str, tab_id: str, parent_task_id: str | None = None,
+) -> agent_state.AgentState:
+    """Register and return a server-owned, active AgentState of *task_id*.
+
+    A *parent_task_id* makes it a sub-agent's state; ``None`` a top-level task's.
+    """
+    state = agent_state.AgentState(
+        task_id, chat_id=chat_id, tab_id=tab_id, parent_task_id=parent_task_id,
+        server_owned=True, is_task_active=True,
+    )
+    agent_state.register(state)
+    return state
+
+
+@pytest.mark.usefixtures("history_db")
 class TestHistorySurfacesSubagentMetadata:
     """``_get_history`` must omit sub-agent rows entirely; regular
     rows pass through unchanged."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_subagent_row_is_excluded_from_history_listing(self) -> None:
         chat_id = "chat-parent-1"
         parent_id, _ = th._add_task("parent task", chat_id=chat_id)
-        task_id = _seed_subagent_row(
+        task_id = seed_subagent_row(
             parent_task_id=parent_id,
             chat_id=chat_id,
             description="Sub-task 3: research X",
         )
-        server, events = _make_server()
+        server, events = make_replay_server()
         server._get_history(query=None, offset=0, generation=0)
         hist_events = [e for e in events if e.get("type") == "history"]
         assert len(hist_events) == 1
@@ -135,7 +142,7 @@ class TestHistorySurfacesSubagentMetadata:
             {"model": "m", "work_dir": "/", "version": "v"},
             task_id=task_id,
         )
-        server, events = _make_server()
+        server, events = make_replay_server()
         server._get_history(query=None, offset=0, generation=0)
         hist = [e for e in events if e.get("type") == "history"][0]
         match = [
@@ -146,37 +153,26 @@ class TestHistorySurfacesSubagentMetadata:
         assert "parent_task_id" not in match[0]
 
 
+@pytest.mark.usefixtures("history_db")
 class TestReplaySessionOpensSubagentTab:
     """``_replay_session`` on a sub-agent row converts the new tab
     into a sub-agent tab."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_replay_subagent_row_emits_open_subagent_then_events(
         self,
     ) -> None:
         chat_id = "chat-parent-2"
         parent_id, _ = th._add_task("parent task", chat_id=chat_id)
-        task_id = _seed_subagent_row(
+        task_id = seed_subagent_row(
             parent_task_id=parent_id,
             chat_id=chat_id,
             description="Sub-task A",
         )
-        server, events = _make_server()
+        server, events = make_replay_server()
         new_tab_id = "tab-history-click"
-        running = agent_state.AgentState(
+        running = register_running(
             task_id, chat_id=chat_id, tab_id=f"owner-{task_id}", parent_task_id=parent_id,
-            server_owned=True, is_task_active=True,
         )
-        agent_state.register(running)
-
         try:
             server._replay_session(
                 chat_id=chat_id, tab_id=new_tab_id, task_id=task_id,
@@ -215,15 +211,17 @@ class TestReplaySessionOpensSubagentTab:
         """
         chat_id = "chat-parent-3"
         parent_id, _ = th._add_task("parent task", chat_id=chat_id)
-        task_id = _seed_subagent_row(
+        task_id = seed_subagent_row(
             parent_task_id=parent_id,
             chat_id=chat_id,
             description="Sub-task B",
         )
-        server, _events = _make_server()
+        server, _events = make_replay_server()
 
         parent_agent = ChatSorcarAgent("Sorcar")
         parent_agent._chat_id = chat_id
+        # Active (``is_task_active``) is what makes the parent count as
+        # running for the reattach logic; no thread is needed.
         parent_state = agent_state.AgentState(
             str(parent_id),
             agent=parent_agent,
@@ -232,14 +230,7 @@ class TestReplaySessionOpensSubagentTab:
             server_owned=True,
             is_task_active=True,
         )
-        parent_thread = threading.Thread(
-            target=lambda: threading.Event().wait(0.01),
-            daemon=True,
-        )
-        parent_state.task_thread = parent_thread
         agent_state.register(parent_state)
-        parent_thread.start()
-
         try:
             server._replay_session(
                 chat_id=chat_id,
@@ -250,6 +241,6 @@ class TestReplaySessionOpensSubagentTab:
             assert agent_state.get(str(parent_id)) is parent_state
             assert parent_state.tab_id == "tab-parent"
             assert agent_state.find_by_tab("tab-history-click") is None
-            parent_thread.join(timeout=1)
+            assert str(parent_id) not in server.printer.tasks_for_tab("tab-history-click")
         finally:
-            agent_state.agent_states.clear()
+            agent_state.unregister(str(parent_id), parent_state)

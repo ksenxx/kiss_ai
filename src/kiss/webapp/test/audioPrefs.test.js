@@ -543,10 +543,8 @@ async function main() {
     choose(win, 'cfg-sounds-device', 'spk-headset');
     assert.strictEqual(win.localStorage.getItem(SPEAKER_KEY), 'spk-headset');
     assert.strictEqual(byId(win, 'cfg-audio-speaker').value, 'spk-headset');
-    assert.strictEqual(win.KissAudio.speaker(), 'spk-headset');
     choose(win, 'cfg-audio-speaker', '');
     assert.strictEqual(byId(win, 'cfg-sounds-device').value, '');
-    assert.strictEqual(win.KissAudio.speaker(), '');
     // Another page of the profile chooses the headset.
     storedElsewhere(win, SPEAKER_KEY, 'spk-headset');
     assert.strictEqual(byId(win, 'cfg-sounds-device').value, 'spk-headset');
@@ -576,7 +574,7 @@ async function main() {
       win.dispatchEvent(new win.StorageEvent('storage', {key: null, storageArea}));
     cleared(win.localStorage);
     assert.deepStrictEqual(
-      [win.KissAudio.speaker(), win.KissAudio.micId(), win.KissAudio.muted()],
+      [byId(win, 'cfg-audio-speaker').value, win.KissAudio.micId(), win.KissAudio.muted()],
       ['', '', false],
       'BUG - a choice outlived the storage it was kept in',
     );
@@ -627,7 +625,7 @@ async function main() {
     };
     // Another speaker chosen while the first answers: the clip goes there.
     const moved = clip();
-    win.KissAudio.setSpeaker('spk-other');
+    storedElsewhere(win, SPEAKER_KEY, 'spk-other');
     routing.shift().resolve();
     await settle();
     assert.deepStrictEqual(moved.player.calls, ['sink:spk-headset', 'sink:spk-other']);
@@ -637,7 +635,7 @@ async function main() {
     // The first refuses meanwhile: the default speaker is not where it
     // stays either.
     const refused = clip();
-    win.KissAudio.setSpeaker('spk-headset');
+    storedElsewhere(win, SPEAKER_KEY, 'spk-headset');
     routing.shift().reject(new Error('unplugged'));
     await settle();
     routing.shift().resolve();
@@ -655,6 +653,16 @@ async function main() {
     assert.deepStrictEqual(
       [hushed.player.calls, hushed.outcome],
       [['sink:spk-headset'], ['AbortError']],
+    );
+    // Asked for while muted (a preview), unmuted before its speaker
+    // answers: it is refused at once and never waits for the speaker.
+    byId(win, 'cfg-audio-mute').click();
+    const preview = clip();
+    byId(win, 'cfg-audio-mute').click();
+    await settle();
+    assert.deepStrictEqual(
+      [preview.player.calls, preview.outcome, routing.length],
+      [[], ['AbortError'], 0],
     );
   });
 
@@ -685,7 +693,7 @@ async function main() {
     late(MUTED_KEY, '0');
     await settle();
     assert.deepStrictEqual(
-      [win.KissAudio.speaker(), win.KissAudio.micId(), win.KissAudio.muted()],
+      [byId(win, 'cfg-audio-speaker').value, win.KissAudio.micId(), win.KissAudio.muted()],
       ['spk-headset', 'mic-usb', true],
     );
     assert.deepStrictEqual(

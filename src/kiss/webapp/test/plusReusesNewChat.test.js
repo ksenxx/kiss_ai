@@ -25,7 +25,12 @@ const {
   stubRaf,
   tabIds: chatIds,
 } = require('./simplify2_harness');
-const {paste, settle, chipPending} = require('./attachment_helpers');
+const {
+  pastePng,
+  chipNames,
+  settle,
+  chipPending,
+} = require('./attachment_helpers');
 const {activeTabId: activeId} = require('./subagent_tab_helpers');
 
 function makePage() {
@@ -177,22 +182,9 @@ function testPlusMovesTheDraftToTheNewChatBroughtForward() {
   console.log('  ok - + moves the draft into the new chat it brings forward');
 }
 
-/** The names on the composer's attachment chips. */
-function chipNames(win) {
-  return Array.from(
-    win.document.querySelectorAll('#file-chips .file-chip'),
-    c => c.textContent.replace(/\u00d7$/, '').trim(),
-  );
-}
-
 /** Paste a small PNG named *name* into the composer and wait for its chip. */
 async function attachPng(win, name) {
-  paste(
-    win,
-    new win.File([new Uint8Array([137, 80, 78, 71])], name, {
-      type: 'image/png',
-    }),
-  );
+  pastePng(win, name);
   await settle(() => !chipPending(win, name));
 }
 
@@ -356,11 +348,18 @@ function testPlusFromASubagentKeepsTheParentsDraft() {
 
     clickPlus(win);
 
+    const fresh = activeId(win);
+    assert.ok(
+      fresh !== 'sub-1' && fresh !== parent,
+      '+ brings another chat forward; got ' + fresh,
+    );
     assert.strictEqual(composer(win).value, 'carry me', 'its draft moved');
     assert.ok(
       !posted.some(m => m.type === 'closeTab'),
       'BUG - the group was retired with the draft of its parent',
     );
+    win._testApi.switchToTab('sub-1');
+    assert.strictEqual(composer(win).value, '', 'the draft left the sub-agent');
     win._testApi.switchToTab(parent);
     assert.strictEqual(composer(win).value, 'the parent keeps this');
     win.close();

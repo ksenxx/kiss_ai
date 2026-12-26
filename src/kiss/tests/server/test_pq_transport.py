@@ -81,14 +81,22 @@ ML-KEM group) leaves a first-party context to exchange keys with P-384 alone."""
 # ---------------------------------------------------------------------------
 
 
-def _serve_tls(listener: socket.socket, ctx: ssl.SSLContext) -> None:
-    """Shake hands with every client of *listener* until it is closed."""
-    while True:
+def _serve_tls(listener: socket.socket, ctx: ssl.SSLContext, stop: threading.Event) -> None:
+    """Shake hands with every client of *listener* until *stop* is set.
+
+    The accept polls *stop* every 0.1 s (closing a listener does not wake
+    an ``accept`` blocked on it), and a client gets 10 s to shake hands.
+    """
+    listener.settimeout(0.1)
+    while not stop.is_set():
         try:
             conn, _ = listener.accept()
+        except TimeoutError:
+            continue
         except OSError:
             return
         with conn:
+            conn.settimeout(10)
             try:
                 with ctx.wrap_socket(conn, server_side=True) as tls:
                     tls.recv(1)
@@ -100,23 +108,36 @@ class _TlsServers:
     """TLS servers on loopback, one per context served."""
 
     def __init__(self) -> None:
-        self.listeners: list[socket.socket] = []
+        self.stop = threading.Event()
+        self.served: list[tuple[socket.socket, threading.Thread]] = []
 
     def serve(self, ctx: ssl.SSLContext) -> tuple[str, int]:
         """Serve *ctx* on a port of its own and return the address."""
         listener = socket.create_server(("127.0.0.1", 0))
-        self.listeners.append(listener)
-        threading.Thread(target=_serve_tls, args=(listener, ctx), daemon=True).start()
+        thread = threading.Thread(target=_serve_tls, args=(listener, ctx, self.stop), daemon=True)
+        try:
+            thread.start()
+        except BaseException:
+            listener.close()
+            raise
+        self.served.append((listener, thread))
         return cast(tuple[str, int], listener.getsockname())
+
+    def close(self) -> None:
+        """Stop every server, join its thread and close its listener."""
+        self.stop.set()
+        for listener, thread in self.served:
+            thread.join(15)
+            listener.close()
+        assert not any(t.is_alive() for _, t in self.served), "a TLS server thread did not stop"
 
 
 @pytest.fixture
 def tls_servers() -> Iterator[_TlsServers]:
-    """Yield the TLS servers of one test; they are closed after it."""
+    """Yield the TLS servers of one test; they are stopped after it."""
     servers = _TlsServers()
     yield servers
-    for listener in servers.listeners:
-        listener.close()
+    servers.close()
 
 
 def _handshake(address: tuple[str, int], ctx: ssl.SSLContext) -> tuple[str, str, str]:
@@ -298,7 +319,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         """Give the relay's key, or what a relay without one answers."""
         relay = cast(_Relay, self.server)
         relay.asked.append(f"GET {self.path}")
-        relay.proceed.wait()
+        relay.proceed.wait(60)  # bounded: a test that failed holding it leaves no handler
         if relay.key is None or self.path != relay_key.KEY_ROUTE:
             self._answer(relay.no_route, b"404 page not found\n")
         elif relay.key_answer is not None:
@@ -355,13 +376,18 @@ def _signed_in[R: _Relay](
     served: R, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[R]:
     """Serve *served* and yield it; this machine, in a home of its own, is signed in to it."""
-    threading.Thread(target=served.serve_forever, daemon=True).start()
-    monkeypatch.setenv("KISS_HOME", str(tmp_path))
-    monkeypatch.setenv("KISS_RELAY_URL", served.url)
-    _save_login(served.url)
-    yield served
-    served.shutdown()
-    served.server_close()
+    thread = threading.Thread(target=served.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("KISS_HOME", str(tmp_path))
+        monkeypatch.setenv("KISS_RELAY_URL", served.url)
+        _save_login(served.url)
+        yield served
+    finally:
+        served.proceed.set()  # release a handler a failed test left waiting
+        served.shutdown()
+        served.server_close()
+        thread.join(10)
 
 
 @pytest.fixture

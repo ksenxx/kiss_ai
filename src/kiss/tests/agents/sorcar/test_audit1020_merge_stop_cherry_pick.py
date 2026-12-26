@@ -28,7 +28,6 @@ import os
 import shutil
 import tempfile
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 from types import FrameType
@@ -41,6 +40,7 @@ from kiss.tests.agents.sorcar.test_audit1020_merge_stop_stash import (
     _install_lingering_pre_commit,
     _make_repo,
     _MergeThread,
+    stop_once_ready,
 )
 from kiss.tests.conftest import posix_only
 from kiss.tests.lock_injection import inject
@@ -133,17 +133,7 @@ class TestStopDuringCherryPick:
 
     def _merge_stopped_during_hook(self) -> None:
         """Run the merge on a thread and inject the Stop while the lingering hook runs."""
-        merger = _MergeThread(self.agent.merge)
-        merger.start()
-        deadline = time.monotonic() + 30
-        while not self.ready.exists():
-            assert time.monotonic() < deadline, "the merge never ran its hook"
-            assert merger.is_alive(), f"merge ended early: {merger.raised!r}"
-            time.sleep(0.002)
-        assert inject(merger) == 1
-        merger.join(timeout=30)
-        assert not merger.is_alive()
-        assert isinstance(merger.raised, KeyboardInterrupt), repr(merger.raised)
+        stop_once_ready(_MergeThread(self.agent.merge), self.ready)
 
     def _assert_main_tree_handed_back(self, expected_status: str) -> None:
         """The main repo has no merge commit, no staged squash and no pick in progress."""
@@ -191,6 +181,7 @@ class TestStopDuringCherryPick:
         """Stop at native lock creation leaves neither a lock nor a partially applied merge."""
         boundary = _IndexLockBoundary(self.repo / ".git" / "index.lock")
         merger = _MergeThread(self.agent.merge)
+        previous = threading.getprofile()
         threading.setprofile(boundary)
         try:
             merger.start()
@@ -198,7 +189,7 @@ class TestStopDuringCherryPick:
             assert inject(merger) == 1
         finally:
             boundary.release.set()
-            threading.setprofile(None)
+            threading.setprofile(previous)
             merger.join(timeout=30)
         assert not merger.is_alive()
         assert isinstance(merger.raised, KeyboardInterrupt)

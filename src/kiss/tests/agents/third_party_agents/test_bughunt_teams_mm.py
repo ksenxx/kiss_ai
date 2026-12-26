@@ -12,7 +12,6 @@ mocks or test doubles.
 from __future__ import annotations
 
 import json
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -137,11 +136,11 @@ class _GraphChannelHandler(RecordingHandler):
         """
         server = self.server
         assert isinstance(server, _GraphChannelServer)
-        self.record_request(None)
+        request = self.record_request(None)
         if server.refuse:
             self._json(400, {"error": {"code": "BadRequest", "message": "unsupported query"}})
             return
-        number = int(parse_qs(urlsplit(self.path).query).get("page", ["0"])[0])
+        number = int(request["query"].get("page", ["0"])[0])
         page: dict[str, object] = {"value": server.pages[min(number, len(server.pages) - 1)]}
         if number + 1 < len(server.pages) or server.cyclic or server.endless:
             following = number + 1 if server.endless else (number + 1) % len(server.pages)
@@ -323,7 +322,6 @@ def test_msteams_tool_urls_use_channels(graph_server) -> None:
     assert all("third_party_agents" not in p for p in paths)
 
 
-@pytest.mark.usefixtures("isolated_kiss_home")
 def test_mattermost_connect_returns_false_on_malformed_port() -> None:
     """Regression: a malformed persisted port must not raise out of connect().
 

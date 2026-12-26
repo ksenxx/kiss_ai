@@ -30,6 +30,7 @@ child processes.  No mocks, patches or doubles.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import multiprocessing
 import os
@@ -42,22 +43,28 @@ import threading
 import time
 import unittest
 from collections import Counter
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar.git_worktree import (
+    _GIT_TIMEOUT_SECONDS,
     GitWorktree,
     GitWorktreeOps,
     MergeResult,
+    _conflicted_merges,
     _file_id,
     _git,
     _git_common_dir,
-    _race_delay,
+    _locked_index,
     repo_lock,
 )
 from kiss.agents.sorcar.merge_conflict_resolver import resolve_merge_conflict
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.tests.conftest import posix_only
+from kiss.core.locked import locked_call
+from kiss.core.processes import run_process_group
+from kiss.tests.agents.sorcar.conftest import HERMETIC_GIT
+from kiss.tests.conftest import posix_only, source_pinned_env
 from kiss.tests.lock_injection import inject
 from kiss.tests.server.pause import Pause
 
@@ -69,31 +76,70 @@ def _checked_out(repo: Path) -> set[str]:
     return {branch for _wt_dir, branch in GitWorktreeOps.registered_worktrees(repo)}
 
 
-def _run(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    """Run a git command in *cwd*, raising on failure."""
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
+def _run(
+    *args: str, cwd: Path, check: bool = True, **env: str,
+) -> subprocess.CompletedProcess[str]:
+    """Run hermetic, bounded git in *cwd* (60 s, its process group killed) with *env* added.
+
+    Raises :exc:`subprocess.CalledProcessError` on failure unless *check* is false.
+    """
+    result = run_process_group(
+        ["git", "-C", str(cwd), *args], 60, env={**os.environ, **HERMETIC_GIT, **env},
     )
+    if check:
+        result.check_returncode()
+    return result
 
 
 def _make_repo(path: Path) -> Path:
-    """Create a git repo at *path* with one initial commit on ``main``."""
+    """Create a git repo at *path* with one initial commit on ``main``.
+
+    No git template is used (the inherited ``GIT_TEMPLATE_DIR`` or the
+    installed one): ``.git/info`` and ``.git/hooks`` are made empty here.
+    """
     path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True, text=True, check=True,
-    )
+    _run("init", "-q", "--template=", "-b", "main", cwd=path)
+    (path / ".git" / "info").mkdir(exist_ok=True)
+    (path / ".git" / "hooks").mkdir(exist_ok=True)
     _run("config", "user.email", "t@t.com", cwd=path)
     _run("config", "user.name", "T", cwd=path)
     _run("config", "commit.gpgsign", "false", cwd=path)
+    # The product's git runs with the developer's config: only this repo's hooks run.
+    _run("config", "core.hooksPath", str(path / ".git" / "hooks"), cwd=path)
     (path / "f.txt").write_text("a\n")
     (path / "g.txt").write_text("x\n")
     _run("add", "-A", cwd=path)
     _run("commit", "-m", "initial", cwd=path)
     return path
+
+
+@contextlib.contextmanager
+def _scoped_env(name: str, value: str | None) -> Iterator[None]:
+    """Set *name* to *value* (unset it for None) in the block; restore its exact prior state."""
+    prior = os.environ.get(name)
+    try:
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+        yield
+    finally:
+        if prior is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = prior
+
+
+def _old_git_path(tmp: Path) -> str:
+    """A ``PATH`` whose ``git`` refuses ``merge-tree`` as a Git older than 2.38 does."""
+    shim = tmp / "bin" / "git"
+    shim.parent.mkdir(exist_ok=True)
+    shim.write_text(
+        '#!/bin/sh\ncase " $* " in *" merge-tree "*) exit 129 ;; esac\n'
+        f'exec {shlex.quote(shutil.which("git") or "")} "$@"\n'
+    )
+    shim.chmod(0o755)
+    return f"{shim.parent}{os.pathsep}{os.environ['PATH']}"
 
 
 def _launched_resolver(parent_agent: object, prompt: str, repo: Path) -> None:
@@ -262,10 +308,7 @@ class SwitchAsAbortReads:
         self.switched: subprocess.CompletedProcess[str] | None = None
 
     def __call__(self, frame_locals: dict[str, Any]) -> bool:
-        self.switched = subprocess.run(
-            ["git", "-C", str(frame_locals["repo"]), "switch", "other"],
-            capture_output=True, text=True,
-        )
+        self.switched = _run("switch", "other", cwd=frame_locals["repo"], check=False)
         return False
 
 
@@ -312,12 +355,29 @@ class _Merge(threading.Thread):
             self.raised = exc
 
 
+class _Call(threading.Thread):
+    """Runs *target*, then logs ``op-done`` in *order*; keeps whatever it raised."""
+
+    def __init__(self, target: Callable[[], object], order: list[str]) -> None:
+        super().__init__(name="repo-lock-operation", daemon=True)
+        self.target = target
+        self.order = order
+        self.raised: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            self.target()
+            self.order.append("op-done")
+        except BaseException as exc:
+            self.raised = exc
+
+
 def _append_worker(repo_str: str, barrier, iterations: int) -> None:
     """Child process: hammer ``ensure_scratch_merge_driver`` on one repo."""
     from kiss.agents.sorcar.git_worktree import GitWorktreeOps as Ops
 
     repo = Path(repo_str)
-    barrier.wait()
+    barrier.wait(timeout=60)  # a peer that never arrives breaks it instead of hanging
     for _ in range(iterations):
         Ops.ensure_scratch_merge_driver(repo)
 
@@ -337,26 +397,35 @@ class RemoveTakesRepoLockTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _assert_serialised(self, operation) -> None:
-        """Assert *operation* cannot start while ``repo_lock`` is held."""
+        """Assert *operation* takes ``repo_lock`` and so cannot run while another holder has it.
+
+        The lock is held until *operation*'s thread is seen asking
+        ``locked_call`` for that very lock; only then is it released.
+        """
+        lock = repo_lock(self.repo)
+        asking = threading.Event()
         order: list[str] = []
-        acquired = threading.Event()
+        op_thread = _Call(operation, order)
 
-        def holder() -> None:
-            with repo_lock(self.repo):
-                order.append("lock-acquired")
-                acquired.set()
-                time.sleep(1.0)
+        def asks_for_the_lock(frame_locals: dict[str, Any]) -> bool:
+            if threading.current_thread() is op_thread and frame_locals["lock"] is lock:
+                asking.set()
+            return False
+
+        with Pause(locked_call.__code__, asks_for_the_lock):
+            lock.acquire()
+            try:
+                op_thread.start()
+                saw_it_ask = asking.wait(timeout=60)
                 order.append("lock-released")
-
-        thread = threading.Thread(target=holder, name="repo-lock-holder")
-        thread.start()
-        self.assertTrue(acquired.wait(timeout=10))
-        operation()
-        order.append("op-done")
-        thread.join(timeout=10)
-        self.assertEqual(
-            order, ["lock-acquired", "lock-released", "op-done"],
-        )
+            finally:
+                lock.release()
+            op_thread.join(timeout=60)
+        self.assertTrue(saw_it_ask, "the operation never asked for the repository's lock")
+        self.assertFalse(op_thread.is_alive(), "the operation did not end once the lock was free")
+        if op_thread.raised is not None:
+            raise op_thread.raised
+        self.assertEqual(order, ["lock-released", "op-done"])
 
     def test_remove_waits_for_repo_lock(self) -> None:
         """``remove()`` blocks until the other tab releases the lock."""
@@ -370,9 +439,20 @@ class RemoveTakesRepoLockTest(unittest.TestCase):
         self._assert_serialised(lambda: GitWorktreeOps.prune(self.repo))
 
     def test_remove_is_reentrant_for_an_existing_lock_holder(self) -> None:
-        """A caller already holding ``repo_lock`` must not deadlock."""
-        with repo_lock(self.repo):
-            GitWorktreeOps.remove(self.repo, self.wt_dir)
+        """A caller already holding ``repo_lock`` must not deadlock (bounded on its own thread)."""
+
+        def remove_holding_the_lock() -> None:
+            with repo_lock(self.repo):
+                GitWorktreeOps.remove(self.repo, self.wt_dir)
+
+        order: list[str] = []
+        caller = _Call(remove_holding_the_lock, order)
+        caller.start()
+        caller.join(timeout=60)
+        self.assertFalse(caller.is_alive(), "remove() deadlocked under its caller's lock")
+        if caller.raised is not None:
+            raise caller.raised
+        self.assertEqual(order, ["op-done"])
         self.assertFalse(self.wt_dir.exists())
 
     def test_every_checkout_of_a_repository_takes_the_same_lock(self) -> None:
@@ -384,10 +464,7 @@ class RemoveTakesRepoLockTest(unittest.TestCase):
         meta_name = "meta" if os.name == "nt" else "me\rta"
         apart, meta, linked = self.tmp / "apart", self.tmp / meta_name, self.tmp / "linked"
         unseen = self.tmp / "unseen"
-        subprocess.run(
-            ["git", "init", "-q", "-b", "main", f"--separate-git-dir={meta}", str(apart)],
-            capture_output=True, check=True,
-        )
+        _run("init", "-q", "-b", "main", f"--separate-git-dir={meta}", str(apart), cwd=self.tmp)
         identity = ("-c", "user.name=T", "-c", "user.email=t@t.com")
         _run(*identity, "commit", "--allow-empty", "-m", "initial", cwd=apart)
         _run("worktree", "add", "-q", "-b", "side", str(linked), cwd=apart)
@@ -408,10 +485,12 @@ class RemoveTakesRepoLockTest(unittest.TestCase):
         stray = self.repo / ".kiss-worktrees" / "stray"
         (stray / ".git").mkdir(parents=True)
         for path in (self.repo / ".git" / "worktrees" / "kiss_wt-a", stray, linked, unseen):
-            shared = subprocess.run(
-                ["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                capture_output=True, check=True,
-            ).stdout  # as bytes: read as text, the carriage return in the name is a line end
+            probe = run_process_group(
+                ["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                60, env={**os.environ, **HERMETIC_GIT}, text=False,
+            )  # as bytes: read as text, the carriage return in the name is a line end
+            probe.check_returncode()
+            shared = probe.stdout
             self.assertIs(repo_lock(path), repo_lock(Path(os.fsdecode(shared)[:-1])), path)
         # So does a path below a checkout, as git looks upwards; one in no repository
         # (below a ``.git`` file that names no path, even) is locked by itself.
@@ -455,10 +534,7 @@ class RemoveTakesRepoLockTest(unittest.TestCase):
         for git_dir in (None, self.tmp / "apart.git"):
             with self.subTest(git_dir=git_dir):
                 apart = [f"--separate-git-dir={git_dir}"] if git_dir else []
-                subprocess.run(
-                    ["git", "init", "-q", "-b", "main", *apart, str(self.wt_dir)],
-                    capture_output=True, text=True, check=True,
-                )
+                _run("init", "-q", "-b", "main", *apart, str(self.wt_dir), cwd=self.tmp)
                 (self.wt_dir / "save.txt").write_text("another project's\n")
 
                 GitWorktreeOps.remove(self.repo, self.wt_dir)
@@ -490,17 +566,25 @@ class AppendInfoLineCrossProcessTest(unittest.TestCase):
         """Two real processes racing the read-append write one line each."""
         ctx = multiprocessing.get_context("spawn")
         barrier = ctx.Barrier(2)
-        procs = [
-            ctx.Process(
-                target=_append_worker, args=(str(self.repo), barrier, 5),
-            )
-            for _ in range(2)
-        ]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(timeout=120)
-            self.assertEqual(p.exitcode, 0)
+        started: list[Any] = []
+        try:
+            for _ in range(2):
+                proc = ctx.Process(target=_append_worker, args=(str(self.repo), barrier, 5))
+                proc.start()
+                started.append(proc)
+            deadline = time.monotonic() + 120
+            for proc in started:
+                proc.join(timeout=max(0.0, deadline - time.monotonic()))
+            self.assertEqual([proc.exitcode for proc in started], [0, 0])
+        finally:
+            # No ``barrier.abort()``: a child killed inside ``wait`` leaves the
+            # barrier's shared lock held, and abort would block on it for good.
+            for proc in started:
+                if proc.is_alive():
+                    proc.kill()
+            for proc in started:
+                proc.join(timeout=30)
+                proc.close()
 
         attributes = self.repo / ".git" / "info" / "attributes"
         lines = attributes.read_text().splitlines()
@@ -571,10 +655,7 @@ class GitOutputParsingTest(unittest.TestCase):
         git_dir = self.tmp / "metadata "
         repo = self.tmp / "separate"
         repo.mkdir()
-        subprocess.run(
-            ["git", "init", "-b", "main", "--separate-git-dir", str(git_dir), str(repo)],
-            capture_output=True, text=True, check=True,
-        )
+        _run("init", "-b", "main", "--separate-git-dir", str(git_dir), str(repo), cwd=self.tmp)
         (repo / "f.txt").write_text("a\n")
         _run("add", "-A", cwd=repo)
         _run("-c", "user.email=t@t.com", "-c", "user.name=T", "commit", "-m", "init", cwd=repo)
@@ -622,6 +703,8 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         self.repo = _make_repo(self.tmp / "repo")
 
     def tearDown(self) -> None:
+        # A merge a test began and never finished stays in the process-wide registry.
+        _conflicted_merges.pop(self.repo, None)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _make_branch(self) -> str:
@@ -795,20 +878,42 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         lingering = self.repo / ".git" / "lingering"
         for stage, status in (("", "M"), ("git add g.txt", "M ")):
             with self.subTest(stage=stage):
-                self._save_g_as_git_squash_merges(f"{stage}\n    : > .git/lingering\n    sleep 0.3")
+                # The hook holds git until ``.git/release`` exists, which only
+                # the finally below makes (after the Stop), so the merge thread
+                # cannot retire before it; it lets go too if this process dies.
+                self._save_g_as_git_squash_merges(
+                    f"{stage}\n    : > .git/lingering\n"
+                    f"    while [ ! -e .git/release ] && kill -0 {os.getpid()} 2>/dev/null; do"
+                    " sleep 0.05; done"
+                )
                 merger = _Merge(self.repo)
+                started = time.monotonic()
                 merger.start()
-                while not lingering.exists():
-                    self.assertTrue(merger.is_alive(), repr(merger.raised))
-                    time.sleep(0.002)
-
-                self.assertEqual(inject(merger), 1)  # the runner's Stop, while git lingers
-                merger.join(timeout=30)
+                try:
+                    deadline = started + 60
+                    while not lingering.exists():
+                        self.assertTrue(merger.is_alive(), repr(merger.raised))
+                        self.assertLess(time.monotonic(), deadline, "git never reached the hook")
+                        time.sleep(0.01)
+                    # The product gives up on a git after its own timeout, counted
+                    # from a moment after ``started``; within it the merge thread
+                    # is held in git.  Checked before the Stop, which is not aimed
+                    # at a thread that may have retired, and after it: no run
+                    # passes on the handling of an expired git.
+                    late = "the product's git timeout passed before the Stop"
+                    self.assertLess(time.monotonic() - started, _GIT_TIMEOUT_SECONDS, late)
+                    self.assertEqual(inject(merger), 1)  # the runner's Stop, while git is held
+                    self.assertLess(time.monotonic() - started, _GIT_TIMEOUT_SECONDS, late)
+                finally:
+                    (self.repo / ".git" / "release").touch()
+                    merger.join(timeout=60)
+                self.assertFalse(merger.is_alive(), "the merge did not end after the Stop")
 
                 self.assertIsInstance(merger.raised, KeyboardInterrupt)
                 self._assert_only_edit("g.txt", "UNSAVED USER WORK\n", status)
                 _run("reset", "--hard", cwd=self.repo)
                 lingering.unlink()
+                (self.repo / ".git" / "release").unlink()
                 (self.repo / ".git" / "saved").unlink()
 
     @posix_only("the merge driver is a sh script")
@@ -820,12 +925,20 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         baseline = self._make_branch()
         (self.repo / "f.txt").write_text("a-main\n")  # a competing commit: the conflict is real
         _run("commit", "-am", "main moves on", cwd=self.repo)
-        self._while_git_merges_f("echo saved meanwhile > u.txt\ngit add u.txt\nexit 1\n")
+        ran = self.repo / ".git" / "driver-ran"
+        self._while_git_merges_f(
+            ": > .git/driver-ran\necho saved meanwhile > u.txt\ngit add u.txt\nexit 1\n",
+        )
 
         for mode in (baseline, None):
             with self.subTest(baseline=mode):
+                _run("reset", "-q", "--hard", "HEAD", cwd=self.repo)  # each mode starts clean
+                ran.unlink(missing_ok=True)
+                self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
+
                 result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
 
+                self.assertTrue(ran.exists(), "git never ran the merge driver")
                 self.assertEqual(result, MergeResult.CONFLICT)
                 self._assert_only_edit("u.txt", "saved meanwhile\n", "M ")
                 self.assertEqual((self.repo / "f.txt").read_text(), "a-main\n")
@@ -1282,9 +1395,7 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         _run("commit", "-am", "main moves on", cwd=self.repo)
         # The user's pick of ``side 1`` stops on g.txt; they settle it by
         # hand and commit, with ``side 2`` still to come.
-        picked = subprocess.run(
-            ["git", "-C", str(self.repo), "cherry-pick", "side~1", "side"], capture_output=True,
-        )
+        picked = _run("cherry-pick", "side~1", "side", cwd=self.repo, check=False)
         self.assertNotEqual(picked.returncode, 0)
         (self.repo / "g.txt").write_text("settled by hand\n")
         _run("commit", "-am", "side 1, settled by hand", cwd=self.repo)
@@ -1334,10 +1445,9 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
             _run("commit", "-m", f"{branch} moves on", cwd=self.repo)
         _run("checkout", "main", cwd=self.repo)
         # ``rebase -i`` stops after the first commit for the user to edit it.
-        subprocess.run(
-            ["git", "-C", str(self.repo), "rebase", "-i", "upstream"],
-            env={**os.environ, "GIT_SEQUENCE_EDITOR": "sed -i.bak 1s/^pick/edit/"},
-            capture_output=True, check=True,
+        _run(
+            "rebase", "-i", "upstream", cwd=self.repo,
+            GIT_SEQUENCE_EDITOR="sed -i.bak 1s/^pick/edit/",
         )
         head = _run("rev-parse", "HEAD", cwd=self.repo).stdout
         self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
@@ -1348,10 +1458,7 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         self.assertEqual(result, MergeResult.CHECKOUT_FAILED)
         self.assertEqual(_run("rev-parse", "HEAD", cwd=self.repo).stdout, head)
         self.assertIsNone(GitWorktreeOps.current_branch(self.repo))
-        subprocess.run(
-            ["git", "-C", str(self.repo), "rebase", "--continue"],
-            env={**os.environ, "GIT_EDITOR": "true"}, capture_output=True, check=True,
-        )
+        _run("rebase", "--continue", cwd=self.repo, GIT_EDITOR="true")
         self.assertEqual(GitWorktreeOps.current_branch(self.repo), "main")
         self.assertEqual((self.repo / "theirs.txt").read_text(), "new\n")
         self.assertEqual((self.repo / "mine.txt").read_text(), "new\n")
@@ -1365,9 +1472,7 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         _run("checkout", "main", cwd=self.repo)
         (self.repo / "g.txt").write_text("g-main\n")
         _run("commit", "-am", "main moves on", cwd=self.repo)
-        merged = subprocess.run(
-            ["git", "-C", str(self.repo), "merge", "other"], capture_output=True,
-        )
+        merged = _run("merge", "other", cwd=self.repo, check=False)
         self.assertNotEqual(merged.returncode, 0)
         before = GitWorktreeOps.status_porcelain(self.repo)
         self.assertEqual(before, "UU g.txt")
@@ -1528,23 +1633,12 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         _run("add", "-f", "-A", cwd=self.repo)
         _run("commit", "-m", "task edits and additions", cwd=self.repo)
         _run("checkout", "main", cwd=self.repo)
-        shim = self.tmp / "bin" / "git"
-        shim.parent.mkdir()
-        shim.write_text(
-            '#!/bin/sh\ncase " $* " in *" merge-tree "*) exit 129 ;; esac\n'
-            f'exec {shlex.quote(shutil.which("git") or "")} "$@"\n'
-        )
-        shim.chmod(0o755)
-        path_before = os.environ["PATH"]
-        self.addCleanup(os.environ.__setitem__, "PATH", path_before)
-        for moved in (False, True):
-            if moved:
+        old_git_path = _old_git_path(self.tmp)
+        for moved, old_git in itertools.product((False, True), (False, True)):
+            if moved and not old_git:
                 (self.repo / "f.txt").write_text("main moved on\n")
                 _run("commit", "-am", "main moves on", cwd=self.repo)
-            for old_git in (False, True):
-                os.environ["PATH"] = (
-                    f"{shim.parent}{os.pathsep}{path_before}" if old_git else path_before
-                )
+            with _scoped_env("PATH", old_git_path if old_git else os.environ["PATH"]):
                 for mode in (baseline, None):
                     for begin in (False, True):
                         for name in ("settings.local", "shape/notes.local"):
@@ -1622,7 +1716,9 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         for name in ("post-index-change", "post-merge"):
             hook = self.repo / ".git" / "hooks" / name
             hook.parent.mkdir(exist_ok=True)
-            hook.write_text(f'#!/bin/sh\necho "{name} $* [$GIT_REFLOG_ACTION]" >> {log}\n')
+            hook.write_text(
+                f'#!/bin/sh\necho "{name} $* [$GIT_REFLOG_ACTION]" >> {shlex.quote(str(log))}\n'
+            )
             hook.chmod(0o755)
 
         squash = ["post-index-change 1 0 [merge kiss/wt-a]", "post-merge 1 [merge kiss/wt-a]"]
@@ -1631,11 +1727,8 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         ):
             with self.subTest(baseline=mode, inherited=inherited):
                 log.write_text("")
-                if inherited:
-                    os.environ["GIT_REFLOG_ACTION"] = inherited
-                    self.addCleanup(os.environ.pop, "GIT_REFLOG_ACTION", None)
-
-                result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
+                with _scoped_env("GIT_REFLOG_ACTION", inherited or None):
+                    result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
 
                 self.assertEqual(result, MergeResult.SUCCESS)
                 ran = log.read_text().splitlines()
@@ -1962,38 +2055,30 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         """
         baseline = self._make_branch()
         head = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
-        shim = self.tmp / "bin" / "git"
-        shim.parent.mkdir()
-        shim.write_text(
-            "#!/bin/sh\n"
-            'case " $* " in *" merge-tree "*) exit 129 ;; esac\n'
-            f'exec {shlex.quote(shutil.which("git") or "")} "$@"\n'
-        )
-        shim.chmod(0o755)
-        path_before = os.environ["PATH"]
-        self.addCleanup(os.environ.__setitem__, "PATH", path_before)
-        self.addCleanup(os.environ.pop, "GIT_AUTHOR_DATE", None)
+        old_git_path = _old_git_path(self.tmp)
 
         for mode in (baseline, None):
             with self.subTest(baseline=mode):
-                os.environ["GIT_AUTHOR_DATE"] = "no date"
-                result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
-                del os.environ["GIT_AUTHOR_DATE"]
+                with _scoped_env("GIT_AUTHOR_DATE", "no date"):
+                    result = GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode)
                 self.assertEqual(result, MergeResult.MERGE_FAILED)
                 self.assertEqual(GitWorktreeOps.status_porcelain(self.repo), "")
 
-                os.environ["PATH"] = f"{shim.parent}{os.pathsep}{path_before}"
-                self.assertEqual(
-                    GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode), MergeResult.SUCCESS,
-                )
-                merged = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
-                self.assertNotEqual(merged, head)
-                self.assertEqual((self.repo / "f.txt").read_text(), "a-agent\n")
-                self.assertEqual(
-                    GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode), MergeResult.SUCCESS,
-                )
-                self.assertEqual(_run("rev-parse", "HEAD", cwd=self.repo).stdout.strip(), merged)
-                os.environ["PATH"] = path_before
+                with _scoped_env("PATH", old_git_path), _scoped_env("GIT_AUTHOR_DATE", None):
+                    self.assertEqual(
+                        GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode),
+                        MergeResult.SUCCESS,
+                    )
+                    merged = _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip()
+                    self.assertNotEqual(merged, head)
+                    self.assertEqual((self.repo / "f.txt").read_text(), "a-agent\n")
+                    self.assertEqual(
+                        GitWorktreeOps.squash_merge(self.repo, "kiss/wt-a", mode),
+                        MergeResult.SUCCESS,
+                    )
+                    self.assertEqual(
+                        _run("rev-parse", "HEAD", cwd=self.repo).stdout.strip(), merged,
+                    )
             _run("reset", "--hard", head, cwd=self.repo)
 
     @posix_only("the smudge filter is a sh command")
@@ -2194,29 +2279,40 @@ class FailedCherryPickCleanupTest(unittest.TestCase):
         mount.mkdir()
         script = self.tmp / "crossfs.py"
         script.write_text(
-            "import os, sys, tempfile\nfrom pathlib import Path\n"
+            "import sys, tempfile\nfrom pathlib import Path\n"
             "from kiss.agents.sorcar.git_worktree import GitWorktreeOps as O, MergeResult\n"
             "from kiss.tests.agents.sorcar.test_git_worktree_locking_and_paths "
             "import _make_repo, _run\n"
             "repo = _make_repo(Path(sys.argv[1]) / 'repo')\n"
-            "assert repo.stat().st_dev != Path(tempfile.gettempdir()).stat().st_dev\n"
+            "if repo.stat().st_dev == Path(tempfile.gettempdir()).stat().st_dev:\n"
+            "    sys.exit('the repository is not on a filesystem of its own')\n"
             "base = _run('rev-parse', 'HEAD', cwd=repo).stdout.strip()\n"
             "_run('checkout', '-b', 'kiss/task', cwd=repo)\n"
             "(repo / 'f.txt').write_text('task\\n')\n"
             "_run('commit', '-am', 'task', cwd=repo)\n"
             "_run('checkout', 'main', cwd=repo)\n"
-            "assert O.squash_merge(repo, 'kiss/task', base) == MergeResult.SUCCESS\n"
-            "assert O.status_porcelain(repo) == ''\n"
+            "merged = O.squash_merge(repo, 'kiss/task', base)\n"
+            "if merged != MergeResult.SUCCESS:\n"
+            "    sys.exit(f'the merge ended {merged!r}')\n"
+            "if O.status_porcelain(repo) != '':\n"
+            "    sys.exit(f'the merge left changes: {O.status_porcelain(repo)!r}')\n"
+            "print('crossfs merged')\n"
         )
-        result = subprocess.run(
+        # Exit 77 says only that the namespace or the mount was refused.
+        result = run_process_group(
             ["unshare", "-Ur", "-m", "sh", "-c",
-             'mount -t tmpfs -o size=16M tmpfs "$1" && exec "$2" "$3" "$1"',
+             'mount -t tmpfs -o size=16M tmpfs "$1" || exit 77; exec "$2" "$3" "$1"',
              "sh", str(mount), sys.executable, str(script)],
-            capture_output=True, text=True, timeout=60,
+            60, env=source_pinned_env(),
         )
-        if "Operation not permitted" in result.stderr:
-            self.skipTest("user/mount namespaces are unavailable")
+        refused = result.returncode == 77 or (
+            result.returncode != 0 and result.stderr.startswith("unshare:")
+        )
+        if refused:
+            self.skipTest(f"user/mount namespaces are unavailable: {result.stderr.strip()}")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.stdout, "crossfs merged\n")
 
     def test_prefix_overlapping_staging_is_preserved(self) -> None:
         """A task file cannot replace the only staged copy of a user's child path."""
@@ -2301,8 +2397,8 @@ class ReclaimEfficiencyTest(unittest.TestCase):
         shim = shim_dir / "git"
         shim.write_text(
             "#!/bin/sh\n"
-            f'printf "%s\\n" "$*" >> "{self.log}"\n'
-            f'exec "{real_git}" "$@"\n'
+            f'printf "%s\\n" "$*" >> {shlex.quote(str(self.log))}\n'
+            f'exec {shlex.quote(real_git)} "$@"\n'
         )
         shim.chmod(0o755)
         self._saved_path = os.environ["PATH"]
@@ -2342,37 +2438,58 @@ class ReclaimEfficiencyTest(unittest.TestCase):
 
 
 class RaceDelayHookTest(unittest.TestCase):
-    """The test-only race hook must never disturb production."""
+    """The test-only race hook must never disturb production.
 
-    def setUp(self) -> None:
-        self._saved = os.environ.get(_RACE_DELAY_ENV)
-
-    def tearDown(self) -> None:
-        if self._saved is None:
-            os.environ.pop(_RACE_DELAY_ENV, None)
-        else:
-            os.environ[_RACE_DELAY_ENV] = self._saved
-
-    def test_unset_variable_is_a_no_op(self) -> None:
-        """Nothing sleeps when the variable is absent."""
-        os.environ.pop(_RACE_DELAY_ENV, None)
-        started = time.monotonic()
-        _race_delay()
-        self.assertLess(time.monotonic() - started, 0.01)
-
-    def test_a_non_numeric_value_is_ignored(self) -> None:
-        """A malformed value must not raise into a git operation."""
-        os.environ[_RACE_DELAY_ENV] = "not-a-number"
-        started = time.monotonic()
-        _race_delay()
-        self.assertLess(time.monotonic() - started, 0.01)
+    Unset, empty and malformed values (no sleep) and a valid one (one
+    sleep) are checked once, in ``test_persistence_ownership_and_txn.py``
+    (``test_race_delay_sleeps_only_for_a_valid_value``).
+    """
 
     def test_an_oversized_value_is_capped(self) -> None:
-        """A stray large value can never stall a real run."""
-        os.environ[_RACE_DELAY_ENV] = "60"
-        started = time.monotonic()
-        _race_delay()
-        self.assertLess(time.monotonic() - started, 0.5)
+        """A stray large value can never stall a real run: 60 s ends well within 30 s."""
+        probe = subprocess.run(
+            [sys.executable, "-c", "from kiss.core.locked import _race_delay; _race_delay()"],
+            env=source_pinned_env(**{_RACE_DELAY_ENV: "60"}),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+
+class IndexLockLinkTest(unittest.TestCase):
+    """The index lock is the file the lock made, never a file from elsewhere."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="kiss_index_lock_"))
+        self.repo = _make_repo(self.tmp / "repo")
+        self.other = self.tmp / "elsewhere.txt"
+        self.other.write_text("of another user")
+
+    def tearDown(self) -> None:
+        sys.setprofile(None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _swap_as_the_lock_is_linked(self, frame: Any, event: str, arg: Any) -> None:
+        """Put a link to the other file in the place of the lock's file, as it gets its name."""
+        if event == "c_call" and arg is os.link and frame.f_code.co_name == "_locked_index":
+            (owner,) = (self.repo / ".git").glob("kiss-index-*")
+            owner.unlink()
+            owner.symlink_to(self.other)
+
+    def test_a_link_in_the_place_of_the_locks_file_names_no_other_file(self) -> None:
+        """A program that writes the git dir gets no file of somebody else named in it.
+
+        ``os.link`` follows a symbolic link at its source by default: the
+        lock was then a second name of the file the link leads to, which
+        whoever reads the repository (a folder shared with another user of
+        the machine) read under that name.
+        """
+        sys.setprofile(self._swap_as_the_lock_is_linked)
+        with _locked_index(self.repo) as (_index, lock):
+            sys.setprofile(None)
+            self.assertTrue(lock.is_symlink())
+            self.assertEqual(self.other.stat().st_nlink, 1)
+        self.assertFalse(os.path.lexists(lock))
+        self.assertEqual(self.other.read_text(), "of another user")
 
 
 if __name__ == "__main__":  # pragma: no cover

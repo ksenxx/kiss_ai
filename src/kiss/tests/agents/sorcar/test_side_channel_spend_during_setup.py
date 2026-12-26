@@ -31,10 +31,8 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _get_db
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server.task_update import charge_side_channel_usage
-from kiss.tests.agents.sorcar.test_task_settings_info import (
-    _DBRedirect,
-    _FinishHandler,
-)
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
+from kiss.tests.agents.sorcar.test_task_settings_info import _FinishHandler
 from kiss.tests.core.test_budget_enforcement_e2e import _start_server
 
 
@@ -58,7 +56,7 @@ def _broken_system_prompt(prompt: str) -> str:
     raise RuntimeError("system prompt failed")
 
 
-class TestSideChannelSpendDuringSetup(_DBRedirect):
+class TestSideChannelSpendDuringSetup(TempDbTestBase):
     """Spend banked between row allocation and ``_reset`` must count."""
 
     def _run(self, agent: ChatSorcarAgent, on_alloc: Any) -> None:
@@ -79,6 +77,7 @@ class TestSideChannelSpendDuringSetup(_DBRedirect):
             )
         finally:
             srv.shutdown()
+            srv.server_close()
 
     def _row(self, task_id: str) -> tuple[float, int, int]:
         """The persisted ``(cost, tokens, steps)`` of *task_id*."""
@@ -155,6 +154,7 @@ class TestSideChannelSpendDuringSetup(_DBRedirect):
             )
         finally:
             srv.shutdown()
+            srv.server_close()
         assert yaml.safe_load(result)["success"] is False
         assert "system prompt failed" in result
         assert agent.usage_snapshot() == (0.0, 0, 0)

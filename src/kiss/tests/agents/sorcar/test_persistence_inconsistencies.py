@@ -43,20 +43,7 @@ from kiss.agents.sorcar.persistence import (
     _save_task_extra,
     _set_task_favorite,
 )
-from kiss.tests.persistence_helpers import close_db
-
-
-def _redirect(tmpdir: str) -> tuple:
-    saved = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return saved
-
-
-def _restore(saved: tuple) -> None:
-    th._DB_PATH, th._KISS_DIR = saved
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 class _TempDbTestBase:
@@ -64,14 +51,24 @@ class _TempDbTestBase:
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
+        self.saved = redirect_db(Path(self.tmpdir) / ".kiss")
         th._invalidate_chat_context_cache("")
 
     def teardown_method(self) -> None:
-        close_db()
         th._invalidate_chat_context_cache("")
-        _restore(self.saved)
+        restore_db(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+
+def _queue_in_one_batch(*events: tuple[str, str]) -> None:
+    """Queue one event of each ``(task_id, type)`` so the writer takes them as one batch.
+
+    Holding the writer's locks (in its own order) keeps the writer from
+    taking a batch until every event is queued.
+    """
+    with th._event_writer_lock, th._pending_cond:
+        for task_id, event_type in events:
+            _queue_chat_event({"type": event_type}, task_id)
 
 
 def _drop_task_row(task_id: str) -> None:
@@ -105,8 +102,7 @@ class TestA1DanglingEventDoesNotDropBatch(_TempDbTestBase):
         tid_doomed, _ = _add_task("doomed task")
         _drop_task_row(tid_doomed)
 
-        _queue_chat_event({"type": "ev_doomed"}, tid_doomed)
-        _queue_chat_event({"type": "ev_live"}, tid_live)
+        _queue_in_one_batch((tid_doomed, "ev_doomed"), (tid_live, "ev_live"))
         _flush_chat_events()
 
         loaded = _load_chat_events_by_task_id(tid_live)
@@ -122,8 +118,7 @@ class TestA1DanglingEventDoesNotDropBatch(_TempDbTestBase):
         tid_doomed, _ = _add_task("doomed task 2")
         _drop_task_row(tid_doomed)
 
-        _queue_chat_event({"type": "ev_doomed"}, tid_doomed)
-        _queue_chat_event({"type": "first"}, tid_live)
+        _queue_in_one_batch((tid_doomed, "ev_doomed"), (tid_live, "first"))
         _flush_chat_events()
         _queue_chat_event({"type": "second"}, tid_live)
         _flush_chat_events()

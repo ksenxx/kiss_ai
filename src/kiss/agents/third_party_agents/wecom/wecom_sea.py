@@ -20,13 +20,13 @@ Usage::
 from __future__ import annotations
 
 import json
-import logging
 import threading
 from typing import Any
 
 import requests
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import sign_in_change
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
@@ -34,8 +34,6 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     channel_main,
 )
 from kiss.core.config import kiss_home
-
-logger = logging.getLogger(__name__)
 
 _WECOM_DIR = kiss_home() / "third_party_agents" / "wecom"
 _config = ChannelConfig(_WECOM_DIR, ("webhook_url",))
@@ -232,8 +230,9 @@ class WeComAgent(BaseChannelAgent):
             """
             if not webhook_url.strip():
                 return "webhook_url cannot be empty."
-            agent._backend._webhook_url = webhook_url.strip()
-            _config.save({"webhook_url": webhook_url.strip()})
+            with sign_in_change(_config):  # saved, then published, as one step
+                _config.save({"webhook_url": webhook_url.strip()})
+                agent._backend._webhook_url = webhook_url.strip()
             return json.dumps({"ok": True, "message": "WeCom configured."})
 
         def clear_wecom_auth() -> str:
@@ -242,8 +241,9 @@ class WeComAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._webhook_url = ""
+            with sign_in_change(_config):
+                _config.clear()
+                agent._backend._webhook_url = ""
             return "WeCom configuration cleared."
 
         return [check_wecom_auth, authenticate_wecom, clear_wecom_auth]

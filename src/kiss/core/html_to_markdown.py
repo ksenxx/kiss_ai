@@ -274,12 +274,12 @@ class SkippingHTMLParser(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self._skip_depth = 0
+        self._skipped: list[str] = []  # the open dropped elements, innermost last
 
     @property
     def skipping(self) -> bool:
         """Whether the parser is inside a dropped subtree."""
-        return self._skip_depth > 0
+        return bool(self._skipped)
 
     def skipped(self, tag: str, end: bool) -> bool:
         """Record *tag* (an end tag when *end*) and say whether it is dropped.
@@ -292,10 +292,16 @@ class SkippingHTMLParser(HTMLParser):
             ``True`` when the tag opens, closes or sits inside a dropped
             subtree, so the subclass must ignore the event.
         """
+        if tag == "body" and not end and "head" in self._skipped:
+            # ``</head>`` is optional: the body's start tag ends the head.
+            del self._skipped[self._skipped.index("head"):]
         if tag in _SKIP_TAGS:
-            self._skip_depth = max(self._skip_depth - 1, 0) if end else self._skip_depth + 1
+            if not end:
+                self._skipped.append(tag)
+            elif self._skipped:
+                self._skipped.pop()
             return True
-        return self._skip_depth > 0
+        return self.skipping
 
 
 class _HtmlToMarkdownParser(SkippingHTMLParser):

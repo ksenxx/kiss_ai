@@ -27,41 +27,22 @@ from __future__ import annotations
 
 import logging
 import os
+import shlex
 import shutil
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, MergeResult
+from kiss.tests.agents.sorcar.conftest import git as _run
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import posix_only
-
-
-def _run(repo: Path, *args: str) -> str:
-    """Run git in *repo*, asserting success, and return its stdout."""
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False,
-    )
-    assert proc.returncode == 0, f"git {args} failed: {proc.stderr}"
-    return proc.stdout
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a real git repo with one commit on ``main``."""
-    path.mkdir(parents=True)
-    _run(path, "init", "-q", "-b", "main")
-    _run(path, "config", "user.email", "t@t.com")
-    _run(path, "config", "user.name", "T")
-    (path / "f.txt").write_text("a\nb\nc\n")
-    _run(path, "add", ".")
-    _run(path, "commit", "-qm", "initial")
-    return path
 
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    return _make_repo(tmp_path / "repo")
+    return make_repo(tmp_path / "repo", {"f.txt": "a\nb\nc\n"})
 
 
 @pytest.fixture
@@ -73,7 +54,10 @@ def git_log(tmp_path: Path) -> Iterator[Path]:
     shim_dir = tmp_path / "bin"
     shim_dir.mkdir()
     shim = shim_dir / "git"
-    shim.write_text(f'#!/bin/sh\necho "$@" >> {log}\nexec {real_git} "$@"\n')
+    shim.write_text(
+        f'#!/bin/sh\necho "$@" >> {shlex.quote(str(log))}\n'
+        f'exec {shlex.quote(real_git)} "$@"\n'
+    )
     shim.chmod(0o755)
     path_before = os.environ["PATH"]
     os.environ["PATH"] = f"{shim_dir}{os.pathsep}{path_before}"
@@ -373,9 +357,10 @@ def test_sweep_keeps_marker_while_the_branch_exists(repo: Path) -> None:
 def failing_git(tmp_path: Path) -> Iterator[Path]:
     """Put a ``git`` shim first on PATH that fails the subcommand named in a file.
 
-    Yields the file; write ``"<sub> <arg>"`` (e.g. ``"rev-parse --verify"``)
-    to make exactly that invocation exit 124 (``_git``'s timeout code);
-    everything else is forwarded to the real git.  ``_git`` runs
+    Yields the file; write ``"<sub> <arg>"`` (e.g. ``"for-each-ref --format=%(refname:short)"``)
+    to make exactly that invocation exit 124 (``_git``'s timeout code)
+    and append a line to ``hits.txt`` beside it; everything else is
+    forwarded to the real git.  ``_git`` runs
     ``git -c core.quotepath=false -C <cwd> <sub> <arg> ...``, so the
     subcommand is argv 5 and 6.
     """
@@ -388,8 +373,9 @@ def failing_git(tmp_path: Path) -> Iterator[Path]:
     shim = shim_dir / "git"
     shim.write_text(
         "#!/bin/sh\n"
-        f'[ "$5 $6" = "$(cat {spec})" ] && exit 124\n'
-        f'exec {real_git} "$@"\n'
+        f'[ "$5 $6" = "$(cat {shlex.quote(str(spec))})" ] && '
+        f'{{ echo "$5" >> {shlex.quote(str(tmp_path / "hits.txt"))}; exit 124; }}\n'
+        f'exec {shlex.quote(real_git)} "$@"\n'
     )
     shim.chmod(0o755)
     path_before = os.environ["PATH"]
@@ -401,9 +387,9 @@ def failing_git(tmp_path: Path) -> Iterator[Path]:
 
 
 @posix_only("the git shim is a sh script")
-@pytest.mark.parametrize(
-    "failing_call", ["rev-parse --verify", "for-each-ref --format=%(refname:short)"],
-)
+# The sweep enumerates refs with for-each-ref alone: a ``rev-parse --verify``
+# case was never called (the hit check below shows it) and passed vacuously.
+@pytest.mark.parametrize("failing_call", ["for-each-ref --format=%(refname:short)"])
 def test_sweep_keeps_marker_and_config_when_git_fails(
     repo: Path, failing_git: Path, failing_call: str,
 ) -> None:
@@ -419,6 +405,7 @@ def test_sweep_keeps_marker_and_config_when_git_fails(
 
     assert GitWorktreeOps.sweep_orphaned_state(repo) == 0
 
+    assert (failing_git.parent / "hits.txt").read_text().split()[0] == failing_call.split()[0]
     failing_git.write_text("")
     assert GitWorktreeOps.branch_exists(repo, "kiss/wt-probe")
     assert _marker(repo, "kiss/wt-probe").exists()

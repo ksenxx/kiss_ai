@@ -23,14 +23,10 @@ answering run.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
-import shutil
-import tempfile
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -48,34 +44,19 @@ from kiss.server.commands import _CommandsMixin
 from kiss.server.server import AgentServer
 from kiss.server.task_update import charge_side_channel_usage
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
-from kiss.tests.local_ws import fake_daemon
+from kiss.tests.local_ws import ThreadedFakeDaemon
 from kiss.tests.server.pause import Pause, Pauses
 
 ANSWER = "<p>because</p>"
 
 
-class _AnswerDaemon:
+class _AnswerDaemon(ThreadedFakeDaemon):
     """Serves one ``/ask`` run over a real ``wss://`` socket: a result costing $0.25."""
 
     def __init__(self) -> None:
-        self._dir = Path(tempfile.mkdtemp(prefix="kiss_ask_charge_"))
-        self.endpoint_file = self._dir / "sorcar-local.json"
-        self._loop = asyncio.new_event_loop()
-        self._stop = asyncio.Event()
-        self._ready = threading.Event()
-        self._thread = threading.Thread(
-            target=self._loop.run_until_complete, args=(self._main(),), daemon=True,
-        )
-        self._thread.start()
-        if not self._ready.wait(timeout=30):
-            raise RuntimeError("stand-in daemon did not start")
+        super().__init__("kiss_ask_charge_")
 
-    async def _main(self) -> None:
-        async with fake_daemon(self._dir, self._serve, endpoint_file=self.endpoint_file):
-            self._ready.set()
-            await self._stop.wait()
-
-    async def _serve(self, ws: ServerConnection) -> None:
+    async def _handle(self, ws: ServerConnection) -> None:
         tab_id = json.loads(await ws.recv()).get("tabId", "")
         for event in (
             {"type": "status", "running": True},
@@ -88,13 +69,6 @@ class _AnswerDaemon:
             await ws.send(json.dumps({**event, "tabId": tab_id}))
         with contextlib.suppress(Exception):
             await ws.recv()
-
-    def close(self) -> None:
-        """Stop serving and remove the endpoint directory."""
-        self._loop.call_soon_threadsafe(self._stop.set)
-        self._thread.join(timeout=10)
-        self._loop.close()
-        shutil.rmtree(self._dir, ignore_errors=True)
 
 
 @pytest.mark.skipif(
@@ -110,10 +84,6 @@ def test_ask_answer_is_delivered_when_the_charge_raises(
         "owner task", "", {"cost": 1.0, "tokens": 100, "steps": 2,
                            "endTs": int(time.time() * 1000)},
     )
-    daemon = _AnswerDaemon()
-    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
-    server = AgentServer()
     starved = contextlib.ExitStack()
     charged: list[bool] = []
 
@@ -127,7 +97,11 @@ def test_ask_answer_is_delivered_when_the_charge_raises(
         starved.close()
         return False
 
+    daemon = _AnswerDaemon()
     try:
+        monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
+        monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+        server = AgentServer()
         with Pauses(
             Pause(charge_side_channel_usage.__code__, starve_at_charge),
             Pause(_CommandsMixin._broadcast_ask_answer.__code__, restore_at_answer),

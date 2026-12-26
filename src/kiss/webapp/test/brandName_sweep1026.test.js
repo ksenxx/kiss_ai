@@ -63,9 +63,10 @@ runner.test(
       'Open a terminal on the machine running Seamless Loop as a tab',
     );
     const readable = readableStrings(win.document);
-    assert.ok(
-      readable.some(s => s.includes('Welcome to ' + BRAND)),
-      'the welcome heading names the brand',
+    assert.deepStrictEqual(
+      Array.from(win.document.querySelectorAll('#welcome .welcome-logo'), logo => logo.alt),
+      [BRAND, BRAND],
+      'both welcome logos name the installed brand',
     );
     assert.deepStrictEqual(
       readable.filter(s => s.includes('KISS Sorcar')),

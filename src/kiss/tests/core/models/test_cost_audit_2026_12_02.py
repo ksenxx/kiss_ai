@@ -220,12 +220,12 @@ def test_govcloud_claude_profiles_bill_the_aws_price_list(
 
 
 def test_govcloud_bills_older_claude_models_above_the_commercial_rate_too() -> None:
-    """Claude 3 Haiku: $0.25 / $1.25 on every commercial profile, $0.30 / $1.50 in GovCloud."""
-    commercial = "bedrock/us.anthropic.claude-3-haiku-20240307-v1:0"
-    govcloud = "bedrock/us-gov.anthropic.claude-3-haiku-20240307-v1:0"
-    assert _rates(commercial)[:2] == pytest.approx((0.25, 1.25))
+    """Claude Opus 4.1: $15 / $75 on every commercial profile, $18 / $90 in GovCloud."""
+    commercial = "bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0"
+    govcloud = "bedrock/us-gov.anthropic.claude-opus-4-1-20250805-v1:0"
+    assert _rates(commercial)[:2] == pytest.approx((15.0, 75.0))
     assert bedrock_price_factor(govcloud) == 1.2
-    assert _rates(govcloud)[:2] == pytest.approx((0.30, 1.50))
+    assert _rates(govcloud)[:2] == pytest.approx((18.0, 90.0))
 
 
 def test_govcloud_haiku_5_5_long_context_rates() -> None:
@@ -504,19 +504,19 @@ def _set_bedrock(monkeypatch: pytest.MonkeyPatch, region: str) -> None:
 @pytest.mark.parametrize(
     ("built_in", "client_in", "dollars"),
     [
-        # Claude 3 Haiku: $0.25 / $1.25 in the commercial regions, $0.30 / $1.50
+        # Claude Opus 4.1: $15 / $75 in the commercial regions, $18 / $90
         # in AWS GovCloud; 10K input + 10K output tokens.
-        ("us-east-1", "us-gov-west-1", 0.018),
-        ("us-gov-west-1", "us-east-1", 0.015),
-        ("us-gov-west-1", "us-gov-east-1", 0.018),
-        ("us-east-1", "eu-west-1", 0.015),
+        ("us-east-1", "us-gov-west-1", 1.08),
+        ("us-gov-west-1", "us-east-1", 0.9),
+        ("us-gov-west-1", "us-gov-east-1", 1.08),
+        ("us-east-1", "eu-west-1", 0.9),
     ],
 )
 def test_an_in_region_claude_id_bills_the_region_its_client_was_built_for(
     monkeypatch: pytest.MonkeyPatch, built_in: str, client_in: str, dollars: float
 ) -> None:
     """A region saved between building a model and its client moves both."""
-    name = "bedrock/anthropic.claude-3-haiku-20240307-v1:0"
+    name = "bedrock/anthropic.claude-opus-4-1-20250805-v1:0"
     _set_bedrock(monkeypatch, built_in)
     model = model_factory(name)
     _set_bedrock(monkeypatch, client_in)

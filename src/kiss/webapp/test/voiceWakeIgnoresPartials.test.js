@@ -54,12 +54,11 @@ const {
   speak,
 } = require('./voice_page_helpers');
 
-const {test, report} = makeRunner();
-
-// Every page built; closed after the run so the pipeline's armed safety
-// timers (45 s wake flash, 60 s transcribing flash) do not keep node
-// alive and a failed assertion cannot hang the suite.
+// Every page built; the runner closes them when each test has ended,
+// pass or fail, so the pipeline's armed safety timers (45 s wake flash,
+// 60 s transcribing flash) do not keep node alive.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
 function makeVoicePage() {
   const page = makeHelperPage();
@@ -297,7 +296,6 @@ async function main() {
   await test('so does a late confirmation of a free final that came first', () =>
     lateConfirmation(false));
 
-  windows.forEach(win => win.close());
   report('voiceWakeIgnoresPartials');
 }
 

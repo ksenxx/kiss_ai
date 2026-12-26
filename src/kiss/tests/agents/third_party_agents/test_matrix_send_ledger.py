@@ -34,30 +34,18 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelRunner,
     load_channel_state,
 )
-from kiss.agents.third_party_agents.matrix.matrix_sea import (
-    MatrixChannelBackend,
-    _client_from_config,
-    _raise_on_error,
-)
+from kiss.agents.third_party_agents.matrix.matrix_sea import MatrixChannelBackend, _raise_on_error
 from kiss.tests.agents.third_party_agents.recording_http import (
     JsonWebhookServer,
     serve_json_webhook,
 )
+from kiss.tests.agents.third_party_agents.test_matrix_send_retry_wave2 import _backend_for
 
 
 @pytest.fixture
 def homeserver() -> Iterator[JsonWebhookServer]:
     """A local HTTP server answering every PUT with the test's canned JSON reply."""
     yield from serve_json_webhook()
-
-
-def _backend_for(server: JsonWebhookServer) -> MatrixChannelBackend:
-    """Build a backend whose real nio client talks to *server*."""
-    backend = MatrixChannelBackend()
-    backend._client = _client_from_config(
-        {"homeserver_url": server.base_url, "access_token": "tok", "user_id": "@bot:example.org"}
-    )
-    return backend
 
 
 class TestRaiseOnSendErrorHelper:
@@ -96,7 +84,7 @@ class TestSendMessageLedgerContract:
         """A refusal nio returns as RoomSendError surfaces as RuntimeError."""
         homeserver.response_status = 403
         homeserver.response_body = {"errcode": "M_FORBIDDEN", "error": "Not in the room."}
-        backend = _backend_for(homeserver)
+        backend = _backend_for(homeserver.base_url)
         try:
             with pytest.raises(RuntimeError) as excinfo:
                 backend.send_message("!room:example.org", "hello")
@@ -109,7 +97,7 @@ class TestSendMessageLedgerContract:
     def test_send_message_success_does_not_raise(self, homeserver: JsonWebhookServer) -> None:
         """A 200 carrying an event id completes silently with the message on the wire."""
         homeserver.response_body = {"event_id": "$event1"}
-        backend = _backend_for(homeserver)
+        backend = _backend_for(homeserver.base_url)
         try:
             backend.send_message("!room:example.org", "hello")
         finally:

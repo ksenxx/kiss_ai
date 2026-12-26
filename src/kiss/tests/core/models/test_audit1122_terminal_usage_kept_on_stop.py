@@ -29,9 +29,8 @@ at the entry of the real function with :class:`Pause`.
 from __future__ import annotations
 
 import json
-import os
-import sys
 import threading
+from functools import partial
 from pathlib import Path
 from types import CodeType
 from typing import Any
@@ -43,14 +42,13 @@ from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models import claude_code_model as cc_module
 from kiss.core.models import stream_abort
-from kiss.core.models.claude_code_model import _find_claude_cli
 from kiss.core.models.model import _CLIProcess
 from kiss.core.models.model_info import calculate_cost
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.core.utils import finish
-from kiss.tests.conftest import install_cli_script
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer, sse
-from kiss.tests.server.pause import Pause
+from kiss.tests.core.models.test_cli_subprocess_lifecycle import install_cli
+from kiss.tests.server.pause import Pause, on_thread
 
 _MODEL = "claude-opus-5-5"
 _FINAL_USAGE = {"input_tokens": 1000, "output_tokens": 100}
@@ -58,7 +56,7 @@ _FINAL_COST = calculate_cost(_MODEL, 1000, 100)
 _DEADLINE = 20.0
 
 # A stand-in CLI: reads the prompt, prints its events (one per line), exits 0.
-_FAKE_CLAUDE = """#!{python}
+_FAKE_CLAUDE = """
 import json, sys
 sys.stdin.read()
 for event in json.loads({events!r}):
@@ -119,15 +117,13 @@ _ANTHROPIC_RUN: dict[str, Any] = {
 }
 
 
-def _always(frame_locals: dict[str, Any]) -> bool:
-    """A :class:`Pause` matcher: hold the first thread that enters the code."""
-    return True
-
-
 def _run_task(
     agent: KISSAgent, stop: threading.Event, run_kwargs: dict[str, Any], outcome: list[Any]
 ) -> None:
     """Run *agent* as a stoppable task thread; record what its run returned or raised."""
+    if stop.is_set():  # started only after the test gave up on the run
+        outcome.append(KeyboardInterrupt())
+        return
     stop_signal.set_thread_stop_event(stop)
     try:
         outcome.append(agent.run(verbose=False, **run_kwargs))
@@ -155,15 +151,19 @@ def _stopped_at(code: CodeType, forced: bool, run_kwargs: dict[str, Any]) -> KIS
     worker = threading.Thread(
         target=_run_task, args=(agent, stop, run_kwargs, outcome), daemon=True
     )
-    with Pause(code, _always) as held:
-        worker.start()
-        assert held.paused.wait(_DEADLINE), f"the call never reached {code.co_name}: {outcome}"
+    try:
+        with Pause(code, partial(on_thread, worker)) as held:
+            worker.start()
+            assert held.paused.wait(_DEADLINE), f"the call never reached {code.co_name}: {outcome}"
+            stop.set()
+            if forced:
+                assert worker.ident is not None
+                assert inject_async_exception(worker.ident, KeyboardInterrupt) == 1
+    finally:  # a failed rendezvous must not leave the turn running past the fixtures
         stop.set()
-        if forced:
-            assert worker.ident is not None
-            assert inject_async_exception(worker.ident, KeyboardInterrupt) == 1
-    worker.join(_DEADLINE)
-    assert not worker.is_alive(), "the stopped run never ended"
+        if worker.is_alive():  # a failed or interrupted start leaves nothing to join
+            worker.join(_DEADLINE)
+        assert not worker.is_alive(), "the stopped run never ended"
     assert isinstance(outcome[0], KeyboardInterrupt), repr(outcome[0])
     return agent
 
@@ -186,14 +186,9 @@ def _cc_run(
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api-test")
     monkeypatch.setattr(DEFAULT_CONFIG, "CLAUDE_CODE_OAUTH_TOKEN", "")
     monkeypatch.setattr(DEFAULT_CONFIG, "claude_code_use_subscription", False)
-    # The directory's conftest stubs the locator; the real one finds the stand-in.
-    monkeypatch.setattr(cc_module, "_find_claude_cli", _find_claude_cli)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    install_cli_script(
-        bin_dir / "claude", _FAKE_CLAUDE.format(python=sys.executable, events=json.dumps(events))
-    )
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    install_cli(bin_dir, monkeypatch, "claude", _FAKE_CLAUDE.format(events=json.dumps(events)))
     return {
         "model_name": "cc/opus",
         "prompt_template": "Say the word.",

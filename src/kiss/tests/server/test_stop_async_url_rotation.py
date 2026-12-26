@@ -38,7 +38,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
@@ -48,9 +47,8 @@ import pytest
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server import web_server as ws
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import install_fake_cloudflared
+from kiss.tests.conftest import install_fake_cloudflared, serve_http
 from kiss.tests.server._ntfy_emulator import unroutable_base_url
-from kiss.tests.server.conftest import find_free_port
 
 _PINNED_URL = "https://stop-async-pinned.trycloudflare.com"
 
@@ -79,6 +77,37 @@ class _MetricsHandler(http.server.BaseHTTPRequestHandler):
         """Silence per-request logging."""
 
 
+def _restore_config(text: str | None) -> None:
+    """Put the user config back as *text* (``None``: there was none)."""
+    if text is None:
+        CONFIG_PATH.unlink(missing_ok=True)
+    else:
+        CONFIG_PATH.write_text(text)
+
+
+def _reap(proc: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
+    """Kill *proc* if it still runs and wait (bounded) for it to exit."""
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=10)
+
+
+def _isolate_globals(test: unittest.TestCase, tmp: Path, password: str) -> Path:
+    """Point the pidfile and the user config at *tmp* for *test*; return the pidfile.
+
+    Each override is undone by a cleanup registered right as it is
+    installed, so a setup that fails midway leaves no global behind.
+    """
+    pidfile = tmp / "cloudflared.pid"
+    test.addCleanup(setattr, ws, "_CLOUDFLARED_PIDFILE", ws._CLOUDFLARED_PIDFILE)
+    ws._CLOUDFLARED_PIDFILE = pidfile
+    test.addCleanup(
+        _restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None,
+    )
+    save_config({"remote_password": password})
+    return pidfile
+
+
 @pytest.mark.usefixtures("signed_in")
 class TestAdoptedTunnelUrlStableAcrossStopAsync(IsolatedAsyncioTestCase):
     """An adopted cloudflared's URL survives a full stop_async() cycle."""
@@ -86,14 +115,11 @@ class TestAdoptedTunnelUrlStableAcrossStopAsync(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         """Stand up one healthy fake cloudflared for two daemons to adopt."""
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         tmp = Path(self._tmp.name)
 
         # Fake cloudflared metrics endpoint (healthy, fixed hostname).
-        self._httpd = http.server.HTTPServer(
-            ("127.0.0.1", 0), _MetricsHandler,
-        )
-        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
-        metrics_port = self._httpd.server_address[1]
+        metrics_port = serve_http(self, _MetricsHandler)
 
         # Fake adopted cloudflared: a live process whose executable is
         # named ``cloudflared`` (the interpreter under that name: the
@@ -110,18 +136,12 @@ class TestAdoptedTunnelUrlStableAcrossStopAsync(IsolatedAsyncioTestCase):
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        self.addCleanup(_reap, self._cf_proc)
 
-        # Redirect the pidfile the adoption machinery reads/writes.
-        self._pidfile = tmp / "cloudflared.pid"
-        self._old_pidfile = ws._CLOUDFLARED_PIDFILE
-        ws._CLOUDFLARED_PIDFILE = self._pidfile
+        # Redirect the pidfile the adoption machinery reads/writes; a
+        # remote password is what authorizes the tunnel machinery.
+        self._pidfile = _isolate_globals(self, tmp, "stop-async-url-regr")
         ws._save_cloudflared_pidfile(self._cf_proc.pid, metrics_port, None)
-
-        # A remote password is what authorizes the tunnel machinery.
-        self._config_snapshot = (
-            CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
-        )
-        save_config({"remote_password": "stop-async-url-regr"})
 
         # Regression guard: if a future change makes stop_async() (or
         # the second start) decline/kill the adopted tunnel, the server
@@ -132,32 +152,18 @@ class TestAdoptedTunnelUrlStableAcrossStopAsync(IsolatedAsyncioTestCase):
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         install_fake_cloudflared(bin_dir, "import sys\nsys.exit(1)\n")
-        self._old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{self._old_path}"
+        old_path = os.environ.get("PATH", "")
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{old_path}"
 
         self._url_file = tmp / "remote-url.json"
         self._endpoint_file = tmp / "kiss-web-test-local.json"
-
-    async def asyncTearDown(self) -> None:
-        """Restore globals, reap the fake cloudflared, stop the metrics server."""
-        os.environ["PATH"] = self._old_path
-        ws._CLOUDFLARED_PIDFILE = self._old_pidfile
-        if self._config_snapshot is None:
-            CONFIG_PATH.unlink(missing_ok=True)
-        else:
-            CONFIG_PATH.write_text(self._config_snapshot)
-        if self._cf_proc.poll() is None:
-            self._cf_proc.kill()
-            self._cf_proc.wait()
-        self._httpd.shutdown()
-        self._httpd.server_close()
-        self._tmp.cleanup()
 
     def _make_server(self) -> RemoteAccessServer:
         """Build a tunnel-enabled server fully isolated to the temp dir."""
         return RemoteAccessServer(
             host="127.0.0.1",
-            port=find_free_port(),
+            port=0,
             work_dir=self._tmp.name,
             use_tunnel=True,
             url_file=self._url_file,
@@ -168,6 +174,7 @@ class TestAdoptedTunnelUrlStableAcrossStopAsync(IsolatedAsyncioTestCase):
     async def test_url_identical_across_stop_async_restart_cycle(self) -> None:
         """daemon A adopts → stop_async() → daemon B re-adopts the SAME URL."""
         server_a = self._make_server()
+        self.addAsyncCleanup(server_a.stop_async)
         await server_a.start_async()
         try:
             self.assertEqual(
@@ -198,6 +205,7 @@ class TestAdoptedTunnelUrlStableAcrossStopAsync(IsolatedAsyncioTestCase):
         )
 
         server_b = self._make_server()
+        self.addAsyncCleanup(server_b.stop_async)
         await server_b.start_async()
         try:
             self.assertEqual(
@@ -228,33 +236,20 @@ class TestSpawnedTunnelStopAsyncLeavesNoStaleState(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         """Start a real tunnel-less server plus an isolated pidfile."""
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         tmp = Path(self._tmp.name)
-        self._pidfile = tmp / "cloudflared.pid"
-        self._old_pidfile = ws._CLOUDFLARED_PIDFILE
-        ws._CLOUDFLARED_PIDFILE = self._pidfile
-        self._config_snapshot = (
-            CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
-        )
-        save_config({"remote_password": ""})
+        self._pidfile = _isolate_globals(self, tmp, "")
         self._server = RemoteAccessServer(
             host="127.0.0.1",
-            port=find_free_port(),
+            port=0,
             work_dir=self._tmp.name,
             use_tunnel=False,
             url_file=tmp / "remote-url.json",
             local_endpoint_file=tmp / "kiss-web-test-local.json",
             ntfy_base_url=unroutable_base_url(),
         )
+        self.addAsyncCleanup(self._server.stop_async)
         await self._server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        """Restore globals and clean up the temp dir."""
-        ws._CLOUDFLARED_PIDFILE = self._old_pidfile
-        if self._config_snapshot is None:
-            CONFIG_PATH.unlink(missing_ok=True)
-        else:
-            CONFIG_PATH.write_text(self._config_snapshot)
-        self._tmp.cleanup()
 
     async def test_spawned_tunnel_killed_and_pidfile_cleared(self) -> None:
         """A killed spawned tunnel must not leave a pidfile to mis-adopt.
@@ -268,37 +263,33 @@ class TestSpawnedTunnelStopAsyncLeavesNoStaleState(IsolatedAsyncioTestCase):
         proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(300)"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             start_new_session=True,
         )
+        self.addCleanup(_reap, proc)
         self._server._tunnel_proc = proc
         self._server._tunnel_metrics_port = 19999
         self._server._active_url = "https://doomed.trycloudflare.com"
         ws._save_cloudflared_pidfile(
             proc.pid, 19999, "https://doomed.trycloudflare.com",
         )
-        try:
-            await self._server.stop_async()
-            self.assertIsNotNone(
-                proc.poll(),
-                "stop_async() leaked the SELF-SPAWNED cloudflared",
-            )
-            self.assertFalse(
-                self._pidfile.exists(),
-                "stop_async() left a stale pidfile behind — the next "
-                "daemon may adopt a dead/recycled pid and advertise a "
-                "URL that routes nowhere",
-            )
-            self.assertIsNone(
-                ws._try_adopt_existing_cloudflared(),
-                "a daemon starting after stop_async() adopted the "
-                "killed tunnel's stale state",
-            )
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+        await self._server.stop_async()
+        self.assertIsNotNone(
+            proc.poll(),
+            "stop_async() leaked the SELF-SPAWNED cloudflared",
+        )
+        self.assertFalse(
+            self._pidfile.exists(),
+            "stop_async() left a stale pidfile behind — the next "
+            "daemon may adopt a dead/recycled pid and advertise a "
+            "URL that routes nowhere",
+        )
+        self.assertIsNone(
+            ws._try_adopt_existing_cloudflared(),
+            "a daemon starting after stop_async() adopted the "
+            "killed tunnel's stale state",
+        )
 
 
 if __name__ == "__main__":

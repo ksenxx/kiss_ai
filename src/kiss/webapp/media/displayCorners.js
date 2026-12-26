@@ -3,18 +3,9 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 /* global screen */
-// Tells the stylesheet how round the corners of an iPhone's screen are,
-// so the composer's bottom corners can follow them (the
-// `.display-corners` rules of remote-codex.css).
-//
-// A page opened from an iPhone's Home Screen icon has the whole glass
-// to itself, and the composer sits in its two bottom corners.  A box
-// looks right there only when its corners are CONCENTRIC with the
-// display's: one gap to the left, right and bottom edge, and a radius
-// of the display's radius minus that gap.  No web API tells the
-// display's radius (CSSWG issue 6259, open since 2021), so it comes
-// from the table below, keyed on what the phone does report: its
-// screen size in CSS px and its pixel ratio.
+// A Home Screen app on an iPhone can use the whole display. Report
+// its corners and enable the safe area so the chat bubble, bottom
+// strip and content views stay clear of the home indicator.
 //
 // Only a Home Screen web app on a listed iPhone is touched
 // (`navigator.standalone`, which iOS alone defines): in a Safari tab
@@ -22,8 +13,7 @@
 // the phone is held upright the page asks for the whole screen
 // (`viewport-fit=cover`), without which iOS reports no bottom inset to
 // keep the home indicator clear of, and <html> carries the class
-// `display-corners`.  Held sideways the composer is nowhere near a
-// corner: both are dropped and the ordinary layout applies.
+// `display-corners`. Held sideways the ordinary layout applies.
 //
 // _build_html inlines this file in <head> (the HEAD_SCRIPT placeholder
 // of media/chat.html), so the first paint already has the final shape.

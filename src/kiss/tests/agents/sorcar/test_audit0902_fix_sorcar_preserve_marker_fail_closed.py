@@ -28,7 +28,6 @@ parent process then runs the real reclaim.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import textwrap
@@ -39,6 +38,7 @@ import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
+from kiss.tests.conftest import source_pinned_env
 from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
 
 
@@ -70,12 +70,11 @@ _CHILD = """
     lock.rmdir()  # empty: the worktree setup removed its own marker
     lock.write_text("")
     try:
-        first = agent.{first_call}
+        first = agent._retire_previous_worktree()
     finally:
         lock.unlink()
     out = {{
         "branch": wt.branch,
-        "wt_dir": str(wt.wt_dir),
         "first_result": repr(first),
         "claim_kept": agent._wt is wt,
         "pending_after_failure": agent._wt_pending,
@@ -91,26 +90,20 @@ _CHILD = """
     }}
     # The retry a later user action performs once the claim is kept.
     if agent._wt is not None:
-        out["retry_result"] = repr(agent.{retry_call})
+        out["retry_result"] = repr(agent._retire_previous_worktree())
     out["claim_kept_after_retry"] = agent._wt is not None
     out["marker_after_retry"] = GitWorktreeOps.load_preserve_marker(repo, wt.branch)
     print("RESULT " + json.dumps(out))
 """
 
 
-def _run_owner(
-    env: IsolatedKissHome, *, first_call: str, retry_call: str,
-) -> dict:
+def _run_owner(env: IsolatedKissHome) -> dict:
     """Run the owner scenario in a child process and return its report."""
-    code = textwrap.dedent(_CHILD).format(
-        repo=str(env.repo),
-        first_call=first_call,
-        retry_call=retry_call,
-    )
-    child_env = dict(os.environ, KISS_HOME=str(env.kiss_home))
+    code = textwrap.dedent(_CHILD).format(repo=str(env.repo))
     proc = subprocess.run(
         [sys.executable, "-c", code],
-        capture_output=True, text=True, cwd=str(env.repo), timeout=180, env=child_env,
+        capture_output=True, text=True, cwd=str(env.repo), timeout=180,
+        env=source_pinned_env(KISS_HOME=str(env.kiss_home)),
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")][-1]
@@ -129,7 +122,7 @@ def _branch_has_agent_file(repo: Path, branch: str) -> bool:
     """Whether ``agent.txt`` (the unaccepted work) is committed on *branch*."""
     proc = subprocess.run(
         ["git", "-C", str(repo), "show", f"{branch}:agent.txt"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=60,
     )
     return proc.returncode == 0 and proc.stdout == "unaccepted work\n"
 
@@ -165,11 +158,7 @@ def test_retire_previous_worktree_keeps_claim_until_marker_is_durable(
     """``_retire_previous_worktree`` (new task / new chat / stop / tab
     close) must not drop ``_wt`` when the preserve marker cannot be
     written."""
-    report = _run_owner(
-        env,
-        first_call="_retire_previous_worktree()",
-        retry_call="_retire_previous_worktree()",
-    )
+    report = _run_owner(env)
     # The work WAS preserved (committed on its branch); only the claim is kept.
     assert report["first_result"] == "True"
     assert report["retry_result"] == "True"

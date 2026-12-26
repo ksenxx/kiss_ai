@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import pytest
 
@@ -37,6 +37,7 @@ from kiss.tests.agents.third_party_agents.test_muse_connect_flows import (
     _AuthHandler,
     _AuthServer,
 )
+from kiss.tests.conftest import source_pinned_env
 
 # Runs in the child.  argv: shim directory, homeserver URL.  Prints
 # "started" once the device grant is pending, waits for a line on stdin
@@ -51,10 +52,11 @@ except ImportError:
 else:
     raise SystemExit("the shim did not hide nio")
 from kiss.agents.third_party_agents.matrix.matrix_sea import MatrixAgent, _config
-from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
 
+# Nothing from kiss.tests: importing its conftest points KISS_HOME at a
+# temp dir of its own, away from the test's isolated home.
 agent = MatrixAgent()
-tools = auth_tools(agent)
+tools = {tool.__name__: tool for tool in agent._get_auth_tools()}
 homeserver = sys.argv[2]
 legacy = json.loads(tools["authenticate_matrix"](homeserver, "tok"))
 legacy_saved = _config.path.exists()
@@ -99,27 +101,34 @@ def _read_line(fd: int, timeout: float) -> str | None:
     A daemon thread does the blocking reads (``select()`` does not watch
     pipes on Windows) and accumulates whatever arrives until a newline
     shows up, so a partial line stalls the thread, not the parent, which
-    gives up at the deadline.
+    gives up at the deadline.  The thread reads its own duplicate of *fd*,
+    wrapped in a file object: a reader that outlives its deadline keeps
+    reading the same pipe even after the caller closes *fd* and the number
+    goes to another pipe, and the caller never closes the duplicate itself
+    (the reader closes it, or the garbage collector once a thread that
+    never ran drops it).
     """
     chunks: list[bytes] = []
     done = threading.Event()
-    threading.Thread(target=_read_until_newline, args=(fd, chunks, done), daemon=True).start()
+    stream = os.fdopen(os.dup(fd), "rb", buffering=0)
+    threading.Thread(target=_read_until_newline, args=(stream, chunks, done), daemon=True).start()
+    del stream  # the thread's reference is the only one left
     if not done.wait(timeout):
         return None
     return b"".join(chunks).split(b"\n", 1)[0].decode()
 
 
-def _read_until_newline(fd: int, chunks: list[bytes], done: threading.Event) -> None:
-    """Append reads of *fd* to *chunks* until a newline or EOF, then set *done*."""
+def _read_until_newline(stream: BinaryIO, chunks: list[bytes], done: threading.Event) -> None:
+    """Append reads of *stream* to *chunks* until a newline or EOF, close it, set *done*."""
     try:
         while True:
-            chunk = os.read(fd, 4096)
+            chunk = stream.read(4096) or b""
             chunks.append(chunk)
             if not chunk or b"\n" in chunk:
                 break
-    except OSError:  # the pipe was closed under a read that outlived its deadline
-        pass
-    done.set()
+    finally:
+        stream.close()
+        done.set()
 
 
 def _run_child(
@@ -138,6 +147,7 @@ def _run_child(
         stderr_path.open("w") as stderr,
         subprocess.Popen(
             [sys.executable, "-c", script, str(shim), server.base_url],
+            env=source_pinned_env(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr,

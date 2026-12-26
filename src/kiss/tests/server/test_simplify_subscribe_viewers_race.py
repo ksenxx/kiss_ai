@@ -17,25 +17,29 @@ The fix re-checks ``busy()`` and subscribes + broadcasts under ONE
 lock hold per viewer, exactly as ``_broadcast_status_end_to_viewers``
 already does for the end event.
 
-The window is made deterministic through the ``_race_delay()`` test
-hook between the viewer scan and the per-viewer work: the test's stand-in
-holds A's worker there until V's run is installed, so the interleaving
-is fixed whatever the load (the ``KISS_RACE_DELAY`` sleep is capped at
-0.1 s, which a busy machine overshoots).  The printer is a real
-``JsonPrinter`` subclass that records what it broadcasts.
+The window is made deterministic at the real ``_race_delay()`` test
+hook between the viewer scan and the per-viewer work: a :class:`Pause`
+holds A's worker (and only it) at its entry until V's run is installed,
+so the interleaving is fixed whatever the load (the ``KISS_RACE_DELAY``
+sleep is capped at 0.1 s, which a busy machine overshoots).  The
+printer is a real ``JsonPrinter`` subclass that records what it
+broadcasts.
 """
 
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
-import pytest
-
-from kiss.server import agent_state, task_runner
+from kiss.core.locked import _race_delay
+from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import clear_tab_states
+from kiss.tests.server.pause import Pause, on_thread
 
 
 class _CapturePrinter(JsonPrinter):
@@ -53,11 +57,7 @@ class _CapturePrinter(JsonPrinter):
         super().broadcast(event)
 
 
-def _noop() -> None:
-    """Target for the never-started placeholder worker thread."""
-
-
-def _install_own_run(server: AgentServer, tab_id: str, chat_id: str) -> AgentState:
+def _install_own_run(server: AgentServer, tab_id: str, chat_id: str) -> None:
     """Register *tab_id*'s own run exactly as ``_cmd_run`` does before starting it."""
     with server._state_lock:
         state = AgentState(
@@ -66,16 +66,21 @@ def _install_own_run(server: AgentServer, tab_id: str, chat_id: str) -> AgentSta
             tab_id=tab_id,
             server_owned=True,
             stop_event=threading.Event(),
-            task_thread=threading.Thread(target=_noop, daemon=True),
+            task_thread=threading.Thread(daemon=True),
         )
         agent_state.register(state)
         server.printer.broadcast({"type": "clear", "chat_id": chat_id, "tabId": tab_id})
-    return state
 
 
-def test_viewer_whose_run_lands_mid_subscribe_is_not_hijacked(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _call_recording(errors: list[BaseException], fn: Callable[..., Any], **kwargs: Any) -> None:
+    """Run ``fn(**kwargs)``, appending whatever it raises to *errors*."""
+    try:
+        fn(**kwargs)
+    except BaseException as exc:
+        errors.append(exc)
+
+
+def test_viewer_whose_run_lands_mid_subscribe_is_not_hijacked() -> None:
     chat_id = "chat-subscribe-race"
     launcher, viewer = "launcher-tab", "viewer-tab"
     task_a = "task-a-row"
@@ -84,31 +89,29 @@ def test_viewer_whose_run_lands_mid_subscribe_is_not_hijacked(
     with server._state_lock:
         server._tab_chat_views[launcher] = chat_id
         server._tab_chat_views[viewer] = chat_id
-    scanned, own_run_installed = threading.Event(), threading.Event()
-
-    def hold_scan_to_subscribe_window() -> None:
-        """A's worker, past the viewer scan and off the lock: wait for V's run."""
-        scanned.set()
-        own_run_installed.wait(timeout=10)
-
-    monkeypatch.setattr(task_runner, "_race_delay", hold_scan_to_subscribe_window)
+    errors: list[BaseException] = []
+    worker = threading.Thread(
+        target=_call_recording,
+        args=(errors, server._subscribe_chat_viewers),
+        kwargs={
+            "task_id": task_a, "chat_id": chat_id, "source_tab_id": launcher, "start_ms": 123,
+        },
+        daemon=True,
+    )
     try:
-        worker = threading.Thread(
-            target=server._subscribe_chat_viewers,
-            args=(task_a, chat_id),
-            kwargs={"source_tab_id": launcher, "start_ms": 123},
-            daemon=True,
-        )
-        worker.start()
-        # Land the viewer's own run inside A's worker's race window.
-        assert scanned.wait(timeout=10), "A's worker never reached the race window"
-        _install_own_run(server, viewer, chat_id)
-        own_run_installed.set()
-        worker.join(timeout=10)
-        assert not worker.is_alive()
+        # A's worker, past the viewer scan and off the lock, is held at
+        # the hook until the viewer's own run is installed.
+        with Pause(_race_delay.__code__, partial(on_thread, worker)) as window:
+            worker.start()
+            assert window.paused.wait(timeout=30), "A's worker never reached the race window"
+            _install_own_run(server, viewer, chat_id)
+        assert not window.expired, "the race window closed before the viewer's run landed"
     finally:
-        own_run_installed.set()
-        agent_state.agent_states.clear()
+        if worker.ident is not None:
+            worker.join(timeout=30)
+        clear_tab_states(viewer)
+    assert not worker.is_alive(), "A's worker never finished"
+    assert errors == []
 
     with printer._lock:
         subscribers = set(printer._subscribers.get(task_a, set()))

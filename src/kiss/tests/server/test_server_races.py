@@ -28,7 +28,6 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -55,23 +54,24 @@ class TestOverlappingIndexRequests(unittest.TestCase):
         for rel in ("a.py", "sub/b.py"):
             (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.root / rel).write_text("")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.registry = FileIndexRegistry(
             home=str(self.tmpdir / "home"), cache_dir=self.tmpdir / "cache",
         )
-
-    def tearDown(self) -> None:
-        self.registry.stop()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(self.registry.stop)
 
     def test_overlapping_requests_leave_one_consistent_index(self) -> None:
         reg = self.registry
         root = str(self.root)
         first_built = threading.Event()
         gate = threading.Event()
+        self.addCleanup(gate.set)  # cleanups run LIFO: before registry.stop()
+        gate_timed_out: list[bool] = []
 
         def hold_worker() -> None:
             first_built.set()
-            gate.wait(timeout=10)
+            if not gate.wait(timeout=60):
+                gate_timed_out.append(True)
 
         reg.ensure(root, hold_worker)
         self.assertTrue(first_built.wait(10), "first build never finished")
@@ -82,16 +82,28 @@ class TestOverlappingIndexRequests(unittest.TestCase):
 
         # The worker is parked inside ``hold_worker``.  Change the tree
         # and queue two overlapping requests for the same root from two
-        # threads while the first index is still the published one.
-        time.sleep(0.02)  # coarse mtime clocks: the directory must look changed
+        # threads while the first index is still the published one.  No
+        # mtime sleep is needed: a directory scanned within ``_RACY_NS``
+        # of its mtime is recorded as older, so the next scan relists it.
         (self.root / "c.py").write_text("")
         (self.root / "sub" / "b.py").unlink()
         second_done = threading.Event()
-        t = threading.Thread(target=reg.ensure, args=(root, second_done.set), daemon=True)
+        enqueued: list[object] = []
+
+        def second_ensure() -> None:
+            try:
+                enqueued.append(reg.ensure(root, second_done.set))
+            except BaseException as exc:  # surfaced by the assertion below
+                enqueued.append(exc)
+
+        t = threading.Thread(target=second_ensure, daemon=True)
         t.start()
         reg.refresh(root)
-        t.join(timeout=5)
+        t.join(timeout=10)
+        self.assertFalse(t.is_alive(), "ensure blocked while the worker was gated")
+        self.assertEqual(enqueued, [True], "the second ensure was not queued")
         self.assertFalse(second_done.is_set(), "second build ran while the worker was gated")
+        self.assertFalse(gate_timed_out, "the gate opened on its own timeout")
 
         gate.set()
         self.assertTrue(second_done.wait(10), "queued ensure never completed")

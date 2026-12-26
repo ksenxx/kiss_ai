@@ -31,32 +31,7 @@ from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, _git
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo on branch ``main`` with one initial commit."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    for key, val in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, val],
-            capture_output=True,
-            check=True,
-        )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 
 @contextmanager
@@ -93,6 +68,7 @@ def _kiss_branches(repo: Path) -> list[str]:
         capture_output=True,
         text=True,
         env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        timeout=60,
     )
     return [b for b in result.stdout.strip().splitlines() if b]
 
@@ -103,8 +79,8 @@ class TestGitEnvLeak:
     def test_discover_repo_ignores_git_dir_env(self) -> None:
         """discover_repo(B) must return B even when GIT_DIR points at A."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo_a = _make_repo(Path(tmp) / "A")
-            repo_b = _make_repo(Path(tmp) / "B")
+            repo_a = make_repo(Path(tmp) / "A")
+            repo_b = make_repo(Path(tmp) / "B")
             with _hook_env(repo_a):
                 found = GitWorktreeOps.discover_repo(repo_b)
             assert found is not None
@@ -116,8 +92,8 @@ class TestGitEnvLeak:
     def test_dirty_state_checked_in_target_repo_not_env_repo(self) -> None:
         """has_uncommitted_changes(B) must reflect B's state, not A's."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo_a = _make_repo(Path(tmp) / "A")
-            repo_b = _make_repo(Path(tmp) / "B")
+            repo_a = make_repo(Path(tmp) / "A")
+            repo_b = make_repo(Path(tmp) / "B")
             (repo_b / "README.md").write_text("# Test\ndirty in B\n")
             with _hook_env(repo_a):
                 assert GitWorktreeOps.has_uncommitted_changes(repo_b), (
@@ -131,8 +107,8 @@ class TestGitEnvLeak:
         """_try_setup_worktree(B) must create branch+worktree in B and
         copy B's dirty file — never touch repo A from the environment."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo_a = _make_repo(Path(tmp) / "A")
-            repo_b = _make_repo(Path(tmp) / "B")
+            repo_a = make_repo(Path(tmp) / "A")
+            repo_b = make_repo(Path(tmp) / "B")
             (repo_b / "README.md").write_text("# Test\nuser edit in B\n")
 
             agent = ChatSorcarAgent("bh5-env-leak")
@@ -159,6 +135,7 @@ class TestGitEnvLeak:
                     for k, v in os.environ.items()
                     if not k.startswith("GIT_")
                 },
+                timeout=60,
             ).stdout.strip()
             assert status_a == "", f"repo A was mutated: {status_a}"
             agent.discard()
@@ -166,8 +143,8 @@ class TestGitEnvLeak:
     def test_git_helper_scrubs_repo_scoped_env(self) -> None:
         """_git itself must not let GIT_INDEX_FILE redirect staging."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo_a = _make_repo(Path(tmp) / "A")
-            repo_b = _make_repo(Path(tmp) / "B")
+            repo_a = make_repo(Path(tmp) / "A")
+            repo_b = make_repo(Path(tmp) / "B")
             (repo_b / "new.txt").write_text("new in B\n")
             with _hook_env(repo_a):
                 GitWorktreeOps.stage_all(repo_b)

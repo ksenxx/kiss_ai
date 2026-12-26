@@ -110,6 +110,7 @@ function testNeighbourWithoutUsageDoesNotInheritTheLiveCost() {
     'a neighbour without usage events must not carry the live task\u2019s cost',
   );
   assert.strictEqual(older.dataset.metricTokens, '');
+  assert.strictEqual(budgetText(win), 'Cost: $0.42', 'the live row keeps the live task\u2019s cost');
 
   send(win, {
     type: 'adjacent_task_events',
@@ -122,6 +123,7 @@ function testNeighbourWithoutUsageDoesNotInheritTheLiveCost() {
   const newer = win.document.querySelector('.adjacent-task[data-task-id="43"]');
   assert.ok(newer, 'the next neighbour must render');
   assert.strictEqual(newer.dataset.metricBudget, 'Cost: $0.03');
+  assert.strictEqual(budgetText(win), 'Cost: $0.42', 'a neighbour\u2019s usage leaves the live row');
   win.close();
   console.log('  ok - a neighbour without usage events shows no borrowed cost');
 }

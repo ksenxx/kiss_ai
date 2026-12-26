@@ -21,6 +21,7 @@ import asyncio
 import json
 import os
 import shutil
+import threading
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,7 @@ from kiss.agents.sorcar.persistence import _load_model_usage
 from kiss.core.user_config import recent_work_dirs
 from kiss.server.tab_registry import TabRegistry
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import Pause, Pauses, noted
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 _HELP = {
@@ -241,16 +242,20 @@ class TestATabsPicks(TwoClientHarness):
         """Hold the desk's ``newChat`` of ``t1`` at *held*; the phone picks and runs a task then.
 
         Both pages have the phone's picks before its task is sent.  The
-        task is *admitted* while the new chat is held, or is given two
-        seconds to be (it is not while the new chat holds the daemon's
-        state); the new chat then goes on to its end, and the task to its.
+        task is *admitted* while the new chat is held, or it is not: its
+        ``run`` reached the daemon's command handler while the held
+        thread owns the daemon's state lock (probed from here without
+        waiting), so the run cannot start until the hold ends.  The new
+        chat then goes on to its end, and the task to its.
 
         Returns:
             The folder the task ran in.
         """
         server = self.server._agent_server
         started = Pause(type(server)._run_task_inner.__code__, _always)
-        with Pauses(held, started):
+        run_dispatched = threading.Event()
+        dispatch = Pause(type(server)._cmd_run.__code__, partial(noted, run_dispatched))
+        with Pauses(held, started, dispatch):
             self.desk.send({"type": "newChat", "tabId": "t1"})
             assert held.paused.wait(30.0), "the desk's new chat got as far as the hold"
             self._send(self.phone, type="pickWorkDir", tabId="t1", workDir=self.folder)
@@ -258,7 +263,15 @@ class TestATabsPicks(TwoClientHarness):
             for page in (self.desk, self.phone):
                 page.events.clear()
             self.phone.send({"type": "run", "tabId": "t1"} | _HELP)
-            assert started.paused.wait(30.0 if admitted else 2.0) is admitted
+            if admitted:
+                assert started.paused.wait(30.0), "the phone's task was admitted under the hold"
+            else:
+                assert run_dispatched.wait(30.0), "the phone's run reached the daemon"
+                probe = server._state_lock.acquire(blocking=False)
+                if probe:
+                    server._state_lock.release()
+                assert not probe, "the held new chat owns the daemon's state lock"
+                assert not started.paused.is_set(), "the phone's task was admitted under the hold"
             held.release()
             assert started.paused.wait(30.0), "the phone's task was admitted"
             self.desk.send({"type": "ping"})

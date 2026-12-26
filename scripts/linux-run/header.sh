@@ -13,7 +13,9 @@
 # and the Windows setup program carry too.  This script unpacks it into
 # ~/.kiss/kiss_pkg and runs the install.sh in it, the one installer every
 # other way of installing KISS Sorcar ends in.  Its arguments go to
-# install.sh (--non-interactive for an automated caller).
+# install.sh (--non-interactive for an automated caller).  install.sh
+# installs the app compiled and, when it is done, deletes the sources
+# this script unpacked.
 #
 # It installs for the user who runs it and needs no root: everything goes
 # into the home directory.  The machine must be online: install.sh

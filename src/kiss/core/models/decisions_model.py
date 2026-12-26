@@ -45,7 +45,7 @@ from typing import Any
 
 import httpx
 
-from kiss.core import stop_signal
+from kiss.core import stop_signal, user_context
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.model import (
     Attachment,
@@ -219,11 +219,22 @@ class DecisionsModel(Model):
         socket down at either, which fails the request at once instead
         of leaving it reading until the peer stops sending.
 
+        Whether the caller may still make this model's calls is asked
+        before each one (``Model._require_access``), as every model
+        asks it before a request: the ``decide`` tool of an agent keeps
+        one adapter, and the key it was built with is a guest's only
+        while the owner of the machine shares it.
+
         Raises:
-            KISSError: On an unknown question type, a closed adapter
-                (:meth:`close`), a non-2xx response, an unreachable
+            KISSError: When the caller may no longer use the model, on an
+                unknown question type, a closed adapter
+                (:meth:`close`), a non-2xx response (the error carries
+                its ``status_code``), an unreachable
                 endpoint or a ``base_url`` that does not parse, a request
-                that outlived ``timeout``, or a response without ``answers``.
+                that outlived ``timeout``, or a response without
+                ``answers``.  One that holds what the endpoint answered,
+                or its address, is marked
+                (:func:`kiss.core.user_context.quoting_provider`).
             KeyboardInterrupt: The user pressed Stop before the request
                 was sent or while it was in flight.  A reply landing at
                 the Stop itself is taken: the completed answer and its
@@ -232,6 +243,7 @@ class DecisionsModel(Model):
         """
         if stop_signal.stop_requested():
             raise stop_error()
+        self._require_access()
         if self._client.is_closed:
             raise KISSError(f"Decisions adapter for {self.model_name} is closed")
         if not questions:
@@ -253,18 +265,21 @@ class DecisionsModel(Model):
             with RequestAbortWatchdog(self._client, self.timeout, "decisions-abort-watchdog"):
                 response = self._client.post(self.endpoint_url, json=body, headers=headers)
         except (httpx.HTTPError, httpx.InvalidURL) as error:
-            raise self._cut_error(deadline) or KISSError(
-                f"Decisions request to {self.endpoint_url} failed: {error}"
+            raise self._cut_error(deadline) or user_context.quoting_provider(
+                KISSError(f"Decisions request to {self.endpoint_url} failed: {error}")
             ) from error
         if not response.is_success:  # a redirect too: the client follows none
-            raise KISSError(_http_error_message(response))
+            refused = user_context.quoting_provider(KISSError(_http_error_message(response)))
+            # ``KISSError`` declares no ``status_code``, hence ``setattr``; read with ``getattr``.
+            setattr(refused, "status_code", response.status_code)
+            raise refused
         try:
             parsed = response.json()
         except ValueError as e:
             # A body the watchdog cut short reads as a complete one
             # when its length was to be the connection's end.
-            raise self._cut_error(deadline) or KISSError(
-                f"Decisions endpoint returned non-JSON body: {response.text[:200]!r}"
+            raise self._cut_error(deadline) or user_context.quoting_provider(
+                KISSError(f"Decisions endpoint returned non-JSON body: {response.text[:200]!r}")
             ) from e
         if not isinstance(parsed, dict) or not isinstance(parsed.get("answers"), dict):
             # The provider charged for this 2xx reply; keep its usage for
@@ -272,7 +287,9 @@ class DecisionsModel(Model):
             # if the first call never happened.
             if isinstance(parsed, dict) and parsed.get("usage"):
                 self._rejected_response = parsed
-            raise KISSError(f"Decisions response has no 'answers' object: {parsed!r}"[:500])
+            raise user_context.quoting_provider(
+                KISSError(f"Decisions response has no 'answers' object: {parsed!r}"[:500])
+            )
         return parsed
 
     def close(self) -> None:
@@ -406,8 +423,8 @@ class DecisionsModel(Model):
         if stop_signal.stop_requested():
             return stop_error()
         if time.monotonic() >= deadline:
-            return KISSError(
-                f"Decisions request to {self.endpoint_url} exceeded {self.timeout:g}s"
+            return user_context.quoting_provider(
+                KISSError(f"Decisions request to {self.endpoint_url} exceeded {self.timeout:g}s")
             )
         return None
 

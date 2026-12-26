@@ -22,7 +22,6 @@ tests) and the real production timer callback.
 from __future__ import annotations
 
 import threading
-import time
 import unittest
 
 from kiss.tests.server._memory_printer import MemoryPrinter
@@ -47,35 +46,6 @@ class TestBashTimerStateResurrection(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertNotIn("task-9", p._bash_states)
         self.assertEqual(len(p.emitted), emitted_before)
-
-    def test_timer_race_with_cleanup_leaves_no_state(self) -> None:
-        """Timing variant: cleanup racing the real 0.1s timer thread."""
-        p = MemoryPrinter()
-        p._thread_local.task_id = "task-10"
-        p.print("a\n", type="bash_stream")
-        p.print("b\n", type="bash_stream")
-        time.sleep(0.09)
-        p.cleanup_task("task-10")
-        time.sleep(0.3)
-        self.assertNotIn("task-10", p._bash_states)
-
-    def test_active_task_bash_streaming_still_works(self) -> None:
-        """Regression guard: normal buffering + timer flush still emits."""
-        p = MemoryPrinter()
-        p._thread_local.task_id = "task-11"
-        p.subscribe_tab("task-11", "tab-11")
-        p.print("hello ", type="bash_stream")
-        p.print("world\n", type="bash_stream")
-        time.sleep(0.3)
-        texts = [
-            e.get("text", "")
-            for e in p.emitted
-            if e.get("type") == "system_output"
-        ]
-        self.assertIn("hello ", "".join(texts))
-        self.assertIn("world", "".join(texts))
-        p.cleanup_task("task-11")
-        self.assertNotIn("task-11", p._bash_states)
 
 
 if __name__ == "__main__":

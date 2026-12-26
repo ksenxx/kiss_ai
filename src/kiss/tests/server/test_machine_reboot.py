@@ -4,12 +4,14 @@
 # add your name here
 """End-to-end tests of restarting a machine (``machineAction`` with the action ``reboot``).
 
-No test restarts anything.  The session's ``KISS_REBOOT_COMMAND`` (the
-root ``conftest.py``) appends a line to ``kiss-reboot-marker`` in the
-KISS home of the daemon that ran it, and every daemon a test starts
-inherits it; a reboot that fails is a command of the test's own that
-fails.  The variable is never unset or made blank here: either would
-bring the platform's real command back.
+No test restarts anything.  The ``KISS_REBOOT_COMMAND`` each test sets
+before its daemon starts (the session's of the root ``conftest.py``,
+``MARKING_REBOOT``, set again for a run without that file) appends a
+line to ``kiss-reboot-marker`` in the KISS home of the daemon that ran
+it, and every daemon a test starts inherits it; a reboot that fails is
+a command of the test's own that fails.  The variable is never unset
+or made blank here: either would bring the platform's real command
+back.
 
 The commands of each platform (:func:`reboot_commands`) are tested by
 what the function returns, never by running them.
@@ -29,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -49,11 +52,16 @@ from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.remote_daemon import (
     FAILING_REBOOT,
+    MARKING_REBOOT,
     SLEEPING_REBOOT,
+    require_harmless_reboot,
     require_test_home,
     start_remote_daemon,
 )
-from kiss.tests.server.conftest import EntryGate
+from kiss.tests.server.conftest import EntryGate, Relay, environ, sign_in
+
+ANSWER_SECONDS = 90.0
+"""How long an action's answer is waited for, whatever else the daemon sends meanwhile."""
 
 MARKER = "kiss-reboot-marker"
 """The file the session's command appends a line to, in the home of the daemon that ran it."""
@@ -98,11 +106,47 @@ def test_commands_are_tried_in_order_until_one_works(tmp_path: Path) -> None:
     works = [sys.executable, "-c", f"open({str(ran)!r}, 'a').write('x')"]
     assert run_commands([_says(NO_PERMISSION, 1), works, works], 60.0) == ""
     assert ran.read_text(encoding="utf-8") == "x"
+    # The sleeper comes first: the short deadline is each command's,
+    # and an interpreter that took longer to start would spend it.
     sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
-    assert run_commands([_says(NO_PERMISSION, 1), sleeper, works], 0.3) == (
-        f"{NO_PERMISSION}; {shlex.join(sleeper)} did not end within 0.3s"
+    assert run_commands([sleeper, works], 0.3) == (
+        f"{shlex.join(sleeper)} did not end within 0.3s"
     )
     assert ran.read_text(encoding="utf-8") == "x"
+
+
+def test_a_command_given_up_on_ends_with_the_processes_it_started() -> None:
+    """A wrapper's own command dies with it at the deadline: it restarts nothing later.
+
+    The wrapper's child holds a connection to this test for as long as
+    it lives; the deadline is raised until the child got to connect
+    before it (two interpreters start within the first on an idle
+    machine).
+    """
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(0)
+        child = (
+            "import socket, time; "
+            f"held = socket.create_connection({server.getsockname()!r}); time.sleep(120)"
+        )
+        wrapper = [
+            sys.executable, "-c",
+            "import subprocess, sys; subprocess.run([sys.executable, '-c', sys.argv[1]])", child,
+        ]
+        held = None
+        for timeout in (1.0, 6.0, 30.0):
+            assert run_commands([wrapper], timeout) == (
+                f"{shlex.join(wrapper)} did not end within {timeout:g}s"
+            )
+            with contextlib.suppress(BlockingIOError):
+                held, _ = server.accept()
+                break
+        assert held is not None, "the wrapper's child never started"
+        with held:
+            held.settimeout(10.0)
+            # Windows resets the connections of a process that was killed, POSIX closes them.
+            with contextlib.suppress(ConnectionResetError):
+                assert held.recv(1) == b"", "the wrapper's child outlived the deadline"
 
 
 def test_commands_that_all_fail_say_why_each_did() -> None:
@@ -255,36 +299,6 @@ def test_an_answer_is_waited_for_no_longer_than_its_time() -> None:
                 os.close(descriptor)
 
 
-def _pipe(source: socket.socket, sink: socket.socket) -> None:
-    """Copy what *source* brings to *sink* until either ends, then end *sink*'s side too."""
-    with contextlib.suppress(OSError):
-        while data := source.recv(65536):
-            sink.sendall(data)
-    with contextlib.suppress(OSError):
-        sink.shutdown(socket.SHUT_WR)
-
-
-def _keep_door(
-    door: socket.socket, port: int, arrived: threading.Event, opened: threading.Event,
-) -> None:
-    """Pass each connection made to *door* on to *port* of this machine, while *opened* is set.
-
-    A connection that arrives while it is not set waits for it
-    (*arrived* is set meanwhile): a dial that a test holds for as long
-    as it likes, and that then succeeds.  Ends when *door* is closed.
-    """
-    while True:
-        try:
-            inside, _address = door.accept()
-        except OSError:
-            return
-        arrived.set()
-        opened.wait()
-        outside = socket.create_connection(("127.0.0.1", port))
-        for source, sink in ((inside, outside), (outside, inside)):
-            threading.Thread(target=_pipe, args=(source, sink), daemon=True).start()
-
-
 async def _marked(marker: Path, lines: int) -> None:
     """Wait until *marker* holds *lines* lines: that many reboot commands ran in its home."""
     for _ in range(200):
@@ -300,6 +314,11 @@ class TestReboot(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        # Set before the daemon starts and restored after it stopped: a
+        # run without the root conftest (``python -m unittest``) would
+        # otherwise leave the platform's real command in place.
+        self.enterContext(environ(KISS_REBOOT_COMMAND=MARKING_REBOOT))
+        require_harmless_reboot(os.environ)
         mach.save_machines([])
         self.addCleanup(mach.save_machines, [])
         self.marker = require_test_home() / MARKER
@@ -324,25 +343,61 @@ class TestReboot(IsolatedAsyncioTestCase):
 
     async def _answer(self, action: str) -> dict[str, Any]:
         """Return the next ``machines`` event that answers the action *action*."""
-        while True:
-            line = await asyncio.wait_for(self.reader.readline(), timeout=90.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == "machines" and msg.get("action") == action:
-                return msg
+        return (await self._machines_until(action, ""))[-1]
 
     async def _removed(self, name: str) -> list[dict[str, Any]]:
         """Remove the machine *name*; return the answers to reboots read before the removal's."""
         await self._send({"type": "machineAction", "action": "remove", "name": name})
-        reboots: list[dict[str, Any]] = []
-        while True:
-            line = await asyncio.wait_for(self.reader.readline(), timeout=90.0)
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == "machines" and msg.get("action") == "remove":
-                self.assertEqual(msg["error"], "")
-                return reboots
-            if msg.get("type") == "machines" and msg.get("action") == "reboot":
-                reboots.append(msg)
+        *reboots, removed = await self._machines_until("remove", "reboot")
+        self.assertEqual(removed["error"], "")
+        return reboots
+
+    async def _machines_until(self, action: str, noted: str) -> list[dict[str, Any]]:
+        """Read ``machines`` events until one answers *action*, within ``ANSWER_SECONDS`` in all.
+
+        Returns:
+            The answers to *noted* read on the way (none when it is
+            ``""``), then the answer to *action*.
+        """
+        seen: list[dict[str, Any]] = []
+        try:
+            async with asyncio.timeout(ANSWER_SECONDS):
+                while True:
+                    line = await self.reader.readline()
+                    assert line, "local connection closed"
+                    msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                    if msg.get("type") != "machines":
+                        continue
+                    if msg.get("action") == action:
+                        return [m for m in seen if noted and m.get("action") == noted] + [msg]
+                    seen.append(msg)
+        except TimeoutError:
+            raise AssertionError(f"no answer to {action!r}; read meanwhile: {seen}") from None
+
+    async def _pinged(self, name: str) -> None:
+        """Wait for the list this daemon pushes once it pinged *name*, a machine just registered.
+
+        The daemon sees the registry change and pings the machine
+        (``RemoteAccessServer`` watches ``machines.json``): after this,
+        no dial of that ping is still to come.
+        """
+        async with asyncio.timeout(ANSWER_SECONDS):
+            while True:
+                line = await self.reader.readline()
+                assert line, "local connection closed"
+                msg = json.loads(line.decode("utf-8"))
+                if msg.get("type") != "machines" or msg.get("action") != "":
+                    continue
+                rows = {row["name"]: row for row in msg["machines"]}
+                if rows.get(name, {}).get("status", "checking") != "checking":
+                    return
+
+    def _unused_address(self) -> str:
+        """Return the address of a loopback port nothing listens at, kept so for the test."""
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", 0))  # bound, never listening: a dial is refused
+        return f"https://127.0.0.1:{holder.getsockname()[1]}"
 
     async def _reboot(self, name: str) -> dict[str, Any]:
         """Ask for the reboot of *name* and return the first answer."""
@@ -429,28 +484,36 @@ class TestReboot(IsolatedAsyncioTestCase):
         home.mkdir()
         server, stand_in, _ca = link_stand_in.stand_in(home, partial(_noting_daemon, asked))
         self.addCleanup(server.shutdown)
-        door = socket.create_server(("127.0.0.1", 0))
-        self.addCleanup(door.close)
-        arrived, opened = threading.Event(), threading.Event()
-        self.addCleanup(opened.set)
-        opened.set()
-        port = int(stand_in.url.rsplit(":", 1)[1])
-        threading.Thread(
-            target=_keep_door, args=(door, port, arrived, opened), daemon=True,
-        ).start()
-        at_the_door = f"https://127.0.0.1:{door.getsockname()[1]}"
+        door = Relay(self, int(stand_in.url.rsplit(":", 1)[1]))
+        at_the_door = f"https://127.0.0.1:{door.door.getsockname()[1]}"
         await asyncio.to_thread(mach.add_and_introduce, "slow", at_the_door, link_stand_in.PASSWORD)
+        # The ping of the new entry has dialled and is done: the next
+        # dial at the door is the reboot's.
+        await self._pinged("slow")
 
-        opened.clear()
-        arrived.clear()
+        door.opened.clear()
+        door.arrived.clear()
         await self._send({"type": "machineAction", "action": "reboot", "name": "slow"})
-        self.assertTrue(await asyncio.to_thread(arrived.wait, 30.0), "the reboot never dialled")
-        self.writer.close()
-        await self.writer.wait_closed()
-        await asyncio.sleep(0.5)  # the daemon reads the hang-up
-        opened.set()
-        # The dial ends now; a request would follow it at once.
-        await asyncio.sleep(2.0)
+        self.assertTrue(
+            await asyncio.to_thread(door.arrived.wait, 30.0), "the reboot never dialled",
+        )
+        # The reboot's reply is the background reply that is dialling.
+        replies = set(self.server._server_api._background_replies)
+        self.assertTrue(replies, "the reboot's reply is not running")
+        try:
+            self.writer.close()
+            await self.writer.wait_closed()
+            printer = self.server._printer
+            async with asyncio.timeout(30):
+                while True:  # the daemon reads the hang-up
+                    with printer._ws_lock:
+                        if not printer._pending_sends:
+                            break
+                    await asyncio.sleep(0.05)
+        finally:
+            door.opened.set()
+        # The dial ends now and the reply decides; a request would be sent before it ends.
+        await asyncio.wait_for(asyncio.gather(*replies), 30)
         self.assertEqual(asked, [], "the machine was asked for one who had hung up")
         self.reader, self.writer = await open_local_connection(self.server)
         self.addCleanup(self.writer.close)
@@ -463,19 +526,25 @@ class TestReboot(IsolatedAsyncioTestCase):
 
         Three machines: one registered under the name this machine
         has (that name restarts neither, since it does not say which
-        is meant; the machine is restarted under another name), one
+        is meant; the remote is then removed and added as box), one
         whose command fails, and one that goes down under its command
-        (the command sleeps, and the test kills the daemon).
+        (the command sleeps, and the test kills the daemon).  ``add``
+        refuses this machine's name: the first machine has it as in
+        the registry of a version that took the name.
         """
         host = mach.local_machine_name()
         daemons = {}
-        for name, command in ((host, ""), ("stuck", FAILING_REBOOT), ("gone", SLEEPING_REBOOT)):
+        for name, command in (("box", ""), ("stuck", FAILING_REBOOT), ("gone", SLEEPING_REBOOT)):
             daemons[name] = await asyncio.to_thread(
                 start_remote_daemon, Path(self.tmpdir) / f"{name}-home", password="pw",
                 env={"KISS_REBOOT_COMMAND": command} if command else None,
             )
             self.addCleanup(daemons[name].stop)
             await self._add(name, daemons[name], "pw")
+        box, *others = mach.load_machines()
+        shared = replace(box, name=host)
+        box.cert_file().replace(shared.cert_file())
+        await asyncio.to_thread(mach.save_machines, [shared, *others])
 
         unsaid = await self._reboot(host)
         self.assertEqual(
@@ -483,16 +552,14 @@ class TestReboot(IsolatedAsyncioTestCase):
             (host, machine_reboot.TWO_MACHINES.format(name=host)),
         )
         self.assertNotIn("info", unsaid)
-        await self._send(
-            {"type": "machineAction", "action": "rename", "name": host, "newName": "box"},
-        )
-        self.assertEqual((await self._answer("rename"))["error"], "")
+        self.assertEqual(await self._removed(host), [])
+        await self._add("box", daemons["box"], "pw")
         answered = await self._reboot("box")
         self.assertEqual(
             (answered["name"], answered["error"], answered["info"]),
             ("box", "", "box is rebooting."),
         )
-        await _marked(daemons[host].home / MARKER, 1)
+        await _marked(daemons["box"].home / MARKER, 1)
 
         answered = await self._reboot("stuck")
         self.assertEqual((answered["error"], answered["info"]), ("", "stuck is rebooting."))
@@ -512,7 +579,7 @@ class TestReboot(IsolatedAsyncioTestCase):
         # The name of two machines restarted neither: seconds later, this
         # one never ran its command and the other ran its own once.
         self.assertFalse(self.marker.exists(), "this machine was not restarted")
-        await _marked(daemons[host].home / MARKER, 1)
+        await _marked(daemons["box"].home / MARKER, 1)
 
     async def test_a_link_that_is_not_the_owners_cannot_reboot_the_machine(self) -> None:
         """A command another daemon forwards for one of its guests is refused; its owner's runs.
@@ -532,9 +599,37 @@ class TestReboot(IsolatedAsyncioTestCase):
         guest = {"user": address, "tabUser": address}
         refused = await asyncio.to_thread(link.request, {**ask, **guest}, "machines", errors=True)
         self.assertEqual(refused["error"], users.OWNER_ONLY)
-        accepted = await asyncio.to_thread(link.request, ask, "machines", errors=True)
+        owner = {"user": "", "isOwner": True}  # no sign-in there: its owner has no address
+        accepted = await asyncio.to_thread(link.request, {**ask, **owner}, "machines", errors=True)
         self.assertEqual(accepted["error"], "")
         await _marked(box.home / MARKER, 1)
+
+    async def test_a_registered_machine_restarts_for_its_own_owner_alone(self) -> None:
+        """A machine is told who asks: it restarts for its owner, and for no other machine's.
+
+        Two machines as a release runs them: ``mine`` is signed in with the account this
+        machine is signed in with, ``theirs`` with somebody else's.
+        """
+        home = require_test_home()
+        sign_in(home, email="me@example.org")
+        self.addCleanup((home / "relay" / "credentials.json").unlink, missing_ok=True)
+        homes = {name: Path(self.tmpdir) / f"{name}-home" for name in ("mine", "theirs")}
+        for name, account in (("mine", "me@example.org"), ("theirs", "keeper@example.net")):
+            sign_in(homes[name], email=account)
+            box = await asyncio.to_thread(
+                start_remote_daemon, homes[name], password="pw", env={"KISS_SINGULARITY": "0"},
+            )
+            self.addCleanup(box.stop)
+            await self._add(name, box, "pw")
+        refused = await self._reboot("theirs")
+        self.assertEqual(refused["error"], f"theirs: {users.OWNER_ONLY}")
+        self.assertNotIn("info", refused)
+        answered = await self._reboot("mine")
+        self.assertEqual((answered["error"], answered["info"]), ("", "mine is rebooting."))
+        await _marked(homes["mine"] / MARKER, 1)
+        # Longer than a machine waits between its answer and its command.
+        await asyncio.sleep(machine_reboot.REBOOT_DELAY_SECONDS)
+        self.assertFalse((homes["theirs"] / MARKER).exists(), "it restarted for another owner")
 
     async def test_a_machine_that_cannot_be_asked_is_said(self) -> None:
         """Not registered, not reachable, refusing, silent, hanging up, or too old a version."""
@@ -551,7 +646,7 @@ class TestReboot(IsolatedAsyncioTestCase):
                 mach.add_and_introduce, name, stand_in.url, link_stand_in.PASSWORD,
             )
         dead = mach.Machine(
-            "dead", f"https://127.0.0.1:{find_free_port()}",
+            "dead", self._unused_address(),
             key=machine_channel.encoded(b"the key of no daemon"),
         )
         mach.save_machines([*mach.load_machines(), dead])
@@ -577,8 +672,8 @@ class TestReboot(IsolatedAsyncioTestCase):
         """A command says the fingerprint its page listed: no other machine is touched.
 
         ``box`` is removed and another machine registered under the
-        name while a page still asks about the first one.  The reboot,
-        the rename and the removal that page confirms are refused;
+        name while a page still asks about the first one.  The reboot
+        and the removal that page confirms are refused;
         those that say the fingerprint of the machine the registry has
         now are done.
         """
@@ -594,8 +689,8 @@ class TestReboot(IsolatedAsyncioTestCase):
                 self.assertEqual(await self._removed("box"), [])
         listed, now = prints
         self.assertNotEqual(listed, now)
-        ask = {"type": "machineAction", "name": "box", "newName": "lab"}
-        for action in ("reboot", "rename", "remove"):
+        ask = {"type": "machineAction", "name": "box"}
+        for action in ("reboot", "remove"):
             await self._send({**ask, "action": action, "fingerprint": listed})
             refused = await self._answer(action)
             self.assertEqual(
@@ -613,9 +708,7 @@ class TestReboot(IsolatedAsyncioTestCase):
         await self._send({**ask, "action": "reboot", "fingerprint": now})
         self.assertEqual((await self._answer("reboot"))["info"], "box is rebooting.")
         await _marked(box.home / MARKER, 1)
-        await self._send({**ask, "action": "rename", "fingerprint": now})
-        self.assertEqual((await self._answer("rename"))["error"], "")
-        await self._send({**ask, "action": "remove", "name": "lab", "fingerprint": now})
+        await self._send({**ask, "action": "remove", "fingerprint": now})
         self.assertEqual((await self._answer("remove"))["error"], "")
         self.assertEqual(mach.load_machines(), [])
 
@@ -627,22 +720,22 @@ class TestReboot(IsolatedAsyncioTestCase):
         that page in between.  What it confirms is refused; what says
         the address the registry has now is done.
         """
+        # Two ports held apart for the test: the two addresses differ.
         listed, now = (
-            mach.Machine("box", f"https://127.0.0.1:{find_free_port()}", password="pw")
-            for _ in range(2)
+            mach.Machine("box", self._unused_address(), password="pw") for _ in range(2)
         )
         mach.save_machines([now])
-        ask = {"type": "machineAction", "name": "box", "newName": "lab", "fingerprint": ""}
-        for action in ("reboot", "rename", "remove"):
+        ask = {"type": "machineAction", "name": "box", "fingerprint": ""}
+        for action in ("reboot", "remove"):
             await self._send({**ask, "action": action, "address": listed.address()})
             self.assertEqual(
                 (await self._answer(action))["error"],
                 "box is another machine now than the one listed: nothing was done to it",
             )
         self.assertEqual(mach.load_machines(), [now])
-        await self._send({**ask, "action": "rename", "address": now.address()})
-        self.assertEqual((await self._answer("rename"))["error"], "")
-        self.assertEqual([machine.name for machine in mach.load_machines()], ["lab"])
+        await self._send({**ask, "action": "remove", "address": now.address()})
+        self.assertEqual((await self._answer("remove"))["error"], "")
+        self.assertEqual(mach.load_machines(), [])
 
     async def test_this_machine_is_not_restarted_in_place_of_a_listed_one(self) -> None:
         """A machine registered under this machine's name is removed: its reboot restarts none.
@@ -654,7 +747,7 @@ class TestReboot(IsolatedAsyncioTestCase):
         """
         host = mach.local_machine_name()
         gone = mach.Machine(
-            host, f"https://127.0.0.1:{find_free_port()}",
+            host, self._unused_address(),
             key=machine_channel.encoded(b"the key of no daemon"),
         )
         ask = {"type": "machineAction", "action": "reboot", "name": host}

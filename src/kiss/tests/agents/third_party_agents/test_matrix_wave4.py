@@ -44,13 +44,13 @@ from kiss.agents.third_party_agents.matrix.matrix_sea import (
     _GAP_PAGES,
     MatrixAgent,
     MatrixChannelBackend,
-    _client_from_config,
     _close_and_stop,
     _make_backend,
     _run_loop,
     _start_on_loop,
 )
 from kiss.agents.third_party_agents.matrix.matrix_sea import _config as matrix_config
+from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
@@ -58,6 +58,7 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     serve_recording,
 )
 from kiss.tests.agents.third_party_agents.test_matrix_send_retry_wave2 import (
+    _backend_for,
     _Sleeper,
     _started_backend,
 )
@@ -166,35 +167,34 @@ def homeserver(isolated_kiss_home: Path) -> Iterator[_Homeserver]:
     yield from serve_recording(_HomeserverHandler, _Homeserver)
 
 
-def _backend_for(server: _Homeserver) -> MatrixChannelBackend:
-    """Build a backend whose real nio client talks to *server*."""
-    backend = MatrixChannelBackend()
-    backend._client = _client_from_config(
-        {"homeserver_url": server.base_url, "access_token": "tok", "user_id": "@bot:example.org"}
-    )
-    return backend
-
-
 @pytest.mark.parametrize(
     "failure",
     [
         _RATE_LIMITED,
         (400, "application/json", json.dumps({"errcode": "M_LIMIT_EXCEEDED", "error": "Slow"})),
         (502, "text/html", "<html>Bad Gateway</html>"),
+        (408, "text/html", "<html><body><h1>408 Request Time-out</h1></body></html>"),
+        (
+            401,
+            "application/json",
+            json.dumps({"errcode": "M_UNKNOWN_TOKEN", "error": "Unrecognised access token"}),
+        ),
+        (403, "application/json", json.dumps({"errcode": "M_FORBIDDEN", "error": "Forbidden"})),
     ],
-    ids=["429", "limit-errcode", "proxy-502"],
+    ids=["429", "limit-errcode", "proxy-502", "proxy-408", "401", "403"],
 )
 def test_transient_sync_failure_keeps_the_cursor(
     homeserver: _Homeserver, failure: tuple[int, str, str]
 ) -> None:
-    """A rate limit or a server error says nothing about the cursor: the tick is a no-op.
+    """A failure other than a refused token says nothing about the cursor: the tick is a no-op.
 
     Re-syncing with ``since=None`` instead adopted the fresh cursor and skipped
-    every message between the persisted cursor and now.
+    every message between the persisted cursor and now.  A homeserver refuses
+    a token with HTTP 400 only, so a 408, 401 or 403 is no verdict on it.
     """
     homeserver.failure = failure
     homeserver.fail_since_only = True
-    backend = _backend_for(homeserver)
+    backend = _backend_for(homeserver.base_url)
     try:
         assert backend.poll_messages(_ROOM, "cursor-1") == ([], "cursor-1")
         assert [r["query"].get("since") for r in homeserver.requests] == [["cursor-1"]]
@@ -212,7 +212,7 @@ def test_transient_sync_failure_keeps_the_cursor(
 def test_failed_first_sync_is_a_no_op(homeserver: _Homeserver) -> None:
     """Without any cursor a failed sync is not retried and returns the cursor it got."""
     homeserver.failure = _RATE_LIMITED
-    backend = _backend_for(homeserver)
+    backend = _backend_for(homeserver.base_url)
     try:
         assert backend.poll_messages(_ROOM, "0") == ([], "0")
     finally:
@@ -240,7 +240,7 @@ def test_rate_limited_tool_reports_failure(
 ) -> None:
     """A 429 nio returns as an error response makes the tool answer ``"ok": false``."""
     homeserver.failure = _RATE_LIMITED
-    backend = _backend_for(homeserver)
+    backend = _backend_for(homeserver.base_url)
     try:
         result = json.loads(getattr(backend, tool)(*args))
     finally:
@@ -257,7 +257,7 @@ def test_forbidden_invite_reports_failure(homeserver: _Homeserver) -> None:
         "application/json",
         json.dumps({"errcode": "M_FORBIDDEN", "error": "You are not in this room."}),
     )
-    backend = _backend_for(homeserver)
+    backend = _backend_for(homeserver.base_url)
     try:
         result = json.loads(backend.invite_user(_ROOM, _ANN))
     finally:
@@ -278,7 +278,7 @@ def test_room_list_larger_than_a_tool_result_stays_valid(homeserver: _Homeserver
     """
     homeserver.rooms = [f"!room{n}:example.org" for n in range(400)]
     agent = MatrixAgent()
-    agent._backend = _backend_for(homeserver)
+    agent._backend = _backend_for(homeserver.base_url)
     try:
         text = agent._backend.list_rooms()
         listed = json.loads(text)
@@ -292,7 +292,7 @@ def test_room_list_larger_than_a_tool_result_stays_valid(homeserver: _Homeserver
 
 def test_tools_report_what_the_homeserver_answered(homeserver: _Homeserver) -> None:
     """Every tool answers the homeserver's success, with the request nio sent on the wire."""
-    backend = _backend_for(homeserver)
+    backend = _backend_for(homeserver.base_url)
     try:
         assert json.loads(backend.list_rooms()) == {"ok": True, "rooms": [{"id": _ROOM}]}
         assert json.loads(backend.join_room("#room:example.org")) == {
@@ -505,8 +505,8 @@ def test_limited_incremental_sync_reads_the_gap(homeserver: _Homeserver) -> None
         "gap-end": {"start": "gap-end", "end": "page-2", "chunk": [_text_event(3), _text_event(2)]},
         "page-2": {"start": "page-2", "chunk": [_text_event(2), _text_event(1)]},
     }
-    backend = _backend_for(homeserver)
-    first = _backend_for(homeserver)
+    backend = _backend_for(homeserver.base_url)
+    first = _backend_for(homeserver.base_url)
     try:
         messages, cursor = backend.poll_messages(_ROOM, "cursor-1")
         assert [m["text"] for m in messages] == [f"message {n}" for n in (1, 2, 3, 4)]
@@ -645,7 +645,8 @@ def test_background_loop_ends_with_its_client(homeserver: _Homeserver) -> None:
     matrix_config.save(cfg)
     sleeper = _Sleeper()
     errors: list[str] = []
-    caller = threading.Thread(target=_sleep_on, args=(backend, sleeper, errors))
+    # Daemon threads: one a failed assertion leaves blocked cannot hold the session open.
+    caller = threading.Thread(target=_sleep_on, args=(backend, sleeper, errors), daemon=True)
     caller.start()
     assert sleeper.started.wait(10)
     backend.disconnect()
@@ -683,7 +684,7 @@ def test_requests_of_the_last_round_of_a_loop_reach_their_callers() -> None:
         functools.partial(_stop_then_start, _Sleeper(), refused),
     ):
         loop = asyncio.new_event_loop()
-        thread = threading.Thread(target=_run_loop, args=(loop,), name="matrix-loop")
+        thread = threading.Thread(target=_run_loop, args=(loop,), name="matrix-loop", daemon=True)
         thread.start()
         loop.call_soon_threadsafe(start)
         thread.join(10)
@@ -720,7 +721,11 @@ def test_request_stuck_in_its_cleanup_does_not_hold_the_shutdown() -> None:
     backend = MatrixChannelBackend()
     stuck = _StuckCleanup()
     errors: list[str] = []
-    caller = threading.Thread(target=_sleep_on, args=(backend, stuck, errors))  # type: ignore[arg-type]
+    caller = threading.Thread(  # daemon: a caller left blocked cannot hold the session open
+        target=_sleep_on,
+        args=(backend, stuck, errors),  # type: ignore[arg-type]
+        daemon=True,
+    )
     caller.start()
     assert stuck.started.wait(10.0)
     began = time.monotonic()
@@ -741,9 +746,9 @@ def test_send_of_a_signed_out_client_is_not_sent(homeserver: _Homeserver) -> Non
     HTTP session nobody closed.
     """
     running = _loop_threads()
-    backend = _backend_for(homeserver)
+    backend = _backend_for(homeserver.base_url)
     renewing = MatrixChannelBackend.refresh_if_needed.__code__
-    with Pause(renewing, _first_call) as pause, ThreadPoolExecutor(1) as pool:
+    with ThreadPoolExecutor(1) as pool, Pause(renewing, _first_call) as pause:
         sending = pool.submit(backend.send_message, _ROOM, "late")
         assert pause.paused.wait(10.0)
         backend._use_client(None)
@@ -768,10 +773,10 @@ def test_first_requests_at_once_share_one_loop(homeserver: _Homeserver) -> None:
     stop, and the loop made for the old client stayed with the new one.
     """
     running = _loop_threads()
-    backend = _backend_for(homeserver)
-    replacement = _backend_for(homeserver)._client
+    backend = _backend_for(homeserver.base_url)
+    replacement = _backend_for(homeserver.base_url)._client
     making_the_loop = asyncio.new_event_loop.__code__
-    with Pause(making_the_loop, _first_call) as pause, ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(3) as pool, Pause(making_the_loop, _first_call) as pause:
         one = pool.submit(backend._run, asyncio.sleep(0, "one"))
         assert pause.paused.wait(10.0)
         two = pool.submit(backend._run, asyncio.sleep(0, "two"))
@@ -785,5 +790,36 @@ def test_first_requests_at_once_share_one_loop(homeserver: _Homeserver) -> None:
         # The second request ran on the first one's loop, or on the new client's.
         assert two.result(10.0) == "two"
     assert backend._client is replacement and _loop_threads() - running <= 1
+    backend.disconnect()
+    assert _loops_went_back_to(running)
+
+
+def _is_a_loop_thread(frame_locals: dict[str, Any]) -> bool:
+    """Match the bootstrap of a Matrix loop thread: a *matching* of :class:`Pause`."""
+    thread: threading.Thread = frame_locals["self"]
+    return thread.name == "matrix-loop"
+
+
+def test_stop_while_the_loop_thread_starts_leaves_no_loop_running() -> None:
+    """A Stop injected while the loop thread starts is raised once the loop is recorded.
+
+    It was raised out of ``start`` before ``_ensure_loop`` recorded the
+    loop, so ``disconnect()`` found none to stop and the thread ran for
+    the life of the process.
+    """
+    running = _loop_threads()
+    backend = MatrixChannelBackend()
+    coro = asyncio.sleep(0)
+    bootstrap = threading.Thread._bootstrap_inner.__code__  # type: ignore[attr-defined]
+    with ThreadPoolExecutor(1) as pool, Pause(bootstrap, _is_a_loop_thread) as pause:
+        caller = pool.submit(threading.get_ident).result()
+        request = pool.submit(backend._run, coro)
+        assert pause.paused.wait(10.0)
+        assert inject_async_exception(caller, KeyboardInterrupt) == 1
+        pause.release()
+        with pytest.raises(KeyboardInterrupt):
+            request.result(10.0)
+    coro.close()
+    assert backend._loop is not None
     backend.disconnect()
     assert _loops_went_back_to(running)

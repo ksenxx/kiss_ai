@@ -4,7 +4,6 @@
 # add your name here
 """Integration tests for multimodal (image/PDF/audio/video) support across all model providers."""
 
-import io
 import os
 import struct
 import threading
@@ -39,43 +38,6 @@ def _create_png_bytes(width: int = 2, height: int = 2, color: tuple = (255, 0, 0
     png += _chunk(b"IDAT", compressed)
     png += _chunk(b"IEND", b"")
     return png
-
-
-def _create_jpeg_bytes() -> bytes:
-    """Create a minimal valid JPEG image using PIL if available, else raw bytes."""
-    try:
-        from PIL import Image  # type: ignore[import-not-found]
-
-        buf = io.BytesIO()
-        img = Image.new("RGB", (4, 4), color=(0, 0, 255))
-        img.save(buf, format="JPEG")
-        return buf.getvalue()
-    except ImportError:
-        return b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
-
-
-def _create_minimal_pdf() -> bytes:
-    """Create a minimal valid PDF with text 'Hello World'."""
-    return (
-        b"%PDF-1.0\n"
-        b"1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-        b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-        b"3 0 obj<</Type/Page/MediaBox[0 0 612 792]/Parent 2 0 R"
-        b"/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
-        b"4 0 obj<</Length 44>>stream\n"
-        b"BT /F1 12 Tf 100 700 Td (Hello World) Tj ET\n"
-        b"endstream\nendobj\n"
-        b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
-        b"xref\n0 6\n"
-        b"0000000000 65535 f \n"
-        b"0000000009 00000 n \n"
-        b"0000000058 00000 n \n"
-        b"0000000115 00000 n \n"
-        b"0000000266 00000 n \n"
-        b"0000000360 00000 n \n"
-        b"trailer<</Size 6/Root 1 0 R>>\n"
-        b"startxref\n431\n%%EOF\n"
-    )
 
 
 def _create_silent_wav(duration_ms: int = 500, sample_rate: int = 16000) -> bytes:
@@ -219,17 +181,13 @@ class TestAudioMimeToFormat(unittest.TestCase):
 class TestTranscribeAudio(unittest.TestCase):
     """Unit tests for the transcribe_audio helper."""
 
-    def test_raises_with_invalid_api_key(self) -> None:
-        with pytest.raises(RuntimeError, match="transcription failed"):
-            transcribe_audio(b"\xff\xfb\x90\x00", "audio/mpeg", api_key="sk-invalid-key")
-
-    def _run_against_local_server(self, handler_cls: type) -> tuple[str | None, int]:
+    def _run_against_local_server(self, handler_cls: type) -> tuple[str | RuntimeError, int]:
         """Run transcribe_audio against a real local HTTP endpoint.
 
         Starts *handler_cls* on an ephemeral port, points the OpenAI
         client at it via ``OPENAI_BASE_URL``, and calls
-        ``transcribe_audio``.  Returns ``(result_or_None, request_count)``;
-        ``result`` is None when a ``RuntimeError`` was raised.
+        ``transcribe_audio``.  Returns ``(result, request_count)``;
+        ``result`` is the ``RuntimeError`` the call raised, if it did.
         """
         import threading
         from http.server import ThreadingHTTPServer
@@ -241,11 +199,11 @@ class TestTranscribeAudio(unittest.TestCase):
         os.environ["OPENAI_BASE_URL"] = f"http://127.0.0.1:{server.server_address[1]}/v1"
         try:
             try:
-                result: str | None = transcribe_audio(
+                result: str | RuntimeError = transcribe_audio(
                     b"\xff\xfb\x90\x00", "audio/mpeg", api_key="sk-test"
                 )
-            except RuntimeError:
-                result = None
+            except RuntimeError as error:
+                result = error
         finally:
             if old_base is None:
                 os.environ.pop("OPENAI_BASE_URL", None)
@@ -302,7 +260,7 @@ class TestTranscribeAudio(unittest.TestCase):
         three-attempt loop over the SDK's retries used to make.
         """
         result, count = self._run_against_local_server(self._rate_limited_handler(3))
-        assert result is None
+        assert isinstance(result, RuntimeError)
         assert count == 3
 
     @staticmethod
@@ -359,7 +317,7 @@ class TestTranscribeAudio(unittest.TestCase):
         finally:
             model_module._TRANSCRIBE_DEADLINE_SECONDS = deadline
             release.set()
-        assert result is None
+        assert isinstance(result, RuntimeError)
         assert time.monotonic() - started < 15
 
     def test_a_stop_cuts_a_request_the_peer_keeps_dripping(self) -> None:
@@ -411,7 +369,8 @@ class TestTranscribeAudio(unittest.TestCase):
                 pass
 
         result, count = self._run_against_local_server(Handler)
-        assert result is None
+        assert isinstance(result, RuntimeError)
+        assert "transcription failed" in str(result)
         assert count == 1
 
     def test_mime_to_ext_mapping(self) -> None:

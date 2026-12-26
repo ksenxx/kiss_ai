@@ -26,6 +26,7 @@ import json
 import queue
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -48,30 +49,11 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingServer,
     serve_recording,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, noted_on
 
 _REAL = "real-secret-credential"
 _MS_ACCESS = "graph-access-token"
 _THREADS = 16
-_SERVICES = (
-    "homeassistant",
-    "brave_search",
-    "notion",
-    "github",
-    "firecrawl",
-    "msteams",
-    "twitch",
-    "discord",
-    "zalo",
-    "telegram",
-    "mattermost",
-    "line",
-    "bluebubbles",
-    "nextcloud",
-    "synology",
-    "slack",
-    "ntfy",
-)
 # One JSON body every connector under test accepts for its first read.
 _BODY: dict[str, Any] = {
     "ok": True,
@@ -115,10 +97,6 @@ def server() -> Any:
     yield from serve_recording(_Handler)
 
 
-# Every service may reach loopback.
-MUSE_POLICY = loopback_policy(*_SERVICES)
-
-
 def _audit(service: str, verdict: str) -> list[dict[str, Any]]:
     """Return the Sentinel audit records of *service* with *verdict*."""
     path = muse_auth_dir() / "audit.jsonl"
@@ -141,6 +119,11 @@ def _carried(request: dict[str, Any], where: str, key: str, value: str) -> bool:
     if where == "query":
         return bool(request["query"].get(key) == [value])
     return value in str(request["path"])
+
+
+def _collect(results: list[Any], fn: Any, *args: Any) -> None:
+    """Append what ``fn(*args)`` returns to *results*: the target of a thread."""
+    results.append(fn(*args))
 
 
 def _after_barrier(
@@ -177,10 +160,12 @@ def _fire_first_requests(request: Any, agent: Any, at_guard: int = _THREADS) -> 
 
     Raises:
         AssertionError: A thread did not reach the wiring guard or did
-            not finish within the deadline.  The workers are daemon
-            threads, so a request stuck in the backend fails the test
-            instead of hanging it, and cannot keep the interpreter alive
-            at exit either (an executor's worker threads are joined at
+            not finish within the deadline.  The guard is then let go
+            and the started threads given one deadline to end before
+            the error is raised.  The workers are daemon threads, so a
+            request stuck in the backend fails the test instead of
+            hanging it, and cannot keep the interpreter alive at exit
+            either (an executor's worker threads are joined at
             shutdown; daemon threads are not).
     """
     backend = agent._backend
@@ -192,13 +177,25 @@ def _fire_first_requests(request: Any, agent: Any, at_guard: int = _THREADS) -> 
 
     barrier = threading.Barrier(_THREADS, timeout=30)
     results: queue.Queue[Any] = queue.Queue()
-    with Pause(type(backend)._wire_deferred.__code__, count_arrival), backend._wire_lock:
-        for _ in range(_THREADS):
-            threading.Thread(
-                target=_after_barrier, args=(barrier, request, agent, results), daemon=True
-            ).start()
-        for _ in range(at_guard):
-            assert arrived.acquire(timeout=30), "a first request never reached the wiring guard"
+    threads = [
+        threading.Thread(
+            target=_after_barrier, args=(barrier, request, agent, results), daemon=True
+        )
+        for _ in range(_THREADS)
+    ]
+    try:
+        with Pause(type(backend)._wire_deferred.__code__, count_arrival), backend._wire_lock:
+            for thread in threads:
+                thread.start()
+            for _ in range(at_guard):
+                assert arrived.acquire(timeout=30), "a first request never reached the guard"
+    except BaseException:
+        barrier.abort()  # a thread that waits for one never started goes on
+        stop_at = time.monotonic() + 30
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(max(0.0, stop_at - time.monotonic()))
+        raise
     deadline = time.monotonic() + 120
     outcomes: list[Any] = []
     while len(outcomes) < _THREADS:
@@ -478,6 +475,8 @@ _CASES = [
     pytest.param("slack", _slack, _slack_request,
                  ("header", "Authorization", f"Bearer {_REAL}"), id="slack"),
 ]  # fmt: skip
+# Every service under test may reach loopback.
+MUSE_POLICY = loopback_policy(*(str(case.values[0]) for case in _CASES), "ntfy")
 
 
 @pytest.mark.parametrize(("service", "build", "issue", "evidence"), _CASES)
@@ -610,7 +609,7 @@ def test_ntfy_failed_wiring_fails_closed_on_every_retry(
 
 
 def test_discord_failed_wiring_fails_closed_on_every_retry(
-    muse_env: Path, server: RecordingServer, monkeypatch: pytest.MonkeyPatch
+    muse_env: Path, server: RecordingServer
 ) -> None:
     """A property-wired backend refuses every request after a rejected enrolment."""
     from kiss.agents.third_party_agents.discord.discord_sea import DiscordAgent, _config
@@ -660,6 +659,42 @@ def test_telegram_fresh_agent_poll_and_typing_cross_the_boundary(
     assert unwired._backend.poll_messages("", "0") == ([], "0")
     unwired._backend.send_typing("12")
     assert len(server.requests) == 2
+
+
+def test_telegram_token_migration_waits_for_a_sign_in_change(
+    muse_env: Path, server: RecordingServer
+) -> None:
+    """A first use that migrates the config token into the vault waits for a clear under way.
+
+    The migration took no lock: a clear that removed the config and
+    emptied the vault meanwhile was undone, the token it had read before
+    landing in the vault after the clear.
+    """
+    from kiss.agents.third_party_agents._account_inbox import clear_sign_in_files, sign_in_change
+    from kiss.agents.third_party_agents.telegram.telegram_sea import TelegramAgent, _config
+
+    _config.save({"bot_token": _REAL})
+    agent = TelegramAgent()
+    agent._backend._api_base = server.base_url
+    polled: list[Any] = []
+    first_use = threading.Thread(
+        target=_collect, args=(polled, agent._backend.poll_messages, "", "0"), daemon=True
+    )
+    waiting = threading.Event()
+    lock_code = sign_in_change.__wrapped__.__code__  # type: ignore[attr-defined]
+    at_lock = Pause(lock_code, partial(noted_on, first_use, waiting))
+    try:
+        with at_lock, sign_in_change(_config):  # the clear of another agent, under way
+            first_use.start()
+            assert waiting.wait(30)  # the migration asks for the lock the clear holds
+            assert not vault_has_credentials("telegram")
+            clear_sign_in_files(_config)
+    finally:
+        first_use.join(30)
+    assert not first_use.is_alive() and polled == [([], "0")]
+    assert not vault_has_credentials("telegram")
+    assert agent._backend._bot_obj is None and not agent._is_authenticated()
+    assert server.requests == []
 
 
 def test_mattermost_fresh_agent_first_typing_indicator_is_sent(

@@ -14,10 +14,14 @@ token storage uses the real filesystem.  No model calls are made.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
+import io
 import json
 import os
 import sys
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -31,13 +35,15 @@ from kiss.agents.sorcar.mcp_servers import (
     _Connection,
     _refuse_login,
     _result_text,
+    add_mcp_server,
     load_mcp_servers,
     make_mcp_tool_wrapper,
     make_mcp_tools,
-    save_mcp_server,
     user_mcp_config_path,
 )
 from kiss.agents.sorcar.skills import load_permission_rules, skill_permission
+from kiss.core.user_config import save_config
+from kiss.tests.agents.sorcar.mcp_config_seed import seed_mcp_server
 from kiss.tests.conftest import IS_WINDOWS
 
 _SERVER_SCRIPT = '''
@@ -107,84 +113,12 @@ def _stdio_config(tmp_path: Path, name: str = "testsrv") -> MCPServerConfig:
     )
 
 
-@pytest.fixture
-def mcp_permission_rules() -> object:
-    """Write ``mcp_permissions`` rules to the real config and restore.
-
-    ``user_config.CONFIG_PATH`` is bound at import time to the
-    session-level ``KISS_HOME`` set by conftest.py, so in-process
-    permission tests must write there (and restore afterwards).
-    """
-    from kiss.core.user_config import CONFIG_PATH
-
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    original = CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
-
-    def _write(rules: dict[str, str]) -> None:
-        CONFIG_PATH.write_text(
-            json.dumps({"mcp_permissions": rules}), encoding="utf-8",
-        )
-
-    yield _write
-    if original is None:
-        CONFIG_PATH.unlink(missing_ok=True)
-    else:
-        CONFIG_PATH.write_text(original)
-
-
-@pytest.fixture
-def real_stdin(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> Iterator[None]:
-    """Give ``sys.stdin`` (and the MCP errlog) a real file descriptor.
-
-    The MCP stdio client transport spawns the server subprocess through
-    anyio's ``open_process``, passing ``stderr=errlog`` where ``errlog``
-    defaults to ``sys.stderr``; ``subprocess`` then calls
-    ``errlog.fileno()`` on it.  Under pytest the std streams are replaced
-    by in-memory capture objects (and ``sys.stdin`` by the
-    ``DontReadFromInput`` stub) whose ``.fileno()`` raises
-    ``io.UnsupportedOperation: fileno``, so the transport fails to start
-    and the server is reported unavailable.
-
-    This fixture points ``sys.stdin`` at ``os.devnull``, giving stdin a
-    real OS file descriptor on every platform.  The server's stderr (the
-    ``errlog``) is sent to a plain file: a regular file always has a real
-    ``fileno`` and, unlike a pipe, never blocks the child no matter how
-    much it logs.
-
-    ``mcp.client.stdio.stdio_client`` binds ``errlog=sys.stderr`` as a
-    *default argument* at import time, so monkeypatching ``sys.stderr``
-    afterwards does not reach that already-captured object; the bound
-    default is therefore repointed at the same file.  ``sys.stdout`` is
-    left untouched so ``capsys`` still captures the command's output.
-    Everything is restored and every descriptor closed afterwards.
-    """
-    # ``os.devnull`` has a real descriptor on every platform (Windows has
-    # no pty) and nothing reads stdin while the client talks to the child.
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-
-    from mcp.client.stdio import stdio_client
-
-    wrapped = stdio_client.__wrapped__  # type: ignore[attr-defined]
-    monkeypatch.setattr(wrapped, "__defaults__", (errlog,))
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
-
-
-
 def test_save_and_load_user_scope(isolated_homes: Path) -> None:
     """A server saved in the user scope is loaded back."""
     project = isolated_homes / "project"
     cfg = MCPServerConfig(name="s1", command="echo", args=("hi",))
-    path = save_mcp_server(cfg, "user", str(project))
-    assert path == isolated_homes / ".kisshome" / "mcp.json"
+    assert add_mcp_server(cfg, str(project)) == cfg
+    assert (isolated_homes / ".kisshome" / "mcp.json").is_file()
     servers = load_mcp_servers(str(project))
     assert servers["s1"].command == "echo"
     assert servers["s1"].args == ("hi",)
@@ -193,10 +127,10 @@ def test_save_and_load_user_scope(isolated_homes: Path) -> None:
 def test_project_overrides_user(isolated_homes: Path) -> None:
     """A project-scope server wins over a same-named user server."""
     project = isolated_homes / "project"
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(name="s", command="user-cmd"), "user", str(project),
     )
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(name="s", command="proj-cmd"), "project", str(project),
     )
     servers = load_mcp_servers(str(project))
@@ -221,6 +155,11 @@ def test_claude_mcp_json_compat(isolated_homes: Path) -> None:
     assert servers["ssesrv"].transport == "sse"
 
 
+def _load_names(found: list[set[str]], project: str) -> None:
+    """Append the names of the servers *project* configures to *found*."""
+    found.append(set(load_mcp_servers(project)))
+
+
 def test_lenient_parsing_skips_bad_entries(isolated_homes: Path) -> None:
     """Unusable entries (not dicts, missing command/url) are skipped."""
     project = isolated_homes / "project"
@@ -234,6 +173,26 @@ def test_lenient_parsing_skips_bad_entries(isolated_homes: Path) -> None:
     }), encoding="utf-8")
     servers = load_mcp_servers(str(project))
     assert set(servers) == {"good"}
+    if IS_WINDOWS:
+        return
+    # A FIFO in the place of the other project file is unreadable, not
+    # waited for: its open blocked every task's tool setup for good.
+    fifo = project / ".kiss" / "mcp.json"
+    fifo.parent.mkdir()
+    os.mkfifo(fifo)
+    loaded: list[set[str]] = []
+    worker = threading.Thread(target=_load_names, args=(loaded, str(project)), daemon=True)
+    worker.start()
+    worker.join(timeout=10)
+    try:
+        assert not worker.is_alive(), "blocked opening the FIFO"
+    finally:
+        deadline = time.monotonic() + 5  # a writer releases each blocked open
+        while worker.is_alive() and time.monotonic() < deadline:
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            worker.join(timeout=0.05)
+    assert loaded == [{"good"}]
 
 
 def test_the_home_directory_is_no_project(
@@ -243,8 +202,8 @@ def test_the_home_directory_is_no_project(
 
     ``~/.kiss`` is the stock brand's global home.  Under another brand
     its ``mcp.json`` is a leftover, which was loaded over the live
-    ``$KISS_HOME/mcp.json`` as the home directory's project file (and
-    written to by a project-scope save).
+    ``$KISS_HOME/mcp.json`` as the home directory's project file.  It
+    is no project's file: a server it names is still saved for the user.
     """
     home = isolated_homes / "home"
     monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows
@@ -254,16 +213,17 @@ def test_the_home_directory_is_no_project(
     stale.write_text(leftover, encoding="utf-8")
     live = isolated_homes / ".kisshome" / "mcp.json"
     notes = MCPServerConfig(name="notes", transport="http", url="https://live.example/mcp")
-    assert save_mcp_server(notes, "user", str(home)) == live
+    assert add_mcp_server(notes, str(home)) == notes
     assert load_mcp_servers(str(home))["notes"].url == "https://live.example/mcp"
     other = MCPServerConfig(name="other", transport="http", url="https://other.example/mcp")
-    assert save_mcp_server(other, "project", str(home)) == live
+    assert add_mcp_server(other, str(home)) == other
+    assert set(json.loads(live.read_text(encoding="utf-8"))["mcpServers"]) == {"notes", "other"}
     assert set(load_mcp_servers(str(home))) == {"notes", "other"}
     assert stale.read_text(encoding="utf-8") == leftover
     # The user file is read once, as the user's: its stdio server is not a
     # project's (no working directory, the same connection as from any
     # other task), and the home's Claude Code file still wins over it.
-    save_mcp_server(MCPServerConfig(name="local", command="serve"), "user", str(home))
+    seed_mcp_server(MCPServerConfig(name="local", command="serve"), "user", str(home))
     claude = json.dumps({"mcpServers": {"other": {"url": "https://claude.example/mcp"}}})
     (home / ".mcp.json").write_text(claude, encoding="utf-8")
     servers = load_mcp_servers(str(home))
@@ -283,7 +243,7 @@ def test_failed_config_write_leaves_no_temp_file(isolated_homes: Path) -> None:
     config_dir = isolated_homes / ".kisshome" / "mcp.json"
     config_dir.mkdir(parents=True)
     with pytest.raises(OSError):
-        save_mcp_server(MCPServerConfig(name="s", command="a"), "user", str(project))
+        add_mcp_server(MCPServerConfig(name="s", command="a"), str(project))
     assert config_dir.is_dir()
     assert [p.name for p in config_dir.parent.glob(".mcp.json*") if p.is_file()] == []
 
@@ -295,7 +255,7 @@ def test_to_json_roundtrip_remote(isolated_homes: Path) -> None:
         name="r", transport="http", url="https://x.example/mcp",
         headers=(("Authorization", "Bearer t"),),
     )
-    save_mcp_server(cfg, "project", str(project))
+    add_mcp_server(cfg, str(project))
     loaded = load_mcp_servers(str(project))["r"]
     assert loaded.url == cfg.url
     assert loaded.headers == cfg.headers
@@ -314,9 +274,9 @@ def test_permission_wildcards_last_rule_wins() -> None:
     assert skill_permission("anything", {}) == "allow"
 
 
-def test_load_mcp_permissions_from_config(mcp_permission_rules) -> None:
+def test_load_mcp_permissions_from_config(isolated_homes: Path) -> None:
     """``mcp_permissions`` is read from the kiss ``config.json``."""
-    mcp_permission_rules({"*": "allow", "internal_*": "DENY "})
+    save_config({"mcp_permissions": {"*": "allow", "internal_*": "DENY "}})
     rules = load_permission_rules("mcp_permissions")
     assert rules == {"*": "allow", "internal_*": "deny"}
     assert skill_permission("internal_x", rules) == "deny"
@@ -328,7 +288,7 @@ def test_make_mcp_tools_live_call(
 ) -> None:
     """Tools of a real stdio server are wrapped and callable."""
     project = isolated_homes / "project"
-    save_mcp_server(_stdio_config(tmp_path), "user", str(project))
+    seed_mcp_server(_stdio_config(tmp_path), "user", str(project))
     tools = make_mcp_tools(str(project))
     names = {t.__name__ for t in tools}
     assert names == {"testsrv_add", "testsrv_read_file", "testsrv_secret_word"}
@@ -354,12 +314,12 @@ def test_make_mcp_tools_live_call(
 
 
 def test_make_mcp_tools_permission_filter(
-    isolated_homes: Path, tmp_path: Path, mcp_permission_rules,
+    isolated_homes: Path, tmp_path: Path,
 ) -> None:
     """Denied MCP tools are never registered."""
-    mcp_permission_rules({"*": "allow", "testsrv_secret*": "deny"})
+    save_config({"mcp_permissions": {"*": "allow", "testsrv_secret*": "deny"}})
     project = isolated_homes / "project"
-    save_mcp_server(_stdio_config(tmp_path), "user", str(project))
+    seed_mcp_server(_stdio_config(tmp_path), "user", str(project))
     names = {t.__name__ for t in make_mcp_tools(str(project))}
     assert names == {"testsrv_add", "testsrv_read_file"}
 
@@ -379,7 +339,7 @@ def test_include_and_exclude_tools_of_an_entry_filter_the_servers_tools(
         name="testsrv", command=sys.executable, args=(script,),
         include_tools=("add", "secret_word"), exclude_tools=("secret_word",),
     )
-    save_mcp_server(config, "user", project)
+    add_mcp_server(config, project)
     assert load_mcp_servers(project) == {"testsrv": config}
     assert [tool.__name__ for tool in make_mcp_tools(project)] == ["testsrv_add"]
 
@@ -402,7 +362,7 @@ def test_make_mcp_tools_broken_server_skipped(isolated_homes: Path) -> None:
     of the name, and making it failed the setup of every server.
     """
     project = isolated_homes / "project"
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(name="broken", command="/nonexistent-cmd-xyz"),
         "user", str(project),
     )
@@ -452,13 +412,13 @@ def test_a_project_stdio_server_runs_in_its_project(isolated_homes: Path) -> Non
             json.dumps({"mcpServers": {"where": entry}}), encoding="utf-8",
         )
         (tools[name],) = make_mcp_tools(str(project))
-        # What a save writes back is the entry as checked in, not this checkout's path.
+        # The entry's JSON is the entry as checked in, not this checkout's path.
         assert load_mcp_servers(str(project))["where"].to_json() == {"type": "stdio", **entry}
     for name, tool in tools.items():
         assert os.path.samefile(tool(), isolated_homes / name)
 
     shared = MCPServerConfig(name="shared", command=sys.executable, args=("where.py",))
-    save_mcp_server(shared, "user", str(isolated_homes / "one"))
+    seed_mcp_server(shared, "user", str(isolated_homes / "one"))
     assert {
         load_mcp_servers(str(isolated_homes / name))["shared"] for name in ("one", "two")
     } == {shared}
@@ -475,9 +435,9 @@ def test_a_sign_in_that_cannot_be_set_up_costs_no_other_server(
     """
     monkeypatch.setenv("KISS_MCP_CLIENT_METADATA_URL", "http://plain.example/client.json")
     project = isolated_homes / "project"
-    save_mcp_server(_stdio_config(tmp_path), "user", str(project))
+    seed_mcp_server(_stdio_config(tmp_path), "user", str(project))
     remote = MCPServerConfig(name="remote", transport="http", url="https://127.0.0.1:9/mcp")
-    save_mcp_server(remote, "user", str(project))
+    seed_mcp_server(remote, "user", str(project))
     assert len(make_mcp_tools(str(project))) == 3
     assert "client_metadata_url" in MCPManager.instance().connect(remote).error
 
@@ -915,7 +875,7 @@ def test_wrapper_declares_the_arguments_of_a_root_union(
         name="unions", transport="stdio", command=sys.executable,
         args=(str(script), json.dumps(schemas)),
     )
-    save_mcp_server(config, "user", str(project))
+    seed_mcp_server(config, "user", str(project))
     tools = {tool.__name__: tool for tool in make_mcp_tools(str(project))}
     import_, find, sweep = tools["unions_import"], tools["unions_find"], tools["unions_sweep"]
     declared = declared_schema(import_)
@@ -993,6 +953,25 @@ def test_a_large_declaration_stops_following_references() -> None:
     declared = declared_schema(make_mcp_tool_wrapper(MCPManager.instance(), "srv", chained, "srv"))
     assert declared is not None
     assert declared["parameters"]["properties"] == {"n": {"type": "integer"}}
+    # Nor does a chain of models that each nest the next one, far below
+    # _MAX_DECLARED_NODES: the declaration stops at a depth, with the type
+    # (none written: the one what the node holds implies).
+    for nest, kind in (({"properties": {"next": {"$ref": "#/$defs/N1"}}}, "object"),
+                       ({"items": {"$ref": "#/$defs/N1"}}, "array")):
+        models = {f"N{i}": json.loads(json.dumps(nest).replace("N1", f"N{i + 1}"))
+                  for i in range(links)}
+        nested = Tool(name="nested", inputSchema={
+            "$defs": models, "properties": {"n": {"$ref": "#/$defs/N0"}},
+        })
+        declared = declared_schema(
+            make_mcp_tool_wrapper(MCPManager.instance(), "srv", nested, "srv"),
+        )
+        assert declared is not None
+        node, levels = declared["parameters"]["properties"]["n"], 0
+        while "properties" in node or "items" in node:
+            node, levels = node.get("items") or node["properties"]["next"], levels + 1
+        assert node == {"type": kind}
+        assert 50 < levels < links
 
 
 
@@ -1039,15 +1018,24 @@ def test_noninteractive_oauth_refuses_browser_flow() -> None:
     assert conn.stop.is_set() and "requires an OAuth sign-in" in conn.error
 
 
-
+@pytest.mark.parametrize("stderr", [io.StringIO(), None], ids=["in-memory", "none"])
 def test_agent_get_tools_includes_mcp_tools(
-    isolated_homes: Path, tmp_path: Path, real_stdin: None,
+    isolated_homes: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: object,
 ) -> None:
-    """``SorcarAgent._get_tools`` exposes MCP tools to the agent."""
+    """``SorcarAgent._get_tools`` exposes MCP tools to the agent.
+
+    With ``sys.stderr`` an in-memory stream (pytest's ``--capture=sys``,
+    an embedding host) whose ``fileno()`` raises, or ``None`` (pythonw):
+    the stdio server must still start, its stderr going to the process's
+    real descriptor.  (A deleted ``sys.stderr`` is not run here: the
+    standard library's own ``threading`` then fails before the server is
+    reached.)
+    """
     from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 
+    monkeypatch.setattr(sys, "stderr", stderr)
     project = isolated_homes / "project"
-    save_mcp_server(_stdio_config(tmp_path), "user", str(project))
+    seed_mcp_server(_stdio_config(tmp_path), "user", str(project))
     agent = SorcarAgent("mcp-test")
     agent.work_dir = str(project)
     agent._use_web_tools = False

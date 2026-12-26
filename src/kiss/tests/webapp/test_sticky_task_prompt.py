@@ -13,21 +13,24 @@ short chat).  It appears once all of the panel that would show under it has left
 view, the start of the next task of the thread pushes it out through the top, and that
 task's text takes its place.  A click on it scrolls to the task's own panel; a wheel
 turned or a finger dragged on it scrolls the transcript it lies on.  In the mobile mode
-(a phone or tablet) the prompt is two lines in all, "Task:" written before the text on
-its first line, and a text that is cut gets a toggle that opens the prompt: the whole
-text shows, and scrolls inside the prompt past half of the chat's height.  The test reads
+(a phone or tablet) the prompt is one line, a row a finger's height tall, "Task:" written
+before the text, and a text that is cut gets a toggle that opens the prompt: the whole
+text shows, and scrolls inside the prompt past half of the chat's height.  There too, at
+the end of a chat that is over, the prompt gives way to a control of the transcript that
+rests half under it.  The test reads
 the boxes Chromium lays out, in a desktop window and as a phone, and ends by asking
-Chromium which of the code (the ``stickytask-coverage`` region of ``main.js``) the two
+Chromium which of the code (the ``stickytask-coverage`` region of ``main.js``) its
 pages ran between them: all of it.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from playwright.sync_api import Browser, CDPSession, Page, sync_playwright
 
-from kiss.tests.conftest import turn_compact_mode_off
+from kiss.tests.conftest import turn_compact_mode_off, wait_two_frames
 from kiss.tests.webapp.test_chat_follows_beside_content_tab import (
     _EACH,
     _PARAGRAPHS,
@@ -46,7 +49,9 @@ _PHONE = {
     "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 "
                   "(KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
 }
-_FRAMES = "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+# Whether the prompt rests: it is neither on its way in nor on its way out (it comes and
+# leaves by its opacity, and has its box for as long as it fades).
+_RESTS = "() => !document.querySelector('.sticky-task').getAnimations().length"
 # Scroll the chat to its top.
 _TOP = "() => { document.getElementById('output').scrollTop = 0; }"
 # The sticky prompt and the task panels of the transcript, measured from the chat's top
@@ -143,15 +148,22 @@ _SUBAGENT = """([parent, description]) => {
 
 
 def _open(browser: Browser, phone: bool = False) -> tuple[Page, CDPSession]:
-    """Open the app's page (``_build_test_page``: no daemon behind it), 1280 px wide, for a
-    device with a touch screen (with ``phone``: as an iPhone shows it, in the mobile mode),
-    with Chromium counting what it runs of the page's scripts."""
+    """Open the app's page (``_load``), 1280 px wide, for a device with a touch screen (with
+    ``phone``: as an iPhone shows it, in the mobile mode), with Chromium counting what it
+    runs of the page's scripts."""
     options: dict[str, Any] = _PHONE if phone else {"viewport": {"width": 1280, "height": 800}}
     page = browser.new_context(has_touch=True, **options).new_page()
     cdp = page.context.new_cdp_session(page)
     for command in ("Debugger.enable", "Profiler.enable"):
         cdp.send(command)
     cdp.send("Profiler.startPreciseCoverage", {"callCount": True, "detailed": True})
+    _load(page)
+    return page, cdp
+
+
+def _load(page: Page) -> None:
+    """Load the app's page (``_build_test_page``: no daemon behind it) into ``page``, with
+    its remote stylesheet, shown and out of the compact mode."""
     head = f"<style>{(_MEDIA_DIR / 'remote-codex.css').read_text(encoding='utf-8')}</style></head>"
     page.set_content(_build_test_page().replace("</head>", head, 1), wait_until="load")
     page.evaluate(
@@ -160,14 +172,14 @@ def _open(browser: Browser, phone: bool = False) -> tuple[Page, CDPSession]:
     )
     assert page.evaluate("() => window.__iifeError") is None
     turn_compact_mode_off(page)
-    return page, cdp
 
 
 def _look(page: Page, script: str = "() => {}", argument: Any = None) -> dict[str, Any]:
     """Run ``script`` in the page, let two frames pass (a scroll is heard a frame later)
-    and return what ``_LOOK`` sees."""
+    and the prompt come to rest, and return what ``_LOOK`` sees."""
     page.evaluate(script, argument)
-    page.evaluate(_FRAMES)
+    wait_two_frames(page)
+    page.wait_for_function(_RESTS)
     seen: dict[str, Any] = page.evaluate(_LOOK)
     return seen
 
@@ -221,8 +233,8 @@ def _unrun(*sessions: CDPSession) -> list[str]:
 
 
 def _phone(browser: Browser) -> CDPSession:
-    """The sticky prompt in the mobile mode, as an iPhone shows it: two lines in all, which
-    a toggle opens.  Returns the session of the phone's page, for what the page ran."""
+    """The sticky prompt in the mobile mode, as an iPhone shows it: one line, which a
+    toggle opens.  Returns the session of the phone's page, for what the page ran."""
     page, cdp = _open(browser, phone=True)
     # A chat with no task has no prompt: Chromium lays no box out for it.
     boxes = "() => document.querySelector('.sticky-task').getClientRects().length"
@@ -233,25 +245,27 @@ def _phone(browser: Browser) -> CDPSession:
     seen = _look(page, _EACH, _said(_PARAGRAPHS, tabId=tab))
     # Under no room (a phone's chat has no button over it), "Task:" is written before the
     # text, which starts beside it on the same line: no line holds the label alone.  A
-    # text that fits gets no toggle.  This one is a line, between the text's padding (6px
-    # over it, 8px under it) and the hairlines.
-    line, chrome = seen["line"], 844 - seen["chat"]
+    # text that fits gets no toggle.  This one is a line in the middle of a row a finger's
+    # height tall (44px), between the hairlines.
+    line, chrome, row = seen["line"], 844 - seen["chat"], 44 + 2
+    # What an open prompt ends with: the room under the row's line, and the hairlines.
+    foot = (44 - line) / 2 + 2
     assert seen["shown"] and seen["room"] == 0 and not seen["label"], seen
     assert seen["lead"][0] == '"Task:\u00a0"' and seen["lead"][1] > 12 + line, seen
     assert 0 < seen["lead"][2] < line, seen
     assert (seen["text"], seen["lines"], seen["cut"]) == ("Describe the fox.", 1, False), seen
-    assert seen["toggle"] is None and abs(seen["bottom"] - seen["top"] - line - 16) < 0.1, seen
+    assert seen["toggle"] is None and abs(seen["bottom"] - seen["top"] - row) < 0.1, seen
 
     # The task before, with a text of 36 lines, and the task after, with four short lines,
-    # join the thread.  Of the long text two lines show, cut, beside a toggle that says
+    # join the thread.  Of the long text one line shows, cut, beside a toggle that says
     # what it does: a target of a finger's 36px inside the bubble, at its right.
     epic = "\n".join([_LONG] * 3)
     page.evaluate(_PLAIN, _neighbour(tab, "prev", epic, "41"))
     page.evaluate(_PLAIN, _neighbour(tab, "next", _VERSE, "43"))
     seen = _put(page, 1, 500)
     toggle, at = seen["toggle"], seen["at"]
-    assert (seen["text"], seen["lines"], seen["cut"]) == (epic, 2, True), seen
-    assert abs(seen["bottom"] - seen["top"] - 2 * line - 16) < 0.1, seen
+    assert (seen["text"], seen["lines"], seen["cut"]) == (epic, 1, True), seen
+    assert abs(seen["bottom"] - seen["top"] - row) < 0.1, seen
     assert (toggle["open"], toggle["says"]) == ("false", "Show the whole task"), seen
     assert toggle["width"] >= 36 <= toggle["bottom"] - toggle["top"], seen
     assert seen["top"] <= toggle["top"] and toggle["bottom"] <= seen["bottom"], seen
@@ -266,7 +280,7 @@ def _phone(browser: Browser) -> CDPSession:
     assert (opened["open"], opened["says"]) == ("true", "Show less of the task"), seen
     assert opened["turn"] != toggle["turn"] and opened["top"] == toggle["top"], seen
     assert (seen["at"], seen["top"], seen["inner"], seen["cut"]) == (at, 0, 0, True), seen
-    assert abs(seen["bottom"] - seen["chat"] / 2 - 10) < 0.1, seen
+    assert abs(seen["bottom"] - seen["chat"] / 2 - foot) < 0.1, seen
     # A finger dragged up on the text (Chromium's own touch, which rests before it lifts,
     # so that nothing is flung) scrolls the text, and so does a wheel turned on it: the
     # transcript under the bubble stays where it is.
@@ -286,13 +300,13 @@ def _phone(browser: Browser) -> CDPSession:
         "inner => document.querySelector('.sticky-task-text').scrollTop === inner", arg=inner + 40)
     assert _look(page)["at"] == at
 
-    # A second tap folds the bubble: the two lines again, from the text's first.  A finger
-    # dragged on them scrolls the transcript.
+    # A second tap folds the bubble: the one line again, the text's first.  A finger
+    # dragged on it scrolls the transcript.
     page.tap(".sticky-task-toggle")
     seen = _look(page)
     assert (seen["toggle"]["open"], seen["lines"], seen["inner"], seen["at"]) == (
-        "false", 2, 0, at), seen
-    assert abs(seen["bottom"] - seen["top"] - 2 * line - 16) < 0.1, seen
+        "false", 1, 0, at), seen
+    assert abs(seen["bottom"] - seen["top"] - row) < 0.1, seen
     assert 0 < seen["lead"][2] < line, seen
     page.focus(".sticky-task-toggle")
     seen = _look(page, _DRAG, 80)
@@ -314,7 +328,7 @@ def _phone(browser: Browser) -> CDPSession:
     # All of the text is lower than half of the chat: opened, its four lines show, with
     # nothing to scroll.
     seen = _put(page, 2, -300)
-    assert (seen["text"], seen["lines"], seen["toggle"]["open"]) == (_VERSE, 2, "false"), seen
+    assert (seen["text"], seen["lines"], seen["toggle"]["open"]) == (_VERSE, 1, "false"), seen
     assert seen["width"] > seen["panels"][2]["width"], seen
     assert seen["right"] == seen["panels"][2]["right"], seen
     page.tap(".sticky-task-toggle")
@@ -337,19 +351,133 @@ def _phone(browser: Browser) -> CDPSession:
     assert not seen["shown"] and seen["state"] == [True, False, "false"], seen
     assert _put(page, 2, -300)["state"] == [False, False, "false"]
 
-    # The reader opens the bubble and the chat gets short (150px): the bubble ends at half
-    # of that height.  Folded, it is the one line of a short chat, which starts with
-    # "Task:" and has no toggle.
+    # The reader opens the bubble and the chat gets short (about 150px): the bubble ends at
+    # half of that height.  The chrome around the chat can be a fractional height while
+    # Playwright takes only whole viewport heights, so the chat gets the remainder.
+    # Folded, it is the row again, which starts with "Task:" and keeps its toggle: the
+    # chat is three rows high and more.  A chat lower than three rows holds no prompt.
     page.tap(".sticky-task-toggle")
-    page.set_viewport_size({"width": 390, "height": chrome + 150})
+    tall = math.ceil(chrome) + 150
+    page.set_viewport_size({"width": 390, "height": tall})
+    short = tall - chrome
     seen = _put(page, 2, -300)
-    assert seen["chat"] == 150 and seen["toggle"]["open"] == "true" and seen["cut"], seen
-    assert abs(seen["bottom"] - 150 / 2 - 10) < 0.1, seen
+    assert seen["chat"] == short and seen["toggle"]["open"] == "true" and seen["cut"], seen
+    assert abs(seen["bottom"] - short / 2 - foot) < 0.1, seen
     page.tap(".sticky-task-toggle")
     seen = _look(page)
-    assert (seen["lines"], seen["cut"], seen["toggle"]) == (1, True, None), seen
+    assert (seen["lines"], seen["cut"], seen["toggle"]["open"]) == (1, True, "false"), seen
     assert seen["lead"][0] == '"Task:\u00a0"' and 0 < seen["lead"][2] < line, seen
-    assert abs(seen["bottom"] - seen["top"] - line - 16) < 0.1, seen
+    assert abs(seen["bottom"] - seen["top"] - row) < 0.1, seen
+    page.set_viewport_size({"width": 390, "height": round(chrome + 3 * row - 8)})
+    assert not _put(page, 2, -300)["shown"]
+    return cdp
+
+
+# The sticky prompt over the header of the Task Info line, in the window: the prompt's
+# lower `edge` and its `height`; whether it has given way (`away`: its mark, whether it
+# is inert, how opaque it is drawn) and whether its panel is held; the header's `top` and
+# `bottom`, and what a press meets at the `point` of the header that the prompt covers
+# (`met`); whether the line is unfolded; the chat's height, and how far the header's top
+# is from the transcript's end (`rest`); the top and bottom of the answer's `card`.
+_UNDER = """() => {
+  const out = document.getElementById('output');
+  const sticky = document.querySelector('.sticky-task');
+  const header = out.querySelector(':scope > .task-info > .collapse-header');
+  const view = out.getBoundingClientRect();
+  const place = sticky.getBoundingClientRect(), at = header.getBoundingClientRect();
+  const card = out.querySelector(':scope > .rc').getBoundingClientRect();
+  const point = [place.left + place.width / 2, (at.top + place.bottom) / 2];
+  const met = document.elementFromPoint(...point);
+  return {
+    edge: place.bottom, height: place.height,
+    away: [sticky.classList.contains('sticky-task-away'), sticky.inert,
+           getComputedStyle(sticky).opacity],
+    held: out.querySelector('.task-panel').classList.contains('task-held'),
+    top: at.top, bottom: at.bottom, point,
+    met: header.contains(met) ? 'header' : sticky.contains(met) ? 'prompt' : 'neither',
+    unfolded: header.getAttribute('aria-expanded'), chat: view.height,
+    rest: out.scrollHeight - out.scrollTop - (at.top - view.top),
+    card: [card.top, card.bottom],
+  };
+}"""
+# Scroll the chat to `back` pixels before the end of its transcript.
+_END = """back => {
+  const out = document.getElementById('output');
+  out.scrollTop = out.scrollHeight - out.clientHeight - back;
+}"""
+# Whether the rows of the transcript rest: none of them glides or fades.
+_REST = """() => !document.getElementById('output').getAnimations({subtree: true})
+  .some(animation => animation.playState === 'running')"""
+# Whether the rows of the transcript stand where the layout has them: no script moves one
+# (a row glides to its place when a panel over it was folded or unfolded: settleFold of
+# main.js).  What a running task animates for as long as it runs is the stylesheet's.
+_PLACED = """() => !document.getElementById('output').getAnimations({subtree: true})
+  .some(animation => !(animation instanceof CSSAnimation))"""
+
+
+def _under(page: Page, back: float) -> dict[str, Any]:
+    """Scroll the chat to ``back`` pixels before its end, let two frames pass and return
+    what ``_UNDER`` sees."""
+    page.evaluate(_END, back)
+    wait_two_frames(page)
+    seen: dict[str, Any] = page.evaluate(_UNDER)
+    return seen
+
+
+def _gives_way(browser: Browser) -> CDPSession:
+    """The sticky prompt of a phone at the end of a chat that is over: it gives way to a
+    control of the transcript that rests half under it, which no scroll can free there.
+    Returns the session of the phone's page, for what the page ran."""
+    page, cdp = _open(browser, phone=True)
+    tab = page.evaluate("() => window._testApi.getActiveTabId()")
+    events: list[dict[str, Any]] = [
+        *_said(_PARAGRAPHS[:2]),
+        {"type": "result", "success": True, "text": "\n\n".join(_PARAGRAPHS[:4])},
+    ]
+    suggestion = {"type": "followup_suggestion", "text": "Count the hens."}
+    page.evaluate(_PLAIN, _replay(tab, [*events, suggestion]))
+    # A phone starts without its composer.  With it, which its button brings, the chat is
+    # short enough for the answer's card to rest across the prompt's lower edge: no
+    # control of the card does, and the prompt stays.  The button folds the composer again.
+    page.tap("#input-drawer-btn[aria-expanded=false]")
+    seen = _under(page, 0)
+    assert seen["card"][0] < seen["edge"] - 1 and seen["card"][1] > seen["edge"] + 1, seen
+    assert seen["away"] == [False, False, "1"] and seen["held"], seen
+    page.tap("#input-drawer-btn[aria-expanded=true]")
+    # The chat gets the height that rests the header of the Task Info line across the
+    # prompt's lower edge when the transcript is at its end: half of it under the prompt.
+    seen = _under(page, 0)
+    assert seen["away"] == [False, False, "1"] and seen["bottom"] < seen["edge"], seen
+    header = seen["bottom"] - seen["top"]
+    chat = seen["rest"] + seen["height"] - header / 2
+    page.set_viewport_size({"width": 390, "height": round(844 - seen["chat"] + chat)})
+    seen = _under(page, 0)
+    assert seen["top"] < seen["edge"] - 1 and seen["bottom"] > seen["edge"] + 1, seen
+    # The prompt is drawn clear and takes no press: the header takes it.  The task's own
+    # panel shows as the transcript has it.
+    assert seen["away"] == [True, True, "0"] and seen["met"] == "header", seen
+    assert not seen["held"], seen
+    # Three pixels before the end the reader can read on: the prompt is back.
+    seen = _under(page, 3)
+    assert seen["away"] == [False, False, "1"] and seen["met"] == "prompt", seen
+    assert seen["held"], seen
+
+    # The same chat before its suggestion came, on a phone that animates: the header
+    # rests under the prompt's lower edge, and the prompt stays.  The suggestion comes
+    # as the transcript's last row and the rows over it glide up, the header across the
+    # edge: the prompt gives way once they rest.
+    page.emulate_media(reduced_motion="no-preference")
+    page.evaluate(_PLAIN, _replay(tab, events))
+    seen = _under(page, 0)
+    assert seen["away"] == [False, False, "1"] and seen["top"] > seen["edge"], seen
+    page.evaluate(_PLAIN, {**suggestion, "tabId": tab})
+    page.wait_for_function(_REST)
+    seen = _under(page, 0)
+    assert seen["top"] < seen["edge"] - 1 and seen["bottom"] > seen["edge"] + 1, seen
+    assert seen["away"][:2] == [True, True] and seen["unfolded"] == "false", seen
+    # A tap on the part of the header that lay under the prompt unfolds the line.
+    page.touchscreen.tap(*seen["point"])
+    assert page.evaluate(_UNDER)["unfolded"] == "true"
     return cdp
 
 
@@ -366,13 +494,13 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
 
         # A task runs and its chat follows its end: the panel with its text is out of
         # view, and a copy of it stands on the chat's top edge, box for box: under the
-        # room of the chat view's button (32px for a mouse, and 4px).
+        # room of the chat view's button (24px for a mouse, and 4px).
         page.evaluate(_PLAIN, {"type": "status", "running": True, "attached": True, "tabId": tab})
         page.evaluate(_PLAIN, _replay(tab, []))
         seen = _look(page, _EACH, _said(_PARAGRAPHS, tabId=tab))
         (panel,) = seen["panels"]
         height = panel["bottom"] - panel["top"]
-        assert panel["bottom"] < 0 and seen["shown"] and seen["room"] == 36, seen
+        assert panel["bottom"] < 0 and seen["shown"] and seen["room"] == 28, seen
         assert (seen["text"], seen["cut"]) == ("Describe the fox.", False), seen
         assert (seen["top"], seen["bottom"]) == (0, height), seen
         assert (seen["width"], seen["right"]) == (panel["width"], panel["right"]), seen
@@ -438,7 +566,10 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
         seen = _look(page)
         assert not seen["shown"] and seen["panels"][0]["shows"], seen
         assert abs(seen["panels"][0]["top"]) < 1, seen
+        # Unfolded, it takes its room again: what stands under it glides there (settleFold
+        # of main.js), and is scrolled by where it rests.
         page.evaluate(_FOLD_TASK, 0)
+        page.wait_for_function(_PLACED)
         # The next task's start pushes the copy out through the chat's top edge: it ends
         # where that task's panel starts, 40 pixels down.
         seen = _put(page, 1, 40)
@@ -451,13 +582,16 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
         assert seen["text"] == "Describe the fox." and not seen["panels"][1]["shows"], seen
         # The reader folds what the task said: the task after starts right under it, and
         # pushes the copy out.  Unfolded, with no scroll, it starts far down again and the
-        # copy is back in place.
+        # copy is back in place.  Each time the task after is looked at where it rests.
         page.evaluate(_FOLD)
+        page.wait_for_function(_PLACED)
         seen = _put(page, 2, 40)
         assert seen["text"] == "Describe the fox." and 0 < seen["bottom"] < height, seen
         assert seen["bottom"] == seen["next"], seen
         at = seen["at"]
-        seen = _look(page, _FOLD)
+        page.evaluate(_FOLD)
+        page.wait_for_function(_PLACED)
+        seen = _look(page)
         assert (seen["at"], seen["top"], seen["shown"]) == (at, 0, True), seen
         assert seen["next"] > 400, seen
         seen = _put(page, 2, -3)
@@ -467,8 +601,11 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
         assert not seen["shown"] and seen["panels"][1]["shows"], seen
 
         # A short chat spares the room of one line of the long text, and a chat shorter
-        # still none; the three lines are back with the room.
-        page.set_viewport_size({"width": 1280, "height": 400})
+        # still none; the three lines are back with the room.  Short is a chat of which
+        # the three lines would take more than a third: this one is three times as high
+        # as the copy with one line, in a window that holds it and what stands round it.
+        around = 800 - seen["chat"]
+        page.set_viewport_size({"width": 1280, "height": round(around + 3 * height) + 5})
         seen = _put(page, 0, -400)
         assert seen["shown"], seen
         assert (seen["text"], seen["lines"], seen["cut"]) == (_LONG, 1, True), seen
@@ -490,7 +627,8 @@ def test_the_text_of_the_task_on_screen_stays_at_the_top_of_the_chat() -> None:
         seen = _look(page, _PLAIN, _replay(tab, []))
         assert not seen["shown"] and seen["at"] == 0, seen
 
-        # A phone holds two lines of the text, which a toggle opens: what its page runs
-        # is the rest of the code.
-        assert _unrun(cdp, _phone(browser)) == []
+        # A phone holds one line of the text, which a toggle opens, and its prompt gives
+        # way at the end of a chat that is over: what its pages run is the rest of the
+        # code.
+        assert _unrun(cdp, _phone(browser), _gives_way(browser)) == []
         browser.close()

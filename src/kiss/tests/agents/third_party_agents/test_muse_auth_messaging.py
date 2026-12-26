@@ -135,6 +135,7 @@ from kiss.agents.third_party_agents.zalo.zalo_sea import ZaloAgent, ZaloChannelB
 from kiss.agents.third_party_agents.zalo.zalo_sea import _config as zalo_config
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     MuseApiHandler,
+    allow_hosts,
     auth_tools,
     held_at_config_lock,
     loopback_policy,
@@ -1040,6 +1041,7 @@ def test_line_muse_authenticate_rollback_and_clear(
     assert vault_has_credentials("line")
     assert json.loads(line_config.path.read_text()) == {"channel_secret": "cs1"}
     assert json.loads(tools["check_line_auth"]())["ok"] is True
+    first_sign_in = line_sea.sign_in_id(line_config)
     result = json.loads(tools["authenticate_line"]("line-rotated-invalid"))
     assert result["ok"] is False
     assert "rejected the token" in result["error"]
@@ -1056,7 +1058,15 @@ def test_line_muse_authenticate_rollback_and_clear(
     assert "invalid credential token value" in result["error"]
     assert json.loads(tools["check_line_auth"]())["ok"] is True
     assert api_server.header("Authorization") == f"Bearer {_REAL_LINE_TOKEN}"
+    # A renewal of the same channel (its secret) keeps the sign-in and its inbox ...
+    assert json.loads(tools["authenticate_line"](_REAL_LINE_TOKEN, "cs1"))["ok"] is True
+    assert line_sea.sign_in_id(line_config) == first_sign_in
+    # ... another channel's secret, or none, starts a new sign-in.
+    assert json.loads(tools["authenticate_line"](_REAL_LINE_TOKEN, "cs2"))["ok"] is True
+    second_sign_in = line_sea.sign_in_id(line_config)
+    assert second_sign_in != first_sign_in
     assert json.loads(tools["authenticate_line"](_REAL_LINE_TOKEN))["ok"] is True
+    assert line_sea.sign_in_id(line_config) != second_sign_in
     assert "cleared" in tools["clear_line_auth"]()
     assert not vault_has_credentials("line")
     assert agent._backend._api is None
@@ -1378,13 +1388,7 @@ def test_bluebubbles_cross_origin_redirect_drops_password(
     """
     backend = _bb_backend(api_server)
     if allowlisted:
-        policy = {
-            "defaults": {"read": "allow", "write": "ask"},
-            "services": {
-                "bluebubbles": {"extra_hosts": [f"127.0.0.1:{rogue_server.server_address[1]}"]}
-            },
-        }
-        (muse_auth_dir() / "policy.json").write_text(json.dumps(policy))
+        allow_hosts("bluebubbles", f"127.0.0.1:{rogue_server.server_address[1]}")
     api_server.offsite_location = rogue_server.base_url + "/api/v1/server/info"
     session = MuseBoundarySession("bluebubbles")
     resp = session.get(
@@ -1529,6 +1533,16 @@ def test_synology_enrollment_and_a_tokenless_setup_do_not_interleave(
     _land_while_synology_stores(*setups)
     assert json.loads(syno_config.path.read_text()) == {"webhook_url": tokenless}
     assert not vault_has_credentials("synology")
+
+
+def test_synology_setup_keeps_the_webhook_port(
+    muse_env: Path, api_server: _MessagingApiServer
+) -> None:
+    """Signing in again keeps the receiver's ``webhook_port``, which no sign-in names."""
+    syno_config.save({"webhook_url": api_server.base_url + "/old", "webhook_port": "18379"})
+    webhook = f"{api_server.base_url}/webapi/entry.cgi?api=X&token={_REAL_SYNO_TOKEN}"
+    assert json.loads(syno_auth(SynologyChatChannelBackend(), webhook, ""))["ok"] is True
+    assert json.loads(syno_config.path.read_text())["webhook_port"] == "18379"
 
 
 def test_synology_clear_and_a_setup_do_not_interleave(
@@ -2046,11 +2060,11 @@ def test_mattermost_poll_factory_leaves_the_login_to_connect(
 
 
 def test_mattermost_login_and_reaction(muse_env: Path, api_server: _MessagingApiServer) -> None:
-    """The shim's login() read and create_reaction write work at the boundary."""
+    """The shim's ``users/me`` read and create_reaction write work at the boundary."""
     _mm_config(api_server)
     backend = MattermostChannelBackend()
     assert backend.connect() is True
-    assert backend._driver.login()["username"] == "mmbot"
+    assert backend._driver.users.get_user("me")["username"] == "mmbot"
     denied = json.loads(backend.add_reaction("U1", "P1", "thumbsup"))
     assert denied["ok"] is False
     grant("mattermost", "write", "once")
@@ -2422,13 +2436,7 @@ def test_query_kind_two_hop_allowlisted_chain_never_regains_credential(
     foreign origin must not re-qualify it.
     """
     backend = _bb_backend(api_server)
-    policy = {
-        "defaults": {"read": "allow", "write": "ask"},
-        "services": {
-            "bluebubbles": {"extra_hosts": [f"127.0.0.1:{rogue_server.server_address[1]}"]}
-        },
-    }
-    (muse_auth_dir() / "policy.json").write_text(json.dumps(policy))
+    allow_hosts("bluebubbles", f"127.0.0.1:{rogue_server.server_address[1]}")
     api_server.offsite_location = rogue_server.base_url + "/chain-middle"
     session = MuseBoundarySession("bluebubbles")
     resp = session.get(
@@ -2452,18 +2460,7 @@ def test_header_kind_allowlisted_cross_origin_redirect_keeps_header(
     zalo_config.save({"access_token": _REAL_ZALO_TOKEN})
     backend = ZaloChannelBackend()
     assert backend._wire_muse() is True
-    policy = {
-        "defaults": {"read": "allow", "write": "ask"},
-        "services": {
-            "zalo": {
-                "extra_hosts": [
-                    "127.0.0.1",
-                    f"127.0.0.1:{rogue_server.server_address[1]}",
-                ]
-            }
-        },
-    }
-    (muse_auth_dir() / "policy.json").write_text(json.dumps(policy))
+    allow_hosts("zalo", "127.0.0.1", f"127.0.0.1:{rogue_server.server_address[1]}")
     api_server.offsite_location = rogue_server.base_url + "/v2.0/oa/getoa"
     session = MuseBoundarySession("zalo")
     resp = session.get(

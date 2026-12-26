@@ -9,11 +9,11 @@ unlinking the file.)
 """
 
 import sys
-import threading
 from pathlib import Path
 
 from kiss.core.memoryfield.index import VectorIndex, hashed_embedding
 from kiss.core.memoryfield.pages import MemoryDir
+from kiss.tests.core.memoryfield.support import race
 
 
 def test_concurrent_clear_never_raises(tmp_path: Path) -> None:
@@ -26,28 +26,10 @@ def test_concurrent_clear_never_raises(tmp_path: Path) -> None:
         for _ in range(40):
             index.sync()
             assert index.path.exists()
-            barrier = threading.Barrier(8)
-            errors: list[BaseException] = []
-            threads = [
-                threading.Thread(target=_clear_after, args=(barrier, index, errors))
-                for _ in range(8)
-            ]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-            assert errors == []
+            race(*[index.clear] * 8)
             assert index.count() == 0
     finally:
         sys.setswitchinterval(previous)
     # Clearing an index that was never built is a no-op too.
     index.clear()
     assert index.sync().added == 1
-
-
-def _clear_after(barrier: threading.Barrier, index: VectorIndex, errors: list[Exception]) -> None:
-    barrier.wait()
-    try:
-        index.clear()
-    except Exception as exc:
-        errors.append(exc)

@@ -4,7 +4,7 @@
 // add your name here
 
 // End-to-end (jsdom) tests for the web links the chat shows (a markdown
-// link of a prompt or result, a URL in a tool's output): a click never
+// link of the model's text or of a result, a URL in a tool's output): a click never
 // navigates the page.  From a browser the link opens in a new tab;
 // from the standalone app window (kiss-app, a Chromium --app window of
 // the daemon on this machine) the daemon opens it in the user's default
@@ -56,12 +56,13 @@ function makePage(opts) {
   send(win, {type: 'clear', chat_id: 'chat-l', tabId: tab});
   send(win, {type: 'status', running: true, tabId: tab, startTs: Date.now()});
   send(win, {
-    type: 'prompt',
+    type: 'text_delta',
     text: 'read [the docs](' + URL + ')',
     tabId: tab,
     taskId: '7',
   });
-  const link = win.document.querySelector('#output .prompt a[href]');
+  send(win, {type: 'text_end', tabId: tab, taskId: '7'});
+  const link = win.document.querySelector('#output .txt a[href]');
   assert.ok(link, 'the markdown link is rendered in the transcript');
   assert.strictEqual(link.href, URL);
   return {win, posted, opened, link, tab};

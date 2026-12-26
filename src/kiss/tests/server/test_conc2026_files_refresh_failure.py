@@ -99,10 +99,25 @@ class _RecordingExcepthook:
         threading.excepthook = self._orig
 
 
+class _WorkerGate:
+    """A file-index job callback that parks the registry's single worker until opened."""
+
+    def __init__(self) -> None:
+        self.reached = threading.Event()
+        self.opened = threading.Event()
+        self.expired = False
+
+    def park(self) -> None:
+        """Note the worker got here, then hold it until :attr:`opened` (bounded)."""
+        self.reached.set()
+        self.expired = not self.opened.wait(15)
+
+
 class TestFilesRefreshFailure(unittest.TestCase):
     """Real server, real work dir, real (broken) persistence database."""
 
     def setUp(self) -> None:
+        self.gates: list[_WorkerGate] = []
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-conc2026-ac1-")
         self.work_dir = str(Path(self.tmpdir) / "work")
         Path(self.work_dir).mkdir(parents=True, exist_ok=True)
@@ -129,6 +144,8 @@ class TestFilesRefreshFailure(unittest.TestCase):
         self.server._file_index = self.registry
 
     def tearDown(self) -> None:
+        for gate in self.gates:
+            gate.opened.set()
         self.registry.stop()
         _persistence._close_thread_db()
         (
@@ -195,6 +212,13 @@ class TestFilesRefreshFailure(unittest.TestCase):
         finally:
             raw.close()
 
+    def _park_worker(self) -> _WorkerGate:
+        """Queue a job that parks the worker until its gate opens (tearDown opens it)."""
+        gate = _WorkerGate()
+        self.gates.append(gate)
+        self.assertTrue(self.registry.ensure(str(Path(self.tmpdir) / "gate"), gate.park))
+        return gate
+
     def _heal_database(self) -> None:
         _persistence._DB_PATH = self.db_path
 
@@ -245,8 +269,8 @@ class TestFilesRefreshFailure(unittest.TestCase):
             if not ev.get("loading")
         ]
 
-    def _reply_failure_waiter(self) -> _LogWaiter:
-        waiter = _LogWaiter(_REPLY_FAILED)
+    def _reply_failure_waiter(self, needle: str = _REPLY_FAILED) -> _LogWaiter:
+        waiter = _LogWaiter(needle)
         auto_logger = logging.getLogger("kiss.server.autocomplete")
         auto_logger.addHandler(waiter)
         self.addCleanup(auto_logger.removeHandler, waiter)
@@ -421,17 +445,17 @@ class TestFilesRefreshFailure(unittest.TestCase):
         reply at its database read on the worker until the same
         connection's second request has installed its own token and
         the database has been broken.  A gate job queued between the
-        two requests parks the single worker after the first reply
-        fails, so the map can be inspected while the stale failure has
-        run and the newer request has not: the newer token must still
-        be there.  Once the gate opens the newer reply fails too and
-        pops its own entry.
+        two requests parks the single worker once the first reply has
+        finished (its failure cleanup included), so the map can be
+        inspected while the stale failure has run and the newer request
+        has not: the newer token must still be there.  Once the gate
+        opens the newer reply fails too and pops its own entry.
         """
         conn_id = "conn-ac1d"
         other = str(Path(self.tmpdir) / "work3")
         Path(other).mkdir(parents=True, exist_ok=True)
-        gate = threading.Event()
-        failed = self._reply_failure_waiter()
+        stale_failed = self._reply_failure_waiter(f"{_REPLY_FAILED} for {self.work_dir}")
+        newer_failed = self._reply_failure_waiter(f"{_REPLY_FAILED} for {other}")
         with _RecordingExcepthook() as hook:
             with _persistence._rw_lock.write_lock():
                 # First request: the worker builds the index and its
@@ -444,12 +468,14 @@ class TestFilesRefreshFailure(unittest.TestCase):
                     "connId": conn_id,
                     "tabId": "tab-1",
                 })
+                # The reply opens its connection only once past its
+                # token check, so it is now parked at the read lock.
                 self.assertTrue(
-                    self._wait(lambda: self._index_of(self.work_dir) is not None),
-                    "the first request's index was never built",
+                    self._wait(self._worker_holds_a_connection),
+                    "the first request's reply never reached the database",
                 )
                 # Park the worker between the two replies.
-                self.registry.ensure(str(Path(self.tmpdir) / "gate"), gate.wait)
+                gate = self._park_worker()
                 # Second request (different work dir → cold path)
                 # installs the connection's NEW token synchronously.
                 self.server._handle_command({
@@ -465,21 +491,50 @@ class TestFilesRefreshFailure(unittest.TestCase):
                 self._break_database()  # fails the newer reply's fresh open
             # Lock released: the stale reply fails its database read,
             # sees a foreign token and stands down; the worker then
-            # parks on the gate.
-            self.assertTrue(failed.seen.wait(15), "the stale reply never failed")
+            # parks on the gate, so the stale cleanup is over.
+            self.assertTrue(gate.reached.wait(15), "the worker never finished the stale reply")
+            self.assertTrue(stale_failed.seen.is_set(), "the stale reply never failed")
             self.assertIs(
                 self._token_map().get(conn_id), newer,
                 "the superseded request's failure cleanup popped the "
                 "newer request's token",
             )
-            gate.set()
+            gate.opened.set()
             # The newer reply fails too and pops its own token.
+            self.assertTrue(newer_failed.seen.wait(15), "the newer reply never failed")
             self._wait_token_released(conn_id)
+        self.assertFalse(gate.expired)
         self.assertEqual(
             hook.records, [],
             f"index worker died with {hook.records!r}",
         )
         self.assertEqual(self._populated(conn_id), [])
+
+    def test_a_request_superseded_before_its_reply_starts_reads_no_usage(self) -> None:
+        """A cold request replaced while its build was queued is dropped unranked.
+
+        Both requests of the connection queue behind a gate job, and the
+        database is broken before the worker reaches them: the newer
+        reply fails at its usage read and says so, the stale one never
+        gets that far.
+        """
+        conn_id = "conn-stale"
+        newer = str(Path(self.tmpdir) / "newer")
+        Path(newer).mkdir()
+        gate = self._park_worker()
+        stale_failed = self._reply_failure_waiter(f"{_REPLY_FAILED} for {self.work_dir}")
+        newer_failed = self._reply_failure_waiter(f"{_REPLY_FAILED} for {newer}")
+        for work_dir in (self.work_dir, newer):
+            self.server._handle_command({
+                "type": "getFiles", "prefix": "a", "workDir": work_dir,
+                "connId": conn_id, "tabId": "tab-1",
+            })
+        self._break_database()
+        gate.opened.set()
+        self.assertTrue(newer_failed.seen.wait(15), "the newer reply never ran")
+        self.assertFalse(stale_failed.seen.is_set(), "a superseded request read the usage table")
+        self._wait_token_released(conn_id)
+        self.assertFalse(gate.expired)
 
     def test_warm_path_database_failure_releases_the_token(self) -> None:
         """Review finding 9: the synchronous warm path installs the

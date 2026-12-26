@@ -41,30 +41,27 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
-import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
 
-from websockets.asyncio.client import connect
+from websockets.asyncio.client import ClientConnection, connect
 
-import kiss.agents.sorcar.persistence as th
 from kiss.core.brand import PRODUCT_NAME
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import open_local_connection
-from kiss.tests.server.conftest import (
-    find_free_port,
-    no_verify_ssl,
-    redirect_persistence,
-    restore_persistence,
-)
+from kiss.tests.server.conftest import no_verify_ssl
+from kiss.tests.server.per_window_harness import PerWindowDaemonTestCase
 
 _REPLY_TYPES = frozenset({
     "files", "ghost", "models", "history", "inputHistory", "configData",
+    "focusInput",
 })
+
+
+async def _send_ws(ws: ClientConnection, cmd: dict[str, Any]) -> None:
+    """Send *cmd* as one frame of a browser window's WebSocket."""
+    await ws.send(json.dumps(cmd))
 
 
 def _has_type(reply_type: str) -> Callable[[dict[str, Any]], bool]:
@@ -76,103 +73,61 @@ def _has_type(reply_type: str) -> Callable[[dict[str, Any]], bool]:
     return _pred
 
 
-class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
+class TestPerWindowReplyIsolation(PerWindowDaemonTestCase):
     """Two local connections (= two chat clients) sharing one daemon."""
 
-    async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+    async def _wait_local_clients(self, count: int) -> None:
+        """Wait until the daemon has exactly *count* local connections registered."""
+        printer = self.server._printer
+        deadline = time.monotonic() + self.event_timeout
+        while True:
+            with printer._ws_lock:
+                if len(printer._local_clients) == count:
+                    return
+            self.assertLess(time.monotonic(), deadline, f"never {count} local clients")
+            await asyncio.sleep(0.02)
 
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        from kiss.tests.local_ws import _generate_self_signed_cert
-        _generate_self_signed_cert(certfile, keyfile)
-
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
-        )
-        await self.server.start_async()
-        self._writers: list[Any] = []
-
-    async def asyncTearDown(self) -> None:
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    async def _connect(
+    async def _drain_to_probe(
         self,
-    ) -> tuple[Any, Any]:
-        """Open one local connection (simulates one chat client)."""
-        reader, writer = await open_local_connection(
-            self.server, limit=16 * 1024 * 1024,
-        )
-        self._writers.append(writer)
-        return reader, writer
-
-    async def _send(
-        self, writer: Any, cmd: dict[str, Any],
-    ) -> None:
-        writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await writer.drain()
-
-    async def _drain_until(
-        self,
-        reader: Any,
-        predicate: Callable[[dict[str, Any]], bool],
-        max_events: int = 100,
-        timeout: float = 10.0,
-    ) -> dict[str, Any]:
-        """Read events until *predicate* matches or the budget expires."""
-        for _ in range(max_events):
-            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-            assert line, "local connection closed unexpectedly"
-            msg = json.loads(line.decode("utf-8"))
-            assert isinstance(msg, dict)
-            if predicate(msg):
-                return msg
-        raise AssertionError(
-            f"predicate never matched within {max_events} events",
-        )
-
-    async def _assert_no_reply_leak(
-        self, reader: Any, writer: Any,
-    ) -> None:
-        """Probe a window and assert it saw no other window's replies.
+        recv: Callable[[], Awaitable[str | bytes]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> list[dict[str, Any]]:
+        """Return every frame a window received before the answer to a probe.
 
         Sends an ``activeTasksQuery`` (answered directly, bypassing the
-        broadcast pipeline) and reads everything queued on *reader* up
-        to that response.  Because broadcast fan-out schedules sends to
-        every connection in the same call, any leaked reply event from
-        the other window would already be queued ahead of this probe's
-        response — so seeing the response without any ``_REPLY_TYPES``
-        event proves the replies were not broadcast.
+        broadcast pipeline) with *send* and reads ``recv()`` up to that
+        response.  Because broadcast fan-out schedules sends to every
+        connection in the same call, any leaked event from another
+        window is already queued ahead of the probe's response.
         """
-        await self._send(writer, {"type": "activeTasksQuery"})
-        seen: list[str] = []
+        await send({"type": "activeTasksQuery"})
+        seen: list[dict[str, Any]] = []
 
         def _is_probe_response(msg: dict[str, Any]) -> bool:
-            seen.append(str(msg.get("type", "")))
+            seen.append(msg)
             return msg.get("type") == "activeTasksResponse"
 
-        await self._drain_until(reader, _is_probe_response)
-        leaked = [t for t in seen if t in _REPLY_TYPES]
+        await self._recv_until(recv, _is_probe_response)
+        return seen[:-1]
+
+    async def _assert_no_reply_leak(
+        self,
+        recv: Callable[[], Awaitable[str | bytes]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        """Probe a window (:meth:`_drain_to_probe`): it saw none of ``_REPLY_TYPES``."""
+        leaked = [
+            m for m in await self._drain_to_probe(recv, send)
+            if m.get("type") in _REPLY_TYPES
+        ]
         self.assertEqual(
             leaked, [],
             f"another window's reply events leaked: {leaked}",
         )
+
+    async def _assert_no_local_reply_leak(self, reader: Any, writer: Any) -> None:
+        """:meth:`_assert_no_reply_leak` on one local connection."""
+        await self._assert_no_reply_leak(reader.readline, partial(self._send, writer))
 
     async def test_files_picker_reply_only_to_requesting_window(self) -> None:
         """Typing ``@`` in window A must not pop window B's file picker.
@@ -203,7 +158,7 @@ class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
         self.assertIn("./hello_world.py", names)
         self.assertNotIn("connId", ranked)
 
-        await self._assert_no_reply_leak(reader_b, writer_b)
+        await self._assert_no_local_reply_leak(reader_b, writer_b)
 
     async def test_data_replies_only_to_requesting_window(self) -> None:
         """models/history/inputHistory/configData replies
@@ -227,7 +182,7 @@ class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
             self.assertNotIn("connId", msg)
             wanted.discard(str(msg.get("type")))
 
-        await self._assert_no_reply_leak(reader_b, writer_b)
+        await self._assert_no_local_reply_leak(reader_b, writer_b)
 
     async def test_ghost_suggestion_only_to_requesting_window(self) -> None:
         """Window A's ghost-text suggestion must never be delivered to
@@ -249,7 +204,7 @@ class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
         self.assertEqual(ghost.get("suggestion"), "en_window_a")
         self.assertNotIn("connId", ghost)
 
-        await self._assert_no_reply_leak(reader_b, writer_b)
+        await self._assert_no_local_reply_leak(reader_b, writer_b)
 
     async def test_unknown_command_error_only_to_sender(self) -> None:
         """An unknown command from window A must raise the error banner
@@ -265,14 +220,7 @@ class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
         )
         self.assertIn("definitelyNotACommand", str(err.get("text", "")))
 
-        await self._send(writer_b, {"type": "activeTasksQuery"})
-        seen: list[dict[str, Any]] = []
-
-        def _probe(msg: dict[str, Any]) -> bool:
-            seen.append(msg)
-            return msg.get("type") == "activeTasksResponse"
-
-        await self._drain_until(reader_b, _probe)
+        seen = await self._drain_to_probe(reader_b.readline, partial(self._send, writer_b))
         leaked = [
             m for m in seen
             if m.get("type") == "error"
@@ -303,7 +251,7 @@ class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
 
         await self._drain_until(reader_b, _collect)
 
-        await self._assert_no_reply_leak(reader_a, writer_a)
+        await self._assert_no_local_reply_leak(reader_a, writer_a)
 
     async def test_run_update_ack_only_to_clicking_window(self) -> None:
         """Clicking Update in window A must not pop banners in window B.
@@ -336,14 +284,9 @@ class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
         reader_b, writer_b = await self._connect()
 
         async def _assert_no_banner_on_b() -> None:
-            await self._send(writer_b, {"type": "activeTasksQuery"})
-            seen: list[dict[str, Any]] = []
-
-            def _probe(msg: dict[str, Any]) -> bool:
-                seen.append(msg)
-                return msg.get("type") == "activeTasksResponse"
-
-            await self._drain_until(reader_b, _probe)
+            seen = await self._drain_to_probe(
+                reader_b.readline, partial(self._send, writer_b),
+            )
             leaked = [
                 m for m in seen if m.get("type") in ("notice", "error")
             ]
@@ -379,7 +322,7 @@ class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
         system events (``remote_url``, ``update_available``) remain
         broadcast to everyone.
         """
-        url = f"wss://127.0.0.1:{self.port}/ws"
+        url = f"wss://127.0.0.1:{self.server.port}/ws"
         ctx = no_verify_ssl()
         reader_c, writer_c = await self._connect()
         async with connect(url, ssl=ctx) as ws_a, connect(url, ssl=ctx) as ws_b:
@@ -392,28 +335,15 @@ class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
 
             await ws_a.send(json.dumps({"type": "ready", "tabId": "tab-a"}))
             needed = {"models", "inputHistory", "configData", "focusInput"}
-            for _ in range(50):
-                ev = json.loads(await asyncio.wait_for(ws_a.recv(), timeout=10))
-                self.assertNotIn("connId", ev)
-                needed.discard(str(ev.get("type", "")))
-                if not needed:
-                    break
-            self.assertFalse(
-                needed, f"browser window A missing its own replies: {needed}",
-            )
 
-            await ws_b.send(json.dumps({"type": "activeTasksQuery"}))
-            banned = _REPLY_TYPES | {"focusInput"}
-            for _ in range(50):
-                ev = json.loads(await asyncio.wait_for(ws_b.recv(), timeout=10))
-                self.assertNotIn(
-                    str(ev.get("type", "")), banned,
-                    f"window A's reply leaked to browser window B: {ev}",
-                )
-                if ev.get("type") == "activeTasksResponse":
-                    break
+            def _collect(msg: dict[str, Any]) -> bool:
+                self.assertNotIn("connId", msg)
+                needed.discard(str(msg.get("type", "")))
+                return not needed
 
-            await self._assert_no_reply_leak(reader_c, writer_c)
+            await self._recv_until(ws_a.recv, _collect)
+            await self._assert_no_reply_leak(ws_b.recv, partial(_send_ws, ws_b))
+            await self._assert_no_local_reply_leak(reader_c, writer_c)
 
     async def test_reply_routing_survives_other_window_disconnect(
         self,
@@ -422,16 +352,14 @@ class TestPerWindowReplyIsolation(IsolatedAsyncioTestCase):
         (the endpoint registry must drop only the departed binding)."""
         reader_a, writer_a = await self._connect()
         _reader_b, writer_b = await self._connect()
+        await self._wait_local_clients(2)
 
         writer_b.close()
         try:
             await writer_b.wait_closed()
-        except Exception:
+        except Exception:  # noqa: BLE001 - only the daemon's view matters
             pass
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            await asyncio.sleep(0.05)
-            break
+        await self._wait_local_clients(1)
 
         await self._send(writer_a, {"type": "getModels"})
         msg = await self._drain_until(

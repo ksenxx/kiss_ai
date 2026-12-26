@@ -55,6 +55,7 @@ from kiss.core.kiss_error import KISSError, ModelRefusalError
 from kiss.core.models import model_families
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.model_info import MODEL_INFO, ModelInfo
+from kiss.tests.core.test_anthropic_stream_stall_timeout import _ensure_api_key
 
 _PRIMARY = "claude-refusal-primary-under-test"
 _FALLBACK = "claude-refusal-fallback-under-test"
@@ -197,8 +198,12 @@ def refusal_server() -> Generator[str]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _RefusalHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=30)
 
 
 @pytest.fixture(autouse=True)
@@ -271,25 +276,6 @@ class TestAdapterRaisesOnRefusal:
         """``_run_agentic_loop`` catches ``KISSError``; the refusal must be
         one so the fallback branch (not the generic retry) handles it."""
         assert issubclass(ModelRefusalError, KISSError)
-
-
-def _ensure_api_key(monkeypatch: Any) -> None:
-    """Give the ``model()`` factory a non-empty Anthropic key.
-
-    ``AnthropicModel.initialize`` constructs a real ``Anthropic`` client
-    with ``DEFAULT_CONFIG.ANTHROPIC_API_KEY``; on CI machines without the
-    env var the empty string would make the SDK constructor fail before
-    the test's ``pre_step_hook`` can point the client at the local server.
-    """
-    from kiss.core import config as config_module
-
-    if not getattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", ""):
-        monkeypatch.setattr(
-            config_module.DEFAULT_CONFIG,
-            "ANTHROPIC_API_KEY",
-            "test-key",
-            raising=False,
-        )
 
 
 def _register_refusal_pair(monkeypatch: Any) -> None:

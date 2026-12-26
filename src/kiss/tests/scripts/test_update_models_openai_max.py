@@ -25,10 +25,6 @@ families are covered in ``test_update_models_responses_api.py``.
 from __future__ import annotations
 
 import json
-import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +32,8 @@ import pytest
 
 import kiss.scripts.update_models as mod
 from kiss.tests.conftest import requires_openai_api_key
+from kiss.tests.scripts.alias_catalog import on_disk
+from kiss.tests.scripts.test_update_models_decisions import _listing_server, _point_fetch_at
 
 _LEVELS = ("low", "medium", "high", "xhigh", "max")
 _PREFIX = "openrouter/openai/"
@@ -92,14 +90,6 @@ def _catalog(tops: dict[str, str | None], unflagged: tuple[str, ...] = ()) -> di
     return current
 
 
-def _on_disk(current: dict[str, dict]) -> dict[str, dict]:
-    """The JSON form of ``current``: no ``None`` values, no false ``use_responses_api``."""
-    return {
-        k: {f: v for f, v in e.items() if v is not None and (f != "use_responses_api" or v)}
-        for k, e in current.items()
-    }
-
-
 def _listing_entry(slug: str, reasoning: dict[str, Any] | None) -> dict[str, Any]:
     """One model of OpenRouter's listing, priced and sized as ``_entry``."""
     return {
@@ -118,35 +108,6 @@ _LISTING = {
 }
 
 
-class _ListingHandler(BaseHTTPRequestHandler):
-    """Serve ``_LISTING``; the decisions listing is empty."""
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
-        return
-
-    def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
-        listing = {"data": []} if "output_modalities=decisions" in self.path else _LISTING
-        payload = json.dumps(listing).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-
-@contextmanager
-def _listing_server() -> Iterator[str]:
-    server = HTTPServer(("127.0.0.1", 0), _ListingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/api/v1/models"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
 def test_openrouter_listing_decides_the_ladder_top(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -155,11 +116,8 @@ def test_openrouter_listing_decides_the_ladder_top(
     A slug that moves between ``xhigh`` and ``max`` keeps its Responses flag: its default
     effort is ``high`` either way.
     """
-    with _listing_server() as url:
-        monkeypatch.setattr(mod, "OPENROUTER_MODELS_URL", url)
-        monkeypatch.setattr(
-            mod, "OPENROUTER_DECISIONS_MODELS_URL", f"{url}?output_modalities=decisions"
-        )
+    with _listing_server(_LISTING, {"data": []}) as url:
+        _point_fetch_at(monkeypatch, url)
         fetched = mod.fetch_openrouter()
     assert fetched[_PREFIX + "gpt-6.3-astra"]["efforts"][0] == "max"
     assert "efforts" not in fetched[_PREFIX + "gpt-oss-20b"]
@@ -168,7 +126,7 @@ def test_openrouter_listing_decides_the_ladder_top(
     before = {slug: top for slug, (top, _, _) in _SLUGS.items()} | {_UNLISTED: "max"}
     current = _catalog(before)
     target = tmp_path / "MODEL_INFO.json"
-    target.write_text(json.dumps(_on_disk(current)), encoding="utf-8")
+    target.write_text(json.dumps(on_disk(current)), encoding="utf-8")
     monkeypatch.setattr(mod, "MODEL_INFO_PATH", target)
 
     updates, new_models = mod.compute_changes(current, fetched, {}, {}, {})
@@ -186,7 +144,7 @@ def test_openrouter_listing_decides_the_ladder_top(
     after = {slug: top for slug, (_, _, top) in _SLUGS.items()} | {_UNLISTED: "max"}
     new_names = tuple(_PREFIX + slug for slug in _NEW)
     existing = {k: v for k, v in data.items() if not k.startswith(new_names)}
-    assert existing == _on_disk(_catalog(after, unflagged=("gpt-5-nano",)))
+    assert existing == on_disk(_catalog(after, unflagged=("gpt-5-nano",)))
     for slug, (_, top) in _NEW.items():
         ladder = _LEVELS[: _LEVELS.index(top) + 1] if top else ()
         names = {k for k in data if k.startswith(_PREFIX + slug)}
@@ -198,6 +156,7 @@ def test_openrouter_listing_decides_the_ladder_top(
     assert mod.compute_changes(rerun, fetched, {}, {}, {}) == ([], [])
 
 
+@pytest.mark.live_api
 @requires_openai_api_key
 def test_direct_openai_max_is_found_on_the_responses_route_only() -> None:
     """``gpt-6.3-astra`` takes ``max`` over ``/v1/responses`` and ``xhigh`` on Chat Completions.

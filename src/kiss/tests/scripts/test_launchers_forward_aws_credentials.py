@@ -16,7 +16,7 @@ container; the five ``AWS_*`` settings are on it.
 A remote whose daemon has sealed its key store (``kiss.core.key_store``:
 ``api_keys.env.kpq``, with ``api_keys.env`` a loader that holds no key) is
 counted through its ``bin/kiss-keys export``; a sealed store that cannot be
-printed is exit status 2, never a count.  A deployed branch too old to read
+printed is exit status 3, never a count.  A deployed branch too old to read
 the sealed store gets a warning from ``rsorcar``'s remote script.
 
 Each test executes the launcher's own bash block (cut out of the real file)
@@ -37,6 +37,7 @@ from pathlib import Path
 import pytest
 
 from kiss.core import key_store
+from kiss.core.processes import run_process_group
 
 # Both launchers are POSIX shell scripts run from a Unix shell; Windows has
 # no bash on PATH and never runs them.
@@ -54,14 +55,8 @@ _AWS_ENV = {
     "AWS_SESSION_TOKEN": "test-session",
     "AWS_REGION": "eu-west-1",
 }
-_OLD_KEYS = (
-    "GH_TOKEN",
-    "KISS_WEB_PASSWORD",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "OPENROUTER_API_KEY",
-)
+_TIMEOUT = 60
+"""Seconds a launcher block may run; the whole process group is killed after it."""
 
 
 def _rsorcar_key_block() -> str:
@@ -78,33 +73,30 @@ def _rc_probe(tmp_path: Path, rc_text: str) -> tuple[str, int]:
     (home / ".kiss").mkdir(parents=True)
     (home / ".bashrc").write_text(rc_text, encoding="utf-8")
     (home / ".kiss" / "api_keys.env").write_text(rc_text, encoding="utf-8")
-    script = (
-        _rsorcar_key_block()
-        + '\nprintf "%s\\n" "$(find_rc_file)"\n'
-        + 'export KEY_RE="$KEY_LINE_RE" FISH_RE="$FISH_KEY_LINE_RE"\n'
-        + f'bash "{COUNT_SCRIPT}"\n'
-    )
-    env = {**os.environ, "HOME": str(home)}
-    result = subprocess.run(
-        ["bash", "-c", script], env=env, text=True, capture_output=True, check=True
-    )
+    result = _count_keys(home, find_rc_file=True)
+    assert result.returncode == 0, result.stderr
     rc_file, count = result.stdout.splitlines()  # an empty first line: no rc file found
     return rc_file, int(count)
 
 
-def _count_keys(home: Path) -> subprocess.CompletedProcess[str]:
-    """Run ``scripts/count-api-keys.sh`` with ``rsorcar``'s two patterns on the home *home*."""
+def _count_keys(home: Path, find_rc_file: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run ``scripts/count-api-keys.sh`` with ``rsorcar``'s two patterns on the home *home*.
+
+    Args:
+        home: The home directory the count runs in.
+        find_rc_file: Print what ``find_rc_file`` finds (a line) before the count.
+
+    Returns:
+        The completed count.
+    """
     script = (
         _rsorcar_key_block()
+        + ('\nprintf "%s\\n" "$(find_rc_file)"\n' if find_rc_file else "")
         + 'export KEY_RE="$KEY_LINE_RE" FISH_RE="$FISH_KEY_LINE_RE"\n'
         + f'bash "{COUNT_SCRIPT}"\n'
     )
-    return subprocess.run(
-        ["bash", "-c", script],
-        env={**os.environ, "HOME": str(home)},
-        text=True,
-        capture_output=True,
-        check=False,
+    return run_process_group(
+        ["bash", "-c", script], _TIMEOUT, env={**os.environ, "HOME": str(home)}
     )
 
 
@@ -206,13 +198,12 @@ def test_rsorcar_warns_when_the_deployed_branch_cannot_read_the_sealed_keys(
     (plain / ".kiss").mkdir(parents=True)
     (plain / ".kiss" / "api_keys.env").write_text("export GH_TOKEN=ghp-plain\n", encoding="utf-8")
     for home, is_sealed in ((sealed, True), (plain, False)):
-        done = subprocess.run(
+        done = run_process_group(
             ["bash", "-euo", "pipefail", "-c", _old_branch_block()],
+            _TIMEOUT,
             env={**os.environ, "HOME": str(home), "REMOTE_DIR": str(tmp_path / "old-checkout")},
-            text=True,
-            capture_output=True,
-            check=True,
         )
+        assert done.returncode == 0, done.stdout + done.stderr
         mirror = (home / ".kiss" / "api_keys.systemd.env").read_text(encoding="utf-8")
         assert ("GH_TOKEN=" in mirror) is not is_sealed, mirror
         said = "WARNING: the API keys of this host are sealed in ~/.kiss/api_keys.env.kpq"
@@ -224,19 +215,17 @@ def _docker_env_args(env: dict[str, str]) -> list[str]:
     """Run ``sorcar-docker``'s environment-collection block and return its ``docker run`` args."""
     source = SORCAR_DOCKER.read_text(encoding="utf-8")
     block = source[source.index("ENV_ARGS=()") : source.index("# 6. Start container")]
-    result = subprocess.run(
-        ["bash", "-c", block + '\nprintf "%s\\n" "${ENV_ARGS[@]}"'],
-        env=env,
-        text=True,
-        capture_output=True,
-        check=True,
+    result = run_process_group(
+        ["bash", "-c", block + '\nprintf "%s\\n" "${ENV_ARGS[@]}"'], _TIMEOUT, env=env
     )
+    assert result.returncode == 0, result.stderr
     return [line for line in result.stdout.splitlines() if line]
 
 
 def test_sorcar_docker_forwards_aws_credentials() -> None:
     """Every AWS variable set in the launching shell reaches the container; unset ones do not."""
-    base = {k: v for k, v in os.environ.items() if k not in _OLD_KEYS and k not in _AWS_ENV}
+    # Only synthetic values: an inherited secret would be printed by a failed assertion.
+    base = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
     args = _docker_env_args({**base, **_AWS_ENV})
     assert args == [
         item for key in _AWS_ENV for item in ("-e", f"{key}={_AWS_ENV[key]}")

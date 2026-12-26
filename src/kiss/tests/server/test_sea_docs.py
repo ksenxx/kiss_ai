@@ -41,6 +41,7 @@ from kiss.agents.sorcar.sea_docs import (
     channel_table,
     commands_table,
     options_table,
+    publish_rewrite,
     render,
     settings_table,
     update_file,
@@ -58,8 +59,8 @@ from kiss.agents.sorcar.sea_settings import (
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.utils import replace_waiting_for_readers
-from kiss.tests.conftest import posix_only
-from kiss.tests.server.pause import LineStep, Pause
+from kiss.tests.conftest import posix_only, source_pinned_env
+from kiss.tests.server.pause import LineStep, Pause, noted_on
 
 
 def rows(table: str) -> dict[str, list[str]]:
@@ -171,7 +172,11 @@ def test_a_write_cut_short_leaves_the_page_as_it_was(tmp_path: Path) -> None:
         "main(['docs', sys.argv[1]])\n"
     )
     done = subprocess.run(
-        [sys.executable, "-c", script, str(page)], capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", script, str(page)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=source_pinned_env(),  # this checkout's sea_docs, not another install's
     )
     assert done.returncode == 1 and "File too large" in done.stderr, done.stderr
     assert page.read_text(encoding="utf-8") == old
@@ -397,21 +402,28 @@ def test_two_sea_docs_of_one_page_do_not_publish_over_each_other(
             target=held.run, args=(partial(_updates, page, "first", outcomes),), daemon=True
         )
         second = threading.Thread(target=_updates, args=(page, "second", outcomes), daemon=True)
-        first.start()
-        assert held.held.wait(30)
-        swapped = "\nfirst\n" in page.read_text(encoding="utf-8")
-        second.start()
-        second.join(0.5)  # it has published by now, or waits for the first one's swap
-        held.release()
-        for thread in (first, second):
-            thread.join(60)
-            assert not thread.is_alive()
+        read = threading.Event()  # the second has read the page and starts its publish
+        try:
+            first.start()
+            assert held.held.wait(30)
+            swapped = "\nfirst\n" in page.read_text(encoding="utf-8")
+            with Pause(publish_rewrite.__code__, partial(noted_on, second, read)):
+                second.start()
+                assert read.wait(30), "the second sea docs never got to its publish"
+        finally:
+            held.release()
+            for thread in (first, second):
+                if thread.ident is not None:
+                    thread.join(60)
+        assert not first.is_alive() and not second.is_alive() and not held.expired
         published = sorted(table for table, outcome in outcomes.items() if outcome is True)
         text = page.read_text(encoding="utf-8")
         if swapped:  # the second read the page the first had published, and regenerated that
             assert published == ["first", "second"] and "\nsecond\n" in text
-        else:
+        else:  # the second read the page before the first's swap: told it was saved meanwhile
             assert len(published) == 1 and f"\n{published[0]}\n" in text, (step, outcomes)
+            (refused,) = (outcome for outcome in outcomes.values() if outcome is not True)
+            assert isinstance(refused, PageError), (step, outcomes)
         if not held.reached:
             break
         step += 1

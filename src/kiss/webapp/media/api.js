@@ -2,7 +2,6 @@
 // Contributors:
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
-/* global module */
 (function (global) {
   'use strict';
 
@@ -86,7 +85,7 @@
     'cronAction',
     'getMachines',
     // What the Machines pane (media/machinesPane.js) does to the
-    // registry and to a machine: add, remove, rename, reboot.
+    // registry and to a machine: add, remove, reboot.
     'machineAction',
     // The load (CPU, memory, disk I/O) of a machine whose row the pane
     // has unfolded, asked again every few seconds.
@@ -106,6 +105,7 @@
     'getSpendReport',
     'getRecommendations',
     'recommendationClicked',
+    'recommendationSeen',
     'listDir',
     'gitStatus',
     'gitLog',
@@ -144,6 +144,8 @@
     'officeAi',
     'connectOpen',
     'connectSync',
+    'googleSync',
+    'googleSyncNote',
   ];
 
   function createSorcarApi(post) {
@@ -164,10 +166,4 @@
   }
 
   global.createSorcarApi = createSorcarApi;
-  if (typeof module !== 'undefined' && module.exports) {
-    module.exports = {
-      createSorcarApi: createSorcarApi,
-      SORCAR_API_COMMANDS: SORCAR_API_COMMANDS,
-    };
-  }
 })(typeof window !== 'undefined' ? window : globalThis);

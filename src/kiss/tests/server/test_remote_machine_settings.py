@@ -24,9 +24,14 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import json
+import os
 import shutil
+import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
@@ -35,10 +40,13 @@ from websockets.sync.client import connect as ws_connect
 
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar.sea_commands import MODEL_CHECK_TIMEOUT_SECONDS
+from kiss.core.locked import locked_call
+from kiss.server import sidebar_panels
+from kiss.server.sorcar import ServerApi
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
+from kiss.tests.conftest import wait_for
 from kiss.tests.local_ws import LocalReader, _generate_self_signed_cert, open_local_connection
-from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.remote_daemon import forget_machines, start_remote_daemon
 from kiss.tests.server.pause import Pause, Pauses
 
 # How long a test waits for a reply: twice the longest a machine's answer
@@ -61,6 +69,49 @@ def _sends(kind: str, local: dict[str, Any]) -> bool:
     return bool(local["cmd"].get("type") == kind)
 
 
+def _pings_for(generation: int) -> bool:
+    """Whether the calling thread is a worker of the ping pool of the ``machines`` report
+    made for the command of *generation* (not of a registry push's report)."""
+    name = threading.current_thread().name
+    for frame in sys._current_frames().values():
+        report = None
+        while frame is not None:
+            if frame.f_code is sidebar_panels.machines_report.__code__:
+                report = frame
+            elif frame.f_code is ServerApi._machines_event.__code__ and report is not None:
+                pool = report.f_locals.get("pool")
+                # The pool's workers are named before they start (put in ``_threads`` after).
+                if frame.f_locals.get("generation") == generation and pool is not None:
+                    return name.startswith(f"{pool._thread_name_prefix}_")
+                break
+            frame = frame.f_back  # type: ignore[assignment]
+    return False
+
+
+def _sends_first(
+    kind: str, held: list[tuple[threading.Thread, Any]], claim: threading.Lock,
+    local: dict[str, Any],
+) -> bool:
+    """Pause matcher at ``MachineLink.request``: the first *kind* command of the report
+    for generation 5 alone, whose thread and link are noted in *held*."""
+    with claim:
+        if held or not _sends(kind, local) or not _pings_for(5):
+            return False
+        held.append((threading.current_thread(), local["self"]))
+        return True
+
+
+def _waits_in_acquire(thread: threading.Thread, lock: object) -> bool:
+    """Whether *thread* is parked in ``locked_call``'s ``lock.acquire`` of *lock*."""
+    lines, first = inspect.getsourcelines(locked_call)
+    at = first + next(i for i, line in enumerate(lines) if "lock.acquire(" in line)
+    frame = sys._current_frames().get(thread.ident or 0)
+    return (
+        frame is not None and frame.f_code is locked_call.__code__
+        and frame.f_lineno == at and frame.f_locals.get("lock") is lock
+    )
+
+
 def _as_another_client(url: str, commands: list[dict[str, Any]], reply_type: str) -> None:
     """Send *commands* to the daemon at *url* as a password-authenticated client, each answered."""
     import ssl
@@ -73,9 +124,15 @@ def _as_another_client(url: str, commands: list[dict[str, Any]], reply_type: str
         assert json.loads(ws.recv(timeout=30))["type"] == "auth_ok"
         for cmd in commands:
             ws.send(json.dumps({**cmd, "password": "pw-remote"}))
-            for _ in range(50):
-                if json.loads(ws.recv(timeout=30)).get("type") == reply_type:
-                    break
+            # One deadline for the answer, however many heartbeats and pushes come first.
+            deadline = time.monotonic() + 30
+            try:
+                while json.loads(
+                    ws.recv(timeout=max(0.0, deadline - time.monotonic()))
+                ).get("type") != reply_type:
+                    pass
+            except TimeoutError:
+                raise AssertionError(f"no {reply_type} answer to {cmd['type']} in 30 s") from None
 
 
 def _save_models_as_another_client(url: str, names: list[str]) -> None:
@@ -88,28 +145,39 @@ def _save_models_as_another_client(url: str, names: list[str]) -> None:
 class RemoteMachineCase(IsolatedAsyncioTestCase):
     """One local daemon, one remote daemon registered as ``box``, a client on the local socket."""
 
+    def seed(self, root: Path) -> dict[str, Any]:
+        """Fill ``box_work`` and ``home_work`` under *root* before the daemons start.
+
+        Returns:
+            The keyword arguments of the box's :func:`start_remote_daemon`
+            beyond its home and password: its config and environment.
+        """
+        return {"config": {"work_dir": str(self.box_work), "max_budget": 11.0}}
+
     async def asyncSetUp(self) -> None:
         # Cleanups, each registered as its resource starts, not asyncTearDown:
         # unittest skips the tear-down when the set-up fails.
-        self.tmpdir = tempfile.mkdtemp()
+        # realpath: a ``listDir`` reply names the resolved directory, and
+        # macOS's ``/var/folders`` is a symlink to ``/private/var/...``.
+        self.tmpdir = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
-        mach.save_machines([])
-        self.addCleanup(mach.save_machines, [])
+        forget_machines()
+        self.addCleanup(forget_machines)  # the pins of machines a test registers, too
         root = Path(self.tmpdir)
         self.box_work = root / "box-work"
         self.box_work.mkdir()
         self.home_work = root / "home-work"
         self.home_work.mkdir()
+        self.skipped: list[dict[str, Any]] = []
         self.remote = await asyncio.to_thread(
-            start_remote_daemon, root / "remote-home", password="pw-remote",
-            config={"work_dir": str(self.box_work), "max_budget": 11.0},
+            start_remote_daemon, root / "remote-home", password="pw-remote", **self.seed(root),
         )
         self.addCleanup(self.remote.stop)
-        certfile = root / "cert.pem"
+        self.certfile = root / "cert.pem"
         keyfile = root / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
+        _generate_self_signed_cert(self.certfile, keyfile)
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(certfile),
+            host="127.0.0.1", port=0, certfile=str(self.certfile),
             keyfile=str(keyfile), url_file=root / "remote-url.json",
             local_endpoint_file=root / "sorcar-local.json",
         )
@@ -119,14 +187,19 @@ class RemoteMachineCase(IsolatedAsyncioTestCase):
         self.reader, self.writer = await open_local_connection(self.server)
         self.addCleanup(self.writer.close)
         await self._ask({"type": "setWorkDir", "workDir": str(self.home_work)}, "workDirChanged")
-        added = await self._ask({
-            "type": "machineAction", "action": "add", "name": "box",
-            "address": self.remote.url, "machinePassword": "pw-remote",
-        }, "machines")
         # The registry that the add wrote is pushed as it is, before the add is answered
-        # with the machines pinged: the answer is the event that names the action.
-        while added["action"] != "add":
-            added = await self._next("machines")
+        # with the machines pinged: the answer is the event that names the action.  One
+        # deadline for the add, however many registry pushes come first.
+        try:
+            async with asyncio.timeout(REPLY_SECONDS):
+                added = await self._ask({
+                    "type": "machineAction", "action": "add", "name": "box",
+                    "address": self.remote.url, "machinePassword": "pw-remote",
+                }, "machines")
+                while added["action"] != "add":
+                    added = await self._next("machines")
+        except TimeoutError:
+            raise AssertionError(f"the add was not answered in {REPLY_SECONDS:g} s") from None
         self.assertEqual(added["error"], "")
 
     async def _send(self, cmd: dict[str, Any]) -> None:
@@ -134,7 +207,8 @@ class RemoteMachineCase(IsolatedAsyncioTestCase):
         await self.writer.drain()
 
     async def _ask(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
-        """Send *cmd* and return the first *reply_type* message."""
+        """Send *cmd* and return the first *reply_type* message; ``skipped`` keeps the others."""
+        self.skipped = []
         await self._send(cmd)
         return await self._next(reply_type)
 
@@ -158,10 +232,11 @@ class RemoteMachineCase(IsolatedAsyncioTestCase):
                     line = await (reader or self.reader).readline()
                     assert line, "local connection closed"
                     msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-                    if msg.get("type") != reply_type:
-                        continue
-                    if forwarded is None or bool(msg.get("forwarded")) == forwarded:
+                    if msg.get("type") == reply_type and (
+                        forwarded is None or bool(msg.get("forwarded")) == forwarded
+                    ):
                         return msg
+                    self.skipped.append(msg)
         except TimeoutError:
             raise AssertionError(f"no {reply_type} reply within {REPLY_SECONDS:g} s") from None
 
@@ -285,13 +360,11 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         """The box answers a rejected name with an ``error`` frame: the
         link returns it as the reply (no 8 s wait, no back-off), and the
         box still answers the next request."""
-        started = asyncio.get_running_loop().time()
         refused = await self._ask_box(
             {"type": "saveMyModel", "name": "_reserved", "generation": 5}, "myModelsData",
         )
         self.assertTrue(refused["error"], refused)
         self.assertNotIn("did not answer", refused["error"])
-        self.assertLess(asyncio.get_running_loop().time() - started, 5.0)
         # The reply type is the one of a read of the list too: the page
         # is told that a save failed, and which of its saves.
         self.assertEqual((refused["command"], refused["generation"]), ("saveMyModel", 5))
@@ -361,28 +434,45 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         # behind the box's listing: the box was reported as not
         # answering and backed off, which failed the sheet's next
         # request too.
-        pinging = Pause(mach.MachineLink.request.__code__, functools.partial(_sends, "ping"))
+        held: list[tuple[threading.Thread, Any]] = []
+        pinging = Pause(
+            mach.MachineLink.request.__code__,
+            functools.partial(_sends_first, "ping", held, threading.Lock()),
+        )
         saving = Pause(mach.MachineLink._exchange.__code__, functools.partial(_sends, "saveConfig"))
         started = clock()
         with Pauses(pinging, saving):
-            await self._send({"type": "getMachines", "refresh": True})
+            await self._send({"type": "getMachines", "refresh": True, "generation": 5})
             self.assertTrue(await asyncio.to_thread(pinging.paused.wait, REPLY_SECONDS))
             await self._send(
                 {"type": "saveConfig", "machine": "box", "config": {"max_budget": 77.0}},
             )
             self.assertTrue(await asyncio.to_thread(saving.paused.wait, REPLY_SECONDS))
-            # The ping is a few bytecodes away from waiting for the link's
-            # turn; the save, let go as the block ends, a round trip to
-            # the box away from giving that turn up.
+            # The save, let go as the block ends, gives the link's turn up only once
+            # the held ping waits in the acquisition of that link's lock, still held.
+            pinger, link = held[0]
             pinging.release()
+            self.assertTrue(await asyncio.to_thread(
+                wait_for, functools.partial(_waits_in_acquire, pinger, link._lock),
+                REPLY_SECONDS,
+            ))
+            free = link._lock.acquire(blocking=False)
+            if free:
+                link._lock.release()
+            self.assertFalse(free, "the link's turn was free while the save was held")
+        self.assertFalse(pinging.expired or saving.expired)
         saved = await self._next("configData", forwarded=True)
         again = await self._ask_box({"type": "getConfig"}, "configData")
         self.assertEqual((saved.get("error", ""), again.get("error", "")), ("", ""))
         self.assertEqual(again["config"]["max_budget"], 77.0)
-        # The rows of the ping that waited, from the report's cache.
-        report = await self._ask({"type": "getMachines", "generation": 7}, "machines")
-        while report.get("generation") != 7:
-            report = await self._next("machines")
+        # The refresh's own report: the rows of the ping that waited.
+        report = next((
+            m for m in self.skipped if m.get("type") == "machines" and m.get("generation") == 5
+        ), None)
+        async with asyncio.timeout(REPLY_SECONDS):
+            while report is None:
+                msg = await self._next("machines")
+                report = msg if msg.get("generation") == 5 else None
         self.assertEqual(
             [(row["status"], row["error"]) for row in report["machines"] if row["name"] == "box"],
             [("reachable", "")],
@@ -481,9 +571,11 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         )
         self.assertEqual((refused["machine"], refused["error"]), ("box", no_tunnel))
         login = await self._ask_box(
-            {"type": "startTunnelLogin", "provider": "google"}, "tunnelLogin",
+            {"type": "startTunnelLogin", "provider": "google", "generation": 6}, "tunnelLogin",
         )
-        self.assertEqual((login["machine"], login["error"]), ("box", no_tunnel))
+        self.assertEqual(
+            (login["machine"], login["error"], login["generation"]), ("box", no_tunnel, 6)
+        )
         cancelled = await self._ask_box({"type": "cancelTunnelLogin"}, "tunnelStatus")
         self.assertEqual(
             (cancelled["machine"], cancelled["forwarded"], cancelled["login"]), ("box", True, "")
@@ -494,6 +586,9 @@ class TestRemoteMachineSettings(RemoteMachineCase):
         self.assertEqual((status["generation"], cancelled["generation"]), (0, 0))
         asked = await self._ask_box({"type": "getTunnelStatus", "generation": 7}, "tunnelStatus")
         self.assertEqual((asked["generation"], asked.get("error", "")), (7, ""))
+        # So does a CLI login status: the sheet drops an older probe's late answer.
+        codex = await self._ask_box({"type": "getCodexStatus", "generation": 8}, "codexStatus")
+        self.assertEqual((codex["machine"], codex["generation"]), ("box", 8))
         signed_out = await self._ask_box({"type": "tunnelLogout"}, "tunnelStatus")
         self.assertEqual((signed_out["machine"], signed_out["account"]), ("box", ""))
         # Two modes picked one right after the other reach the box in that

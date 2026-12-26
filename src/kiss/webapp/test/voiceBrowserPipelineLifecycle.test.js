@@ -28,6 +28,7 @@
 
 const assert = require('assert');
 const {makeRunner} = require('./ui_antipattern_harness');
+const {setPageVisibility} = require('./simplify2_harness');
 const {
   makeVoicePage,
   micBtn,
@@ -36,29 +37,17 @@ const {
   fireTimer,
   VOICE_CFG,
 } = require('./voice_page_helpers');
-const {test, report} = makeRunner();
 
-// Every page built; closed after the run so no armed timer keeps node
-// alive and a failed assertion cannot hang the suite.
+// Every page built; the runner closes them when each test has ended,
+// pass or fail, so no armed timer keeps node alive.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
 /** A chat page with the mic off; see voice_page_helpers.makeVoicePage. */
 function makePage(opts) {
   const page = makeVoicePage(opts);
   windows.push(page.win);
   return page;
-}
-
-function setPageVisibility(win, state) {
-  Object.defineProperty(win.document, 'visibilityState', {
-    configurable: true,
-    get: () => state,
-  });
-  Object.defineProperty(win.document, 'hidden', {
-    configurable: true,
-    get: () => state === 'hidden',
-  });
-  win.document.dispatchEvent(new win.Event('visibilitychange'));
 }
 
 /**
@@ -116,7 +105,7 @@ async function main() {
   });
 
   await test('a vosk bundle that fails to load leaves no dead script tag behind', async () => {
-    const {win} = makePage({noVosk: true});
+    const {win, mic, model} = makePage({noVosk: true});
     const selector = `script[src=${JSON.stringify(VOICE_CFG.voskSrc)}]`;
     micBtn(win).click();
     const first = win.document.querySelector(selector);
@@ -128,11 +117,60 @@ async function main() {
       0,
       'the failed script tag must be removed from the document',
     );
-    micBtn(win).click(); // off
-    micBtn(win).click(); // retry
+    // The failure turned the mic off: one click is the retry.
+    micBtn(win).click();
+    assert.ok(
+      micBtn(win).classList.contains('voice-loading'),
+      `the retry must paint loading: ${micBtn(win).className}`,
+    );
     const scripts = win.document.querySelectorAll(selector);
     assert.strictEqual(scripts.length, 1, 'the retry injects exactly one tag');
     assert.notStrictEqual(scripts[0], first, 'the retry uses a fresh tag');
+    win.Vosk = {createModel: () => Promise.resolve(model)};
+    scripts[0].onload();
+    await settle();
+    assert.strictEqual(mic.calls.length, 1, 'the retry must request the mic');
+  });
+
+  await test('a bundle that runs without giving the page the engine fails the load', async () => {
+    // It threw, or a proxy answered with a page: `load` fires all the
+    // same, and the load fails like a fetch that failed.
+    const {win} = makePage({noVosk: true});
+    const selector = `script[src=${JSON.stringify(VOICE_CFG.voskSrc)}]`;
+    micBtn(win).click();
+    win.Vosk = {};
+    win.document.querySelector(selector).onload();
+    await settle();
+    assert.ok(
+      micBtn(win).classList.contains('voice-error'),
+      `a bundle without the engine fails the load: ${micBtn(win).className}`,
+    );
+    assert.strictEqual(win.document.querySelectorAll(selector).length, 0);
+    micBtn(win).click(); // retry
+    assert.strictEqual(
+      win.document.querySelectorAll(selector).length,
+      1,
+      'the retry injects the bundle again',
+    );
+  });
+
+  await test('turned off while the bundle loads: the model is never downloaded', async () => {
+    const {win, mic, model} = makePage({noVosk: true});
+    const selector = `script[src=${JSON.stringify(VOICE_CFG.voskSrc)}]`;
+    micBtn(win).click(); // on
+    micBtn(win).click(); // off while the bundle is fetched
+    let downloads = 0;
+    win.Vosk = {
+      createModel: () => {
+        downloads++;
+        return Promise.resolve(model);
+      },
+    };
+    win.document.querySelector(selector).onload();
+    await settle();
+    assert.strictEqual(downloads, 0, 'no model download after the off click');
+    assert.strictEqual(mic.calls.length, 0);
+    assert.ok(micBtn(win).classList.contains('voice-off'));
   });
 
   await test('toggling off while the engine loads settles at off, never stuck loading, mic never opened', async () => {
@@ -481,7 +519,6 @@ async function main() {
     );
   });
 
-  windows.forEach(win => win.close());
   report('voiceBrowserPipelineLifecycle');
 }
 

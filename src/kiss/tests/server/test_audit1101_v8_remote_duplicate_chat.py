@@ -35,7 +35,13 @@ from kiss.server.server import AgentServer
 from kiss.tests.local_ws import open_local_connection
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.remote_tabs_probe import machine_of
-from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
+from kiss.tests.server.test_remote_tabs import RemoteTabsHarness, _frames_of, _frames_to
+
+
+def _shows(msg: dict[str, Any], kept: str, gone: str) -> bool:
+    """Whether *msg* is a ``tabs_state`` that lists the tab *kept* and not the tab *gone*."""
+    listed = [t["tabId"] for t in msg.get("tabs", [])] if msg.get("type") == "tabs_state" else []
+    return kept in listed and gone not in listed
 
 
 class TestOneTabPerRemoteChat(RemoteTabsHarness):
@@ -46,15 +52,24 @@ class TestOneTabPerRemoteChat(RemoteTabsHarness):
             e["tabId"]: e for e in self.server._agent_server.tab_registry.snapshot()
         }
 
-    async def _frames_until(self, reply_type: str, tab_id: str) -> list[dict[str, Any]]:
-        """Every frame up to and including the first *reply_type* of *tab_id*."""
-        frames: list[dict[str, Any]] = []
-        for _ in range(300):
-            msg = await self._next()
-            frames.append(msg)
-            if msg.get("type") == reply_type and msg.get("tabId") == tab_id:
-                return frames
-        raise AssertionError(f"no {reply_type} reply on {tab_id}")
+    async def _until_registry_shows(
+        self, seen: list[dict[str, Any]], kept: str, gone: str,
+    ) -> list[dict[str, Any]]:
+        """*seen* and the frames after them, up to the ``tabs_state`` with *kept* and not *gone*.
+
+        A displaced tab leaves the registry after its binding was told
+        gone, so that announcement is no sign of the close; the
+        registry's own push is.  One deadline bounds the whole wait.
+        """
+        frames = list(seen)
+        if not any(_shows(msg, kept, gone) for msg in frames):
+            async for msg in _frames_of(self.reader, 60):
+                frames.append(msg)
+                if _shows(msg, kept, gone):
+                    break
+            else:
+                raise AssertionError(f"the registry never showed {kept} without {gone}")
+        return frames
 
     @staticmethod
     def _bindings_told(frames: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -77,7 +92,7 @@ class TestOneTabPerRemoteChat(RemoteTabsHarness):
         await self._send({
             "type": "resumeSession", "tabId": second, "chatId": chat, "machine": "box",
         })
-        frames = await self._frames_until("task_events", second)
+        frames = await _frames_to(self.reader, "task_events", second)
         self.assertEqual(frames[-1].get("chat_id"), chat)
         # The displaced tab: binding gone, stream ended, registry entry closed.
         self.assertIn({"tabId": first, "machine": ""}, self._bindings_told(frames))
@@ -114,12 +129,13 @@ class TestOneTabPerRemoteChat(RemoteTabsHarness):
         await self._send({
             "type": "resumeSession", "tabId": first, "taskId": task, "machine": "box",
         })
-        frames = await self._frames_until("task_events", first)
+        frames = await _frames_to(self.reader, "task_events", first)
         self.assertEqual(frames[-1].get("chat_id"), chat)
-        # Told after the replay frame that carried the chat (its
-        # ``status`` or its transcript): maybe among these frames, maybe next.
-        if {"tabId": second, "machine": ""} not in self._bindings_told(frames):
-            self.assertEqual((await self._until("tabMachine", second))["machine"], "")
+        # The chat's other tab goes after the replay frame that carried
+        # the chat (its ``status`` or its transcript): its binding is told
+        # gone, then it leaves the registry, among these frames or later.
+        frames = await self._until_registry_shows(frames, kept=first, gone=second)
+        self.assertIn({"tabId": second, "machine": ""}, self._bindings_told(frames))
         self.assertEqual(machine_of(tabs, second), "")
         self.assertEqual({tid: t.chat_id for tid, t in tabs._tabs.items()}, {first: chat})
         registry = self._registry()
@@ -174,8 +190,8 @@ class TestOneTabPerRemoteChat(RemoteTabsHarness):
                     "taskId": local_task,
                 }).encode() + b"\n")
                 await writer2.drain()
-                for _ in range(200):
-                    msg = json.loads(await asyncio.wait_for(reader2.readline(), 20))
+                # 20 s in all, as the wait above: both end within the hold's 60 s.
+                async for msg in _frames_of(reader2, 20):
                     if msg.get("type") == "task_events" and msg.get("tabId") == first:
                         self.assertEqual(msg.get("chat_id"), local_chat)
                         break
@@ -184,6 +200,7 @@ class TestOneTabPerRemoteChat(RemoteTabsHarness):
                 self.assertEqual(server.tab_registry.bindings()[first], local_chat)
                 self.assertEqual(server._tab_chat_views[first], local_chat)
                 pause.release()
+                self.assertFalse(pause.expired, "the hold ended on its own, not on the release")
                 await self._until("task_events", second)
             # The old displacement's close stood down: the local chat's tab stays.
             self.assertEqual(server.tab_registry.bindings().get(first), local_chat)
@@ -235,6 +252,8 @@ class TestOneTabPerRemoteChat(RemoteTabsHarness):
             self.assertFalse(relay.is_alive(), "the relay never went past the restore")
             close.release()
             await self._until("task_events", second)
+        # Each hold was awaited for 20 s at most and released within the next 20 s.
+        self.assertFalse(restore.expired or close.expired, "a hold ended on its own")
         self.assertNotIn(first, self._registry(), "the displaced tab left the registry")
         self.assertIn(second, self._registry())
         self.assertEqual(machine_of(tabs, second), "box")

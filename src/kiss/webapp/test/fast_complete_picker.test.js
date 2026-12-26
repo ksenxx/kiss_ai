@@ -15,19 +15,24 @@ const {
   pickerSections,
 } = require('./simplify2_harness');
 const {setInput} = require('./attachment_helpers');
-const {swipe} = require('./textAutocomplete_helpers');
+const {swipe, key} = require('./textAutocomplete_helpers');
+const {makeRunner, guardPage} = require('./ui_antipattern_harness');
 
+// Every page a test built: the runner closes them when the test ends.
 const openWindows = [];
+const {test, report} = makeRunner({windows: openWindows});
 
 /**
  * A chat page with synchronous animation frames and recorded 300 ms
  * timers (`timers`, cancellation aware, so the ghost debounce can be
  * fired by hand and a cleared one never fires), closed after its test.
+ * A native dialog or an uncaught page error fails the test.
  */
 function openPage() {
   let timers = [];
   const page = makePage({
     beforeScripts: win => {
+      guardPage(win);
       stubRaf(win);
       timers = recordTimers(win, 300);
     },
@@ -42,6 +47,11 @@ function typeChar(win, ch) {
   inp.setSelectionRange(inp.value.length, inp.value.length);
   inp.dispatchEvent(new win.Event('input', {bubbles: true}));
   return inp;
+}
+
+/** Press `name` in the composer; the event tells whether it was taken. */
+function pressKey(win, name) {
+  return key({win}, win.document.getElementById('task-input'), name);
 }
 
 function picker(win) {
@@ -177,22 +187,25 @@ function testPickerFollowsTheCaret() {
     const {win, inp} = opened(kind, draft, caret);
     inp.setSelectionRange(movedTo, movedTo);
     win.document.dispatchEvent(new win.Event('selectionchange'));
-    assert.strictEqual(visible(win), stays, kind + ' with the caret at ' + movedTo);
+    assert.strictEqual(
+      visible(win),
+      stays,
+      kind + ' with the caret at ' + movedTo,
+    );
   }
   // A key pressed before that report does not act on the picker either:
   // Tab leaves the draft and the caret as they are.
   const {win, inp} = opened('draft', 'abcdef', 6);
   inp.setSelectionRange(2, 2);
-  const tab = new win.KeyboardEvent('keydown', {
-    key: 'Tab',
-    bubbles: true,
-    cancelable: true,
-  });
-  inp.dispatchEvent(tab);
+  const tab = pressKey(win, 'Tab');
   assert.strictEqual(inp.value, 'abcdef');
   assert.strictEqual(inp.selectionStart, 2);
   assert.strictEqual(visible(win), false);
-  assert.strictEqual(tab.defaultPrevented, false, 'Tab is no longer the picker\'s');
+  assert.strictEqual(
+    tab.defaultPrevented,
+    false,
+    "Tab is no longer the picker's",
+  );
 }
 
 function testClickAcceptsCompletion() {
@@ -219,7 +232,7 @@ function testClickAcceptsCompletion() {
 
 function testArrowDownMovesSelection() {
   const {win} = openPage();
-  const inp = setInput(win, 'fix');
+  setInput(win, 'fix');
   send(win, {
     type: 'completions',
     completions: COMPLETIONS,
@@ -227,12 +240,7 @@ function testArrowDownMovesSelection() {
   });
   const its = items(win);
   assert.ok(its[0].classList.contains('sel'), 'first item is auto-selected');
-  const ev = new win.KeyboardEvent('keydown', {
-    key: 'ArrowDown',
-    bubbles: true,
-    cancelable: true,
-  });
-  inp.dispatchEvent(ev);
+  pressKey(win, 'ArrowDown');
   const its2 = items(win);
   assert.ok(its2[1].classList.contains('sel'));
   assert.ok(!its2[0].classList.contains('sel'));
@@ -246,12 +254,7 @@ function testTabAcceptsCompletion() {
     completions: COMPLETIONS,
     query: 'fix',
   });
-  const ev = new win.KeyboardEvent('keydown', {
-    key: 'Tab',
-    bubbles: true,
-    cancelable: true,
-  });
-  inp.dispatchEvent(ev);
+  const ev = pressKey(win, 'Tab');
   assert.strictEqual(
     inp.value,
     'fix the parser bug now ',
@@ -273,20 +276,8 @@ function testEnterDoesNotAcceptCompletion() {
     completions: COMPLETIONS,
     query: 'fix',
   });
-  inp.dispatchEvent(
-    new win.KeyboardEvent('keydown', {
-      key: 'ArrowDown',
-      bubbles: true,
-      cancelable: true,
-    }),
-  );
-  inp.dispatchEvent(
-    new win.KeyboardEvent('keydown', {
-      key: 'Enter',
-      bubbles: true,
-      cancelable: true,
-    }),
-  );
+  pressKey(win, 'ArrowDown');
+  pressKey(win, 'Enter');
   const submits = posted.filter(m => m.type === 'submit');
   assert.strictEqual(
     submits.length,
@@ -322,13 +313,7 @@ function testEnterAcceptsFileMention() {
     prefix: 'util',
   });
   assert.strictEqual(visible(win), true, 'file picker opens');
-  inp.dispatchEvent(
-    new win.KeyboardEvent('keydown', {
-      key: 'Enter',
-      bubbles: true,
-      cancelable: true,
-    }),
-  );
+  pressKey(win, 'Enter');
   assert.ok(
     inp.value.indexOf('util/index.ts') !== -1,
     `Enter in the @-mention picker must insert the mention: ${inp.value}`,
@@ -342,19 +327,14 @@ function testEnterAcceptsFileMention() {
 
 function testEscapeDismissesPicker() {
   const {win} = openPage();
-  const inp = setInput(win, 'fix');
+  setInput(win, 'fix');
   send(win, {
     type: 'completions',
     completions: COMPLETIONS,
     query: 'fix',
   });
   assert.strictEqual(visible(win), true);
-  const ev = new win.KeyboardEvent('keydown', {
-    key: 'Escape',
-    bubbles: true,
-    cancelable: true,
-  });
-  inp.dispatchEvent(ev);
+  pressKey(win, 'Escape');
   assert.strictEqual(visible(win), false);
 }
 
@@ -388,12 +368,7 @@ function testGhostStillWorks() {
     overlay.includes('the bug'),
     'ghost event must still feed the inline overlay',
   );
-  const ev = new win.KeyboardEvent('keydown', {
-    key: 'Tab',
-    bubbles: true,
-    cancelable: true,
-  });
-  inp.dispatchEvent(ev);
+  pressKey(win, 'Tab');
   assert.strictEqual(inp.value, 'fix the bug ');
 }
 
@@ -410,23 +385,15 @@ function testDismissedGhostReplyStaysAway() {
     assert.ok(asked && asked.query === 'fix', 'setup: the ghost was asked');
     const inp = win.document.getElementById('task-input');
     const overlay = win.document.getElementById('ghost-overlay');
-    const keydown = key =>
-      inp.dispatchEvent(
-        new win.KeyboardEvent('keydown', {
-          key,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
     if (dismiss === 'blur') inp.dispatchEvent(new win.Event('blur'));
-    else keydown('Escape');
+    else pressKey(win, 'Escape');
     send(win, {type: 'ghost', suggestion: ' the bug', query: 'fix'});
     assert.strictEqual(
       overlay.textContent,
       '',
       'BUG: the late reply painted a suggestion dismissed by ' + dismiss,
     );
-    keydown('Tab');
+    pressKey(win, 'Tab');
     assert.strictEqual(inp.value, 'fix', 'Tab inserts nothing: ' + dismiss);
     // The next keystroke makes suggestions live again.
     typeChar(win, 'e');
@@ -446,7 +413,12 @@ function testDismissedGhostReplyStaysAway() {
 function testGhostFollowsTheCaret() {
   for (const [when, caret, reported, gesture] of [
     ['moved before the request', 1, true, 'Tab'],
-    ['moved before the request, the timer ahead of its report', 1, false, 'Tab'],
+    [
+      'moved before the request, the timer ahead of its report',
+      1,
+      false,
+      'Tab',
+    ],
     ['moved before the reply', 1, true, 'Tab'],
     ['moved after the reply', 1, true, 'Tab'],
     ['moved after the reply, Tab ahead of its report', 1, false, 'Tab'],
@@ -458,7 +430,8 @@ function testGhostFollowsTheCaret() {
     const overlay = win.document.getElementById('ghost-overlay');
     const move = () => {
       inp.setSelectionRange(caret, caret);
-      if (reported) win.document.dispatchEvent(new win.Event('selectionchange'));
+      if (reported)
+        win.document.dispatchEvent(new win.Event('selectionchange'));
     };
     for (const ch of 'fix') typeChar(win, ch);
     if (when.includes('request')) move();
@@ -475,15 +448,17 @@ function testGhostFollowsTheCaret() {
     if (reported) {
       assert.strictEqual(overlay.textContent, kept ? 'fix the bug' : '', when);
     }
-    const tab = {key: 'Tab', bubbles: true, cancelable: true};
     const taken =
       gesture === 'swipe'
         ? swipe({win}, inp, 10, 10, 100, 10)
-        : new win.KeyboardEvent('keydown', tab);
-    if (gesture === 'Tab') inp.dispatchEvent(taken);
+        : pressKey(win, 'Tab');
     assert.strictEqual(inp.value, kept ? 'fix the bug ' : 'fix', when);
     assert.strictEqual(taken.defaultPrevented, kept, gesture + ': ' + when);
-    assert.strictEqual(overlay.textContent, '', 'no suggestion is left: ' + when);
+    assert.strictEqual(
+      overlay.textContent,
+      '',
+      'no suggestion is left: ' + when,
+    );
   }
 }
 
@@ -498,7 +473,11 @@ function testTypingRequestsCompletions() {
   // Each keystroke re-arms the 300 ms ghost debounce and clears the
   // previous one: only the last keystroke's timer is live.  Fire it.
   const live = timers.filter(t => !t.cleared);
-  assert.strictEqual(live.length, 1, "only the last keystroke's debounce is live");
+  assert.strictEqual(
+    live.length,
+    1,
+    "only the last keystroke's debounce is live",
+  );
   fireTimers(live);
   const cmd = posted.find(p => p && p.type === 'complete');
   assert.ok(cmd, 'typing must dispatch a ``complete`` command');
@@ -629,13 +608,6 @@ function testAcceptCompletionPreservesTrailingSpace() {
   );
 }
 
-/** Press `name` in the composer. */
-function pressKey(win, name) {
-  win.document
-    .getElementById('task-input')
-    .dispatchEvent(new win.KeyboardEvent('keydown', {key: name, bubbles: true, cancelable: true}));
-}
-
 /**
  * A mention pasted after a draft whose suggestions are on show is not
  * theirs: the list goes at once, so Enter or Tab pressed before the
@@ -647,20 +619,35 @@ function testAMentionClosesTheDraftsSuggestions() {
     const {win, posted} = openPage();
     setInput(win, 'fix');
     send(win, {type: 'completions', completions: COMPLETIONS, query: 'fix'});
-    assert.strictEqual(visible(win), true, 'precondition: the suggestions are on show');
+    assert.strictEqual(
+      visible(win),
+      true,
+      'precondition: the suggestions are on show',
+    );
     const inp = setInput(win, 'fix @a');
     inp.dispatchEvent(new win.Event('input', {bubbles: true}));
     pressKey(win, name);
     // Enter sends the draft as typed; Tab leaves it.
     assert.deepStrictEqual(
-      posted.filter(m => m.type === 'submit').map(m => m.prompt).concat(inp.value),
+      posted
+        .filter(m => m.type === 'submit')
+        .map(m => m.prompt)
+        .concat(inp.value),
       name === 'Enter' ? ['fix @a', ''] : ['fix @a'],
       name + ': BUG: a suggestion of the draft was accepted into the mention',
     );
     if (name === 'Enter') continue;
-    send(win, {type: 'files', files: [{type: 'file', text: 'app.js'}], prefix: 'a'});
+    send(win, {
+      type: 'files',
+      files: [{type: 'file', text: 'app.js'}],
+      prefix: 'a',
+    });
     pressKey(win, 'Enter');
-    assert.strictEqual(inp.value, 'fix app.js ', "the mention's own list accepts its file");
+    assert.strictEqual(
+      inp.value,
+      'fix app.js ',
+      "the mention's own list accepts its file",
+    );
   }
 }
 
@@ -671,8 +658,13 @@ function testAMentionClosesTheDraftsSuggestions() {
  */
 function testALateFilesReplyLeavesTheDraftsSuggestions() {
   const {win} = openPage();
-  const late = {type: 'files', files: [{type: 'file', text: 'old/notes.md'}], prefix: 'old'};
-  const selected = () => items(win).findIndex(el => el.classList.contains('sel'));
+  const late = {
+    type: 'files',
+    files: [{type: 'file', text: 'old/notes.md'}],
+    prefix: 'old',
+  };
+  const selected = () =>
+    items(win).findIndex(el => el.classList.contains('sel'));
   setInput(win, 'fix');
   send(win, {type: 'completions', completions: COMPLETIONS, query: 'fix'});
   pressKey(win, 'ArrowDown');
@@ -687,7 +679,11 @@ function testALateFilesReplyLeavesTheDraftsSuggestions() {
   assert.strictEqual(picker(win).textContent.includes('old/notes.md'), true);
   setInput(win, 'fix');
   send(win, late);
-  assert.strictEqual(visible(win), false, 'the list of the mention that is gone closes');
+  assert.strictEqual(
+    visible(win),
+    false,
+    'the list of the mention that is gone closes',
+  );
 }
 
 function testEmptyCompletionsDoesNotClobberAtMentionPicker() {
@@ -716,10 +712,7 @@ function testEmptyCompletionsDoesNotClobberAtMentionPicker() {
     true,
     'empty completions reply must NOT close the file picker',
   );
-  assert.ok(
-    items(win).length >= 2,
-    'file picker items must be preserved',
-  );
+  assert.ok(items(win).length >= 2, 'file picker items must be preserved');
 }
 
 function testIdentifierAcceptPreservesExistingText() {
@@ -730,12 +723,7 @@ function testIdentifierAcceptPreservesExistingText() {
     completions: [{type: 'identifier', text: 'parse_arguments'}],
     query: 'please fix the bug in parse_arg',
   });
-  const ev = new win.KeyboardEvent('keydown', {
-    key: 'Tab',
-    bubbles: true,
-    cancelable: true,
-  });
-  inp.dispatchEvent(ev);
+  pressKey(win, 'Tab');
   assert.strictEqual(
     inp.value,
     'please fix the bug in parse_arguments ',
@@ -813,25 +801,5 @@ const tests = [
   testIdentifierClickAcceptPreservesExistingText,
 ];
 
-function main() {
-  let failed = 0;
-  for (const t of tests) {
-    try {
-      t();
-      console.log('PASS', t.name);
-    } catch (err) {
-      failed += 1;
-      console.error('FAIL', t.name);
-      console.error(err && err.stack ? err.stack : err);
-    } finally {
-      while (openWindows.length) openWindows.pop().close();
-    }
-  }
-  if (failed) {
-    console.error(failed + ' test(s) failed');
-    process.exit(1);
-  }
-  console.log('All ' + tests.length + ' tests passed');
-}
-
-main();
+for (const t of tests) test(t.name, t);
+report('fast_complete_picker');

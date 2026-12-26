@@ -15,6 +15,8 @@ from collections.abc import Callable, Iterable
 from types import CodeType, FrameType
 from typing import Any
 
+from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
+
 # A ``sys.monitoring`` tool id of this helper's own: debuggers hold 0,
 # coverage 1, profilers 2, so the hooks they installed stay untouched.
 _TOOL = 3
@@ -50,19 +52,26 @@ class Pause:
     the window between two steps of the daemon (a decision recorded and
     the command sent, a snapshot copied and delivered) so a second
     client's command lands inside it for sure.  ``paused`` is set once
-    the thread is held, and ``expired`` once a hold ended after 60
+    the thread is held, and ``expired`` once a hold ended after *hold*
     seconds without a release: the window closed on its own.  A
     *matching* that returns False never pauses, and may act at the
     entry instead (run a real step of the daemon on the entering
     thread).
     """
 
-    def __init__(self, code: CodeType, matching: Callable[[dict[str, Any]], bool]) -> None:
+    def __init__(
+        self,
+        code: CodeType,
+        matching: Callable[[dict[str, Any]], bool],
+        hold: float = 60.0,
+    ) -> None:
         self._code = code
         self._matching = matching
+        self._hold_seconds = hold
         self.paused = threading.Event()
         self.expired = False
         self._go = threading.Event()
+        self._claim = threading.Lock()  # two threads matching at once: only one is held
 
     def __enter__(self) -> Pause:
         _watch([self._code], self._on_entry)
@@ -82,9 +91,13 @@ class Pause:
     def _hold(self, frame: FrameType) -> None:
         if frame.f_code is not self._code or self.paused.is_set():
             return
-        if self._matching(dict(frame.f_locals)):
+        if not self._matching(dict(frame.f_locals)):
+            return
+        with self._claim:
+            if self.paused.is_set():
+                return
             self.paused.set()
-            self.expired = not self._go.wait(60)
+        self.expired = not self._go.wait(self._hold_seconds)
 
 
 def on_thread(thread: threading.Thread, _frame_locals: dict[str, Any]) -> bool:
@@ -98,9 +111,48 @@ def noted(called: threading.Event, _frame_locals: dict[str, Any]) -> bool:
     return False
 
 
+def noted_on(
+    thread: threading.Thread, called: threading.Event, _frame_locals: dict[str, Any]
+) -> bool:
+    """Note *thread*'s call and let it go on: a *matching* of :class:`Pause`, with ``partial``."""
+    if threading.current_thread() is thread:
+        called.set()
+    return False
+
+
+def noted_taking(
+    thread: threading.Thread,
+    lock: object,
+    called: threading.Event,
+    frame_locals: dict[str, Any],
+) -> bool:
+    """Note *thread* asking ``locked_call`` for *lock*, and let it go on.
+
+    A *matching* of :class:`Pause` on ``locked_call.__code__``, bound with
+    ``partial``: ``called`` is set just before the thread's acquisition.
+    """
+    if threading.current_thread() is thread and frame_locals.get("lock") is lock:
+        called.set()
+    return False
+
+
+def logged(calls: list[dict[str, Any]], frame_locals: dict[str, Any]) -> bool:
+    """Log a call's arguments and let it go on: a *matching* of :class:`Pause`, with ``partial``."""
+    calls.append(frame_locals)
+    return False
+
+
 def any_call(_frame_locals: dict[str, Any]) -> bool:
     """Match the first call, on whichever thread: a *matching* of :class:`Pause`."""
     return True
+
+
+def stop_once(fired: threading.Event, _frame_locals: dict[str, Any]) -> bool:
+    """Stop the first entering thread: a *matching* of :class:`Pause`, bound with ``partial``."""
+    if not fired.is_set():
+        fired.set()
+        inject_async_exception(threading.get_ident(), ToolCallInterrupted)
+    return False
 
 
 class LineStep:
@@ -113,7 +165,8 @@ class LineStep:
     between two lines was tried.  The lines counted are those of the
     frames of *code*, or of every frame the call enters when *code*
     is None.  A ``sys.settrace`` hook of the calling thread alone,
-    removed when the call ends.
+    removed when the call ends.  ``expired`` is set once the hold
+    ended after 60 seconds without a release.
     """
 
     def __init__(self, step: int, code: CodeType | None = None) -> None:
@@ -121,6 +174,7 @@ class LineStep:
         self._code = code
         self._seen = 0  # the lines started
         self.held = threading.Event()  # the thread is held, or the call ended before the step
+        self.expired = False
         self._go = threading.Event()
 
     @property
@@ -128,12 +182,15 @@ class LineStep:
         """Whether the call got as far as the line it was to be held before."""
         return self._seen > self._step
 
-    def run(self, call: Callable[[], object]) -> None:
-        """Make *call* on this thread, held before the line; ``held`` is set once it ended."""
+    def run(self, call: Callable[[], Any]) -> Any:
+        """Return what *call* returns, made on this thread and held before the line.
+
+        ``held`` is set once it ended.
+        """
         previous = sys.gettrace()
         sys.settrace(self._trace)
         try:
-            call()
+            return call()
         finally:
             sys.settrace(previous)
             self.held.set()
@@ -148,7 +205,7 @@ class LineStep:
         if event == "line":
             if self._seen == self._step:
                 self.held.set()
-                self._go.wait(60)
+                self.expired = not self._go.wait(60)
             self._seen += 1
         return self._trace
 
@@ -175,3 +232,46 @@ class Pauses:
         frame = sys._getframe(1)
         for pause in self._pauses:
             pause._hold(frame)
+
+
+class CallSeen:
+    """Set ``seen`` once thread *ident* calls the method *callee* of *receiver* in *code*.
+
+    An *ident* of None stands for any thread.
+
+    *callee* is the method as its type holds it (``type(lock).acquire``).
+    A ``sys.monitoring`` CALL hook of a tool id of its own (beside
+    :class:`Pause`'s), on *code* alone: ``seen`` is set just before the
+    call is made, and the caller is not held, so a test can land a
+    signal or an injection in the call's blocking wait.
+    """
+
+    _TOOL = 4
+
+    def __init__(
+        self, code: CodeType, callee: object, receiver: object, ident: int | None = None
+    ) -> None:
+        self._code = code
+        self._callee = callee
+        self._receiver = receiver
+        self._ident = ident
+        self.seen = threading.Event()
+
+    def __enter__(self) -> CallSeen:
+        sys.monitoring.use_tool_id(self._TOOL, "kiss.tests.server.pause.CallSeen")
+        sys.monitoring.register_callback(self._TOOL, _EVENTS.CALL, self._on_call)
+        sys.monitoring.set_local_events(self._TOOL, self._code, _EVENTS.CALL)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        sys.monitoring.set_local_events(self._TOOL, self._code, 0)
+        sys.monitoring.register_callback(self._TOOL, _EVENTS.CALL, None)
+        sys.monitoring.free_tool_id(self._TOOL)
+
+    def _on_call(self, code: CodeType, offset: int, callee: object, arg0: object) -> None:
+        if (
+            callee is self._callee
+            and arg0 is self._receiver
+            and self._ident in (None, threading.get_ident())
+        ):
+            self.seen.set()

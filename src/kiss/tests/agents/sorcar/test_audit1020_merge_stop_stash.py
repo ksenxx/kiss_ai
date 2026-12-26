@@ -15,8 +15,8 @@ resolver sub-step, so the interrupt left the user's edits sitting in
 ``git stash`` with no warning.
 
 These tests drive the real merge from a worker thread against a real
-repository whose ``pre-commit`` hook signals the test and lingers; the
-test injects the interrupt exactly as the runner does
+repository whose ``pre-commit`` hook signals the test and lingers until
+the test lets it go; the test injects the interrupt exactly as the runner does
 (``PyThreadState_SetAsyncExc``) while the commit is in flight.
 """
 
@@ -27,8 +27,8 @@ import functools
 import logging
 import os
 import re
+import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -42,8 +42,10 @@ import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, _git
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import posix_only
-from kiss.tests.lock_injection import inject
+from kiss.tests.lock_injection import inject, inject_stop
+from kiss.tests.server.conftest import run_git_checked
 
 pytestmark = posix_only("the lingering git hooks are sh scripts")
 
@@ -51,26 +53,51 @@ USER_NOTES = "uncommitted user notes\n"
 
 
 def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
-    for key, value in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(["git", "-C", str(path), "config", key, value], check=True)
-    (path / "f.txt").write_text("a\nb\nc\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-qm", "initial"], check=True)
-    return path
+    """Create the merge tests' repository: ``f.txt`` committed on ``main``."""
+    return make_repo(path, {"f.txt": "a\nb\nc\n"})
+
+
+def _linger_until(release: Path) -> str:
+    """Shell that waits until *release* exists (60 s at most, a safety bound)."""
+    released = shlex.quote(str(release))
+    return f"i=0; while [ ! -e {released} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done"
 
 
 def _install_lingering_pre_commit(repo: Path, hooks: Path, ready: Path) -> None:
-    """Make every commit in *repo* touch *ready*, then linger 0.5 s before passing."""
+    """Make every commit in *repo* touch *ready*, then linger until :func:`released` of it."""
     hooks.mkdir()
     hook = hooks / "pre-commit"
-    hook.write_text(f"#!/bin/sh\ntouch {ready}\nsleep 0.5\nexit 0\n")
-    hook.chmod(0o755)
-    subprocess.run(
-        ["git", "-C", str(repo), "config", "core.hooksPath", str(hooks)],
-        check=True,
+    hook.write_text(
+        f"#!/bin/sh\ntouch {shlex.quote(str(ready))}\n{_linger_until(released(ready))}\nexit 0\n"
     )
+    hook.chmod(0o755)
+    run_git_checked(repo, "config", "core.hooksPath", str(hooks))
+
+
+def released(ready: Path) -> Path:
+    """The file whose creation lets the git step that touched *ready* go on."""
+    return ready.with_name(ready.name + ".release")
+
+
+def stop_once_ready(worker: _MergeThread, ready: Path) -> None:
+    """Start *worker*; inject the Stop while git lingers after touching *ready*.
+
+    Git is let go (:func:`released`) on every exit, after the injection;
+    the Stop must have ended *worker* with ``KeyboardInterrupt``.
+    """
+    worker.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            assert time.monotonic() < deadline, "git never reached its lingering step"
+            assert worker.is_alive(), f"ended early: {worker.raised!r}"
+            time.sleep(0.002)
+        assert inject(worker) == 1
+    finally:
+        released(ready).touch()
+        worker.join(timeout=30)
+    assert not worker.is_alive()
+    assert isinstance(worker.raised, KeyboardInterrupt), repr(worker.raised)
 
 
 class _MergeThread(threading.Thread):
@@ -95,15 +122,19 @@ def _install_racing_git(tmpdir: Path, repo: Path, after_drop: str) -> str:
     which goes by position, takes theirs; the shell *after_drop* then runs
     before the script ends.  Every other command is git's own.
     """
-    real, raced = shutil.which("git"), tmpdir / "raced"
+    found = shutil.which("git")
+    assert found is not None
+    real, raced = shlex.quote(found), shlex.quote(str(tmpdir / "raced"))
+    quoted_repo = shlex.quote(str(repo))
     (tmpdir / "bin").mkdir()
     script = tmpdir / "bin" / "git"
     script.write_text(
         "#!/bin/sh\n"
         f'case " $* " in *" stash drop "*) if [ ! -e {raced} ]; then\n'
         f"    touch {raced}\n"
-        f"    echo \"the user's work\" > {repo}/u.txt\n"
-        f"    {real} -C {repo} stash push -q --include-untracked -m \"the user's own\" -- u.txt\n"
+        f"    echo \"the user's work\" > {shlex.quote(str(repo / 'u.txt'))}\n"
+        f"    {real} -C {quoted_repo} stash push -q --include-untracked"
+        " -m \"the user's own\" -- u.txt\n"
         f'    {real} "$@"; status=$?\n'
         f"    {after_drop}\n"
         "    exit $status\n"
@@ -114,32 +145,64 @@ def _install_racing_git(tmpdir: Path, repo: Path, after_drop: str) -> str:
     return f"{script.parent}{os.pathsep}{os.environ['PATH']}"
 
 
-def _stop_as_the_drop_thread_starts(frame: FrameType, event: str, arg: Any) -> None:
-    """Profile hook: inject the Stop as ``_drop_stash``'s call that starts its thread returns."""
+def _stop_as_the_drop_thread_starts(
+    previous: Callable[..., object] | None, frame: FrameType, event: str, arg: Any,
+) -> None:
+    """Profile hook: inject the Stop as ``_drop_stash``'s call that starts its thread returns.
+
+    It then gives the thread back its *previous* profile hook.
+    """
     if (event == "c_return" and arg is _thread.start_new_thread
             and frame.f_code is GitWorktreeOps._drop_stash.__code__):
-        sys.setprofile(None)
+        sys.setprofile(previous)
         inject(threading.current_thread())
 
 
-class TestStopDuringSquashCommit:
-    """Stop lands right after the squash commit returns, before the stash pop."""
+AGENT_EDIT = "a\nB-agent\nc\n"
+
+
+class MergeStopRepo:
+    """A repo and an agent whose worktree holds one committed edit, cleaned up however a test ends.
+
+    A test that runs the merge on a thread keeps it in ``self.merger``:
+    the teardown lets its git hooks go (``self.release``, the file the
+    hooks of a subclass wait for), stops it and waits for it before the
+    worktree is discarded and the files it may still use are deleted.
+    A failed setup is torn down too (pytest skips the teardown then).
+    """
 
     def setup_method(self) -> None:
         self.tmpdir = Path(tempfile.mkdtemp())
-        self.repo = _make_repo(self.tmpdir / "repo")
+        self.ready = self.tmpdir / "ready"
+        self.release = self.tmpdir / "release"
+        self.hooks = self.tmpdir / "hooks"
+        self.merger: _MergeThread | None = None
         self.agent = ChatSorcarAgent("test")
-        self.agent.work_dir = str(self.repo)
-        assert self.agent.create_worktree().startswith("Created worktree ")
-        wt = self.agent._wt
-        assert wt is not None
-        self.wt = wt
-        (wt.wt_dir / "f.txt").write_text("a\nB-agent\nc\n")
-        assert GitWorktreeOps.commit_all(wt.wt_dir, "agent work")
-        self.ready = self.tmpdir / "commit-ready"
-        _install_lingering_pre_commit(self.repo, self.tmpdir / "hooks", self.ready)
+        try:
+            self.repo = _make_repo(self.tmpdir / "repo")
+            self.agent.work_dir = str(self.repo)
+            assert self.agent.create_worktree().startswith("Created worktree ")
+            wt = self.agent._wt
+            assert wt is not None
+            self.wt = wt
+            (wt.wt_dir / "f.txt").write_text(AGENT_EDIT)
+            assert GitWorktreeOps.commit_all(wt.wt_dir, "agent work")
+            self.prepare()
+        except BaseException:
+            self.teardown_method()
+            raise
+
+    def prepare(self) -> None:
+        """Finish a subclass's setup (its hooks); a failure here is torn down as well."""
 
     def teardown_method(self) -> None:
+        merger = self.merger
+        if merger is not None and merger.is_alive():
+            self.release.touch()
+            inject_stop(merger)
+            merger.join(timeout=30)
+            if merger.is_alive():
+                pytest.fail(f"the merge outlived its Stop; {self.tmpdir} is left in place")
         if self.agent._wt is not None:
             try:
                 self.agent.discard()
@@ -147,19 +210,16 @@ class TestStopDuringSquashCommit:
                 pass
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
+
+class TestStopDuringSquashCommit(MergeStopRepo):
+    """Stop lands right after the squash commit returns, before the stash pop."""
+
+    def prepare(self) -> None:
+        _install_lingering_pre_commit(self.repo, self.hooks, self.ready)
+
     def _merge_stopped_during_commit(self) -> None:
         """Run the merge on a thread and inject the Stop while ``git commit`` runs."""
-        merger = _MergeThread(self.agent.merge)
-        merger.start()
-        deadline = time.monotonic() + 30
-        while not self.ready.exists():
-            assert time.monotonic() < deadline, "the squash commit never ran its hook"
-            assert merger.is_alive(), f"merge ended early: {merger.raised!r}"
-            time.sleep(0.002)
-        assert inject(merger) == 1
-        merger.join(timeout=30)
-        assert not merger.is_alive()
-        assert isinstance(merger.raised, KeyboardInterrupt), repr(merger.raised)
+        stop_once_ready(_MergeThread(self.agent.merge), self.ready)
 
     def test_users_edits_are_restored_from_the_stash(self) -> None:
         (self.repo / "notes.txt").write_text(USER_NOTES)
@@ -190,7 +250,8 @@ class TestDropTookTheUsersEntry:
     """
 
     def setup_method(self) -> None:
-        self.tmpdir = Path(tempfile.mkdtemp())
+        # A space in the root makes every path the racing git's shell sees need quoting.
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="stash drop "))
         self.repo = _make_repo(self.tmpdir / "repo")
         (self.repo / "f.txt").write_text(USER_NOTES)
         assert GitWorktreeOps.stash_if_dirty(self.repo) is True
@@ -202,18 +263,11 @@ class TestDropTookTheUsersEntry:
         self, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         dropped = self.tmpdir / "dropped"
-        racing = _install_racing_git(self.tmpdir, self.repo, f"touch {dropped}; sleep 0.5")
-        monkeypatch.setenv("PATH", racing)
+        after_drop = f"touch {shlex.quote(str(dropped))}; {_linger_until(released(dropped))}"
+        monkeypatch.setenv("PATH", _install_racing_git(self.tmpdir, self.repo, after_drop))
         popper = _MergeThread(functools.partial(GitWorktreeOps.stash_pop, self.repo))
-        popper.start()
-        deadline = time.monotonic() + 30
-        while not dropped.exists():
-            assert time.monotonic() < deadline and popper.is_alive(), repr(popper.raised)
-            time.sleep(0.002)
-        assert inject(popper) == 1
-        popper.join(timeout=30)
+        stop_once_ready(popper, dropped)
 
-        assert isinstance(popper.raised, KeyboardInterrupt), repr(popper.raised)
         listed = _git("stash", "list", cwd=self.repo).stdout.splitlines()
         assert len(listed) == 1 and listed[0].endswith("the user's own"), listed
         assert (self.repo / "f.txt").read_text() == USER_NOTES
@@ -223,12 +277,13 @@ class TestDropTookTheUsersEntry:
         that thread has ended.  (With no thread to be had the drop runs on the caller's,
         as before: that takes a process out of threads, which no test here makes.)"""
         monkeypatch.setenv("PATH", _install_racing_git(self.tmpdir, self.repo, "sleep 0.5"))
-        sys.setprofile(_stop_as_the_drop_thread_starts)
+        previous = sys.getprofile()
+        sys.setprofile(functools.partial(_stop_as_the_drop_thread_starts, previous))
         try:
             with pytest.raises(KeyboardInterrupt):
                 GitWorktreeOps.stash_pop(self.repo)
         finally:
-            sys.setprofile(None)
+            sys.setprofile(previous)
 
         listed = _git("stash", "list", cwd=self.repo).stdout.splitlines()
         assert len(listed) == 1 and listed[0].endswith("the user's own"), listed
@@ -238,7 +293,8 @@ class TestDropTookTheUsersEntry:
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
     ) -> None:
         lock = self.repo / ".git" / "refs" / "stash.lock"  # git cannot update refs/stash
-        monkeypatch.setenv("PATH", _install_racing_git(self.tmpdir, self.repo, f": > {lock}"))
+        after_drop = f": > {shlex.quote(str(lock))}"
+        monkeypatch.setenv("PATH", _install_racing_git(self.tmpdir, self.repo, after_drop))
         with caplog.at_level(logging.ERROR, logger="kiss.agents.sorcar.git_worktree"):
             assert GitWorktreeOps.stash_pop(self.repo)
         lock.unlink()

@@ -19,14 +19,9 @@
   presses, nothing is modal or laid over the window, and the question
   that "Reset Server" asks while a task runs unfolds right under the
   row of that button.
-* Every section header of the side panel (Machines, Explorer,
-  Source Control, Schedule, Apps, Spend ...) is a short row: as tall
-  as its 14px icon buttons (the refresh and folder buttons, and the
-  expand button of ``media/panelExpand.js``, which is one of them and
-  adds nothing to the row's height), or as its 12px title line where
-  it shows no other button, over a 4px gap.  A collapsed section drops
-  the gap: it costs its header row plus the separator and nothing
-  else.
+* Apps and Recommendations have equal-height headers with an expand
+  button. Collapsing Apps removes the gap below its header, leaving
+  only the header and the separator above Recommendations.
 * On a phone the closed History drawer and the closed promptlet panel
   are out of the Tab order, not merely slid off screen.
 
@@ -51,16 +46,12 @@ from kiss.tests.webapp.test_workspace_sections import (
 )
 
 _RECT_JS = "sel => document.querySelector(sel).getBoundingClientRect().toJSON()"
-_APP_PADDING_TOP_JS = "parseFloat(getComputedStyle(document.getElementById('app')).paddingTop)"
 
-# A section header's row: its icon buttons (the refresh / folder
-# buttons and the expand button the row ends with) set its height, or
-# its title's line where it shows no button but the expand button
-# (Machines, where its header shows none), which adds nothing to the
-# row.  Under the row is a short gap.
+# The expand button does not enlarge the header (main.css --meta-hdr-h).
+# An open section leaves a short gap below its header.
 _ICON_BUTTON_PX = 14.0
-_TITLE_LINE_PX = 12.0
-_HEADER_GAP_PX = 4.0
+_HEADER_BAR_PX = 36.0
+_HEADER_GAP_PX = 6.0
 
 # Every rendered section header: its row height plus the gap it keeps
 # below itself (a Loading... status line may follow the gap), whether
@@ -88,11 +79,19 @@ def _rect(page, selector: str) -> dict:
     return dict(page.evaluate(_RECT_JS, selector))
 
 
+# A panel of the chat pane takes its room in steps (main.js moveRow
+# animates the row it stands in): the row `id` names is at rest when
+# it is not animated.
+_ROW_AT_REST_JS = "id => !document.getElementById(id).getAnimations().length"
+
+
 def _open_promptlet_sheet(page) -> None:
-    """Pick "Inject promptlet" in the "..." menu and wait for the panel."""
+    """Pick "Inject promptlet" in the "..." menu and wait for the panel
+    to have its room."""
     page.locator("#more-btn").click()
     page.locator("#tricks-btn").click()
     page.wait_for_selector("#tricks-panel.open", state="visible", timeout=5000)
+    page.wait_for_function(_ROW_AT_REST_JS, arg="composer-panels", timeout=5000)
 
 
 def _assert_row_of_chat_pane(page, sheet: str, right_edge: float) -> None:
@@ -131,13 +130,7 @@ def test_promptlet_sheet_stays_inside_the_chat_beside_the_docked_panels(browser,
         _assert_row_of_chat_pane(page, "#tricks-panel", handle["left"])
         # The side panel is neither dimmed nor shielded: its
         # refresh button still works.
-        hit = page.evaluate(
-            "() => { const b = document.getElementById('meta-apps-refresh');"
-            " const r = b.getBoundingClientRect();"
-            " return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)"
-            " === b || b.contains(document.elementFromPoint(r.left + 2, r.top + 2)); }"
-        )
-        assert hit, "the side panel must stay reachable while the sheet is open"
+        assert page.evaluate(_TAKES_PRESS_JS, "#app-refresh-btn")
         # The sheet's own close button still closes it.
         page.locator("#tricks-panel-close").click()
         page.wait_for_selector("#tricks-panel:not(.open)", state="attached", timeout=5000)
@@ -224,7 +217,8 @@ _DRAWER_GONE_JS = """() =>
 
 
 def _open_settings(page, drawer: bool) -> None:
-    """Press Settings, a row of the Chats panel, and wait for the settings panel.
+    """Press Settings, a row of the Chats panel, and wait for the settings
+    panel to have its room.
 
     *drawer*: the window is narrower than the desktop layout, where the
     Chats panel is a card over the chat: its button opens it first, and
@@ -234,6 +228,7 @@ def _open_settings(page, drawer: bool) -> None:
         page.locator("#menu-btn").click()
     page.locator("#settings-row").click()
     page.wait_for_selector("#settings-panel.open", state="visible", timeout=5000)
+    page.wait_for_function(_ROW_AT_REST_JS, arg="settings-panel", timeout=5000)
     if drawer:
         page.wait_for_function(_DRAWER_GONE_JS, timeout=5000)
 
@@ -257,18 +252,20 @@ def test_settings_open_in_the_flow_of_the_chat_pane(browser, harness, layout):
     try:
         closed_chat = _rect(page, "#output")
         _open_settings(page, drawer=not desktop)
-        hosts, bottom = _rect(page, "#chat-panels"), _rect(page, "#bottom-strip")
+        hosts, top = _rect(page, "#chat-panels"), _rect(page, "#top-strip")
         panel, strip = _rect(page, "#settings-panel"), _rect(page, "#tab-status-bar")
         chat, composer = _rect(page, "#output"), _rect(page, "#input-area")
         window_height = page.evaluate("innerHeight")
         # At the top of the chat pane, which starts under the row of
-        # the panes' grips on the desktop and under #app's top padding
-        # on the phone: only the row of #chat-panels, as tall as what
-        # it shows, lies over it.
+        # the panes' grips on the desktop and under the strip along
+        # the window's top on the phone: only the row of #chat-panels,
+        # as tall as what it shows, lies over it.
+        assert top["top"] == 0 and top["height"] > 0, top
         pane_top = (
             _rect(page, '.pane-grip[data-pane="chat"]')["bottom"] if desktop
-            else page.evaluate(_APP_PADDING_TOP_JS)
+            else top["bottom"]
         )
+        assert pane_top >= top["bottom"], (pane_top, top)
         assert hosts["top"] == pytest.approx(pane_top, abs=1), (pane_top, hosts)
         assert panel["top"] == pytest.approx(hosts["bottom"], abs=1), (hosts, panel)
         # Above the transcript (only the status strip of a running task
@@ -285,18 +282,23 @@ def test_settings_open_in_the_flow_of_the_chat_pane(browser, harness, layout):
             assert panel["left"] >= _rect(page, "#sidebar")["right"] - 1, panel
             assert panel["right"] <= _rect(page, "#meta-panel")["left"] + 1, panel
         # It leaves the transcript a strip of its own and the composer
-        # its place over the strip that ends the window.
+        # its place at the pane's lower end. On a phone the switcher
+        # ends the window.
         assert panel["height"] <= 0.6 * window_height + 1, panel
         assert chat["height"] >= 90, chat
         assert chat["bottom"] == pytest.approx(composer["top"], abs=1), (chat, composer)
-        assert composer["bottom"] == pytest.approx(bottom["top"], abs=1), (composer, bottom)
-        assert bottom["bottom"] == pytest.approx(window_height, abs=1), bottom
+        pane_bottom = window_height
+        if not desktop:
+            nav = _rect(page, "#phone-nav")
+            assert nav["height"] == 44 and nav["bottom"] == window_height, nav
+            pane_bottom = nav["top"]
+        assert composer["bottom"] == pytest.approx(pane_bottom, abs=1), (composer, pane_bottom)
         beside = ["#output", "#task-input", "#send-btn"]
         if desktop:
-            # A row of the docked Chats panel; of the docked task-info
-            # panel the first section's toggle and the refresh button
-            # of its strip.
-            beside += ["#new-chat-row", "#meta-users .meta-section-toggle", "#app-refresh-btn"]
+            # A Chats row, the Apps toggle and the right sidebar's refresh button.
+            beside += [
+                "#new-chat-row", "#meta-launcher-section .meta-section-toggle", "#app-refresh-btn",
+            ]
         else:
             # The buttons of the two drawers that the panels are here.
             beside += ["#menu-btn", "#meta-drawer-btn"]
@@ -393,7 +395,7 @@ def test_closed_drawers_are_out_of_the_tab_order(browser, harness):
         context.close()
 
 
-def test_side_panel_section_headers_are_short_rows_their_expand_button_adds_nothing_to(
+def test_side_panel_section_headers_are_bars_of_one_height_their_buttons_add_nothing_to(
     browser, harness,
 ):
     context, page, _ = _open_page(browser, harness)
@@ -401,50 +403,43 @@ def test_side_panel_section_headers_are_short_rows_their_expand_button_adds_noth
         page.wait_for_selector("#meta-recommendations", state="visible", timeout=30000)
         bands = page.evaluate(_HEADER_BANDS_JS)
         ids = {b["id"] for b in bands}
-        assert {"meta-users", "meta-explorer", "meta-apps", "meta-recommendations"} <= ids, bands
-        # Task Info is no section of the panel.  Of its sections only
-        # Machines (#meta-users) and Recommendations, which the daemon's
-        # answer brought on show, may show no button but their expand
-        # button.
-        assert "meta-section-info" not in ids, bands
-        bare = {b["id"] for b in bands if not b["hasButton"]}
-        assert bare <= {"meta-users", "meta-recommendations"}, bands
+        assert ids == {"meta-launcher-section", "meta-recommendations"}, bands
+        # The apps' tools moved to their windows. Both section headers
+        # have just the toggle and the expand button.
+        assert not any(b["hasButton"] for b in bands), bands
         for band in bands:
-            row = _ICON_BUTTON_PX if band["hasButton"] else _TITLE_LINE_PX
-            assert band["row"] == pytest.approx(row, abs=0.01), (
-                f"{band['id']}: the header row is not the {row}px it was before it held "
-                f"an expand button: {band}"
+            assert band["row"] == pytest.approx(_HEADER_BAR_PX, abs=0.01), (
+                f"{band['id']}: the header is not the {_HEADER_BAR_PX}px bar every "
+                f"section has, with icon buttons or without: {band}"
             )
             assert band["band"] - band["row"] == pytest.approx(_HEADER_GAP_PX, abs=0.01), band
             # The expand button is one of the row's small icon buttons.
             assert band["expand"] == pytest.approx([_ICON_BUTTON_PX] * 2, abs=0.01), band
-        # The icon buttons set the row's height and hold their 14px glyph.
-        button = page.evaluate(
-            "() => { const b = document.getElementById('meta-apps-refresh');"
-            " const r = b.getBoundingClientRect(); const s = b.querySelector('svg')"
-            ".getBoundingClientRect(); return {h: r.height, w: r.width, svg: s.height}; }"
+        # Collapsed, Apps keeps no gap under its header: only the header
+        # bar and the 9px separator precede Recommendations.
+        page.locator("#meta-launcher-section .meta-section-toggle").click()
+        page.wait_for_selector("#meta-launcher-section.collapsed", state="attached", timeout=5000)
+        # The headers under the card glide to their places (main.js
+        # settleSidePanel): the next one is measured at rest.
+        page.wait_for_function(
+            "() => !document.querySelector('#meta-recommendations .meta-section-hdr')"
+            ".getAnimations().length",
+            timeout=5000,
         )
-        assert button["h"] == pytest.approx(_ICON_BUTTON_PX, abs=0.01), button
-        assert 0 < button["svg"] <= button["h"], button
-
-        # Collapsed, the Apps · Explorer · Source Control section keeps
-        # no gap under its header: from its header's top to the next
-        # header's top (Skills · Extensions · Plugins, which is always
-        # in the panel) there is only the header row and the separator
-        # (9px line inside 2px margins).
-        page.locator("#meta-explorer .meta-section-toggle").click()
-        page.wait_for_selector("#meta-explorer.collapsed", state="attached", timeout=5000)
         collapsed = page.evaluate(
-            "() => { const hdr = document.querySelector('#meta-explorer .meta-section-hdr');"
-            " const next = document.querySelector('#meta-skills .meta-section-hdr');"
+            "() => { const hdr = document.querySelector("
+            "'#meta-launcher-section .meta-section-hdr');"
+            " const next = document.querySelector('#meta-recommendations .meta-section-hdr');"
             " return {row: hdr.getBoundingClientRect().height,"
             " gap: parseFloat(getComputedStyle(hdr).marginBottom),"
             " pitch: next.getBoundingClientRect().top - hdr.getBoundingClientRect().top}; }"
         )
         assert collapsed["gap"] == 0, collapsed
-        assert collapsed["row"] == pytest.approx(_ICON_BUTTON_PX, abs=0.01), collapsed
-        assert collapsed["pitch"] == pytest.approx(collapsed["row"] + 13, abs=1), collapsed
-        page.locator("#meta-explorer .meta-section-toggle").click()
-        page.wait_for_selector("#meta-explorer:not(.collapsed)", state="attached", timeout=5000)
+        assert collapsed["row"] == pytest.approx(_HEADER_BAR_PX, abs=0.01), collapsed
+        assert collapsed["pitch"] == pytest.approx(collapsed["row"] + 9, abs=1), collapsed
+        page.locator("#meta-launcher-section .meta-section-toggle").click()
+        page.wait_for_selector(
+            "#meta-launcher-section:not(.collapsed)", state="attached", timeout=5000
+        )
     finally:
         context.close()

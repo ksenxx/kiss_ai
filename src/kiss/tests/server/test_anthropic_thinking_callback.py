@@ -25,8 +25,6 @@ from __future__ import annotations
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.core.models.test_anthropic_thinking_callback import (  # noqa: F401
-    _anthropic_sse_events,
-    _AnthropicHandler,
     anthropic_server,
 )
 

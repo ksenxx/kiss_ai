@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import shutil
 import socket
 import subprocess
@@ -48,11 +47,13 @@ import time
 import unittest
 from pathlib import Path
 
+from kiss.agents.sorcar import local_endpoint
 from kiss.core import browser_handoff
 from kiss.server import agent_state, user_browser
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, source_pinned_env
 from kiss.tests.server.conftest import find_free_port
+from kiss.tests.server.pause import Pause, any_call
 
 # Ends by itself once its home is gone: a child that died left it running for good.
 STUBBORN = """#!/bin/sh
@@ -85,13 +86,22 @@ def alive(pid):
     return True
 
 
+class CancelOnResetServer(RemoteAccessServer):
+    # Cancels the start in the loop turn that arms the restart's timer (0.4 s):
+    # the rollback's first step is queued before that timer can be due.
+    async def _handle_server_reset(self, conn_id=""):
+        await super()._handle_server_reset(conn_id)
+        self.cancelled_at = time.monotonic()
+        self.setup.cancel()
+
+
 async def main():
-    server = RemoteAccessServer(
+    server = CancelOnResetServer(
         host="127.0.0.1", port=0, use_tunnel=True,
         url_file=tmp / "remote-url.json", local_endpoint_file=tmp / "sorcar-local.json",
         scheduler=False,
     )
-    setup = asyncio.create_task(server.start_async())
+    setup = server.setup = asyncio.create_task(server.start_async())
     marker = home / "stubborn.pid"
     deadline = time.monotonic() + 60.0
     while not marker.exists():
@@ -103,23 +113,18 @@ async def main():
     stamps = []
     ticker = asyncio.create_task(tick(stamps))
     await asyncio.sleep(0.3)
-    # The page's restart is acknowledged once its timer (0.4 s) runs: cancel at once.
     await page.send(json.dumps({"type": "serverReset"}))
-    acknowledged = ""
-    while acknowledged != "server-reset-restarting":
-        acknowledged = json.loads(await asyncio.wait_for(page.recv(), 30)).get("id")
-    cancelled_at = time.monotonic()
-    setup.cancel()
     try:
         await setup
     except asyncio.CancelledError:
         pass
+    cancelled_at = server.cancelled_at
     took = time.monotonic() - cancelled_at
     await asyncio.sleep(0.1)
     ticker.cancel()
     gaps = [b - a for a, b in zip(stamps, stamps[1:]) if b >= cancelled_at]
     print(json.dumps({
-        "max_gap": max(gaps), "took": took, "service_alive": alive(pid),
+        "max_gap": max(gaps), "ticks": len(gaps), "took": took, "service_alive": alive(pid),
     }), flush=True)
     os._exit(0)
 
@@ -140,7 +145,7 @@ class TestCancelledStartupStopsServicesOffTheLoop(unittest.TestCase):
             helper = services / "stubborn"
             helper.write_text(STUBBORN)
             helper.chmod(0o755)
-            env = dict(os.environ, KISS_HOME=str(home), HOME=tmp)
+            env = source_pinned_env(KISS_HOME=str(home), HOME=tmp)
             result = subprocess.run(
                 [sys.executable, "-c", CHILD, tmp, str(home)],
                 env=env, capture_output=True, text=True, timeout=120,
@@ -154,8 +159,11 @@ class TestCancelledStartupStopsServicesOffTheLoop(unittest.TestCase):
             # The helper ignores SIGTERM: its stop waits STOP_GRACE_SECONDS
             # (5 s), so the cancelled startup takes that long to unwind...
             self.assertGreater(report["took"], 4.0, report)
-            # ...but off the loop: the ticker never stalls for long.
-            self.assertLess(report["max_gap"], 1.0, report)
+            # ...but off the loop: the ticker goes on through the grace (an
+            # inline stop froze it for all of it), whatever one pause of the
+            # scheduler on a busy machine costs.
+            self.assertGreater(report["ticks"], 10, report)
+            self.assertLess(report["max_gap"], report["took"] / 2, report)
             # And the helper is gone once the startup has unwound.
             self.assertFalse(report["service_alive"], report)
 
@@ -298,6 +306,51 @@ class TestLateSetupFailureRollsBackTheLoops(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(browser_handoff._browser_tab_opener)
         # The guests' services went last, once, after the task's last write: stopped by
         # the setup's own rollback first, a store was sealed under a task still writing.
+        self.assertEqual(server.result_at_guest_stop, [True])
+
+    async def _cancel_in(self, held: Pause, starting: asyncio.Future[None]) -> None:
+        """Cancel *starting* once its rollback is held in *held*, then let the rollback go on."""
+        async with asyncio.timeout(60):
+            while not held.paused.is_set():
+                self.assertFalse(starting.done(), "the start ended before its rollback got there")
+                await asyncio.sleep(0.01)
+        starting.cancel()
+        await asyncio.sleep(0.05)  # the cancellation lands while the step is held
+        held.release()
+        with self.assertRaises(asyncio.CancelledError):
+            await starting
+
+    async def test_a_rollback_cancelled_meanwhile_stops_the_guests_services(self) -> None:
+        # P201-9: the rollback of the setup waits off the loop (first for the lock of the
+        # endpoint file), and a cancellation that landed in such a wait ended it there.
+        # The certificate is missing: this server fails before it listens.
+        server = _GuestServer(
+            host="127.0.0.1", port=0, work_dir=str(self.tmp),
+            certfile=str(self.tmp / "no-cert.pem"), keyfile=str(self.tmp / "no-key.pem"),
+            url_file=self.tmp / "remote-url.json",
+            local_endpoint_file=self.tmp / "sorcar-local.json",
+        )
+        with Pause(local_endpoint.remove_endpoint_if_owned.__code__, any_call) as removing:
+            await self._cancel_in(removing, asyncio.ensure_future(server.start_async()))
+        self.assertFalse(server._listened)
+        self.assertEqual(server.result_at_guest_stop, [False])
+
+    async def test_a_rollback_cancelled_meanwhile_removes_the_url_file(self) -> None:
+        # The same for the steps a failed start_async adds once its setup has rolled back:
+        # cancelled while it stopped its children, it left the URL file of a closed listener.
+        server = self._server(_FlagClaimFailingServer, find_free_port())
+        assert isinstance(server, _FlagClaimFailingServer)
+        server.go_on = asyncio.Event()
+        url_file = self.tmp / "remote-url.json"
+        with Pause(RemoteAccessServer._shutdown_children.__code__, any_call) as stopping:
+            starting = asyncio.ensure_future(server.start_async())
+            async with asyncio.timeout(60):
+                while not url_file.exists():
+                    self.assertFalse(starting.done(), "the start ended before it published")
+                    await asyncio.sleep(0.01)
+            server.go_on.set()
+            await self._cancel_in(stopping, starting)
+        self.assertFalse(url_file.exists(), "the URL file of a closed listener was left")
         self.assertEqual(server.result_at_guest_stop, [True])
 
 

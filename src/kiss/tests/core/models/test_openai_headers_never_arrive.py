@@ -42,14 +42,16 @@ from __future__ import annotations
 import socket
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
+from functools import partial
 from typing import Any
 
 import pytest
 from openai import BadRequestError, OpenAI
 
 from kiss.core import stop_signal
-from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+from kiss.core.models.openai_compatible_model import OpenAICompatibleModel, _await_call
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.core.models.stream_abort import shutdown_pool_sockets
 from kiss.core.tool_interrupt import inject_async_exception
@@ -61,8 +63,9 @@ from kiss.tests.core.models.openai_sse_harness import (
     chat_chunk,
     responses_event,
     retry_later,
+    run_bounded,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, on_thread
 
 _STALL_TIMEOUT = 1.0
 # Generous bound: the SDK retries a pre-headers timeout once (``_MAX_RETRIES
@@ -125,9 +128,11 @@ class _SilentGateway:
     def __init__(self, release_after: float | None = None) -> None:
         self.release = threading.Event()
         self.release_after = release_after
+        self.arrived = threading.Event()
 
     def __call__(self, request: Request) -> Reply:
-        """Hold the status line back; reply normally once released."""
+        """Note the request's arrival and hold the status line back; reply once released."""
+        self.arrived.set()
         if self.release_after is not None:
             threading.Timer(self.release_after, self.release.set).start()
         if request.path == "/v1/responses":
@@ -271,14 +276,14 @@ def _assert_trickling_header_is_cut_then_the_instance_recovers(model: Any, stop:
     Args:
         model: The initialised model under test, pointed at a
             :class:`_TricklingHeaderServer` (``model.base_url``).
-        stop: Whether the user presses Stop a quarter-stall into the
-            turn (expected: the Stop surfaces) or not (expected: the
+        stop: Whether the user presses Stop once the request is in
+            (expected: the Stop surfaces) or not (expected: the
             stall surfaces at the stream-opening deadline).
     """
     with _TricklingHeaderServer() as server:
         model.base_url = server.base_url
         if stop:
-            _assert_stopped(*_run_with_deadline(lambda: _generate_then_stop(model)))
+            _assert_stopped(*_stop_once_it_arrived(model, server.started))
         else:
             _assert_stalled(*_run_with_deadline(model.generate))
         assert server.started.is_set(), "the request never reached the server"
@@ -308,24 +313,9 @@ def _run_with_deadline(call: Any) -> tuple[BaseException | None, float]:
         the call is still running at the deadline, which is the pre-fix
         behaviour (waiting for the client's 1800 s timeout).
     """
-    outcome: dict[str, BaseException] = {}
     started = time.monotonic()
-
-    def target() -> None:
-        try:
-            call()
-        except BaseException as exc:  # noqa: BLE001 — reported to the test
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    worker.join(_DEADLINE)
-    if worker.is_alive():
-        pytest.fail(
-            f"still waiting for response headers {_DEADLINE}s later — "
-            f"stream_stall_timeout={_STALL_TIMEOUT}s did not bound the request"
-        )
-    return outcome.get("error"), time.monotonic() - started
+    [error] = run_bounded(call, deadline=_DEADLINE)
+    return error, time.monotonic() - started
 
 
 def _assert_stalled(error: BaseException | None, elapsed: float) -> None:
@@ -339,21 +329,6 @@ def _assert_stalled(error: BaseException | None, elapsed: float) -> None:
     assert "stream_stall_timeout" in str(error)
     assert elapsed >= _STALL_TIMEOUT, f"gave up after only {elapsed:.2f}s"
     assert elapsed < _DEADLINE / 2, f"stall took {elapsed:.1f}s to surface"
-
-
-def _generate_then_stop(model: Any) -> None:
-    """Run ``model.generate()`` on a thread whose Stop fires a quarter-stall in.
-
-    Args:
-        model: The initialised model under test.
-    """
-    stop = threading.Event()
-    stop_signal.set_thread_stop_event(stop)
-    try:
-        threading.Timer(_STALL_TIMEOUT / 4, stop.set).start()
-        model.generate()
-    finally:
-        stop_signal.set_thread_stop_event(None)
 
 
 def _generate_under(model: Any, stop: threading.Event, errors: list[BaseException]) -> None:
@@ -371,6 +346,116 @@ def _generate_under(model: Any, stop: threading.Event, errors: list[BaseExceptio
         errors.append(error)
     finally:
         stop_signal.set_thread_stop_event(None)
+
+
+def _turn(model: Any, stop: threading.Event) -> tuple[threading.Thread, list[BaseException]]:
+    """Return an unstarted daemon thread running ``model.generate()`` under *stop*.
+
+    Args:
+        model: The initialised model under test.
+        stop: The stop event the turn is bound to.
+
+    Returns:
+        The thread and the list that receives what the turn raised.
+    """
+    errors: list[BaseException] = []
+    turn = threading.Thread(target=_generate_under, args=(model, stop, errors), daemon=True)
+    return turn, errors
+
+
+@contextmanager
+def _owned(turn: threading.Thread, stop: threading.Event) -> Iterator[None]:
+    """Own *turn* for the block: a failing block presses its Stop; a started turn is joined.
+
+    The join is bounded by the deadline and made on every way out, after
+    whatever the block entered later (a :class:`Pause`) has let it go.
+
+    Args:
+        turn: The turn the block starts.
+        stop: The stop event the turn is bound to.
+    """
+    try:
+        yield
+    except BaseException:
+        stop.set()
+        raise
+    finally:
+        if turn.ident is not None:
+            turn.join(_DEADLINE)
+
+
+def _start_until_it_arrived(
+    turn: threading.Thread, stop: threading.Event, arrived: threading.Event
+) -> list[threading.Thread]:
+    """Start *turn* and wait until its request reached the server (*arrived*).
+
+    Args:
+        turn: The unstarted turn.
+        stop: The stop event the turn is bound to.
+        arrived: Set by the server once the request is in.
+
+    Returns:
+        The worker threads the turn started for its request (the opening
+        call of a stream, or a non-streamed request), alive at arrival:
+        the ``_call_into`` threads handed *stop*, the Stop of this turn.
+    """
+    turn.start()
+    assert arrived.wait(_DEADLINE), "the request never reached the server"
+    names = ("model-stream-open", "model-blocking-request")
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread.name in names and any(arg is stop for arg in getattr(thread, "_args", ()))
+    ]
+
+
+def _stop_once_it_arrived(
+    model: Any, arrived: threading.Event
+) -> tuple[BaseException | None, float]:
+    """Run a turn, press its Stop once the request reached the server, and wait it out.
+
+    Args:
+        model: The initialised model under test.
+        arrived: Set by the server once the request is in.
+
+    Returns:
+        ``(exception_or_None, seconds_from_the_stop_to_the_turn's_end)``.
+    """
+    stop = threading.Event()
+    turn, errors = _turn(model, stop)
+    with _owned(turn, stop):
+        _start_until_it_arrived(turn, stop, arrived)
+        stop.set()
+        stopped = time.monotonic()
+    assert not turn.is_alive(), f"the stopped turn still ran {_DEADLINE}s later"
+    return (errors[0] if errors else None), time.monotonic() - stopped
+
+
+def _assert_ended(workers: list[threading.Thread], what: str) -> None:
+    """Assert the request's *workers* exist and all end within the deadline.
+
+    Args:
+        workers: What :func:`_start_until_it_arrived` returned.
+        what: The failure message for a worker still running.
+    """
+    assert workers, "the request was not sent from a worker thread"
+    for worker in workers:
+        worker.join(_DEADLINE)
+        assert not worker.is_alive(), what
+
+
+def _note_budget(
+    model: OpenAICompatibleModel, budgets: list[float], frame_locals: dict[str, Any]
+) -> bool:
+    """Note the seconds left to *model*'s stream-opening deadline: a *matching* of :class:`Pause`.
+
+    Only the ``_await_call`` that opens a stream of *model* (its abort is
+    *model*'s own) is noted, not a call some other model makes meanwhile.
+    """
+    abort = frame_locals["abort"]
+    if getattr(abort, "__self__", None) is model and frame_locals["name"] == "model-stream-open":
+        budgets.append(frame_locals["deadline"] - time.monotonic())
+    return False
 
 
 def _assert_stopped(error: BaseException | None, elapsed: float) -> None:
@@ -445,7 +530,7 @@ class TestChatCompletionsHeadersNeverArrive:
         timeout is what ends the wait; it must surface as the user's
         ``KeyboardInterrupt`` rather than the retryable stall error.
         """
-        server, _gateway = silent_server
+        server, gateway = silent_server
         model = OpenAICompatibleModel(
             _MODEL,
             base_url=server.base_url,
@@ -454,8 +539,7 @@ class TestChatCompletionsHeadersNeverArrive:
             token_callback=lambda _t: None,
         )
         model.initialize("Say something.")
-        _assert_stopped(*_run_with_deadline(lambda: _generate_then_stop(model)))
-        assert server.requests, "the request never reached the server"
+        _assert_stopped(*_stop_once_it_arrived(model, gateway.arrived))
 
     @pytest.mark.parametrize("stop", [False, True], ids=["timeout", "stop"])
     def test_a_trickling_header_is_cut(self, stop: bool) -> None:
@@ -486,11 +570,18 @@ class TestChatCompletionsHeadersNeverArrive:
         )
         model.send_once = True
         model.initialize("Say something.")
-        with _TricklingHeaderServer() as server:
+        budgets: list[float] = []
+        with (
+            _TricklingHeaderServer() as server,
+            Pause(_await_call.__code__, partial(_note_budget, model, budgets)),
+        ):
             model.base_url = server.base_url
             error, elapsed = _run_with_deadline(model.generate)
         _assert_stalled(error, elapsed)
-        assert elapsed < 2 * _STALL_TIMEOUT + 0.5, f"waited {elapsed:.2f}s for a retry never made"
+        assert len(server.requests) == 1, server.requests
+        assert len(budgets) == 1 and 0 < budgets[0] <= _STALL_TIMEOUT, (
+            f"the opening call was given {budgets}s, room for a retry never made"
+        )
 
     def test_non_streaming_call_keeps_the_long_client_timeout(self) -> None:
         """Without a token callback the stall timeout must not apply.
@@ -538,7 +629,7 @@ class TestResponsesHeadersNeverArrive:
         self, silent_server: tuple[ScriptedOpenAIServer, _SilentGateway]
     ) -> None:
         """v2 unwinds a pre-headers Stop as ``KeyboardInterrupt`` too."""
-        server, _gateway = silent_server
+        server, gateway = silent_server
         model = OpenAICompatibleModel2(
             _MODEL,
             base_url=server.base_url,
@@ -547,8 +638,7 @@ class TestResponsesHeadersNeverArrive:
             token_callback=lambda _t: None,
         )
         model.initialize("Say something.")
-        _assert_stopped(*_run_with_deadline(lambda: _generate_then_stop(model)))
-        assert server.requests, "the request never reached the server"
+        _assert_stopped(*_stop_once_it_arrived(model, gateway.arrived))
 
     @pytest.mark.parametrize("stop", [False, True], ids=["timeout", "stop"])
     def test_a_trickling_header_is_cut(self, stop: bool) -> None:
@@ -586,10 +676,7 @@ def test_the_sdks_retry_sleep_does_not_hold_the_stream_opening(stop: bool) -> No
     with ScriptedOpenAIServer(retry_later) as server:
         model = _streaming_model(server.base_url, _STALL_TIMEOUT / 4)
         stop_event = threading.Event()
-        errors: list[BaseException] = []
-        turn = threading.Thread(
-            target=_generate_under, args=(model, stop_event, errors), daemon=True
-        )
+        turn, errors = _turn(model, stop_event)
         assert_left_during_the_retry_sleep(turn, stop_event if stop else None)
         assert isinstance(errors[0], KeyboardInterrupt if stop else TimeoutError), errors
         assert model.client is None, "the client of the request given up was kept"
@@ -600,29 +687,15 @@ def test_a_forced_stop_while_the_stream_opens_leaves_no_request_behind(
     silent_server: tuple[ScriptedOpenAIServer, _SilentGateway],
 ) -> None:
     """The runner's injected ``KeyboardInterrupt`` ends the turn and its opening call's thread."""
-    server, _gateway = silent_server
+    server, gateway = silent_server
     model = _streaming_model(server.base_url, 10 * _DEADLINE)
-    errors: list[BaseException] = []
-    turn = threading.Thread(
-        target=_generate_under, args=(model, threading.Event(), errors), daemon=True
-    )
-    turn.start()
-    deadline = time.monotonic() + _DEADLINE
-    while not server.requests and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert server.requests, "the request never reached the server"
-    assert inject_async_exception(turn.ident or -1, KeyboardInterrupt) == 1
-    turn.join(_DEADLINE)
+    stop = threading.Event()
+    turn, errors = _turn(model, stop)
+    with _owned(turn, stop):
+        workers = _start_until_it_arrived(turn, stop, gateway.arrived)
+        assert inject_async_exception(turn.ident or -1, KeyboardInterrupt) == 1
     assert not turn.is_alive() and isinstance(errors[0], KeyboardInterrupt), errors
-    while _opening_threads() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not _opening_threads(), "the opening call runs on as an orphan thread"
-
-
-def _opening_threads() -> list[threading.Thread]:
-    """The live worker threads of stream-opening calls, and of non-streamed requests."""
-    names = ("model-stream-open", "model-blocking-request")
-    return [thread for thread in threading.enumerate() if thread.name in names]
+    _assert_ended(workers, "the opening call runs on as an orphan thread")
 
 
 @pytest.mark.parametrize("streamed", [True, False], ids=["stream", "blocking"])
@@ -642,7 +715,7 @@ def test_a_forced_stop_as_the_stop_tears_the_request_down_still_cuts_it(
     before the teardown left a non-streamed request untouched (audit
     C8/F1).  The turn is held at the entry of *held*.
     """
-    server, _gateway = silent_server
+    server, gateway = silent_server
     model = OpenAICompatibleModel(
         _MODEL,
         base_url=server.base_url,
@@ -654,24 +727,19 @@ def test_a_forced_stop_as_the_stop_tears_the_request_down_still_cuts_it(
     model._ensure_client()
     client = model.client
     stop = threading.Event()
-    errors: list[BaseException] = []
-    turn = threading.Thread(target=_generate_under, args=(model, stop, errors), daemon=True)
-    with Pause(held.__code__, lambda _locals: True) as tearing_down:
-        turn.start()
-        deadline = time.monotonic() + _DEADLINE
-        while not server.requests and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert server.requests, "the request never reached the server"
+    turn, errors = _turn(model, stop)
+    with (
+        _owned(turn, stop),
+        Pause(held.__code__, partial(on_thread, turn)) as tearing_down,
+    ):
+        workers = _start_until_it_arrived(turn, stop, gateway.arrived)
         stop.set()
         assert tearing_down.paused.wait(_DEADLINE), "the Stop did not reach the teardown"
         assert inject_async_exception(turn.ident or -1, KeyboardInterrupt) == 1
-    turn.join(_DEADLINE)
     assert not turn.is_alive() and isinstance(errors[0], KeyboardInterrupt), errors
     assert client.is_closed(), "the client of the cut request was left open"
     assert model.client is None, "the closed client was kept for the next turn"
-    while _opening_threads() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not _opening_threads(), "the cut request runs on as an orphan thread"
+    _assert_ended(workers, "the cut request runs on as an orphan thread")
 
 
 def test_a_stream_that_opens_after_the_turn_gave_it_up_is_closed() -> None:

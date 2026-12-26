@@ -26,14 +26,11 @@ const {
   pendingCounts,
   checkPathCommands,
   findLinks,
+  sendToolResult,
 } = require('./file_link_helpers');
 
 const {send} = harness;
 const WORK_DIR = '/tmp/kiss-link-bg-replay';
-
-function sendToolResult(win, tabId, content) {
-  send(win, {type: 'tool_result', content, tabId, workDir: WORK_DIR});
-}
 
 /** A page with two chat tabs: A on screen, B hidden. */
 function bootTwoTabs() {
@@ -48,7 +45,7 @@ function bootTwoTabs() {
 
 function testFailedReplayRestoresTheOldTranscriptAndItsLinks() {
   const {win, posted, tabA, tabB} = bootTwoTabs();
-  sendToolResult(win, tabB, 'touched ./src/old.py');
+  sendToolResult(win, tabB, 'touched ./src/old.py', WORK_DIR);
   assert.deepStrictEqual(pendingCounts(win), {spans: 1, checks: 1});
 
   // A malformed transcript: the first replayed event is fine and
@@ -126,9 +123,9 @@ function testHiddenReplayReleasesTheOldTranscriptsLinks() {
 
   // Ten panels in hidden B, none of them ever answered; the first
   // names the path the replay below names too.
-  sendToolResult(win, tabB, 'touched ./src/replayed.py');
+  sendToolResult(win, tabB, 'touched ./src/replayed.py', WORK_DIR);
   for (let i = 1; i < 10; i += 1) {
-    sendToolResult(win, tabB, `touched ./src/gen${i}.py`);
+    sendToolResult(win, tabB, `touched ./src/gen${i}.py`, WORK_DIR);
   }
   const before = pendingCounts(win);
   assert.strictEqual(before.spans, 10, 'ten spans of B must be waiting');

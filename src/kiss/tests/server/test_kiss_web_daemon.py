@@ -4,229 +4,127 @@
 # add your name here
 """Integration tests for kiss-web daemon lifecycle.
 
-Verifies that the kiss-web remote server starts correctly and writes
-the ``~/.kiss/remote-url.json`` marker file, that the daemon can
-be detected as already running, and that a restart replaces a running
-server with a fresh instance.
+Verifies that the kiss-web remote server publishes its own
+``remote-url.json`` marker file on start and removes it on stop, that
+a second client detects the running daemon through that file, and that
+a restart replaces a running server with a fresh instance on the same
+port.  Every server binds port 0 (the OS picks a free port, recorded
+in ``server.port``) and writes a URL file of the test's own temporary
+directory, so concurrent test workers never share a port or a file.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
-import socket
-import urllib.request
+import tempfile
+from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
 from kiss.core.brand import PRODUCT_NAME
-from kiss.core.config import remote_url_file
 from kiss.server.web_server import (
     RemoteAccessServer,
+    _read_url_from_file,
     _remove_url_file,
     _save_url_file,
 )
-from kiss.tests.server.conftest import no_verify_ssl
-
-_URL_FILE = remote_url_file()  # under the session's KISS_HOME, which the test conftest sets
+from kiss.tests.server.conftest import https_get
 
 
-class TestDaemonUrlFileLifecycle(IsolatedAsyncioTestCase):
-    """Test that the server writes and removes remote-url.json on start/stop."""
+class _DaemonCase(IsolatedAsyncioTestCase):
+    """Base: a private URL file and servers stopped by cleanup."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.url_file = Path(tmp.name) / "remote-url.json"
+
+    async def _start(self, port: int = 0) -> RemoteAccessServer:
+        """Start a server on *port* publishing ``self.url_file``; stop it at cleanup.
+
+        ``stop_async`` is idempotent, so a test may stop the server
+        itself first.
+        """
+        server = RemoteAccessServer(
+            host="127.0.0.1", port=port, use_tunnel=False, url_file=self.url_file,
+        )
+        await server.start_async()
+        self.addAsyncCleanup(server.stop_async)
+        return server
+
+    def _published(self) -> dict[str, object]:
+        """The URL file's content as the running daemon wrote it."""
+        data: dict[str, object] = json.loads(self.url_file.read_text())
+        return data
+
+    async def _assert_serves_chat_page(self, port: int) -> None:
+        """The daemon on *port* answers ``/`` with the chat page."""
+        status, html = await https_get(port, "/")
+        self.assertEqual(status, 200)
+        self.assertIn(f"<title>{PRODUCT_NAME}: ", html)
+
+
+class TestDaemonUrlFileLifecycle(_DaemonCase):
+    """The server writes and removes its URL file on start/stop."""
 
     async def test_server_writes_url_file_on_start(self) -> None:
-        """Starting the server creates ~/.kiss/remote-url.json with the local URL."""
-        _remove_url_file(_URL_FILE)
-        self.assertFalse(_URL_FILE.is_file())
+        """Starting the server publishes its own local URL, without a tunnel."""
+        self.assertFalse(self.url_file.is_file())
+        server = await self._start()
+        data = self._published()
+        self.assertEqual(data["local"], f"http://localhost:{server.port}")
+        self.assertNotIn("tunnel", data)
 
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=0,
-            use_tunnel=False,
-        )
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        sock.close()
-
-        server.port = port
-        await server.start_async()
-
-        _save_url_file(_URL_FILE, f"https://localhost:{port}")
-
-        try:
-            self.assertTrue(_URL_FILE.is_file())
-            data = json.loads(_URL_FILE.read_text())
-            self.assertIn("local", data)
-            self.assertEqual(data["local"], f"https://localhost:{port}")
-            self.assertNotIn("tunnel", data)
-        finally:
-            await server.stop_async()
-            _remove_url_file(_URL_FILE)
-
-    async def test_server_url_file_includes_tunnel(self) -> None:
+    async def test_url_file_includes_tunnel(self) -> None:
         """When a tunnel URL is saved, it appears in remote-url.json."""
-        _remove_url_file(_URL_FILE)
-        _save_url_file(_URL_FILE, "https://localhost:8787", "https://example.trycloudflare.com")
-
-        try:
-            self.assertTrue(_URL_FILE.is_file())
-            data = json.loads(_URL_FILE.read_text())
-            self.assertEqual(data["local"], "https://localhost:8787")
-            self.assertEqual(data["tunnel"], "https://example.trycloudflare.com")
-        finally:
-            _remove_url_file(_URL_FILE)
+        _save_url_file(
+            self.url_file, "https://localhost:8787", "https://example.trycloudflare.com",
+        )
+        data = self._published()
+        self.assertEqual(data["local"], "https://localhost:8787")
+        self.assertEqual(data["tunnel"], "https://example.trycloudflare.com")
+        _remove_url_file(self.url_file)
+        self.assertFalse(self.url_file.is_file())
 
     async def test_stop_removes_url_file(self) -> None:
-        """Stopping the server removes the URL file."""
-        _save_url_file(_URL_FILE, "https://localhost:8787")
-        self.assertTrue(_URL_FILE.is_file())
-
-        server = RemoteAccessServer(
-            host="127.0.0.1", port=18799, use_tunnel=False
-        )
-        await server.start_async()
+        """Stopping the server removes the URL file it published."""
+        server = await self._start()
+        self.assertTrue(self.url_file.is_file())
         await server.stop_async()
-
-        self.assertFalse(_URL_FILE.is_file())
-
-
-class TestDaemonDetection(IsolatedAsyncioTestCase):
-    """Test detecting whether the daemon is already running."""
-
-    async def test_url_file_indicates_running(self) -> None:
-        """Presence of remote-url.json indicates the daemon is running."""
-        _remove_url_file(_URL_FILE)
-        self.assertFalse(_URL_FILE.is_file())
-
-        _save_url_file(_URL_FILE, "https://localhost:8787")
-        self.assertTrue(_URL_FILE.is_file())
-
-        data = json.loads(_URL_FILE.read_text())
-        self.assertIn("local", data)
-
-        _remove_url_file(_URL_FILE)
-        self.assertFalse(_URL_FILE.is_file())
-
-    async def test_server_responds_to_http(self) -> None:
-        """A running server responds to HTTP requests on its port."""
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        sock.close()
-
-        server = RemoteAccessServer(
-            host="127.0.0.1", port=port, use_tunnel=False
-        )
-        await server.start_async()
-
-        try:
-            loop = asyncio.get_event_loop()
-            ctx = no_verify_ssl()
-            resp = await loop.run_in_executor(
-                None,
-                lambda: urllib.request.urlopen(
-                    f"https://127.0.0.1:{port}/", context=ctx,
-                ),
-            )
-            html = resp.read().decode()
-            self.assertIn(f"<title>{PRODUCT_NAME}: ", html)
-            self.assertEqual(resp.status, 200)
-        finally:
-            await server.stop_async()
-
-    async def test_concurrent_start_detection(self) -> None:
-        """A second server detects the first via the URL file."""
-        sock_obj = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock_obj.bind(("127.0.0.1", 0))
-        port = sock_obj.getsockname()[1]
-        sock_obj.close()
-
-        server1 = RemoteAccessServer(
-            host="127.0.0.1", port=port, use_tunnel=False
-        )
-        await server1.start_async()
-        _save_url_file(_URL_FILE, f"https://localhost:{port}")
-
-        try:
-            self.assertTrue(_URL_FILE.is_file())
-            data = json.loads(_URL_FILE.read_text())
-            self.assertEqual(data["local"], f"https://localhost:{port}")
-        finally:
-            await server1.stop_async()
-            _remove_url_file(_URL_FILE)
+        self.assertFalse(self.url_file.is_file())
 
 
-class TestDaemonRestart(IsolatedAsyncioTestCase):
-    """Test that restarting the daemon replaces the running server."""
+class TestDaemonDetection(_DaemonCase):
+    """A second client detects the running daemon."""
+
+    async def test_second_client_detects_running_daemon(self) -> None:
+        """The URL a second client reads from the file reaches the running daemon."""
+        server = await self._start()
+        url = _read_url_from_file(self.url_file)
+        self.assertEqual(url, f"http://localhost:{server.port}")
+        await self._assert_serves_chat_page(server.port)
+        await server.stop_async()
+        self.assertIsNone(_read_url_from_file(self.url_file))
+
+
+class TestDaemonRestart(_DaemonCase):
+    """Restarting the daemon replaces the running server."""
 
     async def test_restart_replaces_running_server(self) -> None:
         """Stopping and restarting a server on the same port works correctly.
 
-        This simulates the restart behavior: the old server is stopped,
-        a new server is started on the same port, and the new server
-        responds to HTTP requests.  This mirrors what ``install.sh``
-        does on a daemon restart (kill old process, start new one).
+        This mirrors what ``install.sh`` does on a daemon restart (kill
+        the old process, start a new one): the old server removes its
+        URL file on stop, the new one binds the same port, republishes
+        the file and serves the chat page.
         """
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        sock.close()
-
-        server1 = RemoteAccessServer(
-            host="127.0.0.1", port=port, use_tunnel=False
-        )
-        await server1.start_async()
-        _save_url_file(_URL_FILE, f"https://localhost:{port}")
-
-        loop = asyncio.get_event_loop()
-        ctx = no_verify_ssl()
-        resp = await loop.run_in_executor(
-            None,
-            lambda: urllib.request.urlopen(
-                f"https://127.0.0.1:{port}/", context=ctx,
-            ),
-        )
-        self.assertEqual(resp.status, 200)
-
+        server1 = await self._start()
+        port = server1.port
+        await self._assert_serves_chat_page(port)
         await server1.stop_async()
-        _remove_url_file(_URL_FILE)
+        self.assertFalse(self.url_file.is_file())
 
-        server2 = RemoteAccessServer(
-            host="127.0.0.1", port=port, use_tunnel=False
-        )
-        await server2.start_async()
-        _save_url_file(_URL_FILE, f"https://localhost:{port}")
-
-        try:
-            ctx2 = no_verify_ssl()
-            resp2 = await loop.run_in_executor(
-                None,
-                lambda: urllib.request.urlopen(
-                    f"https://127.0.0.1:{port}/", context=ctx2,
-                ),
-            )
-            html = resp2.read().decode()
-            self.assertIn(f"<title>{PRODUCT_NAME}: ", html)
-            self.assertEqual(resp2.status, 200)
-
-            self.assertTrue(_URL_FILE.is_file())
-            data = json.loads(_URL_FILE.read_text())
-            self.assertEqual(data["local"], f"https://localhost:{port}")
-        finally:
-            await server2.stop_async()
-            _remove_url_file(_URL_FILE)
-
-    async def test_restart_cleans_url_file(self) -> None:
-        """A restart cycle removes and recreates the URL file."""
-        _save_url_file(_URL_FILE, "https://localhost:8787", "https://old.trycloudflare.com")
-        self.assertTrue(_URL_FILE.is_file())
-
-        _remove_url_file(_URL_FILE)
-        self.assertFalse(_URL_FILE.is_file())
-
-        _save_url_file(_URL_FILE, "https://localhost:8787", "https://new.trycloudflare.com")
-        self.assertTrue(_URL_FILE.is_file())
-        data = json.loads(_URL_FILE.read_text())
-        self.assertEqual(data["tunnel"], "https://new.trycloudflare.com")
-
-        _remove_url_file(_URL_FILE)
+        server2 = await self._start(port)
+        await self._assert_serves_chat_page(port)
+        self.assertEqual(self._published()["local"], f"http://localhost:{port}")
+        await server2.stop_async()
+        self.assertFalse(self.url_file.is_file())

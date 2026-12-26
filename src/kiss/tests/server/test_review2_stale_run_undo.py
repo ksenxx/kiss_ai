@@ -34,46 +34,151 @@ by anyone else (the resume) carries a NEWER token, so the stale undo
 no-ops.
 
 Real :class:`AgentServer`, real tab registry, real threads, real
-``_cmd_run`` / ``_close_tab`` / ``_replay_session``; only the agent's
-LLM run is replaced by a deterministic function (no mocks).  The
-deterministic schedules park threads at two natural seams — inside the
-publication's ``tabs_state`` broadcast and at the entry of the
-registry-close call — via wrappers that delegate to the real methods.
+``_cmd_run`` / ``_close_tab`` / ``_replay_session`` and the agent's
+real run loop; only the model is a local stand-in endpoint, which ends
+every run at once (no mocks).  The deterministic schedules park threads
+at two natural seams — at the entry of the publication's ``tabs_state``
+broadcast and of the registry-close call — from :class:`Pause` hooks on
+the real methods' code: nothing is replaced.
 """
 
 from __future__ import annotations
 
+import functools
 import shutil
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
-from types import FrameType
-from typing import Any, cast
+from types import CodeType, FrameType
+from typing import Any
 
-import kiss.agents.sorcar.persistence as _persistence
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
+from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
 from kiss.server.tab_registry import TabRegistry
 from kiss.tests.lock_injection import inject_stop
+from kiss.tests.server.conftest import (
+    join_run_workers,
+    redirect_persistence,
+    restore_persistence,
+    run_workers,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    PromptLog,
+    StandInModelServer,
+)
+from kiss.tests.server.pause import Pause, Pauses
+
+
+def _clear_agent_states() -> None:
+    """Forget every backend tab state the test left behind."""
+    with agent_state.STATE_LOCK:
+        agent_state.agent_states.clear()
+
+
+def _park_publication(
+    runner_holder: list[threading.Thread],
+    entered: threading.Event,
+    release: threading.Event,
+    frame_locals: dict[str, Any],
+) -> bool:
+    """Park the run thread at its first ``tabs_state`` broadcast until *release*.
+
+    A *matching* of :class:`Pause` on ``JsonPrinter.broadcast``, bound
+    with ``partial``.  It parks the thread itself, on a gate the test's
+    cleanup opens in any case, and lets every other broadcast go on.
+    """
+    if (
+        frame_locals["event"].get("type") == "tabs_state"
+        and runner_holder
+        and threading.current_thread() is runner_holder[0]
+        and not entered.is_set()
+    ):
+        entered.set()
+        assert release.wait(timeout=30), "publication never released"
+    return False
+
+
+def _park_registry_close(
+    gated_threads: list[threading.Thread],
+    entered: threading.Event,
+    release: threading.Event,
+    _frame_locals: dict[str, Any],
+) -> bool:
+    """Park a listed thread at the entry of a registry close until *release*.
+
+    A *matching* of :class:`Pause` on a ``TabRegistry`` close, bound with
+    ``partial``; like :func:`_park_publication` it parks the thread itself.
+    """
+    if any(threading.current_thread() is t for t in gated_threads):
+        entered.set()
+        assert release.wait(timeout=30), "registry close never released"
+    return False
+
+
+class StateLockRequest:
+    """Tell when a thread asks for ``STATE_LOCK`` from one function's own frame.
+
+    Run the racing call through :meth:`run` on its thread: a per-thread
+    profile hook sets ``reached`` at the ``c_call`` of the lock's
+    ``__enter__`` made by *code* (after *after* has returned, when
+    given), the moment the thread is about to block on a lock the test
+    holds.  Nothing is replaced and no source line is named.
+    """
+
+    def __init__(self, code: CodeType, after: CodeType | None = None) -> None:
+        self.code = code
+        self.after = after
+        self.reached = threading.Event()
+        self._after_returned = after is None
+
+    def run(self, target: Callable[..., object], *args: object) -> None:
+        """Call ``target(*args)`` on this thread with the hook installed."""
+        prior = sys.getprofile()
+        sys.setprofile(self._hook)
+        try:
+            target(*args)
+        finally:
+            sys.setprofile(prior)
+
+    def _hook(self, frame: FrameType, event: str, arg: object) -> None:
+        if event == "return" and frame.f_code is self.after:
+            self._after_returned = True
+        elif (
+            event == "c_call"
+            and self._after_returned
+            and frame.f_code is self.code
+            and getattr(arg, "__self__", None) is agent_state.STATE_LOCK
+        ):
+            sys.setprofile(None)
+            self.reached.set()
 
 
 class _ServerCase(unittest.TestCase):
-    """Real server + private tab registry."""
+    """Real server + private tab registry.
+
+    Every change is undone by a cleanup registered as it is made, so a
+    failing test unwinds too, in this order: gates opened and the
+    test's own threads joined, then the task workers (re-dispatched runs
+    included), then the backend states, the history database and the
+    temporary directory.
+    """
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-stale-undo-")
-        self._saved_db = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(_clear_agent_states)
+        self._earlier = set(threading.enumerate())
+        self.addCleanup(join_run_workers, self._earlier)
+        self._gates: list[threading.Event] = []
+        self._threads: list[threading.Thread] = []
+        self.addCleanup(self._unwind)
 
         self.server = AgentServer()
         self.server.use_private_tab_registry(Path(self.tmpdir) / "tabs.json")
@@ -81,33 +186,43 @@ class _ServerCase(unittest.TestCase):
         Path(self.work_dir).mkdir(parents=True, exist_ok=True)
         self.server.work_dir = self.work_dir
 
-    def tearDown(self) -> None:
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        _persistence._close_thread_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_db
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _unwind(self) -> None:
+        """Open every gate, then join every thread the test started (bounded)."""
+        for gate in self._gates:
+            gate.set()
+        deadline = time.monotonic() + 30
+        for thread in self._threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        alive = [t for t in self._threads if t.is_alive()]
+        assert not alive, f"test threads still alive: {alive}"
+
+    def _gate(self) -> threading.Event:
+        """Return a new release event that the test's cleanup sets in any case."""
+        gate = threading.Event()
+        self._gates.append(gate)
+        return gate
+
+    def _start(self, target: Callable[..., object], *args: object) -> threading.Thread:
+        """Start ``target(*args)`` on a daemon thread that the test's cleanup joins."""
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        self._threads.append(thread)
+        thread.start()
+        return thread
+
+    def _join(self, thread: threading.Thread, what: str, timeout: float = 15) -> None:
+        """Join *thread*; fail naming *what* when it is still running."""
+        thread.join(timeout=timeout)
+        self.assertFalse(thread.is_alive(), f"{what} wedged")
 
 
 class _Base(_ServerCase):
-    """Real server + private tab registry + stubbed LLM run."""
+    """Real server + private tab registry + a stand-in model that ends every run at once."""
 
     def setUp(self) -> None:
+        # Stopped last: the task workers are joined before their model goes away.
+        self.standin = StandInModelServer(PromptLog())
+        self.addCleanup(self.standin.stop)
         super().setUp()
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-
-        def stub_run(_agent: object, **kwargs: object) -> str:
-            return "success: true\nsummary: stub\n"
-
-        self._parent_class.run = stub_run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        super().tearDown()
 
     def _run_cmd(self, tab_id: str) -> dict[str, Any]:
         return {
@@ -117,89 +232,59 @@ class _Base(_ServerCase):
             "tabId": tab_id,
             "useWorktree": False,
             "autoCommit": False,
-            "model": "",
+            "model": STANDIN_MODEL,
+            "modelConfig": self.standin.model_config,
+            "classifyTasks": False,
         }
 
-    def _wait_for_task_end(self, tab_id: str, timeout: float = 15.0) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            with agent_state.STATE_LOCK:
-                state = agent_state.find_by_tab(tab_id)
-                done = state is None or (
-                    state.task_thread is None and not state.is_task_active
-                )
-            if done:
-                return
-            time.sleep(0.005)
-        raise AssertionError(f"task on {tab_id} never finished")
+    def _join_task_workers(self) -> None:
+        """Join every task worker this test started, its cleanup (tab retirement) included."""
+        join_run_workers(self._earlier)
 
-    def _park_run_inside_publication(
-        self, runner_holder: list[threading.Thread],
-    ) -> tuple[threading.Event, threading.Event]:
-        """Block the run thread inside its first ``tabs_state`` broadcast.
+    def _park_run_and_registry_close(
+        self, runner_holder: list[threading.Thread], gated_threads: list[threading.Thread],
+    ) -> tuple[threading.Event, threading.Event, threading.Event, threading.Event]:
+        """Park the run thread inside its publication and *gated_threads* at the registry close.
 
-        Only the RUN thread's first ``tabs_state`` blocks; every other
-        broadcast (from the test thread's close/resume, and the run's
-        own later events) passes through untouched.
+        Only the RUN thread's first ``tabs_state`` broadcast parks, at
+        its entry; every broadcast, that one included once released, is
+        the real one.  A listed thread parks at the entry of BOTH
+        ``close_tab`` and ``close_tab_if_generation``, so the same
+        schedule discriminates the pre-fix unconditional close and
+        exercises the fixed token-conditional close.  The three hooks
+        are on the real methods' code, in one :class:`Pauses` (the
+        helper holds one tool id); the test's cleanup removes them and
+        opens the gates.
+
+        Returns:
+            The publication's ``(entered, release)``, then the registry close's.
         """
-        entered = threading.Event()
-        release = threading.Event()
-        latched = threading.Event()
-        orig_broadcast = self.server.printer.broadcast
+        pub_entered, pub_release = threading.Event(), self._gate()
+        close_entered, close_release = threading.Event(), self._gate()
+        park_close = functools.partial(
+            _park_registry_close, gated_threads, close_entered, close_release,
+        )
+        self.enterContext(Pauses(
+            Pause(
+                JsonPrinter.broadcast.__code__,
+                functools.partial(_park_publication, runner_holder, pub_entered, pub_release),
+            ),
+            Pause(TabRegistry.close_tab.__code__, park_close),
+            Pause(TabRegistry.close_tab_if_generation.__code__, park_close),
+        ))
+        return pub_entered, pub_release, close_entered, close_release
 
-        def gating_broadcast(event: dict[str, Any]) -> None:
-            if (
-                event.get("type") == "tabs_state"
-                and runner_holder
-                and threading.current_thread() is runner_holder[0]
-                and not latched.is_set()
-            ):
-                latched.set()
-                entered.set()
-                assert release.wait(timeout=30), "publication never released"
+    def _run_thread(self, tab_id: str) -> threading.Thread:
+        """Return an unstarted thread for ``_cmd_run`` in *tab_id*, one the cleanup joins.
 
-        self.server.printer.broadcast = gating_broadcast  # type: ignore[assignment]
-        self._orig_broadcast = orig_broadcast
-        return entered, release
-
-    def _gate_registry_close(
-        self, gated_threads: list[threading.Thread],
-    ) -> tuple[threading.Event, threading.Event]:
-        """Park listed threads at the entry of the registry-close call.
-
-        Wraps BOTH ``close_tab`` and (when present, post-fix)
-        ``close_tab_if_generation`` so the same schedule discriminates
-        the pre-fix unconditional close and exercises the fixed
-        token-conditional close.  The wrappers delegate to the real
-        registry methods.
+        The caller starts it, after recording it wherever a gate needs
+        to recognize it.
         """
-        entered = threading.Event()
-        release = threading.Event()
-        reg = self.server.tab_registry
-
-        def park_if_gated() -> None:
-            if any(
-                threading.current_thread() is t for t in gated_threads
-            ):
-                entered.set()
-                assert release.wait(timeout=30), "registry close never released"
-
-        orig_close = reg.close_tab
-
-        def gated_close(tab_id: str, save: bool = True) -> int:
-            park_if_gated()
-            return orig_close(tab_id, save)
-
-        reg.close_tab = gated_close  # type: ignore[method-assign]
-
-        orig_cond = getattr(reg, "close_tab_if_generation", None)
-        if orig_cond is not None:
-            def gated_cond(tab_id: str, generation: int, save: bool = True) -> bool:
-                park_if_gated()
-                return bool(orig_cond(tab_id, generation, save))
-
-            reg.close_tab_if_generation = gated_cond  # type: ignore[method-assign]
-        return entered, release
+        thread = threading.Thread(
+            target=self.server._cmd_run, args=(self._run_cmd(tab_id),), daemon=True,
+        )
+        self._threads.append(thread)
+        return thread
 
 
 class TestStaleRunUndoVsResume(_Base):
@@ -216,17 +301,11 @@ class TestStaleRunUndoVsResume(_Base):
         """
         tab_id = "tab-stale-undo"
         runner_holder: list[threading.Thread] = []
-        pub_entered, pub_release = self._park_run_inside_publication(
-            runner_holder,
-        )
-        undo_entered, undo_release = self._gate_registry_close(
-            cast("list[threading.Thread]", runner_holder),
+        pub_entered, pub_release, undo_entered, undo_release = (
+            self._park_run_and_registry_close(runner_holder, runner_holder)
         )
 
-        runner = threading.Thread(
-            target=self.server._cmd_run, args=(self._run_cmd(tab_id),),
-            daemon=True,
-        )
+        runner = self._run_thread(tab_id)
         runner_holder.append(runner)
         runner.start()
         self.assertTrue(
@@ -257,9 +336,8 @@ class TestStaleRunUndoVsResume(_Base):
         # Step 4: the stale undo fires.  Post-fix it no-ops (the row
         # carries the resume's newer generation token).
         undo_release.set()
-        runner.join(timeout=15)
-        self.assertFalse(runner.is_alive(), "run dispatch wedged")
-        self._wait_for_task_end(tab_id)
+        self._join(runner, "run dispatch")
+        self._join_task_workers()
 
         self.assertTrue(
             self.server.tab_registry.has_tab(tab_id),
@@ -286,24 +364,19 @@ class TestStaleRunUndoVsResume(_Base):
         """
         tab_id = "tab-undo-no-reopen"
         runner_holder: list[threading.Thread] = []
-        pub_entered, pub_release = self._park_run_inside_publication(
-            runner_holder,
-        )
         closer_holder: list[threading.Thread] = []
-        close_entered, close_release = self._gate_registry_close(
-            cast("list[threading.Thread]", closer_holder),
+        pub_entered, pub_release, close_entered, close_release = (
+            self._park_run_and_registry_close(runner_holder, closer_holder)
         )
 
-        runner = threading.Thread(
-            target=self.server._cmd_run, args=(self._run_cmd(tab_id),),
-            daemon=True,
-        )
+        runner = self._run_thread(tab_id)
         runner_holder.append(runner)
         runner.start()
         self.assertTrue(pub_entered.wait(timeout=10))
         closer = threading.Thread(
             target=self.server._close_tab, args=(tab_id,), daemon=True,
         )
+        self._threads.append(closer)
         closer_holder.append(closer)
         closer.start()
         # The close marked the state and parked before its removal.
@@ -315,18 +388,16 @@ class TestStaleRunUndoVsResume(_Base):
         # The run resumes: it re-checks the flag (True) and its
         # conditional close finds ITS OWN token — the row is removed.
         pub_release.set()
-        runner.join(timeout=15)
-        self.assertFalse(runner.is_alive(), "run dispatch wedged")
+        self._join(runner, "run dispatch")
         self.assertFalse(self.server.tab_registry.has_tab(tab_id))
         # The parked close's own removal is now a no-op.
         close_release.set()
-        closer.join(timeout=10)
-        self.assertFalse(closer.is_alive(), "closeTab wedged")
+        self._join(closer, "closeTab")
         self.assertFalse(self.server.tab_registry.has_tab(tab_id))
-        self._wait_for_task_end(tab_id)
+        # The task's own cleanup retires the closed tab's state.
+        self._join_task_workers()
         with agent_state.STATE_LOCK:
-            state = agent_state.find_by_tab(tab_id)
-        self.assertTrue(state is None or state.frontend_closed)
+            self.assertIsNone(agent_state.find_by_tab(tab_id), "the closed tab was never retired")
 
 
 class TestRunCloseReopenSweep(_Base):
@@ -362,16 +433,8 @@ class TestRunCloseReopenSweep(_Base):
                 time.sleep(((jitter + 7) % 20) * 0.0002)
                 self.server._replay_session(f"sweep-chat-{tab}", tab)
 
-            threads = [
-                threading.Thread(target=fn, daemon=True)
-                for fn in (do_run, do_close, do_reopen)
-            ]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=20)
-            self.assertFalse(any(t.is_alive() for t in threads))
-            self._wait_for_task_end(tab_id)
+            self.assertEqual(run_workers([do_run, do_close, do_reopen], timeout=20), [])
+            self._join_task_workers()
             with agent_state.STATE_LOCK:
                 state = agent_state.find_by_tab(tab_id)
                 state_open = (
@@ -409,12 +472,13 @@ class TestStopDuringDisplacement(_ServerCase):
                 sys.setprofile(None)
                 inject_stop(threading.current_thread())
 
+        prior = sys.getprofile()
         sys.setprofile(stop_after_the_removal)
         try:
             with self.assertRaises(KeyboardInterrupt):
                 server._registry_update_tab("tab", chat_id="chat")
         finally:
-            sys.setprofile(None)
+            sys.setprofile(prior)
         rows = [(row["tabId"], row["chatId"]) for row in server.tab_registry.snapshot()]
         self.assertEqual(rows, [("tab", "chat")])
         self.assertNotIn("other", server._tab_chat_views)
@@ -480,14 +544,17 @@ class TestReplayedClose(_ServerCase):
         server, tab = self.server, "tab-close-under-way"
         close = {"type": "closeTab", "tabId": tab, "ack": "page1:cookie-4"}
         server._registry_update_tab(tab, chat_id="chat", create=True)
-        closing = threading.Thread(target=server._cmd_close_tab, args=(dict(close),))
+        # Positive signal: the close has looked its decision up and is
+        # asking for the lock, held here, from ``_close_tab``.
+        request = StateLockRequest(
+            AgentServer._close_tab.__code__, after=TabRegistry.close_decided.__code__,
+        )
         with agent_state.STATE_LOCK:
-            closing.start()
-            closing.join(0.5)  # it waits for the lock
+            closing = self._start(request.run, server._cmd_close_tab, dict(close))
+            self.assertTrue(request.reached.wait(30), "the close never asked for STATE_LOCK")
             server.tab_registry.open_tab("another-tab")
             restarted = self._restarted()
-        closing.join(30)
-        self.assertFalse(closing.is_alive())
+        self._join(closing, "closeTab", timeout=30)
         restarted._cmd_close_tab(dict(close))
         self.assertFalse(restarted.tab_registry.has_tab(tab), "the close sent again closed nothing")
 

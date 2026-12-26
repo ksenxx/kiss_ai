@@ -14,6 +14,7 @@ it does not care about the post itself.
 
 from __future__ import annotations
 
+import functools
 import json
 import socket
 import threading
@@ -21,19 +22,34 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def unroutable_base_url() -> str:
-    """Return a ``http://127.0.0.1:<port>`` URL nothing is listening on.
+@functools.cache
+def _refusing_connection() -> tuple[socket.socket, socket.socket]:
+    """An established loopback connection kept for the whole process.
 
-    Binds an ephemeral port and immediately closes it, so a subsequent
-    connection attempt is refused instantly.  Used by tests that enable
-    tunneling but do not assert on the ntfy post: the server's posting
-    path swallows the connection error, and the real https://ntfy.sh is
-    never contacted.
+    The technique of ``kiss.tests.conftest.refusing_port``: a SYN from any
+    other peer to the holder's port matches neither the connection nor a
+    listener and is refused at once, and while the port is in use no other
+    test's ``bind(0)`` is handed it (a bound-then-closed port would be).
     """
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port: int = s.getsockname()[1]
-    return f"http://127.0.0.1:{port}"
+    anchor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    anchor.bind(("127.0.0.1", 0))
+    anchor.listen(1)
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    holder.bind(("127.0.0.1", 0))
+    holder.connect(anchor.getsockname())
+    return anchor, holder
+
+
+def unroutable_base_url() -> str:
+    """Return a ``http://127.0.0.1:<port>`` URL whose connections are refused.
+
+    The port stays refusing for the life of the process, so a publication
+    and its later retries all fail.  Used by tests that enable tunneling
+    but do not assert on the ntfy post: the server's posting path
+    swallows the connection error, and the real https://ntfy.sh is never
+    contacted.
+    """
+    return f"http://127.0.0.1:{_refusing_connection()[1].getsockname()[1]}"
 
 
 class NtfyHandler(BaseHTTPRequestHandler):
@@ -46,6 +62,8 @@ class NtfyHandler(BaseHTTPRequestHandler):
     ``POST /{topic}`` appends the request body to the topic's cache,
     stamped with the current time.
     """
+
+    timeout = 10  # a client that never finishes its request frees the handler thread
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
@@ -106,6 +124,9 @@ class NtfyServerContext:
 
     def __init__(self) -> None:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), NtfyHandler)
+        # The connection ``select`` announced may be gone when the serving loop
+        # accepts it; an accept with no deadline would then block ``shutdown``.
+        self.server.socket.settimeout(0.5)
         self.server.messages = {}  # type: ignore[attr-defined]
         self.server.posts = []  # type: ignore[attr-defined]
         self.thread = threading.Thread(

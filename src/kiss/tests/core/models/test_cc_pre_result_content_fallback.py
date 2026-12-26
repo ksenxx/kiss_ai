@@ -17,90 +17,15 @@ never sees the tool calls.
 """
 
 import json
-import os
-import subprocess
-from typing import Any
+from pathlib import Path
 
-from kiss.core.models.claude_code_model import ClaudeCodeModel
-
-
-class _FakeStdout:
-    def __init__(self, data: str) -> None:
-        self._lines = data.splitlines(keepends=True)
-        self._pos = 0
-
-    def __iter__(self) -> "_FakeStdout":
-        return self
-
-    def __next__(self) -> str:
-        if self._pos >= len(self._lines):
-            raise StopIteration
-        line = self._lines[self._pos]
-        self._pos += 1
-        return line
-
-    def read(self) -> str:
-        rest = "".join(self._lines[self._pos:])
-        self._pos = len(self._lines)
-        return rest
-
-    def close(self) -> None:
-        pass
-
-
-def _build_fake_popen_class(events: list[dict[str, Any]]) -> type:
-    """Build a FakePopen class that returns the given events as stdout."""
-    stream_data = "\n".join(json.dumps(e) for e in events) + "\n"
-
-    class FakePopen:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self.returncode = 0
-            # No OS process backs this fake; pid 0 never names one, so
-            # _CLIProcess.close() on Windows gets ProcessLookupError from
-            # kill_process_group instead of taskkill-ing a stranger.
-            self.pid = 0
-            self.stdin = open(os.devnull, "wb")
-            self.stdout = _FakeStdout(stream_data)
-            self.stderr = _FakeStdout("")
-            self._terminated = False
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-        def poll(self) -> int | None:
-            return 0 if self._terminated else None
-
-        def terminate(self) -> None:
-            self._terminated = True
-
-        def kill(self) -> None:
-            self._terminated = True
-
-    return FakePopen
-
-
-def _run_with_events(
-    events: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], str, ClaudeCodeModel]:
-    """Run generate_and_process_with_tools with fake CLI events."""
-    m = ClaudeCodeModel("cc/opus")
-    m.initialize("test")
-    fake_popen = _build_fake_popen_class(events)
-    original_popen = subprocess.Popen
-    subprocess.Popen = fake_popen  # type: ignore[assignment,misc]
-    try:
-        function_calls, content, _ = m.generate_and_process_with_tools(
-            {"go_to_url": lambda url: "ok", "Bash": lambda command: "ok"}
-        )
-    finally:
-        subprocess.Popen = original_popen  # type: ignore[assignment,misc]
-    return function_calls, content, m
+from kiss.tests.core.models.conftest import run_tool_turn
 
 
 class TestPreResultContentFallback:
     """Tool calls must be recovered from pre-result content when result is empty."""
 
-    def test_result_event_empty_but_text_deltas_have_tool_calls(self) -> None:
+    def test_result_event_empty_but_text_deltas_have_tool_calls(self, fake_claude: Path) -> None:
         """Tool calls in text deltas are extracted even when result event is empty.
 
         The early-stop mechanism terminates the CLI as soon as the first
@@ -124,7 +49,7 @@ class TestPreResultContentFallback:
             {"type": "result", "result": "", "usage": {"input_tokens": 10, "output_tokens": 10}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert content == tool_json
         assert len(function_calls) == 1
@@ -132,7 +57,7 @@ class TestPreResultContentFallback:
         assert function_calls[0]["arguments"] == {"url": "https://example.com"}
         assert m._stopped_for_tool_calls is True
 
-    def test_result_event_strips_tool_calls_json(self) -> None:
+    def test_result_event_strips_tool_calls_json(self, fake_claude: Path) -> None:
         """Early-stop captures tool calls even when result would strip them.
 
         The early-stop mechanism terminates the CLI as soon as the first
@@ -158,7 +83,7 @@ class TestPreResultContentFallback:
              "usage": {"input_tokens": 10, "output_tokens": 10}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert content == full_text
         assert len(function_calls) == 1
@@ -166,7 +91,7 @@ class TestPreResultContentFallback:
         assert function_calls[0]["arguments"] == {"command": "ls -la"}
         assert m._stopped_for_tool_calls is True
 
-    def test_result_matches_content_normal_case(self) -> None:
+    def test_result_matches_content_normal_case(self, fake_claude: Path) -> None:
         """Early-stop captures tool calls; result event is never processed."""
         tool_json = json.dumps(
             {"tool_calls": [{"name": "Bash", "arguments": {"command": "pwd"}}]}
@@ -186,14 +111,14 @@ class TestPreResultContentFallback:
              "usage": {"input_tokens": 10, "output_tokens": 10}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert content == tool_json
         assert len(function_calls) == 1
         assert function_calls[0]["name"] == "Bash"
         assert m._stopped_for_tool_calls is True
 
-    def test_no_result_event_uses_accumulated_content(self) -> None:
+    def test_no_result_event_uses_accumulated_content(self, fake_claude: Path) -> None:
         """Tool calls extracted even when there is no result event."""
         tool_json = json.dumps(
             {"tool_calls": [{"name": "go_to_url", "arguments": {"url": "https://test.com"}}]}
@@ -211,13 +136,13 @@ class TestPreResultContentFallback:
             {"type": "stream_event", "event": {"type": "content_block_stop"}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert len(function_calls) == 1
         assert function_calls[0]["name"] == "go_to_url"
         assert m._stopped_for_tool_calls is True
 
-    def test_thinking_fallback_still_works(self) -> None:
+    def test_thinking_fallback_still_works(self, fake_claude: Path) -> None:
         """Thinking block fallback works even when pre-result is empty."""
         tool_json = json.dumps(
             {"tool_calls": [{"name": "Bash", "arguments": {"command": "echo hi"}}]}
@@ -236,14 +161,14 @@ class TestPreResultContentFallback:
             {"type": "result", "result": "", "usage": {"input_tokens": 10, "output_tokens": 10}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert content == ""
         assert len(function_calls) == 1
         assert function_calls[0]["name"] == "Bash"
         assert "tool_calls" in m._last_thinking_content
 
-    def test_combined_empty_result_and_thinking(self) -> None:
+    def test_combined_empty_result_and_thinking(self, fake_claude: Path) -> None:
         """The text block's tool calls win over the thinking block's.
 
         Thinking has tool calls and text deltas also have tool calls.
@@ -280,7 +205,7 @@ class TestPreResultContentFallback:
             {"type": "result", "result": "", "usage": {"input_tokens": 10, "output_tokens": 10}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert [fc["name"] for fc in function_calls] == ["go_to_url"]
         assert m._stopped_for_tool_calls is True

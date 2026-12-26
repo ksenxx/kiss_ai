@@ -25,11 +25,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -37,6 +35,7 @@ from pathlib import Path
 import pytest
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar.db_files import events_schema
 from kiss.agents.sorcar.mcp_servers import (
     FileTokenStorage,
     MCPManager,
@@ -47,38 +46,19 @@ from kiss.agents.sorcar.mcp_servers import (
     make_mcp_tools,
 )
 from kiss.agents.sorcar.persistence import _add_task
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 from kiss.tests.conftest import posix_only
-from kiss.tests.persistence_helpers import close_db
 
 
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestFailedBatchJournal(_TempDbTestBase):
+class TestFailedBatchJournal(TempDbTestBase):
     """G2-R01: permanently unwritable batches land in the sidecar."""
 
     def test_exhausted_retries_preserve_events_in_sidecar(self) -> None:
         task_id, _ = _add_task("journal target")
         db = th._get_db()
         # A real schema-level rejection: every INSERT into events fails.
-        db.execute(
-            "CREATE TRIGGER reject_events BEFORE INSERT ON events "
+        db.execute(  # a trigger lives in the file of its table
+            f"CREATE TRIGGER {events_schema(db)}.reject_events BEFORE INSERT ON events "
             "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
         )
         batch = [(task_id, json.dumps({"type": "t"}), time.time(),
@@ -127,15 +107,20 @@ class TestWindowsCompatibility:
         work_dir = tmp_path / "project"
         work_dir.mkdir()
         env = dict(os.environ)
-        env["PYTHONPATH"] = str(shim)
+        # The shim first; the caller's path stays, so that the sources under test are imported.
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(shim), env.get("PYTHONPATH")]))
         env["KISS_HOME"] = str(tmp_path / ".kisshome")
+        # The shim fakes Windows for this module only: sys.platform still
+        # says POSIX, so the private package (which picks fcntl by platform)
+        # is left out, as the released code runs without it.
+        env["KISS_SINGULARITY"] = "0"
         proc = subprocess.run(
             [sys.executable, "-c", (
                 "from kiss.agents.sorcar.mcp_servers import ("
-                "MCPServerConfig, save_mcp_server, load_mcp_servers)\n"
+                "MCPServerConfig, add_mcp_server, load_mcp_servers)\n"
                 f"wd = {str(work_dir)!r}\n"
-                "save_mcp_server(MCPServerConfig(name='winsrv', "
-                "command='echo'), 'project', wd)\n"
+                "add_mcp_server(MCPServerConfig(name='winsrv', "
+                "command='echo'), wd)\n"
                 "assert 'winsrv' in load_mcp_servers(wd)\n"
                 "print('WINDOWS-OK')\n"
             )],
@@ -226,41 +211,19 @@ if __name__ == "__main__":
 
 
 @pytest.fixture
-def real_stdin(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> Iterator[None]:
-    """Give ``sys.stdin`` (and the MCP errlog) a real file descriptor.
-
-    Same environment plumbing as in ``test_sorcar_mcp.py``: pytest's
-    captured std streams have no ``fileno()``, which the MCP stdio
-    transport requires to spawn the real server subprocess.
-    """
-    # ``os.devnull`` has a real descriptor on every platform (Windows has
-    # no pty) and nothing reads stdin while the client talks to the child.
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-
-    from mcp.client.stdio import stdio_client
-
-    wrapped = stdio_client.__wrapped__  # type: ignore[attr-defined]
-    monkeypatch.setattr(wrapped, "__defaults__", (errlog,))
+def mcp_session(real_stdin: object) -> Iterator[None]:
+    """Stop real MCP children before the shared stdio fixture closes its files."""
     try:
         yield
     finally:
-        # The server the test started lives until the manager stops it,
-        # and writes to the errlog until then.
         MCPManager.instance().shutdown()
-        errlog.close()
-        stdin_stream.close()
 
 
 class TestBuiltinNameCollision:
     """G2-R08: MCP tools never steal a built-in agent tool's name."""
 
     def test_builtin_collision_gets_suffix(
-        self, tmp_path: Path, real_stdin: object,
+        self, tmp_path: Path, mcp_session: object,
     ) -> None:
         work_dir = tmp_path / "project"
         (work_dir / ".kiss").mkdir(parents=True)

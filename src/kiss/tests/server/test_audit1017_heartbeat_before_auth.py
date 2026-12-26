@@ -86,8 +86,12 @@ class TestDaemonHeartbeatsOnlyAuthenticatedSockets(TestCase):
             self.loop_thread.join(timeout=30)
             self.loop.close()
 
+    def _ping_every_client(self) -> int:
+        """Run one watchdog ping round on the daemon's loop to its end; return the pings run."""
+        return asyncio.run_coroutine_threadsafe(_ping_round(self.server), self.loop).result(30)
+
     def test_first_frame_after_a_late_auth_is_auth_ok(self) -> None:
-        """Several watchdog ticks pass before ``auth``; the handshake's answers still come first.
+        """A watchdog ping round ends before ``auth``; the handshake's answers still come first.
 
         The socket is a registered machine's link, dialled by hand:
         the daemon's answer to its hello is the first frame, the
@@ -99,7 +103,10 @@ class TestDaemonHeartbeatsOnlyAuthenticatedSockets(TestCase):
         assert endpoint is not None
         ctx = local_endpoint.client_ssl_context(endpoint)
         with ws_connect(endpoint.url, ssl=ctx, max_queue=None) as ws:
-            time.sleep(WATCHDOG_INTERVAL * 8)
+            # The socket is open on the daemon's side too: a round of the
+            # watchdog's pings run to its end now includes it, the moment
+            # the pre-fix daemon queued its heartbeat ahead of ``auth_ok``.
+            self.assertGreater(self._ping_every_client(), 0)
             hello, kem = machine_channel.new_hello("late", key.public)
             ws.send(json.dumps({"type": "auth", "machine": hello.fields()}))
             answer = json.loads(ws.recv(timeout=5))
@@ -116,9 +123,19 @@ class TestDaemonHeartbeatsOnlyAuthenticatedSockets(TestCase):
             deadline = time.monotonic() + 5
             frame: dict = {}
             while frame != {"type": "heartbeat"}:
-                sealed = ws.recv(timeout=max(deadline - time.monotonic(), 0.01))
-                frame = json.loads(channel.open(sealed))
-            self.assertEqual(frame, {"type": "heartbeat"})
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, "no heartbeat within 5 s of auth_ok")
+                frame = json.loads(channel.open(ws.recv(timeout=remaining)))
+
+
+async def _ping_round(server: RemoteAccessServer) -> int:
+    """Run :meth:`_watchdog_ping_clients` once and wait (10 s at most) for every ping it holds."""
+    await server._watchdog_ping_clients()
+    pings = list(server._ping_tasks.values())
+    if pings:
+        _, pending = await asyncio.wait(pings, timeout=10)
+        assert not pending, "a ping of the round did not end"
+    return len(pings)
 
 
 async def _legacy_daemon(ws: ServerConnection) -> None:

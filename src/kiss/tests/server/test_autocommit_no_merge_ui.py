@@ -20,27 +20,36 @@ without the user having decided anything about it:
 Neither may merge the work into the user's branch behind their back,
 destroy it, present a live task's half-written tree, or leave a stale
 ownership claim on the tab.  Every test drives the real
-:class:`AgentServer` command handlers against a real git repository;
-only the LLM call is replaced by a deterministic stub that creates the
-worktree exactly as the real agent's tool call would.
+:class:`AgentServer` command handlers against a real git repository.
+The model is a scripted local endpoint: the real agent creates the
+worktree and writes its file through its own tools, and every event is
+recorded by a real :class:`JsonPrinter`.
 """
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 import threading
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import kiss.agents.sorcar.persistence as _persistence
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core.tool_interrupt import ToolCallInterrupted
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import init_repo, kiss_wt_branches, run_git
+from kiss.tests.server.conftest import kiss_wt_branches, run_git
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    IsolatedKissHome,
+    OfflineFastModel,
+    StandInModelServer,
+    TaskCapturePrinter,
+    request_text,
+    tool_call_response,
+)
+from kiss.tests.server.pause import Pause, on_thread, stop_once
 from kiss.tests.server.worktree_helpers import worktree_changed_files
 
 #: Events of the removed hunk-by-hunk diff/merge UI; must never reappear.
@@ -51,22 +60,21 @@ WORKTREE_PROMPT_EVENT = "worktree_done"
 
 
 class _Base(unittest.TestCase):
-    """A real git repo, an isolated persistence DB and a real server."""
+    """A real git repo, an isolated home and history DB, a scripted local model, a real server."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-resume-retire-")
-        self.repo = str(Path(self.tmpdir) / "repo")
-        Path(self.repo).mkdir(parents=True, exist_ok=True)
-        init_repo(self.repo)
-
-        self._saved_db = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
+        # Each step's undo is registered as it is acquired: a later step
+        # that raises still has the earlier ones undone, last first.
+        self.home = IsolatedKissHome(prefix="kiss-resume-retire-")
+        self.addCleanup(self.home.cleanup)
+        self.tmpdir = str(self.home.tmpdir)
+        self.repo = str(self.home.repo)
+        self.home.write_config(max_budget=5.0, use_web_browser=False)
+        self.enterContext(OfflineFastModel())
+        self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
+        # Per task prompt: how many model calls have been answered.
+        self.calls: dict[str, int] = {}
 
         # A hooks dir whose pre-commit always fails, so a test can make
         # `git commit` be refused exactly as a real rejecting hook does.
@@ -76,25 +84,13 @@ class _Base(unittest.TestCase):
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
 
-        self.server = AgentServer()
+        self.printer = TaskCapturePrinter()
+        self.server = AgentServer(printer=self.printer)
         self.server.work_dir = self.repo
-        self.events: list[dict[str, Any]] = []
-        printer = self.server.printer
+        self.addCleanup(self._discard_pending_worktrees)
 
-        def capture(event: dict[str, Any]) -> None:
-            ev = printer._inject_task_id(event)
-            with printer._lock:
-                printer._record_event(ev)
-            printer._persist_event(ev)
-            self.events.append(ev)
-
-        printer.broadcast = capture  # type: ignore[assignment]
-
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
+    def _discard_pending_worktrees(self) -> None:
+        """Discard every worktree a test left pending and empty the registry."""
         for state in agent_state.snapshot():
             if state.agent is not None and state.agent._wt_pending:
                 try:
@@ -102,29 +98,36 @@ class _Base(unittest.TestCase):
                 except Exception:  # pragma: no cover — cleanup best-effort
                     pass
         agent_state.agent_states.clear()
-        _persistence._close_thread_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_db
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     # -- helpers ---------------------------------------------------
 
-    def _patch_run(self, filename: str | None = "agent_out.txt") -> None:
-        """Make the agent isolate itself in a worktree, write *filename*
-        there and succeed without ``commit_and_merge``."""
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Script one task: ``create_worktree``, write the file, finish.
 
-        def stub_run(_agent: object, **kwargs: object) -> str:
-            agent = cast(ChatSorcarAgent, _agent)
-            agent._enter_work_dir(str(kwargs.get("work_dir") or ""))
-            message = agent.create_worktree()
-            assert agent._wt_pending, message
-            if filename is not None:
-                (Path(agent.work_dir) / filename).write_text("agent output\n")
-            return "success: true\nsummary: stub\n"
-
-        self._parent_class.run = stub_run
+        The prompt ``TASK: write <name>`` or ``TASK: fail <name>`` makes
+        the agent create a worktree and write ``<name>`` into it with its
+        Bash tool.  It never calls ``commit_and_merge``, so the worktree
+        stays pending: ``write`` finishes with success (the worktree gate
+        refuses the first ``finish``, the second ends the task) and
+        ``fail`` reports that the task failed.
+        """
+        text = request_text(request)
+        # The chat history carries earlier prompts: the latest decides.
+        marker = text.rsplit("TASK:", 1)[1].split("\n", 1)[0].strip()
+        n = self.calls.get(marker, 0)
+        self.calls[marker] = n + 1
+        verdict, filename = marker.split(" ", 1)
+        if n == 0:
+            return tool_call_response("create_worktree", {})
+        if n == 1:
+            return tool_call_response("Bash", {
+                "command": f"printf 'agent output\\n' > {filename}",
+                "description": f"write {filename}",
+            })
+        return tool_call_response("finish", {
+            "success": "true" if verdict == "write" else "false",
+            "summary_in_html": f"{verdict} {filename}",
+        })
 
     def _tab(self, tab_id: str) -> agent_state.AgentState:
         """Return the registered agent state for *tab_id* (must exist)."""
@@ -132,27 +135,41 @@ class _Base(unittest.TestCase):
         assert state is not None, f"no agent state registered for {tab_id!r}"
         return state
 
-    def _run_task(self, tab_id: str) -> None:
+    def _run_task(
+        self, tab_id: str, filename: str = "agent_out.txt", *, success: bool = True,
+    ) -> None:
+        """Run a real task on *tab_id*, on this thread: it returns once the task has ended.
+
+        The agent isolates itself in a worktree, writes *filename* there
+        and finishes without ``commit_and_merge``, reporting *success*
+        (False: the task failed).
+        """
+        verdict = "write" if success else "fail"
         self.server._run_task({
-            "prompt": "make a change",
+            "type": "run",
+            "prompt": f"TASK: {verdict} {filename}",
             "workDir": self.repo,
             "tabId": tab_id,
-            "model": "",
+            "model": STANDIN_MODEL,
+            "modelConfig": self.standin.model_config,
+            "isParallel": False,
+            "useWebTools": False,
+            "classifyTasks": False,
+            "maxBudget": 5.0,
         })
-        # In production the run's worker thread dies when `_run_task`
-        # returns, so `AgentState.thread_alive()` reads False.  A direct
-        # synchronous call leaves the *test* thread installed as
-        # `task_thread` (the run's `finally` looks the state up by the
-        # pre-rekey `_state_key` and misses it), which would keep the
-        # state `busy()` forever.  Reproduce the post-run idle state.
-        with agent_state.STATE_LOCK:
-            state = agent_state.find_by_tab(tab_id)
-            if state is not None and state.task_thread is threading.current_thread():
-                state.task_thread = None
-                state.is_task_active = False
+        state = self._tab(tab_id)
+        assert state.task_thread is None and not state.is_task_active, (
+            "a finished run must leave its tab idle"
+        )
+        wt_dir = state.agent._wt_dir if state.agent is not None else None
+        assert wt_dir is not None and (wt_dir / filename).read_text() == "agent output\n", (
+            f"the scripted task did not write {filename!r} into a worktree: {self._types()}"
+        )
+        result = self.printer.events_of_type("result")[-1]
+        assert result.get("success") is success, result
 
     def _types(self) -> list[str]:
-        return [str(e.get("type", "")) for e in self.events]
+        return [str(e.get("type", "")) for e in list(self.printer.captured)]
 
     def _latest_row(self) -> dict[str, Any]:
         rows = _persistence._load_history(limit=10)
@@ -178,7 +195,6 @@ class TestResumePresentsThePendingWorktree(_Base):
         it would strand the work with no way to act on it.
         """
         tab_id = "tab-unmerged"
-        self._patch_run()
         self._run_task(tab_id)
 
         tab = self._tab(tab_id)
@@ -189,7 +205,7 @@ class TestResumePresentsThePendingWorktree(_Base):
         )
 
         row = self._latest_row()
-        self.events.clear()
+        self.printer.clear()
         self._resume(tab_id, str(row["chat_id"]), str(row["id"]))
 
         types = self._types()
@@ -217,16 +233,14 @@ class TestResumeRefusesUnsafeState(_Base):
         branch rather than finalize it.
         """
         tab_id = "tab-failed"
-        self._patch_run()
-        self._run_task(tab_id)
+        self._run_task(tab_id, success=False)
 
         tab = self._tab(tab_id)
         agent = tab.agent
         assert agent is not None and agent._wt_pending
-        # Exactly what a failed/stopped task leaves behind.
 
         row = self._latest_row()
-        self.events.clear()
+        self.printer.clear()
         self._resume(tab_id, str(row["chat_id"]), str(row["id"]))
 
         assert kiss_wt_branches(self.repo), (
@@ -238,10 +252,12 @@ class TestResumeRefusesUnsafeState(_Base):
             "tree — the exact data-loss this guard prevents"
         )
         types = self._types()
-        assert any(t in types for t in (*MERGE_UI_EVENTS, WORKTREE_PROMPT_EVENT)), (
+        assert WORKTREE_PROMPT_EVENT in types, (
             f"the branch was neither merged nor offered to the user, so "
             f"it is now stranded with no way to act on it: {types}"
         )
+        for ui_event in MERGE_UI_EVENTS:
+            assert ui_event not in types, f"the removed merge UI reappeared: {types}"
 
     def test_running_task_worktree_is_left_alone(self) -> None:
         """A history click must not touch a live task's worktree.
@@ -257,7 +273,6 @@ class TestResumeRefusesUnsafeState(_Base):
         would make the task's own post-run presentation refuse.
         """
         tab_id = "tab-live"
-        self._patch_run()
         self._run_task(tab_id)
 
         tab = self._tab(tab_id)
@@ -268,7 +283,7 @@ class TestResumeRefusesUnsafeState(_Base):
 
         tab.is_task_active = True
         row = self._latest_row()
-        self.events.clear()
+        self.printer.clear()
         try:
             self._resume(tab_id, str(row["chat_id"]), str(row["id"]))
         finally:
@@ -301,13 +316,12 @@ class TestResumeRefusesUnsafeState(_Base):
         """The live-task no-op must also cover the discard path.
 
         A task that has not written anything yet has an EMPTY worktree,
-        and ``_present_pending_worktree`` auto-discards an empty branch
-        (``discard_if_empty`` defaults to True), so a resume that got
+        and ``_present_pending_worktree`` auto-discards an empty branch,
+        so a resume that got
         that far would delete the branch underneath the agent mid-task.
         Only a complete no-op is safe.
         """
         tab_id = "tab-live-empty"
-        self._patch_run()
         self._run_task(tab_id)
 
         tab = self._tab(tab_id)
@@ -331,7 +345,7 @@ class TestResumeRefusesUnsafeState(_Base):
 
         tab.is_task_active = True
         row = self._latest_row()
-        self.events.clear()
+        self.printer.clear()
         try:
             self._resume(tab_id, str(row["chat_id"]), str(row["id"]))
         finally:
@@ -369,7 +383,6 @@ class TestResumeRefusesUnsafeState(_Base):
         busy, instead of by reading the two flags directly.
         """
         tab_id = "tab-submitting"
-        self._patch_run()
         self._run_task(tab_id)
 
         tab = self._tab(tab_id)
@@ -389,7 +402,7 @@ class TestResumeRefusesUnsafeState(_Base):
             "the thread must not have been started yet"
         )
         row = self._latest_row()
-        self.events.clear()
+        self.printer.clear()
         try:
             self._resume(tab_id, str(row["chat_id"]), str(row["id"]))
         finally:
@@ -429,18 +442,15 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         not a decision about the old task's work.
         """
         tab_id = "tab-next-task"
-        self._patch_run()
-        self._run_task(tab_id)
+        self._run_task(tab_id, success=False)
 
         tab = self._tab(tab_id)
         agent = tab.agent
         assert agent is not None and agent._wt_pending
-        # Exactly what a failed or stopped task leaves behind.
         parked = list(kiss_wt_branches(self.repo))
         assert parked, "the stopped task should have left a branch"
 
-        self._patch_run(filename="second_out.txt")
-        self._run_task(tab_id)
+        self._run_task(tab_id, "second_out.txt")
 
         assert not Path(self.repo, "agent_out.txt").exists(), (
             "starting a new task published the previous task's "
@@ -462,8 +472,7 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         chat published its half-written work just the same.
         """
         tab_id = "tab-new-chat"
-        self._patch_run()
-        self._run_task(tab_id)
+        self._run_task(tab_id, success=False)
 
         tab = self._tab(tab_id)
         agent = tab.agent
@@ -484,51 +493,6 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
                 f"chat; its work is unrecoverable: {surviving}"
             )
 
-    def test_a_stranded_worktree_directory_is_reported_to_the_user(
-        self,
-    ) -> None:
-        """Preserved work the agent could not commit must be announced.
-
-        When the commit inside a preserved worktree is refused — a
-        pre-commit hook is the usual culprit — the directory is kept so
-        nothing is lost, but the user is the only one who can act on
-        it.  Writing that to the log alone strands the work invisibly;
-        the preserve path must surface it through the ``warning`` event.
-        """
-        tab_id = "tab-stranded"
-        self._patch_run()
-        self._run_task(tab_id)
-
-        tab = self._tab(tab_id)
-        agent = tab.agent
-        assert agent is not None and agent._wt_pending
-
-        # A change the worktree cannot commit: `commit_all` is refused
-        # exactly as a rejecting pre-commit hook would refuse it.
-        wt_dir = agent._wt_dir
-        assert wt_dir is not None
-        (wt_dir / "uncommittable.txt").write_text("rejected by the hook\n")
-        run_git(str(wt_dir), "config", "core.hooksPath", str(self.hooks))
-
-        self.events.clear()
-        agent.printer = self.server.printer  # type: ignore[attr-defined]
-        assert agent._retire_previous_worktree()
-        agent._flush_warnings(self.server.printer)
-
-        warnings = [
-            str(e.get("message", ""))
-            for e in self.events
-            if e.get("type") == "warning"
-        ]
-        assert warnings, (
-            f"the stranded worktree was never reported to the user; "
-            f"only these events were sent: {self._types()}"
-        )
-        assert any(str(wt_dir) in w for w in warnings), (
-            f"the warning must name the directory holding the work so "
-            f"the user can recover it: {warnings}"
-        )
-
     def _strand_the_worktree(self, tab_id: str) -> Path:
         """Park a pending worktree holding work that cannot be committed.
 
@@ -544,7 +508,6 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         Returns:
             The worktree directory that must survive and be named.
         """
-        self._patch_run()
         self._run_task(tab_id)
         agent = self._tab(tab_id).agent
         assert agent is not None and agent._wt_pending
@@ -555,11 +518,7 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         return wt_dir
 
     def _warnings(self) -> list[str]:
-        return [
-            str(e.get("message", ""))
-            for e in self.events
-            if e.get("type") == "warning"
-        ]
+        return [str(e.get("message", "")) for e in self.printer.events_of_type("warning")]
 
     def test_closing_a_tab_reports_work_it_could_not_commit(self) -> None:
         """Closing the tab is the last chance to say where the work is.
@@ -574,7 +533,7 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         tab_id = "tab-closed"
         wt_dir = self._strand_the_worktree(tab_id)
 
-        self.events.clear()
+        self.printer.clear()
         self.server._handle_command({"type": "closeTab", "tabId": tab_id})
 
         assert wt_dir.exists(), (
@@ -607,12 +566,15 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         assert agent is not None
         branch = agent._wt_branch
 
-        self.events.clear()
-        agent._retire_previous_worktree()
+        self.printer.clear()
+        assert agent._retire_previous_worktree()
         agent._flush_warnings(self.server.printer)
 
         warnings = self._warnings()
-        assert warnings, "the refused commit was never reported"
+        assert warnings, (
+            f"the stranded worktree was never reported to the user; "
+            f"only these events were sent: {self._types()}"
+        )
         assert not any("was committed to branch" in w for w in warnings), (
             f"the user was told the work is committed on {branch!r}, but "
             f"the commit was refused and the branch does not carry it: "
@@ -640,32 +602,25 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         a directory path that no longer exists.
         """
         tab_id = "tab-stale-warning"
-        self._patch_run()
         self._run_task(tab_id)
         agent = self._tab(tab_id).agent
         assert agent is not None and agent._wt_pending
 
-        # A previous worktree's warning that a failing broadcast put
-        # back into the slot — exactly what `_flush_warnings` does.
+        # A previous worktree's warning still in the slot, where a
+        # `_flush_warnings` whose broadcast raised puts it back.
         stale_dir = Path(self.tmpdir) / "an-older-worktree"
         agent.add_warning(
             f"Branch 'kiss/wt-older' still has uncommitted changes. Its "
             f"worktree directory {stale_dir} was kept."
         )
-
-        class _BrokenPrinter:
-            def broadcast(self, event: dict[str, Any]) -> None:
-                raise RuntimeError("websocket is gone")
-
-        agent._flush_warnings(_BrokenPrinter())
         with agent._warning_lock:
             assert agent._merge_conflict_warning is not None, (
-                "the fixture must leave a restored stale warning behind"
+                "the fixture must leave a stale warning behind"
             )
 
         # This worktree's own commit succeeds: no hook is installed.
         branch = agent._wt_branch
-        self.events.clear()
+        self.printer.clear()
         agent._retire_previous_worktree()
         agent._flush_warnings(self.server.printer)
 
@@ -697,7 +652,6 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         sentence would be fiction.
         """
         tab_id = "tab-nothing-pending"
-        self._patch_run()
         self._run_task(tab_id)
         agent = self._tab(tab_id).agent
         assert agent is not None
@@ -711,7 +665,7 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         agent.discard()
         assert not agent._wt_pending, "the fixture must leave nothing pending"
 
-        self.events.clear()
+        self.printer.clear()
         agent._retire_previous_worktree()
         agent._flush_warnings(self.server.printer)
 
@@ -737,7 +691,6 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         rather than squash-merge it.
         """
         tab_id = "tab-next-task-ok"
-        self._patch_run()
         self._run_task(tab_id)
 
         tab = self._tab(tab_id)
@@ -751,8 +704,7 @@ class TestNextTaskDoesNotPublishParkedWork(_Base):
         parked = list(kiss_wt_branches(self.repo))
         assert parked, "the finished task should have left a branch"
 
-        self._patch_run(filename="second_out.txt")
-        self._run_task(tab_id)
+        self._run_task(tab_id, "second_out.txt")
 
         assert not Path(self.repo, "agent_out.txt").exists(), (
             "starting a new task published the previous task's unmerged "
@@ -777,30 +729,48 @@ class TestConcurrentResumesClaimTheWorktreeOnce(_Base):
     both callers believe they own the branch.
     """
 
-    def _resume_twice(self, tab_id: str, chat_id: str, task_id: str) -> None:
-        """Fire two ``resumeSession`` commands at once and join them.
+    def _click(
+        self, tab_id: str, chat_id: str, task_id: str, failures: list[BaseException],
+    ) -> None:
+        """Resume the session, recording any exception in *failures*."""
+        try:
+            self._resume(tab_id, chat_id, task_id)
+        except BaseException as exc:  # pragma: no cover — surfaced by the test
+            failures.append(exc)
 
-        Both threads wait on a barrier immediately before dispatching so
-        they enter the server as close to simultaneously as the GIL
-        allows.  Exceptions are re-raised in the main thread rather than
-        printed to stderr and lost.
+    def _resume_during_presentation(self, tab_id: str, chat_id: str, task_id: str) -> None:
+        """Resume twice, the second while the first holds the presentation.
+
+        The first resume is held at the entry of
+        :meth:`_present_pending_worktree`, after it took the claim; the
+        second runs to its decision meanwhile and must neither take the
+        claim nor present.  Both threads are daemons joined with a
+        deadline, and their exceptions are re-raised here.
         """
-        start = threading.Barrier(2)
         failures: list[BaseException] = []
-
-        def click() -> None:
-            start.wait(timeout=10)
+        args = (tab_id, chat_id, task_id, failures)
+        first = threading.Thread(target=self._click, args=args, daemon=True)
+        second = threading.Thread(target=self._click, args=args, daemon=True)
+        present = AgentServer._present_pending_worktree.__code__
+        with Pause(present, partial(on_thread, first)) as hold:
             try:
-                self._resume(tab_id, chat_id, task_id)
-            except BaseException as exc:  # pragma: no cover — surfaced below
-                failures.append(exc)
-
-        threads = [threading.Thread(target=click) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=60)
-            assert not thread.is_alive(), "a resume deadlocked"
+                first.start()
+                assert hold.paused.wait(30), "the first resume never presented"
+                assert self._tab(tab_id).is_merging, "the presenting resume holds no claim"
+                second.start()
+                second.join(30)
+                assert not second.is_alive(), "the second resume deadlocked"
+                assert WORKTREE_PROMPT_EVENT not in self._types(), (
+                    "the second resume presented a worktree the first one owns"
+                )
+            finally:
+                hold.release()
+                for worker in (first, second):
+                    if worker.ident is not None:
+                        worker.join(30)
+        assert not first.is_alive(), "the first resume deadlocked"
+        assert not second.is_alive(), "the second resume outlived the released presentation"
+        assert not hold.expired, "the presentation hold timed out"
         if failures:
             raise failures[0]
 
@@ -819,7 +789,6 @@ class TestConcurrentResumesClaimTheWorktreeOnce(_Base):
         ownership claim behind.
         """
         tab_id = "tab-race-review"
-        self._patch_run()
         self._run_task(tab_id)
 
         tab = self._tab(tab_id)
@@ -830,12 +799,12 @@ class TestConcurrentResumesClaimTheWorktreeOnce(_Base):
         assert branches_before, "a task branch should exist"
 
         row = self._latest_row()
-        self.events.clear()
-        self._resume_twice(tab_id, str(row["chat_id"]), str(row["id"]))
+        self.printer.clear()
+        self._resume_during_presentation(tab_id, str(row["chat_id"]), str(row["id"]))
 
         types = self._types()
-        assert WORKTREE_PROMPT_EVENT in types, (
-            f"one of the resumes must present the pending worktree; "
+        assert types.count(WORKTREE_PROMPT_EVENT) == 1, (
+            f"exactly one of the resumes must present the pending worktree; "
             f"got: {types}"
         )
         assert "worktree_result" not in types, (
@@ -860,14 +829,19 @@ class TestConcurrentResumesClaimTheWorktreeOnce(_Base):
 
         Deciding to present the worktree claims ``is_merging`` so a
         second resume cannot race the presentation.  That claim is
-        speculative: when the presentation itself blows up — here the
-        changed-files probe raising — no owner exists any more.
+        speculative: when the presentation itself is cut short — here by
+        the exception a Stop raises in a thread, delivered as the thread
+        enters the presentation — no owner exists any more.
         Leaving the flag raised would wedge the tab: every later task,
         merge and discard on it is refused, and nothing would ever
         clear it.
+
+        The changed-files probe cannot raise by itself: each git call of
+        it goes through ``_git``, which answers a git that fails, hangs
+        or cannot start with a failed result, and the worktree is then
+        presented as one whose changes are unknown.
         """
         tab_id = "tab-review-fallback"
-        self._patch_run()
         self._run_task(tab_id)
 
         tab = self._tab(tab_id)
@@ -875,22 +849,19 @@ class TestConcurrentResumesClaimTheWorktreeOnce(_Base):
         assert agent is not None and agent._wt_pending
         assert not tab.is_merging
 
-        # A presentation that cannot run: the probe it starts with
-        # raises.  `_emit_pending_worktree` must still release the
-        # claim it took, via its `finally`.
-        real_probe = self.server._list_pending
-
-        def failing_probe(*args: Any, **kwargs: Any) -> list[Any]:
-            raise RuntimeError("worktree probe unavailable")
-
-        self.server._list_pending = failing_probe  # type: ignore[assignment,method-assign]
-        try:
-            row = self._latest_row()
-            self.events.clear()
-            with self.assertRaises(RuntimeError):
+        # A presentation that is interrupted as it starts.
+        # `_emit_pending_worktree` must still release the claim it
+        # took, via its `finally`.
+        row = self._latest_row()
+        self.printer.clear()
+        interrupted = threading.Event()
+        present = AgentServer._present_pending_worktree.__code__
+        with Pause(present, partial(stop_once, interrupted)):
+            with self.assertRaises(ToolCallInterrupted):
                 self._resume(tab_id, str(row["chat_id"]), str(row["id"]))
-        finally:
-            self.server._list_pending = real_probe  # type: ignore[method-assign]
+        assert WORKTREE_PROMPT_EVENT not in self._types(), (
+            f"the interrupted presentation ran to its end: {self._types()}"
+        )
 
         assert not tab.is_merging, (
             "the speculative claim outlived the presentation attempt "
@@ -900,6 +871,9 @@ class TestConcurrentResumesClaimTheWorktreeOnce(_Base):
         assert agent._wt_pending, (
             "the failed presentation must leave the worktree pending"
         )
+        # The tab is free: the next resume presents the worktree.
+        self._resume(tab_id, str(row["chat_id"]), str(row["id"]))
+        assert WORKTREE_PROMPT_EVENT in self._types(), self._types()
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -19,7 +19,6 @@ import json
 import logging
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -35,6 +34,7 @@ from kiss.agents.third_party_agents._account_inbox import (
     sign_in_id,
 )
 from kiss.agents.third_party_agents._backend_utils import (
+    DeadlineRequestHandler,
     ThreadedHTTPServer,
     announced_length,
     drain_request_body,
@@ -77,6 +77,22 @@ def _webhook_port(cfg: dict[str, Any]) -> int:
     except ValueError:
         return _DEFAULT_WEBHOOK_PORT
     return port if 0 <= port <= 65535 else _DEFAULT_WEBHOOK_PORT
+
+
+def _keep_webhook_port(cfg: dict[str, str]) -> dict[str, str]:
+    """Return *cfg* plus the stored ``webhook_port``; call under :func:`.sign_in_change`.
+
+    The receiver's port is a setting of this machine, not of a sign-in:
+    signing in again, with the same webhook URL or another one, keeps it.
+
+    Args:
+        cfg: The config a sign-in is about to save.
+
+    Returns:
+        *cfg*, with the stored ``webhook_port`` when there is one.
+    """
+    port = (_config.load_metadata() or {}).get("webhook_port")
+    return {**cfg, "webhook_port": port} if port else cfg
 
 
 class SynologySea(ChannelSea):
@@ -326,21 +342,35 @@ class SynologyChatChannelBackend(InboxBackend):
         self._webhook_url = strip_url_query_param(webhook_url, "token")
         return True
 
-    def connect(self) -> bool:
-        """Load Synology config and start webhook server."""
+    def _prepare_delivery(self) -> bool:
+        """Make the backend ready to send: the stored webhook, and no receiver.
+
+        What a delivery (a cron job's result, a forwarded webhook) calls
+        instead of :meth:`connect`: posting to the incoming webhook does
+        not need the outgoing-webhook receiver, whose port a gateway of
+        this account may be listening on.
+
+        Returns:
+            False, with the reason in ``_connection_info``, when no
+            usable configuration is stored.
+        """
         from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
         if muse_auth_enabled():
-            if not self._wire_muse():
-                return False
-        else:
-            self._sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
-            cfg = _config.load()
-            if not cfg:  # pragma: no branch
-                self._connection_info = "No Synology Chat config found."
-                return False
-            self._webhook_url = cfg["webhook_url"]
-            self._token = cfg.get("token", "")
+            return self._wire_muse()
+        self._sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
+        cfg = _config.load()
+        if not cfg:
+            self._connection_info = "No Synology Chat config found."
+            return False
+        self._webhook_url = cfg["webhook_url"]
+        self._token = cfg.get("token", "")
+        return True
+
+    def connect(self) -> bool:
+        """Load Synology config and start webhook server."""
+        if not self._prepare_delivery():
+            return False
         return self._start_webhook_server(_webhook_port(_config.load_metadata() or {}))
 
     def _start_webhook_server(self, port: int = _DEFAULT_WEBHOOK_PORT) -> bool:
@@ -354,8 +384,8 @@ class SynologyChatChannelBackend(InboxBackend):
         """
         backend = self
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
+        class Handler(DeadlineRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - http.server naming
                 length = announced_length(self)
                 if length is None or length > _MAX_BODY_BYTES:
                     self.send_response(400 if length is None else 413)
@@ -422,10 +452,21 @@ class SynologyChatChannelBackend(InboxBackend):
         Raises:
             RuntimeError: If the webhook request fails.
         """
+        self._post({"text": text})
+
+    def _post(self, payload: dict[str, Any]) -> None:
+        """Post *payload* to the incoming webhook.
+
+        Synology answers a removed, expired or mistyped webhook with
+        HTTP 200 and ``{"success": false, ...}``: that is a failure too.
+
+        Raises:
+            RuntimeError: If the webhook request fails.
+        """
         with self._send_lock:
             resp = self._http.post(
                 self._webhook_url,
-                data={"payload": json.dumps({"text": text})},
+                data={"payload": json.dumps(payload)},
                 headers=self._headers(),
                 timeout=30,
             )
@@ -459,14 +500,8 @@ class SynologyChatChannelBackend(InboxBackend):
             payload: dict[str, Any] = {"text": text}
             if user_ids:  # pragma: no branch
                 payload["user_ids"] = [u.strip() for u in user_ids.split(",") if u.strip()]
-            with self._send_lock:
-                resp = self._http.post(
-                    self._webhook_url,
-                    data={"payload": json.dumps(payload)},
-                    headers=self._headers(),
-                    timeout=30,
-                )
-            return json.dumps({"ok": resp.status_code == 200})
+            self._post(payload)
+            return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -481,15 +516,8 @@ class SynologyChatChannelBackend(InboxBackend):
             JSON string with ok status.
         """
         try:
-            payload = {"text": text, "file_url": file_url}
-            with self._send_lock:
-                resp = self._http.post(
-                    self._webhook_url,
-                    data={"payload": json.dumps(payload)},
-                    headers=self._headers(),
-                    timeout=30,
-                )
-            return json.dumps({"ok": resp.status_code == 200})
+            self._post({"text": text, "file_url": file_url})
+            return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -556,6 +584,7 @@ def _muse_authenticate(
     try:
         with sign_in_change(_config):
             stored = str((_config.load_metadata() or {}).get("webhook_url") or "")
+            cfg = _keep_webhook_port(cfg)
             if embedded:
                 enroll_credential(
                     _config.path,
@@ -659,7 +688,9 @@ class SynologyChatAgent(BaseChannelAgent):
             with sign_in_change(_config):  # saved and published as one step
                 replace_sign_in(
                     _config,
-                    {"webhook_url": webhook_url.strip(), "token": token.strip()},
+                    _keep_webhook_port(
+                        {"webhook_url": webhook_url.strip(), "token": token.strip()}
+                    ),
                     "webhook_url",
                 )
                 agent._backend._webhook_url = webhook_url.strip()
@@ -690,20 +721,9 @@ class SynologyChatAgent(BaseChannelAgent):
 def _make_backend() -> SynologyChatChannelBackend:
     """Create a configured backend for channel poll mode."""
     backend = SynologyChatChannelBackend()
-    from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
-
-    if muse_auth_enabled():
-        if backend._wire_muse():
-            return backend
+    if not backend._prepare_delivery():
         print("Not configured. Run: kiss-synology -t 'authenticate'")
         sys.exit(1)
-    backend._sign_in = sign_in_id(_config)
-    cfg = _config.load()
-    if not cfg:  # pragma: no branch
-        print("Not configured. Run: kiss-synology -t 'authenticate'")
-        sys.exit(1)
-    backend._webhook_url = cfg["webhook_url"]
-    backend._token = cfg.get("token", "")
     return backend
 
 

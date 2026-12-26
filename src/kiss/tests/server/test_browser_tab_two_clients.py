@@ -33,13 +33,13 @@ against a local HTTP server.  Checked on the wire, per client:
 from __future__ import annotations
 
 import http.server
-import os
 import threading
-import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar import web_stealth
+from kiss.tests.server.conftest import environ
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 _PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
@@ -47,7 +47,8 @@ _PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - http.server API
-        title = "Home Page" if self.path == "/" else self.path
+        # ``/?settle=...`` is the home page too (``_settle`` goes there).
+        title = "Home Page" if self.path.partition("?")[0] == "/" else self.path
         body = f"<html><head><title>{title}</title></head><body>{title}</body></html>"
         data = body.encode()
         self.send_response(200)
@@ -66,31 +67,26 @@ class BrowserTabTwoClientsTest(TwoClientHarness):
     def setUp(self) -> None:
         if not _PLAYWRIGHT_CACHE.is_dir():
             self.skipTest("Playwright browsers are not installed")
-        self._saved_env = {
-            k: os.environ.get(k) for k in ("KISS_HEADLESS", "KISS_BROWSER_HOME")
-        }
-        os.environ["KISS_HEADLESS"] = "1"
+        # Every step is undone (cleanups, last first) even when a later
+        # one, the daemon's start included, fails.
         # Threaded: Chromium opens speculative connections it never
         # writes to, and a single-threaded server would sit in that
         # handler's readline while shutdown() waited for it.
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.addCleanup(self.httpd.server_close)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(self.httpd.shutdown)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        os.environ["KISS_BROWSER_HOME"] = self.base + "/"
+        self.enterContext(environ(KISS_HEADLESS="1", KISS_BROWSER_HOME=self.base + "/"))
+        self.addCleanup(web_stealth.stop_virtual_display)
         super().setUp()
         self.service = self.server._agent_server.browser_tabs
 
     def tearDown(self) -> None:
-        self.service.shutdown()
-        web_stealth.stop_virtual_display()
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        for k, v in self._saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        super().tearDown()
+        try:
+            self.service.shutdown()
+        finally:
+            super().tearDown()
 
     # -- helpers -----------------------------------------------------------
 
@@ -123,6 +119,19 @@ class BrowserTabTwoClientsTest(TwoClientHarness):
 
     def _frames(self, client: Client, tab_id: str) -> int:
         return len(client.of_type("browserFrame", tab_id=tab_id))
+
+    def _settle(self, client: Client, tab_id: str) -> None:
+        """Wait until *client* has everything the browser sent it so far.
+
+        *client* moves the page to an address of its own, so the
+        ``browserState`` naming it is sent after everything the browser's
+        loop sent before the move (an earlier state cannot pass for it),
+        and reaches *client* after it (each connection gets its events in
+        order): a check that *client* got no such event then needs no sleep.
+        """
+        url = f"{self.base}/?settle={uuid.uuid4().hex}"
+        client.send({"type": "browserNavigate", "tab_id": tab_id, "action": "go", "url": url})
+        self.wait_event(client, "browserState", timeout=60, tab_id=tab_id, url=url)
 
     def _wait_title(self, client: Client, tab_id: str, title: str) -> dict[str, Any]:
         return self.wait_event(client, "browserState", timeout=60, tab_id=tab_id, title=title)
@@ -165,7 +174,10 @@ class BrowserTabTwoClientsTest(TwoClientHarness):
         tab_id = str(focused["tab_id"])
         self.wait_event(a, "openBrowserTab", tab_id=tab_id, focus=False)
         self.wait_event(b, "openBrowserTab", tab_id=tab_id, focus=False)
-        time.sleep(0.5)
+        for client in (a, b):
+            state = self._wait_title(client, tab_id, "Home Page")
+            self.assertEqual(state["url"], self.base + "/")
+        # The page's state came after the announcements, on b too.
         self.assertEqual(
             b.of_type("openBrowserTab", focus=True), [],
             "a client that did not click must not be switched to the tab",
@@ -175,14 +187,11 @@ class BrowserTabTwoClientsTest(TwoClientHarness):
         for ev in a.of_type("openBrowserTab") + b.of_type("openBrowserTab"):
             self.assertTrue(ev["browser"], "the announcement names the browser")
             self.assertFalse(ev["popup"])
-        for client in (a, b):
-            state = self._wait_title(client, tab_id, "Home Page")
-            self.assertEqual(state["url"], self.base + "/")
 
         # 2. Frames reach the client showing the tab; none reach b.
         self._show(a, tab_id)
         self.wait_for(lambda: self._frames(a, tab_id) > 0, what="a frame on a")
-        time.sleep(0.5)
+        self._settle(b, tab_id)
         self.assertEqual(self._frames(b, tab_id), 0, "b shows no tab: no frames")
         self._show(b, tab_id)
         self.wait_for(lambda: self._frames(b, tab_id) > 0, what="a frame on b")
@@ -195,7 +204,7 @@ class BrowserTabTwoClientsTest(TwoClientHarness):
         self.assertEqual([t["tab_id"] for t in snapshot["tabs"]], [tab_id])
         self.assertFalse(any(t["focus"] for t in snapshot["tabs"]))
         self.assertEqual(snapshot["tabs"][0]["title"], "Home Page")
-        time.sleep(0.5)
+        self._settle(c, tab_id)
         self.assertEqual(self._frames(c, tab_id), 0, "an unshown tab streams nothing")
 
         # 4. b drops its connection.  While it is away a second tab is
@@ -255,6 +264,7 @@ class BrowserTabTwoClientsTest(TwoClientHarness):
         )
         late = self.open_client("late")
         late.ready()
+        # No page is left to announce: anything sent before came before
+        # the snapshot, on the same connection.
         self.assertEqual(self._snapshot(late)["tabs"], [])
-        time.sleep(0.3)
         self.assertEqual(late.of_type("openBrowserTab"), [])

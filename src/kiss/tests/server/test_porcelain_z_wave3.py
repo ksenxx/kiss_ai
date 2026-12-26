@@ -17,6 +17,7 @@ non-ASCII characters.  No mocks.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
@@ -76,21 +77,19 @@ def test_changed_files_fallback_lists_exact_names_and_both_rename_sides(
     server.work_dir = str(repo)
     wt_agent = ChatSorcarAgent("wt")
     wt_agent._chat_id = "wt-z"
-    wt_work = wt_agent._try_setup_worktree(repo, str(repo))
-    assert wt_work is not None
-    agent_state.register(
-        agent_state.AgentState("wt-z-key", agent=wt_agent, tab_id="wt-z", server_owned=True),
-    )
-    _dirty(Path(wt_work))
-    # The original branch no longer resolves, so the diff against it
-    # fails and the listing falls back to ``git status``.
-    run_git_checked(repo, "branch", "-m", "main", "renamed")
-    try:
+    state = agent_state.AgentState("wt-z-key", agent=wt_agent, tab_id="wt-z", server_owned=True)
+    with ExitStack() as undo:
+        wt_work = wt_agent._try_setup_worktree(repo, str(repo))
+        undo.callback(wt_agent.discard)
+        assert wt_work is not None
+        agent_state.register(state)
+        undo.callback(agent_state.unregister, "wt-z-key", state)
+        _dirty(Path(wt_work))
+        # The original branch no longer resolves, so the diff against it
+        # fails and the listing falls back to ``git status``.
+        run_git_checked(repo, "branch", "-m", "main", "renamed")
+        undo.callback(run_git_checked, repo, "branch", "-m", "renamed", "main")
         changed = worktree_changed_files(server, "wt-z")
-    finally:
-        run_git_checked(repo, "branch", "-m", "renamed", "main")
-        wt_agent.discard()
-        agent_state.agent_states.clear()
 
     assert {OLD, NEW, PADDED, UNTRACKED} <= set(changed), changed
     assert not [name for name in changed if " -> " in name and name != OLD], changed

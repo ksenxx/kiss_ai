@@ -31,8 +31,10 @@ choice does not depend on which providers this machine has keys for.
 
 from __future__ import annotations
 
+import email.utils
+import functools
 import json
-import os
+import re
 import socketserver
 import ssl
 import subprocess
@@ -40,8 +42,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import CodeType
 from typing import Any
 
 import anthropic
@@ -61,6 +63,8 @@ from kiss.core.models.openai_compatible_model import OpenAICompatibleBase, OpenA
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.core.printer import Printer
 from kiss.core.tls_certs import generate_local_ca
+from kiss.core.tool_interrupt import wait_interruptible
+from kiss.tests.conftest import source_pinned_env
 from kiss.tests.core.models.openai_sse_harness import (
     Reply,
     Request,
@@ -293,12 +297,13 @@ def _run_openai(
     responses_api: bool,
     max_steps: int = 6,
     tools: list[Callable[..., Any]] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> str:
     """Run an agent on *model_name* against the scripted server.
 
     Both the primary and a declared fallback keep the endpoint override,
     so a declared fallback of another family lands on the same server
-    under its own model name.
+    under its own model name.  *config* adds to the model configuration.
     """
     agent = KISSAgent("failover-under-test")
     return agent.run(
@@ -313,12 +318,19 @@ def _run_openai(
             "base_url": server.base_url,
             "api_key": "sk-test",
             "use_responses_api": responses_api,
+            **(config or {}),
         },
     )
 
 
 def _models_seen(server: ScriptedOpenAIServer) -> list[str]:
     return [str(r.body.get("model")) for r in server.requests]
+
+
+@pytest.fixture(autouse=True)
+def _unpinned_task_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run unpinned: a benchmark daemon's ``KISS_PIN_TASK_MODEL`` refuses every fail-over."""
+    monkeypatch.delenv(model_families.PIN_TASK_MODEL_ENV, raising=False)
 
 
 @pytest.fixture
@@ -445,6 +457,46 @@ def test_model_without_a_lower_effort_switches_without_a_retry(
     assert result == "done"
     assert seen == [_OPENAI_PRIMARY, _ANTHROPIC_OTHER]
     assert len(printer.notices()) == 1 and printer.notices()[0].startswith("Switched model")
+
+
+@pytest.mark.parametrize(
+    ("config", "efforts"),
+    [
+        ({"run_effort": "low"}, ["low"]),
+        # The retry is rate-limited (twice: the SDK retries a 429 once) and sent again.
+        ({"run_effort": "high", "reasoning_effort": "low"}, ["high", "low", "low", "low"]),
+    ],
+    ids=["ran-low", "ran-high"],
+)
+def test_the_retry_decision_follows_the_effort_the_request_ran_at(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, Any], efforts: list[str | None]
+) -> None:
+    """A run's ``run_effort`` outranks the configuration's ``reasoning_effort``
+    and the catalog level: a request cut off at ``low`` is not sent again at
+    ``low``, and one cut off at ``high`` is, whatever ``reasoning_effort`` says.
+    A retry the provider refuses for a while is sent again at the same effort."""
+    _register(monkeypatch, _OPENAI_PRIMARY, _ANTHROPIC_OTHER, thinking="high")
+    _register(monkeypatch, _ANTHROPIC_OTHER, None)
+    primary: list[Request] = []
+
+    def respond(request: Request) -> Reply:
+        model = str(request.body.get("model"))
+        if model == _OPENAI_PRIMARY:
+            primary.append(request)
+            if len(primary) in (2, 3) and len(efforts) > 2:
+                return _rate_limited()
+            return _responses_incomplete("max_output_tokens", model)
+        return _responses_finish(model)
+
+    printer = CapturePrinter()
+    with ScriptedOpenAIServer(respond) as server:
+        result = _run_openai(
+            server, printer, _OPENAI_PRIMARY, responses_api=True, config=config
+        )
+        sent = [(r.body.get("reasoning") or {}).get("effort") for r in server.requests]
+
+    assert result == "done"
+    assert sent[:-1] == efforts  # then the other family's request
 
 
 def test_same_family_fallback_is_announced_when_nothing_else_is_configured(
@@ -635,7 +687,9 @@ def _streamed(event_type: str, body: dict[str, Any]) -> Reply:
 
 def _cut_stream(model: str) -> Reply:
     """A Responses stream whose body ends before any terminal event, and so before any usage."""
-    body = {**_finish_body(model), "status": "in_progress", "output": [], "usage": None}
+    body: dict[str, Any] = {
+        **_finish_body(model), "status": "in_progress", "output": [], "usage": None,
+    }
     return _streamed("response.created", body)
 
 
@@ -1035,65 +1089,46 @@ def _tool_block(call_id: str, name: str) -> dict[str, Any]:
 
 _TEXT_BLOCK: dict[str, Any] = {"type": "text", "text": ""}
 
-_ANTHROPIC_SCRIPTS: dict[str, list[list[bytes]]] = {}
-"""Per model name, the streams to serve in order (the last one repeats)."""
-_ANTHROPIC_SEEN: list[str] = []
-_ANTHROPIC_BODIES: list[dict[str, Any]] = []
-"""The request bodies served, in order."""
-_ANTHROPIC_LOCK = threading.Lock()
 
+def _serve_scripts(scripts: dict[str, list[list[bytes]]], request: Request) -> Reply:
+    """Serve the request's model its scripted streams in order (the last one repeats).
 
-class _AnthropicHandler(BaseHTTPRequestHandler):
-    """Serves each model's scripted streams in order."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length)) if length else {}
-        model = str(body.get("model", ""))
-        with _ANTHROPIC_LOCK:
-            _ANTHROPIC_SEEN.append(model)
-            _ANTHROPIC_BODIES.append(body)
-            scripts = _ANTHROPIC_SCRIPTS[model]
-            chunks = scripts.pop(0) if len(scripts) > 1 else scripts[0]
-        if not chunks:  # a lost response: the connection closes without an answer
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        for chunk in chunks:
-            self.wfile.write(chunk)
-            self.wfile.flush()
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
-
-
-@pytest.fixture(scope="module")
-def anthropic_server() -> Generator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    An empty stream is a lost response: the connection closes without an answer.
+    """
+    streams = scripts[str(request.body.get("model", ""))]
+    chunks = streams.pop(0) if len(streams) > 1 else streams[0]
+    return Reply(sse_chunks=chunks) if chunks else Reply(drop=True)
 
 
 @pytest.fixture
-def anthropic_scripts() -> Iterator[dict[str, list[list[bytes]]]]:
-    _ANTHROPIC_SCRIPTS.clear()
-    _ANTHROPIC_SEEN.clear()
-    _ANTHROPIC_BODIES.clear()
-    yield _ANTHROPIC_SCRIPTS
-    _ANTHROPIC_SCRIPTS.clear()
+def anthropic_scripts() -> dict[str, list[list[bytes]]]:
+    """Per model name, the Anthropic streams the test's server serves."""
+    return {}
 
 
-def _anthropic_model(url: str, name: str = _ANTHROPIC_PRIMARY) -> AnthropicModel:
-    m = AnthropicModel(name, api_key="test-key")
-    m.client = anthropic.Anthropic(api_key="test-key", base_url=url)
+@pytest.fixture
+def anthropic_server(
+    anthropic_scripts: dict[str, list[list[bytes]]],
+) -> Iterator[ScriptedOpenAIServer]:
+    """A local Anthropic Messages endpoint serving *anthropic_scripts*, one per test."""
+    with ScriptedOpenAIServer(functools.partial(_serve_scripts, anthropic_scripts)) as server:
+        yield server
+
+
+def _root(server: ScriptedOpenAIServer) -> str:
+    """The base URL of *server* for the Anthropic SDK, which appends ``/v1`` itself."""
+    return server.base_url.removesuffix("/v1")
+
+
+def _anthropic_model(server: ScriptedOpenAIServer) -> AnthropicModel:
+    m = AnthropicModel(_ANTHROPIC_PRIMARY, api_key="test-key")
+    m.client = anthropic.Anthropic(api_key="test-key", base_url=_root(server))
     m.conversation = [{"role": "user", "content": "Do the task."}]
     return m
 
 
 def test_anthropic_max_tokens_inside_the_only_tool_call_raises_output_cap(
-    anthropic_server: str, anthropic_scripts: dict[str, list[list[bytes]]]
+    anthropic_server: ScriptedOpenAIServer, anthropic_scripts: dict[str, list[list[bytes]]]
 ) -> None:
     """A ``tool_use`` block the cap cut off is not a tool call: the adapter
     raises instead of returning a text turn, keeps the billed usage for the
@@ -1119,7 +1154,7 @@ def test_anthropic_max_tokens_inside_the_only_tool_call_raises_output_cap(
 
 
 def test_anthropic_max_tokens_in_text_only_raises_output_cap(
-    anthropic_server: str, anthropic_scripts: dict[str, list[list[bytes]]]
+    anthropic_server: ScriptedOpenAIServer, anthropic_scripts: dict[str, list[list[bytes]]]
 ) -> None:
     anthropic_scripts[_ANTHROPIC_PRIMARY] = [
         _anthropic_stream(_ANTHROPIC_PRIMARY, "max_tokens", [(_TEXT_BLOCK, "Thinking out loud")])
@@ -1130,7 +1165,7 @@ def test_anthropic_max_tokens_in_text_only_raises_output_cap(
 
 
 def test_anthropic_max_tokens_on_a_tool_less_turn_returns_the_cut_off_text(
-    anthropic_server: str, anthropic_scripts: dict[str, list[list[bytes]]]
+    anthropic_server: ScriptedOpenAIServer, anthropic_scripts: dict[str, list[list[bytes]]]
 ) -> None:
     """A caller that asked for text (a reviewer, a summarizer) can still read a
     cut-off answer; only a tool-bearing turn with no tool call left raises."""
@@ -1144,7 +1179,7 @@ def test_anthropic_max_tokens_on_a_tool_less_turn_returns_the_cut_off_text(
 
 
 def test_anthropic_max_tokens_keeps_the_tool_calls_completed_before_the_cut(
-    anthropic_server: str, anthropic_scripts: dict[str, list[list[bytes]]]
+    anthropic_server: ScriptedOpenAIServer, anthropic_scripts: dict[str, list[list[bytes]]]
 ) -> None:
     """Only the last block can be cut off; the tool calls before it were
     completed and are returned."""
@@ -1167,8 +1202,9 @@ def _refusal_stream(model: str) -> list[bytes]:
     return _anthropic_stream(model, "refusal", [], output_tokens=9)
 
 
-def _point_at(anthropic_url: str, openai_url: str) -> Any:
+def _point_at(anthropic_server: ScriptedOpenAIServer, openai_url: str) -> Any:
     """A ``pre_step_hook`` that routes each adapter to its local server."""
+    anthropic_url = _root(anthropic_server)
 
     def hook(m: Any) -> None:
         if isinstance(m, AnthropicModel):
@@ -1203,7 +1239,7 @@ def _finish(request: Request) -> Reply:
 )
 def test_anthropic_refusal_fails_over_to_an_openai_family_model(
     monkeypatch: pytest.MonkeyPatch,
-    anthropic_server: str,
+    anthropic_server: ScriptedOpenAIServer,
     anthropic_scripts: dict[str, list[list[bytes]]],
     setting: str,
     fallback: str,
@@ -1238,7 +1274,7 @@ def test_anthropic_refusal_fails_over_to_an_openai_family_model(
 
     assert result == "done"
     assert agent.model_name == fallback
-    assert _ANTHROPIC_SEEN == [_ANTHROPIC_PRIMARY]
+    assert _models_seen(anthropic_server) == [_ANTHROPIC_PRIMARY]
     assert openai_seen == [asked]
     assert first.path.endswith(path)
     # The task went across with the conversation.
@@ -1510,7 +1546,7 @@ def test_a_projects_refusal_fallback_model_runs_on_its_own_endpoint(
     that endpoint's key and headers and over the API it serves: nothing the
     run says of the refusing model's endpoint goes with it."""
     monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
-    monkeypatch.setattr(user_config, "CONFIG_PATH", tmp_path / "config.json")
+    monkeypatch.setenv("KISS_HOME", str(tmp_path))
     _name_refusal_fallback(monkeypatch, "no-such-model-under-test")
     refusal = _responses_incomplete("content_filter", _OPENAI_PRIMARY)
 
@@ -1519,7 +1555,9 @@ def test_a_projects_refusal_fallback_model_runs_on_its_own_endpoint(
         ScriptedOpenAIServer(_RefusesPrimary(refusal)) as own_server,
         config_module.run_overlay() as overlay,
     ):
-        endpoint = {"endpoint": own_server.base_url, "api_key": "sk-own", "headers": "X-Own: 1"}
+        endpoint: dict[str, Any] = {
+            "endpoint": own_server.base_url, "api_key": "sk-own", "headers": "X-Own: 1"
+        }
         if in_registry:
             name = _OWN_ENDPOINT_MODEL
             assert model_info.save_custom_model(name, **endpoint) is None
@@ -1622,43 +1660,77 @@ def test_a_refused_generation_without_tools_is_made_once_more_on_the_refusal_fal
     assert own_seen == ([_OWN_ENDPOINT_MODEL] if reason else [])
 
 
-def _keep_changing_the_refusal_fallback(stop: threading.Event) -> None:
-    """Name and clear the refusal fallback model of the settings until *stop* is set."""
-    while not stop.wait(0.0002):
-        named = config_module.DEFAULT_CONFIG.refusal_fallback_model
-        config_module.DEFAULT_CONFIG.refusal_fallback_model = "" if named else _OWN_ENDPOINT_MODEL
+class _SavesAfterTheRead:
+    """Within the block, the settings are saved with *setting* just after a refusal read them.
+
+    ``reads`` counts the returns of
+    :func:`~kiss.core.models.model_families.refusal_fallback_model`; only
+    the first one is followed by the save.  The returns are observed by a
+    ``sys.monitoring`` tool of its own that instruments that function
+    alone, so the profile hooks of every thread are left as they were.
+    """
+
+    _CODE = model_families.refusal_fallback_model.__code__
+
+    def __init__(self, setting: str) -> None:
+        self.setting = setting
+        self.reads = 0
+        self._tool = -1
+
+    def __enter__(self) -> _SavesAfterTheRead:
+        mon = sys.monitoring
+        self._tool = next(tool for tool in range(6) if mon.get_tool(tool) is None)
+        mon.use_tool_id(self._tool, "kiss.tests save after the refusal read")
+        mon.register_callback(self._tool, mon.events.PY_RETURN, self._on_return)
+        mon.set_local_events(self._tool, self._CODE, mon.events.PY_RETURN)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        mon = sys.monitoring
+        mon.set_local_events(self._tool, self._CODE, 0)
+        mon.register_callback(self._tool, mon.events.PY_RETURN, None)
+        mon.free_tool_id(self._tool)
+
+    def _on_return(self, code: CodeType, offset: int, value: object) -> None:
+        self.reads += 1
+        if self.reads == 1:
+            config_module.DEFAULT_CONFIG.refusal_fallback_model = self.setting
 
 
+@pytest.mark.parametrize(
+    ("read", "saved", "answer"),
+    [(_OWN_ENDPOINT_MODEL, "", "partial"), ("", _OWN_ENDPOINT_MODEL, None)],
+    ids=["named-then-cleared", "cleared-then-named"],
+)
 def test_a_settings_change_never_sends_a_refused_generation_to_the_declared_fallback(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, read: str, saved: str, answer: str | None
 ) -> None:
-    """A refusal reads the setting once.  While another thread keeps saving
-    the settings, a refused generation ends with the refusal or is answered
-    by the refusal fallback model it read, never by the fallback the catalog
-    declares for the refusing model, which is no recovery of such a run."""
+    """A refusal reads the setting once.  Saved between that read and the
+    switch, the settings change nothing: a refused generation is answered by
+    the refusal fallback model it read or ends with the refusal, never by the
+    fallback the catalog declares for the refusing model, which is no
+    recovery of such a run."""
     monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
     _register(monkeypatch, _OPENAI_PRIMARY, _OPENAI_OTHER)
     _register(monkeypatch, _OPENAI_OTHER, None)
-    _name_refusal_fallback(monkeypatch, "")
-    stop = threading.Event()
-    changer = threading.Thread(target=_keep_changing_the_refusal_fallback, args=(stop,))
+    _name_refusal_fallback(monkeypatch, read)
+    save = _SavesAfterTheRead(saved)
 
     with (
         ScriptedOpenAIServer(_RefusesPrimary(_content_policy_400(), _says_partial)) as server,
         ScriptedOpenAIServer(_says_partial) as own_server,
     ):
-        saved = model_info.save_custom_model(_OWN_ENDPOINT_MODEL, endpoint=own_server.base_url)
-        assert saved is None
-        changer.start()
-        try:
-            answers = [_generate(server, openai.BadRequestError)[0] for _ in range(40)]
-        finally:
-            stop.set()
-            changer.join()
+        own = own_server.base_url
+        assert model_info.save_custom_model(_OWN_ENDPOINT_MODEL, endpoint=own) is None
+        with save:
+            text, _notices = _generate(server, openai.BadRequestError)
         seen, own_seen = _models_seen(server), _models_seen(own_server)
 
-    assert set(seen) == {_OPENAI_PRIMARY}
-    assert len(own_seen) == answers.count("partial")
+    assert save.reads == 1
+    assert config_module.DEFAULT_CONFIG.refusal_fallback_model == saved
+    assert text == answer
+    assert seen == [_OPENAI_PRIMARY]
+    assert own_seen == ([_OWN_ENDPOINT_MODEL] if answer else [])
 
 
 def test_a_fresh_installation_names_minimax_m4_and_keeps_the_model_picked(tmp_path: Path) -> None:
@@ -1676,10 +1748,11 @@ def test_a_fresh_installation_names_minimax_m4_and_keeps_the_model_picked(tmp_pa
         "    apply_config_to_env(load_config())\n"
         "    print(DEFAULT_CONFIG.refusal_fallback_model)\n"
     )
-    env = {k: v for k, v in os.environ.items() if k != "KISS_REFUSAL_FALLBACK_MODEL"}
+    env = source_pinned_env(KISS_HOME=str(tmp_path))
+    env.pop("KISS_REFUSAL_FALLBACK_MODEL", None)
     done = subprocess.run(
         [sys.executable, "-c", script],
-        env=env | {"KISS_HOME": str(tmp_path)},
+        env=env,
         capture_output=True,
         text=True,
         timeout=120,
@@ -1706,7 +1779,7 @@ def _run_anthropic(
 
 def test_anthropic_native_effort_is_lowered_for_the_retry(
     monkeypatch: pytest.MonkeyPatch,
-    anthropic_server: str,
+    anthropic_server: ScriptedOpenAIServer,
     anthropic_scripts: dict[str, list[list[bytes]]],
 ) -> None:
     """A caller's native ``output_config.effort`` is what the first request
@@ -1733,8 +1806,8 @@ def test_anthropic_native_effort_is_lowered_for_the_retry(
     )
 
     assert result == "done"
-    assert _ANTHROPIC_SEEN == [_ANTHROPIC_PRIMARY] * 2
-    assert [b["output_config"] for b in _ANTHROPIC_BODIES] == [
+    assert _models_seen(anthropic_server) == [_ANTHROPIC_PRIMARY] * 2
+    assert [r.body["output_config"] for r in anthropic_server.requests] == [
         {"effort": "max", "format": {"type": "json"}},
         {"effort": "low", "format": {"type": "json"}},
     ]
@@ -1748,7 +1821,7 @@ def test_anthropic_native_effort_is_lowered_for_the_retry(
 
 def test_anthropic_native_low_effort_switches_without_a_retry(
     monkeypatch: pytest.MonkeyPatch,
-    anthropic_server: str,
+    anthropic_server: ScriptedOpenAIServer,
     anthropic_scripts: dict[str, list[list[bytes]]],
 ) -> None:
     """A native ``output_config.effort`` already at ``low`` leaves no lower
@@ -1774,8 +1847,8 @@ def test_anthropic_native_low_effort_switches_without_a_retry(
         openai_seen = _models_seen(server)
 
     assert result == "done"
-    assert _ANTHROPIC_SEEN == [_ANTHROPIC_PRIMARY]
-    assert [b["output_config"]["effort"] for b in _ANTHROPIC_BODIES] == ["low"]
+    assert _models_seen(anthropic_server) == [_ANTHROPIC_PRIMARY]
+    assert [r.body["output_config"]["effort"] for r in anthropic_server.requests] == ["low"]
     assert openai_seen == [_OPENAI_OTHER]
     assert printer.notices() == [
         f"Switched model from {_ANTHROPIC_PRIMARY} to {_OPENAI_OTHER} after an output "
@@ -1805,23 +1878,52 @@ def _after_first_step(request: Request) -> bool:
     return any(message.get("role") == "tool" for message in request.body["messages"])
 
 
+class _PresentsCertificate(socketserver.BaseRequestHandler):
+    """Shows the client the server's certificate in a TLS handshake of at most 5 s.
+
+    The client ends the connection once it has seen the certificate, so the
+    handshake fails and there is nothing to read; the server closes it.
+    """
+
+    server: _UntrustedTLSServer  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    def handle(self) -> None:
+        self.request.settimeout(5)
+        try:
+            self.server.tls.wrap_socket(self.request, server_side=True).close()
+        except OSError:  # the client rejected the certificate, or timed out
+            pass
+
+
+class _UntrustedTLSServer(socketserver.ThreadingTCPServer):
+    """A local TLS endpoint that handshakes in each connection's own thread.
+
+    The listening socket stays plain, so a client that never completes its
+    handshake cannot hold up ``accept`` or :meth:`shutdown`.
+    """
+
+    daemon_threads = True
+
+    def __init__(self, tls: ssl.SSLContext) -> None:
+        super().__init__(("127.0.0.1", 0), _PresentsCertificate)
+        self.tls = tls
+
+
 @pytest.fixture
 def untrusted_host(tmp_path: Path) -> Generator[str]:
     """The URL of a TLS endpoint whose certificate no client trusts: no request
-    connects to it.  The endpoint keeps its port for the whole test.
-
-    The client ends each connection once it has seen the certificate, so the
-    handler has nothing to read: the base handler closes the connection.
-    """
+    connects to it.  The endpoint keeps its port for the whole test."""
     generate_local_ca(tmp_path / "cert.pem", tmp_path / "key.pem")
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(tmp_path / "cert.pem", tmp_path / "key.pem")
-    handler = socketserver.BaseRequestHandler
-    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler) as server:
-        server.socket = tls.wrap_socket(server.socket, server_side=True)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        yield f"https://127.0.0.1:{server.server_address[1]}"
-        server.shutdown()
+    with _UntrustedTLSServer(tls) as server:
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        try:
+            yield f"https://127.0.0.1:{server.server_address[1]}"
+        finally:
+            server.shutdown()
+            serving.join(timeout=5)
 
 
 def _run_routed(
@@ -1973,7 +2075,7 @@ def test_three_failures_that_may_have_reached_the_provider_end_the_run(
 
 def test_anthropic_request_is_sent_once_after_a_failed_connect(
     monkeypatch: pytest.MonkeyPatch,
-    anthropic_server: str,
+    anthropic_server: ScriptedOpenAIServer,
     anthropic_scripts: dict[str, list[list[bytes]]],
     untrusted_host: str,
 ) -> None:
@@ -1984,7 +2086,7 @@ def test_anthropic_request_is_sent_once_after_a_failed_connect(
     agent = KISSAgent("failover-under-test")
 
     def route(m: Any) -> None:
-        url = untrusted_host if agent.step_count == 1 else anthropic_server
+        url = untrusted_host if agent.step_count == 1 else _root(anthropic_server)
         if url not in str(m.client.base_url):
             m.client = anthropic.Anthropic(api_key="test-key", base_url=url, max_retries=1)
 
@@ -1992,8 +2094,12 @@ def test_anthropic_request_is_sent_once_after_a_failed_connect(
     with pytest.raises(KISSError) as info:
         _run_anthropic(agent, CapturePrinter(), {})
 
-    assert "failed with 3 consecutive errors. Last error: Connection error." in str(info.value)
-    assert _ANTHROPIC_SEEN == [_ANTHROPIC_PRIMARY] * 2
+    address = _root(anthropic_server).removeprefix("http://")
+    assert (
+        f"failed with 3 consecutive errors. Last error: Connection to {address} failed: "
+        "Server disconnected without sending a response."
+    ) in str(info.value)
+    assert _models_seen(anthropic_server) == [_ANTHROPIC_PRIMARY] * 2
 
 
 def test_a_host_with_an_untrusted_certificate_ends_the_run_naming_it(
@@ -2015,9 +2121,71 @@ def test_a_host_with_an_untrusted_certificate_ends_the_run_naming_it(
 
     assert time.monotonic() - started >= 1
     error = str(info.value)
-    assert "failed with 3 consecutive errors. Last error: SSLCertVerificationError: " in error
-    assert "certificate verify failed" in error
+    # Windows reports its own trust provider's diagnosis, not OpenSSL's
+    # "certificate verify failed". The user must see the actual cause on either system.
+    cause = info.value.__cause__
+    while cause is not None and not isinstance(cause, ssl.SSLCertVerificationError):
+        cause = cause.__cause__ or cause.__context__
+    assert cause is not None
+    assert (
+        f"failed with 3 consecutive errors. Last error: SSLCertVerificationError: {cause}" in error
+    )
+    assert "presented a certificate that failed verification" in error
     assert "a router or a captive portal" in error
+
+
+class _StopsInTheThirdWait(CapturePrinter):
+    """Presses Stop (sets *stop*) once the calling thread is parked in the run's third
+    wait to reconnect, the one of 4 s, and notes when.
+
+    The notice of that wait sets ``announced``; the helper thread then waits
+    for the run's thread to block in that wait (:meth:`_parked`), sets *stop*
+    and notes the time in ``stopped_at``.  Use as a context manager: the
+    helper runs for the block and is ended and joined on exit.
+    """
+
+    def __init__(self, stop: threading.Event) -> None:
+        super().__init__()
+        self.stop = stop
+        self.announced = threading.Event()
+        self.third_wait_began: float | None = None
+        self.stopped_at: float | None = None
+        self._run_thread = threading.get_ident()
+        self._done = threading.Event()
+        self._helper = threading.Thread(target=self._press, daemon=True)
+
+    def __enter__(self) -> _StopsInTheThirdWait:
+        self._helper.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._done.set()
+        self._helper.join(timeout=10)
+        assert not self._helper.is_alive()
+
+    def print(self, content: Any, type: str = "text", **kwargs: Any) -> None:  # noqa: A002
+        super().print(content, type, **kwargs)
+        if type == "system_prompt" and "retrying in 4 s" in str(content):
+            self.third_wait_began = time.monotonic()
+            self.announced.set()
+
+    def _parked(self) -> bool:
+        """Whether the run's thread is blocked on the event of a ``wait_interruptible``."""
+        frame = sys._current_frames().get(self._run_thread)
+        if frame is None or frame.f_code is not threading.Condition.wait.__code__:
+            return False
+        while frame is not None and frame.f_code is not wait_interruptible.__code__:
+            frame = frame.f_back
+        return frame is not None
+
+    def _press(self) -> None:
+        """Set *stop* once the announced wait is parked, within 30 s or until the block ends."""
+        deadline = time.monotonic() + 30
+        while not self._done.wait(0.005) and time.monotonic() < deadline:
+            if self.announced.is_set() and self._parked():
+                self.stopped_at = time.monotonic()
+                self.stop.set()
+                return
 
 
 def test_a_stop_ends_the_wait_to_reconnect(
@@ -2027,27 +2195,28 @@ def test_a_stop_ends_the_wait_to_reconnect(
     Stop, not when the wait is over."""
     _register(monkeypatch, _OPENAI_PRIMARY, None)
     stop = threading.Event()
-    third_wait: list[float] = []
+    printer = _StopsInTheThirdWait(stop)
 
     def respond(request: Request) -> Reply:
         return _chat_tool_call(_OPENAI_PRIMARY, "note", {"text": "started"})
 
     stop_signal.set_thread_stop_event(stop)
     try:
-        with ScriptedOpenAIServer(respond) as server, pytest.raises(KeyboardInterrupt):
+        with ScriptedOpenAIServer(respond) as server, printer:
 
             def endpoint(step: int, model: str) -> str:
-                if step == 5:  # the fourth failure in a row: the third wait follows it
-                    third_wait.append(time.monotonic())
-                    threading.Timer(0.5, stop.set).start()
                 return server.base_url if step == 1 else untrusted_host
 
-            _run_routed(endpoint, CapturePrinter(), [note])
-        ended = time.monotonic()
+            with pytest.raises(KeyboardInterrupt):
+                _run_routed(endpoint, printer, [note])
+            ended = time.monotonic()
     finally:
         stop_signal.set_thread_stop_event(None)
 
-    assert ended - third_wait[0] < 2.5
+    assert printer.third_wait_began is not None
+    assert printer.stopped_at is not None, "Stop was never pressed in the parked 4 s wait"
+    assert ended - printer.stopped_at < 1.0
+    assert ended - printer.third_wait_began < 4.0  # the 4 s wait did not run out
 
 
 # --- OpenRouter's 402 for a key whose credits in-flight requests have reserved ---------
@@ -2109,11 +2278,39 @@ def test_in_flight_refusals_are_waited_out_not_retried_three_times(
     ]
 
 
+def _rate_limited(
+    retry_after: str | None = None,
+    code: str = "rate_limit_exceeded",
+    # "API key" is a phrase of _NON_RETRYABLE_PHRASES: the 429 outranks it.
+    message: str = "Rate limit exceeded for this API key; retry shortly",
+) -> Reply:
+    """A provider's 429 ("temporarily rate-limited upstream"), with a ``Retry-After`` if given."""
+    return Reply(
+        status=429,
+        json_body={"error": {"message": message, "code": code}},
+        headers={"Retry-After": retry_after} if retry_after is not None else {},
+    )
+
+
+@pytest.mark.parametrize(
+    ("refusal", "match", "sent", "waits"),
+    [
+        (_in_flight_402(), "3 consecutive refusals for in-flight requests", 3, 2),
+        # Each a request the SDK sends twice (its one retry of a 429).
+        (_rate_limited(), "3 consecutive rate-limit answers", 6, 2),
+        # The code alone says so: openai 3 puts only the message into the error's text.
+        (_rate_limited(code="insufficient_quota", message="You exceeded your current quota, "
+                       "please check your plan and billing details."),
+         "3 consecutive errors", 6, 0),
+    ],
+    ids=["in-flight", "rate-limited", "out-of-credit"],
+)
 def test_in_flight_refusals_that_never_settle_end_the_run(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, refusal: Reply, match: str, sent: int, waits: int
 ) -> None:
-    """A key whose credits stay reserved ends the run after MAX_IN_FLIGHT_WAITS waits,
-    naming the provider's text."""
+    """A key whose credits stay reserved, or whose requests stay rate-limited, ends
+    the run after MAX_IN_FLIGHT_WAITS waits, naming the provider's text.  An account
+    out of credit is no rate limit: three answers end it without a wait."""
     from kiss.core import kiss_agent as kiss_agent_module
 
     monkeypatch.setattr(kiss_agent_module, "CONNECT_RETRY_MAX_SECONDS", 0.01)
@@ -2121,9 +2318,70 @@ def test_in_flight_refusals_that_never_settle_end_the_run(
     _register(monkeypatch, _OPENAI_PRIMARY, None)
 
     printer = CapturePrinter()
-    with ScriptedOpenAIServer(lambda request: _in_flight_402()) as server:
-        with pytest.raises(KISSError, match="3 consecutive refusals for in-flight requests"):
+    with ScriptedOpenAIServer(lambda request: refusal) as server:
+        with pytest.raises(KISSError, match=match):
             _run_openai(server, printer, _OPENAI_PRIMARY, responses_api=True, max_steps=10)
-        sent = len(server.requests)
 
-    assert sent == 3
+        assert len(server.requests) == sent
+    assert len([notice for notice in printer.notices() if "retrying in" in notice]) == waits
+
+
+def test_rate_limit_answers_are_waited_out_for_their_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three 429s in a row no longer end the run (2026-12-21: 15 of 45 sub-agents):
+    the same request is sent again after each wait, which lasts at least what a
+    ``Retry-After`` asks for, in seconds or as an HTTP date; a past date, or none,
+    adds nothing."""
+    from kiss.core import kiss_agent as kiss_agent_module
+
+    monkeypatch.setattr(kiss_agent_module, "CONNECT_RETRY_MAX_SECONDS", 0.01)
+    _register(monkeypatch, _OPENAI_PRIMARY, None)
+    # Pairs: the SDK retries a 429 once itself.  "soon" is a date 2 s after the answer,
+    # "asctime" the same in the form that names no zone (UTC).
+    retry_after = ["1"] * 2 + ["Wed, 21 Oct 2015 07:28:00 GMT"] * 2 + [None] * 2
+    retry_after += ["soon"] * 2 + ["asctime"] * 2
+    arrivals: list[float] = []
+    # Per answer that names a date, the time it names (whole seconds).
+    targets: dict[int, float] = {}
+
+    def respond(request: Request) -> Reply:
+        arrivals.append(time.time())
+        if retry_after:
+            value = retry_after.pop(0)
+            if value in ("soon", "asctime"):
+                target = time.time() + 2
+                targets[len(arrivals) - 1] = float(int(target))
+                value = (
+                    email.utils.formatdate(target, usegmt=True)
+                    if value == "soon"
+                    else time.asctime(time.gmtime(target))
+                )
+            return _rate_limited(value)
+        return _responses_finish(str(request.body.get("model")))
+
+    printer = CapturePrinter()
+    with ScriptedOpenAIServer(respond) as server:
+        result = _run_openai(server, printer, _OPENAI_PRIMARY, responses_api=True)
+        bodies = [json.dumps(r.body.get("input")) for r in server.requests]
+
+    assert result == "done"
+    assert len(bodies) == 11 and len(set(bodies)) == 1
+    notices = printer.notices()
+    assert notices[:3] == [
+        f"{_OPENAI_PRIMARY}'s provider rate-limits the requests; retrying in {seconds} s "
+        f"(attempt {n} of {kiss_agent_module.MAX_IN_FLIGHT_WAITS})"
+        for n, seconds in [(1, 1), (2, 0), (3, 0)]
+    ]
+    assert len(notices) == 5
+    # The answers 7 and 9 end a pair the agent waits after (the SDK sent each request
+    # twice): the next request is not sent before the date, and the notice names what
+    # was left of it when the answer came, at most what was left when it was sent.
+    for n, answer in ((4, 7), (5, 9)):
+        # 10 ms: the wait runs on the monotonic clock, the date on the wall clock.
+        assert arrivals[answer + 1] >= targets[answer] - 0.01
+        left = re.fullmatch(
+            rf".* retrying in (\d+) s \(attempt {n} of \d+\)", notices[n - 1]
+        )
+        assert left is not None
+        assert 0 <= int(left[1]) <= round(targets[answer] - arrivals[answer])

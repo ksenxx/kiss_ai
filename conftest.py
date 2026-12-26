@@ -42,9 +42,11 @@ import threading
 import pytest
 
 # Terminate the subprocesses a test, a shared fixture or the session
-# leaves running (see kiss/tests/subprocess_reaper.py).  Registered from
-# the root conftest because ``pytest_plugins`` is only honoured here.
-pytest_plugins = ["kiss.tests.subprocess_reaper"]
+# leaves running (see kiss/tests/subprocess_reaper.py), and start
+# pytest's log capture while no thread can create a logger (see
+# kiss/tests/log_capture_lock.py).  Registered from the root conftest
+# because ``pytest_plugins`` is only honoured here.
+pytest_plugins = ["kiss.tests.subprocess_reaper", "kiss.tests.log_capture_lock"]
 
 # Pre-run task classification (kiss.agents.sorcar.task_classifier) must
 # not run during the test suite: it would issue an extra real-LLM call
@@ -68,9 +70,10 @@ os.environ["KISS_DISABLE_TASK_CLASSIFIER"] = "1"
 # (kiss.tests.remote_daemon.HARMLESS_REBOOTS, which has this line too:
 # a daemon is started with no other).
 _REBOOT_MARKER_SCRIPT = (
-    "import os, tempfile; "
-    "home = os.environ.get('KISS_HOME') or tempfile.gettempdir(); "
-    "open(os.path.join(home, 'kiss-reboot-marker'), 'a').write('rebooted\\n')"
+    "import os, tempfile\n"
+    "home = os.environ.get('KISS_HOME') or tempfile.gettempdir()\n"
+    "with open(os.path.join(home, 'kiss-reboot-marker'), 'a', encoding='utf-8') as f:\n"
+    "    f.write('rebooted\\n')\n"
 )
 os.environ["KISS_REBOOT_COMMAND"] = shlex.join([sys.executable, "-c", _REBOOT_MARKER_SCRIPT])
 
@@ -101,13 +104,11 @@ if (
 _MIN_NOFILE_SOFT = 4096
 
 
-def _raise_nofile_soft_limit(target: int = _MIN_NOFILE_SOFT) -> None:
-    """Raise the process's ``RLIMIT_NOFILE`` soft limit to at least *target*.
+def _raise_nofile_soft_limit() -> None:
+    """Raise the process's ``RLIMIT_NOFILE`` soft limit to at least ``_MIN_NOFILE_SOFT``.
 
-    Args:
-        target: Desired minimum soft file-descriptor limit. The actual new
-            soft limit will be ``min(target, hard_limit)`` so we never try to
-            exceed the (immutable for unprivileged processes) hard cap.
+    The new soft limit is ``min(_MIN_NOFILE_SOFT, hard_limit)``: an
+    unprivileged process cannot raise its hard cap.
 
     Returns:
         None. Best-effort: silently skipped on platforms that lack the
@@ -119,9 +120,7 @@ def _raise_nofile_soft_limit(target: int = _MIN_NOFILE_SOFT) -> None:
     import resource  # POSIX-only; imported lazily so Windows imports stay clean.
 
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if soft >= target:
-        return
-    new_soft = target if hard == resource.RLIM_INFINITY else min(target, hard)
+    new_soft = _MIN_NOFILE_SOFT if hard == resource.RLIM_INFINITY else min(_MIN_NOFILE_SOFT, hard)
     if new_soft <= soft:
         return
     try:
@@ -148,8 +147,10 @@ def pytest_addoption(parser: pytest.Parser, pluginmanager: pytest.PytestPluginMa
         None. Fallback options are added to *parser* in place only when the
         ``pytest-cov`` plugin is absent (e.g. under ``-p no:cov``).
     """
-    if pluginmanager.hasplugin("pytest_cov"):
-        # pytest-cov is active and already owns --cov/--cov-branch.
+    if pluginmanager.hasplugin("pytest_cov") or pluginmanager.hasplugin("pytest_cov.plugin"):
+        # pytest-cov is active and already owns --cov/--cov-branch: loaded by
+        # its entry point it is named "pytest_cov", by ``-p pytest_cov.plugin``
+        # (with plugin autoloading off) after its module.
         return
     group = parser.getgroup("cov", "coverage reporting (disabled)")
     group.addoption(

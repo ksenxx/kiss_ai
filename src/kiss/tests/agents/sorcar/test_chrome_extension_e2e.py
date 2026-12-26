@@ -49,11 +49,12 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Any
+from types import FrameType
+from typing import IO, Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -69,6 +70,8 @@ from kiss.agents.sorcar.chrome_bridge import (
     MAX_MESSAGE_BYTES,
     ChromeBridge,
     ChromeBridgeError,
+    _release_server,
+    _result_before,
     bundled_extension,
     extension_dir,
     extension_version,
@@ -81,13 +84,14 @@ from kiss.tests.agents.sorcar.chrome_extension_harness import (
     BACKGROUND_JS,
     CHROMIUM_LOG,
     ExtensionChromium,
+    serving_http,
     start_chromium,
     stop_chromium,
 )
 from kiss.tests.agents.sorcar.test_chrome_bridge_sweep1030 import LinePause
 from kiss.tests.branded_package import SEAMLESS_LOOP, make_branded_package
-from kiss.tests.conftest import posix_only
-from kiss.tests.server.pause import Pause
+from kiss.tests.conftest import posix_only, source_pinned_env, wait_for
+from kiss.tests.server.pause import Pause, Pauses
 
 # What a command answers once its deadline has passed, wherever it was then.
 _EXPIRED = re.compile(r"command (exceeded|waited out) its ")
@@ -227,7 +231,8 @@ _LISTED = [
     '<button> "Far away"',
 ]
 
-_BUSY = "const end = Date.now() + 1500; while (Date.now() < end);"  # 1.5 s of a renderer's time
+# A renderer busy until the site answers: the request is for a page ``_ANSWERING`` keeps back.
+_BUSY = "const xhr = new XMLHttpRequest(); xhr.open('GET', '/blank?held&busy', false); xhr.send();"
 _PAGES = {
     "/blank": "<!doctype html><title>Blank</title><p>blank</p>",
     "/red": '<!doctype html><title>Red</title><body style="background:#f00">',
@@ -257,6 +262,7 @@ _PAGES = {
 # Set while the site answers its ``?held`` pages: a test clears it to keep such a page loading.
 _ANSWERING = threading.Event()
 _ANSWERING.set()
+_HOLDING: list[str] = []  # the paths of the requests the site is keeping back right now
 
 
 class _Site(BaseHTTPRequestHandler):
@@ -270,7 +276,9 @@ class _Site(BaseHTTPRequestHandler):
         query = parse_qs(url.query, keep_blank_values=True)
         time.sleep(int(query.get("ms", ["0"])[0]) / 1000)
         if "held" in query:
+            _HOLDING.append(self.path)
             _ANSWERING.wait(60)
+            _HOLDING.remove(self.path)
         csp = url.path.startswith("/csp/")
         body = _PAGES.get(url.path[4:] if csp else url.path, "").encode()
         try:
@@ -297,14 +305,11 @@ def _hello(token: str, nonce: str) -> dict[str, str]:
     return {"type": "hello", "proof": _sha(f"{token}:{nonce}"), "version": extension_version()}
 
 
-def _publish(port: int, token: str, padding: int = 0) -> None:
-    """Write bridge-config.json as a bridge does: the whole file or the old one.
-
-    *padding* bytes of white space after it make the file slow to read.
-    """
+def _publish(port: int, token: str) -> None:
+    """Write bridge-config.json as a bridge does: the whole file or the old one."""
     config = extension_dir() / CONFIG_FILE_NAME
     staged = config.with_name("staged-config")
-    staged.write_text(json.dumps({"port": port, "token": token}) + " " * padding)
+    staged.write_text(json.dumps({"port": port, "token": token}))
     staged.replace(config)
 
 
@@ -326,18 +331,26 @@ class _Peer:
     reads its frames itself.
     """
 
-    def __init__(self, padding: int = 0) -> None:
-        """Listen and publish the config, followed by *padding* bytes of white space."""
+    def __init__(self) -> None:
+        """Listen and publish the config."""
         self.token = secrets.token_hex(16)
         self._accepted: queue.Queue[ServerConnection] = queue.Queue()
         self._closed = threading.Event()
         self._server = serve(self._hold, "127.0.0.1", 0)
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
-        _publish(self._server.socket.getsockname()[1], self.token, padding)
+        self._serving: threading.Thread | None = None
+        try:
+            self._serving = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._serving.start()
+            _publish(self._server.socket.getsockname()[1], self.token)
+        except BaseException:
+            self.close()
+            raise
 
     def _hold(self, ws: ServerConnection) -> None:
         self._accepted.put(ws)
-        self._closed.wait()  # the connection lives until the peer closes
+        # The connection lives until the peer closes (bounded: a leaked peer
+        # does not keep its handler threads forever).
+        self._closed.wait(600)
 
     def accept(self, timeout: float = 30.0) -> ServerConnection:
         """The extension's next connection, not yet greeted."""
@@ -353,9 +366,10 @@ class _Peer:
         return _Link(ws)
 
     def close(self) -> None:
-        """Close every connection and stop listening."""
+        """Close every connection, stop listening, and release the server's wake-up channel."""
         self._closed.set()
-        self._server.shutdown()
+        self._server.socket.close()
+        _release_server(self._server, self._serving)
 
 
 class _Link:
@@ -376,19 +390,29 @@ class _Link:
 
     def reply(self, msg_id: int) -> dict[str, Any]:
         """The reply frame to command *msg_id*, whatever order the replies come in."""
+        deadline = time.monotonic() + 30
         while msg_id not in self._replies:
-            self._read()
+            self._read(deadline, f"the reply to command {msg_id}")
         return self._replies.pop(msg_id)
 
     def heard(self, kind: str) -> dict[str, Any]:
         """The next frame of the type *kind* the extension sent unasked."""
+        deadline = time.monotonic() + 30
         while not any(frame["type"] == kind for frame in self._told):
-            self._read()
+            self._read(deadline, f"a {kind!r} frame")
         return self._told.pop(next(i for i, f in enumerate(self._told) if f["type"] == kind))
 
-    def _read(self) -> None:
-        """Take the extension's next frame: a reply, or what it says unasked (pings left out)."""
-        frame = json.loads(self.ws.recv(timeout=30))
+    def _read(self, deadline: float, awaited: str) -> None:
+        """Take the extension's next frame: a reply, or what it says unasked (pings left out).
+
+        Pings and other frames do not extend *deadline*, by which *awaited* must have come.
+        """
+        left = deadline - time.monotonic()
+        assert left > 0, f"{awaited} never came"
+        try:
+            frame = json.loads(self.ws.recv(timeout=left))
+        except TimeoutError:
+            raise AssertionError(f"{awaited} never came") from None
         if "id" in frame:
             self._replies[frame["id"]] = frame
         elif frame["type"] != "ping":
@@ -421,10 +445,80 @@ def _in_thread(fn: Callable[..., Any], *args: Any) -> Future[Any]:
 
 def _until(condition: Callable[[], Any], timeout: float = 10.0) -> None:
     """Wait until ``condition()`` is true."""
+    assert wait_for(condition, timeout), "the condition never came true"
+
+
+def _worker_state(chrome: _Chrome, expression: str, timeout: float = 15.0) -> Any:
+    """What *expression* is in the service worker, once it is truthy there."""
     deadline = time.monotonic() + timeout
-    while not condition():
-        assert time.monotonic() < deadline, "the condition never came true"
-        time.sleep(0.02)
+    while not (value := chrome.browser.worker_eval(expression)):
+        assert time.monotonic() < deadline, f"the worker never showed: {expression}"
+        time.sleep(0.05)
+    return value
+
+
+_HELD = "new Promise((done) => { window.finish = done; })"  # a script only _let_go ends
+
+
+def _held(chrome: _Chrome, url: str) -> bool:
+    """Whether the page showing *url* runs ``_HELD``."""
+    return bool(chrome.browser.page_eval(url, "typeof window.finish === 'function'"))
+
+
+def _let_go(chrome: _Chrome, url: str, result: str = "done") -> None:
+    """End the ``_HELD`` script of the page showing *url*, if it runs one, with *result*."""
+    chrome.browser.page_eval(url, f"window.finish && window.finish({json.dumps(result)}); 1")
+
+
+@contextmanager
+def _in_flight(chrome: _Chrome, tab: int, url: str) -> Iterator[Future[Any]]:
+    """A command of *tab*, which shows *url*, that lasts for as long as the block wants.
+
+    Its script is running when the block begins and returns when the block
+    calls :func:`_let_go`.  Leaving the block ends a script that still runs
+    and waits for the thread the command was sent from.
+    """
+    call = _in_thread(chrome.evaluate, tab, _HELD, 30)
+    try:
+        _until(partial(_held, chrome, url))
+        yield call
+    finally:
+        if url in chrome.browser.pages():
+            _let_go(chrome, url)
+        call.exception(35)  # over, whatever became of it
+
+
+def _line(stream: IO[str], timeout: float = 60.0) -> str:
+    """The next line a child writes to *stream*; fails when none comes in *timeout* s or at EOF."""
+    line = str(_in_thread(stream.readline).result(timeout))
+    assert line, "the child ended without writing the line"
+    return line
+
+
+def _http_head(sock: socket.socket, timeout: float) -> bytes:
+    """The HTTP request head read from *sock*, through its blank line, within *timeout* s."""
+    deadline = time.monotonic() + timeout
+    head = b""
+    limit = 65536
+    while b"\r\n\r\n" not in head:
+        left = deadline - time.monotonic()
+        assert left > 0, f"the request head did not end within {timeout} s: {head!r}"
+        assert len(head) < limit, "the request head never ended"
+        sock.settimeout(left)
+        chunk = sock.recv(limit - len(head))
+        assert chunk, f"the connection ended within the request head: {head!r}"
+        head += chunk
+    return head
+
+
+def _assert_exceeded(error: str, most: float) -> None:
+    """*error* is the extension's word that a command ran out of a deadline of *most* s or less.
+
+    The bridge gives the extension what is left of the caller's time when it sends the
+    command, less its reply margin: any wait before the send makes the deadline shorter.
+    """
+    found = re.search(r"command exceeded its (\d+(?:\.\d+)?)s deadline", error)
+    assert found and 0 < float(found[1]) <= most, error
 
 
 def _tab_shows(bridge: ChromeBridge, wanted: dict[str, Any]) -> bool:
@@ -439,6 +533,7 @@ class _Chrome:
     browser: ExtensionChromium
     site: str
     bridge: ChromeBridge | None = None
+    ran: set[str] = field(default_factory=set)  # node ids of the tests that passed on it
 
     def live_bridge(self) -> ChromeBridge:
         """A real bridge the extension is connected to (the last test's, while it lasts)."""
@@ -462,12 +557,12 @@ class _Chrome:
             self.bridge = None
 
     @contextmanager
-    def peer(self, padding: int = 0, clicks: int = 1) -> Iterator[_Peer]:
+    def peer(self, clicks: int = 1) -> Iterator[_Peer]:
         """A :class:`_Peer` in the bridge's place, the extension woken *clicks* times at once."""
         self.release()
-        peer = _Peer(padding)
-        self.browser.click_toolbar_icon(clicks)
+        peer = _Peer()
         try:
+            self.browser.click_toolbar_icon(clicks)
             yield peer
         finally:
             peer.close()
@@ -516,31 +611,32 @@ def chromium() -> str:
 @pytest.fixture(scope="module")
 def chrome(tmp_path_factory: pytest.TempPathFactory, chromium: str) -> Iterator[_Chrome]:
     """Chromium running the extension installed in a temporary ``$KISS_HOME``."""
-    with pytest.MonkeyPatch.context() as mp:
+    with pytest.MonkeyPatch.context() as mp, serving_http(_Site) as httpd:
         mp.setenv("KISS_HOME", str(tmp_path_factory.mktemp("kiss_home")))
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Site)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        browser = ExtensionChromium(
+            chromium, tmp_path_factory.mktemp("chrome_profile"), install_extension()
+        )
+        chrome = _Chrome(browser, f"http://127.0.0.1:{httpd.server_address[1]}")
         try:
-            browser = ExtensionChromium(
-                chromium, tmp_path_factory.mktemp("chrome_profile"), install_extension()
-            )
-            chrome = _Chrome(browser, f"http://127.0.0.1:{httpd.server_address[1]}")
-            try:
-                yield chrome
-            finally:
-                chrome.release()
-                browser.close()
+            yield chrome
         finally:
-            httpd.shutdown()
-            httpd.server_close()
+            try:
+                chrome.release()
+            finally:
+                browser.close()
 
 
 @pytest.fixture(autouse=True)
 def _pages_closed(request: pytest.FixtureRequest) -> Iterator[None]:
-    """After each test with the browser: record what its pages ran, then close them all."""
+    """After each test with the browser: record what its pages ran, then close them all.
+
+    The module is a plugin (``pytest_plugins`` below), so this runs for every test
+    collected after it, and some of those have a ``chrome`` fixture of their own.
+    """
     yield
-    if "chrome" in request.fixturenames:
-        request.getfixturevalue("chrome").browser.close_pages()
+    chrome = request.getfixturevalue("chrome") if "chrome" in request.fixturenames else None
+    if isinstance(chrome, _Chrome):
+        chrome.browser.close_pages()
 
 
 # ------------------------------------------------------------ the connection
@@ -624,12 +720,25 @@ def test_wake_ups_that_come_together_make_one_connection(chrome: _Chrome) -> Non
             peer.accept(timeout=2)
     # Clicks on a live connection open no socket either: the bridge would take a second
     # one for another profile's, replace the connection and fail the command in flight.
-    tab, _ = chrome.open("/blank?clicks")
-    slow = "new Promise((ok) => setTimeout(() => ok('done'), 1500))"
-    in_flight = _in_thread(chrome.evaluate, tab, slow)
-    time.sleep(0.3)
-    chrome.browser.click_toolbar_icon(2)
-    assert in_flight.result(10) == "done"
+    tab, url = chrome.open("/blank?clicks")
+    worker = chrome.browser.worker_eval
+    with _in_flight(chrome, tab, url) as in_flight:
+        # Called for each click after the extension's own listener, and for 15 s at most.
+        worker(
+            "globalThis.kissLive = latest; globalThis.kissClicked = new Promise((done, fail) => {"
+            " let clicks = 0;"
+            " const leave = () => {"
+            " chrome.action.onClicked.removeListener(count); clearTimeout(late); };"
+            " const late = setTimeout(() => { leave(); fail(new Error('no two clicks')); }, 15000);"
+            " const count = () => { if (++clicks === 2) { leave(); done(clicks); } };"
+            " chrome.action.onClicked.addListener(count); }); 1"
+        )
+        chrome.browser.click_toolbar_icon(2)
+        assert worker("kissClicked") == 2  # the worker has handled both clicks ...
+        _until(lambda: not worker("connecting"))
+        assert worker("latest === kissLive && ws === kissLive.sock")  # ... and made no socket
+        _let_go(chrome, url)
+        assert in_flight.result(10) == "done"
 
 
 def test_a_port_that_never_answers_is_given_up_after_ten_seconds(chrome: _Chrome) -> None:
@@ -638,19 +747,20 @@ def test_a_port_that_never_answers_is_given_up_after_ten_seconds(chrome: _Chrome
     with closing(socket.create_server(("127.0.0.1", 0))) as listener:
         listener.settimeout(15)
         _publish(listener.getsockname()[1], "stale")
+        woken = time.monotonic()  # before the socket's ten seconds began
         chrome.browser.click_toolbar_icon()
         first, _ = listener.accept()
         with closing(first):
-            began = time.monotonic()
+            began = time.monotonic()  # after they began
+            assert b"Upgrade: websocket" in _http_head(first, 15)
             first.settimeout(15)
-            assert b"Upgrade: websocket" in first.recv(65536)
             # A wake-up while that socket is still connecting opens no second one.
             chrome.browser.click_toolbar_icon()
             listener.settimeout(2)
             with pytest.raises(TimeoutError):
                 listener.accept()
             assert first.recv(65536) == b""  # given up
-            assert 7 < time.monotonic() - began < 14
+            assert time.monotonic() - woken > 7 and time.monotonic() - began < 14
         listener.settimeout(15)
         listener.accept()[0].close()  # and tried again
 
@@ -687,19 +797,24 @@ def test_a_bridge_file_that_is_never_read_to_its_end_holds_up_one_attempt(chrome
 # attach Chrome answers late). Only a stand-in for Chrome would never answer them.
 
 
-def test_the_extension_finds_a_bridge_started_later(chrome: _Chrome) -> None:
+def test_the_extension_finds_a_bridge_started_later(
+    chrome: _Chrome, refusing_port: int
+) -> None:
     """No bridge, then a dead port in the file: it keeps trying and finds the next bridge."""
     chrome.new_bridge()
     # The alarm that starts a new worker after Chrome ended this one is
     # armed on a live connection, and still armed with the bridge gone.
     assert chrome.browser.worker_eval(_ALARMS) == 1
     chrome.release()  # the bridge withdraws its file
-    time.sleep(3.5)  # one retry finds no file
+    # The worker has seen the close once it holds no socket: its retry is armed by then.
+    armed = _worker_state(chrome, "ws === null && retryTimer")
+    # One retry finds no file: an attempt that made no socket arms the next one at its end.
+    _worker_state(chrome, f"!connecting && ws === null && retryTimer !== {armed}")
     assert chrome.browser.worker_eval(_ALARMS) == 1
-    with closing(socket.create_server(("127.0.0.1", 0))) as gone:
-        port = gone.getsockname()[1]
-    _publish(port, "left behind")  # a bridge that died left its file: the port refuses
-    time.sleep(3.5)
+    # A bridge that died left its file: the port refuses.
+    _publish(refusing_port, "left behind")
+    # One attempt made a socket for that port, and the socket is gone again: refused.
+    _worker_state(chrome, "latest.token === 'left behind' && ws === null")
     chrome.bridge = ChromeBridge(write_config=True)
     chrome.bridge.start(takeover=True)
     assert chrome.bridge.wait_for_extension(15), "the retry did not find the new bridge"
@@ -757,16 +872,21 @@ def test_a_second_profile_keeps_the_first_away_until_its_icon_is_clicked(
 def test_the_commands_of_a_connection_that_closed_do_not_run(chrome: _Chrome) -> None:
     """Still queued when its connection closes, a command is dropped: its page never sees it."""
     tab, url = chrome.open("/blank?closed")
-    slow = "new Promise((ok) => setTimeout(() => ok('slow'), 1500))"
-    running = _in_thread(chrome.evaluate, tab, slow)
-    time.sleep(0.3)  # the first is running: the second waits for the tab
-    queued = _in_thread(chrome.evaluate, tab, "document.title = 'ran after the close'")
-    time.sleep(0.3)
-    chrome.release()  # the bridge stops, and its connection closes
-    for call in (running, queued):
-        with pytest.raises(ChromeBridgeError):
-            call.result(10)
-    time.sleep(2.5)  # the first is over by now, and the second's turn has come
+    last = f"tabChains.get({tab})"  # the last command in the tab's queue
+    with _in_flight(chrome, tab, url) as running:  # the first is running
+        chrome.browser.worker_eval(f"globalThis.kissAhead = {last}; 1")
+        queued = _in_thread(chrome.evaluate, tab, "document.title = 'ran after the close'")
+        try:
+            _worker_state(chrome, f"tabChains.has({tab}) && {last} !== kissAhead")  # it waits
+            chrome.release()  # the bridge stops, and its connection closes
+            for call in (running, queued):
+                with pytest.raises(ChromeBridgeError):
+                    call.result(10)
+            _worker_state(chrome, "ws === null")  # the extension has seen the close
+            _let_go(chrome, url)  # the first is over ...
+            _worker_state(chrome, f"!tabChains.has({tab})")  # ... and the second's turn has come
+        finally:
+            queued.exception(15)  # over, whatever became of it
     assert chrome.browser.page_eval(url, "document.title") == "Blank"
     assert chrome.evaluate(tab, "document.title") == "Blank"  # the next bridge's commands run
 
@@ -846,24 +966,17 @@ def test_a_debugger_left_by_an_ended_worker_does_not_block_its_tab(chrome: _Chro
     tab, url = chrome.open("/csp/blank?orphan")
     bridge = chrome.live_bridge()
     script = "document.title = 'attached'; new Promise(() => {})"
-    # Why the extension is refused a debugger on the tab ("" when it gets one):
-    # it has one there already.
-    refusal = (
-        f"chrome.debugger.attach({{ tabId: {tab} }}, '1.3')"
-        f".then(() => chrome.debugger.detach({{ tabId: {tab} }}))"
-        ".then(() => '', (e) => e.message)"
-    )
     try:
         stuck = _in_thread(chrome.evaluate, tab, script, 60)
         _until(lambda: chrome.browser.page_eval(url, "document.title") == "attached")
-        assert "Another debugger is already attached" in chrome.browser.worker_eval(refusal)
+        assert "Another debugger is already attached" in _debugger_refusal(chrome, tab)
         chrome.browser.kill_worker()
         with pytest.raises(ChromeBridgeError, match="extension disconnected"):
             stuck.result(10)
         chrome.browser.click_toolbar_icon()  # the next worker
         assert bridge.wait_for_extension(30)
         # Dropped before the first command, on a tab no command has named since.
-        assert chrome.browser.worker_eval(refusal) == ""
+        assert _debugger_refusal(chrome, tab) == ""
         assert chrome.evaluate(tab, "1 + 1") == 2
     finally:
         chrome.fresh_worker()
@@ -950,18 +1063,25 @@ def test_a_page_load_is_waited_for_fifteen_seconds_at_most(chrome: _Chrome) -> N
     assert (pending["title"], pending["status"]) == ("Pending", "loading")
     # A new tab whose first page has not answered yet is listed with the URL it
     # is opening (Chrome's pendingUrl), not with an empty one.
-    late = chrome.site + "/blank?ms=3000"
-    opening = _in_thread(bridge.call, "open_tab", {"url": late, "active": False}, 20)
-    time.sleep(1)
-    assert late in [listed["url"] for listed in bridge.call("list_tabs", timeout=10)]
+    late = chrome.site + "/blank?held&opening"
+    _ANSWERING.clear()  # the site keeps the page back until the tab has been listed
+    try:
+        opening = _in_thread(bridge.call, "open_tab", {"url": late, "active": False}, 20)
+        _until(partial(_tab_shows, bridge, {"url": late, "status": "loading"}))
+    finally:
+        _ANSWERING.set()
     assert opening.result(20)["url"] == late
     tab, url = chrome.open("/blank?closing")
-    target = {"tabId": tab, "url": chrome.site + "/blank?ms=3000"}
-    slow = _in_thread(bridge.call, "navigate", target, 20)
-    time.sleep(0.5)  # the navigation waits for the site's late answer
-    chrome.browser.close_page(chrome.browser.pages()[url])
-    with pytest.raises(ChromeBridgeError, match=f"No tab with id: {tab}"):
-        slow.result(20)
+    target = {"tabId": tab, "url": chrome.site + "/blank?held&navigating"}
+    _ANSWERING.clear()  # the navigation waits for the site until the tab is closed
+    try:
+        slow = _in_thread(bridge.call, "navigate", target, 20)
+        _until(partial(_tab_shows, bridge, {"id": tab, "status": "loading"}))
+        chrome.browser.close_page(chrome.browser.pages()[url])
+        with pytest.raises(ChromeBridgeError, match=f"No tab with id: {tab}"):
+            slow.result(20)
+    finally:
+        _ANSWERING.set()
 
 
 def test_a_command_for_a_tab_that_is_gone_fails_by_name(chrome: _Chrome) -> None:
@@ -1049,7 +1169,7 @@ def test_a_tab_with_no_page_loaded_is_loaded_before_it_is_read_or_shown(chrome: 
         chrome.type_text(tab, save, "x")
     # A page slow to come back is waited for: a capture taken as soon as the tab is in front
     # would show an empty one.
-    red, red_url = chrome.open("/red?ms=1500")
+    red, red_url = chrome.open("/red?ms=1500&held")
     chrome.open("/blank?front-again")
     _unload(chrome, red, red_url, crashed=False)
     assert _centre(bridge.call("screenshot", {"tabId": red}, 20)) == _RED
@@ -1057,9 +1177,20 @@ def test_a_tab_with_no_page_loaded_is_loaded_before_it_is_read_or_shown(chrome: 
     # "unloaded": the capture waits for that same load.
     chrome.open("/blank?front-once-more")
     _unload(chrome, red, red_url, crashed=False)
-    reading = _in_thread(chrome.evaluate, red, "document.title", 20)
-    _until(partial(_tab_shows, bridge, {"id": red, "status": "loading"}))
-    assert _centre(bridge.call("screenshot", {"tabId": red}, 20)) == _RED
+    _ANSWERING.clear()  # the site keeps the page back until the capture waits for its load
+    try:
+        reading = _in_thread(chrome.evaluate, red, "document.title", 20)
+        _until(partial(_tab_shows, bridge, {"id": red, "status": "loading"}))
+        chrome.browser.worker_eval("globalThis.kissFocus = focusQueue; 1")
+        shot = _in_thread(bridge.call, "screenshot", {"tabId": red}, 20)
+        _worker_state(chrome, "focusQueue !== kissFocus")  # the capture has begun ...
+        # ... and Chrome has told it of the tab by the time it tells this: the tab was loading
+        # and its load under way.
+        state = f"chrome.tabs.get({red}).then((tab) => restores.has({red}) && tab.status)"
+        assert chrome.browser.worker_eval(state) == "loading"
+    finally:
+        _ANSWERING.set()
+    assert _centre(shot.result(25)) == _RED
     assert reading.result(10) == "Red"
     chrome.open("/blank?front-at-last")
     _unload(chrome, red, red_url, crashed=True)
@@ -1145,16 +1276,15 @@ def test_a_focus_command_past_its_deadline_is_refused_at_every_step(chrome: _Chr
 
 def test_a_command_waiting_behind_another_fails_at_its_own_deadline(chrome: _Chrome) -> None:
     """Queued behind a slow script on its tab: answered at its deadline, and never run."""
-    tab, _ = chrome.open("/blank?queue")
-    slow = "new Promise((ok) => setTimeout(() => ok('slow'), 2500))"
-    ahead = _in_thread(chrome.evaluate, tab, slow)
-    time.sleep(0.3)  # the slow script is running
-    began = time.monotonic()
-    # Of the caller's second the bridge gives the extension 0.7 s; the rest is for its reply.
-    refusal = _fails(chrome, tab, "document.title = 'ran late'", 1.0)
-    assert "command exceeded its 0.7s deadline" in refusal
-    assert time.monotonic() - began < 1.6  # before the script ahead of it was done
-    assert ahead.result(10) == "slow"
+    tab, url = chrome.open("/blank?queue")
+    with _in_flight(chrome, tab, url) as ahead:  # the slow script is running
+        # Of the caller's second the bridge gives the extension 0.7 s at most; the rest is
+        # for its reply.
+        refusal = _fails(chrome, tab, "document.title = 'ran late'", 1.0)
+        _assert_exceeded(refusal, 0.7)
+        assert not ahead.done()  # answered before the script ahead of it was done
+        _let_go(chrome, url, "slow")
+        assert ahead.result(10) == "slow"
     # Its turn has come by now, and it did not run.
     assert chrome.evaluate(tab, "document.title") == "Blank"
 
@@ -1259,14 +1389,21 @@ def test_a_script_past_its_deadline_never_runs_late(chrome: _Chrome) -> None:
     for path, arm in stages.items():
         tab, url = chrome.open(path)
         title = chrome.browser.page_eval(url, "document.title")
-        if arm:
-            assert chrome.evaluate(tab, arm) == "armed"
-        began = time.monotonic()
-        assert _EXPIRED.search(_fails(chrome, tab, late, 1.0)), path
-        assert time.monotonic() - began < 1.2, path  # at the deadline, not when the page was free
-        time.sleep(1.5)
+        _ANSWERING.clear()  # a busy page stays busy until the site answers it
+        try:
+            if arm:
+                assert chrome.evaluate(tab, arm) == "armed"
+                _until(lambda: _HOLDING)
+            refusal = _fails(chrome, tab, late, 1.0)
+            assert _EXPIRED.search(refusal), path
+            _assert_exceeded(refusal, 0.7)
+            # At the deadline, not when the page was free: the site still keeps it busy.
+            assert _HOLDING == ["/blank?held&busy"], path
+        finally:
+            _ANSWERING.set()
         assert chrome.browser.page_eval(url, "document.title") == title, path
         assert chrome.evaluate(tab, "6 * 7") == 42, path  # the tab takes the next command
+        assert chrome.browser.page_eval(url, "document.title") == title, path
 
 
 def test_a_deadline_that_passes_while_the_debugger_attaches_harms_no_command(
@@ -1349,8 +1486,9 @@ def test_a_script_whose_page_goes_away_fails_without_waiting_for_its_deadline(
     # The wait ends with the command as well: scripts that outlive their deadline in a page
     # that stays leave it nothing to carry, no listener for its leaving either.
     for _ in range(3):
-        with pytest.raises(ChromeBridgeError, match="command exceeded its 0.7s deadline"):
+        with pytest.raises(ChromeBridgeError) as exceeded:
             chrome.evaluate(tab, script, 1)
+        _assert_exceeded(str(exceeded.value), 0.7)
     _until(lambda: chrome.browser.page_listeners(url, "pagehide") == 0)
     # A script that still waits for its page to be read never started in it: when the page
     # goes, Chrome has nothing of it to return.
@@ -1470,14 +1608,20 @@ def test_a_click_reaches_the_element_as_a_users_click_would(chrome: _Chrome) -> 
         with pytest.raises(ChromeBridgeError, match=refusal):
             chrome.click(tab, uid)
     assert chrome.evaluate(tab, "log") == []
-    # An element out of view is scrolled to; one in view leaves the page where it is.
-    assert chrome.evaluate(tab, "scrollY") == 0
-    chrome.click(tab, _uid(lines, '<button> "Far away"'))
+    # An element out of view is scrolled to; one in view leaves the page where it is.  The
+    # clicks above scrolled the page to its lower elements and back, to where depends on the
+    # height Chrome's bars leave the window, so the page is put five pixels down first: Save,
+    # at its top, is in view there, and a scroll to it would take the page to its top.
+    save, far = (_uid(lines, f'<button> "{name}"') for name in ("Save", "Far away"))
+    assert chrome.evaluate(tab, "scrollTo(0, 5); scrollY") == 5
+    chrome.click(tab, save)
+    assert chrome.evaluate(tab, "scrollY") == 5
+    chrome.click(tab, far)
     scrolled = chrome.evaluate(tab, "scrollY")
     assert scrolled > 1000
-    chrome.click(tab, _uid(lines, '<button> "Far away"'))
+    chrome.click(tab, far)
     assert chrome.evaluate(tab, "scrollY") == scrolled
-    chrome.click(tab, _uid(lines, '<button> "Save"'))
+    chrome.click(tab, save)
     assert chrome.evaluate(tab, "scrollY") < scrolled
 
 
@@ -1648,16 +1792,19 @@ def test_a_handle_of_an_earlier_kiss_is_no_element_of_a_later_snapshot(chrome: _
     chrome.evaluate(tab, "document.getElementById('save').remove(); log.splice(0); 1")
     chrome.release()
     other = subprocess.Popen(
-        [sys.executable, "-c", _OTHER_KISS, str(tab), str(save)], stdout=subprocess.PIPE, text=True
+        [sys.executable, "-c", _OTHER_KISS, str(tab), str(save)],
+        env=source_pinned_env(),
+        stdout=subprocess.PIPE,
+        text=True,
     )
     try:
-        assert other.stdout is not None and other.stdout.readline() == "started\n"
+        assert other.stdout is not None and _line(other.stdout) == "started\n"
         chrome.browser.click_toolbar_icon()
-        listing, clicked = json.loads(other.stdout.readline())
+        listing, clicked = json.loads(_line(other.stdout))
         other.wait(30)
     finally:
         other.kill()  # one that failed on its way; it has ended otherwise
-        other.wait()
+        other.wait(30)
     assert save not in _handles(listing.split("\n"))
     assert re.match(rf"refused: .*element \[{save}\] no longer exists", clicked)
     assert chrome.evaluate(tab, "log") == []
@@ -1749,6 +1896,45 @@ def _telling(tab: int) -> bool:
     return any(thread.name == f"chrome-tab-{tab}" for thread in threading.enumerate())
 
 
+_JOIN = chrome_mirror._Feed.join.__code__
+
+
+def _always(entering: dict[str, Any]) -> bool:
+    """``Pause`` matcher: every call."""
+    return True
+
+
+def _waiting_for_the_viewer() -> int:
+    """How many threads are in ``_Feed.join``, joining the thread that tells the viewer.
+
+    A thread that got there stays until the viewer has been told; one that
+    waits for nothing (a broken join, a viewer that leaves from what it is
+    told) never shows up here.
+    """
+    joining = 0
+    for innermost in sys._current_frames().values():
+        frame: FrameType | None = innermost
+        codes = set()
+        while frame is not None:
+            codes.add(frame.f_code)
+            frame = frame.f_back
+        joining += _JOIN in codes and threading.Thread.join.__code__ in codes
+    return joining
+
+
+class _AskedAgain:
+    """``Pause`` matcher: the second call of ``ChromeBridge._request`` that asks for a detach."""
+
+    def __init__(self) -> None:
+        self._asked = 0
+
+    def __call__(self, requesting: dict[str, Any]) -> bool:
+        if requesting["cmd"] != "debugger_detach":
+            return False
+        self._asked += 1
+        return self._asked == 2
+
+
 def test_a_watched_tab_streams_its_picture_until_the_session_detaches(chrome: _Chrome) -> None:
     """New frames come for as long as each is acknowledged, and stop with the session."""
     tab, _ = chrome.open("/blink")
@@ -1812,13 +1998,15 @@ def test_a_viewers_pointer_and_keys_act_in_the_watched_tab(chrome: _Chrome) -> N
     # A detach waits for what the viewer is being told, and the viewer may call the session
     # from there: a detach of its own, which waits for nothing.
     viewer.looking.clear()
-    viewer.leaves = session
-    session.send("Runtime.enable", {})  # Chrome tells of the page's script contexts at once
-    _until(lambda: viewer.events.qsize() == 1)
-    leaving = _in_thread(session.detach)
-    time.sleep(0.3)
-    assert not leaving.done()
-    viewer.looking.set()
+    try:
+        viewer.leaves = session
+        session.send("Runtime.enable", {})  # Chrome tells of the page's script contexts at once
+        _until(lambda: viewer.events.qsize() == 1)
+        leaving = _in_thread(session.detach)
+        _until(lambda: leaving.done() or _waiting_for_the_viewer() == 1)
+        assert not leaving.done()  # it waits for what the viewer is being told
+    finally:
+        viewer.looking.set()
     assert leaving.result(10) is None and not _telling(tab)
     assert viewer.leaves is None and viewer.events.qsize() == 1  # told nothing more
     assert _debugger_refusal(chrome, tab) == ""
@@ -1852,11 +2040,15 @@ def test_a_script_behind_a_policy_and_a_viewer_share_the_tabs_debugger(chrome: _
     assert _debugger_refusal(chrome, tab) == ""
 
 
-def test_a_session_that_chrome_ends_tells_its_viewer_once(chrome: _Chrome) -> None:
+def test_a_session_that_chrome_ends_tells_its_viewer_once(
+    chrome: _Chrome, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A closed tab or a debugger Chrome took away ends the session; every closed tab is told."""
-    bridge = chrome.live_bridge()
+    # A bridge of this test's own, its hook taken off at the end: no earlier test's
+    # removals are heard, and no later test's.
+    bridge = chrome.new_bridge()
     removed: list[int] = []
-    bridge.on_tab_removed = lambda _connection, tab_id: removed.append(tab_id)
+    monkeypatch.setattr(bridge, "on_tab_removed", lambda _conn, tab_id: removed.append(tab_id))
     closing, url = chrome.open("/blank?closing")
     session, viewer = _watch(chrome, closing)
     chrome.browser.close_page(chrome.browser.pages()[url])
@@ -1945,7 +2137,7 @@ def test_a_viewer_is_told_nothing_once_detach_has_returned(chrome: _Chrome) -> N
         chrome.browser.close_page(chrome.browser.pages()[url])
         assert telling.paused.wait(10)
         leaving = _in_thread(session.detach)
-        time.sleep(0.3)
+        _until(lambda: leaving.done() or _waiting_for_the_viewer() == 1)
         assert not leaving.done()  # the viewer is yet to be told
     assert leaving.result(10) is None and not _telling(tab)
     assert viewer.ended.get_nowait() == "the tab's debugger was detached: target_closed"
@@ -1992,13 +2184,20 @@ def test_a_debugger_let_go_as_chrome_takes_it_does_not_end_the_next_one(chrome: 
     while True:
         session, viewer = _watch(chrome, tab)
         chrome.browser.stop_worker_at("tunnel.watch === args.watch")
-        leaving = _in_thread(session.detach)
-        chrome.browser.await_stopped_worker()
-        watching = _in_thread(_watch, chrome, tab)
-        time.sleep(0.3)  # the attach reaches the worker before Chrome's word does
-        chrome.browser.navigate_page(page, "chrome://version")  # no page to debug
-        chrome.browser.navigate_page(page, url)
-        chrome.browser.let_worker_go()
+        try:
+            leaving = _in_thread(session.detach)
+            chrome.browser.await_stopped_worker()
+            # The attach is on the worker's socket before Chrome is given its word to say:
+            # the thread that wrote it has gone on to wait for the reply (seen, not held).
+            with Pause(_result_before.__code__, _always, hold=0) as sent:
+                watching = _in_thread(_watch, chrome, tab)
+                assert sent.paused.wait(10)
+            chrome.browser.navigate_page(page, "chrome://version")  # no page to debug
+            chrome.browser.navigate_page(page, url)
+            chrome.browser.let_worker_go()
+        except BaseException:
+            chrome.fresh_worker()  # no later test meets a worker that stands still
+            raise
         assert leaving.result(10) is None
         second, other = watching.result(10)
         assert _value(second, "document.title") == "Blank"
@@ -2066,17 +2265,19 @@ def test_a_viewer_that_falls_behind_loses_its_session(chrome: _Chrome, taken: bo
     tab, _ = chrome.open(f"/blank?behind={taken}")
     session, viewer = _watch(chrome, tab)
     viewer.looking.clear()  # held up by the first event it is told
-    session.send("Runtime.enable", {})
-    # The tab is let go at once, while its viewer is still held up. A viewer that has taken it
-    # by then (the thread that lets go is held for it) keeps it: the debugger is no longer the
-    # first one's, and what reaches the first session meanwhile finds it over.
-    with LinePause(chrome_mirror._Feed._let_go, "try:") if taken else nullcontext():
-        assert chrome.evaluate(tab, _FLOOD.format(megabytes), 60) == 1
-        _until(partial(_over, session), 30)
-        second = _watch(chrome, tab)[0] if taken else None
-    if second is None:
-        _until(lambda: _debugger_refusal(chrome, tab) == "")
-    viewer.looking.set()
+    try:
+        session.send("Runtime.enable", {})
+        # The tab is let go at once, while its viewer is still held up. A viewer that has taken
+        # it by then (the thread that lets go is held for it) keeps it: the debugger is no
+        # longer the first one's, and what reaches the first session meanwhile finds it over.
+        with LinePause(chrome_mirror._Feed._let_go, "try:") if taken else nullcontext():
+            assert chrome.evaluate(tab, _FLOOD.format(megabytes), 60) == 1
+            _until(partial(_over, session), 30)
+            second = _watch(chrome, tab)[0] if taken else None
+        if second is None:
+            _until(lambda: _debugger_refusal(chrome, tab) == "")
+    finally:
+        viewer.looking.set()
     assert "fell behind" in viewer.ended.get(timeout=20)
     assert viewer.events.qsize() == 1  # nothing of what waited for it, nor of what came after
     if second is not None:
@@ -2193,12 +2394,15 @@ def test_a_detach_is_asked_for_until_a_busy_connection_takes_it(chrome: _Chrome)
     bridge = chrome.live_bridge()
     watch = bridge.attach_debugger(tab, _deaf, 10)
     first_line = "budget = max(deadline - time.monotonic(), 0.0)"
-    with Pause(ChromeBridge._send.__code__, _detaches) as late:
+    late = Pause(ChromeBridge._send.__code__, _detaches)
+    # Held for no time, only seen: one asking is over, the connection busy for all of it.
+    asked_again = Pause(ChromeBridge._request.__code__, _AskedAgain(), hold=0)
+    with Pauses(late, asked_again):
         with LinePause(ChromeBridge._send, first_line) as sending:
             listing = _in_thread(bridge.call, "list_tabs", None, 20)
             assert sending.paused.wait(10)
             leaving = _in_thread(bridge.detach_debugger, tab, watch, asking)
-            time.sleep(1)
+            assert asked_again.paused.wait(10)
             assert not leaving.done()  # still asking: the connection lives, the debugger with it
         assert late.paused.wait(10)  # the detach has the connection ...
         time.sleep(asking)  # ... and nothing left of its time when it goes on
@@ -2218,7 +2422,7 @@ def test_a_session_attached_anew_tells_nothing_more_of_the_attachment_that_ended
         _watch(chrome, tab)
         assert telling.paused.wait(10)
         again = _in_thread(session.attach, viewer.on_event, viewer.on_detached)
-        time.sleep(0.3)
+        _until(lambda: again.done() or _waiting_for_the_viewer() == 1)
         assert not again.done()
     assert again.result(10) is None
     assert viewer.ended.get_nowait() == taken  # said before the tab was attached anew
@@ -2243,7 +2447,7 @@ def test_a_viewer_that_leaves_at_the_end_it_is_told_does_not_hold_up_the_next_at
         _watch(chrome, tab)
         assert telling.paused.wait(10)
         both = [_in_thread(session.attach, viewer.on_event, viewer.on_detached) for _ in range(2)]
-        time.sleep(0.3)
+        _until(lambda: both[0].done() or both[1].done() or _waiting_for_the_viewer() == 2)
         assert not (both[0].done() or both[1].done())  # the end is yet to be told
     # Neither waited for the viewer's detach, which had the session to itself.
     refusals = sorted(str(attaching.exception(5)) for attaching in both)
@@ -2453,7 +2657,7 @@ def test_an_install_is_the_same_extension_under_the_products_own_name(
     )
     try:
         assert bridge.stdout is not None and bridge.stdin is not None
-        installed, steps = json.loads(bridge.stdout.readline())
+        installed, steps = json.loads(_line(bridge.stdout))
         assert steps == (
             "Tick this box and close Settings. Then, in Chrome on the computer "
             f"that runs {product}, open chrome://extensions, turn on Developer mode, click "
@@ -2475,12 +2679,12 @@ def test_an_install_is_the_same_extension_under_the_products_own_name(
             assert title == f"{product} Bridge — click to reconnect"
             bridge.stdin.write("\n")
             bridge.stdin.flush()
-            assert json.loads(bridge.stdout.readline()) == [True, "Red", 42]
+            assert json.loads(_line(bridge.stdout)) == [True, "Red", 42]
         finally:
             browser.close()
     finally:
         bridge.kill()
-        bridge.wait()
+        bridge.wait(30)
 
 
 # The bridge of a copy of the package, in the home of this module's browser.  For every
@@ -2525,7 +2729,12 @@ class _NewerProduct:
             text=True,
         )
         assert self._bridge.stdout is not None
-        self.version = self._bridge.stdout.readline().strip()  # of the extension it installed
+        try:
+            self.version = _line(self._bridge.stdout).strip()  # of the extension it installed
+        except BaseException:
+            self._bridge.kill()
+            self._bridge.wait(30)
+            raise
 
     def command(self, wait: float) -> str:
         """Wait *wait* seconds at most for the extension, then run a command through the bridge.
@@ -2536,17 +2745,18 @@ class _NewerProduct:
         assert self._bridge.stdin is not None and self._bridge.stdout is not None
         self._bridge.stdin.write(f"{wait}\n")
         self._bridge.stdin.flush()
-        return str(json.loads(self._bridge.stdout.readline()))
+        # The wait, then the command's own ten seconds.
+        return str(json.loads(_line(self._bridge.stdout, wait + 30)))
 
     def stop(self) -> None:
         """Stop the bridge, which takes its config file with it."""
         assert self._bridge.stdin is not None
-        self._bridge.stdin.close()
         try:
+            self._bridge.stdin.close()  # a child that closed its end makes this a BrokenPipeError
             self._bridge.wait(30)
         finally:
             self._bridge.kill()
-            self._bridge.wait()
+            self._bridge.wait(30)
 
 
 def test_a_newer_install_reaches_a_running_chrome_by_itself(
@@ -2569,7 +2779,11 @@ def test_a_newer_install_reaches_a_running_chrome_by_itself(
     chrome.browser.set_developer_mode(True)
     chrome.release()
     chrome.browser.stop_worker_at("chrome.runtime.reload()")
-    newer = _NewerProduct(tmp_path)
+    try:
+        newer = _NewerProduct(tmp_path)
+    except BaseException:
+        chrome.fresh_worker()  # no later test meets a worker that stands still
+        raise
     try:
         assert newer.version != extension_version()
         chrome.browser.click_toolbar_icon()
@@ -2579,10 +2793,12 @@ def test_a_newer_install_reaches_a_running_chrome_by_itself(
         assert newer.command(60) == "list"  # the newer bridge drives the extension it installed
         assert chrome.browser.worker_eval(_LOADED) == [newer.version, True]
     finally:
-        newer.stop()
-        with chrome.browser.switched_off():
-            chrome.bridge = ChromeBridge(write_config=True)
-            chrome.bridge.start(takeover=True)  # installs this product's files again
+        try:
+            newer.stop()
+        finally:  # the browser is switched back on whether or not the stop failed
+            with chrome.browser.switched_off():
+                chrome.bridge = ChromeBridge(write_config=True)
+                chrome.bridge.start(takeover=True)  # installs this product's files again
     assert chrome.bridge.wait_for_extension(30), "the extension never came back"
     assert chrome.browser.worker_eval(_LOADED) == [extension_version(), None]
     assert isinstance(chrome.bridge.call("list_tabs", timeout=10), list)
@@ -2649,25 +2865,26 @@ def test_a_chrome_that_loaded_the_extension_from_the_old_folder_runs_the_moved_i
     try:
         product = subprocess.Popen(
             [sys.executable, "-c", _SERVE],
-            env=os.environ
-            | {"HOME": str(home), "USERPROFILE": str(home), "KISS_HOME": str(home / ".kiss")},
+            env=source_pinned_env(
+                HOME=str(home), USERPROFILE=str(home), KISS_HOME=str(home / ".kiss"),
+            ),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
         )
         try:
             assert product.stdin is not None and product.stdout is not None
-            assert product.stdout.readline().strip() == extension_version()  # its bridge is up
+            assert _line(product.stdout).strip() == extension_version()  # its bridge is up
             assert Path(os.readlink(old)) == new
             assert CONFIG_FILE_NAME in os.listdir(new)
             browser.new_worker()
             browser.click_toolbar_icon()
             product.stdin.write("30\n")
             product.stdin.flush()
-            assert json.loads(product.stdout.readline()) == "list"
+            assert json.loads(_line(product.stdout)) == "list"
         finally:
             product.kill()
-            product.wait()
+            product.wait(30)
     finally:
         browser.close()
 
@@ -2782,13 +2999,19 @@ def _failure_while_upgraded(chromium: str, before: tuple[Path, Path], root: Path
     """
     installing = subprocess.Popen(
         [sys.executable, "-c", _UPGRADING, *map(str, before)],
-        env=os.environ | {"KISS_HOME": str(root / "home")},
+        env=source_pinned_env(KISS_HOME=str(root / "home")),
         stdout=subprocess.PIPE,
         text=True,
     )
     try:
         assert installing.stdout is not None
-        extension = Path(installing.stdout.readline().strip())
+        reported = _line(installing.stdout).strip()
+        extension = Path(reported)
+        # An installer that ended early prints nothing: never write a config into
+        # a folder that is not the test's own install.
+        assert reported and extension.is_absolute() and extension.is_relative_to(root), (
+            f"the installer reported {reported!r} (exit code {installing.poll()})"
+        )
         with closing(socket.create_server(("127.0.0.1", 0))) as bridge:
             bridge.settimeout(0.2)
             config = {"port": bridge.getsockname()[1], "token": secrets.token_hex(16)}
@@ -2811,7 +3034,7 @@ def _failure_while_upgraded(chromium: str, before: tuple[Path, Path], root: Path
                     return failure
     finally:
         installing.kill()
-        installing.wait()
+        installing.wait(30)
 
 
 def test_an_upgrade_installed_while_chrome_starts_leaves_the_extension_running(
@@ -2876,11 +3099,48 @@ def _slow(test: object) -> bool:
     return any(mark.name == "slow" for mark in getattr(test, "pytestmark", []))
 
 
+# This module is a plugin of its own: its two hooks tell the coverage gate which cases the
+# module has, whatever the run selects of them, and which of them passed.
+pytest_plugins = (__name__,)
+_CASES: set[str] = set()  # the cases that drive the module's browser, the slow ones left out
+_PASSED: set[str] = set()  # the cases of this module whose call passed in this process
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Note the module's cases on its browser before ``-k``, ``-m`` or ``--deselect`` drop any."""
+    _CASES.update(
+        item.nodeid
+        for item in items
+        if getattr(item, "module", None) is sys.modules[__name__]
+        and "chrome" in getattr(item, "fixturenames", ())
+        and item.get_closest_marker("slow") is None
+    )
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    """Note each case of the module whose call passed."""
+    if report.when == "call" and report.passed and Path(__file__).name in report.nodeid:
+        _PASSED.add(report.nodeid)
+
+
+@pytest.fixture(autouse=True)
+def _noted_on_the_browser(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Note each test that drove the module's browser and passed, for the coverage gate."""
+    chrome = request.getfixturevalue("chrome") if "chrome" in request.fixturenames else None
+    yield
+    if chrome is not None and request.node.nodeid in _PASSED:
+        chrome.ran.add(request.node.nodeid)
+
+
 def test_every_line_of_the_extension_ran(chrome: _Chrome, request: pytest.FixtureRequest) -> None:
     """V8's own count, in the worker and in the pages: no code of ``background.js`` is left.
 
-    The tests above are what runs it: when some were not selected, there
-    is nothing to conclude, and this one is skipped.
+    The tests above are what runs it, every parametrization of those
+    that drive this browser: when some were not selected, or did not
+    pass on it (deselected, skipped, failed, run on another browser or
+    still to come), there is nothing to conclude, and this one is
+    skipped.  The slow test is not needed.
     """
     selected = {
         getattr(item, "originalname", item.name)  # a test's name, less its parameters
@@ -2894,5 +3154,8 @@ def test_every_line_of_the_extension_ran(chrome: _Chrome, request: pytest.Fixtur
     }
     if needed - selected:
         pytest.skip(f"needs the whole module; not selected: {sorted(needed - selected)}")
+    assert request.node.nodeid in _CASES, "the module's collection hook never ran"
+    if missing := sorted(_CASES - {request.node.nodeid} - chrome.ran):
+        pytest.skip(f"needs every test on this browser; did not pass here: {missing}")
     never_ran = chrome.browser.uncovered()
     assert not never_ran, "code of background.js that no test ran:\n" + "\n".join(never_ran)

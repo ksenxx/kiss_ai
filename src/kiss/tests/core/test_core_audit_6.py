@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import TestCase
 
 from kiss.core.models.model_info import MODEL_INFO, get_default_model, get_fast_model
-from kiss.core.user_config import CONFIG_PATH, load_config, save_config
+from kiss.core.user_config import load_config, save_config
 
 
 class TestFastModelForReturnsActuallyFastModels(TestCase):
@@ -65,7 +65,6 @@ class TestSaveConfigPreservesExtraKeys(TestCase):
     """
 
     def setUp(self) -> None:
-        self._orig_path = str(CONFIG_PATH)
         self._tmpdir = tempfile.mkdtemp()
         self._tmp_config = Path(self._tmpdir) / "config.json"
         import kiss.core.user_config as mod

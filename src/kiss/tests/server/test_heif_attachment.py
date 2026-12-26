@@ -25,7 +25,6 @@ import pytest
 from kiss.server.task_runner import decode_attachments
 from kiss.tests.core.models.test_heif_attachment import (  # noqa: F401
     _JPEG_SOI,
-    _write_gradient_png,
     heic_photo,
 )
 

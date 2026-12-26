@@ -21,7 +21,6 @@
 
 from __future__ import annotations
 
-import functools
 import inspect
 import json
 import os
@@ -32,7 +31,6 @@ import threading
 import time
 from types import CodeType, FrameType
 from typing import cast
-from unittest import mock
 
 from kiss.agents.sorcar import persistence as th
 from kiss.agents.sorcar import sorcar_agent
@@ -52,6 +50,10 @@ from kiss.tests.agents.sorcar.test_audit1103_remote_costs import (
     _costs_by_model,
     _row,
     _task,
+)
+from kiss.tests.agents.sorcar.test_audit1208_refusal_fallback_spend_split import (
+    _StopAt,
+    _stopped_by,
 )
 from kiss.tests.lock_injection import inject, lock_is_free
 from kiss.tests.server.pause import Pause
@@ -140,35 +142,19 @@ def _waits_for_the_history_lock(thread: threading.Thread) -> bool:
     return frame is not None
 
 
-def _flag_lock_wait(
-    thread: threading.Thread, bank: CodeType, at_lock: threading.Event,
-    frame: FrameType, what: str, arg: object,
-) -> None:
-    """Profile function (*thread*, *bank*, *at_lock* bound): set *at_lock* as *thread* asks
-    for the offsets' publish lock in the function with code *bank*."""
-    if what != "c_call" or getattr(arg, "__self__", None) is not _OFFSET_PUBLISH_LOCK:
-        return
-    caller = frame.f_back if frame.f_code is locked_call.__code__ else frame
-    if (getattr(arg, "__name__", "") == "acquire" and caller is not None
-            and caller.f_code is bank and threading.current_thread() is thread):
-        at_lock.set()
-
-
-def _wait_parked_in_bank(
-    thread: threading.Thread,
-    bank: CodeType = ChatSorcarAgent._bank_pending_remote_charges.__code__,
-) -> None:
-    """Wait until *thread* asks for the offsets' publish lock, which another thread holds,
-    in the function with code *bank*: its own next ``acquire`` call sets the event waited
-    on (a ``with`` on the lock, which no Stop interrupts, makes none)."""
-    at_lock = threading.Event()
-    profiler = threading.getprofile()
-    threading.setprofile_all_threads(functools.partial(_flag_lock_wait, thread, bank, at_lock))
-    try:
-        if not at_lock.wait(30):
-            raise AssertionError(f"{bank.co_name}: no acquire call on the offsets' publish lock")
-    finally:
-        threading.setprofile_all_threads(profiler)
+def _wait_parked_in_locked_call(thread: threading.Thread, caller: CodeType) -> None:
+    """Wait until *thread* asks for a lock another thread holds, in the function with code
+    *caller*: its innermost frame is the ``locked_call`` that *caller* made (a ``with`` on
+    the lock, which no Stop interrupts, makes none).  Read from the thread's stack, so no
+    trace or profile hook of any thread is touched."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(thread.ident or -1)
+        if (frame is not None and frame.f_code is locked_call.__code__
+                and frame.f_back is not None and frame.f_back.f_code is caller):
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"{caller.co_name}: no locked_call waiting for its lock")
 
 
 def _flags(parent: str) -> list[tuple[int, int]]:
@@ -180,21 +166,8 @@ def _flags(parent: str) -> list[tuple[int, int]]:
     return [(int(r[0]), int(r[1])) for r in rows]
 
 
-class TestRemoteFinalBank(base.TestRemoteSubagentCosts):
+class TestRemoteFinalBank(base.RemoteCostsCase):
     """Reuses the P ($3, opus) -> C ($2 on box) set-up of the 11-03 audit."""
-
-    def _charge_from_another_process(self, child: str, report: dict[str, object]) -> None:
-        """A process without the parent's live agent charges *report* for *child*."""
-        done = subprocess.run(
-            [sys.executable, "-c", textwrap.dedent(f"""
-                from kiss.server.task_update import charge_remote_subtask_usage
-                charge_remote_subtask_usage(None, {child!r}, {report!r})
-                """)],
-            capture_output=True, text=True, timeout=120,
-            env={**os.environ, "KISS_HOME": str(th._KISS_DIR),
-                 "PYTHONPATH": os.pathsep.join(sys.path)},
-        )
-        self.assertEqual(done.returncode, 0, done.stderr)
 
     def _parent_agent(self, register: bool) -> tuple[str, ChatSorcarAgent, AgentState]:
         parent, _chat = th._add_task(f"task on {OPUS}")
@@ -279,15 +252,11 @@ class TestRemoteFinalBank(base.TestRemoteSubagentCosts):
         th._record_remote_subtask("remote-stop-child", parent, "box", ASTRA, 2.0, 200, 3)
         charge_remote_subtask_usage(None, "remote-stop-child", report)
         th._save_task_result("Done", parent)
-        real_mark = th._mark_remote_charge_banked
-
-        def mark_then_stop(*args: object) -> None:
-            real_mark(*args)  # type: ignore[arg-type]
-            raise KeyboardInterrupt
-
-        with mock.patch.object(th, "_mark_remote_charge_banked", mark_then_stop):
-            with self.assertRaises(KeyboardInterrupt), th.TASK_USAGE_LOCK:
-                agent._save_final_usage({}, parent, result_summary="Done")
+        self.assertEqual(_flags(parent), [(0, 0)])
+        # The Stop is raised in this thread as the real mark returns, committed.
+        mark_returns = _StopAt(th._mark_remote_charge_banked.__code__, event="return")
+        with _stopped_by(mark_returns), th.TASK_USAGE_LOCK:
+            agent._save_final_usage({}, parent, result_summary="Done")
         self.assertEqual(_flags(parent), [(1, 0)])
         self.assertEqual(agent.usage_snapshot(), (3.0, 300, 5))
         with th.TASK_USAGE_LOCK:
@@ -306,15 +275,11 @@ class TestRemoteFinalBank(base.TestRemoteSubagentCosts):
         th._record_remote_subtask("remote-stop2-child", parent, "box", ASTRA, 2.0, 200, 3)
         charge_remote_subtask_usage(None, "remote-stop2-child", report)
         th._save_task_result("Done", parent)
-        real_attr = sorcar_agent._attribute_sub_usage
-
-        def bank_then_stop(*args: object, **kwargs: object) -> None:
-            real_attr(*args, **kwargs)  # type: ignore[arg-type]
-            raise KeyboardInterrupt
-
-        with mock.patch.object(sorcar_agent, "_attribute_sub_usage", bank_then_stop):
-            with self.assertRaises(KeyboardInterrupt), th.TASK_USAGE_LOCK:
-                agent._save_final_usage({}, parent, result_summary="Done")
+        self.assertEqual(agent.usage_snapshot(), (3.0, 300, 5))
+        # The Stop is raised in this thread as the real bank onto the ledger returns.
+        bank_returns = _StopAt(sorcar_agent._attribute_sub_usage.__code__, event="return")
+        with _stopped_by(bank_returns), th.TASK_USAGE_LOCK:
+            agent._save_final_usage({}, parent, result_summary="Done")
         self.assertEqual(agent.usage_snapshot(), (3.5, 350, 6))
         self.assertEqual(self._last_usage(parent), (3.0, 300, 5))
         with th.TASK_USAGE_LOCK:
@@ -353,7 +318,7 @@ class TestRemoteFinalBank(base.TestRemoteSubagentCosts):
                 self.assertTrue(held.wait(10))
                 banker.start()
                 try:
-                    _wait_parked_in_bank(banker, bank)
+                    _wait_parked_in_locked_call(banker, bank)
                     self.assertEqual(inject(banker), 1)
                     banker.join(5)
                     self.assertFalse(banker.is_alive(), "the Stop waited for the lock's holder")

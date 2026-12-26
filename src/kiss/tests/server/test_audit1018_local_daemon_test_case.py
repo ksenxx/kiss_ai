@@ -27,10 +27,15 @@ import unittest
 from pathlib import Path
 
 from kiss.agents.sorcar import persistence
+from kiss.core import user_config
 from kiss.server import agent_state
 from kiss.tests.local_ws import open_local_connection
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.parallel_agent_harness import LocalDaemonTestCase
+from kiss.tests.persistence_helpers import drain_leftover_workers
+from kiss.tests.server.parallel_agent_harness import (
+    IsolatedKissHome,
+    LocalDaemonTestCase,
+    join_task_threads,
+)
 
 # Written by the test methods below so the outer test can inspect the
 # state the inner one saw while its daemon was up.
@@ -137,51 +142,91 @@ def test_live_task_thread_at_teardown_is_an_error_not_a_leak() -> None:
 
     case = Case("test_park_a_live_task")
     try:
-        result = _run(case)
-        # Observed before the worker is released: the real case, a
-        # worker still alive once every cleanup has run.
-        alive_after_teardown = worker.is_alive()
-        home_after_teardown = Path(case.tmpdir).exists()
-        db_path_after_teardown = persistence._DB_PATH
-        registry_after_teardown = agent_state.snapshot()
-        # The persistence path is process-wide: a later case must not
-        # redirect it under the straggler, so it refuses to start.
-        blocked = _run(NextCase("test_nothing"))
-        db_path_while_blocked = persistence._DB_PATH
+        try:
+            result = _run(case)
+            # Observed before the worker is released: the real case, a
+            # worker still alive once every cleanup has run.
+            alive_after_teardown = worker.is_alive()
+            home_after_teardown = Path(case.tmpdir).exists()
+            db_path_after_teardown = persistence._DB_PATH
+            registry_after_teardown = agent_state.snapshot()
+            # The persistence path is process-wide: a later case must not
+            # redirect it under the straggler, so it refuses to start.
+            blocked = _run(NextCase("test_nothing"))
+            db_path_while_blocked = persistence._DB_PATH
+        finally:
+            release.set()
+            if worker.ident is not None:
+                worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert NextCase.ran is False
+        assert len(blocked.failures) == 1, (blocked.failures, blocked.errors)
+        assert "task thread(s) of an earlier test are still alive" in blocked.failures[0][1]
+        assert db_path_while_blocked == case.home.kiss_home / "history.db"
+        # Once the straggler has ended the next case runs as usual, and the
+        # straggler's home was retired first.
+        after = _run(NextCase("test_nothing"))
+        assert after.wasSuccessful(), after.failures + after.errors
+        assert NextCase.ran is True
+        assert not Path(case.tmpdir).exists()
+        assert alive_after_teardown is True
+        # unittest files an ``AssertionError`` raised by a cleanup as a failure.
+        assert result.errors == [], result.errors
+        assert len(result.failures) == 1, result.failures
+        traceback_text = result.failures[0][1]
+        assert "task thread of tab 'tab-stuck' still alive" in traceback_text, traceback_text
+        assert f"its home {case.tmpdir} is left in place" in traceback_text, traceback_text
+        # The failed join did not stop the daemon cleanups ...
+        assert not case.loop_thread.is_alive()
+        assert not Path(case.endpoint_file).exists()
+        assert registry_after_teardown == []
+        # ... but the destructive ones were skipped: the home survived and
+        # the persistence path still named the straggler's history.db, before
+        # and after the join failed, until the worker itself ended.
+        inner_db = case.home.kiss_home / "history.db"
+        assert home_after_teardown is True
+        assert db_path_after_teardown == inner_db, (db_path_after_teardown, inner_db)
+        assert _SEEN["db_before_release"] == inner_db
+        assert _SEEN["db_after_release"] == inner_db
     finally:
-        release.set()
-        if worker.ident is not None:
-            worker.join(timeout=5)
-    assert not worker.is_alive()
-    assert NextCase.ran is False
-    assert len(blocked.failures) == 1, (blocked.failures, blocked.errors)
-    assert "task thread(s) of an earlier test are still alive" in blocked.failures[0][1]
-    assert db_path_while_blocked == case.home.kiss_home / "history.db"
-    # Once the straggler has ended the next case runs as usual.
-    after = _run(NextCase("test_nothing"))
-    assert after.wasSuccessful(), after.failures + after.errors
-    assert NextCase.ran is True
-    assert alive_after_teardown is True
-    # unittest files an ``AssertionError`` raised by a cleanup as a failure.
-    assert result.errors == [], result.errors
-    assert len(result.failures) == 1, result.failures
-    traceback_text = result.failures[0][1]
-    assert "task thread of tab 'tab-stuck' still alive" in traceback_text, traceback_text
-    assert f"its home {case.tmpdir} is left in place" in traceback_text, traceback_text
-    # The failed join did not stop the daemon cleanups ...
-    assert not case.loop_thread.is_alive()
-    assert not Path(case.endpoint_file).exists()
-    assert registry_after_teardown == []
-    # ... but the destructive ones were skipped: the home survived and
-    # the persistence path still named the straggler's history.db, before
-    # and after the join failed, until the worker itself ended.
-    inner_db = case.home.kiss_home / "history.db"
-    assert home_after_teardown is True
-    assert db_path_after_teardown == inner_db, (db_path_after_teardown, inner_db)
-    assert _SEEN["db_before_release"] == inner_db
-    assert _SEEN["db_after_release"] == inner_db
-    # Now that the worker is gone the home can be released the normal way.
-    close_db()
-    case.home.cleanup()
-    assert not Path(case.tmpdir).exists()
+        # Once the worker is gone its home is retired (once), even when an
+        # assertion above failed; a live worker keeps it.
+        if not worker.is_alive():
+            drain_leftover_workers(0)
     assert persistence._DB_PATH == db_path_before
+
+
+def test_pending_start_straggler_keeps_its_home_until_dropped() -> None:
+    """A worker its run registered but never started keeps the home while the run still owns it.
+
+    ``is_alive()`` is False for a thread not yet started, so a guard on it
+    alone removed the home of a run whose start was still pending.
+    """
+    db_path_before = persistence._DB_PATH
+    worker = threading.Thread(target=threading.Event().wait, daemon=True)
+    state = agent_state.AgentState(
+        "pending-task", tab_id="tab-pending",
+        stop_event=threading.Event(), task_thread=worker,
+    )
+    config_globals = vars(user_config)
+    overrides_before = {n: config_globals.get(n) for n in ("CONFIG_DIR", "CONFIG_PATH")}
+    home = IsolatedKissHome(prefix="kiss-audit1018-pending-")
+    try:
+        agent_state.register(state)
+        assert join_task_threads(0.0) == [("tab-pending", worker)]
+        home.cleanup()
+        assert home.tmpdir.exists(), "the home of a pending start was removed"
+        assert persistence._DB_PATH == home.kiss_home / "history.db"
+        # The root conftest's teardown drops overrides a test added before
+        # the deferred retirement runs at the next setup; the retirement
+        # must not then fail on the lazy (always present) attribute.
+        for name, value in overrides_before.items():
+            if value is None and name in config_globals:
+                delattr(user_config, name)
+    finally:
+        with agent_state.STATE_LOCK:
+            state.task_thread = None  # the run drops the unstarted worker
+        drain_leftover_workers(5.0)
+    assert not home.tmpdir.exists()
+    assert persistence._DB_PATH == db_path_before
+    assert {n: config_globals.get(n) for n in overrides_before} == overrides_before

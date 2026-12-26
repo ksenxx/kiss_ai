@@ -25,6 +25,7 @@ import asyncio
 import json
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
@@ -36,7 +37,7 @@ from kiss.server import agent_state
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import _generate_self_signed_cert
 from kiss.tests.server.conftest import (
-    find_free_port,
+    clear_agent_states,
     no_verify_ssl,
     redirect_persistence,
     restore_persistence,
@@ -47,10 +48,16 @@ class TestRestoredTabPersistence(IsolatedAsyncioTestCase):
     """Restored tabs persist across disconnects like any other tab."""
 
     async def asyncSetUp(self) -> None:
+        # Every resource gets its cleanup as soon as it exists: cleanups
+        # run (last first) even when asyncSetUp raises, which
+        # asyncTearDown does not.  The CONFIG_DIR/CONFIG_PATH overrides
+        # are dropped by the autouse ``_isolated_shared_config`` fixture.
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt-web2-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
         self.saved = redirect_persistence(self.tmpdir)
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
+        self.addCleanup(restore_persistence, self.saved)
+        self.addCleanup(th._close_thread_db)
+        self.addCleanup(clear_agent_states)
         vc.CONFIG_DIR = Path(self.tmpdir) / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
 
@@ -58,43 +65,53 @@ class TestRestoredTabPersistence(IsolatedAsyncioTestCase):
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
 
-        self.port = find_free_port()
-        self.url = f"wss://127.0.0.1:{self.port}/ws"
         self.ctx = no_verify_ssl()
         self.server = RemoteAccessServer(
             host="127.0.0.1",
-            port=self.port,
+            port=0,
             certfile=str(certfile),
             keyfile=str(keyfile),
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-        self._sockets: list[ClientConnection] = []
+        self.url = f"wss://127.0.0.1:{self.server.port}/ws"
 
-    async def asyncTearDown(self) -> None:
-        for ws in self._sockets:
-            try:
-                await ws.close()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    async def _until_handlers_done(self) -> None:
+        """Wait until the server has finished the handler of every connection.
+
+        A handler awaits each command before it reads the next, and its
+        ``finally`` (the disconnect teardown) ends by unbinding the
+        connection id without awaiting in between: an empty binding
+        table means every ``ready`` sent was handled and every closed
+        connection was torn down.
+        """
+        deadline = time.monotonic() + 30
+        while self.server._printer._conn_endpoints:
+            self.assertLess(time.monotonic(), deadline, "a connection handler never ended")
+            await asyncio.sleep(0.01)
 
     async def _connect_ok(self) -> ClientConnection:
         """Open + successfully authenticate one WSS connection."""
         ws = await connect(self.url, ssl=self.ctx)
-        self._sockets.append(ws)
+        self.addAsyncCleanup(ws.close)
         await ws.send(json.dumps({"type": "auth", "password": ""}))
         resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
         self.assertEqual(resp["type"], "auth_ok")
         return ws
+
+    async def _ready(self, ws: ClientConnection, frame: dict[str, object]) -> None:
+        """Send the ``ready`` *frame* and return once the server has handled it.
+
+        The handler runs a connection's commands one after the other, so
+        the ``pong`` of a ``ping`` sent next arrives after the ``ready``
+        (tab claim, registry sync and replays) is done.
+        """
+        await ws.send(json.dumps({"type": "ready", **frame}))
+        await ws.send(json.dumps({"type": "ping"}))
+        while json.loads(await asyncio.wait_for(ws.recv(), timeout=30))["type"] != "pong":
+            pass
 
     async def test_restored_tab_persists_across_disconnects(self) -> None:
         """A tab claimed directly or via ``restoredTabs`` survives drops.
@@ -114,10 +131,9 @@ class TestRestoredTabPersistence(IsolatedAsyncioTestCase):
             )
 
         ws1 = await self._connect_ok()
-        await ws1.send(json.dumps({"type": "ready", "tabId": "tab-x"}))
-        await asyncio.sleep(0.5)
+        await self._ready(ws1, {"tabId": "tab-x"})
         await ws1.close()
-        await asyncio.sleep(1.0)
+        await self._until_handlers_done()
         state_x = agent_state.find_by_tab("tab-x")
         self.assertIsNotNone(
             state_x,
@@ -126,14 +142,12 @@ class TestRestoredTabPersistence(IsolatedAsyncioTestCase):
         )
 
         ws2 = await self._connect_ok()
-        await ws2.send(json.dumps({
-            "type": "ready",
+        await self._ready(ws2, {
             "tabId": "tab-other",
             "restoredTabs": [{"tabId": "tab-x", "chatId": ""}],
-        }))
-        await asyncio.sleep(0.5)
+        })
         await ws2.close()
-        await asyncio.sleep(1.0)
+        await self._until_handlers_done()
 
         for tab_id in ("tab-x", "tab-other"):
             state = agent_state.find_by_tab(tab_id)

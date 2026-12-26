@@ -20,16 +20,26 @@ from pathlib import Path
 
 from kiss.agents.sorcar.useful_tools import UsefulTools
 
+_EMPTY_OLD = (
+    "Error: old_string must not be empty. Use the Write tool to create or overwrite a file."
+)
+
+
+def _read_tools(f: Path) -> UsefulTools:
+    """Tools that have Read *f*, so the unread-file refusal cannot answer Edit."""
+    tools = UsefulTools()
+    tools.Read(str(f))
+    return tools
+
 
 def test_edit_empty_old_string_replace_all_does_not_corrupt(tmp_path: Path) -> None:
     """replace_all with old_string='' must error out, not interleave text."""
     f = tmp_path / "data.txt"
     f.write_text("abc")
-    tools = UsefulTools()
 
-    out = tools.Edit(str(f), "", "X", replace_all=True)
+    out = _read_tools(f).Edit(str(f), "", "X", replace_all=True)
 
-    assert out.startswith("Error:"), out
+    assert out == _EMPTY_OLD, out
     assert f.read_text() == "abc"
 
 
@@ -37,11 +47,10 @@ def test_edit_empty_old_string_on_empty_file_errors(tmp_path: Path) -> None:
     """old_string='' on an empty file must not silently act as Write."""
     f = tmp_path / "empty.txt"
     f.write_text("")
-    tools = UsefulTools()
 
-    out = tools.Edit(str(f), "", "new content")
+    out = _read_tools(f).Edit(str(f), "", "new content")
 
-    assert out.startswith("Error:"), out
+    assert out == _EMPTY_OLD, out
     assert f.read_text() == ""
 
 
@@ -49,9 +58,8 @@ def test_edit_empty_old_string_single_replace_errors(tmp_path: Path) -> None:
     """old_string='' without replace_all must also be an explicit error."""
     f = tmp_path / "data.txt"
     f.write_text("hello")
-    tools = UsefulTools()
 
-    out = tools.Edit(str(f), "", "X")
+    out = _read_tools(f).Edit(str(f), "", "X")
 
-    assert out.startswith("Error:"), out
+    assert out == _EMPTY_OLD, out
     assert f.read_text() == "hello"

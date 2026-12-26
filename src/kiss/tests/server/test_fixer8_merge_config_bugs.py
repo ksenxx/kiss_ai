@@ -4,12 +4,8 @@
 # add your name here
 """End-to-end regression tests for Fixer-8 findings (real repos, no mocks).
 
-F2  ``_AutocompleteMixin._refresh_files_after_task`` queues a rescan on
-    the ``FileIndexRegistry`` worker: a no-op for a root nobody has
-    indexed yet, and a pick-up of added/removed files for an indexed
-    one, without broadcasting any event.  (The original race between a
-    concurrent ``_file_cache`` writer and the post-task scan no longer
-    exists: a single worker thread owns every index.)
+F2  (moved) The post-task rescan of ``_refresh_files_after_task`` is
+    driven by ``src/kiss/tests/server/test_file_index.py``.
 F4  (obsolete) ``_MergeFlowMixin._main_dirty_files`` was removed with the
     main-tree auto-commit.
 F5  (moved) The porcelain fallback of ``_get_worktree_changed_files`` now
@@ -33,70 +29,10 @@ the production functions directly.  No mocks, patches, or fakes.
 
 from __future__ import annotations
 
-import threading
-import time
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
-from kiss.server.autocomplete import _AutocompleteMixin, _ghost_suffix
-from kiss.server.file_index import FileIndex, FileIndexRegistry
-from kiss.server.json_printer import JsonPrinter
-from kiss.tests.server.conftest import local_view
-
-
-class _RecordingPrinter(JsonPrinter):
-    """Real JsonPrinter subclass recording broadcast events in a list.
-
-    Mirrors the transport-owning subclass pattern documented on
-    :meth:`JsonPrinter.broadcast`, but records into memory instead of
-    persisting so tests stay free of database side effects.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        """Record *event* in memory instead of persisting it."""
-        with self._events_lock:
-            self.events.append(event)
-
-
-class _AC(_AutocompleteMixin):
-    """Concrete autocomplete host with the state the mixin expects."""
-
-    def __init__(self, work_dir: str, registry: FileIndexRegistry) -> None:
-        self.work_dir = work_dir
-        self._state_lock = threading.RLock()
-        self._file_index = registry
-        self.rec_printer = _RecordingPrinter()
-        self.printer = self.rec_printer
-
-
-def _wait_for(pred: Callable[[], bool], timeout: float = 10.0) -> None:
-    """Poll *pred* until it holds or fail after *timeout* seconds."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return
-        time.sleep(0.01)
-    raise AssertionError("condition not met in time")
-
-
-def _index(registry: FileIndexRegistry, work_dir: str) -> None:
-    """Build the index covering *work_dir* and wait for it."""
-    done = threading.Event()
-    registry.ensure(work_dir, done.set)
-    assert done.wait(10.0)
-    assert local_view(registry, work_dir) is not None
-
-
-def _paths(registry: FileIndexRegistry, work_dir: str) -> list[str]:
-    """Return the current entries of *work_dir*'s view (``[]`` when unindexed)."""
-    view = local_view(registry, work_dir)
-    return [] if view is None else view.paths
+from kiss.server.autocomplete import _ghost_suffix
+from kiss.server.file_index import FileIndex
 
 
 class TestGhostSuffixKinds:

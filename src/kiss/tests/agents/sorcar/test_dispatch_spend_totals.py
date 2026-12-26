@@ -32,39 +32,26 @@ sequence, with a real ``SorcarAgent`` as the calling agent.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import shutil
-import tempfile
+import sys
 import threading
 import time
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 
-from kiss.agents.sorcar import agent_dispatch, cron_agent, daemon_client
+from kiss.agents.sorcar import agent_dispatch, daemon_client, local_endpoint
 from kiss.agents.sorcar.agent_dispatch import make_run_agent_tool
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server.task_runner import inject_keyboard_interrupt
-from kiss.tests.local_ws import fake_daemon
+from kiss.tests.agents.sorcar.test_dispatch_timeout import _HELPER_SEA
+from kiss.tests.local_ws import ThreadedFakeDaemon
 
-_HELPER_SEA = """
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'model': 'm'}
-"""
-
-
-@pytest.fixture(autouse=True)
-def _standalone_daemon_endpoint(monkeypatch: pytest.MonkeyPatch):
-    """Keep a daemon endpoint recorded by another test from diverting dispatch."""
-    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
-    yield
+pytestmark = pytest.mark.usefixtures("standalone_daemon_endpoint")
 
 
 def _usage(cost: str, tokens: int, steps: int) -> dict[str, Any]:
@@ -84,7 +71,7 @@ def _result(cost: str, tokens: int, steps: int, success: bool) -> dict[str, Any]
     }
 
 
-class _ScriptedDaemon:
+class _ScriptedDaemon(ThreadedFakeDaemon):
     """A local-WSS daemon stand-in that streams *events* for the client's tab.
 
     Served by :func:`fake_daemon` on an event loop of its own thread, so
@@ -98,26 +85,11 @@ class _ScriptedDaemon:
 
     def __init__(self, events: list[dict[str, Any]], end: str) -> None:
         """Start serving; returns once the endpoint file is written."""
-        self.tmp = Path(tempfile.mkdtemp(prefix="kiss_spend_"))
-        self.endpoint_file = self.tmp / "sorcar-local.json"
         self.events = events
         self.end = end
         self.commands: list[dict[str, Any]] = []
         self.sent_all = threading.Event()
-        self._ready = threading.Event()
-        self._loop = asyncio.new_event_loop()
-        self._closed = asyncio.Event()
-        self._thread = threading.Thread(
-            target=self._loop.run_until_complete, args=(self._serve(),), daemon=True,
-        )
-        self._thread.start()
-        assert self._ready.wait(10), "the scripted daemon never came up"
-
-    async def _serve(self) -> None:
-        """Keep the fake daemon up until :meth:`close`."""
-        async with fake_daemon(self.tmp, self._handle, endpoint_file=self.endpoint_file):
-            self._ready.set()
-            await self._closed.wait()
+        super().__init__("kiss_spend_")
 
     async def _handle(self, ws: ServerConnection) -> None:
         """Serve one authenticated client connection."""
@@ -135,14 +107,6 @@ class _ScriptedDaemon:
                 self.commands.append(json.loads(line))
         except ConnectionClosed:
             pass
-
-    def close(self) -> None:
-        """Stop serving, close every connection and remove the endpoint folder."""
-        self._loop.call_soon_threadsafe(self._closed.set)
-        self._thread.join(timeout=10)
-        # Before the loop close, which raises if the thread outlived the join.
-        shutil.rmtree(self.tmp, ignore_errors=True)
-        self._loop.close()
 
 
 def test_post_result_usage_is_part_of_the_task_result() -> None:
@@ -200,13 +164,48 @@ def _interrupt_blocked_dispatch(daemon: _ScriptedDaemon, call: Any) -> BaseExcep
 
     worker = threading.Thread(target=target, daemon=True)
     worker.start()
-    assert daemon.sent_all.wait(5)
-    time.sleep(0.2)  # let the client read the stream
-    assert worker.ident is not None
-    assert inject_keyboard_interrupt(worker.ident) == 1
-    worker.join(timeout=15)
-    assert not worker.is_alive(), "the dispatch wait never aborted"
+    try:
+        assert daemon.sent_all.wait(5)
+        deadline = time.monotonic() + 10
+        while not _client_absorbed(daemon):
+            assert time.monotonic() < deadline, "the client never read the stream"
+            time.sleep(0.01)
+        assert worker.ident is not None
+        assert inject_keyboard_interrupt(worker.ident) == 1
+    except BaseException:
+        daemon.close()  # the held client waits for the daemon: end it before joining
+        raise
+    finally:
+        worker.join(timeout=15)
+        assert not worker.is_alive(), "the dispatch wait never aborted"
     return outcome["exc"]
+
+
+def _client_absorbed(daemon: _ScriptedDaemon) -> bool:
+    """Whether the ``daemon_client.run`` connected to *daemon* took in its stream.
+
+    Read from that frame's own state: the ``status running=true`` set
+    ``started``, a usage event of the stream left spend totals, and the
+    run waits in ``recv_event`` for the next event.  Only a run whose
+    endpoint is *daemon*'s counts, so a concurrent dispatch to another
+    daemon is never taken for this one.
+    """
+    endpoint = Path(daemon.endpoint_file)
+    for top in sys._current_frames().values():
+        frame: FrameType | None = top
+        waiting = False
+        while frame is not None:
+            waiting = waiting or frame.f_code is daemon_client._Inbox.recv_event.__code__
+            if frame.f_code is daemon_client.run.__code__:
+                path = frame.f_locals.get("endpoint_path") or local_endpoint.default_endpoint_path()
+                if path != endpoint:
+                    break
+                seen = frame.f_locals.get("seen")
+                return waiting and bool(frame.f_locals.get("started")) and (
+                    not daemon.events or bool(seen and seen.totals)
+                )
+            frame = frame.f_back
+    return False
 
 
 def test_interrupted_wait_reports_the_spend_seen_so_far() -> None:
@@ -250,20 +249,21 @@ def test_stopped_caller_is_still_charged_the_childs_spend(
         while not any(c.get("type") == "stop" for c in daemon.commands):
             assert time.monotonic() < deadline, "the child was never stopped"
             time.sleep(0.02)
+        daemon.close()
+        _join_jobs_of(parent)
     finally:
         daemon.close()
-    _join_jobs_of(parent)
+        agent_dispatch.kill_jobs_of(parent)
     assert parent.budget_used == pytest.approx(56.47)
     assert (parent.total_tokens_used, parent.total_steps) == (700000, 120)
 
 
 def _join_jobs_of(parent: SorcarAgent) -> None:
-    """Wait for the cancelled jobs of *parent* to end and drop them."""
+    """Wait for the cancelled jobs of *parent* to end (the caller drops them)."""
     for job in agent_dispatch.agent_jobs_of(parent).values():
         assert job.cancel.is_set()
         job.thread.join(timeout=10)
         assert not job.thread.is_alive()
-    agent_dispatch.kill_jobs_of(parent)
 
 
 def test_interrupt_before_any_spend_charges_nothing(
@@ -280,10 +280,12 @@ def test_interrupt_before_any_spend_charges_nothing(
         exc = _interrupt_blocked_dispatch(
             daemon, lambda: tool("child", str(script), timeout="60"),
         )
+        daemon.close()
+        assert isinstance(exc, KeyboardInterrupt)
+        _join_jobs_of(parent)
     finally:
         daemon.close()
-    assert isinstance(exc, KeyboardInterrupt)
-    _join_jobs_of(parent)
+        agent_dispatch.kill_jobs_of(parent)
     assert (parent.budget_used, parent.total_tokens_used, parent.total_steps) == (0, 0, 0)
 
 
@@ -302,6 +304,8 @@ def test_dropped_connection_charges_the_spend_seen_so_far(
         )
     finally:
         daemon.close()
+        # The helper is left running with its owner: drop it from the registry.
+        agent_dispatch.kill_jobs_of(parent)
     # The run was sent before the drop: the child may still be running
     # (audit 2026-10-30 S6), not "could not run".
     assert "MAY STILL BE RUNNING" in out
@@ -352,11 +356,12 @@ def test_late_side_channel_spend_banked_on_the_caller_is_not_folded_twice(
     from kiss.server import agent_state
     from kiss.server.agent_state import AgentState
     from kiss.server.task_update import charge_side_channel_usage
-    from kiss.tests.server.test_side_channel_spend import _row, _server, _task
+    from kiss.tests.server.conftest import make_capturing_server
+    from kiss.tests.server.test_side_channel_spend import _row, _task
 
     root = _task(finished=False, cost=0.0)
     child = _task(finished=True, parent=root, cost=1.0)
-    server, events = _server()  # before registering: it resets the registry
+    server, events = make_capturing_server()  # before registering: it resets the registry
     parent = ChatSorcarAgent("late-parent")
     state = AgentState(root, agent=parent, tab_id="tab-late-parent", server_owned=True)
     agent_state.register(state)
@@ -392,7 +397,8 @@ def test_side_channel_spend_banked_on_a_finishing_child_reaches_the_caller(
     """
     from kiss.core.kiss_agent import KISSAgent
     from kiss.server.task_update import charge_side_channel_usage
-    from kiss.tests.server.test_side_channel_spend import _server, _task
+    from kiss.tests.server.conftest import make_capturing_server
+    from kiss.tests.server.test_side_channel_spend import _task
 
     child = _task(finished=False, cost=0.0)
     child_agent = SorcarAgent("finishing-child")
@@ -400,7 +406,7 @@ def test_side_channel_spend_banked_on_a_finishing_child_reaches_the_caller(
     executor = KISSAgent("finishing-child-session")
     executor.budget_used, executor.total_tokens_used, executor.step_count = 10.0, 1000, 5
     child_agent._current_executor = executor
-    server, events = _server()
+    server, events = make_capturing_server()
     charge_side_channel_usage(server.printer, child_agent, child, 0.75, 10, 1)
     live = _usage_events(events)
     assert live == [{

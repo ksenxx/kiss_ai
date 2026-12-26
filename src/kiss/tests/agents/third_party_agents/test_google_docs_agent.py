@@ -19,23 +19,22 @@ fresh temporary directory and the config paths resolve ``$KISS_HOME`` lazily.
 from __future__ import annotations
 
 import json
-from urllib.parse import urlparse
 
 import pytest
 
-from kiss.agents.third_party_agents._google_oauth import service_dir
 from kiss.agents.third_party_agents.gdocs.gdocs_sea import (
     _SERVICE,
     GoogleDocsChannelBackend,
 )
 from kiss.tests.agents.third_party_agents.google_test_utils import (
     TOKEN,
-    read_json,
+    assert_tool_errors,
     sign_in,
+    update_record,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
-    serve_recording,
+    recording_server,
 )
 
 # Realistic Document payload: a string element (schema noise), a
@@ -154,36 +153,31 @@ class _DocsRequestHandler(RecordingHandler):
     """Emulates the Google Docs v1 + Drive v3 REST APIs and records requests."""
 
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
-        self.record_request(None)
+        path = self.record_request(None)["path"]
         if not self.bearer_ok(TOKEN):
-            self._reply(401, json.dumps({"error": {"message": "Unauthorized"}}))
+            self._json(401, {"error": {"message": "Unauthorized"}})
             return
-        path = urlparse(self.path).path
         if path == "/documents/doc123":
-            self._reply(200, json.dumps(_DOCUMENT))
+            self._json(200, _DOCUMENT)
         elif path == "/documents/tabbed":
-            self._reply(200, json.dumps(_TABBED_DOCUMENT))
+            self._json(200, _TABBED_DOCUMENT)
         elif path == "/documents/fail500":
-            self._reply(500, json.dumps({"error": {"message": "Internal error"}}))
+            self._json(500, {"error": {"message": "Internal error"}})
         elif path == "/drive/v3/files":
-            self._reply(200, json.dumps({"files": _DRIVE_FILES}))
+            self._json(200, {"files": _DRIVE_FILES})
         elif path == "/plain":
             self._reply(200, "just text", content_type="text/plain")
         else:
-            self._reply(404, json.dumps({"error": {"message": "Not found"}}))
+            self._json(404, {"error": {"message": "Not found"}})
 
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         body = self._read_body()
-        self.record_request(body)
+        path = self.record_request(body)["path"]
         if not self.bearer_ok(TOKEN):
-            self._reply(401, json.dumps({"error": {"message": "Unauthorized"}}))
+            self._json(401, {"error": {"message": "Unauthorized"}})
             return
-        path = urlparse(self.path).path
         if path == "/documents":
-            self._reply(
-                200,
-                json.dumps({"documentId": "newdoc", "title": (body or {}).get("title", "")}),
-            )
+            self._json(200, {"documentId": "newdoc", "title": (body or {}).get("title", "")})
         elif path == "/documents/doc123:batchUpdate":
             replies = []
             for request in (body or {}).get("requests", []):
@@ -191,34 +185,24 @@ class _DocsRequestHandler(RecordingHandler):
                     replies.append({"replaceAllText": {"occurrencesChanged": 3}})
                 else:
                     replies.append({})
-            self._reply(200, json.dumps({"documentId": "doc123", "replies": replies}))
+            self._json(200, {"documentId": "doc123", "replies": replies})
         elif path == "/documents/emptyreply:batchUpdate":
-            self._reply(200, json.dumps({"documentId": "emptyreply"}))
+            self._json(200, {"documentId": "emptyreply"})
         elif path == "/documents/fail500:batchUpdate":
-            self._reply(500, json.dumps({"error": {"message": "Internal error"}}))
+            self._json(500, {"error": {"message": "Internal error"}})
         else:
-            self._reply(404, json.dumps({"error": {"message": "Not found"}}))
+            self._json(404, {"error": {"message": "Not found"}})
 
 
 @pytest.fixture()
-def docs_server():
-    """Start the emulated Docs/Drive server on a free port; yield the recording server."""
-    yield from serve_recording(_DocsRequestHandler)
-
-
-@pytest.fixture()
-def backend(docs_server, google):
+def backend(google):
     """A connected backend pointed at the emulated server."""
-    server = docs_server
-    base_url = server.base_url
-    sign_in(google, _SERVICE)
-    b = GoogleDocsChannelBackend()
-    b._base_url = base_url
-    b._drive_base_url = f"{base_url}/drive/v3"
-    return b, server
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
+    with recording_server(_DocsRequestHandler) as server:
+        sign_in(google, _SERVICE)
+        b = GoogleDocsChannelBackend()
+        b._base_url = server.base_url
+        b._drive_base_url = f"{server.base_url}/drive/v3"
+        yield b, server
 
 
 def test_create_document(backend) -> None:
@@ -389,12 +373,8 @@ def _call_every_tool(b: GoogleDocsChannelBackend) -> list[str]:
 def test_unauthorized_token_returns_ok_false(backend) -> None:
     """A 401 from the server yields ok:false JSON from every tool — no exception."""
     b, _ = backend
-    record = service_dir(_SERVICE) / "oauth.json"
-    record.write_text(json.dumps({**read_json(record), "access_token": "wrong-token"}))
-    for result_str in _call_every_tool(b):
-        result = json.loads(result_str)
-        assert result["ok"] is False
-        assert "401" in result["error"]
+    update_record(_SERVICE, access_token="wrong-token")
+    assert_tool_errors(_call_every_tool(b), "401")
 
 
 def test_server_error_returns_ok_false(backend) -> None:
@@ -413,10 +393,7 @@ def test_connection_refused_returns_ok_false(backend, refusing_port: int) -> Non
     b, _ = backend
     b._base_url = f"http://127.0.0.1:{refusing_port}"
     b._drive_base_url = f"http://127.0.0.1:{refusing_port}/drive/v3"
-    for result_str in _call_every_tool(b):
-        result = json.loads(result_str)
-        assert result["ok"] is False
-        assert result["error"]
+    assert_tool_errors(_call_every_tool(b))
 
 
 def test_request_returns_plain_text_body(backend) -> None:

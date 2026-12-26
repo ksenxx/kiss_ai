@@ -19,7 +19,10 @@
 //   * a second finger (pinch) cancels the touch;
 //   * a sideways scroller that moved, or a `scrollPositions()` entry
 //     that changed, means the finger scrolled, also when it is back
-//     where it started as the finger lifts;
+//     where it started as the finger lifts; a scroller that
+//     `scrollPositions()` names for the first time during the touch,
+//     or no more (an editor the page made or closed under the
+//     finger), did not scroll;
 //   * a selection made during the touch is a selection;
 //   * touchcancel forgets the touch;
 //   * a finger whose target the page takes out of the document is
@@ -161,10 +164,12 @@ function testIgnoreAndScrollers() {
   );
   const doc = win.document;
   const swipes = [];
+  // The offsets of the scrollers the DOM cannot report: a scroller is
+  // its place in the list.
   let positions = [0];
   win.MobileSwipe.install(doc, dir => swipes.push(dir), {
     ignore: '#task-input',
-    scrollPositions: () => positions.slice(),
+    scrollPositions: () => new Map(positions.entries()),
   });
 
   drag(win, doc.getElementById('task-input'), 300, 100, 100, 100);
@@ -205,10 +210,17 @@ function testIgnoreAndScrollers() {
   positions = [40];
   touchEvent(win, 'touchend', plain, [], [point(100, 100)]);
   assert.deepStrictEqual(swipes, ['left'], 'a changed scrollPositions entry means scrolling');
+  // A scroller that came during the touch (an editor the page made
+  // under the finger) or went (one it closed) did not scroll.
   touchEvent(win, 'touchstart', plain, [point(300, 100)]);
   positions = [40, 0];
+  touchEvent(win, 'touchmove', plain, [point(200, 100)]);
   touchEvent(win, 'touchend', plain, [], [point(100, 100)]);
-  assert.deepStrictEqual(swipes, ['left'], 'a new scrollPositions entry means scrolling');
+  assert.deepStrictEqual(swipes, ['left', 'left'], 'a new scrollPositions entry is no scroll');
+  touchEvent(win, 'touchstart', plain, [point(300, 100)]);
+  positions = [40];
+  touchEvent(win, 'touchend', plain, [], [point(100, 100)]);
+  assert.deepStrictEqual(swipes.splice(1), ['left', 'left'], 'an entry that is gone is no scroll');
 
   // A selection made during the touch (long-press then drag).
   const sel = win.getSelection();
@@ -253,7 +265,7 @@ function testDragReports() {
   let positions = [0];
   let dragTarget = null;
   win.MobileSwipe.install(doc, dir => heard.push(dir), {
-    scrollPositions: () => positions.slice(),
+    scrollPositions: () => new Map(positions.entries()),
     onDrag: (dx, e) => {
       heard.push(dx);
       dragTarget = e.target;

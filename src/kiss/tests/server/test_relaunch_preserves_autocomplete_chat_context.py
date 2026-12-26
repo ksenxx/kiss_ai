@@ -53,7 +53,6 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -67,8 +66,11 @@ from kiss.agents.sorcar.persistence import (
     _save_task_result,
 )
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
+)
 
 _MARKER = "zephyrIdentifierMarker"
 
@@ -77,10 +79,9 @@ def _wait_for_event(
     events: list[dict[str, Any]],
     event_type: str,
     query: str,
-    timeout: float = 5.0,
 ) -> dict[str, Any] | None:
-    """Poll *events* for one whose type/query match, up to *timeout*."""
-    deadline = time.monotonic() + timeout
+    """Poll *events* for one whose type/query match, for up to five seconds."""
+    deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         for ev in events:
             if ev.get("type") == event_type and ev.get("query") == query:
@@ -96,18 +97,17 @@ class TestRelaunchPreservesAutocompleteChatContext(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmpdir = tempfile.mkdtemp()
-        self._saved_kiss_home = os.environ.get("KISS_HOME")
+        self.addCleanup(shutil.rmtree, self._tmpdir, True)
+        self.addCleanup(self._restore_kiss_home, os.environ.get("KISS_HOME"))
         os.environ["KISS_HOME"] = str(Path(self._tmpdir) / ".kiss")
-        self._saved_persistence = redirect_persistence(self._tmpdir)
+        self.addCleanup(restore_persistence, redirect_persistence(self._tmpdir))
         agent_state.agent_states.clear()
 
-    def tearDown(self) -> None:
-        restore_persistence(self._saved_persistence)
-        if self._saved_kiss_home is None:
+    def _restore_kiss_home(self, saved: str | None) -> None:
+        if saved is None:
             os.environ.pop("KISS_HOME", None)
         else:
-            os.environ["KISS_HOME"] = self._saved_kiss_home
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
+            os.environ["KISS_HOME"] = saved
 
     def test_autocomplete_uses_resumed_chat_context(self) -> None:
         prior_chat_id = "chat-relaunch-autocomplete-fixture-0000001"
@@ -133,16 +133,9 @@ class TestRelaunchPreservesAutocompleteChatContext(unittest.TestCase):
         )
         assert _MARKER in combined, combined
 
-        server = AgentServer()
-
-        events: list[dict[str, Any]] = []
-        events_lock = threading.Lock()
-
-        def _capture(event: dict[str, Any]) -> None:
-            with events_lock:
-                events.append(dict(event))
-
-        server.printer.broadcast = _capture  # type: ignore[assignment]
+        server, events = make_capturing_server()
+        # Runs before the persistence restore registered earlier.
+        self.addCleanup(server._stop_complete_worker)
 
         tab_id = "tab-restored-after-relaunch-autocomplete"
         server._handle_command(

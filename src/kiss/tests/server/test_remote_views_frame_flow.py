@@ -37,18 +37,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import http.server
+import json
 import shutil
-import socket
 import tempfile
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import web_stealth
-from kiss.server.frame_flow import ACK_GRACE, MAX_IN_FLIGHT
+from kiss.server.frame_flow import ACK_GRACE, MAX_IN_FLIGHT, FrameFlow
+from kiss.server.remote_views import RemoteViewStream, split_tab_id
 from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 _PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
@@ -74,6 +77,21 @@ f();
 </script>"""
 
 
+def _note_ack(
+    flow: FrameFlow[str], viewer: str, at_ack: dict[str, Any], frame_locals: dict[str, Any],
+) -> bool:
+    """Record what *flow* holds for *viewer* as its ack reaches it, and let the ack go on.
+
+    A *matching* of :class:`Pause` on ``FrameFlow.acked``, bound with
+    ``partial``: it runs at the call's entry, under the stream's lock,
+    so the frame held then is the one the ack releases.
+    """
+    if frame_locals["self"] is flow and frame_locals["viewer"] == viewer and not at_ack:
+        at_ack["held"] = flow._held.get(viewer, "")
+        at_ack["in_flight"] = len(flow._in_flight[viewer])
+    return False
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         self.send_response(200)
@@ -93,34 +111,40 @@ class ThrottledProxy:
         self.target = target
         self.rate = bytes_per_second
         self.bytes_down = 0
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(16)
-        self.port = sock.getsockname()[1]
-        self._sock = sock
+        self._handlers: set[asyncio.Task[Any]] = set()
+        self._closing = False  # set on the loop, read by every handler as it starts
         self._loop = asyncio.new_event_loop()
-        self._stopped = threading.Event()
-        threading.Thread(target=self._run, name="throttled-proxy", daemon=True).start()
-
-    def _run(self) -> None:
-        asyncio.set_event_loop(self._loop)
-        self._loop.run_until_complete(self._serve())
-
-    async def _serve(self) -> None:
-        server = await asyncio.start_server(self._handle, sock=self._sock)
-        async with server:
-            await self._loop.run_in_executor(None, self._stopped.wait)
+        self._server = self._loop.run_until_complete(
+            asyncio.start_server(self._handle, "127.0.0.1", 0),
+        )
+        self.port = self._server.sockets[0].getsockname()[1]
+        self._thread = threading.Thread(
+            target=self._loop.run_forever, name="throttled-proxy", daemon=True,
+        )
+        self._thread.start()
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            up_reader, up_writer = await asyncio.open_connection(*self.target)
-        except OSError:
+        if self._closing:  # accepted while _close ran: it does not wait for this one
             writer.close()
             return
-        await asyncio.gather(
-            self._pump(reader, up_writer, limited=False),
-            self._pump(up_reader, writer, limited=True),
-        )
+        task = asyncio.current_task()
+        assert task is not None
+        self._handlers.add(task)
+        up_writer: asyncio.StreamWriter | None = None
+        try:
+            up_reader, up_writer = await asyncio.open_connection(*self.target)
+            await asyncio.gather(
+                self._pump(reader, up_writer, limited=False),
+                self._pump(up_reader, writer, limited=True),
+            )
+        except OSError:
+            pass
+        finally:
+            # Both ends, here too: a pump cancelled before it ran closes nothing.
+            writer.close()
+            if up_writer is not None:
+                up_writer.close()
+            self._handlers.discard(task)
 
     async def _pump(
         self, src: asyncio.StreamReader, dst: asyncio.StreamWriter, limited: bool,
@@ -135,14 +159,35 @@ class ThrottledProxy:
                     await asyncio.sleep(len(data) / self.rate)
                 dst.write(data)
                 await dst.drain()
-        except (OSError, asyncio.CancelledError):
+        except OSError:
             pass
         finally:
             with contextlib.suppress(Exception):
                 dst.close()
 
+    async def _close(self) -> None:
+        """Close the listener and cut every forwarded connection (on the loop).
+
+        A connection accepted but whose handler has not started yet is
+        not in ``_handlers``: marked closing first, that handler closes
+        its connection as it starts, so ``wait_closed`` returns.
+        """
+        self._closing = True
+        self._server.close()
+        for task in self._handlers:
+            task.cancel()
+        await asyncio.gather(*self._handlers, return_exceptions=True)
+        await self._server.wait_closed()
+
     def stop(self) -> None:
-        self._stopped.set()
+        """Stop forwarding: close the listener and every connection, then the loop."""
+        try:
+            asyncio.run_coroutine_threadsafe(self._close(), self._loop).result(timeout=10)
+        finally:
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join(timeout=10)
+            assert not self._thread.is_alive(), "the proxy loop stopped"
+            self._loop.close()
 
 
 class RemoteViewsFrameFlowTest(TwoClientHarness):
@@ -152,19 +197,28 @@ class RemoteViewsFrameFlowTest(TwoClientHarness):
         if not _PLAYWRIGHT_CACHE.is_dir():
             self.skipTest("Playwright browsers are not installed")
         super().setUp()
+        # Each resource is undone by a cleanup registered as it is taken:
+        # a failing setup step skips tearDown, never a cleanup, and a
+        # cleanup that raises does not skip the others.
         mach.save_machines([])
-        self._keepalive = (mach.LINK_PING_INTERVAL, mach.LINK_PING_TIMEOUT)
+        self.addCleanup(mach.save_machines, [])
+        self.addCleanup(setattr, mach, "LINK_PING_TIMEOUT", mach.LINK_PING_TIMEOUT)
+        self.addCleanup(setattr, mach, "LINK_PING_INTERVAL", mach.LINK_PING_INTERVAL)
+        self.addCleanup(web_stealth.stop_virtual_display)
         self.remote_dir = tempfile.mkdtemp(prefix="remote_views_flow_")
+        self.addCleanup(shutil.rmtree, self.remote_dir, ignore_errors=True)
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.addCleanup(self.httpd.server_close)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(self.httpd.shutdown)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}/"
         self.remote = start_remote_daemon(
             Path(self.remote_dir) / "home", password="pw-remote",
             env={"KISS_HEADLESS": "1", "KISS_BROWSER_HOME": self.base},
         )
+        self.addCleanup(self.remote.stop)
         host, port = self.remote.url.removeprefix("https://").split(":")
         self.target = (host, int(port))
-        self.proxy: ThrottledProxy | None = None
         self.a = self.open_client("a")
         self.b = self.open_client("b")
 
@@ -173,12 +227,15 @@ class RemoteViewsFrameFlowTest(TwoClientHarness):
     ) -> ThrottledProxy:
         """Register the machine ``box`` behind a proxy carrying *bytes_per_second* to here."""
         mach.LINK_PING_INTERVAL, mach.LINK_PING_TIMEOUT = ping_interval, ping_timeout
-        self.proxy = proxy = ThrottledProxy(self.target, bytes_per_second)
+        proxy = ThrottledProxy(self.target, bytes_per_second)
+        self.addCleanup(proxy.stop)
+        # The answer is told by its generation from a registry listing
+        # that may come first (with no error, and no word on the add).
         self.a.send({
-            "type": "machineAction", "action": "add", "name": "box",
+            "type": "machineAction", "action": "add", "name": "box", "generation": 1,
             "address": f"https://127.0.0.1:{proxy.port}", "machinePassword": "pw-remote",
         })
-        self.assertEqual(self.wait_event(self.a, "machines")["error"], "")
+        self.assertEqual(self.wait_event(self.a, "machines", generation=1)["error"], "")
         return proxy
 
     def _open(self, width: int, height: int, *clients: Client) -> str:
@@ -200,21 +257,25 @@ class RemoteViewsFrameFlowTest(TwoClientHarness):
             client.send({"type": "browserFrameAck", "tab_id": tab_id})
         return got
 
-    def tearDown(self) -> None:
-        super().tearDown()
-        self.remote.stop()
-        if self.proxy is not None:
-            self.proxy.stop()
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        web_stealth.stop_virtual_display()
-        mach.LINK_PING_INTERVAL, mach.LINK_PING_TIMEOUT = self._keepalive
-        mach.save_machines([])
-        shutil.rmtree(self.remote_dir, ignore_errors=True)
-
     @staticmethod
     def _frames(client: Client, tab_id: str) -> int:
         return len(client.of_type("browserFrame", tab_id=tab_id))
+
+    @staticmethod
+    def _held(stream: RemoteViewStream, remote_id: str, viewer: str) -> str:
+        """The picture of the frame held back for *viewer* ("" for none), read under the lock."""
+        with stream.lock:
+            frame = stream.flows[remote_id]._held.get(viewer)
+        return str(json.loads(frame)["data"]) if frame else ""
+
+    def _next_held(self, stream: RemoteViewStream, remote_id: str, viewer: str) -> str:
+        """Wait until a frame other than the one held now is held back for *viewer*."""
+        now = self._held(stream, remote_id, viewer)
+        return str(self.wait_for(
+            lambda: self._held(stream, remote_id, viewer) not in ("", now)
+            and self._held(stream, remote_id, viewer),
+            what="a newer frame held back for b",
+        ))
 
     def test_the_page_of_a_slow_link_keeps_streaming(self) -> None:
         a, b = self.a, self.b
@@ -250,10 +311,38 @@ class RemoteViewsFrameFlowTest(TwoClientHarness):
         )
         self.assertGreaterEqual(self._frames(b, tab_id), MAX_IN_FLIGHT)
         self.assertGreater(acked, self._frames(b, tab_id) * 2, "a streamed, b was held")
-        # b's acknowledgement releases the frame held back for it.
-        before = self._frames(b, tab_id)
-        b.send({"type": "browserFrameAck", "tab_id": tab_id})
-        self.wait_for(lambda: self._frames(b, tab_id) > before, what="b: the held frame")
+        # b's acknowledgement releases the frame held back for it and puts
+        # b under the window.  What the flow holds for b is recorded as the
+        # ack enters FrameFlow.acked, under the stream's lock: a frame held
+        # then (with b's window full) is the one the ack sends.  From then
+        # on b gets no frame while the page keeps producing ones that are
+        # held for it.
+        stream = self.server._server_api.remote_views._streams["box"]
+        remote_id = split_tab_id(tab_id)[0]
+        with stream.lock:
+            flow = stream.flows[remote_id]
+            (viewer_b,) = set(flow._in_flight) - flow._acking
+        self._next_held(stream, remote_id, viewer_b)
+        at_ack: dict[str, Any] = {}
+        with Pause(FrameFlow.acked.__code__, partial(_note_ack, flow, viewer_b, at_ack)):
+            b.send({"type": "browserFrameAck", "tab_id": tab_id})
+            self.wait_for(lambda: at_ack, timeout=30, what="b's ack reached the flow")
+        with stream.lock:  # acked ran under this lock: it has returned
+            self.assertIn(viewer_b, flow._acking, "b's ack put it under the window")
+        # A grace release just before the ack can leave nothing held: the
+        # ack then only frees a slot, and there is no released frame to see.
+        if at_ack["held"]:
+            self.assertEqual(at_ack["in_flight"], MAX_IN_FLIGHT, "b's window was full")
+            released = str(json.loads(at_ack["held"])["data"])
+            self.wait_for(
+                lambda: released in [e["data"] for e in b.of_type("browserFrame", tab_id=tab_id)],
+                timeout=60, what="b's ack released the frame held back for it",
+            )
+        self._next_held(stream, remote_id, viewer_b)
+        self._next_held(stream, remote_id, viewer_b)
+        settled = self._frames(b, tab_id)
+        self._next_held(stream, remote_id, viewer_b)
+        self.assertEqual(self._frames(b, tab_id), settled, "no release after b's ack")
         self.assertIn("box", self.server._server_api.remote_views._streams)
 
     def test_a_link_slower_than_the_grace_keeps_the_page(self) -> None:

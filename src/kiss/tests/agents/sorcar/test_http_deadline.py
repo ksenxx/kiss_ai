@@ -44,6 +44,7 @@ def _hold_one_request(
 ) -> None:
     """Take one connection, read its request and answer nothing until *release* is set."""
     connection, _ = listener.accept()
+    connection.settimeout(WAIT_SECONDS)  # an accepted socket blocks for good otherwise
     try:
         if context is not None:
             connection = context.wrap_socket(connection, server_side=True)
@@ -59,7 +60,8 @@ def _ask(
 ) -> None:
     """Ask for *url* under *deadline* and append its body, or the error that ended the request."""
     try:
-        with http_deadline.opener(deadline).open(url, timeout=timeout) as reply:
+        # direct: the server is on loopback, never behind the environment's proxy.
+        with http_deadline.opener(deadline, direct=True).open(url, timeout=timeout) as reply:
             outcome.append(reply.read())
     except (OSError, http.client.HTTPException) as ended:
         outcome.append(ended)
@@ -83,10 +85,13 @@ def held(
     asked, release = threading.Event(), threading.Event()
     server = threading.Thread(target=_hold_one_request, args=(listener, context, asked, release))
     server.start()
-    yield f"{request.param}://127.0.0.1:{listener.getsockname()[1]}/", asked
-    release.set()
-    server.join()
-    listener.close()
+    try:
+        yield f"{request.param}://127.0.0.1:{listener.getsockname()[1]}/", asked
+    finally:
+        release.set()
+        server.join(WAIT_SECONDS * 2)
+        listener.close()
+    assert not server.is_alive(), "the held request's server thread hung"
 
 
 def test_a_request_that_is_held_back_ends_when_its_deadline_expires(
@@ -111,12 +116,13 @@ def test_a_step_of_a_held_request_ends_at_the_sockets_timeout(
     held: tuple[str, threading.Event],
 ) -> None:
     """Without the deadline's help a silent server costs the socket's timeout, as a timeout."""
-    url, _ = held
+    url, asked = held
     deadline = http_deadline.Deadline(WAIT_SECONDS * 2)
     outcome: list[object] = []
     started = time.monotonic()
     _ask(url, deadline, 1.0, outcome)
     assert 0.9 <= time.monotonic() - started < WAIT_SECONDS / 3
+    assert asked.is_set(), "the timeout was not the held server's"
     assert not deadline.expired
     assert len(outcome) == 1 and isinstance(outcome[0], TimeoutError), outcome
 

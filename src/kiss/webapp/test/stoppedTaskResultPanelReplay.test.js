@@ -42,6 +42,21 @@ function resultPanels(win) {
   return Array.from(win.document.querySelectorAll('.ev.rc'));
 }
 
+/** The card of a task the user stopped says so: a stop is not a
+ * failure (the card read "Status: FAILED" until 2026-12-23, F06). */
+function assertSaysStopped(panel) {
+  const status = panel.querySelector('.rc-status');
+  assert.strictEqual(status.textContent, 'Status: Stopped');
+  assert.ok(
+    !status.classList.contains('rc-status-fail'),
+    'not the failure look',
+  );
+  assert.ok(
+    panel.textContent.includes('Task stopped by user'),
+    'the stop summary',
+  );
+}
+
 function testHistoryReplayShowsStoppedResultPanel() {
   const {win} = makePage();
   send(win, {
@@ -52,9 +67,7 @@ function testHistoryReplayShowsStoppedResultPanel() {
   });
   const panels = resultPanels(win);
   assert.strictEqual(panels.length, 1, 'history replay must render 1 Result panel');
-  const txt = panels[0].textContent;
-  assert.ok(txt.includes('Task stopped by user'), 'panel shows the stop summary');
-  assert.ok(txt.includes('Status: FAILED'), 'panel shows the FAILED status');
+  assertSaysStopped(panels[0]);
   console.log('  ok - history replay renders the stopped-task Result panel');
 }
 
@@ -69,7 +82,7 @@ function testLiveStopShowsResultPanel() {
   }
   const panels = resultPanels(win);
   assert.strictEqual(panels.length, 1, 'live stop must render 1 Result panel');
-  assert.ok(panels[0].textContent.includes('Task stopped by user'));
+  assertSaysStopped(panels[0]);
   console.log('  ok - live stop renders the stopped-task Result panel');
 }
 
@@ -107,7 +120,7 @@ function testAdjacentTaskReplayShowsStoppedResultPanel() {
     1,
     'adjacent-task replay must render the stopped-task Result panel',
   );
-  assert.ok(panels[0].textContent.includes('Task stopped by user'));
+  assertSaysStopped(panels[0]);
   console.log('  ok - adjacent-task replay renders the stopped-task Result panel');
 }
 

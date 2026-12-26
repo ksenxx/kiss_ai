@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import stat
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -30,18 +29,12 @@ from kiss.tests.agents.third_party_agents.google_test_utils import (
     CLIENT_SECRET,
     GoogleServer,
     approve,
-    read_json,
+    oauth_record,
     sign_in,
+    update_record,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
+from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, finish_tool
 from kiss.tests.conftest import IS_WINDOWS
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
-
-def _record() -> Path:
-    """Return the file that records the Calendar sign-in."""
-    return google_oauth.service_dir(_SERVICE) / "oauth.json"
 
 
 def _tools() -> dict[str, Any]:
@@ -64,14 +57,14 @@ def test_finish_wires_the_backend_with_its_first_api_call_and_reports_a_failure(
     tools = auth_tools(agent)
     profile = google.api.pop("/gmail/v1/users/me/profile")  # Google answers 404
     approve(google, json.loads(tools["authenticate_gmail"]()))
-    failed = json.loads(tools["finish_gmail_auth"]())
+    failed = finish_tool(tools["finish_gmail_auth"])
     assert failed["ok"] is False
     assert failed["error"].startswith(
         "Gmail is signed in but its first API call failed: Gmail auth failed: <HttpError 404 "
     )
     google.api["/gmail/v1/users/me/profile"] = profile
     approve(google, json.loads(tools["authenticate_gmail"]()))
-    assert json.loads(tools["finish_gmail_auth"]()) == {"ok": True, "message": "Gmail connected."}
+    assert finish_tool(tools["finish_gmail_auth"]) == {"ok": True, "message": "Gmail connected."}
     assert agent._backend._connection_info == f"Authenticated as {ACCOUNT}"
     asked = [r["path"] for r in google.requests if r["path"].startswith("/gmail/")]
     assert asked == ["/gmail/v1/users/me/profile"] * 2  # one call per finished sign-in
@@ -149,7 +142,7 @@ def test_check_reports_a_sign_in_google_no_longer_accepts(google: GoogleServer) 
     """A finished sign-in reads connected until Google refuses its refresh token."""
     tools = _tools()
     approve(google, json.loads(tools["authenticate_google_calendar"]()))
-    assert json.loads(tools["finish_google_calendar_auth"]()) == {
+    assert finish_tool(tools["finish_google_calendar_auth"]) == {
         "ok": True,
         "message": "Google Calendar connected.",
     }
@@ -159,7 +152,7 @@ def test_check_reports_a_sign_in_google_no_longer_accepts(google: GoogleServer) 
     }
     assert google_oauth.connection_status(_SERVICE) == "ACTIVE"
     # The access token comes due and Google refuses to renew it.
-    _record().write_text(json.dumps({**read_json(_record()), "expires_at": 0}))
+    update_record(_SERVICE, expires_at=0)
     google.refresh_status = 400
     assert google_oauth.connection_status(_SERVICE) == "EXPIRED"
     answer = tools["check_google_calendar_auth"]()
@@ -174,7 +167,7 @@ def test_connection_status_without_a_sign_in_or_without_google(
     assert google_oauth.connection_status(_SERVICE) == ""
     sign_in(google, _SERVICE)
     unreachable = {"expires_at": 0, "token_url": f"http://127.0.0.1:{refusing_port}/token"}
-    _record().write_text(json.dumps({**read_json(_record()), **unreachable}))
+    update_record(_SERVICE, **unreachable)
     assert google_oauth.connection_status(_SERVICE) == "UNKNOWN"
     # check does not send the agent to sign in again over a failed check.
     assert json.loads(_tools()["check_google_calendar_auth"]())["ok"] is True
@@ -189,7 +182,7 @@ def test_finish_pending_and_failed_do_not_call_on_connected(google: GoogleServer
     pending = json.loads(tools["finish_google_calendar_auth"]())
     assert pending["status"] == "pending"
     approve(google, started, choice="cancel")
-    assert json.loads(tools["finish_google_calendar_auth"]()) == {
+    assert finish_tool(tools["finish_google_calendar_auth"]) == {
         "ok": False,
         "error": "Google Calendar sign-in failed: sign-in refused (access_denied)",
     }
@@ -215,7 +208,7 @@ def test_clear_forgets_the_sign_in_on_this_machine(google: GoogleServer) -> None
     sent = len(google.requests)
     tools = _tools()
     assert tools["clear_google_calendar_auth"]() == cleared
-    assert not google_oauth.is_connected(_SERVICE) and not _record().exists()
+    assert not google_oauth.is_connected(_SERVICE) and not oauth_record(_SERVICE).exists()
     assert len(google.requests) == sent
     # With no sign-in left there is nothing at Google to point the user to.
     assert tools["clear_google_calendar_auth"]() == cleared.split(" Google still")[0]
@@ -230,7 +223,7 @@ def test_sidebar_probe_follows_the_sign_in_record(google: GoogleServer) -> None:
     """
     from kiss.agents.third_party_agents import auth_status
 
-    assert not _record().exists()
+    assert not oauth_record(_SERVICE).exists()
     for enrolled in (None, set(), {"google_calendar"}):
         status = auth_status.channel_status("gcal", enrolled)
         assert (status["authenticated"], status["error"]) == (False, "")

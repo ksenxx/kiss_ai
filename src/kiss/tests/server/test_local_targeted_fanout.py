@@ -18,16 +18,23 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
-import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+
+
+def _task_delta_tabs(events: list[dict[str, Any]]) -> list[str]:
+    """Return the ``tabId`` of every ``text_delta`` of ``task-1`` in *events*."""
+    return [
+        e.get("tabId", "") for e in events
+        if e["type"] == "text_delta" and e.get("taskId") == "task-1"
+    ]
 
 
 class TestTargetedLocalFanout(unittest.IsolatedAsyncioTestCase):
@@ -35,26 +42,21 @@ class TestTargetedLocalFanout(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         agent_state.agent_states.clear()
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-local-fanout-")
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.addCleanup(agent_state.agent_states.clear)
+        tmpdir = self.enterContext(
+            tempfile.TemporaryDirectory(prefix="kiss-local-fanout-", ignore_cleanup_errors=True),
+        )
+        self.addCleanup(restore_persistence, redirect_persistence(tmpdir))
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
+            url_file=Path(tmpdir) / "remote-url.json",
+            local_endpoint_file=Path(tmpdir) / "sorcar-local.json",
         )
+        # Registered before the start so a failed start still unwinds; the
+        # client closes registered later run before it.
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self.saved
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect(self) -> tuple[LocalReader, LocalWriter]:
         reader, writer = await open_local_connection(self.server)
@@ -89,21 +91,19 @@ class TestTargetedLocalFanout(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         raise AssertionError(f"server never recorded interest in {tab_id}")
 
-    async def _collect(self, reader: LocalReader, seconds: float) -> list[dict[str, Any]]:
+    async def _until_marker(self, reader: LocalReader, marker: str) -> list[dict[str, Any]]:
+        """Return the frames *reader* got before the global ``tasks_updated`` *marker*.
+
+        The printer keeps each peer's frames in order, so every copy
+        sent before the marker has arrived once the marker has.
+        """
         events: list[dict[str, Any]] = []
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + seconds
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return events
-            try:
-                line = await asyncio.wait_for(reader.readline(), remaining)
-            except TimeoutError:
-                return events
-            if not line:
-                return events
-            events.append(json.loads(line))
+        async with asyncio.timeout(30):
+            while True:
+                event = json.loads(await reader.readline())
+                if event.get("type") == "tasks_updated" and event.get("marker") == marker:
+                    return events
+                events.append(event)
 
     async def test_task_copies_skip_peers_that_addressed_only_other_tabs(self) -> None:
         """Peer A (tab-a) and the silent peer C get tab-a's events; peer B (tab-b) does not."""
@@ -115,10 +115,6 @@ class TestTargetedLocalFanout(unittest.IsolatedAsyncioTestCase):
         await self._send(writer_b, {"type": "stop", "tabId": "tab-b"})
         await self._wait_for_interest("tab-a")
         await self._wait_for_interest("tab-b")
-        # Drop the stop replies before the events under test are emitted.
-        await self._collect(reader_a, 0.3)
-        await self._collect(reader_b, 0.3)
-        await self._collect(reader_c, 0.3)
 
         printer = self.server._printer
         printer.subscribe_tab("task-1", "tab-a")
@@ -126,22 +122,18 @@ class TestTargetedLocalFanout(unittest.IsolatedAsyncioTestCase):
             printer.broadcast,
             {"type": "text_delta", "taskId": "task-1", "text": "hello"},
         )
-        await asyncio.to_thread(printer.broadcast, {"type": "tasks_updated"})
+        # A global event reaches every peer (each read ends on it) and,
+        # coming after the delta, bounds the copies each peer can get.
+        await asyncio.to_thread(printer.broadcast, {"type": "tasks_updated", "marker": "m1"})
 
         got_a, got_b, got_c = await asyncio.gather(
-            self._collect(reader_a, 1.0),
-            self._collect(reader_b, 1.0),
-            self._collect(reader_c, 1.0),
+            self._until_marker(reader_a, "m1"),
+            self._until_marker(reader_b, "m1"),
+            self._until_marker(reader_c, "m1"),
         )
-        types_a = [e["type"] for e in got_a]
-        types_b = [e["type"] for e in got_b]
-        types_c = [e["type"] for e in got_c]
-        self.assertIn("text_delta", types_a)
-        self.assertEqual([e["tabId"] for e in got_a if e["type"] == "text_delta"], ["tab-a"])
-        self.assertNotIn("text_delta", types_b)
-        self.assertIn("text_delta", types_c)
-        for types in (types_a, types_b, types_c):
-            self.assertIn("tasks_updated", types)
+        self.assertEqual(_task_delta_tabs(got_a), ["tab-a"])
+        self.assertEqual(_task_delta_tabs(got_b), [])
+        self.assertEqual(len(_task_delta_tabs(got_c)), 1)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,6 @@ is ended as before.
 
 from __future__ import annotations
 
-import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -25,15 +24,14 @@ import pytest
 from kiss.agents.sorcar import checkpoints
 from kiss.agents.sorcar.checkpoints import CheckpointError, apply_restore, plan_restore, snapshot
 from kiss.agents.sorcar.useful_tools import UsefulTools
+from kiss.tests.agents.sorcar.conftest import git
 from kiss.tests.server.pause import Pause
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t",
-         "-c", "commit.gpgsign=false", *args],
-        check=True, capture_output=True, text=True,
-    ).stdout
+    """Run git bounded (60 s) with the developer's global and system config hidden."""
+    identity = ("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false")
+    return git(repo, *identity, *args)
 
 
 def _repo(path: Path) -> Path:
@@ -55,6 +53,8 @@ def test_a_stop_before_a_fast_checkpoint_saves_nothing(tmp_path: Path) -> None:
         "Error: checkpoint 'base' not saved: git rev-parse was stopped")
     stop.clear()
     assert tools.rollback("base") == "Error: unknown checkpoint 'base'. Known: none."
+    # Without a stop the same checkpoint completes.
+    assert tools.checkpoint("base").startswith("Saved checkpoint 'base'")
 
 
 def test_a_stop_between_planning_and_applying_a_rollback_changes_nothing(tmp_path: Path) -> None:
@@ -69,8 +69,9 @@ def test_a_stop_between_planning_and_applying_a_rollback_changes_nothing(tmp_pat
     stop.set()
     with pytest.raises(CheckpointError, match="^deleting new.txt was stopped$"):
         apply_restore(target, rewrite, missing, delete, expected, repo, stop)
-    # Nothing to delete: the rewrite is not started either.
-    with pytest.raises(CheckpointError, match="^git read-tree was stopped$"):
+    # Nothing to delete: the rewrite is not started either (its first git command
+    # finds the git directory, where its private index goes).
+    with pytest.raises(CheckpointError, match="^git rev-parse was stopped$"):
         apply_restore(target, rewrite, missing, [], expected, repo, stop)
     assert (repo / "a.txt").read_text() == "v2\n"
     assert (repo / "new.txt").read_text() == "new\n"

@@ -18,32 +18,14 @@ A real temporary ``history.db`` is used; nothing is mocked.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
-
-import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar import sea_commands
 from kiss.server.commands import sea_commands_event
-from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
-
-
-@pytest.fixture
-def history_db(tmp_path: Path) -> Iterator[None]:
-    """Point the persistence module at an empty temporary ``history.db``."""
-    saved = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = tmp_path / ".kiss"
-    kiss_dir.mkdir()
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    try:
-        yield
-    finally:
-        th._DB_PATH, th._KISS_DIR = saved
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
 
 
 def _run(task: str, ts: float, parent_task_id: str = "") -> None:
@@ -57,18 +39,7 @@ def _run(task: str, ts: float, parent_task_id: str = "") -> None:
         db.execute("UPDATE task_history SET timestamp = ? WHERE id = ?", (ts, task_id))
 
 
-class _CapturePrinter(JsonPrinter):
-    """Real printer subclass that records broadcasts."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, Any]] = []
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        self.events.append(event)
-
-
-def test_usage_counts_runs_per_command_and_keeps_the_latest_time(history_db: None) -> None:
+def test_usage_counts_runs_per_command_and_keeps_the_latest_time(history_db: Path) -> None:
     """Rows are grouped by command name; sub-agent rows and non-commands are skipped."""
     _run("/review the diff", 100.0)
     _run("/review again", 300.0)
@@ -90,7 +61,7 @@ def test_usage_counts_runs_per_command_and_keeps_the_latest_time(history_db: Non
     }
 
 
-def test_usage_counts_messages_typed_into_a_running_chat(history_db: None) -> None:
+def test_usage_counts_messages_typed_into_a_running_chat(history_db: Path) -> None:
     """A ``/ask`` typed while a task runs is a steer input, not a task row."""
     th._record_steer_input("/ask what is this?")
     th._record_steer_input("/ask and that?")
@@ -104,7 +75,7 @@ def test_usage_counts_messages_typed_into_a_running_chat(history_db: None) -> No
     assert last > 1.0
 
 
-def test_event_lists_three_recent_then_frequent_then_nothing_else(history_db: None) -> None:
+def test_event_lists_three_recent_then_frequent_then_nothing_else(history_db: Path) -> None:
     """``recent`` is the newest three, ``frequent`` the rest run twice or more, by count."""
     commands = ["alpha", "beta", "delta", "eps", "gamma", "zeta"]
     # zeta: 1 run, newest.  beta: 2 runs.  gamma: 1 run.  Those three are
@@ -134,7 +105,7 @@ def test_event_lists_three_recent_then_frequent_then_nothing_else(history_db: No
     }
 
 
-def test_frequent_ties_keep_the_newer_command_first(history_db: None) -> None:
+def test_frequent_ties_keep_the_newer_command_first(history_db: Path) -> None:
     """Equal run counts are ordered by the most recent run."""
     _run("/a", 900.0)
     _run("/b", 800.0)
@@ -148,7 +119,7 @@ def test_frequent_ties_keep_the_newer_command_first(history_db: None) -> None:
     assert event["frequent"] == ["new", "old"]
 
 
-def test_event_without_history_has_empty_rankings(history_db: None) -> None:
+def test_event_without_history_has_empty_rankings(history_db: Path) -> None:
     """A fresh install lists every command in name order and nothing ranked."""
     event = sea_commands_event(["gmail", "slack"])
     assert event["recent"] == []
@@ -156,7 +127,7 @@ def test_event_without_history_has_empty_rankings(history_db: None) -> None:
     assert event["commands"] == ["gmail", "slack"]
 
 
-def test_event_survives_an_unreadable_history(history_db: None) -> None:
+def test_event_survives_an_unreadable_history(history_db: Path) -> None:
     """A corrupt ``history.db`` costs the ranking, not the command list."""
     th._get_db().close()
     th._DB_PATH.write_bytes(b"not a sqlite file" * 64)
@@ -166,7 +137,7 @@ def test_event_survives_an_unreadable_history(history_db: None) -> None:
     assert event["frequent"] == []
 
 
-def test_get_sea_commands_handler_ships_the_ranking(history_db: None) -> None:
+def test_get_sea_commands_handler_ships_the_ranking(history_db: Path) -> None:
     """The ``getSeaCommands`` reply carries ``recent`` and ``frequent``."""
     reset_sea_registry()
     try:
@@ -175,10 +146,10 @@ def test_get_sea_commands_handler_ships_the_ranking(history_db: None) -> None:
         _run("/slack hello", 900.0)
         _run("/gmail inbox", 800.0)
         _run("/gmail archive", 100.0)
-        printer = _CapturePrinter()
+        printer = CapturePrinter()
         server = AgentServer(printer=printer)
         server._handle_command({"type": "getSeaCommands", "connId": "c1"})
-        events = [e for e in printer.events if e["type"] == "seaCommands"]
+        events = printer.events_of_type("seaCommands")
         assert len(events) == 1
         assert events[0]["connId"] == "c1"
         assert events[0]["commands"] == names

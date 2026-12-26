@@ -57,6 +57,8 @@ from kiss.agents.sorcar.mcp_servers import (
 from kiss.core import tool_interrupt
 from kiss.core.locked import locked_call
 from kiss.core.processes import pid_alive, process_identity
+from kiss.tests.conftest import source_pinned_env, wait_for
+from kiss.tests.server.pause import Pause, Pauses, noted
 
 _SERVER_SCRIPT = '''
 import os, sys, time
@@ -78,8 +80,8 @@ def add(a: int, b: int) -> int:
 def block_until(started: str, release: str) -> str:
     """Announce *started*, wait for *release* to appear, then answer."""
     open(started, "w").close()
-    deadline = time.time() + 120
-    while time.time() < deadline:
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
         if os.path.exists(release):
             return "released"
         time.sleep(0.02)
@@ -90,46 +92,22 @@ if __name__ == "__main__":
     mcp.run()
 '''
 
-#: Holds the shared token lock for 5 s so the parent can measure whether an
-#: unrelated MCP tool call is blocked behind it.
+#: Holds the shared token lock until the parent writes the release file (at
+#: most 60 s), so the parent can check that an unrelated MCP tool call is
+#: not blocked behind it.
 _LOCK_HOLDER = '''
 import sys, time
 from pathlib import Path
 
 from kiss.core.file_lock import exclusive_file_lock
 
-lock_path, ready = Path(sys.argv[1]), Path(sys.argv[2])
+lock_path, ready, release = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 with exclusive_file_lock(lock_path):
     ready.write_text("held")
-    time.sleep(5)
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and not release.exists():
+        time.sleep(0.02)
 '''
-
-
-@pytest.fixture
-def real_stdin(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> Iterator[None]:
-    """Give ``sys.stdin`` and the MCP errlog real file descriptors.
-
-    Under pytest the std streams are capture objects whose ``fileno()``
-    raises, which stops the MCP stdio transport from spawning a server at
-    all.  ``os.devnull`` and a real file restore them for the test.
-
-    Only ``sys.stderr`` needs replacing: ``_enter_transport`` resolves the
-    child's stderr through ``_child_errlog()`` on every spawn, so it picks
-    this file up without the transport's import-time default being touched.
-    """
-    # ``os.devnull`` has a real descriptor on every platform (Windows has
-    # no pty) and nothing reads stdin while the client talks to the child.
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
 
 
 @pytest.fixture
@@ -162,18 +140,22 @@ class _ServerPid(int):
     identity: str | None = None
 
 
+def _server_pid(text: str) -> _ServerPid:
+    """The pid in *text*, with the identity of the process that has it now."""
+    pid = _ServerPid(text)
+    if sys.platform == "win32":
+        pid.identity = process_identity(pid)
+    return pid
+
+
 def _wait_for_pid_file(pid_file: Path, timeout: float = 30) -> _ServerPid:
     """Return the pid the freshly spawned server wrote, waiting for it."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         try:
-            pid = _ServerPid(pid_file.read_text())
+            return _server_pid(pid_file.read_text())
         except (OSError, ValueError):
             time.sleep(0.05)
-            continue
-        if sys.platform == "win32":
-            pid.identity = process_identity(pid)
-        return pid
     raise AssertionError(f"server never wrote {pid_file}")
 
 
@@ -190,11 +172,15 @@ def _alive(pid: int) -> bool:
 
 def _wait_until_dead(pid: int, timeout: float = 20) -> bool:
     """Poll until *pid* exits, returning whether it did."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if not _alive(pid):
-            return True
-        time.sleep(0.05)
+    return wait_for(lambda: not _alive(pid), timeout)
+
+
+def _logged_where(
+    name: str, value: object, calls: list[object], frame_locals: dict[str, Any],
+) -> bool:
+    """Log each entry whose local *name* is *value* and let it go on: a *matching* of `Pause`."""
+    if frame_locals.get(name) == value:
+        calls.append(value)
     return False
 
 
@@ -254,6 +240,20 @@ def _stop_as_the_eviction_pops(frame: FrameType, event: str, arg: Any) -> None:
         tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
 
 
+def _stop_at_the_orphan_append(caller: Any, frame: FrameType, event: str, arg: Any) -> None:
+    """Profile hook: inject the task Stop as *caller* calls ``self._orphans.append``.
+
+    The pending exception is raised before the append runs: the
+    connection has left the pool and is not an orphan yet.
+    """
+    if (
+        event == "c_call" and frame.f_code is caller.__code__
+        and getattr(arg, "__name__", "") == "append"
+    ):
+        sys.setprofile(None)
+        tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+
+
 def _run_under_hook(
     hook: Callable[[FrameType, str, Any], Any] | None, work: Callable[[], Any],
     errors: list[BaseException],
@@ -268,8 +268,17 @@ def _run_under_hook(
         sys.setprofile(None)
 
 
+@pytest.mark.parametrize(
+    "hook",
+    [
+        _stop_as_the_eviction_pops,
+        functools.partial(_stop_at_the_orphan_append, MCPManager._pop_surplus),
+    ],
+    ids=["once-popped", "before-it-is-an-orphan"],
+)
 def test_stop_during_eviction_still_tears_the_evicted_child_down(
-    server_script: Path, tmp_path: Path, real_stdin: None,
+    hook: Callable[[FrameType, str, Any], Any], server_script: Path, tmp_path: Path,
+    real_stdin: None,
 ) -> None:
     """A Stop landing as the eviction pops a connection must not orphan its child.
 
@@ -278,7 +287,8 @@ def test_stop_during_eviction_still_tears_the_evicted_child_down(
     a Stop delivered in between left the popped connection in no
     registry, its maintainer parked and its child alive, invisible to
     ``disconnect_all``.  Now each connection is told to stop before it
-    leaves the pool.
+    leaves the pool, and leaves it for the orphans in one step no Stop
+    splits, so a shutdown meanwhile still waits for its teardown.
     """
     mgr = MCPManager(idle_timeout_s=3600, max_connections=1, health_interval_s=30)
     try:
@@ -289,7 +299,7 @@ def test_stop_during_eviction_still_tears_the_evicted_child_down(
         worker = threading.Thread(
             target=_run_under_hook,
             args=(
-                _stop_as_the_eviction_pops,
+                hook,
                 functools.partial(mgr.connect, _config(server_script, tmp_path / "new", "--n=1")),
                 errors,
             ),
@@ -298,6 +308,7 @@ def test_stop_during_eviction_still_tears_the_evicted_child_down(
         worker.join(30)
         assert not worker.is_alive(), "connect() did not return"
         assert len(errors) == 1 and isinstance(errors[0], KeyboardInterrupt), errors
+        assert first in mgr._orphans or first.finished.is_set(), "evicted into no registry"
         assert first.finished.wait(20) and _wait_until_dead(first_pid), (
             "the evicted connection's child survived the Stop"
         )
@@ -340,8 +351,20 @@ def test_stop_during_the_connection_start_does_not_poison_the_server(
     stops the maintainer it may have queued.
     """
     mgr = MCPManager(idle_timeout_s=3600, max_connections=2, health_interval_s=30)
+    # Every child appends its pid and its own identity, read while it
+    # runs: the interrupted start's record, if it got one, is not
+    # overwritten by the reconnect's, and a stranger that later gets its
+    # pid (Windows reuses them at once) is never taken for it.
+    src = Path(mcp_servers.__file__).resolve().parents[3]
+    script = tmp_path / "appending.py"
+    script.write_text(server_script.read_text(encoding="utf-8").replace(
+        'open(sys.argv[1], "w").write(str(os.getpid()))',
+        f'sys.path.insert(0, {str(src)!r})\n'
+        'from kiss.core.processes import process_identity\n'
+        'open(sys.argv[1], "a").write(f"{os.getpid()} {process_identity(os.getpid())}\\n")',
+    ), encoding="utf-8")
     pid_file = tmp_path / "pid"
-    config = _config(server_script, pid_file)
+    config = _config(script, pid_file)
     key = _connection_key(config)
     errors: list[BaseException] = []
     hook = functools.partial(_stop_at_the_loop_call, MCPManager._connection_for, at)
@@ -354,20 +377,28 @@ def test_stop_during_the_connection_start_does_not_poison_the_server(
         assert not worker.is_alive(), "connect() did not return"
         assert len(errors) == 1 and isinstance(errors[0], KeyboardInterrupt), errors
         assert key not in mgr._connections, "the interrupted start left its record in the pool"
-        if pid_file.exists():
-            # The maintainer was queued before the Stop: it must be stopped.
-            assert _wait_until_dead(_wait_for_pid_file(pid_file)), (
-                "the maintainer queued by the interrupted start parked for ever"
-            )
-            pid_file.unlink()
-        deadline = time.time() + 20
-        while time.time() < deadline and mgr._orphans:
-            time.sleep(0.02)
-        assert mgr._orphans == [], "the interrupted start's record stayed an orphan"
+        assert wait_for(lambda: not mgr._orphans, 20), (
+            "the interrupted start's record stayed an orphan"
+        )
+        # Its maintainer is done (the orphan leaves once it is), so the
+        # file now holds only the interrupted start's record, if it
+        # launched a child: read before the reconnect appends its own.
+        launched = pid_file.read_text() if pid_file.exists() else ""
+        interrupted: list[_ServerPid] = []
+        for line in launched.splitlines():
+            pid, identity = line.split(" ", 1)
+            interrupted.append(_ServerPid(pid))
+            interrupted[-1].identity = identity
+        if at == "call":
+            assert interrupted == [], "a Stop before the queueing still started a server"
+        assert all(_wait_until_dead(pid) for pid in interrupted), (
+            "the maintainer queued by the interrupted start parked for ever"
+        )
         conn = mgr.connect(config)
         assert conn.session is not None, conn.error
         assert mgr.call_tool(key, "add", {"a": 1, "b": 2}) == "3"
         assert list(mgr._connections) == [key]
+        assert len(pid_file.read_text().splitlines()) == len(interrupted) + 1
     finally:
         mgr.shutdown()
 
@@ -385,12 +416,14 @@ def test_shutdown_reaps_the_child_of_an_interrupted_connection_start(
     """
     monkeypatch.setattr(mcp_servers, "_DISCONNECT_WAIT_S", 1.0)
     silent = tmp_path / "silent.py"
+    # It lives until its stdin closes, at most 60 s: a leaked child ends on its own.
     silent.write_text(
-        'import os, sys\nopen(sys.argv[1], "w").write(str(os.getpid()))\nsys.stdin.read()\n',
+        'import os, sys, threading\nopen(sys.argv[1], "w").write(str(os.getpid()))\n'
+        'reader = threading.Thread(target=sys.stdin.read, daemon=True)\n'
+        'reader.start()\nreader.join(60)\nos._exit(0)\n',
         encoding="utf-8",
     )
     mgr = MCPManager(idle_timeout_s=3600, max_connections=2, health_interval_s=30)
-    pid = 0
     errors: list[BaseException] = []
     try:
         worker = threading.Thread(
@@ -409,8 +442,6 @@ def test_shutdown_reaps_the_child_of_an_interrupted_connection_start(
         assert not _alive(pid), "the child of the interrupted start outlived the manager"
     finally:
         mgr.shutdown()
-        if _alive(pid):
-            os.kill(pid, 9)
 
 
 def test_a_connection_disconnected_before_its_maintainer_starts_never_starts_it(
@@ -430,9 +461,7 @@ def test_a_connection_disconnected_before_its_maintainer_starts_never_starts_it(
         mgr._loop.call_soon_threadsafe(blocked.wait, 30)
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             pending = pool.submit(mgr.connect, _config(server_script, tmp_path / "pid"))
-            deadline = time.time() + 30
-            while time.time() < deadline and not mgr._connections:
-                time.sleep(0.02)
+            assert wait_for(lambda: bool(mgr._connections)), "connect() never published"
             mgr.disconnect_all()
             conn = pending.result(30)
         assert conn.error == "disconnected", conn.error
@@ -559,10 +588,7 @@ def test_a_running_tool_call_is_not_evicted_by_the_cap(
             daemon=True,
         )
         caller.start()
-        deadline = time.time() + 60
-        while time.time() < deadline and not started.exists():
-            time.sleep(0.02)
-        assert started.exists(), "the tool call never reached the server"
+        assert wait_for(started.exists, 60), "the tool call never reached the server"
 
         # Two more agents connect, taking the pool past its cap while
         # the first server is still executing its tool.
@@ -646,13 +672,12 @@ def test_call_tool_reconnects_after_the_server_dies(
     os.kill(pid, 9)
     assert _wait_until_dead(pid)
 
-    deadline = time.time() + 20
-    while time.time() < deadline and conn.session is not None:
-        time.sleep(0.05)
-    assert conn.session is None, "connection did not notice the dead server"
+    assert wait_for(lambda: conn.session is None, 20), "connection did not notice the dead server"
 
     assert manager.call_tool(key, "add", {"a": 2, "b": 3}) == "5"
-    assert _wait_for_pid_file(pid_file) != pid
+    # A new child wrote the removed pid file (Windows may hand it the old
+    # pid's number) and a new record replaced the dead one.
+    assert _alive(_wait_for_pid_file(pid_file)) and manager._connections[key] is not conn
     assert len(manager._connections) == 1
 
 
@@ -681,33 +706,33 @@ def test_a_closed_transport_retires_the_connection_before_any_health_ping(
         assert _wait_until_dead(pid)
         manager._loop.call_soon_threadsafe(blocked.wait, 60)
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            calls = [
-                pool.submit(manager.call_tool, key, "add", {"a": 1, "b": 2}) for _ in range(2)
-            ]
-            deadline = time.time() + 30
-            while time.time() < deadline and conn.in_flight < 2:
-                time.sleep(0.02)
-            blocked.set()
+            try:
+                calls = [
+                    pool.submit(manager.call_tool, key, "add", {"a": 1, "b": 2})
+                    for _ in range(2)
+                ]
+                assert wait_for(lambda: conn.in_flight == 2), "the two calls were never leased"
+            finally:
+                blocked.set()
             found_dead = [call.result(60) for call in calls]
             assert manager.call_tool(key, "add", {"a": 2, "b": 3}) == "5", found_dead
+            rebuilt_conn = manager._connections[key]
             dying = pool.submit(
                 manager.call_tool, key, "block_until",
                 {"started": str(started), "release": str(tmp_path / "never")},
             )
-            deadline = time.time() + 30
-            while time.time() < deadline and not started.exists():
-                time.sleep(0.02)
+            assert wait_for(started.exists), "the call never reached the rebuilt server"
             rebuilt = _wait_for_pid_file(pid_file)
             pid_file.unlink()
             os.kill(rebuilt, 9)
             found_dead.append(dying.result(60))
         assert all(a.startswith("Error: MCP tool call failed: ") for a in found_dead), found_dead
         assert manager.call_tool(key, "add", {"a": 2, "b": 3}) == "5"
-        assert _wait_for_pid_file(pid_file) not in (pid, rebuilt)
-        deadline = time.time() + 20
-        while time.time() < deadline and manager._orphans:
-            time.sleep(0.02)
-        assert manager._orphans == [] and conn.finished.is_set() and conn.in_flight == 0
+        # A third child wrote the removed pid file, under a third record.
+        assert _alive(_wait_for_pid_file(pid_file))
+        assert manager._connections[key] not in (conn, rebuilt_conn)
+        assert wait_for(lambda: not manager._orphans, 20), manager._orphans
+        assert conn.finished.is_set() and conn.in_flight == 0
         assert len(manager._connections) == 1
     finally:
         blocked.set()
@@ -742,10 +767,7 @@ def test_a_call_in_flight_ends_with_its_connection(
             daemon=True,
         )
         caller.start()
-        deadline = time.time() + 30
-        while time.time() < deadline and not started.exists():
-            time.sleep(0.02)
-        assert started.exists(), "the tool call never reached the server"
+        assert wait_for(started.exists), "the tool call never reached the server"
         manager.disconnect_all()
         caller.join(timeout=60)
         assert answer == ["Error: MCP tool call failed: connection closed"], answer
@@ -846,11 +868,11 @@ def test_health_ping_does_not_tear_down_a_busy_connection(
     """A long sync tool call outlives several health intervals unharmed.
 
     FastMCP runs a sync tool handler inline on the server's loop, so the
-    server cannot answer a ping while ``block_until`` runs.  With the
-    manager's 0.5 s health interval a 1.5 s call spans three ping slots;
-    a ping sent during the call times out, unwinds the session under
-    the pending ``call_tool`` and kills a healthy, busy server.  The
-    ping must be skipped while a call is in flight.
+    server cannot answer a ping while ``block_until`` runs.  The call is
+    held across three health checks (0.5 s apart); a ping sent during
+    the call times out, unwinds the session under the pending
+    ``call_tool`` and kills a healthy, busy server.  The ping must be
+    skipped while a call is in flight.
     """
     pid_file = tmp_path / "busy_pid"
     config = _config(server_script, pid_file)
@@ -872,12 +894,22 @@ def test_health_ping_does_not_tear_down_a_busy_connection(
         daemon=True,
     )
     caller.start()
+    checks: list[object] = []
+    pings: list[object] = []
     try:
-        deadline = time.time() + 60
-        while time.time() < deadline and not started.exists():
-            time.sleep(0.02)
-        assert started.exists(), "the tool call never reached the server"
-        time.sleep(1.5)  # three health intervals with the server's loop blocked
+        assert wait_for(started.exists, 60), "the tool call never reached the server"
+        # Each health-check pass waits on the connection's stop event; a
+        # ping is a ``send_ping`` of its session.
+        with Pauses(
+            Pause(asyncio.Event.wait.__code__, functools.partial(
+                _logged_where, "self", conn.stop, checks,
+            )),
+            Pause(type(conn.session).send_ping.__code__, functools.partial(
+                _logged_where, "self", conn.session, pings,
+            )),
+        ):
+            assert wait_for(lambda: len(checks) >= 3), "no health check ran during the call"
+        assert pings == [], "a health ping was sent while the call was in flight"
     finally:
         release.write_text("go", encoding="utf-8")
     caller.join(timeout=120)
@@ -893,7 +925,8 @@ def test_health_ping_does_not_tear_down_a_busy_connection(
 
 #: A stdio server written against the wire protocol alone, as servers outside
 #: the SDKs are: it answers what a tool call needs and "Method not found" to
-#: everything else, ``ping`` included.
+#: everything else, ``ping`` included.  Each ping it answers appends its pid
+#: to ``<pid file>.pings``.
 _NO_PING_SERVER_SCRIPT = '''
 import json, os, sys
 
@@ -914,13 +947,16 @@ for line in sys.stdin:
     elif msg["method"] == "tools/call":
         reply["result"] = {"content": [{"type": "text", "text": str(os.getpid())}]}
     else:
+        if msg["method"] == "ping":
+            with open(sys.argv[1] + ".pings", "a") as pings:
+                pings.write(f"{os.getpid()}\\n")
         reply["error"] = {"code": -32601, "message": "Method not found"}
     print(json.dumps(reply), flush=True)
 '''
 
 
 def test_a_server_without_ping_keeps_its_idle_connection(
-    manager: MCPManager, tmp_path: Path, real_stdin: None,
+    tmp_path: Path, real_stdin: None,
 ) -> None:
     """A "Method not found" answer to the idle health ping proves the server alive.
 
@@ -932,29 +968,42 @@ def test_a_server_without_ping_keeps_its_idle_connection(
     script = tmp_path / "noping.py"
     script.write_text(_NO_PING_SERVER_SCRIPT, encoding="utf-8")
     pid_file = tmp_path / "noping_pid"
+    pings = tmp_path / "noping_pid.pings"
     config = _config(script, pid_file)
     key = _connection_key(config)
-    conn = manager.connect(config)
-    assert conn.session is not None, conn.error
-    pid = _wait_for_pid_file(pid_file)
-    time.sleep(1.6)  # three health intervals, idle
-    assert (conn.error, conn.session is not None) == ("", True), "the ping's answer tore it down"
-    assert manager.call_tool(key, "pid", {}) == str(pid)
+    manager = MCPManager(health_interval_s=1.0)
+    try:
+        conn = manager.connect(config)
+        assert conn.session is not None, conn.error
+        session = conn.session
+        pid = _wait_for_pid_file(pid_file)
+        # A second ping reached the same child: the first one's error
+        # answer was taken as proof of life, not as a failure.
+        assert wait_for(lambda: pings.exists() and len(pings.read_text().split()) >= 2), (
+            "the manager never pinged the idle server twice"
+        )
+        assert set(pings.read_text().split()) == {str(pid)}, "the server was respawned"
+        assert (conn.error, conn.session) == ("", session), "the ping's answer tore it down"
+        assert manager._connections[key] is conn
+        assert manager.call_tool(key, "pid", {}) == str(pid)
+    finally:
+        manager.shutdown()
 
 
-#: The server above, closing its stdout under a tool call and living on: the
-#: call fails on the closed transport, and the child's teardown needs the
-#: SDK's SIGTERM.
+#: The server above, closing its stdout under a tool call and living on (for
+#: 60 s at most): the call fails on the closed transport, and the child's
+#: teardown needs the SDK's SIGTERM.
 _CLOSING_SERVER_SCRIPT = _NO_PING_SERVER_SCRIPT.replace(
     "import json, os, sys", "import json, os, sys, time",
 ).replace(
     'reply["result"] = {"content": [{"type": "text", "text": str(os.getpid())}]}',
-    "os.close(1)\n        time.sleep(300)",
+    "os.close(1)\n        time.sleep(60)",
 )
 
 
 @pytest.mark.parametrize(
-    "at", ["call", "return"], ids=["before-the-stop-is-queued", "once-it-is-queued"],
+    "at", ["append", "call", "return"],
+    ids=["before-it-is-an-orphan", "before-the-stop-is-queued", "once-it-is-queued"],
 )
 def test_shutdown_reaps_a_connection_whose_retirement_a_stop_interrupted(
     at: str, tmp_path: Path, real_stdin: None,
@@ -966,12 +1015,16 @@ def test_shutdown_reaps_a_connection_whose_retirement_a_stop_interrupted(
     (the retirement's own ``call_soon_threadsafe``) left it in no
     registry, so the shutdown closed the loop underneath a transport
     still closing, and its child (alive behind its closed stdout until
-    the SDK's SIGTERM) outlived the manager.
+    the SDK's SIGTERM) outlived the manager.  So did a Stop landing
+    between leaving the pool and joining the orphans.
     """
+    hook = (
+        functools.partial(_stop_at_the_orphan_append, MCPManager._retire_closed) if at == "append"
+        else functools.partial(_stop_at_the_loop_call, MCPManager._retire_closed, at)
+    )
     script = tmp_path / "closing.py"
     script.write_text(_CLOSING_SERVER_SCRIPT, encoding="utf-8")
     mgr = MCPManager(health_interval_s=600)
-    pid = 0
     errors: list[BaseException] = []
     try:
         config = _config(script, tmp_path / "pid")
@@ -981,7 +1034,7 @@ def test_shutdown_reaps_a_connection_whose_retirement_a_stop_interrupted(
         worker = threading.Thread(
             target=_run_under_hook,
             args=(
-                functools.partial(_stop_at_the_loop_call, MCPManager._retire_closed, at),
+                hook,
                 functools.partial(mgr.call_tool, _connection_key(config), "pid", {}), errors,
             ),
         )
@@ -993,8 +1046,6 @@ def test_shutdown_reaps_a_connection_whose_retirement_a_stop_interrupted(
         assert conn.finished.is_set() and not _alive(pid), "the retired child outlived the manager"
     finally:
         mgr.shutdown()
-        if _alive(pid):
-            os.kill(pid, 9)
 
 
 def test_shutdown_right_after_construction_stops_the_loop_thread() -> None:
@@ -1029,12 +1080,14 @@ def _shut_down_new_manager() -> MCPManager:
     return mgr
 
 
-#: The server above, kept alive after stdin EOF by a non-daemon thread so
-#: its teardown needs the SDK's SIGTERM instead of ending at once.
+#: The server above, kept alive after stdin EOF by a non-daemon timer so
+#: its teardown needs the SDK's SIGTERM instead of ending at once.  The
+#: timer ends the process 60 s after its start whatever else happened, so
+#: a child the manager leaked never outlives its test for long.
 _LINGERING_SERVER_SCRIPT = _SERVER_SCRIPT.replace(
     "import os, sys, time", "import os, sys, threading, time",
 ).replace(
-    "    mcp.run()", "    threading.Thread(target=time.sleep, args=(60,)).start()\n    mcp.run()",
+    "    mcp.run()", "    threading.Timer(60, os._exit, args=(0,)).start()\n    mcp.run()",
 )
 
 
@@ -1053,7 +1106,6 @@ def test_shutdown_waits_for_an_evicted_connection_to_unwind(
     lingering = tmp_path / "lsrv.py"
     lingering.write_text(_LINGERING_SERVER_SCRIPT, encoding="utf-8")
     mgr = MCPManager(idle_timeout_s=3600, max_connections=1, health_interval_s=30)
-    old_pid = 0
     try:
         first = mgr.connect(_config(lingering, tmp_path / "old", "--n=0"))
         assert first.session is not None, first.error
@@ -1068,8 +1120,6 @@ def test_shutdown_waits_for_an_evicted_connection_to_unwind(
         assert not _alive(old_pid), "the evicted child outlived the manager"
     finally:
         mgr.shutdown()
-        if _alive(old_pid):
-            os.kill(old_pid, 9)
 
 
 def test_shutdown_waits_for_a_concurrent_disconnect_to_finish(
@@ -1088,42 +1138,54 @@ def test_shutdown_waits_for_a_concurrent_disconnect_to_finish(
     lingering = tmp_path / "lsrv.py"
     lingering.write_text(_LINGERING_SERVER_SCRIPT, encoding="utf-8")
     mgr = MCPManager(idle_timeout_s=3600, max_connections=2, health_interval_s=30)
-    pid = 0
     pause = _PauseAtReturn(locked_call.__code__, fn=mgr._take_all)
     errors: list[BaseException] = []
+    attempts: list[object] = []
+    threads: list[threading.Thread] = []
     try:
         conn = mgr.connect(_config(lingering, tmp_path / "pid"))
         assert conn.session is not None, conn.error
         pid = _wait_for_pid_file(tmp_path / "pid")
         drainer = threading.Thread(target=_run_under_hook, args=(pause, mgr.disconnect_all, errors))
         drainer.start()
+        threads.append(drainer)
         assert pause.reached.wait(30), "disconnect_all never drained the pool"
-        closer = threading.Thread(target=mgr.shutdown)
-        closer.start()
+        closer = threading.Thread(target=_run_under_hook, args=(None, mgr.shutdown, errors))
+        with Pause(locked_call.__code__, functools.partial(
+            _logged_where, "fn", mgr._shutdown_locked, attempts,
+        )):
+            closer.start()
+            threads.append(closer)
+            assert wait_for(lambda: bool(attempts)), "shutdown never asked for the teardown lock"
         # The shutdown has nothing to find in the registries: it must
         # wait for the drain instead of returning with the loop closed.
-        closer.join(2)
+        closer.join(0.5)
+        assert closer.is_alive() and not mgr._loop.is_closed(), (
+            f"shutdown() did not wait for the drain in progress: {errors}"
+        )
         pause.resume.set()
         drainer.join(60)
         closer.join(60)
-        assert not drainer.is_alive() and not closer.is_alive()
+        assert not drainer.is_alive() and not closer.is_alive(), errors
         assert errors == [], errors
         assert conn.finished.is_set(), "the loop was stopped underneath the disconnect"
         assert not _alive(pid), "the child outlived the manager"
         assert mgr._loop.is_closed()
     finally:
         pause.resume.set()
+        for thread in threads:
+            thread.join(60)
         mgr.shutdown()
-        if _alive(pid):
-            os.kill(pid, 9)
 
 
 def test_token_lock_does_not_stall_other_mcp_calls(
     manager: MCPManager, server_script: Path, tmp_path: Path, real_stdin: None,
 ) -> None:
-    """F8: a foreign process holding the token lock must not block the loop."""
-    import asyncio
+    """F8: a foreign process holding the token lock must not block the loop.
 
+    The holder keeps the lock until the test lets it go: the unrelated
+    call must complete while the token write is still waiting for it.
+    """
     from mcp.shared.auth import OAuthToken
 
     config = _config(server_script, tmp_path / "tok_pid")
@@ -1134,42 +1196,28 @@ def test_token_lock_does_not_stall_other_mcp_calls(
     holder_script = tmp_path / "holder.py"
     holder_script.write_text(_LOCK_HOLDER, encoding="utf-8")
     ready = tmp_path / "held"
+    release = tmp_path / "release"
     holder = subprocess.Popen(
-        [sys.executable, str(holder_script), str(storage._lock_path), str(ready)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        [sys.executable, str(holder_script), str(storage._lock_path), str(ready), str(release)],
+        env=source_pinned_env(),
     )
+    writing = threading.Event()
+    future = None
     try:
-        deadline = time.time() + 60
-        while time.time() < deadline and not ready.exists():
-            time.sleep(0.02)
-        assert ready.exists(), "lock holder never started"
-
-        future = asyncio.run_coroutine_threadsafe(
-            storage.set_tokens(OAuthToken(access_token="a", token_type="Bearer")),
-            manager._loop,
-        )
-        time.sleep(0.3)
-
-        result: list[str] = []
-        start = time.monotonic()
-        thread = threading.Thread(
-            target=lambda: result.append(
-                manager.call_tool(key, "add", {"a": 4, "b": 4}),
-            ),
-        )
-        thread.start()
-        thread.join(timeout=30)
-        elapsed = time.monotonic() - start
-        assert result == ["8"], result
-        assert elapsed < 2.5, (
-            f"an unrelated MCP call waited {elapsed:.1f}s behind a foreign "
-            f"process's token lock"
-        )
-        future.result(timeout=30)
+        assert wait_for(ready.exists, 60), "lock holder never started"
+        with Pause(FileTokenStorage.put.__code__, functools.partial(noted, writing)):
+            future = asyncio.run_coroutine_threadsafe(
+                storage.set_tokens(OAuthToken(access_token="a", token_type="Bearer")),
+                manager._loop,
+            )
+            assert writing.wait(30), "the token write never started"
+        assert manager.call_tool(key, "add", {"a": 4, "b": 4}) == "8"
+        assert not future.done(), "the token write did not wait for the foreign lock"
     finally:
-        holder.wait(timeout=30)
+        release.write_text("go", encoding="utf-8")
+        holder.wait(timeout=70)
+        if future is not None:
+            future.result(timeout=30)
 
 
 def test_spawn_survives_a_closed_stderr(
@@ -1258,10 +1306,9 @@ def test_respawns_with_a_closed_stderr_do_not_leak_descriptors(
             pid_file.unlink()
             os.kill(pid, 9)
             assert _wait_until_dead(pid)
-            deadline = time.time() + 20
-            while time.time() < deadline and conn.session is not None:
-                time.sleep(0.05)
-            assert conn.session is None, "connection did not notice the dead server"
+            assert wait_for(lambda: conn.session is None, 20), (
+                "connection did not notice the dead server"
+            )
             assert manager.call_tool(key, "add", {"a": 2, "b": 3}) == "5"
         assert _settled_fd_count() <= baseline
     finally:

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import importlib.util
 import json
 import os
 import shutil
@@ -170,28 +171,49 @@ def test_kiss_overrides_claude_at_same_level(isolated_homes: Path) -> None:
     assert skills["fmt"].description == "Kiss fmt"
 
 
-def test_bundled_plugin_skills_namespaced(
-    isolated_homes: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _private_skills_module(agents_dir: Path) -> Any:
+    """Load a copy of ``skills.py`` placed at ``<agents_dir>/sorcar/skills.py``.
+
+    Its own ``bundled_skills_dir`` then names ``<agents_dir>/claude_skills``:
+    the real discovery root of a package installed there.
+    """
+    copy = agents_dir / "sorcar" / "skills.py"
+    copy.parent.mkdir(parents=True)
+    shutil.copyfile(skills.__file__, copy)
+    spec = importlib.util.spec_from_file_location("private_sorcar_skills", copy)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # the dataclasses resolve their annotations here
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return module
+
+
+def test_bundled_plugin_skills_namespaced(isolated_homes: Path) -> None:
     """Bundled ``<plugin>/skills/<name>/SKILL.md`` are namespaced plugin:name.
 
     The bundled directory is part of the package, which every test process
     of a parallel run shares: the plugin this test once wrote there showed
     up in the skill list another test was comparing at that moment
-    (``test_skill_install``).  So discovery is pointed at a directory of
-    this test's own, and of the real one only its place is checked.
+    (``test_skill_install``).  So discovery runs in a copy of the module
+    placed in a package tree of this test's own, and of the real one only
+    its place is checked.
     """
     package = Path(skills.__file__).resolve().parent.parent
     assert bundled_skills_dir() == package / "claude_skills"
-    bundled = isolated_homes / "claude_skills"
-    monkeypatch.setattr(skills, "bundled_skills_dir", lambda: bundled)
+    private = _private_skills_module(isolated_homes / "agents")
+    bundled = isolated_homes / "agents" / "claude_skills"
+    assert private.bundled_skills_dir() == bundled.resolve()
+    discover = private.discover_skills
     plugin_skill = bundled / "test-plugin-xyz" / "skills" / "demo-skill"
     plugin_skill.mkdir(parents=True)
     (plugin_skill / "SKILL.md").write_text(
         "---\nname: demo-skill\ndescription: Bundled demo\n---\nBody.",
         encoding="utf-8",
     )
-    found = discover_skills(str(isolated_homes / "project"))
+    found = discover(str(isolated_homes / "project"))
     assert "test-plugin-xyz:demo-skill" in found
     assert found["test-plugin-xyz:demo-skill"].source == "bundled"
     # The skill of an installed extension of that name is over the bundled one.
@@ -200,7 +222,7 @@ def test_bundled_plugin_skills_namespaced(
     (extension / "gemini-extension.json").write_text(
         '{"name": "test-plugin-xyz"}', encoding="utf-8",
     )
-    found = discover_skills(str(isolated_homes / "project"))
+    found = discover(str(isolated_homes / "project"))
     assert found["test-plugin-xyz:demo-skill"].source == "extension"
     assert not (package / "claude_skills" / "test-plugin-xyz").exists()
 
@@ -230,7 +252,12 @@ def test_package_parts_rank_between_bundled_and_user_skills(isolated_homes: Path
 
 
 def test_description_falls_back_to_first_paragraph(isolated_homes: Path) -> None:
-    """Without a frontmatter description, the first body paragraph is used."""
+    """Without a frontmatter description, the first body paragraph is used.
+
+    Audit 2026-12-21 P163-3: either is cut to the 1024 characters the Agent
+    Skills standard allows.  The paragraph was taken whole, however long, into
+    the catalog that each request to a model carries.
+    """
     project = isolated_homes / "project"
     root = project / ".kiss" / "skills" / "nodesc"
     root.mkdir(parents=True)
@@ -240,6 +267,13 @@ def test_description_falls_back_to_first_paragraph(isolated_homes: Path) -> None
     )
     skills = discover_skills(str(project))
     assert skills["nodesc"].description == "Use this when testing fallbacks."
+    (root / "SKILL.md").write_text("word " * 4000 + "\n\nMore.", encoding="utf-8")
+    _write_skill(project / ".kiss" / "skills", "described", "word " * 600)
+    cut = ("word " * 205)[:1024]
+    assert [skill.description for skill in discover_skills(str(project)).values()] == [cut, cut]
+    tool = make_skill_tool(str(project))
+    assert tool is not None
+    assert (tool.__doc__ or "").count(f"<description>{cut}</description>") == 2
 
 
 def test_skill_without_any_description_skipped(isolated_homes: Path) -> None:
@@ -362,11 +396,12 @@ def test_stop_during_a_skill_read_leaves_no_descriptor_open(isolated_homes: Path
     stopped at every instruction the calling thread runs in the tool modules; none may leak."""
     path = _write_skill(isolated_homes / "project" / ".agents" / "skills", "one", "d") / "SKILL.md"
     points: list[tuple[CodeType, int]] = []
+    runner_trace = sys.gettrace()  # a coverage or debugger hook the runner installed
     sys.settrace(functools.partial(_stop_at, points, None))
     try:
         assert parse_frontmatter(path) is not None
     finally:
-        sys.settrace(None)
+        sys.settrace(runner_trace)
     assert points
     for point in dict.fromkeys(points):
         stopped: list[tuple[CodeType, int]] = []
@@ -375,13 +410,14 @@ def test_stop_during_a_skill_read_leaves_no_descriptor_open(isolated_homes: Path
             with contextlib.suppress(KeyboardInterrupt):
                 parse_frontmatter(path)
         finally:
-            sys.settrace(None)
+            sys.settrace(runner_trace)
         assert stopped == [point]
-        deadline = time.monotonic() + 5  # a read still closing on its own thread is no leak
+        # A read still closing on its own thread is no leak.  A leaked
+        # descriptor is reported, never closed by number: its owner may
+        # close it after the scan and the number be reused by then.
+        deadline = time.monotonic() + 5
         while (leaked := _descriptors_on(path)) and time.monotonic() < deadline:
             time.sleep(0.01)
-        for fd in leaked:
-            os.close(fd)
         assert not leaked, f"descriptor left open by a Stop at {point[0].co_name}+{point[1]}"
 
 

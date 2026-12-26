@@ -40,7 +40,6 @@ from kiss.core.models.model_info import (
     get_model_provider,
     model,
 )
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 
 
 class TestRegistryIsTheOnlyRoutingTable:

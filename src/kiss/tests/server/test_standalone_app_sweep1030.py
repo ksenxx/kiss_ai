@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 from kiss.server import standalone_app
-from kiss.tests.conftest import find_free_port, posix_only
+from kiss.tests.conftest import posix_only
 from kiss.tests.test_standalone_app import (
     _app_flag,
     _env,
@@ -39,24 +39,26 @@ from kiss.tests.test_standalone_app import (
 pytestmark = posix_only("runs the kiss-app console script and stub browsers under bash")
 
 
-def _proxied_env(tmp_path: Path, **extra: str) -> dict[str, str]:
-    """``_env`` plus a proxy that nothing listens on and no ``no_proxy`` exemption."""
+def _proxied_env(tmp_path: Path, proxy_port: int, **extra: str) -> dict[str, str]:
+    """``_env`` plus a proxy at *proxy_port* (refusing) and no ``no_proxy`` exemption."""
     env = _env(tmp_path, **extra)
     for name in ("no_proxy", "NO_PROXY"):
         env.pop(name, None)
-    dead_proxy = f"http://127.0.0.1:{find_free_port()}"
+    dead_proxy = f"http://127.0.0.1:{proxy_port}"
     for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
         env[name] = dead_proxy
     return env
 
 
-def test_a_proxy_in_the_environment_does_not_hide_the_running_daemon(tmp_path: Path) -> None:
+def test_a_proxy_in_the_environment_does_not_hide_the_running_daemon(
+    tmp_path: Path, refusing_port: int,
+) -> None:
     log = tmp_path / "browser.log"
     stub = _write_stub_browser(tmp_path / "bin" / "chrome", log)
     httpd, url = _site()
     _Hits.app_window_open = True
     try:
-        env = _proxied_env(tmp_path, KISS_APP_BROWSER=str(stub))
+        env = _proxied_env(tmp_path, refusing_port, KISS_APP_BROWSER=str(stub))
         proc = _run(["--foreground", "--url", url, "--wait", "0"], env)
         assert proc.returncode == 0, proc.stderr
         assert _stub_calls(log)[0] == _app_flag(url), "the app itself, not the start page"

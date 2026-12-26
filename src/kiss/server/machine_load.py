@@ -49,7 +49,7 @@ _lock = threading.Lock()
 
 _thread: threading.Thread | None = None
 _error = ""
-"""Why this machine's load is not measured, once the sampler gave up."""
+"""Why this machine's load is not measured: the sampler gave up, or is not started yet."""
 
 
 def disk_busy_ms() -> dict[str, float]:
@@ -123,12 +123,23 @@ def _sample_forever() -> None:
 
 
 def start() -> None:
-    """Start sampling this machine's load, unless it is being sampled already."""
-    global _thread
+    """Start sampling this machine's load, unless it is being sampled already.
+
+    A machine that has no thread to give the sampler now says so in
+    its replies until a later call gets one: its daemon starts without
+    the graph of its load rather than not at all.
+    """
+    global _thread, _error
     with _lock:
-        if _thread is None:
-            _thread = threading.Thread(target=_sample_forever, name="machine-load", daemon=True)
-            _thread.start()
+        if _thread is not None:
+            return
+        thread = threading.Thread(target=_sample_forever, name="machine-load", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as exc:
+            _error = f"This machine's load is not sampled yet ({exc})"
+            return
+        _thread, _error = thread, ""
 
 
 def load_reply() -> dict[str, Any]:
@@ -140,8 +151,8 @@ def load_reply() -> dict[str, Any]:
         seconds of a daemon), ``window`` (the seconds a graph of them
         spans: the page leaves out a sample that is older than that
         before the newest, which a period that took longer makes of the
-        oldest) and ``error`` (why there is no sample and none will
-        come, else ``""``).
+        oldest) and ``error`` (why there is no sample: none will come,
+        or the sampler is not started yet, else ``""``).
     """
     start()
     with _lock:

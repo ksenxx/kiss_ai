@@ -32,9 +32,7 @@ event loop are used throughout.
 from __future__ import annotations
 
 import random
-import shutil
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -45,20 +43,9 @@ import pytest
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.mcp_servers import MCPManager, MCPServerConfig
 from kiss.agents.sorcar.useful_tools import UsefulTools
+from kiss.agents.sorcar.web_stealth import playwright_api
 from kiss.agents.sorcar.web_use_tool import WebUseTool
-
-
-def _redirect(tmpdir: str) -> tuple:
-    saved = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return saved
-
-
-def _restore(saved: tuple) -> None:
-    th._DB_PATH, th._KISS_DIR = saved
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
 def _live_writer_count() -> int:
@@ -69,19 +56,8 @@ def _live_writer_count() -> int:
     )
 
 
-class TestStopStartEventWriterRace:
+class TestStopStartEventWriterRace(TempDbTestBase):
     """Concurrent start/stop cycles must never leave two live writers."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-        th._stop_event_writer()
-
-    def teardown_method(self) -> None:
-        th._stop_event_writer()
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_stop_start_stress_single_writer_no_orphans(self) -> None:
         task_id, _ = th._add_task("wave3 stop/start writer race stress")
@@ -121,24 +97,20 @@ class TestStopStartEventWriterRace:
                 max_seen[0] = max(max_seen[0], _live_writer_count())
                 time.sleep(0.001)
 
-        threads = [
-            threading.Thread(target=producer, args=(n,)) for n in range(4)
-        ]
-        threads += [
-            threading.Thread(target=stopper),
-            threading.Thread(target=starter),
-        ]
-        sampler_t = threading.Thread(target=sampler, daemon=True)
-        sampler_t.start()
-        producers = threads[:4]
-        for t in threads:
-            t.start()
-        for t in producers:
-            t.join(timeout=60)
-        stop_all.set()
-        for t in threads[4:]:
-            t.join(timeout=60)
-        sampler_t.join(timeout=5)
+        producers = [threading.Thread(target=producer, args=(n,), daemon=True) for n in range(4)]
+        others = [threading.Thread(target=fn, daemon=True) for fn in (sampler, stopper, starter)]
+        started: list[threading.Thread] = []
+        try:
+            for t in others[:1] + producers + others[1:]:
+                t.start()
+                started.append(t)
+            for t in producers:
+                t.join(timeout=60)
+        finally:
+            stop_all.set()
+            for t in started:
+                t.join(timeout=60)
+        assert not [t for t in started if t.is_alive()], "a stress thread never ended"
 
         assert not errors, errors
         assert max_seen[0] <= 1, (
@@ -186,17 +158,10 @@ def test_background_tab_crash_keeps_active_page() -> None:
         assert not switched.startswith("Error"), switched
         assert tool._page is page2
 
-        try:
-            page_a.goto("chrome://crash", timeout=10000)
-        except Exception:
-            pass
-
-        out = ""
-        for _ in range(5):
-            out = tool.go_to_url(
-                "data:text/html,<title>ok</title><h1>ok</h1>"
-            )
-            time.sleep(0.2)
+        with page_a.expect_event("crash"), pytest.raises(playwright_api().Error):
+            page_a.goto("chrome://crash")
+        assert page_a in tool._crashed, "the crash never reached the tool's handler"
+        out = tool.go_to_url("data:text/html,<title>ok</title><h1>ok</h1>")
 
         assert tool._context is ctx, (
             "background-tab crash triggered a full browser teardown"

@@ -4,7 +4,7 @@
 # add your name here
 # ruff: noqa: F811  (the `harness` module fixture is imported from
 # test_explorer_scm_commands and re-exported here for pytest)
-"""E2E tests: the bottom strip follows the machine a tab runs its tasks on.
+"""E2E tests: the top strip follows the machine a tab runs its tasks on.
 
 The real remote webapp (an in-process ``RemoteAccessServer``) with a
 real second daemon (:mod:`kiss.tests.remote_daemon`) registered as
@@ -19,7 +19,7 @@ machine ``box``, driven by headless Chromium:
   (persisted there) and leaves this daemon's alone; "Choose ..." opens
   the folder picker on box's folders and a pick there is adopted by box;
 * the phone layout keeps both drop-downs on the one line of the strip
-  at the bottom of the window;
+  along the top of the window;
 * the Settings sheet opened on a chat of ``box`` shows box's default
   working directory, default model and budget, among box's folders and
   models, and saves them on box, never here; a folder box refuses is
@@ -28,8 +28,10 @@ machine ``box``, driven by headless Chromium:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -37,13 +39,16 @@ from playwright.sync_api import Browser, Page, sync_playwright
 
 from kiss.agents.sorcar import machines as mach
 from kiss.tests.conftest import goto_retrying_network_change, pick_in_strip
-from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
+from kiss.tests.remote_daemon import RemoteDaemon, forget_machines, start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     _request,
     harness,  # noqa: F401  (module fixture)
 )
 from kiss.tests.webapp.test_chat_defaults import _PILL_IS_JS, _pick_model
+from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
+from kiss.tests.webapp.test_mobile_swipe_screens import _swipe_right, _touch_session, _wait_screen
+from kiss.tests.webapp.test_phone_machine_dropdown import _open_phone_page
 from kiss.tests.webapp.test_projects_page import _open_list, _shown
 
 
@@ -59,8 +64,7 @@ def browser():
 class Box:
     """The remote daemon ``box``: its home, work dirs and seeded chats."""
 
-    def __init__(self, harness: ExplorerHarness) -> None:
-        root = Path(harness.tmpdir)
+    def __init__(self, root: Path, cleanup: contextlib.ExitStack) -> None:
         self.work = root / "box-work"
         self.other = root / "box-other"
         (self.work / "sub-a").mkdir(parents=True)
@@ -82,7 +86,8 @@ class Box:
                 ],
             },
         )
-        mach.save_machines([])
+        cleanup.callback(self.daemon.stop)
+        forget_machines()
         mach.add_and_introduce("box", self.daemon.url, "pw-box")
 
     def work_dir(self) -> str:
@@ -90,16 +95,14 @@ class Box:
         config = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
         return str(config.get("work_dir", ""))
 
-    def stop(self) -> None:
-        self.daemon.stop()
-        mach.save_machines([])
 
-
-@pytest.fixture(scope="module")
-def box(harness: ExplorerHarness):
-    b = Box(harness)
-    yield b
-    b.stop()
+@pytest.fixture
+def box(harness: ExplorerHarness, tmp_path: Path) -> Iterator[Box]:
+    """A box of each test's own: a folder picked or a default saved on box
+    stays in its home, and every test starts from box as seeded."""
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(forget_machines)
+        yield Box(tmp_path, cleanup)
 
 
 WORKDIR_OPTIONS = (
@@ -117,17 +120,21 @@ def _open(browser: Browser, harness: ExplorerHarness, width: int = 1280) -> Page
         ignore_https_errors=True, viewport={"width": width, "height": 900},
         service_workers="block", is_mobile=width < 700, has_touch=width < 700,
     )
-    context.add_init_script("localStorage.setItem('kissTipsOptOut', '1');")
-    page = context.new_page()
-    # A host network change aborts the load with net::ERR_NETWORK_CHANGED (seen
-    # 2026-11-14); the shared helper retries only that.
-    goto_retrying_network_change(page, harness.base_url + "/")
-    page.wait_for_selector("#task-input", state="visible", timeout=30000)
-    page.wait_for_function(
-        "() => [...document.querySelectorAll('#chat-machine option')]"
-        ".some(o => o.value === 'box')",
-        timeout=20000,
-    )
+    try:
+        context.add_init_script("localStorage.setItem('kissTipsOptOut', '1');")
+        page = context.new_page()
+        # A host network change aborts the load with net::ERR_NETWORK_CHANGED (seen
+        # 2026-11-14); the shared helper retries only that.
+        goto_retrying_network_change(page, harness.base_url + "/")
+        page.wait_for_selector("#task-input", state="visible", timeout=30000)
+        page.wait_for_function(
+            "() => [...document.querySelectorAll('#chat-machine option')]"
+            ".some(o => o.value === 'box')",
+            timeout=20000,
+        )
+    except BaseException:
+        context.close()
+        raise
     return page
 
 
@@ -183,6 +190,42 @@ def test_remote_chat_from_chats_switches_machine_and_dirs(
         page.context.close()
 
 
+def test_phone_opens_the_composer_only_on_a_new_chat_when_switching_machines(
+    browser: Browser, harness: ExplorerHarness, box: Box,
+) -> None:
+    """Opening a past chat folds the input; picking another machine starts a fresh chat."""
+    context, page, _, _ = _open_phone_page(browser, harness)
+    try:
+        page.wait_for_selector("#input-drawer-btn[aria-expanded=false]")
+        _dismiss_toasts(page)
+        _swipe_right(_touch_session(page), rest=True)
+        _wait_screen(page, "chats")
+        group = page.locator(
+            "#history-list .history-chat-group",
+            has=page.locator(".sidebar-item[data-machine='box']"),
+        ).first
+        group.locator(".history-chat-header").click()
+        _wait_screen(page, "chat")
+        _wait_workdirs(page, [str(box.work), str(box.other), ""], str(box.work))
+        box_input = page.locator("#task-input")
+        assert not box_input.is_visible()
+        page.tap("#input-drawer-btn")
+        box_input.fill("draft on box")
+        # Picking this chat again does not switch tabs, but is still a history visit.
+        _swipe_right(_touch_session(page), rest=True)
+        _wait_screen(page, "chats")
+        group.locator(".history-chat-header").click()
+        _wait_screen(page, "chat")
+        assert not box_input.is_visible()
+        page.tap("#input-drawer-btn")
+        assert box_input.input_value() == "draft on box"
+        pick_in_strip(page, "chat-machine", "")
+        page.wait_for_selector("#task-input:focus", timeout=5000)
+        assert page.locator("#chat-machine").input_value() == ""
+    finally:
+        context.close()
+
+
 def test_pick_on_the_machine_adopts_there_and_leaves_this_daemon_alone(
     browser: Browser, harness: ExplorerHarness, box: Box,
 ) -> None:
@@ -225,33 +268,33 @@ def test_pick_on_the_machine_adopts_there_and_leaves_this_daemon_alone(
         page.context.close()
 
 
-def test_phone_layout_keeps_machine_and_workdir_in_the_bottom_strip(
+def test_phone_layout_keeps_machine_and_workdir_in_the_top_strip(
     browser: Browser, harness: ExplorerHarness, box: Box,
 ) -> None:
     page = _open(browser, harness, width=390)
     try:
         pick_in_strip(page, "chat-machine", "box")
-        # Box's current directory (whatever an earlier test picked there).
         page.wait_for_function(
             "(dir) => document.getElementById('chat-workdir').value === dir",
-            arg=box.work_dir(),
+            arg=str(box.work),
             timeout=15000,
         )
         rects = page.evaluate(
-            "() => ['#bottom-strip', '#chat-machine-wrap .strip-select-btn',"
-            " '#chat-workdir-wrap .strip-select-btn'].map(selector => {"
+            "() => ['#top-strip', '#chat-machine-wrap .strip-select-btn',"
+            " '#chat-workdir-wrap .strip-select-btn', '#phone-nav'].map(selector => {"
             " const r = document.querySelector(selector).getBoundingClientRect();"
             " return [r.x, r.y, r.width, r.height]; })"
         )
-        strip, machine, workdir = rects
-        # The strip ends the window (390 by 900), from edge to edge.
-        assert strip[0] == 0 and strip[2] == 390 and strip[3] > 0
-        assert strip[1] + strip[3] == 900
+        strip, machine, workdir, nav = rects
+        # The strip lies along the top edge and the switcher along the
+        # bottom edge, both the width of the 390 by 900 window.
+        assert strip[:3] == [0, 0, 390] and strip[3] > 0
+        assert nav == [0, 900 - 44, 390, 44]
         for x, y, w, h in (machine, workdir):
             assert w > 0 and h > 0 and y >= strip[1] and y + h <= strip[1] + strip[3]
             assert x >= 0 and x + w <= 390
         # "machine > directory" is one line at every width (main.css,
-        # ``#bottom-strip``): the directory's button follows the
+        # ``#top-strip``): the directory's button follows the
         # machine's on the machine's line.
         assert machine[0] + machine[2] <= workdir[0], rects
         assert (workdir[1], workdir[3]) == (machine[1], machine[3]), rects

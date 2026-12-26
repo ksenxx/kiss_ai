@@ -18,20 +18,22 @@ The CLI calls the request experimental: a CLI that does not know it, or
 that answers another shape, yields an ``error`` or fewer rows.
 """
 
+import codecs
 import contextlib
+import io
 import json
 import math
-import queue
+import os
 import re
 import shutil
 import subprocess
-import threading
+import time
 from collections import deque
 from datetime import UTC, datetime
 from typing import IO, Any, TypeGuard
 
 from kiss.core.models.claude_code_model import claude_subscription_env
-from kiss.core.processes import popen_process_group, terminate_process_group
+from kiss.core.processes import _pipe_readable, popen_process_group, terminate_process_group
 
 _REQUEST_ID = "kiss-usage"
 _REQUEST = {
@@ -102,7 +104,7 @@ def claude_usage(timeout: float = 20.0) -> dict[str, Any]:
         return {"installed": False, "error": "Claude Code CLI ('claude') not found on PATH."}
     try:
         answer = _ask_cli(path, timeout)
-    except (OSError, RuntimeError) as e:
+    except OSError as e:
         return {"installed": True, "error": f"`claude` could not report the plan's usage: {e}"}
     if isinstance(answer, str):
         return {"installed": True, "error": answer}
@@ -138,41 +140,32 @@ def _ask_cli(path: str, timeout: float) -> dict[str, Any] | str:
 
     Raises:
         OSError: When the CLI could not be started.
-        RuntimeError: When no thread was left to read its answer (the
-            CLI is ended first).
     """
-    replies: queue.Queue[dict[str, Any] | None] = queue.Queue()
     output: deque[str] = deque(maxlen=_OUTPUT_TAIL_LINES)
     proc = popen_process_group(
         [path, *_CLI_ARGS],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         env=claude_subscription_env(),
     )
     assert proc.stdin is not None and proc.stdout is not None  # both are pipes
-    try:
-        threading.Thread(
-            target=_read_reply, args=(proc.stdout, replies, output), name="claude-usage",
-            daemon=True,
-        ).start()
-        # A CLI that exited at once (an option it does not know) breaks
-        # the pipe: what it printed, read by the thread, says why.
-        with contextlib.suppress(OSError):
-            proc.stdin.write(json.dumps(_REQUEST) + "\n")
-            proc.stdin.flush()
-        reply = replies.get(timeout=timeout)
-    except queue.Empty:
-        return f"`claude` did not report the plan's usage within {timeout:g}s"
-    finally:
-        with contextlib.suppress(OSError):
-            proc.stdin.close()
-        terminate_process_group(proc, _EXIT_GRACE_SECONDS)
+    with proc.stdout:
+        try:
+            # A CLI that exited at once (an option it does not know) breaks
+            # the pipe: what it printed says why.
+            with contextlib.suppress(OSError):
+                proc.stdin.write(json.dumps(_REQUEST).encode() + b"\n")
+                proc.stdin.flush()
+            reply = _read_reply(proc.stdout, time.monotonic() + timeout, output)
+        except TimeoutError:
+            return f"`claude` did not report the plan's usage within {timeout:g}s"
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+            terminate_process_group(proc, _EXIT_GRACE_SECONDS)
     if reply is None:
-        detail = "".join(output).strip()[-300:] or "(no output)"
+        detail = "\n".join(output).strip()[-300:] or "(no output)"
         return f"`claude` (exit {proc.returncode}) reported no plan usage: {detail}"
     answer = reply.get("response")
     if reply.get("subtype") != "success" or not isinstance(answer, dict):
@@ -180,22 +173,37 @@ def _ask_cli(path: str, timeout: float) -> dict[str, Any] | str:
     return answer
 
 
-def _read_reply(
-    stream: IO[str], replies: "queue.Queue[dict[str, Any] | None]", output: deque[str]
-) -> None:
-    """Put the CLI's answer to the usage request on *replies*; ``None`` at EOF without one.
+def _read_reply(stream: IO[bytes], deadline: float, output: deque[str]) -> dict[str, Any] | None:
+    """Return the CLI's answer to the usage request; ``None`` at EOF without one.
 
     The lines read before it (the complaint about an unknown option, a
-    login error) are kept in *output*.  The stream is closed either way.
+    login error, a progress message a carriage return ends) are kept in
+    *output*: a line ends at ``\n``, ``\r\n`` or a bare ``\r``, as in a
+    text-mode read, also one whose end is split over two reads.  Every
+    read first waits for bytes, no longer than until *deadline*: a plain
+    read stays blocked for as long as any process holds the pipe, also
+    one the CLI started in a session of its own, which the kill of the
+    CLI's group does not reach.
+
+    Raises:
+        TimeoutError: When ``time.monotonic()`` passes *deadline* first.
     """
-    with stream:
-        for line in stream:
+    decoder = io.IncrementalNewlineDecoder(
+        codecs.getincrementaldecoder("utf-8")("replace"), translate=True
+    )
+    pending = ""
+    while (remaining := deadline - time.monotonic()) > 0 and _pipe_readable(stream, remaining):
+        chunk = os.read(stream.fileno(), 65536)
+        *lines, pending = (pending + decoder.decode(chunk, final=not chunk)).split("\n")
+        # At EOF the rest is a line too: the last one, which no newline ended.
+        for line in lines if chunk else [*lines, pending]:
             reply = _reply_in(line)
             if reply is not None:
-                replies.put(reply)
-                return
+                return reply
             output.append(line)
-    replies.put(None)
+        if not chunk:
+            return None
+    raise TimeoutError
 
 
 def _reply_in(line: str) -> dict[str, Any] | None:

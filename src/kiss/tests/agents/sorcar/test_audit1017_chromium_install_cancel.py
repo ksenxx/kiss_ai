@@ -11,8 +11,11 @@ running and holding the browser-cache lock (audit 10-17, review #3).
 The installer now runs in its own process group and the group is killed.
 
 The tests run ``_install_chromium`` against a stand-in launcher (a
-Python script in ``tmp_path``) that spawns a sleeping grandchild and
+Python script in ``tmp_path``) that spawns a waiting grandchild and
 records its pid; no mocks, patches or fakes of the code under test.
+A grandchild that survives exits on its own once the test ends (it
+waits for a release file the teardown creates): no test signals a
+re-parented pid that may already belong to a stranger.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from kiss.core.processes import (
     waitid_exited,
 )
 from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
+from kiss.tests.agents.sorcar.test_audit1101_s12_tunnel_proxy import _gone as _dead
 from kiss.tests.agents.sorcar.test_webuse_unresponsive_page_timeout import (
     _stop_in,
     _StopWhileTimerStarts,
@@ -49,10 +53,19 @@ from kiss.tests.server.pause import Pause, Pauses
 
 pytestmark = posix_only("process groups and PyThreadState_SetAsyncExc on a thread")
 
-# argv[1]: file receiving the grandchild's pid; argv[2]: launcher exit status.
-_LAUNCHER = """
+# The grandchild waits (at most 120 s) for the release file argv[1].
+_GRANDCHILD = """
+import os, sys, time
+deadline = time.monotonic() + 120
+while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline:
+    time.sleep(0.05)
+"""
+
+# argv[1]: file receiving the grandchild's pid; argv[2]: launcher exit status;
+# argv[3]: the grandchild's release file.
+_LAUNCHER = f"""
 import subprocess, sys, time
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+child = subprocess.Popen([sys.executable, "-c", {_GRANDCHILD!r}, sys.argv[3]])
 with open(sys.argv[1], "w") as f:
     f.write(str(child.pid))
 if sys.argv[2] != "wait":
@@ -61,12 +74,22 @@ child.wait()
 """
 
 
+@pytest.fixture(autouse=True)
+def _release_grandchildren(tmp_path: Path) -> Any:
+    """Let every grandchild still waiting exit once the test is over, whatever its outcome."""
+    yield
+    (tmp_path / "release").touch()
+
+
 def _stand_in(tmp_path: Path, mode: str) -> tuple[list[str], Path]:
-    """Write the stand-in launcher and return its command and pid file."""
-    script = tmp_path / "launcher.py"
+    """Write the stand-in launcher into ``tmp_path/mode`` and return its command and pid file."""
+    folder = tmp_path / mode
+    folder.mkdir()
+    script = folder / "launcher.py"
     script.write_text(_LAUNCHER)
-    pid_file = tmp_path / "grandchild.pid"
-    return [sys.executable, str(script), str(pid_file), mode], pid_file
+    pid_file = folder / "grandchild.pid"
+    release = tmp_path / "release"
+    return [sys.executable, str(script), str(pid_file), mode, str(release)], pid_file
 
 
 def _grandchild_pid(pid_file: Path) -> int:
@@ -84,25 +107,26 @@ def _gone(pid: int) -> bool:
 
     A killed grandchild is re-parented to init and stays a zombie until
     init reaps it; a zombie still answers ``os.kill(pid, 0)``, so the
-    ``/proc`` state is consulted too.
+    ``/proc`` state is consulted too (where there is none, only the
+    signal probe decides: an unreadable ``/proc`` proves nothing).
     """
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
-        try:
-            if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
-                return True
-        except OSError:
+        if _dead(pid):
             return True
         time.sleep(0.05)
     return False
 
 
 def test_timeout_kills_installer_grandchild(tmp_path: Path) -> None:
-    """A timed-out installer is killed together with its descendants."""
+    """A timed-out installer is killed together with its descendants.
+
+    The spawn call returns only once the launcher has published its
+    grandchild, so the one-second deadline (armed after that return)
+    never kills a launcher that has yet to start it.
+    """
     command, pid_file = _stand_in(tmp_path, "wait")
-    with pytest.raises(subprocess.TimeoutExpired):
+    with _AsTheInstallerIsSpawned(pid_file, stop=False), pytest.raises(subprocess.TimeoutExpired):
         _install_chromium(command, timeout=1.0)
     grandchild = _grandchild_pid(pid_file)
     assert _gone(grandchild), f"grandchild {grandchild} survived the timeout"
@@ -131,21 +155,24 @@ def test_stop_kills_installer_grandchild(tmp_path: Path) -> None:
     assert _gone(grandchild), f"grandchild {grandchild} survived the Stop"
 
 
-class _StopAsTheInstallerIsSpawned(_StopWhileTimerStarts):
-    """Inject the Stop as the real spawn call returns, once the launcher has its grandchild.
+class _AsTheInstallerIsSpawned(_StopWhileTimerStarts):
+    """Hold the real spawn call's return until the launcher has its grandchild.
 
-    ``installer`` is then the launcher's pid: the leader of its grandchild's group.
+    With *stop* a Stop is injected then.  ``installer`` is the
+    launcher's pid: the leader of its grandchild's group.
     """
 
-    def __init__(self, pid_file: Path) -> None:
+    def __init__(self, pid_file: Path, *, stop: bool) -> None:
         super().__init__(start_process_group.__code__)
         self._pid_file = pid_file
+        self._stop = stop
         self.installer = 0
 
     def _inject(self, code: Any, offset: int, retval: Any) -> None:
         if threading.get_ident() == self._thread:
             self.installer = os.getpgid(_grandchild_pid(self._pid_file))
-            super()._inject(code, offset, retval)
+            if self._stop:
+                super()._inject(code, offset, retval)
 
 
 def test_stop_as_the_installer_is_spawned_kills_its_tree(tmp_path: Path) -> None:
@@ -156,7 +183,7 @@ def test_stop_as_the_installer_is_spawned_kills_its_tree(tmp_path: Path) -> None
     owned by nothing and ran on past its timeout, with the cache lock.
     """
     command, pid_file = _stand_in(tmp_path, "wait")
-    stop = _StopAsTheInstallerIsSpawned(pid_file)
+    stop = _AsTheInstallerIsSpawned(pid_file, stop=True)
     try:
         with stop, pytest.raises(ToolCallInterrupted):
             _install_chromium(command, timeout=60.0)
@@ -178,12 +205,9 @@ def test_installer_exit_status(tmp_path: Path) -> None:
     _install_chromium(command, timeout=30.0)
     grandchild = _grandchild_pid(pid_file)
     assert pid_alive(grandchild)  # a finished installer's descendants are left alone
-    os.kill(grandchild, signal.SIGKILL)
-    (tmp_path / "fail").mkdir()
-    command, pid_file = _stand_in(tmp_path / "fail", "3")
+    command, pid_file = _stand_in(tmp_path, "3")
     with pytest.raises(RuntimeError, match="exited with status 3"):
         _install_chromium(command, timeout=30.0)
-    os.kill(_grandchild_pid(pid_file), signal.SIGKILL)
 
 
 def _chromium_installed() -> bool:

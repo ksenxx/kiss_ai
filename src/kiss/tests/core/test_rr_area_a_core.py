@@ -25,12 +25,10 @@ import math
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-import kiss.core.user_config as user_config
 from kiss.core import key_store
 from kiss.core.kiss_agent import _is_retryable_error
 from kiss.core.user_config import DEFAULTS, apply_config_to_env
@@ -74,16 +72,19 @@ class TestNonRetryableClassification:
 
 
 @pytest.fixture()
-def _restore_default_budget() -> Iterator[None]:
-    """Snapshot and restore ``DEFAULT_CONFIG.max_budget`` around a test."""
+def _restore_default_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restore every ``DEFAULT_CONFIG`` field after the test.
+
+    ``apply_config_to_env`` writes the budget, the subscription switches,
+    compaction, summaries, the refusal fallback and the voice languages.
+    """
     from kiss.core import config as config_module
 
-    saved = config_module.DEFAULT_CONFIG.max_budget
-    yield
-    config_module.DEFAULT_CONFIG.max_budget = saved
+    for name, value in list(vars(config_module.DEFAULT_CONFIG).items()):
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, name, value)
 
 
-@pytest.mark.usefixtures("_restore_default_budget")
+@pytest.mark.usefixtures("_restore_default_config")
 class TestApplyConfigToEnv:
     """A-R4: coercion now shared with ``sanitize_config``, behavior kept."""
 
@@ -143,6 +144,29 @@ key_name, key_value = sys.argv[1], sys.argv[2]
 save_api_key(key_name, key_value)
 """
 
+# Saves every key of argv on its own thread of one interpreter;
+# ``map`` re-raises the first worker's exception.
+_THREADED_SAVER_SCRIPT = """
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from kiss.core.user_config import save_api_key
+
+keys = sys.argv[1:]
+with ThreadPoolExecutor(len(keys)) as pool:
+    list(pool.map(save_api_key, keys, [f"tv-{key}" for key in keys]))
+"""
+
+
+def _saver_env(home: Path, kiss_home: Path) -> dict[str, str]:
+    """Return the environment of a saver whose home is *home*."""
+    return {
+        **os.environ,
+        "HOME": str(home),
+        "USERPROFILE": str(home),  # Path.home() on Windows
+        "KISS_HOME": str(kiss_home),
+        "SHELL": "/bin/bash",
+    }
+
 
 class TestSaveApiKeyToShellCrossProcessRace:
     """A-RC2: concurrent RC savers must not lose each other's keys.
@@ -166,13 +190,7 @@ class TestSaveApiKeyToShellCrossProcessRace:
         """Every concurrently saved key ends up in the key store."""
         fake_home = tmp_path / "home"
         fake_home.mkdir()
-        env = {
-            **os.environ,
-            "HOME": str(fake_home),
-            "USERPROFILE": str(fake_home),  # Path.home() on Windows
-            "KISS_HOME": str(fake_home / ".kiss"),
-            "SHELL": "/bin/bash",
-        }
+        env = _saver_env(fake_home, fake_home / ".kiss")
         keys = [f"GEMINI_API_KEY_{i}" for i in range(6)]
 
         for round_no in range(3):
@@ -216,15 +234,9 @@ class TestSaveApiKeyToShellCrossProcessRace:
             procs = [
                 subprocess.Popen(
                     [sys.executable, "-c", _SAVER_SCRIPT, key, f"kh{round_no}-{key}"],
-                    env={
-                        **os.environ,
-                        "HOME": str(fake_home),
-                        "USERPROFILE": str(fake_home),  # Path.home() on Windows
-                        # Every saver gets its own KISS_HOME, like two
-                        # daemons deployed side by side for one user.
-                        "KISS_HOME": str(fake_home / f".kiss-{index}"),
-                        "SHELL": "/bin/bash",
-                    },
+                    # Every saver gets its own KISS_HOME, like two
+                    # daemons deployed side by side for one user.
+                    env=_saver_env(fake_home, fake_home / f".kiss-{index}"),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
@@ -246,16 +258,9 @@ class TestSaveApiKeyToShellCrossProcessRace:
         """The key store and the hooked RC are written with mode 0600."""
         fake_home = tmp_path / "home"
         fake_home.mkdir()
-        env = {
-            **os.environ,
-            "HOME": str(fake_home),
-            "USERPROFILE": str(fake_home),  # Path.home() on Windows
-            "KISS_HOME": str(fake_home / ".kiss"),
-            "SHELL": "/bin/bash",
-        }
         done = subprocess.run(
             [sys.executable, "-c", _SAVER_SCRIPT, "OPENAI_API_KEY", "sk-x"],
-            env=env,
+            env=_saver_env(fake_home, fake_home / ".kiss"),
             capture_output=True,
             timeout=120,
             check=False,
@@ -265,35 +270,24 @@ class TestSaveApiKeyToShellCrossProcessRace:
             assert ((fake_home / ".kiss" / store).stat().st_mode & 0o077) == 0
         assert ((fake_home / ".bashrc").stat().st_mode & 0o077) == 0
 
-    def test_in_process_threads_all_keys_survive(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Concurrent threads in one process are serialized by the in-process lock."""
-        import threading
+    def test_in_process_threads_all_keys_survive(self, tmp_path: Path) -> None:
+        """Concurrent threads in one process are serialized by the in-process lock.
 
+        The threads run in a child interpreter: the saves export their
+        keys into its environment, and a stalled writer is killed with
+        it at the timeout instead of outliving the test.
+        """
         fake_home = tmp_path / "home"
         fake_home.mkdir()
-        monkeypatch.setenv("HOME", str(fake_home))
-        monkeypatch.setenv("USERPROFILE", str(fake_home))  # Path.home() on Windows
-        monkeypatch.setenv("SHELL", "/bin/bash")
-        monkeypatch.setitem(vars(user_config), "CONFIG_DIR", fake_home / ".kiss")
-        monkeypatch.setitem(
-            vars(user_config), "CONFIG_PATH", fake_home / ".kiss" / "config.json",
-        )
         keys = [f"ANTHROPIC_API_KEY_{i}" for i in range(8)]
-        for key in keys:
-            monkeypatch.delenv(key, raising=False)
-
-        threads = [
-            threading.Thread(
-                target=user_config.save_api_key, args=(key, f"tv-{key}"),
-            )
-            for key in keys
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=60)
+        done = subprocess.run(
+            [sys.executable, "-c", _THREADED_SAVER_SCRIPT, *keys],
+            env=_saver_env(fake_home, fake_home / ".kiss"),
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr.decode()
 
         store_text = key_store.read(fake_home / ".kiss")
         for key in keys:

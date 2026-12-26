@@ -27,40 +27,32 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Generator
+from functools import partial
 from typing import Any
 
+import httpx2
 import pytest
+from openai import APIConnectionError
 
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
+from kiss.core.models.stream_abort import StreamAbortWatchdog
 from kiss.tests.core.models.openai_sse_harness import (
     Reply,
     Request,
     ScriptedOpenAIServer,
-    chat_chunk,
+    delta_chunk,
+    finish_tool_schema,
     responses_event,
+    run_bounded,
 )
+from kiss.tests.server.pause import Pause
 
 _STALL_TIMEOUT = 2.0
 _DEADLINE = 20.0
 _MODEL = "gpt-stall-under-test"
-
-
-def _tool_schema() -> list[dict[str, Any]]:
-    """Return a one-tool Chat-Completions schema."""
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": "finish",
-                "description": "Finish the task",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"result": {"type": "string"}},
-                },
-            },
-        }
-    ]
+_CHAT_PATH = "/v1/chat/completions"
+_delta_chunk = partial(delta_chunk, "chatcmpl-stall", _MODEL)
 
 
 class _StallPolicy:
@@ -76,30 +68,8 @@ class _StallPolicy:
 
 
 _CHAT_CHUNKS = [
-    chat_chunk(
-        {
-            "id": "chatcmpl-stall",
-            "object": "chat.completion.chunk",
-            "model": _MODEL,
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"role": "assistant", "content": "partial "},
-                    "finish_reason": None,
-                }
-            ],
-        }
-    ),
-    chat_chunk(
-        {
-            "id": "chatcmpl-stall",
-            "object": "chat.completion.chunk",
-            "model": _MODEL,
-            "choices": [
-                {"index": 0, "delta": {"content": "answer"}, "finish_reason": None}
-            ],
-        }
-    ),
+    _delta_chunk({"role": "assistant", "content": "partial "}),
+    _delta_chunk({"content": "answer"}),
 ]
 
 _RESPONSES_CHUNKS = [
@@ -143,36 +113,29 @@ def _run_with_deadline(call: Any) -> tuple[BaseException | None, float]:
         the call is still running at the deadline, which is the pre-fix
         behaviour (it would sit there for the client's 1800s timeout).
     """
-    outcome: dict[str, BaseException] = {}
     started = time.monotonic()
-
-    def target() -> None:
-        try:
-            call()
-        except BaseException as exc:  # noqa: BLE001 — reported to the test
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    worker.join(_DEADLINE)
-    if worker.is_alive():
-        pytest.fail(
-            f"the wedged stream was still being read {_DEADLINE}s later — "
-            f"stream_stall_timeout={_STALL_TIMEOUT}s was ignored"
-        )
-    return outcome.get("error"), time.monotonic() - started
+    [error] = run_bounded(call, deadline=_DEADLINE)
+    return error, time.monotonic() - started
 
 
-def _assert_stalled(error: BaseException | None, elapsed: float) -> None:
-    """Assert the turn failed as a retryable stall, promptly.
+def _assert_stalled(
+    error: BaseException | None, elapsed: float, server: ScriptedOpenAIServer, path: str
+) -> None:
+    """Assert the turn's one request, to *path*, failed as a retryable stall, promptly.
+
+    One request: a stream that never opened is re-sent once by the
+    client, so a second request would be a header timeout, not a stall.
 
     Args:
         error: The exception the turn raised, if any.
         elapsed: Seconds the turn took.
+        server: The endpoint the turn streamed from.
+        path: The route the request must have reached.
     """
     assert isinstance(error, TimeoutError), f"got {error!r}"
     assert "stream_stall_timeout" in str(error)
     assert elapsed < _DEADLINE / 2, f"stall took {elapsed:.1f}s to surface"
+    assert [request.path for request in server.requests] == [path]
 
 
 class TestChatCompletionsStallTimeout:
@@ -193,7 +156,7 @@ class TestChatCompletionsStallTimeout:
         )
         model.initialize("Say something.")
         error, elapsed = _run_with_deadline(model.generate)
-        _assert_stalled(error, elapsed)
+        _assert_stalled(error, elapsed, server, _CHAT_PATH)
         assert "".join(tokens) == "partial answer"
 
     def test_tool_calling_stream_stalls_out(
@@ -201,20 +164,22 @@ class TestChatCompletionsStallTimeout:
     ) -> None:
         """The agentic path (tools attached) must stall out too."""
         server, _policy = chat_stall_server
+        tokens: list[str] = []
         model = OpenAICompatibleModel(
             _MODEL,
             base_url=server.base_url,
             api_key="test-key",
             model_config={"stream_stall_timeout": _STALL_TIMEOUT},
-            token_callback=lambda _t: None,
+            token_callback=tokens.append,
         )
         model.initialize("Use the finish tool.")
         error, elapsed = _run_with_deadline(
             lambda: model.generate_and_process_with_tools(
-                {}, tools_schema=_tool_schema()
+                {}, tools_schema=finish_tool_schema()
             )
         )
-        _assert_stalled(error, elapsed)
+        _assert_stalled(error, elapsed, server, _CHAT_PATH)
+        assert "".join(tokens) == "partial answer"
 
 
 class TestResponsesStallTimeout:
@@ -225,20 +190,22 @@ class TestResponsesStallTimeout:
     ) -> None:
         """A wedged ``/v1/responses`` stream must raise, not hang."""
         server, _policy = responses_stall_server
+        tokens: list[str] = []
         model = OpenAICompatibleModel2(
             _MODEL,
             base_url=server.base_url,
             api_key="test-key",
             model_config={"stream_stall_timeout": _STALL_TIMEOUT},
-            token_callback=lambda _t: None,
+            token_callback=tokens.append,
         )
         model.initialize("Say something.")
         error, elapsed = _run_with_deadline(model.generate)
-        _assert_stalled(error, elapsed)
+        _assert_stalled(error, elapsed, server, "/v1/responses")
+        assert "".join(tokens) == "partial"
 
 
 class _SlowConsumer:
-    """A token callback that blocks longer than the stall timeout.
+    """A token callback whose first token blocks until the watchdog aborts the stall.
 
     The whole SSE body is already buffered by the transport, so the
     watchdog stalls (no event reaches it while the consumer is busy) and
@@ -248,39 +215,44 @@ class _SlowConsumer:
     as a silently truncated success.
     """
 
-    def __init__(self, delay: float) -> None:
-        """Remember how long the first token blocks for.
-
-        Args:
-            delay: Seconds the first token callback sleeps.
-        """
-        self.delay = delay
+    def __init__(self) -> None:
+        """Start with no tokens and the abort not yet reached."""
+        self.aborting = threading.Event()
         self.tokens: list[str] = []
 
     def __call__(self, token: str) -> None:
-        """Record the token, blocking once on the first one."""
+        """Record the token, the first one once the stall's abort is under way (bounded)."""
         if not self.tokens:
-            time.sleep(self.delay)
+            self.aborting.wait(_DEADLINE)
         self.tokens.append(token)
+
+
+def _shutting_down_a_stall(
+    aborting: threading.Event, base_url: str, frame_locals: dict[str, Any]
+) -> bool:
+    """Note a stalled stream's socket shutdown and let it go on: a *matching* of :class:`Pause`.
+
+    The shutdown runs under the lock the caller's disarm takes, so from
+    here on the stall verdict can no longer be withdrawn.  The hook sees
+    every thread's watchdogs: only a stall of a stream from *base_url*
+    counts, and a watchdog of a stream with no HTTP response is let go
+    untouched.
+    """
+    watchdog = frame_locals["self"]
+    response = getattr(watchdog._stream, "response", None)
+    if (
+        watchdog.stalled
+        and isinstance(response, httpx2.Response)
+        and str(response.request.url).startswith(base_url + "/")
+    ):
+        aborting.set()
+    return False
 
 
 def _buffered_stream(request: Request) -> Reply:
     """Answer with the whole stream in one complete, buffered body."""
     return Reply(
-        sse_chunks=[
-            *_CHAT_CHUNKS,
-            chat_chunk(
-                {
-                    "id": "chatcmpl-stall",
-                    "object": "chat.completion.chunk",
-                    "model": _MODEL,
-                    "choices": [
-                        {"index": 0, "delta": {}, "finish_reason": "stop"}
-                    ],
-                }
-            ),
-            b"data: [DONE]\n\n",
-        ]
+        sse_chunks=[*_CHAT_CHUNKS, _delta_chunk({}, "stop"), b"data: [DONE]\n\n"]
     )
 
 
@@ -294,8 +266,14 @@ class TestStallIsReportedEvenWithoutATransportError:
 
     def test_slow_consumer_stall_is_not_a_silent_truncation(self) -> None:
         """The partial text must not be returned as a completion."""
-        consumer = _SlowConsumer(_STALL_TIMEOUT * 2)
-        with ScriptedOpenAIServer(_buffered_stream) as server:
+        consumer = _SlowConsumer()
+        with (
+            ScriptedOpenAIServer(_buffered_stream) as server,
+            Pause(
+                StreamAbortWatchdog._shutdown_socket.__code__,
+                partial(_shutting_down_a_stall, consumer.aborting, server.base_url),
+            ),
+        ):
             model = OpenAICompatibleModel(
                 _MODEL,
                 base_url=server.base_url,
@@ -305,7 +283,9 @@ class TestStallIsReportedEvenWithoutATransportError:
             )
             model.initialize("Say something.")
             error, elapsed = _run_with_deadline(model.generate)
-        _assert_stalled(error, elapsed)
+        assert consumer.aborting.is_set(), "the watchdog never aborted the stalled stream"
+        assert consumer.tokens[0] == "partial "
+        _assert_stalled(error, elapsed, server, _CHAT_PATH)
 
 
 class TestUnrelatedStreamErrorsPropagate:
@@ -313,20 +293,25 @@ class TestUnrelatedStreamErrorsPropagate:
 
     def test_provider_crash_is_not_disguised(self) -> None:
         """A truncated body must surface as the transport's own error."""
+        tokens: list[str] = []
         with ScriptedOpenAIServer(_crashing_stream) as server:
             model = OpenAICompatibleModel(
                 _MODEL,
                 base_url=server.base_url,
                 api_key="test-key",
                 model_config={"stream_stall_timeout": 120.0},
-                token_callback=lambda _t: None,
+                token_callback=tokens.append,
             )
             model.initialize("Say something.")
             error, _elapsed = _run_with_deadline(model.generate)
-        assert error is not None
-        assert not isinstance(error, TimeoutError | KeyboardInterrupt), (
-            f"a provider crash was disguised as a stop or a stall: {error!r}"
+        assert tokens == ["partial "]
+        assert len(server.requests) == 1
+        # OpenAI 3 wraps transport errors, even after the stream has started.
+        assert isinstance(error, APIConnectionError), (
+            f"a provider crash was not raised as the transport's error: {error!r}"
         )
+        assert isinstance(error.__cause__, httpx2.RemoteProtocolError)
+        assert model.conversation[-1]["role"] == "user"
 
 
 class TestStallTimeoutIsConfigurable:

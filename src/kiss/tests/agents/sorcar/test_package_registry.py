@@ -423,51 +423,64 @@ def test_search_ends_at_one_deadline_with_what_it_has_by_then(
         registry.replies[MARKET.format(f"{market}/market")] = json_reply({"plugins": [
             plugin(market, f"./{market}", description="Works with acme/solo."),
         ]})
-    release = threading.Event()
-    registry.replies[slow] = held(release, plugin("slow", "./slow", description="For acme/solo."))
-    started = time.monotonic()
-    found, note = package_registry.search("plugin", "acme/solo", seconds=2.0)
-    took = time.monotonic() - started
-    # The repository and the first marketplace answered; the second one had what was left of
-    # the two seconds (not the 20 a silent server has), and the third was not asked at all.
-    assert names(found) == ["solo", "acme"]
-    assert note == "2 of the 3 marketplaces did not answer, so plugins may be missing."
-    assert 1.9 < took < 15.0
-    asked = [MARKET.format("acme/solo"), own, MARKET.format("acme/market"), slow]
-    assert registry.paths == asked
+    slow_plugin = plugin("slow", "./slow", description="For acme/solo.")
+    # One event a phase: a handler of the first phase still on its way to its wait is not
+    # held again by the second; the finally releases every held reply and search.
+    release, again = threading.Event(), threading.Event()
+    registry.replies[slow] = held(release, slow_plugin)
+    patients: list[threading.Thread] = []
+    try:
+        started = time.monotonic()
+        found, note = package_registry.search("plugin", "acme/solo", seconds=2.0)
+        took = time.monotonic() - started
+        # The repository and the first marketplace answered; the second one had what was left
+        # of the two seconds (not the 20 a silent server has), and the third was not asked.
+        assert names(found) == ["solo", "acme"]
+        assert note == "2 of the 3 marketplaces did not answer, so plugins may be missing."
+        assert 1.9 < took < 15.0
+        asked = [MARKET.format("acme/solo"), own, MARKET.format("acme/market"), slow]
+        assert registry.paths == asked
 
-    # A marketplace that another search is fetching is waited for until the deadline, too.
-    everything: list[list[str]] = []
-    patient = threading.Thread(target=search_into, args=(everything,))
-    patient.start()
-    assert asked_of(registry, 5) == [*asked, slow]  # the other search is fetching it
-    started = time.monotonic()
-    assert names(search("plugin", "", seconds=0.5)) == ["acme"]
-    assert 0.4 < time.monotonic() - started < 15.0
-    # So is the entry an install looks for (sweep 2026-12-13, S7-9: it waited without an end
-    # of its own, for as long as the other thread's fetch took).
-    started = time.monotonic()
-    assert package_registry.entry_manifest("slow/market", "", "slow", "slow", seconds=0.5) == {}
-    assert 0.4 < time.monotonic() - started < 15.0
-    assert registry.paths == [*asked, slow]
-    release.set()
-    patient.join(timeout=60)
-    assert everything == [["acme", "slow", "late"]]
-    assert registry.paths == [*asked, slow, late]
+        # A marketplace that another search is fetching is waited for until the deadline, too.
+        everything: list[list[str]] = []
+        patient = threading.Thread(target=search_into, args=(everything,), daemon=True)
+        patient.start()
+        patients.append(patient)  # only a started thread, which the cleanup can join
+        assert asked_of(registry, 5) == [*asked, slow]  # the other search is fetching it
+        started = time.monotonic()
+        assert names(search("plugin", "", seconds=0.5)) == ["acme"]
+        assert 0.4 < time.monotonic() - started < 15.0
+        # So is the entry an install looks for (sweep 2026-12-13, S7-9: it waited without an
+        # end of its own, for as long as the other thread's fetch took).
+        started = time.monotonic()
+        entry = package_registry.entry_manifest("slow/market", "", "slow", "slow", seconds=0.5)
+        assert entry == {}
+        assert 0.4 < time.monotonic() - started < 15.0
+        assert registry.paths == [*asked, slow]
+        release.set()
+        patients[-1].join(timeout=60)
+        assert everything == [["acme", "slow", "late"]]
+        assert registry.paths == [*asked, slow, late]
 
-    # With a copy of that marketplace from an hour ago, the copy is the answer by then.
-    package_registry._catalogues[registry.url + slow].due = 0.0
-    release.clear()
-    patient = threading.Thread(target=search_into, args=(everything,))
-    patient.start()
-    assert asked_of(registry, 7) == [*asked, slow, late, slow]
-    assert names(search("plugin", "", seconds=0.5)) == ["acme", "slow", "late"]
-    assert package_registry.entry_manifest("slow/market", "", "slow", "slow", seconds=0.5) == {
-        "name": "slow", "description": "For acme/solo.",
-    }
-    release.set()
-    patient.join(timeout=60)
-    assert everything[1:] == [["acme", "slow", "late"]]
+        # With a copy of that marketplace from an hour ago, the copy is the answer by then.
+        package_registry._catalogues[registry.url + slow].due = 0.0
+        registry.replies[slow] = held(again, slow_plugin)
+        patient = threading.Thread(target=search_into, args=(everything,), daemon=True)
+        patient.start()
+        patients.append(patient)
+        assert asked_of(registry, 7) == [*asked, slow, late, slow]
+        assert names(search("plugin", "", seconds=0.5)) == ["acme", "slow", "late"]
+        entry = package_registry.entry_manifest("slow/market", "", "slow", "slow", seconds=0.5)
+        assert entry == {"name": "slow", "description": "For acme/solo."}
+        again.set()
+        patients[-1].join(timeout=60)
+        assert everything[1:] == [["acme", "slow", "late"]]
+    finally:
+        release.set()
+        again.set()
+        for patient in patients:
+            patient.join(timeout=60)
+    assert not any(patient.is_alive() for patient in patients)
 
 
 def test_a_search_with_less_than_a_clock_tick_left_asks_no_server(registry: Registry) -> None:

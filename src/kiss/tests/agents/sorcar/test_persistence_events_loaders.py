@@ -17,20 +17,7 @@ import uuid
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
-
-
-def _redirect(tmpdir: str):
-    """Redirect DB to a temp dir and reset the singleton connection."""
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved):
-    (th._DB_PATH, th._KISS_DIR) = saved
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 def _event_types(session: dict[str, object]) -> list[str]:
@@ -43,11 +30,10 @@ def _event_types(session: dict[str, object]) -> list[str]:
 class TestChatEventsLoaderParity:
     def setup_method(self):
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
+        self.saved = redirect_db(Path(self.tmpdir) / ".kiss")
 
     def teardown_method(self):
-        th._close_thread_db()
-        _restore(self.saved)
+        restore_db(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_loaders_return_identical_session_dict_for_same_row(self):

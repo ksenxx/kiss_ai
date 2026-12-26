@@ -30,7 +30,6 @@ import socket
 import struct
 import sys
 import time
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -40,34 +39,51 @@ from kiss.agents.sorcar.chrome_bridge import ChromeBridge, ChromeBridgeError
 from kiss.tests.agents.sorcar.test_chrome_bridge import (
     ExtensionPeer,
     _call_in_thread,
-    _eventually,
     _hello,
+    bridge_fixture,  # noqa: F401 - the bridge fixture
 )
+from kiss.tests.conftest import wait_for
 
 _BUFFER_BYTES = 4096
 _PAYLOAD = "x" * (8 * 1024 * 1024)
+_MAX_HEADER_BYTES = 64 * 1024
 
 
 class _StuckPeer:
     """An authenticated extension over a raw socket that stops reading after the handshake."""
 
-    def __init__(self, bridge: ChromeBridge) -> None:
+    def __init__(self, target: ChromeBridge) -> None:
         self.sock = socket.socket()
+        try:
+            self._handshake(target)
+        except BaseException:
+            self.sock.close()
+            raise
+
+    def _handshake(self, target: ChromeBridge) -> None:
+        """Upgrade to a WebSocket by hand and authenticate; every read is bounded.
+
+        Each ``recv`` waits 5 s at most, an end of file fails at once
+        (:meth:`_receive_exact`) and the response headers are capped, so
+        a bridge that closes or babbles mid-handshake fails the test
+        instead of spinning it.
+        """
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _BUFFER_BYTES)
         self.sock.settimeout(5)
-        self.sock.connect(("127.0.0.1", bridge.port))
+        self.sock.connect(("127.0.0.1", target.port))
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall(
-            f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{bridge.port}\r\nUpgrade: websocket\r\n"
+            f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{target.port}\r\nUpgrade: websocket\r\n"
             f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
             .encode()
         )
         headers = b""
         while not headers.endswith(b"\r\n\r\n"):
-            headers += self.sock.recv(1)
+            assert len(headers) < _MAX_HEADER_BYTES, "the upgrade response never ended"
+            headers += self._receive_exact(1)
         assert b"101 Switching Protocols" in headers
         nonce = self._receive_json()["nonce"]
-        self._send_json(_hello(bridge.token, nonce))
+        self._send_json(_hello(target.token, nonce))
         assert self._receive_json()["type"] == "hello_ok"
 
     def _receive_exact(self, size: int) -> bytes:
@@ -95,14 +111,6 @@ class _StuckPeer:
         self.sock.close()
 
 
-@pytest.fixture
-def bridge() -> Iterator[ChromeBridge]:
-    b = ChromeBridge(port=0, write_config=False)
-    b.start()
-    yield b
-    b.stop()
-
-
 def _answer(command: dict[str, Any]) -> Any:
     return "answered"
 
@@ -112,7 +120,9 @@ def _answer(command: dict[str, Any]) -> Any:
     reason="Windows loopback accepts a 256 MiB sendall at once whatever SO_SNDBUF and SO_RCVBUF "
     "say, so a write that cannot complete cannot be set up",
 )
-def test_a_send_the_extension_does_not_drain_fails_at_the_deadline(bridge: ChromeBridge) -> None:
+def test_a_send_the_extension_does_not_drain_fails_at_the_deadline(
+    bridge: ChromeBridge,
+) -> None:
     """A 0.5 s command whose 8 MiB frame cannot be written fails in time, not when the peer dies."""
     peer = _StuckPeer(bridge)
     thread = None
@@ -192,7 +202,9 @@ def test_replacing_a_peer_that_ignores_the_close_handshake_does_not_stall_the_ne
         replaced = bridge._conn
         # No readiness ping: it would wait a stalled reader out before the clock starts.
         fresh = ExtensionPeer(bridge.port, bridge.token, responder=_answer, wait_published=False)
-        assert _eventually(lambda: bridge._conn is not None and bridge._conn is not replaced)
+        assert wait_for(
+            lambda: bridge._conn is not None and bridge._conn is not replaced, timeout=5
+        )
         started = time.monotonic()
         assert bridge.call("list_tabs", timeout=5) == "answered"
         assert time.monotonic() - started < 3

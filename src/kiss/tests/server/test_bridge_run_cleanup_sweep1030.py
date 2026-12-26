@@ -43,7 +43,6 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.merge_conflict_resolver import run_merge_sea
 from kiss.agents.sorcar.shell_scan import bash_path
 from kiss.agents.sorcar.useful_tools import UsefulTools
-from kiss.core.locked import ACQUIRE_SLICE_SECONDS
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.task_runner import _state_owns_thread, _TaskRunnerMixin, inject_if_owned
@@ -54,7 +53,7 @@ from kiss.tests.server.parallel_agent_harness import (
     StandInModelServer,
     finish_response,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import CallSeen, Pause
 
 _PER_TASK_STATE = (
     "_bash_states",
@@ -111,6 +110,7 @@ def test_side_channel_run_frees_its_printer_state(tmp_path: Path) -> None:
     key = "sweep1030-side-channel"
     printer._thread_local.task_id = key
     printer.agent_task_allocated(agent, key, "chat-sweep1030")
+    state: agent_state.AgentState | None = None
     try:
         state = agent_state.get(key)
         assert state is not None and state.agent is agent and not state.server_owned
@@ -123,11 +123,12 @@ def test_side_channel_run_frees_its_printer_state(tmp_path: Path) -> None:
 
         printer.agent_task_finished(agent, key)
         printer.stop_recording()
+        assert agent_state.get(key) is None
     finally:
         printer._thread_local.task_id = ""
-        agent_state.unregister(key)
+        if state is not None:
+            agent_state.unregister(key, state)
 
-    assert agent_state.get(key) is None
     assert _held_state(printer, key) == []
     assert printer.peek_recording_for_task(key) == []
     # A straggler offset for the finished run (a late spend fold) is refused.
@@ -140,10 +141,11 @@ def test_server_owned_run_keeps_its_state_for_the_runner(tmp_path: Path) -> None
     printer = JsonPrinter()
     agent = ChatSorcarAgent("Sorcar")
     key = "sweep1030-server-owned"
-    agent_state.register(agent_state.AgentState(
+    provisional = agent_state.AgentState(
         "sweep1030-provisional", agent=agent, tab_id="tab-sweep1030",
         server_owned=True, is_task_active=True,
-    ))
+    )
+    agent_state.register(provisional)
     printer._thread_local.task_id = key
     try:
         printer.agent_task_allocated(agent, key, "chat-sweep1030")
@@ -164,16 +166,40 @@ def test_server_owned_run_keeps_its_state_for_the_runner(tmp_path: Path) -> None
         assert _held_state(printer, key) == []
     finally:
         printer._thread_local.task_id = ""
-        agent_state.unregister(key)
+        # Under the provisional key too, should the run fail before its rekey.
+        agent_state.unregister("sweep1030-provisional", provisional)
+        agent_state.unregister(key, provisional)
 
 
-def _hold_state_lock_across_ctrl_c(held: threading.Event, waiter: int) -> None:
-    """Hold ``STATE_LOCK`` while a Ctrl-C reaches thread *waiter*, which waits for it."""
+def _hold_state_lock_across_ctrl_c(
+    held: threading.Event, waiting: threading.Event, waiter: int,
+) -> None:
+    """Hold ``STATE_LOCK``; once thread *waiter* calls its ``acquire`` (*waiting*), Ctrl-C it.
+
+    No Ctrl-C is sent when the call is not seen within 10 seconds.
+    """
     with agent_state.STATE_LOCK:
         held.set()
-        time.sleep(0.3)
-        signal.pthread_kill(waiter, signal.SIGINT)
-        time.sleep(0.3)
+        if waiting.wait(10):
+            time.sleep(0.2)  # from the call into the lock's blocking wait
+            signal.pthread_kill(waiter, signal.SIGINT)
+            time.sleep(0.3)
+
+
+def _raised_before_the_call(exc: BaseException | None) -> bool:
+    """Whether *exc* (or one it was raised while handling) passed through the ``CallSeen`` hook.
+
+    The hook marks the call seen just before the call is made: an
+    exception raised in it landed before the blocking wait, not in it.
+    """
+    while exc is not None:
+        tb = exc.__traceback__
+        while tb is not None:
+            if tb.tb_frame.f_code is CallSeen._on_call.__code__:
+                return True
+            tb = tb.tb_next
+        exc = exc.__context__
+    return False
 
 
 @posix_only("the test injects SIGINT with pthread_kill")
@@ -185,8 +211,13 @@ def test_ctrl_c_in_the_finish_hooks_lock_wait_still_drops_the_state() -> None:
     key = "bridge-run-ctrl-c"
     printer.agent_task_allocated(agent, key, "chat-ctrl-c")
     held = threading.Event()
+    lock = agent_state.STATE_LOCK
+    acquiring = CallSeen(
+        JsonPrinter.agent_task_finished.__code__, type(lock).acquire, lock, threading.get_ident(),
+    )
     holder = threading.Thread(
-        target=_hold_state_lock_across_ctrl_c, args=(held, threading.get_ident()),
+        target=_hold_state_lock_across_ctrl_c,
+        args=(held, acquiring.seen, threading.get_ident()),
     )
     # A process started with SIGINT ignored (a shell's background job) has no Ctrl-C.
     previous = signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -194,22 +225,35 @@ def test_ctrl_c_in_the_finish_hooks_lock_wait_still_drops_the_state() -> None:
         with pytest.raises(KeyboardInterrupt) as ctrl_c:
             holder.start()
             assert held.wait(10)
-            printer.agent_task_finished(agent, key)
+            with acquiring:
+                printer.agent_task_finished(agent, key)
             time.sleep(10)  # only reached by a hook that did not wait for the lock
         assert any(entry.name == "agent_task_finished" for entry in ctrl_c.traceback)
+        assert not _raised_before_the_call(ctrl_c.value), "the Ctrl-C came before the acquire"
         assert agent_state.get(key) is None
-        assert not cast(Any, agent_state.STATE_LOCK)._is_owned()
+        assert not cast(Any, lock)._is_owned()
     finally:
-        signal.signal(signal.SIGINT, previous)
-        holder.join(10)
-        agent_state.unregister(key)
+        try:
+            # Joined first: a Ctrl-C sent after the restore would reach pytest.
+            if holder.ident is not None:  # its start may have failed
+                holder.join(15)
+                assert not holder.is_alive(), "the lock holder did not finish"
+        finally:
+            signal.signal(signal.SIGINT, previous)
+            agent_state.unregister(key)
 
 
 def _other_work(release: threading.Event) -> str:
-    """Unrelated work on a pooled thread: wait for *release*; say whether a Stop cut it short."""
+    """Unrelated work on a pooled thread: wait for *release*; say whether a Stop cut it short.
+
+    The wait gives up after 60 seconds, so a test that never releases it
+    cannot block the pool's shutdown for good.
+    """
+    deadline = time.monotonic() + 60
     try:
         while not release.wait(0.05):
-            pass
+            if time.monotonic() > deadline:
+                return "never released"
     except KeyboardInterrupt:
         return "interrupted"
     return "finished"
@@ -246,28 +290,38 @@ def test_stops_in_the_finish_hooks_lock_wait_still_drop_the_state(
             assert worker is not None and not state.server_owned
             # The guard a Stop on the resolver's tab arms its watchdog with.
             still_owns = functools.partial(_state_owns_thread, state, worker)
-            with agent_state.STATE_LOCK:
+            lock = agent_state.STATE_LOCK
+            assert worker.ident is not None
+            acquiring = CallSeen(
+                JsonPrinter.agent_task_finished.__code__, type(lock).acquire, lock, worker.ident,
+            )
+            with lock, acquiring:
                 finish_hook.release()
+                # The hook waits for the lock held here, as for a watchdog that
+                # is injecting: both Stops land in that one blocking wait.
+                assert acquiring.seen.wait(30), "the finish hook never waited for STATE_LOCK"
+                time.sleep(0.2)  # from the call into the lock's blocking wait
                 for _ in range(2):
-                    # The hook waits for the lock held here, as for a watchdog
-                    # that is injecting; a wait in slices raises within one.
-                    time.sleep(ACQUIRE_SLICE_SECONDS + 0.2)
                     assert inject_if_owned(worker, still_owns) == 1
-                time.sleep(ACQUIRE_SLICE_SECONDS + 0.2)
             # The resolver's work was done; its Stop is honoured all the same.
-            with pytest.raises(KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt) as stopped:
                 resolver.result(timeout=60)
+            assert not _raised_before_the_call(stopped.value), "a Stop came before the acquire"
             # The thread goes on to other work with the Stop's watchdog still
             # armed: one second of grace, then its guard.
             assert pool.submit(threading.current_thread).result(timeout=10) is worker
             release = threading.Event()
             other = pool.submit(_other_work, release)
-            watchdog = threading.Thread(
-                target=_TaskRunnerMixin._force_stop_thread, args=(worker, still_owns), daemon=True,
-            )
-            watchdog.start()
-            watchdog.join(3)
-            release.set()
+            try:
+                watchdog = threading.Thread(
+                    target=_TaskRunnerMixin._force_stop_thread, args=(worker, still_owns),
+                    daemon=True,
+                )
+                watchdog.start()
+                watchdog.join(3)
+            finally:
+                # Before the pool's shutdown, which waits for this work.
+                release.set()
             assert other.result(timeout=10) == "finished" and not watchdog.is_alive()
             assert agent_state.get(state.task_id) is None
             assert _held_state(printer, state.task_id) == []

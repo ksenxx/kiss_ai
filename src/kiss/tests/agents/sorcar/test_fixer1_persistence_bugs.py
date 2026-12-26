@@ -27,11 +27,10 @@ no mocks, patches, or fakes.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import json
 import logging
-import shutil
-import sqlite3
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -39,6 +38,7 @@ from pathlib import Path
 import pytest
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files
 from kiss.agents.sorcar.persistence import (
     _add_task,
     _flush_chat_events,
@@ -46,25 +46,20 @@ from kiss.agents.sorcar.persistence import (
 )
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.sorcar import rwlock_probe
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
+from kiss.tests.conftest import wait_for
 
 
-class _DBSandbox:
-    """Redirect the persistence DB to a fresh temp dir per test."""
+def _writer_pending(lock: th._RWLock) -> bool:
+    """Return whether a writer waits for *lock*."""
+    return rwlock_probe.pending_writers(lock) >= 1
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        close_db()
 
-    def teardown_method(self) -> None:
-        close_db()
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+def _batches_written() -> bool:
+    """Return whether no writer waits for or holds the persistence write lock."""
+    return rwlock_probe.pending_writers(th._rw_lock) == 0 and not rwlock_probe.writer(
+        th._rw_lock
+    )
 
 
 class TestA1WriteLockInterruptLeak:
@@ -83,7 +78,10 @@ class TestA1WriteLockInterruptLeak:
             ) -> None:
                 with lk.read_lock():
                     rin.set()
-                    rel.wait(10)
+                    # No timeout: only the test's finally releases the reader,
+                    # so the writer cannot retire (and its ident be reused)
+                    # before the injection. The reader is a daemon.
+                    rel.wait()
 
             interrupted: list[bool] = []
 
@@ -97,21 +95,23 @@ class TestA1WriteLockInterruptLeak:
                     out.append(True)
 
             tr = threading.Thread(target=hold_read, daemon=True)
-            tr.start()
-            assert reader_in.wait(5)
             tw = threading.Thread(target=try_write, daemon=True)
-            tw.start()
-            deadline = time.monotonic() + 10
-            while rwlock_probe.pending_writers(lock) != 1 and time.monotonic() < deadline:
-                time.sleep(0.005)
-            assert rwlock_probe.pending_writers(lock) == 1
-            time.sleep(0.1)
-            assert tw.ident is not None
-            assert inject_async_exception(tw.ident, KeyboardInterrupt) == 1
-            release_reader.set()
-            tw.join(15)
-            tr.join(15)
-            assert not tw.is_alive()
+            tr.start()
+            try:
+                assert reader_in.wait(5)
+                tw.start()
+                assert wait_for(functools.partial(_writer_pending, lock), 10)
+                assert tw.ident is not None
+                assert inject_async_exception(tw.ident, KeyboardInterrupt) == 1
+                tw.join(15)
+                assert not tw.is_alive()
+                assert interrupted == [True], "the waiting writer was not interrupted"
+            finally:
+                release_reader.set()
+                tr.join(15)
+                if tw.ident is not None:
+                    tw.join(15)
+            assert not tr.is_alive()
 
             acquired = threading.Event()
 
@@ -129,13 +129,14 @@ class TestA1WriteLockInterruptLeak:
             )
 
 
-class TestA2SingleWriterInvariant(_DBSandbox):
+class TestA2SingleWriterInvariant(TempDbTestBase):
     """A2 guard: stop/start churn keeps one writer, FIFO order, no loss."""
 
     def test_stop_start_cycles_keep_single_writer_and_fifo_order(self) -> None:
         tid, _ = _add_task("a2 task")
         produced = 300
-        alive_samples: list[int] = []
+        peak_writers = [0]
+        writer_seen = threading.Event()
         stop_sampler = threading.Event()
 
         def sampler() -> None:
@@ -145,29 +146,36 @@ class TestA2SingleWriterInvariant(_DBSandbox):
                     for t in threading.enumerate()
                     if t.name == "kiss-event-writer" and t.is_alive()
                 )
-                alive_samples.append(n)
+                peak_writers[0] = max(peak_writers[0], n)
+                if n:
+                    writer_seen.set()
                 time.sleep(0.001)
-
-        ts = threading.Thread(target=sampler, daemon=True)
-        ts.start()
 
         def producer() -> None:
             for i in range(produced):
                 _queue_chat_event({"type": "e", "i": i}, tid)
                 time.sleep(0.0005)
 
+        ts = threading.Thread(target=sampler, daemon=True)
         tp = threading.Thread(target=producer, daemon=True)
-        tp.start()
-        for _ in range(15):
-            th._stop_event_writer()
-            time.sleep(0.005)
-        tp.join(60)
-        assert not tp.is_alive()
-        _flush_chat_events()
-        stop_sampler.set()
-        ts.join(5)
+        ts.start()
+        try:
+            tp.start()
+            for _ in range(15):
+                th._stop_event_writer()
+                time.sleep(0.005)
+            tp.join(60)
+            assert not tp.is_alive()
+            _flush_chat_events()
+        finally:
+            stop_sampler.set()
+            ts.join(5)
+            if tp.ident is not None:
+                tp.join(60)
+        assert not ts.is_alive()
 
-        assert max(alive_samples or [0]) <= 1, (
+        assert writer_seen.is_set(), "the sampler never saw a live event writer"
+        assert peak_writers[0] <= 1, (
             "two concurrent kiss-event-writer threads observed"
         )
         db = th._get_db()
@@ -182,7 +190,7 @@ class TestA2SingleWriterInvariant(_DBSandbox):
         )
 
 
-class TestA3SeqCacheClearRace(_DBSandbox):
+class TestA3SeqCacheClearRace(TempDbTestBase):
     """A3: DB-path flip mid-batch must not drop origin-matched events."""
 
     def test_db_path_flip_does_not_drop_committed_origin_events(self) -> None:
@@ -205,33 +213,46 @@ class TestA3SeqCacheClearRace(_DBSandbox):
                     rin.set()
                     rel.wait(30)
 
-            tr = threading.Thread(target=hold_read, daemon=True)
-            tr.start()
-            assert reader_in.wait(5)
-            for i, tid in enumerate(tids):
-                _queue_chat_event({"type": "e", "r": rnd, "i": i}, tid)
-            expected += n_tasks
-            time.sleep(0.08)
-
             stop_flip = threading.Event()
+            flipped = threading.Event()
 
-            def flipper(stop: threading.Event = stop_flip) -> None:
+            def flipper(
+                stop: threading.Event = stop_flip,
+                done: threading.Event = flipped,
+            ) -> None:
                 while not stop.is_set():
                     th._maybe_reset_caches(db2)
                     th._maybe_reset_caches(db1)
+                    done.set()
 
+            tr = threading.Thread(target=hold_read, daemon=True)
             tf = threading.Thread(target=flipper, daemon=True)
-            tf.start()
-            time.sleep(0.02)
-            release.set()
-            time.sleep(0.15)
-            stop_flip.set()
-            tf.join(10)
-            tr.join(10)
+            tr.start()
+            try:
+                assert reader_in.wait(5)
+                for i, tid in enumerate(tids):
+                    _queue_chat_event({"type": "e", "r": rnd, "i": i}, tid)
+                expected += n_tasks
+                # The writer's batch passed the origin filter and waits
+                # for the write lock the reader holds.
+                batch_pending = functools.partial(_writer_pending, th._rw_lock)
+                assert wait_for(batch_pending, 10), "no batch reached the write lock"
+                tf.start()
+                assert flipped.wait(10), "the flipper never completed a flip"
+                release.set()
+                # Flip until the pending batches have been written.
+                assert wait_for(_batches_written, 10), "the batch never got written"
+            finally:
+                release.set()
+                stop_flip.set()
+                if tf.ident is not None:
+                    tf.join(10)
+                tr.join(10)
+            assert not tf.is_alive() and not tr.is_alive()
             th._maybe_reset_caches(db1)
             _flush_chat_events()
 
-        raw = sqlite3.connect(db1)
+        raw = db_files.connect(db1)
         try:
             placeholders = ",".join("?" * len(tids))
             count = raw.execute(
@@ -246,7 +267,7 @@ class TestA3SeqCacheClearRace(_DBSandbox):
         )
 
 
-class TestA6BatchFailureLoggedAtWarning(_DBSandbox):
+class TestA6BatchFailureLoggedAtWarning(TempDbTestBase):
     """A6: batch write failures must be logged at WARNING, not DEBUG."""
 
     def test_event_batch_failure_logged_at_warning(
@@ -255,31 +276,30 @@ class TestA6BatchFailureLoggedAtWarning(_DBSandbox):
         tid, _ = _add_task("a6 task")
         _queue_chat_event({"type": "x", "i": 0}, tid)
         _flush_chat_events()
-        raw = sqlite3.connect(str(th._DB_PATH))
-        try:
+        with contextlib.closing(db_files.connect(str(th._DB_PATH))) as raw:
             raw.execute("ALTER TABLE events RENAME TO events_broken")
             raw.commit()
-            with caplog.at_level(
-                logging.DEBUG, logger="kiss.agents.sorcar.persistence"
-            ):
-                _queue_chat_event({"type": "x", "i": 1}, tid)
-                _flush_chat_events()
-            failures = [
-                r
-                for r in caplog.records
-                if "event writer batch failed" in r.getMessage()
-            ]
-            assert failures, "expected a batch-failure log record"
-            assert all(r.levelno >= logging.WARNING for r in failures), (
-                "batch failure logged below WARNING — silent event loss"
-            )
-        finally:
-            raw.execute("ALTER TABLE events_broken RENAME TO events")
-            raw.commit()
-            raw.close()
+            try:
+                with caplog.at_level(
+                    logging.DEBUG, logger="kiss.agents.sorcar.persistence"
+                ):
+                    _queue_chat_event({"type": "x", "i": 1}, tid)
+                    _flush_chat_events()
+            finally:
+                raw.execute("ALTER TABLE events_broken RENAME TO events")
+                raw.commit()
+        failures = [
+            r
+            for r in caplog.records
+            if "event writer batch failed" in r.getMessage()
+        ]
+        assert failures, "expected a batch-failure log record"
+        assert all(r.levelno >= logging.WARNING for r in failures), (
+            "batch failure logged below WARNING — silent event loss"
+        )
 
 
-class TestA9AddTaskSafeStr(_DBSandbox):
+class TestA9AddTaskSafeStr(TempDbTestBase):
     """A9: bytes payload fields must decode via _safe_str, not repr."""
 
     def test_bytes_payload_fields_are_decoded_not_reprd(self) -> None:

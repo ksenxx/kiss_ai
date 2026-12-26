@@ -9,31 +9,26 @@ const assert = require('assert');
 const {send, answering, byId} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {
-  makeVoicePage,
+  makeLiveVoicePage,
   micBtn,
-  startPipeline,
   wake,
   dictate,
 } = require('./voice_page_helpers');
-const {test, report} = makeRunner();
 
-// Every page built; closed after the run so node exits on its own.
+// Every page built; the runner closes them when each test has ended,
+// pass or fail, so no armed timer keeps node alive.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
-// A chat page with the voice pipeline live: voice.js types only the
-// transcript of a round it posted, so each test dictates a real one.
-async function makePage() {
-  const page = makeVoicePage();
-  windows.push(page.win);
-  await startPipeline(page);
-  return page;
-}
+// Each test builds a chat page with the voice pipeline live
+// (makeLiveVoicePage): voice.js types only the transcript of a round it
+// posted, so each test dictates a real one.
 
 const taskInput = win => byId(win, 'task-input');
 
 async function main() {
   await test('a pending question puts the composer into answer mode', async () => {
-    const {win} = await makePage();
+    const {win} = await makeLiveVoicePage(windows);
     send(win, {type: 'askUser', question: 'Which color?'});
     assert.ok(answering(win), 'body.ask-answering must be set');
     assert.strictEqual(
@@ -43,7 +38,7 @@ async function main() {
   });
 
   await test('speech while a question is pending is sent as the userAnswer', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     send(win, {type: 'askUser', question: 'Which color?'});
     const tabId = win._testApi.getActiveTabId();
@@ -76,7 +71,7 @@ async function main() {
   // goes back to the task input path' below.
 
   await test('an empty translation never answers and keeps the question open', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     send(win, {type: 'askUser', question: 'Which color?'});
     taskInput(win).value = 'precious draft';
@@ -97,7 +92,7 @@ async function main() {
   });
 
   await test('spoken answer merges with a typed draft in the composer', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     send(win, {type: 'askUser', question: 'Which color?'});
     taskInput(win).value = 'partial';
@@ -112,7 +107,7 @@ async function main() {
   });
 
   await test('speech without a speaker answers with the raw text', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     send(win, {type: 'askUser', question: 'Which color?'});
     posted.length = 0;
@@ -123,7 +118,7 @@ async function main() {
   });
 
   await test('the wake word focuses the composer while a question is pending', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win} = page;
     send(win, {type: 'askUser', question: 'Which color?'});
     // The user has gone on to another control by the time they speak.
@@ -139,7 +134,7 @@ async function main() {
   });
 
   await test('after askUserDone later speech goes back to the task input path', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     send(win, {type: 'askUser', question: 'Which color?'});
     send(win, {type: 'askUserDone'});
@@ -154,7 +149,7 @@ async function main() {
   });
 
   await test('answering by voice clears the pending question for the tab', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     send(win, {type: 'askUser', question: 'Which color?'});
     dictate(page, 'blue', {speaker: 1});
@@ -164,7 +159,6 @@ async function main() {
     assert.strictEqual(posted.filter(m => m.type === 'submit').length, 1);
   });
 
-  windows.forEach(win => win.close());
   report('voiceAskUserAnswer');
 }
 

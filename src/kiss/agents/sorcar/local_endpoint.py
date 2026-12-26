@@ -25,23 +25,29 @@ with a non-default ``KISS_HOME`` (tests, side-by-side installs).
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import logging
 import os
 import queue
+import select
 import socket
 import ssl
+import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+import weakref
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 from websockets.sync.client import ClientConnection
 from websockets.sync.client import connect as _ws_connect
 
+from kiss.agents.sorcar.event_text import SerialisedEvent
 from kiss.core import pqc, tls_certs
 from kiss.core.config import machine_home
 from kiss.core.file_lock import exclusive_file_lock
@@ -230,6 +236,8 @@ def connect(
     open_timeout: float = 10.0,
     max_size: int | None = None,
     parts: bool = False,
+    bundle: bool = False,
+    slices: bool = False,
     wait: bool = False,
 ) -> ClientConnection:
     """Connect to the daemon named by *endpoint_file* as a local client.
@@ -255,6 +263,14 @@ def connect(
             (:class:`FrameJoiner`): the daemon then sends one above
             :data:`PART_CHARS` as separate ``part`` frames
             (:func:`frame_parts`), else whole.
+        bundle: Whether the caller takes several frames in one
+            (:func:`bundle_frames`): the daemon then sends the frames
+            that queued for it while it was busy as one bundle
+            (:func:`bundle_frame`), else one by one.
+        slices: Whether the caller, which joins parts, gathers the
+            slices of a transcript as well (:class:`FrameJoiner`): the
+            daemon then sends a :class:`Transcript` as its slices,
+            else as any big frame.
         wait: Whether an endpoint file that cannot be opened is waited
             for (:func:`read_endpoint`) instead of taken for no daemon:
             for a caller that connects once.  One that retries until a
@@ -275,11 +291,14 @@ def connect(
             f"Cannot connect to the sorcar daemon: no endpoint file at {path} "
             "— start it with `kiss-web`."
         )
-    return dial_off_thread(functools.partial(_dial, endpoint, open_timeout, max_size, parts))
+    return dial_off_thread(
+        functools.partial(_dial, endpoint, open_timeout, max_size, parts, bundle, slices)
+    )
 
 
 def _dial(
     endpoint: LocalEndpoint, open_timeout: float, max_size: int | None, parts: bool,
+    bundle: bool = False, slices: bool = False,
 ) -> ClientConnection:
     """Open the WebSocket to *endpoint* and complete the local ``auth`` handshake.
 
@@ -296,16 +315,19 @@ def _dial(
             max_size=max_size,
             proxy=None,
         )
-    except (OSError, InvalidHandshake, InvalidURI) as exc:
+    except (OSError, InvalidHandshake, InvalidURI, ConnectionClosed) as exc:
+        # ConnectionClosed: a peer that hangs up before the upgrade request
+        # is written (a daemon on its way down) ends the handshake with it.
         raise ConnectionError(
             f"Cannot connect to the sorcar daemon at {endpoint.url}: {exc} "
             "— start it with `kiss-web`."
         ) from exc
     try:
-        send(
-            ws, json.dumps({"type": "auth", "token": endpoint.token, "parts": parts}),
-            timeout=open_timeout,
-        )
+        auth = {
+            "type": "auth", "token": endpoint.token, "parts": parts, "bundle": bundle,
+            "slices": slices,
+        }
+        send(ws, json.dumps(auth), timeout=open_timeout)
         reply = recv_auth_reply(ws, timeout=open_timeout)
     except (ConnectionError, ConnectionClosed, TimeoutError, ValueError) as exc:
         ws.close()
@@ -401,9 +423,13 @@ def hang_up(ws: ClientConnection) -> None:
     From any thread, whatever state the socket is in.  A read in
     flight on the socket ends with ``ConnectionClosed``; the socket's
     receive thread reads the end of the stream and closes the socket.
+    On Windows the socket is closed here as well: Winsock's ``shutdown``
+    ends no call another thread waits in on the socket, the close does.
     """
     with suppress(OSError):  # closed already
         ws.socket.shutdown(socket.SHUT_RDWR)
+        if sys.platform == "win32":  # pragma: no cover — Windows-only branch
+            ws.socket.close()
 
 
 def call_off_thread[T](call: Callable[[], T], timeout: float) -> T:
@@ -489,6 +515,68 @@ def _hand_over(
         ws.close()
 
 
+_AT_ONCE_CHARS = 400
+"""Characters of the longest frame its caller writes itself (:func:`send`).
+
+A socket with room takes a frame of this size whole, on every system:
+its bytes (four a character at most), the seal of a machine link
+around them, the WebSocket header, the TLS record and a pong the
+socket's receive thread may write beside it stay under the 2048 bytes
+of room at which BSD and macOS call a socket writable; Linux does at a
+third of the send buffer, and Windows queues a whole write.
+"""
+
+
+def _has_room(ws: ClientConnection) -> bool:
+    """Whether *ws*'s socket takes a write now, without waiting for the daemon to read."""
+    try:
+        return bool(select.select((), (ws.socket,), (), 0)[1])
+    except (OSError, ValueError):  # closed, or a descriptor ``select`` cannot watch
+        return False
+
+
+_WRITERS: weakref.WeakKeyDictionary[ClientConnection, threading.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+"""Per connection, the lock its writers take in turn (:func:`_writers_turn`)."""
+
+_WRITERS_LOCK = threading.Lock()
+
+
+def _writers_turn(ws: ClientConnection) -> threading.Lock:
+    """Return the lock that the threads writing *ws* through :func:`send` take in turn.
+
+    The connection's own mutex cannot serve: ``ClientConnection.send``
+    takes it inside the call and waits for it with no deadline.
+    """
+    with _WRITERS_LOCK:
+        turn = _WRITERS.get(ws)
+        if turn is None:
+            turn = _WRITERS[ws] = threading.Lock()
+        return turn
+
+
+def _write_at_once(ws: ClientConnection, text: str) -> bool:
+    """Write *text* on *ws* now if that write cannot wait; return whether it was written.
+
+    It cannot wait when no other thread is writing *ws* through
+    :func:`send` and the socket has room.  The turn is held from the
+    look at the socket to the end of the write, so no long write
+    starts in between, fills the socket and holds the connection's
+    mutex up to its own deadline.
+    """
+    turn = _writers_turn(ws)
+    if not turn.acquire(blocking=False):
+        return False
+    try:
+        if not _has_room(ws):
+            return False
+        ws.send(text)
+        return True
+    finally:
+        turn.release()
+
+
 def send(ws: ClientConnection, text: str, *, timeout: float = 10.0) -> None:
     """Send *text* on *ws*, giving up after *timeout* seconds.
 
@@ -504,6 +592,14 @@ def send(ws: ClientConnection, text: str, *, timeout: float = 10.0) -> None:
     An interrupt that lands while waiting (a Stop) closes the socket
     the same way before it propagates.
 
+    A frame of at most :data:`_AT_ONCE_CHARS` characters is written by
+    the caller itself when no other thread is writing *ws* and the
+    socket has room for it (:func:`_write_at_once`): that write waits
+    for no daemon and for no other write, so there is nothing to
+    bound, and a thread for it cost a command more than a daemon on
+    this machine takes to answer it.  A Stop injected meanwhile is
+    raised once the frame is written.
+
     Args:
         ws: The connection returned by :func:`connect`.
         text: The frame's text payload.
@@ -514,6 +610,8 @@ def send(ws: ClientConnection, text: str, *, timeout: float = 10.0) -> None:
             have the frame.
         ConnectionClosed: When the daemon closed the connection.
     """
+    if len(text) <= _AT_ONCE_CHARS and call_without_injection(_write_at_once, ws, text):
+        return
     ended: list[BaseException | None] = []
     worker = threading.Thread(
         target=_write, args=(ws, text, ended), name="sorcar-local-send", daemon=True,
@@ -549,10 +647,12 @@ def send(ws: ClientConnection, text: str, *, timeout: float = 10.0) -> None:
 def _write(ws: ClientConnection, text: str, ended: list[BaseException | None]) -> None:
     """Write *text* on *ws* and append to *ended* the error of the write, ``None`` when whole.
 
-    Thread body of :func:`send`.
+    Thread body of :func:`send`.  The write has the connection's turn
+    (:func:`_writers_turn`), so no caller writes a short frame behind it.
     """
     try:
-        ws.send(text)
+        with _writers_turn(ws):
+            ws.send(text)
     except BaseException as exc:  # re-raised on the caller's thread
         ended.append(exc)
     else:
@@ -623,27 +723,264 @@ def frame_parts(text: str) -> list[str]:
     return parts
 
 
+SLICE_CHARS = PART_CHARS - 64
+"""Characters of serialised events in one slice of a transcript at most (:class:`Transcript`).
+
+What is left of a part holds the rest of the slice's frame, whatever its id.
+"""
+
+_transcript_ids = itertools.count(1)
+"""The ids of the transcripts this process cut into slices, one for each."""
+
+
+class Transcript(str):
+    """The text of a frame with a long ``events`` list, which can also travel in slices.
+
+    The text is the frame as ``json.dumps`` serialises it (a replayed
+    transcript of megabytes), and is sent as such, in parts, to a
+    client that only joins parts (:func:`frame_parts`).  A client that
+    gathers slices (``"slices": true`` where it names ``parts``) is
+    sent :attr:`slices` instead, which carry the same frame: a
+    ``{"type": "slice", "id": <n>, "events": [...]}`` for every run of
+    events but the last, of at most :data:`PART_CHARS` characters
+    where its events allow it (an event longer than that is a slice of
+    its own, sent in parts like any long frame), then the frame itself
+    with the last events only and ``"sliced": <n>`` as its last key.
+    The receiver adds the events of the slices to that frame's and
+    sees the frame whole, without the key (:class:`FrameJoiner`, the
+    webapp's ``transport.js``).  It parses 64 KiB at a time, where
+    the parts of the whole text had to be un-escaped, joined and
+    parsed at once, and the sender escapes nothing a second time.
+
+    ``<n>`` is the transcript's own in this process: a receiver drops
+    the slices of a frame the sender gave up on (a send can end
+    between two slices) when another transcript's come.  At least one
+    slice precedes the frame, so a receiver that did not gather
+    slices of that id knows the frame is not whole.
+    """
+
+    slices: list[str]
+
+
+def _joined(head: str, texts: list[str], tail: str) -> str:
+    """Return *head*, *texts* (at least one) joined as ``json.dumps`` joins a list's, and *tail*.
+
+    Written once (the first and the last text take the ends):
+    megabytes of memory that is new to the process cost more than
+    writing them.
+    """
+    if len(texts) == 1:
+        return f"{head}{texts[0]}{tail}"
+    return ", ".join([f"{head}{texts[0]}", *texts[1:-1], f"{texts[-1]}{tail}"])
+
+
+def _transcript(head: str, texts: list[str], tail: str) -> str:
+    """Return the frame text *head*, *texts* joined, *tail*; a :class:`Transcript` when long.
+
+    The text and each slice are written straight from *texts*, and
+    the text is gone before the slices are made, which then take its
+    memory.
+
+    Args:
+        head: The frame's text up to the bracket that opens its events.
+        texts: The serialised events in order, one or several to a
+            text (those joined with ``", "`` as the texts are here).
+        tail: The frame's text from the bracket that closes its events.
+    """
+    if not texts:
+        return f"{head}{tail}"
+    text = _joined(head, texts, tail)
+    if len(text) <= PART_CHARS:
+        return text
+    whole = Transcript(text)
+    del text
+    ident = next(_transcript_ids)
+    groups = list(itertools.pairwise([0, *_group_ends(texts)]))
+    # The frame itself carries the last group where the two fit a part.
+    closing = f'{tail[:-1]}, "sliced": {ident}}}'
+    frame = _joined(head, texts[groups[-1][0]:], closing)
+    if len(frame) <= PART_CHARS:
+        del groups[-1]
+    else:
+        frame = f"{head}{closing}"
+    opening = f'{{"type": "slice", "id": {ident}, "events": ['
+    whole.slices = [_joined(opening, texts[start:end], "]}") for start, end in groups]
+    whole.slices.append(frame)
+    return whole
+
+
+def _frame_ends(frame: dict[str, Any]) -> tuple[str, str]:
+    """Return what ``json.dumps(frame)`` has before the first of its ``events``, and after the last.
+
+    Args:
+        frame: A frame with an ``events`` key.
+    """
+    keys = list(frame)
+    at = keys.index("events")
+    head = json.dumps({key: frame[key] for key in keys[:at]})[:-1]
+    tail = json.dumps({key: frame[key] for key in keys[at + 1:]})[1:]
+    return f'{head}{", " if at else ""}"events": [', f']{"" if tail == "}" else ", "}{tail}'
+
+
+_RUN_EVENTS = 8
+"""Events serialised by one ``json.dumps`` call at most (:func:`_dumped_runs`)."""
+
+_RUN_CHARS = SLICE_CHARS // 4
+"""Characters one such call aims at where the events are long: several runs fill a slice."""
+
+
+def _event_runs(events: list[Any]) -> list[str]:
+    """Return the text of *events* as ``json.dumps`` writes them in a list, a few events to a text.
+
+    An event that holds its text
+    (:class:`~kiss.agents.sorcar.event_text.SerialisedEvent`) is not
+    serialised again: the text is its own.  The events between two
+    of those are serialised here (:func:`_dumped_runs`).
+    """
+    runs: list[str] = []
+    start = 0  # of the events that follow the last text taken
+    for at, event in enumerate(events):
+        text = event.text if type(event) is SerialisedEvent else ""
+        if text:
+            if start < at:
+                runs += _dumped_runs(events[start:at])
+            runs.append(text)
+            start = at + 1
+    return runs + _dumped_runs(events[start:])
+
+
+def _dumped_runs(events: list[Any]) -> list[str]:
+    """Serialise *events* as ``json.dumps`` writes them in a list, a few events to a text.
+
+    A call for each event would double the cost of serialising a
+    transcript of small events (the call costs what a kilobyte of
+    text does).  A run that comes out longer than a slice is
+    serialised again event by event, so that only an event longer
+    than a slice makes a slice longer than a part; the next run then
+    takes as many events of that size as make :data:`_RUN_CHARS`, so
+    that a transcript of long events is not serialised twice.
+    """
+    runs: list[str] = []
+    start, count = 0, _RUN_EVENTS
+    while start < len(events):
+        run = events[start:start + count]
+        text = json.dumps(run)[1:-1]
+        if len(text) <= SLICE_CHARS or len(run) == 1:
+            runs.append(text)
+        else:
+            runs.extend(map(json.dumps, run))
+        start += len(run)
+        count = max(1, min(_RUN_EVENTS, _RUN_CHARS * len(run) // len(text)))
+    return runs
+
+
+def _group_ends(texts: list[str]) -> list[int]:
+    """Return where each group of the serialised events *texts* (at least one) ends.
+
+    A group is what one slice carries: its texts, joined, are of at
+    most :data:`SLICE_CHARS` characters; a text longer than that is a
+    group of its own.  A group's end is the index after its last text.
+    """
+    ends = []
+    size = -2  # of the group so far, joined: negative while it has no text
+    for at, text in enumerate(texts):
+        if size + 2 + len(text) > SLICE_CHARS and size >= 0:
+            ends.append(at)
+            size = -2
+        size += 2 + len(text)
+    return [*ends, len(texts)]
+
+
+@dataclass(frozen=True)
+class EventTexts:
+    """The events of a transcript as a relay holds them: their text, slice by slice.
+
+    A relay hands a frame on as text and reads only its other keys
+    (:meth:`FrameJoiner.feed` with the frame's text passed).  The
+    events of a transcript it gathers are therefore not kept decoded:
+    megabytes of objects, gathered over the many frames of a
+    transfer, are what the garbage collector walks again and again.
+    :func:`frame_text` puts the frame's text together from these
+    texts; ``json.dumps`` refuses the frame, which is then serialised
+    that way or not at all.
+
+    Attributes:
+        groups: The serialised events of each slice, joined with
+            ``", "`` as ``json.dumps`` joins them in a list.
+    """
+
+    groups: list[str]
+
+
+def frame_text(frame: dict[str, Any]) -> str:
+    """Return ``json.dumps(frame)``, as a :class:`Transcript` when its ``events`` make it long.
+
+    The text of a frame with a list of ``events`` is put together from
+    the texts of its events, which are what ``json.dumps`` writes for
+    them inside the frame: the same characters, and the events that
+    fit a slice are known without a second pass.  An event that a
+    replay measured holds its text already
+    (:class:`~kiss.agents.sorcar.event_text.SerialisedEvent`), and so
+    does a frame that a relay gathered (:class:`EventTexts`).
+
+    Args:
+        frame: The frame to serialise.
+
+    Returns:
+        The frame's text; a :class:`Transcript` when the frame has
+        events and the text is longer than :data:`PART_CHARS`.
+    """
+    events = frame.get("events")
+    if isinstance(events, EventTexts):
+        texts = events.groups
+    elif isinstance(events, list) and events:
+        texts = _event_runs(events)
+    else:
+        return json.dumps(frame)
+    head, tail = _frame_ends(frame)
+    return _transcript(head, texts, tail)
+
+
 class FrameJoiner:
-    """Join the parts of a big frame (:func:`frame_parts`) as a receiver reads them.
+    """Join the parts and the slices of a big frame as a receiver reads them.
 
     One per connection: the daemon sends one endpoint's frames one
-    after the other, so the parts of a frame are never interleaved
-    with another frame's.  A part whose ``seq`` is not the next one
-    expected (the start of the sequence was read and discarded before
-    this joiner looked, as :meth:`MachineLink._drain_buffered` does)
-    is dropped with what was gathered, until the next ``seq`` 0.
+    after the other, so the parts of a frame (:func:`frame_parts`) are
+    never interleaved with another frame's.  A part whose ``seq`` is
+    not the next one expected (the start of the sequence was read and
+    discarded before this joiner looked, as
+    :meth:`MachineLink._drain_buffered` does) is dropped with what was
+    gathered, until the next ``seq`` 0.
+
+    The slices of a transcript (:class:`Transcript`), which only a
+    receiver that said ``slices`` is sent, are gathered behind that:
+    each slice may itself come in parts.  The slices gathered of one
+    transcript are dropped when a slice of another comes (the sender
+    gave the first up), and so is a ``sliced`` frame whose slices
+    were not gathered.
     """
 
     def __init__(self) -> None:
-        """Start with no part gathered."""
+        """Start with no part and no slice gathered."""
         self._parts: list[str] = []
+        self._sliced: object = None  # the id of the transcript whose slices are gathered
+        # Its events so far; for a caller that passes text, their text slice by slice.
+        self._gathered: list[Any] = []
 
     def feed(self, msg: object, text: str = "") -> tuple[object, str] | None:
         """Return the frame *msg* (decoded from *text*) completes, or ``None``.
 
         An ordinary frame is returned as it came; a ``part`` is kept
         and ``None`` returned until the last part of its frame, which
-        yields the joined frame (decoded, and its text).
+        yields the joined frame (decoded, and its text).  A ``slice``
+        (whole, or joined from its parts) is kept likewise until the
+        ``sliced`` frame it belongs to, which yields the frame with
+        all its events and without that key: what a receiver that
+        takes no slices is sent.  A caller that passes *text* (a
+        relay) is given that frame's text instead, as
+        :func:`frame_text` returns it: the frame can go on to that
+        caller's own clients in slices, and the frame decoded for it
+        holds its events as text only (:class:`EventTexts`).
 
         Args:
             msg: The decoded frame.
@@ -654,7 +991,7 @@ class FrameJoiner:
             ValueError: When the joined text is not JSON.
         """
         if not (isinstance(msg, dict) and msg.get("type") == "part"):
-            return msg, text
+            return self._gather(msg, text, bool(text))
         if msg.get("seq") != len(self._parts):
             self._parts.clear()
             if msg.get("seq") != 0:
@@ -664,4 +1001,74 @@ class FrameJoiner:
             return None
         whole = "".join(self._parts)
         self._parts.clear()
-        return json.loads(whole), whole
+        return self._gather(json.loads(whole), whole, bool(text))
+
+    def _gather(self, msg: object, text: str, passed: bool) -> tuple[object, str] | None:
+        """Return the whole frame *msg*; ``None`` for a slice and for a frame that lost its slices.
+
+        For a caller that *passed* the text of its frames the events
+        of a transcript are kept as text only, serialised anew slice
+        by slice: what that caller sends on is the frame it was given,
+        whatever the text that came held.
+        """
+        if not isinstance(msg, dict) or (msg.get("type") != "slice" and "sliced" not in msg):
+            return msg, text
+        final = msg.get("type") != "slice"
+        ident = msg.pop("sliced") if final else msg.get("id")
+        if ident != self._sliced:
+            self._sliced, self._gathered = (None if final else ident), []
+            if final:
+                return None
+        events = msg.get("events")
+        if isinstance(events, list) and events:
+            if passed:
+                self._gathered.append(json.dumps(events)[1:-1])
+            else:
+                self._gathered.extend(events)
+        if not final:
+            return None
+        msg["events"] = EventTexts(self._gathered) if passed else self._gathered
+        self._sliced, self._gathered = None, []
+        return msg, frame_text(msg) if passed else ""
+
+
+BUNDLE_HEAD = '{"type": "bundle"}\n'
+"""What a frame that carries several frames starts with (:func:`bundle_frame`)."""
+
+BUNDLE_CHARS = PART_CHARS - len(BUNDLE_HEAD)
+"""Characters of frames in one bundle at most, the line breaks between them included.
+
+A bundle is never bigger than a part, so it is never sent in parts.
+"""
+
+
+def bundle_frame(frames: list[str]) -> str:
+    """Return the one frame that carries *frames* to a client that takes bundles.
+
+    Frames that queued for a client while the daemon was busy go out
+    as one: the head line ``{"type": "bundle"}``, then the frames, one
+    per line, in the order they were queued.  The receiver handles
+    each line as the frame it is (:func:`bundle_frames`, the webapp's
+    ``transport.js``).  A frame serialised with ``json.dumps`` has no
+    line break in it; one that has travels alone.  Only a client that
+    named ``bundle`` in its ``auth`` frame is sent one.
+
+    Args:
+        frames: The frames, each serialised with ``json.dumps``.
+    """
+    return BUNDLE_HEAD + "\n".join(frames)
+
+
+def bundle_frames(frame: str | bytes) -> Sequence[str | bytes]:
+    """Return the frames the received *frame* carries.
+
+    Args:
+        frame: A frame as it came off the wire.
+
+    Returns:
+        The lines after the head of a bundle (:func:`bundle_frame`), in
+        order; any other frame (a binary one is no bundle) alone.
+    """
+    if isinstance(frame, str) and frame.startswith(BUNDLE_HEAD):
+        return frame[len(BUNDLE_HEAD):].split("\n")
+    return (frame,)

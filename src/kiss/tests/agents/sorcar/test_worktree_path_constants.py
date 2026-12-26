@@ -21,6 +21,7 @@ Real git repositories, real ``git worktree add`` subprocesses, real files,
 and a real headless Chromium.  No mocks, patches or doubles.
 """
 
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -57,8 +58,11 @@ def _worktree_path(repo: Path, slug: str) -> Path:
 
 @pytest.fixture
 def repo_with_worktree(tmp_path):
-    """A real git repo with a real live worktree under the canonical layout."""
-    repo = tmp_path / "repo"
+    """A real git repo with a real live worktree under the canonical layout.
+
+    The repo's folder name has a space: every Bash target is quoted.
+    """
+    repo = tmp_path / "my repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.email", "test@example.com")
@@ -85,7 +89,7 @@ def test_bash_refuses_a_parent_repo_path(repo_with_worktree):
     """F1: Bash refuses to mutate the user's main checkout."""
     repo, wt = repo_with_worktree
     tools = UsefulTools(work_dir=str(wt))
-    result = tools.Bash(f"echo x > {repo.as_posix()}/leaked.txt", "leak")
+    result = tools.Bash(f"echo x > {shlex.quote((repo / 'leaked.txt').as_posix())}", "leak")
     assert "outside the active worktree" in result
     assert not (repo / "leaked.txt").exists()
 
@@ -94,7 +98,7 @@ def test_bash_allows_a_worktree_path(repo_with_worktree):
     """F1: the guard does not block legitimate writes inside the worktree."""
     repo, wt = repo_with_worktree
     tools = UsefulTools(work_dir=str(wt))
-    tools.Bash(f"echo x > {wt.as_posix()}/inside.txt", "inside")
+    tools.Bash(f"echo x > {shlex.quote((wt / 'inside.txt').as_posix())}", "inside")
     assert (wt / "inside.txt").is_file()
     assert not (repo / "inside.txt").exists()
 
@@ -110,7 +114,7 @@ def test_read_falls_back_when_the_worktree_is_gone(repo_with_worktree):
 @pytest.fixture
 def stale_worktree(tmp_path):
     """A repo whose worktree was created and then torn down (post-merge)."""
-    repo = tmp_path / "repo"
+    repo = tmp_path / "my repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.email", "test@example.com")
@@ -139,7 +143,9 @@ def test_bash_from_a_stale_worktree_runs_in_the_parent_repo(stale_worktree):
     repo, wt = stale_worktree
     tools = UsefulTools(work_dir=str(wt))
     assert Path(tools.Bash(_PWD, "where am i").strip()) == repo
-    result = tools.Bash(f"echo x > {repo.as_posix()}/allowed.txt", "write to parent")
+    result = tools.Bash(
+        f"echo x > {shlex.quote((repo / 'allowed.txt').as_posix())}", "write to parent"
+    )
     assert "outside the active worktree" not in result
     assert (repo / "allowed.txt").is_file()
 
@@ -153,7 +159,7 @@ def test_plain_work_dir_is_never_remapped_or_refused(tmp_path):
     assert "Successfully wrote" in tools.Write(str(target), "hi")
     assert target.read_text(encoding="utf-8") == "hi"
     assert "outside the active worktree" not in tools.Bash(
-        f"echo ok > {tmp_path.as_posix()}/plain_ok.txt", "write",
+        f"echo ok > {shlex.quote((tmp_path / 'plain_ok.txt').as_posix())}", "write",
     )
     assert (tmp_path / "plain_ok.txt").is_file()
 

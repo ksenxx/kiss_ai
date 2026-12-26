@@ -44,34 +44,41 @@ class TestStopAsyncTunnelStopOffLoop(unittest.IsolatedAsyncioTestCase):
         )
         server._agent_server.use_private_tab_registry(tmp_dir / "tabs.json")
         server._loop = asyncio.get_running_loop()
-        # The child prints "ready" only AFTER ignoring SIGTERM, so
+        # The child creates its ready marker only AFTER ignoring SIGTERM, so
         # stop_async's terminate() is guaranteed to hit a child that
         # ignores it (otherwise the 5 s blocking wait under test may
         # never be exercised and the test passes vacuously).  Windows
         # cannot ignore terminate(); there the test still checks that
         # the tunnel child is reaped without the loop stalling.  The
         # base interpreter is used because a venv's python.exe is a
-        # launcher whose pid is not the interpreter's.
+        # launcher whose pid is not the interpreter's.  The marker is
+        # awaited asynchronously with a deadline, so a child that stalls
+        # at startup fails the test instead of blocking the loop.
+        ready = tmp_dir / "ready"
         proc = subprocess.Popen(
             [
                 getattr(sys, "_base_executable", sys.executable), "-c",
                 "import signal, sys, time\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-                "print('ready', flush=True)\n"
+                "open(sys.argv[1], 'w').close()\n"
                 "time.sleep(120)\n",
+                str(ready),
             ],
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             text=True,
         )
         self.addCleanup(self._reap, proc)
-        assert proc.stdout is not None
-        self.assertEqual(proc.stdout.readline().strip(), "ready")
-        proc.stdout.close()
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            self.assertIsNone(proc.poll(), "tunnel stand-in exited before it was ready")
+            self.assertLess(time.monotonic(), deadline, "tunnel stand-in never got ready")
+            await asyncio.sleep(0.02)
         server._tunnel_proc = proc
 
         stalls: list[float] = []
         stop_ticking = asyncio.Event()
+        first_tick = asyncio.Event()
 
         async def heartbeat() -> None:
             last = time.monotonic()
@@ -80,13 +87,15 @@ class TestStopAsyncTunnelStopOffLoop(unittest.IsolatedAsyncioTestCase):
                 now = time.monotonic()
                 stalls.append(now - last)
                 last = now
+                first_tick.set()
 
         ticker = asyncio.create_task(heartbeat())
         try:
-            await server.stop_async()
+            await asyncio.wait_for(first_tick.wait(), 10)
+            await asyncio.wait_for(server.stop_async(), 30)
         finally:
             stop_ticking.set()
-            await ticker
+            await asyncio.wait_for(ticker, 5)
 
         self.assertIsNotNone(proc.poll(), "tunnel child must be killed")
         self.assertIsNone(server._tunnel_proc)

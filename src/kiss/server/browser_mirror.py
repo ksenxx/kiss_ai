@@ -53,12 +53,20 @@ from kiss.server.frame_flow import FrameFlow
 logger = logging.getLogger(__name__)
 
 _ATTACH_INTERVAL = 2.0
+# How long what a viewer asked of a tab before it was let go may still
+# run: a browser that has stopped answering spends up to a command's
+# whole timeout on each, and the detach waits behind them all.
+_DRAIN_TIMEOUT = 2.0
 _DRAW_INTERVAL = 0.25
 # The screenshot that makes a browser draw a tab it does not show: of
 # the whole view (a clipped one draws the page at the clip's size), and
 # as cheap to encode and to carry as a picture gets, for it is not
 # looked at.
 _DRAW_PARAMS = {"format": "jpeg", "quality": 1, "optimizeForSpeed": True}
+
+
+class _DroppedError(MirrorError):
+    """A call asked of a tab nobody had watched for ``_DRAIN_TIMEOUT`` seconds was not made."""
 
 
 class MirroredTab:
@@ -118,6 +126,10 @@ class MirroredTab:
         self._syncing = asyncio.Lock()
         self._attached = False
         self._ended = False
+        # While nobody watches the tab (the last viewer left, or the mirror
+        # ended), the time.monotonic() until which the calls asked for before
+        # still run; those not started by then are dropped.  None while watched.
+        self._drain_by: float | None = None
         # The newest frame not sent on yet, with the number the browser gave it.
         self._pending: tuple[dict[str, Any], int] | None = None
         # The picture of the newest frame kept since the screencast started.
@@ -145,6 +157,7 @@ class MirroredTab:
             # With _sync's lines, the log says of a tab without a picture how far it got.
             logger.info("browser mirror: %s is shown by %s", self.tab_id, conn_id)
         self._viewers[conn_id] = (width, height)
+        self._drain_by = None
         await self._sync()
 
     async def hide(self, conn_id: str) -> None:
@@ -156,6 +169,8 @@ class MirroredTab:
         """
         self._flow.forget(conn_id)
         if self._viewers.pop(conn_id, None) is not None:
+            if not self._viewers:
+                self._start_draining()
             await self._sync()
 
     def acked(self, conn_id: str) -> None:
@@ -195,9 +210,7 @@ class MirroredTab:
             MirrorError: Nobody watches the tab, so its session is not
                 attached; or the session did not run the command.
         """
-        if not self._attached:
-            raise MirrorError("The browser of this tab is attached only while the tab is shown.")
-        return await self._run(self._session.send, method, params)
+        return await self._run_attached(self._session.send, method, params)
 
     def post(self, method: str, params: dict[str, Any]) -> None:
         """Run one DevTools command on the tab without waiting for it; a failure is logged.
@@ -221,11 +234,7 @@ class MirroredTab:
         """
         try:
             if action in ("back", "forward"):
-                history = await self.call("Page.getNavigationHistory", {})
-                entries = history["entries"]
-                at = history["currentIndex"] + (1 if action == "forward" else -1)
-                if 0 <= at < len(entries):
-                    await self.call("Page.navigateToHistoryEntry", {"entryId": entries[at]["id"]})
+                await self._run_attached(self._step_history, 1 if action == "forward" else -1)
             elif action == "reload":
                 await self.call("Page.reload", {})
             else:
@@ -279,6 +288,7 @@ class MirroredTab:
         """
         self._ended = True
         self._attached = False
+        self._start_draining()
         self._stop_casting()
         self._cancel_attach_later()
         self._flow.close()
@@ -293,6 +303,43 @@ class MirroredTab:
     def _run[T](self, call: Callable[..., T], *args: Any) -> asyncio.Future[T]:
         """Have the tab's thread make a blocking *call* of the session, after the ones before."""
         return self._loop.run_in_executor(self._worker, call, *args)
+
+    async def _run_attached[T](self, call: Callable[..., T], *args: Any) -> T:
+        """:meth:`_run` *call*, which uses the session; see :meth:`call` for the MirrorError."""
+        if not self._attached:
+            raise MirrorError("The browser of this tab is attached only while the tab is shown.")
+        return await self._run(self._unless_let_go, call, *args)
+
+    def _start_draining(self) -> None:
+        """Nobody watches the tab: give what it was asked ``_DRAIN_TIMEOUT`` seconds more, once."""
+        if self._drain_by is None:
+            self._drain_by = time.monotonic() + _DRAIN_TIMEOUT
+
+    def _unless_let_go[T](self, call: Callable[..., T], *args: Any) -> T:
+        """On the tab's thread: make *call*, unless nobody has watched the tab for too long.
+
+        What was asked before the last viewer left (the text typed
+        last) still reaches the tab for ``_DRAIN_TIMEOUT`` seconds;
+        past that it is dropped, so the detach queued behind it comes
+        soon, a screencast restart of a resize just before included.
+        """
+        drain_by = self._drain_by
+        if drain_by is not None and time.monotonic() > drain_by:
+            raise _DroppedError("Nobody watched this tab any more when this was to be done.")
+        return call(*args)
+
+    def _step_history(self, step: int) -> None:
+        """On the tab's thread: go *step* entries through the tab's history, if it has them.
+
+        The entry is looked up and gone to in one call, so a command
+        asked for meanwhile (another address to load, a second Back)
+        runs after both: it cannot land between them and be undone.
+        """
+        history = self._session.send("Page.getNavigationHistory", {})
+        entries = history["entries"]
+        at = history["currentIndex"] + step
+        if 0 <= at < len(entries):
+            self._session.send("Page.navigateToHistoryEntry", {"entryId": entries[at]["id"]})
 
     async def _call_quietly(self, method: str, params: dict[str, Any]) -> None:
         try:
@@ -349,8 +396,14 @@ class MirroredTab:
                 )
             except TabGoneError as exc:
                 self._on_detached(self, str(exc))
+            except _DroppedError:
+                # Late, not refused: a viewer back meanwhile has its own
+                # sync queued behind this one, which attaches again.
+                await self._let_go()
             except MirrorError as exc:
                 await self._let_go()
+                if not self._viewers:
+                    return  # they left meanwhile: nothing was refused to anybody
                 if str(exc) != self._refusal:  # in the log once, not at every try
                     logger.info("browser mirror: %s is not attached: %s", self.tab_id, exc)
                 self._refusal = str(exc)

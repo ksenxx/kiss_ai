@@ -16,11 +16,19 @@ from __future__ import annotations
 
 from typing import Any
 
+from kiss.core import config as config_module
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 
 class ConfigReplyShapeTest(TwoClientHarness):
     """Both config replies carry ``config``, ``apiKeys`` and ``machine``."""
+
+    def setUp(self) -> None:
+        # The saveConfig below applies its budget to the process-wide
+        # default config: restore the value it had before the daemon started.
+        default = config_module.DEFAULT_CONFIG
+        self.addCleanup(setattr, default, "max_budget", default.max_budget)
+        super().setUp()
 
     def _reply(self, client: Client, cmd: dict[str, Any]) -> dict[str, Any]:
         before = len(client.of_type("configData"))

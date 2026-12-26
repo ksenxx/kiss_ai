@@ -30,6 +30,7 @@ import html
 import json
 import re
 import threading
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -109,6 +110,7 @@ class GoogleServer(RecordingServer):
         }
         self.auth_requests: list[dict[str, str]] = []
         self.codes: dict[str, dict[str, str]] = {}
+        self.codes_issued = 0
         self.access_tokens: dict[str, set[str]] = {}
         self.refresh_tokens: dict[str, set[str]] = {}
         self.sign_ins = 0
@@ -176,7 +178,10 @@ class _GoogleHandler(RecordingHandler):
         answer = {"state": asked.get("state", "")}
         if query.get("choice") == "allow":
             with self.google.lock:
-                code = f"code-{len(self.google.codes) + 1}"
+                # A count of its own: the number of codes not yet exchanged
+                # repeats once one is, and would overwrite a pending code.
+                self.google.codes_issued += 1
+                code = f"code-{self.google.codes_issued}"
                 self.google.codes[code] = asked
             answer["code"] = code
         else:
@@ -240,10 +245,13 @@ class _GoogleHandler(RecordingHandler):
         presented = form.get("refresh_token", "")
         if self.google.refresh_status != 200 and self.google.refresh_status != 400:
             self._json(self.google.refresh_status, {"error": "backend_error"})
-        elif self.google.refresh_status == 400 or presented not in self.google.refresh_tokens:
-            self._token_error("invalid_grant", "Token has been expired or revoked.")
-        else:
-            with self.google.lock:
+            return
+        # The check and the use of the grant are one step: two refreshes that
+        # present one rotating token at once must not both pass the check.
+        body: dict[str, Any] = {}  # what a valid grant is answered with
+        with self.google.lock:
+            valid = self.google.refresh_status == 200 and presented in self.google.refresh_tokens
+            if valid:
                 self.google.refreshes += 1
                 access = f"{TOKEN}-{self.google.refreshes}"
                 granted = self.google.access_tokens[access] = self.google.refresh_tokens[presented]
@@ -257,7 +265,10 @@ class _GoogleHandler(RecordingHandler):
                     del self.google.refresh_tokens[presented]
                     self.google.refresh_tokens[rotated] = granted
                     body["refresh_token"] = rotated
+        if valid:
             self._json(200, body)
+        else:
+            self._token_error("invalid_grant", "Token has been expired or revoked.")
 
 
 def approve(google: GoogleServer, started: dict[str, Any], choice: str = "allow") -> None:
@@ -308,3 +319,21 @@ def sign_in(google: GoogleServer, service: str) -> None:
 def read_json(path: Any) -> dict[str, Any]:
     """Return the JSON object stored at *path*."""
     return dict(json.loads(path.read_text()))
+
+
+def oauth_record(service: str) -> Path:
+    """Return the file that records *service*'s sign-in."""
+    return _google_oauth.service_dir(service) / "oauth.json"
+
+
+def update_record(service: str, **fields: Any) -> None:
+    """Overwrite *fields* of *service*'s stored sign-in, as time or another process would."""
+    record = oauth_record(service)
+    record.write_text(json.dumps({**read_json(record), **fields}))
+
+
+def assert_tool_errors(results: list[str], contains: str = "") -> None:
+    """Assert every tool answer of *results* is ``ok: false`` with an error holding *contains*."""
+    for raw in results:
+        result = json.loads(raw)
+        assert result["ok"] is False and result["error"] and contains in result["error"], raw

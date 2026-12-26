@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import functools
 import itertools
-import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -43,31 +42,14 @@ from kiss.tests.conftest import (
     goto_retrying_network_change,
     reload_retrying_network_change,
 )
-from kiss.tests.webapp.test_remote_model_dropdown_mobile import (
-    _start_live_server,
-)
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
 
 
 @pytest.fixture
 def base_url(tmp_path: Path) -> Iterator[str]:
     """The production RemoteAccessServer on an ephemeral port."""
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server, args=(tmp_path, ready, done, state), daemon=True
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        error = state.get("error")
-        if isinstance(error, BaseException):
-            raise AssertionError("RemoteAccessServer startup failed") from error
-        yield f"https://127.0.0.1:{state['port']}/"
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
+    with live_remote_server(tmp_path) as port:
+        yield f"https://127.0.0.1:{port}/"
 
 
 #: Gives the app's service-worker registration a second to settle: on a

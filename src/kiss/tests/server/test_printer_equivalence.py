@@ -75,10 +75,9 @@ class _RecordingBrowserPrinter(JsonPrinter):
         self.events: list[dict[str, Any]] = []
 
     def broadcast(self, event: dict[str, Any]) -> None:
-        """Capture the event in ``self.events`` and record it for the tab."""
+        """Capture a copy of the event in ``self.events``."""
         with self._lock:
             self.events.append(dict(event))
-            self._record_event(event)
 
 
 @dataclass

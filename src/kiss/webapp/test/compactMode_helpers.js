@@ -135,6 +135,25 @@ function tool(page, n, tabId) {
   send(page.win, {type: 'tool_result', name: 'Read', content: 'data', tabId: id});
 }
 
+/** An event of the running task that tells its id, as the daemon's do. */
+function named(page, taskId, tabId) {
+  send(page.win, {
+    type: 'tool_call',
+    name: 'Read',
+    path: 'named.txt',
+    tabId: tabId || page.tabId,
+    taskId,
+  });
+}
+
+/** Hide the page (its browser tab is in the background), or show it again. */
+function setHidden(page, hidden) {
+  Object.defineProperty(page.win.document, 'hidden', {
+    configurable: true,
+    get: () => hidden,
+  });
+}
+
 /** The agent's `ask_user_question` call *callId*: "Which branch?". */
 function askCall(page, callId) {
   send(page.win, {
@@ -232,6 +251,17 @@ function running(page) {
 }
 
 /**
+ * Whether the task of the transcript on screen gave its result with
+ * compact mode on: the transcript reads as over from there.
+ */
+function answered(page) {
+  return (
+    page.win.document.body.classList.contains('compact-mode-on') &&
+    !!page.O.querySelector(':scope > .rc:not(.rc-continue)')
+  );
+}
+
+/**
  * The parts of the transcript on screen that are in sight, but the
  * lines of the chat.  Where those stand is checked here.  With the
  * Live card: the Task Info line, the Timeline line and, only in a
@@ -242,9 +272,10 @@ function running(page) {
  * before the lines).  Without the card: the Task
  * Info line right after the task's Trajectory panel, or after the
  * task's text in a transcript without one (none while a file is
- * shown in the place of the chat); a task that is over has the
- * Timeline line after it and, if it made a picture, the Artifacts
- * line, and a task that runs has neither.  The tests of the lines
+ * shown in the place of the chat); a task that is over, or that gave
+ * its result with the mode on, has the Timeline line after it and,
+ * if it made a picture, the Artifacts line, and a task that runs has
+ * neither.  The tests of the lines
  * themselves are in chatLines.test.js and at the end of
  * compactMode.test.js.
  */
@@ -288,7 +319,7 @@ function inSight(page) {
       !!anchor &&
       !page.win.document.body.classList.contains('content-tab-open');
     let stand = [];
-    if (shown) stand = running(page) ? ['#task-info'] : want;
+    if (shown) stand = running(page) && !answered(page) ? ['#task-info'] : want;
     assert.deepStrictEqual(
       lines.map(lineName),
       stand,
@@ -346,6 +377,8 @@ module.exports = {
   finishTask,
   advance,
   tool,
+  named,
+  setHidden,
   askCall,
   ask,
   askDone,

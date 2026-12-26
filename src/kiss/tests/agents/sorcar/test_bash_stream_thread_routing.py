@@ -39,9 +39,6 @@ from kiss.agents.sorcar.useful_tools import UsefulTools
 class BashStreamTaskRoutingTest(unittest.TestCase):
     """Bash streamed output must be attributed to the calling task."""
 
-    TASK_ID = "task-42"
-
-
     def test_stream_callback_runs_on_the_calling_thread(self) -> None:
         """``stream_callback`` must run on the thread that called Bash.
 
@@ -50,12 +47,12 @@ class BashStreamTaskRoutingTest(unittest.TestCase):
         from an internal reader thread silently detaches the output
         from the task.
         """
-        callback_threads: set[str] = set()
+        callback_threads: set[threading.Thread] = set()
         lock = threading.Lock()
 
         def _stream(text: str) -> None:
             with lock:
-                callback_threads.add(threading.current_thread().name)
+                callback_threads.add(threading.current_thread())
 
         tools = UsefulTools(stream_callback=_stream)
         result = tools.Bash(
@@ -66,7 +63,7 @@ class BashStreamTaskRoutingTest(unittest.TestCase):
         self.assertIn("one", result)
         self.assertEqual(
             callback_threads,
-            {threading.current_thread().name},
+            {threading.current_thread()},
             "stream_callback ran on a different thread than the Bash caller",
         )
 

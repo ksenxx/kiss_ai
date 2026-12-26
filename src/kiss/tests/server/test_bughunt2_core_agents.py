@@ -28,14 +28,15 @@ temp directory.
 from __future__ import annotations
 
 import json
-import shutil
 import tempfile
 import threading
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import kiss.agents.sorcar.persistence as th
+import pytest
+
 from kiss.server import agent_state
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
@@ -113,22 +114,29 @@ class _SetModelHandler(BaseHTTPRequestHandler):
 
 
 class TestSetModelSwapsLiveModel:
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt2-setmodel-")
-        self.saved = redirect_persistence(self.tmpdir)
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _SetModelHandler)
-        self.srv.request_models = []  # type: ignore[attr-defined]
-        self.srv.state_lock = threading.Lock()  # type: ignore[attr-defined]
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.srv.server_port}/v1"
-        agent_state.agent_states.clear()
-
-    def teardown_method(self) -> None:
-        self.srv.shutdown()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        agent_state.agent_states.clear()
+    @pytest.fixture(autouse=True)
+    def _model_endpoint(self) -> Iterator[None]:
+        """Serve the scripted model under redirected persistence; undo every step that ran."""
+        with tempfile.TemporaryDirectory(prefix="kiss-bughunt2-setmodel-") as tmpdir:
+            self.tmpdir = tmpdir
+            saved = redirect_persistence(tmpdir)
+            try:
+                with ThreadingHTTPServer(("127.0.0.1", 0), _SetModelHandler) as srv:
+                    self.srv = srv
+                    srv.request_models = []  # type: ignore[attr-defined]
+                    srv.state_lock = threading.Lock()  # type: ignore[attr-defined]
+                    serving = threading.Thread(target=srv.serve_forever, daemon=True)
+                    serving.start()
+                    try:
+                        self.url = f"http://127.0.0.1:{srv.server_port}/v1"
+                        agent_state.agent_states.clear()
+                        yield
+                    finally:
+                        srv.shutdown()
+                        serving.join(timeout=10)
+            finally:
+                restore_persistence(saved)
+                agent_state.agent_states.clear()
 
     def test_next_llm_call_uses_swapped_model(self) -> None:
         """After the agent calls ``set_model('swapped-model')`` mid-run, the

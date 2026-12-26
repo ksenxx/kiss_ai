@@ -31,7 +31,14 @@ function testThinkingStartFlushesPendingBlock() {
 
   send(win, {type: 'thinking_start'});
   send(win, {type: 'thinking_delta', text: 'A'});
+  const framesOfA = frames.map(f => f.id);
+  assert.ok(framesOfA.length > 0, "A's text waits for a frame");
   send(win, {type: 'thinking_start'});
+  assert.deepStrictEqual(
+    frames.filter(f => framesOfA.includes(f.id)),
+    [],
+    "the next block cancels A's frame, which would paint its buffer",
+  );
   const thinks = O.querySelectorAll('.think');
   assert.strictEqual(thinks.length, 2, 'two thinking blocks expected');
   assert.strictEqual(
@@ -44,6 +51,11 @@ function testThinkingStartFlushesPendingBlock() {
   raf.run();
   assert.strictEqual(thinks[0].textContent, 'A', 'A stays in its block');
   assert.strictEqual(thinks[1].textContent, 'B', 'B lands in the new one');
+  // The frame after the draw is the tail sweep's, which reads sizes
+  // there; the frame of the block that was cut is not among them.
+  assert.strictEqual(frames.length, 1, 'only the tail sweep waits a frame');
+  raf.run();
+  assert.strictEqual(thinks[0].textContent, 'A', 'A stays in its block');
   assert.strictEqual(frames.length, 0, 'no frame may stay queued');
   win.close();
   console.log('  ok - thinking_start flushes the pending block');

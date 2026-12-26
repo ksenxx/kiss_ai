@@ -36,10 +36,9 @@ an ended sub-agent's spend included.
 from __future__ import annotations
 
 import threading
-import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
-from types import FrameType
 from typing import Any
 
 import pytest
@@ -55,7 +54,7 @@ from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.tests.agents.third_party_agents.muse_test_utils import wait_until
 from kiss.tests.agents.third_party_agents.recording_daemon import RecordingDaemon
 from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses, any_call, on_thread
 
 
 @pytest.fixture()
@@ -71,27 +70,30 @@ def daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Recordin
         stand_in.close()
 
 
-class _PauseAtFormat:
-    """Thread trace hook: park the first job thread that formats its result.
+def _waits_on(
+    condition: threading.Condition, called: threading.Event, frame_locals: dict[str, Any]
+) -> bool:
+    """Note a wait on *condition* and let it go on: a :class:`Pause` *matching*, via ``partial``."""
+    if frame_locals.get("self") is condition:
+        called.set()
+    return False
 
-    ``_finish_agent_job`` records a job's result right after
-    ``format_dispatch_result`` returns, so a thread parked at that call
-    has finished its dispatch (its spend is settled) but not yet
-    recorded its result.
-    """
 
-    def __init__(self) -> None:
-        self.parked = threading.Event()
-        self.release = threading.Event()
+def _catching(errors: list[BaseException], target: Callable[..., object], *args: Any) -> None:
+    """Thread target: call ``target(*args)``, keeping what it raised for the test to re-raise."""
+    try:
+        target(*args)
+    except BaseException as e:
+        errors.append(e)
 
-    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
-        if (
-            event == "call"
-            and frame.f_code is agent_dispatch.format_dispatch_result.__code__
-            and not self.parked.is_set()
-        ):
-            self.parked.set()
-            self.release.wait(30)
+
+def _end_jobs(parent: SorcarAgent) -> None:
+    """Join every live job of *parent*, and kill whatever is left even when a join fails."""
+    try:
+        for job in live_agent_jobs(parent):
+            assert agent_dispatch.join_agent_job(job, 30.0), job.job_id
+    finally:
+        agent_dispatch.kill_jobs_of(parent)
 
 
 def _parent() -> SorcarAgent:
@@ -108,26 +110,26 @@ def test_a_settling_job_is_counted_once_in_the_next_share(
 ) -> None:
     parent = _parent()
     run_agent = make_run_agent_tool(str(tmp_path), parent)
-    pause = _PauseAtFormat()
-    saved_trace = threading.gettrace()
-    threading.settrace(pause)
     try:
-        first = run_agent("first", DEFAULT_AGENT_PATH, max_budget="5", wait="false", timeout="60")
-        assert pause.parked.wait(30), first
-        (settling,) = live_agent_jobs(parent)
-        assert not settling.finished
-        assert parent._live_budget_used() == pytest.approx(4.9)
-        run_agent("second", DEFAULT_AGENT_PATH, wait="false", timeout="60")
-        assert wait_until(lambda: len(daemon.run_commands) == 2, 30.0), daemon.run_commands
-        # The first job holds nothing any more: its $4.90 is on the ledger,
-        # so the second gets half of the $5.10 left.
-        assert float(daemon.run_commands[1]["maxBudget"]) == pytest.approx(2.55)
+        # ``_finish_agent_job`` records a job's result right after
+        # ``format_dispatch_result`` returns: a thread held at that call has
+        # settled its spend but not yet recorded its result.
+        with Pause(agent_dispatch.format_dispatch_result.__code__, any_call) as pause:
+            first = run_agent(
+                "first", DEFAULT_AGENT_PATH, max_budget="5", wait="false", timeout="60"
+            )
+            assert pause.paused.wait(30), first
+            (settling,) = live_agent_jobs(parent)
+            assert not settling.finished
+            assert parent._live_budget_used() == pytest.approx(4.9)
+            run_agent("second", DEFAULT_AGENT_PATH, wait="false", timeout="60")
+            assert wait_until(lambda: len(daemon.run_commands) == 2, 30.0), daemon.run_commands
+            # The first job holds nothing any more: its $4.90 is on the ledger,
+            # so the second gets half of the $5.10 left.
+            assert float(daemon.run_commands[1]["maxBudget"]) == pytest.approx(2.55)
+        assert not pause.expired
     finally:
-        threading.settrace(saved_trace)  # type: ignore[arg-type]
-        pause.release.set()
-        for job in live_agent_jobs(parent):
-            assert agent_dispatch.join_agent_job(job, 30.0), job.job_id
-        agent_dispatch.kill_jobs_of(parent)
+        _end_jobs(parent)
 
 
 def test_a_share_resolved_during_a_settle_waits_for_the_spend(
@@ -147,24 +149,32 @@ def test_a_share_resolved_during_a_settle_waits_for_the_spend(
         target=run_agent, args=("second", DEFAULT_AGENT_PATH),
         kwargs={"wait": "false", "timeout": "60"}, name="second-call", daemon=True,
     )
+    share_waits = threading.Event()
+    held = Pause(sorcar_agent._attribute_sub_usage.__code__, any_call)
+    waiting = Pause(
+        threading.Condition.wait.__code__,
+        partial(_waits_on, agent_dispatch._JOB_SETTLED, share_waits),
+    )
     try:
-        with Pause(sorcar_agent._attribute_sub_usage.__code__, lambda _locals: True) as held:
+        with Pauses(held, waiting):
             run_agent("first", DEFAULT_AGENT_PATH, max_budget="5", wait="false", timeout="60")
             assert held.paused.wait(30), "the first job never banked its spend"
             (settling,) = live_agent_jobs(parent)
             assert settling.settling and settling.budget == pytest.approx(5.0)
             second.start()
-            assert wait_until(lambda: len(live_agent_jobs(parent)) == 2, 30.0)
-            time.sleep(1.0)  # the second job's thread has asked for its share by now
+            assert share_waits.wait(30), "the second job's share did not wait for the settle"
             assert len(daemon.run_commands) == 1, daemon.run_commands
+        assert not held.expired
         assert wait_until(lambda: len(daemon.run_commands) == 2, 30.0), daemon.run_commands
         assert float(daemon.run_commands[1]["maxBudget"]) == pytest.approx(2.55)
         assert not settling.settling and settling.budget is None
     finally:
-        second.join(60)
-        for job in live_agent_jobs(parent):
-            assert agent_dispatch.join_agent_job(job, 30.0), job.job_id
-        agent_dispatch.kill_jobs_of(parent)
+        try:
+            if second.ident is not None:  # started
+                second.join(60)
+                assert not second.is_alive(), "the second call did not return"
+        finally:
+            _end_jobs(parent)
 
 
 def test_a_review_holds_an_eighth_of_what_its_caller_and_ended_sub_agents_spent(
@@ -198,7 +208,7 @@ def test_a_review_holds_an_eighth_of_what_its_caller_and_ended_sub_agents_spent(
         budgets = [float(command["maxBudget"]) for command in daemon.run_commands]
         assert budgets == pytest.approx([10.0, 459.55, 10.725])
     finally:
-        agent_dispatch.kill_jobs_of(parent)
+        _end_jobs(parent)
 
 
 @pytest.fixture()
@@ -223,22 +233,32 @@ def test_a_settling_job_frees_the_registry_while_its_charge_flushes(history: Non
     task_id, _chat = persistence._add_task("caller of the settling job")
     job = agent_dispatch.new_agent_job("sorcar", {"timeout": 60.0, "budget": 5.0}, parent)
     result = TaskResult(text="done", success=True, cost=4.9, tokens=7, steps=1)
+    errors: list[BaseException] = []
     fold = threading.Thread(
-        target=agent_dispatch._attribute_dispatch_usage,
-        args=(parent, result, None, task_id, job), name="settling-fold", daemon=True,
+        target=_catching,
+        args=(errors, agent_dispatch._attribute_dispatch_usage, parent, result, None, task_id, job),
+        name="settling-fold", daemon=True,
     )
     listing = threading.Thread(
-        target=agent_dispatch.agent_jobs_of, args=(parent,), name="registry-reader", daemon=True,
+        target=_catching, args=(errors, agent_dispatch.agent_jobs_of, parent),
+        name="registry-reader", daemon=True,
     )
     flushing = persistence._flush_chat_events.__code__
-    with Pause(flushing, lambda _locals: threading.current_thread() is fold) as held:
-        fold.start()
-        assert held.paused.wait(30), "the charge never flushed the caller's events"
-        listing.start()
-        listing.join(5)
-        assert not listing.is_alive(), "the job registry is locked while the charge flushes"
-        assert job.settling and job.budget == pytest.approx(5.0)
-    fold.join(30)
-    assert not fold.is_alive(), "the fold did not finish"
+    try:
+        with Pause(flushing, partial(on_thread, fold)) as held:
+            fold.start()
+            assert held.paused.wait(30), "the charge never flushed the caller's events"
+            listing.start()
+            listing.join(5)
+            assert not listing.is_alive(), "the job registry is locked while the charge flushes"
+            assert job.settling and job.budget == pytest.approx(5.0)
+    finally:
+        # Both threads end before the ``history`` fixture closes their database.
+        for thread in (fold, listing):
+            if thread.ident is not None:
+                thread.join(30)
+    assert not fold.is_alive() and not listing.is_alive(), "a worker did not finish"
+    if errors:
+        raise errors[0]
     assert parent._live_budget_used() == pytest.approx(4.9)
     assert not job.settling and job.budget is None

@@ -58,7 +58,7 @@ def test_brand_module_reads_the_media_brand_file() -> None:
     assert PRODUCT_NAME == BRAND["product_name"]
     assert set(json.loads(BRAND_FILE.read_text(encoding="utf-8"))) <= set(DEFAULT_BRAND)
     assert DEFAULT_BRAND["product_name"] == "KISS Sorcar"
-    assert DEFAULT_BRAND["tagline"] == "Your SI assistant. Ask me anything!"
+    assert DEFAULT_BRAND["tagline"] == "When simplicity becomes your superpower"
 
 
 def test_load_brand_custom_partial_and_broken_files(tmp_path: Path) -> None:
@@ -149,15 +149,13 @@ def test_prompt_files_carry_placeholder_and_prompts_are_rendered() -> None:
 
 
 def test_remote_webapp_page_is_branded() -> None:
-    """The remote chat page carries the name, tagline, skin link and brand JSON."""
+    """The remote chat page carries the name, skin link and brand JSON, and no tagline."""
     page = web_server._build_html()
     assert f"<title>{html.escape(PRODUCT_NAME)}: " in page
     assert f"{PRODUCT_NAME} Server is starting ..." in page
-    assert f"<h2>Welcome to {PRODUCT_NAME}</h2>" in page
-    assert f"<p>{html.escape(BRAND['tagline'])}</p>" in page
-    if PRODUCT_NAME == DEFAULT_BRAND["product_name"]:
-        # The stock brand's welcome line, as the shipped brand file words it.
-        assert "<p>Your SI assistant. Ask me anything!</p>" in page
+    assert f'alt="{html.escape(PRODUCT_NAME)}"' in page
+    # The welcome page opens on its question, with no tagline over it.
+    assert html.escape(BRAND["tagline"]) not in page
     assert re.search(r'<link href="/media/brand\.css\?v=[0-9a-f]+" rel="stylesheet">', page)
     brand_json = re.search(r"window\.__BRAND__ = (\{.*?\});</script>", page)
     assert brand_json is not None
@@ -250,8 +248,8 @@ def test_custom_brand_json_rebrands_a_fresh_process(tmp_path: Path) -> None:
         f"print('Version: {__version__}' in SYSTEM_PROMPT)\n"
         "page = web_server._build_html()\n"
         "print('<title>Seamless Loop: ' in page)\n"
-        "print('Welcome to Seamless Loop</h2>' in page\n"
-        "      and 'SeamlessLabs&#x27; assistant.' in page)\n"
+        "print('alt=\"Seamless Loop\"' in page\n"
+        "      and 'SeamlessLabs&#x27; assistant.' not in page)\n"
         "print(tls_certs._CA_COMMON_NAME_PREFIX)\n"
     )
     # A minimal environment so no KISS_* variable or ~/.kiss of the test

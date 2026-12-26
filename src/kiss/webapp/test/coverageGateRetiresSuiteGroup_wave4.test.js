@@ -21,8 +21,11 @@
 // stayed in the temporary directory.  The process that now removes it
 // must end once it is done, whatever a NODE_OPTIONS preload left running
 // in it (PRELOAD).  A fourth runs it against a group that does not go away.
-// A fifth stops this test itself as run-all.js stops a suite (SIGKILL to
-// its process group, which runs no `finally`): the gate it was running, in
+// Another kills the gate after the guard saw a passing suite exit and
+// before the gate could act on it: the guard used to exit and leave the
+// group to the gate, so the worker lived on.  A last one stops this test
+// itself as run-all.js stops a suite (SIGKILL to its process group, which
+// runs no `finally`): the gate it was running, in
 // a session of its own, and the group of the fourth case, in a group of
 // its own, were out of that kill's reach and lived on (the gate until its
 // timeout, the group for five minutes); both must end with the test.
@@ -32,8 +35,8 @@
 // (prctl), so each orphaned process is adopted by the helper, which waits
 // for it and reports how it ended.  The helper never kills a process
 // group before it has the fates, so it cannot hide a leak.  The gate
-// helper is copied into a scratch directory with its 8 min timeout
-// lowered (the copy is the only knob).
+// runs the checked-in helper with its 8 min timeout lowered through
+// `runCovered`'s `timeoutMs`.
 //
 // Not reproducible end to end: `runCovered` skips the group kill when
 // spawnSync could not start the guard at all (pid 0, which as a process
@@ -56,10 +59,9 @@ if (process.platform !== 'linux') {
 }
 
 // The gate arms its timeout when it starts the guard, before the suite
-// has started node, spawned its worker and written its pid files (the
-// copy's constant is the only knob, so it cannot be armed once the suite
-// is ready): a run the suite did not start within it is repeated with
-// twice the timeout, up to MAX_TIMEOUT_MS, as `runTimedOutGate` does.
+// has started node, spawned its worker and written its pid files: a run
+// the suite did not start within it is repeated with twice the timeout,
+// up to MAX_TIMEOUT_MS, as `runTimedOutGate` does.
 const SHORT_TIMEOUT_MS = 2000;
 const MAX_TIMEOUT_MS = 16000;
 // Far longer than the helper needs to kill the gate mid-run.
@@ -70,9 +72,15 @@ const LONG_TIMEOUT_MS = 60000;
 // kill of this test's process group, the helper in it, does not reach a
 // session of its own.  With mode "kill" it SIGKILLs the gate's process group
 // once the worker's pid file exists, as run-all.js does to a gate it
-// stops.  Then it waits for each process in `names` (comma-separated)
-// whose pid the file of that name in `pid_dir` holds: "signal N"/"exit N"
-// is how it ended, "alive" that it still ran 3 s after the gate ended
+// stops.  Mode "pause" first SIGSTOPs the gate, lets the suite exit (the
+// file `go`) and waits for the guard to end, then SIGKILLs the gate's
+// group and leaves the dead gate unreaped (a zombie) while the cleanup
+// its guard started runs: "cleanup" in the output is "ended" when that
+// cleanup ended before the reap, "waited" when it was still waiting
+// after 10 s (for the reap: a zombie's pid still exists).  Then it
+// waits for each process in `names` (comma-separated) whose pid the
+// file of that name in `pid_dir` holds: "signal N"/"exit N" is how it
+// ended, "alive" that it still ran 3 s after the gate ended
 // (the helper then kills it), "not-ours" that it never became the
 // helper's child (its parent reaped it, or still runs).  Prints
 // {"status": <gate exit status>, "fates": {name: fate}} once every other
@@ -82,25 +90,62 @@ const SUBREAPER_HELPER = `
 import ctypes, json, os, signal, subprocess, sys, time
 node, gate, pid_dir, log, mode, names = sys.argv[1:7]
 libc = ctypes.CDLL(None)
-libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    sys.exit("prctl(PR_SET_CHILD_SUBREAPER) failed")
 helper = os.getpid()
 
 def die_with_helper():
-    libc.prctl(1, 9, 0, 0, 0)  # PR_SET_PDEATHSIG, SIGKILL
-    if os.getppid() != helper:  # the helper died before the prctl
+    # PR_SET_PDEATHSIG, SIGKILL; the helper may have died before the prctl
+    if libc.prctl(1, 9, 0, 0, 0) != 0 or os.getppid() != helper:
         os._exit(1)
+
+def wait_until(done):
+    deadline = time.monotonic() + 30
+    while not done() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+def ended(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except OSError:
+        return True
 
 with open(log, "w") as out:
     proc = subprocess.Popen(
         [node, gate], stdout=out, stderr=subprocess.STDOUT,
         start_new_session=True, preexec_fn=die_with_helper)
-if mode == "kill":
-    deadline = time.monotonic() + 30
-    while not os.path.exists(os.path.join(pid_dir, "worker")):
-        if time.monotonic() > deadline:
-            break
-        time.sleep(0.05)
+if mode in ("kill", "pause"):
+    wait_until(lambda: os.path.exists(os.path.join(pid_dir, "worker")))
+if mode == "pause":
+    os.kill(proc.pid, signal.SIGSTOP)
+    open(os.path.join(pid_dir, "go"), "w").close()
+    guard = int(open(os.path.join(pid_dir, "guard")).read())
+    wait_until(lambda: ended(guard))
+def cleanups():
+    found = []
+    for entry in os.listdir("/proc"):
+        try:
+            with open("/proc/%s/stat" % entry) as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            with open("/proc/%s/cmdline" % entry, "rb") as f:
+                cmd = f.read()
+        except (OSError, ValueError, IndexError):
+            continue
+        if ppid == helper and b"--cleanup" in cmd:
+            found.append(int(entry))
+    return found
+
+if mode in ("kill", "pause"):
     os.killpg(proc.pid, signal.SIGKILL)
+cleanup = None
+if mode == "pause":
+    wait_until(lambda: ended(proc.pid))
+    pending = cleanups()
+    deadline = time.monotonic() + 10
+    while not all(ended(pid) for pid in pending) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    cleanup = "ended" if pending and all(ended(pid) for pid in pending) else "waited"
 status = proc.wait(timeout=60)
 
 def fate(pid):
@@ -116,12 +161,9 @@ def fate(pid):
                 return "signal %d" % os.WTERMSIG(st)
             return "exit %d" % os.WEXITSTATUS(st)
         time.sleep(0.05)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    if not ours:
+    if not ours:  # never signal a pid that may be another process's by now
         return "not-ours"
+    os.kill(pid, signal.SIGKILL)  # an unreaped child of ours: still its pid
     os.waitpid(pid, 0)
     return "alive"
 
@@ -138,13 +180,21 @@ try:
         os.waitpid(-1, 0)
 except ChildProcessError:
     pass
-print(json.dumps({"status": status, "fates": fates}))
+print(json.dumps({"status": status, "fates": fates, "cleanup": cleanup}))
 `;
 
 /** A suite that, `startDelayMs` after node started it, records its own
- * pid, starts a `sleep` worker with stdio 'ignore' (left in the suite's
- * process group), records the worker's pid, then hangs or exits 0. */
-function suiteSource(pidDir, hangs, startDelayMs) {
+ * pid and its guard's (its parent), starts a `sleep` worker with stdio
+ * 'ignore' (left in the suite's process group), records the worker's pid,
+ * then hangs (`ending` 'hang'), exits 0 ('exit') or exits 0 once the
+ * file `go` is in `pidDir` ('go'). */
+function suiteSource(pidDir, ending, startDelayMs) {
+  const go = JSON.stringify(path.join(pidDir, 'go'));
+  const end = {
+    hang: 'setInterval(function () {}, 1000);',
+    exit: 'process.exit(0);',
+    go: `setInterval(() => fs.existsSync(${go}) && process.exit(0), 20);`,
+  };
   return [
     "'use strict';",
     "const {spawn} = require('child_process');",
@@ -158,9 +208,10 @@ function suiteSource(pidDir, hangs, startDelayMs) {
     'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ' +
       `${startDelayMs});`,
     "record('suite', process.pid);",
+    "record('guard', process.ppid);",
     "const worker = spawn('sleep', ['300'], {stdio: 'ignore'});",
     "record('worker', worker.pid);",
-    hangs ? 'setInterval(function () {}, 1000);' : 'process.exit(0);',
+    end[ending],
     '',
   ].join('\n');
 }
@@ -217,9 +268,9 @@ function stoppedTestSource(dir, pidDir) {
 }
 
 /**
- * Copy coverage_gate.js into a scratch directory with CHILD_TIMEOUT_MS
- * set to `timeoutMs`, add a suite (hanging or not, started `startDelayMs`
- * late) and a gate script that records its pid as `gate` and runs it, run
+ * In a scratch directory, add a suite (ending as `ending` says, started
+ * `startDelayMs` late) and a gate script that records its pid as `gate`
+ * and runs it through coverage_gate.js with a `timeoutMs` timeout, run
  * the gate under the subreaper helper in `mode` with PRELOAD in its
  * NODE_OPTIONS, and return `{status, fates, out, leftovers, marks}` with
  * the fates of the processes in `names`, the coverage directories
@@ -227,30 +278,21 @@ function stoppedTestSource(dir, pidDir) {
  * preload's marks.  Mode "stop" runs the helper in mode "kill" on a
  * stand-in for this test running the gate (`stoppedTestSource`).
  */
-function runGate(timeoutMs, hangs, mode, names, startDelayMs = 0) {
+function runGate(timeoutMs, ending, mode, names, startDelayMs = 0) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-wave4-'));
   const pidDir = path.join(dir, 'pids');
   fs.mkdirSync(pidDir);
   try {
-    const gate = fs.readFileSync(
-      path.join(__dirname, 'coverage_gate.js'),
-      'utf8',
-    );
-    const needle = /const CHILD_TIMEOUT_MS = [^;]+;/;
-    assert.ok(needle.test(gate), 'coverage_gate.js still declares the timeout');
-    fs.writeFileSync(
-      path.join(dir, 'coverage_gate.js'),
-      gate.replace(needle, `const CHILD_TIMEOUT_MS = ${timeoutMs};`),
-    );
-    fs.writeFileSync(
-      path.join(dir, 'suite.test.js'),
-      suiteSource(pidDir, hangs, startDelayMs),
-    );
+    const suite = path.join(dir, 'suite.test.js');
+    fs.writeFileSync(suite, suiteSource(pidDir, ending, startDelayMs));
+    const gate = path.join(__dirname, 'coverage_gate.js');
+    const suiteArg = path.relative(__dirname, suite);
     fs.writeFileSync(
       path.join(dir, 'gate.js'),
       `const file = ${JSON.stringify(path.join(pidDir, 'gate'))};\n` +
         "require('fs').writeFileSync(file, String(process.pid));\n" +
-        "require('./coverage_gate').runCovered('suite.test.js', 'wave4');\n" +
+        `require(${JSON.stringify(gate)}).runCovered(` +
+        `${JSON.stringify(suiteArg)}, 'wave4', ${timeoutMs});\n` +
         "console.log('gate returned');\n",
     );
     const stop = mode === 'stop';
@@ -299,17 +341,19 @@ function runGate(timeoutMs, hangs, mode, names, startDelayMs = 0) {
 }
 
 /**
- * `runGate` on a hanging suite that starts `startDelayMs` late, with
- * `timeoutMs` doubled (up to MAX_TIMEOUT_MS) and the run repeated while
- * the helper found no pid file: the suite had not started within the
- * timeout, which says nothing about what the gate killed.  Adds the
- * `timeoutMs` of the run returned.
+ * `runGate` on a hanging suite, with `timeoutMs` doubled (up to
+ * MAX_TIMEOUT_MS) and the run repeated while the helper found no pid
+ * file: the suite had not started within the timeout, which says nothing
+ * about what the gate killed.  The first run's suite starts
+ * `firstStartDelayMs` late, the others at once.  Adds the `timeoutMs` of
+ * the run returned.
  */
-function runTimedOutGate(timeoutMs, startDelayMs) {
+function runTimedOutGate(timeoutMs, firstStartDelayMs) {
+  let startDelayMs = firstStartDelayMs;
   for (;;) {
     const res = runGate(
       timeoutMs,
-      true,
+      'hang',
       'run',
       ['suite', 'worker'],
       startDelayMs,
@@ -317,6 +361,7 @@ function runTimedOutGate(timeoutMs, startDelayMs) {
     const started = !Object.values(res.fates).includes('no pid file');
     if (started || timeoutMs >= MAX_TIMEOUT_MS) return {...res, timeoutMs};
     timeoutMs *= 2;
+    startDelayMs = 0;
   }
 }
 
@@ -337,9 +382,10 @@ function testATimedOutSuiteTakesItsWorkerWithIt() {
 
 function testASuiteSlowToStartIsJudgedOnceStarted() {
   // A host too loaded for the suite to start within the timeout: the
-  // gate times out before the suite recorded a pid, and the run is
-  // repeated with a timeout the suite does start within.
-  const {fates, out, timeoutMs} = runTimedOutGate(500, 700);
+  // gate times out before the suite recorded a pid (it starts later than
+  // any timeout here, however slow the gate is to act on its own), and
+  // the run is repeated with a timeout the suite does start within.
+  const {fates, out, timeoutMs} = runTimedOutGate(500, LONG_TIMEOUT_MS);
   assert.ok(timeoutMs > 500, `the run without pid files was repeated\n${out}`);
   assert.ok(
     out.includes(`did not exit within ${timeoutMs / 1000}s, killed`),
@@ -356,7 +402,7 @@ function testASuiteSlowToStartIsJudgedOnceStarted() {
 function testAPassingSuiteLeavesNoWorkerBehind() {
   // The suite exits 0 and is reaped by its parent: only the worker is
   // left for the helper.
-  const {status, fates, out} = runGate(LONG_TIMEOUT_MS, false, 'run', [
+  const {status, fates, out} = runGate(LONG_TIMEOUT_MS, 'exit', 'run', [
     'worker',
   ]);
   assert.ok(out.includes('gate returned'), `runCovered returned\n${out}`);
@@ -371,10 +417,35 @@ function testAPassingSuiteLeavesNoWorkerBehind() {
   );
 }
 
+function testKillingTheGateOnceItsGuardEndedKillsTheWorker() {
+  const {fates, out, leftovers, cleanup} = runGate(
+    LONG_TIMEOUT_MS,
+    'go',
+    'pause',
+    ['worker'],
+  );
+  assert.strictEqual(
+    cleanup,
+    'ended',
+    `the cleanup ended while the dead gate was still unreaped\n${out}`,
+  );
+  assert.deepStrictEqual(
+    fates,
+    {worker: 'signal 9'},
+    `the guard killed the worker before it ended\n${out}`,
+  );
+  assert.deepStrictEqual(
+    leftovers,
+    [],
+    `the coverage directory of the gate killed afterwards was removed\n${out}`,
+  );
+  console.log('ok - a gate killed once its guard ended leaves no worker');
+}
+
 function testKillingTheGateKillsTheSuiteGroup() {
   const {fates, out, leftovers, marks} = runGate(
     LONG_TIMEOUT_MS,
-    true,
+    'hang',
     'kill',
     ['suite', 'worker'],
   );
@@ -416,7 +487,11 @@ function testTheCleanupDoesNotWaitForEverForAGroupToGo() {
     );
     assert.strictEqual(res.status, 0, `the cleanup ended\n${res.stderr}`);
     assert.ok(!fs.existsSync(dir), 'the cleanup removed the directory');
-    process.kill(sleeper.pid, 0); // throws if the cleanup killed the group
+    // A killed `cat` stays a zombie until this process reaps it, which
+    // `kill(pid, 0)` would not tell from a live one.
+    const stat = fs.readFileSync(`/proc/${sleeper.pid}/stat`, 'utf8');
+    const state = stat.slice(stat.lastIndexOf(')') + 2)[0];
+    assert.notStrictEqual(state, 'Z', 'the cleanup left the group alone');
   } finally {
     process.kill(-sleeper.pid, 'SIGKILL');
     fs.rmSync(dir, {recursive: true, force: true});
@@ -425,7 +500,7 @@ function testTheCleanupDoesNotWaitForEverForAGroupToGo() {
 }
 
 function testStoppingTheTestEndsItsGateAndItsStayingGroup() {
-  const {fates, out} = runGate(LONG_TIMEOUT_MS, true, 'stop', [
+  const {fates, out} = runGate(LONG_TIMEOUT_MS, 'hang', 'stop', [
     'gate',
     'suite',
     'worker',
@@ -442,6 +517,7 @@ function testStoppingTheTestEndsItsGateAndItsStayingGroup() {
 testATimedOutSuiteTakesItsWorkerWithIt();
 testASuiteSlowToStartIsJudgedOnceStarted();
 testAPassingSuiteLeavesNoWorkerBehind();
+testKillingTheGateOnceItsGuardEndedKillsTheWorker();
 testKillingTheGateKillsTheSuiteGroup();
 testTheCleanupDoesNotWaitForEverForAGroupToGo();
 testStoppingTheTestEndsItsGateAndItsStayingGroup();

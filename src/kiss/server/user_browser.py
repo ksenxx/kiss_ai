@@ -42,11 +42,14 @@ The frames, all on a stream socket:
   relay frame, and an R that knows none ignores the field.  It is an
   id rather than ``true`` because one daemon dials one stream per bound
   chat tab and one for the machine's views: a page opened off a task
-  thread is relayed only when all of them are one daemon's.
-* R to L ``userBrowserOpen {requestId, url}``, answered
+  thread is relayed only when the streams that addressed a chat tab of
+  R's owner are all one daemon's.
+* R to L ``userBrowserOpen {requestId, url, user}``, answered
   ``userBrowserOpened {requestId, surface, chromeTab}`` (``surface``:
   ``"my_chrome"``, ``"default_browser"`` or ``""`` for nowhere).
-* R to L ``userChromeCall {requestId, action, args, timeout}``,
+  ``user`` is whose task asks: the address R's owner is signed in
+  with, empty while R is signed in nowhere.
+* R to L ``userChromeCall {requestId, action, args, timeout, user}``,
   answered ``userChromeResult {requestId, data, more}``: ``data`` is a
   piece of the JSON text of ``{"result": ...}`` or ``{"error": "..."}``
   and ``more`` says another piece follows.  A screenshot is megabytes,
@@ -65,8 +68,14 @@ The frames, all on a stream socket:
 Every wait is bounded, and a connection that closes fails the requests
 waiting on it at once.
 
-The trust boundary: L acts only on frames that arrive on a stream L
-itself dialled to a machine the user registered.  A relayed page is
+The trust boundary: the browser of a machine is its owner's, and
+machines of different accounts can be registered with each other.  R
+asks only through a stream that addressed a chat tab of R's own owner
+(:meth:`UserBrowser.note_tab`): the daemon of somebody else, a guest's
+one included, is sent no page and no call.  L acts only on frames
+that arrive on a stream L itself dialled to a machine the user
+registered, and not on a request that names the user of another
+account (:func:`_names_another`).  A relayed page is
 http(s) only.  A relayed Chrome call runs only while L's
 ``chrome_bridge`` setting is on, and only an action the
 ``use_my_chrome`` tool has.  R serves a forwarded GET only for a
@@ -109,7 +118,7 @@ from kiss.core.browser_handoff import (
 )
 from kiss.core.locked import locked_call
 from kiss.core.user_config import load_config
-from kiss.server import agent_state
+from kiss.server import agent_state, users
 
 if TYPE_CHECKING:
     from kiss.server.browser_tab import BrowserTabService
@@ -165,6 +174,11 @@ LOOPBACK_TARGET_CHARS = 8192
 """Longest request target of a forwarded GET R accepts."""
 LOOP_GUARD_HEADER = "X-Kiss-Loopback-Forward"
 """Header of R's own GET: a listener of L on the same machine does not forward it back."""
+NOT_THE_OWNERS = (
+    "the machine you sit at runs Chrome calls for its own owner alone,"
+    " and this task is another account's"
+)
+"""The error L answers a ``userChromeCall`` that names the user of another account."""
 
 _TEXT = "text/plain; charset=utf-8"
 _NO_ANSWER = (
@@ -209,6 +223,21 @@ def loopback_port(url: str) -> int:
     except ValueError:  # not a URL, or a port that is no port
         pass
     return 0
+
+
+def _names_another(msg: dict[str, Any]) -> bool:
+    """Whether the request *msg* of the task's daemon names a user who is not this machine's owner.
+
+    The task's daemon names whose task asks (``user``: the address its
+    owner is signed in with), and this machine's browser is its
+    owner's.  A request that names no address is served as it always
+    was, and so is every request while this machine is signed in
+    nowhere: there is nothing to compare then (an older daemon names
+    nobody; a daemon that is signed in nowhere has no address, and
+    serves whoever registered it).
+    """
+    asker, owner = msg.get("user"), users.owner_now()
+    return bool(asker and owner) and (not isinstance(asker, str) or users.folded(asker) != owner)
 
 
 def _json_object(text: str) -> dict[str, Any]:
@@ -317,7 +346,7 @@ class _Watcher:
         here: It is a chat page in a browser or app on this machine.
         daemon: The id of the daemon that dialled it as a stream and
             takes relay frames (``""``: a page, or an older daemon).
-        tabs: The chat tabs the stream addressed.
+        tabs: The owner's chat tabs the stream addressed.
         ports: Loopback port to the time its forwarding leave ends.
         gets: Forwarded GETs being made for the connection now.
         requests: Request id to the request waiting on the connection.
@@ -403,17 +432,28 @@ class UserBrowser:
         locked_call(self._lock, self._watchers.__setitem__, conn_id, watcher)
 
     def note_tab(self, conn_id: str, tab_id: str) -> None:
-        """Record that the stream *conn_id* addressed the chat tab *tab_id*.
+        """Record that the stream *conn_id* addressed the chat tab *tab_id*, when it is the owner's.
 
         A task shown in that tab is then shown through that stream's
         daemon.  The printer cannot say so: a password client is sent
         every tab's frames, whichever tabs it shows.
 
+        Only a tab of the owner's own counts: the command that named
+        it was admitted as the owner's, so the daemon at the other end
+        is the owner's too, and so is the browser of its machine.  A
+        daemon of somebody else addresses none (machines of different
+        accounts can be registered with each other, and a guest's
+        daemon names the guest's tabs).  Nor does a daemon that
+        forwards for one of its guests, whose tab is kept under that
+        guest: the guest may be the owner here, the browser over there
+        is that machine's owner's.
+
         Args:
             conn_id: The id of the connection a command came on.
             tab_id: The command's tab id.
         """
-        locked_call(self._lock, self._note_tab, conn_id, tab_id)
+        if not self._printer.tab_user(tab_id):
+            locked_call(self._lock, self._note_tab, conn_id, tab_id)
 
     def _note_tab(self, conn_id: str, tab_id: str) -> None:
         """:meth:`note_tab` under the lock."""
@@ -531,6 +571,10 @@ class UserBrowser:
     def _ask(self, frame: dict[str, Any], seconds: float, port: int = 0) -> _Request | None:
         """Send *frame* to the daemon the calling task is shown through and wait for its answer.
 
+        The frame names whose task asks (``user``): this machine's
+        owner, whose pages and Chrome calls alone come here.  That
+        daemon serves its own owner (:func:`_names_another`).
+
         Args:
             frame: The request, without its ``requestId``.
             seconds: How long to wait for the answer; one in pieces
@@ -550,7 +594,9 @@ class UserBrowser:
             conn_id = locked_call(self._lock, self._register, shown, request_id, request, port)
             if not conn_id:
                 return None
-            self._printer.broadcast({**frame, "requestId": request_id, "connId": conn_id})
+            self._printer.broadcast({
+                **frame, "user": users.owner_now(), "requestId": request_id, "connId": conn_id,
+            })
             if (
                 not tool_interrupt.wait_interruptible(request.done, seconds)
                 and request.text.tell()
@@ -585,10 +631,12 @@ class UserBrowser:
     def _streams(self, shown: list[set[str]] | None) -> list[tuple[str, _Watcher]]:
         """Under the lock: the streams the calling task is shown through.
 
-        Those that addressed a tab of the task or, when none did, of its
-        nearest ancestor one did; every stream off a task thread.
+        Of the streams that addressed a tab of the owner's, which
+        alone are known to be a daemon's of the owner (:meth:`note_tab`):
+        those that addressed a tab of the task or, when none did, of
+        its nearest ancestor one did; every one off a task thread.
         """
-        streams = [(conn_id, w) for conn_id, w in self._watchers.items() if w.daemon]
+        streams = [(conn_id, w) for conn_id, w in self._watchers.items() if w.tabs]
         if shown is None:
             return streams
         for tabs in shown:
@@ -824,11 +872,13 @@ class StreamHost:
         elsewhere (:meth:`UserBrowser.open`).
         The task's daemon opens a page once
         (:func:`kiss.core.browser_handoff.open_for_user`), so this one
-        opens every page it is asked to.
+        opens every page it is asked to.  "Nowhere" is the answer too
+        to a request that names the user of another account
+        (:func:`_names_another`).
         """
         url = msg["url"]
         surface, tab = NOT_OPENED, 0
-        if isinstance(url, str) and _is_web_url(url):
+        if isinstance(url, str) and _is_web_url(url) and not _names_another(msg):
             self._forward_redirect(url)
             surface, tab = my_chrome.open_here(url)
             if (
@@ -847,11 +897,14 @@ class StreamHost:
     def _chrome_call(self, msg: dict[str, Any]) -> None:
         """Run the action of a ``userChromeCall`` in this machine's Chrome and answer its result.
 
-        Only while this machine's ``chrome_bridge`` setting is on, and
-        only an action of the ``use_my_chrome`` tool.
+        Only for this machine's owner (:func:`_names_another`), only
+        while this machine's ``chrome_bridge`` setting is on, and only
+        an action of the ``use_my_chrome`` tool.
         """
         payload: dict[str, Any]
         try:
+            if _names_another(msg):
+                raise chrome_bridge.ChromeBridgeError(NOT_THE_OWNERS)
             if not load_config().get("chrome_bridge"):
                 raise chrome_bridge.ChromeBridgeError(
                     "the Chrome bridge is switched off in the settings of the machine you sit at"

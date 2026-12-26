@@ -66,11 +66,15 @@ _CHILD = textwrap.dedent(
             # The hang-up is done: let the child leave our group and exit.
             os.write(release, b"go")
             os.close(release)
+        # The wait and the ``reaped`` flag under the lock the hang-up's kill
+        # timer takes (as ``_reap`` does), so the timer never signals a
+        # recycled pid; the child exits on its own, and the master stays
+        # open for the timer's ``tcgetpgrp`` until then.
         with service._lock:
             del service._sessions[tab]
+            os.waitpid(pid, 0)
+            session.reaped = True
         os.close(fd)
-        os.waitpid(pid, 0)
-        session.reaped = True  # the hang-up's kill timer has nothing left to do
 
     # Window 1: the child is still in our group for the whole hang-up,
     # deterministically: it calls setsid() only once released through

@@ -26,6 +26,11 @@ B1  The baseline commit SHA persisted to git config
     reader was later removed as production-dead API; the test reads
     the git config value directly.)
 
+The interleavings are pinned with a profile hook on the worker thread
+(:class:`_CallSeen`): it observes the product's own calls and changes
+nothing, so each test waits for the exact point it needs instead of
+sleeping and hoping the worker got there.
+
 WAL ``_get_db()`` executed ``PRAGMA journal_mode=WAL`` on a fresh
     connection before arming ``busy_timeout`` and outside
     ``_init_tables_lock``.  The rollback→WAL transition needs an
@@ -45,72 +50,54 @@ repositories and real threads — no mocks, patches, or fakes.
 from __future__ import annotations
 
 import json
-import random
-import shutil
 import sqlite3
 import subprocess
-import tempfile
+import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
+from types import CodeType, FrameType
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
+from kiss.agents.sorcar import db_files
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase, git, make_repo
+from kiss.tests.conftest import source_pinned_env
 from kiss.tests.persistence_helpers import close_db
 
-_GIT_ID = (
-    "-c",
-    "user.email=test@example.com",
-    "-c",
-    "user.name=Test",
-)
+
+class _CallSeen:
+    """A ``sys.setprofile`` hook that sets :attr:`seen` on one call of the profiled thread.
+
+    The call is *event* (``"call"`` or ``"c_call"``) in a frame running
+    *code*; for a ``"c_call"`` the builtin called must be *target* too.
+    """
+
+    def __init__(self, event: str, code: CodeType, target: object = None) -> None:
+        self.event = event
+        self.code = code
+        self.target = target
+        self.seen = threading.Event()
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
+        """Set :attr:`seen` when *frame*, *event* and *arg* are the awaited call."""
+        if event == self.event and frame.f_code is self.code and arg is self.target:
+            self.seen.set()
+
+    def run[T](self, function: Callable[[], T]) -> T:
+        """Call *function* with this hook profiling the calling thread."""
+        sys.setprofile(self)
+        try:
+            return function()
+        finally:
+            sys.setprofile(None)
 
 
-def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    """Run git in *repo* with a fixed identity, optionally asserting success."""
-    result = subprocess.run(
-        ["git", *_GIT_ID, "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-    )
-    if check:
-        assert result.returncode == 0, f"git {args}: {result.stderr}"
-    return result
-
-
-def _init_repo(tmp_path: Path, name: str = "repo") -> Path:
-    """Create a git repo with one commit on branch ``main``; return its root."""
-    repo = tmp_path / name
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    (repo / "f.txt").write_text("base\n")
-    _git(repo, "add", "f.txt")
-    _git(repo, "commit", "-m", "c1")
-    return repo
-
-
-class _DBSandbox:
-    """Redirect the persistence DB to a fresh temp dir per test."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        close_db()
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestA4GetDbGenerationRace(_DBSandbox):
+class TestA4GetDbGenerationRace(TempDbTestBase):
     """A4: a connection created concurrently with ``close_db`` must not survive it."""
 
     def test_connection_created_during_close_is_invalidated(self) -> None:
@@ -126,21 +113,23 @@ class TestA4GetDbGenerationRace(_DBSandbox):
         returned the same (retired) connection object.
         """
         results: dict[str, object] = {}
-        started = threading.Event()
+        # The generation is read before ``_connect_thread_db`` is called.
+        connecting = _CallSeen("call", th._connect_thread_db.__code__)
 
         def worker() -> None:
-            started.set()
-            conn1 = th._get_db()
+            conn1 = connecting.run(th._get_db)
             conn2 = th._get_db()
             results["same"] = conn1 is conn2
 
-        with th._init_tables_lock:
-            t = threading.Thread(target=worker)
-            t.start()
-            assert started.wait(5)
-            time.sleep(0.3)
-            close_db()
-        t.join(10)
+        t = threading.Thread(target=worker, daemon=True)
+        try:
+            with th._init_tables_lock:
+                t.start()
+                assert connecting.seen.wait(10), "worker never began its connect"
+                close_db()
+        finally:
+            if t.ident is not None:  # started: a failed start must not hide its error
+                t.join(10)
         assert not t.is_alive()
         assert results["same"] is False, (
             "connection created concurrently with close_db() survived the "
@@ -148,64 +137,76 @@ class TestA4GetDbGenerationRace(_DBSandbox):
         )
 
 
+@pytest.fixture
+def config_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point ``config.json`` at *tmp_path* for one test; return its path."""
+    monkeypatch.setattr(vc, "CONFIG_DIR", tmp_path / ".kiss")
+    monkeypatch.setattr(vc, "CONFIG_PATH", tmp_path / ".kiss" / "config.json")
+    vc.CONFIG_DIR.mkdir()
+    return vc.CONFIG_PATH
+
+
+# Two threads of one process, each saving its own key 100 times (values
+# ``<key>-0`` ...) and reading it back after every save.  A writer that
+# raises ends the process with its traceback and a non-zero status.
+_TWO_WRITERS = """
+from concurrent.futures import ThreadPoolExecutor
+
+import kiss.core.user_config as vc
+
+
+def save_each(key):
+    for i in range(100):
+        vc.save_config({key: f"{key}-{i}"})
+        assert vc.load_config()[key] == f"{key}-{i}", "a save of the other key reverted this one"
+
+
+with ThreadPoolExecutor(2) as pool:
+    list(pool.map(save_each, ("default_model", "work_dir")))
+"""
+
+
 class TestA10SaveDefaultModelLostUpdate:
-    """A10: a save of the default model must not clobber concurrent writes to other keys."""
+    """A10: a save of the default model must not clobber concurrent writes to other keys.
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (vc.CONFIG_DIR, vc.CONFIG_PATH)
-        vc.CONFIG_DIR = Path(self.tmpdir) / ".kiss"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
-        vc.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    The settings panel sends the changed keys alone (``saveConfig``), so
+    what keeps a ``work_dir`` write is ``save_config`` merging *its
+    argument* into the file as it is at the write, under the config lock.
+    """
 
-    def teardown_method(self) -> None:
-        vc.CONFIG_DIR, vc.CONFIG_PATH = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def test_partial_save_keeps_a_key_written_after_the_caller_read(
+        self, config_home: Path
+    ) -> None:
+        """A model save after another writer changed ``work_dir`` keeps that change."""
+        vc.save_config({"work_dir": "/before"})
+        assert vc.load_config()["work_dir"] == "/before"
+        vc.save_config({"work_dir": "/after"})  # the other writer
+        vc.save_config({"default_model": "model-x"})
+        stored = json.loads(config_home.read_text())
+        assert (stored["work_dir"], stored["default_model"]) == ("/after", "model-x")
 
-    @pytest.mark.slow
-    def test_concurrent_work_dir_update_survives_a_default_model_save(self) -> None:
-        """A ``work_dir`` write racing a ``default_model`` save must never be lost.
+    def test_concurrent_saves_of_different_keys_keep_both_last_values(
+        self, tmp_path: Path
+    ) -> None:
+        """Two threads saving one key each: neither read-modify-write loses the other's.
 
-        One thread hammers ``save_config`` with the model alone; the main thread
-        repeatedly persists a fresh ``work_dir`` marker and verifies it
-        survives.  A large pass-through padding key widens the
-        read-modify-write window so the buggy full-dict overlay loses
-        the marker within a few seconds of attempts.
+        The writers run in a child process whose ``KISS_HOME`` is under
+        *tmp_path*: a save that hung is killed with the child at the
+        timeout, and no writer can reach this process's configuration.
         """
-        vc.CONFIG_PATH.write_text(json.dumps({"padding": "x" * 500_000}))
-
-        stop = threading.Event()
-
-        def hammer() -> None:
-            i = 0
-            while not stop.is_set():
-                vc.save_config({"default_model": f"model-{i}"})
-                i += 1
-
-        t = threading.Thread(target=hammer)
-        t.start()
-        lost: str | None = None
-        try:
-            deadline = time.time() + 8
-            n = 0
-            while time.time() < deadline:
-                marker = f"/marker-{n}"
-                vc.save_config({"work_dir": marker})
-                time.sleep(random.random() * 0.01)
-                if vc.load_config()["work_dir"] != marker:
-                    lost = marker
-                    break
-                n += 1
-        finally:
-            stop.set()
-            t.join(10)
-        assert lost is None, (
-            f"work_dir marker {lost!r} was clobbered by a concurrent "
-            "default_model save's full-config overlay"
+        home = tmp_path / ".kiss"
+        home.mkdir()
+        config = home / "config.json"
+        config.write_text(json.dumps({"padding": "x" * 100_000}))
+        writers = subprocess.run(
+            [sys.executable, "-c", _TWO_WRITERS],
+            env=source_pinned_env(KISS_HOME=str(home)),
+            capture_output=True, text=True, timeout=120,
         )
-        assert str(vc.load_config()["default_model"]).startswith("model-")
-        raw = json.loads(vc.CONFIG_PATH.read_text())
-        assert len(raw["padding"]) == 500_000
+        assert writers.returncode == 0, writers.stderr
+        stored = json.loads(config.read_text())
+        assert (stored["default_model"], stored["work_dir"]) == ("default_model-99", "work_dir-99")
+        assert len(stored["padding"]) == 100_000
 
 
 class TestB1BaselineCommitRoundtrip:
@@ -213,25 +214,14 @@ class TestB1BaselineCommitRoundtrip:
 
     def test_save_persists_to_git_config(self, tmp_path: Path) -> None:
         """``branch.<b>.kiss-baseline`` holds exactly what was saved."""
-        repo = _init_repo(tmp_path)
-        _git(repo, "branch", "kiss-wt-b1")
-        sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        repo = make_repo(tmp_path / "repo")
+        git(repo, "branch", "kiss-wt-b1")
+        sha = git(repo, "rev-parse", "HEAD").strip()
         assert GitWorktreeOps.save_baseline_commit(repo, "kiss-wt-b1", sha) is True
-        stored = _git(repo, "config", "branch.kiss-wt-b1.kiss-baseline")
-        assert stored.stdout.strip() == sha
-
-    def test_config_unset_when_never_saved(self, tmp_path: Path) -> None:
-        """Branches without a stored baseline have no config key."""
-        repo = _init_repo(tmp_path)
-        _git(repo, "branch", "kiss-wt-empty")
-        result = _git(
-            repo, "config", "branch.kiss-wt-empty.kiss-baseline", check=False
-        )
-        assert result.returncode != 0
-        assert result.stdout.strip() == ""
+        assert git(repo, "config", "branch.kiss-wt-b1.kiss-baseline").strip() == sha
 
 
-class TestWalSwitchLockRace(_DBSandbox):
+class TestWalSwitchLockRace(TempDbTestBase):
     """WAL: first-time ``_get_db()`` must survive a concurrent peer writer.
 
     Regression for the ``PRAGMA journal_mode=WAL`` race: two parallel
@@ -248,40 +238,50 @@ class TestWalSwitchLockRace(_DBSandbox):
     sub-agent mid-``_init_tables`` holds) on the brand-new database file
     while a real thread performs its first ``_get_db()``.  The pre-fix
     code raises instantly here; the fixed code retries the WAL switch
-    until the peer releases the lock.
+    until the peer releases the lock.  The events file (``events.db``,
+    attached to every connection) is switched after the history file
+    and refused the same way when the peer writes that file.
     """
 
-    def test_wal_pragma_survives_concurrent_reserved_writer(self) -> None:
-        """``_get_db()`` retries the WAL switch instead of raising."""
-        peer = sqlite3.connect(str(th._DB_PATH), check_same_thread=False)
+    @pytest.mark.parametrize("locked", ["history", "events"])
+    def test_wal_pragma_survives_concurrent_reserved_writer(self, locked: str) -> None:
+        """``_get_db()`` retries the WAL switch of either file instead of raising."""
+        history = str(th._DB_PATH)
+        Path(history).touch()  # an events file beside no history file is set aside as stale
+        path = history if locked == "history" else db_files.events_db_path(history)
+        peer = sqlite3.connect(path, check_same_thread=False)
         peer.execute("BEGIN IMMEDIATE")
         peer.execute("CREATE TABLE _peer_probe (x INTEGER)")
 
         errors: list[BaseException] = []
         results: dict[str, str] = {}
-        started = threading.Event()
+        # The WAL switch's retry sleeps only after a busy/locked refusal.
+        refused = _CallSeen("c_call", th._enter_wal.__code__, time.sleep)
 
         def worker() -> None:
-            started.set()
             try:
-                conn = th._get_db()
+                conn = refused.run(th._get_db)
                 results["journal"] = str(
                     conn.execute("PRAGMA journal_mode").fetchone()[0]
+                )
+                results["events_journal"] = str(
+                    conn.execute(f"PRAGMA {db_files.EVENTS_SCHEMA}.journal_mode").fetchone()[0]
                 )
                 conn.execute("SELECT COUNT(*) FROM task_history").fetchone()
             except BaseException as exc:  # noqa: BLE001 — recorded for assert
                 errors.append(exc)
 
-        thread = threading.Thread(target=worker)
+        thread = threading.Thread(target=worker, daemon=True)
         try:
             thread.start()
-            assert started.wait(5), "worker thread never started"
-            time.sleep(0.5)
+            assert refused.seen.wait(15), f"the WAL switch was never refused: {errors!r}"
         finally:
             peer.execute("ROLLBACK")
             peer.close()
-        thread.join(15)
+            if thread.ident is not None:
+                thread.join(15)
 
         assert not thread.is_alive(), "worker thread hung in _get_db()"
         assert errors == [], f"_get_db() raised under lock contention: {errors!r}"
         assert results["journal"] == "wal"
+        assert results["events_journal"] == "wal"

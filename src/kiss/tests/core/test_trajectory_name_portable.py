@@ -12,14 +12,15 @@ from __future__ import annotations
 
 import re
 
-from kiss.core.base import TRAJECTORY_NAME_BYTES, Base
+from kiss.core.base import TRAJECTORY_NAME_BYTES, Base, collecting_trajectories
 
 _WINDOWS_RESERVED = ':\\*?"<>|'
 
 
 def test_hostile_agent_name_saves_a_trajectory_with_a_portable_file_name() -> None:
     """Every character Windows rejects is replaced; the file is written."""
-    agent = Base('Parallel-Read the file C:\\Users\\me\\a*b?"c"<d>|e/f')
+    with collecting_trajectories():
+        agent = Base('Parallel-Read the file C:\\Users\\me\\a*b?"c"<d>|e/f')
     agent._add_message("user", "hello")
     agent._save()
 
@@ -43,7 +44,8 @@ def test_long_agent_name_still_saves_a_trajectory() -> None:
     prefix of whole characters that fits.
     """
     for name in ("x" * 300, "日本語" * 60, "x" + "日" * 100):
-        first, second = Base(name), Base(name)
+        with collecting_trajectories():
+            first, second = Base(name), Base(name)
         first._add_message("user", "hello")
         first._save()
 

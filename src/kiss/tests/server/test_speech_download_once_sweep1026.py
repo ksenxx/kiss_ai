@@ -21,7 +21,6 @@ import http.client
 import http.server
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -39,7 +38,7 @@ from kiss.tests.conftest import posix_only
 
 
 class _CountingHandler(http.server.BaseHTTPRequestHandler):
-    """Serves ``server.payload`` slowly and counts the requests.
+    """Serves ``server.payload`` once ``server.gate`` is open and counts the requests.
 
     With ``server.cut_after`` set, it promises the whole payload but
     closes the connection after that many bytes of it.
@@ -49,6 +48,7 @@ class _CountingHandler(http.server.BaseHTTPRequestHandler):
         server = cast(Any, self.server)
         with server.count_lock:
             server.count += 1
+        server.gate.wait(60)
         if server.status != 200:
             self.send_error(server.status)
             return
@@ -62,11 +62,7 @@ class _CountingHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
             self.close_connection = True
             return
-        chunk = 64 * 1024
-        for i in range(0, len(payload), chunk):
-            self.wfile.write(payload[i : i + chunk])
-            self.wfile.flush()
-            time.sleep(0.05)
+        self.wfile.write(payload)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
@@ -74,28 +70,52 @@ class _CountingHandler(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def served() -> Any:
-    """A local server with ``payload``, ``status`` and a request ``count``."""
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CountingHandler)
-    server = cast(Any, httpd)
-    server.payload = os.urandom(512 * 1024)
-    server.status = 200
-    server.cut_after = None
-    server.count = 0
-    server.count_lock = threading.Lock()
-    server.url = f"http://127.0.0.1:{httpd.server_address[1]}/model.tar.gz"
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    try:
-        yield server
-    finally:
-        httpd.shutdown()
+    """A local server with ``payload``, ``status``, an open ``gate`` and a request ``count``."""
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CountingHandler) as httpd:
+        server = cast(Any, httpd)
+        server.payload = os.urandom(512 * 1024)
+        server.status = 200
+        server.cut_after = None
+        server.count = 0
+        server.count_lock = threading.Lock()
+        server.gate = threading.Event()
+        server.gate.set()
+        server.url = f"http://127.0.0.1:{httpd.server_address[1]}/model.tar.gz"
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.gate.set()
+            httpd.shutdown()
+            thread.join(timeout=10)
 
 
+# A daemon's voice-model download; it touches ``contending-<pid>`` in
+# argv[2] when it probes the download's lock a second time: its first
+# probe found the lock held by the other daemon.
 _CHILD = """\
-import hashlib, sys
+import hashlib, os, sys
+from pathlib import Path
 import kiss.server.web_server as ws
+from kiss.core import file_lock
 from kiss.core.utils import read_bytes_waiting_for_writer
+from kiss.tests.server.pause import Pause
 ws.VOICE_MODEL_URL = sys.argv[1]
-p = ws._ensure_voice_model()
+cache = ws._voice_model_cache_path()
+lock = cache.parent / f".{cache.name}.lock"
+probes = []
+
+def note_probe(frame_locals):
+    probed = os.fstat(frame_locals["fd"])
+    if lock.exists() and os.path.samestat(probed, lock.stat()):
+        probes.append(1)
+        if len(probes) == 2:
+            (Path(sys.argv[2]) / f"contending-{os.getpid()}").touch()
+    return False
+
+with Pause(file_lock._try_lock.__code__, note_probe):
+    p = ws._ensure_voice_model()
 print("NONE" if p is None else hashlib.sha256(read_bytes_waiting_for_writer(p)).hexdigest())
 """
 
@@ -107,22 +127,41 @@ def _leftovers(models_dir: Path) -> list[str]:
 def test_two_daemons_download_the_archive_once(
     served: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two processes sharing the cache: one download, both get the intact archive."""
+    """Two processes sharing the cache: one download, both get the intact archive.
+
+    The first download's response is held until the other process has
+    probed the lock the first one holds, found it held and come back to
+    probe it again: the two overlap for sure.
+    """
     monkeypatch.setenv("KISS_HOME", str(tmp_path))  # the home the two daemons share
     cache = web_server._voice_model_cache_path()
     script = tmp_path / "child.py"
     script.write_text(_CHILD)
-    procs = [
-        subprocess.Popen(
-            [sys.executable, str(script), served.url],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=os.getcwd(),
-        )
-        for _ in range(2)
-    ]
-    results = [p.communicate(timeout=120) for p in procs]
+    served.gate.clear()
+    procs: list[subprocess.Popen[str]] = []
+    try:
+        for _ in range(2):
+            procs.append(subprocess.Popen(
+                [sys.executable, str(script), served.url, str(tmp_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=os.getcwd(),
+            ))
+        deadline = time.monotonic() + 60
+        while served.count < 1 or not list(tmp_path.glob("contending-*")):
+            assert all(p.poll() is None for p in procs), "a daemon ended before the overlap"
+            assert time.monotonic() < deadline, "the two downloads never overlapped"
+            time.sleep(0.01)
+        served.gate.set()
+        results = [p.communicate(timeout=120) for p in procs]
+    finally:
+        served.gate.set()
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+            p.communicate(timeout=30)
+    assert [p.returncode for p in procs] == [0, 0], results
     expected = hashlib.sha256(served.payload).hexdigest()
     assert [out.strip() for out, _err in results] == [expected, expected], results
     assert served.count == 1, "the second daemon must reuse the first one's download"
@@ -150,7 +189,7 @@ def test_a_model_holds_the_files_of_its_own_archive_only(tmp_path: Path, root: s
     archive = tmp_path / "archive.zip"
     with zipfile.ZipFile(archive, "w") as zf:
         zf.writestr(f"{root}/vocab", "new")
-    model_dir = speech._ensure_downloaded_model(models, "model", archive.as_uri())
+    model_dir = speech.download_once(archive.as_uri(), models / "model", speech._publish_model_zip)
     assert {p.name: p.read_text() for p in model_dir.iterdir()} == {"vocab": "new"}
     assert _leftovers(models) == [killed.name, ".model.lock", "model"]
 
@@ -205,22 +244,18 @@ def test_failed_download_returns_none_and_leaves_no_temp_file(
     served: Any,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    refusing_port: int,
 ) -> None:
     served.status = 503
     monkeypatch.setenv("KISS_HOME", str(tmp_path))
     cache = web_server._voice_model_cache_path()
-    deaf = socket.socket()  # bound, not listening: a connection to it is refused
-    deaf.bind(("127.0.0.1", 0))
-    try:
-        for url in (
-            served.url,
-            f"http://127.0.0.1:{deaf.getsockname()[1]}/model.tar.gz",
-            f"http://{'a' * 64}.invalid/model.tar.gz",  # a label too long to look up
-        ):
-            monkeypatch.setattr(web_server, "VOICE_MODEL_URL", url)
-            assert web_server._ensure_voice_model() is None
-    finally:
-        deaf.close()
+    for url in (
+        served.url,
+        f"http://127.0.0.1:{refusing_port}/model.tar.gz",
+        f"http://{'a' * 64}.invalid/model.tar.gz",  # a label too long to look up
+    ):
+        monkeypatch.setattr(web_server, "VOICE_MODEL_URL", url)
+        assert web_server._ensure_voice_model() is None
     assert served.count == 1
     assert _leftovers(cache.parent) == [f".{cache.name}.lock"]
     with open(cache.parent / f".{cache.name}.lock", "w") as lock_file:
@@ -228,23 +263,40 @@ def test_failed_download_returns_none_and_leaves_no_temp_file(
         unlock(lock_file)
 
 
-def test_waiting_for_a_wedged_holder_is_bounded(
-    served: Any,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+# The waiter of the wedged-holder test, in a process of its own: a wait
+# that ignored its bound ends at the parent's ``subprocess.run`` timeout.
+_WAITER = """\
+import sys, time
+from pathlib import Path
+from kiss.server import speech
+started = time.monotonic()
+try:
+    speech.download_once(sys.argv[1], Path(sys.argv[2]))
+except TimeoutError:
+    print("TimeoutError", time.monotonic() - started)
+"""
+
+
+def test_waiting_for_a_wedged_holder_is_bounded(served: Any, tmp_path: Path) -> None:
     """A holder that never finishes costs a waiter twice the download deadline, not forever."""
-    monkeypatch.setenv("KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT", "0.5")
     cache = tmp_path / "models" / "model.tar.gz"
     cache.parent.mkdir()
     with open(cache.parent / ".model.tar.gz.lock", "w") as held:
         lock_exclusive(held)
-        started = time.monotonic()
-        with pytest.raises(TimeoutError):
-            speech.download_once(served.url, cache)
-        elapsed = time.monotonic() - started
-        unlock(held)
-    assert 1.0 <= elapsed < 5.0, f"waited {elapsed:.1f}s"
+        try:
+            waiter = subprocess.run(
+                [sys.executable, "-c", _WAITER, served.url, str(cache)],
+                env={**os.environ, "KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT": "0.5"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        finally:
+            unlock(held)
+    assert waiter.returncode == 0, waiter.stderr
+    raised, elapsed = waiter.stdout.split()
+    assert raised == "TimeoutError", waiter.stdout + waiter.stderr
+    assert 1.0 <= float(elapsed) < 5.0, f"waited {elapsed}s"
     assert served.count == 0
     assert not cache.exists()
 

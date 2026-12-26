@@ -26,7 +26,6 @@ import json
 import shutil
 import tempfile
 import threading
-import time
 from pathlib import Path
 from typing import Any
 from unittest import TestCase
@@ -37,9 +36,22 @@ import kiss.core.user_config as vc
 from kiss.server import sidebar_panels
 from kiss.server.server import AgentServer, _coalesced_replay_events, _replay_image
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert
 from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.conftest import (
+    _stop_loop_thread,
+    _stop_threaded_daemon,
+    redirect_persistence,
+    restore_persistence,
+    scope_config_to,
+)
+
+OWNERS = {"user": "", "isOwner": True}
+"""What a command carries over a machine's link when the owner of the machine that sends it asks.
+
+The daemons of these tests are signed in nowhere, so their owner has no address.  A command
+that names no user is nobody's: the daemon refuses it.
+"""
 
 _PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 8).decode()
 _SVG_B64 = base64.b64encode(b'<svg xmlns="http://www.w3.org/2000/svg"/>').decode()
@@ -79,11 +91,8 @@ class _DatabaseCase(TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-lazy-img-"))
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = self.tmpdir / ".kiss"
-        kiss_dir.mkdir()
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.server = AgentServer()
         self.server.work_dir = str(self.tmpdir)
         self.events: list[dict[str, Any]] = []
@@ -98,11 +107,6 @@ class _DatabaseCase(TestCase):
                 self.events.append(dict(event))
             original(event)
         return capture
-
-    def tearDown(self) -> None:
-        close_db()
-        th._DB_PATH, th._KISS_DIR = self._saved_persistence
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _persist(self, task: str, stream: list[dict[str, Any]]) -> tuple[str, str]:
         """Add a finished task with *stream* as its transcript; return (task_id, chat_id)."""
@@ -156,8 +160,8 @@ class TestLazyReplayImages(_DatabaseCase):
         self.assertEqual(kinds, [ev["type"] for ev in _transcript()])
 
     def test_adjacent_task_replay_uses_handles_too(self) -> None:
+        # The adjacent walk orders a timestamp tie by rowid: no sleep needed.
         first_id, chat_id = self._persist("first", _transcript())
-        time.sleep(0.01)  # the adjacent walk orders the chat's tasks by timestamp
         second_id, _ = th._add_task("second", chat_id=chat_id)
         th._append_chat_event(
             {"type": "result", "summary": "ok", "success": True}, task_id=second_id,
@@ -196,6 +200,17 @@ class TestLazyReplayImages(_DatabaseCase):
         finally:
             printer.cleanup_task(task_id)
 
+    def test_images_that_hold_no_picture_are_sent_as_they_are(self) -> None:
+        """Junk, an emptied picture and a handle are no pictures: the handles count past them."""
+        no_picture = [
+            {"type": "tool_result", "content": "junk", "images": "junk"},
+            {"type": "tool_result", "content": "none", "images": [None, {"b64": "", "path": "p"}]},
+            {"type": "tool_result", "content": "a handle", "images": [{"lazy": {"index": 7}}]},
+        ]
+        events = _coalesced_replay_events([*no_picture, *_transcript()[:2]], "task-1")
+        self.assertEqual(events[:3], no_picture)
+        self.assertEqual([im["lazy"]["index"] for im in _pictures(events[3:])], [0, 1])
+
     def test_events_without_task_keep_their_pictures(self) -> None:
         """Without a task id (a share export, an older caller) nothing is stripped."""
         events = _coalesced_replay_events([dict(ev) for ev in _transcript()])
@@ -208,30 +223,34 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
     """``getReplayImage`` over a real daemon, directly and forwarded to a machine."""
 
     def setUp(self) -> None:
+        # Each undo is registered before the next fallible step; they run LIFO.
         self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-lazy-img-daemon-"))
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = self.tmpdir / ".kiss"
-        kiss_dir.mkdir()
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
-        vc.CONFIG_DIR = self.tmpdir / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        scope_config_to(self, self.tmpdir / "config")
         # A daemon takes a machine that proves its remote password.
         vc.save_config({"remote_password": "pw-box"})
         certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, certfile=str(certfile), keyfile=str(keyfile),
+            host="127.0.0.1", port=0, certfile=str(certfile), keyfile=str(keyfile),
             url_file=self.tmpdir / "remote-url.json",
             local_endpoint_file=self.tmpdir / "sorcar-local.json",
             work_dir=str(self.tmpdir),
         )
         self.loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self._thread.start()
-        asyncio.run_coroutine_threadsafe(self.server.start_async(), self.loop).result(60)
+        thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        thread.start()
+        self.addCleanup(_stop_loop_thread, self.loop, thread)
+        self.addCleanup(_stop_threaded_daemon, self.server, self.loop)
+        start = asyncio.run_coroutine_threadsafe(self.server.start_async(), self.loop)
+        try:
+            start.result(60)
+        except BaseException:
+            start.cancel()
+            raise
+        self.port = self.server.port  # the port the OS picked
+        self.addCleanup(mach.save_machines, [])
         mach.save_machines([])
         self.machine = mach.add_and_introduce(
             "box", f"https://127.0.0.1:{self.port}", "pw-box",
@@ -242,23 +261,11 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
         th._flush_chat_events()
         th._save_task_result(result="done", task_id=self.task_id)
 
-    def tearDown(self) -> None:
-        try:
-            mach.save_machines([])
-            asyncio.run_coroutine_threadsafe(self.server.stop_async(), self.loop).result(60)
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self._thread.join(timeout=30)
-            self.loop.close()
-            close_db()
-            th._DB_PATH, th._KISS_DIR = self._saved_persistence
-            vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_link_request_answers_the_picture(self) -> None:
         link = mach.link_for(self.machine)
+        ask = {"type": "getReplayImage", "taskId": self.task_id, **OWNERS}
         reply = link.request(
-            {"type": "getReplayImage", "taskId": self.task_id, "index": 2, "token": "rimg-7"},
+            {**ask, "index": 2, "token": "rimg-7"},
             "replayImage", timeout=30,
         )
         self.assertEqual(
@@ -267,14 +274,14 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
              "mime": "image/png", "b64": _PNG_B64},
         )
         missing = link.request(
-            {"type": "getReplayImage", "taskId": self.task_id, "index": 9, "token": "rimg-8"},
+            {**ask, "index": 9, "token": "rimg-8"},
             "replayImage", timeout=30,
         )
         self.assertEqual(missing.get("token"), "rimg-8")
         self.assertNotIn("b64", missing)
         self.assertIn("error", missing)
         bad_index = link.request(
-            {"type": "getReplayImage", "taskId": self.task_id, "index": "zero"},
+            {**ask, "index": "zero"},
             "replayImage", timeout=30,
         )
         self.assertEqual(bad_index.get("index"), -1)
@@ -286,7 +293,7 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
         th._DB_PATH = self.tmpdir / "db-in-the-way"
         th._DB_PATH.mkdir()
         unreadable = link.request(
-            {"type": "getReplayImage", "taskId": self.task_id, "index": 0, "token": "rimg-10"},
+            {**ask, "index": 0, "token": "rimg-10"},
             "replayImage", timeout=10,
         )
         self.assertEqual(unreadable.get("token"), "rimg-10")

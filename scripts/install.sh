@@ -37,7 +37,7 @@ if [ -z "${_KISS_HOST_SERVICE:-}" ] && command -v systemd-run >/dev/null 2>&1 \
         # still unread there: the new bash carries on right after it.
         exec systemd-run --user --scope --quiet --collect \
             --description="install.sh (moved out of $_kiss_host_service)" \
-            -- bash -s "$@"
+            -- bash -s -- "$@"
     fi
     unset _kiss_host_service
 fi
@@ -124,16 +124,104 @@ install_git() {
   have_working_git
 }
 
+# A transfer that stalls fails instead of holding the update lock (below)
+# forever: under 1 KiB/s for a minute ends a git transfer or a download.
+# The handover to ./install.sh drops the git limits again.
+export GIT_HTTP_LOW_SPEED_LIMIT=1024 GIT_HTTP_LOW_SPEED_TIME=60
+
 # Download the repository as main.zip into the current directory: with
 # curl, or with wget on a machine that has no curl (Ubuntu's desktop ships
-# wget alone).
+# wget alone).  An HTTP error fails the download.
 download_archive() {
   local url=https://github.com/ksenxx/kiss_ai/archive/refs/heads/main.zip
   if command -v curl &> /dev/null; then
-    curl -L -o main.zip "$url"
+    curl -L -o main.zip -f --connect-timeout 30 --speed-limit 1024 --speed-time 60 --retry 2 "$url"
   else
-    wget -q -O main.zip "$url"
+    wget -q -O main.zip --tries=3 --timeout=60 "$url" &
+    end_slow_download "$!" main.zip
   fi
+}
+
+# Wait for the download of pid $1 into the file $2, and end it when the
+# file grows by less than 1 KiB/s over KISS_DOWNLOAD_STALL_SECONDS (default
+# 60) seconds, as curl's --speed-limit above does: wget's --timeout only
+# ends a read that gets no byte at all, so a trickle never ends.
+end_slow_download() {
+  local window="${KISS_DOWNLOAD_STALL_SECONDS:-60}" waited=0 last=0 size
+  while kill -0 "$1" 2>/dev/null; do
+    sleep 1
+    waited=$((waited + 1))
+    [ "$waited" -ge "$window" ] || continue
+    size=$(wc -c 2>/dev/null < "$2" || echo 0)
+    if [ $((size - last)) -lt $((window * 1024)) ]; then
+      echo "The download is slower than 1 KiB/s; giving up." >&2
+      kill "$1" 2>/dev/null
+    fi
+    waited=0 last=$size
+  done
+  wait "$1"
+}
+
+# Drop the stash entry of the commit $1.  Another worktree of the clone may
+# stash between finding the entry and dropping it, which moves the entry
+# along: an entry dropped in its place is stored back.
+drop_stash() {
+  local entry dropped
+  entry="$(git stash list --format='%gd %H' | sed -n "s| $1\$||p" | head -n 1)"
+  [ -n "$entry" ] || return 0
+  dropped="$(git stash drop "$entry" | sed -n 's|.* (\([0-9a-f]*\))$|\1|p')"
+  if [ -n "$dropped" ] && [ "$dropped" != "$1" ]; then
+    git stash store -m "$(git log -1 --format=%s "$dropped")" "$dropped" \
+      || echo "WARNING: stash $dropped was dropped; 'git stash store $dropped' restores it." >&2
+    drop_stash "$1"
+  fi
+}
+
+# True when the checkout in the current directory has a change git status
+# lists, or when its status cannot be read (it may then have any).
+has_local_edits() {
+  local status
+  status="$(git status --porcelain)" || return 0
+  [ -n "$status" ]
+}
+
+# Put a fresh copy of the repository at ~/.kiss/kiss_ai: cloned (or
+# downloaded and unpacked) into a directory of this run's own beside it, and
+# moved into place only once it is complete.  A transfer that fails, or a
+# run that is interrupted, leaves the old tree as it was; the next run
+# removes what such a run left, the directories that carry the mark file
+# .kiss-install-staging (no other run is in there: this one holds the
+# update lock).  A Git checkout that is replaced may hold local edits,
+# commits or stashes, so it is kept as ~/.kiss/kiss_ai.replaced-<time>.
+replace_checkout() {
+  local kept left
+  for left in "$HOME"/.kiss/kiss_ai.new.*; do
+    [ ! -f "$left/.kiss-install-staging" ] || rm -rf "$left"
+  done
+  _kiss_staging="$HOME/.kiss/kiss_ai.new.$$"
+  mkdir "$_kiss_staging"
+  : > "$_kiss_staging/.kiss-install-staging"
+  trap 'rm -rf "$_kiss_staging"' EXIT
+  if have_working_git; then
+    git clone https://github.com/ksenxx/kiss_ai.git "$_kiss_staging/kiss_ai"
+  else
+    (cd "$_kiss_staging" && download_archive && unzip -q main.zip && mv kiss_ai-main kiss_ai)
+  fi
+  if [ ! -f "$_kiss_staging/kiss_ai/install.sh" ]; then
+    echo "The new copy of KISS Sorcar has no install.sh; ~/.kiss/kiss_ai is left as it was." >&2
+    exit 1
+  fi
+  if [ -e "$HOME/.kiss/kiss_ai/.git" ]; then
+    kept="$HOME/.kiss/kiss_ai.replaced-$(date -u +%Y%m%dT%H%M%SZ)"
+    while [ -e "$kept" ]; do kept="$kept+"; done
+    mv "$HOME/.kiss/kiss_ai" "$kept"
+    echo "The checkout it replaces is kept in $kept."
+  else
+    rm -rf "$HOME/.kiss/kiss_ai"
+  fi
+  mv "$_kiss_staging/kiss_ai" "$HOME/.kiss/kiss_ai"
+  rm -rf "$_kiss_staging"
+  trap - EXIT
 }
 
 # ---------------------------------------------------------------------------
@@ -200,85 +288,78 @@ install_git || true
 
 mkdir -p ~/.kiss
 cd ~/.kiss
-if [ -d ~/.kiss/kiss_ai ]; then
-  if [ -d ~/.kiss/kiss_ai/.git ]; then
-    cd ~/.kiss/kiss_ai
-    # Try a fast-forward pull; if the branch diverged (e.g. upstream was
-    # force-pushed), stash any local edits and reset hard to upstream.  The
-    # stash is popped back at the very end of this script, AFTER the
-    # ./install.sh handover — ./install.sh knows nothing about this stash,
-    # so restoring it is this script's job or the edits silently vanish
-    # into ``git stash list``, and popping only after the install keeps the
-    # build running on a pristine tree.
-    if ! git pull --ff-only; then
-      echo "git pull --ff-only failed; attempting to reset to upstream..."
-      # Clones made while releases still shipped the VS Code extension
-      # track src/kiss/agents/vscode/kiss-sorcar.vsix, and old installers left
-      # it rebuilt (stale bytes), skip-worktree pinned, or with unmerged
-      # stages.  Any of those bricks the recovery: the pin hides the dirt
-      # from ``git status`` (nothing is stashed) and then fails ``git
-      # reset --hard`` with "Entry ... not uptodate"; a stale copy in the
-      # stash conflicts on pop.  Clear the pin and restore HEAD's bytes
-      # first; once HEAD is at a release without the vsix, drop whatever
-      # index entry (stale or unmerged) still names it instead -- the
-      # ignored file on disk is then harmless.  All no-ops on a clean clone.
-      git update-index --no-skip-worktree -- src/kiss/agents/vscode/kiss-sorcar.vsix 2>/dev/null || true
-      git checkout HEAD -- src/kiss/agents/vscode/kiss-sorcar.vsix 2>/dev/null \
-        || git rm -q -f --cached --ignore-unmatch -- src/kiss/agents/vscode/kiss-sorcar.vsix 2>/dev/null || true
-      _kiss_stashed=
-      _kiss_stash_failed=
-      if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
-        if git stash push --include-untracked -m "scripts/install.sh auto-stash"; then
-          _kiss_stashed=1
-        else
-          _kiss_stash_failed=1
-        fi
+# ``-e``: in a linked worktree of another clone .git is a file.
+if [ -e ~/.kiss/kiss_ai/.git ]; then
+  cd ~/.kiss/kiss_ai
+  # Try a fast-forward pull; if the branch diverged (e.g. upstream was
+  # force-pushed), stash any local edits and reset to upstream.  The
+  # stash is popped back at the very end of this script, AFTER the
+  # ./install.sh handover — ./install.sh knows nothing about this stash,
+  # so restoring it is this script's job or the edits silently vanish
+  # into ``git stash list``, and popping only after the install keeps the
+  # build running on a pristine tree.
+  if ! git pull --ff-only; then
+    echo "git pull --ff-only failed; attempting to reset to upstream..."
+    # Clones made while releases still shipped the VS Code extension
+    # track src/kiss/agents/vscode/kiss-sorcar.vsix, and old installers left
+    # it rebuilt (stale bytes), skip-worktree pinned, or with unmerged
+    # stages.  Any of those bricks the recovery: the pin hides the dirt
+    # from ``git status`` (nothing is stashed) and then fails ``git
+    # reset --hard`` with "Entry ... not uptodate"; a stale copy in the
+    # stash conflicts on pop.  Clear the pin and restore HEAD's bytes
+    # first; once HEAD is at a release without the vsix, drop whatever
+    # index entry (stale or unmerged) still names it instead -- the
+    # ignored file on disk is then harmless.  All no-ops on a clean clone.
+    git update-index --no-skip-worktree -- src/kiss/agents/vscode/kiss-sorcar.vsix 2>/dev/null || true
+    git checkout HEAD -- src/kiss/agents/vscode/kiss-sorcar.vsix 2>/dev/null \
+      || git rm -q -f --cached --ignore-unmatch -- src/kiss/agents/vscode/kiss-sorcar.vsix 2>/dev/null || true
+    # A tree whose status cannot be read counts as one with local edits,
+    # and the reset runs only once none is left outside the stash.
+    # _kiss_stashed holds the stash this run made (its commit, found by a
+    # message no other stash has), so that exactly that one is restored at
+    # the end: another worktree of the clone shares the stash list.
+    _kiss_stashed=
+    _kiss_stash_failed=
+    if has_local_edits; then
+      _kiss_stash_message="scripts/install.sh auto-stash $$ $(date -u +%Y%m%dT%H%M%SZ)"
+      if git stash push --include-untracked -m "$_kiss_stash_message"; then
+        _kiss_stashed="$(git stash list --format='%H %gs' \
+          | sed -n "s|^\([0-9a-f]*\) On [^:]*: $_kiss_stash_message\$|\1|p" | head -n 1)"
       fi
-      # The reset is destructive, so it runs only when it is provably safe
-      # and meaningful: local edits secured (or none), a FRESH fetch
-      # succeeded (an offline reset would rewind to a stale cached
-      # upstream, discarding local commits for nothing), and an upstream
-      # actually exists.
-      # ``--force`` on the fetch is what keeps this bootstrap backward
-      # compatible with pre-rewrite installs (v2026.9.0 and earlier):
-      # each release rewrites the public history and re-points every
-      # existing tag (purge_public_history in scripts/release.sh), so on
-      # such a clone a plain ``--tags`` fetch dies with "would clobber
-      # existing tag", the reset below would be skipped, and the handover
-      # would re-run the OLD checkout's install.sh — the update would
-      # silently never happen.  This tree is a managed install mirror of
-      # the public repo, so re-pointing its local tags is always correct.
-      if [ -n "$_kiss_stash_failed" ]; then
-        echo "WARNING: could not stash local changes; skipping the reset to keep them safe."
-      elif ! git fetch --tags --prune --force origin; then
-        echo "WARNING: git fetch failed (offline?); continuing with the current checkout."
-      elif git rev-parse --abbrev-ref '@{upstream}' &>/dev/null; then
-        git reset --hard '@{upstream}' \
-          || echo "WARNING: reset to upstream failed; continuing with current checkout."
-      else
-        echo "WARNING: no upstream tracking branch; continuing with current checkout."
+      if has_local_edits; then
+        _kiss_stash_failed=1
       fi
     fi
-  else
-    rm -rf ~/.kiss/kiss_ai
-    if have_working_git; then
-      git clone https://github.com/ksenxx/kiss_ai.git ~/.kiss/kiss_ai
+    # The reset is destructive, so it runs only when it is provably safe
+    # and meaningful: local edits secured (or none), a FRESH fetch
+    # succeeded (an offline reset would rewind to a stale cached
+    # upstream, discarding local commits for nothing), and an upstream
+    # actually exists.
+    # ``--force`` on the fetch is what keeps this bootstrap backward
+    # compatible with pre-rewrite installs (v2026.9.0 and earlier):
+    # each release rewrites the public history and re-points every
+    # existing tag (purge_public_history in scripts/release.sh), so on
+    # such a clone a plain ``--tags`` fetch dies with "would clobber
+    # existing tag", the reset below would be skipped, and the handover
+    # would re-run the OLD checkout's install.sh — the update would
+    # silently never happen.  This tree is a managed install mirror of
+    # the public repo, so re-pointing its local tags is always correct.
+    if [ -n "$_kiss_stash_failed" ]; then
+      echo "WARNING: could not stash local changes; skipping the reset to keep them safe."
+    elif ! git fetch --tags --prune --force origin; then
+      echo "WARNING: git fetch failed (offline?); continuing with the current checkout."
+    elif git rev-parse --abbrev-ref '@{upstream}' &>/dev/null; then
+      # ``--keep``: a local edit made since the stash (during the fetch, say)
+      # to a file the reset changes fails it rather than being thrown away.
+      git reset --keep '@{upstream}' \
+        || echo "WARNING: reset to upstream failed; continuing with current checkout."
     else
-      download_archive
-      unzip main.zip
-      rm main.zip
-      mv kiss_ai-main ~/.kiss/kiss_ai
+      echo "WARNING: no upstream tracking branch; continuing with current checkout."
     fi
   fi
 else
-  if have_working_git; then
-    git clone https://github.com/ksenxx/kiss_ai.git ~/.kiss/kiss_ai
-  else
-    download_archive
-    unzip main.zip
-    rm main.zip
-    mv kiss_ai-main ~/.kiss/kiss_ai
-  fi
+  # No checkout yet, or a copy unpacked from the zip archive: a fresh copy.
+  replace_checkout
 fi
 cd ~/.kiss/kiss_ai
 # The checkout can exist while its root install.sh is missing or not a
@@ -287,7 +368,7 @@ cd ~/.kiss/kiss_ai
 # the handover below would then run a script that is not there.  Restore it
 # from HEAD when git can, otherwise reclone the tree from scratch.
 if [ ! -f install.sh ]; then
-  if [ -d .git ] && have_working_git; then
+  if [ -e .git ] && have_working_git; then
     echo "install.sh missing from the checkout; restoring it from git HEAD..."
     rm -rf install.sh
     git checkout HEAD -- install.sh 2>/dev/null || true
@@ -295,17 +376,9 @@ if [ ! -f install.sh ]; then
   if [ ! -f install.sh ]; then
     echo "install.sh still missing; recloning ~/.kiss/kiss_ai..."
     cd ~/.kiss
-    rm -rf kiss_ai
-    if have_working_git; then
-      git clone https://github.com/ksenxx/kiss_ai.git ~/.kiss/kiss_ai
-    else
-      download_archive
-      unzip main.zip
-      rm main.zip
-      mv kiss_ai-main ~/.kiss/kiss_ai
-    fi
+    replace_checkout
     cd ~/.kiss/kiss_ai
-    # The reclone discarded the tree the stash belonged to.
+    # The stash, if any, stays with the replaced checkout.
     _kiss_stashed=
   fi
 fi
@@ -315,13 +388,23 @@ _kiss_install_rc=0
 # ``exec 9>&-`` on its own, not ``exec bash ... 9>&-``: bash 3.2 (macOS)
 # leaks its undo copy of fd 9 into the exec'd program, which then holds
 # the lock -- and so would every daemon it leaves behind.
+# The arguments of this script are ./install.sh's: ``| bash -s -- --dev``
+# makes a developer's install, which keeps this clone; without ``--dev``
+# the install is a customer's, and ./install.sh deletes the clone when
+# the app is installed.
 _kiss_install_sh="$PWD/install.sh"
-(cd "$USER_PWD" 2>/dev/null || cd "$HOME"; exec 9>&-; exec bash "$_kiss_install_sh") || _kiss_install_rc=$?
-# Restore the local edits stashed by the diverged-pull recovery above,
-# now that the install ran on a pristine tree.  A conflicted pop keeps the
-# stash, so nothing is ever lost — the user resolves at leisure.
+(cd "$USER_PWD" 2>/dev/null || cd "$HOME"; exec 9>&-
+  unset GIT_HTTP_LOW_SPEED_LIMIT GIT_HTTP_LOW_SPEED_TIME
+  exec bash "$_kiss_install_sh" "$@") || _kiss_install_rc=$?
+# Restore the local edits stashed by the diverged-pull recovery above, now
+# that the install ran on a pristine tree: that stash commit is applied, and
+# its entry dropped.  A conflicted apply keeps the entry, so nothing is ever
+# lost — the user resolves at leisure.
 if [ -n "${_kiss_stashed:-}" ]; then
-  git stash pop \
-    || echo "WARNING: could not restore stashed local edits; they remain in 'git stash list'." >&2
+  if git stash apply "$_kiss_stashed"; then
+    drop_stash "$_kiss_stashed"
+  else
+    echo "WARNING: could not restore stashed local edits; they remain in 'git stash list'." >&2
+  fi
 fi
 exit "$_kiss_install_rc"

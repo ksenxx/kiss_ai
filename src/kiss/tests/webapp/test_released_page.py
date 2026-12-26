@@ -9,11 +9,10 @@ A release has no ``singularity`` package, and a daemon started with
 media files as they are released, where a comment line stands for each
 part of a private feature.  The page must be a whole program without
 those parts.  The first test opens it in a browser: it loads without an
-error, shows the composer and the Machines section of a machine with
-one user, has the apps of a release as the tiles of its Apps tab and
-no element of a private panel, and asks the daemon for no file but
-the released ones.  Four of those tiles stand for features that only
-the enterprise version has (KISS Office, KISS Connect, SDLC, Baby TV).
+error, shows the composer and opens the Machines app of a machine with
+one user, has the tiles of a release in its Apps section and no element
+of a private panel, and asks the daemon for no file but the released
+ones.  Ten tiles stand for features only the enterprise version has.
 The second test presses each on a phone, where the side panel is a
 card that fills the window: a notice over the card says that the
 feature is of the enterprise version and where to ask, and the card
@@ -47,6 +46,7 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
+from kiss.apps import media_names
 from kiss.server.helpers import MEDIA_DIR
 from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
@@ -63,25 +63,38 @@ MACHINES_LISTED = """
 () => document.getElementById('meta-machines-pane').childElementCount > 0
 """
 
-# What only an installation with the private features shows: the Users
-# and Groups tabs, the people who can sign in and the note for guests,
-# the box of "Notifications" that is for the chats between users, what
-# shares a chat, and the tile of an app that leaves the page for
-# another view of the daemon.
+# What only an installation with the private features shows: the lists
+# of the people and the groups, which wait in a template for its
+# Meetings app, and the count of what is unread on that app's tile;
+# the people who can sign in and the note for guests, the box of
+# "Notifications" that is for the chats between users, what shares a
+# chat, and the tile of an app that leaves the page for another view
+# of the daemon.
 PRIVATE_ELEMENTS = (
-    "#meta-users-tab", "#meta-groups-tab", "#meta-users-list", "#allowed-users",
+    "#meetings-side", "#meetings-unread", "#allowed-users",
     "#tunnel-guest-note", "#cfg-notify-show", "#share-notice", "#fg-sharing",
     ".fg-share-row", "[data-href]",
 )
 
+# The lists themselves, which that installation's page has in its
+# document once its Meetings app shows them: a release has them nowhere,
+# in no template and loose in no panel.
+PRIVATE_LISTS = ("#meta-users-list", "#meta-groups-list")
+
 # Those of the selectors given that match an element of the page.
 PRESENT = "selectors => selectors.filter(selector => document.querySelector(selector))"
 
-# The tiles of the Apps tab of a release, in order, each with the name
+# The tiles of the Apps section of a release, in order, each with the name
 # it gives the feature of the enterprise version it stands for.
 APP_TILES = [
-    ["terminal-btn", ""], ["browser-btn", ""], ["office-btn", "KISS Office"],
+    ["terminal-btn", ""], ["browser-btn", ""],
+    ["documents-btn", "KISS Documents"], ["presentations-btn", "KISS Presentations"],
+    ["spreadsheets-btn", "KISS Spreadsheets"], ["meetings-btn", "KISS Meetings"],
+    ["drive-btn", "KISS Drive"], ["calendar-btn", "Calendar"], ["chat-btn", "Chat"],
     ["connect-btn", "KISS Connect"], ["sdlc-btn", "SDLC"], ["simpleapp-btn", "Baby TV"],
+    ["explorer-app-btn", ""], ["source-control-app-btn", ""], ["machines-app-btn", ""],
+    ["skills-app-btn", ""], ["extensions-app-btn", ""], ["plugins-app-btn", ""],
+    ["connectors-app-btn", ""], ["schedule-app-btn", ""], ["spend-app-btn", ""],
 ]
 
 # The window of a phone, where the side panel is a card that fills it.
@@ -227,14 +240,16 @@ def test_the_page_without_the_private_features_is_whole(
 ) -> None:
     """The released page loads clean, serves its one user and holds no private part."""
     page, problems, answers = open_chat_page(browser, released_daemon)
-    # The section of the machines is the one of a machine with one user:
-    # the list of the machines, with no tab beside it.
-    section = page.locator("#meta-users")
-    assert section.locator(".meta-section-toggle").inner_text().strip() == "Machines"
-    assert section.locator(".meta-tabs").count() == 0
-    assert page.evaluate(PRESENT, list(PRIVATE_ELEMENTS)) == []
-    # The Apps tab of the workspace section holds the apps of a release,
-    # a tile each; four stand for a feature of the enterprise version.
+    # Machines opens in the content pane, with this machine listed and
+    # no private user or group tabs beside the list.
+    page.click("#machines-app-btn")
+    machines = page.locator(".kapp-tab-view #machines-app")
+    machines.locator("#meta-machines-pane .machines-row[data-machine='']").wait_for()
+    assert machines.locator(".kapp-title").inner_text() == "Machines"
+    assert machines.get_by_role("tab").count() == 0
+    assert page.evaluate(PRESENT, list(PRIVATE_ELEMENTS + PRIVATE_LISTS)) == []
+    # The Apps section holds the apps of a release,
+    # a tile each; ten stand for a feature of the enterprise version.
     assert page.eval_on_selector_all(
         "#meta-launcher .launcher-tile",
         "tiles => tiles.map(tile => [tile.id, tile.dataset.enterprise || ''])",
@@ -247,11 +262,10 @@ def test_the_page_without_the_private_features_is_whole(
     assert re.findall(r"\{\{[A-Z_]+\}\}", page.content()) == []
     assert problems == []
     assert [answer for answer in answers if answer[0] >= 400] == []
-    media = sorted(
-        {path.removeprefix("/media/") for _, path in answers if path.startswith("/media/")}
-    )
-    assert "main.js" in media and "main.css" in media
-    assert [name for name in media if not (MEDIA_DIR / name).is_file()] == []
+    media = {path.removeprefix("/media/") for _, path in answers if path.startswith("/media/")}
+    app_media = set(media_names("styles") + media_names("scripts"))
+    assert {"main.js", "main.css"} | app_media <= media
+    assert sorted(name for name in media - app_media if not (MEDIA_DIR / name).is_file()) == []
 
 
 def test_a_tile_of_an_enterprise_feature_says_so_over_the_card_of_a_phone(
@@ -261,10 +275,9 @@ def test_a_tile_of_an_enterprise_feature_says_so_over_the_card_of_a_phone(
     page, problems, _ = open_chat_page(browser, released_daemon, PHONE)
     page.click("#meta-drawer-btn")
     page.wait_for_selector("#meta-panel.open")
-    # A first load of a version shows the section of the apps folded.
-    if page.locator("#meta-explorer.collapsed").count():
-        page.click("#meta-explorer .meta-section-toggle")
-    for tile, feature in APP_TILES[2:]:
+    for tile, feature in APP_TILES:
+        if not feature:
+            continue
         page.click(f"#{tile}")
         assert page.evaluate(PRESSED) == {
             "notices": 1,
@@ -275,4 +288,7 @@ def test_a_tile_of_an_enterprise_feature_says_so_over_the_card_of_a_phone(
             ),
             "readable": True, "card": True, "frames": 0,
         }, tile
+        # The notice can cover the next row of the scrollable Apps grid.
+        page.click(".kiss-notification-close")
+        page.wait_for_selector(".kiss-notification", state="detached")
     assert problems == []

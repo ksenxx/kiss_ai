@@ -20,8 +20,8 @@ from __future__ import annotations
 import functools
 import json
 import os
+import shlex
 import shutil
-import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -35,7 +35,7 @@ from kiss.agents.sorcar.persistence import _add_task, _append_chat_event, _flush
 from kiss.agents.sorcar.shell_guards import DESTRUCTIVE_VERDICT
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.kiss_tmp import kiss_tmp_dir
-from kiss.core.processes import bash_version, find_bash
+from kiss.core.processes import bash_version, find_bash, run_process_group
 from kiss.core.tool_interrupt import USER_INTERRUPTED_MESSAGE
 from kiss.core.tool_verdict import ToolRedirect
 from kiss.server.json_printer import JsonPrinter
@@ -60,7 +60,7 @@ _OVERLAPPING_BODIES = tuple(
 # Commands that exit 0 in an empty directory ``{d}``, and whether that proves the copy made.
 _EXIT_0 = (
     (True, "mkdir -p {d}/new && cat > {d}/new/PROGRESS.md " + _COPY),
-    (True, "S={d}; cat >> $S/PROGRESS.md " + _COPY),
+    (True, 'S={d}; cat >> "$S"/PROGRESS.md ' + _COPY),  # quoted: {d} may hold a space
     (True, "cat > {d}/PROGRESS.md <<'EOF' && echo ok\n"
            "# Plan: exec no coproc, keep PATH, BASH_CMDS, BASH_ALIASES and POSIXLY_CORRECT\n"
            "a[1]=((2)) [[ ok ]] ${{x:1}} {{fd}}>f b=(c) $[3] LD_PRELOAD ${{PATH:=d}}\nEOF"),
@@ -70,6 +70,11 @@ _EXIT_0 = (
     (True, "tee {d}/PROGRESS.md > /dev/null <<'coproc'\nxoproc\nxoproc\n# Plan\ncoproc"),
     (True, "cat > {d}/PROGRESS.md <<'EOF'\n# Plan: co\\\nproc\nEOF"),
     (True, "x\\\nx() {{ :; }}; x\\\nx && tee {d}/PROGRESS.md > /dev/null <<'EOF'\n# coproc\nEOF"),
+    # (sweep 5, P165-11: beside a command whose name is made of quoted pieces)
+    (True, "x''x 2>/dev/null || :; cat > {d}/PROGRESS.md <<'EOF'\n# fixed coproc handling\nEOF"),
+    # ... and the keyword itself where it starts another command: the shell goes on to the
+    # copy, whose status is the command's.
+    (True, "coproc true; cat > {d}/PROGRESS.md " + _COPY),
     (True, "cat > {d}/PROGRESS.md <<'A' && tee -a {d}/PROGRESS.md 2>/dev/null <<'B'\n"
            "# Plan\nA\nError (exit code 1): retry\nB"),
     # The copy failed or did not run, and the status is another command's or none's.
@@ -100,8 +105,7 @@ _EXIT_0 = (
     (False, "coproc cat > {d}/none/PROGRESS.md " + _COPY),
     (False, "co\\\nproc cat > {d}/none/PROGRESS.md " + _COPY),  # the keyword, on a joined line
     (False, "coproc time cat > {d}/none/PROGRESS.md " + _COPY),  # no keyword after that one
-    (False, "coproc true; cat > {d}/PROGRESS.md " + _COPY),  # the keyword of another command
-    (False, "cat > {d}/PROGRESS.md <<'EOF'\n" + "coproc\n" * 1001 + "EOF"),  # too many to read
+    (False, "coproc cat > {d}/PROGRESS.md " + _COPY + "\nwait"),  # made, with a status unread
     (False, "! cat > {d}/none/PROGRESS.md " + _COPY),
     (False, "cat > {d}/none/PROGRESS.md <<'EOF' &\n# Plan\nEOF"),
     (False, "cat > {d}/none/PROGRESS.md <<'EOF' | cat\n# Plan\nEOF"),
@@ -225,6 +229,23 @@ def _write(path: Path, text: str, mtime: float | None = None) -> None:
     path.write_text(text, encoding="utf-8", newline="")
     if mtime is not None:
         os.utime(path, (mtime, mtime))
+
+
+def _sh(path: Path | str) -> str:
+    """Return *path* as one shell word: a temp root may hold a space."""
+    return shlex.quote(Path(path).as_posix())
+
+
+def _bash_oracle(command: str, cwd: Path) -> str:
+    """Run *command* with bash, the oracle of a replay, and return its output.
+
+    Bounded (its whole process group is killed after 30 s), stdin closed and
+    without the startup file a caller's ``BASH_ENV`` / ``ENV`` names; it must exit 0.
+    """
+    env = {key: value for key, value in os.environ.items() if key not in ("BASH_ENV", "ENV")}
+    ran = run_process_group([find_bash() or "bash", "-c", command], 30, env=env, cwd=str(cwd))
+    assert ran.returncode == 0, (command, ran.returncode, ran.stderr)
+    return ran.stdout
 
 
 def _log_of(task_id: str) -> str:
@@ -484,7 +505,7 @@ def test_a_here_document_append_replays_only_the_text_it_appended(
     tools = UsefulTools(work_dir=str(tmp_path))
     tools.redirect = True  # as under an agent
     # as_posix: bash eats the backslashes of a Windows path.
-    command = f"cat >> {log.as_posix()} <<'EOF'\n- MY-ENTRY\nEOF"
+    command = f"cat >> {_sh(log)} <<'EOF'\n- MY-ENTRY\nEOF"
     with pytest.raises(ToolRedirect) as redirect:
         tools.Bash(command=command, description="log")
     content = redirect.value.arguments["content"]
@@ -497,7 +518,7 @@ def test_a_here_document_append_replays_only_the_text_it_appended(
     assert _log_of(_task(tmp_path, appended, now - 60)) == "- MY-ENTRY"
     overwritten = [
         {"type": "tool_call", "name": "Bash",
-         "command": f"cat > {log.as_posix()} <<'EOF'\n# mine\nEOF"},
+         "command": f"cat > {_sh(log)} <<'EOF'\n# mine\nEOF"},
         *_write_call(log, "# mine\n"),
         {"type": "tool_result", "content": "ok", "tool_name": "Bash"},
     ]
@@ -541,7 +562,7 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
     log = scratch / "PROGRESS.md"
     tools = UsefulTools(work_dir=str(tmp_path))
     tools.redirect = True  # as under an agent
-    create = f"cat > {log.as_posix()} <<'EOF'\n# Plan\n- step 1\nEOF"
+    create = f"cat > {_sh(log)} <<'EOF'\n# Plan\n- step 1\nEOF"
     created = _bash_call(create, tools.Bash(command=create, description="log"))
     assert created[1]["content"] == ""
     assert log.read_text(encoding="utf-8") == "# Plan\n- step 1\n"
@@ -550,7 +571,7 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
 
     # An append: as the shell ran it, and as the Write it is applied as once the
     # file exists (the call that follows the Bash call): the body is added once.
-    append = f"cat >> {log.as_posix()} <<'EOF'\n- step 2\nEOF"
+    append = f"cat >> {_sh(log)} <<'EOF'\n- step 2\nEOF"
     with pytest.raises(ToolRedirect) as redirect:
         tools.Bash(command=append, description="log")
     applied = [
@@ -577,7 +598,7 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
     # assigns before the copy's words are read (r3).  The host's tool refuses to run either.
     for command in (
         'cd tmp; tee -a "$PWD"/PROGRESS.md <<\'EOF\' > /dev/null\n- lost\nEOF',
-        f"S=; : <<X; tee -a {tmp_path.as_posix()}/tmp/$S/PROGRESS.md <<'EOF' > /dev/null\n"
+        f"S=; : <<X; tee -a {_sh(tmp_path)}/tmp/$S/PROGRESS.md <<'EOF' > /dev/null\n"
         "${S:=a}\nX\n- lost\nEOF",
     ):
         stayed = _bash_call(command, "")
@@ -593,7 +614,7 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
     for body, budget in bodies:
         shutil.rmtree(scratch / "tee", ignore_errors=True)
         (scratch / "tee").mkdir()
-        echo = f"tee {scratch.as_posix()}/tee/PROGRESS.md <<'EOF'\n{body}EOF"
+        echo = f"tee {_sh(scratch)}/tee/PROGRESS.md <<'EOF'\n{body}EOF"
         result = tools.Bash(command=echo, description="log", max_output_chars=budget)
         assert result.startswith(body.splitlines()[0]) and (result == plan) == (budget == len(plan))
         assert _log_of(_task(tmp_path, _bash_call(echo, result), now - 60)) == body.rstrip()
@@ -601,7 +622,7 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
     # The container's failure line inside the text closes nothing: the copy was made.
     inner = "# Plan\n[exit code: 1]\n[note: the sleep of 1s]\n- keep going\n"
     (scratch / "inner").mkdir()
-    echo = f"tee {scratch.as_posix()}/inner/PROGRESS.md <<'EOF'\n{inner}EOF"
+    echo = f"tee {_sh(scratch)}/inner/PROGRESS.md <<'EOF'\n{inner}EOF"
     assert tools.Bash(command=echo, description="log") == inner
     assert _log_of(_task(tmp_path, _bash_call(echo, inner), now - 60)) == inner.rstrip()
     # Nor does one that notes glued on a line follow, and then other text, in the result of
@@ -609,22 +630,22 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
     # was tried, twice the time with each note more: 20 s of this thread's for these).
     glued = "# Plan\n[exit code: 1]\n" + "Waited on job j1. " * 24 + "\n- keep going\n"
     (scratch / "glued").mkdir()
-    echo = f"tee {scratch.as_posix()}/glued/PROGRESS.md <<'EOF'\n{glued}EOF"
+    echo = f"tee {_sh(scratch)}/glued/PROGRESS.md <<'EOF'\n{glued}EOF"
     read = [{"type": "tool_call", "name": "Read"}, {"type": "tool_result", "content": glued}]
     began = time.thread_time()
     assert _log_of(_task(tmp_path, [*read, *_bash_call(echo, glued)], now - 60)) == glued.rstrip()
     assert time.thread_time() - began < 2
 
     # Results that do not say the copy was made: the log stays as it was.
-    lost = f"cat > {log.as_posix()} <<'EOF'\n# lost\nEOF"
+    lost = f"cat > {_sh(log)} <<'EOF'\n# lost\nEOF"
     _write(tmp_path / "PROGRESS.md", "# another task's, not shown to this one\n")
-    unshown = f"cat > {tmp_path.as_posix()}/PROGRESS.md <<'EOF'\n# lost\nEOF"
+    unshown = f"cat > {_sh(tmp_path)}/PROGRESS.md <<'EOF'\n# lost\nEOF"
     refused = tools.Bash(command=unshown, description="log")
     assert refused.startswith("REFUSED: the command did not run")
-    missing = f"cat > {scratch.as_posix()}/none/PROGRESS.md <<'EOF'\n# lost\nEOF"
+    missing = f"cat > {_sh(scratch)}/none/PROGRESS.md <<'EOF'\n# lost\nEOF"
     failed = tools.Bash(command=missing, description="log")
     assert failed.startswith("Error (exit code 1)")
-    more = f"cat > {scratch.as_posix()}/PROGRESS_LOG.md <<'EOF'\n# lost\nEOF\necho ok"
+    more = f"cat > {_sh(scratch)}/PROGRESS_LOG.md <<'EOF'\n# lost\nEOF\necho ok"
     assert tools.Bash(command=more, description="log") == "ok\n"
     # A call that polls its command or hands it to a job says nothing of the command's end:
     # a container's record of one is blank.
@@ -633,13 +654,13 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
         unsettled, ({"until": "x"}, {"background": "True"}, {"on_timeout": "background"}),
     ):
         call[0]["extras"] = extras
-    unmade = f"tee {scratch.as_posix()}/none/PROGRESS.md <<'EOF'\n{plan}EOF"
+    unmade = f"tee {_sh(scratch)}/none/PROGRESS.md <<'EOF'\n{plan}EOF"
     # A failed copy of the very text its failure prints: no echo, ``cat`` prints nothing.
     quoting = missing.replace("# lost\n", failed)
     assert tools.Bash(command=quoting, description="log") == failed
     # A failed ``tee`` of lines like the one its result opens with, cut: longer by that line.
     lines = "Error (exit code 1):\n" * 60
-    repeated = f"tee {scratch.as_posix()}/none/PROGRESS.md 2>/dev/null <<'EOF'\n{lines}EOF"
+    repeated = f"tee {_sh(scratch)}/none/PROGRESS.md 2>/dev/null <<'EOF'\n{lines}EOF"
     for unproven in (
         _bash_call(unshown, refused),
         _bash_call(missing, failed),
@@ -661,7 +682,13 @@ def test_a_here_document_that_creates_the_log_is_replayed_from_its_bash_call(
         _bash_call(lost.replace("PROGRESS.md", "notes.md"), ""),  # no progress log
         # Shapes the host tool refuses to run: a record of one names no file, or hides commands.
         _bash_call("X=$(pwd); cat > $X/PROGRESS.md <<'EOF'\n# lost\nEOF", ""),
-        _bash_call(f"HOME={scratch.as_posix()}; cat > ~/PROGRESS.md <<'EOF'\n# lost\nEOF", ""),
+        _bash_call(f"HOME={_sh(scratch)}; cat > ~/PROGRESS.md <<'EOF'\n# lost\nEOF", ""),
+        # (P165-11: a named coprocess sets its NAME, here the ``HOME`` that ``~`` expands,
+        # also when the name is quoted or expanded)
+        *(_bash_call(f"n=HOME; o=OME; coproc {name} {{ sleep 1; }}; mkdir -p \"$HOME\"; "
+                     "cat >> ~/PROGRESS.md <<'EOF'\n# lost\nEOF", "")
+          for name in ("HOME", "'HOME'", '"HOME"', "\\HOME", "$n", "${n}",
+                       "H'OME'", "H\\OME", "H${o}", "H$(echo OME)")),
         _bash_call("{ " * 60 + ":; " + "}; " * 60 + lost, ""),
     ):
         task_id = _task(tmp_path, [*created, *unproven], now - 60)
@@ -696,14 +723,11 @@ def test_a_copy_after_a_cd_is_replayed_only_where_the_inherited_cdpath_leaves_it
         work = tmp_path / str(number)
         (work / "sub" / "d").mkdir(parents=True)
         _write(work / "d" / "PROGRESS.md", "# Plan\n")
-        command = command.format(d=work.as_posix())
-        ran = subprocess.run(
-            [find_bash() or "bash", "-c", command], cwd=work, stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, check=False, timeout=30)
-        assert ran.returncode == 0, (command, ran.stderr)
+        command = command.format(d=_sh(work))
+        output = _bash_oracle(command, work)
         held = (work / "d" / "PROGRESS.md").read_text(encoding="utf-8")
         assert held == "# Plan\n" + "- step `2`\n" * appended, command
-        events = [*_write_call("d/PROGRESS.md", "# Plan\n"), *_bash_call(command, ran.stdout)]
+        events = [*_write_call("d/PROGRESS.md", "# Plan\n"), *_bash_call(command, output)]
         shown = task_digest.progress_log_tail({"work_dir": str(work), "events": events})
         assert shown == held, command
 
@@ -730,17 +754,14 @@ def test_a_copy_inside_a_longer_command_is_replayed_when_exit_status_0_proves_it
     for number, (proven, template) in enumerate(_EXIT_0):
         folder = tmp_path / str(number)
         folder.mkdir()
-        command = template.format(d=folder.as_posix())
+        command = template.format(d=_sh(folder))
         call = {"command": command, "description": "log"}
         printer.start_recording()
         printer.print("Bash", type="tool_call", tool_input=call)
         result = tools.Bash(command=command, description="log")
         if result == DESTRUCTIVE_VERDICT:
             assert not proven and not list(folder.iterdir()), command
-            result = subprocess.run(
-                [find_bash() or "bash", "-c", command], cwd=tmp_path, capture_output=True,
-                text=True, check=True,
-            ).stdout
+            result = _bash_oracle(command, tmp_path)
         if any(bash_version() < since for mark, since in _SINCE if mark in command):
             assert not proven and result, command
             result = ""
@@ -770,33 +791,33 @@ def test_a_copy_the_bash_tool_made_as_a_write_itself_is_replayed_from_its_result
     tools = UsefulTools(work_dir=str(tmp_path))
     events: list[dict[str, Any]] = []
     for command, opening in (
-        (f"cat > {log} <<'EOF'\n# Plan\nEOF", ""),  # creates its file: the shell runs it
-        (f"cat >> {log} <<'EOF'\n- step 2\nEOF", "Appended through Write("),
-        (f"cat >> {log} <<'EOF'\n- step 3\nEOF\nfalse", "Appended through Write("),
+        (f"cat > {_sh(log)} <<'EOF'\n# Plan\nEOF", ""),  # creates its file: the shell runs it
+        (f"cat >> {_sh(log)} <<'EOF'\n- step 2\nEOF", "Appended through Write("),
+        (f"cat >> {_sh(log)} <<'EOF'\n- step 3\nEOF\nfalse", "Appended through Write("),
         (
-            f"cat 2>/dev/null > {scratch.as_posix()}/none/PROGRESS.md <<'EOF'\n# lost\nEOF\n"
+            f"cat 2>/dev/null > {_sh(scratch)}/none/PROGRESS.md <<'EOF'\n# lost\nEOF\n"
             "printf 'Applied as Write(file_path=x): ok\\n'",
             "Applied as Write(file_path=x): ok",
         ),
-        (f"cat > {scratch.as_posix()}/folder/PROGRESS.md <<'EOF'\n# lost\nEOF", "Not applied: "),
-        (f"cat > {notes} <<'EOF'\nnotes\nEOF", ""),
-        (f"cat > {notes} <<'EOF'\n# no log\nEOF", "Applied as Write("),
+        (f"cat > {_sh(scratch)}/folder/PROGRESS.md <<'EOF'\n# lost\nEOF", "Not applied: "),
+        (f"cat > {_sh(notes)} <<'EOF'\nnotes\nEOF", ""),
+        (f"cat > {_sh(notes)} <<'EOF'\n# no log\nEOF", "Applied as Write("),
     ):
         result = tools.Bash(command=command, description="log")
         assert result.startswith(opening) and bool(result) == bool(opening), result
         events += _bash_call(command, result)
     # As the tool reports a rewrite it made as an ``Edit`` and the rest it ran after it.
-    rest = f"cat > {scratch.as_posix()}/none/PROGRESS.md <<'EOF'\n# lost\nEOF"
+    rest = f"cat > {_sh(scratch)}/none/PROGRESS.md <<'EOF'\n# lost\nEOF"
     edited = (
         f'Applied as Edit(file_path="{notes}", old_string="no", new_string="a"): Successfully '
         "replaced 1 occurrence(s)\nThen made Bash(command=...), whose result follows:\n"
         "Error (exit code 1):\n"
     )
-    events += _bash_call(f"sed -i 's/no/a/' {notes} && {rest}", edited)
+    events += _bash_call(f"sed -i 's/no/a/' {_sh(notes)} && {rest}", edited)
     # As the container tool reports a failed ``tee`` of a text that opens with those words
     # (review FX06c/1 of round 2): the status that closes the result is read first.
     echo = 'Applied as Write(file_path="x"): ok\n'
-    missed = f"tee {scratch.as_posix()}/none/PROGRESS.md 2>/dev/null <<'EOF'\n{echo}EOF"
+    missed = f"tee {_sh(scratch)}/none/PROGRESS.md 2>/dev/null <<'EOF'\n{echo}EOF"
     assert tools.Bash(command=missed, description="log") == "Error (exit code 1):\n" + echo
     events += _bash_call(missed, _with_exit_code(echo, 1))
     assert task_digest.progress_log_tail({"events": events}) == "# Plan\n- step 2\n"

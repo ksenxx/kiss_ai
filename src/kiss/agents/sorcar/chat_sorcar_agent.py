@@ -302,7 +302,7 @@ def _extract_result_summary(result: str) -> str:
     """Return the persistable summary text for a finished run's *result*.
 
     :func:`_result_summary_text` for a caller that holds only the raw
-    result (the task-update side channel); :meth:`ChatSorcarAgent.run`
+    result (the replay of ``eta_judge``); :meth:`ChatSorcarAgent.run`
     parses once and shares the mapping with its persistence steps.
 
     Args:
@@ -353,10 +353,14 @@ class ChatSorcarAgent(SorcarAgent):
         # ``task_history.sea`` column.  Empty for a plain run.
         self.sea_name: str = ""
         # True when the cron scheduler launched this run, or a cron run
-        # dispatched it as a sub-task (see cron_agent.is_cron_run); set
-        # by the task runner and persisted in the ``task_history.is_cron``
-        # column, which the CHATS list's Cron chip filters on.
+        # dispatched it as a sub-task (see cron_agent.is_cron_run).
         self.is_cron_job: bool = False
+        # The daemon knows whether a person started this run. A helper
+        # launched directly (e.g. a merge) has no daemon command; if it
+        # has no parent, it too belongs behind the Chats list's Cron chip.
+        # Do not make an automatic run a scheduled job: that would also
+        # change how its children are launched.
+        self.automatic: bool | None = None
         # The user this run is for: the e-mail address of the user whose
         # command started it (``""`` while nobody is signed in on the
         # machine); set by the task runner and persisted in the
@@ -651,6 +655,14 @@ class ChatSorcarAgent(SorcarAgent):
             logger.warning("pending remote charges of %s not banked", task_id, exc_info=True)
         return newest
 
+    @property
+    def is_cron_row(self) -> bool:
+        """Whether the run belongs behind the Cron chip in chat history."""
+        automatic = self.automatic
+        if automatic is None:
+            automatic = not (self._subagent_info or {}).get("parent_task_id")
+        return self.is_cron_job or automatic
+
     def _build_extra_payload(
         self,
         model: str,
@@ -687,7 +699,7 @@ class ChatSorcarAgent(SorcarAgent):
             payload["subagent"] = self._subagent_info
         if self.sea_name:
             payload["sea"] = self.sea_name
-        if self.is_cron_job:
+        if self.is_cron_row:
             payload["is_cron"] = True
         if self.user:
             payload["user"] = self.user
@@ -936,8 +948,9 @@ class ChatSorcarAgent(SorcarAgent):
 
         The event is recorded and persisted by the run's printer
         (``task_settings`` is a display event), so replays and shares
-        repopulate the task panel's settings info.  A headless run (a
-        fan-out child without a printer) persists it itself, as
+        repopulate the task panel's settings info.  A run whose printer
+        records nothing (a fan-out child without a printer, a channel
+        agent's console printer) persists it itself, as
         :meth:`_persist_replay_events_if_missing` does for the prompt
         and the result.
 
@@ -947,7 +960,7 @@ class ChatSorcarAgent(SorcarAgent):
             task_id: The task's ``task_history`` row id.
             task_settings: The settings payload (:meth:`_task_settings_payload`).
         """
-        if run_printer is None:
+        if not hasattr(run_printer, "start_recording"):
             _append_chat_event(
                 {"type": "task_settings", "settings": task_settings}, task_id=task_id,
             )
@@ -982,7 +995,7 @@ class ChatSorcarAgent(SorcarAgent):
         through the path the first one took (the
         run's printer, which records it, persists it and sends it to
         every tab that shows the task; the stored transcript itself for
-        a run without a printer).  The row is written first: when that
+        a run whose printer records nothing).  The row is written first: when that
         fails nothing has changed.  ``_budget_lock`` is held throughout,
         so two changes are published in the order they are stored, and
         the run's cleanup, which takes it to end the changes, saves the
@@ -1009,13 +1022,13 @@ class ChatSorcarAgent(SorcarAgent):
             super().set_max_budget(max_budget)
             running.settings = {**without_budget_marks(running.settings), "max_budget": max_budget}
             event: dict[str, Any] = {"type": "task_settings", "settings": running.settings}
-            if running.printer is None:
+            if not hasattr(running.printer, "start_recording"):
                 _append_chat_event(event, task_id=running.task_id)
-            else:
+            if running.printer is not None:
                 # The command's thread has no task bound to it: the
                 # event names its task itself.
-                event["taskId"] = running.task_id
-                _safe_broadcast(getattr(running.printer, "broadcast", None), event)
+                _safe_broadcast(getattr(running.printer, "broadcast", None),
+                                {**event, "taskId": running.task_id})
         return True
 
     def run(  # type: ignore[override]
@@ -1049,6 +1062,7 @@ class ChatSorcarAgent(SorcarAgent):
         use_memory: bool | None = None,
         tool_profile: str = "",
         live_browser: Any = None,
+        app_tools: Callable[[], list[Callable[..., Any]]] | None = None,
         prompt_suffix: str = "",
         system_prompt_hook: Callable[[str], str] | None = None,
         tools_hook: Callable[[list[Callable[..., Any]]], list[Callable[..., Any]]] | None = None,
@@ -1119,6 +1133,7 @@ class ChatSorcarAgent(SorcarAgent):
                 without the chat history: the ``task_settings`` event
                 reports it and the base run is given it.
             live_browser: The daemon's ``BrowserTabService``.
+            app_tools: The daemon's builder of the two app tools.
             prompt_suffix: Caller-supplied suffix already appended to
                 *prompt_template*, recorded so a ``run_agent`` sub-task
                 inherits it.
@@ -1420,6 +1435,7 @@ class ChatSorcarAgent(SorcarAgent):
                 use_memory=use_memory,
                 tool_profile=effective_profile,
                 live_browser=live_browser,
+                app_tools=app_tools,
                 prompt_suffix=prompt_suffix,
                 system_prompt_hook=system_prompt_hook,
                 tools_hook=tools_hook,

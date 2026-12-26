@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -37,36 +36,26 @@ from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.core.test_features_integration import (  # noqa: F401
     _restore_default_config,
 )
-from kiss.tests.webapp.test_remote_tab_settings_button import _start_live_server
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
 
 
 @contextmanager
 def _live_settings_sheet(tmp_path: Path) -> Iterator[Page]:
     """Yield a Chromium page of a daemon serving *tmp_path*, with its Settings sheet open."""
-    ready, done = threading.Event(), threading.Event()
-    state: dict[str, object] = {}
-    server = threading.Thread(
-        target=_start_live_server, args=(tmp_path, ready, done, state), daemon=True
-    )
-    server.start()
-    try:
-        assert ready.wait(30) and "error" not in state, state
+    with live_remote_server(tmp_path) as port:
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--ignore-certificate-errors"])
             try:
                 page = browser.new_page(ignore_https_errors=True)
-                url = f"https://127.0.0.1:{state['port']}/"
+                url = f"https://127.0.0.1:{port}/"
+                # main.js binds #settings-row in its synchronous init(),
+                # before the DOMContentLoaded this navigation waits for.
                 goto_retrying_network_change(page, url, wait_until="domcontentloaded")
-                page.wait_for_selector("#more-btn", state="attached")
-                page.wait_for_timeout(200)
                 page.click("#settings-row")
                 page.wait_for_selector("#settings-panel.open", state="attached")
                 yield page
             finally:
                 browser.close()
-    finally:
-        done.set()
-        server.join(timeout=30)
 
 
 # The boxes around the help of "Drive my Chrome", read in one go (the
@@ -138,9 +127,6 @@ class TestApiKeySetupAndDeletion:
         monkeypatch.setenv("SHELL", "/bin/zsh")
         for k in API_KEY_ENV_VARS:
             monkeypatch.delenv(k, raising=False)
-        from kiss.core import config as config_module
-
-        monkeypatch.setattr(config_module, "DEFAULT_CONFIG", config_module.DEFAULT_CONFIG)
 
     def test_delete_key_by_saving_empty(self) -> None:
         """Saving an empty key via the config panel deletes it everywhere.

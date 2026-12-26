@@ -24,16 +24,21 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from types import CodeType
-from typing import Any, cast
+from typing import Any
 
 from kiss.agents.sorcar import persistence as th
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import clear_agent_states, join_run_workers
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+    request_text,
+)
 from kiss.tests.server.pause import Pause, Pauses
 
 
@@ -41,27 +46,25 @@ class TestRunStartRace(unittest.TestCase):
     """Another connection's command lands in the start window of a run."""
 
     def setUp(self) -> None:
+        self._earlier_threads = set(threading.enumerate())
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt3-race-")
-        self.server = AgentServer()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(clear_agent_states)
         self.events: list[dict[str, Any]] = []
+        # The text of every model request: what each run was seeded with.
         self.run_inputs: list[str] = []
         self._events_lock = threading.Lock()
+        self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
+        self.server = AgentServer()
         self.server.printer.broadcast = self._record  # type: ignore[method-assign]
+        # Runs first: no worker outlives the test into the cleanups above.
+        self.addCleanup(join_run_workers, self._earlier_threads)
 
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-        run_inputs = self.run_inputs
-
-        def stub_run(self_agent: object, **kwargs: object) -> str:
-            run_inputs.append(str(kwargs))
-            return "success: true\nsummary: ok\n"
-
-        self._parent_class.run = stub_run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        with self._events_lock:
+            self.run_inputs.append(request_text(request))
+        return finish_response("ok")
 
     def _record(self, event: dict[str, Any]) -> None:
         with self._events_lock:
@@ -81,7 +84,10 @@ class TestRunStartRace(unittest.TestCase):
             "workDir": str(work_dir),
             "useWorktree": False,
             "autoCommit": False,
-            "model": "",
+            "model": STANDIN_MODEL,
+            "modelConfig": self.standin.model_config,
+            "classifyTasks": False,
+            "useWebTools": False,
         }
 
     def test_concurrent_second_submit_is_dropped(self) -> None:
@@ -91,7 +97,7 @@ class TestRunStartRace(unittest.TestCase):
             target=self.server._cmd_run, args=(dict(cmd),), daemon=True,
         )
         with Pause(AgentServer._publish_tabs_state.__code__, bool) as gate:
-            t1.start()
+            self._start(t1)
             assert gate.paused.wait(timeout=30), "first _cmd_run never published its tab"
             with self.server._state_lock:
                 first_state = agent_state.find_by_tab(tab_id)
@@ -113,8 +119,7 @@ class TestRunStartRace(unittest.TestCase):
             assert queued == ["bughunt3 race task"], (
                 "the racing submit must be queued as steering, not dropped"
             )
-        t1.join(timeout=30)
-        self._wait_until_idle(tab_id)
+        self._join_starter(t1)
 
     def _replay_into_start_window(self, hold: CodeType) -> tuple[str, str, str]:
         """Replay another chat's task into a tab whose run is held at *hold*.
@@ -128,13 +133,12 @@ class TestRunStartRace(unittest.TestCase):
             target=self.server._cmd_run, args=(self._run_cmd(tab_id),), daemon=True,
         )
         with Pause(hold, bool) as gate:
-            starter.start()
+            self._start(starter)
             assert gate.paused.wait(timeout=30)
             run_state = agent_state.find_by_tab(tab_id)
             assert run_state is not None
             self.server._replay_session(other_chat, tab_id, task_id=str(other_task))
-        starter.join(timeout=30)
-        self._wait_until_idle(tab_id)
+        self._join_starter(starter)
         return tab_id, run_state.chat_id, other_chat
 
     def test_replay_published_after_the_run_keeps_the_tab(self) -> None:
@@ -153,7 +157,7 @@ class TestRunStartRace(unittest.TestCase):
             (tab, chat) for tab, chat, _task in self.server.tab_registry.bound_tabs()
         ]
         self.server._cmd_run(self._run_cmd(tab_id))
-        self._wait_until_idle(tab_id)
+        join_run_workers(self._earlier_threads)
         assert [e.get("chat_id") for e in self._frames("clear")] == [other_chat]
 
     def test_run_published_after_a_replay_takes_the_tab_back(self) -> None:
@@ -184,15 +188,14 @@ class TestRunStartRace(unittest.TestCase):
         run_gate = Pause(AgentServer._registry_update_tab.__code__, bool)
         commit_gate = Pause(AgentServer._commit_replay_publication.__code__, bool)
         with Pauses(run_gate, commit_gate):
-            starter.start()
+            self._start(starter)
             assert run_gate.paused.wait(timeout=30)
             run_state = agent_state.find_by_tab(tab_id)
             assert run_state is not None
-            replayer.start()
+            self._start(replayer)
             assert commit_gate.paused.wait(timeout=30), "the replay never published"
             run_gate.release()
-            starter.join(timeout=30)
-            self._wait_until_idle(tab_id)
+            self._join_starter(starter)
         replayer.join(timeout=30)
         assert not replayer.is_alive()
         assert self.server._tab_chat_views[tab_id] == run_state.chat_id
@@ -201,24 +204,26 @@ class TestRunStartRace(unittest.TestCase):
             "the run was seeded with the task the superseded replay had staged"
         )
 
-    def _wait_until_idle(self, tab_id: str) -> None:
-        """Wait for the tab's run, and the re-run of a prompt it left queued, to end."""
-        # The stubbed first run never drains the queued prompt, so the
-        # runner re-submits it as the tab's next run once the first
-        # worker has torn down; wait for that sequential second run.
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            with self.server._state_lock:
-                st = agent_state.find_by_tab(tab_id)
-                thread = st.task_thread if st is not None else None
-            if thread is not None:
-                thread.join(timeout=max(0.0, deadline - time.time()))
-                continue
-            time.sleep(0.2)
-            with self.server._state_lock:
-                st = agent_state.find_by_tab(tab_id)
-                if st is None or st.task_thread is None:
-                    break
+    def _start(self, thread: threading.Thread) -> None:
+        """Start *thread*, registering its checked join as the next cleanup.
+
+        A failed assertion inside a pause leaves the block (releasing
+        the thread) and the test: the join still runs, before
+        :meth:`setUp`'s cleanups drain the workers and remove what
+        the thread works on.
+        """
+        thread.start()
+        self.addCleanup(self._join_starter, thread)
+
+    def _join_starter(self, starter: threading.Thread) -> None:
+        """Join *starter* (a ``_cmd_run`` or a replay), then every run it led to.
+
+        A prompt a run left queued is re-submitted by its worker as the
+        tab's next run, so the workers are joined until none is left.
+        """
+        starter.join(timeout=30)
+        assert not starter.is_alive(), f"{starter.name} never returned"
+        join_run_workers(self._earlier_threads)
 
 
 if __name__ == "__main__":

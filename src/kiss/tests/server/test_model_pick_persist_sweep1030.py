@@ -33,7 +33,6 @@ from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 FIRST = "gpt-5.5"
 SECOND = "gpt-4o-mini"
-THIRD = "claude-opus-4-1"
 
 _needs_unreadable_file = unittest.skipIf(
     sys.platform == "win32" or is_root(),

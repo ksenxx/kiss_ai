@@ -16,69 +16,30 @@ substitution, and the command over the real local WSS transport.
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 import json
-import os
 import re
-import shutil
 import stat
-import tempfile
 import threading
 import unittest
-from pathlib import Path
-from typing import Any
 
 from kiss.server import tricks
 from kiss.server.commands import _CommandsMixin
 from kiss.server.sorcar import API, validate_command
-from kiss.server.web_server import RemoteAccessServer, _build_html
+from kiss.server.web_server import _build_html
 from kiss.tests.conftest import is_root, posix_only
-from kiss.tests.local_ws import open_local_connection
-
-_BUNDLED = "## Trick\n\nBundled promptlet one.\n\n## Trick\n\nBundled two.\n"
-_USER = (
-    "Notes the user typed above the first heading.\n\n"
-    "## Trick\n\nFirst mine.\n\n"
-    "## Other\n\nNot a trick, stays put.\n\n"
-    "## Trick\n\nSecond mine.\n\n"
-    "## Trick\n\nThird mine.\n"
+from kiss.tests.server.promptlet_harness import (
+    USER,
+    TricksCommandHome,
+    TricksEndpoint,
+    TricksHome,
 )
 
 
-class _TricksHome(unittest.TestCase):
-    """Pin ``KISS_HOME`` and ``KISS_INJECTIONS_PATH`` to temp files."""
-
-    def setUp(self) -> None:
-        self._saved = {
-            k: os.environ.get(k) for k in ("KISS_HOME", "KISS_INJECTIONS_PATH")
-        }
-        self.home = Path(tempfile.mkdtemp(prefix="kiss_del_trick_"))
-        self.kiss_dir = self.home / ".kiss"
-        self.kiss_dir.mkdir(parents=True)
-        bundled = self.kiss_dir / "bundled_INJECTIONS.md"
-        bundled.write_text(_BUNDLED, encoding="utf-8")
-        os.environ["KISS_HOME"] = str(self.kiss_dir)
-        os.environ["KISS_INJECTIONS_PATH"] = str(bundled)
-        self.user_file = self.kiss_dir / "MY_INJECTION.md"
-
-    def tearDown(self) -> None:
-        for k, v in self._saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        shutil.rmtree(self.home, ignore_errors=True)
-
-    def user_text(self) -> str:
-        return self.user_file.read_text(encoding="utf-8")
-
-
-class TestReadTricksData(_TricksHome):
+class TestReadTricksData(TricksHome):
     """``read_tricks_data`` counts the leading user-owned entries."""
 
     def test_counts_user_tricks_before_bundled(self) -> None:
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
         self.assertEqual(
             tricks.read_tricks_data(),
             {
@@ -106,11 +67,11 @@ class TestReadTricksData(_TricksHome):
         )
 
 
-class TestDeleteMyInjectionTrick(_TricksHome):
+class TestDeleteMyInjectionTrick(TricksHome):
     """The helper drops exactly the matching ``## Trick`` section(s)."""
 
     def test_deletes_middle_section_and_keeps_everything_else(self) -> None:
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
         self.assertIsNone(tricks.delete_my_injection_trick("  Second mine.  "))
         self.assertEqual(
             self.user_text(),
@@ -133,7 +94,7 @@ class TestDeleteMyInjectionTrick(_TricksHome):
         )
 
     def test_deletes_first_and_last_sections(self) -> None:
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
         self.assertIsNone(tricks.delete_my_injection_trick("First mine."))
         self.assertIsNone(tricks.delete_my_injection_trick("Third mine."))
         self.assertEqual(
@@ -205,7 +166,7 @@ class TestDeleteMyInjectionTrick(_TricksHome):
         self.assertEqual(self.user_text(), tricks.DEFAULT_MY_INJECTION)
 
     def test_unknown_body_reports_error_without_touching_file(self) -> None:
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
         self.assertEqual(
             tricks.delete_my_injection_trick("Bundled promptlet one."),
             "That promptlet is not in ~/.kiss/MY_INJECTION.md",
@@ -214,15 +175,15 @@ class TestDeleteMyInjectionTrick(_TricksHome):
             tricks.delete_my_injection_trick(""),
             "That promptlet is not in ~/.kiss/MY_INJECTION.md",
         )
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
     def test_section_with_another_heading_is_never_deleted(self) -> None:
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
         self.assertEqual(
             tricks.delete_my_injection_trick("Not a trick, stays put."),
             "That promptlet is not in ~/.kiss/MY_INJECTION.md",
         )
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
     def test_file_without_headings_reports_error(self) -> None:
         self.user_file.write_text("just prose\n", encoding="utf-8")
@@ -262,7 +223,7 @@ class TestDeleteMyInjectionTrick(_TricksHome):
         self.assertFalse(self.user_file.exists())
 
     def test_concurrent_deletes_of_different_tricks_keep_the_rest(self) -> None:
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
         results: list[str | None] = []
         barrier = threading.Barrier(2)
 
@@ -288,35 +249,12 @@ class TestDeleteMyInjectionTrick(_TricksHome):
         )
 
 
-class _FakePrinter:
-    def __init__(self) -> None:
-        self.messages: list[dict[str, Any]] = []
-
-    def broadcast(self, msg: dict[str, Any]) -> None:
-        self.messages.append(msg)
-
-
-class _FakeServer(_CommandsMixin):
-    def __init__(self) -> None:
-        self.printer: Any = _FakePrinter()
-        self.work_dir = "/tmp"
-        self._state_lock = threading.RLock()
-
-
-    def last(self, event_type: str) -> dict[str, Any] | None:
-        for msg in reversed(self.printer.messages):
-            if msg.get("type") == event_type:
-                return dict(msg)
-        return None
-
-
-class TestDeleteTrickCommand(_TricksHome):
+class TestDeleteTrickCommand(TricksCommandHome):
     """The daemon's ``deleteTrick`` rewrites the file and answers the panel."""
 
     def setUp(self) -> None:
         super().setUp()
-        self.server = _FakeServer()
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
 
     def test_command_is_in_the_catalog_and_handler_table(self) -> None:
         self.assertEqual(API["deleteTrick"].required, ("text",))
@@ -327,7 +265,7 @@ class TestDeleteTrickCommand(_TricksHome):
 
     def test_delete_rewrites_file_and_broadcasts_unstamped_list(self) -> None:
         self.server._cmd_delete_trick({"text": "Second mine.", "connId": "c1"})
-        msg = self.server.last("tricksData")
+        msg = self.last("tricksData")
         assert msg is not None
         self.assertNotIn(
             "connId", msg, "deletes repaint every window, not only the sender"
@@ -338,11 +276,11 @@ class TestDeleteTrickCommand(_TricksHome):
         )
         self.assertEqual(msg["userCount"], 2)
         self.assertNotIn("## Trick\n\nSecond mine.", self.user_text())
-        self.assertIsNone(self.server.last("error"))
+        self.assertIsNone(self.last("error"))
 
     def test_add_reply_also_carries_user_count(self) -> None:
         self.server._cmd_add_trick({"text": "Fourth mine."})
-        msg = self.server.last("tricksData")
+        msg = self.last("tricksData")
         assert msg is not None
         self.assertEqual(msg["userCount"], 4)
         self.assertEqual(msg["tricks"][3], "Fourth mine.")
@@ -351,36 +289,36 @@ class TestDeleteTrickCommand(_TricksHome):
         self.server._cmd_delete_trick(
             {"text": "Bundled promptlet one.", "connId": "c9"}
         )
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertEqual(err["connId"], "c9")
         self.assertEqual(
             err["text"], "That promptlet is not in ~/.kiss/MY_INJECTION.md"
         )
         self.assertEqual(err["command"], "deleteTrick")
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
         # The panel dropped the row before asking; the error is followed
         # by the list on disk, stamped for the sender, to put it back.
         self.assertEqual(
-            [m["type"] for m in self.server.printer.messages],
+            [m["type"] for m in self.events],
             ["error", "tricksData"],
         )
-        resync = self.server.printer.messages[-1]
+        resync = self.events[-1]
         self.assertEqual(resync["connId"], "c9")
         self.assertEqual(resync["userCount"], 3)
         self.assertEqual(resync["tricks"][:3], ["First mine.", "Second mine.", "Third mine."])
 
     def test_non_string_text_is_treated_as_empty(self) -> None:
         self.server._cmd_delete_trick({"text": ["First mine."]})
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertNotIn("connId", err)
         self.assertEqual(
             err["text"], "That promptlet is not in ~/.kiss/MY_INJECTION.md"
         )
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
         # No connId to stamp: the resync reaches every window, unstamped.
-        resync = self.server.last("tricksData")
+        resync = self.last("tricksData")
         assert resync is not None
         self.assertNotIn("connId", resync)
 
@@ -388,30 +326,27 @@ class TestDeleteTrickCommand(_TricksHome):
     @unittest.skipIf(is_root(), "root ignores file permissions")
     def test_os_error_on_write_answers_error_not_crash(self) -> None:
         # Unwritable directory: the atomic rewrite cannot stage its temp file.
-        self.kiss_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
-        try:
+        with self.read_only_home():
             self.server._cmd_delete_trick({"text": "First mine.", "connId": "c2"})
-        finally:
-            self.kiss_dir.chmod(stat.S_IRWXU)
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertEqual(err["connId"], "c2")
         self.assertTrue(
             err["text"].startswith("Could not write ~/.kiss/MY_INJECTION.md: ")
         )
-        self.assertEqual(self.user_text(), _USER)
-        resync = self.server.last("tricksData")
+        self.assertEqual(self.user_text(), USER)
+        resync = self.last("tricksData")
         assert resync is not None
         self.assertEqual(resync["connId"], "c2")
         self.assertEqual(resync["userCount"], 3)
         self.assertIn("First mine.", resync["tricks"])
 
 
-class TestRemotePageUserCount(_TricksHome):
+class TestRemotePageUserCount(TricksHome):
     """The remote page, served before any login, holds the bundled promptlets only."""
 
     def test_build_html_holds_no_user_promptlet(self) -> None:
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
         html = _build_html()
         self.assertNotIn("{{MY_TRICKS_COUNT}}", html)
         m = re.search(r"window\.__MY_TRICKS_COUNT__\s*=\s*(\d+);", html)
@@ -422,66 +357,13 @@ class TestRemotePageUserCount(_TricksHome):
         self.assertEqual(json.loads(t.group(1)), ["Bundled promptlet one.", "Bundled two."])
 
 
-class TestDeleteTrickOverLocalConnection(_TricksHome):
+class TestDeleteTrickOverLocalConnection(TricksEndpoint):
     """``deleteTrick`` travels the real transport: local WSS → catalog → handler."""
 
-    def setUp(self) -> None:
-        super().setUp()
-        self.user_file.write_text(_USER, encoding="utf-8")
-        self.tmp = tempfile.TemporaryDirectory()
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True
-        )
-        self.loop_thread.start()
-        self.server = RemoteAccessServer(
-            local_endpoint_file=os.path.join(self.tmp.name, "sorcar-local.json"),
-            url_file=os.path.join(self.tmp.name, "remote-url.json"),
-        )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_private_async(), self.loop,
-        ).result(timeout=30)
-
-    def tearDown(self) -> None:
-        concurrent.futures.wait(
-            [asyncio.run_coroutine_threadsafe(self.server.stop_async(), self.loop)],
-            timeout=30,
-        )
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-        self.tmp.cleanup()
-        super().tearDown()
-
-    def _roundtrip(
-        self, cmd: dict[str, Any], want_type: str
-    ) -> dict[str, Any]:
-        async def _talk() -> dict[str, Any]:
-            reader, writer = await open_local_connection(self.server)
-            try:
-                writer.write(json.dumps(cmd).encode() + b"\n")
-                await writer.drain()
-                while True:
-                    line = await asyncio.wait_for(
-                        reader.readline(), timeout=10
-                    )
-                    if not line:
-                        raise AssertionError(
-                            f"connection closed before a {want_type!r} event"
-                        )
-                    event: dict[str, Any] = json.loads(line)
-                    if event.get("type") == want_type:
-                        return event
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        return asyncio.run_coroutine_threadsafe(_talk(), self.loop).result(
-            timeout=15
-        )
+    user_seed = USER
 
     def test_delete_over_the_wire_rewrites_file_and_returns_list(self) -> None:
-        event = self._roundtrip(
+        event = self.roundtrip(
             {"type": "deleteTrick", "text": "First mine."}, "tricksData"
         )
         self.assertEqual(
@@ -492,14 +374,14 @@ class TestDeleteTrickOverLocalConnection(_TricksHome):
         self.assertNotIn("First mine.", self.user_text())
 
     def test_missing_text_is_rejected_by_the_catalog(self) -> None:
-        event = self._roundtrip({"type": "deleteTrick"}, "error")
+        event = self.roundtrip({"type": "deleteTrick"}, "error")
         self.assertEqual(
             event["text"], "Invalid deleteTrick command: missing text"
         )
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
     def test_unknown_body_error_reaches_the_sender(self) -> None:
-        event = self._roundtrip(
+        event = self.roundtrip(
             {"type": "deleteTrick", "text": "Bundled two."}, "error"
         )
         self.assertEqual(

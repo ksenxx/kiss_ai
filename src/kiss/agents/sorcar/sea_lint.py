@@ -384,17 +384,19 @@ def lint_sea(path: Path, command: str | None = None) -> list[Finding]:
     """Return the findings for one script.
 
     Args:
-        path: The ``*_sea.py`` file.
+        path: The SEA module. A compiled module gets runtime checks only.
         command: The ``/command`` name the script is registered under,
             or ``None`` when it is not a command.
     """
     findings: list[Finding] = []
-    try:
-        source, _ = _read_source(path)
-        tree = ast.parse(source, filename=str(path))
-    except (OSError, *PARSE_ERRORS) as exc:
-        return [Finding(path, "broken", f"cannot parse: {exc}")]
-    findings.extend(_lint_source(path, source, tree))
+    tree = None
+    if path.suffix == ".py":
+        try:
+            source, _ = _decoded(path.read_bytes())
+            tree = ast.parse(source, filename=str(path))
+        except (OSError, *PARSE_ERRORS) as exc:
+            return [Finding(path, "broken", f"cannot parse: {exc}")]
+        findings.extend(_lint_source(path, source, tree))
     if any(f.code in ("renamed-key", "base-class", "removed-key") for f in findings):
         # The loader refuses renamed and removed keys; the rest needs the loaded script.
         return findings
@@ -460,6 +462,8 @@ def lint_sea(path: Path, command: str | None = None) -> list[Finding]:
                     f"locked key {key!r} has no value to protect",
                 )
             )
+    if tree is None:  # No source literals in a compiled SEA.
+        return findings
     # What the command registry reads (``declares_hidden``), from the tree at hand.
     literal = settings_literals(tree).get("hidden")
     hidden_line = literal.lineno if literal is not None and literal.value is True else 0
@@ -1117,24 +1121,17 @@ def _rewrites(tree: ast.Module, data: bytes) -> list[tuple[int, int, str, str]]:
     return edits
 
 
-def _read_source(path: Path) -> tuple[str, str]:
-    """Return the text of the script at *path* and the name of its encoding.
+def _decoded(data: bytes) -> tuple[str, str]:
+    """Return the text of the script whose bytes are *data* and the name of its encoding.
 
     Decoded as ``import`` decodes it (PEP 263): a UTF-8 byte-order mark
     is skipped (the encoding is then ``utf-8-sig``), a ``coding`` cookie
     honoured.
 
     Raises:
-        OSError: The file cannot be read.
         SyntaxError: The cookie names an unknown encoding.
         ValueError: The bytes do not decode (``UnicodeDecodeError``).
     """
-    return _decoded(path.read_bytes())
-
-
-def _decoded(data: bytes) -> tuple[str, str]:
-    """Return the text of the script whose bytes are *data* and the name of its encoding
-    (:func:`_read_source`)."""
     encoding = tokenize.detect_encoding(io.BytesIO(data).readline)[0]
     return data.decode(encoding), encoding
 
@@ -1146,7 +1143,7 @@ def fix_sea(path: Path) -> list[str]:
     (:func:`~kiss.agents.sorcar.sea_docs.publish_rewrite`), so a daemon loading
     the script meanwhile reads the old or the new text, never a
     truncated one; it is written in the script's own encoding, a
-    byte-order mark included (:func:`_read_source`).
+    byte-order mark included (:func:`_decoded`).
 
     Args:
         path: The ``*_sea.py`` file.
@@ -1161,6 +1158,8 @@ def fix_sea(path: Path) -> list[str]:
             rewritten or the rewrite staged (writing the rewrite of the
             script as read would undo that); the file is left as it is.
     """
+    if path.suffix != ".py":
+        return []
     original = read_original(path)
     source, encoding = _decoded(original.data)
     tree = ast.parse(source, filename=str(path))

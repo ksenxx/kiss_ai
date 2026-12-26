@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import contextlib
+import functools
 import http.server
 import io
 import json
@@ -29,7 +31,7 @@ import socket
 import threading
 import time
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
@@ -51,6 +53,7 @@ from kiss.server.dictation import (
     transcribe_said,
 )
 from kiss.server.speech import SAMPLE_RATE, trim_trailing_silence
+from kiss.tests.server.pause import Pause, any_call, logged
 from kiss.tests.server.test_voice_dual_check import _attached_wav_pcm, _tone_pcm
 
 ENGLISH = [{"code": "en"}]
@@ -100,6 +103,8 @@ class SpeechApi:
             ``None`` refuses the request, as a provider does a wrong key.
         written_delay: Seconds that reply is held back, or until the
             API is closed.
+        chat_status: The HTTP status of that reply; one that is not 200
+            is a provider that turns the request down and quotes it.
         words: What a realtime session makes out, a piece for each
             audio message it is sent; ``None`` refuses the sessions.
         events: Other events a session sends before it is ready.
@@ -115,6 +120,10 @@ class SpeechApi:
             "updates", "audio", "closed"}``.
         refused: How many sessions were refused.
         stalled: Set once a session has stalled.
+        chat_gate: Cleared while ``/chat/completions`` is to keep its
+            replies back.
+        heard_gate: Cleared while ``/audio/transcriptions`` is to keep
+            its replies back.
     """
 
     def __init__(
@@ -125,6 +134,7 @@ class SpeechApi:
         trickle: float = 0.0,
         written: str | None = "",
         written_delay: float = 0.0,
+        chat_status: int = 200,
         words: tuple[str, ...] | None = (),
         events: tuple[dict[str, Any], ...] = (),
         ready: bool = True,
@@ -136,6 +146,11 @@ class SpeechApi:
         self.trickle = trickle
         self.written = written
         self.written_delay = written_delay
+        self.chat_status = chat_status
+        self.chat_gate = threading.Event()
+        self.chat_gate.set()
+        self.heard_gate = threading.Event()
+        self.heard_gate.set()
         self.words = words
         self.events = events
         self.ready = ready
@@ -146,9 +161,16 @@ class SpeechApi:
         self.chats: list[bytes] = []
         self.sessions: list[dict[str, Any]] = []
         self.refused = 0
+        # The servers :meth:`_start` opened so far, which :meth:`_stop` closes;
+        # the lock makes a stop wait for a start still under way on the loop.
+        self._servers: list[Any] = []
+        self._lock = asyncio.Lock()
         api = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            # A client that sends no more of its request does not hold a thread for good.
+            timeout = 10
+
             def do_POST(self) -> None:  # noqa: N802 — http.server API
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 trickle = 0.0
@@ -159,15 +181,17 @@ class SpeechApi:
                         pcm = wav.readframes(wav.getnframes())
                     api.transcriptions.append({"fields": fields, "pcm": pcm})
                     api._closed.wait(api.delay)
+                    api.heard_gate.wait(60)
                     status, reply = api.status, api.heard
                     trickle = api.trickle
                 else:
                     api.chats.append(body)
                     api._closed.wait(api.written_delay)
+                    api.chat_gate.wait(60)
                     if api.written is None:
                         self.send_error(401, "Incorrect API key provided")
                         return
-                    status, reply = 200, {
+                    status, reply = api.chat_status, {
                         "id": "chatcmpl-canned", "object": "chat.completion",
                         "created": 0, "model": "gpt-audio",
                         "choices": [{
@@ -176,6 +200,9 @@ class SpeechApi:
                         }],
                         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
                     }
+                    if status != 200:
+                        # OpenAI 3 surfaces only error.message in the raised error.
+                        reply = {"error": {"message": f"cannot read {api.written!r}"}}
                 payload = json.dumps(reply).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -192,43 +219,78 @@ class SpeechApi:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 — http.server API
                 pass
 
-        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
-        self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
-        self._thread.start()
-        self.port: int = asyncio.run_coroutine_threadsafe(self._start(), self._loop).result(10)
+        # Each undo is registered right at its acquisition; a failed
+        # start runs those made so far, and :meth:`close` runs them all.
+        with contextlib.ExitStack() as rollback:
+            self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            rollback.callback(self._httpd.server_close)
+            self._httpd.socket.settimeout(5)  # an accept of a connection gone meanwhile ends
+            serving = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+            serving.start()
+            rollback.callback(serving.join, 10)
+            # Only once started: ``shutdown`` waits for ``serve_forever`` to return.
+            rollback.callback(self._httpd.shutdown)
+            self._loop = asyncio.new_event_loop()
+            rollback.callback(self._loop.close)
+            self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+            self._thread.start()
+            rollback.callback(self._stop_loop)
+            # Before the start: a start that outlives its wait is still stopped.
+            rollback.callback(self._run, self._stop)
+            self.port: int = self._run(self._start)
+            self._cleanup = rollback.pop_all()
+
+    def _run[T](self, step: Callable[[], Coroutine[Any, Any, T]]) -> T:
+        """Run *step* on the loop; after 10 s cancel it there and wait until it has ended."""
+        return asyncio.run_coroutine_threadsafe(
+            asyncio.wait_for(step(), 10), self._loop,
+        ).result(15)
 
     async def _start(self) -> int:
         """Open the session server and the front door; return its port."""
-        self._sessions = await serve(
-            self._session, "127.0.0.1", 0, process_request=self._admit, max_size=None,
-            # A client whose event loop has ended does not hold the shutdown up.
-            close_timeout=1,
-        )
-        self._front = await asyncio.start_server(self._front_door, "127.0.0.1", 0)
+        async with self._lock:
+            self._sessions = await serve(
+                self._session, "127.0.0.1", 0, process_request=self._admit, max_size=None,
+                # A client whose event loop has ended does not hold the shutdown up.
+                close_timeout=1,
+            )
+            self._servers.append(self._sessions)
+            self._front = await asyncio.start_server(self._front_door, "127.0.0.1", 0)
+            self._servers.append(self._front)
         return int(self._front.sockets[0].getsockname()[1])
 
     async def _stop(self) -> None:
-        """Close the sessions, then the connections that were passed on."""
-        self._sessions.close()
-        await self._sessions.wait_closed()
-        self._front.close()
-        self._front.close_clients()
-        await self._front.wait_closed()
+        """Admit no more connections, close the sessions, then the connections passed on.
+
+        Only the servers a start opened, once that start has ended.
+        """
+        async with self._lock:
+            for server in reversed(self._servers):
+                server.close()
+            for server in self._servers:
+                if isinstance(server, asyncio.Server):  # the front door
+                    server.close_clients()
+                await server.wait_closed()
 
     async def _front_door(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     ) -> None:
         """Pass a connection on to the server that speaks its protocol."""
-        head = await reader.read(4)
-        if self.stalls and head != b"POST":
-            await self._stall(head, reader, writer)
-            return
-        server = self._httpd.socket if head == b"POST" else next(iter(self._sessions.sockets))
-        up_reader, up_writer = await asyncio.open_connection(*server.getsockname()[:2])
-        up_writer.write(head)
-        await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
+        try:
+            head = await reader.readexactly(4)
+            if self.stalls and head != b"POST":
+                await self._stall(head, reader, writer)
+                return
+            server = (
+                self._httpd.socket if head == b"POST" else next(iter(self._sessions.sockets))
+            )
+            up_reader, up_writer = await asyncio.open_connection(*server.getsockname()[:2])
+            up_writer.write(head)
+            await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
+        except (asyncio.IncompleteReadError, OSError):
+            pass  # the client went, or the API is shutting down
+        finally:
+            writer.close()
 
     async def _stall(
         self, head: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
@@ -288,13 +350,32 @@ class SpeechApi:
     def close(self) -> None:
         """Shut the servers down."""
         self._closed.set()
-        asyncio.run_coroutine_threadsafe(self._stop(), self._loop).result(10)
+        self.chat_gate.set()
+        self.heard_gate.set()
+        self._cleanup.close()  # every step runs even when an earlier one fails
+
+    def _stop_loop(self) -> None:
+        """Stop the event loop and join its thread: closing a running loop raises."""
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(timeout=5)
-        self._httpd.shutdown()
-        self._httpd.server_close()
+        if self._thread.is_alive():
+            raise AssertionError("the SpeechApi loop thread is still running")
 
 
+def _drain(pool: concurrent.futures.ThreadPoolExecutor) -> None:
+    """Wait until every job submitted to one of the module's pools so far has ended.
+
+    One job for each of the pool's :data:`MAX_REQUESTS` threads, which
+    meet at a barrier: they all run at once only when nothing submitted
+    before them still runs.
+    """
+    barrier = threading.Barrier(MAX_REQUESTS)
+    for job in [pool.submit(barrier.wait, 10) for _ in range(MAX_REQUESTS)]:
+        job.result(15)
+
+
+# Not ``parallel_agent_harness.restore_env``: the import-lock tests import this
+# module in children that must not load the daemon.
 def _restore_env(key: str, value: str | None) -> None:
     """Put the environment variable *key* back to *value* (``None``: unset)."""
     if value is None:
@@ -344,12 +425,31 @@ async def _until(done: Callable[[], Any], what: str) -> None:
         await asyncio.sleep(0.01)
 
 
+def _has(items: Any, count: int) -> bool:
+    return len(items) >= count
+
+
 async def _grown(items: Any, count: int, what: str) -> None:
     """Wait until *items* has *count* entries, at most ten seconds."""
-    deadline = time.monotonic() + 10
-    while len(items) < count:
-        assert time.monotonic() < deadline, f"{what}: {len(items)} of {count}"
-        await asyncio.sleep(0.01)
+    try:
+        await _until(functools.partial(_has, items, count), what)
+    except AssertionError:
+        raise AssertionError(f"{what}: {len(items)} of {count}") from None
+
+
+async def _command(api: SpeechApi, pcm: bytes, **options: Any) -> dict[str, Any]:
+    """Return ``transcribe_command(pcm, **options)``, gpt-transcribe's answer in by then.
+
+    The audio model's reply is held until gpt-transcribe's job has ended.
+    """
+    api.chat_gate.clear()
+    command = asyncio.ensure_future(asyncio.to_thread(transcribe_command, pcm, **options))
+    try:
+        await _grown(api.transcriptions, 1, "gpt-transcribe is asked")
+        await asyncio.to_thread(_drain, dictation._HEARD)
+    finally:
+        api.chat_gate.set()
+    return await asyncio.wait_for(command, 30)
 
 
 # Half a second of speech: two of the blocks the daemon judges loudness by.
@@ -404,6 +504,8 @@ class DictationTest(IsolatedAsyncioTestCase):
         self.assertEqual((api.transcriptions, api.chats), ([], []), "no audio, no request")
 
     async def test_an_audio_model_that_does_not_answer_types_nothing(self) -> None:
+        from openai import AuthenticationError
+
         use_speech_api(self, heard=FIX, written=None)
         with self.assertLogs("kiss.server.dictation", "WARNING") as logs:
             self.assertEqual(await transcribe(SPEECH), NO_WORDS)
@@ -412,15 +514,28 @@ class DictationTest(IsolatedAsyncioTestCase):
         self.assertIsNone(logs.records[0].exc_info)
         self.assertNotIn("Incorrect API key", logs.output[0])
         # The record of a call or a meeting is told: silence is not what was said.
-        with self.assertRaisesRegex(Exception, "Incorrect API key provided"):
+        # OpenAI 3 keeps a non-JSON error's reason on the response, not in str(error).
+        with self.assertRaisesRegex(AuthenticationError, "Error code: 401") as caught:
             transcribe_said(SPEECH)
+        self.assertEqual(caught.exception.response.reason_phrase, "Incorrect API key provided")
+        # gpt-transcribe's requests of those have ended before the API is another.
+        await asyncio.to_thread(_drain, dictation._HEARD)
         # gpt-transcribe is not asked about a recording that the audio model has failed for
-        # by the time its turn comes.  Of five recordings at once it hears four; the fifth
-        # waits its turn and is not sent.  (The one after them is: five requests, not six.)
-        api = use_speech_api(self, heard=FIX, delay=1.0, written=None)
+        # by the time its turn comes.  Of five recordings at once it hears four, whose
+        # answers are held; the fifth waits its turn and is not sent.  (The one after them
+        # is: five requests, not six.)
+        api = use_speech_api(self, heard=FIX, written=None)
+        api.heard_gate.clear()
+        api.chat_gate.clear()
         with self.assertLogs("kiss.server.dictation", "WARNING"):
-            failed = await asyncio.gather(*(transcribe(SPEECH) for _ in range(MAX_REQUESTS + 1)))
-        self.assertEqual(failed, [NO_WORDS] * (MAX_REQUESTS + 1))
+            failing = asyncio.gather(*(transcribe(SPEECH) for _ in range(MAX_REQUESTS + 1)))
+            await _grown(api.transcriptions, MAX_REQUESTS, "heard")
+            await _grown(api.chats, MAX_REQUESTS, "written")
+            api.chat_gate.set()
+            self.assertEqual(await asyncio.wait_for(failing, 30), [NO_WORDS] * (MAX_REQUESTS + 1))
+        api.heard_gate.set()
+        await asyncio.to_thread(_drain, dictation._HEARD)
+        self.assertEqual(len(api.transcriptions), MAX_REQUESTS)
         api.written = WRITTEN
         self.assertEqual(await transcribe(SPEECH), FIXED)
         self.assertEqual(len(api.transcriptions), MAX_REQUESTS + 1)
@@ -477,28 +592,33 @@ class DictationTest(IsolatedAsyncioTestCase):
             with self.subTest(heard=heard, written=written):
                 api = use_speech_api(
                     self, heard={"text": heard, "languages": ENGLISH}, written=written,
-                    # gpt-transcribe has answered by the time the audio model has.
-                    written_delay=0.3,
                 )
-                self.assertEqual(transcribe_command(command)["language"], language)
+                self.assertEqual((await _command(api, command))["language"], language)
                 self.assertEqual([asked["pcm"] for asked in api.transcriptions], [command])
         # The wake word's audio is not gpt-transcribe's to hear.
         api = use_speech_api(
             self,
             heard={"text": four, "languages": ENGLISH},
             written="hi\nHey Sorcar, go to Delhi.",
-            written_delay=0.3,
         )
         self.assertEqual(
-            transcribe_command(SPEECH + command, expect_wake_prefix=True, wake_samples=8000),
+            await _command(api, SPEECH + command, expect_wake_prefix=True, wake_samples=8000),
             {"text": "go to Delhi.", "language": "en"},
         )
         self.assertEqual([asked["pcm"] for asked in api.transcriptions], [command])
         # An answer of gpt-transcribe's that has not come by then is not waited for.
-        use_speech_api(
-            self, heard={"text": four, "languages": ENGLISH}, delay=5.0, written="hi\nGo to Delhi.",
+        api = use_speech_api(
+            self, heard={"text": four, "languages": ENGLISH}, written="hi\nGo to Delhi.",
         )
-        self.assertEqual(transcribe_command(command), {"text": "Go to Delhi.", "language": "hi"})
+        api.heard_gate.clear()
+        try:
+            self.assertEqual(
+                await asyncio.wait_for(asyncio.to_thread(transcribe_command, command), 30),
+                {"text": "Go to Delhi.", "language": "hi"},
+            )
+        finally:
+            api.heard_gate.set()
+        await asyncio.to_thread(_drain, dictation._HEARD)
 
     async def test_the_words_made_out_are_told_while_the_utterance_is_spoken(self) -> None:
         api = use_speech_api(
@@ -548,14 +668,18 @@ class DictationTest(IsolatedAsyncioTestCase):
         _feed(streams, endpoint, 1, spoken[:len(kept) - 2])
         await asyncio.sleep(0.05)
         self.assertEqual(api.transcriptions, [], "a sample short of a second: may go on")
-        _feed(streams, endpoint, 1, spoken[len(kept) - 2:len(kept)])
-        await _grown(api.transcriptions, 1, "asked before the utterance is over")
-        self.assertEqual(api.transcriptions[0]["pcm"], kept)
-        _feed(streams, endpoint, 1, spoken[len(kept):])
-        self.assertEqual(await streams.transcript(endpoint, 1, spoken), FIXED)
+        trims: list[dict[str, Any]] = []
+        with Pause(trim_trailing_silence.__code__, functools.partial(logged, trims)):
+            _feed(streams, endpoint, 1, spoken[len(kept) - 2:len(kept)])
+            await _grown(api.transcriptions, 1, "asked before the utterance is over")
+            self.assertEqual(api.transcriptions[0]["pcm"], kept)
+            _feed(streams, endpoint, 1, spoken[len(kept):])
+            self.assertEqual(await streams.transcript(endpoint, 1, spoken), FIXED)
         self.assertEqual(
             (len(api.transcriptions), len(api.chats)), (1, 1), "the early answer is the transcript",
         )
+        # The settled audio is trimmed as it is: only the whole utterance is scanned.
+        self.assertEqual([call["pcm"] for call in trims], [spoken])
 
     async def test_an_early_transcript_of_other_audio_is_not_used(self) -> None:
         api = use_speech_api(self, heard=FIX, written=WRITTEN)
@@ -577,15 +701,19 @@ class DictationTest(IsolatedAsyncioTestCase):
         _feed(streams, endpoint, 2, first)
         await _grown(api.transcriptions, 3, "asked early")
         whole = _tone_pcm(0.25) + spoken
-        for round_id in (2, 3, None):
-            self.assertEqual(await streams.transcript(endpoint, round_id, whole), FIXED)
-            self.assertEqual(api.transcriptions[-1]["pcm"], trim_trailing_silence(whole))
+        kept = trim_trailing_silence(whole)
+        trims: list[dict[str, Any]] = []  # one pass over each utterance for its silence
+        with Pause(trim_trailing_silence.__code__, functools.partial(logged, trims)):
+            for round_id in (2, 3, None):
+                self.assertEqual(await streams.transcript(endpoint, round_id, whole), FIXED)
+                self.assertEqual(api.transcriptions[-1]["pcm"], kept)
+        self.assertEqual([call["pcm"] for call in trims], [whole] * 3)
         self.assertEqual(len(api.transcriptions), 6)
 
     async def test_utterances_are_bounded_and_end_with_their_connection(self) -> None:
         api = use_speech_api(self, heard=FIX, written=WRITTEN)
         streams = DictationStreams(Page().take)
-        here, there = object(), object()
+        here, there = Page(), Page()
         for round_id in range(MAX_OPEN_UTTERANCES + 1):
             streams.feed(here, round_id, SPEECH)
             await _grown(api.sessions, round_id + 1, "a session for each utterance")
@@ -593,14 +721,17 @@ class DictationTest(IsolatedAsyncioTestCase):
         self.assertFalse(api.sessions[1]["closed"].is_set())
         streams.feed(there, 0, SPEECH + _quiet(1.0))
         await _grown(api.transcriptions, 1, "asked early")
+        await _grown(api.sessions, MAX_OPEN_UTTERANCES + 2, "its session")
+        theirs = api.sessions[-1]
         streams.forget(here)
         for session in api.sessions[1:MAX_OPEN_UTTERANCES + 1]:
             await _until(session["closed"].is_set, "gone with the connection")
-        self.assertFalse(api.sessions[-1]["closed"].is_set(), "another connection's")
+        self.assertFalse(theirs["closed"].is_set(), "another connection's")
         streams.forget(there)
-        await _until(api.sessions[-1]["closed"].is_set, "gone with the connection")
-        self.assertEqual(await streams.transcript(there, 0, SPEECH), FIXED)
-        self.assertEqual(len(api.transcriptions), 2, "what was asked early is forgotten")
+        await _until(theirs["closed"].is_set, "gone with the connection")
+        # The transcripts still queued for a page that has gone are no words, asked for nothing.
+        self.assertEqual(await streams.transcript(there, 0, SPEECH), NO_WORDS)
+        self.assertEqual(len(api.transcriptions), 1)
 
         # An utterance is kept up to a minute and a half; a piece that
         # is more than that does not begin one.
@@ -615,6 +746,70 @@ class DictationTest(IsolatedAsyncioTestCase):
         self.assertEqual(len(api.sessions), MAX_OPEN_UTTERANCES + 3, "none for the piece")
         streams.forget(here)
         await _until(session["closed"].is_set, "gone with the connection")
+
+        # Utterances whose transcript the page waits for are never given
+        # up for a new one: that one is transcribed when it ends.
+        waiting, said = Page(), SPEECH + _quiet(1.0)
+        for round_id in range(MAX_OPEN_UTTERANCES):
+            streams.feed(waiting, round_id, said)
+        await _grown(api.transcriptions, MAX_OPEN_UTTERANCES + 1, "asked early")
+        await _grown(api.sessions, 2 * MAX_OPEN_UTTERANCES + 3, "a session for each")
+        deadlines = [streams.submit(waiting, round_id) for round_id in range(MAX_OPEN_UTTERANCES)]
+        # The feed that would open the new one's session starts no task for it.
+        tasks = asyncio.all_tasks()
+        streams.feed(waiting, MAX_OPEN_UTTERANCES, said)
+        self.assertEqual(asyncio.all_tasks() - tasks, set(), "none for the new one")
+        for round_id, deadline in enumerate(deadlines):
+            self.assertEqual(await streams.transcript(waiting, round_id, said, deadline), FIXED)
+        self.assertEqual(len(api.transcriptions), MAX_OPEN_UTTERANCES + 1, "the early answers")
+        streams.forget(waiting)
+
+    async def test_a_transcript_is_not_waited_for_once_the_page_cannot_take_it(self) -> None:
+        self.addCleanup(
+            setattr, dictation, "REPLY_DEADLINE_SECONDS", dictation.REPLY_DEADLINE_SECONDS,
+        )
+        dictation.REPLY_DEADLINE_SECONDS = 0.5
+        api = use_speech_api(self, heard=FIX, delay=3.0, written=WRITTEN)
+        streams = DictationStreams(Page().take)
+        page = Page()
+        spoken = SPEECH + _quiet(2.0)
+        # Too late for the page: the answers queued behind it are let through.
+        _feed(streams, page, 1, spoken)
+        await _grown(api.transcriptions, 1, "asked early")
+        await _grown(api.sessions, 1, "its session")
+        started = time.monotonic()
+        self.assertEqual(await streams.transcript(page, 1, spoken), NO_WORDS)
+        self.assertLess(time.monotonic() - started, 2.0)
+        # Its time runs from its arrival, not from its turn: one due by
+        # then is not asked for.
+        deadline = streams.submit(page, 3)
+        await asyncio.sleep(0.6)
+        self.assertEqual(await streams.transcript(page, 3, spoken, deadline), NO_WORDS)
+        self.assertEqual(len(api.transcriptions), 1)
+        # The page goes while its transcript is waited for.
+        dictation.REPLY_DEADLINE_SECONDS = 30.0
+        _feed(streams, page, 2, spoken)
+        await _grown(api.transcriptions, 2, "asked early")
+        await _grown(api.sessions, 2, "its session")
+        answer = asyncio.ensure_future(streams.transcript(page, 2, spoken))
+        await _until(streams._answers.__len__, "the early answer is waited for")
+        started = time.monotonic()
+        streams.forget(page)
+        self.assertEqual(await answer, NO_WORDS)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(len(api.transcriptions), 2)
+        # ... or while the utterance is trimmed: its session ends there and then.
+        page = Page()
+        _feed(streams, page, 1, spoken)
+        await _grown(api.sessions, 3, "its session")
+        with Pause(trim_trailing_silence.__code__, any_call) as trim:
+            answer = asyncio.ensure_future(streams.transcript(page, 1, spoken + _quiet(0.1)))
+            await _until(trim.paused.is_set, "trimming")
+            streams.forget(page)
+            await _until(api.sessions[-1]["closed"].is_set, "its session is closed")
+            trim.release()
+            self.assertEqual(await answer, NO_WORDS)
+        self.assertEqual(len(api.transcriptions), 3, "the early one alone")
 
     async def test_nothing_runs_on_for_an_utterance_nobody_waits_for(self) -> None:
         api = use_speech_api(self, heard=FIX, delay=0.2, written=WRITTEN)
@@ -647,19 +842,22 @@ class DictationTest(IsolatedAsyncioTestCase):
         self.assertEqual((len(api.sessions), len(api.transcriptions), len(api.chats)), (2, 2, 2))
 
     async def test_few_requests_are_under_way_at_once_and_none_for_what_is_given_up(self) -> None:
-        api = use_speech_api(self, heard=FIX, delay=1.0)
+        api = use_speech_api(self, heard=FIX)
+        api.heard_gate.clear()
         streams = DictationStreams(Page().take)
         # More pages reach the pause of an utterance than requests may
-        # be under way, and the API takes its time over each.
+        # be under way, and the API keeps its answers back.
         for _page in range(MAX_REQUESTS + 2):
             _feed(streams, object(), 1, SPEECH + _quiet(1.0))
         await _grown(api.transcriptions, MAX_REQUESTS, "asked early")
+        await _grown(api.chats, MAX_REQUESTS, "written")
         await asyncio.sleep(0.3)
-        self.assertEqual(len(api.transcriptions), MAX_REQUESTS, "the others wait their turn")
+        self.assertEqual(len(api.chats), MAX_REQUESTS, "the others wait their turn")
         # Given up before their turn, they are not asked for at all.
         await streams.close()
-        await asyncio.sleep(1.3)
-        self.assertEqual(len(api.transcriptions), MAX_REQUESTS)
+        api.heard_gate.set()
+        await asyncio.to_thread(_drain, dictation._REQUESTS)
+        self.assertEqual((len(api.transcriptions), len(api.chats)), (MAX_REQUESTS, MAX_REQUESTS))
 
     async def test_a_session_the_api_reads_no_more_of_holds_nothing_up(self) -> None:
         api = use_speech_api(self, stalls=True)
@@ -693,7 +891,7 @@ class DictationTest(IsolatedAsyncioTestCase):
         api = use_speech_api(self, heard=FIX, written=WRITTEN, words=None)
         page = Page()
         streams = DictationStreams(page.take)
-        endpoint = object()
+        endpoint = Page()
         spoken = SPEECH + _quiet(2.0)
         with self.assertLogs("kiss.server.dictation", "DEBUG") as logs:
             _feed(streams, endpoint, 1, spoken)

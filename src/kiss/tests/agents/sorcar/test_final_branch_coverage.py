@@ -14,64 +14,21 @@ No mocks, patches, fakes, or test doubles.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 from pathlib import Path
 
 from kiss.agents.sorcar import persistence as th
 
-_SavedState = tuple[Path, Path]
+
+def test_get_db_when_file_already_exists(kiss_home: Path) -> None:
+    """_get_db skips stale WAL cleanup when the DB file already exists (line 125→129)."""
+    th._get_db()
+    assert th._DB_PATH.exists()
+    th._close_thread_db()
+    assert th._get_db() is not None
 
 
-def _redirect(tmpdir: str) -> _SavedState:
-    """Redirect persistence to temp dir and return saved state."""
-    old: _SavedState = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved: _SavedState) -> None:
-    (th._DB_PATH, th._KISS_DIR) = saved
-
-
-class TestGetDbWithExistingFile:
-    """Cover the else branch of 'if not _DB_PATH.exists()' (line 125→129)."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_get_db_when_file_already_exists(self) -> None:
-        """_get_db skips stale WAL cleanup when DB file already exists."""
-        th._get_db()
-        assert th._DB_PATH.exists()
-        th._close_thread_db()
-        db = th._get_db()
-        assert db is not None
-
-
-class TestAppendChatEventNoTask:
-    """Cover 'if resolved_task_id is None: return' (line 403→404)."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_append_event_no_matching_task(self) -> None:
-        """_append_chat_event returns early when task doesn't exist."""
-        th._append_chat_event(
-            {"type": "test"}, task_id="0123456789abcdef0123456789abcdef",
-        )
+def test_append_event_no_matching_task(kiss_home: Path) -> None:
+    """_append_chat_event returns early when the task doesn't exist (line 403→404)."""
+    th._append_chat_event(
+        {"type": "test"}, task_id="0123456789abcdef0123456789abcdef",
+    )

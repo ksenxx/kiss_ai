@@ -20,9 +20,12 @@ from __future__ import annotations
 import json
 import threading
 import time
+import zlib
 from collections.abc import Generator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+import pytest
 
 
 def text_part(text: str, thought: bool = False) -> dict[str, Any]:
@@ -116,6 +119,10 @@ class GeminiScript:
             joins before it parses them.
         newline: The line end of a streamed body: CR LF, LF or CR, the
             three an event stream may use.
+        compressed: Send a streamed body gzip-encoded (``Content-Encoding:
+            gzip``, each chunk flushed as it is written), as a gateway in
+            front of the API may: httpx decodes it for the SDK, and the
+            bytes on the wire are no longer the events.
         refusals: How many of the next requests are answered with an
             HTTP 503 and no body before the scripted response, so a test
             can drive the SDK's own retry (``http_options.retry_options``).
@@ -144,6 +151,7 @@ class GeminiScript:
         self.headers = "complete"
         self.pretty = False
         self.newline = "\r\n"
+        self.compressed = False
         self.refusals = 0
         self.refusal_seconds = 0.0
         self.refuse_thinking = ""
@@ -162,6 +170,7 @@ class GeminiScript:
         headers: str = "complete",
         pretty: bool = False,
         newline: str = "\r\n",
+        compressed: bool = False,
     ) -> None:
         """Script the next response.
 
@@ -172,6 +181,7 @@ class GeminiScript:
             headers: ``"complete"`` or ``"drip"`` (see ``headers``).
             pretty: Several ``data:`` lines per chunk (see ``pretty``).
             newline: The stream's line end (see ``newline``).
+            compressed: Gzip the streamed body (see ``compressed``).
         """
         self.chunks = chunks
         self.after = after
@@ -179,6 +189,7 @@ class GeminiScript:
         self.headers = headers
         self.pretty = pretty
         self.newline = newline
+        self.compressed = compressed
         self.serving.clear()
         self.hung_up.clear()
 
@@ -235,13 +246,22 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        packer = zlib.compressobj(wbits=31) if self.script.compressed else None
+        if packer is not None:
+            self.send_header("Content-Encoding", "gzip")
         self.end_headers()
         for body in self.script.chunks:
             time.sleep(self.script.delay)
             text = json.dumps(body, indent=2 if self.script.pretty else None)
             end = self.script.newline
             event = "".join(f"data: {line}{end}" for line in text.split("\n")) + end
-            self.wfile.write(event.encode())
+            data = event.encode()
+            if packer is not None:
+                data = packer.compress(data) + packer.flush(zlib.Z_SYNC_FLUSH)
+            self.wfile.write(data)
+            self.wfile.flush()
+        if packer is not None:
+            self.wfile.write(packer.flush())
             self.wfile.flush()
         self.script.serving.set()
         if self.script.after == "silent":
@@ -300,10 +320,6 @@ class _Handler(BaseHTTPRequestHandler):
         """Silence the default stderr access log."""
 
 
-class _DaemonServer(ThreadingHTTPServer):
-    daemon_threads = True
-
-
 def serve() -> Generator[tuple[str, GeminiScript]]:
     """Run a local Gemini endpoint for the duration of one test.
 
@@ -313,7 +329,7 @@ def serve() -> Generator[tuple[str, GeminiScript]]:
     """
     script = GeminiScript()
     handler = type("_ScriptedHandler", (_Handler,), {"script": script})
-    server = _DaemonServer(("127.0.0.1", 0), handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield f"http://127.0.0.1:{server.server_port}", script
@@ -321,3 +337,9 @@ def serve() -> Generator[tuple[str, GeminiScript]]:
         script.release.set()
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
+    """A real local Gemini endpoint for one test (import it into the test module)."""
+    yield from serve()

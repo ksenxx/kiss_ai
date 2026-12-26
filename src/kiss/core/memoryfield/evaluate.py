@@ -68,7 +68,7 @@ from kiss.core.memoryfield.index import (
     hashed_embedding,
 )
 from kiss.core.memoryfield.pages import MAX_PAGE_BYTES, MemoryDir, slugify
-from kiss.core.utils import atomic_write_text, ensure_html
+from kiss.core.utils import atomic_write_text, ensure_html, read_bytes_waiting_for_writer
 
 logger = logging.getLogger(__name__)
 
@@ -126,9 +126,9 @@ class PastTask:
 
     @property
     def page_name(self) -> str:
-        """Stable page name: a slug of the request plus the first 8 hex digits of the id."""
+        """Stable page name, the task's own: a slug of the request plus the id."""
         first_line = self.task.strip().splitlines()[0] if self.task.strip() else "task"
-        return f"{slugify(first_line, 48)}-{self.task_id[:8]}"
+        return f"{slugify(first_line, 48)}-{self.task_id}"
 
     @property
     def title(self) -> str:
@@ -335,19 +335,25 @@ file names or identifiers from the page verbatim. Output only the question.
 
 
 def hand_probes(tasks: list[PastTask]) -> list[Probe]:
-    """Resolve :data:`HAND_PROBES` against the loaded tasks; unknown ids are skipped.
+    """Resolve :data:`HAND_PROBES` against the loaded tasks.
+
+    A probe whose id prefix names no task of the corpus is skipped, and
+    so is one whose prefix names several: none of them is known to be
+    the task the probe was written for.
 
     Args:
         tasks: The evaluation corpus.
     """
-    by_prefix = {task.task_id[:8]: task for task in tasks}
+    by_prefix: dict[str, list[PastTask]] = {}
+    for task in tasks:
+        by_prefix.setdefault(task.task_id[:8], []).append(task)
     probes: list[Probe] = []
     for query, prefix in HAND_PROBES:
-        task = by_prefix.get(prefix)
-        if task is None:
-            logger.warning("Hand probe skipped: task %s not in corpus", prefix)
+        named = by_prefix.get(prefix, [])
+        if len(named) != 1:
+            logger.warning("Hand probe skipped: %d tasks %s in corpus", len(named), prefix)
             continue
-        probes.append(Probe(query=query, gold=task.page_name, source="hand"))
+        probes.append(Probe(query=query, gold=named[0].page_name, source="hand"))
     return probes
 
 
@@ -382,14 +388,19 @@ def cached_llm_probes(memory: MemoryDir, names: list[str], args: argparse.Namesp
     The cache records the probe model, seed, count and a hash of the corpus
     page names; any difference (or ``--rebuild``) regenerates the probes.
     Evaluations sharing an output directory share the cache: it is
-    published atomically, and a file that does not parse (a writer that
-    was interrupted) counts as a miss.
+    published atomically, and a file that is missing or does not parse
+    (a writer that was interrupted) counts as a miss.  Only a regular
+    file is read: a named pipe there has no writer, and opening it would
+    hold the evaluation, and the lock of its corpus, for good.
 
     Args:
         memory: The memory directory.
         names: Sorted corpus page names.
         args: Parsed CLI arguments (``out``, ``llm_probes``, ``probe_model``,
             ``seed``, ``rebuild``).
+
+    Raises:
+        OSError: The cache cannot be read (``EINVAL``: it is no regular file).
     """
     cache_path = args.out.with_name("llm_probes.json")
     meta = {
@@ -398,14 +409,14 @@ def cached_llm_probes(memory: MemoryDir, names: list[str], args: argparse.Namesp
         "count": args.llm_probes,
         "corpus_sha256": hashlib.sha256("\n".join(names).encode("utf-8")).hexdigest(),
     }
-    if cache_path.exists() and not args.rebuild:
+    if not args.rebuild:
         try:
-            cached = json.loads(cache_path.read_text())
-        except ValueError:
+            cached = json.loads(read_bytes_waiting_for_writer(cache_path, regular_only=True))
+        except (FileNotFoundError, ValueError):
             cached = None
         if isinstance(cached, dict) and cached.get("meta") == meta:
             return [Probe(**p) for p in cached["probes"]]
-        logger.info("Probe cache %s does not match this run; regenerating", cache_path)
+        logger.info("No probe cache of this run in %s; generating the probes", cache_path)
     sample = random.Random(args.seed).sample(names, min(args.llm_probes, len(names)))
     generated = llm_probes(memory, sample, args.probe_model)
     atomic_write_text(

@@ -37,14 +37,6 @@ _probe_generate = _update_models.test_generate
 _probe_function_calling = _update_models.test_function_calling
 
 
-
-
-
-
-
-
-
-
 def test_noop_token_callback_is_callable_with_string_token() -> None:
     """``_noop_token_callback`` must accept a positional string token and
     return ``None`` (silently) so it can stand in for a real streaming
@@ -58,56 +50,18 @@ def test_noop_token_callback_is_callable_with_string_token() -> None:
 def test_update_models_probes_carry_token_callback_for_stream_only_servers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """End-to-end: ``update_models.test_generate`` /
-    ``test_function_calling`` / ``detect_thinking_level`` succeed against
-    a stream-only server, because they now build the model with a
-    ``token_callback``.
+    """``test_generate`` / ``test_function_calling`` / ``detect_thinking_level``
+    pass against a server that answers HTTP 400 to every non-streaming request.
 
-    The factory ``kiss.core.models.model_info.model`` is invoked exactly
-    as the probes do — only its routing decision is steered to our local
-    server by recognising the test model name. We do this by exposing the
-    server's base_url through an environment variable that we read inside
-    a thin replacement of the routing decision in the ``model`` factory.
-
-    This still exercises the *real* OpenAICompatibleModel + the *real*
-    HTTP path; only the URL it points at is swapped out.
+    The probes run as the updater runs them, with only the endpoint pinned
+    (Chat Completions, whose ``gpt-5.5`` ladder tops at ``xhigh``): each
+    verdict holds only if the probe streamed.
     """
     with _stream_only_server() as base_url:
-        from kiss.core.models.model_info import model as create_model
-
-        m = create_model(
-            "stream-only-test",
-            model_config={"base_url": base_url, "api_key": "dummy"},
-            token_callback=_noop_token_callback,
-        )
-        m.initialize("Say hello in one word.")
-        text, _ = m.generate()
-        assert text == "hello"
-
-        def calculator(expression: str = "") -> str:
-            """Compute a math expression.
-
-            Args:
-                expression: A math expression string like ``'2+3'``.
-            """
-            return str(eval(expression))  # noqa: S307 — test-only
-
-        m2 = create_model(
-            "stream-only-test",
-            model_config={"base_url": base_url, "api_key": "dummy"},
-            token_callback=_noop_token_callback,
-        )
-        m2.initialize("What is 2+3? Use the calculator tool.")
-        calls, _, _ = m2.generate_and_process_with_tools({"calculator": calculator})
-        assert len(calls) == 1
-        call = calls[0]
-        if isinstance(call, dict):
-            name = call.get("name") or call.get("function", {}).get("name")
-        else:
-            name = getattr(call, "name", None) or getattr(
-                getattr(call, "function", None), "name", None
-            )
-        assert name == "calculator"
+        endpoint = {"base_url": base_url, "api_key": "dummy", "use_responses_api": False}
+        assert _probe_generate("gpt-5.5", endpoint) is True
+        assert _probe_function_calling("gpt-5.5", endpoint) is True
+        assert detect_thinking_level("gpt-5.5", endpoint) == "xhigh"
 
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     assert _probe_generate("unknown-vendor/does-not-exist") is False

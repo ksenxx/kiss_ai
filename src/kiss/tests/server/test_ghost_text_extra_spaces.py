@@ -20,27 +20,29 @@ separator, so any leading whitespace on the suggestion must be stripped.
 
 from __future__ import annotations
 
-import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
 
 from kiss.agents.sorcar import persistence as th
 from kiss.server.helpers import clip_autocomplete_suggestion
-from kiss.server.server import AgentServer
+from kiss.tests.persistence_helpers import redirect_db, restore_db
+from kiss.tests.server.conftest import ghost_for
+
+
+@pytest.fixture
+def private_history(tmp_path: Path) -> Iterator[None]:
+    """Point the history database (and the task-owner marker) into *tmp_path* for one test."""
+    saved = redirect_db(tmp_path / ".kiss")
+    try:
+        yield
+    finally:
+        restore_db(saved)
 
 
 class TestGhostTextNoExtraSpaces:
     """Ghost text must show exactly one cursor-to-suggestion separator."""
-
-    def setup_method(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
-        kiss_dir = Path(self._tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved = (th._DB_PATH, th._KISS_DIR)
-        th._DB_PATH = kiss_dir / "history.db"
-        th._KISS_DIR = kiss_dir
-
-    def teardown_method(self) -> None:
-        th._DB_PATH, th._KISS_DIR = self._saved
 
     def test_repro_extra_space_when_query_ends_in_space(self) -> None:
         """User types 'fix ' (one trailing space); history has 'fix  the bug'
@@ -60,28 +62,15 @@ class TestGhostTextNoExtraSpaces:
         result = clip_autocomplete_suggestion("fix ", "   the bug")
         assert result == "the bug"
 
+    @pytest.mark.usefixtures("private_history")
     def test_repro_via_complete_pipeline(self) -> None:
         """End-to-end via _complete: query 'fix ', history 'fix  the bug now'.
 
         The broadcast ghost suggestion must not start with whitespace.
         """
-        server = AgentServer()
         th._add_task("fix  the bug now")
-        events: list[dict] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-        server._complete_seq_latest[""] = 1
-        server._complete("fix ", 1)
-        ghost = [e for e in events if e.get("type") == "ghost"]
-        assert len(ghost) == 1
-        suggestion = ghost[0]["suggestion"]
-        assert suggestion, "Expected a non-empty ghost suggestion"
-        assert not suggestion.startswith(" "), (
-            f"Ghost suggestion {suggestion!r} starts with whitespace when "
-            f"the query already ends with a space — this is the extra-spaces bug."
-        )
-        assert "fix " + suggestion == "fix  the bug now" or (
-            suggestion == "the bug now"
-        ), f"Suggestion {suggestion!r} should continue the history task cleanly"
+        # No leading whitespace: the query already ends with the separator.
+        assert ghost_for("fix ") == "the bug now"
 
     def test_no_strip_when_query_does_not_end_in_space(self) -> None:
         """When the query has no trailing whitespace, a leading space in the
@@ -108,6 +97,7 @@ class TestGhostTextNoExtraSpaces:
         """
         result = clip_autocomplete_suggestion("hello", "hello world")
         assert result == "hello world"
+        assert clip_autocomplete_suggestion("qux", "qux_token") == "qux_token"
 
     def test_identifier_query_with_multi_space_history_collapses_to_one(
         self,
@@ -152,27 +142,13 @@ class TestGhostTextNoExtraSpaces:
         result = clip_autocomplete_suggestion("foo", "\t bar")
         assert result == " bar"
 
+    @pytest.mark.usefixtures("private_history")
     def test_identifier_query_repro_via_complete_pipeline(self) -> None:
         """End-to-end via _complete: query 'parse', history 'parse  arguments'.
 
         The broadcast ghost suggestion must not start with two or more
         whitespace characters — exactly one separator space is allowed.
         """
-        server = AgentServer()
         th._add_task("parse  arguments now")
-        events: list[dict] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-        server._complete_seq_latest[""] = 1
-        server._complete("parse", 1)
-        ghost = [e for e in events if e.get("type") == "ghost"]
-        assert len(ghost) == 1
-        suggestion = ghost[0]["suggestion"]
-        assert suggestion, "Expected a non-empty ghost suggestion"
-        leading = len(suggestion) - len(suggestion.lstrip())
-        assert leading <= 1, (
-            f"Ghost suggestion {suggestion!r} has {leading} leading "
-            f"whitespace chars; exactly one cursor-to-ghost separator is "
-            f"allowed when the user's query ends in a non-whitespace "
-            f"character — anything more renders as visible padding."
-        )
-        assert suggestion == " arguments now"
+        # Exactly one cursor-to-ghost separator after a non-whitespace query end.
+        assert ghost_for("parse") == " arguments now"

@@ -24,13 +24,17 @@ growth (``charge_remote_subtask_usage``):
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from functools import partial
+from pathlib import Path
 from types import FrameType
 from typing import Any
 
@@ -42,7 +46,7 @@ from kiss.agents.sorcar.sorcar_agent import _agent_usage
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.task_update import charge_remote_subtask_usage
-from kiss.tests.agents.sorcar.test_history_date_range import _redirect, _restore
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 OPUS = "claude-opus-5-5"
 ASTRA = "gpt-6-astra"
@@ -109,27 +113,31 @@ class _StopAt:
         return self
 
 
-class TestRemoteSubagentCosts(unittest.TestCase):
-    """P ($1 on claude-opus-5-5) dispatched C ($2) to the machine ``box``."""
+class RemoteCostsCase(unittest.TestCase):
+    """P ($1 on claude-opus-5-5) dispatched C ($2) to the machine ``box``.
+
+    The two databases and their helpers, without tests: the suites that
+    reuse this set-up derive from it and do not run these tests again.
+    """
 
     def setUp(self) -> None:
         self.local_dir = tempfile.mkdtemp()
         self.remote_dir = tempfile.mkdtemp()
-        self.saved = _redirect(self.local_dir)
+        self.saved = redirect_db(Path(self.local_dir) / ".kiss")
 
     def tearDown(self) -> None:
-        self._close()
-        _restore(self.saved)
-        shutil.rmtree(self.local_dir, ignore_errors=True)
-        shutil.rmtree(self.remote_dir, ignore_errors=True)
-
-    def _close(self) -> None:
-        th._close_thread_db()
+        restore_db(self.saved)
+        shutil.rmtree(self.local_dir)
+        shutil.rmtree(self.remote_dir)
 
     def _on(self, tmpdir: str) -> None:
-        """Make *tmpdir*'s database the one the persistence functions use."""
-        self._close()
-        _redirect(tmpdir)
+        """Make *tmpdir*'s database the one the persistence functions use.
+
+        ``redirect_db`` drains the event writer first, so no write queued
+        against the database being left lands after the switch.
+        """
+        th._release_owner_marker()
+        redirect_db(Path(tmpdir) / ".kiss")
 
     def _dispatch(self, parent_finished: bool = True) -> tuple[str, str]:
         """P folds C's $2 (C: $1.5 own on astra, a $0.5 grandchild on fable)."""
@@ -157,6 +165,23 @@ class TestRemoteSubagentCosts(unittest.TestCase):
         assert ([u[0] for u in updated], running) == ([child], "")
         self._on(self.local_dir)
 
+    def _charge_from_another_process(self, child: str, report: dict[str, Any]) -> None:
+        """A process without the parent's live agent charges *report* for *child*."""
+        done = subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(f"""
+                from kiss.server.task_update import charge_remote_subtask_usage
+                charge_remote_subtask_usage(None, {child!r}, {report!r})
+                """)],
+            capture_output=True, text=True, timeout=120,
+            env={**os.environ, "KISS_HOME": str(th._KISS_DIR),
+                 "PYTHONPATH": os.pathsep.join(sys.path)},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+class TestRemoteSubagentCosts(RemoteCostsCase):
+    """The Spend panel and the parent's row over the remote child's reports."""
+
     def test_spend_by_model_files_the_remote_child_under_its_models(self) -> None:
         parent, child = self._dispatch()
         # Folded at dispatch return: the child's model, not the parent's.
@@ -181,12 +206,12 @@ class TestRemoteSubagentCosts(unittest.TestCase):
         parent, child = self._dispatch()
         db = th._get_db()
         peer = sqlite3.connect(th._DB_PATH, isolation_level=None)
-        self.addCleanup(peer.close)
         db.set_trace_callback(partial(_charge_as_the_records_are_read, db, peer, parent, child))
         try:
             during = _costs_by_model()
         finally:
             db.set_trace_callback(None)
+            peer.close()
         self.assertEqual(during, {OPUS: 1.0, ASTRA: 2.0})
         self.assertEqual(_costs_by_model(), {OPUS: 1.0, ASTRA: 2.25})
 
@@ -279,3 +304,29 @@ class TestRemoteSubagentCosts(unittest.TestCase):
             self.assertEqual(th._task_usage([child]), expected, f"stop {at} at {stop.where}")
             at += 1
         self.assertGreater(at, 100)  # the sweep did visit the report's bytecodes
+
+
+def test_remote_cost_fixture_restores_the_previous_live_owner(tmp_path: Path) -> None:
+    """Switching the two private databases cannot retire the caller's live tasks."""
+    saved = redirect_db(tmp_path / "previous")
+    try:
+        token = th._process_owner_token()
+        previous = (th._DB_PATH, th._KISS_DIR, th._owner_state)
+        case = RemoteCostsCase()
+        case.setUp()
+        try:
+            parent, _child = case._dispatch()
+            th._append_chat_event({"type": "text", "text": "queued"}, task_id=parent)
+            writer = th._event_writer_thread
+            assert writer is not None and writer.is_alive()
+        finally:
+            case.tearDown()
+        assert (th._DB_PATH, th._KISS_DIR, th._owner_state) == previous
+        assert th._owner_is_alive(token)
+        assert th._process_owner_token() == token
+        assert not writer.is_alive()
+        assert th._event_writer_thread is None
+        assert not Path(case.local_dir).exists()
+        assert not Path(case.remote_dir).exists()
+    finally:
+        restore_db(saved)

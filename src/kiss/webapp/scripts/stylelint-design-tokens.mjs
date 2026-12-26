@@ -33,7 +33,8 @@ const messages = utils.ruleMessages(ruleName, {
   fontSize: value => `Raw font size "${value}" outside the token block; use a --fs-* token`,
 });
 
-const HEX = /^#[\da-f]{3,8}$/i;
+// CSS hex colours have 3, 4, 6 or 8 digits (`#12345` is no colour).
+const HEX = /^#([\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i;
 const BORDER_RADIUS = /^border(-(top|bottom)-(left|right)|-(start|end)-(start|end))?-radius$/;
 // Before the `/` of a font declaration every unit is a size (any CSS length
 // or `%`) except the angle of `font: oblique 10deg ...`; a weight is unitless.
@@ -71,6 +72,33 @@ function violation(kind, word, lineHeight) {
   return num.unit && !ANGLE_UNIT.test(num.unit) && !lineHeight ? 'fontSize' : null;
 }
 
+// A product written without spaces (`2*6px`) is one word to the value
+// parser, or the start of a function's name (`6px*var(--k)` is a function
+// named `6px*var`): split at the unescaped `*`s.  A custom property's name
+// (`--r\*6px`) is no product.
+function factors(text) {
+  return text.startsWith('--') ? [text] : text.split(/(?<!\\)\*/);
+}
+
+// Report each of `parts` (consecutive factors of a product written from
+// `start` on, one `*` apart) that is a raw value.
+function reportFactors(parts, start, kind, lineHeight, decl, result) {
+  for (const factor of parts) {
+    const key = violation(kind, factor, lineHeight);
+    if (key) {
+      utils.report({
+        result,
+        ruleName,
+        message: messages[key](factor),
+        node: decl,
+        index: start,
+        endIndex: start + factor.length,
+      });
+    }
+    start += factor.length + 1;
+  }
+}
+
 function checkDeclaration(decl, result) {
   // Custom property names are case-sensitive (`--FS-gap` is no `--fs-*`
   // token); ordinary property names are not.
@@ -91,27 +119,19 @@ function checkDeclaration(decl, result) {
   // one, a `/` is a division; `font-size` has no line height at all.
   const shorthandText = new Map([[parsed.nodes, prop === 'font']]);
   parsed.walk((node, _index, siblings) => {
+    const start = valueIndex + node.sourceIndex;
     if (node.type === 'function') {
-      if (node.value.toLowerCase() === 'url') return false;
-      shorthandText.set(
-        node.nodes,
-        node.value.toLowerCase() === 'var' && shorthandText.get(siblings),
-      );
+      const parts = factors(node.value);
+      const name = parts.pop().toLowerCase();
+      reportFactors(parts, start, kind, lineHeight, decl, result);
+      if (name === 'url') return false;
+      shorthandText.set(node.nodes, name === 'var' && shorthandText.get(siblings));
     }
     if (node.type === 'div' && node.value === '/' && shorthandText.get(siblings)) {
       lineHeight = true;
     }
-    if (node.type !== 'word') return undefined;
-    const key = violation(kind, node.value, lineHeight);
-    if (key) {
-      utils.report({
-        result,
-        ruleName,
-        message: messages[key](node.value),
-        node: decl,
-        index: valueIndex + node.sourceIndex,
-        endIndex: valueIndex + node.sourceEndIndex,
-      });
+    if (node.type === 'word') {
+      reportFactors(factors(node.value), start, kind, lineHeight, decl, result);
     }
     return undefined;
   });

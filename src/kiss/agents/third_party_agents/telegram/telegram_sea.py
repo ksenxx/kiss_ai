@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
 import sys
 import threading
-from functools import partial
 from operator import itemgetter
 from types import SimpleNamespace
-from typing import Any
+from typing import IO, Any
 
 import requests
 
@@ -53,9 +54,30 @@ from kiss.core.config import kiss_home
 
 _TELEGRAM_DIR = kiss_home() / "third_party_agents" / "telegram"
 _config = ChannelConfig(_TELEGRAM_DIR, ("bot_token",))
-# The ``opener`` of a local file the agent names to send: ``os.open`` for the
-# owner; a guest's file (:mod:`kiss.core.guest`) is one the guest may read.
-_open_for_user = partial(guest.open_file, work_dir="")
+
+
+def _open_for_user(path: str, flags: int) -> int:
+    """Open a local file the agent names to send: the ``opener`` of an upload's source.
+
+    ``os.open`` for the owner; a guest's file (:mod:`kiss.core.guest`) is
+    one the guest may read.  The open does not wait: a FIFO at *path*
+    opens at once or not at all, so it never holds the tool's thread.
+    """
+    return guest.open_file(path, flags | getattr(os, "O_NONBLOCK", 0), "")
+
+
+def _open_upload(path: str) -> IO[bytes]:
+    """Open the regular file *path* for sending (:func:`_open_for_user`).
+
+    Raises:
+        OSError: When it cannot be opened, or is no regular file (a FIFO, a device).
+    """
+    file = open(path, "rb", opener=_open_for_user)
+    if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        file.close()
+        raise OSError(f"not a regular file: {path}")
+    return file
+
 
 logger = logging.getLogger(__name__)
 
@@ -454,7 +476,8 @@ class TelegramChannelBackend(ToolMethodBackend):
         self._bot_obj: Any = None
         self._lazy_muse: bool = False
         self._wire_lock = threading.Lock()
-        self._last_update_id: int = -1
+        # The highest update id a poll handed on, and the sign-in (:func:`.sign_in_id`) of its bot.
+        self._last_update: tuple[str, int] = ("", -1)
         self._connection_info: str = ""
         self._api_base: str = _DEFAULT_API_BASE
         self._http: Any = requests
@@ -511,7 +534,19 @@ class TelegramChannelBackend(ToolMethodBackend):
         return {}
 
     def _wire_muse(self) -> bool:
-        """Acquire a Telegram surrogate and wire the boundary transport.
+        """Run :meth:`_wire_muse_locked` under :func:`.sign_in_change`.
+
+        A clear holds that lock too, so a legacy token it removes is
+        never migrated into the vault after the clear emptied it.
+
+        Returns:
+            True when the backend holds a surrogate-backed adapter.
+        """
+        with sign_in_change(_config):
+            return self._wire_muse_locked()
+
+    def _wire_muse_locked(self) -> bool:
+        """Acquire a Telegram surrogate and wire the boundary transport; call under the lock.
 
         On the FIRST migration (the vault holds no ``telegram``
         credential yet) a ``bot_token`` in the legacy config seeds the
@@ -575,6 +610,32 @@ class TelegramChannelBackend(ToolMethodBackend):
         cfg = _config.load()
         return cfg["bot_token"] if cfg else ""
 
+    def _wire_legacy(self) -> bool:
+        """Build the bot from the stored token and record its sign-in id, as one step.
+
+        A replacement writes the new sign-in id before the new token,
+        and ids are never reused, so the id read again after the token
+        is the one read before it only when both belong to one sign-in;
+        otherwise the pair is read again.  The new bot's token thus never
+        goes with the earlier sign-in id, whose cursor :meth:`poll_messages`
+        would then send to the new bot.  Nothing is written (no lock file):
+        an account deleted meanwhile stays deleted.
+
+        Returns:
+            True when a token is stored.
+        """
+        sign_in = sign_in_id(_config)
+        while True:
+            cfg = _config.load()
+            again = sign_in_id(_config)
+            if again == sign_in:
+                break
+            sign_in = again
+        self._sign_in = sign_in
+        if cfg:
+            self._bot = _TelegramBot(self, cfg["bot_token"], requests.Session())
+        return cfg is not None
+
     def connect(self) -> bool:
         """Authenticate with Telegram using the stored bot token."""
         from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
@@ -600,13 +661,10 @@ class TelegramChannelBackend(ToolMethodBackend):
             except Exception as e:
                 self._connection_info = f"Telegram auth failed: {e}"
                 return False
-        self._sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
-        cfg = _config.load()
-        if not cfg:  # pragma: no branch
+        if not self._wire_legacy():  # pragma: no branch
             self._connection_info = "No Telegram token found."
             return False
         try:
-            self._bot = _TelegramBot(self, cfg["bot_token"], requests.Session())
             me = self._bot.get_me()
             self._connection_info = f"Authenticated as @{me.username}"
             return True
@@ -626,10 +684,10 @@ class TelegramChannelBackend(ToolMethodBackend):
           ``getUpdates`` ``offset``, telling Telegram to confirm (drop) every
           update with ``update_id < offset`` and return only newer ones.
           When ``oldest`` is ``"0"``, empty, or non-numeric, the legacy
-          process-local behavior applies: the offset is derived from
-          ``_last_update_id + 1`` when a previous in-process poll saw
+          process-local behavior applies: the offset is one more than the
+          update id of ``_last_update`` when a previous in-process poll saw
           updates, or omitted entirely on a fresh backend.
-        - The process-local ``_last_update_id`` keeps working for the
+        - The process-local ``_last_update`` keeps working for the
           interactive tools path; when both a numeric ``oldest`` and a
           process-local offset are available, the **maximum** of the two is
           used so polling is monotonic and never re-fetches updates either
@@ -638,6 +696,13 @@ class TelegramChannelBackend(ToolMethodBackend):
           + 1)`` — suitable for persisting verbatim and passing back as
           ``oldest`` on the next poll — or the passed-in ``oldest``
           unchanged when no updates arrived.
+        - Update ids count per bot, so an offset is the bot's: once its
+          sign-in was replaced (:func:`.sign_in_id` is no longer ``""``)
+          the cursor names it, ``"<offset>@<sign-in id>"``.  A cursor or
+          a process-local offset of another sign-in is not sent: the
+          new bot is asked with no offset, so Telegram serves its
+          updates from the first it holds instead of dropping those
+          below the earlier bot's offset.
         - With a ``channel_id`` the messages of other chats are kept for
           the gateways of those chats, and the ones other gateways kept
           for this chat are returned with the fetched ones
@@ -661,8 +726,14 @@ class TelegramChannelBackend(ToolMethodBackend):
         """
         try:
             self._wire_deferred()
-            legacy = self._last_update_id + 1 if self._last_update_id >= 0 else None
-            requested = int(oldest) if oldest.isdigit() and int(oldest) > 0 else None
+            sign_in = self._sign_in or ""
+            last_sign_in, last_id = self._last_update
+            if last_sign_in != sign_in:  # seen of another bot
+                last_id = -1
+            legacy = last_id + 1 if last_id >= 0 else None
+            at, _, of_sign_in = oldest.partition("@")
+            mine_cursor = of_sign_in == sign_in and at.isdigit() and int(at) > 0
+            requested = int(at) if mine_cursor else None
             candidates = [c for c in (legacy, requested) if c is not None]
             payload: dict[str, Any] = {"timeout": 0, "limit": min(limit, 100)}
             offset = max(candidates, default=0)
@@ -717,9 +788,10 @@ class TelegramChannelBackend(ToolMethodBackend):
             for message in messages:
                 highest = max(highest, message.pop("update_id"))
             # Only now, with the whole batch read: a failed poll confirms nothing.
-            self._last_update_id = max(self._last_update_id, highest)
-            new_cursor = str(highest + 1) if highest >= 0 else oldest
-            return messages, new_cursor
+            self._last_update = (sign_in, max(last_id, highest))
+            if highest < 0:
+                return messages, oldest
+            return messages, f"{highest + 1}@{sign_in}" if sign_in else str(highest + 1)
         except Exception:
             return [], oldest
 
@@ -812,7 +884,7 @@ class TelegramChannelBackend(ToolMethodBackend):
                     kwargs["caption"] = caption
                 msg = self._bot.send_photo(**kwargs)
             else:
-                with open(photo_url_or_path, "rb", opener=_open_for_user) as f:
+                with _open_upload(photo_url_or_path) as f:
                     kwargs["photo"] = f
                     if caption:  # pragma: no branch
                         kwargs["caption"] = caption
@@ -836,7 +908,7 @@ class TelegramChannelBackend(ToolMethodBackend):
         assert self._bot is not None
         try:
             cid: Any = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
-            with open(document_path, "rb", opener=_open_for_user) as f:
+            with _open_upload(document_path) as f:
                 msg = self._bot.send_document(chat_id=cid, document=f, caption=caption)
             return json.dumps({"ok": True, "message_id": msg.message_id})
         except Exception as e:
@@ -1230,7 +1302,7 @@ def _muse_authenticate(backend: TelegramChannelBackend, bot_token: str) -> str:
             # one received for other chats is not handed on as this one's.  Before the
             # wiring, whose backend is then the first receiver of the new sign-in.
             drop_account_inbox(_config)
-            if backend._wire_muse():  # pragma: no branch - credential was just stored
+            if backend._wire_muse_locked():  # pragma: no branch - credential was just stored
                 return json.dumps(
                     {
                         "ok": True,
@@ -1283,10 +1355,7 @@ class TelegramAgent(BaseChannelAgent):
             # the real token never enters this process once migrated.
             self._backend._lazy_muse = True
             return
-        self._backend._sign_in = sign_in_id(_config)
-        cfg = _config.load()
-        if cfg:  # pragma: no branch
-            self._backend._bot = _TelegramBot(self._backend, cfg["bot_token"], requests.Session())
+        self._backend._wire_legacy()
 
     def _is_authenticated(self) -> bool:
         """Return True if a Bot API adapter is built, or a token is in the vault or config."""
@@ -1402,12 +1471,9 @@ def _make_backend() -> TelegramChannelBackend:
             return backend
         print("Not authenticated. Run: kiss-telegram -t 'authenticate'")
         sys.exit(1)
-    backend._sign_in = sign_in_id(_config)
-    cfg = _config.load()
-    if not cfg:  # pragma: no branch
+    if not backend._wire_legacy():  # pragma: no branch
         print("Not authenticated. Run: kiss-telegram -t 'authenticate'")
         sys.exit(1)
-    backend._bot = _TelegramBot(backend, cfg["bot_token"], requests.Session())
     return backend
 
 

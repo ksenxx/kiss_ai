@@ -35,9 +35,10 @@ TEST_FILE = world.CHECKOUT_TEST.partition("::")[0]
 BROWSER_URLS = {
     "stays": world.STAYS_URL,
     "bank": world.BANK_URL,
+    "admin": world.ADMIN_URL,
 }
 # The pages the tab shows as one picture (``render_browser_frames``); the bank's
-# page is a live one, whose pictures ``remote_browser.RemotePage`` streams.
+# page and the admin are live ones, whose pictures ``remote_browser.RemotePage`` streams.
 STILLS = ("stays",)
 
 

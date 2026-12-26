@@ -29,6 +29,7 @@ can send, on which surfaces, and what each channel can do.
 
 - [The surfaces: where prompts go](#the-surfaces-where-prompts-go)
 - [How a prompt reaches a channel](#how-a-prompt-reaches-a-channel)
+- [Using an app inside a task: the two app tools](#using-an-app-inside-a-task-the-two-app-tools)
 - [How a channel agent works](#how-a-channel-agent-works)
 - [Authenticate by chatting](#authenticate-by-chatting)
 - [Credential isolation (Muse auth)](#credential-isolation-muse-auth)
@@ -187,6 +188,50 @@ listed in `~/.kiss/SEAS.md` are registered the same way; the file syntax and the
 dispatch flow are in
 [docs/sea-commands.md](https://kisssorcar.github.io/docs/sea-commands.md).
 
+## Using an app inside a task: the two app tools
+
+Dispatching a channel agent starts a sub-session of its own, which suits a job handed
+over whole ("post this to #eng"). A task that needs an app's data in the middle of its
+own work (the mail that states the requirement, the open issues it is about to fix, a
+calendar it has to check) reaches the app directly instead. Every task the daemon runs
+with the full toolset holds two tools for that, whatever the number of apps:
+
+- `app_tool_search(query, limit=5)` returns the definitions (name, description,
+  argument schema) of the app tools a query names or describes, best match first:
+  `"gmail unread messages"`, `"slack post message"`, or exact tool names. An empty
+  query, or one that nothing matches, lists the connected apps with their accounts and
+  tool names, and names the apps that are not connected.
+- `app_tool_call(name, arguments)` runs one of them and returns its result.
+
+The apps are the ones the Connectors app shows as connected, read by the same status probe
+(`auth_status.probe_statuses`). They are looked at when the task first calls one of the
+two tools, so a task that touches no app sends two tool definitions and nothing else. A
+search that would find nothing looks again first, so an app you sign in to while the
+task runs is found. Only the connected accounts are built, each the way a run of the
+app's own agent builds its tools: a tool works on its account.
+
+A tool of the `default` account is named `<app>__<tool>` (`gmail__list_messages`), a
+tool of a named account `<app>_<account>__<tool>` (`slack_work__post_message`). A Slack
+workspace whose name is no account name (`Work Team`) is spelled as its vault service
+is, the name in lowercase with `-` for every other character and a digest of the name
+(`slack_work-team-9016fbe507113f99__post_message`); the list of the connected apps shows
+each account beside its tool names. A tool runs only once its definition was returned to the
+agent that calls it. A call written without it is not run: it gets the definition back,
+or, when a search of the same model response is returning it, a line that says so. The
+sign-in tools are not among the app tools: sign in to an app in the **Connectors**
+app (opened from **Apps** in the right sidebar, then the connector's tile) or by
+asking for it in a prompt (see [Authenticate by chatting](#authenticate-by-chatting)).
+
+The two tools form the `apps` tool group (`sorcar_agent.TOOL_GROUPS`). A run with the
+full toolset has them; `review` and `assistant` runs do not, unless the profile names
+the group (`"review+apps"`). A channel agent and every other `WorkerSea` run never hold
+them (`WorkerSea.tools` drops them): a channel agent may be answering a message a third
+party wrote, and works on its own service only. The daemon's task runner hands a run the
+builder of the pair (`app_tools.make_app_tools`), so a run outside the daemon (the
+one-shot `sorcar` command, `headless.run_sea`) has no app tools. The code is
+`app_tools.py`; searching and calling are the deferred-tool engine of the MCP servers
+(`src/kiss/agents/sorcar/mcp_tool_search.py`).
+
 ## How a channel agent works
 
 A channel agent is **not** an executable agent itself. Every prompt is submitted to
@@ -203,8 +248,8 @@ of channel identity (see `BaseChannelAgent` in `_channel_agent_utils.py`):
   `channel_system_prompt`, `system_prompt(self, system_prompt)` returning
   `system_prompt + "\n\n" +` that text. The base class is the whole channel
   configuration, so the module defines no `settings()`: `ChannelSea` lays the worker
-  defaults (classifier, web tools and memory off; the `create_worktree` and
-  `commit_and_merge` tools dropped) under a run in
+  defaults (classifier, web tools and memory off; the `create_worktree`,
+  `commit_and_merge`, `app_tool_search` and `app_tool_call` tools dropped) under a run in
   `$KISS_HOME/channel_work` that inherits nothing from the calling task and locks
   `work_dir` and the worker keys; the loader
   recognizes a channel by `isinstance(sea, ChannelSea)` and the command registry by
@@ -215,7 +260,8 @@ of channel identity (see `BaseChannelAgent` in `_channel_agent_utils.py`):
   `authenticate_slack`) plus, once authenticated, every public method of the module's
   `*ChannelBackend` class (e.g. `post_message`, `read_messages`, `search_messages`)
   that is not a channel-protocol or infrastructure method (`connect`, `poll_messages`,
-  `send_message`, `recent_messages`, ...: `_channel_agent_utils._NON_TOOL_METHODS`).
+  `send_message`, `recent_messages`, `chat_conversations`, `chat_messages`, `chat_send`,
+  ...: `_channel_agent_utils._NON_TOOL_METHODS`).
   A channel that is not signed in holds `use_my_chrome` in place of the backend tools,
   to complete the sign-in page itself (see
   [Authenticate by chatting](#authenticate-by-chatting)); a signed-in one never does.
@@ -278,8 +324,9 @@ of channel identity (see `BaseChannelAgent` in `_channel_agent_utils.py`):
   then). `bind_channel_state(state)` gives the backend the gateway's state before the
   poll: messages that a poll handed out once and no tick has settled are parked there,
   and the backend returns them first (Signal, and the adapters built on
-  `_account_inbox.InboxBackend`: QQ, SimpleX, Synology Chat, Webhook, Weixin and
-  Zalo). `poll_saved()` is called on the same adapters right after the first save of
+  `_account_inbox.InboxBackend`: DingTalk, LINE, QQ, SimpleX, Synology Chat, Webhook,
+  Weixin and Zalo). `poll_saved()` is called on the same adapters right after the
+  first save of
   the state that follows the poll, the one that parks the batch it just polled: what
   the poll took from the account's `inbox.json` is still in that file until then, the
   backend takes it out there, and a True result has the gateway save the state again,
@@ -328,8 +375,8 @@ conversation:
 
 > Check my GitHub auth; if it's missing, sign me in and store the credential.
 
-You do not have to type such a prompt yourself. The right sidebar's **Connectors** panel
-(the first tab of its **Connectors · Schedule · Spend** section)
+You do not have to type such a prompt yourself. The **Connectors** app
+(opened from **Apps** in the right sidebar; window title **Connectors (legacy)**)
 shows a grid of logo tiles, one per channel agent (a service that has no logo shows its
 initials), under a status line that reads "N of M connected": connected services come
 first, in their brand's colour; the others are greyed out, with a warning dot when the
@@ -344,7 +391,7 @@ channel still running when it expires is reported as unknown ("status check time
 as is one whose agent cannot be built. Each entry carries `accounts: list[str]` listing
 every connected account (`default` first when present, then named accounts in sorted
 order). The subprocess itself has 45 seconds; if it fails or overruns, the daemon gets
-no list at all and serves the last good result; with none yet, the panel says "Could not
+no list at all and serves the last good result; with none yet, the app says "Could not
 check the connectors. Press refresh to try again." An account enrolled in the Muse vault
 counts as connected; a Google account also needs its sign-in record (`oauth.json` in
 that account's folder), because a vault entry alone may be the leftover of an older
@@ -437,7 +484,11 @@ tried in this order and the first that works is used:
    extension can debug), `chrome_mirror` wraps the reason in `tab_mirror.Taken`, so the
    mirror service keeps the Browser tab open and, while a surface shows it, tries to
    re-attach instead of closing it at once, closing the tab only if re-attaching finds
-   it gone (`TabGoneError`).
+   it gone (`TabGoneError`). When Chrome refuses to attach because the tab holds a
+   frame of another extension (`Cannot access a chrome-extension:// URL of different
+   extension`, such as a password manager's pop-up), `chrome_mirror._in_plain_words`
+   prepends a plain-language notice explaining that there is no live picture until that
+   frame is gone, before Chrome's own message.
 2. **A link in the chat**, when the daemon is watched only from a device that runs no
    daemon of its own (a phone, or a laptop on the web app through the tunnel) and the
    page is a web page whose sign-in does not end on a redirect to
@@ -457,8 +508,10 @@ tried in this order and the first that works is used:
    daemon is watched only from such a device; and any page when the default browser
    was skipped or could not be opened. The agent completes the page
    there as well, in front of you, with its own browser tools: its `go_to_url` of the
-   page's URL puts it on that very tab (no second tab, and the page is not loaded
-   again), it presses what it can and asks you only to type a secret into the tab, and
+   page's URL puts it on that very tab (no second tab; the handoff itself reuses
+   the loaded page without reloading it, though normal post-navigation handling
+   may reopen the address if a Cloudflare block page persists and a new clearance
+   arrives), it presses what it can and asks you only to type a secret into the tab, and
    it closes the tab with `show_browser(visible=False)` when the page confirms. No
    cookie moves between that browser and the agent's own, in either direction.
    Nobody sits at that browser's own window, so it starts without the two things
@@ -483,7 +536,7 @@ opening the page in your default browser, in case no window appeared, and give i
 you say you cannot see the Browser tab. The tool takes an `http(s)` URL only.
 
 "Your" browser is the one of the machine you sit at. When the chat tab is bound to a
-registered machine (added with `/machine add`, picked in the bottom strip's machine
+registered machine (added with `/machine add`, picked in the top strip's machine
 drop-down), the task runs there, and that machine's
 daemon asks the daemon on your machine to open the page and to run the `use_my_chrome`
 calls (`kiss.server.user_browser`); a sign-in that ends with a redirect to
@@ -664,13 +717,19 @@ workspace that has no write grant. Every account has a vault entry of its own: t
 call to the account in use), and a named Slack workspace's is `slack-<slug>-<hash>`
 (its `default` keeps `slack`). Such a
 name takes the hosts, token endpoints and read/write rules of its `<service>`
-(`service_root`). Protocol v12 (`PROTOCOL_VERSION = 12` in `muse_auth/_common.py`; a
-running daemon of an older protocol is restarted) adds the `deadline` of a request,
-after which the daemon sends nothing for it. At that moment the daemon also shuts
-down the connections it has open to the service for the request, whatever they are
-in the middle of (TLS setup, the response head, a redirect's body), so a server that
-sends its answer a byte at a time cannot hold the request past it
-(`muse_auth/bounded_http.py`). Protocol v11 added the optional `generation`
+(`service_root`). Protocol v13 (`PROTOCOL_VERSION = 13` in `muse_auth/_common.py`; a
+running daemon of an older protocol is restarted) adds pinned grants:
+`client.grant(..., pinned=True)` issues a grant tied to its ID (for `once` grants, an
+optional positive `ttl` also expires the grant while it waits), `client.approving(grant_id,
+action)` attaches `grant_id` and `grant_action` to thread-local `http_request` calls so
+only requests carrying that ID consume the pinned grant (unpinned requests ignore pinned
+grants), and `client.revoke(service, action="", grant_id=...)` removes a single grant
+without disturbing other grants of the service. Protocol v12 added the `deadline` of a
+request, after which the daemon sends nothing for it and shuts down the connections it
+has open to the service for the request, whatever they are in the middle of (TLS setup,
+the response head, a redirect's body), so a server that sends its answer a byte at a time
+cannot hold the request past it (`muse_auth/bounded_http.py`). Protocol v11 added the
+optional `generation`
 argument of `clear_credentials`: given one, the entry is removed only while it is still
 of that generation. Disconnecting a `default` account whose tool left the entry
 (Muse-auth off) passes the generation read before the tool ran, so the vault entry of a
@@ -688,10 +747,10 @@ account of a covered service keeps its vault entry under `<service>-<account>`, 
 Slack workspace under `slack-<slug>-<hash>` (the `default` account keeps `<service>`).
 A Google vault entry counts only together
 with the sign-in record its agent wrote (`oauth.json` in that account's folder): an
-entry an older version left without one is ignored by the agent and the Connectors panel
+entry an older version left without one is ignored by the agent and the Connectors app
 and signs no request. A Google agent's `clear_<service>_auth` removes that account's
 vault entry whether Muse-auth is on or off in the process that clears. The other
-connectors' tools remove it only with Muse-auth on, and the Connectors panel's
+connectors' tools remove it only with Muse-auth on, and the Connectors app's
 **Delete** then removes the entry the tool left.
 
 The boundary is managed with `python -m kiss.agents.third_party_agents.muse_auth`
@@ -753,7 +812,7 @@ its vault-backed client on the first request it serves (under a per-agent lock, 
 concurrent first requests share one client), not when it is built for its tool list,
 and the enrollment probes (`vault_has_credentials`, which an agent calls to decide
 whether to expose its backend tools, and `enrolled_services`, behind `auth_status`
-and the Connectors panel) read the vault directory on disk, so `sea lint`,
+and the Connectors app) read the vault directory on disk, so `sea lint`,
 a tool-list build or a status probe never launches a daemon; agents that find none
 serialize the start behind `~/.kiss/muse_auth/spawn.lock`, so concurrent agents
 never race to launch two, and a running daemon exits on its own as soon as its
@@ -811,7 +870,7 @@ one, returns every message text whole.
 | Google Chat | `googlechat` | yes | service account (`authenticate_googlechat_service_account`) or Google sign-in with a Workspace account (`authenticate_googlechat`, `finish_googlechat_auth`), `googlechat/` | `list_spaces`, `get_space`, `list_members`, `list_messages`, `get_message`, `post_message`, `update_message`, `delete_message`, `create_space` |
 | Home Assistant | `homeassistant` | no | `base_url` + long-lived token, `homeassistant/config.json` | `ha_get_states`, `ha_call_service`, `ha_list_services`, `ha_get_history`, `ha_render_template`, `ha_fire_event` |
 | iMessage (macOS AppleScript) | `imessage` | no | local Messages app, `imessage/config.json` | `send_imessage`, `send_attachment`, `list_conversations`, `list_messages` |
-| IRC | `irc` | yes | server/nick (+ NickServ), `irc/config.json` | `connect_irc`, `join_irc_channel`, `leave_channel`, `post_message`, `send_notice`, `get_topic`, `set_topic`, `kick_user`, `whois`, `identify_nickserv` |
+| IRC | `irc` | yes | server/nick (+ NickServ), `irc/config.json` | `connect_irc`, `join_irc_channel`, `leave_channel`, `post_message`, `send_notice`, `set_topic`, `kick_user`, `identify_nickserv` |
 | LINE | `line` | yes | channel access token, plus the channel secret for the gateway (webhook events are verified with it; without one the gateway does not start), `line/config.json` | `push_text_message`, `reply_message`, `get_profile`, `get_quota`, `leave_group`, `push_image_message` |
 | Matrix | `matrix` | yes | browser sign-in via the homeserver's OAuth 2.0 device grant (`authenticate_matrix(homeserver_url)`, `finish_matrix_auth`; matrix.org and other MAS-backed servers; the agent renews the short-lived token itself) or a hand-supplied access token (matrix-nio), `matrix/config.json` | `list_rooms`, `join_room`, `leave_room`, `send_text_message`, `send_notice`, `get_room_members`, `invite_user`, `kick_user`, `create_room`, `get_profile`, `refresh_if_needed` (renews an OAuth-issued token) |
 | Mattermost | `mattermost` | yes | server URL + personal access token, `mattermost/config.json` | `list_teams`, `list_channels`, `get_channel`, `list_channel_posts`, `create_post`, `delete_post`, `get_user`, `list_users`, `create_direct_message_channel`, `add_reaction` |
@@ -1028,45 +1087,62 @@ asked about. The chat's **Task Info** progress update (`src/kiss/server/task_upd
 is not this agent's answer: it is that of the bundled `/eta` agent
 (`src/kiss/agents/seas/eta/eta_sea.py`), a session with the same two tools that normally
 needs one model call where `/ask` needs two: the SEA's `llm_call_hook` appends what
-`task_context` returns for the task to the first call's user message, so the agent calls
+`task_context` returns for the task (including its latest reported round-count plan:
+`Rounds left: N.` in a tool description or reply, or `rounds_left` on `summary`
+calls; `0` for none, `-1` if unknown) to the first call's user message, so the agent calls
 `finish` at once, and the `task_context` tool is left for a prompt that came without that
 text, at the cost of a second call. Its `model_config` asks for low reasoning effort from
 a model that has levels of it (`run_effort`), for the provider's faster serving of the
 same model where there is one (`run_speed`: the Anthropic API's fast mode, and
 OpenRouter's fast tier for Claude models) and for no prompt cache of the session's own
 (`enable_cache: False`). The answer says what the task has done and ends with the time
-left, a range and a most likely value that the SEA corrects with how its earlier estimates of
-finished tasks turned out (`EtaSea.corrected` filters the calibration history with
-`own=access.caller_rows_sql()`; or `Time left: unknown.` when no estimate is possible, as
-while the task waits for the user); `/eta <task id>` typed into a chat gives the same
-answer. The daemon runs it for every running top-level task whether or not any page shows
+left, a range and a most likely value that the SEA corrects with how earlier finished tasks'
+estimates turned out (`EtaSea.corrected` filters the calibration history with
+`own=access.caller_rows_sql()`, fits an age-weighted regression across finished tasks, and
+then favors similar tasks of the same SEA alongside a machine-neutral `KIND_WEIGHT`
+background; in that same-SEA similarity term, other machines count at `0.1`
+(`OTHER_MACHINE`, counting older records without a machine as the local machine) for the
+most likely value, with no machine preference for the range spread; or `Time left: unknown.`
+when no estimate is possible, as while the task waits for the user); `/eta <task id>` typed
+into a chat gives the same answer. The daemon runs it for every running top-level task whether or not any page shows
 it, sweeping every 30 s (`_TASK_ETA_SWEEP_S` in `src/kiss/server/web_server.py`,
 `RemoteAccessServer._sweep_task_estimates`) and polling `TaskUpdateRunner.poll` on
 `AgentServer.task_updates`: a top-level task's first run starts with the first sweep or
 page poll that finds the task active under its own history row (a poll that comes earlier
-is answered with a placeholder, `starting_update`), the next run is due
-30 minutes (`UPDATE_INTERVAL_S`) after the last run ended (failed runs included), or 5
-minutes (`VISIBLE_UPDATE_INTERVAL_S`) after it while a page has the task's chat on its
-screen (the page says so once a minute, `visible: true`), and the
+is answered with a placeholder, `starting_update`), the next run is due once the last
+answer is no longer fresh (`TaskUpdate.due_at`): as long after the last run ended as the
+task had run when it was asked for, 2 minutes at least (`eta_aging.fresh_for`), and no
+longer than 30 minutes (`UPDATE_INTERVAL_S`), or 5 minutes (`VISIBLE_UPDATE_INTERVAL_S`)
+while a page has the task's chat on its screen (the page says so once a minute with
+`visible: true` while visible, honoured for a viewer who may drive the task; each
+viewer's lease lasts 150 s, `VISIBLE_LEASE_S`, and leaving the screen sends
+`visible: false` without starting a run); a failed run waits that longest time; such a
+scheduled run is served at the standard rate (`UNHURRIED_SPEED`), and the
 refresh button at the top right of the Task Info line's progress block or, with the web
 app's Compact mode on, of the transcript's Live card starts one at once unless one is in
 flight, as does putting the chat of a running task on screen in the place of another chat
-(`refresh: true`, honoured for a viewer who may drive the task).
+(`refresh: true`, also honoured only for a viewer who may drive the task).
 The sweep skips
 sub-agents' tasks and side channels, so a sub-agent's task still gets a run only when a
 page polls for it. Each run has a $1 budget (`UPDATE_BUDGET_USD`; it ends once that is
 spent) and what it spent is charged to the task,
 only one run per task is in flight at a time, and none starts for a task that has ended or
-was stopped. A page asks the daemon for the report (`getTaskUpdate`, every 5 s) only
+was stopped. A page polls the daemon for the report (`getTaskUpdate`, every 5 s) only
 while the Task Info line is open outside Compact mode, while the transcript's Live card is
 on screen in Compact mode, or while a complex desktop task awaits its first report to
 switch into Compact mode; its poll mostly fetches the report the daemon already has, so a
-Task Info line opened late shows the latest report with its first poll. When the update
-carries an estimate, the Task Info line and the Live card count down to its most likely
-finish; past that the Live card drops the time left, and the Task Info line begins with
+Task Info line opened late shows the latest report with its first poll. The once-a-minute
+`visible: true` message is a `getTaskUpdate` as well, sent whether or not the line is
+open, and the page paints and keeps its answer like a poll's. When the update
+carries an estimate, the Task Info line and the Live card show the time left and keep it
+current between updates: the finishes the task has already passed are ruled out, so the
+time left falls at first, then levels off and eventually grows while the task keeps
+running. The Task Info line begins with
 `Less than a minute left` (followed by what is left of the range, such as `(up to 2 min)`)
-until the latest finish of the estimate's range has passed and reads
-`Taking longer than estimated` after it.
+while under a minute is the most likely time left; only an un-ageable estimate from an
+older daemon without `etaAskedAt` can still read `Taking longer than estimated`, once the
+latest finish of its range has passed, or `past estimate` in the Chats panel, from its
+most likely finish on.
 No configuration or credentials are involved.
 
 > /ask Which files has this task modified so far, and why did the last test run fail?
@@ -1170,7 +1246,7 @@ explicit target:
 > Post "deploy of v2.3 finished, all green" to the Slack channel #eng.
 
 **2. Authenticate in chat, not in config files** (or click the service's greyed tile in
-the sidebar's Connectors panel, press **Add account** in the window that opens and
+the **Connectors** app (opened from **Apps** in the right sidebar), press **Add account** in the window that opens and
 confirm the account's name with **Add** or Enter, which submits an equivalent prompt for
 you in a new chat):
 
@@ -1282,7 +1358,7 @@ link from the channel login.)
 
 The built-in cron agent understands plain-language schedules (wall-clock times are the
 local time of the machine the daemon runs on, unless a timestamp carries its own
-offset; the job listing shows next-run times in that zone too, and the Schedule panel
+offset; the job listing shows next-run times in that zone too, and the **Schedule** app (opened from **Apps** in the right sidebar)
 shows them in the zone of whoever is looking, with the zone's name); the
 kiss-web daemon ticks the scheduler automatically, and a job's result can be delivered to any
 gateway-capable channel (25 of the 32 messaging channels; a `[SILENT]` or `NO_REPLY`
@@ -1349,7 +1425,7 @@ meanwhile is not recorded on the edited job, which keeps the outcome it had: the
 result is delivered and logged like any other. `last_run_at` is the time a tick
 claimed the job's last scheduled occurrence, just before the launch (also one whose
 thread then could not start); a `run_now` leaves it alone. An unfolded row of the
-Schedule panel shows the time of the job's outcome as `Last run: <time>`:
+**Schedule** app shows the time of the job's outcome as `Last run: <time>`:
 `last_finished_at` or, for an outcome recorded before jobs had that field,
 `last_run_at` (no line when that is unset too, as on a job only ever run with
 `run_now`). Every row's last line (`Last run succeeded` or `Last run failed`;
@@ -1375,11 +1451,15 @@ found also when the daemon was started by its full path, and a program the sched
 `KISS_CHANNEL_WORKSPACE`, the account a channel task of the scheduler's process may
 hold at that moment: a channel CLI is told its account with `--workspace`. Its
 environment also carries
-`KISS_CRON_JOB=1`: a task the command starts through `sorcar.run()` (a scheduled
-script) is recorded as a cron run, which the CHATS list hides unless the Cron tasks
-row of its Filter and group menu is set to Shown, while the same script run by hand
-gets an ordinary row. The tasks of a
-gateway tick are the exception: they answer a person's message and stay listed.
+`KISS_CRON_JOB=1`, marking runs started by the command as scheduled jobs. In addition,
+any top-level task started programmatically through `sorcar.run()` without
+`user_initiated=True` — including scheduled scripts, scripts run by hand via
+`sorcar.run()`, and gateway ticks (`ChannelRunner` passes `cron_job=False` so replies to
+messages are not flagged as scheduled jobs, while leaving `user_initiated=False`) — is
+recorded as an automatic run (`is_cron`) and hidden in the Chats list unless the Cron
+tasks row of its Filter and group menu is set to Shown. Interactive prompts from the web
+app or a CLI launcher that passes `user_initiated=True` (such as `kiss-<channel>`) stay
+listed in Chats by default.
 Ctrl-C in a `kiss-cron --tick`
 or `--daemon` stops the runs in progress rather than abandoning them
 (`cron_agent._stop_runs`): each run thread gets a `KeyboardInterrupt`, on which a
@@ -1610,13 +1690,15 @@ what the server sends between its connect and its one poll. All the callback ada
 except A2A (whose queue is in memory) keep every event they have accepted for the
 gateway in the account's `inbox.json`, at most 1,000 waiting, until a poll takes it
 (the event of a webhook `deliver_module` route is forwarded at once and never
-stored). A poll for one chat returns only that chat's messages. DingTalk and LINE
-take such a message out of the inbox with the poll that returns it; QQ, Synology
-Chat, Webhook, Weixin and Zalo only once the gateway has saved the state that parks
-it. The messages of other chats stay in the inbox for the gateways of their chats on
-LINE and Synology Chat; on DingTalk, QQ, Webhook, Weixin and Zalo the poll discards
-them. A tick polls once and takes at most 50 messages of its chat, so a message of
-that chat that arrives after that poll, or beyond the 50, stays in the inbox for a
+stored). A poll for one chat returns only that chat's messages (on LINE the chat of a
+message sent in a group or room is that group or room, not its sender). DingTalk,
+LINE, QQ, Synology Chat, Webhook, Weixin and Zalo take such a message out of the
+inbox only once the gateway has saved the state that parks it, so a tick that stops
+before it has settled a message leaves it to the next tick. The messages of other
+chats stay in the inbox for the gateways of
+their chats on LINE and Synology Chat; on DingTalk, QQ, Webhook, Weixin and Zalo the
+poll discards them. A tick polls once and takes at most 50 messages of its chat, so a
+message of that chat that arrives after that poll, or beyond the 50, stays in the inbox for a
 later tick, unless on those five adapters a poll for another chat discards it first;
 an event that cannot be kept
 (the inbox is full or cannot be read or written, or the sign-in was cleared or
@@ -1710,8 +1792,8 @@ How the individual adapters keep their place between ticks:
   again, which are left out before the tick goes on from the id of the last message
   served.
 
-The sources of Signal, QQ, SimpleX, Synology Chat, Webhook, Weixin and Zalo hand over
-each message once. The batch a poll of theirs returned therefore stays parked in the
+The sources of LINE, Signal, QQ, SimpleX, Synology Chat, Webhook, Weixin and Zalo hand
+over each message once. The batch a poll of theirs returned therefore stays parked in the
 gateway's state until each of its messages is settled, and what a tick that was
 stopped or died midway left unsettled is returned again by a later poll: the next
 one that succeeds, which need not be the next tick's (a Signal poll whose `receive`
@@ -1721,7 +1803,7 @@ only after the state that parks it has been saved, so a tick that dies between i
 poll and that save leaves those messages in the inbox, where its chat's next poll that
 succeeds takes them again unless one of the caps above has dropped them meanwhile or,
 on QQ, Webhook, Weixin and Zalo, a poll for another chat has discarded them (of these
-adapters only Signal, SimpleX and Synology Chat keep the messages of other chats);
+adapters only LINE, Signal, SimpleX and Synology Chat keep the messages of other chats);
 Signal writes this chat's envelopes to the inbox as well, before it deletes the file
 `signal-cli` printed them into. Messages parked for a sign-in that was replaced since
 are dropped with a warning instead of being answered through the new sign-in.
@@ -1781,7 +1863,7 @@ JSON object written as a string), or use the CLI flags
 first; `kiss-slack` prints its workspaces as a table with the status of each token, in
 folder-name order after a `default` that has a vault entry and no folder) and
 `--delete-workspace <account>` (forgets that account's sign-in on this machine as the
-Connectors panel's **Delete** does, but leaves its gateway jobs scheduled):
+Connectors app's **Delete** does, but leaves its gateway jobs scheduled):
 
 > Using the acme Slack account, post the release notes to #general. Then send the
 > summary from my work Gmail account.

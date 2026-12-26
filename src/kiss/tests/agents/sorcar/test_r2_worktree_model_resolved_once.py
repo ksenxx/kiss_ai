@@ -20,7 +20,6 @@ real config file; no mocks.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 import yaml
@@ -28,6 +27,9 @@ import yaml
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _load_default_model, _load_history
 from kiss.core.user_config import save_config
+from kiss.tests.agents.sorcar.test_audit0903_worktree_run_wrapping import (
+    _RaisingToolsHook,
+)
 from kiss.tests.agents.sorcar.test_task_classifier import (
     _DEV_TASK,
     _CountingClassifierEndpoint,
@@ -40,21 +42,6 @@ from kiss.tests.server.parallel_agent_harness import (
 )
 
 _SAVED_LATER = "saved-after-classification"
-
-
-class _RaisingToolsHook:
-    """A SEA-style ``tools`` hook that raises instead of returning the toolset.
-
-    Stops the run right after classification (the toolset is built
-    after the verdict), so the test spends exactly one model call (the
-    classifier's) instead of a whole run.
-    """
-
-    def __init__(self, exc: BaseException) -> None:
-        self._exc = exc
-
-    def __call__(self, tools: list[Callable[..., Any]]) -> list[Callable[..., Any]]:
-        raise self._exc
 
 
 class _PickerSwitchingEndpoint(_CountingClassifierEndpoint):
@@ -83,6 +70,8 @@ def test_run_without_a_model_keeps_its_first_resolution(
             model_config=standin.model_config,
             work_dir=str(env.repo),
             printer=CapturePrinter(),
+            # Stops the run right after classification (the toolset is built after the
+            # verdict): exactly one model call, the classifier's.
             tools_hook=_RaisingToolsHook(RuntimeError("stop-after-decision")),
         )
         assert yaml.safe_load(result)["success"] is False, result

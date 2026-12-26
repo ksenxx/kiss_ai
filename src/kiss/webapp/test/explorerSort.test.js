@@ -24,7 +24,7 @@ const {
 } = require('./simplify2_harness');
 const {
   all,
-  showPane,
+  showApp,
   menuItem,
   rightClick,
   forbidNativeDialogs,
@@ -83,7 +83,7 @@ function makePage(storage) {
   });
   windows.push(win);
   send(win, {type: 'configData', config: {work_dir: WD}});
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   return {win, posted};
 }
 
@@ -349,17 +349,37 @@ test('The choices survive a reload, the 200 most recent of them', () => {
   assert.strictEqual(saved(win).length, 200);
   assert.deepStrictEqual(saved(win)[0], old[1], 'the oldest choice is dropped');
   assert.deepStrictEqual(saved(win)[199], ['\0' + WD, 'modified-asc']);
+
+  // P258-7: a choice another page of this browser saved is taken on its
+  // storage event, so this page's next save keeps it; so is one whose
+  // event has not come yet.
+  const elsewhere = ['\0/ws/elsewhere', 'created-desc'];
+  win.localStorage.setItem(STORE, JSON.stringify([elsewhere]));
+  win.dispatchEvent(
+    new win.StorageEvent('storage', {key: STORE, storageArea: win.localStorage}),
+  );
+  assert.strictEqual(
+    checkedOrder(win, rootRows(win)[0]),
+    'Alphabetical (Ascending)',
+    "the other page dropped this folder's choice",
+  );
+  pickSort(win, rootRows(win)[0], 'Alphabetical (Descending)');
+  assert.deepStrictEqual(saved(win), [elsewhere, ['\0' + WD, 'name-desc']]);
+  const later = ['\0/ws/later', 'name-desc'];
+  win.localStorage.setItem(STORE, JSON.stringify([...saved(win), later]));
+  pickSort(win, rootRows(win)[0], 'Modified (Ascending)');
+  assert.deepStrictEqual(saved(win), [elsewhere, later, ['\0' + WD, 'modified-asc']]);
 });
 
 test('Unreadable or unknown saved choices are dropped; a full storage keeps the pick for the session', () => {
-  let {win, posted} = makePage({[STORE]: '{oops'});
-  assert.deepStrictEqual(listed(posted), [WD + ' name-asc']);
+  const unreadable = makePage({[STORE]: '{oops'});
+  assert.deepStrictEqual(listed(unreadable.posted), [WD + ' name-asc']);
 
   const stored = JSON.stringify([
     ['\0' + WD, 'by-size'],
     ['\0' + WD + '/src', 'modified-asc'],
   ]);
-  ({win, posted} = makePage({[STORE]: stored}));
+  const {win, posted} = makePage({[STORE]: stored});
   assert.deepStrictEqual(listed(posted), [WD + ' name-asc']);
   answerAll(win, posted, [WD]);
   expand(win, posted, WD + '/src');
@@ -383,6 +403,26 @@ test('Unreadable or unknown saved choices are dropped; a full storage keeps the 
     checkedOrder(win, rootRows(win)[0]),
     'Created (Descending)',
   );
+  // Storage has room again and another page saves a choice of its own:
+  // this page takes it, and its next save keeps both pages' choices,
+  // the one the full storage refused too (P258-7).
+  ls.removeItem('filler');
+  const elsewhere = ['\0/ws/elsewhere', 'name-desc'];
+  ls.setItem(STORE, JSON.stringify([elsewhere]));
+  win.dispatchEvent(
+    new win.StorageEvent('storage', {key: STORE, storageArea: ls}),
+  );
+  assert.strictEqual(
+    checkedOrder(win, row(win, WD + '/src')),
+    'Created (Descending)',
+    'src inherits the root: its old choice is gone from storage',
+  );
+  pickSort(win, row(win, WD + '/src'), 'Modified (Descending)');
+  assert.deepStrictEqual(saved(win), [
+    elsewhere,
+    ['\0' + WD, 'created-desc'],
+    ['\0' + WD + '/src', 'modified-desc'],
+  ]);
 });
 
 test("A machine's folders keep choices of their own", () => {
@@ -414,7 +454,24 @@ test("A machine's folders keep choices of their own", () => {
     [first.machine, first.path, first.sort],
     ['gpu-box', WD, 'name-asc'],
   );
+  // Another page of this browser adds a folder, then removes it, while
+  // the machine's listing is on its way: the tree kept for it asks this
+  // machine nothing, and the machine's tree shows its folder alone.
+  const roots = list => {
+    win.localStorage.setItem('kiss-explorer-roots', JSON.stringify(list));
+    win.dispatchEvent(
+      new win.StorageEvent('storage', {
+        key: 'kiss-explorer-roots',
+        storageArea: win.localStorage,
+      }),
+    );
+  };
+  roots(['/new/local/folder']);
+  roots([]);
+  roots(['/new/local/folder']);
+  assert.deepStrictEqual(ofType(posted, 'listDir'), [first]);
   reply(win, first, TREE[WD]);
+  assert.strictEqual(rootRows(win).length, 1);
   posted.length = 0;
   pickSort(win, rootRows(win)[0], 'Modified (Ascending)');
   assert.deepStrictEqual(

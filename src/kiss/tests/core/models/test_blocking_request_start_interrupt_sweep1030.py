@@ -84,6 +84,7 @@ def _generate_interrupted_at_worker_spawn(model: Any) -> _InterruptAtWorkerSpawn
         The hook, to check that it fired.
     """
     hook = _InterruptAtWorkerSpawn()
+    prior_profile = sys.getprofile()
     stop_signal.set_thread_stop_event(threading.Event())
     try:
         with pytest.raises(KeyboardInterrupt):
@@ -91,7 +92,7 @@ def _generate_interrupted_at_worker_spawn(model: Any) -> _InterruptAtWorkerSpawn
             try:
                 model.generate()
             finally:
-                sys.setprofile(None)
+                sys.setprofile(prior_profile)
     finally:
         stop_signal.set_thread_stop_event(None)
     return hook

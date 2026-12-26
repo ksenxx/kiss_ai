@@ -33,7 +33,6 @@ from __future__ import annotations
 import functools
 import json
 import threading
-import time
 from collections.abc import Callable
 from typing import Any
 
@@ -41,19 +40,15 @@ from kiss.agents.sorcar import channel_workspace, persistence, sea_commands
 from kiss.core import user_config, utils
 from kiss.core.models import model_info
 from kiss.server.server import AgentServer
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.server.tab_registry import TabRegistry
+from kiss.tests.server.pause import CallSeen, Pause, Pauses, any_call, on_thread
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
-HOLD = 6.0
-"""Seconds the reader holds the lock: well past what a free daemon needs to answer."""
+HOLD = 120.0
+"""Seconds at most the reader holds the lock: past every bounded wait of the test."""
 
 _HELP = {"prompt": "/sh help", "useWorktree": False, "autoCommit": False, "classifyTasks": False}
 """A task the daemon answers itself (a command's help): a real run that asks no model."""
-
-
-def _entered_by(thread: threading.Thread, _locals: dict[str, Any]) -> bool:
-    """Whether the function just entered was entered by *thread*."""
-    return threading.current_thread() is thread
 
 
 def _entered_under_the_save_lock(thread: threading.Thread, _locals: dict[str, Any]) -> bool:
@@ -61,9 +56,25 @@ def _entered_under_the_save_lock(thread: threading.Thread, _locals: dict[str, An
     return threading.current_thread() is thread and AgentServer._save_config_lock.locked()
 
 
-def _always(_locals: dict[str, Any]) -> bool:
-    """Hold whichever thread enters."""
+def _held_noting_thread(threads: list[threading.Thread], _locals: dict[str, Any]) -> bool:
+    """Hold whichever thread enters, noted in *threads*: a *matching* of :class:`Pause`."""
+    threads.append(threading.current_thread())
     return True
+
+
+def _logs_ask(
+    asks: list[tuple[threading.Thread, bool]], state_lock: Any, _locals: dict[str, Any]
+) -> bool:
+    """Log who asks the registry for a pick, and whether it holds *state_lock*; let it go on."""
+    asks.append((threading.current_thread(), state_lock._is_owned()))
+    return False
+
+
+def _asks_of(
+    thread: threading.Thread, asks: list[tuple[threading.Thread, bool]], since: int
+) -> list[bool]:
+    """For each ask *thread* made from ``asks[since]`` on: whether it held ``STATE_LOCK``."""
+    return [owned for asker, owned in asks[since:] if asker is thread]
 
 
 def _saves_pick(model: str, entered: dict[str, Any]) -> bool:
@@ -71,9 +82,20 @@ def _saves_pick(model: str, entered: dict[str, Any]) -> bool:
     return f'"pickedModel": "{model}"' in str(entered.get("content"))
 
 
-def _writes_the_tabs(entered: dict[str, Any]) -> bool:
-    """Whether the ``atomic_write_text`` just entered writes a ``tabs.json``."""
-    return str(entered.get("target")).endswith("tabs.json")
+def _writes_tabs_without(text: str, entered: dict[str, Any]) -> bool:
+    """Whether the ``atomic_write_text`` just entered writes a ``tabs.json`` lacking *text*.
+
+    The write a command makes, not the late one of a change before it
+    (which still holds *text*).
+    """
+    return str(entered.get("target")).endswith("tabs.json") and text not in str(
+        entered.get("content")
+    )
+
+
+def _file_lacks(path: Any, text: str) -> bool:
+    """Whether the file at *path* lacks *text*."""
+    return text not in path.read_text(encoding="utf-8")
 
 
 class SelectModelOutsideStateLockTest(TwoClientHarness):
@@ -114,11 +136,13 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
 
         release = threading.Event()
         held = threading.Event()
+        expired = threading.Event()
 
         def hold_reader() -> None:
             with persistence._rw_lock.read_lock():
                 held.set()
-                release.wait(HOLD)
+                if not release.wait(HOLD):
+                    expired.set()
 
         reader = threading.Thread(target=hold_reader, name="history-reader", daemon=True)
         reader.start()
@@ -132,13 +156,11 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
             what="the pick waiting for the writer lock",
         )
 
-        started = time.monotonic()
         b.send({"type": "newChat", "tabId": b.tab_id})
         welcome = self.wait_event(b, "showWelcome", tabId=b.tab_id)
-        self.assertLess(
-            time.monotonic() - started, HOLD / 2,
-            "newChat waited for the pick's database write",
-        )
+        # Answered with the reader still holding the lock: the new chat
+        # did not wait for the pick's database write.
+        self.assertFalse(expired.is_set(), "the reader let go before newChat was answered")
         # The pick is its tab's already, and its tab's alone: the new
         # chat of the other page starts on the default model.
         self.assertEqual(agent_server._tab_model(a.tab_id), "gpt-4o-mini")
@@ -171,12 +193,19 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
         self._show_a_tab(b)
         b.events.clear()
         write = utils.atomic_write_text.__code__
+        worker: list[threading.Thread] = []  # the run's thread
+        asks: list[tuple[threading.Thread, bool]] = []
+        entered = functools.partial(_held_noting_thread, worker)
         steps = (
-            (Pause(AgentServer._run_task_inner.__code__, _always), "gpt-4o-mini"),
-            (Pause(channel_workspace.held_workspace.__code__, _always), "gpt-5.5"),
+            (Pause(AgentServer._run_task_inner.__code__, entered), "gpt-4o-mini"),
+            (Pause(channel_workspace.held_workspace.__code__, any_call), "gpt-5.5"),
         )
         saves = [Pause(write, functools.partial(_saves_pick, model)) for _at, model in steps]
-        with Pauses(*(at for at, _model in steps), *saves):
+        asking = Pause(
+            TabRegistry.picks.__code__,
+            functools.partial(_logs_ask, asks, agent_server._state_lock),
+        )
+        with Pauses(*(at for at, _model in steps), *saves, asking):
             # The run is admitted (the ``pong``) before a write is held:
             # what is left of it is its worker thread's.
             b.send({"type": "run", "tabId": b.tab_id} | _HELP)
@@ -186,8 +215,11 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
                 self.assertTrue(at.paused.wait(30.0), "the run of b's tab")
                 a.send({"type": "selectModel", "tabId": a.tab_id, "model": model})
                 self.assertTrue(saving.paused.wait(30.0), "the pick being written")
+                asked = len(asks)
                 at.release()
-                time.sleep(0.5)  # a run that asked the registry under the lock holds it by now
+                ran = functools.partial(_asks_of, worker[0], asks, asked)
+                self.wait_for(ran, what="the run asking the registry for its tab's pick")
+                self.assertNotIn(True, ran(), "the run asked the registry under STATE_LOCK")
                 self.assertTrue(self._state_lock_is_free(), f"waited for the write of {model}")
                 saving.release()
             self.wait_event(b, "status", tabId=b.tab_id, running=False)
@@ -205,21 +237,20 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
         self._show_a_tab(a)
         a.send({"type": "selectModel", "tabId": a.tab_id, "model": "gpt-4o-mini"})
         self.wait_for(lambda: registry.picks(a.tab_id)[1] == "gpt-4o-mini", what="the pick kept")
-        for command in ("newChat", "closeTab"):  # the pick is reset, then the tab removed
-            write = Pause(utils.atomic_write_text.__code__, _writes_the_tabs)
+        # The pick is reset, then the tab removed.
+        for command, gone in (("newChat", "gpt-4o-mini"), ("closeTab", a.tab_id)):
+            write = Pause(
+                utils.atomic_write_text.__code__, functools.partial(_writes_tabs_without, gone)
+            )
             with Pauses(write):
                 a.send({"type": command, "tabId": a.tab_id})
                 self.assertTrue(write.paused.wait(30.0), f"{command} wrote no tabs.json")
                 self.assertTrue(self._state_lock_is_free(), f"{command} writes under STATE_LOCK")
                 write.release()
             self.wait_for(
-                lambda: "gpt-4o-mini" not in registry._path.read_text(encoding="utf-8"),
+                functools.partial(_file_lacks, registry._path, gone),
                 what=f"the file after {command}",
             )
-        self.wait_for(
-            lambda: a.tab_id not in registry._path.read_text(encoding="utf-8"),
-            what="the closed tab gone from the file",
-        )
 
     def test_a_row_changed_under_the_state_lock_waits_for_no_write_of_the_registry(self) -> None:
         """Neither another tab's write of ``tabs.json`` nor its own is waited for in ``STATE_LOCK``.
@@ -240,7 +271,9 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
         b = self.open_client("b")
         self._show_a_tab(a)
         self._show_a_tab(b)
-        saving = Pause(utils.atomic_write_text.__code__, _writes_the_tabs)
+        saving = Pause(
+            utils.atomic_write_text.__code__, functools.partial(_saves_pick, "gpt-4o-mini")
+        )
         with Pauses(saving):
             a.send({"type": "selectModel", "tabId": a.tab_id, "model": "gpt-4o-mini"})
             self.assertTrue(saving.paused.wait(30.0), "the pick being written")
@@ -249,19 +282,26 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
             self.assertFalse(saving.expired, "the write was let go before the new chat")
             saving.release()
         registry.update_tab(a.tab_id, task_id="task-1")
-        changes: tuple[tuple[Callable[..., None], tuple[Any, ...]], ...] = (
-            (agent_server._unpin, (a.tab_id, "task-1")),
-            (agent_server._close_tab_if_generation, (b.tab_id, registry.generation(b.tab_id))),
+        changes: tuple[tuple[Callable[..., None], tuple[Any, ...], str], ...] = (
+            (agent_server._unpin, (a.tab_id, "task-1"), "task-1"),
+            (
+                agent_server._close_tab_if_generation,
+                (b.tab_id, registry.generation(b.tab_id)),
+                b.tab_id,
+            ),
         )
-        for change, args in changes:
+        for change, args, gone in changes:
             changing = threading.Thread(target=change, args=args, daemon=True)
-            saving = Pause(utils.atomic_write_text.__code__, _writes_the_tabs)
+            saving = Pause(
+                utils.atomic_write_text.__code__, functools.partial(_writes_tabs_without, gone)
+            )
             with Pauses(saving):
                 changing.start()
                 self.assertTrue(saving.paused.wait(30.0), f"{change.__name__} wrote no tabs.json")
                 self.assertTrue(self._state_lock_is_free(), f"{change.__name__}: in STATE_LOCK")
                 saving.release()
             changing.join(30.0)
+            self.assertFalse(changing.is_alive(), f"{change.__name__} did not end")
         saved = registry._path.read_text(encoding="utf-8")
         self.assertNotIn("task-1", saved)
         self.assertNotIn(b.tab_id, saved)
@@ -290,11 +330,14 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
             user_config.sanitize_config.__code__,
             functools.partial(_entered_under_the_save_lock, refresh),
         )
-        with held:
+        lock = AgentServer._save_config_lock
+        locking = CallSeen(AgentServer._cmd_save_config.__code__, type(lock).__enter__, lock)
+        with held, locking:
             refresh.start()
             self.assertTrue(held.paused.wait(5.0), "the refresh read the file")
             a.send({"type": "saveConfig", "config": {"default_model": usual}, "generation": 7})
-            time.sleep(0.5)  # a save that did not wait would have written by now
+            # The save is at the lock the refresh holds: it writes only after it.
+            self.assertTrue(locking.seen.wait(30.0), "the save asked for the settings lock")
             self.assertNotIn("default_model", json.loads(user_config.CONFIG_PATH.read_text()))
             held.release()
             refresh.join(5.0)
@@ -340,7 +383,7 @@ class SelectModelOutsideStateLockTest(TwoClientHarness):
             self._answered(a, default, 3 * step + 2)
             self.assertEqual(agent_server._default_model, model)
             listing = threading.Thread(target=agent_server._get_models, daemon=True)
-            held = Pause(read_next.__code__, functools.partial(_entered_by, listing))
+            held = Pause(read_next.__code__, functools.partial(on_thread, listing))
             with held:
                 listing.start()
                 self.assertTrue(held.paused.wait(5.0), f"the listing read {model}")

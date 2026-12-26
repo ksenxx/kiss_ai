@@ -17,7 +17,6 @@ const {
   send,
   stubRaf,
   ofType,
-  installXtermStub,
   openChat,
 } = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
@@ -25,11 +24,8 @@ const {assertJsonEqual: same} = require('./workdir_helpers');
 
 function makePage() {
   return makeChatPage({
-    beforeScripts: win => {
-      stubRaf(win);
-      installXtermStub(win);
-    },
-    extraScripts: ['browserTab.js', 'terminalTab.js'],
+    beforeScripts: stubRaf,
+    extraScripts: ['browserTab.js'],
   });
 }
 
@@ -49,8 +45,20 @@ async function main() {
     const tab = win._testApi.openTabs().find(t => t.id === 'browser__1');
     assert.ok(tab && tab.isContentTab, 'the browser tab is open');
     assert.ok(win.document.querySelector('.browser-tab-view'), 'with its view');
-    send(win, {type: 'browserFrame', tab_id: 'browser__1', data: 'AAAA', width: 10, height: 10});
-    send(win, {type: 'browserFrame', tab_id: 'browser__1', data: 'BBBB', width: 10, height: 10});
+    send(win, {
+      type: 'browserFrame',
+      tab_id: 'browser__1',
+      data: 'AAAA',
+      width: 10,
+      height: 10,
+    });
+    send(win, {
+      type: 'browserFrame',
+      tab_id: 'browser__1',
+      data: 'BBBB',
+      width: 10,
+      height: 10,
+    });
     same(ofType(posted, 'browserFrameAck'), [
       {tab_id: 'browser__1', type: 'browserFrameAck'},
       {tab_id: 'browser__1', type: 'browserFrameAck'},

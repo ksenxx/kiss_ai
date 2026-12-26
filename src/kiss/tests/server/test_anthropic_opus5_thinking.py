@@ -68,9 +68,7 @@ from kiss.core.models.anthropic_model import (
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.core.models.test_anthropic_opus5_thinking import (  # noqa: F401
     _LAST_REQUEST,
-    _AnthropicOpus5Handler,
     _opus5_thinking_events,
-    _strip_thinking_events,
     anthropic_server,
 )
 

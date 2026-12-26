@@ -5,11 +5,12 @@
 """Tests for preview model handling in update_models.py compute_changes."""
 
 import json
+import os
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -30,6 +31,7 @@ from kiss.scripts.update_models import (
     fetch_openai,
     find_deprecated_models,
 )
+from kiss.tests.scripts.test_update_models_decisions import _loopback_server
 
 
 def _make_current() -> dict[str, dict]:
@@ -227,6 +229,7 @@ def test_find_deprecated_codex_entries_with_slugs():
         "codex/gpt-5.5": {"source": "codex"},
         "codex/gpt-5.5-pro": {"source": "codex"},
         "codex/gpt-5.4": {"source": "codex"},
+        "codex/gpt-5.3": {"source": "codex"},
         "gpt-foo-removed": {"source": "openai"},
     }
     codex_slugs = {"gpt-5.5", "gpt-5.4"}
@@ -234,11 +237,12 @@ def test_find_deprecated_codex_entries_with_slugs():
     deprecated = find_deprecated_models(
         current, {}, {}, {}, openai, codex_slugs=codex_slugs
     )
-    names = {d["name"] for d in deprecated}
-    assert "codex/default" not in names
-    assert "codex/gpt-5.5" not in names
-    assert "codex/gpt-5.4" not in names
-    assert "codex/gpt-5.5-pro" in names
+    reasons = {d["name"]: d["reason"] for d in deprecated}
+    assert "codex/default" not in reasons
+    assert "codex/gpt-5.5" not in reasons
+    assert "codex/gpt-5.4" not in reasons
+    assert reasons["codex/gpt-5.3"] == "not in Codex CLI models.json"
+    assert reasons["codex/gpt-5.5-pro"] == "excluded model"
 
 
 def test_find_deprecated_codex_entries_without_slugs():
@@ -275,16 +279,15 @@ class _PagedListingHandler(BaseHTTPRequestHandler):
     header are recorded.
     """
 
-    fail_second_page = False
-    requests: list[str] = []
-    anthropic_keys: list[str | None] = []
+    fail_second_page: bool
+    requests: list[str]
+    anthropic_keys: list[str | None]
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return
 
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
-        cls = _PagedListingHandler
-        cls.requests.append(self.path)
+        self.requests.append(self.path)
         query = parse_qs(urlsplit(self.path).query)
         if self.path.startswith("/gemini"):
             if "pageToken" in query:
@@ -306,7 +309,7 @@ class _PagedListingHandler(BaseHTTPRequestHandler):
             second = False
             listing = {"data": [{"id": "gpt-7"}, {"id": "text-embedding-4-large"}]}
         else:
-            cls.anthropic_keys.append(self.headers.get("x-api-key"))
+            self.anthropic_keys.append(self.headers.get("x-api-key"))
             if "after_id" in query:
                 assert query["after_id"] == ["claude-opus-4-6"]
                 second = True
@@ -318,7 +321,7 @@ class _PagedListingHandler(BaseHTTPRequestHandler):
                     "has_more": True,
                     "last_id": "claude-opus-4-6",
                 }
-        status = 500 if second and cls.fail_second_page else 200
+        status = 500 if second and self.fail_second_page else 200
         payload = json.dumps(listing).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -331,35 +334,29 @@ class _PagedListingHandler(BaseHTTPRequestHandler):
 def _listing_server(
     monkeypatch: pytest.MonkeyPatch, handler: type[BaseHTTPRequestHandler]
 ) -> Iterator[str]:
-    """Serve *handler* on loopback as the vendors' id listings; yield its base URL."""
-    server = HTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base = f"http://127.0.0.1:{server.server_port}"
-    monkeypatch.setattr(mod, "GEMINI_MODELS_URL", f"{base}/gemini")
-    monkeypatch.setattr(mod, "ANTHROPIC_MODELS_URL", f"{base}/anthropic")
-    monkeypatch.setattr(mod, "OPENAI_MODELS_URL", f"{base}/openai")
-    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-key")
-    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
-    try:
+    """Serve *handler* on loopback as the vendors' id listings; yield its base URL.
+
+    The URLs and keys are the vendors' own again when the context ends.
+    """
+    with _loopback_server(handler) as base, monkeypatch.context() as local:
+        local.setattr(mod, "GEMINI_MODELS_URL", f"{base}/gemini")
+        local.setattr(mod, "ANTHROPIC_MODELS_URL", f"{base}/anthropic")
+        local.setattr(mod, "OPENAI_MODELS_URL", f"{base}/openai")
+        local.setenv("GEMINI_API_KEY", "gemini-key")
+        local.setenv("ANTHROPIC_API_KEY", "anthropic-key")
+        local.setenv("OPENAI_API_KEY", "openai-key")
         yield base
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
 
 
 @contextmanager
 def _paged_listings(
     monkeypatch: pytest.MonkeyPatch, fail_second_page: bool = False
 ) -> Iterator[type[_PagedListingHandler]]:
-    """Point both vendor listing URLs at a local two-page server."""
-    _PagedListingHandler.fail_second_page = fail_second_page
-    _PagedListingHandler.requests = []
-    _PagedListingHandler.anthropic_keys = []
-    with _listing_server(monkeypatch, _PagedListingHandler):
-        yield _PagedListingHandler
+    """Point both vendor listing URLs at a local two-page server; yield its handler class."""
+    state = {"fail_second_page": fail_second_page, "requests": [], "anthropic_keys": []}
+    handler = type("_TwoPages", (_PagedListingHandler,), state)
+    with _listing_server(monkeypatch, handler):
+        yield handler
 
 
 def _later_page_entries() -> dict[str, dict]:
@@ -444,13 +441,16 @@ def test_skip_test_records_gemini_embedding_as_embedder(
 def test_failed_later_page_publishes_no_partial_listing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A page-two failure raises instead of returning page one as the whole listing."""
-    monkeypatch.setattr(time, "sleep", lambda seconds: None)  # skip api_get's retry backoff
-    with _paged_listings(monkeypatch, fail_second_page=True):
+    """A page-two failure raises instead of returning page one as the whole listing.
+
+    Each fetch sleeps api_get's real retry pauses (three seconds).
+    """
+    with _paged_listings(monkeypatch, fail_second_page=True) as handler:
         with pytest.raises(HTTPError):
             fetch_gemini()
         with pytest.raises(HTTPError):
             fetch_anthropic()
+    assert sum("pageToken=" in path for path in handler.requests) == 3  # api_get's attempts
     # Nothing was returned, so nothing can be handed to find_deprecated_models;
     # an empty listing retires no one.
     assert find_deprecated_models(_later_page_entries(), {}, {}, {}, {}) == []
@@ -459,28 +459,30 @@ def test_failed_later_page_publishes_no_partial_listing(
 class _EndlessListingHandler(BaseHTTPRequestHandler):
     """Serve the pages of a Gemini, Anthropic or Bedrock listing that goes on.
 
-    One body holds every vendor's fields.  Page *n* of a vendor (``pages``
-    counts them by the first path segment) names ``cursors[n]`` as the
+    One body holds every vendor's fields.  Page *n* of a vendor (``admitted``
+    holds the ``time.monotonic()`` moment each request of a vendor, named by
+    its first path segment, reached the server) names ``cursors[n]`` as the
     cursor of the next page; past the end of ``cursors`` the listing is
     over, so a fetcher that follows whatever it is handed returns (and
-    fails its test) instead of hanging.  Each answer waits ``delay`` seconds.
+    fails its test) instead of hanging.  Each answer waits ``delay`` seconds,
+    or until ``released`` is set: :func:`_endless_listings` sets it on exit.
     """
 
-    cursors: list[str | None] = []
-    delay = 0.0
-    pages: dict[str, int] = {}
+    cursors: list[str | None]
+    delay: float
+    admitted: dict[str, list[float]]
+    released: threading.Event
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return
 
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
-        cls = _EndlessListingHandler
         vendor = urlsplit(self.path).path.split("/")[1]
-        page = cls.pages.get(vendor, 0)
-        cls.pages[vendor] = page + 1
-        more = page < len(cls.cursors)
-        cursor = cls.cursors[page] if more else None
-        time.sleep(cls.delay)
+        page = len(self.admitted.setdefault(vendor, []))
+        self.admitted[vendor].append(time.monotonic())
+        more = page < len(self.cursors)
+        cursor = self.cursors[page] if more else None
+        self.released.wait(self.delay)
         profile = {"inferenceProfileId": "us.anthropic.claude-opus-4-6-v1"}
         listing = {
             "models": [_gemini_model("gemini-3.8-flash", "generateContent")],
@@ -504,12 +506,18 @@ class _EndlessListingHandler(BaseHTTPRequestHandler):
 def _endless_listings(
     monkeypatch: pytest.MonkeyPatch, cursors: list[str | None], delay: float = 0.0
 ) -> Iterator[type[_EndlessListingHandler]]:
-    """Point the Gemini, Anthropic and Bedrock listings at a local server handing out *cursors*."""
-    _EndlessListingHandler.cursors = cursors
-    _EndlessListingHandler.delay = delay
-    _EndlessListingHandler.pages = {}
-    with _listing_server(monkeypatch, _EndlessListingHandler) as base:
-        monkeypatch.setenv("AWS_ENDPOINT_URL_BEDROCK", base)
+    """Point the Gemini, Anthropic and Bedrock listings at a local server handing out *cursors*.
+
+    Yields the server's handler class; its answers still waiting are sent on exit, and the
+    endpoint and keys are the caller's again.
+    """
+    released = threading.Event()
+    state = {"cursors": cursors, "delay": delay, "admitted": {}, "released": released}
+    handler = type("_Endless", (_EndlessListingHandler,), state)
+    with _listing_server(monkeypatch, handler) as base, monkeypatch.context() as local:
+        local.setenv("AWS_ENDPOINT_URL_BEDROCK", base)
+        # botocore skips a configured endpoint URL when this is true.
+        local.setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
         key_pair = {
             "AWS_BEARER_TOKEN_BEDROCK": "",
             "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
@@ -518,8 +526,55 @@ def _endless_listings(
             "AWS_REGION": "us-east-1",
         }
         for field, value in key_pair.items():
-            monkeypatch.setattr(DEFAULT_CONFIG, field, value)
-        yield _EndlessListingHandler
+            local.setattr(DEFAULT_CONFIG, field, value)
+        try:
+            yield handler
+        finally:
+            released.set()
+
+
+def _await_request(handler: type[_EndlessListingHandler], vendor: str) -> None:
+    """Return once *handler* was asked for a page of *vendor*.
+
+    A request given up at its deadline is left running on its thread, which may not have
+    reached the server yet; the bound of sixty seconds only keeps a lost one from hanging.
+    """
+    patience = time.monotonic() + 60
+    while vendor not in handler.admitted and time.monotonic() < patience:
+        time.sleep(0.01)
+
+
+def _pages_before_cut(
+    monkeypatch: pytest.MonkeyPatch,
+    fetch: Any,
+    vendor: str,
+    cursors: list[str | None],
+    delay: float,
+    pages: int,
+) -> tuple[int, int]:
+    """Cut *fetch* of an :func:`_endless_listings` listing at its deadline.
+
+    Return how many of *vendor*'s pages reached the server before the deadline, and in all.
+    The deadline counts from the listing's start, which is after ``started``, so a request
+    admitted before ``started + seconds`` was in flight, or answered, when the deadline
+    fired.  The requests run on threads that a loaded machine may start late: a run in
+    which fewer than *pages* of them got there in time proves nothing about the cut, and is
+    repeated, on a server of its own, with a deadline four times longer.  The bound of
+    thirty seconds only keeps a broken fetch from hanging.
+    """
+    cut = "still has pages at its deadline|did not finish within|still arriving at its deadline"
+    for seconds in (0.2, 0.8, 3.2):
+        monkeypatch.setattr(mod, "_PAGED_LISTING_DEADLINE_SECONDS", seconds)
+        with _endless_listings(monkeypatch, cursors, delay) as handler:
+            started = time.monotonic()
+            with pytest.raises(TimeoutError, match=cut):
+                fetch()
+            assert time.monotonic() - started < seconds + 30
+            times = list(handler.admitted.get(vendor, []))
+        early = sum(t < started + seconds for t in times)
+        if early >= pages:
+            return early, len(times)
+    pytest.fail(f"setup: fewer than {pages} {vendor} requests reached the server in time")
 
 
 def test_a_listing_that_repeats_its_cursor_is_abandoned(
@@ -537,7 +592,8 @@ def test_a_listing_that_repeats_its_cursor_is_abandoned(
         assert fetch_bedrock() == {}
     warning = "Bedrock listing failed (the listing repeats its page cursor 'again')"
     assert warning in capsys.readouterr().out
-    assert [handler.pages[v] for v in ("gemini", "anthropic", "inference-profiles")] == [2, 2, 2]
+    vendors = ("gemini", "anthropic", "inference-profiles")
+    assert [len(handler.admitted[v]) for v in vendors] == [2, 2, 2]
 
 
 def test_a_listing_that_never_ends_meets_its_deadline(
@@ -546,20 +602,32 @@ def test_a_listing_that_never_ends_meets_its_deadline(
     """Audit SC1: fresh cursors without end kept the updater reading; the whole listing is timed.
 
     So is Bedrock's, whose SDK calls were waited for however long one answer took: the listing
-    is given up at the deadline and retires nothing.
+    is given up at the deadline and retires nothing.  The deadline also cuts the page in
+    flight, the last one too: a listing that ends after its deadline is no listing either.
+    The last page is held (sixty seconds) until the test is done with it, so a fetch that
+    returns at all was cut by its deadline.
     """
+    monkeypatch.setenv("AWS_ENDPOINT_URL_BEDROCK", "http://outer.invalid")
+    # 400 pages of 0.05 s outlast every deadline tried: a cursor was served and followed
+    # before the cut, and the listing never got to its end.
+    early, total = _pages_before_cut(
+        monkeypatch, fetch_gemini, "gemini", [str(n) for n in range(400)], 0.05, 2
+    )
+    assert early >= 2
+    assert total < 400
+    for fetch, vendor in ((fetch_gemini, "gemini"), (fetch_anthropic, "anthropic")):
+        # Its one page reached the server before the deadline and was held there still.
+        assert _pages_before_cut(monkeypatch, fetch, vendor, [], 60, 1) == (1, 1)
     monkeypatch.setattr(mod, "_PAGED_LISTING_DEADLINE_SECONDS", 0.2)
-    with _endless_listings(monkeypatch, [str(n) for n in range(40)], delay=0.05) as handler:
-        with pytest.raises(TimeoutError, match="still has pages at its deadline"):
-            fetch_gemini()
-    assert handler.pages["gemini"] < 40
     with _endless_listings(monkeypatch, [], delay=1.0) as handler:
         assert fetch_bedrock() == {}
         # The call left behind still reads: the server stays until it has asked for its last page.
-        patience = time.monotonic() + 60
-        while "inference-profiles" not in handler.pages and time.monotonic() < patience:
-            time.sleep(0.01)
-    assert handler.pages == {"foundation-models": 1, "inference-profiles": 1}
+        _await_request(handler, "inference-profiles")
+    assert {v: len(t) for v, t in handler.admitted.items()} == {
+        "foundation-models": 1,
+        "inference-profiles": 1,
+    }
+    assert os.environ["AWS_ENDPOINT_URL_BEDROCK"] == "http://outer.invalid"
     assert "Bedrock listing failed (_bedrock_listings did not finish within 0.2s)" in (
         capsys.readouterr().out
     )

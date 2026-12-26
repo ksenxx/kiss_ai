@@ -6,7 +6,7 @@
 // Shared page builder and drop-down helpers of the work-directory suites
 // (chatWorkDirSelect.test.js, chatMachineWorkDirs.test.js): a remote-chat
 // page over a recording transport plus readers and a picker for the
-// `#chat-workdir` select, the model of the bottom strip's folder
+// `#chat-workdir` select, the model of the top strip's folder
 // drop-down (the page shows its button, never the select).
 
 'use strict';
@@ -24,7 +24,7 @@ const openWindows = [];
  * over a recording transport.  `desktop` enables the remote desktop
  * layout (the activity bar's Explorer / Source Control views), which
  * main.js gates on the `(min-width: 900px)` media query.  `lists`
- * gives the drop-downs of the bottom strip their lists
+ * gives the drop-downs of the top strip their lists
  * (media/searchSelect.js, as chat.html does): a press on a drop-down's
  * button opens its list.  A list follows its select through a
  * MutationObserver, whose records are delivered once the code that
@@ -32,14 +32,15 @@ const openWindows = [];
  * (runTests) is after its window is closed: such a test closes the
  * list it opened, so that nothing is left to repaint then.
  *
- * @returns {{win: object, posted: Array<object>}}
+ * @returns {{win: object, posted: Array<object>, setLive: Function}}
+ *   `setLive` is the switch of the page's connection (simplify2_harness).
  */
 function makePage(opts) {
   const {desktop = false, lists = false} = opts || {};
   const page = harness.makePage({
     bodyClass: 'remote-chat',
     // Named for chatDefaults.coverage.js, which measures the folder
-    // code chatWorkDirSelect.test.js runs.
+    // code chatWorkDirSelect.test.js and chatMachineWorkDirs.test.js run.
     sourceUrl: 'chatdefaults-main.js',
     extraScripts: lists ? ['searchSelect.js'] : [],
     beforeScripts(win) {
@@ -50,7 +51,7 @@ function makePage(opts) {
       }
     },
   });
-  return {win: page.win, posted: page.posted};
+  return {win: page.win, posted: page.posted, setLive: page.setLive};
 }
 
 /** Close every window makePage built. */
@@ -166,11 +167,55 @@ function rootRows(win) {
   );
 }
 
+/** The folders the page asked the daemon to check before taking them. */
+function workDirChecks(posted) {
+  return msgs(posted, 'listDir').filter(m =>
+    String(m.token).startsWith('workdir:'),
+  );
+}
+
+/**
+ * A project as the daemon's `projects` event lists it, created and last
+ * updated 1000 s before `nowSec` (the suite's clock, in seconds).
+ */
+function project(id, name, settings, nowSec) {
+  return {
+    id,
+    name,
+    description: '',
+    settings: settings || {},
+    isPinned: false,
+    createdAt: nowSec - 1000,
+    updatedAt: nowSec - 1000,
+  };
+}
+
+/** Pick project `id` ('' for none) in the chat's project select. */
+function pickProject(win, id) {
+  const select = byId(win, 'chat-project');
+  select.value = id;
+  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+}
+
+/** Type *text* in the composer and press Send. */
+function pressSend(win, text) {
+  harness.typeInto(win, byId(win, 'task-input'), text);
+  harness.click(win, byId(win, 'send-btn'));
+}
+
+/** Send *text* from the composer; the one `submit` the page posted for it. */
+function submitPrompt(win, posted, text) {
+  const before = msgs(posted, 'submit').length;
+  pressSend(win, text);
+  const sent = msgs(posted, 'submit');
+  assert.strictEqual(sent.length, before + 1, 'one submit is posted');
+  assert.strictEqual(sent[before].prompt, text);
+  return sent[before];
+}
+
 /** Answer a pending workdir check, asserting it is scoped to the requested folder. */
 function answerWorkDirCheck(win, posted, dir, error) {
-  const checks = msgs(posted, 'listDir').filter(
-    m => String(m.token).startsWith('workdir:') && m.path === dir,
-  );
+  const checks = workDirChecks(posted).filter(m => m.path === dir);
   const req = checks[checks.length - 1];
   assert.ok(req, 'a workdir: listDir check for ' + dir + ' was sent');
   assert.strictEqual(req.workDir, dir, 'the check is scoped to the folder');
@@ -214,6 +259,11 @@ module.exports = {
   answerListing,
   rootRows,
   answerWorkDirCheck,
+  workDirChecks,
+  project,
+  pickProject,
+  pressSend,
+  submitPrompt,
   makePage,
   closeWindows,
   send,

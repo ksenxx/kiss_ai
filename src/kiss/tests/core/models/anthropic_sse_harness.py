@@ -23,6 +23,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
 from typing import Any
 
+HOLD_FAILSAFE = 30.0
+"""Seconds a held reply stays open at most before the handler sets the hold itself."""
+
 
 def sse(event_type: str, payload: dict[str, Any]) -> bytes:
     """Render one Anthropic SSE event.
@@ -124,18 +127,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.wfile.flush()
         if server.hold is not None:
-            server.hold.wait()
+            if not server.hold.wait(HOLD_FAILSAFE):
+                server.hold.set()  # tells the test the failsafe, not it, ended the body
             self.close_connection = True
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         """Silence the default stderr access log."""
-
-
-class _DaemonServer(ThreadingHTTPServer):
-    """Threading server whose request threads never block interpreter exit."""
-
-    daemon_threads = True
-    allow_reuse_address = True
 
 
 class ScriptedAnthropicServer:
@@ -159,11 +156,15 @@ class ScriptedAnthropicServer:
                 the SSE chunks of a one-text-block assistant turn.
             content_type: The Content-Type of every reply.
             hold: When given, every reply's body stays open after its
-                chunks (no EOF) until this event is set.
+                chunks (no EOF) until this event is set; the handler sets
+                it itself after :data:`HOLD_FAILSAFE` seconds, and
+                :meth:`stop` sets it.
             delay: Seconds of silence before every reply's first byte.
         """
-        self._server = _DaemonServer(("127.0.0.1", 0), _Handler)
-        self._server.chunks = chunks or text_message_stream()  # type: ignore[attr-defined]
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server.chunks = (  # type: ignore[attr-defined]
+            text_message_stream() if chunks is None else chunks
+        )
         self._server.content_type = content_type  # type: ignore[attr-defined]
         self._server.hold = hold  # type: ignore[attr-defined]
         self._server.delay = delay  # type: ignore[attr-defined]
@@ -208,7 +209,9 @@ class ScriptedAnthropicServer:
             return list(self._server.request_paths)  # type: ignore[attr-defined]
 
     def stop(self) -> None:
-        """Shut the server down and join its accept thread."""
+        """Release any held reply, shut the server down and join its accept thread."""
+        if self._server.hold is not None:  # type: ignore[attr-defined]
+            self._server.hold.set()  # type: ignore[attr-defined]
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5.0)

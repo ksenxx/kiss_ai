@@ -87,11 +87,14 @@ def short(host: str) -> str:
     return host.strip().split(".")[0].lower()
 
 
-def identity(destination: list[str]) -> tuple[str, str, str]:
+def identity(destination: list[str], timeout: float = 60.0) -> tuple[str, str, str]:
     """Return the host name of a machine, the host its KISS home names for its keys, and its key.
 
     Args:
         destination: The arguments of ``ssh`` that name the machine.
+        timeout: Seconds the answer is waited for.  ``ConnectTimeout``
+            bounds only the connect: a machine that takes the login and
+            then stalls would hold the deploy for good.
 
     Returns:
         The three as the machine said them; one it did not say is
@@ -99,12 +102,15 @@ def identity(destination: list[str]) -> tuple[str, str, str]:
 
     Raises:
         OSError: The machine did not answer (the reason is the last
-            line ``ssh`` wrote).
+            line ``ssh`` wrote), or not within *timeout* seconds.
     """
-    done = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=15", *destination, IDENTITY],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True,
-    )
+    try:
+        done = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=15", *destination, IDENTITY],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise OSError(f"no answer over ssh within {timeout:g}s") from None
     if done.returncode:
         why = (done.stderr.strip() or "it gave no reason").splitlines()[-1]
         raise OSError(f"no answer over ssh (exit {done.returncode}): {why}")

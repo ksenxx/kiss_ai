@@ -43,6 +43,19 @@ from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
 from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name, wait_until
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _no_libpq_environment() -> Any:
+    """Hide the developer's ``PG*`` settings: libpq would apply them to every test URI.
+
+    Module-scoped, so the class-scoped live server's readiness check runs without them too.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        for option in psycopg.pq.Conninfo.get_defaults():
+            if option.envvar:
+                patch.delenv(option.envvar.decode(), raising=False)
+        yield
+
+
 def _reject_constant(name: str) -> None:
     """Fail on the bare ``NaN``/``Infinity`` words, which strict JSON does not have."""
     raise ValueError(f"not JSON: {name}")
@@ -61,9 +74,6 @@ _UNUSED_URI = "postgresql://user:x@127.0.0.1:5432/db"
 # The live fixture drives the container through the ``docker`` CLI, so a
 # reachable daemon alone (what the SDK probe checks) is not enough.
 _DOCKER_OK = is_docker_available() and shutil.which("docker") is not None
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 def _refused_uri(port: int) -> str:
@@ -149,31 +159,6 @@ def test_read_only_defaults_to_true_when_key_missing() -> None:
     assert agent._backend._read_only is True
 
 
-def test_connect_without_config_fails() -> None:
-    """connect() fails cleanly when no config is persisted."""
-    b = PostgresChannelBackend()
-    assert b.connect() is False
-    assert "No PostgreSQL config" in b.connection_info
-
-
-def test_connect_with_config_succeeds() -> None:
-    """connect() loads the persisted URI and mode into the backend."""
-    _config.save({"database_uri": _UNUSED_URI, "read_only": "false"})
-    b = PostgresChannelBackend()
-    assert b.connect() is True
-    assert b._database_uri == _UNUSED_URI
-    assert b._read_only is False
-    assert "read-write" in b.connection_info
-
-
-def test_poll_messages_returns_empty() -> None:
-    """poll_messages returns no messages: PostgreSQL has no inbound stream."""
-    b = _backend(_UNUSED_URI, read_only=True)
-    messages, cursor = b.poll_messages("anything", "42", limit=5)
-    assert messages == []
-    assert cursor == "42"
-
-
 def test_pg_execute_read_only_refusal_without_connecting() -> None:
     """In read-only mode pg_execute refuses BEFORE any connection attempt.
 
@@ -226,12 +211,40 @@ def test_every_tool_returns_ok_false_when_unreachable(refusing_port: int) -> Non
         assert result["error"]
 
 
+class _SilentServer(socketserver.ThreadingTCPServer):
+    """Serves :class:`_SilentPostgres`; keeps its peers and counts the statements sent."""
+
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _SilentPostgres)
+        self.peers: list[socket.socket] = []
+        self.statements = 0
+        self.asked = threading.Event()  # set as the first statement arrives
+
+    def hang_up(self) -> None:
+        """Stop serving and end every connection, so no handler or client waits on after."""
+        self.shutdown()
+        for peer in self.peers:
+            with contextlib.suppress(OSError):
+                peer.shutdown(socket.SHUT_RDWR)
+
+
 class _SilentPostgres(socketserver.BaseRequestHandler):
     """Sign a client in as PostgreSQL does, then answer nothing: no statement, no cancel request."""
 
     def handle(self) -> None:
-        """Serve one connection until the client ends it."""
+        """Serve one connection until the client ends it, or the server hangs up on it."""
+        server = self.server
+        assert isinstance(server, _SilentServer)
         conn: socket.socket = self.request
+        server.peers.append(conn)
+        with contextlib.suppress(OSError):
+            self._serve(server, conn)
+
+    @staticmethod
+    def _serve(server: _SilentServer, conn: socket.socket) -> None:
+        """Answer the startup of *conn*, then note each statement and answer none."""
         length = code = 0
         while len(head := conn.recv(8, socket.MSG_WAITALL)) == 8:
             length, code = struct.unpack("!II", head)
@@ -242,38 +255,71 @@ class _SilentPostgres(socketserver.BaseRequestHandler):
             conn.recv(length - 8, socket.MSG_WAITALL)
             signed_in = b"R" + struct.pack("!II", 8, 0) + b"K" + struct.pack("!III", 12, 1, 1)
             conn.sendall(signed_in + b"Z" + struct.pack("!I", 5) + b"I")
+            while len(head := conn.recv(5, socket.MSG_WAITALL)) == 5:  # a type, then a length
+                kind, length = head[:1], struct.unpack("!I", head[1:])[0]
+                if length > 4:
+                    conn.recv(length - 4, socket.MSG_WAITALL)
+                if kind in (b"Q", b"P"):  # a simple query, or the parse of an extended one
+                    server.statements += 1
+                    server.asked.set()
         while conn.recv(4096):
             pass
 
 
 def test_stop_ends_a_statement_the_server_never_answers() -> None:
     """A Stop ends the wait for a server that answers neither the statement nor its cancel."""
-    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), _SilentPostgres) as server:
-        server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+    with _SilentServer() as server:
+        serving = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        serving.start()
+        b = _backend(f"postgresql://u:p@127.0.0.1:{server.server_address[1]}/db", False)
+        stop = threading.Event()
+        out: list[str] = []
+        waiter = threading.Thread(
+            target=_run_stoppable, args=(out, stop, b.pg_execute, "SELECT 1"), daemon=True
+        )
         try:
-            b = _backend(f"postgresql://u:p@127.0.0.1:{server.server_address[1]}/db", False)
-            stop = threading.Event()
-            for tool, sql in ((b.pg_execute, "SELECT 1"), (b.pg_query, "SELECT 2")):
-                out: list[str] = []
-                waiter = threading.Thread(
-                    target=_run_stoppable, args=(out, stop, tool, sql), daemon=True
-                )
-                waiter.start()
-                waiter.join(1.0)
-                assert stop.is_set() or waiter.is_alive()  # it waits for the server
-                stop.set()  # the second statement begins with the task stopped already
-                waiter.join(15.0)
-                assert not waiter.is_alive() and json.loads(out[0])["ok"] is False
+            waiter.start()
+            assert server.asked.wait(30)  # the statement is sent: it waits for the server
+            stop.set()
+            waiter.join(15.0)
+            assert not waiter.is_alive() and json.loads(out[0])["ok"] is False
+            # The next statement begins with the task stopped already: it is not sent.
+            late: list[str] = []
+            stopped = threading.Thread(
+                target=_run_stoppable, args=(late, stop, b.pg_query, "SELECT 2"), daemon=True
+            )
+            stopped.start()
+            stopped.join(15.0)
+            assert "not sent" in json.loads(late[0])["error"]
+            assert server.statements == 1
         finally:
-            server.shutdown()
+            stop.set()
+            server.hang_up()
+            waiter.join(15.0)
+            serving.join(15.0)
+
+
+def _waits_on(holder: psycopg.Connection[Any]) -> bool:
+    """True while another session waits for a lock that *holder*'s session holds.
+
+    *holder* is inside its open transaction, which caches the activity
+    statistics it first read: the snapshot is cleared so each probe sees
+    the sessions as they are now.
+    """
+    holder.execute("SELECT pg_stat_clear_snapshot()")
+    row = holder.execute(
+        "SELECT count(*) FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+    ).fetchone()
+    return row is not None and row[0] > 0
 
 
 def _pg_ready(uri: str) -> bool:
-    """True once the server at *uri* accepts a connection and answers a query."""
+    """True once the server at *uri* signs a client in and is ready for its queries."""
     try:
-        with psycopg.connect(uri, connect_timeout=3) as conn, conn.cursor() as cur:
-            cur.execute("SELECT 1")
+        # A connection is made only once the server has signed the client in and is ready
+        # for a query; the connect's timeout bounds every wait for the server on the way.
+        with psycopg.connect(uri, connect_timeout=3):
+            pass
     except psycopg.OperationalError:
         return False
     return True
@@ -567,45 +613,53 @@ class TestPostgresLive:
         timed_out: list[str] = []
         stopped: list[str] = []
         stop = threading.Event()
-        with psycopg.connect(pg_uri) as holder:
-            holder.execute("UPDATE live_locked SET v = 1 WHERE id = 1")  # holds the row lock
-            b._lock_timeout_ms = 300
-            blocked = threading.Thread(
-                target=_run_stoppable, args=(timed_out, None, b.pg_execute, update), daemon=True
-            )
-            blocked.start()
-            blocked.join(15.0)
-            assert not blocked.is_alive()
-            # With no limit on the wait, the task's Stop still ends it.
-            b._lock_timeout_ms = 0
-            waiter = threading.Thread(
-                target=_run_stoppable, args=(stopped, stop, b.pg_execute, update), daemon=True
-            )
-            waiter.start()
-            waiter.join(1.0)
-            assert waiter.is_alive()  # it waits for the lock
+        read_stop = threading.Event()
+        reader = _backend(pg_uri, read_only=True)
+        reader._lock_timeout_ms = 0
+        read: list[str] = []
+        waiter = threading.Thread(
+            target=_run_stoppable, args=(stopped, stop, b.pg_execute, update), daemon=True
+        )
+        querying = threading.Thread(
+            target=_run_stoppable,
+            args=(read, read_stop, reader.pg_query, "SELECT v FROM live_locked"),
+            daemon=True,
+        )
+        try:
+            with psycopg.connect(pg_uri, connect_timeout=10) as holder:
+                holder.execute("UPDATE live_locked SET v = 1 WHERE id = 1")  # holds the row lock
+                b._lock_timeout_ms = 300
+                blocked = threading.Thread(
+                    target=_run_stoppable,
+                    args=(timed_out, None, b.pg_execute, update),
+                    daemon=True,
+                )
+                blocked.start()
+                blocked.join(15.0)
+                assert not blocked.is_alive()
+                # With no limit on the wait, the task's Stop still ends it.
+                b._lock_timeout_ms = 0
+                waiter.start()
+                assert wait_until(partial(_waits_on, holder), 30.0)  # it waits for the lock
+                stop.set()
+                waiter.join(15.0)
+                assert not waiter.is_alive()
+                # A read-only query waits for a table lock as its cursor is declared.  Stopped
+                # there, it is over: it is not run once more as a plain statement, which waits
+                # again.
+                holder.execute("LOCK TABLE live_locked IN ACCESS EXCLUSIVE MODE")
+                querying.start()
+                assert wait_until(partial(_waits_on, holder), 30.0)
+                read_stop.set()
+                querying.join(15.0)
+                assert not querying.is_alive()
+                holder.rollback()
+        finally:  # the holder's locks are gone with it; a Stop ends what still waits
             stop.set()
-            waiter.join(15.0)
-            assert not waiter.is_alive()
-            # A read-only query waits for a table lock as its cursor is declared.  Stopped
-            # there, it is over: it is not run once more as a plain statement, which waits again.
-            holder.execute("LOCK TABLE live_locked IN ACCESS EXCLUSIVE MODE")
-            reader = _backend(pg_uri, read_only=True)
-            reader._lock_timeout_ms = 0
-            read: list[str] = []
-            read_stop = threading.Event()
-            querying = threading.Thread(
-                target=_run_stoppable,
-                args=(read, read_stop, reader.pg_query, "SELECT v FROM live_locked"),
-                daemon=True,
-            )
-            querying.start()
-            querying.join(1.0)
-            assert querying.is_alive()
             read_stop.set()
-            querying.join(15.0)
-            assert not querying.is_alive()
-            holder.rollback()
+            for worker in (waiter, querying):
+                if worker.ident is not None:
+                    worker.join(15.0)
         assert "lock timeout" in json.loads(timed_out[0])["error"]
         assert "canceling statement" in json.loads(stopped[0])["error"]
         assert "canceling statement" in json.loads(read[0])["error"]

@@ -31,6 +31,8 @@ const {
   startPipeline,
   wake,
   speak,
+  speakRound,
+  cancelRoundThenMoveTab,
 } = require('./voice_page_helpers');
 
 const {test, report} = makeRunner();
@@ -51,16 +53,8 @@ function daemonReply(text, round) {
  * then round B spoken and posted on chat Y.  Returns the tags of A and B.
  */
 async function cancelAThenPostBElsewhere(page, chatX, chatY) {
-  clickTab(page.win, chatX);
-  await startPipeline(page);
-  wake(page);
-  speak(page); // round A posts its audio
-  micBtn(page.win).click(); // mic off: round A is cancelled
-  clickTab(page.win, chatY);
-  await startPipeline(page);
-  wake(page);
-  speak(page); // round B posts its audio before A's reply lands
-  const [roundA, roundB] = audioRounds(page.posted);
+  const roundA = await cancelRoundThenMoveTab(page, chatX, chatY);
+  const roundB = speakRound(page); // posted before A's reply lands
   assert.strictEqual(typeof roundA, 'number', 'the audio carries its round');
   assert.strictEqual(typeof roundB, 'number', 'the audio carries its round');
   assert.notStrictEqual(roundA, roundB, 'each round has its own tag');

@@ -45,6 +45,7 @@ import os
 import plistlib
 import shlex
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -58,7 +59,6 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-import kiss.agents.sorcar.persistence as th
 from kiss.core import tls_certs
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.file_lock import lock_exclusive
@@ -67,6 +67,13 @@ from kiss.server import web_server as ws
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import IS_WINDOWS, openssl_cli
 from kiss.tests.local_ws import _generate_self_signed_cert
+from kiss.tests.server.conftest import (
+    no_verify_ssl,
+    redirect_persistence,
+    restore_persistence,
+)
+
+_LOOPBACK_IPS = {"127.0.0.1", "::1"}
 
 
 @contextlib.contextmanager
@@ -103,23 +110,30 @@ def _san_ips(cert: x509.Certificate) -> set[str]:
 def _write_cert_with_validity(
     path: Path, key_path: Path, subject: x509.Name, days: int, *, ca: bool,
     starts_in_days: int = -1,
+    issuer: tuple[x509.Certificate, ec.EllipticCurvePrivateKey] | None = None,
 ) -> None:
-    """Re-sign a self-signed cert for the key at *key_path* with *days* validity,
-    valid from *starts_in_days* days from now (yesterday by default)."""
+    """Re-sign the cert for the key at *key_path* with *days* validity,
+    valid from *starts_in_days* days from now (yesterday by default).
+
+    Self-signed, or signed by the *issuer* CA pair with the SAN of the
+    certificate at *path* kept, so that only the validity differs."""
     key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
     now = datetime.datetime.now(datetime.UTC)
     builder = (
         x509.CertificateBuilder()
         .subject_name(subject)
-        .issuer_name(subject)
+        .issuer_name(subject if issuer is None else issuer[0].subject)
         .public_key(key.public_key())  # type: ignore[arg-type]
         .serial_number(x509.random_serial_number())
         .not_valid_before(now + datetime.timedelta(days=starts_in_days))
         .not_valid_after(now + datetime.timedelta(days=days))
         .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
     )
+    if issuer is not None:
+        builder = builder.add_extension(_san(_load(path)), critical=False)
+    signer = key if issuer is None else issuer[1]
     path.write_bytes(
-        builder.sign(key, hashes.SHA256())  # type: ignore[arg-type]
+        builder.sign(signer, hashes.SHA256())  # type: ignore[arg-type]
         .public_bytes(serialization.Encoding.PEM),
     )
 
@@ -244,17 +258,29 @@ class TestTlsCerts(TestCase):
         self.assertIsNotNone(tls_certs.current_cert_and_key(self.cert, self.key, ca_cert))
         self.assertFalse(self._current())
 
-        # Missing key, missing SAN, expiring leaf.
+        # Missing key; a leaf of the CA that lacks only the SAN; one that
+        # only expires soon (each is re-issued).
         self.key.unlink()
         self.assertFalse(self._current())
         tls_certs.ensure_local_tls_pair(self.tls_dir, [])
-        _write_cert_with_validity(
-            self.cert, self.key, x509.Name([]), days=800, ca=False,
+        tls_certs.issue_leaf(
+            self.cert, self.key, ca_cert, ca_key, tls_certs._generate_key(),
+            "localhost", ExtendedKeyUsageOID.SERVER_AUTH,
         )
+        _load(self.cert).verify_directly_issued_by(ca_cert)
         self.assertFalse(self._current(), "a cert without a SAN is not current")
-        _write_cert_with_validity(self.cert, self.key, x509.Name([]), days=10, ca=False)
+        tls_certs.ensure_local_tls_pair(self.tls_dir, [])
+        self.assertTrue(self._current())
+        _write_cert_with_validity(
+            self.cert, self.key, _load(self.cert).subject, days=10, ca=False,
+            issuer=(ca_cert, ca_key),
+        )
+        _load(self.cert).verify_directly_issued_by(ca_cert)
         self.assertTrue(tls_certs._expiring(_load(self.cert)))
         self.assertFalse(self._current())
+        tls_certs.ensure_local_tls_pair(self.tls_dir, [])
+        self.assertFalse(tls_certs._expiring(_load(self.cert)))
+        self.assertTrue(self._current())
 
     def test_a_pair_whose_validity_has_not_started_is_reissued(self) -> None:
         """A certificate created while the clock ran ahead is not current once
@@ -372,9 +398,13 @@ class TestCreateSslContext(TestCase):
         )
 
     def test_auto_cert_probes_lan_ips_when_not_given(self) -> None:
+        # The probed LAN IPs may differ between two probes (a slow host
+        # name lookup answers late), so only the invariant names are
+        # asserted; exact membership is test_auto_cert_covers_the_given_lan_ips.
         ws._create_ssl_context()
         leaf = _load(self.tmp / "tls" / tls_certs.SERVER_CERT_FILE)
-        self.assertTrue(ws._get_local_ips() <= _san_ips(leaf))
+        self.assertTrue(_LOOPBACK_IPS <= _san_ips(leaf))
+        self.assertIn("localhost", _san(leaf).get_values_for_type(x509.DNSName))
 
     def test_explicit_pair_is_loaded_as_is(self) -> None:
         cert, key = self.tmp / "c.pem", self.tmp / "k.pem"
@@ -416,13 +446,8 @@ class TestCreateSslContext(TestCase):
 
 def _peer_cert(port: int) -> x509.Certificate:
     """Connect to the live server and return the certificate it presents."""
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    import socket
-
     with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
-        with ctx.wrap_socket(raw) as tls:
+        with no_verify_ssl().wrap_socket(raw) as tls:
             der = tls.getpeercert(binary_form=True)
     assert der is not None
     return x509.load_der_x509_certificate(der)
@@ -430,13 +455,8 @@ def _peer_cert(port: int) -> x509.Certificate:
 
 def _https_get(port: int, path: str) -> tuple[int, dict[str, str], bytes]:
     """Plain HTTPS GET against the live server (certificate unverified)."""
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    import socket
-
     with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
-        with ctx.wrap_socket(raw) as tls:
+        with no_verify_ssl().wrap_socket(raw) as tls:
             tls.sendall(
                 f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                 "Connection: close\r\n\r\n".encode(),
@@ -461,22 +481,17 @@ class TestLiveServer(IsolatedAsyncioTestCase):
     """``/ca.crt`` and the LAN-IP-change re-issue on a live server."""
 
     async def asyncSetUp(self) -> None:
+        # Cleanups run even when the server's stop below fails.
         self.tmp = Path(tempfile.mkdtemp())
-        kiss_dir = self.tmp / ".kiss"
-        kiss_dir.mkdir()
-        self.saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        th._KISS_DIR, th._DB_PATH = kiss_dir, kiss_dir / "history.db"
-        self.saved_tls_dir = ws._TLS_DIR
-        ws._TLS_DIR = kiss_dir / "tls"
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmp))
+        self.addCleanup(setattr, ws, "_TLS_DIR", ws._TLS_DIR)
+        ws._TLS_DIR = self.tmp / ".kiss" / "tls"
         self.server: RemoteAccessServer | None = None
 
     async def asyncTearDown(self) -> None:
         if self.server is not None:
             await self.server.stop_async()
-        ws._TLS_DIR = self.saved_tls_dir
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self.saved_persistence  # type: ignore[assignment]
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     async def _start(self, **kwargs: object) -> int:
         self.server = RemoteAccessServer(
@@ -493,6 +508,10 @@ class TestLiveServer(IsolatedAsyncioTestCase):
         port = await self._start()
         server = self.server
         assert server is not None
+        # This test drives the TLS ticks by hand: no periodic watchdog may
+        # load or replace a pair under it (its first tick is 15 s away).
+        await ws._cancel_task(server._watchdog_task)
+        server._watchdog_task = None
         tls_dir = ws._TLS_DIR
         assert tls_dir is not None
         ca_path = tls_dir / tls_certs.CA_CERT_FILE
@@ -503,12 +522,14 @@ class TestLiveServer(IsolatedAsyncioTestCase):
         presented = await asyncio.to_thread(_peer_cert, port)
         presented.verify_directly_issued_by(_load(ca_path))
         self.assertEqual(presented, _load(cert_path))
-        self.assertTrue(ws._get_local_ips() <= _san_ips(presented))
+        self.assertTrue(_LOOPBACK_IPS <= _san_ips(presented))
         # Startup records nothing (reading the file after the lock was
         # released could name a sibling's newer certificate); the first
         # watchdog tick loads the on-disk pair under the lock instead.
+        # The tick sees the IPs the certificate was made for (a new probe
+        # could differ from the one at startup).
         self.assertEqual(server._tls_loaded_cert, b"")
-        server._last_ips = ws._get_local_ips()
+        server._last_ips = frozenset(_san_ips(presented) - _LOOPBACK_IPS)
         await server._refresh_tls_cert()
         self.assertEqual(server._tls_loaded_cert, cert_path.read_bytes())
         self.assertEqual(await asyncio.to_thread(_peer_cert, port), presented)
@@ -542,8 +563,13 @@ class TestLiveServer(IsolatedAsyncioTestCase):
         server._last_ips = frozenset({"10.99.88.77"})
         _write_cert_with_validity(
             cert_path, tls_dir / tls_certs.SERVER_KEY_FILE,
-            x509.Name([]), days=10, ca=False,
+            _load(cert_path).subject, days=10, ca=False,
+            issuer=tls_certs.ensure_local_ca(tls_dir),
         )
+        self.assertFalse(tls_certs.server_cert_is_current(
+            cert_path, tls_dir / tls_certs.SERVER_KEY_FILE, _load(ca_path),
+            *tls_certs.server_cert_names(["10.99.88.77"]),
+        ))
         await server._refresh_tls_cert()
         presented = await asyncio.to_thread(_peer_cert, port)
         self.assertGreater(
@@ -661,19 +687,51 @@ class TestLiveServer(IsolatedAsyncioTestCase):
         self.assertNotIn("localCa", json.loads((self.tmp / "remote-url.json").read_text()))
 
 
+#: The Windows Root store is the real user's own (it ignores ``home``), so the
+#: tests that add to it run only on an account set aside for them.
+_WINDOWS_STORE_DISPOSABLE = os.environ.get("KISS_TEST_WINDOWS_ROOT_STORE") == "1"
+
+
+def _skip_unless_disposable_windows_store(test: TestCase) -> None:
+    if IS_WINDOWS and not _WINDOWS_STORE_DISPOSABLE:
+        test.skipTest("adds to the user's Root store: set KISS_TEST_WINDOWS_ROOT_STORE=1")
+
+
+def _untrust_in_windows_store(ca_path: Path) -> None:
+    """On Windows, remove the throwaway CA at *ca_path* from the user's Root store.
+
+    ``--trust-ca`` adds it there whenever the user consents to the store's
+    dialog; the removal is by the certificate's own SHA-1 thumbprint.  A
+    failed removal (also the result when it was never added) is checked
+    against the store, so a CA left there fails the test.
+    """
+    if not IS_WINDOWS or not ca_path.is_file():
+        return
+    sha1 = _load(ca_path).fingerprint(hashes.SHA1()).hex()
+    if not _root_store_certutil("-delstore", sha1) and _root_store_certutil("-store", sha1):
+        raise AssertionError(f"test CA {sha1} is still in the user's Root store")
+
+
+def _root_store_certutil(verb: str, sha1: str) -> bool:
+    return subprocess.run(
+        ["certutil", verb, "-user", "Root", sha1],
+        capture_output=True, stdin=subprocess.DEVNULL, timeout=60, check=False,
+    ).returncode == 0
+
+
 class TestTrustLocalCa(TestCase):
     """The ``--trust-ca`` installer against real trust-store tooling."""
 
     def setUp(self) -> None:
+        # Cleanups run last first: every CA leaves the store before its file goes.
         self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = self.tmp / "home"
         self.home.mkdir()
         tls_dir = self.tmp / "tls"
         tls_certs.ensure_local_tls_pair(tls_dir, [])
         self.ca = tls_dir / tls_certs.CA_CERT_FILE
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.addCleanup(_untrust_in_windows_store, self.ca)
 
     def _nss_dir(self, rel: str, db: str = "cert9.db") -> Path:
         d = self.home / rel
@@ -759,12 +817,13 @@ class TestTrustLocalCa(TestCase):
         (db / "cert9.db").unlink()
         subprocess.run(
             [certutil, "-N", "-d", f"sql:{db}", "--empty-password"], check=True,
+            stdin=subprocess.DEVNULL, timeout=60,
         )
         lines = tls_trust.trust_local_ca(self.ca, home=self.home, platform="linux")
         self.assertIn(f"Trusted in NSS database sql:{db}", lines)
         listing = subprocess.run(
             [certutil, "-L", "-d", f"sql:{db}"], capture_output=True, text=True,
-            check=True,
+            check=True, stdin=subprocess.DEVNULL, timeout=60,
         ).stdout
         self.assertIn(tls_trust.ca_nickname(self.ca), listing)
         # Idempotent.
@@ -788,33 +847,33 @@ class TestTrustLocalCa(TestCase):
         refuses and its own error text must come through.
         """
         mac = tls_trust.trust_local_ca(self.ca, home=self.home, platform="darwin")
-        win = tls_trust.trust_local_ca(self.ca, home=self.home, platform="win32")
         if sys.platform == "darwin":
             self.assertTrue(any("macOS login keychain" in line for line in mac))
         else:
             self.assertTrue(any(line.startswith("FAILED for macOS login keychain") for line in mac))
+        _skip_unless_disposable_windows_store(self)
+        win = tls_trust.trust_local_ca(self.ca, home=self.home, platform="win32")
         if sys.platform == "win32":
             [report] = [line for line in win if "Windows" in line and "Root store" in line]
             if report.startswith("FAILED"):
                 self.assertIn("CertUtil: -addstore command FAILED", report)
             else:
                 self.assertIn("Windows current-user Root store", report)
-                # Undo the (consented) install of this throwaway CA.
-                sha1 = _load(self.ca).fingerprint(hashes.SHA1()).hex()
-                subprocess.run(["certutil", "-delstore", "-user", "Root", sha1], check=True)
         else:
             self.assertTrue(
                 any(line.startswith("FAILED for the Windows Root store") for line in win),
             )
 
     def test_cli_trust_ca_creates_the_ca_and_prints_the_report(self) -> None:
+        _skip_unless_disposable_windows_store(self)
+        ca_path = self.tmp / "kiss-home" / "tls" / tls_certs.CA_CERT_FILE
+        self.addCleanup(_untrust_in_windows_store, ca_path)
         env = dict(os.environ, KISS_HOME=str(self.tmp / "kiss-home"), HOME=str(self.home))
         proc = subprocess.run(
             [sys.executable, "-m", "kiss.server.web_server", "--trust-ca"],
             capture_output=True, text=True, timeout=180, env=env, check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        ca_path = self.tmp / "kiss-home" / "tls" / tls_certs.CA_CERT_FILE
         self.assertTrue(ca_path.is_file())
         self.assertIn(f"CA certificate: {ca_path}", proc.stdout)
         self.assertIn(tls_certs.ca_fingerprint(ca_path), proc.stdout)

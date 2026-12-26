@@ -50,6 +50,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from kiss.agents.sorcar import local_endpoint
 from kiss.benchmarks.terminal_bench.daemon import DEFAULT_HOME, ENDPOINT_FILE
 
 DATASET = "terminal-bench/terminal-bench"  # no ``@version``: Harbor's latest release
@@ -146,12 +147,16 @@ def main(argv: list[str] | None = None) -> int:
         argv: Command-line arguments (``sys.argv[1:]`` when ``None``).
     """
     args = build_parser().parse_args(argv)
-    endpoint = Path(args.home).expanduser() / ENDPOINT_FILE
-    if args.agent == KISS_AGENT and not endpoint.is_file():
-        print(f"benchmark daemon not running: {endpoint} is missing "
-              f"(start it with: uv run python -m kiss.benchmarks.terminal_bench.daemon "
-              f"--home {args.home})", file=sys.stderr)
-        return 2
+    if args.agent == KISS_AGENT:
+        # Dialled, not just looked up: a dead daemon leaves its endpoint file behind.
+        endpoint = Path(args.home).expanduser() / ENDPOINT_FILE
+        try:
+            local_endpoint.hang_up(local_endpoint.connect(endpoint))
+        except ConnectionError as error:
+            print(f"benchmark daemon not running: {error} "
+                  f"(start it with: uv run python -m kiss.benchmarks.terminal_bench.daemon "
+                  f"--home {args.home})", file=sys.stderr)
+            return 2
     cmd = harbor_command(args)
     print(" ".join(cmd), flush=True)
     return subprocess.call(cmd, env={**os.environ, "PYTHONUNBUFFERED": "1"})

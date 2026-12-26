@@ -18,14 +18,14 @@ import json
 import logging
 import os
 import socket
+import sys
 import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import Any
-from urllib.parse import urlsplit
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, cast
 
 import pytest
 
@@ -89,25 +89,23 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
     (``trickle_ended`` is set either way), then the live answers,
     ``"usage:<json>"`` → the live answers with that JSON as ``usage``,
     anything else → the recorded live answers.  Every request body is
-    appended to ``requests`` for assertions.
+    appended to its server's ``requests`` for assertions, and the events
+    named above are its server's too.  A connection that sends nothing
+    is closed after ``timeout`` seconds.
     """
 
-    requests: list[dict[str, Any]] = []
-    auth_headers: list[str] = []
-    headers_seen: list[dict[str, str]] = []
-    trickle_started = threading.Event()
-    trickle_release = threading.Event()
-    trickle_ended = threading.Event()
+    timeout = 10
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return
 
     def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
+        server = cast("_DecisionsServer", self.server)
         length = int(self.headers.get("Content-Length", "0") or "0")
         body = json.loads(self.rfile.read(length))
-        _DecisionsHandler.requests.append({"path": self.path, "body": body})
-        _DecisionsHandler.auth_headers.append(self.headers.get("Authorization", ""))
-        _DecisionsHandler.headers_seen.append(dict(self.headers))
+        server.requests.append({"path": self.path, "body": body})
+        server.auth_headers.append(self.headers.get("Authorization", ""))
+        server.headers_seen.append(dict(self.headers))
         state = body.get("state")
         if state == "bad-request":
             self._send(400, {"error": {"message": "Model x does not exist", "code": 400}})
@@ -129,24 +127,27 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
         elif state == "no-answers":
             self._send(200, {"model": "typesafe/jev-1.13-20260917", "usage": {}})
         elif state == "no-answers-charged":
-            self._send(200, {
-                "model": "typesafe/jev-1.13-20260917",
-                "usage": {"input_tokens": 123, "output_tokens": 0, "cost": 0.0123},
-            })
+            self._send(
+                200,
+                {
+                    "model": "typesafe/jev-1.13-20260917",
+                    "usage": {"input_tokens": 123, "output_tokens": 0, "cost": 0.0123},
+                },
+            )
         elif state == "trickle":
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()  # no Content-Length: the body ends with the connection
-            _DecisionsHandler.trickle_started.set()
+            server.trickle_started.set()
             try:
-                while not _DecisionsHandler.trickle_release.wait(0.015):
+                while not server.trickle_release.wait(0.015):
                     self.wfile.write(b" ")
                     self.wfile.flush()
                 self.wfile.write(json.dumps({"model": "t", "answers": LIVE_ANSWERS}).encode())
             except OSError:  # the client hung up: its request was aborted
                 return
             finally:
-                _DecisionsHandler.trickle_ended.set()
+                server.trickle_ended.set()
         elif isinstance(state, str) and state.startswith("usage:"):
             usage = json.loads(state.removeprefix("usage:"))
             self._send(200, {"model": "t", "answers": LIVE_ANSWERS, "usage": usage})
@@ -175,32 +176,76 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+class _DecisionsServer(ThreadingHTTPServer):
+    """Serves :class:`_DecisionsHandler` on a free port, with the logs and events of its own.
+
+    ``root`` is the API root to point a model at.  Each connection runs
+    on a thread of its own, tracked with its socket until the request
+    is shut down, so :meth:`close` can end them all.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _DecisionsHandler)
+        self.root = f"http://127.0.0.1:{self.server_port}/api"
+        self.requests: list[dict[str, Any]] = []
+        self.auth_headers: list[str] = []
+        self.headers_seen: list[dict[str, str]] = []
+        self.trickle_started = threading.Event()
+        self.trickle_release = threading.Event()
+        self.trickle_ended = threading.Event()
+        self._open: dict[Any, threading.Thread] = {}
+        self._open_lock = threading.Lock()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """Handle *request* on a new thread, tracked with its socket."""
+        thread = threading.Thread(
+            target=self.process_request_thread, args=(request, client_address), daemon=True
+        )
+        with self._open_lock:
+            self._open[request] = thread
+        thread.start()
+
+    def shutdown_request(self, request: Any) -> None:
+        """Untrack *request*, then close it (under the lock :meth:`close` holds)."""
+        with self._open_lock:
+            del self._open[request]
+        super().shutdown_request(request)
+
+    def close(self) -> None:
+        """Stop serving, wake every handler still on a socket and check each one ended.
+
+        Shutting the sockets down ends a handler blocked reading a
+        half-sent request or writing a trickle, so none outlives the
+        server, and the join is bounded.  On Windows the sockets are
+        closed as well: Winsock's ``shutdown`` ends no read or write
+        that is under way, closing the handle does.
+        """
+        self.trickle_release.set()
+        self.shutdown()
+        with self._open_lock:
+            for sock in self._open:
+                with suppress(OSError):  # the peer may have reset the connection
+                    sock.shutdown(socket.SHUT_RDWR)
+                    if sys.platform == "win32":
+                        socket.close(sock.detach())
+            handlers = list(self._open.values())
+        self.server_close()
+        for handler in handlers:
+            handler.join(5)
+        assert not any(h.is_alive() for h in handlers), "a handler outlived its server"
+
+
 @contextmanager
-def _decisions_server() -> Iterator[str]:
-    """Serve :class:`_DecisionsHandler` on a free port; yield the API root."""
-    server = HTTPServer(("127.0.0.1", 0), _DecisionsHandler)
+def _decisions_server() -> Iterator[_DecisionsServer]:
+    """Run a :class:`_DecisionsServer` for the block; close it at the end."""
+    server = _DecisionsServer()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    _DecisionsHandler.requests = []
-    _DecisionsHandler.auth_headers = []
-    _DecisionsHandler.headers_seen = []
-    _DecisionsHandler.trickle_started = threading.Event()
-    _DecisionsHandler.trickle_release = threading.Event()
-    _DecisionsHandler.trickle_ended = threading.Event()
     try:
-        yield f"http://127.0.0.1:{server.server_port}/api"
+        yield server
     finally:
-        _DecisionsHandler.trickle_release.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
-def _free_closed_port() -> int:
-    """Return a port nothing listens on, so a connection to it is refused."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+        server.close()
+        thread.join(5)
 
 
 def test_question_builders_produce_wire_shapes() -> None:
@@ -227,21 +272,23 @@ def test_api_model_id_strips_routing_prefix() -> None:
 
 def test_decide_round_trip_sends_documented_request() -> None:
     """decide() posts ``{model, state, questions}`` with the Bearer key and returns the body."""
-    with _decisions_server() as root:
-        m = DecisionsModel(JEV, base_url=root + "/", api_key="sk-test", model_config={"timeout": 5})
-        assert m.endpoint_url == root + "/alpha/decisions"
+    with _decisions_server() as server:
+        m = DecisionsModel(
+            JEV, base_url=server.root + "/", api_key="sk-test", model_config={"timeout": 5}
+        )
+        assert m.endpoint_url == server.root + "/alpha/decisions"
         assert m.timeout == 5.0
         response = m.decide("The package arrived crushed.", QUESTIONS)
     assert response["answers"] == LIVE_ANSWERS
     assert response["model"] == "typesafe/jev-1.13-20260917"
-    [request] = _DecisionsHandler.requests
+    [request] = server.requests
     assert request["path"] == "/api/alpha/decisions"
     assert request["body"] == {
         "model": "~typesafe/jev-latest",
         "state": "The package arrived crushed.",
         "questions": QUESTIONS,
     }
-    assert _DecisionsHandler.auth_headers == ["Bearer sk-test"]
+    assert server.auth_headers == ["Bearer sk-test"]
     assert m.extract_input_output_token_counts_from_response(response) == (382, 69, 0, 0)
 
 
@@ -252,33 +299,33 @@ def test_decide_sends_extra_headers_but_keeps_auth_authoritative() -> None:
     ``X-Title``; the adapter forwards them, while its own Bearer token
     still wins over a conflicting ``Authorization`` entry.
     """
-    with _decisions_server() as root:
+    with _decisions_server() as server:
         m = DecisionsModel(
             JEV,
-            base_url=root,
+            base_url=server.root,
             api_key="sk-real",
             model_config={"extra_headers": {"X-Title": "kiss-test", "Authorization": "Bearer x"}},
         )
         m.decide("x", QUESTIONS)
-    [headers] = _DecisionsHandler.headers_seen
+    [headers] = server.headers_seen
     assert headers["X-Title"] == "kiss-test"
     assert headers["Authorization"] == "Bearer sk-real"
 
 
 def test_decide_accepts_structured_state() -> None:
     """``state`` may be a JSON object or array, forwarded verbatim."""
-    with _decisions_server() as root:
-        m = DecisionsModel(JEV, base_url=root, api_key="k")
+    with _decisions_server() as server:
+        m = DecisionsModel(JEV, base_url=server.root, api_key="k")
         m.decide({"page": {"url": "https://x", "text": "hi"}, "elements": [1, 2]}, QUESTIONS)
-    assert _DecisionsHandler.requests[0]["body"]["state"] == {
+    assert server.requests[0]["body"]["state"] == {
         "page": {"url": "https://x", "text": "hi"},
         "elements": [1, 2],
     }
 
 
-def test_decide_rejects_bad_questions_before_any_request() -> None:
+def test_decide_rejects_bad_questions_before_any_request(refusing_port: int) -> None:
     """Empty or mistyped question sets fail locally, without touching the network."""
-    m = DecisionsModel(JEV, base_url=f"http://127.0.0.1:{_free_closed_port()}", api_key="k")
+    m = DecisionsModel(JEV, base_url=f"http://127.0.0.1:{refusing_port}", api_key="k")
     with pytest.raises(KISSError, match="at least one question"):
         m.decide("x", {})
     with pytest.raises(KISSError, match="'q' has type 'yesno'; expected one of noul, choice"):
@@ -289,8 +336,8 @@ def test_decide_rejects_bad_questions_before_any_request() -> None:
 
 def test_decide_reports_http_errors_with_reason_phrase() -> None:
     """Non-2xx responses become KISSErrors carrying status, reason and the server message."""
-    with _decisions_server() as root:
-        m = DecisionsModel(JEV, base_url=root, api_key="k")
+    with _decisions_server() as server:
+        m = DecisionsModel(JEV, base_url=server.root, api_key="k")
         with pytest.raises(KISSError) as bad:
             m.decide("bad-request", QUESTIONS)
         with pytest.raises(KISSError) as unauthorized:
@@ -322,33 +369,33 @@ def test_decide_reports_a_redirect_as_an_http_error() -> None:
     redirect with an answer-shaped body was returned as a paid answer and
     an empty one was reported as a malformed success, its status lost.
     """
-    with _decisions_server() as root:
-        m = DecisionsModel(JEV, base_url=root, api_key="k")
+    with _decisions_server() as server:
+        m = DecisionsModel(JEV, base_url=server.root, api_key="k")
         for state in ("redirect", "empty-redirect"):
             with pytest.raises(KISSError, match=r"\(HTTP 307 Temporary Redirect\)"):
                 m.decide(state, QUESTIONS)
             assert m.take_partial_usage_response() is None
-    assert len(_DecisionsHandler.requests) == 2, "a Location was followed"
+    assert len(server.requests) == 2, "a Location was followed"
 
 
 def test_decide_rejects_malformed_success_bodies() -> None:
     """A 200 without parseable JSON or without ``answers`` is an error, not an empty result."""
-    with _decisions_server() as root:
-        m = DecisionsModel(JEV, base_url=root, api_key="k")
+    with _decisions_server() as server:
+        m = DecisionsModel(JEV, base_url=server.root, api_key="k")
         with pytest.raises(KISSError, match="non-JSON body: 'this is not json'"):
             m.decide("not-json", QUESTIONS)
         with pytest.raises(KISSError, match="no 'answers' object"):
             m.decide("no-answers", QUESTIONS)
 
 
-def test_decide_wraps_connection_failures() -> None:
+def test_decide_wraps_connection_failures(refusing_port: int) -> None:
     """An unreachable endpoint surfaces as a KISSError naming the URL.
 
     The timeout outlasts the refusal: Windows retries a loopback connect
     to a closed port for about 2 s before it fails, and a refusal landing
     at the deadline would read as the request exceeding its timeout.
     """
-    root = f"http://127.0.0.1:{_free_closed_port()}"
+    root = f"http://127.0.0.1:{refusing_port}"
     m = DecisionsModel(JEV, base_url=root, api_key="k", model_config={"timeout": 8})
     with pytest.raises(KISSError, match=f"Decisions request to {root}/alpha/decisions failed"):
         m.decide("x", QUESTIONS)
@@ -359,9 +406,9 @@ def test_decide_wraps_connection_failures() -> None:
 
 
 def _decide_on_a_thread(
-    model: DecisionsModel, stop: threading.Event | None
+    server: _DecisionsServer, model: DecisionsModel, stop: threading.Event | None
 ) -> tuple[threading.Thread, dict[str, Any]]:
-    """Run ``model.decide("trickle", QUESTIONS)`` on a thread bound to *stop*, collecting it."""
+    """Run ``model.decide("trickle", QUESTIONS)`` against *server* on a thread bound to *stop*."""
     outcome: dict[str, Any] = {}
 
     def call() -> None:
@@ -373,7 +420,7 @@ def _decide_on_a_thread(
 
     worker = threading.Thread(target=call, daemon=True)
     worker.start()
-    assert _DecisionsHandler.trickle_started.wait(5), "the request never reached the server"
+    assert server.trickle_started.wait(5), "the request never reached the server"
     return worker, outcome
 
 
@@ -387,56 +434,85 @@ def test_decide_honours_a_stop_while_the_endpoint_trickles_the_body() -> None:
     trickling, so no reader, socket or buffer outlives the call.
     """
     stop = threading.Event()
-    with _decisions_server() as root:
-        m = DecisionsModel(JEV, base_url=root, api_key="k", model_config={"timeout": 0.5})
-        worker, outcome = _decide_on_a_thread(m, stop)
+    with _decisions_server() as server:
+        # The deadline is far off, so only the Stop can end the request.
+        m = DecisionsModel(JEV, base_url=server.root, api_key="k", model_config={"timeout": 60})
+        worker, outcome = _decide_on_a_thread(server, m, stop)
         stop.set()
         worker.join(3)
         assert not worker.is_alive(), "decide() sat in the POST past the Stop"
         assert isinstance(outcome["error"], KeyboardInterrupt)
-        assert _DecisionsHandler.trickle_ended.wait(2), "the stopped request kept reading"
-        assert not _DecisionsHandler.trickle_release.is_set()
+        assert server.trickle_ended.wait(2), "the stopped request kept reading"
+        assert not server.trickle_release.is_set()
 
 
 def test_decide_raises_a_request_building_error_as_is() -> None:
     """An error raised before any transport work (unserialisable state) is no transport failure."""
-    with _decisions_server() as root:
-        m = DecisionsModel(JEV, base_url=root, api_key="k")
+    with _decisions_server() as server:
+        m = DecisionsModel(JEV, base_url=server.root, api_key="k")
         with pytest.raises(TypeError, match="not JSON serializable"):
             m.decide({"state": object()}, QUESTIONS)
 
 
+def test_the_test_server_closes_promptly_on_a_half_sent_request() -> None:
+    """Closing :class:`_DecisionsServer` wakes a handler still reading a request body.
+
+    Its teardown used to join that handler without a bound, for as long
+    as the peer kept the body coming; a server opened meanwhile logs only
+    its own requests.
+    """
+    started = time.monotonic()
+    with socket.socket() as half:  # the peer outlives the server, its body still unsent
+        with _decisions_server() as first:
+            half.connect(("127.0.0.1", first.server_port))
+            half.sendall(b"POST /old HTTP/1.1\r\nContent-Length: 100\r\n\r\n{")
+            with _decisions_server() as second:
+                DecisionsModel(JEV, base_url=second.root, api_key="k").decide("x", QUESTIONS)
+        assert time.monotonic() - started < 5, "the half-sent request held the teardown"
+    assert [r["body"]["state"] for r in second.requests] == ["x"]
+    assert first.requests == []
+
+
 def test_decide_gives_up_on_a_trickling_endpoint_at_its_timeout() -> None:
     """``timeout`` is a whole-request deadline, not only a read-inactivity bound."""
-    with _decisions_server() as root:
+    with _decisions_server() as server:
+        root = server.root
         m = DecisionsModel(JEV, base_url=root, api_key="k", model_config={"timeout": 0.3})
         started = time.monotonic()
-        worker, outcome = _decide_on_a_thread(m, None)
+        worker, outcome = _decide_on_a_thread(server, m, None)
         worker.join(3)
         assert not worker.is_alive(), "decide() outlived its timeout on a trickling body"
         assert time.monotonic() - started < 3
         error = outcome["error"]
         assert isinstance(error, KISSError)
         assert f"Decisions request to {root}/alpha/decisions exceeded 0.3s" in str(error)
-        assert _DecisionsHandler.trickle_ended.wait(2), "the timed-out request kept reading"
-        assert not _DecisionsHandler.trickle_release.is_set()
+        assert server.trickle_ended.wait(2), "the timed-out request kept reading"
+        assert not server.trickle_release.is_set()
         # The same adapter serves the next request once the endpoint answers
         # (audit C5/F1: the deadline's abort used to leave its pooled client
         # refusing every later connection; only a fresh adapter got through).
-        _DecisionsHandler.trickle_release.set()
+        server.trickle_release.set()
         assert m.decide("The package arrived crushed.", QUESTIONS)["answers"] == LIVE_ANSWERS
         fresh = DecisionsModel(JEV, base_url=root, api_key="k")
         assert fresh.decide("The package arrived crushed.", QUESTIONS)["answers"] == LIVE_ANSWERS
-        assert [r["body"]["state"] for r in _DecisionsHandler.requests] == [
+        assert [r["body"]["state"] for r in server.requests] == [
             "trickle",
             "The package arrived crushed.",
             "The package arrived crushed.",
         ]
 
 
-def _looking_up(port: int | None, frame_locals: dict[str, Any]) -> bool:
-    """A :class:`Pause` matcher for ``socket.getaddrinfo``: the lookup of a connect to *port*."""
-    return frame_locals.get("port") == port
+def _looking_up(
+    port: int | None, held: list[threading.Thread], frame_locals: dict[str, Any]
+) -> bool:
+    """A :class:`Pause` matcher for ``socket.getaddrinfo``: the lookup of a connect to *port*.
+
+    The matching thread (the one the Pause holds) is appended to *held*.
+    """
+    if frame_locals.get("port") != port:
+        return False
+    held.append(threading.current_thread())
+    return True
 
 
 @pytest.mark.parametrize("stopped", [False, True], ids=["deadline", "stop"])
@@ -446,17 +522,27 @@ def test_decide_ends_while_its_endpoint_is_still_being_looked_up(stopped: bool) 
     Until the lookup returns the request has no socket for the watchdog
     to shut down: ``decide`` waited for as long as the resolver did.  The
     lookup is held at its entry, as a resolver that does not answer holds it.
+    The endpoint is a bare listener, so the test reads what arrives on the
+    late connection itself.
     """
     stop = threading.Event()
     with (
-        _decisions_server() as root,
+        socket.create_server(("127.0.0.1", 0)) as endpoint,
         ThreadPoolExecutor(
             1, initializer=stop_signal.set_thread_stop_event, initargs=(stop,)
         ) as task,  # bound to the Stop the way the runner binds a task thread
     ):
+        endpoint.settimeout(5)
+        port = endpoint.getsockname()[1]
         timeout = 60 if stopped else 0.3
-        m = DecisionsModel(JEV, base_url=root, api_key="k", model_config={"timeout": timeout})
-        looking_up = functools.partial(_looking_up, urlsplit(root).port)
+        m = DecisionsModel(
+            JEV,
+            base_url=f"http://127.0.0.1:{port}/api",
+            api_key="k",
+            model_config={"timeout": timeout},
+        )
+        connector: list[threading.Thread] = []
+        looking_up = functools.partial(_looking_up, port, connector)
         with Pause(socket.getaddrinfo.__code__, looking_up) as held:
             call = task.submit(m.decide, "x", QUESTIONS)
             assert held.paused.wait(10), "the request never reached its address lookup"
@@ -465,16 +551,23 @@ def test_decide_ends_while_its_endpoint_is_still_being_looked_up(stopped: bool) 
             error = call.exception(5)
         assert isinstance(error, KeyboardInterrupt if stopped else KISSError), error
         assert stopped or "exceeded 0.3s" in str(error)
-        assert _DecisionsHandler.requests == [], "the request was sent after it was cut"
+        # The released lookup goes on to connect, then closes that late
+        # connection with nothing written on it.
+        connector[0].join(5)
+        assert not connector[0].is_alive(), "the abandoned connect never ended"
+        late, _address = endpoint.accept()
+        with late:
+            late.settimeout(5)
+            assert late.recv(1) == b"", "the request was sent after it was cut"
 
 
 def test_generate_answers_configured_questions(caplog: pytest.LogCaptureFixture) -> None:
     """generate() judges the conversation text with the configured questions, streaming once."""
     tokens: list[str] = []
-    with _decisions_server() as root:
+    with _decisions_server() as server:
         m = DecisionsModel(
             JEV,
-            base_url=root,
+            base_url=server.root,
             api_key="k",
             model_config={"questions": QUESTIONS},
             token_callback=tokens.append,
@@ -491,14 +584,14 @@ def test_generate_answers_configured_questions(caplog: pytest.LogCaptureFixture)
     assert tokens == [text]
     assert raw["usage"]["input_tokens"] == 382
     assert m.conversation[-1] == {"role": "assistant", "content": text}
-    assert _DecisionsHandler.requests[0]["body"]["state"] == (
+    assert server.requests[0]["body"]["state"] == (
         "The package arrived crushed.\n\nand the item inside is broken."
     )
 
 
-def test_generate_without_questions_explains_how_to_use_the_model() -> None:
+def test_generate_without_questions_explains_how_to_use_the_model(refusing_port: int) -> None:
     """A text-style generate() on a decisions model fails with guidance, not a server 400."""
-    m = DecisionsModel(JEV, base_url=f"http://127.0.0.1:{_free_closed_port()}", api_key="k")
+    m = DecisionsModel(JEV, base_url=f"http://127.0.0.1:{refusing_port}", api_key="k")
     m.initialize("hello")
     with pytest.raises(KISSError, match=r'model_config=\{"questions": \{\.\.\.\}\}'):
         m.generate()
@@ -573,8 +666,8 @@ def test_reported_cost_is_the_whole_charge_as_the_chat_adapter_reads_it(
     a negative cost refunded the run and ``NaN`` switched its budget cap off.
     Each usage crosses a real socket, and the chat adapter reads it the same.
     """
-    with _decisions_server() as root:
-        m = DecisionsModel(JEV, base_url=root, api_key="k")
+    with _decisions_server() as server:
+        m = DecisionsModel(JEV, base_url=server.root, api_key="k")
         response = m.decide("usage:" + json.dumps(usage), QUESTIONS)
     cost = m.extract_cost_from_response(response)
     if expected is None:
@@ -613,24 +706,24 @@ def test_catalog_flags_jev_as_decisions_only() -> None:
 
 def test_factory_routes_dec_models_and_honours_overrides() -> None:
     """model() builds a DecisionsModel for a ``dec`` entry; base_url/api_key are consumed."""
-    with _decisions_server() as root:
+    with _decisions_server() as server:
         m = model(
             JEV,
             model_config={
-                "base_url": root,
+                "base_url": server.root,
                 "api_key": "sk-override",
                 "questions": QUESTIONS,
                 "timeout": 7,
             },
         )
         assert isinstance(m, DecisionsModel)
-        assert m.endpoint_url == root + "/alpha/decisions"
+        assert m.endpoint_url == server.root + "/alpha/decisions"
         assert m.model_config == {"questions": QUESTIONS, "timeout": 7}
         assert m.timeout == 7.0
         m.initialize("The package arrived crushed.")
         text, _raw = m.generate()
     assert json.loads(text) == LIVE_ANSWERS
-    assert _DecisionsHandler.auth_headers == ["Bearer sk-override"]
+    assert server.auth_headers == ["Bearer sk-override"]
 
 
 def test_factory_defaults_to_openrouter_endpoint_and_key(
@@ -649,6 +742,7 @@ def test_factory_defaults_to_openrouter_endpoint_and_key(
     assert not isinstance(text_model, DecisionsModel)
 
 
+@pytest.mark.live_api
 @pytest.mark.skipif(not os.environ.get("OPENROUTER_API_KEY"), reason="OPENROUTER_API_KEY not set")
 def test_live_jev_answers_all_three_question_types() -> None:
     """Round-trip against OpenRouter: live answer shapes match what the local server replays."""
@@ -672,8 +766,8 @@ def test_charged_response_without_answers_is_still_billable() -> None:
     October 2026 audit: ``decide`` raised and dropped the dict, so a retry
     paid for the first call twice without ever accounting for it.
     """
-    with _decisions_server() as root:
-        m = DecisionsModel(JEV, base_url=root, api_key="k")
+    with _decisions_server() as server:
+        m = DecisionsModel(JEV, base_url=server.root, api_key="k")
         with pytest.raises(KISSError, match="no 'answers' object"):
             m.decide("no-answers-charged", QUESTIONS)
         partial = m.take_partial_usage_response()
@@ -692,9 +786,12 @@ def test_generate_keeps_usage_when_the_token_callback_stops_the_run() -> None:
     def _stop(_token: str) -> None:
         raise KeyboardInterrupt
 
-    with _decisions_server() as root:
+    with _decisions_server() as server:
         m = DecisionsModel(
-            JEV, base_url=root, api_key="k", model_config={"questions": QUESTIONS},
+            JEV,
+            base_url=server.root,
+            api_key="k",
+            model_config={"questions": QUESTIONS},
             token_callback=_stop,
         )
         m.initialize("The package arrived crushed.")
@@ -712,13 +809,16 @@ def test_kiss_agent_bills_a_charged_decisions_failure() -> None:
     """End to end: the agent's budget includes the charged call that raised."""
     from kiss.core.kiss_agent import KISSAgent
 
-    with _decisions_server() as root:
+    with _decisions_server() as server:
         agent = KISSAgent("decisions-charged-failure")
         with pytest.raises(KISSError, match="no 'answers' object"):
             agent.run(
-                model_name=JEV, prompt_template="no-answers-charged", is_agentic=False,
-                model_config={"base_url": root, "api_key": "k", "questions": QUESTIONS},
-                print_prompts=False, verbose=False,
+                model_name=JEV,
+                prompt_template="no-answers-charged",
+                is_agentic=False,
+                model_config={"base_url": server.root, "api_key": "k", "questions": QUESTIONS},
+                print_prompts=False,
+                verbose=False,
             )
     assert agent.budget_used == pytest.approx(0.0123)
     assert agent.total_tokens_used == 123

@@ -68,9 +68,7 @@ instead of mocked):
   reproduces this with a real backlog-blocked TCP connect (no
   monkeypatching): the rotation lands while the daemon is inside the
   kernel connect, and the accepted socket provably receives zero
-  bytes.  The gate's no-generation direction (``generation is None``)
-  is unreachable from ``_boundary`` (it always pins a generation) and
-  is documented rather than driven through a double.
+  bytes.
 * ``sweep_stale_pending``'s ``except OSError`` (a scratch file removed
   by another sweeper between the glob and the stat/unlink) is a
   cross-process race documented rather than simulated.
@@ -79,6 +77,7 @@ instead of mocked):
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 import json
 import os
@@ -142,7 +141,7 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     serve_recording,
     serving,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, on_thread
 
 _REAL_TG_TOKEN = "7000000001:AAtelegram-real-secret_x"
 # Reserved characters, so the percent-encoded form differs from the raw secret.
@@ -367,12 +366,6 @@ def rogue_server() -> Any:
 MUSE_POLICY = loopback_policy("msteams", "telegram")
 
 
-@pytest.fixture()
-def ms_env(monkeypatch: pytest.MonkeyPatch, api_server: _TokenXApiServer) -> None:
-    """Point the composed Azure token URL at the emulator."""
-    monkeypatch.setenv("MSTEAMS_LOGIN_BASE", api_server.base_url)
-
-
 def _ms_backend(api_server: _TokenXApiServer) -> MSTeamsChannelBackend:
     """Create an MS Teams backend whose Graph base is the emulator."""
     return MSTeamsChannelBackend(graph_base=api_server.base_url + "/v1.0")
@@ -410,7 +403,7 @@ def _audit_text() -> str:
 
 
 def test_msteams_daemon_side_token_exchange(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """The daemon exchanges the vaulted secret; the agent holds a surrogate."""
     _ms_enroll(api_server)
@@ -439,7 +432,7 @@ def test_msteams_daemon_side_token_exchange(
 
 
 def test_msteams_token_cache_expiry_forces_reexchange(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """An expired cached token is re-acquired (60s skew honored)."""
     _ms_enroll(api_server)
@@ -459,7 +452,7 @@ def test_msteams_token_cache_expiry_forces_reexchange(
 
 
 def test_msteams_bad_secret_fails_without_leaking_it(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """A refused exchange surfaces a secret-free resolution error."""
     bad_secret = "msteams-wrong-secret-value"
@@ -528,7 +521,7 @@ def test_msteams_store_validation_pins_the_token_endpoint(muse_env: Path) -> Non
 
 
 def test_msteams_write_needs_grant_and_agent_wires_from_vault(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """Graph POSTs classify as writes; a fresh agent wires vault-first."""
     _ms_enroll(api_server)
@@ -861,7 +854,7 @@ def test_telegram_action_classification() -> None:
 
 
 def test_msteams_probe_policy_denial_and_nonjson_graph(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """The probe distinguishes policy denials from proof of exchange."""
     _ms_enroll(api_server)
@@ -885,7 +878,7 @@ def test_msteams_probe_policy_denial_and_nonjson_graph(
 
 
 def test_msteams_graph_http_errors_surface_in_tools(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """Graph 4xx envelopes surface as ok=False from the posting tools."""
     _ms_enroll(api_server)
@@ -943,7 +936,7 @@ def test_msteams_flag_off_refuses_to_connect(
 
 
 def test_agents_construct_and_fail_closed(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """Full agent construction wires vault-first and fails closed."""
     # Happy path: enrolled vault, no config.
@@ -1106,6 +1099,25 @@ def test_daemon_refuses_a_tampered_unsafe_path_credential(
         )
 
 
+def test_path_credential_request_keeps_its_query(
+    muse_env: Path, api_server: _TokenXApiServer
+) -> None:
+    """A path-placed credential changes the path alone: the query is sent as it was written.
+
+    The query went through the query-credential scrub, with no
+    parameter name: it came out re-encoded, blank-named pairs dropped.
+    """
+    store_credentials("telegram", {"kind": "path", "token": _REAL_TG_TOKEN}, [])
+    handle = mint_surrogate("telegram")
+    assert handle is not None
+    MuseBoundarySession("telegram").request(
+        "GET",
+        f"{api_server.base_url}/bot{handle.token}/getMe?=a&q=x%20y",
+        headers={"Authorization": f"Bearer {handle.token}"},
+    )
+    assert api_server.requests[-1]["path"] == f"/bot{_REAL_TG_TOKEN}/getMe?=a&q=x%20y"
+
+
 def test_transport_failures_redact_url_credentials(muse_env: Path, refusing_port: int) -> None:
     """Refused connections report class + credential-free URL only."""
     port = refusing_port
@@ -1175,7 +1187,7 @@ def test_offsite_redirect_to_unallowlisted_host_is_audited_and_redacted(
 
 
 def test_vault_client_credentials_cache_edges(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """Malformed cache/expiry values fall back safely; scope is optional."""
     # A scope-less enrollment sends no scope field to the endpoint.
@@ -1215,7 +1227,6 @@ def test_token_exchange_refuses_redirecting_endpoint(
     muse_env: Path,
     api_server: _TokenXApiServer,
     rogue_server: _TokenXApiServer,
-    ms_env: None,
 ) -> None:
     """A 307 from the token endpoint never forwards the secret-bearing POST."""
     api_server.token_redirect_to = rogue_server.base_url + "/stolen/oauth2/v2.0/token"
@@ -1230,7 +1241,7 @@ def test_token_exchange_refuses_redirecting_endpoint(
 
 
 def test_token_exchange_error_never_relays_endpoint_text(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """Reflected (encoded) secret text in an error field is suppressed."""
     api_server.token_error_echo = True
@@ -1246,7 +1257,7 @@ def test_token_exchange_error_never_relays_endpoint_text(
 
 
 def test_token_exchange_rejects_nonfinite_expiry(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """A non-finite expires_in must not create an immortal cache entry."""
     api_server.token_expires_in = "Infinity"
@@ -1259,7 +1270,7 @@ def test_token_exchange_rejects_nonfinite_expiry(
 
 
 def test_msteams_probe_rejects_graph_401(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """A Graph 401 (unusable token) is not reported as authenticated."""
     api_server.graph_always_401 = True
@@ -1270,7 +1281,7 @@ def test_msteams_probe_rejects_graph_401(
 
 
 def test_failed_rotations_keep_the_prior_credential(
-    muse_env: Path, api_server: _TokenXApiServer, ms_env: None
+    muse_env: Path, api_server: _TokenXApiServer
 ) -> None:
     """A rejected replacement leaves the working enrollment untouched."""
     # Telegram: enroll a good token, then attempt a bad rotation.
@@ -1420,14 +1431,22 @@ def test_concurrent_scratch_validation_is_isolated(
         results[key] = json.loads(auth_tools(agent)["authenticate_telegram"](token))
 
     good = threading.Thread(target=authenticate, args=("good", _REAL_TG_TOKEN), daemon=True)
-    bad = threading.Thread(target=authenticate, args=("bad", "1:concurrent-bad-token"), daemon=True)
-    good.start()
-    bad.start()
-    # Bounded: pytest-timeout is disabled repo-wide, so an authd hang
-    # must fail this test instead of stalling the whole run.
-    good.join(timeout=60)
-    bad.join(timeout=60)
-    assert not good.is_alive() and not bad.is_alive(), "authenticate did not finish"
+    # The good candidate is held after storing its scratch entry, before
+    # minting from it, while the bad one runs a whole validation: a scratch
+    # slot the two shared would be overwritten or cleared under it.
+    with Pause(mint_surrogate.__code__, functools.partial(on_thread, good)) as pause:
+        good.start()
+        try:
+            assert pause.paused.wait(30.0), "the good candidate never minted"
+            authenticate("bad", "1:concurrent-bad-token")
+            assert results["bad"]["ok"] is False
+        finally:
+            pause.release()
+            # Bounded: pytest-timeout is disabled repo-wide, so an authd
+            # hang must fail this test instead of stalling the whole run.
+            good.join(timeout=60)
+    assert not good.is_alive(), "authenticate did not finish"
+    assert not pause.expired
     # The bad candidate is always rejected; the good one always wins.
     assert results["bad"]["ok"] is False
     assert results["good"]["ok"] is True
@@ -1532,7 +1551,6 @@ def test_atomic_store_if_absent_never_clobbers(muse_env: Path) -> None:
 def test_immortal_cache_is_not_trusted(
     muse_env: Path,
     api_server: _TokenXApiServer,
-    ms_env: None,
     expires_at: float,
 ) -> None:
     """A persisted expires_at of inf (older build) or 1e308 forces re-exchange."""
@@ -1614,9 +1632,7 @@ def test_malformed_stale_config_does_not_block_the_vault(
     assert api_server.requests[-1]["path"] == f"/bot{_REAL_TG_TOKEN}/getMe"
 
 
-def test_compare_and_scrub_keeps_a_newer_config_value(
-    muse_env: Path, api_server: _TokenXApiServer
-) -> None:
+def test_compare_and_scrub_keeps_a_newer_config_value(muse_env: Path) -> None:
     """The scrub removes only the migrated token, never a newer one."""
     # A newer token was written to config after the migrated one; the
     # compare-and-scrub must leave it in place.
@@ -1664,16 +1680,6 @@ def test_stale_boundary_surrogate_reports_reconnect(
         )
 
 
-def _on_candidate_thread(frame_locals: dict[str, Any]) -> bool:
-    """Match ``vault.locked()`` entered by the ``candidate`` thread (not the test's own)."""
-    return threading.current_thread().name == "candidate"
-
-
-def _on_scrub_thread(frame_locals: dict[str, Any]) -> bool:
-    """Match ``Path.read_text()`` entered by the ``scrub`` thread (not the test's own)."""
-    return threading.current_thread().name == "scrub"
-
-
 def test_store_if_absent_presence_and_validation_are_atomic(muse_env: Path) -> None:
     """A concurrent authoritative store makes a malformed candidate moot.
 
@@ -1705,9 +1711,10 @@ def test_store_if_absent_presence_and_validation_are_atomic(muse_env: Path) -> N
             }
         )
 
+    thread = threading.Thread(target=candidate, daemon=True)
+    held = functools.partial(on_thread, thread)
     with daemon.vault.locked():
-        with Pause(inspect.unwrap(CredentialVault.locked).__code__, _on_candidate_thread) as pause:
-            thread = threading.Thread(target=candidate, name="candidate", daemon=True)
+        with Pause(inspect.unwrap(CredentialVault.locked).__code__, held) as pause:
             thread.start()
             assert pause.paused.wait(10.0), "candidate replied before the vault critical section"
             assert "reply" not in result
@@ -1747,8 +1754,8 @@ def test_config_lock_makes_scrub_a_compare_and_swap(muse_env: Path) -> None:
         _scrub_config_token(expected=_REAL_TG_TOKEN)
         scrubbed.set()
 
-    with Pause(Path.read_text.__code__, _on_scrub_thread) as pause:
-        thread = threading.Thread(target=scrub, name="scrub", daemon=True)
+    thread = threading.Thread(target=scrub, daemon=True)
+    with Pause(Path.read_text.__code__, functools.partial(on_thread, thread)) as pause:
         thread.start()
         assert pause.paused.wait(10.0), "the scrub never reached its read"
         assert not scrubbed.is_set()

@@ -18,8 +18,8 @@ mocked.
 
 from __future__ import annotations
 
+import contextlib
 import json
-import time
 from pathlib import Path
 
 import pytest
@@ -30,6 +30,7 @@ from websockets.exceptions import ConnectionClosed
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.cron_agent import cron_job, load_jobs, tick
 from kiss.tests.agents.sorcar.test_dispatch_stop_cascade import _RecordingDaemon
+from kiss.tests.conftest import wait_for
 from kiss.tests.persistence_helpers import use_home
 
 
@@ -127,22 +128,19 @@ def test_connection_lost_while_cron_stops_the_interrupted_task_keeps_the_scratch
     it: the task may still be running, so the scratch directory is kept.
     """
     use_home(monkeypatch, tmp_path)
-    daemon = _DropOnStopDaemon()
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
-    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
-    created = yaml.safe_load(cron_job(
-        "create", name="slow", prompt="think hard", schedule="every 1d",
-    ))["created"]
-    stop_event = cron_agent.start_scheduler_thread(interval=3600)
-    try:
+    # Closes the daemon last, also when the scheduler's stop raises.
+    with contextlib.ExitStack() as cleanup:
+        daemon = _DropOnStopDaemon()
+        cleanup.callback(daemon.close)
+        monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+        monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
+        created = yaml.safe_load(cron_job(
+            "create", name="slow", prompt="think hard", schedule="every 1d",
+        ))["created"]
+        stop_event = cron_agent.start_scheduler_thread(interval=3600)
+        cleanup.callback(cron_agent.stop_scheduler_thread, stop_event)
         assert cron_agent.apply_job_action("run_now", created["id"]) == ""
-        deadline = time.monotonic() + 30
-        while daemon.run_cmd is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert daemon.run_cmd is not None, "the run never reached the daemon"
-    finally:
-        cron_agent.stop_scheduler_thread(stop_event)
-        daemon.close()
+        assert wait_for(lambda: daemon.run_cmd is not None), "the run never reached the daemon"
 
     assert [c for c in daemon.commands if c.get("type") == "stop"], "cron never stopped the task"
     (kept,) = _kept_run_dirs(tmp_path)

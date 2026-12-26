@@ -24,12 +24,8 @@ const {
   tabIds: tabBarIds,
 } = require('./simplify2_harness');
 const {makePage, runTests} = require('./workdir_helpers');
-
-function activeTabId(win) {
-  // The strip's active entry is the tab on screen.
-  const el = win.document.querySelector('#tab-list .chat-tab.active');
-  return el ? el.dataset.tabId : null;
-}
+// The strip's active entry is the tab on screen.
+const {stripActive: activeTabId} = require('./subagent_tab_helpers');
 
 const MIXED_TABS = [
   {tabId: 'a1', workDir: '/ws/a', chatId: 'chat-1'},

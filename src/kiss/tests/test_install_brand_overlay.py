@@ -18,27 +18,20 @@ and runs ``copy_brand_overlay`` under a real bash against a temporary
 
 from __future__ import annotations
 
-import re
+import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from kiss.tests.conftest import posix_only
+from kiss.tests.test_install_open_webapp import install_sh_block
 
 pytestmark = posix_only("runs the kiss-app-files block of install.sh under bash")
 
 _REPO = Path(__file__).resolve().parents[3]
 _INSTALL = _REPO / "install.sh"
 _MEDIA = "src/kiss/webapp/media"
-
-
-def _app_files_block() -> str:
-    """Return the ``kiss-app-files`` block of ``install.sh``."""
-    text = _INSTALL.read_text(encoding="utf-8")
-    m = re.search(r"^# BEGIN: kiss-app-files.*?^# END: kiss-app-files$", text, re.S | re.M)
-    assert m is not None, "install.sh no longer has the kiss-app-files block"
-    return m.group(0)
 
 
 def _media_files(root: Path) -> dict[str, str]:
@@ -71,10 +64,11 @@ class _Install:
 
     def run(self, command: str = "copy_brand_overlay") -> subprocess.CompletedProcess[str]:
         script = (
-            f"set -eo pipefail\nPROJECT_DIR={str(self.project)!r}\nAPP_DIR={str(self.app)!r}\n"
-            f"{_app_files_block()}\n{command}\n"
+            f"set -eo pipefail\nPROJECT_DIR={shlex.quote(str(self.project))}\n"
+            f"APP_DIR={shlex.quote(str(self.app))}\n"
+            f"{install_sh_block('kiss-app-files')}\n{command}\n"
         )
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
 
 
 def test_overlay_files_replace_the_app_media_and_are_listed(tmp_path: Path) -> None:
@@ -148,6 +142,6 @@ def test_dot_brand_is_git_ignored_in_this_repository() -> None:
     """``.brand/`` must never be committed: it is a per-build secret."""
     res = subprocess.run(
         ["git", "-C", str(_REPO), "check-ignore", "-q", ".brand/brand.json"],
-        capture_output=True,
+        capture_output=True, timeout=60,
     )
     assert res.returncode == 0, ".brand/ is not git-ignored"

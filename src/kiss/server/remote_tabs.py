@@ -97,15 +97,15 @@ import json
 import logging
 import threading
 import uuid
-from dataclasses import replace
 from typing import Any
 
+from kiss.agents.sorcar import local_endpoint
 from kiss.agents.sorcar.machines import Machine, MachineError
 from kiss.agents.sorcar.persistence import _record_steer_input, _task_user
 from kiss.server import users
 from kiss.server.json_printer import named_tab
 from kiss.server.machine_stream import DROPPED_FIELDS, MachineStream
-from kiss.server.remote_views import RemoteViews, registered_machine, registered_name
+from kiss.server.remote_views import RemoteViews, registered_machine
 from kiss.server.task_runner import _MAX_PROMPT_ID_CHARS, _client_task_id_of
 
 logger = logging.getLogger(__name__)
@@ -490,7 +490,11 @@ class RemoteTab(MachineStream):
                 asker_id = self.asker_replay_ids.get(replay_id)
                 if asker_id:
                     msg["replayId"] = asker_id
-                    text = json.dumps(msg)
+                    # A transcript, the frame that is long, goes on in
+                    # slices to an asker that takes them; one that came
+                    # in slices holds its events as text
+                    # (``EventTexts``), which only this call writes.
+                    text = local_endpoint.frame_text(msg)
             if kind == "replayDone":
                 self.replay_sinks.pop(replay_id, None)
                 if not self.asker_replay_ids.pop(replay_id, ""):
@@ -1000,8 +1004,6 @@ class RemoteTabs:
                 if same is not None:
                     tab = same
                 announce = same is None
-                if announce:
-                    self._renamed_meanwhile(tab_id, tab)
             # Registered before the binding is announced: a local client's
             # delivery is narrowed to the tabs it can show.  A sub-agent
             # run (``parentTaskId``) gets no top-level tab, as one running
@@ -1029,31 +1031,9 @@ class RemoteTabs:
         # The run is forwarded only once the machine's pages are watched
         # (a stream that could not be opened for an earlier bind is
         # tried again): the page its agent opens for the user must not
-        # slip by before the stream is subscribed.  Under the name the
-        # machine has by now (:meth:`_renamed_meanwhile`).
+        # slip by before the stream is subscribed.
         self._views.open_for(tab.machine.name)
         return tab
-
-    def _renamed_meanwhile(self, tab_id: str, tab: RemoteTab) -> None:
-        """Call the machine of the stream just bound to *tab_id* what the registry calls it now.
-
-        The bind dialled outside the lock with the registration it read
-        first, and :meth:`rename_machine` visits the tabs registered so
-        far: a rename that landed in between missed this one.  The
-        registry is written before that visit, so the look here, after
-        the tab is registered, misses no rename: one written later
-        finds the tab.  Nobody is told here: the bind announces the
-        tab's machine next.  Blocking: it reads the registry.
-        """
-        dialled = tab.machine
-        name = registered_name(dialled)
-        if name == dialled.name:
-            return
-        with self._lock:
-            # Unless it was unbound, or the rename found it after all, meanwhile.
-            if self._tabs.get(tab_id) is tab and tab.machine.name == dialled.name:
-                tab.machine = replace(tab.machine, name=name)
-                self._views.bind(tab_id, name)
 
     def _own(self, tab_id: str) -> RemoteTab | None:
         """Return the stream *tab_id* is bound by, under the lock.
@@ -2043,25 +2023,6 @@ class RemoteTabs:
     def _tell_machine(self, tab_id: str, machine_name: str) -> None:
         """Tell the clients of *tab_id*'s user that the tab is on *machine_name* (``""``: none)."""
         self.deliver("", _tab_machine_frame(tab_id, machine_name), tab_id)
-
-    def rename_machine(self, name: str, new_name: str) -> None:
-        """The registered machine *name* is called *new_name* now: its tabs stay bound to it.
-
-        Every stream to the machine carries the registration under its
-        new name, so the next command of a tab (which names the machine
-        as the registry does) finds the tab bound to it and keeps the
-        stream (:meth:`_bind`), and the clients of each of its tabs are
-        told the binding's new name.  The views follow
-        (:meth:`RemoteViews.rename_machine`).
-        """
-        with self._lock:
-            # A stream is listed under the id of each of its tabs.
-            tab_ids = [tab_id for tab_id, tab in self._tabs.items() if tab.machine.name == name]
-            for tab_id in tab_ids:
-                tab = self._tabs[tab_id]
-                tab.machine = replace(tab.machine, name=new_name)
-                self._tell_machine(tab_id, new_name)
-        self._views.rename_machine(name, new_name)
 
     def deliver(self, tab_id: str, text: str, about: str = "") -> None:
         """Send one frame of the remote daemon, stamped with *tab_id*, to every client.

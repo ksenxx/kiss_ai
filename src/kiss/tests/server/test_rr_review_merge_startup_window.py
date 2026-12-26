@@ -26,7 +26,6 @@ exactly what ``commands.py`` registers in the window.
 from __future__ import annotations
 
 import shutil
-import subprocess
 import tempfile
 import threading
 import unittest
@@ -39,7 +38,7 @@ from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import seed_worktree
-from kiss.tests.server.conftest import init_repo
+from kiss.tests.server.conftest import clear_agent_states, init_repo, run_git_checked
 
 _TAB = "rr-startup-window-tab"
 
@@ -53,14 +52,12 @@ class TestStartupWindowBlocksWorktreeActions(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-rr-startup-window-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.repo = Path(self.tmpdir) / "repo"
         self.repo.mkdir()
         init_repo(str(self.repo))
         self.branch = "kiss/wt-rr-startup"
-        subprocess.run(
-            ["git", "-C", str(self.repo), "branch", self.branch],
-            capture_output=True, check=True,
-        )
+        run_git_checked(self.repo, "branch", self.branch)
         self.server = AgentServer()
         self.events: list[dict[str, Any]] = []
         self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
@@ -81,11 +78,7 @@ class TestStartupWindowBlocksWorktreeActions(unittest.TestCase):
                 agent=agent,
             )
             agent_state.register(self.state)
-
-    def tearDown(self) -> None:
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(clear_agent_states)
 
     def _register_unstarted_worker(self) -> threading.Thread:
         """Install a created-but-unstarted worker, as ``_cmd_run`` does."""

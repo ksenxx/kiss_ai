@@ -29,6 +29,7 @@ from kiss.core.models.model_info import get_available_models
 from kiss.server import agent_state
 from kiss.tests.conftest import install_cli_script
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
 
 # Every credential ``_configured_providers`` consults, the Bedrock key
 # pair and bearer token included: the autouse conftest fixture hides the
@@ -94,18 +95,8 @@ class TestNoModelAvailableResultEvent(TestCase):
             os.environ["PATH"] = ""
             codex_module._UI_CANDIDATE_PATHS = ()
 
-            server = _make_server()
-            events: list[dict[str, Any]] = []
-            lock = threading.Lock()
-
-            orig_broadcast = server.printer.broadcast
-
-            def capture(e: dict[str, Any]) -> None:
-                with lock:
-                    events.append(dict(e))
-                orig_broadcast(e)
-
-            server.printer.broadcast = capture  # type: ignore[assignment]
+            printer = CapturePrinter()
+            server = _make_server(printer)
 
             tab_id = "no-model-test-1"
             agent = ChatSorcarAgent("Sorcar")
@@ -117,19 +108,16 @@ class TestNoModelAvailableResultEvent(TestCase):
                 run_called = True
 
             agent.run = fake_run  # type: ignore[method-assign, assignment]
+            # Run on this thread, so the credentials are restored only
+            # once the run has ended.
             st = _register_tab_state("no-model-task-1", tab_id, agent)
+            try:
+                server._run_task({"type": "run", "prompt": "do something", "tabId": tab_id})
+            finally:
+                _unregister_state(st)
 
-            task_thread = threading.Thread(
-                target=server._run_task,
-                args=({"type": "run", "prompt": "do something", "tabId": tab_id},),
-                daemon=True,
-            )
-            task_thread.start()
-            task_thread.join(timeout=10)
-            _unregister_state(st)
-
-            with lock:
-                result_events = [e for e in events if e.get("type") == "result"]
+            events = printer.captured
+            result_events = printer.events_of_type("result")
 
             assert not run_called, "Agent's run() should not be called when no models available"
 
@@ -162,18 +150,8 @@ class TestNoModelAvailableResultEvent(TestCase):
         try:
             keys.ANTHROPIC_API_KEY = "test-key-for-model-check"
 
-            server = _make_server()
-            events: list[dict[str, Any]] = []
-            lock = threading.Lock()
-
-            orig_broadcast = server.printer.broadcast
-
-            def capture(e: dict[str, Any]) -> None:
-                with lock:
-                    events.append(dict(e))
-                orig_broadcast(e)
-
-            server.printer.broadcast = capture  # type: ignore[assignment]
+            printer = CapturePrinter()
+            server = _make_server(printer)
 
             tab_id = "model-ok-test-1"
             agent = ChatSorcarAgent("Sorcar")
@@ -186,8 +164,7 @@ class TestNoModelAvailableResultEvent(TestCase):
                 agent.total_tokens_used = 100
                 agent.budget_used = 0.01
                 agent.step_count = 1
-                printer = kwargs.get("printer", server.printer)
-                printer.print(
+                kwargs.get("printer", server.printer).print(
                     "success: true\nsummary: Done",
                     type="result",
                     total_tokens=100,
@@ -197,20 +174,14 @@ class TestNoModelAvailableResultEvent(TestCase):
 
             agent.run = fake_run  # type: ignore[method-assign, assignment]
             st = _register_tab_state("model-ok-task-1", tab_id, agent)
-
-            task_thread = threading.Thread(
-                target=server._run_task,
-                args=({"type": "run", "prompt": "test task", "tabId": tab_id},),
-                daemon=True,
-            )
-            task_thread.start()
-            task_thread.join(timeout=10)
-            _unregister_state(st)
+            try:
+                server._run_task({"type": "run", "prompt": "test task", "tabId": tab_id})
+            finally:
+                _unregister_state(st)
 
             assert run_called, "Agent's run() should be called when a model is available"
 
-            with lock:
-                result_events = [e for e in events if e.get("type") == "result"]
+            result_events = printer.events_of_type("result")
 
             assert len(result_events) >= 1
             no_model_results = [

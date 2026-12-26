@@ -30,30 +30,28 @@ import pytest
 
 from kiss.agents.sorcar import git_worktree
 from kiss.agents.sorcar.git_worktree import _git
+from kiss.tests.agents.sorcar.test_git_worktree_timeout import _running_in_group
 from kiss.tests.conftest import posix_only
 
-#: How long the stub git sleeps.  Long enough that a run which ignores
-#: the dialled-down budget is unambiguous, short enough that a failing
-#: run ends by itself instead of wedging the suite.
+#: How long the stub git and its grandchild sleep.  Long enough that a
+#: run which ignores the dialled-down budget is unambiguous, short
+#: enough that a failing run ends by itself instead of wedging the suite.
 _STUB_LIFETIME_SECONDS = 30
 
-#: How long the grandchild waits before recording that it survived.
-_GRANDCHILD_DELAY_SECONDS = 3
 
-
-def _install_forking_git(tmp_path: Path, marker: Path) -> Path:
+def _install_forking_git(tmp_path: Path) -> Path:
     """Install a stub ``git`` that forks a grandchild outliving a kill.
 
-    The stub backgrounds a second shell before sleeping itself.  That
+    The stub backgrounds a ``sleep`` before sleeping itself.  That
     grandchild inherits the caller's stdout/stderr pipes and is not a
     child of the spawned process, so killing the stub alone leaves it
     running — the situation a real credential helper or clean filter
-    creates.  It touches *marker* once it has outlived the timeout, so
-    a test can tell whether the process group really died.
+    creates.  Once the grandchild runs, the stub writes its process
+    group to the file named by ``$KISS_STUB_PGID_FILE``, so no path is
+    spliced into shell source.
 
     Args:
         tmp_path: Directory to create the stub ``bin`` folder in.
-        marker: Path the surviving grandchild creates.
 
     Returns:
         The directory to prepend to ``PATH``.
@@ -63,7 +61,8 @@ def _install_forking_git(tmp_path: Path, marker: Path) -> Path:
     stub = bin_dir / "git"
     stub.write_text(
         "#!/bin/sh\n"
-        f"sh -c 'sleep {_GRANDCHILD_DELAY_SECONDS}; touch \"{marker}\"' &\n"
+        f"sleep {_STUB_LIFETIME_SECONDS} &\n"
+        'ps -o pgid= -p $$ > "$KISS_STUB_PGID_FILE"\n'
         f"sleep {_STUB_LIFETIME_SECONDS}\n",
         encoding="utf-8",
     )
@@ -79,18 +78,23 @@ class TestGitRunnerKillsGrandchildren:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Nothing git spawned may outlive the timeout."""
-        marker = tmp_path / "grandchild-survived"
-        bin_dir = _install_forking_git(tmp_path, marker)
+        pgid_file = tmp_path / "stub-pgid"
+        bin_dir = _install_forking_git(tmp_path)
         monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        monkeypatch.setenv("KISS_STUB_PGID_FILE", str(pgid_file))
         saved = git_worktree._GIT_TIMEOUT_SECONDS
         git_worktree._GIT_TIMEOUT_SECONDS = 1.0
         try:
             start = time.monotonic()
             result = _git("add", "-A", cwd=str(tmp_path))
             elapsed = time.monotonic() - start
-            time.sleep(_GRANDCHILD_DELAY_SECONDS + 1)
         finally:
             git_worktree._GIT_TIMEOUT_SECONDS = saved
+        assert pgid_file.exists(), "the stub git never started its grandchild"
+        pgid = int(pgid_file.read_text())
+        deadline = time.monotonic() + 10
+        while (survivors := _running_in_group(pgid)) and time.monotonic() < deadline:
+            time.sleep(0.05)
 
         assert isinstance(result, subprocess.CompletedProcess)
         assert result.returncode == 124, (
@@ -100,8 +104,8 @@ class TestGitRunnerKillsGrandchildren:
         assert elapsed < _STUB_LIFETIME_SECONDS / 2, (
             f"_git ran for {elapsed:.1f}s against a 1s budget"
         )
-        assert not marker.exists(), (
-            "a process git spawned outlived the timeout: only the git "
+        assert not survivors, (
+            f"processes {survivors} git spawned outlived the timeout: only the git "
             "process itself was killed, so a credential helper or clean "
             "filter keeps running against the repo — and on Windows its "
             "hold on the inherited pipes blocks the caller forever"

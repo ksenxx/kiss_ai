@@ -36,13 +36,13 @@ from types import CodeType
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
+from kiss.agents.sorcar import chrome_bridge
 from kiss.server.commands import _CommandsMixin
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import Pause, Pauses, any_call
 
 
 def _is_free(lock: threading.RLock) -> bool:
@@ -81,16 +81,14 @@ class TestRecentWorkDirHelpers(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
         self.cfg = _IsolatedConfig()
         self.cfg.enter(self.tmpdir)
+        self.addCleanup(self.cfg.exit)
         self.dir_a = Path(self.tmpdir) / "a"
         self.dir_b = Path(self.tmpdir) / "b"
         self.dir_a.mkdir()
         self.dir_b.mkdir()
-
-    def tearDown(self) -> None:
-        self.cfg.exit()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _paths(self) -> list[str]:
         return [e["path"] for e in vc.recent_work_dirs()]
@@ -175,6 +173,12 @@ class TestRecentWorkDirHelpers(unittest.TestCase):
                 {"path": str(self.dir_a), "ts": 10.0},
             ],
         )
+        # Settings that a caller has just read hold the rows as the file
+        # does: they are listed from those, and the file is not read again.
+        stored = vc.load_config()
+        vc.CONFIG_PATH.unlink()
+        self.assertEqual(vc.recent_work_dirs(stored), rows)
+        self.assertEqual(vc.recent_work_dirs(), [])
 
     def test_huge_and_non_finite_timestamps_are_skipped(self) -> None:
         """``10**1000`` overflows ``float()``; ``1e309`` parses as
@@ -222,10 +226,14 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
     """``setWorkDir`` / ``saveConfig`` record, ``getConfig`` reports."""
 
     async def asyncSetUp(self) -> None:
+        # Each cleanup is registered as soon as its resource exists, so a
+        # failing setup undoes what it did; they run last-in first-out.
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.cfg = _IsolatedConfig()
         self.cfg.enter(self.tmpdir)
+        self.addCleanup(self.cfg.exit)
 
         self.dir_a = Path(self.tmpdir) / "ws_a"
         self.dir_b = Path(self.tmpdir) / "ws_b"
@@ -246,20 +254,17 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
         await self.server.start_async()
+        self.addAsyncCleanup(self.server.stop_async)
         self._writers: list[LocalWriter] = []
+        self.addAsyncCleanup(self._close_writers)
 
-    async def asyncTearDown(self) -> None:
+    async def _close_writers(self) -> None:
         for writer in self._writers:
             writer.close()
             try:
                 await writer.wait_closed()
             except Exception:
                 pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        self.cfg.exit()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect(
         self,
@@ -280,19 +285,18 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
         self,
         reader: LocalReader,
         predicate: Callable[[dict[str, Any]], bool],
-        max_events: int = 100,
-        timeout: float = 5.0,
     ) -> dict[str, Any]:
-        for _ in range(max_events):
-            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-            assert line, "local channel closed unexpectedly"
-            msg = json.loads(line.decode("utf-8"))
-            assert isinstance(msg, dict)
-            if predicate(msg):
-                return msg
-        raise AssertionError(
-            f"predicate never matched within {max_events} events",
-        )
+        # One deadline for the whole wait: a frame that does not match
+        # (a heartbeat) must not restart it.
+        async with asyncio.timeout(30.0):
+            for _ in range(100):
+                line = await reader.readline()
+                assert line, "local channel closed unexpectedly"
+                msg = json.loads(line.decode("utf-8"))
+                assert isinstance(msg, dict)
+                if predicate(msg):
+                    return msg
+        raise AssertionError("predicate never matched within 100 events")
 
     async def _recent_paths(
         self, reader: LocalReader, writer: LocalWriter,
@@ -336,7 +340,6 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
             writer_a, {"type": "setWorkDir", "workDir": str(self.dir_a)},
         )
         await self._wait_recorded(str(self.dir_a))
-        await asyncio.sleep(0.02)
         await self._send(
             writer_b, {"type": "setWorkDir", "workDir": str(self.dir_b)},
         )
@@ -353,7 +356,6 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
             [str(self.dir_b), str(self.dir_a)],
         )
 
-        await asyncio.sleep(0.02)
         await self._send(
             writer_c,
             {"type": "saveConfig", "config": {"work_dir": str(self.dir_a)}},
@@ -452,7 +454,6 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
         self.server._agent_server._handle_command(pick | {"workDir": root})
         await self._send(writer, pick | {"workDir": str(self.dir_a)})
         await self._wait_recorded(str(self.dir_a))
-        await asyncio.sleep(0.02)
         await self._send(writer, pick | {"workDir": str(self.dir_b)})
         await self._wait_recorded(str(self.dir_b))
 
@@ -516,7 +517,6 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
             writer, {"type": "setWorkDir", "workDir": str(self.dir_a)},
         )
         await self._wait_recorded(str(self.dir_a))
-        await asyncio.sleep(0.02)
         await self._send(
             writer, {"type": "setWorkDir", "workDir": str(self.dir_b)},
         )
@@ -547,7 +547,6 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
             writer, {"type": "setWorkDir", "workDir": str(self.dir_a)},
         )
         await self._wait_recorded(str(self.dir_a))
-        await asyncio.sleep(0.02)
         await self._send(
             writer, {"type": "setWorkDir", "workDir": str(self.dir_b)},
         )
@@ -728,3 +727,41 @@ class TestRecentWorkDirsOverLocalChannel(IsolatedAsyncioTestCase):
         self.assertEqual(self.server._agent_server.work_dir, stored()[0])
         adopted = [e["workDir"] for e in events if e["type"] == "workDirChanged"]
         self.assertEqual(adopted[-1:], [stored()[0]])
+
+    async def test_a_reply_holds_one_reading_of_the_settings(self) -> None:
+        """``getConfig`` read ``config.json`` three times for one reply (settings, voice
+        chat, folders), so its folders could be newer than its settings.  Held where it
+        lists the folders while something that is not this daemon writes the file, the
+        reply holds what was there before, whole, and the next one what is there now.
+        The handler waits on its own thread, under the locks of a save: another
+        connection is answered meanwhile."""
+        reader, writer = await self._connect()
+        reader_other, writer_other = await self._connect()
+        vc.save_config({"max_budget": 11})
+        vc.record_recent_work_dir(str(self.dir_a))
+        with Pause(vc.recent_work_dirs.__code__, any_call) as held:
+            await self._send(writer, {"type": "getConfig"})
+            self.assertTrue(await asyncio.to_thread(held.paused.wait, 10))
+            self.assertFalse(_is_free(_CommandsMixin._work_dir_lock))
+            vc.save_config({"max_budget": 22})
+            vc.record_recent_work_dir(str(self.dir_b))
+            await self._send(writer_other, {"type": "ping"})
+            await self._drain_until(reader_other, lambda m: m.get("type") == "pong")
+        self.assertFalse(held.expired, "the handler was held on the event loop")
+        await self._send(writer, {"type": "getConfig"})
+        replies = [
+            (await self._drain_until(reader, lambda m: m.get("type") == "configData"))["config"]
+            for _ in range(2)
+        ]
+        seen = [(r["max_budget"], [row["path"] for row in r["recent_work_dirs"]]) for r in replies]
+        self.assertEqual(seen, [(11, [str(self.dir_a)]), (22, [str(self.dir_b), str(self.dir_a)])])
+        # What the three readings gave (the chat was drawn for the first reply).
+        settings = vc.load_config()
+        settings.update(
+            voice_chat_id=vc.voice_chat_id(), recent_work_dirs=vc.recent_work_dirs(),
+            work_dir=self.server._agent_server.work_dir,
+            chrome_extension_dir=str(chrome_bridge.extension_dir()),
+        )
+        self.assertEqual(replies[1], settings)
+        self.assertEqual(replies[0]["voice_chat_id"], settings["voice_chat_id"])
+        self.assertTrue(settings["voice_chat_id"])

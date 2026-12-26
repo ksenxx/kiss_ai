@@ -47,9 +47,9 @@ from kiss.core.models.model_info import get_available_models
 from kiss.core.utils import finish
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
 from kiss.server.task_runner import contains_task_tags
+from kiss.tests.server.conftest import make_capturing_server
 
 
 def _clear_states(prefix: str) -> None:
@@ -86,18 +86,6 @@ class TestContainsTaskTags:
         assert not contains_task_tags("<task>never closed")
 
 
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]]]:
-    """A real :class:`AgentServer` whose broadcasts land in a list."""
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-
-    def capture(event: dict[str, Any]) -> None:
-        events.append(event)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    return server, events
-
-
 class TestSteeringMessageRouting:
     """``_cmd_append_user_message`` routes by ``<task>`` tags."""
 
@@ -120,7 +108,7 @@ class TestSteeringMessageRouting:
         return st
 
     def test_task_tagged_prompt_queues_tasks_not_steering(self) -> None:
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = self._active_state("route-1")
 
         server._cmd_append_user_message({
@@ -135,7 +123,7 @@ class TestSteeringMessageRouting:
         assert "<task>build it</task>" in echoes[0]["text"]
 
     def test_plain_prompt_still_steers(self) -> None:
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = self._active_state("route-2")
 
         server._cmd_append_user_message({
@@ -148,7 +136,7 @@ class TestSteeringMessageRouting:
 
     def test_non_server_owned_state_falls_back_to_steering(self) -> None:
         """A sub-agent state has no runner loop to drain queued tasks."""
-        server, _events = _make_server()
+        server, _events = make_capturing_server()
         st = self._active_state("route-3", server_owned=False)
 
         server._cmd_append_user_message({
@@ -160,7 +148,7 @@ class TestSteeringMessageRouting:
 
     def test_run_command_while_thread_installed_queues_tasks(self) -> None:
         """The S3-05 ``run``-while-running path routes the same way."""
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = self._active_state("route-4")
         # A created-but-unstarted thread counts as alive (S3-05).
         st.task_thread = threading.Thread(target=lambda: None, daemon=True)
@@ -175,7 +163,7 @@ class TestSteeringMessageRouting:
         assert [e for e in events if e.get("type") == "prompt"]
 
     def test_run_command_plain_prompt_still_steers(self) -> None:
-        server, _events = _make_server()
+        server, _events = make_capturing_server()
         st = self._active_state("route-5")
         st.task_thread = threading.Thread(target=lambda: None, daemon=True)
 
@@ -190,7 +178,7 @@ class TestSteeringMessageRouting:
         """After the run's last drain, a ``<task>`` message must not be
         queued (it would be echoed and then silently discarded by the
         end-of-run cleanup) — it takes the plain steering path."""
-        server, _events = _make_server()
+        server, _events = make_capturing_server()
         st = self._active_state("route-6")
         st.followup_queue_closed = True
 
@@ -210,7 +198,7 @@ class TestSteeringMessageRouting:
         The refusal names the message (``promptIds``), which is not
         among the prompts taken from the tab.
         """
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = self._active_state(f"route-late-{ending}")
         st.followup_queue_closed = True
         if ending == "launcher closed":
@@ -244,6 +232,9 @@ class _QueueScriptedAgent(ChatSorcarAgent):
     send a steering command through the real server dispatch (the same
     path the frontend takes while a task is running), so the test
     exercises the queue-then-drain flow exactly as production would.
+    It then reads the plain steering messages as the real agent's
+    pre-step hook does (into ``drained``): one left unread would be
+    re-run as a task of its own once this run ended.
     """
 
     def __init__(self) -> None:
@@ -256,6 +247,7 @@ class _QueueScriptedAgent(ChatSorcarAgent):
         self.steer_prompt: str = ""
         self.steer_attachments: list[dict[str, str]] = []
         self.raise_on_first: bool = False
+        self.drained: list[str] = []
 
     def run(self, *args: Any, **kwargs: Any) -> str:
         """Allocate a task row, optionally steer, return scripted result."""
@@ -275,22 +267,28 @@ class _QueueScriptedAgent(ChatSorcarAgent):
                     "prompt": self.steer_prompt,
                     "attachments": self.steer_attachments,
                 })
+                self.drained.extend(self._drain())
             if self.raise_on_first:
                 raise RuntimeError("scripted failure")
         return finish(True, summary_in_html=f"<p>done {prompt_template}</p>")
 
+    def _drain(self) -> list[str]:
+        """Read the tab's queued messages as the agent's pre-step hook does.
 
-class _CapturePrinter(JsonPrinter):
-    """Real printer subclass that records every broadcast event."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, Any]] = []
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        """Record *event*, then run the real record/persist path."""
-        self.events.append(dict(event))
-        super().broadcast(event)
+        The real agent's thread is bound to its task's key by its run;
+        this scripted one is bound to the tab's state key for the read.
+        """
+        assert self.server is not None
+        printer = self.server.printer
+        state = agent_state.find_by_tab(self.tab)
+        assert state is not None
+        before = printer.thread_binding()
+        printer.adopt_thread_binding(state.task_id)
+        try:
+            queued, _files = printer.drain_pending_user_messages()
+        finally:
+            printer.adopt_thread_binding(before)
+        return [str(message) for message in queued]
 
 
 def _run_with_steering(
@@ -313,8 +311,7 @@ def _run_with_steering(
     models = get_available_models()
     if not models:
         pytest.skip("no models configured in this environment")
-    printer = _CapturePrinter()
-    server = AgentServer(printer=printer)
+    server = AgentServer()
     agent = _QueueScriptedAgent()
     agent.server = server
     agent.tab = tab_id
@@ -474,8 +471,10 @@ class TestRunnerDrainsQueuedTasks:
         )
 
         assert agent.prompts == ["original task"]
-        # The plain message took the steering path; the run's cleanup
-        # then cleared the undrained entry (scripted agent never calls
-        # the pre-step drain).
+        # The plain message took the steering path and the run read it.
+        assert agent.drained == ["just a steering note"]
         assert state.queued_followup_tasks == []
         assert state.pending_user_messages == []
+        # Nothing was left to re-run: no other run started on the tab.
+        assert [s for s in agent_state.snapshot() if s.tab_id == state.tab_id] == [state]
+        assert state.task_thread is None

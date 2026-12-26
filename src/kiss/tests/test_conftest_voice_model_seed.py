@@ -18,9 +18,10 @@ from pathlib import Path
 import pytest
 
 from kiss.server import speech
-from kiss.tests.conftest import _seed_voice_models
+from kiss.tests.conftest import _seed_voice_models, posix_only
 
 
+@posix_only("creating a symlink needs no privilege")
 def test_real_cache_entries_are_linked_individually(tmp_path: Path) -> None:
     """Each model dir and archive becomes a symlink; lock files are skipped."""
     real_home = tmp_path / "real"
@@ -55,6 +56,7 @@ def test_real_cache_entries_are_linked_individually(tmp_path: Path) -> None:
     assert not (seeded / archive.name).is_symlink()
 
 
+@posix_only("creating a symlink needs no privilege")
 def test_relative_real_home_links_resolve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A relative pre-override ``KISS_HOME`` still yields working links."""
     monkeypatch.chdir(tmp_path)

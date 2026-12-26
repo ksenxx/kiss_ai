@@ -19,6 +19,7 @@ until the outer pytest timeout instead of returning.
 import _thread
 import ctypes
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -110,7 +111,8 @@ def _git_stopped_by(hook: Any, cwd: Path, alias: str = "!sleep 300", again: Any 
 def _running_in_group(pgid: int) -> list[str]:
     """The pids of the processes of group *pgid* that still run (zombies left out)."""
     listing = subprocess.run(
-        ["ps", "-A", "-o", "pgid=,stat=,pid="], capture_output=True, text=True, check=True,
+        ["ps", "-A", "-o", "pgid=,stat=,pid="],
+        capture_output=True, text=True, check=True, timeout=10,
     ).stdout
     rows = [line.split() for line in listing.splitlines()]
     return [row[2] for row in rows if row[0] == str(pgid) and not row[1].startswith("Z")]
@@ -241,6 +243,7 @@ class TestGitTimeout:
                 assert time.monotonic() < deadline, "git's group outlived the interrupted call"
                 time.sleep(0.05)
         finally:  # what the product left behind is not the next test's
+            # Unreaped, or with a member ps just listed, the group id is still git's.
             if git.returncode is None or _running_in_group(git.pid):
                 kill_process_tree(git)
                 git.wait(timeout=10)
@@ -263,13 +266,14 @@ class TestGitTimeout:
         code a Stop can cut, here it is one C call.)
         """
         seen: dict[str, Any] = {}
+        ready = tmp_path / "ready"
+        alias = f"alias.wait=!touch {shlex.quote(str(ready))}; sleep 20"
 
         def task() -> None:
-            start = time.monotonic()
             try:
-                _git("-c", "alias.wait=!sleep 20", "wait", cwd=tmp_path, input=given)
+                _git("-c", alias, "wait", cwd=tmp_path, input=given)
             except KeyboardInterrupt as stop:
-                seen["seconds"] = time.monotonic() - start
+                seen["stopped"] = time.monotonic()
                 held = next(
                     frame.f_locals for frame, _ in traceback.walk_tb(stop.__traceback__)
                     if frame.f_code is _git.__code__
@@ -278,15 +282,23 @@ class TestGitTimeout:
 
         thread = threading.Thread(target=task)
         thread.start()
-        time.sleep(1.0)  # git runs, the thread waits for it
-        ident = thread.ident
-        assert ident is not None
-        ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            ctypes.c_ulong(ident), ctypes.py_object(KeyboardInterrupt),
-        )
-        thread.join(60)
+        try:
+            deadline = time.monotonic() + 30
+            while not ready.exists():  # git's alias runs, the thread waits for it
+                assert thread.is_alive() and time.monotonic() < deadline, "git never started"
+                time.sleep(0.05)
+            ident = thread.ident
+            assert ident is not None
+            injected = time.monotonic()
+            assert ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_ulong(ident), ctypes.py_object(KeyboardInterrupt),
+            ) == 1
+        finally:  # a failed step leaves no worker behind: git ends within its 20 s sleep
+            thread.join(60)
+        assert not thread.is_alive(), "the worker outlived its git"
         assert seen, "the Stop never came out of _git"
-        assert seen["seconds"] < 5, f"the Stop waited {seen['seconds']:.1f}s for git"
+        waited = seen["stopped"] - injected
+        assert waited < 5, f"the Stop waited {waited:.1f}s for git"
         assert seen["git"].returncode is not None, "the interrupted call left git running"
         assert not _running_in_group(seen["git"].pid)
         assert (seen["stdin"] is None) == (given is None)

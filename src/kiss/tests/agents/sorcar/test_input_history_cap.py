@@ -16,16 +16,15 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 from kiss.tests.agents.sorcar.test_steer_inputs import (
     _input_history,
-    _redirect,
-    _restore,
     _set_steer_timestamp,
     _set_task_timestamp,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 class TestInputHistoryCap:
@@ -33,11 +32,10 @@ class TestInputHistoryCap:
 
     def setup_method(self) -> None:
         self.tmp = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmp)
+        self.saved = redirect_db(Path(self.tmp) / ".kiss")
 
     def teardown_method(self) -> None:
-        close_db()
-        _restore(self.saved)
+        restore_db(self.saved)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _add_tasks(self, count: int) -> None:

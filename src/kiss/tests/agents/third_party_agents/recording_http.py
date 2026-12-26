@@ -22,17 +22,56 @@ private copies that subclassed either base.
 
 from __future__ import annotations
 
+import errno
+import functools
 import json
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 from typing import Any, cast, overload
 from urllib.parse import parse_qs, urlsplit
 
-from kiss.agents.third_party_agents._backend_utils import ThreadedHTTPServer, stop_http_server
+from kiss.agents.third_party_agents._backend_utils import (
+    ThreadedHTTPServer,
+    _DeadlineReader,
+    stop_http_server,
+)
+from kiss.tests.server.pause import Pause
+
+
+def _receive(sock: socket.socket, deadline: float) -> bytes:
+    """Receive from *sock* once, waiting no longer than the monotonic *deadline* allows.
+
+    Every read of one answer gets what is left of one deadline, so a server
+    that keeps sending a byte now and then holds its reader no longer than
+    a silent one (a timeout set once starts again with every read).
+
+    Raises:
+        TimeoutError: The deadline has passed, or passes before a byte arrives.
+    """
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("the server did not end its answer in time")
+    sock.settimeout(left)
+    return sock.recv(4096)
+
+
+def _end_upload(sock: socket.socket) -> None:
+    """Close the sending side of *sock*.
+
+    Raises:
+        ConnectionResetError: The server had reset the connection (Linux
+            answers the shutdown of a reset connection with ``ENOTCONN``).
+    """
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError as error:
+        if error.errno != errno.ENOTCONN:
+            raise
+        raise ConnectionResetError(errno.ECONNRESET, "the server reset the connection") from error
 
 
 def raw_post(port: int, headers: str, path: str = "/", body: bytes = b"") -> tuple[int, bytes]:
@@ -54,46 +93,139 @@ def raw_post(port: int, headers: str, path: str = "/", body: bytes = b"") -> tup
 
     Returns:
         ``(status code, response body bytes)``.
+
+    Raises:
+        TimeoutError: The answer was not whole 10 seconds after the request was sent.
     """
     with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
         request = f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}Connection: close\r\n\r\n"
         # latin-1, as ``http.server`` decodes header lines: a non-ASCII
         # header value reaches the server as the one character written.
         sock.sendall(request.encode("latin-1") + body)
+        deadline = time.monotonic() + 10
         data = b""
-        while b"\r\n\r\n" not in data and (chunk := sock.recv(4096)):
+        while b"\r\n\r\n" not in data and (chunk := _receive(sock, deadline)):
             data += chunk
         head, _, payload = data.partition(b"\r\n\r\n")
         length = _response_content_length(head)
-        while len(payload) < length and (chunk := sock.recv(4096)):
+        while len(payload) < length and (chunk := _receive(sock, deadline)):
             payload += chunk
     return int(head.split(b" ", 2)[1]), payload[:length]
 
 
-def send_pieces(port: int, pieces: list[bytes], gap: float = 0.0) -> bytes:
+def send_pieces(
+    port: int, pieces: Iterable[bytes], gap: float = 0.0, timeout: float = 10.0
+) -> bytes:
     """Send *pieces* to a loopback server, one every *gap* seconds, then end the upload.
 
     Args:
         port: Loopback port of the server under test.
+        pieces: The raw bytes of one request, cut where the sender pauses
+            (an iterator may wait before it gives a piece or ends).
+        gap: Seconds waited after each piece.
+        timeout: Seconds the server has in all, from the end of the upload,
+            to answer and close the connection (and the limit of one send).
+
+    Returns:
+        What the server answered until it closed the connection; ``b""``
+        when it closed it with no answer, also while pieces were still sent.
+
+    Raises:
+        TimeoutError: The server had not closed the connection *timeout*
+            seconds after the upload ended, silent or still answering.
+    """
+    answer = b""
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        try:
+            for piece in pieces:
+                sock.sendall(piece)
+                time.sleep(gap)
+            _end_upload(sock)
+            deadline = time.monotonic() + timeout
+            while chunk := _receive(sock, deadline):
+                answer += chunk
+        except ConnectionError:  # the server closed the connection while it was written to
+            pass  # (a timeout is no close: it propagates)
+    return answer
+
+
+def _reads_from(
+    client: socket.socket, read: threading.Event, read_at: list[float], frame_locals: dict[str, Any]
+) -> bool:
+    """Note when the server reads *client*'s connection: a *matching* of :class:`Pause`."""
+    try:
+        if frame_locals["self"]._connection.getpeername() == client.getsockname():
+            read_at.append(time.monotonic())
+            read.set()
+    except OSError:  # a connection of another client, already gone
+        pass
+    return False
+
+
+def _longer(longest: float, since: float) -> tuple[float, float]:
+    """Return the longest pause so far with the one since *since*, and now."""
+    now = time.monotonic()
+    return max(longest, now - since), now
+
+
+def _trickle_once(port: int, pieces: list[bytes], gap: float) -> tuple[bytes, float]:
+    """Send *pieces* like :func:`send_pieces`, from the server's first read of the request on.
+
+    Returns the answer and the longest pause the server waited for a piece:
+    from its first read to the first send, between two sends, and from the
+    last send until it was done (or until the server closed the connection).
+    """
+    read = threading.Event()
+    read_at: list[float] = []
+    answer, longest = b"", 0.0
+    with socket.socket() as sock:
+        sock.settimeout(10)
+        # The first read of a request comes after its deadline is set.
+        hook = functools.partial(_reads_from, sock, read, read_at)
+        with Pause(_DeadlineReader.readinto.__code__, hook):
+            sock.connect(("127.0.0.1", port))
+            assert read.wait(10), "the server never read the request"
+        sent = read_at[0]
+        try:
+            for piece in pieces:
+                longest, sent = _longer(longest, sent)
+                sock.sendall(piece)
+                time.sleep(gap)
+            longest, sent = _longer(longest, sent)
+            _end_upload(sock)
+            deadline = time.monotonic() + 10
+            while chunk := _receive(sock, deadline):
+                answer += chunk
+        except ConnectionError:  # the server closed the connection while it was written to
+            longest, sent = _longer(longest, sent)  # (a timeout is no close: it propagates)
+    return answer, longest
+
+
+def trickle(port: int, pieces: list[bytes], idle_timeout: float, gap: float = 0.0) -> bytes:
+    """Send *pieces* to a ``DeadlineRequestHandler`` server once its request deadline runs.
+
+    The pieces go one every *gap* seconds from the server's first read of
+    the request, which comes after the deadline is set, so a request sent
+    over longer than the deadline is always sent past it.  A send in
+    which a pause between two pieces reached *idle_timeout* (the
+    server's timeout of one read) tests only that timeout: it is made
+    again, three times at most.
+
+    Args:
+        port: Loopback port of the server under test.
         pieces: The raw bytes of one request, cut where the sender pauses.
+        idle_timeout: The server's timeout of one read.
         gap: Seconds waited after each piece.
 
     Returns:
         What the server answered until it closed the connection; ``b""``
         when it closed it with no answer, also while pieces were still sent.
     """
-    answer = b""
-    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
-        try:
-            for piece in pieces:
-                sock.sendall(piece)
-                time.sleep(gap)
-            sock.shutdown(socket.SHUT_WR)
-            while chunk := sock.recv(4096):
-                answer += chunk
-        except OSError:  # the server closed the connection while it was written to
-            pass
-    return answer
+    for _attempt in range(3):
+        answer, longest = _trickle_once(port, pieces, gap)
+        if longest < idle_timeout:
+            return answer
+    raise AssertionError(f"a pause between two pieces reached {idle_timeout} s every time")
 
 
 def _response_content_length(head: bytes) -> int:
@@ -141,7 +273,11 @@ def start_serving(server: ThreadedHTTPServer) -> threading.Thread:
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        server.server_close()  # never served: nothing for stop_http_server to stop
+        raise
     return thread
 
 
@@ -351,11 +487,18 @@ class EyreHandler(RecordingHandler):
     """
 
     def _record(self) -> None:
-        """Record this request, body as text."""
+        """Record this request, body as text, also as this handler's own ``recorded``.
+
+        A handler answers from ``recorded``, never from the server's last
+        entry, which a concurrent request may have appended meanwhile.
+        """
         body = self._read_raw()
-        cast(RecordingServer, self.server).requests.append(
-            {"method": self.command, "path": self.path, "body": body.decode() if body else ""}
-        )
+        self.recorded = {
+            "method": self.command,
+            "path": self.path,
+            "body": body.decode() if body else "",
+        }
+        cast(RecordingServer, self.server).requests.append(self.recorded)
 
     def _eyre(self) -> bool:
         """Answer the request if it targets an Eyre endpoint; return whether it did."""

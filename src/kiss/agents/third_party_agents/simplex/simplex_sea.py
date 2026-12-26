@@ -8,8 +8,10 @@ Talks to a locally running ``simplex-chat`` CLI started with a WebSocket
 port (e.g. ``simplex-chat -p 5225``, giving ``ws://127.0.0.1:5225``).
 The client sends JSON frames ``{"corrId": "<n>", "cmd": "<command>"}``;
 the CLI replies with frames carrying the matching ``corrId`` and pushes
-unsolicited events (``newChatItems`` for inbound messages).  Stores config
-in ``$KISS_HOME/third_party_agents/simplex/config.json``.
+unsolicited events (``newChatItems`` for inbound messages).  A contact's
+chat is named by its display name, a group's by ``#`` and its display
+name, as in the CLI's own commands.  Stores config in
+``$KISS_HOME/third_party_agents/simplex/config.json``.
 
 Usage::
 
@@ -21,9 +23,11 @@ from __future__ import annotations
 
 import json
 import logging
+import socket
 import sys
 import threading
 import time
+import weakref
 from contextlib import suppress
 from operator import methodcaller
 from typing import Any
@@ -115,6 +119,11 @@ def _resp_of(frame: dict[str, Any]) -> dict[str, Any]:
     return resp
 
 
+def _failed(frame: dict[str, Any]) -> bool:
+    """Return whether *frame* answers a command with the CLI's command error."""
+    return "chatCmdError" in str(_resp_of(frame).get("type", ""))
+
+
 def _find_address(obj: Any) -> str:
     """Recursively find a SimpleX contact address string in a response.
 
@@ -161,10 +170,42 @@ def _keep(messages: list[dict[str, Any]], sign_in: str | None) -> None:
         sign_in: The :func:`.sign_in_id` of the configuration that named
             the CLI that sent them.
     """
-    if messages:
+    if not messages:
+        return
+    try:
         with suppress(AccountDeletedError), account_inbox(_config, sign_in) as inbox:
             inbox += messages
             trim_inbox(_config, inbox, _MAX_KEPT, methodcaller("get", "channel_id"))
+    except OSError:  # the outcome of the command that read them stands
+        logger.warning("Could not keep %d SimpleX message(s)", len(messages), exc_info=True)
+
+
+def _shut_down(ws: Any) -> None:
+    """Shut down the socket of *ws*, which ends a write blocked on it.
+
+    On Windows the socket is closed as well: Winsock's ``shutdown`` ends
+    no call blocked on the socket in another thread, closing it does.
+    """
+    with suppress(OSError):  # the socket was closed already
+        ws.socket.shutdown(socket.SHUT_RDWR)
+        if sys.platform == "win32":  # pragma: no cover — Windows-only branch
+            ws.socket.close()
+
+
+def _with_group_id(msg: dict[str, Any]) -> dict[str, Any]:
+    """Return *msg* with the ``#`` group id, for a group message kept without it."""
+    channel = str(msg.get("channel_id", ""))
+    if msg.get("direction") != "groupRcv" or channel.startswith("#"):
+        return msg
+    return {**msg, "channel_id": f"#{channel}"}
+
+
+def _close_quietly(ws: Any) -> None:
+    """Close the WebSocket *ws*, logging a failure instead of raising it."""
+    try:
+        ws.close()
+    except Exception:
+        logger.debug("SimpleX close failed", exc_info=True)
 
 
 class SimpleXChannelBackend(InboxBackend):
@@ -183,6 +224,8 @@ class SimpleXChannelBackend(InboxBackend):
     def __init__(self) -> None:
         self._ws_url: str = ""
         self._ws: Any = None
+        # Closes ``_ws`` when called, or when the backend is collected.
+        self._closer: Any = None
         self._corr_id: int = 0
         # Held to open the socket, for every send and receive on it, to
         # close it and to change the endpoint: one command at a time.
@@ -191,8 +234,9 @@ class SimpleXChannelBackend(InboxBackend):
 
     def connect(self) -> bool:
         """Load SimpleX config and open the WebSocket connection."""
-        sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
-        cfg = _config.load()
+        with sign_in_change(_config):  # the id and the config of one sign-in
+            sign_in = sign_in_id(_config)
+            cfg = _config.load()
         if not cfg:  # pragma: no branch
             self._connection_info = "No SimpleX Chat config found."
             return False
@@ -230,16 +274,16 @@ class SimpleXChannelBackend(InboxBackend):
             if not self._ws_url:
                 raise RuntimeError("SimpleX Chat not configured (no ws_url).")
             self._ws = ws_connect(self._ws_url, open_timeout=10)
+            # A toolset is dropped without a disconnect: the socket and its
+            # threads go with the backend.
+            self._closer = weakref.finalize(self, _close_quietly, self._ws)
             self._connection_info = f"Connected to simplex-chat at {self._ws_url}"
         return self._ws
 
     def _close(self) -> None:
         """Close the WebSocket if one is open; ``_io_lock`` is held."""
         if self._ws is not None:
-            try:
-                self._ws.close()
-            except Exception:
-                logger.debug("SimpleX close failed", exc_info=True)
+            self._closer()
             self._ws = None
 
     def _received(self, frame: dict[str, Any]) -> list[dict[str, Any]]:
@@ -277,7 +321,8 @@ class SimpleXChannelBackend(InboxBackend):
             return None
         chat_info = entry.get("chatInfo") or {}
         if direction == "groupRcv":
-            channel = str((chat_info.get("groupInfo") or {}).get("localDisplayName", ""))
+            group = str((chat_info.get("groupInfo") or {}).get("localDisplayName", ""))
+            channel = f"#{group}"
             user = str((chat_dir.get("groupMember") or {}).get("localDisplayName", ""))
         else:
             channel = str((chat_info.get("contact") or {}).get("localDisplayName", ""))
@@ -310,7 +355,8 @@ class SimpleXChannelBackend(InboxBackend):
             The full response frame.
 
         Raises:
-            RuntimeError: If no ws_url is configured, the connection drops,
+            RuntimeError: If no ws_url is configured, the connection drops
+                (a write the CLI does not take within *timeout* drops it),
                 or the response does not arrive within *timeout*.
             Exception: If the connection cannot be opened.
         """
@@ -319,9 +365,16 @@ class SimpleXChannelBackend(InboxBackend):
             ws = self._socket()
             self._corr_id += 1
             corr_id = str(self._corr_id)
-            ws.send(json.dumps({"corrId": corr_id, "cmd": cmd}))
             deadline = time.monotonic() + timeout
+            # A write the CLI does not take by the deadline is ended by
+            # shutting the socket down: websockets then closes the connection.
+            guard = threading.Timer(timeout, _shut_down, args=(ws,))
+            guard.start()
             try:
+                try:
+                    ws.send(json.dumps({"corrId": corr_id, "cmd": cmd}))
+                finally:
+                    guard.cancel()
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -335,7 +388,7 @@ class SimpleXChannelBackend(InboxBackend):
             except TimeoutError:
                 raise RuntimeError(f"SimpleX response timeout for command: {cmd!r}") from None
             except ConnectionClosed as e:
-                self._ws = None
+                self._close()
                 raise RuntimeError(f"SimpleX connection closed: {e}") from e
             finally:
                 _keep(received, self._sign_in)
@@ -364,7 +417,7 @@ class SimpleXChannelBackend(InboxBackend):
             except TimeoutError:
                 pass
             except ConnectionClosed:
-                self._ws = None
+                self._close()
             finally:
                 _keep(received, self._sign_in)
 
@@ -395,7 +448,8 @@ class SimpleXChannelBackend(InboxBackend):
         (:meth:`.InboxBackend.poll_messages`).
 
         Args:
-            channel_id: Contact or group display name filter ("" for all).
+            channel_id: Contact display name or ``#`` and a group's
+                display name, the chat filter ("" for all).
             oldest: Opaque cursor, returned unchanged.
             limit: Maximum number of messages to return.
 
@@ -403,7 +457,46 @@ class SimpleXChannelBackend(InboxBackend):
             Tuple of (normalized message dicts, unchanged cursor).
         """
         self._pump_events()
+        if channel_id.startswith("#"):  # a group message may be kept without the ``#``
+            with account_inbox(_config, self._sign_in) as inbox:
+                inbox[:] = [_with_group_id(msg) for msg in inbox]
         return super().poll_messages(channel_id, oldest, limit)
+
+    def find_channel(self, name: str) -> str | None:
+        """Return the chat id *name* names, ``#`` and the name for a bare group name.
+
+        A bare name that is no contact of the CLI can only name a group
+        (chat ids of groups had no ``#`` before).
+
+        Args:
+            name: Contact display name, or a group's display name with or
+                without ``#``.
+
+        Returns:
+            The chat id, or ``None`` if *name* is empty.
+
+        Raises:
+            RuntimeError: If the contacts cannot be listed.
+        """
+        if not name or name.startswith("#"):
+            return name or None
+        return name if name in self._contact_names() else f"#{name}"
+
+    def _contact_names(self) -> list[str]:
+        """Return the display names of the CLI's contacts.
+
+        Raises:
+            RuntimeError: If the CLI cannot be asked or answers with an error.
+        """
+        frame = self._send_cmd("/contacts")
+        if _failed(frame):
+            raise RuntimeError(f"SimpleX contacts failed: {json.dumps(_resp_of(frame))[:500]}")
+        resp = _resp_of(frame)
+        return [
+            str(c.get("localDisplayName", ""))
+            for c in resp.get("contacts", [])
+            if isinstance(c, dict)
+        ]
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a text message to a contact or group.
@@ -411,16 +504,22 @@ class SimpleXChannelBackend(InboxBackend):
         SimpleX chats have no threading, so ``thread_ts`` is ignored.
 
         Args:
-            channel_id: Contact or group display name.
+            channel_id: Contact display name, or ``#`` and a group's
+                display name.
             text: Message text.
             thread_ts: Ignored.
 
         Raises:
             RuntimeError: If the CLI reports a command error.
         """
-        frame = self._send_cmd(f"@'{channel_id}' {text}")
-        rtype = str(_resp_of(frame).get("type", ""))
-        if "chatCmdError" in rtype:
+        if channel_id.startswith("#"):
+            frame = self._send_cmd(f"#'{channel_id[1:]}' {text}")
+        else:
+            frame = self._send_cmd(f"@'{channel_id}' {text}")
+            if _failed(frame) and channel_id not in self._contact_names():
+                # A group's reply recorded before group ids had the ``#``.
+                frame = self._send_cmd(f"#'{channel_id}' {text}")
+        if _failed(frame):
             raise RuntimeError(f"SimpleX send failed: {json.dumps(_resp_of(frame))[:500]}")
 
     def is_from_bot(self, msg: dict[str, Any]) -> bool:
@@ -444,7 +543,8 @@ class SimpleXChannelBackend(InboxBackend):
         """Send a text message to a SimpleX contact or group.
 
         Args:
-            contact: Contact or group display name (e.g. "alice").
+            contact: Contact display name (e.g. "alice"), or ``#`` and a
+                group's display name (e.g. "#team").
             text: Message text.
 
         Returns:
@@ -463,13 +563,7 @@ class SimpleXChannelBackend(InboxBackend):
             JSON string with ok status and a list of contact display names.
         """
         try:
-            resp = _resp_of(self._send_cmd("/contacts"))
-            contacts = [
-                str(c.get("localDisplayName", ""))
-                for c in resp.get("contacts", [])
-                if isinstance(c, dict)
-            ]
-            return json.dumps({"ok": True, "contacts": contacts})
+            return json.dumps({"ok": True, "contacts": self._contact_names()})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -483,12 +577,12 @@ class SimpleXChannelBackend(InboxBackend):
             JSON string with ok status and the contact address.
         """
         try:
-            resp = _resp_of(self._send_cmd("/address"))
-            if "chatCmdError" in str(resp.get("type", "")):
-                resp = _resp_of(self._send_cmd("/show_address"))
-                if "chatCmdError" in str(resp.get("type", "")):
-                    return json.dumps({"ok": False, "error": json.dumps(resp)[:500]})
-            address = _find_address(resp)
+            frame = self._send_cmd("/address")
+            if _failed(frame):
+                frame = self._send_cmd("/show_address")
+                if _failed(frame):
+                    return json.dumps({"ok": False, "error": json.dumps(_resp_of(frame))[:500]})
+            address = _find_address(_resp_of(frame))
             if not address:
                 return json.dumps({"ok": False, "error": "No address in response."})
             return json.dumps({"ok": True, "address": address})
@@ -501,9 +595,9 @@ class SimpleXAgent(BaseChannelAgent):
 
     channel_system_prompt = (
         "You are chatting via SimpleX Chat through a local simplex-chat CLI. "
-        "Contacts and groups are addressed by display name. Messages are "
-        "plain text; there is no threading, no reactions, and no file upload "
-        "through these tools."
+        "Contacts are addressed by display name (alice), groups by # and "
+        "display name (#team). Messages are plain text; there is no "
+        "threading, no reactions, and no file upload through these tools."
     )
 
     def __init__(self) -> None:

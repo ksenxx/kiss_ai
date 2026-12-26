@@ -33,6 +33,7 @@
 'use strict';
 
 const assert = require('assert');
+const path = require('path');
 const {
   makePage,
   send,
@@ -78,20 +79,17 @@ function imgs(win, sel) {
   return Array.from(win.document.querySelectorAll(sel + ' img'));
 }
 
-function pngReply(req, extra) {
-  return Object.assign(
-    {
-      type: 'fileContent',
-      path: '/ws/proj/' + req.path,
-      name: req.path.split('/').pop(),
-      tabId: req.tabId,
-      token: req.token,
-      binary: true,
-      mime: 'image/png',
-      base64: PNG,
-    },
-    extra || {},
-  );
+function pngReply(req) {
+  return {
+    type: 'fileContent',
+    path: path.posix.resolve(req.workDir, req.path),
+    name: req.path.split('/').pop(),
+    tabId: req.tabId,
+    token: req.token,
+    binary: true,
+    mime: 'image/png',
+    base64: PNG,
+  };
 }
 
 function testResultPanel() {
@@ -279,22 +277,23 @@ function testOtherPanels() {
     text: '<p><img src="tmp/answer.png" alt="ans"></p>',
     success: true,
   });
+  // A prompt is shown as it was sent: the picture it names stays text.
   send(win, {type: 'prompt', tabId: tab, text: '![shot](tmp/prompt.png)'});
   send(win, {type: 'text_delta', tabId: tab, text: '![t](tmp/text.png)'});
   send(win, {type: 'text_end', tabId: tab});
   const reqs = imageRequests(posted);
   assert.deepStrictEqual(
     reqs.map(r => r.path).sort(),
-    ['tmp/answer.png', 'tmp/prompt.png', 'tmp/text.png'],
-    'answer, prompt and streamed-text panels request their pictures',
+    ['tmp/answer.png', 'tmp/text.png'],
+    'the answer and the streamed text request their pictures, a prompt none',
   );
   for (const req of reqs) send(win, pngReply(req));
   const loaded = imgs(win, '#output').filter(
     i => i.src === 'data:image/png;base64,' + PNG,
   );
-  assert.strictEqual(loaded.length, 3, 'every panel shows its picture');
+  assert.strictEqual(loaded.length, 2, 'both panels show their picture');
   assert.strictEqual(contentTabs(win).length, 0);
-  console.log('  ok - answer, prompt and text panels load their pictures');
+  console.log('  ok - answer and text panels load their pictures');
   win.close();
 }
 
@@ -510,17 +509,28 @@ function testEdgeCases() {
   });
   const waiting = frameOf(win);
   assert.strictEqual(waiting.srcdoc, '');
+  const stale = imageRequests(posted).filter(
+    r => r.path === 'tmp/late.png' || r.path === '/ws/proj/reports/never.png',
+  );
+  assert.deepStrictEqual(
+    stale.map(r => r.path),
+    ['tmp/late.png', '/ws/proj/reports/never.png'],
+  );
   send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
   assert.ok(late.classList.contains('inline-img-missing'));
   assert.ok(waiting.srcdoc.includes('src="never.png"'), 'preview rendered');
+  const fallback = waiting.srcdoc;
   const before = imageRequests(posted).length;
   const tabsBefore = contentTabs(win).length;
   const activeBefore = win._testApi.getActiveTabId();
-  send(win, pngReply(imageRequests(posted).pop()));
+  // Both replies arrive after the drop: each request was forgotten, so
+  // neither the picture nor the rendered preview changes, and the
+  // stale replies open no tab and leave the user where they are (A33-1).
+  stale.forEach(r => send(win, pngReply(r)));
+  assert.strictEqual(waiting.srcdoc, fallback, 'BUG: stale reply re-rendered');
+  assert.strictEqual(late.getAttribute('src'), null, 'BUG: stale reply shown');
   assert.ok(late.classList.contains('inline-img-missing'), 'reply forgotten');
   assert.strictEqual(imageRequests(posted).length, before);
-  // The stale reply is a picture nobody awaits any more: it opens no
-  // tab and leaves the user where they are (A33-1).
   assert.strictEqual(
     contentTabs(win).length,
     tabsBefore,

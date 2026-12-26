@@ -37,8 +37,12 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -50,16 +54,15 @@ from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import STEP_INTERRUPTED_NOTE, KISSAgent
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.server import agent_state, commands
+from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import owed_files, prompt_ids_of
 from kiss.server.server import AgentServer
 from kiss.server.web_server import WebPrinter
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.persistence_helpers import keep_leftover_worker
+from kiss.tests.server.conftest import _runs, join_run_workers
 from kiss.tests.server.parallel_agent_harness import tool_call_response
-from kiss.tests.server.test_audit1101_v6_queued_prompt_attribution import (
-    DEADLINE_S,
-    _EntryGate,
-    _finish_gated,
-)
+from kiss.tests.server.pause import Pause, Pauses, on_thread
 from kiss.tests.server.test_sent_file_previews import _Daemon, _page_shows
 from kiss.tests.server.test_subagent_prompt_inject_stop import (
     _Harness,
@@ -67,6 +70,42 @@ from kiss.tests.server.test_subagent_prompt_inject_stop import (
 )
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+DEADLINE_S = 15.0
+
+# The two tests of TestQueuedEchoAndSettle's leftover-worker scenario.
+_LEFTOVER_TESTS = '''
+import threading
+
+import pytest
+
+from kiss.agents.sorcar import persistence
+from kiss.server import agent_state
+from kiss.tests.persistence_helpers import keep_leftover_worker
+from kiss.tests.server.test_subagent_prompt_inject_stop import isolated_db  # noqa: F401
+
+seen = {}
+release = threading.Event()
+
+
+def admit_late():
+    release.wait(30)
+    seen["late"] = persistence._DB_PATH
+    agent_state.register(agent_state.AgentState("late-admission"))
+
+
+@pytest.mark.usefixtures("isolated_db")
+def test_leaves_a_worker():
+    seen["own"] = persistence._DB_PATH
+    worker = threading.Thread(target=admit_late, daemon=True)
+    worker.start()
+    keep_leftover_worker(worker)
+    threading.Timer(1.0, release.set).start()
+
+
+def test_after_it():
+    assert seen["late"] == seen["own"] != persistence._DB_PATH
+    assert agent_state.get("late-admission") is None
+'''
 
 
 def _steer(h: _Harness, text: str, prompt_id: str = "", **extra: Any) -> None:
@@ -125,6 +164,45 @@ class _Heard(WebPrinter):
         super().broadcast(event)
 
 
+def _type_before_the_row(server: AgentServer, printer: _Heard, state: AgentState) -> None:
+    """Type a message into tab ``t-start`` before its run has a row; delete and edit them.
+
+    *state* is the admitted run's, its worker held at ``_run_task``;
+    "before the announcement" was typed while its dispatch was held.
+    """
+    _steer_tab(server, "t-start", "before the row", "p-2")
+    for text in ("before the announcement", "before the row"):
+        echo = _echo(printer.heard, text)
+        assert echo.get("queued") is True, f"no buttons on {text!r}: {echo}"
+        assert "taskId" not in echo
+    # Such a message is deleted like any other; the durable echo
+    # the run owed it goes with it, and its tab is told.
+    server._handle_command({
+        "type": "deleteSteerMessage", "tabId": "t-start", "promptIds": ["p-1"],
+    })
+    assert state.pending_user_messages == ["before the row"]
+    assert state.unattributed_prompt_echoes == ["before the row"]
+    settled = _events(printer.heard, "steer_settled")
+    assert [(e["promptIds"], e.get("deleted"), e.get("tabId")) for e in settled] == [
+        (["p-1"], True, "t-start"),
+    ]
+    # And edited like any other: the echo the run owes it reads
+    # the new text, and its tab is told.
+    server._handle_command({
+        "type": "editSteerMessage", "tabId": "t-start", "promptIds": ["p-2"],
+        "text": "before the row, reworded",
+    })
+    assert state.pending_user_messages == ["before the row, reworded"]
+    [owed] = state.unattributed_prompt_echoes
+    assert (str(owed), prompt_ids_of(owed), owed_files(owed)) == (
+        "before the row, reworded", ["p-2"], [],
+    )
+    edited = _events(printer.heard, "steer_edited")
+    assert [(e["promptIds"], e["text"], e.get("tabId"), "taskId" in e) for e in edited] == [
+        (["p-2"], "before the row, reworded", "t-start", False),
+    ]
+
+
 @pytest.mark.usefixtures("isolated_db")
 class TestQueuedEchoAndSettle:
     def test_waiting_message_is_flagged_and_settled_by_the_drain(self) -> None:
@@ -160,8 +238,8 @@ class TestQueuedEchoAndSettle:
     ) -> None:
         """Typed before the run announced itself, or before its task has a row.
 
-        The real ``_cmd_run``, parked by a profile hook (which replaces
-        no code) where each of the two messages is typed: its dispatch
+        The real ``_cmd_run``, parked by a ``Pause`` (which replaces no
+        code) where each of the two messages is typed: its dispatch
         before the run is announced, its worker before the task's row.
         """
         printer = _Heard()
@@ -170,59 +248,69 @@ class TestQueuedEchoAndSettle:
             "type": "run", "tabId": "t-start", "chatId": "", "prompt": "the task",
             "workDir": str(tmp_path), "seaPath": str(tmp_path / "does-not-exist.py"),
         }
-        announcing = _EntryGate(server._registry_update_tab.__func__.__code__)  # type: ignore[attr-defined]
-        starting = _EntryGate(server._run_task.__func__.__code__)  # type: ignore[attr-defined]
-        threading.setprofile(announcing)
+        earlier = set(threading.enumerate())
         dispatch = threading.Thread(target=server._cmd_run, args=(cmd,), daemon=True)
+        announcing = Pause(
+            server._registry_update_tab.__func__.__code__,  # type: ignore[attr-defined]
+            partial(on_thread, dispatch),
+        )
+        starting = Pause(
+            server._run_task.__func__.__code__, partial(_runs, cmd),  # type: ignore[attr-defined]
+        )
         try:
-            dispatch.start()
-            assert announcing.entered.wait(DEADLINE_S), "the dispatch never published the tab"
-            threading.setprofile(starting)
-            _steer_tab(server, "t-start", "before the announcement", "p-1")
-            assert not _events(printer.heard, "prompt"), "the announcement echoes it"
-            announcing.release.set()
-            assert starting.entered.wait(DEADLINE_S), "the worker never reached _run_task"
+            with Pauses(announcing, starting):
+                try:
+                    dispatch.start()
+                    assert announcing.paused.wait(DEADLINE_S), "the dispatch never published it"
+                    _steer_tab(server, "t-start", "before the announcement", "p-1")
+                    assert not _events(printer.heard, "prompt"), "the announcement echoes it"
+                    announcing.release()
+                    assert starting.paused.wait(DEADLINE_S), "the worker never reached _run_task"
+                    dispatch.join(DEADLINE_S)
+                    assert not dispatch.is_alive() and not announcing.expired
+                    state = agent_state.agent_states[cmd["_state_key"]]
+                    _type_before_the_row(server, printer, state)
+                    assert not starting.expired, "the worker went on before the test ended"
+                finally:
+                    # As the daemon's shutdown does: a dispatch the gates
+                    # still hold (or that is late to them) admits no worker
+                    # once they open.
+                    with server._state_lock:
+                        server._shutdown_stopping = True
+                    # Stop the parked run: its waiting message starts no run of its own.
+                    admitted = agent_state.get(cmd.get("_state_key", ""))
+                    if admitted is not None and admitted.stop_event is not None:
+                        admitted.stop_event.set()
         finally:
-            threading.setprofile(None)
-            announcing.release.set()
-        dispatch.join(DEADLINE_S)
-        state = agent_state.agent_states[cmd["_state_key"]]
-        try:
-            _steer_tab(server, "t-start", "before the row", "p-2")
-            for text in ("before the announcement", "before the row"):
-                echo = _echo(printer.heard, text)
-                assert echo.get("queued") is True, f"no buttons on {text!r}: {echo}"
-                assert "taskId" not in echo
-            # Such a message is deleted like any other; the durable echo
-            # the run owed it goes with it, and its tab is told.
-            server._handle_command({
-                "type": "deleteSteerMessage", "tabId": "t-start", "promptIds": ["p-1"],
-            })
-            assert state.pending_user_messages == ["before the row"]
-            assert state.unattributed_prompt_echoes == ["before the row"]
-            settled = _events(printer.heard, "steer_settled")
-            assert [(e["promptIds"], e.get("deleted"), e.get("tabId")) for e in settled] == [
-                (["p-1"], True, "t-start"),
-            ]
-            # And edited like any other: the echo the run owes it reads
-            # the new text, and its tab is told.
-            server._handle_command({
-                "type": "editSteerMessage", "tabId": "t-start", "promptIds": ["p-2"],
-                "text": "before the row, reworded",
-            })
-            assert state.pending_user_messages == ["before the row, reworded"]
-            [owed] = state.unattributed_prompt_echoes
-            assert (str(owed), prompt_ids_of(owed), owed_files(owed)) == (
-                "before the row, reworded", ["p-2"], [],
-            )
-            edited = _events(printer.heard, "steer_edited")
-            assert [(e["promptIds"], e["text"], e.get("tabId"), "taskId" in e) for e in edited] == [
-                (["p-2"], "before the row, reworded", "t-start", False),
-            ]
-        finally:
-            _finish_gated(starting, state)
-            for leftover in agent_state.snapshot():
-                agent_state.unregister(leftover.task_id, leftover)
+            if dispatch.ident is not None:
+                dispatch.join(DEADLINE_S)
+                if dispatch.is_alive():
+                    # The test's database and registry (isolated_db) are
+                    # kept, and its late admission removed, once it has ended.
+                    keep_leftover_worker(dispatch)
+            join_run_workers(earlier, timeout=DEADLINE_S)
+        assert not dispatch.is_alive()
+
+    def test_a_dispatch_left_running_keeps_its_database_and_registry(
+        self, tmp_path: Path,
+    ) -> None:
+        """``isolated_db`` is retired only once a worker its test left has ended.
+
+        Two tests run in a pytest of their own: the first leaves a worker,
+        held on an event, that later reads the database path and admits a
+        state; the second, once it has ended, sees that the worker wrote to
+        the first test's database and that its admission was removed.
+        """
+        tests = tmp_path / "test_leftover.py"
+        tests.write_text(_LEFTOVER_TESTS)
+        env = {**os.environ, "KISS_HOME": str(tmp_path / "home")}
+        done = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+             "-p", "kiss.tests.conftest", "-p", "kiss.tests.server.conftest", str(tests)],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert "2 passed" in done.stdout, done.stdout
 
     def test_follow_up_task_is_not_a_waiting_message(self) -> None:
         """A ``<task>`` message is a later task of its own, not steering."""
@@ -409,24 +497,42 @@ class _Loop:
 
     Its model is the scripted local Messages server at *url* and its
     pre-step hook the parent agent's own drain of the task's queue,
-    after *before_drain* when given.
+    after *before_drain* when given.  The loop runs for the ``with``
+    block; leaving it lets a reply held on *hold* and a waiting tool
+    go, joins the loop (20 s) and raises what the loop raised.
     """
 
     def __init__(
         self, h: _Harness, monkeypatch: pytest.MonkeyPatch, url: str, before_drain: Any = None,
+        hold: threading.Event | None = None,
     ) -> None:
         monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
         monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "local")
         self.h = h
         self.before_drain = before_drain
+        self.hold = hold
         self.waiting = threading.Event()
+        self.ending = threading.Event()
+        self.errors: list[BaseException] = []
         self.marks: list[str] = []
         self.agent = KISSAgent("forced")
         self.agent.pre_step_hook = self.read_queue
         h.parent.printer = h.printer
         self.thread = threading.Thread(target=self.run, daemon=True)
         h.parent_state.task_thread = self.thread
+
+    def __enter__(self) -> _Loop:
         self.thread.start()
+        return self
+
+    def __exit__(self, exc_type: object, *_exc: object) -> None:
+        self.ending.set()
+        if self.hold is not None:
+            self.hold.set()
+        self.thread.join(20)
+        assert not self.thread.is_alive(), "the agent loop did not end"
+        if self.errors and exc_type is None:
+            raise self.errors[0]
 
     def read_queue(self, model: Any) -> None:
         """The pre-step hook."""
@@ -437,7 +543,7 @@ class _Loop:
     def wait_tool(self) -> str:
         """Wait for a minute, as a long command does."""
         self.waiting.set()
-        tool_interrupt.wait_interruptible(threading.Event(), 60)
+        tool_interrupt.wait_interruptible(self.ending, 60)
         return "waited"
 
     def mark(self, note: str) -> str:
@@ -450,16 +556,19 @@ class _Loop:
         return "marked"
 
     def run(self) -> None:
-        """The thread's body: the run, as the parent task."""
+        """The thread's body: the run, as the parent task, with what it raised kept."""
         self.h.printer._thread_local.task_id = self.h.parent_task_id
-        self.agent.run(
-            model_name=anthropic_server.MODEL,
-            prompt_template="Wait, leave a mark, then finish.",
-            tools=[self.wait_tool, self.mark],
-            max_steps=5,
-            max_budget=50.0,
-            verbose=False,
-        )
+        try:
+            self.agent.run(
+                model_name=anthropic_server.MODEL,
+                prompt_template="Wait, leave a mark, then finish.",
+                tools=[self.wait_tool, self.mark],
+                max_steps=5,
+                max_budget=50.0,
+                verbose=False,
+            )
+        except BaseException as exc:  # noqa: BLE001 - raised in the test's thread
+            self.errors.append(exc)
 
 
 _FINISH = anthropic_server.tool_use_message("finish", {"result": "<p>done</p>"}, 21_000, "toolu_9")
@@ -482,20 +591,21 @@ class TestForceSteerMessage:
         first = anthropic_server.tool_use_message("wait_tool", {}, 20_000, "toolu_1")
         then = anthropic_server.tool_use_message("mark", {"note": "after"}, 0, "toolu_2")
         script = [{**first, "then": [then], **({"hold": hold} if thinking else {})}, _FINISH]
-        with anthropic_server.serve(script) as (url, requests):
-            loop = _Loop(h, monkeypatch, url)
-            try:
-                if thinking:
-                    while not _streamed(requests):
-                        assert loop.thread.is_alive()
-                        time.sleep(0.01)
-                else:
-                    assert loop.waiting.wait(20)
-                _steer(h, "look at this first", "p-1")
-                h.server._handle_command(dict(_FORCE))
-                loop.thread.join(20)
-            finally:
-                hold.set()
+        with (
+            anthropic_server.serve(script) as (url, requests),
+            _Loop(h, monkeypatch, url, hold=hold) as loop,
+        ):
+            if thinking:
+                deadline = time.monotonic() + 20
+                while not _streamed(requests):
+                    assert loop.thread.is_alive(), f"the loop ended unasked: {loop.errors}"
+                    assert time.monotonic() < deadline, "the loop never asked the model"
+                    time.sleep(0.01)
+            else:
+                assert loop.waiting.wait(20)
+            _steer(h, "look at this first", "p-1")
+            h.server._handle_command(dict(_FORCE))
+            loop.thread.join(20)
             assert not loop.thread.is_alive()
             sent = _streamed(requests)
         # Neither call of the first reply ran to its end, and the next
@@ -521,9 +631,8 @@ class TestForceSteerMessage:
             assert step_interrupt.requested()
 
         with anthropic_server.serve([_FINISH]) as (url, requests):
-            loop = _Loop(h, monkeypatch, url, before_drain=force)
-            loop.thread.join(20)
-            assert not loop.thread.is_alive()
+            with _Loop(h, monkeypatch, url, before_drain=force) as loop:
+                loop.thread.join(20)
             sent = _streamed(requests)
         assert len(sent) == 1 and loop.agent.step_count == 1
         assert "User says: look at this first" in json.dumps(sent[0]["messages"])

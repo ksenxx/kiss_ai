@@ -18,35 +18,35 @@ fresh temporary directory and the config paths resolve ``$KISS_HOME`` lazily.
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import json
 import mimetypes
 import os
 import stat
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from kiss.agents.third_party_agents._google_oauth import service_dir
 from kiss.agents.third_party_agents.gdrive.gdrive_sea import (
     _SERVICE,
     GoogleDriveChannelBackend,
 )
 from kiss.tests.agents.third_party_agents.google_test_utils import (
     TOKEN,
-    read_json,
+    assert_tool_errors,
     sign_in,
+    update_record,
 )
 from kiss.tests.agents.third_party_agents.muse_test_utils import HoldAt, traced_worker
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
-    serve_recording,
+    recording_server,
 )
+from kiss.tests.conftest import source_pinned_env
 
 _FILES: dict[str, dict[str, Any]] = {
     "gdoc1": {
@@ -165,23 +165,15 @@ class _DriveRequestHandler(RecordingHandler):
     do_GET = do_POST = do_PATCH = _handle  # noqa: N815
 
 
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
-
 @pytest.fixture()
-def drive_server():
-    """Start the emulated Drive server on a free port."""
-    yield from serve_recording(_DriveRequestHandler)
-
-
-@pytest.fixture()
-def backend(drive_server, google):
+def backend(google):
     """A connected backend pointed at the emulated Drive server."""
-    sign_in(google, _SERVICE)
-    b = GoogleDriveChannelBackend()
-    b._base_url = drive_server.base_url
-    b._upload_base_url = drive_server.base_url + "/upload"
-    return b, drive_server
+    with recording_server(_DriveRequestHandler) as server:
+        sign_in(google, _SERVICE)
+        b = GoogleDriveChannelBackend()
+        b._base_url = server.base_url
+        b._upload_base_url = server.base_url + "/upload"
+        yield b, server
 
 
 def test_search_files_defaults(backend) -> None:
@@ -233,13 +225,15 @@ def test_search_files_over_the_cap_come_by_shorter_pages(backend) -> None:
     b, _ = backend
     ids: list[str] = []
     token = "0"
-    while token:
+    for _ in _LONG_FILES:  # a page holds a file at least: no more pages than files
         raw = b.gdrive_search_files(query="long", page_token=token)
         result = json.loads(raw)
         assert len(raw) <= 8000 and result["ok"] is True and "truncated" not in result
         ids += [file["id"] for file in result["files"]]
         token = result.get("next_page_token", "")
-    assert ids == [file["id"] for file in _LONG_FILES]
+        if not token:
+            break
+    assert not token and ids == [file["id"] for file in _LONG_FILES]
 
 
 def test_search_files_asks_once_for_a_shorter_page(backend) -> None:
@@ -397,22 +391,52 @@ def test_upload_file_size_limit_and_missing_file(backend, tmp_path) -> None:
     assert json.loads(b.gdrive_upload_file(str(exact)))["ok"] is False
 
 
+def _in_child(server: RecordingServer, script: str, path: Path) -> dict[str, Any]:
+    """Run *script* in a fresh Python and return the tool answer it prints last.
+
+    For a trial that changes its whole process (a file size limit) or
+    that may wait for ever (at a FIFO): the child is killed at the
+    deadline.  The script finds a signed-in Drive backend ``b`` pointed
+    at *server* and the local *path* as ``source``.
+    """
+    prelude = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from kiss.agents.third_party_agents.gdrive.gdrive_sea import GoogleDriveChannelBackend\n"
+        "b = GoogleDriveChannelBackend()\n"
+        "b._base_url, b._upload_base_url = sys.argv[1], sys.argv[1] + '/upload'\n"
+        "source = Path(sys.argv[2])\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", prelude + script, server.base_url, str(path)],
+        env=source_pinned_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    return cast(dict[str, Any], json.loads(done.stdout.splitlines()[-1]))
+
+
+_DOWNLOAD_UNDER_A_FILE_SIZE_LIMIT = """
+import resource
+resource.setrlimit(resource.RLIMIT_FSIZE, (4, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+print(b.gdrive_download_file("bin1", str(source)))
+"""
+
+
 def test_failed_download_keeps_the_file_that_was_there(backend, tmp_path) -> None:
     """A download replaces its target in one step: a write that fails leaves the old file."""
-    resource = pytest.importorskip("resource")  # POSIX: a file size limit cuts the write short
-    b, _ = backend
+    pytest.importorskip("resource")  # POSIX: a file size limit cuts the write short
+    b, server = backend
     folder = tmp_path / "saved"
     folder.mkdir()
     target, link = folder / "notes.txt", folder / "link.txt"
     target.write_bytes(b"the file of before")
     target.chmod(0o640)
     link.symlink_to(target)
-    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (4, hard))
-    try:
-        failed = json.loads(b.gdrive_download_file("bin1", str(target)))
-    finally:
-        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    failed = _in_child(server, _DOWNLOAD_UNDER_A_FILE_SIZE_LIMIT, target)
     assert failed["ok"] is False and os.strerror(errno.EFBIG) in failed["error"]
     assert target.read_bytes() == b"the file of before"
     assert sorted(path.name for path in folder.iterdir()) == ["link.txt", "notes.txt"]
@@ -425,63 +449,55 @@ def test_failed_download_keeps_the_file_that_was_there(backend, tmp_path) -> Non
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX")
 def test_download_refuses_a_fifo_without_waiting(backend, tmp_path) -> None:
     """A FIFO at the target is refused at once: opening it would wait for a reader."""
-    b, _ = backend
+    _, server = backend
     fifo = tmp_path / "pipe"
     os.mkfifo(fifo)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        download = pool.submit(b.gdrive_download_file, "bin1", str(fifo))
-        try:
-            result = json.loads(download.result(timeout=10))
-        finally:
-            # A reader, for a download that did wait: its thread ends and the pool closes.
-            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-            download.exception()
-            os.close(reader)
+    result = _in_child(server, 'print(b.gdrive_download_file("bin1", str(source)))', fifo)
     assert result == {"ok": False, "error": f"not a regular file: {fifo}"}
     assert stat.S_ISFIFO(fifo.stat().st_mode)
 
 
-def _grow_past_the_limit(source: Path) -> None:
-    """Make *source* one byte longer than the multipart upload limit."""
-    with source.open("r+b") as f:
-        f.seek(5 * 1024 * 1024)
-        f.write(b"\0")
-
-
-def _swap_for_fifo(source: Path) -> None:
-    """Put a FIFO in the place of the file *source*."""
-    source.unlink()
-    os.mkfifo(source)
-
-
-def _upload_changed_before_the_open(
-    b: GoogleDriveChannelBackend, source: Path, change: Callable[[Path], None]
-) -> dict[str, Any]:
-    """Upload *source*; *change* runs between the tool's look at the path and its open."""
-    hold = HoldAt(mimetypes.guess_type.__code__)
-    with traced_worker(hold) as pool:
-        upload = pool.submit(b.gdrive_upload_file, str(source))
-        assert hold.held.wait(10)
-        change(source)
-        hold.release.set()
-        try:
-            return cast(dict[str, Any], json.loads(upload.result(timeout=10)))
-        finally:
-            # A writer, for an upload that waits at a FIFO: its thread ends and the pool closes.
-            with contextlib.suppress(OSError):
-                os.close(os.open(source, os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)))
-
-
-def test_upload_judges_the_file_it_opened(backend, tmp_path) -> None:
-    """The size limit and the kind of file are those of the opened file, not of the path before."""
+def test_upload_judges_the_size_of_the_file_it_opened(backend, tmp_path) -> None:
+    """The size limit is that of the opened file, not of the path a moment before."""
     b, server = backend
     source = tmp_path / "report.bin"
     source.write_bytes(b"x")
-    grown = _upload_changed_before_the_open(b, source, _grow_past_the_limit)
+    hold = HoldAt(mimetypes.guess_type.__code__)  # called between the look and the open
+    with traced_worker(hold) as pool:
+        upload = pool.submit(b.gdrive_upload_file, str(source))
+        assert hold.held.wait(10)
+        with source.open("r+b") as f:  # one byte over the multipart upload limit
+            f.seek(5 * 1024 * 1024)
+            f.write(b"\0")
+        hold.release.set()
+        grown = json.loads(upload.result(timeout=10))
     assert grown == {"ok": False, "error": "file exceeds the 5 MB multipart upload limit"}
-    if hasattr(os, "mkfifo"):
-        swapped = _upload_changed_before_the_open(b, source, _swap_for_fifo)
-        assert swapped == {"ok": False, "error": f"not a regular file: {source}"}
+    assert server.requests == []
+
+
+# Swaps the file for a FIFO between the tool's look at the path and its open.
+_UPLOAD_SWAPPED_FOR_A_FIFO = """
+import mimetypes
+from kiss.tests.agents.third_party_agents.muse_test_utils import HoldAt, traced_worker
+hold = HoldAt(mimetypes.guess_type.__code__)
+with traced_worker(hold) as pool:
+    upload = pool.submit(b.gdrive_upload_file, str(source))
+    assert hold.held.wait(10)
+    source.unlink()
+    os.mkfifo(source)
+    hold.release.set()
+    print(upload.result())
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX")
+def test_upload_judges_the_kind_of_file_it_opened(backend, tmp_path) -> None:
+    """A FIFO put in the place of the file before the open is refused, without waiting."""
+    _, server = backend
+    source = tmp_path / "report.bin"
+    source.write_bytes(b"x")
+    swapped = _in_child(server, _UPLOAD_SWAPPED_FOR_A_FIFO, source)
+    assert swapped == {"ok": False, "error": f"not a regular file: {source}"}
     assert server.requests == []
 
 
@@ -598,12 +614,8 @@ def _call_every_tool(b: GoogleDriveChannelBackend, tmp_path: Path) -> list[str]:
 def test_wrong_token_returns_ok_false(backend, tmp_path) -> None:
     """A 401 from the server yields ok:false JSON from every tool — no exception."""
     b, _ = backend
-    record = service_dir(_SERVICE) / "oauth.json"
-    record.write_text(json.dumps({**read_json(record), "access_token": "wrong-token"}))
-    for result_str in _call_every_tool(b, tmp_path):
-        result = json.loads(result_str)
-        assert result["ok"] is False
-        assert "401" in result["error"]
+    update_record(_SERVICE, access_token="wrong-token")
+    assert_tool_errors(_call_every_tool(b, tmp_path), "401")
 
 
 def test_server_error_returns_ok_false(backend, tmp_path) -> None:

@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -40,8 +40,7 @@ from kiss.agents.sorcar.sea_commands import (
 )
 from kiss.agents.sorcar.sea_settings import anchored_work_dir
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core.config import kiss_home
-from kiss.tests.agents.sorcar.conftest import reset_sea_registry
+from kiss.tests.server.conftest import write_file
 
 PICKER_SEA = """
 from kiss.agents.seas.base.base_sea import BaseSea
@@ -56,35 +55,15 @@ class PickerSea(BaseSea):
 """
 
 
-def _write(path: Path, source: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source, encoding="utf-8")
-    return path
-
-
-@pytest.fixture
-def registry(tmp_path: Path) -> Iterator[Path]:
-    folder = tmp_path / "seas"
-    folder.mkdir()
-    home = kiss_home()
-    home.mkdir(parents=True, exist_ok=True)
-    seas_md = home / "SEAS.md"
-    previous = seas_md.read_text(encoding="utf-8") if seas_md.is_file() else None
-    seas_md.write_text(f"{folder}\n", encoding="utf-8")
-    reset_sea_registry()
-    yield folder
-    if previous is None:
-        seas_md.unlink(missing_ok=True)
-    else:
-        seas_md.write_text(previous, encoding="utf-8")
-    reset_sea_registry()
-
-
 def test_an_imported_class_and_its_file_loaded_copy_are_one_class(
-    registry: Path, monkeypatch: pytest.MonkeyPatch,
+    seas_folder: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    picker = _write(registry / "picker" / "picker_sea.py", PICKER_SEA)
-    monkeypatch.syspath_prepend(str(registry / "picker"))
+    picker = write_file(seas_folder / "picker" / "picker_sea.py", PICKER_SEA)
+    monkeypatch.syspath_prepend(str(seas_folder / "picker"))
+    # Undone in reverse: a module of an earlier run's (deleted) tree is not reused, and
+    # this run's import is removed with the sys.path entry, the earlier module restored.
+    monkeypatch.setitem(sys.modules, "picker_sea", None)
+    monkeypatch.delitem(sys.modules, "picker_sea")
     import picker_sea  # type: ignore[import-not-found]  # noqa: PLC0415
 
     class Child(picker_sea.PickerSea):
@@ -92,7 +71,7 @@ def test_an_imported_class_and_its_file_loaded_copy_are_one_class(
             return system_prompt + "\n\nCHILD"
 
     child = Child()
-    child.path = registry / "child" / "child_sea.py"
+    child.path = seas_folder / "child" / "child_sea.py"
     # The picker layer is the file-loaded copy, the script's base the
     # imported module's class: distinct class objects, one source file.
     layers: list[BaseSea] = [load_sea(picker), child]
@@ -101,22 +80,22 @@ def test_an_imported_class_and_its_file_loaded_copy_are_one_class(
     assert base_system_prompt([child], "BASE") == "BASE\n\nPICKER PROTOCOL\n\nCHILD"
 
 
-def test_relative_work_dir_is_kept_as_written_whichever_file_set_it(registry: Path) -> None:
-    picker = _write(registry / "picker" / "picker_sea.py", PICKER_SEA)
-    plain = _write(registry / "plain" / "plain_sea.py", """
+def test_relative_work_dir_is_kept_as_written_whichever_file_set_it(seas_folder: Path) -> None:
+    picker = write_file(seas_folder / "picker" / "picker_sea.py", PICKER_SEA)
+    plain = write_file(seas_folder / "plain" / "plain_sea.py", """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class PlainSea(BaseSea):
     def prompt(self, task):
         return task
 """)
-    inheriting = _write(registry / "inheriting" / "inheriting_sea.py", """
+    inheriting = write_file(seas_folder / "inheriting" / "inheriting_sea.py", """
 from kiss.agents.sorcar.sea_commands import sea_class
 
 class InheritingSea(sea_class('picker')):
     pass
 """)
-    overriding = _write(registry / "overriding" / "overriding_sea.py", """
+    overriding = write_file(seas_folder / "overriding" / "overriding_sea.py", """
 from kiss.agents.sorcar.sea_commands import sea_class
 
 class OverridingSea(sea_class('picker')):
@@ -132,18 +111,18 @@ class OverridingSea(sea_class('picker')):
     assert base_settings([load_sea(overriding)])["work_dir"] == "out"
     # A native absolute base: Path renders the result with the OS
     # separator, so a POSIX literal would not round-trip on Windows.
-    assert anchored_work_dir("out", str(registry)) == str(registry / "out")
+    assert anchored_work_dir("out", str(seas_folder)) == str(seas_folder / "out")
 
 
-def test_inherited_model_registration_is_discovered(registry: Path) -> None:
-    _write(registry / "picker" / "picker_sea.py", PICKER_SEA)
-    derived = _write(registry / "derived" / "derived_sea.py", """
+def test_inherited_model_registration_is_discovered(seas_folder: Path) -> None:
+    write_file(seas_folder / "picker" / "picker_sea.py", PICKER_SEA)
+    derived = write_file(seas_folder / "derived" / "derived_sea.py", """
 from kiss.agents.sorcar.sea_commands import sea_class
 
 class DerivedSea(sea_class('picker')):
     pass
 """)
-    plain = _write(registry / "plain" / "plain_sea.py", """
+    plain = write_file(seas_folder / "plain" / "plain_sea.py", """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class PlainSea(BaseSea):
@@ -157,7 +136,7 @@ class PlainSea(BaseSea):
 
 def test_check_sea_does_not_pick_the_model_but_checks_the_hook_shape(tmp_path: Path) -> None:
     tally = tmp_path / "picked.txt"
-    sea = _write(tmp_path / "router" / "router_sea.py", f"""
+    sea = write_file(tmp_path / "router" / "router_sea.py", f"""
 from pathlib import Path
 from kiss.agents.seas.base.base_sea import BaseSea
 

@@ -569,6 +569,7 @@ async function testReconnectReplayKeepsReadingPosition() {
     {type: 'system_output', text: 'line\n'},
     {type: 'text_delta', text: 'more'},
     {type: 'text_end'},
+    {type: 'followup_suggestion', text: 'try this next'},
   ];
   const replay = () =>
     send(win, {
@@ -586,6 +587,10 @@ async function testReconnectReplayKeepsReadingPosition() {
   send(win, {type: 'daemonStatus', connected: true});
   replay();
   await nextFrames(win);
+  assert.ok(
+    O.querySelector('.followup-bar'),
+    'the replay must render its Suggested next bar',
+  );
   assert.strictEqual(
     O.scrollTop,
     readingAt,

@@ -660,12 +660,14 @@ def test_stubs_are_references_the_table_expands() -> None:
     assert (args["content"], notes) == (
         BIG, ["argument 'content' (#1) restored from the compaction table"])
     # Refused before the tool runs: a stub inside a longer text, a stub the
-    # table does not hold, a stub followed by text that is not its preview,
+    # table does not hold (one whose id has more digits than ``int`` converts
+    # raised instead), a stub followed by text that is not its preview,
     # and the older stub format without an id (its table is long gone).
     for bad, reason in [
         ("header\n" + argument_stub, "inside a longer text"),
         ("<p>The model saw this:</p>\n" + result_stub, "inside a longer text"),
         (other.replace("#2:", "#9:"), "does not hold"),
+        (other.replace("#2:", f"#{'8' * 5000}:"), "does not hold"),
         (argument_stub + "\nmore that is not the original", "not its preview"),
         (f"{ARGUMENT_STUB_PREFIX}: 2,000 chars of Bash.command]\npartial", "does not hold"),
     ]:
@@ -1025,6 +1027,23 @@ def test_turn_removal_keeps_the_task_and_the_newest_turns(build) -> None:
     )
     assert plan_turn_removal(conversation) is None
     assert plan_turn_removal(build(2)) is None
+    # Only the harness's own note is absorbed: its whole text, after the task.  The task
+    # stays though it quotes a note or is one to the letter, and so does a later message
+    # that starts like one, is no text, or names a count of more digits than ``int``
+    # converts (which raised).
+    note = TURN_REMOVAL_NOTE.format(turns=44)
+    task = {"role": "user", "content": "task"}
+    for before in (
+        [{"role": "user", "content": f"{note} How can I recover those?"}],
+        [{"role": "user", "content": note}],
+        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": note}],
+        [task, {"role": "user", "content": f"{note} How can I recover those?"}],
+        [task, {"role": "user", "content": [{"type": "input_text", "text": note}]}],
+        [task, {"role": "user", "content": TURN_REMOVAL_NOTE.format(turns="9" * 5000)}],
+        [task, {"role": "system", "content": note}],
+    ):
+        removal = plan_turn_removal(before + build(12)[1:])
+        assert removal is not None and (removal.start, removal.turns) == (len(before), 2), before
 
 
 def test_agent_removes_whole_old_turns_for_a_reasoning_passback_family() -> None:

@@ -18,6 +18,9 @@ const assert = require('assert');
 const {makePage: makeChatPage, send, stubRaf} = require('./simplify2_harness');
 
 const REAL_MODEL = 'claude-opus-5';
+// Priced below half a cent per million tokens, as the catalogue's
+// openrouter/celeris/celeris-1.1-decision ($0.004 input) is.
+const SUB_CENT_MODEL = 'openrouter/celeris/celeris-1.1-decision';
 const LABEL = 'routes by its own protocol';
 
 const MODEL_LIST = [
@@ -38,6 +41,7 @@ const MODEL_LIST = [
     cost_label: LABEL,
   },
   {name: REAL_MODEL, inp: 5, out: 25, uses: 3, vendor: 'anthropic'},
+  {name: SUB_CENT_MODEL, inp: 0.004, out: 0, uses: 0, vendor: 'openrouter'},
 ];
 
 function makePage() {
@@ -75,6 +79,10 @@ test('the router rows show their cost_label in their own vendor group, priced ro
   const real = rows.find(r => r.name === REAL_MODEL);
   assert.ok(real, 'the picker must list the real model');
   assert.strictEqual(real.cost, '$5.00 / $25.00');
+  // A price that two decimals would round to $0.00 must not read as free.
+  const subCent = rows.find(r => r.name === SUB_CENT_MODEL);
+  assert.ok(subCent, 'the picker must list the sub-cent model');
+  assert.strictEqual(subCent.cost, '$0.0040 / $0.00');
   const groups = Array.from(
     win.document.querySelectorAll('#model-list .model-group-hdr'),
   ).map(el => el.textContent);

@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
-import threading
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -36,12 +36,12 @@ import pytest
 from kiss.agents.seas.coding.gate_readers import bash_exit_code
 from kiss.agents.sorcar.exec_bridge import ExecBridge
 from kiss.agents.sorcar.useful_tools import SLEEP_PROBE
-from kiss.benchmarks.terminal_bench.exec_bridge_server import ExecBridgeServer
-from kiss.tests.agents.seas.test_coding_sea_evidence_gate import LocalEnvironment, _close, _Loop
+from kiss.tests.agents.seas.test_coding_sea_evidence_gate import LocalEnvironment, _StopWhen
 from kiss.tests.agents.sorcar.test_docker_parity_2026_10_31 import FAKE_SLEEP, _Harness
 from kiss.tests.agents.sorcar.test_exec_bridge_edit_guards_wave2 import (  # noqa: F401
     bridged,
     local_shell,
+    serving,
 )
 
 
@@ -66,20 +66,22 @@ def test_bash_until_polls_the_environment_in_one_call(
     """A match on a later run returns at once; no match returns at the deadline; bad input is
     refused."""
     workdir, bridge = bridged
-    threading.Timer(1.5, (workdir / "flag").write_text, args=("READY\n",)).start()
+    # The first run makes the flag and the second prints it: the match is on run 2 exactly.
+    poll = "if [ -e flag ]; then echo READY; else touch flag; fi; echo checked"
     t0 = time.monotonic()
-    result = bridge.Bash("cat flag 2>/dev/null; echo checked", "wait for the flag",
-                         timeout_seconds=30, until="^READY$", poll_seconds=1)
+    result = bridge.Bash(poll, "wait for the flag", timeout_seconds=30, until="^READY$",
+                         poll_seconds=1)
     assert time.monotonic() - t0 < 20, result
-    assert result.startswith("READY\nchecked\n")
-    verdict = re.search(r"\[until '\^READY\$': matched on run (\d+) after \d+\.\d s\]$", result)
-    assert verdict is not None and int(verdict.group(1)) >= 2, result
+    assert re.fullmatch(r"READY\nchecked\n\n\[until '\^READY\$': matched on run 2 after "
+                        r"\d+\.\d s\]", result), result
+    # Each run leaves a line in ``runs``: the verdict counts the runs the environment saw.
     t0 = time.monotonic()
-    result = bridge.Bash("echo nothing; exit 2", "wait in vain", timeout_seconds=3,
-                         until="NEVER", poll_seconds=1)
-    assert 2 <= time.monotonic() - t0 < 10, result
+    result = bridge.Bash("echo run >> runs; echo nothing; exit 2", "wait in vain",
+                         timeout_seconds=3, until="NEVER", poll_seconds=1)
+    assert 2 <= time.monotonic() - t0 < 20, result
     assert result.startswith("nothing\n") and "[exit code: 2]" in result
-    assert re.search(r"\[until 'NEVER': not matched after [23] runs and \d+\.\d s of the 3 s "
+    runs = len((workdir / "runs").read_text().splitlines())
+    assert re.search(rf"\[until 'NEVER': not matched after {runs} runs and \d+\.\d s of the 3 s "
                      r"timeout_seconds\]$", result), result
     # Not compiled: an open group, a repeat count too large, groups nested too deep (the
     # last two raised OverflowError and RecursionError out of the tool).  Nothing is run.
@@ -115,9 +117,23 @@ def test_the_status_of_a_command_survives_any_output_budget(
     assert bash_exit_code(result, container=True) == "timeout"
 
 
+#: The ``sitecustomize`` of the Stop test's processes: a search worker of the matcher (the
+#: only ``python -c`` they start with two arguments, the file to search and the pattern)
+#: creates the file *marker* names as it opens the file to search, right before it searches.
+_NOTE_SEARCH = """
+import sys
+def _note_search(event, args):
+    if event == "open" and len(sys.argv) == 3 and str(args[0]) == sys.argv[1]:
+        open({marker!r}, "a").close()
+sys.addaudithook(_note_search)
+"""
+
+
 @local_shell
 def test_bash_until_search_ends_at_the_deadline_and_on_a_stop(
     bridged: tuple[Path, ExecBridge],  # noqa: F811 — pytest fixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A pattern that backtracks for minutes holds neither the call nor this process.
 
@@ -132,11 +148,17 @@ def test_bash_until_search_ends_at_the_deadline_and_on_a_stop(
     result = bridge.Bash(command, "poll", timeout_seconds=2, until="(a+)+$", poll_seconds=1)
     assert time.monotonic() - t0 < 20, result
     assert re.search(verdict % 2 + r"timeout_seconds\]$", result), result
-    bridge.stop_event = threading.Event()
-    threading.Timer(0.5, bridge.stop_event.set).start()
-    t0 = time.monotonic()
+    # The Stop lands once the matcher's worker searches this poll's output, not on a timer
+    # (or on the worker's start-up) that could fire before it read the output.
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    searching = tmp_path / "searching"
+    (hooks / "sitecustomize.py").write_text(_NOTE_SEARCH.format(marker=str(searching)))
+    monkeypatch.setenv("PYTHONPATH", str(hooks), prepend=os.pathsep)
+    stop = _StopWhen(searching.exists)
+    bridge.stop_event = stop
     result = bridge.Bash(command, "stopped poll", timeout_seconds=60, until="(a+)+$")
-    assert time.monotonic() - t0 < 20, result
+    assert stop.honoured_within(20), (stop.held, result)
     assert re.search(verdict % 60 + r"timeout_seconds\]$", result), result
 
 
@@ -165,24 +187,22 @@ def test_a_long_sleep_is_spent_on_a_job_only_where_the_environment_runs_the_syst
     (fake / "sleep").chmod(0o755)
     (fake / "rc").write_text('sleep() { [ "$1" != 31 ] || return 7; command sleep "$@"; }\n')
     # The job files stay in the test's directory, whatever this process's environment names.
-    plain = f"export KISS_SUBAGENT_DIR={tmp_path}/private; "
+    plain = f"export KISS_SUBAGENT_DIR={shlex.quote(str(tmp_path / 'private'))}; "
     # It runs until the environment is asked: the tool has found it running by then,
     # however long that took (or until this process is gone).
     until_asked = f"until [ -e asked ] || ! kill -0 {os.getpid()} 2>/dev/null; do sleep 0.1; done"
-    loop = _Loop()
     sandbox = _Sandbox(str(tmp_path))
     sandbox.setup = plain
-    server = ExecBridgeServer(sandbox, loop.loop)
-    try:
+    with serving(sandbox) as server:
         with ExecBridge(f"exec:{server.url}") as bridge:
             h = _Harness(cast(Any, bridge))
             bash = h.tools["Bash"]
             try:
                 job = bash("sleep 300", "job", background=True).split()[3]
                 for setup in (
-                    f"export PATH={fake}:$PATH; ",  # another sleep first on the PATH
+                    f"export PATH={shlex.quote(str(fake))}:$PATH; ",  # another sleep first
                     "export PATH=fake:$PATH; ",  # by a relative entry: the question fails
-                    f"export BASH_ENV={fake}/rc; ",  # a function of the shell's startup file
+                    f"export BASH_ENV={shlex.quote(str(fake / 'rc'))}; ",  # a startup function
                 ):
                     sandbox.setup = plain + setup
                     out = bash("sleep 31 && echo RAN", "poll", timeout_seconds=35)
@@ -202,6 +222,4 @@ def test_a_long_sleep_is_spent_on_a_job_only_where_the_environment_runs_the_syst
                 sandbox.setup = plain
                 for started in list(h.jobs.commands):
                     h.jobs.bash_job(started, "kill")
-    finally:
-        _close(server, loop)
     assert ExecBridge("exec:http://127.0.0.1:notaport").sleep_probe("sleep") == ""

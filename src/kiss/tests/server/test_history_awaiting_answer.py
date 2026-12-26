@@ -26,16 +26,16 @@ import queue
 import shutil
 import tempfile
 import threading
-import time
 import unittest
-from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from kiss.agents.sorcar import persistence as th
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.server.web_server import Payload, WebPrinter
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 OWNER_TAB = "owner-tab"
 
@@ -44,10 +44,11 @@ class TestHistoryAwaitingAnswer(unittest.TestCase):
     """``awaiting_answer`` on history rows follows the pending question."""
 
     def setUp(self) -> None:
+        # Each cleanup is registered as its resource is acquired, so a
+        # failure part-way (a worker that cannot start) still undoes the rest.
         self.tmp = tempfile.mkdtemp(prefix="kiss-history-ask-test-")
-        self.orig_db_path = th._DB_PATH  # type: ignore[attr-defined]
-        close_db()
-        th._DB_PATH = Path(self.tmp) / "history.db"  # type: ignore[attr-defined]
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmp))
         self.printer = WebPrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = self.tmp
@@ -64,26 +65,17 @@ class TestHistoryAwaitingAnswer(unittest.TestCase):
 
         self.printer._send_to_ws_clients = capture  # type: ignore[method-assign]
         self.stop = threading.Event()
-        self.done = threading.Event()
-        self.done.set()
         self.answer: dict[str, str] = {}
 
-    def tearDown(self) -> None:
+    def _end_worker(self, worker: threading.Thread) -> None:
+        """Cleanup of a started asking thread: release it and join it."""
         self.stop.set()
-        self.done.wait(timeout=2.0)
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        close_db()
-        th._DB_PATH = self.orig_db_path  # type: ignore[attr-defined]
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        worker.join(timeout=30)
+        self.assertFalse(worker.is_alive(), "the asking thread did not end")
 
-    def _wait_for(self, cond, what: str) -> None:
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            if cond():
-                return
-            time.sleep(0.01)
-        self.fail(f"timed out waiting for {what}; events={self.events[-10:]}")
+    def _wait_for(self, cond: Callable[[], bool], what: str) -> None:
+        if not wait_for(cond):
+            self.fail(f"timed out waiting for {what}; events={self.events[-10:]}")
 
     def _start_task_asking(self, question: str) -> str:
         """Persist a task, register it as running and block it on *question*.
@@ -102,7 +94,6 @@ class TestHistoryAwaitingAnswer(unittest.TestCase):
         )
         state.user_answer_queue = queue.Queue(maxsize=1)
         # Deliberately no subscribe_tab: the user closed the task's tabs.
-        self.done.clear()
 
         def ask_from_agent_thread() -> None:
             self.printer._thread_local.task_id = str(task_id)
@@ -111,15 +102,17 @@ class TestHistoryAwaitingAnswer(unittest.TestCase):
                 self.answer["value"] = self.server._ask_user_question(question)
             except KeyboardInterrupt:
                 self.answer["value"] = "<interrupted>"
-            # Keep the "task" alive after the answer so the row is still
-            # running when the spinner is expected back.
-            self.stop.wait(timeout=5.0)
-            self.done.set()
+            # Keep the "task" alive after the answer, until tearDown releases
+            # it, so the row is still running when the spinner is expected
+            # back; the long bound is only a watchdog.
+            self.stop.wait(timeout=300.0)
 
         worker = threading.Thread(target=ask_from_agent_thread, daemon=True)
         state.task_thread = worker
         agent_state.register(state)
+        self.addCleanup(agent_state.unregister, str(task_id), state)
         worker.start()
+        self.addCleanup(self._end_worker, worker)
         self._wait_for(
             lambda: state.pending_ask_question == question,
             "the question to become pending",

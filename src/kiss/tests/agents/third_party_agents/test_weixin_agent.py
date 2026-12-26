@@ -17,7 +17,8 @@ import json
 import sys
 import threading
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
@@ -28,9 +29,7 @@ import requests
 from kiss.agents.third_party_agents._account_inbox import account_inbox
 from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelRunner,
-    config_file_lock,
     load_channel_state,
-    write_private_file,
 )
 from kiss.agents.third_party_agents.weixin.weixin_sea import (
     WeixinAgent,
@@ -40,7 +39,12 @@ from kiss.agents.third_party_agents.weixin.weixin_sea import (
     _make_backend,
 )
 from kiss.tests.agents.third_party_agents.conftest import connect_on_ephemeral_port
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name, wait_until
+from kiss.tests.agents.third_party_agents.muse_test_utils import (
+    asking_for_config_lock,
+    sign_in_waits_for_a_clear_at_its_inbox,
+    tools_by_name,
+    wait_until,
+)
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
@@ -535,23 +539,11 @@ def test_clear_removes_config_and_inbox_as_one_step() -> None:
     that the clear would then remove.
     """
     first, second = _authenticated_agent(), WeixinAgent()
-    inbox = _config.account_path("inbox.json")
-    kept_early = False
-    with ThreadPoolExecutor(2) as pool:
-        with config_file_lock(inbox):
-            clear = pool.submit(tools_by_name(first)["clear_weixin_auth"])
-            assert wait_until(lambda: not _config.path.exists())
-            sign_in = pool.submit(
-                tools_by_name(second)["authenticate_weixin"], appid="wx_b", appsecret="s"
-            )
-            wait([sign_in], timeout=1)
-            if _config.path.exists():  # what the listener does with a message under this lock
-                kept_early = True
-                write_private_file(inbox, json.dumps([{"user": "openid7", "text": "early"}]))
-        clear.result(10)
-        assert json.loads(sign_in.result(10))["ok"] is True
-    polled = WeixinChannelBackend().poll_messages("", "0")[0]
-    assert [m["text"] for m in polled] == (["early"] if kept_early else [])
+    sign_in = partial(tools_by_name(second)["authenticate_weixin"], appid="wx_b", appsecret="s")
+    sign_in_waits_for_a_clear_at_its_inbox(
+        _config, tools_by_name(first)["clear_weixin_auth"], sign_in
+    )
+    assert WeixinChannelBackend().poll_messages("", "0")[0] == []
 
 
 def test_what_was_received_for_a_cleared_sign_in_is_not_handed_on_as_the_next_ones(
@@ -604,8 +596,10 @@ def test_clear_waits_for_a_sign_in_that_is_being_published() -> None:
         with agent._backend._account_lock:
             sign_in = pool.submit(tools["authenticate_weixin"], appid="wx_c", appsecret="s")
             assert wait_until(_config.path.exists)
-            clear = pool.submit(tools["clear_weixin_auth"])
-            assert not wait_until(lambda: not _config.path.exists(), timeout=1)
+            with asking_for_config_lock(_config.account_path("sign_in")) as asked:
+                clear = pool.submit(tools["clear_weixin_auth"])
+                assert asked.wait(10), "the clear never asked for the sign-in lock"
+            assert _config.path.exists() and not clear.done()
         sign_in.result(10)
         clear.result(10)
     assert not _config.path.exists() and agent._is_authenticated() is False

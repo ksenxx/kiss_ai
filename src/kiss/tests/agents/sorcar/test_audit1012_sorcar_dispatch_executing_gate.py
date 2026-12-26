@@ -6,7 +6,7 @@
 
 The daemon stops a task by injecting ``KeyboardInterrupt`` into the
 task thread at an arbitrary bytecode boundary
-(``PyThreadState_SetAsyncExc``, see ``task_runner._stop_task``).  In
+(``PyThreadState_SetAsyncExc``, see ``task_runner._force_stop_thread``).  In
 ``sea_settings._executing`` the return of ``locked_call(_EXECUTING,
 _claim, ...)`` is such a boundary, and it lies AFTER the thread recorded
 itself as the file's executor and released the lock but BEFORE the
@@ -25,8 +25,10 @@ wait forever.
 from __future__ import annotations
 
 import dis
+import functools
 import sys
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -45,6 +47,7 @@ class Sea(BaseSea):
 _GATE_CODE = sea_settings._executing.__wrapped__.__code__  # type: ignore[attr-defined]
 
 
+@functools.cache
 def _after_lock_release_offset() -> int:
     """Return the offset of the instruction right after the claim's ``locked_call`` returns.
 
@@ -57,9 +60,10 @@ def _after_lock_release_offset() -> int:
     """
     instructions = list(dis.get_instructions(_GATE_CODE))
     first_yield = next(i for i, ins in enumerate(instructions) if ins.opname == "YIELD_VALUE")
+    preceding: Iterator[dis.Instruction] = reversed(instructions[:first_yield])
     store = next(
         ins
-        for ins in reversed(instructions[:first_yield])
+        for ins in preceding
         if ins.opname.startswith("STORE_FAST") and "depth" in ins.argval
     )
     return store.offset
@@ -101,7 +105,7 @@ def _load_with_injected_stop(
     finally:
         sys.settrace(None)
     stranded.set()
-    release.wait(10)
+    release.wait(60)  # a failsafe well past the loader's budget; the test sets it
 
 
 def _load(sea: Path, outcome: dict[str, Any]) -> None:
@@ -121,24 +125,37 @@ def test_stranded_execution_record_is_healed_for_later_loads(tmp_path: Path) -> 
         args=(sea, stopped, stranded, release),
         daemon=True,
     )
-    stopper.start()
-    assert stranded.wait(10)
-    assert stopped == {"stopped": True}, stopped
-    # The stop left the thread's record behind: the gate's finally never ran.
-    module_name = next(
-        name for name in sea_settings._EXECUTING_OWNER if name.startswith("_kiss_sea_stranded_sea_")
-    )
-
     loaded: dict[str, Any] = {}
     loader = threading.Thread(target=_load, args=(sea, loaded), daemon=True)
-    loader.start()
-    # The stopped thread no longer executes the file, so the loader drops the
-    # stranded record at once instead of queueing until that thread ends.
-    loader.join(timeout=10)
-    assert stopper.is_alive()
-    release.set()
-    stopper.join(timeout=10)
-    assert loaded == {"loaded": True}, "the load waited for the stopped thread"
-    assert module_name not in sea_settings._EXECUTING_OWNER
+    try:
+        stopper.start()
+        assert stranded.wait(10)
+        assert stopped == {"stopped": True}, stopped
+        # The stop left the thread's record behind: the gate's finally never ran.
+        module_name = next(
+            name
+            for name in sea_settings._EXECUTING_OWNER
+            if name.startswith("_kiss_sea_stranded_sea_")
+        )
+        loader.start()
+        # The stopped thread no longer executes the file, so the loader drops the
+        # stranded record at once instead of queueing until that thread ends.
+        loader.join(timeout=10)
+        assert not loader.is_alive(), "the load waited for the stopped thread"
+        assert stopper.is_alive()
+        assert loaded == {"loaded": True}
+        assert module_name not in sea_settings._EXECUTING_OWNER
+    finally:
+        release.set()
+        for thread in (stopper, loader):
+            if thread.ident is not None:
+                thread.join(timeout=10)
+        # A check that failed (even before the key was looked up) may leave a record of
+        # these threads: the production check drops it once its thread no longer
+        # executes the file, and keeps a live claim.
+        with sea_settings._EXECUTING:
+            for key, owner in tuple(sea_settings._EXECUTING_OWNER.items()):
+                if owner[0] in (stopper, loader):
+                    sea_settings._executing_owner(key)
     # The file executes again normally afterwards, on this thread too.
     assert "Sea" in sea_settings.execute_python_file(str(sea))

@@ -15,15 +15,14 @@ output for, so resubmitting that result after the Stop was rejected
 (``No pending function_call named ...``) instead of completing the turn.
 
 The tool turn comes from a real local ``/v1/responses`` endpoint through
-the real SDK; nothing is seeded.  The Stop is raised into the thread at
-the line after the pop, the way the runner's asynchronous
-``KeyboardInterrupt`` lands at an arbitrary line, with a trace function
-that fires once; no production code is patched.
+the real SDK; nothing is seeded.  The Stop is raised into the thread as
+the pop (``_consume_pending_call_id``) returns, the way the runner's
+asynchronous ``KeyboardInterrupt`` lands at an arbitrary line, with a
+trace function that fires once; no production code is patched.
 """
 
 from __future__ import annotations
 
-import inspect
 import sys
 from typing import Any
 
@@ -89,24 +88,14 @@ def _respond(request: Request) -> Reply:
 
 def _stop_after_pending_pop(model: OpenAICompatibleModel2) -> None:
     """Submit both results with a Stop landing right after the first call is popped."""
-    inner = OpenAICompatibleModel2._add_function_results_inner
-    lines, start = inspect.getsourcelines(inner)
-    # The first append of the loop body is the call's output, the
-    # statement right after the pending pop.
-    stop_line = start + next(
-        i for i, line in enumerate(lines) if "self.conversation.append(" in line
-    )
-    fired = False
+    consume = OpenAICompatibleModel2._consume_pending_call_id.__code__
+    pending_left: list[int] = []  # the queue's length when the Stop fired
 
     def trace(frame: Any, event: str, arg: Any) -> Any:
-        nonlocal fired
-        if (
-            not fired
-            and event == "line"
-            and frame.f_code is inner.__code__
-            and frame.f_lineno == stop_line
-        ):
-            fired = True
+        if frame.f_code is not consume:
+            return None
+        if event == "return" and not pending_left and frame.f_locals["self"] is model:
+            pending_left.append(len(model._pending_function_calls))
             raise KeyboardInterrupt("Stop pressed while the tool results were being added")
         return trace
 
@@ -117,7 +106,7 @@ def _stop_after_pending_pop(model: OpenAICompatibleModel2) -> None:
             model.add_function_results_to_conversation_and_return(_RESULTS)
     finally:
         sys.settrace(previous)
-    assert fired
+    assert pending_left == [1]
 
 
 def test_stop_between_pop_and_append_leaves_the_turn_resubmittable() -> None:

@@ -79,15 +79,23 @@ def _open_log(path: str, flags: int) -> int:
 
 
 def service_paths(home: Path) -> list[Path]:
-    """The executables in ``<home>/services.d``, by name (none when the directory is absent)."""
+    """The executables in ``<home>/services.d``, by name.
+
+    None when the directory is absent, or cannot be listed: the daemon
+    starts without its services rather than not at all.
+    """
     directory = home / SERVICES_DIR
     if not directory.is_dir():
         return []
-    return sorted(
-        path
-        for path in directory.iterdir()
-        if not path.name.startswith(".") and path.is_file() and os.access(path, os.X_OK)
-    )
+    try:
+        return sorted(
+            path
+            for path in directory.iterdir()
+            if not path.name.startswith(".") and path.is_file() and os.access(path, os.X_OK)
+        )
+    except OSError as exc:
+        logger.warning("Services directory %s cannot be read: %s", directory, exc)
+        return []
 
 
 class Services:

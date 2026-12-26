@@ -23,8 +23,13 @@ end reaches the tab or right after it.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import threading
+from collections.abc import Callable, Iterator
 from typing import Any
+
+import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
@@ -32,6 +37,8 @@ from kiss.agents.sorcar.sorcar_agent import _notify_subagent_done
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.tests.persistence_helpers import keep_leftover_worker
+from kiss.tests.server.conftest import run_recording
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_subagent_stop_review_fixes import (
     _DbRedirectBase,
@@ -54,6 +61,55 @@ def _register_running(task_id: str, chat_id: str, tab_id: str, parent_id: str = 
     )
 
 
+def _start(target: Callable[..., object], *args: Any, **kwargs: Any) -> tuple[
+    threading.Thread, list[BaseException],
+]:
+    """Run ``target(*args, **kwargs)`` on a daemon thread; return it and its raised errors."""
+    errors: list[BaseException] = []
+    worker = threading.Thread(
+        target=run_recording,
+        args=(functools.partial(target, *args, **kwargs), errors),
+        daemon=True,
+    )
+    worker.start()
+    return worker, errors
+
+
+def _finish(worker: threading.Thread, errors: list[BaseException]) -> None:
+    """Join *worker* within 30 s and fail on what it raised or on a worker still running.
+
+    A worker still running is kept as a leftover, so the test's teardown
+    defers its registry and database cleanup (which may need the locks it
+    holds) until it has ended.
+    """
+    worker.join(30)
+    if worker.is_alive():
+        keep_leftover_worker(worker)
+        raise AssertionError("the worker never ended")
+    assert not errors, errors
+
+
+@contextlib.contextmanager
+def _held(
+    held: Pause, target: Callable[..., object], *args: Any, **kwargs: Any,
+) -> Iterator[None]:
+    """Run *target* on a daemon worker under *held*; yield once *held* holds it.
+
+    On exit, pass or fail, the hold is released and the worker joined
+    before the test's database is torn down; a worker still running or
+    one that raised fails the test.
+    """
+    with held:
+        worker, errors = _start(target, *args, **kwargs)
+        try:
+            assert held.paused.wait(30), "the worker never reached the held step"
+            yield
+        finally:
+            held.release()
+            _finish(worker, errors)
+    assert not held.expired, "the hold ended on its own"
+
+
 def _tab_frames(events: list[dict[str, Any]], tab_id: str) -> list[tuple[str, str]]:
     """The (type, task id) of every sub-agent tab frame about *tab_id*."""
     return [
@@ -66,8 +122,9 @@ def _tab_frames(events: list[dict[str, Any]], tab_id: str) -> list[tuple[str, st
 class TestSubagentFinishingMidReplay(_DbRedirectBase):
     """A replay closes the tab of a child that finishes while it runs."""
 
-    def test_a_child_finishing_mid_replay_is_closed(self) -> None:
-        """The parent replay closes the tab it announced running."""
+    @pytest.mark.parametrize("conn_id", ["", "conn-new"])
+    def test_a_child_finishing_mid_replay_is_closed(self, conn_id: str) -> None:
+        """The parent replay closes the tab it announced running, for one page or all."""
         chat_id = "chat-replay-finish"
         parent_id, _ = th._add_task("parent task", chat_id=chat_id)
         sub_id, _ = th._add_task(
@@ -78,24 +135,14 @@ class TestSubagentFinishingMidReplay(_DbRedirectBase):
         printer = _RecordingPrinter()
         server = AgentServer(printer=printer)
         sub_tab = f"tab-parent__sub_{sub_id}"
-        replay = threading.Thread(
-            target=server._open_persisted_subagent_tabs,
-            kwargs={
-                "parent_task_id": parent_id,
-                "parent_tab_id": "tab-parent",
-                "conn_id": "conn-new",
-            },
-        )
         held = Pause(
             AgentServer._emit_pending_ask.__code__, lambda local: local["tab_id"] == sub_tab,
         )
-        with held:
-            replay.start()
-            assert held.paused.wait(30), "the replay never reached the child's pending ask"
+        with _held(
+            held, server._open_persisted_subagent_tabs,
+            parent_task_id=parent_id, parent_tab_id="tab-parent", conn_id=conn_id,
+        ):
             agent_state.unregister(sub_id)
-            held.release()
-            replay.join(30)
-        assert not replay.is_alive(), "the replay never ended"
         frames = _tab_frames(printer.events, sub_tab)
 
         assert frames == [("openSubagentTab", sub_id), ("subagentDone", sub_id)], frames
@@ -118,19 +165,11 @@ class TestSubagentFinishingMidReplay(_DbRedirectBase):
         printer = _RecordingPrinter()
         server = AgentServer(printer=printer)
         sub_tab = f"tab-parent__sub_{sub_id}"
-        replay = threading.Thread(
-            target=server._replay_session, args=(chat_id, sub_tab), kwargs={"task_id": sub_id},
-        )
         held = Pause(
             AgentServer._emit_pending_ask.__code__, lambda local: local["tab_id"] == sub_tab,
         )
-        with held:
-            replay.start()
-            assert held.paused.wait(30), "the replay never reached the child's pending ask"
+        with _held(held, server._replay_session, chat_id, sub_tab, task_id=sub_id):
             agent_state.unregister(sub_id)
-            held.release()
-            replay.join(30)
-        assert not replay.is_alive(), "the replay never ended"
         frames = _tab_frames(printer.events, sub_tab)
 
         assert frames == [("openSubagentTab", sub_id), ("subagentDone", sub_id)], frames
@@ -158,22 +197,14 @@ class TestSubagentFinishingMidReplay(_DbRedirectBase):
         printer = _RecordingPrinter()
         server = AgentServer(printer=printer)
         sub_tab = f"tab-parent__sub_{sub_id}"
-        replay = threading.Thread(
-            target=server._replay_session,
-            args=(chat_id, sub_tab),
-            kwargs={"task_id": sub_id, "conn_id": "conn-asking"},
-        )
         held = Pause(
             AgentServer._announce_or_end_subagent_tab.__code__,
             lambda local: local["tab_id"] == sub_tab,
         )
-        with held:
-            replay.start()
-            assert held.paused.wait(30), "the replay never got to the child's announcement"
+        with _held(
+            held, server._replay_session, chat_id, sub_tab, task_id=sub_id, conn_id="conn-asking",
+        ):
             agent_state.unregister(sub_id)
-            held.release()
-            replay.join(30)
-        assert not replay.is_alive(), "the replay never ended"
         about_tab = [
             (ev["type"], ev.get("task_id"), ev.get("connId"))
             for ev in printer.events
@@ -204,25 +235,15 @@ class TestSubagentFinishingMidReplay(_DbRedirectBase):
         printer = _RecordingPrinter()
         server = AgentServer(printer=printer)
         sub_tab = f"tab-parent__sub_{sub_id}"
-        replay = threading.Thread(
-            target=server._open_persisted_subagent_tabs,
-            kwargs={
-                "parent_task_id": parent_id,
-                "parent_tab_id": "tab-parent",
-                "conn_id": "",
-            },
-        )
         held = Pause(
             th._load_subagent_rows_by_parent_task_id.__code__,
             lambda local: local.get("parent_task_id") == parent_id,
         )
-        with held:
-            replay.start()
-            assert held.paused.wait(30), "the replay never loaded the children's rows"
+        with _held(
+            held, server._open_persisted_subagent_tabs,
+            parent_task_id=parent_id, parent_tab_id="tab-parent", conn_id="",
+        ):
             server._replay_session(chat_b, sub_tab)
-            held.release()
-            replay.join(30)
-        assert not replay.is_alive(), "the replay never ended"
         frames = [
             (ev["type"], ev.get("chat_id"))
             for ev in printer.events
@@ -260,19 +281,11 @@ class TestSubagentFinishingMidReplay(_DbRedirectBase):
         sub_tab = f"tab-parent__sub_{first}"
         server._replay_session(chat_id, sub_tab, task_id=first)
         agent_state.unregister(first)
-        ending = threading.Thread(
-            target=_notify_subagent_done, args=(printer, first, "", "", "tab-parent"),
-        )
         held = Pause(
             AgentServer._end_subagent_view.__code__, lambda local: local["tab_id"] == sub_tab,
         )
-        with held:
-            ending.start()
-            assert held.paused.wait(30), "the child's end never reached its tab"
+        with _held(held, _notify_subagent_done, printer, first, "", "", "tab-parent"):
             server._replay_session(chat_id, sub_tab, task_id=second)
-            held.release()
-            ending.join(30)
-        assert not ending.is_alive(), "the child's end never returned"
         frames = _tab_frames(printer.events, sub_tab)
 
         assert frames == [("openSubagentTab", first), ("openSubagentTab", second)], frames
@@ -303,24 +316,19 @@ class TestSubagentFinishingMidReplay(_DbRedirectBase):
         printer.broadcast_agent_model_pick("child-model", "", sub_id)
         printer.broadcast_agent_model_pick("other-model", "tab-other", other_id)
         agent_state.unregister(sub_id)
-        ending = threading.Thread(
-            target=_notify_subagent_done,
-            args=(printer, sub_id, "", "launch-model", "tab-parent"),
-        )
-        takeover = threading.Thread(target=server._replay_session, args=(other_chat, sub_tab))
         held = Pause(
             JsonPrinter.restore_model_pick.__code__, lambda local: local["tab_id"] == sub_tab,
         )
-        with held:
-            ending.start()
-            assert held.paused.wait(30), "the child's end never got to the tab's picker"
-            takeover.start()
-            takeover.join(0.5)  # over before the release only when the restore is a later step
-            held.release()
-            ending.join(30)
-            takeover.join(30)
-        assert not ending.is_alive(), "the child's end never returned"
-        assert not takeover.is_alive(), "the takeover never returned"
+        with _held(
+            held, _notify_subagent_done, printer, sub_id, "", "launch-model", "tab-parent",
+        ):
+            takeover, takeover_errors = _start(server._replay_session, other_chat, sub_tab)
+            try:
+                # Over before the release only when the restore is a later step.
+                takeover.join(0.5)
+            finally:
+                held.release()
+                _finish(takeover, takeover_errors)
         picks = [
             (ev["model"], ev["source"])
             for ev in printer.events

@@ -12,29 +12,32 @@ handlers refuse a live task with a notice and nudge every page with
 ``tasks_updated`` once the rows are gone.  A task is live in this
 process (its agent state) or in another one on the same history (a
 ``kiss`` CLI run, a second daemon: a real child process here), which is
-known by its row alone.
+known by its row alone.  A task or a chat that lies in the archive of
+the history (``kiss.agents.sorcar.history_archive``) is deleted there too.
 """
 
 from __future__ import annotations
 
 import multiprocessing
 import shutil
-import sqlite3
 import tempfile
 import threading
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.tests.server.conftest import (
-    EntryGate,
     clear_agent_states,
     make_capturing_server,
     redirect_persistence,
     restore_persistence,
 )
+from kiss.tests.server.pause import Pause, on_thread
+from kiss.tests.server.test_history_scroll_to_task import archive_chat, live_events
 
 
 def _count(sql: str, *params: object) -> int:
@@ -111,7 +114,8 @@ class TestDeleteTaskPersistence(_DbTest):
             (task_id, "again", "c"),
         )
         _add_events(task_id, 1)
-        assert _count("SELECT COUNT(*) FROM events WHERE task_id = ?", task_id) == 1
+        seqs = [r[0] for r in db.execute("SELECT seq FROM events WHERE task_id = ?", (task_id,))]
+        assert seqs == [0]
 
 
 class TestDeleteChatPersistence(_DbTest):
@@ -182,6 +186,26 @@ class TestDeleteCommands(_DbTest):
         assert _count("SELECT COUNT(*) FROM task_history WHERE chat_id = ?", chat_id) == 0
         assert _count("SELECT COUNT(*) FROM task_history") == 1
         assert {"type": "tasks_updated"} in events
+
+    def test_an_archived_task_or_chat_is_deleted_from_the_archive(self) -> None:
+        """A search of both databases no longer finds it; the rest of the task's chat is live."""
+        chat_id, (doomed, _spared) = archive_chat("doomed needle", "spared needle")
+        gone_chat, _ = archive_chat("doomed needle too")
+        server, events = make_capturing_server()
+
+        server._handle_command({"type": "deleteTask", "taskId": doomed, "tabId": "tab-1"})
+        server._handle_command({"type": "deleteChat", "chatId": gone_chat, "tabId": "tab-1"})
+
+        assert live_events(chat_id) == {"spared needle": 2}
+        assert _count("SELECT COUNT(*) FROM task_history") == 1
+        assert _count("SELECT COUNT(*) FROM events") == 2
+        assert _notices(events) == [] and events.count({"type": "tasks_updated"}) == 2
+        events.clear()
+        server._get_history(query="needle")
+        sessions = [e for e in events if e.get("type") == "history"][0]["sessions"]
+        assert [(s["title"], s.get("archived", False)) for s in sessions] == [
+            ("spared needle", False),
+        ]
 
     def test_a_delete_that_was_done_is_not_answered_as_refused(self) -> None:
         """Nothing of the history is read once the delete is committed.
@@ -367,20 +391,40 @@ class TestTaskOfAnotherProcess(_DbTest):
         spawn = multiprocessing.get_context("spawn")
         self.link, theirs = spawn.Pipe()
         self.peer = spawn.Process(target=_peer, args=(self.tmpdir, theirs), daemon=True)
-        self.peer.start()
-        theirs.close()
+        try:
+            self.peer.start()
+        except BaseException:
+            self.link.close()
+            super().teardown_method()
+            raise
+        finally:
+            theirs.close()
 
     def teardown_method(self) -> None:
-        threading.setprofile(None)
-        self.link.close()  # ends the peer at its next read
-        self.peer.join(30)
-        self.peer.kill()
-        super().teardown_method()
+        try:
+            self._end_peer()
+        finally:
+            super().teardown_method()
 
-    def _in_peer(self, name: str, *args: Any, **kwargs: Any) -> Any:
-        """Return what ``persistence.<name>(*args, **kwargs)`` returned in the peer."""
+    def _end_peer(self) -> None:
+        """Close the link (the peer ends at its next read), reap the peer, kill it if it stays."""
+        self.link.close()
+        self.peer.join(30)
+        if self.peer.exitcode is None:
+            self.peer.kill()
+            self.peer.join(30)
+        assert self.peer.exitcode is not None, "the peer outlived its kill"
+        self.peer.close()
+
+    def _in_peer(
+        self, name: str, *args: Any, answer_within: float = 120, **kwargs: Any,
+    ) -> Any:
+        """Return what ``persistence.<name>(*args, **kwargs)`` returned in the peer.
+
+        The first request waits for the spawned peer's start-up too.
+        """
         self.link.send((name, args, kwargs))
-        assert self.link.poll(120), f"the peer never answered {name}"
+        assert self.link.poll(answer_within), f"the peer never answered {name}"
         return self.link.recv()
 
     def test_a_task_running_in_another_process_is_refused(self) -> None:
@@ -415,17 +459,21 @@ class TestTaskOfAnotherProcess(_DbTest):
     def test_a_sub_task_another_process_starts_meanwhile_keeps_its_tree(self) -> None:
         """The delete is parked at the database: its checks of what runs are behind it."""
         parent, chat_id = th._add_task("parent done")
+        assert self._in_peer("_task_tree", parent) == [parent]  # the peer is up
         server, events = make_capturing_server()
         cmd = {"taskId": parent, "tabId": "tab-x", "connId": "c9"}
-        gate = EntryGate(th._delete_task_rows.__code__)
-        deleter = gate.start(server._cmd_delete_task, cmd)
-        assert gate.reached.wait(10), "the delete never reached the database"
-        self._in_peer(
-            "_add_task", "console child", chat_id, {"subagent": {"parent_task_id": parent}},
-        )
-        gate.release.set()
-        deleter.join(timeout=10)
+        deleter = threading.Thread(target=server._cmd_delete_task, args=(cmd,), daemon=True)
+        with Pause(th._delete_task_rows.__code__, partial(on_thread, deleter)) as held:
+            deleter.start()
+            try:
+                assert held.paused.wait(10), "the delete never reached the database"
+                child = {"subagent": {"parent_task_id": parent}}
+                self._in_peer("_add_task", "console child", chat_id, child, answer_within=30)
+            finally:
+                held.release()
+                deleter.join(timeout=10)
         assert not deleter.is_alive()
+        assert not held.expired, "the delete went on before the sub-task was added"
 
         assert _count("SELECT COUNT(*) FROM task_history") == 2
         assert _count("SELECT COUNT(*) FROM deleted_tasks") == 0
@@ -436,6 +484,7 @@ class TestTaskOfAnotherProcess(_DbTest):
         # Its process killed, nothing runs the sub-task: the tree goes.
         self.peer.kill()
         self.peer.join(30)
+        assert self.peer.exitcode is not None, "the peer outlived its kill"
         server._cmd_delete_task(cmd)
         assert _count("SELECT COUNT(*) FROM task_history") == 0
         assert {"type": "tasks_updated"} in events
@@ -448,7 +497,7 @@ def test_sqlite_rows_are_really_gone_on_disk(tmp_path: Any) -> None:
         task_id, chat_id = th._add_task("on disk")
         _add_events(task_id, 2)
         th._delete_chat(chat_id)
-        other = sqlite3.connect(str(th._DB_PATH))
+        other = db_files.connect(str(th._DB_PATH))
         try:
             assert other.execute("SELECT COUNT(*) FROM task_history").fetchone()[0] == 0
             assert other.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0

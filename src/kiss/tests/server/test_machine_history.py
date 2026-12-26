@@ -36,7 +36,21 @@ from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence, sign_in
+from kiss.tests.server.test_history_scroll_to_task import archive_chat
+
+OWNERS = {"user": "", "isOwner": True}
+"""What a command carries over a machine's link when the owner of the machine that sends it asks.
+
+The daemons of these tests are signed in nowhere, so their owner has no address.  A command
+that names no user is nobody's: the daemon refuses it.
+"""
+
+STRANGERS = {"user": "guest@example.com", "isOwner": False}
+"""What a command carries over a machine's link when somebody the machine lets in nowhere asks."""
+
+STRANGERS_PICK = {"type": "recordFileUsage", "path": "a.py", **STRANGERS}
+"""A stranger's count of a mention they picked: the machine refuses it, and it has no reply."""
 
 ID_SHARED = "c" * 32
 
@@ -104,13 +118,28 @@ class MachineHistoryCase(IsolatedAsyncioTestCase):
         cmd = {"type": "getHistory", "query": "", "offset": 0, "generation": 3, **fields}
         self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
         await self.writer.drain()
-        for _ in range(100):
-            line = await asyncio.wait_for(self.reader.readline(), timeout=20.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == "history" and msg.get("generation") == 3:
-                return msg
-        raise AssertionError("no history reply")
+        return await self._next("history", generation=3)
+
+    async def _next(self, reply_type: str, generation: int | None = None) -> dict[str, Any]:
+        """Return the next *reply_type* message of the page's connection.
+
+        One deadline covers the whole search: the heartbeats and pushes
+        read past it do not extend it.  With *generation* the message is
+        the history page of that generation, read past whatever else
+        comes (a write's notice included); without it a ``notice`` that
+        is not the one asked for fails the search.
+        """
+        async with asyncio.timeout(60):
+            while True:
+                line = await self.reader.readline()
+                assert line, "local connection closed"
+                msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                if msg.get("type") == reply_type and (
+                    generation is None or msg.get("generation") == generation
+                ):
+                    return msg
+                if generation is None:
+                    self.assertNotEqual(msg.get("type"), "notice", msg)
 
     async def _redirect_remote_database(self, target: Path | None) -> None:
         """Ask the remote test daemon to use *target*, then wait for its acknowledgement."""
@@ -136,21 +165,36 @@ class MachineHistoryCase(IsolatedAsyncioTestCase):
         """Check that machine *name*, daemon *remote*, answers while its daemon waits to write."""
         machine = next(m for m in mach.load_machines() if m.name == name)
         alpha = remote.task_ids["chat-r/remote alpha"]
+        # The daemon's write first, held as its UPDATE starts, with the write
+        # lock of its process (``remote_daemon._holding_flag_writes``).  A
+        # daemon also writes on its own once its endpoint is published (the
+        # default cron jobs, the groups of the user chat): a database taken
+        # before the flag write had that lock was met by one of those now
+        # and then, which waited SQLite's 30 s with the lock, the flag write
+        # behind it.  They have ended by now, or wait behind the flag write.
+        # On a lane of its own: a connection's commands are served one at a
+        # time, and this one is not done until the database is free.
+        favorite = {"type": "setFavorite", "taskId": alpha, "isFavorite": True, **OWNERS}
+        hold = remote.home / "hold-flag-writes"
+        hold.touch()
+        started = remote.home / f"flag-write-{alpha}"
+        await asyncio.to_thread(mach.link_for(machine, "writer").request, favorite, "")
+        await self._touched(started)
         holder = sqlite3.connect(remote.home / "history.db", isolation_level=None)
         self.addCleanup(holder.close)
         holder.execute("UPDATE task_history SET cost = 2.5 WHERE id = ?", (alpha,))
         holder.execute("BEGIN IMMEDIATE")
         holder.execute("UPDATE task_history SET cost = 99 WHERE id = ?", (alpha,))
-        # On a lane of its own: a connection's commands are served one at a
-        # time, and this one is not done until the database is free.
-        favorite = {"type": "setFavorite", "taskId": alpha, "isFavorite": True}
-        await asyncio.to_thread(mach.link_for(machine, "writer").request, favorite, "")
-        await asyncio.sleep(1.0)  # the daemon's write now waits for the database
+        started.unlink()
+        # The daemon looks for the file a hundred times a second, and
+        # Windows deletes no file that another process has open.
+        unlink_waiting_for_holders(hold)
+        await self._touched(started)  # started again: the daemon's write waits for the database
 
         link = mach.link_for(machine)
         page = await asyncio.to_thread(mach.fetch_history, machine, "", "", mach.HISTORY_PAGE)
         usage = await asyncio.to_thread(
-            link.request, {"type": "getTaskUsage", "taskIds": [alpha]}, "taskUsage",
+            link.request, {"type": "getTaskUsage", "taskIds": [alpha], **OWNERS}, "taskUsage",
         )
         await self._more_answers(link, alpha)
         await asyncio.to_thread(link.request, {"type": "ping"}, "pong")
@@ -168,6 +212,12 @@ class MachineHistoryCase(IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(0.1)
         self.assertEqual([s["title"] for s in page.rows if s["is_favorite"]], ["remote alpha"])
+
+    async def _touched(self, marker: Path) -> None:
+        """Wait until a remote daemon has touched *marker*, a file of its home."""
+        async with asyncio.timeout(30):
+            while not marker.exists():
+                await asyncio.sleep(0.02)
 
     async def _more_answers(self, link: mach.MachineLink, task_id: str) -> None:
         """Ask over *link* what else a machine answers about *task_id* while its write is stuck.
@@ -314,6 +364,29 @@ class TestMachineHistory(MachineHistoryCase):
             page["sessions"][0]["title"], (await self._history())["sessions"][2]["title"],
         )
 
+    async def test_the_pages_of_a_search_list_each_archived_match_once(self) -> None:
+        """A search goes on into the archive; its pages are still cut from one list.
+
+        A chat that is still used keeps its old tasks in the live database,
+        so a live match may be older than an archived one.
+        """
+        old_live, chat_id = th._add_task("needle live old")
+        th._add_task("recent", chat_id=chat_id)
+        then = time.time() - 90 * 86400
+        db = th._get_db()
+        db.execute(
+            "UPDATE task_history SET timestamp = ?, start_ts = ?, end_ts = ? WHERE id = ?",
+            (then, int(then * 1000), int(then * 1000), old_live),
+        )
+        db.commit()
+        archive_chat("needle archived")
+        th._add_task("needle live new")
+
+        whole = [s["title"] for s in (await self._history(query="needle"))["sessions"]]
+        self.assertCountEqual(whole, ["needle live new", "needle live old", "needle archived"])
+        pages = [await self._history(query="needle", offset=offset, limit=2) for offset in (0, 2)]
+        self.assertEqual([s["title"] for page in pages for s in page["sessions"]], whole)
+
     async def test_without_machines_the_reply_is_local_only(self) -> None:
         """An empty registry: local rows, no stamps, an empty machine list."""
         self.assertIsNotNone(mach.remove_and_tell("box"))
@@ -327,9 +400,13 @@ class TestMachineHistory(MachineHistoryCase):
 
     async def test_the_reply_labels_an_address_named_machine_by_its_host_name(self) -> None:
         """A machine registered by its address is labelled by the host name of its history reply."""
-        mach._hosts.clear()
-        # The daemon of ``box`` added again by its address alone: a machine
-        # has one entry (it is known by its key), so this one replaces ``box``.
+        # Remove the fixture's named registration before adding the daemon by address alone.
+        self.assertEqual(await asyncio.to_thread(mach.remove_and_tell, "box"), "")
+        # Forget only what an earlier test observed of this machine name, so
+        # the label must come from this test's replies.
+        with mach._hosts_lock:
+            mach._hosts.pop("127.0.0.1", None)
+            mach._unsaved_hosts.discard("127.0.0.1")
         await asyncio.to_thread(mach.add_and_introduce, "", self.remote.url, "pw-remote")
         host = socket.gethostname().split(".")[0]
         reply = await self._history()
@@ -401,17 +478,6 @@ class TestMachineHistory(MachineHistoryCase):
         self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
         await self.writer.drain()
         return await self._next(reply_type)
-
-    async def _next(self, reply_type: str) -> dict[str, Any]:
-        """Return the next *reply_type* message of the page's connection."""
-        for _ in range(100):
-            line = await asyncio.wait_for(self.reader.readline(), timeout=20.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == reply_type:
-                return msg
-            self.assertNotEqual(msg.get("type"), "notice", msg)
-        raise AssertionError(f"no {reply_type}")
 
     async def test_writes_to_a_remote_row_reach_its_machine(self) -> None:
         """Favourite, rename, chat star and delete stamped ``machine`` change that machine only."""
@@ -524,7 +590,7 @@ class TestMachineHistory(MachineHistoryCase):
 
         usage = await asyncio.to_thread(
             mach.link_for(machine).request,
-            {"type": "getTaskUsage", "taskIds": [alpha]}, "taskUsage",
+            {"type": "getTaskUsage", "taskIds": [alpha], **OWNERS}, "taskUsage",
         )
         self.assertNotIn("tasks", usage, "a failed read must not pass for 'no such task'")
         self.assertIn("unable to open database file", usage["error"])
@@ -555,6 +621,165 @@ class TestMachineHistory(MachineHistoryCase):
         )
         self.assertEqual(notice["tabId"], "tab-9")
         self.assertIn("nobody", notice["text"])
+
+    async def _notices(self, cmd: dict[str, Any]) -> list[dict[str, Any]]:
+        """Send the CHATS-panel write *cmd*; the notices that came before its ``tasks_updated``.
+
+        One deadline covers the whole search, as in :meth:`_next`.
+        """
+        self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
+        await self.writer.drain()
+        notices: list[dict[str, Any]] = []
+        async with asyncio.timeout(60):
+            while True:
+                line = await self.reader.readline()
+                assert line, "local connection closed"
+                msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                if msg.get("type") == "tasks_updated":
+                    return notices
+                if msg.get("type") == "notice":
+                    notices.append(msg)
+
+    async def test_a_write_that_its_machine_refuses_tells_the_tab_why(self) -> None:
+        """Every CHATS-panel write a machine refuses is answered at once with the machine's words.
+
+        The machine signs in with an account while it runs: the owner of this daemon,
+        who is signed in nowhere, is not its owner any more, and it refuses what this
+        daemon forwards for them with an ``error`` frame.  A star, a rename and a pin
+        have no reply: nobody read the frame, the page got its nudge and no notice.  A
+        delete waited for its ``historyDeleted`` all the same, and said eight seconds
+        later that the machine did not answer.
+        """
+        machine = next(m for m in mach.load_machines() if m.name == "box")
+        alpha = self.remote.task_ids["chat-r/remote alpha"]
+        listed = (await self._history(machine="box"))["sessions"]
+        sign_in(self.remote.home, email="keeper@example.net")
+        # What the machine says to the owner of this daemon now, asked on a lane of its own.
+        asked = await asyncio.to_thread(
+            mach.link_for(machine, "asked").request, {"type": "ping", **OWNERS}, "pong",
+            errors=True,
+        )
+        task, chat = {"taskId": alpha}, {"chatId": "chat-r"}
+        writes: dict[str, dict[str, Any]] = {
+            "setFavorite": {**task, "isFavorite": True},
+            "setChatSummary": {**chat, "summary": "Renamed"},
+            "setChatFavorite": {**chat, "isFavorite": True},
+            "setPinned": {**task, "isPinned": True},
+            "setChatPinned": {**chat, "isPinned": True},
+            "deleteTask": task,
+            "deleteChat": chat,
+        }
+        self.assertEqual(tuple(writes), sidebar_panels.MACHINE_HISTORY_WRITES)
+        refusal = {
+            "type": "notice", "tabId": "tab-9",
+            "text": f"Could not update the history on box: {asked['error']}",
+        }
+        told: dict[str, list[dict[str, Any]]] = {}
+        slowest = 0.0
+        for name, fields in writes.items():
+            sent = time.monotonic()
+            told[name] = await self._notices(
+                {"type": name, **fields, "tabId": "tab-9", "machine": "box"},
+            )
+            slowest = max(slowest, time.monotonic() - sent)
+        self.assertEqual(told, dict.fromkeys(writes, [refusal]))
+        self.assertLess(slowest, mach.REQUEST_TIMEOUT, "a refusal is not waited out")
+        # Signed out again, the machine lists its rows to the owner of this daemon: as they were.
+        (self.remote.home / "relay" / "credentials.json").unlink()
+        self.assertEqual((await self._history(machine="box"))["sessions"], listed)
+
+    def _after_a_refusal_nobody_read(self, write: dict[str, Any]) -> dict[str, Any] | None:
+        """What the owner's *write* is told right after the machine refused somebody else.
+
+        A stranger's ``recordFileUsage`` has no reply and is not waited for: the
+        machine's refusal of it is still on its way when the write goes out on the lane.
+        """
+        machine = next(m for m in mach.load_machines() if m.name == "box")
+        mach.link_for(machine).request(STRANGERS_PICK, "")
+        return sidebar_panels.machine_history_write("box", {**write, **OWNERS})
+
+    async def test_a_write_is_told_what_its_machine_said_of_it_alone(self) -> None:
+        """A write the machine takes gives no notice, whatever the machine refused just before.
+
+        A refusal names no command.  Read as the answer to whatever was sent last, the
+        one of a stranger's command told the owner, 25 times in 40 for a star, that
+        their account is not allowed on the machine, and the star was written.
+        """
+        alpha = self.remote.task_ids["chat-r/remote alpha"]
+        star = {"type": "setFavorite", "taskId": alpha, "isFavorite": True}
+        told = [await asyncio.to_thread(self._after_a_refusal_nobody_read, star) for _ in range(10)]
+        rows = {s["title"]: s for s in (await self._history(machine="box"))["sessions"]}
+        self.assertEqual((told, rows["remote alpha"]["is_favorite"]), ([None] * 10, True))
+        delete = {"type": "deleteTask", "taskId": alpha, "tabId": "tab-9"}
+        told = [
+            await asyncio.to_thread(self._after_a_refusal_nobody_read, delete) for _ in range(10)
+        ]
+        titles = [s["title"] for s in (await self._history(machine="box"))["sessions"]]
+        self.assertEqual((told, titles), ([None] * 10, ["shared task"]))
+
+    def _asked_after_a_refusal_nobody_read(
+        self, task_id: str, refused: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """What the owner's next request is told right after the machine refused *refused*.
+
+        Twice: asked on the link, as the spend of a sub-agent there is, and by the forwarder
+        of the bottom strip's folders, after the forwarder of a mention a stranger picked.
+        """
+        link = mach.link_for(next(m for m in mach.load_machines() if m.name == "box"))
+        link.request(refused, "")
+        usage = link.request(
+            {"type": "getTaskUsage", "taskIds": [task_id], **OWNERS}, "taskUsage", errors=True,
+        )
+        sidebar_panels.machine_file_usage("box", STRANGERS_PICK)
+        return usage, sidebar_panels.machine_work_dirs("box")
+
+    async def test_a_refusal_answers_the_command_it_refuses_and_no_other(self) -> None:
+        """What the machine refuses is the answer to the command it refuses, and to no later one.
+
+        A command without a reply is not waited for, and the machine's refusal of it named
+        no request: the link took it for the answer to what it sent next.  After a
+        stranger's ``recordFileUsage`` the owner was told, 39 times in 40, that the
+        stranger's account is not allowed there, in place of the spend of their task and of
+        the machine's folders; likewise after a command that names no file, and after one
+        that its handler refuses.  A refused ``getMachines`` named no request either, in a
+        reply the link takes by its number alone: it was waited for until the machine
+        counted as one that does not answer.
+        """
+        alpha = self.remote.task_ids["chat-r/remote alpha"]
+        asked = mach.link_for(next(m for m in mach.load_machines() if m.name == "box"), "asked")
+        stranger = await asyncio.to_thread(
+            asked.request, {"type": "ping", **STRANGERS}, "pong", errors=True,
+        )
+        # What the machine says of each command it refuses: where it is dispatched, where it
+        # is validated, and in its handler.
+        refused = {
+            stranger["error"]: STRANGERS_PICK,
+            "Invalid recordFileUsage command: missing path": {"type": "recordFileUsage", **OWNERS},
+            "This project no longer exists.": {
+                "type": "setChatProject", "chatId": "chat-r", "projectId": "gone", **OWNERS,
+            },
+        }
+        told = [
+            await asyncio.to_thread(self._asked_after_a_refusal_nobody_read, alpha, cmd)
+            for cmd in list(refused.values()) * 7
+        ]
+        self.assertEqual(
+            [(alpha in usage.get("tasks", ()), folders["error"]) for usage, folders in told],
+            [(True, "")] * 21,
+        )
+        # Waited for, each refusal is the answer to its own command.
+        words = [
+            (await asyncio.to_thread(asked.request, cmd, "", errors=True, taken=True))["error"]
+            for cmd in refused.values()
+        ]
+        self.assertEqual(words, list(refused))
+        sent = time.monotonic()
+        panel = await asyncio.to_thread(
+            asked.request, {"type": "getMachines", **STRANGERS}, "machines", errors=True,
+        )
+        took = time.monotonic() - sent
+        self.assertEqual((panel["machines"], panel["error"]), ([], stranger["error"]))
+        self.assertLess(took, mach.REQUEST_TIMEOUT, "a refusal is not waited out")
 
     async def test_the_tags_of_a_machine_task_are_read_and_edited_on_that_machine(self) -> None:
         """``getTaskTags`` / ``setTaskTags`` stamped ``machine`` reach that machine's row.
@@ -647,7 +872,6 @@ class TestMachineHistory(MachineHistoryCase):
     async def test_a_dead_machine_hides_nothing_local(self) -> None:
         """A machine down before it ever answered lists nothing; the local rows stay."""
         self.remote.stop()
-        mach._hosts.clear()
         reply = await self._history()
         self.assertEqual(reply["machines"], ["box"])
         self.assertEqual(

@@ -29,34 +29,40 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core.kiss_error import KISSError
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
 from kiss.server.task_runner import inject_keyboard_interrupt
+from kiss.tests.server.conftest import clear_agent_states, join_run_workers
+from kiss.tests.server.parallel_agent_harness import (
+    CapturePrinter,
+    StandInModelServer,
+    finish_response,
+)
 
-
-class _ExplodingRecordingPrinter(JsonPrinter):
-    """Real JsonPrinter whose post-allocation recording setup raises.
-
-    Same pattern as the F14 suite: the raise propagates out of the
-    real ``ChatSorcarAgent.run`` (after the task id is allocated),
-    driving the task runner's per-subtask failure path without
-    touching the agent stack.  A ``KISSError`` because that is the
-    one exception type ``ChatSorcarAgent.run`` re-raises instead
-    of stringifying.
-    """
-
-    def start_recording(self) -> None:
-        raise KISSError("area-C recording backend down")
+# A real SEA whose ``tools()`` raises.  The real run asks it for the
+# toolset before its first model session, so the raise (a ``SeaError``,
+# one of the two types ``SorcarAgent.run`` re-raises instead of
+# stringifying) propagates out of the LLM-driven ``RelentlessAgent.run``
+# and of the real ``ChatSorcarAgent.run``, after the task id is
+# allocated, driving the task runner's per-subtask failure path.
+_BROKEN_TOOLS_SEA = (
+    "from kiss.agents.seas.base.base_sea import BaseSea\n\n\n"
+    "class Sea(BaseSea):\n"
+    "    def tools(self, tools):\n"
+    "        raise RuntimeError('area-C tools backend down')\n"
+)
 
 
 def _noop() -> None:
     """Target for never-started placeholder worker threads."""
+
+
+def _finish_at_once(_request: dict[str, Any]) -> dict[str, Any]:
+    """Answer every stand-in model request with a ``finish`` call."""
+    return finish_response("ok")
 
 
 class TestInjectKeyboardInterrupt(unittest.TestCase):
@@ -68,8 +74,10 @@ class TestInjectKeyboardInterrupt(unittest.TestCase):
         caught: list[BaseException] = []
 
         def victim() -> None:
-            started.set()
+            # Readiness is announced inside the catcher, and the thread
+            # stays parked at short interruptible sleeps until it is hit.
             try:
+                started.set()
                 for _ in range(600):
                     time.sleep(0.05)
             except KeyboardInterrupt as ki:
@@ -87,14 +95,13 @@ class TestInjectKeyboardInterrupt(unittest.TestCase):
         assert len(caught) == 1
         assert isinstance(caught[0], KeyboardInterrupt)
 
-    def test_dead_thread_returns_zero(self) -> None:
-        """A finished thread's ident yields rc == 0 (nothing injected)."""
-        thread = threading.Thread(target=_noop, daemon=True)
-        thread.start()
-        thread.join(timeout=10)
-        tid = thread.ident
-        assert tid is not None
-        assert inject_keyboard_interrupt(tid) == 0
+    def test_unknown_thread_returns_zero(self) -> None:
+        """An id naming no live thread yields rc == 0 (nothing injected).
+
+        A finished thread's ident may be recycled by another thread at
+        any time, so the probe uses 0, which no CPython thread has.
+        """
+        assert inject_keyboard_interrupt(0) == 0
 
 
 class TestThreadAliveSites(unittest.TestCase):
@@ -102,9 +109,7 @@ class TestThreadAliveSites(unittest.TestCase):
 
     def setUp(self) -> None:
         self.server = AgentServer()
-
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
+        self.addCleanup(clear_agent_states)
 
     def test_get_running_task_ids_counts_startup_window(self) -> None:
         """A created-but-unstarted worker counts as running."""
@@ -170,28 +175,12 @@ class TestSingleFailureResultBroadcast(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-rr-c-r3-")
-        self.server = AgentServer(printer=_ExplodingRecordingPrinter())
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
-
-        def recording_broadcast(event: dict[str, Any]) -> None:
-            with self._events_lock:
-                self.events.append(event)
-
-        self.server.printer.broadcast = recording_broadcast  # type: ignore[assignment]
-
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-
-        def stub_run(self_agent: object, **kwargs: object) -> str:
-            return "success: true\nsummary: ok\n"
-
-        self._parent_class.run = stub_run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.standin = StandInModelServer(_finish_at_once)
+        self.addCleanup(self.standin.stop)
+        self.printer = CapturePrinter()
+        self.server = AgentServer(printer=self.printer)
+        self.addCleanup(clear_agent_states)
 
     def _run_and_collect_results(
         self, tab_id: str, extra_cmd: dict[str, Any] | None = None,
@@ -205,25 +194,30 @@ class TestSingleFailureResultBroadcast(unittest.TestCase):
             "workDir": work_dir,
             "useWorktree": False,
             "autoCommit": False,
-            "model": "",
+            "model": "claude-opus-4-6",
+            "modelConfig": self.standin.model_config,
+            "classifyTasks": False,
         }
         cmd.update(extra_cmd or {})
+        earlier = set(threading.enumerate())
         self.server._cmd_run(cmd)
-        state = agent_state.find_by_tab(tab_id)
-        assert state is not None and state.task_thread is not None
-        state.task_thread.join(timeout=60)
-        with self._events_lock:
-            return [e for e in self.events if e.get("type") == "result"]
+        # The worker may already have left its registry slot: join it by name.
+        join_run_workers(earlier, timeout=60)
+        return self.printer.events_of_type("result")
 
     def test_subtask_failure_emits_one_result(self) -> None:
         """Per-subtask failure path: one result event, full payload."""
-        results = self._run_and_collect_results("r3-tab")
+        broken_script = Path(self.tmpdir) / "broken_tools_agent.py"
+        broken_script.write_text(_BROKEN_TOOLS_SEA, encoding="utf-8")
+        results = self._run_and_collect_results(
+            "r3-tab", {"seaPath": str(broken_script)},
+        )
         assert len(results) == 1, (
             f"expected exactly one terminal result event, got {results}"
         )
         result = results[0]
         assert result.get("success") is False
-        assert "area-C recording backend down" in str(result.get("text"))
+        assert "area-C tools backend down" in str(result.get("text"))
         # taskId-vs-tabId fallback: whichever key is present must
         # address this run.
         assert result.get("taskId") or result.get("tabId") == "r3-tab"

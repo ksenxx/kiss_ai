@@ -33,19 +33,28 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import threading
 
 from kiss.core import config as config_module
+from kiss.core import user_context
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.model import Attachment
 
 logger = logging.getLogger(__name__)
 
+#: Who asks the models of the voice input, in the ledger of a guest's
+#: spend (:func:`kiss.server.office_ai.account_guest_agent`).
+VOICE = "KISS Voice"
 LANGUAGE_ID_MODEL = "gemini-3.8-flash-low"
 #: Bound of one language identification request.
 LANGUAGE_ID_TIMEOUT_SECONDS = 10.0
-#: The threads the requests run on, beside the transcription's own: an
-#: utterance's language is asked for while it is being transcribed.
-REQUESTS = concurrent.futures.ThreadPoolExecutor(4, thread_name_prefix="kiss-language-id")
+#: How many requests are under way at once, of all the voice paths
+#: together (:func:`request_language`).
+MAX_REQUESTS = 4
+#: One permit for each request that may still start, on a thread of its
+#: own beside the transcription's: an utterance's language is asked for
+#: while it is being transcribed.
+_free_threads = threading.BoundedSemaphore(MAX_REQUESTS)
 #: The names the model is told the languages by.  A tag missing here is
 #: named by the tag itself.
 LANGUAGE_NAMES = {
@@ -154,12 +163,16 @@ def identify_language(wav: bytes, languages: list[str]) -> str | None:
         model's choice, or ``None`` when there are none, the request
         failed or the reply names none of them.
     """
+    # Imported here: ``office_ai`` imports the speech modules, which import this one.
+    from kiss.server import office_ai
+
     if len(languages) == 1:
         return languages[0]
     if not languages:
         return None
+    agent = KISSAgent("voice-language-id")
     try:
-        reply = KISSAgent("voice-language-id").run(
+        reply = agent.run(
             model_name=LANGUAGE_ID_MODEL,
             prompt_template=language_id_prompt(languages),
             is_agentic=False,
@@ -169,8 +182,59 @@ def identify_language(wav: bytes, languages: list[str]) -> str | None:
             attachments=[Attachment(wav, "audio/wav")],
         )
     except Exception:
-        logger.warning("%s request failed", LANGUAGE_ID_MODEL, exc_info=True)
+        user_context.log_failure(logger, "%s request failed", LANGUAGE_ID_MODEL)
         return None
+    finally:
+        # A guest's request is the guest's spend, answered or not.
+        office_ai.account_guest_agent(VOICE, agent, LANGUAGE_ID_MODEL)
     words = reply.strip().strip(".*`'\" ").lower().split()
     tag = words[0].strip(".*`'\",") if words else ""
     return tag if tag in languages else None
+
+
+def request_language(
+    wav: bytes, languages: list[str],
+) -> concurrent.futures.Future[str | None] | None:
+    """Ask :func:`identify_language` about *wav* on a thread of its own, when one is free.
+
+    A request never waits for its turn.  An API that does not answer
+    keeps a thread for half a minute, and a request that started
+    behind such ones was made, and paid for, after its answer was
+    given up on, with its audio kept until then.
+
+    Args:
+        wav: The utterance as a WAV file.
+        languages: The tags to choose from, at least two.
+
+    Returns:
+        The request, or ``None`` when :data:`MAX_REQUESTS` are under
+        way or no thread can be started: the utterance's language is
+        then the one its transcription names.
+    """
+    if not _free_threads.acquire(blocking=False):
+        return None
+    request: concurrent.futures.Future[str | None] = concurrent.futures.Future()
+    # A thread started for the request, not a pool's queue: a pool
+    # queues the request before it starts a thread, and one it could
+    # not start was still made, and paid for, once a thread was free.
+    thread = threading.Thread(
+        target=_answer, args=(request, wav, languages), name="kiss-language-id", daemon=True,
+    )
+    try:
+        thread.start()
+    except RuntimeError:  # no thread to be had
+        _free_threads.release()
+        logger.warning("No thread for a language request", exc_info=True)
+        return None
+    return request
+
+
+def _answer(
+    request: concurrent.futures.Future[str | None], wav: bytes, languages: list[str],
+) -> None:
+    """Answer *request* with :func:`identify_language` of *wav*, its permit freed first."""
+    try:
+        language = identify_language(wav, languages)
+    finally:
+        _free_threads.release()
+    request.set_result(language)

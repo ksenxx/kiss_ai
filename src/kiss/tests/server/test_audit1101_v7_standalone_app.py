@@ -53,8 +53,18 @@ From the 2026-12-13 audit (V7-9, V7-10, V7-14):
     it is copied leaves no mixed clone (V7-R6), and a browser that
     names another home's profile is not this home's (V7-R7).
 
+From the 2026-12-21 audit (P196-1, P196-2):
+
+15. The process listing is read whatever bytes a command line in it
+    holds: one that is no UTF-8 ended ``kiss-app`` in a traceback.
+16. A profile lock the system refuses to take (a file system without
+    locks) is no error: nothing is prepared and the browser starts.
+    The refusal is the kernel's, by a seccomp filter of the launching
+    process (no mount that refuses locks is to be had without root);
+    the test is skipped where none can be installed.
+
 The tools are stubs on ``PATH`` (none in 5. and 6.: the real ``ps``, a writer
-held with ``sys.setprofile``; none in 14.); the files, threads and
+held with ``sys.setprofile``; none in 14. and 16.); the files, threads and
 processes are real.  The macOS paths run on Linux too: nothing in them
 is platform specific but the tools' names.  The clones are macOS code
 exercised on Linux with copies of ``sleep`` for the browser: which
@@ -77,8 +87,8 @@ import functools
 import inspect
 import json
 import os
-import platform
 import plistlib
+import re
 import shutil
 import signal
 import subprocess
@@ -95,9 +105,10 @@ import pytest
 from kiss.core import utils
 from kiss.core.brand import BRAND
 from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.processes import pid_alive
 from kiss.server import standalone_app
 from kiss.server.tab_registry import TabRegistry
-from kiss.tests.conftest import posix_only, write_sh_stub
+from kiss.tests.conftest import posix_only, source_pinned_env, wait_for, write_sh_stub
 from kiss.tests.server.test_app_window_connection import _app_browser_command, _hold_profile
 
 pytestmark = posix_only("stub commands are sh scripts")
@@ -113,61 +124,76 @@ def _stub(bin_dir: Path, name: str, body: str) -> Path:
 
 
 def _hanging_stub(bin_dir: Path, name: str) -> Path:
-    """A stub that records its pid in ``<stub>.started`` and then sleeps in place."""
+    """A stub that records its pid in ``<stub>.started`` and then sleeps in place.
+
+    The sleep outlasts the call's bounded wait many times over and still
+    ends by itself, so a launcher that never kills it leaves no process
+    behind for long, and the test never signals a pid it does not own.
+    """
     stub = bin_dir / name
-    return _stub(bin_dir, name, f'echo $$ > "{stub}.started"\nexec sleep 60\n')
-
-
-def _alive(pid: int) -> bool:
-    """Whether a process with *pid* exists (a zombie counts as alive)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _wait_until(condition: Callable[[], bool], seconds: float = 10.0) -> bool:
-    """Poll *condition* for up to *seconds*; True once it holds."""
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if condition():
-            return True
-        time.sleep(0.01)
-    return condition()
+    return _stub(bin_dir, name, f'echo $$ > "{stub}.started"\nexec sleep 20\n')
 
 
 def _call_bounded(stub: Path, fn: Callable[..., Any], *args: Any) -> Any:
     """Call ``fn(*args)`` on a thread against the stuck *stub*; return its result.
 
     Asserts that the stub ran and that the call came back within a few
-    seconds of :data:`TIMEOUT`.  Whatever happens, the stuck stub is
-    killed, so a call that never returns (the behaviour under test)
-    leaves no sleeper behind.
+    seconds of :data:`TIMEOUT`.  The stub's sleep ends by itself (see
+    :func:`_hanging_stub`), so a call that never kills it (the behaviour
+    under test) leaves no sleeper for long, and no pid is signalled here.
     """
     results: list[Any] = []
     thread = threading.Thread(target=lambda: results.append(fn(*args)), daemon=True)
     started = time.monotonic()
     thread.start()
-    try:
-        thread.join(TIMEOUT + 5.0)
-        elapsed = time.monotonic() - started
-        marker = Path(f"{stub}.started")
-        assert marker.exists(), f"the {stub.name} stub never ran"
-        assert not thread.is_alive(), f"{stub.name}: still waiting after {elapsed:.1f}s"
-        assert elapsed >= TIMEOUT, f"{stub.name}: came back after {elapsed:.2f}s"
-        pid = int(marker.read_text().split()[0])
-        assert _wait_until(lambda: not _alive(pid), 5.0), f"the {stub.name} stub outlived the call"
-    finally:
-        marker = Path(f"{stub}.started")
-        if marker.exists():
-            try:
-                os.kill(int(marker.read_text().split()[0]), 9)
-            except (OSError, ValueError):
-                pass
+    thread.join(TIMEOUT + 5.0)
+    elapsed = time.monotonic() - started
+    marker = Path(f"{stub}.started")
+    assert wait_for(lambda: marker.exists() and marker.read_text().strip() != "", 1.0), (
+        f"the {stub.name} stub never ran"
+    )
+    assert not thread.is_alive(), f"{stub.name}: still waiting after {elapsed:.1f}s"
+    assert elapsed >= TIMEOUT, f"{stub.name}: came back after {elapsed:.2f}s"
+    pid = int(marker.read_text().split()[0])
+    assert wait_for(lambda: not pid_alive(pid), 5.0), f"the {stub.name} stub outlived the call"
     return results[0]
+
+
+def _end_windows_under(root: Path) -> None:
+    """Kill every process whose command line starts with a path under *root*, and wait for it.
+
+    The windows the launches start detached are no children of the test,
+    so there is no handle to them: they are found by the path of the
+    clone they run from, which is under the test's own *root*.  *root*
+    is quoted for the extended regular expression ``pkill`` takes.
+    """
+    pattern = "^" + re.sub(r"([.\[\\*^$+?(){|])", r"\\\1", f"{root}/")
+    subprocess.run(["pkill", "-KILL", "-f", pattern], check=False, timeout=30)
+    assert wait_for(
+        lambda: subprocess.run(["pgrep", "-f", pattern], capture_output=True, timeout=30)
+        .returncode == 1,
+        30,
+    ), f"a window under {root} outlived the test"
+
+
+def _join_all(threads: list[threading.Thread], seconds: float = 10.0) -> None:
+    """Join each of *threads* that was started, for *seconds* each; fail on one still running."""
+    started = [thread for thread in threads if thread.ident is not None]
+    for thread in started:
+        thread.join(seconds)
+    assert not any(thread.is_alive() for thread in started), "a worker outlived the test"
+
+
+def _wait_stopped(child: subprocess.Popen[bytes], seconds: float = 60.0) -> None:
+    """Wait until *child* stops itself with ``SIGSTOP``; fail when it exits or the time is up."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        pid, status = os.waitpid(child.pid, os.WNOHANG | os.WUNTRACED)
+        if pid:
+            assert os.WIFSTOPPED(status), f"the launch ended (status {status}) before it stopped"
+            return
+        time.sleep(0.01)
+    raise AssertionError("the launch never stopped at start_detached")
 
 
 @pytest.fixture
@@ -216,6 +242,30 @@ def test_failed_ps_is_not_nothing_running(bin_dir: Path, tmp_path: Path) -> None
     assert standalone_app.write_macos_launcher(apps, BRAND, icon, exe, state, None) is None
     assert not exe_copy.exists() and not frameworks.exists()
     assert (bundle / "Contents" / "MacOS" / "launcher").exists()
+
+
+def test_a_command_line_that_is_no_utf8_leaves_the_listing_readable(
+    bin_dir: Path, tmp_path: Path
+) -> None:
+    """The listing names every process of the machine, in whatever bytes its command line holds.
+
+    One named in bytes that are no UTF-8 (a Latin-1 file name) made each
+    look at the bundle's processes raise ``UnicodeDecodeError``, which
+    ended ``kiss-app`` before it opened a window (P196-1).
+
+    The listing is a file because only BSD/macOS ``ps`` prints such
+    bytes raw: procps ``ps`` on Linux prints ``?`` for each one (checked
+    with a real process named ``/tmp/caf\\xe9/Chromium --lang=\\xff``
+    under ``LC_ALL=C``, ``C.UTF-8`` and the default locale), so no real
+    process reaches this branch on a Linux host.
+    """
+    bundle = tmp_path / "Brand.app"
+    browser = f"{bundle}/Contents/MacOS/Chromium --lang="
+    listing = tmp_path / "listing"
+    listing.write_bytes(b"7 /bin/caf\xe9\n" + f"42 {browser}".encode() + b"\xff\n")
+    _stub(bin_dir, "ps", f'cat "{listing}"\n')
+    assert standalone_app.macos_bundle_processes(bundle) == [(42, f"{browser}\ufffd")]
+    assert standalone_app.macos_bundle_in_use(bundle) is True
 
 
 @pytest.mark.usefixtures("short_deadline")
@@ -326,9 +376,9 @@ def test_concurrent_icon_conversions_keep_their_scratch_directories(
     threads = [threading.Thread(target=convert, args=(png,)) for png in (first, second)]
     try:
         threads[0].start()
-        assert _wait_until(Path(f"{first}.started").exists), "the first conversion never ran sips"
+        assert wait_for(Path(f"{first}.started").exists), "the first conversion never ran sips"
         threads[1].start()
-        assert _wait_until(Path(f"{second}.started").exists), "the second conversion never ran"
+        assert wait_for(Path(f"{second}.started").exists), "the second conversion never ran"
         Path(f"{second}.gate").touch()
         threads[1].join(10)
         assert not threads[1].is_alive()
@@ -336,9 +386,10 @@ def test_concurrent_icon_conversions_keep_their_scratch_directories(
         threads[0].join(10)
         assert not threads[0].is_alive()
     finally:
-        # A failed step leaves no stub waiting at its gate.
+        # A failed step leaves no stub waiting at its gate, nor a conversion running on.
         for png in (first, second):
             Path(f"{png}.gate").touch()
+        _join_all(threads)
 
     assert errors == []
     assert results == {"first.png": True, "second.png": True}
@@ -364,7 +415,12 @@ def _start_window(exe_copy: Path) -> tuple[subprocess.Popen[bytes], int]:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    return window, exe_copy.stat().st_ino
+    try:
+        return window, exe_copy.stat().st_ino
+    except BaseException:
+        window.kill()
+        window.wait(10)
+        raise
 
 
 def _copy_sleep(executable: Path) -> None:
@@ -372,7 +428,9 @@ def _copy_sleep(executable: Path) -> None:
     shutil.copy(shutil.which("sleep") or "/bin/sleep", executable)
     if sys.platform == "darwin":
         # macOS kills a relocated Apple-signed executable unless it is signed for its new path.
-        subprocess.run(["codesign", "--force", "--sign", "-", executable], check=True)
+        subprocess.run(
+            ["codesign", "--force", "--sign", "-", executable], check=True, timeout=60
+        )
 
 
 def _browser_bundle(root: Path, version: str, name: str = "Chromium") -> Path:
@@ -408,22 +466,34 @@ def test_concurrent_launcher_writers_keep_the_clone_a_window_runs_from(
     errors: list[BaseException] = []
 
     def write(name: str, in_use: bool | None) -> None:
+        sys.setprofile(a_at_lock if name == "A" else None)
         try:
             results[name] = standalone_app.write_macos_launcher(
                 apps, BRAND, icon, exe, state, browser, in_use
             )
         except BaseException as exc:  # noqa: BLE001 - reported by the assertions below
             errors.append(exc)
+        finally:
+            sys.setprofile(None)
+
+    a_locks = threading.Event()
+
+    def a_at_lock(frame: FrameType, event: str, arg: object) -> None:
+        if event == "c_call" and getattr(arg, "__name__", "") == "flock":
+            a_locks.set()
 
     writer_b = threading.Thread(target=write, args=("B", None))
     writer_a = threading.Thread(target=write, args=("A", False))
     window, inode = None, 0
     try:
         writer_b.start()
-        assert _wait_until(Path(f"{ps}.started").exists), "writer B never listed the processes"
+        assert wait_for(Path(f"{ps}.started").exists), "writer B never listed the processes"
         writer_a.start()
-        writer_a.join(1.0)
-        if not writer_a.is_alive():  # not serialized: the window starts from A's clone
+        # A either asks for the writers' lock B holds, or (not serialized) is through.
+        assert wait_for(lambda: a_locks.is_set() or not writer_a.is_alive(), 60), (
+            "writer A neither asked for the lock nor finished"
+        )
+        if not a_locks.is_set():  # not serialized: the window starts from A's clone
             window, inode = _start_window(exe_copy)
         Path(f"{ps}.gate").touch()
         for writer in (writer_b, writer_a):
@@ -438,6 +508,7 @@ def test_concurrent_launcher_writers_keep_the_clone_a_window_runs_from(
         assert (bundle / "Contents" / "Frameworks" / "helper-v1").is_file()
     finally:
         Path(f"{ps}.gate").touch()
+        _join_all([writer_b, writer_a])
         if window is not None:
             window.kill()
             window.wait(10)
@@ -465,7 +536,7 @@ def test_a_stale_not_in_use_hint_cannot_delete_a_live_clone_of_another_browser(
     assert clone is not None
     window, inode = _start_window(clone)
     try:
-        assert _wait_until(lambda: standalone_app.macos_bundle_in_use(bundle) is True)
+        assert wait_for(lambda: standalone_app.macos_bundle_in_use(bundle) is True)
         updated = _browser_bundle(tmp_path, "2")
         assert standalone_app.write_macos_launcher(
             apps, BRAND, icon, exe, state, updated, in_use=stale_hint
@@ -493,23 +564,11 @@ _LAUNCH = (
     "a.launch_app([str(clone), '300'], log, browser, foreground=not sys.argv[3:], home=home)\n"
 )
 
-# A child the kernel refuses flock(2), with ENOLCK as a file system without locks does (a
-# seccomp filter; its numbers are those of x86-64 Linux): what launching the clone returned,
-# and the descriptors it kept on the lock file.
+# After :data:`_REFUSED_LOCK` (the kernel refuses this child flock(2)): what launching the
+# clone returned, and the descriptors it kept on the lock file.
 _LAUNCH_WITHOUT_FLOCK = (
-    "import ctypes, os, sys; from kiss.server import standalone_app as a\n"
+    "import os; from kiss.server import standalone_app as a\n"
     "home = a.Path(sys.argv[1]); browser, bundle = home / sys.argv[2], a.macos_bundle_path(home)\n"
-    "class Rule(ctypes.Structure):\n"
-    "    _fields_ = [('code', ctypes.c_ushort), ('jt', ctypes.c_ubyte), ('jf', ctypes.c_ubyte),\n"
-    "                ('k', ctypes.c_uint)]\n"
-    "class Program(ctypes.Structure):\n"
-    "    _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.POINTER(Rule))]\n"
-    "rules = (Rule * 4)(Rule(0x20, 0, 0, 0), Rule(0x15, 0, 1, 73),  # the call is flock:\n"
-    "                   Rule(0x06, 0, 0, 0x00050000 | 37),  # fail with ENOLCK\n"
-    "                   Rule(0x06, 0, 0, 0x7fff0000))  # any other call: allowed\n"
-    "program, libc = Program(4, rules), ctypes.CDLL(None, use_errno=True)\n"
-    "assert libc.prctl(38, 1, 0, 0, 0) == 0  # no new privileges, which a filter requires\n"
-    "assert libc.prctl(22, 2, ctypes.byref(program), 0, 0) == 0\n"
     "clone = bundle / 'Contents' / 'MacOS' / browser.name\n"
     "started = a.launch_app(\n"
     "    [str(clone), '0'], home / 'log', browser, foreground=False, home=home)\n"
@@ -615,8 +674,7 @@ def test_a_writers_process_listing_cannot_delete_the_clone_a_launch_starts(
         launcher.start()
         assert steps.reached.wait(60), "launch A neither waited for the lock nor started"
         steps.resume.set()
-        writer.join(180)
-        launcher.join(180)
+        _join_all([writer, launcher], 180)
         assert results == {"A": True, "B": clone.with_name(other.name)}
         assert standalone_app.macos_bundle_in_use(bundle), "the window is not the brand bundle's"
         assert _clone_state(clone) == steps.started, "B replaced the clone under A's window"
@@ -624,7 +682,8 @@ def test_a_writers_process_listing_cannot_delete_the_clone_a_launch_starts(
         assert _clone_state(clone)[1] == [helper], "A started a browser it had not chosen"
     finally:
         steps.resume.set()
-        subprocess.run(["pkill", "-f", f"^{tmp_path}/"], check=False)
+        _join_all([writer, launcher], 180)
+        _end_windows_under(tmp_path)
 
 
 # ``main()`` calls :func:`launch_app` on macOS only: its exit status for "nothing was
@@ -668,12 +727,13 @@ def test_a_launch_that_chose_the_clone_starts_it_or_nothing(
                 capture_output=True,
                 text=True,
                 timeout=60,
+                env=source_pinned_env(),
             )
             assert interrupted.stdout == "True\n", interrupted.stderr
         with (first.parents[1] / "Info.plist").open("wb") as plist:
             plistlib.dump({"CFBundleVersion": "1.1", "CFBundleShortVersionString": "1.1"}, plist)
-        children.append(subprocess.Popen(child))
-        assert _wait_until(lambda: _bundle_pids(bundle) == [children[0].pid], 60)
+        children.append(subprocess.Popen(child, env=source_pinned_env()))
+        assert wait_for(lambda: _bundle_pids(bundle) == [children[0].pid], 60)
         assert standalone_app.macos_bundle_browser(bundle, first) == clone, "a stale clone started"
         running = _clone_state(clone)
         with exclusive_file_lock(lock, blocking=False) as free:
@@ -681,8 +741,8 @@ def test_a_launch_that_chose_the_clone_starts_it_or_nothing(
         for chosen, browser in ((replaced, other), (clone, _browser_bundle(tmp_path, "2"))):
             assert launch([str(chosen), "60"], log, browser) is None
             assert "no longer" in capsys.readouterr().err
-        children.append(subprocess.Popen([*child, "stopped"]))
-        assert os.WIFSTOPPED(os.waitpid(children[1].pid, os.WUNTRACED)[1])
+        children.append(subprocess.Popen([*child, "stopped"], env=source_pinned_env()))
+        _wait_stopped(children[1])
         with exclusive_file_lock(lock, blocking=False) as free:
             assert not free, "a launch does not keep the writers out"
         with pytest.raises(TimeoutError, match="still locked"):
@@ -697,23 +757,26 @@ def test_a_launch_that_chose_the_clone_starts_it_or_nothing(
         (tmp_path / "link").symlink_to(clone)  # a browser path that only resolves into the bundle
         assert launch([str(tmp_path / "link"), "0"], log, tmp_path / "link") is True
         assert capsys.readouterr().err == "" and _clone_state(clone) == running
-        if sys.platform == "linux" and platform.machine() == "x86_64":  # the filter's numbers
-            refused = subprocess.run(
-                [sys.executable, "-c", _LAUNCH_WITHOUT_FLOCK, *child[3:]],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
+        refused = subprocess.run(
+            [sys.executable, "-c", _REFUSED_LOCK + _LAUNCH_WITHOUT_FLOCK, *child[3:]],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=source_pinned_env(),
+        )
+        if refused.returncode != 77:  # 77: no seccomp filter to be had on this host
             assert refused.stdout == "True []\n", refused.stderr
         assert launch([str(replaced), "60"], log, replaced) is None  # $KISS_APP_BROWSER named it
         assert "no longer" in capsys.readouterr().err
         ran = [standalone_app.macos_bundle_processes(b.parents[2]) for b in (clone, first, other)]
         assert len(ran[0] or []) == 3 and ran[1:] == [[], []], "not three windows, all the clone's"
     finally:
-        subprocess.run(["pkill", "-f", f"^{tmp_path}/"], check=False)
-        for started in children:
-            started.kill()
-            started.wait(10)
+        try:
+            _end_windows_under(tmp_path)
+        finally:
+            for started in children:
+                started.kill()
+                started.wait(10)
 
 
 def test_uninstall_removes_the_bundle_as_a_writer_replaces_it(tmp_path: Path) -> None:
@@ -739,25 +802,24 @@ def test_uninstall_removes_the_bundle_as_a_writer_replaces_it(tmp_path: Path) ->
 
     window, inode = _start_window(clone)
     try:
-        assert _wait_until(lambda: standalone_app.macos_bundle_in_use(bundle) is True)
+        assert wait_for(lambda: standalone_app.macos_bundle_in_use(bundle) is True)
         with pytest.raises(OSError, match="in use"):
             standalone_app.uninstall_launcher(home=tmp_path, system="Darwin")
         assert window.poll() is None and clone.stat().st_ino == inode
     finally:
         window.kill()
         window.wait(10)
-    assert _wait_until(lambda: standalone_app.macos_bundle_in_use(bundle) is False)
+    assert wait_for(lambda: standalone_app.macos_bundle_in_use(bundle) is False)
     first = threading.Thread(target=uninstall, args=("first", steps.writer))
     second = threading.Thread(target=uninstall, args=("second", steps.launcher))
-    first.start()
     try:
+        first.start()
         assert steps.listed.wait(60), "the first uninstall never listed the processes"
         second.start()
         assert steps.reached.wait(60), "the second uninstall did not wait for the lock"
     finally:
         steps.resume.set()
-    first.join(60)
-    second.join(60)
+        _join_all([first, second], 60)
     assert results == {"first": bundle, "second": None} and not bundle.exists()
 
 
@@ -794,10 +856,13 @@ def test_a_popup_that_connected_again_gets_the_sweeps_whole_count(
             looked.set()
             reconnected.wait(60)
 
-    window, _ = _start_window(exe)
-    held = _hold_profile(window.pid)
-    try:
-        assert _wait_until(lambda: standalone_app.macos_bundle_pid(exe.parents[2]) == window.pid)
+    with contextlib.ExitStack() as cleanup:
+        window, _ = _start_window(exe)
+        cleanup.callback(window.wait, 10)
+        cleanup.callback(window.kill)
+        held = _hold_profile(window.pid)
+        cleanup.callback(held.unlink, missing_ok=True)
+        assert wait_for(lambda: standalone_app.macos_bundle_pid(exe.parents[2]) == window.pid)
         swept += [sweep(), sweep()]
         reconnect()
         swept += [sweep(), sweep()]
@@ -810,13 +875,10 @@ def test_a_popup_that_connected_again_gets_the_sweeps_whole_count(
         finally:
             reconnected.set()
             sweeper.join(60)
+        assert not sweeper.is_alive(), "the held sweep never ended"
         assert swept == [False] * 5 and window.poll() is None, "a sweep spanning a connection quit"
         assert [sweep(), sweep(), sweep()] == [False, False, True]
         assert window.wait(10) == -signal.SIGTERM and not sweep()
-    finally:
-        held.unlink(missing_ok=True)
-        window.kill()
-        window.wait(10)
 
 
 def _bundle_pids(bundle: Path) -> list[int]:
@@ -824,6 +886,32 @@ def _bundle_pids(bundle: Path) -> list[int]:
     prefix = f"{bundle / 'Contents' / 'MacOS'}/"
     processes = standalone_app.macos_bundle_processes(bundle) or []
     return [pid for pid, command in processes if command.startswith(prefix)]
+
+
+# The stand-in browser of the sweep test below: ``sh`` that ``ps`` lists as
+# the bundle's browser on the app's profile.  It marks the file $READY once
+# its trap is set; SIGUSR1 makes it exec ``sleep``, so the same pid then
+# lists another command line.  It ends by itself within about a minute.
+_EXEC_ON_USR1 = (
+    "trap 'exec sleep 60' USR1; : > \"$READY\"; i=0\n"
+    "while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n"
+)
+
+
+def _start_bundle_browser(
+    bundle: Path, ready: Path, cleanup: contextlib.ExitStack
+) -> subprocess.Popen[bytes]:
+    """Start the stand-in browser of *bundle*; it is killed and reaped by *cleanup*."""
+    argv0, *options = _app_browser_command(bundle / "Contents" / "MacOS" / "Chromium").split(" ")
+    process = subprocess.Popen(
+        [argv0, "-c", _EXEC_ON_USR1, *options],
+        executable="/bin/sh",
+        env={**os.environ, "READY": str(ready)},
+    )
+    cleanup.callback(process.wait, 10)
+    cleanup.callback(process.kill)
+    assert wait_for(ready.exists), "the stand-in browser never set its trap"
+    return process
 
 
 def test_a_sweep_quits_this_homes_browser_only_and_only_while_it_is_the_one_listed(
@@ -834,33 +922,36 @@ def test_a_sweep_quits_this_homes_browser_only_and_only_while_it_is_the_one_list
     Two daemons (two homes, a benchmark's next to the user's) share the
     brand bundle.  The browser of the other one's app, minimized, has no
     window on screen and no popup connected here: the third sweep quit
-    it.  Then this home's browser exits as its windows are looked up
-    (the ``osascript`` stub rewrites what the ``ps`` stub lists) and its
-    pid goes to another process: that one got the SIGTERM.
+    it.  Then this home's browser becomes another program as its
+    windows are looked up (the ``osascript`` stub makes the real
+    process exec ``sleep``, and the real ``ps`` lists it so): the
+    process at that pid is no browser and must get no SIGTERM.
     """
     bundle = tmp_path / "Brand.app"
-    listing = tmp_path / "listing"
-    _stub(bin_dir, "ps", f'cat "{listing}"\n')
     _stub(bin_dir, "osascript", "echo 0\n")
     sweep = functools.partial(standalone_app.sweep_windowless_app, bundle)
-    process = subprocess.Popen(["sleep", "60"])
-    listed = f"{process.pid} {_app_browser_command(bundle / 'Contents' / 'MacOS' / 'Chromium')}\n"
-    listing.write_text(listed, encoding="utf-8")
-    held = _hold_profile(os.getpid())  # the app's profile here: another browser's, or nobody's
-    try:
+    with contextlib.ExitStack() as cleanup:
+        process = _start_bundle_browser(bundle, tmp_path / "ready-1", cleanup)
+        held = _hold_profile(os.getpid())  # the app's profile: another browser's, or nobody's
+        cleanup.callback(held.unlink, missing_ok=True)  # the later holds are this same link
         assert [sweep() for _ in range(4)] == [False] * 4, "the other home's browser was quit"
-        held = _hold_profile(process.pid)
+        _hold_profile(process.pid)
         assert [sweep(), sweep()] == [False, False]
-        _stub(bin_dir, "osascript", f'echo "{process.pid} /usr/bin/other" > "{listing}"\necho 0\n')
+        listed = f"ps -ww -o command= -p {process.pid} | grep -q /Contents/MacOS/"
+        _stub(
+            bin_dir, "osascript",
+            f"if {listed}; then kill -USR1 {process.pid}; fi\n"
+            f"i=0; while {listed} && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n"
+            "echo 0\n",
+        )
         assert not sweep() and process.poll() is None, "a pid that changed hands was signalled"
-        listing.write_text(listed, encoding="utf-8")
+        assert standalone_app.macos_bundle_processes(bundle) == [], "the exec was not observed"
         _stub(bin_dir, "osascript", "echo 0\n")
+        browser = _start_bundle_browser(bundle, tmp_path / "ready-2", cleanup)
+        _hold_profile(browser.pid)
         assert [sweep(), sweep(), sweep()] == [False, False, True]
-        assert process.wait(10) == -signal.SIGTERM
-    finally:
-        held.unlink(missing_ok=True)
-        process.kill()
-        process.wait(10)
+        assert browser.wait(10) == -signal.SIGTERM
+        assert process.poll() is None, "the program that took the pid over was signalled"
 
 
 def test_a_sweep_whose_probes_are_slow_runs_out_of_time_and_counts_no_strike(
@@ -877,24 +968,23 @@ def test_a_sweep_whose_probes_are_slow_runs_out_of_time_and_counts_no_strike(
     """
     monkeypatch.setattr(standalone_app, "PROBE_TIMEOUT_SECS", 1.0)
     bundle = tmp_path / "Brand.app"
-    process = subprocess.Popen(["sleep", "60"])
-    command = _app_browser_command(bundle / "Contents" / "MacOS" / "Chromium")
-    listed = f'echo "{process.pid} {command}"\n'
-    # The sleeps hold neither pipe of their stub: one killed at the deadline is over at once.
-    _stub(bin_dir, "ps", "sleep 0.7 >/dev/null 2>&1\n" + listed)
-    _stub(bin_dir, "osascript", "sleep 0.7 >/dev/null 2>&1\necho 0\n")
     sweep = functools.partial(standalone_app.sweep_windowless_app, bundle)
-    held = _hold_profile(process.pid)
-    try:
+    with contextlib.ExitStack() as cleanup:
+        process = subprocess.Popen(["sleep", "60"])
+        cleanup.callback(process.wait, 10)
+        cleanup.callback(process.kill)
+        command = _app_browser_command(bundle / "Contents" / "MacOS" / "Chromium")
+        listed = f'echo "{process.pid} {command}"\n'
+        # The sleeps hold neither pipe of their stub: one killed at the deadline is over at once.
+        _stub(bin_dir, "ps", "sleep 0.7 >/dev/null 2>&1\n" + listed)
+        _stub(bin_dir, "osascript", "sleep 0.7 >/dev/null 2>&1\necho 0\n")
+        held = _hold_profile(process.pid)
+        cleanup.callback(held.unlink, missing_ok=True)
         assert [sweep() for _ in range(4)] == [False] * 4 and process.poll() is None
         _stub(bin_dir, "ps", listed)
         _stub(bin_dir, "osascript", "echo 0\n")
         assert [sweep(), sweep(), sweep()] == [False, False, True]
         assert process.wait(10) == -signal.SIGTERM
-    finally:
-        held.unlink(missing_ok=True)
-        process.kill()
-        process.wait(10)
 
 
 def test_a_launch_starts_nothing_behind_a_lock_it_cannot_open(
@@ -942,8 +1032,8 @@ def test_a_launch_starts_nothing_behind_a_lock_it_cannot_open(
     finally:
         lock.chmod(0o600)
         steps.resume.set()
-        writer.join(180)
-        subprocess.run(["pkill", "-f", f"^{tmp_path}/"], check=False)
+        _join_all([writer], 180)
+        _end_windows_under(tmp_path)
     # A lock file nobody can make is no writer's either: that launch goes ahead unlocked.
     apps.chmod(0o500)
     try:
@@ -955,11 +1045,12 @@ def test_a_launch_starts_nothing_behind_a_lock_it_cannot_open(
 def _profiled(hook: Callable[[FrameType, str, object], None], fn: Callable[..., Any], *args: Any,
               **kwargs: Any) -> Any:
     """Call *fn* with the ``sys.setprofile`` *hook* of this thread set for the call."""
+    previous = sys.getprofile()
     sys.setprofile(hook)
     try:
         return fn(*args, **kwargs)
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
 
 
 def _tabs_of(path: Path) -> object:
@@ -1210,6 +1301,11 @@ import sys
 from pathlib import Path
 from kiss.server import standalone_app
 profile = Path(sys.argv[1])
+def contended(frame, event, arg):  # its first try at the launch lock failed: it waits now
+    if event == "return" and frame.f_code.co_name == "lock_exclusive" and not arg:
+        sys.setprofile(None)
+        profile.with_name("contended").touch()
+sys.setprofile(contended)
 prepared = standalone_app.prepare_profile(profile, False, *map(float, sys.argv[2:])) is not None
 # Its browser starts: it writes the state it goes on from.
 (profile / "Local State").write_text('{"profile": {"generation": 1}}', encoding="utf-8")
@@ -1233,6 +1329,7 @@ def test_no_browser_starts_between_the_last_look_at_the_picker_switch_and_its_wr
     local_state = profile / "Local State"
     local_state.write_text(json.dumps({"profile": {"generation": 0}}), encoding="utf-8")
     launches: list[subprocess.Popen[str]] = []
+    outputs: list[str] = []
 
     def second_launch(frame: FrameType, event: str, arg: object) -> None:
         if event == "call" and frame.f_code is standalone_app.atomic_write_text.__code__:
@@ -1241,14 +1338,16 @@ def test_no_browser_starts_between_the_last_look_at_the_picker_switch_and_its_wr
                 [sys.executable, "-c", _SECOND_LAUNCH, str(profile)],
                 stdout=subprocess.PIPE,
                 text=True,
-                env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)),
+                env=source_pinned_env(),
             ))
-            # It waits for this launch's lock for ten seconds: it is not through in two.
-            with pytest.raises(subprocess.TimeoutExpired):
-                launches[0].wait(2)
+            # It has tried this launch's lock, and waits for it (ten seconds) instead of starting.
+            assert wait_for(contended.exists, 60), "the second launch never tried the lock"
+            assert launches[0].poll() is None, "the second launch did not wait for the lock"
 
-    lock = _profiled(second_launch, standalone_app.prepare_profile, profile, False)
+    contended = tmp_path / "contended"
+    lock = None
     try:
+        lock = _profiled(second_launch, standalone_app.prepare_profile, profile, False)
         assert lock is not None and not os.get_inheritable(lock)
         assert json.loads(local_state.read_text(encoding="utf-8"))["profile"] == {
             "generation": 0, "show_picker_on_startup": False,
@@ -1256,7 +1355,14 @@ def test_no_browser_starts_between_the_last_look_at_the_picker_switch_and_its_wr
     finally:
         if lock is not None:
             os.close(lock)  # this launch's browser has started
-    assert launches[0].communicate(timeout=60)[0] == "started True\n"
+        for launched in launches:
+            try:
+                outputs.append(launched.communicate(timeout=60)[0])
+            finally:
+                if launched.poll() is None:
+                    launched.kill()
+                    launched.communicate(timeout=10)
+    assert outputs == ["started True\n"]
     assert json.loads(local_state.read_text(encoding="utf-8"))["profile"] == {"generation": 1}
     # A browser on the profile: nothing is prepared, and nothing waited for.
     held = profile / "SingletonLock"
@@ -1267,9 +1373,12 @@ def test_no_browser_starts_between_the_last_look_at_the_picker_switch_and_its_wr
     held.unlink()
     # The browser a launch in the foreground becomes keeps the lock: it is inherited.
     lock = standalone_app.prepare_profile(profile, True)
-    assert lock is not None and os.get_inheritable(lock)
-    assert standalone_app.prepare_profile(profile, False, timeout=0.2) is None, "held by this one"
-    os.close(lock)
+    try:
+        assert lock is not None and os.get_inheritable(lock)
+        assert standalone_app.prepare_profile(profile, False, timeout=0.2) is None, "held here"
+    finally:
+        if lock is not None:
+            os.close(lock)
 
 
 def test_a_write_that_stalls_leaves_the_state_of_a_browser_started_meanwhile(
@@ -1297,7 +1406,7 @@ def test_a_write_that_stalls_leaves_the_state_of_a_browser_started_meanwhile(
                 text=True,
                 timeout=60,
                 check=True,
-                env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)),
+                env=source_pinned_env(),
             ).stdout)
 
     lock = _profiled(second_launch, standalone_app.prepare_profile, profile, False)
@@ -1306,6 +1415,51 @@ def test_a_write_that_stalls_leaves_the_state_of_a_browser_started_meanwhile(
     assert started == ["started False\n"]
     assert json.loads(local_state.read_text(encoding="utf-8"))["profile"] == {"generation": 1}
     assert os.listdir(profile) == ["Local State"], "the file written out is removed"
+    assert (tmp_path / "contended").exists(), "the second launch never tried the lock"
+
+
+_REFUSED_LOCK = """
+import ctypes, errno, platform, struct, sys
+# A seccomp filter of this process: flock(2) fails with ENOLCK, as on a mount without locks.
+flock = {"x86_64": 73, "aarch64": 32}.get(platform.machine())  # the system call's number
+if sys.platform != "linux" or flock is None:
+    sys.exit(77)
+code = [
+    (0x20, 0, 0, 0),  # load the number of the system call
+    (0x15, 0, 1, flock),  # flock: the next step; any other: the one after it
+    (0x06, 0, 0, 0x50000 | errno.ENOLCK),  # fail with ENOLCK
+    (0x06, 0, 0, 0x7FFF0000),  # allow
+]
+steps = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *step) for step in code))
+program = struct.pack("HP", len(code), ctypes.addressof(steps))
+libc = ctypes.CDLL(None)
+# PR_SET_NO_NEW_PRIVS, which lets an unprivileged process PR_SET_SECCOMP its filter.
+if libc.prctl(38, 1, 0, 0, 0) or libc.prctl(22, 2, program, 0, 0):
+    sys.exit(77)
+"""
+
+
+def test_a_launch_whose_lock_the_system_refuses_starts_its_browser_unprepared(
+    tmp_path: Path,
+) -> None:
+    """A profile on a file system without locks: nothing is prepared, the browser starts.
+
+    The refusal (``ENOLCK``: no lock to be had, not one another launch
+    holds) went up through ``main()``, so ``kiss-app`` ended in a
+    traceback and started nothing (P196-2).
+    """
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    launch = subprocess.run(
+        [sys.executable, "-c", _REFUSED_LOCK + _SECOND_LAUNCH, str(profile)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=source_pinned_env(),
+    )
+    if launch.returncode == 77:
+        pytest.skip("no seccomp filter to be had here")
+    assert (launch.returncode, launch.stdout) == (0, "started False\n"), launch.stderr
 
 
 def test_a_browser_on_another_homes_profile_is_not_this_homes(tmp_path: Path) -> None:
@@ -1331,12 +1485,17 @@ def test_a_browser_on_another_homes_profile_is_not_this_homes(tmp_path: Path) ->
         "none": [],
         "this": [f"--user-data-dir={this}"],
     }
-    browsers = {
-        home: subprocess.Popen([str(browser), "-c", "import time; time.sleep(120)", *profile])
-        for home, profile in named.items()
-    }
-    held = _hold_profile(browsers["other"].pid)
-    try:
+    with contextlib.ExitStack() as cleanup:
+        browsers: dict[str, subprocess.Popen[bytes]] = {}
+        for home, profile in named.items():
+            process = subprocess.Popen(
+                [str(browser), "-c", "import time; time.sleep(120)", *profile]
+            )
+            cleanup.callback(process.wait, 10)
+            cleanup.callback(process.kill)
+            browsers[home] = process
+        held = _hold_profile(browsers["other"].pid)
+        cleanup.callback(held.unlink, missing_ok=True)  # every later hold is this same link
         deadline = time.monotonic() + 30
         while len(standalone_app.macos_bundle_processes(bundle) or []) < len(browsers):
             assert time.monotonic() < deadline, "the browsers never showed in the listing"
@@ -1346,11 +1505,6 @@ def test_a_browser_on_another_homes_profile_is_not_this_homes(tmp_path: Path) ->
             assert standalone_app.macos_bundle_pid(bundle) is None, home
         held = _hold_profile(browsers["this"].pid)
         assert standalone_app.macos_bundle_pid(bundle) == browsers["this"].pid
-    finally:
-        held.unlink(missing_ok=True)
-        for process in browsers.values():
-            process.kill()
-            process.wait(10)
 
 
 def test_uninstall_empties_no_folder_at_a_file_launchers_path(tmp_path: Path) -> None:

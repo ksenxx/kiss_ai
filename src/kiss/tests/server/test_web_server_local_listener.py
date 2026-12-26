@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
 import stat
 import tempfile
 from pathlib import Path
@@ -36,70 +35,42 @@ import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar import local_endpoint
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import posix_only
-from kiss.tests.local_ws import LocalReader, open_local_connection
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
+from kiss.tests.server.conftest import (
+    recv_until,
+    redirect_persistence,
+    restore_persistence,
+)
 
 
 class TestLocalListener(IsolatedAsyncioTestCase):
     """End-to-end tests for the local channel."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        from kiss.tests.local_ws import _generate_self_signed_cert
-        _generate_self_signed_cert(certfile, keyfile)
-
+        self.tmpdir = self.enterContext(
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True),
+        )
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(th._close_thread_db)
         self.endpoint_file = Path(self.tmpdir) / "sorcar-local.json"
-        self.server = RemoteAccessServer(
+        self.server = self._make_server("", self.endpoint_file)
+        await self.server.start_async()
+
+    def _make_server(self, suffix: str, endpoint_file: Path) -> RemoteAccessServer:
+        """Return a daemon (not started) whose ``stop_async`` is registered as a cleanup."""
+        certfile = Path(self.tmpdir) / f"cert{suffix}.pem"
+        keyfile = Path(self.tmpdir) / f"key{suffix}.pem"
+        _generate_self_signed_cert(certfile, keyfile)
+        server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
             certfile=str(certfile),
             keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=self.endpoint_file,
+            url_file=Path(self.tmpdir) / f"remote-url{suffix}.json",
+            local_endpoint_file=endpoint_file,
         )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    async def _read_event(
-        self, reader: LocalReader, timeout: float = 1.0,
-    ) -> dict[str, object]:
-        """Read one newline-delimited JSON message from the local channel."""
-        line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-        assert line, "local connection closed unexpectedly"
-        msg = json.loads(line.decode("utf-8"))
-        assert isinstance(msg, dict)
-        return msg
-
-    async def _drain_events(
-        self,
-        reader: LocalReader,
-        wanted_type: str,
-        max_events: int = 50,
-        timeout: float = 1.0,
-    ) -> dict[str, object]:
-        """Read events until *wanted_type* is observed or budget expires.
-
-        Callers pass a generous *timeout*: it only bounds a hang, while a
-        ``ready`` reply took over 2 s on a Windows box running 49 test
-        splits.
-        """
-        for _ in range(max_events):
-            msg = await self._read_event(reader, timeout=timeout)
-            if msg.get("type") == wanted_type:
-                return msg
-        raise AssertionError(
-            f"did not observe a {wanted_type!r} event within "
-            f"{max_events} messages",
-        )
+        self.addAsyncCleanup(server.stop_async)
+        return server
 
     async def test_endpoint_file_describes_this_daemon(self) -> None:
         """The endpoint file names this daemon's port, token, CA and pid."""
@@ -146,7 +117,7 @@ class TestLocalListener(IsolatedAsyncioTestCase):
                 ).encode("utf-8") + b"\n",
             )
             await writer.drain()
-            focus = await self._drain_events(reader, "focusInput", timeout=10.0)
+            focus = await recv_until(reader.readline, "focusInput", 10.0)
             self.assertEqual(focus.get("tabId"), "tab-local-1")
         finally:
             writer.close()
@@ -166,12 +137,12 @@ class TestLocalListener(IsolatedAsyncioTestCase):
                 ).encode("utf-8") + b"\n",
             )
             await writer.drain()
-            await self._drain_events(reader, "focusInput", timeout=10.0)
+            await recv_until(reader.readline, "focusInput", 10.0)
 
             self.server._printer.broadcast(
                 {"type": "ping", "tabId": "tab-local-3", "value": 42},
             )
-            ping = await self._drain_events(reader, "ping", timeout=10.0)
+            ping = await recv_until(reader.readline, "ping", 10.0)
             self.assertEqual(ping.get("value"), 42)
             self.assertEqual(ping.get("tabId"), "tab-local-3")
         finally:
@@ -199,14 +170,15 @@ class TestLocalListener(IsolatedAsyncioTestCase):
                 ).encode("utf-8") + b"\n",
             )
             await writer.drain()
-            await self._drain_events(reader, "focusInput", timeout=10.0)
+            await recv_until(reader.readline, "focusInput", 10.0)
 
             big_b64 = "A" * (200 * 1024)
             submit = {
                 "type": "submit",
                 "tabId": "tab-local-att",
                 "prompt": "look at this image",
-                "model": "",
+                # Unavailable on purpose: the run is refused, no provider is called.
+                "model": "no-such-model-local-att",
                 "workDir": self.tmpdir,
                 "attachments": [
                     {
@@ -223,11 +195,15 @@ class TestLocalListener(IsolatedAsyncioTestCase):
             writer.write(line)
             await writer.drain()
 
-            echo = await self._drain_events(
-                reader, "setTaskText", timeout=5.0,
-            )
+            echo = await recv_until(reader.readline, "setTaskText", 5.0)
             self.assertEqual(echo.get("text"), "look at this image")
             self.assertEqual(echo.get("tabId"), "tab-local-att")
+            async with asyncio.timeout(30):
+                while True:
+                    msg = json.loads(await reader.readline())
+                    if msg.get("type") == "status" and msg.get("running") is False:
+                        break
+            self.assertEqual(msg.get("tabId"), "tab-local-att")
         finally:
             writer.close()
             try:
@@ -249,9 +225,7 @@ class TestLocalListener(IsolatedAsyncioTestCase):
             query = json.dumps({"type": "activeTasksQuery"}).encode("utf-8")
             writer.write(query + b"\n")
             await writer.drain()
-            msg = await self._drain_events(
-                reader, "activeTasksResponse", timeout=10.0,
-            )
+            msg = await recv_until(reader.readline, "activeTasksResponse", 10.0)
             self.assertEqual(msg.get("count"), 0)
             self.assertEqual(msg.get("tabs"), [])
         finally:
@@ -289,9 +263,7 @@ class TestLocalListener(IsolatedAsyncioTestCase):
                     + b"\n",
                 )
                 await writer.drain()
-                msg = await self._drain_events(
-                    reader, "activeTasksResponse", timeout=10.0,
-                )
+                msg = await recv_until(reader.readline, "activeTasksResponse", 10.0)
                 self.assertEqual(msg.get("count"), 1)
                 tabs = msg.get("tabs")
                 self.assertIsInstance(tabs, list)
@@ -309,19 +281,8 @@ class TestLocalListener(IsolatedAsyncioTestCase):
 
     async def test_stop_async_removes_endpoint_file(self) -> None:
         """``stop_async`` removes the endpoint file it wrote on shutdown."""
-        certfile = Path(self.tmpdir) / "cert2.pem"
-        keyfile = Path(self.tmpdir) / "key2.pem"
-        from kiss.tests.local_ws import _generate_self_signed_cert
-        _generate_self_signed_cert(certfile, keyfile)
         extra_endpoint = Path(self.tmpdir) / "sorcar-local-extra.json"
-        srv = RemoteAccessServer(
-            host="127.0.0.1",
-            port=0,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url-2.json",
-            local_endpoint_file=extra_endpoint,
-        )
+        srv = self._make_server("2", extra_endpoint)
         await srv.start_async()
         self.assertTrue(extra_endpoint.exists())
         await srv.stop_async()
@@ -331,33 +292,17 @@ class TestLocalListener(IsolatedAsyncioTestCase):
         """A daemon stopping after a successor took over must not delete
         the successor's endpoint file: the token in the file is the
         ownership witness."""
-        certfile = Path(self.tmpdir) / "cert3.pem"
-        keyfile = Path(self.tmpdir) / "key3.pem"
-        from kiss.tests.local_ws import _generate_self_signed_cert
-        _generate_self_signed_cert(certfile, keyfile)
         shared = Path(self.tmpdir) / "sorcar-local-shared.json"
-        first = RemoteAccessServer(
-            host="127.0.0.1", port=0, certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url-3.json",
-            local_endpoint_file=shared,
-        )
+        first = self._make_server("3", shared)
         await first.start_async()
-        second = RemoteAccessServer(
-            host="127.0.0.1", port=0, certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url-4.json",
-            local_endpoint_file=shared,
-        )
+        second = self._make_server("4", shared)
         await second.start_async()
-        try:
-            written = local_endpoint.read_endpoint(shared)
-            assert written is not None
-            self.assertEqual(written.token, second.local_token)
-            await first.stop_async()
-            still = local_endpoint.read_endpoint(shared)
-            assert still is not None
-            self.assertEqual(still.token, second.local_token)
-        finally:
-            await second.stop_async()
+        written = local_endpoint.read_endpoint(shared)
+        assert written is not None
+        self.assertEqual(written.token, second.local_token)
+        await first.stop_async()
+        still = local_endpoint.read_endpoint(shared)
+        assert still is not None
+        self.assertEqual(still.token, second.local_token)
+        await second.stop_async()
         self.assertFalse(shared.exists())

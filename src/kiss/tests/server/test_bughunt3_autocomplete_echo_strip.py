@@ -39,10 +39,23 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
+from kiss.tests.local_ws import (
+    LocalReader,
+    LocalWriter,
+    make_test_tls,
+    open_local_connection,
+)
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+
+
+async def _close_writer(writer: LocalWriter) -> None:
+    """Close one local connection, whatever state it is in."""
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except Exception:  # noqa: BLE001 - the connection may be gone already
+        pass
 
 
 class TestGhostSuffixNotEchoStripped(IsolatedAsyncioTestCase):
@@ -50,13 +63,11 @@ class TestGhostSuffixNotEchoStripped(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        from kiss.tests.local_ws import _generate_self_signed_cert
-        _generate_self_signed_cert(certfile, keyfile)
-
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        # Every step is undone (cleanups, last first) even when a later
+        # one fails: asyncTearDown would not run after a failed setUp.
+        certfile, keyfile, _ = make_test_tls(Path(self.tmpdir))
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
@@ -65,26 +76,14 @@ class TestGhostSuffixNotEchoStripped(IsolatedAsyncioTestCase):
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-        self._writers: list[LocalWriter] = []
-
-    async def asyncTearDown(self) -> None:
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect(
         self,
     ) -> tuple[LocalReader, LocalWriter]:
         reader, writer = await open_local_connection(self.server)
-        self._writers.append(writer)
+        self.addAsyncCleanup(_close_writer, writer)
         return reader, writer
 
     async def _send(

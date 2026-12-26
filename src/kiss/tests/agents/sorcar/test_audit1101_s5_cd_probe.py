@@ -37,12 +37,15 @@ from kiss.agents.sorcar.edit_guards import HEREDOC_VERDICT
 from kiss.agents.sorcar.exec_bridge import ExecBridge
 from kiss.agents.sorcar.useful_tools import CD_VERDICT, NOT_STARTED
 from kiss.benchmarks.terminal_bench.exec_bridge_server import ExecBridgeServer
-from kiss.tests.agents.seas.test_coding_sea_evidence_gate import LocalEnvironment, _close, _Loop
+from kiss.tests.agents.seas.test_coding_sea_evidence_gate import (
+    LocalEnvironment,
+    _close,
+    local_shell,
+)
 from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
 from kiss.tests.agents.sorcar.test_docker_parity_2026_10_31 import _Harness
+from kiss.tests.loop_thread import LoopThread
 from kiss.tests.server.pause import Pause
-
-pytestmark = pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not running")
 
 MISSING_DIR = "/s5-directory-that-does-not-exist"
 REWRITE = f"cd {MISSING_DIR} && cat > {{path}} <<'EOF'\nwrong\nEOF"
@@ -50,7 +53,12 @@ REWRITE = f"cd {MISSING_DIR} && cat > {{path}} <<'EOF'\nwrong\nEOF"
 
 @pytest.fixture(scope="module")
 def env() -> Iterator[DockerManager]:
-    """One container of :data:`IMAGE` working in ``/tmp`` for the whole module."""
+    """One container of :data:`IMAGE` working in ``/tmp`` for the whole module.
+
+    Its tests are skipped where no Docker daemon runs; the bridge's test needs none.
+    """
+    if not is_docker_available():
+        pytest.skip("Docker daemon is not running")
     manager = DockerManager(IMAGE, workdir="/tmp", mount_shared_volume=False)
     manager.open()
     try:
@@ -123,9 +131,10 @@ def test_the_existence_probe_keeps_its_conservative_answer(env: DockerManager) -
     assert env.Bash("test -e /tmp/fan-unchecked.txt", "check", 30, 500) == "[exit code: 1]"
 
 
+@local_shell
 def test_the_bridge_refuses_a_rewrite_after_a_stopped_directory_probe(tmp_path: Path) -> None:
     """``ExecBridge`` answers its ``test -d`` the same way: a stopped probe is no directory."""
-    loop = _Loop()
+    loop = LoopThread()
     server = ExecBridgeServer(LocalEnvironment(str(tmp_path)), loop.loop)
     try:
         with ExecBridge(f"exec:{server.url}") as bridge:

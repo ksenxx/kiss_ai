@@ -16,10 +16,10 @@ core+sorcar+server-only test methods to tests/server).
 from __future__ import annotations
 
 import tempfile
-import threading
 import unittest
 from pathlib import Path
-from typing import Any
+
+from kiss.tests.server.conftest import make_capturing_server
 
 
 class TestCmdSaveConfigHandlesHeaders(unittest.TestCase):
@@ -49,28 +49,11 @@ class TestCmdSaveConfigHandlesHeaders(unittest.TestCase):
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def test_save_config_persists_headers(self) -> None:
-        from kiss.server.commands import _CommandsMixin
+        from kiss.core.user_config import load_config
 
-        class FakePrinter:
-            def __init__(self) -> None:
-                self.messages: list[dict[str, Any]] = []
-
-            def broadcast(self, msg: dict[str, Any]) -> None:
-                self.messages.append(msg)
-
-        class FakeServer(_CommandsMixin):
-            def __init__(self) -> None:
-                self.printer = FakePrinter()  # type: ignore[assignment]
-                self.work_dir = "/tmp"
-                self._state_lock = threading.RLock()
-                self._default_model = ""
-                self._models_revision = 0
-
-            def _get_models(self, conn_id: str = "", generation: int = 0) -> None:
-                pass
-
-        server = FakeServer()
-        server._cmd_save_config({
+        server, events = make_capturing_server()
+        server._handle_command({
+            "type": "saveConfig",
             "config": {
                 "custom_headers": "X-Test:123\nAuth:Bearer abc",
                 "max_budget": 100,
@@ -78,14 +61,12 @@ class TestCmdSaveConfigHandlesHeaders(unittest.TestCase):
             "apiKeys": {},
         })
 
-        from kiss.core.user_config import load_config
-
         cfg = load_config()
         assert cfg["custom_headers"] == "X-Test:123\nAuth:Bearer abc"
 
-        config_msgs = [
-            m for m in server.printer.messages  # type: ignore[union-attr, attr-defined]
-            if m.get("type") == "configData"
-        ]
-        assert len(config_msgs) == 1
-        assert config_msgs[0]["config"]["custom_headers"] == "X-Test:123\nAuth:Bearer abc"
+        types = [e["type"] for e in events]
+        assert "error" not in types, events
+        assert types.count("configData") == 1
+        assert "models" in types
+        config_msg = next(e for e in events if e["type"] == "configData")
+        assert config_msg["config"]["custom_headers"] == "X-Test:123\nAuth:Bearer abc"

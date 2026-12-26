@@ -63,18 +63,12 @@ function deterministicId(parentId) {
   return taskId => parentId + '__sub_' + taskId;
 }
 
-function assertOneTabPerSubagent(win, taskIds, where) {
-  assert.strictEqual(
-    subagentTabEls(win).length,
-    taskIds.length,
-    'DUPLICATE SUB-AGENT TABS (' +
-      where +
-      '): ' +
-      taskIds.length +
-      ' sub-agents but ' +
-      subagentTabEls(win).length +
-      ' open sub-agent tabs: ' +
-      JSON.stringify(openSubTabIds(win)),
+/** The open sub-agent tabs are exactly *tabIds*: one per sub-agent. */
+function assertOneTabPerSubagent(win, tabIds, where) {
+  assert.deepStrictEqual(
+    openSubTabIds(win).sort(),
+    [...tabIds].sort(),
+    'DUPLICATE OR MISSING SUB-AGENT TABS (' + where + ')',
   );
 }
 
@@ -123,7 +117,7 @@ function testPersistedReplayIdsDoNotDuplicate() {
     });
   });
 
-  assertOneTabPerSubagent(win, taskIds, 'persisted replay ids');
+  assertOneTabPerSubagent(win, liveTabIds, 'persisted replay ids');
   const closesAfter = client.drain().filter(m => m.type === 'closeTab').length;
   assert.strictEqual(
     closesAfter,
@@ -141,7 +135,7 @@ function testPersistedReplayIdsDoNotDuplicate() {
       extras: {command: 'echo sub-live'},
     });
   }
-  assertOneTabPerSubagent(win, taskIds, 'live events after the replay');
+  assertOneTabPerSubagent(win, liveTabIds, 'live events after the replay');
   win.close();
   console.log('  ok - persisted replay ids reuse one tab');
 }
@@ -152,9 +146,11 @@ function testPersistedReplayIdsDoNotDuplicate() {
 // daemon's own announcement, it is
 // testMixedRegistrationDoesNotDuplicate's.)
 function testRepeatedNewTabDoesNotDuplicate() {
-  const {win, parentId, taskIds} = bootParallelRun(2, makeWebappClient(), {
-    replay: true,
-  });
+  const {win, parentId, taskIds, subTabIds} = bootParallelRun(
+    2,
+    makeWebappClient(),
+    {replay: true},
+  );
   send(win, {
     type: 'openSubagentTab',
     tab_id: 'task-parent__sub_0',
@@ -172,7 +168,11 @@ function testRepeatedNewTabDoesNotDuplicate() {
       taskId: '',
     });
   }
-  assertOneTabPerSubagent(win, taskIds, 'repeated new_tab');
+  assertOneTabPerSubagent(
+    win,
+    ['task-parent__sub_0', subTabIds[1]],
+    'repeated new_tab',
+  );
   win.close();
   console.log('  ok - a repeated new_tab reuses one tab');
 }
@@ -207,7 +207,7 @@ function testMixedRegistrationDoesNotDuplicate() {
       isSubagentTab: true,
     });
   });
-  assertOneTabPerSubagent(win, taskIds, 'mixed regs');
+  assertOneTabPerSubagent(win, liveTabIds, 'mixed regs');
 
   // Once finished, the sub-agents are history: they stay closed
   // however the daemon re-announces their end.

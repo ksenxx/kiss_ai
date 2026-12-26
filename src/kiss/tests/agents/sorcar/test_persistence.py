@@ -6,41 +6,42 @@
 
 import json
 import re
-import shutil
 import sqlite3
-import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
-def _redirect(tmpdir: str):
-    """Redirect DB to a temp dir and reset the singleton connection."""
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
+@pytest.fixture(autouse=True)
+def _private_db(tmp_path: Path) -> Iterator[None]:
+    """Run every test on a private database, restored (liveness marker included) after it."""
+    saved = redirect_db(tmp_path / ".kiss")
+    yield
+    restore_db(saved)
 
 
-def _restore(saved):
-    (th._DB_PATH, th._KISS_DIR) = saved
+def test_a_private_database_keeps_the_outer_liveness_marker() -> None:
+    """A nested redirect mints its own marker and leaves the outer home's alive."""
+    th._add_task("outer")
+    assert th._owner_state is not None
+    outer_token = th._owner_state[1]
+    outer_marker = th._owner_dir() / f"{outer_token}.lock"
+    saved = redirect_db(th._KISS_DIR.parent / "inner")
+    try:
+        th._add_task("inner")
+        assert th._owner_state is not None and th._owner_state[1] != outer_token
+    finally:
+        restore_db(saved)
+    assert outer_marker.exists()
+    assert th._owner_state is not None and th._owner_state[1] == outer_token
 
 
 class TestTaskHistory:
-    def setup_method(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self):
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_prefix_match_tasks_empty_query(self):
         th._add_task("anything")
         assert th._prefix_match_tasks("", limit=1) == []
@@ -64,6 +65,15 @@ class TestTaskHistory:
         ]
         listed = {entry["task"]: entry["user"] for entry in th._load_history()}
         assert listed == {"parent": "ann@example.org", "nobody's": ""}
+        # A hand-edited database may hold BLOBs in these TEXT columns: read back as text.
+        with sqlite3.connect(str(th._DB_PATH)) as other:
+            other.execute(
+                "UPDATE task_history SET chat_id = CAST(? AS BLOB), user = CAST(? AS BLOB)"
+                " WHERE id = ?", ("chat-1", "owner", nobodys_id),
+            )
+        other.close()
+        assert th.task_chat_id(nobodys_id) == "chat-1"
+        assert th._task_user(nobodys_id) == "owner"
 
     def test_a_database_from_before_users_is_given_the_column(self):
         """The tasks of an older database are nobody's; the next one is recorded with its user."""
@@ -172,15 +182,6 @@ class TestTaskHistory:
 
 
 class TestChatEvents:
-    def setup_method(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self):
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_set_events_no_task(self):
         task_id, _ = th._add_task("latest", chat_id="1004")
         th._append_chat_event({"a": 1}, task_id=task_id)
@@ -301,15 +302,6 @@ class TestChatEvents:
 
 
 class TestSaveTaskExtra:
-    def setup_method(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self):
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_save_and_load_extra(self):
         task_id, _ = th._add_task("extra test task", chat_id="1002")
         extra = {
@@ -369,22 +361,17 @@ class TestSaveTaskExtra:
         assert stored["model"] == "test-model"
 
 class TestFileUsage:
-    def setup_method(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self):
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_eviction(self):
         orig = th._MAX_FILE_USAGE_ENTRIES
         th._MAX_FILE_USAGE_ENTRIES = 3
         try:
-            th._record_file_usage("a.py")
-            th._record_file_usage("b.py")
-            th._record_file_usage("c.py")
+            db = th._get_db()
+            # Distinct old last_used values: back-to-back writes can tie on a coarse clock.
+            with th._immediate_txn(db):
+                db.executemany(
+                    "INSERT INTO file_usage (path, count, last_used) VALUES (?, 1, ?)",
+                    [("a.py", 1.0), ("b.py", 2.0), ("c.py", 3.0)],
+                )
             th._record_file_usage("a.py")
             th._record_file_usage("d.py")
             usage = th._load_file_usage()

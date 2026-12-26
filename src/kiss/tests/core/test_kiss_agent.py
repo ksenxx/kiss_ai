@@ -11,35 +11,24 @@ test_kiss_agent_coverage, test_error_handling, test_kiss_agent_retry.
 from __future__ import annotations
 
 import json
-import unittest
-from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler
+from collections.abc import Sequence
 from typing import Any
 
-import httpx
-import httpx2  # the Anthropic SDK (>= 1.0) builds its errors on httpx2, not httpx
+import openai
 import pytest
-from anthropic import AuthenticationError as AnthropicAuthError
-from openai import AuthenticationError as OpenAIAuthError
 
-from kiss.core.base import Base
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import KISSError
 from kiss.core.llm_reply import LLMReply
-from kiss.core.models.model import Model
 from kiss.core.models.model_info import MODEL_INFO
 from kiss.core.printer import Printer
 from kiss.core.tool_verdict import ALLOW, Verdict
-from kiss.tests.conftest import requires_gemini_api_key, simple_calculator
+from kiss.tests.conftest import simple_calculator
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
 from kiss.tests.core.test_audit1101_c2_vision_bridge import _vision_endpoint
-from kiss.tests.core.test_budget_enforcement_e2e import (
-    _read_body,
-    _send_json,
-    _start_server,
-    _tool_calls_response,
-)
+from kiss.tests.core.test_budget_enforcement_e2e import _tool_calls_response
 from kiss.tests.core.test_codex_mcp_bridge import snapshot
 from kiss.tests.core.test_vision_bridge_2026_10_31 import TEXT_ONLY_MODEL, _vision_turn
 
@@ -48,280 +37,180 @@ from kiss.tests.core.test_vision_bridge_2026_10_31 import TEXT_ONLY_MODEL, _visi
 # one, so the loop raises instead of swapping models.
 _NO_FALLBACK_MODEL = "openrouter/openai/gpt-4o-mini"
 
-
-def _pin_no_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(MODEL_INFO[_NO_FALLBACK_MODEL], "fallback", None)
-
-TEST_MODEL = "gemini-3-flash-preview"
-
-_DUMMY_REQUEST = httpx.Request("GET", "https://api.example.com/")
-
-
-def _openai_auth_error(msg: str = "Incorrect API key provided") -> OpenAIAuthError:
-    return OpenAIAuthError(
-        message=msg,
-        response=httpx.Response(401, request=_DUMMY_REQUEST),
-        body=None,
-    )
+_INVALID_KEY = Reply(
+    status=401,
+    json_body={
+        "error": {
+            "message": "Incorrect API key provided",
+            "type": "invalid_request_error",
+            "code": "invalid_api_key",
+        }
+    },
+)
 
 
-def _anthropic_auth_error(msg: str = "invalid x-api-key") -> AnthropicAuthError:
-    return AnthropicAuthError(
-        message=msg,
-        response=httpx2.Response(401, request=httpx2.Request("GET", "https://api.example.com/")),
-        body=None,
-    )
+class _InOrder:
+    """A responder that answers the n-th request with the n-th of *replies*."""
+
+    def __init__(self, replies: Sequence[dict[str, Any] | Reply]) -> None:
+        self.replies = replies
+        self.asked = 0
+
+    def __call__(self, request: Request) -> Reply:
+        self.asked += 1
+        reply = self.replies[self.asked - 1]
+        return reply if isinstance(reply, Reply) else Reply(json_body=reply)
 
 
-class _RetryableErrorModel:
-    serves_tools_natively = False  # no native tool set is built for it
-    native_tools_exposed = Model.native_tools_exposed  # the base no-op
-    # The context policies of the base model: none applies.
-    clears_tool_uses_in_bulk = Model.clears_tool_uses_in_bulk
-    keeps_reasoning_turns = Model.keeps_reasoning_turns
-    compacts_whole_turns = Model.compacts_whole_turns
-
-    def __init__(self, failures: int) -> None:
-        self.failures = failures
-        self.calls = 0
-        self.model_name = "gpt-4o-mini"
-        self.conversation: list[dict[str, Any]] = []
-
-    def initialize(self, prompt: str, attachments: list[Any] | None = None) -> None:
-        self.conversation.append({"role": "user", "content": prompt})
-
-    def generate_and_process_with_tools(
-        self, function_map: dict[str, Any], tools_schema: list[dict[str, Any]] | None = None,
-    ) -> tuple[list[dict[str, Any]], str, Any]:
-        self.calls += 1
-        if self.calls <= self.failures:
-            raise Exception("Internal server error")
-        return ([{"name": "finish", "arguments": {"result": "ok"}}], "done", object())
-
-    def add_message_to_conversation(self, role: str, content: str) -> None:
-        self.conversation.append({"role": role, "content": content})
-
-    def set_usage_info_for_messages(self, usage_info: str) -> None:
-        self.last_usage = usage_info
-
-    def add_function_results_to_conversation_and_return(
-        self, function_results: list[tuple[str, dict[str, Any]]]
-    ) -> None:
-        self.function_results = function_results
-
-    def extract_input_output_token_counts_from_response(
-        self, response: Any
-    ) -> tuple[int, int, int, int]:
-        return (0, 0, 0, 0)
+def _text_response(text: str) -> dict[str, Any]:
+    """A chat-completions reply that says *text* and calls no tool."""
+    response = _tool_calls_response([], 10, 5)
+    response["choices"][0] |= {
+        "message": {"role": "assistant", "content": text},
+        "finish_reason": "stop",
+    }
+    return response
 
 
-class _NonRetryableErrorModel(_RetryableErrorModel):
-    def __init__(self, failures: int) -> None:
-        super().__init__(failures)
-        self.model_name = _NO_FALLBACK_MODEL
-
-    def generate_and_process_with_tools(
-        self, function_map: dict[str, Any], tools_schema: list[dict[str, Any]] | None = None,
-    ) -> tuple[list[dict[str, Any]], str, Any]:
-        raise Exception("Unauthorized: invalid API key")
+def _config(server: ScriptedOpenAIServer) -> dict[str, str]:
+    """The model configuration that sends a run's requests to *server*."""
+    return {"base_url": server.base_url, "api_key": "k"}
 
 
-class _UnknownPricedModel(_RetryableErrorModel):
-    def __init__(self) -> None:
-        super().__init__(failures=0)
-        self.model_name = "unknown-budget-model"
-
-    def extract_input_output_token_counts_from_response(
-        self, response: Any
-    ) -> tuple[int, int, int, int]:
-        return (1000, 1000, 0, 0)
+def _messages(server: ScriptedOpenAIServer) -> list[dict[str, Any]]:
+    """The messages of the last request *server* received."""
+    messages: list[dict[str, Any]] = server.requests[-1].body["messages"]
+    return messages
 
 
-def _make_agent(model_obj: Any, max_steps: int = 5) -> KISSAgent:
-    agent = KISSAgent("RetryTest")
-    agent.model = model_obj
-    agent.model_name = model_obj.model_name
-    agent.printer = None
-    agent.is_agentic = True
-    agent.max_steps = max_steps
-    agent.max_budget = 1.0
-    agent.function_map = {"finish": agent.finish}
-    agent.messages = []
-    agent.step_count = 0
-    agent.total_tokens_used = 0
-    agent.budget_used = 0.0
-    agent.run_start_timestamp = 0
-    agent._cached_tools_schema = None
-    agent._consecutive_no_tool_calls = 0
-    agent._model_config = None
-    agent._fallback_used = False
-    return agent
+def test_a_tool_given_twice_is_refused() -> None:
+    with (
+        ScriptedOpenAIServer(_InOrder([])) as server,
+        pytest.raises(KISSError, match="already registered"),
+    ):
+        KISSAgent("duplicate tool").run(
+            model_name="gpt-4o-mini",
+            prompt_template="Test prompt",
+            tools=[simple_calculator, simple_calculator],
+            verbose=False,
+            model_config=_config(server),
+        )
+    assert server.requests == []
 
 
-@pytest.fixture(autouse=True)
-def _restore_base_state() -> Iterator[None]:
-    original_counter = Base.agent_counter
-    yield
-    Base.agent_counter = original_counter
+def test_a_non_agentic_run_with_tools_is_refused() -> None:
+    with (
+        ScriptedOpenAIServer(_InOrder([])) as server,
+        pytest.raises(KISSError, match="Tools cannot be provided"),
+    ):
+        KISSAgent("non-agentic tools").run(
+            model_name="gpt-4o-mini",
+            prompt_template="Test prompt",
+            tools=[simple_calculator],
+            is_agentic=False,
+            verbose=False,
+            model_config=_config(server),
+        )
+    assert server.requests == []
 
 
-@requires_gemini_api_key
-class TestDuplicateToolRaises(unittest.TestCase):
-    def setUp(self) -> None:
-        self.agent = KISSAgent("Error Test Agent")
-
-    def test_duplicate_tool_raises_error(self) -> None:
-        with self.assertRaises(KISSError) as context:
-            self.agent.run(
-                model_name=TEST_MODEL,
-                prompt_template="Test prompt",
-                tools=[simple_calculator, simple_calculator],
-            )
-        self.assertIn("already registered", str(context.exception))
-
-
-@requires_gemini_api_key
-class TestNonAgenticWithToolsRaises(unittest.TestCase):
-    def setUp(self) -> None:
-        self.agent = KISSAgent("Non-Agentic Test Agent")
-
-    def test_non_agentic_with_tools_raises_error(self) -> None:
-        try:
-            self.agent.run(
-                model_name=TEST_MODEL,
-                prompt_template="Test prompt",
-                tools=[simple_calculator],
-                is_agentic=False,
-            )
-            self.fail("Expected KISSError to be raised")
-        except KISSError as e:
-            self.assertIn("Tools cannot be provided", str(e))
-        except AttributeError:
-            pass
-
-
-@requires_gemini_api_key
-class TestNonAgenticGeneration(unittest.TestCase):
-    def test_non_agentic_returns_response(self) -> None:
-        agent = KISSAgent("NonAgentic")
-        result = agent.run(
-            model_name=TEST_MODEL,
+def test_a_non_agentic_run_returns_the_models_text() -> None:
+    with ScriptedOpenAIServer(_InOrder([_text_response("HELLO")])) as server:
+        result = KISSAgent("non-agentic").run(
+            model_name="gpt-4o-mini",
             prompt_template="Reply with exactly: HELLO",
             is_agentic=False,
             verbose=False,
+            model_config=_config(server),
         )
-        self.assertIsInstance(result, str)
-        self.assertTrue(len(result) > 0)
+    assert result == "HELLO" and len(server.requests) == 1
 
 
-@requires_gemini_api_key
-class TestSetupToolsWebBranch(unittest.TestCase):
-    def test_custom_finish_tool_not_overridden(self) -> None:
-        def finish(result: str) -> str:
-            """Finish the task with the given result.
+def test_a_custom_finish_tool_is_not_overridden() -> None:
+    def finish(result: str) -> str:
+        """Finish the task with the given result.
 
-            Args:
-                result: The final result.
+        Args:
+            result: The final result.
 
-            Returns:
-                The result string.
-            """
-            return f"custom:{result}"
+        Returns:
+            The result string.
+        """
+        return f"custom:{result}"
 
-        agent = KISSAgent("CustomFinish")
-        result = agent.run(
-            model_name=TEST_MODEL,
+    reply = _tool_calls_response([("finish", '{"result": "hello"}')], 10, 5)
+    with ScriptedOpenAIServer(_InOrder([reply])) as server:
+        result = KISSAgent("custom finish").run(
+            model_name="gpt-4o-mini",
             prompt_template="Call finish with result='hello'.",
             tools=[finish],
-            is_agentic=True,
             max_steps=5,
             verbose=False,
+            model_config=_config(server),
         )
-        self.assertIn("custom:", result)
+    assert result == "custom:hello"
 
 
-class TestAgenticLoopAuthError(unittest.TestCase):
-    """Test that auth errors fail fast instead of retrying until max_steps."""
+def test_an_auth_error_ends_an_agentic_run_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 401 is final: no retry, no fallback, one request."""
+    monkeypatch.setattr(MODEL_INFO[_NO_FALLBACK_MODEL], "fallback", None)
 
-    INVALID_KEY_CONFIG = {
-        "base_url": "https://api.openai.com/v1",
-        "api_key": "sk-invalid-key-for-testing",
-    }
-    # ``gpt-4o-mini`` would fall back to its OpenRouter twin (with the
-    # real key) whenever ``OPENROUTER_API_KEY`` is configured; the auth
-    # error must be final for the step bound below to mean anything.
-    MODEL = _NO_FALLBACK_MODEL
+    def dummy_tool() -> str:
+        """A tool. Call this tool."""
+        return "ok"
 
-    def setUp(self) -> None:
-        monkeypatch = pytest.MonkeyPatch()
-        self.addCleanup(monkeypatch.undo)
-        _pin_no_fallback(monkeypatch)
-
-    def test_auth_error_raises_kiss_error_fast(self) -> None:
-        agent = KISSAgent("Auth Error Test")
-
-        def dummy_tool() -> str:
-            """A tool. Call this tool."""
-            return "ok"
-
-        with self.assertRaises(KISSError) as ctx:
-            agent.run(
-                model_name=self.MODEL,
-                prompt_template="Call dummy_tool then finish.",
-                tools=[dummy_tool],
-                is_agentic=True,
-                max_steps=10,
-                max_budget=1.0,
-                verbose=False,
-                model_config=self.INVALID_KEY_CONFIG,
-            )
-        self.assertIn("non-retryable", str(ctx.exception).lower())
-        self.assertLessEqual(agent.step_count, 1)
-
-    def test_non_agentic_auth_error_propagates(self) -> None:
-        agent = KISSAgent("Non-Agentic Auth Error Test")
-        with self.assertRaises(Exception):
-            agent.run(
-                model_name="gpt-4o-mini",
-                prompt_template="Say hello",
-                is_agentic=False,
-                verbose=False,
-                model_config=self.INVALID_KEY_CONFIG,
-            )
-
-
-def test_run_agentic_loop_raises_immediately_for_non_retryable_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _pin_no_fallback(monkeypatch)
-    agent = _make_agent(_NonRetryableErrorModel(failures=0))
-
-    with pytest.raises(
-        KISSError,
-        match="Non-retryable error from model: Unauthorized: invalid API key",
+    agent = KISSAgent("auth error")
+    with (
+        ScriptedOpenAIServer(_InOrder([_INVALID_KEY] * 10)) as server,
+        pytest.raises(
+            KISSError, match="(?i)non-retryable error from model: .*Incorrect API key provided"
+        ),
     ):
-        agent._run_agentic_loop()
+        agent.run(
+            model_name=_NO_FALLBACK_MODEL,
+            prompt_template="Call dummy_tool then finish.",
+            tools=[dummy_tool],
+            max_steps=10,
+            max_budget=1.0,
+            verbose=False,
+            model_config=_config(server),
+        )
+    assert len(server.requests) == 1 and agent.step_count <= 1
 
 
-def test_unknown_model_pricing_error_is_not_swallowed() -> None:
-    agent = _make_agent(_UnknownPricedModel())
+def test_an_auth_error_propagates_from_a_non_agentic_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(MODEL_INFO[_NO_FALLBACK_MODEL], "fallback", None)
+    with (
+        ScriptedOpenAIServer(_InOrder([_INVALID_KEY] * 10)) as server,
+        pytest.raises(openai.AuthenticationError, match="Incorrect API key provided") as raised,
+    ):
+        KISSAgent("non-agentic auth error").run(
+            model_name=_NO_FALLBACK_MODEL,
+            prompt_template="Say hello",
+            is_agentic=False,
+            verbose=False,
+            model_config=_config(server),
+        )
+    assert raised.value.status_code == 401
+    assert len(server.requests) == 1
 
-    with pytest.raises(KISSError, match="Cannot calculate budget for unknown model"):
-        agent._run_agentic_loop()
 
-
-class _ScriptedChat(BaseHTTPRequestHandler):
-    """A Chat Completions endpoint that answers its n-th request with the n-th reply."""
-
-    replies: list[dict[str, Any]] = []
-    requests: list[dict[str, Any]] = []
-
-    def do_POST(self) -> None:  # noqa: N802
-        self.requests.append(json.loads(_read_body(self)))
-        _send_json(self, self.replies[len(self.requests) - 1])
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+def test_a_model_without_a_price_is_not_run_for_free() -> None:
+    reply = _tool_calls_response([("finish", '{"result": "ok"}')], 1000, 1000)
+    with (
+        ScriptedOpenAIServer(_InOrder([reply])) as server,
+        pytest.raises(
+            KISSError, match="Cannot calculate budget for unknown model 'unknown-budget-model'"
+        ),
+    ):
+        KISSAgent("unknown price").run(
+            model_name="unknown-budget-model",
+            prompt_template="Finish.",
+            max_steps=3,
+            max_budget=1.0,
+            verbose=False,
+            model_config=_config(server),
+        )
 
 
 class _BusyHooks:
@@ -375,23 +264,17 @@ def test_a_step_a_hook_failed_is_retried_with_every_tool_call_answered() -> None
     calls gets nothing invented.  The trajectory holds such a step like one that completed."""
     ECHOED.clear()
     a_and_b = _tool_calls_response([("echo", '{"text": "a"}'), ("echo", '{"text": "b"}')], 10, 5)
-    only_text = _tool_calls_response([], 10, 5)
-    only_text["choices"][0] |= {
-        "message": {"role": "assistant", "content": "Let me think."},
-        "finish_reason": "stop",
-    }
-    _ScriptedChat.replies = [
+    only_text = _text_response("Let me think.")
+    replies = [
         a_and_b,  # the response hook fails: neither call ran
         only_text,  # it fails again: no call to answer
         _tool_calls_response([("echo", '{"text": "c"}')], 10, 5),  # a step that completes
         a_and_b,  # the call hook fails on b: a ran
         _tool_calls_response([("finish", '{"result": "done"}')], 10, 5),
     ]
-    _ScriptedChat.requests = []
     hooks = _BusyHooks()
-    server, url = _start_server(_ScriptedChat)
     agent = KISSAgent("busy hooks")
-    try:
+    with ScriptedOpenAIServer(_InOrder(replies)) as server:
         result = agent.run(
             model_name="gpt-4o-mini",
             prompt_template="Echo a and b.",
@@ -399,14 +282,12 @@ def test_a_step_a_hook_failed_is_retried_with_every_tool_call_answered() -> None
             max_steps=6,
             max_budget=1.0,
             verbose=False,
-            model_config={"base_url": url, "api_key": "k"},
+            model_config=_config(server),
             llm_response_hook=hooks.on_reply,
             tool_call_hook=hooks.on_call,
         )
-    finally:
-        server.shutdown()
     assert result == "done" and ECHOED == ["c", "a"]
-    assert [_told(message) for message in _ScriptedChat.requests[-1]["messages"]] == [
+    assert [_told(message) for message in _messages(server)] == [
         "user",
         *("assistant", "call_1: no result", "call_2: no result", "user"),
         *("assistant", "user"),
@@ -538,14 +419,12 @@ def test_results_whose_hand_over_failed_reach_the_model_once_as_text(
     and the pictures left out are named with the error."""
     ECHOED.clear()
     calls = [("echo", '{"text": "a"}'), ("snapshot", "{}"), ("snapshot", "{}")]
-    _ScriptedChat.replies = [
+    replies = [
         _tool_calls_response(calls, 10, 5),
         _tool_calls_response([("finish", '{"result": "done"}')], 10, 5),
     ]
-    _ScriptedChat.requests = []
-    server, url = _start_server(_ScriptedChat)
     agent = KISSAgent("busy budget store")
-    try:
+    with ScriptedOpenAIServer(_InOrder(replies)) as server:
         with _vision_endpoint(monkeypatch, [b"".join(_vision_turn("A picture."))]) as endpoint:
             agent.budget_check_hook = _StoreBusyOnce(endpoint.requests).check
             result = agent.run(
@@ -555,13 +434,11 @@ def test_results_whose_hand_over_failed_reach_the_model_once_as_text(
                 max_steps=3,
                 max_budget=1.0,
                 verbose=False,
-                model_config={"base_url": url, "api_key": "k"},
+                model_config=_config(server),
             )
-    finally:
-        server.shutdown()
     assert result == "done" and ECHOED == ["a"]
     assert len(endpoint.requests) == 1, "the pictures were described again for the retry"
-    told = _ScriptedChat.requests[-1]["messages"]
+    told = _messages(server)
     assert [m.get("tool_call_id", m["role"]) for m in told] == [
         "user",
         *("assistant", "call_1", "call_2", "call_3", "user"),
@@ -609,13 +486,11 @@ def test_a_failed_call_is_answered_with_an_excerpt_of_its_arguments() -> None:
         ("write", json.dumps({"path": "notes.txt", "content": long_text})),
         ("pause", json.dumps({"seconds": long_text})),
     ]
-    _ScriptedChat.replies = [
+    replies = [
         _tool_calls_response(calls, 10, 5),
         _tool_calls_response([("finish", '{"result": "done"}')], 10, 5),
     ]
-    _ScriptedChat.requests = []
-    server, url = _start_server(_ScriptedChat)
-    try:
+    with ScriptedOpenAIServer(_InOrder(replies)) as server:
         result = KISSAgent("failed calls").run(
             model_name="gpt-4o-mini",
             prompt_template="Write the notes.",
@@ -623,15 +498,11 @@ def test_a_failed_call_is_answered_with_an_excerpt_of_its_arguments() -> None:
             max_steps=3,
             max_budget=1.0,
             verbose=False,
-            model_config={"base_url": url, "api_key": "k"},
+            model_config=_config(server),
         )
-    finally:
-        server.shutdown()
     assert result == "done"
     wrong_name, not_a_number = (  # each result, with the usage line the agent puts under it
-        message["content"]
-        for message in _ScriptedChat.requests[-1]["messages"]
-        if message["role"] == "tool"
+        message["content"] for message in _messages(server) if message["role"] == "tool"
     )
     excerpt = "'" + "A" * 119 + " …[99,882 more chars]"
     assert wrong_name.startswith(

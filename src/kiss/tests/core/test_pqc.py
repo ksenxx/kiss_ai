@@ -26,6 +26,7 @@ and the others work.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import hashlib
 import hmac
@@ -145,6 +146,27 @@ def opened(key: pqc.SealKey, stream: bytes, context: bytes = CONTEXT, piece: int
     return b"".join(pqc.unseal_stream(key, pieces, context))
 
 
+@contextlib.contextmanager
+def peak_growth() -> Iterator[list[int]]:
+    """Give, in the list yielded, how far the traced peak grew over what was held at the start.
+
+    A session already tracing (``-X tracemalloc``) keeps its own peak out of
+    the figure, and goes on tracing.
+    """
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        held = tracemalloc.get_traced_memory()[0]
+        growth: list[int] = []
+        yield growth
+        growth.append(tracemalloc.get_traced_memory()[1] - held)
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+
 def stream_by_hand(public: bytes, segments: list[bytes], context: bytes = CONTEXT) -> bytes:
     """Return a sealed stream of the plaintext *segments*, put together as the module's text says.
 
@@ -166,6 +188,9 @@ def test_data_of_any_size_comes_back(size: int) -> None:
     seal_key, sign_key, key = pqc.new_seal_key(), pqc.new_sign_key(), os.urandom(32)
     assert pqc.unseal(seal_key, pqc.seal(seal_key.public, data, CONTEXT), CONTEXT) == data
     assert pqc.decrypt(key, pqc.encrypt(key, data, CONTEXT), CONTEXT) == data
+    cipher = pqc.Cipher(key)  # keyed once for many objects: it makes and opens the same ones
+    assert cipher.decrypt(pqc.encrypt(key, data, CONTEXT), CONTEXT) == data
+    assert pqc.decrypt(key, cipher.encrypt(data, CONTEXT), CONTEXT) == data
     assert pqc.verify(sign_key.public, data, pqc.sign(sign_key, data, CONTEXT), CONTEXT)
     assert pqc.derive_key(data + key, CONTEXT) == hkdf_sha384(data + key, CONTEXT)
 
@@ -521,18 +546,14 @@ def test_a_gibibyte_goes_through_in_a_few_megabytes() -> None:
     key = pqc.new_seal_key()
     megabyte = os.urandom(2**20)
     expected = cut(megabyte, SEGMENT)
-    tracemalloc.start()
-    try:
+    with peak_growth() as peak:
         sealed = pqc.seal_stream(key.public, itertools.repeat(megabyte, 1024), CONTEXT)
         count = 0
         for segment in pqc.unseal_stream(key, sealed, CONTEXT):
             assert segment == expected[count % 16]
             count += 1
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
     assert count == 2**30 // SEGMENT
-    assert peak < 8 * 2**20
+    assert peak[0] < 8 * 2**20
 
 
 def test_one_large_piece_goes_through_in_the_memory_of_a_few_segments() -> None:
@@ -545,16 +566,12 @@ def test_one_large_piece_goes_through_in_the_memory_of_a_few_segments() -> None:
     plaintext = bytes(64 * 2**20)
     stream = sealed_stream(key.public, plaintext)
     nothing = bytes(SEGMENT)
-    tracemalloc.start()
-    try:
+    with peak_growth() as peak:
         sealed = sum(len(piece) for piece in pqc.seal_stream(key.public, [plaintext], CONTEXT))
         for segment in pqc.unseal_stream(key, [stream], CONTEXT):
             assert segment == nothing
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
     assert sealed == len(stream)
-    assert peak < 2**20
+    assert peak[0] < 2**20
 
 
 def test_derive_key_is_hkdf_sha384() -> None:

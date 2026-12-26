@@ -16,8 +16,10 @@ OpenRouter itself.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -38,11 +40,12 @@ from kiss.agents.sorcar.mcp_servers import _RESERVED_TOOL_NAMES
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core import config as config_module
 from kiss.core.kiss_error import KISSError
+from kiss.core.locked import locked_call
 from kiss.core.models.decisions_model import DecisionsModel
 from kiss.core.models.model_info import calculate_cost, model
 from kiss.tests.lock_injection import inject
 from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, any_call
 
 LIVE_ANSWERS: dict[str, Any] = {
     "is_bug": {"type": "noul", "noul": 0.97},
@@ -88,9 +91,10 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
     """A ``/alpha/decisions`` endpoint; the ``state`` string picks the scenario."""
 
     requests: list[dict[str, Any]] = []
-    #: A ``held-charged:<cost>`` request is answered once this is set (15 s at most);
+    #: A ``held-charged:<cost>`` request is answered once this is set (60 s at most);
     #: :func:`_decisions_server` sets it, a test clears it to hold a reply.
     release = threading.Event()
+    timeout = 30  # a client that stops sending cannot hold a handler thread for ever
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return
@@ -110,7 +114,7 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
                 "usage": {"input_tokens": 123, "output_tokens": 0, "cost": 0.0123},
             })
         elif body.get("state", "").startswith("held-charged:"):
-            _DecisionsHandler.release.wait(15)
+            _DecisionsHandler.release.wait(60)
             cost = float(body["state"].split(":")[1])
             usage = {"input_tokens": int(100 * cost), "output_tokens": 0, "cost": cost}
             self._send(200, {"model": "typesafe/jev-1.13-20260917", "usage": usage})
@@ -140,8 +144,13 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
 
 @contextmanager
 def _decisions_server() -> Iterator[str]:
-    """Serve :class:`_DecisionsHandler` on a free port; yield the API root."""
+    """Serve :class:`_DecisionsHandler` on a free port; yield the API root.
+
+    On exit every request thread is joined (``server_close`` joins the
+    non-daemon ones), so none appends to the next server's request log.
+    """
     server = ThreadingHTTPServer(("127.0.0.1", 0), _DecisionsHandler)
+    server.daemon_threads = False
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     _DecisionsHandler.requests = []
@@ -151,6 +160,8 @@ def _decisions_server() -> Iterator[str]:
     finally:
         _DecisionsHandler.release.set()  # a reply a failed test left held
         server.shutdown()
+        server.server_close()
+        thread.join(10)
 
 
 def _tool_names(tools: list[Any]) -> list[str]:
@@ -507,12 +518,9 @@ class _Spend:
         self.calls.append((cost, tokens))
 
 
-def _call(
-    decide: Callable[[str, str], str], state: str, replies: list[str], entered: threading.Event
-) -> None:
+def _call(decide: Callable[[str, str], str], state: str, replies: list[str]) -> None:
     """Thread target: one call of the tool, its reply (or the Stop that ended it) kept."""
     try:
-        entered.set()
         replies.append(decide(state, QUESTIONS_JSON))
     except KeyboardInterrupt:
         replies.append("stopped")
@@ -526,16 +534,39 @@ def _requests(count: int, seconds: float) -> bool:
     return len(_DecisionsHandler.requests) >= count
 
 
-def _any_entry(frame_locals: dict[str, Any]) -> bool:
-    """A :class:`Pause` predicate: hold the first thread to enter, whatever its locals."""
-    return True
+def _contends(thread: threading.Thread, lock: Any, seconds: float) -> bool:
+    """Whether *thread* is in ``locked_call``'s acquire loop for *lock*, waiting *seconds* at most.
+
+    The caller holds *lock* on another thread for the whole wait, so every
+    slice the waiter is seen taking fails: the acquisition is contested.
+    """
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(thread.ident or 0)
+        if (
+            frame is not None
+            and frame.f_code is locked_call.__code__
+            and frame.f_locals.get("lock") is lock
+            and "wait" in frame.f_locals
+        ):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _join_all(threads: list[threading.Thread]) -> None:
+    """Join every started thread of *threads* and check that each ended."""
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join(15)
+    assert not any(thread.is_alive() for thread in threads)
 
 
 def test_concurrent_calls_of_one_tool_each_keep_their_own_charged_reply() -> None:
     """Audit 2026-11-10 (B/S3-F3): the tool's one model keeps one charged-but-rejected reply
     at a time, and of two calls at once one could overwrite the other's before it was read
     back, losing its cost.  The calls of one tool take turns."""
-    spend, entered = _Spend(), threading.Event()
+    spend = _Spend()
     replies: list[str] = []
     stopped: list[str] = []
     with _decisions_server() as base_url:
@@ -543,36 +574,39 @@ def test_concurrent_calls_of_one_tool_each_keep_their_own_charged_reply() -> Non
             None, model_config={"base_url": base_url, "api_key": "test-key"}, on_usage=spend
         )
         # two charged replies without answers, the first call held as it is about to read its
-        # own back: the second waits for it instead of putting its reply in the same place
+        # own back: the second, which takes its turn while the first is held, waits for it
+        # instead of putting its reply in the same place
         one, two = (
-            threading.Thread(target=_call, args=(decide, f"held-charged:{cost}", replies, entered))
+            threading.Thread(target=_call, args=(decide, f"held-charged:{cost}", replies))
             for cost in (1, 2)
         )
-        with Pause(DecisionsModel.take_partial_usage_response.__code__, _any_entry) as pause:
-            one.start()
-            assert pause.paused.wait(15)
-            two.start()
-            two.join(2)
-        one.join(15)
-        two.join(15)
+        lock = inspect.getclosurevars(decide).nonlocals["lock"]
+        try:
+            with Pause(DecisionsModel.take_partial_usage_response.__code__, any_call) as held:
+                one.start()
+                assert held.paused.wait(15)
+                two.start()
+                assert _contends(two, lock, 15)
+        finally:
+            _join_all([one, two])
         assert [reply[:6] for reply in replies] == ["Error:"] * 2
         assert sorted(spend.calls) == [(1.0, 100), (2.0, 200)]
         # while a call is unanswered, malformed questions are refused at once and charge
         # nothing, and a Stop reaches a call waiting for its turn, which then holds nothing
         _DecisionsHandler.release.clear()
-        first = threading.Thread(target=_call, args=(decide, "held-charged:4", replies, entered))
-        first.start()
-        assert _requests(3, 15)
-        assert decide(STATE, "not json").startswith("Error:") and len(spend.calls) == 2
-        entered.clear()
-        waiter = threading.Thread(target=_call, args=(decide, STATE, stopped, entered))
-        waiter.start()
-        assert entered.wait(15)
-        time.sleep(0.2)  # time to reach the wait for its turn; the Stop is caught wherever it lands
-        inject(waiter)
-        waiter.join(15)
-        _DecisionsHandler.release.set()
-        first.join(15)
+        first = threading.Thread(target=_call, args=(decide, "held-charged:4", replies))
+        waiter = threading.Thread(target=_call, args=(decide, STATE, stopped))
+        try:
+            first.start()
+            assert _requests(3, 15)
+            assert decide(STATE, "not json").startswith("Error:") and len(spend.calls) == 2
+            waiter.start()
+            assert _contends(waiter, lock, 15)  # at its turn while the first holds it
+            inject(waiter)  # lands in a failed acquisition slice, or after it
+            waiter.join(15)
+        finally:
+            _DecisionsHandler.release.set()
+            _join_all([first, waiter])
         assert stopped == ["stopped"] and decide(STATE, QUESTIONS_JSON).startswith("{")
     assert sorted(spend.calls)[0] == (1.722e-05, 481) and sorted(spend.calls)[3] == (4.0, 400)
     assert len(spend.calls) == 4
@@ -671,14 +705,22 @@ def test_decide_is_reserved_against_mcp_name_collisions() -> None:
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.live_api
 @pytest.mark.skipif(not os.getenv("OPENROUTER_API_KEY"), reason="OPENROUTER_API_KEY not set")
 def test_decide_tool_live_against_openrouter() -> None:
+    """A live decision answers every question and charges the agent exactly its reported usage."""
     agent = _make_agent()
+    budget_before = agent.budget_used
+    tokens_before = agent.total_tokens_used
     decide = make_decide_tool(agent)
     rendered = json.loads(decide(STATE, QUESTIONS_JSON))
     assert set(rendered["answers"]) == {"is_bug", "route", "urgency"}
     assert rendered["answers"]["is_bug"]["noul"] > 0.5
     assert rendered["answers"]["route"]["choice"] in {"billing", "support", "sales"}
     assert 0 <= rendered["answers"]["urgency"]["score"] <= 3
-    assert rendered["usage"]["input_tokens"] > 0
-    assert agent.total_tokens_used >= rendered["usage"]["input_tokens"]
+    usage = rendered["usage"]
+    assert usage["input_tokens"] > 0
+    assert agent.budget_used == pytest.approx(budget_before + usage["cost_usd"])
+    assert agent.total_tokens_used == (
+        tokens_before + usage["input_tokens"] + usage["output_tokens"]
+    )

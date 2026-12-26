@@ -2,117 +2,68 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Persisted task metrics must apply the same ``step_count`` fallback
-as the failure ``result`` banner.
+"""A failed task's persisted step count equals the one its failure banner shows.
 
-``_subtask_metrics`` (used by the per-subtask failure broadcasts)
-reads the run's raw per-run counters and falls back to the agent's
-``step_count`` when ``total_steps`` is 0 — RelentlessAgent-derived
-agents accumulate completed steps into ``total_steps`` and leave
-``step_count`` at 0, while plain agents do the opposite.  The
-PERSISTED metrics paths (the task-level cleanup ``finally`` in
-``_run_task_inner`` and ``_persist_subtask_row``) must use the same
-fallback, so a failed task run by a plain agent records the same step
-count in its ``task_history`` row as the failure banner shows.
+``_subtask_metrics`` feeds both the failure ``result`` banner and the
+task's persisted ``task_history`` row, so the two can never disagree.
+The test drives a real :class:`AgentServer` run against the loopback
+stand-in model: the run's SEA has a broken ``tool_call_hook`` guard, so
+each of the model's tool calls fails its step and the third consecutive
+error ends the task.  The banner must report the three steps and the
+run's own row (found by its id) must record the same count.
 
-This test drives the real ``AgentServer._run_task`` end-to-end with a
-real agent whose ``run`` bumps only ``step_count`` (leaving
-``total_steps`` untouched) before failing, then asserts the persisted
-history row's ``steps`` column equals the ``step_count`` the failure
-banner broadcast.
+The ``step_count`` fallback of ``_subtask_metrics`` (for agents that
+count steps in ``step_count`` rather than ``total_steps``) is not
+reachable from a daemon run: the daemon's agent is always a
+``ChatSorcarAgent``, which counts in ``total_steps``.
 """
 
 from __future__ import annotations
 
-import shutil
-import tempfile
-import unittest
-from pathlib import Path
+import textwrap
 from typing import Any
 
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.persistence import _add_task, _load_history
-from kiss.core.models.model_info import get_available_models
-from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.agents.sorcar.persistence import _load_history
+from kiss.tests.server.parallel_agent_harness import tool_call_response
+from kiss.tests.server.test_chat_viewer_fanout_sweep1030 import (
+    _captured,
+    _rows_of,
+    _RunHarness,
+)
 
-_TASK_PROMPT = "steps-fallback persisted metrics task"
+_TAB = "steps-fallback-tab"
+_CHAT = "chat-steps-fallback"
+_BROKEN_GUARD_SEA = textwrap.dedent(
+    """
+    from kiss.agents.seas.base.base_sea import BaseSea
 
 
-class TestPersistedStepsFallback(unittest.TestCase):
+    class Sea(BaseSea):
+        def tool_call_hook(self, name, args):
+            raise ValueError("steps-fallback broken guard")
+    """
+)
+
+
+class TestPersistedStepsMatchFailureBanner(_RunHarness):
     """History row ``steps`` must match the failure banner's count."""
 
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-steps-fallback-")
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-
-        def capture(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        return tool_call_response("Bash", {"command": "true", "description": "step"})
 
     def test_history_row_steps_match_failure_banner(self) -> None:
-        available = get_available_models()
-        if not available:
-            self.skipTest("no models available in this environment")
-        work_dir = str(Path(self.tmpdir) / "plain")
-        Path(work_dir).mkdir()
+        script = self.home.tmpdir / "broken_guard_sea.py"
+        script.write_text(_BROKEN_GUARD_SEA, encoding="utf-8")
+        self._finish(self._start(_TAB, _CHAT, "steps-fallback task", seaPath=str(script)))
 
-        agent = ChatSorcarAgent("Sorcar")
-        state = agent_state.AgentState(
-            "steps-fallback-state",
-            agent=agent,
-            tab_id="steps-fallback-tab",
-            server_owned=True,
-        )
-        agent_state.register(state)
+        (row_id,) = _rows_of(_CHAT)
+        banners = [e for e in _captured(self.printer) if e.get("type") == "result"]
+        self.assertEqual(len(banners), 1, banners)
+        banner = banners[0]
+        self.assertIs(banner.get("success"), False, banner)
+        self.assertIn("3 consecutive", str(banner.get("text")), banner)
+        self.assertEqual(banner.get("step_count"), 3, banner)
 
-        def failing_run(**kwargs: object) -> str:
-            task_id, chat_id = _add_task(_TASK_PROMPT)
-            agent._last_task_id = task_id
-            callback = kwargs.get("_on_task_id_allocated")
-            assert callable(callback)
-            callback(task_id, chat_id)
-            agent.step_count = 3
-            raise RuntimeError("boom-steps-fallback")
-
-        agent.run = failing_run  # type: ignore[method-assign, assignment]
-
-        self.server._run_task({
-            "type": "run",
-            "prompt": _TASK_PROMPT,
-            "tabId": "steps-fallback-tab",
-            "workDir": work_dir,
-            "useWorktree": False,
-            "autoCommit": False,
-            "model": available[0],
-        })
-
-        banners = [e for e in self.events if e.get("type") == "result"]
-        assert banners, "missing failure result broadcast"
-        banner = banners[-1]
-        assert banner.get("success") is False
-        assert banner.get("step_count") == 3, (
-            f"expected banner step_count 3 via step_count fallback, "
-            f"got {banner.get('step_count')!r}"
-        )
-
-        rows = [e for e in _load_history() if e.get("task") == _TASK_PROMPT]
-        assert rows, "failed task's history row was not persisted"
-        row = rows[0]
-        assert row.get("steps") == banner.get("step_count"), (
-            f"persisted history row records {row.get('steps')!r} steps "
-            f"but the failure banner showed {banner.get('step_count')!r} "
-            f"— the persisted metrics path is missing the step_count "
-            f"fallback"
-        )
-
-
-if __name__ == "__main__":
-    unittest.main()
+        rows = [r for r in _load_history() if r.get("id") == row_id]
+        self.assertEqual(len(rows), 1, row_id)
+        self.assertEqual(rows[0].get("steps"), banner.get("step_count"), rows[0])

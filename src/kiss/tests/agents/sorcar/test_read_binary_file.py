@@ -14,10 +14,6 @@ read.
 """
 
 import base64
-import os
-import shutil
-import tempfile
-from pathlib import Path
 
 import pytest
 
@@ -46,19 +42,9 @@ _WAV_BYTES = (
 _MP4_BYTES = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomavc1\xff\xfe"
 
 
-@pytest.fixture
-def temp_dir():
-    d = Path(tempfile.mkdtemp()).resolve()
-    cwd = Path.cwd()
-    os.chdir(d)
-    yield d
-    os.chdir(cwd)
-    shutil.rmtree(d, ignore_errors=True)
-
-
-def test_read_png_does_not_emit_utf8_decode_error(temp_dir):
+def test_read_png_does_not_emit_utf8_decode_error(tmp_path):
     """Reading a PNG must not surface a cryptic UTF-8 decode traceback."""
-    png_path = temp_dir / "screenshot.png"
+    png_path = tmp_path / "screenshot.png"
     png_path.write_bytes(_PNG_1x1)
 
     result = UsefulTools().Read(str(png_path))
@@ -68,9 +54,9 @@ def test_read_png_does_not_emit_utf8_decode_error(temp_dir):
     assert "screenshot.png" in result
 
 
-def test_read_png_returns_sentinel_with_base64_payload(temp_dir):
+def test_read_png_returns_sentinel_with_base64_payload(tmp_path):
     """A supported binary (PNG) round-trips through the sentinel parser."""
-    png_path = temp_dir / "screenshot.png"
+    png_path = tmp_path / "screenshot.png"
     png_path.write_bytes(_PNG_1x1)
 
     result = UsefulTools().Read(str(png_path))
@@ -89,9 +75,9 @@ def test_read_png_returns_sentinel_with_base64_payload(temp_dir):
     assert "[attached image/png," in plain
 
 
-def test_read_pdf_returned_as_document_attachment(temp_dir):
+def test_read_pdf_returned_as_document_attachment(tmp_path):
     """PDFs are a supported binary type and decoded back to bytes."""
-    pdf_path = temp_dir / "doc.pdf"
+    pdf_path = tmp_path / "doc.pdf"
     pdf_path.write_bytes(_PDF_BYTES)
 
     result = UsefulTools().Read(str(pdf_path))
@@ -102,9 +88,9 @@ def test_read_pdf_returned_as_document_attachment(temp_dir):
     assert attachments[0].data == _PDF_BYTES
 
 
-def test_read_unsupported_binary_returns_friendly_error(temp_dir):
+def test_read_unsupported_binary_returns_friendly_error(tmp_path):
     """An unknown binary (e.g. ``.bin``) keeps the legacy guard message."""
-    blob = temp_dir / "weights.bin"
+    blob = tmp_path / "weights.bin"
     blob.write_bytes(b"\x00\x01\x02\x89\xff\xfeRAW")
 
     result = UsefulTools().Read(str(blob))
@@ -115,26 +101,19 @@ def test_read_unsupported_binary_returns_friendly_error(temp_dir):
     assert "<<KISS_BINARY_ATTACHMENT" not in result
 
 
-def test_read_text_file_still_works(temp_dir):
-    """Plain text reads must continue to return the raw contents unchanged."""
-    p = temp_dir / "hello.txt"
-    p.write_text("hello\nworld\n")
-    assert UsefulTools().Read(str(p)) == "hello\nworld\n"
-
-
-def test_read_utf8_text_with_non_ascii(temp_dir):
+def test_read_utf8_text_with_non_ascii(tmp_path):
     """UTF-8 text with non-ASCII bytes must still decode as text, not be flagged binary."""
-    p = temp_dir / "u.txt"
+    p = tmp_path / "u.txt"
     p.write_text("héllo — wörld\n", encoding="utf-8")
     out = UsefulTools().Read(str(p))
     assert out == "héllo — wörld\n"
 
 
-def test_anthropic_tool_result_includes_image_block(temp_dir):
+def test_anthropic_tool_result_includes_image_block(tmp_path):
     """Read → AnthropicModel produces a ``tool_result`` with an ``image`` block."""
     from kiss.core.models.anthropic_model import AnthropicModel
 
-    png_path = temp_dir / "screenshot.png"
+    png_path = tmp_path / "screenshot.png"
     png_path.write_bytes(_PNG_1x1)
     read_output = UsefulTools().Read(str(png_path))
 
@@ -177,7 +156,7 @@ def test_anthropic_tool_result_includes_image_block(temp_dir):
             assert "<<KISS_BINARY_ATTACHMENT" not in b["text"]
 
 
-def test_anthropic_tool_result_labels_a_webp_named_png_by_its_header(temp_dir):
+def test_anthropic_tool_result_labels_a_webp_named_png_by_its_header(tmp_path):
     """A ``.png`` holding WebP bytes reaches Anthropic as ``image/webp``.
 
     Terminal-Bench's layout-config-recreation tasks ship such files; the
@@ -186,7 +165,7 @@ def test_anthropic_tool_result_labels_a_webp_named_png_by_its_header(temp_dir):
     from kiss.core.models.anthropic_model import AnthropicModel
 
     webp = b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00\x2f\x00\x00\x00\x00\x07\xd0\xff\xfe\x07"
-    path = temp_dir / "component_0.png"
+    path = tmp_path / "component_0.png"
     path.write_bytes(webp)
     read_output = UsefulTools().Read(str(path))
     assert "as image/png" in read_output  # the label the extension gives
@@ -227,19 +206,19 @@ def test_anthropic_tool_result_labels_a_webp_named_png_by_its_header(temp_dir):
         (b"GIF89a\x01\x00\x01\x00\x80\x00\x00", "image/gif"),
     ],
 )
-def test_read_labels_a_misnamed_image_by_its_header(temp_dir, header, expected):
+def test_read_labels_a_misnamed_image_by_its_header(tmp_path, header, expected):
     """A JPEG or GIF saved under a ``.png`` name is attached with its real type."""
-    path = temp_dir / "misnamed.png"
+    path = tmp_path / "misnamed.png"
     path.write_bytes(header)
     _, attachments = parse_binary_attachments(UsefulTools().Read(str(path)))
     assert [a.mime_type for a in attachments] == [expected]
 
 
-def test_anthropic_tool_result_pdf_becomes_document_block(temp_dir):
+def test_anthropic_tool_result_pdf_becomes_document_block(tmp_path):
     """PDFs flow through as ``document`` blocks, not ``image`` blocks."""
     from kiss.core.models.anthropic_model import AnthropicModel
 
-    pdf_path = temp_dir / "doc.pdf"
+    pdf_path = tmp_path / "doc.pdf"
     pdf_path.write_bytes(_PDF_BYTES)
     read_output = UsefulTools().Read(str(pdf_path))
 
@@ -270,9 +249,9 @@ def test_anthropic_tool_result_pdf_becomes_document_block(temp_dir):
     assert base64.b64decode(doc_block["source"]["data"]) == _PDF_BYTES
 
 
-def test_printer_truncate_result_masks_base64_payload(temp_dir):
+def test_printer_truncate_result_masks_base64_payload(tmp_path):
     """The terminal/chat page must never render the raw base64 blob."""
-    png_path = temp_dir / "screenshot.png"
+    png_path = tmp_path / "screenshot.png"
     png_path.write_bytes(_PNG_1x1)
     read_output = UsefulTools().Read(str(png_path))
     expected_b64 = base64.b64encode(_PNG_1x1).decode("ascii")
@@ -284,82 +263,9 @@ def test_printer_truncate_result_masks_base64_payload(temp_dir):
     assert "[attached image/png," in rendered
 
 
-def test_default_tool_result_strips_base64_to_avoid_context_bloat(temp_dir):
-    """The tool message never carries base64, but the bytes are not lost.
-
-    The base64 payload must stay out of the ``tool`` message text: it would
-    be re-sent as context on every later step.  It used to be dropped
-    entirely, which made an image a tool returned invisible to any
-    transport relying on the base implementation.  The bytes now travel as
-    a structured attachment on a following message instead, so the text
-    stays small and the model still sees the image.
-    """
-    from kiss.core.models.model import Model
-
-    class _StubModel(Model):
-        def initialize(self, prompt, attachments=None):  # pragma: no cover
-            self.conversation = [{"role": "user", "content": prompt}]
-
-        def generate(self):  # pragma: no cover
-            return "", None
-
-        def generate_and_process_with_tools(self, function_map, tools_schema=None):  # pragma: no cover  # noqa: E501
-            return [], "", None
-
-        def extract_input_output_token_counts_from_response(self, response):  # pragma: no cover  # noqa: E501
-            return 0, 0, 0, 0
-
-        def get_embedding(self, text, embedding_model=None):  # pragma: no cover
-            return []
-
-    png_path = temp_dir / "screenshot.png"
-    png_path.write_bytes(_PNG_1x1)
-    read_output = UsefulTools().Read(str(png_path))
-    expected_b64 = base64.b64encode(_PNG_1x1).decode("ascii")
-
-    m = _StubModel("gpt-stub")  # an openai-family name: a model that sees images
-    m.conversation = [
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": "Read", "arguments": "{}"},
-                }
-            ],
-        }
-    ]
-    m.add_function_results_to_conversation_and_return(
-        [("Read", {"result": read_output})]
-    )
-
-    tool_messages = [msg for msg in m.conversation if msg["role"] == "tool"]
-    assert len(tool_messages) == 1
-    appended = tool_messages[0]
-    assert appended["tool_call_id"] == "call_1"
-    assert expected_b64 not in appended["content"]
-    assert "<<KISS_BINARY_ATTACHMENT" not in appended["content"]
-    assert "[attached image/png," in appended["content"]
-
-    # No message may smuggle the payload back in as text.
-    assert not any(
-        expected_b64 in str(msg.get("content", "")) for msg in m.conversation
-    )
-
-    # The bytes survive as an attachment the adapters turn into an image part.
-    carried = [
-        att
-        for msg in m.conversation
-        for att in msg.get("attachments", [])
-    ]
-    assert [(a.mime_type, a.data) for a in carried] == [("image/png", _PNG_1x1)]
-
-
-def test_read_audio_file_encodes_as_attachment(temp_dir):
+def test_read_audio_file_encodes_as_attachment(tmp_path):
     """Audio files (WAV) are now embedded as sentinel-wrapped base64."""
-    wav = temp_dir / "clip.wav"
+    wav = tmp_path / "clip.wav"
     wav.write_bytes(_WAV_BYTES)
     result = UsefulTools().Read(str(wav))
 
@@ -370,9 +276,9 @@ def test_read_audio_file_encodes_as_attachment(temp_dir):
     assert attachments[0].data == _WAV_BYTES
 
 
-def test_read_video_file_encodes_as_attachment(temp_dir):
+def test_read_video_file_encodes_as_attachment(tmp_path):
     """Video files (MP4) are now embedded as sentinel-wrapped base64."""
-    mp4 = temp_dir / "movie.mp4"
+    mp4 = tmp_path / "movie.mp4"
     mp4.write_bytes(_MP4_BYTES)
     result = UsefulTools().Read(str(mp4))
 
@@ -382,11 +288,11 @@ def test_read_video_file_encodes_as_attachment(temp_dir):
     assert attachments[0].data == _MP4_BYTES
 
 
-def test_openai_tool_result_appends_image_user_message(temp_dir):
+def test_openai_tool_result_appends_image_user_message(tmp_path):
     """OpenAICompatibleModel lifts a PNG attachment into a follow-up user msg."""
     from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 
-    png_path = temp_dir / "screenshot.png"
+    png_path = tmp_path / "screenshot.png"
     png_path.write_bytes(_PNG_1x1)
     read_output = UsefulTools().Read(str(png_path))
 
@@ -429,11 +335,11 @@ def test_openai_tool_result_appends_image_user_message(temp_dir):
     assert base64.b64decode(data_url.split(",", 1)[1]) == _PNG_1x1
 
 
-def test_openai_tool_result_appends_audio_user_message(temp_dir):
+def test_openai_tool_result_appends_audio_user_message(tmp_path):
     """OpenAICompatibleModel lifts an audio attachment as input_audio part."""
     from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 
-    wav = temp_dir / "clip.wav"
+    wav = tmp_path / "clip.wav"
     wav.write_bytes(_WAV_BYTES)
     read_output = UsefulTools().Read(str(wav))
 
@@ -466,11 +372,11 @@ def test_openai_tool_result_appends_audio_user_message(temp_dir):
     assert base64.b64decode(audio_parts[0]["input_audio"]["data"]) == _WAV_BYTES
 
 
-def test_openai_tool_result_drops_video_with_no_follow_up(temp_dir):
+def test_openai_tool_result_drops_video_with_no_follow_up(tmp_path):
     """OpenAICompatibleModel drops video attachments (no MIME support)."""
     from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 
-    mp4 = temp_dir / "movie.mp4"
+    mp4 = tmp_path / "movie.mp4"
     mp4.write_bytes(_MP4_BYTES)
     read_output = UsefulTools().Read(str(mp4))
 
@@ -500,16 +406,19 @@ def test_openai_tool_result_drops_video_with_no_follow_up(temp_dir):
     assert "[attached video/mp4," in model.conversation[-1]["content"]
 
 
-def test_gemini_tool_result_routes_attachment_via_user_message(temp_dir):
+def test_gemini_tool_result_routes_attachment_via_user_message(tmp_path):
     """GeminiModel lifts a PNG attachment into a follow-up user msg.
 
     The attachment must be present on the new user message so that
     :meth:`_convert_conversation_to_gemini_contents` can render it via
-    ``Part.from_bytes`` for the API call.
+    ``Part.from_bytes`` for the API call.  This is the base ``Model``
+    delivery path: the base64 payload stays out of every message text (it
+    would be re-sent as context on every later step), yet the bytes are
+    not lost.
     """
     from kiss.core.models.gemini_model import GeminiModel
 
-    png_path = temp_dir / "screenshot.png"
+    png_path = tmp_path / "screenshot.png"
     png_path.write_bytes(_PNG_1x1)
     read_output = UsefulTools().Read(str(png_path))
 
@@ -533,14 +442,16 @@ def test_gemini_tool_result_routes_attachment_via_user_message(temp_dir):
 
     tool_msg = model.conversation[-2]
     assert tool_msg["role"] == "tool"
+    assert tool_msg["tool_call_id"] == "call_g"
     assert "<<KISS_BINARY_ATTACHMENT" not in tool_msg["content"]
+    assert "[attached image/png," in tool_msg["content"]
+    expected_b64 = base64.b64encode(_PNG_1x1).decode("ascii")
+    assert not any(expected_b64 in str(msg.get("content", "")) for msg in model.conversation)
 
     user_msg = model.conversation[-1]
     assert user_msg["role"] == "user"
-    attachments = user_msg["attachments"]
-    assert len(attachments) == 1
-    assert attachments[0].mime_type == "image/png"
-    assert attachments[0].data == _PNG_1x1
+    carried = [att for msg in model.conversation for att in msg.get("attachments", [])]
+    assert [(a.mime_type, a.data) for a in carried] == [("image/png", _PNG_1x1)]
 
     contents = model._convert_conversation_to_gemini_contents(model._chat_messages())
     last = contents[-1]
@@ -554,11 +465,11 @@ def test_gemini_tool_result_routes_attachment_via_user_message(temp_dir):
     assert has_inline
 
 
-def test_gemini_tool_result_routes_video_attachment(temp_dir):
+def test_gemini_tool_result_routes_video_attachment(tmp_path):
     """GeminiModel passes video bytes through (Gemini accepts video/mp4)."""
     from kiss.core.models.gemini_model import GeminiModel
 
-    mp4 = temp_dir / "movie.mp4"
+    mp4 = tmp_path / "movie.mp4"
     mp4.write_bytes(_MP4_BYTES)
     read_output = UsefulTools().Read(str(mp4))
 
@@ -585,11 +496,11 @@ def test_gemini_tool_result_routes_video_attachment(temp_dir):
     assert user_msg["attachments"][0].mime_type == "video/mp4"
 
 
-def test_anthropic_tool_result_drops_video(temp_dir):
+def test_anthropic_tool_result_drops_video(tmp_path):
     """Anthropic skips video attachments in tool results (no native support)."""
     from kiss.core.models.anthropic_model import AnthropicModel
 
-    mp4 = temp_dir / "movie.mp4"
+    mp4 = tmp_path / "movie.mp4"
     mp4.write_bytes(_MP4_BYTES)
     read_output = UsefulTools().Read(str(mp4))
 

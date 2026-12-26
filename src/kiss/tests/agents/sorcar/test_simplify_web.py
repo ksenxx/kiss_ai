@@ -35,7 +35,6 @@ the file lock excludes concurrent launches.
 from __future__ import annotations
 
 import os
-import subprocess
 import threading
 import time
 from contextlib import ExitStack
@@ -44,16 +43,32 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Page, sync_playwright
 
+from kiss.agents.sorcar.web_stealth import chrome_channel
 from kiss.agents.sorcar.web_use_tool import WebUseTool, _read_lock_pid
 from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.conftest import posix_only
 from kiss.tests.server._memory_printer import MemoryPrinter
 
-pytestmark = pytest.mark.skipif(
-    not (Path.home() / ".cache" / "ms-playwright").is_dir(),
-    reason="Playwright browsers not installed",
-)
+#: Never a live process: above every POSIX pid_max (Linux caps it at 2**22).
+_DEAD_PID = 2**22 + 1
+
+
+@pytest.fixture(scope="module")
+def chromium() -> None:
+    """Skip the test unless the browser ``WebUseTool`` launches starts and closes.
+
+    A bounded real launch of the same channel: a missing, partial or
+    non-executable installation of the configured Playwright cache fails
+    it, where a check of the executable's path would not.
+    """
+    with sync_playwright() as p:
+        try:
+            p.chromium.launch(channel=chrome_channel(), headless=True, timeout=30_000).close()
+        except PlaywrightError as exc:
+            pytest.skip(f"Playwright's browser cannot run: {exc.message.splitlines()[0]}")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -121,14 +136,25 @@ def _opened_tabs(printer: MemoryPrinter) -> list[str]:
     return [e["tab_id"] for e in list(printer.emitted) if e["type"] == "openBrowserTab"]
 
 
-def _dead_pid() -> int:
-    """A pid that no process has (a reaped child's)."""
-    proc = subprocess.Popen(["true"])
-    proc.wait()
-    return proc.pid
+def _loaded_page_index(tool: WebUseTool, url: str, title: str) -> list[int]:
+    """Indices of *tool*'s pages that show *url* with its *title* loaded.
+
+    ``title()`` is a round trip to the browser, so each call also pumps
+    the Playwright events that update ``page.url``.
+    """
+    return [
+        i for i, page in enumerate(tool._context.pages)
+        if _shows(page, url, title)
+    ]
+
+
+def _shows(page: Page, url: str, title: str) -> bool:
+    """Whether *page* has finished loading *url* with *title*."""
+    return page.title() == title and page.url == url
 
 
 @posix_only("the ephemeral profile and its lock file are POSIX paths")
+@pytest.mark.usefixtures("chromium")
 def test_ephemeral_profile_leaves_no_lock_file_behind(server: str) -> None:
     """W1 + W2: nothing exists before the first launch; after ``close()``
     neither the directory nor a ``<dir>.lock`` beside it remains."""
@@ -146,6 +172,7 @@ def test_ephemeral_profile_leaves_no_lock_file_behind(server: str) -> None:
     assert not os.path.exists(f"{profile}.lock"), "ephemeral profile lock file leaked"
 
 
+@pytest.mark.usefixtures("chromium")
 def test_switching_to_the_users_tab_retargets_the_live_tab_id(
     live_tool: WebUseTool, service: Any, server: str
 ) -> None:
@@ -159,8 +186,10 @@ def test_switching_to_the_users_tab_retargets_the_live_tab_id(
     agent_tab = live_tool._live_tab
     assert agent_tab is not None and agent_tab != user_tab
 
-    pages = live_tool._context.pages
-    idx = next(i for i, page in enumerate(pages) if page.url == f"{server}/inert")
+    # The tab is announced before its navigation starts: wait for the page.
+    (idx,) = _wait(
+        lambda: _loaded_page_index(live_tool, f"{server}/inert", "Inert"), "user page loaded",
+    )
     assert live_tool.go_to_url(f"tab:{idx}").startswith("Page: Inert")
     assert live_tool._live_tab_id() == user_tab
     assert live_tool._mouse_xy is None
@@ -172,6 +201,7 @@ def test_switching_to_the_users_tab_retargets_the_live_tab_id(
     assert user_tab in svc._pages
 
 
+@pytest.mark.usefixtures("chromium")
 def test_wedged_page_bounds_the_switch_of_browser(
     live_tool: WebUseTool, service: Any, server: str
 ) -> None:
@@ -189,6 +219,7 @@ def test_wedged_page_bounds_the_switch_of_browser(
     assert live_tool._carried_storage == ("", set())
 
 
+@pytest.mark.usefixtures("chromium")
 def test_adopting_the_current_page_again_adds_no_crash_listener(server: str) -> None:
     """W6: ``tab:N`` on the current tab leaves the page, its crash handler
     and the pointer position alone."""
@@ -219,14 +250,16 @@ def test_resolution_escalates_past_live_and_reclaims_stale_variants(tmp_path: Pa
     live = tmp_path / "profile_1"
     live.mkdir()
     os.symlink(f"testhost-{os.getpid()}", str(live / "SingletonLock"))
-    dead = _dead_pid()
     for i in (2, 3):
         stale = tmp_path / f"profile_{i}"
         stale.mkdir()
-        os.symlink(f"testhost-{dead}", str(stale / "SingletonLock"))
+        os.symlink(f"testhost-{_DEAD_PID}", str(stale / "SingletonLock"))
 
     tool = WebUseTool(user_data_dir=str(base), headless=True)
-    assert tool._resolve_user_data_dir(ExitStack()) == str(tmp_path / "profile_2")
-    assert live.is_dir(), "live escalation dir was deleted"
-    assert not (tmp_path / "profile_2").exists() and not (tmp_path / "profile_3").exists()
-    tool.close()
+    try:
+        with ExitStack() as held:
+            assert tool._resolve_user_data_dir(held) == str(tmp_path / "profile_2")
+        assert live.is_dir(), "live escalation dir was deleted"
+        assert not (tmp_path / "profile_2").exists() and not (tmp_path / "profile_3").exists()
+    finally:
+        tool.close()

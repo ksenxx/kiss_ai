@@ -62,11 +62,9 @@ from kiss.tests.server.test_plain_http_loopback_and_frame_password import (
 )
 
 
-class TestSaveConfigRemotePassword(_ServerCase):
-    """``saveConfig`` with ``remote_password`` over password- and token-authenticated sessions."""
+class _PasswordSessionCase(_ServerCase):
+    """Forwarded (password-authenticated) sessions and a checked ``saveConfig`` of a password."""
 
-    password = "Correct-Horse-Battery-1"
-    new_password = "Staple-Battery-Horse-2"
     _forwarded = {"X-Forwarded-For": "203.0.113.9"}
 
     async def _authed(self, password: str | None = None) -> Any:
@@ -75,6 +73,7 @@ class TestSaveConfigRemotePassword(_ServerCase):
             f"wss://127.0.0.1:{self._port}/ws", ssl=no_verify_ssl(),
             additional_headers=self._forwarded,
         )
+        self.addAsyncCleanup(ws.close)
         await ws.send(json.dumps({"type": "auth", "password": pwd}))
         self.assertEqual(await self._recv(ws), AUTH_OK)
         return ws
@@ -102,6 +101,13 @@ class TestSaveConfigRemotePassword(_ServerCase):
         self.assertEqual(config["config"]["remote_password"], new)
         self.assertEqual(load_config()["remote_password"], new)
         self.assertEqual((await self._recv_until(ws, *replies))["type"], "models")
+
+
+class TestSaveConfigRemotePassword(_PasswordSessionCase):
+    """``saveConfig`` with ``remote_password`` over password- and token-authenticated sessions."""
+
+    password = "Correct-Horse-Battery-1"
+    new_password = "Staple-Battery-Horse-2"
 
     async def test_remote_session_saves_and_carries_on_with_the_new_password(self) -> None:
         ws = await self._authed()
@@ -296,11 +302,20 @@ class TestSaveConfigRemotePassword(_ServerCase):
         """
         sock = socket.socket()
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024)
-        sock.connect(("127.0.0.1", self._port))
+        sock.setblocking(False)
+        try:
+            # Connect on the loop: a blocking connect would stall the daemon it serves.
+            async with asyncio.timeout(10):
+                await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", self._port))
+        except BaseException:
+            sock.close()
+            raise
         reader = await connect(
             f"ws://127.0.0.1:{self._port}/ws", sock=sock, compression=None,
             additional_headers=self._forwarded,
         )
+        # A failure while reading is paused leaves the close handshake nobody to answer it.
+        self.addCleanup(reader.transport.abort)
         await reader.send(json.dumps({"type": "auth", "password": self.password, "parts": True}))
         self.assertEqual(await self._recv(reader), AUTH_OK)
         reader.transport.pause_reading()

@@ -25,6 +25,7 @@ Columns produced:
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from collections.abc import Iterable
@@ -47,6 +48,17 @@ MAX_TAGS = 3
 
 #: Rows written per transaction by :func:`backfill_task_metadata`.
 _BACKFILL_BATCH = 500
+
+#: SQL test of a ``task_history`` row: no finalizer is still to write its tags.  Its task wrote
+#: its end, the orphan sweep finalized it (``swept_tasks``), or it names no owner process (a
+#: row from before owners were recorded: one whose process could not publish its liveness
+#: marker names ``persistence._UNTRACKED_OWNER``).  Any other row is a running task's, or a
+#: dead one's that ``persistence._recover_orphaned_tasks`` has yet to finalize, and that sweep
+#: takes a row's tags for the mark that it did.
+_FINALIZED = (
+    "(COALESCE(end_ts, 0) != 0 OR COALESCE(owner, '') = '' "
+    "OR id IN (SELECT task_id FROM swept_tasks))"
+)
 
 
 def _rx(pattern: str) -> re.Pattern[str]:
@@ -370,13 +382,14 @@ def sea_name_of_agent(agent: str) -> str:
     Returns:
         The SEA file stem, or ``""`` when *agent* names nothing known.
     """
-    from kiss.agents.sorcar.agent_dispatch import is_sea_path, resolve_agent
+    from kiss.agents.sorcar.agent_dispatch import resolve_agent
+    from kiss.agents.sorcar.sea_files import is_sea_path, sea_stem
 
     requested = agent.strip()
     if is_sea_path(requested):
-        return Path(requested).stem
+        return sea_stem(Path(requested))
     resolved = resolve_agent(requested, "")
-    return Path(resolved[0]).stem if isinstance(resolved, tuple) else ""
+    return sea_stem(Path(resolved[0])) if isinstance(resolved, tuple) else ""
 
 
 def infer_subagent_seas(db: sqlite3.Connection, parent_task_id: str) -> dict[str, str]:
@@ -397,9 +410,12 @@ def infer_subagent_seas(db: sqlite3.Connection, parent_task_id: str) -> dict[str
     launching (a missing SEA file) must not claim the child of its
     retry.  Children reached by ``run_parallel`` have no such call and
     are not returned, an earlier one with the same task text included.
+    A call or child stored malformed (a hand-edited or third-party
+    database) names no SEA.
 
     Args:
-        db: Open connection to ``history.db``.
+        db: Open connection to ``history.db`` with its events file
+            attached (``db_files.connect``).
         parent_task_id: The parent row id.
 
     Returns:
@@ -412,44 +428,51 @@ def infer_subagent_seas(db: sqlite3.Connection, parent_task_id: str) -> dict[str
     ).fetchall()
     if not calls:
         return {}
+    # No side channel: an ``/ask`` or a task update of the parent is its
+    # child too, but no ``run_agent`` call launched it.
     children = db.execute(
         "SELECT id, task, sea, timestamp FROM task_history WHERE parent_task_id = ? "
-        "ORDER BY timestamp, rowid",
+        "AND is_side_channel = 0 ORDER BY timestamp, rowid",
         (parent_task_id,),
     ).fetchall()
     if not children:
         return {}
-    from kiss.agents.sorcar.persistence import _safe_str
+    from kiss.agents.sorcar.persistence import _safe_float, _safe_str
 
     # ``_safe_str``: a BLOB task text (a hand-edited or third-party
-    # database) is decoded, not split as ``bytes``.
+    # database) is decoded, not split as ``bytes``.  A time that is no
+    # number is NaN: it is neither before nor after another, so its
+    # child, call or result matches nothing below.
     child_keys = [
-        (row[0], _dispatch_key(_safe_str(row[1])), row[2] or "", float(row[3] or 0))
+        (row[0], _dispatch_key(_safe_str(row[1])), row[2] or "", _safe_float(row[3], math.nan))
         for row in children
     ]
     events: list[tuple[dict[str, Any], float]] = []
     for event_json, timestamp in calls:
         try:
             event = json.loads(event_json)
-        except ValueError:
+        except (ValueError, RecursionError):  # as ``persistence._decode_event_row``
             continue
-        if isinstance(event, dict):
-            events.append((event, float(timestamp or 0)))
+        # The calls and their results only: the LIKE above also finds an
+        # event that merely holds the string (a message, a delta), and a
+        # call's result is told by what follows the call.
+        if _is_run_agent_event(event):
+            events.append((event, _safe_float(timestamp, math.nan)))
     matched: set[str] = set()
     inferred: dict[str, str] = {}
     for index, (event, called) in enumerate(events):
-        if event.get("type") != "tool_call" or event.get("name") != "run_agent":
+        extras = event.get("extras")
+        if event["type"] != "tool_call" or not isinstance(extras, dict):
             continue
-        extras = event.get("extras") or {}
         key = _dispatch_key(str(extras.get("task") or ""))
         sea = sea_name_of_agent(str(extras.get("agent") or ""))
-        if not key or not sea:
+        if not key or not _storable(sea):
             continue
         answered = _failed_dispatch_end(events, index)
         for child_id, child_key, child_sea, launched in child_keys:
             if child_id in matched or key not in child_key:
                 continue
-            if launched < called or (answered is not None and launched > answered):
+            if not (called <= launched and (answered is None or launched <= answered)):
                 continue
             matched.add(child_id)
             if not child_sea:
@@ -458,18 +481,41 @@ def infer_subagent_seas(db: sqlite3.Connection, parent_task_id: str) -> dict[str
     return inferred
 
 
+def _storable(text: str) -> bool:
+    """Return whether *text* is nonempty and SQLite can store it (no lone surrogate).
+
+    ``json.loads`` reads an escaped lone surrogate, which no UTF-8 text holds.
+    """
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return bool(text)
+
+
+def _is_run_agent_event(event: object) -> bool:
+    """Return whether a decoded event is a ``run_agent`` call or the result of one."""
+    if not isinstance(event, dict):
+        return False
+    kind = event.get("type")
+    return (kind == "tool_call" and event.get("name") == "run_agent") or (
+        kind == "tool_result" and event.get("tool_name") == "run_agent"
+    )
+
+
 def _failed_dispatch_end(events: list[tuple[dict[str, Any], float]], index: int) -> float | None:
     """Return when the ``run_agent`` call at *index* of *events* was answered by an error.
 
-    *events* are the parent's ``run_agent`` events with their
-    timestamps, in order; the call's result is the event after it when
-    that is a ``run_agent`` result.  ``None``: the call succeeded, or
-    has no result (still running, or a legacy row that persisted none).
+    *events* are the parent's ``run_agent`` calls and results
+    (:func:`_is_run_agent_event`) with their timestamps, in order; the
+    call's result is the event after it when that is a result.
+    ``None``: the call succeeded, or has no result (still running, or a
+    legacy row that persisted none).
     """
     if index + 1 >= len(events):
         return None
     event, answered = events[index + 1]
-    if event.get("type") != "tool_result" or event.get("tool_name") != "run_agent":
+    if event["type"] != "tool_result":
         return None
     if event.get("is_error") or str(event.get("content") or "").startswith("Error"):
         return answered
@@ -492,7 +538,7 @@ def trajectory_has_secret(
     from the database and the scan stops at the first hit.
 
     Args:
-        db: Connection to ``history.db``.
+        db: Connection to ``history.db`` with its events file attached.
         task_id: The ``task_history`` row id.
         task: The row's ``task`` column (``None`` tolerated).
         result: The row's ``result`` column (``None`` tolerated).
@@ -525,7 +571,7 @@ def write_task_tags(
     the edit.
 
     Args:
-        db: Connection to ``history.db``.
+        db: Connection to ``history.db`` with its events file attached.
         task_id: The ``task_history`` row id.
         row: The row's ``task``, ``result``, ``success`` and
             ``parent_task_id`` columns.
@@ -561,39 +607,54 @@ def _task_tags(row: sqlite3.Row, has_secret: bool) -> str:
     ))
 
 
-def _scan_for_backfill(db: sqlite3.Connection, row: sqlite3.Row) -> tuple[int, bool]:
-    """Return a task row's last event id and :func:`trajectory_has_secret` verdict.
+def scan_trajectory(
+    db: sqlite3.Connection, task_id: str, task: object, result: object
+) -> tuple[int, bool]:
+    """Return a task's newest event id and its :func:`trajectory_has_secret` verdict.
 
-    The id is read before the scan: an event committed after it makes
-    :func:`backfill_task_metadata` skip the row, so no verdict it writes
-    missed an event.
+    The id is read before the scan, so an event the scan missed has a
+    greater one: a caller that finds such an event when it writes the
+    verdict skips the row (:func:`backfill_task_metadata`) or scans the
+    newer events (``persistence._write_finished_row``).
+
+    Args:
+        db: Connection to ``history.db``.
+        task_id: The ``task_history`` row id.
+        task: The row's ``task`` column.
+        result: The row's ``result`` column.
+
+    Returns:
+        The newest event id (0 for a task without events) and the verdict.
     """
     (last_event,) = db.execute(
-        "SELECT COALESCE(MAX(id), 0) FROM events WHERE task_id = ?", (row["id"],)
+        "SELECT COALESCE(MAX(id), 0) FROM events WHERE task_id = ?", (task_id,)
     ).fetchone()
-    return last_event, trajectory_has_secret(db, row["id"], row["task"], row["result"])
+    return last_event, trajectory_has_secret(db, task_id, task, result)
 
 
 def backfill_task_metadata(db: sqlite3.Connection) -> dict[str, int]:
     """Fill ``tags``, ``sea`` and ``chat_summaries`` for every row that lacks them.
 
-    Tags are computed for every row whose ``tags`` is empty, the SEA for
-    every sub-agent row whose parent's trajectory shows the dispatch,
-    and a ``chat_summaries`` row is written for every chat that has
-    none or whose derived ``summary`` is empty (a ``--refresh`` blanks
-    it; the user's ``user_summary`` is never touched).  Writes are
-    committed in short batches, and the trajectory scans run outside
-    them, so a live daemon sharing the database is never locked out
-    for long.  A row's tags are written only while it is still
-    untagged and has no event newer than its scan: a task that
-    finished meanwhile wrote its own, and one still running is tagged
-    when it finishes (or by the next backfill).  Tags the user edited
-    are never empty (``persistence._set_task_tags`` stores at least
-    one, and a ``--refresh`` does not blank them), so no such row is
-    written here.
+    Tags are computed for every finalized row (:data:`_FINALIZED`)
+    whose ``tags`` is empty, the SEA for every sub-agent row whose
+    parent's trajectory shows the dispatch, and a ``chat_summaries``
+    row is written for every chat that has none or whose derived
+    ``summary`` is empty (a ``--refresh`` blanks it; the user's
+    ``user_summary`` is never touched).  Writes are committed in short
+    batches, and the trajectory scans run outside them, so a live
+    daemon sharing the database is never locked out for long.  A row's
+    tags are written only while it is still untagged and has no event
+    newer than its scan: a task that finished meanwhile wrote its own,
+    and a row skipped for a newer event is left to the next backfill.
+    A row not finalized gets its tags from its task's end or from the
+    orphan sweep, also after a ``--refresh`` blanked them.  Tags the
+    user edited are never empty (``persistence._set_task_tags`` stores
+    at least one, and a ``--refresh`` does not blank them), so no such
+    row is written here.
 
     Args:
-        db: Open connection to ``history.db`` with the current schema.
+        db: Open connection to ``history.db`` with the current schema
+            and its events file attached (``db_files.connect``).
 
     Returns:
         Counts of rows written: ``{"tags": n, "sea": n, "chats": n}``.
@@ -605,17 +666,20 @@ def backfill_task_metadata(db: sqlite3.Connection) -> dict[str, int]:
     cursor.row_factory = sqlite3.Row
     rows = cursor.execute(
         "SELECT id, task, result, parent_task_id, success FROM task_history "
-        "WHERE tags IS NULL OR tags = ''"
+        f"WHERE (tags IS NULL OR tags = '') AND {_FINALIZED}"
     ).fetchall()
     for start in range(0, len(rows), _BACKFILL_BATCH):
         batch = rows[start : start + _BACKFILL_BATCH]
         # The scans read every event of a task: they run before the
         # batch's first UPDATE opens its write transaction.
-        scans = [_scan_for_backfill(db, row) for row in batch]
+        scans = [scan_trajectory(db, row["id"], row["task"], row["result"]) for row in batch]
         with db:
             for row, (last_event, has_secret) in zip(batch, scans, strict=True):
                 counts["tags"] += db.execute(
                     "UPDATE task_history SET tags = ? WHERE id = ? AND (tags IS NULL OR tags = '') "
+                    # Still finalized: a row deleted and added again since the SELECT
+                    # is a starting task's.
+                    f"AND {_FINALIZED} "
                     "AND (SELECT COALESCE(MAX(id), 0) FROM events WHERE task_id = ?) = ?",
                     (_task_tags(row, has_secret), row["id"], row["id"], last_event),
                 ).rowcount

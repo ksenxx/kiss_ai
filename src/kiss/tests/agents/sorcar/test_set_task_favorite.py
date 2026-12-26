@@ -6,8 +6,7 @@
 
 Covers :func:`kiss.agents.sorcar.persistence._set_task_favorite`:
 
-* defaulting (rows created without an ``is_favorite`` key have
-  ``extra`` missing or no ``is_favorite``),
+* defaulting (a new row's ``extra`` carries ``is_favorite: false``),
 * setting the flag to ``True`` merges into existing ``extra`` JSON,
 * setting the flag to ``False`` overwrites a previously-True value,
 * unrelated extra keys (tokens, cost, steps, model, subagent) are
@@ -22,24 +21,9 @@ the same code and covered by one scenario at the end.
 from __future__ import annotations
 
 import json
-import shutil
-import tempfile
-from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
-
-
-def _redirect(tmpdir: str):
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved):
-    th._DB_PATH, th._KISS_DIR = saved
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
 def _read_extra(task_id: str) -> dict:
@@ -56,21 +40,12 @@ def _read_extra(task_id: str) -> dict:
     return parsed
 
 
-class TestSetTaskFavorite:
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
+class TestSetTaskFavorite(TempDbTestBase):
     def test_default_is_false_when_no_extra(self) -> None:
-        """Tasks created without ``extra`` have no ``is_favorite`` key."""
+        """Tasks created without ``extra`` carry ``is_favorite: false``."""
         task_id, _ = th._add_task("plain task")
         extra = _read_extra(task_id)
-        assert extra.get("is_favorite", False) is False
+        assert extra["is_favorite"] is False
 
     def test_set_favorite_true_on_empty_extra(self) -> None:
         """Setting True populates ``is_favorite`` in a fresh JSON object."""
@@ -80,18 +55,12 @@ class TestSetTaskFavorite:
         assert extra.get("is_favorite") is True
 
     def test_set_favorite_false_overwrites_true(self) -> None:
-        """Setting False after True flips the persisted flag back.
-
-        The synthesized ``extra`` JSON omits ``is_favorite`` when the
-        column is 0 (False) — server callers read it via
-        ``dict.get("is_favorite", False)`` which yields the same False
-        semantics.
-        """
+        """Setting False after True flips the persisted flag back."""
         task_id, _ = th._add_task("toggle")
         th._set_task_favorite(task_id, True)
         th._set_task_favorite(task_id, False)
         extra = _read_extra(task_id)
-        assert extra.get("is_favorite", False) is False
+        assert extra["is_favorite"] is False
 
     def test_set_favorite_preserves_other_keys(self) -> None:
         """Other extra keys must survive a favourite toggle."""
@@ -131,7 +100,8 @@ class TestSetTaskFavorite:
         schema stores it in a dedicated ``is_favorite INTEGER`` column,
         so the corruption surface shrinks to non-0/1 integer values
         (or NULL).  This test asserts ``_set_task_favorite`` overwrites
-        such values cleanly.
+        such values with exactly 1 (``extra``'s ``bool()`` reads 42 as
+        True too, so only the raw column tells a repair from no write).
         """
         task_id, _ = th._add_task("garbage")
         db = th._get_db()
@@ -141,14 +111,11 @@ class TestSetTaskFavorite:
         )
         db.commit()
         assert th._set_task_favorite(task_id, True) is True
-        extra = _read_extra(task_id)
-        for k in (
-            "auto_commit_mode", "is_parallel", "is_worktree",
-            "model", "work_dir", "version",
-            "tokens", "cost", "steps", "startTs", "endTs", "max_budget",
-        ):
-            extra.pop(k, None)
-        assert extra == {"is_favorite": True}
+        row = db.execute(
+            "SELECT is_favorite FROM task_history WHERE id = ?", (task_id,)
+        ).fetchone()
+        assert row[0] == 1
+        assert _read_extra(task_id)["is_favorite"] is True
 
     def test_pin_is_a_flag_of_its_own_that_a_finished_task_keeps(self) -> None:
         """``_set_task_pinned`` writes ``is_pinned`` alone; the task's saved metrics leave it."""

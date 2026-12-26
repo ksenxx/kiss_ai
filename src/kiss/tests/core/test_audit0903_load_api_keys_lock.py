@@ -101,17 +101,19 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[No
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))  # what Path.home() reads on Windows
     monkeypatch.setenv("SHELL", "/bin/bash")
+    # save_api_key scrubs assignments from the RC files under Path.home().
+    assert Path.home() == fake_home
     monkeypatch.setitem(vars(user_config), "CONFIG_DIR", fake_home / ".kiss")
     monkeypatch.setitem(
         vars(user_config), "CONFIG_PATH", fake_home / ".kiss" / "config.json",
     )
+    # The loaders write os.environ directly, so the keys are restored by an
+    # explicit snapshot (monkeypatch.delenv records nothing for an absent key).
+    env_snapshot = {key: os.environ.get(key) for key in API_KEY_ENV_VARS}
     for key in API_KEY_ENV_VARS:
-        val = os.environ.get(key)
-        if val is not None:
-            monkeypatch.setenv(key, val)
-        else:
-            monkeypatch.delenv(key, raising=False)
+        os.environ.pop(key, None)
     from kiss.core import config as config_module
 
     saved = config_module.DEFAULT_CONFIG
@@ -119,6 +121,11 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[No
     yield
     for k, v in snapshot.items():
         setattr(saved, k, v)
+    for key, val in env_snapshot.items():
+        if val is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = val
 
 
 def _pad_store() -> None:

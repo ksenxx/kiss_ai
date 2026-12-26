@@ -38,7 +38,6 @@ RED-5 (obsolete): covered the duplicated `if not tab.use_worktree:`
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
@@ -47,30 +46,9 @@ from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
     _manual_merge_cmd,
 )
-from kiss.core.processes import find_bash
+from kiss.core.processes import find_bash, run_process_group
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 from kiss.tests.conftest import seed_worktree
-
-
-def _make_repo(tmp_path: Path, name: str = "repo") -> Path:
-    """Create a bare-minimum git repo with one commit."""
-    repo = tmp_path / name
-    repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, capture_output=True, check=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@test.com"],
-        cwd=repo, capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test"],
-        cwd=repo, capture_output=True, check=True,
-    )
-    (repo / "init.txt").write_text("init")
-    subprocess.run(["git", "add", "."], cwd=repo, capture_output=True, check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "init"],
-        cwd=repo, capture_output=True, check=True,
-    )
-    return repo
 
 
 class TestBug40Inc4Fix:
@@ -83,7 +61,7 @@ class TestBug40Inc4Fix:
 
     def test_checkout_error_not_stored_as_stash_warning(self, tmp_path):
         """Checkout failure does NOT set the pending warning."""
-        repo = _make_repo(tmp_path)
+        repo = make_repo(tmp_path / "repo")
         agent = ChatSorcarAgent("test")
         agent._chat_id = "bug40"
 
@@ -158,39 +136,24 @@ class TestBug43Fix:
         range commit by commit, which git refuses for a merge commit
         (``is a merge but no -m option was given``).
         """
-        repo = _make_repo(tmp_path)
+        repo = make_repo(tmp_path / "repo")
 
         branch = "kiss/wt-bug43-test"
         wt_dir = repo / ".kiss-worktrees" / "wt-bug43"
         GitWorktreeOps.create(repo, branch, wt_dir)
 
         (wt_dir / "dirty.txt").write_text("user dirty content")
-        subprocess.run(["git", "add", "-A"], cwd=wt_dir, capture_output=True)
-        subprocess.run(
-            ["git", "commit", "-m", "baseline"],
-            cwd=wt_dir, capture_output=True,
-        )
-        baseline = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=wt_dir, capture_output=True, text=True,
-        ).stdout.strip()
+        git(wt_dir, "add", "-A")
+        git(wt_dir, "commit", "-q", "-m", "baseline")
+        baseline = git(wt_dir, "rev-parse", "HEAD").strip()
 
         (wt_dir / "agent.txt").write_text("agent work")
-        subprocess.run(["git", "add", "-A"], cwd=wt_dir, capture_output=True)
-        subprocess.run(
-            ["git", "commit", "-m", "agent work"],
-            cwd=wt_dir, capture_output=True,
-        )
+        git(wt_dir, "add", "-A")
+        git(wt_dir, "commit", "-q", "-m", "agent work")
         (repo / "main.txt").write_text("main progress")
-        subprocess.run(["git", "add", "-A"], cwd=repo, capture_output=True, check=True)
-        subprocess.run(
-            ["git", "commit", "-m", "main progress"],
-            cwd=repo, capture_output=True, check=True,
-        )
-        subprocess.run(
-            ["git", "merge", "--no-ff", "-m", "merge main", "main"],
-            cwd=wt_dir, capture_output=True, check=True,
-        )
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "main progress")
+        git(wt_dir, "merge", "-q", "--no-ff", "-m", "merge main", "main")
 
         wt = GitWorktree(
             repo_root=repo,
@@ -207,20 +170,14 @@ class TestBug43Fix:
         # (``shell=True`` would hand it to cmd.exe on Windows).
         bash = find_bash()
         assert bash is not None
-        result = subprocess.run(
-            [bash, "-c", cmd], cwd=repo, capture_output=True, text=True,
-        )
+        result = run_process_group([bash, "-c", cmd], 60, cwd=str(repo))
         assert result.returncode == 0, result.stderr
-        status = subprocess.run(
-            ["git", "diff", "--cached", "--name-only"],
-            cwd=repo, capture_output=True, text=True,
-        )
-        files = set(status.stdout.strip().splitlines())
+        files = set(git(repo, "diff", "--cached", "--name-only").strip().splitlines())
         assert files == {"agent.txt"}, (
             "the net change only: no baseline dirty state, no main commit"
         )
 
-        subprocess.run(["git", "reset", "--hard", "HEAD"], cwd=repo, capture_output=True)
+        git(repo, "reset", "-q", "--hard", "HEAD")
         GitWorktreeOps.remove(repo, wt_dir)
         GitWorktreeOps.prune(repo)
         if GitWorktreeOps.branch_exists(repo, branch):

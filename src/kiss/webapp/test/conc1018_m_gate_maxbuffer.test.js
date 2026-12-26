@@ -23,8 +23,8 @@ const {spawnSync} = require('child_process');
 
 const GATE_HELPER = path.join(__dirname, 'coverage_gate.js');
 
-function makeScratch() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conc1018-gate-'));
+/** Write the gate script `gate.js` into `dir`. */
+function writeGate(dir) {
   fs.writeFileSync(
     path.join(dir, 'gate.js'),
     [
@@ -35,7 +35,6 @@ function makeScratch() {
       '',
     ].join('\n'),
   );
-  return dir;
 }
 
 /** A passing suite that prints `mib` MiB on stdout, then a marker. */
@@ -65,8 +64,9 @@ function runGate(dir, suite) {
 }
 
 function main() {
-  const dir = makeScratch();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conc1018-gate-'));
   try {
+    writeGate(dir);
     const big = runGate(dir, writeChattySuite(dir, 'big.test.js', 2));
     assert.strictEqual(
       big.status,

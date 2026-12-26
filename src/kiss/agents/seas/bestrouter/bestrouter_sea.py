@@ -33,7 +33,7 @@ from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
 
-SIMPLE_MODEL = "claude-opus-5-5-medium"
+SIMPLE_MODEL = "gpt-6.3-astra-medium"
 """The model a tab starts on; it answers simple questions and queries itself."""
 
 PRIMARY_MODEL = "claude-fable-5-2-xhigh"

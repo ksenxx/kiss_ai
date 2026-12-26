@@ -5,10 +5,10 @@
 """The "Do nothing" worktree action.
 
 The post-task flow is covered end to end, driving the real
-:class:`AgentServer` command handlers against a real git repository
-with only the LLM-backed pieces replaced by deterministic stubs (no
-mocks): a task whose agent isolated itself with ``create_worktree``
-and finished without ``commit_and_merge`` presents the Merge / Discard
+:class:`AgentServer` command handlers against a real git repository,
+with a local stand-in endpoint in the model's place (no mocks): a
+task whose agent isolated itself with ``create_worktree`` and
+finished without ``commit_and_merge`` presents the Merge / Discard
 / Do nothing bar.  The chat page's third bar button sends
 ``worktreeAction`` with ``action: "nothing"``.  The daemon must detach
 from the pending worktree while leaving its branch, its directory, and
@@ -32,118 +32,96 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-import kiss.agents.sorcar.persistence as _persistence
-import kiss.server.merge_flow as _merge_flow_module
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core.models import model_info
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
-from kiss.tests.conftest import posix_only
-from kiss.tests.server.conftest import init_repo, kiss_wt_branches, run_git
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    init_repo,
+    kiss_wt_branches,
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
+    run_git_checked,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+    tool_call_response,
+)
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
+
+# What the model of a task asks for, in order, before it finishes.
+_TOOL_CALLS = (
+    tool_call_response("create_worktree", {}),
+    tool_call_response("Write", {"file_path": "agent_out.txt", "content": "agent output\n"}),
+)
 
 
 def _head_sha(repo: str) -> str:
-    return run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    return run_git_checked(repo, "rev-parse", "HEAD").strip()
 
 
 def _porcelain(repo: str) -> str:
-    return run_git(repo, "status", "--porcelain", "-uall").stdout
+    return run_git_checked(repo, "status", "--porcelain", "-uall")
+
+
+def _leave_a_worktree(request: dict[str, Any]) -> dict[str, Any]:
+    """The stand-in model of a task: a file changed in a worktree of its own, never merged.
+
+    The run's next tool call follows from how many it has made.  After
+    the two, the answer is ``finish`` each time: the run refuses the
+    first ``finish`` of an unmerged worktree and takes the second.
+    """
+    made = sum(1 for m in request.get("messages", []) if m.get("role") == "tool")
+    return _TOOL_CALLS[made] if made < len(_TOOL_CALLS) else finish_response()
+
+
+def _discard_pending_worktrees() -> None:
+    """Discard every worktree a test left pending, then empty the registry."""
+    for state in agent_state.snapshot():
+        if state.agent is not None and state.agent._wt_pending:
+            try:
+                state.agent.discard()
+            except Exception:  # pragma: no cover — cleanup best-effort
+                pass
+    clear_agent_states()
 
 
 class _Base(unittest.TestCase):
-    """Fresh git repo + isolated persistence DB + real server per test."""
+    """Fresh git repo + isolated persistence DB + real server per test.
+
+    Every resource is undone by a cleanup registered as soon as it
+    exists, so a failing setup step still releases what came before it,
+    and the history database is drained and released before the tree
+    holding it is removed.
+    """
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-do-nothing-test-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.repo = str(Path(self.tmpdir) / "repo")
-        Path(self.repo).mkdir(parents=True, exist_ok=True)
         init_repo(self.repo)
-
-        self._saved_db = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
-
-        self.server = AgentServer()
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.model = StandInModelServer(_leave_a_worktree)
+        self.addCleanup(self.model.stop)
+        self.addCleanup(_discard_pending_worktrees)
+        self.server, self.events = make_capturing_server()
         self.server.work_dir = self.repo
-        self.events: list[dict[str, Any]] = []
-
-        def capture(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-        # Deterministic commit-message generation for the commit paths.
-        self._orig_gen = _merge_flow_module.generate_commit_message_from_diff
-
-        def fake_compose(
-            diff_text: str,
-            user_prompt: str | None = None,
-            task_result: str | None = None,
-        ) -> str:
-            return "test: deterministic autocommit"
-
-        _merge_flow_module.generate_commit_message_from_diff = fake_compose  # type: ignore[assignment]
-
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        _merge_flow_module.generate_commit_message_from_diff = self._orig_gen
-
-        for state in agent_state.snapshot():
-            if state.agent is not None and state.agent._wt_pending:
-                try:
-                    state.agent.discard()
-                except Exception:  # pragma: no cover — cleanup best-effort
-                    pass
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-
-        _persistence._close_thread_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_db
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     # -- helpers ---------------------------------------------------
-
-    def _patch_run(
-        self,
-        filename: str | None = "agent_out.txt",
-        result: str = "success: true\nsummary: stub\n",
-    ) -> None:
-        """Make the agent isolate itself in a worktree, write *filename*
-        there, then return *result* without ``commit_and_merge``."""
-
-        def stub_run(_agent: object, **kwargs: object) -> str:
-            agent = cast(ChatSorcarAgent, _agent)
-            agent._enter_work_dir(str(kwargs.get("work_dir") or ""))
-            message = agent.create_worktree()
-            assert agent._wt_pending, message
-            if filename is not None:
-                (Path(agent.work_dir) / filename).write_text("agent output\n")
-            return result
-
-        self._parent_class.run = stub_run
 
     def _run_task(self, tab_id: str) -> None:
         self.server._run_task_inner({
             "prompt": "make a change",
             "workDir": self.repo,
             "tabId": tab_id,
-            "model": "",
+            "model": STANDIN_MODEL,
+            "modelConfig": self.model.model_config,
+            "classifyTasks": False,
         })
         # In production the run's worker thread dies when the task
         # returns; a direct synchronous call leaves the *test* thread
@@ -189,7 +167,6 @@ class TestWorktreeDoNothing(_Base):
         the uncommitted file inside it, and the main checkout all
         exactly as they were.
         """
-        self._patch_run()
         self._run_task("tab-wt")
         assert "worktree_done" in self._types(), (
             f"an unmerged worktree run must present the bar; "
@@ -242,7 +219,6 @@ class TestWorktreeDoNothing(_Base):
             "future orphan reclaim never auto-merges the parked work"
         )
 
-    @posix_only("chmod permission bits")
     def test_nothing_fails_closed_when_marker_cannot_be_saved(self) -> None:
         """No detach without the durable preserve marker.
 
@@ -252,25 +228,29 @@ class TestWorktreeDoNothing(_Base):
         action must instead report a retryable failure and leave the
         worktree pending, so the bar keeps its controls.
         """
-        self._patch_run()
         self._run_task("tab-wt3")
         agent = self._pending_agent("tab-wt3")
         self.events.clear()
 
         # As if the run-end marker write had failed too: no marker on
-        # disk, and a read-only marker directory refuses a new one.
+        # disk, and a regular file where the marker directory belongs
+        # refuses a new one (for root too, unlike permission bits).
         marker = GitWorktreeOps._preserve_marker_path(Path(self.repo), agent._wt.branch)
         assert marker is not None
         marker.unlink()
-        marker.parent.chmod(0o555)
+        marker_dir = marker.parent
+        aside = marker_dir.with_name(marker_dir.name + ".aside")
+        marker_dir.rename(aside)
         try:
+            marker_dir.write_text("not a directory\n")
             self.server._handle_command({
                 "type": "worktreeAction",
                 "action": "nothing",
                 "tabId": "tab-wt3",
             })
         finally:
-            marker.parent.chmod(0o755)
+            marker_dir.unlink(missing_ok=True)
+            aside.rename(marker_dir)
 
         result = self._only("worktree_result")
         assert result["success"] is False, result
@@ -292,7 +272,6 @@ class TestWorktreeDoNothing(_Base):
         and a following worktree task on the same tab must get a fresh
         branch while the parked one survives.
         """
-        self._patch_run()
         self._run_task("tab-wt2")
         agent = self._pending_agent("tab-wt2")
         parked_branch = agent._wt_branch
@@ -327,32 +306,40 @@ class TestWorktreeDoNothing(_Base):
 TAB = "tab-late"
 
 
-def _leave_a_worktree(_agent: object, **kwargs: object) -> str:
-    """A task's run, in the model's place: a file changed in a worktree of its own."""
-    agent = cast(ChatSorcarAgent, _agent)
-    agent._enter_work_dir(str(kwargs.get("work_dir") or ""))
-    message = agent.create_worktree()
-    assert agent._wt_pending, message
-    (Path(agent.work_dir) / "agent_out.txt").write_text("agent output\n")
-    return "success: true\nsummary: stub\n"
+_PAGE_MODEL = "bar-button-local-model"  # a ``MY_MODELS`` entry: the stand-in, by name
 
 
 class TestBarButtonNamesItsWorktrees(TwoClientHarness):
     """A bar button acts on the worktrees its bar was shown for, or on none.
 
     Two pages, each on its own connection to the daemon.  Only the
-    model is played (``_leave_a_worktree``): a real run needs a paid one.
+    model is played (``_leave_a_worktree``, a local stand-in endpoint).
     """
 
     def setUp(self) -> None:
         super().setUp()
-        self._parent_class.run = _leave_a_worktree
+        self.model = StandInModelServer(_leave_a_worktree)
+        self.addCleanup(self.model.stop)
+        # A page's ``submit`` names a model and no endpoint: the stand-in
+        # is a model of the user's own (``MY_MODELS``), in a file of this test.
+        models = tempfile.mkdtemp(prefix="kiss-bar-models-")
+        self.addCleanup(shutil.rmtree, models, ignore_errors=True)
+        self.addCleanup(
+            setattr, model_info, "USER_MY_MODELS_PATH", model_info.USER_MY_MODELS_PATH,
+        )
+        model_info.USER_MY_MODELS_PATH = Path(models) / "MY_MODELS.json"
+        assert model_info.save_custom_model(
+            _PAGE_MODEL, endpoint=self.model.url, api_key="kiss-test-key",
+        ) is None
+        # Runs first: a task's worker ends while its model is still up.
+        self.addCleanup(self._join_tasks)
 
     def _run_task(self, client: Client) -> list[dict[str, str]]:
         """Run a task on the tab from *client*, to its end; return what its bar is shown for."""
         ended = len(client.of_type("status", running=False, tabId=TAB))
         client.send({
-            "type": "submit", "prompt": "make a change", "model": "", "attachments": [],
+            "type": "submit", "prompt": "make a change", "model": _PAGE_MODEL,
+            "attachments": [], "classifyTasks": False,
             "workDir": self.repo, "tabId": TAB,
         })
         self.wait_for(

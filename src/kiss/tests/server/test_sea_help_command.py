@@ -7,9 +7,9 @@
 ``/xxx help`` is the one sub-task a slash command never relays to its
 SEA: the task runner answers with the SEA's ``description()`` as the
 task result, without creating a sub-agent or calling a model.  These
-tests drive a real daemon (:class:`DaemonRunApiHarness`) with a stub
-executor that records every ``KISSAgent.run`` call, so an executor
-call would prove the relay ran when it must not.
+tests drive a real daemon (:class:`SeaModelHarness`) whose stub
+executor records every task run (``_record_runs``), so a recorded run
+would prove the relay ran when it must not.
 """
 
 from __future__ import annotations
@@ -23,53 +23,27 @@ from typing import Any, cast
 from kiss.agents.seas.sh import sh_sea
 from kiss.agents.sorcar import local_endpoint, persistence, sea_commands
 from kiss.core.config import kiss_home
-from kiss.core.kiss_agent import KISSAgent
 from kiss.server import sorcar
-from kiss.tests.agents.sorcar.conftest import reset_sea_registry
-from kiss.tests.server.test_append_basic_tools import DaemonRunApiHarness
+from kiss.tests.agents.sorcar.conftest import reset_sea_registry, seed_seas_md
+from kiss.tests.server.parallel_agent_harness import STANDIN_MODEL
+from kiss.tests.server.test_sea_model_entries import SeaModelHarness
 
 
-class SeaHelpCommandTest(DaemonRunApiHarness):
+class SeaHelpCommandTest(SeaModelHarness):
     """``/xxx help`` returns ``description()`` without running the SEA."""
-
-    def _install_counting_stub(self, calls: list[dict[str, Any]]) -> None:
-        """Replace the executor LLM loop with a stub that only records its calls."""
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                return ""
-            calls.append({
-                **dict(kwargs.get("arguments") or {}),
-                "system_prompt": str(kwargs.get("system_prompt") or ""),
-            })
-            self_agent.step_count = 1
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:  # pragma: no branch
-                printer.print(raw, type="result", step_count=1, total_tokens=1, cost="$0.0001")
-            return raw
-
-        cast(Any, KISSAgent).run = stub_run
 
     def _register_user_sea(self, name: str, source: str) -> Path:
         """Write ``<name>/<name>_sea.py`` under a SEAS.md folder and register it."""
-        folder = Path(self.tmpdir) / "user-seas"
-        sea = folder / name / f"{name}_sea.py"
-        sea.parent.mkdir(parents=True)
-        sea.write_text(source, encoding="utf-8")
-        home = kiss_home()
-        home.mkdir(parents=True, exist_ok=True)
-        (home / "SEAS.md").write_text(str(folder) + "\n", encoding="utf-8")
         self.addCleanup(reset_sea_registry)
-        self.addCleanup((home / "SEAS.md").unlink)
-        sea_commands.refresh_registry()
-        assert sea_commands.get_command(name) == sea.resolve()
+        self.addCleanup((kiss_home() / "SEAS.md").unlink, missing_ok=True)
+        sea = seed_seas_md(Path(self.tmpdir) / "user-seas", name, source)
+        assert sea_commands.get_command(name) == sea
         return sea
 
     def test_bundled_sea_help_is_its_description(self) -> None:
         """``/sh help`` answers with ``sh_sea.ShSea().description()`` and never runs the SEA."""
         calls: list[dict[str, Any]] = []
-        self._install_counting_stub(calls)
+        self._record_runs(calls)
         result = sorcar.run(
             "/sh help",
             work_dir=self.repo,
@@ -124,7 +98,7 @@ class Sea(BaseSea):
 """,
         )
         calls: list[dict[str, Any]] = []
-        self._install_counting_stub(calls)
+        self._record_runs(calls)
         result = sorcar.run(
             "/echo HELP", work_dir=self.repo, endpoint_file=self.endpoint_file, timeout=60,
         )
@@ -139,6 +113,8 @@ class Sea(BaseSea):
             endpoint_file=self.endpoint_file,
             chat_id=first_chat,
             timeout=60,
+            model=STANDIN_MODEL,
+            model_config=self.model_server.model_config,
         )
         assert result.success is True, result
         assert result.chat_id == first_chat
@@ -146,7 +122,7 @@ class Sea(BaseSea):
         # to it and its task is the trailing text, not a run_agent relay
         # (the chat history keeps the raw ``/echo HELP`` exchange).
         assert len(calls) == 1, calls
-        task = calls[0]["task_description"]
+        task = calls[0]["prompt"]
         assert task.endswith("# Task (work on it now)\n\nhelp me"), task
         assert "run_agent" not in task
         assert "/echo HELP" in task and "Echoes; use /echo <text>." in task
@@ -164,7 +140,7 @@ class Sea(BaseSea):
 """,
         )
         calls: list[dict[str, Any]] = []
-        self._install_counting_stub(calls)
+        self._record_runs(calls)
         result = sorcar.run(
             "/nodesc help", work_dir=self.repo, endpoint_file=self.endpoint_file, timeout=60,
         )
@@ -197,14 +173,16 @@ _DIR = pathlib.Path(__file__).resolve().parent
 class Sea(BaseSea):
     def description(self):
         (_DIR / "entered").write_text("1", encoding="utf-8")
-        deadline = time.time() + 60
-        while time.time() < deadline and not (_DIR / "release").exists():
+        deadline = time.monotonic() + 120
+        while not (_DIR / "release").exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError("the test never released description()")
             time.sleep(0.02)
         return "slowhelp: the help text"
 """,
         )
         calls: list[dict[str, Any]] = []
-        self._install_counting_stub(calls)
+        self._record_runs(calls)
         seed = sorcar.run(
             "/sh help", work_dir=self.repo, endpoint_file=self.endpoint_file, timeout=60,
         )
@@ -212,20 +190,25 @@ class Sea(BaseSea):
         out: dict[str, Any] = {}
 
         def run_help() -> None:
-            out["result"] = sorcar.run(
-                "/slowhelp help",
-                work_dir=self.repo,
-                chat_id=seed.chat_id,
-                endpoint_file=self.endpoint_file,
-                timeout=60,
-            )
+            try:
+                out["result"] = sorcar.run(
+                    "/slowhelp help",
+                    work_dir=self.repo,
+                    chat_id=seed.chat_id,
+                    endpoint_file=self.endpoint_file,
+                    timeout=180,  # outlasts the test's own 90 s deadline below
+                )
+            except BaseException as exc:  # re-raised on the test thread
+                out["error"] = exc
 
-        launcher = threading.Thread(target=run_help, daemon=True)
-        launcher.start()
-        viewer_events: list[dict[str, Any]] = []
+        # Connected before the help starts: a viewer that cannot connect
+        # leaves no run behind it.
         viewer = local_endpoint.connect(Path(self.endpoint_file), open_timeout=60)
+        launcher = threading.Thread(target=run_help, daemon=True)
+        viewer_events: list[dict[str, Any]] = []
+        deadline = time.monotonic() + 90
         try:
-            deadline = time.monotonic() + 30
+            launcher.start()
             while not (sea.parent / "entered").exists():
                 assert time.monotonic() < deadline, "description() never ran"
                 time.sleep(0.02)
@@ -235,7 +218,7 @@ class Sea(BaseSea):
                 "type": "resumeSession", "chatId": seed.chat_id, "tabId": "viewer-tab",
             }))
             while True:
-                event = json.loads(viewer.recv(timeout=60))
+                event = json.loads(viewer.recv(timeout=max(0.0, deadline - time.monotonic())))
                 if event.get("tabId") != "viewer-tab":
                     continue
                 viewer_events.append(event)
@@ -245,7 +228,7 @@ class Sea(BaseSea):
             # The run's end reaches the viewer; the answer must have
             # reached it first.
             while True:
-                event = json.loads(viewer.recv(timeout=60))
+                event = json.loads(viewer.recv(timeout=max(0.0, deadline - time.monotonic())))
                 if event.get("tabId") != "viewer-tab":
                     continue
                 viewer_events.append(event)
@@ -254,7 +237,11 @@ class Sea(BaseSea):
         finally:
             (sea.parent / "release").write_text("1", encoding="utf-8")
             viewer.close()
-            launcher.join(timeout=60)
+            if launcher.ident is not None:
+                launcher.join(timeout=120)
+        assert not launcher.is_alive(), "the help run outlived the test"
+        if "error" in out:
+            raise out["error"]
         assert out["result"].success is True and out["result"].text == "slowhelp: the help text"
         results = [e for e in viewer_events if e.get("type") == "result"]
         assert [e["text"] for e in results] == ["slowhelp: the help text"], [

@@ -32,10 +32,10 @@ outlives a Stop in the re-attach that follows it
 from __future__ import annotations
 
 import functools
-import shutil
+import os
+import shlex
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -44,18 +44,17 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, _git
 from kiss.tests.agents.sorcar.test_audit1020_merge_stop_stash import (
+    AGENT_EDIT,
     USER_NOTES,
-    _make_repo,
+    MergeStopRepo,
     _MergeThread,
 )
 from kiss.tests.conftest import posix_only
 from kiss.tests.lock_injection import inject, inject_stop
 from kiss.tests.server.pause import Pause, Pauses
 
-AGENT_EDIT = "a\nB-agent\nc\n"
 _SH_HOOKS = posix_only("the lingering git hooks are sh scripts")
 
 
@@ -73,6 +72,35 @@ def _install_hook(repo: Path, hooks: Path, name: str, body: str) -> None:
     subprocess.run(
         ["git", "-C", str(repo), "config", "core.hooksPath", str(hooks)],
         check=True,
+        timeout=60,
+    )
+
+
+def _gone_within(pid: int, seconds: float) -> bool:
+    """True once no process *pid* exists (or only its zombie), polling for at most *seconds*."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+            stat = Path(f"/proc/{pid}/stat")  # absent on macOS: only os.kill decides there
+            if stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                return True
+        except (ProcessLookupError, FileNotFoundError):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _sh(path: Path) -> str:
+    """*path* quoted for a shell hook body."""
+    return shlex.quote(str(path))
+
+
+def _linger_until(release: Path) -> str:
+    """Shell lines of a hook that waits until *release* exists, for at most 120 s."""
+    return (
+        f"i=0; while [ ! -e {_sh(release)} ] && [ $i -lt 6000 ];"
+        " do sleep 0.02; i=$((i+1)); done"
     )
 
 
@@ -88,30 +116,12 @@ def _let_go_after_a_second(release: Path, merger: _MergeThread) -> None:
     release.touch()
 
 
-class _MergeStopHarness:
-    """A repo, an agent whose worktree holds one committed edit, and a Stop injector."""
+class _MergeStopHarness(MergeStopRepo):
+    """A :class:`MergeStopRepo` with the ways to deliver the runner's Stop to its merge.
 
-    def setup_method(self) -> None:
-        self.tmpdir = Path(tempfile.mkdtemp())
-        self.repo = _make_repo(self.tmpdir / "repo")
-        self.agent = ChatSorcarAgent("test")
-        self.agent.work_dir = str(self.repo)
-        assert self.agent.create_worktree().startswith("Created worktree ")
-        wt = self.agent._wt
-        assert wt is not None
-        self.wt = wt
-        (wt.wt_dir / "f.txt").write_text(AGENT_EDIT)
-        assert GitWorktreeOps.commit_all(wt.wt_dir, "agent work")
-        self.ready = self.tmpdir / "ready"
-        self.hooks = self.tmpdir / "hooks"
-
-    def teardown_method(self) -> None:
-        if self.agent._wt is not None:
-            try:
-                self.agent.discard()
-            except Exception:
-                pass
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    A helper that fails half-way leaves its merge thread in
+    ``self.merger``, for the teardown to stop and wait for.
+    """
 
     def _merge_stopped_when(self, moment, *, before_stop=None, after_stop=None) -> None:
         """Run the merge on a thread and deliver the runner's Stop once *moment()* is true.
@@ -127,7 +137,7 @@ class _MergeStopHarness:
             after_stop: Optional callable run with the merge thread once
                 the Stop is delivered, before the merge is waited for.
         """
-        merger = _MergeThread(self.agent.merge)
+        self.merger = merger = _MergeThread(self.agent.merge)
         merger.start()
         deadline = time.monotonic() + 30
         while not moment():
@@ -147,6 +157,7 @@ class _MergeStopHarness:
         self, *git_args: str, code: CodeType = _git.__code__,
         before_stop: Callable[[], object] | None = None,
         merge: Callable[[], object] | None = None,
+        matching: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         """Run the merge on a thread and inject the Stop at the entry of a call it makes.
 
@@ -155,9 +166,11 @@ class _MergeStopHarness:
             code: The function to stop at, at its first call, instead of ``_git``.
             before_stop: Optional callable run just before the Stop.
             merge: The merge to run instead of ``agent.merge``.
+            matching: The :class:`Pause` matcher of the call to stop at,
+                instead of the one of *git_args*.
         """
-        merger = _MergeThread(merge or self.agent.merge)
-        with Pause(code, functools.partial(_git_call, git_args)) as held:
+        self.merger = merger = _MergeThread(merge or self.agent.merge)
+        with Pause(code, matching or functools.partial(_git_call, git_args)) as held:
             merger.start()
             assert held.paused.wait(30), f"the merge never ran git {git_args}: {merger.raised!r}"
             if before_stop is not None:
@@ -208,9 +221,11 @@ class TestStopKillsGitChild(_MergeStopHarness):
     def test_commit_behind_slow_hook_does_not_land_later(self) -> None:
         (self.repo / "notes.txt").write_text(USER_NOTES)
         progress = self.tmpdir / "progress"
-        release = self.tmpdir / "release"
-        # The hook reports it is alive every 20 ms until released (or
-        # 6 s pass), so a hook still running after the Stop is visible.
+        release = self.release
+        pid_file = self.tmpdir / "hook.pid"
+        # The hook records its pid and first report before it signals
+        # ready, so the test can watch that very process end.  It
+        # reports it is alive every 20 ms until released (or 120 s pass).
         # Each report also goes to git's stdout: that wakes the thread
         # waiting on git's pipes, which is the only place an
         # asynchronous ``KeyboardInterrupt`` can land while git runs.
@@ -218,20 +233,20 @@ class TestStopKillsGitChild(_MergeStopHarness):
             self.repo,
             self.hooks,
             "pre-commit",
-            f"touch {self.ready}\ni=0\n"
-            f"while [ ! -e {release} ] && [ $i -lt 300 ]; do"
-            f" echo tick; echo tick >> {progress}; sleep 0.02; i=$((i+1)); done\nexit 0",
+            f"echo $$ > {_sh(pid_file)}; echo tick >> {_sh(progress)}\n"
+            f"touch {_sh(self.ready)}\ni=0\n"
+            f"while [ ! -e {_sh(release)} ] && [ $i -lt 6000 ]; do"
+            f" echo tick; echo tick >> {_sh(progress)}; sleep 0.02; i=$((i+1)); done\nexit 0",
         )
         head_before = _git("rev-parse", "HEAD", cwd=self.repo).stdout
 
-        self._merge_stopped_when(self.ready.exists)
-
-        time.sleep(0.1)
-        size = progress.stat().st_size
-        time.sleep(0.3)
-        assert progress.stat().st_size == size, "the commit's hook outlived the Stop"
-        release.touch()
-        time.sleep(0.3)
+        try:
+            self._merge_stopped_when(self.ready.exists)
+            hook_pid = int(pid_file.read_text())
+            assert _gone_within(hook_pid, 10), "the commit's hook outlived the Stop"
+        finally:
+            release.touch()
+        assert progress.stat().st_size > 0
         assert _git("rev-parse", "HEAD", cwd=self.repo).stdout == head_before
         assert not (self.repo / ".git" / "index.lock").exists()
         self._assert_main_untouched()
@@ -245,11 +260,13 @@ class TestStopDuringStashCreation(_MergeStopHarness):
         notes = self.repo / "notes.txt"
         notes.write_text(USER_NOTES)
 
-        # ``git stash push -u`` removes the untracked notes before its
-        # hard reset; the Stop is delivered while that push still runs
-        # or in the ref read right after it, and is raised before
-        # ``stash_if_dirty`` could return True.
-        self._merge_stopped_when(lambda: not notes.exists())
+        # The Stop is raised in the read of the merge's entry that follows
+        # the push (the first one once the push took the untracked notes),
+        # before ``stash_if_dirty`` could return True.  A Stop delivered
+        # while the push runs is the next test's.
+        self._merge_stopped_at(
+            code=GitWorktreeOps.stash_ref.__code__, matching=lambda _: not notes.exists(),
+        )
 
         self._assert_main_untouched()
         assert self.agent._merge_conflict_warning is None
@@ -267,7 +284,7 @@ class TestStopDuringStashCreation(_MergeStopHarness):
         """
         notes = self.repo / "notes.txt"
         notes.write_text(USER_NOTES)
-        release = self.tmpdir / "release"
+        release = self.release
         # Git runs this hook for each ref it has written.  The push
         # lingers in it once, its entry stored and the notes not yet
         # taken, until the test lets it go: however late the Stop is
@@ -278,9 +295,11 @@ class TestStopDuringStashCreation(_MergeStopHarness):
             self.repo,
             self.hooks,
             "reference-transaction",
-            f'if [ "$1" = committed ] && [ ! -e {self.ready} ] && grep -q " refs/stash$"; then\n'
-            f"    touch {self.ready}; i=0\n"
-            f"    while [ ! -e {release} ] && [ $i -lt 15000 ]; do sleep 0.02; i=$((i+1)); done\n"
+            f'if [ "$1" = committed ] && [ ! -e {_sh(self.ready)} ]'
+            ' && grep -q " refs/stash$"; then\n'
+            f"    touch {_sh(self.ready)}; i=0\n"
+            f"    while [ ! -e {_sh(release)} ] && [ $i -lt 15000 ];"
+            " do sleep 0.02; i=$((i+1)); done\n"
             "fi",
         )
 
@@ -314,7 +333,9 @@ class _UserStashAt:
             self.fired = True
             (self.repo / "draft-b.txt").write_text("draft B\n")
             subprocess.run(
-                ["git", "-C", str(self.repo), "stash", "push", "-qum", "user B"], check=True,
+                ["git", "-C", str(self.repo), "stash", "push", "-qum", "user B"],
+                check=True,
+                timeout=60,
             )
             if self.stop:
                 raise KeyboardInterrupt
@@ -349,6 +370,7 @@ class TestUserStashDuringMerge(_MergeStopHarness):
             _git("checkout", "-qb", "other", cwd=self.repo)
             _git("branch", "-m", "main", "renamed", cwd=self.repo)
         hook = _UserStashAt(function, self.repo, stop=not outcome)
+        previous_profile = sys.getprofile()
         sys.setprofile(hook)
         try:
             if outcome:
@@ -358,7 +380,7 @@ class TestUserStashDuringMerge(_MergeStopHarness):
                 with pytest.raises(KeyboardInterrupt):
                     self.agent.merge()
         finally:
-            sys.setprofile(None)
+            sys.setprofile(previous_profile)
 
         assert hook.fired
         assert self.agent._merge_conflict_warning is None
@@ -383,10 +405,16 @@ class TestStopDuringSquashApply(_MergeStopHarness):
             self.hooks,
             "post-index-change",
             'case "$(git diff --cached --diff-filter=M --name-only)" in'
-            f" f.txt) touch {self.ready}; sleep 0.5;; esac",
+            f" f.txt) touch {_sh(self.ready)}; {_linger_until(self.release)};; esac",
         )
 
-        self._merge_stopped_when(self.ready.exists)
+        try:
+            self._merge_stopped_when(
+                self.ready.exists,
+                after_stop=functools.partial(_let_go_after_a_second, self.release),
+            )
+        finally:
+            self.release.touch()
 
         self._assert_main_untouched()
         assert self.agent._merge_conflict_warning is None
@@ -474,7 +502,7 @@ class TestRetirementKeepsRecoveryWarning(_MergeStopHarness):
             self.repo,
             self.hooks,
             "pre-commit",
-            f"touch {self.ready}\nsleep 0.5\nexit 0",
+            f"touch {_sh(self.ready)}\n{_linger_until(self.release)}\nexit 0",
         )
 
         # A file appearing on main while the merge runs makes the stash
@@ -482,7 +510,14 @@ class TestRetirementKeepsRecoveryWarning(_MergeStopHarness):
         def intrude() -> None:
             (self.repo / "notes.txt").write_text("intruder\n")
 
-        self._merge_stopped_when(self.ready.exists, before_stop=intrude)
+        try:
+            self._merge_stopped_when(
+                self.ready.exists,
+                before_stop=intrude,
+                after_stop=functools.partial(_let_go_after_a_second, self.release),
+            )
+        finally:
+            self.release.touch()
         assert "kiss: auto-stash before merge" in _git("stash", "list", cwd=self.repo).stdout
         warning = self.agent._merge_conflict_warning or ""
         assert "git stash pop" in warning
@@ -521,7 +556,7 @@ class TestStopDuringTheReattach(_MergeStopHarness):
             Pause(_git.__code__, functools.partial(_git_call, git_args))
             for git_args in (("stash", "push"), ("worktree", "add"))
         ]
-        merger = _MergeThread(self.agent.commit_and_merge)
+        self.merger = merger = _MergeThread(self.agent.commit_and_merge)
         with Pauses(*stops):
             merger.start()
             for held in stops:

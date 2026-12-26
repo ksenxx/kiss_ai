@@ -47,6 +47,7 @@ import functools
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from types import CodeType
 from typing import Any, cast
 
 import pytest
@@ -60,8 +61,10 @@ from kiss.agents.sorcar.task_classifier import TaskClassification
 from kiss.core.locked import locked_call
 from kiss.server import agent_state, task_update
 from kiss.server.agent_state import AgentState
+from kiss.server.json_printer import JsonPrinter
 from kiss.tests.lock_injection import inject
 from kiss.tests.server.parallel_agent_harness import CapturePrinter, IsolatedKissHome
+from kiss.tests.server.pause import Pause, logged
 
 SEEDED = _ClassifierSpend("classifier:seeded", 0.25, 123, 2)
 
@@ -168,35 +171,36 @@ def test_a_side_call_charge_lands_in_the_epoch_of_the_run_it_was_made_for() -> N
     assert run.usage_snapshot() == (0.0, 0, 0)
 
 
-def test_a_side_call_charge_of_a_run_with_a_row_goes_through_the_printers_bridge() -> None:
-    """With a persisted row and a server printer the charge takes the late-charge bridge."""
-    charges: list[tuple[Any, ...]] = []
-
-    class _Printer:
-        def charge_task_usage(
-            self,
-            task_agent: Any,
-            task_id: str,
-            budget: float,
-            tokens: int,
-            steps: int,
-            epoch: Any = None,
-            key: str | None = None,
-        ) -> None:
-            charges.append((task_agent, task_id, budget, tokens, steps, epoch, key))
-
-    run = SorcarAgent("audit1102-bridge")
-    run.printer = _Printer()  # type: ignore[assignment]
-    epoch = run._usage_epoch()
+def test_a_side_call_charge_of_a_run_with_a_row_goes_through_the_printers_bridge(
+    env: IsolatedKissHome,
+) -> None:
+    """Only the call bound to a persisted row takes the real printer's bridge."""
+    run = ChatSorcarAgent("audit1102-bridge")
+    rowless_epoch = run._usage_epoch()
     without_row = _bound_charge(run)
-    run.last_task_id = "row-1"  # type: ignore[attr-defined]
+    printer = CapturePrinter()
+    _zero_session_run(env, printer, agent=run)
+    task_id = run.last_task_id
+    before = _row(task_id)
+    assert before["end_ts"] > 0
+    epoch = run._usage_epoch()
     with_row = _bound_charge(run)
-    with_row(0.25, 250, 1, "side:a")
-    assert charges == [(run, "row-1", 0.25, 250, 1, epoch, "side:a")]
-    assert run.usage_snapshot() == (0.0, 0, 0)  # the bridge owns the bank
-    without_row(0.75, 750, 1, "side:b")  # no row: the ledger, keyed
+    charges: list[dict[str, Any]] = []
+    with Pause(JsonPrinter.charge_task_usage.__code__, functools.partial(logged, charges)):
+        with_row(0.25, 250, 1, "side:a")
+        without_row(0.75, 750, 1, "side:b")
     assert len(charges) == 1
-    assert run.usage_snapshot() == (0.75, 750, 1)
+    assert charges[0] == {
+        "self": printer, "task_agent": run, "task_id": task_id,
+        "budget": 0.25, "tokens": 250, "steps": 1, "epoch": epoch, "key": "side:a",
+    }
+    after = _row(task_id)
+    assert after["cost"] == pytest.approx(before["cost"] + 0.25)
+    assert after["tokens"] == before["tokens"] + 250
+    assert after["steps"] == before["steps"] + 1
+    assert _persisted_totals(task_id) == (after["cost"], after["tokens"], after["steps"])
+    assert _ledger_totals(rowless_epoch) == (0.75, 750, 1)
+    assert run.usage_snapshot() == (0.0, 0, 0)
 
 
 def test_a_side_call_charged_after_the_rows_final_save_reaches_the_row(
@@ -274,41 +278,82 @@ def test_retried_cleanup_step_retries_once_and_keeps_the_first_error() -> None:
     assert _retried_cleanup_step(earlier, "twice", flaky(2)) is earlier and len(calls) == 2
 
 
-def _interrupt_first_call_from(
-    monkeypatch: pytest.MonkeyPatch, cls: type, name: str, caller: str
-) -> list[str]:
-    """Make ``cls.name`` raise ``KeyboardInterrupt`` the first time *caller* calls it.
+class _StopProbe:
+    """A ``sys.monitoring`` probe on the real *code* (tool 4; 3 is ``kiss.tests.server.pause``).
 
-    Models the runner's second Stop injection landing inside that
-    cleanup step; every other call runs the real method.  Returns the
-    list of callers seen, for the test's checks.
+    Nothing is replaced: each call runs the real code, and is logged in
+    ``calls`` as its caller's name and its locals at entry.  The call for
+    which *stops* (given the log so far) is true is stopped as it is
+    entered (*event* ``"start"``) or as it returns (``"return"``): the
+    runner's Stop injection landing inside that step.
     """
-    real = getattr(cls, name)
-    seen: list[str] = []
 
-    def method(self: Any, *args: Any, **kwargs: Any) -> Any:
-        seen.append(sys._getframe(1).f_code.co_name)
-        if seen[-1] == caller and seen.count(caller) == 1:
-            raise KeyboardInterrupt("second stop injection")
-        return real(self, *args, **kwargs)
+    _TOOL = 4
 
-    monkeypatch.setattr(cls, name, method)
-    return seen
+    def __init__(
+        self, code: CodeType, stops: Callable[[list[tuple[str, dict[str, Any]]]], bool],
+        event: str = "start",
+    ) -> None:
+        self.code, self.stops, self.event = code, stops, event
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def __enter__(self) -> _StopProbe:
+        mon = sys.monitoring
+        mon.use_tool_id(self._TOOL, "kiss.tests audit1102 stop probe")
+        mon.register_callback(self._TOOL, mon.events.PY_START, self._on_start)
+        mon.register_callback(self._TOOL, mon.events.PY_RETURN, self._on_return)
+        mon.set_local_events(self._TOOL, self.code, mon.events.PY_START | mon.events.PY_RETURN)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        mon = sys.monitoring
+        mon.set_local_events(self._TOOL, self.code, 0)
+        mon.register_callback(self._TOOL, mon.events.PY_START, None)
+        mon.register_callback(self._TOOL, mon.events.PY_RETURN, None)
+        mon.free_tool_id(self._TOOL)
+
+    def callers(self) -> list[str]:
+        """The caller's name of each call, in order."""
+        return [caller for caller, _ in self.calls]
+
+    def _on_start(self, code: CodeType, offset: int) -> None:
+        frame = sys._getframe(1)
+        caller = frame.f_back
+        self.calls.append((caller.f_code.co_name if caller else "", dict(frame.f_locals)))
+        if self.event == "start" and self.stops(self.calls):
+            raise KeyboardInterrupt("stop injection")
+
+    def _on_return(self, code: CodeType, offset: int, value: object) -> None:
+        if self.event == "return" and self.stops(self.calls):
+            raise KeyboardInterrupt("stop injection")
+
+
+def _the_first_from_locked_call(calls: list[tuple[str, dict[str, Any]]]) -> bool:
+    callers = [caller for caller, _ in calls]
+    return callers[-1] == "locked_call" and callers.count("locked_call") == 1
+
+
+def _all_but_the_cleanup_retry(calls: list[tuple[str, dict[str, Any]]]) -> bool:
+    callers = [caller for caller, _ in calls]
+    return callers[-1] != "_retried_cleanup_step" or callers.count("_retried_cleanup_step") == 1
+
+
+def _the_first(calls: list[tuple[str, dict[str, Any]]]) -> bool:
+    return len(calls) == 1
+
+
+def _none(calls: list[tuple[str, dict[str, Any]]]) -> bool:
+    return False
 
 
 def test_a_stop_in_the_final_save_is_retried_so_the_row_is_finished(
     env: IsolatedKissHome,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The row's final usage save completes on its retry: end time and cost land."""
-    seen = _interrupt_first_call_from(
-        monkeypatch,
-        ChatSorcarAgent,
-        "_save_final_usage",
-        "locked_call",
-    )
-    agent = _zero_session_run(env, CapturePrinter(), seed_classifier=True)
-    assert seen.count("locked_call") == 2, seen
+    with _StopProbe(ChatSorcarAgent._save_final_usage.__code__,
+                    _the_first_from_locked_call) as probe:
+        agent = _zero_session_run(env, CapturePrinter(), seed_classifier=True)
+    assert probe.callers().count("locked_call") == 2, probe.callers()
     row = _row(agent.last_task_id)
     assert row["end_ts"] > 0
     assert (row["cost"], row["tokens"], row["steps"]) == (0.25, 123, 2)
@@ -316,25 +361,16 @@ def test_a_stop_in_the_final_save_is_retried_so_the_row_is_finished(
 
 def test_a_stop_in_the_last_classifier_fold_is_retried_so_its_spend_is_banked(
     env: IsolatedKissHome,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The cleanup's keyed classifier fold completes on its retry and reaches the row.
 
     ``SorcarAgent``'s own cleanup fold is stopped too (the first
     injection), so the run's cleanup is the last fold the spend has.
     """
-    real = SorcarAgent._fold_classifier_usage
-    seen: list[str] = []
-
-    def fold(self: Any, task_id: str | None = None) -> None:
-        seen.append(sys._getframe(1).f_code.co_name)
-        if seen[-1] != "_retried_cleanup_step" or seen.count("_retried_cleanup_step") == 1:
-            raise KeyboardInterrupt("stop injection")
-        real(self, task_id)
-
-    monkeypatch.setattr(SorcarAgent, "_fold_classifier_usage", fold)
-    agent = _zero_session_run(env, CapturePrinter(), seed_classifier=True)
-    assert seen.count("_retried_cleanup_step") == 2, seen
+    with _StopProbe(SorcarAgent._fold_classifier_usage.__code__,
+                    _all_but_the_cleanup_retry) as probe:
+        agent = _zero_session_run(env, CapturePrinter(), seed_classifier=True)
+    assert probe.callers().count("_retried_cleanup_step") == 2, probe.callers()
     assert agent._classifier_spend is None  # consumed by the fold that completed
     row = _row(agent.last_task_id)
     assert row["end_ts"] > 0
@@ -564,7 +600,7 @@ def test_a_side_call_charge_of_a_finished_child_reaches_its_running_parent_once(
 
 @pytest.mark.parametrize("cut", ["after_live_event", "before_publication_then_other_charge"])
 def test_a_retried_keyed_charge_of_a_child_is_netted_once_by_its_waiting_parent(
-    env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch, cut: str
+    env: IsolatedKissHome, cut: str
 ) -> None:
     """The retry of a keyed charge cut short in its publication publishes the share its
     running parent owes once per key: the ``run_agent`` caller waiting on the child nets
@@ -577,7 +613,9 @@ def test_a_retried_keyed_charge_of_a_child_is_netted_once_by_its_waiting_parent(
         parent._last_task_id = parent_id
     state = AgentState(parent_id, agent=parent, tab_id="tab", server_owned=True)
     agent_state.register(state)
-    live: list[dict[str, Any]] = []
+    # The printer's real live publication, logged; cut after its first one returns.
+    transient = _StopProbe(JsonPrinter.broadcast_transient.__code__,
+                           _the_first if cut == "after_live_event" else _none, event="return")
     try:
         sorcar_agent._attribute_sub_usage(parent, 2.0, 200, 4)
         child_id, _chat = persistence._add_task("audit1111 finished child")
@@ -590,33 +628,25 @@ def test_a_retried_keyed_charge_of_a_child_is_netted_once_by_its_waiting_parent(
         sorcar_agent._attribute_sub_usage(child, 1.0, 100, 2)
         charge = _bound_charge(child)
         _finish(child, child_id)
-        original = printer.broadcast_transient
-        stop_once = [cut == "after_live_event"]
-
-        def transient(event: dict[str, Any], **kwargs: Any) -> None:
-            original(event, **kwargs)
-            if event.get("taskId") == child_id:
-                live.append(dict(event))
-            if stop_once[0]:
-                stop_once[0] = False
-                raise KeyboardInterrupt("injected stop after the live event")
-
-        monkeypatch.setattr(printer, "broadcast_transient", transient)
-        tracer = sys.gettrace()
-        if cut != "after_live_event":
-            sys.settrace(functools.partial(_stop_at, task_update._publish_charge.__code__, "call"))
-        try:
-            with pytest.raises(KeyboardInterrupt):
-                charge(0.5, 500, 1, "side:a")
-        finally:
-            sys.settrace(tracer)
-        if cut != "after_live_event":
-            charge(0.25, 250, 1, "side:b")  # publishes the row's totals first
-        charge(0.5, 500, 1, "side:a")
-        charge(0.5, 500, 1, "side:a")  # a third charge publishes nothing more
+        with transient:
+            tracer = sys.gettrace()
+            if cut != "after_live_event":
+                sys.settrace(
+                    functools.partial(_stop_at, task_update._publish_charge.__code__, "call"))
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    charge(0.5, 500, 1, "side:a")
+            finally:
+                sys.settrace(tracer)
+            if cut != "after_live_event":
+                charge(0.25, 250, 1, "side:b")  # publishes the row's totals first
+            charge(0.5, 500, 1, "side:a")
+            charge(0.5, 500, 1, "side:a")  # a third charge publishes nothing more
         _finish(parent, parent_id)
     finally:
         agent_state.unregister(parent_id, state)
+    live = [dict(entry["event"]) for _, entry in transient.calls
+            if entry["self"] is printer and entry["event"].get("taskId") == child_id]
     extra = 0.25 if cut != "after_live_event" else 0.0
     assert _row(parent_id)["cost"] == pytest.approx(2.5 + extra)
     persistence._flush_chat_events(child_id)
@@ -636,8 +666,17 @@ def test_a_retried_keyed_charge_of_a_child_is_netted_once_by_its_waiting_parent(
         assert totals["total_tokens"] == 100
 
 
+def _charge_late_at_the_final_save_error(agent: ChatSorcarAgent, entry: dict[str, Any]) -> bool:
+    """A *matching* of :class:`Pause` on ``_first_cleanup_error`` that pauses nothing: as the
+    stopped final save is logged (between the attempts, the lock released) a late side call
+    of *agent* is charged."""
+    if entry["step"] == "final save":
+        _bound_charge(agent)(0.5, 500, 1, "side:late")
+    return False
+
+
 def test_the_retry_of_a_committed_final_save_keeps_a_late_charge_on_the_row(
-    env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch
+    env: IsolatedKissHome,
 ) -> None:
     """A Stop right after the first save's write: the retry leaves the finished row alone.
 
@@ -646,26 +685,12 @@ def test_the_retry_of_a_committed_final_save_keeps_a_late_charge_on_the_row(
     would erase it (review of the fixes, finding 2).
     """
     agent = ChatSorcarAgent("audit1102-committed-save")
-    real_save = ChatSorcarAgent._save_final_usage
-    saves: list[bool] = []
-
-    def save(self: Any, *args: Any, **kwargs: Any) -> None:
-        saves.append(bool(kwargs.get("unless_finished")))
-        real_save(self, *args, **kwargs)
-        if len(saves) == 1:
-            raise KeyboardInterrupt("stop at the save's return")
-
-    real_first = chat_module._first_cleanup_error
-
-    def late_charge_then_log(first: Any, step: str, exc: BaseException) -> BaseException:
-        if step == "final save":  # between the attempts, the lock released
-            _bound_charge(agent)(0.5, 500, 1, "side:late")
-        return real_first(first, step, exc)
-
-    monkeypatch.setattr(ChatSorcarAgent, "_save_final_usage", save)
-    monkeypatch.setattr(chat_module, "_first_cleanup_error", late_charge_then_log)
-    _zero_session_run(env, CapturePrinter(), seed_classifier=True, agent=agent)
-    assert saves == [False, True]
+    with _StopProbe(ChatSorcarAgent._save_final_usage.__code__, _the_first,
+                    event="return") as saves, \
+            Pause(chat_module._first_cleanup_error.__code__,
+                  functools.partial(_charge_late_at_the_final_save_error, agent)):
+        _zero_session_run(env, CapturePrinter(), seed_classifier=True, agent=agent)
+    assert [entry["unless_finished"] for _, entry in saves.calls] == [False, True]
     row = _row(agent.last_task_id)
     assert row["end_ts"] > 0
     assert (row["cost"], row["tokens"], row["steps"]) == (0.75, 623, 3)

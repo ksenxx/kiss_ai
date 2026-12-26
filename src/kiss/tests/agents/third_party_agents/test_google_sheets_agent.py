@@ -23,19 +23,19 @@ from collections.abc import Sequence
 
 import pytest
 
-from kiss.agents.third_party_agents._google_oauth import service_dir
 from kiss.agents.third_party_agents.gsheets.gsheets_sea import (
     _SERVICE,
     GoogleSheetsChannelBackend,
 )
 from kiss.tests.agents.third_party_agents.google_test_utils import (
     TOKEN,
-    read_json,
+    assert_tool_errors,
     sign_in,
+    update_record,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
-    serve_recording,
+    recording_server,
 )
 
 _SPREADSHEET_INFO = {
@@ -81,77 +81,67 @@ class _SheetsRequestHandler(RecordingHandler):
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         path = self.record_request(None)["path"]
         if not self.bearer_ok(TOKEN):
-            self._reply(401, json.dumps({"error": {"message": "Unauthorized"}}))
+            self._json(401, {"error": {"message": "Unauthorized"}})
             return
         if path == "/spreadsheets/ss1":
-            self._reply(200, json.dumps(_SPREADSHEET_INFO))
+            self._json(200, _SPREADSHEET_INFO)
         elif path == "/spreadsheets/big":
-            self._reply(200, json.dumps({**_SPREADSHEET_INFO, "sheets": _MANY_SHEETS}))
+            self._json(200, {**_SPREADSHEET_INFO, "sheets": _MANY_SHEETS})
         elif path == "/spreadsheets/big/values/cell":
-            self._reply(200, json.dumps({"range": "Sheet1!A1", "values": [[_LONG_CELL]]}))
+            self._json(200, {"range": "Sheet1!A1", "values": [[_LONG_CELL]]})
         elif path == "/spreadsheets/big/values/rows":
-            self._reply(200, json.dumps({"range": "Sheet1!A1:B1500", "values": _MANY_ROWS}))
+            self._json(200, {"range": "Sheet1!A1:B1500", "values": _MANY_ROWS})
         elif path == "/big/drive/v3/files":
-            self._reply(200, json.dumps({"files": _MANY_FILES}))
+            self._json(200, {"files": _MANY_FILES})
         elif path == "/spreadsheets/fail500":
-            self._reply(500, json.dumps({"error": {"message": "Internal error"}}))
+            self._json(500, {"error": {"message": "Internal error"}})
         elif path.startswith("/spreadsheets/ss1/values/"):
-            self._reply(
-                200,
-                json.dumps({"range": "Sheet1!A1:B2", "values": [["a", "b"], ["c", "d"]]}),
-            )
+            self._json(200, {"range": "Sheet1!A1:B2", "values": [["a", "b"], ["c", "d"]]})
         elif path == "/drive/v3/files":
-            self._reply(200, json.dumps({"files": _DRIVE_FILES}))
+            self._json(200, {"files": _DRIVE_FILES})
         elif path == "/plain":
             self._reply(200, "just text", content_type="text/plain")
         else:
-            self._reply(404, json.dumps({"error": {"message": "Not found"}}))
+            self._json(404, {"error": {"message": "Not found"}})
 
     def do_PUT(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         body = self._read_body()
         path = self.record_request(body)["path"]
         if not self.bearer_ok(TOKEN):
-            self._reply(401, json.dumps({"error": {"message": "Unauthorized"}}))
+            self._json(401, {"error": {"message": "Unauthorized"}})
             return
         if path.startswith("/spreadsheets/ss1/values/"):
-            self._reply(200, json.dumps({"updatedRange": "Sheet1!A1:B2", "updatedCells": 4}))
+            self._json(200, {"updatedRange": "Sheet1!A1:B2", "updatedCells": 4})
         else:
-            self._reply(404, json.dumps({"error": {"message": "Not found"}}))
+            self._json(404, {"error": {"message": "Not found"}})
 
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         body = self._read_body()
         path = self.record_request(body)["path"]
         if not self.bearer_ok(TOKEN):
-            self._reply(401, json.dumps({"error": {"message": "Unauthorized"}}))
+            self._json(401, {"error": {"message": "Unauthorized"}})
             return
         if path == "/spreadsheets":
             sheets = (body or {}).get("sheets", [{"properties": {"title": "Sheet1"}}])
-            self._reply(
+            self._json(
                 200,
-                json.dumps(
-                    {
-                        "spreadsheetId": "newss",
-                        "spreadsheetUrl": "https://docs.google.com/spreadsheets/d/newss",
-                        "sheets": sheets,
-                    }
-                ),
+                {
+                    "spreadsheetId": "newss",
+                    "spreadsheetUrl": "https://docs.google.com/spreadsheets/d/newss",
+                    "sheets": sheets,
+                },
             )
         elif path.startswith("/spreadsheets/ss1/values/") and path.endswith(":append"):
-            self._reply(
+            self._json(
                 200,
-                json.dumps(
-                    {
-                        "spreadsheetId": "ss1",
-                        "tableRange": "Sheet1!A1:B2",
-                        "updates": {"updatedRange": "Sheet1!A3:B3", "updatedCells": 2},
-                    }
-                ),
+                {
+                    "spreadsheetId": "ss1",
+                    "tableRange": "Sheet1!A1:B2",
+                    "updates": {"updatedRange": "Sheet1!A3:B3", "updatedCells": 2},
+                },
             )
         elif path.startswith("/spreadsheets/ss1/values/") and path.endswith(":clear"):
-            self._reply(
-                200,
-                json.dumps({"spreadsheetId": "ss1", "clearedRange": "Sheet1!A1:C10"}),
-            )
+            self._json(200, {"spreadsheetId": "ss1", "clearedRange": "Sheet1!A1:C10"})
         elif path == "/spreadsheets/ss1:batchUpdate":
             replies = []
             for request in (body or {}).get("requests", []):
@@ -160,34 +150,24 @@ class _SheetsRequestHandler(RecordingHandler):
                     replies.append({"addSheet": {"properties": {"sheetId": 77, "title": title}}})
                 else:
                     replies.append({})
-            self._reply(200, json.dumps({"spreadsheetId": "ss1", "replies": replies}))
+            self._json(200, {"spreadsheetId": "ss1", "replies": replies})
         elif path == "/spreadsheets/emptyreply:batchUpdate":
-            self._reply(200, json.dumps({"spreadsheetId": "emptyreply"}))
+            self._json(200, {"spreadsheetId": "emptyreply"})
         elif path == "/spreadsheets/fail500:batchUpdate":
-            self._reply(500, json.dumps({"error": {"message": "Internal error"}}))
+            self._json(500, {"error": {"message": "Internal error"}})
         else:
-            self._reply(404, json.dumps({"error": {"message": "Not found"}}))
+            self._json(404, {"error": {"message": "Not found"}})
 
 
 @pytest.fixture()
-def sheets_server():
-    """Start the emulated Sheets/Drive server on a free port; yield the recording server."""
-    yield from serve_recording(_SheetsRequestHandler)
-
-
-@pytest.fixture()
-def backend(sheets_server, google):
+def backend(google):
     """A connected backend pointed at the emulated server."""
-    server = sheets_server
-    base_url = server.base_url
-    sign_in(google, _SERVICE)
-    b = GoogleSheetsChannelBackend()
-    b._base_url = base_url
-    b._drive_base_url = f"{base_url}/drive/v3"
-    return b, server
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
+    with recording_server(_SheetsRequestHandler) as server:
+        sign_in(google, _SERVICE)
+        b = GoogleSheetsChannelBackend()
+        b._base_url = server.base_url
+        b._drive_base_url = f"{server.base_url}/drive/v3"
+        yield b, server
 
 
 def test_a_result_over_the_size_limit_is_cut_inside_its_values(backend) -> None:
@@ -466,12 +446,8 @@ def _call_every_tool(b: GoogleSheetsChannelBackend) -> list[str]:
 def test_unauthorized_token_returns_ok_false(backend) -> None:
     """A 401 from the server yields ok:false JSON from every tool — no exception."""
     b, _ = backend
-    record = service_dir(_SERVICE) / "oauth.json"
-    record.write_text(json.dumps({**read_json(record), "access_token": "wrong-token"}))
-    for result_str in _call_every_tool(b):
-        result = json.loads(result_str)
-        assert result["ok"] is False
-        assert "401" in result["error"]
+    update_record(_SERVICE, access_token="wrong-token")
+    assert_tool_errors(_call_every_tool(b), "401")
 
 
 def test_server_error_returns_ok_false(backend) -> None:
@@ -490,10 +466,7 @@ def test_connection_refused_returns_ok_false(backend, refusing_port: int) -> Non
     b, _ = backend
     b._base_url = f"http://127.0.0.1:{refusing_port}"
     b._drive_base_url = f"http://127.0.0.1:{refusing_port}/drive/v3"
-    for result_str in _call_every_tool(b):
-        result = json.loads(result_str)
-        assert result["ok"] is False
-        assert result["error"]
+    assert_tool_errors(_call_every_tool(b))
 
 
 def test_request_returns_plain_text_body(backend) -> None:

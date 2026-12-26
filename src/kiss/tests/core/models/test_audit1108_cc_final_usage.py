@@ -63,16 +63,16 @@ def _stream(text_deltas: list[str], tail: list[dict[str, Any]] | None = None) ->
     return events
 
 
-_STREAMED: list[str] = []
-"""The text the last :func:`_parse` streamed to the token callback (the panel)."""
+def _parse(
+    events: list[dict[str, Any]], streamed: list[str] | None = None
+) -> tuple[str, dict[str, Any], int]:
+    """Parse *events* as a tool-bearing turn; return content, response, events left unread.
 
-
-def _parse(events: list[dict[str, Any]]) -> tuple[str, dict[str, Any], int]:
-    """Parse *events* as a tool-bearing turn; return content, response, events left unread."""
+    The text streamed to the token callback (the panel) goes to *streamed*.
+    """
     model = ClaudeCodeModel("cc/" + _MODEL)
     model._api_billed = True
-    _STREAMED.clear()
-    model.token_callback = _STREAMED.append
+    model.token_callback = ([] if streamed is None else streamed).append
     lines = iter([json.dumps(event) for event in events])
     content, response = model._parse_stream_events(lines, stop_on_tool_calls=True)
     return content, response, len(list(lines))
@@ -121,14 +121,15 @@ def test_text_after_a_closing_fence_stops_the_stream() -> None:
     for call in (_JSON_CALL, _XML_CALL):
         for after in (["\nThe file holds", " the answer."], ["\n```json\n", call]):
             events = _stream(["```\n", call, "\n```", *after])
-            content, response, left = _parse(events)
+            streamed: list[str] = []
+            content, response, left = _parse(events, streamed)
             assert content.endswith(call)
             assert left > 0
             assert _output_tokens(response) == 1
             # Nothing after the closing fence reaches the panel (an XML
             # call drains from its ``</invoke>``, a JSON one from the fence).
             closed = "```\n" + call + ("\n```" if call == _JSON_CALL else "")
-            assert "".join(_STREAMED) == closed
+            assert "".join(streamed) == closed
 
 
 def test_imagined_continuation_still_stops_the_stream() -> None:

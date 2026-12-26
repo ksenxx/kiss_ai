@@ -21,10 +21,9 @@ import hmac
 import json
 import logging
 import os
+import stat
 import sys
 import threading
-from functools import partial
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +34,12 @@ from kiss.agents.third_party_agents._account_inbox import (
     InboxBackend,
     drop_account_inbox,
     keep_message,
+    saving_sign_in,
     sign_in_change,
     sign_in_id,
 )
 from kiss.agents.third_party_agents._backend_utils import (
+    DeadlineRequestHandler,
     ThreadedHTTPServer,
     announced_length,
     drain_request_body,
@@ -68,9 +69,16 @@ _MAX_INBOX_MESSAGES = 1000
 _ZALO_DIR = kiss_home() / "third_party_agents" / "zalo"
 _API_BASE = "https://openapi.zalo.me/v2.0/oa"
 _config = ChannelConfig(_ZALO_DIR, ("access_token",))
-# The ``opener`` of a local file the agent names to upload: ``os.open`` for the
-# owner; a guest's file (:mod:`kiss.core.guest`) is one the guest may read.
-_open_for_user = partial(guest.open_file, work_dir="")
+
+
+def _open_for_user(path: str, flags: int) -> int:
+    """Open a local file the agent names to upload: the ``opener`` of its source.
+
+    ``os.open`` for the owner; a guest's file (:mod:`kiss.core.guest`) is
+    one the guest may read.  The open does not wait: a FIFO at *path*
+    opens at once or not at all, so it never holds the tool's thread.
+    """
+    return guest.open_file(path, flags | getattr(os, "O_NONBLOCK", 0), "")
 
 
 class ZaloSea(ChannelSea):
@@ -214,9 +222,9 @@ def _callback_settings(oa_id: str, app_id: str, oa_secret_key: str) -> dict[str,
     and the IDs and the key are those of one config: any other save of
     the config waits until both are read (:func:`config_file_lock`).
     When the IDs are another OA's or app's than the stored ones, what was
-    received for the stored sign-in goes with it
-    (:func:`drop_account_inbox`) instead of being handed on as the new
-    one's.
+    received for the stored sign-in goes with it once the new one is
+    saved (:func:`saving_sign_in` with :data:`_SIGN_IN_IDENTITY`) instead
+    of being handed on as the new one's.
 
     Args:
         oa_id: The Official Account ID asked for ("" for the stored one).
@@ -232,10 +240,12 @@ def _callback_settings(oa_id: str, app_id: str, oa_secret_key: str) -> dict[str,
         ids = (oa_id or stored_ids[0], app_id or stored_ids[1])
         if not oa_secret_key and ids == stored_ids:
             oa_secret_key = _config.load_secret("oa_secret_key")
-    if ids != stored_ids:
-        drop_account_inbox(_config)
     settings = {"oa_id": ids[0], "app_id": ids[1], "oa_secret_key": oa_secret_key}
     return {k: v for k, v in settings.items() if v}
+
+
+# The config keys that tell one Zalo sign-in from another (another OA or app).
+_SIGN_IN_IDENTITY = ("oa_id", "app_id")
 
 
 class ZaloChannelBackend(InboxBackend):
@@ -378,8 +388,8 @@ class ZaloChannelBackend(InboxBackend):
         A body the sender did not send whole is refused with 400.
         """
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
+        class Handler(DeadlineRequestHandler):  # a sender that stalls or trickles is dropped
+            def do_POST(self) -> None:  # noqa: N802 - http.server naming
                 length = announced_length(self)
                 if length is None or length > _MAX_BODY_BYTES:
                     # No body is read for a length that is malformed or absurd; the
@@ -624,6 +634,8 @@ class ZaloChannelBackend(InboxBackend):
         """
         try:
             with open(file_path, "rb", opener=_open_for_user) as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise OSError(f"not a regular file: {file_path}")
                 resp = self._http.post(
                     f"{self._api_base()}/upload/image",
                     headers=self._headers(),
@@ -681,12 +693,14 @@ def _muse_authenticate(
         return json.dumps({"ok": False, "error": "Could not verify credentials."})
     try:
         with backend._wire_lock, sign_in_change(_config):
-            enroll_credential(
-                _config.path,
-                _callback_settings(oa_id, app_id, oa_secret_key) or None,
-                "zalo",
-                {"kind": "header", "header": "access_token", "token": access_token},
-            )
+            settings = _callback_settings(oa_id, app_id, oa_secret_key)
+            with saving_sign_in(_config, _SIGN_IN_IDENTITY):
+                enroll_credential(
+                    _config.path,
+                    settings or None,
+                    "zalo",
+                    {"kind": "header", "header": "access_token", "token": access_token},
+                )
             wired = backend._wire_muse()
         if not wired:  # pragma: no cover - credential was just stored
             return json.dumps({"ok": False, "error": backend._connection_info})
@@ -792,7 +806,9 @@ class ZaloAgent(BaseChannelAgent):
                 if not json.loads(candidate.get_oa_info()).get("ok"):
                     return json.dumps({"ok": False, "error": "Could not verify credentials."})
                 with backend._wire_lock, sign_in_change(_config):
-                    _config.save({"access_token": token, "oa_id": "", **_callback_settings(*asked)})
+                    settings = _callback_settings(*asked)
+                    with saving_sign_in(_config, _SIGN_IN_IDENTITY):
+                        _config.save({"access_token": token, "oa_id": "", **settings})
                     backend._access_token = token
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})

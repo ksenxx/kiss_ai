@@ -2,6 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (module fixtures imported from other test modules are
+#   used by param name)
 """A chat opens as stubs; a panel's events arrive when the reader opens it.
 
 The chat page asks for transcripts in pieces (``lazy: true`` on
@@ -28,16 +30,19 @@ WebSocket:
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import closing
 from typing import Any
 
-import pytest
-from playwright.sync_api import Locator, Page, expect, sync_playwright
+from playwright.sync_api import Locator, Page, expect
 
 from kiss.agents.sorcar import persistence
+from kiss.tests.conftest import reload_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
 from kiss.tests.webapp.test_content_tab_file_links import _open_page
+from kiss.tests.webapp.test_history_filter_menu import (  # noqa: F401  (fixtures used by name)
+    browser,
+    harness,
+)
 
 _CHAT = "chat-lazy-e2e"
 # Whether the "Compact mode" line of the "..." menu is checked.
@@ -117,29 +122,16 @@ def _seed(harness: _ServerHarness, prompt: str = _PROMPT, result: str = _RESULT)
     return task_id
 
 
-@pytest.fixture
-def harness():
-    """A real daemon with its own history database and tab registry."""
-    h = _ServerHarness()
-    yield h
-    h.stop()
-
-
-@pytest.fixture(scope="module")
-def browser():
-    """One shared headless Chromium."""
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
-        yield b
-        b.close()
-
-
 def _open(browser, harness: _ServerHarness) -> tuple[Any, Page, list[dict], list[str]]:
     """Open the webapp; returns its context, the page, the frames it sent and its errors."""
     context, page, sent = _open_page(browser, harness)
-    page.set_viewport_size({"width": 1200, "height": 700})
     errors: list[str] = []
-    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        page.set_viewport_size({"width": 1200, "height": 700})
+        page.on("pageerror", lambda error: errors.append(str(error)))
+    except BaseException:
+        context.close()
+        raise
     return context, page, sent, errors
 
 
@@ -311,7 +303,7 @@ class TestLazyChatLoading:
             expect(_unfold(trajectory)).to_have_count(_OUTLINE_PANELS, timeout=_TIMEOUT)
             tab_id = page.evaluate("window._testApi.getActiveTabId()")
             sent.clear()
-            page.reload()
+            reload_retrying_network_change(page)
             self._expect_stub_restored(page, sent, tab_id, task_id)
         assert errors == []
         context, page, sent, errors = _open(browser, harness)
@@ -334,7 +326,7 @@ class TestLazyChatLoading:
             expect(_unfold(trajectory)).to_have_count(_OUTLINE_PANELS, timeout=_TIMEOUT)
             tab_id = page.evaluate("window._testApi.getActiveTabId()")
             sent.clear()
-            asyncio.run_coroutine_threadsafe(_drop_pages(harness), harness.loop).result(60)
+            harness.run(_drop_pages(harness))
             _expect_stub(page)
             assert [(f.get("tabId"), f.get("lazy")) for f in _frames(sent, "ready")] == [
                 (tab_id, True)

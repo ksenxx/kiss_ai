@@ -29,96 +29,43 @@ real threads — nothing is mocked.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import signal
 import sys
 import textwrap
 import threading
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from kiss.core import stop_signal
 from kiss.core.kiss_error import KISSError
-from kiss.core.models import claude_code_model as cc_module
-from kiss.core.models.claude_code_model import ClaudeCodeModel, _find_claude_cli
+from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.model import _CLIProcess
-from kiss.core.processes import pid_alive
-from kiss.tests.conftest import install_cli_script
+from kiss.tests.conftest import wait_for
+from kiss.tests.core.models.cli_stand_ins import (
+    BIG_PROMPT,
+    claude_grandchild_holds_stdin,
+    ended,
+    release_grandchild,
+    running,
+    spawn_grandchild,
+    writer_threads,
+)
+from kiss.tests.core.models.test_cli_subprocess_lifecycle import install_cli
+from kiss.tests.server.pause import Pause
 
-# Well past the 64 KiB pipe buffer, so an unread prompt blocks a naive writer.
-_BIG_PROMPT = "x" * (300 * 1024)
-# Far longer than any bound in the supervisor: only a deterministic cancel
-# can bring the writer back before the grandchild dies.
-_GRANDCHILD_LIFETIME = 120
+# The grandchildren live far longer than any bound in the supervisor (until
+# the test releases them): only a deterministic cancel can bring the
+# writer back while they hold the prompt pipe.
 _TURN_TIMEOUT = 30
 
 
-def _install_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> Path:
-    """Install an executable stand-in ``claude`` and let the adapter discover it."""
-    script = tmp_path / "claude"
-    install_cli_script(script, f"#!{sys.executable}\n" + textwrap.dedent(body))
-    # Prepended, not replaced: the stand-in still wins the lookup, and the
-    # supervisor's Windows tree kill (``taskkill``) stays reachable.
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(cc_module, "_find_claude_cli", _find_claude_cli)
-    return script
-
-
-def _kill(pid_file: Path) -> None:
-    """Kill the grandchild whose pid the stand-in recorded in *pid_file*."""
-    if pid_file.exists():
-        pid = int(pid_file.read_text())
-        # Windows has no SIGKILL (os.kill(pid, SIGTERM) is TerminateProcess
-        # there) and refuses, with PermissionError, to open a pid that has
-        # already exited -- hence the liveness probe first.
-        if pid_alive(pid):
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-
-
-def _wait_dead(pid: int, timeout: float = 5.0) -> bool:
-    """Return whether *pid* disappears within *timeout* seconds."""
-    deadline = time.monotonic() + timeout
-    while pid_alive(pid) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    return not pid_alive(pid)
-
-
-def _grandchild_holds_stdin(pid_file: Path) -> str:
-    """Stand-in body: spawn a grandchild that inherits stdin, reply, exit.
-
-    The grandchild starts its own session so that ``close()``'s group
-    kill does not reach it (on POSIX; Windows ignores
-    ``start_new_session`` and the grandchild dies with the Job Object):
-    it keeps the prompt pipe open for its whole lifetime, and only the
-    writer's cancellation can bring the supervisor back.
-    """
-    return f"""
-    import json
-    import subprocess
-    import sys
-
-    # The grandchild inherits OUR stdin -- the adapter's prompt pipe -- and
-    # outlives us, but not stdout/stderr, so the adapter sees EOF on both.
-    grandchild = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep({_GRANDCHILD_LIFETIME})"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    with open({str(pid_file)!r}, "w") as f:
-        f.write(str(grandchild.pid))
-    print(json.dumps({{"type": "assistant",
-                       "message": {{"id": "m1",
-                                    "content": [{{"type": "text", "text": "DONE"}}]}}}}),
-          flush=True)
-    print(json.dumps({{"type": "result", "result": "DONE",
-                       "usage": {{"input_tokens": 10, "output_tokens": 5}}}}),
-          flush=True)
-    """
+def _reads_stderr(frame_locals: dict) -> bool:
+    """Match the reader of a supervisor's stderr: a *matching* of :class:`Pause`."""
+    return frame_locals["pipe"] is frame_locals["self"]._proc.stderr
 
 
 def _lingers_after_closing_stdout(eof_marker: Path) -> str:
@@ -177,23 +124,18 @@ def _thinking_then_bad_event_then_ok(counter: Path) -> str:
     """
 
 
-def _writer_threads() -> list[threading.Thread]:
-    """Every live ``cli-stdin-write`` thread in this process."""
-    return [t for t in threading.enumerate() if t.name == "cli-stdin-write"]
-
-
 class TestWriterIsCancelledAndStdinReleased:
     """Review #4: ``close()`` joins the writer and closes stdin, grandchild or not."""
 
     def test_supervisor_close_reclaims_writer_and_stdin(self, tmp_path: Path) -> None:
         pid_file = tmp_path / "grandchild.pid"
         script = tmp_path / "child.py"
-        script.write_text(textwrap.dedent(_grandchild_holds_stdin(pid_file)))
-        assert not _writer_threads()
+        script.write_text(claude_grandchild_holds_stdin(pid_file))
+        assert not writer_threads()
         try:
             started = time.monotonic()
             with _CLIProcess([sys.executable, str(script)], "probe", _TURN_TIMEOUT) as proc:
-                proc.send_prompt(_BIG_PROMPT)
+                proc.send_prompt(BIG_PROMPT)
                 lines = list(proc.lines())
                 proc.raise_for_exit()
                 assert any('"DONE"' in line for line in lines)
@@ -207,34 +149,67 @@ class TestWriterIsCancelledAndStdinReleased:
             )
             assert proc._proc.stdout is not None and proc._proc.stdout.closed
             assert proc._proc.stderr is not None and proc._proc.stderr.closed
-            assert not _writer_threads()
+            assert not writer_threads()
             assert elapsed < _TURN_TIMEOUT / 2, f"turn took {elapsed:.1f}s"
             assert pid_file.exists(), "the stand-in never recorded its grandchild"
             grandchild = int(pid_file.read_text())
             if os.name == "nt":
                 # No session to escape to: the grandchild is killed with the job.
-                assert _wait_dead(grandchild), f"grandchild {grandchild} survived close()"
+                assert wait_for(partial(ended, grandchild), 10.0), (
+                    f"grandchild {grandchild} survived close()"
+                )
             else:
-                # The grandchild is still alive: only cancellation could have freed us.
-                assert pid_alive(grandchild)
+                # The grandchild still runs: only cancellation could have freed us.
+                assert running(grandchild)
         finally:
-            _kill(pid_file)
+            release_grandchild(pid_file)
 
     def test_adapter_generate_leaves_no_writer_behind(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         pid_file = tmp_path / "grandchild.pid"
-        _install_claude(tmp_path, monkeypatch, _grandchild_holds_stdin(pid_file))
+        install_cli(tmp_path, monkeypatch, "claude", claude_grandchild_holds_stdin(pid_file))
         model = ClaudeCodeModel("cc/opus", model_config={"timeout": _TURN_TIMEOUT})
-        model.initialize(_BIG_PROMPT)
+        model.initialize(BIG_PROMPT)
         try:
             for _ in range(3):
                 content, _response = model.generate()
                 assert content == "DONE"
-                assert not _writer_threads(), "generate() returned with a live stdin writer"
-                _kill(pid_file)
+                assert not writer_threads(), "generate() returned with a live stdin writer"
+                release_grandchild(pid_file)  # and clear its markers for the next turn's
         finally:
-            _kill(pid_file)
+            release_grandchild(pid_file)
+
+
+class _StopOnFirstPoll:
+    """A ``caller_error`` poll that, once armed, presses Stop the first time it runs; no error.
+
+    The supervisor polls it right after its own stop check, so armed just
+    before ``raise_for_exit`` it presses Stop inside the exit wait, after
+    the wait's first look found none.
+    """
+
+    def __init__(self, stop: threading.Event) -> None:
+        self.stop = stop
+        self.armed = False
+        self.pressed = False
+
+    def __call__(self) -> None:
+        if self.armed and not self.pressed:
+            self.pressed = True
+            self.stop.set()
+
+
+def _marker_or_cancel(marker: Path, cancel: threading.Event) -> bool:
+    """Whether *marker* exists or the wait for it was cancelled."""
+    return marker.exists() or cancel.is_set()
+
+
+def _press_stop_on(marker: Path, stop: threading.Event, cancel: threading.Event) -> None:
+    """Press *stop* once *marker* exists; give up when *cancel* is set or after 20 s."""
+    wait_for(partial(_marker_or_cancel, marker, cancel), 20.0)
+    if marker.exists():
+        stop.set()
 
 
 class TestStopIsHonouredAfterStdoutEof:
@@ -266,23 +241,21 @@ class TestStopIsHonouredAfterStdoutEof:
         script.write_text(textwrap.dedent(_lingers_after_closing_stdout(eof_marker)))
         stop = threading.Event()
         stop_signal.set_thread_stop_event(stop)
-        waiting = threading.Event()
-
-        def press_stop_once_waiting() -> None:
-            waiting.wait(10)
-            stop.set()
-
+        press = _StopOnFirstPoll(stop)
         try:
-            with _CLIProcess([sys.executable, str(script)], "probe", _TURN_TIMEOUT) as proc:
+            with _CLIProcess(
+                [sys.executable, str(script)], "probe", _TURN_TIMEOUT, caller_error=press
+            ) as proc:
                 proc.send_prompt("hi")
                 list(proc.lines())
-                threading.Thread(target=press_stop_once_waiting, daemon=True).start()
+                assert proc._proc.poll() is None
+                press.armed = True  # the exit wait's first poll presses Stop
                 started = time.monotonic()
-                waiting.set()
                 with pytest.raises(KeyboardInterrupt):
                     proc.raise_for_exit()
                 # The unfixed wait blocks for the full 10 s exit grace.
                 assert time.monotonic() - started < 5.0
+                assert press.pressed
         finally:
             stop_signal.set_thread_stop_event(None)
 
@@ -290,25 +263,25 @@ class TestStopIsHonouredAfterStdoutEof:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         eof_marker = tmp_path / "eof"
-        _install_claude(tmp_path, monkeypatch, _lingers_after_closing_stdout(eof_marker))
+        install_cli(tmp_path, monkeypatch, "claude", _lingers_after_closing_stdout(eof_marker))
         model = ClaudeCodeModel("cc/opus", model_config={"timeout": _TURN_TIMEOUT})
         model.initialize("hi")
-        stop = threading.Event()
+        stop, cancel = threading.Event(), threading.Event()
         stop_signal.set_thread_stop_event(stop)
-
-        def press_stop_after_eof() -> None:
-            deadline = time.monotonic() + 20
-            while not eof_marker.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            stop.set()
-
+        presser = threading.Thread(
+            target=_press_stop_on, args=(eof_marker, stop, cancel), daemon=True
+        )
         try:
-            threading.Thread(target=press_stop_after_eof, daemon=True).start()
+            presser.start()
             with pytest.raises(KeyboardInterrupt):
                 model.generate()
+            assert eof_marker.exists(), "Stop was pressed before the child closed stdout"
             assert all(m["role"] != "assistant" for m in model.conversation)
         finally:
+            cancel.set()
             stop_signal.set_thread_stop_event(None)
+            if presser.is_alive():  # a failed or interrupted start leaves nothing to join
+                presser.join(30)
 
 
 class TestThinkingIsClosedOnAnyTurnException:
@@ -318,7 +291,7 @@ class TestThinkingIsClosedOnAnyTurnException:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         counter = tmp_path / "runs"
-        _install_claude(tmp_path, monkeypatch, _thinking_then_bad_event_then_ok(counter))
+        install_cli(tmp_path, monkeypatch, "claude", _thinking_then_bad_event_then_ok(counter))
         thinking_events: list[bool] = []
         tokens: list[tuple[bool, str]] = []
         open_state = [False]
@@ -391,34 +364,35 @@ _CLOSES_STDIN_WITHOUT_READING = """
 """
 
 
-def _grandchild_holds_stderr(pid_file: Path, escapes_group: bool) -> str:
-    """Stand-in body: spawn a grandchild that inherits only stderr, reply, exit.
+def _grandchild_writes_on(pid_file: Path, stream: str, escapes_group: bool, pause: float) -> str:
+    """Stand-in body: spawn a grandchild that writes on the inherited *stream*, reply, fail.
 
-    With *escapes_group* the grandchild starts its own session, so the
-    process-group signals of ``close()`` do not reach it.
+    The grandchild writes a line every *pause* seconds (0: as fast as
+    the pipe takes them) for as long as it lives, and names itself in
+    *pid_file* before it writes.  With *escapes_group* it starts its own
+    session, so the process-group signals of ``close()`` do not reach it.
+    It stops writing once the test releases it (:func:`release_grandchild`),
+    or when a write fails because every reader of the pipe is gone.
     """
-    return f"""
-    import json
-    import subprocess
-    import sys
-
-    grandchild = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep({_GRANDCHILD_LIFETIME})"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        start_new_session={escapes_group!r},
+    fd = {"stdout": 1, "stderr": 2}[stream]
+    other = {"stdout": "stderr", "stderr": "stdout"}[stream]
+    body = f"""
+        os.write({fd}, b"noise\\n")
+        while not released():
+            os.write({fd}, (b"x" * 255 + b"\\n") * 64)
+            time.sleep({pause})
+    """
+    spawn = spawn_grandchild(
+        pid_file,
+        f"stdin=subprocess.DEVNULL, {other}=subprocess.DEVNULL, "
+        f"start_new_session={escapes_group!r}",
+        body=body,
     )
-    with open({str(pid_file)!r}, "w") as f:
-        f.write(str(grandchild.pid))
-    sys.stdin.read()
-    print(json.dumps({{"type": "assistant",
-                       "message": {{"id": "m1",
-                                    "content": [{{"type": "text", "text": "DONE"}}]}}}}),
-          flush=True)
-    print(json.dumps({{"type": "result", "result": "DONE",
-                       "usage": {{"input_tokens": 10, "output_tokens": 5}}}}),
-          flush=True)
-    """
+    return spawn + textwrap.dedent("""
+        sys.stdin.read()
+        print('{"type": "result", "result": "DONE"}', flush=True)
+        sys.exit(7)
+    """)
 
 
 def _reads_stdin_once_told(go: Path, received: Path) -> str:
@@ -458,7 +432,7 @@ class _CallerHeldPastTheDeadline:
         time.sleep(max(deadline - time.monotonic(), 0.0) + 0.3)
         self.go.touch()
         limit = time.monotonic() + 30
-        while (not self.received.exists() or _writer_threads()) and time.monotonic() < limit:
+        while (not self.received.exists() or writer_threads()) and time.monotonic() < limit:
             time.sleep(0.01)
 
 
@@ -471,26 +445,26 @@ class TestNonBlockingWriterDeliversThePrompt:
         """Partial non-blocking writes are reassembled by the child into the
         complete prompt; ``send_prompt`` keeps polling while the writer is
         still busy and the child is alive."""
-        _install_claude(tmp_path, monkeypatch, _SLOW_READER_ECHOES_LENGTH)
+        install_cli(tmp_path, monkeypatch, "claude", _SLOW_READER_ECHOES_LENGTH)
         model = ClaudeCodeModel("cc/opus", model_config={"timeout": _TURN_TIMEOUT})
-        model.initialize(_BIG_PROMPT)
+        model.initialize(BIG_PROMPT)
         content, _response = model.generate()
         # The adapter wraps the prompt in its own framing, so the child sees
         # at least the prompt itself.
-        assert int(content) >= len(_BIG_PROMPT.encode("utf-8"))
-        assert not _writer_threads()
+        assert int(content) >= len(BIG_PROMPT.encode("utf-8"))
+        assert not writer_threads()
 
     def test_child_that_drops_stdin_while_alive_is_not_a_crash(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """An ``EPIPE`` on the prompt pipe (child closed fd 0 but is still
         running) ends the write quietly; the reply is still returned."""
-        _install_claude(tmp_path, monkeypatch, _CLOSES_STDIN_WITHOUT_READING)
+        install_cli(tmp_path, monkeypatch, "claude", _CLOSES_STDIN_WITHOUT_READING)
         model = ClaudeCodeModel("cc/opus", model_config={"timeout": _TURN_TIMEOUT})
-        model.initialize(_BIG_PROMPT)
+        model.initialize(BIG_PROMPT)
         content, _response = model.generate()
         assert content == "DONE"
-        assert not _writer_threads()
+        assert not writer_threads()
 
     def test_a_prompt_counts_as_sent_only_when_the_child_got_all_of_it(
         self, tmp_path: Path
@@ -504,46 +478,126 @@ class TestNonBlockingWriterDeliversThePrompt:
         child = [sys.executable, "-c", _reads_stdin_once_told(go, received)]
         with _CLIProcess(child, "held-caller", timeout, caller_error=held) as proc:
             held.deadline = time.monotonic() + timeout
-            proc.send_prompt(_BIG_PROMPT)
-        assert int(received.read_text()) == len(_BIG_PROMPT)
+            proc.send_prompt(BIG_PROMPT)
+        assert int(received.read_text()) == len(BIG_PROMPT)
 
-    @pytest.mark.parametrize("escapes_group", [False, True], ids=["in-group", "own-session"])
-    def test_reader_held_by_a_grandchild_is_reported_and_left_attached(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, escapes_group: bool
+    @pytest.mark.parametrize(
+        ("stream", "escapes_group", "pause"),
+        [
+            ("stdout", False, 0.01),
+            ("stdout", True, 0.01),
+            ("stderr", False, 0.01),
+            ("stderr", True, 0.01),
+            ("stdout", True, 0),
+        ],
+        ids=["stdout-in-group", "stdout-own-session", "stderr-in-group", "stderr-own-session",
+             "stdout-never-empty"],
+    )  # fmt: skip
+    def test_output_of_a_grandchild_ends_with_the_child(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        stream: str,
+        escapes_group: bool,
+        pause: float,
     ) -> None:
-        """Only the prompt pipe is unconditionally reclaimed: a grandchild
-        holding stderr keeps that reader parked, which ``close()`` logs and
-        tolerates, while stdin and stdout are closed.
+        """The child's output ends when the child does, whoever still holds its pipes.
 
-        That is the fate of a grandchild that left the child's process
-        group (``own-session``); one still in the group is killed with it
-        after the child exited (review 2026-10-12), so its reader drains
-        to EOF and stderr is closed like the other pipes.
+        A grandchild that inherited stdout and went on writing kept the
+        turn of a child that had failed in the parser, every line a new
+        lease of the silence deadline; one in a session of its own, which
+        the group kill does not reach, kept its reader, the reader's
+        thread and the pipe after ``close()``, where its output piled up
+        unread.  The readers now end with the child: the failure is
+        reported, and every pipe and thread released, while the
+        grandchild still writes (as fast as the pipe takes it, too).
         """
         if escapes_group and os.name == "nt":
             pytest.skip("Windows ignores start_new_session: no grandchild leaves the Job Object")
         pid_file = tmp_path / "grandchild.pid"
         script = tmp_path / "child.py"
-        script.write_text(textwrap.dedent(_grandchild_holds_stderr(pid_file, escapes_group)))
+        body = _grandchild_writes_on(pid_file, stream, escapes_group, pause)
+        script.write_text(textwrap.dedent(body))
+        supervisors: list[_CLIProcess] = []
+        replies: list[str] = []
+        failures: list[KISSError] = []
+
+        def turn() -> None:
+            try:
+                with _CLIProcess([sys.executable, str(script)], "probe", _TURN_TIMEOUT) as proc:
+                    supervisors.append(proc)
+                    proc.send_prompt("hi")
+                    replies.extend(line for line in proc.lines() if '"DONE"' in line)
+                    proc.raise_for_exit()
+            except KISSError as failure:
+                failures.append(failure)
+
+        worker = threading.Thread(target=turn, daemon=True)
         try:
             with caplog.at_level("WARNING", logger="kiss.core.models.model"):
-                with _CLIProcess([sys.executable, str(script)], "probe", _TURN_TIMEOUT) as proc:
-                    proc.send_prompt("hi")
-                    assert any('"DONE"' in line for line in proc.lines())
-                    proc.raise_for_exit()
-            assert proc._proc.stdin is not None and proc._proc.stdin.closed
-            assert proc._proc.stdout is not None and proc._proc.stdout.closed
-            assert proc._proc.stderr is not None
-            if escapes_group:
-                assert not proc._proc.stderr.closed
-                assert proc._readers[1].is_alive()
-                assert "left cli-stderr-drain attached to its pipe" in caplog.text
-            else:
-                assert proc._proc.stderr.closed
-                assert not proc._readers[1].is_alive()
-                assert "attached to its pipe" not in caplog.text
+                worker.start()
+                worker.join(timeout=20)
+                ended_with_the_child = not worker.is_alive()
         finally:
-            _kill(pid_file)
+            release_grandchild(pid_file)  # EOF for a turn the grandchild still holds
+            worker.join(timeout=30)
+        assert ended_with_the_child, "the grandchild's output kept the turn alive"
+        assert len(replies) == 1 and ["exit 7" in str(failure) for failure in failures] == [True]
+        (proc,) = supervisors
+        pipes = (proc._proc.stdin, proc._proc.stdout, proc._proc.stderr)
+        assert [pipe is not None and pipe.closed for pipe in pipes] == [True] * 3
+        assert [reader.is_alive() for reader in proc._readers] == [False, False]
+        assert "attached to its pipe" not in caplog.text
+
+    def test_a_reader_held_past_the_teardown_closes_its_pipe(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A pipe left to a reader that outlasted ``close()`` is closed when the reader ends.
+
+        ``close()`` leaves the pipe of a reader still alive after the
+        grace to that reader and does not come back, so the descriptor
+        stayed open once the reader had ended.
+        """
+        script = tmp_path / "child.py"
+        script.write_text("import sys\nsys.stdin.read()\nsys.stderr.write('boom')\nsys.exit(7)\n")
+        with Pause(_CLIProcess._read_output.__code__, _reads_stderr) as pause:
+            proc = _CLIProcess([sys.executable, str(script)], "probe", _TURN_TIMEOUT)
+            try:
+                assert pause.paused.wait(10)
+                proc.send_prompt("hi")
+                assert list(proc.lines()) == []
+                with caplog.at_level("WARNING", logger="kiss.core.models.model"):
+                    proc.close()
+                stderr = proc._proc.stderr
+                assert stderr is not None and not stderr.closed
+                assert "left cli-stderr-drain attached to its pipe" in caplog.text
+            finally:  # a failed step must not leave the child or the held reader behind
+                pause.release()
+                proc.close()
+                proc._readers[1].join(timeout=10)
+        assert not proc._readers[1].is_alive() and not pause.expired
+        assert stderr.closed and proc._stderr_chunks == ["boom", ""]
+        assert proc._proc.returncode == 7
+
+    def test_output_is_split_into_lines_as_a_text_pipe_splits_it(self) -> None:
+        """The lines are those of a text-mode pipe, however the bytes arrive.
+
+        Every line ending is a ``\\n`` (also one whose ``\\r`` and ``\\n``
+        arrive apart), a character split between two reads is decoded
+        whole, an undecodable byte is replaced, a line received in pieces
+        is one line, and the last line needs no ending.
+        """
+        pieces = [b"one\r", b"\ntwo\rthr", b"ee\n\n\xe2\x82", b"\xac \xff ", b"four"]
+        child = textwrap.dedent(f"""
+            import os, time
+            for piece in {pieces!r}:
+                os.write(1, piece)
+                time.sleep(0.2)
+        """)
+        with _CLIProcess([sys.executable, "-c", child], "probe", _TURN_TIMEOUT) as proc:
+            lines = list(proc.lines())
+            proc.raise_for_exit()
+        assert lines == ["one\n", "two\n", "three\n", "\n", "\u20ac \ufffd four"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a Popen handle keeps a Windows pid reserved")

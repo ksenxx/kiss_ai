@@ -110,7 +110,67 @@ function checkPathCommands(posted) {
     });
 }
 
+/**
+ * Deliver a `tool_result` for `tabId` whose body mentions file paths:
+ * the ordinary way a candidate span is born.
+ */
+function sendToolResult(win, tabId, content, workDir) {
+  harness.send(win, {type: 'tool_result', content, tabId, workDir});
+}
+
+/**
+ * Open a second chat tab and leave one unanswered path check in each
+ * tab: `./src/a.py` in the first (brought back on screen) and
+ * `./src/b.py` in the second (now in the background).
+ *
+ * @returns {{first: string, second: string}} The two tab ids.
+ */
+function twoTabsWithPendingLinks(win, workDir) {
+  const {first, second} = harness.twoTabs(win);
+  harness.clickTab(win, first);
+  sendToolResult(win, first, 'visible ./src/a.py', workDir);
+  sendToolResult(win, second, 'hidden ./src/b.py', workDir);
+  return {first, second};
+}
+
+/**
+ * A chat page whose Monaco editor is the harness stub.
+ *
+ * @param {Array<string>} [extraScripts] Further page scripts to load.
+ * @returns {object} makePage's page plus `created`, the editors made.
+ */
+function pageWithMonaco(extraScripts) {
+  let created;
+  const page = harness.makePage({
+    extraScripts,
+    beforeScripts: win => {
+      created = harness.stubMonaco(win);
+    },
+  });
+  return Object.assign(page, {created});
+}
+
+/**
+ * The daemon's fileContent reply to a link the user clicked in the chat
+ * of *tabId* (so the chat is on screen when it lands); *extra* fields
+ * override the reply's.
+ */
+function openFile(win, tabId, filePath, content, extra) {
+  win._testApi.switchToTab(tabId);
+  harness.send(win, {
+    type: 'fileContent',
+    path: filePath,
+    name: filePath.split('/').pop(),
+    tabId,
+    content,
+    version: '1:1',
+    ...extra,
+  });
+}
+
 module.exports = {
+  pageWithMonaco,
+  openFile,
   findLinks,
   findMissing,
   makeWorkDirPage,
@@ -118,4 +178,6 @@ module.exports = {
   existsOnRealFs,
   checkPathsOnRealFs,
   checkPathCommands,
+  sendToolResult,
+  twoTabsWithPendingLinks,
 };

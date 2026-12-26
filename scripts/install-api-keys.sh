@@ -59,6 +59,27 @@ if [ -L "$RC" ]; then
     [ -n "$TARGET" ] && [ -f "$TARGET" ] && RC="$TARGET"
 fi
 
+# The kiss-web daemon edits this file too (src/kiss/core/user_config.py), under
+# an flock on "<file>.kiss.lock".  The same lock is held from the read below to
+# the rename, so neither writer replaces the file with a copy that lacks what
+# the other just wrote.  Given up on after 30 s, as the daemon does.
+OLD_UMASK="$(umask)"
+umask 077
+exec 9>>"$RC.kiss.lock"
+umask "$OLD_UMASK"
+python3 -c '
+import fcntl, sys, time
+deadline = time.monotonic() + 30
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() > deadline:
+            sys.exit(1)
+        time.sleep(0.1)
+' || { echo "error: $RC.kiss.lock stayed locked for 30 s; nothing was changed." >&2; exit 1; }
+
 # The file counts as one this script has already edited only when its markers
 # come in pairs.  An unpaired BEGIN -- an interrupted earlier deploy -- means
 # the file is *not* in a state this script wrote, and it is exactly the case

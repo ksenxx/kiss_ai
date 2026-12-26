@@ -19,29 +19,14 @@ target is a channel nobody ships, so its delivery fails for real).
 
 from __future__ import annotations
 
-from pathlib import Path
-
-import pytest
 import yaml
 
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.cron_agent import cron_job, load_jobs, tick
-from kiss.tests.persistence_helpers import use_home
-
-
-@pytest.fixture(autouse=True)
-def _isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Point KISS_HOME at a per-test temp dir so the job store is isolated."""
-    use_home(monkeypatch, tmp_path)
-    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
-
-
-def _set_job_fields(job_id: str, **fields: object) -> None:
-    jobs = load_jobs()
-    for job in jobs:
-        if job["id"] == job_id:
-            job.update(fields)
-    cron_agent.save_jobs(jobs)
+from kiss.tests.agents.sorcar.test_cron_agent import (  # noqa: F401 - an autouse fixture
+    _isolated_kiss_home,
+    _set_job_fields,
+)
 
 
 def test_a_failed_delivery_keeps_the_window_open_until_the_news_is_delivered() -> None:

@@ -77,6 +77,7 @@ from kiss.core.processes import (
     pid_alive,
     popen_process_group,
     process_identity,
+    run_process_group,
     terminate_process_group,
 )
 
@@ -153,6 +154,25 @@ def _default_repo_dir() -> Path:
     if (connectors_clone / "whatsapp-bridge" / "main.go").exists():
         return connectors_clone
     return _channel_dir() / "whatsapp-mcp"
+
+
+def _clone_refusal(named: str) -> str:
+    """Return why the folder *named* is not used for the whatsapp-mcp clone, else ``''``.
+
+    The bridge keeps the paired session and every synced message in its
+    clone, and the daemon runs the bridge that is built there.  A folder
+    of another user of this machine that was not shared with the owner,
+    or one that holds the folders of other users, is the place for
+    neither (:func:`kiss.core.guest.another_users`, which refuses nothing
+    in an installation with one user).
+
+    Args:
+        named: The folder as it was typed or stored; ``''`` for none.
+
+    Returns:
+        ``''`` or the refusal, a sentence without a full stop.
+    """
+    return guest.another_users(str(Path(named).expanduser().resolve()), True) if named else ""
 
 
 def _apply_config(backend: WhatsAppChannelBackend) -> None:
@@ -233,6 +253,15 @@ def _open_read_only(path: Path) -> sqlite3.Connection:
         The open connection, for the caller to close.
     """
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+
+
+def _epoch_seconds_sql(column: str) -> str:
+    """Return the SQLite expression for a bridge timestamp in epoch seconds.
+
+    ``%s`` accounts for the stored UTC offset. ``%f`` and ``%S`` are
+    the second of the minute with and without its milliseconds.
+    """
+    return f"strftime('%s', {column}) + strftime('%f', {column}) - strftime('%S', {column})"
 
 
 def _parse_time_bound(value: str) -> tuple[str, str]:
@@ -330,8 +359,12 @@ class WhatsAppChannelBackend(ToolMethodBackend):
 
     @property
     def repo_dir(self) -> Path:
-        """Absolute path of the whatsapp-mcp clone."""
-        if self._repo_dir:
+        """Absolute path of the whatsapp-mcp clone.
+
+        The default location where no folder was named, and where the
+        one that was named is not used (:func:`_clone_refusal`).
+        """
+        if self._repo_dir and not _clone_refusal(self._repo_dir):
             return Path(self._repo_dir).expanduser().resolve()
         return _default_repo_dir()
 
@@ -477,11 +510,13 @@ class WhatsAppChannelBackend(ToolMethodBackend):
                 (normalized to ``<digits>@s.whatsapp.net``). Empty
                 monitors all chats.
             oldest: Cursor naming the newest message already seen:
-                ``"<timestamp>|<id>"`` (the raw ``messages.timestamp``
-                string and the message id, so messages sharing a
-                timestamp are told apart), or a legacy bare timestamp
-                meaning strictly newer than it. ``""``/``"0"`` fetches
-                the most recent messages without an after-filter.
+                ``"<timestamp>|<id>|<rowid>"`` (the raw
+                ``messages.timestamp`` string, the message id and the
+                row's arrival number, which tells apart messages sharing
+                a time). A cursor of an earlier version,
+                ``"<timestamp>|<id>"`` or a bare timestamp, means newer
+                than that message or time. ``""``/``"0"`` fetches the
+                most recent messages without an after-filter.
             limit: Maximum messages to return.
 
         Returns:
@@ -495,38 +530,46 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             where.append("chat_jid = ?")
             params.append(_to_jid(channel_id))
         if has_cursor:
-            ts_cursor, sep, id_cursor = oldest.partition("|")
-            if sep:
-                where.append("(timestamp, id) > (?, ?)")
-                params += [ts_cursor, id_cursor]
+            # The bridge stores local time with its offset, so the text of two
+            # times does not order them: compare the instants (julianday).  A
+            # message of the cursor's time that is stored after the poll has a
+            # larger rowid, whatever its random id.
+            parts = oldest.split("|")
+            if len(parts) == 3:
+                where.append("(julianday(timestamp), rowid) > (julianday(?), ?)")
+                params += [parts[0], int(parts[2])]
+            elif len(parts) == 2:
+                where.append("(julianday(timestamp), id) > (julianday(?), ?)")
+                params += parts
             else:
-                where.append("timestamp > ?")
+                where.append("julianday(timestamp) > julianday(?)")
                 params.append(oldest)
         where_sql = ("WHERE " + " AND ".join(where)) if where else ""
         # With a cursor, take the OLDEST unseen rows so a burst larger
         # than *limit* is delivered across ticks instead of being skipped;
         # without one, seed from the most recent rows, which the outer
-        # query puts back in (timestamp, id) order: the cursor is the last
-        # row, and of the rows sharing its timestamp that must be the
-        # largest id delivered, or the next poll serves the others again.
+        # query puts back in (time, rowid) order: the cursor is the last
+        # row, and of the rows sharing its time that must be the
+        # last one stored, or the next poll serves the others again.
         select = (
-            "SELECT id, chat_jid, sender, content, timestamp, is_from_me, media_type "
-            f"FROM messages {where_sql} ORDER BY timestamp"
+            "SELECT id, chat_jid, sender, content, timestamp, is_from_me, media_type, "
+            f"rowid AS seq FROM messages {where_sql} ORDER BY julianday(timestamp)"
         )
         sql = (
-            f"{select}, id LIMIT ?"
+            f"{select}, seq LIMIT ?"
             if has_cursor
-            else f"SELECT * FROM ({select} DESC, id LIMIT ?) ORDER BY timestamp, id"
+            else f"SELECT * FROM ({select} DESC, seq LIMIT ?) "
+            "ORDER BY julianday(timestamp), seq"
         )
         try:
             rows = self._query(sql, (*params, limit))
         except (FileNotFoundError, sqlite3.Error) as e:
             logger.warning("WhatsApp poll failed: %s", e)
             return [], oldest
-        # Rows are in (timestamp, id) order, so the last one is the newest.
-        new_cursor = f"{rows[-1][4] or ''}|{rows[-1][0] or ''}" if rows else oldest
+        # Rows are in (time, rowid) order, so the last one is the newest.
+        new_cursor = f"{rows[-1][4] or ''}|{rows[-1][0] or ''}|{rows[-1][7]}" if rows else oldest
         messages: list[dict[str, Any]] = []
-        for msg_id, chat_jid, sender, content, ts, is_from_me, media_type in rows:
+        for msg_id, chat_jid, sender, content, ts, is_from_me, media_type, _seq in rows:
             ts = str(ts or "")
             messages.append(
                 {
@@ -586,11 +629,8 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             FileNotFoundError: The message database does not exist yet.
             sqlite3.Error: The database could not be read.
         """
-        # The time: %s is the epoch second; %f and %S are the second of the minute with and
-        # without its milliseconds.
         rows = self._query(
-            "SELECT strftime('%s', m.timestamp) + strftime('%f', m.timestamp) "
-            "- strftime('%S', m.timestamp), m.sender, c.name, m.content, "
+            f"SELECT {_epoch_seconds_sql('m.timestamp')}, m.sender, c.name, m.content, "
             "m.is_from_me, m.media_type FROM messages m JOIN chats c ON m.chat_jid = c.jid "
             "WHERE datetime(m.timestamp) >= datetime(?, 'unixepoch') "
             "AND m.chat_jid != 'status@broadcast' "
@@ -607,6 +647,89 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             }
             for seconds, sender, chat, content, from_me, media_type in rows
         ]
+
+    def chat_conversations(self, limit: int) -> list[dict[str, Any]]:
+        """List the most recently active WhatsApp chats from the read-only mirror.
+
+        Args:
+            limit: Most conversations to return, excluding status posts.
+
+        Returns:
+            Conversations identified by their WhatsApp address (JID). An
+            unnamed contact is shown by number, without the JID suffix.
+
+        Raises:
+            FileNotFoundError: The bridge has not created its message database yet.
+            sqlite3.Error: The database could not be read.
+        """
+        rows = self._query(
+            f"SELECT jid, name, {_epoch_seconds_sql('last_message_time')} AS seconds "
+            "FROM chats WHERE jid != 'status@broadcast' ORDER BY seconds DESC, jid LIMIT ?",
+            (_page_bounds(limit)[0],),
+        )
+        kinds = {"g.us": "group", "newsletter": "channel"}
+        return [
+            {
+                "id": jid,
+                "name": name or jid.partition("@")[0],
+                "kind": kinds.get(jid.partition("@")[2], "direct"),
+                "where": "",
+                "time": seconds or 0.0,
+            }
+            for jid, name, seconds in rows
+        ]
+
+    def chat_messages(self, conversation: str, limit: int) -> list[dict[str, Any]]:
+        """Read one WhatsApp chat without marking messages read or advancing a cursor.
+
+        Args:
+            conversation: The chat JID from :meth:`chat_conversations`.
+            limit: Most recent messages to return.
+
+        Returns:
+            Messages oldest first. A sender's direct chat supplies their name
+            for both live messages (a bare number) and history (a full JID).
+
+        Raises:
+            FileNotFoundError: The bridge has not created its message database yet.
+            sqlite3.Error: The database could not be read.
+        """
+        rows = self._query(
+            f"SELECT m.id, {_epoch_seconds_sql('m.timestamp')} AS seconds, c.name, m.sender, "
+            "m.content, m.media_type, m.is_from_me FROM messages m "
+            "LEFT JOIN chats c ON c.jid = CASE WHEN instr(m.sender, '@') THEN m.sender "
+            "ELSE m.sender || '@s.whatsapp.net' END "
+            "WHERE m.chat_jid = ? AND m.chat_jid != 'status@broadcast' "
+            "AND (m.content != '' OR m.media_type != '') "
+            "ORDER BY seconds DESC, m.id DESC LIMIT ?",
+            (conversation, _page_bounds(limit)[0]),
+        )
+        return [
+            {
+                "id": msg_id,
+                "time": seconds or 0.0,
+                "sender": "You" if from_me else name or sender or "",
+                "text": content or f"[{media_type}]",
+                "mine": bool(from_me),
+            }
+            for msg_id, seconds, name, sender, content, media_type, from_me in reversed(rows)
+        ]
+
+    def chat_send(self, conversation: str, text: str) -> dict[str, Any] | None:
+        """Send one text through the WhatsApp bridge.
+
+        Args:
+            conversation: The recipient JID from :meth:`chat_conversations`.
+            text: The message to send.
+
+        Returns:
+            ``None``: the bridge acknowledges the send but returns no message.
+
+        Raises:
+            RuntimeError: The bridge refused the send or could not be reached.
+        """
+        self.send_message(conversation, text)
+        return None
 
     # ------------------------------------------------------------------
     # Agent tools (public methods are exposed automatically)
@@ -680,7 +803,12 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             if query:
                 where = "WHERE (LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)"
                 params += [f"%{query}%", f"%{query}%"]
-            order = "chats.last_message_time DESC" if sort_by == "last_active" else "chats.name"
+            # The bridge stores local time with its offset: order by the instant, not the text.
+            order = (
+                "julianday(chats.last_message_time) DESC, chats.jid"
+                if sort_by == "last_active"
+                else "chats.name"
+            )
             rows = self._query(
                 f"{select} {where} {group_by} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*params, *_page_bounds(limit, page)),
@@ -783,7 +911,7 @@ class WhatsAppChannelBackend(ToolMethodBackend):
                 "SELECT DISTINCT c.jid, c.name, c.last_message_time, NULL, NULL, NULL "
                 "FROM chats c JOIN messages m ON c.jid = m.chat_jid "
                 "WHERE m.sender IN (?, ?) OR c.jid = ? "
-                "ORDER BY c.last_message_time DESC LIMIT ? OFFSET ?",
+                "ORDER BY julianday(c.last_message_time) DESC, c.jid LIMIT ? OFFSET ?",
                 (*_sender_forms(jid), jid, *_page_bounds(limit, page)),
             )
             chats = [self._chat_dict(row, False) for row in rows]
@@ -806,7 +934,7 @@ class WhatsAppChannelBackend(ToolMethodBackend):
                 "m.is_from_me, m.media_type FROM messages m "
                 "JOIN chats c ON m.chat_jid = c.jid "
                 "WHERE m.sender IN (?, ?) OR c.jid = ? "
-                "ORDER BY m.timestamp DESC, m.id DESC LIMIT 1",
+                "ORDER BY julianday(m.timestamp) DESC, m.id DESC LIMIT 1",
                 (*_sender_forms(jid), jid),
             )
             if not rows:
@@ -861,10 +989,9 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             sender_phone_number: Only messages from this sender (digits or JID).
             query: Only messages whose text contains this term
                 (case-insensitive).
-            after: Only messages after this timestamp
-                (``YYYY-MM-DD HH:MM:SS``; compared against the stored
-                timestamp string).
-            before: Only messages before this timestamp.
+            after: Only messages after this time (``YYYY-MM-DD HH:MM:SS``,
+                UTC unless an offset is given).
+            before: Only messages before this time.
             limit: Maximum messages to return. Default: 20.
             page: Page number for pagination. Default: 0.
 
@@ -895,7 +1022,8 @@ class WhatsAppChannelBackend(ToolMethodBackend):
                 params.append(normalized)
             where_sql = ("WHERE " + " AND ".join(where)) if where else ""
             rows = self._query(
-                f"{self._MESSAGE_SELECT} {where_sql} ORDER BY m.timestamp DESC LIMIT ? OFFSET ?",
+                f"{self._MESSAGE_SELECT} {where_sql} "
+                "ORDER BY julianday(m.timestamp) DESC, m.id DESC LIMIT ? OFFSET ?",
                 (*params, *_page_bounds(limit, page)),
             )
             messages = [self._message_dict(row) for row in rows]
@@ -920,19 +1048,21 @@ class WhatsAppChannelBackend(ToolMethodBackend):
             if not target:
                 return json.dumps({"ok": False, "error": f"Message not found: {message_id}"})
             msg = self._message_dict(target[0])
-            # Compound (timestamp, id) comparisons keep same-second
-            # neighbours (whole-second history timestamps tie often).
+            # Compound (instant, id) comparisons keep same-second neighbours
+            # (whole-second history timestamps tie often); the instant, as the
+            # bridge stores local time with its offset.
+            neighbour = (msg["chat_jid"], msg["timestamp"], msg["id"])
             before_rows = self._query(
                 f"{self._MESSAGE_SELECT} WHERE m.chat_jid = ? "
-                "AND (m.timestamp < ? OR (m.timestamp = ? AND m.id < ?)) "
-                "ORDER BY m.timestamp DESC, m.id DESC LIMIT ?",
-                (msg["chat_jid"], msg["timestamp"], msg["timestamp"], msg["id"], before),
+                "AND (julianday(m.timestamp), m.id) < (julianday(?), ?) "
+                "ORDER BY julianday(m.timestamp) DESC, m.id DESC LIMIT ?",
+                (*neighbour, before),
             )
             after_rows = self._query(
                 f"{self._MESSAGE_SELECT} WHERE m.chat_jid = ? "
-                "AND (m.timestamp > ? OR (m.timestamp = ? AND m.id > ?)) "
-                "ORDER BY m.timestamp ASC, m.id ASC LIMIT ?",
-                (msg["chat_jid"], msg["timestamp"], msg["timestamp"], msg["id"], after),
+                "AND (julianday(m.timestamp), m.id) > (julianday(?), ?) "
+                "ORDER BY julianday(m.timestamp), m.id LIMIT ?",
+                (*neighbour, after),
             )
             return dump_bounded(
                 {
@@ -1131,9 +1261,7 @@ def _modernize_bridge_source(bridge_dir: Path) -> str:
         "" on success, or an error message.
     """
     for cmd in (["go", "get", "go.mau.fi/whatsmeow@latest"], ["go", "mod", "tidy"]):
-        result = subprocess.run(
-            cmd, cwd=str(bridge_dir), capture_output=True, text=True, timeout=600
-        )
+        result = run_process_group(cmd, 600, cwd=str(bridge_dir))
         if result.returncode != 0:
             return f"{' '.join(cmd)} failed: {result.stderr[-1000:]}"
     main_go = bridge_dir / "main.go"
@@ -1154,18 +1282,22 @@ def _clone_and_build(candidate: WhatsAppChannelBackend, rebuild: bool) -> str:
         candidate: The backend of the clone to set up.
         rebuild: Upgrade whatsmeow and build even when a bridge binary exists.
 
+    Every command runs in its own process group, which a timeout kills
+    whole: no git or compiler of this setup outlives the setup lock.
+
     Returns:
         "" on success, or an error message.
+
+    Raises:
+        OSError: A command could not be started, or a file not written.
+        subprocess.TimeoutExpired: A command outran its timeout.
     """
     repo = candidate.repo_dir
     if not (repo / "whatsapp-bridge" / "main.go").exists():
         if shutil.which("git") is None:
             return "git is not installed."
-        clone = subprocess.run(
-            ["git", "clone", "--depth", "1", _BRIDGE_REPO_URL, str(repo)],
-            capture_output=True,
-            text=True,
-            timeout=600,
+        clone = run_process_group(
+            ["git", "clone", "--depth", "1", _BRIDGE_REPO_URL, str(repo)], 600
         )
         if clone.returncode != 0:
             return f"git clone failed: {clone.stderr[-1000:]}"
@@ -1186,13 +1318,11 @@ def _clone_and_build(candidate: WhatsAppChannelBackend, rebuild: bool) -> str:
     # success: a failed rebuild leaves the bridge that works.
     staged = binary.with_name(f"{binary.name}.{uuid.uuid4().hex}.new")
     try:
-        build = subprocess.run(
+        build = run_process_group(
             ["go", "build", "-o", staged.name, "."],
-            cwd=str(candidate.bridge_dir),
-            capture_output=True,
-            text=True,
-            timeout=900,
+            900,
             env={**child_environ(), "CGO_ENABLED": "1"},
+            cwd=str(candidate.bridge_dir),
         )
         if build.returncode != 0:
             return f"go build failed: {build.stderr[-2000:]}"
@@ -1413,7 +1543,9 @@ def _write_qr_html(qr_text: str) -> Path:
 
     path = _qr_html_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    # Staged and renamed over the page: the browser's reload reads the old page or the new one.
+    write_private_file(
+        path,
         "<!doctype html><html><head><meta charset='utf-8'>"
         "<meta http-equiv='refresh' content='4'>"
         "<title>Link WhatsApp</title></head>"
@@ -1429,7 +1561,6 @@ def _write_qr_html(qr_text: str) -> Path:
         "<p>This page reloads itself; when the code expires a fresh one "
         "replaces it. After scanning, the page reports success within a "
         "few seconds.</p></body></html>",
-        encoding="utf-8",
     )
     return path
 
@@ -1488,13 +1619,13 @@ def _write_paired_html() -> None:
     path = _qr_html_path()
     if not path.exists():
         return
-    path.write_text(
+    write_private_file(
+        path,
         "<!doctype html><html><head><meta charset='utf-8'>"
         "<title>WhatsApp linked</title></head>"
         "<body style='background:#000;color:#fff;font-family:sans-serif;"
         "text-align:center;padding-top:24px'><h2>&#10003; WhatsApp linked "
         "successfully</h2><p>You can close this page.</p></body></html>",
-        encoding="utf-8",
     )
 
 
@@ -1575,6 +1706,9 @@ class WhatsAppAgent(BaseChannelAgent):
                 "messages_synced": backend.messages_db.exists(),
                 "go_installed": shutil.which("go") is not None,
             }
+            refusal = _clone_refusal(backend._repo_dir)
+            if refusal:
+                status["note"] = f"{refusal}: the clone in use is {backend.repo_dir}."
             if not status["repo_cloned"] or not status["bridge_built"]:
                 status["next_step"] = (
                     "Call authenticate_whatsapp() to clone and build the "
@@ -1607,7 +1741,8 @@ class WhatsAppAgent(BaseChannelAgent):
             and the QR code.
 
             Args:
-                repo_dir: Optional custom path for the whatsapp-mcp clone.
+                repo_dir: Optional custom path for the whatsapp-mcp clone;
+                    not a folder of another user of this machine.
                 bridge_port: Optional REST port of a patched bridge
                     (the upstream bridge always uses 8080).
                 rebuild: Force a whatsmeow upgrade and rebuild even when a
@@ -1617,6 +1752,9 @@ class WhatsAppAgent(BaseChannelAgent):
             Returns:
                 JSON string with the setup result and the next step.
             """
+            refusal = _clone_refusal(repo_dir.strip())
+            if refusal:
+                return json.dumps({"ok": False, "error": f"{refusal}: name another folder."})
             # The setup works on a candidate that starts from the stored setup: the
             # agent's backend moves to the new clone and port only once they are built
             # and saved, so a failed setup leaves it on the configured clone.
@@ -1636,7 +1774,10 @@ class WhatsAppAgent(BaseChannelAgent):
             except OSError as e:
                 return json.dumps({"ok": False, "error": f"Cannot create {repo.parent}: {e}"})
             with _clone_setup(repo):
-                error = _clone_and_build(candidate, rebuild)
+                try:
+                    error = _clone_and_build(candidate, rebuild)
+                except (OSError, subprocess.SubprocessError) as e:
+                    error = f"Setting up the bridge failed: {e}"
             if error:
                 return json.dumps({"ok": False, "error": error})
             setup = {"repo_dir": str(repo), "bridge_port": str(candidate._bridge_port)}

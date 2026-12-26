@@ -20,7 +20,11 @@ A daemon that has this machine registered makes tabs here for its own
 users, over the owner's connection: those of its owner are the
 owner's here, those of a guest of its own are kept under a user of
 that guest alone (:func:`peer_user`), so each of them has a tab on a
-chat of this machine, as each has on a chat of that one.
+chat of this machine, as each has on a chat of that one.  This
+machine carries out such a guest's commands only for an address it
+lets sign in, so what the tab tells is the work of that guest of this
+machine: it is kept from the file with what the guest's own tabs tell
+while the guest is away (:meth:`TabRegistry.blank`).
 
 INVARIANT: a chat id is bound to AT MOST ONE tab of a user.  Binding
 a chat to a tab atomically displaces (removes) any other tab of the
@@ -201,6 +205,26 @@ def _untell(entry: dict[str, Any]) -> None:
     entry.pop("pickedWorkDir", None)
 
 
+def _own_view(item: dict[str, Any]) -> dict[str, Any]:
+    """Return what the tab of a registry that does not write the file told in *item*.
+
+    Its ``unsaved`` part with the tab's id, where :meth:`TabRegistry.told`
+    kept that apart from what the tab's entry in the file told; else *item*.
+    """
+    unsaved = item.get("unsaved")
+    return {"tabId": item.get("tabId"), **unsaved} if isinstance(unsaved, dict) else item
+
+
+def _texts(kept: list[dict[str, Any]]) -> dict[tuple[Any, Any], dict[str, Any]]:
+    """Return the title and the folders that each item of *kept* has, by its tab and its chat."""
+    return {
+        (item.get("tabId"), item.get("chatId")): {
+            key: value for key, value in item.items() if key not in ("tabId", "chatId", "unsaved")
+        }
+        for item in kept
+    }
+
+
 _PEER = "peer "
 """What the user of a tab starts with when the user is a guest of another daemon.
 
@@ -223,6 +247,10 @@ def peer_user(address: str) -> str:
     this machine registered, and has no page here: no connection is
     told of the tab.  The tab is closed when this machine lets the
     address sign in no longer (:meth:`TabRegistry.tabs_of_others`).
+    What it tells is the work of that address on this machine: it is
+    told, taken off and given back with what the tabs of that guest's
+    own pages tell (:meth:`TabRegistry.told`, :meth:`TabRegistry.blank`,
+    :meth:`TabRegistry.fill`).
 
     Args:
         address: The user's address there; ``""`` for a user who is
@@ -232,6 +260,48 @@ def peer_user(address: str) -> str:
         The user; ``""``, the owner of this machine, without an address.
     """
     return f"{_PEER}{address}" if address else ""
+
+
+def address_of(user: str) -> str:
+    """Return the address that the user *user* of a tab acts under on this machine.
+
+    A guest's is the user itself.  A user of another daemon
+    (:func:`peer_user`) acts here under their address there: the
+    commands that daemon forwards for them are stamped with it, and
+    this machine carries them out only for an address it lets sign
+    in.
+
+    Args:
+        user: The user of a tab, as its entry has it.
+
+    Returns:
+        The address; ``""`` for the owner of this machine, and for
+        the user of no tab (:data:`NO_USER`).
+    """
+    return user.rpartition(" ")[2]
+
+
+def _users_of(*guests: str) -> set[str]:
+    """Return the users whose tabs tell of the work of the *guests* of this machine.
+
+    Each guest, and the user that the tab of another daemon is kept
+    under for them (:func:`peer_user`).  The task in such a tab is the
+    guest's of this machine, as the one in a tab of their own page:
+    its text is the tab's title, and the folder it works in is the
+    guest's.
+
+    Not so for the address of the owner of this machine
+    (:func:`~kiss.server.users.owner_now`): what another daemon
+    forwards for that address runs here as the owner's, and the tab it
+    keeps for it is the owner's (:meth:`TabRegistry.tabs_of_others`),
+    also while a store is left of the time the address was a guest's.
+    What was taken off such a tab while the address was a guest's is
+    sealed with that guest's rows and is given back to no tab of the
+    owner's (:func:`_give_back`), as to no tab that was closed since:
+    the owner's tab gets no title and no folder of a guest's store.
+    """
+    owner = owner_now()
+    return {*guests, *(peer_user(guest) for guest in guests if guest != owner)}
 
 
 def _close_token(tab_id: str, ack: str) -> str:
@@ -299,24 +369,28 @@ def _clean_work_dir(value: Any) -> str:
 def _give_back(entries: list[dict[str, Any]], user: str, kept: list[dict[str, str]]) -> bool:
     """Give the tabs of *user* among *entries* the titles and folders *kept*.
 
-    A tab that is not there, is another user's, shows another chat or
-    tells something by now is left as it is.
+    Their own, and those another daemon keeps here for them
+    (:func:`_users_of`).  A tab that is not there, is another user's,
+    shows another chat or tells something by now is left as it is.
 
     Args:
         entries: The entries of a tab list: the registry's, or a file's.
         user: The guest's address.
-        kept: What :meth:`TabRegistry.told` returned for *user*.
+        kept: What :meth:`TabRegistry.told` returned for *user*; for
+            the tabs of a registry that does not write the file, what
+            those told of it (:func:`_own_view`).
 
     Returns:
         Whether an entry changed.
     """
     changed = False
+    theirs = _users_of(user)
     for item in kept:
         tab = _clean_str(item.get("tabId"))
         entry = next((entry for entry in entries if entry.get("tabId") == tab), None)
         if (
             entry is None
-            or _user(entry) != user
+            or _user(entry) not in theirs
             or entry.get("chatId") != item.get("chatId")
             or _told(entry)
         ):
@@ -462,7 +536,9 @@ class TabRegistry:
         # closed meanwhile must not come back.
         self._seedable = True
         self._had_tabs: set[str] = set()
-        # The users whose tabs keep no title and no folder (:meth:`blank`).
+        # The guests who are away: their tabs, and those another daemon
+        # keeps here for them (``_users_of``), keep no title and no folder
+        # (:meth:`blank`).
         self._away: set[str] = set()
         # The tabs WITHOUT an entry that are somebody's, the owner's
         # (``""``) as much as a guest's: (user, spare) -> {tab: the
@@ -537,8 +613,9 @@ class TabRegistry:
         (:meth:`blank`) are left without what the change told.
         """
         if self._away:
+            away = _users_of(*self._away)
             for entry in self._tabs:
-                if _user(entry) in self._away:
+                if _user(entry) in away:
                     _untell(entry)
         self._unwritten = True
 
@@ -1039,6 +1116,20 @@ class TabRegistry:
         kept = {*users, *map(peer_user, users), peer_user(owner_now())}
         return [entry["tabId"] for entry in self.snapshot() if _user(entry) not in kept]
 
+    def addresses(self) -> set[str]:
+        """Return the addresses that the users of the tabs act under on this machine.
+
+        A guest's own, and the address of a user whom another daemon
+        keeps a tab here for (:func:`address_of`): what either tab
+        tells is the work of that address here (:meth:`told`).  Not
+        the owner of this machine: the tabs under no address are the
+        owner's, and so is the tab that another daemon keeps here for
+        the owner's address (:func:`_users_of`).
+        """
+        owners = peer_user(owner_now())
+        found = {address_of(user) for entry in self.snapshot() if (user := _user(entry)) != owners}
+        return found - {""}
+
     def work_dir_of(self, tab_id: str) -> str:
         """Return the work directory pinned to *tab_id*.
 
@@ -1137,26 +1228,6 @@ class TabRegistry:
         entry.update(picks)
         self._save_locked()
         return True
-
-    def rename_machine(self, name: str, new_name: str) -> bool:
-        """Make the models picked for the registered machine *name* the picks for *new_name*.
-
-        The machine was renamed: a model picked for it in a tab stays
-        that tab's pick for it (:meth:`picks` compares the names).
-
-        Returns:
-            Whether the registry changed (and was persisted).
-        """
-        return self._change(True, self._rename_machine_locked, name, new_name)
-
-    def _rename_machine_locked(self, name: str, new_name: str) -> bool:
-        """Under ``_lock``: the body of :meth:`rename_machine`."""
-        picked = [entry for entry in self._tabs if entry.get("pickedModelMachine") == name]
-        for entry in picked:
-            entry["pickedModelMachine"] = new_name
-        if picked:
-            self._save_locked()
-        return bool(picked)
 
     def _snapshot_locked(self, user: str | None) -> list[dict[str, str]]:
         """Under ``_lock``: the body of :meth:`snapshot`."""
@@ -1418,20 +1489,28 @@ class TabRegistry:
         """Under ``_lock``: the body of :meth:`republished_since`."""
         return self._generations.get(_clean_str(tab_id), 0) > token
 
-    def _reopened_since_locked(self, tab_id: str, token: int) -> bool:
+    def _reopened_since_locked(self, tab_id: str, token: int, any_row: bool = False) -> bool:
         """Locked body of :meth:`reopened_since` (*tab_id* pre-cleaned)."""
-        return (
-            self._republished_since_locked(tab_id, token)
-            or self._find_locked(tab_id) is not None
-        )
+        entry = self._find_locked(tab_id)
+        if entry is None:
+            return self._republished_since_locked(tab_id, token)
+        return any_row or bool(entry["chatId"])
 
-    def reopened_since(self, tab_id: str, token: int) -> bool:
+    def reopened_since(self, tab_id: str, token: int, any_row: bool = False) -> bool:
         """Return whether *tab_id* was legitimately reopened after *token*.
 
-        One atomic registry observation combining
-        :meth:`republished_since` (a publication stamped a newer
-        generation) with row presence (a token-0 duplicate close's
-        observation gap).
+        One atomic registry observation, for the cleanup of a removal
+        that runs outside this lock.  A listed tab is reopened when its
+        row names a chat: a run or a replay published it, and binds the
+        tab's state for itself.  A row that names no chat takes over
+        nothing of the tab that was closed (a page's ``openTab`` lists
+        the tab and binds nothing, a remote bind keeps nothing here):
+        the cleanup still drops what that tab had, or the tab opened
+        again would show and follow it.  The row is asked whatever its
+        generation: one published between a duplicate close that found
+        the tab absent and its reading of the clock is stamped at or
+        below *token*.  A tab without a row is reopened by a rowless
+        publication (:meth:`stamp_unregistered`) newer than *token*.
         Two separate calls would leave a seam: a rowless publication
         landing between them is neither newer than the split
         generation read nor visible as a row, so a stale cleanup could
@@ -1441,22 +1520,56 @@ class TabRegistry:
         Args:
             tab_id: The shared tab identifier.
             token: A removal token or clock observation.
+            any_row: A row counts whatever it names: the tab has a run
+                admitted since the removal, which names its chat on
+                the row next.
 
         Returns:
-            ``True`` when a later publication owns the tab.
+            ``True`` when a later publication owns the tab's state.
         """
         tab_id = _clean_str(tab_id)
-        return locked_call(self._lock, self._reopened_since_locked, tab_id, token)
+        return locked_call(self._lock, self._reopened_since_locked, tab_id, token, any_row)
 
-    def finalize_removal(self, tab_id: str, token: int) -> bool:
+    def owns_row(self, tab_id: str, token: int) -> bool:
+        """Return whether the publication *token* still owns *tab_id*'s row.
+
+        One atomic registry observation: the row is listed and *token*
+        is its generation, so nobody removed or republished the tab
+        since that publication.  A removal (:meth:`close_tab`) can
+        land between any two calls of the registry and drops the
+        generation with the row, so asked in two steps,
+        :meth:`has_tab` and then :meth:`republished_since`, the
+        question had a seam: a removal between them read as a row
+        that nobody republished, whoever had published it last
+        (gpt-6.3-astra-max round-4 review).
+
+        Args:
+            tab_id: The shared tab identifier.
+            token: The generation a publication of the tab returned,
+                which is positive (a row this process never
+                published, one loaded from disk, has generation ``0``).
+
+        Returns:
+            ``True`` when the row is listed and its latest publication
+            is *token*.
+        """
+        tab_id = _clean_str(tab_id)
+        return locked_call(self._lock, self._owns_row_locked, tab_id, token)
+
+    def _owns_row_locked(self, tab_id: str, token: int) -> bool:
+        """Under ``_lock``: the body of :meth:`owns_row` (*tab_id* pre-cleaned)."""
+        return self._find_locked(tab_id) is not None and self._generations.get(tab_id, 0) == token
+
+    def finalize_removal(self, tab_id: str, token: int, any_row: bool = False) -> bool:
         """Atomically confirm a teardown's ownership and retire the stamp.
 
         The linearization point of a close/disposal cleanup tail
         against rowless capacity-replay publications
         (:meth:`stamp_unregistered`): in ONE registry-locked section it
-        re-verifies that nobody reopened *tab_id* after *token* (no
-        newer publication, no registry row) and, only then, retires
-        the tab's rowless generation entry.  Because every stamp takes
+        re-verifies that nobody reopened *tab_id* after *token*
+        (:meth:`reopened_since`) and, only then, retires the tab's
+        rowless generation entry; a row that names no chat keeps its
+        own token, for its publisher.  Because every stamp takes
         this same lock, a stamp lands strictly before this call (the
         generation is then newer than *token* — the teardown stands
         down and the replay's pending commit wins) or strictly after
@@ -1471,6 +1584,7 @@ class TabRegistry:
         Args:
             tab_id: The shared tab identifier being torn down.
             token: The teardown's removal token or claim observation.
+            any_row: As for :meth:`reopened_since`.
 
         Returns:
             ``True`` when the teardown still owns the tab (its
@@ -1479,17 +1593,17 @@ class TabRegistry:
             must stand down).
         """
         tab_id = _clean_str(tab_id)
-        return locked_call(self._lock, self._finalize_removal_locked, tab_id, token)
+        return locked_call(self._lock, self._finalize_removal_locked, tab_id, token, any_row)
 
-    def _finalize_removal_locked(self, tab_id: str, token: int) -> bool:
+    def _finalize_removal_locked(self, tab_id: str, token: int, any_row: bool = False) -> bool:
         """Under ``_lock``: the body of :meth:`finalize_removal`."""
-        if self._reopened_since_locked(tab_id, token):
+        if self._reopened_since_locked(tab_id, token, any_row):
             return False
-        # No row exists (just checked), so this only drops a
-        # rowless stamp at or below *token* — never a row owner's
-        # publication token.
-        self._generations.pop(tab_id, None)
-        self._closed_locked(tab_id)
+        if self._find_locked(tab_id) is None:
+            # Only a rowless stamp at or below *token* is dropped —
+            # never a row owner's publication token.
+            self._generations.pop(tab_id, None)
+            self._closed_locked(tab_id)
         return True
 
     def _decide_locked(self, token: str) -> bool:
@@ -1534,13 +1648,18 @@ class TabRegistry:
         """
         return self._change(True, self._close_tab_locked, tab_id, ack)
 
-    def close_tab(self, tab_id: str, save: bool = True) -> int:
+    def close_tab(self, tab_id: str, save: bool = True, chat_id: str = "") -> int:
         """Remove a tab.
 
         Args:
             tab_id: The shared tab identifier.
             save: ``False`` leaves the write of the file to the caller's
                 :meth:`flush` (see :meth:`pick`).
+            chat_id: When non-empty, remove the tab only if it still
+                shows this chat: a close decided from an earlier
+                :meth:`bound_tabs` (the tabs on a deleted chat) leaves
+                a tab another chat was opened in since.  The comparison
+                and the removal are one step under the lock.
 
         Returns:
             The removal's clock token (positive, truthy) when the tab
@@ -1550,9 +1669,9 @@ class TabRegistry:
             to stand down when a later publication has legitimately
             reopened the tab.
         """
-        return self._change(save, self._close_tab_locked, tab_id) or 0
+        return self._change(save, self._close_tab_locked, tab_id, "", chat_id) or 0
 
-    def _close_tab_locked(self, tab_id: str, ack: str = "") -> int | None:
+    def _close_tab_locked(self, tab_id: str, ack: str = "", chat_id: str = "") -> int | None:
         """Under ``_lock``: the body of :meth:`close_tab` and (with *ack*) :meth:`close_tab_once`.
 
         Returns what they return.
@@ -1561,7 +1680,7 @@ class TabRegistry:
         if ack and not self._decide_locked(_close_token(tab_id, ack)):
             return None
         entry = self._find_locked(tab_id)
-        if entry is None:
+        if entry is None or chat_id and entry["chatId"] != chat_id:
             if ack:
                 self._save_locked()
             return 0
@@ -1583,7 +1702,7 @@ class TabRegistry:
         so a publication landing between the caller's ``close_tab``
         and this read can stamp a generation ``<=`` the reading;
         :meth:`reopened_since` closes that gap by also answering
-        ``True`` while the tab is PRESENT in the registry (presence
+        ``True`` while the tab is listed with a chat (such a row
         after an absent-close is always a later republication).
 
         Returns:
@@ -1928,8 +2047,22 @@ class TabRegistry:
         self._save_locked()
         return True
 
-    def told(self, user: str) -> list[dict[str, str]]:
+    def told(self, user: str) -> list[dict[str, Any]]:
         """Return what the tabs of *user* tell of that user's work: their titles and folders.
+
+        The tabs of the user's pages, and the tabs that another daemon
+        keeps here for the user (:func:`peer_user`): that daemon, which
+        has this machine registered, sends the commands of a user whom
+        this machine lets sign in, and the task in such a tab is that
+        user's of this machine.  So for :meth:`blank` and :meth:`fill`.
+
+        A registry that does not write the file (:meth:`take_over`,
+        :meth:`release`) tells what the user's entries in the file
+        tell as well, while no daemon serves it: :meth:`blank` takes
+        that off the file, and the daemon that served it may have
+        saved there what this registry never read.  A daemon that
+        serves the file tells its entries itself.  Not for a thread
+        that holds the registry's lock.
 
         Args:
             user: A guest's address.
@@ -1938,18 +2071,59 @@ class TabRegistry:
             For each tab of *user* that has a title or a folder: its
             ``tabId``, its ``chatId`` and those of ``title``,
             ``workDir``, ``scopeWorkDir`` and ``pickedWorkDir`` it has.
+            A registry that does not write the file tells the user's
+            entries of the file first, as the file has them, then its
+            own tabs that the file tells nothing of.  Where its own
+            tab tells something else than the tab's entry in the file,
+            or shows another chat, the item has that under
+            ``unsaved``: the ``chatId``, the title and the folders.
         """
-        return locked_call(self._lock, self._told_locked, user)
+        return locked_call(self._file, self._told_holding_file, user)
+
+    def _told_holding_file(self, user: str) -> list[dict[str, Any]]:
+        """Holding ``_file``: the body of :meth:`told`.
+
+        A lock file that cannot be opened is as one that a daemon
+        holds (:meth:`take_over`), and a file that cannot be read
+        tells nothing here: :meth:`blank` fails on it.
+        """
+        own: list[dict[str, Any]] = locked_call(self._lock, self._told_locked, user)
+        if not self._fenced:
+            return own
+        lock = exclusive_file_lock(self._path.with_name(self._path.name + ".lock"), blocking=False)
+        try:
+            with lock as free:
+                entries = self._read_let_go_file()[1] if free else []
+        except OSError:
+            return own
+        users = _users_of(user)
+        unsaved = {item["tabId"]: item for item in own}
+        told: list[dict[str, Any]] = []
+        for entry in entries:
+            text = _told(entry) if entry.get("user") in users else {}
+            if not text:
+                continue
+            item: dict[str, Any] = {
+                "tabId": _clean_str(entry.get("tabId")),
+                "chatId": _clean_str(entry.get("chatId")),
+                **text,
+            }
+            mine = unsaved.pop(item["tabId"], item)
+            if mine != item:
+                item["unsaved"] = {key: value for key, value in mine.items() if key != "tabId"}
+            told.append(item)
+        return told + list(unsaved.values())
 
     def _told_locked(self, user: str) -> list[dict[str, str]]:
-        """Under ``_lock``: the body of :meth:`told`."""
+        """Under ``_lock``: what the registry's own tabs of *user* tell (:meth:`told`)."""
+        theirs = _users_of(user)
         return [
             {"tabId": entry["tabId"], "chatId": entry["chatId"], **text}
             for entry in self._tabs
-            if _user(entry) == user and (text := _told(entry))
+            if _user(entry) in theirs and (text := _told(entry))
         ]
 
-    def blank(self, user: str, kept: list[dict[str, str]]) -> bool:
+    def blank(self, user: str, kept: list[dict[str, Any]]) -> bool:
         """Take the titles and folders *kept* elsewhere off the tabs of *user*, who is away.
 
         For a guest whose work is kept where only that guest reads it
@@ -1961,12 +2135,15 @@ class TabRegistry:
         :meth:`fill`, the tabs of the user have no title and no
         folder, whatever is sent for them, in memory and in the file.
         A registry that does not write the file (:meth:`take_over`,
-        :meth:`release`) blanks the user's entries in the file itself
-        while no daemon serves it.  A daemon that does has read them
-        and blanks them when it is asked to: until then the file tells
-        them, and this fails.  The file does not change hands
-        meanwhile (:meth:`take_over`, :meth:`release`).  Not for a
-        thread that holds the registry's lock.
+        :meth:`release`) blanks in the file itself, while no daemon
+        serves it, the user's entries that tell what *kept* has.  An
+        entry that tells something else stays as it is, and this
+        fails: nothing would give that back, and :meth:`told` has it
+        for the caller to keep.  A daemon that serves the file has
+        read its entries and blanks them when it is asked to: until
+        then the file tells them, and this fails.  The file does not
+        change hands meanwhile (:meth:`take_over`, :meth:`release`).
+        Not for a thread that holds the registry's lock.
 
         Args:
             user: The guest's address.
@@ -1980,32 +2157,39 @@ class TabRegistry:
                 once that let it go, in the file itself: it may tell
                 still what the tabs no longer do.  Or a daemon serves
                 it, or its lock file cannot be opened, and it tells
-                something of the user still.  Or a registry that does
-                not write the file cannot read it.
+                something of the user still.  Or no daemon serves it
+                and it tells of the user what *kept* does not have.
+                Or a registry that does not write the file cannot
+                read it.
         """
         away: bool = locked_call(self._file, self._blank_holding_file, user, kept)
         return away
 
-    def _blank_holding_file(self, user: str, kept: list[dict[str, str]]) -> bool:
+    def _blank_holding_file(self, user: str, kept: list[dict[str, Any]]) -> bool:
         """Holding ``_file``: the body of :meth:`blank`."""
         away: bool = locked_call(self._lock, self._blank_locked, user, kept)
         if not self._fenced:
             self._write_now()
         elif away:
-            self._blank_let_go_file(user)
+            self._blank_let_go_file(user, kept)
         return away
 
-    def _blank_locked(self, user: str, kept: list[dict[str, str]]) -> bool:
+    def _told_by_own_tabs(self, kept: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Under ``_lock``: *kept* as the tabs of this registry told it.
+
+        The tabs of the file's writer are the entries of the file.  A
+        registry that does not write it kept apart what a tab of its
+        own told beside the tab's entry there (:func:`_own_view`).
+        """
+        return [_own_view(item) for item in kept] if self._fenced else kept
+
+    def _blank_locked(self, user: str, kept: list[dict[str, Any]]) -> bool:
         """Under ``_lock``: blank the tabs of *user* that tell what *kept* has; whether all are."""
-        texts = {
-            (item.get("tabId"), item.get("chatId")): {
-                key: value for key, value in item.items() if key not in ("tabId", "chatId")
-            }
-            for item in kept
-        }
+        texts = _texts(self._told_by_own_tabs(kept))
         away = True
+        theirs = _users_of(user)
         for entry in self._tabs:
-            text = _told(entry) if _user(entry) == user else {}
+            text = _told(entry) if _user(entry) in theirs else {}
             if text and texts.get((entry["tabId"], entry["chatId"])) != text:
                 away = False
             elif text:
@@ -2015,10 +2199,14 @@ class TabRegistry:
         self._save_locked()
         return away
 
-    def _blank_let_go_file(self, user: str) -> None:
-        """Holding ``_file``: blank the entries of *user* in a file this registry does not write.
+    def _blank_let_go_file(self, user: str, kept: list[dict[str, Any]]) -> None:
+        """Holding ``_file``: blank what *kept* has of *user* in a file the registry does not write.
 
-        A lock file that cannot be opened is as one that a daemon holds (:meth:`take_over`).
+        An entry of the user that tells something else is left as it
+        is, and the call fails: what the daemon that served the file
+        saved there since :meth:`told` is in no *kept*.  A lock file
+        that cannot be opened is as one that a daemon holds
+        (:meth:`take_over`).
         """
         with ExitStack() as attempt:
             try:
@@ -2030,14 +2218,26 @@ class TabRegistry:
             except OSError:
                 free = False
             raw, entries = self._read_let_go_file()
-            theirs = [entry for entry in entries if entry.get("user") == user and _told(entry)]
+            users = _users_of(user)
+            theirs = [
+                entry for entry in entries if entry.get("user") in users and _told(entry)
+            ]
             if not theirs:
                 return
             if not free:
                 raise OSError(f"{self._path} is another daemon's to write")
-            for entry in theirs:
+            texts = _texts(kept)
+            sealed = [
+                entry for entry in theirs
+                if texts.get((_clean_str(entry.get("tabId")), _clean_str(entry.get("chatId"))))
+                == _told(entry)
+            ]
+            for entry in sealed:
                 _untell(entry)
-            atomic_write_text(self._path, json.dumps(raw, indent=1))
+            if sealed:
+                atomic_write_text(self._path, json.dumps(raw, indent=1))
+            if len(sealed) < len(theirs):
+                raise OSError(f"{self._path} tells of {user} what was not kept")
 
     def _read_let_go_file(self) -> tuple[Any, list[dict[str, Any]]]:
         """Read the file as it is on disk: what it holds, and the entries of its tab list.
@@ -2057,7 +2257,7 @@ class TabRegistry:
             return raw, []
         return raw, [entry for entry in entries if isinstance(entry, dict)]
 
-    def fill(self, user: str, kept: list[dict[str, str]]) -> bool:
+    def fill(self, user: str, kept: list[dict[str, Any]]) -> bool:
         """Give the tabs of *user* the titles and folders *kept* back: the user is here again.
 
         The other half of :meth:`blank`.  A tab that was closed since,
@@ -2065,12 +2265,14 @@ class TabRegistry:
         A registry that does not write the file (:meth:`take_over`,
         :meth:`release`) gives them back to the user's entries in the
         file itself while no daemon serves it: the daemon that reads
-        the file next has them.  A tab of such a registry that is not
-        in the file gets its title in memory alone, where the tab
-        itself is: both end with the registry, as they would have
-        without :meth:`blank`.  The file does not change hands
-        meanwhile (:meth:`take_over`, :meth:`release`).  Not for a
-        thread that holds the registry's lock.
+        the file next has them.  A tab of such a registry gets what
+        the tab itself told (``unsaved``, where its entry in the file
+        told something else), and one that is not in the file gets
+        its title in memory alone, where the tab itself is: both end
+        with the registry, as they would have without :meth:`blank`.
+        The file does not change hands meanwhile (:meth:`take_over`,
+        :meth:`release`).  Not for a thread that holds the registry's
+        lock.
 
         Args:
             user: The guest's address.
@@ -2089,7 +2291,7 @@ class TabRegistry:
         changed: bool = locked_call(self._file, self._fill_holding_file, user, kept)
         return changed
 
-    def _fill_holding_file(self, user: str, kept: list[dict[str, str]]) -> bool:
+    def _fill_holding_file(self, user: str, kept: list[dict[str, Any]]) -> bool:
         """Holding ``_file``: the body of :meth:`fill`."""
         changed: bool = locked_call(self._lock, self._fill_locked, user, kept)
         if self._fenced:
@@ -2098,15 +2300,15 @@ class TabRegistry:
             self._write_now()
         return changed
 
-    def _fill_locked(self, user: str, kept: list[dict[str, str]]) -> bool:
+    def _fill_locked(self, user: str, kept: list[dict[str, Any]]) -> bool:
         """Under ``_lock``: the body of :meth:`fill`."""
         self._away.discard(user)
-        changed = _give_back(self._tabs, user, kept)
+        changed = _give_back(self._tabs, user, self._told_by_own_tabs(kept))
         if changed:
             self._save_locked()
         return changed
 
-    def _fill_let_go_file(self, user: str, kept: list[dict[str, str]]) -> None:
+    def _fill_let_go_file(self, user: str, kept: list[dict[str, Any]]) -> None:
         """Holding ``_file``: give *kept* back in a file this registry does not write.
 
         Where nothing was kept the file is left alone, whoever serves it: it lacks nothing.

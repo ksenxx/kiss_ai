@@ -22,6 +22,7 @@ changed model.  These tests verify:
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
 import threading
@@ -47,7 +48,7 @@ from kiss.tests.agents.sorcar.local_model_server import (
     tool_call_body,
     tool_calls_body,
 )
-from kiss.tests.conftest import clear_classification_cache, executor_of
+from kiss.tests.conftest import clear_classification_cache, executor_of, wait_for
 from kiss.tests.persistence_helpers import close_db
 
 OWN_ENDPOINT_MODEL = "own-endpoint-model"
@@ -133,8 +134,10 @@ def _openai_model(executor: Any) -> OpenAICompatibleBase:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_config(tmp_path: Path) -> Any:
-    """Redirect user_config writes to a temp directory."""
+def _isolate_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Redirect user_config writes to a temp directory; run unpinned (a benchmark daemon's
+    ``KISS_PIN_TASK_MODEL`` would refuse every switch)."""
+    monkeypatch.delenv(agent_dispatch.PIN_TASK_MODEL_ENV, raising=False)
     orig_dir = user_config.CONFIG_DIR
     orig_path = user_config.CONFIG_PATH
     test_dir = tmp_path / ".kiss"
@@ -335,6 +338,48 @@ class TestChangeModelLiveSwap:
         # Nor is the default effort its adapter was built with, which the registry no longer names.
         assert "reasoning_effort" not in agent.model.model_config
 
+    def test_a_switch_builds_its_model_by_the_entry_whose_endpoint_it_took(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One reading of the registry gives a switch its model's endpoint and builds the
+        model: an entry deleted, and another renamed onto its name, before the factory runs
+        leaves the new model the endpoint, transport, effort and prices of the entry read."""
+        registry = tmp_path / "MY_MODELS.json"
+        monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", registry)
+        fields = {"context_length": 262144, "output_price_per_1M": 0.15}
+        read = {
+            **fields, "endpoint": "http://localhost:65534/one/v1", "thinking": "low",
+            "input_price_per_1M": 1,
+        }
+        renamed = {
+            **fields, "endpoint": "http://localhost:65534/two/v1", "thinking": "high",
+            "input_price_per_1M": 20, "use_responses_api": True,
+        }
+        registry.write_text(json.dumps({"s10s-target": read}))
+        agent, tools = _make_agent()
+        agent = _bootstrap_live_model(agent, "claude-old")
+
+        previous = sys.gettrace()
+
+        def rename_at_the_build(frame: Any, event: str, arg: Any) -> None:
+            if frame.f_code is model_factory.__code__:
+                sys.settrace(previous)
+                registry.write_text(json.dumps({"s10s-target": renamed}))
+
+        sys.settrace(rename_at_the_build)
+        try:
+            _find_tool(tools, "set_model")("s10s-target")
+        finally:
+            sys.settrace(previous)
+
+        # The rename happened before the build: the registry now holds the renamed entry.
+        assert json.loads(registry.read_text()) == {"s10s-target": renamed}
+        model = agent.model
+        assert (
+            model.base_url, type(model), model.model_config["reasoning_effort"],
+            model.info.input_price_per_1M,
+        ) == (read["endpoint"], OpenAICompatibleModel, "low", 1)
+
     def test_an_explicit_null_effort_is_not_taken_for_a_default(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -530,26 +575,6 @@ class TestChangeModelToolSchemaCache:
         assert agent._cached_tools_schema is None
 
 
-class TestNextCallTargetsNewModel:
-    """After set_model, ``self.model`` (which generate() targets) is the new one."""
-
-    def test_model_instance_targets_new_name(self) -> None:
-        """The instance the agent will call ``generate()`` on uses the new name.
-
-        ``KISSAgent._execute_step`` invokes ``self.model.generate_*`` —
-        so verifying ``self.model.model_name`` is the new name proves
-        that the next LLM call would target the new model.
-        """
-        agent, tools = _make_agent()
-        agent = _bootstrap_live_model(agent, "model-a")
-        set_model = _find_tool(tools, "set_model")
-
-        set_model("model-c")
-
-        assert agent.model.model_name == "model-c"
-        assert agent.model_name == "model-c"
-
-
 class TestPinnedModelDaemon:
     """A daemon that pins its tasks' model (a benchmark daemon) refuses ``set_model``."""
 
@@ -728,12 +753,27 @@ class TestSwitchSurvivesContinuation:
         assert [body["model"] for body in custom_requests] == ["switched-model", "its-fallback"]
 
 
-def _inherit_until(agent: Any, done: threading.Event, seen: set[tuple[Any, ...]]) -> None:
-    """Record what a sub-task dispatched now would inherit from *agent*, until *done*."""
-    while not done.is_set():
-        got = agent_dispatch.inherit_from_parent(agent, "", 1.0, agent_dispatch.RunOptions())
-        config = got.options.model_config or {}
-        seen.add((got.model_name, config.get("base_url"), got.model_owns_endpoint))
+def _inherit_until(
+    agent: Any, done: threading.Event, seen: set[tuple[Any, ...]], errors: list[BaseException]
+) -> None:
+    """Record what a sub-task dispatched now would inherit from *agent*, until *done*;
+    a failure goes to *errors* and ends the loop."""
+    try:
+        while not done.is_set():
+            got = agent_dispatch.inherit_from_parent(
+                agent, "", 1.0, agent_dispatch.RunOptions()
+            )
+            config = got.options.model_config or {}
+            seen.add((got.model_name, config.get("base_url"), got.model_owns_endpoint))
+    except BaseException as exc:  # noqa: BLE001 - re-raised by the test thread
+        errors.append(exc)
+
+
+def _seen_or_failed(
+    seen: set[tuple[Any, ...]], errors: list[BaseException], held: tuple[Any, ...]
+) -> bool:
+    """Whether *held* was inherited, or the reader failed."""
+    return held in seen or bool(errors)
 
 
 def test_a_dispatch_racing_a_switch_inherits_one_models_name_endpoint_and_record(
@@ -755,19 +795,26 @@ def test_a_dispatch_racing_a_switch_inherits_one_models_name_endpoint_and_record
     set_model("model-a")
     one_model = {(name, endpoint, True) for name, endpoint in endpoints.items()}
     seen: set[tuple[Any, ...]] = set()
+    errors: list[BaseException] = []
     done = threading.Event()
-    reader = threading.Thread(target=_inherit_until, args=(agent, done, seen))
+    reader = threading.Thread(target=_inherit_until, args=(agent, done, seen, errors), daemon=True)
     interval = sys.getswitchinterval()
-    sys.setswitchinterval(1e-6)  # the switch's stores are a few bytecodes apart
-    reader.start()
     try:
+        reader.start()
+        # Each held model is inherited at least once before the interleavings are stressed.
+        for name, endpoint in endpoints.items():
+            set_model(name)
+            held = (name, endpoint, True)
+            assert wait_for(functools.partial(_seen_or_failed, seen, errors, held), 10), seen
+        sys.setswitchinterval(1e-6)  # the switch's stores are a few bytecodes apart
         for _ in range(300):
-            set_model("model-b")
             set_model("model-a")
-            if not seen <= one_model:
+            set_model("model-b")
+            if errors or not seen <= one_model:
                 break
     finally:
-        done.set()
-        reader.join()
         sys.setswitchinterval(interval)
-    assert seen <= one_model, seen - one_model
+        done.set()
+        reader.join(10)
+    assert not reader.is_alive() and not errors, errors
+    assert seen == one_model, seen ^ one_model

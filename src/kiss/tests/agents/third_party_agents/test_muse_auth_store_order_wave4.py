@@ -25,11 +25,19 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from kiss.agents.third_party_agents._account_inbox import (
+    account_inbox,
+    keep_message,
+    sign_in_id,
+)
+from kiss.agents.third_party_agents._channel_agent_utils import enroll_credential
 from kiss.agents.third_party_agents.bluebubbles.bluebubbles_sea import (
     BlueBubblesChannelBackend,
 )
@@ -75,6 +83,10 @@ from kiss.tests.agents.third_party_agents.test_muse_auth_messaging import (
     _REAL_ZALO_TOKEN,
     _MessagingApiHandler,
     _MessagingApiServer,
+)
+from kiss.tests.agents.third_party_agents.test_muse_enrollment_wave5 import (
+    _StopAsStoreReturns,
+    _swap_tracer,
 )
 
 # The same policy as test_muse_auth_messaging: Twitch, Zalo and LINE reach
@@ -169,16 +181,83 @@ def test_zalo_failed_store_keeps_the_oa_id(
     monkeypatch: pytest.MonkeyPatch,
     new_oa_id: str,
 ) -> None:
-    """The enrolled token keeps the Official Account id it belongs to."""
+    """The enrolled token keeps the Official Account id it belongs to, and its inbox."""
     monkeypatch.setenv("ZALO_API_BASE", api_server.base_url + "/v2.0/oa")
     tools = auth_tools(ZaloAgent())
     assert json.loads(tools["authenticate_zalo"](_REAL_ZALO_TOKEN, oa_id="OA1"))["ok"] is True
+    sign_in = sign_in_id(zalo_config)
+    assert keep_message(zalo_config, {"user": "U", "text": "queued"}, 10, sign_in)
     result = json.loads(tools["authenticate_zalo"]("zalo  spaced", oa_id=new_oa_id))
     assert result["ok"] is False
     assert _VAULT_REFUSED in result["error"]
     assert json.loads(zalo_config.path.read_text()) == {"oa_id": "OA1"}
+    assert sign_in_id(zalo_config) == sign_in
+    with account_inbox(zalo_config, sign_in) as inbox:
+        assert [m["text"] for m in inbox] == ["queued"]
     assert json.loads(auth_tools(ZaloAgent())["check_zalo_auth"]())["ok"] is True
     assert api_server.header("access_token") == _REAL_ZALO_TOKEN
+    # A sign-in of another OA that is stored takes the old one's inbox with it.
+    assert json.loads(tools["authenticate_zalo"](_REAL_ZALO_TOKEN, oa_id="OA2"))["ok"] is True
+    assert sign_in_id(zalo_config) != sign_in
+    with account_inbox(zalo_config) as inbox:
+        assert inbox == []
+
+
+def test_zalo_stop_after_the_store_landed_drops_the_old_oa_inbox(
+    muse_env: Path, api_server: _MessagingApiServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Stop that only cost the store's reply still takes the replaced OA's inbox with it."""
+    monkeypatch.setenv("ZALO_API_BASE", api_server.base_url + "/v2.0/oa")
+    tools = auth_tools(ZaloAgent())
+    assert json.loads(tools["authenticate_zalo"](_REAL_ZALO_TOKEN, oa_id="OA1"))["ok"] is True
+    sign_in = sign_in_id(zalo_config)
+    assert keep_message(zalo_config, {"user": "U", "text": "queued for OA1"}, 10, sign_in)
+    previous = _swap_tracer(_StopAsStoreReturns())
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            tools["authenticate_zalo"](_REAL_ZALO_TOKEN, oa_id="OA2")
+    finally:
+        sys.settrace(previous)
+    assert json.loads(zalo_config.path.read_text()) == {"oa_id": "OA2"}
+    assert sign_in_id(zalo_config) != sign_in
+    with account_inbox(zalo_config) as inbox:
+        assert inbox == []
+
+
+class _MigrateAsEnrollStarts:
+    """Tracer: as ``enroll_credential`` is called, another agent migrates the legacy token."""
+
+    def __init__(self) -> None:
+        self.checked: dict[str, Any] | None = None
+
+    def __call__(self, frame: Any, event: str, arg: Any) -> Any:
+        """Global tracer: run ``check_zalo_auth`` of a fresh agent once, at the call."""
+        if self.checked is None and frame.f_code is enroll_credential.__code__:
+            self.checked = json.loads(auth_tools(ZaloAgent())["check_zalo_auth"]())
+
+
+def test_zalo_refused_store_keeps_the_inbox_of_a_token_migrated_meanwhile(
+    muse_env: Path, api_server: _MessagingApiServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only another OA or app takes the inbox: a token moved to the vault meanwhile does not."""
+    monkeypatch.setenv("ZALO_API_BASE", api_server.base_url + "/v2.0/oa")
+    zalo_config.save({"access_token": _REAL_ZALO_TOKEN, "oa_id": "OA1"})
+    sign_in = sign_in_id(zalo_config)
+    assert keep_message(zalo_config, {"user": "U", "text": "queued"}, 10, sign_in)
+    tracer = _MigrateAsEnrollStarts()
+    previous = _swap_tracer(tracer)
+    try:
+        result = json.loads(
+            auth_tools(ZaloAgent())["authenticate_zalo"]("zalo  spaced", oa_id="OA2")
+        )
+    finally:
+        sys.settrace(previous)
+    assert tracer.checked is not None and tracer.checked["ok"] is True
+    assert result["ok"] is False and _VAULT_REFUSED in result["error"]
+    assert json.loads(zalo_config.path.read_text()) == {"oa_id": "OA1"}
+    assert sign_in_id(zalo_config) == sign_in
+    with account_inbox(zalo_config, sign_in) as inbox:
+        assert [m["text"] for m in inbox] == ["queued"]
 
 
 def test_twitch_failed_store_keeps_the_client_id(

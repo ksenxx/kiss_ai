@@ -3,16 +3,10 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// The welcome page: the KISS Sorcar logo (transparent art, a light-theme
-// and a dark-theme colouring), the greeting and the tagline; no
-// suggested-prompt chips and no remote URL / password block.  Checks
-// the page markup (chat.html + main.js in JSDOM): both logos are
-// present, the #suggestions and #welcome-config containers are gone,
-// opening a new chat asks the daemon only for the welcome info, and the
-// highlight.js sheet follows the page theme (light sheet with
-// body.light-theme, swapped live by the theme toggle).  The served
-// HTML's logo URLs, content hashes and the PNG files themselves (RGBA)
-// are checked by src/kiss/tests/webapp/test_welcome_logo_html.py.
+// Both welcome logos name the product. Check the outcome heading, the
+// absence of the old suggestions and remote credentials, and live theme
+// changes. The server-side tests in test_welcome_logo_html.py check the
+// logo URLs, content hashes and the actual PNGs.
 
 'use strict';
 
@@ -20,20 +14,21 @@ const assert = require('assert');
 const {makePage, send, click} = require('./simplify2_harness.js');
 
 function testMarkupHasLogosAndNoSuggestions() {
-  const {win} = makePage();
+  const {win} = makePage({placeholders: {PRODUCT_NAME: 'KISS Sorcar'}});
   const doc = win.document;
   for (const id of ['welcome-logo', 'welcome-logo-dark']) {
     const logo = doc.querySelector(`#welcome img#${id}.welcome-logo`);
     assert.ok(logo, `the welcome page must show the ${id} image`);
     assert.strictEqual(
       logo.getAttribute('alt'),
-      '',
-      'the logo is decorative: the heading next to it names the product',
+      'KISS Sorcar',
+      'the logo is the wordmark: it names the product',
     );
   }
-  assert.ok(
-    doc.querySelector('#welcome h2').textContent.includes('Welcome to'),
-    'the greeting heading stays under the logo',
+  assert.strictEqual(
+    doc.querySelector('#welcome h2').textContent,
+    'What would you like to accomplish?',
+    'the question stays under the logo',
   );
   assert.strictEqual(doc.getElementById('suggestions'), null);
   assert.strictEqual(

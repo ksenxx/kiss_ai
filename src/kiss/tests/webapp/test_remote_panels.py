@@ -6,24 +6,28 @@
 
 The chat page's EVENT PANELS (thinking, assistant text, tool calls,
 tool results, bash output, nested-agent panels, system/prompt panels,
-merge review, result cards, timing badges) and the TASK PANEL that
+result cards, timing badges) and the TASK PANEL that
 opens every task of the thread (``.ev.task-panel``) are styled by
 ``main.css``; ``remote-codex.css`` (scoped under ``body.remote-chat``)
 must restyle only the page CHROME (tab bar, composer, sidebar, history
 rows, settings, modals), never the panels.
 
-* Static test: ``remote-codex.css`` must contain NO rule targeting an
-  event-panel selector or ``.task-panel``.
-* Live test: the production ``RemoteAccessServer`` page renders a
-  transcript with one instance of every panel type in headless
-  Chromium, on a desktop and a phone-sized viewport; every probed panel
-  must be present, the task panel must stay the user's bubble against
-  the chat column's right edge (as wide as its text, at most 85% of the
+* Live test: a real daemon (``start_remote_daemon``) replays a
+  persisted transcript with one instance of every panel type to its
+  real page in headless Chromium, on a desktop and a phone-sized
+  viewport, and the reader's clicks unfold it; a scroll past its top
+  edge has the daemon bring the chat's task before, which recorded
+  no output; every probed panel
+  must be present and compute the same fonts, borders and padding
+  with ``remote-codex.css`` switched off (that sheet restyles only the
+  chrome), the task panel must stay the user's bubble against the
+  chat column's right edge (as wide as its text, at most 85% of the
   column) and the event panels must run the column's full width.  The
   bubble and its copy held at the chat's top edge (``.sticky-task``)
-  draw one hairline, 1px of the panel border colour.  An
+  draw one hairline, 1px of the glass border colour.  An
   open panel's card starts under its header, also under one that wraps
-  (a long tool name, the question of an /ask answer).  The
+  (a long tool name, the question of an /ask answer), and is a fill of
+  the panel tint framed by that hairline.  The
   phone page is a touch screen: a panel's Copy button, hidden until
   hover with a mouse, shows there in full.
   Screenshots are saved for visual validation.
@@ -31,12 +35,13 @@ rows, settings, modals), never the panels.
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import http.server
 import json
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -46,223 +51,152 @@ from playwright.sync_api import (
     Page,
     Request,
     ViewportSize,
+    expect,
     sync_playwright,
 )
 
+from kiss.agents.sorcar import db_files
 from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.remote_daemon import start_remote_daemon
 
-MEDIA_DIR = (
-    Path(__file__).resolve().parents[2] / "webapp" / "media"
-)
-CODEX_CSS = MEDIA_DIR / "remote-codex.css"
-# Selector fragments that identify EVENT PANELS (the task panel among
-# them).  remote-codex.css must not target any of them.
-FORBIDDEN_SELECTOR_PATTERNS = [
-    r"\.task-panel",
-    r"#output",
-    r"\.tc\b",
-    r"\.tc-",
-    r"\.tr\b",
-    r"\.tr\.",
-    r"\.rc\b",
-    r"\.rc-",
-    r"\.rl\b",
-    r"\.think\b",
-    r"\.cnt\b",
-    r"\.txt\b",
-    r"\.md-body",
-    r"\.tp\b",
-    r"\.sys\b",
-    r"\.llm-panel",
-    r"\.bash-panel",
-    r"\.system-prompt",
-    r"\.prompt\b",
-    r"\.prompt-",
-    r"\.merge-",
-    r"\.wt-result",
-    r"\.panel-time",
-    r"\.collapse-preview",
-    r"\.adjacent-",
-    r"\.ev\b",
-]
+_CHAT = "panels"
+_TASK = "Fix the flux capacitor so the DeLorean can time travel again."
+# The chat's task before _TASK: it has no event rows, so it recorded no output.
+_TASK_BEFORE = "Order a spare flux capacitor."
+_RESULT = "result card body text"
+# A tool name long enough to wrap its panel's header on a phone.
+_LONG_TOOL = "mcp__github-enterprise-server__create-or-update-file-contents-in-repository"
+_TIMEOUT = 30000
 
 
-def _css_selectors(css: str) -> list[str]:
-    """Return every selector in *css* (top-level and inside @media)."""
-    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
-    # Drop @media prologues so their inner rules parse like top-level.
-    css = re.sub(r"@media[^{]*\{", "", css)
-    selectors: list[str] = []
-    for m in re.finditer(r"([^{}]+)\{[^{}]*\}", css):
-        sel = m.group(1).strip()
-        if sel:
-            selectors.append(sel)
-    return selectors
+def _call(name: str, **fields: Any) -> dict[str, Any]:
+    """A ``tool_call`` event of tool *name*."""
+    return {"type": "tool_call", "name": name, **fields}
 
 
-@pytest.mark.parametrize("pattern", FORBIDDEN_SELECTOR_PATTERNS)
-def test_remote_codex_does_not_restyle_event_or_task_panels(
-    pattern: str,
-) -> None:
-    """remote-codex.css must not target event panels (the task panel
-    among them), so they keep main.css's look verbatim."""
-    offenders = [
-        sel
-        for sel in _css_selectors(CODEX_CSS.read_text(encoding="utf-8"))
-        if re.search(pattern, sel)
+def _done(name: str, content: str = "ok", is_error: bool = False) -> dict[str, Any]:
+    """The ``tool_result`` event of tool *name*."""
+    return {"type": "tool_result", "content": content, "is_error": is_error, "tool_name": name}
+
+
+def _transcript(work_dir: str) -> list[dict[str, Any]]:
+    """The events of a finished task that shows one instance of every panel.
+
+    The ``summary`` call folds the two panels before it (the system
+    prompt and the prompt); everything after it stands in the
+    Trajectory panel: a thought and markdown text in one "Thinking"
+    panel, a ``Read`` call that failed (a tool call that stays folded,
+    with its error result), a ``Bash`` call with its output, a system
+    line, a warning, an error, both autocommit lines, a tool call whose
+    long name wraps its header on a phone and a finished /ask answer
+    (its header holds the question).  The result card ends the task.
+    """
+    return [
+        {"type": "task_settings", "settings": {"model": "m", "work_dir": work_dir}},
+        {"type": "system_prompt", "text": "system prompt body"},
+        {"type": "prompt", "text": "prompt body"},
+        _call("summary", description="Recap of the last few steps."),
+        _done("summary"),
+        {"type": "thinking_start"},
+        {"type": "thinking_delta", "text": "Reasoning about panel typography."},
+        {"type": "thinking_end"},
+        {"type": "text_delta",
+         "text": "Plain assistant text with `inline code` and a table.\n\n"
+                 '```python\nprint("x")\n```\n\n| h |\n|---|\n| cell |\n'},
+        {"type": "text_end"},
+        _call("Read", path="media/main.css"),
+        _done("Read", "No such file: media/main.css", is_error=True),
+        _call("Bash", command="ls -la", description="List the media files."),
+        {"type": "system_output", "text": "main.css\n"},
+        _done("Bash", ""),
+        {"type": "system_output", "text": "system output line"},
+        {"type": "warning", "message": "low disk"},
+        {"type": "error", "text": "boom"},
+        {"type": "autocommit_done", "success": True, "message": "Committed 2 files."},
+        {"type": "autocommit_done", "success": False, "message": "Commit failed."},
+        _call(_LONG_TOOL, description="Write the release notes."),
+        _done(_LONG_TOOL),
+        {"type": "ask_answer",
+         "question": "Could you explain the difference between the new scheduling "
+                     "options and the old scheduling options, including the behavior of "
+                     "each on a remote machine?",
+         "text": "The scheduling options differ in scope.", "success": True},
+        {"type": "result", "success": False, "is_continue": True, "summary": _RESULT,
+         "total_tokens": 1200, "cost": "$0.01"},
+        {"type": "task_done", "success": False},
     ]
-    assert not offenders, (
-        f"remote-codex.css must not restyle event panels or the task "
-        f"panel (pattern {pattern!r}); offending selectors: {offenders}"
-    )
 
 
-# Renders one instance of every event-panel type plus the pinned task
-# panel, exactly like a live transcript would.  Everything main.js can
-# render from an output event goes through the PRODUCTION renderer
-# (window._testApi.processEvent -> handleOutputEvent): the summary
-# panel, the warning/error tool-result variants, the autocommit
-# ok/err worktree lines, and the result card.  The remaining panels
-# (thinking, markdown text, bash tool call, nested-agent panel,
-# prompts, merge review, adjacent-task placeholders) are injected as
-# the exact DOM main.js produces for them.
-_INJECT_PAGE_JS = r"""
-(() => {
-  const out = document.getElementById('output');
-  const welcome = document.getElementById('welcome');
-  if (welcome) welcome.style.display = 'none';
-  const app = document.getElementById('app');
-  if (app) app.style.display = '';
-  const loading = document.getElementById('kiss-server-loading');
-  if (loading) loading.style.display = 'none';
+def _persist_transcript(home: Path, task_id: str) -> None:
+    """Store the transcript as the event rows of task *task_id* in the daemon's database."""
+    started = time.time() - 600
+    with contextlib.closing(db_files.connect(home / "history.db")) as db, db:
+        db.executemany(
+            "INSERT INTO events (task_id, seq, event_json, timestamp) VALUES (?, ?, ?, ?)",
+            [(task_id, seq, json.dumps(event), started + 2 * seq)
+             for seq, event in enumerate(_transcript(str(home)))],
+        )
+        db.execute("UPDATE task_history SET has_events = 1 WHERE id = ?", (task_id,))
 
-  if (!window._testApi || typeof window._testApi.processEvent !== 'function') {
-    throw new Error('production output renderer is unavailable');
-  }
-  // The transcript opens with its task panel, exactly as the daemon's
-  // setTaskText + clear pair starts a task.
-  const tabId = window._testApi.getActiveTabId();
-  for (const ev of [
-    {type: 'setTaskText', tabId,
-     text: 'Fix the flux capacitor so the DeLorean can time travel again.'},
-    {type: 'clear', tabId},
-  ]) {
-    window.dispatchEvent(new MessageEvent('message', {data: ev}));
-  }
-  if (!out.querySelector('.task-panel')) {
-    throw new Error('the transcript did not open with its task panel');
-  }
-  // Rendered FIRST so the summary panel adopts no earlier siblings.
-  window._testApi.processEvent({
-    type: 'tool_call',
-    name: 'summary',
-    description: 'Recap of the last few steps.',
-  });
 
-  out.insertAdjacentHTML('beforeend', `
-    <div class="think">Reasoning about panel typography.</div>
-    <div class="ev txt md-body">Plain assistant text with
-      <code>inline code</code> and a table.
-      <pre><code class="hljs language-python">print("x")</code></pre>
-      <table><tr><th>h</th></tr><tr><td>cell</td></tr></table>
-    </div>
-    <div class="ev tc collapsed">
-      <div class="tc-h collapse-header">
-        <span class="collapse-chv">\u25BE</span>Read
-        <span class="collapse-preview">media/main.css</span></div>
-      <div class="tc-b">collapsed body</div>
-    </div>
-    <div class="ev tc tc-bash">
-      <div class="tc-h tc-h-bash collapse-header">
-        <span class="collapse-chv">\u25BE</span>Bash
-        <span class="collapse-preview">ls -la</span></div>
-      <div class="tc-b">
-        <div class="tc-arg"><span class="tc-arg-name">path:</span>
-          <span class="tp">media/main.css</span></div>
-        <pre><code class="language-bash">ls</code></pre>
-      </div>
-      <div class="bash-panel"><div class="bash-panel-content">main.css
-</div></div>
-      <div class="tr"><div class="rl">Result</div>
-        <div class="tr-content">ok</div></div>
-      <div class="panel-time">2.1s</div>
-    </div>
-    <div class="ev sys">system output line</div>
-    <div class="llm-panel">
-      <div class="llm-panel-hdr">Thoughts</div>
-      <div class="ev txt">nested agent text</div>
-    </div>
-    <div class="ev system-prompt">
-      <div class="system-prompt-h">System prompt</div>
-      <div class="system-prompt-body md-body">system prompt body</div>
-    </div>
-    <div class="ev prompt">
-      <div class="prompt-h">Prompt</div>
-      <div class="prompt-body md-body">prompt body</div>
-    </div>
-    <div class="ev merge-info">
-      <div class="merge-info-hdr">\u2731 Reviewing 1 change(s)</div>
-      <div class="merge-info-body">Red = old, Green = new.</div>
-      <div class="merge-file-diff">
-        <div class="merge-file-name">a.py</div>
-        <pre class="merge-ctx">context line</pre>
-        <pre class="merge-hunk"><span class="merge-hunk-label">Hunk
-          1</span>-old\n+new</pre>
-      </div>
-    </div>
-    <div class="adjacent-loader">Loading previous task\u2026</div>
-    <div class="adjacent-task">
-      <div class="adjacent-task-placeholder">No newer task</div>
-    </div>`);
+def _open_transcript(page: Page, phone: bool) -> None:
+    """Open the persisted task from the CHATS list and unfold it, as its reader does.
 
-  // Production-rendered variants: warning / error tool results,
-  // autocommit ok + err worktree lines, and the result card.
-  window._testApi.processEvent({type: 'warning', message: 'low disk'});
-  window._testApi.processEvent({type: 'error', text: 'boom'});
-  window._testApi.processEvent({
-    type: 'autocommit_done', success: true, message: 'Committed 2 files.',
-  });
-  window._testApi.processEvent({
-    type: 'autocommit_done', success: false, message: 'Commit failed.',
-  });
-  // Two open panels whose header wraps on a phone: a tool call with a
-  // long name, and a finished /ask answer (its header holds the question).
-  window._testApi.processEvent({
-    type: 'tool_call',
-    name: 'mcp__github-enterprise-server__create-or-update-file-contents-in-repository',
-    description: 'Write the release notes.',
-  });
-  out.lastElementChild.querySelector('.tc-h').click();
-  window._testApi.processEvent({
-    type: 'ask_answer',
-    question: 'Could you explain the difference between the new scheduling ' +
-      'options and the old scheduling options, including the behavior of ' +
-      'each on a remote machine?',
-    text: 'The scheduling options differ in scope.',
-    success: true,
-  });
-  window._testApi.processEvent({
-    type: 'result',
-    success: false,
-    is_continue: true,
-    summary: 'result card body text',
-    total_tokens: 1200,
-    cost: '$0.01',
-  });
+    The daemon answers every step.  The task opens as its text, a
+    folded Trajectory line and its result; the line's header loads the
+    panels no summary folded, the summary's header the two it folded.
+    The panels whose open cards the probes measure are opened by their
+    headers, and the wheel takes the chat to its end, past the task
+    panel: the panel's copy stands at the chat's top edge.
+    """
+    if phone:
+        # The phone layout keeps the chats in a drawer.
+        page.locator("#menu-btn").click()
+    group = page.locator(f'#history-list .history-chat-group[data-chat-id="{_CHAT}"]')
+    group.locator(".history-chat-header > .history-chat-collapse").click(timeout=_TIMEOUT)
+    group.locator(".sidebar-item").filter(has_text=_TASK).click()
+    output = page.locator("#output")
+    expect(output.locator("> .rc")).to_be_attached(timeout=_TIMEOUT)
+    trajectory = output.locator("> .trajectory")
+    trajectory.locator("> .collapse-header").click()
+    trajectory.locator(".tc-summary > .collapse-header").click(timeout=_TIMEOUT)
+    for panel in (".system-prompt", ".prompt", ".tc-bash"):
+        trajectory.locator(f"{panel} > .collapse-header").click(timeout=_TIMEOUT)
+    trajectory.locator(".tc").filter(has_text=_LONG_TOOL).locator("> .collapse-header").click()
+    output.hover()
+    page.mouse.wheel(0, 10000)
+    expect(page.locator(".sticky-task")).to_be_visible()
 
-  return out.children.length;
-})()
-"""
 
-# Event-panel probes: selector -> probe key.
+def _read_the_task_before(page: Page) -> None:
+    """Scroll past the transcript's top edge and back to its end, as its reader does.
+
+    At the top edge the page asks the daemon for the chat's task before
+    (a row says so while the answer is on its way: ``_WATCH_LOADER_JS``)
+    and splices the answer in above, the reader's place kept: a task
+    that recorded no output, which a line says.  The wheel then takes
+    the reader up to that line, and back to the chat's end.
+    """
+    line = page.locator("#output > .adjacent-task > .adjacent-task-placeholder")
+    page.mouse.wheel(0, -100000)
+    expect(line).to_be_attached(timeout=_TIMEOUT)
+    page.mouse.wheel(0, -100000)
+    expect(line).to_be_in_viewport()
+    page.mouse.wheel(0, 100000)
+    expect(line).not_to_be_in_viewport()
+    expect(page.locator(".sticky-task")).to_be_visible()
+
+
+# Event-panel probes: selector -> probe key.  The assistant's text is
+# the ``.txt`` of its "Thinking" panel.
 PANEL_PROBES = {
     "think": ".think",
-    "txt": ".ev.txt",
-    "txtCode": ".ev.txt code",
-    "txtPre": ".ev.txt pre",
-    "txtPreCode": ".ev.txt pre code",
-    "txtTh": ".ev.txt th",
-    "txtTd": ".ev.txt td",
+    "txt": ".txt.md-body",
+    "txtCode": ".txt code",
+    "txtPre": ".txt pre",
+    "txtPreCode": ".txt pre code",
+    "txtTh": ".txt th",
+    "txtTd": ".txt td",
     "tc": ".ev.tc",
     "tcH": ".tc-h.tc-h-bash",
     "tcB": ".tc-b",
@@ -285,11 +219,6 @@ PANEL_PROBES = {
     "systemPromptBody": ".system-prompt-body",
     "promptH": ".prompt-h",
     "promptBody": ".prompt-body",
-    "mergeInfo": ".ev.merge-info",
-    "mergeInfoHdr": ".merge-info-hdr",
-    "mergeInfoBody": ".merge-info-body",
-    "mergeCtx": ".merge-ctx",
-    "mergeHunk": ".merge-hunk",
     "wtResultOk": ".ev.wt-result-ok",
     "wtResultErr": ".ev.wt-result-err",
     "trWarn": ".ev.tr.warn",
@@ -306,10 +235,11 @@ PANEL_PROBES = {
     "rcH3": ".rc-h h3",
     "rcBody": ".rc-body",
     "rcStatus": ".rc-status",
-    "taskPanel": "#output .task-panel",
-    "taskPanelH": "#output .task-panel-h",
-    "taskPanelText": "#output .task-panel-text",
-    "taskPanelCopy": "#output .task-panel .panel-copy-btn",
+    # The tab's own task panel: the task before brings one of its own, first in #output.
+    "taskPanel": "#output > .task-panel",
+    "taskPanelH": "#output > .task-panel .task-panel-h",
+    "taskPanelText": "#output > .task-panel .task-panel-text",
+    "taskPanelCopy": "#output > .task-panel .panel-copy-btn",
 }
 
 # Style/font/format properties probed on every panel (colors are
@@ -328,22 +258,64 @@ COMPARED_PROPS = [
     "paddingLeft",
 ]
 
+# What is compared of a panel: its computed COMPARED_PROPS, as "prop=value | prop=value".
+_STYLES_OF_JS = (
+    "el => { const cs = getComputedStyle(el); return "
+    + json.dumps(COMPARED_PROPS)
+    + ".map(p => p + '=' + cs[p]).join(' | '); }"
+)
+
+_REMOTE_SHEET_JS = "document.querySelector('link[href*=\"remote-codex.css\"]')"
+
+# The row shown while a neighbouring task loads ("Loading previous
+# task...") leaves the page with the daemon's answer, so its styles are
+# read when the page inserts it: an observer of the document runs
+# before the page handles anything else, the answer included.  Both
+# readings of the probes are taken there, with remote-codex.css and
+# without.  The observer is an init script, in place before the page's
+# own scripts run: the phone page opens on the tab the desktop page
+# left, and a transcript that starts near its top edge asks for the
+# task before as soon as the page has replayed it.
+_WATCH_LOADER_JS = (
+    "(() => { const stylesOf = "
+    + _STYLES_OF_JS
+    + r""";
+  new MutationObserver((records, observer) => {
+    const loader = document.getElementById('adjacent-loader');
+    if (!loader) return;
+    observer.disconnect();
+    const sheet = """
+    + _REMOTE_SHEET_JS
+    + r""";
+    const shown = {on: stylesOf(loader)};
+    sheet.disabled = true;
+    shown.off = stylesOf(loader);
+    sheet.disabled = false;
+    window.__adjacentLoader = shown;
+  }).observe(document, {childList: true, subtree: true});
+})()"""
+)
+
 _PROBE_STYLES_JS = (
     "(() => { const probes = "
     + json.dumps(PANEL_PROBES)
-    + "; const props = "
-    + json.dumps(COMPARED_PROPS)
+    + "; const stylesOf = "
+    + _STYLES_OF_JS
+    + "; const sheet = "
+    + _REMOTE_SHEET_JS
     + r""";
+  // The loading row as the page showed it (_WATCH_LOADER_JS), read as this probe is.
+  const loaderShown = (window.__adjacentLoader || {})[sheet.disabled ? 'off' : 'on'];
   const styles = {};
   for (const key of Object.keys(probes)) {
     const el = document.querySelector(probes[key]);
-    if (!el) { styles[key] = 'MISSING'; continue; }
-    const cs = getComputedStyle(el);
-    styles[key] = props.map(p => p + '=' + cs[p]).join(' | ');
+    if (el) styles[key] = stylesOf(el);
+    else styles[key] = (key === 'adjacentLoader' && loaderShown) || 'MISSING';
   }
   const out = document.getElementById('output');
-  const tp = out.querySelector('.task-panel');
-  const tc = document.querySelector('.ev.tc');
+  const tp = out.querySelector(':scope > .task-panel');
+  // The chat column's first event after the bubble: the Trajectory panel.
+  const tc = out.querySelector(':scope > .ev:not(.task-panel)');
   const outRect = out.getBoundingClientRect();
   const tpRect = tp.getBoundingClientRect();
   const tcRect = tc.getBoundingClientRect();
@@ -370,38 +342,57 @@ _PROBE_STYLES_JS = (
   tp.classList.remove('collapsed');
   // Every open panel that shows a card (main.css: the panel's ::before):
   // where the card starts and where the header ends with its margin,
-  // both from the panel's top, and whether the header wraps.
+  // both from the panel's top, whether the header's text wraps (its
+  // lines, without the padding that makes the row a touch target), its
+  // fill and the line on each of its four sides.
   const cards = Array.from(out.querySelectorAll(
     ':is(.tc, .system-prompt, .prompt, .ask-answer):not(.collapsed)'
   )).map(panel => {
     const header = panel.firstElementChild;
     const headerStyle = getComputedStyle(header);
     const headerRect = header.getBoundingClientRect();
+    const card = getComputedStyle(panel, '::before');
     return {
       panel: panel.className,
-      cardTop: parseFloat(getComputedStyle(panel, '::before').top),
+      cardTop: parseFloat(card.top),
+      fill: card.backgroundColor,
+      frame: ['top', 'right', 'bottom', 'left'].map(side => [
+        card.getPropertyValue('border-' + side + '-width'),
+        card.getPropertyValue('border-' + side + '-style'),
+        card.getPropertyValue('border-' + side + '-color'),
+      ]),
       headerEnd: headerRect.bottom - panel.getBoundingClientRect().top +
         parseFloat(headerStyle.marginBottom),
-      wrapped: headerRect.height > 1.5 * parseFloat(headerStyle.lineHeight),
+      wrapped: headerRect.height - parseFloat(headerStyle.paddingTop) -
+        parseFloat(headerStyle.paddingBottom) > 1.5 * parseFloat(headerStyle.lineHeight),
     };
   });
   // The hairline round the user's bubble and round its copy held at
   // the chat's top edge (.sticky-task, on screen: the transcript is
-  // scrolled past the panel), beside a box with a line of the panel
+  // scrolled past the panel), beside a box with a line of the glass
   // border colour on its four sides.
   const border = el => {
     const cs = getComputedStyle(el);
     return [cs.borderWidth, cs.borderStyle, cs.borderColor, cs.outlineStyle];
   };
   const line = document.createElement('div');
-  line.style.border = '1px solid var(--border)';
+  line.style.border = '1px solid var(--glass-border)';
   document.body.appendChild(line);
   const hairline = border(line);
+  const lineTop = getComputedStyle(line);
+  const topHairline = [lineTop.borderTopWidth, lineTop.borderTopStyle, lineTop.borderTopColor];
+  line.style.border = '';
+  line.style.background = 'var(--panel-tint)';
+  const panelTint = getComputedStyle(line).backgroundColor;
   line.remove();
   return {
     styles,
     cards,
     hairline,
+    panelTint,
+    topHairline,
+    resultTopBorder: (cs => [cs.borderTopWidth, cs.borderTopStyle, cs.borderTopColor])(
+      getComputedStyle(document.querySelector('#output .ev.rc'))),
     taskPanelBorder: border(tp),
     stickyTaskBorder: border(document.querySelector('.sticky-task')),
     taskPanelCollapsedTextDisplay: collapsedTextDisplay,
@@ -421,51 +412,6 @@ _PROBE_STYLES_JS = (
   };
 })()"""
 )
-
-
-def _start_remote_server(
-    tmp_path: Path,
-    ready: threading.Event,
-    done: threading.Event,
-    state: dict[str, object],
-) -> None:
-    """Run the production RemoteAccessServer until *done* is set."""
-    from kiss.server.web_server import RemoteAccessServer
-    from kiss.tests.local_ws import _generate_self_signed_cert
-
-    certfile = tmp_path / "cert.pem"
-    keyfile = tmp_path / "key.pem"
-    _generate_self_signed_cert(certfile, keyfile)
-
-    async def scenario() -> None:
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=0,
-            work_dir=str(tmp_path),
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=tmp_path / "remote-url.json",
-            local_endpoint_file=tmp_path / "sorcar-local.json",
-        )
-        started = False
-        try:
-            await server.start_async()
-            started = True
-            assert server._ws_server is not None
-            state["port"] = next(
-                iter(server._ws_server.sockets)
-            ).getsockname()[1]
-            ready.set()
-            while not done.is_set():
-                await asyncio.sleep(0.02)
-        except BaseException as exc:  # pragma: no cover - defensive
-            state["error"] = exc
-            ready.set()
-        finally:
-            if started:
-                await server.stop_async()
-
-    asyncio.run(scenario())
 
 
 class _PageDiagnostics:
@@ -543,18 +489,21 @@ def _load_page(page: Page, url: str) -> None:
 
 
 def _capture_page(
-    page: Page, url: str, screenshot: Path
+    page: Page, url: str, screenshot: Path, phone: bool
 ) -> dict[str, Any]:
-    """Load *url*, inject the transcript, screenshot, return probes."""
+    """Load *url*, open the persisted transcript, screenshot, return probes."""
+    diag = _PageDiagnostics()
+    page.on("pageerror", diag.on_page_error)
+    page.add_init_script(_WATCH_LOADER_JS)
     _load_page(page, url)
-    count = page.evaluate(_INJECT_PAGE_JS)
-    assert count >= 16, "transcript injection failed"
-    page.wait_for_selector(".rc", state="attached")
-    # The chat followed the transcript past its task panel: the panel's
-    # copy stands at the chat's top edge.
-    page.wait_for_selector(".sticky-task", state="visible")
+    _open_transcript(page, phone)
+    _read_the_task_before(page)
+    assert not diag.page_errors, f"the page's scripts threw: {diag.page_errors}"
     page.screenshot(path=str(screenshot), full_page=False)
     probes: dict[str, Any] = page.evaluate(_PROBE_STYLES_JS)
+    # The same probes with remote-codex.css switched off: main.css's own look.
+    page.evaluate(_REMOTE_SHEET_JS + ".disabled = true")
+    probes["mainCssStyles"] = page.evaluate(_PROBE_STYLES_JS)["styles"]
     return probes
 
 
@@ -582,6 +531,19 @@ def _assert_probes(probes: dict[str, Any], label: str) -> None:
             if not re.search(rf"(?:^|\| ){re.escape(key)}=[^|]+", styles[k])
         )
         assert not blank, f"[{label}] {key} not computed for: {blank}"
+    # remote-codex.css restyles the page chrome only: every panel computes
+    # the same fonts, borders and padding without it.
+    restyled = {
+        k: (styles[k], probes["mainCssStyles"][k])
+        for k in PANEL_PROBES
+        if styles[k] != probes["mainCssStyles"][k]
+    }
+    assert not restyled, f"[{label}] remote-codex.css restyles panels: {restyled}"
+    # The result's status line is a quiet medium-weight line, set by its
+    # class (an inline style would beat every stylesheet).
+    assert re.search(r"(?:^|\| )fontWeight=500(?: |$)", styles["rcStatus"]), (
+        f"[{label}] the status line is not medium weight: {styles['rcStatus']}"
+    )
     # main.css: folding the task panel hides its text; unfolded, the text
     # scrolls inside a 60vh cap (540px of the 900px-high viewports here).
     assert probes["taskPanelCollapsedTextDisplay"] == "none", (
@@ -604,10 +566,16 @@ def _assert_probes(probes: dict[str, Any], label: str) -> None:
         f"({probes['taskPanelGapRight']:.1f}px off)"
     )
     # main.css: the bubble and its copy at the chat's top edge draw one
-    # hairline, 1px of the panel border colour, and no outline.
+    # hairline, 1px of the glass border colour, and no outline.
     assert probes["taskPanelBorder"] == probes["stickyTaskBorder"] == probes["hairline"], (
         f"[{label}] the task panel and its sticky copy draw the 1px hairline: "
         f"{probes['taskPanelBorder']}, {probes['stickyTaskBorder']}, {probes['hairline']}"
+    )
+    # main.css: the result is a card framed by the same hairline; its
+    # top edge sets it off from the tool lines above it.
+    assert probes["resultTopBorder"] == probes["topHairline"], (
+        f"[{label}] the result's top border is the 1px hairline: "
+        f"{probes['resultTopBorder']}, expected {probes['topHairline']}"
     )
     # Every other event runs the column's full width from its left edge.
     assert abs(float(probes["eventWidthShare"]) - 1) <= 0.01, (
@@ -624,6 +592,17 @@ def _assert_probes(probes: dict[str, Any], label: str) -> None:
         card for card in probes["cards"] if abs(card["cardTop"] - card["headerEnd"]) > 0.5
     ]
     assert not overlapped, f"[{label}] cards that do not start under their header: {overlapped}"
+    # main.css: the card is a fill of the shared panel tint, framed by
+    # the same hairline on its four sides.
+    unlike = [
+        card
+        for card in probes["cards"]
+        if card["fill"] != probes["panelTint"] or card["frame"] != [probes["topHairline"]] * 4
+    ]
+    assert probes["cards"] and not unlike, (
+        f"[{label}] cards not a fill of {probes['panelTint']} framed by "
+        f"{probes['topHairline']}: {unlike}"
+    )
 
 
 @pytest.mark.timeout(240)
@@ -635,23 +614,17 @@ def test_live_remote_panels_render(tmp_path: Path) -> None:
     shot_dir = Path(os.environ.get("KISS_PANEL_SHOT_DIR", str(tmp_path)))
     shot_dir.mkdir(parents=True, exist_ok=True)
 
-    rem_ready = threading.Event()
-    rem_done = threading.Event()
-    rem_state: dict[str, object] = {}
-    rem_thread = threading.Thread(
-        target=_start_remote_server,
-        args=(tmp_path, rem_ready, rem_done, rem_state),
-        daemon=True,
+    home = tmp_path / "daemon"
+    daemon = start_remote_daemon(
+        home, scheduler=False, env={"HOME": str(home), "KISS_SINGULARITY": "0"},
+        seed=[
+            {"chat_id": _CHAT, "task": _TASK_BEFORE, "timestamp": time.time() - 3600},
+            {"chat_id": _CHAT, "task": _TASK, "result": _RESULT},
+        ],
     )
-    rem_thread.start()
-
+    probes: dict[str, dict[str, Any]] = {}
     try:
-        assert rem_ready.wait(30), "RemoteAccessServer failed to start"
-        err = rem_state.get("error")
-        if isinstance(err, BaseException):
-            raise AssertionError("remote server startup failed") from err
-
-        probes: dict[str, dict[str, Any]] = {}
+        _persist_transcript(home, daemon.task_ids[f"{_CHAT}/{_TASK}"])
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--ignore-certificate-errors"])
             try:
@@ -663,19 +636,15 @@ def test_live_remote_panels_render(tmp_path: Path) -> None:
                     )
                     probes[label] = _capture_page(
                         page,
-                        f"https://127.0.0.1:{rem_state['port']}/",
+                        daemon.url,
                         shot_dir / f"remote-panels-{label}.png",
+                        phone=label == "mobile",
                     )
                     page.close()
             finally:
                 browser.close()
     finally:
-        rem_done.set()
-        rem_thread.join(timeout=30)
-    assert not rem_thread.is_alive(), "RemoteAccessServer failed to stop"
-    err = rem_state.get("error")
-    if isinstance(err, BaseException):
-        raise AssertionError("remote server thread failed") from err
+        daemon.stop()
 
     for label in VIEWPORTS:
         _assert_probes(probes[label], label)
@@ -693,8 +662,13 @@ def test_live_remote_panels_render(tmp_path: Path) -> None:
     assert desktop["taskPanelCopyOpacity"] == "0", desktop
     # The phone covers the card under a wrapped header: the long tool
     # name and the /ask question both take more than one line there.
-    wrapped = {card["panel"].split()[1] for card in mobile["cards"] if card["wrapped"]}
-    assert wrapped == {"tc", "ask-answer"}, mobile["cards"]
+    # The panel's own classes, without the ones every unfolded panel has.
+    wrapped = {
+        re.sub(r" (?:collapsible|copyable|user-pinned)\b", "", card["panel"])
+        for card in mobile["cards"]
+        if card["wrapped"]
+    }
+    assert wrapped == {"ev tc", "ev ask-answer"}, mobile["cards"]
 
 
 # --------------------------------------------------------------------------

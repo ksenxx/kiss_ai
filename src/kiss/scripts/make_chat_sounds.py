@@ -37,6 +37,15 @@ from pathlib import Path
 from typing import Any
 
 from kiss.core import singularity
+from kiss.core.utils import atomic_write_bytes
+
+if __name__ == "__main__":
+    # Run as the module of this name, which the private sounds import
+    # while it loads: run as __main__ as well, it would be loaded twice,
+    # and their clips made twice.
+    import kiss.scripts.make_chat_sounds
+
+    sys.exit(kiss.scripts.make_chat_sounds.main())
 
 RATE = 44100
 MEDIA = Path(__file__).resolve().parents[1] / "webapp" / "media"
@@ -291,10 +300,7 @@ def main() -> int:
         encoder.set_channels(1)
         encoder.set_quality(2)
         data = bytes(encoder.encode(pcm.tobytes())) + bytes(encoder.flush())
-        out.write_bytes(data)
+        # Not truncated in place: the web server may be serving this clip now.
+        atomic_write_bytes(out, data, create_mode=0o666)
         print(f"wrote {out} ({len(data)} bytes, {len(pcm) / RATE:.2f} s)")
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

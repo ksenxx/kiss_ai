@@ -23,82 +23,49 @@ const {
   toggleOf,
   resizerAfter,
   sections,
-  foldable,
   assertExpanded,
   bodyLayout,
   assertResizer,
-  hideGlobalSections,
-  tabsOf,
-  assertTabPicked,
 } = require('./metaPanelSections_helpers');
 
-const {test, report} = makeRunner();
+const {test, report} = makeRunner({windows: pages});
+const APPS_HEIGHT = 'kiss-meta-section-h:meta-launcher-section';
+const RECS_HEIGHT = 'kiss-meta-section-h:meta-recommendations';
 
 async function main() {
-  await test('remote webapp: every section starts expanded, the Recommendations one hidden', () => {
+  await test('Apps and Recommendations start visible and expanded with a 3:1 split', () => {
     const {win} = makePage();
-    // Machines opens the panel, before the workspace's section: the
-    // panel has no Task Info section, which is a line of the chat.
     assert.deepStrictEqual(
       sections(win).map(section => section.id),
-      [
-        'meta-users',
-        'meta-explorer',
-        'meta-skills',
-        'meta-apps',
-        'meta-recommendations',
-      ],
+      ['meta-launcher-section', 'meta-recommendations'],
     );
-    const [machines, explorer, skills, apps, recommendations] = sections(win);
-    // One separator a section, each after its own (below): the one
-    // that stood under Task Info left with it.
-    assert.strictEqual(
-      win.document.querySelectorAll('#meta-panel > .meta-section-resizer')
-        .length,
-      sections(win).length,
-    );
-    // A tabbed section is headed by the names of its tabs, and keeps
-    // the id it had as the section of its first one.  The count of
-    // uncommitted files in the first header is empty until a git
-    // status.
-    assert.strictEqual(toggleOf(machines).textContent, 'Machines');
-    assert.strictEqual(
-      toggleOf(skills).textContent,
-      'Skills · Extensions · Plugins',
-    );
-    // The section and the separator under it are named after the
-    // header.
-    for (const [section, title] of [
-      [explorer, 'Apps · Explorer · Source Control'],
-      [apps, 'Connectors · Schedule · Spend'],
+    const [apps, recommendations] = sections(win);
+    const panel = el(win, 'meta-panel');
+    assert.strictEqual(panel.querySelectorAll('.meta-section-resizer').length, 2);
+    assert.strictEqual(panel.querySelector('[role="tablist"]'), null);
+    for (const [section, title, bodyId, share] of [
+      [apps, 'Apps', 'meta-launcher', 3],
+      [recommendations, 'Recommendations', 'meta-recommendations-body', 1],
     ]) {
-      assert.strictEqual(toggleOf(section).textContent, title);
+      assert.strictEqual(section.hidden, false, title + ' is visible at boot');
+      assertExpanded(section, true);
+      const toggle = toggleOf(section);
+      const resizer = resizerAfter(section);
+      assert.strictEqual(section.firstElementChild.firstElementChild, toggle);
+      assert.strictEqual(toggle.textContent, title);
       assert.strictEqual(section.getAttribute('aria-label'), title);
       assert.strictEqual(
-        resizerAfter(section).getAttribute('aria-label'),
+        resizer.getAttribute('aria-label'),
         'Resize the ' + title + ' section',
       );
+      for (const control of [toggle, resizer])
+        assert.strictEqual(control.getAttribute('aria-controls'), bodyId);
+      const body = el(win, bodyId);
+      assert.strictEqual(section.querySelector('.meta-section-body'), body);
+      assert.strictEqual(bodyLayout(body), share);
     }
-    // Recommendations is pinned to the strip: its chevron is the first
-    // control of the section (its top left) and names the body it
-    // folds.  The section is hidden until its machine has answered.
-    assert.strictEqual(toggleOf(recommendations).textContent, 'Recommendations');
-    assert.strictEqual(
-      recommendations.firstElementChild.firstElementChild,
-      toggleOf(recommendations),
-    );
-    for (const control of [
-      toggleOf(recommendations),
-      resizerAfter(recommendations),
-    ])
-      assert.strictEqual(
-        control.getAttribute('aria-controls'),
-        'meta-recommendations-body',
-      );
-    assert.strictEqual(recommendations.hidden, true, 'no reply: hidden');
-    assert.strictEqual(machines.hidden, false, 'Machines is always there');
-    assert.deepStrictEqual(foldable(win), sections(win).slice(0, -1));
-    for (const section of sections(win)) assertExpanded(section, true);
+    assertResizer(resizerAfter(apps), 'handle');
+    assertResizer(resizerAfter(recommendations), 'hidden');
     // The task's progress is no section either: it is the first thing
     // in the body of the chat's Task Info line, over the list of the
     // task's properties, and has its refresh button.  The line is no
@@ -133,134 +100,59 @@ async function main() {
     );
     assert.ok(!progress.classList.contains('visible'), 'no task: no progress');
     assert.strictEqual(refresh.hidden, true, 'no task: no refresh button');
-    // The workspace section (Apps · Explorer · Source Control) is
-    // shown.
-    assert.strictEqual(explorer.hidden, false, 'the workspace views shown');
-    // Nothing is dragged: every expanded body that folds takes an
-    // equal share.  The pinned body is sized by main.css alone.
-    // The Machines section has no tabs: its one body is named by the
-    // toggle and the separator, and takes the section's share.
-    for (const control of [toggleOf(machines), resizerAfter(machines)])
-      assert.strictEqual(
-        control.getAttribute('aria-controls'),
-        'meta-machines-pane',
-      );
-    assert.strictEqual(tabsOf(machines).length, 0);
-    assert.strictEqual(bodyLayout(el(win, 'meta-machines-pane')), 'equal');
-    // The Skills · Extensions · Plugins body, which its three panes
-    // share, scrolls under its tab strip and its search row, which
-    // keep their own height.
-    assert.strictEqual(
-      toggleOf(skills).getAttribute('aria-controls'),
-      'meta-skills-body',
-    );
-    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), 'equal');
-    // The panes of the other two tabbed sections have a body each,
-    // all named by the toggle and the separator; the one of the pane
-    // on show, the first tab's, takes the section's share.
-    for (const [section, bodies] of [
-      [explorer, ['meta-launcher', 'explorer-tree', 'scm-body']],
-      [apps, ['meta-apps-list', 'meta-schedule-body', 'meta-spend-body']],
-    ]) {
-      for (const control of [toggleOf(section), resizerAfter(section)])
-        assert.strictEqual(
-          control.getAttribute('aria-controls'),
-          bodies.join(' '),
-        );
-      assert.strictEqual(bodyLayout(el(win, bodies[0])), 'equal');
-      for (const id of bodies.slice(1))
-        assert.strictEqual(el(win, id).style.flex, '', id + ' is not on show');
-    }
-    // In every tabbed section the first tab is the picked one, and a
-    // pane is a tabpanel labelled by its tab.
-    for (const section of [explorer, skills, apps]) {
-      const tabs = tabsOf(section);
-      assertTabPicked(win, tabs[0]);
-      assert.strictEqual(tabs[0].parentElement.getAttribute('role'), 'tablist');
-      for (const tab of tabs) {
-        const pane = el(win, tab.getAttribute('aria-controls'));
-        assert.strictEqual(tab.getAttribute('role'), 'tab');
-        assert.strictEqual(pane.getAttribute('role'), 'tabpanel');
-        assert.strictEqual(pane.getAttribute('aria-labelledby'), tab.id);
-      }
-    }
-    assert.deepStrictEqual(
-      [explorer, skills, apps].map(section =>
-        tabsOf(section).map(tab => tab.textContent),
-      ),
-      [
-        ['Apps', 'Explorer', 'Source Control'],
-        ['Skills', 'Extensions', 'Plugins'],
-        ['Connectors', 'Schedule', 'Spend'],
-      ],
-    );
-    assert.strictEqual(el(win, 'meta-recommendations-body').style.flex, '');
-    assertResizer(resizerAfter(explorer), 'handle');
-    assertResizer(resizerAfter(machines), 'handle');
-    assertResizer(resizerAfter(skills), 'handle');
-    // Nothing shown follows Connectors · Schedule · Spend until
-    // the machine has answered for Recommendations.
-    assertResizer(resizerAfter(apps), 'hidden');
-    assertResizer(resizerAfter(recommendations), 'hidden');
-    // The reply brings the pinned section on show: Connectors · Schedule
-    // · Spend, the last that shares, has no handle under it, and no
-    // separator follows Recommendations, the last shown section.
+    // A response fills the existing body without changing the split.
     send(win, {
       type: 'recommendations',
       generatedAt: 1,
       tasks: ['Fix the parser'],
     });
     assert.strictEqual(recommendations.hidden, false);
-    assert.strictEqual(el(win, 'meta-recommendations-body').style.flex, '');
-    assertResizer(resizerAfter(apps), 'static');
+    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), 3);
+    assert.strictEqual(bodyLayout(el(win, 'meta-recommendations-body')), 1);
+    assertResizer(resizerAfter(apps), 'handle');
     assertResizer(resizerAfter(recommendations), 'hidden');
   });
 
-  await test('remote webapp: a stored collapse state and height are restored at boot', () => {
+  await test('a stored fold and height are restored; the last open body always fills', () => {
     const {win} = makePage({
       storage: {
-        'kiss-meta-section-collapsed:meta-explorer': '1',
-        'kiss-meta-section-h:meta-users': '123',
-        'kiss-meta-section-h:meta-explorer': 'junk',
+        'kiss-meta-section-collapsed:meta-recommendations': '1',
+        [APPS_HEIGHT]: '123',
+        [RECS_HEIGHT]: '234',
       },
     });
-    const machines = el(win, 'meta-users');
-    const explorer = el(win, 'meta-explorer');
-    assertExpanded(machines, true);
-    assertExpanded(explorer, false);
-    // Machines is not the last expanded section (Skills · Extensions ·
-    // Plugins and Connectors · Schedule · Spend follow), so its stored
-    // height applies.
-    assert.strictEqual(bodyLayout(el(win, 'meta-machines-pane')), '123px');
-    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), 'equal');
-    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
-    // The collapsed workspace section, opened by a click, folds
-    // Machines (one section at a time) and keeps an equal share ('junk'
-    // is no stored height) for the pane it opens on, the Apps grid.
-    click(win, toggleOf(explorer));
-    assertExpanded(explorer, true);
-    assertExpanded(machines, false);
-    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), 'equal');
-    assertResizer(resizerAfter(machines), 'static');
-    // A static separator ignores a double-click: the stored height stays.
-    resizerAfter(machines).dispatchEvent(
+    const [apps, recs] = sections(win);
+    assertExpanded(apps, true);
+    assertExpanded(recs, false);
+    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), 3);
+    assertResizer(resizerAfter(apps), 'static');
+    // Apps temporarily fills the column. A double-click on the static
+    // separator cannot clear its stored height.
+    resizerAfter(apps).dispatchEvent(
       new win.MouseEvent('dblclick', {bubbles: true}),
     );
-    assert.strictEqual(
-      win.localStorage.getItem('kiss-meta-section-h:meta-users'),
-      '123',
-    );
+    assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), '123');
+    click(win, toggleOf(recs));
+    assertExpanded(recs, true);
+    assertExpanded(apps, true);
+    assertResizer(resizerAfter(apps), 'handle');
+    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), '123px');
+    assert.strictEqual(bodyLayout(el(win, 'meta-recommendations-body')), 1);
+
+    // A malformed value must be ignored even on the first body, where
+    // a valid one would apply.
+    const invalid = makePage({storage: {[APPS_HEIGHT]: 'junk'}}).win;
+    assert.strictEqual(bodyLayout(el(invalid, 'meta-launcher')), 3);
   });
 
   await test('remote webapp: arrow keys, double-click and pointer drag on the separator', async () => {
-    // Each sharing body is laid out 200px tall, so a move shows.
-    const wv = makePage({bodyHeight: 200});
-    const win = wv.win;
-    // Only Skills · Extensions · Plugins is left in the stack.
-    await hideGlobalSections(win);
-    const r = resizerAfter(el(win, 'meta-skills'));
-    const body = el(win, 'meta-skills-body');
-    const HK = 'kiss-meta-section-h:meta-skills';
+    const {win} = makePage({bodyHeight: 200});
+    const [apps, recs] = sections(win);
+    const r = resizerAfter(apps);
+    const body = el(win, 'meta-launcher');
+    recs.hidden = true;
+    await flushMicrotasks();
+    assertResizer(r, 'hidden');
 
     // Hidden / static separators ignore every input.
     key(win, r, 'ArrowDown');
@@ -268,11 +160,10 @@ async function main() {
     pointer(win, r, 'pointermove', {clientY: 40});
     pointer(win, r, 'pointerup');
     r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
-    assert.strictEqual(win.localStorage.getItem(HK), null);
+    assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), null);
 
-    // Connectors · Schedule · Spend back under it: the separator
-    // between the two is a handle.
-    el(win, 'meta-apps').hidden = false;
+    // Showing Recommendations turns the Apps divider back into a handle.
+    recs.hidden = false;
     await flushMicrotasks();
     assertResizer(r, 'handle');
 
@@ -281,33 +172,32 @@ async function main() {
     // other keys are ignored.  (key() returns false when the page
     // consumed the key.)
     assert.strictEqual(key(win, r, 'Tab'), true, 'Tab keeps its default');
-    assert.strictEqual(win.localStorage.getItem(HK), null);
+    assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), null);
     assert.strictEqual(
       key(win, r, 'ArrowDown'),
       false,
       'the arrow is consumed',
     );
-    assert.strictEqual(win.localStorage.getItem(HK), '216');
+    assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), '216');
     assert.strictEqual(bodyLayout(body), '216px');
-    // The last expanded body below a dragged one still fills (the
-    // body of the pane the section below shows, the connectors' list).
-    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
+    // Recommendations, last, still fills the remaining height.
+    assert.strictEqual(bodyLayout(el(win, 'meta-recommendations-body')), 1);
     assert.strictEqual(r.getAttribute('aria-valuenow'), '216');
     assert.strictEqual(r.getAttribute('aria-valuemax'), '400');
     assert.strictEqual(key(win, r, 'ArrowUp'), false, 'the arrow is consumed');
-    assert.strictEqual(win.localStorage.getItem(HK), '200');
+    assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), '200');
     assert.strictEqual(bodyLayout(body), '200px');
     assert.strictEqual(r.getAttribute('aria-valuenow'), '200');
 
-    // Double-click restores the equal share.
+    // Double-click restores the default three-to-one split.
     r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
-    assert.strictEqual(win.localStorage.getItem(HK), null);
-    assert.strictEqual(bodyLayout(body), 'equal');
+    assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), null);
+    assert.strictEqual(bodyLayout(body), 3);
 
     // A pointer drag: the body class marks the drag, moves resize,
     // release ends it; a move without a press does nothing.
     pointer(win, r, 'pointermove', {clientY: 40});
-    assert.strictEqual(bodyLayout(body), 'equal');
+    assert.strictEqual(bodyLayout(body), 3);
     pointer(win, r, 'pointerdown', {button: 2});
     assert.ok(
       !win.document.body.classList.contains('meta-section-resizing'),
@@ -321,90 +211,137 @@ async function main() {
     assert.deepStrictEqual(captured, [7], 'the drag captures its pointer');
     assert.ok(win.document.body.classList.contains('meta-section-resizing'));
     // 40px down from the press: the body is 40px taller.
-    pointer(win, r, 'pointermove', {clientY: 140});
+    const mine = {pointerId: 7};
+    pointer(win, r, 'pointermove', {...mine, clientY: 140});
     assert.strictEqual(bodyLayout(body), '240px');
     assert.strictEqual(r.getAttribute('aria-valuenow'), '240');
+    // Another finger neither starts a drag of its own, moves the
+    // boundary, nor ends the drag.
+    const other = {pointerId: 8};
+    pointer(win, r, 'pointerdown', {...other, clientY: 0});
+    pointer(win, r, 'pointermove', {...other, clientY: 175});
+    pointer(win, r, 'pointerup', other);
+    assert.strictEqual(
+      bodyLayout(body),
+      '240px',
+      'another pointer moved the boundary',
+    );
+    assert.ok(win.document.body.classList.contains('meta-section-resizing'));
     // The drag is clamped: going down at the 400px the two bodies have
     // between them, going up at 0px.
-    pointer(win, r, 'pointermove', {clientY: 1000});
+    pointer(win, r, 'pointermove', {...mine, clientY: 1000});
     assert.strictEqual(bodyLayout(body), '400px');
-    pointer(win, r, 'pointermove', {clientY: -1000});
+    pointer(win, r, 'pointermove', {...mine, clientY: -1000});
     assert.strictEqual(bodyLayout(body), '0px');
     // Released 40px below the press: that height is the one kept.
-    pointer(win, r, 'pointermove', {clientY: 140});
-    pointer(win, r, 'pointerup');
+    pointer(win, r, 'pointermove', {...mine, clientY: 140});
+    pointer(win, r, 'pointerup', mine);
     assert.ok(!win.document.body.classList.contains('meta-section-resizing'));
-    pointer(win, r, 'pointerup');
-    assert.strictEqual(win.localStorage.getItem(HK), '240');
-    // pointercancel ends a drag too.
+    pointer(win, r, 'pointerup', mine);
+    assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), '240');
+    // pointercancel ends a drag too, and so does a lost capture: a
+    // hover after it resizes nothing.
     pointer(win, r, 'pointerdown');
     pointer(win, r, 'pointercancel');
     assert.ok(!win.document.body.classList.contains('meta-section-resizing'));
+    pointer(win, r, 'pointerdown', {...mine, clientY: 100});
+    pointer(win, r, 'lostpointercapture', mine);
+    assert.ok(!win.document.body.classList.contains('meta-section-resizing'));
+    pointer(win, r, 'pointermove', {...mine, clientY: 177});
+    assert.strictEqual(
+      win.localStorage.getItem(APPS_HEIGHT),
+      '240',
+      'a lost capture left the drag on',
+    );
     // A move after the drag ended resizes nothing.
     r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
     pointer(win, r, 'pointermove', {clientY: 40});
-    assert.strictEqual(bodyLayout(body), 'equal');
+    assert.strictEqual(bodyLayout(body), 3);
   });
 
-  await test('a drag pins the expanded bodies above the moved boundary, and only those', () => {
-    const HK = 'kiss-meta-section-h:';
-    // No task: Machines, Apps · Explorer · Source Control, Skills ·
-    // Extensions · Plugins, Connectors · Schedule · Spend and a section
-    // added under them (Extra) share the panel equally, each body laid
-    // out 200px tall.
-    let win = makePage({bodyHeight: 200, extraSection: true}).win;
-    const r = resizerAfter(el(win, 'meta-apps'));
+  await test('a fold during a drag clamps the saved height to the visible body', () => {
+    const {win} = makePage({bodyHeight: 200});
+    const [apps, recs] = sections(win);
+    const r = resizerAfter(apps);
+    pointer(win, r, 'pointerdown', {clientY: 100});
+    // With Recommendations folded, Apps fills the column. Its measured
+    // height, not the pointer's requested 240px, becomes the new limit.
+    click(win, toggleOf(recs));
+    pointer(win, r, 'pointermove', {clientY: 140});
+    assert.strictEqual(r.getAttribute('aria-valuenow'), '200');
+    assert.strictEqual(r.getAttribute('aria-valuemax'), '200');
+    click(win, toggleOf(recs));
+    pointer(win, r, 'pointermove', {clientY: 150});
+    pointer(win, r, 'pointerup');
+    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), '200px');
+    assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), '200');
+  });
+
+  await test('a drag pins only the expanded, unfixed bodies above the boundary', async () => {
+    // With Extra below Recommendations, drag the second separator. The
+    // Apps body above it stays where it was; Extra still fills the rest.
+    const {win} = makePage({bodyHeight: 200, extraSection: true});
+    const r = resizerAfter(el(win, 'meta-recommendations'));
     assertResizer(r, 'handle');
-    // Dragging the boundary under Connectors · Schedule · Spend 40px
-    // down pins Machines and Skills · Extensions · Plugins at the height
-    // they have and fixes Connectors · Schedule · Spend 40px taller;
-    // Extra, last, fills.  A hidden section above (Apps · Explorer ·
-    // Source Control here) is not pinned.
-    el(win, 'meta-explorer').hidden = true;
     pointer(win, r, 'pointerdown');
     pointer(win, r, 'pointermove', {clientY: 40});
     pointer(win, r, 'pointerup');
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-users'), '200');
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-skills'), '200');
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-apps'), '240');
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-explorer'), null);
-    assert.strictEqual(bodyLayout(el(win, 'meta-machines-pane')), '200px');
-    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), '200px');
-    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), '240px');
-    assert.strictEqual(bodyLayout(el(win, 'meta-extra-body')), 'equal');
-    // Double-click returns Connectors · Schedule · Spend to an equal
-    // share; the pinned bodies above keep their heights.
+    assert.strictEqual(win.localStorage.getItem(APPS_HEIGHT), '200');
+    assert.strictEqual(win.localStorage.getItem(RECS_HEIGHT), '240');
+    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), '200px');
+    assert.strictEqual(
+      bodyLayout(el(win, 'meta-recommendations-body')),
+      '240px',
+    );
+    assert.strictEqual(bodyLayout(el(win, 'meta-extra-body')), 1);
+    // Restoring Recommendations to its share leaves Apps fixed.
     r.dispatchEvent(new win.MouseEvent('dblclick', {bubbles: true}));
-    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
-    assert.strictEqual(bodyLayout(el(win, 'meta-machines-pane')), '200px');
-    assert.strictEqual(bodyLayout(el(win, 'meta-skills-body')), '200px');
+    assert.strictEqual(bodyLayout(el(win, 'meta-recommendations-body')), 1);
+    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), '200px');
 
-    // A body above that already has a dragged height keeps it (jsdom
-    // has no layout: every rect is 0, so the clamp of the workspace's
-    // section lands on 0).
-    win = makePage({
-      storage: {[HK + 'meta-users']: '123'},
+    // One drag at a time in the panel: while a finger drags this
+    // boundary, a press of another finger on the separator above starts
+    // nothing, and neither finger moves that boundary; leaving the
+    // window ends the drag.
+    const above = resizerAfter(el(win, 'meta-launcher-section'));
+    assertResizer(above, 'handle');
+    pointer(win, r, 'pointerdown', {pointerId: 7, clientY: 0});
+    pointer(win, above, 'pointerdown', {pointerId: 8, clientY: 0});
+    pointer(win, above, 'pointermove', {pointerId: 8, clientY: 50});
+    pointer(win, above, 'pointermove', {pointerId: 7, clientY: 50});
+    assert.strictEqual(bodyLayout(el(win, 'meta-launcher')), '200px');
+    win.dispatchEvent(new win.Event('blur'));
+    assert.ok(!win.document.body.classList.contains('meta-section-resizing'));
+    pointer(win, r, 'pointermove', {pointerId: 7, clientY: 50});
+    assert.strictEqual(bodyLayout(el(win, 'meta-recommendations-body')), 1);
+
+    // Without layout jsdom measures zero. An existing height above the
+    // separator must survive, rather than being overwritten with zero.
+    const fixed = makePage({
+      storage: {[APPS_HEIGHT]: '123'},
+      extraSection: true,
     }).win;
-    let explorer = el(win, 'meta-explorer');
-    key(win, resizerAfter(explorer), 'ArrowDown');
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-users'), '123');
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-explorer'), '0');
+    key(fixed, resizerAfter(el(fixed, 'meta-recommendations')), 'ArrowDown');
+    assert.strictEqual(fixed.localStorage.getItem(APPS_HEIGHT), '123');
+    assert.strictEqual(fixed.localStorage.getItem(RECS_HEIGHT), '0');
 
-    // A collapsed body above is not pinned either.
-    win = makePage().win;
-    explorer = el(win, 'meta-explorer');
-    click(win, toggleOf(el(win, 'meta-users')));
-    key(win, resizerAfter(explorer), 'ArrowDown');
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-users'), null);
-    assert.strictEqual(win.localStorage.getItem(HK + 'meta-explorer'), '0');
-    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
-    // Collapsing the dragged body leaves nothing dragged above the last:
-    // it returns to a plain share.
-    click(win, toggleOf(explorer));
-    assert.strictEqual(bodyLayout(el(win, 'meta-apps-list')), 'equal');
+    // A folded or hidden Apps section must not get a fixed height.
+    const other = makePage({extraSection: true}).win;
+    const [apps, recs] = sections(other);
+    click(other, toggleOf(apps));
+    key(other, resizerAfter(recs), 'ArrowDown');
+    assert.strictEqual(other.localStorage.getItem(APPS_HEIGHT), null);
+    assert.strictEqual(other.localStorage.getItem(RECS_HEIGHT), '0');
+    click(other, toggleOf(apps));
+    apps.hidden = true;
+    await flushMicrotasks();
+    key(other, resizerAfter(recs), 'ArrowUp');
+    assert.strictEqual(other.localStorage.getItem(APPS_HEIGHT), null);
+    assert.strictEqual(bodyLayout(el(other, 'meta-extra-body')), 1);
+    click(other, toggleOf(recs));
+    assert.strictEqual(bodyLayout(el(other, 'meta-extra-body')), 1);
   });
 
-  for (const win of pages) win.close();
   report('metaPanelSectionsStack');
 }
 

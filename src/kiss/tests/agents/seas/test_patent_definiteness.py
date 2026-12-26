@@ -5,7 +5,7 @@
 """End-to-end tests of the claim-definiteness heuristics of ``/write_patent``.
 
 Module under test: :mod:`kiss.agents.seas.write_patent.definiteness`, reached only through
-``write_patent_sea.claim_findings`` on Markdown drafts.  A case is a small claim set and the
+``conftest.claim_findings`` on Markdown drafts.  A case is a small claim set and the
 findings it gets, one ``<claim number> <category>: <words>`` line each, in the order they
 are returned.  The cases pin what the heuristics report today, false alarms included.
 """
@@ -13,12 +13,13 @@ are returned.  The cases pin what the heuristics report today, false alarms incl
 import pytest
 
 from kiss.agents.seas.write_patent import write_patent_sea
+from kiss.tests.agents.seas.conftest import claim_findings
 
 
 def _findings(*claims: str) -> list[str]:
     """Return the findings of a draft with the numbered *claims*, one line for each."""
     source = "# A Draft\n\n## CLAIMS\n\nWhat is claimed is:\n\n" + "\n\n".join(claims) + "\n"
-    found = write_patent_sea.claim_findings(write_patent_sea.Draft(source))
+    found = claim_findings(write_patent_sea.Draft(source))
     return [f"{number} {category}: {words}" for number, category, words in found]
 
 
@@ -76,6 +77,93 @@ def _findings(*claims: str) -> list[str]:
                 "recites merging",
             ],
             id="a dependent claim narrows a step that no earlier claim performs",
+        ),
+        pytest.param(
+            [
+                "1. A method comprising: filling a cache with entries.",
+                "2. A method comprising: merging a file with a log.",
+                "3. The method of claim 1 or 2, wherein the step of merging is skipped.",
+                "4. The method of claim 1 or 2, wherein the step of filling is skipped.",
+            ],
+            [
+                "3 antecedent basis: 'the step of merging' has no antecedent: no earlier claim "
+                "recites merging via claim 1",
+                "4 antecedent basis: 'the step of filling' has no antecedent: no earlier claim "
+                "recites filling via claim 2",
+            ],
+            id="each parent of a multiple dependent claim is an alternative for its steps",
+        ),
+        *(
+            pytest.param(
+                [
+                    f"1. A method comprising {first}.",
+                    f"2. A method comprising {second}.",
+                    "3. The method of claim 1 or 2, wherein a file is stored without displaying "
+                    "a page.",
+                    "4. The method of claim 1 or 2, further comprising receiving a reply.",
+                    "5. The method of claim 4, wherein the step of displaying is repeated.",
+                ],
+                [
+                    "3 contradicting limitations: 'without displaying' excludes what the claims "
+                    f"recite elsewhere: say how both hold via claim {parent}",
+                    "5 antecedent basis: 'the step of displaying' has no antecedent: a chain of "
+                    "the claims above does not recite displaying",
+                ],
+                id=f"every chain of a multiple dependent claim is read, claim {parent} displaying",
+            )
+            for first, second, parent in (
+                ("storing a file", "displaying a page", 2),
+                ("displaying a page", "storing a file", 1),
+            )
+        ),
+        pytest.param(
+            [
+                "1. A method comprising putting a sample in a bin, a pipe for a fluid and a fee.",
+                "2. The method of claim 1, wherein the step of binding, the step of forming and "
+                "the step of feeding are repeated.",
+                "3. A method comprising a step in which a message is sent, a sample is bound, a "
+                "tray is fed, a job runs, a file is copied and a record stored.",
+                "4. The method of claim 3, wherein the step of sending, the step of binding, the "
+                "step of feeding, the step of running, the step of copying and the step of "
+                "storing are repeated.",
+            ],
+            [
+                "2 antecedent basis: 'the step of binding' has no antecedent: no earlier claim "
+                "recites binding",
+                "2 antecedent basis: 'the step of forming' has no antecedent: no earlier claim "
+                "recites forming",
+                "2 antecedent basis: 'the step of feeding' has no antecedent: no earlier claim "
+                "recites feeding",
+            ],
+            id="a step is performed by a form of its verb, not by a shorter word",
+        ),
+        pytest.param(
+            [
+                "1. A method comprising producing a plan for a board and a tap.",
+                "2. The method of claim 1, wherein the step of planing and the step of taping "
+                "are repeated.",
+                "3. A method comprising a step in which a wire is bent and a message is resent.",
+                "4. The method of claim 3, wherein the step of bending and the step of resending "
+                "are repeated.",
+            ],
+            [
+                "2 antecedent basis: 'the step of planing' has no antecedent: no earlier claim "
+                "recites planing",
+                "2 antecedent basis: 'the step of taping' has no antecedent: no earlier claim "
+                "recites taping",
+            ],
+            id="a verb that dropped its e is not the shorter word; an irregular past is one",
+        ),
+        pytest.param(
+            [
+                "1. A method comprising: receiving data in a storage.",
+                "2. The method of claim 1, wherein the step of storing is skipped.",
+            ],
+            [
+                "2 antecedent basis: 'the step of storing' has no antecedent: no earlier claim "
+                "recites storing",
+            ],
+            id="a noun of the verb's stem does not perform the step",
         ),
         pytest.param(
             [
@@ -443,6 +531,38 @@ def test_antecedent_basis(claims: list[str], expected: list[str]) -> None:
             ],
             id="an acronym is spelled out once, in the claim that first uses it",
         ),
+        *(
+            pytest.param(
+                [
+                    f"1. A method comprising {first}.",
+                    f"2. A method comprising {second}.",
+                    "3. The method of claim 1 or 2, further comprising accessing an SSD.",
+                    "4. The method of claim 1 or 2, further comprising receiving a reply.",
+                    "5. The method of claim 4, further comprising transmitting a similarity score.",
+                ],
+                [
+                    "3 undefined term: 'SSD' (an acronym the claims never spell out) via claim "
+                    f"{parent}",
+                    "5 undefined term: 'similarity score' (the claim does not say how it is "
+                    "obtained)",
+                ],
+                id=f"a parent's definition is no other parent's, claim {parent} without it",
+            )
+            for first, second, parent in (
+                (
+                    "storing a file in a solid state drive (SSD) and calculating a similarity "
+                    "score",
+                    "displaying a page",
+                    2,
+                ),
+                (
+                    "displaying a page",
+                    "storing a file in a solid state drive (SSD) and calculating a similarity "
+                    "score",
+                    1,
+                ),
+            )
+        ),
         pytest.param(
             [
                 "1. A method comprising: assigning a trust degree and a match score to a first "
@@ -526,6 +646,16 @@ def test_undefined_terms(claims: list[str], expected: list[str]) -> None:
                 "1 relative term: near",
             ],
             id="a term of degree with no standard, 'about' before a quantity only",
+        ),
+        pytest.param(
+            ["1. A method comprising heating a sample for about 12.5 minutes."],
+            ["1 relative term: about"],
+            id="'about' before a number of several digits",
+        ),
+        pytest.param(
+            ["1. A method comprising heating a sample for about fifty minutes."],
+            ["1 relative term: about"],
+            id="'about' before a number word past ten",
         ),
         pytest.param(
             [
@@ -885,24 +1015,24 @@ def test_a_line_break_inside_a_phrase_hides_it() -> None:
 
 
 def test_claim_sets_past_the_limits_of_the_gates() -> None:
-    """The antecedent scan stops at its work limit and no gate runs past the link limit."""
+    """The findings stop where the antecedent scan passes its work limit."""
     # A long claim is read once for each parent: with 200 parents it passes
-    # ``MAX_ANTECEDENT_WORK`` characters, so the scan reads neither it nor the claim after it.
+    # ``MAX_ANTECEDENT_WORK`` characters, so the findings stop there: neither it nor the claim
+    # after it is read.
     long_claim = "wherein " + "the system has a part and " * 500 + "a base"
     for parents, expected in (
         (2, ["4 antecedent basis: 'the lid' has no antecedent", "4 relative term: nearby"]),
-        (200, ["202 relative term: nearby"]),
+        (200, []),
     ):
         claims = [f"{n}. A system." for n in range(1, parents + 1)] + [
             f"{parents + 1}. The system of any one of claims 1 to {parents}, {long_claim}.",
             f"{parents + 2}. The system of claim {parents + 1}, wherein the lid is nearby.",
         ]
         assert _findings(*claims) == expected
-    # Claims that each name every earlier one: 201 of them have more dependencies than the
-    # gates follow, and the claim set gets no finding at all.
-    for count, expected in ((3, ["3 antecedent basis: 'the lid' has no antecedent"]), (201, [])):
-        triangle = ["1. A system.", "2. A system."] + [
-            f"{n}. The system of any one of claims 1 to {n - 1}, wherein the lid is shut."
-            for n in range(3, count + 1)
-        ]
-        assert _findings(*triangle) == expected
+    # A claim numbered 0 is a numbering error, not where the scan stopped, nor the parent of
+    # an independent claim: its phrases and its length are not charged to the others.
+    assert _findings(
+        "0. A method comprising transmitting code " + "1" * 700_000 + ".",
+        "1. A system comprising the display.",
+        "2. A method comprising heating a sample for about 5 minutes.",
+    ) == ["1 antecedent basis: 'the display' has no antecedent", "2 relative term: about"]

@@ -230,10 +230,48 @@ def drop_account_inbox(config: ChannelConfig) -> None:
     Args:
         config: The channel's config, which names the account's folder.
     """
-    path = config.account_path(INBOX_FILE)
-    with config_file_lock(path):  # a message that is being kept is written first
-        path.unlink(missing_ok=True)
-        write_private_file(config.account_path(SIGN_IN_ID_FILE), secrets.token_hex(8))
+    with config_file_lock(config.account_path(INBOX_FILE)):  # one being kept is written first
+        _remove_inbox(config)
+
+
+@contextlib.contextmanager
+def saving_sign_in(config: ChannelConfig, identity: tuple[str, ...]) -> Iterator[None]:
+    """Hold the inbox while the block saves a sign-in; drop it once another one is stored.
+
+    Call under :func:`sign_in_change`.  No message is kept or taken
+    while the block runs, so none verified with the new settings is kept
+    for the old sign-in and then removed with its inbox.  Whether the
+    block returns or raises, the inbox goes exactly when the stored
+    *identity* fields differ from those stored on entry: a refused save
+    that put the old config back keeps the old sign-in's inbox and
+    :func:`sign_in_id`, a save that landed before it raised (a Stop as
+    the store returned) still drops them, and a change of other fields
+    meanwhile (a legacy token moved to the vault) is no other sign-in.
+
+    Args:
+        config: The channel's config, which names the account's folder.
+        identity: The config keys that tell one sign-in from another
+            (an absent key reads as ``""``).
+    """
+    with config_file_lock(config.account_path(INBOX_FILE)):
+        stored = _stored_identity(config, identity)
+        try:
+            yield
+        finally:
+            if _stored_identity(config, identity) != stored:
+                _remove_inbox(config)
+
+
+def _stored_identity(config: ChannelConfig, identity: tuple[str, ...]) -> list[str]:
+    """Return the stored values of the *identity* keys, ``""`` for each absent one."""
+    stored = config.load_metadata() or {}
+    return [stored.get(key, "") for key in identity]
+
+
+def _remove_inbox(config: ChannelConfig) -> None:
+    """Remove the inbox file and change the :func:`sign_in_id`; call under the inbox's lock."""
+    config.account_path(INBOX_FILE).unlink(missing_ok=True)
+    write_private_file(config.account_path(SIGN_IN_ID_FILE), secrets.token_hex(8))
 
 
 def replace_sign_in(config: ChannelConfig, data: dict[str, str], identity: str) -> None:

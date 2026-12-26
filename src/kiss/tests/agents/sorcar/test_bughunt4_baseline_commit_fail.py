@@ -23,38 +23,12 @@ These integration tests use real on-disk git repos (no mocks).
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import _git
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo on branch ``main`` with one initial commit."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    for key, val in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, val],
-            capture_output=True,
-            check=True,
-        )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 
 def _install_failing_prepare_commit_msg_hook(repo: Path) -> None:
@@ -85,7 +59,7 @@ class TestBaselineCommitFailure:
         hand out a worktree whose uncommitted user dirty state would be
         attributed to the agent — it must clean up and return None."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             _install_failing_prepare_commit_msg_hook(repo)
             (repo / "README.md").write_text("# Test\nuser edit\n")
 
@@ -114,7 +88,7 @@ class TestBaselineCommitFailure:
         """With a CLEAN main tree no baseline commit is needed, so the
         failing hook must not prevent worktree creation."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             _install_failing_prepare_commit_msg_hook(repo)
 
             agent = ChatSorcarAgent("bh4-baseline-clean")

@@ -108,25 +108,25 @@ class BraveSearchChannelBackend(ToolMethodBackend):
         self._request_lock = threading.Lock()
         self._connection_info: str = ""
 
-    def _wire_deferred(self) -> bool:
-        """Run the Muse wiring :class:`BraveSearchAgent` deferred, once, before the first request.
+    def _wire_deferred(self) -> tuple[Any, str, bool] | None:
+        """Run the Muse wiring :class:`BraveSearchAgent` deferred, once, and return the wiring.
 
         The agent sets ``_lazy_muse`` instead of calling :meth:`connect`
         at construction, so building it for its tool list (``sea lint``,
         ``sea docs``, run start) touches no daemon.  Concurrent first
-        requests wait on the lock and share the one surrogate;
-        :meth:`connect` publishes ``_muse`` last, so a request that sees
-        it set sees the whole wired state.
+        requests wait on the lock and share the one surrogate.  The
+        wiring is read under the same lock a clear resets it under, so
+        a request never pairs the surrogate with the plain transport.
 
         Returns:
-            True once the backend is wired (or Muse is off); False when
-            no Brave Search credential could be wired, with the reason
-            in ``_connection_info``.
+            The transport, API key and whether Muse wired them; None
+            when no Brave Search credential could be wired, with the
+            reason in ``_connection_info``.
         """
-        if not self._lazy_muse or self._muse:
-            return True
         with self._wire_lock:
-            return self._muse or self.connect()
+            if self._lazy_muse and not self._muse and not self.connect():
+                return None
+            return self._http, self._api_key, self._muse
 
     def connect(self) -> bool:
         """Load the Brave Search config from disk.
@@ -201,18 +201,20 @@ class BraveSearchChannelBackend(ToolMethodBackend):
                 on and no Brave Search credential can be wired.
             requests.RequestException: On a transport failure.
         """
-        if not self._wire_deferred():
+        wiring = self._wire_deferred()
+        if wiring is None:
             raise RuntimeError(self._connection_info)
+        http, api_key, muse = wiring
         url = self._base_url.rstrip("/") + path
         headers = {"Accept": "application/json"}
-        if self._muse:
+        if muse:
             # The surrogate travels as a bearer; the daemon swaps it
             # into the real X-Subscription-Token at the boundary.
-            headers["Authorization"] = f"Bearer {self._api_key}"
+            headers["Authorization"] = f"Bearer {api_key}"
         else:
-            headers["X-Subscription-Token"] = self._api_key
+            headers["X-Subscription-Token"] = api_key
         with self._request_lock:
-            resp = self._http.get(url, headers=headers, params=params, timeout=_TIMEOUT)
+            resp = http.get(url, headers=headers, params=params, timeout=_TIMEOUT)
         if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:500]}")
         return resp.json()
@@ -502,8 +504,15 @@ class BraveSearchAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            agent._backend._api_key = ""
-            clear_enrollment(_config.path, "brave_search")
+            backend = agent._backend
+            # Under the wiring lock, and unwired: the next request wires
+            # again and finds no credential instead of sending a dead
+            # surrogate to the boundary.
+            with backend._wire_lock:
+                clear_enrollment(_config.path, "brave_search")
+                backend._api_key = ""
+                backend._http = requests
+                backend._muse = False
             return "Brave Search configuration cleared."
 
         return [check_brave_search_auth, authenticate_brave_search, clear_brave_search_auth]

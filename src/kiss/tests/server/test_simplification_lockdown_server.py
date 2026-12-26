@@ -24,10 +24,10 @@ Pins the externally-observable behavior of ``kiss.server.server`` and
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 import threading
 from pathlib import Path
+
+import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
@@ -35,26 +35,15 @@ from kiss.agents.sorcar.git_worktree import GitWorktree
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import seed_worktree
-from kiss.tests.server.conftest import (
-    make_capturing_server,
-    redirect_persistence,
-    restore_persistence,
-)
+from kiss.tests.server.conftest import make_capturing_server
 
 
 class _DbTestBase:
-    """Shared per-test DB redirection (copied convention from
-    ``test_favorite_task.py``)."""
+    """Per-test history DB and empty agent-state registry (conftest fixtures)."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _isolated(self, history_db: Path, clean_registry: None) -> None:
+        self.tmpdir = str(history_db)
 
 
 def _register_state(

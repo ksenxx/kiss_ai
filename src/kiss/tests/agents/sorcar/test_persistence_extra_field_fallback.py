@@ -14,7 +14,7 @@ from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.persistence import _add_task, _save_task_extra
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 class BadText:
@@ -29,17 +29,12 @@ class TestSaveTaskExtraPerFieldFallback:
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.saved = redirect_db(Path(self.tmpdir) / ".kiss")
         th._invalidate_chat_context_cache("")
 
     def teardown_method(self) -> None:
-        close_db()
         th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
+        restore_db(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _row(self, task_id: str, cols: str) -> tuple[object, ...]:

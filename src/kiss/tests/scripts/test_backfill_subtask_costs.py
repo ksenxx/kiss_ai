@@ -2,7 +2,11 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests for ``kiss.scripts.backfill_subtask_costs`` on a real ``history.db``."""
+"""End-to-end tests for ``kiss.scripts.backfill_subtask_costs`` on a real task database.
+
+``history.db`` with its ``events.db``, as the daemon's own writer makes them, and in one
+test the archive beside them.
+"""
 
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ import unittest
 import warnings
 from pathlib import Path
 
+from kiss.agents.sorcar import db_files, history_archive
 from kiss.agents.sorcar import persistence as th
 from kiss.scripts import backfill_subtask_costs as script
 from kiss.tests.agents.sorcar.test_history_date_range import (
@@ -193,7 +198,7 @@ class TestBackfillSubtaskCosts(unittest.TestCase):
         self.assertTrue(lines[0].startswith(tiny[:8]), lines)
         self.assertTrue(lines[1].startswith("1 task short by $0.0001 in total; 2 skipped"), lines)
         # Once the fresh sub-task has settled, its parent is repaired.
-        conn = sqlite3.connect(self.db_path)
+        conn = db_files.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         repairs, unsettled, cyclic = script.plan_repairs(
             conn, 0.0001, now_ms=time.time() * 1000 + script.SETTLE_MS,
@@ -238,7 +243,7 @@ class TestBackfillSubtaskCosts(unittest.TestCase):
         _task("Child", 2.0, 20, parent=parent)
         other = _task("Other parent", 0.0, 0)
         _task("Other child", 3.0, 30, parent=other)
-        conn = sqlite3.connect(self.db_path)
+        conn = db_files.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         repairs, unsettled, cyclic = script.plan_repairs(conn, 0.0001)
         self.assertEqual((unsettled, cyclic), (0, 0))
@@ -308,6 +313,92 @@ class TestBackfillSubtaskCosts(unittest.TestCase):
         self.assertEqual(done.stderr.splitlines()[-1], "sqlite3.OperationalError: disk I/O error")
         self.assertEqual({_row(parent) for parent in parents}, {(0.0, 0)})
 
+    def test_rows_of_an_archived_chat_are_repaired_where_they_are(self) -> None:
+        """The archive is planned from its own events and written in place: nothing comes back."""
+        old = _task("Archived parent", 0.0, 0)
+        _llm_call(old, 1.0, 40)
+        old_child = _task("Archived child", 3.0, 30, parent=old)
+        for task_id in (old, old_child):
+            _set_timestamp(task_id, time.time() - 45 * 86_400)
+        live = _task("Live parent", 0.0, 0)
+        _task("Live child", 2.0, 20, parent=live)
+        th._flush_chat_events()
+        self.assertEqual(history_archive.run().tasks, 2)
+        archive = db_files.archive_db_path(self.db_path)
+
+        code, lines = self._run()
+        self.assertEqual(code, 0)
+        dry_run = "dry run: re-run with --apply to write these totals"
+        self.assertTrue(lines[0].startswith(live[:8]) and lines[4].startswith(old[:8]), lines)
+        self.assertEqual(
+            lines[1:4], ["1 task short by $2.0000 in total", dry_run, f"archive {archive}:"],
+        )
+        self.assertEqual(lines[5:], ["1 task short by $4.0000 in total", dry_run])
+
+        code, lines = self._run("--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            (lines[2], lines[-1]), ("updated 1 row (+$2.0000)", "updated 1 row (+$4.0000)"),
+        )
+        self.assertEqual(_row(live), (2.0, 20))
+        by_id = "SELECT cost, tokens FROM task_history WHERE id = ?"
+        self.assertIsNone(th._get_db().execute(by_id, (old,)).fetchone())
+        with contextlib.closing(sqlite3.connect(archive)) as conn:
+            self.assertEqual(conn.execute(by_id, (old,)).fetchone(), (4.0, 70))
+
+    def test_the_archive_beside_a_history_that_stays_one_file_is_left_alone(self) -> None:
+        """A one-file history (``vault_meta``) has no archive: one beside it is another's."""
+        old = _task("Archived parent", 0.0, 0)
+        for task_id in (old, _task("Archived child", 2.0, 20, parent=old)):
+            _set_timestamp(task_id, time.time() - 45 * 86_400)
+        self.assertEqual(history_archive.run().tasks, 2)
+        theirs = db_files.archive_db_path(self.db_path)
+        th._close_thread_db()
+        _redirect(os.path.join(self.db_dir, "vault"))
+        self.db_path = str(th._DB_PATH)
+        th._get_db().execute("CREATE TABLE vault_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        archive = db_files.archive_db_path(self.db_path)
+        for file in (theirs, db_files.events_db_path(theirs)):
+            shutil.copy(file, Path(archive).parent)
+
+        code, lines = self._run("--apply")
+
+        self.assertEqual(
+            (code, lines), (0, ["0 tasks short by $0.0000 in total", "updated 0 rows (+$0.0000)"]),
+        )
+        with contextlib.closing(sqlite3.connect(archive)) as conn:
+            by_id = "SELECT cost FROM task_history WHERE id = ?"
+            self.assertEqual(conn.execute(by_id, (old,)).fetchone(), (0.0,))
+
+    def test_a_parent_whose_sub_task_is_in_the_other_database_is_named(self) -> None:
+        """A sub-task a sync wrote beside its archived parent is not added in silence.
+
+        Neither database's plan sees the sub-task under its parent, so the run names the
+        parent; once the daemon's pass has joined the two, the next run repairs it.
+        """
+        parent = _task("Archived parent", 1.0, 40)
+        _llm_call(parent, 1.0, 40)
+        _set_timestamp(parent, time.time() - 45 * 86_400)
+        th._flush_chat_events()
+        self.assertEqual(history_archive.run().tasks, 1)
+        _task("Sub-task that arrived with a sync", 3.0, 30, parent=parent)
+
+        code, lines = self._run("--apply")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            lines[-1],
+            "sub-tasks in the other of the two databases were not added to: "
+            f"{parent[:8]}; run again after the daemon's next archive pass has joined them",
+        )
+        history_archive.run()  # the parent is live again; the archive's file stays, empty
+        code, lines = self._run("--apply")
+        self.assertEqual(
+            (code, lines[2], lines[-1]),
+            (0, "updated 1 row (+$3.0000)", "updated 0 rows (+$0.0000)"),
+        )
+        self.assertEqual(_row(parent), (4.0, 70))
+
     def test_dry_run_with_nothing_to_repair(self) -> None:
         parent = _task("Parent", 5.0, 50)
         _task("Child", 2.0, 20, parent=parent)
@@ -332,6 +423,22 @@ class TestBackfillSubtaskCosts(unittest.TestCase):
         # only a database connection is this script's.
         unclosed = [str(w.message) for w in caught if "sqlite3.Connection" in str(w.message)]
         self.assertEqual(unclosed, [])
+        if hasattr(os, "mkfifo"):  # Audit P185-3: SQLite waited on a named pipe for good
+            fifo = Path(self.db_dir) / "fifo.db"
+            os.mkfifo(fifo)
+            for apply in ([], ["--apply"]):
+                done = subprocess.run(
+                    [sys.executable, "-m", "kiss.scripts.backfill_subtask_costs",
+                     "--db", str(fifo), *apply],
+                    capture_output=True, text=True, check=False, timeout=60,
+                )
+                self.assertEqual(
+                    (done.returncode, done.stderr), (1, f"cannot open {fifo}: not a regular file\n")
+                )
+        # An archive that is no database fails the run too, after the report of the live rows.
+        _task("Lone", 1.0, 10)
+        Path(db_files.archive_db_path(self.db_path)).write_bytes(b"not a database " * 100)
+        self.assertEqual(self._run()[0], 1)
 
     def test_a_path_that_reads_as_uri_syntax_names_the_database(self) -> None:
         """URI punctuation in a legal host path never changes which database is opened."""

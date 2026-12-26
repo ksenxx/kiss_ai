@@ -9,8 +9,8 @@ to the last ``}`` before the requested two-line shape, so a compliant
 ``en\\n...`` reply whose dictation mentions ``{"enabled": true}`` was
 replaced by that object's (missing) ``text`` field.  The language-tag
 line now wins, and an object without ``text``/``language`` keys is
-dictation, not an envelope.  A genuine envelope, fenced or wrapped in
-prose, still parses as before.
+dictation, not an envelope.  Genuine envelopes, fenced or wrapped in
+prose, are covered by ``test_voice_agent_transcribe.py``.
 """
 
 from __future__ import annotations
@@ -60,17 +60,6 @@ class EmbeddedJsonIsDictation(unittest.TestCase):
         )
         self.assertEqual(text, 'Set {"debug": false} in the file.')
         self.assertEqual(language, "fr")
-
-    def test_genuine_envelopes_still_parse(self) -> None:
-        envelope = '{"language": "en", "text": "ordinary JSON envelope"}'
-        for reply in (
-            envelope,
-            f"```json\n{envelope}\n```",
-            f"Here is the transcription:\n{envelope}\nDone.",
-        ):
-            text, language = parse_transcription_reply(reply)
-            self.assertEqual(text, "ordinary JSON envelope", reply)
-            self.assertEqual(language, "en", reply)
 
 
 if __name__ == "__main__":

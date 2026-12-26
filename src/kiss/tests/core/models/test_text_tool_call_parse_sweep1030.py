@@ -15,7 +15,10 @@ error aborted the turn instead of being ignored as "not a tool call".
 
 from __future__ import annotations
 
+import sys
 from typing import Any
+
+import pytest
 
 from kiss.core.context_compaction import (
     KEEP_RECENT_TOOL_RESULTS,
@@ -76,10 +79,13 @@ def test_arguments_too_deep_to_serialize_do_not_raise() -> None:
         assert [c["name"] for c in _parse_text_based_tool_calls(content)] in ([], ["Write"])
 
 
-_HUGE_INT_OBJECT = '{"n": ' + "9" * 4301 + "}"
-"""An object the decoder refuses with a plain ``ValueError`` (the integer digit limit)."""
+_INT_DIGIT_LIMIT = sys.get_int_max_str_digits()
+"""The decoder's integer digit limit (``-X int_max_str_digits``; 0 disables it)."""
 
 
+@pytest.mark.skipif(
+    not 0 < _INT_DIGIT_LIMIT <= 100_000, reason="integer digit limit disabled or very large"
+)
 def test_an_undecodable_object_before_a_call_does_not_abort_the_parse() -> None:
     """A decoder ``ValueError`` that is not a ``JSONDecodeError`` is a skipped candidate.
 
@@ -90,8 +96,9 @@ def test_an_undecodable_object_before_a_call_does_not_abort_the_parse() -> None:
     """
     from kiss.core.models.model import _iter_jsonl, parse_tool_arguments
 
+    huge_int_object = '{"n": ' + "9" * (_INT_DIGIT_LIMIT + 1) + "}"
     call = '{"tool_calls": [{"name": "Read", "arguments": {}}]}'
-    text = "Note " + _HUGE_INT_OBJECT + " then " + call
+    text = "Note " + huge_int_object + " then " + call
     assert [c["name"] for c in _parse_text_based_tool_calls(text)] == ["Read"]
     tokens: list[str] = []
     model = ClaudeCodeModel("cc/opus", token_callback=tokens.append)
@@ -100,9 +107,9 @@ def test_an_undecodable_object_before_a_call_does_not_abort_the_parse() -> None:
         assert feed is not None
         feed(text)
     assert "tool_calls" not in "".join(tokens)
-    assert "".join(tokens).startswith("Note " + _HUGE_INT_OBJECT)
-    assert parse_tool_arguments(_HUGE_INT_OBJECT) == {}
-    assert list(_iter_jsonl([_HUGE_INT_OBJECT, '{"type": "ok"}'])) == [{"type": "ok"}]
+    assert "".join(tokens).startswith("Note " + huge_int_object)
+    assert parse_tool_arguments(huge_int_object) == {}
+    assert list(_iter_jsonl([huge_int_object, '{"type": "ok"}'])) == [{"type": "ok"}]
 
 
 _TOO_DEEP = "[" * 100_000

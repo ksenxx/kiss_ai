@@ -31,65 +31,55 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core.models.model_info import get_available_models
-from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import clear_agent_states, join_run_workers
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
 
 _END_EVENT_TYPES = ("result", "task_done", "task_error", "task_stopped")
+
+
+def _finish(_request: dict[str, Any]) -> dict[str, Any]:
+    """Should a crash not happen, the run finishes at once."""
+    return finish_response("ok")
 
 
 class TestSilentTaskDeath(unittest.TestCase):
     """A crash before the agent runs must surface a user-visible event."""
 
     def setUp(self) -> None:
+        self._earlier_threads = set(threading.enumerate())
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt6-silent-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(clear_agent_states)
         self.work_dir = str(Path(self.tmpdir) / "wd")
         Path(self.work_dir).mkdir()
+        self.standin = StandInModelServer(_finish)
+        self.addCleanup(self.standin.stop)
         self.server = AgentServer()
         self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
-
-        def capture(event: dict[str, Any]) -> None:
-            with self._events_lock:
-                self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-
-        def stub_run(self_agent: object, **kwargs: object) -> str:
-            return "success: true\nsummary: ok\n"
-
-        self._parent_class.run = stub_run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
+        # Runs first: no worker outlives the test into the cleanups above.
+        self.addCleanup(join_run_workers, self._earlier_threads)
 
     def _run_and_collect(self, cmd: dict[str, Any]) -> list[dict[str, Any]]:
-        """Dispatch a run command and wait for the task lifecycle to end."""
-        self.server._handle_command(cmd)
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            with self._events_lock:
-                done = any(
-                    e.get("type") == "status" and e.get("running") is False
-                    for e in self.events
-                )
-            if done:
-                break
-            time.sleep(0.02)
-        time.sleep(0.2)
-        with self._events_lock:
-            return list(self.events)
+        """Dispatch a run command, join its worker and return every event."""
+        self.server._handle_command(
+            {**cmd, "model": STANDIN_MODEL, "modelConfig": self.standin.model_config}
+        )
+        join_run_workers(self._earlier_threads)
+        events = list(self.events)
+        assert {"type": "status", "running": False} in [
+            {"type": e.get("type"), "running": e.get("running")} for e in events
+        ], f"the task never reported its end: {events!r}"
+        return events
 
     def test_noniterable_attachments_not_silent(self) -> None:
         events = self._run_and_collect({
@@ -98,7 +88,6 @@ class TestSilentTaskDeath(unittest.TestCase):
             "tabId": "bh6-att",
             "workDir": self.work_dir,
             "attachments": 5,
-            "model": "",
         })
         end_events = [e for e in events if e.get("type") in _END_EVENT_TYPES]
         assert end_events, (
@@ -107,15 +96,11 @@ class TestSilentTaskDeath(unittest.TestCase):
         )
 
     def test_nonstring_prompt_not_silent(self) -> None:
-        available = get_available_models()
-        if not available:
-            self.skipTest("requires at least one available model")
         events = self._run_and_collect({
             "type": "run",
             "prompt": 5,
             "tabId": "bh6-prompt",
             "workDir": self.work_dir,
-            "model": available[0],
         })
         end_events = [e for e in events if e.get("type") in _END_EVENT_TYPES]
         assert end_events, (

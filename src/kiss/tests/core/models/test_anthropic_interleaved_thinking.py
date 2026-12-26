@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Integration test: AnthropicModel must enable interleaved thinking so
+"""Regression test: AnthropicModel must enable interleaved thinking so
 between-tool-call reasoning is streamed as ``thinking`` blocks (routed to
 the Thoughts panel) rather than as plain ``text`` blocks (which would
 render in the main response area).
@@ -29,9 +29,10 @@ The fix: when extended thinking is enabled in
 ``extra_headers={"anthropic-beta": "interleaved-thinking-2025-05-14"}``
 so the API emits reasoning as ``thinking`` blocks.
 
-Uses a real ThreadingHTTPServer (no mocks/patches/fakes) that:
-  * captures the inbound ``anthropic-beta`` header,
-  * returns one ``thinking`` block followed by one ``text`` block via SSE.
+Which models get the header is checked in
+test_anthropic_fable_thinking.py; this module checks that a
+caller-supplied ``anthropic-beta`` header is augmented, not replaced.
+No mocks, patches or fakes: a real ``AnthropicModel`` request builder.
 """
 
 from __future__ import annotations
@@ -42,36 +43,6 @@ from kiss.core.models.anthropic_model import AnthropicModel
 class TestInterleavedThinkingEnabled:
     """Confirm AnthropicModel asks for interleaved thinking and routes
     reasoning to the Thoughts panel."""
-
-    def test_build_kwargs_attaches_interleaved_beta_for_opus_4_7(self) -> None:
-        """``_build_create_kwargs`` must add the interleaved-thinking
-        beta header for ``claude-opus-4-7`` (adaptive thinking)."""
-        m = AnthropicModel("claude-opus-4-7", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs()
-        beta = kwargs.get("extra_headers", {}).get("anthropic-beta", "")
-        assert "interleaved-thinking-2025-05-14" in beta, (
-            f"Expected 'interleaved-thinking-2025-05-14' in anthropic-beta "
-            f"header for claude-opus-4-7, got: {beta!r}.  Without it, "
-            f"between-tool-call reasoning is streamed as text and shown "
-            f"outside the Thoughts panel."
-        )
-
-    def test_build_kwargs_attaches_interleaved_beta_for_sonnet_4(self) -> None:
-        """The fix must also apply to the sonnet-4 family."""
-        m = AnthropicModel("claude-sonnet-4-5", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs()
-        beta = kwargs.get("extra_headers", {}).get("anthropic-beta", "")
-        assert "interleaved-thinking-2025-05-14" in beta, beta
-
-    def test_build_kwargs_no_beta_for_non_thinking_models(self) -> None:
-        """Models without thinking enabled must not gain the beta header."""
-        m = AnthropicModel("claude-3-5-sonnet-20241022", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs()
-        beta = kwargs.get("extra_headers", {}).get("anthropic-beta", "")
-        assert "interleaved-thinking" not in beta, beta
 
     def test_user_supplied_beta_header_is_preserved(self) -> None:
         """A user-supplied ``anthropic-beta`` header must be augmented,

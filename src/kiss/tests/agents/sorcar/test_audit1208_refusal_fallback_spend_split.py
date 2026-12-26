@@ -28,6 +28,7 @@ import json
 import sys
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -57,10 +58,10 @@ from kiss.tests.agents.sorcar.test_audit1105_side_call_spend import (
     _agent,
     _row,
     _row_cost,
+    _split,
 )
 from kiss.tests.agents.sorcar.test_cost_audit_20261023 import (
     _by_model,
-    _model_costs,
     history_db,  # noqa: F401  (the fixture)
 )
 from kiss.tests.conftest import clear_classification_cache
@@ -180,12 +181,13 @@ class _StopAt:
 @contextlib.contextmanager
 def _stopped_by(trace: Callable[..., Any]) -> Iterator[None]:
     """Run the block under *trace*; the Stop that *trace* raises must end it."""
+    previous = sys.gettrace()
     sys.settrace(trace)
     try:
         with pytest.raises(KeyboardInterrupt, match="injected stop"):
             yield
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
 
 
 class TestSpendByModel:
@@ -303,11 +305,6 @@ class TestSpendByModel:
         assert {model: [cost, tokens] for model, cost, tokens in parts} == {
             model: [pytest.approx(cost), tokens] for model, (cost, tokens) in events.items()
         }
-
-
-def _split(task_id: str) -> dict[str, list[float]]:
-    split: dict[str, list[float]] = json.loads(_model_costs(task_id))
-    return split
 
 
 def _row_usage(task_id: str) -> tuple[float, int]:
@@ -666,19 +663,16 @@ def test_a_stop_leaves_the_usage_of_a_synthesis_whole_or_untouched(
     assert usage == (_refused_synthesis_usage() if point == "stored" else {})
 
 
-def test_a_stop_at_any_step_of_a_synthesis_leaves_its_usage_whole_or_untouched() -> None:
-    """Whatever line the Stop lands on, ``usage_out`` holds all of the record or none of it.
+def _stops_of_a_synthesis(whole: dict[str, Any]) -> tuple[list[bool], dict[str, Any]]:
+    """Stop a synthesis at its first, its second, ... traced step, until it runs to its end.
 
-    The Stop is raised at the first, the second, ... traced step (a call,
-    a line, a return) of the synthesis and of the function that builds
-    its record, until the synthesis runs to its end.
+    Args:
+        whole: The usage of a synthesis that ran to its end.
+
+    Returns:
+        Whether each Stop left ``usage_out`` filled, in the order of the
+        steps, and the usage of the synthesis that was not stopped.
     """
-    whole = {
-        "model": "no-such-model-xyz",
-        "budget_used": 0.0,
-        "total_tokens_used": 0,
-        "by_model": (),
-    }
     codes = (synthesize_talk_audio.__code__, _synthesis_usage.__code__)
     left = 0
 
@@ -695,6 +689,7 @@ def test_a_stop_at_any_step_of_a_synthesis_leaves_its_usage_whole_or_untouched()
     for step in range(1, 500):
         usage: dict[str, Any] = {}
         left = step
+        previous = sys.gettrace()
         sys.settrace(trace)
         try:
             synthesize_talk_audio("hello", model="no-such-model-xyz", usage_out=usage)
@@ -703,13 +698,54 @@ def test_a_stop_at_any_step_of_a_synthesis_leaves_its_usage_whole_or_untouched()
             stopped_with.append(bool(usage))
             continue
         finally:
-            sys.settrace(None)
+            sys.settrace(previous)
         break
     else:
         pytest.fail("the synthesis never ran to its end")
+    return stopped_with, usage
+
+
+def test_a_stop_at_any_step_of_a_synthesis_leaves_its_usage_whole_or_untouched() -> None:
+    """Whatever line the Stop lands on, ``usage_out`` holds all of the record or none of it.
+
+    The Stop is raised at the first, the second, ... traced step (a call,
+    a line, a return) of the synthesis and of the function that builds
+    its record, until the synthesis runs to its end.
+
+    The steps run in a thread of their own.  A Stop that a trace function
+    raises on the ``return`` line of an ``except`` block lands on the
+    instruction that ends the block, which no handler covers: the error
+    the block handled stays the handled error of its thread, and every
+    error raised there later names it as its context.  In the thread of
+    the tests that was every later test of the process.
+    """
+    whole = {
+        "model": "no-such-model-xyz",
+        "budget_used": 0.0,
+        "total_tokens_used": 0,
+        "by_model": (),
+    }
+    handled = sys.exception()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stopped_with, usage = pool.submit(_stops_of_a_synthesis, whole).result()
     assert usage == whole
     # Stops landed on both sides of the one store.
     assert stopped_with[0] is False and stopped_with[-1] is True
+    # The thread of the tests handles what it handled before: no error of the synthesis.
+    assert sys.exception() is handled
+
+
+def test_synthesis_stop_sweep_preserves_the_callers_trace() -> None:
+    def sentinel(_frame: Any, _event: str, _arg: Any) -> Any:
+        return sentinel
+
+    previous = sys.gettrace()
+    sys.settrace(sentinel)
+    try:
+        test_a_stop_at_any_step_of_a_synthesis_leaves_its_usage_whole_or_untouched()
+        assert sys.gettrace() is sentinel
+    finally:
+        sys.settrace(previous)
 
 
 @pytest.mark.usefixtures("history_db")

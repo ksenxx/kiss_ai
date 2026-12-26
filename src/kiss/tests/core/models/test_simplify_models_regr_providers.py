@@ -16,6 +16,7 @@ import base64
 import json
 import os
 import stat
+import sys
 
 import pytest
 from google.genai import types as gtypes
@@ -52,7 +53,6 @@ from kiss.core.models.model import (
     split_data_url,
     text_of_parts,
 )
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 
 
 def _cached(text: str) -> list[dict[str, object]]:
@@ -433,7 +433,7 @@ class TestAnthropicTokenCounts:
         assert m.extract_input_output_token_counts_from_response(object()) == (0, 0, 0, 0, 0)
 
     def test_real_usage_object(self) -> None:
-        from anthropic.types import Usage
+        from anthropic.types import Message, Usage
 
         m = make_anthropic()
         usage = Usage(
@@ -442,14 +442,16 @@ class TestAnthropicTokenCounts:
             cache_read_input_tokens=5,
             cache_creation_input_tokens=7,
         )
-
-        class Resp:
-            """Minimal response carrier holding a real anthropic Usage."""
-
-            def __init__(self, usage: Usage) -> None:
-                self.usage = usage
-
-        counts = m.extract_input_output_token_counts_from_response(Resp(usage))
+        response = Message(
+            id="msg_1",
+            type="message",
+            role="assistant",
+            model="claude-haiku-4-5",
+            content=[],
+            stop_reason="end_turn",
+            usage=usage,
+        )
+        counts = m.extract_input_output_token_counts_from_response(response)
         assert counts == (10, 20, 5, 0, 7)
 
 
@@ -527,7 +529,11 @@ class TestGeminiHelpers:
         assert _tool_result_response_dict("plain") == {"result": "plain"}
         # A decimal beyond the decoder's digit limit raises a plain
         # ValueError, not a JSONDecodeError: still ordinary result text.
-        assert _tool_result_response_dict("9" * 4301) == {"result": "9" * 4301}
+        # The limit is configurable (-X int_max_str_digits); 0 disables it.
+        limit = sys.get_int_max_str_digits()
+        if 0 < limit <= 100_000:
+            huge = "9" * (limit + 1)
+            assert _tool_result_response_dict(huge) == {"result": huge}
         assert _tool_result_response_dict(
             [{"type": "text", "text": "x"}, {"type": "text", "text": "y"}]
         ) == {"result": "xy"}

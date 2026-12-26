@@ -41,18 +41,10 @@ The lint's own list (the getters its ``stale-docstring`` rule looks for)
 plus the per-field getters it does not look for in docstrings.
 """
 
-MODULE_GETTERS: tuple[str, ...] = (
-    "description",
-    "settings",
-    "prompt",
-    "system_prompt",
-    "tools",
-    "tool_call_hook",
-    "llm_call_hook",
-    "register_as_model",
-    "on_picked_as_model",
+MODULE_GETTERS: tuple[str, ...] = tuple(
+    name for name, value in vars(BaseSea).items() if callable(value) and not name.startswith("_")
 )
-"""The contract methods: defined on the SEA class, never as module-level functions."""
+"""The contract methods (:class:`BaseSea`'s): defined on the SEA class, never on the module."""
 
 
 def sea_class_of(module: ModuleType) -> type[BaseSea]:

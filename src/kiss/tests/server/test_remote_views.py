@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -57,12 +58,38 @@ from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import find_free_port
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.server.frame_picture import picture
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import Pause, Pauses, noted
 from kiss.tests.server.test_terminal_tab_service import session_count
 from kiss.tests.server.test_user_browser_relay import Peer
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 _PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
+
+
+def _restore_env(key: str, value: str | None) -> None:
+    """Set the environment variable *key* back to *value* (``None``: unset)."""
+    if value is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = value
+
+
+def _seen_route(event: threading.Event, name: str, fields: dict[str, Any], local: Any) -> bool:
+    """Set *event* once a *name* command with *fields* enters ``RemoteViews.route``.
+
+    A :class:`Pause` matching that holds none.  The command entered the
+    daemon after the one a test holds took the lock both need, so it is
+    relayed after that one whether or not it waits on the lock yet.
+    """
+    cmd = local["cmd"]
+    if cmd.get("type") == name and all(cmd.get(k) == v for k, v in fields.items()):
+        event.set()
+    return False
+
+
+def _route_seen(event: threading.Event, name: str, **fields: Any) -> Pause:
+    """A :class:`Pause` that holds nothing and sets *event* (:func:`_seen_route`)."""
+    return Pause(RemoteViews.route.__code__, partial(_seen_route, event, name, fields))
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -84,9 +111,13 @@ class RemoteViewsTest(TwoClientHarness):
     """One local daemon with two pages, one remote daemon as the machine ``box``."""
 
     def setUp(self) -> None:
+        # Each resource is undone by a cleanup registered as it is acquired:
+        # a setup step that fails still releases what came before it.
         super().setUp()
         mach.save_machines([])
+        self.addCleanup(mach.save_machines, [])
         self.remote_dir = tempfile.mkdtemp(prefix="remote_views_")
+        self.addCleanup(shutil.rmtree, self.remote_dir, ignore_errors=True)
         self.remote_work = Path(self.remote_dir) / "work"
         self.remote_work.mkdir()
         remote_home = Path(self.remote_dir) / "home"
@@ -96,20 +127,17 @@ class RemoteViewsTest(TwoClientHarness):
             # Keep the real user's login-shell startup files out of the fixture.
             env={"HOME": str(remote_home)},
         )
+        self.addCleanup(self._stop_remote)
         self.a = self.open_client("a")
         self.b = self.open_client("b")
-        self.a.send({
-            "type": "machineAction", "action": "add", "name": "box",
-            "address": self.remote.url, "machinePassword": "pw-remote",
-        })
-        self.assertEqual(self.wait_event(self.a, "machines")["error"], "")
+        self._machine_action(
+            self.a, 1, action="add", name="box", address=self.remote.url,
+            machinePassword="pw-remote",
+        )
 
-    def tearDown(self) -> None:
-        # The daemon stops first, its streams still open (close_all).
-        super().tearDown()
+    def _stop_remote(self) -> None:
+        """Stop the remote daemon ``self.remote`` is now (a test may have restarted it)."""
         self.remote.stop()
-        mach.save_machines([])
-        shutil.rmtree(self.remote_dir, ignore_errors=True)
 
     # -- helpers -----------------------------------------------------------
 
@@ -301,7 +329,10 @@ class RemoteViewsTest(TwoClientHarness):
         })
         b.send({"type": "terminalResize", "tab_id": "term-own", "cols": 10, "rows": 10})
         b.send({"type": "terminalClose", "tab_id": "term-own"})
-        time.sleep(1.0)
+        # A connection's commands are dispatched one after another: b's
+        # answer to a later request proves its three were routed.
+        b.send({"type": "getInputHistory"})
+        self.wait_event(b, "inputHistory", timeout=60)
         a.send({
             "type": "terminalInput", "tab_id": "term-own",
             "data": "echo mine-$((6*7)); stty size\n",
@@ -338,10 +369,12 @@ class RemoteViewsTest(TwoClientHarness):
         a.close()
         self.wait_for(lambda: a.closed, what="page gone")
         c = self.open_client("c")
-        with Pause(
+        pause = Pause(
             RemoteViewStream.send.__code__,
             lambda local: local["cmd"].get("type") == "terminalClose",
-        ) as pause:
+        )
+        reopened = threading.Event()
+        with Pauses(pause, _route_seen(reopened, "terminalOpen")):
             hang_up = threading.Thread(
                 target=views._hang_up_detached, args=(stream, "term-race", conn_a),
             )
@@ -351,7 +384,8 @@ class RemoteViewsTest(TwoClientHarness):
                 "type": "terminalOpen", "tab_id": "term-race", "cols": 80, "rows": 24,
                 "workDir": "", "machine": "box",
             })
-            time.sleep(1.0)
+            self.assertTrue(reopened.wait(30), "c's open reached its route")
+            self.assertFalse(pause.expired)
             pause.release()
             hang_up.join(30)
         opened = self.wait_event(c, "terminalOpened", timeout=60, tab_id="term-race")
@@ -580,49 +614,53 @@ class RemoteViewsTest(TwoClientHarness):
         """
         if not _PLAYWRIGHT_CACHE.is_dir():
             self.skipTest("Playwright browsers are not installed")
-        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        base = f"http://127.0.0.1:{httpd.server_address[1]}"
-        saved = {k: os.environ.get(k) for k in ("KISS_HEADLESS", "KISS_BROWSER_HOME")}
-        os.environ["KISS_HEADLESS"] = "1"
-        os.environ["KISS_BROWSER_HOME"] = base + "/"
-        self.remote.stop()
-        if here:
-            save_config({"remote_password": "pw-remote"})
-            self.box = RemoteAccessServer(
-                host="127.0.0.1", port=find_free_port(), work_dir=str(self.remote_work),
-                use_tunnel=False, local_endpoint_file=Path(self.remote_dir) / "box.json",
-            )
-            asyncio.run_coroutine_threadsafe(self.box.start_async(), self.loop).result(60)
-            address = f"https://127.0.0.1:{self.box.port}"
-        else:
-            self.remote = start_remote_daemon(
-                Path(self.remote_dir) / "home2", password="pw-remote",
-            )
-            address = self.remote.url
-        self.a.send({
-            "type": "machineAction", "action": "add", "name": "box",
-            "address": address, "machinePassword": "pw-remote",
-        })
-        self.wait_for(lambda: len(self.a.of_type("machines")) >= 2, what="box re-added")
-        try:
-            check(base)
-        finally:
+        # Each acquisition registers its own undo at once: a failure anywhere
+        # (the restart, the re-add, *check*) undoes what was done, in reverse.
+        with contextlib.ExitStack() as undo:
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            undo.callback(httpd.server_close)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            undo.callback(httpd.shutdown)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            for key, value in (("KISS_HEADLESS", "1"), ("KISS_BROWSER_HOME", base + "/")):
+                undo.callback(_restore_env, key, os.environ.get(key))
+                os.environ[key] = value
+            undo.callback(web_stealth.stop_virtual_display)
+            self.remote.stop()
             if here:
-                asyncio.run_coroutine_threadsafe(self.box.stop_async(), self.loop).result(60)
-            web_stealth.stop_virtual_display()
-            httpd.shutdown()
-            httpd.server_close()
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+                save_config({"remote_password": "pw-remote"})
+                self.box = RemoteAccessServer(
+                    host="127.0.0.1", port=find_free_port(), work_dir=str(self.remote_work),
+                    use_tunnel=False, local_endpoint_file=Path(self.remote_dir) / "box.json",
+                )
+                undo.callback(self._stop_box)
+                asyncio.run_coroutine_threadsafe(self.box.start_async(), self.loop).result(60)
+                address = f"https://127.0.0.1:{self.box.port}"
+            else:
+                self.remote = start_remote_daemon(
+                    Path(self.remote_dir) / "home2", password="pw-remote",
+                )
+                address = self.remote.url
+            # The answer to this add, not any earlier ``machines`` push.
+            self._machine_action(
+                self.a, 2, action="add", name="box", address=address,
+                machinePassword="pw-remote",
+            )
+            check(base)
+
+    def _stop_box(self) -> None:
+        """Stop ``self.box``, the second daemon of this process."""
+        asyncio.run_coroutine_threadsafe(self.box.stop_async(), self.loop).result(60)
 
     def _open_page(self, client: Client, url: str) -> str:
         """Open *url* on ``box`` from *client*; the namespaced id of the focused tab."""
+        before = len(client.of_type("openBrowserTab", focus=True))
         client.send({"type": "browserOpen", "url": url, "machine": "box"})
-        return str(self.wait_event(client, "openBrowserTab", timeout=120, focus=True)["tab_id"])
+        opened = self.wait_for(
+            lambda: client.of_type("openBrowserTab", focus=True)[before:], timeout=120,
+            what=f"{client.name}: the tab of {url}",
+        )
+        return str(opened[0]["tab_id"])
 
     @staticmethod
     def _live_remote_tabs(client: Client) -> set[str]:
@@ -657,15 +695,18 @@ class RemoteViewsTest(TwoClientHarness):
         self.wait_event(b, "openBrowserTab", timeout=60, tab_id=tab_id)
         self._show(a, tab_id)
         self.wait_event(a, "browserFrame", timeout=60, tab_id=tab_id)
-        with Pause(
+        pause = Pause(
             RemoteViewStream.send.__code__,
             lambda local: local["cmd"].get("type") == "browserViewport"
             and not local["cmd"].get("visible"),
-        ) as pause:
+        )
+        shown = threading.Event()
+        with Pauses(pause, _route_seen(shown, "browserViewport", visible=True)):
             self._hide(a, tab_id)
             self.assertTrue(pause.paused.wait(10), "a's hide reached its send")
             self._show(b, tab_id)
-            time.sleep(1.0)
+            self.assertTrue(shown.wait(30), "b's show reached its route")
+            self.assertFalse(pause.expired)
             pause.release()
         self.wait_event(b, "browserFrame", timeout=60, tab_id=tab_id)
         self.assertEqual(len(self._viewers(tab_id)), 1)
@@ -676,15 +717,18 @@ class RemoteViewsTest(TwoClientHarness):
             what="frames for the new viewer after the stale hide",
         )
 
-        with Pause(
+        pause = Pause(
             RemoteViewStream.send.__code__,
             lambda local: local["cmd"].get("type") == "browserOpen"
             and str(local["cmd"].get("url", "")).endswith("/pageA"),
-        ) as pause:
+        )
+        second = threading.Event()
+        with Pauses(pause, _route_seen(second, "browserOpen", url=base + "/pageB")):
             a.send({"type": "browserOpen", "url": base + "/pageA", "machine": "box"})
             self.assertTrue(pause.paused.wait(10), "a's open reached its send")
             b.send({"type": "browserOpen", "url": base + "/pageB", "machine": "box"})
-            time.sleep(1.0)
+            self.assertTrue(second.wait(30), "b's open reached its route")
+            self.assertFalse(pause.expired)
             pause.release()
         # The focused reply precedes the page's navigation: the page each
         # reply names is told by the state that follows.
@@ -781,25 +825,43 @@ class RemoteViewsTest(TwoClientHarness):
             return True
 
         connecting = Pause(RemoteViewStream.__init__.__code__, lambda local: True)
-        closing = Pause(RemoteViewStream.close.__code__, not_the_winner)
+        # The nested holds span at most 360 s of bounded waits below; each
+        # outlasts them all, and leaving the block releases every one.
+        hold = 600.0
+        closing = Pause(RemoteViewStream.close.__code__, not_the_winner, hold)
         stale_open = Pause(
             RemoteViewStream._relay_browser.__code__,
             lambda local: local["self"] in losers and local["kind"] == "openBrowserTab",
+            hold,
         )
         stale_close = Pause(
             RemoteViewStream._relay_browser.__code__,
             lambda local: local["self"] in losers and local["kind"] == "closeBrowserTab",
+            hold,
         )
-        with Pauses(connecting, closing, stale_open, stale_close):
+        listed = threading.Event()
+        answered = Pause(
+            RemoteViewStream._relay_snapshot.__code__,
+            lambda local: local["self"] in losers and noted(listed, local),
+        )
+        with Pauses(connecting, closing, stale_open, stale_close, answered):
             a.send({"type": "browserOpen", "url": base + "/", "machine": "box"})
             self.assertTrue(connecting.paused.wait(30), "a's open never connected a stream")
             # b's open connects and registers the winner while a's is held.
             b.send({"type": "browserOpen", "url": base + "/second", "machine": "box"})
-            second = str(self.wait_event(b, "openBrowserTab", timeout=120, focus=True)["tab_id"])
+            # Within the 60 s a Pause holds a thread: a's connect must still be held.
+            second = str(self.wait_event(b, "openBrowserTab", timeout=50, focus=True)["tab_id"])
             winner = views._streams["box"]
+            self.assertFalse(connecting.expired, "a's held connect was let go before b won")
             connecting.release()
             self.assertTrue(closing.paused.wait(30), "the loser never reached its close")
             loser = losers[0]
+            # The machine tells a stream of its pages once the stream asked
+            # for them, as the one in service did.  A stream that was in
+            # service until another replaced it asked too: the loser asks
+            # as that one did, and has its answer.
+            loser.request_pages()
+            self.assertTrue(listed.wait(30), "the loser never had the machine's pages")
             # A page opened through the winner now is relayed by both
             # streams (a's own commands queue behind its held open).
             b.send({"type": "browserOpen", "url": base + "/third", "machine": "box"})
@@ -816,12 +878,18 @@ class RemoteViewsTest(TwoClientHarness):
             b.send({"type": "browserClose", "tab_id": third})
             for client in (a, b):
                 self.wait_event(client, "closeBrowserTab", timeout=60, tab_id=third)
+            self.assertFalse(stale_open.expired, "the stale open was let go before the close")
             stale_open.release()
             self.assertTrue(stale_close.paused.wait(30), "the loser passed the stale open")
             # ready is a delivery barrier; inspect lifecycle events, not its
             # repairing snapshot, while the loser's matching close is held.
+            snapshots = len(b.of_type("browserTabs", remote=True))
             b.ready()
-            self.wait_event(b, "browserTabs", remote=True)
+            self.wait_for(
+                lambda: len(b.of_type("browserTabs", remote=True)) > snapshots,
+                timeout=30, what="the snapshot answering b's ready",
+            )
+            self.assertFalse(stale_close.expired, "the stale close was let go before the ready")
             lifecycle = [
                 e["type"] for e in b.events
                 if e.get("tab_id") == third
@@ -833,6 +901,7 @@ class RemoteViewsTest(TwoClientHarness):
             stale_close.release()
             loser._thread.join(30)
             self.assertFalse(loser._thread.is_alive())
+            self.assertFalse(closing.expired, "the loser's close was let go before its drop")
             closing.release()
         self.wait_event(a, "openBrowserTab", timeout=120, focus=True)
         self.assertIs(views._streams.get("box"), winner)
@@ -860,24 +929,30 @@ class RemoteViewsTest(TwoClientHarness):
         tab_id = self._open_page(a, base + "/")
         self.wait_event(b, "openBrowserTab", timeout=60, tab_id=tab_id)
         c = self.open_client("c")
-        with Pause(
+        pause = Pause(
             RemoteViews.deliver_to.__code__,
             lambda local: '"browserTabs"' in str(local.get("text", "")),
-        ) as pause:
+        )
+        closing = threading.Event()
+        with Pauses(pause, _route_seen(closing, "browserClose")):
             c.ready()
             self.assertTrue(pause.paused.wait(10), "the replay reached its delivery")
             b.send({"type": "browserClose", "tab_id": tab_id})
-            time.sleep(1.0)
+            self.assertTrue(closing.wait(30), "b's close reached its route")
+            self.assertFalse(pause.expired)
             pause.release()
         self.wait_event(c, "closeBrowserTab", timeout=60, tab_id=tab_id)
         self.wait_event(c, "browserTabs", timeout=30, remote=True)
         self.wait_for(lambda: not self._views()._streams, timeout=30, what="idle stream closed")
         self.assertEqual(self._live_remote_tabs(c), set())
+        # b drains its own connection: its close is awaited, not inferred from c's.
+        self.wait_event(b, "closeBrowserTab", timeout=60, tab_id=tab_id)
         self.assertEqual(self._live_remote_tabs(b), set())
 
         # A page away while the last remote page closes and its stream
         # goes: its ready gets an empty remote snapshot.
         again = self._open_page(a, base + "/again")
+        self.assertNotEqual(again, tab_id)
         self.wait_event(b, "openBrowserTab", timeout=60, tab_id=again)
         b.close()
         a.send({"type": "browserClose", "tab_id": again})

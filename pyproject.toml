@@ -34,51 +34,54 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "openai>=2.13.0",
-    # >=1.0: the SDK speaks HTTP through httpx2 and kiss.core.models.
-    # anthropic_model builds its Timeout / catches its exceptions from httpx2.
+    "openai>=3.76.1",
+    # Gemini's custom transport and the decisions client still use httpx;
+    # the OpenAI and Anthropic SDKs now both depend on httpx2 instead.
+    "httpx>=0.28.1",
     # [bedrock] pulls boto3/botocore for the SigV4 signing of
     # ``bedrock/<model id>`` requests (kiss.core.models.anthropic_model).
-    "anthropic[bedrock]>=1.0.0",
+    "anthropic[bedrock]>=2.25.0",
     # [crt] (awscrt) lets botocore read the credentials ``aws login``
     # (AWS CLI >= 2.32) caches; without it a profile with a
     # ``login_session`` raises MissingDependencyException.
-    "botocore[crt]",
-    "rich>=14.2.0",
+    "botocore[crt]>=1.45.7",
+    "rich>=15.0.0",
     # Markdown -> HTML conversion for finish()'s HTML summary guarantee
     # (kiss.core.utils.ensure_html).
-    "markdown-it-py>=3.0.0",
-    "docker>=7.0.0",
-    "google-genai>=0.30.0",
+    "markdown-it-py>=4.4.0",
+    "docker>=7.2.0",
+    "google-genai>=3.12.0",
     # Memory index scan and near-duplicate matrix products (kiss.core.memoryfield).
-    "numpy>=1.26.0",
-    "pyyaml>=6.0.0",
+    "numpy>=2.5.5",
+    "pyyaml>=6.0.5",
     # The time zone database for ``zoneinfo`` (the browser's time zone,
     # kiss.agents.sorcar.web_stealth): Windows has none, and neither has a
     # minimal Linux install.
-    "tzdata>=2025.2",
-    "pydantic>=2.0.0",
-    "pydantic-settings>=2.14.2",  # CVE-2026-58203 fixed in 2.14.2
-    "flask>=3.0.0",
-    "playwright>=1.40.0",
+    "tzdata>=2026.6",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "flask>=3.1.3",
+    # 1.65 moved the driver transport and changed CDP session creation.
+    # Stay on the same API and Chromium build as Patchright (web_stealth).
+    "playwright>=1.64.1,<1.65",
     # Patched Playwright driver without the CDP leaks bot-protection
     # vendors fingerprint (kiss.agents.sorcar.web_stealth).
-    "patchright>=1.63.0",
+    "patchright>=1.64.4",
     # Speaker identification of browser voice input (kiss.server.speech).
-    # Pinned to 0.3.44: it is the newest release shipping macOS wheels
-    # (0.3.45 only publishes Linux/Windows wheels).
-    "vosk==0.3.44",
+    # 0.3.44 is the last release with macOS wheels.
+    "vosk==0.3.44; sys_platform == 'darwin'",
+    "vosk>=0.3.45; sys_platform != 'darwin'",
     # Real-microphone end-to-end tests (tests/webapp) only.
-    "sounddevice>=0.5.0",
-    "slack_sdk>=3.30.0",
-    "google-api-python-client>=2.100.0",
-    "requests>=2.33.0",  # PYSEC-2026-2275 fixed in 2.33.0
+    "sounddevice>=0.5.6",
+    "slack_sdk>=3.53.0",
+    "google-api-python-client>=2.204.1",
+    "requests>=2.34.2",
     # The repository has a top-level ``brotli`` gitlink.  Without the real
     # codec installed, Python exposes that directory as a namespace package;
     # urllib3 mistakes it for Brotli support and crashes while importing.
-    "brotli>=1.2.0",
-    "harbor>=0.24.0",
-    "websockets>=15.0",
+    "brotli>=1.2.1",
+    "harbor>=0.25.0",
+    "websockets>=15.0.1",
     # This machine's load (CPU, memory, disk I/O), which the Machines pane
     # draws (kiss.server.machine_load).
     "psutil>=7.2.2",
@@ -89,13 +92,13 @@ dependencies = [
     # PKCS7 decryption and X.509 chain verification, which KISS never calls
     # (it only mints its own TLS certificate in kiss.core.tls_certs and
     # signs with Ed25519 in qq_sea).
-    "cryptography>=50.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "cryptography>=51.0.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "cryptography>=48.0.1,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    # Official MCP SDK: client transports + OAuth used by the
-    # the MCP tool integration.  1.28.1 closes the SSE/Streamable-HTTP
-    # session-hijack, cross-client task access and WebSocket Host/Origin
-    # advisories.
-    "mcp>=1.28.1",
+    # Sorcar uses the v1 client and server APIs. Semgrep 1.190.0 requires
+    # mcp==1.29.0 and wcmatch~=8.3. Require the patched v1 SDK wherever
+    # that scanner isn't installed (including Windows and Intel Macs).
+    "mcp>=1.29.0,<2; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
+    "mcp>=1.30.0,<2; sys_platform != 'linux' and (sys_platform != 'darwin' or platform_machine != 'arm64')",
     # Static-analysis scanners wired into SWEDefend's taint/dataflow
     # provenance layer (swedefend.defense.provenance): the harness invokes
     # ./.venv/bin/bandit and ./.venv/bin/semgrep to flag dangerous sinks.
@@ -108,16 +111,16 @@ dependencies = [
     # missing scanner as a scanner error.  Two requirements rather than
     # one marker with an ``or``: uv then resolves Windows in a fork of
     # its own, where semgrep's pywin32 pin does not exist.
-    "semgrep>=1.188.0; sys_platform == 'linux'",
-    "semgrep>=1.188.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "semgrep>=1.190.0; sys_platform == 'linux'",
+    "semgrep>=1.190.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     # PostgreSQL driver for the postgres channel agent
     # (kiss.agents.third_party_agents.postgres.postgres_sea).
-    "psycopg[binary]>=3.2.0",
-    "qrcode>=8.0",
+    "psycopg[binary]>=3.3.10",
+    "qrcode>=8.3.1",
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]
@@ -142,80 +145,76 @@ packages = ["src/kiss", "projects/swedefend"]
 
 [dependency-groups]
 dev = [
-    "mypy>=1.19.1",
-    "ruff>=0.14.9",
-    # 9.0.3 closes PYSEC-2026-1845.  9.1.0/9.1.1 lose a package's conftest
-    # fixtures when a file from the parent directory is listed between that
-    # package's files (pytest-dev/pytest#14635; the split test runs do
-    # exactly that).  Fixed upstream, unreleased: lift the cap at 9.1.2.
-    "pytest>=9.0.3,<9.1",
-    "pytest-cov>=7.0.0",
+    "mypy>=2.5.0",
+    "ruff>=0.17.8",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
     "pytest-timeout>=2.4.0",
     "mdformat>=1.0.0",
-    "requests>=2.33.0",
-    "types-requests>=2.32.4.20260107",
+    "requests>=2.34.2",
+    "types-requests>=2.33.0.20261030",
     # The [nodejs] extra ships node as a wheel; without it pyright installs
     # node through nodeenv, whose version parser crashes on node's
     # "-alpha" release tags.
-    "pyright[nodejs]>=1.1.408",
-    # 1.3.1 closes the Host-header path confusion, unbounded urlencoded
-    # form (DoS) and HTTPEndpoint method-dispatch advisories.
-    "starlette>=1.3.1",
-    "types-qrcode>=8.2.0.20260518",
+    "pyright[nodejs]>=1.1.414",
+    "starlette>=1.11.2",
+    "types-qrcode>=8.3.0.20261218",
     "types-psutil>=7.2.2.20261217",
     # The Matrix channel imports it lazily; the Matrix tests need it installed.
-    "matrix-nio>=0.25.2",
+    "matrix-nio>=0.26.0",
 ]
 
 # Minimal dependencies for kiss.core module only
 core = [
-    "numpy>=1.26.0",
-    "pydantic>=2.0.0",
-    "pydantic-settings>=2.14.2",
-    "pyyaml>=6.0.0",
-    "rich>=14.2.0",
+    "httpx>=0.28.1",
+    "numpy>=2.5.5",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "pyyaml>=6.0.5",
+    "rich>=15.0.0",
 ]
 
 # Core + Anthropic Claude support
 claude = [
     {include-group = "core"},
-    "anthropic>=1.0.0",
+    "anthropic>=2.25.0",
 ]
 
 # Core + OpenAI support
 openai = [
     {include-group = "core"},
-    "openai>=2.13.0",
+    "openai>=3.76.1",
 ]
 
 # Core + Google Gemini support
 gemini = [
     {include-group = "core"},
-    "google-genai>=0.30.0",
+    "google-genai>=3.12.0",
 ]
 
 # Core + dependencies for kiss.agents.sorcar (web tools, MCP)
 sorcar = [
     {include-group = "core"},
-    "playwright>=1.40.0",
-    "patchright>=1.63.0",
-    "mcp>=1.28.1",
+    "playwright>=1.64.1,<1.65",
+    "patchright>=1.64.4",
+    "mcp>=1.29.0,<2",
 ]
 
 # Sorcar (which includes core) + dependencies for kiss.server
 server = [
     {include-group = "sorcar"},   # transitively includes core
-    "websockets>=15.0",
-    "cryptography>=50.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "websockets>=15.0.1",
+    "cryptography>=51.0.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "cryptography>=48.0.1,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    "vosk==0.3.44",
-    "sounddevice>=0.5.0",
+    "vosk==0.3.44; sys_platform == 'darwin'",
+    "vosk>=0.3.45; sys_platform != 'darwin'",
+    "sounddevice>=0.5.6",
     "psutil>=7.2.2",              # kiss.server.machine_load
-    "flask>=3.0.0",               # needed: web_server.py top-level-imports kiss.viz_trajectory.server
+    "flask>=3.1.3",               # needed: web_server.py top-level-imports kiss.viz_trajectory.server
 ]
 
 docker = [
-    "docker>=7.0.0",
+    "docker>=7.2.0",
 ]
 
 [tool.pytest.ini_options]
@@ -248,7 +247,7 @@ addopts = "-m 'not slow and not process_killer'"
 # Silence non-actionable third-party DeprecationWarnings that the test
 # session cannot fix locally:
 #   * ``google.genai`` re-exports ``typing._UnionGenericAlias`` (slated
-#     for removal in Python 3.17). We pin ``google-genai>=0.30.0`` and
+#     for removal in Python 3.17). We pin ``google-genai>=3.12.0`` and
 #     upstream tracks the migration there — no local code uses the
 #     private alias, so the warning is pure noise surfaced by importing
 #     the SDK.
@@ -392,23 +391,25 @@ select = ["E", "F", "W", "I", "N", "UP"]
 ignore = []
 
 [tool.uv]
-# Floors for packages KISS does not import itself but that arrive through the
-# dependency tree.  They keep ``uv lock`` from ever resolving a release with a
-# published advisory (pip-audit, 2026-09-26); each is the first fixed release.
+# Lower bounds for transitive dependencies with published fixes. Keep these
+# even when the current lock resolves newer versions (OSV, 2026-12-23).
 constraint-dependencies = [
-    "aiohttp>=3.14.3",
+    "aiohttp>=3.14.4",
     "anyio>=4.14.2",
     "click>=8.3.3",
+    "filelock>=4.3.0",
     "h2>=4.4.1",
     "hpack>=4.2.0",
     "httplib2>=0.32.0",
     "idna>=3.15",
-    "litellm>=1.84.0",
-    "pyasn1>=0.6.4",
+    "litellm>=1.103.1",
+    "pyasn1>=0.6.5",
     "pygments>=2.20.0",
     "python-dotenv>=1.2.2",
     "python-multipart>=0.0.31",
-    "urllib3>=2.7.0",
+    "semver>=3.1.3",
+    "urllib3>=2.8.0",
+    "werkzeug>=3.1.9",
 ]
 
 [tool.uv.workspace]

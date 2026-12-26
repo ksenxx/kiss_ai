@@ -29,17 +29,15 @@ from __future__ import annotations
 import os
 from typing import Any
 
-import httpx
+import httpx2
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
-from botocore.credentials import Credentials
-from botocore.session import Session
 from openai import OpenAI
 
 from kiss.core import user_config
-from kiss.core.kiss_error import KISSError
 from kiss.core.locked import locked_call
 from kiss.core.models.anthropic_model import _bedrock_credentials
+from kiss.core.models.aws_credentials import signing_credentials
 from kiss.core.models.model import ThinkingCallback, TokenCallback
 from kiss.core.models.model_info import (
     bedrock_model_id,
@@ -90,33 +88,6 @@ def runtime_base_url(region: str) -> str:
     )
 
 
-def _signing_credentials(access_key: str, secret_key: str, session_token: str) -> Any:
-    """Return the botocore credentials the requests are signed with.
-
-    The configured access key pair, else what boto3's default chain finds
-    (the environment, ``~/.aws``, an ``aws login`` or SSO session, a
-    role); the chain's credentials renew themselves when they are frozen
-    for a signature.
-
-    Args:
-        access_key: The configured ``AWS_ACCESS_KEY_ID``, or ``""``.
-        secret_key: The configured ``AWS_SECRET_ACCESS_KEY``, or ``""``.
-        session_token: The configured ``AWS_SESSION_TOKEN``, or ``""``.
-
-    Raises:
-        KISSError: When neither source holds credentials.
-    """
-    if access_key and secret_key:
-        return Credentials(access_key, secret_key, session_token or None)
-    credentials = Session().get_credentials()
-    if credentials is None:
-        raise KISSError(
-            "No AWS credentials for Amazon Bedrock: set AWS_BEARER_TOKEN_BEDROCK, or "
-            "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or configure the AWS credential chain."
-        )
-    return credentials
-
-
 class _SigV4OpenAI(OpenAI):
     """The OpenAI SDK client, signing every request for Amazon Bedrock with SigV4."""
 
@@ -125,7 +96,7 @@ class _SigV4OpenAI(OpenAI):
 
         Args:
             aws_credentials: The botocore credentials to sign with
-                (:func:`_signing_credentials`).
+                (:func:`~kiss.core.models.aws_credentials.signing_credentials`).
             aws_region: The region the signature is scoped to.
             **kwargs: The ``OpenAI`` client options, without ``api_key``.
         """
@@ -133,7 +104,7 @@ class _SigV4OpenAI(OpenAI):
         self._aws_credentials = aws_credentials
         self._aws_region = aws_region
 
-    def _prepare_request(self, request: httpx.Request) -> None:
+    def _prepare_request(self, request: httpx2.Request) -> None:
         """Replace the SDK's bearer header with the SigV4 signature of *request*.
 
         The SDK calls this for every attempt, so a retry is signed afresh:
@@ -215,7 +186,8 @@ class BedrockOpenAIModel(OpenAICompatibleModel2):
         client: a region or key pair saved between two runs reaches the
         next one, and its client is never kept under the other's reuse key.
         The model's prices follow that region too (an in-region id costs
-        more in AWS GovCloud).
+        more in AWS GovCloud).  The settings end the reuse key: whose
+        pair signs is told by them there (``Model._note_reading``).
         """
         self._aws_settings = locked_call(user_config._config_lock, _bedrock_credentials)
         bedrock_rebill_for_region(self, self._aws_settings[3])
@@ -223,9 +195,25 @@ class BedrockOpenAIModel(OpenAICompatibleModel2):
         extra_headers = self.model_config.get("extra_headers") or {}
         headers = tuple(sorted(extra_headers.items()))
         self._reuse_client(
-            (self.base_url, self.api_key, headers, self.send_once, self._aws_settings),
+            (self.base_url, self.api_key, headers, self.send_once, *self._aws_settings),
             self._build_client,
         )
+
+    def _create_embeddings(
+        self, model_to_use: str, text_or_texts: str | list[str]
+    ) -> list[list[float]]:
+        """Send an embeddings request, signed like every other request of this adapter.
+
+        The request goes through a client of its own
+        (:meth:`OpenAICompatibleBase._create_embeddings`), built from the
+        AWS settings last read.  They are read again first, as before a
+        request of the conversation (:meth:`_ensure_client`): that client
+        signs with the credentials whose use was just asked
+        (:meth:`Model._reuse_client`), not with those of an earlier
+        reading.
+        """
+        self._ensure_client()
+        return super()._create_embeddings(model_to_use, text_or_texts)
 
     def _build_client(self) -> OpenAI:
         """Return a new SDK client for the endpoint and credentials last read.
@@ -247,7 +235,7 @@ class BedrockOpenAIModel(OpenAICompatibleModel2):
             client = OpenAI(api_key=self.api_key, **options)
         else:
             client = _SigV4OpenAI(
-                aws_credentials=_signing_credentials(access_key, secret_key, session_token),
+                aws_credentials=signing_credentials(access_key, secret_key, session_token, region),
                 aws_region=region,
                 **options,
             )

@@ -28,7 +28,6 @@ the same shape as the paths below.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import tempfile
@@ -43,7 +42,7 @@ from kiss.core.models import codex_model
 from kiss.core.models import openai_compatible_model as oai
 from kiss.core.models.stream_abort import StreamAbortWatchdog
 from kiss.core.user_config import _config_lock, save_config
-from kiss.tests.server.test_audit1013_printer_lock_injection import _hammer, _lock_is_free
+from kiss.tests.lock_injection import hammer, lock_is_free
 
 
 def _construct_base() -> None:
@@ -54,8 +53,10 @@ def _construct_base() -> None:
 def _artifact_dir() -> None:
     """``get_artifact_dir`` chooses the directory once under ``_artifact_dir_lock``.
 
-    The choice is forgotten first so every call takes the lock (the
-    directory is created under the child's temporary working directory).
+    The choice is forgotten first so every call takes the lock, and makes
+    a job directory of its own: ``run_hammer`` moves the child's project
+    directory, under which they go, to a temporary one under the parent
+    test's ``tmp_path``.
     """
     config._artifact_dir = None
     config.get_artifact_dir()
@@ -143,30 +144,35 @@ class _QueryEmbedding:
 def run_hammer(name: str) -> None:
     """Child-process body: hammer the path *name* and check its lock stays free."""
     if name == "base":
-        _hammer(_construct_base, {"Base._class_lock": Base._class_lock})
+        hammer(_construct_base, {"Base._class_lock": Base._class_lock})
     elif name == "artifact_dir":
-        os.chdir(tempfile.mkdtemp(prefix="audit1013-artifacts-"))
-        _hammer(_artifact_dir, {"_artifact_dir_lock": config._artifact_dir_lock})
+        # The job directories go under the project directory, not the
+        # working one: with only that one moved, each run of this path left
+        # about 6,000 empty ones in the checkout's ``.kiss.artifacts/jobs``.
+        root = Path(tempfile.mkdtemp(prefix="audit1013-artifacts-"))
+        config._PROJECT_DIR = root
+        assert config.get_jobs_root().is_relative_to(root), "job directories in the checkout"
+        hammer(_artifact_dir, {"_artifact_dir_lock": config._artifact_dir_lock})
     elif name == "verdict":
         lock = oai._ADAPTIVE_TOOL_EFFORT_LOCK
-        _hammer(_tool_effort_verdicts, {"_ADAPTIVE_TOOL_EFFORT_LOCK": lock})
+        hammer(_tool_effort_verdicts, {"_ADAPTIVE_TOOL_EFFORT_LOCK": lock})
     elif name == "codex_default":
         lock = codex_model._default_model_lock
-        _hammer(_codex_default_model_answers, {"_default_model_lock": lock}, contend=lock)
+        hammer(_codex_default_model_answers, {"_default_model_lock": lock}, contend=lock)
     elif name == "handoff":
-        _hammer(_BrowserHandoffClaim(), {"browser_handoff._lock": browser_handoff._lock})
+        hammer(_BrowserHandoffClaim(), {"browser_handoff._lock": browser_handoff._lock})
     elif name == "config":
-        _hammer(_save_default_model, {"_config_lock": _config_lock})
+        hammer(_save_default_model, {"_config_lock": _config_lock})
     elif name == "secrets":
         lock = secret_redaction._reading
-        _hammer(_redact_tool_output, {"secret_redaction._reading": lock}, contend=lock)
+        hammer(_redact_tool_output, {"secret_redaction._reading": lock}, contend=lock)
     elif name == "stream":
         call = _StreamWatchdog()
-        _hammer(call, {})
-        assert all(_lock_is_free(lock) for lock in call.locks), "a watchdog lock leaked"
+        hammer(call, {})
+        assert all(lock_is_free(lock) for lock in call.locks), "a watchdog lock leaked"
     else:
         query = _QueryEmbedding()
-        _hammer(query, {"_query_lock": query.index._query_lock})
+        hammer(query, {"_query_lock": query.index._query_lock})
 
 
 def test_core_lock_paths(tmp_path: Path) -> None:
@@ -176,9 +182,17 @@ def test_core_lock_paths(tmp_path: Path) -> None:
     lands after ``save_config`` staged ``.config.json-<hex>`` and before
     its cleanup removed it leaves that file behind, and in the session's
     home it made every later ``load_config`` of the session on Windows
-    wait 10 s for a write it took to be in flight.
+    wait 10 s for a write it took to be in flight.  Their temporary
+    directories (the memory and artifact roots) are under *tmp_path*
+    too, which the parent removes whatever the children did.
     """
-    env = {**os.environ, "KISS_HOME": str(tmp_path)}
+    from kiss.tests.conftest import source_pinned_env  # not at import: the children import this
+
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    env = source_pinned_env(
+        KISS_HOME=str(tmp_path), TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp),
+    )
     for name in (
         "base", "artifact_dir", "verdict", "codex_default", "handoff", "config", "secrets",
         "stream", "query",

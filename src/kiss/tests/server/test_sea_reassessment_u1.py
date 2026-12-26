@@ -39,6 +39,7 @@ import re
 import threading
 import time
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,7 @@ from kiss.core import tool_interrupt
 from kiss.server import task_runner
 from kiss.server.server import _subagent_is_done
 from kiss.tests.agents.sorcar.test_dispatch_timeout import _StopConfirmingDaemon
+from kiss.tests.server import test_sea_simplification_proposals as _proposals
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     IsolatedKissHome,
@@ -59,19 +61,13 @@ from kiss.tests.server.parallel_agent_harness import (
     request_text,
     tool_call_response,
 )
-from kiss.tests.server.test_sea_simplification_proposals import _Daemon
+from kiss.tests.server.pause import Pause
+
+# The shared fixtures (module attributes, so pytest collects them here too).
+home = _proposals.home
+daemon_endpoint = _proposals.daemon_endpoint
 
 _JOB_ID = re.compile(r"job (agent-[0-9a-f]{8})")
-
-
-@pytest.fixture
-def home() -> Iterator[IsolatedKissHome]:
-    isolated = IsolatedKissHome(prefix="kiss-sea-u1-")
-    isolated.write_config(classify_tasks=False)
-    try:
-        yield isolated
-    finally:
-        isolated.cleanup()
 
 
 @pytest.fixture(autouse=True)
@@ -106,7 +102,7 @@ def _busy_step() -> dict[str, Any]:
 
 
 def _run_parent(
-    home: IsolatedKissHome, daemon: _Daemon, model: StandInModelServer, task: str,
+    home: IsolatedKissHome, endpoint_file: str, model: StandInModelServer, task: str,
 ) -> daemon_client.TaskResult:
     from kiss.server import sorcar
 
@@ -115,7 +111,7 @@ def _run_parent(
         work_dir=str(home.repo),
         model=STANDIN_MODEL,
         model_config=model.model_config,
-        endpoint_file=daemon.endpoint_file,
+        endpoint_file=endpoint_file,
         timeout=300,
     )
 
@@ -126,20 +122,19 @@ def _run_parent(
 
 
 def test_timeout_hands_back_a_running_job_whose_result_wait_collects(
-    home: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch,
+    home: IsolatedKissHome, daemon_endpoint: str,
 ) -> None:
-    daemon = _Daemon(home)
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", daemon.endpoint_file)
+    child_started = threading.Event()
+    release = threading.Event()
     parent_steps: list[str] = []
     observed: dict[str, Any] = {}
 
     def responder(request: dict[str, Any]) -> dict[str, Any]:
         text = request_text(request)
         if _is_child(text, "CHILD-SLOW"):
-            started = observed.setdefault("child_started", time.monotonic())
-            if time.monotonic() - started < 3.0:
-                return _busy_step()
-            return finish_response("slow child done")
+            child_started.set()
+            # Busy until the parent has looked at it after the notice.
+            return finish_response("slow child done") if release.is_set() else _busy_step()
         parent_steps.append(text)
         step = len(parent_steps)
         if step == 1:
@@ -148,9 +143,11 @@ def test_timeout_hands_back_a_running_job_whose_result_wait_collects(
             )
         if step == 2:
             # The notice arrived; the sub-task is still live on the daemon.
+            observed["child_started"] = child_started.wait(30)
             child = _task_row("CHILD-SLOW")
             observed["child_task_id"] = child["id"]
             observed["child_live_at_notice"] = not _subagent_is_done(child["id"])
+            release.set()
             job_id = _JOB_ID.search(text).group(1)  # type: ignore[union-attr]
             return tool_call_response(
                 "agent_job", {"job_id": job_id, "action": "wait", "timeout_seconds": "60"},
@@ -159,8 +156,11 @@ def test_timeout_hands_back_a_running_job_whose_result_wait_collects(
 
     model = StandInModelServer(responder)
     try:
-        result = _run_parent(home, daemon, model, "PARENT run a slow sub-agent with a 1s bound")
+        result = _run_parent(
+            home, daemon_endpoint, model, "PARENT run a slow sub-agent with a 1s bound",
+        )
         assert result.success is True, result
+        assert observed["child_started"] is True
         assert "parent done" in result.text
         notice = parent_steps[1]
         assert re.search(
@@ -179,8 +179,8 @@ def test_timeout_hands_back_a_running_job_whose_result_wait_collects(
         assert "slow child done" in str(row["result"]), row["result"]
         assert not persistence._is_failed_result(str(row["result"]))
     finally:
+        release.set()
         model.stop()
-        daemon.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -189,10 +189,9 @@ def test_timeout_hands_back_a_running_job_whose_result_wait_collects(
 
 
 def test_kill_after_the_notice_stops_the_sub_task(
-    home: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch,
+    home: IsolatedKissHome, daemon_endpoint: str,
 ) -> None:
-    daemon = _Daemon(home)
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", daemon.endpoint_file)
+    child_started = threading.Event()
     release = threading.Event()
     parent_steps: list[str] = []
     observed: dict[str, Any] = {}
@@ -200,6 +199,7 @@ def test_kill_after_the_notice_stops_the_sub_task(
     def responder(request: dict[str, Any]) -> dict[str, Any]:
         text = request_text(request)
         if _is_child(text, "CHILD-FOREVER"):
+            child_started.set()
             return finish_response("released") if release.is_set() else _busy_step()
         parent_steps.append(text)
         step = len(parent_steps)
@@ -208,6 +208,7 @@ def test_kill_after_the_notice_stops_the_sub_task(
                 "run_agent", {"task": "CHILD-FOREVER never finish", "timeout": "1"},
             )
         if step == 2:
+            observed["child_started"] = child_started.wait(30)
             child = _task_row("CHILD-FOREVER")
             observed["child_task_id"] = child["id"]
             observed["live_before_kill"] = not _subagent_is_done(child["id"])
@@ -219,8 +220,9 @@ def test_kill_after_the_notice_stops_the_sub_task(
 
     model = StandInModelServer(responder)
     try:
-        result = _run_parent(home, daemon, model, "PARENT start a sub-agent and kill it")
+        result = _run_parent(home, daemon_endpoint, model, "PARENT start a sub-agent and kill it")
         assert result.success is True, result
+        assert observed["child_started"] is True
         assert "is still running after 1s as job agent-" in parent_steps[1]
         assert observed["live_before_kill"] is True
         assert "was stopped before it finished" in parent_steps[2], parent_steps[2]
@@ -231,7 +233,6 @@ def test_kill_after_the_notice_stops_the_sub_task(
     finally:
         release.set()
         model.stop()
-        daemon.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -240,10 +241,8 @@ def test_kill_after_the_notice_stops_the_sub_task(
 
 
 def test_finish_is_rejected_once_with_live_jobs_and_the_parents_end_kills_them(
-    home: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch,
+    home: IsolatedKissHome, daemon_endpoint: str,
 ) -> None:
-    daemon = _Daemon(home)
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", daemon.endpoint_file)
     release = threading.Event()
     parent_steps: list[str] = []
 
@@ -260,7 +259,9 @@ def test_finish_is_rejected_once_with_live_jobs_and_the_parents_end_kills_them(
 
     model = StandInModelServer(responder)
     try:
-        result = _run_parent(home, daemon, model, "PARENT start a sub-agent job and finish at once")
+        result = _run_parent(
+            home, daemon_endpoint, model, "PARENT start a sub-agent job and finish at once",
+        )
         assert result.success is True, result
         # The first finish (step 2) was rejected with the gate text; the
         # second (step 3) ended the task.
@@ -278,7 +279,6 @@ def test_finish_is_rejected_once_with_live_jobs_and_the_parents_end_kills_them(
     finally:
         release.set()
         model.stop()
-        daemon.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -287,11 +287,10 @@ def test_finish_is_rejected_once_with_live_jobs_and_the_parents_end_kills_them(
 
 
 def test_detached_channel_sub_task_holds_its_workspace_until_killed(
-    home: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch,
+    home: IsolatedKissHome, daemon_endpoint: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    daemon = _Daemon(home)
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", daemon.endpoint_file)
     monkeypatch.setattr(task_runner, "WORKSPACE_WAIT_TIMEOUT_SECONDS", 1.0)
+    a_started = threading.Event()
     release = threading.Event()
     sea = home.repo / "chan_sea.py"
     sea.write_text(
@@ -309,6 +308,7 @@ class Sea(ChannelSea):
         text = request_text(request)
         if "CHAN-B" in text:
             return finish_response("b done")
+        a_started.set()
         return finish_response("released") if release.is_set() else _busy_step()
 
     model = StandInModelServer(responder)
@@ -326,6 +326,8 @@ class Sea(ChannelSea):
             r"The chan agent task is still running after 1s as job agent-[0-9a-f]{8} "
             r'\(it holds channel workspace "a"\); its tab stays open\.', notice,
         ), notice
+        # The detached run is under way before its workspace is inspected or contested.
+        assert a_started.wait(30), "CHAN-A never reached its model"
         assert dict(channel_workspace._ACTIVE_WORKSPACES) == {"a": 1}
         # Another workspace waits for the detached run, then fails.
         refused = yaml.safe_load(dispatch("CHAN-B say hi", "b", "30"))
@@ -343,7 +345,6 @@ class Sea(ChannelSea):
         release.set()
         agent_dispatch.kill_jobs_of(None)
         model.stop()
-        daemon.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -352,47 +353,53 @@ class Sea(ChannelSea):
 
 
 def test_wait_false_keeps_its_notice_and_the_daemon_wait_has_no_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    home: IsolatedKissHome, daemon_endpoint: str,
 ) -> None:
-    calls: list[dict[str, Any]] = []
+    """A ``wait="false"`` job outlives its script's 1 s ``timeout``; ``agent_job`` collects it."""
+    release = threading.Event()
 
-    def fake_run(prompt: str, **kwargs: Any) -> daemon_client.TaskResult:
-        # A daemon whose task ends before any ``status running=true``:
-        # the stand-in leaves ``running`` to the job thread, which sets
-        # it after recording the result.
-        calls.append({"prompt": prompt, **kwargs})
-        return daemon_client.TaskResult(text="done", success=True, cost=0.0, tokens=1, steps=1)
+    def responder(request: dict[str, Any]) -> dict[str, Any]:
+        if "say hi again" in request_text(request):
+            return finish_response("again done")
+        return finish_response("hi done") if release.is_set() else _busy_step()
 
-    monkeypatch.setattr(daemon_client, "run", fake_run)
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(tmp_path / "no-daemon.json"))
-    script = tmp_path / "helper.py"
+    script = home.repo / "helper.py"
     script.write_text("""
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class Sea(BaseSea):
     def settings(self, settings):
-        return settings | {'timeout': 45}
+        return settings | {'timeout': 1}
 """)
-    out = make_run_agent_tool(str(tmp_path))("say hi", str(script), wait="false")
-    # The stand-in finishes the task without a tab, so the woken call
-    # finds the result recorded and answers with it (no job is left for
-    # ``agent_job``); a task still running gets the "Started ..." notice
-    # instead (``test_audit1005_agent_job_finished``).
-    collected = yaml.safe_load(out)
-    assert collected["success"] is True and collected["summary"] == "done"
-    assert "timeout=45s" in collected["ran"]
-    assert agent_dispatch.notice_job_id(out) == ""
-    assert agent_dispatch.agent_jobs_of(None) == {}
-    (call,) = calls
-    assert call["timeout"] is None
-    assert call["record_timeout"] == 45.0
-    assert "stop_on_timeout" not in call
-    assert isinstance(call["cancel"], threading.Event)
-    # A blocking call that finishes in time leaves nothing registered either.
-    out = make_run_agent_tool(str(tmp_path))("say hi again", str(script))
-    assert yaml.safe_load(out)["summary"] == "done"
-    assert agent_dispatch.agent_jobs_of(None) == {}
-    assert agent_dispatch.notice_job_id("Error: no such agent") == ""
+    model = StandInModelServer(responder)
+    run_agent = make_run_agent_tool(str(home.repo))
+    options = json.dumps({"model_config": model.model_config})
+    try:
+        out = run_agent("say hi", str(script), model=STANDIN_MODEL, options=options, wait="false")
+        job_id = agent_dispatch.notice_job_id(out)
+        assert job_id and "Started the helper agent task as job " in out, out
+        # Past the script's bound the sub-task still runs: the bound is
+        # only recorded, the daemon wait itself has no deadline.
+        time.sleep(1.5)
+        tail = make_agent_job_tool()(job_id, "tail")
+        assert f"Job {job_id} (helper agent task) is still running." in tail, tail
+        release.set()
+        collected = yaml.safe_load(make_agent_job_tool()(job_id, "wait", "60"))
+        assert collected["success"] is True and "hi done" in collected["summary"], collected
+        assert "timeout=1s" in collected["ran"], collected
+        assert not persistence._is_failed_result(str(_task_row("say hi")["result"]))
+        # A blocking call that finishes in time registers no job (the
+        # collected one stays readable until its owner's run ends).
+        out = run_agent(
+            "say hi again", str(script), model=STANDIN_MODEL, options=options, timeout="60",
+        )
+        assert "again done" in yaml.safe_load(out)["summary"], out
+        assert set(agent_dispatch.agent_jobs_of(None)) == {job_id}
+        assert agent_dispatch.notice_job_id("Error: no such agent") == ""
+    finally:
+        release.set()
+        agent_dispatch.kill_jobs_of(None)
+        model.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -422,28 +429,58 @@ def test_timeout_bounds_the_whole_call_including_startup(
         assert "is still running after 0.3s as job agent-" in out, out
         (job,) = agent_dispatch.agent_jobs_of(None).values()
         assert not job.running.is_set()
+        # Killed once the daemon has the run: a job killed before its
+        # thread dispatched anything sends no stop.
+        assert _daemon_got_the_run(daemon), "the job never sent its run"
         agent_dispatch.kill_agent_job(job)
         assert daemon.wait_for_command("stop")
     finally:
-        daemon.close()
+        # From the registry, so a failed assert above still stops the job
+        # (kill_agent_job does not unregister it) before its daemon closes.
+        try:
+            jobs = list(agent_dispatch.agent_jobs_of(None).values())
+            for job in jobs:
+                job.cancel.set()
+            _join_jobs(jobs)
+        finally:
+            daemon.close()
+
+
+def _daemon_got_the_run(daemon: _StopConfirmingDaemon) -> bool:
+    """Wait (at most 10 s) until *daemon* has a job's ``run`` command."""
+    deadline = time.monotonic() + 10
+    while daemon.run_cmd is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return daemon.run_cmd is not None
 
 
 def _interrupt_once_the_job_exists(
     caller: int, seen: list[agent_dispatch.AgentJob], running: bool,
+    daemon: _StopConfirmingDaemon,
 ) -> None:
     """Record the standalone job the caller is waiting on, then Stop the caller's tool call.
 
-    With *running* the Stop waits for the sub-task's tab to be up, so
-    it lands in the result wait rather than the start wait.
+    The Stop waits until the daemon has the job's ``run`` command, so the
+    sub-task exists there and the cancel must become a daemon ``stop``.
+    With *running* it also waits for the sub-task's tab to be up, so it
+    lands in the result wait rather than the start wait.
     """
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not seen:
-        seen.extend(
-            j for j in agent_dispatch.agent_jobs_of(None).values()
-            if j.running.is_set() or not running
-        )
+        if daemon.run_cmd is not None:
+            seen.extend(
+                j for j in agent_dispatch.agent_jobs_of(None).values()
+                if j.running.is_set() or not running
+            )
         time.sleep(0.02)
     tool_interrupt.interrupt_tool_call(caller, "run_agent")
+
+
+def _join_jobs(jobs: list[agent_dispatch.AgentJob]) -> None:
+    """Join the job threads of *jobs* (bounded), so none outlives its daemon."""
+    for job in jobs:
+        if job.thread.is_alive():
+            job.thread.join(10)
 
 
 def test_interrupting_wait_false_during_startup_cancels_the_job(
@@ -465,7 +502,8 @@ def test_interrupting_wait_false_during_startup_cancels_the_job(
     tool_interrupt.register_tool_call(token)
     seen: list[agent_dispatch.AgentJob] = []
     stopper = threading.Thread(
-        target=_interrupt_once_the_job_exists, args=(threading.get_ident(), seen, False),
+        target=_interrupt_once_the_job_exists,
+        args=(threading.get_ident(), seen, False, daemon),
         daemon=True,
     )
     stopper.start()
@@ -482,6 +520,7 @@ def test_interrupting_wait_false_during_startup_cancels_the_job(
     finally:
         stopper.join(10)
         tool_interrupt.end_tool_call(token)
+        _join_jobs(seen)
         daemon.close()
 
 
@@ -496,23 +535,42 @@ def _finish_body(request: dict[str, Any]) -> dict[str, Any]:
     return finish_response("body done")
 
 
+def _interrupt_the_join(
+    thread: threading.Thread, joined: threading.Thread, fired: list[bool],
+    frame_locals: dict[str, Any],
+) -> bool:
+    """Stop *thread* once as it enters ``joined.join()``: a *matching* of :class:`Pause`.
+
+    The ``KeyboardInterrupt`` rises in that ``join`` call itself, however
+    late the test thread runs and whatever grace the join had left.
+    *fired* gets whether *joined* was alive at that moment (it may end
+    any time after, once the daemon's confirm wait runs out).
+    """
+    if threading.current_thread() is thread and frame_locals.get("self") is joined:
+        if not fired:
+            fired.append(joined.is_alive())
+            task_runner.inject_keyboard_interrupt(threading.get_ident())
+    return False
+
+
 def test_a_stop_during_the_parent_end_join_still_ends_the_run_as_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``run``'s end joins its cancelled jobs briefly; a Stop injected there is kept.
 
     The body returns normally while a job is live; ``kill_jobs_of`` holds
-    the end of the run while the child's stop confirms (2 s late here).
+    the end of the run while the child's stop confirms (held by the
+    daemon's confirm gate here until the interrupt is in).
     A ``KeyboardInterrupt`` injected into that join must neither skip
     the rest of the cleanup nor be swallowed into a success: the
     cleanup runs and the interrupt then leaves ``run``.
     """
     from kiss.agents.sorcar import cron_agent
     from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-    from kiss.server.task_runner import inject_keyboard_interrupt
 
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
-    daemon = _StopConfirmingDaemon(confirm_delay=2.0)
+    confirm_gate = threading.Event()
+    daemon = _StopConfirmingDaemon(confirm_gate=confirm_gate)
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
     script = tmp_path / "helper.py"
     script.write_text(
@@ -543,23 +601,31 @@ def test_a_stop_during_the_parent_end_join_still_ends_the_run_as_stopped(
             outcome["exc"] = exc
 
     worker = threading.Thread(target=run_parent, daemon=True)
-    worker.start()
+    fired: list[bool] = []
     try:
-        # The end of the run cancels the job, then joins it; inject there.
-        deadline = time.monotonic() + 20
-        while not job.cancel.is_set():
-            assert time.monotonic() < deadline, "the run's end never cancelled its job"
-            time.sleep(0.02)
-        assert agent_dispatch.agent_jobs_of(agent) == {}, "forgotten before the join"
-        time.sleep(0.3)
-        assert worker.ident is not None and inject_keyboard_interrupt(worker.ident) == 1
-        worker.join(timeout=20)
+        # The end of the run cancels the job, forgets it, then joins it
+        # while the stop is unconfirmed (gate held): the Stop lands as
+        # the worker enters that join.
+        with Pause(
+            threading.Thread.join.__code__,
+            partial(_interrupt_the_join, worker, job.thread, fired),
+        ):
+            worker.start()
+            worker.join(timeout=20)
         assert not worker.is_alive()
+        assert fired, "the run's end never joined its job"
         assert isinstance(outcome.get("exc"), KeyboardInterrupt), outcome
+        # It landed with the job cancelled, forgotten and still stopping.
+        assert fired == [True] and job.cancel.is_set()
+        assert agent_dispatch.agent_jobs_of(agent) == {}
+        assert daemon.wait_for_command("stop"), "the run's end never stopped its job"
         # The cleanup after the join still ran.
         assert agent.tool_call_guard is None and agent.pre_step_hook is None
-        assert daemon.wait_for_command("stop")
     finally:
+        confirm_gate.set()
+        if worker.is_alive():
+            worker.join(timeout=20)
+        _join_jobs([job])
         model.stop()
         daemon.close()
 
@@ -587,7 +653,8 @@ def test_interrupting_the_run_agent_call_kills_its_job(
     tool_interrupt.register_tool_call(token)
     seen: list[agent_dispatch.AgentJob] = []
     stopper = threading.Thread(
-        target=_interrupt_once_the_job_exists, args=(threading.get_ident(), seen, True),
+        target=_interrupt_once_the_job_exists,
+        args=(threading.get_ident(), seen, True, daemon),
         daemon=True,
     )
     stopper.start()
@@ -609,4 +676,5 @@ def test_interrupting_the_run_agent_call_kills_its_job(
     finally:
         stopper.join(10)
         tool_interrupt.end_tool_call(token)
+        _join_jobs(seen)
         daemon.close()

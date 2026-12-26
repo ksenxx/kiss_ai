@@ -33,12 +33,12 @@ import socket
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -50,16 +50,20 @@ from kiss.agents.sorcar.chrome_bridge import (
     CONFIG_FILE_NAME,
     ChromeBridge,
     ChromeBridgeError,
+    _release_server,
     extension_dir,
     install_extension,
 )
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.agents.sorcar.chrome_extension_harness import serving_http
+from kiss.tests.conftest import goto_retrying_network_change, stops_after_stale_readiness
 
 _PAGE = b"<!doctype html><title>deadline page</title><p>deadline page</p>"
 
 
 class _PageHandler(BaseHTTPRequestHandler):
     """Serves the one test page."""
+
+    timeout = 10  # an idle (preconnect) connection's thread ends instead of reading forever
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         self.send_response(200)
@@ -72,33 +76,24 @@ class _PageHandler(BaseHTTPRequestHandler):
         """Keep the test output quiet."""
 
 
-def _serve_page() -> ThreadingHTTPServer:
-    """Serve the test page on a loopback port, one thread per connection.
-
-    Chromium opens speculative connections it may never send a request
-    on; a single-threaded server blocks reading such a connection's
-    request line and never answers the page load.
-    """
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _PageHandler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd
-
-
-def _stop_serving(httpd: ThreadingHTTPServer) -> None:
-    httpd.shutdown()
-    httpd.server_close()
-
-
 def test_an_idle_connection_does_not_hold_up_the_page() -> None:
     """A connection that never sends a request (a preconnect) leaves the page served."""
-    httpd = _serve_page()
-    port = httpd.server_address[1]
-    try:
+    with serving_http(_PageHandler) as httpd:
+        port = httpd.server_address[1]
         with socket.create_connection(("127.0.0.1", port), timeout=5):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as page:
                 assert page.read() == _PAGE
-    finally:
-        _stop_serving(httpd)
+
+
+def test_a_connection_gone_before_its_accept_does_not_hold_up_the_end_of_the_server() -> None:
+    """The page server stops although the connection its loop was about to accept is gone.
+
+    The loop accepts with a deadline: with none, it would wait in that
+    accept for the next client, and the end of the block for the loop.
+    """
+    with ExitStack() as block:
+        httpd = block.enter_context(serving_http(_PageHandler))
+        assert stops_after_stale_readiness(httpd.server_address[1], block.close)
 
 
 @dataclass
@@ -134,13 +129,12 @@ def _chromium(launcher: Playwright, profile: Path) -> Iterator[BrowserContext]:
 @pytest.fixture(scope="module")
 def chrome(tmp_path_factory: pytest.TempPathFactory, launcher: Playwright) -> Iterator[_Chrome]:
     """A bridge, and Chromium running the installed extension connected to it."""
-    with pytest.MonkeyPatch.context() as mp:
+    with pytest.MonkeyPatch.context() as mp, serving_http(_PageHandler) as httpd:
         mp.setenv("KISS_HOME", str(tmp_path_factory.mktemp("kiss_home")))
-        httpd = _serve_page()
         url = f"http://127.0.0.1:{httpd.server_address[1]}/"
         bridge = ChromeBridge(write_config=True)
-        bridge.start(takeover=True)
         try:
+            bridge.start(takeover=True)
             with _chromium(launcher, tmp_path_factory.mktemp("chrome_profile")) as context:
                 page = context.new_page()
                 goto_retrying_network_change(page, url)
@@ -150,11 +144,18 @@ def chrome(tmp_path_factory: pytest.TempPathFactory, launcher: Playwright) -> It
                 yield _Chrome(bridge, tab_id, page)
         finally:
             bridge.stop()
-            _stop_serving(httpd)
 
 
 def _evaluate(chrome: _Chrome, script: str, timeout: float) -> object:
     return chrome.bridge.call("evaluate", {"tabId": chrome.tab_id, "script": script}, timeout)
+
+
+def _run_into(outcome: Future, work: Callable[[], object]) -> None:
+    """Thread body: run *work* and settle *outcome* with its result or its exception."""
+    try:
+        outcome.set_result(work())
+    except BaseException as e:  # noqa: BLE001 - re-raised by outcome.result()
+        outcome.set_exception(e)
 
 
 def test_an_overrun_is_answered_and_the_connection_stays(chrome: _Chrome) -> None:
@@ -213,13 +214,16 @@ def test_a_command_queued_past_its_deadline_is_answered_and_never_runs(chrome: _
     ended with the bridge's own timeout and a dropped connection).
     """
     chrome.page.evaluate("delete window.__slow_started; delete window.__queued_ran")
-    box: dict[str, object] = {}
-
-    def slow() -> None:
-        script = "window.__slow_started = true; new Promise(r => setTimeout(() => r(3), 12000))"
-        box["slow"] = _evaluate(chrome, script, 30)
-
-    worker = threading.Thread(target=slow)
+    slow: Future = Future()
+    # Pending until the test lets it go (the page's __release_slow), after the
+    # queued command's deadline; its own timer is only the safety bound.
+    script = (
+        "window.__slow_started = true; new Promise(r => {"
+        " window.__release_slow = () => r(3); setTimeout(() => r(3), 25000); })"
+    )
+    worker = threading.Thread(
+        target=_run_into, args=(slow, partial(_evaluate, chrome, script, 30)), daemon=True
+    )
     worker.start()
     try:
         chrome.page.wait_for_function("window.__slow_started === true", timeout=5000)
@@ -227,29 +231,41 @@ def test_a_command_queued_past_its_deadline_is_answered_and_never_runs(chrome: _
             _evaluate(chrome, "window.__queued_ran = true", timeout=10)
         assert chrome.bridge.extension_connected
     finally:
+        chrome.page.evaluate("window.__release_slow && window.__release_slow()")
         worker.join(30)
-    assert box["slow"] == 3
+    assert not worker.is_alive(), "the slow command never returned"
+    assert slow.result(0) == 3
     assert _evaluate(chrome, "window.__queued_ran === undefined", timeout=10) is True
 
 
+@pytest.mark.slow
 def test_a_command_without_timeout_ms_keeps_the_30s_deadline(chrome: _Chrome) -> None:
-    """An older KISS sends no ``timeout_ms``: a 1 s script still gets the fixed 30 s.
+    """An older KISS sends no ``timeout_ms``: its command gets the fixed 30 s deadline.
 
     ``call()`` always sends the field, so the frame is written on the
     bridge's live connection by hand, its reply collected the way
-    ``call()`` collects one.
+    ``call()`` collects one.  The script stays pending past 30 s (until
+    the test lets it go), so the reply is the extension's deadline.
     """
     conn = chrome.bridge._conn
     assert conn is not None
     reply: Future = Future()
     with conn.pending_lock:
         conn.pending[10**9] = reply
-    script = "new Promise(r => setTimeout(() => r('old'), 1000))"
-    with conn.lock:
-        conn.ws.send(json.dumps({
-            "id": 10**9, "cmd": "evaluate", "args": {"tabId": chrome.tab_id, "script": script},
-        }))
-    assert reply.result(10) == "old"
+    script = "new Promise(r => { window.__release_old = () => r('old'); })"
+    try:
+        with conn.lock:
+            conn.ws.send(json.dumps({
+                "id": 10**9, "cmd": "evaluate", "args": {"tabId": chrome.tab_id, "script": script},
+            }))
+        with pytest.raises(ChromeBridgeError, match=r"command exceeded its 30s deadline"):
+            reply.result(45)
+    finally:
+        with conn.pending_lock:
+            conn.pending.pop(10**9, None)
+        chrome.page.evaluate("window.__release_old && window.__release_old()")
+    assert chrome.bridge.extension_connected
+    assert _evaluate(chrome, "6 * 7", timeout=10) == 42
 
 
 @pytest.mark.slow
@@ -316,6 +332,26 @@ def _say_nothing(accepted: threading.Event, left: threading.Event, ws: ServerCon
         left.set()
 
 
+@contextmanager
+def _silent_listener(accepted: threading.Event, left: threading.Event) -> Iterator[int]:
+    """An unrelated listener on a loopback port, which the block gets: see :func:`_say_nothing`.
+
+    *accepted* is set when it has taken a connection, *left* when the
+    other side has closed one.  Leaving the block closes its socket,
+    stops and joins its serving loop and closes the loop's wake-up
+    channel, also when the loop never started.
+    """
+    listener = serve(partial(_say_nothing, accepted, left), "127.0.0.1", 0)
+    serving = threading.Thread(target=listener.serve_forever, daemon=True)
+    try:
+        serving.start()
+        yield listener.socket.getsockname()[1]
+    finally:
+        listener.socket.close()
+        _release_server(listener, serving)
+        assert not serving.is_alive(), "the listener's serving loop never stopped"
+
+
 def test_a_handshake_that_never_completes_is_given_up_and_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launcher: Playwright
 ) -> None:
@@ -330,20 +366,18 @@ def test_a_handshake_that_never_completes_is_given_up_and_retried(
     """
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "kiss_home"))
     accepted, left = threading.Event(), threading.Event()
-    listener = serve(partial(_say_nothing, accepted, left), "127.0.0.1", 0)
-    threading.Thread(target=listener.serve_forever, daemon=True).start()
-    stale = {"port": listener.socket.getsockname()[1], "token": "stale"}
-    (install_extension() / CONFIG_FILE_NAME).write_text(json.dumps(stale), encoding="utf-8")
-    bridge = ChromeBridge(write_config=True)
-    try:
-        with _chromium(launcher, tmp_path / "profile"):
-            assert accepted.wait(60), "the extension never reached the stale listener"
-            bridge.start(takeover=True)  # KISS publishes; the listener still holds the socket
-            assert bridge.wait_for_extension(120), "the extension stayed with the listener"
-            assert left.wait(30), "the stalled socket was left open"
-    finally:
-        bridge.stop()
-        listener.shutdown()
+    with _silent_listener(accepted, left) as port:
+        stale = {"port": port, "token": "stale"}
+        (install_extension() / CONFIG_FILE_NAME).write_text(json.dumps(stale), encoding="utf-8")
+        bridge = ChromeBridge(write_config=True)
+        try:
+            with _chromium(launcher, tmp_path / "profile"):
+                assert accepted.wait(60), "the extension never reached the stale listener"
+                bridge.start(takeover=True)  # KISS publishes; the listener still holds the socket
+                assert bridge.wait_for_extension(120), "the extension stayed with the listener"
+                assert left.wait(30), "the stalled socket was left open"
+        finally:
+            bridge.stop()
 
 
 @pytest.mark.slow
@@ -360,8 +394,6 @@ def test_a_live_connection_follows_the_bridge_the_config_names(
     commands from 1 again.
     """
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "kiss_home"))
-    httpd = _serve_page()
-    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
     cli, daemon = ChromeBridge(write_config=True), ChromeBridge(write_config=True)
     # Chrome is up first, with the config of a bridge that is gone: the deadline of that
     # refused attempt comes due on the CLI run's live connection, which is not its to close.
@@ -369,30 +401,31 @@ def test_a_live_connection_follows_the_bridge_the_config_names(
         gone.bind(("127.0.0.1", 0))
         stale = {"port": gone.getsockname()[1], "token": "gone"}
     (install_extension() / CONFIG_FILE_NAME).write_text(json.dumps(stale), encoding="utf-8")
-    try:
-        with _chromium(launcher, tmp_path / "profile") as context:
-            cli.start(takeover=True)
-            assert cli.wait_for_extension(60), "the extension never connected"
-            goto_retrying_network_change(context.new_page(), url)
-            tab = next(t["id"] for t in cli.call("list_tabs", timeout=30) if t["url"] == url)
-            cli.call("evaluate", {"tabId": tab, "script": _CONTROLS % "Save draft"}, 30)
-            uid = _uid(cli.call("snapshot", {"tabId": tab}, 30), "Save draft")
-            # The file's publisher withdrew it: the bridge this socket has is the only one.
-            # A keepalive later the same connection (its handle holds) still serves it.
-            (extension_dir() / CONFIG_FILE_NAME).unlink()
-            time.sleep(_KEEPALIVE_SECS)
-            assert cli.call("click", {"tabId": tab, "uid": uid}, 30).startswith("clicked")
-            daemon.start(takeover=True)  # the CLI run stays up and keeps its socket open
-            assert daemon.wait_for_extension(120), "the daemon never got the browser"
-            closed_by = time.monotonic() + 30
-            while cli.extension_connected and time.monotonic() < closed_by:
-                time.sleep(0.1)
-            assert not cli.extension_connected, "the CLI run's socket was left open"
-            _assert_stale(daemon, tab, uid)
-            # The daemon's own snapshot starts the document's handles over.
-            own = _uid(daemon.call("snapshot", {"tabId": tab}, 30), "Save draft")
-            assert daemon.call("click", {"tabId": tab, "uid": own}, 30).startswith("clicked")
-    finally:
-        daemon.stop()
-        cli.stop()
-        _stop_serving(httpd)
+    with serving_http(_PageHandler) as httpd:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+        try:
+            with _chromium(launcher, tmp_path / "profile") as context:
+                cli.start(takeover=True)
+                assert cli.wait_for_extension(60), "the extension never connected"
+                goto_retrying_network_change(context.new_page(), url)
+                tab = next(t["id"] for t in cli.call("list_tabs", timeout=30) if t["url"] == url)
+                cli.call("evaluate", {"tabId": tab, "script": _CONTROLS % "Save draft"}, 30)
+                uid = _uid(cli.call("snapshot", {"tabId": tab}, 30), "Save draft")
+                # The file's publisher withdrew it: the bridge this socket has is the only one.
+                # A keepalive later the same connection (its handle holds) still serves it.
+                (extension_dir() / CONFIG_FILE_NAME).unlink()
+                time.sleep(_KEEPALIVE_SECS)
+                assert cli.call("click", {"tabId": tab, "uid": uid}, 30).startswith("clicked")
+                daemon.start(takeover=True)  # the CLI run stays up and keeps its socket open
+                assert daemon.wait_for_extension(120), "the daemon never got the browser"
+                closed_by = time.monotonic() + 30
+                while cli.extension_connected and time.monotonic() < closed_by:
+                    time.sleep(0.1)
+                assert not cli.extension_connected, "the CLI run's socket was left open"
+                _assert_stale(daemon, tab, uid)
+                # The daemon's own snapshot starts the document's handles over.
+                own = _uid(daemon.call("snapshot", {"tabId": tab}, 30), "Save draft")
+                assert daemon.call("click", {"tabId": tab, "uid": own}, 30).startswith("clicked")
+        finally:
+            daemon.stop()
+            cli.stop()

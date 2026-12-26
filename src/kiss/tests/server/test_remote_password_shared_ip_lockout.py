@@ -48,15 +48,19 @@ from websockets.asyncio.client import connect
 from websockets.asyncio.server import ServerConnection
 from websockets.datastructures import Headers
 
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server.sorcar import is_loopback_ip
 from kiss.server.web_server import (
     _AUTH_FAIL_MAX,
     RemoteAccessServer,
     _forwarded_client_ip,
 )
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    no_verify_ssl,
+    redirect_persistence,
+    restore_persistence,
+    scope_config_to,
+)
 
 
 def _conn(**attrs: Any) -> ServerConnection:
@@ -149,44 +153,24 @@ class TestSharedIpLockoutRegression(IsolatedAsyncioTestCase):
     """One visitor's failed guesses must not suppress another's prompt."""
 
     async def asyncSetUp(self) -> None:
-        import kiss.agents.sorcar.persistence as _persistence
+        # Cleanups, each registered as its resource starts, not asyncTearDown:
+        # unittest skips the tear-down when the set-up fails.  The scratch
+        # directory goes last, after the history database stops pointing in it.
+        persistence_dir = Path(tempfile.mkdtemp(prefix="kiss_lockout_"))
+        self.addCleanup(shutil.rmtree, persistence_dir, True)
+        self.addCleanup(restore_persistence, redirect_persistence(persistence_dir))
 
-        self._saved_persistence = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        self._persistence_dir = Path(tempfile.mkdtemp(prefix="kiss_lockout_"))
-        self.addCleanup(shutil.rmtree, self._persistence_dir, True)
-        _persistence._KISS_DIR = self._persistence_dir
-        _persistence._DB_PATH = self._persistence_dir / "history.db"
-
-        self.port = find_free_port()
-        self._orig_config = (
-            CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
-        )
+        # A private config.json: the invoking user's is never read or written.
+        scope_config_to(self, persistence_dir / "config")
         save_config({"remote_password": "correct-horse"})
 
-        work_dir = self._persistence_dir / "work"
+        work_dir = persistence_dir / "work"
         work_dir.mkdir()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, work_dir=str(work_dir)
-        )
+        self.server = RemoteAccessServer(host="127.0.0.1", port=0, work_dir=str(work_dir))
+        # Registered before the start: one that fails part-way is stopped too.
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
-        import kiss.agents.sorcar.persistence as _persistence
-
-        close_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_persistence
+        self.port = self.server.port
 
     def _url(self) -> str:
         return f"wss://127.0.0.1:{self.port}/ws"

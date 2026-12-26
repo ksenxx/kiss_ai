@@ -64,6 +64,7 @@ from kiss.agents.sorcar.mcp_servers import (
     add_mcp_server,
     describe_exception,
     load_mcp_servers,
+    mcp_refusals,
 )
 from kiss.core import tool_interrupt, user_context
 from kiss.core.brand import PRODUCT_NAME
@@ -894,7 +895,10 @@ def resolve_server(name: str, url: str, transport: str, work_dir: str) -> MCPSer
         leaves that server as it is.
 
     Raises:
-        ValueError: When the server is unknown and no URL was given, the
+        ValueError: When the server is unknown and no URL was given
+            (the text then names the project files of *work_dir* whose
+            servers were refused,
+            :func:`~kiss.agents.sorcar.mcp_servers.mcp_refusals`), the
             configured server is not a remote one, a different URL is
             given for a configured name, a new server has no name or a
             transport that is no remote one, or it cannot be saved
@@ -906,10 +910,12 @@ def resolve_server(name: str, url: str, transport: str, work_dir: str) -> MCPSer
         new_url = url
         if not url:
             if name not in KNOWN_MCP_SERVERS:
-                raise ValueError(
+                # A project file that was refused may name it: the answer says so.
+                raise ValueError(". ".join([
                     f"Unknown MCP server {name!r}: pass its url (known servers: "
-                    f"{', '.join(sorted(KNOWN_MCP_SERVERS))})"
-                )
+                    f"{', '.join(sorted(KNOWN_MCP_SERVERS))})",
+                    *mcp_refusals(work_dir),
+                ]))
             transport, new_url = KNOWN_MCP_SERVERS[name]
         elif not name or transport not in ("", "http", "sse"):
             # Saved as given, a "stdio" entry would drop the URL and launch no command.

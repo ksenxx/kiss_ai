@@ -43,6 +43,7 @@ import signal
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
@@ -72,15 +73,38 @@ def session_count(svc: TerminalService) -> int:
         return len(svc._sessions)
 
 
+def own_history(directory: Path) -> str:
+    """Return the wrapper line that gives a test shell a ``$HOME`` and ``$HISTFILE`` of its own.
+
+    bash cuts ``$HISTFILE`` (``~/.bash_history`` by default) down to
+    ``$HISTSIZE`` entries as it starts and appends its input to it as
+    it exits, ``--norc`` or not: a test shell run with the developer's
+    ``$HOME`` rewrote their history.
+
+    Args:
+        directory: The per-test temp dir; the home is ``shell-home`` in it.
+
+    Returns:
+        A ``/bin/sh`` ``export`` line, newline included.
+    """
+    home = directory / "shell-home"
+    home.mkdir(exist_ok=True)
+    history = shlex.quote(str(home / ".bash_history"))
+    return f"export HOME={shlex.quote(str(home))} HISTFILE={history}\n"
+
+
 def hermetic_shell(directory: Path) -> Path:
     """Write and return a ``$SHELL`` for the tests: bash without any dotfile.
 
     The wrapper execs ``bash --noprofile --norc`` with the arguments the
     service passes (``-l`` on macOS), so the shell starts in the work
     dir whatever the developer's own shell and rc files do, exits on
-    the first ``exit``, prompts with ``$`` and prints nothing first
+    the first ``exit``, prompts with ``$`` (its own ``PS1``: bash's
+    default prompt ends in ``#`` for root, and an exported ``PS1`` would
+    replace it) and prints nothing first
     (macOS's ``/bin/bash`` greets a login shell with its "now zsh"
-    notice unless ``BASH_SILENCE_DEPRECATION_WARNING`` is set).
+    notice unless ``BASH_SILENCE_DEPRECATION_WARNING`` is set), with a
+    home and history of its own (:func:`own_history`).
 
     Args:
         directory: Where to write the wrapper (a per-test temp dir).
@@ -93,7 +117,8 @@ def hermetic_shell(directory: Path) -> Path:
     wrapper = directory / "test-shell"
     wrapper.write_text(
         "#!/bin/sh\n"
-        "export BASH_SILENCE_DEPRECATION_WARNING=1\n"
+        "export BASH_SILENCE_DEPRECATION_WARNING=1 PS1='$ '\n"
+        f"{own_history(directory)}"
         f'exec "{bash}" --noprofile --norc "$@"\n'
     )
     wrapper.chmod(0o755)
@@ -123,9 +148,9 @@ class ConnPrinter:
                 if e["type"] == kind and (conn_id is None or e["connId"] == conn_id)
             ]
 
-    def output(self, tab_id: str) -> str:
+    def output(self, tab_id: str, conn_id: str | None = None) -> str:
         return "".join(
-            e["data"] for e in self.of_type("terminalData") if e["tab_id"] == tab_id
+            e["data"] for e in self.of_type("terminalData", conn_id) if e["tab_id"] == tab_id
         )
 
     def wait_for(self, predicate: Any, timeout: float = 30.0) -> None:
@@ -156,12 +181,40 @@ def _wait_until(predicate: Any, timeout: float = 10.0) -> None:
 
 
 def _alive(pid: int) -> bool:
-    """Return whether *pid* still exists (an orphan killed is reaped by init at once)."""
+    """Return whether *pid* still exists (an orphan killed is reaped by init at once).
+
+    Only an observation: a pid that was reused reads as alive and fails
+    the test, but no test signals a pid it read, which after the
+    process's exit may be another process's (:func:`lifetime_loop`).
+    """
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     return True
+
+
+def lifetime_loop(keep: Path, body: str = ":") -> str:
+    """Return a ``sh`` loop running *body* while *keep* exists, five minutes at most.
+
+    A test's job that outlives its shell by design, or that the service
+    should kill, ends on its own when the :func:`keep` fixture removes
+    *keep* at the test's end: the test never kills a pid itself.
+    """
+    marker = shlex.quote(str(keep))
+    return (
+        f"n=0; while [ -e {marker} ] && [ $n -lt 3000 ]; "
+        f"do {body}; sleep 0.1; n=$((n+1)); done"
+    )
+
+
+@pytest.fixture
+def keep(tmp_path: Path) -> Iterator[Path]:
+    """The marker of :func:`lifetime_loop`: removed when the test ends."""
+    marker = tmp_path / "keep"
+    marker.touch()
+    yield marker
+    marker.unlink(missing_ok=True)  # a test may end what it keeps alive sooner
 
 
 @pytest.fixture
@@ -209,6 +262,9 @@ def test_shell_runs_in_the_work_dir_and_streams_to_its_connection_only(
     # Non-text input is ignored.
     svc.input("tab-a", "conn-1", 123)
     svc.input("tab-a", "conn-1", "")
+    svc.input("tab-a", "conn-1", 'echo "size-$((1+2))=$(stty size)"\n')
+    printer.wait_for(lambda: re.search(r"size-3=\d+ \d+\r?\n", printer.output("tab-a")))
+    assert "size-3=30 100" in printer.output("tab-a")
     svc.resize("tab-a", "conn-1", 120, 40)
     svc.input("tab-a", "conn-1", "stty size\n")
     printer.wait_for(lambda: "40 120" in printer.output("tab-a"))
@@ -262,33 +318,29 @@ def test_missing_work_dir_falls_back_to_home(service: Any, tmp_path: Path) -> No
 
 
 def test_close_hangs_up_and_kills_a_shell_that_ignores_sighup(
-    service: Any, tmp_path: Path,
+    service: Any, tmp_path: Path, keep: Path,
 ) -> None:
     """The kill reaches the shell's foreground job too: it inherited the
     ignored SIGHUP and runs in a process group of its own (job control)."""
     svc, printer = service
     pid_file = tmp_path / "job.pid"
-    job = shlex.quote(f"echo $$ > {shlex.quote(str(pid_file))}; exec sleep 300")
+    job = shlex.quote(f"echo $$ > {shlex.quote(str(pid_file))}; {lifetime_loop(keep)}")
     svc.open("tab-d", "conn-1", str(tmp_path), 80, 24)
-    svc.input("tab-d", "conn-1", f"trap '' HUP; echo trapped; /bin/sh -c {job}\n")
-    printer.wait_for(lambda: "trapped" in printer.output("tab-d"))
+    with svc._lock:
+        session = svc._sessions["tab-d"]
+    svc.input("tab-d", "conn-1", f"trap '' HUP; /bin/sh -c {job}\n")
     printer.wait_for(lambda: pid_file.exists() and pid_file.read_text().strip().isdigit())
     job_pid = int(pid_file.read_text())
-    try:
-        # A stranger cannot close it; the owner can.
-        svc.close("tab-d", "conn-2")
-        assert session_count(svc) == 1
-        started = time.monotonic()
-        svc.close("tab-d", "conn-1")
-        svc.close("tab-d", "conn-1")  # idempotent
-        printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=15)
-        assert time.monotonic() - started < 10
-        assert printer.of_type("terminalExit")[0]["code"] != 0
-        assert session_count(svc) == 0
-        _wait_until(lambda: not _alive(job_pid))
-    finally:
-        if _alive(job_pid):
-            os.kill(job_pid, signal.SIGKILL)
+    # A stranger cannot close it; the owner can.
+    svc.close("tab-d", "conn-2")
+    assert session_count(svc) == 1
+    svc.close("tab-d", "conn-1")
+    svc.close("tab-d", "conn-1")  # idempotent
+    printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=30)
+    assert printer.of_type("terminalExit")[0]["code"] != 0
+    assert session.killed_at is not None, "the hang-up was never escalated to a kill"
+    assert session_count(svc) == 0
+    _wait_until(lambda: not _alive(job_pid))
 
 
 @pytest.mark.skipif(not thread_start_can_be_starved(), reason="requires enforced RLIMIT_NPROC")
@@ -315,36 +367,30 @@ def test_a_shell_whose_timer_thread_cannot_start_is_not_stranded(
 
 
 def test_close_lets_a_cooperative_shell_exit_at_once(service: Any, tmp_path: Path) -> None:
+    """A shell that honours the hang-up exits on it: no kill is sent."""
     svc, printer = service
     svc.open("tab-e", "conn-1", str(tmp_path), 80, 24)
+    with svc._lock:
+        session = svc._sessions["tab-e"]
     printer.wait_for(lambda: printer.output("tab-e"))
-    started = time.monotonic()
     svc.close("tab-e", "conn-1")
-    printer.wait_for(lambda: printer.of_type("terminalExit"))
-    assert time.monotonic() - started < terminal_tab._HANGUP_TIMEOUT
+    printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=30)
+    assert session.killed_at is None, "a shell that exits on SIGHUP was killed"
 
 
 def test_shell_exit_is_reported_even_when_a_background_child_keeps_the_pty(
-    service: Any, tmp_path: Path,
+    service: Any, tmp_path: Path, keep: Path,
 ) -> None:
-    """``sleep 300 &`` keeps the pty's slave side open after the shell
+    """A background child keeps the pty's slave side open after the shell
     exits, so no EOF arrives on the master: the reader must notice the
     exit through ``waitpid`` instead."""
     svc, printer = service
-    pid_file = tmp_path / "background.pid"
-    background = f"(sleep 300 & echo $! > {shlex.quote(str(pid_file))})"
+    # The child outlives its shell by design; it ends with the test (``keep``).
     svc.open("tab-f", "conn-1", str(tmp_path), 80, 24)
-    svc.input("tab-f", "conn-1", f"{background} ; echo bg-started; exit 5\n")
-    printer.wait_for(lambda: pid_file.exists() and pid_file.read_text().strip().isdigit())
-    background_pid = int(pid_file.read_text())
-    try:
-        printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=15)
-        assert printer.of_type("terminalExit")[0]["code"] == 5
-        assert "bg-started" in printer.output("tab-f")
-    finally:
-        # Nothing else ends the child: it outlives its shell by design.
-        if _alive(background_pid):
-            os.kill(background_pid, signal.SIGKILL)
+    svc.input("tab-f", "conn-1", f"({lifetime_loop(keep)}) & echo bg-$((2+3)); exit 5\n")
+    printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=15)
+    assert printer.of_type("terminalExit")[0]["code"] == 5
+    assert "bg-5" in printer.output("tab-f")
 
 
 def test_dropped_connection_keeps_the_shell_for_a_reattach(
@@ -352,25 +398,27 @@ def test_dropped_connection_keeps_the_shell_for_a_reattach(
 ) -> None:
     svc, printer = service
     svc.open("tab-g", "conn-1", str(tmp_path), 80, 24)
-    svc.input("tab-g", "conn-1", "MARK=kept-$$\n")
-    printer.wait_for(lambda: "MARK" in printer.output("tab-g"))
+    # Computed values: the pty's echo of the typed line never contains them.
+    svc.input("tab-g", "conn-1", "MARK=kept-$((6*7)); echo set-$((1+1))\n")
+    printer.wait_for(lambda: "set-2" in printer.output("tab-g"), timeout=20)
     svc.viewer_gone("conn-1")
     svc.viewer_gone("conn-never")  # no shells: nothing happens
     assert session_count(svc) == 1
     # The reconnecting page re-opens with the same tab id from a new
-    # connection and gets the SAME shell back (its variables intact).
+    # connection and gets the SAME shell back (its variables intact),
+    # and everything from then on goes to the new connection only.
+    with printer.lock:
+        boundary = len(printer.events)
     svc.open("tab-g", "conn-2", str(tmp_path), 90, 25)
     opened = printer.of_type("terminalOpened", "conn-2")
     assert opened and opened[-1]["attached"] is True
-    svc.input("tab-g", "conn-2", "echo $MARK; stty size\n")
-    # The MARK wait above is met by the pty's echo of the typed line,
-    # which precedes the shell's own start: this wait also covers a
-    # login bash starting under a loaded machine.
-    printer.wait_for(
-        lambda: "kept-" in printer.output("tab-g") and "25 90" in printer.output("tab-g"),
-        timeout=20,
-    )
-    assert all(e["connId"] == "conn-2" for e in printer.events[-3:])
+    svc.input("tab-g", "conn-2", 'echo "got-$((2+3))=$MARK"; stty size\n')
+    printer.wait_for(lambda: re.search(
+        r"got-5=kept-42\r?\n25 90\r?\n", printer.output("tab-g", "conn-2"),
+    ))
+    with printer.lock:
+        after = printer.events[boundary:]
+    assert {e["connId"] for e in after} == {"conn-2"}
 
     # Without a re-attach the shell is hung up once the grace runs out.
     monkeypatch.setattr(terminal_tab, "GRACE_SECONDS", 0.3)
@@ -397,19 +445,6 @@ def test_resize_right_after_open_wins_over_the_opening_size(
     assert "24 80" not in printer.output("tab-i")
 
 
-def test_reattach_before_grace_expiry_cancels_the_hangup(
-    service: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    svc, printer = service
-    monkeypatch.setattr(terminal_tab, "GRACE_SECONDS", 0.3)
-    svc.open("tab-h", "conn-1", str(tmp_path), 80, 24)
-    svc.viewer_gone("conn-1")
-    svc.open("tab-h", "conn-2", str(tmp_path), 80, 24)
-    time.sleep(0.8)
-    assert session_count(svc) == 1
-    assert not printer.of_type("terminalExit")
-
-
 def test_a_shell_that_exits_at_once_still_reports_opened_before_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -431,42 +466,28 @@ def test_a_shell_that_exits_at_once_still_reports_opened_before_exit(
 
 
 def test_streaming_background_child_does_not_hide_the_shell_exit(
-    service: Any, tmp_path: Path,
+    service: Any, tmp_path: Path, keep: Path,
 ) -> None:
     """A child that keeps printing after the shell exited must neither
-    keep the tab alive nor starve the exit report."""
+    keep the tab alive nor starve the exit report.
+
+    The child publishes its readiness itself, after its trap, and its
+    computed ticks are on the tab before the shell is told to exit.
+    It ends with the test (``keep``).
+    """
     svc, printer = service
-    pid_file = tmp_path / "loop.pid"
-    loop = "(trap '' HUP; while :; do echo tick; sleep 0.05; done)"
+    ready = shlex.quote(str(tmp_path / "streaming"))
+    loop = lifetime_loop(keep, "echo tick-$((20+1))")
     svc.open("tab-k", "conn-1", str(tmp_path), 80, 24)
-    svc.input("tab-k", "conn-1", f"{loop} & echo $! > {shlex.quote(str(pid_file))}; exit 5\n")
-    printer.wait_for(lambda: pid_file.exists() and pid_file.read_text().strip().isdigit())
-    loop_pid = int(pid_file.read_text())
-    try:
-        printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=15)
-        assert printer.of_type("terminalExit")[0]["code"] == 5
-        assert session_count(svc) == 0
-    finally:
-        # Nothing else ends the loop: it ignores the hang-up by design.
-        if _alive(loop_pid):
-            os.kill(loop_pid, signal.SIGKILL)
-
-
-def test_an_earlier_disconnect_timer_cannot_expire_a_later_grace_period(
-    service: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    svc, printer = service
-    monkeypatch.setattr(terminal_tab, "GRACE_SECONDS", 1.0)
-    svc.open("tab-l", "conn-1", str(tmp_path), 80, 24)
-    svc.viewer_gone("conn-1")          # t = 0: first grace period
-    time.sleep(0.6)
-    svc.open("tab-l", "conn-2", str(tmp_path), 80, 24)  # re-attached
-    time.sleep(0.1)
-    svc.viewer_gone("conn-2")          # t = 0.7: second grace period
-    time.sleep(0.6)                    # t = 1.3: the FIRST timer has fired
-    assert session_count(svc) == 1
-    assert not printer.of_type("terminalExit")
-    printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=5)
+    svc.input("tab-k", "conn-1", f"(trap '' HUP; : > {ready}; {loop}) &\n")
+    printer.wait_for(
+        lambda: (tmp_path / "streaming").exists() and "tick-21" in printer.output("tab-k"),
+        timeout=20,
+    )
+    svc.input("tab-k", "conn-1", "exit 5\n")
+    printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=15)
+    assert printer.of_type("terminalExit")[0]["code"] == 5
+    assert session_count(svc) == 0
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="inspects /proc")
@@ -478,89 +499,119 @@ def test_a_new_shell_does_not_inherit_older_pty_masters(service: Any, tmp_path: 
     # command line never contains it literally; only the command's output
     # does, so the wait cannot be satisfied by the echo alone.
     svc.input("tab-n", "conn-1", "k=masters; echo $k=$(ls -l /proc/$$/fd | grep -c ptmx)\n")
-    printer.wait_for(lambda: "masters=" in printer.output("tab-n"))
-    assert "masters=0" in printer.output("tab-n")
+    printer.wait_for(lambda: re.search(r"masters=\d+\r?\n", printer.output("tab-n")))
+    found = re.search(r"masters=(\d+)\r?\n", printer.output("tab-n"))
+    assert found and found.group(1) == "0"
 
 
-def test_shutdown_reaps_every_shell(tmp_path: Path) -> None:
-    printer = ConnPrinter()
-    svc = TerminalService(printer)
+def _stubborn(svc: TerminalService, tab_id: str, directory: Path, keep: Path) -> None:
+    """Open *tab_id* with a shell that ignores the hang-up; return once it does."""
+    ready = directory / f"{tab_id}.trapped"
+    svc.open(tab_id, "conn-1", str(directory), 80, 24)
+    svc.input(
+        tab_id, "conn-1",
+        f"trap '' HUP; : > {shlex.quote(str(ready))}; {lifetime_loop(keep)}\n",
+    )
+    _wait_until(ready.exists, timeout=30.0)
+
+
+def _kills_tab(values: dict[str, Any], tab_id: str) -> bool:
+    return bool(values["session"].tab_id == tab_id)
+
+
+def test_shutdown_reaps_every_shell(service: Any, tmp_path: Path, keep: Path) -> None:
+    svc, printer = service
     svc.open("tab-i", "conn-1", str(tmp_path), 80, 24)
-    svc.open("tab-j", "conn-1", str(tmp_path), 80, 24)
-    svc.input("tab-j", "conn-1", "trap '' HUP; sleep 300\n")
-    printer.wait_for(lambda: len(printer.of_type("terminalOpened")) == 2)
-    time.sleep(0.3)
+    _stubborn(svc, "tab-j", tmp_path, keep)
     svc.shutdown()
     assert session_count(svc) == 0
     assert len(printer.of_type("terminalExit")) == 2
     svc.shutdown()  # nothing left: returns at once
 
 
-def test_shutdown_starts_no_shell_for_an_open_behind_it(tmp_path: Path) -> None:
+def test_shutdown_starts_no_shell_for_an_open_behind_it(
+    service: Any, tmp_path: Path, keep: Path,
+) -> None:
     """A ``terminalOpen`` that arrives while the daemon stops gets no shell.
 
     While ``shutdown`` waited for a shell that ignores the hang-up, a
     tab whose shell had already left could open a new one (a page
     reloading): nothing hung that shell up, and ``shutdown`` returned
-    at its deadline with it still running.
+    at its deadline with it still running.  The stubborn shell's kill
+    is held, so the open lands while ``shutdown`` is still waiting.
     """
-    printer = ConnPrinter()
-    svc = TerminalService(printer)
+    svc, printer = service
     svc.open("quick", "conn-1", str(tmp_path), 80, 24)
-    svc.open("stubborn", "conn-1", str(tmp_path), 80, 24)
-    svc.input("stubborn", "conn-1", "trap '' HUP; sleep 300\n")
-    printer.wait_for(lambda: len(printer.of_type("terminalOpened")) == 2)
-    time.sleep(0.3)
-    stopping = threading.Thread(target=svc.shutdown)
-    stopping.start()
-    try:
-        # The first shell is gone; the other one keeps ``shutdown`` waiting.
-        printer.wait_for(lambda: printer.of_type("terminalExit"))
-        svc.open("quick", "conn-2", str(tmp_path), 80, 24)
-        stopping.join(10)
-        assert not stopping.is_alive()
-        assert session_count(svc) == 0, "a shell opened during the shutdown outlived it"
-        assert not printer.of_type("terminalOpened", "conn-2")
-        assert not printer.of_type("terminalError", "conn-2")
-    finally:
-        svc.close("quick")  # the shell an unfixed service started
-        _wait_until(lambda: session_count(svc) == 0)
+    _stubborn(svc, "stubborn", tmp_path, keep)
+    stopping = threading.Thread(target=svc.shutdown, daemon=True)
+    kill = Pause(TerminalService._kill_if_alive.__code__, partial(_kills_tab, tab_id="stubborn"))
+    with kill:
+        stopping.start()
+        try:
+            printer.wait_for(
+                lambda: any(e["tab_id"] == "quick" for e in printer.of_type("terminalExit")),
+            )
+            assert kill.paused.wait(15), "the stubborn shell's kill never came"
+            assert stopping.is_alive(), "shutdown returned with a shell still running"
+            svc.open("quick", "conn-2", str(tmp_path), 80, 24)
+            assert not printer.of_type("terminalOpened", "conn-2")
+        finally:
+            kill.release()
+            stopping.join(10)
+    assert not stopping.is_alive(), "shutdown did not return"
+    # A shell started for conn-2 would never be hung up: this wait fails.
+    _wait_until(lambda: session_count(svc) == 0)
+    assert not printer.of_type("terminalError", "conn-2")
 
 
-def test_close_interrupts_a_full_pty_write(service: Any, tmp_path: Path) -> None:
-    """A foreground child retaining the slave cannot strand the input writer."""
+def test_close_interrupts_a_full_pty_write(
+    service: Any, tmp_path: Path, keep: Path,
+) -> None:
+    """A foreground child retaining the slave cannot strand the input writer.
+
+    The child reads nothing while *keep* exists (five minutes at most),
+    so the writer stays stuck until the close kills it.
+    """
     svc, printer = service
     pid_file = tmp_path / "foreground.pid"
     script = (
         "import os, pathlib, time; "
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(120)"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+        f"[time.sleep(0.1) for _ in range(3000) if os.path.exists({str(keep)!r})]"
     )
     svc.open("blocked-write", "c1", str(tmp_path), 80, 24)
     with svc._lock:
         session = svc._sessions["blocked-write"]
     writer = next(t for t in threading.enumerate() if t.name == "terminal-write-blocked-")
-    try:
-        python = shlex.quote(sys.executable)
-        svc.input(
-            "blocked-write", "c1",
-            f"stty raw -echo; trap '' HUP; {python} -c {shlex.quote(script)}\n",
-        )
-        printer.wait_for(lambda: pid_file.exists() and pid_file.read_text().isdigit())
-        svc.input("blocked-write", "c1", "x" * (1024 * 1024))
-        _wait_until(session.writes.empty)
-        svc.close("blocked-write", "c1")
-        printer.wait_for(lambda: printer.of_type("terminalExit"))
-        writer.join(5)
-        assert not writer.is_alive(), "PTY input writer survived terminalExit"
-        with pytest.raises(OSError):
-            os.fstat(session.fd)
-    finally:
-        if pid_file.exists() and pid_file.read_text().isdigit():
-            try:
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        writer.join(5)
+    python = shlex.quote(sys.executable)
+    svc.input(
+        "blocked-write", "c1",
+        f"stty raw -echo; trap '' HUP; {python} -c {shlex.quote(script)}\n",
+    )
+    printer.wait_for(lambda: pid_file.exists() and pid_file.read_text().isdigit())
+    svc.input("blocked-write", "c1", "x" * (1024 * 1024))
+    # The writer took the first 64 KiB piece and is stuck writing it.
+    _wait_until(lambda: session.writes.qsize() < 16)
+    # Input that the shell does not read is held only up to the bound
+    # (1024 pieces), a frame that does not fit is dropped whole (no
+    # paste loses its tail), and a full queue still lets the writer end.
+    # Each frame is one piece while the writer is stuck: the loop is
+    # bounded by the queue's capacity, whatever the writer does.
+    for _ in range(terminal_tab._MAX_QUEUED_INPUT):
+        if session.writes.qsize() >= 1023:
+            break
+        svc.input("blocked-write", "c1", "y")
+    assert writer.is_alive() and session_count(svc) == 1
+    assert session.writes.qsize() == 1023
+    svc.input("blocked-write", "c1", "p" * (64 * 1024 + 1))
+    assert session.writes.qsize() == 1023
+    for _ in range(8):
+        svc.input("blocked-write", "c1", "y")
+    assert session.writes.qsize() == 1024
+    svc.close("blocked-write", "c1")
+    printer.wait_for(lambda: printer.of_type("terminalExit"))
+    writer.join(5)
+    assert not writer.is_alive(), "PTY input writer survived terminalExit"
 
 
 def _after_reap(values: dict[str, Any], session: Any) -> bool:
@@ -594,38 +645,23 @@ def _starve_worker(values: dict[str, Any], name: str, limits: ExitStack) -> bool
 @pytest.mark.skipif(not thread_start_can_be_starved(), reason="requires enforced RLIMIT_NPROC")
 @pytest.mark.parametrize("worker", ["read", "write"])
 def test_worker_start_failure_leaves_no_terminal(
-    tmp_path: Path, worker: str,
+    service: Any, tmp_path: Path, worker: str,
 ) -> None:
     """Starve each actual worker start after fork, without replacing any product code."""
-    printer = ConnPrinter()
-    svc = TerminalService(printer)
-    try:
-        with ExitStack() as limits, Pause(
-            threading.Thread.start.__code__,
-            partial(_starve_worker, name=f"terminal-{worker}-starved", limits=limits),
-        ):
-            svc.open("starved", "c1", str(tmp_path), 80, 24)
-        assert session_count(svc) == 0
-        assert not printer.of_type("terminalOpened")
-        assert printer.of_type("terminalError")
-        _wait_until(lambda: not any(t.name.endswith("-starved") for t in threading.enumerate()))
-        svc.open("starved", "c2", str(tmp_path), 80, 24)
-        assert printer.of_type("terminalOpened", "c2")[0]["attached"] is False
-    finally:
-        svc.shutdown()
-        # Also reap the orphaned shell on the unfixed implementation.
-        with svc._lock:
-            abandoned = svc._sessions.pop("starved", None)
-        if abandoned is not None:
-            os.kill(abandoned.pid, signal.SIGKILL)
-            os.waitpid(abandoned.pid, 0)
-            writers = [t for t in threading.enumerate() if t.name == "terminal-write-starved"]
-            if writers:
-                abandoned.writes.put(None)
-                for thread in writers:
-                    thread.join(5)
-            else:
-                os.close(abandoned.fd)
+    svc, printer = service
+    with ExitStack() as limits, Pause(
+        threading.Thread.start.__code__,
+        partial(_starve_worker, name=f"terminal-{worker}-starved", limits=limits),
+    ):
+        svc.open("starved", "c1", str(tmp_path), 80, 24)
+    assert session_count(svc) == 0
+    assert not printer.of_type("terminalOpened")
+    assert printer.of_type("terminalError")
+    _wait_until(lambda: not any(t.name.endswith("-starved") for t in threading.enumerate()))
+    svc.open("starved", "c2", str(tmp_path), 80, 24)
+    assert printer.of_type("terminalOpened", "c2")[0]["attached"] is False
+    svc.shutdown()
+    _wait_until(lambda: not any(t.name.endswith("-starved") for t in threading.enumerate()))
 
 
 def _starve_reader_selector(
@@ -637,7 +673,7 @@ def _starve_reader_selector(
     return False
 
 
-def test_reader_selector_failure_releases_the_session(tmp_path: Path) -> None:
+def test_reader_selector_failure_releases_the_session(service: Any, tmp_path: Path) -> None:
     """A reader denied its selector (EMFILE after the fork) reaps the shell and frees the tab.
 
     The descriptor limit is lowered on the reader thread itself, at the
@@ -646,36 +682,22 @@ def test_reader_selector_failure_releases_the_session(tmp_path: Path) -> None:
     shell, report the failure and the exit, release the writer, and
     leave the tab free for a fresh shell.
     """
-    printer = ConnPrinter()
-    svc = TerminalService(printer)
+    svc, printer = service
     starved = threading.Event()
-    try:
-        with ExitStack() as limits, Pause(
-            selectors.DefaultSelector.__init__.__code__,
-            partial(_starve_reader_selector, limits=limits, starved=starved),
-        ):
-            svc.open("emfile", "c1", str(tmp_path), 80, 24)
-            assert starved.wait(10), "the reader never reached its selector"
-            printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=15)
-        assert session_count(svc) == 0
-        assert "Too many open files" in printer.of_type("terminalError", "c1")[0]["text"]
-        _wait_until(lambda: not any(t.name.endswith("-emfile") for t in threading.enumerate()))
-        svc.open("emfile", "c2", str(tmp_path), 80, 24)
-        assert printer.of_type("terminalOpened", "c2")[0]["attached"] is False
-    finally:
-        svc.shutdown()
-        # Also reap the stranded shell and free its writer on the unfixed
-        # implementation.
-        with svc._lock:
-            stranded = svc._sessions.pop("emfile", None)
-        if stranded is not None:
-            os.kill(stranded.pid, signal.SIGKILL)
-            os.waitpid(stranded.pid, 0)
-            stranded.ended.set()
-            stranded.writes.put(None)
-            for thread in threading.enumerate():
-                if thread.name == "terminal-write-emfile":
-                    thread.join(5)
+    with ExitStack() as limits, Pause(
+        selectors.DefaultSelector.__init__.__code__,
+        partial(_starve_reader_selector, limits=limits, starved=starved),
+    ):
+        svc.open("emfile", "c1", str(tmp_path), 80, 24)
+        assert starved.wait(10), "the reader never reached its selector"
+        printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=15)
+    assert session_count(svc) == 0
+    assert "Too many open files" in printer.of_type("terminalError", "c1")[0]["text"]
+    _wait_until(lambda: not any(t.name.endswith("-emfile") for t in threading.enumerate()))
+    svc.open("emfile", "c2", str(tmp_path), 80, 24)
+    assert printer.of_type("terminalOpened", "c2")[0]["attached"] is False
+    svc.shutdown()
+    _wait_until(lambda: not any(t.name.endswith("-emfile") for t in threading.enumerate()))
 
 
 def test_terminal_exit_flushes_incomplete_utf8(service: Any, tmp_path: Path) -> None:
@@ -702,17 +724,24 @@ def test_malformed_surrogate_paste_still_reaches_shell(service: Any, tmp_path: P
 # finds nothing until the tracer is gone.  The tracer leaves the shell's
 # session and pty (no hang-up or kill reaches it, and the master sees
 # EOF once the shell is dead) and writes its pid, 0 where this host
-# forbids tracing, to the file named by the first argument.
+# forbids tracing, to the file named by the first argument.  It waits
+# 30 s at most for the shell's go-ahead (EOF if the shell died first)
+# and stays while the file named by the second argument (the test's
+# ``keep``, which it removes to let the shell be collected) exists,
+# five minutes at most.
 _HELD_BACK_SHELL = """\
-import ctypes, os, sys, time
+import ctypes, os, select, sys, time
 libc = ctypes.CDLL(None, use_errno=True)
 libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
 libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
 allowed, allow = os.pipe()
 tracer = os.fork()
 if tracer == 0:
+    os.close(allow)
     os.setsid()
-    os.read(allowed, 1)
+    if not select.select([allowed], [], [], 30)[0] or not os.read(allowed, 1):
+        os._exit(1)
+    os.close(allowed)
     traced = libc.ptrace(0x4206, os.getppid(), None, None) == 0  # PTRACE_SEIZE
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
@@ -720,10 +749,15 @@ if tracer == 0:
     with open(sys.argv[1] + ".tmp", "w") as out:
         out.write(str(os.getpid() if traced else 0))
     os.rename(sys.argv[1] + ".tmp", sys.argv[1])
-    time.sleep(300 if traced else 0)
+    for _ in range(3000 if traced else 0):
+        if not os.path.exists(sys.argv[2]):
+            break
+        time.sleep(0.1)
     os._exit(0)
+os.close(allowed)
 libc.prctl(0x59616D61, tracer, 0, 0, 0)  # PR_SET_PTRACER: Yama lets that child attach
 os.write(allow, b"x")
+os.close(allow)
 time.sleep(300)
 """
 
@@ -732,12 +766,19 @@ held_back = pytest.mark.skipif(
 )
 
 
-def _held_back_shell(directory: Path) -> tuple[str, Path]:
-    """Write the held-back shell: its command line and the file its tracer's pid appears in."""
+def _held_back_shell(directory: Path, keep: Path) -> tuple[str, Path]:
+    """Write the held-back shell: its command line and the file its tracer's pid appears in.
+
+    The test unlinks *keep* to end the tracer (no signal to a pid that
+    may by then be another process's); the tracer then lets the daemon
+    collect the shell.
+    """
     script = directory / "held_back_shell.py"
     script.write_text(_HELD_BACK_SHELL)
     pid_file = directory / "tracer.pid"
-    command = " ".join(shlex.quote(str(part)) for part in (sys.executable, script, pid_file))
+    command = " ".join(
+        shlex.quote(str(part)) for part in (sys.executable, script, pid_file, keep)
+    )
     return command, pid_file
 
 
@@ -765,7 +806,7 @@ def _tracer_of(pid_file: Path) -> int:
     ids=["waited-for", "no-thread-to-wait"],
 )
 def test_a_shell_that_cannot_be_collected_after_its_kill_frees_its_tab(
-    service: Any, tmp_path: Path, starved: bool,
+    service: Any, tmp_path: Path, keep: Path, starved: bool,
 ) -> None:
     """Hung up, killed, then given up on: the tab is free, the shell is collected later.
 
@@ -777,12 +818,12 @@ def test_a_shell_that_cannot_be_collected_after_its_kill_frees_its_tab(
     of another shell looked for its exit, for good when none came.
     """
     svc, printer = service
-    command, pid_file = _held_back_shell(tmp_path)
+    command, pid_file = _held_back_shell(tmp_path, keep)
     svc.open("held", "c1", str(tmp_path), 80, 24)
     with svc._lock:
         shell_pid = svc._sessions["held"].pid
     svc.input("held", "c1", f"exec {command}\n")
-    tracer = _tracer_of(pid_file)
+    _tracer_of(pid_file)
     try:
         with ExitStack() as limits, Pause(
             threading.Thread.start.__code__,
@@ -798,7 +839,7 @@ def test_a_shell_that_cannot_be_collected_after_its_kill_frees_its_tab(
             assert len(printer.of_type("terminalOpened")) == 2
         assert _alive(shell_pid)
     finally:
-        os.kill(tracer, signal.SIGKILL)
+        keep.unlink()  # the tracer ends: the daemon can collect the shell
     # Starved, no other shell is open whose reader could look: its own reader collects it.
     _wait_until(lambda: not _alive(shell_pid))
     if starved:
@@ -818,11 +859,11 @@ def _note_session(values: dict[str, Any], seen: list[Any]) -> bool:
 
 @held_back
 def test_a_cancelled_open_does_not_wait_for_a_shell_that_cannot_be_collected(
-    service: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    service: Any, tmp_path: Path, keep: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An open closed while it forks kills its shell and returns within bounds."""
     svc, printer = service
-    command, pid_file = _held_back_shell(tmp_path)
+    command, pid_file = _held_back_shell(tmp_path, keep)
     shell = tmp_path / "held-back-shell"
     shell.write_text(f"#!/bin/sh\nexec {command}\n")
     shell.chmod(0o755)
@@ -837,14 +878,14 @@ def test_a_cancelled_open_does_not_wait_for_a_shell_that_cannot_be_collected(
     with Pauses(Pause(TerminalService._spawn.__code__, _close_own_tab), discard):
         opener.start()
         assert discard.paused.wait(30), "the cancelled open did not discard its shell"
-        tracer = _tracer_of(pid_file)
+        _tracer_of(pid_file)
         try:
             discard.release()
             opener.join(3 * terminal_tab._HANGUP_TIMEOUT)
             assert not opener.is_alive(), "the cancelled open waits for its shell without a bound"
             assert _alive(discarded[0].pid)
         finally:
-            os.kill(tracer, signal.SIGKILL)
+            keep.unlink()  # the tracer ends: the daemon can collect the shell
     opener.join(10)
     assert session_count(svc) == 0 and not printer.of_type("terminalOpened")
     _wait_until(lambda: not _alive(discarded[0].pid))

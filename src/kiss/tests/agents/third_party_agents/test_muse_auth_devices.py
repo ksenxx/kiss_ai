@@ -115,7 +115,6 @@ from kiss.agents.third_party_agents.muse_auth.daemon import MuseAuthDaemon, _inv
 from kiss.agents.third_party_agents.muse_auth.vault import CredentialVault
 from kiss.agents.third_party_agents.ntfy.ntfy_sea import NtfyAgent, NtfyChannelBackend
 from kiss.agents.third_party_agents.ntfy.ntfy_sea import _config as ntfy_config
-from kiss.agents.third_party_agents.ntfy.ntfy_sea import _scrub_config_token as ntfy_scrub
 from kiss.server.web_server import _get_local_ips
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     MuseApiHandler,
@@ -918,7 +917,7 @@ def test_scrub_helpers_tolerate_malformed_configs(isolated_kiss_home: Path) -> N
 
     # Absent files: every helper is a no-op.
     ha_config.scrub_secrets(("token",))
-    ntfy_scrub()
+    ntfy_config.scrub_secrets(("token",))
     assert _read_base_url() == ""
 
     # Non-dict JSON: tolerated everywhere.
@@ -926,7 +925,7 @@ def test_scrub_helpers_tolerate_malformed_configs(isolated_kiss_home: Path) -> N
         config.path.parent.mkdir(parents=True, exist_ok=True)
         config.path.write_text("[1, 2]")
     ha_config.scrub_secrets(("token",))
-    ntfy_scrub()
+    ntfy_config.scrub_secrets(("token",))
     assert _read_base_url() == ""
 
     # Files without the secret key are left alone.
@@ -934,7 +933,7 @@ def test_scrub_helpers_tolerate_malformed_configs(isolated_kiss_home: Path) -> N
     ha_config.scrub_secrets(("token",))
     assert _read_base_url() == "https://ha.example"
     ntfy_config.path.write_text(json.dumps({"topic": "t1"}))
-    ntfy_scrub()
+    ntfy_config.scrub_secrets(("token",))
     assert json.loads(ntfy_config.path.read_text()) == {"topic": "t1"}
 
     # A token-only Home Assistant config is deleted outright.
@@ -1037,7 +1036,10 @@ def test_homeassistant_no_credential_and_bad_host(
 
 def test_ntfy_enrollment_host_helpers_and_bad_host(muse_env: Path) -> None:
     """Host helpers skip the public server; bad hosts surface cleanly."""
-    from kiss.agents.third_party_agents.ntfy.ntfy_sea import _extra_hosts, _insecure_extra_hosts
+    from kiss.agents.third_party_agents.muse_auth._common import (
+        insecure_origin_hosts as _insecure_extra_hosts,
+    )
+    from kiss.agents.third_party_agents.muse_auth._common import origin_hosts as _extra_hosts
 
     # An ntfy token is origin-bound: exactly the configured server's
     # origin (host AND port) is enrolled (there is no built-in
@@ -1104,6 +1106,14 @@ def test_pre_generation_entry_reads_unlike_a_cleared_one(muse_env: Path) -> None
     assert vault.generation("govee") == legacy
     vault.clear("govee", legacy)
     assert vault.generation("govee") == "" != legacy
+    # An entry that holds no JSON object reads as none, and a clear removes it.
+    for damaged in ("null", "[" * 100_000):
+        entry.write_text(damaged)
+        assert vault.generation("govee") == ""
+        vault.clear("govee", legacy)
+        assert entry.exists()
+        vault.clear("govee")
+        assert not entry.exists()
 
 
 class _TokenEndpoint(RecordingServer):
@@ -1227,11 +1237,26 @@ def test_vault_refresh_waits_for_its_endpoint_without_the_vault_lock(muse_env: P
         # The request that waited is let go by the store, not by the old entry's endpoint.
         waiter.join(5.0)
         assert waited == ["token-a2"]
+        # The old entry's refusal is not the answer for the entry that replaced it.
+        endpoint.answer = (401, "refresh-1 is not known here")
         endpoint.gate.set()
         stale.join(10.0)
         assert isinstance(pinned[0], RuntimeError) and "replaced" in str(pinned[0])
         assert vault.resolve_token("svc-a") == "token-a2"
-        assert "access-2" not in entry_file.read_text()
+        vault.store("svc-a", _expired_entry(endpoint), [])
+        endpoint.gate.clear()
+        endpoint.arrived.clear()
+        status: list[Any] = []
+        asking = threading.Thread(
+            target=_collect, args=(status, vault.token_status, "svc-a"), daemon=True
+        )
+        asking.start()
+        assert endpoint.arrived.wait(10.0)
+        vault.store("svc-a", {"kind": "bearer", "token": "token-a3"}, [])
+        endpoint.gate.set()
+        asking.join(10.0)
+        assert status == ["ACTIVE"]
+        endpoint.answer = None
 
         # A clear lets it go as well, and a refresh of a new entry does not wait for the old one.
         vault.store("svc-a", _expired_entry(endpoint), [])
@@ -1312,6 +1337,16 @@ def test_vault_refresh_ends_with_its_budget_whatever_the_endpoint_sends(
         started = time.monotonic()
         assert vault.token_status("svc-a") == "UNKNOWN"
         assert time.monotonic() - started < 4.0
+        # The wait for the vault lock is spent from the same budget.
+        late: list[Any] = []
+        blocked = threading.Thread(
+            target=_collect, args=(late, vault.resolve_token, "svc-a"), daemon=True
+        )
+        with vault.locked():
+            blocked.start()
+            blocked.join(4.0)
+            assert late and isinstance(late[0], RuntimeError), late
+            assert "not refreshed within 1.5s" in str(late[0])
 
 
 def test_vault_refusal_without_json_and_huge_expiries(muse_env: Path) -> None:

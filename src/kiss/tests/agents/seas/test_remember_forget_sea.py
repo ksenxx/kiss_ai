@@ -147,6 +147,23 @@ def test_bullet_markers_never_become_instructions(_fresh_agents_md: Path) -> Non
     assert path.read_text() == "# User instructions\n\n"
 
 
+def test_a_blank_bullet_of_many_spaces_is_read_in_linear_time(_fresh_agents_md: Path) -> None:
+    """A marker followed by 100 000 spaces is no instruction and takes no time to read.
+
+    The bullet pattern tried the rest of the line again from every one of
+    those spaces (43 s of CPU time for this line), under the lock every
+    ``/remember`` and ``/forget`` waits on.
+    """
+    path = _fresh_agents_md
+    blank = "-" + " " * 100_000 + "\n"
+    path.write_text(f"- Use uv\n{blank}-   Keep it\t \n")
+    started = time.thread_time()
+    assert agents_md.read_instructions() == ["Use uv", "Keep it"]
+    assert time.thread_time() - started < 5.0
+    assert forget_sea.forget_instruction("use uv") == f"Forgot from {path}: Use uv"
+    assert path.read_text() == f"{blank}-   Keep it\t \n"
+
+
 def test_edits_keep_foreign_bytes_and_crlf_endings(_fresh_agents_md: Path) -> None:
     """A cp1252 byte and CRLF endings in a hand-written file survive add and remove."""
     path = _fresh_agents_md
@@ -204,30 +221,35 @@ def _in_a_child(
     line of output, ``ready``: its imports, slow on a loaded machine, are
     no part of *timeout* and have *startup* seconds of their own, after
     which the child is killed and reaped as well.  The child inherits
-    ``KISS_HOME`` and so works on the session's AGENTS.md.
+    ``KISS_HOME`` and so works on the session's AGENTS.md, and imports
+    this checkout's ``kiss``.
     """
+    # Imported here, in pytest only: at import the conftest gives its process a KISS_HOME
+    # of its own, and the child imports this module.
+    from kiss.tests.conftest import source_pinned_env
+
     code = f"from {__name__} import {scenario}; print('ready', flush=True); {scenario}()"
-    child = subprocess.Popen(
-        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-    )
-    assert child.stdout is not None
     output = ""
-    limit = Timer(startup, child.kill)
-    limit.start()
-    try:
-        for line in iter(child.stdout.readline, ""):  # up to ``ready``, or to the child's end
-            output += line
-            if line == "ready\n":
-                break
-        limit.cancel()
-        limit = Timer(timeout, child.kill)
-        limit.start()
-        output += child.stdout.read()  # up to the child's end, its own or the one the limit puts
-        child.wait()
-    finally:  # an interrupted read leaves neither a timer nor a child behind
-        limit.cancel()
-        child.kill()  # nothing to do for a child that was reaped
-        child.wait()
+    with subprocess.Popen(  # its exit closes the pipe and reaps the child
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, env=source_pinned_env(),
+    ) as child:
+        assert child.stdout is not None
+        limit = Timer(startup, child.kill)
+        try:
+            limit.start()
+            for line in iter(child.stdout.readline, ""):  # up to ``ready``, or to the child's end
+                output += line
+                if line == "ready\n":
+                    break
+            limit.cancel()
+            limit = Timer(timeout, child.kill)
+            limit.start()
+            output += child.stdout.read()  # up to the child's end, its own or the limit's
+            child.wait()  # a child may close its output before it exits: the limit still holds
+        finally:  # an interrupted read leaves neither a timer nor a child behind
+            limit.cancel()
+            child.kill()  # nothing to do for a child that was reaped
     return child, output
 
 
@@ -393,10 +415,20 @@ def test_anything_but_a_file_at_the_path_holds_no_instructions(_fresh_agents_md:
     returns.
     """
     _fresh_agents_md.mkdir()
-    assert read_bytes_if_file(_fresh_agents_md) is None
-    _fresh_agents_md.rmdir()
-    os.mkfifo(_fresh_agents_md)
-    assert read_bytes_if_file(_fresh_agents_md) is None
+    try:
+        assert read_bytes_if_file(_fresh_agents_md) is None
+    finally:
+        _fresh_agents_md.rmdir()
+    # A read that waits on the pipe would hang its interpreter: it reads in a child.
+    child, output = _in_a_child("_pipe_scenario", timeout=30)
+    assert child.returncode == 0, output
+
+
+def _pipe_scenario() -> None:
+    """The pipe half of :func:`test_anything_but_a_file_at_the_path_holds_no_instructions`."""
+    path = agents_md.agents_md_path()
+    os.mkfifo(path)
+    assert read_bytes_if_file(path) is None
     assert agents_md.list_instructions().startswith("No instructions are stored in ")
 
 
@@ -443,12 +475,21 @@ def test_a_wedged_worker_fails_at_the_deadline_and_is_reaped() -> None:
 
 def _wedged_scenario() -> None:
     """A worker that never returns, in the scenarios' executor pattern."""
+    running = Event()
     pool = ThreadPoolExecutor(max_workers=1)
     try:
-        pool.submit(Event().wait).result(timeout=0.1)
+        wedged = pool.submit(_wedge, running)
+        running.wait(30)  # a job still queued would be cancelled below, and wedge nothing
+        wedged.result(timeout=0.1)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
         print("the scenario gave up; the interpreter now joins the wedged worker", flush=True)
+
+
+def _wedge(running: Event) -> None:
+    """Set *running*, then never return."""
+    running.set()
+    Event().wait()
 
 
 def _start_slowly(seconds: float, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

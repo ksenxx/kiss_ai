@@ -10,7 +10,7 @@
 //
 //   MobileSwipe.install(document, (direction, e) => {...}, {
 //     ignore: '#task-input, .browser-url',    // touches here never swipe
-//     scrollPositions: () => [...],           // sideways scroll offsets
+//     scrollPositions: () => new Map(...),    // sideways scroll offsets
 //                                             // the DOM cannot report
 //     onDrag: (dx, e) => {...},               // the finger drags sideways
 //     onDragEnd: lifted => {...},             // and that drag is over
@@ -36,9 +36,14 @@
 //     `scrollPositions()` entry that changed (a Monaco editor scrolls
 //     sideways through transforms, not scrollLeft), means the finger
 //     was scrolling, not swiping, also when the scroll is back where
-//     it started by the time the finger lifts;
+//     it started by the time the finger lifts; an entry that came or
+//     went during the touch (an editor the page made or closed under
+//     the finger) is no scroll;
 //   * a text selection made during the touch (long-press then drag)
-//     is a selection, not a swipe.
+//     is a selection, not a swipe;
+//   * a lift whose default a listener before this one prevented (a
+//     box that took its ghost text on it: textAutocomplete.js) was
+//     that listener's.
 //
 // A page may take the element the finger went down on out of the
 // document while the finger is down (it redraws what is under it).  The
@@ -141,30 +146,42 @@
     return true;
   }
 
+  /** Whether a scroller of *before* (a Map of scroller to offset) has
+   *  another offset in *now*: one that came or went in between did
+   *  not scroll. */
+  function scrolled(before, now) {
+    for (const [scroller, left] of before) {
+      if (now.has(scroller) && now.get(scroller) !== left) return true;
+    }
+    return false;
+  }
+
   /**
    * Watch *root* for horizontal swipes and report each to *onSwipe*.
    *
    * @param {EventTarget} root Where the touch listeners go (document).
    * @param {function(string, TouchEvent): void} onSwipe Called with
    *   'left' or 'right' and the ending touch event.
-   * @param {{ignore?: string, scrollPositions?: function(): number[],
+   * @param {{ignore?: string,
+   *   scrollPositions?: function(): Map<object, number>,
    *   onDrag?: function(number, TouchEvent): void,
    *   onDragEnd?: function(boolean): void}}
    *   [options] `ignore`: a selector; a touch that starts inside a
    *   matching element never swipes.  `scrollPositions`: returns the
-   *   sideways scroll offsets of scrollers the DOM cannot report; a
-   *   change during the touch means it scrolled.  `onDrag`: called
-   *   with the sideways travel past DRAG_SLOP_PX and the move's event
-   *   while the finger drags sideways.  `onDragEnd`: called when that
-   *   drag is over, with whether the finger lifted from a touch that
-   *   was all its own.
+   *   sideways scroll offset of each scroller the DOM cannot report;
+   *   an offset that changed during the touch means it scrolled.
+   *   `onDrag`: called with the sideways travel past DRAG_SLOP_PX and
+   *   the move's event while the finger drags sideways.  `onDragEnd`:
+   *   called when that drag is over, with whether the finger lifted
+   *   from a touch that was all its own.
    *   The listeners live as long as *root* (a page installs once);
    *   those at the element a finger went down on, as long as the
    *   detector follows that touch.
    */
   function install(root, onSwipe, options) {
     const ignore = (options && options.ignore) || '';
-    const scrollPositions = (options && options.scrollPositions) || (() => []);
+    const scrollPositions =
+      (options && options.scrollPositions) || (() => new Map());
     const onDrag = options && options.onDrag;
     const onDragEnd = (options && options.onDragEnd) || (() => {});
     const opts = {capture: true, passive: true};
@@ -232,7 +249,7 @@
     function used(start) {
       if (
         start.scrollers.some(s => s.el.scrollLeft !== s.left) ||
-        !sameNumbers(start.positions, scrollPositions())
+        scrolled(start.positions, scrollPositions())
       ) {
         return true;
       }
@@ -287,7 +304,10 @@
       const start = forget();
       if (!start) return;
       const lifted =
-        !e.touches.length && e.changedTouches.length === 1 && !used(start);
+        !e.defaultPrevented &&
+        !e.touches.length &&
+        e.changedTouches.length === 1 &&
+        !used(start);
       if (lifted) {
         const t = e.changedTouches[0];
         const dx = t.clientX - start.x;
@@ -373,6 +393,7 @@
     hasRoom.toString() +
     selectionEnds.toString() +
     sameNumbers.toString() +
+    scrolled.toString() +
     install.toString() +
     postSwipeToParent.toString() +
     postDragToParent.toString() +

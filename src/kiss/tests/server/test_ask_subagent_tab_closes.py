@@ -36,6 +36,8 @@ from typing import Any
 
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar import persistence as _persistence
+from kiss.tests.persistence_helpers import keep_leftover_worker
+from kiss.tests.server.parallel_agent_harness import join_task_threads
 from kiss.tests.server.test_run_agent_subagent_tab import DaemonLocalHarness
 
 PARENT_TAB_ID = "webtab-asker-1"
@@ -52,15 +54,47 @@ class AskSubagentTabClosesTest(DaemonLocalHarness):
     """The ``/ask`` child's tab is closed once its run ends, everywhere."""
 
     def setUp(self) -> None:
+        self._earlier = set(threading.enumerate())
         super().setUp()
         # The daemon-side /ask dispatch goes back through the daemon's
         # own local endpoint, which the scheduler records at boot.
         self._saved_daemon_endpoint = cron_agent._daemon_endpoint_file
         cron_agent._daemon_endpoint_file = str(self.endpoint_file)
+        self._gates: list[threading.Event] = []
 
     def tearDown(self) -> None:
+        # Also after a failed step: release every blocked run and let the
+        # task threads end before the harness clears states and the DB.
+        for gate in self._gates:
+            gate.set()
+        stragglers = self._join_runs()
         cron_agent._daemon_endpoint_file = self._saved_daemon_endpoint
         super().tearDown()
+        assert not stragglers, f"runs still alive after 30s: {stragglers}"
+
+    def _join_runs(self) -> list[threading.Thread]:
+        """Join the task workers, re-dispatched runs included, and the ``/ask`` answer workers.
+
+        A worker leaves the registry before its last broadcasts and its
+        cleanup, so the live threads started on ``_run_task`` are joined
+        through their exit, not the registry's entries; a worker
+        re-dispatches from its cleanup, so the next one is alive before
+        it ends.  One still alive after 30 s is kept as a leftover
+        worker (its home stays) and returned.
+        """
+        stragglers = [thread for _, thread in join_task_threads(30.0)]
+        deadline = time.monotonic() + 30.0
+        while workers := [
+            t for t in threading.enumerate()
+            if t not in self._earlier and t not in stragglers
+            and (t.name.endswith("(_run_task)") or t.name == "kiss-ask-sidechannel")
+        ]:
+            for worker in workers:
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
+                if worker.is_alive():
+                    keep_leftover_worker(worker)
+                    stragglers.append(worker)
+        return stragglers
 
     def _install_stub(  # type: ignore[override]
         self,
@@ -68,6 +102,7 @@ class AskSubagentTabClosesTest(DaemonLocalHarness):
         child_release: threading.Event | None,
     ) -> None:
         """Parent blocks on *parent_release*; the /ask child on *child_release*."""
+        self._gates = [g for g in (parent_release, child_release) if g is not None]
 
         def stub_run(self_agent: Any, **kwargs: Any) -> str:
             prompt = str(kwargs.get("prompt_template", ""))
@@ -174,6 +209,17 @@ class AskSubagentTabClosesTest(DaemonLocalHarness):
                 for e in list(received)
             ),
             what="the parent's result",
+        )
+        # The stub prints the result before its run returns: wait for the
+        # runs themselves, then fence the viewer so every broadcast they
+        # made has arrived.
+        stragglers = self._join_runs()
+        assert not stragglers, f"runs still alive after 30s: {stragglers}"
+        before = len(received)
+        self._send_from_viewer({"type": "ping"})
+        self._wait_for(
+            lambda: any(e.get("type") == "pong" for e in list(received)[before:]),
+            what="the viewer's pong fence",
         )
 
     def test_live_done_closes_tab_and_replays_keep_it_closed(self) -> None:
@@ -350,7 +396,6 @@ class AskSubagentTabClosesTest(DaemonLocalHarness):
             parent_release.set()
             child_release.set()
         self._finish_parent(parent_release, received, parent_task_id)
-        time.sleep(0.2)
         done_ids = [
             str(e.get("tab_id")) for e in list(received)
             if e.get("type") == "subagentDone"

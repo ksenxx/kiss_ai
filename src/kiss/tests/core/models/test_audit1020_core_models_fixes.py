@@ -12,35 +12,24 @@
   driven end to end against a scripted server.
 * A1-U1: ``_CLIProcess.close()`` releases ``_stdin_lock`` through
   ``locked_call``, so a Stop injected on the task thread right after
-  the acquire cannot leak the lock.  Hammered in a child process
-  (:mod:`kiss.tests.lock_injection`); fails on the pre-fix ``with``.
+  the acquire cannot leak the lock.  One Stop is delivered as the first
+  real ``close()`` takes the lock; fails on the pre-fix ``with``.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import threading
-import time
 from typing import Any
 
 import pytest
 
-from kiss.core import locked as locked_module
-from kiss.core.models import model as model_module
 from kiss.core.models.model import _CLIProcess
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
-from kiss.tests.lock_injection import (
-    INJECTIONS,
-    Contender,
-    Hammered,
-    ignore_thread_interrupt,
-    inject,
-    lock_is_free,
-)
+from kiss.tests.lock_injection import inject, lock_is_free
 
 _MODEL = "audit1020-model-under-test"
 # A catalog name on the text-based tools list (DeepSeek R1 has no native tools).
@@ -234,8 +223,11 @@ class TestSharedTextBasedTools:
         # The parsed call is pending until its output is appended.
         assert model._pending_function_calls == [{"name": "echo", "call_id": calls[0]["id"]}]
 
-    @pytest.mark.parametrize("cls", [OpenAICompatibleModel, OpenAICompatibleModel2])
-    def test_reasoning_only_reply_records_no_calls(self, cls: type) -> None:
+    @pytest.mark.parametrize(
+        ("cls", "roles"),
+        [(OpenAICompatibleModel, ["assistant"]), (OpenAICompatibleModel2, [])],
+    )
+    def test_reasoning_only_reply_records_no_calls(self, cls: type, roles: list[str]) -> None:
         """A reply that is nothing but a <think> block yields no calls and no pending call."""
 
         def think_only(request: Request) -> Reply:
@@ -250,8 +242,9 @@ class TestSharedTextBasedTools:
             )
         assert calls == [] and content == "<think>nothing to do</think>"
         recorded = model.conversation[before:]
-        # Chat keeps the raw assistant text; Responses drops an empty cleaned text.
-        assert [m.get("role") for m in recorded] in ([], ["assistant"])
+        # Chat records an assistant message with the cleaned (empty) text;
+        # Responses drops an empty cleaned text.
+        assert [m.get("role") for m in recorded] == roles
         assert not any(m.get("type") == "function_call" for m in recorded)
         assert not getattr(model, "_pending_function_calls", [])
 
@@ -261,81 +254,67 @@ class TestSharedTextBasedTools:
 # ---------------------------------------------------------------------------
 
 
-class CloseProcess:
-    """One real ``_CLIProcess.close()`` of an already-exited child on the worker."""
-
-    def __init__(self) -> None:
-        self.proc = _CLIProcess([sys.executable, "-c", "pass"], "probe", 5.0)
-        self.proc.wait_for_exit()
-        self.closed = 0
-
-    def __call__(self) -> None:
-        self.proc.close()
-        self.closed += 1
+def _record_free(lock: object, verdict: list[bool]) -> None:
+    """Append whether *lock* can be taken within ten seconds to *verdict*."""
+    verdict.append(lock_is_free(lock, 10.0))
 
 
-# The files of the frames an interrupt is allowed to land in: the model's
-# own ``close()`` and the lock helper it calls.  ``close()`` also runs
-# ``Event.set`` and ``Thread.join`` (plain ``with`` on stdlib locks, off
-# the task-thread Stop path in the daemon) and ``Popen.poll``; an
-# interrupt landing in those frames would only wedge the stdlib's locks.
-_INJECT_IN = (model_module.__file__, locked_module.__file__)
-
-
-def _worker_in_target(worker: threading.Thread) -> bool:
-    """Whether *worker*'s innermost Python frame is in one of ``_INJECT_IN``."""
-    frame = sys._current_frames().get(worker.ident or -1)
-    return frame is not None and frame.f_code.co_filename in _INJECT_IN
-
-
-def run_hammer() -> None:
-    """Child-process body: hammer ``close()`` and check ``_stdin_lock`` stays free."""
-    driver = CloseProcess()
-    lock = driver.proc._stdin_lock
-    previous_hook = threading.excepthook
-    threading.excepthook = ignore_thread_interrupt
-    contender = Contender(lock)
-    contender.start()
-    worker = Hammered(driver)
-    worker.start()
-    delivered = attempts = 0
-    try:
-        while delivered < INJECTIONS and attempts < 10 * INJECTIONS:
-            attempts += 1
-            time.sleep(0.0005)
-            if not worker.is_alive():
-                worker = Hammered(driver)
-                worker.start()
-            if worker.in_call and _worker_in_target(worker):
-                delivered += inject(worker)
-        worker.stop.set()
-        worker.join(5.0)
-        contender.stop.set()
-        contender.join(5.0)
-    finally:
-        threading.excepthook = previous_hook
-    assert not worker.is_alive(), "the worker hung on a lock"
-    assert not contender.is_alive(), "the contender hung on a leaked lock"
-    assert delivered > INJECTIONS // 2, "the interrupts did not reach the worker"
-    assert driver.closed > 0, "the worker never completed a close"
-    assert lock_is_free(lock), "an interrupt leaked _stdin_lock"
-    # A later close on another thread still gets through the lock.
-    taker = threading.Thread(target=driver.proc.close, daemon=True)
+def _free_on_another_thread(lock: object) -> bool:
+    """Whether a thread other than this one takes *lock* within ten seconds."""
+    verdict: list[bool] = []
+    taker = threading.Thread(target=_record_free, args=(lock, verdict), daemon=True)
     taker.start()
-    taker.join(10.0)
-    assert not taker.is_alive(), "a later close hung on the leaked lock"
+    taker.join(15.0)
+    return verdict == [True]
 
 
-def test_cli_process_close_survives_injection() -> None:
-    """No ``_stdin_lock`` site ``close()`` runs on the task thread leaks it under injection."""
-    proc = subprocess.run(
-        [sys.executable, "-c", f"import {__name__} as m; m.run_hammer()"],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr[-3000:]
+def test_a_stop_right_after_the_stdin_lock_acquire_does_not_leak_it() -> None:
+    """A Stop landing as the first real ``close()`` takes ``_stdin_lock`` leaves it free.
+
+    The Stop is delivered once, on this thread, as the call that takes
+    the lock returns (``locked_call``'s ``acquire``; a plain ``with``'s
+    ``__enter__`` on the pre-fix code): the window in which a plain
+    ``with`` skips its ``__exit__`` (gh-74174).  A retried ``close()``
+    then finishes the teardown and releases every pipe of the child.
+    """
+    proc = _CLIProcess([sys.executable, "-c", "pass"], "probe", 5.0)
+    proc.wait_for_exit()
+    lock = proc._stdin_lock
+    task_ident = threading.get_ident()
+    landed: list[str] = []
+
+    def stop_as_the_acquire_returns(frame: Any, event: str, arg: Any) -> None:
+        """Deliver the Stop once, as this thread's acquire of ``_stdin_lock`` returns."""
+        if (
+            event == "c_return"
+            and getattr(arg, "__self__", None) is lock
+            and getattr(arg, "__name__", "") in ("acquire", "__enter__")
+            and threading.get_ident() == task_ident
+        ):
+            sys.setprofile(None)
+            landed.append(frame.f_code.co_name)
+            inject(threading.current_thread())
+
+    prior_profile = sys.getprofile()
+    interrupted = False
+    sys.setprofile(stop_as_the_acquire_returns)
+    try:
+        proc.close()
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        sys.setprofile(prior_profile)
+    child = proc._proc
+    assert child.stdin is not None and child.stdout is not None and child.stderr is not None
+    try:
+        assert landed and interrupted, "the Stop never landed in close()"
+        assert _free_on_another_thread(lock), "the Stop leaked _stdin_lock"
+        proc.close()
+        assert _free_on_another_thread(lock)
+        assert [pipe.closed for pipe in (child.stdin, child.stdout, child.stderr)] == [True] * 3
+    finally:
+        for pipe in (child.stdin, child.stdout, child.stderr):
+            pipe.close()
 
 
 if __name__ == "__main__":

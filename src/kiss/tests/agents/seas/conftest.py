@@ -23,6 +23,7 @@ from kiss.agents.seas.recommendations.feedback import feedback_file
 from kiss.agents.seas.recommendations.recommendations_sea import recommendations_file
 from kiss.agents.seas.tier_routing import Candidates, tiers_by_cost
 from kiss.agents.seas.write_paper.write_paper_sea import _find_tex_binary
+from kiss.agents.seas.write_patent import definiteness, write_patent_sea
 from kiss.agents.sorcar import machines
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import (
@@ -98,6 +99,16 @@ def runnable_candidates(models: Candidates, tier: str) -> list[str]:
 def gate(report: str, name: str) -> str:
     """Return the header line of gate *name* in a paper SEA's *report*."""
     return next(line for line in report.splitlines() if line.startswith(f"{name}: "))
+
+
+def claim_findings(draft: write_patent_sea.Draft) -> list[tuple[int, str, str]]:
+    """Return the ``definiteness.findings`` of the claims of *draft*, as the claim gates do."""
+    defined = sorted(n for n, _, _ in draft.claims)
+    parents = {
+        n: write_patent_sea._resolve(n, write_patent_sea.claim_parents(text, n)[0], defined)[0]
+        for n, _, text in draft.claims
+    }
+    return definiteness.findings(draft.claims, parents)[0]
 
 
 def git(

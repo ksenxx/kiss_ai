@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests of ``DiscordChannelBackend.recent_messages`` — no mocks.
+"""End-to-end tests of the Discord recent-message reader and chat page — no mocks.
 
 A local Discord-shaped HTTP server holds the servers, channels and messages a
 test gives it and records every request.  ``DISCORD_API_BASE`` points the
@@ -25,7 +25,8 @@ import requests
 
 from kiss.agents.third_party_agents._channel_agent_utils import derive_state_path
 from kiss.agents.third_party_agents.discord.discord_sea import DiscordAgent, _config
-from kiss.tests.agents.third_party_agents.muse_test_utils import loopback_policy
+from kiss.agents.third_party_agents.muse_auth.client import grant
+from kiss.tests.agents.third_party_agents.muse_test_utils import files_under, loopback_policy
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
@@ -63,11 +64,6 @@ def _entry(age: float, sender: str, where: str, text: str, mine: bool = False) -
     return {"time": _NOW - age, "sender": sender, "where": where, "text": text, "mine": mine}
 
 
-def _files(home: Path) -> dict[str, bytes]:
-    """Return the content of every file under *home*, by relative path."""
-    return {str(p.relative_to(home)): p.read_bytes() for p in home.rglob("*") if p.is_file()}
-
-
 class _DiscordServer(RecordingServer):
     """Local Discord API: a test sets the servers, each one's channels, each channel's messages.
 
@@ -83,13 +79,13 @@ class _DiscordServer(RecordingServer):
 
 
 class _DiscordHandler(RecordingHandler):
-    """Records every request and answers the reader's four GETs for the bot token."""
+    """Record bot requests and serve Discord listings and message creation."""
 
     server: _DiscordServer  # type: ignore[assignment]
 
     def do_GET(self) -> None:  # noqa: N802 - http.server naming
         """Answer as Discord does; a path the test gave no answer for breaks the request."""
-        entry = self.record_request(None)
+        entry = self.record_request(self._read_body())
         path, limit = entry["path"], entry["query"].get("limit")
         ident = path.split("/")[2]
         if self.headers.get("Authorization") != f"Bot {_TOKEN}":
@@ -104,18 +100,22 @@ class _DiscordHandler(RecordingHandler):
             else:
                 answer = self.server.messages[ident]
             status, body = answer if isinstance(answer, tuple) else (200, answer)
-            self._json(status, body[: int(limit[0])] if limit and status == 200 else body)
+            if self.command == "POST" and status == 200:
+                bot = {"id": _BOT_ID, "username": "kissbot"}
+                sent = _message(0, entry["body"]["content"], author=bot)
+                body.insert(0, sent)
+                self._json(200, sent)
+            else:
+                self._json(status, body[: int(limit[0])] if limit and status == 200 else body)
 
-    # A write would be recorded too, and fail the tests' check of the methods.
     do_POST = do_PUT = do_PATCH = do_DELETE = do_GET  # noqa: N815
 
 
 @pytest.fixture()
 def discord(isolated_kiss_home: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_DiscordServer]:
-    """Run the stand-in, point the backend at it and store a bot token (Muse-auth off)."""
+    """Run the stand-in, point the backend at it and store a bot token."""
     with serving(_DiscordServer()) as server:
         monkeypatch.setenv("DISCORD_API_BASE", server.base_url)
-        monkeypatch.setenv("KISS_MUSE_AUTH", "0")
         _config.save({"bot_token": _TOKEN})
         yield server
 
@@ -157,7 +157,7 @@ def test_reads_the_active_channels_newest_first(
     cursor_file = derive_state_path(DiscordAgent, "Discord", "", "dev")
     cursor_file.write_text('{"cursor": "42"}')
     backend = DiscordAgent()._backend
-    state, files = dict(vars(backend)), _files(isolated_kiss_home)
+    state, files = dict(vars(backend)), files_under(isolated_kiss_home)
 
     assert backend.recent_messages(_SINCE, 30) == [
         _entry(10, "Ann Lee", "#news (Home)", "v2 is out"),
@@ -175,7 +175,7 @@ def test_reads_the_active_channels_newest_first(
         ("GET", "/channels/11/messages", {"limit": ["100"]}),
     ]
     # The read keeps nothing: no cursor or id on the backend, no file made or changed.
-    assert vars(backend) == state and _files(isolated_kiss_home) == files
+    assert vars(backend) == state and files_under(isolated_kiss_home) == files
     assert cursor_file.read_text() == '{"cursor": "42"}'
 
 
@@ -235,16 +235,22 @@ def test_raises_when_discord_cannot_be_read(
 def test_user_sign_in_cannot_read(discord: _DiscordServer) -> None:
     """A user sign-in, which Discord lets read no channel messages, raises before any request."""
     _config.save({"auth_mode": "user", "access_token": "user-token"})
+    backend = DiscordAgent()._backend
     with pytest.raises(RuntimeError, match="needs a bot token"):
-        DiscordAgent()._backend.recent_messages(_SINCE, 30)
+        backend.recent_messages(_SINCE, 30)
+    with pytest.raises(RuntimeError, match="bot token"):
+        backend.chat_conversations(10)
+    with pytest.raises(RuntimeError, match="bot token"):
+        backend.chat_messages("11", 10)
+    with pytest.raises(RuntimeError, match="bot token"):
+        backend.chat_send("11", "hello")
     assert discord.requests == []
 
 
 def test_reads_under_muse_auth(discord: _DiscordServer, muse_env: Path) -> None:
     """Under Muse-auth it raises without a credential; with one, every request passes as a read.
 
-    ``muse_env`` comes after ``discord``, so its ``KISS_MUSE_AUTH=1`` wins; the first
-    request enrols the stored token in the vault, and the daemon sends the real one.
+    The first request enrols the stored token in the vault, and the daemon sends the real one.
     """
     discord.channels = {"1": [_channel("11", "dev", 60)]}
     discord.messages = {"11": [_message(60, "ping")]}
@@ -260,3 +266,102 @@ def test_reads_under_muse_auth(discord: _DiscordServer, muse_env: Path) -> None:
     assert {(r["method"], r["authorization"]) for r in discord.requests} == {
         ("GET", f"Bot {_TOKEN}")
     }
+
+
+def test_chat_conversations(discord: _DiscordServer, isolated_kiss_home: Path) -> None:
+    """Sort message channels across servers before clipping, without polling any history."""
+    discord.guilds = [{"id": "1", "name": "Lab"}, {"id": "2", "name": "Home"}]
+    discord.channels = {
+        "1": [
+            _channel("11", "dev", 12.5),
+            {"id": "12", "type": 0, "name": "new", "last_message_id": None},
+            _channel("13", "category", 1, kind=4),
+            _channel("14", "forum", 2, kind=15),
+        ],
+        "2": [_channel("21", "news", 10, kind=5)],
+    }
+    backend = DiscordAgent()._backend
+    state, files = dict(vars(backend)), files_under(isolated_kiss_home)
+    rows = [
+        {"id": "21", "name": "#news", "kind": "channel", "where": "Home", "time": _NOW - 10},
+        {"id": "11", "name": "#dev", "kind": "channel", "where": "Lab", "time": _NOW - 12.5},
+        {"id": "12", "name": "#new", "kind": "channel", "where": "Lab", "time": 0.0},
+    ]
+    assert backend.chat_conversations(2) == rows[:2]
+    assert backend.chat_conversations(10) == rows
+    assert discord.paths() == discord.paths("GET") == [
+        "/users/@me/guilds", "/guilds/1/channels", "/guilds/2/channels",
+    ] * 2
+    assert vars(backend) == state and files_under(isolated_kiss_home) == files
+
+
+def test_chat_messages(discord: _DiscordServer, isolated_kiss_home: Path) -> None:
+    """Return the newest written messages in reading order and leave the poller alone."""
+    discord.messages["11"] = [
+        _message(5, "joined", type=7),
+        _message(6, "  "),
+        _message(7, "ready", type=19, author={"id": _BOT_ID, "username": "kissbot"}),
+        _message(8, "review?"),
+        _message(9, "older"),
+    ]
+    cursor = derive_state_path(DiscordAgent, "Discord", "", "dev")
+    cursor.write_text('{"cursor": "42"}')
+    backend = DiscordAgent()._backend
+    state, files = dict(vars(backend)), files_under(isolated_kiss_home)
+    assert backend.chat_messages("11", 2) == [
+        {
+            "id": _snowflake(8), "time": _NOW - 8, "sender": "Ann Lee", "text": "review?",
+            "mine": False,
+        },
+        {
+            "id": _snowflake(7), "time": _NOW - 7, "sender": "kissbot", "text": "ready",
+            "mine": True,
+        },
+    ]
+    assert discord.paths() == discord.paths("GET") == ["/users/@me", "/channels/11/messages"]
+    assert discord.requests[-1]["query"] == {"limit": ["100"]}
+    assert vars(backend) == state and files_under(isolated_kiss_home) == files
+
+
+def test_chat_send_under_muse_auth(discord: _DiscordServer, muse_env: Path) -> None:
+    """One approval sends one message to a known ID and the next read agrees with the send."""
+    discord.messages["42"] = []
+    backend = DiscordAgent()._backend
+    grant("discord", "write", "once")
+    text = "Hi Ann,\nready for review."
+    sent = backend.chat_send("42", text)
+    assert sent == {
+        "id": _snowflake(0), "time": _NOW, "sender": "kissbot", "text": text, "mine": True,
+    }
+    assert discord.paths() == discord.paths("POST") == ["/channels/42/messages"]
+    assert discord.requests[0]["body"] == {"content": text}
+    assert discord.requests[0]["authorization"] == f"Bot {_TOKEN}"
+    assert backend._token.startswith("muse-sgt.discord.")
+    assert backend.chat_messages("42", 10) == [sent]
+
+
+def test_chat_refusals(discord: _DiscordServer) -> None:
+    """An unreadable list, a private channel and a rejected send report Discord's reason."""
+    backend = DiscordAgent()._backend
+    discord.channels["1"] = (403, {"message": "Missing Access", "code": 50001})
+    discord.messages["11"] = (403, {"message": "Missing Permissions", "code": 50013})
+    with pytest.raises(RuntimeError, match="^Discord refused a listing: Missing Access$"):
+        backend.chat_conversations(5)
+    with pytest.raises(RuntimeError, match="^Discord refused a listing: Missing Permissions$"):
+        backend.chat_messages("11", 5)
+    with pytest.raises(RuntimeError, match="^Discord refused the message: Missing Permissions$"):
+        backend.chat_send("11", "hello")
+    assert discord.paths("POST") == ["/channels/11/messages"]
+    discord.guilds = (503, "Unavailable")
+    with pytest.raises(RuntimeError, match="^Discord refused a listing: Unavailable$"):
+        backend.chat_conversations(5)
+
+
+def test_chat_needs_a_channel_id(discord: _DiscordServer) -> None:
+    """A channel name is not a Discord ID and never becomes part of a request path."""
+    backend = DiscordAgent()._backend
+    with pytest.raises(ValueError, match="channel ID"):
+        backend.chat_messages("#dev", 5)
+    with pytest.raises(ValueError, match="channel ID"):
+        backend.chat_send("#dev", "hello")
+    assert discord.requests == []

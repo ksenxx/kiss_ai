@@ -25,9 +25,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-import textwrap
 import threading
-import time
 from pathlib import Path
 from typing import Any
 from unittest import TestCase
@@ -38,48 +36,23 @@ from kiss.server.server import AgentServer, _extra_dict
 from kiss.tests.agents.sorcar.local_model_server import (
     MODEL,
     ScriptedHandler,
+    StreamingHandler,
     finish_body,
     serve,
 )
+from kiss.tests.conftest import wait_for
 from kiss.tests.server._memory_printer import MemoryPrinter
-from kiss.tests.server.pause import Pause, Pauses
-
-_BLOCKING_SCRIPT = textwrap.dedent(
-    """
-    import pathlib
-    import time
-
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def settings(self, settings):
-            \"\"\"Block until released, then raise (the task ends in setup).\"\"\"
-            (_DIR / "entered").write_text("1", encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release").exists():
-                    raise RuntimeError("released")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the release")
-    """
+from kiss.tests.server.parallel_agent_harness import (
+    blocking_sea_script,
+    join_workers,
+    parked_worker,
+    rmtree_when_drained,
 )
+from kiss.tests.server.pause import Pause, Pauses
 
 CHILD_TAB = "api-child-tab"
 CHILD_TOKEN = "tok-child-run"
 CHILD_PROMPT = "child parked in setup"
-
-
-def _wait(predicate: Any, timeout: float) -> bool:
-    """Poll *predicate* every 20 ms until it holds or *timeout* passes."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.02)
-    return False
 
 
 class TestResumeNamingAPreRowRun(TestCase):
@@ -92,7 +65,13 @@ class TestResumeNamingAPreRowRun(TestCase):
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
         self.script = self.tmp / "agent.py"
-        self.script.write_text(_BLOCKING_SCRIPT, encoding="utf-8")
+        self.script.write_text(blocking_sea_script(), encoding="utf-8")
+        # Cleanups run last-first: release the gate, join the pinned
+        # workers, then remove the directory.
+        self.addCleanup(rmtree_when_drained, self.tmp)
+        self.workers: list[threading.Thread] = []
+        self.addCleanup(join_workers, self.workers, 90.0)
+        self.addCleanup((self.tmp / "release").write_text, "1", encoding="utf-8")
         self.printer = MemoryPrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.work_dir)
@@ -103,16 +82,6 @@ class TestResumeNamingAPreRowRun(TestCase):
             self.parent_id,
         )
         persistence._flush_chat_events(self.parent_id)
-
-    def tearDown(self) -> None:
-        (self.tmp / "release").write_text("1", encoding="utf-8")
-        deadline = time.monotonic() + 90
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        agent_state.agent_states.clear()
 
     def _park_child(self, **extra: Any) -> str:
         """Start the child run on ``CHILD_TAB`` and return its provisional state key."""
@@ -129,7 +98,12 @@ class TestResumeNamingAPreRowRun(TestCase):
             "seaPath": str(self.script),
             **extra,
         })
-        self.assertTrue(_wait((self.tmp / "entered").exists, 30.0), "the run never reached setup")
+        # Pinned before any wait: a run that never reaches setup is still
+        # joined (and the model server outlives it) when the wait fails.
+        self.workers.append(parked_worker(CHILD_TAB))
+        self.assertTrue(
+            wait_for((self.tmp / "entered").exists, 30.0), "the run never reached setup",
+        )
         state = agent_state.find_by_tab(CHILD_TAB)
         assert state is not None
         self.assertEqual(state.client_run_token, CHILD_TOKEN)
@@ -205,7 +179,9 @@ class TestResumeNamingAPreRowRun(TestCase):
 
     def test_the_row_allocated_between_lookup_and_attach_keeps_the_run(self) -> None:
         """A run re-keyed to its row id during the resume is still the one the tab gets."""
-        with serve([finish_body("<p>child finished</p>")]) as (url, _requests):
+        # The run streams its model calls (the printer has a token callback).
+        script = [finish_body("<p>child finished</p>")]
+        with serve(script, StreamingHandler) as (url, _requests):
             settings = {
                 "model": MODEL,
                 "model_config": {"base_url": url, "api_key": "local"},
@@ -216,15 +192,9 @@ class TestResumeNamingAPreRowRun(TestCase):
             # Released, the SEA lets the run go on: the worker allocates
             # the row, re-keys the state and calls the (scripted) model.
             self.script.write_text(
-                _BLOCKING_SCRIPT.replace(
-                    'raise RuntimeError("released")', f"return settings | {settings!r}",
-                ),
+                blocking_sea_script(on_release=f"return settings | {settings!r}"),
                 encoding="utf-8",
             )
-            key = self._park_child(parentTaskId=self.parent_id)
-            state = agent_state.find_by_tab(CHILD_TAB)
-            assert state is not None
-            first = len(self.printer.emitted)
             resume = threading.Thread(
                 target=self.server._cmd_resume_session,
                 args=({
@@ -243,27 +213,51 @@ class TestResumeNamingAPreRowRun(TestCase):
             attach = Pause(_extra_dict.__code__, lambda loc: threading.current_thread() is resume)
             model = Pause(ScriptedHandler.do_POST.__code__, lambda loc: True)
             with Pauses(attach, model):
-                resume.start()
-                self.assertTrue(attach.paused.wait(15), "the resume never resolved the run")
-                (self.tmp / "release").write_text("1", encoding="utf-8")
-                self.assertTrue(model.paused.wait(30), "the run never reached the model")
-                # The row is allocated and the state keyed by it; the run goes on.
-                new_key = state.task_id
-                self.assertNotEqual(new_key, key)
-                self.assertIsNone(agent_state.get(key))
-                self.assertTrue(state.running())
-                attach.release()
-                resume.join(15)
-                self.assertFalse(resume.is_alive(), "the resume never finished")
-                frames = [
-                    ev for ev in list(self.printer.emitted)[first:]
-                    if ev.get("type") == "task_events" and ev.get("tabId") == CHILD_TAB
-                ]
-                self.assertEqual(len(frames), 1, frames)
-                self.assertEqual(frames[0].get("replayId"), "replay-rekey")
-                self.assertEqual(frames[0]["task_id"], new_key)
-                self.assertEqual(frames[0]["task"], CHILD_PROMPT)
-                with self.printer._lock:
-                    subscribed = self.printer._subscribed_keys(CHILD_TAB)
-                self.assertIn(new_key, subscribed)
-                model.release()
+                try:
+                    key = self._park_child(parentTaskId=self.parent_id)
+                    state = agent_state.find_by_tab(CHILD_TAB)
+                    assert state is not None
+                    first = len(self.printer.emitted)
+                    resume.start()
+                    self.assertTrue(attach.paused.wait(15), "the resume never resolved the run")
+                    (self.tmp / "release").write_text("1", encoding="utf-8")
+                    self.assertTrue(model.paused.wait(30), "the run never reached the model")
+                    # The row is allocated and the state keyed by it; the run goes on.
+                    new_key = state.task_id
+                    self.assertNotEqual(new_key, key)
+                    self.assertIsNone(agent_state.get(key))
+                    self.assertTrue(state.running())
+                    attach.release()
+                    resume.join(15)
+                    self.assertFalse(resume.is_alive(), "the resume never finished")
+                    frames = [
+                        ev for ev in list(self.printer.emitted)[first:]
+                        if ev.get("type") == "task_events" and ev.get("tabId") == CHILD_TAB
+                    ]
+                    self.assertEqual(len(frames), 1, frames)
+                    self.assertEqual(frames[0].get("replayId"), "replay-rekey")
+                    self.assertEqual(frames[0]["task_id"], new_key)
+                    self.assertEqual(frames[0]["task"], CHILD_PROMPT)
+                    with self.printer._lock:
+                        subscribed = self.printer._subscribed_keys(CHILD_TAB)
+                    self.assertIn(new_key, subscribed)
+                finally:
+                    # The model server closes only once the run it scripted
+                    # has finished with it, even when the test failed before
+                    # the SEA's file gate was opened.
+                    (self.tmp / "release").write_text("1", encoding="utf-8")
+                    attach.release()
+                    model.release()
+                    if resume.ident is not None:
+                        resume.join(15)
+                    for worker in self.workers:
+                        worker.join(30)
+                    self.assertFalse(resume.is_alive(), "the resume never finished")
+                    self.assertFalse(
+                        any(w.is_alive() for w in self.workers), "the child run never finished",
+                    )
+            results = [ev for ev in list(self.printer.emitted) if ev.get("type") == "result"]
+            self.assertTrue(
+                any("child finished" in str(ev) for ev in results),
+                f"the run never delivered the scripted answer: {results}",
+            )

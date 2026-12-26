@@ -12,12 +12,13 @@ const {JSDOM} = require('jsdom');
 
 const PANEL_COPY_PATH = path.join(__dirname, '..', 'media', 'panelCopy.js');
 
-const {test, report} = require('./ui_antipattern_harness').makeRunner();
+// Every window made; the runner closes them as each test ends.
+const openWindows = [];
+const {test, report} = require('./ui_antipattern_harness').makeRunner({
+  windows: openWindows,
+});
 const {stubClipboard, flushMicrotasks, click} = require('./simplify2_harness');
 const {makePage, send, queueRaf} = require('./simplify2_harness');
-
-// Every window made, closed once the run is over so node can exit.
-const openWindows = [];
 
 function makeWindow() {
   const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', {
@@ -37,20 +38,6 @@ function makeWindow() {
     PanelCopy: win.PanelCopy,
     getClipboard: clip.last,
   };
-}
-
-/**
- * Replace *document*'s `execCommand` with a recorder that reports the
- * text the fallback textarea held when 'copy' ran, then returns *ok*.
- */
-function recordExecCommand(document, ok) {
-  const calls = [];
-  document.execCommand = cmd => {
-    const ta = document.querySelector('textarea');
-    calls.push({cmd, text: ta ? ta.value : null});
-    return ok;
-  };
-  return calls;
 }
 
 function clickFirst(el, selector) {
@@ -271,6 +258,42 @@ async function run() {
     assert.deepStrictEqual(copied, [line, line, whole]);
   });
 
+  // The other panel kinds main.js renders each carry their own copy
+  // button, which copies that panel's text (the Result card's is
+  // resultPanelFormattedCopy.test.js; a folded panel keeps its button
+  // visible: panelEventTimestamp.test.js).
+  await test('each rendered panel kind copies its own text', () => {
+    const {win} = makePage({
+      beforeScripts: w => (w.flushRaf = queueRaf(w).run),
+    });
+    openWindows.push(win);
+    const copied = stubClipboard(win).writes;
+    const tabId = win._testApi.getActiveTabId();
+    send(win, {type: 'status', running: true, tabId});
+    send(win, {type: 'system_prompt', text: 'be brief', tabId});
+    send(win, {type: 'prompt', text: 'list files', tabId});
+    send(win, {type: 'thinking_start', tabId});
+    send(win, {type: 'thinking_delta', text: 'a thought', tabId});
+    send(win, {type: 'thinking_end', tabId});
+    send(win, {type: 'tool_call', name: 'Read', path: '/w/a.txt', tabId});
+    send(win, {type: 'tool_result', content: 'file text', tabId});
+    send(win, {type: 'tool_call', name: 'Read', path: '/w/b.txt', tabId});
+    send(win, {type: 'tool_result', content: 'missing', is_error: true, tabId});
+    win.flushRaf();
+    const out = win.document.getElementById('output');
+    const panels = [
+      [out.querySelector('.ev.system-prompt'), 'be brief'],
+      [out.querySelector('.ev.prompt'), 'list files'],
+      [out.querySelector('.llm-panel'), 'Thinking\na thought'],
+      [out.querySelector('.ev.tc .bash-panel'), 'file text'],
+      [out.querySelector('.ev.tr.err'), 'Failed\nmissing'],
+    ];
+    for (const [panel] of panels) {
+      clickFirst(panel, ':scope > .panel-copy-btn');
+    }
+    assert.deepStrictEqual(copied, panels.map(p => p[1]));
+  });
+
   await test(
     'clicking copy on a Thoughts container with a nested text block ' +
       'returns the raw markdown of that text block',
@@ -322,37 +345,11 @@ async function run() {
     },
   );
 
-  await test('copyText falls back to execCommand when clipboard has no writeText', async () => {
-    const {document, PanelCopy} = makeWindow();
-    Object.defineProperty(document.defaultView.navigator, 'clipboard', {
-      configurable: true,
-      value: {},
-    });
-    const calls = recordExecCommand(document, true);
-    assert.strictEqual(await PanelCopy.copyText('plain text', document), true);
-    assert.deepStrictEqual(calls, [{cmd: 'copy', text: 'plain text'}]);
-    assert.strictEqual(
-      document.querySelector('textarea'),
-      null,
-      'the helper textarea is removed after the copy',
-    );
-  });
-
-  await test('copyText falls back to execCommand when writeText throws', async () => {
-    const {document, PanelCopy} = makeWindow();
-    Object.defineProperty(document.defaultView.navigator, 'clipboard', {
-      configurable: true,
-      value: {
-        writeText: () => {
-          throw new Error('not allowed');
-        },
-      },
-    });
-    const calls = recordExecCommand(document, true);
-    assert.strictEqual(await PanelCopy.copyText('thrown', document), true);
-    assert.deepStrictEqual(calls, [{cmd: 'copy', text: 'thrown'}]);
-    assert.strictEqual(document.querySelector('textarea'), null);
-  });
+  // The execCommand fallback (a page denied clipboard-write) is driven
+  // in Chromium: test_result_ls_listing_file_links.py's copy test, whose
+  // "fallback" case reads the clipboard back and counts the helper
+  // fields.  A writeText that throws synchronously is not reachable in a
+  // browser (it rejects), so it has no test here.
 
   await test('click handler does not collapse / propagate to ancestors', () => {
     const {document, PanelCopy} = makeWindow();
@@ -381,12 +378,18 @@ async function run() {
       '<table><tr><td>a </td><td>b</td></tr></table>';
     panel.querySelector('pre').textContent = blanks + 'x' + blanks + '\ny  ';
     document.body.appendChild(panel);
-    const began = Date.now();
+    // The main thread's CPU time, not the wall clock: a machine under
+    // load that deschedules the process is no slow pattern.  (Node
+    // before 22.19 has only the process-wide counter.)
+    const cpuUsage = process.threadCpuUsage || process.cpuUsage;
+    const began = cpuUsage.call(process);
     const text = PanelCopy.formattedTextFromNode(panel);
     PanelCopy.addCopyButton(panel);
     clickFirst(panel, '.panel-copy-btn');
     await flushMicrotasks();
-    assert.ok(Date.now() - began < 2000, 'neither freezes the page');
+    const spent = cpuUsage.call(process, began);
+    const ms = (spent.user + spent.system) / 1000;
+    assert.ok(ms < 2000, 'neither freezes the page: ' + ms + ' ms');
     // The blanks stay as they were: in a sample but where they end it,
     // and in what is copied but where they end a line.
     const sample = blanks + 'x' + blanks + '\ny';
@@ -394,7 +397,6 @@ async function run() {
     assert.strictEqual(getClipboard(), `before\n${blanks}x\ny\nafter\na\nb`);
   });
 
-  for (const win of openWindows) win.close();
   report('panelCopy');
 }
 

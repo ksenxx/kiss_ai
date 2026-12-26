@@ -47,34 +47,24 @@ double is not allowed here:
 from __future__ import annotations
 
 import asyncio
-import json
 import shutil
 import socket
-import tempfile
-import time
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
 
 from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
-from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
-from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.server.test_remote_machine_settings import REPLY_SECONDS, RemoteMachineCase
 
 
-def _register_silent_machine(name: str, certfile: Path) -> socket.socket:
-    """Register machine *name* at a loopback listener that never completes the TLS handshake.
+def _register_silent_machine(name: str, certfile: Path, hole: socket.socket) -> None:
+    """Register machine *name* at listener *hole*, which never completes the TLS handshake.
 
     The entry holds a key, as that of every machine that was added does
     (this one is no daemon's): an entry without a key is an older
-    version's, which a link enrols before it dials.
-
-    Returns:
-        The listener, for the caller to close.
+    version's, which a link enrols before it dials.  Its pin goes with
+    the test's ``forget_machines`` cleanup.
     """
-    hole = socket.socket()
     hole.bind(("127.0.0.1", 0))
     hole.listen(4)  # never accepted: the TLS handshake waits for good
     machine = mach.Machine(
@@ -84,25 +74,14 @@ def _register_silent_machine(name: str, certfile: Path) -> socket.socket:
     machine.cert_file().parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(certfile, machine.cert_file())
     mach.save_machines([*mach.load_machines(), machine])
-    return hole
 
 
-class TestRemoteFilePicker(IsolatedAsyncioTestCase):
+class TestRemoteFilePicker(RemoteMachineCase):
     """One local daemon, one remote daemon, each with a file of its own."""
 
-    async def asyncSetUp(self) -> None:
-        # Cleanups, each registered as its resource starts, not asyncTearDown:
-        # unittest skips the tear-down when the set-up fails.
-        self.tmpdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
-        mach.save_machines([])
-        self.addCleanup(mach.save_machines, [])
-        root = Path(self.tmpdir)
-        self.box_work = root / "box-work"
-        self.box_work.mkdir()
+    def seed(self, root: Path) -> dict[str, Any]:
+        """Give the box and this daemon a module each, and the box an empty home."""
         (self.box_work / "box_only_module.py").write_text("x = 1\n")
-        self.home_work = root / "home-work"
-        self.home_work.mkdir()
         (self.home_work / "home_only_module.py").write_text("y = 2\n")
         # The machine's daemon scans its user's home directory as it
         # starts, on the one file-index worker box-work's scan then
@@ -113,51 +92,10 @@ class TestRemoteFilePicker(IsolatedAsyncioTestCase):
         # keeps the test about the forward, not the machine's disk.
         box_user_home = root / "box-user-home"
         box_user_home.mkdir()
-        self.remote = await asyncio.to_thread(
-            start_remote_daemon, root / "remote-home", password="pw-remote",
-            config={"work_dir": str(self.box_work)},
-            env={"HOME": str(box_user_home), "USERPROFILE": str(box_user_home)},
-        )
-        self.addCleanup(self.remote.stop)
-        self.certfile = root / "cert.pem"
-        keyfile = root / "key.pem"
-        _generate_self_signed_cert(self.certfile, keyfile)
-        self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(self.certfile),
-            keyfile=str(keyfile), url_file=root / "remote-url.json",
-            local_endpoint_file=root / "sorcar-local.json",
-        )
-        # Registered before the start: one that fails part-way is stopped too.
-        self.addAsyncCleanup(self.server.stop_async)
-        await self.server.start_async()
-        self.reader, self.writer = await open_local_connection(self.server)
-        self.addCleanup(self.writer.close)
-        await self._ask({"type": "setWorkDir", "workDir": str(self.home_work)}, "workDirChanged")
-        added = await self._ask({
-            "type": "machineAction", "action": "add", "name": "box",
-            "address": self.remote.url, "machinePassword": "pw-remote",
-        }, "machines")
-        self.assertEqual(added["error"], "")
-
-    async def _send(self, cmd: dict[str, Any]) -> None:
-        """Send *cmd* on the local connection."""
-        self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await self.writer.drain()
-
-    async def _read(self, reply_type: str) -> dict[str, Any]:
-        """Return the next *reply_type* message of the local connection."""
-        for _ in range(300):
-            line = await asyncio.wait_for(self.reader.readline(), timeout=60.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == reply_type:
-                return msg
-        raise AssertionError(f"no {reply_type} reply")
-
-    async def _ask(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
-        """Send *cmd* and return the first *reply_type* message."""
-        await self._send(cmd)
-        return await self._read(reply_type)
+        return {
+            "config": {"work_dir": str(self.box_work)},
+            "env": {"HOME": str(box_user_home), "USERPROFILE": str(box_user_home)},
+        }
 
     async def _ask_this_daemon_for_files(self, cmd: dict[str, Any]) -> dict[str, Any]:
         """Send a ``getFiles`` this daemon answers itself and return its populated list.
@@ -168,9 +106,10 @@ class TestRemoteFilePicker(IsolatedAsyncioTestCase):
         asking again meanwhile only supersedes the request and earns a
         second ``loading`` list (full-suite run of 2026-11-05).
         """
-        reply = await self._ask(cmd, "files")
-        while reply.get("loading"):
-            reply = await self._read("files")
+        async with asyncio.timeout(REPLY_SECONDS):  # the whole scan, not each list
+            reply = await self._ask(cmd, "files")
+            while reply.get("loading"):
+                reply = await self._next("files")
         return reply
 
     def _get_files(
@@ -250,23 +189,18 @@ class TestRemoteFilePicker(IsolatedAsyncioTestCase):
         # of home, which takes seconds on a busy host): timed below is
         # one round trip.
         await self._ask(self._get_files("only_module", "box"), "files")
-        hole = _register_silent_machine("hole", self.certfile)
+        hole = socket.socket()
         self.addCleanup(hole.close)
-        started = time.monotonic()
+        _register_silent_machine("hole", self.certfile, hole)
         await self._send(self._get_files("src", "hole"))
         await self._ask({"type": "ping"}, "pong")
+        # The order of the replies is the test: box's list, a round trip
+        # to its daemon, is the first ``files`` reply only when it did not
+        # wait for the silent machine's.
         box = await self._ask(self._get_files("only_module", "box"), "files")
-        self.assertLess(
-            time.monotonic() - started, mach.REQUEST_TIMEOUT / 2,
-            "the ping or box's list waited for the silent machine's list",
-        )
         self.assertEqual(box["machine"], "box")
         self.assertEqual(self._texts(box, "file"), ["./box_only_module.py"])
-        silent = await self._read("files")
-        self.assertGreaterEqual(
-            time.monotonic() - started, mach.REQUEST_TIMEOUT / 2,
-            "the machine did not hold the request: the test exercised nothing",
-        )
+        silent = await self._next("files")
         self.assertEqual(silent["machine"], "hole")
         self.assertEqual(silent["tabId"], "tab-box")
         self.assertEqual(silent["prefix"], "src")

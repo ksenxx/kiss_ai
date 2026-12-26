@@ -93,7 +93,11 @@ class _GatedPrinter(JsonPrinter):
         self._gate_lock = threading.Lock()
 
     def broadcast(self, event: dict[str, Any]) -> None:
-        """Record *event*; the first ``tabs_state`` waits for ``release_first``.
+        """Record *event* after the base printer's path; the first ``tabs_state`` waits first.
+
+        The base ``broadcast`` (timestamp, status, record, persist) runs
+        on every event, as it does before a real transport emits, so the
+        copies the tests read are the ones a client would get.
 
         The gate has no timeout of its own short enough to matter: a
         caller that blocks on the parked send stays blocked until the
@@ -106,6 +110,7 @@ class _GatedPrinter(JsonPrinter):
             if first:
                 self.first_entered.set()
                 self.release_first.wait(timeout=120)
+        super().broadcast(event)
         self.emitted.append(event)
 
 

@@ -10,37 +10,20 @@ No mocks, patches, fakes, or test doubles.
 from __future__ import annotations
 
 import os
-import shutil
 import tempfile
-from pathlib import Path
 from unittest import TestCase
 
 import pytest
 
+from kiss.agents.sorcar import persistence as th
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
-class TestTaskHistory(TestCase):
-    def setUp(self) -> None:
-        from kiss.agents.sorcar import persistence as th
-        self.th = th
-        self.tmpdir = Path(tempfile.mkdtemp())
-        kiss_dir = self.tmpdir / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved = (th._DB_PATH, th._KISS_DIR)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
 
-    def tearDown(self) -> None:
-        from kiss.agents.sorcar import persistence as th
-
-        th._close_thread_db()
-        (th._DB_PATH, th._KISS_DIR) = self._saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
+class TestTaskHistory(TempDbTestBase):
     def test_search_history_empty_query(self) -> None:
-        th = self.th
-        th._add_task("task one")
+        task_id, _chat = th._add_task("task one")
         results = th._load_history(query="", limit=10)
-        assert len(results) >= 1
+        assert [(r["id"], r["task"]) for r in results] == [(task_id, "task one")]
 
 
 class TestUsefulTools(TestCase):

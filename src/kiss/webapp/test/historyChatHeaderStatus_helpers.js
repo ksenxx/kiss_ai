@@ -12,13 +12,20 @@
 
 const assert = require('assert');
 const {makePage: makeChatPage} = require('./simplify2_harness');
-const {installTokenisedCss} = require('./designTokens');
-const {makeRow: helperMakeRow, chatHeader: header} = require('./history_helpers');
+const {
+  makeRow: helperMakeRow,
+  chatHeader: header,
+  freezeClockAndStyle,
+} = require('./history_helpers');
+
+// The page clock, frozen so "ago" / "left" labels and the bounded
+// optimistic rename do not depend on how long the host takes.
+const FROZEN_NOW_MS = 1_700_500_000_000;
 
 function makePage() {
   return makeChatPage({
     bodyClass: 'remote-chat',
-    beforeScripts: win => installTokenisedCss(win, 'main.css'),
+    beforeScripts: win => freezeClockAndStyle(win, FROZEN_NOW_MS),
   });
 }
 

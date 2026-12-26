@@ -111,12 +111,18 @@ import re
 import shlex
 import stat
 import sys
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 from kiss.core import pqc
+from kiss.core.locked import locked_call
 from kiss.core.machine_keys import (
     MachineKeys,
     close_to_others,
+    holding_keys,
+    holds_keys,
+    keys_lock,
     machine_keys,
     replace_durably,
     stage_durably,
@@ -147,6 +153,29 @@ Held = bytes | OSError | None
 
 State = tuple[Path, tuple[Held, ...]]
 """A key store as one moment had it: its plain file, and what each of its files held."""
+
+Pipe = tuple[int, int, int]
+"""What tells one named pipe from another: its device, its inode number, its change time."""
+
+_PIPES: dict[Path, tuple[Pipe, bytes]] = {}
+"""What this process read from the pipe in the place of a plain file, by that file's path.
+
+A pipe gives its text once, to the reading its writer wrote for, and one start of the
+daemon reads the store three times: a reading after the first waited at the pipe for a
+writer that had gone, for good.  While that pipe stays in place, the text it gave is
+taken from here instead (:func:`_piped`), under :data:`_PIPES_LOCK`.
+"""
+
+_PIPES_LOCK = threading.RLock()
+
+_TURNS: dict[Path, threading.RLock] = {}
+"""The lock one reader at a time holds while it reads the pipe at a plain file, by its path.
+
+Two readers that came to one pipe together shared what its writer wrote, a part each, and
+a reader that had looked before the other one read opened a pipe that had given its text.
+The second reader waits here instead and takes what the first one got (:func:`_read`).
+Filled under :data:`_PIPES_LOCK`.
+"""
 
 
 class SealError(OSError):
@@ -179,8 +208,7 @@ def read(home: Path, plain: Path | None = None) -> str:
             file of the store cannot be read, or the store kept
             changing while it was read.
     """
-    file = _files(home, plain)[1]
-    text, unread = _text(file, _snapshot(file))
+    text, unread = _settled_text(_files(home, plain)[1])
     if unread:
         raise unread[0]
     return text
@@ -253,6 +281,17 @@ def write(home: Path, text: str, plain: Path | None = None) -> None:
     of another home with a sealed store the text is sealed in that
     home, and nothing of *home* changes.
 
+    The text is sealed and the sealed file put in place under the lock
+    of the machine's keys (:func:`kiss.core.machine_keys.holding_keys`),
+    with the keys the machine has then: their renewal
+    (``src/kiss/scripts/renew_machine_keys.py``) carries over to new
+    keys what it finds, under that lock, so a save comes before it and
+    is carried over, or after it and is sealed to the new keys.  A
+    guest's key pair is read under that lock too, and made there for a
+    store that has none yet: the renewal seals a guest's seed to the
+    new keys before it puts them in place, so the keys of the moment
+    do not tell, before the lock is held, whether the pair is sound.
+
     Args:
         home: A KISS home: the machine's, or a guest's store.
         text: The whole text of the store.
@@ -270,15 +309,35 @@ def write(home: Path, text: str, plain: Path | None = None) -> None:
             f"{home / PLAIN_FILE} is a link to a file: a store kept elsewhere is not sealed"
         )
     root, folder = _owner(store)
+    keys = root / "keys"
+    with _sealing(store):
+        # Before the lock, whose file goes into the machine home: that is made private
+        # first, and a machine that cannot seal gets no file.
+        machine = machine_keys(keys)
+    with holding_keys(keys):
+        with _sealing(store):
+            if not holds_keys(keys, machine):  # renewed since: the new ones stay under the lock
+                machine = machine_keys(keys)
+            public = machine.seal.public if folder is None else user_key(folder, machine).public
+        seal_context, sign_context = _contexts(folder)
+        sealed = pqc.seal(public, text.encode("utf-8", errors="surrogateescape"), seal_context)
+        signature = pqc.sign(machine.sign, sealed, sign_context)
+        _publish(store, folder, [sealed, signature, len(signature).to_bytes(4, "big")])
+
+
+@contextlib.contextmanager
+def _sealing(store: Path) -> Iterator[None]:
+    """Run the block that reads or makes the keys the key store in *store* is sealed with.
+
+    What says there that this machine cannot seal is a ``SealError``.
+    A save takes the lock it seals under and writes its files outside
+    such a block: where one of those is denied, that is an ``OSError``
+    as it is, and the caller keeps no plain copy of the keys for it.
+    """
     try:
-        machine = machine_keys(root / "keys")
-        public = machine.seal.public if folder is None else user_key(folder, machine).public
+        yield
     except (pqc.Unavailable, pqc.Tampered, PermissionError) as error:
         raise SealError(f"this machine cannot seal {store / SEALED_FILE}: {error}") from error
-    seal_context, sign_context = _contexts(folder)
-    sealed = pqc.seal(public, text.encode("utf-8", errors="surrogateescape"), seal_context)
-    signature = pqc.sign(machine.sign, sealed, sign_context)
-    _publish(store, folder, [sealed, signature, len(signature).to_bytes(4, "big")])
 
 
 def seal_plain(home: Path, plain: Path | None = None) -> None:
@@ -373,12 +432,18 @@ def _files(home: Path, plain: Path | None) -> tuple[Path, Path]:
     that file as a lock of the caller's named it, and no link is
     followed again for it: pointed elsewhere since the lock was taken,
     the link names a file that the caller has not locked.
+
+    The link is resolved once, and what it names is the file only if
+    that is a regular file: asked of the place twice, a link could be
+    put there between the asking and the resolving, and its pipe be
+    taken for the file.
     """
     home = Path(os.path.realpath(home))
     if plain is not None:
         return home, Path(os.path.realpath(plain.parent)) / plain.name
     link = home / PLAIN_FILE
-    return home, Path(os.path.realpath(link)) if link.is_symlink() and link.is_file() else link
+    named = Path(os.path.realpath(link))
+    return home, named if named != link and named.is_file() else link
 
 
 def _store_files(file: Path) -> list[Path]:
@@ -387,7 +452,7 @@ def _store_files(file: Path) -> list[Path]:
     return [file] if sealed is None else [sealed, file]
 
 
-def _snapshot(file: Path) -> tuple[Held, ...]:
+def _snapshot(file: Path, plain: bool = True) -> tuple[Held, ...]:
     """Return what each file of the store with the plain file *file* holds, as one moment had them.
 
     The one place where the files of a store are read
@@ -404,15 +469,22 @@ def _snapshot(file: Path) -> tuple[Held, ...]:
 
     What is no regular file is read once while it stays in place: a
     pipe in the place of ``api_keys.env`` gives what it has once,
-    whatever a save makes of the sealed file meanwhile.
+    whatever a save makes of the sealed file meanwhile, and to this
+    process only once (:data:`_PIPES`).
 
     A store that every one of :data:`_LOOKS` looks found changed is
     given up: each of its files then holds the error that says so,
     like a file that cannot be read.  A save takes far longer than a
     look, so changes that many times in a row are not the saves of
     keys, and no reader goes on for as long as they last.
+
+    Without *plain* the plain file is not opened, and holds ``None``:
+    for a caller that wants the sealed text alone (``export --sealed``),
+    which a pipe there with no writer would keep waiting.
     """
     files = _store_files(file)
+    unread = () if plain else (None,)
+    files = files[: len(files) - len(unread)]
     with contextlib.ExitStack() as kept:
         opened = [kept.enter_context(contextlib.ExitStack()) for _ in files]
         seen = [_seen(path, path == file, slot) for path, slot in zip(files, opened, strict=True)]
@@ -422,9 +494,10 @@ def _snapshot(file: Path) -> tuple[Held, ...]:
                 for path, was, slot in zip(files, seen, opened, strict=True)
             ]
             if not any(again):
-                return tuple(held for _, held in seen)
+                return (*(held for _, held in seen), *unread)
             seen = [now or was for now, was in zip(again, seen, strict=True)]
-    return (OSError(errno.EBUSY, "The key store keeps changing", str(file)),) * len(files)
+    busy = OSError(errno.EBUSY, "The key store keeps changing", str(file))
+    return (busy,) * len(files) + unread
 
 
 def _seen(path: Path, plain: bool, kept: contextlib.ExitStack) -> tuple[FileState, Held]:
@@ -449,25 +522,98 @@ def _seen(path: Path, plain: bool, kept: contextlib.ExitStack) -> tuple[FileStat
     followed: the one that named a file was followed when the store's
     file was found (:func:`_files`).  What a link names only now is not
     that file, and what is no file is no part of a store: a pipe behind
-    a link would keep every reader waiting for a writer.
+    a link would keep every reader waiting for a writer.  The opening
+    itself refuses the link (``O_NOFOLLOW``), so a link put in place
+    after a look is refused too.
+
+    A pipe in the place of the plain file that this process has read
+    is not opened again: it holds what it gave then (:func:`_piped`).
+    One reader of the process reads it at a time (:data:`_TURNS`).
     """
     kept.close()
-    if plain:
-        with contextlib.suppress(OSError):  # nothing there: the opening says so
-            status = os.lstat(path)
-            if stat.S_ISLNK(status.st_mode):
-                return _state(status), None
     try:
         if os.name == "nt":  # pragma: no cover - Windows lets a reader see a replace under way
             from kiss.core.utils import read_bytes_waiting_for_writer
 
+            if plain and os.path.islink(path):
+                return _file_state(path, False), None
             return _file_state(path, True), read_bytes_waiting_for_writer(path)
-        file = kept.enter_context(open(path, "rb"))
-        return _state(os.fstat(file.fileno())), file.read()
+        if plain and _pipe(os.lstat(path)) is not None:
+            turn = locked_call(_PIPES_LOCK, _TURNS.setdefault, path, threading.RLock())
+            return locked_call(turn, _read, path, plain, kept)
+        return _read(path, plain, kept)
     except FileNotFoundError:
         return None, None
     except OSError as error:
+        if plain and error.errno == errno.ELOOP:  # a link: its own state, nothing read
+            return _file_state(path, False), None
         return None, error
+
+
+def _read(path: Path, plain: bool, kept: contextlib.ExitStack) -> tuple[FileState, Held]:
+    """Open the file *path* and read it: the reading of :func:`_seen`, with its arguments.
+
+    For a pipe at the plain file, under the turn of its path: the look
+    for what it gave, its opening, the reading and the keeping of its
+    text are one step, so the next reader finds the text and the pipe
+    is not opened for a writer that has gone.
+
+    Raises:
+        OSError: The file is not there, is a link, or cannot be read.
+    """
+    if plain:
+        status = os.lstat(path)
+        given = locked_call(_PIPES_LOCK, _piped, path, _pipe(status), None)
+        if given is not None:
+            return _state(status), given
+    file = kept.enter_context(open(path, "rb", opener=_open_no_link if plain else None))
+    state, data = _state(os.fstat(file.fileno())), file.read()
+    read = _pipe(os.fstat(file.fileno())) if plain else None
+    if read is None:
+        return state, data
+    # Asked after the reading: a pipe has the time of its last writer.
+    return state, locked_call(_PIPES_LOCK, _piped, path, read, data)
+
+
+def _pipe(status: os.stat_result) -> Pipe | None:
+    """Return what tells the named pipe with the status *status* from another; ``None`` for no pipe.
+
+    The change time is part of it: the inode number of a pipe that was
+    taken away is given to the next one made.
+    """
+    if not stat.S_ISFIFO(status.st_mode):
+        return None
+    return status.st_dev, status.st_ino, status.st_ctime_ns
+
+
+def _piped(path: Path, pipe: Pipe | None, data: bytes | None) -> bytes | None:
+    """Return what this process read from the pipe *pipe* at the plain file *path*, if anything.
+
+    *pipe* is what the path holds (``None`` for no pipe).  What was
+    read from another pipe there is forgotten: its text is no part of
+    the store any more.  *data* is what a reading of *pipe* has just
+    found, ``None`` for a look before one.  It is kept as the pipe's
+    text unless a reading with text is kept already: of two readers
+    waiting at one pipe, one gets what the writer wrote and the other
+    nothing, and both return the text.  Called under
+    :data:`_PIPES_LOCK`.
+    """
+    kept = _PIPES.get(path)
+    if kept is not None and kept[0] != pipe:
+        del _PIPES[path]
+        kept = None
+    if pipe is not None and data is not None and (kept is None or not kept[1]):
+        _PIPES[path] = kept = (pipe, data)
+    return kept[1] if kept is not None else None
+
+
+def _open_no_link(path: str, flags: int) -> int:
+    """Open *path* with *flags* as :func:`open` does, refusing a link in its place (``ELOOP``).
+
+    As the opener of :func:`open`, which closes the descriptor when no
+    file can be made of it (a folder).
+    """
+    return os.open(path, flags | os.O_NOFOLLOW)
 
 
 def _again(
@@ -546,6 +692,30 @@ def _text(file: Path, held: tuple[Held, ...], plain: bool = True) -> tuple[str, 
     return text, unread
 
 
+def _settled_text(file: Path, plain: bool = True) -> tuple[str, list[OSError]]:
+    """Return the text of the store with the plain file *file*, and why parts of it are missing.
+
+    What :func:`_text` makes of :func:`_snapshot`, both with *plain*.
+    A store that does not open may be one whose machine keys are being
+    renewed (``src/kiss/scripts/renew_machine_keys.py``): it is carried
+    over to the new keys a moment before they take the place of the
+    old ones, and in between the home has no keys in place.  So the
+    renewal is waited for (it holds the lock of the keys), and the
+    store is read once more.  A home that never had that lock has had
+    no keys made or renewed: nothing is waited for, and no lock file
+    is made, for reading makes nothing.  Nor is a lock waited for that
+    cannot be taken (a home that is read-only here): the second
+    reading tells what the store is like.
+    """
+    text, unread = _text(file, _snapshot(file, plain), plain)
+    keys = _owner(file.parent)[0] / "keys"
+    if unread and keys_lock(keys).exists():
+        with contextlib.suppress(OSError), holding_keys(keys):
+            pass
+        text, unread = _text(file, _snapshot(file, plain), plain)
+    return text, unread
+
+
 def _joined(first: str, second: str) -> str:
     """Return the text *first* and then *second*, which begins a line of its own."""
     return first + ("\n" if first and second and not first.endswith("\n") else "") + second
@@ -556,13 +726,20 @@ def _owner(home: Path) -> tuple[Path, Path | None]:
 
     The folder is ``None`` for a machine home, which guards its own
     store.  A guest's store is ``users/<slug>/store`` of a machine home
-    that has keys; the folder is that ``users/<slug>``.
+    that has keys; the folder is that ``users/<slug>``.  A machine home
+    has keys as well while they are away: a renewal has moved them and
+    not yet put the new ones in their place.  The lock file of its keys
+    tells such a home: whoever makes or moves keys leaves it there
+    (:func:`kiss.core.machine_keys.keys_lock`).  Taken for a machine
+    home of its own meanwhile, a guest's store would get keys made
+    inside it, and be sealed to those.
     """
     users = home.parent.parent
+    keys = users.parent / "keys"
     if (
         home.name == "store"
         and users.name == "users"
-        and (users.parent / "keys" / "machine.kem").exists()
+        and ((keys / "machine.kem").exists() or keys_lock(keys).exists())
     ):
         return users.parent, home.parent
     return home, None
@@ -740,8 +917,8 @@ def main() -> None:
         from kiss.core.config import machine_home
 
         home = machine_home()
-    file = _files(home, None)[1]
-    text, unread = _text(file, _snapshot(file), plain=not arguments.sealed)
+    plain = not arguments.sealed
+    text, unread = _settled_text(_files(home, None)[1], plain)
     if unread:
         sys.exit(f"kiss-keys: {unread[0]}")
     sys.stdout.buffer.write(text.encode("utf-8", errors="surrogateescape"))

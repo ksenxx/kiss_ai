@@ -205,8 +205,10 @@ def test_show_browser_keeps_the_session_cookie(tool, server):
     tool.go_to_url(f"{server}/login")
     tool.go_to_url(f"{server}/inert")
 
+    old_pid = tool._browser_pid
     tool._headless = False
-    tool.show_browser(visible=False)
+    assert tool.show_browser(visible=False).startswith("Page:")
+    assert tool._browser_pid not in (None, old_pid)
 
     tool.go_to_url(f"{server}/cookies")
     assert SESSION_COOKIE in tool.get_page_content(text_only=True)
@@ -218,8 +220,10 @@ def test_show_browser_keeps_the_tab_the_user_opened(tool, server):
     opened_by_user = tool._context.new_page()
     opened_by_user.goto(f"{server}/cookies")
 
+    old_pid = tool._browser_pid
     tool._headless = False
-    tool.show_browser(visible=False)
+    assert tool.show_browser(visible=False).startswith("Page:")
+    assert tool._browser_pid not in (None, old_pid)
 
     assert tool._page.url == f"{server}/cookies"
 

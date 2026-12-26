@@ -16,11 +16,15 @@ These tests drive the real printer through ``print(type="tool_call")``
 
 import base64
 import itertools
+import json
 import os
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from kiss.agents.sorcar.persistence import MAX_EVENT_ROW_CHARS
 from kiss.server import agent_state
 
 if TYPE_CHECKING:
@@ -55,11 +59,34 @@ def _tool_results(printer: JsonPrinter) -> list[dict]:
     return [e for e in printer.stop_recording() if e["type"] == "tool_result"]
 
 
-def _keep_resizing(path: os.PathLike[str], stop: threading.Event) -> None:
-    """Flip *path* between a size over the per-image cap and a small one until *stop*."""
+def _keep_resizing(path: os.PathLike[str], stop: threading.Event, flips: list[int]) -> None:
+    """Flip *path* between a size over the per-image cap and a small one until *stop*.
+
+    ``flips[0]`` counts the resizes done.
+    """
     sizes = itertools.cycle((_MAX_RESULT_IMAGE_BYTES + 1024, 1024))
     while not stop.wait(0.003):
         os.truncate(path, next(sizes))
+        flips[0] += 1
+
+
+def _rescue_fifo_reader(fifo: Path, done: threading.Event, rescued: list[bool]) -> None:
+    """Unless *done* within 30 s, open *fifo* for writing once a reader waits on it.
+
+    A reader blocked opening the FIFO (the regression the FIFO test guards
+    against) then returns instead of holding pytest for good;
+    ``rescued`` records that it had to.
+    """
+    if done.wait(30):
+        return
+    while not done.is_set():
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:  # ENXIO: no reader yet
+            done.wait(0.1)
+        else:
+            rescued.append(True)
+            return
 
 
 def _run_tool(
@@ -68,9 +95,16 @@ def _run_tool(
     tool_input: dict,
     result: str,
     is_error: bool = False,
+    touch: tuple[Path, ...] = (),
 ) -> dict:
-    """Drive a full tool_call/tool_result pair and return the result event."""
+    """Drive a full tool_call/tool_result pair and return the result event.
+
+    The files in *touch* are made fresh after the call starts, so no
+    stall before it can age them out of the call's freshness window.
+    """
     printer.print(name, type="tool_call", tool_input=tool_input)
+    for path in touch:
+        os.utime(path)
     printer.print(
         result,
         type="tool_result",
@@ -307,7 +341,18 @@ class TestResultImagesFiltered:
         fifo = tmp_path / "pipe.png"
         os.mkfifo(fifo)
         printer = _new_printer()
-        ev = _run_tool(printer, "Bash", {"command": "gen"}, f"{fifo}\n")
+        done = threading.Event()
+        rescued: list[bool] = []
+        rescuer = threading.Thread(
+            target=_rescue_fifo_reader, args=(fifo, done, rescued), daemon=True,
+        )
+        rescuer.start()
+        try:
+            ev = _run_tool(printer, "Bash", {"command": "gen"}, f"{fifo}\n")
+        finally:
+            done.set()
+            rescuer.join(5)
+        assert not rescued, "the printer waited for a writer of the FIFO"
         assert "images" not in ev
 
     def test_file_that_outgrows_the_cap_while_it_is_read_is_not_embedded(self, tmp_path):
@@ -315,21 +360,29 @@ class TestResultImagesFiltered:
         shot = tmp_path / "growing.png"
         shot.write_bytes(b"x" * 1024)
         stop = threading.Event()
+        flips = [0]
         printer = _new_printer()
-        writer = threading.Thread(target=_keep_resizing, args=(shot, stop))
+        writer = threading.Thread(target=_keep_resizing, args=(shot, stop, flips), daemon=True)
         writer.start()
+        sizes: list[int] = []
+        deadline = time.monotonic() + 60
         try:
-            for _ in range(200):
-                printer.print(str(shot), type="tool_result", tool_name="Bash", tool_input={})
+            # Until the file was resized both ways and a small picture embedded.
+            while flips[0] < 2 or 1024 not in sizes:
+                assert time.monotonic() < deadline, (flips, sizes)
+                printer.start_recording()
+                for _ in range(200):
+                    printer.print(str(shot), type="tool_result", tool_name="Bash", tool_input={})
+                sizes += [
+                    len(base64.b64decode(image["b64"]))
+                    for ev in _tool_results(printer)
+                    for image in ev.get("images", [])
+                ]
         finally:
             stop.set()
-            writer.join()
-        sizes = [
-            len(base64.b64decode(image["b64"]))
-            for ev in _tool_results(printer)
-            for image in ev.get("images", [])
-        ]
-        assert max(sizes, default=0) <= _MAX_RESULT_IMAGE_BYTES
+            writer.join(10)
+        assert not writer.is_alive()
+        assert max(sizes) <= _MAX_RESULT_IMAGE_BYTES
 
     def test_unresolvable_candidates_skipped(self):
         # ``find -print0`` output is one token with embedded NULs, and a lone
@@ -409,12 +462,12 @@ class TestToolCallStartLifecycle:
         key = printer._task_key()
         _run_tool(printer, "Bash", {"command": "true"}, "ok")
         assert key not in printer._tool_call_started
-        # A file older than the 60s fallback window but newer than the
-        # consumed call's cutoff must NOT be embedded by an unpaired
-        # result (pre-fix, the stale cutoff would have embedded it).
+        # A file 30 s old: older than the cutoff of the call just made
+        # (its start minus 5 s), inside the 60 s fallback window.  Only
+        # the fallback the unpaired result must use embeds it.
         shot = tmp_path / "later.png"
         shot.write_bytes(_PNG_1PX)
-        stale = time.time() - 120
+        stale = time.time() - 30
         os.utime(shot, (stale, stale))
         printer.start_recording()
         printer.print(
@@ -424,7 +477,7 @@ class TestToolCallStartLifecycle:
             tool_input=None,
         )
         evs = _tool_results(printer)
-        assert "images" not in evs[0]
+        assert [i["path"] for i in evs[0]["images"]] == [str(shot)]
 
     def test_taskless_tool_call_records_no_entry(self, tmp_path):
         printer = JsonPrinter()
@@ -435,9 +488,21 @@ class TestToolCallStartLifecycle:
         # no budget entry under the empty key (nothing would pop it).
         shot = tmp_path / "taskless.png"
         shot.write_bytes(_PNG_1PX)
-        images = printer._collect_result_images(f"see {shot}", None, None)
+        images = printer._collect_result_images(f"see {shot}", None, None, MAX_EVENT_ROW_CHARS)
         assert len(images) == 1
         assert "" not in printer._image_b64_used
+
+
+def _bytes_read() -> int:
+    """The bytes this thread has read so far (Linux's ``/proc/thread-self/io`` ``rchar``).
+
+    The printer reads the pictures on the calling thread; other threads'
+    reads are not counted.
+    """
+    for line in Path("/proc/thread-self/io").read_text().splitlines():
+        if line.startswith("rchar:"):
+            return int(line.split()[1])
+    raise AssertionError("no rchar in /proc/thread-self/io")
 
 
 class TestPerTaskImageBudget:
@@ -445,35 +510,89 @@ class TestPerTaskImageBudget:
 
     def test_budget_caps_total_embedded_bytes(self, tmp_path):
         # 5 files of exactly _MAX_RESULT_IMAGE_BYTES: base64 expands
-        # each to ~2.8 MB, so with a 12 MiB per-task budget the first
-        # four fit (3 on the first event, 1 on the second) and the
-        # fifth is skipped.
+        # each to ~2.8 MB.  An event's row a replay loads holds one
+        # (two made it a row replayed as a note, its tool result lost),
+        # and the 12 MiB per-task budget four: the fifth is skipped.
         paths = []
         for i in range(5):
             p = tmp_path / f"big{i}.png"
             p.write_bytes(b"\x89PNG" + b"x" * (_MAX_RESULT_IMAGE_BYTES - 4))
             paths.append(p)
         printer = _new_printer()
+        before = _bytes_read() if sys.platform == "linux" else 0
         ev1 = _run_tool(
             printer,
             "Bash",
             {"command": "gen"},
             " ".join(str(p) for p in paths[:3]),
+            touch=tuple(paths[:3]),
         )
-        assert len(ev1["images"]) == 3
+        read = _bytes_read() - before if sys.platform == "linux" else 0
+        assert [i["path"] for i in ev1["images"]] == [str(paths[0])]
+        assert len(json.dumps(ev1)) <= MAX_EVENT_ROW_CHARS
+        # The pictures the row has no room for are not even read.
+        if sys.platform == "linux":
+            assert _MAX_RESULT_IMAGE_BYTES <= read < 2 * _MAX_RESULT_IMAGE_BYTES, read
+            self._assert_pictures_just_too_large_are_not_read(tmp_path, paths[0])
+        # The probe above takes seconds: the pictures are made fresh again
+        # inside each call (its cutoff is the call's start minus 5 s), so
+        # only the budget can keep one out.
+        for path in paths[1:4]:
+            printer.start_recording()
+            ev = _run_tool(
+                printer, "Bash", {"command": "gen"}, f"{path} {paths[4]}",
+                touch=(path, paths[4]),
+            )
+            assert [i["path"] for i in ev["images"]] == [str(path)]
         printer.start_recording()
-        ev2 = _run_tool(
-            printer,
-            "Bash",
-            {"command": "gen"},
-            f"{paths[3]} {paths[4]}",
+        ev = _run_tool(
+            printer, "Bash", {"command": "gen"}, str(paths[4]), touch=(paths[4],),
         )
-        assert [i["path"] for i in ev2["images"]] == [str(paths[3])]
+        assert "images" not in ev
         # The budget entry is freed with the task.
         key = printer._task_key()
         assert key in printer._image_b64_used
         printer.cleanup_task(key)
         assert key not in printer._image_b64_used
+
+    @staticmethod
+    def _assert_pictures_just_too_large_are_not_read(tmp_path, first):
+        """Pictures a few bytes too large for the room the first one left are not read.
+
+        Twenty names of one file are given after *first*, then a small
+        picture.  The largest size of that file the row still takes
+        beside *first* is found by trying; three bytes more (one more
+        base64 quad) no longer fit once the entry's path and type are
+        counted, so none of the twenty is read and the small one is
+        still shown.
+        """
+        shared = tmp_path / "shared.png"
+        names = [tmp_path / f"n{i:02}.png" for i in range(20)]
+        small = tmp_path / "small.png"
+        small.write_bytes(b"\x89PNG" + b"s" * 96)
+        content = " ".join(str(p) for p in [first, *names, small])
+
+        def shown(size):
+            with open(shared, "wb") as f:  # in place: every name follows
+                f.write(b"\x89PNG" + b"m" * (size - 4))
+            ev = _run_tool(
+                _new_printer(), "Bash", {"command": "gen"}, content,
+                touch=(first, shared, small),
+            )
+            return [i["path"] for i in ev["images"]]
+
+        shared.touch()
+        for name in names:
+            os.link(shared, name)
+        low, high = 4, _MAX_RESULT_IMAGE_BYTES
+        while low < high:  # the largest size shown beside *first*
+            middle = (low + high + 1) // 2
+            low, high = (middle, high) if str(names[0]) in shown(middle) else (low, middle - 1)
+        assert 1_000_000 < low < _MAX_RESULT_IMAGE_BYTES, low
+        before = _bytes_read()
+        assert shown(low + 3) == [str(first), str(small)]
+        read = _bytes_read() - before
+        assert read < _MAX_RESULT_IMAGE_BYTES + low, read
 
 
 class TestImagePathCandidateExtraction:

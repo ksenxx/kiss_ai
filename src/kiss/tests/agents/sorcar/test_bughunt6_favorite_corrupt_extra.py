@@ -21,9 +21,7 @@ No mocks, patches, fakes, or test doubles.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
-from pathlib import Path
+import sqlite3
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.persistence import (
@@ -31,61 +29,26 @@ from kiss.agents.sorcar.persistence import (
     _load_history,
     _set_task_favorite,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _parent_task_id(self, task_id: str) -> str:
-        db = th._get_db()
-        with th._rw_lock.read_lock():
-            row = db.execute(
-                "SELECT parent_task_id FROM task_history WHERE id = ?",
-                (task_id,),
-            ).fetchone()
-        return str(row["parent_task_id"] or "")
-
-    def _row(self, task_id: str):
-        db = th._get_db()
-        with th._rw_lock.read_lock():
-            return db.execute(
-                "SELECT * FROM task_history WHERE id = ?",
-                (task_id,),
-            ).fetchone()
-
-    def _is_favorite(self, task_id: str) -> bool:
-        db = th._get_db()
-        with th._rw_lock.read_lock():
-            row = db.execute(
-                "SELECT is_favorite FROM task_history WHERE id = ?",
-                (task_id,),
-            ).fetchone()
-        return bool(row["is_favorite"])
+def _row(task_id: str) -> sqlite3.Row:
+    db = th._get_db()
+    with th._rw_lock.read_lock():
+        row: sqlite3.Row = db.execute(
+            "SELECT * FROM task_history WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+    return row
 
 
-class TestFavoriteDoesNotFlipClassification(_TempDbTestBase):
+class TestFavoriteDoesNotFlipClassification(TempDbTestBase):
     """Starring/unstarring a row must never change its sub-agent classification."""
 
     def test_star_regular_row_stays_visible(self) -> None:
         task_id, chat_id = _add_task("plain row", extra={"model": "m"})
         assert "plain row" in [e["task"] for e in _load_history()]
-        assert not self._row(task_id)["parent_task_id"]
+        assert not _row(task_id)["parent_task_id"]
 
         assert _set_task_favorite(task_id, True)
 
@@ -93,8 +56,8 @@ class TestFavoriteDoesNotFlipClassification(_TempDbTestBase):
         assert "plain row" in [
             e["task"] for e in _load_history(query="plain")
         ]
-        assert not self._row(task_id)["parent_task_id"]
-        assert self._is_favorite(task_id)
+        assert not _row(task_id)["parent_task_id"]
+        assert _row(task_id)["is_favorite"]
 
     def test_unstar_row_stays_visible_and_clears_flag(self) -> None:
         task_id, chat_id = _add_task("plain row")
@@ -102,7 +65,7 @@ class TestFavoriteDoesNotFlipClassification(_TempDbTestBase):
         assert _set_task_favorite(task_id, False)
         entries = [e for e in _load_history() if e["task"] == "plain row"]
         assert len(entries) == 1
-        assert not self._is_favorite(task_id)
+        assert not _row(task_id)["is_favorite"]
 
     def test_star_preserves_displayed_metadata(self) -> None:
         task_id, chat_id = _add_task(
@@ -133,4 +96,4 @@ class TestFavoriteDoesNotFlipClassification(_TempDbTestBase):
         assert "fanned-out subtask" not in [
             e["task"] for e in _load_history()
         ]
-        assert self._row(sub_id)["parent_task_id"] == parent_id
+        assert _row(sub_id)["parent_task_id"] == parent_id

@@ -770,10 +770,11 @@ def schedule_daily_update(repo: str, max_budget: float = DAILY_UPDATE_BUDGET_USD
     :data:`DAILY_UPDATE_HOUR` o'clock local time (the
     kiss-web daemon must be running for cron jobs to fire).  Idempotent:
     an existing up-to-date job for this repository is reported, not
-    duplicated (a paused one stays paused and is reported as such); an
-    existing job for it whose schedule, model or
+    duplicated; an existing job for it whose schedule, model or
     prompt differ (created by an older version of this SEA, or with
-    another budget, which the prompt carries) is replaced.  One caller at
+    another budget, which the prompt carries) is brought up to date in
+    place, and further ones are removed.  A paused job stays paused and
+    is reported as such.  One caller at
     a time, across processes: two calls for one repository with different
     budgets both found no job and each created its own.
 
@@ -796,35 +797,68 @@ def schedule_daily_update(repo: str, max_budget: float = DAILY_UPDATE_BUDGET_USD
 
 
 def _reconcile_daily_job(wanted: dict[str, str], task_marker: str) -> str:
-    """Leave exactly the job *wanted* for the repository *task_marker* names; report it."""
-    from kiss.agents.sorcar.cron_agent import cron_job, load_jobs
+    """Leave exactly the job *wanted* for the repository *task_marker* names; report it.
 
-    replaced: list[str] = []
-    current: dict[str, Any] | None = None
-    for job in load_jobs():
-        if job.get("name") != wanted["name"] or task_marker not in str(job.get("prompt", "")):
-            continue  # another repository (two repositories may share a slug)
-        if (
-            current is None
-            and job.get("prompt") == wanted["prompt"]
-            and job.get("schedule") == wanted["schedule"]
-            and job.get("model_name") == wanted["model_name"]
-        ):
-            current = job
-            continue
-        removal = cron_job("remove", job_id=str(job["id"]))
-        if removal.startswith("error"):
-            return f"Error: outdated job {job['id']} was not removed: {removal}"
-        replaced.append(str(job["id"]))
-    note = f"Removed outdated job(s) {', '.join(replaced)}.\n" if replaced else ""
+    The repository's jobs are read, compared and saved in one hold of the
+    cron store lock, as every change of the store is: a job the Schedule
+    panel edits meanwhile is compared as it is stored then, not removed by
+    the id it had when it was read.  An outdated job is brought up to date
+    in place, so it keeps its id and its pause, and no failure in between
+    leaves the repository without a job; when another job does the work it
+    would do then, that job stays and the outdated ones go.  Only a
+    repository that has none gets one created, once the store lock is
+    released (``cron_job`` takes it itself): the caller's lock keeps that
+    to one caller at a time.
+    """
+    from kiss.agents.sorcar import cron_agent
+
+    note = ""
+    with cron_agent._jobs_lock(blocking=True):
+        try:
+            jobs = cron_agent.load_jobs(strict=True)
+        except ValueError as exc:
+            return f"Error: {exc}"
+        mine = [
+            job for job in jobs  # a prompt job of this repository: two may share a slug
+            if job.get("name") == wanted["name"] and not job.get("command")
+            and task_marker in str(job.get("prompt", ""))
+        ]
+        current = next(
+            (
+                job for job in mine
+                if all(job.get(key) == wanted[key] for key in ("prompt", "schedule", "model_name"))
+            ),
+            None,
+        )
+        if current is None and mine:
+            current = mine[0]
+            error = cron_agent._update(
+                current, wanted["name"], wanted["schedule"], wanted["prompt"]
+            )
+            if error:
+                return f"Error: outdated job {current['id']} was not updated: {error}"
+            current["model_name"] = wanted["model_name"]
+            note = f"Updated outdated job {current['id']}.\n"
+            # Another job that does this work already (another name, the rule of
+            # ``cron_job('create')``) is the one in place: two enabled copies ran it twice.
+            keys = ("prompt", "command", "work_dir", "schedule", "deliver")
+            work = {key: str(current.get(key) or "").strip() for key in keys}
+            twin = cron_agent._find_duplicate([j for j in jobs if j not in mine], work)
+            if twin is not None:
+                current, note = twin, f"Job {twin['id']} ({twin.get('name')}) does this work.\n"
+        removed = [job["id"] for job in mine if job is not current]
+        if removed:
+            note += f"Removed outdated job(s) {', '.join(map(str, removed))}.\n"
+        if note:
+            cron_agent.save_jobs([job for job in jobs if job["id"] not in removed])
     if current is None:
-        return note + cron_job(
+        return cron_agent.cron_job(
             "create", name=wanted["name"], schedule=wanted["schedule"], prompt=wanted["prompt"],
             model_name=wanted["model_name"],
         )
     if not current.get("enabled", True):
         return (
-            f"{note}Paused: job {current['id']} ({wanted['name']}), schedule "
+            f"{note}Paused: job {current['id']} ({current['name']}), schedule "
             f"{current['schedule']!r} local time, does not run until it is resumed with "
             f"cron_job('resume', job_id={str(current['id'])!r})."
         )
@@ -834,7 +868,7 @@ def _reconcile_daily_job(wanted: dict[str, str], task_marker: str) -> str:
         if next_run else "not set"
     )
     return (
-        f"{note}Already scheduled: job {current['id']} ({wanted['name']}), schedule "
+        f"{note}Already scheduled: job {current['id']} ({current['name']}), schedule "
         f"{current['schedule']!r} local time, next run {when}."
     )
 

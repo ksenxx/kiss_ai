@@ -40,7 +40,7 @@ const {
 const {
   all,
   key,
-  showPane,
+  showApp,
   menuItem,
   rightClick,
   explorerRow,
@@ -178,7 +178,7 @@ function job(fields) {
   );
 }
 
-/** A page on this daemon's /work/ws with the Explorer expanded and loaded. */
+/** A page on this daemon's /work/ws with the Explorer app open and loaded. */
 function boot() {
   const made = makePage();
   const {win, posted} = made;
@@ -191,7 +191,7 @@ function boot() {
     machine: 'laptop',
   });
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   answerListing(win, posted, '/work/ws', '', HOME_FILES);
   posted.length = 0;
   return made;
@@ -219,7 +219,7 @@ function assertCaret(win, field, at, why) {
 
 function testScheduleEditorKeepsTheKeyboardAcrossAPoll() {
   const {win} = boot();
-  showPane(win, 'meta-schedule-tab');
+  showApp(win, 'schedule');
   const jobs = [job({id: 'a'}), job({id: 'b', name: 'Weekly'})];
   send(win, {type: 'cronJobs', jobs});
   const list = byId(win, 'meta-schedule-list');
@@ -315,7 +315,7 @@ async function testRenameFollowsOnlyTheMachinesTabs() {
   goToBox(win, posted);
   const {home, box} = await openOnBothMachines(win, editors, '/srv/proj/a.py');
   // The chat still browses gpu-box: rename a.py there.
-  win._testApi.switchToTab(win._testApi.openTabs()[0].id);
+  showApp(win, 'explorer');
   const req = renameInExplorer(win, posted, '/srv/proj/a.py', 'c.py');
   assert.strictEqual(req.machine, 'gpu-box');
   send(win, {
@@ -352,7 +352,7 @@ async function testDeleteClosesOnlyTheMachinesTabs() {
   const {win, posted, editors} = boot();
   goToBox(win, posted);
   const {home, box} = await openOnBothMachines(win, editors, '/srv/proj/a.py');
-  win._testApi.switchToTab(win._testApi.openTabs()[0].id);
+  showApp(win, 'explorer');
   const req = deleteInExplorer(win, posted, '/srv/proj/a.py');
   assert.strictEqual(req.machine, 'gpu-box');
   send(win, {

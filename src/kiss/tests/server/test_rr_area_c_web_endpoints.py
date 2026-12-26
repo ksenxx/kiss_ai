@@ -35,7 +35,7 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from kiss.agents.sorcar import local_endpoint
-from kiss.server.web_server import RemoteAccessServer
+from kiss.server.web_server import RemoteAccessServer, WebPrinter
 from kiss.tests.local_ws import open_local_connection
 
 
@@ -69,22 +69,25 @@ class TestEndpointSendRemovesDeadLocalClient(IsolatedAsyncioTestCase):
             await asyncio.sleep(0.02)
         assert len(peers) == 1, f"expected one local peer, got {peers!r}"
         server_side = next(iter(peers))
+        # The server's handler unregisters the peer from its own printer
+        # when the connection drops; a second printer that no handler
+        # serves keeps it until the failed send itself evicts it.
+        probe = WebPrinter()
+        probe.add_client(server_side, local=True)
+        self.addCleanup(probe.remove_client, server_side)
 
-        # Kill the server-side transport, then send a direct reply to it.
+        # Kill the server-side transport and let the loop see it close.
         server_side.transport.abort()
         client_writer.close()
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(server_side.wait_closed(), timeout=10)
+        assert server_side in probe._local_clients
 
         # Must NOT raise (the old inline write/drain propagated the
         # write failure into the dispatch path) ...
-        for _ in range(3):
-            await server._printer._locked_send(server_side, '{"type":"ping"}')
-            if server_side not in server._printer._local_clients:
-                break
-            await asyncio.sleep(0.05)
+        await probe._locked_send(server_side, '{"type":"ping"}')
         # ... and the dead peer must be evicted from the broadcast
         # set exactly as _timed_send's failure handler does.
-        assert server_side not in server._printer._local_clients, (
+        assert server_side not in probe._local_clients, (
             "BUG C-R1: dead local peer stayed in the broadcast set"
         )
 

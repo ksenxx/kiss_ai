@@ -24,11 +24,13 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
+from kiss.core.processes import run_process_group
 from kiss.tests.conftest import posix_only
 
 _REPO = Path(__file__).resolve().parents[3]
@@ -39,9 +41,13 @@ _LOOPBACK = "http://127.0.0.1:8787"
 _TUNNEL = "https://example-tunnel.trycloudflare.com"
 
 
-def install_sh_block(name: str) -> str:
-    """Return the ``# BEGIN: <name>`` ... ``# END: <name>`` block of install.sh."""
-    text = (_REPO / "install.sh").read_text(encoding="utf-8")
+def install_sh_block(name: str, script: Path = _REPO / "install.sh") -> str:
+    """Return the ``# BEGIN: <name>`` ... ``# END: <name>`` block of *script*.
+
+    *script* defaults to the root install.sh; the bootstrap
+    (``scripts/install.sh``) carries copies of some blocks.
+    """
+    text = script.read_text(encoding="utf-8")
     start = text.index(f"# BEGIN: {name}")
     end = text.index(f"# END: {name}")
     return text[start:end]
@@ -75,7 +81,7 @@ def _open_webapp_block() -> str:
 def _write_stub(path: Path, log: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        f'#!/bin/bash\nprintf "%s\\n" "$*" >> "{log}"\n',
+        f'#!/bin/bash\nprintf "%s\\n" "$*" >> {shlex.quote(str(log))}\n',
         encoding="utf-8",
     )
     path.chmod(0o755)
@@ -131,7 +137,8 @@ class _Sandbox:
         self.kiss_app_log = self.home / "kiss-app.log"
         path.write_text(
             "#!/bin/bash\n"
-            f'printf "%s: %s\\n" "${{KISS_HOME:-unset}}" "$*" >> "{self.kiss_app_log}"\n'
+            'printf "%s: %s\\n" "${KISS_HOME:-unset}" "$*" >> '
+            f"{shlex.quote(str(self.kiss_app_log))}\n"
             f'[ "$1" != "{fail_on}" ] || exit 1\nexit 0\n',
             encoding="utf-8",
         )
@@ -162,30 +169,17 @@ class _Sandbox:
             return []
         return self.kiss_web_log.read_text(encoding="utf-8").splitlines()
 
-    def browser_calls(self, timeout: float = 5.0) -> list[str]:
-        """Return the URLs the browser stub was asked to open.
+    def browser_calls(self) -> list[str]:
+        """Return the URLs the browser stub was asked to open, once :meth:`run` returned.
 
-        Waits up to *timeout* seconds for a line of the stub's log:
-        xdg-open is launched detached (a desktop may keep it running for
-        a while), so its log line can land just after bash has exited,
-        and seconds later on a loaded test host.  Callers that expect a
-        call pass a long *timeout*; the default bounds the wait for the
-        "nothing opened" checks.
-
-        The log existing is not the line being there: the stub's ``>>``
-        creates the file before its ``printf`` writes into it, and a
-        reader that read the log as soon as it existed found it empty
-        every time (300 of 300 on an idle machine).  So the wait is for
-        a whole line.
+        xdg-open is launched detached, so its log line can land after
+        bash has exited; but it inherits the spare copy of the captured
+        stdout that :meth:`run` keeps open on fd 8, and the run returns
+        only once every holder of that pipe has exited.
         """
-        deadline = time.monotonic() + timeout
-        while True:
-            text = ""
-            if self.browser_log.exists():
-                text = self.browser_log.read_text(encoding="utf-8")
-            if text.endswith("\n") or time.monotonic() >= deadline:
-                return text.splitlines()
-            time.sleep(0.1)
+        if not self.browser_log.exists():
+            return []
+        return self.browser_log.read_text(encoding="utf-8").splitlines()
 
     def run(
         self,
@@ -195,9 +189,11 @@ class _Sandbox:
         wait_secs: int = 0,
         prelude: str = "",
     ) -> subprocess.CompletedProcess[str]:
+        # ``exec 8>&1``: what the block launches detached holds the
+        # captured stdout (see :meth:`browser_calls`).
         script = (
-            f'OS="{os_name}"\nPROJECT_DIR="{self.home}/no-project"\nAPP_DIR="{self.app_dir}"\n'
-            f"{prelude}\n{_open_webapp_block()}\n"
+            f'exec 8>&1\nOS="{os_name}"\nPROJECT_DIR={shlex.quote(f"{self.home}/no-project")}\n'
+            f'APP_DIR={shlex.quote(str(self.app_dir))}\n{prelude}\n{_open_webapp_block()}\n'
         )
         run_env = {
             "PATH": f"{self.bin}:{self.tools}",
@@ -206,13 +202,7 @@ class _Sandbox:
         }
         if env:
             run_env.update(env)
-        return subprocess.run(
-            ["bash", "-euo", "pipefail", "-c", script],
-            capture_output=True,
-            text=True,
-            env=run_env,
-            timeout=120,
-        )
+        return run_process_group(["bash", "-euo", "pipefail", "-c", script], 120, env=run_env)
 
 
 def test_local_linux_opens_loopback_url(tmp_path: Path) -> None:
@@ -226,7 +216,7 @@ def test_local_linux_opens_loopback_url(tmp_path: Path) -> None:
     proc = sb.run(env={"DISPLAY": ":0"})
     assert proc.returncode == 0, proc.stderr
     assert sb.kiss_web_calls() == []
-    assert sb.browser_calls(timeout=30) == [_LOOPBACK]
+    assert sb.browser_calls() == [_LOOPBACK]
     assert f"Opening the webapp at {_LOOPBACK}" in proc.stdout
     assert _TUNNEL not in proc.stdout
 
@@ -240,7 +230,7 @@ def test_macos_uses_open(tmp_path: Path) -> None:
     proc = sb.run(os_name="Darwin")
     assert proc.returncode == 0, proc.stderr
     assert sb.kiss_web_calls() == []
-    assert sb.browser_calls(timeout=30) == [_LOOPBACK]
+    assert sb.browser_calls() == [_LOOPBACK]
 
 
 def test_ssh_session_prints_tunnel_url_and_opens_no_browser(tmp_path: Path) -> None:
@@ -308,18 +298,30 @@ def test_no_url_file_times_out_with_hint(tmp_path: Path) -> None:
 
 
 def test_waits_for_daemon_that_comes_up_late(tmp_path: Path) -> None:
-    """The URL file appearing after a few seconds is picked up by the loop."""
+    """The URL file appearing after the first probe found none is picked up by the loop.
+
+    The loop's ``sleep`` is a stub that logs its argument and publishes
+    the URL file (by rename, never half-written) instead of sleeping.
+    """
     sb = _Sandbox(tmp_path)
     sb.stub_kiss_web()
     sb.stub_browser("xdg-open")
     late = tmp_path / "late.json"
     late.write_text(_url_json(loopback=_LOOPBACK))
-    prelude = f'(sleep 7; cp "{late}" "{sb.url_file}") >/dev/null 2>&1 &'
-    proc = sb.run(env={"DISPLAY": ":0"}, wait_secs=60, prelude=prelude)
+    sleeps = tmp_path / "sleep.log"
+    (sb.tools / "sleep").unlink()
+    (sb.tools / "sleep").write_text(
+        f'#!/bin/bash\nprintf "%s\\n" "$*" >> {shlex.quote(str(sleeps))}\n'
+        f'[ ! -e {shlex.quote(str(late))} ] || '
+        f'{shlex.join([str(shutil.which("mv")), str(late), str(sb.url_file)])}\n',
+        encoding="utf-8",
+    )
+    (sb.tools / "sleep").chmod(0o755)
+    proc = sb.run(env={"DISPLAY": ":0"}, wait_secs=60)
     assert proc.returncode == 0, proc.stderr
-    assert "Waiting for the kiss-web daemon" in proc.stdout
+    assert sleeps.read_text(encoding="utf-8") == "5\n"  # one probe failed, the next one won
     assert sb.kiss_web_calls() == []
-    assert sb.browser_calls(timeout=30) == [_LOOPBACK]
+    assert sb.browser_calls() == [_LOOPBACK]
 
 
 def test_missing_kiss_web_binary_times_out(tmp_path: Path) -> None:
@@ -344,7 +346,7 @@ def test_kiss_web_found_in_the_app_venv(tmp_path: Path) -> None:
     proc = sb.run(env={"DISPLAY": ":0"})
     assert proc.returncode == 0, proc.stderr
     assert sb.kiss_web_calls() == []
-    assert sb.browser_calls(timeout=30) == [_LOOPBACK]
+    assert sb.browser_calls() == [_LOOPBACK]
 
 
 def test_old_url_file_without_loopback_falls_back_to_127_0_0_1(tmp_path: Path) -> None:
@@ -355,7 +357,7 @@ def test_old_url_file_without_loopback_falls_back_to_127_0_0_1(tmp_path: Path) -
     sb.url_file.write_text(_url_json(local="http://localhost:9999"))
     proc = sb.run(env={"DISPLAY": ":0"})
     assert proc.returncode == 0, proc.stderr
-    assert sb.browser_calls(timeout=30) == ["http://127.0.0.1:9999"]
+    assert sb.browser_calls() == ["http://127.0.0.1:9999"]
 
 
 def test_no_browser_opener_prints_url_for_the_user(tmp_path: Path) -> None:
@@ -431,7 +433,7 @@ def test_kiss_app_without_a_browser_falls_back_to_the_default_browser(tmp_path: 
     proc = sb.run(env={"DISPLAY": ":0"})
     assert proc.returncode == 0, proc.stderr
     assert sb.kiss_app_calls() == sb.expected_kiss_app_calls(revealed=False)
-    assert sb.browser_calls(timeout=30) == [_LOOPBACK]
+    assert sb.browser_calls() == [_LOOPBACK]
     warning = "   WARNING: The standalone window did not open; using the browser instead."
     assert warning in proc.stdout
     assert f"Opening the webapp at {_LOOPBACK}" in proc.stdout
@@ -515,7 +517,7 @@ def test_restarted_brand_daemon_gets_its_own_kiss_app_and_home(tmp_path: Path) -
     )
     (brand_home / "remote-url.json").write_text(_url_json(loopback="http://127.0.0.1:9999"))
     sb.url_file.write_text(_url_json(loopback=_LOOPBACK))  # the stock daemon's, not used
-    proc = sb.run(env={"DISPLAY": ":0"}, prelude=f'RESTART_HOME="{brand_home}"')
+    proc = sb.run(env={"DISPLAY": ":0"}, prelude=f"RESTART_HOME={shlex.quote(str(brand_home))}")
     assert proc.returncode == 0, proc.stderr
     assert sb.kiss_app_calls() == [
         f"{brand_home}: brand --install-launcher",
@@ -547,9 +549,9 @@ def test_failures_are_recorded_for_the_web_app_notification(tmp_path: Path) -> N
     sb.stub_browser("xdg-open")
     sb.url_file.write_text(_url_json(loopback=_LOOPBACK))
     problems = tmp_path / "problems.txt"
-    proc = sb.run(env={"DISPLAY": ":0"}, prelude=f'PROBLEMS_FILE="{problems}"')
+    proc = sb.run(env={"DISPLAY": ":0"}, prelude=f"PROBLEMS_FILE={shlex.quote(str(problems))}")
     assert proc.returncode == 0, proc.stderr
     assert problems.read_text(encoding="utf-8") == (
         "WARNING: The standalone window did not open; using the browser instead.\n"
     )
-    assert sb.browser_calls(timeout=30) == [_LOOPBACK]
+    assert sb.browser_calls() == [_LOOPBACK]

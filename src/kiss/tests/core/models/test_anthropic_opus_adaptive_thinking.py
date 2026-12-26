@@ -46,7 +46,6 @@ import anthropic
 import pytest
 
 from kiss.core.models.anthropic_model import AnthropicModel
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 
 
 def _signature_only_thinking_events() -> list[tuple[str, str]]:
@@ -148,11 +147,10 @@ class _AnthropicAdaptiveHandler(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="module")
 def anthropic_server() -> Generator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicAdaptiveHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    with ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicAdaptiveHandler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
 
 
 class TestOpus47AdaptiveThinking:
@@ -174,47 +172,13 @@ class TestOpus47AdaptiveThinking:
             token_callback=tokens.append,
             thinking_callback=thinking_events.append,
         )
-        m.client = anthropic.Anthropic(api_key="test-key", base_url=anthropic_server)
         m.conversation = [{"role": "user", "content": "hi"}]
-        m._create_message(m._build_create_kwargs())
+        with anthropic.Anthropic(api_key="test-key", base_url=anthropic_server) as client:
+            m.client = client
+            m._create_message(m._build_create_kwargs())
 
         assert thinking_events == [], thinking_events
         assert "The answer is 42." in "".join(tokens)
-
-    def test_opus_4_7_uses_adaptive_thinking_config(self) -> None:
-        """``_build_create_kwargs`` must request adaptive thinking for opus-4-7.
-
-        This documents the precondition that triggers the original bug:
-        adaptive thinking is what causes signature-only thinking blocks to
-        be returned by the API.
-        """
-        m = AnthropicModel("claude-opus-4-7", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "hi"}]
-        kwargs = m._build_create_kwargs()
-        assert kwargs.get("thinking") == {
-            "type": "adaptive",
-            "display": "summarized",
-        }, kwargs.get("thinking")
-
-    def test_opus_4_8_uses_adaptive_thinking_config(self) -> None:
-        """``_build_create_kwargs`` must request adaptive thinking for opus-4-8.
-
-        The Anthropic API rejects ``thinking={"type": "enabled"}`` for
-        claude-opus-4-8 with:
-
-            "thinking.type.enabled is not supported for this model. Use
-             thinking.type.adaptive and output_config.effort to control
-             thinking behavior."
-
-        so opus-4-8 (and later) must use adaptive thinking.
-        """
-        m = AnthropicModel("claude-opus-4-8", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "hi"}]
-        kwargs = m._build_create_kwargs()
-        assert kwargs.get("thinking") == {
-            "type": "adaptive",
-            "display": "summarized",
-        }, kwargs.get("thinking")
 
     def test_opus_4_uses_enabled_thinking_config(self) -> None:
         """Older opus-4 / opus-4-1 still use ``thinking.type=enabled``."""

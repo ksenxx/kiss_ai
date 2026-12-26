@@ -9,10 +9,9 @@
 // when running the functional jsdom suites
 // test/metaPanelSections.test.js and
 // test/metaPanelSectionsStack.test.js.  They drive every branch --
-// collapse and expand, stored and unstored state, shown / hidden /
-// static / draggable separators, keyboard, double-click and pointer
-// resizing, and a window without localStorage -- so full line
-// coverage of the fenced region is full branch coverage.
+// independent toggles, weighted shares, saved and reset layouts,
+// hidden, static and draggable separators, keyboard, double-click
+// and pointer resizing, and a window without localStorage.
 
 'use strict';
 
@@ -22,7 +21,6 @@ gateRegions({
   testFile: ['metaPanelSections.test.js', 'metaPanelSectionsStack.test.js'],
   mark: 'metasections',
   label: 'side panel sections',
-  targets: [
-    {file: 'main.js', sourceUrl: 'metasections-main.js'},
-  ],
+  everyByte: true,
+  targets: [{file: 'main.js', sourceUrl: 'metasections-main.js', regions: 1}],
 });

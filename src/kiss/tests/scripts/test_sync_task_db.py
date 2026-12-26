@@ -30,40 +30,38 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import sqlite3
-import subprocess
-import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 from kiss.tests.conftest import posix_only
-from kiss.tests.persistence_helpers import close_db
-
-_SCRIPT = Path(__file__).resolve().parents[4] / "scripts" / "sync-task-db.sh"
+from kiss.tests.persistence_helpers import redirect_db, restore_db
+from kiss.tests.scripts.sync_task_db_sandbox import SyncTaskDbSandbox
 
 pytestmark = posix_only("runs the bash sync-task-db.sh with a bash ssh stand-in")
 
-_FAKE_SSH = """#!/bin/bash
-# Stand-in for ssh: run the command locally with HOME inside the sandbox.
-shift                       # drop the user@host argument
-export HOME="$REMOTE_HOME"
-exec bash -c "$*"
-"""
 
-
-def _make_db(path: Path, tasks: int, first_id: int = 0) -> None:
+def _make_db(path: Path, tasks: int) -> None:
     """Create a task database at *path* holding *tasks* rows."""
+    with closing(sqlite3.connect(path)) as con:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE task_history(id INTEGER PRIMARY KEY, task TEXT)")
+        con.executemany(
+            "INSERT INTO task_history(id, task) VALUES (?, ?)",
+            [(i, f"task {i} {'x' * 400}") for i in range(tasks)],
+        )
+        con.commit()
+
+
+def _connect(case: unittest.TestCase, path: Path) -> sqlite3.Connection:
+    """Open *path*; the connection is closed when *case* ends, whether it passed or not."""
     con = sqlite3.connect(path)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("CREATE TABLE task_history(id INTEGER PRIMARY KEY, task TEXT)")
-    con.executemany(
-        "INSERT INTO task_history(id, task) VALUES (?, ?)",
-        [(first_id + i, f"task {first_id + i} {'x' * 400}") for i in range(tasks)],
-    )
-    con.commit()
-    con.close()
+    case.addCleanup(con.close)
+    return con
 
 
 def _count(path: Path) -> int:
@@ -75,41 +73,8 @@ def _count(path: Path) -> int:
         con.close()
 
 
-class SyncTaskDbPushTest(unittest.TestCase):
+class SyncTaskDbPushTest(SyncTaskDbSandbox):
     """The whole task list must survive the trip to the remote host."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp()
-        self.local_home = Path(self.tmp) / "laptop" / ".kiss"
-        self.remote_home = Path(self.tmp) / "server"
-        (self.remote_home / ".kiss").mkdir(parents=True)
-        self.local_home.mkdir(parents=True)
-        bindir = Path(self.tmp) / "bin"
-        bindir.mkdir()
-        fake_ssh = bindir / "ssh"
-        fake_ssh.write_text(_FAKE_SSH)
-        fake_ssh.chmod(0o755)
-        # The fake ssh runs the "remote" half locally, and changing HOME does
-        # not give it a private systemd — without this stand-in the tests
-        # would stop and start the developer's own kiss-web service.
-        self.systemctl_log = Path(self.tmp) / "systemctl.log"
-        systemctl = bindir / "systemctl"
-        systemctl.write_text(
-            f'#!/bin/bash\necho "$@" >> {self.systemctl_log}\nexit 0\n')
-        systemctl.chmod(0o755)
-        self.env = dict(os.environ)
-        self.env["PATH"] = f"{bindir}:{self.env['PATH']}"
-        self.env["KISS_HOME"] = str(self.local_home)
-        self.env["REMOTE_HOME"] = str(self.remote_home)
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _push(self, *relocate: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["bash", str(_SCRIPT), "user@example.com", *relocate],
-            env=self.env, capture_output=True, text=True, timeout=300,
-        )
 
     def test_in_place_overwrite_under_a_live_reader_destroys_the_database(
         self,
@@ -120,7 +85,7 @@ class SyncTaskDbPushTest(unittest.TestCase):
         _make_db(big, 2000)
 
         # The remote's leftover kiss-web, holding its own small database open.
-        live = sqlite3.connect(remote_db)
+        live = _connect(self, remote_db)
         live.execute("PRAGMA journal_mode=WAL")
         live.execute("CREATE TABLE task_history(id INTEGER PRIMARY KEY, task TEXT)")
         live.execute("INSERT INTO task_history(task) VALUES ('leftover deploy')")
@@ -147,9 +112,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
     def test_every_task_reaches_the_remote(self) -> None:
         """The full list arrives, replacing whatever was there before."""
         _make_db(self.remote_home / ".kiss" / "history.db", 3)
-        _make_db(self.local_home / "history.db", 500)
+        _make_db(self.local_kiss / "history.db", 500)
 
-        result = self._push()
+        result = self._sync()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(_count(self.remote_home / ".kiss" / "history.db"), 500)
 
@@ -157,34 +122,34 @@ class SyncTaskDbPushTest(unittest.TestCase):
         """A leftover web app holding the old database loses the race."""
         remote_db = self.remote_home / ".kiss" / "history.db"
         _make_db(remote_db, 2)
-        live = sqlite3.connect(remote_db)
+        live = _connect(self, remote_db)
         live.execute("PRAGMA journal_mode=WAL")
         live.execute("INSERT INTO task_history(task) VALUES ('leftover')")
         live.commit()
-        _make_db(self.local_home / "history.db", 400)
+        _make_db(self.local_kiss / "history.db", 400)
 
-        self.assertEqual(self._push().returncode, 0)
+        self.assertEqual(self._sync().returncode, 0)
         live.close()  # the stale checkpoint now has nothing to damage
         self.assertEqual(_count(remote_db), 400)
 
     def test_both_sides_still_named_sorcar_db_are_renamed_first(self) -> None:
         """Databases under the pre-2026.10.2 name are renamed, then synced."""
         _make_db(self.remote_home / ".kiss" / "sorcar.db", 3)
-        local_db = self.local_home / "sorcar.db"
+        local_db = self.local_kiss / "sorcar.db"
         _make_db(local_db, 10)
-        writer = sqlite3.connect(local_db)
+        writer = _connect(self, local_db)
         writer.execute("PRAGMA journal_mode=WAL")
         writer.executemany(
             "INSERT INTO task_history(id, task) VALUES (?, ?)",
             [(1000 + i, f"wal-only {i}") for i in range(90)],
         )
         writer.commit()
-        self.assertTrue((self.local_home / "sorcar.db-wal").exists())
+        self.assertTrue((self.local_kiss / "sorcar.db-wal").exists())
 
-        result = self._push()
+        result = self._sync()
         writer.close()
         self.assertEqual(result.returncode, 0, result.stderr)
-        for home in (self.local_home, self.remote_home / ".kiss"):
+        for home in (self.local_kiss, self.remote_home / ".kiss"):
             self.assertEqual(_count(home / "history.db"), 100, home)
             # The old name points at the new file for a web app still
             # running the old version.
@@ -198,8 +163,8 @@ class SyncTaskDbPushTest(unittest.TestCase):
         2026.10.2, and history.db again since; the leftover under the
         new name has the schema of its time and is set aside, kept.
         """
-        for home in (self.local_home, self.remote_home / ".kiss"):
-            con = sqlite3.connect(home / "history.db")
+        for home in (self.local_kiss, self.remote_home / ".kiss"):
+            con = _connect(self, home / "history.db")
             con.executescript(
                 "CREATE TABLE task_history (id INTEGER PRIMARY KEY AUTOINCREMENT,"
                 " timestamp REAL NOT NULL, task TEXT NOT NULL, has_events INTEGER DEFAULT 0,"
@@ -209,26 +174,26 @@ class SyncTaskDbPushTest(unittest.TestCase):
             con.commit()
             con.close()
         _make_db(self.remote_home / ".kiss" / "sorcar.db", 3)
-        _make_db(self.local_home / "sorcar.db", 10)
+        _make_db(self.local_kiss / "sorcar.db", 10)
 
-        result = self._push()
+        result = self._sync()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("history.db is a leftover from before 2026-04-24", result.stdout)
-        for home in (self.local_home, self.remote_home / ".kiss"):
+        for home in (self.local_kiss, self.remote_home / ".kiss"):
             self.assertEqual(_count(home / "history.db"), 10, home)
             self.assertEqual(os.readlink(home / "sorcar.db"), "history.db", home)
             [stale] = [
                 p for p in home.iterdir()
                 if p.name.startswith("history.db.stale-") and not p.name.endswith(("-wal", "-shm"))
             ]
-            con = sqlite3.connect(stale)
+            con = _connect(self, stale)
             kept = con.execute("SELECT task FROM task_history").fetchall()
             con.close()
             self.assertEqual(kept, [("march 2026",)])
 
     def test_uncommitted_wal_pages_travel_too(self) -> None:
         """Tasks living only in the -wal must not be left behind."""
-        local_db = self.local_home / "history.db"
+        local_db = self.local_kiss / "history.db"
         _make_db(local_db, 10)
         writer = sqlite3.connect(local_db)
         try:  # open during the push: closing it would fold the -wal into the database
@@ -238,9 +203,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
                 [(1000 + i, f"wal-only {i}") for i in range(90)],
             )
             writer.commit()
-            self.assertTrue((self.local_home / "history.db-wal").exists())
+            self.assertTrue((self.local_kiss / "history.db-wal").exists())
 
-            self.assertEqual(self._push().returncode, 0)
+            self.assertEqual(self._sync().returncode, 0)
         finally:
             writer.close()
         self.assertEqual(_count(self.remote_home / ".kiss" / "history.db"), 100)
@@ -251,9 +216,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
         _make_db(kiss / "history.db", 2)
         (kiss / "history.db-wal").write_bytes(b"stale wal from an older deploy")
         (kiss / "history.db-shm").write_bytes(b"stale shm")
-        _make_db(self.local_home / "history.db", 20)
+        _make_db(self.local_kiss / "history.db", 20)
 
-        self.assertEqual(self._push().returncode, 0)
+        self.assertEqual(self._sync().returncode, 0)
         self.assertFalse((kiss / "history.db-wal").exists())
         self.assertFalse((kiss / "history.db-shm").exists())
         self.assertFalse((kiss / "history.db.incoming").exists())
@@ -262,7 +227,7 @@ class SyncTaskDbPushTest(unittest.TestCase):
         """A cut-short transfer must not replace a good database."""
         remote_db = self.remote_home / ".kiss" / "history.db"
         _make_db(remote_db, 7)
-        _make_db(self.local_home / "history.db", 300)
+        _make_db(self.local_kiss / "history.db", 300)
         # Truncate the stream the way a dropped connection would.
         truncating = Path(self.tmp) / "bin" / "gzip"
         truncating.write_text(
@@ -273,7 +238,7 @@ class SyncTaskDbPushTest(unittest.TestCase):
         )
         truncating.chmod(0o755)
 
-        self.assertNotEqual(self._push().returncode, 0)
+        self.assertNotEqual(self._sync().returncode, 0)
         self.assertEqual(_count(remote_db), 7)
         # The truncated file is not left beside the database it failed to
         # replace, where it would take the room the next attempt needs.
@@ -287,7 +252,7 @@ class SyncTaskDbPushTest(unittest.TestCase):
         """
         remote_db = self.remote_home / ".kiss" / "history.db"
         _make_db(remote_db, 7)
-        _make_db(self.local_home / "history.db", 300)
+        _make_db(self.local_kiss / "history.db", 300)
         failing = Path(self.tmp) / "bin" / "gzip"
         failing.write_text(
             "#!/bin/bash\n"
@@ -297,7 +262,7 @@ class SyncTaskDbPushTest(unittest.TestCase):
         )
         failing.chmod(0o755)
 
-        result = self._push()
+        result = self._sync()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Uploading the task database to user@example.com failed", result.stderr)
         self.assertEqual(_count(remote_db), 7)
@@ -321,10 +286,10 @@ class SyncTaskDbPushTest(unittest.TestCase):
         """No room for the upload: nothing is stopped and nothing is written."""
         remote_db = self.remote_home / ".kiss" / "history.db"
         _make_db(remote_db, 7)
-        _make_db(self.local_home / "history.db", 300)
+        _make_db(self.local_kiss / "history.db", 300)
         self._fake_df("1")  # 1 KiB free; the snapshot is far larger
 
-        result = self._push()
+        result = self._sync()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Not enough room on user@example.com for the task database", result.stdout)
         self.assertIn("0 MiB free in ~/.kiss, and the database is", result.stdout)
@@ -339,12 +304,12 @@ class SyncTaskDbPushTest(unittest.TestCase):
         """The prepare step removes it, so its bytes are available to the upload."""
         remote_db = self.remote_home / ".kiss" / "history.db"
         _make_db(remote_db, 7)
-        _make_db(self.local_home / "history.db", 300)
+        _make_db(self.local_kiss / "history.db", 300)
         stale = self.remote_home / ".kiss" / "history.db.incoming"
         stale.write_bytes(b"\0" * 4_000_000)
         self._fake_df("1")  # 1 KiB free by itself; 3.8 MiB once the stale file is gone
 
-        result = self._push()
+        result = self._sync()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(_count(remote_db), 300)
         self.assertFalse(stale.exists())
@@ -353,14 +318,14 @@ class SyncTaskDbPushTest(unittest.TestCase):
         """An answer that is not a number is not read as "plenty"."""
         remote_db = self.remote_home / ".kiss" / "history.db"
         _make_db(remote_db, 7)
-        _make_db(self.local_home / "history.db", 300)
+        _make_db(self.local_kiss / "history.db", 300)
         df = Path(self.tmp) / "bin" / "df"
         df.write_text(
             "#!/bin/bash\necho 'df: cannot read table of mounted file systems' >&2\nexit 1\n"
         )
         df.chmod(0o755)
 
-        result = self._push()
+        result = self._sync()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Could not read how much room ~/.kiss has on user@example.com", result.stdout)
         self.assertEqual(_count(remote_db), 7)
@@ -375,9 +340,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
         agent does most of its work in ``.kiss-worktrees/``), while
         directories outside the project are left alone.
         """
-        local_db = self.local_home / "history.db"
+        local_db = self.local_kiss / "history.db"
         _make_db(local_db, 0)
-        con = sqlite3.connect(local_db)
+        con = _connect(self, local_db)
         con.execute("ALTER TABLE task_history ADD COLUMN work_dir TEXT")
         con.executemany(
             "INSERT INTO task_history(id, task, work_dir) VALUES (?, ?, ?)",
@@ -393,10 +358,10 @@ class SyncTaskDbPushTest(unittest.TestCase):
         con.commit()
         con.close()
 
-        result = self._push("/Users/me/work/kiss", "/home/ubuntu/kiss")
+        result = self._sync("/Users/me/work/kiss", "/home/ubuntu/kiss")
         self.assertEqual(result.returncode, 0, result.stderr)
 
-        con = sqlite3.connect(self.remote_home / ".kiss" / "history.db")
+        con = _connect(self, self.remote_home / ".kiss" / "history.db")
         shipped = dict(con.execute("SELECT task, work_dir FROM task_history"))
         con.close()
         self.assertEqual(shipped["in the checkout"], "/home/ubuntu/kiss")
@@ -410,9 +375,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
 
     def test_relocation_leaves_this_machines_database_untouched(self) -> None:
         """Shipping must never rewrite the laptop's own history."""
-        local_db = self.local_home / "history.db"
+        local_db = self.local_kiss / "history.db"
         _make_db(local_db, 0)
-        con = sqlite3.connect(local_db)
+        con = _connect(self, local_db)
         con.execute("ALTER TABLE task_history ADD COLUMN work_dir TEXT")
         con.execute(
             "INSERT INTO task_history(id, task, work_dir) VALUES (1, 't', ?)",
@@ -422,9 +387,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
         con.close()
 
         self.assertEqual(
-            self._push("/Users/me/work/kiss", "/home/ubuntu/kiss").returncode, 0)
+            self._sync("/Users/me/work/kiss", "/home/ubuntu/kiss").returncode, 0)
 
-        con = sqlite3.connect(local_db)
+        con = _connect(self, local_db)
         try:
             self.assertEqual(
                 con.execute("SELECT work_dir FROM task_history").fetchone()[0],
@@ -435,9 +400,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
 
     def test_a_database_without_a_work_dir_column_still_ships(self) -> None:
         """Databases predating the flat ``work_dir`` column must not abort."""
-        _make_db(self.local_home / "history.db", 12)  # no work_dir column
+        _make_db(self.local_kiss / "history.db", 12)  # no work_dir column
 
-        result = self._push("/Users/me/work/kiss", "/home/ubuntu/kiss")
+        result = self._sync("/Users/me/work/kiss", "/home/ubuntu/kiss")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(_count(self.remote_home / ".kiss" / "history.db"), 12)
 
@@ -448,9 +413,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
         unchanged, so it has to be relocated here or the imported
         history arrives complete and invisible.
         """
-        local_db = self.local_home / "history.db"
+        local_db = self.local_kiss / "history.db"
         _make_db(local_db, 0)
-        con = sqlite3.connect(local_db)
+        con = _connect(self, local_db)
         con.execute("ALTER TABLE task_history ADD COLUMN extra TEXT")
         con.executemany(
             "INSERT INTO task_history(id, task, extra) VALUES (?, ?, ?)",
@@ -466,10 +431,10 @@ class SyncTaskDbPushTest(unittest.TestCase):
         con.commit()
         con.close()
 
-        result = self._push("/Users/me/work/kiss", "/home/ubuntu/kiss")
+        result = self._sync("/Users/me/work/kiss", "/home/ubuntu/kiss")
         self.assertEqual(result.returncode, 0, result.stderr)
 
-        con = sqlite3.connect(self.remote_home / ".kiss" / "history.db")
+        con = _connect(self, self.remote_home / ".kiss" / "history.db")
         shipped = dict(con.execute("SELECT task, extra FROM task_history"))
         con.close()
         self.assertEqual(
@@ -485,9 +450,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
 
     def test_the_root_directory_relocates_nothing(self) -> None:
         """"/" is not a project, so no path may be rewritten against it."""
-        local_db = self.local_home / "history.db"
+        local_db = self.local_kiss / "history.db"
         _make_db(local_db, 0)
-        con = sqlite3.connect(local_db)
+        con = _connect(self, local_db)
         con.execute("ALTER TABLE task_history ADD COLUMN work_dir TEXT")
         con.executemany(
             "INSERT INTO task_history(id, task, work_dir) VALUES (?, ?, ?)",
@@ -496,9 +461,9 @@ class SyncTaskDbPushTest(unittest.TestCase):
         con.commit()
         con.close()
 
-        self.assertEqual(self._push("/", "/home/ubuntu").returncode, 0)
+        self.assertEqual(self._sync("/", "/home/ubuntu").returncode, 0)
 
-        con = sqlite3.connect(self.remote_home / ".kiss" / "history.db")
+        con = _connect(self, self.remote_home / ".kiss" / "history.db")
         shipped = dict(con.execute("SELECT task, work_dir FROM task_history"))
         con.close()
         self.assertEqual(shipped, {"somewhere": "/Users/me/work/kiss",
@@ -508,13 +473,13 @@ class SyncTaskDbPushTest(unittest.TestCase):
         self,
     ) -> None:
         """A failed deploy must not leave the remote without a web app."""
-        _make_db(self.local_home / "history.db", 5)
+        _make_db(self.local_kiss / "history.db", 5)
         # Break the upload so the script takes its failure path.
         gzip = Path(self.tmp) / "bin" / "gzip"
         gzip.write_text('#!/bin/bash\nexit 3\n')
         gzip.chmod(0o755)
 
-        self.assertNotEqual(self._push().returncode, 0)
+        self.assertNotEqual(self._sync().returncode, 0)
         recorded = self.systemctl_log.read_text()
         self.assertIn("stop kiss-web.service", recorded)
         self.assertIn("start kiss-web.service", recorded)
@@ -523,14 +488,17 @@ class SyncTaskDbPushTest(unittest.TestCase):
         self,
     ) -> None:
         """The connection can drop after the service is already stopped."""
-        _make_db(self.local_home / "history.db", 5)
+        _make_db(self.local_kiss / "history.db", 5)
         # The last command of the stop step; failing it aborts that step
-        # after ``systemctl stop`` has already run.
+        # after ``systemctl stop`` has already run.  Only that removal fails:
+        # every other ``rm`` (the local clean-up too) still works.
         rm = Path(self.tmp) / "bin" / "rm"
-        rm.write_text('#!/bin/bash\nexit 1\n')
+        rm.write_text(
+            '#!/bin/bash\ncase "$*" in *history.db.incoming*) exit 1 ;; esac\n'
+            f'exec {shlex.quote(str(shutil.which("rm")))} "$@"\n')
         rm.chmod(0o755)
 
-        self.assertNotEqual(self._push().returncode, 0)
+        self.assertNotEqual(self._sync().returncode, 0)
         recorded = self.systemctl_log.read_text()
         self.assertIn("stop kiss-web.service", recorded)
         self.assertIn("start kiss-web.service", recorded)
@@ -539,14 +507,16 @@ class SyncTaskDbPushTest(unittest.TestCase):
         self,
     ) -> None:
         """The stop step must only ever match the remote's own web app."""
-        _make_db(self.local_home / "history.db", 4)
+        _make_db(self.local_kiss / "history.db", 4)
         killed = Path(self.tmp) / "pkill.log"
         fake = Path(self.tmp) / "bin" / "pkill"
-        fake.write_text(f'#!/bin/bash\necho "$@" >> {killed}\nexit 0\n')
+        # The pattern is pkill's last argument; one line each, as it may hold spaces.
+        fake.write_text(
+            f'#!/bin/bash\nprintf "%s\\n" "${{@: -1}}" >> {shlex.quote(str(killed))}\nexit 0\n')
         fake.chmod(0o755)
 
-        self.assertEqual(self._push().returncode, 0)
-        pattern = killed.read_text().split()[-1]
+        self.assertEqual(self._sync().returncode, 0)
+        pattern = killed.read_text().splitlines()[-1]
         self.assertRegex(
             f"{self.remote_home}/.venv/bin/kiss-web --workdir {self.remote_home}",
             pattern,
@@ -558,28 +528,24 @@ class SyncTaskDbPushTest(unittest.TestCase):
 
     def test_history_panel_lists_the_shipped_tasks(self) -> None:
         """The shipped database is what the History panel reads."""
-        saved = (th._KISS_DIR, th._DB_PATH)
+        saved = redirect_db(self.local_kiss)
         try:
-            th._KISS_DIR = self.local_home
-            th._DB_PATH = self.local_home / "history.db"
-            close_db()
             for i in range(25):
                 task_id, _ = th._add_task(f"local task {i}", "", {"model": "m"})
                 # A task that has only started is held back; these have ended.
                 th._save_task_result(f"done {i}", task_id=task_id)
-            close_db()
-
-            self.assertEqual(self._push().returncode, 0)
-
-            th._KISS_DIR = self.remote_home / ".kiss"
-            th._DB_PATH = th._KISS_DIR / "history.db"
-            close_db()
-            titles = [str(e["task"]) for e in th._load_history()]
-            self.assertEqual(len(titles), 25)
-            self.assertIn("local task 24", titles)
         finally:
-            th._KISS_DIR, th._DB_PATH = saved
-            close_db()
+            restore_db(saved)
+
+        self.assertEqual(self._sync().returncode, 0)
+
+        saved = redirect_db(self.remote_home / ".kiss")
+        try:
+            titles = [str(e["task"]) for e in th._load_history()]
+        finally:
+            restore_db(saved)
+        self.assertEqual(len(titles), 25)
+        self.assertIn("local task 24", titles)
 
 
 if __name__ == "__main__":

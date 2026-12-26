@@ -80,7 +80,6 @@ class _FakeCloudflaredMetrics:
         ready_body: str | None = None,
         ready_replies: list[tuple[int, str]] | None = None,
     ) -> None:
-        self.ready_connections = ready_connections
         self.hostname = hostname
         self.ready_requests = 0
         status = ready_status if ready_status is not None else (
@@ -131,6 +130,42 @@ class _FakeCloudflaredMetrics:
         self._httpd.shutdown()
         self._httpd.server_close()
         self._thread.join(timeout=5)
+
+
+def _reap(proc: subprocess.Popen[str]) -> None:
+    """Terminate *proc* if it still runs and reap it, killing it after 2 s."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def _private_pidfile(case: unittest.TestCase) -> Path:
+    """Point the cloudflared PID file at a folder of *case*'s own; return the folder.
+
+    The folder is deleted and the PID-file path restored when *case* ends,
+    whatever part of its set-up ran.
+    """
+    tmp = TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    case.addCleanup(setattr, ws_mod, "_CLOUDFLARED_PIDFILE", ws_mod._CLOUDFLARED_PIDFILE)
+    ws_mod._CLOUDFLARED_PIDFILE = Path(tmp.name) / "cloudflared.pid"
+    return Path(tmp.name)
+
+
+def _restore_config(saved: str | None) -> None:
+    """Put back the user config text *saved* (``None``: there was no config)."""
+    if saved is None:
+        CONFIG_PATH.unlink(missing_ok=True)
+    else:
+        CONFIG_PATH.write_text(saved)
+
+
+def test_unreachable_endpoint_is_unknown(refusing_port: int) -> None:
+    """Connection refused must stay "unknown" (no URL rotation)."""
+    assert _probe_tunnel_ready(refusing_port) is None
 
 
 class TestProbeAgainstRealCloudflaredWireFormat(unittest.TestCase):
@@ -196,12 +231,6 @@ class TestProbeAgainstRealCloudflaredWireFormat(unittest.TestCase):
             self._probe(ready_status=500, ready_body="boom"), None,
         )
 
-    def test_unreachable_endpoint_is_unknown(self) -> None:
-        """Connection refused must stay "unknown" (no URL rotation)."""
-        srv = _FakeCloudflaredMetrics()
-        srv.close()  # free the port -> connection refused
-        self.assertIs(_probe_tunnel_ready(srv.port), None)
-
     def test_200_with_non_numeric_ready_is_unknown(self) -> None:
         """A 200 reply with a junk ``readyConnections`` value is unknown."""
         self.assertIs(
@@ -244,26 +273,24 @@ class TestWatchdogRestartsDeregisteredTunnel(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        self._tmp = TemporaryDirectory()
-        self._orig_pidfile = ws_mod._CLOUDFLARED_PIDFILE
-        ws_mod._CLOUDFLARED_PIDFILE = (
-            Path(self._tmp.name) / "cloudflared.pid"
-        )
+        _private_pidfile(self)
         # A live tunnel implies a configured password: the watchdog
         # now TERMINATES a tracked tunnel when remote_password is
         # empty, which would short-circuit the health-tick logic
         # under test here.
-        self._orig_config = (
-            CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
+        self.addCleanup(
+            _restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None,
         )
         save_config({"remote_password": "test-secret-tunnel"})
         self._metrics = _FakeCloudflaredMetrics(ready_connections=0)
+        self.addCleanup(self._metrics.close)
         self._proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             text=True,
         )
+        self.addCleanup(_reap, self._proc)
         self.server = RemoteAccessServer(use_tunnel=False)
         self.server._loop = asyncio.get_event_loop()
         self.server._tunnel_proc = self._proc
@@ -277,23 +304,6 @@ class TestWatchdogRestartsDeregisteredTunnel(IsolatedAsyncioTestCase):
             self.restart_calls.append(time.monotonic())
 
         self.server._restart_tunnel_url = fake_restart  # type: ignore[method-assign]
-
-    async def asyncTearDown(self) -> None:
-        ws_mod._CLOUDFLARED_PIDFILE = self._orig_pidfile
-        if self._orig_config is None:
-            CONFIG_PATH.unlink(missing_ok=True)
-        else:
-            CONFIG_PATH.write_text(self._orig_config)
-        self._metrics.close()
-        if self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=5)
-        self.server._tunnel_proc = None
-        self._tmp.cleanup()
 
     async def test_dead_tunnel_is_force_restarted(self) -> None:
         """503 ticks must reach the limit and force-restart the tunnel."""
@@ -336,21 +346,18 @@ class TestAdoptionWithRealCloudflaredWireFormat(unittest.TestCase):
     def _start(
         self, ready_replies: list[tuple[int, str]],
     ) -> None:
-        self._tmp = TemporaryDirectory()
-        self._orig_pidfile = ws_mod._CLOUDFLARED_PIDFILE
-        ws_mod._CLOUDFLARED_PIDFILE = (
-            Path(self._tmp.name) / "cloudflared.pid"
-        )
+        tmp = _private_pidfile(self)
         self._metrics = _FakeCloudflaredMetrics(
             hostname="e2e-adopted.trycloudflare.com",
             ready_replies=ready_replies,
         )
+        self.addCleanup(self._metrics.close)
         # The decline path verifies the process is really named
         # "cloudflared" before signalling it (stale-pidfile / recycled
         # PID protection), so exec a real subprocess through a symlink
         # named ``cloudflared`` (copying a system binary breaks its
         # code signature on macOS and the kernel SIGKILLs it at exec).
-        fake_bin = Path(self._tmp.name) / "cloudflared"
+        fake_bin = tmp / "cloudflared"
         os.symlink(sys.executable, fake_bin)
         self._proc = subprocess.Popen(
             [str(fake_bin), "-c", "import time; time.sleep(60)"],
@@ -358,6 +365,7 @@ class TestAdoptionWithRealCloudflaredWireFormat(unittest.TestCase):
             stderr=subprocess.DEVNULL,
             text=True,
         )
+        self.addCleanup(_reap, self._proc)
         pidfile = ws_mod._CLOUDFLARED_PIDFILE
         assert pidfile is not None
         pidfile.write_text(
@@ -368,18 +376,6 @@ class TestAdoptionWithRealCloudflaredWireFormat(unittest.TestCase):
             }) + "\n",
             encoding="utf-8",
         )
-
-    def tearDown(self) -> None:
-        ws_mod._CLOUDFLARED_PIDFILE = self._orig_pidfile
-        self._metrics.close()
-        if self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=5)
-        self._tmp.cleanup()
 
     def test_persistent_503_adopts_tentatively_after_reprobes(self) -> None:
         """Constant 503 with a known URL -> re-probe ladder, adopt.

@@ -31,6 +31,7 @@ pass() { echo "PASS: $1"; }
 
 mkdir -p "$WORK/home/.kiss" "$WORK/home/kiss" "$WORK/bin"
 echo live > "$WORK/home/.kiss/history.db"
+echo events > "$WORK/home/.kiss/events.db"
 head -c 300000 /dev/zero > "$WORK/home/kiss/big"
 
 # df stub: $FAKE_DF names the table to answer with.
@@ -78,7 +79,7 @@ pass "enough room is one INFO line and exit 0"
 if OUT="$(run full 9000000000 6000000000)"; then fail "a full disk passed: $OUT"; fi
 echo "$OUT" | grep -q "Not enough room on .*: 0 B free in $WORK/home (the 9.5 GiB filesystem at /)" \
     || fail "the shortfall line is off: $OUT"
-echo "$OUT" | grep -q "needs about 8.4 GiB: 5.6 GiB for the task database .* plus 2.8 GiB for the checkout" \
+echo "$OUT" | grep -qF "needs about 8.4 GiB: 5.6 GiB for the task database (~/.kiss/history.db and events.db, with their archive) plus 2.8 GiB for the checkout" \
     || fail "the breakdown is off: $OUT"
 echo "$OUT" | grep -q "What is in $WORK/home" || fail "the largest entries are not listed: $OUT"
 echo "$OUT" | grep -q "$WORK/home/kiss" || fail "the biggest entry (kiss) is not listed: $OUT"
@@ -109,6 +110,15 @@ pass "the root filesystem is never offered as the disk to move to"
 # --- 4. stale scratch files are removed first ----------------------------------
 head -c 2000000 /dev/zero > "$WORK/home/.kiss/history.db.incoming"
 head -c 1000 /dev/zero > "$WORK/home/.kiss/history.db.outgoing"
+# While a sync holds its lock (scripts/sync-task-db.sh) they are its own.
+exec 7>>"$WORK/home/.kiss/history.db.sync.lock"
+python3 -c 'import fcntl; fcntl.flock(7, fcntl.LOCK_EX)'
+OUT="$(run roomy 1000 0)" || fail "the check failed beside a running sync: $OUT"
+exec 7>&-
+echo "$OUT" | grep -q "A task-database sync is running on .*scratch files in ~/.kiss stay" \
+    || fail "a running sync is not reported: $OUT"
+[ -e "$WORK/home/.kiss/history.db.incoming" ] && [ -e "$WORK/home/.kiss/history.db.outgoing" ] \
+    || fail "a running sync's scratch files were removed"
 OUT="$(run roomy 1000 0)" || fail "the check failed after removing scratch files: $OUT"
 echo "$OUT" | grep -q "Removed ~/.kiss/history.db.incoming (1.9 MiB) on .*interrupted task-database sync" \
     || fail "the incoming file's removal is not reported: $OUT"
@@ -116,6 +126,7 @@ echo "$OUT" | grep -q "Removed ~/.kiss/history.db.outgoing (1000 B)" || fail "th
 [ ! -e "$WORK/home/.kiss/history.db.incoming" ] || fail "history.db.incoming is still there"
 [ ! -e "$WORK/home/.kiss/history.db.outgoing" ] || fail "history.db.outgoing is still there"
 [ "$(cat "$WORK/home/.kiss/history.db")" = live ] || fail "the live database was touched"
+[ "$(cat "$WORK/home/.kiss/events.db")" = events ] || fail "the live database's events file was touched"
 pass "stale scratch files of an interrupted sync are removed, the database kept"
 
 # --- 5. usage errors ------------------------------------------------------------

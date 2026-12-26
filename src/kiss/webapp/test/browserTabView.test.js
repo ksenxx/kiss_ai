@@ -24,16 +24,17 @@
 // its scale where a test is about it.
 
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
 const {JSDOM} = require('jsdom');
 
 const {
   captureTimers,
   fireCapturedTimers,
-  MEDIA,
+  mountBrowserTab,
 } = require('./simplify2_harness');
 const {IME_FORMS} = require('./ui_antipattern_harness');
+
+// The windows of the test running, closed when it ends.
+const windows = [];
 
 /**
  * Put *win* on a screen of *ratio* device pixels per CSS pixel: its
@@ -71,15 +72,10 @@ function makeView(ratio) {
     runScripts: 'outside-only',
   });
   const win = dom.window;
+  windows.push(win);
   const timers = captureTimers(win);
   const display = ratio === undefined ? null : onAScreenOf(win, ratio);
-  win.eval(fs.readFileSync(path.join(MEDIA, 'browserTab.js'), 'utf8'));
-  const sent = [];
-  const view = win.BrowserTabView.create('tab-1', {
-    send: msg => sent.push(JSON.parse(JSON.stringify(msg))),
-  });
-  win.document.body.appendChild(view.el);
-  const screen = view.el.querySelector('.browser-screen');
+  const {view, sent, screen} = mountBrowserTab(win);
   Object.defineProperty(screen, 'clientWidth', {value: 640});
   Object.defineProperty(screen, 'clientHeight', {value: 480});
   // fireCapturedTimers(win, timers) runs the deferred layout tick now.
@@ -101,7 +97,7 @@ function touch(win, el, type, touches, changed) {
 }
 
 async function testAddressBarAndState() {
-  const {win, view, sent} = makeView();
+  const {win, view, sent, timers} = makeView();
   const url = view.el.querySelector('.browser-url');
   const [back, fwd] = view.el.querySelectorAll('.browser-nav-btn');
   view.state({url: 'https://a.test/', canGoBack: false, canGoForward: true});
@@ -162,22 +158,32 @@ async function testAddressBarAndState() {
   fwd.click();
   assert.strictEqual(sent.pop().action, 'forward');
 
-  // The error bar shows a navigation error until the next state, and
-  // while it does "Connecting to the browser..." is not shown with it.
+  // "Connecting to the browser..." comes only once the view has been
+  // on screen for its delay with no picture of the page.  The error
+  // bar shows a navigation error until the next state of a page (the
+  // browser's own error page is what the failure left: the error
+  // stays over it), and while it does the line is not in the page
+  // with it.  Nothing of a cleared error stays in the hidden bar.
   const errorBar = view.el.querySelector('.browser-error');
+  assert.strictEqual(view.el.querySelector('.browser-placeholder'), null);
+  view.setVisible(true);
+  fireCapturedTimers(win, timers);
   const placeholder = view.el.querySelector('.browser-placeholder');
   view.error('net::ERR_NAME_NOT_RESOLVED');
   assert.strictEqual(errorBar.style.display, '');
   assert.strictEqual(errorBar.textContent, 'net::ERR_NAME_NOT_RESOLVED');
-  assert.strictEqual(placeholder.style.display, 'none');
+  assert.strictEqual(placeholder.isConnected, false);
+  view.state({url: 'chrome-error://chromewebdata/'});
+  assert.strictEqual(errorBar.style.display, '');
   view.state({url: 'https://c.test/'});
   assert.strictEqual(errorBar.style.display, 'none');
-  assert.strictEqual(placeholder.style.display, '');
+  assert.strictEqual(errorBar.textContent, '');
+  assert.strictEqual(placeholder.isConnected, true);
   view.error('Cannot access a chrome:// URL');
-  assert.strictEqual(placeholder.style.display, 'none');
+  assert.strictEqual(placeholder.isConnected, false);
   view.error('');
   assert.strictEqual(errorBar.style.display, 'none');
-  assert.strictEqual(placeholder.style.display, '');
+  assert.strictEqual(placeholder.isConnected, true);
 
   // The first frame replaces the placeholder and records the page size.
   assert.ok(view.el.querySelector('.browser-placeholder'));
@@ -188,6 +194,13 @@ async function testAddressBarAndState() {
   view.frame({});
   view.frame({data: 'BBBB'});
   assert.strictEqual(view.pageWidth, 1200);
+
+  // A picture that comes within the delay: the line never shows.
+  const quick = makeView();
+  quick.view.setVisible(true);
+  quick.view.frame({data: 'AAAA'});
+  fireCapturedTimers(quick.win, quick.timers);
+  assert.strictEqual(quick.view.el.querySelector('.browser-placeholder'), null);
 
   view.setBadge('chromium', true);
   const badge = view.el.querySelector('.browser-badge');
@@ -298,6 +311,7 @@ async function testShowHideBeforeTick() {
   view.setVisible(false);
   fireCapturedTimers(win, timers);
   assert.deepStrictEqual(sent, [], 'a tab hidden before layout reports nothing');
+  assert.strictEqual(view.el.querySelector('.browser-placeholder'), null);
   view.dispose();
   assert.deepStrictEqual(sent, [], 'and dispose has nothing to retract');
 }
@@ -541,14 +555,22 @@ async function testHeldKeysReleasedWithFocus() {
 }
 
 (async () => {
-  await testAddressBarAndState();
-  await testViewportAndDispose();
-  await testTheScreensScaleGoesWithItsSize();
-  await testShowHideBeforeTick();
-  await testHideThenDispose();
-  await testTwoFingerTouchIsNoClick();
-  await testAFingerAsksWhatADragToTheRightScrolls();
-  await testHeldKeysReleasedWithFocus();
+  for (const t of [
+    testAddressBarAndState,
+    testViewportAndDispose,
+    testTheScreensScaleGoesWithItsSize,
+    testShowHideBeforeTick,
+    testHideThenDispose,
+    testTwoFingerTouchIsNoClick,
+    testAFingerAsksWhatADragToTheRightScrolls,
+    testHeldKeysReleasedWithFocus,
+  ]) {
+    try {
+      await t();
+    } finally {
+      while (windows.length) windows.pop().close();
+    }
+  }
   console.log('browserTabView.test.js passed');
 })().catch(err => {
   console.error(err);

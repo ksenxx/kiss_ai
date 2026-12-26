@@ -12,17 +12,17 @@ mocks, patches, or fakes.
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
 from kiss.core.models.model_info import model
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+from kiss.tests.core.models.openai_sse_harness import serve_loopback
 
 
-def _ok_chunk(content: str = "ok") -> str:
+def _ok_chunk() -> str:
     """Build a single non-streaming chat.completion JSON body."""
     return json.dumps(
         {
@@ -32,7 +32,7 @@ def _ok_chunk(content: str = "ok") -> str:
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": content},
+                    "message": {"role": "assistant", "content": "ok"},
                     "finish_reason": "stop",
                 }
             ],
@@ -93,13 +93,8 @@ class _CapturingHandler(BaseHTTPRequestHandler):
 @pytest.fixture
 def capture_server() -> Generator[str]:
     _CapturingHandler.captured_bodies = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _CapturingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
+    with serve_loopback(_CapturingHandler) as base_url:
+        yield base_url
 
 
 class TestOpenAIXhighDefault:
@@ -147,12 +142,12 @@ class TestOpenAIXhighDefault:
         body = _CapturingHandler.captured_bodies[-1]
         assert body.get("reasoning_effort") == "high"
 
-    def test_caller_dict_is_not_mutated(self, capture_server: str) -> None:
+    def test_caller_dict_is_not_mutated(self) -> None:
         """Defaulting xhigh must NOT mutate the caller's model_config dict."""
         caller_config: dict[str, object] = {}
         OpenAICompatibleModel(
             "gpt-5.5-xhigh",
-            base_url=capture_server,
+            base_url="http://127.0.0.1:9/v1",
             api_key="test-key",
             model_config=caller_config,
         )
@@ -367,14 +362,15 @@ class TestOpenAIXhighDefault:
     ) -> None:
         """The plain ``generate()`` (no tools) path keeps the high default.
 
-        Sanity check that the strip-when-tools fix above is scoped strictly
-        to the tool-bearing code path and does not regress the existing
-        reasoning-effort default for the no-tools ``generate()`` flow.
+        The control of the test above: the same OpenAI endpoint and config,
+        only without tools, so the strip is scoped strictly to the
+        tool-bearing request.
         """
         m = OpenAICompatibleModel(
             "gpt-5.5",
-            base_url=capture_server,
+            base_url=f"{capture_server}/api.openai.com",
             api_key="test-key",
+            model_config={"use_responses_api": False},
         )
         m.initialize("hi")
         m.generate()

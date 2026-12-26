@@ -129,9 +129,9 @@ def test_prose_with_braces_in_quotes_streams_unchanged(text: str, chunk: int) ->
     ids=["brace-quote", "nested-keys", "long-array", "brace-run", "mixed", "escaped", "closed"],
 )
 def test_rescans_stay_linear(text: str) -> None:
-    started = time.monotonic()
+    started = time.thread_time()
     shown = _stream(text, 0)
-    assert time.monotonic() - started < 10.0
+    assert time.thread_time() - started < 10.0
     assert shown == text
 
 
@@ -171,11 +171,12 @@ def test_a_stop_as_the_filter_is_entered_leaves_no_tool_bearing_state() -> None:
             raise KeyboardInterrupt("Stop as the filter is entered")
         return stop_as_enter_returns
 
+    previous = sys.gettrace()
     sys.settrace(stop_as_enter_returns)
     try:
         with pytest.raises(KeyboardInterrupt), model._tools_prompt_installed({"Bash": print}):
             pass
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
     assert (model.token_callback, model.thinking_callback, model.model_config) == original
     assert model._tool_bearing_turn is False

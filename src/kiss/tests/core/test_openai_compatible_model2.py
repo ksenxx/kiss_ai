@@ -42,22 +42,31 @@ The core contract being verified:
 from __future__ import annotations
 
 import json
-from typing import Any
 
 import pytest
 
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
+from kiss.tests.core.models.openai_sse_harness import (
+    Reply,
+    Request,
+    ScriptedOpenAIServer,
+)
 from kiss.tests.core.models.test_openai_compatible_model2 import (  # noqa: F401
     _ECHO_TOOL_CHAT_SCHEMA,
     _CapturingHandler,
     _echo,
-    _embedding_response_json,
     _stream_sse_event,
-    _text_response_json,
-    _text_stream_sse_body,
     _tool_call_response_json,
     capture_server,
 )
+
+
+def _reject_embedding(_request: Request) -> Reply:
+    """Responder: refuse the request with a non-retryable 400."""
+    return Reply(
+        status=400,
+        json_body={"error": {"message": "bad input", "type": "invalid_request_error"}},
+    )
 
 
 class TestExtraCoverage:
@@ -89,24 +98,21 @@ class TestExtraCoverage:
             for x in m.conversation
         )
 
-    def test_get_embedding_raises_kiss_error_on_failure(
-        self, capture_server: str
-    ) -> None:
-        """Embedding failures are wrapped in KISSError."""
+    def test_get_embedding_raises_kiss_error_on_failure(self) -> None:
+        """An embeddings endpoint answering with an error raises KISSError."""
         from kiss.core.kiss_error import KISSError
 
-        m = OpenAICompatibleModel2(
-            "text-embedding-3-small", base_url=capture_server, api_key="k"
-        )
-        m.initialize("ignored")
-        m.base_url = "http://127.0.0.1:1/never/v1"
-        from openai import OpenAI
-
-        m.client = OpenAI(
-            base_url=m.base_url, api_key="k", timeout=1.0
-        )
-        with pytest.raises(KISSError):
-            m.get_embedding("x")
+        with ScriptedOpenAIServer(_reject_embedding) as server:
+            m = OpenAICompatibleModel2(
+                "text-embedding-3-small",
+                base_url=server.base_url,
+                api_key="k",
+                model_config={"timeout": 5.0},
+            )
+            m.initialize("ignored")
+            with pytest.raises(KISSError):
+                m.get_embedding("x")
+            assert [r.path for r in server.requests] == ["/v1/embeddings"]
 
 
 class TestReviewBugReproductions:
@@ -949,39 +955,26 @@ class TestReviewBugReproductions37:
 class TestReviewBugReproductions38:
     """Reproducers for review-38 findings (dict-shaped Responses support)."""
 
-    def test_generate_raises_on_dict_shaped_failed_response(self) -> None:
-        """``status="failed"`` on a dict-shaped response raises KISSError."""
+    def test_dict_shaped_failed_response_raises(self) -> None:
+        """``status="failed"`` on a raw dict-shaped response raises KISSError.
+
+        The HTTP path is covered by
+        ``TestReviewBugReproductions8.test_non_streaming_failed_response_raises``;
+        this checks the mapping branch of the failure check on the same JSON.
+        """
         from kiss.core.kiss_error import KISSError
-        from kiss.core.models.openai_compatible_model2 import (
-            OpenAICompatibleModel2,
-        )
 
-        class _Responses:
-            def __init__(self, response: Any) -> None:
-                self.response = response
-
-            def create(self, **kwargs: Any) -> Any:
-                return self.response
-
-        class _Client:
-            def __init__(self, response: Any) -> None:
-                self.responses = _Responses(response)
-
-        m = OpenAICompatibleModel2(
-            "gpt-4o", base_url="http://unused/v1", api_key="k"
-        )
-        m.initialize("hi")
-        m.client = _Client(
-            {
-                "id": "r",
-                "object": "response",
-                "status": "failed",
-                "error": {"message": "boom"},
-                "output": [],
-            }
-        )
-        with pytest.raises(KISSError, match="boom|failed"):
-            m.generate()
+        m = OpenAICompatibleModel2("gpt-4o", base_url="http://unused/v1", api_key="k")
+        failed = {
+            "id": "r",
+            "object": "response",
+            "status": "failed",
+            "error": {"message": "boom"},
+            "output": [],
+        }
+        with pytest.raises(KISSError, match="boom"):
+            m._raise_for_failed_response(failed)
+        m._raise_for_failed_response({**failed, "status": "completed"})
 
 
 class TestReviewBugReproductions39:

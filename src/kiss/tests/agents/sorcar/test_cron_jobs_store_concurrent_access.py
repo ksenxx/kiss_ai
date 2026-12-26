@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import re
 import shlex
 import sqlite3
@@ -50,7 +49,13 @@ from kiss.tests.agents.sorcar.test_cron_agent import (
     _isolated_kiss_home,  # noqa: F401
     _stored_jobs,
 )
-from kiss.tests.conftest import HOT_READER_PAUSE, IS_WINDOWS
+from kiss.tests.conftest import (
+    HOT_READER_PAUSE,
+    IS_WINDOWS,
+    is_root,
+    source_pinned_env,
+    wait_for,
+)
 from kiss.tests.persistence_helpers import close_db, use_home
 
 _WRITERS = 4
@@ -65,7 +70,10 @@ from pathlib import Path
 from kiss.agents.sorcar import cron_agent
 gate = Path(sys.argv.pop(1))
 (gate.parent / f"ready-{os.getpid()}").touch()
+deadline = time.monotonic() + 120
 while not gate.exists():
+    if time.monotonic() > deadline:
+        sys.exit("the gate never opened")
     time.sleep(0.001)
 cron_agent.main()
 """
@@ -79,7 +87,10 @@ import yaml
 from kiss.agents.sorcar.cron_agent import apply_job_action, cron_job
 gate, tag, count = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 (gate.parent / f"ready-{os.getpid()}").touch()
+deadline = time.monotonic() + 120
 while not gate.exists():
+    if time.monotonic() > deadline:
+        sys.exit("the gate never opened")
     time.sleep(0.001)
 for n in range(count):
     created = yaml.safe_load(cron_job(
@@ -100,7 +111,10 @@ parked, go = Path(sys.argv[1]), Path(sys.argv[2])
 def pause_at_the_table(frame, event, arg):
     if frame.f_code is cron_agent._table_jobs.__code__:
         parked.touch()
+        deadline = time.monotonic() + 120
         while not go.exists():
+            if time.monotonic() > deadline:
+                sys.exit("never let go")
             time.sleep(0.001)
 sys.settrace(pause_at_the_table)
 jobs = cron_agent.load_jobs()
@@ -113,24 +127,48 @@ def _start(home: Path, gate: Path, code: str, *args: str) -> subprocess.Popen[st
     """Start *code* with *args* on the KISS home *home*; it goes on once *gate* exists."""
     return subprocess.Popen(
         [sys.executable, "-c", code, str(gate), *args],
-        env={**os.environ, "KISS_HOME": str(home)},
+        env=source_pinned_env(KISS_HOME=str(home)),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
 
 
-def _release_together(gate: Path, processes: list[subprocess.Popen[str]]) -> list[str]:
-    """Let the waiting *processes* go at once and return what each printed."""
-    deadline = time.monotonic() + 120
-    while len(list(gate.parent.glob("ready-*"))) < len(processes):
-        assert time.monotonic() < deadline, "the processes did not start"
-        time.sleep(0.01)
-    gate.touch()
-    printed = []
+def _reap(processes: list[subprocess.Popen[str]]) -> None:
+    """Kill each of *processes* still running, wait for it and close its pipes."""
     for process in processes:
-        stdout, stderr = process.communicate(timeout=120)
-        assert process.returncode == 0, stderr
-        printed.append(stdout)
-    return printed
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=30)
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+
+
+def _release_together(gate: Path, starts: list[tuple[Path, str, list[str]]]) -> list[str]:
+    """Start a process per ``(home, code, args)`` of *starts*, let them go at once.
+
+    Returns what each printed.  Whatever fails on the way, a failed start
+    included, no process started is left waiting or running.
+    """
+    processes: list[subprocess.Popen[str]] = []
+    try:
+        for home, code, args in starts:
+            processes.append(_start(home, gate, code, *args))
+        deadline = time.monotonic() + 120
+        while len(list(gate.parent.glob("ready-*"))) < len(processes):
+            exited = [process for process in processes if process.poll() is not None]
+            assert not exited, f"a process ended before it was ready: {exited[0].communicate()}"
+            assert time.monotonic() < deadline, "the processes did not start"
+            time.sleep(0.01)
+        gate.touch()
+        printed = []
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=120)
+            assert process.returncode == 0, stderr
+            printed.append(stdout)
+        return printed
+    finally:
+        gate.touch()
+        _reap(processes)
 
 
 def _leave_job_file(home: Path, entries: list[Any]) -> Path:
@@ -164,22 +202,28 @@ def _records(*names: str) -> list[dict[str, Any]]:
     return records
 
 
-def _writer(tag: int, errors: list[str]) -> None:
-    for i in range(_ROUNDS):
-        try:
+def _writer(tag: int, stop: threading.Event, errors: list[str]) -> None:
+    try:
+        for i in range(_ROUNDS):
+            if stop.is_set():  # the test is over: it failed
+                return
             save_jobs([{"id": f"job-{tag}", "last_summary": f"round {i}", "pad": "x" * 2000}])
-        except (OSError, sqlite3.Error) as exc:
-            errors.append(f"writer {tag}: {exc!r}")
-            return
+    except Exception as exc:  # noqa: BLE001 - any failure of a writer fails the test
+        errors.append(f"writer {tag}: {exc!r}")
 
 
-def _reader(stop: threading.Event, reads: list[int], empties: list[int]) -> None:
-    while not stop.is_set():
-        time.sleep(HOT_READER_PAUSE)
-        jobs = load_jobs()
-        reads[0] += 1
-        if not jobs:
-            empties[0] += 1
+def _reader(
+    stop: threading.Event, reads: list[int], empties: list[int], errors: list[str],
+) -> None:
+    try:
+        while not stop.is_set():
+            time.sleep(HOT_READER_PAUSE)
+            jobs = load_jobs()
+            reads[0] += 1
+            if not jobs:
+                empties[0] += 1
+    except Exception as exc:  # noqa: BLE001 - any failure of the reader fails the test
+        errors.append(f"reader: {exc!r}")
 
 
 @pytest.mark.timeout(120)
@@ -190,22 +234,35 @@ def test_concurrent_save_and_load_never_fail_or_read_empty(tmp_path: Path) -> No
     errors: list[str] = []
     empties = [0]
     reads = [0]
-    reader = threading.Thread(target=_reader, args=(stop, reads, empties), daemon=True)
+    reader = threading.Thread(target=_reader, args=(stop, reads, empties, errors), daemon=True)
+    writers = [
+        threading.Thread(target=_writer, args=(i, stop, errors), daemon=True)
+        for i in range(_WRITERS)
+    ]
     reader.start()
-    writers = [threading.Thread(target=_writer, args=(i, errors)) for i in range(_WRITERS)]
-    for t in writers:
-        t.start()
-    for t in writers:
-        t.join()
-    stop.set()
-    reader.join(timeout=10)
+    deadline = time.monotonic() + 90
+    try:
+        # The reader is reading before the writers start, and while they write.
+        assert wait_for(lambda: reads[0] > 0 or bool(errors)), "reader never ran"
+        for t in writers:
+            t.start()
+        for t in writers:
+            t.join(max(0.0, deadline - time.monotonic()))
+    finally:
+        # A failed start too: the writers started stop after their round, and every
+        # worker is joined before the test's home goes.
+        stop.set()
+        for t in [reader, *writers]:
+            if t.ident is not None:
+                t.join(max(10.0, deadline - time.monotonic()))
 
+    assert not any(t.is_alive() for t in [reader, *writers]), "a worker never ended"
     assert errors == []
-    assert reads[0] > 0, "reader never ran"
     assert empties[0] == 0, f"{empties[0]} of {reads[0]} reads saw an empty store"
     assert load_jobs()[0]["id"].startswith("job-")
-    # A save writes the database and nothing else: no job file, no staging file.
-    assert [p.name for p in tmp_path.iterdir() if not p.name.startswith("history.db")] == []
+    # A save writes the database (its two files) and nothing else: no job file, no staging file.
+    database = ("history.db", "events.db")
+    assert [p.name for p in tmp_path.iterdir() if not p.name.startswith(database)] == []
 
 
 @pytest.mark.timeout(300)
@@ -217,9 +274,7 @@ def test_concurrent_processes_lose_no_update_and_each_home_has_its_own_jobs(
     gate.parent.mkdir()
     kiss, brand = tmp_path / ".kiss", tmp_path / ".s10s"
     writers = [(kiss, f"k{n}") for n in range(6)] + [(brand, f"b{n}") for n in range(2)]
-    _release_together(
-        gate, [_start(home, gate, _GATED_WRITER, tag, "10") for home, tag in writers],
-    )
+    _release_together(gate, [(home, _GATED_WRITER, [tag, "10"]) for home, tag in writers])
     for home in (kiss, brand):
         stored = _stored_jobs(home)
         assert sorted(job["name"] for job in stored) == sorted(
@@ -309,15 +364,13 @@ def test_processes_starting_together_import_the_job_file_once(tmp_path: Path) ->
           for n in range(4)),
         *(["--list"] for _ in range(3)),
     ]
-    printed = _release_together(
-        gate, [_start(home, gate, _GATED_CLI, *command) for command in commands],
-    )
+    printed = _release_together(gate, [(home, _GATED_CLI, command) for command in commands])
     # A tick that found another process at the store skipped its pass, as
     # an overlapping tick does: the scheduler's next pass runs what is
     # still due then.
     subprocess.run(
         [sys.executable, "-m", "kiss.agents.sorcar.cron_agent", "--tick"],
-        env={**os.environ, "KISS_HOME": str(home)}, check=True, capture_output=True, timeout=120,
+        env=source_pinned_env(KISS_HOME=str(home)), check=True, capture_output=True, timeout=120,
     )
 
     stored = _stored_jobs(home)
@@ -371,7 +424,8 @@ def test_an_import_that_cannot_finish_is_completed_by_a_later_change(
         db.execute("PRAGMA query_only = OFF")
     assert store.read_bytes() == original and _stored_jobs(home) == []
     assert load_jobs() == records
-    if not IS_WINDOWS:  # chmod cannot make a directory unwritable on Windows
+    # chmod cannot make a directory unwritable on Windows, nor to root.
+    if not IS_WINDOWS and not is_root():
         (home / "cron").chmod(0o500)
         try:
             with pytest.raises(PermissionError):
@@ -411,7 +465,8 @@ def test_a_job_file_beside_a_table_with_jobs_adds_the_jobs_the_table_lacks(
     _leave_job_file(home, [first, twin, other])
     twin = {**twin, "id": f"{first['id']}-3"}
     assert load_jobs() == [{**first, "enabled": False}, named, twin, other]
-    if not IS_WINDOWS:  # chmod cannot make a directory unwritable on Windows
+    # chmod cannot make a directory unwritable on Windows, nor to root.
+    if not IS_WINDOWS and not is_root():
         (home / "cron").chmod(0o500)
         try:
             with pytest.raises(PermissionError):
@@ -477,17 +532,23 @@ def test_a_listing_that_meets_the_import_lists_a_store_that_existed(
     _leave_job_file(home, [old])
     parked, go = tmp_path / "parked", tmp_path / "go"
     reader = _start(home, parked, _PAUSED_READER, str(go))
-    deadline = time.monotonic() + 120
-    while not parked.exists():
-        assert reader.poll() is None and time.monotonic() < deadline, "the reader did not start"
-        time.sleep(0.01)
-    use_home(monkeypatch, home)
-    assert cron_agent.apply_job_action("remove", old["id"]) == ""
-    assert "created" in yaml.safe_load(
-        cron_job("create", name="new", command="echo new", schedule="every 1h"),
-    )
-    go.touch()
-    stdout, stderr = reader.communicate(timeout=120)
+    try:
+        deadline = time.monotonic() + 120
+        while not parked.exists():
+            assert reader.poll() is None and time.monotonic() < deadline, (
+                "the reader did not start"
+            )
+            time.sleep(0.01)
+        use_home(monkeypatch, home)
+        assert cron_agent.apply_job_action("remove", old["id"]) == ""
+        assert "created" in yaml.safe_load(
+            cron_job("create", name="new", command="echo new", schedule="every 1h"),
+        )
+        go.touch()
+        stdout, stderr = reader.communicate(timeout=120)
+    finally:
+        go.touch()
+        _reap([reader])
     assert reader.returncode == 0, stderr
     assert json.loads(stdout) == ["new"]
 

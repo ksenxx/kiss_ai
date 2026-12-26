@@ -35,7 +35,6 @@ from kiss.agents.sorcar.package_install import (
     search_reply,
 )
 from kiss.agents.sorcar.packages import (
-    INSTALL_RECORD,
     KINDS,
     installed_packages,
     packages_dir,
@@ -54,6 +53,7 @@ from kiss.tests.agents.sorcar.skill_registry_server import (
     skill_md,
     tarball,
 )
+from kiss.tests.conftest import posix_only
 
 CATALOG = "/extensions.json"
 MARKET = "/raw/acme/market/HEAD/.claude-plugin/marketplace.json"
@@ -322,7 +322,11 @@ def test_plugin_of_a_marketplace_the_query_named_has_its_entry_as_manifest(
     )
 
 
-def test_extension_with_servers_is_installed_only_after_a_review(registry: Registry) -> None:
+def test_extension_with_servers_is_installed_only_after_a_review(
+    registry: Registry, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("CTX_API_KEY", "DOCS_KEY"):  # the notes name what nothing sets
+        monkeypatch.delenv(name, raising=False)
     registry.replies[CATALOG] = json_reply([{
         "url": "https://github.com/acme/ctx", "fullName": "acme/ctx", "extensionName": "context7",
         "extensionDescription": "Documentation of any library.", "stars": 12,
@@ -659,33 +663,64 @@ def test_record_that_is_no_regular_file_names_no_place(registry: Registry) -> No
     assert [found["installed"] for found in replies["search"]["results"]] == [True]
 
 
-def _install_into(replies: dict[str, dict[str, Any]], name: str) -> None:
-    replies[name] = install(row("plugin", f"acme/{name}", name), "plugin")
+class _PauseAt:
+    """``sys.settrace`` hook of one thread: wait where *code* is entered or left, once."""
+
+    def __init__(self, code: CodeType, event: str) -> None:
+        self._code = code
+        self._event = event
+        self.reached = threading.Event()
+        self.resume = threading.Event()
+        self.returned: Any = None  # what *code* returns, where it is left
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> _PauseAt | None:
+        if frame.f_code is not self._code:
+            return None
+        if event == self._event and not self.reached.is_set():
+            self.returned = arg
+            self.reached.set()
+            if not self.resume.wait(60):  # fail, rather than go on while the test checks
+                raise TimeoutError(f"nobody resumed the thread paused at {self._code.co_name}")
+        return self
+
+
+def _install_into(
+    replies: dict[str, dict[str, Any]], name: str, pause: _PauseAt | None = None,
+) -> None:
+    sys.settrace(pause)
+    try:
+        replies[name] = install(row("plugin", f"acme/{name}", name), "plugin")
+    finally:
+        sys.settrace(None)
 
 
 def test_installs_in_flight_are_bounded_and_never_doubled(registry: Registry) -> None:
-    release = threading.Event()
     replies: dict[str, dict[str, Any]] = {}
-    threads = []
-    for name in ("one", "two", "three", "four"):
-        archive = tarball({"SKILL.md": skill_md(name)})
-        registry.replies[f"/acme/{name}/tar.gz/HEAD"] = Reply(archive, hold=release)
-        thread = threading.Thread(target=_install_into, args=(replies, name))
-        thread.start()
-        threads.append(thread)
+    names = ("one", "two", "three", "four")
+    # Each install waits where it downloads, after it took its place among those running.
+    pauses = [_PauseAt(package_registry.fetch_package.__code__, "call") for _ in names]
+    threads = [
+        threading.Thread(target=_install_into, args=(replies, name, pause), daemon=True)
+        for name, pause in zip(names, pauses, strict=True)
+    ]
+    for name in names:
+        registry.archives[f"acme/{name}"] = tarball({"SKILL.md": skill_md(name)})
     try:
+        for thread in threads:
+            thread.start()
+        # One deadline for the four, well before a paused thread gives up waiting.
         deadline = time.monotonic() + 30
-        while len(registry.paths) < 4 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert len(registry.paths) == 4  # every download is held back
+        assert all(pause.reached.wait(deadline - time.monotonic()) for pause in pauses)
         again = install(row("plugin", "Acme/One", "one"), "plugin", force=True)
         assert again["message"] == "one is already being installed."
         fifth = install(row("plugin", "acme/five", "five"), "plugin")
         assert fifth["message"] == "4 installs are running; try again when one has finished."
     finally:
-        release.set()
+        for pause in pauses:
+            pause.resume.set()
         for thread in threads:
-            thread.join(timeout=60)
+            if thread.ident is not None:
+                thread.join(timeout=60)
     assert {name: reply["status"] for name, reply in replies.items()} == {
         name: "installed" for name in ("one", "two", "three", "four")
     }
@@ -707,20 +742,22 @@ def test_install_puts_its_package_in_place_under_the_packages_lock(
         registry.archives[f"acme/{name}"] = tarball({"SKILL.md": skill_md(name)})
     directory = packages_dir("plugin")
     replies: dict[str, dict[str, Any]] = {}
-    worker = threading.Thread(target=_install_into, args=(replies, "demo"), daemon=True)
-    with exclusive_file_lock(packages_lock("plugin")):
-        # A lock that stays held: nothing is installed, and the page is told so.
-        with monkeypatch.context() as patch:
-            patch.setattr("kiss.agents.sorcar.package_install.LOCK_SECONDS", 0.2)
-            busy = install(row("plugin", "acme/other", "other"), "plugin")
-        worker.start()
-        deadline = time.monotonic() + 30
-        while worker.is_alive() and not list(directory.glob(f".installing-*/**/{INSTALL_RECORD}")):
-            assert time.monotonic() < deadline, "the install never got to its last step"
-            time.sleep(0.01)
-        worker.join(timeout=0.5)  # without the lock the package was in place at once
-        assert worker.is_alive() and not os.path.lexists(directory / "demo")
-    worker.join(timeout=60)
+    locked = _PauseAt(file_lock._try_lock.__code__, "return")
+    worker = threading.Thread(target=_install_into, args=(replies, "demo", locked), daemon=True)
+    try:
+        with exclusive_file_lock(packages_lock("plugin")):
+            # A lock that stays held: nothing is installed, and the page is told so.
+            with monkeypatch.context() as patch:
+                patch.setattr("kiss.agents.sorcar.package_install.LOCK_SECONDS", 0.2)
+                busy = install(row("plugin", "acme/other", "other"), "plugin")
+            worker.start()
+            # The install found the lock held, and probes again only once it is free.
+            assert locked.reached.wait(30) and locked.returned is False
+            assert not os.path.lexists(directory / "demo")
+    finally:
+        locked.resume.set()
+        if worker.ident is not None:
+            worker.join(timeout=60)
     assert replies["demo"]["status"] == "installed"
     assert busy["status"] == "error"
     assert busy["message"].startswith("The plugin could not be installed (")
@@ -775,11 +812,8 @@ def test_many_findings_servers_and_records_are_shown_in_bounds(registry: Registr
 
 def test_delete_removes_only_an_installed_package(registry: Registry, tmp_path: Path) -> None:
     directory = packages_dir("extension")
-    elsewhere = tmp_path / "elsewhere" / "linked"
-    for folder, name in ((elsewhere, "linked"), (directory / "kept", "kept")):
-        folder.mkdir(parents=True)
-        (folder / "gemini-extension.json").write_bytes(manifest(name))
-    (directory / "linked").symlink_to(elsewhere, target_is_directory=True)
+    (directory / "kept").mkdir(parents=True)
+    (directory / "kept" / "gemini-extension.json").write_bytes(manifest("kept"))
     (directory / "notes").mkdir()  # a folder that is no extension
     for name in ("notes", "../elsewhere/linked", ".", "", "kept/", "KEPT" * 20):
         reply = delete_reply("extension", name)
@@ -787,30 +821,24 @@ def test_delete_removes_only_an_installed_package(registry: Registry, tmp_path: 
             False, f"There is no extension named {name[:80]} to delete.",
         )
     assert delete_reply("plugin", "kept")["message"] == "There is no plugin named kept to delete."
-    assert delete_reply("extension", "linked")["ok"] is True
-    # The link is gone; what it named, and every other folder, is as it was.
     assert installed("extension") == ["kept", "notes"]
+
+
+@posix_only("a symbolic link needs a privilege on Windows")
+def test_delete_of_a_linked_package_removes_only_the_link(
+    registry: Registry, tmp_path: Path,
+) -> None:
+    directory = packages_dir("extension")
+    elsewhere = tmp_path / "elsewhere" / "linked"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "gemini-extension.json").write_bytes(manifest("linked"))
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "linked").symlink_to(elsewhere, target_is_directory=True)
+    assert delete_reply("extension", "../elsewhere/linked")["ok"] is False
+    assert delete_reply("extension", "linked")["ok"] is True
+    # The link is gone; what it named is as it was.
+    assert installed("extension") == []
     assert (elsewhere / "gemini-extension.json").is_file()
-
-
-class _PauseAt:
-    """``sys.settrace`` hook of one thread: wait where *code* is entered or left, once."""
-
-    def __init__(self, code: CodeType, event: str) -> None:
-        self._code = code
-        self._event = event
-        self.reached = threading.Event()
-        self.resume = threading.Event()
-        self.returned: Any = None  # what *code* returns, where it is left
-
-    def __call__(self, frame: FrameType, event: str, arg: Any) -> _PauseAt | None:
-        if frame.f_code is not self._code:
-            return None
-        if event == self._event and not self.reached.is_set():
-            self.returned = arg
-            self.reached.set()
-            self.resume.wait(60)
-        return self
 
 
 def _delete_into(
@@ -873,7 +901,8 @@ def test_delete_removes_only_the_package_it_found(
         pause.resume.set()
         locked.resume.set()
         first.join(timeout=60)
-        second.join(timeout=60)
+        if second.ident is not None:  # a first delete that never paused started no second
+            second.join(timeout=60)
     assert again["status"] == "installed"
     assert (replies["first"]["ok"], replies["second"]["ok"]) == (True, False)
     assert replies["second"]["message"] == message

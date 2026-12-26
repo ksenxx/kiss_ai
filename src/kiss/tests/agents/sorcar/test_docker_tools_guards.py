@@ -22,7 +22,7 @@ import unittest
 
 from kiss.agents.sorcar.docker_manager import DockerManager
 from kiss.agents.sorcar.docker_tools import DockerTools
-from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
+from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
 
 
 @unittest.skipUnless(is_docker_available(), "Docker daemon is not running")
@@ -34,13 +34,8 @@ class TestDockerToolsGuards(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.env = DockerManager("python:3.11-slim")
-        cls.env.open()
+        cls.env = cls.enterClassContext(DockerManager(IMAGE))
         cls.tools = DockerTools(cls.env.Bash)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.env.close()
 
     def tearDown(self) -> None:
         self.env.stream_callback = None
@@ -112,8 +107,7 @@ class TestDockerToolsGuards(unittest.TestCase):
         self.tools.Write(path, "aaa")
         result = self.tools.Edit(path, "", "X", replace_all=True)
         self.assertIn("old_string must not be empty", result)
-        self.assertIn("aaa", self.tools.Read(path))
-        self.assertNotIn("XaXaXaX", self.tools.Read(path))
+        self.assertEqual(self.env.read_bytes(path), b"aaa")
 
     def test_the_tools_stream_nothing_of_their_own_scripts(self) -> None:
         """The panel of a Write, an Edit or a Read stays empty, whatever its scripts print.

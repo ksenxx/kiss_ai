@@ -8,13 +8,50 @@
 // task update (remoteMetaMobileDrawer, remoteMetaPanelInfo,
 // sidebarChatModeDrawerAndComposer, compactMode): the drawer's open
 // state, the getTaskUpdate polls the page posts and the daemon's reply
-// to one.
+// to one, the page they boot and the click on its Task Info line.
 
 const assert = require('assert');
-const {send, ofType} = require('./simplify2_harness');
+const {
+  makePage,
+  click,
+  send,
+  ofType,
+  stubRaf,
+  fakeIntervals,
+  fakeMatchMedia,
+} = require('./simplify2_harness');
 
 // How often main.js polls for the task update while it is on screen.
 const POLL_MS = 5000;
+
+/**
+ * A remote-chat page on a fake clock (`clock.tick`) whose media query
+ * for a desktop width answers `desktopMatches` until `setDesktop` turns
+ * it; its window goes into `windows`, the windows a suite's runner
+ * closes (makeRunner({windows})).
+ */
+function makeDrawerPage(windows, desktopMatches) {
+  let setDesktop;
+  let clock;
+  const {win, posted} = makePage({
+    bodyClass: 'remote-chat',
+    extraScripts: ['marked.min.js'],
+    beforeScripts(w) {
+      stubRaf(w);
+      setDesktop = fakeMatchMedia(w, desktopMatches);
+      clock = fakeIntervals(w);
+    },
+  });
+  windows.push(win);
+  return {win, posted, setDesktop, clock};
+}
+
+/** Open the Task Info line of the task on screen, or fold it: a click. */
+function clickTaskInfo(win) {
+  const hdr = win.document.querySelector('#output > #task-info > .tc-h');
+  assert.ok(hdr, 'the Task Info line stands in the chat');
+  click(win, hdr);
+}
 
 /** Whether the meta drawer is open. */
 function drawerOpen(win) {
@@ -71,6 +108,8 @@ function replyToPoll(win, poll, fields) {
 
 module.exports = {
   POLL_MS,
+  makeDrawerPage,
+  clickTaskInfo,
   drawerOpen,
   polls,
   pollCount,

@@ -29,35 +29,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import os
-import shutil
-import tempfile
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
 
-from kiss.agents.sorcar import machines as mach
-from kiss.server.web_server import _OPEN_BINARY_MAX_BYTES, RemoteAccessServer
-from kiss.tests.conftest import find_free_port
-from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
-from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.server.web_server import _OPEN_BINARY_MAX_BYTES
 from kiss.tests.server.test_explorer_scm_commands import _git
+from kiss.tests.server.test_remote_machine_settings import REPLY_SECONDS, RemoteMachineCase
 
 
-class TestRemoteWorkspaceViews(IsolatedAsyncioTestCase):
+class TestRemoteWorkspaceViews(RemoteMachineCase):
     """One local daemon, one remote daemon whose work dir is a repository."""
 
-    async def asyncSetUp(self) -> None:
-        # Cleanups, each registered as its resource starts, not asyncTearDown:
-        # unittest skips the tear-down when the set-up fails.
-        self.tmpdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
-        mach.save_machines([])
-        self.addCleanup(mach.save_machines, [])
-        root = Path(self.tmpdir)
-        self.box_work = root / "box-work"
-        self.box_work.mkdir()
+    def seed(self, root: Path) -> dict[str, Any]:
+        """Make the box's work dir and this daemon's each a repository of one commit."""
         _git(self.box_work, "init", "-q", "-b", "box-main")
         (self.box_work / "box-file.txt").write_text("on the box\n", newline="\n")
         (self.box_work / "box-dir").mkdir()
@@ -66,53 +51,11 @@ class TestRemoteWorkspaceViews(IsolatedAsyncioTestCase):
         self.box_sha = _git(self.box_work, "rev-parse", "HEAD").strip()
         (self.box_work / "box-file.txt").write_text("on the box, edited\n", newline="\n")
         # This daemon's own repository, which must never answer.
-        self.home_work = root / "home-work"
-        self.home_work.mkdir()
         _git(self.home_work, "init", "-q", "-b", "home-main")
         (self.home_work / "home-file.txt").write_text("at home\n", newline="\n")
         _git(self.home_work, "add", "-A")
         _git(self.home_work, "commit", "-q", "-m", "home: first commit")
-        self.remote = await asyncio.to_thread(
-            start_remote_daemon, root / "remote-home", password="pw-remote",
-            config={"work_dir": str(self.box_work)},
-        )
-        self.addCleanup(self.remote.stop)
-        certfile = root / "cert.pem"
-        keyfile = root / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(certfile),
-            keyfile=str(keyfile), url_file=root / "remote-url.json",
-            local_endpoint_file=root / "sorcar-local.json",
-        )
-        # Registered before the start: one that fails part-way is stopped too.
-        self.addAsyncCleanup(self.server.stop_async)
-        await self.server.start_async()
-        self.reader, self.writer = await open_local_connection(self.server)
-        self.addCleanup(self.writer.close)
-        await self._ask({"type": "setWorkDir", "workDir": str(self.home_work)}, "workDirChanged")
-        added = await self._ask({
-            "type": "machineAction", "action": "add", "name": "box",
-            "address": self.remote.url, "machinePassword": "pw-remote",
-        }, "machines")
-        self.assertEqual(added["error"], "")
-
-    async def _send(self, cmd: dict[str, Any]) -> None:
-        self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await self.writer.drain()
-
-    async def _ask(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
-        """Send *cmd* and return the first *reply_type* message, noting the others."""
-        await self._send(cmd)
-        self.skipped: list[dict[str, Any]] = []
-        for _ in range(300):
-            line = await asyncio.wait_for(self.reader.readline(), timeout=60.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == reply_type:
-                return msg
-            self.skipped.append(msg)
-        raise AssertionError(f"no {reply_type} reply")
+        return {"config": {"work_dir": str(self.box_work)}}
 
     def _on_box(self, cmd: dict[str, Any]) -> dict[str, Any]:
         """*cmd* as the remote webapp sends it for a tab bound to ``box``."""
@@ -216,15 +159,9 @@ class TestRemoteWorkspaceViews(IsolatedAsyncioTestCase):
         (self.box_work / "box-page.html").write_text(text, encoding="utf-8", newline="")
         await self._send(self._on_box({"type": "openFile", "path": "box-page.html"}))
         pieces: list[dict[str, Any]] = []
-        while True:
-            line = await asyncio.wait_for(self.reader.readline(), timeout=60.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") != "fileContent":
-                continue
-            pieces.append(msg)
-            if msg.get("more") is not True:
-                break
+        async with asyncio.timeout(REPLY_SECONDS):  # the whole file, not each piece
+            while not pieces or pieces[-1].get("more") is True:
+                pieces.append(await self._next("fileContent"))
         self.assertEqual(len(pieces), 2)
         self.assertEqual(pieces[0].get("error", ""), "")
         self.assertEqual(pieces[0]["name"], "box-page.html")

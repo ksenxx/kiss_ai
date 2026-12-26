@@ -11,10 +11,14 @@
 // (a Wi-Fi/cellular hand-over on a phone; on a busy CI host, the
 // veth links of other jobs' containers), so this is a transient a
 // reload fixes.  Load errors do not bubble, but a capture-phase
-// listener on window still sees them.  The reload timestamps in
-// sessionStorage stop a reload loop when an asset is really broken:
-// up to three reloads per 30 s, then the failure stays visible.  (One
-// change can outlast a single reload: in the full-suite run of
+// listener on window still sees them.  A count in sessionStorage
+// stops a reload loop when an asset is really broken: up to three
+// reloads in a row, kept until a document parses with no asset
+// failing (not a time window: an asset that takes its time to fail
+// would never see three recent reloads).  Then a stylesheet's failure
+// stays visible, and a script's document, which cannot boot, is given
+// up as below; so is it at once when the storage keeps no count.
+// (One change can outlast a single reload: in the full-suite run of
 // 2026-10-11 the reloaded page's remote-codex.css was aborted too and
 // a one-reload budget left the chat under the drawer.)  The reload is
 // immediate, from inside the error event: a reload deferred to a
@@ -48,15 +52,17 @@
 // overlay says that the page did not load, with a Reload button in
 // place of a spinner that would turn for good.
 (function () {
-  // A JSON list of the Date.now() stamps of this tab's recent reloads.
+  // How many documents in a row this tab reloaded for a failed asset.
   const _RELOADS = 'sorcar-asset-reloads';
-  const _WINDOW_MS = 30000;
   const _MAX_RELOADS = 3;
   // Set once this document reloads or is given up: the other assets
   // of the same document that fail too (it lives on until the reload
   // commits; one given up is stopped, which fails every asset it
   // still awaits) must not each take a stamp of the budget.
   let _done = false;
+  // Set once one of this document's own assets failed: its parse then
+  // gives no reload back.
+  let _failed = false;
   // The URL of the failed asset ('' for anything else: an inline
   // script, an image, the window's own error events).  src / href /
   // rel read as '' when the attribute is missing.
@@ -72,22 +78,14 @@
     if (_done) return;
     if (document.readyState !== 'loading') return;
     if (url.indexOf(window.location.origin + '/') !== 0) return;
-    try {
-      const now = Date.now();
-      const reloads = (
-        JSON.parse(sessionStorage.getItem(_RELOADS)) || []
-      ).filter(stamp => {
-        return now - stamp < _WINDOW_MS;
-      });
-      if (reloads.length >= _MAX_RELOADS) return;
-      reloads.push(now);
-      sessionStorage.setItem(_RELOADS, JSON.stringify(reloads));
-    } catch (_e) {
-      // No storage means no loop guard: leave the failure visible.
-      return;
+    _failed = true;
+    if (_reloadLeft(_RELOADS, _MAX_RELOADS)) {
+      _done = true;
+      window.location.reload();
+    } else if (ev.target.tagName === 'SCRIPT') {
+      _done = true;
+      _giveUp();
     }
-    _done = true;
-    window.location.reload();
   }
   window.addEventListener('error', _reloadOnAssetLoadError, true);
 
@@ -96,16 +94,16 @@
   const _STALL_MS = 60000;
   const _MAX_STALLS = 2;
   let _stall = null;
-  // Whether this document may reload for its stalled asset; a reload
-  // that it may is counted here.
-  function _stallReloadLeft() {
+  // Whether this document may reload once more by the count under
+  // *key*; a reload that it may is counted here.
+  function _reloadLeft(key, max) {
     try {
-      const stalls = Number(sessionStorage.getItem(_STALLS)) || 0;
-      if (stalls >= _MAX_STALLS) return false;
-      sessionStorage.setItem(_STALLS, String(stalls + 1));
+      const count = Number(sessionStorage.getItem(key)) || 0;
+      if (count >= max) return false;
+      sessionStorage.setItem(key, String(count + 1));
       return true;
     } catch (_e) {
-      // As above: no storage, no loop guard.
+      // No storage means no loop guard: no reload.
       return false;
     }
   }
@@ -134,7 +132,7 @@
   function _reloadOnStall() {
     if (_done) return;
     _done = true;
-    if (_stallReloadLeft()) window.location.reload();
+    if (_reloadLeft(_STALLS, _MAX_STALLS)) window.location.reload();
     else _giveUp();
   }
   // Every asset that arrives (its load event, which stops at the
@@ -149,6 +147,7 @@
     clearTimeout(_stall);
     try {
       sessionStorage.removeItem(_STALLS);
+      if (!_failed) sessionStorage.removeItem(_RELOADS);
     } catch (_e) {}
   });
   _awaitAsset();

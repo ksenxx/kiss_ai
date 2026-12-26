@@ -20,25 +20,19 @@ temp directory.
 from __future__ import annotations
 
 import json
-import shutil
 import sqlite3
-import tempfile
+from collections.abc import Iterator
 from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.server import agent_state
 from kiss.server.commands import sea_commands_event
 from kiss.server.server import AgentServer
-from kiss.tests.agents.sorcar.test_steer_inputs import (
-    _input_history,
-    _redirect,
-    _restore,
-    _set_task_timestamp,
-)
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.test_steer_inputs import _input_history, _set_task_timestamp
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 def _store_blob_task(task_id: str, text: bytes) -> None:
@@ -50,20 +44,19 @@ def _store_blob_task(task_id: str, text: bytes) -> None:
 class TestBlobTaskTexts:
     """A BLOB row is read back as text, like every other row."""
 
-    def setup_method(self) -> None:
-        self.tmp = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmp)
-        plain_id, _chat = th._add_task("fix the login bug in the portal")
-        _set_task_timestamp(plain_id, 1000.0)
-        self.blob_id, _chat = th._add_task("placeholder")
-        _set_task_timestamp(self.blob_id, 1001.0)
-        _store_blob_task(self.blob_id, b"/ask about the parser \xff\xfe")
-        th._record_steer_input("fix the typo")
-
-    def teardown_method(self) -> None:
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _history(self, tmp_path: Path) -> Iterator[None]:
+        saved = redirect_db(tmp_path / ".kiss")
+        try:
+            plain_id, _chat = th._add_task("fix the login bug in the portal")
+            _set_task_timestamp(plain_id, 1000.0)
+            self.blob_id, _chat = th._add_task("placeholder")
+            _set_task_timestamp(self.blob_id, 1001.0)
+            _store_blob_task(self.blob_id, b"/ask about the parser \xff\xfe")
+            th._record_steer_input("fix the typo")
+            yield
+        finally:
+            restore_db(saved)
 
     def test_arrow_up_history_decodes_the_blob(self) -> None:
         history = _input_history()
@@ -104,21 +97,19 @@ class TestBlobTaskTexts:
 class TestInputHistoryCommandIsAnswered:
     """The daemon's ``getInputHistory`` is answered with the BLOB row in place."""
 
-    def setup_method(self) -> None:
-        self.tmp = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmp)
-        task_id, _chat = th._add_task("placeholder")
-        _store_blob_task(task_id, b"fix the login bug in the portal")
-        self.server = AgentServer()
-        self.server.work_dir = self.tmp
-        self.events: list[dict[str, Any]] = []
-        self.server.printer.broadcast = self._capture  # type: ignore[method-assign]
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _server(self, tmp_path: Path) -> Iterator[None]:
+        saved = redirect_db(tmp_path / ".kiss")
+        try:
+            task_id, _chat = th._add_task("placeholder")
+            _store_blob_task(task_id, b"fix the login bug in the portal")
+            self.server = AgentServer()
+            self.server.work_dir = str(tmp_path)
+            self.events: list[dict[str, Any]] = []
+            self.server.printer.broadcast = self._capture  # type: ignore[method-assign]
+            yield
+        finally:
+            restore_db(saved)
 
     def _capture(self, event: dict[str, Any]) -> None:
         """Stand in for the printer: keep the JSON the clients would get."""

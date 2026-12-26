@@ -3,17 +3,23 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-/* global require, console, process */
+/* global require */
 'use strict';
 
 const assert = require('assert');
 const {makePage, send, stubRaf} = require('./simplify2_harness');
+const {makeRunner} = require('./ui_antipattern_harness');
+const {setInput} = require('./attachment_helpers');
 
-function setInput(win, text) {
-  const inp = win.document.getElementById('task-input');
-  inp.value = text;
-  inp.setSelectionRange(text.length, text.length);
-  return inp;
+// The runner closes the pages a test built when it has ended.
+const windows = [];
+const {test, report} = makeRunner({windows});
+
+/** A chat page with its animation frames stubbed, closed after the test. */
+function openPage() {
+  const page = makePage({beforeScripts: stubRaf});
+  windows.push(page.win);
+  return page;
 }
 
 function pickerDisplay(win) {
@@ -26,7 +32,7 @@ const FILES = [
 ];
 
 function testLateFilesEventWithoutAtContextStaysHidden() {
-  const {win} = makePage({beforeScripts: stubRaf});
+  const {win} = openPage();
   setInput(win, 'fix the bug');
 
   send(win, {type: 'files', files: FILES});
@@ -40,7 +46,7 @@ function testLateFilesEventWithoutAtContextStaysHidden() {
 }
 
 function testStalePrefixFilesEventIgnored() {
-  const {win} = makePage({beforeScripts: stubRaf});
+  const {win} = openPage();
   setInput(win, '@util');
 
   send(win, {type: 'files', prefix: 'u', files: FILES});
@@ -53,7 +59,7 @@ function testStalePrefixFilesEventIgnored() {
 }
 
 function testMatchingPrefixFilesEventRenders() {
-  const {win} = makePage({beforeScripts: stubRaf});
+  const {win} = openPage();
   setInput(win, '@util');
 
   send(win, {type: 'files', prefix: 'util', files: FILES});
@@ -68,7 +74,7 @@ function testMatchingPrefixFilesEventRenders() {
 }
 
 function testPrefixlessFilesEventStillRendersWithAtContext() {
-  const {win} = makePage({beforeScripts: stubRaf});
+  const {win} = openPage();
   setInput(win, '@ut');
 
   send(win, {type: 'files', files: FILES});
@@ -87,7 +93,7 @@ function testPrefixlessFilesEventStillRendersWithAtContext() {
 // new workspace asks again for it, so the picker never lists the old
 // workspace's files under the new one.
 function testFilesReplyForTheOldWorkspaceIsDroppedAndTheQueryReissued() {
-  const {win, posted} = makePage({beforeScripts: stubRaf});
+  const {win, posted} = openPage();
   send(win, {type: 'workDirChanged', workDir: '/old-project'});
   const inp = setInput(win, '@ut');
   inp.dispatchEvent(new win.Event('input', {bubbles: true}));
@@ -136,7 +142,7 @@ function testFilesReplyForTheOldWorkspaceIsDroppedAndTheQueryReissued() {
 // one for a directory the tab does not browse), and renders the reply
 // stamped with the directory it browses now.
 function testMentionTypedBeforeTheConfigArrivedIsAskedAgain() {
-  const {win, posted} = makePage({beforeScripts: stubRaf});
+  const {win, posted} = openPage();
   const inp = setInput(win, '@ut');
   inp.dispatchEvent(new win.Event('input', {bubbles: true}));
   const asked = posted.filter(m => m.type === 'getFiles');
@@ -158,14 +164,14 @@ function testMentionTypedBeforeTheConfigArrivedIsAskedAgain() {
 // A reply without a workDir stamp (a machine running an older daemon)
 // still renders, as a prefix-less one does.
 function testUnstampedFilesReplyStillRenders() {
-  const {win} = makePage({beforeScripts: stubRaf});
+  const {win} = openPage();
   send(win, {type: 'workDirChanged', workDir: '/new-project'});
   setInput(win, '@ut');
   send(win, {type: 'files', prefix: 'ut', files: FILES});
   assert.strictEqual(pickerDisplay(win), 'block');
 }
 
-const tests = [
+for (const t of [
   testLateFilesEventWithoutAtContextStaysHidden,
   testStalePrefixFilesEventIgnored,
   testMatchingPrefixFilesEventRenders,
@@ -173,21 +179,7 @@ const tests = [
   testFilesReplyForTheOldWorkspaceIsDroppedAndTheQueryReissued,
   testMentionTypedBeforeTheConfigArrivedIsAskedAgain,
   testUnstampedFilesReplyStillRenders,
-];
-
-let failed = 0;
-for (const t of tests) {
-  try {
-    t();
-    console.log('PASS', t.name);
-  } catch (err) {
-    failed += 1;
-    console.error('FAIL', t.name);
-    console.error(err && err.stack ? err.stack : err);
-  }
+]) {
+  test(t.name, t);
 }
-if (failed) {
-  console.error(failed + ' test(s) failed');
-  process.exit(1);
-}
-console.log('All tests passed');
+report('bughunt6_files_stale');

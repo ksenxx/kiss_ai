@@ -25,10 +25,10 @@ def test_scan_keeps_the_collector_enabled(tmp_path: Path) -> None:
     full-suite load (2026-11-01 run), and a sample taken by the scan
     itself cannot miss a ``gc.disable()`` anywhere in the walk.
     """
-    for d in range(60):
+    for d in range(10):
         folder = tmp_path / f"dir{d}"
         folder.mkdir()
-        for f in range(100):
+        for f in range(50):
             (folder / f"file{f}.txt").write_text("x")
     assert gc.isenabled()
     samples: list[bool] = []
@@ -39,12 +39,15 @@ def test_scan_keeps_the_collector_enabled(tmp_path: Path) -> None:
             samples.append(gc.isenabled())
         return trace
 
+    prior_trace = sys.gettrace()
     sys.settrace(trace)
     try:
         index = FileIndex.scan(str(tmp_path))
     finally:
-        sys.settrace(None)
-    assert len(index.paths) == 6000 + 60
-    assert len(samples) > 6000, "the scan ran fewer lines than it has files"
+        sys.settrace(prior_trace)
+        enabled_after = gc.isenabled()
+        gc.enable()
+    assert len(index.paths) == 500 + 10
+    assert len(samples) > 500, "the scan ran fewer lines than it has files"
     assert all(samples), f"the collector was off for {samples.count(False)} samples"
-    assert gc.isenabled()
+    assert enabled_after

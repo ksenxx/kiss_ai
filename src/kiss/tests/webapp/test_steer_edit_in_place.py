@@ -22,8 +22,9 @@ from typing import Any
 import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
+from kiss.tests.conftest import wait_two_frames
 from kiss.tests.webapp.test_chat_follows_beside_content_tab import _PLAIN, _replay
-from kiss.tests.webapp.test_sticky_task_prompt import _FRAMES, _open
+from kiss.tests.webapp.test_sticky_task_prompt import _load
 
 _HEIGHT = 800
 _TEXTS = {
@@ -58,8 +59,9 @@ _SENT = "() => window.__postedMessages.filter(m => m.type === 'editSteerMessage'
 def _waiting(browser: Browser, width: int, texts: list[str]) -> tuple[Page, str]:
     """Open the app ``width`` px wide on a running task that ``texts``, typed into it,
     wait for; return the page and its tab's id."""
-    page, _ = _open(browser)
-    page.set_viewport_size({"width": width, "height": _HEIGHT})
+    context = browser.new_context(has_touch=True, viewport={"width": width, "height": _HEIGHT})
+    page = context.new_page()
+    _load(page)
     tab: str = page.evaluate("() => window._testApi.getActiveTabId()")
     page.evaluate(_PLAIN, {"type": "status", "running": True, "attached": True, "tabId": tab})
     page.evaluate(_PLAIN, _replay(tab, []))
@@ -71,7 +73,7 @@ def _waiting(browser: Browser, width: int, texts: list[str]) -> tuple[Page, str]
 
 def _look(page: Page) -> dict[str, dict[str, Any]]:
     """Let two frames pass and return what ``_LOOK`` sees of each message of ``_TEXTS``."""
-    page.evaluate(_FRAMES)
+    wait_two_frames(page)
     return dict(zip(_TEXTS, page.evaluate(_LOOK)))
 
 
@@ -123,13 +125,13 @@ def test_the_keyboard_stays_with_the_editor_until_the_daemon_answers() -> None:
         page.keyboard.press("Tab")
         assert "steer-edit-save" in page.evaluate(_FOCUSED)
         page.keyboard.press("Space")
-        page.evaluate(_FRAMES)
+        wait_two_frames(page)
         assert page.evaluate(_FOCUSED) == "steer-edit-input"
         sent = page.evaluate(_SENT)
         assert (sent["promptIds"], sent["text"]) == (["p-0"], "mind the tests, please")
         # The daemon's answer to this edit closes the editor: the keyboard is on Edit.
         page.evaluate(_PLAIN, {**sent, "type": "steer_edited", "steer": True, "tabId": tab})
-        page.evaluate(_FRAMES)
+        wait_two_frames(page)
         assert page.locator("#output .steer-edit-box").count() == 0
         assert page.locator("#output .user-msg .task-panel-text").inner_text() == sent["text"]
         assert "steer-edit" in page.evaluate(_FOCUSED).split()

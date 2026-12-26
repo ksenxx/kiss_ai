@@ -32,17 +32,16 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
+import time
 import unittest
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from functools import partial
 from pathlib import Path
-from typing import IO
 
 import pytest
 from websockets.asyncio.server import ServerConnection
 
-from kiss.tests.conftest import find_free_port
+from kiss.tests.conftest import find_free_port, is_root
 from kiss.tests.local_ws import fake_daemon
 from kiss.tests.scripts.test_deferred_restart_e2e import LOCK_HOLDER, _wait
 from kiss.tests.scripts.test_install_app_script import extract_block
@@ -53,14 +52,10 @@ from kiss.tests.scripts.test_install_update_lock import (
     STUB_GIT,
     STUB_UNAME,
     WHITELISTED_TOOLS,
-    _alive,
     _seed_project,
 )
 from kiss.tests.test_install_runtime_setup import (
-    _busy_handler,
-    _busy_handler_naming,
-    _idle_handler,
-    _idle_handler_naming,
+    _tasks_handler,
     as_process,
     python_of_line,
 )
@@ -92,7 +87,7 @@ def app_python_range() -> str:
     """``APP_PYTHON_RANGE`` as bash reads it from the ``kiss-platform`` block of ``install.sh``."""
     return subprocess.run(
         ["bash", "-c", extract_block("kiss-platform") + '\nprintf %s "$APP_PYTHON_RANGE"'],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=30,
     ).stdout
 
 
@@ -101,14 +96,23 @@ KISS_WEB = """\
 echo "$$" >> "$KISS_TEST_MARK_DIR/daemon"
 echo "KISS_HOME=$KISS_HOME APP=$0 PWD=$(pwd -P)" >> "$KISS_TEST_MARK_DIR/daemon-start"
 echo "${_KISS_DEFERRED_UPDATE-unset}" >> "$KISS_TEST_MARK_DIR/daemon-env"
-printf '{"url":"ws://127.0.0.1:1/","token":"t"}' > "$KISS_HOME/sorcar-local.json"
 exec "$(dirname "$0")/python" -c 'import os, socket, time
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("127.0.0.1", int(os.environ["KISS_WEB_PORT"])))
 s.listen()
-time.sleep(60)'
+with open(os.environ["KISS_HOME"] + "/sorcar-local.json", "w") as endpoint:
+    endpoint.write("{\\"url\\":\\"ws://127.0.0.1:1/\\",\\"token\\":\\"t\\"}")
+marks, deadline = os.environ["KISS_TEST_MARK_DIR"], time.monotonic() + 60
+while os.path.isdir(marks) and not os.path.exists(marks + "/stop"):
+    if time.monotonic() > deadline:
+        break
+    time.sleep(0.05)'
 """
+"""The stand-in daemon: it publishes its endpoint once it listens, as kiss-web
+does, so a port taken by another process fails the start instead of passing
+for it; it runs until the test's ``stop`` mark, its folder's removal or a
+minute, so no test signals a pid that may have been handed to a stranger."""
 
 LATE_TEE = """\
 #!/bin/bash
@@ -116,12 +120,6 @@ sleep 1
 exec /usr/bin/tee "$@"
 """
 """A ``tee`` that starts late: what a run says arrives after the run has ended."""
-
-
-def _collect(stream: IO[bytes], said: list[bytes]) -> None:
-    """Append to *said* what *stream* says, as it comes, until the stream ends."""
-    while chunk := os.read(stream.fileno(), 65536):
-        said.append(chunk)
 
 
 class RestartOnlyTest(unittest.TestCase):
@@ -169,7 +167,6 @@ class RestartOnlyTest(unittest.TestCase):
             "PATH": f"{stubs}:{tools}",
             "HOME": str(self.home),
             "KISS_HOME": str(self.kiss_home),
-            "KISS_WEB_PORT": str(find_free_port()),
             "KISS_WEB_START_TIMEOUT": "20",
             "KISS_TEST_MARK_DIR": str(self.marks),
             "KISS_TEST_RELEASE": str(self.tmp / "release"),
@@ -180,11 +177,7 @@ class RestartOnlyTest(unittest.TestCase):
         (self.tmp / "release2").touch()
 
     def tearDown(self) -> None:
-        daemon = self.marks / "daemon"
-        if daemon.exists():
-            for pid in daemon.read_text().split():
-                if _alive(int(pid)):
-                    os.kill(int(pid), signal.SIGKILL)
+        (self.marks / "stop").touch()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _marks(self, name: str) -> list[str]:
@@ -200,16 +193,8 @@ class RestartOnlyTest(unittest.TestCase):
         (legacy / "src" / "kiss").mkdir(parents=True)
         (legacy / "src" / "kiss" / "old.pyc").write_bytes(b"")
 
-        proc = subprocess.run(
-            ["bash", str(self.project / "install.sh"), "--restart-only", "--non-interactive"],
-            cwd=self.workdir,
-            env=self.env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        out = proc.stdout + proc.stderr
+        proc = self._install("--restart-only", dev=False)
+        out = proc.stdout
 
         self.assertEqual(proc.returncode, 0, out)
         self.assertIn(f">>> Restarting kiss-web onto the app in {self.app}...", out)
@@ -237,6 +222,10 @@ class RestartOnlyTest(unittest.TestCase):
         self.assertEqual(
             problems.read_text(), "WARNING: a hook of the deferred run failed\n",
         )
+        # The run is of a daemon from before ``--dev`` existed, which names no kind of
+        # install: the tree it is made from stays.
+        self.assertNotIn("Deleting the source code", out)
+        self.assertTrue((self.project / "install.sh").exists())
         install_log = (self.home / ".kiss" / "install.log").read_text()
         self.assertIn("Restarting kiss-web onto the app", install_log)
 
@@ -248,16 +237,8 @@ class RestartOnlyTest(unittest.TestCase):
         for name, body in (("uv", STUB_UV), ("cloudflared", STUB_CLOUDFLARED)):
             (stubs / name).write_text(body)
             (stubs / name).chmod(0o755)
-        proc = subprocess.run(
-            ["bash", str(self.project / "install.sh"), "--non-interactive"],
-            cwd=self.workdir,
-            env={**self.env, "KISS_SKIP_LAUNCH": "1", "KISS_TEST_PYTHON": sys.executable},
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        out = proc.stdout + proc.stderr
+        proc = self._install(env={"KISS_SKIP_LAUNCH": "1", "KISS_TEST_PYTHON": sys.executable})
+        out = proc.stdout
         self.assertEqual(proc.returncode, 0, out)
         self.assertIn(f">>> [1/5] Copying KISS Sorcar to {self.app}...", out)
         self.assertNotIn("earlier run's problem", problems.read_text() if problems.exists() else "")
@@ -281,43 +262,59 @@ class RestartOnlyTest(unittest.TestCase):
 
     def _install(
         self, *args: str, env: dict[str, str] | None = None, script: Path | None = None,
-        cwd: Path | None = None, unlock: Path | None = None,
+        cwd: Path | None = None, unlock: Path | None = None, dev: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         """Run *script* (the seeded checkout's ``install.sh``) with *args*, from the work dir.
 
+        The install is a developer's (``--dev``), which keeps the checkout,
+        unless *args* name the other kind: the last of the two counts.
+        Without *dev* the run names no kind, as the ``--restart-only`` run
+        that a daemon starts.
         ``stdout`` of the result holds both streams, read to their end: the
         run's ``tee`` may write the last of them after the run has ended.
         With *unlock*, another install holds the update lock until that file
-        exists: it is made once the run says that it waits for the lock.
+        exists: it is made once the run says that it waits for the lock, and
+        on every way out.
+
+        Each run gets a port leased for it, which the daemon it starts binds
+        well within the lease.  The run leads a process group of its own
+        (``_KISS_NEW_SESSION`` skips the re-exec into a session of the
+        installer's making), so a run that does not end in time is killed
+        with every process of it, none left to hold the lock or write into
+        the fixture the test removes.
         """
-        run = subprocess.Popen(
-            ["bash", str(script or self.project / "install.sh"), *args, "--non-interactive"],
+        with subprocess.Popen(
+            ["bash", str(script or self.project / "install.sh"), "--non-interactive",
+             *(("--dev",) if dev else ()), *args],
             cwd=cwd or self.workdir,
-            env={**self.env, **(env or {})},
+            env={
+                **self.env, "KISS_WEB_PORT": str(find_free_port()), "_KISS_NEW_SESSION": "1",
+                **(env or {}),
+            },
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-        )
-        assert run.stdout is not None
-        said: list[bytes] = []
-        reader = threading.Thread(target=_collect, args=(run.stdout, said), daemon=True)
-        reader.start()
-        try:
-            if unlock is not None:
-                _wait(
-                    lambda: b"Waiting for the KISS update" in b"".join(said)
-                    or run.poll() is not None,
-                    "the run to wait for the update lock",
-                )
-                unlock.touch()
-            run.wait(180)
-            reader.join(60)
-        finally:
-            run.kill()
-            run.wait()
-        self.assertFalse(reader.is_alive(), "the output of the run did not end")
-        run.stdout.close()
-        return subprocess.CompletedProcess(run.args, run.returncode, b"".join(said).decode(), "")
+            start_new_session=True,
+        ) as run:
+            deadline = time.monotonic() + 240
+            try:
+                while unlock is not None and not unlock.exists():
+                    try:
+                        said = run.communicate(timeout=0.2)[0]
+                        break
+                    except subprocess.TimeoutExpired as running:
+                        if b"Waiting for the KISS update" in (running.output or b""):
+                            unlock.touch()
+                        self.assertLess(time.monotonic(), deadline, "the run to wait for the lock")
+                else:
+                    said = run.communicate(timeout=deadline - time.monotonic())[0]
+            finally:
+                # Killed first, so the wait of ``Popen.__exit__`` ends even if the touch fails.
+                if run.returncode is None:  # Not reaped: its pid still names its group.
+                    os.killpg(run.pid, signal.SIGKILL)
+                if unlock is not None:
+                    unlock.touch()
+        return subprocess.CompletedProcess(run.args, run.wait(), said.decode(), "")
 
     async def _install_beside(
         self,
@@ -344,6 +341,50 @@ class RestartOnlyTest(unittest.TestCase):
             return await asyncio.to_thread(
                 self._install, *args, env=env, script=script, unlock=unlock,
             )
+
+    def test_a_customers_install_leaves_the_deleting_to_the_restart_it_defers(self) -> None:
+        """kiss-web runs tasks: its later ``--restart-only`` run is made from this tree.
+
+        The tree stays, with the file that has that run delete it.  A tree
+        that the file cannot be written to stays for the user to delete.
+        """
+        shutil.rmtree(self.project / ".git")  # The git of this harness answers nothing.
+        stubs = Path(self.env["PATH"].split(":")[0])
+        for name, body in (("uv", STUB_UV), ("cloudflared", STUB_CLOUDFLARED)):
+            (stubs / name).write_text(body)
+            (stubs / name).chmod(0o755)
+        # The stand-in daemon writes no URL file: the run does not wait for one.
+        self.env.update(KISS_TEST_PYTHON=sys.executable, KISS_WEB_START_TIMEOUT="0",
+                        KISS_WEBAPP_WAIT_SECS="0")
+        record = self.kiss_home / ".kiss-web.restart-pending"
+        busy = {self.kiss_home / "sorcar-local.json": partial(_tasks_handler, 1, record)}
+        mark = self.project / ".remove-after-restart"
+        stays = (
+            f"The source code in {self.project} stays until kiss-web is restarted; that restart"
+            " deletes it."
+        )
+        left = (
+            f"WARNING: the source code in {self.project} is not deleted when kiss-web is"
+            " restarted. Delete it yourself then."
+        )
+        for writable in (True,) if is_root() else (False, True):
+            self.project.chmod(0o755 if writable else 0o555)
+            deferred = asyncio.run(self._install_beside(busy, "--customer"))
+            out = deferred.stdout
+            self.assertEqual(deferred.returncode, 0, out)
+            self.assertIn("restart deferred: kiss-web restarts itself onto this build", out)
+            self.assertNotIn("Deleting the source code", out)
+            self.assertEqual((mark.exists(), stays in out, left in out),
+                             (writable, writable, not writable), out)
+            self.assertTrue((self.project / "install.sh").exists())
+
+        # The daemon's run, as kiss.server.deferred_restart starts it: it names no kind.
+        done = self._install("--restart-only", dev=False)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn(">>> Deleting the source code...", done.stdout)
+        self.assertIn(f"   Deleted {self.project}\n", done.stdout)
+        self.assertFalse(self.project.exists())
+        self.assertEqual(len(self._marks("daemon-start")), 1, done.stdout)
 
     def _syncs(self) -> list[str]:
         """The ``uv sync`` calls made so far, each as ``<project environment> sync <arguments>``."""
@@ -383,7 +424,7 @@ class RestartOnlyTest(unittest.TestCase):
         self.assertEqual(
             shlex.split(script.read_text().splitlines()[-1]),
             ["exec", "$BASH", str(self.project / "install.sh"), "--non-interactive",
-             "--deferred-update=$PPID"],
+             "--deferred-update=$PPID", "--dev"],
         )
         return script
 
@@ -399,12 +440,12 @@ class RestartOnlyTest(unittest.TestCase):
         record = self.kiss_home / ".kiss-web.restart-pending"
         endpoint = self.kiss_home / "sorcar-local.json"
         # A variable of the caller's shell does not make a run the daemon's own.
-        for handler, env in (
-            (_busy_handler_naming, {}),
-            (_idle_handler_naming, {"_KISS_DEFERRED_UPDATE": str(os.getpid())}),
+        for tasks, env in (
+            (1, {}),
+            (0, {"_KISS_DEFERRED_UPDATE": str(os.getpid())}),
         ):
             handed = asyncio.run(
-                self._install_beside({endpoint: partial(handler, record)}, env=env),
+                self._install_beside({endpoint: partial(_tasks_handler, tasks, record)}, env=env),
             )
             out = handed.stdout + handed.stderr
             self.assertEqual(handed.returncode, 0, out)
@@ -429,7 +470,7 @@ class RestartOnlyTest(unittest.TestCase):
         hook.chmod(0o755)
         self._app_on_an_old_python_line(other / "other")
         record = other / ".kiss-web.restart-pending"
-        daemon = {other / "sorcar-local.json": partial(_idle_handler_naming, record)}
+        daemon = {other / "sorcar-local.json": partial(_tasks_handler, 0, record)}
         handed = asyncio.run(self._install_beside(daemon))
         out = handed.stdout + handed.stderr
         self.assertEqual(handed.returncode, 0, out)
@@ -461,11 +502,12 @@ class RestartOnlyTest(unittest.TestCase):
         })
         stock = self.home / ".kiss"
         stock.mkdir()
-        busy, idle = partial(_busy_handler_naming, record), partial(_idle_handler_naming, record)
+        busy, idle = partial(_tasks_handler, 1, record), partial(_tasks_handler, 0, record)
+        old_busy, old_idle = partial(_tasks_handler, 1, None), partial(_tasks_handler, 0, None)
         cases: tuple[tuple[str, dict[Path, Callable[[ServerConnection], Awaitable[None]]],
                            dict[str, str], str], ...] = (
-            ("a busy daemon from before deferred restarts", {endpoint: _busy_handler}, {}, ""),
-            ("an idle one: it names no file either", {endpoint: _idle_handler}, {}, ""),
+            ("a busy daemon from before deferred restarts", {endpoint: old_busy}, {}, ""),
+            ("an idle one: it names no file either", {endpoint: old_idle}, {}, ""),
             ("a run told to leave the busy daemon alone", {endpoint: busy},
              {"KISS_SKIP_LAUNCH": "1"}, ""),
             ("a run told to leave the idle daemon alone", {endpoint: idle},
@@ -591,7 +633,7 @@ class RestartOnlyTest(unittest.TestCase):
         self._app_on_an_old_python_line()
         record = self.kiss_home / ".kiss-web.restart-pending"
         endpoint = self.kiss_home / "sorcar-local.json"
-        daemon = {endpoint: partial(_idle_handler_naming, record)}
+        daemon = {endpoint: partial(_tasks_handler, 0, record)}
         handed = asyncio.run(self._install_beside(daemon))
         self.assertEqual(handed.returncode, 0, handed.stdout + handed.stderr)
         script = self._assert_handed_over(record)
@@ -602,7 +644,7 @@ class RestartOnlyTest(unittest.TestCase):
         # The daemon was restarted since it started the run, and the new one runs a task: it
         # holds no task back for this run, which leaves the update to it as any other would.
         again = asyncio.run(self._install_beside(
-            {endpoint: partial(_busy_handler_naming, record)}, "--restart-only", script=script,
+            {endpoint: partial(_tasks_handler, 1, record)}, "--restart-only", script=script,
             strangers=[endpoint],
         ))
         self.assertEqual(again.returncode, 0, again.stdout)
@@ -620,7 +662,7 @@ class RestartOnlyTest(unittest.TestCase):
         holder = subprocess.Popen(
             [sys.executable, "-c", LOCK_HOLDER, str(lock), str(locked), str(unlock)],
         )
-        self.addCleanup(holder.wait)
+        self.addCleanup(holder.wait, 10)
         self.addCleanup(holder.kill)
         _wait(locked.exists, "the update lock to be taken")
         (self.marks / "staging-fails").touch()
@@ -658,6 +700,8 @@ class RestartOnlyTest(unittest.TestCase):
         self.assertEqual(list(self.kiss_home.glob(".python-staging*")), [])
         self.assertFalse(script.exists())
         # The daemon is started from the new app; nobody is at a terminal.
+        # Up: its endpoint, written once it listens, is newer than the run's launch.
+        self.assertIn("kiss-web is up", out)
         self.assertEqual(len(self._marks("daemon-start")), 1)
         self.assertEqual(self._marks("daemon-env"), ["unset"])
         for step in ("Opening the webapp", "Waiting for the kiss-web daemon",
@@ -684,6 +728,7 @@ class RestartOnlyTest(unittest.TestCase):
         self.assertIn(f">>> Restarting kiss-web onto the app in {self.app}...", out)
         self.assertNotIn("[1/5]", out)
         self.assertEqual(self._syncs(), [], out)
+        self.assertIn("kiss-web is up", out)
         self.assertEqual(len(self._marks("daemon-start")), 1, out)
         # The restarted daemon finds the update of the other home still on record.
         self.assertEqual(record.read_text(), others_update)

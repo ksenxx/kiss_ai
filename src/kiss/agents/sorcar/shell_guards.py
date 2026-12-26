@@ -3365,29 +3365,21 @@ def _no_cdpath() -> str:
     return ""
 
 
-class _TextGuard:
-    """The destructive-command guard of one work directory, asked like a compiled pattern."""
+def destructive_text_guard(command: str, workdir: str) -> str | None:
+    """Apply :func:`destructive_command_guard` to *command*'s text alone.
 
-    def __init__(self, workdir: str) -> None:
-        self.workdir = workdir
-
-    def search(self, command: str) -> str | None:
-        """Return the refusal of *command* (see :func:`destructive_command_guard`), or ``None``.
-
-        By the command's text alone: no filesystem is asked.
-        """
-        return destructive_command_guard(
-            command, self.workdir or None, _is_directory, _as_written, _no_cdpath)
-
-
-def destructive_pattern(workdir: str) -> _TextGuard:
-    """Return the destructive-command guard for *workdir*, for callers that only have the text.
+    For callers that only have the text: no filesystem is asked.
 
     Args:
+        command: The shell command line.
         workdir: The working directory whose deletion must be refused
             (``""`` protects the root and the home directory only).
+
+    Returns:
+        The refusal message, or ``None`` when the command may run.
     """
-    return _TextGuard(workdir)
+    return destructive_command_guard(
+        command, workdir or None, _is_directory, _as_written, _no_cdpath)
 
 
 def lift_install_timeout(command: str, timeout_seconds: float) -> float:

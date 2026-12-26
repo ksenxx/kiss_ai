@@ -54,7 +54,7 @@ from typing import Any
 
 from kiss.agents.sorcar import http_deadline
 from kiss.core import pqc
-from kiss.core.config import machine_home
+from kiss.core.config import machine_path
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.utils import atomic_write_text
 
@@ -101,7 +101,7 @@ _UNREADABLE = Pin(b"", "")
 
 def pins_path() -> Path:
     """Return where the relays' keys are pinned: ``$KISS_HOME/relay/relay-keys.json``."""
-    return machine_home() / "relay" / "relay-keys.json"
+    return machine_path("relay", "relay-keys.json")
 
 
 def pinned(relay: str) -> Pin | None:

@@ -2,50 +2,23 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Tests that ``update_models.py`` never auto-adds GPT ``-pro`` or ``-codex`` variants.
+"""Tests that ``update_models.py`` never auto-adds GPT ``-codex`` variants.
 
-GPT ``-pro`` variants (``gpt-5-pro``, ``gpt-5.5-pro``, ...) reject the
-``reasoning_effort`` parameter and are billed at premium rates we don't want
-to surface as suggested defaults. GPT ``-codex`` variants (``gpt-5-codex``,
-``gpt-5.1-codex-max``, ...) are intended to be driven through the Codex CLI
-backend, not the bare Chat Completions API. In both cases we want the
-auto-discovery flow in ``compute_changes`` / ``_add_codex_candidates`` to
-silently skip those names so they are never appended to ``model_info.py``.
+GPT ``-codex`` variants (``gpt-5-codex``, ``gpt-5.1-codex-max``, ...) are
+intended to be driven through the Codex CLI backend, not the bare Chat
+Completions API, so the auto-discovery flow in ``compute_changes`` /
+``_add_codex_candidates`` silently skips them.  The positive controls check
+that neither this filter nor the ``-pro`` one (whose cases live in
+``test_update_models_exclude_openai_pro.py``) drops a plain GPT name or a
+non-GPT name that merely contains ``-pro``.
 
 These tests drive the production ``compute_changes`` and
 ``_add_codex_candidates`` functions end-to-end with synthetic vendor
 payloads, then assert on the resulting ``new_models`` list — the same list
-that ``apply_updates_to_file`` would otherwise write into ``model_info.py``.
+that ``apply_updates_to_file`` would otherwise write into ``MODEL_INFO.json``.
 """
 
-from kiss.scripts.update_models import (
-    _add_codex_candidates,
-    compute_changes,
-    find_deprecated_models,
-)
-
-
-def _empty_current() -> dict[str, dict]:
-    """A current MODEL_INFO snapshot with no relevant entries, so every probed
-    name flows through the new-model path in ``compute_changes``.
-    """
-    return {}
-
-
-def test_openai_gpt_pro_is_not_added_as_new_model() -> None:
-    """``gpt-5-pro`` returned by the OpenAI list must not be proposed as new."""
-    openai = {
-        "gpt-5-pro": {"source": "openai"},
-        "gpt-5-pro-2025-10-06": {"source": "openai"},
-        "gpt-5.5-pro": {"source": "openai"},
-        "gpt-5.5-pro-2026-04-23": {"source": "openai"},
-    }
-    _, new_models = compute_changes(_empty_current(), {}, {}, {}, openai)
-    names = {m["name"] for m in new_models}
-    assert "gpt-5-pro" not in names
-    assert "gpt-5-pro-2025-10-06" not in names
-    assert "gpt-5.5-pro" not in names
-    assert "gpt-5.5-pro-2026-04-23" not in names
+from kiss.scripts.update_models import _add_codex_candidates, compute_changes
 
 
 def test_openai_gpt_codex_is_not_added_as_new_model() -> None:
@@ -57,31 +30,9 @@ def test_openai_gpt_codex_is_not_added_as_new_model() -> None:
         "gpt-5.1-codex-mini": {"source": "openai"},
         "gpt-5.3-codex": {"source": "openai"},
     }
-    _, new_models = compute_changes(_empty_current(), {}, {}, {}, openai)
+    _, new_models = compute_changes({}, {}, {}, {}, openai)
     names = {m["name"] for m in new_models}
     assert names.isdisjoint(set(openai))
-
-
-def test_openrouter_openai_gpt_pro_passthrough_is_not_added() -> None:
-    """OpenRouter passthroughs to ``gpt-*-pro`` must not be proposed as new."""
-    openrouter = {
-        "openrouter/openai/gpt-5-pro": {
-            "context_length": 400000,
-            "input_price_per_1M": 15.0,
-            "output_price_per_1M": 120.0,
-            "source": "openrouter",
-        },
-        "openrouter/openai/gpt-5.5-pro": {
-            "context_length": 1050000,
-            "input_price_per_1M": 30.0,
-            "output_price_per_1M": 180.0,
-            "source": "openrouter",
-        },
-    }
-    _, new_models = compute_changes(_empty_current(), openrouter, {}, {}, {})
-    names = {m["name"] for m in new_models}
-    assert "openrouter/openai/gpt-5-pro" not in names
-    assert "openrouter/openai/gpt-5.5-pro" not in names
 
 
 def test_openrouter_openai_gpt_codex_passthrough_is_not_added() -> None:
@@ -106,7 +57,7 @@ def test_openrouter_openai_gpt_codex_passthrough_is_not_added() -> None:
             "source": "openrouter",
         },
     }
-    _, new_models = compute_changes(_empty_current(), openrouter, {}, {}, {})
+    _, new_models = compute_changes({}, openrouter, {}, {}, {})
     names = {m["name"] for m in new_models}
     assert names.isdisjoint(set(openrouter))
 
@@ -122,7 +73,7 @@ def test_normal_gpt_model_is_still_added() -> None:
             "source": "openrouter",
         },
     }
-    _, new_models = compute_changes(_empty_current(), openrouter, {}, {}, openai)
+    _, new_models = compute_changes({}, openrouter, {}, {}, openai)
     names = {m["name"] for m in new_models}
     assert "gpt-99" in names
     assert "openrouter/openai/gpt-99" in names
@@ -141,17 +92,9 @@ def test_non_gpt_pro_models_are_unaffected() -> None:
             "source": "openrouter",
         },
     }
-    _, new_models = compute_changes(_empty_current(), openrouter, {}, {}, {})
+    _, new_models = compute_changes({}, openrouter, {}, {}, {})
     names = {m["name"] for m in new_models}
     assert "openrouter/acme/super-pro" in names
-
-
-def test_add_codex_candidates_skips_pro_slug() -> None:
-    """The Codex CLI ``models.json`` may list ``gpt-*-pro`` slugs; we must skip them."""
-    current: dict[str, dict] = {}
-    new_models: list[dict] = []
-    _add_codex_candidates({"gpt-5.5-pro", "gpt-5.4-pro"}, current, {}, new_models)
-    assert new_models == []
 
 
 def test_add_codex_candidates_skips_codex_slug() -> None:
@@ -176,30 +119,3 @@ def test_add_codex_candidates_keeps_normal_gpt_slug() -> None:
     _add_codex_candidates({"gpt-5.5", "gpt-5.4-mini"}, current, {}, new_models)
     names = {m["name"] for m in new_models}
     assert names == {"codex/gpt-5.5", "codex/gpt-5.4-mini"}
-
-
-def test_existing_gpt_pro_entry_is_flagged_deprecated() -> None:
-    """A GPT pro entry already in ``MODEL_INFO`` is removed on the next run,
-    even while OpenRouter still lists it: pro models are never kept.
-    """
-    current = {
-        "openrouter/openai/gpt-5-pro": {
-            "context_length": 400000,
-            "input_price_per_1M": 15.0,
-            "output_price_per_1M": 120.0,
-            "fc": True,
-            "emb": False,
-            "gen": True,
-            "thinking": None,
-        },
-    }
-    openrouter = {
-        "openrouter/openai/gpt-5-pro": {
-            "context_length": 400000,
-            "input_price_per_1M": 16.0,
-            "output_price_per_1M": 125.0,
-            "source": "openrouter",
-        },
-    }
-    deprecated = find_deprecated_models(current, openrouter, {}, {}, {})
-    assert deprecated == [{"name": "openrouter/openai/gpt-5-pro", "reason": "excluded model"}]

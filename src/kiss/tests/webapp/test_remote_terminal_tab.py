@@ -26,8 +26,10 @@ developer's own shell and rc files.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sys
+import threading
 import time
 
 import pytest
@@ -49,8 +51,13 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _bash_without_dotfiles(tmp_path_factory: pytest.TempPathFactory):
-    """Every shell the in-process daemon spawns is a dotfile-free bash."""
+def bash_without_dotfiles(tmp_path_factory: pytest.TempPathFactory):
+    """Every shell the in-process daemon spawns is a dotfile-free bash
+    with a home and history of its own (also imported, for its terminal
+    tiles, by ``test_sidebar_footer_strip.py``)."""
+    if sys.platform == "win32":  # no pty, no POSIX wrapper
+        yield
+        return
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("SHELL", str(hermetic_shell(tmp_path_factory.mktemp("shell"))))
         yield
@@ -73,12 +80,19 @@ def browser():
 
 @pytest.fixture(autouse=True)
 def no_leftover_shells(harness: ExplorerHarness):
-    """A page a failed test left behind keeps its shells for the grace
-    period; hang them up so every test starts from zero shells.
+    """A closed page keeps its shells for the grace period; hang them
+    up before and after every test so each starts from zero shells and
+    none outlives the module.
 
     Tab by tab, not with ``shutdown``: a service shut down starts no
     more shells, and the tests share the module's daemon.
     """
+    _hang_up_all(harness)
+    yield
+    _hang_up_all(harness)
+
+
+def _hang_up_all(harness: ExplorerHarness) -> None:
     terminals = harness.server._agent_server.terminals
     with terminals._lock:
         leftover = list(terminals._sessions)
@@ -87,27 +101,32 @@ def no_leftover_shells(harness: ExplorerHarness):
     deadline = time.monotonic() + 5.0
     while session_count(terminals) and time.monotonic() < deadline:
         time.sleep(0.05)
-    yield
 
 
 def _open_page(browser, harness: ExplorerHarness):
     context = browser.new_context(
         ignore_https_errors=True, viewport={"width": 1300, "height": 800},
     )
-    page = context.new_page()
-    for attempt in range(3):
-        goto_retrying_network_change(page, harness.base_url + "/")
-        try:
-            page.wait_for_selector("#task-input", state="visible", timeout=30000)
-            break
-        except PlaywrightTimeoutError:
-            if attempt == 2:
-                raise
-    page.wait_for_function(
-        "document.getElementById('meta-workdir').textContent.length > 1",
-        timeout=30000,
-    )
-    _dismiss_toasts(page)
+    try:
+        page = context.new_page()
+        for attempt in range(3):
+            goto_retrying_network_change(page, harness.base_url + "/")
+            try:
+                page.wait_for_selector("#task-input", state="visible", timeout=30000)
+                break
+            except PlaywrightTimeoutError:
+                if attempt == 2:
+                    raise
+        page.wait_for_function(
+            "document.getElementById('meta-workdir').textContent.length > 1",
+            timeout=30000,
+        )
+        _dismiss_toasts(page)
+    except BaseException:
+        # The caller gets no context to close: a live page left on the
+        # module's browser would keep acting on the shared daemon.
+        context.close()
+        raise
     return context, page
 
 
@@ -154,6 +173,18 @@ def _wait_for_output(page, needle: str, timeout: int = 20000) -> str:
     return _screen(page)
 
 
+def _wait_for_match(page, pattern: str) -> str:
+    """Wait until the screen matches the regex *pattern* and return its
+    first group (a ``$$`` expansion, which the pty's echo of the typed
+    command never contains)."""
+    page.wait_for_function(
+        "p => new RegExp(p).test(" + _SCREEN_TEXT + ")", arg=pattern, timeout=20000,
+    )
+    match = re.search(pattern, _screen(page))
+    assert match is not None
+    return match.group(1)
+
+
 def _unwrapped(text: str) -> str:
     """*text* without line breaks: a path longer than the pane's columns
     (a macOS ``/private/var/folders/...`` temp dir in a 60-column pane)
@@ -174,8 +205,8 @@ def _sessions(harness: ExplorerHarness) -> int:
 
 
 def _wait_sessions(harness: ExplorerHarness, want: int, timeout: float = 15) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if _sessions(harness) == want:
             return
         time.sleep(0.05)
@@ -192,34 +223,39 @@ def _go_offline(context, page, harness: ExplorerHarness) -> None:
     """Take the page's network down and have the daemon close its socket;
     return once the page shows the reconnect banner (it heard of the
     drop).  Offline first, so the reconnect cannot land before whatever
-    the test types while the page is down."""
+    the test types while the page is down.
+
+    The daemon's loop is held from before the page goes offline until
+    the Close frame is written, so the daemon sends the page nothing in
+    between.  Chromium's emulated offline holds back a data frame that
+    arrives on an open WebSocket, and every frame behind it: a frame
+    the daemon sent after the page went offline (the ``appsStatus``
+    answer to the page's start-up request, which a background task
+    takes seconds to build; the shell's next prompt; a heartbeat) kept
+    the Close frame from the page for as long as it was offline, and
+    the banner never showed (full-suite run of 2026-12-22)."""
     server = harness.server
+    held = threading.Event()
+    offline = threading.Event()
 
     async def _drop() -> None:
+        held.set()
+        offline.wait()  # blocks the daemon's loop, on purpose
         for ws in list(server._printer._remote_clients):
             await ws.close()
 
-    context.set_offline(True)
-    harness.run(_drop())
+    dropped = asyncio.run_coroutine_threadsafe(_drop(), harness.loop)
+    try:
+        assert held.wait(60), "the daemon's loop did not run the drop"
+        context.set_offline(True)
+    finally:
+        offline.set()
+    dropped.result(60)
     page.wait_for_function(
         "document.getElementById('kiss-server-loading')"
         ".classList.contains('kiss-server-loading--banner')",
         timeout=20000,
     )
-
-
-def _back_online(context, harness: ExplorerHarness) -> None:
-    """Restore the page's network and wait until the daemon has exactly
-    one open remote client again (the reconnect's ``ready`` re-opens the
-    tab's shell on that connection)."""
-    context.set_offline(False)
-    server = harness.server
-    deadline = time.time() + 20
-    while time.time() < deadline and not (
-        server._printer._remote_clients
-        and all(w.state.name == "OPEN" for w in server._printer._remote_clients)
-    ):
-        time.sleep(0.05)
 
 
 def test_terminal_tile_opens_a_shell_in_the_work_dir(browser, harness):
@@ -266,6 +302,8 @@ def test_shell_starts_in_the_workspace_the_page_browses(browser, harness):
     page at another folder, a new terminal starts there (and the daemon's own folder is
     restored afterwards for the module's other tests)."""
     context, page = _open_page(browser, harness)
+    # The restore covers the pick itself: the daemon may have persisted
+    # it before one of _set_work_dir's own waits fails.
     try:
         _set_work_dir(page, str(harness.plain_dir))
         _open_terminal(page)
@@ -275,6 +313,28 @@ def test_shell_starts_in_the_workspace_the_page_browses(browser, harness):
         assert str(harness.work_dir) not in text
         _close_active_tab(page)
         _wait_sessions(harness, 0)
+    finally:
+        _restore_work_dir(browser, harness, context, page)
+
+
+def _restore_work_dir(browser, harness: ExplorerHarness, context, page) -> None:
+    """Give the chat back the harness's work dir and close *context*.
+
+    The pick lives in the daemon's tab registry, so closing the context
+    does not undo it.  When *page* can no longer make the pick (a
+    timeout, a lost page), a fresh page, which adopts the same chat,
+    makes it instead."""
+    try:
+        _set_work_dir(page, str(harness.work_dir))
+        restored = True
+    except Exception:  # the page is unusable: retry on a fresh one below
+        restored = False
+    finally:
+        context.close()
+    if restored:
+        return
+    context, page = _open_page(browser, harness)
+    try:
         _set_work_dir(page, str(harness.work_dir))
     finally:
         context.close()
@@ -290,39 +350,167 @@ def test_resizing_the_window_resizes_the_pty(browser, harness):
             int(x) for x in re.findall(r"(?m)^(\d+) (\d+)$", _screen(page))[-1]
         )
         page.set_viewport_size({"width": 900, "height": 500})
-        page.wait_for_timeout(600)
-        page.keyboard.type("stty size\n")
-        _wait_for_sizes(page, 2)
-        rows2, cols2 = (
-            int(x) for x in re.findall(r"(?m)^(\d+) (\d+)$", _screen(page))[-1]
+        # The resize reaches the pty asynchronously (ResizeObserver,
+        # debounced fit, WebSocket frame): the shell polls its size until
+        # it changes (20 s of sleeps at most, more on a loaded machine)
+        # and then prints it behind a marker (the first answer may have
+        # scrolled out of the smaller screen); the wait outlasts that loop
+        # so a slow resize fails on the size check, not on a wait racing it.
+        page.keyboard.type(
+            f'for i in $(seq 200); do [ "$(stty size)" != "{rows} {cols}" ] && break;'
+            ' sleep 0.1; done; echo "pty-size=$(stty size)"\n'
         )
-        assert rows2 < rows and cols2 < cols
+        pattern = r"pty-size=(\d+) (\d+)"
+        try:
+            page.wait_for_function(
+                "p => new RegExp(p).test(" + _SCREEN_TEXT + ")",
+                arg=pattern, timeout=60000,
+            )
+        except PlaywrightTimeoutError as exc:
+            raise AssertionError(f"no resized size on screen:\n{_screen(page)}") from exc
+        match = re.search(pattern, _screen(page))
+        assert match is not None
+        rows2, cols2 = int(match.group(1)), int(match.group(2))
+        assert rows2 < rows and cols2 < cols, (rows, cols, rows2, cols2)
         _close_active_tab(page)
         _wait_sessions(harness, 0)
     finally:
         context.close()
 
 
+# The shown tab's "Loading the terminal..." line is drawn and its fade
+# in has ended.
+_LINE_SETTLED_JS = """(() => {
+  const line = document.querySelector('.terminal-loading');
+  return line && line.offsetWidth && !line.parentElement.getAnimations().length;
+})()"""
+
+# Start recording, as ``window.gaveWay``, what that line does in the
+# task that puts the terminal, or the note that it could not load, into
+# its surface: whether it is on its way out, whether a fade runs on it,
+# how far its box is from where it stood, and the top of what came.
+_WATCH_LINE_LEAVE_JS = """() => {
+  const line = document.querySelector('.terminal-loading');
+  const stood = line.getBoundingClientRect();
+  new MutationObserver(() => {
+    const came = document.querySelector('.terminal-surface > :is(.xterm, .terminal-load-error)');
+    if (!came || window.gaveWay) return;
+    const box = line.getBoundingClientRect();
+    window.gaveWay = [
+      'leaving' in line.dataset, line.getAnimations().length > 0,
+      [box.x - stood.x, box.y - stood.y, box.width - stood.width, box.height - stood.height],
+      came.getBoundingClientRect().top,
+    ];
+  }).observe(document, {childList: true, subtree: true});
+}"""
+
+
+def test_a_slow_xterm_download_says_that_the_terminal_is_loading(browser, harness):
+    """While xterm.js downloads, the tab is not an empty box: once the
+    download has taken 300 ms it says "Loading the terminal..." as a
+    note of the page.  When the terminal is there the line fades out
+    where it stood, over the terminal that fades in with its room taken
+    at once (the line went in one frame, before the terminal showed)."""
+    context, page = _open_page(browser, harness)
+    held: list = []  # the download, kept waiting until the line was seen
+    context.route("**/lib/xterm.js", lambda route: held.append(route))
+    try:
+        _show_view(page, "launcher")
+        page.click("#terminal-btn")
+        line = page.locator(".terminal-tab-view .terminal-loading")
+        line.wait_for(timeout=30000)
+        assert line.inner_text() == "Loading the terminal\u2026"
+        assert line.evaluate(
+            "l => getComputedStyle(l).color !== getComputedStyle(l.parentElement).color"
+        ), "the line is drawn in the ink of running text, not as a note"
+        page.wait_for_function(_LINE_SETTLED_JS)
+        page.evaluate(_WATCH_LINE_LEAVE_JS)
+        held[0].continue_()
+        came = page.locator(_XTERM + ", .terminal-load-error")
+        came.wait_for(timeout=60000)
+        line.wait_for(state="detached")
+        top = came.evaluate("c => c.getBoundingClientRect().top")
+        assert page.evaluate("window.gaveWay") == [True, True, [0, 0, 0, 0], top]
+    finally:
+        context.close()
+
+
+def test_a_failed_download_blends_into_its_note_and_leaves_a_closed_tab_alone(browser, harness):
+    """xterm.js cannot be downloaded.  In a tab that says "Loading the
+    terminal..." the line fades out where it stood, over the note of
+    the failure that fades in with its room taken at once (the line
+    went in one frame and the note came on an empty tab).  A tab that
+    was closed before the downloads failed is left as it was (the note
+    was written into it)."""
+    context, page = _open_page(browser, harness)
+    held: list = []  # the downloads both tabs wait for
+    context.route("**/npm/@xterm/**", lambda route: held.append(route))
+    try:
+        for _ in range(2):
+            _show_view(page, "launcher")
+            page.click("#terminal-btn")
+        page.wait_for_function("document.querySelectorAll('.terminal-loading').length === 2")
+        page.evaluate("window.shut = [...document.querySelectorAll('.terminal-surface')].at(-1)")
+        _close_active_tab(page)
+        page.locator("#content-tab-list .chat-tab").first.click()
+        page.wait_for_function(_LINE_SETTLED_JS)
+        page.evaluate(_WATCH_LINE_LEAVE_JS)
+        for route in held:
+            route.abort()
+        note = page.locator(".terminal-tab-view .terminal-load-error")
+        note.wait_for(timeout=30000)
+        page.locator(".terminal-loading").wait_for(state="detached")
+        top = note.evaluate("n => n.getBoundingClientRect().top")
+        seen = page.evaluate("[window.gaveWay, window.shut.isConnected, window.shut.textContent]")
+        assert seen == [[True, True, [0, 0, 0, 0], top], False, "Loading the terminal\u2026"]
+    finally:
+        context.close()
+
+
+# Start recording, as ``window.cameWith``, how many fades ran on a
+# terminal's surface in the task that put its xterm into it.
+_WATCH_XTERMS_JS = """() => {
+  window.cameWith = [];
+  new MutationObserver(records => {
+    for (const record of records) for (const node of record.addedNodes) {
+      if (node.nodeType === 1 && node.matches('.terminal-surface > .xterm')) {
+        window.cameWith.push(node.parentElement.getAnimations().length);
+      }
+    }
+  }).observe(document, {childList: true, subtree: true});
+}"""
+
+
 def test_second_terminal_gets_its_own_tab_and_shell(browser, harness):
     context, page = _open_page(browser, harness)
     try:
+        page.evaluate(_WATCH_XTERMS_JS)
         _open_terminal(page)
-        page.keyboard.type("echo first-shell-$$\n")
-        _wait_for_output(page, "first-shell-")
+        page.keyboard.type("echo first-shell-pid=$$\n")
+        first_pid = _wait_for_match(page, r"first-shell-pid=(\d+)")
+        # xterm arrives a moment after its tab: the terminal fades in
+        # and nothing of the fade stays; where motion is unwanted it is
+        # there at once.
+        page.wait_for_function(
+            "!document.querySelector('.terminal-surface').getAnimations().length"
+        )
+        page.emulate_media(reduced_motion="reduce")
         _open_terminal(page)
+        page.emulate_media(reduced_motion="no-preference")
+        assert page.evaluate("window.cameWith") == [1, 0]
         _wait_sessions(harness, 2)
         titles = page.locator("#content-tab-list .chat-tab").all_inner_texts()
         assert any(t.strip().endswith("Terminal 2") or "Terminal 2" in t for t in titles)
-        page.keyboard.type("echo second-shell-$$\n")
-        text = _wait_for_output(page, "second-shell-")
-        assert "first-shell-" not in text
-        # Back to the first tab: its screen is intact and still typeable.
-        # Content tabs: "Terminal", "Terminal 2" (the chat is not on
-        # that row).
+        page.keyboard.type("echo second-shell-pid=$$\n")
+        assert _wait_for_match(page, r"second-shell-pid=(\d+)") != first_pid
+        assert "first-shell-" not in _screen(page)
+        # Back to the first tab: its screen is intact and its own shell
+        # still answers.  Content tabs: "Terminal", "Terminal 2" (the
+        # chat is not on that row).
         page.locator("#content-tab-list .chat-tab").nth(0).click()
         page.wait_for_function(f"({_SCREEN_TEXT}).includes('first-shell-')")
-        page.keyboard.type("echo again-here\n")
-        _wait_for_output(page, "again-here")
+        page.keyboard.type("echo again-pid=$$\n")
+        assert _wait_for_match(page, r"again-pid=(\d+)") == first_pid
         # Closing one tab leaves the other shell running.
         _close_active_tab(page)
         _wait_sessions(harness, 1)
@@ -371,7 +559,8 @@ def test_dropped_websocket_reattaches_the_same_shell(browser, harness):
         _wait_for_output(page, "set-alive-")
         _go_offline(context, page, harness)
         page.keyboard.type("echo typed-$KEEP\n")
-        _back_online(context, harness)
+        # The re-attached shell's answer below proves the reconnect.
+        context.set_offline(False)
         _wait_for_output(page, "typed-alive-")
         page.keyboard.type("echo still-$KEEP\n")
         text = _wait_for_output(page, "still-alive-")
@@ -411,7 +600,7 @@ def test_enter_during_an_outage_starts_a_shell_that_runs_the_command_typed_for_i
         page.wait_for_timeout(300)
         # Offline: the daemon has heard nothing of the Enter or the command.
         assert _sessions(harness) == 0
-        _back_online(context, harness)
+        context.set_offline(False)
         _wait_for_output(page, "reborn-42")
         page.keyboard.type("echo then-$((1+1))\n")
         text = _wait_for_output(page, "then-2")
@@ -444,14 +633,26 @@ def test_theme_switch_recolours_the_terminal(browser, harness):
         context.close()
 
 
-def test_closing_the_page_hangs_the_shell_up_after_the_grace_period(
-    browser, harness, monkeypatch,
-):
-    from kiss.server import terminal_tab
+def test_closing_the_page_keeps_the_shell_for_the_grace_period(browser, harness):
+    """A closed page does not hang its shell up at once: the shell is
+    detached with the real ``GRACE_SECONDS`` timer armed.  The expiry
+    itself is covered by ``test_terminal_tab_service.py``;
+    ``no_leftover_shells`` hangs this shell up."""
+    from kiss.server.terminal_tab import GRACE_SECONDS
 
-    monkeypatch.setattr(terminal_tab, "GRACE_SECONDS", 0.5)
+    terminals = harness.server._agent_server.terminals
     context, page = _open_page(browser, harness)
-    _open_terminal(page)
-    assert _sessions(harness) == 1
-    context.close()
-    _wait_sessions(harness, 0, timeout=20)
+    try:
+        _open_terminal(page)
+        assert _sessions(harness) == 1
+    finally:
+        context.close()
+    deadline = time.monotonic() + 20
+    while True:  # until the daemon hears of the closed socket
+        with terminals._lock:
+            timers = [s.grace_timer for s in terminals._sessions.values()]
+        if (timers and timers[0] is not None) or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
+    assert len(timers) == 1 and timers[0] is not None, timers
+    assert timers[0].interval == GRACE_SECONDS and timers[0].is_alive()

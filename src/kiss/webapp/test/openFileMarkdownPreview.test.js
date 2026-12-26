@@ -25,40 +25,14 @@
 
 const assert = require('assert');
 const {
-  makePage,
   send,
   waitFor,
   activeFrameDoc,
-  stubMonaco,
   persistedDrafts,
   flushMicrotasks,
 } = require('./simplify2_harness.js');
 const {contentTabs} = require('./subagent_tab_helpers');
-
-function pageWithMarkedAndMonaco() {
-  let created = [];
-  const page = makePage({
-    extraScripts: ['marked.min.js'],
-    beforeScripts: win => {
-      created = stubMonaco(win);
-    },
-  });
-  return Object.assign(page, {created});
-}
-
-// The user clicks a link in the chat, so the chat is on screen when
-// the daemon's reply lands.
-function openFile(win, tabId, filePath, content) {
-  win._testApi.switchToTab(tabId);
-  send(win, {
-    type: 'fileContent',
-    path: filePath,
-    name: filePath.split('/').pop(),
-    tabId,
-    content,
-    version: '1:1',
-  });
-}
+const {pageWithMonaco, openFile} = require('./file_link_helpers');
 
 function assertMarkdownPreview(win, heading, label) {
   const doc = activeFrameDoc(win);
@@ -74,7 +48,7 @@ function assertMarkdownPreview(win, heading, label) {
 }
 
 async function main() {
-  const page = pageWithMarkedAndMonaco();
+  const page = pageWithMonaco(['marked.min.js']);
   const {win, created, posted} = page;
   const tabId = win._testApi.getActiveTabId();
   send(win, {type: 'configData', config: {work_dir: '/ws/proj'}, apiKeys: {}});

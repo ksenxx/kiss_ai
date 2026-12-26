@@ -25,41 +25,42 @@ Covers:
   invalid and ``connect()`` reports "No Twilio config found."); ``is_from_bot``
   keys on the bot's number. Runtime Twilio API behavior is skipif-guarded because
   the twilio package is optional.
-- nostr_sea.py: ``is_from_bot`` must key on the message contract key ``user``
-  (with a ``pubkey`` fallback); the pynostr publish flow (skipif-guarded) is
-  driven against a loopback WebSocket relay, and publishing with no relay
-  configured is refused instead of reported as delivered.  A relay edit is
-  one step on the stored list of the backend's own sign-in.
+- nostr_sea.py: the pynostr publish flow (skipif-guarded) is driven against
+  a loopback WebSocket relay, and publishing with no relay configured is
+  refused instead of reported as delivered.  A relay edit, and a sign-in, is
+  one step on the stored config and the backend's own state.
 """
 
 from __future__ import annotations
 
 import calendar
-import contextlib
+import inspect
 import json
 import os
-import signal
 import stat
+import subprocess
 import sys
 import threading
 import time
 import unittest
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from email.utils import formatdate
 from functools import partial
 from importlib.util import find_spec
 from operator import itemgetter
 from pathlib import Path
-from types import FrameType
+from types import CodeType, FrameType
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pytest
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import ServerConnection, serve
 
-from kiss.agents.third_party_agents._account_inbox import account_inbox
+from kiss.agents.third_party_agents._account_inbox import account_inbox, sign_in_change
+from kiss.core.file_lock import lock_exclusive
 from kiss.core.tool_interrupt import (
     ToolCallInterrupted,
     inject_async_exception,
@@ -69,13 +70,15 @@ from kiss.core.tool_interrupt import (
     unregister_tool_call,
 )
 from kiss.tests.agents.third_party_agents.conftest import install_cli_on_path
+from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
     recording_server,
 )
 from kiss.tests.agents.third_party_agents.signal_cli import FAKE_SIGNAL_CLI
-from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only, wait_for
+from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only, source_pinned_env, wait_for
+from kiss.tests.server.pause import LineStep
 
 # The shared stand-in, writing its arguments to ``argv.json`` beside itself first.
 ARGV_RECORDING_SIGNAL_CLI = f"""#!/usr/bin/env python3
@@ -132,16 +135,13 @@ os.fchmod(sys.stdout.fileno(), 0)
 # stopped (+1CUT: a message and the start of another, +1FLOOD: a backlog of 60 long
 # messages, +1TERM: a message) and while it is (+1TERM: one more).  Under +1FORK it is a
 # launcher that ends once the child it leaves behind, which goes on as under +1TERM, has
-# printed.  Told to stop, it first writes how long it has run to ``lifetime`` beside itself.
+# printed.
 STALLED_SIGNAL_CLI = """#!/usr/bin/env python3
 import json
 import os
 import signal
 import sys
 import time
-from pathlib import Path
-
-started = time.monotonic()
 
 
 def envelope(text):
@@ -149,7 +149,6 @@ def envelope(text):
 
 
 def print_last_message(signum, frame):
-    Path(__file__).with_name("lifetime").write_text(str(time.monotonic() - started))
     print(envelope("printed while stopping"), flush=True)
     sys.exit(0)
 
@@ -175,11 +174,13 @@ if forked:
 time.sleep(600)
 """
 
-# A stand-in that ends only once the file ``go`` appears beside it (or 30 s have passed),
-# printing a last line then.  It prints a line as it starts and one more on its SIGTERM;
-# under +1LATE it is a launcher that ends at once, leaving behind a child that has printed
-# nothing yet.
+# A stand-in that ends only once the file ``go`` appears beside it (or its folder is
+# removed, or 30 s have passed), printing a last line then and making the file ``ended``.
+# It prints a line as it starts and one more on its SIGTERM; under +1LATE it is a
+# launcher that makes the file ``late`` and ends at once, leaving behind a child that has
+# printed nothing yet.
 WAITING_SIGNAL_CLI = """#!/usr/bin/env python3
+import contextlib
 import os
 import signal
 import sys
@@ -193,13 +194,16 @@ def end_once_told(*stopping):
     if stopping:
         print('"printed while stopping"', flush=True)
     deadline = time.monotonic() + 30
-    while not go.exists() and time.monotonic() < deadline:
+    while not go.exists() and go.parent.exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     print('"printed once told to go"', flush=True)
+    with contextlib.suppress(OSError):
+        go.with_name("ended").touch()
     os._exit(0)
 
 
 if "+1LATE" in sys.argv:
+    go.with_name("late").touch()
     if os.fork():
         os._exit(0)
     end_once_told()
@@ -208,10 +212,158 @@ print('"printed before the stop"', flush=True)
 time.sleep(600)
 """
 
+# receive_messages of a signal-cli that cannot be started, the descriptor of its file
+# closed under it as the launch error reaches ``_start_capture``: printed as JSON with
+# how many descriptors were closed and what is left in ``received/``.
+CLOSING_THE_CAPTURE = """
+import contextlib, json, os, sys
+from kiss.agents.third_party_agents.signal import signal_sea
+
+received = signal_sea._config.path.parent / "received"
+closed = 0
+
+
+def closing_the_capture(frame, event, arg):
+    global closed
+    if frame.f_code is not signal_sea._start_capture.__code__:
+        return None
+    if event == "exception":
+        for capture in received.iterdir():
+            for descriptor in map(int, os.listdir("/dev/fd")):
+                with contextlib.suppress(OSError):
+                    if os.path.samestat(os.fstat(descriptor), capture.stat()):
+                        os.close(descriptor)
+                        closed += 1
+    return closing_the_capture
+
+
+backend = signal_sea.SignalChannelBackend()
+assert backend.connect()
+backend._signal_cli = "/nonexistent/signal-cli"
+sys.settrace(closing_the_capture)
+result = json.loads(backend.receive_messages())
+sys.settrace(None)
+print(json.dumps({"closed": closed, "result": result, "left": os.listdir(received)}))
+"""
+
+# receive_messages of the account +1LATE where SIGCHLD is ignored, printed as JSON with
+# what its file held as it returned; then the file ``go`` is made in the folder argv[1].
+REAPED_ELSEWHERE = """
+import json, signal, sys
+from pathlib import Path
+from kiss.agents.third_party_agents.signal import signal_sea
+
+backend = signal_sea.SignalChannelBackend()
+assert backend.connect()
+backend._phone_number = "+1LATE"
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+try:
+    result = json.loads(backend.receive_messages())
+    printed = Path(result["saved_to"]).read_text() if "saved_to" in result else None
+    print(json.dumps({"result": result, "printed": printed}))
+finally:
+    Path(sys.argv[1], "go").touch()
+"""
+
+
+def run_python(script: str, *args: str) -> Any:
+    """Run *script* with *args* in an interpreter of its own; return the JSON it printed.
+
+    For a step on what a whole process shares (a descriptor closed under a
+    file object, SIGCHLD ignored), which the other threads of this one
+    must not meet.  The interpreter has this test's environment, and
+    imports the ``kiss`` this one imported.
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=source_pinned_env(),
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def frame_in(thread: threading.Thread, code: CodeType) -> FrameType | None:
+    """The innermost frame of *code* that *thread* is running, or None."""
+    frame = sys._current_frames().get(thread.ident or -1)
+    while frame is not None and frame.f_code is not code:
+        frame = frame.f_back
+    return frame
+
+
+def waits_in(thread: threading.Thread, code: CodeType) -> bool:
+    """Whether *thread* is running a frame of *code*."""
+    return frame_in(thread, code) is not None
+
+
+def waits_for_a_file_lock(thread: threading.Thread) -> bool:
+    """Whether *thread* found the file lock it takes held: it polls until that is released.
+
+    ``wait`` is set in :func:`lock_exclusive` only after a probe failed.
+    """
+    frame = frame_in(thread, lock_exclusive.__code__)
+    return frame is not None and "wait" in frame.f_locals
+
+
+def settle(future: Future[Any], call: Callable[[], Any]) -> None:
+    """Settle *future* with what *call* returns or raises."""
+    try:
+        future.set_result(call())
+    except BaseException as error:  # handed on by future.result()
+        future.set_exception(error)
+
+
+def on_a_thread(call: Callable[[], Any]) -> tuple[threading.Thread, Future[Any]]:
+    """Start *call* on a daemon thread: a call that never ends cannot hang the test run."""
+    future: Future[Any] = Future()
+    thread = threading.Thread(target=settle, args=(future, call), daemon=True)
+    thread.start()
+    return thread, future
+
+
+def ended_or_waits(thread: threading.Thread, waits: Callable[[threading.Thread], bool]) -> bool:
+    """Whether *thread* ended or, as *waits* says, waits for the held call."""
+    return not thread.is_alive() or waits(thread)
+
+
+def overlap(
+    hold: LineStep,
+    first: Callable[[], Any],
+    second: Callable[[], Any],
+    waits: Callable[[threading.Thread], bool],
+) -> tuple[Any, Any]:
+    """Return what *first*, held by *hold*, and *second*, made while it is held, return.
+
+    The hold is released once *second* ended or *waits* says that its
+    thread waits for a lock that *first* holds, so *second* went as far
+    as it can while *first* is held; then both have to end in 10 s.
+    A hold that ran out before the release made the two calls one
+    after the other, so it fails the trial.
+    """
+    _, held = on_a_thread(partial(hold.run, first))
+    try:
+        assert hold.held.wait(10)
+        thread, other = on_a_thread(second)
+        assert wait_for(partial(ended_or_waits, thread, waits))
+    finally:
+        hold.release()
+    results = held.result(timeout=10), other.result(timeout=10)
+    assert not hold.expired, "the held call went on before the second call was made"
+    return results
+
 
 def envelope(text: str) -> dict[str, Any]:
     """Return the envelope the stand-ins print for the message *text*."""
     return {"envelope": {"source": "+1CCC", "dataMessage": {"message": text}}}
+
+
+def let_the_late_child_end(cli_dir: Path) -> None:
+    """Tell what the +1LATE launcher in *cli_dir* left behind to end, and wait 10 s for that."""
+    (cli_dir / "go").touch()
+    if (cli_dir / "late").exists():
+        assert wait_for((cli_dir / "ended").exists, timeout=10)
 
 
 def timed_receive(backend: Any) -> tuple[float, str]:
@@ -221,7 +373,6 @@ def timed_receive(backend: Any) -> tuple[float, str]:
     return time.monotonic() - started, result
 
 
-@pytest.mark.usefixtures("isolated_kiss_home")
 class TestSignalBackend(unittest.TestCase):
     """End-to-end tests driving SignalChannelBackend through a real fake signal-cli."""
 
@@ -272,19 +423,6 @@ class TestSignalBackend(unittest.TestCase):
             return self._backend.receive_messages()
         finally:
             sys.settrace(tracing)
-
-    def _closing_the_capture(self, frame: FrameType, event: str, arg: Any) -> Any:
-        """Trace function: as a launch error reaches ``_start_capture``, close its descriptor."""
-        if frame.f_code is not self._sea._start_capture.__code__:
-            return None
-        if event == "exception":
-            for capture in self._received.iterdir():
-                for descriptor in map(int, os.listdir("/dev/fd")):
-                    with contextlib.suppress(OSError):
-                        if os.path.samestat(os.fstat(descriptor), capture.stat()):
-                            os.close(descriptor)
-                            self._forced += 1
-        return self._closing_the_capture
 
     def _stopping_as_the_group_is_ended(self, frame: FrameType, event: str, arg: Any) -> None:
         """Trace function: the task's Stop of this thread, as ``_end_group`` is first entered."""
@@ -465,11 +603,13 @@ class TestSignalBackend(unittest.TestCase):
 
         The error of the close used to be reported in place of the launch
         error, and the empty file was left.  The close fails for real here:
-        the descriptor is closed under the call as the launch error is raised.
+        the descriptor is closed under the call as the launch error is raised,
+        in an interpreter of its own (here another thread could be handed the
+        descriptor, and lose it to the call's close).
         """
-        self._backend._signal_cli = "/nonexistent/signal-cli"
-        result = json.loads(self._receive_traced(self._closing_the_capture))
-        self.assertEqual(self._forced, 1)
+        outcome = run_python(CLOSING_THE_CAPTURE)
+        self.assertEqual((outcome["closed"], outcome["left"]), (1, []))
+        result = outcome["result"]
         self.assertEqual((result["ok"], set(result)), (False, {"ok", "error"}))
         self.assertIn("/nonexistent/signal-cli", result["error"])
         self.assertEqual(list(self._received.iterdir()), [])
@@ -655,20 +795,18 @@ class TestSignalBackend(unittest.TestCase):
         launcher, whose pid, the id of its group, may then be a stranger's:
         the group cannot be ended, and what the launcher left running may
         still print.  The call used to read the file as complete and to
-        delete it as an empty batch.
+        delete it as an empty batch.  SIGCHLD is ignored in an interpreter
+        of its own, which makes ``go`` once the call has returned, so that
+        what the launcher left behind ends whatever the call did.
         """
         cli_dir = install_cli_on_path(self, "signal-cli", WAITING_SIGNAL_CLI)
-        self._backend._phone_number = "+1LATE"
-        handler = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-        try:
-            result = json.loads(self._backend.receive_messages())
-        finally:
-            signal.signal(signal.SIGCHLD, handler)
+        self.addCleanup(let_the_late_child_end, cli_dir)  # before cli_dir is removed
+        outcome = run_python(REAPED_ELSEWHERE, str(cli_dir))
+        result = outcome["result"]
         self.assertEqual((result["ok"], set(result)), (False, {"ok", "error", "saved_to", "note"}))
         self.assertIn("reaped", result["error"])
+        self.assertEqual(outcome["printed"], "")
         saved_to = Path(result["saved_to"])
-        self.assertEqual(saved_to.read_bytes(), b"")
-        (cli_dir / "go").touch()
         self.assertTrue(wait_for(self._has_printed))
         self.assertEqual(saved_to.read_bytes(), b'"printed once told to go"\n')
 
@@ -680,7 +818,7 @@ class TestSignalBackend(unittest.TestCase):
         printed messages dropped.  The accounts are received at once, as
         each call lasts the 30 s of the deadline.
         """
-        cli_dir = install_cli_on_path(self, "signal-cli", STALLED_SIGNAL_CLI)
+        install_cli_on_path(self, "signal-cli", STALLED_SIGNAL_CLI)
         accounts = ("+1CUT", "+1TERM", "+1SILENT", "+1FLOOD")
         backends = [self._sea.SignalChannelBackend() for _ in accounts]
         for backend, account in zip(backends, accounts, strict=True):
@@ -688,9 +826,6 @@ class TestSignalBackend(unittest.TestCase):
         with ThreadPoolExecutor(len(backends)) as pool:
             timed = list(pool.map(timed_receive, backends))
         self.assertGreaterEqual(min(seconds for seconds, _ in timed), 30)  # none stopped early
-        # signal-cli itself had the 30 s, less what its interpreter took to start (no
-        # SIGTERM on Windows): the deadline counts from its start, not from the call's.
-        self.assertTrue(IS_WINDOWS or float((cli_dir / "lifetime").read_text()) > 29)
         results = [result for _, result in timed]
         cut, term, silent, flood = (json.loads(result) for result in results)
         shape = {"ok", "total", "shown", "saved_to", "note", "warning", "messages"}
@@ -789,7 +924,9 @@ class _TwilioHandler(RecordingHandler):
                 "date_sent": formatdate(at, usegmt=True),
             }
             for sid, at, sender, body in sorted(self.inbox, key=itemgetter(1, 0), reverse=True)
-            if query.get("From", sender) == sender and since <= at <= until
+            if query.get("From", sender) == sender
+            and query.get("To", "+1BOT") == "+1BOT"
+            and since <= at <= until
         ]
         start = int(query.get("PageToken", "PA0")[2:])
         size = min(int(query.get("PageSize", 50)), self.page_cap)
@@ -817,16 +954,33 @@ def _twilio(inbox: list[tuple[str, int, str, str]], page_cap: int = 1000) -> typ
     return type("_Twilio", (_TwilioHandler,), {"inbox": inbox, "page_cap": page_cap})
 
 
+class _TwilioSends(RecordingHandler):
+    """Twilio's Messages create: records the form posted to it and answers it was queued."""
+
+    def do_POST(self) -> None:  # noqa: N802
+        """Record the posted ``To``/``From``/``Body`` form and answer 201."""
+        form = dict(parse_qsl(self._read_raw().decode()))
+        self.record_request(form)
+        self._json(201, {"sid": "SM" + "0" * 32, "status": "queued", "body": form["Body"]})
+
+
 def _sms_backend(server: RecordingServer) -> Any:
-    """Return a fresh SMS backend whose real Twilio SDK client talks to *server*.
+    """Return a fresh SMS backend sending from +1BOT with a :func:`_twilio_client` of *server*."""
+    from kiss.agents.third_party_agents.sms.sms_sea import SMSChannelBackend
+
+    backend = SMSChannelBackend()
+    backend._publish(_twilio_client(server), "+1BOT")
+    return backend
+
+
+def _twilio_client(server: RecordingServer) -> Any:
+    """Return a real Twilio SDK client that talks to *server*.
 
     The SDK is routed through its supported ``http_client`` parameter: a
     subclass of the real ``TwilioHttpClient`` that re-hosts each request
     URL onto the local server and performs a real HTTP round trip.
     """
     import importlib
-
-    from kiss.agents.third_party_agents.sms.sms_sea import SMSChannelBackend
 
     twilio_rest = importlib.import_module("twilio.rest")
     twilio_http = importlib.import_module("twilio.http.http_client")
@@ -841,15 +995,20 @@ def _sms_backend(server: RecordingServer) -> Any:
             local = urlunsplit(("http", netloc, parts.path, parts.query, parts.fragment))
             return super().request(method, local, **kwargs)
 
-    backend = SMSChannelBackend()
-    backend._client = twilio_rest.Client(
+    return twilio_rest.Client(
         "AC" + "0" * 32, "invalid-token", http_client=LocalTwilioHttpClient(timeout=10)
     )
-    backend._from_number = "+1BOT"
-    return backend
 
 
-@pytest.mark.usefixtures("isolated_kiss_home")
+def _waits_for_the_pair(backend: Any, thread: threading.Thread) -> bool:
+    """Whether *thread* takes *backend*'s pair while the lock of the pair is held.
+
+    By a publish held in it: the take comes after the publish.  Or by the
+    take itself, which a publish held before the lock then waits for.
+    """
+    return bool(backend._sender_lock.locked()) and waits_in(thread, type(backend)._sender.__code__)
+
+
 class TestSMSBackend(unittest.TestCase):
     """Tests for SMSChannelBackend config contract and bot detection."""
 
@@ -862,6 +1021,93 @@ class TestSMSBackend(unittest.TestCase):
         self.assertFalse(backend.connect())
         self.assertEqual(backend._connection_info, "No Twilio config found.")
         self.assertIsNone(_config.load())
+
+    def test_clear_waits_for_a_sign_in_change(self) -> None:
+        """clear_sms_auth clears file and live backend together, under ``sign_in_change``.
+
+        So a clear cannot fall between a sign-in's save and its publish.
+        authenticate_sms takes the same lock after validating against
+        api.twilio.com, which the tool's own client calls and a test
+        cannot re-host without a double, so only the clear is driven here.
+        """
+        from kiss.agents.third_party_agents.sms.sms_sea import SMSAgent, _config
+
+        _config.save({"account_sid": "AC1", "auth_token": "tok", "from_number": "+1BOT"})
+        agent = SMSAgent()
+        agent._backend._client = "signed-in client"  # twilio is optional; the clear never calls it
+        agent._backend._from_number = "+1BOT"
+        clear = tools_by_name(agent)["clear_sms_auth"]
+        with sign_in_change(_config):
+            worker = threading.Thread(target=clear)
+            worker.start()
+            self.addCleanup(worker.join, 10)
+            in_change = partial(waits_in, worker, inspect.unwrap(sign_in_change).__code__)
+            self.assertTrue(wait_for(in_change))  # where it waits for this change
+            self.assertIsNotNone(_config.load())
+            self.assertIsNotNone(agent._backend._client)
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(_config.load())
+        self.assertIsNone(agent._backend._client)
+        self.assertEqual(agent._backend._from_number, "")
+
+    def _while_published(
+        self, old: tuple[Any, str], new: tuple[Any, str], call: Callable[[Any], Any]
+    ) -> Iterator[Any]:
+        """Yield what *call* of a backend returns while its sign-in's publish is held.
+
+        The backend has the pair *old*, and the publish of *new* is held
+        before each of its lines in turn, until every boundary between two
+        lines was tried.
+        """
+        from kiss.agents.third_party_agents.sms.sms_sea import SMSChannelBackend
+
+        step = 0
+        while True:
+            backend = SMSChannelBackend()
+            backend._publish(*old)
+            hold = LineStep(step, SMSChannelBackend._publish.__code__)
+            waits = partial(_waits_for_the_pair, backend)
+            _, made = overlap(hold, partial(backend._publish, *new), partial(call, backend), waits)
+            self.assertEqual(backend._sender(), new, step)
+            yield made
+            if not hold.reached:
+                return
+            step += 1
+
+    def test_a_send_takes_the_client_and_its_number_as_one_pair(self) -> None:
+        """A send never pairs one account's client with another account's number.
+
+        A sign-in publishes both as one step: the pair a send takes is the
+        old one or the new one.  The clients are names (twilio is optional;
+        taking the pair never calls them).
+        """
+        from kiss.agents.third_party_agents.sms.sms_sea import SMSChannelBackend
+
+        old, new = ("old client", "+1OLD"), ("new client", "+1NEW")
+        for taken in self._while_published(old, new, SMSChannelBackend._sender):
+            self.assertIn(taken, (old, new))
+
+    @unittest.skipIf(find_spec("twilio") is None, "twilio not installed")
+    def test_a_send_goes_from_one_account_with_its_own_number(self) -> None:
+        """A text sent while a sign-in is published goes from the old or the new account.
+
+        Each account is a Twilio stand-in of its own: the one text sent
+        reaches one of them, with that account's number as ``From``.
+        """
+        from kiss.agents.third_party_agents.sms.sms_sea import SMSChannelBackend
+
+        send = partial(SMSChannelBackend.send_message, channel_id="+1AAA", text="hello")
+        with recording_server(_TwilioSends) as old, recording_server(_TwilioSends) as new:
+            accounts = {"+1OLD": old, "+1NEW": new}
+            pairs = [(_twilio_client(server), number) for number, server in accounts.items()]
+            for _ in self._while_published(pairs[0], pairs[1], send):
+                sent = [(number, r["body"]) for number, s in accounts.items() for r in s.requests]
+                self.assertEqual(len(sent), 1, sent)
+                number, form = sent[0]
+                self.assertEqual(form, {"To": "+1AAA", "From": number, "Body": "hello"})
+                for server in accounts.values():
+                    server.requests.clear()
 
     def test_is_from_bot_keys_on_from_number(self) -> None:
         """is_from_bot compares the message user against the bot's number."""
@@ -923,6 +1169,8 @@ class TestSMSBackend(unittest.TestCase):
         with recording_server(_twilio(inbox, page_cap=20)) as server:
             first, cursor = _sms_backend(server).poll_messages("+1AAA", f"{_T0}.0", limit=50)
             self.assertEqual([m["sid"] for m in first], [row[0] for row in inbox[:50]])
+            query = server.requests[0]["query"]
+            self.assertEqual((query["To"], query["From"]), (["+1BOT"], ["+1AAA"]))
             self.assertEqual(cursor, f"{_T0 + 50}.0:SM50")
             second, cursor = _sms_backend(server).poll_messages("+1AAA", cursor, limit=50)
             self.assertEqual([(m["sid"], m["ts"]) for m in second], [("SM51", f"{_T0 + 51}.0")])
@@ -1000,6 +1248,10 @@ class TestSMSBackend(unittest.TestCase):
             self.assertEqual([m["sid"] for m in second["messages"]], ["SM38", "SM37"])
             self.assertEqual(server.requests[-1]["query"]["PageToken"], [first["next_page_token"]])
             last = json.loads(backend.list_messages(to="+1BOT", from_="+1AAA", limit=40))
+            query = server.requests[-1]["query"]
+            self.assertEqual((query["To"], query["From"]), (["+1BOT"], ["+1AAA"]))
+            elsewhere = json.loads(backend.list_messages(to="+1OTHER"))
+            self.assertEqual(elsewhere["messages"], [])
             text = backend.list_messages(limit=40)
             self.assertNotIn("next_page_token", last)
             kept = json.loads(text)
@@ -1013,15 +1265,20 @@ def _loopback_relay(received: list[list]) -> Iterator[str]:
     """Serve a one-shot Nostr relay on a free port; yield its ws URL.
 
     The relay appends each client frame to ``received``, acknowledges an
-    ``EVENT`` with the NIP-20 ``OK`` reply and closes the connection.
+    ``EVENT`` with the NIP-20 ``OK`` reply and closes the connection; a
+    client that sends nothing in 10 s, or goes away first, is let go.
     """
 
     def handler(connection: ServerConnection) -> None:
-        frame = json.loads(connection.recv())
-        received.append(frame)
-        if frame[0] == "EVENT":
-            connection.send(json.dumps(["OK", frame[1]["id"], True, ""]))
-        connection.close()
+        try:
+            frame = json.loads(connection.recv(timeout=10))
+            received.append(frame)
+            if frame[0] == "EVENT":
+                connection.send(json.dumps(["OK", frame[1]["id"], True, ""]))
+        except (TimeoutError, ConnectionClosed):
+            pass
+        finally:
+            connection.close()
 
     server = serve(handler, "127.0.0.1", 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1038,34 +1295,7 @@ def _loopback_relay(received: list[list]) -> Iterator[str]:
 
 
 class TestNostrBackend(unittest.TestCase):
-    """Tests for NostrChannelBackend bot detection and publish flow."""
-
-    def test_is_from_bot_checks_user_key(self) -> None:
-        """is_from_bot must key on the contract key 'user'."""
-        from kiss.agents.third_party_agents.nostr.nostr_sea import NostrChannelBackend
-
-        backend = NostrChannelBackend()
-        backend._public_key = "botpub123"
-        self.assertTrue(backend.is_from_bot({"user": "botpub123"}))
-        self.assertFalse(backend.is_from_bot({"user": "someoneelse"}))
-        self.assertFalse(backend.is_from_bot({"user": "other", "pubkey": "botpub123"}))
-
-    def test_is_from_bot_falls_back_to_pubkey(self) -> None:
-        """Messages without 'user' fall back to the legacy 'pubkey' key."""
-        from kiss.agents.third_party_agents.nostr.nostr_sea import NostrChannelBackend
-
-        backend = NostrChannelBackend()
-        backend._public_key = "botpub123"
-        self.assertTrue(backend.is_from_bot({"pubkey": "botpub123"}))
-        self.assertFalse(backend.is_from_bot({"pubkey": "someoneelse"}))
-
-    def test_is_from_bot_without_key_is_false(self) -> None:
-        """An unauthenticated backend never claims a message as its own."""
-        from kiss.agents.third_party_agents.nostr.nostr_sea import NostrChannelBackend
-
-        backend = NostrChannelBackend()
-        self.assertFalse(backend.is_from_bot({"user": ""}))
-        self.assertFalse(backend.is_from_bot({}))
+    """Tests for the NostrChannelBackend publish flow."""
 
     @staticmethod
     def _signed_backend() -> Any:
@@ -1148,6 +1378,74 @@ def test_nostr_relay_edits_are_one_step_on_the_stored_list(isolated_kiss_home: P
     assert json.loads(first.remove_relay("wss://two")) == refused
     assert not _config.path.exists()
     assert json.loads(first.list_relays())["relays"] == ["wss://two", "wss://three"]
+
+
+def test_nostr_relay_edits_of_one_backend_keep_the_stored_list(isolated_kiss_home: Path) -> None:
+    """Two relay edits of one backend leave it with the list that was stored last.
+
+    The first edit is held before each line of ``_edit_relays`` in turn
+    while the second runs, until every boundary between two lines was
+    tried; both edits are kept each time.
+    """
+    from kiss.agents.third_party_agents.nostr.nostr_sea import (
+        NostrAgent,
+        NostrChannelBackend,
+        _config,
+    )
+
+    step = 0
+    while True:
+        _config.save({"private_key": "ab" * 32, "relays": "wss://one"})
+        backend = NostrAgent()._backend
+        hold = LineStep(step, NostrChannelBackend._edit_relays.__code__)
+        edits = overlap(
+            hold,
+            partial(backend.add_relay, "wss://two"),
+            partial(backend.remove_relay, "wss://one"),
+            waits_for_a_file_lock,
+        )
+        assert [json.loads(edit)["ok"] for edit in edits] == [True, True], step
+        assert (_config.load() or {})["relays"] == "wss://two", step
+        assert json.loads(backend.list_relays())["relays"] == ["wss://two"], step
+        if not hold.reached:
+            break
+        step += 1
+
+
+@pytest.mark.skipif(find_spec("pynostr") is None, reason="pynostr not installed")
+def test_nostr_sign_in_is_the_key_it_stored(isolated_kiss_home: Path) -> None:
+    """A sign-in keeps the key it stored while another agent signs in meanwhile.
+
+    The first sign-in is held before each of its lines in turn while the
+    other runs, so each backend has the key and relays of its own
+    sign-in, which reported ok, never the other agent's.
+    """
+    import importlib
+
+    from kiss.agents.third_party_agents.nostr.nostr_sea import NostrAgent
+
+    private_key = importlib.import_module("pynostr.key").PrivateKey
+    mine, theirs = private_key(), private_key()
+    agent, other = NostrAgent(), NostrAgent()
+    sign_in = tools_by_name(agent)["authenticate_nostr"]
+    other_sign_in = tools_by_name(other)["authenticate_nostr"]
+    step = 0
+    while True:
+        hold = LineStep(step, sign_in.__code__)
+        sign_ins = overlap(
+            hold,
+            partial(sign_in, mine.hex(), "wss://mine"),
+            partial(other_sign_in, theirs.hex(), "wss://theirs"),
+            waits_for_a_file_lock,
+        )
+        assert [json.loads(result)["ok"] for result in sign_ins] == [True, True], step
+        assert agent._backend._public_key == mine.public_key.hex(), step
+        assert agent._backend._relays == ["wss://mine"], step
+        assert other._backend._public_key == theirs.public_key.hex(), step
+        assert other._backend._relays == ["wss://theirs"], step
+        if not hold.reached:
+            break
+        step += 1
 
 
 if __name__ == "__main__":

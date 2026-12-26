@@ -24,12 +24,13 @@ one of ``test_mcp_oauth_login.py``.
 
 from __future__ import annotations
 
-import socket
+import socketserver
 import sys
 import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -41,21 +42,36 @@ from kiss.tests.agents.sorcar.test_mcp_oauth_login import (
     _AuthMCPServer,
     _cfg,
     _own_redirect_port,
+    _SilentHandler,
     home,
     server,
 )
 from kiss.tests.agents.sorcar.test_wave2_mcp_bugs import (
     _SERVER_SCRIPT,
     _stdio_config,
-    real_stdin,
 )
 
-__all__ = ["_own_redirect_port", "home", "real_stdin", "server"]
+__all__ = ["_own_redirect_port", "home", "server"]
 
+
+def _join_started(threads: list[threading.Thread], timeout: float = 30.0) -> None:
+    """Join those of *threads* that were started, each within *timeout* seconds."""
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join(timeout)
+
+
+# Signals that it runs (its connection is in the pool by then), then
+# leaves the handshake unanswered until the test's release file appears
+# (30 s at most).
 _SLOW_SERVER_SCRIPT = '''
+import pathlib
 import time
 
-time.sleep(3)
+pathlib.Path(%r).touch()
+deadline = time.monotonic() + 30
+while not pathlib.Path(%r).exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
 
 from mcp.server.fastmcp import FastMCP
 
@@ -78,7 +94,7 @@ if __name__ == "__main__":
 # ---------------------------------------------------------------------------
 
 
-def test_handshake_in_progress_is_not_evicted(tmp_path: Path, real_stdin: None) -> None:
+def test_handshake_in_progress_is_not_evicted(tmp_path: Path) -> None:
     """A fast connect during a slow one must not evict the slow one.
 
     Pre-fix, with the pool cap reached, ``_evict_surplus`` treated the
@@ -86,20 +102,23 @@ def test_handshake_in_progress_is_not_evicted(tmp_path: Path, real_stdin: None) 
     down, so its ``connect()`` returned ``error="evicted: ..."``.
     """
     manager = MCPManager(max_connections=1)
-    slow_cfg = _stdio_config(tmp_path, "slowsrv", _SLOW_SERVER_SCRIPT)
+    ready, release = tmp_path / "slow.ready", tmp_path / "slow.release"
+    slow_script = _SLOW_SERVER_SCRIPT % (str(ready), str(release))
+    slow_cfg = _stdio_config(tmp_path, "slowsrv", slow_script)
     fast_cfg = _stdio_config(tmp_path, "testsrv", _SERVER_SCRIPT)
     slow_conns: list[mcp_servers._Connection] = []
 
     def connect_slow() -> None:
         slow_conns.append(manager.connect(slow_cfg))
 
+    waiter = threading.Thread(target=connect_slow, daemon=True)
     try:
-        waiter = threading.Thread(target=connect_slow, daemon=True)
         waiter.start()
-        time.sleep(1.0)
+        _wait_for_files([ready])
         assert waiter.is_alive(), "the slow server must still be in its handshake"
         fast = manager.connect(fast_cfg)
         assert fast.error == "" and fast.session is not None
+        release.touch()
         waiter.join(timeout=30)
         assert not waiter.is_alive()
         slow = slow_conns[0]
@@ -108,7 +127,9 @@ def test_handshake_in_progress_is_not_evicted(tmp_path: Path, real_stdin: None) 
         assert manager.call_tool(_connection_key(slow_cfg), "ping", {}) == "pong"
         assert manager.call_tool(_connection_key(fast_cfg), "add", {"a": 1, "b": 2}) == "3"
     finally:
+        release.touch()
         manager.shutdown()
+        _join_started([waiter], timeout=10)
 
 
 # ---------------------------------------------------------------------------
@@ -116,23 +137,35 @@ def test_handshake_in_progress_is_not_evicted(tmp_path: Path, real_stdin: None) 
 # ---------------------------------------------------------------------------
 
 
-def _silent_config(name: str) -> MCPServerConfig:
-    """A real child that never speaks MCP, so its handshake never ends."""
+def _wait_for_files(paths: list[Path], timeout: float = 30.0) -> None:
+    """Wait until every one of *paths* exists, failing after *timeout* seconds."""
+    deadline = time.monotonic() + timeout
+    while not all(path.exists() for path in paths) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert all(path.exists() for path in paths), f"missing: {[p.name for p in paths]}"
+
+
+def _silent_config(name: str, started: Path) -> MCPServerConfig:
+    """A real child that touches *started* and never speaks MCP, so its handshake never ends."""
     return MCPServerConfig(
         name=name,
         transport="stdio",
         command=sys.executable,
-        args=("-c", "import time; time.sleep(120)"),
+        args=(
+            "-c",
+            "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(120)",
+            str(started),
+        ),
     )
 
 
 @pytest.mark.slow
-def test_disconnect_all_bounded_by_one_deadline_for_all_hung_servers() -> None:
+def test_disconnect_all_bounded_by_one_deadline_for_all_hung_servers(tmp_path: Path) -> None:
     """Three hung handshakes cost one wait period, not three.
 
     Pre-fix, ``disconnect_all`` waited ``_DISCONNECT_WAIT_S`` for each
-    connection in turn (about 30 s here); now the first phase shares
-    one deadline across all of them.
+    connection in turn (about 30 s here); now each of its two phases
+    shares one deadline across all of them.
     """
     manager = MCPManager()
     results: list[mcp_servers._Connection] = []
@@ -140,19 +173,25 @@ def test_disconnect_all_bounded_by_one_deadline_for_all_hung_servers() -> None:
     def do_connect(cfg: MCPServerConfig) -> None:
         results.append(manager.connect(cfg))
 
+    signals = [tmp_path / f"silent{i}.started" for i in range(3)]
     waiters = [
-        threading.Thread(target=do_connect, args=(_silent_config(f"silent{i}"),), daemon=True)
-        for i in range(3)
+        threading.Thread(
+            target=do_connect, args=(_silent_config(signal.stem, signal),), daemon=True,
+        )
+        for signal in signals
     ]
     try:
         for waiter in waiters:
             waiter.start()
-        time.sleep(2.0)
+        # A child runs only once its connection is in the pool.
+        _wait_for_files(signals)
         assert all(waiter.is_alive() for waiter in waiters)
         started = time.monotonic()
         manager.disconnect_all()
         elapsed = time.monotonic() - started
-        assert elapsed < 2 * mcp_servers._DISCONNECT_WAIT_S, (
+        # Two phases of one wait each, plus scheduling slack: well below
+        # the three sequential first-phase waits of the bug.
+        assert elapsed < 2 * mcp_servers._DISCONNECT_WAIT_S + 2.0, (
             f"disconnect_all took {elapsed:.1f}s for three hung servers: "
             "the waits were not sharing one deadline"
         )
@@ -163,6 +202,7 @@ def test_disconnect_all_bounded_by_one_deadline_for_all_hung_servers() -> None:
         assert all(conn.session is None and conn.error for conn in results)
     finally:
         manager.shutdown()
+        _join_started(waiters, timeout=10)
 
 
 # ---------------------------------------------------------------------------
@@ -209,45 +249,79 @@ def test_flow_is_done_while_the_opener_still_lingers(server: _AuthMCPServer, hom
 # ---------------------------------------------------------------------------
 
 
-class _HungHTTPServer:
-    """Accepts TCP connections and never answers, so a client's request hangs."""
+class _ObservedSilentHandler(_SilentHandler):
+    """A :class:`_SilentHandler` that sets its server's ``received`` once request bytes arrive."""
 
-    def __init__(self) -> None:
-        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._listener.bind(("127.0.0.1", 0))
-        self._listener.listen(8)
-        self._accepted: list[socket.socket] = []
-        self.url = f"http://127.0.0.1:{self._listener.getsockname()[1]}/mcp"
-        self._thread = threading.Thread(target=self._accept_forever, daemon=True)
-        self._thread.start()
-
-    def _accept_forever(self) -> None:
-        while True:
-            try:
-                conn, _ = self._listener.accept()
-            except OSError:
-                return
-            self._accepted.append(conn)
-
-    def close(self) -> None:
-        """Close the listener and every hung connection (clients then fail at once)."""
-        self._listener.close()
-        for conn in self._accepted:
-            conn.close()
-        self._thread.join(timeout=5)
+    def handle(self) -> None:
+        if self.request.recv(1):
+            self.server.received.set()  # type: ignore[attr-defined]
+        super().handle()
 
 
 @pytest.fixture
-def hung_server() -> Iterator[_HungHTTPServer]:
-    srv = _HungHTTPServer()
+def silent_server() -> Iterator[tuple[str, threading.Event]]:
+    """A server that reads every request and never answers; the event marks the first bytes."""
+    received = threading.Event()
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ObservedSilentHandler) as srv:
+        srv.daemon_threads = True
+        srv.received = received  # type: ignore[attr-defined]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{srv.server_address[1]}/mcp", received
+        finally:
+            srv.shutdown()
+
+
+def _start_stuck(cfg: MCPServerConfig, received: threading.Event) -> MCPLoginSession:
+    """Start a login on the silent server and see its request arrive there unanswered."""
+    session = MCPLoginSession.start(cfg, wait_seconds=0.5)
     try:
-        yield srv
+        assert received.wait(10), "the login never sent its request to the silent server"
+        assert not session.done and not session.error and not session.auth_url, (
+            "the first session must still be stuck"
+        )
+    except BaseException:
+        session.cancel()
+        raise
+    return session
+
+
+def _cancel_all(sessions: list[MCPLoginSession]) -> None:
+    """Cancel every one of *sessions* and wait for each to end."""
+    for session in sessions:
+        session.cancel()
+    assert all(session.wait(10) for session in sessions)
+
+
+def _start_held_in_replacement(
+    cfg: MCPServerConfig,
+    entered: threading.Event,
+    release: threading.Event,
+    out: list[MCPLoginSession],
+) -> None:
+    """Run ``MCPLoginSession.start(cfg)``, held as it enters ``_replace_active``.
+
+    A trace hook of this thread only sets *entered* at the call of
+    ``_replace_active`` (``start`` holds ``_start_lock`` there) and
+    waits for *release*, 10 s at most, before letting it run.
+    """
+    replace_code = MCPLoginSession._replace_active.__code__
+
+    def hold(frame: Any, event: str, _arg: Any) -> None:
+        if event == "call" and frame.f_code is replace_code:
+            entered.set()
+            release.wait(10)
+
+    previous = sys.gettrace()
+    sys.settrace(hold)
+    try:
+        out.append(MCPLoginSession.start(cfg, wait_seconds=0.5))
     finally:
-        srv.close()
+        sys.settrace(previous)
 
 
 def test_start_replaces_a_stuck_predecessor_at_once_and_active_never_waits(
-    hung_server: _HungHTTPServer, home: Path
+    silent_server: tuple[str, threading.Event], home: Path
 ) -> None:
     """``start`` replaces a predecessor stuck in a network call without waiting for it.
 
@@ -258,22 +332,23 @@ def test_start_replaces_a_stuck_predecessor_at_once_and_active_never_waits(
     from it), which ``start`` used to block behind the class lock for
     as long, answers at once meanwhile.
     """
-    cfg = MCPServerConfig(name="hung", transport="http", url=hung_server.url)
-    first = MCPLoginSession.start(cfg, wait_seconds=0.5)
-    assert not first.done and not first.error, "the first session must still be stuck"
+    url, received = silent_server
+    cfg = MCPServerConfig(name="hung", transport="http", url=url)
+    first = _start_stuck(cfg, received)
     second: list[MCPLoginSession] = []
-
-    def start_second() -> None:
-        second.append(MCPLoginSession.start(cfg, wait_seconds=0.5))
-
-    starter = threading.Thread(target=start_second, daemon=True)
+    entered, release = threading.Event(), threading.Event()
+    starter = threading.Thread(
+        target=_start_held_in_replacement, args=(cfg, entered, release, second), daemon=True,
+    )
     try:
-        began = time.monotonic()
         starter.start()
+        assert entered.wait(10), "the second start never reached the replacement"
+        began = time.monotonic()
         active = MCPLoginSession.active("hung")
         elapsed = time.monotonic() - began
-        assert elapsed < 2.0, f"active() blocked for {elapsed:.1f}s behind start()"
-        assert active is not None
+        assert elapsed < 0.5, f"active() blocked for {elapsed:.1f}s behind start()"
+        assert active is first
+        release.set()
         starter.join(timeout=30)
         assert not starter.is_alive()
         elapsed = time.monotonic() - began
@@ -281,15 +356,14 @@ def test_start_replaces_a_stuck_predecessor_at_once_and_active_never_waits(
         assert first.wait(5) and first.error == "sign-in cancelled"
         assert MCPLoginSession.active("hung") is second[0]
     finally:
-        hung_server.close()  # the hung requests fail at once; both threads exit
-        for session in [first, *second]:
-            session.cancel()
-            assert session.wait(10)
+        release.set()
+        _join_started([starter])
+        _cancel_all([first, *second])
     assert first.error == "sign-in cancelled"
 
 
 def test_concurrent_starts_replace_each_other_instead_of_failing_on_the_port(
-    hung_server: _HungHTTPServer, home: Path
+    silent_server: tuple[str, threading.Event], home: Path
 ) -> None:
     """Two ``start`` calls at once both succeed; the later one is the active session.
 
@@ -297,16 +371,16 @@ def test_concurrent_starts_replace_each_other_instead_of_failing_on_the_port(
     both callers saw the same predecessor and the second to bind the
     redirect port failed with ``Address already in use``.
     """
-    cfg = MCPServerConfig(name="hung", transport="http", url=hung_server.url)
-    first = MCPLoginSession.start(cfg, wait_seconds=0.5)
-    assert not first.done and not first.error, "the first session must still be stuck"
+    url, received = silent_server
+    cfg = MCPServerConfig(name="hung", transport="http", url=url)
+    first = _start_stuck(cfg, received)
     started: list[MCPLoginSession] = []
     errors: list[BaseException] = []
-    go = threading.Event()
+    both_ready = threading.Barrier(2, timeout=10)
 
     def start_one() -> None:
-        go.wait(5)
         try:
+            both_ready.wait()
             started.append(MCPLoginSession.start(cfg, wait_seconds=0.5))
         except BaseException as exc:  # noqa: BLE001 — the failure is the finding
             errors.append(exc)
@@ -315,7 +389,6 @@ def test_concurrent_starts_replace_each_other_instead_of_failing_on_the_port(
     try:
         for thread in starters:
             thread.start()
-        go.set()
         for thread in starters:
             thread.join(timeout=60)
             assert not thread.is_alive()
@@ -323,7 +396,5 @@ def test_concurrent_starts_replace_each_other_instead_of_failing_on_the_port(
         assert len(started) == 2
         assert MCPLoginSession.active("hung") in started
     finally:
-        hung_server.close()
-        for session in [first, *started]:
-            session.cancel()
-            assert session.wait(10)
+        _join_started(starters, timeout=60)
+        _cancel_all([first, *started])

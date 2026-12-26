@@ -4,8 +4,10 @@
 # add your name here
 """End-to-end tests of merging near-duplicate pages: families, commit, archive and restore."""
 
+import errno
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -14,11 +16,18 @@ from types import FrameType
 
 import pytest
 
+from kiss.agents.seas.memory_consolidate.memory_consolidate_sea import list_merges
 from kiss.core.memoryfield import consolidate
 from kiss.core.memoryfield.index import VectorIndex, hashed_embedding
-from kiss.core.memoryfield.pages import MemoryDir, PageChangedError
+from kiss.core.memoryfield.pages import (
+    MemoryDir,
+    PageChangedError,
+    evidence_time,
+    read_page_bytes,
+)
 from kiss.core.memoryfield.tools import MemoryTools
 from kiss.core.utils import replace_waiting_for_readers
+from kiss.tests.core.memoryfield.support import assert_not_waited_on, profiled, set_stamp
 
 PG = (
     "The staging Postgres listens on port 6433 and the replica on 6434. "
@@ -38,19 +47,6 @@ def pg_family(tools: MemoryTools) -> None:
                        title="Staging Postgres", sources="runbook.md, wiki/pg")
     tools.memory_write("pg-c", PG + "The owner is the platform team; pager is #pg.",
                        title="Staging Postgres", summary="ports", review_after="2027-01-15")
-
-
-def set_stamp(memory: MemoryDir, name: str, key: str, value: str) -> None:
-    """Rewrite frontmatter line *key* of page *name* by hand, as an editor would.
-
-    That line alone: every other byte stays, the line endings too (Windows would
-    write each of them as CRLF).
-    """
-    path = memory.page_path(name)
-    text = path.read_text(encoding="utf-8")
-    start = text.index(f"{key}:")
-    path.write_text(text[:start] + f"{key}: {value!r}" + text[text.index("\n", start):],
-                    encoding="utf-8", newline="\n")
 
 
 class _DeletesAfterListing:
@@ -95,17 +91,21 @@ class _DeletesFirst:
 
 
 class _StopsAfterWrite:
-    """Profile hook: a Stop that lands as the write of a page of *memory* returns.
+    """Profile hook: a Stop that lands as the write of page *name* of *memory* returns.
 
-    The merged page is published, and the merge has not run a line since.
+    The page is published, and its writer (a merge, a restore) has not run a line since.
+    With *event* ``"call"``: as the write starts, which publishes nothing.
     """
 
-    def __init__(self, memory: MemoryDir) -> None:
+    def __init__(self, memory: MemoryDir, name: str, event: str = "return") -> None:
         self.memory = memory
+        self.name = name
+        self.event = event
 
     def __call__(self, frame: FrameType, event: str, arg: object) -> None:
-        if (event == "return" and frame.f_code is MemoryDir.write.__code__
-                and frame.f_locals["self"] is self.memory):
+        if (event == self.event and frame.f_code is MemoryDir.write.__code__
+                and frame.f_locals["self"] is self.memory
+                and frame.f_locals["name"] == self.name):
             raise KeyboardInterrupt
 
 
@@ -173,7 +173,7 @@ class _ListsDuringMerge:
             sys.setprofile(None)
 
     def _reads(self, frame: FrameType, event: str, arg: object) -> None:
-        if event == "call" and frame.f_code is Path.read_text.__code__:
+        if event == "call" and frame.f_code is read_page_bytes.__code__:
             self.found.set()
             assert self.withdrawn.wait(60)
 
@@ -228,12 +228,8 @@ def test_families_are_connected_groups_and_say_why_one_is_left_alone(tmp_path: P
     tools.memory_delete("big-b")
     tools.memory_write("pg-a", PG + "Owner is the platform team.")
     hook = _DeletesAfterListing(memory, "pg-a")
-    previous = sys.getprofile()
-    sys.setprofile(hook)
-    try:
+    with profiled(hook):
         assert consolidate.families(index) == []
-    finally:
-        sys.setprofile(previous)
 
 
 def test_commit_keeps_the_originals_and_restore_brings_them_back(tmp_path: Path) -> None:
@@ -288,7 +284,8 @@ def test_commit_keeps_the_originals_and_restore_brings_them_back(tmp_path: Path)
         assert page.body == original.body
         changed = {k for k in page.frontmatter.keys() | original.frontmatter.keys()
                    if page.frontmatter.get(k) != original.frontmatter.get(k)}
-        assert changed <= {"updated", "verified"}, (name, changed)
+        assert changed <= {"updated", "verified", consolidate.RESTORED_FROM}, (name, changed)
+        assert page.frontmatter[consolidate.RESTORED_FROM] == merge.id
         assert page.frontmatter["updated"] >= record["time"]
     # A fresh ``updated`` does not make the page from before provenance look verified now.
     assert memory.read("pg-a").frontmatter["verified"] == "2026-03-01T00:00:00Z"
@@ -358,13 +355,9 @@ def test_a_member_another_task_deletes_as_the_merge_does_is_not_restored(
     memory = tools.memory
     pg_family(tools)
     (family,) = consolidate.families(tools.index)
-    previous = sys.getprofile()
-    sys.setprofile(_StopsAtDelete() if stopped_first else _DeletesFirst(memory))
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            consolidate.commit(memory, family, "merged", "", "")
-    finally:
-        sys.setprofile(previous)
+    hook = _StopsAtDelete() if stopped_first else _DeletesFirst(memory)
+    with profiled(hook), pytest.raises(KeyboardInterrupt):
+        consolidate.commit(memory, family, "merged", "", "")
     if stopped_first:
         memory.delete("pg-a")  # by another task, after the Stop
     (record,) = consolidate.merges(memory)
@@ -383,13 +376,9 @@ def test_a_merge_stopped_halfway_can_still_be_undone(tmp_path: Path, recorded: b
     pg_family(tools)
     (family,) = consolidate.families(tools.index)
     memory.delete("pg-a")  # by another task, since the family was read
-    previous = sys.getprofile()
-    sys.setprofile(_StopsAtDelete() if recorded else _StopsAfterWrite(memory))
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            consolidate.commit(memory, family, "merged", "", "")
-    finally:
-        sys.setprofile(previous)
+    hook = _StopsAtDelete() if recorded else _StopsAfterWrite(memory, "pg-c")
+    with profiled(hook), pytest.raises(KeyboardInterrupt):
+        consolidate.commit(memory, family, "merged", "", "")
     # The merged page is written, the merge has deleted no member, and the archive is
     # complete.  The member the merge was about to delete is not listed as deleted.
     assert memory.page_names() == ["pg-b", "pg-c"]
@@ -412,6 +401,7 @@ def test_a_merge_stopped_halfway_can_still_be_undone(tmp_path: Path, recorded: b
         path.write_text(edited, encoding="utf-8", newline="\n")
         assert consolidate.restore(memory, record["id"]) == ([], left | {"pg-c": UNTOUCHED})
         assert memory.read("pg-c").raw == edited
+    assert "restored" not in consolidate.merges(memory)[0]  # nothing came back: no undo
     path.write_text(merged.raw, encoding="utf-8", newline="\n")
     if not recorded:
         # All the stopped merge could not tell of its page: the time of the write.
@@ -447,6 +437,146 @@ def test_restore_leaves_the_merged_page_deleted_once_another_task_deleted_it(
     assert [p.name for p in (tmp_path / "memory" / ".tombstones").iterdir()] == ["pg-c"]
 
 
+def test_a_family_read_before_an_undo_is_not_merged_after_it(tmp_path: Path) -> None:
+    """A merge checked the text of its pages and not whether a merge of them had been undone
+    since the family was read: an undo that left two of them as they were (both written
+    again since their merge) did not stop the job from merging them once more."""
+    tools = make_tools(tmp_path / "memory")
+    memory = tools.memory
+    pg_family(tools)
+    (family,) = consolidate.families(tools.index)
+    merge = consolidate.commit(memory, family, "merged", "", "")
+    tools.memory_write("pg-a", PG + "Owner is the platform team.", title="Staging Postgres")
+    tools.memory_write("pg-c", PG + "The owner is the platform team; pager is #pg.")
+    (stale,) = consolidate.families(tools.index)
+    assert [page.name for page in stale.pages] == ["pg-a", "pg-c"] and stale.skip == ""
+    assert consolidate.restore(memory, merge.id) == (
+        ["pg-b"], dict.fromkeys(["pg-a", "pg-c"], UNTOUCHED))
+    with pytest.raises(PageChangedError, match="a merge of these pages was undone"):
+        consolidate.commit(memory, stale, "merged again", "", "")
+    assert memory.page_names() == ["pg-a", "pg-b", "pg-c"]
+    assert [record["id"] for record in consolidate.merges(memory)] == [merge.id]
+
+
+def test_a_restore_stopped_after_its_last_page_is_still_an_undo(tmp_path: Path) -> None:
+    """The undo was recorded once the last page was back: a Stop that landed before left
+    every page restored and the merge listed as in place, for good (another restore finds
+    every page there and brings none back), and the job merged the pages again.  Pages
+    edited before that restore still name the merge they were brought back from."""
+    tools = make_tools(tmp_path / "memory")
+    memory = tools.memory
+    pg_family(tools)
+    (family,) = consolidate.families(tools.index)
+    merge = consolidate.commit(memory, family, "merged", "", "")
+    with profiled(_StopsAfterWrite(memory, "pg-c")), pytest.raises(KeyboardInterrupt):
+        consolidate.restore(memory, merge.id)
+    assert memory.page_names() == ["pg-a", "pg-b", "pg-c"]
+    for name in memory.page_names():
+        tools.memory_write(name, memory.read(name).body + " New note.")
+        assert memory.read(name).frontmatter[consolidate.RESTORED_FROM] == merge.id
+    assert consolidate.restore(memory, merge.id) == (
+        [], dict.fromkeys(["pg-a", "pg-b", "pg-c"], UNTOUCHED))
+    assert "restored" in consolidate.merges(memory)[0]
+    (again,) = consolidate.families(tools.index)
+    assert again.skip == "a merge of these pages was undone"
+
+
+def test_a_restore_stopped_before_its_first_page_is_no_undo_once_none_came_back(
+    tmp_path: Path,
+) -> None:
+    """The undo was recorded before the first write: a Stop as that write started left the
+    merge listed as restored with no page back and, once other tasks had written the pages
+    again, a retry brought none back and the job never merged them again.  Written by a
+    job, so that writing them again can match what the restore was to write."""
+    tools = make_tools(tmp_path / "memory", writer="quiz")
+    memory = tools.memory
+    pg_family(tools)
+    (family,) = consolidate.families(tools.index)
+    merge = consolidate.commit(memory, family, "merged", "", "")
+    with profiled(_StopsAfterWrite(memory, "pg-a", "call")), pytest.raises(KeyboardInterrupt):
+        consolidate.restore(memory, merge.id)
+    assert memory.page_names() == ["pg-c"]
+    (record,) = consolidate.merges(memory)
+    assert "restored" not in record
+    listing = list_merges({"general": tools.index})
+    assert listing.endswith(f"(restore started {record['restoring']}, not finished)")
+    pg_family(tools)  # under way, it may have written a page: no merge of them yet
+    (pending,) = consolidate.families(tools.index)
+    assert pending.skip == "a merge of these pages was undone"
+
+    assert consolidate.restore(memory, merge.id) == (
+        [], dict.fromkeys(["pg-a", "pg-b", "pg-c"], UNTOUCHED))
+    (record,) = consolidate.merges(memory)
+    assert "restored" not in record and "restoring" not in record
+    assert list_merges({"general": tools.index}).endswith("(in place)")
+    (again,) = consolidate.families(tools.index)
+    assert again.skip == ""
+
+
+SNIPPET = "---\nexample: a YAML snippet\n---\n"
+
+
+def test_restore_writes_back_the_archived_page_and_nothing_of_the_merged_one(
+    tmp_path: Path,
+) -> None:
+    """What a restore got wrong about the page it wrote back: a body that starts with a
+    block like frontmatter lost it to the page's metadata, a key that only the merged page
+    had stayed, and a hand-written page (no frontmatter: nobody knows when it was verified)
+    passed as verified at the time of the restore."""
+    tools = make_tools(tmp_path / "memory")
+    memory = tools.memory
+    pg_family(tools)
+    page = memory.read("pg-b")
+    for name, text in (
+        ("pg-a", PG + "Owner is the platform team.\n"),
+        ("pg-b", page.raw.removesuffix(page.body) + SNIPPET + page.body),
+    ):
+        memory.page_path(name).write_text(text, encoding="utf-8", newline="\n")
+    (family,) = consolidate.families(tools.index, threshold=0.5)
+    bodies = {page.name: page.body for page in family.pages}
+    assert bodies["pg-b"].startswith(SNIPPET) and family.pages[0].frontmatter == {}
+
+    merge = consolidate.commit(memory, family, "---\ntags: merged\n---\nmerged", "", "")
+    assert merge.page.frontmatter["tags"] == "merged"
+    # Stopped after its last write: each page names the merge, the hand-written one too.
+    with profiled(_StopsAfterWrite(memory, "pg-c")), pytest.raises(KeyboardInterrupt):
+        consolidate.restore(memory, merge.id)
+    assert "restoring" in consolidate.merges(memory)[0]
+    assert {memory.read(name).frontmatter[consolidate.RESTORED_FROM] for name in bodies} == {
+        merge.id}
+
+    assert {name: memory.read(name).body for name in bodies} == bodies
+    assert "tags" not in memory.read("pg-c").frontmatter
+    assert evidence_time(memory.read("pg-a").frontmatter) == ("", "")
+
+
+def _list_merges(memory: MemoryDir, seen: list[object]) -> None:
+    """Record what a listing of the merges of *memory* raises."""
+    try:
+        consolidate.merges(memory)
+    except OSError as error:
+        seen.append(error.errno)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe is made with os.mkfifo")
+def test_a_named_pipe_in_the_place_of_a_merge_record_is_refused_not_waited_on(
+    tmp_path: Path,
+) -> None:
+    """A pipe nobody writes to held a listing of the merges in ``open`` for good: the
+    ``--list`` of the job, and every run of it, which lists them with its lock taken."""
+    memory = MemoryDir(tmp_path / "memory")
+    pipe = tmp_path / "memory" / ".archive" / "old" / "merge.json"
+    pipe.parent.mkdir(parents=True)
+    os.mkfifo(pipe)
+    seen: list[object] = []
+    caller = threading.Thread(target=_list_merges, args=(memory, seen), daemon=True)
+    caller.start()
+    assert_not_waited_on(caller, pipe)
+    assert seen == [errno.EINVAL]
+    with pytest.raises(ValueError, match="no merge 'old'"):
+        consolidate.restore(memory, "old")
+
+
 def test_a_listing_leaves_out_a_merge_withdrawn_while_it_reads(tmp_path: Path) -> None:
     """A merge whose write fails (the newest member was rewritten meanwhile) removes the
     record it wrote first: a listing that found the record must not fail on reading it."""
@@ -456,13 +586,10 @@ def test_a_listing_leaves_out_a_merge_withdrawn_while_it_reads(tmp_path: Path) -
     (family,) = consolidate.families(tools.index)
     tools.memory_write("pg-c", PG + "Rewritten by another task.")
     hook = _ListsDuringMerge(memory)
-    previous = sys.getprofile()
-    sys.setprofile(hook)
     try:
-        with pytest.raises(PageChangedError):
+        with profiled(hook), pytest.raises(PageChangedError):
             consolidate.commit(memory, family, "merged", "", "")
     finally:
-        sys.setprofile(previous)
         hook.withdrawn.set()
     hook.thread.join(60)
     assert hook.listed == []
@@ -477,12 +604,8 @@ def test_a_restore_waits_for_its_merge_to_be_committed(tmp_path: Path) -> None:
     pg_family(tools)
     (family,) = consolidate.families(tools.index)
     hook = _RestoresDuringMerge(memory)
-    previous = sys.getprofile()
-    sys.setprofile(hook)
-    try:
+    with profiled(hook):
         merge = consolidate.commit(memory, family, "merged", "", "")
-    finally:
-        sys.setprofile(previous)
     hook.thread.join(60)
     assert not hook.thread.is_alive()
     assert merge.deleted == ["pg-a", "pg-b"]
@@ -511,6 +634,14 @@ def test_restore_reports_a_page_it_cannot_write_back_and_merged_pages_claim_no_e
 
     merge = consolidate.commit(memory, family, "One note about the release train.", "", "")
     assert "verified" not in memory.read("note-b").frontmatter
+    # With the merged page edited by hand, the one page to write back is the empty one:
+    # a restore that brings no page back is no undo.
+    merged = memory.page_path("note-b").read_bytes()
+    memory.page_path("note-b").write_bytes(merged + b"Added by hand.\n")
+    assert consolidate.restore(memory, merge.id) == (
+        [], {"note-a": "Refusing to write an empty page.", "note-b": UNTOUCHED})
+    assert "restored" not in consolidate.merges(memory)[0]
+    memory.page_path("note-b").write_bytes(merged)
     assert consolidate.restore(memory, merge.id) == (
         ["note-b"], {"note-a": "Refusing to write an empty page."})
     assert memory.read("note-b").frontmatter["writer"] == "quiz"

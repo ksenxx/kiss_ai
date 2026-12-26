@@ -25,6 +25,7 @@ with a REAL linked worktree — no mocks.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -32,13 +33,15 @@ import shutil
 import time
 from collections import Counter
 from fnmatch import fnmatchcase
+from functools import partial
 
 import pytest
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
-from playwright.sync_api import sync_playwright
 
+from kiss.agents.sorcar import persistence
 from kiss.core.user_config import recent_work_dirs
+from kiss.server.explorer import birth_time
 from kiss.tests.conftest import (
     TRANSIENT_REPLACE_READ_ERRORS,
     goto_retrying_network_change,
@@ -49,23 +52,23 @@ from kiss.tests.server.test_scm_worktrees_and_actions import (
     harness,  # noqa: F401  (module fixture used by param name)
     worktree,  # noqa: F401
 )
+from kiss.tests.webapp.test_content_context_menu_paste_sweep1026 import _clipboard_after
+from kiss.tests.webapp.test_content_tab_file_links import _inject_file_link
+from kiss.tests.webapp.test_iphone_display_corners import _COMPOSER_AT_REST_JS
+from kiss.tests.webapp.test_remote_tricks_sheet_chat_pane import _ROW_AT_REST_JS
 from kiss.tests.webapp.test_workspace_sections import (
+    _COUNT_TAB_SNAPSHOTS_JS,
     _explorer_row,
     _explorer_row_sel,
     _open_add_folder_picker,
     _open_workdir_picker,
+    _record_frames,
     _sent,
     _set_work_dir,
+    _show_view,
+    _wait_for_tab_snapshot,
+    browser,  # noqa: F401  (module fixture used by param name)
 )
-
-
-@pytest.fixture(scope="module")
-def browser():
-    """One shared headless Chromium for every test in this module."""
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
-        yield b
-        b.close()
 
 
 def _css(value: str) -> str:
@@ -102,19 +105,6 @@ def _click_root_remove(page, root: str) -> None:
     button.click()
 
 
-# transport.js hands every daemon frame to the app as a window ``message``
-# event.  This listener is registered before the app's (an init script
-# runs before the page's own), so once it has counted a tab snapshot the
-# app has handled that snapshot too: both run in the one dispatch.
-_COUNT_TAB_SNAPSHOTS_JS = """
-window.addEventListener('message', event => {
-  if (event.data && event.data.type === 'tabs_state') {
-    window.__tabSnapshots = (window.__tabSnapshots || 0) + 1;
-  }
-});
-"""
-
-
 def _load_page(page, harness) -> None:
     """Load the webapp into *page* and wait until its composer is shown
     and it has taken in the daemon's first tab snapshot.
@@ -129,41 +119,44 @@ def _load_page(page, harness) -> None:
     page.add_init_script(_COUNT_TAB_SNAPSHOTS_JS)
     goto_retrying_network_change(page, harness.base_url + "/")
     page.wait_for_selector("#task-input", state="visible", timeout=30000)
-    page.wait_for_function("() => window.__tabSnapshots > 0", timeout=30000)
+    _wait_for_tab_snapshot(page)
 
 
-def _open_page(browser, harness, width: int = 1400, received_frames: list[dict] | None = None):
+def _open_page(
+    browser,
+    harness,
+    width: int = 1400,
+    received_frames: list[dict] | None = None,
+    fixed_time: float | None = None,
+):
     """Open the remote page with clipboard access and record the WS
     frames the client sends (and, into *received_frames* when given,
     the daemon's).  A window *width* of 900px or more is in desktop
-    mode; a narrower one has the phone's layout (``_show_task_info``)."""
+    mode; a narrower one has the phone's layout (``_show_task_info``).
+    With *fixed_time* (epoch seconds) the page's clock starts there."""
     context = browser.new_context(
         ignore_https_errors=True,
         viewport={"width": width, "height": 900},
         permissions=["clipboard-read", "clipboard-write"],
     )
-    page = context.new_page()
-    sent_frames: list[dict] = []
-
-    def _record(frames: list[dict], payload) -> None:
-        try:
-            frames.append(json.loads(payload))
-        except Exception:
-            pass
-
-    def _on_ws(ws) -> None:
-        ws.on("framesent", lambda payload: _record(sent_frames, payload))
-        if received_frames is not None:
-            received = received_frames  # narrowed once, for the lambda
-            ws.on("framereceived", lambda payload: _record(received, payload))
-
-    page.on("websocket", _on_ws)
-    _load_page(page, harness)
-    page.wait_for_selector("body.remote-desktop", state="attached" if width >= 900 else "detached")
-    page.wait_for_function(
-        "document.getElementById('meta-workdir').textContent.length > 1",
-        timeout=30000,
-    )
+    try:
+        if fixed_time is not None:
+            context.clock.set_system_time(fixed_time)
+        page = context.new_page()
+        sent_frames = _record_frames(page, received_frames)
+        _load_page(page, harness)
+        page.wait_for_selector(
+            "body.remote-desktop", state="attached" if width >= 900 else "detached",
+        )
+        page.wait_for_function(
+            "document.getElementById('meta-workdir').textContent.length > 1",
+            timeout=30000,
+        )
+    except BaseException:
+        # The caller never gets the context to close: a live page left
+        # in the module's browser keeps polling the shared daemon.
+        context.close()
+        raise
     return context, page, sent_frames
 
 
@@ -220,23 +213,24 @@ def _menu_item(page, label: str):
     ).first
 
 
+def _pick_menu_item(page, target, label: str) -> None:
+    """Right-click the element *target* and pick its menu's item *label*."""
+    target.click(button="right")
+    _menu_item(page, label).click()
+
+
+def _copied(page, target, label: str) -> str:
+    """Pick the copy item *label* of *target*'s menu and return the text
+    it put on the clipboard (once it replaced a sentinel there; a copy
+    is written after the click returns), line breaks as ``\\n``."""
+    return _clipboard_after(page, partial(_pick_menu_item, page, target, label))
+
+
 def _settle(page) -> None:
     """Let focusInputWithRetry's 100 / 300 ms re-focus timers (started
     by the tab activation on load) run out, so a menu's keyboard focus
     is not stolen mid-test."""
     page.wait_for_timeout(400)
-
-
-def _show_view(page, view: str) -> None:
-    """Bring the workspace view *view* (``explorer`` or ``scm``; ``launcher``
-    is the Apps grid) of the task-info panel on show: expand the Apps ·
-    Explorer · Source Control section if it is collapsed (an expanded
-    one is live already) and pick the view's tab.  The section opens on
-    its Apps tab, and a view asks the daemon for what it lists once its
-    tab is picked."""
-    if page.locator("#meta-explorer.collapsed").count():
-        page.click("#meta-explorer .meta-section-toggle")
-    page.click(f"#meta-{view}-tab")
 
 
 def _open_explorer(page):
@@ -390,21 +384,9 @@ def test_explorer_file_menu_matches_vscode(browser, harness, worktree):
             "el => el.classList.contains('ctx-active')",
         )
         # Copy Path / Copy Relative Path put the paths on the clipboard.
-        _explorer_row(page, "feature.txt").click(button="right")
-        _menu_item(page, "Copy Path").click()
-        page.wait_for_function(
-            "navigator.clipboard.readText().then(t => window.__clip = t) && true",
-        )
-        page.wait_for_function(
-            f"window.__clip === {json.dumps(str(harness.work_dir / 'feature.txt'))}",
-            timeout=5000,
-        )
-        _explorer_row(page, "feature.txt").click(button="right")
-        _menu_item(page, "Copy Relative Path").click()
-        page.wait_for_function(
-            "navigator.clipboard.readText().then(t => window.__clip2 = t) && true",
-        )
-        page.wait_for_function("window.__clip2 === 'feature.txt'", timeout=5000)
+        feature = _explorer_row(page, "feature.txt")
+        assert _copied(page, feature, "Copy Path") == str(harness.work_dir / "feature.txt")
+        assert _copied(page, feature, "Copy Relative Path") == "feature.txt"
     finally:
         context.close()
 
@@ -434,7 +416,7 @@ def test_explorer_folder_menu_and_root_guards(browser, harness, worktree):
         # root folder menu, offers no Rename / Delete: it ends with the
         # two top-level folder items instead.  The chat's own folder
         # cannot be removed, and nothing here makes a folder the working
-        # directory: that is chosen in the bottom strip's drop-down.
+        # directory: that is chosen in the top strip's drop-down.
         page.locator(".explorer-row[aria-level='1']").click(button="right")
         root_labels = _menu_labels(page)
         assert root_labels == [
@@ -509,17 +491,46 @@ def _wait_sortme(page, names: list[str]) -> None:
     )
 
 
-def test_folder_sort_submenu_orders_the_folder_and_is_remembered(browser, harness, worktree):
+def _created_order(folder) -> list[str]:
+    """The files of *folder* in the order the file system recorded their
+    creation (the inode change time where it keeps no birth time, as the
+    daemon's Created sort does); two files created at one recorded
+    instant fail the check, since the sort would fall back to names."""
+    times = {}
+    for path in folder.iterdir():
+        if path.is_file():
+            st = os.stat(path)
+            born = birth_time(str(path), st)
+            times[path.name] = st.st_ctime if born is None else born
+    assert len(set(times.values())) == len(times), times
+    return sorted(times, key=times.__getitem__)
+
+
+def _sortme_sort(frames: list[dict]) -> str:
+    """The order the page's latest listing of the folder `sortme` asked for."""
+    listings = [f for f in _sent(frames, "listDir") if f["path"].endswith("sortme")]
+    return str(listings[-1]["sort"])
+
+
+def test_folder_sort_submenu_orders_the_folder_and_is_remembered(
+    browser, harness, worktree, request,
+):
     folder = harness.work_dir / "sortme"
+    request.addfinalizer(partial(shutil.rmtree, folder, ignore_errors=True))
     (folder / "sub").mkdir(parents=True)
     now = time.time()
-    # Created a, b, c; last modified b, a, c.  The modification times
-    # are after the creation: macOS moves a file's creation time back
-    # to a modification time set before it.
-    for name, later in (("a.txt", 2000), ("b.txt", 1000), ("c.txt", 3000)):
+    # Created b, c, a; last modified b, a, c: each time order (and its
+    # reverse) differs from the other and from the names'.  The
+    # modification times are after the creation: macOS moves a file's
+    # creation time back to a modification time set before it.
+    for index, (name, later) in enumerate(
+        (("b.txt", 1000), ("c.txt", 3000), ("a.txt", 2000)),
+    ):
+        if index:
+            time.sleep(0.05)
         (folder / name).write_text(name)
         os.utime(folder / name, (now + later, now + later))
-        time.sleep(0.05)
+    assert _created_order(folder) == ["b.txt", "c.txt", "a.txt"]
     context, page, frames = _open_page(browser, harness)
     try:
         _open_explorer(page)
@@ -535,18 +546,19 @@ def test_folder_sort_submenu_orders_the_folder_and_is_remembered(browser, harnes
         ]
         page.keyboard.press("Escape")
         page.keyboard.press("Escape")
-        # A pick lists the folder anew in that order, folders first.
-        for label, files in (
-            ("Alphabetical (Descending)", ["c.txt", "b.txt", "a.txt"]),
-            ("Modified (Ascending)", ["b.txt", "a.txt", "c.txt"]),
-            ("Created (Ascending)", ["a.txt", "b.txt", "c.txt"]),
-            ("Created (Descending)", ["c.txt", "b.txt", "a.txt"]),
-            ("Modified (Descending)", ["c.txt", "a.txt", "b.txt"]),
+        # A pick asks for the folder anew in that order and lists it so,
+        # folders first.
+        for label, sort, files in (
+            ("Alphabetical (Descending)", "name-desc", ["c.txt", "b.txt", "a.txt"]),
+            ("Modified (Ascending)", "modified-asc", ["b.txt", "a.txt", "c.txt"]),
+            ("Created (Ascending)", "created-asc", ["b.txt", "c.txt", "a.txt"]),
+            ("Created (Descending)", "created-desc", ["a.txt", "c.txt", "b.txt"]),
+            ("Modified (Descending)", "modified-desc", ["c.txt", "a.txt", "b.txt"]),
         ):
             _open_sort_submenu(page, row)
             page.locator(_SORT_ITEMS, has_text=label).click()
             _wait_sortme(page, ["sub", *files])
-        assert _sent(frames, "listDir")[-1]["sort"] == "modified-desc"
+            assert _sortme_sort(frames) == sort
         # The pick is ticked, and a reloaded page still lists by it.
         _open_sort_submenu(page, row)
         assert page.locator(_SORT_ITEMS + "[aria-checked='true']").inner_text().strip() == (
@@ -560,7 +572,145 @@ def test_folder_sort_submenu_orders_the_folder_and_is_remembered(browser, harnes
         _wait_sortme(page, ["sub", "c.txt", "a.txt", "b.txt"])
     finally:
         context.close()
-        shutil.rmtree(folder)
+
+
+# Every frame from now on: the menus that are open, and the pictures of
+# closed ones (copies without an id) with what they show.
+_WATCH_MENU_PICTURES_JS = """
+() => {
+  const frames = window.__menuFrames = [];
+  const look = () => {
+    frames.push({
+      open: [...document.querySelectorAll('.tree-ctx-menu[id]:not([hidden])')].map(el => el.id),
+      pictures: [...document.querySelectorAll('.tree-ctx-menu:not([id])')].map(el => ({
+        opacity: Number(getComputedStyle(el).opacity),
+        rows: el.querySelectorAll('.tree-ctx-item').length,
+        at: [el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight],
+        closed: el.inert,
+      })),
+    });
+    requestAnimationFrame(look);
+  };
+  requestAnimationFrame(look);
+}
+"""
+_MENU_SHOWN_JS = """id => {
+  const el = document.getElementById(id);
+  return {hidden: el.hidden, rows: el.querySelectorAll('.tree-ctx-item').length,
+          at: [el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight]};
+}"""
+_PICTURE_CAME_AND_WENT_JS = """since => {
+  const frames = window.__menuFrames.slice(since);
+  const first = frames.findIndex(frame => frame.pictures.length);
+  return first >= 0 && frames.slice(first).some(frame => !frame.pictures.length);
+}"""
+# Open a menu of 90 rows and close it (Escape) in the same task: nobody
+# saw it.  Open it again a quarter of the way into its entrance, scroll
+# it and close it.  Returns [opacity, scrollTop] of the copies the first
+# close left, of the second menu at its close and of the copies then.
+_CLOSE_UNSEEN_THEN_HALF_SEEN_JS = """() => {
+  const items = Array.from({length: 90}, (_, i) => ({label: 'Row ' + i}));
+  const look = el => [Number(getComputedStyle(el).opacity), el.scrollTop];
+  const copies = () => [...document.querySelectorAll('.tree-ctx-menu:not([id])')].map(look);
+  const escape = () => document.activeElement.dispatchEvent(
+    new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+  window.TreeContextMenu.show(document, 120, 170, items);
+  escape();
+  const unseen = copies();
+  const menu = window.TreeContextMenu.show(document, 120, 170, items);
+  menu.getAnimations()[0].currentTime = 30;
+  menu.scrollTop = 420;
+  const seen = look(menu);
+  escape();
+  return {unseen, seen, copies: copies()};
+}"""
+
+
+# Cancel what fades the copy of the menu that was just closed, as a script or the
+# browser may, and tell two frames later (the browser tells of a cancelled animation
+# in the frame after) how many copies faded then and how many the page still has.
+_CANCEL_PICTURE_FADE_JS = """async () => {
+  const copies = () => document.querySelectorAll('.tree-ctx-menu[data-leaving]');
+  const frame = () => new Promise(requestAnimationFrame);
+  await frame();
+  const faded = copies().length;
+  for (const copy of copies()) copy.getAnimations().forEach(fade => fade.cancel());
+  await frame();
+  await frame();
+  return {faded, left: copies().length};
+}"""
+
+
+def test_a_closed_menu_fades_out_where_it_stood(browser, harness, worktree):
+    """Escape closes the submenu, then the menu.  Each is hidden and empty
+    for the page at once, while a copy of it that takes no press fades
+    out in its place: from the opacity the menu was seen at, on the rows
+    it was scrolled to.  A menu nobody saw leaves no copy, and where
+    motion is unwanted there is none."""
+    folder = harness.work_dir / "fades"
+    folder.mkdir()
+    context, page, _ = _open_page(browser, harness)
+    try:
+        # Five times slower, so that a busy machine draws the fade too.
+        cdp = context.new_cdp_session(page)
+        cdp.send("Animation.enable")
+        cdp.send("Animation.setPlaybackRate", {"playbackRate": 0.2})
+        _open_explorer(page)
+        row = page.locator(_explorer_row_sel("/fades", ".is-dir"))
+        page.evaluate(_WATCH_MENU_PICTURES_JS)
+        _open_sort_submenu(page, row)
+        for menu in ("sidebar-context-submenu", "sidebar-context-menu"):
+            # Seen whole: its copy sets out from the opacity the menu has.
+            page.wait_for_function(
+                "id => getComputedStyle(document.getElementById(id)).opacity === '1'", arg=menu
+            )
+            shown = page.evaluate(_MENU_SHOWN_JS, menu)
+            since = page.evaluate("window.__menuFrames.length")
+            page.keyboard.press("Escape")
+            assert page.evaluate(_MENU_SHOWN_JS, menu) == {
+                "hidden": True,
+                "rows": 0,
+                "at": [0, 0, 0, 0],
+            }
+            page.wait_for_function(_PICTURE_CAME_AND_WENT_JS, arg=since)
+            seen = [
+                frame["pictures"]
+                for frame in page.evaluate("window.__menuFrames")[since:]
+                if frame["pictures"]
+            ]
+            assert all(len(pictures) == 1 and pictures[0]["closed"] for pictures in seen), seen
+            assert {(*pictures[0]["at"], pictures[0]["rows"]) for pictures in seen} == {
+                (*shown["at"], shown["rows"])
+            }
+            fade = [pictures[0]["opacity"] for pictures in seen]
+            assert (
+                len(fade) >= 3 and fade == sorted(fade, reverse=True) and fade[-1] < fade[0] <= 1
+            ), fade
+        since = page.evaluate("window.__menuFrames.length")
+        quick = page.evaluate(_CLOSE_UNSEEN_THEN_HALF_SEEN_JS)
+        assert quick["unseen"] == [] and 0 < quick["seen"][0] < 1 and quick["seen"][1] == 420, quick
+        assert quick["copies"] == [pytest.approx(quick["seen"], abs=0.001)], quick
+        page.wait_for_function(_PICTURE_CAME_AND_WENT_JS, arg=since)
+        # A copy whose fade is cancelled is gone as one whose fade ended is: none stays
+        # in the page, drawn whole and closed off, for a fade that will not end.
+        row.click(button="right")
+        _menu_labels(page)
+        page.wait_for_function(
+            "() => getComputedStyle(document.getElementById('sidebar-context-menu')).opacity"
+            " === '1'"
+        )
+        page.keyboard.press("Escape")
+        assert page.evaluate(_CANCEL_PICTURE_FADE_JS) == {"faded": 1, "left": 0}
+        page.emulate_media(reduced_motion="reduce")
+        row.click(button="right")
+        _menu_labels(page)
+        since = page.evaluate("window.__menuFrames.length")
+        page.keyboard.press("Escape")
+        page.wait_for_function("since => window.__menuFrames.length > since + 5", arg=since)
+        assert not any(frame["pictures"] for frame in page.evaluate("window.__menuFrames")[since:])
+    finally:
+        context.close()
+        folder.rmdir()
 
 
 def test_new_file_rename_and_delete_act_on_disk(browser, harness, worktree):
@@ -574,12 +724,13 @@ def test_new_file_rename_and_delete_act_on_disk(browser, harness, worktree):
         inp.wait_for(timeout=5000)
         inp.fill("fresh.py")
         inp.press("Enter")
+        # Like VS Code, the new file opened in an editor.
+        _wait_tab_count(page, tabs_before + 1)
+        _show_view(page, "explorer")
         page.wait_for_selector(
             _explorer_row_sel("/dir/fresh.py"), timeout=15000,
         )
         assert (harness.work_dir / "dir" / "fresh.py").is_file()
-        # Like VS Code, the new file opened in an editor.
-        _wait_tab_count(page, tabs_before + 1)
         sent = [f for f in _sent(frames, "fsAction") if f["action"] == "newFile"]
         assert sent and sent[0]["path"] == str(harness.work_dir.resolve() / "dir")
         assert sent[0]["name"] == "fresh.py"
@@ -776,6 +927,7 @@ def test_find_in_folder_and_compare_open_result_tabs(browser, harness, worktree)
         )
         assert any("Search: sentinel" in t for t in titles)
         # Select for Compare + Compare with Selected -> a diff tab.
+        _show_view(page, "explorer")
         _explorer_row(page, "feature.txt").click(button="right")
         _menu_item(page, "Select for Compare").click()
         _explorer_row(page, "main-only.txt").click(button="right")
@@ -859,6 +1011,7 @@ def test_source_control_lists_every_worktree(browser, harness, worktree):
         assert last["path"] == "wt-untracked.txt"
         assert last["workDir"] == str(worktree)
         assert not _sent(frames, "openFile")
+        _show_view(page, "scm")
         main_readme = page.locator(
             f"#scm-changes .scm-row[data-scm-worktree='{_css(str(harness.work_dir))}']",
             has_text="README.md",
@@ -872,6 +1025,7 @@ def test_source_control_lists_every_worktree(browser, harness, worktree):
         )
         assert any("README.md (Working Tree)" in t for t in titles)
         # Its context menu offers Open Changes ahead of Open File.
+        _show_view(page, "scm")
         main_readme.click(button="right")
         assert _menu_labels(page)[:2] == ["Open Changes", "Open File"]
         page.keyboard.press("Escape")
@@ -918,22 +1072,9 @@ def test_commit_menu_matches_vscode_and_open_changes(browser, harness, worktree)
         shows = _sent(frames, "gitShow")
         assert shows and shows[0]["sha"] == harness.shas["second"]
         # Copy Commit Hash / Message.
-        second.click(button="right")
-        _menu_item(page, "Copy Commit Hash").click()
-        page.wait_for_function(
-            "navigator.clipboard.readText().then(t => window.__clip = t) && true",
-        )
-        page.wait_for_function(
-            f"window.__clip === {json.dumps(harness.shas['second'])}", timeout=5000,
-        )
-        second.click(button="right")
-        _menu_item(page, "Copy Commit Message").click()
-        page.wait_for_function(
-            "navigator.clipboard.readText().then(t => window.__clip2 = t) && true",
-        )
-        page.wait_for_function(
-            "window.__clip2 === 'second: rename a.txt -> b.txt'", timeout=5000,
-        )
+        _show_view(page, "scm")
+        assert _copied(page, second, "Copy Commit Hash") == harness.shas["second"]
+        assert _copied(page, second, "Copy Commit Message") == "second: rename a.txt -> b.txt"
         # A file of an expanded commit: Open Changes / Open File.
         second.click()
         file_row = page.locator("#scm-graph .scm-commit-files .scm-row", has_text="nested.py")
@@ -1081,13 +1222,16 @@ def test_create_branch_question_is_under_its_commit(browser, harness, worktree, 
 
 
 @pytest.mark.parametrize("width", [1280, 390])
-def test_unsaved_changes_question_is_under_the_save_bar(browser, harness, worktree, width):
+def test_unsaved_changes_question_is_under_the_save_bar(
+    browser, harness, worktree, width, request,
+):
     """Closing a file tab with unsaved edits asks in the tab's own view,
     in a desktop window and in a phone-wide one: the question is laid
     out right under the Save bar, inside the view; the editor under it
     is shorter, not gone and not pushed out of the view; and Keep
     editing gives the editor its height back."""
     path = harness.work_dir / "asked-unsaved.txt"
+    request.addfinalizer(partial(path.unlink, missing_ok=True))
     path.write_text("alpha\n")
     context, page, frames = _open_page(browser, harness, width)
     view = "#content-tab-area .content-tab-view:not([style*='display: none'])"
@@ -1103,6 +1247,9 @@ def test_unsaved_changes_question_is_under_the_save_bar(browser, harness, worktr
         page.click(editor + " .view-lines")
         page.keyboard.type("typed ")
         page.wait_for_selector(".chat-tab.content-tab.content-dirty", timeout=10000)
+        # A phone's composer folds away while the file's view opens, and the
+        # editor grows as it goes: its box is its own once the fold has ended.
+        page.wait_for_function(_COMPOSER_AT_REST_JS)
         before = _box(page, editor)
         page.click(".chat-tab.content-tab.active .chat-tab-close")
         tab_id = page.get_attribute(view, "data-tab-id")
@@ -1120,7 +1267,6 @@ def test_unsaved_changes_question_is_under_the_save_bar(browser, harness, worktr
         assert _box(page, editor) == before
     finally:
         context.close()
-        path.unlink()
 
 
 def _selected_names(page) -> list[str]:
@@ -1132,26 +1278,16 @@ def _selected_names(page) -> list[str]:
     return [str(n) for n in names]
 
 
-def _read_clipboard(page, slot: str) -> str:
-    """Return the clipboard text with its line breaks normalized to LF.
-
-    Chromium hands multi-line text to the Windows clipboard as CRLF, so
-    the ``'\\n'``-joined paths come back with a ``\\r`` per line there.
-    """
-    page.wait_for_function(
-        f"navigator.clipboard.readText().then(t => window.{slot} = t) && true",
-    )
-    page.wait_for_function(f"typeof window.{slot} === 'string'", timeout=5000)
-    return str(page.evaluate(f"window.{slot}")).replace("\r\n", "\n")
-
-
-def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree):
+def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree, request):
     """Ctrl/Cmd-click toggles rows, Shift-click selects a range, the
     arrow keys move the selection (Shift extends it), Ctrl+A selects
     every visible row and Escape clears; the context menu of a selected
     row acts on the whole selection (Compare Selected for two files,
     Copy Path joins the paths, Delete removes them all)."""
     folder = harness.work_dir / "multi"
+    many = harness.work_dir / "many"
+    for made in (folder, many):
+        request.addfinalizer(partial(shutil.rmtree, made, ignore_errors=True))
     folder.mkdir()
     for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
         (folder / name).write_text(name + " multi-sentinel\n")
@@ -1170,6 +1306,7 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree)
         _wait_tab_count(page, tabs_before + 1)
         assert _selected_names(page) == ["a.txt"]
         assert _explorer_row(page, "a.txt").get_attribute("aria-selected") == "true"
+        _show_view(page, "explorer")
         # Ctrl-click adds a row without opening it; Shift-click selects
         # from the anchor (the last row clicked) to the target.
         # ControlOrMeta: on macOS Ctrl-click is the context-menu gesture
@@ -1196,12 +1333,9 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree)
             "Add to Chat",
             "Delete",
         ]
-        _menu_item(page, "Copy Path").click()
-        clip = _read_clipboard(page, "__multiPaths")
+        clip = _clipboard_after(page, _menu_item(page, "Copy Path").click)
         assert clip.split("\n") == [str(folder / "c.txt"), str(folder / "d.txt")]
-        _explorer_row(page, "d.txt").click(button="right")
-        _menu_item(page, "Copy Relative Path").click()
-        rel = _read_clipboard(page, "__multiRel")
+        rel = _copied(page, _explorer_row(page, "d.txt"), "Copy Relative Path")
         assert rel.split("\n") == [
             os.path.join("multi", "c.txt"), os.path.join("multi", "d.txt"),
         ]
@@ -1218,6 +1352,7 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree)
         assert compares[-1]["path"] == str(folder / "c.txt")
         assert compares[-1]["dest"] == str(folder / "d.txt")
 
+        _show_view(page, "explorer")
         # Right-clicking a row outside the selection selects it alone:
         # the single-row menu (with Rename...) comes up.
         _explorer_row(page, "b.txt").click(button="right")
@@ -1298,19 +1433,57 @@ def test_explorer_multi_select_and_multi_target_menu(browser, harness, worktree)
         deletes = [f for f in _sent(frames, "fsAction") if f["action"] == "delete"]
         assert len(deletes) == deletes_before + 1
         assert deletes[-1]["path"] == str(folder)
+
+        # Thousands of selected folders (P258-10): each is looked up by its
+        # ancestors, not tested against every other one, so the Delete
+        # question comes at once (a pairwise scan of 4000 took seconds;
+        # the look-up takes milliseconds).  A listing holds 2000 entries
+        # at most: two folders of 2000.
+        for half in ("a", "b"):
+            for i in range(2000):
+                (many / half / f"d{i}").mkdir(parents=True)
+        page.click("#explorer-refresh")
+        page.wait_for_selector(_explorer_row_sel("/many", ".is-dir"), timeout=15000)
+        _explorer_row(page, "many").click()
+        for half in ("a", "b"):
+            page.wait_for_selector(_explorer_row_sel(f"/many/{half}"), timeout=15000)
+            _explorer_row(page, f"many/{half}").click()
+            page.wait_for_selector(
+                _explorer_row_sel(f"/many/{half}/d1999"), state="attached", timeout=30000,
+            )
+        _explorer_row(page, "many/a/d0").click(modifiers=["ControlOrMeta"])
+        page.keyboard.press("ControlOrMeta+a")
+        # Every row but the 4000 folders is let go: none of them is then
+        # inside another selected folder.
+        took = page.evaluate(
+            """() => {
+              const inMany = /[\\\\/]many[\\\\/][ab][\\\\/]d[0-9]+$/;
+              for (const r of document.querySelectorAll('.explorer-row.is-selected'))
+                if (!inMany.test(r.dataset.explorerPath))
+                  r.dispatchEvent(new MouseEvent('click', {bubbles: true, ctrlKey: true}));
+              const row = document.querySelector('.explorer-row.is-selected');
+              const started = performance.now();
+              row.dispatchEvent(
+                new KeyboardEvent('keydown', {key: 'Delete', bubbles: true}),
+              );
+              return performance.now() - started;
+            }""",
+        )
+        assert page.locator(".explorer-row.is-selected").count() == 4000
+        message = page.locator(".inline-question-text").first.text_content() or ""
+        assert message.startswith("Delete 4000 items?"), message
+        assert took < 1000, f"the Delete question took {took:.0f} ms"
     finally:
         context.close()
-        if folder.exists():
-            import shutil
-
-            shutil.rmtree(folder, ignore_errors=True)
 
 
-def test_explorer_multi_copy_pastes_every_entry(browser, harness, worktree):
+def test_explorer_multi_copy_pastes_every_entry(browser, harness, worktree, request):
     """Copy with two rows selected, then Paste into a folder: both files
     are copied there (one fsAction each)."""
     src = harness.work_dir / "multi-src"
     dest = harness.work_dir / "multi-dest"
+    for folder in (src, dest):
+        request.addfinalizer(partial(shutil.rmtree, folder, ignore_errors=True))
     src.mkdir()
     dest.mkdir()
     (src / "one.txt").write_text("one\n")
@@ -1341,10 +1514,6 @@ def test_explorer_multi_copy_pastes_every_entry(browser, harness, worktree):
         assert {c["dest"] for c in copies[-2:]} == {str(dest)}
     finally:
         context.close()
-        import shutil
-
-        shutil.rmtree(src, ignore_errors=True)
-        shutil.rmtree(dest, ignore_errors=True)
 
 
 def test_changes_panel_folds_each_worktree(browser, harness, worktree):
@@ -1372,26 +1541,14 @@ def test_changes_panel_folds_each_worktree(browser, harness, worktree):
         assert page.locator(
             "#scm-changes .scm-row[data-scm-worktree]", has_text="README.md",
         ).first.is_visible()
-        # A refresh re-renders the list with the fold kept.
-        statuses_before = len(_sent(frames, "gitStatus"))
+        # A refresh's reply (a new generation, never a repeat) re-renders
+        # the list: the header the fold was made on goes, and the new one
+        # keeps the fold.
+        old_hdr = wt_hdr.element_handle()
         page.click("#scm-refresh")
-        for _ in range(100):
-            if len(_sent(frames, "gitStatus")) > statuses_before:
-                break
-            page.wait_for_timeout(100)
-        assert len(_sent(frames, "gitStatus")) > statuses_before
-        # The reply re-renders the list; its header keeps the fold.
-        page.wait_for_function(
-            """() => {
-                 const hdr = Array.from(document.querySelectorAll(
-                   '#scm-changes .scm-worktree-hdr')).find(
-                   h => h.textContent.includes('wt-task'));
-                 return !!hdr && hdr.getAttribute('aria-expanded') === 'false';
-               }""",
-            timeout=15000,
-        )
-        page.wait_for_timeout(500)
-        wt_hdr = page.locator("#scm-changes .scm-worktree-hdr", has_text="wt-task")
+        page.wait_for_function("hdr => !hdr.isConnected", arg=old_hdr, timeout=15000)
+        old_hdr.dispose()
+        assert wt_hdr.count() == 1
         assert wt_hdr.get_attribute("aria-expanded") == "false"
         assert not page.locator(
             "#scm-changes .scm-row", has_text="wt-untracked.txt",
@@ -1497,6 +1654,7 @@ def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
         assert shows[-1]["sha"] == harness.shas["second"]
         assert shows[-1]["path"] == "dir/nested.py"
         # The renamed file: the left side is the parent's a.txt.
+        _show_view(page, "scm")
         files.filter(has_text="b.txt").first.click()
         _wait_tab_count(page, tabs_before + 2)
         page.wait_for_function(
@@ -1509,6 +1667,7 @@ def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
         assert _sent(frames, "gitShow")[-1]["origPath"] == "a.txt"
         # Clicking the same file again brings its tab back (with the
         # gitShow reply), no new tab.
+        _show_view(page, "scm")
         files.filter(has_text="nested.py").first.click()
         page.wait_for_function(
             f"document.querySelector('#content-tab-list .chat-tab.active')"
@@ -1517,6 +1676,7 @@ def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
         )
         assert page.locator(".chat-tab").count() == tabs_before + 2
         # The menu's Open Changes on a file of a commit is the same diff.
+        _show_view(page, "scm")
         files.filter(has_text="nested.py").first.click(button="right")
         assert _menu_labels(page) == ["Open Changes", "Open File"]
         page.keyboard.press("Escape")
@@ -1538,6 +1698,7 @@ def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
         assert last["sha"] == "" and last["mode"] == "diff"
         assert last["workDir"] == str(harness.work_dir)
         # Its context menu offers Open Changes ahead of Open File.
+        _show_view(page, "scm")
         wt_files.filter(has_text="README.md").first.click(button="right")
         assert _menu_labels(page)[:2] == ["Open Changes", "Open File"]
         page.keyboard.press("Escape")
@@ -1551,6 +1712,7 @@ def test_graph_file_click_opens_a_diff_editor(browser, harness, worktree):
         last = _sent(frames, "gitShow")[-1]
         assert last["workDir"] == str(worktree)
         # A deleted file: the right side is empty.
+        _show_view(page, "scm")
         wt_files.filter(has_text="b.txt").first.click()
         _wait_tab_count(page, tabs_before + 5)
         page.wait_for_function(
@@ -1604,7 +1766,7 @@ def test_graph_file_diff_without_monaco_is_a_unified_diff(browser, harness, work
 
 
 # The open folder picker in the flow of the chat pane: its box, the
-# bottom strip's, the transcript's, the composer's and the pane's; its
+# top strip's, the transcript's, the composer's and the pane's; its
 # role and name; what would make it a dialog over the page; and whether
 # the transcript is what lies under its own middle.
 _PICKER_PLACE_JS = """
@@ -1619,7 +1781,7 @@ _PICKER_PLACE_JS = """
   const x = (out.left + out.right) / 2;
   const y = (out.top + out.bottom) / 2;
   return {
-    picker: box('folder-picker'), strip: box('bottom-strip'), output: out,
+    picker: box('folder-picker'), strip: box('top-strip'), output: out,
     composer: box('input-area'), pane: box('app'),
     role: picker.getAttribute('role'),
     name: document.getElementById(picker.getAttribute('aria-labelledby')).textContent,
@@ -1661,16 +1823,21 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         # A region named by its title, in the flow of the chat pane: at
         # its top, where the transcript began, and over the transcript,
         # with nothing modal in the page.  The strip whose list opened
-        # it stays under the composer.  The transcript keeps most of
+        # it stays along the window's top, over the picker, and the
+        # composer ends the window.  The transcript keeps most of
         # its room and takes a click, which leaves the picker open.
+        # The picker's row takes its room in steps (main.js moveRow):
+        # the page is read once the row has it.
+        page.wait_for_function(_ROW_AT_REST_JS, arg="chat-panels")
         shown = page.evaluate(_PICKER_PLACE_JS)
         assert (shown["role"], shown["name"], shown["position"], shown["modal"]) == (
             "region", "Open Folder as Working Directory", "static", 0,
         )
         assert shown["picker"]["top"] == transcript_top
+        assert shown["strip"]["top"] == 0 < shown["strip"]["bottom"] <= shown["picker"]["top"] + 1
         assert shown["picker"]["bottom"] <= shown["output"]["top"] + 1
         assert shown["output"]["bottom"] <= shown["composer"]["top"] + 1
-        assert shown["composer"]["bottom"] <= shown["strip"]["top"] + 1
+        assert shown["composer"]["bottom"] == page.viewport_size["height"]
         assert shown["pane"]["left"] <= shown["picker"]["left"]
         assert shown["picker"]["right"] <= shown["pane"]["right"]
         assert shown["output"]["bottom"] - shown["output"]["top"] > 200
@@ -1823,6 +1990,7 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
         page.fill("#task-input", "a prompt to keep")
         page.click("#input-save-btn")
         page.wait_for_selector("#folder-picker:not([hidden])", timeout=15000)
+        page.wait_for_function(_ROW_AT_REST_JS, arg="composer-panels")
         saving = page.evaluate(_PICKER_PLACE_JS)
         assert (saving["name"], saving["position"], saving["modal"]) == ("Save Prompt", "static", 0)
         assert saving["output"]["bottom"] <= saving["picker"]["top"] + 1
@@ -1837,6 +2005,23 @@ def test_folder_picker_changes_the_workspace(browser, harness, worktree):
 
 _PDF_VIEWER = ".content-tab-view .pdf-viewer"
 _PDF_PAGE = _PDF_VIEWER + " .pdf-page"
+
+# Start recording, as ``window.cameWith``, how many fades ran on the
+# holder (an element around it, or itself) of the first element to come
+# that matches each selector of *holders* ({selector: its holder's}),
+# in the task that put the element into the page.
+_WATCH_COMING_JS = """holders => {
+  window.cameWith = {};
+  new MutationObserver(records => {
+    for (const record of records) for (const node of record.addedNodes) {
+      if (node.nodeType !== 1) continue;
+      for (const [selector, holder] of Object.entries(holders)) {
+        if (selector in window.cameWith || !node.matches(selector)) continue;
+        window.cameWith[selector] = node.closest(holder).getAnimations().length;
+      }
+    }
+  }).observe(document, {childList: true, subtree: true});
+}"""
 
 # Geometry of the viewer: [scroller client width, first page box width,
 # page count, zoom label, scroller scrollHeight, scroller clientHeight].
@@ -1946,7 +2131,7 @@ def _wait_pdf_at_first_page(page) -> None:
 
 
 _PDFJS_MODULE = (
-    "https://cdn.jsdelivr.net/npm/pdfjs-dist@6.3.289/legacy/build/pdf.min.mjs"
+    "https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/legacy/build/pdf.min.mjs"
 )
 
 
@@ -2016,29 +2201,15 @@ def _wait_pdf_rendered(page) -> None:
     if page.locator(_PDF_PAGE + " canvas").count() > 0:
         return
     note = page.locator(".content-tab-view .content-binary-note").first.inner_text()
+    # Bounded: a CDN that takes the request and never answers is unreachable too.
     cdn_ok = page.evaluate(
-        "url => fetch(url, {method: 'HEAD'}).then(r => r.ok).catch(() => false)",
+        "url => fetch(url, {method: 'HEAD', signal: AbortSignal.timeout(15000)})"
+        ".then(r => r.ok).catch(() => false)",
         _PDFJS_MODULE,
     )
     if cdn_ok:
         pytest.fail("pdf.js viewer failed with the CDN reachable: " + note)
     pytest.skip("pdf.js CDN unreachable: " + note)
-
-
-def _inject_file_link(page, path: str, link_id: str) -> None:
-    """Append a ``span.kiss-filelink[data-path]`` for *path* to the chat
-    output, the link a linkified tool output would carry."""
-    page.evaluate(
-        """([path, linkId]) => {
-          const span = document.createElement('span');
-          span.className = 'kiss-filelink';
-          span.id = linkId;
-          span.dataset.path = path;
-          span.textContent = path;
-          document.getElementById('output').appendChild(span);
-        }""",
-        [path, link_id],
-    )
 
 
 def _pdf_bytes(pages: int) -> bytes:
@@ -2089,11 +2260,20 @@ def test_pdf_click_opens_a_viewer_tab(browser, harness, worktree):
     try:
         _open_explorer(page)
         tabs_before = page.locator(".chat-tab").count()
+        page.evaluate(_WATCH_COMING_JS, {
+            ".pdf-page": ".pdf-pages", ".pdf-page-input": ".pdf-status",
+            ".pdf-page canvas": "canvas",
+        })
         _explorer_row(page, "report.pdf").click()
         _wait_tab_count(page, tabs_before + 1)
         page.locator(_PDF_VIEWER).wait_for(timeout=15000)
         assert page.locator(".content-tab-view iframe").count() == 0
         _wait_pdf_rendered(page)
+        # The pages, the toolbar's page count in place of "Loading…", and
+        # then the picture of each page come with a fade.
+        assert page.evaluate("window.cameWith") == {
+            ".pdf-page": 1, ".pdf-page-input": 1, ".pdf-page canvas": 1,
+        }
         # No error toast: the reply carried the bytes, not an error.
         assert "Cannot display" not in page.locator("body").inner_text()
         geo = page.evaluate(_PDF_GEOMETRY_JS)
@@ -2169,6 +2349,7 @@ def test_pdf_click_opens_a_viewer_tab(browser, harness, worktree):
         )
         # Clicking the open PDF again reloads it in the same tab: the old
         # viewer (and its worker) go, a fresh one draws the page.
+        _show_view(page, "explorer")
         _explorer_row(page, "report.pdf").click()
         page.wait_for_function(
             f"""() => {{
@@ -2181,6 +2362,7 @@ def test_pdf_click_opens_a_viewer_tab(browser, harness, worktree):
         )
         _wait_tab_count(page, tabs_before + 1)
         # An image opens as a picture.
+        _show_view(page, "explorer")
         _explorer_row(page, "dot.png").click()
         _wait_tab_count(page, tabs_before + 2)
         img = page.locator(".content-tab-view img.content-image")
@@ -2253,9 +2435,10 @@ def _answer_from_cdn(route) -> None:
     comes or goes (see ``goto_retrying_network_change``); Playwright's
     client is not Chromium's and carries on.  Where that client cannot
     reach the CDN either (no test stages that), the page is left to try
-    and ``_wait_pdf_rendered`` skips."""
+    and ``_wait_pdf_rendered`` skips.  The download is bounded like the
+    viewer's own wait, so a stalled CDN cannot hold the page's load."""
     try:
-        response = route.fetch()
+        response = route.fetch(timeout=15000)
     except PlaywrightError:
         route.continue_()
     else:
@@ -2297,17 +2480,38 @@ def test_pdf_viewer_retries_a_dropped_cdn_fetch(browser, harness, worktree):
     once, so the page is drawn instead of the tab saying "Cannot display".
     The drop made here uses up that one retry: a real drop under the
     retry's download would rightly end in "Cannot display", so Playwright
-    does that download (``_answer_from_cdn``)."""
+    does that download (``_answer_from_cdn``).
+
+    Only the module is dropped, with the first worker download held in
+    flight: the viewer stops that download before it starts the retry,
+    so no first-attempt download outlives its attempt."""
     context, page, frames = _open_page(browser, harness)
-    requests = _route_pdfjs(
-        context,
-        lambda route, n: route.abort("connectionfailed") if n == 1 else _answer_from_cdn(route),
-    )
+    events: list[tuple[str, str]] = []
+    held = []
+
+    def note(kind, request):
+        if fnmatchcase(request.url, _PDFJS_BUILD_GLOB):
+            events.append((kind, _pdfjs_file(request.url)))
+
+    def decide(route, n):
+        if n > 1:
+            _answer_from_cdn(route)
+            return
+        held.append(route)
+        if len(held) == 2:
+            module = next(r for r in held if _pdfjs_file(r.request.url) == "pdf.min.mjs")
+            module.abort("connectionfailed")
+
+    context.on("request", lambda request: note("request", request))
+    context.on("requestfailed", lambda request: note("failed", request))
+    requests = _route_pdfjs(context, decide)
     try:
         _open_report_pdf(page)
         _wait_pdf_rendered(page)
         assert page.locator(_PDF_VIEWER + " div.content-binary-note").count() == 0
         assert Counter(requests) == {"pdf.min.mjs": 2, "pdf.worker.min.mjs": 2}
+        retry = [i for i, event in enumerate(events) if event == ("request", "pdf.min.mjs")][1]
+        assert ("failed", "pdf.worker.min.mjs") in events[:retry], events
     finally:
         context.close()
 
@@ -2326,6 +2530,7 @@ def test_pdf_viewer_gives_up_after_one_retry(browser, harness, worktree):
         assert Counter(requests) == {"pdf.min.mjs": 2, "pdf.worker.min.mjs": 2}
         context.unroute(_PDFJS_BUILD_GLOB)
         _pdfjs_through_playwright(context)
+        _show_view(page, "explorer")
         _explorer_row(page, "report.pdf").click()
         # The reopened tab replaces the failed viewer (and its note).
         page.locator(_PDF_VIEWER + " div.content-binary-note").wait_for(
@@ -2341,20 +2546,66 @@ def test_pdf_viewer_does_not_retry_an_http_error(browser, harness, worktree):
     """An HTTP error for the worker script is final: one request, and
     the note names the status."""
     context, page, frames = _open_page(browser, harness)
-
-    def decide(route, n):
-        if route.request.url.endswith("/pdf.worker.min.mjs"):
-            route.fulfill(status=503, body="")
-        else:
-            route.continue_()
-
-    requests = _route_pdfjs(context, decide)
+    held: list = []
+    requests = _route_pdfjs(context, partial(_fail_worker_hold_module, held))
     try:
+        page.evaluate(_WATCH_COMING_JS, {".pdf-scroller > div.content-binary-note": "div"})
         _open_report_pdf(page)
         assert _pdf_note(page) == "Cannot display report.pdf: Error: pdf.js worker HTTP 503"
-        assert requests.count("pdf.worker.min.mjs") == 1
+        assert Counter(requests) == {"pdf.min.mjs": 1, "pdf.worker.min.mjs": 1}
+        # The note comes with a fade.
+        assert page.evaluate("window.cameWith") == {".pdf-scroller > div.content-binary-note": 1}
+    finally:
+        for route in held:
+            route.abort()
+        context.close()
+
+
+def _fail_worker_hold_module(held: list, route, n: int) -> None:
+    """Answer the pdf.js worker download with HTTP 503 and keep the
+    module import pending (into *held*, aborted at teardown): the 503 is
+    the only failure, with no live CDN download racing it."""
+    if route.request.url.endswith("/pdf.worker.min.mjs"):
+        route.fulfill(status=503, body="")
+    else:
+        held.append(route)
+
+
+# A PDF whose page paints a radial shading with a negative first radius:
+# the canvas refuses that gradient (IndexSizeError), so pdf.js opens the
+# document and fails to draw its page.
+_UNDRAWABLE_PDF = (
+    b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+    b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+    b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R"
+    b" /Resources << /Shading << /Sh0 << /ShadingType 3 /ColorSpace /DeviceRGB"
+    b" /Coords [50 50 -5 50 50 20] /Function << /FunctionType 2 /Domain [0 1]"
+    b" /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >> >> endobj\n"
+    b"4 0 obj << /Length 7 >>\nstream\n/Sh0 sh\nendstream\nendobj\n"
+    b"trailer << /Root 1 0 R >>\n%%EOF\n"
+)
+
+
+def test_pdf_page_that_cannot_be_drawn_says_so_on_its_paper(browser, harness, worktree):
+    """A page pdf.js fails to draw says so in its own box, and the note
+    comes with a fade."""
+    pdf = harness.work_dir / "undrawable.pdf"
+    pdf.write_bytes(_UNDRAWABLE_PDF)
+    context, page, frames = _open_page(browser, harness)
+    _pdfjs_through_playwright(context)
+    try:
+        _open_report_pdf(page)
+        _wait_pdf_rendered(page)  # skips where pdf.js cannot be downloaded
+        page.evaluate(_WATCH_COMING_JS, {".pdf-page > div.content-binary-note": "div"})
+        _inject_file_link(page, str(pdf), "lnk-undrawable")
+        page.click("#lnk-undrawable")
+        note = page.locator(_PDF_PAGE + " > div.content-binary-note")
+        note.wait_for(timeout=15000)
+        assert note.inner_text().startswith("Cannot display page 1: IndexSizeError")
+        assert page.evaluate("window.cameWith") == {".pdf-page > div.content-binary-note": 1}
     finally:
         context.close()
+        pdf.unlink()
 
 
 def test_pdf_scrolls_and_pinch_zooms_on_a_phone(browser, harness, worktree):
@@ -2417,17 +2668,18 @@ def test_pdf_scrolls_and_pinch_zooms_on_a_phone(browser, harness, worktree):
         context.close()
 
 
-def test_pdf_zoom_keeps_the_point_under_the_gesture(browser, harness, worktree):
+def test_pdf_zoom_keeps_the_point_under_the_gesture(browser, harness, worktree, request):
     """Zooming a multi-page PDF anchors the document point at the centre
     of the view (the gaps between pages do not scale, so page 5 must be
     anchored on page 5, not on a scaled scroll offset), pages that
     scroll a screen away give their canvas back, and the toolbar's page
     indicator follows the page under the middle of the view."""
     pdf = harness.work_dir / "pages8.pdf"
+    request.addfinalizer(partial(pdf.unlink, missing_ok=True))
     pdf.write_bytes(_pdf_bytes(8))
     context, page, frames = _open_page(browser, harness, width=_PDF_PAGE_WIDTH)
-    _pdfjs_through_playwright(context)
     try:
+        _pdfjs_through_playwright(context)
         _inject_file_link(page, str(pdf), "lnk-pdf8")
         page.click("#lnk-pdf8")
         page.locator(_PDF_VIEWER).wait_for(timeout=15000)
@@ -2529,17 +2781,18 @@ _PDF_PAGE_TOP_JS = """n => {
 }"""
 
 
-def test_pdf_page_field_jumps_to_the_typed_page(browser, harness, worktree):
+def test_pdf_page_field_jumps_to_the_typed_page(browser, harness, worktree, request):
     """The page number in the toolbar is a field: a number typed into it
     and Enter scrolls that page to the top of the view (out-of-range
     numbers go to the first or last page, a non-number goes nowhere),
     scrolling leaves a number being typed alone, and Escape abandons
     the edit."""
     pdf = harness.work_dir / "pages8.pdf"
+    request.addfinalizer(partial(pdf.unlink, missing_ok=True))
     pdf.write_bytes(_pdf_bytes(8))
     context, page, frames = _open_page(browser, harness, width=_PDF_PAGE_WIDTH)
-    _pdfjs_through_playwright(context)
     try:
+        _pdfjs_through_playwright(context)
         _inject_file_link(page, str(pdf), "lnk-pdf8")
         page.click("#lnk-pdf8")
         page.locator(_PDF_VIEWER).wait_for(timeout=15000)
@@ -2648,7 +2901,7 @@ def _wait_pdf_page_width(page, width: float) -> None:
     )
 
 
-def test_pdf_keyboard_shortcuts_move_pages_and_zoom(browser, harness, worktree):
+def test_pdf_keyboard_shortcuts_move_pages_and_zoom(browser, harness, worktree, request):
     """With the viewer on screen and nothing focused, PageDown / ArrowRight
     and PageUp / ArrowLeft move one page forward and back, Home / End go
     to the first / last page, Ctrl/Cmd+0 fits the width and Ctrl/Cmd
@@ -2656,15 +2909,16 @@ def test_pdf_keyboard_shortcuts_move_pages_and_zoom(browser, harness, worktree):
     field, with Shift or Alt held, while the viewer's tab is hidden, and
     the arrows pan instead once the pages are wider than the view."""
     pdf = harness.work_dir / "pages8.pdf"
+    request.addfinalizer(partial(pdf.unlink, missing_ok=True))
     pdf.write_bytes(_pdf_bytes(8))
     received: list[dict] = []
     context, page, frames = _open_page(
         browser, harness, width=_PDF_PAGE_WIDTH, received_frames=received
     )
-    _pdfjs_through_playwright(context)
     errors: list[str] = []
-    page.on("pageerror", lambda err: errors.append(str(err)))
     try:
+        _pdfjs_through_playwright(context)
+        page.on("pageerror", lambda err: errors.append(str(err)))
         _inject_file_link(page, str(pdf), "lnk-pdf8")
         page.click("#lnk-pdf8")
         page.locator(_PDF_VIEWER).wait_for(timeout=15000)
@@ -2823,7 +3077,7 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
     are confined to it (a New File... lands on disk inside it) and the
     removed folder leaves nothing behind but the files on disk.  The
     Explorer has no control that makes a folder the working directory:
-    its first folder is the one the bottom strip's drop-down shows, and
+    its first folder is the one the top strip's drop-down shows, and
     it follows a pick made there.
     """
     context, page, frames = _open_page(browser, harness)
@@ -2875,6 +3129,7 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
         assert "only" in page.locator(".content-tab-view").last.inner_text()
         # New File... on the added folder lands on disk inside it (the
         # daemon accepted the folder as the action's workDir).
+        _show_view(page, "explorer")
         plain_root = page.locator(_row_at(plain, ".is-root"))
         plain_root.click(button="right")
         labels = _menu_labels(page)
@@ -2888,12 +3143,14 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
         box.wait_for(timeout=5000)
         box.fill("added.txt")
         box.press("Enter")
+        _wait_tab_count(page, tabs_before + 2)
+        _show_view(page, "explorer")
         page.wait_for_selector(
             _row_at(os.path.join(plain, "added.txt")), timeout=15000,
         )
         assert (harness.plain_dir / "added.txt").is_file()
         (harness.plain_dir / "added.txt").unlink()
-        # The chat's folder is picked in the bottom strip.  Picking the
+        # The chat's folder is picked in the top strip.  Picking the
         # added folder there makes it the tree's first folder: it is
         # shown once, as the chat's folder, which no button removes.
         # The pick is the chat's own: the daemon keeps its working
@@ -2934,38 +3191,43 @@ def test_add_folder_and_remove_beside_the_chats_folder(browser, harness, worktre
         context.close()
 
 
-def test_history_groups_tasks_by_chat_with_day_separators(browser, harness, worktree):
+def _seed_history_task(request, task: str, chat_id: str, ts: float) -> str:
+    """Store the finished task *task* at the time *ts* in the chat
+    *chat_id* (``""``: a new chat) and return the chat's id.  The other
+    tests share the daemon: the test's finalizer deletes the chat (its
+    tasks, events and summary), also when the page never opens."""
+    task_id, chat = persistence._add_task(task, chat_id)
+    request.addfinalizer(partial(persistence._delete_chat, chat))
+    persistence._save_task_result("done", task_id=task_id)
+    with persistence._rw_lock.write_lock():
+        persistence._get_db().execute(
+            "UPDATE task_history SET timestamp = ? WHERE id = ?", (ts, task_id),
+        )
+    return chat
+
+
+def test_history_groups_tasks_by_chat_with_day_separators(browser, harness, worktree, request):
     """The Tasks view groups the daemon's history by chat, newest chat
     first, under "Today" / "Yesterday" / date separators."""
-    import datetime as _dt
-
-    import kiss.agents.sorcar.persistence as th
-
-    def _add(task: str, chat_id: str, ts: float) -> str:
-        task_id, chat = th._add_task(task, chat_id)
-        th._save_task_result("done", task_id=task_id)
-        db = th._get_db()
-        with th._rw_lock.write_lock():
-            db.execute("UPDATE task_history SET timestamp = ? WHERE id = ?", (ts, task_id))
-        return chat
-
-    noon = _dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
+    noon = datetime.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
     today = noon.timestamp()
     day = 86400.0
-    chat_a = _add("alpha one", "", today - 600)
-    _add("alpha two", chat_a, today)
-    chat_b = _add("beta one", "", today - 300)
-    chat_c = _add("gamma one", "", today - day)
-    _add("beta zero", chat_b, today - day - 60)
-    chat_d = _add("delta one", "", today - 3 * day)
+    chat_a = _seed_history_task(request, "alpha one", "", today - 600)
+    _seed_history_task(request, "alpha two", chat_a, today)
+    chat_b = _seed_history_task(request, "beta one", "", today - 300)
+    chat_c = _seed_history_task(request, "gamma one", "", today - day)
+    _seed_history_task(request, "beta zero", chat_b, today - day - 60)
+    chat_d = _seed_history_task(request, "delta one", "", today - 3 * day)
     # Chat B has been summarised (as `upsert_chat_summary` does when a
     # task finishes); its panel header shows the summary, not "beta zero".
-    with th._rw_lock.write_lock():
-        th._get_db().execute(
+    with persistence._rw_lock.write_lock():
+        persistence._get_db().execute(
             "INSERT INTO chat_summaries (chat_id, summary, last_launched) VALUES (?, ?, ?)",
             (chat_b, "Beta rollout and follow-up", int((today - 300) * 1000)),
         )
-    context, page, frames = _open_page(browser, harness)
+    # The page's clock stands at the noon the rows are dated by: a run
+    # that crosses midnight still labels them Today and Yesterday.
+    context, page, frames = _open_page(browser, harness, fixed_time=today)
     try:
         page.wait_for_selector("#history-list .history-chat-group", timeout=15000)
         assert (
@@ -2984,11 +3246,15 @@ def test_history_groups_tasks_by_chat_with_day_separators(browser, harness, work
                          .map(t => t.textContent).join(',') + ']'
                      : el.className)"""
         )
-        three_days = noon - _dt.timedelta(days=3)
+        # An older day names its year when that is not this one's (the
+        # first three days of January).
+        three_days = noon - datetime.timedelta(days=3)
+        label_options = {"weekday": "short", "month": "short", "day": "numeric"}
+        if three_days.year != noon.year:
+            label_options["year"] = "numeric"
         label = page.evaluate(
-            "ts => new Date(ts * 1000).toLocaleDateString(undefined, "
-            "{weekday: 'short', month: 'short', day: 'numeric'})",
-            three_days.timestamp(),
+            "([ts, options]) => new Date(ts * 1000).toLocaleDateString(undefined, options)",
+            [three_days.timestamp(), label_options],
         )
         assert shape == [
             "sep:Today",
@@ -3062,51 +3328,17 @@ def test_history_groups_tasks_by_chat_with_day_separators(browser, harness, work
             )
     finally:
         context.close()
-        db = th._get_db()
-        with th._rw_lock.write_lock():
-            db.execute(
-                "DELETE FROM task_history WHERE chat_id IN (?, ?, ?, ?)",
-                (chat_a, chat_b, chat_c, chat_d),
-            )
 
 
-def test_history_click_survives_mid_press_refresh(browser, harness, worktree):
+def test_history_click_survives_mid_press_refresh(browser, harness, worktree, request):
     """A real mouse press held on a history row while a changed-data
     refresh arrives over the WebSocket still opens the task: the
     destructive rebuild is deferred past the browser-synthesized click."""
-    import datetime as _dt
-
-    import kiss.agents.sorcar.persistence as th
-
-    def _add(task: str, ts: float) -> str:
-        task_id, chat = th._add_task(task, "")
-        th._save_task_result("done", task_id=task_id)
-        db = th._get_db()
-        with th._rw_lock.write_lock():
-            db.execute(
-                "UPDATE task_history SET timestamp = ? WHERE id = ?",
-                (ts, task_id),
-            )
-        return chat
-
-    noon = _dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
-    today = noon.timestamp()
-    chat_a = _add("hold target", today - 60)
-    chat_b = _add("other row", today - 120)
+    today = time.time()
+    chat_a = _seed_history_task(request, "hold target", "", today - 60)
+    _seed_history_task(request, "other row", "", today - 120)
     context, page, frames = _open_page(browser, harness)
     try:
-        # Capture INBOUND WebSocket frames over CDP so the test can
-        # prove the changed-data reply arrived while the mouse was still
-        # held (a fixed sleep could silently miss the race).
-        received: list[str] = []
-        cdp = context.new_cdp_session(page)
-        cdp.on(
-            "Network.webSocketFrameReceived",
-            lambda ev: received.append(
-                ev.get("response", {}).get("payloadData", ""),
-            ),
-        )
-        cdp.send("Network.enable")
         page.wait_for_selector("#history-list .history-chat-group", timeout=15000)
         # Open the collapsed chat panel so its row can be pressed; the
         # explicit expand survives the parked rebuild below.
@@ -3116,15 +3348,18 @@ def test_history_click_survives_mid_press_refresh(browser, harness, worktree):
         ).click()
         row = page.locator(".sidebar-item", has_text="hold target")
         row.scroll_into_view_if_needed()
+        pressed = row.element_handle()
         box = row.bounding_box()
         assert box is not None
+        # Registered after the app's own listener: once it has seen the
+        # filtered reply, the app has handled that reply too (one dispatch).
+        page.evaluate(_NOTE_FILTERED_HISTORY_JS)
         page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         page.mouse.down()
         # A real refetch with DIFFERENT data (the search narrows the
         # page to one row) arrives while the button is held: the
         # destructive rebuild must be parked, keeping both rows and the
         # pressed node alive.
-        received.clear()
         page.evaluate(
             """() => {
                  const s = document.getElementById('history-search');
@@ -3132,28 +3367,10 @@ def test_history_click_survives_mid_press_refresh(browser, harness, worktree):
                  s.dispatchEvent(new Event('input', {bubbles: true}));
                }"""
         )
-        for _ in range(100):
-            if any(
-                '"history"' in frame and "other row" not in frame
-                for frame in received
-                if '"sessions"' in frame
-            ):
-                break
-            page.wait_for_timeout(50)
-        else:
-            raise AssertionError("filtered history reply never arrived")
-        # The CDP event proves network receipt; the page's message task
-        # is queued behind it.  Drain the renderer's task queue (each
-        # evaluate is a full round-trip through the page's event loop)
-        # plus an idle beat, so renderHistory has DEMONSTRABLY processed
-        # the reply while the mouse is still held ...
-        page.evaluate("0")
-        page.evaluate("0")
-        page.wait_for_timeout(300)
-        # ... and the changed page was parked, keeping both rows AND the
-        # pressed row itself alive.
+        page.wait_for_function("() => window.__filteredHistory === true", timeout=10000)
         assert page.locator("#history-list .sidebar-item").count() == 2
-        assert row.count() == 1
+        assert pressed.evaluate("el => el.isConnected")
+        pressed.dispose()
         page.mouse.up()
         # The browser-synthesized click still opens the pressed task.
         page.wait_for_function(
@@ -3173,9 +3390,15 @@ def test_history_click_survives_mid_press_refresh(browser, harness, worktree):
         )
     finally:
         context.close()
-        db = th._get_db()
-        with th._rw_lock.write_lock():
-            db.execute(
-                "DELETE FROM task_history WHERE chat_id IN (?, ?)",
-                (chat_a, chat_b),
-            )
+
+
+# Notes (``window.__filteredHistory``) the history reply of the search
+# for "hold": its rows name the target and not the other task.
+_NOTE_FILTERED_HISTORY_JS = """() => window.addEventListener('message', event => {
+  const ev = event.data;
+  if (!ev || ev.type !== 'history' || ev.project) return;
+  const rows = JSON.stringify(ev.sessions || []);
+  if (rows.includes('hold target') && !rows.includes('other row')) {
+    window.__filteredHistory = true;
+  }
+})"""

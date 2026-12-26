@@ -95,6 +95,26 @@ class EmailSea(ChannelSea):
         return system_prompt + "\n\n" + EmailAgent.channel_system_prompt
 
 
+def _one_line(value: str) -> str:
+    """Return *value* as one line: each line break, with the blanks around it, is one space.
+
+    A line break is any character ``str.splitlines`` splits at, which
+    are the ones ``EmailMessage`` refuses in a header value.
+    """
+    return " ".join(line.strip() for line in value.splitlines()).strip()
+
+
+def _header(msg: Message, name: str) -> str:
+    """Return the header *name* of *msg* unfolded, ``""`` when the mail has none.
+
+    The parser leaves a header that its sender folded over several
+    lines (RFC 5322, 2.2.3) folded: ``parseaddr`` then takes the first
+    word of a folded display name for the address, and the line break
+    cannot go into a header of the reply.
+    """
+    return _one_line(str(msg.get(name, "")))
+
+
 def _decode_header_value(value: str) -> str:
     """Decode an RFC 2047 encoded header value to a readable string."""
     try:
@@ -155,10 +175,10 @@ def _is_automated_mail(msg: Message) -> bool:
     marker, it carries ``Auto-Submitted`` other than ``no``, its
     ``Precedence`` is bulk/junk/list, or it has a ``List-Id`` header.
     """
-    from_addr = parseaddr(str(msg.get("From", "")))[1].lower()
+    from_addr = parseaddr(_header(msg, "From"))[1].lower()
     if any(marker in from_addr for marker in _AUTOMATED_FROM_MARKERS):
         return True
-    auto_submitted = str(msg.get("Auto-Submitted", "")).strip().lower()
+    auto_submitted = _header(msg, "Auto-Submitted").lower()
     if auto_submitted and auto_submitted != "no":
         return True
     return _is_bulk_mail(msg)
@@ -169,7 +189,7 @@ def _is_bulk_mail(msg: Message) -> bool:
 
     Its ``Precedence`` is bulk/junk/list, or it has a ``List-Id`` header.
     """
-    if str(msg.get("Precedence", "")).strip().lower() in _AUTOMATED_PRECEDENCE:
+    if _header(msg, "Precedence").lower() in _AUTOMATED_PRECEDENCE:
         return True
     return msg.get("List-Id") is not None
 
@@ -202,12 +222,12 @@ def _normalize_mail(msg: Message, mailbox: str) -> dict[str, str]:
         ``channel_id`` (mailbox), ``thread_ts`` (Message-ID),
         ``subject``, and ``reply_to`` (Reply-To address, may be empty).
     """
-    username, from_addr = parseaddr(str(msg.get("From", "")))
-    reply_to = parseaddr(str(msg.get("Reply-To", "")))[1]
-    subject = _decode_header_value(str(msg.get("Subject", ""))).strip()
+    username, from_addr = parseaddr(_header(msg, "From"))
+    reply_to = parseaddr(_header(msg, "Reply-To"))[1]
+    subject = _decode_header_value(_header(msg, "Subject")).strip()
     ts = ""
     try:
-        date = parsedate_to_datetime(str(msg.get("Date", "")))
+        date = parsedate_to_datetime(_header(msg, "Date"))
         if date is not None:
             if date.tzinfo is None:  # a ``-0000`` date is UTC, not the machine's zone
                 date = date.replace(tzinfo=UTC)
@@ -220,7 +240,7 @@ def _normalize_mail(msg: Message, mailbox: str) -> dict[str, str]:
         "username": _decode_header_value(username),
         "text": f"Subject: {subject}\n\n{_message_body_text(msg)}",
         "channel_id": mailbox,
-        "thread_ts": str(msg.get("Message-ID", "")).strip(),
+        "thread_ts": _header(msg, "Message-ID"),
         "subject": subject,
         "reply_to": reply_to,
     }
@@ -263,7 +283,7 @@ def _store_result(status: str) -> str:
 
 def _angle(message_id: str) -> str:
     """Wrap a Message-ID in angle brackets if missing."""
-    message_id = message_id.strip()
+    message_id = _one_line(message_id)
     if message_id and not message_id.startswith("<"):
         return f"<{message_id}>"
     return message_id
@@ -278,7 +298,9 @@ def _build_outbound(
         from_addr: Sender address.
         to_addr: Recipient address.
         subject: Subject line; prefixed with ``Re: `` when replying
-            (unless already present).
+            (unless already present).  A line break in it (an encoded
+            word decodes to one, a route kept before headers were read
+            unfolded holds one) is sent as a space.
         body: Plain-text body.
         in_reply_to: Message-ID being replied to; sets ``In-Reply-To``
             and ``References``.
@@ -296,7 +318,7 @@ def _build_outbound(
             subject = f"Re: {subject}"
     msg["From"] = from_addr
     msg["To"] = to_addr
-    msg["Subject"] = subject
+    msg["Subject"] = _one_line(subject)
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid()
     msg.set_content(body)

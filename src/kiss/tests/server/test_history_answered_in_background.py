@@ -21,7 +21,6 @@ page takes the link's whole budget and the ordering is observable.
 from __future__ import annotations
 
 import socket
-import time
 from pathlib import Path
 
 from kiss.agents.sorcar import machine_channel
@@ -57,7 +56,6 @@ class HistoryAnsweredInBackgroundTest(TwoClientHarness):
         client.ready()
         self.wait_event(client, "models")
 
-        started = time.monotonic()
         client.send({"type": "getHistory", "query": "", "offset": 0, "generation": 7})
         client.send({"type": "activeTasksQuery"})
         # A later page of the connection: fast (this daemon's rows only),
@@ -67,12 +65,6 @@ class HistoryAnsweredInBackgroundTest(TwoClientHarness):
             "machine": mach.LOCAL_MACHINE,
         })
         self.wait_event(client, "activeTasksResponse")
-        self.assertLess(
-            time.monotonic() - started, mach.REQUEST_TIMEOUT / 2,
-            "activeTasksQuery waited for the machine's history",
-        )
-        self.assertEqual(client.of_type("history"), [])
-
         slow = self.wait_event(client, "history", timeout=60.0)
         self.assertEqual(slow["generation"], 7)
         self.assertEqual(slow["machines"], ["hole"])
@@ -80,5 +72,11 @@ class HistoryAnsweredInBackgroundTest(TwoClientHarness):
         fast = self.wait_event(client, "history", generation=8, timeout=20.0)
         self.assertEqual(fast["sessions"], slow["sessions"])
         replies = ("activeTasksResponse", "history")
-        order = [e["type"] for e in client.events if e["type"] in replies]
-        self.assertEqual(order, ["activeTasksResponse", "history", "history"])
+        # The order the frames arrived in, not how fast: the reply to the
+        # query sent after the slow page came first.
+        order = [
+            (e["type"], e.get("generation")) for e in client.events if e["type"] in replies
+        ]
+        self.assertEqual(
+            order, [("activeTasksResponse", None), ("history", 7), ("history", 8)],
+        )

@@ -8,9 +8,10 @@
 sub panel of the right sidebar (one of the row's small icon buttons there,
 which leaves the header as short as it was without it), and a big one into
 the head row of the left sidebar and over the top right corner of the chat
-view's transcript.  A press fixes the panel over the whole window (a class
-on the element; nothing moves in the document), the button is the close button
-then, and it or Escape puts the panel back.  A phone's chats, chat and file
+view's transcript.  A press fixes the panel over the whole window under the
+strip along its top, which keeps its place (a class on the element; nothing
+moves in the document), the button is the close button then, and it or
+Escape puts the panel back.  A phone's chats, chat and file
 screens fill the window already: there the big buttons show only on a panel
 that fills the window, to close it.  The composer's fold button
 (``#input-drawer-btn``) is the twin of Send at the left end of the button
@@ -22,25 +23,32 @@ The tests measure the real page in headless Chromium with element boxes
 ``document.elementFromPoint``; nothing is judged from a picture:
 
 * the buttons' size and place in their headers, in the docked desktop
-  layout, on a phone and in a narrow mouse window (32px, 40px under a
+  layout, on a phone and in a narrow mouse window (24px, 28px under a
   finger on a touch device's wide side, where it shows them; 14px in a
   sub panel's header, which stays 12px or 14px high,
-  with a press area of 24px, 32px across under a finger), and the close
+  with a press area of 24px, 44px across under a finger), and the close
   button a panel has while it fills the window: bigger (40px, 44px under
   a finger), with a frame and an opaque ground;
 * a phone's Chats screen has neither a close button nor an expand
   button, its chat no expand button and no room kept for one over the
   transcript; a panel that fills the window on the device's wide side
   keeps the window and its close button on the phone;
-* an expanded panel covers the window with an opaque ground and its
-  content fills it; a close leaves every box, scroll position and fold
+* an expanded panel covers the window under the strip along its top
+  (machine, working directory, project: in sight and in reach over
+  every panel) with an opaque ground and its content fills it; a close
+  leaves every box, scroll position and fold
   state where it was (a list that was at its top is at its top again)
   and the focus on the expand button;
 * Escape belongs to a popover that is open inside the panel first, and
   to the panel before the drawer the panel lies in;
+* a press and Escape show the window's change as a blend of its two
+  pictures (a view transition of 120ms); the page's own calls, a hidden
+  page and a user who wants less motion get the change at once;
+* a change that waits a frame for that blend is made before the key
+  or the page's call that comes next, and never after it; a panel that
+  is leaving the page is not put over the window;
 * ``PanelExpand.expand`` takes a panel out of a closed drawer, takes
-  the window over from the panel that fills it, and chooses the tab of
-  a pane that is not on show;
+  the window over from the panel that fills it;
 * the content pane (the files, the browser and the terminal, each in a
   tab) has its button at the end of its row of tabs beside the chat,
   and over the end of the tab strip where a file stands in the chat's
@@ -61,24 +69,28 @@ keys, and real fingers for the phone's swipes (CDP touch events).
 
 from __future__ import annotations
 
+import contextlib
 import json
+from functools import partial
 
 import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from kiss.agents.seas.recommendations.recommendations_sea import recommendations_file
 from kiss.agents.sorcar import persistence
 from kiss.tests.conftest import (
     goto_retrying_network_change,
     mark_version_seen,
     reload_retrying_network_change,
+    wait_two_frames,
 )
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
+from kiss.tests.webapp.test_iphone_display_corners import _COMPOSER_AT_REST_JS
 from kiss.tests.webapp.test_mobile_swipe_screens import (
     _VIEW,
+    _drag,
     _open_file_from_drawer,
     _swipe_left,
     _swipe_right,
@@ -86,6 +98,7 @@ from kiss.tests.webapp.test_mobile_swipe_screens import (
     _wait_screen,
 )
 from kiss.tests.webapp.test_phone_machine_dropdown import _IPHONE_UA
+from kiss.tests.webapp.test_tips_window import _wait_startup_focus
 from kiss.tests.webapp.test_workspace_sections import (
     _explorer_row,
     _show_view,
@@ -108,15 +121,17 @@ _CHAT_BTN = "#app > .kiss-expand-btn"
 _SAME = 0.01
 # How far from the window's top right corner the close button may be.
 _CORNER = 24
-# The header of a sub panel of the right sidebar: its icon buttons, the
-# expand button among them (--meta-hdr-row), and its title's one line,
-# which is the whole row while it holds no other button
-# (Recommendations; Machines, #meta-users, where its header shows
-# none).  The heights the rows had before they held an expand button.
+# The header of a sub panel of the right sidebar: a bar of one height
+# (--meta-hdr-h; taller under a finger) around its icon buttons, the
+# expand button among them (--meta-hdr-row), and its title, which is
+# all the bar holds besides that button in Apps and Recommendations.
 _HEADER_ICON = 14
+_HEADER_BAR = 36
+_FINGER_BAR = 44
+# The title's one line, all a bare row is high while it holds no other
+# button: the header of a window too short for bars.
 _TITLE_ROW = 12
-_TITLE_ONLY = ("meta-recommendations",)
-_TITLE_ONLY_OR_NOT = ("meta-users",)
+_SECTION_IDS = ["meta-launcher-section", "meta-recommendations"]
 
 # Every box a close must put back, as [left, top, width, height], the
 # scroll position of everything that scrolls, and the folded sub panels.
@@ -129,7 +144,7 @@ _LAYOUT_JS = (
   const boxes = {};
   const scroll = {};
   for (const sel of ['#app', '#sidebar', '#meta-panel', '#output', '#input-area',
-                     '#bottom-strip', '.sidebar-expand-row', '#history-list',
+                     '#top-strip', '.sidebar-expand-row', '#history-list',
                      '#meta-footer']) {
     boxes[sel] = box(document.querySelector(sel));
   }
@@ -154,11 +169,15 @@ _LAYOUT_JS = (
 # button's box, and its frame (the line and the colour of each side),
 # ground and opacity once its colours have stopped changing (the ground
 # of a close button fades in for 150ms, and is see-through in part
-# meanwhile).
+# meanwhile).  The strip along the window's top keeps its place over
+# every panel: `top` is where it ends, `strip` whether a press at its
+# left end, its middle and its right end reaches it, and `holdsStrip`
+# whether the panel is the one the strip is part of (the chat view).
 _COVER_JS = """async ([panelSel, buttonSel]) => {
   const panel = document.querySelector(panelSel);
   const button = document.querySelector(buttonSel);
-  for (let frame = 0; frame < 120 && button.getAnimations().length; frame++) {
+  const blending = () => document.documentElement.matches(':active-view-transition');
+  for (let frame = 0; frame < 120 && (button.getAnimations().length || blending()); frame++) {
     await new Promise(requestAnimationFrame);
   }
   const sides = ['Top', 'Right', 'Bottom', 'Left'];
@@ -168,6 +187,10 @@ _COVER_JS = """async ([panelSel, buttonSel]) => {
   const look = getComputedStyle(button);
   const w = innerWidth, h = innerHeight;
   const hit = (x, y) => panel.contains(document.elementFromPoint(x, y));
+  const strip = document.getElementById('top-strip');
+  const s = strip.getBoundingClientRect();
+  const top = s.bottom;
+  const onStrip = x => strip.contains(document.elementFromPoint(x, (s.top + s.bottom) / 2));
   // What the panel holds in the window: its children, and theirs where
   // a child has no box of its own (the pane of a tab is `display:
   // contents`).  A drawer slid away or a sheet under the window's edge
@@ -188,9 +211,15 @@ _COVER_JS = """async ([panelSel, buttonSel]) => {
     .map(([a, tip, b]) => tip < Math.min(a, b) ? 'in' : 'out');
   return {
     window: [w, h],
+    top,
+    strip: [s.left, s.top, s.width, onStrip(2), onStrip(w / 2), onStrip(w - 3)],
+    holdsStrip: panel.contains(strip),
     expanded: panel.classList.contains('kiss-expanded'),
     box: [r.left, r.top, r.width, r.height],
-    hits: [hit(w / 2, h / 2), hit(2, 2), hit(w - 3, 2), hit(2, h - 3), hit(w - 3, h - 3)],
+    hits: [
+      hit(w / 2, (top + h) / 2), hit(2, top + 2), hit(w - 3, top + 2),
+      hit(2, h - 3), hit(w - 3, h - 3),
+    ],
     background: style.backgroundColor,
     padBottom: parseFloat(style.paddingBottom),
     contentBottom: Math.max(...bottoms),
@@ -265,6 +294,7 @@ _SECTION_HEADERS_JS = (
     header: box(header),
     innerRight: header.getBoundingClientRect().right - parseFloat(style.paddingRight),
     button: box(button),
+    glyph: box(button.querySelector('svg')),
     isLast: shown[shown.length - 1] === button,
     others: shown.filter(el => el !== button).map(box),
     titleOnly: !shown.some(el => el !== button && el !== toggle && el.matches('button')),
@@ -277,8 +307,12 @@ _SECTION_HEADERS_JS = (
       .filter(el => !el.contains(button) && loses(el)).map(el => el.id || el.className),
     label: button.getAttribute('aria-label'),
     title: box(toggle),
-    titleIsCut: [toggle, ...toggle.querySelectorAll('span')]
-      .some(el => el.scrollWidth > el.clientWidth + 1),
+    // A line that does not wrap (the count's) can lose text at its end only: what
+    // overflows its height is the font's room above and below the letters (two
+    // pixels of Segoe UI's in the count's box on Windows), no letter.
+    titleIsCut: [toggle, ...toggle.querySelectorAll('span')].some(el =>
+      el.scrollWidth > el.clientWidth + 1 || (getComputedStyle(el).whiteSpace !== 'nowrap'
+        && el.scrollHeight > el.clientHeight + 1)),
     titleLines: toggle.getBoundingClientRect().height / Math.max(...lineHeights),
   };
 })"""
@@ -378,10 +412,10 @@ _CHAT_VIEW_JS = """() => {
   const out = document.getElementById('output');
   return {
     window: [innerWidth, innerHeight],
-    output: box('#output'), composer: box('#input-area'), strip: box('#bottom-strip'),
+    output: box('#output'), composer: box('#input-area'), strip: box('#top-strip'),
     shown: {tabBar: shown('#tab-bar'), sidebar: shown('#sidebar'), meta: shown('#meta-panel')},
     margins: [app.marginTop, app.marginRight, app.marginBottom, app.marginLeft],
-    padTop: parseFloat(app.paddingTop),
+    gap: parseFloat(getComputedStyle(document.getElementById('top-strip')).marginBottom),
     fromEnd: out.scrollHeight - out.scrollTop - out.clientHeight,
   };
 }"""
@@ -411,12 +445,14 @@ _COMPOSER_JS = """() => {
   };
 }"""
 
-# What the fold button and Send look like once their colour transitions
-# have run out, and the fold button's box for a finger.
+# What the fold button and Send look like once their transitions have
+# run out, the shadow of each (the glow under the pointer), and the
+# fold button's box for a finger.
 _TWINS_JS = """async () => {
   const look = async id => {
     const el = document.getElementById(id);
-    await Promise.all(el.getAnimations().map(a => a.finished));
+    // A tap moves the handle and may cancel its hover transition.
+    await Promise.allSettled(el.getAnimations().map(a => a.finished));
     const s = getComputedStyle(el);
     return {
       width: s.width, height: s.height,
@@ -425,12 +461,14 @@ _TWINS_JS = """async () => {
       backgroundColor: s.backgroundColor, color: s.color,
     };
   };
+  const glow = id => getComputedStyle(document.getElementById(id)).boxShadow;
   const finger = getComputedStyle(document.getElementById('input-drawer-btn'), '::after');
   return {
     light: document.body.classList.contains('light-theme'),
     sendDisabled: document.getElementById('send-btn').disabled,
     fold: await look('input-drawer-btn'),
     send: await look('send-btn'),
+    glow: { fold: glow('input-drawer-btn'), send: glow('send-btn') },
     finger: [parseFloat(finger.width), parseFloat(finger.height)],
   };
 }"""
@@ -441,9 +479,10 @@ _PANELS_WAIT_JS = """() => Array.from(document.querySelectorAll('#meta-panel *')
   el => !el.childElementCount && el.getClientRects().length
     && /^(Loading|Checking)\\u2026$/.test(el.textContent.trim()))"""
 
-# Whether the pane of a tab is on show.  A pane has no box of its own
-# (`display: contents`), and an empty list in it has no height.
-_PANE_SHOWS_JS = "id => getComputedStyle(document.getElementById(id)).display !== 'none'"
+# A folded section's body fades out in place. Wait for the transition
+# before measuring the remaining header and checking its focus.
+_CARD_AT_REST_JS = """id => !document.getElementById(id).getAnimations({subtree: true}).some(
+  animation => !(animation instanceof CSSTransition) && !(animation instanceof CSSAnimation))"""
 
 # The side panel's drawer of a narrow window: whether it takes no press
 # (closed, it is inert), whether it is open, and the panel that fills
@@ -513,47 +552,31 @@ def chats(harness):  # noqa: F811
     than any window) and files in the workspace for the Explorer's tree.
     The session's tests share the history, so the chats go with the
     module."""
-    files = [harness.work_dir / f"expand-{n:02d}.txt" for n in range(_FILES)]
-    for file in files:
-        file.write_text("x\n")
-    task_ids = []
-    for n in range(_CHAT_ROWS):
+    # Every file and row is undone, each from the moment it exists:
+    # a setup that fails halfway leaves nothing behind either.
+    with contextlib.ExitStack() as undo:
+        for n in range(_FILES):
+            file = harness.work_dir / f"expand-{n:02d}.txt"
+            undo.callback(file.unlink, missing_ok=True)
+            file.write_text("x\n")
+        for n in range(_CHAT_ROWS):
+            task_id, _ = persistence._add_task(
+                f"Seeded task {n}", f"expand-chat-{n}", {"work_dir": str(harness.work_dir)},
+            )
+            undo.callback(persistence._delete_task, task_id)
+            persistence._save_task_result("done", task_id=task_id)
         task_id, _ = persistence._add_task(
-            f"Seeded task {n}", f"expand-chat-{n}", {"work_dir": str(harness.work_dir)},
+            "Long task", _LONG_CHAT, {"work_dir": str(harness.work_dir)},
         )
-        persistence._save_task_result("done", task_id=task_id)
-        task_ids.append(task_id)
-    task_id, _ = persistence._add_task(
-        "Long task", _LONG_CHAT, {"work_dir": str(harness.work_dir)},
-    )
-    summary = "".join(f"<p>line {i} of the result</p>" for i in range(200))
-    persistence._queue_chat_event(
-        {"type": "result", "text": "success: true", "summary": summary, "success": True},
-        task_id=task_id,
-    )
-    persistence._flush_chat_events()
-    persistence._save_task_result("long result", task_id=task_id)
-    task_ids.append(task_id)
-    yield
-    for task_id in task_ids:
-        persistence._delete_task(task_id)
-    for file in files:
-        file.unlink()
-
-
-@pytest.fixture
-def recommendations(harness):  # noqa: F811
-    """Suggested tasks in the daemon's store: the Recommendations sub
-    panel, hidden while there are none, is on show.  Its header is a
-    title alone, under a separator."""
-    file = recommendations_file()
-    was = file.read_bytes() if file.exists() else None
-    file.write_text(json.dumps({"generatedAt": 1.0, "tasks": ["Fix the parser", "Run the tests"]}))
-    yield
-    if was is None:
-        file.unlink()
-    else:
-        file.write_bytes(was)
+        undo.callback(persistence._delete_task, task_id)
+        summary = "".join(f"<p>line {i} of the result</p>" for i in range(200))
+        persistence._queue_chat_event(
+            {"type": "result", "text": "success: true", "summary": summary, "success": True},
+            task_id=task_id,
+        )
+        persistence._flush_chat_events()
+        persistence._save_task_result("long result", task_id=task_id)
+        yield
 
 
 def _open(browser, harness, width=1400, height=900, phone=False, storage=None):  # noqa: F811
@@ -569,6 +592,16 @@ def _open(browser, harness, width=1400, height=900, phone=False, storage=None): 
     if phone:
         options.update(is_mobile=True, has_touch=True, user_agent=_IPHONE_UA)
     context = browser.new_context(**options)
+    try:
+        page = _open_in(context, harness, storage)
+    except BaseException:
+        context.close()
+        raise
+    return context, page
+
+
+def _open_in(context, harness, storage):  # noqa: F811
+    """Open the page in the new browser *context* (see :func:`_open`) and return it."""
     mark_version_seen(context)
     for key, value in (storage or {}).items():
         context.add_init_script(f"localStorage.setItem({json.dumps(key)}, {json.dumps(value)})")
@@ -576,7 +609,7 @@ def _open(browser, harness, width=1400, height=900, phone=False, storage=None): 
     for attempt in range(3):
         goto_retrying_network_change(page, harness.base_url + "/")
         try:
-            page.wait_for_selector("#task-input", state="visible", timeout=30000)
+            page.wait_for_selector("#input-drawer-btn", state="visible", timeout=30000)
             break
         except PlaywrightTimeoutError:
             # Under load the page's first WebSocket round trip can stall
@@ -586,46 +619,42 @@ def _open(browser, harness, width=1400, height=900, phone=False, storage=None): 
     page.wait_for_function(
         "document.getElementById('meta-workdir').textContent.length > 1", timeout=30000,
     )
-    page.wait_for_selector(_section_btn("meta-users"), state="attached")
-    # The Recommendations sub panel comes on show with the daemon's first
-    # answer about it, whatever that holds (renderRecommendations in
-    # main.js): a layout measured before it is a sub panel short.
-    page.wait_for_function(
-        "() => !document.getElementById('meta-recommendations').hidden", timeout=30000,
-    )
+    page.wait_for_selector(_section_btn("meta-launcher-section"), state="attached")
+    page.wait_for_selector(_section_btn("meta-recommendations"), state="attached")
     if page.evaluate("document.body.classList.contains('remote-desktop')"):
         _wait_for_sub_panels(page)
     # A notification over the top of the page would take the presses
     # meant for the buttons under it.
     _dismiss_toasts(page)
     _settle(page)
-    return context, page
+    return page
 
 
 def _wait_for_sub_panels(page) -> None:
-    """Wait until the sub panels of the right sidebar hold what the daemon
-    sends them (the skills, the connectors' sign-in state).  The sidebar
-    shares its height among the sub panels by what they hold, so an
-    answer that came during a measurement would move the boxes under
-    it.  The workspace panel waits for nothing: it shows its Apps tab,
-    whose tiles are in the page from the start, and asks for the
-    Explorer's tree when that tab is picked (:func:`_show_explorer`)."""
+    """Wait for the visible Recommendations status to finish loading."""
     page.wait_for_function(f"() => !({_PANELS_WAIT_JS})()", timeout=60000)
 
 
 def _show_explorer(page) -> None:
-    """Pick the Explorer tab of the workspace panel and wait for the
-    tree of the workspace's files, which the daemon sends then."""
+    """Open Explorer from Apps and wait for the workspace tree."""
     _show_view(page, "explorer")
     page.wait_for_selector(".explorer-row.is-file", state="attached", timeout=30000)
 
 
+def _blended(page) -> None:
+    """Wait until the two pictures of the window have blended.  A press
+    on an expand button, and Escape, change the page a frame later
+    (``blended`` of panelExpand.js), and while the pictures blend the
+    browser sends a press anywhere to the root element."""
+    page.wait_for_function("() => !document.documentElement.matches(':active-view-transition')")
+
+
 def _settle(page) -> None:
-    """Two frames: the right sidebar sizes its sub panels in the frame
-    after one of them changed."""
-    page.evaluate(
-        "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
-    )
+    """The end of a blend that is under way (``_blended``), then two
+    frames: the right sidebar sizes its sub panels in the frame after
+    one of them changed."""
+    _blended(page)
+    wait_two_frames(page)
 
 
 def _section_btn(section_id: str) -> str:
@@ -691,19 +720,26 @@ def _cover(page, panel: str, button: str) -> dict:
 def _assert_fills_window(
     seen: dict, size: int = 40, corner: int = _CORNER, to_bottom: bool = True, drop: int = 0,
 ) -> None:
-    """The panel of *seen* is the whole window: its box, what a press
-    anywhere would hit, an opaque ground, content down to its bottom
+    """The panel of *seen* is the whole window under the strip along
+    its top, which spans the window's width from its top edge and takes
+    every press on it: the panel's box (the chat view holds the strip,
+    so its box is the window), what a press anywhere under the strip
+    would hit, an opaque ground, content down to its bottom
     (not *to_bottom*: a call without pictures shows its bar in the
     window's middle), and its button, the close button now, in the top
     right corner (within *corner* px of the window's right edge, and
-    of its top but for a row *drop* px taller): *size* px wide and high
+    of the strip's lower edge but for a row *drop* px taller): *size*
+    px wide and high
     (40, and 44 under a finger), with a 1px frame that shows and an
     opaque ground of its own, and not see-through itself.  It shows
     two arrows that meet (the expand button's, turned round), not a
     cross."""
     width, height = seen["window"]
+    room = seen["top"]
+    assert room > 0 and seen["strip"] == [0, 0, width, True, True, True], seen
     assert seen["expanded"], seen
-    assert seen["box"] == pytest.approx([0, 0, width, height], abs=1), seen
+    above = 0 if seen["holdsStrip"] else room
+    assert seen["box"] == pytest.approx([0, above, width, height - above], abs=1), seen
     assert all(seen["hits"]), seen
     assert _is_opaque(seen["background"]), seen
     if to_bottom:
@@ -717,7 +753,7 @@ def _assert_fills_window(
     assert seen["arrows"] == ["in", "in"], seen
     assert seen["pressed"] == "true", seen
     assert seen["label"].startswith("Close expanded "), seen
-    assert 0 <= top <= corner + drop, seen
+    assert 0 <= top - room <= corner + drop, seen
     assert 0 <= width - (left + wide) <= corner, seen
     assert seen["overflow"] <= 0, seen
 
@@ -769,14 +805,21 @@ def _assert_chat_button_clear_of_the_task(page, button: bool = True) -> None:
     _settle(page)
 
 
-def _assert_header_button(row: dict, size: int) -> None:
+def _assert_header_button(row: dict, size: int, finger: bool = False) -> None:
     """The expand button of a header *row*: the last and rightmost thing
     of the row, *size* px wide and high, on top, clear of the row's
-    other children and level with them (their middles on one line)."""
+    other children and level with them (their middles on one line).
+    Under a *finger* it is the middle of a column of the row 44px
+    wide, the row's last, which ends past the row's text and inside
+    its box."""
     left, top, right, bottom = row["button"]
     assert row["isLast"], row
     assert [right - left, bottom - top] == pytest.approx([size, size], abs=0.5), row
-    assert right == pytest.approx(row["innerRight"], abs=1), row
+    if finger:
+        column_end = right + (_FINGER_BAR - size) / 2
+        assert row["innerRight"] - 1 <= column_end <= row["header"][2] + 0.5, row
+    else:
+        assert right == pytest.approx(row["innerRight"], abs=1), row
     assert row["onTop"], row
     assert row["label"].startswith("Expand "), row
     for other in row["others"]:
@@ -785,29 +828,45 @@ def _assert_header_button(row: dict, size: int) -> None:
         assert (other[1] + other[3]) / 2 == pytest.approx((top + bottom) / 2, abs=0.5), row
 
 
-def _assert_sub_panel_header(row: dict, finger: bool = False) -> None:
+def _assert_sub_panel_header(row: dict, finger: bool = False, short: bool = False) -> None:
     """The header *row* of a sub panel of the right sidebar, open or
-    folded: its expand button is one of the row's 14px icon
-    buttons (:func:`_assert_header_button`) and none of the row's
-    height, which is that of the tallest of the row's other children:
-    exactly what it was before the row held the button, 12px a title
-    alone (Recommendations; Machines where its header shows no other
-    button) and 14px a title with icon buttons; the title is one line.
-    A press is the button's 5px past its box to each side (9px under a
-    *finger*), neither over nor under it: in an area 24px across (32px)
-    and as high as the button, all of it the button's, and none of it
-    inside anything else that takes a press."""
-    _assert_header_button(row, _HEADER_ICON)
+    folded: a bar 36px high (44px under a *finger*) whatever it holds,
+    a title and the expand button. Its expand button is
+    one of the row's 14px icon buttons (:func:`_assert_header_button`)
+    and none of the row's height: nothing in the bar is as high as the
+    bar.  The title is one line, or two where one has no room; where
+    two have none it is three or four, and the bar is as high as they
+    are inside 2px of room and its hairline.
+    In a *short* window (under 600px) the header is a bare row, as
+    high as the tallest of its other children: 12px a title alone and
+    14px a title with icon buttons, the title one line.
+    A press is the button's 5px past its box to each side, neither
+    over nor under it: in an area 24px across and as high as the
+    button; under a *finger* it is 44px across and as high as the
+    bar, or the icon in a short window.  All of the area is the
+    button's, and none of it inside anything else that takes a press."""
+    _assert_header_button(row, _HEADER_ICON, finger)
+    left, top, right, bottom = row["glyph"]
+    assert [right - left, bottom - top] == pytest.approx([12, 12], abs=0.5), row
     high = row["header"][3] - row["header"][1]
     tallest = max(other[3] - other[1] for other in row["others"])
-    if row["id"] not in _TITLE_ONLY_OR_NOT:
-        assert row["titleOnly"] == (row["id"] in _TITLE_ONLY), row
-    was = _TITLE_ROW if row["titleOnly"] else _HEADER_ICON
-    assert [high, tallest] == pytest.approx([was, was], abs=_SAME), row
-    assert row["titleLines"] == pytest.approx(1, abs=0.1), row
-    side = 9 if finger else 5
+    assert row["titleOnly"], row
+    if short:
+        bare = _TITLE_ROW if row["titleOnly"] else _HEADER_ICON
+        assert [high, tallest] == pytest.approx([bare, bare], abs=_SAME), row
+        assert row["titleLines"] == pytest.approx(1, abs=0.1), row
+    else:
+        lines = round(row["titleLines"], 1)
+        assert lines in (1, 2, 3, 4), row
+        bar = _FINGER_BAR if finger else _HEADER_BAR
+        if lines >= 3:
+            bar = row["title"][3] - row["title"][1] + 2 * (2 + 1)
+        assert high == pytest.approx(bar, abs=_SAME), row
+        assert tallest < high, row
+    side = (_FINGER_BAR - _HEADER_ICON) / 2 if finger else 5
+    over = side if finger and not short else 0
     left, top, right, bottom = row["button"]
-    area = [left - side, top, right + side, bottom]
+    area = [left - side, top - over, right + side, bottom + over]
     assert row["press"] == pytest.approx(area, abs=_SAME) and row["pressIsButtons"], row
     assert row["takes"] == [], row
 
@@ -823,6 +882,27 @@ def _expand(page, panel: str, button: str, press=None) -> None:
     """Press the expand *button* of *panel* and wait for the class."""
     (press or page.click)(button)
     page.wait_for_selector(f"{panel}.kiss-expanded", state="attached")
+    _blended(page)
+
+
+def _touch_target(page, button: str) -> list[float]:
+    """The full 44px square a finger can press, centred on *button*.
+    Probe just inside each edge and corner: a clipped box or a control
+    over it can miss a press even when its computed size is right."""
+    box, misses = page.locator(button).evaluate(
+        """(el, half) => {
+          const r = el.getBoundingClientRect();
+          const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2);
+          // First and last pixels: a fraction past the last can hit the next column.
+          const steps = [-half, 0, half - 1];
+          const points = steps.flatMap(dx => steps.map(dy => [x + dx, y + dy]));
+          return [[x - half, y - half, x + half, y + half],
+            points.filter(([a, b]) => !el.contains(document.elementFromPoint(a, b)))];
+        }""",
+        _FINGER_BAR / 2,
+    )
+    assert not misses, (button, box, misses)
+    return list(box)
 
 
 def _expand_on_the_wide_side(page, panel: str, button: str) -> dict:
@@ -839,6 +919,9 @@ def _expand_on_the_wide_side(page, panel: str, button: str) -> dict:
     page.wait_for_selector("body.remote-desktop", state="attached")
     _settle(page)
     wide = {"side": page.evaluate(_OTHER_BUTTONS_JS)["side"], "chat": _chat_button_at_rest(page)}
+    target = _touch_target(page, button)
+    if button == _SIDEBAR_BTN:
+        assert target[3] <= page.locator("#new-chat-row").bounding_box()["y"]
     _expand(page, panel, button, press=page.tap)
     page.set_viewport_size(narrow)
     page.wait_for_selector("body:not(.remote-desktop)", state="attached")
@@ -855,11 +938,12 @@ def _expand_by_api(page, panel: str, button: str) -> None:
 
 
 def _wait_closed(page) -> None:
-    """Wait until no panel fills the window."""
+    """Wait until no panel fills the window and the page takes a press."""
     page.wait_for_function(
         "() => !document.querySelector('.kiss-expanded, .kiss-expand-path')"
         " && !document.body.classList.contains('kiss-panel-expanded')"
     )
+    _blended(page)
 
 
 def _close(page, how: str, button: str) -> None:
@@ -892,14 +976,14 @@ def _open_long_chat(page) -> None:
 
 
 @pytest.mark.parametrize(
-    ("width", "dragged"), [(1400, None), (1600, None), (1400, 120)],
-    ids=["panel-280px", "panel-320px", "panel-dragged-to-120px"],
+    ("width", "dragged"), [(1024, None), (1400, None), (1600, None), (1400, 120)],
+    ids=["panel-205px", "panel-280px", "panel-320px", "panel-dragged-to-120px"],
 )
 def test_every_panel_has_an_expand_button_at_the_end_of_its_header(
-    browser, harness, chats, recommendations, width, dragged  # noqa: F811
+    browser, harness, chats, width, dragged  # noqa: F811
 ):
-    """Docked layout: the sub panels, whose headers are as short as
-    they were without the button, the left sidebar and the chat view;
+    """Docked layout: the sub panels, whose headers are as high as
+    they would be without the button, the left sidebar and the chat view;
     the right sidebar as wide as the window makes it, and *dragged* down
     to its narrowest."""
     storage = {"kiss-meta-w": str(dragged)} if dragged else None
@@ -910,31 +994,25 @@ def test_every_panel_has_an_expand_button_at_the_end_of_its_header(
         page.wait_for_selector("#meta-recommendations", state="visible", timeout=30000)
         _settle(page)
         rows = page.evaluate(_SECTION_HEADERS_JS)
-        assert [row["id"] for row in rows] == [
-            "meta-users", "meta-explorer", "meta-skills", "meta-apps", "meta-recommendations",
-        ]
+        assert [row["id"] for row in rows] == _SECTION_IDS
         for row in rows:
-            # The header is exactly as high as it was before it held
-            # the button, in the narrowest sidebar too: a title is one
-            # line, all of it where its row has the room and its end
-            # cut off where not, as in a sidebar dragged narrow.  The
-            # default panel (280px) has the room for every title but
-            # the longest, the workspace panel's (Apps · Explorer ·
-            # Source Control); the 320px panel for that one too.
+            # Both titles fit one line unless the user drags the panel narrow.
             _assert_sub_panel_header(row)
             head_left, head_top, head_right, head_bottom = row["header"]
             assert head_top - 0.5 <= row["title"][1] and row["title"][3] <= head_bottom + 0.5, row
-            if not dragged:
+            if dragged:
+                assert row["titleLines"] < 2.1, row
+            else:
                 assert row["title"][2] - row["title"][0] >= 100, row
-                cut = row["id"] == "meta-explorer" and width == 1400
-                assert row["titleIsCut"] == cut, row
+                assert round(row["titleLines"], 1) == 1, row
+                assert not row["titleIsCut"], row
 
         seen = page.evaluate(_OTHER_BUTTONS_JS)
-        _assert_header_button(seen["side"], 32)
+        _assert_header_button(seen["side"], 24)
         chat = _chat_button_at_rest(page)
         left, top, right, bottom = chat["button"]
         out_left, out_top, out_right, out_bottom = chat["transcript"]
-        assert [right - left, bottom - top] == pytest.approx([32, 32], abs=0.5), chat
+        assert [right - left, bottom - top] == pytest.approx([24, 24], abs=0.5), chat
         assert chat["onTop"] and chat["label"] == "Expand chat", chat
         # In the top right corner of the transcript, clear of what the
         # transcript holds while it rests at its top.
@@ -962,39 +1040,32 @@ def test_every_panel_has_an_expand_button_at_the_end_of_its_header(
 def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
     browser, harness, chats  # noqa: F811
 ):
-    """The first sub panel, which lists the machines; the
-    tabbed sub panels (Apps · Explorer · Source Control, whose tree
-    scrolls; Skills · Extensions · Plugins); the panels
-    ``PanelExpand.expand`` is given (the pane of a tab that is not on
-    show, a sub panel while the chat view fills the window) and one the
-    sidebar keeps folded.
+    """Apps can fill the window while scrolled, folded, or behind
+    another expanded panel. Recommendations can fill it independently.
 
     The buttons of a sub panel name it as its own label does."""
-    context, page = _open(browser, harness)
+    # A narrow sidebar makes the grid scroll even in a tall window.
+    context, page = _open(browser, harness, storage={"kiss-meta-w": "205"})
     try:
-        # A list that scrolls, scrolled: the close must put it back.
-        # The Explorer's tree is the second of the workspace panel's
-        # three bodies, on show once its tab is picked.
-        _show_explorer(page)
-        page.evaluate("() => { document.getElementById('explorer-tree').scrollTop = 40; }")
+        page.evaluate("() => { document.getElementById('meta-launcher').scrollTop = 40; }")
         before = _layout(page)
-        assert before["scroll"]["meta-explorer body 1"] == 40, before["scroll"]
+        assert before["scroll"]["meta-launcher-section body 0"] == 40, before["scroll"]
         assert before["folded"] == []
 
-        # The Machines sub panel: closed by Escape, then by the button.
-        users = _section_btn("meta-users")
-        named = page.get_attribute("#meta-users", "aria-label")
+        # The Apps sub panel: closed by Escape, then by the button.
+        apps = _section_btn("meta-launcher-section")
+        named = page.get_attribute("#meta-launcher-section", "aria-label")
         assert named, "the sub panel has no label"
         for close in ("Escape", "button"):
-            _expand(page, "#meta-users", users)
-            seen = _cover(page, "#meta-users", users)
+            _expand(page, "#meta-launcher-section", apps)
+            seen = _cover(page, "#meta-launcher-section", apps)
             _assert_fills_window(seen)
             assert seen["label"] == f"Close expanded {named}", seen
             # The body takes all the header leaves, down to the padding.
             assert seen["contentBottom"] == pytest.approx(900 - seen["padBottom"], abs=1), seen
-            _close(page, close, users)
+            _close(page, close, apps)
             _assert_same_layout(_layout(page), before)
-            after = _cover(page, "#meta-users", users)
+            after = _cover(page, "#meta-launcher-section", apps)
             assert after["focused"] and after["pressed"] == "false", after
             assert after["label"] == f"Expand {named}", after
             assert after["arrows"] == ["out", "out"], after
@@ -1003,88 +1074,52 @@ def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
 
         # A press beside the 14px the button shows, inside its press
         # area, is the button's too.
-        _press_beside(page, users)
-        page.wait_for_selector("#meta-users.kiss-expanded", state="attached")
-        _close(page, "Escape", users)
+        _press_beside(page, apps)
+        page.wait_for_selector("#meta-launcher-section.kiss-expanded", state="attached")
+        _close(page, "Escape", apps)
         _assert_same_layout(_layout(page), before)
 
-        # The tabbed panels: the pane on show (the first of the tabs
-        # listed) fills the window, and the tabs go on working there,
-        # each in turn and the one that was on show again.
-        for section, title, tabs in (
-            ("meta-explorer", "Apps · Explorer · Source Control",
-             ("meta-explorer", "meta-scm", "meta-launcher")),
-            ("meta-skills", "Skills · Extensions · Plugins", ("meta-skills", "meta-extensions")),
-        ):
-            button = _section_btn(section)
-            _expand(page, f"#{section}", button)
-            seen = _cover(page, f"#{section}", button)
-            _assert_fills_window(seen)
-            assert seen["label"] == f"Close expanded {title}", seen
-            assert seen["contentBottom"] == pytest.approx(900 - seen["padBottom"], abs=1), seen
-            for shown in (*tabs[1:], tabs[0]):
-                page.click(f"#{shown}-tab")
-                page.wait_for_function(_PANE_SHOWS_JS, arg=f"{shown}-pane")
-                for gone in tabs:
-                    assert gone == shown or not page.evaluate(_PANE_SHOWS_JS, f"{gone}-pane")
-                seen = _cover(page, f"#{section}", button)
-                _assert_fills_window(seen)
-                assert seen["contentBottom"] == pytest.approx(900 - seen["padBottom"], abs=1), seen
-            page.click(button)
-            _wait_closed(page)
-            _assert_same_layout(_layout(page), before)
-            assert _cover(page, f"#{section}", button)["focused"]
-
-        # The API is given the pane of a tab that is not on show (Source
-        # Control, then Apps): its sub panel fills the window with that
-        # tab chosen, and the tab stays chosen after the close.
-        explorer = _section_btn("meta-explorer")
-        for chosen in ("meta-scm", "meta-launcher"):
-            page.evaluate(
-                "pane => PanelExpand.expand(document.getElementById(pane))", f"{chosen}-pane",
-            )
-            page.wait_for_selector("#meta-explorer.kiss-expanded", state="attached")
-            seen = _cover(page, "#meta-explorer", explorer)
-            _assert_fills_window(seen)
-            assert seen["label"] == "Close expanded Apps · Explorer · Source Control", seen
-            assert seen["contentBottom"] == pytest.approx(900 - seen["padBottom"], abs=1), seen
-            assert page.get_attribute(f"#{chosen}-tab", "aria-selected") == "true"
-            assert page.evaluate(_PANE_SHOWS_JS, f"{chosen}-pane")
-            assert not page.evaluate(_PANE_SHOWS_JS, "meta-explorer-pane")
-            _close(page, "Escape", explorer)
-            assert page.get_attribute(f"#{chosen}-tab", "aria-selected") == "true"
-            page.click("#meta-explorer-tab")
-            page.wait_for_function(_PANE_SHOWS_JS, arg="meta-explorer-pane")
-            _assert_same_layout(_layout(page), before)
+        # Expanding Recommendations must leave the Apps scroll position intact.
+        button = _section_btn("meta-recommendations")
+        _expand(page, "#meta-recommendations", button)
+        seen = _cover(page, "#meta-recommendations", button)
+        _assert_fills_window(seen)
+        assert seen["label"] == "Close expanded Recommendations", seen
+        assert seen["contentBottom"] == pytest.approx(900 - seen["padBottom"], abs=1), seen
+        _close(page, "button", button)
+        _assert_same_layout(_layout(page), before)
+        assert _cover(page, "#meta-recommendations", button)["focused"]
 
         # The API is given a sub panel while the chat view fills the
         # window (which shows no sidebar then): the sub panel takes the
         # window over, and its close leaves no panel over the page.
         _expand(page, "#app", _CHAT_BTN)
-        page.evaluate("() => PanelExpand.expand(document.querySelector('#meta-users'))")
-        page.wait_for_selector("#meta-users.kiss-expanded", state="attached")
+        page.evaluate("() => PanelExpand.expand(document.querySelector('#meta-launcher-section'))")
+        page.wait_for_selector("#meta-launcher-section.kiss-expanded", state="attached")
         assert page.locator("#app.kiss-expanded").count() == 0
-        seen = _cover(page, "#meta-users", users)
+        seen = _cover(page, "#meta-launcher-section", apps)
         _assert_fills_window(seen)
         assert seen["label"] == f"Close expanded {named}", seen
-        _close(page, "Escape", users)
+        _close(page, "Escape", apps)
         _assert_same_layout(_layout(page), before)
 
         # A folded sub panel shows what it holds while it fills the
         # window, and is folded again afterwards.
-        held = page.locator("#meta-users .meta-section-body >> visible=true")
+        held = page.locator("#meta-launcher-section .meta-section-body >> visible=true")
         assert held.count() == 1
-        page.click("#meta-users > .meta-section-hdr > .meta-section-toggle")
-        page.wait_for_selector("#meta-users.collapsed", state="attached")
+        page.click("#meta-launcher-section > .meta-section-hdr > .meta-section-toggle")
+        page.wait_for_selector("#meta-launcher-section.collapsed", state="attached")
+        # The body fades out where it stood (main.js holdSidePart).
+        page.wait_for_function(_CARD_AT_REST_JS, arg="meta-launcher-section")
         assert held.count() == 0
         folded = _layout(page)
-        assert folded["folded"] == ["meta-users"]
+        assert folded["folded"] == ["meta-launcher-section"]
         # The next separator lies 2px under the folded header: the
         # button's press area is all its own there too.
         for row in page.evaluate(_SECTION_HEADERS_JS):
             _assert_sub_panel_header(row)
-        _expand(page, "#meta-users", users)
-        seen = _cover(page, "#meta-users", users)
+        _expand(page, "#meta-launcher-section", apps)
+        seen = _cover(page, "#meta-launcher-section", apps)
         _assert_fills_window(seen)
         assert held.count() == 1
         assert seen["contentBottom"] == pytest.approx(900 - seen["padBottom"], abs=1), seen
@@ -1092,7 +1127,7 @@ def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
         _wait_closed(page)
         assert held.count() == 0
         _assert_same_layout(_layout(page), folded)
-        assert _cover(page, "#meta-users", users)["focused"]
+        assert _cover(page, "#meta-launcher-section", apps)["focused"]
 
         # The other theme: the ground of each kind of panel lets nothing
         # shine through there either.
@@ -1101,7 +1136,7 @@ def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
         page.wait_for_function(
             "was => document.body.classList.contains('light-theme') !== was", arg=light,
         )
-        panels = (("#meta-users", users), ("#sidebar", _SIDEBAR_BTN), ("#app", _CHAT_BTN))
+        panels = (("#meta-launcher-section", apps), ("#sidebar", _SIDEBAR_BTN), ("#app", _CHAT_BTN))
         for panel, button in panels:
             _expand(page, panel, button)
             _assert_fills_window(_cover(page, panel, button))
@@ -1113,10 +1148,10 @@ def test_sub_panel_fills_the_window_and_goes_back_where_it_was(
         # expand button of the header under it, is not the button's.
         # (Last: the press of a drag pins the heights of the sub panels
         # above the separator.)
-        box = page.locator(users).bounding_box()
+        box = page.locator(_section_btn("meta-recommendations")).bounding_box()
         page.mouse.click(box["x"] + box["width"] / 2, box["y"] - 2.5)
         assert page.locator(".kiss-expanded").count() == 0
-        assert page.get_attribute(users, "aria-expanded") == "false"
+        assert page.get_attribute(apps, "aria-expanded") == "false"
     finally:
         context.close()
 
@@ -1156,18 +1191,19 @@ def test_left_sidebar_and_chat_view_fill_the_window_and_go_back(
             seen = _cover(page, "#app", _CHAT_BTN)
             _assert_fills_window(seen)
             assert seen["label"] == "Close expanded chat", seen
-            # The transcript on top, then the composer and the strip,
+            # The strip on top, then the transcript and the composer,
             # edge to edge, down to the window's bottom; both side
             # panels are gone, a chat without sub-agents has no tab
             # bar, and #app has no margin of the docked layout left.
             view = page.evaluate(_CHAT_VIEW_JS)
             width, height = view["window"]
-            assert view["output"] == pytest.approx(
-                [0, 0, width, view["composer"][1]], abs=1), view
-            assert view["composer"] == pytest.approx(
-                [0, view["output"][3], width, view["strip"][1]], abs=1), view
+            assert view["strip"][3] > 20 and view["gap"] == 0, view
             assert view["strip"] == pytest.approx(
-                [0, view["composer"][3], width, height], abs=1), view
+                [0, 0, width, view["output"][1]], abs=1), view
+            assert view["output"] == pytest.approx(
+                [0, view["strip"][3], width, view["composer"][1]], abs=1), view
+            assert view["composer"] == pytest.approx(
+                [0, view["output"][3], width, height], abs=1), view
             assert view["shown"] == {"tabBar": False, "sidebar": False, "meta": False}, view
             assert view["margins"] == ["0px"] * 4, view
             _close(page, close, _CHAT_BTN)
@@ -1268,6 +1304,7 @@ _INLINE_BUTTONS_JS = """([panelSel, buttonSel, ownSel]) => {
   const region = root.querySelector('.tips-panel');
   return {
     button: box(button),
+    glyph: box(button.querySelector('svg')),
     own: own ? box(own) : null,
     onTop: button.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2)),
     over: Array.from(root.querySelectorAll('button, input, select, textarea, a[href]'))
@@ -1281,14 +1318,14 @@ _INLINE_BUTTONS_JS = """([panelSel, buttonSel, ownSel]) => {
 
 @pytest.mark.parametrize(
     ("width", "height", "phone", "size", "close_size"),
-    [(1400, 900, False, 32, 40), (390, 844, True, 40, 44)],
+    [(1400, 900, False, 24, 40), (390, 844, True, 28, 44)],
     ids=["desktop", "phone"],
 )
 def test_panels_in_the_flow_of_the_page_fill_the_window_and_go_back(
     browser, harness, chats, width, height, phone, size, close_size  # noqa: F811
 ):
     """The settings, the promptlets, the folder picker, the sign-in
-    panel and the tips each have the big button in their top right
+    panel and the tips each have a compact button in their top right
     corner, clear of the panel's own "x" and of every other control of
     the panel; a press makes the panel fill the window with the big
     close button in that corner, over none of the panel's controls,
@@ -1297,6 +1334,8 @@ def test_panels_in_the_flow_of_the_page_fill_the_window_and_go_back(
     (Cancel of the folder picker, "Not now" of the sign-in panel)."""
     context, page = _open(browser, harness, width=width, height=height, phone=phone)
     try:
+        if phone:
+            page.tap("#input-drawer-btn[aria-expanded=false]")
         page.fill("#task-input", "a prompt to save")
         for panel, button, name, opener, closer, own, to_bottom in _INLINE_PANELS:
             if isinstance(opener, str):
@@ -1310,11 +1349,16 @@ def test_panels_in_the_flow_of_the_page_fill_the_window_and_go_back(
             box, top_right = at_rest["button"], at_rest["panel"]
             assert at_rest["label"] == f"Expand {name}" and at_rest["onTop"], (name, at_rest)
             assert box[2:] == pytest.approx([size, size], abs=0.5), (name, at_rest)
+            assert at_rest["glyph"][2:] == pytest.approx([14, 14], abs=0.5), (name, at_rest)
             # In the panel's top right corner.
             assert box[1] - top_right[1] <= _CORNER, (name, at_rest)
             assert top_right[0] + top_right[2] - (box[0] + box[2]) <= _CORNER, (name, at_rest)
             assert at_rest["over"] == [], (name, at_rest)
             assert bool(at_rest["own"]) == (name != "sign-in"), (name, at_rest)
+            if phone:
+                target = _touch_target(page, button)
+                if own:
+                    assert not _overlap(target, _touch_target(page, own)), name
             _expand(page, panel, button)
             seen = _cover(page, panel, button)
             _assert_fills_window(seen, size=close_size, to_bottom=to_bottom)
@@ -1322,7 +1366,9 @@ def test_panels_in_the_flow_of_the_page_fill_the_window_and_go_back(
             filling = page.evaluate(_INLINE_BUTTONS_JS, [panel, button, own])
             assert filling["own"] is None and filling["over"] == [], (name, filling)
             if filling["region"]:
-                assert filling["region"] == pytest.approx([0, 0, width, height], abs=1), filling
+                room = seen["top"]
+                assert filling["region"] == pytest.approx(
+                    [0, room, width, height - room], abs=1), filling
             for how in ("Escape", "button"):
                 _close(page, how, button)
                 _assert_same_layout(_layout(page), before)
@@ -1366,11 +1412,344 @@ def test_escape_closes_a_popover_of_the_panel_before_the_panel(
         context.close()
 
 
+# Whether a panel fills the window, and whether the browser shows the
+# page as a blend of two pictures of it (a view transition is under way).
+# The document tells the first: `PanelExpand.expanded()` would make a
+# change that waits for its frame.
+_FILLS_AND_BLENDS_JS = (
+    "[!!document.querySelector('.kiss-expanded'),"
+    " document.documentElement.matches(':active-view-transition')]"
+)
+# What every frame from now on shows of that (`window.__frames`), and how
+# long the animations of the two pictures take.
+_WATCH_BLEND_JS = f"""() => {{
+  const frames = window.__frames = [];
+  const sample = () => {{
+    const parts = document.getAnimations().map(a => a.effect).filter(
+      e => e.pseudoElement && e.pseudoElement.startsWith('::view-transition'));
+    const [fills, blends] = {_FILLS_AND_BLENDS_JS};
+    frames.push({{
+      fills, blends, ms: [...new Set(parts.map(e => e.getComputedTiming().duration))]}});
+    requestAnimationFrame(sample);
+  }};
+  requestAnimationFrame(sample);
+}}"""
+_PRESS_JS = f"""button => {{
+  document.querySelector(button).click();
+  return {_FILLS_AND_BLENDS_JS};
+}}"""
+
+
+def _frames_until(page, act, fills: bool) -> list[dict]:
+    """Do *act* (a press, a key) and return what every frame showed from
+    then until the window is at rest, a panel filling it or not (*fills*)."""
+    page.evaluate("() => { window.__frames.length = 0; }")
+    act()
+    page.wait_for_function(
+        "fills => window.__frames.some(f => f.fills === fills) && !window.__frames.at(-1).blends",
+        arg=fills,
+    )
+    return list(page.evaluate("() => window.__frames"))
+
+
+def test_a_press_and_escape_blend_the_two_pictures_of_the_window(browser, harness):  # noqa: F811
+    """A panel takes the window, and gives it back, in one step.  The
+    user's press and Escape show that step as a blend of the window
+    before it into the window after it, 120ms long: nothing comes or
+    leaves at once.  The page's own calls change the window at once, and
+    so does a press on a hidden page or of a user who wants less motion."""
+    context, page = _open(browser, harness)
+    thrown: list = []
+    page.on("pageerror", partial(thrown.append))
+    try:
+        apps = _section_btn("meta-launcher-section")
+        page.evaluate(_WATCH_BLEND_JS)
+        press, escape = partial(page.click, apps), partial(page.keyboard.press, "Escape")
+        for act, fills in ((press, True), (press, False), (press, True), (escape, False)):
+            frames = _frames_until(page, act, fills)
+            changed = next(frame for frame in frames if frame["fills"] is fills)
+            assert changed["blends"], frames
+            assert {tuple(frame["ms"]) for frame in frames if frame["ms"]} == {(120,)}, frames
+
+        # The page's own calls: there and back at once, with no blend.
+        assert page.evaluate(
+            "() => { PanelExpand.expand(document.getElementById('meta-launcher-section'));"
+            f" const there = {_FILLS_AND_BLENDS_JS}; PanelExpand.close();"
+            f" return [there, {_FILLS_AND_BLENDS_JS}]; }}"
+        ) == [[True, False], [False, False]]
+
+        # Less motion wanted: the press is the change.
+        page.emulate_media(reduced_motion="reduce")
+        assert page.evaluate(_PRESS_JS, apps) == [True, False]
+        assert page.evaluate(_PRESS_JS, apps) == [False, False]
+        page.emulate_media(reduced_motion="no-preference")
+
+        # A page is hidden while it is being left (headless Chromium calls
+        # it visible in every other state): a press that arrives then.
+        page.evaluate(
+            f"""button => document.addEventListener('visibilitychange', () => {{
+              const seen = ({_PRESS_JS})(button);
+              sessionStorage.setItem('hidden press', JSON.stringify([document.hidden, ...seen]));
+            }})""",
+            apps,
+        )
+        reload_retrying_network_change(page)
+        left = json.loads(page.evaluate("() => sessionStorage.getItem('hidden press')"))
+        assert left == [True, True, False]
+        assert thrown == []
+    finally:
+        context.close()
+
+
+# What fills the window (its id, null when nothing does) and what has
+# the keyboard: "button" for the element *button* finds, else its id.
+_FILLS_AND_KEYBOARD_JS = """button => {
+  const filling = document.querySelector('.kiss-expanded');
+  const at = document.activeElement;
+  return [filling && filling.id, at === document.querySelector(button) ? 'button' : at.id];
+}"""
+# How wide and how high the tips are; null when the page has none.
+_TIPS_SIZE_JS = """() => {
+  const tips = document.querySelector('kiss-tips-panel');
+  return tips && [tips.offsetWidth, tips.offsetHeight];
+}"""
+
+
+def _keys(page, *keys: str) -> None:
+    """Press *keys*, one right after the other, and wait out the blend."""
+    for key in keys:
+        page.keyboard.press(key)
+    _blended(page)
+
+
+def test_a_key_right_after_a_key_finds_the_window_as_that_key_left_it(browser, harness):  # noqa: F811
+    """A press and Escape change the window a frame or two later, when
+    the browser has the first picture of the blend.  A key that comes
+    before that frame finds the change made: Enter and then Escape, or
+    Enter twice, on a sub panel's expand button leave the panel in its
+    place and the keyboard on the button; Escape and then Tab leave the
+    keyboard one stop past the button, where they leave it for a user
+    who wants less motion; and Enter and then Escape on the expand
+    button of the tips, unfolded in the Settings, leave the tips open
+    and as large as they were (the tips' own handler of Escape closes
+    tips that do not fill the window)."""
+    context, page = _open(browser, harness)
+    try:
+        apps, tips = _section_btn("meta-launcher-section"), "kiss-tips-panel > .kiss-expand-btn"
+        # The page's start-up focus of the composer would take the
+        # keyboard from the button between two of the keys.
+        _wait_startup_focus(page)
+        page.focus(apps)
+        for second in ("Escape", "Enter"):
+            _keys(page, "Enter", second)
+            assert page.evaluate(_FILLS_AND_KEYBOARD_JS, apps) == [None, "button"], second
+        ends = []
+        for motion in ("reduce", "no-preference"):
+            page.emulate_media(reduced_motion=motion)
+            _expand(page, "#meta-launcher-section", apps)
+            _keys(page, "Escape", "Tab")
+            ends.append(page.evaluate(_FILLS_AND_KEYBOARD_JS, apps))
+        assert ends[0][0] is None and ends[0][1] != "button" and ends[1] == ends[0], ends
+
+        page.evaluate(_CLICK_JS, "#settings-row")
+        page.click("#tips-btn")
+        page.focus(tips)
+        _settle(page)
+        size = page.evaluate(_TIPS_SIZE_JS)
+        _keys(page, "Enter", "Escape")
+        assert page.evaluate(_FILLS_AND_KEYBOARD_JS, tips) == [None, "button"]
+        assert page.evaluate(_TIPS_SIZE_JS) == size and size[0] < page.viewport_size["width"]
+    finally:
+        context.close()
+
+
+# What the Users sub panel hears from now on (whether it fills the
+# window), and every error of the page that nothing handled:
+# `window.__told`.
+_TELL_JS = """() => {
+  window.__told = [];
+  document.getElementById('meta-launcher-section').addEventListener(
+    'kiss-panel-expand', event => window.__told.push(event.detail.expanded));
+  window.addEventListener('unhandledrejection', event => window.__told.push(String(event.reason)));
+}"""
+# What the page does in one task: `A` and `B` are the expand buttons
+# of the Users sub panel (`apps`) and of the left sidebar (`bar`),
+# and `hide` is how the page hides what it lets leave.
+_ONE_TASK_JS = """([a, b]) => {{
+  const [A, B] = [a, b].map(button => document.querySelector(button));
+  const [apps, bar] = ['meta-launcher-section', 'sidebar'].map(id => document.getElementById(id));
+  const hide = el => {{ el.hidden = true; }};
+  {steps}
+}}"""
+# What fills the window, and what `window.__told` holds since it was
+# last read.
+_FILLS_AND_TOLD_JS = """() => {
+  const filling = document.querySelector('.kiss-expanded');
+  return [filling && filling.id, window.__told.splice(0)];
+}"""
+# A press whose change waits for its frame and what the page does
+# before that frame; what fills the window in the end; and what the
+# sub panel heard on the way.
+_BEFORE_THE_FRAME: tuple[tuple[str, str | None, list[bool]], ...] = (
+    ("A.click(); PanelExpand.expand(bar); apps.hidden = true;", "sidebar", [True, False]),
+    ("apps.hidden = false; PanelExpand.expand(apps); A.click(); PanelExpand.close();"
+     " PanelExpand.expand(apps);", "meta-launcher-section", [True, False, True]),
+    ("A.click(); PanelExpand.close(); PanelExpand.expand(bar);", "sidebar", [False]),
+    ("B.click(); PanelExpand.close();", None, []),
+    ("A.click(); KissPresence.leave(apps, hide);", None, []),
+)
+
+
+def test_a_change_that_waits_for_its_frame_is_made_before_what_the_page_does_next(
+    browser, harness  # noqa: F811
+):
+    """A press asks for a panel over the window, or for the window
+    back, and the change waits a frame or two for the first picture of
+    the blend.  What the page does before that frame (it gives the
+    window to a panel, or takes it back) finds the change made, and
+    nothing more is changed when the frame comes: the page's call has
+    the last word.  A panel the page lets leave before the frame
+    (KissPresence) is not put over the window, which the sub panel
+    would hear, and neither are tips on their way out.  A change that
+    throws is told once."""
+    context, page = _open(browser, harness)
+    try:
+        page.evaluate(_TELL_JS)
+        buttons = [_section_btn("meta-launcher-section"), _SIDEBAR_BTN]
+        for steps, fills, told in _BEFORE_THE_FRAME:
+            page.evaluate(_ONE_TASK_JS.format(steps=steps), buttons)
+            _blended(page)
+            assert page.evaluate(_FILLS_AND_TOLD_JS) == [fills, told], steps
+
+        page.evaluate(_DELIVER_JS, {"type": "tipsData", "tips": ["One."], "show": True})
+        page.wait_for_selector("kiss-tips-panel > .kiss-expand-btn", state="visible")
+        assert page.evaluate(
+            "() => { const tips = document.querySelector('kiss-tips-panel'); tips.close();"
+            " PanelExpand.expand(tips);"
+            " return ['leaving' in tips.dataset, !!PanelExpand.expanded()]; }"
+        ) == [True, False]
+
+        # A form whose field is named like the method that finds a
+        # panel's boxes: the change throws.  The page's observer has
+        # seen the form before the field is there.
+        page.evaluate(
+            "() => { const form = document.body.appendChild(document.createElement('form'));"
+            " form.id = 'named'; PanelExpand.attach(form); }"
+        )
+        page.evaluate(
+            "() => { const form = document.getElementById('named');"
+            " form.appendChild(document.createElement('input')).name = 'querySelectorAll';"
+            " PanelExpand.attach(form).click(); }"
+        )
+        page.wait_for_function("() => window.__told.length")
+        _settle(page)
+        told = page.evaluate(_FILLS_AND_TOLD_JS)[1]
+        assert len(told) == 1 and "querySelectorAll" in told[0], told
+    finally:
+        context.close()
+
+
+# A panel of two rows, one under the other, each with a button of its
+# own at its end: the rows that are not hidden head the panel.
+_TWO_ROWS_JS = """() => {
+  const panel = document.body.appendChild(document.createElement('div'));
+  panel.id = 'two-rows';
+  panel.style.cssText =
+    'position: fixed; z-index: 99999; top: 80px; left: 80px; width: 320px; text-align: right';
+  for (const id of ['row-a', 'row-b']) {
+    const row = panel.appendChild(document.createElement('div'));
+    row.id = id;
+    row.className = 'row';
+    row.appendChild(document.createElement('button')).textContent = id;
+  }
+  panel.lastElementChild.hidden = true;
+  return PanelExpand.attach(panel, {label: 'two rows', header: '.row:not([hidden])'}).offsetWidth;
+}"""
+# The second row of that panel comes (`show`) or leaves, as the page
+# shows and hides (KissPresence).  Told: the picture of the panel's
+# button in the frame of the change (the row it is in, whether it is
+# for the eye alone, how far its box is from the button's); how far
+# to the right the own button of each row went in that frame; for
+# every frame of the next 300ms how much of the button is seen where
+# it stands, itself and its picture (the opacities of each and of all
+# that holds it); and how many buttons the panel has in the end.
+_SWITCH_ROWS_JS = """async show => {
+  const panel = document.getElementById('two-rows');
+  const rows = [...panel.querySelectorAll('.row')];
+  const button = PanelExpand.attach(panel);
+  const pictureOf = () => panel.querySelector('.kiss-expand-btn[aria-hidden="true"]');
+  const leftOf = node => node.getBoundingClientRect().left;
+  const seenOf = node => {
+    let seen = 1;
+    for (let up = node; up; up = up.parentElement) seen *= Number(getComputedStyle(up).opacity);
+    return seen;
+  };
+  const before = rows.map(row => leftOf(row.firstElementChild));
+  if (show) {
+    rows[1].hidden = false;
+    KissPresence.come(rows[1]);
+  } else {
+    KissPresence.leave(rows[1], row => { row.hidden = true; });
+  }
+  await null;
+  const picture = pictureOf();
+  const [at, of] = [picture, button].map(node => node && node.getBoundingClientRect());
+  const told = {
+    picture: picture && {
+      row: picture.parentElement.id,
+      eye: picture.getAttribute('aria-hidden') === 'true' && picture.inert && !picture.id,
+      off: Math.max(Math.abs(at.left - of.left), Math.abs(at.top - of.top)),
+    },
+    moved: rows.map((row, i) => leftOf(row.firstElementChild) - before[i]),
+    frames: [],
+  };
+  for (const until = performance.now() + 300; performance.now() < until;) {
+    await new Promise(requestAnimationFrame);
+    const left = pictureOf();
+    told.frames.push(1 - (1 - seenOf(button)) * (1 - (left ? seenOf(left) : 0)));
+  }
+  told.buttons = panel.querySelectorAll('.kiss-expand-btn').length;
+  return told;
+}"""
+
+
+def test_a_button_moved_to_another_row_is_seen_in_its_place_at_once(browser, harness):  # noqa: F811
+    """The row that heads a panel may change, and the button goes to
+    the new one: the thread of a chat between apps opens, and its
+    header comes in from nothing, or closes, and lies over the
+    conversation while it fades out (KissPresence).  A picture of the
+    button fades out over the button's new place meanwhile: at least
+    four fifths of the button are seen there in every frame.  The
+    picture is for the eye alone and stands in the row the button
+    left: out of the flow of a row that stays, whose own button takes
+    the room at once, and in the button's room in a row that leaves,
+    where nothing moves (the own button of the row the button comes
+    back to makes room for it).  It is gone when it has faded, and
+    none is made for a user who wants less motion."""
+    context, page = _open(browser, harness)
+    try:
+        wide = page.evaluate(_TWO_ROWS_JS)
+        _settle(page)
+        for show, left, moved in ((True, "row-a", [wide]), (False, "row-b", [-wide, 0])):
+            told = page.evaluate(_SWITCH_ROWS_JS, show)
+            picture = told["picture"]
+            assert picture and picture["row"] == left and picture["eye"], told
+            assert picture["off"] < 0.5, told
+            assert told["moved"][: len(moved)] == pytest.approx(moved, abs=0.5), told
+            assert min(told["frames"]) >= 0.8 and told["frames"][-1] == 1, told
+            assert told["buttons"] == 1, told
+        page.emulate_media(reduced_motion="reduce")
+        told = page.evaluate(_SWITCH_ROWS_JS, True)
+        assert told["picture"] is None and told["buttons"] == 1, told
+    finally:
+        context.close()
+
+
 def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
     browser, harness, chats  # noqa: F811
 ):
     """Looks in both themes, place, the fold and its way back, a reload.
-    Send is 28px across for a mouse, and so is its twin."""
+    Send is 34px across for a mouse, and so is its twin."""
     context, page = _open(browser, harness)
     try:
         _open_long_chat(page)
@@ -1382,17 +1761,25 @@ def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
             looks = page.evaluate(_TWINS_JS)
             assert not looks["sendDisabled"], looks
             assert looks["fold"] != looks["send"], looks
-            assert looks["send"]["width"] == looks["send"]["height"] == "28px", looks
+            assert looks["send"]["width"] == looks["send"]["height"] == "34px", looks
             page.hover("#send-btn")
             hovered = page.evaluate(_TWINS_JS)
+            # Under the pointer Send glows; its fill stays the brand's.
+            assert hovered["glow"]["send"] != looks["glow"]["send"], hovered
             # Folded, the button in the bar is Send's twin, at rest and
             # under the pointer.
             page.click("#input-drawer-btn")
             page.wait_for_selector("#input-area.drawer-folded", state="attached")
             page.hover("#input-drawer-btn")
-            assert page.evaluate(_TWINS_JS)["fold"] == hovered["send"] != looks["send"], hovered
+            twin = page.evaluate(_TWINS_JS)
+            assert [twin["fold"], twin["glow"]["fold"]] == [
+                hovered["send"], hovered["glow"]["send"],
+            ], twin
             page.mouse.move(700, 300)
-            assert page.evaluate(_TWINS_JS)["fold"] == looks["send"], looks
+            twin = page.evaluate(_TWINS_JS)
+            assert [twin["fold"], twin["glow"]["fold"]] == [
+                looks["send"], looks["glow"]["send"],
+            ], twin
             page.click("#input-drawer-btn")
             page.wait_for_selector("#input-area:not(.drawer-collapsed)", state="attached")
             grounds.append(looks["send"]["backgroundColor"])
@@ -1404,7 +1791,9 @@ def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
         assert grounds[0] != grounds[1], grounds
 
         # Over the open composer: a handle on the top edge of the text
-        # box, above every other control.
+        # box, above every other control.  (The composer folds and
+        # unfolds in steps: it is read once it is at rest.)
+        page.wait_for_function(_COMPOSER_AT_REST_JS)
         before = page.evaluate(_COMPOSER_JS)
         controls = before["controls"]
         fold, text = controls["input-drawer-btn"], controls["task-input"]
@@ -1417,6 +1806,7 @@ def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
         # transcript takes the height the composer gave up.
         page.click("#input-drawer-btn")
         page.wait_for_selector("#input-area.drawer-folded", state="attached")
+        page.wait_for_function(_COMPOSER_AT_REST_JS)
         folded = page.evaluate(_COMPOSER_JS)
         assert list(folded["controls"]) == ["input-drawer-btn"], folded
         assert folded["pressed"] == "false", folded
@@ -1426,7 +1816,7 @@ def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
                     if name not in ("task-input", "input-drawer-btn"))
         assert stays[0] == pytest.approx(first, abs=1), (stays, controls)
         assert stays[1] + stays[3] == pytest.approx(send[1] + send[3], abs=1), (stays, send)
-        assert stays[2:] == [28, 28], stays
+        assert stays[2:] == [34, 34], stays
         given_up = before["area"][3] - folded["area"][3]
         assert given_up > 20, (before, folded)
         assert folded["output"][3] - before["output"][3] == pytest.approx(given_up, abs=1), folded
@@ -1456,6 +1846,7 @@ def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
         # A second press brings every control back to its box.
         page.click("#input-drawer-btn")
         page.wait_for_selector("#input-area:not(.drawer-collapsed)", state="attached")
+        page.wait_for_function(_COMPOSER_AT_REST_JS)
         back = page.evaluate(_COMPOSER_JS)
         assert back["controls"].keys() == controls.keys(), back
         for name, box in controls.items():
@@ -1467,6 +1858,30 @@ def test_fold_button_is_the_twin_of_send_and_folds_the_composer_to_itself(
         context.close()
 
 
+def test_tablet_chat_grip_keeps_the_presses_above_expand(browser, harness):  # noqa: F811
+    """A tap and a drag on the lower half of Move chat, directly above
+    the small expand button, belong to the grip. The entire 44px
+    expand target fits between the grip and the transcript's text."""
+    context, page = _open(browser, harness, width=1000, height=800, phone=True)
+    try:
+        grip = page.get_by_role("button", name="Move chat", exact=True).bounding_box()
+        bottom = grip["y"] + grip["height"]
+        target = _touch_target(page, _CHAT_BTN)
+        x = (target[0] + target[2]) / 2
+        page.evaluate(_PRESSES_JS)
+        page.touchscreen.tap(x, bottom - 4)
+        assert page.evaluate("window.pressed") == ["pane-grip"]
+        _drag(
+            _touch_session(page), (x, bottom - 6), (x - 50, bottom - 6),
+            between=partial(page.wait_for_selector, ".pane-grip[data-pane=chat].dragging",
+                            timeout=2000),
+        )
+        chat = page.evaluate(_OTHER_BUTTONS_JS)["chat"]
+        assert target[1] >= bottom and target[3] <= chat["transcript"][1] + chat["room"], chat
+    finally:
+        context.close()
+
+
 def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
     browser, harness, chats  # noqa: F811
 ):
@@ -1474,9 +1889,9 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
     the screens that fill the window already (the chat and the Chats
     screen, which has no close button either) and no room kept for
     one; the Chats panel that fills the window from the device's wide
-    side, where the buttons show (40px), under its close button (44px);
+    side, where the buttons show (28px), under its close button (44px);
     in the short headers of the side panel drawer's sub panels 14px
-    icon buttons with a press area 32px across, a sub panel of that
+    icon buttons with a press area 44px across, a sub panel of that
     drawer over the whole window, a finger's press on a separator's
     end that is the separator's, and the fold the phone makes while a
     task runs."""
@@ -1484,19 +1899,23 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
     try:
         page.wait_for_selector("body.remote-mobile", state="attached")
         cdp = _touch_session(page)
-        # The composer at rest: the fold button is a handle above the
+        page.tap("#input-drawer-btn[aria-expanded=false]")
+        page.wait_for_function(_COMPOSER_AT_REST_JS)
+        # The open composer: the fold button is a handle above the
         # button row with a 40px target, and the row keeps one line.
         idle = page.evaluate(_COMPOSER_JS)
         assert min(page.evaluate(_TWINS_JS)["finger"]) >= 40
         # The target stays in the composer's area, clear of the
-        # transcript above it and of the text box below.
+        # transcript above it and of the text below: the text box is
+        # a row a finger presses, and begins above its first line.
         target, area_top, text_top = page.evaluate("""() => {
           const btn = document.getElementById('input-drawer-btn');
           const after = getComputedStyle(btn, '::after');
           const top = btn.getBoundingClientRect().top + 1 + parseFloat(after.top);
+          const text = document.getElementById('task-input');
           return [[top, top + parseFloat(after.height)],
                   document.getElementById('input-area').getBoundingClientRect().top,
-                  document.getElementById('task-input').getBoundingClientRect().top];
+                  text.getBoundingClientRect().top + parseFloat(getComputedStyle(text).paddingTop)];
         }""")
         assert area_top - 0.5 <= target[0], (target, area_top)
         assert target[1] <= text_top + 0.5, (target, text_top)
@@ -1521,16 +1940,16 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
         # A panel that fills the window keeps its button on a phone,
         # to close it: the Chats panel, made to fill the window on the
         # device's wide side.  There the left sidebar's button and the
-        # chat's show, 40px under a finger, the chat's in the
+        # chat's show, 28px under a finger, the chat's in the
         # transcript's top right corner, clear of what the transcript
         # holds.  The close button is 44px; a tap on it gives the
         # window back to the phone's chat, with no button on show.
         before = _layout(page)
         wide = _expand_on_the_wide_side(page, "#sidebar", _SIDEBAR_BTN)
-        _assert_header_button(wide["side"], 40)
+        _assert_header_button(wide["side"], 28)
         chat = wide["chat"]
         left, top, right, bottom = chat["button"]
-        assert [right - left, bottom - top] == pytest.approx([40, 40], abs=0.5), chat
+        assert [right - left, bottom - top] == pytest.approx([28, 28], abs=0.5), chat
         assert chat["onTop"] and right <= 1000, chat
         assert chat["transcript"][1] <= top and right <= chat["transcript"][2], chat
         for other in chat["others"]:
@@ -1541,27 +1960,41 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
         _assert_same_layout(_layout(page), before)
         assert not page.locator(_SIDEBAR_BTN).is_visible()
 
-        # The side panel's drawer: its headers are as short as on a desk
-        # (the title's line, or the icon buttons), every header's
-        # button takes a finger 9px to each side of what it shows, and
+        # The side panel's drawer: its headers are bars a finger takes
+        # (44px), each button takes a press 15px to either side, and
         # the first one stands over the next: a phone's drawer shows no
-        # close button to keep clear of.  Recommendations is one of them once the
-        # daemon has answered, with no suggestion stored, and the first
-        # header lies 28px under the window's top (12px more than the
-        # card's padding), where a finger takes it and not the edge of
-        # the screen.
+        # close button to keep clear of. Recommendations is shown even
+        # with no suggestion stored, and the first
+        # header lies 16px under the strip along the window's top:
+        # the card's padding (the screen switcher is at the bottom of
+        # the screen).
         _swipe_left(cdp, rest=True)
         _wait_screen(page, "info")
         _wait_for_sub_panels(page)
         page.wait_for_selector("#meta-recommendations", state="visible", timeout=30000)
         rows = page.evaluate(_SECTION_HEADERS_JS)
-        assert [row["id"] for row in rows] == [
-            "meta-users", "meta-explorer", "meta-skills", "meta-apps", "meta-recommendations",
-        ], rows
-        assert rows[0]["header"][1] == pytest.approx(28, abs=0.5), rows[0]
+        assert [row["id"] for row in rows] == _SECTION_IDS, rows
+        strip_end = page.locator("#top-strip").bounding_box()
+        assert strip_end["y"] == 0 and strip_end["height"] > 40, strip_end
+        assert rows[0]["header"][1] - strip_end["height"] == pytest.approx(16, abs=0.5), rows[0]
         for row in rows:
             _assert_sub_panel_header(row, finger=True)
             assert not row["titleIsCut"], row
+        # A phone on its side and a small upright phone keep bare rows.
+        # The full 44px width is still the button's, without taking
+        # presses from the tabs and separators above or below the row.
+        for width, height in ((844, 390), (375, 553)):
+            page.set_viewport_size({"width": width, "height": height})
+            _settle(page)
+            for index, row in enumerate(rows):
+                page.locator(_section_btn(row["id"])).scroll_into_view_if_needed()
+                short = page.evaluate(_SECTION_HEADERS_JS)[index]
+                assert short["id"] == row["id"], short
+                _assert_sub_panel_header(short, finger=True, short=True)
+        page.set_viewport_size({"width": 390, "height": 844})
+        _settle(page)
+        for row in rows:
+            _touch_target(page, _section_btn(row["id"]))
         assert page.get_by_role("button", name="Close side panel").count() == 0
         first, second = rows[0]["button"], rows[1]["button"]
         assert first[0::2] == pytest.approx(second[0::2], abs=_SAME), rows[:2]
@@ -1570,14 +2003,14 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
         # transform; the panel in it fills the window all the same.
         before = _layout(page)
         assert before["boxes"]["#meta-panel"][2] == pytest.approx(390, abs=0.5), before["boxes"]
-        users = _section_btn("meta-users")
-        _expand(page, "#meta-users", users, press=page.tap)
-        seen = _cover(page, "#meta-users", users)
+        apps = _section_btn("meta-launcher-section")
+        _expand(page, "#meta-launcher-section", apps, press=page.tap)
+        seen = _cover(page, "#meta-launcher-section", apps)
         _assert_fills_window(seen, size=44)
-        page.tap(users)
+        page.tap(apps)
         _wait_closed(page)
         _assert_same_layout(_layout(page), before)
-        after = _cover(page, "#meta-users", users)
+        after = _cover(page, "#meta-launcher-section", apps)
         assert after["button"][2:] == pytest.approx([_HEADER_ICON] * 2, abs=0.5), after
         assert page.evaluate(
             "() => document.getElementById('meta-panel').classList.contains('open')"
@@ -1615,28 +2048,38 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
         _wait_screen(page, "chat")
         _assert_chat_button_clear_of_the_task(page, button=False)
 
+        page.tap("#input-drawer-btn[aria-expanded=false]")
         # A task runs: the phone folds the composer by itself, down to
         # the fold button, and the composer takes no room: the
-        # transcript reaches the window's bottom.
+        # transcript reaches the top of the switcher.
         _dismiss_toasts(page)
         page.evaluate(_RUN_TASK_JS)
         page.wait_for_selector("#input-area.drawer-collapsed", state="attached")
+        # The composer leaves in steps: it is read once it has gone.
+        page.wait_for_function(_COMPOSER_AT_REST_JS)
         running = page.evaluate(_COMPOSER_JS)
         assert running["classes"] == ["drawer-collapsed"], running
         assert list(running["controls"]) == ["input-drawer-btn"], running
         assert running["pressed"] == "false", running
         assert running["area"][3] == 0, running
-        assert running["output"][1] + running["output"][3] == pytest.approx(844, abs=0.5), running
+        nav_top = 844 - 44
+        output = running["output"]
+        assert output[1] + output[3] == pytest.approx(nav_top, abs=0.5), running
         # The button is Send's twin (36px under a finger), with a 40px
         # target, inside the display: it floats over the transcript's
         # lower right corner, 16px from the window's right edge and
-        # 8px over the composer's area at the window's bottom.
+        # 8px over the switcher. Its colour
+        # is read once its fade into the folded look has ended: a loaded
+        # machine reads it mid-transition otherwise.
+        page.wait_for_function(
+            "() => document.getElementById('input-drawer-btn').getAnimations().length === 0"
+        )
         looks = page.evaluate(_TWINS_JS)
         assert looks["fold"] == looks["send"], looks
         assert min(looks["finger"]) >= 40, looks
         kept = running["controls"]["input-drawer-btn"]
-        assert kept == pytest.approx([390 - 16 - 36, 844 - 8 - 36, 36, 36], abs=0.5), running
-        assert kept[0] >= 2 and kept[1] + kept[3] <= 844 - 2, kept
+        assert kept == pytest.approx([390 - 16 - 36, nav_top - 8 - 36, 36, 36], abs=0.5), running
+        assert kept[0] >= 2 and kept[1] + kept[3] <= nav_top - 2, kept
         # The button says "show": the user's press brings the composer
         # back, and the next one, the user's own fold, leaves the
         # button alone where the phone's fold did.
@@ -1645,11 +2088,12 @@ def test_phone_buttons_are_finger_sized_and_a_drawer_panel_fills_the_window(
         assert "task-input" in page.evaluate(_COMPOSER_JS)["controls"]
         page.tap("#input-drawer-btn")
         page.wait_for_selector("#input-area.drawer-folded", state="attached")
+        page.wait_for_function(_COMPOSER_AT_REST_JS)
         folded = page.evaluate(_COMPOSER_JS)
         assert list(folded["controls"]) == ["input-drawer-btn"], folded
         stays = folded["controls"]["input-drawer-btn"]
         assert stays == pytest.approx(kept, abs=1), (stays, kept)
-        assert stays[0] >= 2 and stays[1] + stays[3] <= 844 - 2, stays
+        assert stays[0] >= 2 and stays[1] + stays[3] <= nav_top - 2, stays
         assert folded["overflow"] <= 0, folded
     finally:
         context.close()
@@ -1680,25 +2124,25 @@ def test_narrow_window_expands_the_drawers_panels_and_the_chat_without_overflow(
         in_drawer = _layout(page)
         for row in page.evaluate(_SECTION_HEADERS_JS):
             _assert_sub_panel_header(row)
-        users = _section_btn("meta-users")
+        apps = _section_btn("meta-launcher-section")
         for close in ("Escape", "button"):
-            _expand(page, "#meta-users", users)
-            _assert_fills_window(_cover(page, "#meta-users", users))
-            _close(page, close, users)
+            _expand(page, "#meta-launcher-section", apps)
+            _assert_fills_window(_cover(page, "#meta-launcher-section", apps))
+            _close(page, close, apps)
             _assert_same_layout(_layout(page), in_drawer)
-            assert _cover(page, "#meta-users", users)["focused"]
+            assert _cover(page, "#meta-launcher-section", apps)["focused"]
 
         # A short window (480px and less: a phone held sideways): each
-        # row is as tall as it was without the button there too, so the
-        # rows leave the sub panels room.  The panel still fills the
-        # window, under the close button of full size.
+        # header is a bare row there, as tall as it would be without
+        # the button, so the rows leave the sub panels room.  The panel
+        # still fills the window, under the close button of full size.
         page.set_viewport_size({"width": 700, "height": 480})
         _layout(page)
         for row in page.evaluate(_SECTION_HEADERS_JS):
-            _assert_sub_panel_header(row)
-        _expand(page, "#meta-users", users)
-        _assert_fills_window(_cover(page, "#meta-users", users))
-        _close(page, "button", users)
+            _assert_sub_panel_header(row, short=True)
+        _expand(page, "#meta-launcher-section", apps)
+        _assert_fills_window(_cover(page, "#meta-launcher-section", apps))
+        _close(page, "button", apps)
         page.set_viewport_size({"width": 700, "height": 800})
         _assert_same_layout(_layout(page), in_drawer)
         page.click("#meta-close")
@@ -1711,19 +2155,19 @@ def test_narrow_window_expands_the_drawers_panels_and_the_chat_without_overflow(
         # closed and inert afterwards as it was.
         closed = _layout(page)
         assert page.evaluate(_DRAWER_JS) == {"inert": True, "open": False, "filling": None}
-        page.evaluate("() => PanelExpand.expand(document.querySelector('#meta-users'))")
-        page.wait_for_selector("#meta-users.kiss-expanded", state="attached")
-        _assert_fills_window(_cover(page, "#meta-users", users))
+        page.evaluate("() => PanelExpand.expand(document.querySelector('#meta-launcher-section'))")
+        page.wait_for_selector("#meta-launcher-section.kiss-expanded", state="attached")
+        _assert_fills_window(_cover(page, "#meta-launcher-section", apps))
         assert page.evaluate(_DRAWER_JS) == {
-            "inert": False, "open": False, "filling": "meta-users",
+            "inert": False, "open": False, "filling": "meta-launcher-section",
         }
-        _close(page, "button", users)
+        _close(page, "button", apps)
         assert page.evaluate(_DRAWER_JS) == {"inert": True, "open": False, "filling": None}
         _assert_same_layout(_layout(page), closed)
         # The drawer was never open: it is slid away again at once, not
         # seen sliding out of the window.
-        page.evaluate("() => PanelExpand.expand(document.querySelector('#meta-users'))")
-        page.wait_for_selector("#meta-users.kiss-expanded", state="attached")
+        page.evaluate("() => PanelExpand.expand(document.querySelector('#meta-launcher-section'))")
+        page.wait_for_selector("#meta-launcher-section.kiss-expanded", state="attached")
         after = page.evaluate(_DRAWER_AFTER_CLOSE_JS)
         assert min(after["lefts"]) >= after["width"] - 0.5, after
         _assert_same_layout(_layout(page), closed)
@@ -1734,7 +2178,7 @@ def test_narrow_window_expands_the_drawers_panels_and_the_chat_without_overflow(
         _wait_screen(page, "chats")
         in_drawer = _layout(page)
         side = page.evaluate(_OTHER_BUTTONS_JS)["side"]
-        _assert_header_button(side, 32)
+        _assert_header_button(side, 24)
         drawer_close = page.locator("#sidebar-close").bounding_box()
         assert side["button"][2] <= drawer_close["x"] + 0.5, (side, drawer_close)
         assert drawer_close["x"] + drawer_close["width"] <= 700, drawer_close
@@ -1753,19 +2197,20 @@ def test_narrow_window_expands_the_drawers_panels_and_the_chat_without_overflow(
         _wait_screen(page, "chat")
 
         # The chat view: already as wide as the window, it takes the
-        # whole of it; the transcript starts under #app's top padding
-        # and the strip ends the window.
+        # whole of it; the strip begins the window, the transcript
+        # starts the page's distance (12px) under it and the composer
+        # ends the window.
         for close in ("button", "Escape"):
             _expand(page, "#app", _CHAT_BTN)
             _assert_fills_window(_cover(page, "#app", _CHAT_BTN))
             view = page.evaluate(_CHAT_VIEW_JS)
             width, height = view["window"]
+            assert view["strip"][3] > 20 and view["gap"] == 12, view
+            assert view["strip"][:3] == pytest.approx([0, 0, width], abs=1), view
             assert view["output"] == pytest.approx(
-                [0, view["padTop"], width, view["composer"][1]], abs=1), view
+                [0, view["strip"][3] + view["gap"], width, view["composer"][1]], abs=1), view
             assert view["composer"] == pytest.approx(
-                [0, view["output"][3], width, view["strip"][1]], abs=1), view
-            assert view["strip"] == pytest.approx(
-                [0, view["composer"][3], width, height], abs=1), view
+                [0, view["output"][3], width, height], abs=1), view
             assert view["margins"] == ["0px"] * 4, view
             _close(page, close, _CHAT_BTN)
             _assert_same_layout(_layout(page), before)
@@ -1861,7 +2306,8 @@ def test_content_pane_fills_the_window_with_its_tabs_and_goes_back(
     context, page = _open(browser, harness, width=width, height=844 if phone else 900, phone=phone)
     press = page.tap if phone else page.click
     expand = _expand_by_api if phone else _expand
-    size, close_size = (40, 44) if phone else (32, 40)
+    # On a phone the tab row ends in Close alone, a full touch target.
+    size, close_size = (44, 44) if phone else (24, 40)
     names = ["feature.txt", "main-only.txt"]
     try:
         split = page.evaluate("document.body.classList.contains('remote-desktop')")
@@ -1869,10 +2315,9 @@ def test_content_pane_fills_the_window_with_its_tabs_and_goes_back(
         # No pane, and no button of one, before a tab is open.
         assert not page.locator(_PANE_BTN).is_visible()
         cdp = _touch_session(page) if phone else None
-        if split:
-            _show_explorer(page)
         for name in names:
             if split:
+                _show_explorer(page)
                 _explorer_row(page, name).click()
             else:
                 if phone:
@@ -1881,6 +2326,10 @@ def test_content_pane_fills_the_window_with_its_tabs_and_goes_back(
                 _open_file_from_drawer(page, name)
             row = "#content-tab-list" if split else "#tab-list"
             page.wait_for_selector(f"{row} .chat-tab.active:has-text('{name}')")
+        if split:
+            # Leave just the two files in the pane, as on the phone.
+            page.click("#content-tab-list [aria-label='Explorer'] .chat-tab-close")
+            page.wait_for_selector("#app-dock #explorer-app", state="attached")
         page.wait_for_selector(
             _VIEW + ".monaco-editor, " + _VIEW + ".content-code-fallback", timeout=30000,
         )
@@ -1890,6 +2339,18 @@ def test_content_pane_fills_the_window_with_its_tabs_and_goes_back(
             # none of this one's.
             page.keyboard.press("Tab")
             assert page.evaluate(_BAD_RINGS_JS) == []
+
+        if phone:
+            # In the docked layout both buttons end the clipped tab
+            # row. Their full hit boxes fit there, side by side.
+            page.set_viewport_size({"width": 1000, "height": 800})
+            page.wait_for_selector(_PANE_BTN, state="visible")
+            _settle(page)
+            target = _touch_target(page, _PANE_BTN)
+            assert not _overlap(target, _touch_target(page, ".content-pane-close"))
+            page.set_viewport_size({"width": width, "height": 844})
+            page.tap("#phone-nav [data-screen=file]")
+            _wait_screen(page, "file")
 
         before = _layout(page)
         rest = page.evaluate(_CONTENT_PANE_JS)
@@ -1928,12 +2389,14 @@ def test_content_pane_fills_the_window_with_its_tabs_and_goes_back(
             cover = _cover(page, "#content-pane", _PANE_BTN)
             _assert_fills_window(cover, size=close_size)
             assert cover["label"] == "Close expanded contents", cover
-            # The row along the window's top, with every tab on every
-            # layout; the view on show has the rest of the window.
+            # The row under the strip along the window's top, with
+            # every tab on every layout; the view on show has the rest
+            # of the window.
             seen = page.evaluate(_CONTENT_PANE_JS)
             wide, high = seen["window"]
             assert seen["own"] == names and seen["picked"] == names[-1], seen
-            assert seen["row"] == pytest.approx([0, 0, wide, seen["area"][1]], abs=1), seen
+            assert seen["row"] == pytest.approx(
+                [0, cover["top"], wide, seen["area"][1]], abs=1), seen
             assert seen["area"] == pytest.approx([0, seen["row"][3], wide, high], abs=1), seen
             assert seen["view"] == pytest.approx(seen["area"], abs=1), seen
             if close == "button":
@@ -2038,7 +2501,8 @@ _CHAT_TABS_JS = """() => {
     strip: box(document.getElementById('tab-bar')),
     output: box(document.getElementById('output')),
     button: box(document.querySelector('#app > .kiss-expand-btn')),
-    padTop: parseFloat(getComputedStyle(document.getElementById('app')).paddingTop),
+    top: document.getElementById('top-strip').getBoundingClientRect().bottom,
+    gap: parseFloat(getComputedStyle(document.getElementById('top-strip')).marginBottom),
     names: tabs.map(tab => tab.querySelector('.chat-tab-label').textContent),
     picked: tabs.findIndex(tab => tab.getAttribute('aria-selected') === 'true'),
     onTop: tabs.every(onTop),
@@ -2053,7 +2517,8 @@ def test_chat_that_fills_the_window_keeps_the_tabs_of_its_sub_agents(
 ):
     """A chat that runs sub-agents has a strip of tabs over its
     transcript: the chat and each sub-agent.  The strip is part of the
-    chat view that fills the window, along the window's top, and its
+    chat view that fills the window, under the strip along the
+    window's top (machine, working directory, project), and its
     tabs switch there.  A phone's chat fills the window on the device's
     wide side, where its button shows, and keeps the window and the
     button, which closes it, when the device is a phone's width again;
@@ -2076,18 +2541,21 @@ def test_chat_that_fills_the_window_keeps_the_tabs_of_its_sub_agents(
         before = _layout(page)
 
         expand(page, "#app", _CHAT_BTN)
-        # The strip has the window's top: the close button keeps the
-        # transcript's corner, under the strip (a phone's is a finger
-        # tall: the page's 12px, 44px and its hairline, 57px).
+        # The strip of tabs comes first under the window's strip: the
+        # close button keeps the transcript's corner, under the tabs (a
+        # phone's strip of tabs is a finger tall: the page's 12px, 44px
+        # and its hairline, 57px).
         size, drop = (44, 1) if phone else (40, 0)
         _assert_fills_window(_cover(page, "#app", _CHAT_BTN), size=size, corner=56, drop=drop)
         seen = page.evaluate(_CHAT_TABS_JS)
         wide = seen["window"][0]
         assert seen["names"][1:] == ["child 1", "child 2"] and seen["picked"] == 0, seen
         assert seen["onTop"], seen
-        # A phone's strip begins at the window's edge: the page's top
-        # padding is the strip's there, for a finger to scroll the tabs.
-        top = 0 if phone else seen["padTop"]
+        # A phone's strip of tabs begins at the lower edge of the
+        # window's strip: the page's distance under that one is the
+        # tabs' there, for a finger to scroll them.
+        assert seen["top"] > 20, seen
+        top = seen["top"] + (0 if phone else seen["gap"])
         assert seen["strip"] == pytest.approx([0, top, wide, seen["output"][1]], abs=1), seen
         assert seen["button"][1] >= seen["strip"][3] - 0.5, seen
         press(_CHAT_BTN)

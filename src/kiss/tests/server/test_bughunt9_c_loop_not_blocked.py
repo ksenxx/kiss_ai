@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
-import time
+import threading
 import unittest
 from pathlib import Path
 
@@ -39,12 +39,22 @@ def _make_server(tmp: str) -> ws.RemoteAccessServer:
 class TestBroadcastUpdateAvailableOffLoop(unittest.TestCase):
     """_broadcast_update_available must not block the event loop."""
 
+    _TICKS = 5
+
     def test_slow_read_version_does_not_stall_loop(self) -> None:
-        """A 0.6s _read_version leaves the loop free to run other tasks."""
+        """The loop keeps ticking while a slow _read_version is in flight.
+
+        The stand-in read returns only once the loop's heartbeat has
+        ticked ``_TICKS`` times, so the heartbeat can reach that count
+        only while the read is still running.  A read made on the loop
+        blocks the heartbeat, and the gate expires instead.
+        """
         old = ws._read_version
+        gate = threading.Event()
+        reached: list[bool] = []
 
         def slow_read_version() -> str:
-            time.sleep(0.6)
+            reached.append(gate.wait(timeout=10))
             return "0.0.1"
 
         ws._read_version = slow_read_version
@@ -52,30 +62,27 @@ class TestBroadcastUpdateAvailableOffLoop(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 srv = _make_server(tmp)
                 srv._latest_version = "9999.0.0"
-                ticks = asyncio.run(self._run(srv))
+                asyncio.run(self._run(srv, gate))
         finally:
             ws._read_version = old
-        self.assertGreaterEqual(
-            ticks, 5,
-            "event loop made almost no progress while _read_version "
-            "ran — the directory scan is blocking the loop",
+        self.assertEqual(
+            reached, [True],
+            f"the heartbeat did not reach {self._TICKS} ticks while "
+            "_read_version ran: the directory scan is blocking the loop",
         )
 
-    @staticmethod
-    async def _run(srv: ws.RemoteAccessServer) -> int:
-        counter = [0]
-
+    @classmethod
+    async def _run(cls, srv: ws.RemoteAccessServer, gate: threading.Event) -> None:
         async def heartbeat() -> None:
-            while True:
-                counter[0] += 1
+            for _ in range(cls._TICKS):
                 await asyncio.sleep(0.05)
+            gate.set()
 
         hb = asyncio.create_task(heartbeat())
         try:
             await srv._broadcast_update_available()
         finally:
             hb.cancel()
-        return counter[0]
 
 
 class TestWatchdogIpCheckAcceptsPrefetchedIps(unittest.TestCase):

@@ -14,6 +14,7 @@ Stop.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
@@ -49,12 +51,14 @@ class _CountingModel:
 
     def __init__(self) -> None:
         self.pings = 0
+        self.pinged = threading.Event()
 
     def keep_prompt_cache_warm(
         self, function_map: dict[str, Any], tools_schema: Any
     ) -> dict[str, int]:
         """Record one ping and return a stand-in response for it."""
         self.pings += 1
+        self.pinged.set()
         return {"ping": self.pings}
 
 
@@ -72,24 +76,28 @@ def _interrupt_on_exit_entry(frame: FrameType, event: str, arg: Any) -> None:
         raise KeyboardInterrupt
 
 
-def _pings_frozen(model: _CountingModel) -> bool:
-    before = model.pings
-    time.sleep(0.2)
-    return model.pings == before
-
-
-def slow_tool(timeout_seconds: int) -> str:
-    """Sleep long enough for a keep-alive ping (standing in for a long build).
-
-    Args:
-        timeout_seconds: Declared timeout; only its size matters to the keep-alive.
-    """
-    time.sleep(0.3)
-    return f"slept with timeout {timeout_seconds}"
+# The requests the local server recorded, for ``slow_tool`` to watch.
+_served: list[dict[str, Any]] = []
 
 
 def _pings_of(requests: list[dict[str, Any]]) -> int:
     return sum(1 for r in requests if not r.get("stream"))
+
+
+def _keepalive_threads() -> set[threading.Thread]:
+    return {t for t in threading.enumerate() if t.name == "prompt-cache-keepalive"}
+
+
+def slow_tool(timeout_seconds: int) -> str:
+    """Run until the server has seen a keep-alive ping (standing in for a long build).
+
+    Args:
+        timeout_seconds: Declared timeout; only its size matters to the keep-alive.
+    """
+    deadline = time.monotonic() + 20
+    while _pings_of(_served) == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return f"ran with timeout {timeout_seconds}"
 
 
 def test_stop_on_exit_entry_is_repeated_by_the_agents_finally(
@@ -107,9 +115,11 @@ def test_stop_on_exit_entry_is_repeated_by_the_agents_finally(
         anthropic_server.tool_use_message("slow_tool", {"timeout_seconds": 600}, 20_000, "toolu_1")
     ]
     with anthropic_server.serve(script) as (url, requests):
+        monkeypatch.setattr(sys.modules[__name__], "_served", requests)
         monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
         monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "local")
         agent = KISSAgent("keepalive-stop")
+        earlier_threads = _keepalive_threads()
         sys.setprofile(_interrupt_on_exit_entry)
         try:
             with pytest.raises(KeyboardInterrupt):
@@ -123,10 +133,10 @@ def test_stop_on_exit_entry_is_repeated_by_the_agents_finally(
                 )
         finally:
             sys.setprofile(None)
+        # The agent's ``finally`` joined the ping thread, so no ping can follow.
+        assert not _keepalive_threads() - earlier_threads, "the ping thread outlived the tool"
         pings = _pings_of(requests)
-        assert pings >= 1, "the tool ran long enough for a ping"
-        time.sleep(0.2)
-        assert _pings_of(requests) == pings, "the ping thread outlived the stopped tool"
+        assert pings >= 1, "the tool returned before the server saw a ping"
     usage = anthropic_server.PING_USAGE
     ping_cost = calculate_cost(
         anthropic_server.MODEL,
@@ -152,7 +162,7 @@ def test_ping_thread_quits_once_the_owner_thread_is_stopped(
         sys.setprofile(_interrupt_on_exit_entry)
         try:
             with pytest.raises(KeyboardInterrupt), keep_alive:
-                time.sleep(0.1)
+                assert model.pinged.wait(20), "the ping thread never pinged"
                 task_stop.set()  # what the Stop button does before injecting
         finally:
             sys.setprofile(None)
@@ -161,7 +171,6 @@ def test_ping_thread_quits_once_the_owner_thread_is_stopped(
     assert not keep_alive._stop.is_set(), "the interrupted __exit__ never set the flag"
     keep_alive._thread.join(2.0)
     assert not keep_alive._thread.is_alive(), "the ping thread outlived the stopped task"
-    assert _pings_frozen(model)
 
 
 # --- KISSAgent: a tool that raises BudgetExceededError ---------------------
@@ -223,24 +232,26 @@ def test_a_waiter_for_a_held_lock_can_be_interrupted(tmp_path: Path) -> None:
     granted, i.e. until the holder (a wedged daemon) goes away.
     """
     lock_path = tmp_path / "lock"
+    lock_path.touch()
+    fd = os.open(lock_path, os.O_RDWR)
     holder = subprocess.Popen([sys.executable, "-c", _HOLDER, str(lock_path)])
     outcome: list[BaseException | bool] = []
+    probed = threading.Event()  # set once a probe found the lock held
+
+    def wait_for_lock() -> None:
+        try:
+            outcome.append(lock_exclusive(fd, timeout=30, between_probes=probed.set))
+        except BaseException as e:  # noqa: BLE001 — the interrupt is the result
+            outcome.append(e)
+
+    waiter = threading.Thread(target=wait_for_lock)
     try:
         deadline = time.monotonic() + 20
         while not (tmp_path / "lock.held").exists():
             assert time.monotonic() < deadline, "the holder never took the lock"
             time.sleep(0.01)
-        fd = os.open(lock_path, os.O_RDWR)
-
-        def wait_for_lock() -> None:
-            try:
-                outcome.append(lock_exclusive(fd))
-            except BaseException as e:  # noqa: BLE001 — the interrupt is the result
-                outcome.append(e)
-
-        waiter = threading.Thread(target=wait_for_lock)
         waiter.start()
-        time.sleep(0.2)  # the waiter is now blocked on the held lock
+        assert probed.wait(20), "the waiter never found the lock held"
         assert waiter.ident is not None
         ctypes.pythonapi.PyThreadState_SetAsyncExc(
             ctypes.c_ulong(waiter.ident), ctypes.py_object(KeyboardInterrupt)
@@ -248,10 +259,12 @@ def test_a_waiter_for_a_held_lock_can_be_interrupted(tmp_path: Path) -> None:
         waiter.join(2.0)
         assert not waiter.is_alive(), "the waiter is still blocked in the kernel"
         assert len(outcome) == 1 and isinstance(outcome[0], KeyboardInterrupt), outcome
-        os.close(fd)
     finally:
         holder.kill()
         holder.wait(timeout=10)
+        if waiter.ident is not None:
+            waiter.join(35)  # bounded by the wait's own timeout
+        os.close(fd)
 
 
 # --- processes: the watchdog and a reaped leader ---------------------------
@@ -291,12 +304,21 @@ class _DecisionsHandler(BaseHTTPRequestHandler):
         pass
 
 
-def _serve_decisions(stop_during_request: threading.Event | None) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _DecisionsHandler)
-    server.requests = []  # type: ignore[attr-defined]
-    server.stop_during_request = stop_during_request  # type: ignore[attr-defined]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+@contextlib.contextmanager
+def _serve_decisions(
+    stop_during_request: threading.Event | None,
+) -> Iterator[ThreadingHTTPServer]:
+    """Serve :class:`_DecisionsHandler` on a free port; stop and close it on exit."""
+    with ThreadingHTTPServer(("127.0.0.1", 0), _DecisionsHandler) as server:
+        server.requests = []  # type: ignore[attr-defined]
+        server.stop_during_request = stop_during_request  # type: ignore[attr-defined]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(10)
 
 
 def _model_for(server: ThreadingHTTPServer) -> DecisionsModel:
@@ -309,31 +331,30 @@ def _model_for(server: ThreadingHTTPServer) -> DecisionsModel:
 
 
 def test_decide_refuses_to_ask_once_the_task_is_stopped() -> None:
-    server = _serve_decisions(None)
     task_stop = threading.Event()
     stop_signal.set_thread_stop_event(task_stop)
     try:
-        model = _model_for(server)
-        assert model.decide("fine", {"ok": noul("Is it fine?")})["answers"]["ok"]["value"] is True
-        task_stop.set()
-        with pytest.raises(KeyboardInterrupt):
-            model.decide("fine", {"ok": noul("Is it fine?")})
+        with _serve_decisions(None) as server:
+            model = _model_for(server)
+            answer = model.decide("fine", {"ok": noul("Is it fine?")})
+            assert answer["answers"]["ok"]["value"] is True
+            task_stop.set()
+            with pytest.raises(KeyboardInterrupt):
+                model.decide("fine", {"ok": noul("Is it fine?")})
     finally:
         stop_signal.set_thread_stop_event(None)
-        server.shutdown()
     assert len(server.requests) == 1, "the stopped call must not reach the endpoint"  # type: ignore[attr-defined]
 
 
 def test_decide_keeps_a_completed_answer_when_stop_lands_during_the_request() -> None:
     """The provider charged for the answer: it is returned with its usage, not dropped."""
     task_stop = threading.Event()
-    server = _serve_decisions(task_stop)
     stop_signal.set_thread_stop_event(task_stop)
     try:
-        result = _model_for(server).decide("fine", {"ok": noul("Is it fine?")})
+        with _serve_decisions(task_stop) as server:
+            result = _model_for(server).decide("fine", {"ok": noul("Is it fine?")})
     finally:
         stop_signal.set_thread_stop_event(None)
-        server.shutdown()
     assert task_stop.is_set()
     assert result["answers"]["ok"]["value"] is True
     assert result["usage"] == {"input_tokens": 123, "output_tokens": 4, "cost": 0.0123}

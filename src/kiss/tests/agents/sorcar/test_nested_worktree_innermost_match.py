@@ -25,6 +25,7 @@ no matter where pytest itself is launched from) and drive the public
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 from pathlib import Path
 
@@ -74,11 +75,11 @@ def test_write_and_edit_land_in_innermost_worktree(nested: tuple[Path, Path]) ->
 def test_bash_guard_refuses_innermost_parent_repo_path(nested: tuple[Path, Path]) -> None:
     proj, inner_wt = nested
     tools = UsefulTools(work_dir=str(inner_wt))
-    out = tools.Bash(f"echo PWNED > {proj.as_posix()}/src/app.py", "evil")
+    out = tools.Bash(f"echo PWNED > {shlex.quote(f'{proj.as_posix()}/src/app.py')}", "evil")
     assert "parent-repo path" in out, out
     assert (proj / "src" / "app.py").read_text() == "main\n"
     # Paths inside the inner worktree itself are still allowed.
-    out = tools.Bash(f"cat {inner_wt.as_posix()}/src/app.py", "read")
+    out = tools.Bash(f"cat {shlex.quote(f'{inner_wt.as_posix()}/src/app.py')}", "read")
     assert out.startswith("worktree\n"), out  # (then the batching hint of a first short call)
 
 

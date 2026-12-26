@@ -3,12 +3,11 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// End-to-end tests for the right sidebar's Skills · Extensions · Plugins
-// subpanel (the skillspanel block of media/main.js, #meta-skills in
-// media/chat.html).  Its three tabs work alike; the Skills tab:
+// End-to-end tests for Skills, Extensions and Plugins (the skillspanel
+// block of media/main.js and the three apps in src/kiss/apps).
 //
-// * the section sits right before Connectors, with a tab strip and
-//   the picked tab's search field and button under its header;
+// * each tile opens its app with its own refresh button and a search
+//   field above the scrolling list;
 // * a `skills` reply lists the skills the agent can use (name, source
 //   badge, description), the count line, the empty-state text or the
 //   failure; the refresh button asks again and turns until the reply;
@@ -28,18 +27,18 @@
 // * every command names the folder the side views browse (`workDir`,
 //   once one is known), and a change of that folder asks for its
 //   skills;
-// * a machine switch empties the subpanel and asks the new machine, a
-//   list or search of another machine is dropped while a check keeps
-//   its machine's row waiting and is answered wherever the subpanel
-//   is, and a lost daemon connection releases every wait;
+// * a machine switch holds the list and asks the new machine; a list
+//   or search of another machine is dropped while a check keeps its
+//   machine's row waiting, and a lost daemon connection releases every
+//   wait;
 // * a check the transport has yet to send when the connection is
 //   back (its + was pressed as the socket was closing) is awaited
 //   again: on the real transport (media/transport.js).
 //
-// The tabs, the Extensions and Plugins panes and the delete buttons:
+// The content tabs, Extensions and Plugins, and the delete buttons:
 //
-// * a click or the arrow keys pick a tab, which shows its search field
-//   and pane; the other two keep their text, search and scroll offset;
+// * a click or the keyboard picks a content tab; the other apps keep
+//   their text, search and scroll offset;
 // * a `packages` reply lists the added extensions or plugins of its
 //   `kind`; `searchPackages` and `installPackage` name the kind and
 //   run the search and the check as for a skill, and an added package
@@ -53,9 +52,8 @@
 //   check or a delete (on the real transport too) and an older server
 //   are handled in the three panes as in the Skills pane.
 //
-// The moments the subpanel asks for its data (connect, poll, machine
-// switch) are pinned with the other subpanels' in sidebarPanels.test.js;
-// its place in the sections' layout in metaPanelSections.test.js.
+// sidebarPanels.test.js covers when the apps ask for data (connect,
+// poll, machine switch).
 
 'use strict';
 
@@ -69,28 +67,39 @@ const {
   fakeIntervals,
   pickMachine,
   sendWorkDir,
-  withTeardown,
+  assertPlainEqual: eq,
+  byId: el,
+  lastMsg,
 } = require('./simplify2_harness');
-const {makeRunner, key, IME_FORMS} = require('./ui_antipattern_harness');
-const {trackWindow, closeWindows} = require('./workdir_helpers');
+const {
+  makeRunner,
+  key,
+  IME_FORMS,
+  showApp,
+} = require('./ui_antipattern_harness');
 const {
   installFakeWebSocket,
   readShimJs,
   frames,
+  authenticate,
   settle,
 } = require('./transport_page_helpers');
 
-const {test: runTest, report} = makeRunner();
-// Each test's windows are closed once it has settled.
-const test = withTeardown(runTest, closeWindows);
+const APPS = ['skills', 'extensions', 'plugins'];
+// Every page a test builds; the runner closes them once it has settled.
+const windows = [];
+const {test, report} = makeRunner({windows});
 
 /**
  * Boot a remote chat page whose daemon is up.  `desktop` (default
  * true) is the (min-width: 900px) media query: false boots the phone
- * layout, where the side panel is a drawer.
+ * layout, where the side panel is a drawer.  Open `app` (Skills by
+ * default) from its tile, or leave the apps docked for `null`.
+ * `sockets`: an array that boots the page on the real transport
+ * (media/transport.js) over a fake WebSocket and collects its sockets;
+ * the daemon's status then comes from its handshake instead.
  */
-function makePage(opts) {
-  const {desktop = true} = opts || {};
+function makePage({desktop = true, app = 'skills', sockets} = {}) {
   let intervals;
   const {win, posted} = makeChatPage({
     bodyClass: 'remote-chat',
@@ -99,20 +108,52 @@ function makePage(opts) {
       stubRaf(win);
       intervals = fakeIntervals(win).intervals;
       fakeMatchMedia(win, desktop);
+      if (sockets) {
+        installFakeWebSocket(win, sockets, {connecting: true});
+        win.eval(readShimJs()); // in place of the recording transport
+      }
     },
   });
-  trackWindow(win);
-  send(win, {type: 'daemonStatus', connected: true});
+  windows.push(win);
+  if (!sockets) send(win, {type: 'daemonStatus', connected: true});
+  if (app) showApp(win, app);
   return {win, posted, intervals};
 }
 
-/** deepStrictEqual across realms: jsdom objects have foreign prototypes. */
-function eq(actual, expected, message) {
-  assert.deepStrictEqual(JSON.parse(JSON.stringify(actual)), expected, message);
+/** Apps still waiting for a manual refresh; their buttons spin and are disabled. */
+function refreshing(win) {
+  return APPS.filter(id => {
+    const button = el(win, 'meta-' + id + '-refresh');
+    assert.strictEqual(button.classList.contains('spinning'), button.disabled);
+    return button.disabled;
+  });
 }
 
-function el(win, id) {
-  return win.document.getElementById(id);
+/** The content tabs after all three apps have been opened, in order. */
+function appTabs(win) {
+  const list = el(win, 'content-tab-list');
+  assert.strictEqual(list.getAttribute('role'), 'tablist');
+  const tabs = Array.from(list.querySelectorAll('[role=tab]'));
+  eq(
+    tabs.map(tab => tab.querySelector('.chat-tab-label').textContent),
+    ['Skills', 'Extensions', 'Plugins'],
+  );
+  return tabs;
+}
+
+/** The selected tab alone shows its app and is a Tab stop. */
+function assertSelectedApp(win, selected) {
+  const tabs = appTabs(win);
+  for (const [index, id] of APPS.entries()) {
+    const picked = id === selected;
+    const view = el(win, id + '-app').closest('.kapp-tab-view');
+    assert.strictEqual(view.style.display !== 'none', picked, id);
+    assert.strictEqual(
+      tabs[index].getAttribute('aria-selected'),
+      String(picked),
+    );
+    assert.strictEqual(tabs[index].tabIndex, picked ? 0 : -1);
+  }
 }
 
 /** The Skills commands the page posted from index *from* on. */
@@ -124,11 +165,33 @@ function skillPosts(posted, from) {
     );
 }
 
-/** Every command of the subpanel the page posted from index *from* on. */
+/** Every command of the three apps the page posted from index *from* on. */
 function panelPosts(posted, from) {
   return posted
     .slice(from || 0)
     .filter(m => /(Skills?|Packages?)$/.test(m.type));
+}
+
+/**
+ * Press the refresh button of each app in turn: an app asks for its
+ * own list alone, stamped with the `generation` of its refresh
+ * (P258-4), and its button waits with those pressed before it.
+ */
+function refreshEachApp(win, posted, generation) {
+  const requests = [
+    {type: 'getSkills'},
+    {type: 'getPackages', kind: 'extension'},
+    {type: 'getPackages', kind: 'plugin'},
+  ];
+  for (const [index, id] of APPS.entries()) {
+    showApp(win, id);
+    const from = posted.length;
+    click(win, el(win, 'meta-' + id + '-refresh'));
+    eq(panelPosts(posted, from), [
+      {...requests[index], listGeneration: generation},
+    ]);
+    eq(refreshing(win), APPS.slice(0, index + 1));
+  }
 }
 
 const SKILLS = [
@@ -404,7 +467,7 @@ function search(win, text, tab) {
  */
 function answerSearch(win, posted, fields, packages) {
   const type = packages ? 'searchPackages' : 'searchSkills';
-  const cmd = posted.filter(m => m.type === type).pop();
+  const cmd = lastMsg(posted, type);
   const reply = {
     type: packages ? 'packageSearch' : 'skillSearch',
     query: cmd.query,
@@ -434,38 +497,17 @@ function addButton(win, id, tab) {
 }
 
 /**
- * The daemon's side of a handshake on the fake socket *sock*:
- * `auth_ok`, then the `pong` that confirms what the transport flushed
- * on it and lets the frames held behind that go out.
- */
-function authenticate(sock) {
-  sock.fireOpen();
-  sock.fireMessage({type: 'auth_ok'});
-  sock.fireMessage({type: 'pong'});
-}
-
-/**
  * The page on the real transport (media/transport.js) over a fake
  * WebSocket, its first socket authenticated.  `sent(type)` is every
  * frame of *type* the daemon was sent so far, over all sockets.
  */
 async function makeShimPage() {
   const sockets = [];
-  const {win} = makeChatPage({
-    bodyClass: 'remote-chat',
-    sourceUrl: 'skillspanel-main.js',
-    beforeScripts(win) {
-      stubRaf(win);
-      fakeIntervals(win);
-      fakeMatchMedia(win, true);
-      installFakeWebSocket(win, sockets, {connecting: true});
-      win.eval(readShimJs()); // in place of makePage's recording transport
-    },
-  });
-  trackWindow(win);
+  const {win} = makePage({sockets, app: null});
   authenticate(sockets[0]);
   // The shim hands main.js its events once jsdom has ended the page load.
   await settle();
+  showApp(win, 'skills');
   return {
     win,
     sockets,
@@ -474,80 +516,54 @@ async function makeShimPage() {
 }
 
 async function main() {
-  await test('Skills · Extensions · Plugins sits right before Connectors: a header, a refresh button, the tab strip, the search field and its button', () => {
-    const {win} = makePage();
-    const section = el(win, 'meta-skills');
-    const ids = Array.from(
-      win.document.querySelectorAll('#meta-panel > .meta-section'),
-      s => s.id,
+  await test('Skills, Extensions and Plugins open from the grid with their own header, refresh button and search field', () => {
+    const {win} = makePage({app: null});
+    const tiles = Array.from(
+      el(win, 'meta-launcher').querySelectorAll('.kapp-tile'),
+      tile => tile.dataset.app,
     );
-    assert.strictEqual(ids[ids.indexOf('meta-skills') + 1], 'meta-apps');
-    // #meta-users opens the panel (Task Info, which stood over it, is
-    // a line of the transcript now), so the workspace's section is
-    // the one before this.
-    assert.strictEqual(ids[ids.indexOf('meta-skills') - 1], 'meta-explorer');
-    assert.strictEqual(ids[0], 'meta-users');
-    assert.strictEqual(el(win, 'meta-section-info'), null);
-    assert.strictEqual(
-      section.querySelector('.meta-section-toggle').textContent,
-      'Skills · Extensions · Plugins',
-    );
-    assert.strictEqual(
-      section.getAttribute('aria-label'),
-      'Skills · Extensions · Plugins',
-    );
-    assert.strictEqual(
-      el(win, 'meta-skills-refresh').getAttribute('aria-label'),
-      'Refresh skills, extensions and plugins',
-    );
-    // The tab strip: three tabs, each naming its pane, which names it.
-    const strip = el(win, 'meta-skills-tabs');
-    assert.strictEqual(strip.getAttribute('role'), 'tablist');
-    eq(
-      Array.from(strip.children, tab => [
-        tab.getAttribute('role'),
-        tab.textContent,
-        el(win, tab.getAttribute('aria-controls')).getAttribute('role'),
-        el(win, tab.getAttribute('aria-controls')).getAttribute(
-          'aria-labelledby',
-        ) === tab.id,
-      ]),
-      [
-        ['tab', 'Skills', 'tabpanel', true],
-        ['tab', 'Extensions', 'tabpanel', true],
-        ['tab', 'Plugins', 'tabpanel', true],
-      ],
-    );
-    const field = el(win, 'meta-skills-query');
-    assert.strictEqual(field.placeholder, 'Search skills on the internet');
-    const button = el(win, 'meta-skills-search-btn');
-    assert.strictEqual(button.getAttribute('aria-label'), 'Search skills');
-    assert.ok(button.querySelector('svg'), 'the button is a magnifier icon');
-    // The tab strip, the field and its button come before the scrolling
-    // body; the results, the status line and the list are inside it.
-    const body = el(win, 'meta-skills-body');
-    for (const id of ['meta-skills-tabs', 'meta-skills-search'])
-      assert.ok(
-        el(win, id).compareDocumentPosition(body) &
-          win.Node.DOCUMENT_POSITION_FOLLOWING,
-        id + ' stays put over the body',
+    const start = tiles.indexOf('skills');
+    eq(tiles.slice(start - 1, start + 4), ['machines', ...APPS, 'connectors']);
+    assert.strictEqual(win.document.getElementById('meta-section-info'), null);
+    const dock = el(win, 'app-dock');
+    assert.ok(dock.hidden);
+    for (const name of ['Skills', 'Extensions', 'Plugins']) {
+      const id = name.toLowerCase();
+      const app = el(win, id + '-app');
+      const prefix = 'meta-' + id + '-';
+      const tile = el(win, id + '-app-btn');
+      assert.strictEqual(tile.getAttribute('aria-label'), 'Open ' + name);
+      assert.strictEqual(app.parentElement, dock);
+      showApp(win, id);
+      assert.strictEqual(app.getAttribute('aria-label'), name);
+      assert.strictEqual(app.querySelector('.kapp-title').textContent, name);
+      const refresh = el(win, prefix + 'refresh');
+      assert.ok(app.querySelector('.kapp-tools').contains(refresh));
+      assert.strictEqual(refresh.getAttribute('aria-label'), 'Reload the ' + id);
+      const searchRow = el(win, prefix + 'search');
+      const field = el(win, prefix + 'query');
+      const button = el(win, prefix + 'search-btn');
+      assert.ok(searchRow.contains(field) && searchRow.contains(button));
+      assert.strictEqual(
+        field.placeholder,
+        id === 'skills'
+          ? 'Search skills on the internet'
+          : 'Search ' + id + ' or owner/repo',
       );
-    for (const id of [
-      'meta-skills-found',
-      'meta-skills-status',
-      'meta-skills-list',
-    ])
-      assert.ok(body.contains(el(win, id)), id + ' scrolls with the body');
-    // Its separator names it, as every section's does.
-    assert.strictEqual(
-      section.nextElementSibling.getAttribute('aria-label'),
-      'Resize the Skills · Extensions · Plugins section',
-    );
-    assert.ok(el(win, 'meta-skills-found').hidden, 'no search yet');
-    assert.strictEqual(
-      el(win, 'meta-skills-status').textContent,
-      'Loading\u2026',
-    );
+      assert.strictEqual(button.getAttribute('aria-label'), 'Search ' + id);
+      assert.ok(button.querySelector('svg'), 'the button is a magnifier icon');
+      // The search stays above each app's own scrolling results and list.
+      const pane = el(win, prefix + 'pane');
+      assert.ok(app.contains(pane));
+      assert.strictEqual(searchRow.nextElementSibling, pane);
+      for (const part of ['found', 'status', 'list'])
+        assert.ok(pane.contains(el(win, prefix + part)), part + ' scrolls');
+      assert.ok(el(win, prefix + 'found').hidden, 'no search yet');
+      assert.strictEqual(
+        el(win, prefix + 'status').textContent,
+        'Loading\u2026',
+      );
+    }
   });
 
   await test('a `skills` reply lists the available skills: name, source badge and description', () => {
@@ -599,36 +615,51 @@ async function main() {
     );
   });
 
-  await test('the refresh button asks for the three lists again and turns until the last reply', () => {
-    const {win, posted} = makePage();
+  await test('each app refreshes only its own list and spins until its own reply', () => {
+    const {win, posted} = makePage({app: null});
     send(win, {type: 'skills', skills: SKILLS, error: ''});
-    const refresh = el(win, 'meta-skills-refresh');
-    const from = posted.length;
-    click(win, refresh);
-    eq(panelPosts(posted, from), [
-      {type: 'getSkills'},
-      {type: 'getPackages', kind: 'extension'},
-      {type: 'getPackages', kind: 'plugin'},
-    ]);
-    const turning = () =>
-      refresh.disabled && refresh.classList.contains('spinning');
-    assert.ok(turning());
+    eq(refreshing(win), []);
+    refreshEachApp(win, posted, 1);
+    // The lists asked before the refresh are painted but end no wait.
+    const answer = (msg, gen) => send(win, {...msg, listGeneration: gen});
+    answer({type: 'skills', skills: SKILLS, error: ''}, 0);
+    answer({type: 'packages', kind: 'plugin', packages: [], error: ''}, 0);
+    answer({type: 'packages', kind: 'extension', packages: [], error: ''}, 0);
+    eq(refreshing(win), APPS, 'the refresh lists are still on their way');
+    answer({type: 'skills', skills: SKILLS, error: ''}, 1);
+    answer({type: 'packages', kind: 'plugin', packages: [], error: ''}, 1);
+    eq(refreshing(win), ['extensions'], 'the extensions are still on their way');
+    answer({type: 'packages', kind: 'extension', packages: [], error: ''}, 1);
+    eq(refreshing(win), []);
+    // A second refresh waits for its own generation: a late list of
+    // the first ends nothing, a later one (an install's) ends it.
+    refreshEachApp(win, posted, 2);
+    answer({type: 'packages', kind: 'plugin', packages: [], error: ''}, 1);
+    eq(refreshing(win), APPS, 'a list of the first refresh ended the wait');
+    answer({type: 'packages', kind: 'plugin', packages: [], error: ''}, 3);
+    answer({type: 'packages', kind: 'extension', packages: [], error: ''}, 2);
+    eq(refreshing(win), ['skills'], 'the skills are still on their way');
+    answer({type: 'skills', skills: SKILLS, error: ''}, 2);
+    eq(refreshing(win), []);
+    // An older daemon repeats no generation: each of its lists ends
+    // the wait of its pane.
+    refreshEachApp(win, posted, 3);
     send(win, {type: 'skills', skills: SKILLS, error: ''});
+    eq(refreshing(win), ['extensions', 'plugins']);
     send(win, {type: 'packages', kind: 'plugin', packages: [], error: ''});
-    assert.ok(turning(), 'the extensions are still on their way');
+    eq(refreshing(win), ['extensions']);
     send(win, {type: 'packages', kind: 'extension', packages: [], error: ''});
-    assert.ok(!refresh.disabled && !refresh.classList.contains('spinning'));
+    eq(refreshing(win), []);
   });
 
-  await test('a server older than the page, which knows no Skills command, is no error in the chat: the subpanel says to restart it and nothing is left waiting', () => {
-    const {win, posted} = makePage();
+  await test('a server older than the page, which knows no Skills command, is no error in the chat: the apps say to restart it and nothing is left waiting', () => {
+    const {win, posted} = makePage({app: null});
     const errors = () =>
       Array.from(
         win.document.querySelectorAll('#output div.ev.tr.err'),
         banner => banner.textContent,
       );
     const status = el(win, 'meta-skills-status');
-    const refresh = el(win, 'meta-skills-refresh');
     const button = el(win, 'meta-skills-search-btn');
     const restart =
       'This server runs an older version, without Skills. ' +
@@ -636,8 +667,11 @@ async function main() {
     // The lists the page asks for on its own (at connect, at every
     // poll) and the ones the refresh button asks for are refused: a
     // server updated on disk and not yet restarted serves this page.
-    click(win, refresh);
-    assert.ok(refresh.disabled && refresh.classList.contains('spinning'));
+    for (const id of ['extensions', 'plugins', 'skills']) {
+      showApp(win, id);
+      click(win, el(win, 'meta-' + id + '-refresh'));
+    }
+    eq(refreshing(win), APPS);
     send(win, {type: 'error', text: 'Unknown command: getSkills'});
     eq(errors(), []);
     eq(skillRows(win), []);
@@ -645,7 +679,7 @@ async function main() {
     assert.ok(status.classList.contains('is-error'));
     // That server knows no extensions and no plugins either: one
     // refusal, which names no kind, is the answer of both their panes.
-    assert.ok(refresh.disabled, 'their lists are still awaited');
+    eq(refreshing(win), ['extensions', 'plugins']);
     assert.strictEqual(
       el(win, 'meta-plugins-status').textContent,
       'Loading\u2026',
@@ -662,7 +696,7 @@ async function main() {
       ],
     );
     assert.strictEqual(status.textContent, restart);
-    assert.ok(!refresh.disabled && !refresh.classList.contains('spinning'));
+    eq(refreshing(win), []);
     // A search made all the same is refused too.  The user asked for
     // it, so the chat that is open shows the refusal, and the search
     // button works again.
@@ -763,7 +797,7 @@ async function main() {
   });
 
   await test('the search button searches too; an empty field asks for the most installed skills', () => {
-    // On a phone the panel is a drawer: the subpanel works the same.
+    // On a phone the app opens from the drawer in place of the chat.
     const {win, posted} = makePage({desktop: false});
     const from = posted.length;
     const title = el(win, 'meta-skills-found-title');
@@ -1225,6 +1259,7 @@ async function main() {
         trash: 'Delete the plugin ' + html,
       },
     ]);
+    showApp(win, 'plugins');
     search(win, html, 'plugins');
     answerSearch(
       win,
@@ -1263,9 +1298,11 @@ async function main() {
       message: html,
     });
     assert.strictEqual(el(win, 'meta-plugins-status').textContent, html);
-    const section = el(win, 'meta-skills');
-    assert.strictEqual(section.querySelectorAll('img, b, script').length, 0);
-    assert.strictEqual(section.querySelectorAll('[onclick]').length, 0);
+    for (const id of APPS) {
+      const app = el(win, id + '-app');
+      assert.strictEqual(app.querySelectorAll('img, b, script').length, 0);
+      assert.strictEqual(app.querySelectorAll('[onclick]').length, 0);
+    }
     assert.strictEqual(win.pwned, undefined);
   });
 
@@ -1356,9 +1393,20 @@ async function main() {
     );
     click(win, addButton(win, 'acme/skills/pdf'));
     eq(skillPosts(posted, again), [
-      {type: 'getSkills', machine: 'gpu-box'},
-      {type: 'searchSkills', query: 'pdf', generation: 2, machine: 'gpu-box'},
-      {type: 'installSkill', id: 'acme/skills/pdf', machine: 'gpu-box'},
+      {type: 'getSkills', machine: 'gpu-box', listGeneration: 1},
+      {
+        type: 'searchSkills',
+        query: 'pdf',
+        generation: 2,
+        machine: 'gpu-box',
+        listGeneration: 1,
+      },
+      {
+        type: 'installSkill',
+        id: 'acme/skills/pdf',
+        machine: 'gpu-box',
+        listGeneration: 1,
+      },
     ]);
     // The first machine's verdict for the same id is not gpu-box's.
     send(win, {
@@ -1418,7 +1466,7 @@ async function main() {
     // A second search of the same text is on its way when the chat
     // header leaves gpu-box and comes back.
     search(win, 'pdf');
-    const lost = posted.filter(m => m.type === 'searchSkills').pop();
+    const lost = lastMsg(posted, 'searchSkills');
     pickMachine(win, '');
     pickMachine(win, 'gpu-box');
     assert.ok(!button.disabled, 'the subpanel let go of that search');
@@ -1486,10 +1534,26 @@ async function main() {
     answerSearch(win, posted, {results: FOUND});
     click(win, addButton(win, 'acme/skills/pdf'));
     eq(skillPosts(posted, from), [
-      {type: 'getSkills', workDir: '/proj'},
-      {type: 'searchSkills', query: 'pdf', generation: 1, workDir: '/proj'},
-      {type: 'installSkill', id: 'acme/skills/pdf', workDir: '/proj'},
+      {type: 'getSkills', workDir: '/proj', listGeneration: 1},
+      {
+        type: 'searchSkills',
+        query: 'pdf',
+        generation: 1,
+        workDir: '/proj',
+        listGeneration: 1,
+      },
+      {
+        type: 'installSkill',
+        id: 'acme/skills/pdf',
+        workDir: '/proj',
+        listGeneration: 1,
+      },
     ]);
+    // The refresh's lists come: what is sent next carries no stamp.
+    const listed = {error: '', listGeneration: 1};
+    send(win, {type: 'skills', skills: [], workDir: '/proj', ...listed});
+    for (const kind of ['extension', 'plugin'])
+      send(win, {type: 'packages', kind: kind, packages: [], ...listed});
     // A machine's commands name the folder that machine reported,
     // never this daemon's.
     send(win, {
@@ -1642,9 +1706,9 @@ async function main() {
     });
   });
 
-  await test('while the side views browse another machine than the subpanel shows, no folder is named', () => {
+  await test('while the side views browse another machine than Skills shows, no folder is named', () => {
     // The stacked layout: there a content tab outlives its owner chat.
-    const {win, posted, intervals} = makePage({desktop: false});
+    const {win, posted, intervals} = makePage({desktop: false, app: null});
     send(win, {
       type: 'machines',
       machines: [
@@ -1666,39 +1730,35 @@ async function main() {
       type: 'tabs_state',
       tabs: [{tabId: home, chatId: 'c-home', title: 'home', workDir: '/ws'}],
     });
-    // A file of the gpu-box chat opens as a content tab owned by it.
-    // While the file is shown, another surface moves the global pick
-    // home (the chat, still new, follows it and the subpanels with
-    // it) and then closes the chat.  The side views fall back to the
-    // file's own machine, and the subpanels follow at their next poll
-    // only.
-    send(win, {
-      type: 'fileContent',
-      tabId: home,
-      machine: 'gpu-box',
-      path: '/gpu/ws/notes.txt',
-      name: 'notes.txt',
-      content: 'hi\n',
-      version: 'v1',
-    });
-    const file = win._testApi.openTabs().find(t => t.isContentTab);
-    assert.strictEqual(win._testApi.getActiveTabId(), file.id);
+    // Skills belongs to the gpu-box chat. While the app is on show,
+    // another surface moves the global pick home and closes the chat.
+    // The workspace falls back to the app's original machine, but the
+    // list follows only at the next poll. Opening a new tab here would
+    // resync the list and miss the interval between those two events.
+    showApp(win, 'skills');
+    const view = el(win, 'skills-app').closest('.kapp-tab-view');
+    assert.strictEqual(win._testApi.getActiveTabId(), view.dataset.tabId);
     send(win, {type: 'machineChanged', machine: ''});
     send(win, {type: 'tabs_state', tabs: []});
-    assert.strictEqual(win._testApi.getActiveTabId(), file.id);
-    // Until then the subpanel shows this daemon's skills: its commands
-    // go to this daemon, without gpu-box's folder.
+    assert.strictEqual(win._testApi.getActiveTabId(), view.dataset.tabId);
+    // Until then Skills shows this daemon's list: its commands go to
+    // this daemon, without gpu-box's folder.
     let from = posted.length;
     click(win, el(win, 'meta-skills-refresh'));
     search(win, 'pdf');
     eq(skillPosts(posted, from), [
-      {type: 'getSkills'},
-      {type: 'searchSkills', query: 'pdf', generation: 1},
+      {type: 'getSkills', listGeneration: 1},
+      {type: 'searchSkills', query: 'pdf', generation: 1, listGeneration: 1},
     ]);
     from = posted.length;
     intervals.find(i => i.ms === 30000).cb();
     eq(skillPosts(posted, from), [
-      {type: 'getSkills', workDir: '/gpu/ws', machine: 'gpu-box'},
+      {
+        type: 'getSkills',
+        workDir: '/gpu/ws',
+        machine: 'gpu-box',
+        listGeneration: 1,
+      },
     ]);
   });
 
@@ -1858,110 +1918,86 @@ async function main() {
     });
   }
 
-  await test('a tab shows its search field and its pane and hides the other two, which keep what they hold', () => {
+  await test('only the selected app is on show; a background tab keeps its search, results and scroll position', () => {
     const {win, posted} = pageWithResults();
-    // Per tab: aria-selected, its place in the Tab order, and whether
-    // its search field and its pane are hidden.
-    const state = () =>
-      ['skills', 'extensions', 'plugins'].map(name => {
-        const tab = el(win, 'meta-' + name + '-tab');
-        return [
-          tab.getAttribute('aria-selected'),
-          tab.tabIndex,
-          el(win, 'meta-' + name + '-search').hidden,
-          el(win, 'meta-' + name + '-pane').hidden,
-        ];
-      });
-    const picked = ['true', 0, false, false];
-    const other = ['false', -1, true, true];
-    eq(state(), [picked, other, other]);
-    const body = el(win, 'meta-skills-body');
-    body.scrollTop = 40;
-    click(win, el(win, 'meta-extensions-tab'));
-    eq(state(), [other, picked, other]);
+    const skills = el(win, 'meta-skills-pane');
+    skills.scrollTop = 40;
+    showApp(win, 'extensions');
     assert.strictEqual(
-      body.scrollTop,
+      el(win, 'meta-extensions-pane').scrollTop,
       0,
       'a pane not looked at yet is at its top',
     );
     // A search of extensions is answered while the Plugins tab is on show.
     search(win, 'context', 'extensions');
-    click(win, el(win, 'meta-plugins-tab'));
-    eq(state(), [other, other, picked]);
+    showApp(win, 'plugins');
+    assertSelectedApp(win, 'plugins');
     answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
     eq(foundShapes(win, 'plugins'), []);
-    click(win, el(win, 'meta-extensions-tab'));
+    const tabs = appTabs(win);
+    click(win, tabs[1]);
+    assertSelectedApp(win, 'extensions');
     assert.strictEqual(el(win, 'meta-extensions-query').value, 'context');
     eq(
       foundShapes(win, 'extensions').map(r => r.name),
       ['conductor', 'context7', 'hookify'],
     );
-    click(win, el(win, 'meta-skills-tab'));
-    eq(state(), [picked, other, other]);
-    assert.strictEqual(body.scrollTop, 40, 'scrolled as it was left');
+    click(win, tabs[0]);
+    assertSelectedApp(win, 'skills');
+    assert.strictEqual(skills.scrollTop, 40, 'scrolled as it was left');
     assert.strictEqual(el(win, 'meta-skills-query').value, 'pdf');
     eq(
       foundShapes(win).map(r => r.name),
       ['pdf', 'pdf-forms', 'pdf-ocr'],
     );
-    // Each pane comes back as it was left, a later tab's and an
-    // earlier one's alike.
+    // Reopening each app from its tile returns to that same tab and list.
     const left = {skills: 1000, extensions: 300, plugins: 600};
-    for (const name of Object.keys(left)) {
-      click(win, el(win, 'meta-' + name + '-tab'));
-      body.scrollTop = left[name];
+    for (const id of APPS) {
+      showApp(win, id);
+      el(win, 'meta-' + id + '-pane').scrollTop = left[id];
     }
-    for (const name of Object.keys(left)) {
-      click(win, el(win, 'meta-' + name + '-tab'));
-      assert.strictEqual(body.scrollTop, left[name], name);
+    for (const id of APPS) {
+      showApp(win, id);
+      assertSelectedApp(win, id);
+      assert.strictEqual(el(win, 'meta-' + id + '-pane').scrollTop, left[id]);
     }
   });
 
-  await test('the arrow keys walk the tabs around the ends, Home and End jump to them, and the picked tab takes the keyboard', () => {
+  await test('arrows, Home and End move focus in the content tabs; Enter and Space select the app', () => {
     const {win} = makePage();
-    const tabs = ['skills', 'extensions', 'plugins'].map(name =>
-      el(win, 'meta-' + name + '-tab'),
-    );
-    // A key pressed on the tab that has the keyboard: whether the
-    // strip took it (it then keeps the browser from acting on it).
-    const press = (name, extra) =>
-      !key(win, win.document.activeElement, name, extra);
+    showApp(win, 'extensions');
+    showApp(win, 'plugins');
+    const tabs = appTabs(win);
     tabs[0].focus();
     for (const [name, to] of [
-      ['ArrowRight', 'Extensions'],
-      ['ArrowRight', 'Plugins'],
-      ['ArrowRight', 'Skills'],
-      ['ArrowLeft', 'Plugins'],
-      ['Home', 'Skills'],
-      ['End', 'Plugins'],
-      ['ArrowLeft', 'Extensions'],
+      ['ArrowRight', 1],
+      ['ArrowRight', 2],
+      ['ArrowRight', 0],
+      ['ArrowLeft', 2],
+      ['Home', 0],
+      ['End', 2],
+      ['ArrowLeft', 1],
     ]) {
-      assert.ok(press(name), name + ' is the strip\u2019s');
-      assert.strictEqual(win.document.activeElement.textContent, to);
-      eq(
-        tabs.map(tab => tab.getAttribute('aria-selected') === 'true'),
-        tabs.map(tab => tab.textContent === to),
-      );
+      assert.ok(!key(win, win.document.activeElement, name));
+      assert.strictEqual(win.document.activeElement, tabs[to], name);
+      assert.strictEqual(tabs[to].tabIndex, 0);
+      assert.strictEqual(tabs[2].getAttribute('aria-selected'), 'true');
     }
     eq(
       tabs.map(tab => tab.tabIndex),
       [-1, 0, -1],
     );
-    assert.ok(!el(win, 'meta-extensions-pane').hidden);
-    // Any other key, and an arrow that is a browser shortcut, are not.
-    for (const [name, extra] of [
-      ['a'],
-      ['ArrowLeft', {altKey: true}],
-      ['ArrowRight', {ctrlKey: true}],
-      ['Home', {metaKey: true}],
-    ]) {
-      assert.ok(!press(name, extra), name + ' is left alone');
-      assert.strictEqual(tabs[1].getAttribute('aria-selected'), 'true');
-    }
+    assert.ok(key(win, tabs[1], 'a'), 'an unrelated key is left alone');
+    assert.ok(!key(win, tabs[1], 'Enter'));
+    assertSelectedApp(win, 'extensions');
+    assert.ok(!key(win, tabs[1], 'Home'));
+    assert.strictEqual(win.document.activeElement, tabs[0]);
+    assert.ok(!key(win, tabs[0], ' '));
+    assertSelectedApp(win, 'skills');
   });
 
   await test('a `packages` reply lists what is added in the pane of its kind: the name, the version, the description, what the agent uses of it and its notes', () => {
-    const {win} = makePage();
+    const {win} = makePage({app: 'extensions'});
     const status = tab => el(win, 'meta-' + tab + '-status');
     send(win, {
       type: 'packages',
@@ -1992,6 +2028,7 @@ async function main() {
     ]);
     assert.strictEqual(status('extensions').textContent, '2 extensions added');
     // The plugins are another reply's.
+    showApp(win, 'plugins');
     eq(listedRows(win, 'plugins'), []);
     assert.strictEqual(status('plugins').textContent, 'Loading\u2026');
     send(win, {
@@ -2129,6 +2166,7 @@ async function main() {
     // A check added conductor; then another search of extensions is
     // under way.
     const conductor = 'gemini-cli-extensions/conductor';
+    showApp(win, 'extensions');
     search(win, 'context', 'extensions');
     answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
     click(win, addButton(win, conductor, 'extensions'));
@@ -2335,7 +2373,7 @@ async function main() {
   });
 
   await test('a repaint keeps every delete under way spent; of the questions not answered yet it keeps the first open one alone', () => {
-    const {win, posted} = makePage();
+    const {win, posted} = makePage({app: null});
     const names = ['one', 'two', 'three', 'four'];
     const listed = {
       type: 'packages',
@@ -2344,7 +2382,7 @@ async function main() {
       error: '',
     };
     send(win, listed);
-    click(win, el(win, 'meta-extensions-tab'));
+    showApp(win, 'extensions');
     const row = name => deleteControls(win, 'extensions', name);
     // Per row: '' for no question, 'asked' for an open one, 'spent' for
     // one whose Delete was pressed.
@@ -2387,7 +2425,7 @@ async function main() {
   });
 
   await test('a delete answered by a machine that is not shown changes nothing on show; what a check added on that machine is forgotten', () => {
-    const {win, posted} = makePage();
+    const {win, posted} = makePage({app: 'plugins'});
     send(win, {
       type: 'machines',
       machines: [
@@ -2450,7 +2488,7 @@ async function main() {
   });
 
   await test('a search of extensions or plugins names its kind and has its own generation; a found row shows its source, its stars and its description', () => {
-    const {win, posted} = makePage();
+    const {win, posted} = makePage({app: 'extensions'});
     const from = posted.length;
     const title = el(win, 'meta-extensions-found-title');
     search(win, '  context ', 'extensions');
@@ -2526,6 +2564,7 @@ async function main() {
     click(win, el(win, 'meta-extensions-search-btn'));
     answerSearch(win, posted, {results: FOUND_PACKAGES}, true);
     assert.strictEqual(title.textContent, 'Most starred extensions');
+    showApp(win, 'plugins');
     click(win, el(win, 'meta-plugins-search-btn'));
     eq(panelPosts(posted, from).pop(), {
       type: 'searchPackages',
@@ -2558,7 +2597,7 @@ async function main() {
   });
 
   await test('the + of a found package sends what the search said of it; a review can be overruled, and an added package has its list and the skills asked for again', () => {
-    const {win, posted} = makePage();
+    const {win, posted} = makePage({app: 'plugins'});
     const id = 'acme/tools/plugins/hookify';
     const row = () => foundRow(win, id, 'plugins');
     const command = {
@@ -2634,7 +2673,7 @@ async function main() {
   });
 
   await test('a machine switch keeps the listed extensions out of reach and asks the new machine; a delete question open on a row is not asked of its row there', () => {
-    const {win, posted} = makePage();
+    const {win, posted} = makePage({app: 'extensions'});
     send(win, {
       type: 'machines',
       machines: [
@@ -2689,7 +2728,7 @@ async function main() {
   });
 
   await test('a lost connection gives the panes their controls back and nothing is sent until it is back; a check and a delete the transport still owes are awaited again', () => {
-    const {win, posted} = makePage();
+    const {win, posted} = makePage({app: 'extensions'});
     send(win, {type: 'skills', skills: OWNED_SKILLS, error: ''});
     send(win, {
       type: 'packages',

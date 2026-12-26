@@ -89,6 +89,20 @@ function paste(win, file) {
   inp.dispatchEvent(ev);
 }
 
+/** Paste a small PNG named *name* into the composer. */
+function pastePng(win, name) {
+  const bytes = new Uint8Array([137, 80, 78, 71]);
+  paste(win, new win.File([bytes], name, {type: 'image/png'}));
+}
+
+/** The names on the composer's attachment chips. */
+function chipNames(win) {
+  return Array.from(
+    win.document.querySelectorAll('#file-chips .file-chip'),
+    c => c.textContent.replace(/\u00d7$/, '').trim(),
+  );
+}
+
 /**
  * Put `text` in the composer with the caret at its end, as typing it
  * leaves it.  No input or keyboard event is dispatched: the caller
@@ -153,6 +167,28 @@ function submits(posted) {
 async function settle(until) {
   if (until) await harness.waitFor(until, 'settle: condition not met within 3 s');
   await harness.sleep(50);
+}
+
+/**
+ * Watch the next FileReader the page builds.  The page's only reader is
+ * the one blobToBase64 opens for a pasted file, once isHeifFile has
+ * looked at its header, so the first one built after a paste is that
+ * file's.  Returns a predicate that turns true at the reader's
+ * `loadend`: the read is observed, not waited out, so a check does not
+ * depend on how long the FileReader takes.
+ */
+function watchNextRead(win) {
+  const RealFileReader = win.FileReader;
+  let read = false;
+  win.FileReader = function () {
+    win.FileReader = RealFileReader;
+    const reader = new RealFileReader();
+    reader.addEventListener('loadend', () => {
+      read = true;
+    });
+    return reader;
+  };
+  return () => read;
 }
 
 /**
@@ -274,11 +310,14 @@ module.exports = {
   makePage,
   makeHeldDeadlinePage,
   paste,
+  pastePng,
+  chipNames,
   setInput,
   typeAndEnter,
   typeAndSend,
   submits,
   settle,
+  watchNextRead,
   failDecode,
   removeChip,
   chipPending,

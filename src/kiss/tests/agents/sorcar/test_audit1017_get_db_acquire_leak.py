@@ -43,7 +43,6 @@ lock the peers hold).  The cache is now emptied first.
 
 from __future__ import annotations
 
-import concurrent.futures
 import contextlib
 import functools
 import gc
@@ -56,6 +55,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import CodeType, FrameType
 from typing import Any
@@ -128,12 +128,26 @@ class _UnexpectedErrors:
             self.errors.append(f"{args.thread.name if args.thread else '?'}: {args.exc_value!r}")
 
 
-def _probe(name: str, target: object) -> None:
-    """Run *target* on a thread; it must return well within ``_RECOVERY_IDLE_WAIT_S``."""
-    thread = threading.Thread(target=target, daemon=True)  # type: ignore[arg-type]
+def _probe(name: str, target: Callable[[], object]) -> None:
+    """Run *target* on a thread; it must return well within ``_RECOVERY_IDLE_WAIT_S``.
+
+    An exception of *target* is raised again here, so a failed probe fails the child.
+    """
+    raised: list[BaseException] = []
+    thread = threading.Thread(target=_record_raise, args=(target, raised), daemon=True)
     thread.start()
     thread.join(20.0)
     assert not thread.is_alive(), f"{name} stalled on a leaked connection lock"
+    if raised:
+        raise raised[0]
+
+
+def _record_raise(target: Callable[[], object], raised: list[BaseException]) -> None:
+    """Thread body of :func:`_probe`: call *target*, append what it raised to *raised*."""
+    try:
+        target()
+    except BaseException as exc:  # noqa: BLE001 - handed to the driving thread
+        raised.append(exc)
 
 
 def _select_one() -> None:
@@ -356,21 +370,31 @@ def _connect_stopped_twice() -> None:
                     persistence._close_thread_db()
 
 
-def test_a_second_stop_in_the_cleanup_leaves_no_closed_connection_cached() -> None:
-    """A Stop in the connect and another while its connection is put away leave the thread
-    a cache ``_get_db()`` can use, not a closed connection it hands out from then on."""
+def run_two_stops() -> None:
+    """Child-process body: :func:`_connect_stopped_twice` on a database of its own."""
     home = Path(tempfile.mkdtemp(prefix="audit1017-two-stops-"))
-    saved = (persistence._DB_PATH, persistence._KISS_DIR)
+    os.environ["KISS_HOME"] = str(home)
     persistence._KISS_DIR, persistence._DB_PATH = (home, home / "history.db")
     try:
-        # On a thread that ends with the test: a connection the second Stop
-        # left registered and uncached stays open until its thread is gone.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(_connect_stopped_twice).result(timeout=300)
+        _connect_stopped_twice()
     finally:
         close_db()
-        persistence._DB_PATH, persistence._KISS_DIR = saved
         shutil.rmtree(home, ignore_errors=True)
+
+
+def test_a_second_stop_in_the_cleanup_leaves_no_closed_connection_cached() -> None:
+    """A Stop in the connect and another while its connection is put away leave the thread
+    a cache ``_get_db()`` can use, not a closed connection it hands out from then on.
+
+    In a child process killed at the deadline: a cleanup that stalls under the
+    injected Stops cannot hang the session, and a connection the second Stop left
+    registered and uncached ends with the process.
+    """
+    proc = subprocess.run(
+        [sys.executable, "-c", f"import {__name__} as m; m.run_two_stops()"],
+        capture_output=True, text=True, timeout=300, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
 
 
 if __name__ == "__main__":

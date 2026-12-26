@@ -27,6 +27,7 @@ These tests verify the daemon-side guard at every layer:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -37,13 +38,17 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
 from kiss.core.utils import is_root_dir
 from kiss.server.tab_registry import OpenTabOutcome, TabRegistry
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
-from kiss.tests.server.conftest import file_names, redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    environ,
+    file_names,
+    redirect_persistence,
+    restore_persistence,
+)
 
 
 class TestIsRootDir(unittest.TestCase):
@@ -183,11 +188,13 @@ class TestDispatchRootWorkDirGuard(IsolatedAsyncioTestCase):
     """Root ``workDir`` values arriving over a real local connection."""
 
     async def asyncSetUp(self) -> None:
+        # Each change is undone by a cleanup registered as it is made:
+        # cleanups also run when this setup or the server's stop raises.
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(setattr, vc, "CONFIG_PATH", vc.CONFIG_PATH)
+        self.addCleanup(setattr, vc, "CONFIG_DIR", vc.CONFIG_DIR)
         vc.CONFIG_DIR = Path(self.tmpdir) / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
 
@@ -209,21 +216,14 @@ class TestDispatchRootWorkDirGuard(IsolatedAsyncioTestCase):
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
         await self.server.start_async()
-        self._writers: list[LocalWriter] = []
+        self.addAsyncCleanup(self.server.stop_async)
 
-    async def asyncTearDown(self) -> None:
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @staticmethod
+    async def _close_writer(writer: LocalWriter) -> None:
+        """Close one client connection, whatever state the daemon left it in."""
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
 
     async def _connect(
         self,
@@ -232,7 +232,7 @@ class TestDispatchRootWorkDirGuard(IsolatedAsyncioTestCase):
         reader, writer = await open_local_connection(
             self.server, limit=16 * 1024 * 1024,
         )
-        self._writers.append(writer)
+        self.addAsyncCleanup(self._close_writer, writer)
         return reader, writer
 
     async def _send(
@@ -387,9 +387,9 @@ class TestStartupRootFallback(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-        self._orig_env = os.environ.get("KISS_WORKDIR")
-        os.environ["KISS_WORKDIR"] = "/"
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.enterContext(environ(KISS_WORKDIR="/"))
 
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
@@ -404,16 +404,7 @@ class TestStartupRootFallback(IsolatedAsyncioTestCase):
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_env is None:
-            os.environ.pop("KISS_WORKDIR", None)
-        else:
-            os.environ["KISS_WORKDIR"] = self._orig_env
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addAsyncCleanup(self.server.stop_async)
 
     async def test_root_kiss_workdir_degrades_to_home(self) -> None:
         """``KISS_WORKDIR=/`` must not root the daemon fallback."""

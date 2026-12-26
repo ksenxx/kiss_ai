@@ -18,18 +18,17 @@ The user-observed behavior was that the ``kiss/wt-{chat_id}-*`` branch
 appeared to never exist in ``git branch --list``.  The root cause was in
 :meth:`_MergeFlowMixin._present_pending_worktree`: when the worktree's
 working tree had no detectable file changes after the task completed,
-the branch was auto-discarded — even though the user would expect the
-branch to be preserved for manual review.  The post-task path now
-passes ``discard_if_empty=False``.
+the branch was auto-discarded.  A branch with changes is kept for the
+user's review; one without any is discarded, and the pages are told.
 
 These tests:
 
 1. ``test_branch_persists_after_task_with_changes`` — confirms that
    when the agent makes file changes, the branch survives the post-task
-   path (sanity baseline).
-2. ``test_branch_persists_after_task_with_no_changes`` — reproduces the
-   bug: when the agent makes no file changes the branch was incorrectly
-   auto-discarded.  After the fix, the branch is preserved.
+   path and the Merge / Discard prompt (``worktree_done``) is shown.
+2. ``test_branch_is_dropped_after_task_with_no_changes`` — a task that
+   changed nothing leaves no branch behind and shows no prompt (the
+   "why ask to merge when nothing changed?" report).
 """
 
 from __future__ import annotations
@@ -40,42 +39,33 @@ import unittest
 from pathlib import Path
 from typing import Any, cast
 
-import kiss.agents.sorcar.persistence as _persistence
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import init_repo, run_git
-
-
-def _list_kiss_wt_branches(repo: str) -> list[str]:
-    """List all ``kiss/wt-*`` branches currently present in *repo*.
-
-    Reflects only branches that still exist (i.e. not deleted).
-    """
-    result = run_git(repo, "branch", "--list", "kiss/wt-*")
-    return [
-        line.strip().lstrip("* ").strip()
-        for line in result.stdout.splitlines()
-        if line.strip()
-    ]
+from kiss.tests.server.conftest import (
+    init_repo,
+    kiss_wt_branches,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.test_worktree_tools_e2e import discard_pending_worktrees
 
 
 class _WorktreeBranchBase(unittest.TestCase):
     """Shared setUp / tearDown — fresh git repo, isolated persistence DB."""
 
     def setUp(self) -> None:
+        # Each acquisition registers its cleanup at once (run in reverse):
+        # worktrees are discarded, the parent ``run`` and the history DB
+        # (with its owner marker, by restore_persistence) come back, and
+        # only then is the directory removed.
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-wt-test-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.repo = str(Path(self.tmpdir) / "repo")
         Path(self.repo).mkdir(parents=True, exist_ok=True)
         init_repo(self.repo)
 
-        self._saved_db = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
 
         self.server = AgentServer()
         self.server.work_dir = self.repo
@@ -88,26 +78,12 @@ class _WorktreeBranchBase(unittest.TestCase):
 
         self._parent_class = cast(Any, SorcarAgent.__mro__[1])
         self._original_run = self._parent_class.run
+        self.addCleanup(self._restore_parent_run)
+        self.addCleanup(agent_state.agent_states.clear)
+        self.addCleanup(discard_pending_worktrees)
 
-    def tearDown(self) -> None:
+    def _restore_parent_run(self) -> None:
         self._parent_class.run = self._original_run
-
-        from kiss.server import agent_state
-        for state in agent_state.snapshot():
-            if state.agent is not None and state.agent._wt_pending:
-                try:
-                    state.agent.discard()
-                except Exception:  # pragma: no cover — cleanup best-effort
-                    pass
-        agent_state.agent_states.clear()
-
-        _persistence._close_thread_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_db
-
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _types(self) -> list[str]:
         return [e["type"] for e in self.events]
@@ -142,13 +118,11 @@ class TestWorktreeBranchCreated(_WorktreeBranchBase):
     """Validates that a ``kiss/wt-*`` branch created by the task is
     preserved when the task does not call ``commit_and_merge``."""
 
-    def test_worktree_created_event_broadcast(self) -> None:
-        """The agent broadcasts ``worktree_created`` from ``create_worktree``.
-
-        This is the strongest assertion that a branch *was* created at
-        some point during the run, even if a later code path might
-        delete it.
-        """
+    def test_branch_persists_after_task_with_changes(self) -> None:
+        """When the agent modifies files in the worktree and never
+        merges, the branch it announced (``worktree_created``) is
+        preserved and ``worktree_done`` gives the user the Merge /
+        Discard buttons."""
         self._original_run = _patch_parent_run_create_file("agent_out.txt")
         self.server._run_task_inner({
             "prompt": "task with changes",
@@ -160,24 +134,13 @@ class TestWorktreeBranchCreated(_WorktreeBranchBase):
         assert len(wt_created) == 1, (
             f"Expected exactly one worktree_created event, got: {self._types()}"
         )
-        branch = wt_created[0]["branch"]
-        assert branch.startswith("kiss/wt-"), branch
-
-    def test_branch_persists_after_task_with_changes(self) -> None:
-        """When the agent modifies files in the worktree and never
-        merges, the branch is preserved for manual merge/discard."""
-        self._original_run = _patch_parent_run_create_file("agent_out.txt")
-        self.server._run_task_inner({
-            "prompt": "task with changes",
-            "workDir": self.repo,
-            "tabId": "0",
-            "model": "",
-        })
-        branches = _list_kiss_wt_branches(self.repo)
-        assert len(branches) == 1, (
-            f"Expected exactly one kiss/wt-* branch after task with changes; "
-            f"got {branches}.  Events: {self._types()}"
+        branches = kiss_wt_branches(self.repo)
+        assert branches == [wt_created[0]["branch"]], (
+            f"Expected exactly the announced kiss/wt-* branch after task with "
+            f"changes; got {branches}.  Events: {self._types()}"
         )
+        assert branches[0].startswith("kiss/wt-"), branches
+        assert "worktree_done" in self._types(), self._types()
 
     def test_branch_is_dropped_after_task_with_no_changes(self) -> None:
         """A worktree the agent left unmerged with no tracked changes has
@@ -193,13 +156,15 @@ class TestWorktreeBranchCreated(_WorktreeBranchBase):
 
         assert "worktree_created" in self._types(), self._types()
 
-        branches = _list_kiss_wt_branches(self.repo)
+        branches = kiss_wt_branches(self.repo)
         assert branches == [], (
             f"an empty kiss/wt-* branch survived the task.  "
             f"Branches: {branches}.  Events: {self._types()}"
         )
         (result,) = [e for e in self.events if e["type"] == "worktree_result"]
         assert (result["action"], result["success"]) == ("discard", True), result
+        # Nothing to merge: no Merge / Discard prompt.
+        assert "worktree_done" not in self._types(), self._types()
 
 
 class TestWorktreeNestedWorkDirEvents(_WorktreeBranchBase):

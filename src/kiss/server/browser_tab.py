@@ -89,6 +89,8 @@ import logging
 import math
 import os
 import re
+import signal
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
@@ -110,7 +112,7 @@ from kiss.core.browser_handoff import is_headless_environment
 from kiss.core.config import machine_home
 from kiss.core.default_browser import ResolvedBrowser, resolve_browser
 from kiss.core.locked import locked_call
-from kiss.core.processes import child_environ, process_identity
+from kiss.core.processes import child_environ, process_identity, signal_unreaped_child
 from kiss.core.tool_interrupt import call_without_injection
 from kiss.server.browser_mirror import MirroredTab
 from kiss.server.cdp_relay import CdpRelay
@@ -125,6 +127,7 @@ if TYPE_CHECKING:
         Playwright,
         ViewportSize,
     )
+    from playwright.async_api._context_manager import PlaywrightContextManager
 
     from kiss.server.json_printer import JsonPrinter
 
@@ -583,6 +586,14 @@ async def _within[T](call: Awaitable[T], seconds: float | None) -> T:
             task.add_done_callback(_log_future_error)
 
 
+async def _attach_cdp(page: Page) -> tuple[CDPSession, dict[str, Any]]:
+    """Open a CDP session on *page*, with page events on, and ask for its target's info."""
+    cdp = await page.context.new_cdp_session(page)
+    # For ``Page.frameNavigated`` (_on_new_document).
+    await cdp.send("Page.enable")
+    return cdp, await cdp.send("Target.getTargetInfo")
+
+
 async def _browser_pid(context: BrowserContext) -> int | None:
     """Ask the browser of *context* for the pid of its main process; ``None`` if it names none.
 
@@ -600,6 +611,63 @@ async def _browser_pid(context: BrowserContext) -> int | None:
         if process.get("type") == "browser":
             return int(process["id"])
     return None
+
+
+async def _end_browser(
+    context: BrowserContext | None,
+    relay: CdpRelay | None,
+    playwright: Playwright | None,
+    process: tuple[int, str | None] | None,
+    answers: bool,
+) -> None:
+    """Close *context*'s browser, then *relay*, then stop the driver (see ``_teardown_locked``).
+
+    A browser that *answers* no more is not asked to close, nor its
+    driver given the time to stop.
+    """
+    if context is not None and answers:
+        try:
+            await _within(context.close(), _TEARDOWN_TIMEOUT)
+        except TimeoutError:
+            logger.warning("browser tab: the browser did not exit; stopping the driver")
+        except Exception as exc:  # noqa: BLE001 — browser may already be gone
+            logger.debug("browser tab: context close: %s", exc)
+    if relay is not None:
+        # After the browser, whose exit has ended the agents'
+        # connections: nothing is left to wait for.
+        await relay.close()
+    if playwright is not None:
+        await _stop_driver(playwright, process, _TEARDOWN_TIMEOUT if answers else 0.0)
+
+
+async def _stop_starting(
+    manager: PlaywrightContextManager, starting: asyncio.Future[Playwright]
+) -> None:
+    """End the driver *manager* is starting: stopped once started, killed if its hello is overdue.
+
+    The hello gets ``_TEARDOWN_TIMEOUT``; a start that failed left no
+    driver to end.  A driver that has not said hello by then (stopped,
+    or hung) is killed and reaped; it has launched no browser yet.
+    """
+    done, _ = await asyncio.wait({starting}, timeout=_TEARDOWN_TIMEOUT)
+    if done:
+        if not starting.cancelled() and starting.exception() is None:
+            await _stop_driver(starting.result(), None)
+        return
+    starting.cancel()
+    # Failed by the kill below, with nobody left to ask for its error.
+    manager._connection.playwright_future.add_done_callback(_log_future_error)
+    driver = getattr(manager._connection._transport, "_proc", None)
+    if driver is None or driver.returncode is not None:
+        return
+    logger.warning("browser tab: the driver did not start; killing it")
+    if sys.platform == "win32":  # pragma: no cover — the kill goes through the process handle
+        driver.kill()
+    else:
+        # Through a pidfd, while the driver is still this process's child.
+        signal_unreaped_child(driver.pid, signal.SIGKILL)
+    with contextlib.suppress(TimeoutError):
+        await _within(driver.wait(), _TEARDOWN_TIMEOUT)  # the loop reaps it
 
 
 async def _stop_driver(
@@ -725,6 +793,9 @@ class BrowserTabService:
         # nothing else refers to would be garbage, collected mid-flight,
         # and its future never end.
         self._requests: set[asyncio.Task[Any]] = set()
+        # The cleanups that outlive a cancelled caller (:meth:`_own`),
+        # of the same loop, held as strongly.
+        self._cleanups: set[asyncio.Task[None]] = set()
         self._playwright: Playwright | None = None
         self._context: BrowserContext | None = None
         self._browser: ResolvedBrowser | None = None
@@ -1123,13 +1194,32 @@ class BrowserTabService:
         """End every mirror, then close the browser (what :meth:`shutdown` runs on the loop).
 
         The sessions get ``_CLOSE_TIMEOUT`` to be detached; one that
-        takes longer is left to its thread.
+        takes longer is left to its thread.  The teardown waits as long
+        for ``_launch_lock``, then has the requests in flight cancelled:
+        an open waiting for a page holds the lock for up to
+        ``_OPEN_TIMEOUT``, longer than the shutdown waits, and the
+        teardown queued behind it was cancelled with it, leaving the
+        browser and its driver running.  A cancelled request's cleanup
+        (:meth:`_own`: a browser it had begun to end, a driver it was
+        starting) is waited for last.
         """
         with self._lock:
             mirrors = list(self._mirrors.values())
         if mirrors:
             await asyncio.wait([self._end_mirror(tab) for tab in mirrors], timeout=_CLOSE_TIMEOUT)
-        await self._teardown(announce=True)
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT):
+                await self._launch_lock.acquire()
+        except TimeoutError:
+            for task in self._requests:
+                task.cancel()
+            await self._launch_lock.acquire()
+        try:
+            await self._teardown_locked(announce=True)
+        finally:
+            self._launch_lock.release()
+        if self._cleanups:
+            await asyncio.wait(set(self._cleanups))
 
     async def _cancel_pending(self) -> None:
         """Cancel outstanding service operations while the private loop still runs."""
@@ -1219,7 +1309,7 @@ class BrowserTabService:
                 # coming up (the lock of its start held, gh-74174).
                 call_without_injection(_offer_new_loop, offered)
                 loop = offered[0]
-                self._requests = set()
+                self._requests, self._cleanups = set(), set()
                 thread = threading.Thread(
                     target=_run_loop,
                     args=(offered, self._requests),
@@ -1287,13 +1377,45 @@ class BrowserTabService:
                     raise
         return self._context
 
-    async def _launch_new(self) -> BrowserContext:
+    async def _start_driver(self) -> Playwright:
+        """Start a Playwright driver; the one a cancelled start spawned is ended all the same.
+
+        Playwright spawns the driver, then waits for its hello: a cancel
+        that lands in that wait left the driver running, nobody's to
+        stop.  The start goes on behind the cancel instead, and the
+        driver is ended by a cleanup of the service's own
+        (:func:`_stop_starting` under :meth:`_own`), which the
+        shutdown waits for.
+        """
         # Heavy import, deferred until the first browser tab opens.
         from playwright.async_api import async_playwright  # noqa: PLC0415
 
+        manager = async_playwright()
+        starting = asyncio.ensure_future(manager.start())
+        try:
+            return await asyncio.shield(starting)
+        except asyncio.CancelledError:
+            await self._own(_stop_starting(manager, starting))
+            raise
+
+    async def _own(self, cleanup: Coroutine[Any, Any, None]) -> None:
+        """Run *cleanup* to its end, however its caller is cancelled; :meth:`_stop` waits for it.
+
+        For the steps that end what nothing else will once they have
+        begun (a driver being started, a browser whose handles a
+        teardown has taken): a cancelled caller stops waiting, and the
+        cleanup goes on.
+        """
+        task = asyncio.ensure_future(cleanup)
+        self._cleanups.add(task)
+        task.add_done_callback(self._cleanups.discard)
+        task.add_done_callback(_log_future_error)
+        await asyncio.shield(task)
+
+    async def _launch_new(self) -> BrowserContext:
         self._browser = resolve_browser()
         self._profile_dir.mkdir(parents=True, exist_ok=True)
-        playwright = await async_playwright().start()
+        playwright = await self._start_driver()
         self._playwright = playwright
         try:
             # An abandoned open's cancellation ends the wait at once
@@ -1308,11 +1430,14 @@ class BrowserTabService:
             # starts a fresh one on a free profile.  A shutdown that ran
             # meanwhile has already taken and stopped it.  The stop is
             # bounded as in ``_teardown_locked``: a driver that does not
-            # exit would otherwise hold ``_launch_lock`` for good.
+            # exit would otherwise hold ``_launch_lock`` for good.  It is
+            # owned (:meth:`_own`) as there too: the handles are no longer
+            # the service's, so a shutdown cancelling this open would
+            # find nothing of the driver left to stop.
             if self._playwright is playwright:
                 self._playwright = None
                 process, self._process = self._process, None
-                await _stop_driver(playwright, process)
+                await self._own(_stop_driver(playwright, process))
             raise
         logger.info(
             "browser tab: launched %s (%s) with profile %s",
@@ -1760,12 +1885,14 @@ class BrowserTabService:
             await rec.attached.wait()
             return rec if rec.cdp is not None and self._record(rec.tab_id) is rec else None
         try:
-            async with asyncio.timeout(_ATTACH_TIMEOUT):
-                popup = popup or await page.opener() is not None
-                cdp = await page.context.new_cdp_session(page)
-                # For ``Page.frameNavigated`` (_on_new_document).
-                await cdp.send("Page.enable")
-                info = await cdp.send("Target.getTargetInfo")
+            # Bounded by ``_within``, not ``asyncio.timeout``: a cancelled
+            # Playwright call waits for the driver to say it is aborted,
+            # which a driver that answers no more never says.
+            deadline = asyncio.get_running_loop().time() + _ATTACH_TIMEOUT
+            popup = popup or await _within(page.opener(), _ATTACH_TIMEOUT) is not None
+            cdp, info = await _within(
+                _attach_cdp(page), deadline - asyncio.get_running_loop().time()
+            )
             rec.target_id = info["targetInfo"]["targetId"]
             # Checked AFTER the last await: the transport dispatches every
             # message it has buffered without yielding, so the page's
@@ -1947,19 +2074,10 @@ class BrowserTabService:
             rec.flow.close()
             if announce:
                 self._emit({"type": "closeBrowserTab", "tab_id": rec.tab_id})
-        if context is not None and answers:
-            try:
-                await _within(context.close(), _TEARDOWN_TIMEOUT)
-            except TimeoutError:
-                logger.warning("browser tab: the browser did not exit; stopping the driver")
-            except Exception as exc:  # noqa: BLE001 — browser may already be gone
-                logger.debug("browser tab: context close: %s", exc)
-        if relay is not None:
-            # After the browser, whose exit has ended the agents'
-            # connections: nothing is left to wait for.
-            await relay.close()
-        if playwright is not None:
-            await _stop_driver(playwright, process, _TEARDOWN_TIMEOUT if answers else 0.0)
+        # The handles are this teardown's alone now: a cancel of its
+        # caller (the shutdown's, of an open ending a silent browser)
+        # must not leave the browser and its driver running.
+        await self._own(_end_browser(context, relay, playwright, process, answers))
 
     async def _withdraw_if_silent(self) -> bool:
         """End the browser, with every tab, if it answers no more (``_launch_lock`` held).
@@ -2669,13 +2787,12 @@ class BrowserTabService:
             "width": width,
             "height": height,
         }
-        now = time.monotonic()
-        wait = rec.last_frame_at + _MIN_FRAME_INTERVAL - now
-        if wait <= 0:
-            self._flush_frame(rec)
-        elif rec.flush_handle is None:
+        if rec.flush_handle is None:
+            # Never flushed here, whatever is due: a timer armed for a frame
+            # before would stay armed and send the next frame early.
+            wait = rec.last_frame_at + _MIN_FRAME_INTERVAL - time.monotonic()
             loop = asyncio.get_running_loop()
-            rec.flush_handle = loop.call_later(wait, self._flush_frame, rec)
+            rec.flush_handle = loop.call_later(max(0.0, wait), self._flush_frame, rec)
 
     def _flush_frame(self, rec: _PageRecord) -> None:
         rec.flush_handle = None

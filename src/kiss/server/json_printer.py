@@ -157,9 +157,8 @@ def _jsonable(value: Any) -> Any:
 #: (``commands._echo_injected_prompt``) and tab-targeted ``result``
 #: events (``task_runner._broadcast_failure_result``).  The ``/ask``
 #: reply (``commands._broadcast_ask_answer``) is not one of them: it
-#: carries a ``taskId`` (routed by that task's viewers and filed by
-#: :meth:`JsonPrinter._persistence_task_id`) or, without an owner task,
-#: a ``tabId`` alone, never both.
+#: carries a ``taskId`` alone (routed by that task's viewers and filed
+#: by :meth:`JsonPrinter._persistence_task_id`).
 TAB_STAMPED_TASK_EVENT_TYPES = frozenset({"prompt", "result"})
 
 #: Image formats the chat page renders inline in a tool's event
@@ -200,9 +199,9 @@ _MAX_TASK_IMAGE_B64_BYTES = 12 * 1024 * 1024
 #: picture of the largest size embedded and leaves the row 1 MiB for
 #: the message's text and the names of its files.
 _MAX_SENT_IMAGES_B64_BYTES = 3 * 1024 * 1024
-#: The part of that row kept for what a sent message's event is given
-#: after its previews: the keys of their two lists, the task's id and
-#: the flag of a message that waits.
+#: The part of that row kept for what a sent message's event, or a tool
+#: result's, is given after its pictures: the keys of their lists, the
+#: task's id and the flag of a message that waits.
 _SENT_EVENT_REST_CHARS = 1024
 
 
@@ -302,24 +301,25 @@ def _extract_image_path_candidates(text: str) -> list[str]:
     return out
 
 
-def _read_fresh_image(path: Path, cutoff: float) -> bytes | None:
+def _read_fresh_image(path: Path, cutoff: float, limit: int) -> bytes | None:
     """Return the bytes of the image file at *path* when it may be embedded.
 
     One descriptor serves the checks and the read, so the file checked
     is the file read: it is opened without blocking (a plain ``open``
     of a writer-less FIFO never returns), must be a regular file
     modified since *cutoff*, and the size limit is applied to the bytes
-    read, not to a size the file may have outgrown since.
+    read too, not only to a size the file may have outgrown since: a
+    file already too large is not read.
 
     Args:
         path: The resolved candidate path.
         cutoff: The oldest modification time that still counts as
             written by the tool call.
+        limit: The most bytes the image may have.
 
     Returns:
         The file's bytes; ``None`` when it is not a regular file, is
-        older than *cutoff*, is empty or exceeds
-        ``_MAX_RESULT_IMAGE_BYTES``.
+        older than *cutoff*, is empty or exceeds *limit*.
 
     Raises:
         OSError: The file cannot be opened or read.
@@ -327,13 +327,13 @@ def _read_fresh_image(path: Path, cutoff: float) -> bytes | None:
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_mtime < cutoff:
+        if not stat.S_ISREG(st.st_mode) or st.st_mtime < cutoff or st.st_size > limit:
             return None
         with open(fd, "rb", closefd=False) as f:
-            data = f.read(_MAX_RESULT_IMAGE_BYTES + 1)
+            data = f.read(limit + 1)
     finally:
         os.close(fd)
-    return data if 0 < len(data) <= _MAX_RESULT_IMAGE_BYTES else None
+    return data if 0 < len(data) <= limit else None
 
 
 def stamp_event_ts(event: dict[str, Any]) -> None:
@@ -767,7 +767,11 @@ class IdentifiedPrompt(str):
     goes, and two prompts of one user with different epochs are not
     one sender's.
 
-    And it remembers the budget its sender set in the Task Info of its
+    A user and a program acting for that user can both queue a task.
+    Keep the command's ``(automatic, cronJob)`` flags (:func:`origin_of`)
+    with the message, so its task does not inherit the running one's.
+
+    It also remembers the budget its sender set in the Task Info of its
     tab (:func:`budget_of`, the command's ``maxBudget``): what each
     task that a ``<task>`` message starts may spend, whatever else
     names a budget.
@@ -777,12 +781,13 @@ class IdentifiedPrompt(str):
     which every serializer takes.
     """
 
-    __slots__ = ("continued_task_id", "epoch", "max_budget", "prompt_ids", "user")
+    __slots__ = ("continued_task_id", "epoch", "max_budget", "origin", "prompt_ids", "user")
     prompt_ids: tuple[str, ...]
     continued_task_id: str
     user: str
     epoch: str
     max_budget: float | None
+    origin: tuple[bool, bool]
 
     def __new__(
         cls,
@@ -792,6 +797,7 @@ class IdentifiedPrompt(str):
         user: str = "",
         epoch: str = "",
         max_budget: float | None = None,
+        origin: tuple[bool, bool] = (False, False),
     ) -> Self:
         """Return *text* as a prompt *user* sent under *prompt_ids* to continue a task."""
         prompt = super().__new__(cls, text)
@@ -800,6 +806,7 @@ class IdentifiedPrompt(str):
         prompt.user = user
         prompt.epoch = epoch
         prompt.max_budget = max_budget
+        prompt.origin = origin
         return prompt
 
 
@@ -808,7 +815,7 @@ class OwedEcho(IdentifiedPrompt):
 
     A message typed into a task that has no row yet waits on
     ``AgentState.unattributed_prompt_echoes`` for the task that takes
-    it (``commands._queue_prompt_on_owner``).  The echo recorded then
+    it (``commands._admit_steer``).  The echo recorded then
     (:meth:`JsonPrinter.drain_pending_user_messages`) and the one the
     run's announcement sends (``commands._announce_run_locked``) show
     the message's files as the echo sent on admission did
@@ -823,7 +830,7 @@ class OwedEcho(IdentifiedPrompt):
         """Return *prompt*, with its ids and sender, as sent with the wire entries *files*."""
         echo = super().__new__(
             cls, prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), user_of(prompt),
-            epoch_of(prompt), budget_of(prompt),
+            epoch_of(prompt), budget_of(prompt), origin_of(prompt),
         )
         echo.files = files or []
         return echo
@@ -859,32 +866,40 @@ def budget_of(prompt: object) -> float | None:
     return prompt.max_budget if isinstance(prompt, IdentifiedPrompt) else None
 
 
+def origin_of(prompt: object) -> tuple[bool, bool]:
+    """Return the ``(automatic, cronJob)`` flags of *prompt*, both false for typed messages."""
+    return prompt.origin if isinstance(prompt, IdentifiedPrompt) else (False, False)
+
+
 def sent_by[T](prompt: T, user: str, epoch: str = "") -> T | IdentifiedPrompt:
     """Return *prompt* as one that remembers its sender *user*, stamped with *epoch*.
 
-    A text keeps the ids it was sent under, the task it continues and
-    its budget.  A prompt that is no text, and any prompt while *user*
-    is empty, comes back as it is.
+    A text keeps the ids it was sent under, the task it continues,
+    its budget and its origin.  A prompt that is no text, and any prompt
+    while *user* is empty, comes back as it is.
     """
     if not (user and isinstance(prompt, str)):
         return prompt
     return IdentifiedPrompt(
         prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), user, epoch,
-        budget_of(prompt),
+        budget_of(prompt), origin_of(prompt),
     )
 
 
 def sent_as[T](prompt: T, other: object) -> T | IdentifiedPrompt:
-    """Return *prompt* as one of the sender of *other*: that user, with that epoch and budget."""
-    budget = budget_of(other)
-    budgeted = (
-        IdentifiedPrompt(
-            prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt), max_budget=budget,
-        )
-        if budget is not None and isinstance(prompt, str)
-        else prompt
+    """Return *prompt* with the sender, epoch, budget and origin of *other*.
+
+    A prompt that is no text, and any prompt when *other* has no
+    sender, budget or origin to pass on, comes back as it is.
+    """
+    if not (isinstance(prompt, str) and isinstance(other, IdentifiedPrompt)) or not (
+        other.user or other.max_budget is not None or any(other.origin)
+    ):
+        return prompt
+    return IdentifiedPrompt(
+        prompt, tuple(prompt_ids_of(prompt)), continued_task_of(prompt),
+        other.user, other.epoch, other.max_budget, other.origin,
     )
-    return sent_by(budgeted, user_of(other), epoch_of(other))
 
 
 def name_prompts(event: dict[str, Any], prompt: object) -> dict[str, Any]:
@@ -1205,6 +1220,10 @@ class _PrinterThreadLocal(threading.local):
     #: event of that answer is printed (``JsonPrinter.answer_given_by``).
     answered_by = ""
 
+    #: The content and keywords of the step ``usage_info`` the thread is
+    #: printing, until it is recorded (``JsonPrinter._refresh_step_usage``).
+    step_usage: tuple[Any, dict[str, Any]] | None = None
+
     @property
     def stop_event(self) -> threading.Event | None:
         """The calling thread's stop event, or ``None`` when unbound."""
@@ -1394,11 +1413,13 @@ class JsonPrinter(Printer):
         # permission to bypass their retirement (even with no viewers left).
         self._subscriptions_managed = False
         self._subscriber_expiry: dict[str, float] = {}
-        # Subscribed tabs no surface shows any more: a tab closed in
-        # every web app while its task ran, kept subscribed because a
-        # headless client (a ``daemon_client`` run) addressed it (see
-        # ``cleanup_tab``).  Their copies reach that client only, and
-        # they are not viewers (``viewer_tab_ids``).
+        # Subscribed tabs no surface shows: a tab closed in every web
+        # app while its task ran, or the tab a sub-agent was dispatched
+        # in, subscribed for the headless client (a ``daemon_client``
+        # run) that addressed it (see ``cleanup_tab``).  Their copies
+        # go to local clients and to the streams that addressed the tab,
+        # never to a page (``WebPrinter._fanout_stamped``), and they are
+        # not viewers (``viewer_tab_ids``).
         self._headless_tabs: set[str] = set()
         # Tabs whose picker currently shows a running agent's model
         # instead of their user's pick, and the model each running task
@@ -1496,9 +1517,10 @@ class JsonPrinter(Printer):
             task_id: The task identifier (``task_history.id`` int or
                 its string form).
             tab_id: The frontend tab id to subscribe.
-            headless: The subscription serves a local client only, no
-                surface shows the tab (see :meth:`cleanup_tab`); the
-                default makes the tab a viewer (again).
+            headless: The subscription serves the local clients and
+                streams that addressed the tab, no page of this daemon
+                shows it (see :meth:`cleanup_tab`); the default makes
+                the tab a viewer (again).
 
         Returns:
             The task's recording list (live, or retired and not yet
@@ -1533,9 +1555,22 @@ class JsonPrinter(Printer):
         recording, catch_up = locked_call(
             self._lock, self._add_subscriber, key, tab_id, headless,
         )
-        if catch_up:
+        # Not for a tab kept for a run it does not show: its label is
+        # that of the chat it shows.
+        if catch_up and not (headless and self._unshown(tab_id, key)):
             self.broadcast_model_pick(catch_up, "agent", tab_id)
         return recording
+
+    def _unshown(self, tab_id: str, key: str) -> bool:
+        """Return whether *tab_id* is kept subscribed to the task *key* while it shows another chat.
+
+        Never on a printer that keeps no such tab; see :meth:`WebPrinter.keep_unshown`.
+
+        Args:
+            tab_id: The frontend tab id.
+            key: The task's key.
+        """
+        return False
 
     def _add_subscriber(
         self, key: str, tab_id: str, headless: bool,
@@ -1715,8 +1750,13 @@ class JsonPrinter(Printer):
         )
         for msg in deferred:
             try:
+                # ``read``: the agent took it as a message, which tells an
+                # ``/ask`` that waited here from a side query, also when
+                # it has no id for the ``steer_settled`` to name.
                 echo = name_prompts(
-                    {"type": "prompt", "text": str(msg), "steer": True, "recordOnly": True}, msg,
+                    {"type": "prompt", "text": str(msg), "steer": True, "read": True,
+                     "recordOnly": True},
+                    msg,
                 )
                 # The files the message was sent with, as its live echo
                 # showed them.
@@ -1776,6 +1816,13 @@ class JsonPrinter(Printer):
     def _fanout_targets(self, task_id: Any) -> list[str]:
         """Return a snapshot of subscriber tab ids for *task_id*.
 
+        The tabs sent by name what the task's watchers are: a model
+        pick, an ``askUserDone``, the run's end.  Not a tab kept
+        subscribed to the task while it shows another chat
+        (:meth:`_unshown`): that chat is what the tab shows on the
+        machine of the stream that addressed it, and those would
+        change its model label, end its answer mode or its run.
+
         Args:
             task_id: The task identifier from the event's ``taskId``.
 
@@ -1787,7 +1834,8 @@ class JsonPrinter(Printer):
         key = self._coerce_task_id(task_id)
         if not key:
             return []
-        return locked_call(self._lock, self._live_viewers, key)
+        viewers = locked_call(self._lock, self._live_viewers, key)
+        return [t for t in viewers if not self._unshown(t, key)]
 
     def _live_viewers(self, key: str) -> list[str]:
         """Under ``_lock``: the unexpired subscriber tab ids of *key*."""
@@ -1806,11 +1854,16 @@ class JsonPrinter(Printer):
             ``(targets, headless)``: the subscriber tab ids, and the
             subset no surface shows (see :meth:`cleanup_tab`), whose
             copies go to the local peers that addressed them only.
+            A tab kept subscribed to the task while it shows another
+            chat (:meth:`_unshown`) is of that subset whatever its
+            other subscriptions have made of the tab since.
         """
         key = self._coerce_task_id(task_id)
         if not key:
             return [], set()
-        return locked_call(self._lock, self._fanout_plan_locked, key)
+        targets, headless = locked_call(self._lock, self._fanout_plan_locked, key)
+        headless.update(t for t in targets if t not in headless and self._unshown(t, key))
+        return targets, headless
 
     def _fanout_plan_locked(self, key: str) -> tuple[list[str], set[str]]:
         """``_fanout_plan`` under ``_lock``."""
@@ -1906,6 +1959,7 @@ class JsonPrinter(Printer):
         event: dict[str, Any],
         task_id: Any = None,
         tab_id: str = "",
+        current_tab: str = "",
     ) -> None:
         """Broadcast one ``tabId``-stamped copy of *event* per watching tab.
 
@@ -1936,14 +1990,22 @@ class JsonPrinter(Printer):
                 calls, task teardown).
             tab_id: Fallback tab for unkeyed launch notices and printers
                 that have never managed subscriptions.
+            current_tab: A tab its caller found still showing the task
+                (the tab of a Merge, claimed by it): a target whether
+                or not its subscription lapsed, or ``""``.
         """
-        locked_call(self.delivery_lock, self._broadcast_transient_copies, event, task_id, tab_id)
+        locked_call(
+            self.delivery_lock, self._broadcast_transient_copies,
+            event, task_id, tab_id, current_tab,
+        )
 
     def _broadcast_transient_copies(
-        self, event: dict[str, Any], task_id: Any, tab_id: str,
+        self, event: dict[str, Any], task_id: Any, tab_id: str, current_tab: str,
     ) -> None:
         """Under ``delivery_lock``: the resolution and sends of :meth:`broadcast_transient`."""
         task_key, targets = self._transient_targets(task_id, tab_id)
+        if current_tab and current_tab not in targets:
+            targets = sorted([*targets, current_tab])
         if not targets and (not task_key or not self._subscriptions_managed):
             targets = [tab_id]
         for target in targets:
@@ -2363,7 +2425,7 @@ class JsonPrinter(Printer):
         ``api-…`` tab): the run's copies are that client's only way to
         see its result, so the subscription stays, but the tab is no
         longer a viewer (:meth:`viewer_tab_ids`) and its copies reach
-        no web app (:meth:`WebSocketPrinter._fanout_stamped`).  A
+        no web app (:meth:`WebPrinter._fanout_stamped`).  A
         surface resuming the chat into the tab subscribes it again and
         clears the mark.
 
@@ -2798,6 +2860,19 @@ class JsonPrinter(Printer):
             rec = self._retired_recordings.get(key)
         return rec
 
+    def recording_of(self, task_id: Any) -> list[dict[str, Any]] | None:
+        """Return *task_id*'s recording list, or ``None`` when the task has none.
+
+        What :meth:`subscribe_tab` returns, for a replay that reads the
+        run it is to show before it subscribes its tab: the list is
+        append-only, so the snapshot the replay takes of it later
+        (:meth:`replay_snapshot`) holds every event recorded until then.
+
+        Args:
+            task_id: The task identifier.
+        """
+        return locked_call(self._lock, self._recording_ref, task_id)
+
     def peek_recording_for_task(self, task_id: Any) -> list[dict[str, Any]]:
         """Return a snapshot of *task_id*'s in-memory recording.
 
@@ -2919,7 +2994,7 @@ class JsonPrinter(Printer):
         self._replay_slot.future = None
         return slot
 
-    def _record_task_event(self, event: dict[str, Any]) -> None:
+    def _record_task_event(self, event: dict[str, Any]) -> bool:
         """Record a task-id-injected event under its task.
 
         The recording step every ``broadcast`` implementation performs
@@ -2928,10 +3003,72 @@ class JsonPrinter(Printer):
 
         Args:
             event: A broadcast event, already task-id-injected.
-        """
-        locked_call(self._lock, self._record_event, event)
 
-    def _record_event(self, event: dict[str, Any]) -> None:
+        Returns:
+            Whether *event* was changed on the way (a step's usage
+            brought up to date, :meth:`_refresh_step_usage`): a caller
+            that encoded it before encodes it again.
+        """
+        return locked_call(self._lock, self._record_event, event)
+
+    @staticmethod
+    def _step_usage_event(
+        content: Any, kwargs: dict[str, Any], offsets: tuple[float, int, int],
+    ) -> dict[str, Any]:
+        """Return a step's ``usage_info``: its session's counters plus the task's *offsets*."""
+        budget_offset, tokens_offset, steps_offset = offsets
+        total_cost, exact_cost = cost_fields(
+            kwargs.get("cost", "N/A"), kwargs.get("cost_usd"), budget_offset,
+        )
+        event: dict[str, Any] = {
+            "type": "usage_info",
+            "text": str(content),
+            "total_tokens": kwargs.get("total_tokens", 0) + tokens_offset,
+            "cost": total_cost,
+            "total_steps": kwargs.get("total_steps", 0) + steps_offset,
+            # The offsets added above, exactly as published (the task's
+            # banked totals, one coherent triple): the orphan recovery of
+            # the task's row reads from them which remote charges the
+            # event's totals hold (``_charges_held_by_usage_event``).
+            "banked": [budget_offset, tokens_offset, steps_offset],
+        }
+        if exact_cost is not None:
+            event["cost_usd"] = exact_cost
+        # Per-step provenance for the cost report: the model that
+        # served the step (a ``set_model`` switch is otherwise
+        # invisible in task_history) and its prompt-cache read
+        # tokens (0 = the static prefix missed the cache).
+        for key in ("cache_read", "model"):
+            if key in kwargs:
+                event[key] = kwargs[key]
+        return event
+
+    def _refresh_step_usage(self, event: dict[str, Any], key: str) -> bool:
+        """Under ``_lock``: bring the step's ``usage_info`` being recorded up to *key*'s offsets.
+
+        The step read the offsets when it built the event, and records
+        it here, later: a side channel that banked a charge in between
+        has published the task's new totals already
+        (``task_update._publish_charge``), and the step's event, recorded
+        after that one with the offsets from before it, ended the
+        transcript with less than the task had spent.  The offsets are
+        written under ``_lock``, held here, so the event is recorded
+        with the ones in force now, as their stamp says.  No lock of the
+        publishers is held meanwhile: a step must not wait for a bank.
+
+        Returns:
+            Whether *event* was changed.
+        """
+        step = self._thread_local.step_usage
+        if step is None or event.get("type") != "usage_info":
+            return False
+        offsets = self._usage_offsets_locked(key)
+        if event.get("banked") == list(offsets):
+            return False
+        event.update(self._step_usage_event(*step, offsets))
+        return True
+
+    def _record_event(self, event: dict[str, Any]) -> bool:
         """Append *event* to the live or retired recording for its task.
 
         Looks up the recording list by the event's ``taskId``, which
@@ -2945,13 +3082,18 @@ class JsonPrinter(Printer):
         after that broadcast (a relayed sub-agent tab's
         ``resumeSession``) replays the retired recording, which must
         hold it.  Must be called with ``self._lock`` held.
+
+        Returns:
+            Whether *event* was changed (:meth:`_refresh_step_usage`).
         """
         key = self._coerce_task_id(event.get("taskId"))
         if not key:
-            return
+            return False
+        refreshed = self._refresh_step_usage(event, key)
         rec = self._recording_ref(key)
         if rec is not None:
             rec.append(event)
+        return refreshed
 
     def connected_users(self) -> list[str]:
         """Return the users to send their own ``tabs_state`` to, the owner (``""``) first.
@@ -3042,8 +3184,14 @@ class JsonPrinter(Printer):
                 self._keep_tab_stamped_task_event(*kept)
             return
         event = self._inject_task_id(event)
-        self._record_task_event(event)
-        self._persist_event(event)
+        task_id = self._persistence_task_id(event)
+        # One step, as in ``WebPrinter``: a task's events are stored in
+        # the order they are recorded in (a step's usage and the totals
+        # a side channel published are told apart by it).
+        with self.delivery_lock:
+            self._record_task_event(event)
+            if task_id:
+                _queue_chat_event(event, task_id=task_id)
 
     def _broadcast_result(
         self,
@@ -3150,35 +3298,13 @@ class JsonPrinter(Printer):
             )
             return
         if type == "usage_info":
-            raw_tokens = kwargs.get("total_tokens", 0)
-            raw_cost = kwargs.get("cost", "N/A")
-            raw_steps = kwargs.get("total_steps", 0)
-            budget_offset, tokens_offset, steps_offset = self._usage_offsets()
-            total_tokens = raw_tokens + tokens_offset
-            total_steps = raw_steps + steps_offset
-            total_cost, exact_cost = cost_fields(raw_cost, kwargs.get("cost_usd"), budget_offset)
-            event: dict[str, Any] = {
-                "type": "usage_info",
-                "text": str(content),
-                "total_tokens": total_tokens,
-                "cost": total_cost,
-                "total_steps": total_steps,
-                # The offsets added above, exactly as published (the task's
-                # banked totals, one coherent triple): the orphan recovery of
-                # the task's row reads from them which remote charges the
-                # event's totals hold (``_charges_held_by_usage_event``).
-                "banked": [budget_offset, tokens_offset, steps_offset],
-            }
-            if exact_cost is not None:
-                event["cost_usd"] = exact_cost
-            # Per-step provenance for the cost report: the model that
-            # served the step (a ``set_model`` switch is otherwise
-            # invisible in task_history) and its prompt-cache read
-            # tokens (0 = the static prefix missed the cache).
-            for key in ("cache_read", "model"):
-                if key in kwargs:
-                    event[key] = kwargs[key]
-            self.broadcast(event)
+            # Kept until the event is recorded: offsets published in
+            # between are added to it there (``_refresh_step_usage``).
+            self._thread_local.step_usage = (content, kwargs)
+            try:
+                self.broadcast(self._step_usage_event(content, kwargs, self._usage_offsets()))
+            finally:
+                self._thread_local.step_usage = None
             return
         if type == "llm_call":
             # The part of ``cost`` that is a Whisper fee (audio transcribed
@@ -3211,10 +3337,12 @@ class JsonPrinter(Printer):
                     "cache_read": int(kwargs.get("cache_read", 0) or 0),
                     "cache_write": int(kwargs.get("cache_write", 0) or 0),
                     "cost": float(kwargs.get("cost", 0.0) or 0.0),
-                    # A routine turn (see ``KISSAgent._turn_effort``) and the
-                    # effort it ran at ("" = the model's own).
+                    # A routine turn (see ``KISSAgent._turn_effort``), the
+                    # effort it ran at ("" = the model's own) and whether
+                    # ``routine_turn_effort`` chose that effort.
                     "routine": bool(kwargs.get("routine", False)),
                     "effort": str(kwargs.get("effort") or ""),
+                    "lowered": bool(kwargs.get("lowered", False)),
                     # Why the provider ended the response (``end_turn``,
                     # ``max_tokens``, ``refusal``, ``content_filter``...): a
                     # session lost to a filter or an output cap is then
@@ -3333,7 +3461,8 @@ class JsonPrinter(Printer):
                 if isinstance(start_line, int) and start_line >= 1:
                     event["start_line"] = start_line
             if not is_error:
-                images = self._collect_result_images(str(content), tool_input, started)
+                room = MAX_EVENT_ROW_CHARS - _SENT_EVENT_REST_CHARS - len(json.dumps(event))
+                images = self._collect_result_images(str(content), tool_input, started, room)
                 if images:
                     event["images"] = images
             self.broadcast(event)
@@ -3355,7 +3484,7 @@ class JsonPrinter(Printer):
         return str(work_dir)
 
     def _collect_result_images(
-        self, content: str, tool_input: Any, started: float | None
+        self, content: str, tool_input: Any, started: float | None, room: int,
     ) -> list[dict[str, str]]:
         """Embed images a tool call generated as base64 display payloads.
 
@@ -3371,7 +3500,9 @@ class JsonPrinter(Printer):
         merge, which would break transcript replays.  A per-task byte
         budget (``_MAX_TASK_IMAGE_B64_BYTES``) stops embedding before
         the task's replayed event list outgrows the replay frame
-        budget.
+        budget, and *room* keeps the event's row within the length a
+        replay loads (``MAX_EVENT_ROW_CHARS``): a longer row is
+        replayed as a note, without the tool's name, text or status.
 
         Args:
             content: The tool's full return text (untruncated).
@@ -3379,6 +3510,8 @@ class JsonPrinter(Printer):
             started: Wall-clock time of the pairing ``tool_call``
                 broadcast, or ``None`` when this result has no pairing
                 call (then the short fallback window applies).
+            room: The characters the event's row has left for its
+                pictures.
 
         Returns:
             Up to ``_MAX_RESULT_IMAGES`` dicts with ``path`` (as the
@@ -3414,23 +3547,29 @@ class JsonPrinter(Printer):
                 if key in seen:
                     continue
                 seen.add(key)
-                data = _read_fresh_image(resolved, cutoff)
+                image = {
+                    "path": candidate,
+                    "mime": _IMAGE_MIME_BY_EXT[os.path.splitext(candidate)[1].lower()],
+                    "b64": "",
+                }
+                # Bytes whose base64 (4 characters per 3) fits the row
+                # beside the entry's path and type.
+                limit = min(_MAX_RESULT_IMAGE_BYTES, (room - _row_chars(image)) // 4 * 3)
+                data = _read_fresh_image(resolved, cutoff, limit) if limit > 0 else None
             except (OSError, ValueError):  # ValueError: a NUL or lone surrogate in the text
                 logger.debug("Skipping unreadable result image", exc_info=True)
                 continue
             if data is None:
                 continue
-            b64 = base64.b64encode(data).decode("ascii")
-            if not locked_call(self._lock, self._reserve_image_budget, self._task_key(), len(b64)):
-                logger.debug("Per-task image budget exhausted; not embedding %s", candidate)
+            image["b64"] = base64.b64encode(data).decode("ascii")
+            size = _row_chars(image)
+            if size > room or not locked_call(
+                self._lock, self._reserve_image_budget, self._task_key(), len(image["b64"]),
+            ):
+                logger.debug("No room left for the image %s", candidate)
                 continue
-            images.append(
-                {
-                    "path": candidate,
-                    "mime": _IMAGE_MIME_BY_EXT[os.path.splitext(candidate)[1].lower()],
-                    "b64": b64,
-                }
-            )
+            room -= size
+            images.append(image)
             if len(images) >= _MAX_RESULT_IMAGES:
                 break
         return images

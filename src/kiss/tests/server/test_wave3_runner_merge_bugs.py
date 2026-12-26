@@ -11,7 +11,8 @@ B2  ``_run_task_inner`` initialised the per-subtask metric baselines to
     tokens/cost/steps to the failed task's row.
 
 B3  ``_cmd_save_config`` propagated ``work_dir`` to ``self.work_dir`` /
-    ``printer.work_dir`` OUTSIDE ``_save_config_lock``, so two racing
+    ``printer.work_dir`` OUTSIDE its lock (now ``_work_dir_lock``, held
+    across the save and the propagation), so two racing
     saves with different folders could leave the live server pointed at
     a folder that does not match the persisted config.
 
@@ -20,17 +21,15 @@ D4  ``print(type="tool_result")`` must stamp ``tool_name`` and the
     message-object route this finding originally compared it with was
     dead code and has been removed, V5-2.)
 
-No mocks/patches/fakes: real :class:`JsonPrinter` /
-:class:`AgentServer` / :class:`ChatSorcarAgent` /
-:class:`AgentState` subclasses (the same technique the wave-2
-regression tests use), real threads, real git repos, and the real
-sqlite persistence layer.
+No mocks/patches/fakes: real :class:`JsonPrinter` / :class:`AgentServer`
+/ :class:`AgentState` subclasses, a real :class:`ChatSorcarAgent` run
+against a loopback stand-in model endpoint (no provider key needed),
+real threads, and the real sqlite persistence layer.
 """
 
 from __future__ import annotations
 
 import sqlite3
-import subprocess
 import threading
 from pathlib import Path
 from typing import Any
@@ -40,34 +39,32 @@ import pytest
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _add_task
-from kiss.core.models.model_info import get_available_models
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.tests.server.parallel_agent_harness import STANDIN_MODEL
+from kiss.tests.server.test_wave2_runner_bugs import (
+    ONE_STEP_COST,
+    ONE_STEP_TOKENS,
+    model_config,  # noqa: F401  (the shared stand-in model fixture)
+)
 
 
-def _run_git(repo: Path, *args: str) -> None:
-    subprocess.run(
-        [
-            "git",
-            "-c", "user.email=test@test",
-            "-c", "user.name=test",
-            "-c", "commit.gpgsign=false",
-            *args,
-        ],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-    )
-
-
-def _make_repo(repo: Path) -> None:
-    repo.mkdir(parents=True, exist_ok=True)
-    _run_git(repo, "init")
-    (repo / "a.txt").write_text("hello\n")
-    _run_git(repo, "add", "a.txt")
-    _run_git(repo, "commit", "-m", "initial")
+def _run_command(
+    tab_id: str, prompt: str, work_dir: Path, stand_in: dict[str, Any],
+) -> dict[str, Any]:
+    """A ``run`` command for *prompt* routed at the stand-in model."""
+    return {
+        "tabId": tab_id,
+        "prompt": prompt,
+        "workDir": str(work_dir),
+        "model": STANDIN_MODEL,
+        "modelConfig": stand_in,
+        "classifyTasks": False,
+        "useWorktree": False,
+        "autoCommit": False,
+    }
 
 
 class _RecordingPrinter(JsonPrinter):
@@ -95,45 +92,6 @@ def _register_tab_state(task_id: str, tab_id: str) -> AgentState:
     agent_state.register(state)
     return state
 
-
-def _pop_states(*task_ids: str) -> None:
-    """Remove test-created entries from the global task registry."""
-    with agent_state.STATE_LOCK:
-        for task_id in task_ids:
-            agent_state.agent_states.pop(task_id, None)
-
-
-
-class _ScriptedAgent(ChatSorcarAgent):
-    """Real agent subclass whose ``run`` allocates a real task row.
-
-    Mirrors what the task_runner relies on from
-    :meth:`ChatSorcarAgent.run` under ``_skip_persistence=True`` (same
-    recorder as the wave-2 F2 tests): a fresh ``task_history`` row per
-    call, ``_last_task_id`` updated, metric counters ACCUMULATED across
-    calls — the agent object is reused across runs on the same tab.
-    """
-
-    def run(self, *args: Any, **kwargs: Any) -> str:
-        """Allocate a task row, bump metrics, and return a YAML result."""
-        prompt_template = kwargs.get("prompt_template", "")
-        printer = kwargs.get("printer")
-        task_id, self._chat_id = _add_task(
-            prompt_template, chat_id=self._chat_id or "",
-        )
-        with self._task_id_lock:
-            self._last_task_id = task_id
-        if printer is not None:
-            printer._thread_local.task_id = str(task_id)
-        self.total_tokens_used = int(self.total_tokens_used or 0) + 100
-        self.budget_used = float(self.budget_used or 0.0) + 0.25
-        if printer is not None:
-            printer._thread_local.task_id = ""
-        return (
-            "success: true\n"
-            "is_continue: false\n"
-            f"summary: done {prompt_template}\n"
-        )
 
 
 class _PreLoopFailTab(AgentState):
@@ -180,11 +138,8 @@ def _fetch_metrics(task_text: str) -> tuple[Any, ...] | None:
 
 
 def test_b2_preloop_failure_does_not_inherit_lifetime_metrics(
-    tmp_path: Path,
+    tmp_path: Path, model_config: dict[str, Any],  # noqa: F811
 ) -> None:
-    models = get_available_models()
-    if not models:
-        pytest.skip("no models configured in this environment")
     tab_id = "w3f3-b2-tab"
     warm_prompt = "w3f3-b2 warmup run"
     probe_prompt = "w3f3-b2 preloop-failure probe"
@@ -192,16 +147,11 @@ def test_b2_preloop_failure_does_not_inherit_lifetime_metrics(
     server = AgentServer(printer)
     tab = _PreLoopFailTab("w3f3-b2-task", tab_id)
     agent_state.register(tab)
-    agent = _ScriptedAgent("Sorcar")
+    agent = ChatSorcarAgent("Sorcar")
     tab.agent = agent
     try:
-        server._run_task({
-            "tabId": tab_id,
-            "prompt": warm_prompt,
-            "workDir": str(tmp_path),
-            "model": models[0],
-        })
-        assert int(agent.total_tokens_used or 0) == 100
+        server._run_task(_run_command(tab_id, warm_prompt, tmp_path, model_config))
+        assert int(agent.total_tokens_used or 0) > 0
         warm_row = _fetch_metrics(warm_prompt)
         # A row some other writer inserted for the same text: a run
         # that failed before allocating its own row must not adopt it.
@@ -211,12 +161,7 @@ def test_b2_preloop_failure_does_not_inherit_lifetime_metrics(
         tab.fail_next_prompt_write = True
         printer.events.clear()
 
-        server._run_task({
-            "tabId": tab_id,
-            "prompt": probe_prompt,
-            "workDir": str(tmp_path),
-            "model": models[0],
-        })
+        server._run_task(_run_command(tab_id, probe_prompt, tmp_path, model_config))
 
         # The failure before the first ``agent.run`` has no row:
         # nothing is persisted, neither on the previous run's row nor
@@ -238,42 +183,35 @@ def test_b2_preloop_failure_does_not_inherit_lifetime_metrics(
         assert failure["cost_usd"] == pytest.approx(0.0)
         assert failure["step_count"] == 0
     finally:
-        _pop_states("w3f3-b2-task")
+        # The runner re-keys the state to its task row: unregister by the current key.
+        agent_state.unregister(tab.task_id, tab)
 
 
 def test_b2_warm_agent_second_run_still_attributes_own_metrics(
-    tmp_path: Path,
+    tmp_path: Path, model_config: dict[str, Any],  # noqa: F811
 ) -> None:
-    """Regression guard: a SUCCESSFUL follow-up run keeps per-run deltas."""
-    models = get_available_models()
-    if not models:
-        pytest.skip("no models configured in this environment")
+    """Regression guard: a SUCCESSFUL follow-up run keeps its own usage."""
     tab_id = "w3f3-b2b-tab"
     first_prompt = "w3f3-b2b first run"
     second_prompt = "w3f3-b2b second run"
     printer = _RecordingPrinter()
     server = AgentServer(printer)
     tab = _register_tab_state("w3f3-b2b-task", tab_id)
-    agent = _ScriptedAgent("Sorcar")
-    tab.agent = agent
+    agent = ChatSorcarAgent("Sorcar")
     try:
         for prompt in (first_prompt, second_prompt):
             tab.agent = agent
-            server._run_task({
-                "tabId": tab_id,
-                "prompt": prompt,
-                "workDir": str(tmp_path),
-                "model": models[0],
-            })
+            server._run_task(_run_command(tab_id, prompt, tmp_path, model_config))
+        # Each one-step run records the stand-in response's own usage:
+        # the warm second run neither zero nor the agent's cumulative total.
         for prompt in (first_prompt, second_prompt):
             row = _fetch_metrics(prompt)
-            assert row is not None
-            result, tokens, cost, _steps = row
-            assert result == f"done {prompt}"
-            assert tokens == 100, prompt
-            assert cost == pytest.approx(0.25), prompt
+            assert row is not None, prompt
+            result, tokens, cost, steps = row
+            assert (result, tokens, steps) == ("<p>done</p>", ONE_STEP_TOKENS, 1), row
+            assert cost == pytest.approx(ONE_STEP_COST), row
     finally:
-        _pop_states("w3f3-b2b-task")
+        agent_state.unregister(tab.task_id, tab)
 
 
 
@@ -292,6 +230,7 @@ class _GatedWorkDirPrinter(_RecordingPrinter):
         self.gate_value: str | None = None
         self.gate_reached = threading.Event()
         self.gate_release = threading.Event()
+        self.gate_expired = False
         super().__init__()
         self.work_dir = ""
 
@@ -306,8 +245,29 @@ class _GatedWorkDirPrinter(_RecordingPrinter):
         if value and value == self.gate_value:
             self.gate_value = None
             self.gate_reached.set()
-            self.gate_release.wait(timeout=10)
+            self.gate_expired = not self.gate_release.wait(timeout=10)
         self._wd_backing = value
+
+
+class _SaveEntryServer(AgentServer):
+    """Real server noting when a ``saveConfig`` of a watched folder starts.
+
+    ``_saved_for_guest`` is the first step of ``_cmd_save_config``,
+    before it takes ``_work_dir_lock``: its event shows a save is under
+    way, so a test can tell a writer parked at the lock from one that
+    never started.
+    """
+
+    def __init__(self, printer: JsonPrinter, watched: str) -> None:
+        super().__init__(printer=printer)
+        self.watched = watched
+        self.watched_entered = threading.Event()
+
+    def _saved_for_guest(self, cmd: dict[str, Any]) -> bool:
+        """Note the start of a save of the watched folder, then decide as the server does."""
+        if cmd.get("config", {}).get("work_dir") == self.watched:
+            self.watched_entered.set()
+        return super()._saved_for_guest(cmd)
 
 
 def test_b3_racing_save_config_cannot_desync_live_and_persisted_work_dir(
@@ -316,52 +276,64 @@ def test_b3_racing_save_config_cannot_desync_live_and_persisted_work_dir(
     """Two racing saveConfig with different folders must converge.
 
     Deterministic interleaving: save A is frozen at its
-    ``printer.work_dir`` propagation step (the gated setter).  Pre-fix
-    A had already released ``_save_config_lock`` by then, so save B
-    runs to completion behind it (its on-disk write AND propagation),
-    after which A's unfrozen propagation overwrites the printer with
-    the stale folder — the live server no longer matches the persisted
-    config.  Post-fix A still holds ``_save_config_lock`` across the
-    propagation, so B is parked at the lock and the final state is
-    consistent everywhere.
+    ``printer.work_dir`` propagation step (the gated setter).  Save B
+    is then started and observed entering ``_cmd_save_config`` while A
+    is still frozen.  Pre-fix A had already released its lock by then,
+    so B ran to completion inside A's frozen window, after which A's
+    propagation overwrote the printer with the stale folder.  Post-fix
+    A holds ``_work_dir_lock`` across the propagation, so B stays parked
+    at the lock until A is released, and the final state is consistent
+    everywhere.
     """
     from kiss.core.user_config import load_config
 
-    printer = _GatedWorkDirPrinter()
-    server = AgentServer(printer=printer)
-    original_work_dir = load_config().get("work_dir", "")
     dirs = []
     for name in ("proj-a", "proj-b"):
         d = tmp_path / name
         d.mkdir()
         dirs.append(str(d))
+    printer = _GatedWorkDirPrinter()
+    server = _SaveEntryServer(printer, dirs[1])
+
+    errors: list[BaseException] = []
+    started: list[threading.Thread] = []
 
     def save(work_dir: str) -> None:
-        server._cmd_save_config({"config": {"work_dir": work_dir}})
+        try:
+            server._cmd_save_config({"config": {"work_dir": work_dir}})
+        except BaseException as exc:  # pragma: no cover — fail path
+            errors.append(exc)
 
     try:
         printer.gate_value = dirs[0]
         t_a = threading.Thread(target=save, args=(dirs[0],), daemon=True)
         t_a.start()
+        started.append(t_a)
         assert printer.gate_reached.wait(timeout=10), (
             "save A never reached the printer work_dir propagation"
         )
-        b_done = threading.Event()
-
-        def save_b() -> None:
-            save(dirs[1])
-            b_done.set()
-
-        t_b = threading.Thread(target=save_b, daemon=True)
+        t_b = threading.Thread(target=save, args=(dirs[1],), daemon=True)
         t_b.start()
-        b_done.wait(timeout=1.0)
+        started.append(t_b)
+        # B really is inside its save while A is frozen mid-propagation
+        # (a run of the two saves one after the other fails here) ...
+        assert server.watched_entered.wait(timeout=10), (
+            "save B never started while save A was frozen"
+        )
+        # ... and it is parked at A's lock: pre-fix it ran to completion.
+        t_b.join(timeout=1.0)
+        assert t_b.is_alive(), "save B finished while save A still held its lock"
+        assert t_a.is_alive() and not printer.gate_expired
         printer.gate_release.set()
         t_a.join(timeout=30)
         t_b.join(timeout=30)
         assert not t_a.is_alive() and not t_b.is_alive()
+        assert not printer.gate_expired, "save A was released by the gate timeout"
+        assert errors == []
 
+        # B was parked behind A, so its folder is what persisted.
         persisted = load_config().get("work_dir")
-        assert persisted in dirs
+        assert persisted == dirs[1]
         assert server.work_dir == persisted, (
             f"live work_dir {server.work_dir!r} diverged from the "
             f"persisted config {persisted!r}"
@@ -371,9 +343,12 @@ def test_b3_racing_save_config_cannot_desync_live_and_persisted_work_dir(
             f"persisted config {persisted!r}"
         )
     finally:
+        # The autouse config snapshot restores the file on disk.
         printer.gate_value = None
         printer.gate_release.set()
-        server._cmd_save_config({"config": {"work_dir": original_work_dir}})
+        for thread in started:
+            thread.join(timeout=30)
+        server._file_index.stop()
 
 
 def test_d4_tool_result_event_carries_tool_name_and_read_location() -> None:

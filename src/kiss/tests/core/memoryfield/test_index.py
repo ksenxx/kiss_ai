@@ -8,15 +8,16 @@ import os
 import sqlite3
 import sys
 import threading
-import time
 from array import array
 from collections.abc import Callable
-from contextlib import closing, suppress
+from contextlib import closing
+from itertools import combinations
 from pathlib import Path
 from types import FrameType
 
 import pytest
 
+from kiss.core import file_lock
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.memoryfield.index import (
     DEFAULT_EMBEDDING_MODEL,
@@ -30,13 +31,12 @@ from kiss.core.memoryfield.index import (
     normalize,
     serialize_float32,
 )
-from kiss.core.memoryfield.pages import MAX_PAGE_BYTES, MemoryDir
+from kiss.core.memoryfield.pages import MAX_PAGE_BYTES, MemoryDir, read_page_bytes
+from kiss.tests.conftest import requires_openai_api_key
+from kiss.tests.core.memoryfield.support import Worker, assert_not_waited_on, profiled
+from kiss.tests.server.pause import Pause, any_call
 
 live_api = pytest.mark.live_api
-requires_openai = pytest.mark.skipif(
-    not os.environ.get("OPENAI_API_KEY"),
-    reason="OPENAI_API_KEY not set; embedding live test needs it",
-)
 
 
 def small_embedding(text: str) -> list[float]:
@@ -139,6 +139,20 @@ def test_index_sync_is_incremental_and_search_ranks(tmp_path: Path) -> None:
     index.clear()  # idempotent
     assert index.count() == 0
     assert index.sync().added == 2
+
+
+@pytest.mark.parametrize("statements", [True, False])
+def test_equal_scores_come_in_page_name_order(tmp_path: Path, statements: bool) -> None:
+    # "foo" sorts before "foo-bar", though "foo-bar.md" sorts before "foo.md".
+    names = ["foo", "foo-bar", "foo-bar-baz", "foo-x"]
+    memory = MemoryDir(tmp_path)
+    for name in names:
+        memory.write(name, "same", title="Same")
+    index = VectorIndex(memory, embed=hashed_embedding, statements=statements)
+    index.sync()
+    assert [hit.name for hit in index.search("same", k=4)] == names
+    assert [hit.name for hit in index.search("same", k=1)] == ["foo"]
+    assert [pair[:2] for pair in index.near_duplicates()] == list(combinations(names, 2))
 
 
 def test_embedding_ignores_volatile_frontmatter(tmp_path: Path) -> None:
@@ -436,17 +450,24 @@ def test_sync_refuses_a_page_made_a_pipe_while_it_was_embedded(tmp_path: Path) -
     seen: list[object] = []
     caller = threading.Thread(target=_sync_into, args=(index, seen), daemon=True)
     caller.start()
-    caller.join(30)
-    waited = caller.is_alive()
-    cleanup_ends = time.monotonic() + 10
-    # An end of file ends the wait on the pipe, and the hold of the lock.
-    while caller.is_alive() and time.monotonic() < cleanup_ends:
-        with suppress(OSError):  # ENXIO: nobody waits on the pipe right now
-            os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
-        caller.join(0.05)
-    assert not waited, f"waited on the pipe; still stuck after the cleanup: {caller.is_alive()}"
+    assert_not_waited_on(caller, pipe)
     assert seen == [errno.EINVAL]
     assert memory.write("other", "body").body == "body"  # the lock was let go
+
+
+def test_sync_takes_a_page_deleted_since_its_listing_for_a_deleted_one(tmp_path: Path) -> None:
+    memory = MemoryDir(tmp_path)
+    memory.write("volatile", "first version")
+    index = VectorIndex(memory, embed=hashed_embedding, model_code="scan-test")
+    assert index.sync().added == 1
+    # Held where its scan is about to read the page (verify: a page of any age is read again).
+    with Pause(read_page_bytes.__code__, any_call) as pause:
+        sync = Worker(index.sync, True)
+        assert pause.paused.wait(30), "the scan read no page"
+        memory.page_path("volatile").unlink()  # as another process deletes it
+    assert sync.result(30) == SyncReport(added=0, updated=0, removed=1, unchanged=0)
+    assert not pause.expired
+    assert index.count() == 0
 
 
 def test_index_handles_undecodable_bytes(tmp_path: Path) -> None:
@@ -467,7 +488,7 @@ def test_a_page_with_nothing_to_embed_is_indexed_by_its_name(tmp_path: Path) -> 
 
 
 @live_api
-@requires_openai
+@requires_openai_api_key
 def test_model_embedder_live_search(tmp_path: Path) -> None:
     """Real embeddings rank a paraphrase above a lexically overlapping distractor."""
     memory = MemoryDir(tmp_path)
@@ -578,6 +599,8 @@ def test_concurrent_sync_cas_survives_byte_identical_rewrite(tmp_path: Path) -> 
     again.  A's snapshot ``(sha256, input_format)`` now matches C's fresh
     row byte for byte, so a content-keyed CAS would let A overwrite it with
     stale v1; the per-write ``revision`` token must reject the write.
+    The v1 bytes A embedded are then back on disk (nobody syncs them), so A's
+    re-read of the page passes and the write reaches the CAS.
     """
     memory = MemoryDir(tmp_path)
     memory.write("a", "alpha v0")
@@ -585,22 +608,27 @@ def test_concurrent_sync_cas_survives_byte_identical_rewrite(tmp_path: Path) -> 
     VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync()
     path_a = memory.page_path("a")
     v0_bytes = path_a.read_bytes()
-    path_a.write_bytes(v0_bytes.replace(b"alpha v0", b"alpha v1"))
+    v1_bytes = v0_bytes.replace(b"alpha v0", b"alpha v1")
+    path_a.write_bytes(v1_bytes)
     memory.write("c", "gamma new")
+    cycled: list[str] = []  # two of A's inputs hold the text: page c and its statement
 
     def embed_and_cycle(text: str) -> list[float]:
-        if "gamma new" in text:  # A's stale v1 row for `a` is already built
+        if "gamma new" in text and not cycled:  # A's stale v1 row for `a` is already built
+            cycled.append(text)
             path_a.write_bytes(v0_bytes.replace(b"alpha v0", b"alpha v2"))
             assert VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync().updated == 1
             path_a.write_bytes(v0_bytes)
             assert VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync().updated == 1
+            path_a.write_bytes(v1_bytes)  # what A embedded: its re-read of the page passes
         return hashed_embedding(text)
 
     slow = VectorIndex(memory, embed=embed_and_cycle, model_code="cas")
     report = slow.sync()
     assert (report.added, report.updated, report.removed, report.unchanged) == (0, 0, 0, 1)
     assert _row_state(slow, "a.md")[0] == hashlib.sha256(v0_bytes).digest()  # type: ignore[index]
-    assert VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync().unchanged == 3
+    assert VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync().updated == 1
+    assert _row_state(slow, "a.md")[0] == hashlib.sha256(v1_bytes).digest()  # type: ignore[index]
 
 
 @pytest.mark.parametrize("dropped_meanwhile", [True, False])
@@ -614,6 +642,9 @@ def test_concurrent_sync_cas_survives_byte_identical_recreation(
     bytes of ``a`` are restored, and sync C inserts a fresh row for it whose
     ``(sha256, input_format)`` equals A's snapshot.  A's conditional delete
     must miss because C's row carries a new ``revision``.
+
+    The page is then gone again (nobody syncs that), so A's check of the
+    disk finds it absent and the delete reaches the CAS.
 
     When no sync runs while the page is gone, C finds the row A snapshotted
     unchanged, ``revision`` included: A must find the page back on disk.
@@ -636,6 +667,8 @@ def test_concurrent_sync_cas_survives_byte_identical_recreation(
                 assert fast.sync().removed == 1
             path_a.write_bytes(v0_bytes)
             assert fast.sync().added == dropped_meanwhile
+            if dropped_meanwhile:
+                path_a.unlink()  # A's check of the disk finds it gone: its delete reaches the CAS
         return hashed_embedding(text)
 
     slow = VectorIndex(memory, embed=embed_and_recreate, model_code="cas")
@@ -643,27 +676,40 @@ def test_concurrent_sync_cas_survives_byte_identical_recreation(
     assert (report.added, report.updated, report.removed, report.unchanged) == (0, 0, 0, 0)
     assert slow.count() == 2
     assert _row_state(slow, "a.md")[0] == hashlib.sha256(v0_bytes).digest()  # type: ignore[index]
-    assert VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync().unchanged == 2
+    healed = VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync()
+    assert (healed.removed, healed.unchanged) == ((1, 1) if dropped_meanwhile else (0, 2))
 
 
 class _OtherTaskAtWrite:
     """Profile hook: another task acts as a sync is about to write the rows of the pages it checked.
 
-    The other task runs on a thread of its own and is given half a second before the write
-    goes on: what it does under the memory's lock waits for the write instead.
+    The other task runs on a thread of its own, once.  The write goes on when that task has
+    found the memory's lock taken (``blocked``: a probe of the lock that failed), so what it
+    does under the lock waits for the write instead.
     """
 
     def __init__(self, act: Callable[[], None]) -> None:
-        self.task = threading.Thread(target=act, daemon=True)
+        self.act = act
+        self.task: Worker | None = None
+        self.blocked = threading.Event()
+
+    def _run(self) -> None:
+        sys.setprofile(self._probe)  # this thread's own: the task's probes of the lock
+        self.act()
+
+    def _probe(self, frame: FrameType, event: str, arg: object) -> None:
+        if event == "return" and frame.f_code is file_lock._try_lock.__code__ and arg is False:
+            self.blocked.set()
 
     def __call__(self, frame: FrameType, event: str, arg: object) -> None:
         if (
-            event == "call"
+            self.task is None
+            and event == "call"
             and frame.f_code is VectorIndex._write.__code__
             and frame.f_locals["rows"]
         ):
-            self.task.start()
-            self.task.join(0.5)
+            self.task = Worker(self._run)
+            self.blocked.wait(30)
 
 
 @pytest.mark.parametrize("change", ["deleted", "restored"])
@@ -693,14 +739,16 @@ def test_sync_writes_no_row_for_a_page_changed_after_its_check(tmp_path: Path, c
         fast.sync(names={"a"})
 
     hook = _OtherTaskAtWrite(other_task)
-    previous = sys.getprofile()
-    sys.setprofile(hook)
     try:
-        VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync()
+        with profiled(hook):
+            VectorIndex(memory, embed=hashed_embedding, model_code="cas").sync()
     finally:
-        sys.setprofile(previous)
-    hook.task.join(30)
-    assert not hook.task.is_alive()
+        if hook.task is not None:
+            hook.task.result(30)  # what the other task raised fails the test
+    assert hook.blocked.is_set(), "the other task never waited for the sync's write"
     row = _row_state(fast, "a.md")
-    on_disk = hashlib.sha256(path_a.read_bytes()).digest() if path_a.exists() else None
-    assert (row and row[0]) == on_disk
+    if change == "deleted":
+        assert not path_a.exists() and row is None
+    else:
+        assert path_a.read_bytes() == v0_bytes
+        assert row is not None and row[0] == hashlib.sha256(v0_bytes).digest()

@@ -19,35 +19,10 @@ import time
 import unittest
 
 from kiss.agents.sorcar.docker_manager import DockerManager
-from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
-
-
-def _count_processes_script(needle_head: str, needle_tail: str) -> str:
-    """Return a shell script counting container processes by command line.
-
-    Reads /proc directly because the slim image ships no ``ps``.  The
-    needle is passed in two pieces and spliced inside the script so the
-    script's own command line (which is itself a container process)
-    never matches.
-
-    Args:
-        needle_head: First half of the command-line needle.
-        needle_tail: Second half of the command-line needle.
-
-    Returns:
-        A script printing the number of matching processes.
-    """
-    return (
-        "count=0\n"
-        "for d in /proc/[0-9]*; do\n"
-        '  args=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null)\n'
-        f'  case "$args" in *"{needle_head}""{needle_tail}"*) count=$((count + 1));; esac\n'
-        "done\n"
-        "echo $count"
-    )
-
-
-_COUNT_SLEEP_53 = _count_processes_script("sle", "ep 53")
+from kiss.tests.agents.sorcar.docker_test_containers import (
+    is_docker_available,
+    wait_until_no_process,
+)
 
 
 @unittest.skipUnless(is_docker_available(), "Docker daemon is not running")
@@ -68,17 +43,21 @@ class TestNonStreamingTimeoutKillsCommand(unittest.TestCase):
     def test_timeout_does_not_leave_the_command_running(self) -> None:
         """The hung command's process tree is killed on timeout."""
         start = time.monotonic()
-        result = self.env.Bash("sleep 53", "hang", timeout_seconds=2)
+        # Ten seconds leave a loaded machine's exec time to start and print the marker
+        # that proves the command ran before it was killed.
+        result = self.env.Bash("echo started; sleep 53", "hang", timeout_seconds=10)
         elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 15)
+        self.assertLess(elapsed, 25)
         self.assertIn("timed out", result)
-        time.sleep(1)
-        alive = self.env.Bash(_COUNT_SLEEP_53, "count leftover processes")
-        self.assertEqual(alive.strip().splitlines()[-1], "0")
+        self.assertIn("started", result, "the command never started")
+        # The kill is reaped asynchronously: poll until the process is gone.
+        self.assertEqual(
+            wait_until_no_process(self.env, "sle", "ep 53"), "0", "the timed-out command survived",
+        )
 
     def test_output_and_exit_code_still_reported(self) -> None:
         """The rewritten exec path keeps output and exit-code parity."""
-        self.assertEqual(self.env.Bash("echo hello", "small").strip(), "hello")
+        self.assertEqual(self.env.Bash("echo hello", "small"), "hello\n")
         result = self.env.Bash("echo boom >&2; exit 3", "fail")
         self.assertIn("boom", result)
         self.assertIn("[exit code: 3]", result)

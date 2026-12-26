@@ -30,6 +30,7 @@ import logging
 import uuid
 from collections.abc import Callable, Sequence
 
+from kiss.core import user_context
 from kiss.core.models.model import Attachment
 from kiss.core.models.model_families import _available
 
@@ -129,10 +130,12 @@ def _describe_one(
     kind = "PDF" if attachment.mime_type == "application/pdf" else "image"
     failure = {"mime": attachment.mime_type, "index": index, "caller": caller_model}
     if model_name is None:
+        # The type is the string the sender's page gave with the file: a
+        # guest's is logged as the type of a string, here and below.
         logger.warning(
             "Vision bridge: no vision model is configured; %s attachment %d was not described "
             "for %s, which cannot see images",
-            attachment.mime_type,
+            user_context.log_value(attachment.mime_type),
             index,
             caller_model,
         )
@@ -176,15 +179,20 @@ def _describe_one(
             raise
         # A call that raised may still have been billed (the agent's
         # partial-usage bill): its spend is reported like a success's.
-        logger.warning(
-            "Vision bridge: %s could not describe attachment %d", model_name, index, exc_info=True
+        user_context.log_failure(
+            logger, "Vision bridge: %s could not describe attachment %d", model_name, index
         )
-        return FAILURE_LINE.format(reason=f"{model_name} failed: {failed!r:.200}", **failure)
+        # What the provider wrote, as its SDK or the model's adapter reports it: on a key
+        # the owner shared, a guest reads the kind of the error alone.
+        shown = user_context.model_error(
+            failed, getattr(agent, "model", None), f"{failed!r:.200}"
+        )
+        return FAILURE_LINE.format(reason=f"{model_name} failed: {shown}", **failure)
     logger.info(
         "Vision bridge: %s described %s attachment %d (%d bytes) for %s; "
         "cost $%.4f, %d tokens, billed to the calling agent",
         model_name,
-        attachment.mime_type,
+        user_context.log_value(attachment.mime_type),
         index,
         len(attachment.data),
         caller_model,

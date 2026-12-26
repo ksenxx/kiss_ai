@@ -37,31 +37,19 @@ from __future__ import annotations
 
 import functools
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 from kiss.tests.agents.sorcar.test_persistence_db_deleted_file import get_db_at
 from kiss.tests.conftest import posix_only
 from kiss.tests.persistence_helpers import close_db
-
-
-def _redirect(tmpdir: str):
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved):
-    (th._DB_PATH, th._KISS_DIR) = saved
 
 
 def _unlink_sidecars(db_path: Path) -> None:
@@ -69,12 +57,22 @@ def _unlink_sidecars(db_path: Path) -> None:
         os.unlink(str(db_path) + suffix)
 
 
-def _external_count(db_path: Path) -> int:
-    """Count ``task_history`` rows the way a separate process sees them."""
+def _recreate_sidecars_in_another_process(db_path: Path) -> None:
+    """Open *db_path* in a separate process, which creates fresh ``-wal``/``-shm`` files."""
+    subprocess.run(
+        [sys.executable, "-c",
+         f"import sqlite3; sqlite3.connect({str(db_path)!r})"
+         ".execute('PRAGMA journal_mode').fetchone()"],
+        check=True, timeout=60,
+    )
+
+
+def _external_count(db_path: Path, table: str = "task_history") -> int:
+    """Count the rows of *table* in the file *db_path* the way a separate process sees them."""
     code = (
         "import sqlite3, sys;"
         f"c = sqlite3.connect({str(db_path)!r});"
-        "print(c.execute('SELECT count(*) FROM task_history').fetchone()[0]);"
+        f"print(c.execute('SELECT count(*) FROM {table}').fetchone()[0]);"
         "c.close()"
     )
     out = subprocess.run(
@@ -85,18 +83,10 @@ def _external_count(db_path: Path) -> int:
 
 
 @posix_only("unlinking WAL sidecars another connection holds open")
-class TestWalSidecarOrphanRecovery:
+class TestWalSidecarOrphanRecovery(TempDbTestBase):
     def setup_method(self):
-        self.tmpdir = tempfile.mkdtemp()
-        th._flush_chat_events()
         close_db()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self):
-        th._flush_chat_events()
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        super().setup_method()
 
     def _add_in_thread(self, task: str) -> tuple[str | None, BaseException | None]:
         """Run ``_add_task`` on a brand-new thread (a fresh connection)."""
@@ -175,6 +165,33 @@ class TestWalSidecarOrphanRecovery:
         th._add_task("after recovery on the same thread")
         assert _external_count(db_path) == 2
 
+    def test_unlinked_sidecars_of_the_events_file_are_recovered_from(self):
+        """The events file has sidecars of its own: unlinked alone, they are noticed too.
+
+        Without the watch on ``events.db-shm`` every thread kept its
+        connection and went on committing events into the unlinked
+        ``events.db-wal``, which no other process reads and a hard kill
+        loses.
+        """
+        task_id, _chat = th._add_task("before the unlink")
+        th._append_chat_event({"type": "response", "text": "before"}, task_id=task_id)
+        th._flush_chat_events()
+        db_path = th._DB_PATH
+        events_path = Path(db_files.events_db_path(db_path))
+        attached = th._attached_shm[str(db_path)]
+        assert not th._sidecars_orphaned(str(db_path), attached[0], attached)
+
+        _unlink_sidecars(events_path)
+
+        assert th._sidecars_orphaned(str(db_path), attached[0], attached)
+        th._append_chat_event({"type": "response", "text": "after"}, task_id=task_id)
+        th._flush_chat_events()
+        _task_id, exc = self._add_in_thread("after the unlink, new thread")
+        assert exc is None, f"new connection failed: {exc!r}"
+        assert os.path.exists(str(events_path) + "-shm")
+        assert _external_count(events_path, "events") == 2
+        assert _external_count(db_path) == 2
+
     def test_replaced_sidecars_from_another_process_are_adopted(self):
         """Sidecars unlinked AND recreated by another process are detected.
 
@@ -188,12 +205,7 @@ class TestWalSidecarOrphanRecovery:
         # Another process opens the database: it recreates -wal/-shm
         # (and, being cut off from this process's WAL, may not even see
         # the schema yet — exactly the stale view the bug produced).
-        subprocess.run(
-            [sys.executable, "-c",
-             f"import sqlite3; sqlite3.connect({str(db_path)!r})"
-             ".execute('PRAGMA journal_mode').fetchone()"],
-            check=True, timeout=60,
-        )
+        _recreate_sidecars_in_another_process(db_path)
         assert os.path.exists(str(db_path) + "-shm")
         _task_id, exc = self._add_in_thread("new thread after replacement")
         assert exc is None, f"new connection failed: {exc!r}"
@@ -215,12 +227,7 @@ class TestWalSidecarOrphanRecovery:
         th._add_task("seed")
         db_path = th._DB_PATH
         _unlink_sidecars(db_path)
-        subprocess.run(
-            [sys.executable, "-c",
-             f"import sqlite3; sqlite3.connect({str(db_path)!r})"
-             ".execute('PRAGMA journal_mode').fetchone()"],
-            check=True, timeout=60,
-        )
+        _recreate_sidecars_in_another_process(db_path)
         attached = th._attached_shm.get(str(db_path))
         assert attached is not None
         db_id = attached[0]
@@ -281,22 +288,19 @@ class TestWalSidecarOrphanRecovery:
     def test_plain_sqlite_reproduces_the_failure_mode(self):
         """Document the raw SQLite behaviour the fix is built around."""
         path = os.path.join(self.tmpdir, "raw.db")
-        c1 = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        c1.execute("PRAGMA journal_mode=WAL")
-        c1.execute("CREATE TABLE t(x)")
-        c1.execute("INSERT INTO t VALUES (1)")
-        os.unlink(path + "-wal")
-        os.unlink(path + "-shm")
-        c1.execute("INSERT INTO t VALUES (2)")  # old connection still works
-        c2 = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        try:
-            c2.execute("PRAGMA journal_mode=WAL")
-            c2.execute("SELECT count(*) FROM t").fetchone()
-        except sqlite3.OperationalError as exc:
-            assert "disk I/O error" in str(exc)
-            assert exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_IOERR
-        else:
-            raise AssertionError("expected SQLITE_IOERR on the new connection")
-        finally:
-            c2.close()
-            c1.close()
+        with closing(sqlite3.connect(path, isolation_level=None)) as c1:
+            c1.execute("PRAGMA journal_mode=WAL")
+            c1.execute("CREATE TABLE t(x)")
+            c1.execute("INSERT INTO t VALUES (1)")
+            os.unlink(path + "-wal")
+            os.unlink(path + "-shm")
+            c1.execute("INSERT INTO t VALUES (2)")  # old connection still works
+            with closing(sqlite3.connect(path, isolation_level=None)) as c2:
+                try:
+                    c2.execute("PRAGMA journal_mode=WAL")
+                    c2.execute("SELECT count(*) FROM t").fetchone()
+                except sqlite3.OperationalError as exc:
+                    assert "disk I/O error" in str(exc)
+                    assert exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_IOERR
+                else:
+                    raise AssertionError("expected SQLITE_IOERR on the new connection")

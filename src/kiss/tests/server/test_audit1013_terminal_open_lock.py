@@ -31,6 +31,7 @@ import os
 import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +39,9 @@ import pytest
 
 from kiss.core.processes import find_bash
 from kiss.server.terminal_tab import TerminalService
+from kiss.tests.conftest import wait_for
 from kiss.tests.server.pause import Pause
-from kiss.tests.server.test_terminal_tab_service import ConnPrinter, session_count
+from kiss.tests.server.test_terminal_tab_service import ConnPrinter, own_history, session_count
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="terminal tabs need a pty",
@@ -53,13 +55,14 @@ def bash_shell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     The name makes the service write its ``bashrc`` start-up file under
     ``$KISS_HOME/terminal`` on every spawn; the wrapper itself runs bash
     without any dotfile (it drops the ``--rcfile`` the service passes,
-    so the content of that file never matters).
+    so the content of that file never matters), with a home and history
+    of its own (``own_history``).
     """
     bash = find_bash()
     assert bash, "the terminal tests need bash on PATH"
     wrapper = tmp_path / "shell" / "bash"
     wrapper.parent.mkdir()
-    wrapper.write_text(f'#!/bin/sh\nexec "{bash}" --noprofile --norc\n')
+    wrapper.write_text(f'#!/bin/sh\n{own_history(tmp_path)}exec "{bash}" --noprofile --norc\n')
     wrapper.chmod(0o755)
     monkeypatch.setenv("SHELL", str(wrapper))
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "home"))
@@ -95,6 +98,18 @@ def _open_in_thread(svc: TerminalService, tab_id: str, conn_id: str, cwd: Path) 
     return thread
 
 
+def _has_openings(svc: TerminalService, count: int) -> bool:
+    with svc._lock:
+        return len(svc._openings) == count
+
+
+def wait_for_openings(svc: TerminalService, count: int) -> None:
+    """Wait until *count* opens are registered with *svc* (pending: waiting or forking)."""
+    assert wait_for(partial(_has_openings, svc, count), 10.0), (
+        f"{count} opens were expected to be pending"
+    )
+
+
 def _shells_in(cwd: Path) -> list[int]:
     """Return the pids of this process's live children whose cwd is *cwd*."""
     me = os.getpid()
@@ -103,9 +118,10 @@ def _shells_in(cwd: Path) -> list[int]:
         if not entry.isdigit():
             continue
         try:
-            with open(f"/proc/{entry}/stat", encoding="ascii") as handle:
-                fields = handle.read().rsplit(")", 1)[1].split()
-            if int(fields[1]) != me or fields[0] == "Z":
+            # Bytes: a process name (in parentheses) is any bytes, not ASCII.
+            with open(f"/proc/{entry}/stat", "rb") as handle:
+                fields = handle.read().rsplit(b")", 1)[1].split()
+            if int(fields[1]) != me or fields[0] == b"Z":
                 continue
             if os.readlink(f"/proc/{entry}/cwd") == str(cwd):
                 found.append(int(entry))
@@ -146,8 +162,8 @@ def test_input_on_another_tab_is_not_blocked_by_a_slow_spawn(
     opened = printer.of_type("terminalOpened", "conn-2")
     assert len(opened) == 1 and opened[0]["tab_id"] == "tab-b" and opened[0]["attached"] is False
     assert session_count(svc) == 2
-    svc.input("tab-b", "conn-2", "echo from-b\n")
-    printer.wait_for(lambda: "from-b" in printer.output("tab-b"), timeout=5.0)
+    svc.input("tab-b", "conn-2", "echo from-b-$((40+2))\n")
+    printer.wait_for(lambda: "from-b-42" in printer.output("tab-b"), timeout=5.0)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="inspects shells through /proc")
@@ -163,7 +179,7 @@ def test_concurrent_opens_of_one_tab_keep_a_single_shell(
         first = _open_in_thread(svc, "tab-r", "conn-1", work)
         assert spawn.paused.wait(10.0)
         second = _open_in_thread(svc, "tab-r", "conn-2", work)
-        time.sleep(0.3)
+        wait_for_openings(svc, 2)
         assert first.is_alive() and second.is_alive()
     first.join(10.0)
     second.join(10.0)
@@ -180,8 +196,8 @@ def test_concurrent_opens_of_one_tab_keep_a_single_shell(
     assert len(_shells_in(work)) == 1
     # The shell now belongs to the connection whose open came second (a re-attach).
     owner = [e["connId"] for e in opened if e["attached"]][0]
-    svc.input("tab-r", owner, "echo survivor\n")
-    printer.wait_for(lambda: "survivor" in printer.output("tab-r"), timeout=5.0)
+    svc.input("tab-r", owner, "echo survivor-$((40+2))\n")
+    printer.wait_for(lambda: "survivor-42" in printer.output("tab-r"), timeout=5.0)
     svc.close("tab-r")
     printer.wait_for(lambda: printer.of_type("terminalExit"), timeout=5.0)
     assert session_count(svc) == 0

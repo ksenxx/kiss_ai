@@ -162,7 +162,8 @@ class TestOutline:
         _code_file(tmp_path / "huge.py", functions=450, filler=1)
         out = tools.Read("huge.py")
         assert "... 51 more entries" in out
-        assert "\n400: " not in out  # only the first 400 entries are listed
+        # only the first 400 entries are listed: fn_399 (line 799), not fn_400 (line 801)
+        assert "\n799: def fn_399():\n" in out and "\n801: " not in out
 
     def test_markdown_outline_uses_headings(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

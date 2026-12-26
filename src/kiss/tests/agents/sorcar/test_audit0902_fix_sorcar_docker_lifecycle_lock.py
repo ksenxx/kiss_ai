@@ -22,10 +22,13 @@ with real threads; every container and directory is removed afterwards.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import os
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 
 import docker
 import pytest
@@ -39,11 +42,40 @@ from kiss.tests.agents.sorcar.docker_test_containers import (
     is_docker_available,
     remove_new_image_containers,
 )
+from kiss.tests.conftest import wait_for
 
 pytestmark = [
     pytest.mark.slow,
     pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not running"),
 ]
+
+
+def _swept_or_ended(shared: str, closer: threading.Thread) -> bool:
+    return os.path.exists(os.path.join(shared, "sweeping")) or not closer.is_alive()
+
+
+def _sweep_started(shared: str, closer: threading.Thread) -> bool:
+    """Whether the container's ``find`` marked *shared* within 60 s while *closer* ran."""
+    wait_for(functools.partial(_swept_or_ended, shared, closer), timeout=60)
+    return os.path.exists(os.path.join(shared, "sweeping"))
+
+
+def _locked_subdir(mgr: DockerManager, shared: str) -> str:
+    """A folder in *shared*, holding a file, that this process cannot list or empty.
+
+    Skips the test (after closing *mgr* and its shared folder) where mode
+    bits do not stop this process: root, or a system without POSIX modes.
+    """
+    locked = os.path.join(shared, "locked")
+    os.mkdir(locked)
+    with open(os.path.join(locked, "f"), "w", encoding="utf-8") as fh:
+        fh.write("x")
+    os.chmod(locked, 0o000)  # rmtree cannot list/remove the entry
+    if os.access(locked, os.R_OK | os.X_OK):
+        os.chmod(locked, 0o700)
+        mgr.close()
+        pytest.skip("this process enters a folder of any mode")
+    return locked
 
 
 @pytest.fixture
@@ -111,33 +143,45 @@ def test_concurrent_close_and_open_never_orphan(cleanup: set[str]) -> None:
     first = mgr.container
     assert first is not None
     barrier = threading.Barrier(2)
-    open_error: list[BaseException | None] = [None]
+    errors: dict[str, BaseException] = {}
 
     def closer() -> None:
-        barrier.wait(30)
-        mgr.close()
+        try:
+            barrier.wait(30)
+            mgr.close()
+        except BaseException as exc:  # noqa: BLE001
+            errors["close"] = exc
 
     def reopener() -> None:
-        barrier.wait(30)
         try:
+            barrier.wait(30)
             mgr.open()
         except BaseException as exc:  # noqa: BLE001
-            open_error[0] = exc
+            errors["open"] = exc
 
-    threads = [threading.Thread(target=closer), threading.Thread(target=reopener)]
+    threads = [
+        threading.Thread(target=closer, daemon=True),
+        threading.Thread(target=reopener, daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + 180
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    # A wedged lifecycle lock fails here, without a re-close that would wait on it.
+    assert not any(t.is_alive() for t in threads), "close() or open() never returned"
     try:
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=180)
+        assert "close" not in errors, errors
+        assert not isinstance(errors.get("open"), threading.BrokenBarrierError), errors
         alive = image_container_ids(client) - cleanup
-        if open_error[0] is None:
+        if "open" not in errors:
             # open ran after close: exactly the new container remains.
             assert mgr.container is not None
+            assert mgr.container.id != first.id, "the first container was never closed"
             assert alive == {mgr.container.id}
         else:
             # open ran before close and was refused; close removed the first.
-            assert isinstance(open_error[0], KISSError)
+            assert isinstance(errors["open"], KISSError), errors
             assert mgr.container is None
             assert alive == set()
     finally:
@@ -151,11 +195,7 @@ def test_failed_shared_dir_removal_is_retried_by_next_close(cleanup: set[str]) -
     mgr.open()
     shared = mgr.host_shared_path
     assert shared is not None
-    locked = os.path.join(shared, "locked")
-    os.mkdir(locked)
-    with open(os.path.join(locked, "f"), "w", encoding="utf-8") as fh:
-        fh.write("x")
-    os.chmod(locked, 0o000)  # rmtree cannot list/remove the entry
+    locked = _locked_subdir(mgr, shared)
     assert mgr.container is not None
     mgr.container.kill()  # already gone: the container cannot empty the volume itself
     try:
@@ -186,9 +226,7 @@ def test_close_retries_removal_of_a_tracked_leftover(cleanup: set[str]) -> None:
     mgr.open()
     shared = mgr.host_shared_path
     assert shared is not None
-    locked = os.path.join(shared, "locked")
-    os.mkdir(locked)
-    os.chmod(locked, 0o000)
+    locked = _locked_subdir(mgr, shared)
     assert mgr.container is not None
     mgr.container.kill()  # already gone: the container cannot empty the volume itself
     try:
@@ -235,13 +273,15 @@ def test_close_sweeps_root_owned_files_whatever_the_sweep_takes(
     if case == "outlasting":
         closer = threading.Thread(target=mgr.close, daemon=True)
         closer.start()
-        while not os.path.exists(os.path.join(shared, "sweeping")):
+        try:
+            assert _sweep_started(shared, closer), "close() never started its sweep"
             assert closer.is_alive(), "close() returned without sweeping"
-            closer.join(0.1)
-        closer.join(_SWEEP_TIMEOUT_S + 5)
-        assert closer.is_alive(), "close() gave up on a sweep that was at work"
-        owned.exec_run(["touch", "/tmp/gate"])
-        closer.join(60)
+            closer.join(_SWEEP_TIMEOUT_S + 5)
+            assert closer.is_alive(), "close() gave up on a sweep that was at work"
+        finally:
+            # Opened whatever happened above: the gated ``find`` must not poll for good.
+            owned.exec_run(["touch", "/tmp/gate"])
+            closer.join(60)
         assert not closer.is_alive(), "close() did not end with its sweep"
     else:
         call = tool_interrupt.new_tool_call("close")
@@ -293,9 +333,9 @@ def test_close_gives_up_on_a_sweep_whose_stream_fell_silent(cleanup: set[str], c
     closer = threading.Thread(target=mgr.close, daemon=True)
     started = time.monotonic()
     closer.start()
-    while case != "unobserved" and not os.path.exists(os.path.join(shared, "sweeping")):
+    if case != "unobserved":
+        assert _sweep_started(shared, closer), "close() never started its sweep"
         assert closer.is_alive(), "close() returned without sweeping"
-        closer.join(0.1)
     if case == "frozen":
         owned.pause()
     closer.join(_SWEEP_TIMEOUT_S + 60)
@@ -311,10 +351,18 @@ def test_close_gives_up_on_a_sweep_whose_stream_fell_silent(cleanup: set[str], c
 def test_close_removes_the_anonymous_volumes_of_its_container(cleanup: set[str]) -> None:
     """A volume the daemon made for an image's ``VOLUME`` goes with the container."""
     client = docker.from_env()
-    image = f"kiss-test-volume:pid{os.getpid()}"
-    seed = client.containers.create(IMAGE)
-    seed.commit(*image.split(":"), changes=["VOLUME /data"])
-    seed.remove()
+    with contextlib.ExitStack() as undo:
+        undo.callback(client.close)
+        seed = client.containers.create(IMAGE)
+        undo.callback(seed.remove, force=True)
+        image = seed.commit(changes=["VOLUME /data"]).id or ""
+        undo.callback(client.images.remove, image, force=True)
+        names, left = _anonymous_volumes_left_by_close(client, image)
+    assert names and not left, f"anonymous volumes left by close(): {left}"
+
+
+def _anonymous_volumes_left_by_close(client: docker.DockerClient, image: str) -> tuple[list, list]:
+    """The names of the anonymous volumes of a container of *image*, and those its close() left."""
     mgr = DockerManager(image, mount_shared_volume=False)
     try:
         mgr.open()
@@ -327,14 +375,13 @@ def test_close_removes_the_anonymous_volumes_of_its_container(cleanup: set[str])
             volume.remove()
     finally:
         mgr.close()
-        client.images.remove(image)
-    assert names and not left, f"anonymous volumes left by close(): {left}"
+    return names, left
 
 
-def test_remove_shared_dir_when_already_absent_clears_field() -> None:
+def test_remove_shared_dir_when_already_absent_clears_field(tmp_path: Path) -> None:
     """A tracked directory that vanished externally is simply forgotten."""
     mgr = DockerManager(IMAGE)
-    mgr.host_shared_path = os.path.join("/nonexistent", "audit0902-fix")
+    mgr.host_shared_path = str(tmp_path / "never-created")
     mgr._remove_shared_volume_dir()
     assert mgr.host_shared_path is None
     mgr._remove_shared_volume_dir()  # no path: no-op

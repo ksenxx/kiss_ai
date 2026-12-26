@@ -37,9 +37,9 @@ import builtins
 import dis
 import sys
 import threading
-import time
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from types import CodeType, FrameType
 from typing import Any
@@ -58,6 +58,7 @@ from kiss.core.tool_interrupt import (
     register_tool_call,
     unregister_tool_call,
 )
+from kiss.tests.conftest import wait_for
 
 _PICKER_SEA = """
 import builtins
@@ -180,11 +181,26 @@ _GATE_CODE = sea_settings._executing.__wrapped__.__code__  # type: ignore[attr-d
 
 
 def _wait_until(done: Callable[..., bool], *args: Any) -> None:
-    """Poll ``done(*args)`` every 10 ms for up to 10 s; fail when it never holds."""
-    deadline = time.monotonic() + 10
-    while not done(*args):
-        assert time.monotonic() < deadline, f"{done.__name__}{args} never held"
-        time.sleep(0.01)
+    """Poll ``done(*args)`` for up to 10 s; fail when it never holds."""
+    assert wait_for(partial(done, *args), 10), f"{done.__name__}{args} never held"
+
+
+def _release_gates(gates: list[threading.Event], threads: list[threading.Thread]) -> None:
+    """Open *gates*, join every started thread of *threads*, then drop the builtins gates.
+
+    The SEA scripts read the ``builtins._sweep1030_*`` names, so they are
+    removed only once no loader of this test can still reach them (a
+    later test installs its own events under the same names).
+    """
+    for gate in gates:
+        gate.set()
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join(10)
+    alive = [thread.name for thread in threads if thread.is_alive()]
+    assert not alive, f"loader threads never ended: {alive}"
+    for name in ("gate", "parked", "inner_gate", "inner_parked"):
+        builtins.__dict__.pop(f"_sweep1030_{name}", None)
 
 
 def _injected(outcome: dict[str, Any]) -> bool:
@@ -251,8 +267,7 @@ def test_per_tool_stop_in_sea_init_escapes_and_keeps_the_picker(tmp_path: Path) 
         # Nothing was cached for the file: the next lookup instantiates it and finds the model.
         assert sea_commands._registers_as_model(path) is True
     finally:
-        gate.set()
-        del builtins._sweep1030_gate, builtins._sweep1030_parked  # type: ignore[attr-defined]
+        _release_gates([gate], [thread])
 
 
 @pytest.mark.parametrize("stopping", [True, False])
@@ -318,9 +333,10 @@ def _claim_boundary_offset() -> int:
     """
     instructions = list(dis.get_instructions(_GATE_CODE))
     first_yield = next(i for i, ins in enumerate(instructions) if ins.opname == "YIELD_VALUE")
+    preceding: Iterator[dis.Instruction] = reversed(instructions[:first_yield])
     return next(
         ins.offset
-        for ins in reversed(instructions[:first_yield])
+        for ins in preceding
         if ins.opname.startswith("STORE_FAST") and "depth" in ins.argval
     )
 
@@ -442,8 +458,7 @@ def test_thread_executing_the_file_keeps_its_claim(tmp_path: Path) -> None:
         assert first == second == {"loaded": True}
         assert module_name not in sea_settings._EXECUTING_OWNER
     finally:
-        gate.set()
-        del builtins._sweep1030_gate, builtins._sweep1030_parked  # type: ignore[attr-defined]
+        _release_gates([gate], [owner, loader])
 
 
 class _StopBeforeBytecode:
@@ -579,10 +594,7 @@ def _claim_stopped(tmp_path: Path, target: int) -> bool:
             "was refused as a circular import"
         )
     finally:
-        inner_gate.set()
-        gate.set()
-        for name in ("gate", "parked", "inner_gate", "inner_parked"):
-            builtins.__dict__.pop(f"_sweep1030_{name}", None)
+        _release_gates([inner_gate, gate], [owner, waiter])
     return stop.injected
 
 

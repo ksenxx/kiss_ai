@@ -278,6 +278,15 @@ class TestCheckActiveTasksScript(IsolatedAsyncioTestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("1 in-flight task", result.stderr)
             self.assertEqual(result.stdout, "")
+            # A count that is no non-negative integer is no idle answer.
+            for count in (b"false", b"true", b"-1", b'"0"'):
+                handler = _one_shot_handler(
+                    [b'{"type":"activeTasksResponse","count":%s,"tabs":[]}\n' % count],
+                )
+                async with fake_daemon(scratch, handler) as endpoint_file:
+                    result = await asyncio.to_thread(_run_helper, endpoint_file, 5.0, True)
+                self.assertEqual(result.returncode, 1, (count, result.stderr))
+                self.assertIn("refusing to kill", result.stderr)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 

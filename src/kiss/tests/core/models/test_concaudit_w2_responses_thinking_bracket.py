@@ -19,9 +19,7 @@ Responses-API SSE to the real ``openai`` SDK and the real adapter.
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Generator
-from typing import Any
 
 import pytest
 
@@ -31,11 +29,11 @@ from kiss.tests.core.models.openai_sse_harness import (
     Request,
     ScriptedOpenAIServer,
     responses_event,
+    run_bounded,
 )
 
 _MODEL = "gpt-responses-bracket-under-test"
 _STALL_TIMEOUT = 5.0
-_DEADLINE = 30.0
 
 _REASONING_THEN_CUT = [
     responses_event(
@@ -73,26 +71,6 @@ def cut_server() -> Generator[ScriptedOpenAIServer]:
         yield server
 
 
-def _run_bounded(call: Any) -> BaseException | None:
-    """Run *call* on a daemon thread bounded by :data:`_DEADLINE`."""
-    outcome: list[BaseException | None] = []
-
-    def target() -> None:
-        try:
-            call()
-        except BaseException as exc:  # noqa: BLE001 — reported to the test
-            outcome.append(exc)
-        else:
-            outcome.append(None)
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    worker.join(_DEADLINE)
-    if worker.is_alive():
-        pytest.fail(f"turn still running after {_DEADLINE}s")
-    return outcome[0]
-
-
 def test_dropped_responses_stream_closes_thinking_bracket(
     cut_server: ScriptedOpenAIServer,
 ) -> None:
@@ -108,7 +86,7 @@ def test_dropped_responses_stream_closes_thinking_bracket(
     )
     model.initialize("Think, then answer.")
 
-    error = _run_bounded(model.generate)
+    [error] = run_bounded(model.generate)
 
     assert error is not None, "the cut stream should have failed the turn"
     assert not isinstance(error, (KeyboardInterrupt, TimeoutError)), error

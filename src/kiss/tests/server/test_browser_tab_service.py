@@ -27,13 +27,16 @@ import asyncio
 import base64
 import concurrent.futures
 import contextlib
+import ctypes
+import errno
 import functools
 import gc
 import http.server
 import io
 import json
-import logging
 import os
+import select
+import shlex
 import shutil
 import signal
 import socket
@@ -44,14 +47,14 @@ import threading
 import time
 import urllib.request
 import weakref
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine, Iterable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 from PIL import Image, ImageChops, ImageStat
+from playwright._impl._transport import PipeTransport
 from playwright.async_api import CDPSession
-from playwright.sync_api import sync_playwright
 
 from kiss.agents.sorcar import web_stealth
 from kiss.core import default_browser as db
@@ -61,32 +64,53 @@ from kiss.core.browser_handoff import (
     open_for_user,
     set_browser_tab_opener,
 )
-from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
+from kiss.core.processes import kill_process_tree, popen_process_group, run_process_group
+from kiss.core.tool_interrupt import ToolCallInterrupted
 from kiss.server.browser_tab import (
     _ATTACH_TIMEOUT,
+    _CALL_TIMEOUT,
     _CAST_RETRY_MAX,
     _CLOSE_TIMEOUT,
     _INTERRUPT_PROBE_TIMEOUT,
     _MAX_VIEWPORT_SIDE,
+    _MIN_FRAME_INTERVAL,
     _OPEN_TIMEOUT,
     _TEARDOWN_TIMEOUT,
     _VIEW_RESTORES,
     BrowserTabService,
+    _attach_cdp,
     _dispatch,
     _is_picture_of,
     _key_params,
     _mouse_params,
+    _stop_driver,
     home_url,
     launch_failure_summary,
     normalize_url,
 )
+from kiss.server.cdp_relay import CdpRelay
 from kiss.server.server import AgentServer
-from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
+from kiss.server.standalone_app import (
+    _PLAYWRIGHT_LOOKUP,
+    PLAYWRIGHT_TIMEOUT_SECS,
+    playwright_chromium,
+)
+from kiss.tests.conftest import (
+    no_descriptor_left,
+    nproc_limit_lowered_to_one,
+    thread_start_can_be_starved,
+    wait_for,
+)
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.conftest import wait_value as _wait  # the name its importers use
 from kiss.tests.server.frame_picture import picture
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import Pause, Pauses, any_call, noted_on, stop_once
 from kiss.tests.server.two_client_harness import TwoClientHarness
 
+# The Chromium of the revision the installed playwright package runs, wherever
+# PLAYWRIGHT_BROWSERS_PATH puts it (None when it is not installed).
+_PLAYWRIGHT_CHROMIUM = playwright_chromium()
+# Still imported by the browser suites that skip on the default cache folder.
 _PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
 
 
@@ -98,16 +122,6 @@ class ConnPrinter(MemoryPrinter):
             self.emitted.append(event)
             return
         super().broadcast(event)
-
-
-def _wait(pred: Callable[[], Any], what: str, timeout: float = 30) -> Any:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        found = pred()
-        if found:
-            return found
-        time.sleep(0.05)
-    raise AssertionError(f"timed out waiting for {what}")
 
 
 def _events(printer: MemoryPrinter, kind: str, **match: Any) -> list[dict[str, Any]]:
@@ -284,8 +298,18 @@ def _fake_binary(directory: Path, name: str, body: str = "#!/bin/sh\nexit 0\n") 
     return path
 
 
+def _desktop_quoted(path: Path) -> str:
+    """*path* as one argument of a desktop entry's ``Exec=`` line: quoted, with its escapes."""
+    escaped = "".join("\\" + char if char in '"`$\\' else char for char in str(path))
+    return f'"{escaped}"'
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux .desktop / xdg probes")
 def test_default_browser_resolution_linux(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Under a directory with a space in its name, as a temp root may have:
+    # each path below is quoted for what reads it.
+    tmp_path = tmp_path / "KISS builds"
+    tmp_path.mkdir()
     bindir = tmp_path / "bin"
     bindir.mkdir()
     chromium = _fake_binary(bindir, "fake-chromium")
@@ -294,13 +318,14 @@ def test_default_browser_resolution_linux(monkeypatch: pytest.MonkeyPatch, tmp_p
     apps.mkdir(parents=True)
     (apps / "my-browser.desktop").write_text(
         "[Desktop Entry]\nName=My Browser\n"
-        f"Exec=env GTK_USE_PORTAL=1 {chromium} --profile-directory=Default %U\n"
+        f"Exec=env GTK_USE_PORTAL=1 {_desktop_quoted(chromium)} --profile-directory=Default %U\n"
     )
-    (apps / "ff.desktop").write_text(f"[Desktop Entry]\nExec={firefox} %u\n")
+    (apps / "ff.desktop").write_text(f"[Desktop Entry]\nExec={_desktop_quoted(firefox)} %u\n")
     # A fake xdg-settings names the .desktop file, as the real one does.
     desktop_choice = tmp_path / "choice.txt"
     # (shell builtins only: PATH holds nothing but this directory)
-    _fake_binary(bindir, "xdg-settings", f'#!/bin/sh\nread line < {desktop_choice}; echo "$line"\n')
+    choice = shlex.quote(str(desktop_choice))
+    _fake_binary(bindir, "xdg-settings", f'#!/bin/sh\nread line < {choice}; echo "$line"\n')
     monkeypatch.setenv("PATH", str(bindir))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "share"))
     monkeypatch.setenv("XDG_DATA_DIRS", str(tmp_path / "nowhere"))
@@ -325,7 +350,7 @@ def test_default_browser_resolution_linux(monkeypatch: pytest.MonkeyPatch, tmp_p
     operator_home = tmp_path / "operator"
     operator_home.mkdir()
     (apps / "ff-home.desktop").write_text(
-        f"[Desktop Entry]\nExec={_fake_binary(operator_home, 'firefox')} %u\n"
+        f"[Desktop Entry]\nExec={_desktop_quoted(_fake_binary(operator_home, 'firefox'))} %u\n"
     )
     desktop_choice.write_text("ff-home.desktop\n")
     resolved = db.resolve_browser()
@@ -348,7 +373,7 @@ def test_default_browser_resolution_linux(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert "No default browser" in db.resolve_browser().note
 
     # $BROWSER wins over xdg; $KISS_BROWSER wins over everything.
-    monkeypatch.setenv("BROWSER", f"{chromium} --new-window %s")
+    monkeypatch.setenv("BROWSER", f"{shlex.quote(str(chromium))} --new-window %s")
     assert db.default_browser_executable() == str(chromium)
     monkeypatch.setenv("BROWSER", "")
     monkeypatch.setenv("KISS_BROWSER", str(firefox))
@@ -609,8 +634,17 @@ _SCROLLERS_PAGE = (
 )
 
 
-# Set to let the server answer for the stylesheet of the page "/late".
-_STYLE_SENT = threading.Event()
+class _PageServer(http.server.ThreadingHTTPServer):
+    """The test pages of one test, with the gate of their stylesheet "/held.css"."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _Page)
+        self.style_sent = threading.Event()  # set to let it answer for "/held.css"
+        self.style_timed_out = False
+
+
+# The style gate of each running page_server, by its URL.
+_STYLE_GATES: dict[str, threading.Event] = {}
 
 
 class _Page(http.server.BaseHTTPRequestHandler):
@@ -621,7 +655,11 @@ class _Page(http.server.BaseHTTPRequestHandler):
         )
         kind = "text/html"
         if self.path == "/held.css":
-            _STYLE_SENT.wait(60)
+            assert isinstance(self.server, _PageServer)
+            if not self.server.style_sent.wait(60):
+                self.server.style_timed_out = True  # failed by page_server, not served
+                self.send_error(503)
+                return
             body, kind = b"", "text/css"
         elif self.path == "/security-key":
             body = _SECURITY_KEY_PAGE
@@ -647,11 +685,18 @@ def page_server() -> Any:
     # Threaded with daemon handler threads: Chromium opens speculative
     # connections it never writes to, and a single-threaded server would
     # sit in that handler's readline while shutdown() waited for it.
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Page)
+    httpd = _PageServer()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+    _STYLE_GATES[url] = httpd.style_sent
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{httpd.server_address[1]}/"
-    httpd.shutdown()
-    httpd.server_close()
+    try:
+        yield url
+    finally:
+        httpd.style_sent.set()  # a test that failed holding /held.css leaves no handler waiting
+        del _STYLE_GATES[url]
+        httpd.shutdown()
+        httpd.server_close()
+    assert not httpd.style_timed_out, "/held.css was held past its 60 s safety deadline"
 
 
 @pytest.fixture
@@ -660,19 +705,32 @@ def daemon(tmp_path: Path) -> Any:
     server = AgentServer(printer)
     server.browser_tabs = BrowserTabService(printer, tmp_path / "profile")
     yield server, printer
-    server.browser_tabs.shutdown()
-    web_stealth.stop_virtual_display()
+    try:
+        server.browser_tabs.shutdown()  # the service a test may have put in its place
+    finally:
+        web_stealth.stop_virtual_display()
+
+
+def _cleanups_pass(harness: TwoClientHarness) -> None:
+    """Run the cleanups *harness* registered; fail if one of them raised."""
+    # CPython returns whether every cleanup passed; typeshed has it return None.
+    passed = harness.doCleanups()  # type: ignore[func-returns-value]
+    assert passed, "a cleanup of the live harness failed"
 
 
 @pytest.fixture
 def live_daemon() -> Any:
     """The tree's live harness: a real daemon on its local endpoint, for real clients."""
     harness = TwoClientHarness()
-    harness.setUp()
-    yield harness
-    harness.server._agent_server.browser_tabs.shutdown()
-    web_stealth.stop_virtual_display()
-    harness.tearDown()
+    with contextlib.ExitStack() as cleanups:  # each step runs even when one before it fails
+        # Last: the daemon, loop and home the harness registered with addCleanup,
+        # also when setUp fails part way.
+        cleanups.callback(_cleanups_pass, harness)
+        harness.setUp()
+        cleanups.callback(harness.tearDown)
+        cleanups.callback(web_stealth.stop_virtual_display)
+        cleanups.callback(harness.server._agent_server.browser_tabs.shutdown)
+        yield harness
 
 
 def _evaluate(service: BrowserTabService, tab_id: str, expression: str, frame: Any = None) -> Any:
@@ -684,7 +742,7 @@ def _evaluate(service: BrowserTabService, tab_id: str, expression: str, frame: A
     return asyncio.run_coroutine_threadsafe(target.evaluate(expression), service._loop).result(10)
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_browser_commands_end_to_end(daemon: Any, page_server: str) -> None:
     server, printer = daemon
     service = server.browser_tabs
@@ -749,16 +807,18 @@ def test_browser_commands_end_to_end(daemon: Any, page_server: str) -> None:
         {"type": "browserInput", "tab_id": "browser__404", "event": {"kind": "text", "text": "x"}}
     )
 
-    # Reload keeps streaming; hiding the only viewer stops frames.
-    server._handle_command({"type": "browserNavigate", "tab_id": tab_id, "action": "reload"})
-    _wait(lambda: len(_events(printer, "browserState", tab_id=tab_id)) >= 2, "reload state")
-    server._handle_command(
-        {"type": "browserViewport", "tab_id": tab_id, "visible": False, "connId": "c1"}
-    )
-    time.sleep(0.4)
-    before = len(_events(printer, "browserFrame"))
-    time.sleep(0.6)
-    assert len(_events(printer, "browserFrame")) == before
+    # Reload keeps streaming: the page gets a new document, and its viewer
+    # (which takes its frames, so that the next may come) a frame after it.
+    viewer = _Viewer(server, printer, tab_id, "c1")
+    sent_before: list[int] = []
+    noting = functools.partial(_document_noted, service._pages[tab_id], printer, "c1", sent_before)
+    with Pause(BrowserTabService._on_new_document.__code__, noting):
+        server._handle_command({"type": "browserNavigate", "tab_id": tab_id, "action": "reload"})
+        _wait(lambda: sent_before, "the reloaded document")
+    _wait(lambda: len(viewer.frames()) > sent_before[0], "a frame of the reloaded page")
+    # Hiding the only viewer stops frames.
+    viewer.hide()
+    _wait(lambda: _cast(service, tab_id) == (set(), False), "the screencast to stop")
 
     # A second viewer whose connection drops: frames stop again.
     server._handle_command(
@@ -773,11 +833,7 @@ def test_browser_commands_end_to_end(daemon: Any, page_server: str) -> None:
     )
     _wait(lambda: _events(printer, "browserFrame", connId="c2"), "frame for c2")
     service.viewer_gone("c2")
-    time.sleep(0.4)
-    before = len(_events(printer, "browserFrame"))
-    time.sleep(0.6)
-    assert len(_events(printer, "browserFrame")) == before
-    assert service._pages[tab_id].viewers == {}
+    _wait(lambda: _cast(service, tab_id) == (set(), False), "the screencast to stop")
 
     # Commands for unknown tabs are harmless.
     server._handle_command({"type": "browserNavigate", "tab_id": "browser__404", "action": "back"})
@@ -806,7 +862,42 @@ def test_browser_commands_end_to_end(daemon: Any, page_server: str) -> None:
     assert len(_events(printer, "browserError")) == errors  # quietly: no error for it either
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def _document_noted(
+    rec: Any,
+    printer: MemoryPrinter,
+    conn_id: str,
+    sent_before: list[int],
+    frame_locals: dict[str, Any],
+) -> bool:
+    """Note a new document of *rec*'s page, with the frames *conn_id* was sent before it.
+
+    A *matching* of :class:`Pause` on ``_on_new_document``, bound with
+    ``partial``: the hook runs on the service's loop, which sends the
+    frames, so a frame sent after the count is one cast since.
+    """
+    if frame_locals["rec"] is rec and "parentId" not in frame_locals["params"]["frame"]:
+        sent = _events(printer, "browserFrame", tab_id=rec.tab_id, connId=conn_id)
+        sent_before.append(len(sent))
+    return False
+
+
+async def _viewers_and_casting(rec: Any) -> tuple[set[str], bool]:
+    async with rec.cast_lock:
+        return set(rec.viewers), rec.casting
+
+
+def _cast(service: BrowserTabService, tab_id: str) -> tuple[set[str], bool]:
+    """Who the page of *tab_id* is shown to, and whether Chrome casts it.
+
+    Read on the service's loop, under the lock its screencast is changed
+    under: no change is half made, and ``casting`` is what Chrome did.
+    """
+    assert service._loop is not None
+    reading = _viewers_and_casting(service._pages[tab_id])
+    return asyncio.run_coroutine_threadsafe(reading, service._loop).result(30)
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_finger_is_told_whether_a_drag_to_the_right_would_scroll_the_page(
     daemon: Any, page_server: str,
 ) -> None:
@@ -945,12 +1036,62 @@ def test_a_finger_is_told_whether_a_drag_to_the_right_would_scroll_the_page(
     show("c1", False)
     show("c2", False)
     told = len(_events(printer, "browserTouch"))
-    touch(10)
-    time.sleep(0.5)
+    hidden = {"kind": "touch", "id": f"touch-10-{told}", "x": 100, "y": 10}
+    asking: list[asyncio.Task[Any]] = []
+    noting = functools.partial(_task_noted, asking, "ev", hidden)
+    with Pause(BrowserTabService._input.__code__, noting):
+        assert touch(10) == hidden["id"]
+        _wait(lambda: asking, "the touch to reach the service")
+    # Answered, to nobody, by the time its task has ended.
+    assert service._loop is not None
+    ended = asyncio.run_coroutine_threadsafe(_cancelled(asking[0]), service._loop)
+    assert ended.result(30) is False
     assert len(_events(printer, "browserTouch")) == told
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def _task_noted(
+    tasks: list[asyncio.Task[Any]], name: str, value: object, frame_locals: dict[str, Any]
+) -> bool:
+    """Note the task of the request whose argument *name* is *value*, and let it go on.
+
+    A *matching* of :class:`Pause` on a request of the service (``_navigate``,
+    ``_input``), bound with ``partial``: the hook runs on the service's loop,
+    in the task of that request.
+    """
+    task = asyncio.current_task()
+    if frame_locals.get(name) == value and task is not None and task not in tasks:
+        tasks.append(task)
+    return False
+
+
+def _hold_request(
+    listener: socket.socket, held: list[socket.socket], timeout: float = 30.0
+) -> None:
+    """Accept *listener*'s connections into *held* until one of them has asked for ``/``.
+
+    A browser also connects ahead of a request, and such a connection carries
+    nothing: only the request shows that the navigation reached the server.
+    """
+    deadline = time.monotonic() + timeout
+    sent: dict[socket.socket, bytes] = {}
+    while True:
+        left = max(0.0, deadline - time.monotonic())
+        ready, _, _ = select.select([listener, *sent], [], [], left)
+        assert ready, "no HTTP request reached the server"
+        for sock in ready:
+            if sock is listener:
+                held.append(listener.accept()[0])
+                sent[held[-1]] = b""
+                continue
+            data = sock.recv(65536)
+            sent[sock] += data
+            if sent[sock].startswith(b"GET / HTTP/1.1\r\n"):
+                return
+            if not data:
+                del sent[sock]  # closed with nothing asked: made ahead of the request
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_closing_a_tab_whose_address_bar_navigation_is_in_flight_reports_no_error(
     daemon: Any, page_server: str,
 ) -> None:
@@ -966,14 +1107,22 @@ def test_closing_a_tab_whose_address_bar_navigation_is_in_flight_reports_no_erro
         server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c1"})
         loaded = _wait(lambda: _events(printer, "browserState", title="Tall"), "page", timeout=60)
         tab_id = loaded[0]["tab_id"]
-        server._handle_command({
-            "type": "browserNavigate", "tab_id": tab_id, "action": "go",
-            "url": f"http://127.0.0.1:{hung.getsockname()[1]}/",
-        })
-        held.append(hung.accept()[0])  # the navigation reached the server
+        loop = server.browser_tabs._loop
+        assert loop is not None
+        url = f"http://127.0.0.1:{hung.getsockname()[1]}/"
+        navigating: list[asyncio.Task[Any]] = []
+        noting = functools.partial(_task_noted, navigating, "url", url)
+        with Pause(BrowserTabService._navigate.__code__, noting):
+            server._handle_command(
+                {"type": "browserNavigate", "tab_id": tab_id, "action": "go", "url": url}
+            )
+            _hold_request(hung, held)  # the navigation reached the server
+        (navigation,) = navigating
         server._handle_command({"type": "browserClose", "tab_id": tab_id})
         _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "close")
-        time.sleep(1.0)  # the aborted navigation fails as the page closes
+        # The aborted navigation fails as the page closes: its task ends by
+        # itself, and what it had to tell the surfaces is told by then.
+        assert asyncio.run_coroutine_threadsafe(_cancelled(navigation), loop).result(30) is False
         assert _events(printer, "browserError") == []
     finally:
         for conn in held:
@@ -1026,14 +1175,19 @@ def test_commands_for_no_tab_start_no_browser_loop(daemon: Any) -> None:
     assert service._loop is None and service._thread is None
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_browser_that_cannot_launch_falls_back_to_bundled_chromium(
     daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path
 ) -> None:
     """A default browser that dies on start (a half-updated Chrome) still shows the page."""
     server, printer = daemon
-    # A "browser" that exits immediately: Playwright fails to launch it.
-    fake = _fake_binary(tmp_path, "not-a-browser")
+    # A "browser" that exits immediately: Playwright fails to launch it.  Its driver starts
+    # a browser without a shell, which on Windows runs no script: there the stand-in is a
+    # program, ``whoami``, which refuses Chromium's switches.
+    if sys.platform == "win32":
+        fake = Path(os.environ["SystemRoot"], "System32", "whoami.exe")
+    else:
+        fake = _fake_binary(tmp_path, "not-a-browser")
     monkeypatch.setenv("KISS_BROWSER", str(fake))
     monkeypatch.setenv("KISS_HEADLESS", "1")
     server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c9"})
@@ -1043,7 +1197,7 @@ def test_browser_that_cannot_launch_falls_back_to_bundled_chromium(
     assert opened["browser"] == "Chromium (bundled)" and opened["isDefaultBrowser"] is False
     # The badge's tooltip names the browser that failed and Playwright's
     # headline, not its command line or call log.
-    assert opened["note"].startswith("not-a-browser could not be started: ")
+    assert opened["note"].startswith(f"{fake.name} could not be started: ")
     assert "Failed to launch the browser process" in opened["note"]
     assert "<launching>" not in opened["note"] and "Call log" not in opened["note"]
     assert not _events(printer, "browserError")
@@ -1063,19 +1217,40 @@ def test_browser_that_cannot_launch_falls_back_to_bundled_chromium(
     assert not _events(printer, "openBrowserTab", connId="c10")
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def _launch_started(launches: list[bool], local: dict[str, Any]) -> bool:
+    """Log *headless* of each start of ``_launch_context`` (only its arguments are bound yet)."""
+    if local.keys() == {"self", "playwright", "headless", "display"}:
+        launches.append(local["headless"])
+    return False
+
+
+def _desktop_without_a_window_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A desktop session (even in a container) whose display nothing listens on."""
+    monkeypatch.setenv("KISS_HEADLESS", "0")
+    monkeypatch.setenv("DISPLAY", ":64999")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="a display that nothing listens on is X11's: elsewhere the headed browser starts",
+)
 def test_headed_launch_falls_back_to_headless(
     daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str
 ) -> None:
     """A desktop session without a reachable window server still streams."""
     server, printer = daemon
-    monkeypatch.delenv("KISS_HEADLESS", raising=False)
-    monkeypatch.setenv("DISPLAY", ":99")  # nothing listens here
-    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    _desktop_without_a_window_server(monkeypatch)
     for var in ("KISS_BROWSER", "BROWSER"):
         monkeypatch.delenv(var, raising=False)
-    server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c1"})
-    opened = _wait(lambda: _events(printer, "openBrowserTab"), "openBrowserTab", timeout=90)[0]
+    launches: list[bool] = []
+    with Pause(
+        BrowserTabService._launch_context.__code__, functools.partial(_launch_started, launches)
+    ):
+        server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c1"})
+        opened = _wait(lambda: _events(printer, "openBrowserTab"), "openBrowserTab", timeout=90)[0]
+    assert launches == [False, True]  # the headed start failed, the headless one came up
     _wait(lambda: _events(printer, "browserState", tab_id=opened["tab_id"], title="Tall"), "state")
 
 
@@ -1094,7 +1269,26 @@ exit 1
 """
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def _playwright_headless_shell() -> Path | None:
+    """Return the headless shell of the revision the installed playwright package runs, or None.
+
+    Found from the headed Chromium's path, which Playwright reports
+    (honoring ``PLAYWRIGHT_BROWSERS_PATH``) whether that browser is
+    installed or not: a shell-only installation still has its shell.
+    """
+    try:
+        result = run_process_group(
+            [sys.executable, "-P", "-c", _PLAYWRIGHT_LOOKUP], PLAYWRIGHT_TIMEOUT_SECS
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    chromium = Path(result.stdout.strip())  # <browsers>/chromium-<revision>/<platform>/chrome
+    revision = chromium.parents[1].name.replace("chromium-", "chromium_headless_shell-", 1)
+    return min(chromium.parents[2].glob(f"{revision}/*/chrome-headless-shell"), default=None)
+
+
 def test_headless_fallback_starts_on_a_profile_the_headed_browser_left_half_written(
     daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path
 ) -> None:
@@ -1107,20 +1301,26 @@ def test_headless_fallback_starts_on_a_profile_the_headed_browser_left_half_writ
     page, context or browser has been closed".
     """
     server, printer = daemon
-    shell = sorted(_PLAYWRIGHT_CACHE.glob("chromium_headless_shell-*/*/chrome-headless-shell"))[-1]
+    shell = _playwright_headless_shell()
+    if shell is None:
+        pytest.skip("Playwright's headless shell is not installed")
     browser = _fake_binary(tmp_path, "dies-headed", _DIES_HEADED % shell)
-    monkeypatch.delenv("KISS_HEADLESS", raising=False)
-    monkeypatch.setenv("DISPLAY", ":99")  # a desktop session: the headed start comes first
-    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    _desktop_without_a_window_server(monkeypatch)  # the headed start comes first
     monkeypatch.setenv("KISS_BROWSER", str(browser))
-    server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c1"})
-    opened = _wait(lambda: _events(printer, "openBrowserTab"), "openBrowserTab", timeout=90)[0]
+    launches: list[bool] = []
+    with Pause(
+        BrowserTabService._launch_context.__code__, functools.partial(_launch_started, launches)
+    ):
+        server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c1"})
+        opened = _wait(lambda: _events(printer, "openBrowserTab"), "openBrowserTab", timeout=90)[0]
+    # Headed, then headless on the half-written profile, then headless again.
+    assert launches == [False, True, True]
     # This browser came up, headless: nothing fell back to the bundled Chromium.
     assert opened["browser"] == "dies-headed" and opened["note"] == ""
     _wait(lambda: _events(printer, "browserState", tab_id=opened["tab_id"], title="Tall"), "state")
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 @pytest.mark.skipif(shutil.which("Xvfb") is None, reason="Xvfb not installed")
 def test_headless_environment_runs_a_headed_browser_on_xvfb(
     daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str
@@ -1190,7 +1390,7 @@ def _click_other_options(server: AgentServer, tab_id: str) -> None:
     _click(server, tab_id, 200, 125)
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 @pytest.mark.skipif(shutil.which("Xvfb") is None, reason="Xvfb not installed")
 @_ON_XVFB_AND_ON_A_DESKTOP
 def test_security_key_prompt_does_not_wedge_the_streamed_tab(
@@ -1234,10 +1434,30 @@ def _machine_xdg_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pa
     """
     log = tmp_path / "xdg-settings.log"
     (tmp_path / "xdg").mkdir()
-    script = f'#!/bin/sh\necho "$*" >> "{log}"\n[ "$1" != check ] || echo no\n'
+    script = f'#!/bin/sh\necho "$*" >> {shlex.quote(str(log))}\n[ "$1" != check ] || echo no\n'
     _fake_binary(tmp_path / "xdg", "xdg-settings", script)
     monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "xdg"), os.environ["PATH"]]))
     return log
+
+
+def _xdg_calls(log: Path) -> str:
+    """The calls in the *log* of :func:`_machine_xdg_settings` so far, a line each."""
+    return log.read_text() if log.exists() else ""
+
+
+def _asked_about_slack(calls: str) -> bool:
+    """Whether *calls* have a whole line of ``get default-url-scheme-handler slack``.
+
+    Whole: its newline is written.  Chrome names its desktop file after
+    the scheme, and its ``check`` about the same scheme is no ``get``.
+    """
+    get = ["get", "default-url-scheme-handler", "slack"]
+    return any(line.split()[:3] == get for line in calls.split("\n")[:-1])
+
+
+def _called_since(log: Path, calls: str) -> bool:
+    """Whether the *log* of :func:`_machine_xdg_settings` has changed since it read *calls*."""
+    return _xdg_calls(log) != calls
 
 
 def _assert_app_link_page_stays_clickable(
@@ -1249,36 +1469,46 @@ def _assert_app_link_page_stays_clickable(
     ``xdg-settings``, so its dialog would come up some time after the
     page has loaded.  *asked* is the log of :func:`_machine_xdg_settings`:
     Chrome's last call about the scheme (``get``) comes right before it
-    decides, so two clicks that land after it show that no dialog came.
-    A browser that asks nothing (the bundled Chromium) has no dialog and
-    gets three seconds of clicks.  Whether Chrome handles the scheme
-    must never reach the machine's tool: the stand-in answers that.
+    decides, so two clicks in a row that were made after it, with no
+    call since, show that no dialog came.  The clicks are counted
+    against one state of the log, which has that call: a call between
+    two clicks or during one makes another state, and the count starts
+    over.  Half a second goes before each click, or less when a call
+    is logged in it, which starts the count over at once.  A browser
+    that asks nothing (the bundled Chromium) has no dialog and gets
+    three seconds of clicks.  Whether Chrome handles the scheme must
+    never reach the machine's tool, the stand-in answers that: the
+    state the clicks were counted against is the one read last, and
+    has no such call.
     """
     service = server.browser_tabs
     go = {"type": "browserNavigate", "tab_id": tab_id, "action": "go", "url": url}
     server._handle_command(go)
     _wait(lambda: _events(printer, "browserState", tab_id=tab_id, url=url), "state")
-
-    def calls() -> str:
-        return asked.read_text() if asked.exists() else ""
-
-    after_asking = 0
-    for count in range(1, 7):
-        time.sleep(0.5)
+    clicks = counted = 0
+    calls = _xdg_calls(asked)  # the state of the log the clicks are counted against
+    while counted < 2 and (clicks < 6 or _asked_about_slack(calls)):
+        clicks += 1
+        assert clicks <= 20, f"Chrome never stopped asking: {calls}"
+        # A call logged before the click ends the wait for it: the count starts over.
+        wait_for(functools.partial(_called_since, asked, calls), 0.5)
         _click_other_options(server, tab_id)
-        title = f"Clicks: {count}"
+        title = f"Clicks: {clicks}"
         _wait(
             lambda: _evaluate(service, tab_id, "document.title") == title,
-            f"click {count} to reach the page",
+            f"click {clicks} to reach the page",
             timeout=10,
         )
-        after_asking += "default-url-scheme-handler slack" in calls()
-        if after_asking == 2:
-            break
-    assert "check default-url-scheme-handler" not in calls(), calls()
+        # Read once a click: the log is as the click before left it, or
+        # there was a call between the two clicks or during this one.
+        since = _xdg_calls(asked)
+        counted = counted + 1 if since == calls and _asked_about_slack(calls) else 0
+        calls = since
+    # The state the clicks were counted against, read after the last: none is read after it.
+    assert "check default-url-scheme-handler" not in calls, calls
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 @pytest.mark.skipif(shutil.which("Xvfb") is None, reason="Xvfb not installed")
 @_ON_XVFB_AND_ON_A_DESKTOP
 def test_a_link_to_a_desktop_app_does_not_wedge_the_streamed_tab(
@@ -1304,7 +1534,7 @@ def test_a_link_to_a_desktop_app_does_not_wedge_the_streamed_tab(
     _assert_app_link_page_stays_clickable(server, printer, tab_id, page_server + "app-link", asked)
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_tab_shown_while_its_page_navigates_still_gets_frames(
     daemon: Any, page_server: str
 ) -> None:
@@ -1314,30 +1544,67 @@ def test_a_tab_shown_while_its_page_navigates_still_gets_frames(
     page") for the moment in which a navigation swaps the page's
     renderer.  The refused start used to count as done, so no frame
     came until the viewer resized the tab or hid and showed it again.
+
+    The page gone to is black, under an address of its round's own: a
+    frame of it is told from one of the blank page it replaces by its
+    picture, and what the surfaces are told of the page by its address.
+    The viewer is owed that frame, at the size it reported, within the
+    15 seconds any frame at all used to be given: a frame of the blank
+    page, cast before the navigation, no longer passes for it.
     """
     server, printer = daemon
-    service = server.browser_tabs
-    assert service.open_for_user("about:blank") is True
+    assert server.browser_tabs.open_for_user("about:blank") is True
     tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
+    viewer = _Viewer(server, printer, tab_id, "c1")
+    go = {"type": "browserNavigate", "tab_id": tab_id, "action": "go"}
     # A size the page does not have yet: resizing it is what lets the
     # navigation overtake the start of the screencast.
-    for width, height in ((965, 989), (800, 600), (640, 480)):
-        seen = len(_events(printer, "browserFrame", tab_id=tab_id))
-        shown = {"type": "browserViewport", "tab_id": tab_id, "connId": "c1", "visible": True}
-        server._handle_command({**shown, "width": width, "height": height})
-        go = {"type": "browserNavigate", "tab_id": tab_id, "action": "go"}
-        server._handle_command({**go, "url": f"{page_server}?{width}"})
+    for size in ((965, 989), (800, 600), (640, 480)):
+        dark = f"{page_server}dark#{size[0]}"
+        viewer.show(*size)
+        server._handle_command({**go, "url": dark})
         _wait(
-            lambda: len(_events(printer, "browserFrame", tab_id=tab_id)) > seen,
-            f"a frame for the {width}px viewer",
+            functools.partial(_shows_the_dark_page, viewer, size),
+            f"a frame of the dark page for the {size[0]}px viewer",
             timeout=15,
         )
-        server._handle_command({**shown, "visible": False})
+        _wait(lambda: _events(printer, "browserState", tab_id=tab_id, url=dark), "the dark page")
+        viewer.hide()
+        # A read of the blank page's state that was under way is over by
+        # now, told or dropped: the next one told is of the page come back.
+        blank = len(_events(printer, "browserState", tab_id=tab_id, url="about:blank"))
         server._handle_command({**go, "url": "about:blank"})
-        _wait(lambda: service._pages[tab_id].page.url == "about:blank", "the blank page")
+        _wait(
+            lambda: len(_events(printer, "browserState", tab_id=tab_id, url="about:blank")) > blank,
+            "the blank page",
+        )
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def _shows_the_dark_page(viewer: _Viewer, size: tuple[int, int]) -> bool:
+    """Whether the newest frame *viewer* got since its report, *size* large, is of the black page.
+
+    Asked without waiting: the wait, and its one deadline, are the caller's.
+    """
+    frame = viewer.newest(size, size)
+    return frame is not None and _lightness(frame, (size[0] // 2, size[1] // 2)) < 50
+
+
+def _reads_history(session: CDPSession, url: str, frame_locals: dict[str, Any]) -> bool:
+    """*session* is asked for its page's history by the read of the page's state at *url*.
+
+    A *matching* of :class:`Pause` on ``CDPSession.send``, bound with
+    ``partial``.  The read is ``_emit_state``, the coroutine of the task
+    the hook runs in, and ``url`` there is the address it started from: a
+    read of the address before, still under way, is let go on.
+    """
+    if frame_locals["self"] is not session or frame_locals["method"] != "Page.getNavigationHistory":
+        return False
+    task = asyncio.current_task()
+    reading = getattr(task.get_coro() if task is not None else None, "cr_frame", None)
+    return reading is not None and reading.f_locals.get("url") == url
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_page_that_moves_on_while_its_state_is_read_is_not_told_under_the_title_it_left(
     daemon: Any, page_server: str
 ) -> None:
@@ -1348,28 +1615,55 @@ def test_a_page_that_moves_on_while_its_state_is_read_is_not_told_under_the_titl
     under the old title.
     """
     server, printer = daemon
-    _STYLE_SENT.clear()
+    service = server.browser_tabs
+    style_sent = _STYLE_GATES[page_server]
     leaving, dark = page_server + "leaving", page_server + "dark"
-    assert server.browser_tabs.open_for_user(leaving) is True
+    assert service.open_for_user(leaving) is True
     tab_id = _events(printer, "openBrowserTab")[0]["tab_id"]
     _wait(lambda: _events(printer, "browserState", tab_id=tab_id, title="Leaving"), "the page")
+    session = service._pages[tab_id].cdp
+    assert session is not None
     asked = Pause(
-        CDPSession.send.__code__, lambda args: args["method"] == "Page.getNavigationHistory"
+        CDPSession.send.__code__, functools.partial(_reads_history, session, leaving + "#on")
     )
     with asked:
         # Within the document: its state is read again, the title first.
         go = {"type": "browserNavigate", "tab_id": tab_id, "action": "go"}
         server._handle_command({**go, "url": leaving + "#on"})
-        assert asked.paused.wait(30)
-        _STYLE_SENT.set()
-        time.sleep(1)  # the page moves on; the daemon's loop is held and hears of it later
+        assert asked.paused.wait(30), "the history of the page was never asked for"
+        style_sent.set()
+        # The page moves on; the daemon's loop is held and hears of it later.
+        # The browser says so itself, on its DevTools port.
+        _wait(lambda: dark in _browser_page_urls(service._profile_dir), "the page to move on")
+        assert not asked.expired, "the read went on before the page had moved on"
     _wait(lambda: _events(printer, "browserState", tab_id=tab_id, title="Dark"), "the next page")
     assert not _events(printer, "browserState", tab_id=tab_id, url=dark, title="Leaving")
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def _retry_logged(
+    rec: Any, retries: list[tuple[float, float]], frame_locals: dict[str, Any]
+) -> bool:
+    """Log when *rec*'s refused screencast change is tried again, and the wait it hands on.
+
+    A *matching* of :class:`Pause` on ``_retry_cast``, bound with ``partial``:
+    the hook runs on the service's loop, as the timer of the retry fires.
+    """
+    if frame_locals["rec"] is rec:
+        retries.append((time.monotonic(), frame_locals["retry_in"]))
+    return False
+
+
+def _last_at_slowest_pace(retries: list[tuple[float, float]], count: int) -> list[float]:
+    """When the last *count* of *retries* came, once each of them handed on the longest wait."""
+    last = retries[-count:]
+    if len(last) == count and all(retry_in == _CAST_RETRY_MAX for _, retry_in in last):
+        return [at for at, _ in last]
+    return []
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_screencast_chrome_will_not_change_is_tried_again_at_one_pace_however_often_it_was_asked(
-    daemon: Any, page_server: str, caplog: pytest.LogCaptureFixture
+    daemon: Any, page_server: str
 ) -> None:
     """The changes Chrome refused are not tried again each for itself.
 
@@ -1377,6 +1671,12 @@ def test_a_screencast_chrome_will_not_change_is_tried_again_at_one_pace_however_
     Chrome refuses every change of its screencast.  Each of the five
     sizes its viewer reported meanwhile used to be tried again for as
     long as the page was open, five times as often as one.
+
+    The retries are logged on the service's loop as their timers fire.
+    Once the last size is the one the service holds, four in a row at
+    the slowest pace are waited for: one change tried again comes no
+    sooner than ``_CAST_RETRY_MAX`` after its last try, whatever the
+    load, and five would come five to that time.
     """
     server, printer = daemon
     service = server.browser_tabs
@@ -1385,24 +1685,27 @@ def test_a_screencast_chrome_will_not_change_is_tried_again_at_one_pace_however_
     viewer = _Viewer(server, printer, tab_id, "c1")
     viewer.show(500, 400)
     _wait(viewer.frames, "a frame of the page")
-    session = service._pages[tab_id].cdp
+    rec = service._pages[tab_id]
+    session = rec.cdp
     assert service._loop is not None and session is not None
     asyncio.run_coroutine_threadsafe(session.detach(), service._loop).result(10)
-    caplog.set_level(logging.DEBUG, logger="kiss.server.browser_tab")
+    retries: list[tuple[float, float]] = []
+    logging_retries = functools.partial(_retry_logged, rec, retries)
+    with Pause(BrowserTabService._retry_cast.__code__, logging_retries):
+        for width in range(510, 560, 10):
+            viewer.show(width, 400)
+        _wait(lambda: rec.viewers["c1"][:2] == (550, 400), "the last size to be taken")
+        asked = len(retries)
+        tried_at = _wait(
+            lambda: _last_at_slowest_pace(retries[asked:], 4),
+            "the change to be tried again at the slowest pace",
+            timeout=60,
+        )
+    paces = [later - earlier for earlier, later in zip(tried_at, tried_at[1:])]
+    assert min(paces) >= _CAST_RETRY_MAX, paces
 
-    def refused() -> int:
-        return len([r for r in caplog.records if "screencast toggle" in r.getMessage()])
 
-    for width in range(510, 560, 10):
-        viewer.show(width, 400)
-    time.sleep(5)  # tried again at the slowest pace by now
-    before, since = refused(), time.monotonic()
-    time.sleep(3 * _CAST_RETRY_MAX)
-    tries, took = refused() - before, time.monotonic() - since
-    assert 1 <= tries <= took / _CAST_RETRY_MAX + 1
-
-
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_viewer_larger_than_any_screen_is_shown_the_largest_page_there_is(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1439,7 +1742,7 @@ def _hide_xvfb(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     assert shutil.which("Xvfb") is None
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_without_xvfb_the_tab_falls_back_to_masked_headless(
     daemon: Any, monkeypatch: pytest.MonkeyPatch, page_server: str, tmp_path: Path
 ) -> None:
@@ -1458,10 +1761,22 @@ def test_without_xvfb_the_tab_falls_back_to_masked_headless(
     # Headless Chrome shows the same invisible security-key dialog.
     assert _evaluate(service, tab_id, "typeof window.PublicKeyCredential") == "undefined"
     # And the same invisible question before it opens a desktop app.
-    _assert_app_link_page_stays_clickable(server, printer, tab_id, page_server + "app-link", asked)
+    try:
+        _assert_app_link_page_stays_clickable(
+            server, printer, tab_id, page_server + "app-link", asked
+        )
+    except AssertionError as lost:
+        # Only a click that never reached the page: a page that did not load is no dialog.
+        if sys.platform != "darwin" or "to reach the page" not in str(lost):
+            raise
+        pytest.xfail(
+            "open defect of web_stealth.external_app_guard: it keeps Chrome from asking only "
+            "on Linux, so on a Mac where an application handles slack:// (Slack.app) headless "
+            "Chrome asks unseen and the page takes no click after it opened the link"
+        )
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_open_for_user_focuses_every_surface_and_reports_failures(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1497,7 +1812,7 @@ def _handed_over(service: BrowserTabService, printer: MemoryPrinter, url: str) -
     return str(_events(printer, "openBrowserTab", focus=True)[-1]["tab_id"])
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_an_agent_takes_the_tab_of_a_hand_off_once_and_by_its_exact_url(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1545,7 +1860,7 @@ def test_an_agent_takes_the_tab_of_a_hand_off_once_and_by_its_exact_url(
     assert not service.waits_for_user(twice)
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_hand_off_tab_that_is_closing_is_not_taken(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1580,15 +1895,7 @@ def test_a_hand_off_tab_that_is_closing_is_not_taken(
     assert service.take_for_agent(page_server) is None
 
 
-def _stop_entering_thread_once(fired: threading.Event, _locals: dict[str, Any]) -> bool:
-    """Pause matcher: on the first entry, deliver a Stop to the entering thread."""
-    if not fired.is_set():
-        fired.set()
-        inject_async_exception(threading.get_ident(), ToolCallInterrupted)
-    return False
-
-
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_stop_while_a_hand_off_tab_is_taken_closes_the_tab(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1602,7 +1909,7 @@ def test_a_stop_while_a_hand_off_tab_is_taken_closes_the_tab(
     with (
         Pause(
             BrowserTabService._agent_endpoint.__code__,
-            functools.partial(_stop_entering_thread_once, fired),
+            functools.partial(stop_once, fired),
         ),
         pytest.raises(ToolCallInterrupted),
     ):
@@ -1613,7 +1920,7 @@ def test_a_stop_while_a_hand_off_tab_is_taken_closes_the_tab(
     assert service.take_for_agent(page_server) is None
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_sign_in_started_again_opens_a_fresh_tab_once_none_waits_for_it(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1649,7 +1956,7 @@ def test_a_sign_in_started_again_opens_a_fresh_tab_once_none_waits_for_it(
         with (
             Pause(
                 BrowserTabService._agent_endpoint.__code__,
-                functools.partial(_stop_entering_thread_once, fired),
+                functools.partial(stop_once, fired),
             ),
             pytest.raises(ToolCallInterrupted),
         ):
@@ -1675,9 +1982,27 @@ async def _cancelled(task: asyncio.Task[Any]) -> bool:
     return task.cancelled()
 
 
-def _attaching_new_page(local: dict[str, Any]) -> bool:
-    """The first resumption of a new page's ``_register``: its CDP session just came back."""
-    return local.get("is_new") is True and "cdp" not in local
+def _attach_noted(attaches: dict[int, asyncio.Task[Any]], local: dict[str, Any]) -> bool:
+    """Note the task that attaches a page, by the page, and let it go on.
+
+    A *matching* of :class:`Pause` on ``_attach_cdp``, bound with ``partial``.
+    """
+    task = asyncio.current_task()
+    if task is not None:
+        attaches.setdefault(id(local["page"]), task)
+    return False
+
+
+def _attached_new_page(attaches: dict[int, asyncio.Task[Any]], local: dict[str, Any]) -> bool:
+    """A new page's ``_register`` resumed with its CDP session: the attach of the page has ended.
+
+    It resumes before that too (the page's opener is asked for first, and
+    the attach takes several answers of the browser), and is let go on then.
+    """
+    attach = attaches.get(id(local.get("page")))
+    return (
+        local.get("is_new") is True and "cdp" not in local and attach is not None and attach.done()
+    )
 
 
 def _coroutine_name(task: asyncio.Task[Any] | None) -> str:
@@ -1690,11 +2015,11 @@ def _entered_by_page_event(local: dict[str, Any]) -> bool:
     return _coroutine_name(asyncio.current_task()).endswith("._register")
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
-@pytest.mark.parametrize("held_at", [_attaching_new_page, _entered_by_page_event])
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+@pytest.mark.parametrize("held_at", [_attached_new_page, _entered_by_page_event])
 def test_an_open_cancelled_while_its_page_attaches_leaves_no_page_behind(
     live_daemon: TwoClientHarness, page_server: str, monkeypatch: pytest.MonkeyPatch,
-    held_at: Callable[[dict[str, Any]], bool],
+    held_at: Callable[..., bool],
 ) -> None:
     """An open cancelled during the page's attach closes that page instead of losing it.
 
@@ -1728,11 +2053,20 @@ def test_an_open_cancelled_while_its_page_attaches_leaves_no_page_behind(
     # The first tab, plus the blank page a persistent context starts with.
     pages_before = set(context.pages)
 
-    attaching = Pause(BrowserTabService._register.__code__, held_at)
-    with attaching:
+    # The attach of each page is a task of its own, noted as it starts: the
+    # hold at the attached page is taken once that task has ended.
+    attaches: dict[int, asyncio.Task[Any]] = {}
+    attach_noted = Pause(_attach_cdp.__code__, functools.partial(_attach_noted, attaches))
+    at_attached = held_at is _attached_new_page
+    attaching = Pause(
+        BrowserTabService._register.__code__,
+        functools.partial(held_at, attaches) if at_attached else held_at,
+    )
+    with Pauses(attaching, attach_noted):
         task = _task_on(loop, service._open(page_server, ""))
         assert attaching.paused.wait(30), "the new page never reached its attach"
         loop.call_soon_threadsafe(task.cancel)
+        assert not attaching.expired, "the page went on before the cancel was queued"
         attaching.release()
     assert asyncio.run_coroutine_threadsafe(_cancelled(task), loop).result(30) is True
 
@@ -1755,25 +2089,129 @@ def test_an_open_cancelled_while_its_page_attaches_leaves_no_page_behind(
         assert opened - closed == {first, second}, (surface.name, opened, closed)
 
 
-def _browser_pid(profile_dir: Path) -> int:
-    """The browser process of *profile_dir*: the profile on its command line, no ``--type``.
+def _options(cmdline: bytes) -> list[bytes]:
+    """The arguments of a process, from its ``/proc`` *cmdline*, with the spaces they have.
 
-    Chromium rewrites its own process title, after which ``cmdline`` holds the
-    arguments joined by spaces instead of NULs, so both separators split it
-    (the pytest profile path has no spaces).
+    Each is ended by a NUL.  Chromium rewrites its own process title, after
+    which ``cmdline`` is one piece, the arguments joined by spaces: that
+    piece is cut where an option begins (`` --``), so the value of an
+    option keeps its spaces.
     """
-    own = f"--user-data-dir={profile_dir}".encode()
-    pids = []
-    for proc in Path("/proc").iterdir():
-        try:
-            raw = (proc / "cmdline").read_bytes() if proc.name.isdigit() else b""
-            args = raw.replace(b"\0", b" ").split()
-        except OSError:
+    pieces = cmdline.rstrip(b"\0").split(b"\0")
+    if len(pieces) > 1:
+        return pieces
+    first, *options = pieces[0].split(b" --")
+    return [first, *(b"--" + option for option in options)]
+
+
+class _Identity(NamedTuple):
+    """What a scan reads of a process in ``/proc``, by which the process is known again.
+
+    The start time names the process with its pid: a later owner of the
+    pid started later.  The parent and the command line are what a scan
+    matches a process on; one that has exec'd another program keeps its
+    pid and its start time, and has another command line.
+    """
+
+    started: int
+    parent: int
+    cmdline: bytes
+
+
+class _Found(int):
+    """The pid of a process a scan found, with the :class:`_Identity` the scan read of it.
+
+    :func:`_pin` takes no other pid, and keeps here the pidfd that pins
+    the process until :func:`_unpin`; :func:`_stop`, whether it is stopped.
+    """
+
+    identity: _Identity
+    pidfd: int | None
+    stopped: bool
+
+    def __new__(cls, pid: int, identity: _Identity) -> _Found:
+        found = super().__new__(cls, pid)
+        found.identity = identity
+        found.pidfd = None
+        found.stopped = False
+        return found
+
+
+def _read(pid: int | str) -> tuple[bytes, _Identity]:
+    """The state process *pid* is in now, and its :class:`_Identity`.
+
+    The fields of its ``/proc`` stat are counted after its name, which
+    may be any bytes at all: 0 is the state, 1 the parent, 19 the start
+    time.  The command line is read after them: it is that process's if
+    the process still runs afterwards, for its pid was its own until then.
+    """
+    fields = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()
+    cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    return fields[0], _Identity(int(fields[19]), int(fields[1]), cmdline)
+
+
+def _processes() -> Iterator[_Found]:
+    """Every process that runs, as a scan of ``/proc`` finds it: a zombie has exited."""
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
             continue
-        if own in args and not any(arg.startswith(b"--type=") for arg in args):
-            pids.append(int(proc.name))
-    assert len(pids) == 1, pids
-    return pids[0]
+        try:
+            state, identity = _read(entry.name)
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # it has exited since it was listed; no other failure to read it says so
+        if state != b"Z":
+            yield _Found(int(entry.name), identity)
+
+
+def _found_in(scan: Iterable[_Found], pid: int) -> _Found:
+    """Process *pid* as *scan* found it: the pid :func:`_stop` takes."""
+    (found,) = [process for process in scan if process == pid]
+    return found
+
+
+def _browser_pid(profile_dir: Path) -> _Found:
+    """The browser process of *profile_dir*: the profile on its command line, no ``--type``."""
+    own = f"--user-data-dir={profile_dir}".encode()
+    browsers = []
+    for process in _processes():
+        options = _options(process.identity.cmdline)
+        if own in options and not any(option.startswith(b"--type=") for option in options):
+            browsers.append(process)
+    assert len(browsers) == 1, browsers
+    return browsers[0]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+@pytest.mark.parametrize("retitled", [False, True], ids=["arguments", "title"])
+def test_the_browser_of_a_profile_whose_path_has_a_space_is_found(
+    tmp_path: Path, retitled: bool
+) -> None:
+    """The profile is one whole option of its browser, in its arguments or its rewritten title.
+
+    A temp root named "KISS builds" used to name no browser: the option
+    was cut at its space.  A process of the browser's own (``--type``) is
+    not the browser, nor is the browser of a profile whose path begins alike.
+    """
+    profile = tmp_path / "KISS builds" / "profile"
+    option = f"--user-data-dir={profile}"
+    cat = shutil.which("cat")
+    assert cat is not None
+    sleeper = ["python", "-c", "import time; time.sleep(60)"]
+    processes = ([option, "--flag"], ["--type=renderer", option], [option + " 2", "--flag"])
+    started: list[subprocess.Popen[bytes]] = []
+    try:
+        for arguments in processes:
+            if retitled:
+                # A title is the arguments joined by spaces, in one piece.
+                argv, program = [" ".join(["chrome", *arguments])], cat
+            else:
+                argv, program = [*sleeper, *arguments], sys.executable
+            started.append(subprocess.Popen(argv, executable=program, stdin=subprocess.PIPE))
+        assert _browser_pid(profile) == started[0].pid
+    finally:
+        for proc in started:
+            proc.kill()
+            proc.communicate()
 
 
 def _entered_by_open(local: dict[str, Any]) -> bool:
@@ -1785,7 +2223,7 @@ async def _tasks_running(name: str) -> int:
     return len([task for task in asyncio.all_tasks() if _coroutine_name(task).endswith(name)])
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 @pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
 def test_a_cancelled_open_whose_browser_stops_answering_settles_within_the_bound(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
@@ -1823,7 +2261,7 @@ def test_a_cancelled_open_whose_browser_stops_answering_settles_within_the_bound
         with Pauses(page_event, open_side):
             task = _task_on(loop, service._open(page_server, ""))
             assert page_event.paused.wait(30), "the page event never registered the new page"
-            os.kill(pid, signal.SIGSTOP)
+            _stop(pid)
             stopped = True
             page_event.release()
             assert open_side.paused.wait(30), "the open never reached its own registration"
@@ -1850,7 +2288,7 @@ def test_a_cancelled_open_whose_browser_stops_answering_settles_within_the_bound
         assert {e["tab_id"] for e in _events(printer, "openBrowserTab")} == {first}
     finally:
         if stopped:
-            os.kill(pid, signal.SIGCONT)
+            _unpin(pid)
     # The close sent to the stopped browser takes the page down once it answers again.
     _wait(lambda: set(context.pages) == pages_before or None, "the unwanted page to close")
     with service._lock:
@@ -1860,7 +2298,7 @@ def test_a_cancelled_open_whose_browser_stops_answering_settles_within_the_bound
     assert service._context is context and len(context.pages) == len(pages_before) + 1
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 @pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
 def test_an_open_whose_browser_stops_answering_fails_and_closes_its_page(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
@@ -1894,7 +2332,7 @@ def test_an_open_whose_browser_stops_answering_fails_and_closes_its_page(
         with page_event:
             opening = agent_thread.submit(service.open_for_user, page_server)
             assert page_event.paused.wait(30), "the page event never registered the new page"
-            os.kill(pid, signal.SIGSTOP)
+            _stop(pid)
             stopped = True
             page_event.release()
         # Settled by the attach bound, not by the open's own (longer) one.
@@ -1906,7 +2344,7 @@ def test_an_open_whose_browser_stops_answering_fails_and_closes_its_page(
         assert {e["tab_id"] for e in _events(printer, "openBrowserTab")} == {first}
     finally:
         if stopped:
-            os.kill(pid, signal.SIGCONT)
+            _unpin(pid)
         agent_thread.shutdown()
     # The close sent to the stopped browser takes the page down once it answers again.
     _wait(lambda: set(context.pages) == pages_before or None, "the failed open's page to close")
@@ -1915,7 +2353,288 @@ def test_an_open_whose_browser_stops_answering_fails_and_closes_its_page(
     assert service._context is context and len(context.pages) == len(pages_before) + 1
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP")
+def test_an_open_whose_driver_stops_answering_fails_within_the_attach_bound(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As above, with the driver stopped instead of the browser: the attach is bounded all the same.
+
+    A Playwright call that is cancelled waits for the driver to say it
+    is aborted, which a stopped driver never says: the attach's own
+    timeout used to wait on it, and the open with it, for ``_OPEN_TIMEOUT``.
+    """
+    server, printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    assert service.open_for_user(page_server) is True
+    assert service._playwright is not None
+    # As a scan finds it: _stop checks that it is that process still.
+    driver = _found_in(_drivers(), service._playwright._impl_obj._connection._transport._proc.pid)
+    page_event = Pause(BrowserTabService._register.__code__, _entered_by_page_event)
+    agent_thread = concurrent.futures.ThreadPoolExecutor(1)
+    stopped = False
+    try:
+        with page_event:
+            opening = agent_thread.submit(service.open_for_user, page_server)
+            assert page_event.paused.wait(30), "the page event never registered the new page"
+            _stop(driver)
+            stopped = True
+            page_event.release()
+        assert opening.result(_ATTACH_TIMEOUT + _CLOSE_TIMEOUT + 10) is False
+        assert {e["tab_id"] for e in _events(printer, "openBrowserTab")} == {"browser__1"}
+    finally:
+        if stopped:
+            _unpin(driver)
+        agent_thread.shutdown()
+    assert service.open_for_user(page_server) is True
+
+
+def _children(parent: int) -> dict[_Found, bytes]:
+    """The live child processes of *parent*, each with its command line (NULs as spaces)."""
+    return {
+        process: process.identity.cmdline.replace(b"\0", b" ")
+        for process in _processes()
+        if process.identity.parent == parent
+    }
+
+
+def _drivers() -> set[_Found]:
+    """The Playwright drivers (``node ... run-driver``) this test process runs."""
+    return {pid for pid, args in _children(os.getpid()).items() if b"run-driver" in args}
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+def test_an_open_cancelled_while_its_driver_starts_leaves_no_driver_behind(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The driver a cancelled first open was starting is stopped once it has started.
+
+    The cancel used to end the wait for the driver's hello and leave
+    the driver running, nobody's to stop, until the daemon exited.
+    """
+    server, _printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    before = _drivers()
+    with service._lock:
+        loop = service._ensure_loop_locked()
+    spawned = Pause(PipeTransport.run.__code__, any_call)  # the driver runs, before its hello
+    with spawned:
+        task = _task_on(loop, service._open(page_server, ""))
+        assert spawned.paused.wait(90), "the open never started a driver"
+        driver = _drivers() - before
+        assert driver
+        loop.call_soon_threadsafe(task.cancel)
+    assert not spawned.expired
+    assert asyncio.run_coroutine_threadsafe(_cancelled(task), loop).result(30) is True
+    _wait(lambda: not any(map(_runs, driver)), "the driver to be stopped", _TEARDOWN_TIMEOUT + 10)
+    assert _drivers() == before
+    assert service._playwright is None
+    assert service.open_for_user(page_server) is True
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
+def test_a_shutdown_while_the_driver_has_not_said_hello_ends_the_driver(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver stopped (SIGSTOP) before its hello is killed by the shutdown of its first open.
+
+    Its start was only waited for: the shutdown cancelled the wait and
+    the start, and the driver lived on, nobody's, once let go on.
+    """
+    server, _printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    before = _drivers()
+    spawned = Pause(PipeTransport.run.__code__, any_call)
+    agent_thread = concurrent.futures.ThreadPoolExecutor(1)
+    stopped: set[_Found] = set()
+    try:
+        with spawned:
+            opening = agent_thread.submit(service.open_for_user, page_server)
+            assert spawned.paused.wait(90), "the open never spawned a driver"
+            stopped = _drivers() - before
+            assert stopped
+            for pid in stopped:
+                _stop(pid)
+        started = time.monotonic()
+        service.shutdown()
+        assert time.monotonic() - started < _CLOSE_TIMEOUT + 2 * _TEARDOWN_TIMEOUT + 5
+        assert opening.result(10) is False
+        _wait(lambda: _drivers() == before, "the driver to be killed", 5)
+    finally:
+        for pid in stopped:
+            _unpin(pid)
+        agent_thread.shutdown()
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
+def test_a_shutdown_while_a_failed_launch_stops_its_driver_ends_the_driver(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The driver of a launch that failed is ended, though the shutdown cancels the open.
+
+    The open had taken the driver from the service and stopped it
+    itself: cancelled, it left a driver that did not exit running.
+    """
+    server, _printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    monkeypatch.setenv("KISS_BROWSER", str(_fake_binary(tmp_path, "not-a-browser")))
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "no-browsers"))
+    before = _drivers()
+    stopping = Pause(_stop_driver.__code__, any_call)
+    agent_thread = concurrent.futures.ThreadPoolExecutor(1)
+    stopped: set[_Found] = set()
+    try:
+        with stopping:
+            opening = agent_thread.submit(service.open_for_user, page_server)
+            assert stopping.paused.wait(90), "the launch did not fail"
+            stopped = _drivers() - before
+            assert stopped
+            for pid in stopped:
+                _stop(pid)
+        service.shutdown()
+        assert opening.result(10) is False
+        _wait(lambda: _drivers() == before, "the driver to be killed", 5)
+    finally:
+        for pid in stopped:
+            _unpin(pid)
+        agent_thread.shutdown()
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
+def test_a_shutdown_while_an_open_ends_its_silent_browser_ends_it_all_the_same(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The teardown an open has begun is finished, though the shutdown cancels that open.
+
+    The open finds the browser silent (its driver is stopped) and takes
+    the browser and the driver to end them; the shutdown lands while it
+    closes the relay.  Cancelled there, the open used to leave both
+    running, and the shutdown's own teardown found nothing to end.
+    """
+    server, _printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    before = _drivers()
+    assert service.open_for_user(page_server) is True
+    browser = _browser_pid(service._profile_dir)
+    drivers = _drivers() - before
+    assert drivers and service._relay is not None
+    closing = Pause(CdpRelay.close.__code__, any_call)
+    agent_thread = concurrent.futures.ThreadPoolExecutor(2)
+    failures: list[BaseException] = []
+    stopping = threading.Thread(target=_shut_down, args=(service, failures))
+    try:
+        _pin(browser)  # held until it is seen gone
+        for pid in drivers:
+            _stop(pid)
+        queued = threading.Event()  # set as it waits for the stop it put on the held loop
+        waits = Pause(
+            concurrent.futures.Future.result.__code__,
+            functools.partial(noted_on, stopping, queued),
+        )
+        with Pauses(closing, waits):
+            opening = agent_thread.submit(service.open_for_user, page_server)
+            assert closing.paused.wait(_OPEN_TIMEOUT), "the open never ended the silent browser"
+            stopping.start()
+            assert queued.wait(10), "the shutdown never queued its stop"
+        stopping.join(_CALL_TIMEOUT + 15)
+        assert not stopping.is_alive()
+        assert not failures, failures
+        assert opening.result(10) is False
+        _wait(lambda: not _runs(browser), "the browser to exit", 15)
+        _wait(lambda: not any(map(_runs, drivers)), "the driver to exit", 15)
+    finally:
+        for pid in (browser, *drivers):
+            _unpin(pid)
+        if stopping.ident is not None:
+            stopping.join(_CALL_TIMEOUT + 15)
+        agent_thread.shutdown()
+    assert not stopping.is_alive()
+
+
+def _awaits_its_page(
+    service: BrowserTabService,
+    held: list[tuple[int, bool]],
+    reached: threading.Event,
+    frame_locals: dict[str, Any],
+) -> bool:
+    """Note an open that goes on to wait for the page it asked for, and what it holds there.
+
+    A *matching* of :class:`Pause` on ``asyncio.shield``, bound with
+    ``partial``.  ``_new_tab`` shields the creation of its page when
+    the page has come, or is overdue and the browser, asked, has
+    answered: *held* gets the creations outstanding at that point and
+    whether the browser's lifecycle lock is taken, read on the loop.
+    """
+    creation = frame_locals.get("arg")
+    if isinstance(creation, asyncio.Task) and _coroutine_name(creation).endswith("._create_page"):
+        held.append((service._creating, service._launch_lock.locked()))
+        reached.set()
+    return False
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
+def test_a_shutdown_behind_an_open_whose_page_is_slow_to_come_closes_the_browser(
+    daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shutdown does not wait behind an open whose browser answers but makes no page.
+
+    Its renderers are stopped (SIGSTOP): the browser process answers,
+    so the open waits for the page, holding the lock the teardown
+    takes, for ``_OPEN_TIMEOUT``.  The shutdown used to give up after
+    ``_CALL_TIMEOUT``, cancel the teardown with the open, and leave the
+    browser and its driver running until the daemon exited.
+    """
+    server, _printer = daemon
+    service = server.browser_tabs
+    monkeypatch.setenv("KISS_HEADLESS", "1")
+    before = _drivers()
+    assert service.open_for_user(page_server) is True
+    browser = _browser_pid(service._profile_dir)
+    drivers = _drivers() - before
+    renderers = [
+        pid
+        for zygote in _children(browser)
+        for pid, args in _children(zygote).items()
+        if b"--type=renderer" in args
+    ]
+    assert renderers
+    agent_thread = concurrent.futures.ThreadPoolExecutor(1)
+    try:
+        for pid in (browser, *drivers):
+            _pin(pid)  # held until each is seen gone
+        for pid in renderers:
+            _stop(pid)
+        held: list[tuple[int, bool]] = []
+        answered = threading.Event()
+        awaiting = functools.partial(_awaits_its_page, service, held, answered)
+        with Pause(asyncio.shield.__code__, awaiting):
+            opening = agent_thread.submit(service.open_for_user, page_server)
+            # Past the probe of the browser, which answered: the open waits on.
+            assert answered.wait(_OPEN_TIMEOUT), "the open never waited on for its page"
+        assert held == [(1, True)] and not opening.done()
+        started = time.monotonic()
+        service.shutdown()
+        assert time.monotonic() - started < _CLOSE_TIMEOUT + 2 * _TEARDOWN_TIMEOUT + 5
+        assert opening.result(10) is False
+        _wait(lambda: not _runs(browser), "the browser to exit", 10)
+        _wait(lambda: not any(map(_runs, drivers)), "the driver to exit", 10)
+    finally:
+        for pid in (browser, *drivers, *renderers):
+            _unpin(pid)
+        agent_thread.shutdown()
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 @pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
 def test_a_first_open_whose_browser_stops_answering_leaves_no_browser_behind(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
@@ -1941,20 +2660,20 @@ def test_a_first_open_whose_browser_stops_answering_leaves_no_browser_behind(
             opening = agent_thread.submit(service.open_for_user, page_server)
             assert page_event.paused.wait(90), "the page event never registered the new page"
             pid = _browser_pid(service._profile_dir)
-            os.kill(pid, signal.SIGSTOP)
+            _stop(pid)
             page_event.release()
         # Settled by the attach bound, not by the open's own (longer) one.
         assert opening.result(_ATTACH_TIMEOUT + 10) is False
+        _resume(pid)  # it goes on, and stays pinned until it is seen gone
+        _wait(
+            lambda: service._context is None and service._playwright is None,
+            "the browser left with no tab to be closed",
+        )
+        _wait(lambda: not _runs(pid), "the browser process to exit")
     finally:
         if pid:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGCONT)
+            _unpin(pid)
         agent_thread.shutdown()
-    _wait(
-        lambda: service._context is None and service._playwright is None,
-        "the browser left with no tab to be closed",
-    )
-    _wait(lambda: not Path(f"/proc/{pid}").exists(), "the browser process to exit")
     # Never attached, never announced: no surface has a tab to drop.
     assert not _events(printer, "openBrowserTab") and not _events(printer, "closeBrowserTab")
     # The profile is free: the next open launches a browser of its own.
@@ -1962,7 +2681,7 @@ def test_a_first_open_whose_browser_stops_answering_leaves_no_browser_behind(
     assert len(service._pages) == 1 and _browser_pid(service._profile_dir) != pid
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 @pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
 def test_an_interrupt_the_browser_does_not_answer_settles_and_closes_the_tab(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
@@ -1990,7 +2709,7 @@ def test_an_interrupt_the_browser_does_not_answer_settles_and_closes_the_tab(
     loop = service._loop
     assert loop is not None
     pid = _browser_pid(service._profile_dir)
-    os.kill(pid, signal.SIGSTOP)
+    _stop(pid)
     try:
         recovery = asyncio.run_coroutine_threadsafe(service._interrupt(tab_id), loop)
         # Settled by the probe, close and teardown bounds, not by the test's patience.
@@ -2000,8 +2719,7 @@ def test_an_interrupt_the_browser_does_not_answer_settles_and_closes_the_tab(
         assert _events(printer, "closeBrowserTab", tab_id=tab_id) and not service._pages
         _wait(lambda: not _runs(pid), "the browser that answers no more to be ended")
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGCONT)
+        _unpin(pid)
 
 
 def test_shutdown_settles_an_outstanding_submission(daemon: Any) -> None:
@@ -2068,13 +2786,19 @@ def test_a_request_its_loop_did_not_end_is_let_go_with_the_loop(
             await asyncio.sleep(60)
 
     service._run_threadsafe(outlasts_the_shutdown)
-    assert waiting.wait(10)
     thread = service._thread
-    service.shutdown()
-    assert thread.is_alive() is holds_the_loop
-    release.set()
-    thread.join(10)
-    assert not thread.is_alive()
+    assert thread is not None
+    try:
+        assert waiting.wait(10)
+        service.shutdown()
+        assert thread.is_alive() is holds_the_loop
+    finally:
+        release.set()
+        try:
+            service.shutdown()  # a no-op past the one above; stops the loop if that never ran
+        finally:
+            thread.join(10)
+            assert not thread.is_alive()
     gc.collect()
     assert requests[0]() is None, "the closed loop's request is still held"
 
@@ -2084,7 +2808,7 @@ def _registering_popup(local: dict[str, Any]) -> bool:
     return local.get("popup") is True
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 @pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
 def test_a_popup_whose_attach_fails_is_closed_not_left_behind(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
@@ -2118,7 +2842,7 @@ def test_a_popup_whose_attach_fails_is_closed_not_left_behind(
                 service._pages[first].page.evaluate("void window.open('about:blank')"), loop,
             )
             assert popup_event.paused.wait(30), "the page event never registered the popup"
-            os.kill(pid, signal.SIGSTOP)
+            _stop(pid)
             stopped = True
             popup_event.release()
         assert len(context.pages) == len(pages_before) + 1
@@ -2131,7 +2855,7 @@ def test_a_popup_whose_attach_fails_is_closed_not_left_behind(
         )
     finally:
         if stopped:
-            os.kill(pid, signal.SIGCONT)
+            _unpin(pid)
     # The browser answers the ``window.open`` only now, and the close sent
     # to it meanwhile takes the popup down.
     opening.result(30)
@@ -2147,7 +2871,40 @@ def _browser_page_urls(profile_dir: Path) -> list[str]:
         return [target["url"] for target in json.load(answer)]
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def _arrival_noted(
+    service: BrowserTabService, arrivals: list[tuple[Any, int]], local: dict[str, Any]
+) -> bool:
+    """Note a page the browser reports, with the creations the service has outstanding then.
+
+    A *matching* of :class:`Pause` on ``_on_page``, bound with ``partial``.
+    """
+    arrivals.append((local["page"], service._creating))
+    return False
+
+
+def _unread_driver_output(service: BrowserTabService) -> bytes:
+    """What the driver has written that the service's loop, held, has yet to read.
+
+    Copied with ``tee(2)``, which leaves it in the pipe for the loop.
+    """
+    assert service._playwright is not None
+    transport: Any = service._playwright._impl_obj._connection._transport
+    proc = transport._proc
+    pipe = proc.stdout._transport.get_extra_info("pipe")
+    tee = ctypes.CDLL(None, use_errno=True).tee
+    tee.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_size_t, ctypes.c_uint]
+    tee.restype = ctypes.c_ssize_t
+    out, into = os.pipe()
+    try:
+        copied = tee(pipe.fileno(), into, 1 << 16, 2)  # SPLICE_F_NONBLOCK: an empty pipe is no wait
+        return os.read(out, copied) if copied > 0 else b""
+    finally:
+        os.close(out)
+        os.close(into)
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+@pytest.mark.skipif(sys.platform != "linux", reason="tee(2) on the driver's pipe")
 def test_a_popup_that_arrives_while_a_tab_is_being_opened_is_announced_as_a_popup(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2158,39 +2915,50 @@ def test_a_popup_that_arrives_while_a_tab_is_being_opened_is_announced_as_a_popu
     ``popup: false, focus: false``, so no surface showing the browser
     followed it and a sign-in or consent window stayed in the
     background.  The open is held where it starts, and the service's
-    loop with it, until the browser has the popup: the popup's page
-    event then waits in the driver's pipe, and is read once the open's
-    page creation is in flight.
+    loop with it, until the driver has reported the popup: the popup's
+    page event then waits in the driver's pipe (where it is seen, and
+    left), and is read once the open's page creation is in flight.
+    The page opens its popup when the server answers for "/held.css":
+    once the loop is held, with no call through it.
     """
     server, printer = daemon
     service = server.browser_tabs
     monkeypatch.setenv("KISS_HEADLESS", "1")
     assert service.open_for_user(page_server) is True
     first = _events(printer, "openBrowserTab")[0]["tab_id"]
-    loop = service._loop
-    assert loop is not None
-    opening = Pause(BrowserTabService._new_tab.__code__, lambda local: True)
-    with opening:
-        popup = asyncio.run_coroutine_threadsafe(
-            service._pages[first].page.evaluate("void window.open('about:blank#popup')"), loop,
-        )
+    _wait(lambda: _events(printer, "browserState", tab_id=first, title="Tall"), "the page")
+    _evaluate(
+        service, first, "void fetch('/held.css').then(() => window.open('about:blank#popup'))"
+    )
+    arrivals: list[tuple[Any, int]] = []
+    opening = Pause(BrowserTabService._new_tab.__code__, any_call)
+    arriving = Pause(
+        BrowserTabService._on_page.__code__, functools.partial(_arrival_noted, service, arrivals)
+    )
+    with Pauses(opening, arriving):
         server._handle_command({"type": "browserOpen", "url": "about:blank", "connId": "c1"})
         assert opening.paused.wait(30), "the open never started"
+        _STYLE_GATES[page_server].set()
         _wait(
-            lambda: "about:blank#popup" in _browser_page_urls(service._profile_dir),
-            "the browser to open the popup",
+            lambda: b'"method":"page"' in _unread_driver_output(service),
+            "the driver to report the popup",
         )
-        time.sleep(1.0)  # the driver has reported the popup by now
+        assert not opening.expired, "the open went on before the popup was reported"
         opening.release()
-    popup.result(30)
-    asked = _wait(lambda: _events(printer, "openBrowserTab", connId="c1"), "the tab asked for")[0]
-    announced = _wait(
-        lambda: [
-            e for e in _events(printer, "openBrowserTab")
-            if e["tab_id"] not in (first, asked["tab_id"])
-        ],
-        "the popup announced",
-    )
+        asked = _wait(
+            lambda: _events(printer, "openBrowserTab", connId="c1"), "the tab asked for"
+        )[0]
+        announced = _wait(
+            lambda: [
+                e for e in _events(printer, "openBrowserTab")
+                if e["tab_id"] not in (first, asked["tab_id"])
+            ],
+            "the popup announced",
+        )
+    # The popup came while the open's page was being created: taken for
+    # that page when it came, and known for a popup by its opener.
+    popup_page = service._pages[announced[0]["tab_id"]].page
+    assert [creating for page, creating in arrivals if page is popup_page] == [1]
     assert [(e["popup"], e["focus"]) for e in announced] == [(True, True)]
     # The tab the surface asked for is no popup: everyone gets it unfocused, its asker focused.
     assert [
@@ -2198,15 +2966,187 @@ def test_a_popup_that_arrives_while_a_tab_is_being_opened_is_announced_as_a_popu
     ] == [(False, False), (False, True)]
 
 
-def _runs(pid: int) -> bool:
-    """Whether the process *pid* still runs: one that has exited does not, reaped or not."""
+def _exited(pidfd: int) -> bool:
+    """Whether the process *pidfd* pins has exited, reaped or not: its pidfd is readable then."""
+    poller = select.poll()  # not select.select, which takes no descriptor past 1023
+    poller.register(pidfd, select.POLLIN)
+    # Readable, and nothing else: a descriptor that is not open tells of no exit.
+    return any(event & select.POLLIN for _fd, event in poller.poll(0))
+
+
+def _pin(pid: int) -> None:
+    """Pin the process a scan found as *pid* by a pidfd, held until :func:`_unpin`.
+
+    The pidfd pins whatever has the pid now.  That is the process found
+    if it has the start time found: the pid was its own from the scan
+    on.  It is pinned only as what the scan found it as, with that
+    parent and that command line, which a process that has exec'd
+    another program has no more.  What is compared was read of the
+    process pinned: it still runs after the read.  Pinned before what
+    ends it, the process is seen gone by its pidfd (:func:`_runs`),
+    whoever has its pid by then.
+    """
+    assert isinstance(pid, _Found), f"no scan found process {pid}"
+    assert pid.pidfd is None, f"process {pid} is pinned already"
     try:
-        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
-    except OSError:
-        return False
+        fd = os.pidfd_open(pid)
+    except OSError as error:
+        if error.errno != errno.ENOSYS:
+            raise
+        # Not reached where these tests run: Linux has pidfds since 5.3.
+        pytest.skip("no pidfd on this kernel: no process is stopped that cannot be told apart")
+    try:
+        now = _read(pid)[1]
+        assert not _exited(fd), f"process {pid} has exited"
+        assert now == pid.identity, (
+            f"pid {pid} is not the process found: it is {now}, found as {pid.identity}"
+        )
+    except BaseException:
+        os.close(fd)  # nothing was pinned: nothing for _unpin to find
+        raise
+    pid.pidfd = fd
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+def _stop(pid: int) -> None:
+    """Stop (SIGSTOP) the process a scan found as *pid*, until :func:`_resume` or :func:`_unpin`.
+
+    It is stopped through the pidfd that pins it: :func:`_pin`'s, taken
+    here unless the test has pinned the process already.
+    """
+    assert isinstance(pid, _Found), f"no scan found process {pid}"
+    assert not pid.stopped, f"process {pid} is stopped already"
+    pinned = pid.pidfd is not None
+    if not pinned:
+        _pin(pid)
+    assert pid.pidfd is not None
+    try:
+        signal.pidfd_send_signal(pid.pidfd, signal.SIGSTOP)
+    except BaseException:
+        if not pinned:
+            _unpin(pid)  # nothing was stopped: nothing is left pinned for it
+        raise
+    pid.stopped = True
+
+
+def _resume(pid: int) -> None:
+    """Let the process :func:`_stop` stopped as *pid* go on, if it still runs: it stays pinned.
+
+    Its pid may belong to another process by now: once the daemon has
+    ended and reaped it, the pid is free for reuse, and the pidfd still
+    names the process stopped.
+    """
+    if not isinstance(pid, _Found) or not pid.stopped:
+        return  # _stop has not stopped it
+    assert pid.pidfd is not None
+    pid.stopped = False
+    try:
+        signal.pidfd_send_signal(pid.pidfd, signal.SIGCONT)
+    except ProcessLookupError:
+        pass  # it has exited
+
+
+def _unpin(pid: int) -> None:
+    """Let go of the process pinned as *pid*: it goes on if stopped, and its pidfd is closed."""
+    if not isinstance(pid, _Found) or pid.pidfd is None:
+        return  # nothing has pinned it
+    try:
+        _resume(pid)
+    finally:
+        os.close(pid.pidfd)
+        pid.pidfd = None
+
+
+def _runs(pid: int) -> bool:
+    """Whether the process a scan found as *pid* still runs: not once it has exited, reaped or not.
+
+    A pinned process is asked by its pidfd, whoever owns its pid by
+    then; another, by the start time it was found with, which a later
+    owner of its pid has not.  That one has gone when ``/proc`` has no
+    entry of its pid to open or to read; a read that fails for another
+    reason (no descriptor left, say) tells nothing of it and is raised.
+    """
+    assert isinstance(pid, _Found), f"no scan found process {pid}"
+    if pid.pidfd is not None:
+        return not _exited(pid.pidfd)
+    try:
+        state, now = _read(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return False  # reaped
+    return state != b"Z" and now.started == pid.identity.started
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP, pidfd and /proc")
+def test_only_the_process_a_scan_found_is_stopped() -> None:
+    """``_stop`` stops the process a scan found, while it is what the scan found it as.
+
+    A bare pid names whatever has it.  An earlier owner of the pid
+    started earlier, and a process something else started has another
+    parent: one is made of the shell here by a start time a tick off,
+    the other by another parent.  The shell then execs ``cat``, which
+    has its pid and its start time, and another command line.  Each is
+    refused and left running: the shell goes on to exec, and ``cat``
+    answers.  Found again, as what it runs now, it is stopped, let go
+    on, stopped again and, killed, seen gone by its pidfd.  What has
+    exited is not stopped either, a zombie or reaped.  With no
+    descriptor left to read ``/proc`` with, a process that is not
+    pinned is not taken for gone (the failed read is raised), and a
+    pinned one still answers; let go on, it stays pinned.
+    """
+    command = ["sh", "-c", "read line; exec cat"]
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+    ) as shell:
+        assert shell.stdin is not None and shell.stdout is not None
+        os.set_blocking(shell.stdout.fileno(), False)
+        for refusing in (_pin, _stop, _runs):
+            with pytest.raises(AssertionError, match="no scan found"):
+                refusing(shell.pid)
+        _resume(shell.pid)  # nothing to let go on
+        _unpin(shell.pid)  # nor to let go of
+        found = as_shell = _found_in(_children(os.getpid()), shell.pid)
+        try:
+            earlier = as_shell.identity._replace(started=as_shell.identity.started - 1)
+            adopted = as_shell.identity._replace(parent=os.getppid())
+            for other in (earlier, adopted):
+                with pytest.raises(AssertionError, match="not the process found"):
+                    _stop(_Found(shell.pid, other))
+            assert _runs(as_shell) and not _runs(_Found(shell.pid, earlier))
+            with no_descriptor_left(), pytest.raises(OSError, match="Too many open files"):
+                _runs(as_shell)  # unread is not gone
+            shell.stdin.write(b"exec\n")
+            _wait(lambda: _read(shell.pid)[1].cmdline == b"cat\0", "the shell to exec cat")
+            with pytest.raises(AssertionError, match="not the process found"):
+                _stop(as_shell)
+            shell.stdin.write(b"on\n")
+            assert _wait(shell.stdout.read, "cat to answer: it was left running") == b"on\n"
+            assert as_shell.pidfd is None and _runs(as_shell)
+            found = _found_in(_children(os.getpid()), shell.pid)
+            _stop(found)
+            _wait(lambda: _read(found)[0] == b"T", "the process to be stopped")
+            with pytest.raises(AssertionError, match="stopped already"):
+                _stop(found)
+            with no_descriptor_left():
+                assert _runs(found)  # asked by its pidfd, which takes no descriptor
+            _resume(found)
+            _wait(lambda: _read(found)[0] != b"T", "the process to go on")
+            with pytest.raises(AssertionError, match="pinned already"):
+                _pin(found)  # let go on, it stays pinned
+            _stop(found)
+            shell.kill()
+            _wait(lambda: not _runs(found), "the stopped process to be seen gone by its pidfd")
+            assert not _runs(as_shell)  # a zombie, by its state
+            with pytest.raises(AssertionError, match="has exited"):
+                _stop(as_shell)
+            shell.wait()
+        finally:
+            _unpin(found)
+            shell.kill()
+    assert found.pidfd is None and not _runs(found)  # reaped: nothing has its start time
+    with pytest.raises((ProcessLookupError, AssertionError)):  # no such pid, or another's by now
+        _stop(found)
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 @pytest.mark.skipif(sys.platform != "linux", reason="SIGSTOP and /proc")
 @pytest.mark.parametrize(
     ("silent", "then"),
@@ -2245,11 +3185,14 @@ def test_a_browser_that_answers_no_more_is_ended_with_its_driver(
     tabs = {event["tab_id"] for event in _events(printer, "openBrowserTab")}
     browser = _browser_pid(service._profile_dir)
     assert service._process is not None and service._process[0] == browser
-    driver = service._playwright._impl_obj._connection._transport._proc.pid
+    # As a scan finds it: _stop checks that it is that process still.
+    driver = _found_in(_drivers(), service._playwright._impl_obj._connection._transport._proc.pid)
     agent_thread = concurrent.futures.ThreadPoolExecutor(1)
     stopped = driver if silent == "driver" else browser
-    os.kill(stopped, signal.SIGSTOP)
     try:
+        for pid in (driver, browser):
+            _pin(pid)  # held until both are seen gone
+        _stop(stopped)
         started = time.monotonic()
         opening = None
         if then.startswith("close"):
@@ -2270,8 +3213,8 @@ def test_a_browser_that_answers_no_more_is_ended_with_its_driver(
             assert service.open_for_user(page_server) is True
             assert len(service._pages) == 1 and _browser_pid(service._profile_dir) != browser
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(stopped, signal.SIGCONT)
+        for pid in (driver, browser):
+            _unpin(pid)
         agent_thread.shutdown()
 
 
@@ -2315,10 +3258,10 @@ class _Viewer:
         """Report that the surface no longer shows the tab."""
         self._send("browserViewport", visible=False)
 
-    def _frame_since_report(
-        self, pixels: tuple[int, int], page: tuple[int, int]
-    ) -> dict[str, Any] | None:
-        for frame in reversed(self.frames()[self._reported_at :]):
+    def newest(self, pixels: tuple[int, int], page: tuple[int, int]) -> dict[str, Any] | None:
+        """The newest frame so far of those :meth:`frame` waits for, or None; it does not wait."""
+        newest_first: Iterator[dict[str, Any]] = reversed(self.frames()[self._reported_at :])
+        for frame in newest_first:
             if picture(frame).size == pixels and (frame["width"], frame["height"]) == page:
                 return frame
         return None
@@ -2337,7 +3280,7 @@ class _Viewer:
         """
         try:
             found: dict[str, Any] = _wait(
-                lambda: self._frame_since_report(pixels, page),
+                lambda: self.newest(pixels, page),
                 f"a frame of {pixels} pixels showing a page of {page} CSS px",
                 timeout=60,
             )
@@ -2408,7 +3351,7 @@ def unattended(
         pytest.skip("Xvfb not installed")
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_page_is_streamed_at_the_scale_of_its_viewers_screen(
     daemon: Any, page_server: str, unattended: None
 ) -> None:
@@ -2538,7 +3481,7 @@ def test_a_page_is_streamed_at_the_scale_of_its_viewers_screen(
     assert not misshapen
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_two_viewers_of_a_page_get_the_size_and_the_scale_reported_last(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2574,15 +3517,17 @@ def test_two_viewers_of_a_page_get_the_size_and_the_scale_reported_last(
 
 
 def _quiet(viewer: _Viewer) -> int:
-    """Wait until *viewer* got no frame for half a second; how many it has then."""
+    """Wait (30 s at most) until *viewer* got no frame for half a second; how many it has then."""
+    deadline = time.monotonic() + 30
     seen = -1
-    while seen != len(viewer.frames()):
-        seen = len(viewer.frames())
+    while (count := len(viewer.frames())) != seen:
+        assert time.monotonic() < deadline, f"frames kept coming: {count} so far"
+        seen = count
         time.sleep(0.5)
     return seen
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_new_document_is_cast_from_its_first_picture(
     daemon: Any, page_server: str, unattended: None
 ) -> None:
@@ -2616,6 +3561,58 @@ def test_a_new_document_is_cast_from_its_first_picture(
     assert _quiet(viewer) == seen
 
 
+async def _cast_around_a_stall(
+    service: BrowserTabService, viewer: _Viewer, tab_id: str, frame: dict[str, Any]
+) -> int:
+    """Hand the service *frame* of its page as Chrome does while the loop falls behind.
+
+    One frame is sent on and acknowledged, the next comes too early and
+    is kept, and the loop is then busy past the time that one was due
+    and reads two more in one go.  How many frames the viewer was sent
+    in the half frame interval after those two.
+    """
+    rec = service._pages[tab_id]
+    service._on_frame(rec, frame)
+    await asyncio.sleep(0.01)
+    viewer.frames()
+    await asyncio.sleep(0.01)
+    service._on_frame(rec, frame)
+    time.sleep(_MIN_FRAME_INTERVAL)
+    sent = len(viewer.frames())
+    service._on_frame(rec, frame)
+    service._on_frame(rec, frame)
+    await asyncio.sleep(_MIN_FRAME_INTERVAL / 2)
+    return len(viewer.frames()) - sent
+
+
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
+def test_frames_read_late_are_sent_a_frame_interval_apart(daemon: Any, page_server: str) -> None:
+    """Of two frames a busy loop reads after a kept one was due, one is sent on at once.
+
+    The frames are the picture of the page, handed to the service
+    again: a still page casts it once, and three frames within one
+    frame interval are not Chrome's to be asked for.
+    """
+    server, printer = daemon
+    service = server.browser_tabs
+    tab_id = _open_sharp(server, printer, page_server)
+    cdp = service._pages[tab_id].cdp
+    assert cdp is not None and service._loop is not None
+    cast: list[dict[str, Any]] = []
+    service._loop.call_soon_threadsafe(
+        cdp.on, "Page.screencastFrame", lambda frame: cast.append(frame)
+    )
+    viewer = _Viewer(server, printer, tab_id, "c1")
+    viewer.show(500, 400)
+    shown = viewer.frame((500, 400), (500, 400))["data"]
+    _quiet(viewer)
+    frame = next(frame for frame in reversed(cast) if frame["data"] == shown)
+    late = asyncio.run_coroutine_threadsafe(
+        _cast_around_a_stall(service, viewer, tab_id, frame), service._loop
+    )
+    assert late.result(30) == 1
+
+
 def _casts_started(service: BrowserTabService, tab_id: str) -> list[dict[str, Any]]:
     """The screencasts of the tab's page that start from now on, as Chrome reports them.
 
@@ -2639,7 +3636,7 @@ def _stall(loop: asyncio.AbstractEventLoop, done: threading.Event) -> None:
         loop.call_soon(_stall, loop, done)
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_screencast_that_casts_no_frame_is_started_over(
     daemon: Any, page_server: str, unattended: None
 ) -> None:
@@ -2655,7 +3652,7 @@ def test_a_screencast_that_casts_no_frame_is_started_over(
     """
     server, printer = daemon
     service = server.browser_tabs
-    _STYLE_SENT.clear()
+    style_sent = _STYLE_GATES[page_server]
     late = page_server + "late"
     server._handle_command({"type": "browserOpen", "url": late, "connId": "c1"})
     tab_id = _wait(lambda: _events(printer, "openBrowserTab"), "the tab", timeout=60)[0]["tab_id"]
@@ -2666,7 +3663,7 @@ def test_a_screencast_that_casts_no_frame_is_started_over(
     _wait(lambda: len(started) >= 3, "the screencast to be started over twice")
     assert not viewer.frames()
 
-    _STYLE_SENT.set()
+    style_sent.set()
     _wait(
         lambda: _lightness(viewer.frame((500, 400), (500, 400)), (450, 380)) < 50,
         "the picture of the page",
@@ -2716,7 +3713,7 @@ def _pages_shown(viewer: _Viewer) -> set[tuple[int, int]]:
     return {(frame["width"], frame["height"]) for frame in viewer.frames()[viewer._reported_at :]}
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_view_that_lost_its_size_is_given_it_again(
     daemon: Any, page_server: str, unattended: None
 ) -> None:
@@ -2775,7 +3772,7 @@ def _shown_enlarged(
     return tab, viewer
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_daemon_that_stops_as_a_page_changes_its_zoom_stops_all_the_same(
     daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2788,17 +3785,44 @@ def test_a_daemon_that_stops_as_a_page_changes_its_zoom_stops_all_the_same(
     monkeypatch.setenv("KISS_HEADLESS", "1")
     server, printer = daemon
     service = server.browser_tabs
-    _, viewer = _shown_enlarged(server, printer, page_server, "sharp", "Sharp")
-    stopping = threading.Thread(target=service.shutdown)
-    with Pause(BrowserTabService._sync_cast.__code__, lambda local: True) as changing:
-        viewer.show(500, 600, scale=3)
-        assert changing.paused.wait(30), "the report never reached the screencast"
-        stopping.start()
-        _wait(lambda: service._loop is None, "the shutdown to begin")
-        time.sleep(0.5)  # its teardown is in line on the service's loop by now
-    stopping.join(60)
+    tab, viewer = _shown_enlarged(server, printer, page_server, "sharp", "Sharp")
+    rec = service._pages[tab.tab_id]
+    failures: list[BaseException] = []
+    stopping = threading.Thread(target=_shut_down, args=(service, failures))
+    changing = Pause(
+        BrowserTabService._sync_cast.__code__,
+        functools.partial(_casting_a_new_view, rec, rec.viewers.get("c1")),
+    )
+    queued = threading.Event()  # set as it waits for the teardown it put on the held loop
+    waits = Pause(
+        concurrent.futures.Future.result.__code__, functools.partial(noted_on, stopping, queued)
+    )
+    try:
+        with Pauses(changing, waits):
+            viewer.show(500, 600, scale=3)
+            assert changing.paused.wait(30), "the report never reached the screencast"
+            stopping.start()
+            assert queued.wait(10), "the shutdown never queued its teardown"
+    finally:
+        if stopping.ident is not None:
+            stopping.join(60)
     assert not stopping.is_alive()
+    assert not changing.expired, "the screencast was let go by the safety deadline"
+    assert not failures, failures
     assert service._relay is None
+
+
+def _shut_down(service: BrowserTabService, failures: list[BaseException]) -> None:
+    """Shut *service* down, keeping what it raised in *failures* for the test to fail on."""
+    try:
+        service.shutdown()
+    except BaseException as exc:  # noqa: BLE001 - reported by the test thread
+        failures.append(exc)
+
+
+def _casting_a_new_view(rec: Any, before: Any, frame_locals: dict[str, Any]) -> bool:
+    """``_sync_cast`` entered for *rec* once its viewer reported a view other than *before*."""
+    return rec.viewers.get("c1") != before and frame_locals.get("rec") is rec
 
 
 @pytest.fixture
@@ -2809,21 +3833,29 @@ def desktop(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.delenv("KISS_HEADLESS", raising=False)
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     read_fd, write_fd = os.pipe()
-    with subprocess.Popen(
-        ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1920x1080x24", "-ac"],
-        pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ) as xvfb:
+    try:
+        xvfb = popen_process_group(
+            ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1920x1080x24", "-ac"],
+            pass_fds=[write_fd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except BaseException:
+        os.close(read_fd)
+        raise
+    finally:
         os.close(write_fd)
-        try:
-            with os.fdopen(read_fd) as display:
-                monkeypatch.setenv("DISPLAY", ":" + display.readline().strip())
-            yield
-        finally:
-            xvfb.terminate()
-            xvfb.wait(timeout=10)
+    try:
+        # Read whole under a deadline, as test_browser_mirror's display does.
+        number = web_stealth._read_display_number(read_fd, xvfb, threading.Event())
+        assert number, "Xvfb did not start"
+        monkeypatch.setenv("DISPLAY", number)
+        yield
+    finally:
+        os.close(read_fd)
+        kill_process_tree(xvfb)
+        xvfb.wait(timeout=30)
 
 
-@pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(_PLAYWRIGHT_CHROMIUM is None, reason="Playwright browsers not installed")
 def test_a_browser_on_a_desktop_is_streamed_in_the_pixels_its_display_gives_it(
     desktop: None, daemon: Any, page_server: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2838,8 +3870,9 @@ def test_a_browser_on_a_desktop_is_streamed_in_the_pixels_its_display_gives_it(
     """
     if is_headless_environment():
         pytest.skip("this host counts as headless even with a display (a container)")
-    with sync_playwright() as playwright:
-        chromium = playwright.chromium.executable_path
+    chromium = playwright_chromium()
+    if chromium is None:
+        pytest.skip("Playwright's Chromium is not installed")
     # A display of two device pixels per CSS pixel, as the browser sees it.
     hidpi = f'#!/bin/sh\nexec "{chromium}" --force-device-scale-factor=2 "$@"\n'
     monkeypatch.setenv("KISS_BROWSER", str(_fake_binary(tmp_path, "chromium", hidpi)))

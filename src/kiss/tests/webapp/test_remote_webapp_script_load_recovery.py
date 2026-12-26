@@ -20,20 +20,17 @@ chat, for its whole lifetime.  The asset-load guard
 ``<head>`` so it is installed before any stylesheet fetch can fail)
 now reloads the page when a same-origin ``<script src>`` or
 ``<link rel=stylesheet>`` fails to load while the document is still
-parsing: up to three times per 30 s (the network change can outlast
+parsing: up to three times in a row (the network change can outlast
 the first reload; full-suite run of 2026-10-11, where the reload's
-``remote-codex.css`` was aborted too), then the failure stays visible.
+``remote-codex.css`` was aborted too).  Then a script's document,
+which cannot boot, is given up with a Reload button.
 
 Driven against the production ``RemoteAccessServer`` + daemon of
 ``test_explorer_scm_commands.harness`` and a real headless Chromium.
 The failing load is injected with ``page.route`` (the asset's requests
 of the first one or two documents aborted, or every request for the
-loop-guard test).
-
-Not covered here: the shim's "no reload when ``sessionStorage`` throws"
-branch (a browser with site storage blocked).  Playwright has no switch
-for that, and replacing ``window.sessionStorage`` from an init script
-would test a stand-in rather than the browser.
+loop-guard test).  A tab whose ``sessionStorage`` takes no more is
+one at its quota, filled before the page's first script runs.
 """
 
 from __future__ import annotations
@@ -42,7 +39,7 @@ import functools
 import time
 
 import pytest
-from playwright.sync_api import Browser, Locator, Page, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, Locator, Page, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
 
 from kiss.tests.server.test_explorer_scm_commands import (
@@ -50,14 +47,16 @@ from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture)
 )
 
-RELOAD_STAMPS_KEY = "sorcar-asset-reloads"
-# Reloads the guard allows per 30 s window (``_MAX_RELOADS`` in the guard).
+RELOADS_KEY = "sorcar-asset-reloads"
+# Reloads in a row the guard allows for a failed asset (``_MAX_RELOADS``).
 RELOAD_BUDGET = 3
 STALLS_KEY = "sorcar-asset-stalls"
 # How long the guard waits for an asset (``_STALL_MS``), and its reloads
 # in a row for one that does not arrive (``_MAX_STALLS``).
 STALL_MS = 60_000
 STALL_BUDGET = 2
+# Request failures the host, not the injected fault, causes (``_Loads.on_request_failed``).
+HOST_FAILURES = ("ERR_NETWORK_CHANGED", "ERR_TOO_MANY_RETRIES")
 
 
 @pytest.fixture(scope="module")
@@ -80,11 +79,17 @@ def browser():
 
 
 class _Loads:
-    """Counts document navigations and the aborted asset's requests."""
+    """Counts document navigations and the aborted asset's requests.
 
-    def __init__(self, asset: str, abort_first_n: int) -> None:
+    With ``storage_full`` the tab's ``sessionStorage`` is at its quota
+    before the page's first script runs: the browser's own refusal of
+    one more item, not a stand-in for the storage.
+    """
+
+    def __init__(self, asset: str, abort_first_n: int, storage_full: bool = False) -> None:
         self.asset = asset
         self.abort_first_n = abort_first_n
+        self.storage_full = storage_full
         self.reset()
 
     def reset(self) -> None:
@@ -124,7 +129,7 @@ class _Loads:
         still happens is retried like the churn.
         """
         failure = request.failure or ""
-        if "ERR_NETWORK_CHANGED" in failure or "ERR_TOO_MANY_RETRIES" in failure:
+        if any(reason in failure for reason in HOST_FAILURES):
             self.host_failures.append(f"{request.url}: {failure}")
 
     def route(self, route) -> None:
@@ -155,17 +160,15 @@ class _Loads:
 
 
 class _Held(_Loads):
-    """Leaves the asset's requests unanswered while ``hold`` is set: no error, no end.
-
-    With ``storage_full`` the tab's ``sessionStorage`` is at its quota
-    before the page's first script runs: the browser's own refusal of
-    one more item, not a stand-in for the storage.
-    """
+    """Leaves the asset's requests unanswered while ``hold`` is set: no error, no end."""
 
     def __init__(self, asset: str, storage_full: bool = False) -> None:
-        super().__init__(asset, abort_first_n=0)
+        super().__init__(asset, abort_first_n=0, storage_full=storage_full)
+
+    def reset(self) -> None:
+        """Forget every request seen so far and hold the asset again."""
+        super().reset()
         self.hold = True
-        self.storage_full = storage_full
 
     def route(self, route) -> None:
         self.asset_requests += 1
@@ -173,42 +176,23 @@ class _Held(_Loads):
             route.continue_()
 
 
-def _open(browser: Browser, harness: ExplorerHarness, loads: _Loads) -> tuple:
-    # Service workers are blocked so every ``/media/`` request reaches
-    # the route handler (a worker installed by the first load would
-    # otherwise answer the reload from its cache and bypass ``route``).
-    context = browser.new_context(
-        ignore_https_errors=True,
-        viewport={"width": 1400, "height": 900},
-        service_workers="block",
-    )
+def _open(context: BrowserContext, harness: ExplorerHarness, loads: _Loads) -> Page:
+    """Open the webapp in *context* with *loads* watching and routing; return the page."""
     page = context.new_page()
     if isinstance(loads, _Held):
         # The guard's wait for a stalled asset is a minute of the page's clock.
         page.clock.install()
-        if loads.storage_full:
-            page.add_init_script(_FILL_STORAGE_JS)
+    if loads.storage_full:
+        page.add_init_script(_FILL_STORAGE_JS)
     page.on("request", loads.on_request)
     page.on("requestfailed", loads.on_request_failed)
     page.on("framenavigated", loads.on_frame_navigated)
     page.route(f"**/media/{loads.asset}*", loads.route)
     # The self-reload interrupts the first navigation's ``load`` event,
     # so wait for the commit only and let the assertions drive the rest.
-    # The real ``ERR_NETWORK_CHANGED`` (host interface churn on a busy
-    # CI box) can also hit the *document* request, before the injected
-    # script failure gets a chance; that is not what is under test, so
-    # retry the navigation and forget the requests the aborted attempt
-    # recorded, keeping the exact counts asserted below meaningful.
-    for attempt in range(3):
-        try:
-            page.goto(harness.base_url + "/", wait_until="commit")
-            break
-        except PlaywrightError as exc:
-            if "net::ERR_NETWORK_CHANGED" not in str(exc) or attempt == 2:
-                raise
-            loads.reset()
-            time.sleep(1.0)
-    return context, page
+    # A host failure of this document request is retried by the caller.
+    page.goto(harness.base_url + "/", wait_until="commit")
+    return page
 
 
 # Items of every size down to one character, until none fits.
@@ -221,11 +205,10 @@ for (let size = 1 << 22; size >= 1; size >>= 1) {
 """
 
 
-def _reload_stamps(page: Page) -> list[float]:
-    """The guard's reload timestamps (ms) stored in the tab's sessionStorage."""
-    return list(
-        page.evaluate(f"JSON.parse(sessionStorage.getItem('{RELOAD_STAMPS_KEY}')) || []")
-    )
+def _reload_count(page: Page) -> str | None:
+    """The guard's count of reloads in a row, kept in the tab's sessionStorage."""
+    count: str | None = page.evaluate(f"sessionStorage.getItem('{RELOADS_KEY}')")
+    return count
 
 
 _CHAT_CLEAR_OF_SIDEBAR_JS = """
@@ -263,23 +246,33 @@ def _run_unless_network_churn(
 ) -> None:
     """Run ``check(page, loads)`` on a fresh page; retry when the host's network churn interfered.
 
-    The guard reloads at most three times per 30 s, so when the host
+    The guard reloads at most three times in a row, so when the host
     fails one of a *reloaded* page's own assets, or a reload's document
     request itself (``_Loads.on_request_failed`` lists the two ways), the
     counts asserted below are off by that extra reload, the reload budget
-    is spent, or the page is Chromium's error page.  That uninjected
-    failure is not what is under test: when one was seen the scenario is
-    retried, up to three times, in a fresh context (fresh
-    ``sessionStorage``).  Any other failure propagates.
+    is spent, or the page is Chromium's error page; the first
+    navigation itself can fail that way too.  That uninjected failure is
+    not what is under test: when one was seen the scenario is retried,
+    up to three times, in a fresh context (fresh ``sessionStorage``, and
+    no page of a failed attempt left to commit an error document into
+    the reset counts).  Any other failure propagates.
     """
     for attempt in range(3):
         loads.reset()
-        context, page = _open(browser, harness, loads)
+        # Service workers are blocked so every ``/media/`` request reaches
+        # the route handler (a worker installed by the first load would
+        # otherwise answer the reload from its cache and bypass ``route``).
+        context = browser.new_context(
+            ignore_https_errors=True,
+            viewport={"width": 1400, "height": 900},
+            service_workers="block",
+        )
         try:
-            check(page, loads)
+            check(_open(context, harness, loads), loads)
             return
-        except (AssertionError, PlaywrightError):
-            if not loads.host_failures or attempt == 2:
+        except (AssertionError, PlaywrightError) as exc:
+            host_failed = loads.host_failures or any(r in str(exc) for r in HOST_FAILURES)
+            if not host_failed or attempt == 2:
                 raise
         finally:
             context.close()
@@ -312,7 +305,9 @@ def _check_recovered(page: Page, loads: _Loads) -> None:
     assert per_document[failing] == 1, loads.asset_log
     assert len(loads.asset_documents) == sum(per_document), loads.asset_log
     assert loads.documents == loads.abort_first_n + 1, loads.documents
-    assert len(_reload_stamps(page)) == loads.abort_first_n
+    # The document that parsed gave the reloads back.
+    page.wait_for_load_state("domcontentloaded")
+    assert _reload_count(page) is None
     # The recovered page is fully live: the config reply landed.
     page.wait_for_function(
         "document.getElementById('meta-workdir').textContent.length > 1",
@@ -324,11 +319,18 @@ def _check_recovered(page: Page, loads: _Loads) -> None:
     page.wait_for_function(_CHAT_CLEAR_OF_SIDEBAR_JS, timeout=10000)
 
 
-def test_a_script_that_keeps_failing_reloads_three_times_then_stays(browser, harness):
-    # A really broken asset (every fetch fails) must not put the page in
-    # a reload loop: the stamps guard allows three reloads per 30 s.
+@pytest.mark.parametrize("storage_full", [False, True])
+def test_a_script_that_keeps_failing_reloads_three_times_then_is_given_up(
+    browser, harness, storage_full,
+):
+    """A really broken asset (every fetch fails) must not put the page in
+    a reload loop: three reloads in a row, then the document, which
+    cannot boot, says so with a Reload button.  A tab whose storage
+    keeps no count gives the first document up."""
     _run_unless_network_churn(
-        browser, harness, _Loads("api.js", abort_first_n=10**6), _check_reloaded_thrice_then_stayed,
+        browser, harness,
+        _Loads("api.js", abort_first_n=10**6, storage_full=storage_full),
+        _check_reloaded_thrice_then_given_up,
     )
 
 
@@ -465,23 +467,20 @@ _COUNT_FRAMES_JS = """
 """
 
 
-def _check_reloaded_thrice_then_stayed(page: Page, loads: _Loads) -> None:
-    # Three reloads plus their page loads.
-    loads_expected = RELOAD_BUDGET + 1
-    _wait_for_commits(page, loads, loads_expected)
-    assert loads.documents == loads_expected, loads.documents
-    page.wait_for_load_state("load")
-    stamps = _reload_stamps(page)
-    assert len(stamps) == RELOAD_BUDGET, stamps
-    page.wait_for_timeout(5000)
-    assert loads.documents == loads_expected, loads.documents
-    assert loads.aborted == loads_expected, loads.aborted
-    assert _reload_stamps(page) == stamps
-    # The failure stays visible instead of a blank flicker loop.
+def _check_reloaded_thrice_then_given_up(page: Page, loads: _Loads) -> None:
+    # Three reloads plus their page loads (none with no storage).
+    reloads = 0 if loads.storage_full else RELOAD_BUDGET
+    _wait_for_commits(page, loads, reloads + 1)
+    assert loads.documents == reloads + 1, loads.documents
+    _reload_button(page).wait_for(timeout=30000)
+    page.wait_for_timeout(2000)
+    assert loads.documents == reloads + 1, loads.documents
+    assert loads.aborted == reloads + 1, loads.aborted
+    assert _reload_count(page) == (None if loads.storage_full else str(RELOAD_BUDGET))
+    # The failure is said, with the Reload button, instead of a spinner
+    # that would turn for good or a blank flicker loop.
+    _check_given_up(page)
     assert page.evaluate(
         "getComputedStyle(document.getElementById('app')).display"
     ) == "none"
-    assert page.evaluate(
-        "getComputedStyle(document.getElementById('kiss-server-loading')).display"
-    ) != "none"
 

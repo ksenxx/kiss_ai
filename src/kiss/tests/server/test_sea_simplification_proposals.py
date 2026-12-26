@@ -46,7 +46,6 @@ import pytest
 from kiss.agents.seas.base.base_sea import channel_work_dir
 from kiss.agents.sorcar import agent_dispatch, cron_agent, daemon_client, sea_commands
 from kiss.agents.sorcar.agent_dispatch import make_run_agent_tool
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.sea_apply import (
     CHANNEL_PREAMBLE,
     DISPATCHER_SETTINGS,
@@ -66,12 +65,14 @@ from kiss.agents.sorcar.sea_settings import (
     resolve_settings,
 )
 from kiss.agents.sorcar.sorcar_agent import TOOL_PROFILES
+from kiss.tests.agents.sorcar.test_tool_profiles import _bare_agent
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     IsolatedKissHome,
     StandInModelServer,
     finish_response,
     request_text,
+    serve_local_daemon,
     tool_call_response,
 )
 
@@ -84,6 +85,22 @@ def home() -> Iterator[IsolatedKissHome]:
         yield isolated
     finally:
         isolated.cleanup()
+
+
+@pytest.fixture
+def daemon_endpoint(
+    home: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[str]:
+    """A private kiss-web daemon in *home* (the real dispatch target).
+
+    Yields its endpoint file, which ``KISS_SORCAR_LOCAL`` names for the test;
+    :func:`serve_local_daemon` joins the task threads, shuts the server down
+    and closes its loop on every exit, a failed start included.
+    """
+    endpoint_file = str(home.tmpdir / "sorcar-local.json")
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", endpoint_file)
+    with serve_local_daemon(endpoint_file, str(home.repo)):
+        yield endpoint_file
 
 
 @pytest.fixture
@@ -106,21 +123,6 @@ def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
-
-
-def _bare_agent(work_dir: Path) -> ChatSorcarAgent:
-    """A parent agent with the attributes ``run()`` sets before ``_get_tools``."""
-    agent = ChatSorcarAgent("proposals-parent")
-    agent._use_web_tools = False
-    agent._is_parallel = True
-    agent._use_memory_override = None
-    agent._append_basic_tools = True
-    agent.web_use_tool = None
-    agent._memory_tools = None
-    agent.work_dir = str(work_dir)
-    agent.docker_manager = None
-    agent.printer = None
-    return agent
 
 
 # ---------------------------------------------------------------------------
@@ -297,12 +299,7 @@ class Sea(BaseSea):
         sea_commands.base_prompt(layers, "hello", "")
     # The option form of an appended text stays available to a caller.
     assert agent_dispatch.OPTION_TYPES["add_to_prompt"] is str
-    assert run_tool_doc_mentions("add_to_prompt")
-
-
-def run_tool_doc_mentions(key: str) -> bool:
-    """Return whether the ``run_agent`` tool's docstring names *key*."""
-    return key in (make_run_agent_tool("").__doc__ or "")
+    assert "add_to_prompt" in (make_run_agent_tool("").__doc__ or "")
 
 
 # ---------------------------------------------------------------------------
@@ -532,8 +529,8 @@ class Sea(BaseSea):
         return 'yes'
 """,
     )
-    assert "register_as_model() of SEA " in sea_commands.sea_check("b", bad_register)
-    assert "must return a bool, got str" in sea_commands.sea_check("b", bad_register)
+    report = sea_commands.sea_check("b", bad_register)
+    assert "register_as_model() of SEA " in report and "must return a bool, got str" in report
     for body in (
         "    def on_picked_as_model(self):\n        return 17\n",
         "    def on_picked_as_model(self, *, work_dir):\n        return 'ok'\n",
@@ -580,48 +577,23 @@ register_as_model = None
 # ---------------------------------------------------------------------------
 
 
-class _Daemon:
-    """A private kiss-web daemon in the isolated home (the real dispatch target)."""
-
-    def __init__(self, home: IsolatedKissHome) -> None:
-        import asyncio
-
-        from kiss.server.web_server import RemoteAccessServer
-
-        self.endpoint_file = str(home.tmpdir / "sorcar-local.json")
-        self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
-        self._thread.start()
-        self._server = RemoteAccessServer(
-            local_endpoint_file=self.endpoint_file, work_dir=str(home.repo),
-        )
-        started = asyncio.run_coroutine_threadsafe(self._server.start_private_async(), self._loop)
-        started.result(timeout=30)
-
-    def stop(self) -> None:
-        import asyncio
-
-        asyncio.run_coroutine_threadsafe(self._server.stop_async(), self._loop).result(timeout=15)
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        self._thread.join(timeout=5)
-        self._loop.close()
-
-
 _JOB_ID = re.compile(r"job (agent-[0-9a-f]{8})")
 
 
 def test_run_agent_wait_false_returns_a_job_the_parent_waits_on_or_kills(
-    home: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch,
+    home: IsolatedKissHome, daemon_endpoint: str,
 ) -> None:
     """A parent starts two background children; one finishes, one is killed."""
     from kiss.server import sorcar
 
-    daemon = _Daemon(home)
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", daemon.endpoint_file)
     release = threading.Event()
+    # The fast child answers only once the parent has seen its job notice.
+    fast_release = threading.Event()
     slow_started = threading.Event()
     parent_steps: list[str] = []
     children_seen: list[str] = []
+    job_ids: dict[str, str] = {}
+    observed: dict[str, bool] = {}
 
     def responder(request: dict[str, Any]) -> dict[str, Any]:
         text = request_text(request)
@@ -630,6 +602,7 @@ def test_run_agent_wait_false_returns_a_job_the_parent_waits_on_or_kills(
         # now)`` marker.
         if re.search(r"# Task[^\n]*\s+CHILD-FAST", text):
             children_seen.append("fast")
+            observed["fast_released"] = fast_release.wait(60)
             return finish_response("fast child done")
         if re.search(r"# Task[^\n]*\s+CHILD-SLOW", text):
             # Busy in short Bash steps (never wedged inside one model
@@ -648,22 +621,24 @@ def test_run_agent_wait_false_returns_a_job_the_parent_waits_on_or_kills(
                 "run_agent", {"task": "CHILD-FAST say done", "wait": "false", "timeout": "60"},
             )
         if step == 2:
+            job_ids["fast"] = _JOB_ID.findall(text)[0]
+            fast_release.set()
             return tool_call_response(
                 "run_agent", {"task": "CHILD-SLOW wait for me", "wait": "false", "timeout": "60"},
             )
-        ids = _JOB_ID.findall(text)
         if step == 3:
+            job_ids["slow"] = next(i for i in _JOB_ID.findall(text) if i != job_ids["fast"])
             return tool_call_response(
-                "agent_job", {"job_id": ids[0], "action": "wait", "timeout_seconds": "60"},
+                "agent_job", {"job_id": job_ids["fast"], "action": "wait", "timeout_seconds": "60"},
             )
         if step == 4:
-            return tool_call_response("agent_job", {"job_id": ids[1], "action": "tail"})
+            return tool_call_response("agent_job", {"job_id": job_ids["slow"], "action": "tail"})
         if step == 5:
             # Kill the slow child while it RUNS (what the test is about):
             # on a loaded machine it may not have reached its first model
             # call yet when the parent gets here.
-            slow_started.wait(60)
-            return tool_call_response("agent_job", {"job_id": ids[1], "action": "kill"})
+            observed["slow_started"] = slow_started.wait(60)
+            return tool_call_response("agent_job", {"job_id": job_ids["slow"], "action": "kill"})
         if step == 6:
             return tool_call_response("agent_job", {"job_id": "agent-00000000", "action": "tail"})
         return finish_response("parent done")
@@ -675,16 +650,18 @@ def test_run_agent_wait_false_returns_a_job_the_parent_waits_on_or_kills(
             work_dir=str(home.repo),
             model=STANDIN_MODEL,
             model_config=model.model_config,
-            endpoint_file=daemon.endpoint_file,
+            endpoint_file=daemon_endpoint,
             timeout=300,
         )
     finally:
+        fast_release.set()
         release.set()
         model.stop()
-        daemon.stop()
     assert result.success is True, result
     assert "parent done" in result.text
     assert sorted(children_seen) == ["fast", "slow"]
+    assert observed == {"fast_released": True, "slow_started": True}, observed
+    assert job_ids["fast"] != job_ids["slow"]
     # Step 2 saw the first job notice; step 3 the second.
     assert "Started the sorcar agent task as job agent-" in parent_steps[1]
     assert "agent_job(" in parent_steps[1]
@@ -706,9 +683,7 @@ def test_agent_job_validates_its_arguments_and_sees_only_its_owners_jobs() -> No
     job = agent_dispatch.AgentJob(
         "agent-test0001", "x", owner, threading.Event(), threading.Event(),
     )
-    job.thread = threading.Thread(target=lambda: None)
-    job.thread.start()
-    job.thread.join()
+    job.thread = threading.Thread()  # never started: a finished job's thread is not alive
     job.result = "done"
     with agent_dispatch._AGENT_JOBS_LOCK:
         agent_dispatch._AGENT_JOBS[job.job_id] = job

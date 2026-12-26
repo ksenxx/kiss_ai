@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import yaml
 
@@ -42,38 +42,33 @@ class TestSorcarAgentCallbackWiring:
             if agent.web_use_tool is not None:
                 agent.web_use_tool.close()
 
-    def test_run_sets_callbacks_temporarily(self) -> None:
+    def test_run_sets_callbacks_temporarily(self, tmp_path: Path) -> None:
+        # A real run on the scripted model: the model asks a question, the
+        # run's callback answers it, and the run clears the callback after.
         agent = SorcarAgent("test")
-        parent_class = cast(Any, agent.__class__.__mro__[1])
-        original_perform = parent_class.perform_task
-        captured: dict[str, object] = {}
+        asked: list[tuple[str, object]] = []
 
         def ask_callback(question: str) -> str:
+            asked.append((question, agent._ask_user_question_callback))
             return f"UI: {question}"
 
-        def fake_perform(
-            self: object, tools: list, attachments: list | None = None,
-        ) -> str:
-            del self, attachments
-            captured["ask"] = getattr(agent, "_ask_user_question_callback", None)
-            callables = [t for t in tools if callable(t)]
-            ask_tool = next(t for t in callables if t.__name__ == "ask_user_question")
-            captured["answer"] = ask_tool("hello")
-            return "success: true\nis_continue: false\nsummary: ok\n"
-
-        parent_class.perform_task = fake_perform  # type: ignore[method-assign]
-        try:
-            result = agent.run(
-                prompt_template="task",
+        script = [
+            tool_call_body("ask_user_question", {"question": "hello"}, 1000),
+            finish_body(DONE, prompt_tokens=1000),
+        ]
+        with serve(script) as (url, requests):
+            result = yaml.safe_load(agent.run(
+                prompt_template="task", model_name=MODEL, work_dir=str(tmp_path),
+                max_steps=5, max_budget=1.0,
+                model_config={"base_url": url, "api_key": "local"},
+                use_memory=False, verbose=False,
                 ask_user_question_callback=ask_callback,
-            )
-        finally:
-            parent_class.perform_task = original_perform  # type: ignore[method-assign]
+            ))
 
-        assert "success: true" in result
-        assert captured["ask"] is ask_callback
-        assert captured["answer"] == "UI: hello"
-        assert getattr(agent, "_ask_user_question_callback", None) is None
+        assert result["success"] is True and result["summary"] == DONE
+        assert asked == [("hello", ask_callback)]
+        assert "UI: hello" in _tool_result(requests[1])
+        assert agent._ask_user_question_callback is None
         assert agent.web_use_tool is None
 
 

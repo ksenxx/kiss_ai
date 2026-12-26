@@ -25,7 +25,7 @@ from pathlib import Path
 
 from kiss.agents.sorcar.sea_settings import file_stamp
 from kiss.core import singularity, user_config
-from kiss.core.config import machine_home
+from kiss.core.config import machine_path
 from kiss.server import relay_key, tunnel_backends
 
 MAX_ALLOWED_USERS = 100
@@ -37,10 +37,42 @@ OWNER_ONLY = "Only the owner of this machine can change this."
 ONE_USER = "Only the owner signs in to this machine."
 """Why a daemon of one user lets nobody else in (an enrolment that names other users)."""
 
+NOBODY = "<nobody>"
+"""Names the owner of a machine that is signed in nowhere, where an empty text says something
+else: an event that is meant for one user names that user (``connUser``), and an empty name
+there means that it is meant for whoever holds the connection.  No account has this name:
+it is neither an address nor a name that the tunnel server grants."""
+
 _EMAIL = re.compile(r"[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+")
 """A well-formed address: something, ``@``, and a dotted host name; no white space."""
 
 _EMAIL_MAX_CHARS = 254
+
+_WHITE_SPACE = (
+    "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+"""The white space of Unicode (its ``White_Space`` property), which :func:`folded` removes."""
+
+
+def folded(address: str) -> str:
+    """Return *address* as addresses are compared: no white space around it, in lower case.
+
+    The tunnel server tells a machine which account signs in, and is
+    told whom the machine lets in: the two have to spell every address
+    alike, so this is the spelling of the tunnel server.  White space
+    is what Unicode calls so (:data:`_WHITE_SPACE`; ``str.strip``
+    removes four control characters besides).  Lower case is, of each
+    character, the one lower-case character that Unicode lists for it
+    alone, whatever stands around it.  ``str.lower`` differs for two:
+    it writes a capital I with a dot (U+0130) as an ``i`` and a
+    combining dot, and a capital sigma that ends a word as a final
+    sigma.  A spelling that this returns is left as it is by
+    ``str.lower``, with which an address is lower-cased elsewhere.
+    """
+    return "".join(
+        "i" if char == "\u0130" else char.lower() for char in address.strip(_WHITE_SPACE)
+    )
 
 
 def normalized_email(value: object) -> str:
@@ -50,10 +82,10 @@ def normalized_email(value: object) -> str:
         value: Anything a client or a file may hold where an address belongs.
 
     Returns:
-        The address lower-cased and without surrounding white space; empty
-        when *value* is not a well-formed address.
+        The address lower-cased and without surrounding white space
+        (:func:`folded`); empty when *value* is not a well-formed address.
     """
-    email = value.strip().lower() if isinstance(value, str) else ""
+    email = folded(value) if isinstance(value, str) else ""
     return email if len(email) <= _EMAIL_MAX_CHARS and _EMAIL.fullmatch(email) else ""
 
 
@@ -62,9 +94,9 @@ def owner() -> str:
 
     The account the machine is signed in to the tunnel server with
     (:func:`tunnel_backends.account <kiss.server.tunnel_backends.account>`),
-    lower-cased.  Reads the settings and the saved login.
+    lower-cased (:func:`folded`).  Reads the settings and the saved login.
     """
-    return tunnel_backends.account().strip().lower()
+    return folded(tunnel_backends.account())
 
 
 def settings_stamp() -> tuple[object, object, object]:
@@ -77,7 +109,7 @@ def settings_stamp() -> tuple[object, object, object]:
     or by anything else.  Costs three ``stat``.
     """
     return (
-        file_stamp(Path(user_config.CONFIG_PATH)),
+        file_stamp(user_config.CONFIG_PATH),
         file_stamp(tunnel_backends.saved_login_path()),
         file_stamp(relay_key.pins_path()),
     )
@@ -94,7 +126,7 @@ def owner_now() -> str:
     (:func:`settings_stamp`): what a daemon asks for every frame it is
     sent.  May be called from any thread.
     """
-    home = machine_home()
+    home = machine_path()
     stamp = settings_stamp()
     seen = _owners.get(home)
     if seen is None or seen[0] != stamp:

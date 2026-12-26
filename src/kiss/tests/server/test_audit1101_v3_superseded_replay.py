@@ -28,6 +28,7 @@ captured from the printer's broadcast.  No mocks.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import shutil
 import tempfile
@@ -39,18 +40,19 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 import kiss.agents.sorcar.persistence as th
+from kiss.core.locked import _race_delay
 from kiss.server import agent_state
 from kiss.server.server import AgentServer, _coerce_id
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.agents.sorcar.test_steer_inputs import _redirect, _restore
+from kiss.tests.conftest import in_call, wait_for
 from kiss.tests.local_ws import (
     LocalReader,
     LocalWriter,
     _generate_self_signed_cert,
     open_local_connection,
 )
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.pause import Pause
+from kiss.tests.persistence_helpers import redirect_db, restore_db
+from kiss.tests.server.pause import Pause, Pauses
 
 _TAB = "shared-tab"
 
@@ -81,7 +83,8 @@ class TestSupersededReplay(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="kiss-superseded-replay-")
-        self.saved = _redirect(self.tmp)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(restore_db, redirect_db(Path(self.tmp) / ".kiss"))
         self.server = AgentServer()
         self.server.use_private_tab_registry(Path(self.tmp) / "tabs.json")
         self.events: list[dict] = []
@@ -90,11 +93,6 @@ class TestSupersededReplay(unittest.TestCase):
         self.task_b, self.chat_b = th._add_task("chat B task")
         th._append_chat_event({"type": "text_delta", "text": "A transcript"}, task_id=self.task_a)
         th._append_chat_event({"type": "text_delta", "text": "B transcript"}, task_id=self.task_b)
-
-    def tearDown(self) -> None:
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _frames(self, kind: str) -> list[dict]:
         return [e for e in self.events if e.get("type") == kind and e.get("tabId") == _TAB]
@@ -141,18 +139,10 @@ class TestSupersededReplay(unittest.TestCase):
         first_call: Callable[..., None] | None = None,
     ) -> None:
         """Run replay *first* on a thread held at *held_at* while *second* completes."""
-        failures: list[BaseException] = []
-        with Pause(held_at, lambda _locals: threading.current_thread().name == "held") as pause:
-            held = threading.Thread(
-                target=first_call or self._replay, args=(*first, failures), name="held",
-            )
-            held.start()
-            self.assertTrue(pause.paused.wait(10), "replay A never reached the hold")
-            self.server._replay_session(second[0], _TAB, task_id=second[1], conn_id=second[2])
-            pause.release()
-            held.join(10)
-        self.assertFalse(held.is_alive())
-        self.assertEqual(failures, [])
+        second_replay = functools.partial(
+            self.server._replay_session, second[0], _TAB, task_id=second[1], conn_id=second[2],
+        )
+        self._race_action(first, second_replay, held_at, first_call)
 
     def _live(self, task_id: str, chat_id: str) -> None:
         """Register *task_id* as a running task of *chat_id* launched from its own tab."""
@@ -240,12 +230,16 @@ class TestSupersededReplay(unittest.TestCase):
                 target=self._replay, args=(self.chat_a, self.task_a, "", failures), name="held",
             )
             held.start()
-            self.assertTrue(pause.paused.wait(10), "the replay never judged the named task")
-            running, _ = th._add_task("chat A next task", self.chat_a)
-            th._append_chat_event({"type": "text_delta", "text": "A run"}, task_id=running)
-            self._live(running, self.chat_a)
-            pause.release()
-            held.join(10)
+            try:
+                self.assertTrue(pause.paused.wait(10), "the replay never judged the named task")
+                running, _ = th._add_task("chat A next task", self.chat_a)
+                th._append_chat_event(
+                    {"type": "text_delta", "text": "A run"}, task_id=running,
+                )
+                self._live(running, self.chat_a)
+            finally:
+                pause.release()
+                held.join(10)
         self.assertFalse(held.is_alive())
         self.assertEqual(failures, [])
         transcripts = self._frames("task_events")
@@ -366,10 +360,12 @@ class TestSupersededReplay(unittest.TestCase):
                 target=self._replay, args=(self.chat_b, self.task_b, "", failures), name="held",
             )
             held.start()
-            self.assertTrue(pause.paused.wait(10), "replay B never reached its commit")
-            self.server._defer_replay(self.chat_b, _TAB, self.task_b, "second-client")
-            pause.release()
-            held.join(10)
+            try:
+                self.assertTrue(pause.paused.wait(10), "replay B never reached its commit")
+                self.server._defer_replay(self.chat_b, _TAB, self.task_b, "second-client")
+            finally:
+                pause.release()
+                held.join(10)
         self.assertFalse(held.is_alive())
         self.assertEqual(failures, [])
         self.assertEqual(
@@ -503,10 +499,14 @@ class TestSupersededReplay(unittest.TestCase):
         ) as pause:
             held = threading.Thread(target=replay, name="held")
             held.start()
-            self.assertTrue(pause.paused.wait(10), "the replay never reached the announcement")
-            self.server._close_tab(sub_tab)
-            pause.release()
-            held.join(10)
+            try:
+                self.assertTrue(
+                    pause.paused.wait(10), "the replay never reached the announcement",
+                )
+                self.server._close_tab(sub_tab)
+            finally:
+                pause.release()
+                held.join(10)
         self.assertFalse(held.is_alive())
         self.assertEqual(failures, [])
         kinds = [
@@ -539,7 +539,8 @@ class TestSupersededReplay(unittest.TestCase):
                 and threading.current_thread().name == "held"
             ):
                 paused.set()
-                go.wait(10)
+                if not go.wait(10):
+                    failures.append(TimeoutError("the parked offer was never released"))
             self.events.append(event)
 
         self.server.printer.broadcast = sink  # type: ignore[assignment]
@@ -565,16 +566,27 @@ class TestSupersededReplay(unittest.TestCase):
                 th._close_thread_db()
 
         held = threading.Thread(target=children, name="held")
-        held.start()
-        self.assertTrue(paused.wait(10), "the parent replay never reached the child's offer")
         takeover = threading.Thread(target=take_over, name="takeover")
-        takeover.start()
-        # Lands inside the window when there is one; blocks on the lock
-        # the offer is now sent under otherwise.
-        takeover.join(1.0)
-        go.set()
-        held.join(10)
-        takeover.join(10)
+        held.start()
+        try:
+            self.assertTrue(paused.wait(10), "the parent replay never reached the child's offer")
+            # The parked offer holds the lock a takeover commits under:
+            # probed before the takeover starts, so no other thread holds it.
+            lock = self.server._state_lock
+            if lock.acquire(blocking=False):
+                lock.release()
+                self.fail("the child's offer is sent outside the state lock")
+            # The takeover is inside its replay, competing for that lock.
+            takeover.start()
+            self.assertTrue(
+                wait_for(lambda: in_call(takeover, "_replay_session"), 10),
+                "the takeover never entered its replay",
+            )
+        finally:
+            go.set()
+            held.join(10)
+            if takeover.ident is not None:
+                takeover.join(10)
         self.assertFalse(held.is_alive() or takeover.is_alive())
         self.assertEqual(failures, [])
         self.assertEqual(self.server._tab_chat_views[child_tab], self.chat_b)
@@ -611,11 +623,11 @@ class TestSupersededReplay(unittest.TestCase):
         )
         self.assertEqual(self._about(child_tab), [], "offered below the rebound tab")
 
-    def _walk_losing_its_child_tab(self, held_at: Any, finish: bool = False) -> list[str]:
+    def _walk_losing_its_child_tab(self, held_at: Any) -> list[str]:
         """What a walk held at *held_at* sends about a child's tab another sub-agent took.
 
-        The child also finishes inside the window when *finish*; a
-        later, scoped walk of the same parent is included.
+        The child also finishes inside the window; a later, scoped walk
+        of the same parent is included.
         """
         child = self._live_child()
         child_tab = f"parent-tab__sub_{child}"
@@ -624,8 +636,7 @@ class TestSupersededReplay(unittest.TestCase):
         taken: list[int] = []
 
         def take_over() -> None:
-            if finish:
-                agent_state.unregister(child)
+            agent_state.unregister(child)
             self.server._replay_session(self.chat_b, child_tab, task_id=other)
             taken.append(len(self.events))
 
@@ -647,7 +658,7 @@ class TestSupersededReplay(unittest.TestCase):
         ``test_deferred_child_offer_is_not_sent_after_a_chat_takeover_of_its_tab``.)
         """
         done = AgentServer._emit_pending_ask.__code__
-        self.assertEqual(self._walk_losing_its_child_tab(done, finish=True), [], "completion")
+        self.assertEqual(self._walk_losing_its_child_tab(done), [], "completion")
 
     def test_scoped_replay_of_a_tab_closed_meanwhile_does_not_reopen_it(self) -> None:
         """A18-3 (astra) / A18-1 (fable): a ready's refresh of a closed tab stands down."""
@@ -738,11 +749,16 @@ class TestSupersededReplay(unittest.TestCase):
                 target=first_call or self._replay, args=(*first, failures), name="held",
             )
             held.start()
-            self.assertTrue(pause.paused.wait(10), "the held thread never reached its hold")
-            action()
-            pause.release()
-            held.join(10)
+            try:
+                self.assertTrue(pause.paused.wait(10), "the held thread never reached its hold")
+                action()
+            finally:
+                # Released and joined on a failure too: a held thread
+                # left running would outlive the test's database.
+                pause.release()
+                held.join(10)
         self.assertFalse(held.is_alive())
+        self.assertFalse(pause.expired, "the hold expired before the action was through")
         self.assertEqual(failures, [])
 
     def test_publishing_replay_subscribes_the_tab_as_a_viewer_only_at_its_commit(self) -> None:
@@ -751,10 +767,10 @@ class TestSupersededReplay(unittest.TestCase):
         The attach subscribed the tab to chat A's live task before the
         binding was published and committed, so a token A streamed in
         that window was fanned out to every surface stamped with a tab
-        still showing chat B.  The attach now subscribes the tab
-        headless (its copies reach local peers only, see
-        ``WebPrinter._fanout``) and the commit makes it a viewer under
-        the lock that binds the tab.
+        still showing chat B.  A publishing replay now subscribes its
+        tab in its commit alone, under the lock that binds the tab:
+        until then no copy of the task's frames carries the tab's id,
+        for a local peer either.
         """
         self._live(self.task_a, self.chat_a)
         self.server._replay_session(self.chat_b, _TAB, task_id=self.task_b)
@@ -768,16 +784,16 @@ class TestSupersededReplay(unittest.TestCase):
                 target=self._replay, args=(self.chat_a, self.task_a, "", failures), name="held",
             )
             held.start()
-            self.assertTrue(pause.paused.wait(10), "replay A never reached its publication")
-            targets, headless = self.server.printer._fanout_plan(self.task_a)
-            self.assertIn(_TAB, targets)
-            self.assertIn(
-                _TAB, headless,
-                "the tab was a viewer of chat A's task while it still showed chat B",
-            )
-            self.assertEqual(self.server._tab_chat_views[_TAB], self.chat_b)
-            pause.release()
-            held.join(10)
+            try:
+                self.assertTrue(pause.paused.wait(10), "replay A never reached its publication")
+                self.assertNotIn(
+                    _TAB, self.server.printer._fanout_plan(self.task_a)[0],
+                    "the tab was sent chat A's task while it still showed chat B",
+                )
+                self.assertEqual(self.server._tab_chat_views[_TAB], self.chat_b)
+            finally:
+                pause.release()
+                held.join(10)
         self.assertFalse(held.is_alive())
         self.assertEqual(failures, [])
         targets, headless = self.server.printer._fanout_plan(self.task_a)
@@ -785,6 +801,172 @@ class TestSupersededReplay(unittest.TestCase):
         self.assertEqual(self.server._tab_chat_views[_TAB], self.chat_a)
         self.assertEqual([ev["running"] for ev in self._frames("status")], [True])
         self.assertEqual([ev["chat_id"] for ev in self._frames("task_events")], [self.chat_a])
+
+    def _run_starts_behind_the_attach(
+        self,
+        chat_id: str,
+        conn_id: str,
+        run_tab: str,
+        key: str = "",
+        finished: bool = False,
+        before_retry: Callable[[], object] | None = None,
+    ) -> str:
+        """Replay idle *chat_id* into the tab; a run of it starts in *run_tab* behind the attach.
+
+        The run is registered and titles its own tab, as ``_cmd_run``
+        does.  Without a *key* it has its row by then and subscribes
+        the chat's tabs, as its worker does; with one it is still in
+        its setup.  A *finished* run is over (its row recorded, its
+        state gone) before the replay goes on.  *before_retry* runs
+        while the replay is held at the start of its second pass.
+        Returns the key the run has.
+        """
+        failures: list[BaseException] = []
+        attach = Pause(
+            _race_delay.__code__, lambda _locals: threading.current_thread().name == "held",
+        )
+        retry = Pause(
+            AgentServer._replay_session.__code__,
+            lambda _locals: before_retry is not None and attach.paused.is_set()
+            and threading.current_thread().name == "held",
+        )
+        with Pauses(attach, retry):
+            held = threading.Thread(
+                target=self._replay, args=(chat_id, None, conn_id, failures), name="held",
+            )
+            held.start()
+            try:
+                self.assertTrue(attach.paused.wait(10), "the replay never attached")
+                row = "" if key else th._add_task("the run", chat_id)[0]
+                state = agent_state.AgentState(
+                    key or row, chat_id=chat_id, tab_id=run_tab, server_owned=True,
+                    is_task_active=True,
+                )
+                state.last_user_prompt = "the run"
+                agent_state.register(state)
+                self.addCleanup(agent_state.unregister, state.task_id, state)
+                if run_tab == _TAB:
+                    self.server._registry_update_tab(
+                        _TAB, chat_id=chat_id, title="the run", task_id="", create=True,
+                        by_run=True,
+                    )
+                if row:
+                    self.server._on_run_task_id_allocated(
+                        row, chat_id, source_tab_id=run_tab, start_ms=1,
+                    )
+                if finished:
+                    th._append_chat_event({"type": "text_delta", "text": "run"}, task_id=row)
+                    agent_state.unregister(state.task_id, state)
+                attach.release()
+                if before_retry is not None:
+                    self.assertTrue(retry.paused.wait(10), "the replay was not done again")
+                    before_retry()
+            finally:
+                # Released and joined on a failure too (see _race_action).
+                attach.release()
+                retry.release()
+                held.join(10)
+        self.assertFalse(held.is_alive())
+        self.assertEqual(failures, [])
+        return state.task_id
+
+    def _assert_the_tab_shows_the_run(self, key: str) -> None:
+        """The tab follows the run *key* and was sent its transcript, the finished task's never."""
+        self.assertEqual(
+            self.server.printer.tasks_for_tab(_TAB), [key], "the replay cut the tab off the run",
+        )
+        self.assertEqual(
+            [ev["task"] for ev in self._frames("task_events")], ["the run"],
+            "the finished task's transcript was sent behind the run's first frames",
+        )
+        self.assertNotIn(
+            False, [ev["running"] for ev in self._frames("status")],
+            "the tab was told idle in the middle of the run",
+        )
+        self.assertIs(self._frames("status")[-1]["running"], True)
+        self.assertNotIn(_TAB, self.server._tab_opened_task_ids)
+
+    def _title(self) -> str:
+        """The title the registry gives the tab."""
+        return next(t["title"] for t in self.server.tab_registry.snapshot() if t["tabId"] == _TAB)
+
+    def test_idle_chat_replay_yields_to_a_run_the_tab_starts_behind_its_attach(self) -> None:
+        """A run started in the tab between the replay's attach and its commit wins.
+
+        The attach found the chat idle; the commit then took the run's
+        subscription for a superseded replay's and dropped it, and the
+        finished task's transcript replaced the run's first frames.
+        The tab must be shown the run, as by a replay asked for once
+        the run had started.
+        """
+        running = self._run_starts_behind_the_attach(self.chat_a, "", _TAB)
+        self._assert_the_tab_shows_the_run(running)
+        self.assertEqual(self._title(), "the run")
+
+    def test_scoped_replay_yields_to_a_run_the_tab_starts_behind_its_attach(self) -> None:
+        """A reconnect's replay commits nothing: its transcript is what yields to the run."""
+        self.server._replay_session(self.chat_a, _TAB)
+        self.events.clear()
+        running = self._run_starts_behind_the_attach(self.chat_a, "conn-1", _TAB)
+        self._assert_the_tab_shows_the_run(running)
+
+    def test_idle_chat_replay_keeps_the_title_of_a_run_in_its_setup(self) -> None:
+        """The run has no row yet: its tab keeps the title the run gave it, not the old task's."""
+        self._assert_the_tab_shows_the_run(
+            self._run_starts_behind_the_attach(self.chat_a, "", _TAB, key="run-in-setup"),
+        )
+        self.assertEqual(self._title(), "the run")
+
+    def test_idle_chat_replay_yields_to_a_run_another_tab_starts_behind_its_attach(self) -> None:
+        """The tab takes the chat over from the run's tab: it follows the run from its commit on."""
+        self._assert_the_tab_shows_the_run(
+            self._run_starts_behind_the_attach(self.chat_a, "", "run-tab"),
+        )
+
+    def test_replay_of_a_chat_without_tasks_yields_to_a_run_another_tab_starts(self) -> None:
+        """Nothing to replay and nothing attached: the status is not the tab's owner's to give."""
+        self._assert_the_tab_shows_the_run(
+            self._run_starts_behind_the_attach("chat-without-tasks", "", "run-tab", key="its-run"),
+        )
+
+    def test_replay_of_a_shown_chat_is_never_idle_behind_a_run_another_tab_starts(self) -> None:
+        """The tab already shows the chat: neither replay tells it idle while the run is on."""
+        for conn_id, chat_id in (("", self.chat_a), ("conn-1", self.chat_b)):
+            with self.subTest(conn_id=conn_id):
+                self.server._replay_session(chat_id, _TAB)
+                self.events.clear()
+                self._assert_the_tab_shows_the_run(
+                    self._run_starts_behind_the_attach(chat_id, conn_id, "run-tab"),
+                )
+
+    def test_replay_shows_a_run_that_started_and_ended_behind_its_attach(self) -> None:
+        """The run is over before the replay goes on: its row, not the task before it, is shown."""
+        for conn_id, chat_id in (("", self.chat_a), ("conn-1", self.chat_b)):
+            with self.subTest(conn_id=conn_id):
+                self.server._replay_session(chat_id, _TAB)
+                self.events.clear()
+                self._run_starts_behind_the_attach(chat_id, conn_id, _TAB, finished=True)
+                self.assertEqual(
+                    [ev["task"] for ev in self._frames("task_events")], ["the run"],
+                    "the task before the run was shown in its place",
+                )
+                self.assertIs(self._frames("status")[-1]["running"], False)
+                self.assertEqual(self._title(), "the run")
+
+    def _close_the_tab(self) -> None:
+        """Close the tab, as a surface does, and forget the frames sent before."""
+        self.server._close_tab(_TAB)
+        self.events.clear()
+
+    def test_replay_done_again_does_not_reopen_a_tab_closed_before_it(self) -> None:
+        """The tab is closed between the replay's two passes: the second publishes nothing."""
+        self._run_starts_behind_the_attach(
+            self.chat_a, "", _TAB, key="run-in-setup", before_retry=self._close_the_tab,
+        )
+        self.assertFalse(self.server.tab_registry.has_tab(_TAB), "the closed tab was reopened")
+        state = agent_state.find_by_tab(_TAB)
+        self.assertTrue(state is not None and state.frontend_closed)
+        self.assertEqual(self._frames("task_events") + self._frames("status"), [])
 
 
 class TestSupersededReplayLive(IsolatedAsyncioTestCase):
@@ -802,8 +984,11 @@ class TestSupersededReplayLive(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
+        # Each resource's cleanup is registered as it is acquired: a
+        # setup failing half-way still restores the process-wide database.
         self.tmp = tempfile.mkdtemp(prefix="kiss-superseded-replay-live-")
-        self.saved = _redirect(self.tmp)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(restore_db, redirect_db(Path(self.tmp) / ".kiss"))
         certfile = Path(self.tmp) / "cert.pem"
         keyfile = Path(self.tmp) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
@@ -813,21 +998,16 @@ class TestSupersededReplayLive(IsolatedAsyncioTestCase):
             local_endpoint_file=Path(self.tmp) / "sorcar-local.json",
         )
         await self.remote.start_async()
+        self.addAsyncCleanup(self.remote.stop_async)
         self.server = self.remote._agent_server
         self.task_a, self.chat_a = th._add_task("chat A task")
         self.task_b, self.chat_b = th._add_task("chat B task")
         th._append_chat_event({"type": "text_delta", "text": "A transcript"}, task_id=self.task_a)
         th._append_chat_event({"type": "text_delta", "text": "B transcript"}, task_id=self.task_b)
         self.resumer = await open_local_connection(self.remote)
+        self.addCleanup(self.resumer[1].close)
         self.taker = await open_local_connection(self.remote)
-
-    async def asyncTearDown(self) -> None:
-        for _, writer in (self.resumer, self.taker):
-            writer.close()
-        await self.remote.stop_async()
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.addCleanup(self.taker[1].close)
 
     async def _resume(
         self, conn: tuple[LocalReader, LocalWriter], chat_id: str, task_id: str,
@@ -846,15 +1026,21 @@ class TestSupersededReplayLive(IsolatedAsyncioTestCase):
     async def _received(
         self, conn: tuple[LocalReader, LocalWriter], replay_id: str,
     ) -> list[dict[str, Any]]:
-        """Every frame *conn* received up to the ``replayDone`` of *replay_id*."""
+        """Every frame *conn* received up to the ``replayDone`` of *replay_id*.
+
+        One 30 s deadline covers the whole collection (heartbeats do not
+        restart it), below the 60 s after which a :class:`Pause` hold
+        lets its thread go on its own.
+        """
         frames: list[dict[str, Any]] = []
-        for _ in range(500):
-            line = await asyncio.wait_for(conn[0].readline(), timeout=30)
-            assert line, "the connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == "replayDone" and msg.get("replayId") == replay_id:
-                return frames
-            frames.append(msg)
+        async with asyncio.timeout(30):
+            for _ in range(500):
+                line = await conn[0].readline()
+                assert line, "the connection closed"
+                msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                if msg.get("type") == "replayDone" and msg.get("replayId") == replay_id:
+                    return frames
+                frames.append(msg)
         raise AssertionError(f"no end of the frames of {replay_id}")
 
     @staticmethod
@@ -894,6 +1080,7 @@ class TestSupersededReplayLive(IsolatedAsyncioTestCase):
             self.taker_frames = await self._received(self.taker, "takeover")
             if before_release is not None:
                 before_release()
+            self.assertFalse(pause.expired, "the hold expired before the takeover was through")
             pause.release()
         self.resumer_frames = await self._received(self.resumer, "child")
 

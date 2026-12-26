@@ -29,8 +29,9 @@ URL = "https://example.test/signin?a=1&b=2"
 
 # A stand-in browser: records its arguments in $FIX1021_LAUNCH_LOG and
 # exits 0.  It names this interpreter outright: the stand-ins sit alone
-# on $PATH, where ``env`` would find no python3.
-_RECORDING_BROWSER = f"""#!{Path(sys.executable).as_posix()}
+# on $PATH, where ``env`` would find no python3; install_cli_script turns
+# this exact shebang into a /bin/sh launcher when the path holds a blank.
+_RECORDING_BROWSER = f"""#!{sys.executable}
 import json, os, sys
 with open(os.environ.get("FIX1021_LAUNCH_LOG", os.devnull), "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")

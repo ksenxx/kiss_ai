@@ -209,24 +209,32 @@ def _picture(width: int = 320, height: int = 200) -> str:
     return base64.b64encode(out.getvalue()).decode("ascii")
 
 
-def _open(browser, harness, **context_kwargs):
+def _open(browser, harness, stored_off=True, **context_kwargs):
     """The remote page, booted, in a context of its own; returns
     ``(context, page, sent)`` where *sent* holds the frames the page
-    sends the daemon."""
+    sends the daemon.  The browser has compact mode stored off, as one
+    that turned it off before; with *stored_off* false it has stored
+    nothing, and the mode is on.  A failure on the way closes the
+    context (its page and the page's WebSocket) before it propagates."""
     context = browser.new_context(ignore_https_errors=True, **context_kwargs)
-    mark_version_seen(context)
-    compact_mode_off(context)
-    context.add_init_script(_COUNT_HEARD_JS)
-    page = context.new_page()
-    sent: list[dict] = []
+    try:
+        mark_version_seen(context)
+        if stored_off:
+            compact_mode_off(context)
+        context.add_init_script(_COUNT_HEARD_JS)
+        page = context.new_page()
+        sent: list[dict] = []
 
-    def _on_ws(ws) -> None:
-        ws.on("framesent", lambda payload: sent.append(json.loads(payload)))
+        def _on_ws(ws) -> None:
+            ws.on("framesent", lambda payload: sent.append(json.loads(payload)))
 
-    page.on("websocket", _on_ws)
-    goto_retrying_network_change(page, harness.base_url + "/")
-    page.wait_for_selector("#task-input", state="visible", timeout=30000)
-    _dismiss_toasts(page)
+        page.on("websocket", _on_ws)
+        goto_retrying_network_change(page, harness.base_url + "/")
+        page.wait_for_selector("#input-drawer-btn", state="visible", timeout=30000)
+        _dismiss_toasts(page)
+    except BaseException:
+        context.close()
+        raise
     return context, page, sent
 
 
@@ -280,12 +288,13 @@ def _polls(sent: list[dict]) -> list[dict]:
     return [frame for frame in sent if frame.get("type") == "getTaskUpdate"]
 
 
-def _assert_picture_and_refresh(shot: dict, call: dict, width: int) -> None:
-    """The picture stands whole under the call's one line, inside the
-    call and the window; the refresh button, 20px square, ends the
-    card's head after the time line."""
+def _assert_picture_and_refresh(shot: dict, call: dict, width: int, finger: bool = False) -> None:
+    """The picture stands whole under the call's one line (under a
+    *finger* a row 44px high), inside the call and the window; the
+    refresh button, 20px square, ends the card's head after the time
+    line."""
     line, picture = shot["line"], shot["picture"]
-    assert line["height"] < 30, shot
+    assert line["height"] == 44 if finger else line["height"] < 30, shot
     assert picture["width"] > 300 and picture["height"] > 190, shot
     assert line["bottom"] <= picture["top"] and picture["bottom"] <= call["bottom"], shot
     assert 0 <= picture["left"] and picture["right"] <= width, shot
@@ -302,6 +311,7 @@ def test_the_card_stands_above_the_trajectory_line_and_the_answer_above_the_card
         page.evaluate(_RUN_TASK_JS, [_picture(), True])
         assert page.locator("#compact-live").count() == 0, "off until the menu line turns it on"
         page.evaluate("() => document.getElementById('compact-btn').click()")
+        _rows_at_rest(page)
         shot = _layout(page)
         assert shot["checked"] == "true" and shot["display"] == "flex", shot
         laid_out, block = shot["laidOut"], shot["block"]
@@ -331,14 +341,16 @@ def test_the_card_stands_above_the_trajectory_line_and_the_answer_above_the_card
         _assert_picture_and_refresh(shot, laid_out[9], 1200)
 
         # The refresh button asks the daemon to write the report now.
+        # The page's own five-second poll asks with refresh false, so
+        # only a new request that asks for the refresh is the click's.
         asked = len(_polls(sent))
         page.click("#compact-live .compact-live-refresh")
         for _ in range(40):
-            if len(_polls(sent)) > asked:
+            if any(p.get("refresh") is True for p in _polls(sent)[asked:]):
                 break
             page.wait_for_timeout(250)
         polls = _polls(sent)
-        assert len(polls) > asked and polls[-1]["refresh"] is True, polls
+        assert any(p.get("refresh") is True for p in polls[asked:]), polls
     finally:
         context.close()
 
@@ -362,7 +374,7 @@ def test_the_mobile_layout_starts_a_task_in_compact_mode(browser, harness):
         _assert_stacked(shot["laidOut"])
         assert _sizes(shot["laidOut"]) == _sizes(shot["block"]), shot
         assert [p["top"] for p in shot["laidOut"]] == [p["top"] for p in shot["block"]], shot
-        _assert_picture_and_refresh(shot, shot["laidOut"][6], 390)
+        _assert_picture_and_refresh(shot, shot["laidOut"][6], 390, finger=True)
 
         # Past 900px the page takes its desktop layout: the task reads
         # as the browser's setting has it (off).  Narrow again, it is
@@ -399,6 +411,18 @@ def test_the_mobile_layout_starts_a_task_in_compact_mode(browser, harness):
         chat, last = rests["chat"], rests["last"]
         assert last["step"], rests
         assert chat["top"] <= last["top"] and last["bottom"] <= chat["bottom"], rests
+
+        # A message sent with a picture and a file is one line as well,
+        # with its picture under it and the file's chip left to the line.
+        page.evaluate(_SEND_JS, [{
+            "type": "prompt", "steer": True, "text": "Use this one",
+            "images": [{"path": "/w/mine.png", "mime": "image/png", "b64": _picture()}],
+            "files": [{"name": "notes.txt", "mime": "text/plain"}],
+        }])
+        sent = "#output > .user-msg.compact-line.collapsed > .sent-files"
+        page.wait_for_selector(sent + " .tr-img")
+        assert not page.is_visible(sent + " > .file-chip")
+        assert not page.is_visible("#output > .user-msg.compact-line > .task-panel-text")
     finally:
         context.close()
 
@@ -475,7 +499,11 @@ _OWN_LINES = ".trajectory, .chat-line"
 
 # How lines in *root* read, by what each says (its parts a space
 # apart): the box and the font of the line (a panel's header, or the
-# row itself where it has none), the weight and colour of its title (a
+# row itself where it has none) and how far the row keeps its line
+# from the line of a row like it (a step of the activity rail keeps
+# that distance inside its box, as padding the rail runs through; the
+# other rows outside theirs, as margins that collapse), the weight
+# and colour of its title (a
 # tool's name, or the header's own text) and of what follows it in
 # sight (every part of the header after the title that takes room, or
 # the row itself), and its chevron.  Which lines: with no *rows*, the
@@ -498,8 +526,10 @@ _LINES_JS = """([root, rows]) => {
     const rest = Array.from(new Set(after.map(weightAndColour)));
     const s = getComputedStyle(line), rs = getComputedStyle(row);
     const chevron = hdr && getComputedStyle(hdr, '::after');
+    const apart = Math.max(parseFloat(rs.marginTop), parseFloat(rs.marginBottom)) +
+      (hdr ? parseFloat(rs.paddingTop) + parseFloat(rs.paddingBottom) : 0);
     return {
-      line: [s.fontFamily, s.fontSize, s.lineHeight, s.padding, rs.margin,
+      line: [s.fontFamily, s.fontSize, s.lineHeight, s.padding, apart,
              Math.round(line.getBoundingClientRect().height * 10) / 10].join(' | '),
       title: hdr && weightAndColour(name || hdr),
       rest: rest.length ? rest.join(' / ') : null,
@@ -527,6 +557,16 @@ def _settled(page) -> None:
     page.wait_for_function(
         "() => !document.getAnimations().some("
         "a => a.animationName === 'fadeIn' && a.playState === 'running')"
+    )
+
+
+def _rows_at_rest(page) -> None:
+    """Wait until the rows of the transcript stand where the layout has them: the
+    end of a task takes them there in steps (``settleChatRows`` of main.js: a row
+    that stays glides to its new place, a row new to the view fades in)."""
+    page.wait_for_function(
+        "() => Array.from(document.getElementById('output').children)"
+        ".every(row => !row.getAnimations().length)"
     )
 
 
@@ -581,12 +621,12 @@ def test_every_step_reads_as_the_same_line(browser, harness):
         assert {name.split()[0] for name in looks} >= {"Trajectory", "Task", "Timeline"}, looks
 
         bash = _line(looks, "Bash List the files")
-        # A name at the medium weight in one colour, what follows it at
+        # A name at the semibold weight in one colour, what follows it at
         # the regular weight in another, and a chevron to open it by.
         (name_weight, name_colour), (rest_weight, rest_colour) = (
             bash[part].split(" | ") for part in ("title", "rest")
         )
-        assert (name_weight, rest_weight) == ("500", "400") and name_colour != rest_colour, bash
+        assert (name_weight, rest_weight) == ("600", "400") and name_colour != rest_colour, bash
         assert bash["chevron"] is not None, bash
         _assert_same_look(looks, bash)
         # A row with no header to fold to has no chevron, and says all in the one weight.
@@ -692,9 +732,12 @@ def test_the_timeline_line_opens_to_the_chart_the_daemon_draws(browser, harness)
 
         # Opened, it shows the chart the daemon drew of that task: a
         # picture the browser decoded, inside the line, above the card,
-        # with the transcript still at its end.
+        # with the transcript still at its end.  The card glides off
+        # what the line opened to (``settleFold`` of main.js): it is
+        # looked at where it rests.
         page.click("#output > .compact-timeline > .collapse-header")
         page.wait_for_function(_CHART_DECODED_JS)
+        _rows_at_rest(page)
         opened = page.evaluate(_TIMELINE_JS)
         asked = [frame for frame in sent if frame.get("type") == "getTaskTimeline"]
         assert [frame["taskId"] for frame in asked] == [task_id], asked
@@ -785,6 +828,14 @@ _COUNT_ARTIFACT_LOADS_JS = """() => {
     'load', () => window.__artifactLoads++, true);
 }"""
 
+# The reader goes to the end of the chat, and the page has heard of it:
+# a scroll is told with the next frame, before that frame's callbacks.
+_READ_TO_THE_END_JS = """() => new Promise(done => {
+  const chat = document.getElementById('output');
+  chat.scrollTop = chat.scrollHeight;
+  requestAnimationFrame(done);
+})"""
+
 
 def _names(parts: list[dict]) -> list[str]:
     return [part["name"] for part in parts]
@@ -862,10 +913,12 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
         # that says what made it, the file and the time of the call.
         # The card stands after the line, the transcript at its end:
         # a picture has its size once it is loaded, which the page is
-        # told a moment after the click.
+        # told a moment after the click, and the card is looked at
+        # once it has glided off the pictures (``settleFold``).
         page.evaluate(_COUNT_ARTIFACT_LOADS_JS)
         page.click("#output > .compact-artifacts > .collapse-header")
         page.wait_for_function("() => window.__artifactLoads === 2")
+        _rows_at_rest(page)
         opened = page.evaluate(_CHAT_LINES_JS)
         login, plot = opened["pictures"]
         first_time, second_time = opened["times"]
@@ -904,7 +957,10 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
         # The Task Info line opens to the list of the task's figures
         # and settings, inside the line and before the Timeline line.
         # The task's progress is the Live card's to tell in this mode.
+        # The Timeline line glides off the list, and is looked at
+        # where it rests.
         page.click("#output > #task-info > .collapse-header")
+        _rows_at_rest(page)
         listed = page.evaluate(_CHAT_LINES_JS)
         info, timeline = listed["parts"][:2]
         assert info["name"] == "info" and info["open"], listed
@@ -915,11 +971,30 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
             assert row["bottom"] <= info["box"]["bottom"] <= timeline["box"]["top"], listed
         assert not page.is_visible("#meta-info")
 
+        # The chat rested at its end with the first picture and the
+        # Task Info line out of sight, so each click on them scrolled
+        # the transcript up first.  A page that hears of such a scroll
+        # before the click holds the chat where its reader went, and
+        # leaves the transcript of a held chat unfolded when its task
+        # ends, until it is off the screen (``foldTabTrajectory``).
+        # The reader goes back to the end, where the chat follows it
+        # again: the browser's scroll anchoring is off for such a chat.
+        page.wait_for_function(
+            "() => { const O = document.getElementById('output'); O.scrollTop = O.scrollHeight;"
+            " return getComputedStyle(O).overflowAnchor === 'none'; }"
+        )
+
         # The task ends: the view goes, and the card with it.  The
         # lines stay after the Trajectory panel as their reader left
         # them: the Task Info line open, the Timeline line folded, the
         # Artifacts line open over the task's pictures, which the
-        # line stood anew loads again.
+        # line stood anew loads again.  The reader is at the end of
+        # the chat by then: a click above first scrolled what it
+        # pressed into the view, and a page that hears of that scroll
+        # before the click holds the chat there, as under a reader who
+        # scrolled up, whose transcript keeps its shape when the task
+        # ends (main.js: foldTabTrajectory).
+        page.evaluate(_READ_TO_THE_END_JS)
         page.evaluate("() => { window.__artifactLoads = 0; }")
         page.evaluate(_SEND_JS, [
             {"type": "result", "summary": "<p>done</p>", "success": True},
@@ -930,6 +1005,7 @@ def test_the_chat_lines_stand_before_the_card_and_stay_when_the_task_is_over(bro
         page.wait_for_selector("#compact-live", state="detached")
         page.wait_for_function("() => window.__artifactLoads === 2")
         _settled(page)
+        _rows_at_rest(page)
         over = page.evaluate(_CHAT_LINES_JS)
         names = _names(over["parts"])
         assert "card" not in names, over
@@ -1126,8 +1202,10 @@ def test_a_welcome_page_the_page_takes_away_takes_no_budget(browser, harness):
         assert page.evaluate(_READER_HOLDS_JS)["budget"] == ""
         assert page.evaluate("() => document.querySelector('.meta-budget-box').value") == "7"
     finally:
-        context.close()
-        _close_chats(harness)
+        try:
+            context.close()
+        finally:
+            _close_chats(harness)
 
 
 def _budgets_sent(sent: list[dict]) -> list[float]:
@@ -1489,5 +1567,125 @@ def test_the_artifacts_line_shows_the_pictures_of_a_task_opened_in_the_mode(brow
         assert whole["panels"].count("call") == 6 and whole["gone"] == 0, whole
         again = page.evaluate(_CHAT_LINES_JS)["pictures"]
         assert [shown["says"] for shown in again] == [login["says"], plot["says"]], again
+    finally:
+        context.close()
+
+
+# What the reader of the transcript has before them: how far it is
+# scrolled, the first paragraph of the agent's words in its window
+# (which one, where, and whether it is the element seen the time
+# before), and whether the task reads in compact mode.
+_READING_JS = """() => {
+  const O = document.getElementById('output');
+  const top = O.getBoundingClientRect().top;
+  const first = Array.from(O.querySelectorAll('.llm-panel p'))
+    .find(p => p.getBoundingClientRect().bottom > top) || null;
+  const same = window.__reading === first;
+  window.__reading = first;
+  return {
+    scrollTop: O.scrollTop,
+    line: first && first.textContent,
+    y: first && first.getBoundingClientRect().top,
+    same,
+    compact: O.classList.contains('compact-mode'),
+    card: !!document.getElementById('compact-live'),
+    checked: document.getElementById('compact-btn').getAttribute('aria-checked'),
+  };
+}"""
+
+
+# Give the task on screen the daemon's answer to a request for its
+# progress, and say what the Task Info line holds of it at once.
+_REPORT_JS = """reply => {
+  const tabId = window._testApi.getActiveTabId();
+  window.dispatchEvent(new MessageEvent('message', {data: Object.assign({tabId}, reply)}));
+  return document.getElementById('meta-info-content').textContent;
+}"""
+
+
+def _reading(page) -> dict:
+    """``_READING_JS`` once the transcript has stopped scrolling."""
+    seen: dict = page.evaluate(_READING_JS)
+    for _ in range(40):
+        page.wait_for_timeout(100)
+        again: dict = page.evaluate(_READING_JS)
+        if again["scrollTop"] == seen["scrollTop"]:
+            return again
+        seen = again
+    raise AssertionError(seen)
+
+
+@pytest.mark.parametrize("chose", [True, False])
+def test_a_reader_who_turned_the_mode_off_before_the_task_keeps_their_place_at_its_first_report(
+    browser, harness, chose,
+):
+    """A complex task goes into compact mode with its first progress
+    report (``compactOnReport`` in ``media/main.js``), unless the reader
+    turned the mode off in its chat: on the welcome page, before the
+    task was sent, with the Compact mode line of the "..." menu.  The
+    report then leaves the transcript as they scrolled it, the
+    paragraph they read where it stood.  In a browser that has the mode
+    stored off and a chat where nobody chose, the report takes the task
+    into the mode as ever."""
+    context, page, sent = _open(
+        browser, harness, stored_off=not chose, viewport={"width": 1440, "height": 900},
+    )
+    try:
+        if chose:
+            assert page.get_attribute("#compact-btn", "aria-checked") == "true"
+            page.click("#more-btn")
+            page.click("#compact-btn")
+        assert page.get_attribute("#compact-btn", "aria-checked") == "false"
+
+        # The task starts and states its settings, which do not call it
+        # simple.  The reader looks into its Task Info line and folds
+        # it again: the daemon is asked for the task's progress.
+        settings = {"task_id": "run-1", "chat_id": "chat-lines"}
+        page.evaluate(_SEND_JS, [
+            *_START, {"type": "prompt", "text": "Convert the files"},
+            {"type": "task_settings", "settings": settings, "taskId": "run-1"},
+        ])
+        for _ in range(2):
+            page.click("#output > #task-info > .collapse-header")
+        for _ in range(40):
+            if _polls(sent):
+                break
+            page.wait_for_timeout(250)
+        poll = _polls(sent)[-1]
+
+        # The agent writes sixty paragraphs; the reader turns the wheel
+        # 650px back up while the task runs.
+        lines = "".join(f"Line {n:03d} of what the agent says.\n\n" for n in range(1, 61))
+        page.evaluate(_SEND_JS, [{"type": "text_delta", "text": lines}])
+        page.wait_for_function(
+            "() => { const O = document.getElementById('output');"
+            " return O.querySelectorAll('.llm-panel p').length === 60 &&"
+            " O.scrollTop > 700 && O.scrollTop + O.clientHeight >= O.scrollHeight - 1; }"
+        )
+        page.mouse.move(720, 450)
+        page.mouse.wheel(0, -650)
+        page.wait_for_function(
+            "() => { const O = document.getElementById('output');"
+            " return O.scrollHeight - O.clientHeight - O.scrollTop >= 600; }"
+        )
+        before = _reading(page)
+        assert before["line"].startswith("Line 0") and not before["compact"], before
+
+        # The first progress report arrives, and the page takes it.
+        taken = page.evaluate(_REPORT_JS, {
+            "type": "taskUpdate", "token": poll["token"], "taskId": "run-1", "exists": True,
+            "sig": "sig-1", "content": "<p>Half of the files are converted.</p>", "error": "",
+            "running": False, "cost": 0, "updatedAt": 0,
+        })
+        assert "Half of the files are converted." in taken, taken
+        after = _reading(page)
+        mode = [after["compact"], after["card"], after["checked"]]
+        if not chose:
+            assert mode == [True, True, "true"], after
+            return
+        assert mode == [False, False, "false"], after
+        assert after["scrollTop"] == before["scrollTop"], (before, after)
+        assert after["same"] and after["line"] == before["line"], (before, after)
+        assert after["y"] == pytest.approx(before["y"], abs=0.5), (before, after)
     finally:
         context.close()

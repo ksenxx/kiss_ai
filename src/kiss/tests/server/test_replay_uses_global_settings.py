@@ -41,8 +41,9 @@ Spec
    the model picked in the tab goes with the chat it was picked for,
    and the tab is on the default model.
 
-The test patches the underlying ``SorcarAgent.run`` so no real LLM
-call is made — only the orchestration is exercised end-to-end.
+Every run is a real one: its ``modelConfig`` is a local stand-in
+endpoint whose model calls ``finish`` at once, so the run is admitted
+without any provider credentials and no request leaves the machine.
 """
 
 from __future__ import annotations
@@ -50,41 +51,32 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+import threading
 import unittest
+from collections.abc import Iterator
 from typing import Any, cast
 
 import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.server.conftest import (
+    clear_agent_states,
     init_repo,
+    join_run_workers,
     make_recording_server,
-    patch_sorcar_parent_run,
     redirect_persistence,
     restore_persistence,
-    restore_sorcar_parent_run,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
 )
 
 
-class _RunCapture:
-    """Capture the kwargs passed to ``SorcarAgent.run`` and return a
-    canned YAML success result so the task completes synchronously."""
-
-    def __init__(self) -> None:
-        self.calls: list[dict[str, object]] = []
-        self.summaries = ["first done", "second done"]
-
-    def fake_run(self, agent_self: object, **kwargs: object) -> str:
-        self.calls.append(dict(kwargs))
-        printer = kwargs.get("printer")
-        summary = self.summaries.pop(0) if self.summaries else "done"
-        if printer is not None and hasattr(printer, "broadcast"):
-            cast(Any, printer).broadcast({
-                "type": "result",
-                "text": summary,
-                "success": True,
-            })
-        return f"success: true\nsummary: {summary}\n"
+def _finish_at_once(_request: dict[str, Any]) -> dict[str, Any]:
+    """Answer every stand-in model request with a ``finish`` call."""
+    return finish_response("ok")
 
 
 def _run_and_wait(
@@ -95,24 +87,25 @@ def _run_and_wait(
     work_dir: str,
     model: str,
     use_parallel: bool,
+    model_config: dict[str, Any],
 ) -> None:
+    earlier = set(threading.enumerate())
     server._handle_command({
         "type": "run",
         "prompt": prompt,
         "model": model,
+        "modelConfig": model_config,
+        "classifyTasks": False,
+        "autoCommit": False,
         "workDir": work_dir,
         "tabId": tab_id,
         "isParallel": use_parallel,
     })
-    state = agent_state.find_by_tab(tab_id)
-    assert state is not None, f"no agent state registered for tab {tab_id}"
-    t = state.task_thread
-    assert t is not None
     # A hang guard, not a latency bound: ~0.3 s on Linux, seconds on
     # an idle Windows VM and far more there with a dozen other test
-    # processes running.
-    t.join(timeout=60)
-    assert not t.is_alive()
+    # processes running.  The worker may already have finished and
+    # left its slot, so it is found by name, not through the registry.
+    join_run_workers(earlier, timeout=60)
 
 
 class TestReplayUsesGlobalSettings(unittest.TestCase):
@@ -121,19 +114,16 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
     loaded task's per-task snapshot."""
 
     def setUp(self) -> None:
-        agent_state.agent_states.clear()
+        clear_agent_states()
         self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(restore_persistence, self.saved)
         init_repo(self.tmpdir)
+        self.standin = StandInModelServer(_finish_at_once)
+        self.addCleanup(self.standin.stop)
         self.server, self.events, self.lock = make_recording_server()
-        self.capture = _RunCapture()
-        self.original_run = patch_sorcar_parent_run(self.capture.fake_run)
-
-    def tearDown(self) -> None:
-        restore_sorcar_parent_run(self.original_run)
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        agent_state.agent_states.clear()
+        self.addCleanup(clear_agent_states)
 
     def _persisted_extra_for(self, task_id: str) -> dict[str, object]:
         """Return the persisted ``task_history.extra`` JSON for *task_id*."""
@@ -151,7 +141,8 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
         test printer.  Used to inspect what ``_replay_session`` sends
         the frontend on a chat-load."""
         with self.lock:
-            for ev in reversed(self.events):
+            newest_first: Iterator[dict[str, object]] = reversed(self.events)
+            for ev in newest_first:
                 if ev.get("type") == "task_events":
                     return ev
         return None
@@ -165,6 +156,7 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
             work_dir=self.tmpdir,
             model="claude-opus-4-6",
             use_parallel=True,
+            model_config=self.standin.model_config,
         )
         first_row = th._load_history(limit=10)[0]
         chat_id = str(first_row["chat_id"])
@@ -213,6 +205,7 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
             work_dir=self.tmpdir,
             model="claude-opus-4-6",
             use_parallel=True,
+            model_config=self.standin.model_config,
         )
         first_row = th._load_history(limit=10)[0]
         chat_id = str(first_row["chat_id"])
@@ -236,6 +229,7 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
             work_dir=self.tmpdir,
             model="claude-sonnet-4-6",
             use_parallel=False,
+            model_config=self.standin.model_config,
         )
 
         rows = th._load_history(limit=10)
@@ -259,8 +253,9 @@ class TestReplayUsesGlobalSettings(unittest.TestCase):
             tab_id=first_tab,
             prompt="task to create a chat",
             work_dir=self.tmpdir,
-            model=self.server._default_model,
+            model=STANDIN_MODEL,
             use_parallel=False,
+            model_config=self.standin.model_config,
         )
         first_row = th._load_history(limit=10)[0]
         chat_id = str(first_row["chat_id"])
@@ -343,14 +338,14 @@ class TestSubagentReplayStripsGlobalSettings(unittest.TestCase):
     frontend's ``task_events`` handler in ``media/main.js``)."""
 
     def setUp(self) -> None:
-        agent_state.agent_states.clear()
+        clear_agent_states()
         self.tmpdir = tempfile.mkdtemp()
         self.saved = redirect_persistence(self.tmpdir)
 
     def tearDown(self) -> None:
         restore_persistence(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-        agent_state.agent_states.clear()
+        clear_agent_states()
 
     def test_persisted_subagent_extras_are_stripped(self) -> None:
         chat_id = "chat-subs"

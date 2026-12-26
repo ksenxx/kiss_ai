@@ -26,104 +26,45 @@ relationship.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
-import threading
+import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.server import agent_state
-from kiss.server.json_printer import JsonPrinter
-from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.test_subagent_history_click import (
+    make_replay_server,
+    register_running,
+    seed_subagent_row,
+)
 
 
-def _make_server() -> tuple[AgentServer, list[dict]]:
-    server = AgentServer()
-    events: list[dict] = []
-    lock = threading.Lock()
-    real = JsonPrinter.broadcast
-
-    def capture(event: dict) -> None:
-        ev = server.printer._inject_task_id(event)
-        with server.printer._lock:
-            server.printer._record_event(ev)
-        with lock:
-            events.append(ev)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    _ = real
-    return server, events
-
-
-def _seed_subagent_row(
+def _seed_running_subagent(
     *, parent_task_id: str, chat_id: str, description: str,
 ) -> str:
-    """Insert a sub-agent row of *parent_task_id* whose task is running."""
-    task_id, _ = th._add_task(description, chat_id=chat_id)
-    th._save_task_extra(
-        {
-            "model": "test-model",
-            "work_dir": "/tmp",
-            "version": "test",
-            "tokens": 0,
-            "cost": 0.0,
-            "is_parallel": False,
-            "is_worktree": False,
-            "subagent": {"parent_task_id": parent_task_id},
-        },
-        task_id=task_id,
+    """Insert a sub-agent row of *parent_task_id* whose task is running; return its id."""
+    task_id = seed_subagent_row(
+        parent_task_id=parent_task_id, chat_id=chat_id, description=description,
     )
-    agent_state.register(
-        agent_state.AgentState(
-            task_id, chat_id=chat_id, tab_id=f"owner-{task_id}", parent_task_id=parent_task_id,
-            server_owned=True, is_task_active=True,
-        )
+    register_running(
+        task_id, chat_id=chat_id, tab_id=f"owner-{task_id}", parent_task_id=parent_task_id,
     )
     return task_id
 
 
-def _register_parent_state(
-    *, task_id: str, tab_id: str, chat_id: str,
-) -> agent_state.AgentState:
-    state = agent_state.AgentState(
-        task_id,
-        tab_id=tab_id,
-        chat_id=chat_id,
-        server_owned=True,
-        is_task_active=True,
-    )
-    agent_state.register(state)
-    return state
-
-
+@pytest.mark.usefixtures("history_db", "clean_registry")
 class TestOpenSubagentTabIncludesParentTabId:
     """``openSubagentTab`` must carry ``parent_tab_id`` so the frontend
     can chain parent → child for recursive tab closes."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-
     def test_replay_subagent_broadcast_carries_parent_tab_id(self) -> None:
         chat_id = "chat-parent-pin"
         parent_id, _ = th._add_task("parent task", chat_id=chat_id)
-        sub_task_id = _seed_subagent_row(
+        sub_task_id = _seed_running_subagent(
             parent_task_id=parent_id,
             chat_id=chat_id,
             description="Sub-task: research X",
         )
-        server, events = _make_server()
+        server, events = make_replay_server()
 
-        _register_parent_state(
-            task_id=parent_id, tab_id="tab-parent", chat_id=chat_id,
-        )
+        register_running(parent_id, tab_id="tab-parent", chat_id=chat_id)
 
         server._replay_session(
             chat_id=chat_id,
@@ -153,17 +94,15 @@ class TestOpenSubagentTabIncludesParentTabId:
         travels."""
         chat_id = "chat-parent-live"
         parent_id, _ = th._add_task("parent task", chat_id=chat_id)
-        sub_task_id = _seed_subagent_row(
+        sub_task_id = _seed_running_subagent(
             parent_task_id=parent_id,
             chat_id=chat_id,
             description="Sub-task: live",
         )
-        server, events = _make_server()
+        server, events = make_replay_server()
 
-        _register_parent_state(
-            task_id="pre-allocated-uuid-key",
-            tab_id="tab-parent-live",
-            chat_id=chat_id,
+        register_running(
+            "pre-allocated-uuid-key", tab_id="tab-parent-live", chat_id=chat_id,
         )
 
         server._replay_session(
@@ -189,12 +128,12 @@ class TestOpenSubagentTabIncludesParentTabId:
         the parent linkage, leaving the cascade-close at this tab."""
         chat_id = "chat-orphan-pin"
         parent_id, _ = th._add_task("parent task", chat_id=chat_id)
-        sub_task_id = _seed_subagent_row(
+        sub_task_id = _seed_running_subagent(
             parent_task_id=parent_id,
             chat_id=chat_id,
             description="Sub-task: orphan",
         )
-        server, events = _make_server()
+        server, events = make_replay_server()
 
         server._replay_session(
             chat_id=chat_id,

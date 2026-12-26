@@ -35,6 +35,8 @@ from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
 
+pytestmark = pytest.mark.usefixtures("clean_registry")
+
 
 class _CapturePrinter(JsonPrinter):
     """Real printer subclass that records every broadcast event."""
@@ -46,13 +48,6 @@ class _CapturePrinter(JsonPrinter):
     def broadcast(self, event: dict[str, Any]) -> None:
         """Record *event* instead of writing it to stdout."""
         self.events.append(event)
-
-
-def _clear_states() -> None:
-    """Remove every entry from the global task-state registry."""
-    with agent_state.STATE_LOCK:
-        agent_state.agent_states.clear()
-
 
 
 class _FailingClearPrinter(_CapturePrinter):
@@ -70,52 +65,44 @@ def test_f1_failed_clear_broadcast_does_not_wedge_tab() -> None:
     server = AgentServer(printer=printer)
     tab_id = "f1-tab"
     cmd = {"type": "run", "tabId": tab_id, "prompt": "do something"}
-    try:
-        with pytest.raises(RuntimeError):
-            server._cmd_run(dict(cmd))
-        tab = agent_state.find_by_tab(tab_id)
-        assert tab is not None
-        assert tab.task_thread is None
-        assert tab.stop_event is None
-        assert tab.user_answer_queue is None
-        with pytest.raises(RuntimeError):
-            server._cmd_run(dict(cmd))
-        tab = agent_state.find_by_tab(tab_id)
-        assert tab is not None
-        assert tab.task_thread is None
-        assert tab.pending_user_messages == []
-        assert all(e.get("type") != "prompt" for e in printer.events)
-    finally:
-        _clear_states()
-
+    with pytest.raises(RuntimeError):
+        server._cmd_run(dict(cmd))
+    tab = agent_state.find_by_tab(tab_id)
+    assert tab is not None
+    assert tab.task_thread is None
+    assert tab.stop_event is None
+    assert tab.user_answer_queue is None
+    with pytest.raises(RuntimeError):
+        server._cmd_run(dict(cmd))
+    tab = agent_state.find_by_tab(tab_id)
+    assert tab is not None
+    assert tab.task_thread is None
+    assert tab.pending_user_messages == []
+    assert all(e.get("type") != "prompt" for e in printer.events)
 
 
 def test_f3_stale_viewer_answer_not_hijacked_by_unrelated_task() -> None:
     printer = _CapturePrinter()
     server = AgentServer(printer=printer)
     viewer, owner = "f3-viewer", "f3-owner"
-    try:
-        printer.subscribe_tab(100, viewer)
-        printer.subscribe_tab(100, owner)
-        owner_state = AgentState("200", tab_id=owner, server_owned=True)
-        owner_state.user_answer_queue = queue.Queue(maxsize=1)
-        owner_state.is_task_active = True
-        owner_state.agent = ChatSorcarAgent("Sorcar")
-        owner_state.agent._last_task_id = "200"
-        agent_state.register(owner_state)
-        printer.subscribe_tab(200, owner)
+    printer.subscribe_tab(100, viewer)
+    printer.subscribe_tab(100, owner)
+    owner_state = AgentState("200", tab_id=owner, server_owned=True)
+    owner_state.user_answer_queue = queue.Queue(maxsize=1)
+    owner_state.is_task_active = True
+    owner_state.agent = ChatSorcarAgent("Sorcar")
+    owner_state.agent._last_task_id = "200"
+    agent_state.register(owner_state)
+    printer.subscribe_tab(200, owner)
 
-        server._cmd_user_answer({"tabId": viewer, "answer": "stale"})
-        assert owner_state.user_answer_queue.empty()
-        assert all(e.get("type") != "askUserDone" for e in printer.events)
+    server._cmd_user_answer({"tabId": viewer, "answer": "stale"})
+    assert owner_state.user_answer_queue.empty()
+    assert all(e.get("type") != "askUserDone" for e in printer.events)
 
-        owner_state.agent._last_task_id = "100"
-        agent_state.rekey(owner_state, "100")
-        server._cmd_user_answer({"tabId": viewer, "answer": "real answer"})
-        assert owner_state.user_answer_queue.get_nowait() == "real answer"
-    finally:
-        _clear_states()
-
+    owner_state.agent._last_task_id = "100"
+    agent_state.rekey(owner_state, "100")
+    server._cmd_user_answer({"tabId": viewer, "answer": "real answer"})
+    assert owner_state.user_answer_queue.get_nowait() == "real answer"
 
 
 class _StopDuringSetupPrinter(_CapturePrinter):
@@ -149,20 +136,17 @@ def test_f16_keyboard_interrupt_during_setup_broadcasts_result(
     printer = _StopDuringSetupPrinter()
     server = AgentServer(printer=printer)
     tab_id = "f16-tab"
-    try:
-        server._run_task({
-            "tabId": tab_id,
-            "prompt": "x",
-            "workDir": str(tmp_path),
-        })
-        results = [e for e in printer.events if e.get("type") == "result"]
-        assert len(results) == 1
-        assert results[0]["success"] is False
-        assert results[0]["tabId"] == tab_id
-        assert "stopped" in results[0]["text"].lower()
-        assert any(
-            e.get("type") == "status" and e.get("running") is False
-            for e in printer.events
-        )
-    finally:
-        _clear_states()
+    server._run_task({
+        "tabId": tab_id,
+        "prompt": "x",
+        "workDir": str(tmp_path),
+    })
+    results = [e for e in printer.events if e.get("type") == "result"]
+    assert len(results) == 1
+    assert results[0]["success"] is False
+    assert results[0]["tabId"] == tab_id
+    assert "stopped" in results[0]["text"].lower()
+    assert any(
+        e.get("type") == "status" and e.get("running") is False
+        for e in printer.events
+    )

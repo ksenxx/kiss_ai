@@ -113,7 +113,8 @@ import yaml
 from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.history_columns import CRON_TASK_MARKER, has_table
-from kiss.agents.sorcar.useful_tools import _popen_kwargs
+from kiss.agents.sorcar.sea_files import installed_sea
+from kiss.agents.sorcar.useful_tools import _popen_kwargs, _with_env
 from kiss.core import guest, singularity, user_context
 from kiss.core.config import kiss_home, machine_home
 from kiss.core.file_lock import exclusive_file_lock
@@ -337,8 +338,9 @@ def _runs_dir() -> Path:
     """Return the parent of the per-run scratch directories.
 
     Every job run gets its own fresh subdirectory here (created by
-    :func:`_execute_job`, removed when the run ends) so concurrent
-    jobs never share a working directory.
+    :func:`_execute_job`, removed when the run ends, or once the task
+    it was kept for ends: :func:`_live_claims`) so concurrent jobs never
+    share a working directory.
     """
     return _cron_dir() / "runs"
 
@@ -375,7 +377,7 @@ def _is_silent(summary: str) -> bool:
 
 
 @contextlib.contextmanager
-def _jobs_lock(blocking: bool) -> Iterator[bool]:
+def _jobs_lock(blocking: bool, timeout: float | None = None) -> Iterator[bool]:
     """Hold the inter-process lock of the job store for the block.
 
     The same lock serializes the scheduler's tick (non-blocking: an
@@ -399,6 +401,8 @@ def _jobs_lock(blocking: bool) -> Iterator[bool]:
     Args:
         blocking: Whether to wait for the lock (tool path) or give up
             immediately when it is held (tick path).
+        timeout: With *blocking*, the most seconds to wait (``None``:
+            no limit), for a caller that holds others up meanwhile.
 
     Yields:
         ``True`` while the lock is held, or ``False`` when *blocking*
@@ -406,10 +410,13 @@ def _jobs_lock(blocking: bool) -> Iterator[bool]:
 
     Raises:
         OSError: A guest's store cannot be opened.
+        TimeoutError: The lock is still held after *timeout* seconds.
     """
     with (
         _guest_hold(),
-        exclusive_file_lock(_cron_dir() / "jobs.lock", blocking=blocking) as held,
+        exclusive_file_lock(
+            _cron_dir() / "jobs.lock", blocking=blocking, timeout=timeout,
+        ) as held,
     ):
         if held and not guest.active():  # the job file is the owner's, as the table is
             _import_legacy_jobs()
@@ -1296,8 +1303,9 @@ def unattended_child_suffix(append_to_prompt: str) -> str:
     return append_to_prompt + "\n\n" + UNATTENDED_CHILD_PREAMBLE
 
 
-PROMPT_SEA_PATH = Path(__file__).with_name("cron_prompt_sea.py")
-"""The SEA every prompt job runs as (:mod:`kiss.agents.sorcar.cron_prompt_sea`)."""
+PROMPT_SEA_PATH = installed_sea(Path(__file__).with_name("cron_prompt_sea.py"))
+"""The SEA every prompt job runs as (:mod:`kiss.agents.sorcar.cron_prompt_sea`), by the file
+it is installed as: the source, or its bytecode where the installation has no source."""
 
 
 def _job_work_dir(job: dict[str, Any], scratch_dir: Path) -> Path:
@@ -1978,7 +1986,9 @@ def _run_command_job(
 
     The command runs under the same shell as the agent's ``Bash`` tool
     (``sh`` on POSIX, Git bash on Windows; see
-    :func:`~kiss.agents.sorcar.useful_tools._popen_kwargs`) in its own
+    :func:`~kiss.agents.sorcar.useful_tools._popen_kwargs`) and reaches
+    it as that tool's does
+    (:func:`~kiss.agents.sorcar.useful_tools._with_env`), in its own
     process group with an empty stdin, and a timeout — or an interrupt of the calling
     thread, which is re-raised — kills the WHOLE process tree, not
     just the shell; see :func:`_kill_command_tree` for the exact
@@ -2031,14 +2041,13 @@ def _run_command_job(
                 encoding="utf-8",
                 errors="replace",
                 cwd=str(run_dir),
-                env={
+                **_with_env(_popen_kwargs(str(job["command"])), {
                     **child_environ(),
                     "PATH": _command_path(),
                     "KISS_HOME": str(machine_home()),
                     CRON_JOB_ENV: "1",
                     mark: "1",
-                },
-                **_popen_kwargs(str(job["command"])),
+                }),
             )
             stdout, stderr = _communicate(proc, timeout)
         except subprocess.TimeoutExpired:
@@ -2107,7 +2116,8 @@ def _execute_job(job: dict[str, Any]) -> None:
     directory, so it is kept and its path reported, and the task's row
     id is kept in it and on the job as ``running_task_id`` so that the
     job is not launched again while that task runs
-    (:func:`_claimed_task_id`).
+    (:func:`_claimed_task_id`); the directory goes once that task's row
+    has ended (:func:`_live_claims`).
 
     Never raises: failures are recorded in the job's ``last_status`` /
     ``last_summary`` fields (a damaged store is logged and left as it
@@ -2253,7 +2263,42 @@ def _execute_job(job: dict[str, Any]) -> None:
         save_jobs(jobs)
 
 
-def _claimed_task_id(job: dict[str, Any]) -> str:
+def _task_unfinished(task_id: str) -> bool:
+    """Return whether the ``task_history`` row *task_id* exists and is not finished."""
+    return bool(
+        task_id and persistence.task_start_ms(task_id) and not persistence.task_end_ms(task_id)
+    )
+
+
+def _live_claims() -> dict[str, list[str]]:
+    """Return the task ids the kept run directories claim, by job id; remove the ended ones.
+
+    A kept run directory (:func:`_execute_job`) is left to the task that
+    may still be running in it: once that task's row is finished or
+    gone nothing uses it any more, and it is removed here, whatever
+    became of its job (paused, edited, removed).  A directory without a
+    claim file is never touched: it is a run's in progress (or one kept
+    for a task the daemon never named, which nothing can tell over).
+    """
+    claims: dict[str, list[str]] = {}
+    for claim in _runs_dir().glob(f"*/*{_CLAIM_SUFFIX}"):
+        # The run directory is ``<job id>-<mkdtemp suffix>``, the suffix
+        # without a ``-``: a run's own file of the suffix is no claim.
+        job_id = claim.parent.name.rpartition("-")[0]
+        if claim.name != f"{job_id}{_CLAIM_SUFFIX}":
+            continue
+        try:
+            task_id = claim.read_text("utf-8")
+        except (OSError, ValueError):  # removed meanwhile, or not text
+            continue
+        if _task_unfinished(task_id):
+            claims.setdefault(job_id, []).append(task_id)
+        else:
+            shutil.rmtree(claim.parent, ignore_errors=True)
+    return claims
+
+
+def _claimed_task_id(job: dict[str, Any], claims: dict[str, list[str]]) -> str:
     """Return the id of *job*'s daemon task that may still be running, else ``""``.
 
     A prompt run that ended without its task's terminal status (a stop
@@ -2267,21 +2312,12 @@ def _claimed_task_id(job: dict[str, Any]) -> str:
 
     Args:
         job: The stored job record.
+        claims: The claims of the kept run directories (:func:`_live_claims`).
     """
-    task_ids = [str(job.get("running_task_id") or "")]
-    for run_dir in _runs_dir().glob("*"):
-        with contextlib.suppress(OSError, ValueError):  # no claim there, or not text
-            task_ids.append((run_dir / f"{job['id']}{_CLAIM_SUFFIX}").read_text("utf-8"))
-    if not any(task_ids):
-        return ""
-    for task_id in task_ids:
-        if (
-            task_id
-            and persistence.task_start_ms(task_id)
-            and not persistence.task_end_ms(task_id)
-        ):
-            return task_id
-    return ""
+    stored = str(job.get("running_task_id") or "")
+    if _task_unfinished(stored):
+        return stored
+    return next(iter(claims.get(job["id"], [])), "")
 
 
 def _running_elsewhere(job_id: str) -> bool:
@@ -2395,6 +2431,7 @@ def tick(
         # due or changed and neither save_jobs below runs.
         jobs = load_jobs()
         running = running_job_ids()
+        claims = _live_claims()
         due = []
         changed = False
         for job in jobs:
@@ -2404,7 +2441,7 @@ def tick(
                 if not isinstance(job["id"], str):
                     # No step can name it: the run lock of ``7`` is that of ``"7"``.
                     raise TypeError(f"id {job['id']!r} is not text")
-                if job["id"] in running or _claimed_task_id(job):
+                if job["id"] in running or _claimed_task_id(job, claims):
                     continue
                 if job.pop("running_task_id", None):
                     changed = True
@@ -2469,6 +2506,22 @@ def tick(
     return len(threads)
 
 
+def _check_interval(seconds: float) -> None:
+    """Refuse a scheduler interval that is no pause ``Event.wait`` can take.
+
+    The loop's one pause is ``stop_event.wait(interval)``: 0 or less made
+    it run passes back to back, and nan, inf or anything above
+    ``threading.TIMEOUT_MAX`` raised out of it after the first pass.
+
+    Raises:
+        ValueError: When *seconds* is not in ``(0, threading.TIMEOUT_MAX]``.
+    """
+    if not 0 < seconds <= threading.TIMEOUT_MAX:  # also false for nan
+        raise ValueError(
+            f"the interval must be above 0 and at most {threading.TIMEOUT_MAX:g} seconds"
+        )
+
+
 def run_scheduler(
     stop_event: threading.Event,
     interval: float = DEFAULT_TICK_INTERVAL_SECONDS,
@@ -2487,8 +2540,13 @@ def run_scheduler(
             between ticks returns early; jobs already launched run on
             in their own daemon threads, which
             :func:`stop_scheduler_thread` stops).
-        interval: Seconds between scheduler passes.
+        interval: Seconds between scheduler passes
+            (:func:`_check_interval`).
+
+    Raises:
+        ValueError: When *interval* is no pause the loop can wait.
     """
+    _check_interval(interval)
     while not stop_event.is_set():
         try:
             ran = tick(wait=False, stop=stop_event)
@@ -2567,8 +2625,13 @@ def start_scheduler_thread(
 
     Returns:
         The stop event, to pass to :func:`stop_scheduler_thread`.
+
+    Raises:
+        ValueError: When *interval* is no pause the loop can wait
+            (:func:`_check_interval`).
     """
     global _daemon_endpoint_file, _stopping_host
+    _check_interval(interval)
     if endpoint_file:
         _daemon_endpoint_file = endpoint_file
     stop_event = SchedulerStop()
@@ -2647,7 +2710,10 @@ def seed_default_jobs() -> list[str]:
     per home, recorded in :func:`_seeded_defaults_path`: a job the user
     later removes, pauses or edits is theirs and is never re-created or
     reset, and a job the user already has under a default's name (paused
-    or not) stands untouched.  A default renamed by a later version is
+    or not) stands untouched.  Where a machine serves several users, a
+    guest's store is such a home, seeded when it opens with the defaults
+    a guest may have (:func:`_guest_refusal`); the others are left out,
+    not recorded.  A default renamed by a later version is
     still the same default: its former names
     (:data:`FORMER_DEFAULT_NAMES`) count in the record and in the store.
     The record is read, the jobs are created and the record is written
@@ -2681,7 +2747,10 @@ def seed_default_jobs() -> list[str]:
                 }
             except (OSError, ValueError, TypeError):
                 seeded = set()
-            pending = [spec for spec in DEFAULT_JOBS if spec["name"] not in seeded]
+            pending = [
+                spec for spec in DEFAULT_JOBS
+                if spec["name"] not in seeded and not _guest_refusal(spec)
+            ]
             if not pending:
                 return done
             # A damaged store is the user's schedules, not an empty one:
@@ -3147,7 +3216,7 @@ def start_job(job: dict[str, Any], jobs: list[dict[str, Any]]) -> str:
         already running in this or another process, claimed by its
         task, its host is stopping, or its thread could not start).
     """
-    task_id = _claimed_task_id(job)
+    task_id = _claimed_task_id(job, _live_claims())
     if task_id:
         return _claimed_error(job["id"], task_id)
     if job["id"] in running_job_ids() or _running_elsewhere(job["id"]):
@@ -3610,7 +3679,7 @@ def cron_job(
                 with _jobs_lock(blocking=True):
                     jobs = load_jobs()
                     match = [job for job in jobs if job["id"] == job_id]
-                    task_id = _claimed_task_id(match[0]) if match else ""
+                    task_id = _claimed_task_id(match[0], _live_claims()) if match else ""
                     claimed = bool(match) and not task_id and (
                         run_lock.enter_context(_job_run_lock(job_id))
                         and locked_call(
@@ -4101,13 +4170,23 @@ def _stop_runs(stop: type[KeyboardInterrupt] = KeyboardInterrupt) -> None:
         thread.join(max(0.0, deadline - time.monotonic()))
 
 
+def _tick_interval(text: str) -> float:
+    """Parse ``--interval`` (:func:`_check_interval`)."""
+    try:
+        seconds = float(text)
+        _check_interval(seconds)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{text!r}: {exc}") from None
+    return seconds
+
+
 def main() -> None:
     """Run the ``kiss-cron`` CLI: manage jobs or run the scheduler."""
     parser = argparse.ArgumentParser(prog="kiss-cron")
     parser.add_argument("--daemon", action="store_true", help="Run the scheduler loop")
     parser.add_argument(
         "--interval",
-        type=float,
+        type=_tick_interval,
         default=DEFAULT_TICK_INTERVAL_SECONDS,
         help="Seconds between scheduler passes in --daemon mode",
     )
@@ -4147,7 +4226,7 @@ def main() -> None:
         try:
             if args.daemon:
                 logging.basicConfig(level=logging.INFO)
-                print(f"kiss-cron scheduler running (every {args.interval:.0f}s); Ctrl-C to stop")
+                print(f"kiss-cron scheduler running (every {args.interval:g}s); Ctrl-C to stop")
                 adopt_previous_home_jobs()
                 run_scheduler(threading.Event(), args.interval)
             else:

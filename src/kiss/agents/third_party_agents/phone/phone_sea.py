@@ -66,7 +66,6 @@ class PhoneControlChannelBackend(ToolMethodBackend):
     def __init__(self) -> None:
         self._device_url: str = ""
         self._api_key: str = ""
-        self._last_msg_id: str = ""
         self._connection_info: str = ""
 
     def _url(self, path: str) -> str:
@@ -123,9 +122,7 @@ class PhoneControlChannelBackend(ToolMethodBackend):
         (the cursor still advances past them); when empty, all are returned.
         """
         try:
-            data = self._get_json(
-                "/api/sms/messages", {"since": oldest or self._last_msg_id, "limit": limit}
-            )
+            data = self._get_json("/api/sms/messages", {"since": oldest, "limit": limit})
             messages: list[dict[str, Any]] = []
             new_oldest = oldest
             for msg in data.get("messages", []):  # pragma: no branch
@@ -145,8 +142,6 @@ class PhoneControlChannelBackend(ToolMethodBackend):
                         "id": msg_id,
                     }
                 )
-            if new_oldest:  # pragma: no branch
-                self._last_msg_id = new_oldest
             return messages, new_oldest
         except Exception:
             return [], oldest

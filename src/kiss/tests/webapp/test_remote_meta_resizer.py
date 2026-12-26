@@ -2,6 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (module fixtures imported from
+#   kiss.tests.webapp.remote_static_page are used by param name)
 """End-to-end tests for resizing the docked side panel.
 
 Desktop mode (viewport >= 900px) docks the side panel on the
@@ -25,21 +27,14 @@ to a real browser.
 
 from __future__ import annotations
 
-import functools
-import http.server
-import threading
-from collections.abc import Iterator
-from pathlib import Path
-
 import pytest
-from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Browser, Page
 
-from kiss.server.web_server import _build_html
-from kiss.tests.conftest import (
-    PageServer,
-    goto_retrying_network_change,
-    mark_version_seen,
-    write_media,
+from kiss.tests.webapp.remote_static_page import (  # noqa: F401
+    browser,
+    load_desktop_page,
+    open_desktop_page,
+    remote_url,
 )
 
 # --sidebar-min-w / --chat-min-w from remote-codex.css: the sliver a
@@ -53,26 +48,6 @@ HANDLE_W = 5
 # The docked panels' default share of the browser window (main.js: a
 # panel the user gave no width takes a fifth of the window).
 PANEL_FRACTION = 0.2
-
-# main.js only reveals #app once the websocket handshake succeeds,
-# which never happens against a static server; an !important rule
-# beats the inline re-hiding (see test_remote_desktop_layout.py).
-# The rule names the display the stylesheet gives #app: a column,
-# and on the desktop page the grid whose columns are the panes.
-_PREPARE_JS = """
-() => {
-  const style = document.createElement('style');
-  style.textContent = `
-    #app { display: flex !important; }
-    @media (width >= 900px) {
-      body.remote-chat.remote-desktop #app { display: grid !important; }
-    }
-    #kiss-server-loading { display: none !important; }
-    #auth-modal { display: none !important; }
-  `;
-  document.head.appendChild(style);
-}
-"""
 
 _GEOMETRY_JS = """
 () => {
@@ -99,53 +74,10 @@ _GEOMETRY_JS = """
 """
 
 
-def _serve(directory: Path) -> Iterator[str]:
-    """Serve ``directory`` over HTTP on an ephemeral port; yield its URL."""
-    handler = functools.partial(
-        http.server.SimpleHTTPRequestHandler,
-        directory=str(directory),
-    )
-    httpd = PageServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{httpd.server_address[1]}/index.html"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
-
-
-@pytest.fixture(scope="module")
-def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Serve the real remote HTML page plus the real media assets."""
-    root = tmp_path_factory.mktemp("remote-webapp")
-    (root / "index.html").write_text(_build_html(), encoding="utf-8")
-    write_media(root)
-    yield from _serve(root)
-
-
-@pytest.fixture(scope="module")
-def browser() -> Iterator[Browser]:
-    """Launch one headless Chromium for the whole module."""
-    with sync_playwright() as pw:
-        chromium = pw.chromium.launch()
-        try:
-            yield chromium
-        finally:
-            chromium.close()
-
-
 def _open_desktop_page(browser: Browser, url: str, width: int) -> Page:
     """Open the remote page at ``width`` in desktop mode, as a profile
     that already saw the running version (every section expanded)."""
-    page = browser.new_page(viewport={"width": width, "height": 900})
-    mark_version_seen(page)
-    goto_retrying_network_change(page, url)
-    page.wait_for_selector("body.remote-desktop", state="attached")
-    page.evaluate(_PREPARE_JS)
-    page.wait_for_selector("#meta-panel", state="visible")
-    return page
+    return open_desktop_page(browser, url, width, "#meta-panel", seen=True)
 
 
 def _drag_meta_resizer_to(page: Page, x: float) -> None:
@@ -298,10 +230,7 @@ def test_width_persists_across_reloads(
     try:
         _drag_meta_resizer_to(page, 1440 - 450)
         assert page.evaluate(_GEOMETRY_JS)["stored"] == "450"
-        goto_retrying_network_change(page, page.url)
-        page.wait_for_selector("body.remote-desktop", state="attached")
-        page.evaluate(_PREPARE_JS)
-        page.wait_for_selector("#meta-panel", state="visible")
+        load_desktop_page(page, page.url, "#meta-panel")
         geo = page.evaluate(_GEOMETRY_JS)
         assert geo["panelWidth"] == pytest.approx(450, abs=2), (
             f"the persisted width must be restored on reload: {geo}"
@@ -335,47 +264,20 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
     browser: Browser,
     remote_url: str,
 ) -> None:
-    """Long machine names on a short window overflow the panel; the
-    body of the panel's first section, which holds the list of the
-    machines, scrolls INSIDE the panel (like the history panel's
-    #history-list) so the drag handle keeps running along the panel's
-    whole edge, down to the strip along the window's bottom, and stays
-    under the mouse at any scroll position."""
+    """The Apps grid scrolls inside a short panel, leaving its drag
+    handle reachable from the strip along the window's top all the way
+    down to the window's lower edge."""
     page = _open_desktop_page(browser, remote_url, 1000)
     try:
         page.set_viewport_size({"width": 1000, "height": 300})
         page.wait_for_selector("body.remote-desktop", state="attached")
-        # The list is all the section shows in a release, and what its
-        # Machines tab shows where the installation has several users.
-        machines_tab = page.locator("#meta-machines-tab")
-        if machines_tab.count():
-            machines_tab.click()
-        # List machines with realistic long names and collapse the
-        # panel so that the rows wrap far past the viewport height.
-        page.evaluate(
-            """
-            () => {
-              const long = 'ksen-vm-32.c.r2eg-441800.internal';
-              window.dispatchEvent(new MessageEvent('message', {data: {
-                type: 'machines', checkedAt: 1, machines: [
-                  {name: 'this-' + long, address: 'this machine', local: true,
-                   status: 'reachable'},
-                  {name: 'build-' + long, address: 'ksen@build-' + long,
-                   status: 'reachable'},
-                ]}}));
-            }
-            """
-        )
-        assert page.locator("#meta-machines-pane .machines-name:visible").all_text_contents() == [
-            "this-ksen-vm-32.c.r2eg-441800.internal",
-            "build-ksen-vm-32.c.r2eg-441800.internal",
-        ]
+        page.wait_for_selector("#meta-launcher #machines-app-btn")
         _drag_meta_resizer_to(page, 1000 - 60)
         state = page.evaluate(
             """
             () => {
               const panel = document.getElementById('meta-panel');
-              const body = document.getElementById('meta-machines-pane');
+              const body = document.getElementById('meta-launcher');
               body.scrollTop = body.scrollHeight;
               panel.scrollTop = panel.scrollHeight;
               const pr = panel.getBoundingClientRect();
@@ -383,13 +285,19 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
                 .getElementById('meta-resizer')
                 .getBoundingClientRect();
               const strip = document
-                .getElementById('bottom-strip')
+                .getElementById('top-strip')
                 .getBoundingClientRect();
-              const probe = document.elementFromPoint(pr.left - 3, strip.top - 20);
+              const probe = document.elementFromPoint(pr.left - 3, pr.bottom - 20);
+              const grip = document
+                .querySelector('.pane-grip[data-pane="meta"]')
+                .getBoundingClientRect();
               return {
+                gripTop: grip.top,
+                gripBottom: grip.bottom,
                 overflows: body.scrollHeight > body.clientHeight,
                 bodyScrolled: body.scrollTop,
                 panelScrolled: panel.scrollTop,
+                panelTop: pr.top,
                 panelBottom: pr.bottom,
                 stripTop: strip.top,
                 stripBottom: strip.bottom,
@@ -401,18 +309,22 @@ def test_handle_stays_grabbable_when_the_panel_content_scrolls(
             """
         )
         assert state["overflows"] is True, (
-            f"the long names must overflow the collapsed panel: {state}"
+            f"the tiles must overflow the narrowed panel: {state}"
         )
         assert state["bodyScrolled"] > 0, (
-            f"the section's body is what scrolls the list: {state}"
+            f"the Apps grid is what scrolls the tiles: {state}"
         )
         assert state["panelScrolled"] == 0, (
             "the PANEL itself must not scroll (the section's body scrolls "
             f"inside it), or the handle scrolls away with the content: {state}"
         )
-        assert state["resizerTop"] == pytest.approx(0, abs=2), state
-        # The panel ends where the strip along the window's bottom begins.
-        assert state["stripBottom"] == 300 and state["panelBottom"] == state["stripTop"], state
+        # The grip the panel is moved by begins where the strip along
+        # the window's top ends, the panel under the grip, and the
+        # panel ends at the window's lower edge.
+        assert state["stripTop"] == 0 and state["gripTop"] == state["stripBottom"] > 0, state
+        assert state["panelTop"] == state["gripBottom"] > state["gripTop"], state
+        assert state["panelBottom"] == 300, state
+        assert state["resizerTop"] == pytest.approx(state["stripBottom"], abs=2), state
         assert state["resizerBottom"] == pytest.approx(state["panelBottom"], abs=2), (
             f"the handle must keep running along the panel's whole edge: {state}"
         )

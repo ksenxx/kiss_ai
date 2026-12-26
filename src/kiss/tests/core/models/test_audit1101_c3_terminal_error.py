@@ -130,6 +130,21 @@ def _responses_reply(request: Request, status: str, reason: str) -> Reply:
     return Reply(json_body=body)
 
 
+def _failed_turn(model: OpenAICompatibleModel | OpenAICompatibleModel2) -> KISSError:
+    """Return the error of *model*'s turn, its SDK client closed while the server is up.
+
+    The harness keeps connections alive and stops only its accept thread:
+    an open client would leave a handler thread and its socket behind.
+    """
+    try:
+        with pytest.raises(KISSError) as info:
+            model.generate()
+    finally:
+        if model.client is not None:
+            model.client.close()
+    return info.value
+
+
 def _assert_classified(
     error: KISSError, expected_type: type[KISSError], stop_reason: str | None
 ) -> None:
@@ -155,10 +170,9 @@ def test_chat_completions_classification(
             token_callback=(lambda _t: None) if streaming else None,
         )
         model.initialize("hi")
-        with pytest.raises(KISSError) as info:
-            model.generate()
-    _assert_classified(info.value, expected_type, stop_reason)
-    message = str(info.value)
+        error = _failed_turn(model)
+    _assert_classified(error, expected_type, stop_reason)
+    message = str(error)
     assert f"finish_reason={finish_reason!r}" in message
     assert _DETAIL in message
     assert ("Raise max_tokens" in message) == (finish_reason == "length")
@@ -188,10 +202,9 @@ def test_responses_classification(
             token_callback=(lambda _t: None) if streaming else None,
         )
         model.initialize("hi")
-        with pytest.raises(KISSError) as info:
-            model.generate()
-    _assert_classified(info.value, expected_type, stop_reason)
-    message = str(info.value)
+        error = _failed_turn(model)
+    _assert_classified(error, expected_type, stop_reason)
+    message = str(error)
     if streaming:
         ending = "incomplete" if status == "incomplete" else "with response.failed"
         assert f"Responses API stream ended {ending}" in message
@@ -200,7 +213,7 @@ def test_responses_classification(
     # The transport's own detail is kept: the failure message, else the reason.
     assert (_DETAIL if status == "failed" else reason) in message
     # So is the provider's code, which tells endpoint trouble from a refused request.
-    assert getattr(info.value, "code", None) == ("server_error" if status == "failed" else None)
+    assert getattr(error, "code", None) == ("server_error" if status == "failed" else None)
     rejected = model.take_partial_usage_response()
     assert model.extract_input_output_token_counts_from_response(rejected)[:2] == (7, 3)
 
@@ -217,11 +230,10 @@ def test_bare_error_event_carries_its_code() -> None:
             _MODEL, base_url=server.base_url, api_key="k", token_callback=lambda _t: None
         )
         model.initialize("hi")
-        with pytest.raises(KISSError) as info:
-            model.generate()
-    _assert_classified(info.value, KISSError, None)
-    assert str(info.value) == f"KISS Error: Responses API stream ended with error: {_DETAIL}"
-    assert getattr(info.value, "code", None) == "rate_limit_exceeded"
+        error = _failed_turn(model)
+    _assert_classified(error, KISSError, None)
+    assert str(error) == f"KISS Error: Responses API stream ended with error: {_DETAIL}"
+    assert getattr(error, "code", None) == "rate_limit_exceeded"
 
 
 @pytest.mark.parametrize("status", ["queued", "in_progress", "cancelled"])
@@ -235,10 +247,9 @@ def test_unfinished_responses_reply_is_refused(status: str) -> None:
         model = OpenAICompatibleModel2(_MODEL, base_url=server.base_url, api_key="k")
         model.initialize("hi")
         turns = len(model.conversation)
-        with pytest.raises(KISSError) as info:
-            model.generate()
-    _assert_classified(info.value, KISSError, None)
-    assert f"Responses API returned {status} response" in str(info.value)
+        error = _failed_turn(model)
+    _assert_classified(error, KISSError, None)
+    assert f"Responses API returned {status} response" in str(error)
     assert len(model.conversation) == turns
     rejected = model.take_partial_usage_response()
     assert model.extract_input_output_token_counts_from_response(rejected)[:2] == (7, 3)

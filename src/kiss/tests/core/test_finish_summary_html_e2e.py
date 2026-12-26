@@ -338,26 +338,32 @@ class TestEscapedHtmlSummaryIsUnescaped:
         assert ensure_html(html) == html
 
 
+def render_result_panel(summary: str, **payload_extra: Any) -> str:
+    """Render a ``finish`` *summary* in a real console Result panel and return the output.
+
+    The console is 200 columns wide whatever ``COLUMNS`` says, so the
+    callers' literal line checks do not depend on the terminal running them.
+    """
+    payload = {"success": True, "is_continue": False, "summary": summary, **payload_extra}
+    buf = io.StringIO()
+    printer = ConsolePrinter(file=buf)
+    printer._console.width = 200
+    printer.print(
+        yaml.dump(payload, sort_keys=False),
+        type="result",
+        step_count=3,
+        total_tokens=42,
+        cost="$0.0100",
+    )
+    return buf.getvalue()
+
+
 class TestConsoleResultPanelRendersHtml:
     """The CLI Result panel must render the HTML — not show raw tags and
     not treat the summary as Markdown."""
 
-    def _render(self, summary: str, **payload_extra: Any) -> str:
-        payload = {"success": True, "is_continue": False, "summary": summary}
-        payload.update(payload_extra)
-        buf = io.StringIO()
-        printer = ConsolePrinter(file=buf)
-        printer.print(
-            yaml.dump(payload, sort_keys=False),
-            type="result",
-            step_count=3,
-            total_tokens=42,
-            cost="$0.0100",
-        )
-        return buf.getvalue()
-
     def test_html_tags_are_rendered_not_shown(self) -> None:
-        out = self._render("<h1>Report</h1><ul><li>item one</li><li>item two</li></ul>")
+        out = render_result_panel("<h1>Report</h1><ul><li>item one</li><li>item two</li></ul>")
         assert "<h1>" not in out
         assert "<li>" not in out
         assert "Report" in out
@@ -367,19 +373,19 @@ class TestConsoleResultPanelRendersHtml:
     def test_html_is_not_interpreted_as_markdown(self) -> None:
         # In Markdown, *stars* would become emphasis and the literal stars
         # would vanish; in HTML rendering the stars must survive as text.
-        out = self._render("<p>keep *stars* literal</p>")
+        out = render_result_panel("<p>keep *stars* literal</p>")
         assert "*stars*" in out
 
     def test_failed_status_still_shown_with_html_summary(self) -> None:
-        out = self._render("<p>nope</p>", success=False)
+        out = render_result_panel("<p>nope</p>", success=False)
         assert "Status: FAILED" in out
         assert "nope" in out
         assert "<p>" not in out
 
     def test_suggested_next_task_is_shown(self) -> None:
-        out = self._render("<p>done</p>", suggested_next_task="Add a regression test")
+        out = render_result_panel("<p>done</p>", suggested_next_task="Add a regression test")
         assert "Suggested next: Add a regression test" in out
 
     def test_no_suggestion_line_without_suggestion(self) -> None:
-        out = self._render("<p>done</p>")
+        out = render_result_panel("<p>done</p>")
         assert "Suggested next" not in out

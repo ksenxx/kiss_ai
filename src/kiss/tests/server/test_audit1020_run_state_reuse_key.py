@@ -89,6 +89,9 @@ class RunStateReuseKeyTest(DaemonLocalHarness):
         state = agent_state.find_by_tab(tab_id)
         assert state is not None
         assert state.task_id == failure.get("taskId")
+        # Nor is it the run the registry listed the tab for: a cleanup of the tab's
+        # row would take it for the run that row was published by.
+        assert state.publication is None and state.published == []
         assert agent_state.get(first_row_id) is None
         _persistence._flush_chat_events(first_row_id)
         first_row = _persistence._load_chat_events_by_task_id(first_row_id)

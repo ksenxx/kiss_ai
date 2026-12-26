@@ -277,14 +277,18 @@
   // signed out, the sign-in that waits there abandoned (one another
   // surface started since),
   // a paid transcription, forced task update or model call of KISS
-  // Office, a file or model usage
+  // Office, a sync with Google (the second is refused while the first
+  // runs, and the page would take the refusal for the answer), a file
+  // or model usage
   // count, a click on a suggestion (its recorded time would move past
   // the task the user started from it)), take back
   // the folder or the model another surface picked for the chat since,
   // take a piece of a dictated utterance's audio for the next
   // one (the pieces must also stay ahead of the ``voiceTranscribe`` that
   // ends them), or refuse the second delivery of the change the first one
-  // made (a promptlet edited or deleted, a custom model added, a skill,
+  // made (a promptlet edited or deleted, a custom model added or
+  // deleted: a second delete would take the one of that name another
+  // window added since, a skill,
   // an extension or a plugin checked and installed, or deleted, a
   // waiting message edited that the agent has read since).  Posted
   // while the daemon is unreachable (main.js holds prompts back once it
@@ -306,11 +310,14 @@
     'editTrick',
     'deleteTrick',
     'saveMyModel',
+    'deleteMyModel',
     'saveProject',
     'selectModel',
     'pickWorkDir',
+    'setWorkDir',
     'recordFileUsage',
     'recommendationClicked',
+    'recommendationSeen',
     'getTaskUpdate',
     'installSkill',
     'deleteSkill',
@@ -332,9 +339,9 @@
     'officeOpen',
     'browserNavigate',
     'browserInput',
-    'officeOpen',
     'officeAi',
     'connectOpen',
+    'googleSync',
     'terminalInput',
     'fsAction',
     'serverReset',
@@ -431,8 +438,13 @@
   }
 
   // Reload the page for the daemon process *instance*, once the batch
-  // flushed on this connection (if any) has been confirmed.
+  // flushed on this connection (if any) has been confirmed.  A socket
+  // that is CLOSING (its ``onclose`` has not fired) reloads nothing:
+  // a frame posted meanwhile waits in ``_pending`` for the next
+  // connection, whose auth_ok asks again.  On an OPEN authenticated
+  // socket ``_pending`` is always empty.
   function _reloadForDaemon(instance) {
+    if (_ws.readyState !== WebSocket.OPEN) return;
     if (_inflight.length > 0 || _held.length > 0) {
       _pendingDaemonInstance = instance;
       return;
@@ -550,6 +562,56 @@
     return whole;
   }
 
+  // What a frame that carries several frames starts with (the
+  // server's ``bundle_frame``): the frames that queued for this page
+  // behind a send come as one, each on a line of its own, in order.
+  // Only a page that says ``bundle`` in its ``auth`` frame is sent one.
+  const _BUNDLE_HEAD = '{"type": "bundle"}\n';
+
+  /** Return the frames the received frame *text* carries: itself, or the lines of a bundle. */
+  function _bundleFrames(text) {
+    if (typeof text !== 'string' || !text.startsWith(_BUNDLE_HEAD))
+      return [text];
+    return text.slice(_BUNDLE_HEAD.length).split('\n');
+  }
+
+  // The slices of a transcript (the server's ``Transcript``): a frame
+  // with a long ``events`` list comes to a page that says ``slices``
+  // in its ``auth`` frame as ``slice`` frames, each with a run of the
+  // events under the transcript's ``id``, then the frame itself with
+  // the last events and that id as ``sliced``.  Each is parsed as it
+  // arrives, where the parts of the whole text were joined and parsed
+  // at once.  ``_sliced`` is the id whose events are gathered.
+  let _sliced = null;
+  let _events = [];
+
+  /**
+   * Return the frame *msg* when it is an ordinary one, the frame with
+   * all its events (and no ``sliced``) when it is the one its slices
+   * belong to, else null: a slice, or a frame whose slices were not
+   * gathered.  The slices of another transcript are dropped (the
+   * server gave that one up).
+   */
+  function _joinSlice(msg) {
+    const last = msg.type !== 'slice';
+    if (last && msg.sliced === undefined) return msg;
+    const id = last ? msg.sliced : msg.id;
+    if (id !== _sliced) {
+      _sliced = last ? null : id;
+      _events = [];
+      if (last) return null;
+    }
+    if (Array.isArray(msg.events)) {
+      for (const event of msg.events) _events.push(event);
+    }
+    if (!last) return null;
+    delete msg.sliced;
+    msg.events = _events;
+    _sliced = null;
+    _events = [];
+    return msg;
+  }
+
   function _checkStale() {
     _staleTimer = null;
     // CLOSING or CLOSED: its ``onclose`` takes over.
@@ -616,19 +678,77 @@
   // frames already waiting, not jump ahead of them.  A copy of this
   // script evaluated in a finished document (the jsdom tests) never
   // sees a DOMContentLoaded, so it starts with no queue at all.
+  //
+  // The app is drawn before it is filled: DOMContentLoaded hands out
+  // what this script itself said about the connection (the
+  // `daemonStatus` that uncovers the app and its composer), up to the
+  // daemon's first frame.  That frame and all behind it, those that
+  // arrive meanwhile included, wait for the frame that draws the app:
+  // a daemon on this machine answers the first requests of main.js
+  // before the parse has ended, and the Chats list of a long history
+  // alone takes longer to draw than the rest of the start.  A page
+  // that draws no frame (a hidden tab) hands them out after a second.
+  // A page with no frame of the daemon waiting when its parse ends
+  // keeps nothing back.
   let _preParseQueue = document.readyState === 'loading' ? [] : null;
-  document.addEventListener('DOMContentLoaded', () => {
+  // Handling one of the frames that waited took the app long from
+  // this many ms on (the Chats list of a long history takes 50).
+  const _LONG_FRAME_MS = 8;
+
+  /**
+   * Hand the app the events that wait, in order.  After one whose
+   * handling took long, a page that draws is handed the rest from a
+   * further timer, so that what the long one put there is drawn before
+   * they are handled; a frame that arrives meanwhile waits behind them.
+   * A hidden page draws nothing and runs its timers once a second: it
+   * is handed all of them in one go.
+   */
+  function _deliverWaiting() {
     const q = _preParseQueue;
-    _preParseQueue = null;
     if (!q) return;
-    for (let i = 0; i < q.length; i++) {
-      window.dispatchEvent(new MessageEvent('message', {data: q[i]}));
+    _preParseQueue = null;
+    while (q.length) {
+      const began = Date.now();
+      _dispatchToApp(q.shift());
+      if (
+        q.length &&
+        !document.hidden &&
+        Date.now() - began >= _LONG_FRAME_MS
+      ) {
+        _preParseQueue = q;
+        setTimeout(_deliverWaiting, 0);
+        return;
+      }
+    }
+  }
+
+  /** The frame that draws the app has begun: what waits goes out behind it. */
+  function _deliverAfterFrame() {
+    setTimeout(_deliverWaiting, 0);
+  }
+
+  /**
+   * The parse has ended and main.js listens: hand out what waited, the
+   * daemon's frames once the app is drawn.
+   */
+  function _onParsed() {
+    const q = _preParseQueue;
+    if (!q) return;
+    while (q.length && q[0].type === 'daemonStatus') {
+      window.dispatchEvent(new MessageEvent('message', {data: q.shift()}));
+    }
+    if (q.length) {
+      requestAnimationFrame(_deliverAfterFrame);
+      setTimeout(_deliverWaiting, 1000);
+    } else {
+      _preParseQueue = null;
     }
     // A password view that opened while the page was still parsing sat
-    // in a hidden #app (main.js shows it on the `daemonStatus` flushed
-    // just now), where its field could not take the keyboard.
+    // in a hidden #app (main.js shows it on the `daemonStatus` handed
+    // out just now), where its field could not take the keyboard.
     if (_authModalOpen()) document.getElementById('auth-modal-input').focus();
-  });
+  }
+  document.addEventListener('DOMContentLoaded', _onParsed, {once: true});
   // A document the asset load guard gave up (assetLoadGuard.js: an
   // asset never arrived, so its parse has no end and main.js does not
   // run) has nobody to deliver to: what waits is dropped, and nothing
@@ -907,6 +1027,7 @@
     if (err && err.textContent === _UNREACHABLE) err.textContent = '';
   }
 
+  // @@singularity:account@@
   // @@singularity:visitor-sign-in@@
 
   /**
@@ -965,7 +1086,13 @@
     _authInFlight = _authPassword;
     _sessionPassword = _authPassword;
     _ws.send(
-      JSON.stringify({type: 'auth', password: _authPassword, parts: true}),
+      JSON.stringify({
+        type: 'auth',
+        password: _authPassword,
+        parts: true,
+        bundle: true,
+        slices: true,
+      }),
     );
   }
 
@@ -1020,7 +1147,21 @@
   // (``checkPaths``): main.js forgets the unanswered ones and asks them
   // again on the next connection, where one still waiting here would
   // be answered as well, and it tells the answers apart by their order
-  // alone.
+  // alone.  So are the reads of a lazy panel's events and of a replayed
+  // picture (``getTaskEvents``, ``getReplayImage``): main.js asks them
+  // again under a new token at every drop, and a copy still waiting
+  // here would go out beside it, once more for every drop.  So are the
+  // edits of a task's tags and budget (``setTaskTags``,
+  // ``setTaskBudget``): main.js frees their row at the drop for
+  // another try, which a copy still waiting here would undo.  And the
+  // app of KISS Office a tile asked for (``officeOpen``): main.js
+  // forgets at a drop which apps it asked for, so that their tiles ask
+  // again; one still waiting here would reach the daemon together with
+  // the app pressed next, and the daemon opens one app at a time for a
+  // page.  And a sync with Google (``googleSync``): main.js answers
+  // every sync it asked for at a drop, as lost; one still waiting here
+  // would run behind the user, whose next press would be refused while
+  // it does.
   // @@singularity:given-up-note@@
   const _GIVEN_UP_AT_DROP = new Set([
     'saveFile',
@@ -1029,6 +1170,12 @@
     'gitShow',
     'saveProject',
     'checkPaths',
+    'getTaskEvents',
+    'getReplayImage',
+    'setTaskTags',
+    'setTaskBudget',
+    'officeOpen',
+    'googleSync',
     // @@singularity:given-up-private@@
     'machineAction',
   ]);
@@ -1082,6 +1229,7 @@
         return _state;
       },
       setState: function (s) {
+        // @@singularity:account-left@@
         _state = s;
         try {
           sessionStorage.setItem('sorcar-state', JSON.stringify(s));
@@ -1190,6 +1338,7 @@
   }
 
   function connect() {
+    // @@singularity:account-dial@@
     // Neutralise the previous socket BEFORE we install a fresh one.
     // On iOS Safari the OS may kill the underlying WebSocket while
     // the tab is backgrounded; when JS resumes, the wake-up listeners
@@ -1259,10 +1408,22 @@
         } catch (_e) {}
       }
       _sessionPassword = pwd;
-      // `parts`: this page joins the parts of a big frame (_joinPart).
-      _ws.send(JSON.stringify({type: 'auth', password: pwd, parts: true}));
+      // `parts`: this page joins the parts of a big frame (_joinPart);
+      // `bundle`: it takes several frames in one (_bundleFrames);
+      // `slices`: it gathers the slices of a transcript (_joinSlice).
+      _ws.send(
+        JSON.stringify({
+          type: 'auth',
+          password: pwd,
+          parts: true,
+          bundle: true,
+          slices: true,
+        }),
+      );
       _lastFrameAt = Date.now();
       _parts = [];
+      _sliced = null;
+      _events = [];
     };
 
     _ws.onmessage = function (event) {
@@ -1270,6 +1431,23 @@
       // @@singularity:probe-frame@@
       const text = _joinPart(event.data);
       if (text === null) return;
+      const frames = _bundleFrames(text);
+      const last = frames.length - 1;
+      for (let i = 0; i < last; i++) {
+        // A frame that cannot be handled is still reported, and does
+        // not take the rest of its bundle with it.
+        try {
+          _onFrame(frames[i]);
+        } catch (err) {
+          setTimeout(() => {
+            throw err;
+          });
+        }
+      }
+      _onFrame(frames[last]);
+    };
+
+    const _onFrame = function (text) {
       const msg = JSON.parse(text);
       if (msg.type === 'heartbeat') return;
       if (msg.type === 'auth_ok') {
@@ -1281,6 +1459,7 @@
         // next page load (the offline-shell reload below included) and
         // for the other tabs of this origin.
         if (_authPassword) _storePassword(_authPassword);
+        // @@singularity:account-moved@@
         if (_reloadOnFirstAuth) {
           // A page the service worker served from its offline cache
           // may run code older than the server's: reload it once, now
@@ -1402,6 +1581,7 @@
         // re-prompts instead of silently retrying the bad value.
         _forgetStoredPassword();
         _signedInWith = null;
+        // @@singularity:account-refused@@
         // @@singularity:visitor-sign-in-buttons@@
         // Reveal ``#app`` so the auth modal (which lives INSIDE #app
         // in the chat.html template — see the ``AUTH_MODAL`` template
@@ -1463,6 +1643,7 @@
         // A session the server ended for another reason: the text says
         // which, and the dialog of the reconnect shows it.
         _shutOutNote = msg.text === 'Wrong password.' ? '' : msg.text;
+        // @@singularity:account-shut-out@@
         return;
       }
       if (
@@ -1555,7 +1736,9 @@
       // server does not send data pre-auth, but a bug or a hostile proxy
       // must not be able to bypass the remote-password gate this way).
       if (!_authenticated) return;
-      _dispatchToApp(msg);
+      // @@singularity:account-named@@
+      const whole = _joinSlice(msg);
+      if (whole !== null) _dispatchToApp(whole);
     };
 
     _ws.onclose = _onSocketClosed;

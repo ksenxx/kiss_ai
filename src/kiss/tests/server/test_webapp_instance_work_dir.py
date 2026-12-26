@@ -16,8 +16,8 @@ global value.
 
 * The shim tests replay the REAL ``media/transport.js`` source in Node with a
   fake WebSocket, asserting that ``setWorkDir`` is an ordinary queued
-  command (sent after ``auth``, in order) and that no pin is kept or
-  replayed.
+  command (sent once after ``auth``, in order) and that no pin is kept
+  or replayed.
 * The WSS tests open real ``wss://`` connections (the webapp's actual
   transport) against a real :class:`RemoteAccessServer`.
 """
@@ -37,16 +37,14 @@ from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import ClientConnection, connect
 
-import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
 from kiss.server import web_server
-from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server.conftest import (
     file_names,
-    find_free_port,
     no_verify_ssl,
     redirect_persistence,
     restore_persistence,
+    start_tls_daemon,
 )
 
 _SHIM_PRELUDE = """
@@ -134,13 +132,16 @@ def _run_shim_harness(scenario_js: str) -> dict[str, Any]:
     return parsed
 
 
+@unittest.skipUnless(shutil.which("node"), "replays media/transport.js in Node, not installed")
 class TestWsShimNoWorkDirPin(unittest.TestCase):
     """The browser WS shim neither pins nor replays a work_dir."""
 
     def test_set_work_dir_is_an_ordinary_queued_command(self) -> None:
         """``postMessage({type:'setWorkDir'})`` writes no per-tab pin;
         it goes out after ``auth`` in the order it was posted, like any
-        other command."""
+        other command that is sent once: when the ``pong`` says that
+        the connection took what went before (a copy sent again would
+        take back the folder another window picked since)."""
         out = _run_shim_harness("""
 const api = window.acquireTransport();
 const ws0 = FakeWS.instances[0];
@@ -148,14 +149,17 @@ ws0.onopen();
 api.postMessage({type: 'setWorkDir', workDir: '/inst/a'});
 api.postMessage({type: 'getFiles', prefix: ''});
 ws0.onmessage({data: JSON.stringify({type: 'auth_ok'})});
+out.unconfirmed = ws0.sent.map(s => JSON.parse(s).type);
+ws0.onmessage({data: JSON.stringify({type: 'pong'})});
 out.sent = ws0.sent.map(s => JSON.parse(s));
 """)
         self.assertEqual(out["sessionWorkDir"], "")
+        self.assertEqual(out["unconfirmed"], ["auth", "ping"])
         self.assertEqual(
-            [m["type"] for m in out["sent"]][:3],
-            ["auth", "setWorkDir", "getFiles"],
+            [m["type"] for m in out["sent"]],
+            ["auth", "ping", "setWorkDir", "getFiles"],
         )
-        self.assertEqual(out["sent"][1]["workDir"], "/inst/a")
+        self.assertEqual(out["sent"][2]["workDir"], "/inst/a")
 
     def test_reconnect_replays_nothing(self) -> None:
         """After a dropped WebSocket post-auth the shim re-authenticates
@@ -206,38 +210,19 @@ class TestWebappInstanceWorkDirOverWss(IsolatedAsyncioTestCase):
     """Two real WSS connections (= two webapp instances), one daemon."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
-        vc.CONFIG_DIR = Path(self.tmpdir) / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
-
-        self.dir_a = Path(self.tmpdir) / "inst_a"
-        self.dir_b = Path(self.tmpdir) / "inst_b"
+        # Each cleanup is registered as soon as its step is done, so a
+        # failing step still undoes the ones before it (in reverse).
+        history = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.addCleanup(restore_persistence, redirect_persistence(history))
+        self.server, root = await start_tls_daemon(self, "kiss-instance-work-dir-")
+        self.dir_a = root / "inst_a"
+        self.dir_b = root / "inst_b"
         self.dir_a.mkdir()
         self.dir_b.mkdir()
         (self.dir_a / "alpha.txt").write_text("alpha")
         (self.dir_b / "beta.txt").write_text("beta")
-
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        from kiss.tests.local_ws import _generate_self_signed_cert
-        _generate_self_signed_cert(certfile, keyfile)
-
-        self.port = find_free_port()
-        self.url = f"wss://127.0.0.1:{self.port}/ws"
+        self.url = f"wss://127.0.0.1:{self.server.port}/ws"
         self.ctx = no_verify_ssl()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
-        )
-        await self.server.start_async()
         self._sockets: list[ClientConnection] = []
 
     async def asyncTearDown(self) -> None:
@@ -246,12 +231,6 @@ class TestWebappInstanceWorkDirOverWss(IsolatedAsyncioTestCase):
                 await ws.close()
             except Exception:
                 pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect_instance(self) -> ClientConnection:
         """Open + authenticate one WSS connection (one webapp instance)."""

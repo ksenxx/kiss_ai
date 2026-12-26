@@ -215,7 +215,7 @@ def test_gpt_ids_mirror_their_gpt_twin_on_the_openai_ladder(tmp_path: Path, monk
         assert "use_responses_api" not in entry
 
     target = tmp_path / "MODEL_INFO.json"
-    target.write_text("{}", encoding="utf-8")
+    target.write_text(json.dumps(current), encoding="utf-8")  # the catalog that was snapshotted
     monkeypatch.setattr(update_models, "MODEL_INFO_PATH", target)
     apply_updates_to_file([], new_models, [], current)
     data = json.loads(target.read_text(encoding="utf-8"))
@@ -327,6 +327,89 @@ def test_bedrock_entries_skip_the_openrouter_repricing_pass() -> None:
     }
     updates, _ = compute_changes(current, openrouter, {}, {}, {})
     assert updates == []
+
+
+def test_mirror_window_and_bases_ignore_what_the_twin_cannot_give() -> None:
+    """A twin listed without a window (0) gives none, and a legacy ``-xhigh`` row is no base.
+
+    The mirror wrote the twin's 0 over its own window, and a new one got 0 instead of the
+    vendor default; every mirror pass took an unmarked ``-xhigh`` sibling for a base model.
+    """
+    current = {
+        "claude-opus-4-6": _claude_entry(5.0, 25.0, context_length=0),
+        _US_OPUS: _claude_entry(5.5, 27.5, context_length=300000),
+    }
+    updates: list[dict] = []
+    new_models: list[dict] = []
+    _add_bedrock_candidates(_listing(_US_OPUS, _GLOBAL_OPUS), current, {}, updates, new_models)
+    assert updates == []
+    default = update_models._DEFAULT_CONTEXT_LENGTH_BY_SOURCE["anthropic"]
+    assert _by_name(new_models)[_GLOBAL_OPUS]["context_length"] == default
+
+    # A twin that prices nothing usable (OpenRouter's listing has no sheet for it, or the
+    # regional premium lifts it past the loader's ceiling) leaves the mirror's prices alone,
+    # while its window still counts.
+    router_name, mirror = "openrouter/openai/gpt-7", "bedrock/us.openai.gpt-7"
+    unpriced = {**update_models._UNPRICED, "context_length": 32768}
+    too_dear = {"input_price_per_1M": 1e12, "output_price_per_1M": 1.0, "context_length": 32768}
+    for twin in (unpriced, too_dear):
+        current = {mirror: _claude_entry(5.5, 33.0, context_length=16384)}
+        updates = []
+        _add_bedrock_candidates(_listing(mirror), current, {router_name: twin}, updates, [])
+        assert updates == [
+            {"name": mirror, "changes": {"context_length": 32768}, "source": "bedrock"}
+        ]
+    # A direct twin admitted in this run without a price (``needs_pricing`` at $0) has no
+    # sheet either: the paid mirror, an estimate marked as one, kept neither its prices
+    # nor its marker.
+    marked = update_models._estimate_comment("gpt-6")
+    current = {mirror: {**_claude_entry(5.5, 33.0, context_length=16384), "comment": marked}}
+    waiting = {"name": "gpt-7", **_claude_entry(0.0, 0.0, context_length=32768)}
+    updates = []
+    new_models = [{**waiting, "needs_pricing": True}]
+    _add_bedrock_candidates(_listing(mirror), current, {}, updates, new_models)
+    assert updates == [{"name": mirror, "changes": {"context_length": 32768}, "source": "bedrock"}]
+    router = {router_name: _claude_entry(5.0, 30.0, context_length=16384)}
+    updates, _ = update_models.compute_changes(router, {router_name: unpriced}, {}, {}, {})
+    assert updates == [
+        {"name": router_name, "changes": {"context_length": 32768}, "source": "openrouter"}
+    ]
+    same_window = {router_name: {**unpriced, "context_length": 16384}}
+    assert update_models.compute_changes(router, same_window, {}, {}, {})[0] == []
+
+    legacy: dict[str, dict] = {
+        "openrouter/anthropic/claude-x": {},
+        "openrouter/anthropic/claude-x-xhigh": {},
+    }
+    bases = update_models._mirror_bases("openrouter/anthropic/", legacy, [])
+    assert bases == ["openrouter/anthropic/claude-x"]
+
+
+def test_a_garbled_vendor_listing_retires_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A vendor listing that is no listing raises instead of reading as one that lists nothing.
+
+    An error object, a document without its row list, or a row that names no model
+    read as an empty (or partial) listing, which retired every model it did not name.
+    """
+    from kiss.tests.scripts.test_update_models_responses_api import _http_status_server
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    garbled: tuple[dict[str, object], ...] = (
+        {"error": {"type": "overloaded_error"}, "data": [{"id": "claude-opus-4-6"}]},
+        {},
+        {"data": [{"id": "claude-opus-4-6"}, {"id": " "}]},
+        {"data": ["claude-opus-4-6"]},
+    )
+    for document in garbled:
+        with _http_status_server(404, {"/listing": (200, json.dumps(document).encode())}) as url:
+            monkeypatch.setattr(update_models, "ANTHROPIC_MODELS_URL", url + "/listing")
+            with pytest.raises(ValueError, match="the listing"):
+                update_models.fetch_anthropic()
+    listed = {"data": [{"id": "claude-opus-4-6"}, {"id": "gpt-x"}], "has_more": False}
+    with _http_status_server(404, {"/listing": (200, json.dumps(listed).encode())}) as url:
+        monkeypatch.setattr(update_models, "ANTHROPIC_MODELS_URL", url + "/listing")
+        assert update_models.fetch_anthropic() == {"claude-opus-4-6": {"source": "anthropic"}}
+    assert update_models._openrouter_rows({}) == []
 
 
 def test_deprecation_needs_a_successful_listing() -> None:
@@ -461,6 +544,16 @@ def test_fetch_is_skipped_without_credentials(monkeypatch, tmp_path: Path, capsy
     assert "skipping Bedrock" in capsys.readouterr().out
 
 
+def _use_local_bedrock(monkeypatch: pytest.MonkeyPatch, endpoint: str) -> None:
+    """Send boto3's Bedrock control-plane calls to *endpoint*.
+
+    botocore skips a configured endpoint URL when
+    ``AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`` is true, so it is set false.
+    """
+    monkeypatch.setenv("AWS_ENDPOINT_URL_BEDROCK", endpoint)
+    monkeypatch.setenv("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "false")
+
+
 def test_fetch_lists_gpt_profiles_beside_claude_ones(monkeypatch, capsys) -> None:
     """boto3 against a local control plane: active Claude and closed-weight GPT profiles only."""
     from kiss.tests.scripts.test_update_models_responses_api import _http_status_server
@@ -488,14 +581,30 @@ def test_fetch_lists_gpt_profiles_beside_claude_ones(monkeypatch, capsys) -> Non
         monkeypatch.setattr(config_module.DEFAULT_CONFIG, field, key_pair.get(field, ""))
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
     with _http_status_server(404, replies) as endpoint:
-        monkeypatch.setenv("AWS_ENDPOINT_URL_BEDROCK", endpoint)
+        _use_local_bedrock(monkeypatch, endpoint)
         listing = fetch_bedrock(verbose=True)
     assert listing == _listing(_US_OPUS, _US_ASTRA, _GLOBAL_ASTRA)
     assert "Found 1 Claude ids and 2 OpenAI GPT ids" in capsys.readouterr().out
 
+    # A profile page that is an error document is no empty page: the whole listing is
+    # given up (it retires nothing) instead of reading as the foundation models alone.
+    replies["/inference-profiles?type=SYSTEM_DEFINED&maxResults=1000"] = (
+        200,
+        b'{"error": {"message": "upstream failed"}}',
+    )
+    with _http_status_server(404, replies) as endpoint:
+        _use_local_bedrock(monkeypatch, endpoint)
+        assert fetch_bedrock(verbose=True) == {}
+    assert "no 'inferenceProfileSummaries' list), skipping Bedrock" in capsys.readouterr().out
+
 
 def test_bad_credentials_skip_the_listing_without_raising(monkeypatch, capsys) -> None:
-    """A rejected listing (bogus key pair) is reported and yields an empty result."""
+    """A rejected listing (bogus key pair) is reported and yields an empty result.
+
+    A local control plane answers as AWS answers an unknown key pair (HTTP 403).
+    """
+    from kiss.tests.scripts.test_update_models_responses_api import _http_status_server
+
     for field in _AWS_FIELDS:
         monkeypatch.setattr(config_module.DEFAULT_CONFIG, field, "")
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
@@ -506,8 +615,15 @@ def test_bad_credentials_skip_the_listing_without_raising(monkeypatch, capsys) -
         "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     )
     monkeypatch.setattr(config_module.DEFAULT_CONFIG, "AWS_REGION", "us-east-1")
-    assert fetch_bedrock() == {}
-    assert "Bedrock listing failed" in capsys.readouterr().out
+    listing = "/foundation-models?byProvider=Anthropic"
+    refusal = b'{"__type": "UnrecognizedClientException", "message": "invalid token"}'
+    seen: list[str] = []
+    with _http_status_server(404, {listing: (403, refusal)}, seen) as endpoint:
+        _use_local_bedrock(monkeypatch, endpoint)
+        assert fetch_bedrock() == {}
+    assert seen == [listing]
+    out = capsys.readouterr().out
+    assert "Bedrock listing failed (An error occurred (UnrecognizedClientException)" in out
     # A client that cannot even be built (invalid region) is skipped the same way.
     monkeypatch.setattr(config_module.DEFAULT_CONFIG, "AWS_REGION", "bad region")
     assert fetch_bedrock() == {}
@@ -588,15 +704,64 @@ def test_existing_entry_follows_the_twin_level(tmp_path: Path, monkeypatch) -> N
     }
 
 
-def test_main_repairs_a_thinking_only_drift(tmp_path: Path, monkeypatch, capsys) -> None:
+def _profiles_reply(*names: str) -> dict[str, tuple[int, bytes]]:
+    """Loopback Bedrock control-plane replies that list the inference profiles *names*."""
+    profiles = [{"inferenceProfileId": name[len("bedrock/") :]} for name in names]
+    return {
+        "/foundation-models?byProvider=Anthropic": (200, b'{"modelSummaries": []}'),
+        "/inference-profiles?type=SYSTEM_DEFINED&maxResults=1000": (
+            200,
+            json.dumps({"inferenceProfileSummaries": profiles}).encode(),
+        ),
+    }
+
+
+def _run_updater(
+    tmp_path: Path, target: Path, child: str, replies: dict, *args: str, anthropic: bool = False
+) -> str:
+    """Run the real updater ``child`` on *target* against one loopback endpoint; return stdout.
+
+    boto3 (and, with *anthropic*, the Anthropic SDK under a dummy key) sends its calls
+    to the endpoint, which answers *replies* and 404 to everything else.
+    """
+    import subprocess
+    import sys
+
+    from kiss.tests.scripts.test_update_models_responses_api import (
+        _http_status_server,
+        _keyless_env,
+    )
+
+    with _http_status_server(404, replies) as endpoint:
+        child_env = {
+            **_keyless_env(tmp_path / "home", target),
+            "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
+            "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "AWS_REGION": "us-east-1",
+            "AWS_ENDPOINT_URL_BEDROCK": endpoint,
+            "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "false",
+            "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "credentials"),
+            "AWS_CONFIG_FILE": str(tmp_path / "config"),
+        }
+        if anthropic:
+            child_env.update(ANTHROPIC_API_KEY="sk-ant-test", ANTHROPIC_BASE_URL=endpoint)
+        command = [sys.executable, "-c", child, "--model-info", str(target), *args, endpoint]
+        done = subprocess.run(
+            command, env=child_env, check=True, timeout=300, capture_output=True, text=True
+        )
+    return done.stdout
+
+
+def test_main_repairs_a_thinking_only_drift(tmp_path: Path) -> None:
     """A run with nothing else to do still gives a level-less Bedrock entry its twin's aliases.
 
     ``main()`` short-circuits with "Everything is up to date!" when no
     update, new model or retirement is pending, so a thinking-only drift
     must count as an update already at change computation, not only in
-    the post-probe sync.
+    the post-probe sync.  The real updater loads the catalog file and
+    lists Bedrock through boto3 against a loopback endpoint.
     """
-    import sys
+    from kiss.tests.scripts.test_update_models_responses_api import _RETEST_CHILD
 
     on_disk = {
         k: {f: v for f, v in e.items() if v is not None and f != "use_responses_api"}
@@ -612,43 +777,27 @@ def test_main_repairs_a_thinking_only_drift(tmp_path: Path, monkeypatch, capsys)
     }
     target = tmp_path / "MODEL_INFO.json"
     target.write_text(json.dumps(on_disk, indent=2) + "\n", encoding="utf-8")
-    current = _catalog_with_opus()
-    current[_US_OPUS] = _claude_entry(5.5, 27.5)
-    monkeypatch.setattr(update_models, "MODEL_INFO_PATH", target)
-    monkeypatch.setattr(update_models, "README_PATH", tmp_path / "README.md")
-    for fetcher in (
-        "fetch_openrouter",
-        "fetch_anthropic",
-        "fetch_gemini",
-        "fetch_openai",
-    ):
-        monkeypatch.setattr(update_models, fetcher, lambda verbose=False: {})
-    monkeypatch.setattr(update_models, "fetch_codex_supported_slugs", lambda verbose=False: set())
-    monkeypatch.setattr(update_models, "fetch_bedrock", lambda verbose=False: _listing(_US_OPUS))
-    monkeypatch.setattr(update_models, "get_current_model_info", lambda: dict(current))
-    monkeypatch.setattr(sys, "argv", ["update_models.py"])
-    update_models.main()
-    out = capsys.readouterr().out
+    replies = {"/listing": (200, b'{"data": []}'), **_profiles_reply(_US_OPUS)}
+    out = _run_updater(tmp_path, target, _RETEST_CHILD, replies)
     assert "Everything is up to date!" not in out
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data[_US_OPUS]["thinking"] == "high"
     assert data[f"{_US_OPUS}-max"]["alias_of"] == _US_OPUS
 
 
-def test_main_carries_a_retested_twin_to_its_mirror_in_the_same_run(tmp_path: Path) -> None:
+@pytest.mark.parametrize("retired", [False, True])
+def test_main_carries_a_retested_twin_to_its_mirror_in_the_same_run(
+    tmp_path: Path, retired: bool
+) -> None:
     """The real updater: a retest that clears the twin's flags clears its mirror's in that run.
 
     boto3 and the Anthropic SDK talk to one loopback endpoint, which lists the Bedrock
-    profile of Opus 4.6 and answers 404 to everything else: the twin's probes.
+    profile of Opus 4.6 and answers 404 to everything else: the twin's probes.  A twin
+    the Anthropic listing no longer names is retired in that run and is no twin any more:
+    the final mirror passes read the catalog as the retirements leave it, so the still
+    listed mirror keeps its own (drifted) price instead of the retired twin's.
     """
-    import subprocess
-    import sys
-
-    from kiss.tests.scripts.test_update_models_responses_api import (
-        _RETEST_CHILD,
-        _http_status_server,
-        _keyless_env,
-    )
+    from kiss.tests.scripts.test_update_models_responses_api import _retest_child
 
     twin = {
         "context_length": 200000,
@@ -658,42 +807,27 @@ def test_main_carries_a_retested_twin_to_its_mirror_in_the_same_run(tmp_path: Pa
         "emb": False,
         "gen": True,
     }
-    mirror = {**twin, "input_price_per_1M": 5.5, "output_price_per_1M": 27.5}
+    mirror = {**twin, "input_price_per_1M": 6.0 if retired else 5.5, "output_price_per_1M": 27.5}
     catalog = {"claude-opus-4-6": twin, _US_OPUS: mirror}
+    anthropic = [{"id": "claude-opus-4-7"}] if retired else []
     target = tmp_path / "MODEL_INFO.json"
     target.write_text(json.dumps(catalog), encoding="utf-8")
-    profiles = {"inferenceProfileSummaries": [{"inferenceProfileId": _US_OPUS[len("bedrock/") :]}]}
     replies = {
-        "/listing": (200, b"{}"),
-        "/foundation-models?byProvider=Anthropic": (200, b'{"modelSummaries": []}'),
-        "/inference-profiles?type=SYSTEM_DEFINED&maxResults=1000": (
-            200,
-            json.dumps(profiles).encode(),
-        ),
+        "/listing": (200, json.dumps({"data": anthropic}).encode()),
+        **_profiles_reply(_US_OPUS),
     }
-    child = _RETEST_CHILD.replace(
-        "mod.main()", 'mod.ANTHROPIC_MODELS_URL = endpoint + "/listing"\nmod.main()'
-    )
-    command = [sys.executable, "-c", child, "--model-info", str(target), "--test-existing"]
-    with _http_status_server(404, replies) as endpoint:
-        env = {
-            **_keyless_env(tmp_path / "home", target),
-            "ANTHROPIC_API_KEY": "sk-ant-test",
-            "ANTHROPIC_BASE_URL": endpoint,
-            "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
-            "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-            "AWS_REGION": "us-east-1",
-            "AWS_ENDPOINT_URL_BEDROCK": endpoint,
-            "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "credentials"),
-            "AWS_CONFIG_FILE": str(tmp_path / "config"),
-        }
-        subprocess.run([*command, endpoint], env=env, check=True, timeout=300)
+    child = _retest_child('mod.ANTHROPIC_MODELS_URL = endpoint + "/listing"')
+    _run_updater(tmp_path, target, child, replies, "--test-existing", anthropic=True)
+    written = json.loads(target.read_text(encoding="utf-8"))
+    if retired:
+        assert "claude-opus-4-6" not in written
+        assert written[_US_OPUS] == mirror
+        return
     cleared = {"fc": False, "gen": False}
-    assert json.loads(target.read_text(encoding="utf-8")) == {
-        name: {**entry, **cleared} for name, entry in catalog.items()
-    }
+    assert written == {name: {**entry, **cleared} for name, entry in catalog.items()}
 
 
+@pytest.mark.live_api
 @pytest.mark.skipif(not _LIVE_CREDENTIALS, reason="no Bedrock credentials in the environment")
 def test_live_listing_returns_claude_profiles(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

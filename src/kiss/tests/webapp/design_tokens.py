@@ -40,11 +40,30 @@ def design_tokens() -> dict[str, str]:
     }
 
 
+_VAR = re.compile(r"var\((--[\w-]+)\)")
+
+
+def _expand(css: str, tokens: dict[str, str], visiting: tuple[str, ...]) -> str:
+    """Expand the token references of *css*; *visiting* is the chain of tokens being expanded."""
+    parts = []
+    end = 0
+    for match in _VAR.finditer(css):
+        name = match.group(1)
+        if name not in tokens:  # a theme variable: kept as written
+            continue
+        assert name not in visiting, f"design tokens refer to themselves: {visiting + (name,)}"
+        parts += [css[end:match.start()], _expand(tokens[name], tokens, visiting + (name,))]
+        end = match.end()
+    return "".join([*parts, css[end:]])
+
+
 def inline_design_tokens(css: str) -> str:
     """Replace every ``var(--token)`` in ``css`` with the token's value.
 
-    Tokens defined in terms of other tokens are expanded until nothing
-    changes.  Theme variables (``--theme-*``, ``--bg``, ...) are kept.
+    Tokens defined in terms of other tokens are expanded recursively; a
+    token that refers back to itself, directly or through others, fails
+    with the chain of names.  Theme variables (``--theme-*``, ``--bg``,
+    ...) are kept.
 
     Args:
         css: Stylesheet source text.
@@ -52,13 +71,4 @@ def inline_design_tokens(css: str) -> str:
     Returns:
         The same text with design-token references expanded.
     """
-    tokens = design_tokens()
-    while True:
-        expanded = re.sub(
-            r"var\((--[\w-]+)\)",
-            lambda m: tokens.get(m.group(1), m.group(0)),
-            css,
-        )
-        if expanded == css:
-            return css
-        css = expanded
+    return _expand(css, design_tokens(), ())

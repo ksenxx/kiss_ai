@@ -34,7 +34,8 @@ function below that is marked ``takes_over``, with the rules for
 several users.  What the two modules share is defined once, here: the
 modes, the texts the handlers refuse an action with, :class:`Viewer`,
 and the functions that are the same for any number of users
-(:func:`address`, :func:`allows`, :func:`refusal`).  What only a
+(:func:`address`, :func:`allows`, :func:`refusal`,
+:func:`budget_refusal`).  What only a
 machine of several users calls (sharing, the roster of the guests, the
 messages that wait to be allowed) is in the package's module alone.
 
@@ -233,6 +234,33 @@ def task_mode(viewer: Viewer, task_id: str) -> str:
     return OWNER if there else ""
 
 
+def budget_refusal(viewer: Viewer, task_id: str, mode: str) -> str:
+    """Return why *viewer* may not change what task *task_id* may spend; ``""`` when they may.
+
+    A running task spends on the keys of the user it runs for, so what
+    it may spend is that user's to change, and nobody else's.  Two may
+    ask for the change: the owner of the task, and the user who sent
+    it while the task is shared with them in full, as it is in a chat
+    that is.  Whether the task runs, and for which of them, the
+    handler of the change says, which holds the running task
+    (``_cmd_set_task_budget``).  Anybody else is refused what is the
+    owner's (:func:`refusal`): who has ``full`` on a task they did not
+    send, and who reads a task or writes to it with ask, be it one
+    they sent.
+
+    Args:
+        viewer: Who asks.
+        task_id: A ``task_history`` row id; a sub-agent's row stands for
+            the task at the top of its tree, whose sender it runs for.
+        mode: What *viewer* may do with the task (:func:`task_mode`).
+    """
+    if mode == FULL:
+        top = persistence._top_level_task(task_id)
+        if top is not None and viewer.owns(top["user"]):
+            return ""
+    return refusal(mode, OWNER)
+
+
 @singularity.takes_over("multiuser.access")
 def tab_access(viewer: Viewer, chat_id: str) -> tuple[str, str]:
     """Return what *viewer* may do in a tab that shows chat *chat_id*, and who shared it.
@@ -365,6 +393,16 @@ def visible_tasks_sql(viewer: Viewer, scope: str = "") -> tuple[str, list[object
     """
     if scope == "shared":
         return "AND 0 ", []
+    return _every_row(viewer)
+
+
+@singularity.takes_over("multiuser.access")
+def visible_chat_names_sql(viewer: Viewer) -> tuple[str, list[object]]:
+    """Limit sidebar name matches to chats *viewer* may see as a whole.
+
+    Return an ``AND`` clause over ``chat_summaries`` and its parameters.
+    With one user, the owner can search every chat name.
+    """
     return _every_row(viewer)
 
 

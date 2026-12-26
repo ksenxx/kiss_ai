@@ -15,8 +15,6 @@ A tool marked ``unlisted`` is in neither, and still runs when called.
 from __future__ import annotations
 
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 import pytest
@@ -30,6 +28,7 @@ from kiss.core.tool_schema import (
     tool_schema,
     unlisted,
 )
+from kiss.tests.core.test_run_hooks import _serve, _tool_call_response
 
 SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -121,59 +120,20 @@ def _plain(word: str) -> str:
     return word
 
 
-def _serve(requests: list[dict[str, Any]]) -> HTTPServer:
-    """A chat-completions server: a ``file_report`` call, a ``knock`` call, then ``finish``."""
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            length = int(self.headers.get("Content-Length", 0))
-            requests.append(json.loads(self.rfile.read(length)))
-            arguments: dict[str, Any]
-            if len(requests) == 1:
-                name, arguments = "file_report", {
-                    "severity": "high", "findings": [{"file": "a.py"}, {"file": "b.py"}],
-                }
-            elif len(requests) == 2:
-                name, arguments = "knock", {"times": 2}
-            else:
-                name, arguments = "finish", {"result": "DONE"}
-            body = json.dumps({
-                "id": "chatcmpl-1",
-                "object": "chat.completion",
-                "choices": [{
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [{
-                            "id": f"call_{len(requests)}",
-                            "type": "function",
-                            "function": {"name": name, "arguments": json.dumps(arguments)},
-                        }],
-                    },
-                    "finish_reason": "tool_calls",
-                }],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            }).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+def _respond(turn: int, request: dict[str, Any]) -> dict[str, Any]:
+    """Reply with a ``file_report`` call, a ``knock`` call, then ``finish``."""
+    if turn == 0:
+        findings = [{"file": "a.py"}, {"file": "b.py"}]
+        return _tool_call_response("", "file_report", {"severity": "high", "findings": findings})
+    if turn == 1:
+        return _tool_call_response("", "knock", {"times": 2})
+    return _tool_call_response("", "finish", {"result": "DONE"})
 
 
 def test_declared_schema_is_what_the_model_receives_and_arguments_reach_the_tool() -> None:
     requests: list[dict[str, Any]] = []
-    server = _serve(requests)
     filed.clear()
-    try:
+    with _serve(_respond, requests) as base_url:
         result = KISSAgent("test-tool-schema").run(
             model_name="gpt-4o-mini",
             prompt_template="Review and file.",
@@ -181,13 +141,8 @@ def test_declared_schema_is_what_the_model_receives_and_arguments_reach_the_tool
             max_steps=4,
             max_budget=1.0,
             verbose=False,
-            model_config={
-                "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
-                "api_key": "sk-test",
-            },
+            model_config={"base_url": base_url, "api_key": "sk-test"},
         )
-    finally:
-        server.shutdown()
     assert result == "DONE"
     tools = {t["function"]["name"]: t["function"] for t in requests[0]["tools"]}
     # An unlisted tool is in no request, and runs when the model calls it all the same.

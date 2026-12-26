@@ -35,10 +35,11 @@
   connect (APP_WINDOW_SETTLE_SECS, 12 s) a page that finds the note
   opens nothing and asks the daemon again: until the popup is
   connected (the page closes itself), or the note has run out or was
-  taken back by a popup that closed (appWindow.js), when the page
-  opens the next one.  A note dated after the present (the clock was
-  set back since) has run out, and one this page has waited out by its
-  own running time has too, wherever the clock was set since.
+  taken back by a popup that closed (a popup that reloads notes anew:
+  appWindow.js), when the page opens the next one.  A note dated
+  after the present (the clock was set back since) has run out, and
+  one this page has waited out by its own running time has too,
+  wherever the clock was set since.
 
   Opened as the popup itself (window.name is kiss-app-window: the
   start page appStart.html, which waited for the daemon, opened it so)
@@ -50,6 +51,21 @@
   so neither the saved bounds nor appWindow.js could place it.  The
   page then hands the name to a popup opened from here, which can be
   placed, and closes this one.
+
+  While it is on screen the page is the picture that comes next: the
+  webapp under its loading cover (#kiss-server-loading of chat.html,
+  styled in main.css), on the webapp's canvas and aurora, in the look
+  chosen in the webapp (its theme, contrast and text size are in
+  localStorage, same origin again) and with the line the cover starts
+  with.  The webapp replacing this page, or coming up in the popup at
+  the same place, then changes nothing but the angle of the ring.
+  The start page appStart.html is the same picture before this one,
+  and the rings of the two turn with the clock: this page's is at the
+  angle the start page's was at, instead of starting over.
+  A ?url= that is refused starts nothing, so the canvas stays bare.
+  The window's script stays the first one of the page: the test of
+  its deadline (audit1101_W6_app_window_deadline.test.js) runs that
+  one.
 -->
 <html>
 <head>
@@ -177,6 +193,165 @@
       }
     })();
   </script>
+  <style>
+    /* The webapp's palettes (web_server.py, and the brand hues of
+       main.css) under the webapp's own class names: dark, light as the
+       page is served, and the two of high contrast, which has no
+       aurora and draws the ring in one colour. */
+    :root {
+      color-scheme: dark;
+      font-size: 13px;
+
+      --bg: #0b0f14;
+      --fg: #e7edf3;
+      --dim: #93a1b0;
+      --brand-a: #8b5cf6;
+      --brand-b: #4d9fff;
+      --brand-c: #22d3ee;
+      --aurora-a: color-mix(in srgb, var(--brand-a) 14%, transparent);
+      --aurora-b: color-mix(in srgb, var(--brand-b) 12%, transparent);
+      --aurora-c: color-mix(in srgb, var(--brand-c) 10%, transparent);
+    }
+
+    :root[data-theme=light] {
+      color-scheme: light;
+      --bg: #f8fafc;
+      --fg: #0b0f14;
+      --dim: #4a5666;
+      --brand-a: #7c3aed;
+      --brand-b: #1f6fe5;
+      --brand-c: #0891b2;
+      --aurora-a: color-mix(in srgb, var(--brand-a) 10%, transparent);
+      --aurora-b: color-mix(in srgb, var(--brand-b) 9%, transparent);
+      --aurora-c: color-mix(in srgb, var(--brand-c) 8%, transparent);
+    }
+
+    :root.high-contrast {
+      --bg: #000;
+      --fg: #fff;
+      --dim: #fffc;
+      --brand-a: #fff;
+      --brand-b: #fff;
+      --brand-c: #fff;
+    }
+
+    :root[data-theme=light].high-contrast {
+      --bg: #fff;
+      --fg: #000;
+      --dim: #000c;
+      --brand-a: #000;
+      --brand-b: #000;
+      --brand-c: #000;
+    }
+
+    /* The webapp's canvas and type (main.css, body). */
+    html, body { background: var(--bg); color: var(--fg); }
+
+    body {
+      margin: 0;
+      font: 1rem / 1.5 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    /* The loading cover and its block (main.css, #kiss-server-loading
+       and the three rules after it), value for value.  The cover is
+       opaque and stacks what is in it, as the webapp's does: text on
+       it is then drawn as the webapp draws it. */
+    #kiss-server-loading {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+    }
+
+    #kiss-server-loading[hidden] { display: none; }
+
+    /* The aurora (main.css, #app::before), at rest as on an idle
+       webapp: the same three lights on a layer of the same size,
+       between the cover's canvas and its block.  The webapp's is a
+       layer the compositor blends in, and so is this one (will-change):
+       painted with the cover instead, a tenth of its pixels come out
+       a level off. */
+    #kiss-server-loading::before {
+      content: '';
+      position: fixed;
+      inset: -10%;
+      z-index: -1;
+      pointer-events: none;
+      will-change: transform;
+      background:
+        radial-gradient(ellipse 52% 46% at 14% 10%, var(--aurora-a), transparent 72%),
+        radial-gradient(ellipse 48% 42% at 86% 12%, var(--aurora-b), transparent 72%),
+        radial-gradient(ellipse 60% 38% at 50% 94%, var(--aurora-c), transparent 72%);
+    }
+
+    .high-contrast #kiss-server-loading::before { content: none; }
+
+    .kiss-server-loading-inner {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      text-align: center;
+      padding: 16px;
+    }
+
+    .kiss-server-loading-spinner {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: conic-gradient(from 90deg, transparent 6%, var(--brand-a) 40%, var(--brand-b) 72%, var(--brand-c));
+      mask: radial-gradient(farthest-side, transparent calc(100% - 3.5px), #000 calc(100% - 3px));
+      animation: status-spin 1s linear infinite;
+    }
+
+    @keyframes status-spin {
+      to { rotate: 360deg; }
+    }
+
+    .kiss-server-loading-msg { color: var(--dim); }
+
+    /* Where the system asks for no motion the ring stands still. */
+    @media (prefers-reduced-motion: reduce) {
+      .kiss-server-loading-spinner { animation: none; }
+    }
+  </style>
+  <script src="theme.js"></script>
+  <script>
+    // Match the webapp's text size as well as its colours.
+    try {
+      const size = localStorage.getItem('kissRemoteFontSize');
+      if (/^(1\d|20)$/.test(size)) document.documentElement.style.fontSize = size + 'px';
+    } catch { /* Storage disabled: keep the default size. */ }
+  </script>
 </head>
-<body></body>
+<body>
+  <div id="kiss-server-loading" hidden>
+    <div class="kiss-server-loading-inner">
+      <div class="kiss-server-loading-spinner" aria-hidden="true"></div>
+      <div id="kiss-server-loading-msg" class="kiss-server-loading-msg"></div>
+    </div>
+  </div>
+  <script>
+    // The cover is for a window that goes on to the webapp (the ?url=
+    // the first script takes): its line is the one the webapp's cover
+    // starts with, under the name this window was given.  Its ring
+    // turns with the clock: a turn begins with each second.
+    (function () {
+      'use strict';
+      var url = new URLSearchParams(location.search).get('url');
+      if (!url || new URL(url, location.href).origin !== location.origin) return;
+      document.getElementById('kiss-server-loading-msg').textContent =
+        document.title + ' Server is starting ...';
+      document.getElementById('kiss-server-loading').hidden = false;
+      document.querySelector('.kiss-server-loading-spinner').getAnimations().forEach(function (turn) {
+        turn.startTime = -(performance.timeOrigin % 1000);
+      });
+    })();
+  </script>
+</body>
 </html>

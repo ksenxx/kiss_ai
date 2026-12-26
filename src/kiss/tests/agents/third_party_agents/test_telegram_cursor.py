@@ -23,12 +23,13 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterator
+import threading
 from functools import partial
 from typing import Any
 
 import pytest
 
+from kiss.agents.third_party_agents._account_inbox import sign_in_id
 from kiss.agents.third_party_agents._channel_agent_utils import (
     default_channel_state,
     derive_state_path,
@@ -45,22 +46,16 @@ from kiss.tests.agents.third_party_agents.telegram_bot_api import (
     TOKEN,
     BotApiServer,
     configured_backend,
-    serve_bot_api,
 )
+from kiss.tests.agents.third_party_agents.telegram_bot_api import (
+    telegram_backend as telegram_backend,
+)
+from kiss.tests.agents.third_party_agents.telegram_bot_api import (
+    telegram_receiver as telegram_receiver,
+)
+from kiss.tests.server.pause import Pause, on_thread
 
 pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
-
-@pytest.fixture()
-def receiver() -> Iterator[BotApiServer]:
-    """Yield a running Bot API receiver, stopping it afterward."""
-    yield from serve_bot_api()
-
-
-@pytest.fixture()
-def backend(receiver: BotApiServer) -> TelegramChannelBackend:
-    """A backend with a persisted token, pointed at the local receiver."""
-    return configured_backend(receiver)
 
 
 def _update(update_id: int, chat_id: int, message_id: int, text: str) -> dict[str, Any]:
@@ -74,6 +69,18 @@ def _update(update_id: int, chat_id: int, message_id: int, text: str) -> dict[st
             "chat": {"id": chat_id},
             "from": {"id": 777},
         },
+    }
+
+
+def _message(message_id: int, text: str) -> dict[str, str]:
+    """Return what a poll hands on for an update of :func:`_update` in chat 42."""
+    return {
+        "ts": str(message_id),
+        "date": "1700000000.0",
+        "user": "777",
+        "text": text,
+        "message_id": str(message_id),
+        "chat_id": "42",
     }
 
 
@@ -319,6 +326,77 @@ def test_a_tick_of_the_replaced_bot_leaves_the_new_bots_inbox_alone(receiver: Bo
     receiver.updates = [_update(10, 99, 1, "for 99 of the first bot")]
     assert stale.poll_messages("42", "0") == ([], "0")
     assert json.loads(inbox.read_text()) == of_the_new_bot
+
+
+def test_a_replacing_bot_is_asked_without_the_earlier_bots_offset(receiver: BotApiServer) -> None:
+    """The updates of a bot that replaced another are handed on, from its first one.
+
+    Update ids count per bot.  The cursor and the process-local offset
+    of the earlier bot used to be sent for the new one: Telegram dropped
+    every update of the new bot below them, unseen.
+    """
+    receiver.confirms = True
+    agent = TelegramAgent()
+    agent._backend._api_base = receiver.base_url
+    tools = tools_by_name(agent)
+    tools["authenticate_telegram"](TOKEN)
+    first = sign_in_id(_config)
+    receiver.updates = [_update(900, 42, 1, "of the first bot")]
+    assert agent._backend.poll_messages("42", "0") == (
+        [_message(1, "of the first bot")],
+        f"901@{first}",
+    )
+    tools["authenticate_telegram"]("999:another-bot")
+    sign_in = sign_in_id(_config)
+    assert sign_in not in ("", first)
+    receiver.updates = [_update(1, 42, 2, "of the new bot")]
+    for stale in ("901", f"901@{first}"):  # the next tick, with a cursor of the first bot
+        gateway = TelegramChannelBackend()
+        gateway._api_base = receiver.base_url
+        assert gateway.connect() is True
+        expected = ([_message(2, "of the new bot")], f"2@{sign_in}")
+        assert gateway.poll_messages("42", stale) == expected
+        assert "offset" not in receiver.requests[-1]["json"]
+    receiver.updates = [_update(1, 42, 2, "of the new bot"), _update(2, 42, 3, "next")]
+    assert gateway.poll_messages("42", f"2@{sign_in}") == ([_message(3, "next")], f"3@{sign_in}")
+    assert receiver.requests[-1]["json"]["offset"] == 2
+    # The agent's own backend forgets the first bot's offset too.
+    receiver.updates = [_update(1, 42, 2, "of the new bot")]
+    assert agent._backend.poll_messages("42", "0") == (
+        [_message(2, "of the new bot")],
+        f"2@{sign_in}",
+    )
+    assert "offset" not in receiver.requests[-1]["json"]
+
+
+def test_a_replacement_during_a_gateway_connect_leaves_token_and_sign_in_paired(
+    receiver: BotApiServer,
+) -> None:
+    """A gateway's bot token is the one of the sign-in id it records.
+
+    The gateway read the id, then the token: a replacement landing
+    between the two left the new bot's token under the earlier id, so
+    the earlier bot's cursor was sent to the new bot.  The connect is
+    held where it reads the token while the replacement lands.
+    """
+    agent = TelegramAgent()
+    agent._backend._api_base = receiver.base_url
+    tools = tools_by_name(agent)
+    tools["authenticate_telegram"](TOKEN)
+    first = sign_in_id(_config)
+    gateway = TelegramChannelBackend()
+    gateway._api_base = receiver.base_url
+    connecting = threading.Thread(target=gateway.connect)
+    replacing = threading.Thread(target=tools["authenticate_telegram"], args=("999:another-bot",))
+    with Pause(type(_config).load.__code__, partial(on_thread, connecting)) as hold:
+        connecting.start()
+        assert hold.paused.wait(10)
+        replacing.start()
+        replacing.join(10)
+        hold.release()
+        connecting.join(10)
+    assert sign_in_id(_config) != first
+    assert (gateway._bot.token, gateway._sign_in) == ("999:another-bot", sign_in_id(_config))
 
 
 def test_overlapping_gateways_deliver_each_update_once(receiver: BotApiServer) -> None:

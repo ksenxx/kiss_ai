@@ -20,11 +20,13 @@ local connections (no mocks):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-import shutil
+import shlex
 import signal
 import tempfile
 import threading
+import time
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
@@ -37,15 +39,29 @@ from kiss.tests.local_ws import (
     _generate_self_signed_cert,
     open_local_connection,
 )
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    redirect_persistence,
+    restore_persistence,
+    run_workers,
+)
+
+
+async def _close_writer(writer: LocalWriter) -> None:
+    """Close *writer* and wait (bounded) for the close to finish."""
+    writer.close()
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(writer.wait_closed(), 5)
 
 
 class TestFindings4WebServer(IsolatedAsyncioTestCase):
     """E2E tests for the F4 web_server fixes."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        # Cleanups run last-in first-out: clients close, then the server
+        # stops, then the history database is restored, then the tree goes.
+        self.tmpdir = self.enterContext(tempfile.TemporaryDirectory())
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(th._close_thread_db)
 
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
@@ -60,15 +76,12 @@ class TestFindings4WebServer(IsolatedAsyncioTestCase):
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addAsyncCleanup(self.server.stop_async)
 
     async def _connect(self) -> tuple[LocalReader, LocalWriter]:
-        return await open_local_connection(self.server)
+        reader, writer = await open_local_connection(self.server)
+        self.addAsyncCleanup(_close_writer, writer)
+        return reader, writer
 
     @staticmethod
     async def _send(writer: LocalWriter, cmd: dict) -> None:
@@ -88,11 +101,9 @@ class TestFindings4WebServer(IsolatedAsyncioTestCase):
 
         # The established stream must reach EOF; a live stream would
         # keep answering queries after shutdown returned.
-        while True:
-            line = await asyncio.wait_for(reader.readline(), timeout=3)
-            if not line:
-                break
-        writer.close()
+        async with asyncio.timeout(10):
+            while await reader.readline():
+                pass
 
     async def test_f4_stop_async_drains_local_handlers(self) -> None:
         """stop_async must JOIN in-flight local handler coroutines.
@@ -107,15 +118,18 @@ class TestFindings4WebServer(IsolatedAsyncioTestCase):
         """
         _reader, writer = await self._connect()
         await self._send(writer, {"type": "stop", "tabId": "f4-drain-tab"})
-        registered = False
-        for _ in range(100):
+        deadline = time.monotonic() + 10
+        while True:
             with self.server._printer._ws_lock:
-                registered = bool(self.server._printer._local_tab_sets)
-            if registered:
+                registered = any(
+                    "f4-drain-tab" in tabs
+                    for tabs in self.server._printer._local_tab_sets.values()
+                )
+            if registered or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(0.01)
+        self.assertTrue(registered, "the tab's interest was not recorded")
         self.assertTrue(self.server._printer._local_clients, "local client was not tracked")
-        self.assertTrue(registered, "local tab interest was not recorded")
 
         await self.server.stop_async()
 
@@ -126,24 +140,25 @@ class TestFindings4WebServer(IsolatedAsyncioTestCase):
                 "stop_async returned",
             )
             self.assertFalse(self.server._printer._local_tab_sets)
-        writer.close()
 
     async def test_f406_submit_refused_after_shutdown_started(self) -> None:
         """A submit after shutdown began starts no task, and its refusal names the prompt."""
         from kiss.server import agent_state
 
         reader, writer = await self._connect()
-        self.addCleanup(writer.close)
         self.server._shutdown_initiated = True
         try:
             await self._send(
                 writer,
                 {"type": "submit", "tabId": "f406-tab", "prompt": "do work", "promptId": "f406-p"},
             )
-            while True:
-                frame = json.loads(await asyncio.wait_for(reader.readline(), timeout=10))
-                if frame.get("type") == "error":
-                    break
+            async with asyncio.timeout(10):
+                while True:
+                    line = await reader.readline()
+                    self.assertTrue(line, "the stream ended before the refusal")
+                    frame = json.loads(line)
+                    if frame.get("type") == "error":
+                        break
             self.assertEqual(
                 (frame["code"], frame["tabId"], frame["promptIds"]),
                 ("prompt_refused", "f406-tab", ["f406-p"]),
@@ -161,29 +176,33 @@ class TestFindings4WebServer(IsolatedAsyncioTestCase):
     async def test_f410_concurrent_tls_generation_is_serialised(
         self,
     ) -> None:
-        """Sibling generators must publish a matched cert/key pair."""
+        """Sibling generators in an empty TLS folder must publish a matched cert/key pair."""
         import kiss.server.web_server as ws
 
+        tls_dir = Path(self.tmpdir) / "tls-fresh"
+        tls_dir.mkdir()
         contexts: list[object] = []
-        errors: list[BaseException] = []
+        # All six generate at once; a start that never comes breaks the
+        # barrier for the others instead of holding them.
+        start = threading.Barrier(6, timeout=10)
 
         def _gen() -> None:
-            try:
-                contexts.append(ws._create_ssl_context())
-            except BaseException as exc:  # noqa: BLE001 — test collector
-                errors.append(exc)
+            start.wait()
+            contexts.append(ws._create_ssl_context(lan_ips=()))
 
-        threads = [threading.Thread(target=_gen) for _ in range(6)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=60)
+        saved_tls_dir = ws._TLS_DIR
+        ws._TLS_DIR = tls_dir
+        try:
+            errors = await asyncio.to_thread(run_workers, [_gen] * 6, 60)
+        finally:
+            ws._TLS_DIR = saved_tls_dir
         self.assertFalse(
             errors,
             f"concurrent TLS generation failed: {errors!r} — a "
             "mismatched or missing cert/key pair was observed",
         )
         self.assertEqual(len(contexts), 6)
+        self.assertTrue(any(tls_dir.iterdir()), "no pair was generated in the empty folder")
 
     async def test_f410_mismatched_tls_pair_self_heals(self) -> None:
         """A crash-published mismatched cert/key pair must self-heal.
@@ -230,26 +249,39 @@ class TestFindings4WebServer(IsolatedAsyncioTestCase):
         install_root = Path(self.tmpdir) / "kiss_ai"
         install_root.mkdir()
         marker = install_root / "runs.txt"
+        release = install_root / "release"
+        # Each launch is recorded, then held until released (30 s at most).
         (install_root / "install.sh").write_text(
-            f"#!/bin/bash\necho run >> {marker}\nsleep 1\n",
+            "#!/bin/bash\n"
+            f"echo run >> {shlex.quote(str(marker))}\n"
+            "for _ in $(seq 600); do\n"
+            f"    [ -e {shlex.quote(str(release))} ] && exit 0\n"
+            "    sleep 0.05\n"
+            "done\n"
+            "exit 1\n",
         )
         self.server._install_root = install_root
         self.server._update_log_path = Path(self.tmpdir) / "update.log"
 
-        await asyncio.gather(
-            self.server._handle_run_update(),
-            self.server._handle_run_update(),
-        )
-        await asyncio.sleep(0.5)
-        # The installer is detached by design; wait for it to exit so
-        # it does not outlive the test.
-        proc = self.server._update_proc
-        if proc is not None:
-            await asyncio.to_thread(proc.wait, 10)
-        runs = (
-            marker.read_text().strip().splitlines()
-            if marker.exists() else []
-        )
+        try:
+            # Each handler returns once its spawn (if any) is published.
+            await asyncio.gather(
+                self.server._handle_run_update(),
+                self.server._handle_run_update(),
+            )
+            proc = self.server._update_proc
+            self.assertIsNotNone(proc, "no installer was launched")
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+        finally:
+            # The installer is detached by design: release and reap it so
+            # it does not outlive the test.
+            release.write_text("")
+            proc = self.server._update_proc
+            if proc is not None:
+                await asyncio.to_thread(proc.wait, 10)
+        runs = marker.read_text().splitlines() if marker.exists() else []
         self.assertEqual(
             len(runs), 1,
             f"{len(runs)} installers were launched concurrently; the "

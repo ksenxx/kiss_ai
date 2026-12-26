@@ -101,7 +101,7 @@ def test_catalog_discovery_is_not_vacuous() -> None:
     """
     adaptive = _adaptive_thinking_models()
     for expected in ("claude-fable-5", "claude-sonnet-5", "claude-opus-4-6",
-                     "claude-opus-4-7", "claude-opus-4-8"):
+                     "claude-opus-4-7", "claude-opus-4-8", "claude-opus-5"):
         assert expected in adaptive, (expected, adaptive)
 
 

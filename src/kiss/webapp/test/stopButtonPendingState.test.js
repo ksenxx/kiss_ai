@@ -21,7 +21,7 @@
 const assert = require('assert');
 const harness = require('./simplify2_harness');
 
-const {makePage, send, click, startRunningTask} = harness;
+const {makePage, send, click, startRunningTask, lastMsg} = harness;
 
 function stopBtn(win) {
   return win.document.getElementById('stop-btn');
@@ -148,7 +148,7 @@ function testStopNamesTheRunTheTabShows() {
   const {win, posted} = makePage();
   const tabId = startRunningTask(win, posted);
   const btn = stopBtn(win);
-  const lastStop = () => posted.filter(m => m.type === 'stop').pop();
+  const lastStop = () => lastMsg(posted, 'stop');
 
   // The daemon's status names the run by its start: the click is for it.
   send(win, {type: 'status', running: true, tabId, startTs: 1700000000123});
@@ -175,8 +175,15 @@ function testStopNamesTheRunTheTabShows() {
     win.document.getElementById('status-text').textContent,
     'No running task to stop',
   );
+  // A second submit, queued as a message to that run, is announced
+  // with a status that names no start (P261-2): the run is the same.
+  send(win, {type: 'status', running: true, tabId});
   click(win, btn);
-  assert.strictEqual(lastStop().runStartTs, 1700000009999);
+  assert.strictEqual(
+    lastStop().runStartTs,
+    1700000009999,
+    'a message queued to the run must not leave its Stop naming no run',
+  );
 
   // A run whose status names no start is stopped as before.
   send(win, {type: 'status', running: false, tabId});
@@ -187,7 +194,27 @@ function testStopNamesTheRunTheTabShows() {
   console.log('PASS a Stop names the run the tab shows');
 }
 
+// The chat on screen changes its running state once per event: its
+// Stop button is painted once (P261-7).
+function testOneEventPaintsTheButtonOnce() {
+  const {win, posted} = makePage();
+  const tabId = startRunningTask(win, posted);
+  const paints = new win.MutationObserver(() => {});
+  paints.observe(stopBtn(win), {attributes: true, attributeFilter: ['data-tooltip']});
+  const painted = () => paints.takeRecords().length;
+  send(win, {type: 'status', running: false, tabId});
+  assert.strictEqual(painted(), 1, 'a status of the chat on screen');
+  send(win, {type: 'status', running: true, tabId, startTs: 1700000000000});
+  assert.strictEqual(painted(), 1, 'a status of the chat on screen');
+  send(win, {type: 'task_done', tabId});
+  assert.strictEqual(painted(), 1, 'the end of the task on screen');
+  assert.strictEqual(stopBtn(win).style.display, 'none');
+  win.close();
+  console.log('PASS one event paints the Stop button once');
+}
+
 testClickShowsPendingState();
+testOneEventPaintsTheButtonOnce();
 testStopNamesTheRunTheTabShows();
 testUnroutableStopClearsPendingState();
 testAcceptedStopKeepsPendingState();

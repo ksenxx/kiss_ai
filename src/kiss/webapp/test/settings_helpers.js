@@ -46,6 +46,29 @@ function openSettingsWith(wv, config) {
   send(wv.win, {type: 'configData', config});
 }
 
+/** Tick or untick the Settings box `#id` the way the user does. */
+function setBox(win, id, checked) {
+  const box = byId(win, id);
+  box.checked = checked;
+  box.dispatchEvent(new win.Event('change', {bubbles: true}));
+}
+
+/**
+ * Another page of the browser profile stores *value* under *key*: this
+ * page hears of it through the `storage` event, as in a browser, which
+ * names the storage it is of.
+ */
+function otherPageStores(win, key, value) {
+  win.localStorage.setItem(key, value);
+  win.dispatchEvent(
+    new win.StorageEvent('storage', {
+      key,
+      newValue: value,
+      storageArea: win.localStorage,
+    }),
+  );
+}
+
 /**
  * The `machines` fixture of the remote-machine settings suites: this
  * daemon (`laptop`) and one reachable SSH machine (`gpu-box`).
@@ -61,5 +84,7 @@ module.exports = {
   typeInto,
   statusLine,
   openSettingsWith,
+  setBox,
+  otherPageStores,
   MACHINES,
 };

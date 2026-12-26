@@ -23,7 +23,7 @@ import httpx
 from google import genai
 from google.genai import _common, errors, types
 
-from kiss.core import stop_signal
+from kiss.core import stop_signal, user_context
 from kiss.core.kiss_error import ContentFilterError, KISSError, OutputCapError
 from kiss.core.models.model import (
     FRAMEWORK_ONLY_CONFIG_KEYS,
@@ -260,10 +260,12 @@ _TIER_CACHED_INPUT: tuple[tuple[str, dict[str, float]], ...] = (
 # ``x-gemini-service-tier`` header (docs: flex-inference, priority-
 # inference; a Priority request over its limit is served, and billed, as
 # Standard).  A streamed one - the only kind this adapter makes - names
-# it only in the body, as ``usageMetadata.serviceTier``, which the SDK
-# drops (google-genai 2.25.0 through 3.6.1 have no such field), so
-# :class:`_ServiceTierTap` reads it off the wire and the adapter notes
-# it on the billed chunk under a header name of its own.
+# it only in the body, as ``usageMetadata.serviceTier``.  google-genai
+# 2.25.0 through 3.6.1 dropped that field, so :class:`_ServiceTierTap`
+# reads it off the wire and the adapter notes the stream's latest report
+# on the billed chunk under a header name of its own.  google-genai
+# 3.12.0 parses it (``usage_metadata.service_tier``): :func:`_served_tier`
+# falls back on that for a body the tap cannot read (a gzip stream).
 _SERVICE_TIER_HEADER = "x-gemini-service-tier"
 _STREAMED_TIER_HEADER = "x-kiss-gemini-stream-service-tier"
 _SERVICE_TIER_EXTENSION = "kiss_gemini_service_tier"
@@ -395,15 +397,23 @@ def _note_served_tier(chunk: Any, response: httpx.Response | None) -> None:
 def _served_tier(response: Any) -> str | None:
     """Return the service tier *response* says served it, ``None`` when it does not say.
 
+    The headers come first (a unary response's own, then the one
+    :func:`_note_served_tier` adds for a stream), then the usage the SDK
+    parsed from the response's own body.
+
     Args:
         response: A ``GenerateContentResponse``, or any stand-in for one.
     """
     headers = getattr(getattr(response, "sdk_http_response", None), "headers", None)
-    if not isinstance(headers, dict):
-        return None
-    named = {str(key).lower(): value for key, value in headers.items()}
-    return _tier_name(named.get(_SERVICE_TIER_HEADER)) or _tier_name(
-        named.get(_STREAMED_TIER_HEADER)
+    named = (
+        {str(key).lower(): value for key, value in headers.items()}
+        if isinstance(headers, dict)
+        else {}
+    )
+    return (
+        _tier_name(named.get(_SERVICE_TIER_HEADER))
+        or _tier_name(named.get(_STREAMED_TIER_HEADER))
+        or _tier_name(getattr(getattr(response, "usage_metadata", None), "service_tier", None))
     )
 
 
@@ -835,7 +845,8 @@ class GeminiModel(Model):
         pool = _ResponseTrackingHttpxClient(self._stream_stall_timeout)
         try:
             make_pool_abortable(pool)
-            options = types.HttpOptions(httpx_client=pool)
+            # google-genai 3 defaults to v1, which omits the catalog's preview models.
+            options = types.HttpOptions(httpx_client=pool, api_version="v1beta")
             return pool, genai.Client(api_key=self.api_key, http_options=options)
         except BaseException:
             pool.close()
@@ -1252,6 +1263,8 @@ class GeminiModel(Model):
         response opened, with a status code of the options, a timeout or
         a failed connect, is made again after the backoff, which is waited
         on the thread's stop event and no longer than *headers_due*.
+        Each attempt asks first whether the model may still send a
+        request (:meth:`Model._require_access`).
 
         Args:
             contents: The conversation in Gemini API format.
@@ -1260,6 +1273,8 @@ class GeminiModel(Model):
                 must have opened, retries included.
 
         Raises:
+            KISSError: When the model may no longer send a request;
+                the attempt is not made then.
             KeyboardInterrupt: When the task was stopped during a backoff.
             TimeoutError: When a backoff reached *headers_due*: a stall.
         """
@@ -1274,6 +1289,7 @@ class GeminiModel(Model):
         delays = _retry_delays(options)
         stop_event = stop_signal.get_thread_stop_event() or threading.Event()
         while True:
+            self._require_access()
             # A generator, whatever the SDK's signature says: closed below.
             chunks: Any = self.client.models.generate_content_stream(
                 model=_strip_thinking_alias(self.model_name), contents=contents, config=config
@@ -1289,7 +1305,10 @@ class GeminiModel(Model):
                 delay = next(delays, None) if retried else None
                 if delay is None:
                     raise
-                logger.info("Gemini request failed (%s); sending it again in %.1fs.", error, delay)
+                logger.info(
+                    "Gemini request failed (%s); sending it again in %.1fs.",
+                    user_context.log_error(error), delay,
+                )
                 remaining = headers_due - time.monotonic()
                 if (
                     wait_interruptible(stop_event, min(delay, remaining), cooperative=False)
@@ -1589,7 +1608,7 @@ class GeminiModel(Model):
         The tier is the one the response reports (see
         :func:`_served_tier`), so a Priority request served as Standard
         bills Standard.  A response that reports none (an endpoint that
-        does not send it, a compressed stream) is billed at the tier
+        does not send it) is billed at the tier
         ``model_config["service_tier"]`` asked for: Flex is served as
         Flex or not at all, and Priority is then an upper bound.
 
@@ -1644,13 +1663,18 @@ class GeminiModel(Model):
             list[float]: The embedding vector as a list of floats.
 
         Raises:
-            KISSError: If embedding generation fails.
+            KISSError: If the model may no longer send a request
+                (:meth:`Model._require_access`), which is then not
+                sent, or if embedding generation fails: the error says
+                of the provider's answer what the caller may read
+                (:func:`kiss.core.user_context.model_error`).
             KeyboardInterrupt: The user pressed Stop: before the request,
                 which is then not sent, or before its reply was back.
         """
         model_to_use = embedding_model or self.model_name
         if stop_signal.stop_requested():  # nothing is started: the idle client stays idle
             raise stop_error()
+        self._require_access()
         deadline = float(self.model_config.get("timeout", _EMBEDDINGS_TIMEOUT))
         outcome: list[list[float] | BaseException] = []
         worker = threading.Thread(
@@ -1669,7 +1693,8 @@ class GeminiModel(Model):
             if stop_signal.stop_requested():  # the watchdog cut the request
                 raise stop_error() from e
             logger.debug("Exception caught", exc_info=True)
-            raise KISSError(f"Embedding generation failed for model {model_to_use}: {e}") from e
+            shown = user_context.model_error(e, self)
+            raise KISSError(f"Embedding generation failed for model {model_to_use}: {shown}") from e
         if stop_signal.stop_requested():  # set too late for the watchdog to cut the reply
             raise stop_error()
         return result

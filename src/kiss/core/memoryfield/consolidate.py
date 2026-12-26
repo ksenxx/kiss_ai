@@ -38,7 +38,14 @@ person: so it does a restore made that soon after its merge.)
 A merge can be undone from its first write on: it records the page it is
 about to write before it writes it and each member before it deletes it,
 and a restore waits for a merge of its memory that is being committed
-(:func:`_merge_lock`).
+(:func:`_merge_lock`).  An undo counts from its first page on: a restore
+records that it is under way before it writes a page back, and a merge
+looks for an undo of its pages under that lock, so a job that read a
+family before the undo, or while it ran, does not merge it again.  Each
+page a restore writes back names the merge (:data:`RESTORED_FROM`), in
+the one atomic write that publishes it, and keeps that key through later
+edits; the next restore of a restore that was stopped settles it: an
+undo once a page that names the merge is found, no undo when none is.
 """
 
 import hashlib
@@ -58,11 +65,12 @@ from kiss.core.memoryfield.index import VectorIndex
 from kiss.core.memoryfield.pages import (
     MAX_PAGE_BYTES,
     MUTATION_LOCK_TIMEOUT,
-    PROVENANCE_KEYS,
     MemoryDir,
     Page,
     PageChangedError,
     evidence_time,
+    now_iso,
+    read_page_bytes,
     read_page_text,
     split_frontmatter,
 )
@@ -70,6 +78,13 @@ from kiss.core.utils import atomic_write_text
 
 # The ``writer`` of a merged page (see ``MemoryDir.write``).
 CONSOLIDATION = "consolidation"
+# The ``writer`` of a page :func:`restore` brought back that names no time of its
+# evidence: no agent, whose page counts as verified when it was last updated.
+RESTORE = "restore"
+# The frontmatter key, of a page :func:`restore` wrote back, that names the merge
+# it undid: the receipt of that write, which a write of the page by anyone else
+# keeps (``MemoryDir.write`` keeps every stored key) and no other write makes.
+RESTORED_FROM = "restored_from"
 
 # Sub-directory of a memory that holds the pages merges replaced; the
 # leading dot keeps it out of page names and domain-memory names.
@@ -127,13 +142,36 @@ def _family_key(pages: Iterable[Page]) -> str:
     return hashlib.sha256("\0\0".join(texts).encode("utf-8")).hexdigest()
 
 
+def _read_json(file: Path) -> Any:
+    """Return what the JSON file *file* of an archive holds.
+
+    Read as a page is (:func:`~kiss.core.memoryfield.pages.read_page_bytes`):
+    a named pipe at its name, put there before or after a caller looked,
+    is refused with an ``OSError``.  A plain ``open`` of it waits for a
+    writer that never comes, with the lock of the job or of the merges held.
+    """
+    return json.loads(read_page_bytes(file).decode("utf-8"))
+
+
 def _left_alone(memory: MemoryDir) -> dict[str, str]:
     """Return the families of *memory* recorded as examined and not merged: key to reason."""
     file = _archive_dir(memory) / LEFT_ALONE_FILE
     if not file.is_file():
         return {}
-    recorded: dict[str, str] = json.loads(file.read_text(encoding="utf-8"))
+    recorded: dict[str, str] = _read_json(file)
     return recorded
+
+
+def _undone(memory: MemoryDir) -> list[set[str]]:
+    """Return the members of each merge of *memory* undone, or being undone (:func:`restore`)."""
+    return [set(record["members"]) for record in merges(memory)
+            if "restored" in record or "restoring" in record]
+
+
+def _taken_apart(pages: Iterable[Page], undone: list[set[str]]) -> bool:
+    """Whether one of the merges *undone* (:func:`_undone`) had merged two of *pages*."""
+    names = {page.name for page in pages}
+    return any(len(names & members) > 1 for members in undone)
 
 
 def _skip_reason(pages: list[Page], undone: list[set[str]], left: dict[str, str]) -> str:
@@ -141,7 +179,7 @@ def _skip_reason(pages: list[Page], undone: list[set[str]], left: dict[str, str]
 
     Args:
         pages: The pages of a family.
-        undone: The members of each merge that was restored.
+        undone: The members of each merge that was restored (:func:`_undone`).
         left: The families examined and not merged (:func:`_left_alone`).
     """
     merged = [page.name for page in pages if page.frontmatter.get("writer") == CONSOLIDATION]
@@ -151,8 +189,7 @@ def _skip_reason(pages: list[Page], undone: list[set[str]], left: dict[str, str]
     damaged = [page.name for page in pages if "\ufffd" in page.raw]
     if damaged:
         return f"holds a page that is not UTF-8 ({', '.join(damaged)})"
-    names = {page.name for page in pages}
-    if any(len(names & members) > 1 for members in undone):
+    if _taken_apart(pages, undone):
         return "a merge of these pages was undone"
     size = sum(len(page.body.encode("utf-8")) for page in pages)
     if size > FIT_BYTES:
@@ -191,7 +228,7 @@ def families(index: VectorIndex, threshold: float = 0.9) -> list[Family]:
     """
     index.sync()
     pairs = index.near_duplicates(threshold)
-    undone = [set(record["members"]) for record in merges(index.memory) if "restored" in record]
+    undone = _undone(index.memory)
     left = _left_alone(index.memory)
     neighbours: dict[str, set[str]] = {}
     for a, b, _ in pairs:
@@ -329,7 +366,7 @@ def _draft(family: Family, body: str, title: str, summary: str, extra: dict[str,
 
     Written over a copy of the newest member in a directory of its own.
     :func:`commit` records it before it writes the page for real, and
-    that write makes this page again, but for the ``updated`` time.
+    that write, of this page, makes it again, but for the ``updated`` time.
     """
     with tempfile.TemporaryDirectory(prefix="kiss-merge-") as scratch:
         memory = MemoryDir(Path(scratch) / "memory")
@@ -356,12 +393,17 @@ def commit(
 
     Raises:
         PageChangedError: If the newest member is no longer the text
-            that was read; no page is written or deleted.
+            that was read, or a merge of two of the pages was undone
+            since; no page is written or deleted.
         ValueError: If *body* is empty or the archive directory is a symlink.
         TimeoutError: If the memory's lock, or the lock of its merges,
             stays held; as above.
     """
     with _merge_lock(memory):
+        # Looked for again, under the lock a restore holds: an undo since the
+        # family was read can have left each of its pages the text that was read.
+        if _taken_apart(family.pages, _undone(memory)):
+            raise PageChangedError("a merge of these pages was undone since they were read")
         extra = merged_provenance(family, task_id)
         draft = _draft(family, body, title, summary, extra)
         time = datetime.now(UTC)
@@ -441,14 +483,21 @@ def merges(memory: MemoryDir) -> list[dict[str, Any]]:
     the record of an earlier version the last of them may be one an
     interrupted merge was about to delete, and the key is absent when that
     version was interrupted before it had recorded any) and,
-    once undone, ``restored``.  A merge that is being committed is listed
+    once undone, ``restored`` (the time its restore set out to write the
+    first page back); while a restore is under way, or after one that was
+    stopped, ``restoring`` instead, that time.
+    A merge that is being committed is listed
     from its first record on; one withdrawn since the archive was listed
     (its write failed, so nothing was merged) is left out.
+
+    Raises:
+        OSError: A record cannot be read: (``EINVAL``) it is a pipe, a
+            device or a socket.
     """
     records = []
     for file in sorted(_archive_dir(memory).glob(f"*/{RECORD_FILE}"), reverse=True):
         try:
-            record = json.loads(file.read_text(encoding="utf-8"))
+            record = _read_json(file)
         except FileNotFoundError:
             continue
         if (file.parent / REMOVED_DIR).is_dir():
@@ -485,7 +534,19 @@ def restore(memory: MemoryDir, merge_id: str) -> tuple[list[str], dict[str, str]
     since, it stays deleted).  After a
     merge that was stopped before it had recorded what it wrote, that is
     the page the merge had set out to write, whatever its ``updated`` time.
+    A page that named no time of its evidence (one written by hand,
+    without frontmatter) comes back as the page of a job, :data:`RESTORE`:
+    its fresh ``updated`` time is not when an agent verified it.
     A merge of the memory that is being committed is waited for.
+
+    Before the first page is written back the restore records that it is
+    under way (``restoring``, see :func:`merges`), so a restore that is
+    stopped leaves a merge that counts as undone (:func:`families` does not
+    merge its pages again) and that another restore finishes.  Each page
+    written back names the merge (:data:`RESTORED_FROM`).  Once done, the
+    restore records the undo (``restored``) when it wrote a page back, or a
+    page of the stopped restore before it is found (one that names the
+    merge, edited since or not), and no undo otherwise.
 
     Args:
         memory: The memory the merge was made in.
@@ -503,12 +564,15 @@ def restore(memory: MemoryDir, merge_id: str) -> tuple[list[str], dict[str, str]
         folder = _archive_dir(memory) / merge_id
         if Path(merge_id).name != merge_id or not (folder / RECORD_FILE).is_file():
             raise ValueError(f"no merge {merge_id!r} in {_archive_dir(memory)}")
-        record = json.loads((folder / RECORD_FILE).read_text(encoding="utf-8"))
-        restored: list[str] = []
+        record = _read_json(folder / RECORD_FILE)
+        # Whether a page a stopped restore wrote back is there (RESTORED_FROM).
+        published = False
         skipped: dict[str, str] = {}
+        # The pages to write back: name, archived text, ``extra``, text in its place.
+        writes: list[tuple[str, str, dict[str, Any], str]] = []
         # Members come oldest first, the target last.
         for name in [*_removed(folder, record), record["target"]]:
-            frontmatter, body = split_frontmatter(read_page_text(folder / f"{name}.md"))
+            archived = read_page_text(folder / f"{name}.md")
             current = _read_existing(memory, [name])
             stored = current[0].raw if current else ""
             target = name == record["target"]
@@ -517,19 +581,39 @@ def restore(memory: MemoryDir, merge_id: str) -> tuple[list[str], dict[str, str]
                 continue
             if stored and not (target and _wrote(record, stored)):
                 skipped[name] = "a page of this name exists that the merge did not write"
+                published = published or current[0].frontmatter.get(RESTORED_FROM) == merge_id
                 continue
+            frontmatter = split_frontmatter(archived)[0]
             # Every key the page had, and none of the merged page's: an empty
-            # value removes a key, and ``updated`` is the time of this write.
-            extra = {key: "" for key in ("title", "summary", *PROVENANCE_KEYS)}
+            # value removes a key, and ``updated`` is the time of the write.
+            extra: dict[str, Any] = dict.fromkeys(current[0].frontmatter if current else (), "")
             extra |= {key: value for key, value in frontmatter.items() if key != "updated"}
-            extra["verified"] = evidence_time(frontmatter)[1]
+            dated, extra["verified"] = evidence_time(frontmatter)
+            if dated and not extra["verified"]:
+                extra["writer"] = RESTORE  # an agent's page would count as verified now
+            extra[RESTORED_FROM] = merge_id
+            writes.append((name, archived, extra, stored))
+        # Recorded before a page comes back: a Stop that lands in or after a
+        # write leaves a merge that counts as undone.
+        if writes and "restored" not in record:
+            record["restoring"] = record.get("restoring", now_iso())
+            _save(folder, record)
+        restored: list[str] = []
+        for name, archived, extra, stored in writes:
             try:
-                memory.write(name, body, extra=extra, expected=stored)
+                # The archived page as it is: its frontmatter is taken off once,
+                # by the write, and a body that starts like one stays whole.
+                memory.write(name, archived, extra=extra, expected=stored)
             except (PageChangedError, ValueError, TimeoutError) as error:
                 skipped[name] = str(error)
             else:
                 restored.append(name)
-        if restored:
-            record["restored"] = f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}"
+        if "restoring" in record:
+            # An undo once a page came back, by this restore or a stopped one;
+            # none when each write failed as one that writes nothing and no page
+            # of a stopped restore is found.
+            started = record.pop("restoring")
+            if restored or published:
+                record["restored"] = started
             _save(folder, record)
     return restored, skipped

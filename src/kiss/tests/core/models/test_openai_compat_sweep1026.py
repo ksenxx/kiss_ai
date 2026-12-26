@@ -38,7 +38,6 @@ from typing import Any
 from kiss.core.models.model import Attachment
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
 
 _DEEPSEEK = "openrouter/deepseek/deepseek-r1"

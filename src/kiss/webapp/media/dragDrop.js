@@ -56,8 +56,13 @@
   const GONE_MS = 1000;
 
   // The drag that began in this window: {id, items}; null without one.
+  // An id starts with this window's own random token: a drag that
+  // began in another window (a frame, whose count of drags starts at 1
+  // too) never matches one left here by an element taken out of the
+  // page, which ends its drag untold.
   let current = null;
   let serial = 0;
+  const OWN = 'drag-' + Math.random().toString(36).slice(2) + '-';
 
   /** The text a text field takes for *item*: the path of its file. */
   function textOf(item) {
@@ -96,7 +101,7 @@
    */
   function start(ev, items, label) {
     const data = ev.dataTransfer;
-    current = {id: 'drag-' + ++serial, items};
+    current = {id: OWN + ++serial, items};
     // Firefox drags nothing that carries no data.
     data.setData(TYPE, current.id);
     const text = items.map(textOf).filter(Boolean).join('\n');

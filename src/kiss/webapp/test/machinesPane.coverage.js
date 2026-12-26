@@ -4,7 +4,7 @@
 // add your name here
 
 // Coverage gate of the Machines pane: every byte of every code line of
-// media/machinesPane.js (the list of the machines, the rename box, the
+// media/machinesPane.js (the list of machines, the
 // questions of a reboot and of a removal, the form that adds a machine
 // and the examples of the /machine command) must have run in
 // test/machinesPane.test.js, so an untaken arm of a `?:`, `||` or `&&`
@@ -23,6 +23,11 @@ gateRegions({
   label: 'machines pane',
   everyByte: true,
   targets: [
-    {file: 'machinesPane.js', sourceUrl: 'machines-pane.js', wholeFile: true},
+    {
+      file: 'machines/machinesPane.js',
+      app: true,
+      sourceUrl: 'machines-pane.js',
+      wholeFile: true,
+    },
   ],
 });

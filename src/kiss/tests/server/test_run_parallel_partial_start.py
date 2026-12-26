@@ -62,7 +62,8 @@ def test_sea_is_loaded_once_for_every_task(tmp_path: Path, daemon: RecordingDaem
     loads = tmp_path / "loads.txt"
     script = tmp_path / "helper_sea.py"
     script.write_text(
-        f"open({str(loads)!r}, 'a').write('load\\n')\n{SEA}", encoding="utf-8",
+        f"with open({str(loads)!r}, 'a', encoding='utf-8') as fh:\n    fh.write('load\\n')\n{SEA}",
+        encoding="utf-8",
     )
     out = run_agents_parallel(str(tmp_path), ["a", "b", "c"], str(script), timeout="30")
     assert len(yaml.safe_load(out)) == 3

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import ctypes
 import gc
 import inspect
 import json
@@ -148,6 +149,23 @@ def _guest_address(url: str) -> str:
         return address
     what = f"{scheme}: addresses" if scheme and scheme != "about" else repr(address[:80])
     raise guest.Refused(f"{_WEB_ONLY}, not {what}")
+
+
+# What a Chromium that runs inside a guest's sandbox is started with besides.
+# Its zygote and its GPU process open ``/proc/`` when they start and abort
+# where that fails (``proc_util.cc``), and a sandbox without a PID namespace
+# opens nothing there: with these switches no process of the browser does it.
+_SANDBOXED_SWITCHES = ["--no-zygote", "--in-process-gpu"]
+# And the variable such a Chromium has from the start.  With ``--in-process-gpu``
+# the GPU code is a thread of the browser's main process, and ANGLE sets
+# ``VK_ICD_FILENAMES`` there while it loads SwiftShader, then unsets it.  A
+# variable the environment lacks can make the C library move its list of
+# variables, and glibc before 2.41 frees the old list, which fontconfig is
+# walking with ``getenv`` on another thread just then: 15 of 240 starts died
+# in ``getenv`` on a machine whose list had the length that moves.  A variable
+# that is there is replaced in place.  ANGLE reads an empty one as not set and
+# removes it when it is done, as it does without this.
+_SANDBOXED_ENV = {"VK_ICD_FILENAMES": ""}
 
 
 def _guard_proxy_switches() -> list[str]:
@@ -293,6 +311,10 @@ _PROFILE_LOCK_TIMEOUT_SECS = 120.0
 
 # Deadline for the one-time ``playwright install chromium`` download.
 _CHROMIUM_INSTALL_SECS = 900.0
+
+# What a step that needs a browser is told once the interpreter's exit has
+# closed the tool (:meth:`WebUseTool.close`).
+_EXITING = "the interpreter is exiting: no browser is opened"
 
 # How many times ``go_to_url`` issues a navigation that Chromium aborted with
 # ``net::ERR_NETWORK_CHANGED`` (a host interface came or went mid-request).
@@ -532,6 +554,67 @@ _DRIVER_START_SECS = 30.0
 _DRIVER_STOP_SECS = 5.0
 # How long a killed Playwright driver is given to exit so it can be reaped.
 _DRIVER_REAP_SECS = 5.0
+# The drivers this process killed on Windows (:func:`_kill_with_descendants`):
+# dead at once, before a call has run their event loop to see them exit.
+_KILLED_DRIVERS: weakref.WeakSet[Any] = weakref.WeakSet()
+# How long the files of the browser a close has ended may stay in use on
+# Windows before its throwaway profile is left behind (:func:`_rmtree_when_free`).
+_PROFILE_FREE_SECS = 5.0
+
+
+def _rmtree_when_free(path: str, wait: float) -> None:
+    """``shutil.rmtree(path)``, tried again on Windows for *wait* seconds while a file is in use.
+
+    Windows deletes no file that a process has open, and the processes
+    of a killed browser close theirs as they end: after the kill has
+    returned, and after the browser reads as gone (:func:`_wait_pid_exit`
+    reads its exit code, which is set first).  A removal right after
+    the kill failed on the first such file, and the throwaway profile
+    of a tool closed that way stayed on the disk.
+
+    A name does not say what it names a moment later: while a removal
+    waits, what is left of the directory can be removed by another and
+    its name given to a new profile.  Each try is therefore made only
+    while *path* is still the directory the removal began with (the
+    same file of the same volume); once it is not, that directory is
+    gone, and the removal ends as it does for a path that is not there.
+    The look and the try are two steps: a directory that takes the
+    place between them is not seen.
+
+    Which directory that is, is read once, before the first try.  Where
+    it cannot be read (the look fails, or the filesystem gives its
+    files no number to tell them apart by), nothing is removed and
+    nothing is tried again: a later look would go by whatever has the
+    name by then.
+
+    Args:
+        path: Directory to delete.
+        wait: Seconds the removal is tried again for, on Windows.
+
+    Raises:
+        FileNotFoundError: *path* is not there or, after a try that
+            failed, is no longer the directory the removal began with.
+        OSError: The directory *path* names could not be told at the
+            start; else what ``shutil.rmtree`` raised, on Windows what
+            it still raised once *wait* seconds had passed.
+    """
+    began_with = os.lstat(path)
+    if not began_with.st_ino:  # pragma: no cover — no filesystem of the tests is without file ids
+        raise OSError(f"{path} has no file id to be told by: it is not removed")
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            found = os.lstat(path)
+            if not os.path.samestat(found, began_with):  # pragma: no cover — Windows-only
+                raise FileNotFoundError(f"{path} is no longer the directory being removed")
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            raise
+        except OSError:  # pragma: no cover — Windows-only; elsewhere permissions/filesystem races
+            if not IS_WINDOWS or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)  # in use still: the process that has it open is ending
 
 
 def _wait_pid_exit(pid: int, timeout: float) -> bool:
@@ -598,6 +681,13 @@ def _terminate_pid_escalating(
     Chromium left its renderer, GPU and utility processes running.
     Elsewhere the bare pid is signalled.
 
+    The line that refuses a process says what the recorded one and
+    the one now there were started with, for the owner.  That holds
+    the path of the browser's profile, so for a guest's browser the
+    line says no more than that the two differ
+    (:func:`kiss.core.user_context.log_value`): the caller runs for
+    the user whom the browser was started for.
+
     Args:
         pid: Process id to terminate.
         identity: Identity string recorded when the PID was captured.
@@ -626,8 +716,8 @@ def _terminate_pid_escalating(
                     "Refusing to kill pid %d: cannot verify it is our browser "
                     "(recorded=%r, current=%r)",
                     pid,
-                    identity,
-                    current,
+                    user_context.log_value(identity),
+                    user_context.log_value(current),
                 )
                 return
             logger.warning("Killing leaked Chromium (pid %d) with signal %d", pid, sig)
@@ -676,6 +766,7 @@ def _watchdog_kill(
     identity: str | None,
     operation: str = "graceful browser close",
     deadline_secs: float = _CLOSE_WATCHDOG_SECS,
+    *,
     act: Callable[..., Any] = _unwatched,
 ) -> None:
     """Watchdog timer body: kill a Chromium whose driver call hung.
@@ -699,6 +790,26 @@ def _watchdog_kill(
     _terminate_pid_escalating(pid, identity, act)
 
 
+def _watchdog_kill_as(
+    user: user_context.UserContext | None, *args: Any, act: Callable[..., Any] = _unwatched
+) -> None:
+    """Watchdog timer body: :func:`_watchdog_kill` with *args*, run for *user*.
+
+    The thread of a timer runs for whoever started it, which need not
+    be the user of the tool (the daemon closes a guest's browser, and
+    every browser when the process exits), and the kill logs what a
+    guest's browser was started with for nobody but the owner
+    (:func:`_terminate_pid_escalating`).
+
+    Args:
+        user: The user whom the browser was started for; ``None`` for the owner.
+        *args: The arguments of :func:`_watchdog_kill` before ``act``.
+        act: The watchdog's :meth:`_Watchdog.act`, for the signals.
+    """
+    with user_context.use(user):
+        _watchdog_kill(*args, act=act)
+
+
 def _driver_is_dead(playwright: Any) -> bool:
     """Return True iff the driver process behind a sync *playwright* has gone.
 
@@ -715,16 +826,39 @@ def _driver_is_dead(playwright: Any) -> bool:
     when the driver's stdout closes), and its subprocess has a return
     code once reaped; both are updated only by a call that runs the
     loop, so a death while idle is noticed by the first call after it.
+    The driver is as good as dead, too, once its event loop no longer
+    runs on the calling thread, under a live process.  A Stop raised in
+    the loop's frames ends the loop: the sync API (1.64) throws it into
+    the call and would run the loop again for the next one, on whatever
+    the Stop left of it -- a navigation still under way, or a pipe
+    reader whose wakeup went with the Stop, which no later call and no
+    watchdog's kill would ever get an answer from.  And a call from
+    another thread (an ``atexit`` hook's or an asyncio owner's close of
+    a tool a worker started) cannot switch to the loop's greenlet, but
+    is left with that loop as its thread's running loop: the owner's
+    own loop then fails every task it steps.  A greenlet whose thread
+    has exited is dead, so a thread id used again names no loop here.
+
+    On Windows a driver this process killed is dead whatever its loop
+    has seen.  Its browser is ended before it
+    (:func:`_kill_with_descendants`), and the driver may answer the
+    call the kill is to end with the browser's death first: that call
+    is back before the loop has seen the driver go, and the next one
+    launched its browser on the dying driver.
     """
     try:
-        transport = playwright._impl_obj._connection._transport
+        connection = playwright._impl_obj._connection
+        transport = connection._transport
+        loop_thread = connection._loop._thread_id
     except AttributeError:
         return False
+    if connection._dispatcher_fiber.dead or loop_thread != threading.get_ident():
+        return True
     future = getattr(transport, "on_error_future", None)
     if future is not None and future.done():
         return True
     proc = getattr(transport, "_proc", None)
-    return proc is not None and proc.returncode is not None
+    return proc is not None and (proc.returncode is not None or proc in _KILLED_DRIVERS)
 
 
 def _kill_with_descendants(proc: Any) -> None:  # pragma: no cover — Windows-only
@@ -735,7 +869,9 @@ def _kill_with_descendants(proc: Any) -> None:  # pragma: no cover — Windows-o
     that is busy then (the wedged page a watchdog is here for) never
     learns of it and spins on a core until the machine restarts.  The
     descendants are ended first, while the browser still hangs off the
-    live driver and its own children can be found through it.
+    live driver and its own children can be found through it.  The
+    driver is recorded as killed (:data:`_KILLED_DRIVERS`), for
+    :func:`_driver_is_dead`.
 
     Args:
         proc: The driver's asyncio subprocess.
@@ -749,6 +885,7 @@ def _kill_with_descendants(proc: Any) -> None:  # pragma: no cover — Windows-o
                 unpin_process(pinned)
     finally:
         proc.kill()
+        _KILLED_DRIVERS.add(proc)
 
 
 def _kill_driver_process(playwright: Any, act: Callable[..., Any] = _unwatched) -> int | None:
@@ -847,6 +984,141 @@ def _kill_starting_driver(starting: Any, deadline_secs: float, act: Callable[...
         _kill_driver(starting, deadline_secs, "Starting the Playwright driver", act)
 
 
+def _stop_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Ask *loop* to stop from another thread, unless it has been closed meanwhile."""
+    with suppress(RuntimeError):  # closed by the stop as it returned
+        loop.call_soon_threadsafe(loop.stop)
+
+
+def _kill_stopping_driver(playwright: Any, deadline_secs: float, act: Callable[..., Any]) -> None:
+    """Watchdog timer body of a stop: kill the driver, then end the stop's wait if the kill did not.
+
+    ``stop()`` waits on the event loop for the driver's transport to see
+    the pipe close, which the kill makes it do.  A Stop that landed as
+    the loop ran the handle waking the transport's reader (the loop
+    ended with that wakeup) left the reader suspended for good:
+    nothing sees the pipe close, and the wait would never end.  The loop
+    is stopped once the kill has had :data:`_DRIVER_REAP_SECS` to end
+    the stop; ``stop()`` then fails, and :func:`_stop_playwright` reaps
+    the driver and closes the loop.
+
+    Args:
+        playwright: The sync Playwright being stopped.
+        deadline_secs: The deadline that expired, for the log.
+        act: The watchdog's :meth:`_Watchdog.act`, which answers None
+            once the stop has ended.
+    """
+    _kill_driver(playwright, deadline_secs, "Stopping the Playwright driver", act)
+    deadline = time.monotonic() + _DRIVER_REAP_SECS
+    while (now := act(time.monotonic)) is not None and now < deadline:
+        time.sleep(0.05)
+    with suppress(AttributeError):  # another Playwright layout
+        act(_stop_loop, playwright._impl_obj._connection._loop)
+
+
+def _forget_finished_operations(loop: Any) -> bool:  # pragma: no cover — Windows-only
+    """Have the proactor of *loop* forget its overlapped operations that are over (Windows).
+
+    The close of a proactor waits until the completion port has
+    reported every operation it registered.  A Stop raised in the
+    loop's select as ``GetQueuedCompletionStatus`` returned took the
+    report that call returned with it (the read of the driver's pipe:
+    its answer is what ended the wait), and the port reports nothing
+    twice: the close of the stopped loop waited for good.  An operation
+    that is over has nothing left for the close to wait for, reported
+    or not, and is unregistered, as asyncio unregisters the read of its
+    own self-pipe when a run ends.  One still under way is left to the
+    close, which cancels it and waits for its report; so are the waits
+    on a handle, which the close takes back from the system first.
+    asyncio's selector loop has no proactor, and its close waits for
+    nothing: it alone is passed over, by its class and no other.
+
+    asyncio has no public way to say this.  The proactor is reached by
+    names of its own, as CPython 3.15 has them: ``_proactor``, its
+    ``_cache`` of ``(future, overlapped, object, callback)`` entries,
+    ``_OverlappedFuture``, ``pending``, ``_unregister`` and ``_poll``.
+    A loop that lacks one of them (one with no proactor, of whatever
+    kind, among them), or keeps its entries in another shape, is asked
+    nothing further, and nothing is raised.  ``_unregister`` is asked
+    for before the entries are read: a proactor that has no operation
+    to forget, and nothing to call by that name, is not laid out as
+    above either.
+
+    Args:
+        loop: The event loop about to be closed, which is not running.
+
+    Returns:
+        True for asyncio's selector loop, and for a loop whose proactor
+        is laid out as above and has forgotten its operations that are
+        over.  False for every other loop: nothing tells what its close
+        waits for, and it may wait for good.
+    """
+    if type(loop) is asyncio.SelectorEventLoop:
+        return True
+    try:
+        proactor = loop._proactor
+        if not callable(proactor._unregister):
+            return False
+        overlapped_future = asyncio.windows_events._OverlappedFuture  # type: ignore[attr-defined]
+        for future, overlapped, _obj, _callback in proactor._cache.values():
+            if isinstance(future, overlapped_future) and not overlapped.pending:
+                proactor._unregister(overlapped)
+        proactor._poll(0)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Close *loop*, the driver's, which an interrupt may have ended in its select.
+
+    On Windows the operations of the loop that are over are forgotten
+    first (:func:`_forget_finished_operations`).  Where the loop is not
+    laid out as that needs, nothing tells whether the close would end,
+    and one that does not end holds the tool for good: the loop is left
+    open instead.  The collector closes an open loop it frees, and so
+    does the interpreter as it exits, with the same wait; the loop is
+    therefore given a reference that is never returned, and is never
+    freed.  That costs its memory and its handles (the completion port
+    and the self-pipe among them) until the process ends, once for each
+    driver stopped this way, and nothing waits.
+    """
+    if IS_WINDOWS and not _forget_finished_operations(loop):  # pragma: no cover — Windows-only
+        logger.warning(
+            "The event loop of a stopped Playwright driver is neither asyncio's selector loop "
+            "nor a proactor loop laid out as expected: it is left open"
+        )
+        ctypes.pythonapi["Py_IncRef"](ctypes.py_object(loop))
+        return
+    loop.close()
+
+
+def _close_stopped_loop(playwright: Any) -> None:
+    """Close the event loop of a sync *playwright* whose ``stop()`` failed on its own thread.
+
+    As ``stop()`` would have once the driver was gone: the requests
+    still waiting for an answer fail, the tasks are cancelled and the
+    loop closed.  The loop is not run again: the caller may be on
+    another thread, inside a loop of its own (an asyncio owner's close).
+    A loop still running in its thread's dispatcher greenlet is left
+    alone.
+
+    Args:
+        playwright: The sync Playwright whose stop failed.
+    """
+    try:
+        connection = playwright._impl_obj._connection
+        loop = connection._loop
+    except AttributeError:  # another Playwright layout
+        return
+    if loop.is_running() or loop.is_closed():
+        return
+    connection.cleanup()
+    for task in asyncio.all_tasks(loop):
+        task.cancel()
+    _close_loop(loop)
+
+
 def _stop_playwright(playwright: Any) -> None:
     """Stop a sync *playwright*; kill and reap its Node driver when ``stop()`` cannot run.
 
@@ -862,21 +1134,22 @@ def _stop_playwright(playwright: Any) -> None:
     On its own thread ``stop()`` waits for the driver's stdout to close,
     which a driver that no longer drains its pipe never does: a watchdog
     kills it after :data:`_DRIVER_STOP_SECS`, and the loop then sees the
-    pipe close and reaps it.
+    pipe close and reaps it -- or, when nothing on the loop is left to
+    see it, the watchdog stops the loop (:func:`_kill_stopping_driver`)
+    and the loop is closed here.
 
     Args:
         playwright: The sync Playwright to stop.
     """
     watchdog = _Watchdog(
-        _DRIVER_STOP_SECS,
-        _kill_driver,
-        args=(playwright, _DRIVER_STOP_SECS, "Stopping the Playwright driver"),
+        _DRIVER_STOP_SECS, _kill_stopping_driver, args=(playwright, _DRIVER_STOP_SECS)
     )
     try:
         _under_timer(watchdog, playwright.stop)
-    except Exception:  # noqa: BLE001 - greenlet.error off the starting thread
+    except Exception:  # noqa: BLE001 - greenlet.error off the starting thread, or a stopped loop
         logger.warning("Stopping the Playwright driver failed; killing it", exc_info=True)
         _end_driver(playwright)
+        _close_stopped_loop(playwright)
 
 
 def _end_driver(playwright: Any) -> None:
@@ -1035,7 +1308,7 @@ def _end_start(starting: Any) -> None:
         ending = asyncio.wait_for(_end_tasks_and_reap(starting, transport), _DRIVER_REAP_SECS)
         with suppress(TimeoutError):  # a driver that outlived its kill is reported below
             loop.run_until_complete(ending)
-        loop.close()
+        _close_loop(loop)
     _end_driver(starting)
 
 
@@ -1124,8 +1397,26 @@ def _kill_driver_unless_done(
         _kill_driver(playwright, deadline_secs, operation)
 
 
-def _cdp_call(sync_obj: Any, coro: Any, timeout_secs: float = _CDP_CALL_TIMEOUT_SECS) -> Any:
-    """Run *coro*, a Playwright ``_impl`` coroutine, on the sync API's loop with a deadline.
+def _build_bounded(built: list[Any], call: Any, timeout_secs: float) -> None:
+    """Complete *built* to *call*'s coroutine and its ``wait_for`` wrapper, in that order.
+
+    The building step of :func:`_cdp_call`, which makes it with the Stop
+    held back: each coroutine is in *built* before a Stop can unwind
+    past it.
+
+    Args:
+        built: The list of the calling :func:`_cdp_call`: empty, or the
+            coroutine it was handed already built.
+        call: Its *call*, which builds the coroutine of an empty *built*.
+        timeout_secs: Its deadline in seconds.
+    """
+    if not built:
+        built.append(call())
+    built.append(asyncio.wait_for(built[0], timeout_secs))
+
+
+def _cdp_call(sync_obj: Any, call: Any, timeout_secs: float = _CDP_CALL_TIMEOUT_SECS) -> Any:
+    """Run the Playwright ``_impl`` coroutine *call* builds on the sync API's loop, with a deadline.
 
     Playwright's sync wrappers run every call through ``SyncBase._sync``,
     whose greenlet dispatcher keeps the event loop turning while the
@@ -1154,26 +1445,50 @@ def _cdp_call(sync_obj: Any, coro: Any, timeout_secs: float = _CDP_CALL_TIMEOUT_
     is what makes such a timer inert when the loop next turns
     (:func:`_kill_driver_unless_done`).
 
+    The coroutine is built here, not by the caller: one built before
+    the call was left never awaited (a ``RuntimeWarning`` when it was
+    collected) by a Stop that landed before the ``try``.  It and its
+    ``wait_for`` wrapper are built with the Stop held back
+    (:func:`_build_bounded`), and the ``finally`` ends whichever of
+    the two never started (:func:`_end_unstarted`).
+
+    A driver that is dead to this thread (:func:`_driver_is_dead`) is
+    sent nothing, unless its loop is closed, which rejects the call
+    itself.  The call a ``finally`` makes right after a Stop ended the
+    loop (the release of a page read's handle, a CDP detach) ran the
+    loop again: the next tool call then took the driver for a sound
+    one, and the call itself waited for good when the Stop had taken
+    the pipe reader's wakeup.
+
     Args:
         sync_obj: Any sync API object of the Playwright instance (all of
             them share one loop, dispatcher and driver).
-        coro: The ``_impl_obj`` coroutine to run.
+        call: What builds the ``_impl_obj`` coroutine to run, called with
+            no argument: a bound method, or a ``partial`` of one.  A
+            coroutine already built is run as it is, and closed like one
+            built here when it never starts.
         timeout_secs: The deadline in seconds; :data:`_CDP_CALL_TIMEOUT_SECS`
             (a plain round trip) unless the call legitimately runs longer,
             as ``Runtime.evaluate`` of a page script does.
 
     Returns:
-        *coro*'s result (an ``_impl`` object or plain data, not a sync
-        wrapper).
+        The coroutine's result (an ``_impl`` object or plain data, not a
+        sync wrapper).
 
     Raises:
-        TimeoutError: *coro* did not finish within *timeout_secs*.
+        TimeoutError: The coroutine did not finish within *timeout_secs*.
+        Error: Playwright's, when the driver is dead to this thread
+            or its loop is closed.
     """
     loop = sync_obj._loop
     done = threading.Event()
     kill = None
+    # The coroutine, then its deadline wrapper.
+    built: list[Any] = [] if callable(call) else [call]
     try:
         if not loop.is_closed():
+            if _driver_is_dead(sync_obj):
+                raise web_stealth.playwright_api().Error(web_stealth.DRIVER_EXITED_MESSAGE)
             grace = timeout_secs + _CDP_CALL_TIMEOUT_SECS
             kill = loop.call_later(
                 grace,
@@ -1183,17 +1498,35 @@ def _cdp_call(sync_obj: Any, coro: Any, timeout_secs: float = _CDP_CALL_TIMEOUT_
                 grace,
                 "A cancelled browser call",
             )
-        return sync_obj._sync(asyncio.wait_for(coro, timeout_secs))
+        call_without_injection(_build_bounded, built, call, timeout_secs)
+        return sync_obj._sync(built[1])
     finally:
         done.set()
         if kill is not None:
             kill.cancel()
-        # A stopped Playwright (closed loop) rejects the call before the
-        # wrapper runs and closes only the wrapper, leaving *coro* itself
-        # never awaited (a RuntimeWarning at collection).  Once started,
-        # it finished or was cancelled on the loop and is left alone.
-        if inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
-            coro.close()
+        # A Stop as ``_sync`` is entered leaves both never awaited, and a
+        # stopped Playwright (closed loop) rejects the call before the
+        # wrapper runs and closes only the wrapper.  Once started, a
+        # coroutine finished or was cancelled on the loop and is left alone.
+        for coro in reversed(built):
+            if inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
+                _end_unstarted(loop, coro)
+
+
+def _end_unstarted(loop: asyncio.AbstractEventLoop, coro: Any) -> None:
+    """End the coroutine *coro*, which never started: cancel the task made of it, else close it.
+
+    A Stop inside ``SyncBase._sync``, after its ``create_task`` and
+    before the loop turned, leaves the deadline wrapper to a task: closed
+    under it, the wrapper made the task fail on the loop's next turn
+    (``cannot reuse already awaited coroutine``, an exception nobody
+    retrieved).  The cancelled task ends there without running it.
+    """
+    for task in asyncio.all_tasks(loop):
+        if task.get_coro() is coro:
+            task.cancel()
+            return
+    coro.close()
 
 
 def _round_trip_secs(deadline: float) -> float:
@@ -1209,7 +1542,7 @@ def _round_trip_secs(deadline: float) -> float:
     return max(0.0, min(_CDP_CALL_TIMEOUT_SECS, deadline - time.monotonic()))
 
 
-def _page_read(sync_obj: Any, coro: Any, timeout_ms: float) -> Any:
+def _page_read(sync_obj: Any, call: Any, timeout_ms: float) -> Any:
     """Run a page read's ``_impl`` coroutine under its driver-side *timeout_ms*, bounded here too.
 
     The ``timeout`` of ``wait_for_function``, ``aria_snapshot`` and
@@ -1222,18 +1555,18 @@ def _page_read(sync_obj: Any, coro: Any, timeout_ms: float) -> Any:
 
     Args:
         sync_obj: Any sync API object of the Playwright instance.
-        coro: The read's ``_impl_obj`` coroutine, created with
-            ``timeout=timeout_ms``.
-        timeout_ms: The driver-side timeout the coroutine was given.
+        call: What builds the read's ``_impl_obj`` coroutine, with
+            ``timeout=timeout_ms`` (see :func:`_cdp_call`).
+        timeout_ms: The driver-side timeout the coroutine is given.
 
     Returns:
-        *coro*'s result (an ``_impl`` object or plain data).
+        The coroutine's result (an ``_impl`` object or plain data).
 
     Raises:
         TimeoutError: The driver did not answer within the deadline.
     """
     try:
-        return _cdp_call(sync_obj, coro, timeout_secs=timeout_ms / 1000 + _CDP_CALL_TIMEOUT_SECS)
+        return _cdp_call(sync_obj, call, timeout_secs=timeout_ms / 1000 + _CDP_CALL_TIMEOUT_SECS)
     except TimeoutError:
         raise TimeoutError(
             f"Timeout {timeout_ms:.0f}ms exceeded: the browser did not answer"
@@ -1245,7 +1578,7 @@ def _wait_for_function(page: Any, expression: str, arg: Any, timeout_ms: float) 
 
     ``polling=100`` (not the default ``raf``) so throttled background
     tabs still answer.  The caller releases the handle with
-    :func:`_dispose_handle`.
+    :meth:`WebUseTool._dispose_handle`.
 
     Args:
         page: The sync Playwright page to read.
@@ -1259,31 +1592,11 @@ def _wait_for_function(page: Any, expression: str, arg: Any, timeout_ms: float) 
     """
     return _page_read(
         page,
-        page._impl_obj.wait_for_function(expression, arg=arg, timeout=timeout_ms, polling=100),
+        partial(
+            page._impl_obj.wait_for_function, expression, arg=arg, timeout=timeout_ms, polling=100
+        ),
         timeout_ms,
     )
-
-
-def _dispose_handle(page: Any, handle: Any) -> None:
-    """Release the temporary ``JSHandle`` *handle* of a page read, with a deadline.
-
-    ``wait_for_function`` returns a handle that ``json_value()`` leaves
-    registered in the driver's connection, where Python's garbage
-    collector never reaches it: every title, tree, viewport, challenge
-    or liveness read would otherwise keep one for the life of the page.
-    The release is a renderer round trip of its own, so it runs through
-    :func:`_cdp_call`; a page whose context is gone or whose renderer
-    no longer answers fails or times it out, which is logged and
-    ignored (the handle dies with the page).
-
-    Args:
-        page: The sync Playwright page the handle belongs to.
-        handle: The ``_impl`` ``JSHandle`` to release.
-    """
-    try:
-        _cdp_call(page, handle.dispose())
-    except Exception:  # noqa: BLE001 - context gone, renderer wedged, driver dead
-        logger.debug("Could not release a page-read handle", exc_info=True)
 
 
 @dataclass
@@ -1622,22 +1935,6 @@ class _DevToolsTab:
             link.close()
 
 
-def _rmtree_logged(path: str) -> None:
-    """Remove *path* recursively, logging a WARNING if it survives.
-
-    Args:
-        path: Directory to delete.
-    """
-    try:
-        shutil.rmtree(path)
-    except FileNotFoundError:
-        return
-    except OSError:  # pragma: no cover — permissions/filesystem races
-        logger.warning("Failed to remove profile directory %s", path, exc_info=True)
-    if os.path.exists(path):  # pragma: no cover — partial deletion is rare
-        logger.warning("Profile directory %s still exists after removal", path)
-
-
 def _install_chromium(
     command: list[str] | None = None, timeout: float = _CHROMIUM_INSTALL_SECS
 ) -> None:
@@ -1729,7 +2026,7 @@ def _read_lock_pid(profile_dir: str) -> int | None:
         return None
 
 
-def _profile_lock_state(profile_dir: str) -> tuple[int | None, bool]:
+def _profile_lock_state(profile_dir: str, temp: str | None = None) -> tuple[int | None, bool]:
     """Return ``(pid, in_use)`` for a Chromium profile directory's lock.
 
     On POSIX Chromium creates a ``SingletonLock`` symlink whose target is
@@ -1739,10 +2036,13 @@ def _profile_lock_state(profile_dir: str) -> tuple[int | None, bool]:
     On Windows Chromium instead holds ``lockfile`` open without write
     sharing (delete-on-close, so a crash leaves nothing behind); the
     profile is in use while that file cannot be opened for writing, and
-    *pid* is always ``None``.
+    *pid* is always ``None``.  A guest's profile is in use while its
+    Chromium listens (:func:`kiss.core.guest.profile_in_use`).
 
     Args:
         profile_dir: Path to the Chromium user-data directory.
+        temp: The temp folder of the browsers of the guest who asks
+            (the current user); the owner's question needs none.
 
     Returns:
         The lock's PID (``None`` if unknown) and whether the profile is
@@ -1762,7 +2062,28 @@ def _profile_lock_state(profile_dir: str) -> tuple[int | None, bool]:
         pid = _read_lock_pid(profile_dir)
     except PermissionError:
         return None, True
-    return pid, pid is not None and _pid_alive(pid)
+    return pid, pid is not None and guest.profile_in_use(profile_dir, pid, temp)
+
+
+def _folder_identity(folder: str) -> tuple[int, int] | None:
+    """Return what tells *folder* from one made at its name later; ``None`` when none is there."""
+    try:
+        status = os.stat(folder)
+    except OSError:
+        return None
+    return status.st_dev, status.st_ino
+
+
+def _hold_folder(folder: str) -> int | None:
+    """Return a descriptor of *folder*, ``None`` when there is none.
+
+    While it is open the folder keeps what tells it from any other
+    (:func:`_folder_identity`), also once it is deleted.
+    """
+    try:
+        return os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
 
 
 def _scalar_text(scalar: str) -> str:
@@ -1985,6 +2306,14 @@ class WebUseTool:
         # throwaway profiles go: in the store, where the files of its
         # profiles are.  None: the machine's temp folder, the owner's.
         self._tmp_dir: str | None = None
+        # The profile folder the sandbox of a guest's driver writes besides
+        # that one ("": none); None until a driver was started.
+        self._sandbox_profile: str | None = None
+        # Which folder that was: one made at its name later is another.
+        # None: none, or not known (:meth:`_started_for`).
+        self._sandbox_folder: tuple[int, int] | None = None
+        # That folder, held while a driver starts (:meth:`_driver_command`).
+        self._starting_folder: int | None = None
         if self._guest is not None:
             # The Browser tab and a window on the machine's display are the owner's.
             live_browser, headless = None, True
@@ -2072,7 +2401,45 @@ class WebUseTool:
         # The tabs of that browser shown as Browser tabs (_mirror_page):
         # the key each is mirrored under -> its page, whose close ends it.
         self._mirrored: dict[str, Any] = {}
-        atexit.register(self.close)
+        # Whether the interpreter's exit has closed the tool (:meth:`close`).
+        self._exiting = False
+        atexit.register(self.close, True)
+
+    def _logged(self, address: str) -> str:
+        """Return what the machine's log may say of *address*, a URL or a host this browser was on.
+
+        All of it for the owner's browser.  For a guest's only how long
+        it is (:func:`kiss.core.user_context.log_text`): the log is the
+        machine's, and where a guest's browser went is the guest's, the
+        query of a URL included.  So it is with the path of a profile
+        of the browser's: a guest's is in the guest's store, whose
+        folder is named for the guest's address.  It is asked as the
+        user of this tool: the thread that logs need not run for that
+        user.
+        """
+        with user_context.use(self._guest):
+            return user_context.log_text(address, len(address))
+
+    def _log_failure(self, level: int, message: str, *args: object) -> None:
+        """Log that this browser failed at something; called while its exception is handled.
+
+        With the traceback for the owner's browser.  For a guest's with
+        the kind of the exception and no more
+        (:func:`kiss.core.user_context.log_failure`): the text of a
+        browser's error quotes the URL, the selector or the typed text
+        it was raised over.  It is logged as the user of this tool: the
+        thread that logs need not run for that user (the handlers of a
+        page's events are called in a context of the driver's own, and
+        the tool is closed when the process exits).
+
+        Args:
+            level: The level to log at.
+            message: What failed, a ``%`` format string.
+            *args: The arguments of *message*; an address among them as
+                :meth:`_logged` returns it.
+        """
+        with user_context.use(self._guest):
+            user_context.log_failure(logger, message, *args, level=level)
 
     def _context_args(self) -> dict[str, Any]:
         """Return the browser-context options for the current launch mode.
@@ -2132,9 +2499,9 @@ class WebUseTool:
             # renderer crashed while it showed ``about:blank``, and the
             # driver does not abort that call either.
             try:
-                _cdp_call(self._page, self._page._impl_obj.evaluate("1"))
+                _cdp_call(self._page, partial(self._page._impl_obj.evaluate, "1"))
             except Exception:  # noqa: BLE001 - closed, exited, crashed, or not answering
-                logger.debug("Exception caught", exc_info=True)
+                self._log_failure(logging.DEBUG, "Exception caught")
             # The round trip delivers a crash or an exit to the handlers
             # that drop the page -- or is the first to learn that the
             # driver itself died while the tool was idle.
@@ -2150,7 +2517,7 @@ class WebUseTool:
         try:
             return not self._page.is_closed()
         except Exception:  # pragma: no cover — Playwright internals rarely throw here
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return False
 
     def _adopt_page(self, page: Any) -> None:
@@ -2191,7 +2558,7 @@ class WebUseTool:
             try:
                 live_target = self._target_id(page)
             except Exception:  # noqa: BLE001 - the page closed under us
-                logger.debug("Exception caught", exc_info=True)
+                self._log_failure(logging.DEBUG, "Exception caught")
         self._observe_page(page)
         if self._attached_url is not None:
             self._mirror_page(page, self._attached_url)
@@ -2234,9 +2601,9 @@ class WebUseTool:
         if not tab_mirror.mirroring():
             return
         try:
-            reply = _cdp_call(page, self._page_session(page).send("Target.getTargetInfo"))
+            reply = _cdp_call(page, partial(self._page_session(page).send, "Target.getTargetInfo"))
         except Exception:  # noqa: BLE001 - the tab closed under us
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return
         info = reply["targetInfo"]
         key = f"attach_to_chrome:{id(self):x}:{info['targetId']}"
@@ -2329,7 +2696,9 @@ class WebUseTool:
         record = self._record(page)
         if record.session is None:
             context = page.context
-            session = _cdp_call(context, context._impl_obj.new_cdp_session(page), timeout_secs)
+            session = _cdp_call(
+                context, partial(context._impl_obj.new_cdp_session, page._impl_obj), timeout_secs
+            )
             session.on("Runtime.consoleAPICalled", partial(self._on_console_api, record))
             session.on("Runtime.exceptionThrown", partial(self._on_exception_thrown, record))
             record.session = session
@@ -2360,9 +2729,9 @@ class WebUseTool:
         if record.console_on:
             return
         try:
-            _cdp_call(page, self._page_session(page).send("Runtime.enable"))
+            _cdp_call(page, partial(self._page_session(page).send, "Runtime.enable"))
         except Exception:  # noqa: BLE001 - capture is best-effort, browsing still works
-            logger.debug("Could not start console capture for a page", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not start console capture for a page")
             return
         record.console_on = True
 
@@ -2389,7 +2758,7 @@ class WebUseTool:
                 }
             )
         except Exception:  # a driver event must never break the driver loop
-            logger.debug("Could not record a console message", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not record a console message")
 
     def _on_exception_thrown(self, record: _PageRecord, event: dict[str, Any]) -> None:
         """Record one Runtime.exceptionThrown event as a pageerror entry of its page."""
@@ -2411,7 +2780,7 @@ class WebUseTool:
                 }
             )
         except Exception:  # a driver event must never break the driver loop
-            logger.debug("Could not record a page error", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not record a page error")
 
     def _on_request(self, record: _PageRecord, request: Any) -> None:
         """Record an outgoing request of a page; completed by finished/failed events."""
@@ -2430,7 +2799,7 @@ class WebUseTool:
             while len(record.pending) > _NETWORK_LOG_LIMIT:
                 record.pending.pop(next(iter(record.pending)))
         except Exception:  # a driver event must never break the driver loop
-            logger.debug("Could not record a network request", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not record a network request")
 
     def _on_response(self, record: _PageRecord, response: Any) -> None:
         """Record the response's status; the request may still fail mid-body."""
@@ -2439,14 +2808,14 @@ class WebUseTool:
             if entry is not None:
                 entry["status"] = response.status
         except Exception:  # a driver event must never break the driver loop
-            logger.debug("Could not record a network response", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not record a network response")
 
     def _on_request_finished(self, record: _PageRecord, request: Any) -> None:
         """Retire the request's entry: it completed, body included."""
         try:
             record.pending.pop(request, None)
         except Exception:  # a driver event must never break the driver loop
-            logger.debug("Could not retire a network request", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not retire a network request")
 
     def _on_request_failed(self, record: _PageRecord, request: Any) -> None:
         """Complete the request's entry with its failure reason."""
@@ -2455,7 +2824,7 @@ class WebUseTool:
             if entry is not None:
                 entry["error"] = request.failure or "failed"
         except Exception:  # a driver event must never break the driver loop
-            logger.debug("Could not record a network failure", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not record a network failure")
 
     def _on_page_crash(self, _page: Any = None) -> None:
         """Handle a renderer (page) crash without dropping the browser reference.
@@ -2686,7 +3055,9 @@ class WebUseTool:
                 :data:`_CDP_CALL_TIMEOUT_SECS`, or by *deadline*.
         """
         session = self._page_session(page, _round_trip_secs(deadline))
-        info = _cdp_call(page, session.send("Target.getTargetInfo"), _round_trip_secs(deadline))
+        info = _cdp_call(
+            page, partial(session.send, "Target.getTargetInfo"), _round_trip_secs(deadline)
+        )
         return str(info["targetInfo"]["targetId"])
 
     def _find_live_page(self, target_id: str) -> Any:
@@ -2721,7 +3092,7 @@ class WebUseTool:
                 # Never 0, which waits without limit.
                 self._context.wait_for_event("page", timeout=max(1.0, min(200.0, left_ms)))
             except Exception:  # noqa: BLE001 - timed out: rescan
-                logger.debug("Exception caught", exc_info=True)
+                self._log_failure(logging.DEBUG, "Exception caught")
 
     def _live_tab_id(self) -> str | None:
         """The Browser-tab id of the current page, resolved lazily.
@@ -2738,7 +3109,7 @@ class WebUseTool:
                 target = self._live_target or self._target_id(self._page)
                 self._live_tab = self._live_browser.tab_for_target(target)
             except Exception:  # noqa: BLE001 - the page is gone
-                logger.debug("Exception caught", exc_info=True)
+                self._log_failure(logging.DEBUG, "Exception caught")
         return self._live_tab
 
     def _detach_live(self, close_tab: bool) -> None:
@@ -2752,9 +3123,9 @@ class WebUseTool:
             try:
                 # Bounded like the liveness probe: the close is answered
                 # by the browser, which may have stopped answering.
-                _cdp_call(self._page, self._page._impl_obj.close())
+                _cdp_call(self._page, self._page._impl_obj.close)
             except Exception:  # noqa: BLE001 - closed by the user meanwhile, or not answering
-                logger.debug("Could not close the Browser tab's page", exc_info=True)
+                self._log_failure(logging.DEBUG, "Could not close the Browser tab's page")
         if _driver_is_dead(self._playwright):
             # The liveness probe (or the close) was the first to learn that
             # the driver died; disconnecting through it would never return.
@@ -2782,9 +3153,9 @@ class WebUseTool:
         browser, self._browser = self._browser, None
         if browser is not None:
             try:
-                _cdp_call(browser, browser._impl_obj.close())
+                _cdp_call(browser, browser._impl_obj.close)
             except Exception:  # noqa: BLE001 - the browser may already be gone
-                logger.debug("Could not disconnect from the Browser tab", exc_info=True)
+                self._log_failure(logging.DEBUG, "Could not disconnect from the Browser tab")
 
     def _close_browser_only(self, keep_live_tab: bool = False) -> None:
         """Close context/browser if present, leaving self._playwright running.
@@ -2796,8 +3167,8 @@ class WebUseTool:
         *keep_live_tab* says, and another tab the agent went on to from
         it (``tab:N``, a popup) is not the hand-off's and stays open.
 
-        A failed graceful close (wedged driver connection, cross-thread
-        greenlet error) is logged at WARNING and followed by
+        A failed graceful close (a driver connection that is wedged, a
+        browser that is gone) is logged at WARNING and followed by
         :meth:`_kill_browser_process`, which guarantees the Chromium OS
         process actually exits instead of leaking forever.  A watchdog
         timer covers the remaining failure mode: a graceful close that
@@ -2808,8 +3179,8 @@ class WebUseTool:
         driver that no longer answers at all, ends at the loop's own
         deadline on the close (:func:`_cdp_call`, a round trip after the
         watchdog): the driver is then discarded whole, as one that has
-        itself exited is without any close being sent
-        (:meth:`_discard_dead_driver`).
+        itself exited, or whose loop does not run on the closing thread,
+        is without any close being sent (:meth:`_discard_dead_driver`).
         """
         if self._attached_url is not None:
             # A browser this tool attached to over CDP is the user's:
@@ -2830,11 +3201,13 @@ class WebUseTool:
             why = ""
             if browser is not None and not _driver_is_dead(self._playwright):
                 try:
-                    _cdp_call(browser, browser._impl_obj.close())
+                    _cdp_call(browser, browser._impl_obj.close)
                 except TimeoutError:
                     why = "did not answer the disconnect from the attached Chrome"
                 except Exception:  # noqa: BLE001 - the browser may already be gone
-                    logger.debug("Could not disconnect from the attached Chrome", exc_info=True)
+                    self._log_failure(
+                        logging.DEBUG, "Could not disconnect from the attached Chrome"
+                    )
             if why:
                 self._discard_dead_driver(close_live_tab=False, why=why)
             elif _driver_is_dead(self._playwright):
@@ -2860,7 +3233,9 @@ class WebUseTool:
         watchdog: _Watchdog | None = None
         if self._context is not None or self._browser is not None:
             if _killable_live_pid(pid):
-                watchdog = _Watchdog(_CLOSE_WATCHDOG_SECS, _watchdog_kill, args=(pid, identity))
+                watchdog = _Watchdog(
+                    _CLOSE_WATCHDOG_SECS, _watchdog_kill_as, args=(self._guest, pid, identity)
+                )
             else:
                 watchdog = _Watchdog(
                     _CLOSE_WATCHDOG_SECS,
@@ -2884,7 +3259,7 @@ class WebUseTool:
                     # the close within a round trip of its kill.
                     _cdp_call(
                         obj,
-                        obj._impl_obj.close(),
+                        obj._impl_obj.close,
                         timeout_secs=_CLOSE_WATCHDOG_SECS + _CDP_CALL_TIMEOUT_SECS,
                     )
                 except TimeoutError:
@@ -2893,10 +3268,10 @@ class WebUseTool:
                     )
                     return
                 except Exception:
-                    logger.warning(
+                    self._log_failure(
+                        logging.WARNING,
                         "Graceful browser close failed; killing the Chromium "
                         "process if it survived",
-                        exc_info=True,
                     )
         finally:
             if watchdog is not None:
@@ -2955,7 +3330,7 @@ class WebUseTool:
                     else:
                         self._live_browser.close(live_tab)
                 except Exception:  # noqa: BLE001 - closed by the user meanwhile
-                    logger.debug("Could not close the Browser tab's page", exc_info=True)
+                    self._log_failure(logging.DEBUG, "Could not close the Browser tab's page")
             self._kill_browser_process()
         finally:
             self._on_browser_lost()
@@ -2978,7 +3353,9 @@ class WebUseTool:
         identity = self._browser_identity
         if _killable_live_pid(pid) and not _wait_pid_exit(pid, 2.0):
             logger.warning("Chromium (pid %d) survived graceful close", pid)
-            _terminate_pid_escalating(pid, identity)
+            # As the user of this tool: what it logs of a guest's browser is not the owner's.
+            with user_context.use(self._guest):
+                _terminate_pid_escalating(pid, identity)
         self._browser_pid = None
         self._browser_identity = None
 
@@ -2997,21 +3374,25 @@ class WebUseTool:
         self._browser_identity = None
         browser = self._browser or self._context.browser
         try:
-            cdp = _cdp_call(browser, browser._impl_obj.new_browser_cdp_session())
+            cdp = _cdp_call(browser, browser._impl_obj.new_browser_cdp_session)
             try:
-                info = _cdp_call(browser, cdp.send("SystemInfo.getProcessInfo"))
+                info = _cdp_call(browser, partial(cdp.send, "SystemInfo.getProcessInfo"))
             finally:
                 try:
-                    _cdp_call(browser, cdp.detach())
+                    _cdp_call(browser, cdp.detach)
                 except Exception:  # pragma: no cover — detach rarely fails
-                    logger.debug("CDP detach failed", exc_info=True)
+                    self._log_failure(logging.DEBUG, "CDP detach failed")
             for proc in info.get("processInfo", []):
                 if proc.get("type") == "browser":
-                    self._browser_pid = int(proc["id"])
-                    self._browser_identity = _process_identity(self._browser_pid)
+                    # A guest's Chromium tells its number inside its sandbox.
+                    driver = self._playwright._impl_obj._connection._transport._proc.pid
+                    with user_context.use(self._guest):
+                        self._browser_pid = guest.browser_pid(driver, int(proc["id"]))
+                    if self._browser_pid is not None:
+                        self._browser_identity = _process_identity(self._browser_pid)
                     return
         except Exception:  # pragma: no cover — CDP rarely fails
-            logger.debug("CDP browser PID capture failed", exc_info=True)
+            self._log_failure(logging.DEBUG, "CDP browser PID capture failed")
 
     def _ensure_browser(self) -> None:
         """Ensure a Playwright browser page is ready, installing Chromium if needed.
@@ -3025,10 +3406,14 @@ class WebUseTool:
             guest.Refused: The call is made for a guest this browser is
                 not for, or a guest's page was on an address a guest may
                 not open (:meth:`_leave_refused_page`).
+            RuntimeError: The interpreter's exit has closed the tool
+                (:meth:`close`): no browser is opened after it.
         """
         caller = user_context.current()
         if caller is not None and caller != self._guest:
             raise guest.Refused("this browser is another user's")
+        if self._exiting:
+            raise RuntimeError(_EXITING)
         if self._is_alive():
             if not self._live:
                 # What a hand-off kept for this browser, where a Stop cut
@@ -3066,7 +3451,7 @@ class WebUseTool:
                     p for p in self._context.pages if not p.is_closed() and p not in self._crashed
                 ]
             except Exception:  # pragma: no cover — context already dead
-                logger.debug("Exception caught", exc_info=True)
+                self._log_failure(logging.DEBUG, "Exception caught")
                 pages = []
             if self._attached_url is not None:
                 # The user's other tabs, never their browser's own UI.
@@ -3095,19 +3480,30 @@ class WebUseTool:
                 "close_browser() to return to the built-in Chromium."
             )
         atexit.unregister(self.close)
-        atexit.register(self.close)
+        atexit.register(self.close, True)
         self._close_browser_only()
 
         # A launch that shows no window never raises one, so there is no
         # focus to save and restore.
         prev_app = None if self._headless else _get_frontmost_app()
         try:
+            # Without a window anybody sees, Chrome's question before it
+            # opens a desktop application's link would block the page.
+            # Before the driver starts: the sandbox of a guest's driver
+            # reads the folder of the stand-in, which is made here.
+            sandboxed_env = self._browser_env()
+            with user_context.use(self._guest):  # a guest's folder is in the store
+                env = web_stealth.external_app_guard(
+                    unattended=self._headless,
+                    shim_dir=self._shim_dir(),
+                    path=sandboxed_env.get("PATH"),
+                )
             launcher = self._ensure_playwright().chromium
             # "No window" is implemented as a headed Chromium on a private
             # Xvfb display when one can be started: headless mode is the
             # first thing bot-protection scripts detect.  Real headless
             # is the fallback (macOS, Windows, Linux without Xvfb).
-            with user_context.use(self._guest):  # a guest has a display of their own
+            with user_context.use(self._guest):  # a guest has no display
                 display = web_stealth.virtual_display() if self._headless else None
             self._chromium_headless = self._headless and display is None
             self._user_agent_relearned = False
@@ -3136,11 +3532,6 @@ class WebUseTool:
                     "--ignore-gpu-blocklist",
                 ],
             }
-            # Without a window anybody sees, Chrome's question before it
-            # opens a desktop application's link would block the page.
-            env = web_stealth.external_app_guard(
-                unattended=self._headless, shim_dir=machine_home() / web_stealth.SHIM_DIR_NAME
-            )
             if display is not None:
                 env["DISPLAY"] = display
             # A server's UTC clock next to its address's region is a tell:
@@ -3149,10 +3540,10 @@ class WebUseTool:
             if zone is not None:
                 env["TZ"] = zone
             if self._guest is not None:
-                kwargs["args"] += _guard_proxy_switches()
+                kwargs["args"] += [*_guard_proxy_switches(), *_SANDBOXED_SWITCHES]
                 # Always named: left out, it is the driver's, whose temp
                 # folder is too deep in the store for Chromium's sockets.
-                kwargs["env"] = {**self._helper_env(), **env}
+                kwargs["env"] = {**sandboxed_env, **_SANDBOXED_ENV, **env}
             elif env:
                 kwargs["env"] = {**child_environ(), **env}
             # Real headless mode reports ``HeadlessChrome``; the headed
@@ -3162,6 +3553,10 @@ class WebUseTool:
             if switch is not None:
                 kwargs["args"].append(switch)
 
+            if self._exiting:
+                # The exit's close ran while the driver was starting: no
+                # browser is asked for.
+                raise RuntimeError(_EXITING)
             try:
                 self._launch_browser(launcher, kwargs)
             except Exception as exc:  # pragma: no cover – Chromium pre-installed in CI
@@ -3185,11 +3580,22 @@ class WebUseTool:
                 self._close_browser_only()
                 _install_chromium()
                 self._launch_browser(launcher, kwargs)
+            if self._exiting:
+                # The exit's close ran while this launch was under way and
+                # found no browser to close yet.
+                raise RuntimeError(_EXITING)
             # The tool's own session first: what a live tab of its own
             # carried was read after it.
             self._resume_parked_session()
             self._resume_stranded_session()
         except Exception:  # pragma: no cover — Playwright init failure
+            if self._exiting:
+                # No attempt follows the exit's close: what this one made
+                # since (a browser, the driver, an ephemeral profile) goes,
+                # also where the launch failed on the driver that close
+                # stopped.
+                self.close()
+                raise RuntimeError(_EXITING) from None
             # Only the half-launched browser goes; the driver, the atexit
             # hook and an ephemeral profile stay for the next attempt.
             self._close_browser_only()
@@ -3212,7 +3618,7 @@ class WebUseTool:
             try:
                 (Path(profile_dir) / name).unlink(missing_ok=True)
             except OSError:  # pragma: no cover — race with another launch
-                logger.debug("Exception caught", exc_info=True)
+                self._log_failure(logging.DEBUG, "Exception caught")
 
     def _resolve_user_data_dir(self, held: ExitStack) -> str | None:
         """Return a profile directory not locked by another Chromium process.
@@ -3249,7 +3655,8 @@ class WebUseTool:
             return None
         if self._ephemeral:
             return self.user_data_dir
-        chosen = None if _profile_lock_state(self.user_data_dir)[1] else self.user_data_dir
+        in_use = self._profile_state(self.user_data_dir)[1]
+        chosen = None if in_use else self.user_data_dir
         for i in range(1, 100):
             candidate = f"{self.user_data_dir}_{i}"
             if chosen is not None and not os.path.lexists(candidate):
@@ -3260,15 +3667,43 @@ class WebUseTool:
                     if not mine.enter_context(lock):
                         continue
                 except OSError:  # it leads where no lock file can be made
-                    logger.debug("Cannot lock the profile variant %s", candidate, exc_info=True)
+                    self._log_failure(
+                        logging.DEBUG, "Cannot lock the profile variant %s", self._logged(candidate)
+                    )
                     continue
-                pid, in_use = _profile_lock_state(candidate)
+                pid, in_use = self._profile_state(candidate)
                 if pid is not None and not in_use:
-                    _rmtree_logged(candidate)
+                    self._rmtree_logged(candidate)
                 if chosen is None and not in_use:
                     chosen = candidate
                     held.enter_context(mine.pop_all())
         return chosen
+
+    def _profile_state(self, profile: str) -> tuple[int | None, bool]:
+        """:func:`_profile_lock_state` of *profile*, asked as the user of this tool."""
+        with user_context.use(self._guest):
+            return _profile_lock_state(profile, self._tmp_dir)
+
+    def _rmtree_logged(self, path: str, wait: float = 0.0) -> None:
+        """Remove the profile *path* recursively, logging a WARNING if it survives.
+
+        Args:
+            path: Directory to delete.
+            wait: Seconds its files may stay in use on Windows
+                (:func:`_rmtree_when_free`): the profile of a browser
+                that was ended just before.
+        """
+        try:
+            _rmtree_when_free(path, wait)
+        except FileNotFoundError:
+            return
+        except OSError:  # pragma: no cover — permissions/filesystem races
+            # The error names a file of the profile, some of which are named for a site.
+            self._log_failure(
+                logging.WARNING, "Failed to remove profile directory %s", self._logged(path)
+            )
+        if os.path.exists(path):  # pragma: no cover — partial deletion is rare
+            logger.warning("Profile directory %s still exists after removal", self._logged(path))
 
     @contextmanager
     def _profile_lock(self) -> Iterator[None]:
@@ -3341,6 +3776,7 @@ class WebUseTool:
             if effective_dir:
                 Path(effective_dir).mkdir(parents=True, exist_ok=True)
                 self._clean_singleton_locks(effective_dir)
+                launcher = self._driver_for(effective_dir, launcher)
                 launch = partial(
                     launcher.launch_persistent_context,
                     effective_dir,
@@ -3352,6 +3788,7 @@ class WebUseTool:
                 self._capture_browser_pid()
                 page = self._context.pages[0] if self._context.pages else self._new_page()
             else:
+                launcher = self._driver_for("", launcher)
                 launch = partial(launcher.launch, **kwargs, timeout=_LAUNCH_TIMEOUT_MS)
                 self._browser = self._driver_call(launch, _LAUNCH_TIMEOUT_MS, "Browser launch")
                 self._capture_browser_pid()
@@ -3393,7 +3830,7 @@ class WebUseTool:
         try:
             self._read_page(self._page, "() => [document.readyState]")
         except Exception:  # pragma: no cover — a fresh blank page rarely fails to answer
-            logger.debug("Could not settle the fresh browser window", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not settle the fresh browser window")
 
     def _reconcile_headless_user_agent(self, launcher: Any, kwargs: dict[str, Any]) -> None:
         """Relaunch a real-headless browser so it reports its headed user agent.
@@ -3443,7 +3880,7 @@ class WebUseTool:
             # bare ``evaluate`` with no timeout.
             user_agent = str(self._read_page(self._page, "() => [navigator.userAgent]")[0])
         except Exception:  # pragma: no cover — evaluate on a fresh page rarely fails
-            logger.debug("Could not read the headless user agent", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not read the headless user agent")
             return
         headed = web_stealth.headed_user_agent(user_agent)
         if headed is None:
@@ -3462,11 +3899,10 @@ class WebUseTool:
                 browser = self._context.browser
             return None if browser is None else str(browser.version)
         except Exception:  # pragma: no cover — driver-side failure only
-            logger.debug("Could not read the browser version", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not read the browser version")
             return None
 
-    @staticmethod
-    def _page_title(page: Any) -> str:
+    def _page_title(self, page: Any) -> str:
         """Return *page*'s title without hanging on an unresponsive renderer.
 
         Playwright's ``Page.title()`` accepts no timeout: it waits for the
@@ -3492,10 +3928,9 @@ class WebUseTool:
         bounded error (its loop never exits); ``close_browser()`` is the
         agent's escape hatch, exactly as for any other wedged page.
         """
-        return str(WebUseTool._read_page(page, "() => [document.title]")[0])
+        return str(self._read_page(page, "() => [document.title]")[0])
 
-    @staticmethod
-    def _read_page(page: Any, expression: str, arg: Any = None) -> Any:
+    def _read_page(self, page: Any, expression: str, arg: Any = None) -> Any:
         """Evaluate *expression* (a function returning a non-empty list) on *page*.
 
         ``wait_for_function`` (not ``evaluate``) bounds the read (see
@@ -3517,7 +3952,7 @@ class WebUseTool:
         between) would hang it forever.  It runs under what is left of
         the read's deadline (never less than :data:`_CDP_CALL_TIMEOUT_SECS`)
         through :func:`_cdp_call`, and the handle it leaves in the driver
-        is released with the same bound (:func:`_dispose_handle`).
+        is released with the same bound (:meth:`_dispose_handle`).
 
         Args:
             page: The Playwright page to read.
@@ -3538,7 +3973,7 @@ class WebUseTool:
                 try:
                     return _cdp_call(
                         page,
-                        handle.json_value(),
+                        handle.json_value,
                         timeout_secs=max(deadline - time.monotonic(), _CDP_CALL_TIMEOUT_SECS),
                     )
                 except TimeoutError:
@@ -3547,7 +3982,7 @@ class WebUseTool:
                         "over its answer (a getter that never returns?)"
                     ) from None
                 finally:
-                    _dispose_handle(page, handle)
+                    self._dispose_handle(page, handle)
             except web_stealth.playwright_api().Error as exc:
                 # A page that keeps navigating surfaces its error like any other.
                 if (
@@ -3555,11 +3990,32 @@ class WebUseTool:
                     or attempt == _PAGE_READ_NAVIGATIONS
                 ):
                     raise
-                logger.debug(
-                    "page navigated under the read; reading the new document", exc_info=True
+                self._log_failure(
+                    logging.DEBUG, "page navigated under the read; reading the new document"
                 )
                 page.wait_for_load_state("domcontentloaded", timeout=_PAGE_READ_TIMEOUT_MS)
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _dispose_handle(self, page: Any, handle: Any) -> None:
+        """Release the temporary ``JSHandle`` *handle* of a page read, with a deadline.
+
+        ``wait_for_function`` returns a handle that ``json_value()`` leaves
+        registered in the driver's connection, where Python's garbage
+        collector never reaches it: every title, tree, viewport, challenge
+        or liveness read would otherwise keep one for the life of the page.
+        The release is a renderer round trip of its own, so it runs through
+        :func:`_cdp_call`; a page whose context is gone or whose renderer
+        no longer answers fails or times it out, which is logged and
+        ignored (the handle dies with the page).
+
+        Args:
+            page: The sync Playwright page the handle belongs to.
+            handle: The ``_impl`` ``JSHandle`` to release.
+        """
+        try:
+            _cdp_call(page, handle.dispose)
+        except Exception:  # noqa: BLE001 - context gone, renderer wedged, driver dead
+            self._log_failure(logging.DEBUG, "Could not release a page-read handle")
 
     def _require_responsive_renderer(self) -> None:
         """Raise ``TimeoutError`` unless the page's renderer answers promptly.
@@ -3575,7 +4031,7 @@ class WebUseTool:
         :meth:`_input_hang_watchdog`.
         """
         handle = _wait_for_function(self._page, "() => 1", None, _PAGE_READ_TIMEOUT_MS)
-        _dispose_handle(self._page, handle)
+        self._dispose_handle(self._page, handle)
 
     def _input_hang_watchdog(
         self, operation: Callable[[], Any], deadline_secs: float = _INPUT_WATCHDOG_SECS
@@ -3645,8 +4101,8 @@ class WebUseTool:
             pid, identity = self._browser_pid, self._browser_identity
             timer = _Watchdog(
                 deadline_secs,
-                _watchdog_kill,
-                args=(pid, identity, "Raw browser input", deadline_secs),
+                _watchdog_kill_as,
+                args=(self._guest, pid, identity, "Raw browser input", deadline_secs),
             )
         return _under_timer(timer, guarded)
 
@@ -3716,12 +4172,15 @@ class WebUseTool:
         the transport had kept the driver it spawned
         (:func:`_keep_spawned_driver`).
 
-        The driver is a helper of the daemon whoever the browser is for
-        (:func:`kiss.core.guest.helper`).  A guest's gets none of the
-        machine's API keys, and its temp folder is one of the guest's
-        store (:func:`web_stealth.start_driver`): what it makes there
-        itself (the files of downloads, the profile of a launch that
-        found every profile busy) stays with the guest's profiles.
+        A guest's driver is no helper of the daemon
+        (:func:`kiss.core.guest.helper`): the pages its browser opens
+        are the guest's choice, so it starts inside the guest's sandbox
+        (:meth:`_driver_command`), and the Chromium it launches with
+        it.  It gets none of the machine's API keys, and its temp
+        folder is one of the guest's store
+        (:func:`web_stealth.start_driver`): what it makes there itself
+        (the files of downloads, the profile of a launch that found
+        every profile busy) stays with the guest's profiles.
         """
         manager = web_stealth.playwright_api().sync_playwright()
         # Until the handshake there is no Playwright object: the driver's
@@ -3733,20 +4192,125 @@ class WebUseTool:
         start = partial(call_without_injection, manager.start)
         if self._tmp_dir is not None:
             os.makedirs(self._tmp_dir, mode=0o700, exist_ok=True)
-            env = {**self._helper_env(), **dict.fromkeys(("TMPDIR", "TMP", "TEMP"), self._tmp_dir)}
-            start = partial(web_stealth.start_driver, start, env)
+            if self._sandbox_profile is None:
+                # The profile the first launch opens unless another browser has it.
+                named = not self._ephemeral and self.user_data_dir
+                self._sandbox_profile = named or ""
+            start = partial(web_stealth.start_driver, start, {}, self._driver_command)
         try:
-            with user_context.use(self._guest), guest.helper():
+            with user_context.use(self._guest):
                 self._playwright = _under_timer(timer, start)
         except BaseException:
             _end_start(starting)
             raise
+        finally:
+            self._sandbox_folder = self._started_for()
         return self._playwright
 
-    def _helper_env(self) -> dict[str, str]:
-        """The environment of a process started for this browser's user (the driver, Chromium)."""
+    def _started_for(self) -> tuple[int, int] | None:
+        """Let go of the folder held for a driver's start; return which folder its sandbox has.
+
+        The launcher looked for the profile folder by its name after
+        the folder was held (:meth:`_driver_command`).  While it is held
+        no folder made later has its number, so a name that leads to
+        it now leads to the held folder itself, and did when the
+        launcher looked: a deleted folder does not come back, and
+        nothing renames a profile folder away and back.  The sandbox
+        has it then.  A name that leads elsewhere, or nowhere, tells
+        that the folder was deleted meanwhile (the launch of another
+        browser clears away the profile a dead one left): the sandbox
+        may have none.
+
+        Returns:
+            What tells the folder (:func:`_folder_identity`); ``None``
+            when none was held or it is not known what the sandbox has.
+        """
+        held, self._starting_folder = self._starting_folder, None
+        if held is None:
+            return None
+        try:
+            status = os.fstat(held)
+            folder = status.st_dev, status.st_ino
+            return folder if _folder_identity(self._sandbox_profile or "") == folder else None
+        finally:
+            os.close(held)
+
+    def _driver_command(
+        self, argv: list[str], env: dict[str, str]
+    ) -> tuple[list[str], dict[str, str], str | None]:
+        """How a guest's driver is started: inside the guest's sandbox.
+
+        The sandbox writes the browser's temp folder and one profile
+        folder (:attr:`_sandbox_profile`), reads the folder of the
+        ``xdg-settings`` stand-in, and holds whatever the driver starts
+        (:func:`kiss.core.guest.browser_command`).
+
+        Args:
+            argv: The command the package starts its driver with.
+            env: What the package adds to the driver's environment.
+
+        Returns:
+            The command, the environment and the folder to start it in.
+        """
+        write = [folder for folder in (self._tmp_dir, self._sandbox_profile) if folder]
         with user_context.use(self._guest):
-            return guest.helper_env()
+            command = guest.browser_command(argv, env, write, [str(self._shim_dir())])
+        # The launcher finds the profile folder by its name a moment from now.
+        self._starting_folder = _hold_folder(self._sandbox_profile or "")
+        return command
+
+    def _driver_for(self, profile: str, launcher: Any) -> Any:
+        """Return the launcher of a driver whose browser can open *profile*.
+
+        That is *launcher* for the owner.  The sandbox of a guest's
+        driver writes the folders that were named when it started, and
+        a launch picks its profile later: the one of the tool, or a
+        numbered sibling when another browser has that one.  A driver
+        that was started for another folder is stopped and one started
+        for *profile*: for another name, for a folder that has been
+        deleted since and made again at its name (the sibling a
+        browser that died left behind), which the sandbox does not
+        know, and when it is not known which folder the sandbox has
+        (:meth:`_started_for`).  A launch that found every profile
+        busy has a throwaway profile in the temp folder: its driver
+        writes that folder alone, not the profile another browser has
+        open.
+
+        Args:
+            profile: The profile folder of the launch; ``""`` for none.
+            launcher: The ``chromium`` of the running driver.
+
+        Returns:
+            The ``chromium`` to launch with.
+        """
+        if self._guest is None or self._ephemeral:
+            return launcher
+        known = self._sandbox_folder
+        if profile == self._sandbox_profile and (
+            not profile or (known is not None and known == _folder_identity(profile))
+        ):
+            return launcher
+        _stop_playwright(self._playwright)
+        self._playwright = None
+        self._sandbox_profile = profile
+        return self._start_playwright().chromium
+
+    def _browser_env(self) -> dict[str, str]:
+        """The environment a guest's Chromium starts with; empty for the owner's own."""
+        if self._tmp_dir is None:
+            return {}
+        with user_context.use(self._guest):
+            return guest.browser_env(self._tmp_dir)
+
+    def _shim_dir(self) -> Path:
+        """Where the ``xdg-settings`` stand-in of this browser is kept.
+
+        The owner's in the machine home.  A guest's in the guest's
+        store, beside the browser's temp folder: the browser's sandbox
+        reads the folder and cannot write it.
+        """
+        home = Path(self._tmp_dir).parent if self._tmp_dir is not None else machine_home()
+        return home / web_stealth.SHIM_DIR_NAME
 
     def _driver_call(self, call: Callable[[], Any], timeout_ms: float, operation: str) -> Any:
         """Run *call*, a request to the driver, ended on this side if the driver stalls.
@@ -3882,7 +4446,7 @@ class WebUseTool:
             which does not.
         """
         try:
-            _cdp_call(self._page, self._page.mouse._impl_obj.move(x, y, steps=steps))
+            _cdp_call(self._page, partial(self._page.mouse._impl_obj.move, x, y, steps=steps))
             return True
         except TimeoutError:
             pass
@@ -3931,7 +4495,7 @@ class WebUseTool:
             # A navigation in flight (e.g. a site's client-side redirect
             # right after load) destroys the element's context mid-glide;
             # Playwright's plain click below retries through that.
-            logger.debug("pointer glide failed; falling back to plain click", exc_info=True)
+            self._log_failure(logging.DEBUG, "pointer glide failed; falling back to plain click")
             position = None
         if position is not None:
             try:
@@ -3941,7 +4505,7 @@ class WebUseTool:
                 if hover_only:
                     return
             except api.TimeoutError:
-                logger.debug("point not hittable; falling back to centre click", exc_info=True)
+                self._log_failure(logging.DEBUG, "point not hittable; falling back to centre click")
                 position = None
         if hover_only:
             action = partial(locator.hover, timeout=_ACTION_TIMEOUT_MS)
@@ -3991,7 +4555,11 @@ class WebUseTool:
         self._input_hang_watchdog(lambda: self._move_mouse_to(x, y))
 
     def _challenge_vendor(self) -> str | None:
-        """Return the bot-protection vendor whose interstitial is showing, if any.
+        """Return the bot-protection vendor whose interstitial is showing, if any."""
+        return self._challenge_snapshot()[1]
+
+    def _challenge_snapshot(self) -> tuple[str, str | None]:
+        """Return the page's title and the vendor of the interstitial showing, from one read.
 
         The title, the head of the body text and the page's script URLs
         (AWS WAF's blank interstitial is known by its script alone) go to
@@ -4002,7 +4570,7 @@ class WebUseTool:
             "() => [document.title, document.body ? document.body.innerText.slice(0, 1500) : '',"
             " Array.from(document.scripts, s => s.src).filter(Boolean).join(' ').slice(0, 4000)]",
         )
-        return web_stealth.challenge_vendor(str(title), str(body_head), str(scripts))
+        return str(title), web_stealth.challenge_vendor(str(title), str(body_head), str(scripts))
 
     def _frame_checkbox(self, frame_url_part: str) -> dict[str, float] | None:
         """Return the box of the checkbox in the widget frame whose URL contains *frame_url_part*.
@@ -4028,7 +4596,7 @@ class WebUseTool:
             )
         except web_stealth.playwright_api().Error:
             # Still in the spinner phase, or the frame is being replaced.
-            logger.debug("Turnstile checkbox not ready", exc_info=True)
+            self._log_failure(logging.DEBUG, "Turnstile checkbox not ready")
             return None
         # ``None`` when rendered but hidden: the widget is still spinning.
         return box or None
@@ -4069,10 +4637,12 @@ class WebUseTool:
             boxes = self._read_page(self._page, web_stealth.PRESS_AND_HOLD_BOX_JS)
             if not boxes:
                 return None
-            # Frame-owner box reads carry no protocol timeout, as raw input.
-            button: dict[str, float] | None = self._input_hang_watchdog(
-                lambda: web_stealth.press_and_hold_box(self._page, boxes[0])
-            )
+            # Frame-owner box reads carry no protocol timeout, as raw input.  A frame
+            # that cannot be read is logged: as the user of this tool.
+            with user_context.use(self._guest):
+                button: dict[str, float] | None = self._input_hang_watchdog(
+                    lambda: web_stealth.press_and_hold_box(self._page, boxes[0])
+                )
             return button
         return None
 
@@ -4105,12 +4675,16 @@ class WebUseTool:
         ended like any page that hangs raw input
         (:meth:`_input_hang_watchdog`).  A failure (the page closed, the
         watchdog ended it) is logged and ignored: the caller re-raises
-        what cut the press short.
+        what cut the press short.  A Stop that ended Playwright's loop
+        leaves nothing to release: the next call discards the driver
+        and its browser (:func:`_driver_is_dead`).
         """
+        if _driver_is_dead(self._playwright):
+            return
         try:
             self._input_hang_watchdog(self._page.mouse.up, _CDP_CALL_TIMEOUT_SECS)
         except Exception:  # noqa: BLE001 - the page closed, or the watchdog ended it
-            logger.debug("Could not release the mouse button", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not release the mouse button")
 
     def _bar_full(self, vendor: str) -> Callable[[], bool] | None:
         """Return what tells, while *vendor*'s widget is held, that it has had enough.
@@ -4125,18 +4699,21 @@ class WebUseTool:
         Returns:
             The check :meth:`_press_at` asks once the drawn hold is over,
             or ``None`` when the hold is its drawn length whatever the
-            widget shows.
+            widget shows.  The check reads the widget's frame as the
+            user of this tool, whatever thread asks it.
         """
         if vendor != web_stealth.PERIMETERX_CHECK:
             return None
         boxes = self._read_page(self._page, web_stealth.PRESS_AND_HOLD_BOX_JS)
         if not boxes:
             return None
-        # Frame-owner box reads carry no protocol timeout, as raw input.
-        full: Callable[[], bool] | None = self._input_hang_watchdog(
-            lambda: web_stealth.press_and_hold_full(self._page, boxes[0])
-        )
-        return full
+        # Frame-owner box reads carry no protocol timeout, as raw input.  A frame that
+        # cannot be read is logged, now and by the check: as the user of this tool.
+        with user_context.use(self._guest):
+            full: Callable[[], bool] | None = self._input_hang_watchdog(
+                lambda: web_stealth.press_and_hold_full(self._page, boxes[0])
+            )
+        return None if full is None else partial(user_context.run_in, self._guest, full)
 
     def _press_at(
         self, box: dict[str, float], hold_secs: float, full: Callable[[], bool] | None = None
@@ -4195,7 +4772,9 @@ class WebUseTool:
                 raise
 
         self._input_hang_watchdog(hold, _INPUT_WATCHDOG_SECS + hold_secs + extra_secs)
-        logger.info("pressed the challenge widget for %.1fs on %s", held_secs, self._page.url)
+        logger.info(
+            "pressed the challenge widget for %.1fs on %s", held_secs, self._logged(self._page.url)
+        )
 
     def _start_over(self, vendor: str, url: str) -> str | None:
         """Open *url* again as a visitor *vendor* has not rated yet; return what shows then.
@@ -4243,7 +4822,9 @@ class WebUseTool:
                     "Forgetting the check's cookies",
                 )
             except Exception:  # noqa: BLE001 — nothing to start over from: the check stays
-                logger.info("Could not forget the check's rating on %s", host, exc_info=True)
+                self._log_failure(
+                    logging.INFO, "Could not forget the check's rating on %s", self._logged(host)
+                )
                 break
             rated = loaded = False
             try:
@@ -4255,7 +4836,7 @@ class WebUseTool:
                     self._pause(random.randint(500, 900))
                 loaded = True
             except Exception:  # noqa: BLE001 — the wanted page is opened again all the same
-                logger.info("Front page %s did not load", front, exc_info=True)
+                self._log_failure(logging.INFO, "Front page %s did not load", self._logged(front))
                 rated = False
             for last in (loaded, True):
                 try:
@@ -4267,11 +4848,18 @@ class WebUseTool:
                     # navigation, which is then tried once more.
                     if last:
                         raise
-                    logger.debug("Reopening %s was interrupted; retrying", url, exc_info=True)
+                    self._log_failure(
+                        logging.DEBUG, "Reopening %s was interrupted; retrying", self._logged(url)
+                    )
                     self._pause(500)
             self._wait_for_stable()
             showing = self._challenge_vendor()
-            logger.info("started over at %s for %s: %s", front, url, showing or "content")
+            logger.info(
+                "started over at %s for %s: %s",
+                self._logged(front),
+                self._logged(url),
+                showing or "content",
+            )
             if showing != web_stealth.PERIMETERX_CHECK or not rated:
                 break
         return showing
@@ -4292,9 +4880,13 @@ class WebUseTool:
         token challenge, then its CAPTCHA puzzle) gets that page's own,
         possibly shorter, wait from then on, and a widget that answers
         the press with a puzzle (:meth:`_puzzle_open`) ends the wait.
-        Presses are counted per vendor for the whole wait
-        (:func:`web_stealth.widget_presses`), so two pages that keep
-        handing over to each other run out of them.  A
+        Presses are counted per vendor (:func:`web_stealth.widget_presses`)
+        from one request of the tool's to the next, so two pages that
+        keep handing over to each other run out of them.  The tool asks
+        again only for Cloudflare's block page, while its script is
+        given a clearance not tried on it (:meth:`_reopen_cleared`, a
+        bounded number of times); what answers is waited on and pressed
+        as a new page.  A
         Google "unusual traffic" page is not waited on: it rates the
         network's IP, not the browser, so the same query is opened on
         Bing; a semanticscholar.org page kept behind AWS WAF's puzzle (the
@@ -4333,6 +4925,8 @@ class WebUseTool:
         deadline = time.monotonic() + wait_secs
         box_seen_at: float | None = None
         presses: Counter[str] = Counter()
+        clearances: set[str] = set()
+        blocked_again = 0
         while (
             vendor is not None and not vendor.startswith("Google") and time.monotonic() < deadline
         ):
@@ -4369,21 +4963,34 @@ class WebUseTool:
                 # slower than the read's 10 s (worldwide.espacenet.com,
                 # 19 Dec 2026) is waited for like the challenge itself.
                 # A wedged page fails the tree read that follows anyway.
-                logger.info("no document to read on %s yet", self._page.url)
+                logger.info("no document to read on %s yet", self._logged(self._page.url))
                 continue
-            if vendor is not None and vendor != previous:
+            reopened = vendor == web_stealth.CLOUDFLARE_BLOCK and self._reopen_cleared(
+                clearances, blocked_again
+            )
+            if reopened:
+                # What answers is a page of its own: content, the challenge
+                # Cloudflare sets a browser it has a session for, or the
+                # block page once more.  Its box has not been pressed.
+                vendor = self._challenge_vendor()
+                blocked_again = blocked_again + 1 if vendor == web_stealth.CLOUDFLARE_BLOCK else 0
+                presses.clear()
+            if vendor is not None and (reopened or vendor != previous):
                 # One interstitial replaced by another's (AWS WAF's token
                 # challenge handing over to its puzzle): the new page
-                # gets its own wait from now, never more than was left.
+                # gets its own wait from now, never more than was left
+                # unless it was asked for.
                 wait_secs = web_stealth.challenge_wait_secs(vendor)
-                deadline = min(deadline, time.monotonic() + wait_secs)
+                deadline = time.monotonic() + wait_secs if reopened else min(
+                    deadline, time.monotonic() + wait_secs
+                )
                 # ... and its own widget: the presses spent on the previous
                 # page's box (Turnstile's, cleared into Stack Overflow's
                 # reCAPTCHA page) are not this page's, and a page that
-                # comes back gets none of its own back.
+                # comes back by itself gets none of its own back.
                 box_seen_at = None
             if vendor is not None and self._puzzle_open(vendor):
-                logger.info("the widget on %s opened a puzzle", self._page.url)
+                logger.info("the widget on %s opened a puzzle", self._logged(self._page.url))
                 break
         if vendor is None:
             self._wait_for_stable()
@@ -4415,7 +5022,12 @@ class WebUseTool:
                 if shown < 0:
                     raise ValueError("the answer is not Crossref's works list")
             except Exception as exc:  # noqa: BLE001 — best effort; the puzzle is reported then
-                logger.info("Crossref fallback for %s failed: %s", host, exc)
+                with user_context.use(self._guest):  # an error quotes what it was raised over
+                    logger.info(
+                        "Crossref fallback for %s failed: %s",
+                        self._logged(host),
+                        user_context.log_error(exc),
+                    )
                 # Back from Crossref's (error) page to the puzzle, whose tree
                 # carries the show_browser() way out.  A failed request's
                 # error page commits after ``goto`` raised, whatever
@@ -4437,7 +5049,7 @@ class WebUseTool:
                     if not attempt:
                         self._pause(500)
                 if back is not None:
-                    logger.info("Reopening %s failed: %s", puzzle_url, back)
+                    logger.info("Reopening %s failed: %s", self._logged(puzzle_url), back)
                     return (
                         f"Note: {host} answered with a bot-protection page ({vendor}) that did "
                         f"not clear within {waited}; Crossref (api.crossref.org) gave no answer "
@@ -4469,6 +5081,48 @@ class WebUseTool:
         if self._owners_tool("show_browser"):
             advice = _without_show_browser(advice)
         return f"Note: {host} answered with a bot-protection page ({vendor}){stayed}. {advice}"
+
+    def _reopen_cleared(self, tried: set[str], repeats: int) -> bool:
+        """Ask again for the page Cloudflare blocked, with a clearance not tried on it yet.
+
+        Cloudflare's block page never changes by itself, but its script
+        may have been given a clearance cookie with which the same
+        address is answered differently
+        (:func:`web_stealth.untried_clearance`).  The address is opened
+        again, not the page reloaded: the block page that follows a
+        solved challenge answers the form the challenge posted, and
+        medium.com's sign-in address answered that form sent once more
+        with HTTP 405.  A form the agent submitted is not sent again
+        either; the page is then what its address answers.  An address
+        with a ``#fragment`` is opened from a blank page, since opened
+        on itself it only scrolls.
+
+        Args:
+            tried: The clearances the page was asked for with already;
+                the one used now is added.
+            repeats: How many of the last of those requests, in a row,
+                the block page answered.
+
+        Returns:
+            Whether the page was asked for again.
+
+        Raises:
+            Exception: Opening the page again failed, as any navigation can.
+        """
+        url = self._page.url
+        cookies = self._driver_call(
+            partial(self._context.cookies, url), _ACTION_TIMEOUT_MS, "Reading cookies"
+        )
+        clearance = web_stealth.untried_clearance(cookies, tried, repeats)
+        if clearance is None:
+            return False
+        tried.add(clearance)
+        logger.info("asking again for %s with a new Cloudflare clearance", url)
+        if urlparse(url).fragment:
+            self._goto("about:blank")
+        self._goto_retrying_network_change(url)
+        self._wait_for_stable()
+        return True
 
     def _settled_tree(self, url: str | None = None) -> str:
         """The page's tree after a navigation, behind the ``Note:`` of a block that stayed.
@@ -4524,9 +5178,8 @@ class WebUseTool:
             timeout_ms: How long the page gets to answer.
         """
         body = self._page.locator("body")._impl_obj
-        return str(
-            _page_read(self._page, body.aria_snapshot(timeout=timeout_ms, mode="ai"), timeout_ms)
-        )
+        snapshot = partial(body.aria_snapshot, timeout=timeout_ms, mode="ai")
+        return str(_page_read(self._page, snapshot, timeout_ms))
 
     def _get_ax_tree(self) -> str:
         """The numbered accessibility tree of the current page.
@@ -4563,11 +5216,11 @@ class WebUseTool:
         try:
             self._page.wait_for_load_state("domcontentloaded", timeout=5000)
         except Exception:  # pragma: no cover — page load timeout is timing-dependent
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
         try:
             self._page.wait_for_load_state("networkidle", timeout=3000)
         except Exception:  # pragma: no cover — network idle timeout is timing-dependent
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
 
     def _check_for_new_tab(self) -> None:
         if self._context is None:
@@ -4616,7 +5269,7 @@ class WebUseTool:
             self._ensure_browser()
             return None
         except Exception as exc:
-            logger.warning("browser startup failed", exc_info=True)
+            self._log_failure(logging.WARNING, "browser startup failed")
             return f"Error {context}: {exc}"
 
     def go_to_url(self, url: str) -> str:
@@ -4638,7 +5291,9 @@ class WebUseTool:
                 self._wait_for_stable()
                 return f"{_HANDOFF_NOTE}\n\n{self._settled_tree()}"
         except Exception as e:
-            logger.warning("Could not take over the Browser tab of %s", url, exc_info=True)
+            self._log_failure(
+                logging.WARNING, "Could not take over the Browser tab of %s", self._logged(url)
+            )
             return f"Error navigating to {url}: {e}"
         return self._open_url(url)
 
@@ -4661,7 +5316,7 @@ class WebUseTool:
                         # The built-in TimeoutError is the serialization
                         # deadline of ``_read_page``, Playwright's the
                         # wait's.
-                        logger.debug("Exception caught", exc_info=True)
+                        self._log_failure(logging.DEBUG, "Exception caught")
                         title = "(unresponsive)"
                     lines.append(f"  [{i}] {title} - {page.url}{suffix}")
                 return "\n".join(lines)
@@ -4678,7 +5333,7 @@ class WebUseTool:
             self._wait_for_stable()
             return self._settled_tree(url)
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error navigating to {url}: {e}"
 
     def _goto_retrying_network_change(self, url: str) -> Any:
@@ -4705,7 +5360,7 @@ class WebUseTool:
                     or attempt == _NETWORK_CHANGE_ATTEMPTS - 1
                 ):
                     raise
-                logger.debug("Navigation aborted by a network change; retrying", exc_info=True)
+                self._log_failure(logging.DEBUG, "Navigation aborted by a network change; retrying")
                 time.sleep(1.0)
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -4738,7 +5393,7 @@ class WebUseTool:
             self._adopt_new_tab(pages_before)
             return self._settled_tree()
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error clicking element {element_id}: {e}"
 
     def type_text(self, element_id: int, text: str, press_enter: bool = False) -> str:
@@ -4783,7 +5438,7 @@ class WebUseTool:
                 return self._settled_tree()
             return self._get_ax_tree()
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error typing into element {element_id}: {e}"
 
     def press_key(self, key: str) -> str:
@@ -4808,7 +5463,7 @@ class WebUseTool:
             self._adopt_new_tab(pages_before)
             return self._settled_tree()
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error pressing key '{key}': {e}"
 
     def scroll(self, direction: str = "down", amount: int = 3) -> str:
@@ -4857,7 +5512,7 @@ class WebUseTool:
             self._pause(300)
             return self._get_ax_tree()
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error scrolling {direction}: {e}"
 
     def screenshot(self, file_path: str = "screenshot.png", description: str = "") -> str:
@@ -4900,7 +5555,7 @@ class WebUseTool:
             )
             return f"Screenshot saved to {path}"
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error taking screenshot: {e}"
 
     def _save_guest_screenshot(self, path: Path) -> str:
@@ -4954,13 +5609,13 @@ class WebUseTool:
                 url = self._page.url
                 body = _page_read(
                     self._page,
-                    self._page._impl_obj.inner_text("body", timeout=_PAGE_READ_TIMEOUT_MS),
+                    partial(self._page._impl_obj.inner_text, "body", timeout=_PAGE_READ_TIMEOUT_MS),
                     _PAGE_READ_TIMEOUT_MS,
                 )
                 return f"Page: {title}\nURL: {url}\n\n{body}"
             return self._get_ax_tree()
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error getting page content: {e}"
 
     def evaluate_script(self, script: str) -> str:
@@ -4992,7 +5647,7 @@ class WebUseTool:
         try:
             session = self._page_session(self._page)
         except Exception:  # noqa: BLE001 - the browser did not answer the attach
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return "Error evaluating script: no CDP session for the current page."
         # One-shot evaluation over the page's CDP session: unlike
         # wait_for_function it is never re-armed in a new document, so a
@@ -5013,7 +5668,8 @@ class WebUseTool:
         try:
             reply = _cdp_call(
                 self._page,
-                session.send(
+                partial(
+                    session.send,
                     "Runtime.evaluate",
                     {
                         "expression": expression,
@@ -5025,7 +5681,7 @@ class WebUseTool:
                 timeout_secs=_PAGE_READ_TIMEOUT_MS / 1000 + _CDP_CALL_TIMEOUT_SECS,
             )
         except Exception as e:  # protocol errors (cyclic results), timeouts, dead pages
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error evaluating script: {e}"
         details = reply.get("exceptionDetails")
         if details is not None:
@@ -5083,7 +5739,7 @@ class WebUseTool:
                 lines.append(f"[{entry['level']}] {entry['text']}{where}")
             return "\n".join(lines)
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error listing console messages: {e}"
 
     def list_network_requests(self, url_filter: str = "", clear: bool = False) -> str:
@@ -5138,7 +5794,7 @@ class WebUseTool:
                 lines.append(f"{entry['method']} {status} {entry['url']} ({entry['type']})")
             return "\n".join(lines)
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error listing network requests: {e}"
 
     def wait_for(self, text: str, timeout: float = 15.0, disappear: bool = False) -> str:
@@ -5451,13 +6107,13 @@ class WebUseTool:
         )
         try:
             handle = _wait_for_function(self._page, predicate, [text, disappear], timeout * 1000)
-            _dispose_handle(self._page, handle)
+            self._dispose_handle(self._page, handle)
             return self._get_ax_tree()
         except web_stealth.playwright_api().TimeoutError:
             verb = "disappear" if disappear else "appear"
             return f"Timed out after {timeout:g}s waiting for text {text!r} to {verb}."
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             return f"Error waiting for text {text!r}: {e}"
 
     def attach_to_chrome(self, cdp_url: str = "http://localhost:9222") -> str:
@@ -5526,7 +6182,7 @@ class WebUseTool:
                 "Attaching to Chrome",
             )
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             self._unmirror_tabs()
             return f"Error attaching to Chrome at {cdp_url}: {e}"
         try:
@@ -5539,11 +6195,11 @@ class WebUseTool:
             if not pages:
                 raise RuntimeError("no open tabs found")
         except Exception as e:
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             try:
-                _cdp_call(browser, browser._impl_obj.close())
+                _cdp_call(browser, browser._impl_obj.close)
             except Exception:  # noqa: BLE001 - already gone
-                logger.debug("Exception caught", exc_info=True)
+                self._log_failure(logging.DEBUG, "Exception caught")
             self._unmirror_tabs()
             return f"Error attaching to Chrome at {cdp_url}: {e}"
         # Marked as the user's before the tool holds anything of it: no
@@ -5564,7 +6220,7 @@ class WebUseTool:
             self._unmirror_tabs(keep=pages[-1])
             return self._get_ax_tree()
         except Exception as e:  # a tab that cannot be adopted or read (wedged, no <body>)
-            logger.debug("Exception caught", exc_info=True)
+            self._log_failure(logging.DEBUG, "Exception caught")
             self._close_browser_only()
             return f"Error attaching to Chrome at {cdp_url}: {e}"
 
@@ -5621,15 +6277,26 @@ class WebUseTool:
             return f"Error: only an http(s) URL can be opened for the user, not {url!r}."
         return browser_handoff.browser_handoff_note(url, browser_handoff.open_for_user(url))
 
-    def close(self) -> str:
+    def close(self, exiting: bool = False) -> str:
         """Close the browser and release resources. Call when done with the session or before exit.
 
         A page shown in the Browser tab stays open there for the user;
         only this tool's connection to it is dropped.  A tab taken over
         from a sign-in hand-off is closed: no agent can take it again.
 
+        The next call of a tool launches a browser again, unless the
+        interpreter's exit ran this close (the tool's ``atexit`` hook
+        passes *exiting*).  A step still under way on another thread
+        then opens none (:meth:`_ensure_browser`): no hook is left to
+        close it or to delete its throwaway profile.
+
+        Args:
+            exiting: Whether the interpreter is exiting.
+
         Returns:
             "Browser closed." (always, even if nothing was open)."""
+        if exiting:
+            self._exiting = True
         self._close_browser_only(keep_live_tab=True)
         self._stranded_session = self._parked_session = None
         if self._playwright:
@@ -5637,7 +6304,7 @@ class WebUseTool:
         self._playwright = None
         atexit.unregister(self.close)
         if self._ephemeral_dir:
-            _rmtree_logged(self._ephemeral_dir)
+            self._rmtree_logged(self._ephemeral_dir, _PROFILE_FREE_SECS)
         return "Browser closed."
 
     def close_browser(self) -> str:
@@ -5783,7 +6450,7 @@ class WebUseTool:
             try:
                 self._goto(session.url)
             except Exception:  # noqa: BLE001 - unreachable right now
-                logger.debug("Could not reopen the page of a failed switch", exc_info=True)
+                self._log_failure(logging.DEBUG, "Could not reopen the page of a failed switch")
         self._stranded_session = None
 
     def _resume_parked_session(self) -> None:
@@ -5812,7 +6479,9 @@ class WebUseTool:
                 try:
                     self._goto(session.url)
                 except Exception:  # noqa: BLE001 - the page may be gone by now
-                    logger.debug("Could not reopen the page left for a hand-off", exc_info=True)
+                    self._log_failure(
+                        logging.DEBUG, "Could not reopen the page left for a hand-off"
+                    )
             self._parked_session = None
         finally:
             self._carried_cookies, self._carried_storage = carried
@@ -5852,16 +6521,16 @@ class WebUseTool:
             # Bounded like the liveness probe: the Browser tab's browser
             # may have stopped answering (the caller's probe counts a
             # silent one as alive).
-            session.cookies = _cdp_call(self._context, self._context._impl_obj.cookies())
+            session.cookies = _cdp_call(self._context, self._context._impl_obj.cookies)
         except Exception:  # noqa: BLE001 - closed under the switch, or not answering
-            logger.debug("Could not read cookies before relaunch", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not read cookies before relaunch")
         if url:
             try:
                 session.origin, session.local_storage = self._read_page(
                     self._page, "() => [location.origin, Object.entries(localStorage)]"
                 )
             except Exception:  # noqa: BLE001 - opaque origin (data:) or a stuck page
-                logger.debug("Could not read localStorage before relaunch", exc_info=True)
+                self._log_failure(logging.DEBUG, "Could not read localStorage before relaunch")
         return session
 
     def _restore_session(self, session: _Session | None) -> None:
@@ -5892,15 +6561,19 @@ class WebUseTool:
                     try:
                         self._delete_cookie(cookie)
                     except Exception:  # noqa: BLE001 - the page's CDP session did not answer
-                        logger.debug("Could not drop a dead cookie after relaunch", exc_info=True)
+                        self._log_failure(
+                            logging.DEBUG, "Could not drop a dead cookie after relaunch"
+                        )
         self._carried_cookies = []
         if session.cookies:
             try:
                 # Bounded like the capture: the Browser tab's browser may
                 # stop answering right after it opened the tab.
-                _cdp_call(self._context, self._context._impl_obj.add_cookies(session.cookies))
+                _cdp_call(
+                    self._context, partial(self._context._impl_obj.add_cookies, session.cookies)
+                )
             except Exception:  # noqa: BLE001 - a malformed cookie, or not answering
-                logger.debug("Could not restore cookies after relaunch", exc_info=True)
+                self._log_failure(logging.DEBUG, "Could not restore cookies after relaunch")
             else:
                 self._carried_cookies = session.cookies
         self._restore_local_storage(session)
@@ -5928,7 +6601,7 @@ class WebUseTool:
                 "hasCrossSiteAncestor": cookie.get("_crHasCrossSiteAncestor", True),
             }
         session = self._page_session(self._page)
-        _cdp_call(self._page, session.send("Network.deleteCookies", params))
+        _cdp_call(self._page, partial(session.send, "Network.deleteCookies", params))
 
     def _restore_local_storage(self, session: _Session) -> None:
         """Write the captured origin's localStorage into the current browser.
@@ -5954,12 +6627,14 @@ class WebUseTool:
                 self._page, _RESTORE_STORAGE_JS, [session.origin, session.local_storage, removed]
             )
         except Exception:  # noqa: BLE001 - the origin is unreachable right now
-            logger.debug("Could not restore localStorage after relaunch", exc_info=True)
+            self._log_failure(logging.DEBUG, "Could not restore localStorage after relaunch")
             return
         if written:
             self._carried_storage = (session.origin, keys)
         else:
-            logger.debug("localStorage not restored: %s moved to another origin", session.url)
+            logger.debug(
+                "localStorage not restored: %s moved to another origin", self._logged(session.url)
+            )
 
     def _owners_tool(self, name: str) -> str:
         """Return why the tool *name* is not for a guest; ``''`` when the caller may use it.

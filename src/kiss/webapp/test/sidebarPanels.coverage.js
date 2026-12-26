@@ -3,15 +3,10 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// Coverage gate: requires 100% line coverage of the right sidebar's
-// subpanel code in media/main.js -- Schedule, Apps, Recommendations
-// and Spend, plus the chat-machine drop-down (`renderChatMachine`,
-// `tabChatMachine`) that shares their machine state and the machine
-// registry it lists; the region fenced by `// sidebarpanels-coverage:start` /
-// `// sidebarpanels-coverage:end` -- when running the functional jsdom
-// suite in test/sidebarPanels.test.js.  A line counts as covered only
-// when every byte of its code ran, so an untaken `return` or `||`
-// operand on a line that otherwise ran fails the gate too.
+// The Schedule, Connectors and Spend apps, the Recommendations section
+// and the chat's machine selector share the sidebarpanels regions of
+// media/main.js. The functional jsdom suite must cover every code byte:
+// an untaken `return` or `||` operand fails the gate too.
 
 'use strict';
 

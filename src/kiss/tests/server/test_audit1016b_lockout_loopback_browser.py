@@ -28,46 +28,39 @@ from websockets.asyncio.client import connect
 
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server.web_server import _AUTH_FAIL_MAX, RemoteAccessServer
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+
+
+def _restore_config(text: str | None) -> None:
+    """Put ``config.json`` back to *text* (``None``: there was none)."""
+    if text is not None:
+        CONFIG_PATH.write_text(text)
+    elif CONFIG_PATH.exists():
+        CONFIG_PATH.unlink()
 
 
 class TestLockedLoopbackBrowser(IsolatedAsyncioTestCase):
     """A locked ``127.0.0.1`` still admits the loopback browser page."""
 
     async def asyncSetUp(self) -> None:
-        import kiss.agents.sorcar.persistence as _persistence
-
-        self._saved_persistence = (
-            _persistence._DB_PATH, _persistence._KISS_DIR,
-        )
-        self._persistence_dir = Path(tempfile.mkdtemp(prefix="kiss_lockout_"))
-        self.addCleanup(shutil.rmtree, self._persistence_dir, True)
-        _persistence._KISS_DIR = self._persistence_dir
-        _persistence._DB_PATH = self._persistence_dir / "history.db"
+        # Each change registers its undo at once (cleanups run in reverse):
+        # a set-up step that raises skips asyncTearDown, never these.
+        persistence_dir = Path(tempfile.mkdtemp(prefix="kiss_lockout_"))
+        self.addCleanup(shutil.rmtree, persistence_dir, True)
+        self.addCleanup(restore_db, redirect_db(persistence_dir))
 
         self.port = find_free_port()
-        self._orig_config = CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
+        self.addCleanup(_restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None)
         save_config({"remote_password": "correct-horse"})
-        work_dir = self._persistence_dir / "work"
+        work_dir = persistence_dir / "work"
         work_dir.mkdir()
         self.server = RemoteAccessServer(
             host="127.0.0.1", port=self.port, work_dir=str(work_dir),
         )
+        # Registered before the start, so a start that raises is stopped too.
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        import kiss.agents.sorcar.persistence as _persistence
-
-        close_db()
-        (
-            _persistence._DB_PATH, _persistence._KISS_DIR,
-        ) = self._saved_persistence
 
     def _url(self) -> str:
         return f"wss://127.0.0.1:{self.port}/ws"

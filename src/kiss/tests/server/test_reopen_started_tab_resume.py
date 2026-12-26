@@ -23,20 +23,25 @@ from typing import Any
 import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    redirect_persistence,
+    restore_persistence,
+)
 
 
 class TestStartedTabResumeOwnRunningChat:
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
         self.saved = redirect_persistence(self.tmpdir)
-        agent_state.agent_states.clear()
+        clear_agent_states()
 
     def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        try:
+            clear_agent_states()
+            restore_persistence(self.saved)
+        finally:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_resume_own_running_tab_broadcasts_running_and_accepts_input(
         self,
@@ -51,10 +56,6 @@ class TestStartedTabResumeOwnRunningChat:
         server = AgentServer()
         events: list[dict[str, Any]] = []
         server.printer.broadcast = events.append  # type: ignore[assignment]
-        subs: list[tuple[Any, str]] = []
-        server.printer.subscribe_tab = (  # type: ignore[assignment]
-            lambda task_id, tab_id, headless=False: subs.append((task_id, tab_id))
-        )
 
         state = agent_state.AgentState(
             task_id,
@@ -103,24 +104,24 @@ class TestStartedTabResumeOwnRunningChat:
         tab_id = "tab-busy"
 
         release = threading.Event()
-        worker = threading.Thread(target=release.wait, daemon=True)
+        # Bounded, so even a release that never comes frees the thread.
+        worker = threading.Thread(target=release.wait, args=(60,), daemon=True)
         worker.start()
-
-        server = AgentServer()
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-
-        state = agent_state.AgentState(
-            "task-busy",
-            chat_id=chat_id,
-            tab_id=tab_id,
-            server_owned=True,
-            is_task_active=True,
-            task_thread=worker,
-        )
-        agent_state.register(state)
-
         try:
+            server = AgentServer()
+            events: list[dict[str, Any]] = []
+            server.printer.broadcast = events.append  # type: ignore[assignment]
+
+            state = agent_state.AgentState(
+                "task-busy",
+                chat_id=chat_id,
+                tab_id=tab_id,
+                server_owned=True,
+                is_task_active=True,
+                task_thread=worker,
+            )
+            agent_state.register(state)
+
             server._cmd_run(
                 {
                     "tabId": tab_id,
@@ -131,6 +132,7 @@ class TestStartedTabResumeOwnRunningChat:
         finally:
             release.set()
             worker.join(timeout=5)
+        assert not worker.is_alive()
 
         assert state.pending_user_messages == ["also update the docs"], (
             "a run for a tab with a live task must inject the prompt as a "

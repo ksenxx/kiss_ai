@@ -25,6 +25,7 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -32,6 +33,8 @@ from typing import Any
 from kiss.server import agent_state
 from kiss.server.file_index import FileIndexRegistry
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import run_recording
+from kiss.tests.server.pause import Pause, on_thread
 
 
 class _AutocompleteHarness(unittest.TestCase):
@@ -78,14 +81,18 @@ class TestEmptySnapshotIsNotDiskFallback(_AutocompleteHarness):
         self.assertIn("staleIdentifier", matches)
 
     def test_live_buffer_wins_over_disk(self) -> None:
-        """A non-empty live buffer is used verbatim, never the disk copy."""
-        path = self._write_stale_file()
+        """A non-empty live buffer is used verbatim, never the disk copy.
+
+        Both copies hold an identifier with the typed prefix, so a
+        harvest of the disk copy would show in the matches.
+        """
+        path = self.root / "shared.py"
+        path.write_text("commonStale = 1\n")
         matches = self.server._active_file_identifier_matches(
-            "fresh", snapshot_file=path,
-            snapshot_content="freshIdentifier = 3\n",
+            "common", snapshot_file=str(path),
+            snapshot_content="commonFresh = 3\n",
         )
-        self.assertIn("freshIdentifier", matches)
-        self.assertNotIn("staleIdentifier", matches)
+        self.assertEqual(matches, ["commonFresh"])
 
 
 class TestStaleCompleteDropped(_AutocompleteHarness):
@@ -94,38 +101,32 @@ class TestStaleCompleteDropped(_AutocompleteHarness):
     def test_superseded_request_emits_nothing(self) -> None:
         """Freshness is re-checked after the slow computation.
 
-        The computation is kept in flight with a multi-megabyte live
-        buffer snapshot: the identifier harvest regex-scans and sorts
-        the whole buffer (roughly a second), leaving a wide window in
-        which the request is superseded before its post-computation
-        check runs.  A FIFO can no longer serve as the blocker — the
-        disk fallback now rejects non-regular files precisely so a
-        pathological ``activeFile`` path can never block the shared
-        autocomplete worker.
+        The request is held at the entry of ``_complete_many`` (past
+        its entry freshness check) while a newer request's sequence
+        number is recorded for the same connection.
         """
-        huge = "".join(f"staleIdent_{i:07d} = 1\n" for i in range(600_000))
         conn_id = "conn-A"
         with self.server._state_lock:
             self.server._complete_seq_latest[conn_id] = 1
-
-        worker = threading.Thread(
-            target=self.server._complete,
-            args=("stale", 1, "", huge, "", conn_id),
-            daemon=True,
+        errors: list[BaseException] = []
+        complete = partial(
+            self.server._complete, "stale", 1, "", "staleIdent = 1\n", "", conn_id,
         )
-        worker.start()
-        # Let the request pass its entry freshness check and enter the
-        # long identifier harvest.
-        time.sleep(0.1)
-        self.assertTrue(
-            worker.is_alive(),
-            "request finished before it could be superseded",
-        )
-        # A newer request arrives on the same connection.
-        with self.server._state_lock:
-            self.server._complete_seq_latest[conn_id] = 2
-        worker.join(timeout=30)
+        worker = threading.Thread(target=run_recording, args=(complete, errors), daemon=True)
+        held = Pause(AgentServer._complete_many.__code__, partial(on_thread, worker))
+        with held:
+            worker.start()
+            try:
+                self.assertTrue(held.paused.wait(30), "the request never reached the harvest")
+                # A newer request arrives on the same connection.
+                with self.server._state_lock:
+                    self.server._complete_seq_latest[conn_id] = 2
+            finally:
+                held.release()
+                worker.join(timeout=30)
         self.assertFalse(worker.is_alive())
+        self.assertFalse(held.expired, "the hold ended on its own, not on the release")
+        self.assertEqual(errors, [])
         emitted_types = [e.get("type") for e in self.events]
         self.assertNotIn(
             "ghost", emitted_types,
@@ -193,10 +194,12 @@ class TestStaleFilePickerReplyDropped(_AutocompleteHarness):
 
         conn_id = "conn-C"
         gate = threading.Event()
-        self.registry.ensure(str(self.root / "gate"), gate.wait)
-        self.server._get_files("marker", work_dir=str(slow_dir), conn_id=conn_id)
-        self.server._get_files("marker", work_dir=str(fast_dir), conn_id=conn_id)
-        gate.set()
+        self.assertTrue(self.registry.ensure(str(self.root / "gate"), partial(gate.wait, 30)))
+        try:
+            self.server._get_files("marker", work_dir=str(slow_dir), conn_id=conn_id)
+            self.server._get_files("marker", work_dir=str(fast_dir), conn_id=conn_id)
+        finally:
+            gate.set()
 
         def _both_replies_decided() -> bool:
             with self.registry._lock:

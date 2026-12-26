@@ -15,22 +15,25 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import closing
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.core import config
-from kiss.core.file_lock import exclusive_file_lock
-from kiss.tests.conftest import posix_only
-from kiss.tests.persistence_helpers import close_db
+from kiss.core.file_lock import exclusive_file_lock, lock_exclusive
+from kiss.tests.agents.sorcar.test_audit1019_f4_interruptible_locks import probing, waits_in
+from kiss.tests.conftest import posix_only, source_pinned_env, wait_for
+from kiss.tests.persistence_helpers import close_db, redirect_db, restore_db
 
 
 def assert_old_name_left_behind(old: Path, new_name: str) -> None:
@@ -46,19 +49,14 @@ def assert_old_name_left_behind(old: Path, new_name: str) -> None:
 
 
 @pytest.fixture
-def kiss_dir(monkeypatch: pytest.MonkeyPatch):
-    tmp = tempfile.mkdtemp()
-    home = Path(tmp) / ".kiss"
-    home.mkdir()
+def kiss_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    home = tmp_path / ".kiss"
     monkeypatch.setenv("KISS_HOME", str(home))
-    saved = (th._DB_PATH, th._KISS_DIR)
-    th._KISS_DIR = home
+    saved = redirect_db(home)
     try:
         yield home
     finally:
-        close_db()
-        (th._DB_PATH, th._KISS_DIR) = saved
-        shutil.rmtree(tmp, ignore_errors=True)
+        restore_db(saved)
 
 
 def test_sorcar_db_is_renamed_to_history_db_with_its_sidecars(kiss_dir: Path) -> None:
@@ -74,6 +72,75 @@ def test_sorcar_db_is_renamed_to_history_db_with_its_sidecars(kiss_dir: Path) ->
     assert_old_name_left_behind(kiss_dir / "sorcar.db", "history.db")
     assert not (kiss_dir / "sorcar.db-wal").exists()
     assert not (kiss_dir / "sorcar.db-shm").exists()
+
+
+@posix_only("an adoption leaves a symbolic link under the old name")
+def test_an_adoption_cut_short_after_the_archive_is_finished_by_the_next_open(
+    kiss_dir: Path,
+) -> None:
+    """The archive's events file is not looked for through the link at the archive's old name."""
+    from kiss.agents.sorcar import history_archive
+
+    (kiss_dir / "legacy").mkdir()
+    th._DB_PATH = kiss_dir / "legacy" / "history.db"
+    task_id = th._add_task("long ago")[0]
+    th._append_chat_event({"type": "text", "text": "archived"}, task_id=task_id)
+    th._save_task_result("done", task_id, success=True)
+    th._save_task_extra({"endTs": int(time.time() * 1000)}, task_id=task_id)
+    th._flush_chat_events()
+    assert history_archive.run(now=time.time() + 45 * 86400).tasks == 1
+    close_db()
+    for new, old in (("history.db", "sorcar.db"), ("events.db", "sorcar.db.events")):
+        os.replace(kiss_dir / "legacy" / new, kiss_dir / old)
+    # Where the adoption stopped: the archive has its new names, the live files not yet.
+    archive = (("events.old.db", "sorcar.old.db.events"), ("history.old.db", "sorcar.old.db"))
+    for new, old in archive:
+        os.replace(kiss_dir / "legacy" / new, kiss_dir / new)
+        os.symlink(new, kiss_dir / old)
+
+    th._DB_PATH = kiss_dir / "history.db"
+    th._get_db()
+
+    assert not (kiss_dir / "events.old.db").is_symlink()
+    th._bring_back(task_id=task_id)
+    session = th._load_chat_events_by_task_id(task_id)
+    assert session is not None
+    events = session["events"]
+    assert isinstance(events, list)
+    assert [event["text"] for event in events if event.get("type") == "text"] == ["archived"]
+
+
+def test_the_events_file_follows_past_a_file_that_has_its_new_name(kiss_dir: Path) -> None:
+    """The events of sorcar.db are read through history.db; another's events.db is set aside."""
+    for folder, text in (("other", "another's"), ("legacy", "its own")):
+        (kiss_dir / folder).mkdir()
+        th._DB_PATH = kiss_dir / folder / "history.db"
+        task_id = th._add_task(text)[0]
+        th._append_chat_event({"type": "text", "text": text}, task_id=task_id)
+        th._flush_chat_events()
+        close_db()
+    # The database under its old names, beside the events file a deleted history.db left.
+    os.replace(kiss_dir / "legacy" / "history.db", kiss_dir / "sorcar.db")
+    os.replace(kiss_dir / "legacy" / "events.db", kiss_dir / "sorcar.db.events")
+    os.replace(kiss_dir / "other" / "events.db", kiss_dir / "events.db")
+
+    th._DB_PATH = kiss_dir / "history.db"
+    session = th._load_chat_events_by_task_id(task_id)
+
+    assert session is not None
+    events = session["events"]
+    assert isinstance(events, list)
+    assert [event["text"] for event in events if event.get("type") == "text"] == ["its own"]
+    assert_old_name_left_behind(kiss_dir / "sorcar.db.events", "events.db")
+    (stale,) = [
+        path
+        for path in kiss_dir.glob("events.db.stale-*")
+        if not path.name.endswith(("-wal", "-shm"))
+    ]
+    with closing(sqlite3.connect(stale)) as conn:
+        assert conn.execute("SELECT event_json FROM events").fetchall() == [
+            (json.dumps({"type": "text", "text": "another's"}),)
+        ]
 
 
 @posix_only("the rename leaves a link behind only where SQLite resolves it (not Windows)")
@@ -201,18 +268,23 @@ class _PauseAfterEveryFileOperation:
     def __init__(self) -> None:
         self.paused = threading.Event()
         self.resume = threading.Event()
+        self.cancelled = False
         self.operations: list[str] = []
 
     def __call__(self, frame: object, event: str, arg: object) -> None:
+        if self.cancelled:
+            return
         if event != "c_return" or getattr(arg, "__module__", None) not in ("posix", "nt", "os"):
             return
         name = getattr(arg, "__name__", "")
         if name not in _FILE_OPS:
             return
         self.operations.append(name)
-        self.resume.clear()
         self.paused.set()
+        # Cleared only here, after the wake-up: a cancel that sets it while
+        # this thread is on its way to the wait is not lost.
         assert self.resume.wait(30), "the test never gave the turn back"
+        self.resume.clear()
 
 
 class _Adopter(threading.Thread):
@@ -237,13 +309,96 @@ class _Adopter(threading.Thread):
             self.hook.paused.set()
 
 
+def _drive_adoption(new: Path, on_pause: Callable[[str], None]) -> _Adopter:
+    """Adopt ``old.db`` as *new*, calling *on_pause* at every file-operation boundary.
+
+    *on_pause* gets the name of the operation that just returned.  Whatever
+    happens, the adopter is let run to its end (a failure cancels the later
+    pauses) and joined before this returns.
+
+    Returns:
+        The finished adopter, whose ``error`` holds what the adoption raised.
+    """
+    hook = _PauseAfterEveryFileOperation()
+    adopter = _Adopter(new, hook)
+    adopter.start()
+    try:
+        while True:
+            assert hook.paused.wait(30), "the adopter neither paused nor finished"
+            if adopter.done.is_set():
+                break
+            hook.paused.clear()
+            on_pause(hook.operations[-1])
+            hook.resume.set()
+    finally:
+        hook.cancelled = True
+        hook.resume.set()
+        adopter.join(30)
+        assert not adopter.is_alive(), "the adopter did not finish"
+    return adopter
+
+
+def _read_only(path: Path) -> closing[sqlite3.Connection]:
+    """A read-only connection to *path* itself (not where a link points), closed on exit."""
+    return closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True))
+
+
 def _rows_through(path: Path) -> list[str]:
     """What a connection opened on *path* right now reads, without creating a file."""
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
+    with _read_only(path) as conn:
         return [row[0] for row in conn.execute("SELECT task FROM task_history")]
-    finally:
-        conn.close()
+
+
+def _wal_writer(old: Path, row: str, exclusive: bool = False) -> sqlite3.Connection:
+    """Open *old* in WAL mode with one committed *row*, the connection left open.
+
+    A setup that fails closes the connection before the error propagates.
+    """
+    writer = sqlite3.connect(old)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        if exclusive:
+            writer.execute("PRAGMA locking_mode=EXCLUSIVE")
+        writer.execute("CREATE TABLE task_history (task TEXT)")
+        writer.execute("INSERT INTO task_history VALUES (?)", (row,))
+        writer.commit()
+    except BaseException:
+        writer.close()
+        raise
+    return writer
+
+
+class _RollingWriter:
+    """The old-version process that closes its connection after every operation and
+    opens the old name again for the next one, committing a row each time."""
+
+    def __init__(self, old: Path, exclusive: bool = False) -> None:
+        self.old = old
+        self.conn = _wal_writer(old, "before", exclusive)
+        self.committed = ["before"]
+
+    def roll(self, operation: str) -> None:
+        """Close the last connection (a checkpoint: the sidecars go), commit through a new one.
+
+        Args:
+            operation: The adoption's file operation that just returned.
+        """
+        self.conn.close()
+        self.conn = sqlite3.connect(self.old)
+        row = f"after {operation} {len(self.committed)}"
+        self.conn.execute("INSERT INTO task_history VALUES (?)", (row,))
+        self.conn.commit()
+        self.committed.append(row)
+
+
+def _assert_adopted_with(tmp_path: Path, committed: list[str]) -> None:
+    """``new.db`` is intact and holds *committed*; ``old.db`` links to it, without sidecars."""
+    assert_old_name_left_behind(tmp_path / "old.db", "new.db")
+    with _read_only(tmp_path / "new.db") as reader:
+        assert reader.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert [row[0] for row in reader.execute("SELECT task FROM task_history")] == committed
+    assert _rows_through(tmp_path / "old.db") == committed
+    assert not (tmp_path / "old.db-wal").exists() and not (tmp_path / "old.db-shm").exists()
 
 
 @posix_only("the old name stays usable for an old-version process only where it becomes a link")
@@ -256,28 +411,18 @@ def test_the_old_name_opens_a_consistent_database_at_every_step_of_the_adoption(
     a main file parted from its WAL (``disk I/O error``) or no file at all (which a
     writer would recreate empty, and the symlink could then not be left behind)."""
     old = tmp_path / "old.db"
-    writer = sqlite3.connect(old)
-    writer.execute("PRAGMA journal_mode=WAL")
-    writer.execute("CREATE TABLE task_history (task TEXT)")
-    writer.execute("INSERT INTO task_history VALUES ('in the wal')")
-    writer.commit()  # stays in old.db-wal: the writer is open, nothing checkpoints
-    assert (tmp_path / "old.db-wal").stat().st_size > 0
-    hook = _PauseAfterEveryFileOperation()
-    adopter = _Adopter(tmp_path / "new.db", hook)
-    adopter.start()
     seen: list[tuple[str, list[str] | str]] = []
-    while True:
-        assert hook.paused.wait(30), "the adopter neither paused nor finished"
-        if adopter.done.is_set():
-            break
-        hook.paused.clear()
+
+    def read_old_name(operation: str) -> None:
         try:
-            seen.append((hook.operations[-1], _rows_through(old)))
+            seen.append((operation, _rows_through(old)))
         except sqlite3.Error as e:
-            seen.append((hook.operations[-1], f"{type(e).__name__}: {e}"))
-        hook.resume.set()
-    adopter.join(30)
-    writer.close()
+            seen.append((operation, f"{type(e).__name__}: {e}"))
+
+    # The row stays in old.db-wal: the writer is open, nothing checkpoints.
+    with closing(_wal_writer(old, "in the wal")):
+        assert (tmp_path / "old.db-wal").stat().st_size > 0
+        adopter = _drive_adoption(tmp_path / "new.db", read_old_name)
     assert adopter.error is None, adopter.error
     assert seen, "no file operation was observed"
     assert all(rows == ["in the wal"] for _, rows in seen), seen
@@ -298,41 +443,14 @@ def test_a_connection_rollover_at_any_step_of_the_adoption_loses_nothing(tmp_pat
     the old name, and the new name ended up with the old WAL beside the fresh SHM
     (``database disk image is malformed``), or with rows that only the unlinked WAL
     held."""
-    old = tmp_path / "old.db"
-    writer = sqlite3.connect(old)
-    writer.execute("PRAGMA journal_mode=WAL")
-    writer.execute("CREATE TABLE task_history (task TEXT)")
-    writer.execute("INSERT INTO task_history VALUES ('before')")
-    writer.commit()
-    committed = ["before"]
-    hook = _PauseAfterEveryFileOperation()
-    adopter = _Adopter(tmp_path / "new.db", hook)
-    adopter.start()
-    while True:
-        assert hook.paused.wait(30), "the adopter neither paused nor finished"
-        if adopter.done.is_set():
-            break
-        hook.paused.clear()
-        writer.close()  # the old version's last connection: a checkpoint, and the sidecars go
-        writer = sqlite3.connect(old)
-        row = f"after {hook.operations[-1]} {len(committed)}"
-        writer.execute("INSERT INTO task_history VALUES (?)", (row,))
-        writer.commit()
-        committed.append(row)
-        hook.resume.set()
-    adopter.join(30)
-    writer.close()
-    assert adopter.error is None, adopter.error
-    assert len(committed) > 3, hook.operations
-    assert_old_name_left_behind(old, "new.db")
-    reader = sqlite3.connect(f"file:{tmp_path / 'new.db'}?mode=ro", uri=True)
+    writer = _RollingWriter(tmp_path / "old.db")
     try:
-        assert reader.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert [row[0] for row in reader.execute("SELECT task FROM task_history")] == committed
+        adopter = _drive_adoption(tmp_path / "new.db", writer.roll)
     finally:
-        reader.close()
-    assert _rows_through(old) == committed
-    assert not (tmp_path / "old.db-wal").exists() and not (tmp_path / "old.db-shm").exists()
+        writer.conn.close()
+    assert adopter.error is None, adopter.error
+    assert len(writer.committed) > 3, adopter.hook.operations
+    _assert_adopted_with(tmp_path, writer.committed)
 
 
 @posix_only("the old name stays usable for an old-version process only where it becomes a link")
@@ -343,43 +461,15 @@ def test_a_database_whose_wal_cannot_be_kept_in_place_is_adopted_later(tmp_path:
     test lose rows again.  The adoption must instead touch nothing and raise, so
     that the caller creates no empty database under the new name, and the next call,
     once the lock is gone, adopts the database with every committed row."""
-    old = tmp_path / "old.db"
-    writer = sqlite3.connect(old)
-    writer.execute("PRAGMA journal_mode=WAL")
-    writer.execute("PRAGMA locking_mode=EXCLUSIVE")
-    writer.execute("CREATE TABLE task_history (task TEXT)")
-    writer.execute("INSERT INTO task_history VALUES ('before')")
-    writer.commit()
-    committed = ["before"]
-    hook = _PauseAfterEveryFileOperation()
-    adopter = _Adopter(tmp_path / "new.db", hook)
-    adopter.start()
-    while True:
-        assert hook.paused.wait(30), "the adopter neither paused nor finished"
-        if adopter.done.is_set():
-            break
-        hook.paused.clear()
-        writer.close()  # the lock holder's last connection: a checkpoint, and the sidecars go
-        writer = sqlite3.connect(old)
-        row = f"after {hook.operations[-1]} {len(committed)}"
-        writer.execute("INSERT INTO task_history VALUES (?)", (row,))
-        writer.commit()
-        committed.append(row)
-        hook.resume.set()
-    adopter.join(30)
-    writer.close()  # the lock is gone: the next call adopts
-    config.adopt_legacy_file(tmp_path / "new.db", "old.db", ("-wal", "-shm", ""))
-    assert_old_name_left_behind(old, "new.db")
-    reader = sqlite3.connect(f"file:{tmp_path / 'new.db'}?mode=ro", uri=True)
+    writer = _RollingWriter(tmp_path / "old.db", exclusive=True)
     try:
-        assert reader.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert [row[0] for row in reader.execute("SELECT task FROM task_history")] == committed
+        adopter = _drive_adoption(tmp_path / "new.db", writer.roll)
     finally:
-        reader.close()
-    assert _rows_through(old) == committed
-    assert not (tmp_path / "old.db-wal").exists() and not (tmp_path / "old.db-shm").exists()
+        writer.conn.close()  # the lock is gone: the next call adopts
+    config.adopt_legacy_file(tmp_path / "new.db", "old.db", ("-wal", "-shm", ""))
+    _assert_adopted_with(tmp_path, writer.committed)
     # The locked database was left as it was, and the caller was told so.
-    assert hook.operations == [], hook.operations
+    assert adopter.hook.operations == [], adopter.hook.operations
     assert isinstance(adopter.error, sqlite3.OperationalError), adopter.error
 
 
@@ -410,11 +500,11 @@ def test_a_named_pipe_under_either_name_is_no_database_and_is_not_waited_on(
     database, under the rename lock, for a writer that never came."""
     adopt = [sys.executable, "-c", _ADOPT_A_DATABASE, str(tmp_path / "new.db")]
     os.mkfifo(tmp_path / "old.db")
-    subprocess.run(adopt, check=True, timeout=30)
+    subprocess.run(adopt, check=True, timeout=30, env=source_pinned_env())
     assert [p.name for p in tmp_path.iterdir()] == ["old.db"]  # no lock taken, nothing renamed
     os.replace(tmp_path / "old.db", tmp_path / "new.db")
     (tmp_path / "old.db").write_bytes(b"old")
-    subprocess.run(adopt, check=True, timeout=30)
+    subprocess.run(adopt, check=True, timeout=30, env=source_pinned_env())
     assert (tmp_path / "new.db").is_fifo() and (tmp_path / "old.db").read_bytes() == b"old"
 
 
@@ -427,14 +517,27 @@ def test_a_name_that_is_taken_is_neither_staged_over_nor_set_aside_over(tmp_path
     for name, content in files.items():
         (tmp_path / name).write_bytes(content)
     taken = [tmp_path / name for name in ("new.db.link", "new.db-shm.link", "old.db.link")]
-    now = time.time()
-    for ahead in range(60):  # every second the adoption can run in; only the WAL's name is taken
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now + ahead))
-        taken.append(tmp_path / f"new.db.stale-{stamp}-wal")
     for path in taken:
         path.write_text("somebody's")
+
+    def take_the_stale_wal_name(frame: Any, event: str, arg: object) -> None:
+        """As the set-aside name is chosen, somebody else has its WAL's name."""
+        if event != "call" or frame.f_code is not config._free_name.__code__:
+            return
+        path = frame.f_locals["path"]
+        if path.name.startswith("new.db.stale-") and not path.name.endswith("+"):
+            wal = path.with_name(path.name + "-wal")
+            wal.write_text("somebody's")
+            taken.append(wal)
+
     # ``bool``: whatever has the new name is the leftover.
-    config.adopt_legacy_file(tmp_path / "new.db", "old.db", ("-wal", "-shm", ""), stale=bool)
+    previous = sys.getprofile()
+    sys.setprofile(take_the_stale_wal_name)
+    try:
+        config.adopt_legacy_file(tmp_path / "new.db", "old.db", ("-wal", "-shm", ""), stale=bool)
+    finally:
+        sys.setprofile(previous)
+    assert len(taken) == 4, "the set-aside name was never chosen"
     [kept] = tmp_path.glob("new.db.stale-*Z+")
     assert kept.read_bytes() == b"leftover"
     assert kept.with_name(kept.name + "-wal").read_bytes() == b"old wal"
@@ -455,6 +558,39 @@ def test_the_links_an_attempt_that_died_left_staged_are_taken_up_again(tmp_path:
     assert sorted(p.name for p in tmp_path.iterdir()) == ["new.db", "new.db.rename.lock", "old.db"]
 
 
+class _Reporting(threading.Thread):
+    """A daemon thread running *target* that keeps what it raised for :meth:`check`."""
+
+    def __init__(self, target: Callable[[], object]) -> None:
+        super().__init__(daemon=True)
+        self.step = target
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            self.step()
+        except BaseException as e:  # noqa: BLE001 - re-raised by check()
+            self.error = e
+
+    def wait_ready(self, ready: threading.Event) -> None:
+        """Wait at most 10 s for *ready*, which this thread sets; raise what it raised instead."""
+        if not ready.wait(timeout=10):
+            if self.error is not None:
+                raise self.error
+            raise AssertionError(f"{self.name} never got ready")
+
+    def join_if_started(self) -> None:
+        """Join this thread for at most 10 s, when it was started at all."""
+        if self.ident is not None:
+            self.join(timeout=10)
+
+    def check(self) -> None:
+        """Fail when the thread is still running or raised."""
+        assert not self.is_alive(), f"{self.name} did not finish"
+        if self.error is not None:
+            raise self.error
+
+
 def test_a_concurrent_process_that_renamed_first_wins(tmp_path: Path) -> None:
     """The second arrival finds the rename done under the lock and returns."""
     (tmp_path / "old.md").write_text("rule")
@@ -468,18 +604,22 @@ def test_a_concurrent_process_that_renamed_first_wins(tmp_path: Path) -> None:
             release.wait(timeout=10)
             (tmp_path / "old.md").rename(tmp_path / "new.md")
 
-    other = threading.Thread(target=other_process)
-    other.start()
-    assert lock_taken.wait(timeout=10)
-    adopter = threading.Thread(
-        target=config.adopt_legacy_file, args=(tmp_path / "new.md", "old.md"),
-    )
-    adopter.start()
-    time.sleep(0.3)  # the adopter has seen the old file and is waiting for the lock
-    release.set()
-    other.join(timeout=10)
-    adopter.join(timeout=10)
-    assert not adopter.is_alive()
+    other = _Reporting(other_process)
+    adopter = _Reporting(partial(config.adopt_legacy_file, tmp_path / "new.md", "old.md"))
+    try:
+        other.start()
+        other.wait_ready(lock_taken)
+        adopter.start()
+        # The adopter has seen the old file and polls the lock the other holds.
+        assert wait_for(
+            partial(waits_in, adopter, lock_exclusive.__code__, partial(probing, lock_path)),
+        ), "the adopter never waited for the rename lock"
+    finally:
+        release.set()
+        other.join_if_started()
+        adopter.join_if_started()
+    other.check()
+    adopter.check()
     assert (tmp_path / "new.md").read_text() == "rule"
     # The other adopter left no link, and this one found nothing to do.
     assert not (tmp_path / "old.md").exists()
@@ -498,19 +638,20 @@ def test_a_wedged_adopter_is_waited_for_only_so_long(
             lock_taken.set()
             release.wait(timeout=30)
 
-    wedged = threading.Thread(target=wedged_process)
-    wedged.start()
-    assert lock_taken.wait(timeout=10)
+    wedged = _Reporting(wedged_process)
     monkeypatch.setattr(config, "ADOPTION_LOCK_TIMEOUT", 0.5)
-    started = time.monotonic()
     try:
+        wedged.start()
+        wedged.wait_ready(lock_taken)
+        started = time.monotonic()
         with pytest.raises(TimeoutError):
             config.adopt_legacy_file(tmp_path / "new.md", "old.md")
         assert time.monotonic() - started < 10
         assert (tmp_path / "old.md").read_text() == "rule"  # nothing was moved
     finally:
         release.set()
-        wedged.join(timeout=10)
+        wedged.join_if_started()
+    wedged.check()
 
 
 #: ``task_history`` as the versions of March/April 2026 created it, when
@@ -584,6 +725,55 @@ def test_a_history_db_abandoned_in_april_2026_does_not_hide_sorcar_db(kiss_dir: 
     finally:
         stale.close()  # unclosed, it warned in whichever later test's collection freed it
     assert kept == [("from march 2026",)]
+
+
+def wal_snapshot(path: Path, sql: str) -> dict[str, bytes]:
+    """Run *sql* on the database at *path* in WAL mode; return its files' bytes before a checkpoint.
+
+    Keyed by suffix (``""``, ``-wal``, ``-shm``): what a copy of the files takes while a
+    connection still holds rows that only the WAL has.
+    """
+    con = sqlite3.connect(path)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
+        con.executescript(sql)
+        return {suffix: Path(f"{path}{suffix}").read_bytes() for suffix in ("", "-wal", "-shm")}
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_only_the_adoptees_own_wal_is_kept_under_the_new_name(
+    kiss_dir: Path, tmp_path: Path, copied: bool,
+) -> None:
+    """Audit P185-1: the WAL of a deleted history.db was replayed over the adopted sorcar.db.
+
+    A byte copy of sorcar.db's own WAL (what a Windows adoption that stopped after
+    copying the sidecars leaves) is kept: the adoption carries on over it.  Not its SHM
+    here: the connection that holds the legacy WAL open on POSIX rewrites sorcar.db-shm,
+    so a copy of it is set aside, which costs nothing (SQLite rebuilds the index).
+    """
+    th._DB_PATH = kiss_dir / "sorcar.db"
+    th._add_task("checkpointed")
+    close_db()
+    if copied:
+        files = wal_snapshot(kiss_dir / "sorcar.db", "UPDATE task_history SET task = 'in wal'")
+        for suffix, data in files.items():
+            (kiss_dir / f"sorcar.db{suffix}").write_bytes(data)
+    else:
+        files = wal_snapshot(tmp_path / "foreign.db", "CREATE TABLE foreign_rows (x)")
+        (kiss_dir / "history.db-shm").write_bytes(files["-shm"])
+    (kiss_dir / "history.db-wal").write_bytes(files["-wal"])
+
+    th._DB_PATH = kiss_dir / "history.db"
+    rows = th._get_db().execute("SELECT task FROM task_history").fetchall()
+    assert [row["task"] for row in rows] == ["in wal" if copied else "checkpointed"]
+    kept = sorted(p for p in kiss_dir.iterdir() if ".stale-" in p.name)
+    assert [p.name.rsplit("Z", 1)[1] for p in kept] == ([] if copied else ["-shm", "-wal"])
+    if not copied:
+        assert kept[1].read_bytes() == files["-wal"]
+    assert_old_name_left_behind(kiss_dir / "sorcar.db", "history.db")
 
 
 def test_a_current_history_db_is_never_set_aside(kiss_dir: Path) -> None:
@@ -670,22 +860,26 @@ def test_whether_history_db_is_stale_is_decided_under_the_lock(tmp_path: Path) -
             (tmp_path / "sorcar.db").rename(tmp_path / "history.db")
             os.symlink("history.db", tmp_path / "sorcar.db")
 
-    first = threading.Thread(target=first_adopter)
-    first.start()
-    assert lock_taken.wait(timeout=10)
-    second = threading.Thread(
-        target=config.adopt_legacy_file,
-        args=(tmp_path / "history.db", "sorcar.db", ("-wal", "-shm", "")),
-        kwargs={"stale": stale},
-    )
-    second.start()
-    second.join(timeout=0.5)
-    assert second.is_alive()  # waiting for the lock ...
-    assert judged == []  # ... without having judged the file outside it
-    release.set()
-    first.join(timeout=10)
-    second.join(timeout=10)
-    assert not second.is_alive()
+    first = _Reporting(first_adopter)
+    second = _Reporting(partial(
+        config.adopt_legacy_file,
+        tmp_path / "history.db", "sorcar.db", ("-wal", "-shm", ""), stale=stale,
+    ))
+    lock_path = tmp_path / "history.db.rename.lock"
+    try:
+        first.start()
+        first.wait_ready(lock_taken)
+        second.start()
+        assert wait_for(
+            partial(waits_in, second, lock_exclusive.__code__, partial(probing, lock_path)),
+        ), "the second adopter never waited for the rename lock"
+        assert judged == []  # waiting for the lock without having judged the file outside it
+    finally:
+        release.set()
+        first.join_if_started()
+        second.join_if_started()
+    first.check()
+    second.check()
     assert judged == []  # under the lock, sorcar.db was already the link: nothing to judge
     assert (tmp_path / "history.db").read_bytes() == b"the real database"
     assert [p.name for p in tmp_path.iterdir() if ".stale-" in p.name] == ["history.db.stale-first"]

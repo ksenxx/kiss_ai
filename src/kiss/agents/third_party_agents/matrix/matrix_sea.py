@@ -38,6 +38,7 @@ import urllib.parse
 import urllib.request
 import weakref
 from collections.abc import Callable, Coroutine
+from itertools import batched
 from operator import itemgetter, methodcaller
 from pathlib import Path
 from typing import Any
@@ -64,10 +65,12 @@ from kiss.agents.third_party_agents._device_auth import (
     consent_pending,
     consent_required,
 )
+from kiss.agents.third_party_agents.muse_auth import bounded_http
 from kiss.core import guard_proxy
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.tool_interrupt import call_without_injection
 
 logger = logging.getLogger(__name__)
 
@@ -128,13 +131,6 @@ class MatrixSea(ChannelSea):
         return system_prompt + "\n\n" + MatrixAgent.channel_system_prompt
 
 
-def _http_session() -> requests.Session:
-    """Return a session immune to ambient proxy/netrc configuration."""
-    session = requests.Session()
-    session.trust_env = False
-    return session
-
-
 def _discover_oauth(homeserver_url: str) -> dict[str, Any] | None:
     """Fetch the homeserver's OAuth 2.0 authorization server metadata.
 
@@ -155,7 +151,7 @@ def _discover_oauth(homeserver_url: str) -> dict[str, Any] | None:
         RuntimeError: When the metadata cannot be fetched, is malformed,
             or lacks the device grant / dynamic registration.
     """
-    with _http_session() as session:
+    with bounded_http.session_within(_HTTP_TIMEOUT) as session:
         resp = session.get(
             f"{homeserver_url}/_matrix/client/v1/auth_metadata",
             headers={"Accept": "application/json"},
@@ -215,7 +211,7 @@ def _register_client(registration_endpoint: str) -> str:
     Raises:
         RuntimeError: When the server refuses the registration.
     """
-    with _http_session() as session:
+    with bounded_http.session_within(_HTTP_TIMEOUT) as session:
         resp = session.post(
             registration_endpoint,
             json=_CLIENT_METADATA,
@@ -252,7 +248,7 @@ def _whoami(homeserver_url: str, access_token: str) -> tuple[dict[str, Any] | No
         ``(None, error)`` where *error* never contains the token.
     """
     try:
-        with _http_session() as session:
+        with bounded_http.session_within(_HTTP_TIMEOUT) as session:
             resp = session.get(
                 f"{homeserver_url}/_matrix/client/v3/account/whoami",
                 headers={"Authorization": f"Bearer {access_token}"},
@@ -297,7 +293,7 @@ def _refresh_grant(cfg: dict[str, str]) -> dict[str, str]:
         "client_id": cfg["oauth_client_id"],
     }
     try:
-        with _http_session() as session:
+        with bounded_http.session_within(_HTTP_TIMEOUT) as session:
             resp = session.post(
                 cfg["token_url"],
                 data=form,
@@ -305,7 +301,7 @@ def _refresh_grant(cfg: dict[str, str]) -> dict[str, str]:
                 timeout=_HTTP_TIMEOUT,
                 allow_redirects=False,
             )
-    except requests.RequestException:
+    except (requests.RequestException, RuntimeError):  # RuntimeError: no thread for the deadline
         return {}
     if resp.status_code >= 500:
         return {}
@@ -340,7 +336,7 @@ def _revoke(cfg: dict[str, str]) -> bool:
         True when the server confirmed the revocation.
     """
     try:
-        with _http_session() as session:
+        with bounded_http.session_within(_HTTP_TIMEOUT) as session:
             resp = session.post(
                 cfg["revocation_url"],
                 data={
@@ -435,10 +431,25 @@ def _refuses_since_token(resp: Any) -> bool:
     return status == 400 and getattr(resp, "status_code", None) != "M_LIMIT_EXCEEDED"
 
 
+async def _full_sync(client: Any) -> Any:
+    """Sync *client* without a ``since`` token and return nio's response.
+
+    nio's ``sync(since=None)`` sends the client's cached ``next_batch``
+    (or the store's ``loaded_sync_token``), which is the token the
+    homeserver has just refused once the client has synced: both are
+    cleared first, on the loop that owns the client.
+    """
+    client.next_batch = ""
+    client.loaded_sync_token = ""
+    return await client.sync(timeout=0)
+
+
 # Most rooms whose history is read in one run (one request each), and the fewest of a room's
 # newest events that request asks for: messages share the page with reactions and state events.
 _MAX_RECENT_ROOMS = 40
 _RECENT_ROOM_EVENTS = 100
+
+type _RoomState = dict[tuple[str, str, str], dict[str, Any]]
 
 
 async def _room_state(
@@ -446,7 +457,7 @@ async def _room_state(
     room_id: str,
     event_type: str,
     state_key: str,
-    cache: dict[tuple[str, str, str], dict[str, Any]],
+    cache: _RoomState,
 ) -> dict[str, Any]:
     """Return the content of a state event of a room, read once per event.
 
@@ -468,13 +479,8 @@ async def _room_state(
     return cache[key]
 
 
-async def _room_label(
-    client: Any, room_id: str, cache: dict[tuple[str, str, str], dict[str, Any]]
-) -> str:
-    """Name a room: its name, else its canonical alias, else ``direct message``.
-
-    Clients name group rooms, not direct chats, so a room with neither
-    a name nor an alias is taken for a direct chat.
+async def _room_label(client: Any, room_id: str, cache: _RoomState) -> str:
+    """Name a room: its name, else its canonical alias, else an empty string.
 
     Args:
         client: The backend's ``AsyncClient``.
@@ -485,7 +491,35 @@ async def _room_label(
     if name.get("name"):
         return str(name["name"])
     alias = await _room_state(client, room_id, "m.room.canonical_alias", "", cache)
-    return str(alias.get("alias") or "direct message")
+    return str(alias.get("alias") or "")
+
+
+async def _member_name(client: Any, room_id: str, user_id: str, cache: _RoomState) -> str:
+    """Return a member's room-specific display name, falling back to their Matrix id."""
+    member = await _room_state(client, room_id, "m.room.member", user_id, cache)
+    return str(member.get("displayname") or user_id)
+
+
+async def _account_id(client: Any) -> str:
+    """Look up the account once when a hand-supplied token came without a user id."""
+    if not client.user_id:
+        _raise_on_error(await client.whoami(), "account lookup")
+    return str(client.user_id)
+
+
+async def _room_events(client: Any, room_id: str, limit: int) -> list[Any]:
+    """Read the newest events first, without syncing or acknowledging them."""
+    history = await client.room_messages(room_id, limit=limit)
+    events: list[Any] = _raise_on_error(history, f"history of {room_id}").chunk
+    return events
+
+
+async def _room_texts(client: Any, room_id: str, limit: int) -> list[Any]:
+    """Keep text, emote and notice events from one page shared with non-message events."""
+    from nio import RoomMessageFormatted
+
+    events = await _room_events(client, room_id, max(limit, _RECENT_ROOM_EVENTS))
+    return [e for e in events if isinstance(e, RoomMessageFormatted) and e.body.strip()]
 
 
 async def _recent_room_messages(client: Any, since: float, limit: int) -> list[dict[str, Any]]:
@@ -515,39 +549,106 @@ async def _recent_room_messages(client: Any, since: float, limit: int) -> list[d
             history or, for a config that stores no user id, the lookup
             of the account the token belongs to (see :func:`_raise_on_error`).
     """
-    from nio import RoomMessageFormatted
-
     rooms = _raise_on_error(await client.joined_rooms(), "room list").rooms
-    if not client.user_id:
-        _raise_on_error(await client.whoami(), "account lookup")
+    me = await _account_id(client)
     found: list[tuple[int, str, Any]] = []
     for room_id in rooms[:_MAX_RECENT_ROOMS]:
-        history = _raise_on_error(
-            await client.room_messages(room_id, limit=max(limit, _RECENT_ROOM_EVENTS)),
-            f"history of {room_id}",
-        )
-        for event in history.chunk:
-            if (
-                isinstance(event, RoomMessageFormatted)
-                and event.server_timestamp >= since * 1000
-                and event.body.strip()
-            ):
+        for event in await _room_texts(client, room_id, limit):
+            if event.server_timestamp >= since * 1000:
                 found.append((event.server_timestamp, room_id, event))
     found.sort(key=itemgetter(0), reverse=True)
-    state: dict[tuple[str, str, str], dict[str, Any]] = {}
+    state: _RoomState = {}
     messages: list[dict[str, Any]] = []
     for timestamp, room_id, event in found[:limit]:
-        member = await _room_state(client, room_id, "m.room.member", event.sender, state)
         messages.append(
             {
                 "time": timestamp / 1000,
-                "sender": str(member.get("displayname") or event.sender),
-                "where": await _room_label(client, room_id, state),
+                "sender": await _member_name(client, room_id, event.sender, state),
+                "where": await _room_label(client, room_id, state) or "direct message",
                 "text": event.body,
-                "mine": event.sender == client.user_id,
+                "mine": event.sender == me,
             }
         )
     return messages
+
+
+async def _room_encrypted(client: Any, room_id: str) -> bool:
+    """Only an absent encryption event makes it safe for a token-only client to send text."""
+    resp = await client.room_get_state_event(room_id, "m.room.encryption")
+    if getattr(resp, "status_code", None) == "M_NOT_FOUND":
+        return False
+    # nio returns a state event's non-404 errors as its content.
+    action = f"encryption check for {room_id}"
+    state = _raise_on_error(resp, action).content
+    if code := state.get("errcode"):
+        raise RuntimeError(f"Matrix {action} failed: {code} {state.get('error', '')}".rstrip())
+    return True
+
+
+async def _chat_room_name(client: Any, room_id: str, peer: str) -> tuple[str, str]:
+    """Return the title and kind, using the other members when a room has no name."""
+    if peer:
+        return await _member_name(client, room_id, peer, {}), "direct"
+    if name := await _room_label(client, room_id, {}):
+        return name, "channel"
+    joined = _raise_on_error(await client.joined_members(room_id), f"member list of {room_id}")
+    names = [m.display_name or m.user_id for m in joined.members if m.user_id != client.user_id]
+    return ", ".join(names) or room_id, "direct" if len(names) == 1 else "group"
+
+
+async def _chat_rooms(client: Any, rooms: list[str], limit: int) -> list[dict[str, Any]]:
+    """Rank joined rooms by their last event, then look up only the titles needed for chat."""
+    me = await _account_id(client)
+    direct = await client.list_direct_rooms()
+    peers: dict[str, str] = {}
+    # An account which has never marked a room direct has no m.direct record.
+    if getattr(direct, "status_code", None) != "M_NOT_FOUND":
+        by_user = _raise_on_error(direct, "direct room list").rooms
+        peers = {room: user for user, ids in by_user.items() for room in ids}
+
+    # /joined_rooms has no activity order. Fetch one event per room in small batches.
+    activity: list[tuple[float, str]] = []
+    for batch in batched(rooms, 8):
+        pages = await asyncio.gather(*(_room_events(client, room, 1) for room in batch))
+        for room, events in zip(batch, pages, strict=True):
+            timestamp = getattr(events[0], "server_timestamp", 0) if events else 0
+            activity.append((timestamp / 1000, room))
+    activity.sort(key=itemgetter(0), reverse=True)
+    conversations: list[dict[str, Any]] = []
+    for when, room in activity:
+        if len(conversations) >= limit:
+            break
+        if await _room_encrypted(client, room):
+            continue
+        name, kind = await _chat_room_name(client, room, peers.get(room, ""))
+        conversations.append(
+            {"id": room, "name": name, "kind": kind, "where": me.partition(":")[2], "time": when}
+        )
+    return conversations
+
+
+async def _chat_history(client: Any, room_id: str, limit: int) -> list[dict[str, Any]]:
+    """Take the newest text events in a room and name their senders in reading order."""
+    me = await _account_id(client)
+    events = await _room_texts(client, room_id, limit)
+    state: _RoomState = {}
+    return [
+        {
+            "id": event.event_id,
+            "time": event.server_timestamp / 1000,
+            "sender": await _member_name(client, room_id, event.sender, state),
+            "text": event.body,
+            "mine": event.sender == me,
+        }
+        for event in reversed(events[:limit])
+    ]
+
+
+async def _chat_sender(client: Any, room_id: str) -> str:
+    """Check encryption and resolve the sender before sending so no lookup can fail after it."""
+    if await _room_encrypted(client, room_id):
+        raise RuntimeError("Use a Matrix client with your encryption keys for this encrypted room.")
+    return await _member_name(client, room_id, await _account_id(client), {})
 
 
 async def _unless_cancelled(
@@ -832,7 +933,9 @@ class MatrixChannelBackend(ToolMethodBackend):
         stays alive as long as the client is the backend's: until
         :meth:`disconnect`, or until the backend is dropped without one
         (the finalizer registered here).  The caller holds
-        ``_loop_lock``.
+        ``_loop_lock`` and calls this through ``call_without_injection``:
+        a Stop raised between the thread's start and the recording of
+        its loop would leave a loop running that nothing stops.
         """
         if self._loop is None:
             loop = asyncio.new_event_loop()
@@ -886,7 +989,8 @@ class MatrixChannelBackend(ToolMethodBackend):
                     if self._client is None:
                         raise RuntimeError("Matrix client not connected")
                     request = request(self._client)
-                self._ensure_loop().call_soon_threadsafe(_start_on_loop, request, future)
+                loop = call_without_injection(self._ensure_loop)
+                loop.call_soon_threadsafe(_start_on_loop, request, future)
             return future.result(timeout=timeout)
         except concurrent.futures.CancelledError:
             raise RuntimeError("the Matrix client was closed during the request") from None
@@ -1023,7 +1127,7 @@ class MatrixChannelBackend(ToolMethodBackend):
                     since,
                 )
                 since = None
-                resp = self._run(methodcaller("sync", since=None, timeout=0))
+                resp = self._run(_full_sync)
                 if not hasattr(resp, "next_batch"):
                     return [], oldest
             events: list[Any] = []
@@ -1204,6 +1308,50 @@ class MatrixChannelBackend(ToolMethodBackend):
             functools.partial(_recent_room_messages, since=since, limit=limit)
         )
         return messages
+
+    def chat_conversations(self, limit: int) -> list[dict[str, Any]]:
+        """List up to *limit* joined, unencrypted rooms, most recently active first.
+
+        Each conversation has the room id, name, kind, the account's Matrix
+        server (``where``) and the latest event time in epoch seconds, or
+        zero for an empty room. No sync or read receipt is sent.
+
+        Raises:
+            RuntimeError: The homeserver refused a room or account lookup.
+        """
+        rooms = self._joined_rooms()
+        conversations: list[dict[str, Any]] = self._run(
+            functools.partial(_chat_rooms, rooms=rooms, limit=limit)
+        )
+        return conversations
+
+    def chat_messages(self, conversation: str, limit: int) -> list[dict[str, Any]]:
+        """Read the newest *limit* text messages in room *conversation*, oldest first.
+
+        Each message has the event id, time in epoch seconds, sender, text
+        and whether it is the user's own. Reading history does not advance
+        a sync token or mark anything as read.
+
+        Raises:
+            RuntimeError: The homeserver refused the account or history lookup.
+        """
+        messages: list[dict[str, Any]] = self._run(
+            functools.partial(_chat_history, room_id=conversation, limit=limit)
+        )
+        return messages
+
+    def chat_send(self, conversation: str, text: str) -> dict[str, Any] | None:
+        """Send *text* once to room *conversation* as the signed-in Matrix user.
+
+        Return the message as in :meth:`chat_messages`. Matrix confirms
+        the event id but gives no timestamp, so the time is zero.
+
+        Raises:
+            RuntimeError: The room is encrypted or the homeserver refused a request.
+        """
+        sender = self._run(functools.partial(_chat_sender, room_id=conversation))
+        sent = self._room_send(conversation, "m.text", text)
+        return {"id": sent.event_id, "time": 0.0, "sender": sender, "text": text, "mine": True}
 
     def _joined_rooms(self) -> list[str]:
         """Return the ids of the joined rooms.

@@ -29,22 +29,12 @@ const {
   waitFor,
   htmlFrames,
   activeFrameDoc,
-  stubMonaco,
   flushMicrotasks,
   settle,
 } = require('./simplify2_harness.js');
-const {contentTabs} = require('./subagent_tab_helpers');
+const {contentTabs, touch} = require('./subagent_tab_helpers');
+const {pageWithMonaco, openFile} = require('./file_link_helpers');
 const {rightClick} = require('./ui_antipattern_harness');
-
-function pageWithMonaco() {
-  let created;
-  const page = makePage({
-    beforeScripts: win => {
-      created = stubMonaco(win);
-    },
-  });
-  return Object.assign(page, {created});
-}
 
 function closeActiveContentTab(win) {
   const el = win.document.querySelector(
@@ -53,29 +43,6 @@ function closeActiveContentTab(win) {
   );
   assert.ok(el, 'the active content tab has a close button');
   el.dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
-}
-
-// The user clicks a link in the chat, so the chat is on screen when
-// the daemon's reply lands.
-function openFile(win, tabId, path, content, extra) {
-  const name = path.split('/').pop();
-  win._testApi.switchToTab(tabId);
-  send(
-    win,
-    Object.assign(
-      {type: 'fileContent', path, name, tabId, content, version: '1:1'},
-      extra || {},
-    ),
-  );
-}
-
-// One finger goes down on, or lifts from, *target* at x.
-function touch(win, type, target, x) {
-  const e = new win.Event(type, {bubbles: true, cancelable: true});
-  const at = [{clientX: x, clientY: 100}];
-  Object.defineProperty(e, 'touches', {value: type === 'touchend' ? [] : at});
-  Object.defineProperty(e, 'changedTouches', {value: at});
-  target.dispatchEvent(e);
 }
 
 // The frame's document as a browser builds it from the `srcdoc` (jsdom
@@ -123,6 +90,9 @@ async function testFrameDocumentRunsItsScripts() {
     );
     const swipes = [];
     frame.addEventListener('message', e => swipes.push(e.data.kissMobileSwipe));
+    // The detector times the touch with the frame's own clock: a stall
+    // of the run between the two touches must not make it a long press.
+    frame.Date.now = () => 1_700_000_000_000;
     touch(frame, 'touchstart', text, 300);
     touch(frame, 'touchend', text, 100);
     await settle();

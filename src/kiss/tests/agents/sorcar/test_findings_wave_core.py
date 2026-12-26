@@ -19,79 +19,29 @@ import re
 import subprocess
 import sys
 import unittest
-from collections.abc import Callable
-from typing import Any
-
-import yaml
 
 from kiss.agents.sorcar.relentless_agent import SUMMARIZER_PROMPT, SummarizerFinish
 from kiss.agents.sorcar.relentless_agent import finish as relentless_finish
-from kiss.agents.sorcar.useful_tools import UsefulTools
-from kiss.core.kiss_agent import KISSAgent
 from kiss.core.utils import finish as utils_finish
-
-
-def _build_summarizer_registry() -> KISSAgent:
-    """Build a KISSAgent tool registry exactly as the summarizer session does.
-
-    Mirrors ``RelentlessAgent._summarize_failed_session``'s summarizer
-    wiring: ``SummarizerFinish.finish`` is named "finish", so
-    ``KISSAgent._setup_tools`` registers it instead of the built-in.
-
-    Returns:
-        The KISSAgent with its ``function_map`` populated.
-    """
-    agent = KISSAgent("summarizer registry test")
-    agent.function_map = {}
-    shell_tools = UsefulTools()
-    tools: list[Callable[..., Any]] = [
-        shell_tools.Read,
-        shell_tools.Bash,
-        SummarizerFinish.finish,
-    ]
-    agent._add_functions(tools)
-    return agent
+from kiss.tests.conftest import source_pinned_env
 
 
 class SummarizerFinishContract(unittest.TestCase):
+    """The summarizer's real request/response path is in ``test_summarizer_prompt_leak``."""
+
     def test_prompt_instructs_kwargs_accepted_by_registered_finish(self) -> None:
         """The finish(...) kwargs named in SUMMARIZER_PROMPT bind to the real tool."""
-        agent = _build_summarizer_registry()
-        finish_tool = agent.function_map["finish"]
-
         matches = re.findall(r"finish\(\s*(\w+)\s*=", SUMMARIZER_PROMPT)
         self.assertTrue(
             matches, "SUMMARIZER_PROMPT must instruct a keyword finish(...) call"
         )
-        sig = inspect.signature(finish_tool)
+        sig = inspect.signature(SummarizerFinish.finish)
         for kwarg in matches:
             sig.bind(**{kwarg: "detailed summary of work done so far"})
 
-    def test_execute_tool_with_prompt_instructed_call_succeeds(self) -> None:
-        """Executing finish as the prompt instructs yields the continuation result."""
-        agent = _build_summarizer_registry()
-        name, response = agent._execute_tool(
-            {
-                "name": "finish",
-                "arguments": {"result": "<p>detailed summary of work done so far</p>"},
-            }
-        )
-        self.assertEqual(name, "finish")
-        parsed = yaml.safe_load(response)
-        self.assertEqual(
-            parsed,
-            {
-                "success": False,
-                "is_continue": True,
-                "summary": "<p>detailed summary of work done so far</p>",
-            },
-        )
-
     def test_old_success_summary_call_does_not_bind(self) -> None:
         """The pre-fix prompt call finish(success=..., summary=...) is invalid."""
-        agent = _build_summarizer_registry()
-        finish_tool = agent.function_map["finish"]
-        sig = inspect.signature(finish_tool)
+        sig = inspect.signature(SummarizerFinish.finish)
         with self.assertRaises(TypeError):
             sig.bind(success=True, summary="detailed summary")
 
@@ -110,6 +60,8 @@ class FreshImportContract(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
+            timeout=120,
+            env=source_pinned_env(),
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
 

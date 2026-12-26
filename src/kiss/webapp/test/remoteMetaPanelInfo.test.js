@@ -57,44 +57,25 @@
 'use strict';
 
 const assert = require('assert');
-const {
-  makePage: makeChatPage,
-  click,
-  send,
-  stubRaf,
-  fakeIntervals,
-  fakeMatchMedia,
-  readyTabId,
-  rowText,
-} = require('./simplify2_harness');
+const {click, send, readyTabId, rowText} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {
   POLL_MS,
+  makeDrawerPage,
+  clickTaskInfo,
   polls,
   lastPoll,
   replyToPoll,
 } = require('./remote_drawer_helpers');
 
-const {test, report} = makeRunner();
+const windows = [];
+const {test, report} = makeRunner({windows});
 
+/** A desktop-width page, or a phone-width one with `desktopMatches: false`. */
 function makePage(opts) {
   const {desktopMatches = true} = opts || {};
-  let clock;
-  function beforeScripts(win) {
-    clock = fakeIntervals(win);
-    stubRaf(win);
-    fakeMatchMedia(win, desktopMatches);
-  }
-  const {win, posted} = makeChatPage({
-    bodyClass: 'remote-chat',
-    beforeScripts,
-    extraScripts: ['marked.min.js'],
-  });
-  OPEN_WINDOWS.push(win);
-  return {win, posted, clock};
+  return makeDrawerPage(windows, desktopMatches);
 }
-
-const OPEN_WINDOWS = [];
 
 /** Flip the visible tab's running state via a daemon status event. */
 function setRunning(win, running) {
@@ -125,13 +106,6 @@ function taskInfoOpen(win) {
   return (
     line.parentNode.id === 'output' && !line.classList.contains('collapsed')
   );
-}
-
-/** Open the Task Info line of the task on screen, or fold it: a click. */
-function clickTaskInfo(win) {
-  const hdr = win.document.querySelector('#output > #task-info > .tc-h');
-  assert.ok(hdr, 'the Task Info line stands in the chat');
-  click(win, hdr);
 }
 
 /** The value of the row *label* of an open Task Info line, or null. */
@@ -1090,8 +1064,6 @@ async function main() {
     },
   );
 
-  // The pages' timers would keep the process alive.
-  for (const win of OPEN_WINDOWS.splice(0)) win.close();
   report('remoteMetaPanelInfo');
 }
 

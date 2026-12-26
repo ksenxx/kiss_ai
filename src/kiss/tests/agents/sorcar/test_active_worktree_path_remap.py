@@ -34,24 +34,32 @@ the changes?".
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
 from kiss.agents.sorcar.useful_tools import UsefulTools
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 
 
-def _run(*args: str, cwd: Path) -> None:
-    """Run a command, raising on failure (helper for fixture setup)."""
-    subprocess.run(
-        list(args),
-        cwd=str(cwd),
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+def make_repo_with_worktree(tmp_path: Path, suffix: str) -> tuple[Path, Path]:
+    """Create a repo with a committed README and ``src/app.py`` plus a live worktree.
+
+    The worktree is ``repo/.kiss-worktrees/kiss_wt-<suffix>`` on the fresh
+    branch ``kiss/wt-<suffix>``; every git call is bounded and hermetic
+    (:func:`~kiss.tests.agents.sorcar.conftest.git`).
+
+    Returns:
+        ``(repo, wt_dir)``.
+    """
+    repo = tmp_path / "myrepo"
+    (repo / "src").mkdir(parents=True)
+    make_repo(repo, {"README.md": "MAIN README v1\n", "src/app.py": "# main app\n"})
+    GitWorktreeOps.ensure_excluded(repo)
+    wt_dir = repo / ".kiss-worktrees" / f"kiss_wt-{suffix}"
+    git(repo, "worktree", "add", "-q", "-b", f"kiss/wt-{suffix}", str(wt_dir))
+    return repo, wt_dir
 
 
 @pytest.fixture
@@ -67,29 +75,7 @@ def repo_with_worktree(tmp_path: Path) -> tuple[Path, Path]:
 
     The worktree starts with the same content as the main repo.
     """
-    repo = tmp_path / "myrepo"
-    repo.mkdir()
-    _run("git", "init", "-b", "main", ".", cwd=repo)
-    _run("git", "config", "user.email", "test@example.com", cwd=repo)
-    _run("git", "config", "user.name", "Test", cwd=repo)
-    (repo / "README.md").write_text("MAIN README v1\n")
-    (repo / "src").mkdir()
-    (repo / "src" / "app.py").write_text("# main app\n")
-    _run("git", "add", "-A", cwd=repo)
-    _run("git", "commit", "-m", "init", cwd=repo)
-    GitWorktreeOps.ensure_excluded(repo)
-
-    wt_dir = repo / ".kiss-worktrees" / "kiss_wt-test-deadbeef"
-    _run(
-        "git",
-        "worktree",
-        "add",
-        "-b",
-        "kiss/wt-test-deadbeef",
-        str(wt_dir),
-        cwd=repo,
-    )
-    return repo, wt_dir
+    return make_repo_with_worktree(tmp_path, "test-deadbeef")
 
 
 def test_edit_via_main_repo_path_lands_in_worktree(repo_with_worktree) -> None:
@@ -204,15 +190,7 @@ def test_remap_leaves_other_worktree_paths_alone(repo_with_worktree) -> None:
     """
     repo, wt_dir = repo_with_worktree
     other_wt = repo / ".kiss-worktrees" / "kiss_wt-other-abcd1234"
-    _run(
-        "git",
-        "worktree",
-        "add",
-        "-b",
-        "kiss/wt-other-abcd1234",
-        str(other_wt),
-        cwd=repo,
-    )
+    git(repo, "worktree", "add", "-q", "-b", "kiss/wt-other-abcd1234", str(other_wt))
     (other_wt / "README.md").write_text("OTHER WT v1\n")
     tools = UsefulTools(work_dir=str(wt_dir))
 

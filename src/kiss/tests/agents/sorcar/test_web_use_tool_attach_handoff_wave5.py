@@ -29,9 +29,7 @@ from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
 from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.agents.sorcar.test_web_use_tool_attach_stop_wave2 import (  # noqa: F401
-    _events,
-    _wait,
-    pytestmark,
+    assert_the_blank_tab_closed_and_replaced,
     server,
     service,
     tool,
@@ -64,7 +62,6 @@ class _StopAfterHandover:
 def test_stop_right_after_the_handover_closes_the_tab(
     tool: WebUseTool, service: tuple[BrowserTabService, MemoryPrinter], server: str
 ) -> None:
-    svc, printer = service
     hook = _StopAfterHandover()
     previous = sys.gettrace()  # a coverage tracer, say: given back afterwards
     sys.settrace(hook)
@@ -75,11 +72,4 @@ def test_stop_right_after_the_handover_closes_the_tab(
         sys.settrace(previous)
 
     assert hook.fired
-    (tab_id,) = {e["tab_id"] for e in _events(printer, "openBrowserTab")}
-    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the blank tab closed")
-    assert tab_id not in svc._pages
-    assert tool._page is None and tool._live_tab is None
-    # The next call opens a fresh tab and drives it.
-    assert tool.go_to_url(f"{server}/inert").startswith("Page:")
-    assert tool._live_tab in svc._pages and tool._live_tab != tab_id
-    assert len({e["tab_id"] for e in _events(printer, "openBrowserTab")}) == 2
+    assert_the_blank_tab_closed_and_replaced(tool, service, server)

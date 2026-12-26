@@ -22,42 +22,21 @@ No mocks, patches, fakes, or test doubles.
 from __future__ import annotations
 
 import json
-import shutil
-import tempfile
-from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.persistence import _add_task, _recover_orphaned_tasks
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _insert_event_with_timestamp(self, task_id: str, ts: object) -> None:
-        """Insert a raw event row with an arbitrary-typed timestamp."""
-        db = th._get_db()
-        db.execute(
-            "INSERT INTO events (task_id, seq, event_json, timestamp) "
-            "VALUES (?, 0, ?, ?)",
-            (task_id, json.dumps({"type": "task_start"}), ts),
-        )
-        db.commit()
+def _insert_event_with_timestamp(task_id: str, ts: object) -> None:
+    """Insert a raw event row with an arbitrary-typed timestamp."""
+    db = th._get_db()
+    db.execute(
+        "INSERT INTO events (task_id, seq, event_json, timestamp) "
+        "VALUES (?, 0, ?, ?)",
+        (task_id, json.dumps({"type": "task_start"}), ts),
+    )
+    db.commit()
 
 
 def _mark_owner_dead(task_id: str) -> None:
@@ -72,13 +51,13 @@ def _mark_owner_dead(task_id: str) -> None:
     )
 
 
-class TestForensicsCorruptEventTimestamp(_TempDbTestBase):
+class TestForensicsCorruptEventTimestamp(TempDbTestBase):
     """_recover_orphaned_tasks must not crash on non-REAL timestamps."""
 
     def test_text_timestamp_does_not_crash_recovery(self) -> None:
         """A TEXT ``events.timestamp`` must not abort the orphan sweep."""
         tid, _ = _add_task("orphan task killed mid-run")
-        self._insert_event_with_timestamp(tid, "garbage-not-a-number")
+        _insert_event_with_timestamp(tid, "garbage-not-a-number")
         _mark_owner_dead(tid)
 
         recovered = _recover_orphaned_tasks(set())
@@ -92,7 +71,7 @@ class TestForensicsCorruptEventTimestamp(_TempDbTestBase):
     def test_blob_timestamp_does_not_crash_recovery(self) -> None:
         """A BLOB ``events.timestamp`` must not abort the orphan sweep."""
         tid, _ = _add_task("another orphan task")
-        self._insert_event_with_timestamp(tid, b"\x00\x01\x02")
+        _insert_event_with_timestamp(tid, b"\x00\x01\x02")
         _mark_owner_dead(tid)
 
         recovered = _recover_orphaned_tasks(set())
@@ -106,9 +85,9 @@ class TestForensicsCorruptEventTimestamp(_TempDbTestBase):
     def test_healthy_rows_still_recovered_alongside_corrupt_one(self) -> None:
         """A corrupt row must not block recovery of other orphans."""
         good_tid, _ = _add_task("healthy orphan")
-        self._insert_event_with_timestamp(good_tid, 1234.5)
+        _insert_event_with_timestamp(good_tid, 1234.5)
         bad_tid, _ = _add_task("corrupt orphan")
-        self._insert_event_with_timestamp(bad_tid, "NaN-ish text")
+        _insert_event_with_timestamp(bad_tid, "NaN-ish text")
         _mark_owner_dead(good_tid)
         _mark_owner_dead(bad_tid)
 

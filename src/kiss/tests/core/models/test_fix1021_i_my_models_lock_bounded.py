@@ -29,13 +29,14 @@ from pathlib import Path
 import pytest
 
 import kiss.core.models.model_info as mi
+from kiss.tests.conftest import source_pinned_env, wait_for
 
 _HOLDER = r"""
 import sys, time
 from pathlib import Path
 from kiss.core.file_lock import exclusive_file_lock
-with exclusive_file_lock(Path(sys.argv[1])):
-    print("held", flush=True)
+with exclusive_file_lock(Path(sys.argv[1]), timeout=30):
+    Path(sys.argv[2]).touch()
     time.sleep(60)
 """
 
@@ -52,11 +53,13 @@ def my_models_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _sidecar_held_by_another_process(my_models_path: Path) -> Iterator[None]:
     """Hold the registry's sidecar lock from a subprocess for the block's duration."""
     lock_path = my_models_path.with_name("." + my_models_path.name + ".kiss.lock")
+    held = my_models_path.with_name("held")
     proc = subprocess.Popen(
-        [sys.executable, "-c", _HOLDER, str(lock_path)], stdout=subprocess.PIPE, text=True
+        [sys.executable, "-c", _HOLDER, str(lock_path), str(held)], env=source_pinned_env()
     )
     try:
-        assert proc.stdout is not None and proc.stdout.readline().strip() == "held"
+        assert wait_for(lambda: held.exists() or proc.poll() is not None)
+        assert held.exists(), f"the lock holder exited with {proc.returncode}"
         yield
     finally:
         proc.kill()

@@ -32,17 +32,25 @@ from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 
 from websockets.asyncio.client import connect
 
+from kiss.core import user_config
 from kiss.core.config import remote_url_file
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server.web_server import (
     _IP_CHANGE_DEBOUNCE_TICKS,
     RemoteAccessServer,
     _save_url_file,
 )
 from kiss.tests.conftest import TRANSIENT_REPLACE_READ_ERRORS
+from kiss.tests.remote_daemon import require_test_home
 from kiss.tests.server.conftest import find_free_port, no_verify_ssl
 
-_URL_FILE = remote_url_file()  # under the session's KISS_HOME, which the test conftest sets
+
+def _put_back(path: Path, content: bytes | None) -> None:
+    """Give *path* its *content* again; ``None``: the file did not exist."""
+    if content is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(content)
 
 
 def _has_ipv6_loopback() -> bool:
@@ -109,31 +117,23 @@ class _LiveServerCase(IsolatedAsyncioTestCase):
     password = ""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        # The configuration and the URL file written are the test home's
+        # (``require_test_home`` fails for any other), each resolved where
+        # the daemon writes it now and put back by a cleanup registered
+        # before the first change.  The URL file is the default one: a
+        # suite built on this one starts a successor daemon that publishes
+        # there too (test_web_server_sweep1026.py).
+        home = require_test_home()
+        self.url_file = remote_url_file()
+        for path in (user_config.CONFIG_PATH, self.url_file):
+            self.assertEqual(path.resolve().parent, home)
+            self.addCleanup(_put_back, path, path.read_bytes() if path.is_file() else None)
         save_config({"remote_password": self.password})
-        self._url_backup: bytes | None = None
-        if _URL_FILE.is_file():
-            self._url_backup = _URL_FILE.read_bytes()
-        self.server = RemoteAccessServer(
-            host=self.host,
-            port=self.port,
-            work_dir=tempfile.mkdtemp(),
-        )
+        self.work_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.port = find_free_port()
+        self.server = RemoteAccessServer(host=self.host, port=self.port, work_dir=self.work_dir)
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._url_backup is not None:
-            _URL_FILE.write_bytes(self._url_backup)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
 
     async def _auth_ws(self, ws: Any) -> None:
         """Authenticate the WebSocket with this class's password."""
@@ -176,22 +176,22 @@ class TestLoopbackOnlyServer(_LiveServerCase):
 
     async def test_url_file_has_loopback_no_lan(self) -> None:
         """Startup writes loopback; lan is omitted on a loopback bind."""
-        data = json.loads(_URL_FILE.read_text())
+        data = json.loads(self.url_file.read_text())
         self.assertEqual(data["local"], f"http://localhost:{self.port}")
         self.assertEqual(data["loopback"], f"http://127.0.0.1:{self.port}")
         self.assertNotIn("lan", data)
 
     async def test_watchdog_rewrite_keeps_loopback(self) -> None:
         """A watchdog re-write of a deleted URL file keeps the new keys."""
-        _URL_FILE.unlink()
+        self.url_file.unlink()
         self.server._watchdog_check_url_file()
-        data = json.loads(_URL_FILE.read_text())
+        data = json.loads(self.url_file.read_text())
         self.assertEqual(data["loopback"], f"http://127.0.0.1:{self.port}")
 
     async def test_localhost_host_string_also_gated(self) -> None:
         """A host given as the name ``localhost`` yields no LAN URLs."""
         srv = RemoteAccessServer(
-            host="localhost", port=self.port + 1, work_dir=tempfile.mkdtemp(),
+            host="localhost", port=self.port + 1, work_dir=self.work_dir,
         )
         self.assertEqual(srv._lan_urls(), [])
 
@@ -203,7 +203,7 @@ class TestIpv6LoopbackServer(_LiveServerCase):
     host = "::1"
 
     async def test_advertised_loopback_url_reaches_the_listener(self) -> None:
-        loopback = json.loads(_URL_FILE.read_text())["loopback"]
+        loopback = json.loads(self.url_file.read_text())["loopback"]
         self.assertEqual(loopback, f"http://[::1]:{self.port}")
         self.assertEqual(await asyncio.to_thread(_http_status, loopback), 200)
 
@@ -237,7 +237,7 @@ class TestLanCapableServer(_LiveServerCase):
 
     async def test_url_file_has_lan_when_ips_exist(self) -> None:
         """Startup writes the lan list when the host has routable IPs."""
-        data = json.loads(_URL_FILE.read_text())
+        data = json.loads(self.url_file.read_text())
         self.assertEqual(data["loopback"], f"http://127.0.0.1:{self.port}")
         expected = self._expected_lan()
         if expected:
@@ -257,13 +257,12 @@ class TestLanCapableServer(_LiveServerCase):
         """A listener on one address is reachable there only, whatever other
         addresses the host has; an IPv6 wildcard one (IPv6-only) at none of
         the IPv4 addresses the daemon knows."""
-        work_dir = tempfile.mkdtemp()
         for host, expected in (
             ("192.0.2.10", ["https://192.0.2.10:8787"]),
             ("fd00::5", ["https://[fd00::5]:8787"]),
             ("::", []),
         ):
-            srv = RemoteAccessServer(host=host, port=8787, work_dir=work_dir)
+            srv = RemoteAccessServer(host=host, port=8787, work_dir=self.work_dir)
             srv._last_ips = frozenset({"192.0.2.10", "198.51.100.11"})
             self.assertEqual(srv._lan_urls(), expected, host)
 
@@ -290,7 +289,12 @@ class TestLanCapableServer(_LiveServerCase):
             self.assertEqual(self.server._webclip_url(), f"https://10.9.8.7:{self.port}")
             self.server._active_url = "https://clip.trycloudflare.com"
             self.assertEqual(self.server._webclip_url(), "https://clip.trycloudflare.com")
+            # A Settings sheet asked for another tunnel: the one in
+            # force is about to stop, so the clip opens the LAN URL.
+            self.server._tunnel_switch_wanted = True
+            self.assertEqual(self.server._webclip_url(), f"https://10.9.8.7:{self.port}")
         finally:
+            self.server._tunnel_switch_wanted = False
             self.server._active_url = self.server._local_url
             self.server._last_ips = old
 
@@ -362,7 +366,7 @@ class TestLanCapableServer(_LiveServerCase):
         data: dict[str, Any] = {}
         while asyncio.get_event_loop().time() < deadline:
             try:
-                data = json.loads(_URL_FILE.read_text())
+                data = json.loads(self.url_file.read_text())
             except TRANSIENT_REPLACE_READ_ERRORS:
                 data = {}  # the writer's ``os.replace`` is mid-swap (Windows)
             if data.get("lan") == expected_lan:

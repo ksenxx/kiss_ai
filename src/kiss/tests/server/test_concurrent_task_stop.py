@@ -34,89 +34,109 @@ from __future__ import annotations
 
 import threading
 import unittest
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
+from kiss.core.locked import locked_call
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
+from kiss.tests.server.conftest import run_recording, run_workers
+from kiss.tests.server.pause import Pause, noted_taking
+
+
+def _run_pair(first: Callable[[], object], second: Callable[[], object]) -> None:
+    """Run two task threads to completion within 10 s and re-raise what either raised."""
+    errors = run_workers([first, second], timeout=10)
+    assert not errors, errors
+
+
+def _types(events: list[dict[str, Any]]) -> list[str]:
+    return [e["type"] for e in events]
+
+
+def _never_called() -> None:
+    """Body of a flush timer the test cancels before it can fire."""
+    raise AssertionError("cancelled timer fired")
+
+
+#: ``(first, second)`` task ids of each scenario: a non-worktree and a
+#: worktree task, in both orders.
+_ROLES = (("nwt", "wt"), ("wt", "nwt"))
 
 
 class TestRecordingIsolation(unittest.TestCase):
-    """Recording must be per-tab so one task's stop doesn't lose another's events."""
+    """Recording must be per-task so one task's stop or start leaves another's events alone."""
 
     def test_stop_recording_does_not_destroy_concurrent_recording(self) -> None:
-        """When task A calls stop_recording(), task B's recording is preserved.
+        """A task that stops its recording while the other records leaves that one intact."""
+        for stopper, survivor in _ROLES:
+            with self.subTest(stopper=stopper):
+                self._check_stop_keeps_other_recording(stopper, survivor)
 
-        Scenario: both tasks start recording. Task A stops (stop_recording).
-        Task B continues and later stops. Both should get their own events.
-        """
+    def _check_stop_keeps_other_recording(self, stopper: str, survivor: str) -> None:
         printer = JsonPrinter()
-        barrier = threading.Barrier(2, timeout=5)
-        barrier2 = threading.Barrier(2, timeout=5)
-        results: dict[str, list[dict]] = {}
+        both_recording = threading.Barrier(2, timeout=5)
+        stopped = threading.Barrier(2, timeout=5)
+        results: dict[str, list[dict[str, Any]]] = {}
 
-        def wt_task() -> None:
-            printer._thread_local.task_id = "B"
+        def survive() -> None:
+            printer._thread_local.task_id = survivor
             printer.start_recording()
             printer.broadcast({"type": "thinking_start"})
-            barrier.wait()
-            barrier2.wait()
+            both_recording.wait()
+            stopped.wait()
             printer.broadcast({"type": "thinking_delta", "text": "hi"})
-            results["B_events"] = printer.stop_recording()
+            results[survivor] = printer.stop_recording()
 
-        def non_wt_task() -> None:
-            printer._thread_local.task_id = "A"
+        def stop() -> None:
+            printer._thread_local.task_id = stopper
             printer.start_recording()
             printer.broadcast({"type": "tool_call", "name": "Read"})
-            barrier.wait()
-            results["A_events"] = printer.stop_recording()
-            barrier2.wait()
+            both_recording.wait()
+            results[stopper] = printer.stop_recording()
+            stopped.wait()
 
-        t_wt = threading.Thread(target=wt_task, daemon=True)
-        t_nwt = threading.Thread(target=non_wt_task, daemon=True)
-        t_wt.start()
-        t_nwt.start()
-        t_wt.join(timeout=5)
-        t_nwt.join(timeout=5)
-
-        assert len(results["A_events"]) == 1
-        assert results["A_events"][0]["type"] == "tool_call"
-        assert len(results["B_events"]) == 2
-        assert results["B_events"][0]["type"] == "thinking_start"
-        assert results["B_events"][1]["type"] == "thinking_delta"
+        _run_pair(survive, stop)
+        assert _types(results[stopper]) == ["tool_call"]
+        assert _types(results[survivor]) == ["thinking_start", "thinking_delta"]
 
     def test_start_recording_does_not_overwrite_concurrent_recording(self) -> None:
-        """When task B calls start_recording(), task A's in-progress recording
-        is not reset."""
-        printer = JsonPrinter()
-        barrier = threading.Barrier(2, timeout=5)
-        results: dict[str, list[dict]] = {}
+        """A task that starts recording while the other records leaves that one intact.
 
-        def task_a() -> None:
-            printer._thread_local.task_id = "A"
+        The second task's start lands strictly between the first task's
+        two events: the first waits for it before sending its second.
+        """
+        for first, second in _ROLES:
+            with self.subTest(first=first):
+                self._check_start_keeps_other_recording(first, second)
+
+    def _check_start_keeps_other_recording(self, first: str, second: str) -> None:
+        printer = JsonPrinter()
+        first_recording = threading.Barrier(2, timeout=5)
+        second_recorded = threading.Barrier(2, timeout=5)
+        results: dict[str, list[dict[str, Any]]] = {}
+
+        def record_first() -> None:
+            printer._thread_local.task_id = first
             printer.start_recording()
             printer.broadcast({"type": "tool_call", "name": "Bash"})
-            barrier.wait()
+            first_recording.wait()
+            second_recorded.wait()
             printer.broadcast({"type": "tool_result", "content": "ok"})
-            results["A_events"] = printer.stop_recording()
+            results[first] = printer.stop_recording()
 
-        def task_b() -> None:
-            printer._thread_local.task_id = "B"
-            barrier.wait()
+        def record_second() -> None:
+            printer._thread_local.task_id = second
+            first_recording.wait()
             printer.start_recording()
             printer.broadcast({"type": "text_delta", "text": "hi"})
-            results["B_events"] = printer.stop_recording()
+            second_recorded.wait()
+            results[second] = printer.stop_recording()
 
-        t_a = threading.Thread(target=task_a, daemon=True)
-        t_b = threading.Thread(target=task_b, daemon=True)
-        t_a.start()
-        t_b.start()
-        t_a.join(timeout=5)
-        t_b.join(timeout=5)
-
-        assert len(results["A_events"]) == 2, (
-            f"Task A should have 2 events, got {len(results['A_events'])}"
-        )
-        assert len(results["B_events"]) == 1
+        _run_pair(record_first, record_second)
+        assert _types(results[first]) == ["tool_call", "tool_result"]
+        assert _types(results[second]) == ["text_delta"]
 
     def test_peek_recording_returns_per_tab_events(self) -> None:
         """peek_recording returns only the calling tab's events."""
@@ -133,196 +153,51 @@ class TestRecordingIsolation(unittest.TestCase):
 
 
 class TestConcurrentStopScenario(unittest.TestCase):
-    """End-to-end test of the concurrent stop scenario described in the bug."""
+    """Stopping one task while the other streams thinking keeps the streamer's block type."""
 
-    def test_stop_non_wt_preserves_wt_task_integrity(self) -> None:
-        """Stopping a non-worktree task while a worktree task streams thinking
-        tokens must not corrupt the worktree task's event types.
+    def test_stop_preserves_concurrent_stream_routing(self) -> None:
+        """The streamer's tokens stay ``thinking_delta`` across the other task's stop.
 
-        Simulates the exact interleaving:
-        1. Both tasks start and begin streaming
-        2. Non-wt task is stopped (stop_recording called)
-        3. Wt task continues streaming — its events must use correct types
+        Interleaving: the streamer opens a thinking block; the stopper
+        leaves its own (``thinking_callback(False)``), streams a text
+        token and stops recording; only then does the streamer send its
+        next token and close its block.  Both directions are run.
         """
+        for stopper, streamer in _ROLES:
+            with self.subTest(stopper=stopper):
+                self._check_stop_keeps_stream_routing(stopper, streamer)
+
+    def _check_stop_keeps_stream_routing(self, stopper: str, streamer: str) -> None:
         printer = JsonPrinter()
-        barrier = threading.Barrier(2, timeout=5)
-        barrier2 = threading.Barrier(2, timeout=5)
-        wt_events: list[dict] = []
+        thinking = threading.Barrier(2, timeout=5)
+        stopped = threading.Barrier(2, timeout=5)
+        results: dict[str, list[dict[str, Any]]] = {}
 
-        def wt_task() -> None:
-            printer._thread_local.task_id = "wt"
+        def stream() -> None:
+            printer._thread_local.task_id = streamer
             printer.start_recording()
-            printer._current_block_type = "thinking"
-            printer.broadcast({"type": "thinking_start", "taskId": "wt"})
-            barrier.wait()
-            barrier2.wait()
-            delta_type = (
-                "thinking_delta"
-                if printer._current_block_type == "thinking"
-                else "text_delta"
-            )
-            printer.broadcast({"type": delta_type, "text": "reasoning...", "taskId": "wt"})
-            printer._current_block_type = ""
-            printer.broadcast({"type": "thinking_end", "taskId": "wt"})
-            wt_events.extend(printer.stop_recording())
+            printer.thinking_callback(True)
+            thinking.wait()
+            stopped.wait()
+            printer.token_callback("reasoning...")
+            printer.thinking_callback(False)
+            results[streamer] = printer.stop_recording()
 
-        def non_wt_task() -> None:
-            printer._thread_local.task_id = "nwt"
+        def stop() -> None:
+            printer._thread_local.task_id = stopper
             printer.start_recording()
-            printer._current_block_type = "tool_use"
-            barrier.wait()
-            printer.stop_recording()
-            barrier2.wait()
+            thinking.wait()
+            printer.thinking_callback(False)
+            printer.token_callback("partial")
+            results[stopper] = printer.stop_recording()
+            stopped.wait()
 
-        t_wt = threading.Thread(target=wt_task, daemon=True)
-        t_nwt = threading.Thread(target=non_wt_task, daemon=True)
-        t_wt.start()
-        t_nwt.start()
-        t_wt.join(timeout=5)
-        t_nwt.join(timeout=5)
-
-        types = [e["type"] for e in wt_events]
-        assert types == ["thinking_start", "thinking_delta", "thinking_end"], (
-            f"Expected thinking events, got {types}. "
-            "Non-wt task's stop corrupted wt task's stream state."
-        )
-
-
-class TestStopWtPreservesNonWtRecording(unittest.TestCase):
-    """Reverse direction: stopping a worktree task's recording must not
-    destroy the concurrent non-worktree task's recorded events."""
-
-    def test_stop_wt_recording_does_not_destroy_non_wt_recording(self) -> None:
-        """When the wt task calls stop_recording(), the non-wt task's
-        recording is preserved and can be stopped later with its full events."""
-        printer = JsonPrinter()
-        barrier = threading.Barrier(2, timeout=5)
-        barrier2 = threading.Barrier(2, timeout=5)
-        results: dict[str, list[dict]] = {}
-
-        def non_wt_task() -> None:
-            printer._thread_local.task_id = "nwt"
-            printer.start_recording()
-            printer.broadcast({"type": "thinking_start"})
-            barrier.wait()
-            barrier2.wait()
-            printer.broadcast({"type": "thinking_delta", "text": "analyzing..."})
-            printer.broadcast({"type": "thinking_end"})
-            results["nwt_events"] = printer.stop_recording()
-
-        def wt_task() -> None:
-            printer._thread_local.task_id = "wt"
-            printer.start_recording()
-            printer.broadcast({"type": "tool_call", "name": "Edit"})
-            printer.broadcast({"type": "tool_result", "content": "ok"})
-            barrier.wait()
-            results["wt_events"] = printer.stop_recording()
-            barrier2.wait()
-
-        t_nwt = threading.Thread(target=non_wt_task, daemon=True)
-        t_wt = threading.Thread(target=wt_task, daemon=True)
-        t_nwt.start()
-        t_wt.start()
-        t_nwt.join(timeout=5)
-        t_wt.join(timeout=5)
-
-        assert len(results["wt_events"]) == 2
-        assert results["wt_events"][0]["type"] == "tool_call"
-        assert results["wt_events"][1]["type"] == "tool_result"
-        assert len(results["nwt_events"]) == 3
-        assert results["nwt_events"][0]["type"] == "thinking_start"
-        assert results["nwt_events"][1]["type"] == "thinking_delta"
-        assert results["nwt_events"][2]["type"] == "thinking_end"
-
-    def test_start_wt_recording_does_not_overwrite_non_wt_recording(self) -> None:
-        """When the wt task calls start_recording() after the non-wt task has
-        already started recording, the non-wt task's events are not lost."""
-        printer = JsonPrinter()
-        barrier = threading.Barrier(2, timeout=5)
-        results: dict[str, list[dict]] = {}
-
-        def non_wt_task() -> None:
-            printer._thread_local.task_id = "nwt"
-            printer.start_recording()
-            printer.broadcast({"type": "tool_call", "name": "Read"})
-            barrier.wait()
-            printer.broadcast({"type": "tool_result", "content": "data"})
-            results["nwt_events"] = printer.stop_recording()
-
-        def wt_task() -> None:
-            printer._thread_local.task_id = "wt"
-            barrier.wait()
-            printer.start_recording()
-            printer.broadcast({"type": "text_delta", "text": "hello"})
-            results["wt_events"] = printer.stop_recording()
-
-        t_nwt = threading.Thread(target=non_wt_task, daemon=True)
-        t_wt = threading.Thread(target=wt_task, daemon=True)
-        t_nwt.start()
-        t_wt.start()
-        t_nwt.join(timeout=5)
-        t_wt.join(timeout=5)
-
-        assert len(results["nwt_events"]) == 2, (
-            f"Non-wt task should have 2 events, got {len(results['nwt_events'])}"
-        )
-        assert len(results["wt_events"]) == 1
-
-
-class TestStopWtConcurrentScenario(unittest.TestCase):
-    """End-to-end: stopping a worktree task while a non-worktree task streams."""
-
-    def test_stop_wt_preserves_non_wt_task_integrity(self) -> None:
-        """Stopping a worktree task while a non-worktree task streams thinking
-        tokens must not corrupt the non-worktree task's event types.
-
-        Simulates the exact interleaving:
-        1. Both tasks start and begin streaming
-        2. Wt task is stopped (stop_recording called)
-        3. Non-wt task continues streaming — its events must use correct types
-        """
-        printer = JsonPrinter()
-        barrier = threading.Barrier(2, timeout=5)
-        barrier2 = threading.Barrier(2, timeout=5)
-        nwt_events: list[dict] = []
-
-        def non_wt_task() -> None:
-            printer._thread_local.task_id = "nwt"
-            printer.start_recording()
-            printer._current_block_type = "thinking"
-            printer.broadcast({"type": "thinking_start", "taskId": "nwt"})
-            barrier.wait()
-            barrier2.wait()
-            delta_type = (
-                "thinking_delta"
-                if printer._current_block_type == "thinking"
-                else "text_delta"
-            )
-            printer.broadcast({"type": delta_type, "text": "reasoning...", "taskId": "nwt"})
-            printer._current_block_type = ""
-            printer.broadcast({"type": "thinking_end", "taskId": "nwt"})
-            nwt_events.extend(printer.stop_recording())
-
-        def wt_task() -> None:
-            printer._thread_local.task_id = "wt"
-            printer.start_recording()
-            printer._current_block_type = "tool_use"
-            barrier.wait()
-            printer.stop_recording()
-            barrier2.wait()
-
-        t_nwt = threading.Thread(target=non_wt_task, daemon=True)
-        t_wt = threading.Thread(target=wt_task, daemon=True)
-        t_nwt.start()
-        t_wt.start()
-        t_nwt.join(timeout=5)
-        t_wt.join(timeout=5)
-
-        types = [e["type"] for e in nwt_events]
-        assert types == ["thinking_start", "thinking_delta", "thinking_end"], (
-            f"Expected thinking events, got {types}. "
-            "Wt task's stop corrupted non-wt task's stream state."
-        )
+        _run_pair(stream, stop)
+        assert _types(results[streamer]) == [
+            "thinking_start", "thinking_delta", "thinking_end",
+        ]
+        assert results[streamer][1]["text"] == "reasoning..."
+        assert _types(results[stopper]) == ["thinking_end", "text_delta"]
 
 
 class TestBashStreamedCrossContamination(unittest.TestCase):
@@ -424,12 +299,13 @@ class _GatedBroadcastPrinter(JsonPrinter):
         super().__init__()
         self.in_broadcast = threading.Event()
         self.release = threading.Event()
+        self.released_in_time: list[bool] = []
 
     def broadcast(self, event: dict[str, Any]) -> None:
         """Hold a ``system_output`` send until released, then record it."""
         if event.get("type") == "system_output":
             self.in_broadcast.set()
-            self.release.wait(timeout=5)
+            self.released_in_time.append(self.release.wait(timeout=5))
         super().broadcast(event)
 
 
@@ -456,6 +332,9 @@ class TestFlushBashTOCTOU(unittest.TestCase):
         printer._thread_local.task_id = "tab1"
         with printer._bash_lock:
             printer._bash_state.buffer.append("stale-from-old-turn")
+        bash_state = printer._bash_states["tab1"]
+        new_turn: list[list[dict[str, Any]]] = []
+        errors: list[BaseException] = []
 
         def flush() -> None:
             printer._thread_local.task_id = "tab1"
@@ -465,53 +344,64 @@ class TestFlushBashTOCTOU(unittest.TestCase):
             printer._thread_local.task_id = "tab1"
             printer.cleanup_task("tab1")
             printer.start_recording()
+            printer.broadcast({"type": "text_delta", "text": "new-turn-marker"})
+            new_turn.append(printer.stop_recording())
 
-        flusher = threading.Thread(target=flush, daemon=True)
-        flusher.start()
-        assert printer.in_broadcast.wait(timeout=5)
-        cleaner = threading.Thread(target=cleanup_and_record, daemon=True)
-        cleaner.start()
-        cleaner.join(timeout=0.3)
+        flusher = threading.Thread(target=run_recording, args=(flush, errors), daemon=True)
+        cleaner = threading.Thread(
+            target=run_recording, args=(cleanup_and_record, errors), daemon=True,
+        )
+        taking = threading.Event()
+        notes = partial(noted_taking, cleaner, bash_state.flush_lock, taking)
         try:
+            flusher.start()
+            assert printer.in_broadcast.wait(timeout=5)
+            with Pause(locked_call.__code__, notes):
+                cleaner.start()
+                # The cleaner asks for the flush lock while the flusher,
+                # held in its broadcast, still owns it.
+                assert taking.wait(timeout=5), "cleanup_task() never took the flush lock"
+            assert not bash_state.flush_lock.acquire(blocking=False)
             assert cleaner.is_alive(), "cleanup_task() did not wait for the in-flight flush"
         finally:
             printer.release.set()
-        flusher.join(timeout=5)
-        cleaner.join(timeout=5)
-
-        events = printer.stop_recording()
-        stale = [e for e in events if e.get("type") == "system_output"]
-        assert len(stale) == 0, (
-            f"Stale bash text leaked into new recording: {stale}"
-        )
+            for thread in (flusher, cleaner):
+                if thread.ident is not None:
+                    thread.join(timeout=5)
+        assert not flusher.is_alive() and not cleaner.is_alive()
+        assert not errors, errors
+        assert printer.released_in_time == [True]
+        assert len(new_turn) == 1
+        assert [(e["type"], e.get("text")) for e in new_turn[0]] == [
+            ("text_delta", "new-turn-marker"),
+        ]
 
 
 
 class TestCleanupTab(unittest.TestCase):
     """``cleanup_task`` removes per-task state to prevent unbounded memory growth."""
 
-    def test_cleanup_removes_bash_state(self) -> None:
-        """After cleanup_task, the task's _BashState is removed from _bash_states."""
+    def test_cleanup_drops_bash_state_and_cancels_pending_timer(self) -> None:
+        """cleanup_task clears the buffer, cancels the pending flush timer and drops the state."""
         printer = JsonPrinter()
         printer._thread_local.task_id = "tab1"
+        timer = threading.Timer(999, _never_called)
+        timer.daemon = True
+        # Registered before the code under test runs: a regression that
+        # leaves the timer pending fails the test without stranding it.
+        self.addCleanup(timer.join, 2)
+        self.addCleanup(timer.cancel)
+        timer.start()
         with printer._bash_lock:
-            printer._bash_state.buffer.append("data")
-        assert "tab1" in printer._bash_states
+            bash_state = printer._bash_state
+            bash_state.buffer.append("data")
+            bash_state.timer = timer
         printer.cleanup_task("tab1")
+        timer.join(timeout=2)
+        assert not timer.is_alive(), "Timer should have been cancelled by cleanup_task"
+        assert bash_state.timer is None
+        assert bash_state.buffer == []
         assert "tab1" not in printer._bash_states
-
-    def test_cleanup_cancels_pending_timer(self) -> None:
-        """cleanup_task cancels any pending bash flush timer for the task."""
-        printer = JsonPrinter()
-        printer._thread_local.task_id = "tab1"
-        t = threading.Timer(999, lambda: None)
-        t.start()
-        with printer._bash_lock:
-            printer._bash_state.timer = t
-        assert t.is_alive()
-        printer.cleanup_task("tab1")
-        t.join(timeout=2)
-        assert not t.is_alive(), "Timer should have been cancelled by cleanup_task"
 
     def test_cleanup_removes_recording(self) -> None:
         """After cleanup_task, the task's recording is removed from _recordings."""

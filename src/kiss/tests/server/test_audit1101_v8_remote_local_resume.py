@@ -32,22 +32,39 @@ taken meanwhile.
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
+import sys
 import threading
-from types import FrameType
+from collections.abc import Callable
+from types import CodeType
 from typing import Any
 
 from kiss.agents.sorcar import persistence
 from kiss.server.remote_tabs import RemoteTab
 from kiss.tests.server.remote_tabs_probe import machine_of
-from kiss.tests.server.test_remote_tabs import RemoteTabsHarness, _FinishingModel
+from kiss.tests.server.test_remote_tabs import (
+    RemoteTabsHarness,
+    _FinishingModel,
+    _frames_of,
+    _frames_to,
+)
+
+_HELD = 20.0
+"""Seconds a wait made under a 60 s hold (the sub-agent's model call, a relay) may take."""
+
+
+def _is_frame_of(kind: str, tab_id: str, msg: dict[str, Any]) -> bool:
+    """Whether *msg* is a *kind* frame of the tab *tab_id*, however the frame names its tab."""
+    return msg.get("type") == kind and tab_id in (msg.get("tabId"), msg.get("tab_id"))
 
 
 class _HoldBetweenLockHolds:
     """Hold the thread relaying a *kind* frame of *tab_id* between the two lock holds.
 
-    A ``threading.settrace_all_threads`` hook on the real
-    :meth:`RemoteTab._relay_frame` (nothing is replaced), as
+    A ``sys.monitoring`` tool of its own, told of the lines and returns
+    of the real :meth:`RemoteTab._relay_frame` (nothing is replaced, and
+    no thread's own tracer is touched), as
     :class:`kiss.tests.server.pause.Pause`: the relay thread is held
     at the line of the second ``with self.lock:``, after the frame's
     eligibility was decided and the lock released, so a local resume
@@ -55,8 +72,12 @@ class _HoldBetweenLockHolds:
     that ends one of the stream's tabs leaves in that window for the
     owner's locks (:meth:`RemoteTabs.end_sub_tab`), and is held at
     that call.  ``held`` is set once the thread is held, ``passed``
-    once it returned.
+    once it returned, and ``expired`` once the hold ended after 60
+    seconds without a release.
     """
+
+    _TOOL = 4  # a ``sys.monitoring`` id of its own (``kiss.tests.server.pause``: 3)
+    _EVENTS = sys.monitoring.events.LINE | sys.monitoring.events.PY_RETURN
 
     def __init__(self, tab_id: str, kind: str = "task_events") -> None:
         self._tab_id = tab_id
@@ -65,42 +86,87 @@ class _HoldBetweenLockHolds:
         lines, first = inspect.getsourcelines(RemoteTab._relay_frame)
         at = "self._owner.end_sub_tab(" if kind == "subagentDone" else "with self.lock:"
         self._line = [first + i for i, s in enumerate(lines) if s.strip().startswith(at)][-1]
-        self._frame: FrameType | None = None
+        self._holder: int | None = None  # the ident of the held thread
         self.held = threading.Event()
         self.passed = threading.Event()
+        self.expired = False
         self._go = threading.Event()
 
     def __enter__(self) -> _HoldBetweenLockHolds:
-        threading.settrace_all_threads(self._trace)
+        mon = sys.monitoring
+        mon.use_tool_id(self._TOOL, "kiss.tests hold a relay between its lock holds")
+        mon.register_callback(self._TOOL, mon.events.LINE, self._on_line)
+        mon.register_callback(self._TOOL, mon.events.PY_RETURN, self._on_return)
+        mon.set_local_events(self._TOOL, self._code, self._EVENTS)
         return self
 
     def __exit__(self, *exc: object) -> None:
-        threading.settrace_all_threads(None)  # type: ignore[arg-type]
+        mon = sys.monitoring
+        mon.set_local_events(self._TOOL, self._code, 0)
+        mon.register_callback(self._TOOL, mon.events.LINE, None)
+        mon.register_callback(self._TOOL, mon.events.PY_RETURN, None)
+        mon.free_tool_id(self._TOOL)
         self.release()
 
     def release(self) -> None:
         """Let the held thread go on."""
         self._go.set()
 
-    def _trace(self, frame: FrameType, event: str, arg: Any) -> Any:
-        if frame.f_code is not self._code:
-            return None
-        msg = frame.f_locals.get("msg") or {}
-        if msg.get("type") != self._kind:
-            return None
-        if self._tab_id not in (msg.get("tabId"), msg.get("tab_id")):
-            return None
-        if event == "line" and frame.f_lineno == self._line and not self.held.is_set():
-            self._frame = frame
-            self.held.set()
-            self._go.wait(60)
-        elif event == "return" and frame is self._frame:
+    def _on_line(self, code: CodeType, line: int) -> None:
+        if line != self._line or self.held.is_set() or not self._relays_the_frame():
+            return
+        self._holder = threading.get_ident()
+        self.held.set()
+        self.expired = not self._go.wait(60)
+
+    def _on_return(self, code: CodeType, offset: int, retval: object) -> None:
+        if self._holder == threading.get_ident() and self._relays_the_frame():
             self.passed.set()
-        return self._trace
+
+    def _relays_the_frame(self) -> bool:
+        """Whether the monitored call (two frames up) relays a *kind* frame of the tab."""
+        msg = sys._getframe(2).f_locals.get("msg") or {}
+        return msg.get("type") == self._kind and self._tab_id in (
+            msg.get("tabId"), msg.get("tab_id"),
+        )
 
 
 class TestLocalChatResumeLeavesTheStream(RemoteTabsHarness):
     """The remote child's output never reaches the tab that shows a local chat."""
+
+    async def _local_takeover(
+        self,
+        child: str,
+        hold: _HoldBetweenLockHolds,
+        forbidden: Callable[[dict[str, Any]], bool],
+    ) -> list[dict[str, Any]]:
+        """Resume a local chat into *child* while *hold* holds the relay; return what leaked.
+
+        The caller triggered the frame *hold* waits for.  Once its
+        relay is held, a local chat is resumed into the tab, which
+        leaves the stream (one wait, ended well within the hold), and
+        the relay is released and waited out.  What it delivered was
+        sent before the reply to a request made after its return, so
+        the frames up to the reply of a ``getHistory`` made then hold
+        every frame it let through: the *forbidden* ones among them are
+        returned.
+        """
+        local_task, local_chat = persistence._add_task("ONLY LOCAL CHAT CONTENT")
+        tabs = self.server._server_api.remote_tabs
+        self.assertTrue(await asyncio.to_thread(hold.held.wait, 30), "the frame was never relayed")
+        self.assertEqual(machine_of(tabs, child), "box", "the sub-agent tab joined the stream")
+        await self._send({
+            "type": "resumeSession", "taskId": local_task, "chatId": local_chat, "tabId": child,
+        })
+        async with asyncio.timeout(_HELD):
+            local = await self._until("task_events", child)
+        self.assertEqual(local.get("chat_id"), local_chat)
+        self.assertEqual(machine_of(tabs, child), "", "the tab left the stream")
+        hold.release()
+        self.assertTrue(await asyncio.to_thread(hold.passed.wait, 30), "relay stuck")
+        self.assertFalse(hold.expired, "the hold ended on its own, not on the release")
+        await self._send({"type": "getHistory"})
+        return [msg for msg in await _frames_to(self.reader, "history") if forbidden(msg)]
 
     async def test_local_chat_resume_unbinds_a_joined_sub_agent_tab(self) -> None:
         root = "root-for-local-takeover"
@@ -108,7 +174,9 @@ class TestLocalChatResumeLeavesTheStream(RemoteTabsHarness):
         remote_task = str(spawned["task_id"])
         child = f"{root}__sub_{remote_task}"
         await self._send({"type": "resumeSession", "taskId": remote_task, "tabId": child})
-        await self._until("task_events", child)
+        # The sub-agent is held for 60 s: each wait made meanwhile has its own short deadline.
+        async with asyncio.timeout(_HELD):
+            await self._until("task_events", child)
         tabs = self.server._server_api.remote_tabs
         self.assertEqual(machine_of(tabs, child), "box", "the sub-agent tab joined the stream")
 
@@ -117,14 +185,8 @@ class TestLocalChatResumeLeavesTheStream(RemoteTabsHarness):
         await self._send({
             "type": "resumeSession", "taskId": local_task, "chatId": local_chat, "tabId": child,
         })
-        frames: list[dict[str, Any]] = []
-        for _ in range(300):
-            msg = await self._next()
-            frames.append(msg)
-            if msg.get("type") == "task_events" and msg.get("tabId") == child:
-                break
-        else:
-            raise AssertionError("the local chat was never replayed into the tab")
+        async with asyncio.timeout(_HELD):
+            frames = await _frames_to(self.reader, "task_events", child)
         self.assertEqual(frames[-1].get("chat_id"), local_chat)
         # The binding is told gone before the transcript, as a bound
         # tab's unbinding is: the drop-down shows this machine.
@@ -142,8 +204,7 @@ class TestLocalChatResumeLeavesTheStream(RemoteTabsHarness):
         # chat's tab's either.  The parent's run ends after it.
         _FinishingModel.released.set()
         leaked: list[dict[str, Any]] = []
-        for _ in range(400):
-            msg = await self._next()
+        async for msg in _frames_of(self.reader):
             if msg.get("tabId") == child and msg.get("type") in ("result", "status"):
                 leaked.append(msg)
             if msg.get("type") == "subagentDone" and msg.get("tab_id") == child:
@@ -157,6 +218,7 @@ class TestLocalChatResumeLeavesTheStream(RemoteTabsHarness):
                 break
         else:
             raise AssertionError("the parent's run never ended")
+        self.assertFalse(_FinishingModel.sub_agent_expired, "the sub-agent ended on its own")
         self.assertEqual(
             [m for m in leaked if str(m.get("taskId")) != local_task],
             [],
@@ -168,40 +230,19 @@ class TestLocalChatResumeLeavesTheStream(RemoteTabsHarness):
         spawned = await self._fan_out(root)
         remote_task = str(spawned["task_id"])
         child = f"{root}__sub_{remote_task}"
-        local_task, local_chat = persistence._add_task("ONLY LOCAL CHAT CONTENT")
-        tabs = self.server._server_api.remote_tabs
         with _HoldBetweenLockHolds(child) as hold:
             # The join's replay of the remote transcript is found
             # eligible, then held with the stream's lock released.
             await self._send({"type": "resumeSession", "taskId": remote_task, "tabId": child})
-            self.assertTrue(await asyncio.to_thread(hold.held.wait, 30), "no remote replay")
-            self.assertEqual(machine_of(tabs, child), "box", "the sub-agent tab joined the stream")
-            await self._send({
-                "type": "resumeSession", "taskId": local_task, "chatId": local_chat,
-                "tabId": child,
-            })
-            local = await self._until("task_events", child)
-            self.assertEqual(local.get("chat_id"), local_chat)
-            self.assertEqual(machine_of(tabs, child), "", "the tab left the stream")
-            hold.release()
-            self.assertTrue(await asyncio.to_thread(hold.passed.wait, 30), "relay stuck")
-        # The relay returned: what it delivered was sent before the
-        # reply to a request made now.
-        await self._send({"type": "getHistory"})
-        stale: list[dict[str, Any]] = []
-        for _ in range(300):
-            msg = await self._next()
-            if msg.get("type") == "history":
-                break
-            if msg.get("type") == "task_events" and msg.get("tabId") == child:
-                stale.append(msg)
-        else:
-            raise AssertionError("no history reply")
+            stale = await self._local_takeover(
+                child, hold, functools.partial(_is_frame_of, "task_events", child),
+            )
         self.assertEqual(
             [str(m.get("task_id")) for m in stale],
             [],
             "the remote transcript reached the tab after the local chat's",
         )
+        self.assertFalse(_FinishingModel.sub_agent_expired, "the sub-agent ended on its own")
 
     async def test_a_done_in_flight_cannot_close_the_tab_that_left_the_stream(self) -> None:
         root = "root-for-late-done"
@@ -209,35 +250,17 @@ class TestLocalChatResumeLeavesTheStream(RemoteTabsHarness):
         remote_task = str(spawned["task_id"])
         child = f"{root}__sub_{remote_task}"
         await self._send({"type": "resumeSession", "taskId": remote_task, "tabId": child})
-        await self._until("task_events", child)
-        local_task, local_chat = persistence._add_task("ONLY LOCAL CHAT CONTENT")
-        tabs = self.server._server_api.remote_tabs
+        async with asyncio.timeout(_HELD):  # the sub-agent is held for 60 s
+            await self._until("task_events", child)
         with _HoldBetweenLockHolds(child, "subagentDone") as hold:
             # The sub-agent's end is found to be the stream's to relay,
             # then held with the stream's lock released.
             _FinishingModel.released.set()
-            self.assertTrue(await asyncio.to_thread(hold.held.wait, 30), "no subagentDone")
-            self.assertEqual(machine_of(tabs, child), "box", "the sub-agent tab joined the stream")
-            await self._send({
-                "type": "resumeSession", "taskId": local_task, "chatId": local_chat,
-                "tabId": child,
-            })
-            local = await self._until("task_events", child)
-            self.assertEqual(local.get("chat_id"), local_chat)
-            self.assertEqual(machine_of(tabs, child), "", "the tab left the stream")
-            hold.release()
-            self.assertTrue(await asyncio.to_thread(hold.passed.wait, 30), "relay stuck")
-        await self._send({"type": "getHistory"})
-        stale: list[dict[str, Any]] = []
-        for _ in range(300):
-            msg = await self._next()
-            if msg.get("type") == "history":
-                break
-            if msg.get("type") == "subagentDone" and msg.get("tab_id") == child:
-                stale.append(msg)
-        else:
-            raise AssertionError("no history reply")
+            stale = await self._local_takeover(
+                child, hold, functools.partial(_is_frame_of, "subagentDone", child),
+            )
         self.assertEqual(stale, [], "the sub-agent's end closed the tab the local chat had taken")
+        self.assertFalse(_FinishingModel.sub_agent_expired, "the sub-agent ended on its own")
 
 
 if __name__ == "__main__":

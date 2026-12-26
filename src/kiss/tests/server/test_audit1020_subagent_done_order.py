@@ -23,8 +23,10 @@ test takes the state lock, which the mandatory-cleanup finally and
 thread is blocked right before the release, every pre-fix broadcast
 already out.  The replay runs on the test thread (the lock is
 re-entrant), exactly as a reconnecting client's would, and the viewer
-connection records what the daemon broadcast.  Only the LLM boundary
-is stubbed.
+connection records what the daemon broadcast.  The runs call a real
+loopback model (``local_model_server.serve``) that answers ``finish``;
+the child is held at the entry of its ``run`` by a
+:class:`~kiss.tests.server.pause.Pause`.
 
 Audit finding A20-1 (second test): the same window existed for every
 INTERMEDIATE row of a multi-``<task>`` child, whose ``subagentDone``
@@ -32,35 +34,60 @@ went out before the row was persisted and while the registry still
 reported the row live (the state is re-keyed only when the NEXT row is
 allocated).  A parent replay in that window reopened the finished row
 as a live sub-agent tab that nothing closed afterwards: the end-of-run
-signal names the last row only.  The child's thread is held at the
-exact statement by a trace hook the stub installs on it.
+signal names the last row only.  The child's thread is held on entry
+to the intermediate row's ``_persist_subtask_row`` by a ``Pause``.
 """
 
 from __future__ import annotations
 
-import sys
+import functools
 import threading
 import time
 from typing import Any
 
 from kiss.agents.sorcar import daemon_client
+from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.server import agent_state
 from kiss.server.server import _subagent_is_done
+from kiss.server.task_runner import _TaskRunnerMixin
+from kiss.tests.agents.sorcar.local_model_server import StreamingHandler, finish_body, serve
+from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.test_run_agent_subagent_tab import (
+    OFFLINE_RUN,
     PARENT_TAB_ID,
     DaemonLocalHarness,
     _viewer_sub_tab_id,
 )
 
 
+def _runs_prompt(marker: str, frame_locals: dict[str, Any]) -> bool:
+    """Match the ``run`` of the task *marker*: a *matching* of :class:`Pause`, with ``partial``."""
+    return marker in str(frame_locals.get("prompt_template", ""))
+
+
+def _persists_an_intermediate_row(frame_locals: dict[str, Any]) -> bool:
+    """Match ``_persist_subtask_row`` of a row the run goes on from (not its last one)."""
+    return bool(frame_locals["end_event"].get("run_continues"))
+
+
 class SubagentDoneOrderTest(DaemonLocalHarness):
     """The last-row ``subagentDone`` is ordered after the thread slot is released."""
+
+    def _offline_model(self) -> dict[str, Any]:
+        """The ``daemon_client.run`` model arguments of a loopback model that answers ``finish``.
+
+        The model server is closed by a cleanup that runs before the daemon stops.
+        """
+        url, _requests = self.enterContext(serve([finish_body("done")], StreamingHandler))
+        return {**OFFLINE_RUN, "model_config": {**OFFLINE_RUN["model_config"], "base_url": url}}
 
     def test_replay_during_child_teardown_still_closes_the_tab(self) -> None:
         """A tab announced as live during the child's teardown gets its ``subagentDone``."""
         child_marker = "child subagent task order-9f"
-        child_release = threading.Event()
-        self._install_stub({}, child_release, child_marker)
+        model = self._offline_model()
+        child_run = self.enterContext(
+            Pause(RelentlessAgent.run.__code__, functools.partial(_runs_prompt, child_marker))
+        )
         received = self._open_viewer()
 
         parent = daemon_client.run(
@@ -68,20 +95,25 @@ class SubagentDoneOrderTest(DaemonLocalHarness):
             work_dir=self.repo,
             endpoint_file=self.endpoint_file,
             timeout=60,
+            **model,
         )
         assert parent.success is True and parent.task_id
 
         child_out: dict[str, Any] = {}
 
         def dispatch_child() -> None:
-            child_out["result"] = daemon_client.run(
-                child_marker,
-                work_dir=self.repo,
-                parent_task_id=parent.task_id,
-                parent_tab_id=PARENT_TAB_ID,
-                endpoint_file=self.endpoint_file,
-                timeout=60,
-            )
+            try:
+                child_out["result"] = daemon_client.run(
+                    child_marker,
+                    work_dir=self.repo,
+                    parent_task_id=parent.task_id,
+                    parent_tab_id=PARENT_TAB_ID,
+                    endpoint_file=self.endpoint_file,
+                    timeout=60,
+                    **model,
+                )
+            except BaseException as e:  # surfaced on the test thread below
+                child_out["error"] = e
 
         dispatcher = threading.Thread(target=dispatch_child, daemon=True)
         dispatcher.start()
@@ -123,9 +155,10 @@ class SubagentDoneOrderTest(DaemonLocalHarness):
             # lock gates the thread while the test takes the second,
             # which the finally's own ``is_task_active`` clear and the
             # release both need.
+            assert child_run.paused.wait(30), "the child's run never started"
             printer._model_pick_lock.acquire()
             parked = True
-            child_release.set()
+            child_run.release()
             child_state = self._wait_for(
                 lambda: agent_state.get(child_task_id),
                 what="the child's state",
@@ -170,9 +203,11 @@ class SubagentDoneOrderTest(DaemonLocalHarness):
                 printer._model_pick_lock.release()
             if state_locked:
                 agent_server._state_lock.release()
-            child_release.set()
-        dispatcher.join(timeout=60)
+            child_run.release()
+            dispatcher.join(timeout=60)  # before the base teardown destroys the daemon
         assert not dispatcher.is_alive(), "child dispatch never returned"
+        assert not child_run.expired, "the child was let go by a timeout, not the test"
+        assert "error" not in child_out, child_out.get("error")
         assert child_out["result"].success is True
         self._wait_for(
             lambda: _subagent_is_done(child_task_id),
@@ -204,56 +239,42 @@ class SubagentDoneOrderTest(DaemonLocalHarness):
         """A parent replay between two ``<task>`` blocks never keeps the first row's tab open."""
         first_marker = "first child subtask a20-1"
         second_marker = "second child subtask a20-1"
-        held = threading.Event()
-        release = threading.Event()
-        second_release = threading.Event()
-
-        def hold_at_first_row_persistence(frame: Any, event: str, _arg: Any) -> None:
-            # Holds the child's thread on entry to the first
-            # ``_persist_subtask_row`` call (the intermediate row's),
-            # i.e. in the inter-subtask bookkeeping, before the next
-            # row is allocated and the state re-keyed to it.
-            if event == "call" and frame.f_code.co_name == "_persist_subtask_row":
-                sys.settrace(None)
-                held.set()
-                release.wait(timeout=30)
-            return None
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            prompt = str(kwargs.get("prompt_template", ""))
-            if first_marker in prompt:
-                sys.settrace(hold_at_first_row_persistence)
-            elif second_marker in prompt:
-                second_release.wait(timeout=30)
-            self_agent.total_tokens_used = 5
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = "success: true\nis_continue: false\nsummary: done\n"
-            printer = kwargs.get("printer") or getattr(self_agent, "printer", None)
-            if printer is not None:  # pragma: no branch
-                printer.print(raw, type="result", step_count=1, total_tokens=5, cost="$0.0010")
-            return raw
-
-        self._parent_class.run = stub_run
+        model = self._offline_model()
+        # The child's thread is held on entry to the intermediate row's
+        # ``_persist_subtask_row``, i.e. in the inter-subtask bookkeeping,
+        # before the next row is allocated and the state re-keyed to it;
+        # its second subtask is held at the entry of its ``run``.
+        first_row_persisted = Pause(
+            _TaskRunnerMixin._persist_subtask_row.__code__, _persists_an_intermediate_row
+        )
+        second_run = Pause(
+            RelentlessAgent.run.__code__, functools.partial(_runs_prompt, second_marker)
+        )
+        self.enterContext(Pauses(first_row_persisted, second_run))
         received = self._open_viewer()
         parent = daemon_client.run(
             "parent seed task",
             work_dir=self.repo,
             endpoint_file=self.endpoint_file,
             timeout=60,
+            **model,
         )
         assert parent.success is True and parent.task_id
         child_out: dict[str, Any] = {}
 
         def dispatch_child() -> None:
-            child_out["result"] = daemon_client.run(
-                f"<task>{first_marker}</task>\n<task>{second_marker}</task>",
-                work_dir=self.repo,
-                parent_task_id=parent.task_id,
-                parent_tab_id=PARENT_TAB_ID,
-                endpoint_file=self.endpoint_file,
-                timeout=60,
-            )
+            try:
+                child_out["result"] = daemon_client.run(
+                    f"<task>{first_marker}</task>\n<task>{second_marker}</task>",
+                    work_dir=self.repo,
+                    parent_task_id=parent.task_id,
+                    parent_tab_id=PARENT_TAB_ID,
+                    endpoint_file=self.endpoint_file,
+                    timeout=60,
+                    **model,
+                )
+            except BaseException as e:  # surfaced on the test thread below
+                child_out["error"] = e
 
         def new_tab_rows() -> list[str]:
             return [
@@ -276,8 +297,13 @@ class SubagentDoneOrderTest(DaemonLocalHarness):
         dispatcher.start()
         agent_server = self.server._agent_server
         try:
-            assert held.wait(timeout=30), "the child never reached its first row's persistence"
-            first_row = new_tab_rows()[0]
+            assert first_row_persisted.paused.wait(timeout=30), (
+                "the child never reached its first row's persistence"
+            )
+            # The viewer reads its socket on a loop of its own.
+            first_row = self._wait_for(
+                lambda: next(iter(new_tab_rows()), None), what="the first row's new_tab",
+            )
             first_sub_tab = _viewer_sub_tab_id(first_row)
             # A client replaying the parent now (a reconnect, a history
             # click) announces the first row's tab from the state it sees.
@@ -290,7 +316,7 @@ class SubagentDoneOrderTest(DaemonLocalHarness):
                 lambda: announcement_after(announced_from, first_sub_tab),
                 what="the replay's announcement of the first row",
             )
-            release.set()
+            first_row_persisted.release()
             # The second subtask runs on the same state, re-keyed to its
             # own row: the first row is history now, the second is live.
             second_row = self._wait_for(
@@ -325,10 +351,13 @@ class SubagentDoneOrderTest(DaemonLocalHarness):
             )
             assert announcement_after(replayed_from, first_sub_tab) is None
         finally:
-            release.set()
-            second_release.set()
-        dispatcher.join(timeout=60)
+            first_row_persisted.release()
+            second_run.release()
+            dispatcher.join(timeout=60)  # before the base teardown destroys the daemon
         assert not dispatcher.is_alive(), "child dispatch never returned"
+        expired = [p for p in (first_row_persisted, second_run) if p.expired]
+        assert not expired, f"the child was let go by a timeout, not the test: {expired}"
+        assert "error" not in child_out, child_out.get("error")
         assert child_out["result"].success is True
         self._wait_for(
             lambda: _subagent_is_done(second_row),

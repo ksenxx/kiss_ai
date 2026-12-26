@@ -14,15 +14,25 @@ is exercised on real rows and events.
 
 from __future__ import annotations
 
+import itertools
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
 import time
+from contextlib import closing
+from functools import partial
 from pathlib import Path
+from types import CodeType
 from typing import Any
 
+import pytest
 import yaml
 
 from kiss.agents.seas.ask import ask_sea
 from kiss.agents.seas.base.base_sea import WorkerSea
-from kiss.agents.sorcar import task_digest
+from kiss.agents.sorcar import db_files, history_archive, task_digest
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import (
     _add_task,
@@ -38,6 +48,9 @@ from kiss.tests.agents.sorcar.local_model_server import (
     serve,
     tool_call_body,
 )
+from kiss.tests.agents.sorcar.test_task_digest_sweep1026 import _collect
+from kiss.tests.persistence_helpers import close_db, use_home
+from kiss.tests.server.pause import LineStep, Pause
 
 _NOW_MS = int(time.time() * 1000)
 
@@ -181,6 +194,75 @@ def test_context_as_of_an_instant_reads_the_usage_of_the_children_it_lists() -> 
     assert f"[{ids[0]}] steps=9, cost=$0.90, started " in task_digest.context(parent)
     queried = [one for one in ids if any(f"'{one}'" in sql for sql in statements)]
     assert queried == listed
+
+
+# Another process of the same history: it brings the chat of a task back from the archive.
+_BRINGING_BACK = """
+import sys
+
+from kiss.agents.sorcar import history_archive
+
+assert history_archive.ensure_live(task_id=sys.argv[1])
+"""
+
+
+def test_a_task_of_an_archived_chat_is_digested_where_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inside ``where_task_is`` a task the daily pass archived is read from the archive.
+
+    With its sub-task and the events of both; nothing is brought back for
+    a digest.  Outside the block the readers see the live database alone.
+    """
+    from kiss.agents.sorcar import persistence
+
+    use_home(monkeypatch, tmp_path / "home")
+    then = int((time.time() - 45 * 86_400) * 1000)
+    parent, other = (
+        _persist(prompt, [{"type": "text_delta", "text": "Dispatching."}],
+                 extra={"startTs": then, "endTs": then + 90_000}, result="done")
+        for prompt in ("Old fan-out", "Old chat")
+    )
+    # The child's row grew after its end (a late charge): at 70 s it held what its event states.
+    held = {"type": "usage_info", "text": "Steps: 5, Total tokens: 10,000, Budget: $0.5000, ",
+            "total_steps": 5, "cost": "$0.5000", "ts": then + 30_000}
+    child = _persist(
+        "Old part", [held], result="done",
+        extra={"subagent": {"parent_task_id": parent}, "startTs": then + 10_000,
+               "endTs": then + 60_000, "steps": 9, "cost": 0.9},
+    )
+    with task_digest.where_task_is(parent):  # still live: the block changes nothing
+        assert task_digest.load_task(parent) is not None
+    db = persistence._get_db()
+    db.execute("UPDATE task_history SET timestamp = ?", (then / 1000,))
+    db.commit()
+    assert history_archive.run().tasks == 3
+
+    assert task_digest.load_task(parent) is None
+    with task_digest.where_task_is(parent):
+        task = task_digest.load_task(parent)
+        assert task is not None and [ev["text"] for ev in task["events"]] == ["Dispatching."]
+        assert [row["id"] for row in task_digest.child_tasks(parent)] == [child]
+        past = task_digest.context(parent, as_of_ms=then + 70_000)
+    assert f"[{child}] steps=5, cost=$0.50, started " in past
+    with task_digest.where_task_is("no-such-task"):
+        assert task_digest.load_task("no-such-task") is None
+    assert db.execute("SELECT COUNT(*) FROM task_history").fetchone()[0] == 0
+    # A task that another process brings back has left the archive with its events, whatever
+    # a statement that is not read to its end holds of it for the thread's connection.
+    with task_digest.where_task_is(other):
+        kept = persistence._get_db().execute("SELECT id FROM task_history WHERE id = ?", (other,))
+        subprocess.run(
+            [sys.executable, "-c", _BRINGING_BACK, other], check=True, timeout=120,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+        assert task_digest.load_task(other) is None
+        kept.close()
+    assert task_digest.load_task(other) is not None
+    # An archive that cannot be read hides its tasks and takes nothing else down.
+    (tmp_path / "home" / "history.old.db").write_bytes(b"not a database")
+    with task_digest.where_task_is(parent):
+        assert task_digest.load_task(parent) is None
+    close_db()
 
 
 def test_context_of_a_finished_task_without_children() -> None:
@@ -347,6 +429,259 @@ def test_event_time_prefers_ts_and_falls_back_to_the_row_timestamp() -> None:
     assert task_digest.load_task("missing") is None
 
 
+def test_load_task_reads_the_row_and_its_events_in_one_snapshot() -> None:
+    """A task another process deletes between the row's SELECT and the events' is read whole.
+
+    Read apart, the row came back with no event: a task the history never held.  So it
+    did in a transaction that the caller had begun on this thread's connection.
+    """
+    from kiss.agents.sorcar import persistence
+
+    db = persistence._get_db()
+    for begun in (False, True):
+        task_id = _persist("Run the benchmark", [{"type": "text_delta", "text": "one"}])
+
+        def delete_the_task(_entered: dict[str, Any]) -> bool:
+            """Commit another process's delete of the task as the events' SELECT is to run."""
+            with closing(db_files.connect(persistence._DB_PATH, isolation_level=None)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("DELETE FROM events WHERE task_id = ?", (task_id,))
+                other.execute("DELETE FROM task_history WHERE id = ?", (task_id,))
+                other.execute("COMMIT")
+            return False
+
+        if begun:
+            db.execute("BEGIN")
+        try:
+            with Pause(persistence._select_event_rows.__code__, delete_the_task):
+                task = task_digest.load_task(task_id)
+        finally:
+            if begun:
+                db.execute("ROLLBACK")
+        assert task is not None and [ev["text"] for ev in task["events"]] == ["one"]
+        assert task_digest.load_task(task_id) is None
+
+    # A transaction of this thread's connection is the caller's.  What it has not
+    # committed is not in the history: the read neither sees it nor ends it.
+    task_id = _persist("Run the benchmark", [{"type": "text_delta", "text": "two"}])
+    db.execute("BEGIN")
+    try:
+        db.execute("UPDATE task_history SET task = 'during' WHERE id = ?", (task_id,))
+        task = task_digest.load_task(task_id)
+        assert db.in_transaction
+        pending = db.execute("SELECT task FROM task_history WHERE id = ?", (task_id,)).fetchone()
+    finally:
+        db.execute("ROLLBACK")
+    assert task is not None and (task["task"], pending[0]) == ("Run the benchmark", "during")
+    assert [ev["text"] for ev in task["events"]] == ["two"]
+
+
+# Another process of the same history.  For each task id on its input it flushes the
+# task's last event and then saves its result, as the task's own process does when the
+# task ends, and says ``ended``.
+_ENDING_PEER = """
+import sys
+
+import kiss.agents.sorcar.persistence as th
+
+for line in sys.stdin:
+    task_id = line.strip()
+    th._append_chat_event({"type": "text_delta", "text": "two"}, task_id=task_id)
+    th._flush_chat_events(task_id)
+    th._save_task_result("done", task_id, success=True)
+    print("ended", flush=True)
+"""
+
+
+def _end(peer: subprocess.Popen[str], task_id: str) -> None:
+    """Have the ending peer end task *task_id*, and wait until it has."""
+    assert peer.stdin is not None and peer.stdout is not None
+    peer.stdin.write(task_id + "\n")
+    peer.stdin.flush()
+    assert peer.stdout.readline() == "ended\n"
+
+
+def _held(task: dict[str, Any] | None) -> tuple[str, ...]:
+    """Return what a read found the history to hold of a task: its result, its events' texts."""
+    assert task is not None
+    return (task["result"], *(ev["text"] for ev in task["events"]))
+
+
+def _read_as_the_task_ends(peer: subprocess.Popen[str], code: CodeType) -> set[tuple[str, ...]]:
+    """Return what reads found of tasks that *peer* ended before each line of *code* in turn."""
+    seen = set()
+    for step in itertools.count():
+        task_id = _persist("Run the benchmark", [{"type": "text_delta", "text": "one"}])
+        hold = LineStep(step, code)
+        tasks: list[dict[str, Any] | None] = []
+        load = partial(_collect, partial(task_digest.load_task, task_id), tasks)
+        reader = threading.Thread(target=hold.run, args=(load,))
+        reader.start()
+        assert hold.held.wait(60)
+        _end(peer, task_id)
+        hold.release()
+        reader.join(60)
+        assert not reader.is_alive()
+        seen.add(_held(tasks[0]))
+        if not hold.reached:  # the read ended first: every line was tried
+            break
+    return seen
+
+
+def test_load_task_reads_both_files_of_the_history_in_one_snapshot() -> None:
+    """A task another process ends while it is read comes back as the history held it.
+
+    The row and the events are in two files, and a transaction sees each as of its
+    first read of that file.  With the events' file read first, a task that ended before
+    the row's file was read came back ``done`` without its last event.  The other
+    process ends a task before each line of a read in turn, and of each look of a read
+    at the versions of the files.  What this thread's connection read of the task
+    before it ended and has not let go of, in a statement that is not read to its end
+    or in a transaction, is not what the read returns.  A history that changes at
+    every look ends the read: it does not go on for as long as the changes do.
+    """
+    from kiss.agents.sorcar import persistence
+
+    # Ended before the read looked, or after: never the row of one and the events of the other.
+    whole = {("done", "one", "two"), ("Agent Failed Abruptly", "one")}
+    db = persistence._get_db()
+    with subprocess.Popen(
+        [sys.executable, "-c", _ENDING_PEER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    ) as peer:
+        assert _read_as_the_task_ends(peer, task_digest.load_task.__code__) == whole
+        assert _read_as_the_task_ends(peer, task_digest._file_versions.__code__) == whole
+        for begun in (False, True):
+            task_id = _persist("Run the benchmark", [{"type": "text_delta", "text": "one"}])
+            if begun:
+                db.execute("BEGIN")
+            kept = db.execute("SELECT seq FROM events WHERE task_id = ?", (task_id,))
+            try:
+                if begun:
+                    kept.fetchall()  # read to its end: the transaction keeps what it read
+                _end(peer, task_id)
+                task = task_digest.load_task(task_id)
+            finally:
+                kept.close()
+                if begun:
+                    db.execute("ROLLBACK")
+            assert _held(task) == ("done", "one", "two")
+        assert peer.stdin is not None
+        peer.stdin.close()
+    assert peer.returncode == 0
+
+    task_id, elsewhere = (_persist("Run the benchmark", []) for _ in range(2))
+    looks = itertools.count(1)
+    with closing(db_files.connect(persistence._DB_PATH, isolation_level=None)) as other:
+
+        def change_the_history(_entered: dict[str, Any]) -> bool:
+            """Commit a change to another task as the read is to look at the versions."""
+            other.execute(
+                "UPDATE task_history SET steps = ? WHERE id = ?", (next(looks), elsewhere))
+            return False
+
+        with Pause(task_digest._file_versions.__code__, change_the_history):
+            with pytest.raises(sqlite3.OperationalError, match="changed during each"):
+                task_digest.load_task(task_id)
+    assert next(looks) == 2 * task_digest._SNAPSHOT_ATTEMPTS + 1
+    assert _held(task_digest.load_task(task_id)) == ("Agent Failed Abruptly",)
+
+
+def test_messages_to_a_running_task_are_told_from_its_prompt_and_from_side_queries() -> None:
+    """A message sent before the task printed its prompt is kept; only a real ``/ask`` is left out.
+
+    The task's own prompt is the first one that is no message (``steer``).
+    The agent read a message that only looks like ``/ask <question>``, and
+    a question that waited in its queue (its echo is flagged ``read``, or a
+    ``steer_settled`` names it: the task had no row yet).
+    """
+    task_id = _persist("Run the benchmark", [
+        {"type": "prompt", "text": "correct it now", "steer": True},
+        {"type": "prompt",
+         "text": "## Previous tasks\nOLD CONTEXT MUST NOT APPEAR\n\nRun the benchmark"},
+        {"type": "prompt", "text": "/askme anything", "steer": True},
+        {"type": "prompt", "text": "  /ask after a space", "steer": True, "promptIds": "p9"},
+        {"type": "prompt", "text": "/ask", "steer": True},
+        {"type": "prompt", "text": "/ask typed before the row", "steer": True,
+         "promptIds": [7, "p1"]},
+        {"type": "steer_settled", "steer": True, "promptIds": ["p1"]},
+        {"type": "prompt", "text": "/ask sent with no id", "steer": True, "read": True},
+        {"type": "prompt", "text": "/ask a real question", "steer": True, "promptIds": ["p2"]},
+        {"type": "ask_answer", "question": "a real question", "text": "42", "success": True},
+    ])
+    assert _entries(task_digest.transcript_page(task_id)) == [
+        "[0] USER: correct it now",
+        "[1] USER: /askme anything",
+        "[2] USER: /ask after a space",
+        "[3] USER: /ask",
+        "[4] USER: /ask typed before the row",
+        "[5] USER: /ask sent with no id",
+        "[6] ASK ANSWER: Q: a real question",
+    ]
+
+
+def _summary_call(rounds: object, at: float) -> dict[str, Any]:
+    """Return a persisted ``summary`` call that states *rounds* at *at* (epoch ms)."""
+    return {"type": "tool_call", "name": "summary", "description": "recap", "ts": at,
+            "extras": {"rounds_left": rounds}}
+
+
+def test_context_states_the_rounds_the_newest_summary_plans() -> None:
+    """The header carries the ``rounds_left`` of the newest summary that states a number.
+
+    The printer stores the argument as a string in the event's
+    ``extras``; a summary without it or with no whole number is passed
+    over, a negative count reads as "unknown", and the context
+    as of an instant before a summary shows the count stated before it.
+    """
+    now = int(time.time() * 1000)
+    task_id = _persist("p", [
+        {"type": "prompt", "text": "p", "ts": now - 800_000},
+        _summary_call("3", now - 600_000),
+        _summary_call("two", now - 400_000),
+        _summary_call(" 1 ", now - 300_000),
+        {"type": "tool_call", "name": "summary", "description": "no count", "ts": now - 200_000},
+        {"type": "tool_call", "name": "Bash", "ts": now - 100_000, "extras": {"rounds_left": "9"}},
+    ], extra={"startTs": now - 900_000})
+    text = task_digest.context(task_id, max_chars=1, as_of_ms=now - 90_000)
+    assert "older entries elided" in text and "recap" not in text
+    when = task_digest._fmt_ts(now - 300_000)
+    assert f"Rounds still planned: 1 (reported {when}, 3 min 30 s ago)" in text
+    earlier = task_digest.context(task_id, as_of_ms=now - 350_000)
+    assert "Rounds still planned: 3 (" in earlier
+    assert "Rounds still planned" not in task_digest.context(
+        task_id, as_of_ms=now - 650_000,
+    )
+    unsure = _persist("p", [_summary_call(2, now - 1000), _summary_call(-1, now)])
+    assert "Rounds still planned: unknown (" in task_digest.context(unsure)
+    undated = _persist("p", [_summary_call(0, float("inf"))])
+    assert "Rounds still planned: 0 (reported unknown)" in task_digest.context(undated)
+
+
+def test_only_the_tasks_own_complete_declarations_update_its_plan() -> None:
+    """A plan may precede the first summary, or change between summaries."""
+    at = int(time.time() * 1000) - 10_000
+    task_id = _persist("p", [
+        {"type": "text_delta", "text": "Rounds left: 1", "ts": at},
+        {"type": "text_delta", "text": "2.\nStarting now.", "ts": at + 1},
+        {"type": "thinking_delta", "text": "Rounds left: 8.", "ts": at + 2},
+        {"type": "prompt", "text": "Rounds left: 9.", "ts": at + 3},
+        {"type": "tool_result", "content": "Rounds left: 5.", "ts": at + 4},
+        {"type": "text_delta", "text": "Example:\nRounds left: 6.", "ts": at + 5},
+        _summary_call(3, at + 6),
+        {"type": "tool_call", "name": "Bash", "ts": at + 7,
+         "description": "Rounds left: 2. Run checks", "command": "echo done"},
+        {"type": "tool_call", "name": "Bash", "ts": at + 8,
+         "description": "Examine the log", "command": "Rounds left: 42."},
+        {"type": "text_delta", "text": "Rounds left: 0.", "ts": at + 9},
+    ])
+    assert "Rounds still planned" not in task_digest.context(task_id, as_of_ms=at)
+    assert "Rounds still planned: 12 (" in task_digest.context(task_id, as_of_ms=at + 5)
+    assert "Rounds still planned: 3 (" in task_digest.context(task_id, as_of_ms=at + 6)
+    assert "Rounds still planned: 2 (" in task_digest.context(task_id, as_of_ms=at + 8)
+    assert "Rounds still planned: 0 (" in task_digest.context(task_id)
+
+
 def _write(path: Path, text: str) -> None:
     """Write *text* to *path*, creating parent directories."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -510,11 +845,26 @@ def test_context_keeps_the_newest_entries_within_the_budget(tmp_path: Path) -> N
         "[... 1 older entries elided ...]\n[1] RESULT"
     )
 
+    # Nothing is elided when everything fits, also when the first entry is
+    # shorter than the marker that would stand for it.  A past instant fixes
+    # the header's clock.
+    short = _persist("p", [{"type": "tool_result", "content": c} for c in ("A", "y" * 300, "z")])
+    as_of = int(time.time() * 1000)
+    time.sleep(0.002)
+    whole = task_digest.context(short, max_chars=10**9, as_of_ms=as_of)
+    assert whole.endswith("\n[0] RESULT: A\n[1] RESULT: " + "y" * 300 + "\n[2] RESULT: z")
+    assert task_digest.context(short, max_chars=len(whole), as_of_ms=as_of) == whole
+    assert task_digest.context(short, max_chars=len(whole) - 1, as_of_ms=as_of).endswith(
+        "\n[... 2 older entries elided ...]\n[2] RESULT: z"
+    )
+
     # The newest entry is kept whole even when it alone overflows the budget.
     tight = task_digest.context(task_id, max_chars=10)
     assert tight.endswith(
         "[... 399 older entries elided ...]\n[399] RESULT: result 399\n" + "y" * 300
     )
+    lone = _persist("p", [{"type": "tool_result", "content": "A"}])
+    assert task_digest.context(lone, max_chars=10).endswith("first) ==\n[0] RESULT: A")
     # The sub-agent section is bounded as well: 200 worker children (each
     # with a full-length task and result) and no transcript entries list
     # the first 2 and the last 20 children around a count of the omitted ones.

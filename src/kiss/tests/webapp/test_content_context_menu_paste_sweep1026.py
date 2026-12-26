@@ -36,7 +36,7 @@ from __future__ import annotations
 import http.server
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 import pytest
@@ -74,21 +74,69 @@ window.__menu = ContentContextMenu.installContentContextMenu(document, {
 </body></html>"""
 
 
-class _Handler(http.server.BaseHTTPRequestHandler):
-    """Serve the fixture page with the two production scripts inlined."""
+class _InlinePage(http.server.BaseHTTPRequestHandler):
+    """Answer every GET with the ``body`` of the subclass :func:`inline_page` makes."""
+
+    body = b""
+    timeout = 10  # a client that stalls mid-request is dropped
 
     def do_GET(self) -> None:  # noqa: N802  (http.server API)
         """Answer every path with the page."""
-        body = PAGE.replace(b"/*MENU_JS*/", MENU_JS.read_bytes())
-        body = body.replace(b"/*TAB_JS*/", TAB_JS.read_bytes())
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(self.body)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(self.body)
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         """Keep the test output free of request logs."""
+
+
+@contextmanager
+def inline_page(body: bytes, *, clipboard: bool = True) -> Iterator[Page]:
+    """Serve *body* at every path of 127.0.0.1 and yield a Chromium page on it.
+
+    The page's scripts are inline, so ``load`` means they ran: they must
+    have set ``window.__menu`` (no handle is a script error, the page's
+    errors are the message), and no script may throw before the use ends.
+    *clipboard* grants the async clipboard (127.0.0.1 is a secure context).
+    The server is bounded as :func:`kiss.tests.conftest.serve_http`'s: a
+    stalled client is dropped after 10 s and the listener's accept has a
+    deadline, so the shutdown never blocks; its thread must have ended.
+    """
+    handler = type("_Page", (_InlinePage,), {"body": body})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.socket.settimeout(0.5)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            try:
+                context = browser.new_context()
+                if clipboard:
+                    context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
+                page = context.new_page()
+                errors: list[str] = []
+                page.on("pageerror", lambda exc: errors.append(str(exc)))
+                goto_retrying_network_change(page, origin + "/", wait_until="load")
+                assert page.evaluate("() => !!window.__menu"), errors
+                yield page
+                assert errors == []
+            finally:
+                browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=30)
+    assert not thread.is_alive(), "fixture HTTP server failed to stop"
+
+
+def _page() -> AbstractContextManager[Page]:
+    """The fixture page, its two production scripts inlined, the clipboard allowed."""
+    body = PAGE.replace(b"/*MENU_JS*/", MENU_JS.read_bytes())
+    return inline_page(body.replace(b"/*TAB_JS*/", TAB_JS.read_bytes()))
 
 
 def _menu(page: Page, selector: str, action: str) -> None:
@@ -137,35 +185,6 @@ def _copy(page: Page, selector: str, position: Position | None = None) -> str:
         item.click()
 
     return _clipboard_after(page, copy)
-
-
-@contextmanager
-def _page() -> Iterator[Page]:
-    """Serve the fixture page and yield a Chromium page on it, the clipboard allowed."""
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    origin = f"http://127.0.0.1:{server.server_address[1]}"
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch()
-            try:
-                context = browser.new_context()
-                context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
-                page = context.new_page()
-                errors: list[str] = []
-                page.on("pageerror", lambda exc: errors.append(str(exc)))
-                goto_retrying_network_change(page, origin + "/", wait_until="load")
-                # The scripts are inline, so "load" means they ran: no handle is a script error.
-                assert page.evaluate("() => !!window.__menu"), errors
-                yield page
-            finally:
-                browser.close()
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "fixture HTTP server failed to stop"
 
 
 @pytest.mark.timeout(180)
@@ -386,18 +405,86 @@ def test_paste_asked_for_in_a_hidden_field_does_not_land_in_the_focused_control(
         assert page.evaluate("window.__inputs") == ["url=" + pasted]
 
 
+# Select the characters [start, end) of the text of ``#ce-text`` (a span in
+# the contenteditable ``#ce``) and return the middle of that range.
+_SELECT_IN_CE = """([start, end]) => {
+  const text = document.getElementById('ce-text').firstChild;
+  const range = document.createRange();
+  range.setStart(text, start);
+  range.setEnd(text, end);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+  const box = range.getBoundingClientRect();
+  return {x: box.left + box.width / 2, y: box.top + box.height / 2};
+}"""
+
+
+@pytest.mark.timeout(180)
+def test_paste_in_a_contenteditable_lands_only_where_it_was_asked_for() -> None:
+    """Paste in a contenteditable replaces the native selection it was
+    chosen on, and only that: a selection moved while the clipboard read
+    was pending gets nothing and fires no ``input``.
+
+    Native throughout: the range is selected before the right-click on it
+    (which keeps it), the editability is the span's, inherited from
+    ``#ce``, and the move is a one-shot ``click`` listener on the Paste
+    item, added after the menu's own, so it runs once the real
+    ``readText`` has started (the hook of the hidden-field test above).
+    The test's own ``readText`` afterwards is answered behind the menu's."""
+    with _page() as page:
+        page.evaluate(
+            "() => { document.getElementById('ce').innerHTML = "
+            "'<span id=\"ce-text\">abcdef</span>'; }"
+        )
+        page.evaluate("() => navigator.clipboard.writeText('X')")
+        page.evaluate("() => { window.__inputs.length = 0; }")
+        item = '#sorcar-content-context-menu .sorcar-ctx-item[data-action="paste"]'
+        at = page.evaluate(_SELECT_IN_CE, [1, 2])
+        page.mouse.click(at["x"], at["y"], button="right")
+        page.evaluate(
+            """([item, select]) => document.querySelector(item).addEventListener(
+              'click', () => (0, eval)(select)([4, 5]), {once: true})""",
+            [item, _SELECT_IN_CE],
+        )
+        page.click(item)
+        assert page.evaluate("() => navigator.clipboard.readText()") == "X"
+        page.wait_for_timeout(100)
+        assert _value(page, "#ce") == "abcdef"
+        assert page.evaluate("window.__inputs") == []
+        # Untouched until the read lands: the selection is replaced.
+        at = page.evaluate(_SELECT_IN_CE, [1, 2])
+        page.mouse.click(at["x"], at["y"], button="right")
+        page.click(item)
+        page.wait_for_function("() => window.__inputs.length > 0", timeout=10000)
+        assert _value(page, "#ce") == "aXcdef"
+        assert page.evaluate("window.__inputs") == ["ce=aXcdef"]
+
+
 # The real clipboard, each read answered only when the test calls
 # ``window.__release()``: the wait of a browser that asks the user first.
+# ``window.__reads`` counts the reads asked for, and a release answers its
+# read once: a second call, with no new read held, throws.
 # No real read lasts across the test's input: headless Chromium refuses an
 # ungranted one at once and answers a granted one before the next key.
 _HOLD_READS = """() => {
   const real = navigator.clipboard;
+  window.__reads = 0;
   Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
     readText: () => new Promise(resolve => {
-      window.__release = async () => resolve(await real.readText());
+      window.__reads += 1;
+      window.__release = async () => {
+        window.__release = null;
+        resolve(await real.readText());
+      };
     }),
   }});
 }"""
+
+
+def _held_read(page: Page, reads: int) -> None:
+    """Wait until the page has asked ``_HOLD_READS`` for read number *reads*."""
+    page.wait_for_function("n => window.__reads === n", arg=reads, timeout=10000)
 
 
 @pytest.mark.timeout(180)
@@ -420,11 +507,14 @@ def test_paste_answered_after_the_native_selection_moved_does_not_land() -> None
         page.evaluate("() => navigator.clipboard.writeText('7')")
         page.evaluate(_HOLD_READS)
         page.evaluate("html => { document.getElementById('ce').innerHTML = html; }", nested)
+        reads = 0
         for field, value in (("#num", "12"), ("#mail", "a@b"), ("#nested", "12")):
             for name, move in moves.items():
                 page.click(field)
                 page.keyboard.press("End")
                 _menu(page, field, "paste")
+                reads += 1
+                _held_read(page, reads)
                 move(page, field)
                 page.evaluate("() => window.__release()")
                 assert _value(page, field) == value, (field, name)
@@ -432,6 +522,8 @@ def test_paste_answered_after_the_native_selection_moved_does_not_land() -> None
             page.keyboard.press("End")
             page.click(field, button="right")
             page.keyboard.press("Enter")
+            reads += 1
+            _held_read(page, reads)
             page.evaluate("() => window.__release()")
             assert _value(page, field) == value + "7", field
         page.click("#ro", button="right")

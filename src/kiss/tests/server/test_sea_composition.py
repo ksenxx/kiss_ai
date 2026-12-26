@@ -38,7 +38,13 @@ from typing import Any
 import pytest
 
 from kiss.agents.seas.base.base_sea import WORKER_DEFAULTS, BaseSea, ChannelSea, WorkerSea
-from kiss.agents.sorcar import agent_dispatch, channel_workspace, daemon_client, sea_commands
+from kiss.agents.sorcar import (
+    agent_dispatch,
+    channel_workspace,
+    cron_agent,
+    daemon_client,
+    sea_commands,
+)
 from kiss.agents.sorcar.agent_dispatch import resolve_agent
 from kiss.agents.sorcar.sea_apply import (
     CHANNEL_PREAMBLE,
@@ -64,12 +70,13 @@ from kiss.agents.sorcar.sea_settings import (
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core.config import kiss_home
-from kiss.core.kiss_agent import KISSAgent
 from kiss.core.llm_reply import LLMReply
 from kiss.core.tool_verdict import ALLOW
 from kiss.server import sorcar
-from kiss.tests.agents.sorcar.conftest import reset_sea_registry
-from kiss.tests.server.test_append_basic_tools import DaemonRunApiHarness
+from kiss.tests.server.conftest import write_file
+from kiss.tests.server.parallel_agent_harness import STANDIN_MODEL
+from kiss.tests.server.test_ask_side_channel import _AskDaemon
+from kiss.tests.server.test_sea_model_entries import SeaModelHarness
 
 BASE_SEA = """
 from kiss.agents.seas.base.base_sea import WorkerSea
@@ -124,12 +131,6 @@ class Sea(BaseSea):
     def settings(self, settings):
         return settings | {}
 """
-
-
-def _write(path: Path, source: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source, encoding="utf-8")
-    return path
 
 
 def _mro_names(sea: BaseSea) -> list[str]:
@@ -202,31 +203,13 @@ def test_inherited_settings_fold_base_first_and_a_base_lays_its_defaults_under()
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def registry(tmp_path: Path) -> Iterator[Path]:
-    folder = tmp_path / "seas"
-    folder.mkdir()
-    home = kiss_home()
-    home.mkdir(parents=True, exist_ok=True)
-    seas_md = home / "SEAS.md"
-    previous = seas_md.read_text(encoding="utf-8") if seas_md.is_file() else None
-    seas_md.write_text(f"{folder}\n", encoding="utf-8")
-    reset_sea_registry()
-    yield folder
-    if previous is None:
-        seas_md.unlink(missing_ok=True)
-    else:
-        seas_md.write_text(previous, encoding="utf-8")
-    reset_sea_registry()
-
-
-def test_inheriting_by_command_name_and_by_path_chains_both_classes(registry: Path) -> None:
-    base = _write(registry / "basey" / "basey_sea.py", BASE_SEA)
-    by_name = _write(
-        registry / "byname" / "byname_sea.py", DERIVED_SEA_TEMPLATE.format(base="basey"),
+def test_inheriting_by_command_name_and_by_path_chains_both_classes(seas_folder: Path) -> None:
+    base = write_file(seas_folder / "basey" / "basey_sea.py", BASE_SEA)
+    by_name = write_file(
+        seas_folder / "byname" / "byname_sea.py", DERIVED_SEA_TEMPLATE.format(base="basey"),
     )
-    by_path = _write(
-        registry / "bypath" / "bypath_sea.py",
+    by_path = write_file(
+        seas_folder / "bypath" / "bypath_sea.py",
         "from pathlib import Path\n"
         + DERIVED_SEA_TEMPLATE.format(base="../basey/basey_sea.py").replace(
             "sea_class('../basey/basey_sea.py')",
@@ -269,9 +252,9 @@ def test_inheriting_by_command_name_and_by_path_chains_both_classes(registry: Pa
         assert not hooks & overridden
 
 
-def test_inheritance_errors_name_the_script(registry: Path) -> None:
+def test_inheritance_errors_name_the_script(seas_folder: Path) -> None:
     # ``extends`` is a removed settings key: the error says what replaced it.
-    extends = _write(registry / "extends_sea.py", """
+    extends = write_file(seas_folder / "extends_sea.py", """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class Sea(BaseSea):
@@ -283,7 +266,7 @@ class Sea(BaseSea):
         match=r"settings\(\) key 'extends' was removed: a SEA extends another by Python inherit",
     ):
         sea_settings(extends)
-    missing = _write(registry / "missing_sea.py", """
+    missing = write_file(seas_folder / "missing_sea.py", """
 from kiss.agents.sorcar.sea_commands import sea_class
 
 class Sea(sea_class('nobody')):
@@ -294,7 +277,7 @@ class Sea(sea_class('nobody')):
         match=r"missing_sea.py' failed to import: .*sea_class\('nobody'\): not a registered SEA",
     ):
         sea_layers(missing)
-    gone = _write(registry / "gone_sea.py", """
+    gone = write_file(seas_folder / "gone_sea.py", """
 from kiss.agents.sorcar.sea_commands import sea_class
 
 class Sea(sea_class('gone.py')):
@@ -310,8 +293,8 @@ class Sea(sea_class('gone.py')):
         sea_class("~no-such-user/x.py")
     # A channel SEA may inherit from a worker base; a picker base may run
     # under a channel SEA; either way the run is a channel.
-    _write(registry / "wbase" / "wbase_sea.py", BASE_SEA)
-    chan2 = _write(registry / "chan2" / "chan2_sea.py", """
+    write_file(seas_folder / "wbase" / "wbase_sea.py", BASE_SEA)
+    chan2 = write_file(seas_folder / "chan2" / "chan2_sea.py", """
 from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.sorcar.sea_commands import sea_class
 
@@ -323,7 +306,7 @@ class Chan(sea_class('wbase'), ChannelSea):
     layers = sea_layers(chan2)
     assert _mro_names(layers[0]) == ["BaseSea", "WorkerSea", "ChannelSea", "Sea", "Chan"]
     assert is_channel(layers) is True
-    wbase = registry / "wbase" / "wbase_sea.py"
+    wbase = seas_folder / "wbase" / "wbase_sea.py"
     cmd: dict[str, Any] = {"seaPath": str(chan2), "prompt": "p", "workspace": "acct"}
     assert held_workspace(cmd, load_layers(cmd)) == "acct"
     assert held_workspace({"seaPath": str(chan2)}, layers) == "default"
@@ -338,22 +321,24 @@ class Chan(sea_class('wbase'), ChannelSea):
 
 
 def test_a_class_shared_by_the_picker_base_and_the_script_contributes_once(
-    registry: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    seas_folder: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tally = tmp_path / "tally.txt"
     tally.write_text("", encoding="utf-8")
     counting = (
         "from pathlib import Path\n"
-        f"Path({str(tally)!r}).open('a').write({{name!r}} + '\\n')\n"
+        f"with Path({str(tally)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write({name!r} + '\\n')\n"
     )
-    _write(registry / "root" / "root_sea.py", counting.format(name="root") + """
+    write_file(seas_folder / "root" / "root_sea.py", counting.format(name="root") + """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class Root(BaseSea):
     def prompt(self, task):
         return '[root] ' + task
 """)
-    picker = _write(registry / "picker" / "picker_sea.py", counting.format(name="picker") + """
+    picker = write_file(
+        seas_folder / "picker" / "picker_sea.py", counting.format(name="picker") + """
 from kiss.agents.sorcar.sea_commands import sea_class
 
 class Picker(sea_class('root')):
@@ -362,7 +347,8 @@ class Picker(sea_class('root')):
     def prompt(self, task):
         return '[picker] ' + task
 """)
-    direct = _write(registry / "direct" / "direct_sea.py", counting.format(name="direct") + """
+    direct = write_file(
+        seas_folder / "direct" / "direct_sea.py", counting.format(name="direct") + """
 from kiss.agents.sorcar.sea_commands import sea_class
 
 class Direct(sea_class('picker')):
@@ -384,7 +370,8 @@ class Direct(sea_class('picker')):
     assert base_settings(layers)["use_web_tools"] is True
     # A common ancestor keeps its place under the base chain: a sibling
     # of the picker that shares its root still applies root once, first.
-    sibling = _write(registry / "sibling" / "sibling_sea.py", counting.format(name="sibling") + """
+    sibling = write_file(
+        seas_folder / "sibling" / "sibling_sea.py", counting.format(name="sibling") + """
 from kiss.agents.sorcar.sea_commands import sea_class
 
 class Sibling(sea_class('root')):
@@ -396,13 +383,13 @@ class Sibling(sea_class('root')):
     assert _mro_names(layers[1]) == ["BaseSea", "Root", "Sibling"]
     assert evaluate_sea(layers, "t").prompt == "[sibling] [picker] [root] t"
     # The base IS the script: one layer.
-    root = registry / "root" / "root_sea.py"
+    root = seas_folder / "root" / "root_sea.py"
     assert [layer.path for layer in sea_layers(root, base=root)] == [root.resolve()]
     # A script may also import the picker's class the ordinary way, through a
     # ``sys.path`` entry that is a symlink to the picker's folder: the class is
     # the picker's own file under another spelling of its path, and each of its
     # methods still contributes once (audit 2026-11-21, S11/F2).
-    aliased = _write(registry / "aliasedbase" / "aliasedbase_sea.py", """
+    aliased = write_file(seas_folder / "aliasedbase" / "aliasedbase_sea.py", """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 def shared_tool(x: str) -> str:
@@ -419,7 +406,7 @@ class Shared(BaseSea):
     def tools(self, tools):
         return tools + [shared_tool]
 """)
-    importer = _write(registry / "importer" / "importer_sea.py", """
+    importer = write_file(seas_folder / "importer" / "importer_sea.py", """
 from aliasedbase_sea import Shared
 
 class Importer(Shared):
@@ -443,7 +430,7 @@ class Importer(Shared):
         sys.modules.pop("aliasedbase_sea", None)
     # A script may leave anything in its module's ``__file__``: a path no file
     # can have (an embedded NUL) is compared as it is spelt.
-    odd = _write(registry / "odd" / "odd_sea.py", """
+    odd = write_file(seas_folder / "odd" / "odd_sea.py", """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 __file__ = 'no\\0file'
@@ -482,7 +469,7 @@ class Sea(BaseSea):
     def settings(self, settings):
         return settings | {}
 """
-    sea = _write(tmp_path / "typed_sea.py", typed_source)
+    sea = write_file(tmp_path / "typed_sea.py", typed_source)
     first = sys.modules[type(sea_layers(sea)[0]).__module__]
     assert typing.get_type_hints(first.Box)["item"] is first.Item
     sea.write_text("def settings(:\n", encoding="utf-8")
@@ -499,7 +486,7 @@ class Sea(BaseSea):
 
 
 def test_prompt_method_is_checked(tmp_path: Path) -> None:
-    sea = _write(tmp_path / "empty_sea.py", """
+    sea = write_file(tmp_path / "empty_sea.py", """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class Sea(BaseSea):
@@ -508,7 +495,7 @@ class Sea(BaseSea):
 """)
     with pytest.raises(SeaError, match=r"prompt\(\) of SEA .* non-empty string"):
         evaluate_sea(sea_layers(sea), "t")
-    sea = _write(tmp_path / "num_sea.py", """
+    sea = write_file(tmp_path / "num_sea.py", """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class Sea(BaseSea):
@@ -519,12 +506,12 @@ class Sea(BaseSea):
         evaluate_sea(sea_layers(sea), "t")
     # A module-level ``prompt`` is no hook: without a BaseSea subclass the
     # file is not a SEA at all.
-    sea = _write(tmp_path / "const_sea.py", "def prompt(task):\n    return task\n")
+    sea = write_file(tmp_path / "const_sea.py", "def prompt(task):\n    return task\n")
     with pytest.raises(
         SeaError, match=r"must define exactly one subclass of BaseSea.* found none",
     ):
         evaluate_sea(sea_layers(sea), "t")
-    sea = _write(tmp_path / "raises_sea.py", """
+    sea = write_file(tmp_path / "raises_sea.py", """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class Sea(BaseSea):
@@ -533,7 +520,7 @@ class Sea(BaseSea):
 """)
     with pytest.raises(SeaError, match=r"prompt\(\) of SEA .* raised: KeyError"):
         evaluate_sea(sea_layers(sea), "t")
-    sea = _write(tmp_path / "noprompt_sea.py", PLAIN_SEA)
+    sea = write_file(tmp_path / "noprompt_sea.py", PLAIN_SEA)
     run = evaluate_sea(sea_layers(sea), "kept")
     # No ``prompt()``/``tools()``: the task is kept and the tools hook is the identity.
     assert run.prompt == "kept" and run.tools_hook is not None
@@ -562,15 +549,19 @@ class Sea(BaseSea):
 
 
 @pytest.fixture
-def captured(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    calls: list[dict[str, Any]] = []
+def run_frames(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, Any]]]:
+    """The ``run`` frames a loopback daemon stand-in received from the real ``daemon_client.run``.
 
-    def capture_run(prompt: str, **kwargs: Any) -> daemon_client.TaskResult:
-        calls.append({"prompt": prompt, **kwargs})
-        return daemon_client.TaskResult(text="ok", success=True, cost=0.0, tokens=0, steps=0)
-
-    monkeypatch.setattr(daemon_client, "run", capture_run)
-    return calls
+    ``run_agent`` dispatches to it as to the local daemon; each frame is
+    what really went over the wire, answered with a successful result.
+    """
+    daemon = _AskDaemon()
+    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+    try:
+        yield daemon.frames
+    finally:
+        daemon.close()
 
 
 def test_every_agent_spelling_resolves_to_a_script_path() -> None:
@@ -585,14 +576,14 @@ def test_every_agent_spelling_resolves_to_a_script_path() -> None:
 
 
 def test_work_dir_option_and_script_work_dir(
-    tmp_path: Path, captured: list[dict[str, Any]],
+    tmp_path: Path, run_frames: list[dict[str, Any]],
 ) -> None:
     caller = tmp_path / "caller"
     (caller / "sub").mkdir(parents=True)
     pinned = tmp_path / "pinned"
     pinned.mkdir()
-    plain = _write(caller / "plain.py", PLAIN_SEA)
-    pinning = _write(caller / "pinning.py", f"""
+    plain = write_file(caller / "plain.py", PLAIN_SEA)
+    pinning = write_file(caller / "pinning.py", f"""
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class Sea(BaseSea):
@@ -601,18 +592,21 @@ class Sea(BaseSea):
 """)
     run_agent = agent_dispatch.make_run_agent_tool(str(caller))
     run_agent("t", str(plain))
-    assert captured[-1]["work_dir"] == str(caller)
+    assert len(run_frames) == 1 and run_frames[-1]["type"] == "run"
+    assert run_frames[-1]["workDir"] == str(caller)
     run_agent("t", str(plain), options='{"work_dir": " sub "}')
-    assert captured[-1]["work_dir"] == str(caller / "sub")
-    assert run_agent("t", str(plain), options=json.dumps({"work_dir": str(tmp_path)})) != ""
-    assert captured[-1]["work_dir"] == str(tmp_path)
+    assert run_frames[-1]["workDir"] == str(caller / "sub")
+    out = run_agent("t", str(plain), options=json.dumps({"work_dir": str(tmp_path)}))
+    assert _AskDaemon.ANSWER in out, out
+    assert run_frames[-1]["workDir"] == str(tmp_path)
     # The explicit option wins over the script's work_dir; the script's
     # applies when the option is absent, and a locked work_dir refuses the option.
     run_agent("t", str(pinning), options='{"work_dir": "sub"}')
-    assert captured[-1]["work_dir"] == str(caller / "sub")
+    assert run_frames[-1]["workDir"] == str(caller / "sub")
     run_agent("t", str(pinning))
-    assert captured[-1]["work_dir"] == str(pinned)
-    locking = _write(caller / "locking.py", f"""
+    assert run_frames[-1]["workDir"] == str(pinned)
+    sent = len(run_frames)
+    locking = write_file(caller / "locking.py", f"""
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class Sea(BaseSea):
@@ -629,14 +623,17 @@ class Sea(BaseSea):
         "Error: options key 'append_to_system_prompt' was renamed to "
         "'add_to_system_prompt'; use the new name."
     )
+    # Neither refused call reached the daemon.
+    assert len(run_frames) == sent
     run_agent("t", str(plain), options='{"add_to_system_prompt": "S", "add_to_prompt": "P"}')
-    assert captured[-1]["add_to_system_prompt"] == "S"
-    assert captured[-1]["add_to_prompt"] == "P"
+    assert run_frames[-1]["appendToSystemPrompt"] == "S"
+    assert run_frames[-1]["appendToPrompt"] == "P"
     # ``workspace`` travels as its own wire field; nothing is held here.
     run_agent("t", "ntfy", options='{"workspace": "acct-2"}')
-    assert captured[-1]["workspace"] == "acct-2"
-    assert Path(captured[-1]["sea_path"]).parts[-2:] == ("ntfy", "ntfy_sea.py")
-    assert captured[-1]["work_dir"] == str(kiss_home() / "channel_work")
+    assert run_frames[-1]["workspace"] == "acct-2"
+    assert Path(run_frames[-1]["seaPath"]).parts[-2:] == ("ntfy", "ntfy_sea.py")
+    assert run_frames[-1]["workDir"] == str(kiss_home() / "channel_work")
+    assert len(run_frames) == sent + 2
     assert "KISS_CHANNEL_WORKSPACE" not in os.environ
 
 
@@ -667,7 +664,7 @@ def test_lock_on_a_relative_work_dir_agrees_across_the_wire_without_a_caller_dir
     a call the dispatcher admits is a call the daemon admits, and the
     run lands in ``agent_work/x``, not ``agent_work/x/x``.
     """
-    locking = _write(tmp_path / "rel_locked.py", """
+    locking = write_file(tmp_path / "rel_locked.py", """
 from kiss.agents.seas.base.base_sea import BaseSea
 
 class Sea(BaseSea):
@@ -754,17 +751,17 @@ def test_an_ill_typed_write_is_refused_under_both_linearizations_of_a_diamond() 
 
 
 def test_is_parallel_is_inherited_from_the_calling_agent(
-    tmp_path: Path, captured: list[dict[str, Any]],
+    tmp_path: Path, run_frames: list[dict[str, Any]],
 ) -> None:
     parent = SorcarAgent("parent")
     parent.model_name = "gpt-6-astra"
     parent._is_parallel = False
     # Asks for sub-agents: a child on the parent's own model family is not refused.
     parent.task_description = "run the sub-agents"
-    plain = _write(tmp_path / "plain.py", PLAIN_SEA)
+    plain = write_file(tmp_path / "plain.py", PLAIN_SEA)
     run_agent = agent_dispatch.make_run_agent_tool(str(tmp_path), parent)
     run_agent("t", str(plain))
-    assert captured[-1]["is_parallel"] is False
+    assert len(run_frames) == 1 and run_frames[-1]["isParallel"] is False
     # Not a setting: ``run_parallel`` is N ``run_agent`` calls, so the
     # old option is refused with that explanation.
     out = run_agent("t", str(plain), options='{"allow_fan_out": true}')
@@ -773,10 +770,11 @@ def test_is_parallel_is_inherited_from_the_calling_agent(
     ), out
     # A sub-task that inherits nothing, or has no parent (standalone
     # use), gets the daemon default: fan-out on.
+    assert len(run_frames) == 1
     run_agent("t", str(plain), options='{"inherit": false}')
-    assert captured[-1]["is_parallel"] is True
+    assert len(run_frames) == 2 and run_frames[-1]["isParallel"] is True
     agent_dispatch.make_run_agent_tool(str(tmp_path))("t", str(plain))
-    assert captured[-1]["is_parallel"] is True
+    assert len(run_frames) == 3 and run_frames[-1]["isParallel"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -784,17 +782,19 @@ def test_is_parallel_is_inherited_from_the_calling_agent(
 # ---------------------------------------------------------------------------
 
 
-class SeaCompositionDaemonTest(DaemonRunApiHarness):
+def _channel_workspace() -> str | None:
+    """Return the channel workspace the run sees in its environment."""
+    return os.environ.get(channel_workspace.WORKSPACE_ENV_VAR)
+
+
+class SeaCompositionDaemonTest(SeaModelHarness):
     """Runs on a real local daemon with the executor LLM loop replaced by a recorder."""
+
+    run_observers = {"workspace": _channel_workspace}
 
     def setUp(self) -> None:
         super().setUp()
-        reset_sea_registry()
         self.folder = Path(self.tmpdir) / "user_seas"
-
-    def tearDown(self) -> None:
-        reset_sea_registry()
-        super().tearDown()
 
     def _register(self) -> None:
         home = kiss_home()
@@ -802,44 +802,6 @@ class SeaCompositionDaemonTest(DaemonRunApiHarness):
         (home / "SEAS.md").write_text(f"{self.folder}\n", encoding="utf-8")
         self.addCleanup((home / "SEAS.md").unlink, missing_ok=True)
         sea_commands.refresh_registry()
-
-    def _record_runs(self, runs: list[dict[str, Any]]) -> None:
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                return ""
-            arguments = dict(kwargs.get("arguments") or {})
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0001
-            self_agent.step_count = 1
-            if "task_description" not in arguments:
-                return "result: prior progress\n"
-            runs.append({
-                "model_name": kwargs.get("model_name"),
-                "system_prompt": str(kwargs.get("system_prompt") or ""),
-                "prompt": str(arguments["task_description"]),
-                "tool_names": sorted(t.__name__ for t in (kwargs.get("tools") or [])),
-                "workspace": os.environ.get(channel_workspace.WORKSPACE_ENV_VAR),
-            })
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:  # pragma: no branch
-                printer.print(
-                    raw, type="result", step_count=1, total_tokens=1, cost="$0.0001",
-                )
-            return raw
-
-        KISSAgent.run = stub_run  # type: ignore[assignment,method-assign]
-
-    def _run(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
-        runs: list[dict[str, Any]] = []
-        self._record_runs(runs)
-        result = sorcar.run(
-            prompt, work_dir=self.repo,
-            endpoint_file=self.endpoint_file, timeout=60, **kwargs,
-        )
-        assert result.success is True, result
-        assert len(runs) == 1, runs
-        return runs[0]
 
     def _channel_source(self, extra_methods: str = "") -> str:
         return f"""
@@ -854,12 +816,12 @@ class Chan(ChannelSea):
 {extra_methods}"""
 
     def test_slash_command_on_a_derived_sea_runs_the_whole_chain(self) -> None:
-        _write(self.folder / "basey" / "basey_sea.py", BASE_SEA)
-        _write(
+        write_file(self.folder / "basey" / "basey_sea.py", BASE_SEA)
+        write_file(
             self.folder / "derived" / "derived_sea.py", DERIVED_SEA_TEMPLATE.format(base="basey"),
         )
         self._register()
-        run = self._run("/derived do it")
+        run = self._run("/derived do it", model=STANDIN_MODEL)
         assert run["prompt"].startswith("# Task\n[derived] [base] do it"), run["prompt"]
         assert "BASE-ADD" in run["prompt"] and "DERIVED-ADD" in run["prompt"]
         assert run["system_prompt"].startswith("BASE SYSTEM")
@@ -893,11 +855,11 @@ class Sea(BaseSea):
     def tools(self, tools):
         return tools + [TOOL]
 """
-        nameless = _write(
+        nameless = write_file(
             self.folder / "nameless" / "nameless_sea.py",
             source.replace("TOOL", "functools.partial(greet, name='Ada')"),
         )
-        _write(self.folder / "wrapped" / "wrapped_sea.py", source.replace("TOOL", "greet_ada"))
+        write_file(self.folder / "wrapped" / "wrapped_sea.py", source.replace("TOOL", "greet_ada"))
         self._register()
         refusal = (
             f"tools() of SEA {str(nameless)!r} returned a tool that has no __name__ (a partial)"
@@ -907,16 +869,17 @@ class Sea(BaseSea):
         self._record_runs(runs)
         result = sorcar.run(
             "/nameless hi", work_dir=self.repo, endpoint_file=self.endpoint_file, timeout=60,
+            model=STANDIN_MODEL, model_config=self.model_server.model_config,
         )
         assert result.success is False and refusal in result.text, result
         assert runs == []
-        assert "greet_ada" in self._run("/wrapped hi")["tool_names"]
+        assert "greet_ada" in self._run("/wrapped hi", model=STANDIN_MODEL)["tool_names"]
 
     def test_channel_run_holds_its_workspace_for_the_run_and_releases_it(self) -> None:
         # ``tools()`` runs with the run's workspace active (a channel
         # agent loads its credentials there), so the tool it builds is
         # named after the workspace it saw.
-        chan = _write(self.folder / "chan" / "chan_sea.py", self._channel_source(f"""
+        chan = write_file(self.folder / "chan" / "chan_sea.py", self._channel_source(f"""
     def tools(self, tools):
         def probe() -> str:
             '''Probe.'''
@@ -925,22 +888,22 @@ class Sea(BaseSea):
         return tools + [probe]
 """))
         assert channel_workspace.WORKSPACE_ENV_VAR not in os.environ
-        run = self._run("hello", sea_path=str(chan), workspace="acct-7")
+        run = self._run("hello", sea_path=str(chan), workspace="acct-7", model=STANDIN_MODEL)
         assert run["workspace"] == "acct-7"
         assert "ws_acct-7" in run["tool_names"], run["tool_names"]
         assert CHANNEL_PREAMBLE.format(name="chan") in run["system_prompt"]
         assert channel_workspace.WORKSPACE_ENV_VAR not in os.environ
-        run = self._run("hello", sea_path=str(chan))
+        run = self._run("hello", sea_path=str(chan), model=STANDIN_MODEL)
         assert run["workspace"] == "default"
         assert "ws_default" in run["tool_names"], run["tool_names"]
         assert channel_workspace.WORKSPACE_ENV_VAR not in os.environ
         # A client-sent daemon-side field is dropped, never honoured.
-        plain = _write(self.folder / "plain_sea.py", PLAIN_SEA)
-        run = self._run("hello", sea_path=str(plain), workspace="acct-7")
+        plain = write_file(self.folder / "plain_sea.py", PLAIN_SEA)
+        run = self._run("hello", sea_path=str(plain), workspace="acct-7", model=STANDIN_MODEL)
         assert run["workspace"] is None
 
     def test_conflicting_workspace_fails_within_the_bounded_wait(self) -> None:
-        chan = _write(self.folder / "chan" / "chan_sea.py", self._channel_source())
+        chan = write_file(self.folder / "chan" / "chan_sea.py", self._channel_source())
         from kiss.server import task_runner
 
         original = task_runner.WORKSPACE_WAIT_TIMEOUT_SECONDS
@@ -954,6 +917,7 @@ class Sea(BaseSea):
                 "hello", work_dir=self.repo,
                 sea_path=str(chan), workspace="mine",
                 endpoint_file=self.endpoint_file, timeout=60,
+                model=STANDIN_MODEL, model_config=self.model_server.model_config,
             )
             assert result.success is False
             assert "workspace 'mine' could not be activated" in result.text, result

@@ -44,8 +44,12 @@ import pytest
 from websockets.asyncio.client import connect
 
 from kiss.core.brand import PRODUCT_NAME
+from kiss.server import html_views
+from kiss.server.html_views import MAX_WAITERS, WAIT_SECONDS
+from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import posix_only
 from kiss.tests.server.conftest import no_verify_ssl
+from kiss.tests.server.pause import Pause, any_call
 from kiss.tests.server.test_content_tab_file_links import (
     _HTML_SOURCE,
     _ServerHarness,
@@ -113,6 +117,14 @@ def _get(harness: _ServerHarness, path: str) -> tuple[int, dict[str, str], bytes
 def _token() -> str:
     """A token as the page mints it: 16 random bytes in hex."""
     return secrets.token_hex(16)
+
+
+def _await_waiters(harness: _ServerHarness, count: int) -> None:
+    """Return once *count* requests wait for their documents on the daemon."""
+    deadline = time.monotonic() + WAIT_SECONDS / 2
+    while harness.server._html_views.waiting < count:
+        assert time.monotonic() < deadline, f"{count} requests never came to wait"
+        time.sleep(0.02)
 
 
 @posix_only("POSIX $BROWSER script")
@@ -291,6 +303,30 @@ def test_a_malformed_token_stages_nothing_and_is_refused_at_once(
     assert _get(harness, "/view/")[0] == 404
 
 
+def test_the_later_upload_of_a_token_is_its_document(harness: _ServerHarness) -> None:
+    """A token staged again while the daemon asks whose its document is keeps the later upload.
+
+    The daemon asks on a worker thread whether it still serves the sender of a document, when
+    the document is staged and at every request for it: the thread is held there.  A request
+    that asked about a document that is its token's no longer is answered as for a token no
+    document has.
+    """
+    token = _token()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with Pause(html_views._unserved.__code__, any_call) as asked:
+            first = pool.submit(_stage, harness, [{"token": token, "html": "<p>first</p>"}])
+            assert asked.paused.wait(30), "the first upload was never asked about"
+            _stage(harness, [{"token": token, "html": "<p>second</p>"}])
+        first.result(30)
+        assert _get(harness, f"/view/{token}/x.html")[2] == b"<p>second</p>"
+        with Pause(html_views._unserved.__code__, any_call) as asked:
+            answer = pool.submit(_get, harness, f"/view/{token}/x.html")
+            assert asked.paused.wait(30), "the request was never asked about"
+            _stage(harness, [{"token": token, "html": "<p>third</p>"}])
+        assert answer.result(30)[0] == 404
+    assert _get(harness, f"/view/{token}/x.html")[2] == b"<p>third</p>"
+
+
 def test_the_oldest_documents_are_dropped_first(harness: _ServerHarness) -> None:
     # By size: two documents of 33 MiB do not fit the 64 MiB the daemon keeps.
     big = [_token(), _token()]
@@ -299,39 +335,74 @@ def test_the_oldest_documents_are_dropped_first(harness: _ServerHarness) -> None
         _stage(harness, [{"token": token, "name": "big.html", "html": token + filler}])
     status, _, body, _ = _get(harness, f"/view/{big[1]}/big.html")
     assert (status, len(body)) == (200, len(big[1]) + len(filler))
-    # By count: the ninth small document pushes the first one out.
-    small = [_token() for _ in range(9)]
-    _stage(harness, [{"token": token, "html": f"<p>{token}</p>"} for token in small])
-    for token in small[1:]:
-        assert _get(harness, f"/view/{token}/x.html")[2] == f"<p>{token}</p>".encode()
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        dropped = [
-            pool.submit(_get, harness, f"/view/{token}/x.html") for token in (big[0], small[0])
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        # The first is gone already: its request finds nothing and waits.
+        dropped = [pool.submit(_get, harness, f"/view/{big[0]}/big.html")]
+        _await_waiters(harness, 1)
+        # By count: nine small documents and the big one make ten, so
+        # the two oldest go.
+        small = [_token() for _ in range(9)]
+        _stage(harness, [{"token": token, "html": f"<p>{token}</p>"} for token in small])
+        for token in small[1:]:
+            assert _get(harness, f"/view/{token}/x.html")[2] == f"<p>{token}</p>".encode()
+        dropped += [
+            pool.submit(_get, harness, f"/view/{token}/x.html") for token in (big[1], small[0])
         ]
-        assert [answer.result(60)[0] for answer in dropped] == [404, 404]
+        assert [answer.result(60)[0] for answer in dropped] == [404, 404, 404]
 
 
-def test_a_request_waits_for_a_late_upload_then_gives_up(harness: _ServerHarness) -> None:
-    waiting = [_token() for _ in range(8)]
+def test_a_request_waits_for_a_late_upload(harness: _ServerHarness) -> None:
+    token = _token()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        answer = pool.submit(_get, harness, f"/view/{token}/late.html")
+        _await_waiters(harness, 1)
+        # The upload of the request's document arrives after the request.
+        _stage(harness, [{"token": token, "name": "late.html", "html": "<p>late</p>"}])
+        status, _, body, seconds = answer.result(30)
+    assert (status, body) == (200, b"<p>late</p>")
+    assert seconds < WAIT_SECONDS, "the upload woke the request"
+    assert harness.server._html_views.waiting == 0
+
+
+async def _probe_when_saturated(
+    server: RemoteAccessServer, tokens: list[str],
+) -> tuple[list[bytes | None], int]:
+    """Once :data:`MAX_WAITERS` requests wait, ask *server* for *tokens*; answers and count.
+
+    Each probe asks as a request of the daemon does, with its question
+    about a document's sender.  The probes run in the loop step that sees
+    the count full and must not suspend (each is answered at once): a
+    callback scheduled just before them would have run by then, and no
+    waiter's timer can expire in between and free its place.
+    """
+    views = server._html_views
+    async with asyncio.timeout(WAIT_SECONDS / 2):
+        while views.waiting < MAX_WAITERS:
+            await asyncio.sleep(0.01)
+    turn_ended: list[bool] = []
+    asyncio.get_running_loop().call_soon(turn_ended.append, True)
+    gone = server._agent_server._removed_user_refusal
+    documents = [await views.get(token, gone) for token in tokens]
+    assert not turn_ended, "a ninth request was not answered at once"
+    return documents, views.waiting
+
+
+def test_eight_requests_wait_then_give_up_and_a_ninth_is_answered_at_once(
+    harness: _ServerHarness,
+) -> None:
+    # An upload that carried no text stages nothing.
     not_text = _token()
+    _stage(harness, [{"token": not_text, "html": 7}])
     with ThreadPoolExecutor(max_workers=8) as pool:
-        answers = [pool.submit(_get, harness, f"/view/{token}/late.html") for token in waiting]
-        deadline = time.monotonic() + 8
-        while harness.server._html_views.waiting < 8:
-            assert time.monotonic() < deadline, "the eight requests never came to wait"
-            time.sleep(0.02)
-        # Eight requests wait: a ninth is answered at once.  So is one
-        # for a token whose upload carried no text: nothing was staged.
-        _stage(harness, [{"token": not_text, "html": 7}])
-        for token in (_token(), not_text):
-            status, _, _, seconds = _get(harness, f"/view/{token}/late.html")
-            assert status == 404 and seconds < 5
-        # The upload of the first request's document arrives after the request.
-        _stage(harness, [{"token": waiting[0], "name": "late.html", "html": "<p>late</p>"}])
-        status, _, body, _ = answers[0].result(30)
-        assert (status, body) == (200, b"<p>late</p>")
-        for answer in answers[1:]:
+        answers = [pool.submit(_get, harness, f"/view/{_token()}/late.html") for _ in range(8)]
+        # Eight requests wait: a ninth is answered at once, whatever it names.
+        documents, waiting = harness.run(
+            _probe_when_saturated(harness.server, [_token(), not_text]),
+        )
+        assert documents == [None, None]
+        assert waiting == MAX_WAITERS, "a ninth request took a place"
+        for answer in answers:
             status, _, body, seconds = answer.result(30)
             assert status == 404 and GONE in body.decode("utf-8")
-            assert seconds >= 9.5, "the request waited ten seconds for its document"
+            assert seconds >= WAIT_SECONDS - 0.5, "the request waited for its document"
     assert harness.server._html_views.waiting == 0

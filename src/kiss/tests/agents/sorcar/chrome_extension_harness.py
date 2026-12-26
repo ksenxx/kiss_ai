@@ -38,11 +38,15 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
+
+from kiss.agents.sorcar import local_endpoint
+from kiss.core.processes import popen_process_group, terminate_process_group
 
 BACKGROUND_JS = (
     Path(__file__).parents[3] / "agents" / "sorcar" / "chrome_extension" / "background.js"
@@ -87,7 +91,7 @@ def start_chromium(binary: str, profile: Path, extension: Path) -> subprocess.Po
     if not preferences.exists():
         preferences.parent.mkdir(parents=True)
         preferences.write_text(json.dumps({"extensions": {"ui": {"developer_mode": True}}}))
-    return subprocess.Popen(
+    return popen_process_group(
         [
             binary,
             *_FLAGS,
@@ -103,13 +107,39 @@ def start_chromium(binary: str, profile: Path, extension: Path) -> subprocess.Po
 
 
 def stop_chromium(browser: subprocess.Popen[bytes]) -> None:
-    """End a browser :func:`start_chromium` started."""
-    browser.terminate()
+    """End a browser :func:`start_chromium` started, with its renderers and helpers.
+
+    Each process of its group gets ``SIGTERM``, and ``SIGKILL`` if any
+    is still running 15 seconds later; every wait is bounded.
+    """
+    if browser.poll() is None:
+        terminate_process_group(browser, grace=15)
+
+
+@contextmanager
+def serving_http(handler: type[BaseHTTPRequestHandler]) -> Iterator[ThreadingHTTPServer]:
+    """Serve *handler* on a loopback port for the block, one thread per connection.
+
+    Chromium opens speculative connections it may never send a request
+    on: a single-threaded server blocks reading such a connection's
+    request line and never answers the page load.  The accept has a
+    deadline: the connection ``select`` announced may be gone when the
+    serving loop accepts it, and an accept with no deadline would then
+    block ``shutdown``.  Leaving the block stops a serving loop that
+    started, joins its thread and closes the socket.
+    """
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    serving = threading.Thread(target=httpd.serve_forever, daemon=True)
     try:
-        browser.wait(15)
-    except subprocess.TimeoutExpired:
-        browser.kill()
-        browser.wait()
+        httpd.socket.settimeout(1)
+        serving.start()
+        yield httpd
+    finally:
+        if serving.ident is not None:  # shutdown() waits for a loop: one that started
+            httpd.shutdown()
+            serving.join(10)
+        httpd.server_close()
+        assert not serving.is_alive(), "the HTTP server never stopped"
 
 
 class Cdp:
@@ -120,32 +150,57 @@ class Cdp:
         self._ws = connect(url, max_size=None)
         self._ids = itertools.count(1)
         self._pending: dict[int, Future[dict[str, Any]]] = {}
+        self._closed = False  # set, under _lock, once the reader has ended
         self._lock = threading.Lock()
         self._on_event = on_event
         threading.Thread(target=self._read, daemon=True).start()
 
     def post(
-        self, method: str, params: dict[str, Any] | None = None, session: str = ""
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session: str = "",
+        timeout: float = 15.0,
     ) -> Future[dict[str, Any]]:
         """Send a command and return the future of its reply.
 
         The one way to send from an event handler: it runs on the thread
-        that reads the replies, so it must not wait for one.
+        that reads the replies, so it must not wait for one.  The reply is
+        registered under the lock and the frame written outside it, each
+        write with its caller's deadline: a browser that has stopped
+        reading holds up a command for its *timeout*, not for that of the
+        write it waits behind, and the reader fails every pending reply
+        once the connection is closed.
 
         Args:
             method: The protocol method, e.g. ``"Profiler.enable"``.
             params: Its parameters.
             session: The target's session id; empty for the browser itself.
+            timeout: Seconds the browser has to take the frame.
+
+        Raises:
+            RuntimeError: the reader has ended, so no answer could come.
+            ConnectionError: the browser did not take the frame within
+                *timeout* seconds.  The connection is closed: every
+                command still waiting for its answer fails.
+            ConnectionClosed: the connection ended while the frame was written.
         """
         reply: Future[dict[str, Any]] = Future()
         with self._lock:
+            if self._closed:
+                raise RuntimeError("the DevTools connection closed")
             frame: dict[str, Any] = {"id": next(self._ids), "method": method}
             if params:
                 frame["params"] = params
             if session:
                 frame["sessionId"] = session
             self._pending[frame["id"]] = reply
-            self._ws.send(json.dumps(frame))
+        try:
+            local_endpoint.send(self._ws, json.dumps(frame), timeout=timeout)
+        except BaseException:
+            with self._lock:  # the reader may have failed it already
+                self._pending.pop(frame["id"], None)
+            raise
         return reply
 
     def call(
@@ -155,17 +210,16 @@ class Cdp:
         session: str = "",
         timeout: float = 15.0,
     ) -> dict[str, Any]:
-        """Send a command and return its result.
+        """Send a command and return its result; the send and the answer share *timeout*.
 
         Raises:
-            RuntimeError: the browser answered with an error.
+            RuntimeError: the browser answered with an error, or the connection closed.
             TimeoutError: no answer within *timeout* seconds.
+            ConnectionError: the browser did not take the command within *timeout* seconds.
         """
-        return self.post(method, params, session).result(timeout)
-
-    def close(self) -> None:
-        """Close the connection; the browser keeps running."""
-        self._ws.close()
+        deadline = time.monotonic() + timeout
+        reply = self.post(method, params, session, timeout)
+        return reply.result(max(deadline - time.monotonic(), 0))
 
     def _read(self) -> None:
         try:
@@ -173,6 +227,7 @@ class Cdp:
                 self._read_frames()
         finally:  # nobody waits for an answer that cannot come
             with self._lock:
+                self._closed = True
                 pending, self._pending = list(self._pending.values()), {}
             for reply in pending:
                 reply.set_exception(RuntimeError("the DevTools connection closed"))
@@ -512,13 +567,22 @@ class ExtensionChromium:
         return int(self._evaluate(self._session_of(self.pages()[url]), count, console=True))
 
     def pages(self) -> dict[str, str]:
-        """The open pages, as URL to DevTools target id (the extension manager's left out)."""
+        """The open pages, as URL to DevTools target id (the extension manager's left out).
+
+        Of two pages showing one URL only one is here; :meth:`close_pages` closes both.
+        """
+        return {info["url"]: info["targetId"] for info in self._page_targets()}
+
+    def _page_targets(self) -> list[dict[str, Any]]:
+        """The DevTools target infos of the open pages, the browser's own left out."""
         targets = self._cdp.call("Target.getTargets", {"filter": [{"type": "page"}]})
-        return {
-            info["url"]: info["targetId"]
-            for info in targets["targetInfos"]
-            if not info["url"].startswith(_BROWSER_PAGES)
-        }
+        return [
+            info for info in targets["targetInfos"] if not info["url"].startswith(_BROWSER_PAGES)
+        ]
+
+    def _page_ids(self) -> set[str]:
+        """The DevTools target ids of the open pages, the browser's own left out."""
+        return {info["targetId"] for info in self._page_targets()}
 
     def close_page(self, target_id: str) -> None:
         """Close a tab the way its close button does."""
@@ -555,14 +619,14 @@ class ExtensionChromium:
     def close_pages(self) -> None:
         """Record the coverage of every open page, then close them all: none is left on return."""
         self.collect()
-        closing = set(self.pages().values())
+        closing = self._page_ids()
         for target_id in closing:
             self.close_page(target_id)
         # Chrome answers the request before it has closed the tab, and lists the page a
         # moment longer than its tab: on a loaded machine the next test's click on the
         # toolbar icon (:meth:`_web_tab`) found a page, opened none and had no tab to click in.
         deadline = time.monotonic() + 15
-        while closing.intersection(self.pages().values()):
+        while closing & self._page_ids():
             assert time.monotonic() < deadline, "Chrome did not close the pages"
             time.sleep(0.01)
 
@@ -768,8 +832,8 @@ class ExtensionChromium:
             RuntimeError: the target went away or its process ended, as a
                 closed tab's, a crashed page's and a stopped worker's do.
         """
-        reply = self._cdp.post(method, params, session)
         deadline = time.monotonic() + 120
+        reply = self._cdp.post(method, params, session)
         while True:
             try:
                 return reply.result(0.1)

@@ -13,91 +13,14 @@ spend (issue #34).
 """
 
 import json
-import os
-import subprocess
-from typing import Any
+from pathlib import Path
 
-from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.model_info import calculate_cost
-
-
-class _FakeStdout:
-    def __init__(self, data: str) -> None:
-        self._lines = data.splitlines(keepends=True)
-        self._pos = 0
-
-    def __iter__(self) -> "_FakeStdout":
-        return self
-
-    def __next__(self) -> str:
-        if self._pos >= len(self._lines):
-            raise StopIteration
-        line = self._lines[self._pos]
-        self._pos += 1
-        return line
-
-    def read(self) -> str:
-        rest = "".join(self._lines[self._pos:])
-        self._pos = len(self._lines)
-        return rest
-
-    def close(self) -> None:
-        pass
-
-
-def _build_fake_popen_class(events: list[dict[str, Any]]) -> type:
-    stream_data = "\n".join(json.dumps(e) for e in events) + "\n"
-
-    class FakePopen:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self.returncode = 0
-            # No OS process backs this fake; pid 0 never names one, so
-            # _CLIProcess.close() on Windows gets ProcessLookupError from
-            # kill_process_group instead of taskkill-ing a stranger.
-            self.pid = 0
-            self.stdin = open(os.devnull, "wb")
-            self.stdout = _FakeStdout(stream_data)
-            self.stderr = _FakeStdout("")
-            self._terminated = False
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-        def poll(self) -> int | None:
-            return 0 if self._terminated else None
-
-        def terminate(self) -> None:
-            self._terminated = True
-
-        def kill(self) -> None:
-            self._terminated = True
-
-    return FakePopen
-
-
-def _run_with_events(
-    events: list[dict[str, Any]],
-    function_map: dict[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], str, dict[str, Any], ClaudeCodeModel]:
-    m = ClaudeCodeModel("cc/opus")
-    m.initialize("test")
-    if function_map is None:
-        function_map = {
-            "Bash": lambda command, **kw: "ok",
-            "go_to_url": lambda url: "page content",
-        }
-    fake_popen = _build_fake_popen_class(events)
-    original_popen = subprocess.Popen
-    subprocess.Popen = fake_popen  # type: ignore[assignment,misc]
-    try:
-        function_calls, content, response = m.generate_and_process_with_tools(function_map)
-    finally:
-        subprocess.Popen = original_popen  # type: ignore[assignment,misc]
-    return function_calls, content, response, m
+from kiss.tests.core.models.conftest import run_tool_turn
 
 
 class TestAgenticCost:
-    def test_early_stop_reports_correct_cost(self) -> None:
+    def test_early_stop_reports_correct_cost(self, fake_claude: Path) -> None:
         tool_json = json.dumps(
             {"tool_calls": [{"name": "Bash", "arguments": {"command": "ls"}}]}
         )
@@ -126,7 +49,7 @@ class TestAgenticCost:
                        "cache_read_input_tokens": 0}},
         ]
 
-        _, _, response, m = _run_with_events(events)
+        _, _, response, m = run_tool_turn(fake_claude, events)
 
         assert m._stopped_for_tool_calls is True
 
@@ -145,7 +68,7 @@ class TestAgenticCost:
             cache_write_1h,
         )
 
-    def test_agentic_loop_cost_with_cache(self) -> None:
+    def test_agentic_loop_cost_with_cache(self, fake_claude: Path) -> None:
         first_tool = json.dumps(
             {"tool_calls": [{"name": "Bash", "arguments": {
                 "command": "mkdir -p /tmp && echo 'hello'",
@@ -195,7 +118,7 @@ class TestAgenticCost:
                                           "ephemeral_1h_input_tokens": 999999}}},
         ]
 
-        _, _, response, m = _run_with_events(events)
+        _, _, response, m = run_tool_turn(fake_claude, events)
 
         assert m._stopped_for_tool_calls is True
 

@@ -8,7 +8,9 @@
 Covers the ``~/.kiss/MY_MODELS.json`` CRUD helpers in
 ``kiss.core.models.model_info`` and the daemon command handlers
 (``getMyModels`` / ``saveMyModel`` / ``deleteMyModel``) in
-``kiss.server.commands``, exercising the real file on disk.
+``kiss.server.commands``, exercising the real file on disk: through a
+real :class:`AgentServer`'s dispatcher, and through a real daemon with
+two connected pages for which window each answer reaches.
 """
 
 from __future__ import annotations
@@ -22,10 +24,12 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import kiss.core.models.model_info as mi
-from kiss.server.commands import _CommandsMixin, _my_models_event
-from kiss.server.sorcar import API
+from kiss.server.commands import _my_models_event
+from kiss.server.server import AgentServer
 from kiss.tests.conftest import is_root, posix_only
 from kiss.tests.server.conftest import EntryGate
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
+from kiss.tests.server.two_client_harness import TwoClientHarness
 
 
 class _MyModelsFileCase(unittest.TestCase):
@@ -37,6 +41,11 @@ class _MyModelsFileCase(unittest.TestCase):
         mi.USER_MY_MODELS_PATH = Path(self._tmp.name) / "MY_MODELS.json"
 
     def tearDown(self) -> None:
+        # A server's start-up thread reads the model registry, which seeds the file where
+        # the path points: the folder goes once no such thread is left to write into it.
+        for thread in threading.enumerate():
+            if thread.name == "task-dependency-prewarm":
+                thread.join(30)
         mi.USER_MY_MODELS_PATH = self._orig_path
         self._tmp.cleanup()
 
@@ -292,65 +301,45 @@ class TestCustomModelCrud(_MyModelsFileCase):
         self.assertIsNone(mi._read_my_models_file())
 
 
-class _FakePrinter:
-    def __init__(self) -> None:
-        self.messages: list[dict[str, Any]] = []
-
-    def broadcast(self, msg: dict[str, Any]) -> None:
-        self.messages.append(msg)
-
-
-class _FakeServer(_CommandsMixin):
-    def __init__(self) -> None:
-        self.printer: Any = _FakePrinter()
-        self.work_dir = "/tmp"
-        self._state_lock = threading.RLock()
-        self._models_revision = 0
-
-
-    def last(self, event_type: str) -> dict[str, Any] | None:
-        for msg in reversed(self.printer.messages):
-            if msg.get("type") == event_type:
-                return dict(msg)
-        return None
-
-
 class TestMyModelsCommandHandlers(_MyModelsFileCase):
     """The daemon commands drive the file and broadcast myModelsData."""
 
     def setUp(self) -> None:
         super().setUp()
-        self.server = _FakeServer()
+        self.printer = CapturePrinter()
+        self.server = AgentServer(printer=self.printer)
 
-    def test_commands_are_in_the_server_api_catalog(self) -> None:
-        self.assertIn("getMyModels", API)
-        self.assertEqual(API["saveMyModel"].required, ("name",))
-        self.assertEqual(API["deleteMyModel"].required, ("name",))
-        for name in ("getMyModels", "saveMyModel", "deleteMyModel"):
-            self.assertEqual(API[name].handler, "forward")
-            self.assertIn(name, _CommandsMixin._HANDLERS)
+    def send(self, cmd_type: str, cmd: dict[str, Any]) -> None:
+        """Dispatch one *cmd_type* command; :meth:`last` then sees its events alone."""
+        self.printer.clear()
+        self.server._handle_command({"type": cmd_type, **cmd})
+
+    def last(self, event_type: str) -> dict[str, Any] | None:
+        """The last *event_type* event broadcast since the last :meth:`send`, if any."""
+        events = self.printer.events_of_type(event_type)
+        return events[-1] if events else None
 
     def test_get_my_models_is_conn_scoped(self) -> None:
-        self.server._cmd_get_my_models({"connId": "c1"})
-        msg = self.server.last("myModelsData")
+        self.send("getMyModels", {"connId": "c1"})
+        msg = self.last("myModelsData")
         assert msg is not None
         self.assertEqual(msg["connId"], "c1")
         self.assertEqual(msg["models"], [])
 
-        self.server._cmd_get_my_models({})
-        msg = self.server.last("myModelsData")
+        self.send("getMyModels", {})
+        msg = self.last("myModelsData")
         assert msg is not None
         self.assertNotIn("connId", msg)
 
     def test_save_my_model_writes_file_and_broadcasts_to_all(self) -> None:
-        self.server._cmd_save_my_model({
+        self.send("saveMyModel", {
             "name": "m1",
             "endpoint": "http://localhost:1/v1",
             "apiKey": "sk",
             "headers": "X: 1",
             "connId": "c1",
         })
-        msg = self.server.last("myModelsData")
+        msg = self.last("myModelsData")
         assert msg is not None
         self.assertNotIn(
             "connId", msg,
@@ -368,24 +357,76 @@ class TestMyModelsCommandHandlers(_MyModelsFileCase):
         self.assertIn("m1", self.read_raw())
 
     def test_save_my_model_rename_via_original_name(self) -> None:
-        self.server._cmd_save_my_model({"name": "m1", "endpoint": "http://a"})
-        self.server._cmd_save_my_model({
+        self.send("saveMyModel", {"name": "m1", "endpoint": "http://a"})
+        self.send("saveMyModel", {
             "name": "m2", "endpoint": "http://a", "originalName": "m1",
         })
-        msg = self.server.last("myModelsData")
+        msg = self.last("myModelsData")
         assert msg is not None
         self.assertEqual([m["name"] for m in msg["models"]], ["m2"])
 
+    def test_save_my_model_refuses_an_edit_begun_from_older_values(self) -> None:
+        self.send("saveMyModel", {"name": "m", "endpoint": "http://a/0"})
+        loaded = {"endpoint": "http://a/0", "apiKey": "", "headers": ""}
+        # Two windows opened the row; the first saves a new endpoint.
+        self.send("saveMyModel", {
+            "name": "m", "endpoint": "http://a/1", "originalName": "m", "original": loaded,
+        })
+        self.assertIsNone(self.last("error"))
+        # The second changes only the headers of its older copy.
+        self.send("saveMyModel", {
+            "name": "m", "endpoint": "http://a/0", "headers": "X: 1",
+            "originalName": "m", "original": loaded, "generation": 3,
+        })
+        err = self.last("error")
+        assert err is not None
+        self.assertEqual(err["generation"], 3)
+        self.assertIn("changed or removed elsewhere", err["text"])
+        self.assertEqual(self.read_raw()["m"]["endpoint"], "http://a/1")
+        self.assertNotIn("headers", self.read_raw()["m"])
+        # Renamed or deleted since: the older copy does not bring it back.
+        moved = {"endpoint": "http://a/1", "apiKey": "", "headers": ""}
+        self.send("saveMyModel", {
+            "name": "moved", "endpoint": "http://a/1", "originalName": "m", "original": moved,
+        })
+        stale = {
+            "name": "m", "endpoint": "http://a/1", "headers": "X: 1",
+            "originalName": "m", "original": moved,
+        }
+        for generation, models in ((4, ["moved"]), (5, [])):
+            self.send("saveMyModel", {**stale, "generation": generation})
+            err = self.last("error")
+            assert err is not None
+            self.assertEqual(err["generation"], generation)
+            self.assertEqual([row["name"] for row in mi.list_custom_models()], models)
+            mi.delete_custom_model("moved")
+        # Windows line breaks of a hand-edited row read as the textarea's.
+        mi.USER_MY_MODELS_PATH.write_text(
+            json.dumps({"m": {"endpoint": "http://a/1", "headers": "X: 1\r\nY: 2"}}),
+            encoding="utf-8",
+        )
+        self.send("saveMyModel", {
+            "name": "m", "endpoint": "http://a/3", "headers": "X: 1\nY: 2", "originalName": "m",
+            "original": {"endpoint": "http://a/1", "apiKey": "", "headers": "X: 1\nY: 2"},
+        })
+        self.assertIsNone(self.last("error"))
+        self.assertEqual(self.read_raw()["m"]["endpoint"], "http://a/3")
+        # A save without the values it began from (an older page) applies.
+        self.send("saveMyModel", {
+            "name": "m", "endpoint": "http://a/2", "originalName": "m",
+        })
+        self.assertEqual(self.read_raw()["m"]["endpoint"], "http://a/2")
+
     def test_save_my_model_bad_name_answers_error_to_sender(self) -> None:
-        self.server._cmd_save_my_model({"name": "  ", "connId": "c9"})
-        err = self.server.last("error")
+        self.send("saveMyModel", {"name": "  ", "connId": "c9"})
+        err = self.last("error")
         assert err is not None
         self.assertEqual(err["connId"], "c9")
         self.assertIn("must not be empty", err["text"])
         # Stamped with the command it answers: the page relays it to the
         # pending custom-model save alone.
         self.assertEqual(err["command"], "saveMyModel")
-        self.assertIsNone(self.server.last("myModelsData"))
+        self.assertIsNone(self.last("myModelsData"))
 
         # Unnumbered, the refusal names no save.
         self.assertNotIn("generation", err)
@@ -393,17 +434,17 @@ class TestMyModelsCommandHandlers(_MyModelsFileCase):
         # Without a connId the error still goes out (to all), echoing
         # the number the page stamped the save with: two saves may await
         # their answers, and the refusal is for this one.
-        self.server._cmd_save_my_model({"name": "_x", "generation": 7})
-        err = self.server.last("error")
+        self.send("saveMyModel", {"name": "_x", "generation": 7})
+        err = self.last("error")
         assert err is not None
         self.assertNotIn("connId", err)
         self.assertEqual(err["generation"], 7)
 
     def test_save_my_model_tolerates_non_string_fields(self) -> None:
-        self.server._cmd_save_my_model({
+        self.send("saveMyModel", {
             "name": "m1", "endpoint": 42, "apiKey": None, "headers": ["x"],
         })
-        msg = self.server.last("myModelsData")
+        msg = self.last("myModelsData")
         assert msg is not None
         self.assertEqual(
             msg["models"],
@@ -411,26 +452,26 @@ class TestMyModelsCommandHandlers(_MyModelsFileCase):
         )
 
     def test_delete_my_model_removes_and_broadcasts(self) -> None:
-        self.server._cmd_save_my_model({"name": "m1", "endpoint": "http://a"})
-        self.server._cmd_delete_my_model({"name": "m1"})
-        msg = self.server.last("myModelsData")
+        self.send("saveMyModel", {"name": "m1", "endpoint": "http://a"})
+        self.send("deleteMyModel", {"name": "m1"})
+        msg = self.last("myModelsData")
         assert msg is not None
         self.assertEqual(msg["models"], [])
         self.assertNotIn("m1", self.read_raw())
 
     def test_delete_my_model_non_string_name_still_broadcasts(self) -> None:
-        self.server._cmd_save_my_model({"name": "m1", "endpoint": "http://a"})
-        self.server._cmd_delete_my_model({"name": 42})
-        msg = self.server.last("myModelsData")
+        self.send("saveMyModel", {"name": "m1", "endpoint": "http://a"})
+        self.send("deleteMyModel", {"name": 42})
+        msg = self.last("myModelsData")
         assert msg is not None
         self.assertEqual([m["name"] for m in msg["models"]], ["m1"])
 
     def test_delete_my_model_reserved_key_answers_error(self) -> None:
         mi.list_custom_models()  # seed the file
-        self.server._cmd_delete_my_model({
+        self.send("deleteMyModel", {
             "name": "_documentation", "connId": "c2",
         })
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertEqual(err["connId"], "c2")
         self.assertEqual(err["command"], "deleteMyModel")
@@ -446,28 +487,35 @@ class TestMyModelsCommandHandlers(_MyModelsFileCase):
         mi.save_custom_model("m1", endpoint="http://a/v1")
         mi.USER_MY_MODELS_PATH.parent.chmod(0o555)
         try:
-            self.server._cmd_save_my_model({
+            self.send("saveMyModel", {
                 "name": "m2", "endpoint": "http://b/v1", "connId": "c3",
             })
-            err = self.server.last("error")
+            err = self.last("error")
             assert err is not None
             self.assertIn("Could not write", err["text"])
             self.assertEqual(err["connId"], "c3")
-            self.assertIsNone(self.server.last("myModelsData"))
+            self.assertIsNone(self.last("myModelsData"))
 
-            self.server._cmd_delete_my_model({"name": "m1"})
-            err = self.server.last("error")
+            before = mi.USER_MY_MODELS_PATH.read_text(encoding="utf-8")
+            self.send("deleteMyModel", {"name": "m1"})
+            err = self.last("error")
             assert err is not None
             self.assertIn("Could not write", err["text"])
+            self.assertEqual(err["command"], "deleteMyModel")
+            self.assertIsNone(self.last("myModelsData"))
+            self.assertEqual(mi.USER_MY_MODELS_PATH.read_text(encoding="utf-8"), before)
         finally:
             mi.USER_MY_MODELS_PATH.parent.chmod(0o755)
 
-    def _last_list_after_racing(self, stale: Any, cmd: dict[str, Any], doomed: str) -> list[str]:
+    def _last_list_after_racing(self, stale: dict[str, Any], doomed: str) -> list[str]:
         """The last list sent when *doomed* is deleted while *stale* holds an older list unsent."""
+        self.printer.clear()
         gate = EntryGate(_my_models_event.__code__)
-        parked = gate.start(stale, cmd)
+        parked = gate.start(self.server._handle_command, stale)
         newer = threading.Thread(
-            target=self.server._cmd_delete_my_model, args=({"name": doomed},), daemon=True,
+            target=self.server._handle_command,
+            args=({"type": "deleteMyModel", "name": doomed},),
+            daemon=True,
         )
         try:
             self.assertTrue(gate.reached.wait(30), "the stale publisher never read the list")
@@ -480,17 +528,61 @@ class TestMyModelsCommandHandlers(_MyModelsFileCase):
             parked.join(30)
         newer.join(30)
         self.assertFalse(parked.is_alive() or newer.is_alive())
-        msg = self.server.last("myModelsData")
+        msg = self.last("myModelsData")
         assert msg is not None
         return [m["name"] for m in msg["models"]]
 
     def test_an_older_list_is_never_sent_after_a_newer_one(self) -> None:
         """A model deleted while a save or a ``get`` holds an older list is not shown again."""
-        save, get = self.server._cmd_save_my_model, self.server._cmd_get_my_models
-        self.assertEqual(self._last_list_after_racing(save, {"name": "m1"}, "m1"), [])
-        save({"name": "m2"})
-        self.assertEqual(self._last_list_after_racing(get, {"connId": "c1"}, "m2"), [])
+        save = {"type": "saveMyModel", "name": "m1"}
+        self.assertEqual(self._last_list_after_racing(save, "m1"), [])
+        self.send("saveMyModel", {"name": "m2"})
+        get = {"type": "getMyModels", "connId": "c1"}
+        self.assertEqual(self._last_list_after_racing(get, "m2"), [])
         self.assertEqual(mi.list_custom_models(), [])
+
+
+class TestMyModelsWindowDelivery(TwoClientHarness):
+    """Which connected page each custom-model answer reaches, over real connections."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.addCleanup(setattr, mi, "USER_MY_MODELS_PATH", mi.USER_MY_MODELS_PATH)
+        mi.USER_MY_MODELS_PATH = self.home.tmpdir / "MY_MODELS.json"
+        self.a = self.open_client("a")
+        self.b = self.open_client("b")
+
+    def lists(self, client: Any) -> list[list[str]]:
+        """The model names of every ``myModelsData`` *client* received, in order."""
+        return [[m["name"] for m in e["models"]] for e in client.of_type("myModelsData")]
+
+    def flush(self, client: Any) -> None:
+        """Wait until *client*'s own ``getMyModels`` is answered.
+
+        One connection's events arrive in order, so whatever an earlier
+        command sent *client* has arrived by then.
+        """
+        count = len(self.lists(client))
+        client.send({"type": "getMyModels"})
+        self.wait_for(lambda: len(self.lists(client)) > count, what=f"{client.name}: getMyModels")
+
+    def test_reads_and_refusals_reach_the_sender_and_saves_every_window(self) -> None:
+        self.flush(self.a)
+        self.flush(self.b)
+        self.assertEqual((self.lists(self.a), self.lists(self.b)), ([[]], [[]]))
+
+        self.a.send({"type": "saveMyModel", "name": "m1", "endpoint": "http://a/v1"})
+        self.wait_for(
+            lambda: ["m1"] in self.lists(self.a) and ["m1"] in self.lists(self.b),
+            what="the saved list on both pages",
+        )
+
+        self.a.send({"type": "saveMyModel", "name": "_bad"})
+        refusal = self.wait_event(self.a, "error", command="saveMyModel")
+        self.assertIn("must not start with '_'", refusal["text"])
+        self.flush(self.b)
+        self.assertEqual(self.b.of_type("error", command="saveMyModel"), [])
+        self.assertEqual(self.lists(self.b), [[], ["m1"], ["m1"]])
 
 
 if __name__ == "__main__":

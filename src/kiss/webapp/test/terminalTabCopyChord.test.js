@@ -54,14 +54,18 @@ async function openView(selection) {
       },
     },
   });
-  win.document.execCommand = () => {
+  // The copy command and the text it would copy: the selected range of
+  // the fallback's textarea (checked by the test, not here, where the
+  // page's catch would swallow a failure).
+  win.document.execCommand = command => {
     const ta = win.document.body.querySelector('textarea');
-    log.execCopies.push(ta ? ta.value : null);
+    const selected = ta ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : null;
+    log.execCopies.push([command, selected]);
     return true;
   };
   win.eval(fs.readFileSync(path.join(MEDIA, 'panelCopy.js'), 'utf8'));
   win.eval(fs.readFileSync(path.join(MEDIA, 'terminalTab.js'), 'utf8'));
-  const view = win.TerminalTabView.create('tab-1', {send: () => {}});
+  const view = win.TerminalTabView.create('tab-1', {send: () => {}, sendLive: () => true});
   win.document.body.appendChild(view.el);
   view.setVisible(true);
   await Promise.resolve();
@@ -80,7 +84,7 @@ async function main() {
     assert.strictEqual(log.rejectedWrites, 1, 'the clipboard API was tried');
     assert.deepStrictEqual(
       log.execCopies,
-      ['ls -la\n'],
+      [['copy', 'ls -la\n']],
       'the refused write falls back to execCommand with the selection',
     );
   }

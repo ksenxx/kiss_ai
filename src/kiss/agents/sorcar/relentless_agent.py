@@ -32,6 +32,7 @@ from kiss.core.kiss_error import (
     ContextWindowExceededError,
     KISSError,
 )
+from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.llm_reply import LLMReply
 from kiss.core.locked import locked_call
 from kiss.core.models.model import SYSTEM_CACHE_BREAK, Attachment, plain_io
@@ -502,12 +503,18 @@ CONTAINER_LIMITS_LINE = (
 TASK_SETTINGS_HEADER = "\n# Task Settings\n"
 
 
+_DEFAULT_WORK_DIR_PARENT = f"workdir-{os.getpid()}-{uuid4().hex[:12]}"
+"""This process's folder of the agents' temp directory that holds its default work dir."""
+
+
 def resolve_work_dir(work_dir: str | None) -> str:
     """The absolute working directory a run with this ``work_dir`` argument uses.
 
-    ``None`` or ``""`` means ``artifact_dir/kiss_workdir``.  The directory is
-    not created here; :meth:`RelentlessAgent._reset` does that when the run
-    starts.
+    ``None`` or ``""`` means ``<kiss-tmp>/workdir-<pid>-<random>/kiss_workdir``:
+    a directory of this process's own in the agents' temp directory
+    (:func:`~kiss.core.kiss_tmp.kiss_tmp_dir`), the same for every run of
+    the process.  The directory is not created here;
+    :meth:`RelentlessAgent._reset` does that when the run starts.
 
     A *work_dir* inside a ``.kiss-worktrees/kiss_wt-*`` worktree that has
     already been torn down (a finished worktree task's ``work_dir`` handed
@@ -518,9 +525,9 @@ def resolve_work_dir(work_dir: str | None) -> str:
     Args:
         work_dir: The ``work_dir`` argument of :meth:`RelentlessAgent.run`.
     """
-    default_work_dir = str(Path(config_module.get_artifact_dir()).resolve() / "kiss_workdir")
-    resolved = Path(work_dir or default_work_dir).resolve()
-    return str(remap_vanished_worktree(resolved))
+    if not work_dir:
+        return str((kiss_tmp_dir() / _DEFAULT_WORK_DIR_PARENT / "kiss_workdir").resolve())
+    return str(remap_vanished_worktree(Path(work_dir).resolve()))
 
 
 def container_limits_line(cpus: float | None, memory_bytes: int | None) -> str:
@@ -1229,21 +1236,26 @@ class RelentlessAgent(Base):
         then added only when the ledger prefix that produced the
         totals does not already contain the session
         (:func:`_ledger_totals_and_banked`), so every interleaving
-        counts the session exactly once.  A session handed off (or an
-        epoch reset by :meth:`reset_usage`) between the executor read
-        and the ledger read is detected by re-reading
-        ``_current_executor`` afterwards, and the read starts over, so
-        the live triple is never added to a ledger it does not belong
-        to.
+        counts the session exactly once.  The ledger epoch is taken
+        before the executor, and a session handed off or an epoch reset
+        by :meth:`reset_usage` before the sums are added is detected by
+        re-reading both afterwards: the read starts over, so the live
+        triple is never added to a ledger it does not belong to.
         """
         while True:
+            ledger = self._usage_ledger_object()
             executor = self._current_executor
             if executor is None:
-                return self.usage_snapshot()
+                totals = _ledger_totals(ledger)
+                if self._usage_ledger_object() is ledger:
+                    return totals
+                continue
             live_budget, live_tokens, live_steps = _session_usage(executor)
             budget, tokens, steps, banked = _ledger_totals_and_banked(
-                self._usage_ledger_object(), _session_key(executor)
+                ledger, _session_key(executor)
             )
+            if self._usage_ledger_object() is not ledger:
+                continue
             if banked:
                 return budget, tokens, steps
             if self._current_executor is executor:
@@ -2083,7 +2095,8 @@ class RelentlessAgent(Base):
             max_budget: Maximum budget in USD. Defaults to 200.0.
             model_config: Optional dictionary of additional model configuration
                 parameters (e.g. temperature, top_p). Defaults to None.
-            work_dir: Working directory for the agent. Defaults to artifact_dir/kiss_workdir.
+            work_dir: Working directory for the agent. Defaults to a directory of
+                this process's own in the agents' temp directory (:func:`resolve_work_dir`).
             printer: Printer instance for output display.
             max_sub_sessions: Maximum continuation sub-sessions. Defaults to 10000.
             docker_image: Docker image name to run tools inside a container.

@@ -24,6 +24,7 @@ strict CSP; nothing is replaced.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections.abc import Iterator
@@ -45,32 +46,84 @@ _INCREMENT = "document.body.dataset.late = String(Number(document.body.dataset.l
 # The timed-out calls' timeout.  The extension's deadline runs a tenth
 # short of it (``ChromeBridge._send``), so its "exceeded" reply has 0.6 s
 # to arrive; 0.12 s (a 1.2 s timeout) and 0.3 s (3 s) were not enough on a
-# loaded Mac.  Both stalls below last 8 s, well past the 5.4 s deadline.
+# loaded Mac.  Both stalls below hold the renderer until the test has seen
+# the deadline reply (``_RELEASE``), however late the command was sent.
 _TIMEOUT = 6.0
 _EXCEEDED = r"command exceeded its 5\.\d+s deadline"
-# Keeps the renderer's main thread busy for 8 s, starting 150 ms from now.
-_BUSY_RENDERER = """() => {
-  setTimeout(() => { const end = Date.now() + 8000; while (Date.now() < end) {} }, 150);
+# The page tells the loopback server where its stall stands with a
+# synchronous request (it leaves the main thread only once it is answered):
+# ``/signal/busy`` as the stall begins, ``/signal/idle`` once it has ended.
+_SIGNALS = {"busy": threading.Event(), "idle": threading.Event()}
+_SIGNAL_SECS = 20.0
+# Set by the test once the command has timed out: ``/gate`` answers
+# "release" from then on, and the stall ends (after 60 s regardless).
+_RELEASE = threading.Event()
+# A request that fails is sent again, a third failure is the page's: Chromium
+# aborts the requests in flight when a network interface of the host comes or
+# goes (``goto_retrying_network_change`` of the conftest), and one aborted ask
+# at the gate ended the stall before the deadline (a full run on Linux).
+_SIGNAL = """(name) => {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const request = new XMLHttpRequest();
+      request.open('GET', '/signal/' + name, false);
+      request.send();
+      return request.responseText;
+    } catch (error) {
+      if (attempt === 2) throw error;
+    }
+  }
 }"""
-# Keeps the renderer busy for 8 s the first time the page's CSP rejects a
-# script: right after the extension's eval probe, before its debugger
-# fallback reaches the page.
-_STALL_ON_CSP_VIOLATION = """() => {
+# Spins the renderer's main thread, asking the gate every 100 ms, until released.
+_HOLD = f"""() => {{
+  const signal = {_SIGNAL};
+  const end = Date.now() + 60000;
+  let poll = 0;
+  while (Date.now() < end) {{
+    if (Date.now() >= poll) {{
+      if (signal('gate') === 'release') break;
+      poll = Date.now() + 100;
+    }}
+  }}
+}}"""
+# Holds the renderer's main thread, starting 150 ms from now.
+_BUSY_RENDERER = f"""() => {{
+  const signal = {_SIGNAL};
+  setTimeout(() => {{
+    signal('busy');
+    ({_HOLD})();
+    signal('idle');
+  }}, 150);
+}}"""
+# Holds the renderer the first time the page's CSP rejects a script: right
+# after the extension's eval probe, before its debugger fallback reaches
+# the page.
+_STALL_ON_CSP_VIOLATION = f"""() => {{
+  const signal = {_SIGNAL};
   document.body.dataset.stage = 'armed';
-  document.addEventListener('securitypolicyviolation', () => {
+  document.addEventListener('securitypolicyviolation', () => {{
     document.body.dataset.stage = 'busy';
-    const end = Date.now() + 8000;
-    while (Date.now() < end) {}
+    ({_HOLD})();
     document.body.dataset.stage = 'done';
-  }, { once: true });
-}"""
+    signal('idle');
+  }}, {{ once: true }});
+}}"""
 
 
 class _CspPageHandler(BaseHTTPRequestHandler):
-    """Serves the one test page, with and without the strict CSP."""
+    """Serves the one test page, with and without the strict CSP, and records the page's signals."""
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
-        body = _PAGE + _SHADOW if "shadow" in self.path else _PAGE
+        if self.path == "/signal/gate":
+            self._answer(b"release" if _RELEASE.is_set() else b"hold")
+            return
+        if self.path.startswith("/signal/"):
+            _SIGNALS[self.path.removeprefix("/signal/")].set()
+            self._answer(b"")
+            return
+        self._answer(_PAGE + _SHADOW if "shadow" in self.path else _PAGE)
+
+    def _answer(self, body: bytes) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         if self.path.startswith("/csp"):
@@ -97,34 +150,48 @@ class _Chrome:
 @pytest.fixture(scope="module")
 def chrome(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Chrome]:
     """A bridge, and Chromium running the installed extension connected to it."""
-    with pytest.MonkeyPatch.context() as mp:
+    with pytest.MonkeyPatch.context() as mp, contextlib.ExitStack() as cleanup:
         mp.setenv("KISS_HOME", str(tmp_path_factory.mktemp("kiss_home")))
+        # Each cleanup is armed as soon as what it ends exists.
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), _CspPageHandler)
+        cleanup.callback(httpd.server_close)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        cleanup.callback(httpd.shutdown)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         bridge = ChromeBridge(write_config=True)
+        cleanup.callback(bridge.stop)
         bridge.start(takeover=True)
         ext = str(extension_dir())
         profile: Path = tmp_path_factory.mktemp("chrome_profile")
-        try:
-            with sync_playwright() as p:
-                context = p.chromium.launch_persistent_context(
-                    str(profile),
-                    channel="chromium",
-                    headless=True,
-                    args=[f"--disable-extensions-except={ext}", f"--load-extension={ext}"],
-                )
-                try:
-                    page = context.new_page()
-                    page.goto(f"{base}/csp")
-                    assert bridge.wait_for_extension(30), "the extension never connected"
-                    yield _Chrome(bridge, page, base)
-                finally:
-                    context.close()
-        finally:
-            bridge.stop()
-            httpd.shutdown()
-            httpd.server_close()
+        p = cleanup.enter_context(sync_playwright())
+        context = p.chromium.launch_persistent_context(
+            str(profile),
+            channel="chromium",
+            headless=True,
+            args=[f"--disable-extensions-except={ext}", f"--load-extension={ext}"],
+        )
+        cleanup.callback(context.close)
+        page = context.new_page()
+        page.goto(f"{base}/csp")
+        assert bridge.wait_for_extension(30), "the extension never connected"
+        yield _Chrome(bridge, page, base)
+
+
+def _await_signal(name: str) -> None:
+    """Wait (:data:`_SIGNAL_SECS` at most) for the page's *name* signal."""
+    assert _SIGNALS[name].wait(_SIGNAL_SECS), f"the page never signalled {name!r}"
+
+
+def _assert_never_ran(chrome: _Chrome, tab_id: int) -> None:
+    """Once the stall is over, the timed-out command has not run, even queued behind it.
+
+    The read goes through the extension into the same tab, after any
+    injection the timed-out command left waiting on the renderer.
+    """
+    _await_signal("idle")
+    read = {"tabId": tab_id, "script": "document.body.dataset.late"}
+    assert chrome.bridge.call("evaluate", read, timeout=10) == "0"
+    assert _late_count(chrome) == "0", "the timed-out command ran after its deadline reply"
 
 
 def _late_count(chrome: _Chrome) -> str:
@@ -141,15 +208,20 @@ def test_a_command_timed_out_on_a_busy_renderer_never_runs_later(
     chrome.page.goto(f"{chrome.base}{path}")
     tab_id = chrome.tab_id()
     assert _late_count(chrome) == "0"
+    for signal in (*_SIGNALS.values(), _RELEASE):
+        signal.clear()
     chrome.page.evaluate(_BUSY_RENDERER)
-    time.sleep(0.4)  # the renderer is busy now
-    began = time.monotonic()
-    with pytest.raises(ChromeBridgeError, match=_EXCEEDED):
-        chrome.bridge.call("evaluate", {"tabId": tab_id, "script": _INCREMENT}, timeout=_TIMEOUT)
-    assert time.monotonic() - began < _TIMEOUT + 2
+    try:
+        _await_signal("busy")
+        began = time.monotonic()
+        with pytest.raises(ChromeBridgeError, match=_EXCEEDED):
+            increment = {"tabId": tab_id, "script": _INCREMENT}
+            chrome.bridge.call("evaluate", increment, timeout=_TIMEOUT)
+        assert time.monotonic() - began < _TIMEOUT + 2
+    finally:
+        _RELEASE.set()
     assert chrome.bridge.extension_connected
-    time.sleep(5)  # the renderer has recovered and every late stage has had its chance
-    assert _late_count(chrome) == "0", "the timed-out command ran after its deadline reply"
+    _assert_never_ran(chrome, tab_id)
     # The tab is still usable by the next command, debugger-free or not.
     increment = {"tabId": tab_id, "script": _INCREMENT}
     assert chrome.bridge.call("evaluate", increment, timeout=10) == "1"
@@ -161,16 +233,21 @@ def test_a_command_timed_out_in_the_csp_fallback_never_runs_later(chrome: _Chrom
     chrome.page.goto(f"{chrome.base}/csp")
     tab_id = chrome.tab_id()
     assert _late_count(chrome) == "0"
+    _SIGNALS["idle"].clear()
+    _RELEASE.clear()
     chrome.page.evaluate(_STALL_ON_CSP_VIOLATION)
     began = time.monotonic()
-    with pytest.raises(ChromeBridgeError, match=_EXCEEDED):
-        chrome.bridge.call("evaluate", {"tabId": tab_id, "script": _INCREMENT}, timeout=_TIMEOUT)
-    assert time.monotonic() - began < _TIMEOUT + 2
+    try:
+        with pytest.raises(ChromeBridgeError, match=_EXCEEDED):
+            increment = {"tabId": tab_id, "script": _INCREMENT}
+            chrome.bridge.call("evaluate", increment, timeout=_TIMEOUT)
+        assert time.monotonic() - began < _TIMEOUT + 2
+    finally:
+        _RELEASE.set()
     assert chrome.bridge.extension_connected
-    time.sleep(5)  # the renderer has recovered and the queued evaluation has had its chance
+    _assert_never_ran(chrome, tab_id)
     stage = chrome.page.evaluate("() => document.body.dataset.stage")
     assert stage == "done", f"the renderer never stalled on the CSP violation (stage {stage!r})"
-    assert _late_count(chrome) == "0", "the timed-out command ran after its deadline reply"
     increment = {"tabId": tab_id, "script": _INCREMENT}
     assert chrome.bridge.call("evaluate", increment, timeout=10) == "1"
     assert _late_count(chrome) == "1"

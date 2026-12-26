@@ -80,6 +80,16 @@ async function main() {
     h.click(win, h.byId(win, 'settings-panel-close'));
     const saved = h.ofType(posted, 'saveConfig').pop();
     assert.strictEqual(saved.config.max_budget, 300);
+    // A note left by a cleared box goes when the daemon's budget refills it.
+    h.click(win, h.byId(win, 'settings-row'));
+    typeInto(win, box, '');
+    assert.ok(!note.hidden);
+    h.click(win, h.byId(win, 'settings-panel-close'));
+    h.click(win, h.byId(win, 'settings-row'));
+    h.send(win, {type: 'configData', config: {max_budget: 20}, apiKeys: {}});
+    assert.strictEqual(box.value, '20');
+    assert.ok(note.hidden, 'BUG: the Empty note outlives the refilled box');
+    assert.strictEqual(box.getAttribute('aria-invalid'), 'false');
     win.close();
   });
 
@@ -150,6 +160,15 @@ async function main() {
       text: 'Model catalog update complete.',
     });
     assert.strictEqual(status.textContent, 'Model catalog update complete.');
+
+    // The last word goes to the connection that asked: a drop ends the wait.
+    h.click(win, h.byId(win, 'cfg-update-btn'));
+    h.send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+    const lost = 'The server connection dropped; the update\'s outcome is unknown.';
+    assert.strictEqual(status.textContent, lost, 'BUG: Updating… forever');
+    h.send(win, {type: 'daemonStatus', connected: true});
+    h.send(win, {type: 'notice', command: 'runUpdate', done: true, text: 'x'});
+    assert.strictEqual(status.textContent, lost, 'nothing is awaited any more');
     h.click(win, h.byId(win, 'settings-panel-close'));
     assert.ok(status.hidden, 'closing the sheet clears the line');
     win.close();

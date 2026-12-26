@@ -11,9 +11,8 @@ HTTP server emulates the Slack Web API answering ``ok:false`` /
 ``test_bughunt_slack_rename.py``), so a real ``slack_sdk.WebClient``
 raises ``SlackApiError`` deterministically without network access.
 
-``recent_messages`` is read against a second stand-in, a small workspace
-that answers the five methods the reader uses the way Slack documents
-them, with the token ``SlackAgent`` loads from disk.
+``recent_messages`` and the chat page use a small workspace that answers
+Slack Web API requests with the token ``SlackAgent`` loads from disk.
 """
 
 from __future__ import annotations
@@ -208,8 +207,15 @@ _CONVERSATIONS: dict[str, list[dict[str, Any]]] = {
         {"id": "C_DEV", "name": "dev", "is_im": False, "is_mpim": False},
         {"id": "C_OLD", "name": "old", "is_im": False, "is_mpim": False, "is_archived": True},
     ],
-    "mpim": [{"id": "G_TEAM", "name": "mpdm-ann--raj--ksen-1", "is_im": False, "is_mpim": True}],
-    "im": [{"id": "D_ANN", "is_im": True, "user": "U_ANN"}],
+    "mpim": [
+        {
+            "id": "G_TEAM", "name": "mpdm-ann--raj--ksen-1", "is_im": False, "is_mpim": True,
+            "latest": {"ts": f"{_SINCE + 900:.6f}"},
+        }
+    ],
+    "im": [
+        {"id": "D_ANN", "is_im": True, "user": "U_ANN", "updated": int((_SINCE + 600) * 1000)}
+    ],
 }
 
 # (conversation, seconds after _SINCE, message), the oldest first.  The first 150 are a busy day
@@ -292,28 +298,42 @@ def _history(args: dict[str, str]) -> list[dict[str, Any]]:
 class _WorkspaceHandler(InvalidAuthHandler):
     """Slack for a workspace with a channel, a group chat and a direct message.
 
-    Serves the five methods ``recent_messages`` reads with, honouring the
-    arguments Slack documents for them, and refuses every other call.  A
-    token that starts with ``xoxb-`` is a bot's.  The arguments of a call
-    (``slack_sdk`` posts them as a form) are recorded as its ``body``.
+    A token that starts with ``xoxb-`` is a bot's.  The arguments of a call
+    (form for reads, JSON for ``chat.postMessage``) are recorded as its ``body``.
     """
 
     def _respond(self) -> None:
-        form = parse_qs(self._read_raw().decode())
-        args = {key: values[0] for key, values in form.items()}
+        raw = self._read_raw()
+        if self.headers.get_content_type() == "application/json":
+            args = json.loads(raw)
+        else:
+            args = {key: values[0] for key, values in parse_qs(raw.decode()).items()}
         bot = self.record_request(args)["authorization"].startswith("Bearer xoxb-")
         method = slack_method(self.path)
         answer: dict[str, Any] = {"error": _REFUSALS.get(method, "unknown_method")}
         if method == "auth.test":
-            answer = {"user_id": "U_ME", **({"bot_id": "B_ME"} if bot else {})}
+            answer = {"user_id": "U_ME", "team": "Acme", **({"bot_id": "B_ME"} if bot else {})}
         elif method == "search.messages" and not bot:
             answer = {"messages": {"matches": _search(args)}}
         elif method == "users.conversations":
-            answer = {"channels": _conversations(args)}
-        elif method == "conversations.history" and args["channel"] in _UNREADABLE:
+            channels = _conversations(args)
+            start = int(args.get("cursor", 0))
+            end = start + min(int(args["limit"]), 40 if bot else 2)
+            answer = {"channels": channels[start:end]}
+            if end < len(channels):
+                answer["response_metadata"] = {"next_cursor": str(end)}
+        elif (
+            method in ("conversations.history", "chat.postMessage")
+            and args["channel"] in _UNREADABLE
+        ):
             answer = {"error": _UNREADABLE[args["channel"]]}
         elif method == "conversations.history":
             answer = {"messages": _history(args)}
+        elif method == "chat.postMessage":
+            answer = {"channel": args["channel"]}
+            if args["channel"] != "C_NO_RECEIPT":
+                answer["ts"] = f"{_SINCE + 901.125:.6f}"
+                answer["message"] = {"user": "U_ME", "text": args["text"]}
         elif method == "users.info" and args["user"] in _USERS:
             answer = {"user": {"id": args["user"], **_USERS[args["user"]]}}
         self._json(200, {"ok": "error" not in answer, **answer})
@@ -467,6 +487,103 @@ class TestRecentMessages:
         """With no token stored there is no client, and the read says so."""
         with pytest.raises(RuntimeError, match="no Slack credential is stored"):
             SlackAgent()._backend.recent_messages(_SINCE, 30)
+
+
+class TestSlackChat:
+    """The chat page calls a signed-in agent's backend without a prior connect."""
+
+    def test_conversations_sort_across_pages_before_limiting(
+        self, workspace: RecordingServer
+    ) -> None:
+        """The DM on page two precedes the channel with no known activity time."""
+        backend = _signed_in("xoxp-user")
+        rows = backend.chat_conversations(10)
+        assert rows == [
+            {
+                "id": "G_TEAM", "name": "mpdm-ann--raj--ksen-1", "kind": "group",
+                "where": "Acme", "time": _SINCE + 900,
+            },
+            {
+                "id": "D_ANN", "name": "Ann Lee", "kind": "direct",
+                "where": "Acme", "time": _SINCE + 600,
+            },
+            {"id": "C_DEV", "name": "#dev", "kind": "channel", "where": "Acme", "time": 0.0},
+        ]
+        assert _asked(workspace) == [
+            ("auth.test", ""), ("users.conversations", ""),
+            ("users.conversations", ""), ("users.info", "U_ANN"),
+        ]
+        assert workspace.requests[1]["body"]["types"] == "public_channel,private_channel,mpim,im"
+        assert backend.chat_conversations(2) == rows[:2]
+
+    def test_messages_read_the_newest_oldest_first(self, workspace: RecordingServer) -> None:
+        """Read a DM without marking or polling it; the signed-in user's reply is mine."""
+        backend = _signed_in("xoxp-user")
+        rows = backend.chat_messages("D_ANN", 10)
+        assert rows == [
+            {
+                "id": f"{_SINCE + 300:.6f}", "time": _SINCE + 300, "sender": "Ann Lee",
+                "text": "Lunch at noon?", "mine": False,
+            },
+            {
+                "id": f"{_SINCE + 600:.6f}", "time": _SINCE + 600, "sender": "Koushik Sen",
+                "text": "On it", "mine": True,
+            },
+        ]
+        assert _asked(workspace) == [
+            ("auth.test", ""), ("conversations.history", "D_ANN"),
+            ("users.info", "U_ANN"), ("users.info", "U_ME"),
+        ]
+        assert backend.chat_messages("D_ANN", 1) == rows[1:]
+
+    def test_sender_names_and_channel_events(self, workspace: RecordingServer) -> None:
+        """Skip channel events, keep integration names and look each sender up just once."""
+        messages = _signed_in("xoxp-user").chat_messages("C_DEV", 5)
+        assert [(m["sender"], m["text"]) for m in messages] == [
+            ("Ann Lee", "Shipped on Thursday"), ("Ann Lee", "Can you review the parser fix?"),
+            ("github", "Build failed"),
+        ]
+        assert _asked(workspace).count(("users.info", "U_ANN")) == 1
+
+    def test_send_writes_once(self, workspace: RecordingServer) -> None:
+        """A send posts the original text once and returns the timestamp Slack assigned."""
+        text = "Yes, at noon.\nA & B?"
+        sent = _signed_in("xoxp-user").chat_send("D_ANN", text)
+        assert sent == {
+            "id": f"{_SINCE + 901.125:.6f}", "time": _SINCE + 901.125,
+            "sender": "Koushik Sen", "text": text, "mine": True,
+        }
+        assert _asked(workspace) == [
+            ("auth.test", ""), ("users.info", "U_ME"), ("chat.postMessage", "D_ANN"),
+        ]
+        assert workspace.requests[-1]["body"] == {"channel": "D_ANN", "text": text}
+
+    def test_send_without_a_receipt(self, workspace: RecordingServer) -> None:
+        """Do not invent a timestamp or repeat the write when Slack gives none."""
+        assert _signed_in("xoxp-user").chat_send("C_NO_RECEIPT", "Hello") is None
+        assert _asked(workspace).count(("chat.postMessage", "C_NO_RECEIPT")) == 1
+
+    def test_refused_history_and_send(
+        self, workspace: RecordingServer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A conversation that is no longer accessible reports the refusal, not an empty chat."""
+        monkeypatch.setitem(_UNREADABLE, "C_DEV", "not_in_channel")
+        backend = _signed_in("xoxp-user")
+        with pytest.raises(RuntimeError, match="^Slack said: not_in_channel$"):
+            backend.chat_messages("C_DEV", 10)
+        with pytest.raises(RuntimeError, match="^Slack said: not_in_channel$"):
+            backend.chat_send("C_DEV", "Hello")
+        assert _asked(workspace).count(("chat.postMessage", "C_DEV")) == 1
+
+    def test_missing_and_revoked_credentials(
+        self, monkeypatch: pytest.MonkeyPatch, invalid_auth_server: RecordingServer
+    ) -> None:
+        """A missing or rejected token raises a short error without the HTTP response."""
+        monkeypatch.setenv("KISS_SLACK_BASE_URL", invalid_auth_server.base_url)
+        with pytest.raises(RuntimeError, match="no Slack credential is stored"):
+            SlackAgent()._backend.chat_conversations(10)
+        with pytest.raises(RuntimeError, match="^Slack said: invalid_auth$"):
+            _signed_in("xoxp-revoked").chat_conversations(10)
 
 
 class _PagingHandler(InvalidAuthHandler):

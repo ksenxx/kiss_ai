@@ -34,12 +34,13 @@ from kiss.agents.sorcar import local_endpoint, machines, mcp_servers
 from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.agents.third_party_agents._channel_agent_utils import ChannelConfig
 from kiss.agents.third_party_agents._google_oauth import service_dir
-from kiss.core import key_store, singularity, user_config, user_context
+from kiss.core import config, key_store, singularity, user_config, user_context
 from kiss.core.config import DEFAULT_CONFIG, agents_md_path, kiss_home, remote_url_file
 from kiss.core.machine_keys import machine_keys
 from kiss.core.models import model_info
 from kiss.core.user_context import UserContext
-from kiss.tests.conftest import posix_only
+from kiss.server import relay_key, tunnel_backends
+from kiss.tests.conftest import posix_only, source_pinned_env
 
 _ENTER_GUEST = r"""
 import os, sys
@@ -81,9 +82,9 @@ def run_as_guest(script: str, machine: Path, account: Path, ctx: UserContext, *n
     script gets the store and the home of *ctx*, then *names*, as its
     arguments.
     """
-    env = {name: value for name, value in os.environ.items()
-           if name not in user_config.API_KEY_ENV_VARS}
-    env.update(KISS_HOME=str(machine), HOME=str(account), SHELL="/bin/bash")
+    env = source_pinned_env(KISS_HOME=str(machine), HOME=str(account), SHELL="/bin/bash")
+    for name in user_config.API_KEY_ENV_VARS:
+        env.pop(name, None)
     done = subprocess.run(
         [sys.executable, "-c", script, str(ctx.store), str(ctx.home), *names],
         env=env, capture_output=True, text=True, timeout=120, check=False,
@@ -122,9 +123,36 @@ def test_the_machines_files_stay_in_the_machine_home(machine: Path, tmp_path: Pa
         assert model_info.user_model_info_path() == machine / "MODEL_INFO.json"
         assert user_config.CONFIG_PATH == machine / "config.json"
         assert user_config.load_config()["max_budget"] == 42
+        assert tunnel_backends.saved_login_path() == machine / "relay" / "credentials.json"
+        assert relay_key.pins_path() == machine / "relay" / "relay-keys.json"
         key = machines.own_key()  # made at its first use: here, for a guest
     assert (machine / "keys" / "machine.sig.pub").read_bytes() == key.public
     assert list(alice.store.iterdir()) == []
+
+
+def test_a_kept_path_follows_the_machine_home(
+    machine: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``machine_path`` keeps one ``Path`` for a home, and another for the home after a change."""
+    kept = config.machine_path("config.json")
+    assert kept == machine / "config.json" and config.machine_path("config.json") is kept
+    assert config.machine_path() == machine
+    # The registry's path, which every frame of a machine link looks at, is such a path.
+    assert machines.machines_file() is machines.machines_file() == machine / "machines.json"
+    moved = tmp_path / "moved"
+    monkeypatch.setenv("KISS_HOME", str(moved))
+    assert config.machine_path("config.json") == user_config.CONFIG_PATH == moved / "config.json"
+    assert machines.machines_file() == moved / "machines.json"
+    # Without KISS_HOME it is under the home of the account, looked up every time as well.
+    monkeypatch.delenv("KISS_HOME")
+    for account in (tmp_path / "one", tmp_path / "two"):
+        monkeypatch.setenv("HOME", str(account))
+        monkeypatch.setenv("USERPROFILE", str(account))
+        assert config.machine_home().parent == account
+        assert config.machine_path("relay", "x.json") == config.machine_home() / "relay" / "x.json"
+    # A directory that a test pins for the settings wins over the home, and is not kept.
+    monkeypatch.setitem(vars(user_config), "CONFIG_DIR", tmp_path / "pinned")
+    assert user_config.CONFIG_PATH == tmp_path / "pinned" / "config.json"
 
 
 def test_a_first_import_for_a_guest_still_finds_the_machine_home(tmp_path: Path) -> None:

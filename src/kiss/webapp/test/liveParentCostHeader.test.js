@@ -115,6 +115,48 @@ function testMisroutedParentUsageForOtherTaskDropped() {
   console.log('  ok - misrouted usage_info for another task is dropped');
 }
 
+/** The texts of the Result panels on screen. */
+function resultPanelTexts(win) {
+  return Array.from(win.document.querySelectorAll('.ev.rc')).map(
+    panel => panel.textContent,
+  );
+}
+
+// A sub-agent's `result` that reaches the parent tab's stream (addressed
+// to the parent tab, stamped with the sub-agent's task id) paints no
+// Result panel there; the parent's own result does.
+function testMisroutedSubagentResultPaintsNoPanel() {
+  const {win} = makePage({beforeScripts: stubRaf});
+  const tabId = win._testApi.getActiveTabId();
+  send(win, {
+    type: 'task_events',
+    task: 'parent task',
+    events: [],
+    task_id: 9001,
+    tabId,
+  });
+  const result = (taskId, summary, cost) => ({
+    type: 'result',
+    text: `success: true\nsummary: ${summary}`,
+    summary,
+    success: true,
+    total_tokens: 1000,
+    cost,
+    step_count: 1,
+    taskId,
+    tabId,
+  });
+  send(win, result('9002', 'SUB-RESULT-LEAK', '$0.0497'));
+  assert.deepStrictEqual(resultPanelTexts(win), []);
+  send(win, result('9001', 'PARENT-RESULT', '$0.2148'));
+  const texts = resultPanelTexts(win);
+  assert.strictEqual(texts.length, 1, texts.join(' | '));
+  assert.ok(texts[0].includes('PARENT-RESULT'), texts[0]);
+  assert.strictEqual(headerText(win, 'status-budget'), 'Cost: $0.21');
+  win.close();
+  console.log('  ok - a misrouted sub-agent result paints no panel');
+}
+
 // The number formats themselves (text fallback, `N/A` cost, result
 // events) are metricFormatting.testHeaderCostTwoDecimalsOnAllPaths; this
 // pins what a frame WITHOUT a field leaves on the header.
@@ -173,6 +215,7 @@ function testMissingFieldsKeepThePreviousNumbers() {
 function runTests() {
   testParentHeaderTracksLiveAggregateUsage();
   testMisroutedParentUsageForOtherTaskDropped();
+  testMisroutedSubagentResultPaintsNoPanel();
   testMissingFieldsKeepThePreviousNumbers();
   console.log('liveParentCostHeader.test.js: all tests passed');
 }

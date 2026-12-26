@@ -40,80 +40,94 @@ import asyncio
 import json
 import shlex
 import socket
-import subprocess
 import time
 from pathlib import Path
-from typing import Any
 
 from kiss.agents.sorcar import machines as mach
 from kiss.tests.conftest import posix_only
-from kiss.tests.local_ws import LocalReader, open_local_connection
+from kiss.tests.local_ws import open_local_connection
+from kiss.tests.server.conftest import assert_repo_root, run_git_checked
 from kiss.tests.server.test_remote_machine_settings import RemoteMachineCase
 
-pytestmark = posix_only("the slow git hook is a POSIX shell script")
-
 _HOOK_SECONDS = mach.REQUEST_TIMEOUT + 2
+# The most the hook waits for the test's release after its sleep.
+_HOOK_HOLD_TENTHS = 600
 
 
-def _git(cwd: Path, *args: str) -> str:
-    """Run ``git *args`` in *cwd* and return its output, failing the test on an error."""
-    result = subprocess.run(
-        ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False,
+def _make_repo(work: Path, marks: Path) -> str:
+    """Make *work* a repository of two commits with a slow ``post-checkout`` hook.
+
+    The hook touches ``started`` in *marks*, sleeps ``_HOOK_SECONDS``,
+    waits for ``release`` there (a minute at most) and touches ``done`` if it
+    came: a hold that ran out fails the hook, so the checkout fails too.
+
+    Returns:
+        The first commit's sha.
+    """
+    run_git_checked(work, "init", "-q")
+    assert_repo_root(work)
+    for key, value in (
+        ("user.email", "t@t"), ("user.name", "t"), ("commit.gpgsign", "false"),
+    ):
+        run_git_checked(work, "config", key, value)
+    for text in ("one", "two"):
+        (work / "f.txt").write_text(text + "\n")
+        run_git_checked(work, "add", "-A")
+        run_git_checked(work, "commit", "-qm", text)
+    started, release, done = (
+        shlex.quote(str(marks / name)) for name in ("started", "release", "done")
     )
-    assert result.returncode == 0, f"git {args}: {result.stderr}"
-    return result.stdout
+    hook = work / ".git" / "hooks" / "post-checkout"
+    hook.write_text(
+        f"#!/bin/sh\ntouch {started}\nsleep {_HOOK_SECONDS:g}\nn=0\n"
+        f"while [ ! -e {release} ] && [ $n -lt {_HOOK_HOLD_TENTHS} ]; do\n"
+        "    sleep 0.1; n=$((n + 1))\ndone\n"
+        f"[ -e {release} ] && touch {done}\n",
+    )
+    hook.chmod(0o755)
+    return run_git_checked(work, "rev-parse", "HEAD~1").strip()
 
 
-async def _reply(reader: LocalReader, reply_type: str) -> dict[str, Any]:
-    """Read *reader* up to its next *reply_type* message and return that message."""
-    for _ in range(300):
-        line = await asyncio.wait_for(reader.readline(), timeout=60.0)
-        assert line, "connection closed"
-        msg: dict[str, Any] = json.loads(line)
-        if msg.get("type") == reply_type:
-            return msg
-    raise AssertionError(f"no {reply_type} reply")
+async def _appeared(path: Path, seconds: float) -> None:
+    """Wait until *path* exists, *seconds* at most."""
+    async with asyncio.timeout(seconds):
+        while not path.exists():
+            await asyncio.sleep(0.05)
 
 
 class TestSlowMachineForwards(RemoteMachineCase):
     """A machine's slow Git action and CLI probes are waited for, on lanes of their own."""
 
-    async def asyncSetUp(self) -> None:
-        await super().asyncSetUp()
-        _git(self.box_work, "init", "-q")
-        _git(self.box_work, "config", "user.email", "t@t")
-        _git(self.box_work, "config", "user.name", "t")
-        for text in ("one", "two"):
-            (self.box_work / "f.txt").write_text(text + "\n")
-            _git(self.box_work, "add", "-A")
-            _git(self.box_work, "commit", "-qm", text)
-        self.first_sha = _git(self.box_work, "rev-parse", "HEAD~1").strip()
-        self.hook_done = Path(self.tmpdir) / "hook-done"
-        hook = self.box_work / ".git" / "hooks" / "post-checkout"
-        hook.write_text(
-            f"#!/bin/sh\nsleep {_HOOK_SECONDS:g}\ntouch {shlex.quote(str(self.hook_done))}\n",
-        )
-        hook.chmod(0o755)
-
+    @posix_only("the slow git hook is a POSIX shell script")
     async def test_a_slow_git_action_is_answered_and_holds_up_nothing(self) -> None:
+        marks = Path(self.tmpdir)
+        first_sha = await asyncio.to_thread(_make_repo, self.box_work, marks)
+        # Released at the latest when the test ends, so the hook ends too.
+        self.addCleanup((marks / "release").touch)
         started = time.monotonic()
         await self._send({
-            "type": "gitAction", "action": "checkoutDetached", "sha": self.first_sha,
+            "type": "gitAction", "action": "checkoutDetached", "sha": first_sha,
             "workDir": str(self.box_work), "tabId": "tab-box", "token": "act", "machine": "box",
         })
-        # Meanwhile another surface browses the machine: answered at
-        # once, not queued behind the action on the machine's link.
+        # The checkout runs on the machine, and its hook holds it there
+        # until the test releases it.
+        await _appeared(marks / "started", 60)
+        # Meanwhile another surface browses the machine: answered while
+        # the action is held, not queued behind it on the machine's link.
         reader, writer = await open_local_connection(self.server)
         self.addCleanup(writer.close)
-        writer.write(json.dumps({
-            "type": "listDir", "path": str(self.box_work), "token": "tree", "machine": "box",
-        }).encode("utf-8") + b"\n")
-        await writer.drain()
-        listing = await _reply(reader, "dirListing")
+        try:
+            writer.write(json.dumps({
+                "type": "listDir", "path": str(self.box_work), "token": "tree",
+                "machine": "box",
+            }).encode("utf-8") + b"\n")
+            await writer.drain()
+            listing = await self._next("dirListing", reader=reader)
+        finally:
+            (marks / "release").touch()
         self.assertEqual(listing.get("error", ""), "")
         self.assertEqual(listing["machine"], "box")
         self.assertIn("f.txt", [entry["name"] for entry in listing["entries"]])
-        self.assertFalse(self.hook_done.exists(), "the listing waited for the git action")
 
         acted = await self._next("gitActionResult")
         self.assertEqual(acted.get("error", ""), "")
@@ -121,9 +135,10 @@ class TestSlowMachineForwards(RemoteMachineCase):
         self.assertTrue(acted["ok"])
         self.assertEqual(acted["token"], "act")
         # The action really outlasted a request's usual budget.
-        self.assertTrue(self.hook_done.exists())
+        self.assertTrue((marks / "done").exists())
         self.assertGreater(time.monotonic() - started, mach.REQUEST_TIMEOUT)
-        self.assertEqual(_git(self.box_work, "rev-parse", "HEAD").strip(), self.first_sha)
+        head = await asyncio.to_thread(run_git_checked, self.box_work, "rev-parse", "HEAD")
+        self.assertEqual(head.strip(), first_sha)
         # The machine was not backed off as down: the next request goes through.
         status = await self._ask({
             "type": "gitStatus", "workDir": str(self.box_work), "token": "scm", "machine": "box",
@@ -145,15 +160,17 @@ class TestSlowMachineForwards(RemoteMachineCase):
         # comes: its ``machines`` reply holds its ``panels`` lane from here.
         held, _ = await asyncio.to_thread(silent.accept)
         self.addCleanup(held.close)
-        started = time.monotonic()
         piece = await self._ask({
             "type": "getTaskEvents", "taskId": "no-such-task", "tabId": "tab-box",
             "token": "lazy-1", "machine": "box",
         }, "taskEventsPiece")
-        self.assertLess(
-            time.monotonic() - started, mach.REQUEST_TIMEOUT / 2,
-            "the panel's events waited for the subpanel's reply",
-        )
+        # Answered while the dial was held: the add had not been answered.
+        early = [
+            msg for msg in self.skipped
+            if msg.get("type") == "machines" and msg.get("forwarded")
+            and msg.get("action") == "add"
+        ]
+        self.assertEqual(early, [], "the panel's events waited for the subpanel's reply")
         self.assertEqual(piece.get("error", ""), "")
         self.assertEqual(
             (piece["machine"], piece["token"], piece["events"]), ("box", "lazy-1", []),

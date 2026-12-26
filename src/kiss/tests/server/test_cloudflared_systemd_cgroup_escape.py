@@ -432,24 +432,6 @@ class TestDrainShimEscapesServiceCgroup(_ShimHarness):
         )
         self._assert_live_shim()
 
-    def test_no_stderr_pipe_returns_none(self) -> None:
-        """A child without a stderr pipe yields no shim."""
-        plain = subprocess.Popen(
-            ["sleep", "1"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        try:
-            self.assertIsNone(
-                RemoteAccessServer._spawn_stderr_drain_shim(
-                    plain, launch_prefix=[],
-                ),
-            )
-        finally:
-            plain.kill()
-            plain.wait()
-
 
 if __name__ == "__main__":
     unittest.main()

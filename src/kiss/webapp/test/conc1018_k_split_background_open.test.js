@@ -77,7 +77,6 @@ function assertPaneAgrees(win, p, label) {
     win.document.body.classList.contains('content-pane-open'),
     label + ': the pane is open',
   );
-  return tab;
 }
 
 function testOpenToTheSideIntoEmptyPane() {

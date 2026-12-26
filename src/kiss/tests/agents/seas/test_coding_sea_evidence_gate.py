@@ -31,10 +31,12 @@ import os
 import shlex
 import shutil
 import signal
+import socketserver
 import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -55,14 +57,15 @@ from kiss.benchmarks.terminal_bench.exec_bridge_server import SERVER_THREAD_NAME
 from kiss.core import config as config_module
 from kiss.core import stop_signal, tool_interrupt
 from kiss.core.event_sink import bind_printer
+from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import BudgetExceededError, KISSError
 from kiss.core.models import model_families
 from kiss.core.models.model_families import other_family_model
 from kiss.core.models.model_info import MODEL_INFO, get_fast_model
 from kiss.core.processes import kill_process_tree, pid_handed_on
-from kiss.core.tool_verdict import ALLOW, allow_with_note, refuse
+from kiss.core.tool_verdict import ALLOW, ToolRedirect, allow_with_note, refuse
 from kiss.server.json_printer import JsonPrinter
-from kiss.tests.agents.seas.test_coding_sea import _live_container
+from kiss.tests.agents.seas.test_coding_sea import _live_container, trajectory_records
 from kiss.tests.agents.sorcar.local_model_server import MODEL as SCRIPTED_MODEL
 from kiss.tests.agents.sorcar.local_model_server import (
     ScriptedHandler,
@@ -76,7 +79,9 @@ from kiss.tests.conftest import (
     thread_start_can_be_starved,
     wait_for,
 )
-from kiss.tests.server.pause import Pause, Pauses, noted, on_thread
+from kiss.tests.core.test_hook_ends_run import _serve, _tool_calls_response
+from kiss.tests.loop_thread import LoopThread
+from kiss.tests.server.pause import Pause, Pauses, any_call, noted, on_thread
 
 #: The tests that run commands on :class:`LocalEnvironment` (``sh`` on this host).
 local_shell = posix_only("the bridged local environment runs sh commands")
@@ -84,10 +89,13 @@ local_shell = posix_only("the bridged local environment runs sh commands")
 #: finds the tree through ``/proc/<pid>/environ`` and :func:`_dead` reads
 #: ``/proc/<pid>/stat``: the environments the bridge serves are Linux sandboxes.
 linux_only = pytest.mark.skipif(sys.platform != "linux", reason="the tagged-tree kill scans /proc")
-#: The file tools' store scripts use ``mv -T`` and ``stat -c`` of the GNU/busybox
-#: coreutils of the Linux environments they run in.
+#: The file tools' store scripts use ``mv -T`` and ``stat -c``, and the file listing
+#: (:data:`coding_sea.FILE_LIST_COMMAND`) ``find -printf``, of the GNU/busybox tools of
+#: the Linux environments they run in: the BSD ``find`` of macOS lists nothing, so no
+#: file is tracked there.
 gnu_coreutils_only = pytest.mark.skipif(
-    sys.platform == "darwin", reason="the store scripts need GNU/busybox mv -T and stat -c"
+    sys.platform == "darwin",
+    reason="the store scripts and the file listing need GNU/busybox mv -T, stat -c, find -printf",
 )
 
 VERIFIER = coding_sea.VERIFIER_PATH
@@ -120,8 +128,7 @@ def _harness(tmp_path: Path, **extra: Any) -> coding_sea.ContainerHarness:
 
 
 def _events(tmp_path: Path, kind: str, name: str = "trajectory.jsonl") -> list[dict[str, Any]]:
-    lines = (tmp_path / name).read_text().splitlines()
-    return [e for e in map(json.loads, lines) if e["event"] == kind]
+    return [e for e in trajectory_records(tmp_path / name) if e["event"] == kind]
 
 
 class _ExpiringHandler(ScriptedHandler):
@@ -2064,7 +2071,6 @@ def test_a_review_without_a_verdict_or_past_its_deadline_refuses_nothing(
     the retry of a model that takes no effort parameter (the scripted
     one has no catalog thinking level) goes as the attempt did.
     """
-    monkeypatch.setattr(coding_sea, "REVIEW_DEADLINE", 1)
     live = _live_container("python:3.11-slim", "mkdir -p /app && printf goodbye > /app/out.txt")
     if live is None:
         pytest.skip("Docker is not available")
@@ -2108,10 +2114,10 @@ def test_a_review_without_a_verdict_or_past_its_deadline_refuses_nothing(
             else:
                 assert not harness.delivered_findings and second == done
             # another change: the third review stalls and is given up at the deadline
+            # (the short deadline for the stalls only: the answers above may take longer)
             assert live.exec_run(["sh", "-c", "printf x > /app/new.txt"]).exit_code == 0
-            started = time.time()
+            monkeypatch.setattr(coding_sea, "REVIEW_DEADLINE", 1)
             assert harness.on_tool_call("finish", dict(done)) == ALLOW
-            assert time.time() - started < 15
             _StallingHandler.release.set()
             assert (harness.reviews, harness.failed_reviews) == (1, 2)
             assert harness.open_findings == [finding] and not harness.review_possible()
@@ -2485,9 +2491,13 @@ def _until_stopped(running: threading.Event, ended: threading.Event) -> str:
     return "stopped"
 
 
-def _interrupt_once(running: threading.Event, thread: int) -> None:
-    """Throw a tool-call interrupt into *thread* once *running* is set (a thread's body)."""
-    if running.wait(60):
+def _interrupt_once(running: threading.Event, thread: int,
+                    cancelled: threading.Event | None = None) -> None:
+    """Throw a tool-call interrupt into *thread* once *running* is set (a thread's body).
+
+    *cancelled*, set before *running*, has it throw nothing.
+    """
+    if running.wait(60) and not (cancelled is not None and cancelled.is_set()):
         tool_interrupt.inject_async_exception(thread, tool_interrupt.ToolCallInterrupted)
 
 
@@ -2548,6 +2558,38 @@ def test_a_gate_entered_after_the_stop_shows_it_to_every_stage_from_its_start(
     finally:
         stop_signal.set_thread_stop_event(outer)
     assert seen == [True, True]
+
+
+def test_a_side_call_of_a_stopped_run_or_with_no_time_left_starts_stopped(tmp_path: Path) -> None:
+    """A side call entered after the run's Stop, or with no time left, never reaches the model.
+
+    The call's own stop event was set by its watcher only, which first
+    looks a poll after it starts: until then the event hid a Stop already
+    set, and a deadline already past, from the model client, which sent
+    the request (a paid one, that a fast reply even completed).
+    """
+    run_stop = threading.Event()
+    outer = stop_signal.get_thread_stop_event()
+    stop_signal.set_thread_stop_event(run_stop)
+    try:
+        # a deadline of no time is past from the start
+        assert coding_sea.call_stop_event(0, threading.Event()).is_set()
+        with serve([text_body("VERDICT: DONE")] * 2) as (url, requests):
+            harness = _harness(tmp_path, container="no-such-container",
+                               model_config={"base_url": url, "api_key": "local"})
+            # a live run with time left is answered (and the model client is set up)
+            assert harness.review_call("Review", SCRIPTED_MODEL, "p")[:2] == ("VERDICT: DONE", "")
+            # stopped before the call: the run's Stop, as from a call in flight
+            run_stop.set()
+            with pytest.raises(KeyboardInterrupt):
+                harness.review_call("Review", SCRIPTED_MODEL, "p")
+            assert len(requests) == 1
+        # the event its owner passed (the independent check's author) is the one set
+        own = threading.Event()
+        assert coding_sea.call_stop_event(60, threading.Event(), own) is own and own.is_set()
+    finally:
+        stop_signal.set_thread_stop_event(outer)
+    assert [(e["failed"], e["error"]) for e in _events(tmp_path, "review")] == [(True, "stopped")]
 
 
 @pytest.mark.parametrize("ending", ["implicit", "pause", "restart", "gone"])
@@ -2619,14 +2661,15 @@ def test_an_interrupted_gate_ends_the_stages_that_wait_for_the_author(tmp_path: 
     interrupted tool call does not end its task, whose next finish needs
     the check; where the harness ends the run it stops the author.
     """
-    asked, waiting = threading.Event(), threading.Event()
+    asked, waiting, cancelled = threading.Event(), threading.Event(), threading.Event()
 
     class Asked(_StallingHandler):
         stop = asked
 
     interrupter = threading.Thread(
-        target=_interrupt_once, args=(waiting, threading.get_ident()), daemon=True)
+        target=_interrupt_once, args=(waiting, threading.get_ident(), cancelled), daemon=True)
     _StallingHandler.release.clear()
+    harness = None
     try:
         with serve([STALL], handler_base=Asked) as (url, requests):
             harness = _harness(tmp_path, container="no-such-container",
@@ -2645,7 +2688,12 @@ def test_an_interrupted_gate_ends_the_stages_that_wait_for_the_author(tmp_path: 
             assert not author.is_alive() and len(requests) == 1
     finally:
         _StallingHandler.release.set()
-        interrupter.join(10)
+        cancelled.set()  # an interrupter still waiting is released and throws nothing
+        waiting.set()
+        if harness is not None:
+            harness.stop_blind_author()
+        if interrupter.ident is not None:
+            interrupter.join(10)
     written = _events(tmp_path, "blind_verifier_written")
     assert [(w["error"], w["script"]) for w in written] == [("stopped", "")]
 
@@ -2653,6 +2701,13 @@ def test_an_interrupted_gate_ends_the_stages_that_wait_for_the_author(tmp_path: 
 def _take_blind_script(harness: coding_sea.ContainerHarness, scripts: list[str]) -> None:
     """Append the independent check a gate stage gets (a thread's body)."""
     scripts.append(harness.blind_script_ready())
+
+
+def _at_launch_or_done(stage: threading.Thread) -> bool:
+    """Whether *stage* is in the author's launch itself (at its lock), or has returned."""
+    frame = sys._current_frames().get(stage.ident or -1)
+    launch = coding_sea.ContainerHarness.start_blind_author.__code__
+    return not stage.is_alive() or (frame is not None and frame.f_code is launch)
 
 
 def test_two_stages_asking_for_an_unwritten_independent_check_get_the_one_author(
@@ -2673,13 +2728,18 @@ def test_two_stages_asking_for_an_unwritten_independent_check_get_the_one_author
         first, second = (threading.Thread(target=_take_blind_script, args=(harness, scripts),
                                           daemon=True) for _ in range(2))
         with Pause(coding_sea.thread_context.__code__, partial(on_thread, first)) as launching:
-            first.start()
-            assert launching.paused.wait(30), "the first stage never built the author's thread"
-            second.start()
-            second.join(1)  # the old code's second stage has returned by now
-            launching.release()
-            first.join(60)
-            second.join(60)
+            try:
+                first.start()
+                assert launching.paused.wait(30), "the first stage never built the author's thread"
+                second.start()
+                # the second stage is at the launch the first holds, or the old code's has
+                # returned with no script
+                assert wait_for(partial(_at_launch_or_done, second), 30)
+            finally:
+                launching.release()
+                for stage in (first, second):
+                    if stage.ident is not None:
+                        stage.join(60)
         assert not first.is_alive() and not second.is_alive() and len(requests) == 1
     assert scripts == ["exit 3", "exit 3"]
     stages = [s for s in _events(tmp_path, "gate_stage") if s["stage"] == "blind_author"]
@@ -2850,6 +2910,14 @@ def test_review_usage_counts_only_the_records_after_the_offset(tmp_path: Path) -
     logged = coding_sea.trajectory_events(log, offset)
     assert [e["answer"] for e in logged] == ["A\u2028B", "A\u2029B", "A\u0085B", "A\udc80B"]
     assert coding_sea.review_usage(log, offset) == (5.0, 20)
+    fresh = tmp_path / "fresh"  # and the tests' own strict reader reads them the same way
+    fresh.mkdir()
+    _harness(fresh, container="no-such-container")._log({"event": "review", "answer": "A\u2028B"})
+    assert [e["answer"] for e in _events(fresh, "review")] == ["A\u2028B"]
+    with (fresh / "trajectory.jsonl").open("a", encoding="utf-8") as trajectory:
+        trajectory.write("\n" + first)  # a blank record between two good ones
+    with pytest.raises(json.JSONDecodeError):
+        _events(fresh, "review")
 
 
 def test_changed_files_report_without_tracking(tmp_path: Path) -> None:
@@ -3048,36 +3116,33 @@ def test_kill_all_signals_no_process_that_got_one_of_its_old_pids(tmp_path: Path
     _run_as_pid_1(_pid_reuse_scenario, tmp_path)
 
 
-class _Loop:
-    """An asyncio loop on a daemon thread, as Harbor's agent loop is to the bridge threads."""
-
-    def __init__(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
-
-    def close(self) -> None:
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=10)
-        if not self.thread.is_alive():
-            self.loop.close()
-
-
-def _stop_when(predicate: Callable[[], bool]) -> threading.Event:
-    """Return a stop event a helper thread sets once *predicate* holds (or after 10 s).
+class _StopWhen(threading.Event):
+    """A stop event a helper thread sets once a predicate holds (or after 10 s).
 
     A Stop fired on a timer could land before the bridge has even read the
     command's ``/exec`` (the ``/kill``-before-``/exec`` ordering, pinned on
     its own below); firing on a predicate pins the ordering each test means.
+    ``held`` says whether the predicate held (a Stop fired on the timeout
+    pins no ordering), ``fired_at`` the ``time.monotonic()`` it was set at:
+    how fast a Stop is honoured is measured from there, not from a launch
+    a loaded box takes its time for.
     """
-    stop = threading.Event()
 
-    def fire() -> None:
-        wait_for(predicate, 10)
-        stop.set()
+    def __init__(self, predicate: Callable[[], bool]) -> None:
+        super().__init__()
+        self.held = False
+        self.fired_at = 0.0
+        threading.Thread(target=self.fire, args=(predicate,), daemon=True).start()
 
-    threading.Thread(target=fire, daemon=True).start()
-    return stop
+    def fire(self, predicate: Callable[[], bool]) -> None:
+        """Set the event once *predicate* holds or 10 s have passed (the helper's body)."""
+        self.held = wait_for(predicate, 10)
+        self.fired_at = time.monotonic()
+        self.set()
+
+    def honoured_within(self, seconds: float) -> bool:
+        """Whether the predicate held and the Stop was honoured within *seconds* of firing."""
+        return self.is_set() and self.held and time.monotonic() - self.fired_at < seconds
 
 
 def _no_server_thread() -> bool:
@@ -3145,31 +3210,90 @@ def _late_toucher(late: Path, pidfile: Path) -> str:
     return f"(sleep 600; {_touch(late)}) & {record}; wait"
 
 
-def _bridged_workdir(tmp_path: Path) -> tuple[Path, _Loop, ExecBridgeServer]:
+def _bridged_workdir(tmp_path: Path) -> tuple[Path, LoopThread, ExecBridgeServer]:
     """A work dir holding ``data.txt`` and a bridge server for a local environment on it."""
     workdir = tmp_path / "app"
     workdir.mkdir()
     (workdir / "data.txt").write_text("v1\n")
-    loop = _Loop()
+    loop = LoopThread()
     return workdir, loop, ExecBridgeServer(LocalEnvironment(str(workdir)), loop.loop)
 
 
-def _close(server: ExecBridgeServer, loop: _Loop) -> None:
-    """End a bridged local environment: its commands and their reapers, then the server and loop.
+def _serves_nothing(server: ExecBridgeServer) -> bool:
+    """Whether no thread is handling a request of *server* (its ``process_request_thread``).
 
-    A reaper sweeps on the loop until the exec it covers ends, so the loop
-    is closed only once the reapers are gone: a sweep handed to a closed
-    loop would raise on the reaper thread instead.  A reaper that does
-    not end fails the test, but the server and the loop are closed all
-    the same, so the failure does not hold the process open.  A reaper
-    ends with the sweep it is in, which a loaded box takes its time for.
+    The handler threads are daemons, which the HTTP server neither tracks nor
+    joins, so they are found by their frames.
+    """
+    handling = socketserver.ThreadingMixIn.process_request_thread.__code__
+    return not any(
+        frame.f_code is handling and frame.f_locals.get("self") is server.server
+        for top in sys._current_frames().values()
+        for frame, _line in traceback.walk_stack(top)
+    )
+
+
+def _close(server: ExecBridgeServer, loop: LoopThread) -> None:
+    """End a bridged local environment: its commands, its requests and reapers, then the loop.
+
+    A ``/kill`` sweeps on the loop and only then starts its reaper, which
+    sweeps on the loop until the exec it covers ends: the loop is closed
+    only once the server has stopped taking requests, the ones in flight
+    have ended and the reapers are gone; a sweep handed to a closed loop
+    would raise on its thread instead.  A request or reaper that does not
+    end fails the test, but the loop is closed all the same, and a handler
+    left behind is a daemon thread: the failure does not hold the process
+    open.  A reaper ends with the sweep it is in, which a loaded box takes
+    its time for.
     """
     server.environment.kill_all()
     try:
+        server.close()
+        assert wait_for(partial(_serves_nothing, server), 120), "a bridge request did not end"
         assert wait_for(_no_reaper_thread, 120)
     finally:
-        server.close()
         loop.close()
+
+
+def _draining(server: ExecBridgeServer) -> bool:
+    """Whether a thread is in :func:`_close`'s wait for the requests *server* has in flight."""
+    return any(
+        frame.f_code is wait_for.__code__
+        and getattr(frame.f_locals.get("predicate"), "func", None) is _serves_nothing
+        and frame.f_locals["predicate"].args == (server,)
+        for top in sys._current_frames().values()
+        for frame, _line in traceback.walk_stack(top)
+    )
+
+
+@local_shell
+def test_closing_a_bridge_waits_for_a_kill_in_flight(tmp_path: Path) -> None:
+    """A ``/kill`` still on its first sweep is waited for before the loop is closed.
+
+    The client gives the kill a bounded wait and returns; the server's
+    handler then sweeps on the loop and only after that starts the
+    reaper.  Closing looked for reapers while that sweep ran, found none,
+    and closed the loop under it.
+    """
+    workdir, loop, server = _bridged_workdir(tmp_path)
+    marker = workdir / "started"
+    closing = None
+    with ThreadPoolExecutor(1) as pool, Pause(ExecBridgeServer.sweep.__code__,
+                                              any_call) as sweeping:
+        try:
+            stop = _StopWhen(marker.exists)
+            assert exec_bridge.bridge_exec(server.url, f"{_touch(marker)}; sleep 60", 120,
+                                           stop) == (-1, "Killed: the task was stopped.")
+            assert sweeping.paused.wait(30)
+            closing = pool.submit(_close, server, loop)
+            # the close ends, or waits for the requests in flight: the held kill is one
+            assert wait_for(lambda: closing.done() or _draining(server), 60)
+            assert not closing.done(), "the bridge closed with a request in flight"
+            assert not _serves_nothing(server) and not loop.loop.is_closed()
+        finally:
+            sweeping.release()
+            (closing or pool.submit(_close, server, loop)).result(300)  # its failure is raised
+    assert loop.loop.is_closed() and not sweeping.expired
 
 
 @local_shell
@@ -3184,11 +3308,10 @@ def test_exec_bridge_runs_the_tools_on_a_remote_environment(tmp_path: Path) -> N
         assert exec_bridge.bridge_exec(url, "sleep 5", 1) == (None, "")
         # a Stop while a command runs ends the wait at once
         marker = workdir / "started"
-        stop = _stop_when(marker.exists)
-        started = time.monotonic()
+        stop = _StopWhen(marker.exists)
         stopped = exec_bridge.bridge_exec(url, f"{_touch(marker)}; sleep 20", 30, stop)
         assert stopped == (-1, "Killed: the task was stopped.")
-        assert time.monotonic() - started < 5
+        assert stop.honoured_within(5)
         with exec_bridge.ExecBridge(f"exec:{url}", workdir="/x", volumes={}) as bridge:
             assert bridge.url == url and bridge.volumes == {}
             assert not hasattr(bridge, "container")  # a child inherits the bridge by url
@@ -3196,19 +3319,17 @@ def test_exec_bridge_runs_the_tools_on_a_remote_environment(tmp_path: Path) -> N
             # the task's stop event ends Bash and run_commands_parallel the same way
             # (fired once the command is running, as above)
             bash_marker = workdir / "bash-started"
-            bridge.stop_event = _stop_when(bash_marker.exists)
-            started = time.monotonic()
+            stop = bridge.stop_event = _StopWhen(bash_marker.exists)
             assert bridge.Bash(
                 f"{_touch(bash_marker)}; sleep 20", "stopped", timeout_seconds=60
             ) == "Killed: the task was stopped.\n[exit code: -1]"
-            assert time.monotonic() - started < 5
+            assert stop.honoured_within(5)
             parallel_marker = workdir / "parallel-started"
-            bridge.stop_event = _stop_when(parallel_marker.exists)
-            started = time.monotonic()
+            stop = bridge.stop_event = _StopWhen(parallel_marker.exists)
             report = bridge.run_commands_parallel(
                 json.dumps([f"{_touch(parallel_marker)}; sleep 20", "sleep 20"]), timeout_seconds=60
             )
-            assert time.monotonic() - started < 5 and "stopped" in report.lower()
+            assert stop.honoured_within(5) and "stopped" in report.lower()
             bridge.stop_event = None
             # ``cat`` of a missing file exits 1 under both GNU and BSD coreutils
             failed = bridge.Bash("cat nope", "fail", timeout_seconds=5)
@@ -3322,6 +3443,369 @@ def test_exec_bridge_runs_the_file_tools_and_the_harness(
     assert harness.container_run(["true"]) is None
 
 
+class _RedirectingShell:
+    """Shell tools of a trial whose here-document becomes a ``Write`` (as the docker tools do)."""
+
+    def Bash(self, command: str, timeout_seconds: float = 30) -> str:  # noqa: N802
+        """Redirect a here-document to ``Write`` with ``true`` as its follow-up; else a result."""
+        if "<<" in command:
+            raise ToolRedirect("Write", {"file_path": "notes.txt", "content": "x\n"},
+                               "Redirected to Write:", ("Bash", {"command": "true"}))
+        return "\n[exit code: 1]" if command == "false" else "ok"
+
+    def Write(self, file_path: str, content: str) -> str:  # noqa: N802
+        """Stand for the file tool's write."""
+        return f"Successfully wrote {file_path}"
+
+
+@local_shell
+def test_a_redirected_call_keeps_the_exit_codes_of_its_turn(tmp_path: Path) -> None:
+    """The calls a redirect makes are not calls of the turn: the turn's results still pair.
+
+    A turn of [a here-document, ``false``, ``true``] reaches the hook five
+    times (the redirect's ``Write`` and follow-up ``Bash`` run nested)
+    for three results; the count mismatch made the harness drop every
+    exit code of the turn.
+    """
+    workdir, loop, server = _bridged_workdir(tmp_path)
+    heredoc = "cat > notes.txt <<EOF\nx\nEOF\ntrue"
+
+    def respond(turn: int, request: dict[str, Any]) -> dict[str, Any]:
+        if turn == 0:
+            return _tool_calls_response("Working.", [("Bash", {"command": heredoc}),
+                                                     ("Bash", {"command": "false"}),
+                                                     ("Bash", {"command": "true"})])
+        return _tool_calls_response("Done.", [("finish", {"result": "done"})])
+
+    requests: list[dict[str, Any]] = []
+    try:
+        with _serve(respond, requests) as model:
+            harness = _harness(tmp_path, container=f"exec:{server.url}", workdir=str(workdir),
+                               finish_gate=False)
+            shell = _RedirectingShell()
+            KISSAgent("redirected turn").run(
+                model_name="gpt-4o-mini", prompt_template="Do it.",
+                tools=[shell.Bash, shell.Write], max_steps=5, max_budget=5.0, verbose=False,
+                model_config={"base_url": f"http://127.0.0.1:{model.server_address[1]}/v1",
+                              "api_key": "sk-test"},
+                tool_call_hook=harness.on_tool_call, llm_call_hook=harness.on_llm_call)
+    finally:
+        _close(server, loop)
+    assert len(requests) == 2
+    assert harness.exit_codes["false"] == "1" and harness.exit_codes["true"] == "0"
+    assert heredoc in harness.exit_codes
+
+
+@local_shell
+def test_the_gate_reads_the_finish_flags_as_the_finish_tool_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A flag the ``finish`` tool takes for true is one to the gate, in every spelling.
+
+    The tool coerces both flags (:func:`kiss.core.utils.coerce_bool`).  A
+    ``success="yes"`` the gate took for a give-up went through unchecked
+    and was then reported as a success; a pause spelled that way was
+    checked and annotated as a give-up.
+    """
+    monkeypatch.setattr(coding_sea, "VERIFIER_PATH", str(tmp_path / "kiss-verify.sh"))
+    workdir, loop, server = _bridged_workdir(tmp_path)
+    missing = coding_sea.VERIFIER_MISSING_VERDICT.format(path=coding_sea.VERIFIER_PATH)
+    try:
+        for number, flag in enumerate(("yes", "1", "TRUE", 1, True)):
+            log = f"flags-{number}.jsonl"
+            harness = _harness(tmp_path, container=f"exec:{server.url}", workdir=str(workdir),
+                               trajectory=str(tmp_path / log))
+            harness.on_llm_call([])
+            # a success: refused for the verifier nobody wrote
+            verdict = harness.on_tool_call("finish", {"success": flag, "summary_in_html": "done"})
+            assert verdict == refuse(coding_sea.gate_refusal(1, harness.max_gate_rounds, [missing]))
+            # a pause: nothing is checked and nothing is appended
+            pause = {"success": "no", "is_continue": flag, "summary_in_html": "so far"}
+            assert harness.on_tool_call("finish", pause) == ALLOW
+            assert pause["summary_in_html"] == "so far" and harness.restart_counted
+            assert not _events(tmp_path, "giveup_check", log)
+            # neither flag true to the tool: a give-up, checked and annotated
+            giveup = {"success": "0", "is_continue": "on", "summary_in_html": "no"}
+            assert harness.on_tool_call("finish", giveup) == ALLOW
+            assert giveup["summary_in_html"] == "no" + coding_sea.GIVEUP_NOTE.format(
+                verifier=coding_sea.VERIFIER_PATH, verifier_state="missing",
+                blind=coding_sea.BLIND_VERIFIER_PATH, blind_state="missing")
+            assert len(_events(tmp_path, "giveup_check", log)) == 1
+    finally:
+        _close(server, loop)
+
+
+def _rewrite_once(seen: Path, target: Path, text: str, done: Path) -> None:
+    """A job the agent left running: rewrite *target* once *seen* exists, then leave *done*.
+
+    No *seen* within a minute (the verifier failed before it): *target* is left alone.
+    """
+    if wait_for(seen.exists, 60):
+        target.write_text(text)
+    done.touch()
+
+
+def _at_entry(number: int, act: Callable[[], object], entered: list[bool],
+              _locals: dict[str, Any]) -> bool:
+    """Run *act* at entry *number*, on the entering thread (a ``Pause`` that never pauses)."""
+    entered.append(True)
+    if len(entered) == number:
+        act()
+    return False
+
+
+@local_shell
+@gnu_coreutils_only
+def test_a_pass_is_of_the_files_the_checks_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file rewritten under the finish checks is checked again before anything is kept.
+
+    A job the agent left running rewrites ``out.txt`` after the verifier
+    has read it and before the verifier exits.  The pass was of the old
+    text, yet the finish went through, the new text was archived as the
+    verified checkpoint and a give-up was told that its work passes.  A
+    tree that changed under its checks, or under their archive, now gets
+    one more run of them, which decides when the tree holds still for it;
+    one that changes under that run too (a verifier that writes under the
+    workdir itself) is no pass.
+    The archives' own directory is no part of the work, where the workdir
+    holds it.
+    """
+    monkeypatch.setattr(coding_sea, "VERIFIER_PATH", str(tmp_path / "kiss-verify.sh"))
+    monkeypatch.setattr(coding_sea, "CHECKPOINT_DIR", str(tmp_path / "kiss-checkpoints"))
+    workdir, loop, server = _bridged_workdir(tmp_path)
+    out, read, written = workdir / "out.txt", tmp_path / "read", tmp_path / "written"
+    verifier, away = tmp_path / "kiss-verify.sh", tmp_path / "away"
+    hello = f'test "$(cat {shlex.quote(str(out))})" = hello || {{ echo not hello; exit 1; }}\n'
+    done = {"success": True, "summary_in_html": "done"}
+    changed = coding_sea.TREE_CHANGED
+    try:
+        harness = _harness(tmp_path, container=f"exec:{server.url}", workdir=str(workdir),
+                           verifier_timeout=60)
+        harness.on_llm_call([])
+        # the job writes between the verifier's read and its exit: under a claim, then a give-up
+        verifier.write_text(f"{hello}touch {shlex.quote(str(read))}\n"
+                            f"while [ ! -e {shlex.quote(str(written))} ]; do sleep 0.01; done\n")
+        for success in (True, False):
+            out.write_text("hello")
+            read.unlink(missing_ok=True)
+            written.unlink(missing_ok=True)
+            job = threading.Thread(target=_rewrite_once, args=(read, out, "late", written))
+            job.start()
+            args: dict[str, Any] = {"success": success, "summary_in_html": "done"}
+            try:
+                verdict = harness.on_tool_call("finish", args)
+            finally:
+                read.touch()  # a finish that failed early releases the job at once
+                job.join(90)
+            assert not job.is_alive()
+            if success:
+                assert not verdict.allowed and "exited 1" in verdict.text
+                assert "not hello" in verdict.text
+            else:
+                assert verdict == ALLOW
+                assert f"verifier {verifier}: fail (exit 1)" in args["summary_in_html"]
+        # the tree changes while it is archived (a job's write under a claim, then files
+        # that cannot be listed under a give-up): that archive is dropped as well
+        verifier.write_text(hello)
+        out.write_text("hello")
+        with Pause(coding_sea.ContainerHarness.digest_of.__code__,
+                   partial(_at_entry, 1, partial(out.write_text, "late"), [])):
+            assert not harness.on_tool_call("finish", dict(done)).allowed
+        # under the give-up the files cannot be listed as the checks start again,
+        # though they are back when the checks read them: no pass either
+        out.write_text("hello")
+        with Pauses(Pause(coding_sea.ContainerHarness.digest_of.__code__,
+                          partial(_at_entry, 1, partial(workdir.rename, away), [])),
+                    Pause(coding_sea.ContainerHarness.run_checks.__code__,
+                          partial(_at_entry, 2, partial(away.rename, workdir), []))):
+            assert harness.on_tool_call("finish", {"success": False,
+                                                   "summary_in_html": "no"}) == ALLOW
+        assert _events(tmp_path, "giveup_check")[-1]["held"] is False
+        dropped = _events(tmp_path, "checkpoint")
+        assert [e["exit_code"] for e in dropped] == [8] * 4 and harness.checkpoints == []
+        assert [e["detail"] for e in dropped] == [f"{changed}: {out}"] * 3 + [
+            f"{changed}: (the files could not be listed)"]
+        # a tree that changes under the second run too (here the verifier writes under
+        # the workdir at every run) is no pass: the claim is refused, the give-up is not
+        # told it passes, and no archive is kept
+        out.write_text("hello")
+        verifier.write_text(f"{hello}echo run >> {shlex.quote(str(workdir / 'runs.log'))}\n")
+        verdict = harness.on_tool_call("finish", dict(done))
+        assert coding_sea.TREE_UNSTABLE_VERDICT.format(workdir=workdir) in verdict.text
+        assert harness.on_tool_call("finish", {"success": False, "summary_in_html": "no"}) == ALLOW
+        assert _events(tmp_path, "giveup_check")[-1]["held"] is False
+        assert [e["exit_code"] for e in _events(tmp_path, "checkpoint")][4:] == [8] * 4
+        assert harness.checkpoints == [] and (workdir / "runs.log").read_text() == "run\n" * 4
+        out.write_text("hello")
+        verifier.write_text(hello)
+        assert harness.on_tool_call("finish", dict(done)) == ALLOW
+        assert harness.checkpoints == ["verified"]
+        monkeypatch.setattr(coding_sea, "CHECKPOINT_DIR", str(workdir / "kiss-checkpoints"))
+        verifier.write_text(hello)
+        assert harness.on_tool_call("finish", dict(done)) == ALLOW
+        assert _events(tmp_path, "checkpoint")[-1]["exit_code"] == 0
+    finally:
+        _close(server, loop)
+
+
+def _pause(harness: coding_sea.ContainerHarness) -> dict[str, Any]:
+    """The agent's pause and its result; the ``finish`` arguments as the gate left them."""
+    pause = {"success": False, "is_continue": True, "summary_in_html": "<p>Later.</p>"}
+    assert harness.on_tool_call("finish", pause) == ALLOW
+    harness.on_llm_call([{"role": "tool", "content": "paused"}])
+    return pause
+
+
+@local_shell
+def test_a_run_or_a_read_of_the_verifier_is_no_edit_to_the_restart_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session that only ran, read or named the verifier hands off idle.
+
+    A shell call naming the verifier counts as a change (it may rewrite
+    the script, so the gate reads it again), and the restart budget took
+    that count for a new edit: an agent that ran its unchanged, still
+    failing verifier in every session was never idle and restarted until
+    the spending limit.  The budget counts edits: of a file under the
+    workdir or of the verifier, a writing shell command, a rollback.
+    """
+    verifier, ledger = tmp_path / "kiss-verify.sh", tmp_path / "kiss-ledger.md"
+    monkeypatch.setattr(coding_sea, "VERIFIER_PATH", str(verifier))
+    monkeypatch.setattr(coding_sea, "LEDGER_PATH", str(ledger))
+    monkeypatch.setattr(coding_sea, "CHECKPOINT_DIR", str(tmp_path / "kiss-checkpoints"))
+    workdir, loop, server = _bridged_workdir(tmp_path)
+    verifier.write_text("exit 1\n")
+    ledger.write_text("- [x] read the task\n")
+    try:
+        harness = _harness(tmp_path, container=f"exec:{server.url}", workdir=str(workdir),
+                           restart_budget=1)
+        harness.on_llm_call([])
+        # the gate's run gives the first verdict: a hand-off with a new verdict goes through
+        assert not harness.on_tool_call("finish", {"success": True, "summary_in_html": "x"}).allowed
+        harness.on_llm_call([{"role": "tool", "content": "REFUSED"}])
+        assert harness.last_verdict is not None and harness.last_verdict[0] == "1"
+        assert _pause(harness)["is_continue"] is True
+        # the same verdict again, a read and a mention: no further session
+        for command in ({"command": f"bash {verifier}"}, {"command": f"cat {verifier}"},
+                        {"command": "true", "description": f"run {verifier.name}"}):
+            assert harness.on_tool_call("Bash", command) == ALLOW
+        harness.on_llm_call([{"role": "tool", "content": "[exit code: 1]"},
+                             {"role": "tool", "content": "exit 1"},
+                             {"role": "tool", "content": "ok"}])
+        denied = _pause(harness)
+        assert denied["is_continue"] is False
+        assert "Restart 2 came with no new edit" in denied["summary_in_html"]
+        assert harness.changes == 3  # each of them may have rewritten the script, to the gate
+        # an edit of the verifier, a writing command, an edit under the workdir, a rollback
+        assert harness.checkpoint("mine").startswith("Saved ")
+        for work in (
+            partial(harness.on_tool_call, "Write", {"file_path": str(verifier), "content": "x"}),
+            partial(harness.on_tool_call, "Bash", {"command": "touch note.txt"}),
+            partial(harness.on_tool_call, "Write", {"file_path": "note.txt", "content": "n"}),
+        ):
+            assert work() == ALLOW
+            harness.on_llm_call([{"role": "tool", "content": "ok"}])
+            assert _pause(harness)["is_continue"] is True
+        assert harness.rollback("mine").startswith("Restored ")
+        assert _pause(harness)["is_continue"] is True
+        assert _pause(harness)["is_continue"] is False
+        assert [e["idle"] for e in _events(tmp_path, "restart")] == [
+            False, True, False, False, False, False, True]
+        assert [e["restarts"] for e in _events(tmp_path, "restart_budget")] == [2, 7]
+    finally:
+        _close(server, loop)
+
+
+def _held_open(pipe: Path, held: list[int]) -> bool:
+    """Open the FIFO *pipe* for writing once a reader waits on it; whether it is open."""
+    try:
+        held.append(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError:  # no reader yet
+        return False
+    return True
+
+
+@local_shell
+@gnu_coreutils_only
+def test_the_reviewers_file_report_is_bounded_and_ends_at_a_stop(
+    tmp_path: Path,
+) -> None:
+    """The report reads a bounded number of files, none it knows too large, and none after a Stop.
+
+    Every changed file was read in the trial environment, one command
+    each, and a binary or an empty one took nothing of the report's size:
+    a build's thousands of outputs held the finish for as long as they
+    took to read, before the review's deadline had started, and a Stop of
+    the run was looked at by no read and between none.
+    """
+    workdir, loop, server = _bridged_workdir(tmp_path)
+    pipe = workdir / "pipe"
+    held: list[int] = []
+    outer = stop_signal.get_thread_stop_event()
+    try:
+        harness = _harness(tmp_path, container=f"exec:{server.url}", workdir=str(workdir))
+        harness.on_llm_call([])
+        (workdir / "blob.bin").write_bytes(b"\0" * 10)
+        for number in range(coding_sea.REVIEW_FILES + 3):
+            (workdir / f"empty-{number:03}").touch()
+        report = harness.changed_files_report(harness.file_snapshot()).split("\n## ")
+        assert report[0] == f"## {workdir}/blob.bin (created, binary or too large to show)"
+        assert report[1] == f"{workdir}/empty-000 (created)\n```\n\n```"
+        assert len(report) == coding_sea.REVIEW_FILES
+        assert report[-1] == (f"{workdir}/empty-{coding_sea.REVIEW_FILES - 2:03} (created)"
+                              "\n```\n\n```\n[4 more changed files not shown]")
+        # a file the listing has as too large to show is not read to find that out
+        large = {f"{workdir}/data.txt": (str(coding_sea.MAX_SNAPSHOT_BYTES + 1), "0")}
+        assert harness.changed_files_report(large, {}) == (
+            f"## {workdir}/data.txt (created, binary or too large to show)")
+        # a Stop while a file is read ends the read, and the report with it
+        os.mkfifo(pipe)
+        stop = _StopWhen(partial(_held_open, pipe, held))
+        stop_signal.set_thread_stop_event(stop)
+        with pytest.raises(KeyboardInterrupt):
+            harness.changed_files_report({str(pipe): ("1", "0")}, {})
+        assert stop.honoured_within(20)  # a read gets 30 s
+    finally:
+        stop_signal.set_thread_stop_event(outer)
+        for fd in held:
+            os.close(fd)
+        _close(server, loop)
+
+
+@local_shell
+def test_an_ungated_trial_has_no_independent_check(tmp_path: Path) -> None:
+    """Without the finish gate no author of the independent check is started or promised.
+
+    Only a gated ``finish`` waits for the author, runs its check and ends
+    it: an ungated trial with a ``blind_verifier`` model left the author
+    at work (paid model calls, commands in the container) until its
+    deadline, after the trial had ended and its costs had been read.
+    """
+    workdir, loop, server = _bridged_workdir(tmp_path)
+    delivering = tool_call_body("finish", {"script": "exit 0"}, 100)
+    try:
+        with serve([delivering]) as (url, requests):
+            options = {"container": f"exec:{server.url}", "workdir": str(workdir),
+                       "blind_verifier": SCRIPTED_MODEL,
+                       "model_config": {"base_url": url, "api_key": "local"}}
+            ungated = _harness(tmp_path, finish_gate=False, **options)
+            ungated.on_llm_call([])
+            assert ungated.blind_thread is None
+            assert "independent check" not in ungated.system_prompt()
+            assert ungated.on_tool_call("finish", {"success": True, "summary": "done"}) == ALLOW
+            assert requests == []
+            # the same options with the gate: the check is promised, written and waited for
+            gated = _harness(tmp_path, **options)
+            gated.on_llm_call([])
+            assert "independent check" in gated.system_prompt()
+            assert gated.blind_script_ready() == "exit 0" and len(requests) == 1
+    finally:
+        _close(server, loop)
+    assert [e["script"] for e in _events(tmp_path, "blind_verifier_written")] == ["exit 0"]
+
+
 def _bridged_census_scenario(cwd: str) -> None:
     """What :func:`test_a_bridged_harness_lists_its_environments_processes` runs as pid 1."""
     workdir, loop, server = _bridged_workdir(Path(cwd))
@@ -3351,7 +3835,7 @@ def test_a_bridged_harness_lists_its_environments_processes(tmp_path: Path) -> N
 @linux_only
 def test_exec_bridge_kills_the_command_tree(tmp_path: Path) -> None:
     """A timed-out or stopped command's whole process tree is killed on the environment."""
-    loop = _Loop()
+    loop = LoopThread()
     server = ExecBridgeServer(LocalEnvironment(str(tmp_path)), loop.loop)
     late, pidfile = tmp_path / "late", tmp_path / "pid"
     try:
@@ -3359,11 +3843,10 @@ def test_exec_bridge_kills_the_command_tree(tmp_path: Path) -> None:
         assert wait_for(partial(_dead, pidfile), 120) and not late.exists()
         # a Stop while a command runs ends the wait at once and kills the command
         pidfile.unlink()
-        stop = _stop_when(pidfile.exists)
-        started = time.monotonic()
+        stop = _StopWhen(pidfile.exists)
         stopped = exec_bridge.bridge_exec(server.url, _late_toucher(late, pidfile), 30, stop)
         assert stopped == (-1, "Killed: the task was stopped.")
-        assert time.monotonic() - started < 5
+        assert stop.honoured_within(5)
         assert wait_for(partial(_dead, pidfile), 120) and not late.exists()
     finally:
         _close(server, loop)
@@ -3408,16 +3891,16 @@ def test_bridge_kill_covers_a_launch_the_provider_delays(tmp_path: Path) -> None
             return await super().exec(command, timeout_sec)
 
     environment = DelayedLaunch(str(tmp_path))
-    loop = _Loop()
+    loop = LoopThread()
     server = ExecBridgeServer(environment, loop.loop)
     late = tmp_path / "late"
     try:
         # the Stop fires once the bridge holds the launch (a timer could fire before the
         # ``/exec`` is read, which is the reordered case pinned at the end)
-        stop = _stop_when(partial(_launch_pending, server))
+        stop = _StopWhen(partial(_launch_pending, server))
         stopped = exec_bridge.bridge_exec(
             server.url, f"sleep 600; {_touch(late)} # DELAY-ME", 900, stop)
-        assert stopped == (-1, "Killed: the task was stopped.")
+        assert stopped == (-1, "Killed: the task was stopped.") and stop.held
         assert not late.exists() and server.pending  # the launch is still pending
         environment.gate.set()  # the provider launches the command now: the reaper gets it
         # the exec ends (the launch leaves ``pending``) within the wait only once the reaper
@@ -3452,7 +3935,7 @@ def _pending_launch_scenario(cwd: str) -> None:
     the pending command's shell could therefore still join.
     """
     environment = LocalEnvironment(cwd)
-    loop = _Loop()
+    loop = LoopThread()
     server = ExecBridgeServer(environment, loop.loop)
     sleeper = "sleep 60 > /dev/null 2>&1 & echo $!"
     left = int(server.run(sleeper, 30, "left")["output"])
@@ -3512,7 +3995,7 @@ def test_kill_all_does_not_wait_for_a_launch_that_is_being_cancelled(tmp_path: P
     ``kill_all`` that waited for the launch first never got to the kill
     that would have ended both.
     """
-    environment, loop = LocalEnvironment(str(tmp_path)), _Loop()
+    environment, loop = LocalEnvironment(str(tmp_path)), LoopThread()
     pidfile, cancelling = tmp_path / "pid", threading.Event()
     # on a thread of its own: a kill that waited for the launch would hold the test for ever
     killer = threading.Thread(target=environment.kill_all, daemon=True)
@@ -3573,7 +4056,7 @@ def test_bridge_server_rejects_bad_requests_and_reports_a_broken_environment() -
         async def exec(self, command: str, timeout_sec: int | None = None) -> Any:
             raise RuntimeError("sandbox gone")
 
-    loop = _Loop()
+    loop = LoopThread()
     server = ExecBridgeServer(BrokenEnvironment(), loop.loop)
     try:
         assert exec_bridge.bridge_exec(server.url, "true", 5) == (

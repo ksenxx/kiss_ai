@@ -40,13 +40,14 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import sync_playwright
 
+from kiss.server.web_server import _build_html
+
 _MEDIA_DIR = (
     Path(__file__).resolve().parents[3]
     / "kiss"
     / "webapp"
     / "media"
 )
-_HTML = _MEDIA_DIR / "chat.html"
 _CSS = _MEDIA_DIR / "main.css"
 
 _SYRINGE_PATH_SIGNATURES = (
@@ -63,43 +64,20 @@ _OLD_LIGHTBULB_PATH_SIGNATURES = (
 
 
 def _render_chat_html() -> str:
-    """Return ``chat.html`` with every ``{{PLACEHOLDER}}`` substituted.
+    """Return the chat page as the daemon serves it, ``main.css`` inline.
 
-    Loads the real shipped template (so any future change to the
-    button markup is exercised verbatim) and replaces each ``{{KEY}}``
-    placeholder with a minimal but valid value, producing a
-    standalone HTML document Playwright can render without a backing
-    web server.  No external scripts are loaded (the template's
-    ``<script src="…">`` references resolve to local ``/media/*`` URLs
-    that don't exist in this synthetic page); the tests below only
-    inspect static DOM emitted directly by the template.
+    The page is the server's own rendering of the shipped ``chat.html``
+    (:func:`kiss.server.web_server._build_html`), so every placeholder
+    is filled as in production.  Its ``/media/`` stylesheet and script
+    URLs do not resolve in a page set with ``set_content``; the
+    stylesheet is inlined and the scripts are off (``_page`` opens the
+    page with JavaScript disabled), so the tests inspect the static DOM
+    the template emits.
     """
-    tpl = _HTML.read_text(encoding="utf-8")
+    page = _build_html()
+    assert "{{" not in page, "a placeholder of chat.html is left unfilled"
     css = _CSS.read_text(encoding="utf-8")
-    subs = {
-        "VIEWPORT": "width=device-width,initial-scale=1",
-        "HEAD_SCRIPT": "",
-        "STYLE_HREF": "about:blank",
-        "HLJS_CSS_HREF": "about:blank",
-        "HEAD_STYLE": f"<style>{css}</style>",
-        "BODY_CLASS_ATTR": "",
-        "INPUT_PLACEHOLDER": "Ask me anything",
-        "ENTERKEYHINT": "",
-        "MODEL_NAME": "test-model",
-        "VERSION_SUFFIX": "",
-        "AUTH_MODAL": "",
-        "HLJS_THEME_CSS": "{}",
-        "TRANSPORT_SRC": "about:blank",
-        "HLJS_SRC": "about:blank",
-        "MARKED_SRC": "about:blank",
-        "PANEL_COPY_SRC": "about:blank",
-        "MAIN_SRC": "about:blank",
-        "TRICKS_JSON": "[]",
-        "MY_TRICKS_COUNT": "0",
-    }
-    for key, value in subs.items():
-        tpl = tpl.replace("{{" + key + "}}", value)
-    return tpl
+    return page.replace("</head>", f"<style>{css}</style></head>", 1)
 
 
 @pytest.fixture(scope="module")
@@ -116,7 +94,9 @@ def _browser():
 @pytest.fixture()
 def _page(_browser):
     """Open a fresh page rendering the real chat.html template."""
-    context = _browser.new_context(viewport={"width": 1024, "height": 768})
+    context = _browser.new_context(
+        viewport={"width": 1024, "height": 768}, java_script_enabled=False
+    )
     try:
         page = context.new_page()
         page.set_content(_render_chat_html(), wait_until="domcontentloaded")

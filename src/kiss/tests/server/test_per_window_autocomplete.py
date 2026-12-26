@@ -28,90 +28,23 @@ client connections that simulate two browser windows.
 from __future__ import annotations
 
 import asyncio
-import json
-import shutil
-import tempfile
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import open_local_connection
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.pause import Pause
+from kiss.tests.server.per_window_harness import PerWindowDaemonTestCase
 
 
-class TestPerWindowAutocomplete(IsolatedAsyncioTestCase):
+def _completing(query: str, frame_locals: dict[str, Any]) -> bool:
+    """Match a ``_complete_many`` call for *query*: a *matching* of :class:`Pause`."""
+    return bool(frame_locals.get("query") == query)
+
+
+class TestPerWindowAutocomplete(PerWindowDaemonTestCase):
     """Two local connections (= two browser windows) sharing one daemon."""
-
-    async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        from kiss.tests.local_ws import _generate_self_signed_cert
-        _generate_self_signed_cert(certfile, keyfile)
-
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=0,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
-        )
-        await self.server.start_async()
-        self._writers: list[Any] = []
-
-    async def asyncTearDown(self) -> None:
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    async def _connect(
-        self,
-    ) -> tuple[Any, Any]:
-        """Open one local connection (simulates one browser window)."""
-        reader, writer = await open_local_connection(
-            self.server, limit=16 * 1024 * 1024,
-        )
-        self._writers.append(writer)
-        return reader, writer
-
-    async def _send(
-        self, writer: Any, cmd: dict[str, Any],
-    ) -> None:
-        writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await writer.drain()
-
-    async def _drain_until(
-        self,
-        reader: Any,
-        predicate: Callable[[dict[str, Any]], bool],
-        max_events: int = 100,
-        timeout: float = 5.0,
-    ) -> dict[str, Any]:
-        """Read events until *predicate* matches or the budget expires."""
-        for _ in range(max_events):
-            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-            assert line, "local connection closed unexpectedly"
-            msg = json.loads(line.decode("utf-8"))
-            assert isinstance(msg, dict)
-            if predicate(msg):
-                return msg
-        raise AssertionError(
-            f"predicate never matched within {max_events} events",
-        )
 
     @staticmethod
     def _ghost_for(query: str) -> Callable[[dict[str, Any]], bool]:
@@ -191,29 +124,41 @@ class TestPerWindowAutocomplete(IsolatedAsyncioTestCase):
         window A — was discarded by the worker, so window A never
         received a ghost for its query.  Both windows must receive a
         ghost answering their own (final) query.
+
+        Window A's request is held inside the completion worker until
+        window B's request has installed its sequence number, so A's
+        freshness re-check runs with B's request in flight.
         """
         reader_a, writer_a = await self._connect()
         reader_b, writer_b = await self._connect()
+        vss = self.server._agent_server
+        complete_many = type(vss)._complete_many.__code__
 
-        for round_no in range(5):
-            qa = f"alphaq_round{round_no}_t"
-            qb = f"betaq_round{round_no}_t"
+        with Pause(complete_many, partial(_completing, "alphaq_t")) as hold_a:
             await self._send(writer_a, {
                 "type": "complete",
-                "query": qa,
+                "query": "alphaq_t",
                 "activeFile": "/tmp/a.py",
-                "activeFileContent": f"alphaq_round{round_no}_token = 1\n",
+                "activeFileContent": "alphaq_token = 1\n",
             })
+            self.assertTrue(await asyncio.to_thread(hold_a.paused.wait, 10))
             await self._send(writer_b, {
                 "type": "complete",
-                "query": qb,
+                "query": "betaq_t",
                 "activeFile": "/tmp/b.py",
-                "activeFileContent": f"betaq_round{round_no}_token = 2\n",
+                "activeFileContent": "betaq_token = 2\n",
             })
-            ghost_a = await self._drain_until(reader_a, self._ghost_for(qa))
-            self.assertEqual(ghost_a.get("suggestion"), "oken")
-            ghost_b = await self._drain_until(reader_b, self._ghost_for(qb))
-            self.assertEqual(ghost_b.get("suggestion"), "oken")
+            deadline = time.monotonic() + 10
+            while True:
+                with vss._state_lock:
+                    if len(vss._complete_seq_latest) == 2:
+                        break
+                self.assertLess(time.monotonic(), deadline, "B's request never arrived")
+                await asyncio.sleep(0.02)
+        ghost_a = await self._drain_until(reader_a, self._ghost_for("alphaq_t"))
+        self.assertEqual(ghost_a.get("suggestion"), "oken")
+        ghost_b = await self._drain_until(reader_b, self._ghost_for("betaq_t"))
+        self.assertEqual(ghost_b.get("suggestion"), "oken")
 
     async def test_set_work_dir_clears_only_callers_snapshot(self) -> None:
         """Window A switching folders must not wipe window B's

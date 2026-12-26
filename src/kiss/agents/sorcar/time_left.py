@@ -30,6 +30,7 @@ one in the place of the agent's.
 from __future__ import annotations
 
 import html
+import math
 import re
 from typing import NamedTuple
 
@@ -143,7 +144,7 @@ _ETA_SENTENCE = re.compile(
 )
 # Seconds per unit, by the unit's first letter, case-folded: ignoring case,
 # Python reads the long s (U+017F) as an "s" too.
-_UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 # No estimate reaches further (and a number of any length stays finite).
 _ETA_MAX_S = 365 * 86400.0
 
@@ -276,6 +277,23 @@ class Split(NamedTuple):
     """The agent's own estimate the sentence echoes in brackets; ``None`` without the echo."""
 
 
+def _seconds(number: str, unit: str) -> float:
+    """Return the seconds that *number* (digits, with or without a fraction) of *unit* are.
+
+    Computed exactly and rounded once, so that one time written in two
+    units is one number: "0.55 h" are "33 min", where
+    ``float("0.55") * 3600`` is a later time than ``33 * 60`` and
+    "0.55-1 h, most likely 33 min" would be out of order.  A number of
+    more digits than ``int`` reads or a float holds is infinite.
+    """
+    whole, _, fraction = number.partition(".")
+    scale: int = 10 ** len(fraction)
+    try:
+        return int(whole + fraction) * _UNIT_SECONDS[unit[0].casefold()] / scale
+    except (ValueError, OverflowError):
+        return math.inf
+
+
 def _estimate(parts: tuple[str | None, ...]) -> TimeLeft | None:
     """Return the estimate of the six groups of :data:`_ETA_RANGE`, or ``None`` for no estimate.
 
@@ -286,10 +304,9 @@ def _estimate(parts: tuple[str | None, ...]) -> TimeLeft | None:
     low, low_unit, high, high_unit, best, best_unit = parts
     if low is None or high is None or high_unit is None or best is None or best_unit is None:
         return None
-    low_s = float(low) * _UNIT_SECONDS[(low_unit or high_unit)[0].casefold()]
-    high_s = float(high) * _UNIT_SECONDS[high_unit[0].casefold()]
-    best_s = float(best) * _UNIT_SECONDS[best_unit[0].casefold()]
-    estimate = TimeLeft(low_s, best_s, high_s)
+    estimate = TimeLeft(
+        _seconds(low, low_unit or high_unit), _seconds(best, best_unit), _seconds(high, high_unit)
+    )
     return estimate if is_estimate(estimate) else None
 
 
@@ -355,7 +372,7 @@ def stated(estimate: TimeLeft) -> TimeLeft:
     Args:
         estimate: An estimate the sentence can state (:func:`is_estimate`).
     """
-    return TimeLeft(*(float(_minutes(seconds)) * _UNIT_SECONDS["m"] for seconds in estimate))
+    return TimeLeft(*(_seconds(_minutes(seconds), "m") for seconds in estimate))
 
 
 def restate(answer: str, estimate: TimeLeft) -> str:

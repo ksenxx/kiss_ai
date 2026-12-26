@@ -13,61 +13,36 @@ backgrounded shell, a sleeping laptop or a closing terminal must not kill
 an install half way through, while a determined user can still abort it.
 
 The tests below extract the signal helpers verbatim from ``install.sh``
-and drive them for real in a harness bash: one SIGINT is survived, two
-abort, and no heartbeat ``sleep`` outlives the script.
+and drive them for real in a harness bash of a session of its own: the
+heartbeat reports progress, one SIGINT or SIGTERM is survived, two
+within the window abort, and no heartbeat ``sleep`` outlives the script.
+The wrapped command holds until the test releases it, and the harness's
+``date +%s`` reads a clock the test sets, so no scheduling delay of the
+runner decides a case.  The harness's exit is seen without reaping it:
+until the test's last look at its group (and kill of it), that group
+cannot be handed to another process.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
+import shlex
 import signal
 import subprocess
-import textwrap
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
+from kiss.core.processes import exit_status_unreaped, pid_handed_on
 from kiss.tests.conftest import posix_only
+from kiss.tests.scripts.test_install_update_lock import SIGNAL_DEFAULTS
 
 REPO = Path(__file__).resolve().parents[4]
 INSTALL_SCRIPT = REPO / "install.sh"
-
-
-def test_install_sh_has_heartbeat_for_silent_steps() -> None:
-    """install.sh must surface progress during long silent steps.
-
-    Without a heartbeat the user sees nothing for 30-60 s while uv or
-    Playwright download and extract, long enough to assume the script
-    hung and abort it.  ``uv sync`` is wrapped in ``run_with_heartbeat``,
-    which prints elapsed-time output every ``HEARTBEAT_INTERVAL`` seconds.
-    """
-    src = INSTALL_SCRIPT.read_text(encoding="utf-8")
-    assert "run_with_heartbeat()" in src, (
-        "install.sh must define a run_with_heartbeat helper to keep users "
-        "informed during silent uv/Playwright steps."
-    )
-    assert 'run_with_heartbeat "uv sync"' in src, (
-        "install.sh must wrap the uv sync invocation in run_with_heartbeat "
-        "so the user sees progress output every ~15 s."
-    )
-
-
-def test_install_sh_traps_sigint_for_double_confirm() -> None:
-    """install.sh must require two SIGINTs to abort.
-
-    The regression report — '^C' appearing right after the deprecation
-    warning despite the user not pressing Ctrl+C — is consistent with a
-    stray signal from a backgrounded shell / sleeping laptop / closed
-    terminal.  A single-signal trap that ignores the first interrupt and
-    only honors a second within a short window prevents accidental aborts
-    while still letting a determined user abort the install.
-    """
-    src = INSTALL_SCRIPT.read_text(encoding="utf-8")
-    assert "trap handle_interrupt INT TERM" in src, (
-        "install.sh must trap SIGINT and SIGTERM so a stray signal does "
-        "not kill the install during a silent uv sync stretch."
-    )
+IGNORED = "Interrupt received but ignored"
 
 
 def _extract_signal_helpers(script: Path) -> str:
@@ -75,260 +50,126 @@ def _extract_signal_helpers(script: Path) -> str:
 
     The chunk covers ``LAST_SIGNAL_TS``, ``CURRENT_CMD_PID``,
     ``handle_interrupt``, the ``trap`` installation and
-    ``run_with_heartbeat`` — everything the regression test needs to
-    exercise without sourcing all of ``install.sh`` (which would run the
-    whole installer).
+    ``run_with_heartbeat`` — everything the tests exercise without
+    sourcing all of ``install.sh`` (which would run the whole installer).
     """
     src = script.read_text(encoding="utf-8")
-    start = src.index("LAST_SIGNAL_TS=0")
-    end = src.index('OS="$(uname -s)"')
-    chunk = src[start:end]
-    return chunk
+    return src[src.index("LAST_SIGNAL_TS=0"):src.index('OS="$(uname -s)"')]
 
 
-def _reset_signal_dispositions() -> None:
-    """Restore default SIGINT/SIGTERM dispositions in the harness child.
+def _gated(tmp_path: Path) -> str:
+    """A command that marks ``ready``, then holds until ``release`` (60 s at most)."""
+    ready, release = shlex.quote(str(tmp_path / "ready")), shlex.quote(str(tmp_path / "release"))
+    script = (
+        f": > {ready}; n=0; while [ ! -e {release} ] && [ $((n += 1)) -le 1200 ]; do"
+        f" sleep 0.05; done; [ -e {release} ]"
+    )
+    return f"bash -c {shlex.quote(script)}"
 
-    Runs between ``fork`` and ``exec`` (``subprocess.Popen(preexec_fn=…)``).
-    When pytest itself is launched as a *background job of a non-job-control
-    shell* (``sh -c 'pytest … &'`` — exactly what CI wrappers and parallel
-    test runners do), POSIX requires that shell to start the job with SIGINT
-    set to ``SIG_IGN``.  The ignored disposition is inherited across
-    fork/exec all the way down to the harness bash, and bash refuses to trap
-    signals that were ignored on entry ("Signals ignored upon entry to the
-    shell cannot be trapped or reset"), silently turning install.sh's
-    ``trap handle_interrupt INT`` into a no-op — the SIGINT tests then fail
-    with an empty harness log because ``handle_interrupt`` can never run.
-    Resetting to ``SIG_DFL`` here gives the harness the same signal
-    environment as a real terminal running install.sh.
+
+@contextlib.contextmanager
+def _harness(
+    tmp_path: Path, command: str, interval: str = "60",
+) -> Iterator[subprocess.Popen[bytes]]:
+    """Run ``run_with_heartbeat`` on *command* in a harness bash; kill its group at the end.
+
+    The harness runs with SIGINT and SIGTERM at their defaults, as from a
+    terminal, and finds a ``date`` whose ``+%s`` is the number in the
+    ``now`` file.  Its output goes to ``harness.log``; after the
+    wrapped command it marks ``after``.  A test that ends normally has
+    proved the group empty, so nothing is signalled; after a failure the
+    group is killed only while its leader is not reaped (running or a
+    zombie, its pid and so the group id reserved; ``exit_status_unreaped``
+    first notices a leader the kernel reaped itself), so the signal reaches
+    this test's session and no sibling's: that is why the tests that only
+    use this cleanup are not ``process_killer``.
     """
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-
-
-def _wait_for_log_text(log: Path, needle: str, timeout: float = 10.0) -> str:
-    """Re-read *log* until *needle* appears or *timeout* elapses.
-
-    The harness writes its log through an inherited file descriptor; under
-    heavy parallel test load the final trap diagnostics can land a moment
-    after the harness process itself has been reaped.  Polling instead of
-    a single post-``wait`` read removes that flake window.  Returns the
-    last-read log text either way so assertion messages stay informative.
-    """
-    deadline = time.time() + timeout
-    text = ""
-    while time.time() < deadline:
-        text = (
-            log.read_text(encoding="utf-8", errors="replace")
-            if log.exists()
-            else ""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    now = tmp_path / "now"
+    now.write_text("1000\n")
+    (tools / "date").write_text(f'#!/bin/sh\ncat {shlex.quote(str(now))}\n')
+    (tools / "date").chmod(0o755)
+    harness = tmp_path / "harness.sh"
+    harness.write_text(
+        "#!/bin/bash\nset -eo pipefail\n"
+        f'export PATH={shlex.quote(str(tools))}:"$PATH" KISS_HEARTBEAT_INTERVAL={interval}\n'
+        + _extract_signal_helpers(INSTALL_SCRIPT)
+        + f'\nrun_with_heartbeat "gated" {command}\n: > {shlex.quote(str(tmp_path / "after"))}\n',
+        encoding="utf-8",
+    )
+    with open(tmp_path / "harness.log", "wb") as out:
+        proc = subprocess.Popen(
+            [*SIGNAL_DEFAULTS, "bash", str(harness)],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            cwd=str(tmp_path),
         )
-        if needle in text:
-            return text
-        time.sleep(0.1)
-    return text
+    try:
+        yield proc
+    except BaseException:
+        exit_status_unreaped(proc)
+        if not pid_handed_on(proc):
+            os.killpg(proc.pid, signal.SIGKILL)
+        raise
+    finally:
+        proc.wait(timeout=10)
 
 
-def _group_survivors(pgid: int, timeout: float = 3.0) -> str:
-    """Return ``ps`` lines of processes still in session/group *pgid*.
+def _log(tmp_path: Path) -> str:
+    """What the harness has written so far."""
+    return (tmp_path / "harness.log").read_text(encoding="utf-8", errors="replace")
 
-    Polls for up to *timeout* seconds because a just-killed child may
-    still be listed as a zombie until init reaps it; a genuinely leaked
-    process (a heartbeat subshell or its ``sleep``) stays listed for the
-    whole loop and is returned, after which the caller should kill it.
+
+def _wait_until(done: Callable[[], object], what: str, timeout: float = 30.0) -> None:
+    """Poll *done* until it is true; fail after *timeout* seconds."""
+    deadline = time.monotonic() + timeout
+    while not done():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.05)
+
+
+def _exit_status(proc: subprocess.Popen[bytes], tmp_path: Path) -> int:
+    """Wait for the harness to exit, leaving it unreaped; return its status."""
+    _wait_until(
+        lambda: exit_status_unreaped(proc) is not None,
+        f"the harness to exit; output:\n{_log(tmp_path)}",
+    )
+    status = exit_status_unreaped(proc)
+    assert status is not None
+    return status
+
+
+def _survivors(proc: subprocess.Popen[bytes], timeout: float = 3.0) -> list[str]:
+    """``ps`` lines of the processes left in the exited harness's session, its leader aside.
+
+    Polls for up to *timeout* seconds: a just-killed child may be listed
+    until it is reaped.  The leader, a zombie the test has not reaped,
+    is always listed, so an empty listing is a failure of ``ps``.
     """
     deadline = time.monotonic() + timeout
     while True:
-        survivors = subprocess.run(
-            ["ps", "-o", "pid=,args=", "-g", str(pgid)],
-            capture_output=True,
-            text=True,
-            check=False,
-        ).stdout.strip()
-        if not survivors or time.monotonic() > deadline:
-            return survivors
+        listing = subprocess.run(
+            ["ps", "-o", "pid=,args=", "-g", str(proc.pid)],
+            capture_output=True, text=True, check=False, timeout=10,
+        ).stdout.splitlines()
+        assert any(line.split()[0] == str(proc.pid) for line in listing), listing
+        others = [line for line in listing if line.split()[0] != str(proc.pid)]
+        if not others or time.monotonic() > deadline:
+            return others
         time.sleep(0.1)
 
 
-@pytest.mark.process_killer
-@posix_only("runs the bash heartbeat helpers and sends SIGINT")
-def test_run_with_heartbeat_survives_stray_sigint(tmp_path: Path) -> None:
-    """A single stray SIGINT must NOT kill the wrapped command.
-
-    Regression: the user reported '^C' appearing during
-    "Copying source files..." even though they did not press Ctrl+C, and
-    install.sh aborted right there.  Root cause: SIGINT delivered to
-    install.sh's terminal process group killed ``npm``/``copy-kiss.sh``
-    children even though install.sh's own SIGINT trap ignored it.  The
-    wrapped child's death made ``wait`` in ``run_with_heartbeat`` return
-    non-zero and ``set -e`` aborted the install.
-
-    Fix: ``run_with_heartbeat`` now spawns the wrapped command inside a
-    subshell that sets ``trap '' INT TERM`` and ``exec``s the binary, so
-    SIG_IGN is inherited and a stray signal can no longer kill it.
-
-    This end-to-end test extracts the signal helpers from install.sh,
-    runs ``run_with_heartbeat`` against a 2-second ``sleep``, sends a
-    stray SIGINT to the harness's process group ~0.5 s in, and verifies
-    that the sleep completed normally and the harness exited 0.
-    """
-    helpers = _extract_signal_helpers(INSTALL_SCRIPT)
-    marker = tmp_path / "sleep_finished"
-    ready = tmp_path / "wrapped_started"
-    log = tmp_path / "harness.log"
-    harness = tmp_path / "harness.sh"
-    harness.write_text(
-        "#!/bin/bash\n"
-        "set -eo pipefail\n"
-        'export KISS_HEARTBEAT_INTERVAL=60\n'
-        + helpers
-        + "\n"
-        + textwrap.dedent(
-            f"""\
-            if run_with_heartbeat "sleep" bash -c ': > "{ready}"; exec sleep 3'; then
-                : > "{marker}"
-            fi
-            """
-        ),
-        encoding="utf-8",
-    )
-    harness.chmod(0o755)
-
-    with open(log, "wb") as out:
-        proc = subprocess.Popen(
-            ["bash", str(harness)],
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            cwd=str(tmp_path),
-            preexec_fn=_reset_signal_dispositions,
-        )
-        try:
-            deadline = time.time() + 15.0
-            while time.time() < deadline and not ready.exists():
-                time.sleep(0.05)
-            assert ready.exists(), "wrapped command never started"
-            os.killpg(proc.pid, signal.SIGINT)
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-                raise
-        finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-
-    stdout = _wait_for_log_text(
-        log, "Interrupt received but ignored", timeout=30.0
-    )
-    assert proc.returncode == 0, (
-        "run_with_heartbeat must NOT abort on a single stray SIGINT — the "
-        "harness exited "
-        f"{proc.returncode}.  Output:\n{stdout}"
-    )
-    assert marker.exists(), (
-        "sleep was killed by the stray SIGINT — the wrapped command must "
-        "inherit SIG_IGN for INT/TERM via the subshell `trap '' INT TERM; "
-        f"exec ...` wrapper.  Output:\n{stdout}"
-    )
-    assert "Interrupt received but ignored" in stdout, (
-        "the install.sh-level SIGINT trap did not fire — handle_interrupt "
-        f"is wired wrong.  Output:\n{stdout}"
-    )
-
-
-@pytest.mark.process_killer
-@posix_only("runs the bash heartbeat helpers and sends SIGINT")
-def test_run_with_heartbeat_double_sigint_aborts(tmp_path: Path) -> None:
-    """A confirmed double-Ctrl+C must still abort the install.
-
-    The protective subshell makes the wrapped command ignore SIGINT, so a
-    determined abort needs ``handle_interrupt`` to forcibly kill the
-    tracked ``CURRENT_CMD_PID`` on the second signal.  Without this kill
-    a user could no longer stop a runaway build at all.
-    """
-    helpers = _extract_signal_helpers(INSTALL_SCRIPT)
-    marker = tmp_path / "should_not_exist"
-    ready = tmp_path / "wrapped_started"
-    log = tmp_path / "harness.log"
-    harness = tmp_path / "harness.sh"
-    harness.write_text(
-        "#!/bin/bash\n"
-        "set -eo pipefail\n"
-        'export KISS_HEARTBEAT_INTERVAL=60\n'
-        + helpers
-        + "\n"
-        + textwrap.dedent(
-            f"""\
-            run_with_heartbeat "sleep" bash -c ': > "{ready}"; exec sleep 30'
-            : > "{marker}"
-            """
-        ),
-        encoding="utf-8",
-    )
-    harness.chmod(0o755)
-
-    with open(log, "wb") as out:
-        proc = subprocess.Popen(
-            ["bash", str(harness)],
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            cwd=str(tmp_path),
-            preexec_fn=_reset_signal_dispositions,
-        )
-        try:
-            deadline = time.time() + 15.0
-            while time.time() < deadline and not ready.exists():
-                time.sleep(0.05)
-            assert ready.exists(), "wrapped command never started"
-            os.killpg(proc.pid, signal.SIGINT)
-            first = _wait_for_log_text(
-                log, "Interrupt received but ignored", timeout=30.0
-            )
-            assert "Interrupt received but ignored" in first, (
-                f"first SIGINT trap never fired.  Output:\n{first}"
-            )
-            os.killpg(proc.pid, signal.SIGINT)
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-                raise
-        finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-
-    stdout = _wait_for_log_text(log, "Second interrupt received", timeout=30.0)
-    assert proc.returncode == 130, (
-        "double-Ctrl+C must abort with exit 130; got "
-        f"{proc.returncode}.  Output:\n{stdout}"
-    )
-    assert not marker.exists(), (
-        "the line after run_with_heartbeat ran — the abort did not stop "
-        f"the script.  Output:\n{stdout}"
-    )
-    assert "Second interrupt received" in stdout, (
-        "the second-signal branch of handle_interrupt did not run — its "
-        f"diagnostic is missing.  Output:\n{stdout}"
-    )
-    # The abort must take the heartbeat subshell down too; otherwise it
-    # outlives the installer for up to one HEARTBEAT_INTERVAL.
-    survivors = _group_survivors(proc.pid)
-    if survivors:
-        os.killpg(proc.pid, signal.SIGKILL)
-    assert not survivors, (
-        f"abort left processes in the harness's group:\n{survivors}\n"
-        f"Output:\n{stdout}"
-    )
+@posix_only("runs the bash heartbeat helpers")
+def test_heartbeat_reports_progress_of_a_silent_step(tmp_path: Path) -> None:
+    """While the wrapped command is silent, the heartbeat says it still runs."""
+    with _harness(tmp_path, _gated(tmp_path), interval="0.1") as proc:
+        _wait_until(lambda: "gated still running (" in _log(tmp_path), "a heartbeat line")
+        (tmp_path / "release").touch()
+        assert _exit_status(proc, tmp_path) == 0, _log(tmp_path)
+        assert (tmp_path / "after").exists()
+        assert not _survivors(proc)
 
 
 @posix_only("runs the bash heartbeat helpers")
@@ -338,40 +179,61 @@ def test_run_with_heartbeat_leaves_no_sleep_behind(tmp_path: Path) -> None:
     ``run_with_heartbeat`` ends its heartbeat subshell with SIGTERM.  A
     bash subshell that is waiting on a *foreground* ``sleep`` dies on
     SIGTERM but leaves the ``sleep`` running, so every wrapped command
-    used to orphan one ``sleep HEARTBEAT_INTERVAL`` process.  The harness
-    runs in its own process group; once it has exited, nothing of that
-    group may remain.
+    used to orphan one ``sleep HEARTBEAT_INTERVAL`` process.
     """
-    helpers = _extract_signal_helpers(INSTALL_SCRIPT)
-    harness = tmp_path / "harness.sh"
-    harness.write_text(
-        "#!/bin/bash\n"
-        "set -eo pipefail\n"
-        "export KISS_HEARTBEAT_INTERVAL=60\n"
-        + helpers
-        + '\nrun_with_heartbeat "quick" sleep 0.2\n',
-        encoding="utf-8",
-    )
-    proc = subprocess.Popen(
-        ["bash", str(harness)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        cwd=str(tmp_path),
-        text=True,
-    )
-    # An orphaned ``sleep 60`` inherits the stdout pipe, so ``communicate``
-    # would block on it long after bash itself has exited.
-    try:
-        stdout, _ = proc.communicate(timeout=30)
-    except subprocess.TimeoutExpired:
-        stdout = ""
-    survivors = _group_survivors(proc.pid)
-    if survivors:
-        os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
-    assert not survivors, (
-        "run_with_heartbeat left processes in the harness's group:\n"
-        f"{survivors}\nOutput:\n{stdout}"
-    )
-    assert proc.returncode == 0, f"harness exited {proc.returncode}: {stdout}"
+    with _harness(tmp_path, "sleep 0.2") as proc:
+        assert _exit_status(proc, tmp_path) == 0, _log(tmp_path)
+        survivors = _survivors(proc)
+        assert not survivors, f"left in the harness's group: {survivors}\n{_log(tmp_path)}"
+
+
+@pytest.mark.process_killer
+@posix_only("runs the bash heartbeat helpers and signals their group")
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_run_with_heartbeat_survives_stray_signals(tmp_path: Path, sig: signal.Signals) -> None:
+    """A stray SIGINT or SIGTERM must NOT kill the wrapped command; nor one 3 s later.
+
+    Regression: the user reported '^C' appearing during
+    "Copying source files..." even though they did not press Ctrl+C, and
+    install.sh aborted right there: the signal to install.sh's terminal
+    process group killed its children although install.sh's own trap
+    ignored it.  ``run_with_heartbeat`` now runs the wrapped command in a
+    subshell that sets ``trap '' INT TERM`` and ``exec``s it, so it
+    inherits SIG_IGN.  A second signal once the 3 s window is over is
+    another first one.
+    """
+    with _harness(tmp_path, _gated(tmp_path)) as proc:
+        _wait_until((tmp_path / "ready").exists, "the wrapped command")
+        os.killpg(proc.pid, sig)
+        _wait_until(lambda: IGNORED in _log(tmp_path), "the first trap")
+        (tmp_path / "now").write_text("1003\n")
+        os.killpg(proc.pid, sig)
+        _wait_until(lambda: _log(tmp_path).count(IGNORED) == 2, "the second trap")
+        (tmp_path / "release").touch()
+        assert _exit_status(proc, tmp_path) == 0, _log(tmp_path)
+        assert (tmp_path / "after").exists(), _log(tmp_path)
+        assert "Second interrupt received" not in _log(tmp_path)
+        assert not _survivors(proc)
+
+
+@pytest.mark.process_killer
+@posix_only("runs the bash heartbeat helpers and signals their group")
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_run_with_heartbeat_double_signal_aborts(tmp_path: Path, sig: signal.Signals) -> None:
+    """A second SIGINT or SIGTERM within the window must still abort the install.
+
+    The protective subshell makes the wrapped command ignore the signal,
+    so a determined abort needs ``handle_interrupt`` to forcibly kill the
+    tracked ``CURRENT_CMD_PID`` on the second signal, and the heartbeat
+    subshell with it.
+    """
+    with _harness(tmp_path, _gated(tmp_path)) as proc:
+        _wait_until((tmp_path / "ready").exists, "the wrapped command")
+        os.killpg(proc.pid, sig)
+        _wait_until(lambda: IGNORED in _log(tmp_path), "the first trap")
+        os.killpg(proc.pid, sig)
+        assert _exit_status(proc, tmp_path) == 130, _log(tmp_path)
+        assert "Second interrupt received" in _log(tmp_path)
+        assert not (tmp_path / "after").exists(), _log(tmp_path)
+        survivors = _survivors(proc)
+        assert not survivors, f"the abort left: {survivors}\n{_log(tmp_path)}"

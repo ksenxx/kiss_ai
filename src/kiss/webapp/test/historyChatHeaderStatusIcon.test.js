@@ -26,6 +26,7 @@ const {
   headerMark,
   rowMark,
 } = require('./historyChatHeaderStatus_helpers');
+const {HEADER_MARKS} = require('./pageVariant_helpers');
 
 /** The header icon mirrors the row icon of task *taskId* class for class. */
 function assertMirrors(win, chatId, taskId, where) {
@@ -49,8 +50,10 @@ function assertMirrors(win, chatId, taskId, where) {
     r.getAttribute('aria-label'),
     'same label ' + where,
   );
-  // Before the title; then the fold button, the "…" button and the menu
-  // it opens (the action strip).
+  // Before the title; then the marks a build of the page shows after
+  // the title (pageVariant_helpers.js; hidden: these chats have nothing
+  // for them to show), the fold button, the "…" button and the menu it
+  // opens (the action strip).
   const btn = header(win, chatId);
   assert.strictEqual(btn.children[0], h, 'icon first ' + where);
   assert.deepStrictEqual(
@@ -59,6 +62,7 @@ function assertMirrors(win, chatId, taskId, where) {
       .map(el => el.classList[el.classList.length - 1]),
     [
       'history-chat-title',
+      ...HEADER_MARKS,
       'history-chat-collapse',
       'sidebar-item-more',
       'history-chat-actions',
@@ -71,6 +75,13 @@ function assertMirrors(win, chatId, taskId, where) {
     r.parentElement.querySelector('.sidebar-item-sub').textContent,
     'the time and machine follow the same task as the icon ' + where,
   );
+  for (const mark of HEADER_MARKS) {
+    assert.strictEqual(
+      btn.querySelector(':scope > .' + mark).hidden,
+      true,
+      mark + ' has nothing to show ' + where,
+    );
+  }
   assert.strictEqual(
     win.getComputedStyle(h).marginRight,
     '6px',
@@ -107,7 +118,7 @@ function testHeaderShowsLastTaskIcon() {
       task_id: 4,
       failed: true,
       startTs: 1_700_000_600_000,
-      endTs: Date.now() - 90_000,
+      endTs: win.Date.now() - 90_000,
       machine: 'worker',
     }),
     makeRow({
@@ -125,7 +136,7 @@ function testHeaderShowsLastTaskIcon() {
   assertMirrors(win, 'C', 4, 'chat C (failed)');
   assert.strictEqual(
     header(win, 'C').querySelector('.sidebar-item-sub').textContent,
-    'failed 1 minute ago · worker',
+    'failed · worker · 1 minute ago',
     'an older local row cannot relabel a newer remote task',
   );
   assertMirrors(win, 'D', 6, 'chat D (succeeded)');
@@ -168,8 +179,8 @@ function testHeaderFollowsTaskStatus() {
 
   // A new estimate alone changes the title's second line, not its icon.
   for (const [etaAt, status] of [
-    [Date.now() + 3_930_000, '1h 6m left'],
-    [Date.now() - 60_000, 'past estimate'],
+    [win.Date.now() + 3_930_000, '1h 6m left'],
+    [win.Date.now() - 60_000, 'past estimate'],
     [0, 'time left unknown'],
   ]) {
     posted.length = 0;
@@ -180,7 +191,7 @@ function testHeaderFollowsTaskStatus() {
     assertMirrors(win, 'A', 1, status);
     assert.strictEqual(
       header(win, 'A').querySelector('.sidebar-item-sub').textContent,
-      status + ' · this machine',
+      status,
     );
   }
 

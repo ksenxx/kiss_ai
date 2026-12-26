@@ -38,6 +38,10 @@ MACHINES = (
 
 # The store's repository: the working directory of the developer tasks.
 STOREFRONT = f"{HOME}/work/storefront"
+# The two registered machines that tasks are sent to, both Linux, and
+# where the repository is checked out on them: those tasks' working directory.
+LINUX_MACHINES = (MACHINES[0][0], MACHINES[2][0])
+LINUX_STOREFRONT = f"/home/{USER}/work/storefront"
 OFFSITE = f"{HOME}/Documents/offsite-2027"
 FINANCE = f"{HOME}/Documents/finance"
 WORK_DIRS = (STOREFRONT, OFFSITE, FINANCE, HOME)
@@ -92,3 +96,27 @@ CHECKOUT_PR = 517
 # stored transcript.
 CHECKOUT_TASK_ID = 4217
 CHECKOUT_CHAT_ID = "5ca1ab1e7e574c0da11ce0ffee004217"
+
+# The long build: one prompt, which Maya sends in the film to the cloud
+# machine that runs the builds; it works on it for almost five days
+# (data_build.py).
+ADMIN_TASK = (
+    "Build Storefront Admin, the store's back office: orders, refunds, inventory, "
+    "coupons, customers, staff roles with an audit log, and sales reports. Test every "
+    "screen end to end and ship it behind a feature flag."
+)
+BUILD_MACHINE = LINUX_MACHINES[1]
+# The ids the daemon gives that task and its chat; the task's sub-agents
+# take the ids that follow.
+ADMIN_TASK_ID = 4250
+ADMIN_CHAT_ID = "bac0ff1ce0de4c0da11ce0ffee004250"
+# How long it runs, 4 days 20 hours 12 minutes, and the budget it is given.
+ADMIN_MINUTES = (4 * 24 + 20) * 60 + 12
+ADMIN_BUDGET = 5000.0
+ADMIN_FLAG = "admin_v2"
+ADMIN_BRANCH = "feature/storefront-admin"
+# Its pull request is the one after the checkout fix's.
+ADMIN_PR = CHECKOUT_PR + 1
+# The address of the admin on the build machine's development server: the
+# page the task shows Maya, live, in the Browser tab while it builds.
+ADMIN_URL = "http://localhost:8000/admin"

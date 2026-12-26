@@ -12,11 +12,8 @@
 // visible focus ring, and disabled menu items stay legible.
 
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
-const {MEDIA, makePage, loadMainCss} = require('./simplify2_harness');
+const {makePage, loadMainCss} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {cssRule} = require('./designTokens');
 const {test, report} = makeRunner();
 
 const {win} = makePage({beforeScripts: loadMainCss});
@@ -87,11 +84,11 @@ test('every data-tooltip-only button carries a matching aria-label', () => {
 
 test('search inputs are named by aria-label, not only by placeholder', () => {
   assert.strictEqual(label('model-search'), 'Search models');
-  assert.strictEqual(label('history-search'), 'Search prompts');
+  assert.strictEqual(label('history-search'), 'Search chat names and prompts');
   // The name says what the box shows while it is empty.
   assert.strictEqual(
     doc.getElementById('history-search').placeholder,
-    'Search prompts...',
+    'Search chat names and prompts',
   );
 });
 
@@ -107,8 +104,6 @@ test('restart-server confirm names the outcome and keeps Cancel first', () => {
   );
 });
 
-const css = fs.readFileSync(path.join(MEDIA, 'main.css'), 'utf8');
-
 test('clear, save and autocomplete buttons are at least 24x24 px hit targets', () => {
   for (const sel of [
     '#input-clear-btn',
@@ -122,23 +117,9 @@ test('clear, save and autocomplete buttons are at least 24x24 px hit targets', (
   }
 });
 
-// jsdom never matches :focus-visible (and reports the initial
-// `outline-style: none` for every element), so the ring is read from
-// the stylesheet rules.
-test('model pill and model search show a focus ring instead of outline:none', () => {
-  for (const id of ['model-btn', 'model-search']) {
-    assert.ok(
-      !/outline:\s*none/.test(cssRule(css, `#${id}`)),
-      `#${id} must not suppress its outline`,
-    );
-    assert.ok(
-      /outline:\s*1px solid var\(--accent\)/.test(
-        cssRule(css, `#${id}:focus-visible`),
-      ),
-      `#${id}:focus-visible draws the accent ring`,
-    );
-  }
-});
+// The focus rings of the model pill and its search box are checked in
+// Chromium (tests/webapp/test_ui_controls_uniform.py): jsdom never
+// matches :focus-visible.
 
 test('disabled menu items keep their label readable', () => {
   const item = doc.getElementById('autocommit-btn');

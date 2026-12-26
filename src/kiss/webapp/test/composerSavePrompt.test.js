@@ -421,6 +421,31 @@ async function main() {
       2,
       'a closed dialog lists none',
     );
+
+    // A form's "Select Folder" that waits for the listing of a typed
+    // folder asks for it again, the form's folder button still busy,
+    // and picks the folder once it is listed.
+    click(win, byId(win, 'settings-row'));
+    const field = byId(win, 'cfg-default-work-dir');
+    click(win, field);
+    const rows = Array.from(
+      win.document.querySelectorAll('#model-list .model-item'),
+    );
+    const choose = rows.find(row => /Choose \.\.\./.test(row.textContent));
+    click(win, choose);
+    typeInto(win, part(win, 'input'), '/srv/new');
+    press(win, 'select');
+    [false, true].forEach(connected);
+    const asked = listings(posted).slice(-2);
+    assert.deepStrictEqual(
+      [asked.map(m => m.path), field.getAttribute('aria-busy')],
+      [['/srv/new', '/srv/new'], 'true'],
+    );
+    answerListing(win, posted, '/srv/new', '', []);
+    assert.deepStrictEqual(
+      [shows(win)[0], field.dataset.value, field.hasAttribute('aria-busy')],
+      [false, '/srv/new', false],
+    );
   });
 
   test('a taken name asks before replacing, and Replace writes over that file, named as the daemon reads the name, under a new token; while an answer is awaited neither Save nor Replace sends another; a refused write is shown and Save works again', () => {

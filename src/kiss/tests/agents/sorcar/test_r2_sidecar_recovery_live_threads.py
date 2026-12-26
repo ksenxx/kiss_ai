@@ -25,13 +25,15 @@ import sqlite3
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.tests.conftest import posix_only
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 from kiss.tests.server.pause import Pause
 
 
@@ -64,28 +66,64 @@ def _open_file_links() -> list[str]:
     return links
 
 
-def _sleep_two_seconds() -> int:
-    """A SQL function whose single step outlasts a short recovery wait."""
-    time.sleep(2.0)
-    return 1
+class _HeldStep:
+    """A SQL function that keeps its statement inside one step until :attr:`release` is set."""
+
+    def __init__(self) -> None:
+        self.stepping = threading.Event()
+        self.release = threading.Event()
+
+    def __call__(self) -> int:
+        self.stepping.set()
+        assert self.release.wait(timeout=30)
+        return 1
+
+
+@contextmanager
+def _running(
+    target: Callable[[], None], *releases: Callable[[], object], name: str | None = None
+) -> Iterator[threading.Thread]:
+    """Run *target* on a daemon thread for the block.
+
+    On exit, also when the block fails, every one of *releases* is called
+    (setting the events and releasing the pauses the thread may wait on)
+    and the thread is joined, so it never runs on into the test's teardown.
+    """
+    thread = threading.Thread(target=target, name=name, daemon=True)
+    thread.start()
+    try:
+        yield thread
+    finally:
+        for release in releases:
+            release()
+        thread.join(timeout=60)
+        assert not thread.is_alive(), f"{thread.name} still ran after its releases"
+
+
+def _held_by_another_thread(lock: threading.RLock) -> bool:
+    """Whether a second thread finds *lock* taken."""
+    taken: list[bool] = []
+    probe = threading.Thread(target=_try_acquire, args=(lock, taken))
+    probe.start()
+    probe.join(timeout=30)
+    return taken == [False]
+
+
+def _try_acquire(lock: threading.RLock, taken: list[bool]) -> None:
+    acquired = lock.acquire(blocking=False)
+    taken.append(acquired)
+    if acquired:
+        lock.release()
 
 
 @posix_only("unlinking WAL sidecars another connection holds open")
 class TestRecoveryWithLiveThreads:
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        th._flush_chat_events()
-        close_db()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.saved = redirect_db(Path(self.tmpdir) / ".kiss")
 
     def teardown_method(self) -> None:
-        th._flush_chat_events()
-        close_db()
-        th._DB_PATH, th._KISS_DIR = self.saved
+        restore_db(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_handle_mid_statement_is_interrupted_not_closed_underneath(self) -> None:
@@ -99,12 +137,21 @@ class TestRecoveryWithLiveThreads:
         """
         th._add_task("seed")
         stepping = threading.Event()
+        cancel = threading.Event()  # set on exit: a failed test never leaves B counting
         outcome: dict[str, object] = {}
+
+        def progress() -> bool:
+            """Called by SQLite from inside the step: B is really in it."""
+            stepping.set()
+            if cancel.is_set():
+                outcome["cancelled"] = True  # this, not recovery, aborts the statement
+                return True
+            return False
 
         def run_b() -> None:
             try:
                 db = th._get_db()
-                stepping.set()
+                db.set_progress_handler(progress, 1000)
                 try:
                     db.execute(_SLOW_COUNT).fetchone()
                 except sqlite3.OperationalError as exc:
@@ -115,19 +162,17 @@ class TestRecoveryWithLiveThreads:
             finally:
                 th._close_thread_db()
 
-        b = threading.Thread(target=run_b, daemon=True)
-        b.start()
-        assert stepping.wait(timeout=30)
-        time.sleep(0.3)  # B is now inside the step
-        _unlink_sidecars(th._DB_PATH)
-        started = time.monotonic()
-        th._get_db()  # recovery: interrupt B, take its lock, close, reconnect
-        assert time.monotonic() - started < th._RECOVERY_IDLE_WAIT_S
-        th._add_task("main after recovery")
-        b.join(timeout=60)
+        with _running(run_b, cancel.set) as b:
+            assert stepping.wait(timeout=30)
+            _unlink_sidecars(th._DB_PATH)
+            started = time.monotonic()
+            th._get_db()  # recovery: interrupt B, take its lock, close, reconnect
+            assert time.monotonic() - started < th._RECOVERY_IDLE_WAIT_S
+            th._add_task("main after recovery")
         assert not b.is_alive(), "thread B hung"
         assert "fatal" not in outcome, repr(outcome.get("fatal"))
         assert "interrupted" in str(outcome["error"])
+        assert "cancelled" not in outcome, "the cleanup, not recovery, stopped B"
         assert outcome["after"] is not None
         tasks = {h["task"] for h in th._load_history()}
         assert tasks == {"seed", "B after recovery", "main after recovery"}
@@ -137,6 +182,12 @@ class TestRecoveryWithLiveThreads:
 
         Thread B's next row then raises ``ProgrammingError`` (the documented
         fail-once), and B's next ``_get_db()`` reconnects.
+
+        The statement B read one row of goes with B's handle.  While it
+        lived, SQLite kept the closed handle open and the dead mapping
+        with it: what main opened next joined that mapping, and every
+        ``_get_db()`` from then on recovered again, closing the handle
+        another thread was about to use.
         """
         th._add_task("seed")
         first_row = threading.Event()
@@ -162,19 +213,22 @@ class TestRecoveryWithLiveThreads:
             finally:
                 th._close_thread_db()
 
-        b = threading.Thread(target=run_b, daemon=True)
-        b.start()
-        assert first_row.wait(timeout=30)
-        _unlink_sidecars(th._DB_PATH)
-        th._get_db()
-        resume.set()
-        th._add_task("main after recovery")
-        b.join(timeout=60)
+        with _running(run_b, resume.set) as b:
+            assert first_row.wait(timeout=30)
+            _unlink_sidecars(th._DB_PATH)
+            db = th._get_db()
+            shm = th._attached_shm[str(th._DB_PATH)][1]
+            assert shm == th._db_file_identity(f"{th._DB_PATH}-shm"), "main joined the dead mapping"
+            if os.path.isdir("/proc/self/fd"):
+                assert f"{th._DB_PATH}-shm (deleted)" not in _open_file_links(), _open_file_links()
+            resume.set()
+            th._add_task("main after recovery")
         assert not b.is_alive(), "thread B hung"
         assert "fatal" not in outcome, repr(outcome.get("fatal"))
         assert "closed" in str(outcome["error"])
         assert outcome["rows"] == [1]
         assert outcome["after"] is not None
+        assert db.execute("SELECT 1").fetchone()[0] == 1, "B's reconnect closed main's handle"
         tasks = {h["task"] for h in th._load_history()}
         assert tasks == {"seed", "B after recovery", "main after recovery"}
 
@@ -193,16 +247,15 @@ class TestRecoveryWithLiveThreads:
         """
         monkeypatch.setattr(th, "_RECOVERY_IDLE_WAIT_S", 0.3)
         th._add_task("seed")
-        stepping = threading.Event()
+        held = _HeldStep()
         outcome: dict[str, object] = {}
 
         def run_b() -> None:
             try:
                 db = th._get_db()
-                db.create_function("sleep_two_seconds", 0, _sleep_two_seconds)
-                stepping.set()
+                db.create_function("hold_step", 0, held)
                 try:
-                    db.execute("SELECT sleep_two_seconds()").fetchone()
+                    db.execute("SELECT hold_step()").fetchone()
                 except sqlite3.OperationalError as exc:
                     outcome["error"] = exc
                 outcome["after"] = th._add_task("B after recovery")[0]
@@ -211,19 +264,16 @@ class TestRecoveryWithLiveThreads:
             finally:
                 th._close_thread_db()
 
-        b = threading.Thread(target=run_b, daemon=True)
-        b.start()
-        assert stepping.wait(timeout=30)
-        time.sleep(0.3)  # B is now inside the sleeping step
-        _unlink_sidecars(th._DB_PATH)
-        with pytest.raises(sqlite3.OperationalError, match="still busy"):
-            th._get_db()
-        assert b.is_alive(), "B's statement must still be running"
-        assert any(owner is b for _conn, owner, _path in th._open_conns.values()), (
-            "B's busy handle must stay registered for B to retire"
-        )
-        assert str(th._DB_PATH) in th._attached_shm, "the recovery must stay pending"
-        b.join(timeout=60)
+        with _running(run_b, held.release.set) as b:
+            assert held.stepping.wait(timeout=30)  # B is inside the held step
+            _unlink_sidecars(th._DB_PATH)
+            with pytest.raises(sqlite3.OperationalError, match="still busy"):
+                th._get_db()
+            assert b.is_alive(), "B's statement must still be running"
+            assert any(owner is b for _conn, owner, _path in th._open_conns.values()), (
+                "B's busy handle must stay registered for B to retire"
+            )
+            assert str(th._DB_PATH) in th._attached_shm, "the recovery must stay pending"
         assert not b.is_alive(), "thread B hung"
         assert "fatal" not in outcome, repr(outcome.get("fatal"))
         assert "interrupted" in str(outcome["error"])
@@ -265,17 +315,14 @@ class TestRecoveryWithLiveThreads:
             finally:
                 th._close_thread_db()
 
-        b = threading.Thread(target=run_b, name="sidecar-b", daemon=True)
         hold_b = Pause(th._recover_orphaned_sidecars.__code__, _on_sidecar_b)
-        with hold_b:
-            b.start()
+        with hold_b, _running(run_b, go.set, hold_b.release, name="sidecar-b") as b:
             assert ready.wait(timeout=30)
             _unlink_sidecars(th._DB_PATH)
             go.set()
             assert hold_b.paused.wait(30), "B never observed the dead mapping"
             db = th._get_db()  # main recovers, reconnects, records the fresh -shm
             hold_b.release()
-            b.join(timeout=60)
         assert not b.is_alive(), "thread B hung"
         assert "fatal" not in outcome, repr(outcome.get("fatal"))
         assert outcome["after"] is not None
@@ -300,22 +347,15 @@ class TestRecoveryWithLiveThreads:
         """
         monkeypatch.setattr(th, "_RECOVERY_IDLE_WAIT_S", 0.3)
         th._add_task("seed")
-        stepping = threading.Event()
-        release_c = threading.Event()
+        held = _HeldStep()
         ready = threading.Event()
         go = threading.Event()
         outcome: dict[str, object] = {}
 
-        def hold_step() -> int:
-            """A SQL function that keeps C's statement busy until the test says so."""
-            stepping.set()
-            assert release_c.wait(timeout=30)
-            return 1
-
         def run_c() -> None:
             try:
                 db = th._get_db()
-                db.create_function("hold_step", 0, hold_step)
+                db.create_function("hold_step", 0, held)
                 try:
                     db.execute("SELECT hold_step()").fetchone()
                 except sqlite3.OperationalError as exc:
@@ -334,26 +374,21 @@ class TestRecoveryWithLiveThreads:
             finally:
                 th._close_thread_db()
 
-        c = threading.Thread(target=run_c, daemon=True)
-        b = threading.Thread(target=run_b, name="sidecar-b", daemon=True)
         hold_b = Pause(th._recover_orphaned_sidecars.__code__, _on_sidecar_b)
-        with hold_b:
-            c.start()
-            assert stepping.wait(timeout=30)  # C is inside the step, holding its lock
-            b.start()
-            assert ready.wait(timeout=30)
-            _unlink_sidecars(th._DB_PATH)
-            go.set()
-            assert hold_b.paused.wait(30), "B never observed the dead mapping"
-            with pytest.raises(sqlite3.OperationalError, match="still busy"):
-                th._get_db()  # main's recovery gives up on C
-            hold_b.release()
-            b.join(timeout=60)
-        assert not b.is_alive(), "thread B hung"
-        assert "b_after" not in outcome, "B opened a connection onto the dead mapping"
-        assert "still busy" in str(outcome.get("b_error")), repr(outcome.get("b_error"))
-        release_c.set()
-        c.join(timeout=60)
+        with hold_b, _running(run_c, held.release.set) as c:
+            assert held.stepping.wait(timeout=30)  # C is inside the step, holding its lock
+            with _running(run_b, go.set, hold_b.release, name="sidecar-b") as b:
+                assert ready.wait(timeout=30)
+                _unlink_sidecars(th._DB_PATH)
+                go.set()
+                assert hold_b.paused.wait(30), "B never observed the dead mapping"
+                with pytest.raises(sqlite3.OperationalError, match="still busy"):
+                    th._get_db()  # main's recovery gives up on C
+                hold_b.release()
+            assert not b.is_alive(), "thread B hung"
+            assert "b_after" not in outcome, "B opened a connection onto the dead mapping"
+            assert "still busy" in str(outcome.get("b_error")), repr(outcome.get("b_error"))
+            held.release.set()
         assert not c.is_alive(), "thread C hung"
         assert "interrupted" in str(outcome.get("c_error")), repr(outcome.get("c_error"))
         th._get_db()  # C retired the last old handle: the recovery completes
@@ -363,11 +398,34 @@ class TestRecoveryWithLiveThreads:
         assert th._get_db().execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
     def test_context_manager_and_scripts_run_under_the_lock(self) -> None:
-        """``with conn:`` and ``executescript`` go through the locked wrappers."""
+        """The commit of ``with conn:`` and an ``executescript`` hold the connection's lock.
+
+        A trace callback sees the ``COMMIT`` that ``__exit__`` issues and a
+        SQL function runs inside the script; from each, a second thread
+        must find the lock taken.
+        """
         db = th._get_db()
-        with db:
-            db.execute("CREATE TABLE IF NOT EXISTS r2_probe (x INTEGER)")
+        assert isinstance(db, th._LockedConnection)
+        db.execute("CREATE TABLE IF NOT EXISTS r2_probe (x INTEGER)")
+        commits: list[bool] = []
+
+        def on_statement(sql: str) -> None:
+            if sql == "COMMIT":
+                commits.append(_held_by_another_thread(db.lock))
+
+        def lock_held() -> int:
+            return int(_held_by_another_thread(db.lock))
+
+        db.set_trace_callback(on_statement)
+        try:
+            with db:
+                db.execute("BEGIN")
+                db.execute("INSERT INTO r2_probe VALUES (1)")
+        finally:
+            db.set_trace_callback(None)
+        db.create_function("lock_held", 0, lock_held)
         db.cursor().executescript(
-            "INSERT INTO r2_probe VALUES (1); INSERT INTO r2_probe VALUES (2);"
+            "INSERT INTO r2_probe VALUES (1 + lock_held()); INSERT INTO r2_probe VALUES (3);"
         )
-        assert [row[0] for row in db.execute("SELECT x FROM r2_probe ORDER BY x")] == [1, 2]
+        assert commits == [True]
+        assert [row[0] for row in db.execute("SELECT x FROM r2_probe ORDER BY x")] == [1, 2, 3]

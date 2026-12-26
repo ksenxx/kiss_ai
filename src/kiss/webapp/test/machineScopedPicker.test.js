@@ -40,8 +40,11 @@ const {
   byId,
   ofType,
   lastMsg,
+  modelLabel: label,
+  pickModel,
+  plain,
 } = require('./simplify2_harness');
-const {MACHINES} = require('./settings_helpers');
+const {MACHINES, openSettings, typeInto: edit} = require('./settings_helpers');
 const {test, report} = require('./ui_antipattern_harness').makeRunner();
 
 /**
@@ -50,7 +53,7 @@ const {test, report} = require('./ui_antipattern_harness').makeRunner();
  * fixtures the tests share.
  */
 function send(win, msg) {
-  sendRaw(win, JSON.parse(JSON.stringify(msg)));
+  sendRaw(win, plain(msg));
 }
 
 const LAPTOP_MODELS = [
@@ -100,11 +103,6 @@ function gpuModels(win, selected, models = GPU_MODELS) {
   });
 }
 
-/** The model the picker's pill shows. */
-function label(win) {
-  return byId(win, 'model-name').textContent.replace(/\u200e/g, '');
-}
-
 /** The models the open picker offers, in order; the picker is closed again. */
 function offered(win) {
   click(win, byId(win, 'model-btn'));
@@ -117,16 +115,7 @@ function offered(win) {
 
 /** Open the picker and click *model*. */
 function pick(win, model) {
-  click(win, byId(win, 'model-btn'));
-  const item = Array.from(
-    win.document.querySelectorAll('#model-list .model-item'),
-  ).find(
-    el =>
-      el.querySelector('.model-item-name').textContent.replace(/\u200e/g, '') ===
-      model,
-  );
-  assert.ok(item, 'the picker offers ' + model);
-  click(win, item);
+  pickModel(win, model);
   assert.ok(
     !byId(win, 'model-dropdown').classList.contains('open'),
     'a pick closes the list',
@@ -265,9 +254,31 @@ test('an open picker follows a pick made on another surface', () => {
   assert.deepStrictEqual(listed(), ['gpu-a', 'gpu-b', 'gpu-c']);
   assert.strictEqual(label(win), 'gpu-a');
   assert.deepStrictEqual(machinesOf(posted, from, 'getModels'), ['gpu-box']);
-  // gpu-box's answer to that request repaints the open list.
+  // gpu-box's answer to that request repaints the open list; the row
+  // the keyboard is on stays the one Enter picks.
+  const search = byId(win, 'model-search');
+  const key = k =>
+    search.dispatchEvent(new win.KeyboardEvent('keydown', {key: k, bubbles: true}));
+  key('ArrowDown');
+  key('ArrowDown');
   gpuModels(win, 'gpu-a', GPU_MODELS.slice(0, 2));
   assert.deepStrictEqual(listed(), ['gpu-a', 'gpu-b']);
+  const sel = win.document.querySelector('#model-list .model-item.sel');
+  assert.strictEqual(sel.textContent.replace(/\u200e/g, '').slice(0, 5), 'gpu-b');
+  key('Enter');
+  assert.strictEqual(label(win), 'gpu-b');
+  // A highlight the user left with Escape is gone when the list opens
+  // again: Enter there does not pick it.
+  click(win, byId(win, 'model-btn'));
+  key('ArrowDown');
+  key('ArrowDown');
+  key('Escape');
+  assert.ok(!byId(win, 'model-dropdown').classList.contains('open'));
+  click(win, byId(win, 'model-btn'));
+  assert.strictEqual(win.document.querySelector('#model-list .model-item.sel'), null);
+  const first = listed()[0];
+  key('Enter');
+  assert.strictEqual(label(win), first);
   win.close();
 });
 
@@ -401,16 +412,19 @@ test("a reconnect asks the picked machine's models again", () => {
   win.close();
 });
 
-/** Type *value* into the settings field *id* as the user would. */
-function edit(win, id, value) {
-  byId(win, id).value = value;
-  byId(win, id).dispatchEvent(new win.Event('input', {bubbles: true}));
+/** The custom-model boxes: [model name, endpoint, Save's display]. */
+function boxes(win) {
+  return [
+    byId(win, 'cfg-custom-model-name').value,
+    byId(win, 'cfg-custom-endpoint').value,
+    byId(win, 'custom-model-save-btn').style.display,
+  ];
 }
 
 test('the open settings sheet follows the drop-down, saving its edits where they were made', () => {
   const {win, posted} = pickerPage();
   let from = posted.length;
-  click(win, byId(win, 'settings-row'));
+  openSettings(win);
   assert.deepStrictEqual(machinesOf(posted, from, 'getConfig'), ['(none)']);
   send(win, {
     type: 'configData',
@@ -470,7 +484,7 @@ test('the open settings sheet follows the drop-down, saving its edits where they
 
 test('the move drops an unsaved custom-model edit and the update status first', () => {
   const {win, posted} = pickerPage();
-  click(win, byId(win, 'settings-row'));
+  openSettings(win);
   send(win, {type: 'configData', config: {}, apiKeys: {}, machine: 'laptop'});
   send(win, {
     type: 'myModelsData',
@@ -495,7 +509,7 @@ test('the move drops an unsaved custom-model edit and the update status first', 
 
 test("the changes typed into a custom-model edit wait for their machine when another surface's pick moves the sheet", () => {
   const {win, posted} = pickerPage();
-  click(win, byId(win, 'settings-row'));
+  openSettings(win);
   send(win, {type: 'configData', config: {}, apiKeys: {}, machine: 'laptop'});
   const model = endpoint => ({name: 'm', endpoint, api_key: '', headers: ''});
   const laptopList = {type: 'myModelsData', models: [model('http://old/v1')]};
@@ -503,31 +517,26 @@ test("the changes typed into a custom-model edit wait for their machine when ano
   click(win, win.document.querySelector('.custom-model-edit-btn'));
   edit(win, 'cfg-custom-endpoint', 'http://typed/v1');
   const from = posted.length;
-  const boxes = () => [
-    byId(win, 'cfg-custom-model-name').value,
-    byId(win, 'cfg-custom-endpoint').value,
-    byId(win, 'custom-model-save-btn').style.display,
-  ];
 
   // gpu-box has a model of that name: it is not given the draft.
   send(win, {type: 'machineChanged', machine: 'gpu-box'});
-  assert.deepStrictEqual(boxes(), ['', '', 'none']);
+  assert.deepStrictEqual(boxes(win), ['', '', 'none']);
   send(win, {
     type: 'myModelsData',
     forwarded: true,
     machine: 'gpu-box',
     models: [model('http://gpu/v1')],
   });
-  assert.deepStrictEqual(boxes(), ['', '', 'none']);
+  assert.deepStrictEqual(boxes(win), ['', '', 'none']);
 
   // Back on this daemon, its list reopens the edit as it was typed:
   // also after the sheet left and came back once more before the list.
   send(win, {type: 'machineChanged', machine: ''});
-  assert.deepStrictEqual(boxes(), ['', '', 'none'], 'not before the list');
+  assert.deepStrictEqual(boxes(win), ['', '', 'none'], 'not before the list');
   send(win, {type: 'machineChanged', machine: 'gpu-box'});
   send(win, {type: 'machineChanged', machine: ''});
   send(win, laptopList);
-  assert.deepStrictEqual(boxes(), ['m', 'http://typed/v1', '']);
+  assert.deepStrictEqual(boxes(win), ['m', 'http://typed/v1', '']);
   const sent = posted.slice(from).map(m => m.type);
   assert.ok(!sent.includes('saveMyModel'), 'nothing was saved unasked');
   assert.ok(!sent.includes('saveConfig'), "nor as this daemon's endpoint");
@@ -543,11 +552,11 @@ test("the changes typed into a custom-model edit wait for their machine when ano
   click(win, byId(win, 'settings-panel-close'));
   assert.ok(!byId(win, 'settings-panel').classList.contains('open'));
   send(win, laptopList);
-  click(win, byId(win, 'settings-row'));
-  assert.deepStrictEqual(boxes(), ['', '', 'none']);
+  openSettings(win);
+  assert.deepStrictEqual(boxes(win), ['', '', 'none']);
   send(win, {type: 'machineChanged', machine: ''});
   send(win, laptopList);
-  assert.deepStrictEqual(boxes(), ['m', 'http://typed/v1', '']);
+  assert.deepStrictEqual(boxes(win), ['m', 'http://typed/v1', '']);
 
   // A name typed before the list came stands, so the draft waits; the
   // edit begun over it is the newer one, and the one a move keeps.
@@ -555,13 +564,13 @@ test("the changes typed into a custom-model edit wait for their machine when ano
   send(win, {type: 'machineChanged', machine: ''});
   edit(win, 'cfg-custom-model-name', 'x');
   send(win, laptopList);
-  assert.deepStrictEqual(boxes(), ['x', '', 'none']);
+  assert.deepStrictEqual(boxes(win), ['x', '', 'none']);
   click(win, win.document.querySelector('.custom-model-edit-btn'));
   edit(win, 'cfg-custom-endpoint', 'http://newer/v1');
   send(win, {type: 'machineChanged', machine: 'gpu-box'});
   send(win, {type: 'machineChanged', machine: ''});
   send(win, laptopList);
-  assert.deepStrictEqual(boxes(), ['m', 'http://newer/v1', '']);
+  assert.deepStrictEqual(boxes(win), ['m', 'http://newer/v1', '']);
   assert.ok(!posted.slice(from).some(m => m.type === 'saveMyModel'));
 
   // An Add pressed before the list came sends its own model only: no
@@ -570,16 +579,107 @@ test("the changes typed into a custom-model edit wait for their machine when ano
   send(win, {type: 'machineChanged', machine: ''});
   edit(win, 'cfg-custom-model-name', 'new');
   click(win, byId(win, 'custom-model-add-btn'));
-  assert.deepStrictEqual(boxes(), ['', '', 'none']);
+  // The Add `x` begun in the boxes before the edit (a move parked it
+  // for this daemon) takes the boxes the sent one freed.
+  assert.deepStrictEqual(boxes(win), ['x', '', 'none']);
   send(win, {
     type: 'myModelsData',
     models: [model('http://old/v1'), {...model(''), name: 'new'}],
   });
-  assert.deepStrictEqual(boxes(), ['m', 'http://newer/v1', '']);
+  assert.deepStrictEqual(boxes(win), ['m', 'http://newer/v1', '']);
   assert.deepStrictEqual(
     ofType(posted.slice(from), 'saveMyModel').map(m => m.name),
     ['new'],
   );
+  win.close();
+});
+
+test("a save's refusal and an Add begun stay with their machine across a move", () => {
+  const {win, posted} = pickerPage();
+  openSettings(win);
+  send(win, {type: 'configData', config: {}, apiKeys: {}, machine: 'laptop'});
+  const mod = {name: 'mod', endpoint: 'http://old/v1', api_key: '', headers: ''};
+  const laptopList = {type: 'myModelsData', models: [mod]};
+  send(win, laptopList);
+
+  // Saved, then refused after the sheet moved: the draft is back on return.
+  click(win, win.document.querySelector('.custom-model-edit-btn'));
+  edit(win, 'cfg-custom-endpoint', 'http://new/v1');
+  click(win, byId(win, 'custom-model-save-btn'));
+  const saved = lastMsg(posted, 'saveMyModel');
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  send(win, {type: 'error', command: 'saveMyModel', generation: saved.generation,
+    text: 'could not write'});
+  send(win, {type: 'machineChanged', machine: ''});
+  send(win, laptopList);
+  assert.deepStrictEqual(boxes(win), ['mod', 'http://new/v1', ''],
+    'BUG: the refused draft was lost with the move');
+  click(win, byId(win, 'custom-model-cancel-btn'));
+
+  // An Add begun here is not gpu-box's: its name waits for this daemon.
+  edit(win, 'cfg-custom-model-name', 'laptop-draft');
+  edit(win, 'cfg-custom-endpoint', 'http://draft/v1');
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  assert.deepStrictEqual(boxes(win), ['', '', 'none'], 'BUG: the name went to gpu-box');
+  send(win, {type: 'myModelsData', forwarded: true, machine: 'gpu-box', models: []});
+  assert.deepStrictEqual(boxes(win), ['', '', 'none']);
+  send(win, {type: 'machineChanged', machine: ''});
+  send(win, laptopList);
+  assert.deepStrictEqual(boxes(win), ['laptop-draft', 'http://draft/v1', 'none']);
+  assert.deepStrictEqual(ofType(posted, 'saveMyModel').length, 1);
+  // The Add put back holds its boxes against a repaint of the settings
+  // until it is sent; then the settings repaint them again.
+  send(win, {type: 'configData', config: {custom_endpoint: 'http://other/v1'}, apiKeys: {}});
+  assert.deepStrictEqual(boxes(win), ['laptop-draft', 'http://draft/v1', 'none'],
+    'BUG: a repaint took the restored Add\u2019s endpoint');
+  // Nor does an edit of a listed model cancelled over it.
+  click(win, win.document.querySelector('.custom-model-edit-btn'));
+  click(win, byId(win, 'custom-model-cancel-btn'));
+  assert.deepStrictEqual(boxes(win), ['laptop-draft', 'http://draft/v1', 'none'],
+    'BUG: a cancelled edit gave the restored Add the settings\u2019 endpoint');
+  click(win, byId(win, 'custom-model-add-btn'));
+  assert.strictEqual(lastMsg(posted, 'saveMyModel').endpoint, 'http://draft/v1');
+  send(win, {type: 'configData', config: {custom_endpoint: 'http://other/v1'}, apiKeys: {}});
+  assert.strictEqual(byId(win, 'cfg-custom-endpoint').value, 'http://other/v1');
+  win.close();
+});
+
+test("a machine's list answers the saves parked with it while the sheet shows another", () => {
+  const {win, posted} = pickerPage();
+  openSettings(win);
+  send(win, {type: 'configData', config: {}, apiKeys: {}, machine: 'laptop'});
+  const mod = endpoint => ({name: 'mod', endpoint, api_key: '', headers: ''});
+  send(win, {type: 'myModelsData', models: [mod('http://old/v1')]});
+  click(win, win.document.querySelector('.custom-model-edit-btn'));
+  edit(win, 'cfg-custom-endpoint', 'http://a/v1');
+  click(win, byId(win, 'custom-model-save-btn'));
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  // This daemon's list holds the save as sent, then another surface's
+  // change of the model; the connection drops before the sheet is back.
+  send(win, {type: 'myModelsData', models: [mod('http://a/v1')]});
+  send(win, {type: 'myModelsData', models: [mod('http://b/v1')]});
+  send(win, {type: 'daemonStatus', connected: false});
+  send(win, {type: 'daemonStatus', connected: true});
+  send(win, {type: 'machineChanged', machine: ''});
+  send(win, {type: 'myModelsData', models: [mod('http://b/v1')]});
+  assert.deepStrictEqual(
+    [byId(win, 'cfg-custom-model-name').value, byId(win, 'custom-model-save-btn').style.display],
+    ['', 'none'], 'BUG: the landed save came back as a refused edit');
+  assert.strictEqual(ofType(posted, 'saveMyModel').length, 1);
+
+  // An edit never sent is no save: a list that happens to hold its
+  // values while the sheet is away answers nothing, and it comes back.
+  click(win, win.document.querySelector('.custom-model-edit-btn'));
+  edit(win, 'cfg-custom-endpoint', 'http://c/v1');
+  send(win, {type: 'machineChanged', machine: 'gpu-box'});
+  send(win, {type: 'myModelsData', models: [mod('http://c/v1')]});
+  send(win, {type: 'myModelsData', models: [mod('http://d/v1')]});
+  send(win, {type: 'machineChanged', machine: ''});
+  send(win, {type: 'myModelsData', models: [mod('http://d/v1')]});
+  assert.deepStrictEqual(
+    [byId(win, 'cfg-custom-model-name').value, byId(win, 'cfg-custom-endpoint').value],
+    ['mod', 'http://c/v1'], 'BUG: the unsent edit was taken for answered');
+  assert.strictEqual(ofType(posted, 'saveMyModel').length, 1);
   win.close();
 });
 
@@ -658,7 +758,7 @@ test("saving a machine's settings asks for its models again", () => {
       .filter(m => m.type === 'saveConfig' || m.type === 'getModels')
       .map(m => m.type + ':' + (m.machine || ''));
   pickMachine(win, 'gpu-box');
-  click(win, byId(win, 'settings-row'));
+  openSettings(win);
   send(win, {
     type: 'configData',
     forwarded: true,
@@ -673,7 +773,7 @@ test("saving a machine's settings asks for its models again", () => {
 
   // This daemon answers its own save with its list: nothing more.
   pickMachine(win, '');
-  click(win, byId(win, 'settings-row'));
+  openSettings(win);
   send(win, {type: 'configData', config: {max_budget: 3}, apiKeys: {}, machine: 'laptop'});
   edit(win, 'cfg-max-budget', '4');
   from = posted.length;
@@ -683,7 +783,7 @@ test("saving a machine's settings asks for its models again", () => {
   // A move saves the edit to the machine left behind; the picker shows
   // the new machine and asks for that one's list only.
   pickMachine(win, 'gpu-box');
-  click(win, byId(win, 'settings-row'));
+  openSettings(win);
   send(win, {
     type: 'configData',
     forwarded: true,
@@ -708,7 +808,7 @@ test("a machine's sheet shows and saves that machine's default model, among its 
       el => el.textContent.replace(/\u200e/g, ''),
     );
   pickMachine(win, 'gpu-box');
-  click(win, byId(win, 'settings-row'));
+  openSettings(win);
   // gpu-box has yet to tell its models: the button names none and its
   // list is empty.  The list that comes fills both.
   assert.strictEqual(field.dataset.value, '');
@@ -804,7 +904,7 @@ test("a file tab's settings and picker stay on the machine the file is on", () =
   win._testApi.switchToTab(file.id);
   assert.strictEqual(win._testApi.getActiveTabId(), file.id);
   assert.deepStrictEqual(machinesOf(posted, from, 'getModels'), [], 'no needless ask');
-  click(win, byId(win, 'settings-row'));
+  openSettings(win);
   assert.deepStrictEqual(machinesOf(posted, from, 'getConfig'), ['gpu-box']);
   assert.strictEqual(byId(win, 'settings-machine').textContent, 'Settings of gpu-box');
   win.close();

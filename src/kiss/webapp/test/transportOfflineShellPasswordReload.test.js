@@ -20,6 +20,7 @@ const {
   ok,
   fail,
 } = require('./transport_page_helpers');
+const {reloadCountingConsole} = require('./simplify2_harness');
 
 const KEY = 'sorcar-remote-pwd';
 const RELOADED_FLAG = 'sorcar-offline-reloaded';
@@ -28,12 +29,12 @@ const RELOADED_FLAG = 'sorcar-offline-reloaded';
  * A tab on the real shim, carrying the meta the service worker's cached
  * page has.  *storage* shares localStorage and sessionStorage with an
  * earlier tab, as a reload of the same tab keeps both.  *reloads* counts
- * ``window.location.reload()`` calls: jsdom cannot navigate and reports
- * each as a "Not implemented: navigation" jsdomError.
+ * ``window.location.reload()`` calls (see reloadCountingConsole).
  */
 function newTab(storage, reloads) {
-  const dom = newAuthDom('https://example.test/');
-  const {window} = dom;
+  const {window} = newAuthDom('https://example.test/', {
+    virtualConsole: reloadCountingConsole(reloads),
+  });
   const meta = window.document.createElement('meta');
   meta.setAttribute('name', 'kiss-offline-shell');
   meta.setAttribute('content', '1');
@@ -48,11 +49,6 @@ function newTab(storage, reloads) {
       configurable: true,
     });
   }
-  dom.virtualConsole.removeAllListeners('jsdomError');
-  dom.virtualConsole.on('jsdomError', err => {
-    if (/navigation/.test(String(err && err.message))) reloads.push(1);
-    else console.error(err);
-  });
   const sockets = [];
   installFakeWebSocket(window, sockets, {connecting: true});
   bootShim(window);
@@ -71,7 +67,7 @@ async function run() {
   cached.sockets[0].fireOpen();
   try {
     assert.deepStrictEqual(frames(cached.sockets[0]), [
-      {type: 'auth', password: '', parts: true},
+      {type: 'auth', password: '', parts: true, bundle: true, slices: true},
     ]);
     cached.sockets[0].fireMessage({type: 'auth_required'});
     await settle();
@@ -80,6 +76,8 @@ async function run() {
       type: 'auth',
       password: 'right',
       parts: true,
+      bundle: true,
+      slices: true,
     });
     assert.strictEqual(storage.local.getItem(KEY), null, 'still pending');
     cached.sockets[0].fireMessage({type: 'auth_ok'});
@@ -104,7 +102,7 @@ async function run() {
   reloaded.sockets[0].fireOpen();
   try {
     assert.deepStrictEqual(frames(reloaded.sockets[0]), [
-      {type: 'auth', password: 'right', parts: true},
+      {type: 'auth', password: 'right', parts: true, bundle: true, slices: true},
     ]);
     reloaded.sockets[0].fireMessage({type: 'auth_ok'});
     await settle();

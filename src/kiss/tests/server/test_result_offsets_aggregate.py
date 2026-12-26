@@ -18,27 +18,7 @@ print, and inspects the broadcast event.
 
 from __future__ import annotations
 
-import threading
-
-from kiss.server.json_printer import JsonPrinter
-
-
-class _CapturePrinter(JsonPrinter):
-    """Browser printer that records all broadcast events."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict] = []
-        self._ev_lock = threading.Lock()
-
-    def broadcast(self, event: dict) -> None:
-        event = self._inject_task_id(event)
-        with self._ev_lock:
-            self.events.append(event)
-
-
-def _result_events(printer: _CapturePrinter) -> list[dict]:
-    return [e for e in printer.events if e.get("type") == "result"]
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
 
 
 def test_result_panel_adds_budget_offset_from_subagents() -> None:
@@ -49,8 +29,7 @@ def test_result_panel_adds_budget_offset_from_subagents() -> None:
     0.0615, 0.0721, 0.0636 (sum = 0.1972) plus an executor cost of
     0.1058 should yield a displayed total of $0.3030.
     """
-    printer = _CapturePrinter()
-    printer._thread_local.task_id = "parent-tab"
+    printer = CapturePrinter()
     printer.budget_offset = 0.0615 + 0.0721 + 0.0636
     printer.tokens_offset = 12_345
     printer.steps_offset = 30
@@ -63,7 +42,7 @@ def test_result_panel_adds_budget_offset_from_subagents() -> None:
         step_count=7,
     )
 
-    results = _result_events(printer)
+    results = printer.events_of_type("result")
     assert len(results) == 1, results
     event = results[0]
 
@@ -82,8 +61,7 @@ def test_result_panel_with_no_offsets_unchanged() -> None:
 
     Guards the fix against double-counting when no sub-agents ran.
     """
-    printer = _CapturePrinter()
-    printer._thread_local.task_id = "solo-tab"
+    printer = CapturePrinter()
 
     printer.print(
         "summary: ok\nsuccess: true\n",
@@ -93,7 +71,7 @@ def test_result_panel_with_no_offsets_unchanged() -> None:
         step_count=3,
     )
 
-    results = _result_events(printer)
+    results = printer.events_of_type("result")
     assert len(results) == 1
     event = results[0]
     assert event["cost"] == "$0.0500"
@@ -103,8 +81,7 @@ def test_result_panel_with_no_offsets_unchanged() -> None:
 
 def test_result_panel_handles_na_cost() -> None:
     """``cost="N/A"`` must be left alone even when offsets are set."""
-    printer = _CapturePrinter()
-    printer._thread_local.task_id = "na-tab"
+    printer = CapturePrinter()
     printer.budget_offset = 0.20
     printer.tokens_offset = 100
     printer.steps_offset = 4
@@ -117,7 +94,7 @@ def test_result_panel_handles_na_cost() -> None:
         step_count=1,
     )
 
-    results = _result_events(printer)
+    results = printer.events_of_type("result")
     event = results[0]
     assert event["cost"] == "N/A"
     assert event["total_tokens"] == 110

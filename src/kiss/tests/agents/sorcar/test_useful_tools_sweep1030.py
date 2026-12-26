@@ -26,19 +26,24 @@ test_run_commands_parallel.py).
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
-import subprocess
+import shlex
+import sys
 import time
 import tracemalloc
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar.edit_guards import HEREDOC_VERDICT
-from kiss.agents.sorcar.useful_tools import SPILL_DIR, UsefulTools, sleep_guard
+from kiss.agents.sorcar.useful_tools import SPILL_DIR, UsefulTools, _log_matches, sleep_guard
+from kiss.core.processes import kill_env_marked
 from kiss.tests.conftest import posix_only
 
 pytestmark = posix_only("the host Bash tool runs bash")
@@ -57,7 +62,8 @@ def _spill_of(out: str, scratch: Path) -> tuple[int, Path]:
 
     The file is named by its absolute path and is in ``tool-out/`` of *scratch*.
     """
-    match = re.search(r"full output \((\d+) chars\) in (/[^\]\s]+)\]", out)
+    # Captured up to the closing marker: a temp root may contain spaces.
+    match = re.search(r"full output \((\d+) chars\) in (/.+?)\]", out)
     assert match is not None, out[:500]
     spill = Path(match[2])
     assert spill.parent == scratch / SPILL_DIR, spill
@@ -171,35 +177,42 @@ def test_bash_refuses_a_minute_sleep_without_running_it(tmp_path: Path) -> None:
     assert tools.Bash("echo '(sleep 60)'", "text") == "(sleep 60)\n"
 
 
-def _job_id(started: str) -> str:
-    assert started.startswith("Started background job "), started
-    return started.split()[3]
+def test_the_log_scan_reads_a_bounded_tail_of_a_big_log(tmp_path: Path) -> None:
+    """F8: the matcher's once-a-second scan of a 64 MB log does not read all of it.
+
+    The scan (:func:`_log_matches`, run by the matcher's worker process
+    in a real wait) is measured here, in the process that runs it: a
+    match in the log's tail is found, the log's start is not searched.
+    """
+    log = tmp_path / "job.log"
+    with log.open("wb") as file:
+        file.write(b"START\n")
+        file.truncate(64_000_000)  # a sparse run of NULs
+        file.seek(0, os.SEEK_END)
+        file.write(b"\nREADY\n")
+    found, peak = _traced_peak(_log_matches, log, re.compile("READY"))
+    assert found and peak < 40_000_000, peak
+    found, peak = _traced_peak(_log_matches, log, re.compile("START"))
+    assert not found and peak < 40_000_000, peak
 
 
-def test_wait_until_reads_a_bounded_tail_of_a_big_log(tmp_path: Path) -> None:
-    """F8: the once-a-second scan of a 64 MB log does not read all of it."""
-    tools = UsefulTools(work_dir=str(tmp_path))
-    job = _job_id(tools.Bash(
-        "head -c 64000000 /dev/zero; echo; echo READY; sleep 20", "job", background=True))
-    tracemalloc.start()
+def _traced_peak(call: Callable[..., Any], *args: object, **kwargs: object) -> tuple:
+    """Return ``call(*args, **kwargs)`` and how far the traced peak grew over what was held.
+
+    A session already tracing (``-X tracemalloc``) keeps its own peak out of
+    the figure, and goes on tracing.
+    """
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
     try:
-        report = tools.bash_job(job, action="wait", until="READY", timeout_seconds=30)
-        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.reset_peak()
+        held = tracemalloc.get_traced_memory()[0]
+        result = call(*args, **kwargs)
+        return result, tracemalloc.get_traced_memory()[1] - held
     finally:
-        tracemalloc.stop()
-        tools.bash_job(job, action="kill")
-    assert "running (pid" in report and "READY" in report, report[-300:]
-    assert peak < 40_000_000, peak
-
-
-def _traced_peak(tools: UsefulTools, method: str, *args: object, **kwargs: object) -> tuple:
-    """Call ``tools.<method>(*args, **kwargs)``; return its result and the traced memory peak."""
-    tracemalloc.start()
-    try:
-        result = getattr(tools, method)(*args, **kwargs)
-        return result, tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
+        if not tracing:
+            tracemalloc.stop()
 
 
 _FLOOD = 64_000_000
@@ -216,7 +229,7 @@ def test_a_huge_foreground_output_is_held_in_bounded_memory(tmp_path: Path, floo
     """F14: memory stays bounded, the result keeps head and tail, the spill file has it all."""
     scratch = tmp_path / "scratch"
     tools = UsefulTools(work_dir=str(tmp_path), scratch_dir=str(scratch))
-    out, peak = _traced_peak(tools, "Bash", f"echo FIRST; {flood}; echo; echo LAST", "flood",
+    out, peak = _traced_peak(tools.Bash, f"echo FIRST; {flood}; echo; echo LAST", "flood",
                              timeout_seconds=120)
     assert peak < 48_000_000, peak
     size, spill = _spill_of(out, scratch)
@@ -231,7 +244,7 @@ def test_a_huge_parallel_output_is_held_in_bounded_memory(tmp_path: Path) -> Non
     """F14: a run_commands_parallel command too; the report still counts what it cut."""
     tools = UsefulTools(work_dir=str(tmp_path))
     command = f"echo FIRST; head -c {_FLOOD} /dev/zero | tr '\\0' x; echo; echo LAST"
-    report, peak = _traced_peak(tools, "run_commands_parallel", json.dumps([command]),
+    report, peak = _traced_peak(tools.run_commands_parallel, json.dumps([command]),
                                 max_output_chars=1000)
     assert peak < 48_000_000, peak
     assert report.startswith("1 commands: 1 succeeded"), report[:300]
@@ -247,7 +260,7 @@ def test_a_huge_output_of_a_command_that_finishes_before_its_deadline(tmp_path: 
     scratch = tmp_path / "scratch"
     tools = UsefulTools(work_dir=str(tmp_path), scratch_dir=str(scratch))
     out, peak = _traced_peak(
-        tools, "Bash", f"echo FIRST; head -c {_FLOOD} /dev/zero | tr '\\0' x; echo; echo LAST",
+        tools.Bash, f"echo FIRST; head -c {_FLOOD} /dev/zero | tr '\\0' x; echo; echo LAST",
         "flood", timeout_seconds=120, on_timeout="background",
     )
     assert peak < 48_000_000, peak
@@ -313,9 +326,9 @@ def test_a_spill_file_that_cannot_be_written_is_not_named(tmp_path: Path, lines:
     assert "[truncated" in out and "tool-out" not in out, out
 
 
-def _slow_sink(piece: str) -> None:
-    """A ``stream_callback`` that takes 10 ms per piece of output."""
-    del piece
+def _slow_sink(received: list[str], piece: str) -> None:
+    """A ``stream_callback`` that notes each piece of output in *received*, taking 10 ms."""
+    received.append(piece)
     time.sleep(0.01)
 
 
@@ -329,16 +342,20 @@ def test_a_flood_read_slower_than_it_is_written_is_held_in_bounded_memory(
     drain, as before; the queue between the reader thread and the slow
     stream callback used to grow by millions of lines meanwhile.
     """
-    tag = f"flood-{uuid.uuid4().hex}"
-    flooder = f"python3 -c 'import itertools; [print(i) for i in itertools.count()]' {tag}"
-    tools = UsefulTools(work_dir=str(tmp_path), stream_callback=_slow_sink)
+    mark = f"KISS_TEST_FLOOD={uuid.uuid4().hex}"
+    flooder = f"{mark} {shlex.quote(sys.executable)} -c 'while True: print(1)'"
+    received: list[str] = []
+    tools = UsefulTools(
+        work_dir=str(tmp_path), stream_callback=functools.partial(_slow_sink, received)
+    )
     started = time.monotonic()
     try:
         out, peak = _traced_peak(
-            tools, "Bash", f"({flooder} &); echo started", "flood", timeout_seconds=1,
+            tools.Bash, f"({flooder} &); echo started", "flood", timeout_seconds=1,
         )
     finally:
-        subprocess.run(["pkill", "-f", tag], check=False)
+        kill_env_marked(mark)  # the flooder carries *mark* in its environment
     assert time.monotonic() - started < 20
     assert peak < 48_000_000, peak
     assert "started\n" in out, out[-300:]
+    assert sum(piece.count("1") for piece in received) >= 20, received[:5]

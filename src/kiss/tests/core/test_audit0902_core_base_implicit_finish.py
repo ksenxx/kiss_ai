@@ -17,40 +17,25 @@ unconditionally, which
   (``RelentlessAgent``, ``agents/kiss.py``).
 
 Every test runs a real ``KISSAgent`` against a local OpenAI-compatible
-HTTP server; nothing is mocked.
+HTTP server; nothing is mocked.  The structured ``finish`` contract of the
+text-only net is tested in :mod:`test_audit0902_fix_core_implicit_finish`,
+whose server and runner these tests share.
 """
 
 from __future__ import annotations
 
 import json
-import threading
-from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
-
-import yaml
 
 from kiss.core.kiss_agent import MAX_CONSECUTIVE_NO_TOOL_CALLS, KISSAgent
 from kiss.core.tool_verdict import ALLOW, Verdict, refuse
-from kiss.core.utils import finish as structured_finish
-
-_USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
-
-
-def _text_response(text: str) -> dict[str, Any]:
-    """OpenAI-compatible response with text only, no tool calls."""
-    return {
-        "id": "chatcmpl-test",
-        "object": "chat.completion",
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": _USAGE,
-    }
+from kiss.tests.core.test_audit0902_fix_core_implicit_finish import (
+    _USAGE,
+    _run,
+    _serve,
+    _text_per_turn,
+    _text_response,
+)
 
 
 def _finish_call_response(result: str) -> dict[str, Any]:
@@ -82,50 +67,16 @@ def _finish_call_response(result: str) -> dict[str, Any]:
     }
 
 
-def _serve(respond: Callable[[int, dict[str, Any]], dict[str, Any]]) -> HTTPServer:
-    """Start a local chat-completions server; ``respond(turn, request)`` builds each reply."""
-    turn_counter = [0]
-
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            content_length = int(self.headers.get("Content-Length", 0))
-            request = json.loads(self.rfile.read(content_length)) if content_length else {}
-            body = json.dumps(respond(turn_counter[0], request)).encode()
-            turn_counter[0] += 1
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+def _all_done(turn: int, request: dict[str, Any]) -> dict[str, Any]:
+    """Scripted reply: ``All done.`` as plain text on every turn."""
+    del turn, request
+    return _text_response("All done.")
 
 
-def _run(
-    server: HTTPServer,
-    agent: KISSAgent,
-    tools: list[Callable[..., Any]] | None = None,
-    tool_call_hook: Callable[[str, dict[str, Any]], Verdict] | None = None,
-) -> str:
-    """Run *agent* against the local server and return its result."""
-    return agent.run(
-        model_name="gpt-4o-mini",
-        prompt_template="Report the status.",
-        tools=tools,
-        max_steps=12,
-        max_budget=5.0,
-        verbose=False,
-        model_config={
-            "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
-            "api_key": "sk-test",
-        },
-        tool_call_hook=tool_call_hook,
-    )
+def _plain_answer(turn: int, request: dict[str, Any]) -> dict[str, Any]:
+    """Scripted reply: ``Plain answer.`` as plain text on every turn."""
+    del turn, request
+    return _text_response("Plain answer.")
 
 
 class _PendingMessageSimulator:
@@ -182,38 +133,32 @@ class TestTextOnlyImplicitFinishHonoursGuard:
                 seen_followup_turn[0] = turn
             return _text_response(f"Status report turn {turn}.")
 
-        server = _serve(respond)
-        try:
-            agent = KISSAgent("audit-text-only-guard")
-            agent.pre_step_hook = sim.pre_step
-            agent.tool_call_guard = sim.guard
+        agent = KISSAgent("audit-text-only-guard")
+        agent.pre_step_hook = sim.pre_step
+        agent.tool_call_guard = sim.guard
+        with _serve(respond) as server:
             result = _run(server, agent)
-            assert sim.drained == ["also check the lint"], (
-                "the queued follow-up was never drained: the text-only implicit "
-                "finish returned before the pre-step hook could run"
-            )
-            assert seen_followup_turn[0] >= 0, "the model never saw the follow-up"
-            assert "finish" in sim.guard_calls, "the guard was never consulted"
-            assert result.startswith("Status report turn")
-            assert agent.step_count > MAX_CONSECUTIVE_NO_TOOL_CALLS
-        finally:
-            server.shutdown()
+        assert sim.drained == ["also check the lint"], (
+            "the queued follow-up was never drained: the text-only implicit "
+            "finish returned before the pre-step hook could run"
+        )
+        assert seen_followup_turn[0] >= 0, "the model never saw the follow-up"
+        assert "finish" in sim.guard_calls, "the guard was never consulted"
+        assert result.startswith("Status report turn")
+        assert agent.step_count > MAX_CONSECUTIVE_NO_TOOL_CALLS
 
     def test_guard_allows_text_only_finish_when_nothing_pending(self) -> None:
         """With an installed guard but nothing queued, the text-only net
         still finishes after ``MAX_CONSECUTIVE_NO_TOOL_CALLS`` turns."""
         sim = _PendingMessageSimulator()
-        server = _serve(lambda turn, request: _text_response("All done."))
-        try:
-            agent = KISSAgent("audit-text-only-guard-clear")
-            agent.pre_step_hook = sim.pre_step
-            agent.tool_call_guard = sim.guard
+        agent = KISSAgent("audit-text-only-guard-clear")
+        agent.pre_step_hook = sim.pre_step
+        agent.tool_call_guard = sim.guard
+        with _serve(_all_done) as server:
             result = _run(server, agent)
-            assert result == "All done."
-            assert agent.step_count == MAX_CONSECUTIVE_NO_TOOL_CALLS
-            assert sim.guard_calls == ["finish"]
-        finally:
-            server.shutdown()
+        assert result == "All done."
+        assert agent.step_count == MAX_CONSECUTIVE_NO_TOOL_CALLS
+        assert sim.guard_calls == ["finish"]
 
     def test_tool_call_hook_can_veto_text_only_finish(self) -> None:
         """A ``tool_call_hook`` refusing ``finish`` suppresses the text-only
@@ -226,15 +171,12 @@ class TestTextOnlyImplicitFinishHonoursGuard:
             hook_calls.append((name, args))
             return next(verdicts)
 
-        server = _serve(lambda turn, request: _text_response(f"Text {turn}."))
-        try:
-            agent = KISSAgent("audit-text-only-hook")
+        agent = KISSAgent("audit-text-only-hook")
+        with _serve(_text_per_turn) as server:
             result = _run(server, agent, tool_call_hook=hook)
-            assert hook_calls == [("finish", {}), ("finish", {})]
-            assert result == "Text 2."
-            assert agent.step_count == MAX_CONSECUTIVE_NO_TOOL_CALLS + 1
-        finally:
-            server.shutdown()
+        assert hook_calls == [("finish", {}), ("finish", {})]
+        assert result == "Text 2."
+        assert agent.step_count == MAX_CONSECUTIVE_NO_TOOL_CALLS + 1
 
     def test_vetoed_text_only_finish_still_ends_on_real_finish(self) -> None:
         """A blocked text-only net must not swallow a later real ``finish``
@@ -252,51 +194,20 @@ class TestTextOnlyImplicitFinishHonoursGuard:
                 return _text_response("Working...")
             return _finish_call_response("REAL_FINISH")
 
-        server = _serve(respond)
-        try:
-            agent = KISSAgent("audit-text-only-then-finish")
-            agent.tool_call_guard = guard
+        agent = KISSAgent("audit-text-only-then-finish")
+        agent.tool_call_guard = guard
+        with _serve(respond) as server:
             result = _run(server, agent)
-            assert result == "REAL_FINISH"
-            assert agent.step_count == 3
-        finally:
-            server.shutdown()
+        assert result == "REAL_FINISH"
+        assert agent.step_count == 3
 
 
 class TestTextOnlyImplicitFinishContract:
     """The text-only net must return the registered ``finish`` tool's contract."""
 
-    def test_structured_finish_contract_preserved(self) -> None:
-        """With the production structured ``utils.finish`` registered (as
-        RelentlessAgent does), a text-only implicit finish must produce
-        that tool's YAML — never raw text that ``yaml.safe_load`` turns
-        into a string and downstream code indexes as a dict.  The outcome
-        is TERMINAL (``success=True, is_continue=False``): the text is the
-        answer, and RelentlessAgent must not resume the session (review #1
-        fix round; see ``test_audit0902_fix_core_implicit_finish.py``)."""
-        server = _serve(
-            lambda turn, request: _text_response("The build is green; nothing else to do.")
-        )
-        try:
-            agent = KISSAgent("audit-text-only-contract")
-            result = _run(server, agent, tools=[structured_finish])
-            payload = yaml.safe_load(result)
-            assert isinstance(payload, dict), (
-                f"Text-only implicit finish broke the structured finish contract: {result!r}"
-            )
-            assert payload["success"] is True
-            assert payload["is_continue"] is False
-            assert "without calling finish" in payload["summary"]
-            assert "build is green" in payload["summary"]
-        finally:
-            server.shutdown()
-
     def test_plain_finish_contract_returns_text(self) -> None:
         """With the built-in plain ``finish(result)`` the text itself is the
         result (unchanged behaviour)."""
-        server = _serve(lambda turn, request: _text_response("Plain answer."))
-        try:
-            agent = KISSAgent("audit-text-only-plain")
+        agent = KISSAgent("audit-text-only-plain")
+        with _serve(_plain_answer) as server:
             assert _run(server, agent) == "Plain answer."
-        finally:
-            server.shutdown()

@@ -35,36 +35,12 @@ from pathlib import Path
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, _git
 from kiss.agents.sorcar.useful_tools import _popen_kwargs
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 
 def _make_repo(path: Path) -> Path:
-    """Create a real git repo on branch ``main`` with one commit."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "test@test.com"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "Test"],
-        capture_output=True,
-        check=True,
-    )
-    (path / "f.txt").write_text("original\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
+    """Create a real git repo on branch ``main`` with ``f.txt`` committed."""
+    return make_repo(path, {"f.txt": "original\n"})
 
 
 def _extract_fix_block(message: str) -> list[str]:

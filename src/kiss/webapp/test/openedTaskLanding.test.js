@@ -154,9 +154,11 @@ function assertLandedOnTaskPanel(O, label) {
     0,
     label + ': the task panel sits at the top of the viewport',
   );
-  const result = O.querySelector('.rc');
+  // The task's own result (a neighbour's is in its container).
+  const result = O.querySelector(':scope > .rc');
   assert.ok(result, label + ': the result panel is rendered');
   const rect = result.getBoundingClientRect();
+  assert.ok(rect.height > 0, label + ': the result has a height');
   assert.ok(
     rect.top < VIEW_H && rect.top >= 0,
     label + ': the result starts inside the viewport (top ' + rect.top + ')',
@@ -476,6 +478,37 @@ function testNewTaskDropsThePendingRequest() {
 }
 
 // --------------------------------------------------------------------
+// A fetch of a chat that named no task has no task to list as
+// superseded when a history click asks for another one: its answer,
+// an empty replay that names no task either, is shown rather than
+// dropped as a superseded task's, and the task asked for last still
+// lands afresh.
+function testTasklessRequestSupersedesNoTask() {
+  const {win, posted, tabId, O} = setupPage();
+  replay(win, tabId, '42', 'Own task');
+  twoTabs(win);
+  send(win, {type: 'replay_deferred', tabId, chatId: 'chat-1'});
+  clickTab(win, tabId);
+  let asked = ofType(posted, 'resumeSession');
+  assert.ok(!('taskId' in asked[asked.length - 1]), 'the chat, no task');
+  clickHistoryRow(win, 43, 'Newer task');
+  asked = ofType(posted, 'resumeSession');
+  assert.strictEqual(String(asked[asked.length - 1].taskId), '43');
+  assert.ok(O.querySelector('.rc'), "the own task's result is still shown");
+  send(win, {type: 'task_events', tabId, chat_id: 'chat-1', events: []});
+  assert.strictEqual(
+    O.querySelector('.rc'),
+    null,
+    'the answer that names no task replaced the transcript',
+  );
+  replay(win, tabId, '43', 'Newer task');
+  assertLandedOnTaskPanel(O, 'requested replay after a taskless one');
+  assert.strictEqual(O.scrollTop, 0, 'the new task panel is the first row');
+  win.close();
+  console.log('  ok - a taskless request supersedes no task');
+}
+
+// --------------------------------------------------------------------
 // A tab that saw its task's running:true, lost its connection and
 // missed the task's end reconnects with a stale running flag.  The
 // daemon's reconnect replay of the finished task now settles the flag
@@ -558,9 +591,11 @@ function testDeferredReconnectResendsRunningToBackgroundTab() {
     chat_id: 'chat-1',
     task_id: '43',
     task: 'Started while away',
-    events: finishedEvents().slice(0, 4),
+    // Taller than the viewport, so landing at the top differs from the end.
+    events: [...finishedEvents().slice(0, 4), ...finishedEvents().slice(0, 4)],
   });
   assert.ok(isRunning(win, tabId), 'the replay keeps the tab running');
+  assert.ok(bottomOf(O) > 0, 'the transcript is longer than the viewport');
   assert.strictEqual(
     O.scrollTop,
     bottomOf(O),
@@ -578,6 +613,7 @@ testHistoryClickOnSplicedTaskLandsOnIt();
 testRequestedReplayLandsAfresh();
 testUnrelatedReplayKeepsTheRequestPending();
 testNewTaskDropsThePendingRequest();
+testTasklessRequestSupersedesNoTask();
 testFinishedReplayLandsOnTaskPanel();
 testRunningReplayLandsAtEnd();
 testSwitchToFinishedTabLandsOnOwnTaskPanel();

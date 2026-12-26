@@ -36,6 +36,7 @@ from websockets.sync.client import ClientConnection
 
 from kiss.agents.sorcar import local_endpoint
 from kiss.agents.sorcar.machines import REQUEST_TIMEOUT, Machine, MachineError, link_for
+from kiss.core.processes import run_process_group
 
 REBOOT_COMMAND_ENV = "KISS_REBOOT_COMMAND"
 """The environment variable naming the command to run in place of the platform's.
@@ -66,7 +67,7 @@ back: a failure said any later would leave the page at "is rebooting".
 """
 TWO_MACHINES = (
     "{name} is the name of this machine and of a registered one: "
-    "rename the registered one, then reboot the machine you mean"
+    "neither machine was rebooted"
 )
 """Why a reboot by a name that this machine and a registered machine share restarts neither."""
 UNKNOWN_ACTION = "unknown action 'reboot'"
@@ -107,7 +108,10 @@ def run_commands(commands: list[list[str]], timeout: float) -> str:
 
     A command that failed is followed by the next.  One that did not
     end within *timeout* is the last: what it asked for may have been
-    taken, and the next would ask for it a second time.
+    taken, and the next would ask for it a second time.  It is ended
+    with every process it started (:func:`run_process_group`): the
+    command of a wrapper restarts nothing after its failure was said,
+    and none of them keeps this thread at the pipes it wrote to.
 
     Args:
         commands: The commands, each as its arguments.
@@ -123,10 +127,7 @@ def run_commands(commands: list[list[str]], timeout: float) -> str:
     errors: list[str] = []
     for argv in commands:
         try:
-            done = subprocess.run(
-                argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                errors="replace", timeout=timeout, check=False,
-            )
+            done = run_process_group(argv, timeout)
         except subprocess.TimeoutExpired:
             errors.append(f"{shlex.join(argv)} did not end within {timeout:g}s")
             break
@@ -162,14 +163,16 @@ def reboot(timeout: float = REBOOT_COMMAND_TIMEOUT_SECONDS) -> str:
 
 
 def reboot_registered_machine(
-    machine: Machine, wanted: Callable[[], bool],
+    machine: Machine, wanted: Callable[[], bool], asker: dict[str, Any],
 ) -> Iterator[tuple[str, str]]:
     """Ask the daemon of the registered *machine* to restart its machine; yield what to answer.
 
     The request travels over a connection of its own (the socket the
     link's requests share hands out one reply per command, and the
-    machine answers twice), as the owner's: this daemon lets only its
-    owner ask.  Blocking: every step runs on a worker thread.
+    machine answers twice) and names who asks, as every command this
+    daemon forwards does: the machine restarts for its own owner and
+    refuses everybody else, the owner of this daemon among them.
+    Blocking: every step runs on a worker thread.
 
     Args:
         machine: The registered machine.
@@ -180,6 +183,8 @@ def reboot_registered_machine(
             has left is not taken back: one who hangs up between it
             and the machine's answer is not told, and the machine
             restarts.
+        asker: Whose request it is, as this daemon stamped the command
+            that asked: its ``user`` and ``isOwner``.
 
     Yields:
         ``(error, info)`` for the page that asked, twice at most.
@@ -196,22 +201,24 @@ def reboot_registered_machine(
         return
     try:
         if wanted():
-            yield from _reboot_answers(ws, machine.name)
+            yield from _reboot_answers(ws, machine.name, asker)
     except (ConnectionClosed, OSError) as exc:
         yield f"{machine.name}: the connection is lost: {exc}", ""
     finally:
         ws.close()
 
 
-def _reboot_answers(ws: ClientConnection, name: str) -> Iterator[tuple[str, str]]:
-    """Ask for the reboot over *ws* and yield as :func:`reboot_registered_machine` does.
+def _reboot_answers(
+    ws: ClientConnection, name: str, asker: dict[str, Any],
+) -> Iterator[tuple[str, str]]:
+    """Ask for the reboot over *ws* for *asker* and yield as :func:`reboot_registered_machine` does.
 
     Raises:
         ConnectionClosed, OSError: The connection ended before the
             machine's first answer.
     """
     joiner = local_endpoint.FrameJoiner()
-    ask = {"type": "machineAction", "action": "reboot", "name": ""}
+    ask = {**asker, "type": "machineAction", "action": "reboot", "name": ""}
     local_endpoint.send(ws, json.dumps(ask), timeout=REQUEST_TIMEOUT)
     first = _next_answer(ws, joiner, REQUEST_TIMEOUT)
     error = str(first.get("error") or "") if first else "it did not answer"

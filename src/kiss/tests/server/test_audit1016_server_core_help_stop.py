@@ -33,145 +33,61 @@ run that survives the stop still fails without touching a model.
 
 from __future__ import annotations
 
-import asyncio
-import json
 import os
-import tempfile
-import textwrap
 import threading
-import time
 from pathlib import Path
-from typing import Any
-from unittest import TestCase
 
-from websockets.exceptions import ConnectionClosed
-
-from kiss.agents.sorcar import local_endpoint, persistence, sea_commands
+from kiss.agents.sorcar import persistence, sea_commands
 from kiss.core.config import kiss_home
 from kiss.server import agent_state
-from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.parallel_agent_harness import (
+    LocalDaemonTestCase,
+    LocalJsonClient,
+    blocking_sea_script,
+    join_workers,
+    parked_worker,
+)
 
 _STOP_LABEL = "Task stopped by user"
 
-_BLOCKING_DESCRIPTION = textwrap.dedent(
-    """
-    import pathlib
-    import time
 
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def description(self):
-            \"\"\"Block until interrupted; raise if released or timed out.\"\"\"
-            (_DIR / "entered").write_text("1", encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release").exists():
-                    raise RuntimeError("released before the stop landed")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the stop")
-    """
-)
-
-
-class _LocalClient:
-    """JSON client of the server's local endpoint, reading on a thread."""
-
-    def __init__(self, endpoint_file: Path) -> None:
-        self.ws = local_endpoint.connect(endpoint_file)
-        self.events: list[dict[str, Any]] = []
-        self._cond = threading.Condition()
-        threading.Thread(target=self._reader, daemon=True).start()
-
-    def _reader(self) -> None:
-        while True:
-            try:
-                message = self.ws.recv()
-            except (ConnectionClosed, OSError):
-                return
-            with self._cond:
-                self.events.append(json.loads(message))
-                self._cond.notify_all()
-
-    def send(self, cmd: dict[str, Any]) -> None:
-        self.ws.send(json.dumps(cmd))
-
-    def wait_for(
-        self, event_type: str, tab_id: str, timeout: float = 30.0, **fields: Any,
-    ) -> dict[str, Any]:
-        """Return the first *event_type* event for *tab_id* matching *fields*."""
-        deadline = time.monotonic() + timeout
-        with self._cond:
-            while True:
-                for ev in self.events:
-                    if (
-                        ev.get("type") == event_type
-                        and ev.get("tabId") == tab_id
-                        and all(ev.get(k) == v for k, v in fields.items())
-                    ):
-                        return ev
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError(
-                        f"no {event_type!r} for {tab_id!r}; got "
-                        f"{[e.get('type') for e in self.events]}",
-                    )
-                self._cond.wait(remaining)
-
-    def close(self) -> None:
-        self.ws.close()
-
-
-class TestStopDuringHelp(TestCase):
+class TestStopDuringHelp(LocalDaemonTestCase):
     """A stop swallowed by the help loader is still a user stop."""
+
+    home_prefix = "kiss-audit1016-help-"
 
     def setUp(self) -> None:
         os.environ.setdefault("KISS_WORKDIR", "/tmp")
         agent_state.agent_states.clear()
-        self.tmp = Path(tempfile.mkdtemp(prefix="kiss-audit1016-help-"))
-        self.work_dir = self.tmp / "wd"
-        self.work_dir.mkdir()
+        super().setUp()
+        self.tmp = Path(self.tmpdir)
+        self.work_dir = Path(self.repo)
         sea = self.tmp / "seas" / "slowhelp" / "slowhelp_sea.py"
         sea.parent.mkdir(parents=True)
-        sea.write_text(_BLOCKING_DESCRIPTION, encoding="utf-8")
+        sea.write_text(
+            blocking_sea_script(
+                "description(self)",
+                on_release='raise RuntimeError("released before the stop landed")',
+            ),
+            encoding="utf-8",
+        )
         self.sea_dir = sea.parent
-        home = kiss_home()
-        home.mkdir(parents=True, exist_ok=True)
-        seas_md = home / "SEAS.md"
-        seas_md.write_text(str(self.tmp / "seas") + "\n", encoding="utf-8")
+        # SEAS.md lands in the isolated KISS_HOME, never the session's.
+        (kiss_home() / "SEAS.md").write_text(str(self.tmp / "seas") + "\n", encoding="utf-8")
+        reset_sea_registry()
         self.addCleanup(reset_sea_registry)
-        self.addCleanup(seas_md.unlink)
         sea_commands.refresh_registry()
         assert sea_commands.get_command("slowhelp") == sea.resolve()
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
-        self.remote = RemoteAccessServer(
-            local_endpoint_file=self.tmp / "sorcar-local.json",
-            work_dir=str(self.work_dir),
-        )
-        asyncio.run_coroutine_threadsafe(
-            self.remote.start_private_async(), self.loop,
-        ).result(timeout=30)
-        self.client = _LocalClient(self.tmp / "sorcar-local.json")
-
-    def tearDown(self) -> None:
-        (self.sea_dir / "release").write_text("1", encoding="utf-8")
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        self.client.close()
-        asyncio.run_coroutine_threadsafe(
-            self.remote.stop_async(), self.loop,
-        ).result(timeout=60)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        agent_state.agent_states.clear()
+        # Cleanups run last-first: close the client, release the gate,
+        # join the pinned workers, then the daemon's own cleanups.
+        self.start_daemon()
+        self.workers: list[threading.Thread] = []
+        self.addCleanup(join_workers, self.workers)
+        self.addCleanup((self.sea_dir / "release").write_text, "1", encoding="utf-8")
+        self.client = LocalJsonClient(self.endpoint_file)
+        self.addCleanup(self.client.close)
 
     def _run_and_stop(self, prompt: str, tab_id: str) -> None:
         """Send a real ``run`` of *prompt*, park it in ``description()``, stop it."""
@@ -187,11 +103,8 @@ class TestStopDuringHelp(TestCase):
             "autoCommit": False,
         })
         entered = self.sea_dir / "entered"
-        deadline = time.monotonic() + 30
-        while not entered.exists():
-            if time.monotonic() > deadline:
-                raise AssertionError("description() never ran")
-            time.sleep(0.02)
+        self.assertTrue(wait_for(entered.exists), "description() never ran")
+        self.workers.append(parked_worker(tab_id))
         self.client.send({"type": "stop", "tabId": tab_id, "taskId": run_token})
         ack = self.client.wait_for("stop_ack", tab_id)
         self.assertTrue(ack["accepted"])

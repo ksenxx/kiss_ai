@@ -20,12 +20,9 @@ the run can still be opened and replayed in the chat page.  When a
 recording printer already persisted the full event stream, the
 synthesis is skipped so events are never duplicated.
 
-The tests drive the REAL ``ChatSorcarAgent.run`` code path against a
-real temp-dir SQLite database.  The model invocation is avoided purely
-through inheritance (MRO): the offline agent multiply-inherits from
-``ChatSorcarAgent`` and a ``SorcarAgent`` subclass whose ``run`` returns
-a canned result, so ``ChatSorcarAgent.run``'s ``super().run()`` resolves
-to the canned implementation — no mocks, patches, or monkeypatching.
+The tests drive the REAL ``ChatSorcarAgent.run`` against a real temp-dir
+SQLite database and the local scripted model server, whose model calls
+the real ``finish`` tool.
 """
 
 from __future__ import annotations
@@ -46,6 +43,7 @@ import yaml
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.agents.sorcar.db_files import events_schema
 from kiss.agents.sorcar.persistence import (
     _add_task,
     _flush_chat_events,
@@ -54,11 +52,18 @@ from kiss.agents.sorcar.persistence import (
     _write_event_batch_locked,
     task_end_ms,
 )
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core import tool_interrupt
 from kiss.core.file_lock import lock_exclusive
 from kiss.server.json_printer import with_synthesized_events
+from kiss.tests.agents.sorcar.local_model_server import (
+    MODEL,
+    StreamingHandler,
+    finish_body,
+    serve,
+    tool_call_body,
+)
 from kiss.tests.conftest import is_root
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 _SYNTHESIS_CODE = ChatSorcarAgent._persist_replay_events_if_missing.__code__
 _BATCH_INSERT_CODE = _write_event_batch_locked.__code__
@@ -72,33 +77,29 @@ _CANNED_RESULT_WITH_SUGGESTION: str = yaml.dump(
 )
 
 
-class _CannedModelAgent(SorcarAgent):
-    """A ``SorcarAgent`` whose ``run`` returns a canned YAML result.
+def run_chat(
+    agent: ChatSorcarAgent, prompt: str, work_dir: str, finish: bytes | None = None,
+    **kwargs: Any,
+) -> str:
+    """Run *agent* on *prompt* against a scripted model whose one turn is *finish*.
 
-    Stands in for the model-invoking ``SorcarAgent.run`` so the chat
-    bookkeeping in ``ChatSorcarAgent.run`` can be exercised without a
-    live model.  Optionally streams a ``result`` event through the
-    printer to emulate the recording path of a real chat-page run.
+    Args:
+        agent: The chat agent to run.
+        prompt: The task.
+        work_dir: The run's work directory.
+        finish: The model's reply; by default a ``finish`` with summary "all done".
+        **kwargs: More arguments of ``ChatSorcarAgent.run`` (a printer, a hook).
+
+    Returns:
+        The run's YAML result.
     """
-
-    broadcast_result_event = False
-    canned_result = _CANNED_RESULT
-
-    def run(self, *args: Any, **kwargs: Any) -> str:  # type: ignore[override]
-        printer = kwargs.get("printer")
-        if self.broadcast_result_event and printer is not None:
-            printer.broadcast({"type": "result", "text": self.canned_result})
-        return self.canned_result
-
-
-class _OfflineChatAgent(ChatSorcarAgent, _CannedModelAgent):
-    """Runs the real ``ChatSorcarAgent.run`` bookkeeping.
-
-    Its MRO is ``[_OfflineChatAgent, ChatSorcarAgent, _CannedModelAgent,
-    SorcarAgent, ...]`` so the ``super().run()`` call inside
-    ``ChatSorcarAgent.run`` dispatches to ``_CannedModelAgent.run`` — no
-    model is invoked and no test double is used.
-    """
+    with serve([finish or finish_body("all done")], StreamingHandler) as (url, _):
+        return agent.run(
+            prompt_template=prompt, model_name=MODEL,
+            model_config={"base_url": url, "api_key": "test-key"},
+            work_dir=work_dir, tools=[], append_basic_tools=False,
+            use_memory=False, web_tools=False, verbose=False, max_steps=2, **kwargs,
+        )
 
 
 def _stop_at_allocation(task_id: str, chat_id: str) -> None:
@@ -137,19 +138,6 @@ class _SecondStopInSynthesis:
         tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
 
 
-def _redirect(tmpdir: str) -> tuple:
-    saved = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return saved
-
-
-def _restore(saved: tuple) -> None:
-    th._DB_PATH, th._KISS_DIR = saved
-
-
 def _recorded_lines(task_id: str) -> list[str]:
     """Return the journal lines of a prompt and a result that *task_id* recorded."""
     return [
@@ -186,20 +174,15 @@ class TestReplayEventsOutsideChat:
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
+        self.saved = redirect_persistence(self.tmpdir)
 
     def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
+        restore_persistence(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_no_printer_run_persists_replayable_events(self) -> None:
-        agent = _OfflineChatAgent("offline")
-        result = agent.run(
-            prompt_template="do the thing",
-            model_name="canned",
-            work_dir=str(self.tmpdir),
-        )
+        agent = ChatSorcarAgent("offline")
+        result = run_chat(agent, "do the thing", self.tmpdir)
         assert "all done" in result
 
         task_id = agent._last_task_id
@@ -219,8 +202,9 @@ class TestReplayEventsOutsideChat:
 
         result_ev = next(e for e in events if e.get("type") == "result")
         assert result_ev.get("success") is True
-        assert result_ev.get("summary") == "all done"
+        assert "all done" in str(result_ev.get("summary"))
         assert str(result_ev.get("cost", "")).startswith("$")
+        assert "followup_suggestion" not in types  # the model suggested nothing
 
     def test_secret_in_synthesized_prompt_tags_the_task(self) -> None:
         """The tags are re-derived after the fallback events join the trajectory.
@@ -230,15 +214,11 @@ class TestReplayEventsOutsideChat:
         the synthesized ``prompt`` event, which is written after the
         run's ``endTs`` first derived the tags.
         """
-        agent = _OfflineChatAgent("offline")
-        agent.canned_result = yaml.dump(
-            {"success": True, "summary": "the token is ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
-            sort_keys=False,
-        )
-        agent.run(prompt_template="show the token", model_name="canned", work_dir=self.tmpdir)
+        agent = ChatSorcarAgent("offline")
+        token = finish_body("the token is ghp_abcdefghijklmnopqrstuvwxyz0123456789")
+        run_chat(agent, "show the token", self.tmpdir, token)
         first_id = agent._last_task_id
-        agent.canned_result = _CANNED_RESULT
-        agent.run(prompt_template="now list the files", model_name="canned", work_dir=self.tmpdir)
+        run_chat(agent, "now list the files", self.tmpdir)
         second_id = agent._last_task_id
         assert first_id and second_id and first_id != second_id
         _flush_chat_events()
@@ -259,12 +239,8 @@ class TestReplayEventsOutsideChat:
         assert "ghp_" in str(prompt_ev.get("text", ""))
 
     def test_chat_id_lookup_loads_outside_chat_run(self) -> None:
-        agent = _OfflineChatAgent("offline")
-        agent.run(
-            prompt_template="research grills",
-            model_name="canned",
-            work_dir=str(self.tmpdir),
-        )
+        agent = ChatSorcarAgent("offline")
+        run_chat(agent, "research grills", self.tmpdir)
         _flush_chat_events()
         latest = _load_latest_chat_events_by_chat_id(agent.chat_id)
         assert latest is not None
@@ -294,8 +270,8 @@ class TestReplayEventsOutsideChat:
             (settings_only, json.dumps({"type": "task_settings"}), 3.0, origin),
         ], 4)
         db = th._get_db()
-        db.execute(
-            "CREATE TRIGGER refuse_recorded BEFORE INSERT ON events "
+        db.execute(  # a trigger lives in the file of its table
+            f"CREATE TRIGGER {events_schema(db)}.refuse_recorded BEFORE INSERT ON events "
             "WHEN NEW.event_json LIKE '%recorded%' "
             "BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END"
         )
@@ -474,13 +450,13 @@ class TestReplayEventsOutsideChat:
         assert sum(1 for e in events if e.get("type") == "prompt") == 1, events
 
     def test_suggested_next_task_is_persisted_after_result(self) -> None:
-        agent = _OfflineChatAgent("offline")
-        agent.canned_result = _CANNED_RESULT_WITH_SUGGESTION
-        agent.run(
-            prompt_template="do the thing",
-            model_name="canned",
-            work_dir=str(self.tmpdir),
+        agent = ChatSorcarAgent("offline")
+        suggesting = tool_call_body(
+            "finish",
+            {"success": True, "summary_in_html": "all done", "suggested_next_task": "Ship it"},
+            5000,
         )
+        run_chat(agent, "do the thing", self.tmpdir, suggesting)
         task_id = agent._last_task_id
         assert task_id is not None
         _flush_chat_events()
@@ -491,22 +467,6 @@ class TestReplayEventsOutsideChat:
         types = [str(e.get("type")) for e in events if e.get("type") != "task_settings"]
         assert types == ["prompt", "result", "followup_suggestion"], types
         assert events[-1]["text"] == "Ship it"
-
-    def test_no_suggestion_means_no_followup_event(self) -> None:
-        agent = _OfflineChatAgent("offline")
-        agent.run(
-            prompt_template="do the thing",
-            model_name="canned",
-            work_dir=str(self.tmpdir),
-        )
-        task_id = agent._last_task_id
-        assert task_id is not None
-        _flush_chat_events()
-        loaded = _load_chat_events_by_task_id(task_id)
-        assert loaded is not None
-        events = loaded.get("events", [])
-        assert isinstance(events, list)
-        assert not any(e.get("type") == "followup_suggestion" for e in events)
 
     def test_cleanup_retry_completes_an_interrupted_event_synthesis(self) -> None:
         """A second Stop anywhere in the synthesis leaves one prompt and one result.
@@ -536,16 +496,17 @@ class TestReplayEventsOutsideChat:
         Returns whether *hook* fired (a round past the last call of the
         synthesis sees no second Stop and ends the sweep).
         """
-        agent = _OfflineChatAgent("stopped")
+        agent = ChatSorcarAgent("stopped")
+        saved_profile = sys.getprofile()
         sys.setprofile(hook)
         try:
             with pytest.raises(KeyboardInterrupt):
-                agent.run(
-                    prompt_template="stopped at allocation", model_name="canned",
-                    work_dir=str(self.tmpdir), _on_task_id_allocated=_stop_at_allocation,
+                run_chat(
+                    agent, "stopped at allocation", self.tmpdir,
+                    _on_task_id_allocated=_stop_at_allocation,
                 )
         finally:
-            sys.setprofile(None)
+            sys.setprofile(saved_profile)
         task_id = agent._last_task_id
         assert task_id is not None
         _flush_chat_events()

@@ -42,87 +42,27 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
 
-import kiss.core.user_config as user_config
-from kiss.agents.sorcar import persistence as sorcar_persistence
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.gemini_model import GeminiModel
-from kiss.core.models.model_info import model as model_factory
-from kiss.core.models.openai_compatible_model import (
-    OpenAICompatibleBase,
-    OpenAICompatibleModel,
+from kiss.tests.agents.sorcar._set_model_live import (
+    expected_transport_class,
+    isolated_config,  # noqa: F401  (autouse fixture)
+    isolated_sorcar_db,  # noqa: F401  (autouse fixture)
+    live_agent_with_set_model,
+    start_memory_game,
+    switch,
 )
 from kiss.tests.conftest import (
-    executor_of,
     requires_anthropic_api_key,
     requires_gemini_api_key,
     requires_openai_api_key,
 )
-from kiss.tests.core.models.test_multihop_model_switching import (
-    _SECRETS,
-    _run_tool_turn,
-    reveal_secret,
-)
-from kiss.tests.persistence_helpers import close_db
-
-
-def _expected_transport_class(name: str) -> type[OpenAICompatibleBase]:
-    """Return the adapter class the factory must build for *name*.
-
-    Catalog entries carrying the live-verified ``use_responses_api`` flag
-    are built as the v2 Responses adapter; everything else stays on the
-    Chat Completions v1 adapter.
-    """
-    from kiss.core.models.model_info import MODEL_INFO
-    from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
-
-    info = MODEL_INFO.get(name)
-    if info is not None and info.use_responses_api is True:
-        return OpenAICompatibleModel2
-    return OpenAICompatibleModel
-
-
-def _find_tool(tools: list, name: str) -> Any:
-    """Return the tool function named *name* from *tools*."""
-    for t in tools:
-        if callable(t) and t.__name__ == name:
-            return t
-    raise AssertionError(f"Tool {name!r} not found")
-
-
-@pytest.fixture(autouse=True)
-def _isolate_config(tmp_path: Path) -> Any:
-    """Redirect user_config writes to a temp directory."""
-    orig_dir = user_config.CONFIG_DIR
-    orig_path = user_config.CONFIG_PATH
-    test_dir = tmp_path / ".kiss"
-    test_dir.mkdir()
-    user_config.CONFIG_DIR = test_dir
-    user_config.CONFIG_PATH = test_dir / "config.json"
-    yield
-    user_config.CONFIG_DIR = orig_dir
-    user_config.CONFIG_PATH = orig_path
-
-
-@pytest.fixture(autouse=True)
-def _isolate_sorcar_db(tmp_path: Path) -> Any:
-    """Redirect the sorcar SQLite DB to a temp file for each test."""
-    orig_kiss_dir = sorcar_persistence._KISS_DIR
-    orig_db_path = sorcar_persistence._DB_PATH
-    test_dir = tmp_path / "sorcar_db_dir"
-    test_dir.mkdir()
-    sorcar_persistence._KISS_DIR = test_dir
-    sorcar_persistence._DB_PATH = test_dir / "history.db"
-    close_db()
-    yield
-    close_db()
-    sorcar_persistence._KISS_DIR = orig_kiss_dir
-    sorcar_persistence._DB_PATH = orig_db_path
+from kiss.tests.core.models.test_multihop_model_switching import _SECRETS, _run_tool_turn
 
 
 @requires_openai_api_key
@@ -131,57 +71,15 @@ def _isolate_sorcar_db(tmp_path: Path) -> Any:
 class TestSorcarSetModelMultiHopLive:
     """Five-hop live chain switched exclusively via SorcarAgent's set_model."""
 
-    def _switch(self, agent: Any, set_model: Any, model_name: str) -> None:
-        """Call the real ``set_model`` tool and verify the swap landed.
-
-        Args:
-            agent: The executor whose live model is being swapped.
-            set_model: The ``set_model`` tool of its SorcarAgent.
-            model_name: The model to switch to.
-        """
-        old_schema = agent._cached_tools_schema
-        result = set_model(model_name)
-        assert f"to {model_name}" in result, result
-        assert agent.model_name == model_name
-        assert agent.model.model_name == model_name
-        assert agent._cached_tools_schema is not old_schema
-        names = {
-            entry["function"]["name"]
-            for entry in agent._cached_tools_schema
-            if isinstance(entry, dict) and "function" in entry
-        }
-        assert "reveal_secret" in names
-
     @pytest.mark.slow
     def test_five_hop_chain_via_set_model_tool(self) -> None:
         """gpt-4o -> gpt-5.5 (Responses) -> Claude -> Gemini -> gpt-5.5,
         each hop making a live tool call; the final model recalls all
         secrets, proving the production hand-off is lossless."""
-        sorcar: Any = SorcarAgent("multihop-set-model-live")
-        sorcar._use_web_tools = False
-        set_model = _find_tool(sorcar._get_tools(), "set_model")
-        agent: Any = executor_of(sorcar)
+        agent, set_model = start_memory_game()
 
-        agent.model = model_factory("gpt-4o")
-        agent.model_name = "gpt-4o"
-        agent.model.initialize(
-            "We will play a memory game across this conversation. "
-            "Follow each instruction exactly."
-        )
-        agent.function_map = {"reveal_secret": reveal_secret}
-        agent._cached_tools_schema = agent.model._build_openai_tools_schema(
-            agent.function_map
-        )
-        assert isinstance(agent.model, _expected_transport_class("gpt-4o"))
-        _run_tool_turn(
-            agent.model,
-            "Call the reveal_secret tool with index 1, then state the "
-            "secret word you received.",
-            1,
-        )
-
-        self._switch(agent, set_model, "gpt-5.5")
-        assert isinstance(agent.model, _expected_transport_class("gpt-5.5"))
+        switch(agent, set_model, "gpt-5.5")
+        assert isinstance(agent.model, expected_transport_class("gpt-5.5"))
         assert agent.model.base_url.startswith("https://api.openai.com")
         assert (agent.model.model_config or {}).get("reasoning_effort") == "high"
         _run_tool_turn(
@@ -191,7 +89,7 @@ class TestSorcarSetModelMultiHopLive:
             2,
         )
 
-        self._switch(agent, set_model, "claude-haiku-4-5")
+        switch(agent, set_model, "claude-haiku-4-5")
         assert isinstance(agent.model, AnthropicModel), (
             f"set_model built {type(agent.model).__name__} for a Claude "
             "model — the old base_url leaked into the factory config"
@@ -203,7 +101,7 @@ class TestSorcarSetModelMultiHopLive:
             3,
         )
 
-        self._switch(agent, set_model, "gemini-2.5-flash")
+        switch(agent, set_model, "gemini-2.5-flash")
         assert isinstance(agent.model, GeminiModel)
         _run_tool_turn(
             agent.model,
@@ -212,8 +110,8 @@ class TestSorcarSetModelMultiHopLive:
             4,
         )
 
-        self._switch(agent, set_model, "gpt-5.5")
-        assert isinstance(agent.model, _expected_transport_class("gpt-5.5"))
+        switch(agent, set_model, "gpt-5.5")
+        assert isinstance(agent.model, expected_transport_class("gpt-5.5"))
         _run_tool_turn(
             agent.model,
             "Call the reveal_secret tool with index 1 one more time to "
@@ -300,38 +198,6 @@ class TestSorcarAgentRunMultiHopLive:
         assert agent.model_name == "gemini-2.5-flash"
 
 
-def _live_agent_with_set_model(
-    model_name: str, model_config: dict[str, Any] | None = None
-) -> tuple[Any, Any]:
-    """Build a SorcarAgent's executor holding a live *model_name*, plus the set_model tool.
-
-    Mirrors exactly how a running executor holds the model: routed through
-    the real ``model()`` factory, initialized (client built), with a tools
-    schema cached against a real function map.
-
-    Args:
-        model_name: Model for the agent's initial live model.
-        model_config: Optional config for the initial model (e.g. a
-            user-explicit ``reasoning_effort`` or ``use_responses_api``).
-
-    Returns:
-        ``(executor, set_model)`` — the executor and the agent's real
-        ``set_model`` tool.
-    """
-    sorcar: Any = SorcarAgent("set-model-config-sanitize")
-    sorcar._use_web_tools = False
-    set_model = _find_tool(sorcar._get_tools(), "set_model")
-    agent: Any = executor_of(sorcar)
-    agent.model = model_factory(model_name, model_config=model_config)
-    agent.model_name = model_name
-    agent.model.initialize("You are a terse assistant.")
-    agent.function_map = {"reveal_secret": reveal_secret}
-    agent._cached_tools_schema = agent.model._build_openai_tools_schema(
-        agent.function_map
-    )
-    return agent, set_model
-
-
 @requires_openai_api_key
 class TestSetModelReasoningEffortSanitizationLive:
     """set_model must not leak a stale auto-defaulted reasoning_effort.
@@ -348,11 +214,10 @@ class TestSetModelReasoningEffortSanitizationLive:
     def test_default_effort_dropped_on_switch_to_non_reasoning_model(self) -> None:
         """gpt-5.5 -> gpt-4o: the auto-defaulted effort must be dropped and a
         live no-tools generate() (the path that used to 400) must succeed."""
-        agent, set_model = _live_agent_with_set_model("gpt-5.5")
+        agent, set_model = live_agent_with_set_model("gpt-5.5")
         assert (agent.model.model_config or {}).get("reasoning_effort") == "high"
 
-        result = set_model("gpt-4o")
-        assert "to gpt-4o" in result, result
+        switch(agent, set_model, "gpt-4o")
         assert "reasoning_effort" not in (agent.model.model_config or {}), (
             "factory-defaulted reasoning_effort leaked into gpt-4o's config"
         )
@@ -368,19 +233,20 @@ class TestSetModelReasoningEffortSanitizationLive:
     ) -> None:
         """gpt-5.5-xhigh -> gpt-5.5: the xhigh default belongs to the alias
         and must not override the target's own default of high."""
-        agent, set_model = _live_agent_with_set_model("gpt-5.5-xhigh")
+        agent, set_model = live_agent_with_set_model("gpt-5.5-xhigh")
         assert (agent.model.model_config or {}).get("reasoning_effort") == "xhigh"
 
-        set_model("gpt-5.5")
+        switch(agent, set_model, "gpt-5.5")
         assert (agent.model.model_config or {}).get("reasoning_effort") == "high"
 
     def test_user_explicit_effort_is_preserved_across_switch(self) -> None:
         """A user-chosen non-default effort (low on gpt-5.5, whose default is
         high) must survive a switch to another reasoning model."""
-        agent, set_model = _live_agent_with_set_model(
+        agent, set_model = live_agent_with_set_model(
             "gpt-5.5", model_config={"reasoning_effort": "low"}
         )
-        set_model("gpt-5.5-2026-04-23")
+        switch(agent, set_model, "gpt-5.5-2026-04-23")
+        assert isinstance(agent.model, expected_transport_class("gpt-5.5-2026-04-23"))
         assert (agent.model.model_config or {}).get("reasoning_effort") == "low"
 
 
@@ -400,10 +266,10 @@ class TestSetModelResponsesFlagToClaudeLive:
     def test_switch_to_claude_with_forced_responses_flag(self) -> None:
         """gpt-5.5 (use_responses_api=True) -> claude-haiku-4-5: a live
         no-tools generate() must succeed."""
-        agent, set_model = _live_agent_with_set_model(
+        agent, set_model = live_agent_with_set_model(
             "gpt-5.5", model_config={"use_responses_api": True}
         )
-        set_model("claude-haiku-4-5")
+        switch(agent, set_model, "claude-haiku-4-5")
         assert isinstance(agent.model, AnthropicModel)
         agent.model.add_message_to_conversation(
             "user", "Reply with exactly: OK"

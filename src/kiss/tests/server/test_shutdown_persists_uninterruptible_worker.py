@@ -55,9 +55,7 @@ together with the row helpers imported below.
 
 from __future__ import annotations
 
-import os
 import queue
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -73,36 +71,38 @@ from kiss.tests.agents.sorcar.test_shutdown_persists_uninterruptible_worker impo
     _row_result,
 )
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
+from kiss.tests.server.conftest import make_unstarted_remote_server
+
+_INTERRUPTED = "Task interrupted by server restart/shutdown"
 
 
-def _make_remote_server() -> Any:
-    """Build a :class:`RemoteAccessServer` with no tunnel / sockets bound.
-
-    Constructing the remote server also constructs its owned
-    :class:`AgentServer`, whose ``__init__`` sweeps the process-global
-    ``agent_state.agent_states`` registry.  Tests must therefore build
-    the remote server FIRST and then mutate the registry — so the
-    shutdown helper scans the same registry the test populated.
-    """
-    os.environ.setdefault("KISS_WORKDIR", "/tmp")
-    from kiss.server.web_server import RemoteAccessServer
-
-    tmp = tempfile.mkdtemp(prefix="kiss-shutdown-uninterruptible-")
-    return RemoteAccessServer(
-        use_tunnel=False,
-        url_file=os.path.join(tmp, "url.json"),
-        local_endpoint_file=os.path.join(tmp, "sorcar-local.json"),
-    )
-
-
-def _swallow_interrupts_until(cleanup: threading.Event) -> None:
+def _swallow_interrupts_until(
+    cleanup: threading.Event, entered: threading.Event | None = None,
+) -> None:
     """Worker body: ignore ``KeyboardInterrupt`` until *cleanup*, like an
-    LLM call wedged in a C-level socket read."""
-    while not cleanup.is_set():
+    LLM call wedged in a C-level socket read; *entered* is set once it does.
+
+    The interrupt is raised asynchronously, at whichever bytecode the
+    worker is at, so the whole wait loop (its test and its back edge)
+    sits inside the ``try``: the sweep raises it once per worker.
+    """
+    while True:
         try:
-            time.sleep(0.02)
+            if entered is not None:
+                entered.set()
+            while not cleanup.wait(0.02):
+                pass
+            return
         except KeyboardInterrupt:
             pass
+
+
+def _wait_for_rewrite(task_id: str) -> str:
+    """Return the result of row *task_id* once it left the sentinel (10 s at most)."""
+    deadline = time.monotonic() + 10
+    while _row_result(task_id) == "Agent Failed Abruptly" and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return _row_result(task_id)
 
 
 def _end_on_interrupt(cleanup: threading.Event) -> None:
@@ -127,6 +127,7 @@ def _starve_thread_starts_while_alive(starving: threading.Event, cleanup: thread
 
 @contextmanager
 def _wedged_task(
+    test: TestCase,
     body: Callable[[threading.Event], None] = _swallow_interrupts_until,
 ) -> Iterator[tuple[Any, str]]:
     """A real server and one registered task whose worker, running *body*, ignores its stop event.
@@ -134,7 +135,7 @@ def _wedged_task(
     Yields the server and the id of the task's history row, still at
     the creation sentinel; checks on exit that the sweep flagged the task.
     """
-    remote = _make_remote_server()
+    remote = make_unstarted_remote_server(test)
     chat_id = "shutdown-uninterruptible-chat-1"
     task_id = _insert_sentinel_row(chat_id)
     assert _row_result(task_id) == "Agent Failed Abruptly", (
@@ -186,7 +187,10 @@ class TestShutdownPersistsUninterruptibleWorker(TestCase):
         interrupted by server restart/shutdown" by the time the helper
         returns, regardless of whether the worker ever unwinds.
         """
-        with _wedged_task() as (remote, task_id):
+        entered = threading.Event()
+        body = partial(_swallow_interrupts_until, entered=entered)
+        with _wedged_task(self, body) as (remote, task_id):
+            assert entered.wait(5), "the worker never reached its guarded wait"
             start = time.monotonic()
             remote._stop_active_agent_tasks(timeout=0.5)
             elapsed = time.monotonic() - start
@@ -195,8 +199,11 @@ class TestShutdownPersistsUninterruptibleWorker(TestCase):
                 f"helper hung past its timeout: {elapsed:.2f}s"
             )
 
-            result = _row_result(task_id)
-            assert result == "Task interrupted by server restart/shutdown", (
+            # The rewrite runs on a thread of its own, started before the
+            # sweep's joins; the wedged worker can use up the whole
+            # deadline, so the row is read once that thread is done.
+            result = _wait_for_rewrite(task_id)
+            assert result == _INTERRUPTED, (
                 "regression: pre-emptive shutdown persistence did not "
                 "rewrite the sentinel; the next startup's orphan sweep "
                 "would rewrite it to 'process killed' and the user "
@@ -221,7 +228,7 @@ class TestShutdownPersistsUninterruptibleWorker(TestCase):
         writer = threading.Thread(
             target=_hold_history_write_lock, args=(held, release), daemon=True,
         )
-        with _wedged_task() as (remote, task_id):
+        with _wedged_task(self) as (remote, task_id):
             writer.start()
             try:
                 assert held.wait(5)
@@ -232,13 +239,7 @@ class TestShutdownPersistsUninterruptibleWorker(TestCase):
                 release.set()
                 writer.join(10)
             assert elapsed < 3.0, f"sweep waited for the history writer: {elapsed:.2f}s"
-            deadline = time.monotonic() + 10
-            while (
-                _row_result(task_id) == "Agent Failed Abruptly"
-                and time.monotonic() < deadline
-            ):
-                time.sleep(0.02)
-            assert _row_result(task_id) == "Task interrupted by server restart/shutdown"
+            assert _wait_for_rewrite(task_id) == _INTERRUPTED
 
     def test_a_sweep_that_cannot_start_its_persist_thread_still_stops_and_persists(self) -> None:
         """V15-F3 (audit 2026-11-21): thread exhaustion costs the sweep its helper thread only.
@@ -254,13 +255,13 @@ class TestShutdownPersistsUninterruptibleWorker(TestCase):
             self.skipTest("RLIMIT_NPROC cannot starve Thread.start on this host")
         starving = threading.Event()
         body = partial(_starve_thread_starts_while_alive, starving)
-        with _wedged_task(body) as (remote, task_id):
+        with _wedged_task(self, body) as (remote, task_id):
             assert starving.wait(5), "the worker never lowered the thread limit"
             worker = agent_state.agent_states[str(task_id)].task_thread
             assert worker is not None
             remote._stop_active_agent_tasks(timeout=5.0)
             assert not worker.is_alive(), "the worker was never interrupted"
-            assert _row_result(task_id) == "Task interrupted by server restart/shutdown"
+            assert _row_result(task_id) == _INTERRUPTED
 
     def test_a_sweep_that_can_start_no_thread_does_not_wait_for_a_stuck_history_writer(
         self,
@@ -279,7 +280,7 @@ class TestShutdownPersistsUninterruptibleWorker(TestCase):
         writer = threading.Thread(
             target=_hold_history_write_lock, args=(held, release), daemon=True,
         )
-        with _wedged_task(_end_on_interrupt) as (remote, task_id):
+        with _wedged_task(self, _end_on_interrupt) as (remote, task_id):
             worker = agent_state.agent_states[str(task_id)].task_thread
             assert worker is not None
             writer.start()

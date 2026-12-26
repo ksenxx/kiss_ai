@@ -51,8 +51,9 @@ from kiss.tests.server.test_audit1013_terminal_open_lock import (
     _open_in_thread,
     _shells_in,
     held_spawn,
+    wait_for_openings,
 )
-from kiss.tests.server.test_terminal_tab_service import ConnPrinter, session_count
+from kiss.tests.server.test_terminal_tab_service import ConnPrinter, own_history, session_count
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="inspects the shells through /proc",
@@ -65,19 +66,18 @@ def bash_shell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     Unlike the wrapper of ``test_audit1013_terminal_open_lock``, this one
     passes ``--rcfile`` on, so the shell runs the service's start-up
-    file and gets its history hook.  ``$HOME`` is empty, so that file
-    sources no dotfile of the developer.  Returns the start-up file's
-    path (``$KISS_HOME/terminal/bashrc``).
+    file and gets its history hook.  ``$HOME`` is empty and the history
+    file is in it (``own_history``), so that file sources no dotfile of
+    the developer and the hook writes no history of theirs.  Returns the
+    start-up file's path (``$KISS_HOME/terminal/bashrc``).
     """
     bash = find_bash()
     assert bash, "the terminal tests need bash on PATH"
     wrapper = tmp_path / "shell" / "bash"
     wrapper.parent.mkdir()
-    wrapper.write_text(f'#!/bin/sh\nexec "{bash}" --noprofile "$@"\n')
+    wrapper.write_text(f'#!/bin/sh\n{own_history(tmp_path)}exec "{bash}" --noprofile "$@"\n')
     wrapper.chmod(0o755)
-    (tmp_path / "home").mkdir()
     monkeypatch.setenv("SHELL", str(wrapper))
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "kiss"))
     return tmp_path / "kiss" / "terminal" / "bashrc"
 
@@ -130,7 +130,7 @@ def test_close_during_a_pending_open_leaves_no_shell(
     # tab-a is forking (its spawn is held); tab-b waits its turn behind it.
     opener_a = _held_open(spawn, svc, "tab-a", "conn", work)
     opener_b = _open_in_thread(svc, "tab-b", "conn", work)
-    time.sleep(0.2)
+    wait_for_openings(svc, 2)
     for tab in ("tab-a", "tab-b"):
         closer = _call_in_thread(svc.close, tab, "conn")
         closer.join(3.0)
@@ -154,7 +154,7 @@ def test_disconnect_during_a_pending_open_carries_the_grace_forward(
     # tab-a is forking (its spawn is held); tab-b waits its turn behind it.
     opener_a = _held_open(spawn, svc, "tab-a", "conn", work)
     opener_b = _open_in_thread(svc, "tab-b", "conn", work)
-    time.sleep(0.2)
+    wait_for_openings(svc, 2)
     gone = _call_in_thread(svc.viewer_gone, "conn")
     gone.join(3.0)
     assert not gone.is_alive(), "viewer_gone blocked behind the pending spawn"
@@ -183,7 +183,7 @@ def test_reconnect_during_a_pending_open_claims_the_shell(
     # The page is back on a new connection before the shell is up: its
     # open waits for the spawn and re-attaches, cancelling the grace.
     reopener = _open_in_thread(svc, "tab", "conn-2", work)
-    time.sleep(0.3)
+    wait_for_openings(svc, 2)
     assert reopener.is_alive()
     spawn.release()
     opener.join(10.0)
@@ -207,7 +207,7 @@ def test_shutdown_during_a_pending_open_leaves_no_shell(
     # tab-a is forking (its spawn is held); tab-b waits its turn behind it.
     opener_a = _held_open(spawn, svc, "tab-a", "conn", work)
     opener_b = _open_in_thread(svc, "tab-b", "conn", work)
-    time.sleep(0.2)
+    wait_for_openings(svc, 2)
     stopper = _call_in_thread(svc.shutdown)
     stopper.join(5.0)
     assert not stopper.is_alive(), "shutdown blocked behind the pending spawn"
@@ -246,7 +246,7 @@ def test_concurrent_opens_keep_every_history_hook_and_share_no_master(
     work.mkdir()
     tabs = [f"tab-{i}" for i in range(4)]
     openers = [_open_in_thread(svc, tab, "conn", work) for tab in tabs]
-    time.sleep(0.3)
+    wait_for_openings(svc, len(tabs))
     assert all(t.is_alive() for t in openers)
     spawn.release()
     for opener in openers:

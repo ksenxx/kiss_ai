@@ -7,10 +7,10 @@
 Spin up a real :class:`kiss.server.web_server.RemoteAccessServer` on a
 temporary local WSS endpoint (the :class:`DaemonRunApiHarness` from
 ``test_append_basic_tools``) and drive ``kiss.server.sorcar.run`` /
-the ``run_agent`` tool against it.  The only replaced boundary is the
-LLM itself: the per-session executor's
-:meth:`kiss.core.kiss_agent.KISSAgent.run` is swapped for a stub that
-records the tools it was handed, so the daemon's full run pipeline —
+the ``run_agent`` tool against it.  The only stand-in is the LLM
+itself, the harness's loopback model server: the entry of the real
+per-session executor (:meth:`kiss.core.kiss_agent.KISSAgent.run`) is
+watched to record the tools it was handed, so the daemon's full run pipeline —
 wire ``toolProfile`` field → ``apply_sea`` (the SEA's
 ``settings()["tool_profile"]``) → ``task_runner`` validation →
 ``SorcarAgent.run(tool_profile=...)`` → ``_get_tools`` filtering —
@@ -30,9 +30,8 @@ run with the loader's diagnostic).
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import yaml
 
@@ -40,9 +39,9 @@ from kiss.agents.seas.sh import sh_sea
 from kiss.agents.sorcar import cron_agent, sea_commands
 from kiss.agents.sorcar.agent_dispatch import _run_agent, make_run_agent_tool
 from kiss.core.config import kiss_home
-from kiss.core.kiss_agent import KISSAgent
 from kiss.server import sorcar
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
+from kiss.tests.server.conftest import run_git_checked
 from kiss.tests.server.test_append_basic_tools import DaemonRunApiHarness
 
 _SH_SEA_PATH = str(Path(sh_sea.__file__).resolve())
@@ -51,69 +50,20 @@ _SH_SEA_PATH = str(Path(sh_sea.__file__).resolve())
 class ToolProfileRunParamTest(DaemonRunApiHarness):
     """``tool_profile`` must reach the executor's tool list through the daemon."""
 
-    def _install_recording_stub(self, calls: list[dict[str, Any]]) -> None:
-        """Swap the executor LLM loop for a stub recording tools and work dir.
-
-        Like the harness stub, but also records the work directory the
-        built-in ``Bash`` tool is bound to (``UsefulTools.work_dir``),
-        which tells a direct run apart from a worktree run.
-
-        Args:
-            calls: List receiving, per task-executor ``KISSAgent.run``
-                invocation, the ``tool_names`` in order, the
-                ``system_prompt``, and ``bash_work_dir`` (``None`` when
-                no ``Bash`` tool was handed to the session).
-        """
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                return ""
-            arguments = dict(kwargs.get("arguments") or {})
-            if "task_description" not in arguments:
-                self_agent.step_count = 1
-                return "result: prior progress\n"
-            tools = kwargs.get("tools") or []
-            bash = next((t for t in tools if getattr(t, "__name__", "") == "Bash"), None)
-            calls.append({
-                "tool_names": [getattr(t, "__name__", "?") for t in tools],
-                "system_prompt": str(kwargs.get("system_prompt") or ""),
-                "bash_work_dir": (
-                    getattr(getattr(bash, "__self__", None), "work_dir", None)
-                    if bash is not None else None
-                ),
-            })
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0001
-            self_agent.step_count = 1
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:  # pragma: no branch
-                printer.print(
-                    raw, type="result", step_count=1, total_tokens=1,
-                    cost="$0.0001",
-                )
-            return raw
-
-        cast(Any, KISSAgent).run = stub_run
-
     def _single_call(self, calls: list[dict[str, Any]]) -> dict[str, Any]:
-        """Return the one recorded executor call."""
-        assert len(calls) == 1, calls
-        return calls[0]
+        """Return the one recorded task-executor call (summarizer calls excluded)."""
+        executor_calls = [c for c in calls if "task_description" in c["arguments"]]
+        assert len(executor_calls) == 1, calls
+        return executor_calls[0]
 
     def _worktree_count(self) -> int:
         """Return the number of git worktrees of the test repo (1 = none added)."""
-        out = subprocess.run(
-            ["git", "worktree", "list", "--porcelain"],
-            cwd=self.repo, capture_output=True, text=True, check=True,
-        ).stdout
+        out = run_git_checked(self.repo, "worktree", "list", "--porcelain")
         return sum(1 for line in out.splitlines() if line.startswith("worktree "))
 
     def _git(self, *args: str) -> str:
         """Run ``git *args`` in the test repo and return its stripped stdout."""
-        return subprocess.run(
-            ["git", *args], cwd=self.repo, capture_output=True, text=True, check=True,
-        ).stdout.strip()
+        return run_git_checked(self.repo, *args).strip()
 
     def test_slash_sh_relay_runs_in_the_checkout_without_committing(self) -> None:
         """The OUTER ``/sh`` run stays in the real checkout and commits nothing.
@@ -126,7 +76,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
         (Path(self.repo) / "sentinel.txt").write_text("left by the command\n")
         commits_before = self._git("rev-list", "--count", "HEAD")
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "/sh printf hi",
             work_dir=self.repo,
@@ -160,7 +110,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
         seas_md.write_text(str(folder) + "\n", encoding="utf-8")
         sea_commands.refresh_registry()
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         try:
             assert sea_commands.get_command("boom") is not None
             result = sorcar.run(
@@ -187,7 +137,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
         the daemon defaults that the script's ``settings()`` override.
         """
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "printf 'hello from sh'",
             work_dir=self.repo,
@@ -206,7 +156,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
     def test_shell_profile_parameter_cuts_the_toolset(self) -> None:
         """``sorcar.run(tool_profile="shell")`` offers the shell profile's tools."""
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with the shell profile",
             work_dir=self.repo,
@@ -224,7 +174,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
     def test_composite_profile_unions_the_groups(self) -> None:
         """``tool_profile="shell+edit+control"`` offers the union of the groups."""
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with a composite profile",
             work_dir=self.repo,
@@ -245,7 +195,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
     def test_no_profile_keeps_the_full_toolset(self) -> None:
         """Without ``tool_profile`` the executor gets the full built-in set."""
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with the full toolset",
             work_dir=self.repo,
@@ -259,7 +209,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
     def test_unknown_profile_fails_the_task_before_any_session(self) -> None:
         """An unknown ``tool_profile`` stops the run with a diagnostic."""
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with a bogus profile",
             work_dir=self.repo,
@@ -291,7 +241,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
             ''',
         )
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task whose script picks the profile",
             work_dir=self.repo,
@@ -322,7 +272,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
             ''',
         )
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with a broken profile setting",
             work_dir=self.repo,
@@ -341,7 +291,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
     def test_malformed_wire_profile_means_no_profile(self) -> None:
         """A non-string ``toolProfile`` wire value is ignored, not fatal."""
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         events: list[dict[str, Any]] = []
         self._raw_daemon_run({"toolProfile": 123}, events_out=events)
         names = set(self._single_call(calls)["tool_names"])
@@ -364,7 +314,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
             ''',
         )
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         saved_endpoint = cron_agent._daemon_endpoint_file
         cron_agent._daemon_endpoint_file = self.endpoint_file
         try:
@@ -381,7 +331,7 @@ class ToolProfileRunParamTest(DaemonRunApiHarness):
     def test_run_agent_tool_rejects_unknown_profile_locally(self) -> None:
         """``tool_profile="bogus"`` is refused with no daemon round trip."""
         calls: list[dict[str, Any]] = []
-        self._install_recording_stub(calls)
+        self._record_sessions(calls)
         text = _run_agent(self.repo, "printf hi", _SH_SEA_PATH, tool_profile="bogus")
         assert text.startswith("Error: tool_profile must be one of"), text
         assert "'bogus'" in text

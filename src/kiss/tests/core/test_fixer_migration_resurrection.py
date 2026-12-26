@@ -20,12 +20,24 @@ Reproduction (all real, no mocks): two subprocesses share an isolated
 ``HOME``/``KISS_HOME``.  The ``.bashrc`` assembles the key indirectly
 (``export GEMINI_API_KEY="${V}-value"``) so the textual scan must skip
 it (``_shell_words``) and the migration falls into the
-RC-*sourcing* path, whose duration is the real race window; a ``sleep``
-inside the RC widens it deterministically.  The RC also touches a
-sentinel file before sleeping, proving process A has committed to its
-snapshot before process B starts.  B waits for the sentinel and runs the
-complete public deletion.  Before the fix, A then appended
-``export GEMINI_API_KEY=legacy-value`` to the store B had just scrubbed.
+RC-*sourcing* path, whose duration is the real race window.  B starts
+first and announces it is waiting; then A starts, and its RC touches a
+sentinel (A has committed to its snapshot).  B waits for the sentinel
+and runs the complete public deletion; an audit hook on ``fcntl.flock``
+marks its first probe of the store's lock ("attempted") and a second
+probe ("contended": the store lock is polled without blocking, so a
+second probe means the first found it held).  A's RC waits, bounded
+well inside the migration's sourcing timeout, for the attempt and then
+for either the contention or B's "deleted" marker, and records the
+overlap only when it saw them while still being sourced: a test whose
+deletion began only after the migration does not pass.  Before the fix
+the deletion finished inside the window and A then wrote
+``GEMINI_API_KEY=legacy-value`` back into the store B had just
+scrubbed; with the fix B's deletion contends for A's lock and waits for
+the migration.  A second key the RC exports, never deleted, must be
+migrated: it proves A really sourced the RC.  The store is read as the
+product reads it (``key_store.read``: the keys are sealed in
+``api_keys.env.kpq``).
 
 The fix holds the canonical store's sidecar flock across the whole
 read-scan-source-write migration transaction, and across
@@ -46,7 +58,8 @@ every store-edit branch through it.
 
 from __future__ import annotations
 
-import os
+import contextlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -55,7 +68,8 @@ import time
 from pathlib import Path
 from unittest import TestCase
 
-from kiss.tests.conftest import posix_only
+from kiss.core import key_store
+from kiss.tests.conftest import posix_only, source_pinned_env
 
 # The race window is a bash ``~/.bashrc`` sourced through ``/bin/bash``
 # with ``touch``/``sleep`` inside it: a POSIX-shell mechanism.  Windows
@@ -68,87 +82,138 @@ load_api_keys()
 """
 
 _DELETER = r"""
-import os, sys, time
-from kiss.core.user_config import save_api_key
-sentinel = sys.argv[1]
-deadline = time.time() + 20
+import fcntl, os, pathlib, sys, time
+from kiss.core.user_config import api_keys_env_path, save_api_key
+ready, sentinel, attempted, contended, deleted = sys.argv[1:6]
+store = api_keys_env_path()
+sidecar = store.with_name("." + store.name + ".kiss.lock")
+probes = []
+
+def mark_store_lock_probes(event, args):
+    if event != "fcntl.flock" or not args[1] & fcntl.LOCK_EX:
+        return
+    try:
+        if not os.path.samestat(os.fstat(args[0]), os.stat(sidecar)):
+            return
+    except OSError:
+        return
+    probes.append(args[1])
+    pathlib.Path(attempted if len(probes) == 1 else contended).touch()
+
+sys.addaudithook(mark_store_lock_probes)
+pathlib.Path(ready).touch()
+deadline = time.monotonic() + 30
 while not os.path.exists(sentinel):
-    if time.time() > deadline:
+    if time.monotonic() > deadline:
         sys.exit(2)
     time.sleep(0.005)
 save_api_key("GEMINI_API_KEY", "")
-sys.exit(0)
+pathlib.Path(deleted).touch()
 """
+
+# How many 50 ms polls A's RC makes for B's lock attempt, and then for its
+# contention or completed deletion: 4 s at most, inside the 5 s after which
+# the migration gives up sourcing an RC (``_MIGRATION_TIMEOUT_S``).
+_RC_ATTEMPT_POLLS = 60
+_RC_OUTCOME_POLLS = 20
+
+
+def _reap(proc: subprocess.Popen[str]) -> None:
+    """Kill *proc* if it still runs, reap it (bounded) and close its pipes."""
+    if proc.poll() is None:
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=10)
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            pipe.close()
 
 
 class TestMigrationCannotResurrectDeletedKey(TestCase):
     """A completed cross-process deletion must survive a racing migration."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
+        # A blank in the path: every path the RC names must be quoted.
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="migration race "))
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _start(self, program: str, env: dict[str, str], *args: Path) -> subprocess.Popen[str]:
+        """Start ``python -c program args``; it is killed and reaped before the tmpdir goes."""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", program, *map(str, args)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(_reap, proc)
+        return proc
+
+    def _finish(self, proc: subprocess.Popen[str], name: str) -> None:
+        """Wait for *proc* (bounded) and assert it succeeded."""
+        out, err = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, f"{name} failed:\n{out}\n{err}")
 
     def test_racing_delete_is_not_resurrected(self) -> None:
-        home = Path(self.tmpdir) / "home"
-        kiss_home = Path(self.tmpdir) / "kiss"
+        home = self.tmpdir / "home"
+        kiss_home = self.tmpdir / "kiss"
         home.mkdir()
         kiss_home.mkdir()
-        sentinel = Path(self.tmpdir) / "sourcing-started"
+        ready = self.tmpdir / "deleter-ready"
+        sentinel = self.tmpdir / "sourcing-started"
+        attempted, contended = self.tmpdir / "lock-attempted", self.tmpdir / "lock-contended"
+        deleted = self.tmpdir / "deleted"
+        overlap = self.tmpdir / "overlap-seen"
+        q = {
+            name: shlex.quote(str(path))
+            for name, path in [
+                ("sentinel", sentinel),
+                ("attempted", attempted),
+                ("contended", contended),
+                ("deleted", deleted),
+                ("overlap", overlap),
+            ]
+        }
         # Indirect assembly forces the sourcing path (textual scan skips
-        # expansion-dependent values); the sentinel + sleep pins process A
-        # inside its snapshot window while B completes the deletion.
+        # expansion-dependent values); the sentinel and the waits hold
+        # process A inside its snapshot window while B deletes.
         (home / ".bashrc").write_text(
-            f"touch {sentinel}\n"
-            "sleep 2\n"
+            f"touch {q['sentinel']}\n"
+            f"i=0; while [ ! -e {q['attempted']} ] && [ $i -lt {_RC_ATTEMPT_POLLS} ];"
+            " do sleep 0.05; i=$((i+1)); done\n"
+            f"i=0; while [ ! -e {q['contended']} ] && [ ! -e {q['deleted']} ]"
+            f" && [ $i -lt {_RC_OUTCOME_POLLS} ]; do sleep 0.05; i=$((i+1)); done\n"
+            f"if [ -e {q['attempted']} ]"
+            f" && {{ [ -e {q['contended']} ] || [ -e {q['deleted']} ]; }};"
+            f" then touch {q['overlap']}; fi\n"
             "V=legacy\n"
-            'export GEMINI_API_KEY="${V}-value"\n',
+            'export GEMINI_API_KEY="${V}-value"\n'
+            'export OPENAI_API_KEY="${V}-control"\n',
             encoding="utf-8",
         )
-        env = dict(os.environ)
-        env["HOME"] = str(home)
-        env["KISS_HOME"] = str(kiss_home)
-        env["SHELL"] = "/bin/bash"
+        env = source_pinned_env(HOME=str(home), KISS_HOME=str(kiss_home), SHELL="/bin/bash")
         env.pop("GEMINI_API_KEY", None)
+        env.pop("OPENAI_API_KEY", None)
 
-        migrator = subprocess.Popen(
-            [sys.executable, "-c", _MIGRATOR],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        deleter = self._start(_DELETER, env, ready, sentinel, attempted, contended, deleted)
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            self.assertIsNone(deleter.poll(), "the deleter exited before it was ready")
+            self.assertLess(time.monotonic(), deadline, "the deleter never got ready")
+            time.sleep(0.01)
+        migrator = self._start(_MIGRATOR, env)
+        self._finish(migrator, "migrator")
+        self._finish(deleter, "deleter")
+
+        self.assertTrue(
+            overlap.exists(), "the deletion never reached the store lock while A sourced its RC"
         )
-        deleter = subprocess.Popen(
-            [sys.executable, "-c", _DELETER, str(sentinel)],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            m_out, m_err = migrator.communicate(timeout=60)
-            d_out, d_err = deleter.communicate(timeout=60)
-        finally:
-            for proc in (migrator, deleter):
-                if proc.poll() is None:
-                    proc.kill()
-        self.assertEqual(
-            migrator.returncode, 0, f"migrator failed:\n{m_out}\n{m_err}",
-        )
-        self.assertEqual(
-            deleter.returncode, 0, f"deleter failed:\n{d_out}\n{d_err}",
-        )
-        # Give a straggling non-atomic observer no excuse: both processes
-        # have exited; the store's final content is settled.
-        time.sleep(0.05)
-        store = kiss_home / "api_keys.env"
-        store_text = store.read_text(encoding="utf-8") if store.exists() else ""
+        store_text = key_store.read(kiss_home)
+        self.assertIn("OPENAI_API_KEY", store_text, "the migrator never sourced the RC")
         self.assertNotIn(
             "GEMINI_API_KEY",
             store_text,
-            "deleted key was resurrected into the canonical store: "
-            f"{store_text!r}",
+            f"deleted key was resurrected into the canonical store: {store_text!r}",
         )
         rc_text = (home / ".bashrc").read_text(encoding="utf-8")
         self.assertNotIn("export GEMINI_API_KEY", rc_text)

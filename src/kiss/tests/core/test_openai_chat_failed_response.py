@@ -38,9 +38,8 @@ from kiss.tests.core.models.openai_sse_harness import (
     ScriptedOpenAIServer,
     chat_chunk,
 )
-from kiss.tests.core.models.test_openai_chat_failed_response import (  # noqa: F401
+from kiss.tests.core.models.test_openai_chat_failed_response import (
     _MODEL,
-    _TOOLS,
     _TRUNCATED_ARGS,
     _make_model,
     _run_tools,

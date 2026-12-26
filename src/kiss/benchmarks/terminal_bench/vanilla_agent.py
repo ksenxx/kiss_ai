@@ -30,7 +30,6 @@ Usage (from the repo root, with the benchmark daemon running)::
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 import time
 from pathlib import Path
@@ -44,6 +43,12 @@ from harbor.models.agent.context import AgentContext  # type: ignore[import-unty
 from kiss.agents.sorcar.docker_manager import ATTACH_PREFIX
 from kiss.benchmarks.terminal_bench.daemon import DEFAULT_HOME, ENDPOINT_FILE
 from kiss.benchmarks.terminal_bench.harbor_agent import main_container
+from kiss.benchmarks.terminal_bench.trial import (
+    in_trial_thread,
+    record_metrics,
+    run_daemon_task,
+    stopped_metrics,
+)
 
 AGENT_VERSION = "2026.11.14"
 
@@ -103,28 +108,16 @@ class VanillaSorcarAgent(BaseAgent):
         container = await main_container(environment)
         endpoint = Path(options.home).expanduser() / ENDPOINT_FILE
         cancel = threading.Event()
-        job = asyncio.ensure_future(asyncio.to_thread(
+        job = in_trial_thread(
             run_vanilla_trial, instruction, container, self.model_name,
             options.budget_usd, endpoint, cancel,
-        ))
+        )
         try:
             metrics = await asyncio.shield(job)
         except asyncio.CancelledError:
-            cancel.set()
-            self.record(context, await job)
+            record_metrics(context, Path(self.logs_dir), await stopped_metrics(job, cancel))
             raise
-        self.record(context, metrics)
-
-    def record(self, context: AgentContext, metrics: dict[str, Any]) -> None:
-        """Report the trial's spend to Harbor and write ``result.json`` in the agent log dir.
-
-        Args:
-            context: Harbor's agent context of the trial.
-            metrics: The :func:`run_vanilla_trial` metrics.
-        """
-        context.cost_usd = metrics["cost_usd"]
-        context.metadata = metrics
-        (Path(self.logs_dir) / "result.json").write_text(json.dumps(metrics, indent=1))
+        record_metrics(context, Path(self.logs_dir), metrics)
 
 
 def run_vanilla_trial(
@@ -150,37 +143,16 @@ def run_vanilla_trial(
         final_text, error, seconds``.  The spend is what the daemon reported,
         also for a run that was cancelled or whose connection was lost.
     """
-    from kiss.agents.sorcar import daemon_client
-
     started = time.time()
-    metrics: dict[str, Any] = {"model": model, "container": container, "error": "",
-                               "agent_success": False, "final_text": ""}
-    try:
-        result = daemon_client.run(
-            instruction,
-            model=model,
-            max_budget=budget_usd,
-            docker_image=ATTACH_PREFIX + container,
-            tool_profile=TOOL_PROFILE,
-            use_web_tools=False,
-            use_memory=False,
-            auto_classify=False,
-            timeout=None,
-            endpoint_file=endpoint_file,
-            cancel=cancel,
-        )
-        metrics["agent_success"] = bool(result.success)
-        metrics["final_text"] = (result.text or "")[:4000]
-    except daemon_client.CancelledError as exc:  # Harbor's timeout: keep the spend so far
-        result = exc.result
-        metrics["error"] = f"CancelledError: {exc}"[:2000]
-    except Exception as exc:  # daemon failure: recorded, not fatal
-        # An abort after the run was sent carries the spend reported so far
-        # (``task_result``); a failure before it (no daemon) spent nothing.
-        result = getattr(exc, "task_result", None) or daemon_client.TaskResult(
-            text="", success=False, cost=0.0, tokens=0, steps=0)
-        metrics["error"] = f"{type(exc).__name__}: {exc}"[:2000]
-    metrics.update({"cost_usd": float(result.cost), "tokens": int(result.tokens),
-                    "steps": int(result.steps), "task_id": result.task_id,
-                    "seconds": round(time.time() - started, 1)})
-    return metrics
+    result, error, _ = run_daemon_task(
+        instruction, endpoint_file, cancel, model=model, max_budget=budget_usd,
+        docker_image=ATTACH_PREFIX + container, tool_profile=TOOL_PROFILE,
+    )
+    return {
+        "model": model, "container": container, "error": error,
+        "agent_success": not error and bool(result.success),
+        "final_text": "" if error else (result.text or "")[:4000],
+        "cost_usd": float(result.cost), "tokens": int(result.tokens),
+        "steps": int(result.steps), "task_id": result.task_id,
+        "seconds": round(time.time() - started, 1),
+    }

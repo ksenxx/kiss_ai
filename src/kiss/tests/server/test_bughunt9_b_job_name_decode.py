@@ -13,27 +13,25 @@ time, or a job directory whose name contains a literal percent-escape
 
 from __future__ import annotations
 
-import asyncio
 import json
 import shutil
 import tempfile
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server import web_server
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl, write_trajectory
+from kiss.tests.server.conftest import https_get, write_trajectory
+from kiss.tests.server.parallel_agent_harness import override_attribute
 
 
 class TestJobNameSingleDecode(IsolatedAsyncioTestCase):
     """Job dirs with literal percent-escapes in their names must resolve."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        # The session-shared config.json is restored by the autouse
+        # ``_isolated_shared_config`` fixture.
         save_config({"remote_password": ""})
 
         tmp = Path(tempfile.mkdtemp(prefix="kiss_traj_pct_"))
@@ -42,41 +40,19 @@ class TestJobNameSingleDecode(IsolatedAsyncioTestCase):
         self._jobs_root.mkdir()
         write_trajectory(self._jobs_root, "job_%20a", "Agent Pct")
         write_trajectory(self._jobs_root, "job_plain", "Agent Plain")
-        self._orig_get_jobs_root = web_server.get_jobs_root
-        web_server.get_jobs_root = lambda *a, **k: self._jobs_root
+        jobs_root = self._jobs_root
+        override_attribute(self, web_server, "get_jobs_root", lambda *a, **k: jobs_root)
 
         work_dir = tmp / "work"
         work_dir.mkdir()
         self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            work_dir=str(work_dir),
+            host="127.0.0.1", port=0, work_dir=str(work_dir),
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
 
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        web_server.get_jobs_root = self._orig_get_jobs_root
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
     async def _http_get(self, path: str) -> tuple[int, str]:
-        import urllib.error
-        import urllib.request
-
-        url = f"https://127.0.0.1:{self.port}{path}"
-        ctx = no_verify_ssl()
-
-        def _fetch() -> tuple[int, str]:
-            try:
-                resp = urllib.request.urlopen(url, timeout=5, context=ctx)
-                return resp.status, resp.read().decode()
-            except urllib.error.HTTPError as e:
-                return e.code, e.read().decode() if e.fp else ""
-
-        return await asyncio.get_event_loop().run_in_executor(None, _fetch)
+        return await https_get(self.server.port, path)
 
     async def test_percent_escaped_job_name_resolves(self) -> None:
         """A dir literally named ``job_%20a`` is reachable via ``job_%2520a``."""

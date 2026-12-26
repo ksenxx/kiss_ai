@@ -40,11 +40,12 @@ With the clipping section the assertions fail: nothing scrolls.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import sync_playwright
+
+from kiss.tests.webapp.chat_html_blocks import settings_panel_markup
 
 _MEDIA_DIR = (
     Path(__file__).resolve().parents[3]
@@ -53,37 +54,6 @@ _MEDIA_DIR = (
     / "media"
 )
 _CSS = _MEDIA_DIR / "main.css"
-_HTML = _MEDIA_DIR / "chat.html"
-
-
-def _extract_settings_panel_markup() -> str:
-    """Return the literal ``<div id="settings-panel" …>…</div>`` block.
-
-    Reads the actual shipped ``chat.html`` and balances the brace-
-    equivalent ``<div>`` / ``</div>`` pairs from the opening tag of the
-    settings panel to its matching close tag.  Doing this from the
-    real file (rather than hard-coding markup in the test) guarantees
-    the test exercises the same DOM the user sees in the page.
-    """
-    src = _HTML.read_text(encoding="utf-8")
-    m = re.search(r'<div id="settings-panel"[^>]*>', src)
-    assert m, "settings-panel div not found in chat.html"
-    start = m.start()
-    i = m.end()
-    depth = 1
-    div_open = re.compile(r"<div\b", re.IGNORECASE)
-    div_close = re.compile(r"</div>", re.IGNORECASE)
-    while depth > 0:
-        no = div_open.search(src, i)
-        nc = div_close.search(src, i)
-        assert nc, "unbalanced <div> for settings-panel"
-        if no and no.start() < nc.start():
-            depth += 1
-            i = no.end()
-        else:
-            depth -= 1
-            i = nc.end()
-    return src[start:i]
 
 
 def _build_test_page() -> str:
@@ -100,8 +70,7 @@ def _build_test_page() -> str:
     measure.
     """
     css = _CSS.read_text(encoding="utf-8")
-    panel = _extract_settings_panel_markup()
-    panel = panel.replace("{{VERSION_SUFFIX}}", "")
+    panel = settings_panel_markup()
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -215,13 +184,19 @@ def _measure_settings_panel(_browser, viewport_height: int) -> dict:
         context.close()
 
 
-def test_settings_panel_content_overflows_short_viewport(_browser) -> None:
+@pytest.fixture(scope="module")
+def _short(_browser) -> dict:
+    """The settings' scroll geometry in a 300px-high window, measured once."""
+    return _measure_settings_panel(_browser, viewport_height=300)
+
+
+def test_settings_panel_content_overflows_short_viewport(_short) -> None:
     """In a short viewport the form must be taller than the panel.
 
     This sanity check guards the rest of the test: if the form fits the
     viewport, "is it scrollable?" is meaningless.
     """
-    m = _measure_settings_panel(_browser, viewport_height=300)
+    m = _short
     assert m["scrollHeight"] > m["clientHeight"], (
         f"Settings form ({m['scrollHeight']}px) fits inside the panel "
         f"({m['clientHeight']}px) at viewport 300px — viewport is not "
@@ -229,7 +204,7 @@ def test_settings_panel_content_overflows_short_viewport(_browser) -> None:
     )
 
 
-def test_settings_panel_scrolls_when_content_overflows(_browser) -> None:
+def test_settings_panel_scrolls_when_content_overflows(_short) -> None:
     """``#settings-panel`` must scroll when its content exceeds the viewport.
 
     Reproduces the original bug: with the unfixed CSS the inner
@@ -237,7 +212,7 @@ def test_settings_panel_scrolls_when_content_overflows(_browser) -> None:
     to the panel's height so ``#settings-panel`` itself has nothing to
     scroll and ``scrollTop`` is stuck at 0.
     """
-    m = _measure_settings_panel(_browser, viewport_height=300)
+    m = _short
     assert m["finalScrollTop"] > 0, (
         f"Settings panel did not scroll: scrollTop stayed at "
         f"{m['finalScrollTop']} after scrollTo(99999).  "
@@ -247,7 +222,7 @@ def test_settings_panel_scrolls_when_content_overflows(_browser) -> None:
     )
 
 
-def test_settings_panel_last_field_reachable_via_scroll(_browser) -> None:
+def test_settings_panel_last_field_reachable_via_scroll(_short) -> None:
     """The last interactive control must become reachable after scrolling.
 
     ``#cfg-custom-headers`` is the last labelled input in the settings
@@ -257,7 +232,7 @@ def test_settings_panel_last_field_reachable_via_scroll(_browser) -> None:
     itself ends inside the window, so the user can actually click into
     it.
     """
-    m = _measure_settings_panel(_browser, viewport_height=300)
+    m = _short
     assert m["headersBottom"] is not None, "cfg-custom-headers missing"
     assert m["headersBottom"] > m["headersTop"], "cfg-custom-headers is not displayed"
     assert m["headersTopAtStart"] >= m["scrollerBottom"], (

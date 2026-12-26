@@ -20,32 +20,39 @@ out of install.sh against real git repositories.
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from kiss.core.processes import run_process_group
 from kiss.tests.conftest import posix_only
+from kiss.tests.test_install_open_webapp import install_sh_block
 
 pytestmark = posix_only("runs install.sh's update_brand_checkout under bash")
 
 _REPO = Path(__file__).resolve().parents[3]
 _INSTALL = _REPO / "install.sh"
-_FUNCTIONS = re.compile(
-    r"^hook_checkout_dir\(\) \{\n.*?^\}\n\nupdate_brand_checkout\(\) \{\n.*?^\}\n",
-    re.M | re.S,
-)
+TIMEOUT = 120
+"""Seconds any command of these tests may take: far more than any needs, it ends a hung one."""
+
+
+def _git_env(home: Path) -> dict[str, str]:
+    """A git environment of the test's own: a fixed identity, no system or user config."""
+    return {
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
+        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "HOME": str(home),
+    }
 
 
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True,
-        env={
-            "PATH": "/usr/bin:/bin:/usr/local/bin",
-            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
-            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x",
-            "HOME": str(cwd.parent),
-        },
+        env=_git_env(cwd.parent), timeout=TIMEOUT,
     ).stdout.strip()
 
 
@@ -64,9 +71,9 @@ def _make_origin_and_clone(tmp_path: Path) -> tuple[Path, Path]:
     _git(seed, "init", "-q", "-b", "main")
     (seed / "scripts").mkdir()
     _commit(seed, "scripts/install.sh", "#!/bin/bash\necho v1\n")
-    subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(origin)], check=True)
+    _git(tmp_path, "clone", "-q", "--bare", str(seed), str(origin))
     clone = tmp_path / "clone"
-    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
     return seed, clone
 
 
@@ -82,19 +89,32 @@ def _write_hook(tmp_path: Path, body: str) -> Path:
     return hook
 
 
+def _exec_hook(tmp_path: Path, clone: Path) -> Path:
+    """Write the hook a brand installer writes: it execs *clone*'s ``scripts/install.sh``."""
+    script = shlex.quote(str(clone / "scripts" / "install.sh"))
+    return _write_hook(tmp_path, f"#!/bin/bash\nexec {script} --from-kiss-install\n")
+
+
+def _double_quoted(path: Path) -> str:
+    """*path* as one double-quoted shell word, whatever characters the pytest root has."""
+    return '"' + re.sub(r'([\\"$`])', r"\\\1", str(path)) + '"'
+
+
 def _run(
     tmp_path: Path, func: str, hook: Path, env: dict[str, str] | None = None,
 ) -> tuple[str, int]:
-    """Run ``func <hook>`` as install.sh defines it; return (output, rc)."""
-    match = _FUNCTIONS.search(_INSTALL.read_text(encoding="utf-8"))
-    assert match, "hook_checkout_dir() + update_brand_checkout() not found in install.sh"
+    """Run ``func <hook>`` as install.sh defines it; return (output, rc).
+
+    *env* defaults to the test's own git environment (:func:`_git_env`).
+    """
     script = (
         'warn() { echo "   WARNING: $*"; }\n'
-        + match.group(0)
-        + f"{func} {str(hook)!r}\n"
+        + install_sh_block("kiss-brand-checkout")
+        + f'{func} "$1"\n'
     )
-    out = subprocess.run(
-        ["bash", "-c", script], capture_output=True, text=True, cwd=str(tmp_path), env=env,
+    out = run_process_group(
+        ["bash", "-c", script, "_", str(hook)], TIMEOUT,
+        env=env or _git_env(tmp_path), cwd=str(tmp_path),
     )
     return out.stdout + out.stderr, out.returncode
 
@@ -121,14 +141,14 @@ def _no_identity_env(tmp_path: Path) -> dict[str, str]:
 def test_the_hooks_checkout_is_the_work_tree_of_the_script_it_execs(tmp_path: Path) -> None:
     _seed, clone = _make_origin_and_clone(tmp_path)
     script = clone / "scripts" / "install.sh"
-    hook = _write_hook(
-        tmp_path, f"#!/bin/bash\n# written by x\nexec {script} --from-kiss-install\n",
-    )
+    exec_line = f"exec {shlex.quote(str(script))} --from-kiss-install\n"
+    hook = _write_hook(tmp_path, f"#!/bin/bash\n# written by x\n{exec_line}")
     out, rc = _run(tmp_path, "hook_checkout_dir", hook)
     assert rc == 0
     assert Path(out.strip()).resolve() == clone.resolve()
-    # A quoted script path, as a path with spaces would be written.
-    hook = _write_hook(tmp_path, f'#!/bin/bash\nexec "{script}" --from-kiss-install\n')
+    # A double-quoted script path, as a path with spaces would be written.
+    exec_line = f"exec {_double_quoted(script)} --from-kiss-install\n"
+    hook = _write_hook(tmp_path, f"#!/bin/bash\n{exec_line}")
     out, _ = _run(tmp_path, "hook_checkout_dir", hook)
     assert Path(out.strip()).resolve() == clone.resolve()
 
@@ -142,12 +162,12 @@ def test_a_checkout_path_with_spaces_is_found(tmp_path: Path) -> None:
     script = spaced / "scripts" / "install.sh"
     quoted = subprocess.run(
         ["bash", "-c", 'printf %q "$1"', "_", str(script)],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True, text=True, timeout=TIMEOUT,
     ).stdout
     assert "\\ " in quoted
     for body in (
         f"#!/bin/bash\nexec {quoted} --from-kiss-install\n",
-        f"#!/bin/bash\nexec '{script}' --from-kiss-install\n",
+        f"#!/bin/bash\nexec {shlex.quote(str(script))} --from-kiss-install\n",  # '...'
     ):
         hook = _write_hook(tmp_path, body)
         out, rc = _run(tmp_path, "hook_checkout_dir", hook)
@@ -169,7 +189,7 @@ def test_hooks_without_a_git_checkout_give_nothing(tmp_path: Path, body: str) ->
     a plain directory: nothing to update."""
     (tmp_path / "plain").mkdir()
     (tmp_path / "plain" / "script.sh").write_text("#!/bin/bash\n", encoding="utf-8")
-    hook = _write_hook(tmp_path, body.replace("{tmp}", str(tmp_path)))
+    hook = _write_hook(tmp_path, body.replace("{tmp}", shlex.quote(str(tmp_path))))
     out, rc = _run(tmp_path, "hook_checkout_dir", hook)
     assert (out.strip(), rc) == ("", 0)
     out, rc = _run(tmp_path, "update_brand_checkout", hook)
@@ -179,9 +199,7 @@ def test_hooks_without_a_git_checkout_give_nothing(tmp_path: Path, body: str) ->
 def test_the_checkout_is_rebased_onto_its_upstream(tmp_path: Path) -> None:
     """Upstream commits are pulled; a local commit and a dirty edit ride along."""
     seed, clone = _make_origin_and_clone(tmp_path)
-    hook = _write_hook(
-        tmp_path, f"#!/bin/bash\nexec {clone / 'scripts' / 'install.sh'} --from-kiss-install\n",
-    )
+    hook = _exec_hook(tmp_path, clone)
     # Up to date already: reported as such, nothing changes.
     head = _git(clone, "rev-parse", "--short", "HEAD")
     out, rc = _run(tmp_path, "update_brand_checkout", hook)
@@ -212,15 +230,14 @@ def test_a_machine_without_a_git_identity_still_rebases(tmp_path: Path) -> None:
     none configured gets a placeholder for the rebase instead of the
     forced update, and the commit keeps its author."""
     seed, clone = _make_origin_and_clone(tmp_path)
-    hook = _write_hook(
-        tmp_path, f"#!/bin/bash\nexec {clone / 'scripts' / 'install.sh'} --from-kiss-install\n",
-    )
+    hook = _exec_hook(tmp_path, clone)
     new = _commit(seed, "scripts/install.sh", "#!/bin/bash\necho v2\n")
     _git(seed, "push", "-q", str(tmp_path / "origin.git"), "main")
     local = _commit(clone, "local.txt", "mine\n")
     env = _no_identity_env(tmp_path)
     assert subprocess.run(
         ["git", "-C", str(clone), "var", "GIT_COMMITTER_IDENT"], env=env, capture_output=True,
+        timeout=TIMEOUT,
     ).returncode != 0
     out, rc = _run(tmp_path, "update_brand_checkout", hook, env)
     assert rc == 0
@@ -239,9 +256,7 @@ def test_a_conflicting_checkout_is_forced_to_upstream_with_a_backup(tmp_path: Pa
     """A local commit that conflicts with upstream cannot rebase: it is parked
     on a backup branch, the edits in a stash, and the tree reset to upstream."""
     seed, clone = _make_origin_and_clone(tmp_path)
-    hook = _write_hook(
-        tmp_path, f"#!/bin/bash\nexec {clone / 'scripts' / 'install.sh'} --from-kiss-install\n",
-    )
+    hook = _exec_hook(tmp_path, clone)
     new = _commit(seed, "scripts/install.sh", "#!/bin/bash\necho v2\n")
     _git(seed, "push", "-q", str(tmp_path / "origin.git"), "main")
     local = _commit(clone, "scripts/install.sh", "#!/bin/bash\necho mine\n")
@@ -269,9 +284,7 @@ def test_a_dirty_edit_that_conflicts_with_upstream_is_stashed(tmp_path: Path) ->
     with conflict markers in the tree.  The tree is cleaned (the edit stays
     in the stash) so the hook never runs a file with markers in it."""
     seed, clone = _make_origin_and_clone(tmp_path)
-    hook = _write_hook(
-        tmp_path, f"#!/bin/bash\nexec {clone / 'scripts' / 'install.sh'} --from-kiss-install\n",
-    )
+    hook = _exec_hook(tmp_path, clone)
     new = _commit(seed, "scripts/install.sh", "#!/bin/bash\necho v2\n")
     _git(seed, "push", "-q", str(tmp_path / "origin.git"), "main")
     (clone / "scripts" / "install.sh").write_text("#!/bin/bash\necho mine\n", encoding="utf-8")
@@ -286,9 +299,7 @@ def test_a_dirty_edit_that_conflicts_with_upstream_is_stashed(tmp_path: Path) ->
 
 def test_no_upstream_or_unreachable_remote_warns_and_keeps_the_code(tmp_path: Path) -> None:
     seed, clone = _make_origin_and_clone(tmp_path)
-    hook = _write_hook(
-        tmp_path, f"#!/bin/bash\nexec {clone / 'scripts' / 'install.sh'} --from-kiss-install\n",
-    )
+    hook = _exec_hook(tmp_path, clone)
     head = _git(clone, "rev-parse", "--short", "HEAD")
     # The remote vanishes: the fetch fails, the checkout stays.
     (tmp_path / "origin.git").rename(tmp_path / "gone.git")

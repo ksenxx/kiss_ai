@@ -19,7 +19,14 @@ base64 does not decode.  No mocks, patches or test doubles.
 
 from __future__ import annotations
 
+import base64
+import json
+from typing import Any
+
 from kiss.tests.server.test_chat_viewer_fanout_sweep1030 import _captured, _RunHarness
+
+_PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50).decode()
+_PDF_B64 = base64.b64encode(b"%PDF-1.4 sweep1030").decode()
 
 
 class TestMalformedAttachmentEntry(_RunHarness):
@@ -42,3 +49,29 @@ class TestMalformedAttachmentEntry(_RunHarness):
         self.assertEqual(
             ends, [("task_done", True)], "BUG: one malformed attachment entry failed the whole run"
         )
+
+
+class TestWellFormedAttachmentsReachTheModel(_RunHarness):
+    """An image and a PDF submitted with a run arrive in the model request."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.requests: list[str] = []
+
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        self.requests.append(json.dumps(request))
+        return super()._respond(request)
+
+    def test_image_and_pdf_are_delivered_with_their_mime_types(self) -> None:
+        entries = [
+            {"data": _PNG_B64, "mimeType": "image/png"},
+            {"data": _PDF_B64, "mimeType": "application/pdf"},
+        ]
+        worker = self._start(
+            "sweep1030-delivery-tab", "chat-sweep1030-delivery", "describe them",
+            attachments=entries,
+        )
+        self._finish(worker)
+        sent = "\n".join(self.requests)
+        self.assertIn(f"data:image/png;base64,{_PNG_B64}", sent)
+        self.assertIn(f"data:application/pdf;base64,{_PDF_B64}", sent)

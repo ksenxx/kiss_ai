@@ -32,35 +32,10 @@ from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import posix_only
 
 _INVALID_NAME = b"caf\xe9.txt"
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo on branch ``main`` with one initial commit."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    for key, val in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, val],
-            capture_output=True,
-            check=True,
-        )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
 
 
 def _stage_invalid_utf8_path(repo: Path) -> None:
@@ -71,6 +46,7 @@ def _stage_invalid_utf8_path(repo: Path) -> None:
             input=b"data\n",
             capture_output=True,
             check=True,
+            timeout=60,
         )
         .stdout.decode()
         .strip()
@@ -86,6 +62,7 @@ def _stage_invalid_utf8_path(repo: Path) -> None:
             b"100644," + sha.encode() + b"," + _INVALID_NAME,
         ],
         capture_output=True,
+        timeout=60,
     )
     assert result.returncode == 0, result.stderr
 
@@ -97,14 +74,14 @@ class TestInvalidUtf8Path:
     def test_has_uncommitted_changes_survives_invalid_utf8(self) -> None:
         """status output with a raw 0xE9 byte must not raise."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             _stage_invalid_utf8_path(repo)
             assert GitWorktreeOps.has_uncommitted_changes(repo) is True
 
     def test_copy_dirty_state_survives_invalid_utf8(self) -> None:
         """copy_dirty_state must still mirror the decodable dirty files."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             _stage_invalid_utf8_path(repo)
             (repo / "README.md").write_text("# Test\nuser edit\n")
             wt = Path(tmp) / "wt"
@@ -117,7 +94,7 @@ class TestInvalidUtf8Path:
         must not die with UnicodeDecodeError when the user's repo has a
         non-UTF-8 staged path alongside normal dirty edits."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             _stage_invalid_utf8_path(repo)
             (repo / "README.md").write_text("# Test\nuser edit\n")
 

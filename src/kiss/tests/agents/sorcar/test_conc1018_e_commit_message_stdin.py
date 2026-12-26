@@ -17,25 +17,18 @@ Real git repositories on disk, no mocks.
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, MergeResult, _git
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 
 HUGE_BODY = "x" * 140_000
 
 
 def _make_repo(path: Path) -> Path:
     """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t.com"], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "T"], check=True)
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "initial"], check=True)
-    return path
+    return make_repo(path)
 
 
 def _head_message(repo: Path) -> str:
@@ -73,8 +66,8 @@ def test_squash_merge_with_140kb_prompt_commits_and_leaves_tree_clean() -> None:
         repo = _make_repo(Path(tmp) / "repo")
         wt_dir = repo / ".kiss-worktrees" / "wt"
         assert GitWorktreeOps.create(repo, "kiss/wt", wt_dir)
-        subprocess.run(["git", "-C", str(wt_dir), "config", "user.email", "t@t.com"], check=True)
-        subprocess.run(["git", "-C", str(wt_dir), "config", "user.name", "T"], check=True)
+        git(wt_dir, "config", "user.email", "t@t.com")
+        git(wt_dir, "config", "user.name", "T")
         (wt_dir / "new.txt").write_text("from worktree\n")
         assert GitWorktreeOps.commit_all(wt_dir, "worktree change")
 

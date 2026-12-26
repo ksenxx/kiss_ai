@@ -14,63 +14,33 @@ work is silently stranded.  The fix is
 :meth:`ChatSorcarAgent._try_setup_worktree` right before
 ``sweep_orphaned_state``.
 
-Each test creates a real git repo in a temp dir, plants one or more
-``kiss/wt-*`` worktrees with the same on-disk state a killed-mid-task
-Sorcar process leaves behind (dirty index / dirty worktree / untracked
-files, saved ``branch.<name>.kiss-original`` and optionally
-``kiss-baseline`` config), then calls the reclaim path and asserts on
-the resulting merge commits, on-disk worktree directory, and remaining
-branches.
+The test here checks the other side of the reclaim: in a real git repo,
+a second agent's task must not reclaim the worktree of a first agent
+whose task is still registered as live; that worktree directory and its
+branch must survive.
 """
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.git_worktree import (
-    GitWorktreeOps,
-    _git,
-)
+from kiss.agents.sorcar.git_worktree import GitWorktreeOps
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
-from kiss.tests.agents.sorcar.test_reclaim_orphaned_worktrees import (  # noqa: F401
-    _make_repo,
-    _redirect_db,
-    _restore_db,
-)
-from kiss.tests.agents.sorcar.test_worktree_chat_workflow import (
-    _patch_super_run,
-    _unpatch_super_run,
-)
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase, make_repo
+from kiss.tests.agents.sorcar.test_reclaim_orphaned_worktrees import run_create_worktree_task
 
 
-def _first_line_of_head(repo: Path) -> str:
-    result = _git("log", "-1", "--pretty=%s", cwd=repo)
-    return result.stdout.strip()
-
-
-class TestReclaimWiredIntoWorktreeAgent:
+class TestReclaimWiredIntoWorktreeAgent(TempDbTestBase):
     """End-to-end via ChatSorcarAgent: next task adopts orphans."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.db_saved = _redirect_db(self.tmpdir)
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-        self.original_run = _patch_super_run()
-
-    def teardown_method(self) -> None:
-        _unpatch_super_run(self.original_run)
-        _restore_db(self.db_saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_agent_own_worktree_is_not_reclaimed(self) -> None:
-        # First agent creates a worktree (its canned run calls
-        # ``create_worktree`` the way the model would) and pauses.
+        self.repo = make_repo(Path(self.tmpdir) / "repo")
+        # First agent creates a worktree (its scripted model calls
+        # ``create_worktree``) and finishes without merging.
         agent1 = ChatSorcarAgent("test1")
-        agent1.run(prompt_template="task-a", work_dir=str(self.repo))
+        run_create_worktree_task(agent1, "task-a", self.repo)
         own_wt = agent1._wt
         assert own_wt is not None
         # Simulate the server registering the live task (the reclaim
@@ -97,11 +67,7 @@ class TestReclaimWiredIntoWorktreeAgent:
         # set and deleted a live sibling's worktree.
         agent2 = ChatSorcarAgent("test2")
         try:
-            agent2.run(
-                prompt_template="task-b",
-                work_dir=str(self.repo),
-                printer=JsonPrinter(),
-            )
+            run_create_worktree_task(agent2, "task-b", self.repo, printer=JsonPrinter())
 
             # agent1's worktree must still exist.
             assert own_wt.wt_dir.exists()

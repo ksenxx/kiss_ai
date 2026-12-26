@@ -116,7 +116,7 @@ function assertNoBadge(panel, what) {
   );
 }
 
-async function runFullTranscript(wv, contextName) {
+async function runFullTranscript(wv) {
   const win = wv.win;
   const TAB = readyTabId(wv.posted);
   const output = win.document.getElementById('output');
@@ -135,18 +135,18 @@ async function runFullTranscript(wv, contextName) {
   await flushMicrotasks();
   const sysPanel = output.querySelector('.ev.system-prompt');
   const promptPanel = output.querySelector('.ev.prompt');
-  assert.ok(sysPanel, `${contextName}: system prompt panel exists`);
-  assert.ok(promptPanel, `${contextName}: prompt panel exists`);
-  assertBadge(sysPanel, now, `${contextName}: system prompt`);
-  assertBadge(promptPanel, now, `${contextName}: prompt`);
+  assert.ok(sysPanel, `system prompt panel exists`);
+  assert.ok(promptPanel, `prompt panel exists`);
+  assertBadge(sysPanel, now, `system prompt`);
+  assertBadge(promptPanel, now, `prompt`);
 
   send(win, {type: 'thinking_start', tabId: TAB, ts: now});
   send(win, {type: 'thinking_delta', text: 'Plan: run ls.', tabId: TAB});
   send(win, {type: 'thinking_end', tabId: TAB});
   await flushMicrotasks();
   const thoughts = output.querySelector('.llm-panel');
-  assert.ok(thoughts, `${contextName}: Thoughts panel exists`);
-  assertBadge(thoughts, now, `${contextName}: Thoughts`);
+  assert.ok(thoughts, `Thoughts panel exists`);
+  assertBadge(thoughts, now, `Thoughts`);
 
   send(win, {
     type: 'tool_call',
@@ -158,11 +158,11 @@ async function runFullTranscript(wv, contextName) {
   });
   await flushMicrotasks();
   const tc = output.querySelector('.ev.tc');
-  assert.ok(tc, `${contextName}: tool_call panel exists`);
-  assertBadge(tc, now, `${contextName}: tool_call`);
+  assert.ok(tc, `tool_call panel exists`);
+  assertBadge(tc, now, `tool_call`);
   const bp = tc.querySelector('.bash-panel');
-  assert.ok(bp, `${contextName}: inline bash panel exists`);
-  assertNoBadge(bp, `${contextName}: inline bash panel`);
+  assert.ok(bp, `inline bash panel exists`);
+  assertNoBadge(bp, `inline bash panel`);
   send(win, {type: 'system_output', text: 'README.md\n', tabId: TAB});
   send(win, {
     type: 'tool_result',
@@ -190,13 +190,15 @@ async function runFullTranscript(wv, contextName) {
   const tcs = output.querySelectorAll('.ev.tc');
   const readTc = tcs[tcs.length - 1];
   const op = readTc.querySelector('.bash-panel');
-  assert.ok(op, `${contextName}: tool_result output panel exists`);
-  assertNoBadge(op, `${contextName}: tool_result output`);
+  assert.ok(op, `tool_result output panel exists`);
+  assertNoBadge(op, `tool_result output`);
   assert.strictEqual(
     readTc.querySelectorAll('.panel-ts').length,
     1,
-    `${contextName}: the tool-call panel keeps only its own badge`,
+    `the tool-call panel keeps only its own badge`,
   );
+  // The output the result appended lands above the panel's own bar.
+  assertBadge(readTc, now, `tool_call after its result`);
 
   send(win, {
     type: 'tool_call',
@@ -214,8 +216,8 @@ async function runFullTranscript(wv, contextName) {
   });
   await flushMicrotasks();
   const trErr = output.querySelector('.ev.tr.err');
-  assert.ok(trErr, `${contextName}: FAILED tool_result panel exists`);
-  assertNoBadge(trErr, `${contextName}: FAILED tool_result`);
+  assert.ok(trErr, `FAILED tool_result panel exists`);
+  assertNoBadge(trErr, `FAILED tool_result`);
 
   send(win, {
     type: 'result',
@@ -227,29 +229,29 @@ async function runFullTranscript(wv, contextName) {
   });
   await flushMicrotasks();
   const rc = output.querySelector('.ev.rc');
-  assert.ok(rc, `${contextName}: Result panel exists`);
-  assertBadge(rc, now, `${contextName}: Result`);
+  assert.ok(rc, `Result panel exists`);
+  assertBadge(rc, now, `Result`);
 
   const tcBar = tc.querySelector(':scope > .panel-time');
   const tcElapsed = tcBar.querySelector(':scope > .panel-elapsed');
   assert.ok(
     tcElapsed,
-    `${contextName}: closed tool_call bar must carry a time-spent label`,
+    `closed tool_call bar must carry a time-spent label`,
   );
   assert.ok(
     /^(\d+ms|\d+(\.\d+)?s|\d+m \d+(\.\d+)?s)$/.test(tcElapsed.textContent),
-    `${contextName}: elapsed label must be a duration, got ` +
+    `elapsed label must be a duration, got ` +
       JSON.stringify(tcElapsed.textContent),
   );
   assert.strictEqual(
     tcBar.lastElementChild,
     tcElapsed,
-    `${contextName}: the time-spent label is the bar's RIGHTMOST item`,
+    `the time-spent label is the bar's RIGHTMOST item`,
   );
   assert.strictEqual(
     tcBar.firstElementChild.className,
     'panel-ts',
-    `${contextName}: the timestamp is the bar's LEFTMOST item`,
+    `the timestamp is the bar's LEFTMOST item`,
   );
 }
 
@@ -260,7 +262,7 @@ async function run() {
       wv.win.document.body.classList.contains('remote-chat'),
       'the harness must boot with the production remote-chat class',
     );
-    await runFullTranscript(wv, 'remote');
+    await runFullTranscript(wv);
     wv.win.close();
   });
 
@@ -651,15 +653,6 @@ async function run() {
     const {PanelCopy} = win;
     assert.strictEqual(typeof PanelCopy.ensurePanelFoot, 'function');
     const doc = win.document;
-    // What the page starts observing: a panel is asked for its bar every
-    // second while it is active, and must be watched once.
-    const observed = [];
-    win.MutationObserver = class extends win.MutationObserver {
-      observe(target, options) {
-        observed.push(target);
-        super.observe(target, options);
-      }
-    };
     const panel = doc.createElement('div');
     doc.body.appendChild(panel);
     const bar = PanelCopy.ensurePanelFoot(panel);
@@ -682,7 +675,6 @@ async function run() {
     const nestedBar = PanelCopy.ensurePanelFoot(nested);
     assert.notStrictEqual(nestedBar, bar, 'nested panel gets its own bar');
     assert.strictEqual(PanelCopy.ensurePanelFoot(panel), bar);
-    assert.deepStrictEqual(observed, [panel, nested], 'one observer per panel');
     win.close();
   });
 

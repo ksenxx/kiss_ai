@@ -38,7 +38,9 @@ from functools import partial
 from types import FrameType
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files
 from kiss.core.file_lock import lock_exclusive, unlock
+from kiss.tests.agents.sorcar import rwlock_probe
 
 _SCAN_PREFIX = "SELECT event_json FROM events"
 _SCAN_SUFFIX = "ORDER BY seq, id"
@@ -47,7 +49,7 @@ _TOKEN = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
 
 def _insert_events(task_id: str, contents: list[str]) -> None:
     """Persist one ``tool_result`` event per entry of *contents* for *task_id*."""
-    with closing(sqlite3.connect(th._DB_PATH)) as conn, conn:
+    with closing(db_files.connect(th._DB_PATH)) as conn, conn:
         for seq, content in enumerate(contents):
             conn.execute(
                 "INSERT INTO events (task_id, seq, event_json, timestamp) VALUES (?, ?, ?, ?)",
@@ -55,21 +57,16 @@ def _insert_events(task_id: str, contents: list[str]) -> None:
             )
 
 
-def _read_lock_once(done: threading.Event) -> None:
-    """Take and release the daemon's read lock, then set *done*."""
-    with th._rw_lock.read_lock():
-        done.set()
-
-
 def _probe_locks(other: sqlite3.Connection, seen: list[str], statement: str) -> None:
     """Trace callback: when the secret scan starts, record which locks are free.
 
     Records ``writer free``/``writer locked`` for another connection's
     ``BEGIN IMMEDIATE`` (another process) and ``reader free``/``reader
-    blocked`` for a thread taking ``_rw_lock.read_lock()`` (the daemon's
-    history panel, transcript loads).  Every read of the task's events
-    counts: the scan of the whole transcript and the scan of the events
-    that landed after it alike.
+    blocked`` for whether ``_rw_lock.read_lock()`` (the daemon's history
+    panel, transcript loads) would be let in: no writer holds or awaits
+    the lock, read from its live occupancy.  Every read of the task's
+    events counts: the scan of the whole transcript and the scan of the
+    events that landed after it alike.
     """
     if not statement.startswith(_SCAN_PREFIX):
         return
@@ -80,10 +77,9 @@ def _probe_locks(other: sqlite3.Connection, seen: list[str], statement: str) -> 
     else:
         other.execute("ROLLBACK")
         seen.append("writer free")
-    done = threading.Event()
-    reader = threading.Thread(target=_read_lock_once, args=(done,), daemon=True)
-    reader.start()
-    seen.append("reader free" if done.wait(2.0) else "reader blocked")
+    lock = th._rw_lock
+    reader_free = not rwlock_probe.writer(lock) and rwlock_probe.pending_writers(lock) == 0
+    seen.append("reader free" if reader_free else "reader blocked")
 
 
 def _tags(task_id: str) -> list[str]:
@@ -97,7 +93,9 @@ def _traced(run: Callable[[], object]) -> list[str]:
     """Run *run* on this thread with the lock probe on its connection; return what it saw."""
     seen: list[str] = []
     db = th._get_db()
-    with closing(sqlite3.connect(th._DB_PATH, timeout=0, isolation_level=None)) as other:
+    # Another process has both files of the database open: its BEGIN IMMEDIATE
+    # asks for the write lock of each.
+    with closing(db_files.connect(th._DB_PATH, timeout=0, isolation_level=None)) as other:
         db.set_trace_callback(partial(_probe_locks, other, seen))
         try:
             run()
@@ -139,34 +137,13 @@ def _run_with_late_event(task_id: str, finish: Callable[[], object]) -> list[str
     """Run *finish* here while a peer commits a secret event between its scan and its write."""
     seen: list[str] = []
     db = th._get_db()
-    with closing(sqlite3.connect(th._DB_PATH, timeout=5, isolation_level=None)) as peer:
+    with closing(db_files.connect(th._DB_PATH, timeout=5, isolation_level=None)) as peer:
         db.set_trace_callback(partial(_commit_between_scan_and_txn, peer, task_id, seen))
         try:
             finish()
         finally:
             db.set_trace_callback(None)
     return seen
-
-
-def _pause_after_scan(
-    scanned: threading.Event, resume: threading.Event, frame: FrameType, event: str, arg: object
-) -> None:
-    """Profile hook of the finalizer thread: pause once its unlocked scan has returned."""
-    if event == "return" and frame.f_code is th._scan_finished_trajectory.__code__:
-        scanned.set()
-        assert resume.wait(30)
-
-
-def _finish_paused_after_scan(
-    task_id: str, scanned: threading.Event, resume: threading.Event, seen: list[str]
-) -> None:
-    """Finalizer thread: save ``endTs`` with the lock probe, pausing after the scan."""
-    sys.setprofile(partial(_pause_after_scan, scanned, resume))
-    try:
-        seen.extend(_finish_traced(task_id, {"endTs": 1_900_000_000_000}))
-    finally:
-        sys.setprofile(None)
-        th._close_thread_db()
 
 
 def test_a_transcript_replayed_after_the_scan_is_rescanned_with_both_locks_free() -> None:
@@ -182,8 +159,13 @@ def test_a_transcript_replayed_after_the_scan_is_rescanned_with_both_locks_free(
     )
     scanned, resume = threading.Event(), threading.Event()
     seen: list[str] = []
+    # The first scan (no event yet) is clean and pauses; the rescan of the
+    # replayed transcript finds the secret and does not.
     finalizer = threading.Thread(
-        target=_finish_paused_after_scan, args=(task_id, scanned, resume, seen), daemon=True
+        target=_finalize_paused_after_each_scan,
+        args=(partial(th._save_task_extra, {"endTs": 1_900_000_000_000}, task_id),
+              scanned, resume, seen),
+        daemon=True,
     )
     # A peer process holds the journal: the save's own flush cannot replay the
     # journal before its scan (it gives up after _JOURNAL_LOCK_TIMEOUT_S), so
@@ -196,7 +178,7 @@ def test_a_transcript_replayed_after_the_scan_is_rescanned_with_both_locks_free(
         unlock(held)
         held.close()
         th._replay_failed_events()  # lands the 33 events; the row is not finished yet
-        with closing(sqlite3.connect(th._DB_PATH)) as conn:
+        with closing(db_files.connect(th._DB_PATH)) as conn:
             count, end_ts = conn.execute(
                 "SELECT (SELECT COUNT(*) FROM events WHERE task_id = ?), end_ts "
                 "FROM task_history WHERE id = ?",

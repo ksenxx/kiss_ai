@@ -23,43 +23,13 @@ These integration tests use real on-disk git repos (no mocks).
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps, _git
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import seed_worktree
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True,
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
 
 
 def _setup_pending_agent(repo: Path, branch: str) -> tuple[ChatSorcarAgent, Path]:
@@ -85,7 +55,7 @@ class TestDiscardCorruptedWorktree:
     def test_discard_removes_corrupt_dir_and_branch(self) -> None:
         """The directory and the branch are both gone after discard()."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-bh3-corrupt"
             agent, wt_dir = _setup_pending_agent(repo, branch)
 
@@ -107,7 +77,7 @@ class TestDiscardLockedWorktree:
     def test_discard_removes_locked_dir_and_branch(self) -> None:
         """The directory and the branch are both gone after discard()."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-bh3-locked"
             agent, wt_dir = _setup_pending_agent(repo, branch)
 

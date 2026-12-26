@@ -29,21 +29,24 @@ from __future__ import annotations
 import base64
 import logging
 import os
-import shutil
 import stat
 import sys
-import tempfile
 import threading
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from kiss.core.locked import locked_call
+from kiss.core.utils import _sharing_violation_may_clear
 from kiss.server.fs_actions import MUTATION_LOCK, fs_action
 from kiss.server.web_server import _OPEN_BINARY_MAX_BYTES
 from kiss.tests.conftest import IS_WINDOWS
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     _request,
@@ -53,18 +56,58 @@ from kiss.tests.server.test_explorer_scm_commands import (
 _BINARY = bytes(range(256)) * 3 + b"\0\0\r\n\0"
 
 
-@pytest.fixture
-def folder() -> Iterator[Path]:
-    """A fresh, symlink-free temp folder (the daemon reports resolved paths)."""
-    path = Path(os.path.realpath(tempfile.mkdtemp(prefix="kiss-upload-")))
-    yield path
-    shutil.rmtree(path, ignore_errors=True)
+@contextmanager
+def _profiled(hook: Callable[[Any, str, Any], None]) -> Iterator[None]:
+    """Run the block with *hook* as this thread's profiler, then put the previous one back."""
+    prior = sys.getprofile()
+    sys.setprofile(hook)
+    try:
+        yield
+    finally:
+        sys.setprofile(prior)
+
+
+def _started_upload(
+    folder: Path, name: str, data: bytes, **kw: Any,
+) -> tuple[threading.Thread, list[dict[str, Any]]]:
+    """Start :func:`_upload` on a daemon thread; return it and the list its reply goes to.
+
+    Daemon, and joined with a bound by the tests: an upload stuck on a
+    lock fails its test instead of holding pytest at exit.
+    """
+    results: list[dict[str, Any]] = []
+    worker = threading.Thread(
+        target=_upload_into, args=(results, folder, name, data), kwargs=kw, daemon=True,
+    )
+    worker.start()
+    return worker, results
+
+
+def _upload_into(
+    results: list[dict[str, Any]], folder: Path, name: str, data: bytes, **kw: Any,
+) -> None:
+    """Upload *data* as *name* into *folder*; append the reply, or what it raised, to *results*."""
+    try:
+        results.append(_upload(folder, name, data, **kw))
+    except Exception as exc:  # the test's comparison of *results* then shows it
+        results.append({"raised": repr(exc)})
 
 
 def _upload(folder: Path, name: str, data: bytes, **kw: Any) -> dict[str, Any]:
     """Upload *data* as *name* into *folder*, the workspace itself unless *kw* says otherwise."""
     kw.setdefault("root", str(folder))
     return fs_action("upload", str(kw.pop("dest_dir", folder)), name=name, data=data, **kw)
+
+
+def _noted_for(path: Path, called: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note a sharing-violation retry on *path* only (a :class:`Pause` matching, via partial).
+
+    The upload also reads its config through the same retry helper; that
+    call is for another path and must not count as meeting the reader.
+    """
+    if frame_locals.get("path") == path:
+        called.set()
+    return False
 
 
 def _names(folder: Path) -> set[str]:
@@ -115,17 +158,27 @@ def test_overwrite_replaces_the_file_in_one_step_and_keeps_the_rest(folder: Path
     target = folder / "doc.txt"
     target.write_bytes(b"OLD CONTENT")
     target.chmod(0o750)
-    with ThreadPoolExecutor(1) as pool, target.open("rb") as reader:  # opened before
-        upload = pool.submit(_upload, folder, "doc.txt", _BINARY, overwrite=True)
-        if IS_WINDOWS:
-            # Windows renames no file onto one that is open: the upload
-            # waits for the reader to let go of the file.
-            with pytest.raises(TimeoutError):
-                upload.result(0.3)
-        else:
-            upload.result(10)
-        assert reader.read() == b"OLD CONTENT"  # still the old file, never truncated
-    assert upload.result(10) == {"ok": True, "path": str(target)}
+    refused = threading.Event()
+    reader = target.open("rb")  # opened before
+    upload: threading.Thread | None = None
+    try:
+        with Pause(_sharing_violation_may_clear.__code__, partial(_noted_for, target, refused)):
+            upload, results = _started_upload(folder, "doc.txt", _BINARY, overwrite=True)
+            if IS_WINDOWS:
+                # Windows renames no file onto one that is open: the upload
+                # waits for the reader to let go of the file.
+                assert refused.wait(10), "the upload never met the open reader"
+                assert upload.is_alive()
+            else:
+                upload.join(10)
+                assert not refused.is_set()
+            assert reader.read() == b"OLD CONTENT"  # still the old file, never truncated
+    finally:
+        reader.close()
+        if upload is not None:
+            upload.join(10)
+    assert upload is not None and not upload.is_alive()
+    assert results == [{"ok": True, "path": str(target)}]
     assert target.read_bytes() == _BINARY
     # Windows has no such bits: a file that may be written says 0o666.
     assert stat.S_IMODE(target.stat().st_mode) == (0o666 if IS_WINDOWS else 0o750)
@@ -242,50 +295,48 @@ def test_a_folder_swapped_for_a_link_after_the_checks_is_not_entered(
             (parent / swap).rename(parent / "moved")
             (parent / swap).symlink_to(outside, target_is_directory=True)
 
-    sys.setprofile(editor)
-    try:
+    with _profiled(editor):
         result = _upload(parent / menu, name, b"X", root=str(parent), overwrite=overwrite)
-    finally:
-        sys.setprofile(None)
     assert swapped and "error" in result, result
     assert not list(folder.rglob("entry"))
     assert _names(outside) == {"sub"}
 
 
-def test_a_name_taken_while_the_file_is_written_is_kept(folder: Path) -> None:
-    """Another program creates the name after the check: its file stays, nothing is staged."""
+@pytest.mark.parametrize(
+    ("name", "made", "reply"),
+    [
+        ("race.txt", "file", {"error": "A file or folder race.txt already exists", "exists": True}),
+        (
+            "race", "folder",
+            {"error": "A folder race is in the way: a folder is not replaced by a file"},
+        ),
+    ],
+)
+def test_a_name_taken_while_the_file_is_written_is_kept(
+    folder: Path, name: str, made: str, reply: dict[str, Any],
+) -> None:
+    """Another program creates the name after the check: its entry stays, nothing is staged.
 
-    def writer(frame: Any, event: str, arg: Any) -> None:
-        if event == "call" and frame.f_code.co_name == "_rename_noreplace":
-            sys.setprofile(None)
-            (folder / "race.txt").write_text("OTHER")
+    A folder gets the reply of a folder there from the start, without
+    ``exists``: asking to replace it would be in vain.
+    """
+    entry = folder / name
+    taken = False
 
-    sys.setprofile(writer)
-    try:
-        result = _upload(folder, "race.txt", b"MINE")
-    finally:
-        sys.setprofile(None)
-    assert result == {"error": "A file or folder race.txt already exists", "exists": True}
-    assert (folder / "race.txt").read_text() == "OTHER"
-    assert _names(folder) == {"race.txt"}
+    def other_program(frame: Any, event: str, arg: Any) -> None:
+        nonlocal taken
+        if not taken and event == "call" and frame.f_code.co_name == "_rename_noreplace":
+            taken = True
+            if made == "file":
+                entry.write_text("OTHER")
+            else:
+                entry.mkdir()
 
-
-def test_a_folder_made_while_the_file_is_written_is_refused_without_exists(folder: Path) -> None:
-    """The reply of a folder there from the start: asking to replace it would be in vain."""
-
-    def maker(frame: Any, event: str, arg: Any) -> None:
-        if event == "call" and frame.f_code.co_name == "_rename_noreplace":
-            sys.setprofile(None)
-            (folder / "race").mkdir()
-
-    sys.setprofile(maker)
-    try:
-        result = _upload(folder, "race", b"MINE")
-    finally:
-        sys.setprofile(None)
-    assert result == {"error": "A folder race is in the way: a folder is not replaced by a file"}
-    assert (folder / "race").is_dir()
-    assert _names(folder) == {"race"}
+    with _profiled(other_program):
+        result = _upload(folder, name, b"MINE")
+    assert taken and result == reply
+    assert (entry.read_text() == "OTHER") if made == "file" else entry.is_dir()
+    assert _names(folder) == {name}
 
 
 @pytest.mark.parametrize("kind", ["file", "link"])
@@ -297,35 +348,51 @@ def test_a_failed_replacement_leaves_no_staged_file(folder: Path, kind: str) -> 
     else:
         entry.symlink_to(folder / "nowhere")
 
+    replaced = False
+
     def writer(frame: Any, event: str, arg: Any) -> None:
-        if event == "c_call" and arg is os.replace:
-            sys.setprofile(None)
+        nonlocal replaced
+        if not replaced and event == "c_call" and arg is os.replace:
+            replaced = True
             entry.unlink()
             entry.mkdir()
 
-    sys.setprofile(writer)
-    try:
+    with _profiled(writer):
         result = _upload(folder, "doc.txt", b"NEW", overwrite=True)
-    finally:
-        sys.setprofile(None)
+    assert replaced, "the upload never replaced the entry"
     assert result == {"error": "A folder doc.txt is in the way: a folder is not replaced by a file"}
     assert entry.is_dir()
     assert _names(folder) == {"doc.txt"}
 
 
-def _upload_into(results: list[dict[str, Any]], folder: Path) -> None:
-    """Upload the file ``a`` into *folder* and append the reply to *results*."""
-    results.append(_upload(folder, "a", b"A"))
+def _waits_for_mutation_lock(thread: threading.Thread) -> bool:
+    """Whether *thread* gets into ``locked_call`` for :data:`MUTATION_LOCK` within 10 s."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(thread.ident or -1)
+        while frame is not None:
+            if frame.f_code is locked_call.__code__ and frame.f_locals.get("lock") is MUTATION_LOCK:
+                return True
+            frame = frame.f_back
+        time.sleep(0.01)
+    return False
 
 
 def test_an_upload_waits_for_the_tree_lock(folder: Path) -> None:
-    results: list[dict[str, Any]] = []
-    with MUTATION_LOCK:
-        worker = threading.Thread(target=_upload_into, args=(results, folder))
-        worker.start()
-        worker.join(0.3)
-        assert worker.is_alive() and not (folder / "a").exists()
-    worker.join(10)
+    worker: threading.Thread | None = None
+    MUTATION_LOCK.acquire()
+    try:
+        worker, results = _started_upload(folder, "a", b"A")
+        assert _waits_for_mutation_lock(worker), "the upload never came for the tree lock"
+        worker.join(0.1)
+        assert worker.is_alive() and results == [] and not (folder / "a").exists()
+    finally:
+        MUTATION_LOCK.release()
+        if worker is not None:
+            worker.join(10)
+            # Checked here so a failed assertion above still reports a stuck
+            # upload; raising in finally chains the earlier error.
+            assert not worker.is_alive(), "the upload did not finish"
     assert results == [{"ok": True, "path": str(folder / "a")}]
 
 

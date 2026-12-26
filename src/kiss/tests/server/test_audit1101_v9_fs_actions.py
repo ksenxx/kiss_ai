@@ -20,6 +20,7 @@ interleaving is the same on every run.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import stat
@@ -27,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -35,13 +36,57 @@ import pytest
 
 from kiss.server import fs_actions
 from kiss.server.fs_actions import fs_action
+from kiss.tests.conftest import in_call, wait_for
 
 
-def _pause_before_transfer(paused: threading.Event, release: threading.Event) -> Callable[..., Any]:
+@contextlib.contextmanager
+def _profile(hook: Callable[..., Any]) -> Iterator[None]:
+    """Set the ``sys.setprofile`` *hook* of this thread for the block.
+
+    The profiler the thread had (the test runner's, a coverage run's)
+    is set again when the block ends, however it ends.
+    """
+    previous = sys.getprofile()
+    sys.setprofile(hook)
+    try:
+        yield
+    finally:
+        sys.setprofile(previous)
+
+
+def _other_filesystem(source: Path) -> tempfile.TemporaryDirectory[str] | None:
+    """A new folder on a writable filesystem other than *source*'s, or None where there is none.
+
+    The folder is made, not assumed: a ``/dev/shm`` that is missing or
+    mounted read-only, or one on *source*'s own device, is no second
+    filesystem.  The caller removes the folder (``with``, or ``cleanup``).
+    """
+    try:
+        folder = tempfile.TemporaryDirectory(prefix="kiss-fs-actions-", dir="/dev/shm")
+    except OSError:
+        return None
+    if os.stat(folder.name).st_dev == source.stat().st_dev:
+        folder.cleanup()
+        return None
+    return folder
+
+
+def _second_filesystem(source: Path) -> tempfile.TemporaryDirectory[str]:
+    """As :func:`_other_filesystem`, skipping the test on a host that has none."""
+    folder = _other_filesystem(source)
+    if folder is None:
+        pytest.skip("requires a second writable filesystem at /dev/shm")
+    return folder
+
+
+def _pause_before_transfer(
+    paused: threading.Event, release: threading.Event, expired: threading.Event
+) -> Callable[..., Any]:
     """A profile hook that parks its thread once, right before the request's transfer.
 
     The transfer is ``os.rename`` for a rename and ``_transfer`` for a
-    paste; both come after the destination's absence check.
+    paste; both come after the destination's absence check.  A park that
+    *release* did not end within a minute sets *expired*.
     """
 
     def hook(frame: Any, event: str, arg: Any) -> None:
@@ -51,7 +96,8 @@ def _pause_before_transfer(paused: threading.Event, release: threading.Event) ->
         at_transfer = event == "call" and frame.f_code is fs_actions._transfer.__code__
         if (at_rename or at_transfer) and not paused.is_set():
             paused.set()
-            release.wait(10)
+            if not release.wait(60):
+                expired.set()
 
     return hook
 
@@ -69,33 +115,39 @@ def test_two_unconfirmed_requests_for_one_name_keep_the_first(tmp_path: Path, ac
         target, dest = tmp_path / "dest" / "item", str(tmp_path / "dest")
     first.write_text("FIRST")
     second.write_text("SECOND")
-    paused, release = threading.Event(), threading.Event()
+    paused, release, expired = threading.Event(), threading.Event(), threading.Event()
     results: dict[str, dict[str, Any]] = {}
 
     def request(name: str, src: Path) -> None:
         results[name] = fs_action(action, str(src), dest=dest, overwrite=False)
 
     def first_request() -> None:
-        sys.setprofile(_pause_before_transfer(paused, release))
-        try:
+        with _profile(_pause_before_transfer(paused, release, expired)):
             request("first", first)
-        finally:
-            sys.setprofile(None)
 
     first_thread = threading.Thread(target=first_request)
     second_thread = threading.Thread(target=request, args=("second", second))
     first_thread.start()
     try:
         assert paused.wait(10), "the first request never reached its transfer"
+        # The parked first request holds the mutation lock ...
+        unlocked = fs_actions.MUTATION_LOCK.acquire(blocking=False)
+        if unlocked:
+            fs_actions.MUTATION_LOCK.release()
+        assert not unlocked, "the transfer is unlocked"
         second_thread.start()
-        # Before the fix the second request ran to completion here; now
-        # it waits for the first one.
-        second_thread.join(1.0)
+        # ... and the second, entered, waits for it (before the fix it
+        # ran to completion here).
+        assert wait_for(lambda: in_call(second_thread, "fs_action"), 10)
+        second_thread.join(0.5)
+        assert second_thread.is_alive(), "the second request did not wait for the first"
     finally:
         release.set()
-    first_thread.join(10)
-    second_thread.join(10)
+        first_thread.join(10)
+        if second_thread.ident is not None:
+            second_thread.join(10)
     assert not first_thread.is_alive() and not second_thread.is_alive()
+    assert not expired.is_set(), "the first request resumed before the test released it"
 
     assert results["first"] == {"ok": True, "path": str(target)}
     assert results["second"] == {
@@ -146,15 +198,12 @@ def test_external_destination_survives_no_clobber(
             else:
                 target.write_text("EDITOR")
 
-    sys.setprofile(editor)
-    try:
+    with _profile(editor):
         result = fs_action(
             "copy" if action == "copy-name" else action, str(src),
             dest=str(target if action == "rename" else tmp_path if action == "copy-name" else dest),
             overwrite=action == "copy-name",
         )
-    finally:
-        sys.setprofile(None)
     assert created, "the transfer hook never ran"
     assert result == {"error": f"A file or folder {target.name} already exists", "exists": True}
     if kind == "directory":
@@ -183,11 +232,8 @@ def test_overwrite_move_keeps_recreated_source(tmp_path: Path, kind: str) -> Non
             src.write_text("NEW EDITOR SAVE")
             saved = True
 
-    sys.setprofile(editor)
-    try:
+    with _profile(editor):
         result = fs_action("move", str(src), dest=str(dest), overwrite=True)
-    finally:
-        sys.setprofile(None)
     assert saved, "the post-rename hook never ran"
     assert result == {"ok": True, "path": str(target)}
     assert src.read_text() == "NEW EDITOR SAVE"
@@ -200,58 +246,47 @@ def test_overwrite_move_keeps_recreated_source(tmp_path: Path, kind: str) -> Non
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
-@pytest.mark.parametrize("race", ["none", "replace", "remove", "after-claim", "recreate"])
+@pytest.mark.parametrize("race", ["none", "after-claim", "recreate"])
 @pytest.mark.parametrize("kind", ["file", "directory", "symlink"])
 def test_cross_device_move_owns_source_cleanup(
     tmp_path: Path, overwrite: bool, race: str, kind: str,
 ) -> None:
-    """The copy fallback cleans only the copied entry, not its replacement."""
-    shared = Path("/dev/shm")
-    if not shared.is_dir() or shared.stat().st_dev == tmp_path.stat().st_dev:
-        pytest.skip("requires a second writable filesystem at /dev/shm")
+    """The copy fallback cleans only the copied entry, not its replacement.
+
+    The move takes the source's name before it copies (the claim), so an
+    editor's save at that name is a new entry: one made right after the
+    claim (``after-claim``) or once the source was copied (``recreate``).
+    """
     src = tmp_path / "item"
     _make_source(src, kind)
     saved = False
 
     def editor(frame: Any, event: str, arg: Any) -> None:
         nonlocal saved
-        copied = event == "return" and frame.f_code.co_name in ("_copy_file", "_copy_folder")
-        linked = (
-            event == "c_return" and arg is os.symlink and frame.f_code.co_name == "move"
-        )
         if (
             event == "c_return" and arg is os.rename
             and frame.f_code.co_name == "_rename_or_copy" and race == "after-claim"
         ):
+            assert not os.path.lexists(src)
             src.write_text("NEW EDITOR SAVE")
-        if not saved and (copied or linked):
-            copied_path = Path(frame.f_locals["src"])
-            if copied_path != src and not copied_path.name.startswith(".kiss-move-"):
+        copied = event == "return" and frame.f_code.co_name in ("_copy_file", "_copy_folder")
+        if copied and not saved:
+            # The whole claimed source, not an entry of a copied folder.
+            if not Path(frame.f_locals["src"]).name.startswith(".kiss-move-"):
                 return
             saved = True
             if race == "recreate":
-                if src.is_dir():
-                    shutil.rmtree(src)
-                else:
-                    src.unlink(missing_ok=True)
+                assert not os.path.lexists(src)
                 src.write_text("NEW EDITOR SAVE")
-            elif race in ("replace", "remove"):
-                if os.path.lexists(src):
-                    src.rename(tmp_path / "saved-original")
-                if race == "replace":
-                    src.write_text("NEW EDITOR SAVE")
 
-    with tempfile.TemporaryDirectory(prefix="kiss-fs-actions-", dir=shared) as folder:
+    with _second_filesystem(tmp_path) as folder:
         target = Path(folder) / src.name
         if overwrite:
             target.write_text("OLD TARGET")
-        sys.setprofile(editor)
-        try:
+        with _profile(editor):
             result = fs_action("move", str(src), dest=folder, overwrite=overwrite)
-        finally:
-            sys.setprofile(None)
         assert saved, "the copy-fallback hook never ran"
-        if race in ("replace", "after-claim", "recreate"):
+        if race in ("after-claim", "recreate"):
             assert src.read_text() == "NEW EDITOR SAVE"
         else:
             assert not os.path.lexists(src)
@@ -280,9 +315,6 @@ def test_cross_device_move_keeps_a_source_that_changed_since_it_was_copied(
     the move reported success.  Such a source gets its name back, and
     the move fails beside the copy it made.
     """
-    shared = Path("/dev/shm")
-    if not shared.is_dir() or shared.stat().st_dev == tmp_path.stat().st_dev:
-        pytest.skip("requires a second writable filesystem at /dev/shm")
     src = tmp_path / "item"
     _make_source(src, kind)
     written = src / "payload" if kind == "directory" else src
@@ -296,16 +328,13 @@ def test_cross_device_move_keeps_a_source_that_changed_since_it_was_copied(
             log.write("+EDIT")
             log.flush()
 
-    held = tempfile.TemporaryDirectory(prefix="kiss-fs-actions-", dir=shared)
+    held = _second_filesystem(tmp_path)
     with open(written, "a") as log, held as folder:
         target = Path(folder) / src.name
         if overwrite:
             target.write_text("OLD TARGET")
-        sys.setprofile(writer)
-        try:
+        with _profile(writer):
             result = fs_action("move", str(src), dest=folder, overwrite=overwrite)
-        finally:
-            sys.setprofile(None)
         assert appended, "nothing was copied"
         assert written.read_text() == "SOURCE+EDIT", result
         assert f"retained entry at {src}" in result["error"], result
@@ -322,9 +351,6 @@ def test_cross_device_move_gives_back_a_source_it_cannot_look_at_again(tmp_path:
     program at work in the folder deleted in between failed the look
     with the move, and the source stayed under the move's own name.
     """
-    shared = Path("/dev/shm")
-    if not shared.is_dir() or shared.stat().st_dev == tmp_path.stat().st_dev:
-        pytest.skip("requires a second writable filesystem at /dev/shm")
     src = tmp_path / "item"
     _make_source(src, "directory")
     listings = 0
@@ -337,18 +363,16 @@ def test_cross_device_move_gives_back_a_source_it_cannot_look_at_again(tmp_path:
                 (claimed,) = tmp_path.glob(".kiss-move-*")
                 (claimed / "payload").unlink()
 
-    with tempfile.TemporaryDirectory(prefix="kiss-fs-actions-", dir=shared) as folder:
-        sys.setprofile(program)
-        try:
+    with _second_filesystem(tmp_path) as folder:
+        with _profile(program):
             result = fs_action("move", str(src), dest=folder)
-        finally:
-            sys.setprofile(None)
         assert listings == 2, "the source was not looked at after the copy"
         assert f"retained entry at {src}" in result["error"], result
         assert os.listdir(tmp_path) == ["item"] and os.listdir(src) == []
         assert _files(Path(folder)) == {"item/payload": "SOURCE"}
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="requires POSIX mode enforcement")
 @pytest.mark.parametrize("source_stuck", [False, True])
 def test_cross_device_overwrite_cleans_or_names_the_source_when_the_old_entry_stays(
     tmp_path: Path, source_stuck: bool,
@@ -360,12 +384,11 @@ def test_cross_device_overwrite_cleans_or_names_the_source_when_the_old_entry_st
     ``.kiss-move-*``, is deleted all the same, or named in the error
     next to the old entry when it holds such a folder too.
     """
-    shared = Path("/dev/shm")
-    if not shared.is_dir() or shared.stat().st_dev == tmp_path.stat().st_dev or not os.geteuid():
-        pytest.skip("requires a second writable filesystem at /dev/shm and a user bound by modes")
+    if not os.geteuid():
+        pytest.skip("requires a user bound by modes")
     src = tmp_path / "item"
     _make_source(src, "directory")
-    with tempfile.TemporaryDirectory(prefix="kiss-fs-actions-", dir=shared) as folder:
+    with _second_filesystem(tmp_path) as folder:
         target = Path(folder) / src.name
         for stuck in [target / "stuck"] + [src / "stuck"] * source_stuck:
             stuck.mkdir(parents=True)
@@ -421,11 +444,8 @@ def test_overwrite_collision_keeps_both_entries(tmp_path: Path, action: str) -> 
             edited = True
             target.write_text("EDITOR")
 
-    sys.setprofile(editor)
-    try:
+    with _profile(editor):
         result = fs_action(action, str(src), dest=str(dest), overwrite=True)
-    finally:
-        sys.setprofile(None)
     assert edited and "error" in result, result
     assert target.read_text() == "EDITOR"
     assert src.read_text() == "SOURCE"
@@ -435,14 +455,16 @@ def test_overwrite_collision_keeps_both_entries(tmp_path: Path, action: str) -> 
 
 
 @pytest.mark.parametrize("recreate", [False, True])
-@pytest.mark.parametrize("failure", ["collision", "fifo"])
+@pytest.mark.parametrize("failure", [
+    "collision",
+    pytest.param("fifo", marks=pytest.mark.skipif(
+        not hasattr(os, "mkfifo"), reason="requires POSIX named pipes",
+    )),
+])
 def test_cross_device_failure_restores_or_retains_source(
     tmp_path: Path, recreate: bool, failure: str,
 ) -> None:
     """A failed copy restores its source, or retains it beside a concurrent save."""
-    shared = Path("/dev/shm")
-    if not shared.is_dir() or shared.stat().st_dev == tmp_path.stat().st_dev:
-        pytest.skip("requires a second writable filesystem at /dev/shm")
     src = tmp_path / "item"
     _make_source(src, "directory")
     if failure == "fifo":
@@ -461,13 +483,10 @@ def test_cross_device_failure_restores_or_retains_source(
                     target.mkdir()
                     (target / "sentinel").write_text("EDITOR TARGET")
 
-    with tempfile.TemporaryDirectory(prefix="kiss-fs-actions-", dir=shared) as folder:
+    with _second_filesystem(tmp_path) as folder:
         target = Path(folder) / src.name
-        sys.setprofile(editor)
-        try:
+        with _profile(editor):
             result = fs_action("move", str(src), dest=folder)
-        finally:
-            sys.setprofile(None)
         assert edited and "error" in result, result
         if recreate:
             assert src.read_text() == "NEW EDITOR SAVE"
@@ -497,9 +516,6 @@ def test_cross_device_move_follows_no_link_put_where_it_keeps_the_source(
     destination and then deleted.  The source now stays an entry of its
     folder, which is pinned: a link put in its place is moved as a link.
     """
-    shared = Path("/dev/shm")
-    if not shared.is_dir() or shared.stat().st_dev == tmp_path.stat().st_dev:
-        pytest.skip("requires a second writable filesystem at /dev/shm")
     ws, outside = tmp_path / "ws", tmp_path / "outside"
     ws.mkdir()
     outside.mkdir()
@@ -520,12 +536,9 @@ def test_cross_device_move_follows_no_link_put_where_it_keeps_the_source(
             claim.rename(ws / "moved")
             claim.symlink_to(outside, target_is_directory=True)
 
-    with tempfile.TemporaryDirectory(prefix="kiss-fs-actions-", dir=shared) as dest:
-        sys.setprofile(writer)
-        try:
+    with _second_filesystem(tmp_path) as dest:
+        with _profile(writer):
             result = fs_action("move", str(ws / "item"), dest=dest)
-        finally:
-            sys.setprofile(None)
         assert swapped, "the external writer never acted"
         assert _shape(outside) == before, "the move changed something out of the workspace"
         assert _files(Path(dest)) == {}, "the move copied what the link names"
@@ -562,19 +575,24 @@ def test_copy_does_not_wait_on_a_pipe_put_in_place_of_a_file(
             os.mkfifo(victim)
 
     def copy() -> None:
-        sys.setprofile(writer)
-        try:
+        with _profile(writer):
             result.update(fs_action("copy", str(src), dest=str(dest)))
-        finally:
-            sys.setprofile(None)
 
     worker = threading.Thread(target=copy, daemon=True)
     worker.start()
     worker.join(30)
     stuck = worker.is_alive()
-    if stuck:  # give the pipe its writer, so that a failing run leaves no thread behind
-        os.close(os.open(victim, os.O_WRONLY | os.O_NONBLOCK))
-        worker.join(30)
+    # A failing run must leave no copy blocked on the pipe holding the
+    # process-wide mutation lock: a writer kept open for a moment lets a
+    # blocked (or a late) open return, its close then ends the read.
+    for _ in range(30):
+        if not worker.is_alive():
+            break
+        keeper = os.open(victim, os.O_RDWR | os.O_NONBLOCK)
+        worker.join(0.5)
+        os.close(keeper)
+        worker.join(0.5)
+    assert not worker.is_alive(), "the copy is still blocked on the pipe"
     assert swapped and not stuck, "the copy waits for a writer of the pipe"
     assert f"`{victim}` is a named pipe" in result["error"], result  # named as the request did
     assert os.listdir(dest) == []
@@ -608,11 +626,8 @@ def test_copy_of_a_file_that_grows_as_it_is_read_ends_where_the_file_did(tmp_pat
             log.flush()
 
     with open(src, "a") as log:
-        sys.setprofile(program)
-        try:
+        with _profile(program):
             result = fs_action("copy", str(src), dest=str(dest))
-        finally:
-            sys.setprofile(None)
     assert result == {"ok": True, "path": str(dest / src.name)}
     assert 0 < appends < 20 and (dest / src.name).read_text() == "SOURCE"
     if sys.platform == "linux":
@@ -737,14 +752,11 @@ def test_rename_through_a_hard_link_keeps_what_an_editor_saves_meanwhile(
             if action != "rename":
                 target.write_text("EDITOR")
 
-    sys.setprofile(editor)
-    try:
+    with _profile(editor):
         if action == "replace":
             result = fs_action("rename", str(src), dest=str(target), overwrite=True)
         else:
             result = fs_action(action, str(src), dest=str(dest if action == "move" else target))
-    finally:
-        sys.setprofile(None)
     name = target.relative_to(tmp_path).as_posix()
     kept = {"item": "NEW EDITOR SAVE"} if saved else {}
     if saved and action != "rename":
@@ -790,11 +802,8 @@ def test_new_entry_stays_out_of_a_folder_swapped_for_a_link(
             (parent / swap).rename(parent / "moved")
             (parent / swap).symlink_to(outside, target_is_directory=True)
 
-    sys.setprofile(editor)
-    try:
+    with _profile(editor):
         result = fs_action(action, str(parent / menu), name=name)
-    finally:
-        sys.setprofile(None)
     assert swapped and "error" in result, result
     assert not list(tmp_path.rglob("new"))
 
@@ -852,11 +861,8 @@ def test_a_folder_swapped_for_a_link_during_an_action_is_not_followed(
             (ws / swap).symlink_to(outside, target_is_directory=True)
 
     dest = ws / "dir" / "renamed" if action == "rename" else ws / "dest"
-    sys.setprofile(writer)
-    try:
+    with _profile(writer):
         result = fs_action(action, str(src), dest=str(dest))
-    finally:
-        sys.setprofile(None)
     path = {"delete": src, "rename": dest}.get(action, dest / "item")
     assert swapped and result == {"ok": True, "path": str(path)}, result
     assert _files(outside) == before and _files(ws) == left
@@ -956,11 +962,8 @@ def test_a_copy_follows_no_link_put_below_what_it_copies(
             victims[0].symlink_to(link, target_is_directory=link.is_dir())
 
     src = ws / "source" / "nested" / "normal.txt" if when == "file" else ws / "source"
-    sys.setprofile(writer)
-    try:
+    with _profile(writer):
         result = fs_action("copy", str(src), dest=str(ws / "dest"), root=str(ws))
-    finally:
-        sys.setprofile(None)
     assert swapped, "the external writer never acted"
     assert _shape(outside) == before, "the copy changed something out of the workspace"
     assert _files(ws / "dest") == copied, "the copy went through the link"
@@ -1009,9 +1012,11 @@ def test_a_copied_folder_is_the_one_copytree_makes(tmp_path: Path, closed: bool)
         if closed and hasattr(os, "geteuid") and os.geteuid():  # root is bound by no mode
             other = tmp_path / "ws" / "other"
             other.mkdir()
-            shared = Path("/dev/shm")  # another filesystem, where there is one
-            with tempfile.TemporaryDirectory(dir=shared if shared.is_dir() else None) as far:
-                for folder in (str(other), far):
+            with contextlib.ExitStack() as stack:
+                # Across filesystems too, on a host that has a second one.
+                far = _other_filesystem(tmp_path)
+                folders = [str(other)] + ([stack.enter_context(far)] if far else [])
+                for folder in folders:
                     moved = fs_action("move", str(src), dest=folder)
                     denied = f"move failed: [Errno 13] Permission denied: '{src}'"
                     assert moved == {"error": denied}

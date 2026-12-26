@@ -358,11 +358,16 @@ SURROGATE_PREFIX = "muse-sgt."
 # ``clear_credentials``, which a v10 daemon ignores and so removes a
 # sign-in that was saved while a disconnect of the account ran; v12:
 # the ``deadline`` of a request, which a v11 daemon ignores and so
-# sends a write after its caller has timed out and reported a failure).
+# sends a write after its caller has timed out and reported a failure;
+# v13: pinned grants (the ``pinned`` of ``grant``, the ``grant_id`` and
+# ``grant_action`` of ``http_request``, the ``grant_id`` of ``revoke``),
+# which a v12 daemon ignores and so
+# lets any request use the approval of one, and removes every write
+# grant of a service where one was meant).
 # The client restarts a running daemon whose ``status`` reports an
 # older protocol, so a detached pre-upgrade daemon cannot serve new
 # clients.
-PROTOCOL_VERSION = 12
+PROTOCOL_VERSION = 13
 
 # One JSON object per line; requests carrying request/response bodies
 # are base64-encoded, so cap the frame to keep the daemon safe from

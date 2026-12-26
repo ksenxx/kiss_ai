@@ -12,8 +12,16 @@
 // folds too, and a transcript REBUILT from stored events (a reload or
 // reattach replay, a neighbouring task spliced in) is folded by its
 // replay when the task has ended.  A running task's panels stay in the
-// open.  These tests drive the real page end to end through window
-// messages, exactly as the daemon does.
+// open.  The fold of the transcript on screen is one step.  A browser
+// that lays the page out and animates shows that step to a reader who
+// follows the chat's end as a move: the rows glide, the panels that
+// folded fade where they stood (the tests of the chat's smoothness,
+// tests/webapp/test_chat_smoothness.py).  This DOM does neither, so
+// here the folded transcript is there at once, with no panel kept
+// drawn as one that leaves.  Under a reader who scrolled up the fold
+// waits until the transcript has left the screen, so that nothing
+// they read moves.  These tests drive the real page end to end
+// through window messages, exactly as the daemon does.
 
 'use strict';
 
@@ -161,6 +169,32 @@ function clickHeader(win, panel) {
   panel
     .querySelector(':scope > .collapse-header')
     .dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
+}
+
+/** The event panels of the task's steps that stand on *root* itself. */
+function stepPanels(root) {
+  return eventPanels(root).filter(
+    el => !el.classList.contains('task-panel') && !el.classList.contains('rc'),
+  );
+}
+
+/**
+ * Make *O* a window of 200px on 1000px of transcript and scroll it
+ * to *top* as its reader would: off its end, the chat is held there.
+ */
+function readerScrollsTo(win, O, top) {
+  let scrollTop = 0;
+  Object.defineProperty(O, 'scrollHeight', {value: 1000, configurable: true});
+  Object.defineProperty(O, 'clientHeight', {value: 200, configurable: true});
+  Object.defineProperty(O, 'scrollTop', {
+    get: () => scrollTop,
+    set: value => {
+      scrollTop = value;
+    },
+    configurable: true,
+  });
+  O.scrollTop = top;
+  O.dispatchEvent(new win.Event('scroll'));
 }
 
 // A task finishing on the visible tab folds every event panel into one
@@ -487,12 +521,118 @@ function testTerminalEventsForOtherTabsAreNoOps() {
   console.log('  ok - terminal events for other tabs are no-ops');
 }
 
-testVisibleFinishFoldsTrajectory();
-testUntaggedFinishFoldsVisibleTab();
-testBackgroundErrorFinishFoldsFragment();
-testStatusOnlyEndFoldsAndRefolds();
-testReplayOfFinishedTaskFolds();
-testRunningReplayStaysOpenUntilTheEnd();
-testAdjacentReplayFoldsItsOwnContainer();
-testTerminalEventsForOtherTabsAreNoOps();
-console.log('taskEndTrajectory: all tests passed');
+/**
+ * Check that no panel of *root* is kept drawn as one that leaves: the
+ * page shows no picture of one, and no panel of a Trajectory has a
+ * place or a width of its own.
+ */
+function assertNothingLeaving(root, why) {
+  assert.strictEqual(
+    root.ownerDocument.querySelectorAll('.rows-left').length,
+    0,
+    why + ': no picture of a panel',
+  );
+  const placed = Array.from(
+    root.querySelectorAll('.trajectory-sub > *'),
+  ).filter(el => el.style.top || el.style.left || el.style.width);
+  assert.deepStrictEqual(placed, [], why + ': no panel placed');
+}
+
+// The fold of the transcript on screen, under a reader who follows
+// the chat's end, where the page cannot show the change as a move (no
+// layout, no Element.animate): the folded transcript is there in the
+// task that ends the run, and no panel is kept drawn as one that
+// leaves.  A fold that follows (a late panel, then the terminal
+// event) is there the same way.
+function testVisibleFoldIsThereAtOnce() {
+  const {win, posted} = makePage();
+  injectCss(win);
+  const tabId = readyTabId(posted);
+  const O = win.document.getElementById('output');
+  streamTask(win, tabId);
+  send(win, {type: 'result', summary: 'd', success: true, tabId});
+  send(win, {type: 'status', running: false, tabId});
+  assertFolded(O, 'a fold with no move');
+  assertNothingLeaving(O, 'after the fold');
+
+  send(win, {type: 'tool_call', name: 'Bash', command: 'late', tabId});
+  send(win, {type: 'task_done', tabId});
+  assertFolded(O, 'a second fold');
+  assertNothingLeaving(O, 'after the second fold');
+  win.close();
+  console.log('  ok - the fold of the transcript on screen is there at once');
+}
+
+// Under a reader who scrolled up, the end of the task leaves the
+// panels of the transcript on screen where they stand: no Trajectory
+// panel, and none of the lines a finished task has after its Task
+// Info line.  The fold is due: it is done once the transcript has
+// left the screen, and the transcript comes back folded.  A task with
+// no panel to fold leaves nothing due.
+function testHeldReaderFoldsOffScreen() {
+  const {win, posted} = makePage();
+  const tabId = readyTabId(posted);
+  const O = win.document.getElementById('output');
+  streamTask(win, tabId);
+  const streamed = stepPanels(O);
+  readerScrollsTo(win, O, 100);
+  finishTask(win, tabId);
+  assert.ok(
+    !O.querySelector('.trajectory'),
+    'no fold under a reader who scrolled up',
+  );
+  assert.deepStrictEqual(
+    stepPanels(O),
+    streamed,
+    'the panels stand where they stood',
+  );
+  assert.ok(
+    streamed[0].classList.contains('fold-due'),
+    'the fold is due on the first of them',
+  );
+  assert.ok(
+    !O.querySelector('.compact-timeline'),
+    'the Timeline line waits with the fold',
+  );
+
+  send(win, {type: 'new_tab', task_id: 'other-task', taskId: ''});
+  const other = posted.find(
+    m => m.type === 'resumeSession' && m.taskId === 'other-task',
+  );
+  win._testApi.switchToTab(other.tabId);
+  win._testApi.switchToTab(tabId);
+  assertFolded(O, 'back on screen');
+  assert.ok(!O.querySelector('.fold-due'), 'the fold is no longer due');
+  win.close();
+
+  const bare = makePage();
+  const bareTab = readyTabId(bare.posted);
+  const bareO = bare.win.document.getElementById('output');
+  send(bare.win, {type: 'status', running: true, tabId: bareTab});
+  send(bare.win, {type: 'setTaskText', text: 'do nothing', tabId: bareTab});
+  send(bare.win, {type: 'clear', tabId: bareTab});
+  readerScrollsTo(bare.win, bareO, 100);
+  send(bare.win, {type: 'task_done', tabId: bareTab});
+  assert.ok(
+    !bareO.querySelector('.fold-due, .trajectory'),
+    'a task with no panel to fold leaves nothing due',
+  );
+  bare.win.close();
+  console.log('  ok - under a reader who scrolled up the fold waits');
+}
+
+function main() {
+  testVisibleFinishFoldsTrajectory();
+  testUntaggedFinishFoldsVisibleTab();
+  testBackgroundErrorFinishFoldsFragment();
+  testStatusOnlyEndFoldsAndRefolds();
+  testReplayOfFinishedTaskFolds();
+  testRunningReplayStaysOpenUntilTheEnd();
+  testAdjacentReplayFoldsItsOwnContainer();
+  testTerminalEventsForOtherTabsAreNoOps();
+  testVisibleFoldIsThereAtOnce();
+  testHeldReaderFoldsOffScreen();
+  console.log('taskEndTrajectory: all tests passed');
+}
+
+main();

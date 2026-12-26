@@ -47,6 +47,7 @@ from kiss.tests.agents.sorcar.test_cron_agent import (  # noqa: F401
     _isolated_kiss_home,
     _set_job_fields,
 )
+from kiss.tests.conftest import source_pinned_env
 
 
 def test_delivery_error_notes() -> None:
@@ -130,8 +131,10 @@ def test_gateway_command_tick_is_silent_when_idle(
     assert "Processed 0 message(s)." in out
 
     # Scheduled as a command job, the same tick runs through the console
-    # script in its own process and is silent.
+    # script in its own process and is silent.  The job's process imports
+    # this checkout's ``kiss``: the tick passes its ``PYTHONPATH`` on.
     assert shutil.which("kiss-signal") is not None
+    monkeypatch.setenv("PYTHONPATH", source_pinned_env()["PYTHONPATH"])
     job = _create(cron_job("create", name="signal gw", command=command, schedule="every 2m"))
     _set_job_fields(job["id"], next_run_at=1.0)
     assert tick(2.0) == 1

@@ -37,7 +37,6 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar import persistence as th
-from kiss.agents.sorcar import sorcar_agent as sorcar_agent_module
 from kiss.agents.sorcar.decide_tool import DEFAULT_DECISIONS_MODEL
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent, _ClassifierSpend
 from kiss.agents.sorcar.task_classifier import TaskClassification, classify_task
@@ -46,7 +45,11 @@ from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.model_info import calculate_cost
 from kiss.tests.agents.sorcar.local_model_server import finish_body, serve, tool_call_body
-from kiss.tests.agents.sorcar.test_audit1105_side_call_spend import _row_cost
+from kiss.tests.agents.sorcar.test_audit1105_side_call_spend import _agent, _row_cost
+from kiss.tests.agents.sorcar.test_audit1208_refusal_fallback_spend_split import (
+    _StopAt,
+    _stopped_by,
+)
 from kiss.tests.agents.sorcar.test_cost_audit_20261023 import _llm_call
 from kiss.tests.agents.sorcar.test_task_classifier_decisions import (  # noqa: F401
     INPUT_TOKENS,
@@ -54,6 +57,7 @@ from kiss.tests.agents.sorcar.test_task_classifier_decisions import (  # noqa: F
     _expected_cost,
     _llm_responder,
     env,  # the fixture
+    home,  # the fixture that env is built on
 )
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer
 from kiss.tests.core.test_vision_bridge_2026_10_31 import (
@@ -105,13 +109,6 @@ def _charge_records(task_id: str) -> int:
         (task_id,),
     ).fetchone()[0]
     return count
-
-
-def _agent(task_id: str) -> SorcarAgent:
-    agent = SorcarAgent("classifier-split test")
-    agent._use_web_tools = False
-    agent.last_task_id = task_id  # type: ignore[attr-defined]  # as ChatSorcarAgent exposes it
-    return agent
 
 
 def test_a_decisions_verdict_reports_its_spend_under_the_decisions_model(
@@ -211,24 +208,17 @@ def test_a_charge_recorded_twice_under_one_key_counts_once(
 
 @pytest.mark.parametrize("stop", ["before the record", "after the record"])
 def test_a_fold_a_stop_cut_short_files_the_record_on_the_retry(
-    env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch, stop: str,  # noqa: F811
+    env: IsolatedKissHome, stop: str,  # noqa: F811
 ) -> None:
+    """The Stop lands as the real ``_record_model_charge`` is entered (nothing filed)
+    or as it returns (the record committed), once."""
     task_id = _row("stopped fold")
     agent = _agent(task_id)
     agent._classifier_spend = _jev_spend("classifier:stopped")
-    real = th._record_model_charge
-    stops: list[str] = []
-
-    def stopped_once(*args: object) -> None:
-        if stops or stop == "after the record":
-            real(*args)  # type: ignore[arg-type]
-        if not stops:
-            stops.append(stop)
-            raise KeyboardInterrupt(stop)
-
-    monkeypatch.setattr(sorcar_agent_module, "_record_model_charge", stopped_once)
-    with pytest.raises(KeyboardInterrupt):
+    event = "call" if stop == "before the record" else "return"
+    with _stopped_by(_StopAt(th._record_model_charge.__code__, event=event)):
         agent._fold_classifier_usage()
+    assert _charge_records(task_id) == (0 if event == "call" else 1)
     assert agent._classifier_spend is not None  # kept for the retry
     agent._fold_classifier_usage()
     assert agent._classifier_spend is None

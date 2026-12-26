@@ -39,8 +39,11 @@ def test_fixture_lifecycle_leaves_no_descriptor_behind() -> None:
     before = _open_fds()
     for _ in range(3):
         lifecycle = start_server()
-        assert next(lifecycle).startswith("ws://127.0.0.1:")
-        lifecycle.close()
+        try:
+            assert next(lifecycle).startswith("ws://127.0.0.1:")
+        finally:
+            lifecycle.close()
     gc.collect()
-    leaked = {fd: target for fd, target in _open_fds().items() if fd not in before}
+    # By target too: a leaked pipe or socket may reuse a number closed meanwhile.
+    leaked = {fd: target for fd, target in _open_fds().items() if before.get(fd) != target}
     assert leaked == {}

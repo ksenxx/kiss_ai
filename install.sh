@@ -19,6 +19,28 @@
 # what a machine lacks (uv, Python, Chromium, cloudflared) is downloaded
 # into the home directory.
 #
+# Two kinds of install:
+#
+#   ./install.sh          a customer's.  Only the binaries of KISS Sorcar
+#                         stay on the machine: every Python module of the
+#                         app is byte-compiled, the bundled SEAs too, and
+#                         once the app is installed the source code is
+#                         deleted -- the tree this script is run from and
+#                         the copies an installer made (~/.kiss/kiss_ai,
+#                         ~/.kiss/kiss_pkg).  See "Development and
+#                         customer installs" below.
+#   ./install.sh --dev    a developer's.  The checkout is kept as it is,
+#                         the SEAs are installed as Python scripts, and the
+#                         state directory is marked as a developer's (the
+#                         file .dev-install): /sync_history_and_memory
+#                         copies the task history and the memory between
+#                         the machines that carry that mark and no others.
+#
+# A machine that has a developer's install is not given a customer's
+# unasked: there ./install.sh stops before it installs or deletes
+# anything and names the two ways on, ./install.sh --dev and
+# ./install.sh --customer.
+#
 # What ends up on the machine:
 #
 #   ~/.kiss/kiss/                 the app directory: $KISS_HOME/<its name without
@@ -26,22 +48,28 @@
 #     pyproject.toml, uv.lock     the project uv builds the venv from
 #     src/kiss/**/*.pyc           the KISS Sorcar library, byte-compiled;
 #                                 the ``.py`` sources are not installed
-#     src/kiss/agents/seas/**.py  the bundled SEAs, kept as Python scripts:
-#                                 ``run_agent``/``sea`` load them by path
-#     src/kiss/**/*_sea.py        channel and cron SEAs, same reason
-#     (and the few other modules COMPILE_KEEP_SOURCE names: the /cron
-#     agent, _version.py, the files sync_db and the memory sync ship
-#     to a remote)
+#     src/kiss/core/_version.py   the one source file of every install: the
+#                                 version, which hatchling reads as text
+#     with --dev only, kept as Python scripts (COMPILE_KEEP_SOURCE):
+#     src/kiss/agents/seas/**.py  the bundled SEAs
+#     src/kiss/**/*_sea.py        channel and cron SEAs
+#     (and the /cron agent and the files sync_db and the memory sync
+#     ship to a remote; a customer's install has them as ``.pyc``, each
+#     SEA with a ``.declarations.json`` beside it that holds what the
+#     app reads from a SEA's source)
 #     src/kiss/webapp/media/  the webapp frontend kiss-web serves
 #     singularity/                the private features, from a checkout that
 #                                 has them (kiss.core.singularity; a release
 #                                 has none): its Python packages without
 #                                 their tests, byte-compiled like the
 #                                 library, their SEAs kept as scripts
+#                                 with --dev
 #     .venv/                      the Python environment (``uv sync``)
 #   ~/.local/bin/sorcar           the CLI (``uv run --directory ~/.kiss/kiss sorcar``;
 #                                 on Windows also ``sorcar.cmd``)
 #   ~/.local/bin/cloudflared      the public tunnel of the webapp
+#   ~/.local/bin/rsorcar, sorcar-docker  with --dev only: launchers of the
+#                                 checkout's scripts of those names
 #
 # Steps:
 #   [1/5] Copy the project files into ~/.kiss/kiss (the library, the
@@ -68,15 +96,22 @@
 #         uninstall it, open the notice that VS Code is no longer
 #         supported in their VS Code window, print it, and have the web
 #         app show it (see "Retire the VS Code extension" below).
+#   A customer's install then deletes the source code (remove_source_code).
 #
 # The daemon is started in the directory this script is run from ($HOME
-# for a run from inside ~/.kiss: the curl bootstrap's clone, the app; see
+# for a run from inside ~/.kiss: the curl bootstrap's clone, the app, and
+# for a run from inside a tree that the run deletes; see
 # daemon_work_dir).  That is only its process's current directory: its
 # tasks run in the default working directory of Settings (config.json
 # ``work_dir``), which a first installation sets to the home directory.
 #
 # Usage:
-#   ./install.sh                  at a terminal: Ctrl-C twice aborts the install
+#   ./install.sh                  a customer's install; at a terminal: Ctrl-C
+#                                 twice aborts the install
+#   ./install.sh --dev            a developer's install: the source code stays
+#   ./install.sh --customer       a customer's install also where the machine
+#                                 has a developer's (has_dev_install), which
+#                                 it replaces
 #   ./install.sh --non-interactive  an automated caller: the run detaches from
 #                                 the terminal's signals (see below)
 #   ./install.sh --restart-only   install nothing; only (re)start kiss-web from
@@ -95,6 +130,8 @@
 #                        $KISS_HOME/<name without the leading dot> (~/.s10s/s10s),
 #                        $KISS_HOME/kiss when the name has no leading dot
 #   KISS_NONINTERACTIVE  same as --non-interactive
+#   KISS_DEV_INSTALL     same as --dev (kiss-web's Update button sets it on
+#                        a development install)
 #   KISS_SKIP_LAUNCH     do not start kiss-web or open the webapp, and leave
 #                        no update to a running kiss-web to make
 #   KISS_NO_REVEAL       do not show the app's launcher in the file manager
@@ -180,7 +217,7 @@ if [ -z "${_KISS_HOST_SERVICE:-}" ] && command -v systemd-run >/dev/null 2>&1 \
         # still unread there: the new bash carries on right after it.
         exec systemd-run --user --scope --quiet --collect \
             --description="install.sh (moved out of $_kiss_host_service)" \
-            -- bash -s "$@"
+            -- bash -s -- "$@"
     fi
     unset _kiss_host_service
 fi
@@ -238,6 +275,18 @@ use warnings;
 use POSIX ();
 
 my $script = shift @ARGV;
+
+# Parent: ignore every terminal-driven signal so that even if the
+# original PTY injects ``\x03`` (SIGINT) or closes (SIGHUP), or
+# something kills our pgrp with SIGTERM, the waitpid loop below
+# continues undisturbed until the install child finishes.  Ignored
+# BEFORE the fork: set after it, a signal sent once the child runs
+# could still kill this parent first.  The child restores what it
+# inherited (bash cannot trap a signal ignored at its start) only once
+# it has left the original session, so no group signal reaches it first.
+my %inherited = map { $_ => ($SIG{$_} // "DEFAULT") } qw(INT TERM HUP QUIT);
+$SIG{$_} = "IGNORE" for keys %inherited;
+
 my $pid = fork();
 die "kiss-install: fork failed: $!\n" unless defined $pid;
 
@@ -254,18 +303,10 @@ if ($pid == 0) {
     # STDERR are inherited unchanged so the user still sees progress
     # in the original terminal.
     open(STDIN, "<", "/dev/null") or die "kiss-install: reopen stdin: $!\n";
+    $SIG{$_} = $inherited{$_} for keys %inherited;
     exec { "bash" } "bash", $script, @ARGV
         or die "kiss-install: exec bash failed: $!\n";
 }
-
-# Parent: ignore every terminal-driven signal so that even if the
-# original PTY injects ``\x03`` (SIGINT) or closes (SIGHUP), or
-# something kills our pgrp with SIGTERM, this waitpid loop continues
-# undisturbed until the install child finishes.
-$SIG{INT}  = "IGNORE";
-$SIG{TERM} = "IGNORE";
-$SIG{HUP}  = "IGNORE";
-$SIG{QUIT} = "IGNORE";
 
 my $status;
 while (1) {
@@ -361,13 +402,27 @@ fi
 # update an earlier run left to it (leave_update_to_kiss_web).  A flag and
 # never a variable of the environment: the daemon this run starts must
 # not inherit it.
+# ``--dev``: a developer's install, which keeps the source code; without
+# it the install is a customer's (see "Development and customer
+# installs"), and ``--customer`` asks for that one by name.  _KISS_MODE
+# is empty or the one of the two that was given (the last, of several),
+# as the nested runs of this script get it.  KISS_DEV_INSTALL in the
+# environment says the same as ``--dev``: kiss-web's Update button sets
+# it, because the bootstrap of a clone made before the flag existed hands
+# no argument over.  It is read here and removed, so that nothing this
+# run starts (the daemon, the shells of its tasks) inherits it and
+# installs a development build unasked.
 _KISS_RESTART_ONLY=0
 unset _KISS_DEFERRED_UPDATE
 _KISS_DEFERRED_UPDATE=""
+_KISS_MODE=""
+[ -z "${KISS_DEV_INSTALL:-}" ] || _KISS_MODE="--dev"
+unset KISS_DEV_INSTALL
 for _kiss_arg in "$@"; do
     case "$_kiss_arg" in
         --restart-only) _KISS_RESTART_ONLY=1 ;;
         --deferred-update=*) _KISS_DEFERRED_UPDATE="${_kiss_arg#*=}" ;;
+        --dev|--customer) _KISS_MODE="$_kiss_arg" ;;
     esac
 done
 unset _kiss_arg
@@ -448,6 +503,71 @@ unset KISS_UPDATE_LOCK_HELD
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# ---------------------------------------------------------------------------
+# Development and customer installs
+#
+# ``./install.sh --dev`` is a developer's install: the source code stays
+# where it is, the SEAs are installed as Python scripts, and the state
+# directory gets the file DEV_INSTALL_MARK, by which the app knows a
+# developer's machine (kiss.core.config.dev_install): the
+# /sync_history_and_memory SEA copies the task history and the memory
+# between the machines that have that file, and to or from no other.
+#
+# Without ``--dev`` the install is a customer's, and only the binaries of
+# KISS Sorcar stay on the machine: every Python module of the app is
+# byte-compiled (COMPILE_KEEP_SOURCE), and the run ends by deleting the
+# source code (remove_source_code): the tree it is run from and the
+# copies an installer made.  A tree that holds work of the user's is kept,
+# with a warning (unsaved_work).
+#
+# A developer's install is not turned into a customer's unasked: where
+# a state directory the run installs into has one (has_dev_install), a
+# run without ``--dev`` stops before it installs or deletes anything.
+# Every tool of a developer's that was installed before ``--dev``
+# existed runs this script without it, in a checkout that such a run
+# would delete.  ``--customer`` is the customer's install asked for by
+# name: it replaces the developer's.
+#
+# A ``--restart-only`` run installs nothing and is neither: the daemon of
+# a version from before ``--dev`` starts it without the flag.  It deletes
+# the tree only where the customer's run that left the restart to it put
+# the file REMOVE_AFTER_RESTART_MARK.
+# ---------------------------------------------------------------------------
+# BEGIN: kiss-install-mode  (tests extract this block verbatim)
+DEV_INSTALL_MARK=".dev-install"
+REMOVE_AFTER_RESTART_MARK=".remove-after-restart"
+
+dev_install() {
+    # Whether this run is a developer's install (``--dev``).
+    [ "${_KISS_MODE:-}" = --dev ]
+}
+
+has_dev_install() {
+    # Whether state directory $1 has a developer's install already: one
+    # that ``--dev`` made (DEV_INSTALL_MARK), or one from before that
+    # flag existed, when every install was a developer's -- its library
+    # is compiled and its SEAs are scripts -- that was made as a
+    # developer makes one: from a checkout of the user's, as this run is,
+    # and not from a copy an installer made (installer_owns).
+    local app
+    [ ! -e "$1/$DEV_INSTALL_MARK" ] || return 0
+    app="$(app_dir_of "$1")"
+    [ -e "$PROJECT_DIR/.git" ] && ! installer_owns "$PROJECT_DIR" \
+        && [ -e "$app/src/kiss/__init__.pyc" ] \
+        && [ -e "$app/src/kiss/agents/seas/__init__.py" ]
+}
+
+removes_source() {
+    # Whether the tree this script is run from is deleted once the
+    # install this run belongs to is done.
+    if [ "${_KISS_RESTART_ONLY:-0}" = 1 ]; then
+        [ -f "$PROJECT_DIR/$REMOVE_AFTER_RESTART_MARK" ]
+    else
+        ! dev_install
+    fi
+}
+# END: kiss-install-mode
+
 BIN_DIR="$HOME/.local/bin"
 LOG_DIR="$HOME/.kiss"
 LOG_FILE="$LOG_DIR/install.log"
@@ -503,18 +623,21 @@ KISS_HOME_DIR="${KISS_HOME:-$HOME/$BRAND_HOME_DIR_NAME}"
 # script was run from, unless that is inside a state directory -- the
 # daemon's own update runs the curl bootstrap from its clone,
 # ~/.kiss/kiss_ai, and the retired VS Code extension's Update button did
-# the same.  Those runs start it in $HOME instead.  The directory its
-# tasks run in is not this one but the stored ``work_dir`` (the home
-# directory until the user chooses another in Settings).
+# the same -- or inside the tree of this script when the install deletes
+# it (removes_source).  Those runs start it in $HOME instead.  The
+# directory its tasks run in is not this one but the stored ``work_dir``
+# (the home directory until the user chooses another in Settings).
 daemon_work_dir() {
     # Physical paths: a symlinked $HOME (macOS /var -> /private/var) must
     # still match.
-    local here stock state
+    local here stock state tree
     here="$(pwd -P)"
     stock="$(cd "$HOME/.kiss" 2>/dev/null && pwd -P)" || stock="$HOME/.kiss"
     state="$(cd "$KISS_HOME_DIR" 2>/dev/null && pwd -P)" || state="$KISS_HOME_DIR"
+    tree="$stock"
+    ! removes_source || tree="$(cd "$PROJECT_DIR" && pwd -P)"
     case "$here/" in
-        "$stock/"*|"$state/"*) echo "$HOME" ;;
+        "$stock/"*|"$state/"*|"$tree/"*) echo "$HOME" ;;
         *) echo "$PWD" ;;
     esac
 }
@@ -1169,10 +1292,13 @@ leave_update_to_kiss_web() {
     home="$(cd "$3" && pwd)" || return 1
     script="$home/$UPDATE_PENDING_FILE"
     [ ! -d "$script" ] || return 1
+    # The update is of the kind this run is (``--dev`` or a customer's),
+    # whatever the environment of the kiss-web that makes it says.
     printf '%s\n' '#!/bin/bash' \
         '# The update of the app of this directory that install.sh left to kiss-web,' \
         '# which runs it once no task is in flight (leave_update_to_kiss_web).' \
-        "$(printf 'exec "$BASH" %q --non-interactive --deferred-update="$PPID"' "$PROJECT_DIR/install.sh")" \
+        'unset KISS_DEV_INSTALL' \
+        "$(printf 'exec "$BASH" %q --non-interactive --deferred-update="$PPID"%s' "$PROJECT_DIR/install.sh" "${_KISS_MODE:+ $_KISS_MODE}")" \
         > "$script.tmp" && mv -f "$script.tmp" "$script" \
         && record_deferred_restart "$1" "$2" "$home" "$4" "$script"
 }
@@ -1318,6 +1444,7 @@ other_brand_homes() {
     done
 }
 
+# BEGIN: kiss-brand-checkout  (tests extract this block verbatim)
 hook_checkout_dir() {
     # Print the git checkout a post-install hook runs its brand from, or
     # nothing.  A brand's installer writes its hook as a one-line
@@ -1407,6 +1534,7 @@ update_brand_checkout() {
         echo "   Brand checkout $dir updated $before -> $after."
     fi
 }
+# END: kiss-brand-checkout
 
 previous_kiss_web_homes() {
     # State directories of the daemon the existing service runs: the
@@ -1508,6 +1636,42 @@ kiss_web_hosts_this_shell() {
         hops=$((hops + 1))
     done
     return 1
+}
+
+kiss_web_service_file() {
+    # Print the file the user's service manager has kiss-web registered
+    # from, as the manager itself tells it: launchd's ``path`` of service
+    # $1 (macOS), systemd's ``FragmentPath`` of kiss-web.service
+    # (elsewhere).  Nothing when it knows no such service or does not say.
+    local shown
+    if [ "$(uname -s)" = "Darwin" ]; then
+        shown="$(launchctl print "$1" 2>/dev/null)" || return 0
+        # Not through a pipe: ``sed`` quits at the first match, and a
+        # writer still at it would die of SIGPIPE (status 141, pipefail).
+        sed -n -e '/^[[:space:]]*path = /{' -e 's/^[[:space:]]*path = //p' -e 'q' -e '}' <<< "$shown"
+    else
+        systemctl --user show --value -p FragmentPath kiss-web.service 2>/dev/null || true
+    fi
+}
+
+kiss_web_service_is_anothers() {
+    # True, with a warning, when the kiss-web of the user's service manager
+    # is not this $HOME's: the manager has it registered from a file other
+    # than $1, the one this install writes (launchd service $2 on macOS).
+    # The manager is the account's, whatever $HOME says, and the idle probe
+    # asks only the daemons that publish under this $HOME.  So an install
+    # run with another $HOME (a sandbox, a test of this script) found
+    # nothing busy and stopped the account's kiss-web with every task it
+    # ran (demo2, 2026-12-21); the unit it writes is not one the manager
+    # reads, so there is no kiss-web of its own for it to restart.
+    local ours="$1" registered
+    registered="$(kiss_web_service_file "${2:-}")"
+    [ -n "$registered" ] || return 1
+    if [ "$registered" = "$ours" ] || [ "$registered" -ef "$ours" ]; then
+        return 1
+    fi
+    warn "kiss-web was not restarted: this account's kiss-web service is registered from $registered, not from $ours (HOME is $HOME), so it is not this install's to stop. It was left as it is."
+    return 0
 }
 
 restart_kiss_web_launch_agent() {
@@ -1891,6 +2055,11 @@ start_kiss_web_daemon() {
     release_kiss_web_restart_lock "$lock"
 }
 
+# Set once this run leaves a restart of kiss-web undone that it should
+# have made (restart_kiss_web_locked): tasks are in flight, or the
+# daemon could not be asked.
+KISS_WEB_RESTART_DEFERRED=""
+
 restart_kiss_web_locked() {
     # The decision and restart of start_kiss_web_daemon, under the lock:
     # kiss_project $1, work dir $2, state dir $3.
@@ -1906,6 +2075,11 @@ restart_kiss_web_locked() {
     fi
     # Every candidate is probed before anything is stopped.
     kiss_web_is_idle_anywhere "$python" "$home" || asked=$?
+    # A restart that is not made here is made later from this script,
+    # by kiss-web or by the user: a customer's install keeps the source
+    # code until then (KISS_WEB_RESTART_DEFERRED, see the end of this
+    # script).
+    [ "$asked" = 0 ] || KISS_WEB_RESTART_DEFERRED=1
     if [ "$asked" = 2 ]; then
         warn "kiss-web was not restarted: Windows did not tell which kiss-web starts at logon (the reason is above), and that one may be running tasks. Run the install again."
         return 0
@@ -1929,6 +2103,10 @@ restart_kiss_web_locked() {
     if [ "$(uname -s)" = "Darwin" ]; then
         local uid plist="$HOME/Library/LaunchAgents/com.kiss.web-server.plist"
         uid="$(id -u)"
+        if kiss_web_service_is_anothers "$plist" "gui/$uid/com.kiss.web-server"; then
+            rm -f "$stamp"
+            return 0
+        fi
         write_kiss_web_plist "$plist" "$kiss_web" "$workdir" "$home"
         echo "   Restarting the kiss-web LaunchAgent..."
         if [ "${_KISS_INTERACTIVE:-}" = 1 ] && kiss_web_hosts_this_shell; then
@@ -1937,7 +2115,15 @@ restart_kiss_web_locked() {
         fi
         restart_kiss_web_launch_agent "gui/$uid/com.kiss.web-server" "gui/$uid" "$plist"
     elif [ "$(uname -s)" = "Linux" ] && systemctl --user show-environment &>/dev/null; then
-        write_kiss_web_unit "$HOME/.config/systemd/user/kiss-web.service" "$kiss_web" "$workdir" "$home"
+        local unit="$HOME/.config/systemd/user/kiss-web.service"
+        write_kiss_web_unit "$unit" "$kiss_web" "$workdir" "$home"
+        # Asked after the reload: a unit of this $HOME that the manager
+        # reads takes the name from one installed for every user.
+        systemctl --user daemon-reload || true
+        if kiss_web_service_is_anothers "$unit"; then
+            rm -f "$stamp"
+            return 0
+        fi
         echo "   Restarting the kiss-web systemd user service..."
         # A shell kiss-web hosts (the webapp's Terminal tab) dies with the
         # daemon; this script survives it (see kiss-service-cgroup-escape)
@@ -1946,7 +2132,6 @@ restart_kiss_web_locked() {
             echo "   kiss-web hosts this terminal, so it closes with the daemon;"
             echo "   the install carries on and its remaining output is in $LOG_FILE."
         fi
-        systemctl --user daemon-reload || true
         systemctl --user enable kiss-web.service &>/dev/null || true
         # The dying daemon hangs up its terminal, whose shell forwards the
         # SIGHUP to this script's whole process group; ignoring it in the
@@ -2002,10 +2187,11 @@ restart_kiss_web_locked() {
 # The app directory
 # ---------------------------------------------------------------------------
 # BEGIN: kiss-app-files  (tests extract this block verbatim)
-# Python files installed as scripts rather than byte-compiled: glob
-# patterns (bash ``case`` syntax, ``*`` also matches ``/``) matched
-# against the path relative to the app directory.  Every other
-# ``*.py`` of the app is replaced by its ``.pyc`` in step [3/5].
+# Python files that a developer's install (``--dev``) installs as scripts
+# rather than byte-compiled: glob patterns (bash ``case`` syntax, ``*``
+# also matches ``/``) matched against the path relative to the app
+# directory.  Every other ``*.py`` of the app is replaced by its ``.pyc``
+# in step [3/5].
 COMPILE_KEEP_SOURCE=(
     # The bundled SEAs: ``run_agent``, the ``sea`` CLI and the webapp
     # load them from their ``.py`` path (sea_commands.py, sea_lint.py).
@@ -2022,21 +2208,31 @@ COMPILE_KEEP_SOURCE=(
     # and by hatchling for the project version.
     "src/kiss/core/_version.py"
     # kiss.scripts.sync_db ships its own source (``__file__``) and these
-    # three modules' to the remote machine it synchronizes the database with.
+    # four modules' to the remote machine it synchronizes the database with.
     "src/kiss/scripts/sync_db.py"
     "src/kiss/agents/sorcar/chat_summary.py"
     "src/kiss/agents/sorcar/history_columns.py"
     "src/kiss/scripts/carry_over_tables.py"
+    "src/kiss/agents/sorcar/db_files.py"
     # The /sync_history_and_memory SEA ships this module's source with its
     # memory_delta.py to the remote (peer_sync.MERGE_PAGES_PATH), and
     # scripts/sync-memory.sh runs it as a script.
     "src/kiss/scripts/merge_memory_pages.py"
 )
+# The one of them that a customer's install keeps: the version, a line
+# of text that hatchling and the webapp's version check read.  The SEAs
+# are loaded from their ``.pyc`` there (write_sea_declarations), and the
+# modules that are shipped to another machine belong to a SEA that does
+# nothing on a customer's (/sync_history_and_memory).
+CUSTOMER_KEEP_SOURCE=("src/kiss/core/_version.py")
 
 keep_source() {
-    # True when the app-relative path $1 is in COMPILE_KEEP_SOURCE.
-    local pattern
-    for pattern in "${COMPILE_KEEP_SOURCE[@]}"; do
+    # True when the app-relative path $1 stays a script: it is in
+    # COMPILE_KEEP_SOURCE, or for a customer's install in
+    # CUSTOMER_KEEP_SOURCE.
+    local pattern patterns=("${COMPILE_KEEP_SOURCE[@]}")
+    dev_install || patterns=("${CUSTOMER_KEEP_SOURCE[@]}")
+    for pattern in "${patterns[@]}"; do
         # shellcheck disable=SC2254
         case "$1" in $pattern) return 0 ;; esac
     done
@@ -2112,16 +2308,35 @@ list_app_files() {
     fi
 }
 
+# What copy_app_files replaces in $APP_DIR: all of the app but its
+# environment.  The private package is named first.
+APP_ENTRIES=(singularity src pyproject.toml uv.lock README.md LICENSE)
+
 copy_app_files() {
     # Rebuild the project files, ``src`` and the private package of
     # $APP_DIR from the checkout.  The venv is kept (``uv sync`` reuses
     # it); the rest is replaced so a file removed upstream does not linger
     # (the private package of an app last installed from a checkout that
     # had one goes when this checkout has none).
+    #
+    # A kiss-web that runs from $APP_DIR reads these files meanwhile
+    # (macOS and Linux leave it up during an update): a script of the
+    # page and its private parts with every request for one, a module
+    # that it has not imported yet.  So the files are copied to a folder
+    # beside them and moved into place, a rename each, once all of them
+    # are there: none is found half written, and a copy that fails
+    # leaves the app as it was.  One process makes the renames, one
+    # after the other, so a tree is missing for the time of a few
+    # system calls.  The private package goes first and its successor
+    # comes last: the released files of one app never lie beside the
+    # private parts of the other, and a kiss-web that finds the private
+    # package missing reads again (kiss.server.helpers.read_media).  On
+    # Windows no kiss-web runs by now (stop_running_app), and a folder
+    # with a file that some program holds open is not renamed there:
+    # the files are replaced where they are.
     local list="$KISS_HOME_DIR/.install-files" count
+    local incoming="$APP_DIR/.incoming" outgoing="$APP_DIR/.outgoing" into="$APP_DIR"
     mkdir -p "$APP_DIR"
-    rm -rf "$APP_DIR/src" "$APP_DIR/singularity" "$APP_DIR/pyproject.toml" "$APP_DIR/uv.lock" \
-           "$APP_DIR/README.md" "$APP_DIR/LICENSE"
     list_app_files > "$list"
     count="$(wc -l < "$list" | tr -d ' ')"
     if [ "$count" -eq 0 ]; then
@@ -2130,8 +2345,16 @@ copy_app_files() {
         rm -f "$list"
         return 1
     fi
-    (cd "$PROJECT_DIR" && tar cf - -T "$list") | (cd "$APP_DIR" && tar xf -) || {
-        rm -f "$list"
+    # What a run that was killed left of the two folders goes first.
+    rm -rf "$incoming" "$outgoing"
+    if on_windows; then
+        (cd "$APP_DIR" && rm -rf "${APP_ENTRIES[@]}")
+    else
+        into="$incoming"
+        mkdir "$incoming" "$outgoing" || { rm -f "$list"; return 1; }
+    fi
+    (cd "$PROJECT_DIR" && tar cf - -T "$list") | (cd "$into" && tar xf -) || {
+        rm -rf "$list" "$incoming" "$outgoing"
         return 1
     }
     rm -f "$list"
@@ -2140,8 +2363,25 @@ copy_app_files() {
     # the ``_commit.txt`` it ships (the Mac package's payload has one; a
     # tarball has none).
     if [ -e "$PROJECT_DIR/.git" ]; then
-        git -C "$PROJECT_DIR" rev-parse --short HEAD > "$APP_DIR/src/kiss/core/_commit.txt" \
-            2>/dev/null || rm -f "$APP_DIR/src/kiss/core/_commit.txt"
+        git -C "$PROJECT_DIR" rev-parse --short HEAD > "$into/src/kiss/core/_commit.txt" \
+            2>/dev/null || rm -f "$into/src/kiss/core/_commit.txt"
+    fi
+    if [ "$into" = "$incoming" ]; then
+        perl -e '
+            sub move {
+                my ($from, $to) = @_;
+                return unless -e $from || -l $from;
+                rename($from, $to) or die "$from: $!\n";
+            }
+            my ($app, $incoming, $outgoing, $private, @entries) = @ARGV;
+            move("$app/$private", "$outgoing/$private");
+            for my $entry (@entries) {
+                move("$app/$entry", "$outgoing/$entry");
+                move("$incoming/$entry", "$app/$entry");
+            }
+            move("$incoming/$private", "$app/$private");
+        ' "$APP_DIR" "$incoming" "$outgoing" "${APP_ENTRIES[@]}" || return 1
+        rm -rf "$incoming" "$outgoing"
     fi
     echo "   Copied $count files to $APP_DIR"
 }
@@ -2390,13 +2630,33 @@ rebuild_checkout_venv() {
         || warn "the .python-version file of $PROJECT_DIR does not ask for the Python $APP_PYTHON_RANGE its environment is now built on (uv $takes by it): a 'uv run' or 'uv sync' that names no Python does not use the environment there until that file names a Python of the range or is removed."
 }
 
+write_sea_declarations() {
+    # A customer's install: write beside every SEA script among the
+    # sources $2 (one path a line; the SEAs of COMPILE_KEEP_SOURCE) the
+    # file that holds what the app reads from a SEA's source -- that it
+    # is hidden, the channel it serves -- before compile_app_library
+    # deletes that source (sea_settings.write_declarations, run by
+    # Python $1 without a ``__pycache__`` of its own left behind).
+    local path seas=()
+    while IFS= read -r path; do
+        case "$path" in
+            *_sea.py|*/src/kiss/agents/sorcar/cron_agent.py) seas+=("$path") ;;
+        esac
+    done <<< "$2"
+    [ "${#seas[@]}" -gt 0 ] || return 0
+    KISS_HOME="$KISS_HOME_DIR" "$1" -B -c 'import sys
+from kiss.agents.sorcar.sea_settings import write_declarations
+for source in sys.argv[1:]:
+    write_declarations(source)' "${seas[@]}"
+}
+
 compile_app_library() {
     # Byte-compile the library with the venv's own interpreter (a ``.pyc``
     # loads only on the Python line that wrote it) and delete the compiled
     # sources.  ``-b`` writes ``foo.pyc`` beside ``foo.py``, where Python
     # imports it once ``foo.py`` is gone; ``unchecked-hash`` keeps Python
-    # from looking for a source to validate it against.  The files of
-    # COMPILE_KEEP_SOURCE stay as scripts and lose their ``.pyc`` instead.
+    # from looking for a source to validate it against.  The files that
+    # stay as scripts (keep_source) lose their ``.pyc`` instead.
     # The private package, where the app has one, is compiled with it.
     # A tree that cannot be walked fails the step: its sources would stay.
     local python="$APP_DIR/.venv/$VENV_BIN/python" path rel sources
@@ -2407,6 +2667,7 @@ compile_app_library() {
     "$python" -m compileall -q -f -b --invalidation-mode unchecked-hash "${trees[@]}" || return 1
     find "${trees[@]}" -name __pycache__ -type d -prune -exec rm -rf {} + || return 1
     sources="$(find "${trees[@]}" -name '*.py' -type f)" || return 1
+    dev_install || write_sea_declarations "$python" "$sources" || return 1
     while IFS= read -r path; do
         [ -n "$path" ] || continue
         rel="${path#"$APP_DIR"/}"
@@ -2421,6 +2682,145 @@ compile_app_library() {
     echo "   Byte-compiled $compiled modules; $scripts Python scripts kept as source"
 }
 # END: kiss-app-files
+
+# ---------------------------------------------------------------------------
+# Deleting the source code (a customer's install)
+# ---------------------------------------------------------------------------
+# BEGIN: kiss-source-removal  (tests extract this block verbatim)
+# The copies of the source code that an installer makes for itself: the
+# clone of the curl bootstrap (scripts/install.sh) and the payload that
+# the Linux, Mac and Windows installers unpack.  Each replaces its
+# directory as a whole, and so does a customer's install.
+SOURCE_COPIES=("$HOME/.kiss/kiss_ai" "$HOME/.kiss/kiss_pkg")
+
+installer_owns() {
+    # Whether directory $1 is one of SOURCE_COPIES.  A symbolic link of
+    # that name is the user's, and so is the directory it names.
+    local copy
+    for copy in "${SOURCE_COPIES[@]}"; do
+        [ -L "$copy" ] || [ ! "$1" -ef "$copy" ] || return 0
+    done
+    return 1
+}
+
+unsaved_work() {
+    # Print, one a line, why deleting the source tree in directory $1
+    # would lose work that is nowhere else.  A git checkout: it has
+    # changes that are not committed, files whose changes git was told
+    # not to look for (``git update-index --assume-unchanged`` and
+    # ``--skip-worktree`` keep an edit out of ``git status``), stashes,
+    # commits that no remote branch and no tag has, or worktrees of
+    # other branches; one that does not answer every one of these
+    # questions is taken to have some.  A tree without history of its
+    # own: a checkout that begins further up tracks files in it.
+    local tree="$1" changed watched stashed unpushed worktrees
+    if [ ! -e "$tree/.git" ]; then
+        [ -z "$(git -C "$tree" ls-files 2>/dev/null | head -n 1)" ] \
+            || echo "it holds files of a git checkout that begins further up"
+    elif [ ! -d "$tree/.git" ]; then
+        echo "it is a worktree of another checkout"
+    elif ! { changed="$(git -C "$tree" status --porcelain --untracked-files=no)" \
+            && watched="$(git -C "$tree" ls-files -v)" \
+            && stashed="$(git -C "$tree" stash list)" \
+            && unpushed="$(git -C "$tree" log -n 1 --format=%h --branches HEAD --not --remotes --tags)" \
+            && worktrees="$(git -C "$tree" worktree list --porcelain)"; } 2>/dev/null; then
+        echo "git could not be asked what it holds"
+    else
+        [ -z "$changed" ] || echo "it has changes that are not committed"
+        # ``ls-files -v`` marks such a file with a lower-case letter or S.
+        ! grep -q '^[a-zS] ' <<< "$watched" \
+            || echo "it has files whose changes git was told not to look for"
+        [ -z "$stashed" ] || echo "it has stashed changes"
+        [ -z "$unpushed" ] || echo "it has commits that are on no remote"
+        [ "$(grep -c '^worktree ' <<< "$worktrees")" -le 1 ] \
+            || echo "it has worktrees of other branches"
+    fi
+}
+
+install_path_in() {
+    # Print the first of the directories this install needs -- the home
+    # directory, the state directories, the app, the directory of the
+    # CLI -- that is directory $1 or inside it; nothing when none is.
+    # Physical paths, as in daemon_work_dir.
+    local tree needed physical
+    tree="$(cd "$1" 2>/dev/null && pwd -P)" || return 0
+    while IFS= read -r needed; do
+        physical="$(cd "$needed" 2>/dev/null && pwd -P)" || continue
+        case "$physical/" in
+            "${tree%/}/"*)
+                echo "$needed"
+                return 0 ;;
+        esac
+    done < <(printf '%s\n' "$HOME" "$LOG_DIR" "$BIN_DIR" "$APP_DIR"; installed_homes)
+}
+
+remove_source_tree() {
+    # Delete the copy of the source code in directory $1.  A checkout of
+    # the user's loses the files git tracks, its history, the Python
+    # environment and every ``__pycache__``, then each directory that is
+    # left empty: what else the user keeps there stays.  A tree without
+    # git history (an unpacked archive) has no list of its files, and a
+    # copy an installer made (installer_owns) is the installer's: the
+    # directory goes with all that is in it, but for the uninstaller
+    # that the Windows setup program keeps in its payload's directory
+    # (scripts/windows-exe/installer.nsi).  Nothing is deleted from a
+    # tree that holds a directory this install needs (install_path_in)
+    # or work of the user's (unsaved_work): a warning says which, and
+    # the tree stays.
+    local tree needed work
+    # The physical path: find does not enter a directory that it is
+    # given as a link.
+    tree="$(cd "$1" 2>/dev/null && pwd -P)" || return 0
+    needed="$(install_path_in "$tree")"
+    if [ -n "$needed" ]; then
+        warn "the source code in $tree was not deleted: that directory is or holds $needed, which this install needs. Delete the source code yourself."
+        return 0
+    fi
+    work="$(unsaved_work "$tree")"
+    if [ -n "$work" ]; then
+        warn "the source code in $tree was not deleted, which could lose work of yours: ${work//$'\n'/, }. Delete the directory yourself once nothing in it is needed, or run './install.sh --dev' to keep the source code."
+        return 0
+    fi
+    if [ -d "$tree/.git" ] && ! installer_owns "$tree"; then
+        (cd "$tree" && git ls-files -z | xargs -0 rm -f --) \
+            && rm -rf "$tree/.git" "$tree/.venv" \
+            && find "$tree" -name __pycache__ -type d -prune -exec rm -rf {} + \
+            && find "$tree" -type d -empty -delete
+    else
+        find "$tree" -mindepth 1 -maxdepth 1 ! -name uninstall.exe -exec rm -rf {} + \
+            && { rmdir "$tree" 2>/dev/null || true; }
+    fi || {
+        warn "the source code in $tree could not be deleted in full (the reason is above). Delete it yourself."
+        return 0
+    }
+    if [ -e "$tree" ]; then
+        echo "   Deleted the source code in $tree; what else was in that directory is still there."
+    else
+        echo "   Deleted $tree"
+    fi
+}
+
+remove_source_code() {
+    # The end of a customer's install: delete the source code of KISS
+    # Sorcar from this machine -- the tree this script is run from and
+    # the copies an installer made (SOURCE_COPIES; a symbolic link of
+    # such a name is the user's, and what it names is left alone).  From
+    # the home directory: the one this script was started in may be
+    # among what goes.
+    local tree
+    report_step "Deleting the source code..."
+    cd "$HOME" 2>/dev/null || cd /
+    rm -f "$PROJECT_DIR/$REMOVE_AFTER_RESTART_MARK"
+    remove_source_tree "$PROJECT_DIR"
+    for tree in "${SOURCE_COPIES[@]}"; do
+        if [ ! -L "$tree" ]; then
+            [ "$tree" -ef "$PROJECT_DIR" ] || remove_source_tree "$tree"
+        elif [ -e "$tree" ] && [ ! "$tree" -ef "$PROJECT_DIR" ]; then
+            warn "$tree is a link to another directory, not a copy an installer made: nothing was deleted there. Delete the source code in it yourself, if it holds any."
+        fi
+    done
+}
+# END: kiss-source-removal
 
 # BEGIN: kiss-stop-running-app  (tests extract this block verbatim)
 stop_running_app() {
@@ -2488,6 +2888,20 @@ install_sorcar_cli() {
     add_local_bin_to_shell_rc
 }
 
+# BEGIN: kiss-repo-launchers  (tests extract this block verbatim)
+REPO_SCRIPT_LAUNCHER_MARK="# Installed by install.sh — launcher for"
+
+remove_repo_script_launcher() {
+    # Remove the launcher of the checkout's $1 script that an earlier
+    # install left in $BIN_DIR (install_repo_script_launcher).  A file
+    # of that name without the launcher's line is somebody else's, and
+    # stays.
+    local launcher="$BIN_DIR/$1"
+    grep -qsF -- "$REPO_SCRIPT_LAUNCHER_MARK" "$launcher" || return 0
+    rm -f "$launcher"
+    echo "   Removed $launcher, a launcher of a checkout's script"
+}
+
 install_repo_script_launcher() {
     # A launcher in $BIN_DIR for the checkout's $1 script (rsorcar,
     # sorcar-docker): a wrapper, not a symlink or copy, so the script sees
@@ -2500,14 +2914,30 @@ install_repo_script_launcher() {
     fi
     {
         echo '#!/bin/bash'
-        echo "# Installed by install.sh — launcher for $target"
+        echo "$REPO_SCRIPT_LAUNCHER_MARK $target"
         echo "# Wrapper (not a symlink/copy): the real script must see its own"
         echo "# directory as the KISS Sorcar checkout."
-        echo "exec bash \"$target\" \"\$@\""
+        # %q: the path as a shell literal, never re-expanded by the launcher.
+        printf 'exec bash %q "$@"\n' "$target"
     } > "$BIN_DIR/$name"
     chmod +x "$BIN_DIR/$name"
     echo "   Installed $BIN_DIR/$name -> $target"
 }
+
+update_repo_script_launchers() {
+    # The launchers of the checkout's scripts are a developer's: a
+    # customer's install has no checkout for them to start, and removes
+    # the ones an earlier install left.
+    local name
+    for name in rsorcar sorcar-docker; do
+        if dev_install; then
+            install_repo_script_launcher "$name"
+        else
+            remove_repo_script_launcher "$name"
+        fi
+    done
+}
+# END: kiss-repo-launchers
 
 install_playwright_chromium() {
     # Playwright's Chromium for the browser tools, through uv ($1).
@@ -2539,12 +2969,14 @@ install_playwright_chromium() {
 # at the end, and must not land in the log.  A nested brand-home pass
 # (``_KISS_BRAND_PASS``, step [5/5]) writes to the outer run's tee
 # instead: its own tee would put every line in the log twice.
+# BEGIN: kiss-log-tee  (tests extract this block verbatim)
 exec 3>&1
 if [ -z "${_KISS_BRAND_PASS:-}" ]; then
     exec > >(trap '' INT TERM HUP; exec 9>&-; exec tee -a "$LOG_FILE") 2>&1
 else
     exec 2>&1
 fi
+# END: kiss-log-tee
 
 {
     echo "=== ${BRAND_PRODUCT_NAME:-KISS Sorcar} App Install ==="
@@ -2557,6 +2989,13 @@ fi
     else
         echo "Mode: non-interactive"
     fi
+    if [ "$_KISS_RESTART_ONLY" = 1 ]; then
+        :
+    elif dev_install; then
+        echo "Install: a developer's (--dev); the source code stays in $PROJECT_DIR"
+    else
+        echo "Install: a customer's; the source code in $PROJECT_DIR is deleted when the app is installed ('./install.sh --dev' keeps it)"
+    fi
     echo ""
 
     if [ ! -d "$PROJECT_DIR/src/kiss" ]; then
@@ -2564,13 +3003,31 @@ fi
     fi
 
     # --restart-only: what the deferred run's step [5/5] left undone, the
-    # daemon restart onto the app it installed; nothing else runs.
+    # daemon restart onto the app it installed; nothing else runs but the
+    # deleting of the source code that a customer's run left to it.
     if [ "$_KISS_RESTART_ONLY" = 1 ]; then
         report_step "Restarting kiss-web onto the app in $APP_DIR..."
         start_kiss_web_daemon "$APP_DIR" "$USER_PWD" \
             || warn "kiss-web was not restarted; start it with '$APP_DIR/.venv/$VENV_BIN/kiss-web'."
         retire_legacy_app_dir "$KISS_HOME_DIR" "$APP_DIR"
+        if removes_source && [ -z "$KISS_WEB_RESTART_DEFERRED" ]; then
+            remove_source_code
+        fi
         exit 0
+    fi
+
+    # A developer's install is not turned into a customer's unasked (see
+    # "Development and customer installs"), in none of the state
+    # directories this run installs into: the pass for a brand's home
+    # that stopped there would leave this run to delete the checkout.
+    # No app and no source code is touched yet.
+    if dev_install; then
+        rm -f "$PROJECT_DIR/$REMOVE_AFTER_RESTART_MARK"
+    elif [ "$_KISS_MODE" != --customer ]; then
+        while IFS= read -r home; do
+            ! has_dev_install "$home" \
+                || fail "$home has a developer's install, and an install without --dev is a customer's: it would replace that one and delete the source code in $PROJECT_DIR. Nothing was installed or deleted. Run './install.sh --dev' to update the developer's install, or './install.sh --customer' to replace it with a customer's."
+        done < <(installed_homes)
     fi
 
     # An update that moves an app to another Python line.  uv removes an
@@ -2640,7 +3097,8 @@ fi
         fi
         fail "uv sync failed in $APP_DIR"
     fi
-    rebuild_checkout_venv "$UV"
+    # A customer's install deletes the checkout, environment and all.
+    ! dev_install || rebuild_checkout_venv "$UV"
     echo ""
 
     report_step "[3/5] Byte-compiling the library..."
@@ -2654,8 +3112,7 @@ fi
 
     report_step "[4/5] Installing the sorcar CLI, Playwright Chromium and cloudflared..."
     install_sorcar_cli "$UV"
-    install_repo_script_launcher rsorcar
-    install_repo_script_launcher sorcar-docker
+    update_repo_script_launchers
     install_playwright_chromium "$UV"
     install_cloudflared
     echo ""
@@ -2675,6 +3132,16 @@ fi
         warn "$MODEL_INFO_SRC not found; skipped the $KISS_HOME_DIR copy"
     fi
 
+    # A developer's install says so in its state directory (see
+    # "Development and customer installs"): the app reads the file.
+    if dev_install; then
+        echo "install.sh --dev wrote this file: $KISS_HOME_DIR has a developer's install of ${BRAND_PRODUCT_NAME:-KISS Sorcar}." \
+            > "$KISS_HOME_DIR/$DEV_INSTALL_MARK" \
+            || warn "could not write $KISS_HOME_DIR/$DEV_INSTALL_MARK: this machine is taken for a customer's (no /sync_history_and_memory)."
+    else
+        rm -f "$KISS_HOME_DIR/$DEV_INSTALL_MARK"
+    fi
+
     # Post-install hooks: every executable in $KISS_HOME_DIR/post-install.d/
     # runs now, with the app on disk and before the daemon restart, so a
     # layer that patches the installed files (a white-label brand) is
@@ -2684,6 +3151,7 @@ fi
     # brand's installer out of a git checkout gets that checkout pulled
     # to its upstream first (update_brand_checkout), so the brand steps
     # it performs are the brand's latest.
+# BEGIN: kiss-post-install-hooks  (tests extract this block verbatim)
     for hook in "$KISS_HOME_DIR"/post-install.d/*; do
         [ -f "$hook" ] && [ -x "$hook" ] || continue
         update_brand_checkout "$hook"
@@ -2694,6 +3162,7 @@ fi
             warn "post-install hook $hook exited with status $hook_rc"
         fi
     done
+# END: kiss-post-install-hooks
 
     # The remote-access password, stored as ``remote_password`` in
     # $KISS_HOME_DIR/config.json (the Settings page shows it); the daemon
@@ -2740,9 +3209,11 @@ fi
     # nested non-interactive run of this script -- steps 1-5 into that
     # home's app directory, its MODEL_INFO.json, hooks and password.
     # ``_KISS_BRAND_PASS`` makes the nested run skip this discovery (no
-    # recursion), the password box and the VS Code notice;
-    # KISS_SKIP_LAUNCH keeps it from touching the daemon or a browser.  A
-    # failed nested pass is a warning; this install still completes.
+    # recursion), the password box, the VS Code notice and the deleting
+    # of the source code; KISS_SKIP_LAUNCH keeps it from touching the
+    # daemon or a browser.  It is an install of the kind this one is
+    # (``--dev`` or a customer's).  A failed nested pass is a warning;
+    # this install still completes.
     #
     # The daemon is then the brand's, not this stock app: the home the
     # existing service runs from when that is one of those homes and its
@@ -2761,7 +3232,8 @@ fi
             [ -n "$brand_home" ] || continue
             report_step "Installing into brand home $(home_relative "$brand_home")..."
             if KISS_HOME="$brand_home" KISS_SKIP_LAUNCH=1 KISS_UPDATE_LOCK_HELD=1 _KISS_BRAND_PASS=1 \
-                    bash "$PROJECT_DIR/install.sh" --non-interactive ${_KISS_DEFERRED_UPDATE:+"--deferred-update=$_KISS_DEFERRED_UPDATE"} \
+                    bash "$PROJECT_DIR/install.sh" --non-interactive ${_KISS_MODE:+"$_KISS_MODE"} \
+                    ${_KISS_DEFERRED_UPDATE:+"--deferred-update=$_KISS_DEFERRED_UPDATE"} \
                     < /dev/null 9>&-; then
                 echo "   Installed into brand home $brand_home"
                 [ -n "$first_brand_home" ] || first_brand_home="$brand_home"
@@ -3043,11 +3515,30 @@ if [ -z "${KISS_SKIP_LAUNCH:-}" ] && [ -z "${_KISS_DEFERRED_UPDATE:-}" ]; then
 fi
 # END: kiss-open-webapp
 
-# Last of all, so it is the first thing the user sees looking back.  A
-# nested brand-home pass prints neither: the outer run shows its own
-# password box (the restarted daemon's) and the notice once.  Nor does
-# the run kiss-web starts to make a deferred update.
-if [ -z "${_KISS_BRAND_PASS:-}" ] && [ -z "${_KISS_DEFERRED_UPDATE:-}" ]; then
-    [ -z "${REMOTE_PASSWORD:-}" ] || print_password_box "$REMOTE_PASSWORD"
-    ! vscode_user_detected || print_vscode_notice
-fi
+# The end of the run, as one command: bash has read all of it before the
+# first line of it runs, and this script may be among what that deletes.
+{
+    # A customer's install deletes the source code (see "Development and
+    # customer installs"), once nothing more is read from it.  The pass
+    # for another brand's home leaves that to the run that started it.
+    # While a restart of kiss-web is still to be made from this script,
+    # the tree stays, with the file that has the restart delete it.
+    if ! dev_install && [ -z "${_KISS_BRAND_PASS:-}" ]; then
+        if [ -z "$KISS_WEB_RESTART_DEFERRED" ]; then
+            remove_source_code
+        elif : > "$PROJECT_DIR/$REMOVE_AFTER_RESTART_MARK"; then
+            echo "The source code in $PROJECT_DIR stays until kiss-web is restarted; that restart deletes it."
+        else
+            warn "the source code in $PROJECT_DIR is not deleted when kiss-web is restarted. Delete it yourself then."
+        fi
+    fi
+
+    # Last of all, so it is the first thing the user sees looking back.  A
+    # nested brand-home pass prints neither: the outer run shows its own
+    # password box (the restarted daemon's) and the notice once.  Nor does
+    # the run kiss-web starts to make a deferred update.
+    if [ -z "${_KISS_BRAND_PASS:-}" ] && [ -z "${_KISS_DEFERRED_UPDATE:-}" ]; then
+        [ -z "${REMOTE_PASSWORD:-}" ] || print_password_box "$REMOTE_PASSWORD"
+        ! vscode_user_detected || print_vscode_notice
+    fi
+}

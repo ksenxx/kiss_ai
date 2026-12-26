@@ -84,16 +84,30 @@ def _open(url: str, results: dict[str, str], name: str) -> None:
     results[name] = open_for_user(url)
 
 
-def _wait_for_a_waiter() -> None:
-    """Block until a caller is parked behind a launch in flight.
+def _parked(count: int) -> bool:
+    """Whether *count* callers are parked behind a launch in flight.
 
     ``Condition._waiters`` is CPython-private; there is no public way to
-    observe a parked waiter.
+    observe a parked waiter.  Read under the lock: a waiter whose wait
+    slice ran out stays listed until it gets the lock back.
     """
+    with browser_handoff._lock:
+        return len(browser_handoff._lock._waiters) >= count  # type: ignore[attr-defined]
+
+
+def _wait_for_waiters(count: int = 1) -> None:
+    """Block until *count* callers are parked behind a launch in flight."""
     deadline = time.monotonic() + _STEP_TIMEOUT
-    while not browser_handoff._lock._waiters:  # type: ignore[attr-defined]
-        assert time.monotonic() < deadline, "no caller joined the launch in flight"
+    while not _parked(count):
+        assert time.monotonic() < deadline, "the callers never joined the launch in flight"
         time.sleep(0.01)
+
+
+def _join_started(*threads: threading.Thread) -> None:
+    """Join every one of *threads* that was started (bounded)."""
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join(timeout=_STEP_TIMEOUT)
 
 
 class _HeldLook:
@@ -141,17 +155,21 @@ def test_first_caller_reports_the_browser_tab_its_successor_opened(
     first = threading.Thread(target=_open, args=(url, results, "first"), daemon=True)
     second = threading.Thread(target=_open, args=(url, results, "second"), daemon=True)
     started = time.monotonic()
-    first.start()
-    assert opener.first_called.wait(_STEP_TIMEOUT)
-    second.start()
-    _wait_for_a_waiter()
-    # The first launch fails: the waiter retries the opener, and the first
-    # caller looks at the record again once that retry has started.
-    with _looks_held_until(first, opener.second_called):
+    try:
+        first.start()
+        assert opener.first_called.wait(_STEP_TIMEOUT)
+        second.start()
+        _wait_for_waiters()
+        # The first launch fails: the waiter retries the opener, and the first
+        # caller looks at the record again once that retry has started.
+        with _looks_held_until(first, opener.second_called):
+            opener.fail_first.set()
+            for thread in (first, second):
+                thread.join(timeout=_STEP_TIMEOUT)
+                assert not thread.is_alive(), "open_for_user() did not return"
+    finally:
         opener.fail_first.set()
-        for thread in (first, second):
-            thread.join(timeout=_STEP_TIMEOUT)
-            assert not thread.is_alive(), "open_for_user() did not return"
+        _join_started(first, second)
     assert results == {"first": BROWSER_TAB, "second": BROWSER_TAB}
     assert opener.calls == 2
     # The page counts as open and is not opened a third time.
@@ -204,25 +222,31 @@ def test_a_launch_in_flight_is_never_started_a_second_time(
         assert opener.calls == 1
         monkeypatch.setattr(browser_handoff, "_SETTLE_TIMEOUT", _STEP_TIMEOUT)
         waiter.start()
-        _wait_for_a_waiter()
+        _wait_for_waiters()
     finally:
         opener.finish.set()
-        for thread in (first, waiter):
-            if thread.ident is not None:  # started
-                thread.join(timeout=_STEP_TIMEOUT)
+        _join_started(first, waiter)
         set_browser_tab_opener(None)
     assert results == {"first": BROWSER_TAB, "waiter": BROWSER_TAB}
     assert open_for_user(url) == BROWSER_TAB and opener.calls == 1
 
 
 class _PendingRetryOpener:
-    """Opener whose first launch fails on cue and whose retry stays pending until released."""
+    """Opener whose first launch fails once two waiters are parked on it.
+
+    The launching thread sees both waiters parked under the handoff
+    lock and keeps holding it (it is reentrant) through the failed
+    launch's release until :meth:`let_go`, so neither waiter can check
+    its settle deadline in between, however long the launcher is
+    descheduled.  The retry stays pending until released.
+    """
 
     def __init__(self, retry_opens: bool) -> None:
         self.retry_opens = retry_opens
         self.callers: list[str] = []
         self.first_called = threading.Event()
-        self.fail_first = threading.Event()
+        self.both_parked = False
+        self.holder: threading.Thread | None = None
         self.retry_called = threading.Event()
         self.finish_retry = threading.Event()
 
@@ -230,13 +254,37 @@ class _PendingRetryOpener:
         self.callers.append(threading.current_thread().name)
         if not self.first_called.is_set():
             self.first_called.set()
-            self.fail_first.wait(_STEP_TIMEOUT)
+            deadline = time.monotonic() + _STEP_TIMEOUT
+            while time.monotonic() < deadline:
+                browser_handoff._lock.acquire()
+                if len(browser_handoff._lock._waiters) >= 2:  # type: ignore[attr-defined]
+                    self.both_parked = True
+                    self.holder = threading.current_thread()
+                    return False  # the lock stays held until let_go
+                browser_handoff._lock.release()
+                time.sleep(0.001)
             return False
         if self.retry_called.is_set():
             return False  # a third launch: the assertions on ``callers`` report it
         self.retry_called.set()
         self.finish_retry.wait(_STEP_TIMEOUT)
         return self.retry_opens
+
+    def let_go(self) -> None:
+        """Release the handoff lock the first launch kept, on the thread that took it."""
+        if self.holder is threading.current_thread():
+            self.holder = None
+            browser_handoff._lock.release()
+
+
+def _open_holding(
+    url: str, results: dict[str, str], name: str, opener: _PendingRetryOpener
+) -> None:
+    """Open *url* as :func:`_open` does, then let go of a lock the launch kept."""
+    try:
+        _open(url, results, name)
+    finally:
+        opener.let_go()
 
 
 @pytest.mark.parametrize("retry_opens", [False, True])
@@ -252,28 +300,30 @@ def test_waiter_outlasted_by_a_pending_retry_reports_nothing_opened(
     stays its launching thread's: the waiter opens no second copy, and
     a retry that succeeds is still settled by its owner.
     """
-    settle = 1.2
+    # The waiters' bounded settle wait; the reopen guard keeps its ample
+    # default, so the settled retry is still on record at the end.
+    settle = 3.0
     opener = _PendingRetryOpener(retry_opens)
     set_browser_tab_opener(opener)
-    monkeypatch.setattr(browser_handoff, "_REOPEN_AFTER", settle)
     monkeypatch.setattr(browser_handoff, "_SETTLE_TIMEOUT", settle)
     monkeypatch.setenv("KISS_HEADLESS", "1")
     url = f"https://example.test/signin/{uuid.uuid4()}"
     results: dict[str, str] = {}
     threads = {
         name: threading.Thread(target=_open, args=(url, results, name), name=name, daemon=True)
-        for name in "ABC"
+        for name in "BC"
     }
+    threads["A"] = threading.Thread(
+        target=_open_holding, args=(url, results, "A", opener), name="A", daemon=True
+    )
     try:
         threads["A"].start()
         assert opener.first_called.wait(_STEP_TIMEOUT)
         threads["B"].start()
         threads["C"].start()
-        # Both waiters are waiting well before the retry is claimed, so
-        # neither finds that claim stale when its own wait runs out.
-        time.sleep(settle * 0.75)
-        opener.fail_first.set()
+        # A fails as soon as both waiters are parked on its launch.
         assert opener.retry_called.wait(_STEP_TIMEOUT), "no waiter retried the failed launch"
+        assert opener.both_parked, "the waiters never both parked on the first launch"
         retrier = opener.callers[1]
         waiter = "C" if retrier == "B" else "B"
         threads[waiter].join(timeout=_STEP_TIMEOUT)
@@ -290,8 +340,8 @@ def test_waiter_outlasted_by_a_pending_retry_reports_nothing_opened(
             assert results == dict.fromkeys("ABC", NOT_OPENED)
         assert opener.callers == ["A", retrier]
     finally:
-        opener.fail_first.set()
         opener.finish_retry.set()
+        _join_started(*threads.values())
         set_browser_tab_opener(None)
 
 

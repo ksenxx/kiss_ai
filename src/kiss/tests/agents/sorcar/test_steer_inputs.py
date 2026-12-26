@@ -25,21 +25,7 @@ import time
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.persistence_helpers import close_db
-
-
-def _redirect(tmpdir: str) -> tuple[Path, Path]:
-    """Redirect the persistence DB to a temp dir; return saved state."""
-    saved = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return saved
-
-
-def _restore(saved: tuple[Path, Path]) -> None:
-    th._DB_PATH, th._KISS_DIR = saved
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 def _set_task_timestamp(task_id: str, ts: float) -> None:
@@ -55,29 +41,43 @@ def _set_steer_timestamp(text: str, ts: float) -> None:
 
 
 def _peer_adds_a_task_and_reads(
-    go: threading.Event, done: threading.Event, texts: set[str], newest: list[float],
+    go: threading.Event, probed: threading.Event, locked: list[bool],
+    texts: set[str], newest: list[float],
 ) -> None:
     """Another process's turn: commit a task, then read the history as the page does.
 
     A raw connection stands for the other process (``_rw_lock`` orders
-    this process only).  *texts* receives the texts the read returned
-    and *newest* the watermark the reply would carry.
+    this process only).  Its first ``BEGIN IMMEDIATE`` does not wait:
+    *locked* records whether the database's write lock was held when
+    *go* fired, and *probed* tells the primary at once.  A refused peer
+    then waits for the lock and writes after the primary commits.
+    *texts* receives the texts the read returned and *newest* the
+    watermark the reply would carry.
     """
     assert go.wait(timeout=15)
-    peer = sqlite3.connect(str(th._DB_PATH), timeout=30)
+    peer = sqlite3.connect(str(th._DB_PATH), timeout=0, isolation_level=None)
     try:
+        try:
+            peer.execute("BEGIN IMMEDIATE")
+            locked.append(False)
+        except sqlite3.OperationalError:
+            locked.append(True)
+        probed.set()
+        if locked[0]:
+            peer.execute("PRAGMA busy_timeout = 30000")
+            peer.execute("BEGIN IMMEDIATE")
         peer.execute(
             "INSERT INTO task_history (id, chat_id, timestamp, task, result) "
             "VALUES ('peer-task', 'peer-chat', ?, 'peer prompt', 'Agent Failed Abruptly')",
             (time.time(),),
         )
-        peer.commit()
+        peer.execute("COMMIT")
         rows = peer.execute("SELECT task, timestamp FROM task_history").fetchall()
     finally:
+        probed.set()
         peer.close()
     texts.update(str(task) for task, _ts in rows)
     newest.append(max(float(ts) for _task, ts in rows))
-    done.set()
 
 
 def _input_history(limit: int = th._MAX_INPUT_HISTORY, since: float = 0.0) -> list[str]:
@@ -97,11 +97,10 @@ class TestSteerInputs:
 
     def setup_method(self) -> None:
         self.tmp = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmp)
+        self.saved = redirect_db(Path(self.tmp) / ".kiss")
 
     def teardown_method(self) -> None:
-        close_db()
-        _restore(self.saved)
+        restore_db(self.saved)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_table_created(self) -> None:
@@ -197,15 +196,18 @@ class TestSteerInputs:
         left the task to commit with an OLDER time: every later delta
         (``timestamp > watermark``) skipped it.  The connection's trace
         callback fires when the INSERT starts, after its parameters are
-        evaluated and before it takes the lock: the peer's turn.  The
-        page's view (what the reader got, plus the delta since its
+        evaluated: the peer's turn, which must find the write lock held.
+        The page's view (what the reader got, plus the delta since its
         watermark) must hold both prompts.
         """
-        go, done = threading.Event(), threading.Event()
+        go, probed = threading.Event(), threading.Event()
+        locked: list[bool] = []
         texts: set[str] = set()
         newest: list[float] = []
         peer = threading.Thread(
-            target=_peer_adds_a_task_and_reads, args=(go, done, texts, newest), daemon=True,
+            target=_peer_adds_a_task_and_reads,
+            args=(go, probed, locked, texts, newest),
+            daemon=True,
         )
         peer.start()
         db = th._get_db()
@@ -213,15 +215,17 @@ class TestSteerInputs:
         def trace(statement: str) -> None:
             if statement.startswith("INSERT INTO task_history") and not go.is_set():
                 go.set()
-                done.wait(timeout=2)  # held off by the lock once it is taken first
+                probed.wait(timeout=30)
 
         db.set_trace_callback(trace)
         try:
             th._add_task("overtaken prompt")
         finally:
             db.set_trace_callback(None)
-        assert done.wait(timeout=30), "the peer never finished"
-        peer.join(5)
+            go.set()
+            peer.join(60)
+        assert not peer.is_alive(), "the peer never finished"
+        assert locked == [True], "the INSERT ran without the database's write lock"
         delta = {t for t, _used in th._load_input_texts(since=newest[0])}
         assert {"overtaken prompt", "peer prompt"} <= texts | delta, (texts, delta)
 

@@ -14,79 +14,44 @@ core+sorcar+server-only test methods to tests/server).
 
 from __future__ import annotations
 
-import shutil
-import tempfile
+import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.server.conftest import (
-    make_capturing_server,
-    redirect_persistence,
-    restore_persistence,
-)
+from kiss.tests.server.conftest import make_capturing_server
+
+from .test_history_chat_first_task import _history_sessions
 
 
+def _favorite_flags() -> list[bool]:
+    """Return the ``is_favorite`` flag of each row of a fresh history page."""
+    server, events = make_capturing_server()
+    server._get_history(query=None)
+    return [s["is_favorite"] for s in _history_sessions(events)]
+
+
+@pytest.mark.usefixtures("history_db")
 class TestHistoryIncludesFavoriteFlag:
     """``_get_history`` must populate ``is_favorite`` on every row."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_default_is_false_for_plain_task(self) -> None:
         th._add_task("plain")
-        server, events = make_capturing_server()
-
-        server._get_history(query=None)
-
-        hist = [e for e in events if e.get("type") == "history"]
-        assert len(hist) == 1
-        sessions = hist[0]["sessions"]
-        assert len(sessions) == 1
-        assert sessions[0]["is_favorite"] is False
+        assert _favorite_flags() == [False]
 
     def test_favorite_true_after_set(self) -> None:
         task_id, _ = th._add_task("starme")
         th._set_task_favorite(task_id, True)
-        server, events = make_capturing_server()
-
-        server._get_history(query=None)
-
-        sessions = [
-            e for e in events if e.get("type") == "history"
-        ][0]["sessions"]
-        assert len(sessions) == 1
-        assert sessions[0]["is_favorite"] is True
+        assert _favorite_flags() == [True]
 
     def test_favorite_false_after_unset(self) -> None:
         task_id, _ = th._add_task("toggle")
         th._set_task_favorite(task_id, True)
         th._set_task_favorite(task_id, False)
-        server, events = make_capturing_server()
-
-        server._get_history(query=None)
-
-        sessions = [
-            e for e in events if e.get("type") == "history"
-        ][0]["sessions"]
-        assert sessions[0]["is_favorite"] is False
+        assert _favorite_flags() == [False]
 
 
+@pytest.mark.usefixtures("history_db")
 class TestSetFavoriteCommandDispatch:
     """Sending a ``setFavorite`` command must persist the flag."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_set_favorite_command_without_task_id_noop(self) -> None:
         """Missing taskId is silently dropped (no exception)."""

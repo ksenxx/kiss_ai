@@ -18,9 +18,8 @@
 //     are.  Only such a start counts: a tab catching up on a run
 //     already going (the daemon's `attached` status: a reload's replay,
 //     a history open), a repeated running status of that run, a start
-//     in a background tab (until that tab is on screen) and a
-//     sub-agent's start leave the textbox on show; the task's end hands
-//     the textbox back and the next task folds it again.
+//     in a background tab and a sub-agent's start leave an open
+//     textbox alone. Neither a replay nor an end opens it.
 
 'use strict';
 
@@ -94,15 +93,6 @@ function end(win, tabId) {
   send(win, {type: 'status', running: false, tabId});
 }
 
-/** The sections of the side panel that fold together. */
-function stackedSections(win) {
-  return Array.from(
-    win.document.querySelectorAll(
-      '#meta-panel > .meta-section:not(.meta-section-pinned)',
-    ),
-  );
-}
-
 function folded(section) {
   return section.classList.contains('collapsed');
 }
@@ -119,26 +109,23 @@ function arrangement(win) {
 
 /**
  * The user's own arrangement of the side panel, which no task start
- * replaces: the last section of the stack open over the folded others
- * (a start used to open the first one and fold the rest).
+ * replaces: Apps folded, Recommendations still open.
  *
  * @returns {Object<string, boolean>} The arrangement, for
  *   assertLeftAlone.
  */
 function arrangeAsUser(win) {
-  const sections = stackedSections(win);
-  const open = sections[sections.length - 1];
-  assert.ok(sections.length > 1, 'the side panel stacks several sections');
-  // A click on a folded section opens it and folds the others.
-  if (!folded(open)) click(win, open.querySelector('.meta-section-toggle'));
-  click(win, open.querySelector('.meta-section-toggle'));
-  for (const section of sections)
-    assert.strictEqual(
-      folded(section),
-      section !== open,
-      'arranged by the user: only ' + open.id + ' is open',
-    );
-  return arrangement(win);
+  const doc = win.document;
+  const drawer = doc.getElementById('meta-panel').hasAttribute('inert');
+  if (drawer) click(win, doc.getElementById('meta-drawer-btn'));
+  click(win, doc.querySelector('#meta-launcher-section .meta-section-toggle'));
+  if (drawer) click(win, doc.getElementById('meta-drawer-btn'));
+  const arranged = arrangement(win);
+  assert.deepStrictEqual(arranged, {
+    'meta-launcher-section': true,
+    'meta-recommendations': false,
+  });
+  return arranged;
 }
 
 /** The side panel is as `arranged`; the Task Info line stays folded. */
@@ -223,16 +210,17 @@ async function main() {
     openChats(win, ['a1']);
     win._testApi.switchToTab('a1');
     const arranged = arrangeAsUser(win);
-    assertTextbox(win, false, 'nothing runs');
+    assertTextbox(win, true, 'an idle phone starts folded');
+    click(win, win.document.getElementById('input-drawer-btn'));
+    assertTextbox(win, false, 'a user can open the textbox');
 
     start(win, 'a1');
     assertTextbox(win, true, 'task started');
     assertLeftAlone(win, arranged, 'task started on a phone');
 
-    // The task ends: the textbox is back for the next task, which
-    // folds it again.
     end(win, 'a1');
-    assertTextbox(win, false, 'task ended');
+    assertTextbox(win, true, 'a task ending does not open the textbox');
+    click(win, win.document.getElementById('input-drawer-btn'));
     start(win, 'a1');
     assertTextbox(win, true, 'next task started');
     assertLeftAlone(win, arranged, 'next task started on a phone');
@@ -242,6 +230,7 @@ async function main() {
     const {win} = makePage({phone: true});
     openChats(win, ['a1', 'a2']);
     win._testApi.switchToTab('a1');
+    click(win, win.document.getElementById('input-drawer-btn'));
 
     start(win, 'a2');
     assertTextbox(win, false, 'background tab started');
@@ -266,12 +255,14 @@ async function main() {
     // An open sub-agent tab is born running: only after an end is its
     // next running status a start.
     end(win, 'sub1');
+    click(win, win.document.getElementById('input-drawer-btn'));
     start(win, 'sub1');
     assertTextbox(win, false, 'sub-agent started');
 
     // Back on a1, its own start folds the textbox.
     win._testApi.switchToTab('a1');
-    assertTextbox(win, false, 'back on the idle chat');
+    assertTextbox(win, true, 'back on the idle chat');
+    click(win, win.document.getElementById('input-drawer-btn'));
     start(win, 'a1');
     assertTextbox(win, true, 'a1 started');
     // The page saw a2 start as well: once that chat is on screen its
@@ -280,7 +271,7 @@ async function main() {
     assertTextbox(win, true, 'on the chat that started in the background');
   });
 
-  await test('a tab catching up on a task already running leaves the textbox on show', () => {
+  await test('a replay leaves a manually opened textbox on show', () => {
     const {win} = makePage({phone: true});
     // A registry tab replayed after the page loaded: the daemon marks
     // the running status of a run already going `attached`
@@ -290,6 +281,7 @@ async function main() {
       tabs: [{tabId: 'a1', chatId: 'chat-a1', title: 'a1', workDir: '/ws'}],
     });
     win._testApi.switchToTab('a1');
+    click(win, win.document.getElementById('input-drawer-btn'));
     send(win, {
       type: 'status',
       running: true,

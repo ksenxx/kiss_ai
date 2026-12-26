@@ -25,19 +25,24 @@ creation time.
 from __future__ import annotations
 
 import os
-import subprocess
+import shutil
+import sys
 import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
+from types import FrameType
+from typing import Any
 
 from kiss.agents.sorcar.useful_tools import UsefulTools
+from kiss.tests.agents.sorcar.conftest import git
+from kiss.tests.conftest import posix_only
 
 
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t",
-         "-c", "commit.gpgsign=false", *args],
-        check=True, capture_output=True, text=True,
-    )
+def _git(repo: Path, *args: str) -> str:
+    """Run git bounded (60 s) with the developer's global and system config hidden."""
+    identity = ("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false")
+    return git(repo, *identity, *args)
 
 
 def _repo_written_in_one_second(path: Path, second: int) -> Path:
@@ -83,6 +88,53 @@ def test_a_checkpoint_records_a_same_size_rewrite_in_the_index_second(tmp_path: 
 
     assert tools.rollback("base").startswith("Rolled ")
     assert (repo / "a.txt").read_text() == "v1\n"
+    out = tools.rollback("edited")
+    assert out.startswith("Rolled "), out
+    assert (repo / "a.txt").read_text() == "v2\n"
+
+
+class _AsTheIndexIsCopied:
+    """Trace function: run *step* once, as the copy of the real *index* has its content."""
+
+    def __init__(self, index: Path, step: Callable[[], object]) -> None:
+        self.index = index.resolve()
+        self.step: Callable[[], object] | None = step
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> Any:
+        if frame.f_code is not shutil.copyfileobj.__code__:
+            return None
+        source = getattr(frame.f_locals["fsrc"], "name", None)
+        copies_index = isinstance(source, (str, Path)) and Path(source).resolve() == self.index
+        if self.step is not None and copies_index and event == "return":
+            step, self.step = self.step, None
+            step()
+        return self
+
+
+@posix_only("git renames no index over an open one on Windows: no git add lands in the copy")
+def test_a_checkpoint_taken_as_git_rewrites_the_index_records_the_rewrite(
+    tmp_path: Path,
+) -> None:
+    """Audit P152-1: the copy took its content and its mtime from two opens of the index.
+
+    A ``git add`` that replaced the real index in between left the copy with the old
+    entries under the new index's mtime, a later second: the racy re-read was off, and
+    the same-size rewrite was saved as the indexed text.
+    """
+    second = int(time.time()) - 10
+    repo = _repo_written_in_one_second(tmp_path / "repo", second)
+    _rewrite_in_place(repo / "a.txt", "v2\n", second)
+    tools = UsefulTools(work_dir=str(repo))
+    hook = _AsTheIndexIsCopied(repo / ".git" / "index", partial(_git, repo, "add", "a.txt"))
+    previous = sys.gettrace()
+    sys.settrace(hook)
+    try:
+        assert tools.checkpoint("edited").startswith("Saved")
+    finally:
+        sys.settrace(previous)
+    assert hook.step is None  # the git add replaced the index during its copy
+    assert _git(repo, "show", ":a.txt") == "v2\n"
+    (repo / "a.txt").write_text("v3\n")
     out = tools.rollback("edited")
     assert out.startswith("Rolled "), out
     assert (repo / "a.txt").read_text() == "v2\n"

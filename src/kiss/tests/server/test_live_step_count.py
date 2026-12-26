@@ -17,29 +17,16 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
-from typing import Any
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.core.kiss_agent import KISSAgent
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
-
-
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]]]:
-    """Create a AgentServer that captures all broadcasts."""
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def capture(event: dict[str, Any]) -> None:
-        with lock:
-            events.append(event)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    return server, events
-
+from kiss.tests.server.conftest import (
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
+)
 
 
 class TestLiveStepCountInHistory:
@@ -50,7 +37,7 @@ class TestLiveStepCountInHistory:
         tmpdir = tempfile.mkdtemp()
         saved = redirect_persistence(tmpdir)
         try:
-            server, events = _make_server()
+            server, events = make_capturing_server()
             server.work_dir = tmpdir
 
             from kiss.agents.sorcar.persistence import _add_task, _save_task_result

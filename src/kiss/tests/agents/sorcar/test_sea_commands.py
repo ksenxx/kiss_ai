@@ -16,8 +16,8 @@ Covers the module in :mod:`kiss.agents.sorcar.sea_commands`:
   run and its task text, and the ``settings()`` resolver the daemon
   and dispatcher read.
 
-Every test isolates :mod:`kiss.agents.sorcar.sea_commands` via an
-``isolated_sea_registry()`` fixture so a subscriber leaked from one test
+Every test isolates :mod:`kiss.agents.sorcar.sea_commands` via the
+shared ``sea_registry`` fixture so a subscriber leaked from one test
 cannot fire during another.
 """
 
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -39,32 +40,21 @@ import pytest
 from kiss.agents.sorcar import local_endpoint, sea_commands, sea_settings
 from kiss.core import config as config_module
 from kiss.core.config import kiss_home
+from kiss.core.locked import locked_call
 from kiss.core.tool_interrupt import inject_async_exception
-from kiss.tests.agents.sorcar.conftest import isolated_sea_registry, reset_sea_registry
-from kiss.tests.conftest import is_root, posix_only
+from kiss.core.utils import atomic_write_bytes
+from kiss.tests.agents.sorcar.conftest import reset_sea_registry, write_sea
+from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only, wait_for
 from kiss.tests.lock_injection import stop_as_it_takes_its_lock, stranded_threads
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses, on_thread
 
-
-@pytest.fixture(autouse=True)
-def _reset_sea_commands() -> Iterator[None]:
-    """Drop the module's in-memory state before and after each test.
-
-    Also removes the ``SEAS.md`` a test wrote into the session-wide
-    ``$KISS_HOME``; a leftover file would redirect ``/merge`` (and any
-    other bundled command) for every later test in the same process.
-    """
-    with isolated_sea_registry():
-        yield
+pytestmark = pytest.mark.usefixtures("sea_registry")
 
 
 def _touch_sea(folder: Path, name: str) -> Path:
     """Create a stub SEA ``<name>/<name>_sea.py`` under *folder* and return it."""
-    path = folder / name / f"{name}_sea.py"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("# stub SEA for tests\n", encoding="utf-8")
-    return path
+    return write_sea(folder, name, "# stub SEA for tests\n")
 
 
 def _write_seas_md(lines: list[str]) -> None:
@@ -355,20 +345,10 @@ def test_watcher_picks_up_seas_md_change(tmp_path: Path) -> None:
     sea_commands.start_registry_watcher(poll_interval=0.05)
     try:
         # The initial refresh MUST fire the subscriber with alpha.
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and not any(
-            "alpha" in snap for snap in seen
-        ):
-            time.sleep(0.05)
-        assert any("alpha" in snap for snap in seen)
+        _wait_for(lambda: any("alpha" in snap for snap in seen))
         # Now add the second folder — the poller MUST notice.
         _write_seas_md([str(initial_folder), str(later_folder)])
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and not any(
-            "beta" in snap for snap in seen
-        ):
-            time.sleep(0.05)
-        assert any("beta" in snap for snap in seen)
+        _wait_for(lambda: any("beta" in snap for snap in seen))
     finally:
         sea_commands.stop_registry_watcher()
 
@@ -511,10 +491,8 @@ def test_watcher_start_and_stop_race_safely(tmp_path: Path) -> None:
 
     # Pollers that were stopped exit within one poll interval; a leaked
     # second poller would survive forever.
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline and len(_alive_watchers()) > 1:
-        time.sleep(0.05)
-    assert len(_alive_watchers()) <= 1, "a second registry poller was leaked"
+    leaked = "a second registry poller was leaked"
+    assert wait_for(lambda: len(_alive_watchers()) <= 1, 10), leaked
     sea_commands.stop_registry_watcher(timeout=5)
     assert _alive_watchers() == [], "the registry poller survived stop_registry_watcher"
     assert sea_commands._watcher_thread is None
@@ -543,78 +521,57 @@ def test_seas_md_preserves_backslashes_in_folder_names(
     assert "backcmd" in commands
 
 
-def test_refresh_registry_broadcasts_once_under_concurrency(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _refresh_into(outcomes: list[object]) -> None:
+    """Thread body: rescan the registry and record the names, or the error it raised."""
+    try:
+        outcomes.append(sea_commands.refresh_registry())
+    except Exception as error:  # noqa: BLE001 - recorded for the test to assert on
+        outcomes.append(error)
+
+
+def test_refresh_registry_broadcasts_once_under_concurrency(tmp_path: Path) -> None:
     """The compare-and-swap on ``_last_broadcast`` MUST run under the lock.
 
-    Reproduces the exact race the fix closes: while one thread is
-    inside :func:`refresh_registry` (mid-scan, before the CAS), a
-    second thread enters the same function and would — under the OLD,
-    outside-the-lock implementation — pass the identical "changed"
-    check and emit a duplicate ``seaCommands`` broadcast.  A slow
-    ``_scan_folder`` (patched with a barrier + sleep) forces the two
-    executions to overlap; the assertion below then verifies exactly
-    ONE broadcast is fired.
+    Two rescans that both read the folders before either publishes see the same old
+    snapshot: the older is held before its folders are read and the newer, folders read,
+    before it publishes.  The older publishes first, then the newer publishes the same
+    names, and exactly one ``seaCommands`` broadcast fires.
     """
-    import threading as _th
-    import time as _time
-
     folder = tmp_path / "seas"
     _touch_sea(folder, "onlyone")
     _write_seas_md([str(folder)])
-
-    seen: list[tuple[str, ...]] = []
-    seen_lock = _th.Lock()
-
-    def _cb(cmds: list[str]) -> None:
-        with seen_lock:
-            seen.append(tuple(cmds))
-
-    sea_commands.subscribe(_cb)
-    # Prime the module with an empty registry so both rescans below
-    # observe the SAME "old" snapshot when they enter refresh.
+    seen: list[list[str]] = []
+    sea_commands.subscribe(seen.append)
     with sea_commands._lock:
         sea_commands._registry.clear()
         sea_commands._last_broadcast = ()
-
-    # Force an overlap: the first refresh's _scan_folder call blocks
-    # on a barrier until the SECOND refresh also enters the function.
-    # Under the OLD (compare-and-set outside the lock) code, both
-    # would then race past the identical "old snapshot" check and
-    # each emit a broadcast; under the current (CAS under lock) code
-    # exactly one broadcast fires because the second thread waits for
-    # the lock and then observes the already-updated snapshot.
-    entered = _th.Barrier(2, timeout=5.0)
-    real_scan = sea_commands._scan_folder
-
-    def _slow_scan(folder_arg):  # type: ignore[no-untyped-def]
-        try:
-            entered.wait()
-        except _th.BrokenBarrierError:
-            pass
-        _time.sleep(0.05)
-        return real_scan(folder_arg)
-
-    monkeypatch.setattr(sea_commands, "_scan_folder", _slow_scan)
-
-    start = _th.Event()
-
-    def _worker() -> None:
-        start.wait()
-        sea_commands.refresh_registry()
-
-    workers = [_th.Thread(target=_worker) for _ in range(2)]
-    for w in workers:
-        w.start()
-    start.set()
-    for w in workers:
-        w.join(timeout=5)
-    # Exactly one broadcast fires: the CAS under lock rejects the
-    # second racer's "changed" claim.
-    assert len(seen) == 1, f"expected 1 broadcast, saw {len(seen)}: {seen}"
-    assert "onlyone" in seen[0]
+    older_outcome: list[object] = []
+    newer_outcome: list[object] = []
+    older = threading.Thread(target=_refresh_into, args=(older_outcome,), daemon=True)
+    newer = threading.Thread(target=_refresh_into, args=(newer_outcome,), daemon=True)
+    before_scan = Pause(sea_commands._scan_sources.__code__, partial(on_thread, older))
+    before_publish = Pause(sea_commands._publish.__code__, partial(on_thread, newer))
+    try:
+        with Pauses(before_scan, before_publish):
+            older.start()
+            assert before_scan.paused.wait(10), "the older rescan never reached its scan"
+            newer.start()
+            assert before_publish.paused.wait(10), "the newer rescan never reached its publish"
+            before_scan.release()
+            older.join(10)
+            assert not older.is_alive(), "the older rescan did not publish"
+            before_publish.release()
+            newer.join(10)
+            assert not newer.is_alive(), "the newer rescan did not publish"
+    finally:
+        for thread in (older, newer):
+            if thread.ident is not None:
+                thread.join(10)
+    assert not older.is_alive() and not newer.is_alive()
+    assert not before_scan.expired and not before_publish.expired
+    (names,) = older_outcome
+    assert newer_outcome == [names] and isinstance(names, list) and "onlyone" in names
+    assert seen == [names]
 
 
 def test_get_command_rescans_on_miss(tmp_path: Path) -> None:
@@ -789,7 +746,7 @@ def test_dataclass_sea_with_future_annotations_loads(tmp_path: Path) -> None:
     # One module per script file, not one per run.
     again = sea_commands.load_sea(sea)
     assert type(again).__module__ == name and sys.modules[name].__dict__["Sea"] is type(again)
-    assert len([n for n in sys.modules if n.startswith("_kiss_sea_verdict_sea_")]) == 1
+    assert _modules_of(sea) == [name]
 
 
 def test_failed_sea_import_leaves_no_sys_modules_entry(tmp_path: Path) -> None:
@@ -799,7 +756,16 @@ def test_failed_sea_import_leaves_no_sys_modules_entry(tmp_path: Path) -> None:
     with pytest.raises(sea_commands.SeaError, match="SystemExit: 3") as info:
         sea_commands.sea_settings(sea)
     assert isinstance(info.value.__cause__, SystemExit)
-    assert not [n for n in sys.modules if n.startswith("_kiss_sea_boom_sea_")]
+    assert _modules_of(sea) == []
+
+
+def _modules_of(*scripts: Path) -> list[str]:
+    """The names in ``sys.modules`` of the modules loaded from *scripts*."""
+    files = {str(script) for script in scripts}
+    return [
+        name for name, module in sys.modules.copy().items()
+        if getattr(module, "__file__", None) in files
+    ]
 
 
 _SLOW_SEA = '''\
@@ -810,7 +776,7 @@ from __future__ import annotations
 import time
 import typing
 from dataclasses import dataclass
-
+from pathlib import Path
 
 from kiss.agents.seas.base.base_sea import BaseSea
 
@@ -822,7 +788,10 @@ class {cls}:
 
 class Sea(BaseSea):
     def settings(self, settings: dict) -> dict:
-        time.sleep({delay})
+        Path({entered!r}).touch()
+        deadline = time.monotonic() + 20
+        while not Path({release!r}).exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
         hints = typing.get_type_hints({cls})
         assert hints["parent"] == ({cls} | None), hints
         return settings | {{"use_memory": False}}
@@ -844,25 +813,37 @@ def test_concurrent_same_stem_loads_do_not_clobber_each_other(
     sea_b = tmp_path / "folder_b" / "shared_sea.py"
     sea_a.parent.mkdir()
     sea_b.parent.mkdir()
-    sea_a.write_text(_SLOW_SEA.format(cls="OnlyA", delay=0.4), encoding="utf-8")
-    sea_b.write_text(_SLOW_SEA.format(cls="OnlyB", delay=0.0), encoding="utf-8")
-
+    entered, release = tmp_path / "a-entered", tmp_path / "a-release"
+    sea_a.write_text(
+        _SLOW_SEA.format(cls="OnlyA", entered=str(entered), release=str(release)),
+        encoding="utf-8",
+    )
+    # B's release is its own script: it never waits.
+    sea_b.write_text(
+        _SLOW_SEA.format(cls="OnlyB", entered=str(tmp_path / "b-entered"), release=str(sea_b)),
+        encoding="utf-8",
+    )
     results: dict[str, object] = {}
-
-    def _evaluate(label: str, sea: Path) -> None:
-        try:
-            results[label] = sea_commands.sea_settings(sea)["use_memory"] is False
-        except sea_commands.SeaError as exc:
-            results[label] = exc
-
-    thread_a = threading.Thread(target=_evaluate, args=("a", sea_a))
-    thread_a.start()
-    time.sleep(0.15)  # A has imported and is inside its sleep
-    _evaluate("b", sea_b)
-    thread_a.join(timeout=10)
+    thread_a = threading.Thread(target=_evaluate_into, args=(results, "a", sea_a), daemon=True)
+    try:
+        thread_a.start()
+        _wait_for(entered.exists)  # A has imported and is inside settings(), before its hints
+        _evaluate_into(results, "b", sea_b)
+    finally:
+        release.touch()
+        thread_a.join(timeout=30)
+    assert not thread_a.is_alive()
     assert results == {"a": True, "b": True}, results
     # Same stem, different folders: two distinct module entries.
-    assert len({n for n in sys.modules if n.startswith("_kiss_sea_shared_sea_")}) == 2
+    assert len(set(_modules_of(sea_a, sea_b))) == 2
+
+
+def _evaluate_into(results: dict[str, object], label: str, sea: Path) -> None:
+    """Record under *label* whether *sea*'s ``settings()`` ran, or the error it raised."""
+    try:
+        results[label] = sea_commands.sea_settings(sea)["use_memory"] is False
+    except sea_commands.SeaError as exc:
+        results[label] = exc
 
 
 _GATED_SEA = '''\
@@ -945,10 +926,7 @@ def test_slow_sea_import_does_not_block_other_files(tmp_path: Path) -> None:
 
 def _wait_for(condition: Callable[[], bool], timeout: float = 10.0) -> None:
     """Poll *condition* until true, failing after *timeout* seconds."""
-    deadline = time.monotonic() + timeout
-    while not condition():
-        assert time.monotonic() < deadline, "condition not met in time"
-        time.sleep(0.02)
+    assert wait_for(condition, timeout), "condition not met in time"
 
 
 def _logged(log: Path) -> Callable[[], bool]:
@@ -1014,7 +992,7 @@ def test_a_replaced_queued_check_and_its_listing_follow_the_repaired_revision(
     the old import (audit 2026-12-13, S11-1): it cannot overlap that same revision.
     The script's exclusive marker makes any overlapping initialization an actual failure.
     """
-    path = _write_router(tmp_path, "queued", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
+    path = write_sea(tmp_path, "queued", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
     folder = path.parent
     loads: list[object] = []
     old_listing: list[bool] = []
@@ -1031,7 +1009,7 @@ def test_a_replaced_queued_check_and_its_listing_follow_the_repaired_revision(
         _wait_for(lambda: path in sea_commands._model_checks)
         checks.append(sea_commands._model_checks[path])
         _wait_for(lambda: sea_settings._waited_module(checks[0].ident) is not None)
-        path.write_text(_EXCLUSIVE_IMPORT_SEA.replace("TAG", "repaired"), encoding="utf-8")
+        _publish(path, _EXCLUSIVE_IMPORT_SEA.replace("TAG", "repaired"))
         replacement.start()
         _wait_for(lambda: sea_commands._model_checks.get(path) is not checks[0])
         checks.append(sea_commands._model_checks[path])
@@ -1088,7 +1066,7 @@ def test_a_listing_rechecks_its_replacement_before_returning_a_timeout(
     The thread-start failure rollback is deliberately not induced: exhausting OS threads
     on this shared host would violate its resource limit, and Thread.start is not mocked.
     """
-    path = _write_router(tmp_path, "boundary", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
+    path = write_sea(tmp_path, "boundary", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
     monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 0.2)
     outcomes: list[bool] = []
     listing = threading.Thread(
@@ -1107,13 +1085,13 @@ def test_a_listing_rechecks_its_replacement_before_returning_a_timeout(
             check = sea_commands._model_checks[path]
             old = check
             _wait_for(lambda: time.monotonic() >= check.deadline)
+            # The old check is already expired. Give the new check its normal budget
+            # so its pending state is controlled by a file gate, not a short clock race.
+            monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 15.0)
             if replacement_done:
                 path.write_text(_ROUTER_TRUE, encoding="utf-8")
                 assert sea_commands._listed_as_model(path)
             else:
-                # The old check is already expired. Give the new check its normal budget
-                # so its pending state is controlled by a file gate, not a short clock race.
-                monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 15.0)
                 path.write_text(_EXCLUSIVE_IMPORT_SEA.replace("TAG", "repaired"))
                 replacement_listing.start()
                 _wait_for(_log_reads(path.with_name("entered_repaired"), "x"))
@@ -1151,7 +1129,7 @@ def test_loads_of_a_repaired_script_take_turns_whichever_import_ends_first(
     import under way (audit 2026-11-21, S11/F1). Loads now queue under the source revision,
     independently of publication slots, and a load that waited for old bytes requeues.
     """
-    path = _write_router(tmp_path, "gated", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
+    path = write_sea(tmp_path, "gated", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
     folder, module_name = path.parent, sea_settings._module_name(path)
     monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 0.2)
     outcomes: list[object] = []
@@ -1166,7 +1144,7 @@ def test_loads_of_a_repaired_script_take_turns_whichever_import_ends_first(
         waiting.start()
         old_key = f"{module_name}__{sea_settings.file_revision(path)}"
         _wait_for(lambda: sea_settings._waited_module(waiting.ident) == old_key)
-        path.write_bytes(_EXCLUSIVE_IMPORT_SEA.replace("TAG", "repaired").encode("utf-8"))
+        _publish(path, _EXCLUSIVE_IMPORT_SEA.replace("TAG", "repaired"))
         assert not sea_commands._listed_as_model(path)  # the old check is given up on
         checks.append(sea_commands._model_checks[path])
         _wait_for(_log_reads(folder / "entered_repaired", "x"))
@@ -1196,7 +1174,7 @@ def test_loads_of_a_repaired_script_take_turns_whichever_import_ends_first(
 def test_reverting_to_an_import_still_running_reuses_its_revision_gate(tmp_path: Path) -> None:
     """A free publication slot cannot admit a second import of a still-running revision."""
     source = _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old")
-    path = _write_router(tmp_path, "reverted", source)
+    path = write_sea(tmp_path, "reverted", source)
     folder = path.parent
     outcomes: list[object] = []
     original, edited, reverted = (
@@ -1213,7 +1191,7 @@ def test_reverting_to_an_import_still_running_reuses_its_revision_gate(tmp_path:
         assert not edited.is_alive() and original.is_alive()
         # The bytes _write_router wrote: text mode would revert to CRLF lines on Windows,
         # which is another revision of the file.
-        path.write_bytes(source.encode("utf-8"))
+        _publish(path, source)
         reverted.start()
         _wait_for(lambda: sea_settings._waited_module(reverted.ident) is not None)
         assert (folder / "entered_old").read_text() == "x"
@@ -1235,7 +1213,7 @@ def test_a_load_queued_behind_a_stuck_import_follows_an_edit_of_the_script(tmp_p
     already queued (audit 2026-12-13, S11-1).  A queued load reads the file again at every
     recheck of its wait and moves to the gate of the text it finds; while the text is the
     one being imported it stays queued (a second import of it would fail on its marker)."""
-    path = _write_router(tmp_path, "queued", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
+    path = write_sea(tmp_path, "queued", _EXCLUSIVE_IMPORT_SEA.replace("TAG", "old"))
     folder = path.parent
     outcomes: list[object] = []
     stuck, queued = (
@@ -1248,7 +1226,7 @@ def test_a_load_queued_behind_a_stuck_import_follows_an_edit_of_the_script(tmp_p
         _wait_for(lambda: sea_settings._waited_module(queued.ident) is not None)
         queued.join(1.5 * sea_settings._EXECUTING_RECHECK_SECONDS)  # past a recheck, unchanged
         assert queued.is_alive() and not outcomes
-        path.write_bytes(_EXCLUSIVE_IMPORT_SEA.replace("TAG", "repaired").encode("utf-8"))
+        _publish(path, _EXCLUSIVE_IMPORT_SEA.replace("TAG", "repaired"))
         (folder / "release_repaired").touch()
         queued.join(10)
         assert not queued.is_alive(), "the queued load still waits for the old text's import"
@@ -1403,10 +1381,7 @@ def test_a_sea_load_and_an_ordinary_import_closing_one_cycle_fail_instead_of_dea
     thread_b = threading.Thread(target=_import_helper, name="ordinary-import", daemon=True)
     thread_a = threading.Thread(target=_load_a, name="sea-load", daemon=True)
     thread_b.start()
-    deadline = time.monotonic() + 10
-    while not started_b.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert started_b.exists(), "the ordinary import never started"
+    assert wait_for(started_b.exists, 10), "the ordinary import never started"
     thread_a.start()
     thread_a.join(timeout=30)
     thread_b.join(timeout=30)
@@ -1638,27 +1613,29 @@ def test_a_named_command_whose_description_does_not_answer_is_left_out(
     left out for a guest is in ``singularity/tests/agents/sorcar/test_guest_tools.py``.
     """
     folder = tmp_path / "seas"
-    gate, release = os.pipe()
-    given_up, unasked, waited_for = (
-        _touch_sea(folder, name) for name in ("stucka", "stuckb", "stuckc")
-    )
-    for script in (given_up, unasked, waited_for):
-        script.write_text(_GATED_DESCRIPTION.replace("GATE", str(gate)), encoding="utf-8")
-    _touch_sea(folder, "echo").write_text(_DESCRIBED_SEA, encoding="utf-8")
-    _write_seas_md([str(folder)])
-    sea_commands.refresh_registry()
     echo = "Echoes the task back; use it as /echo <text>."
     outcomes: list[object] = []
     prompts = [
         threading.Thread(target=_named_help_into, args=(earlier, outcomes), daemon=True)
         for earlier in ("Use /stucka, then /stuckb.", "Use /stucka, then /echo.", "Use /stuckc.")
     ]
+    gate, release = os.pipe()
     try:
+        given_up, unasked, waited_for = (
+            _touch_sea(folder, name) for name in ("stucka", "stuckb", "stuckc")
+        )
+        for script in (given_up, unasked, waited_for):
+            script.write_text(_GATED_DESCRIPTION.replace("GATE", str(gate)), encoding="utf-8")
+        _touch_sea(folder, "echo").write_text(_DESCRIBED_SEA, encoding="utf-8")
+        _write_seas_md([str(folder)])
+        sea_commands.refresh_registry()
         # The time is the prompt's: spent on one script, the next is not even started.  A
         # prompt kept from running for all of its 0.2 s asks no script (review S10-RR11):
         # the stuck thread the next steps need is there once a prompt did ask.
         monkeypatch.setattr(sea_commands, "DESCRIPTION_TIMEOUT_SECONDS", 0.2)
+        deadline = time.monotonic() + 30
         while not _describers():
+            assert time.monotonic() < deadline, "no prompt ever asked the script"
             outcomes.clear()
             prompts[0] = threading.Thread(
                 target=_named_help_into, args=("Use /stucka, then /stuckb.", outcomes), daemon=True
@@ -1720,15 +1697,15 @@ def test_a_description_that_does_not_answer_is_bounded_in_waits_and_in_threads(
     the script it had no time left to hear.  Review S10-RR7: every edit of a script whose
     description did not answer left one more thread waiting in it."""
     folder = tmp_path / "seas"
-    gate, release = os.pipe()
-    script = _touch_sea(folder, "stuck")
-    source = _GATED_DESCRIPTION.replace("GATE", str(gate))
-    script.write_text(source, encoding="utf-8")
-    _write_seas_md([str(folder)])
-    sea_commands.refresh_registry()
     held, let_go = threading.Event(), threading.Event()
     holder = threading.Thread(target=_holds_the_registry, args=(held, let_go), daemon=True)
+    gate, release = os.pipe()
     try:
+        script = _touch_sea(folder, "stuck")
+        source = _GATED_DESCRIPTION.replace("GATE", str(gate))
+        script.write_text(source, encoding="utf-8")
+        _write_seas_md([str(folder)])
+        sea_commands.refresh_registry()
         holder.start()
         assert held.wait(10)
         assert sea_commands._description_by(script, time.monotonic() + 0.2) is None
@@ -1743,7 +1720,9 @@ def test_a_description_that_does_not_answer_is_bounded_in_waits_and_in_threads(
         for edits, threads in ((0, 1), (1, 2), (2, 2), (3, 2)):
             script.write_text(source + "# edited\n" * edits, encoding="utf-8")
             assert sea_commands.named_commands_help("", ["/stuck"]) == ""
+            deadline = time.monotonic() + 30
             while len(_describers()) < threads:  # the prompt was kept from running: again
+                assert time.monotonic() < deadline, (edits, len(_describers()))
                 assert sea_commands.named_commands_help("", ["/stuck"]) == ""
             assert len(_describers()) == threads
         os.write(release, b"xxx")  # the two threads that wait, and the one asked next
@@ -1796,17 +1775,17 @@ def test_a_named_command_is_described_for_the_run_that_asks(tmp_path: Path) -> N
     read in the context of whoever asked first: a task of one project was told another's.
     """
     folder = tmp_path / "seas"
-    gate, release = os.pipe()
-    which = _touch_sea(folder, "which")
-    which.write_text(_RUN_DESCRIPTION.replace("GATE", str(gate)), encoding="utf-8")
-    _write_seas_md([str(folder)])
-    sea_commands.refresh_registry()
     outcomes: dict[str, str] = {}
     first, second = (
         threading.Thread(target=_run_help_into, args=(model, outcomes), daemon=True)
         for model in ("model-a", "model-b")
     )
+    gate, release = os.pipe()
     try:
+        which = _touch_sea(folder, "which")
+        which.write_text(_RUN_DESCRIPTION.replace("GATE", str(gate)), encoding="utf-8")
+        _write_seas_md([str(folder)])
+        sea_commands.refresh_registry()
         first.start()
         _wait_for(_logged(which.with_name("asked")))
         second.start()  # waits for the thread of the first, then asks for itself
@@ -1866,14 +1845,26 @@ class Sea(BaseSea):
 assert len(_ROUTER_TRUE) == len(_ROUTER_FALSE)
 
 
-def _write_router(folder: Path, name: str, source: str) -> Path:
-    """Create ``<folder>/<name>/<name>_sea.py`` with *source* and return it."""
-    path = folder / name / f"{name}_sea.py"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Bytes, not text mode: the same-size tests compare st_size to
-    # len(source), which CRLF translation on Windows would break.
-    path.write_bytes(source.encode("utf-8"))
-    return path
+def _publish(path: Path, source: str) -> None:
+    """Replace the script at *path* with *source* in one step, as an editor's save does.
+
+    A load parked in the import of the old text reads the file again; a truncate-then-write
+    could show it the empty file in between.
+    """
+    atomic_write_bytes(path, source.encode("utf-8"))
+
+
+def _relink(link: Path, target: Path | str) -> None:
+    """Point the symlink *link* at *target* in one step: no reader finds the link missing.
+
+    Windows renames nothing over a directory, a link to one included: there such a link
+    is removed first, and a reader may find it missing for that moment.
+    """
+    staged = link.with_name(link.name + ".staged")
+    staged.symlink_to(target)
+    if IS_WINDOWS and link.is_dir():
+        link.rmdir()
+    os.replace(staged, link)
 
 
 def test_model_seas_rereads_an_edit_within_the_same_second(tmp_path: Path) -> None:
@@ -1885,7 +1876,7 @@ def test_model_seas_rereads_an_edit_within_the_same_second(tmp_path: Path) -> No
     (a 1 ns bump rounds back to the old stamp there).
     """
     folder = tmp_path / "seas"
-    router = _write_router(folder, "flip", _ROUTER_TRUE)
+    router = write_sea(folder, "flip", _ROUTER_TRUE)
     _write_seas_md([str(folder)])
     sea_commands.refresh_registry()
     assert sea_commands.model_sea("flip") == router
@@ -1900,7 +1891,7 @@ def test_model_seas_rereads_an_edit_within_the_same_second(tmp_path: Path) -> No
 def test_model_seas_rereads_an_atomic_replacement_with_the_same_mtime(tmp_path: Path) -> None:
     """A file swapped in with identical size and mtime (new inode) is re-read."""
     folder = tmp_path / "seas"
-    router = _write_router(folder, "swap", _ROUTER_TRUE)
+    router = write_sea(folder, "swap", _ROUTER_TRUE)
     _write_seas_md([str(folder)])
     sea_commands.refresh_registry()
     assert sea_commands.model_sea("swap") == router
@@ -1926,8 +1917,8 @@ def test_unreadable_sea_does_not_break_the_model_picker_registry(
     in the picker and not loaded, and is back once it can be read.
     """
     folder = tmp_path / "seas"
-    router = _write_router(folder, "ok", _ROUTER_TRUE)
-    locked = _write_router(folder, "locked", _ROUTER_TRUE)
+    router = write_sea(folder, "ok", _ROUTER_TRUE)
+    locked = write_sea(folder, "locked", _ROUTER_TRUE)
     locked.chmod(0)
     try:
         with pytest.raises(sea_settings.SeaError, match="failed to import"):
@@ -1954,11 +1945,11 @@ def test_model_sea_finds_a_router_installed_after_the_registry_was_built(
 ) -> None:
     """A miss reads the snapshot only; the next refresh (the watcher's) finds the router."""
     folder = tmp_path / "seas"
-    _write_router(folder, "early", _ROUTER_TRUE)
+    write_sea(folder, "early", _ROUTER_TRUE)
     _write_seas_md([str(folder)])
     sea_commands.refresh_registry()
     assert sea_commands.model_sea("late") is None
-    late = _write_router(folder, "late", _ROUTER_TRUE)
+    late = write_sea(folder, "late", _ROUTER_TRUE)
     assert sea_commands.model_sea("late") is None
     assert sea_commands.model_seas("late") == {}
     sea_commands.refresh_registry()
@@ -1971,7 +1962,7 @@ def test_a_model_asked_by_name_fills_an_empty_registry(tmp_path: Path, listing: 
     """The first question of a process finds no registry yet and builds it, as a cold start
     of ``list_commands`` does; one entry is read, the other names are not sorted for it."""
     folder = tmp_path / "seas"
-    cold = _write_router(folder, "cold", _ROUTER_TRUE)
+    cold = write_sea(folder, "cold", _ROUTER_TRUE)
     _write_seas_md([str(folder)])
     if listing:
         assert sea_commands.model_seas("cold") == {"cold": cold}
@@ -2017,17 +2008,19 @@ def test_a_lookup_of_a_picker_that_does_not_answer_is_not_held_by_it(
     as the method took, and deaf to the task's Stop meanwhile.
     """
     folder = tmp_path / "seas"
-    gate, release = os.pipe()
-    source = _GATED_REGISTRATION.replace("GATE", str(gate))
-    timed_out, waited_for = (_write_router(folder, name, source) for name in ("slowa", "slowb"))
-    _write_seas_md([str(folder)])
-    sea_commands.refresh_registry()
+    timed_out, waited_for = (folder / name / f"{name}_sea.py" for name in ("slowa", "slowb"))
     outcomes: list[object] = []
     lookups = [
         threading.Thread(target=_model_seas_into, args=(name, outcomes), daemon=True)
         for name in ("slowa", "slowb", "slowb")
     ]
+    gate, release = os.pipe()
     try:
+        source = _GATED_REGISTRATION.replace("GATE", str(gate))
+        for path in (timed_out, waited_for):
+            write_sea(folder, path.parent.name, source)
+        _write_seas_md([str(folder)])
+        sea_commands.refresh_registry()
         # The first lookup of a script, no listing before it, gives its check up.
         monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 0.2)
         lookups[0].start()
@@ -2067,6 +2060,13 @@ def test_a_lookup_of_a_picker_that_does_not_answer_is_not_held_by_it(
         assert script.with_name("asked").read_text() == "x\n", "the method ran a second time"
 
 
+def _deciding_on(thread: threading.Thread, frame_locals: dict[str, Any]) -> bool:
+    """Whether *thread* enters the ``locked_call`` in which a lookup, its wait over, resolves
+    the check it waited for (:func:`sea_commands._model_check_result`)."""
+    return (threading.current_thread() is thread
+            and frame_locals.get("fn") is sea_commands._model_check_result)
+
+
 def test_a_lookup_is_held_neither_by_edits_of_its_picker_nor_by_a_stop_in_its_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2076,45 +2076,54 @@ def test_a_lookup_is_held_neither_by_edits_of_its_picker_nor_by_a_stop_in_its_st
     it waited for, each for a timeout of its own: a script edited again and again held it
     without end."""
     folder = tmp_path / "seas"
-    gate, release = os.pipe()
-    source = _GATED_REGISTRATION.replace("GATE", str(gate))
-    quick = _write_router(folder, "quick", _ROUTER_TRUE)
-    slow = _write_router(folder, "slow", source)
-    _write_seas_md([str(folder)])
-    sea_commands.refresh_registry()
-    before = set(threading.enumerate())
-    profile = sys.getprofile()
-    sys.setprofile(stop_as_it_takes_its_lock(
-        threading.Event.wait, threading.Thread.start, sea_commands._model_check))
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            sea_commands.model_seas("quick")
-    finally:
-        sys.setprofile(profile)
-    assert stranded_threads(before) == []
-    assert sea_commands.model_seas("quick") == {"quick": quick}
     outcomes: list[object] = []
     lookups = [
         threading.Thread(target=_model_seas_into, args=("slow", outcomes), daemon=True)
         for _ in range(2)
     ]
+    gate, release = os.pipe()
     try:
-        monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 2.0)
-        lookups[0].start()
-        _wait_for(_logged(slow.with_name("asked")))
-        time.sleep(1.0)
-        slow.write_text(source + "# edited\n", encoding="utf-8")
-        lookups[1].start()  # finds the check outdated and starts one on the new text
-        _wait_for(_log_reads(slow.with_name("asked"), "x\nx\n"))
-        lookups[0].join(10)
-        returned = time.monotonic()
+        source = _GATED_REGISTRATION.replace("GATE", str(gate))
+        quick = write_sea(folder, "quick", _ROUTER_TRUE)
+        slow = write_sea(folder, "slow", source)
+        _write_seas_md([str(folder)])
+        sea_commands.refresh_registry()
+        before = set(threading.enumerate())
+        profile = sys.getprofile()
+        sys.setprofile(stop_as_it_takes_its_lock(
+            threading.Event.wait, threading.Thread.start, sea_commands._model_check))
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                sea_commands.model_seas("quick")
+        finally:
+            sys.setprofile(profile)
+        assert stranded_threads(before) == []
+        assert sea_commands.model_seas("quick") == {"quick": quick}
+        # The first lookup has 1 s and is held where it decides, its wait over, until the
+        # replacement (60 s) runs: one that followed the replacement past its own deadline
+        # would still be waiting when it is joined.
+        monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 1.0)
+        deciding = Pause(locked_call.__code__, partial(_deciding_on, lookups[0]))
+        with Pauses(deciding):
+            lookups[0].start()
+            assert deciding.paused.wait(30), "the first lookup never ended its wait"
+            # The original check read the script before it is edited, so the edit outdates it.
+            _wait_for(_log_reads(slow.with_name("asked"), "x\n"))
+            monkeypatch.setattr(sea_commands, "MODEL_CHECK_TIMEOUT_SECONDS", 60.0)
+            slow.write_text(source + "# edited\n", encoding="utf-8")
+            lookups[1].start()  # finds the check outdated and starts one on the new text
+            _wait_for(_log_reads(slow.with_name("asked"), "x\nx\n"))
+            deciding.release()
+            lookups[0].join(15)
+        assert not deciding.expired
+        assert not lookups[0].is_alive(), "waited for the new check"
         assert outcomes[0] is None
-        assert returned < sea_commands._model_checks[slow].deadline, "waited for the new check"
     finally:
         os.write(release, b"x" * 8)  # a byte for each call there may have been
         checks = [
             thread for thread in threading.enumerate()
-            if isinstance(thread, sea_commands._ModelCheck) and thread.sea_path == slow
+            if isinstance(thread, sea_commands._ModelCheck)
+            and thread.sea_path == folder / "slow" / "slow_sea.py"
         ]
         for thread in (*lookups, *checks):
             if thread.ident is not None:
@@ -2158,7 +2167,7 @@ def test_model_seas_rereads_a_parent_imported_through_a_doubled_separator(
     monkeypatch.syspath_prepend(f"{tmp_path}//lib")
     folder = tmp_path / "seas"
     source = "from s12_doubled_parent import Sea as Parent\n\n\nclass Kid(Parent):\n    pass\n"
-    kid = _write_router(folder, "kid", source)
+    kid = write_sea(folder, "kid", source)
     _write_seas_md([str(folder)])
     sea_commands.refresh_registry()
     try:
@@ -2181,12 +2190,12 @@ def test_model_seas_rereads_a_base_once_it_can_be_read(tmp_path: Path) -> None:
     file it cannot read as unreadable, not by its stamp.
     """
     folder = tmp_path / "seas"
-    parent = _write_router(folder, "parent", _ROUTER_TRUE)
+    parent = write_sea(folder, "parent", _ROUTER_TRUE)
     source = (
         "from kiss.agents.sorcar.sea_commands import sea_class\n\n\n"
         "class Kid(sea_class('parent')):\n    pass\n"
     )
-    kid = _write_router(folder, "kid", source)
+    kid = write_sea(folder, "kid", source)
     _write_seas_md([str(folder)])
     sea_commands.refresh_registry()
     parent.chmod(0)
@@ -2265,12 +2274,44 @@ class Sea(BaseSea):
 """
 
 
+_PICK_CALLER = "test-pick-caller"
+"""The name of a test's own thread that calls :func:`sea_commands.run_picked_hook`."""
+
+
 def _picked_hook_threads(before: set[threading.Thread]) -> list[threading.Thread]:
     """Return the live ``on_picked_as_model`` threads started since *before* was taken."""
     return [t for t in threading.enumerate() if t not in before and t.name == "sea-picked-hook"]
 
 
-def test_a_pick_shares_the_hook_run_under_way_instead_of_starting_another(tmp_path: Path) -> None:
+@pytest.fixture
+def hooks(tmp_path: Path) -> Iterator[set[threading.Thread]]:
+    """The threads alive before the test; at its end every gated hook and import is let go.
+
+    A test that fails midway leaves hooks waiting for their ``release`` file and imports
+    waiting for their ``loaded`` file.  Until every hook thread has ended, the gate of
+    each hook or import that has entered is opened, including one that enters only after
+    teardown began; the threads must end before the registry is reset.
+    """
+    before = set(threading.enumerate())
+    yield before
+    assert wait_for(partial(_hooks_let_go, tmp_path, before), 60), "a picked hook outlived its test"
+
+
+def _hooks_let_go(root: Path, before: set[threading.Thread]) -> bool:
+    """Open the gate of every hook and import under *root* that waits; whether all hook
+    threads started since *before*, and the test's own pick callers (which can still start
+    one), have ended."""
+    for log in root.rglob("picked.log"):
+        log.with_name("release").touch()
+    for loading in root.rglob("loading"):
+        loading.with_name("loaded").touch()
+    callers = [t for t in threading.enumerate() if t not in before and t.name == _PICK_CALLER]
+    return not callers and not _picked_hook_threads(before)
+
+
+def test_a_pick_shares_the_hook_run_under_way_instead_of_starting_another(
+    tmp_path: Path, hooks: set[threading.Thread],
+) -> None:
     """Picks of one SEA and directory share the hook run that is under way.
 
     Every pick started a daemon thread of its own, so a hook that never
@@ -2280,13 +2321,13 @@ def test_a_pick_shares_the_hook_run_under_way_instead_of_starting_another(tmp_pa
     blocked run of the old text does not hold back.
     """
     folder = tmp_path / "seas"
-    router = _write_router(folder, "gated", _GATED_PICKER.replace("LABEL", "first"))
+    router = write_sea(folder, "gated", _GATED_PICKER.replace("LABEL", "first"))
     _write_seas_md([str(folder)])
     sea_commands.refresh_registry()
     work = tmp_path / "work"
     work.mkdir()
     log, release = work / "picked.log", work / "release"
-    before = set(threading.enumerate())
+    before = hooks
     loaded = sea_commands.load_sea(router)
     # The picker handler names the model; a run hands over the SEA it loaded.
     sea_commands.run_picked_hook("gated", str(work), wait=False)
@@ -2294,12 +2335,13 @@ def test_a_pick_shares_the_hook_run_under_way_instead_of_starting_another(tmp_pa
     sea_commands.run_picked_hook("gated", str(work), wait=False)
     assert len(_picked_hook_threads(before)) == 1
     _wait_for(_logged(log))
+    (running,) = _picked_hook_threads(before)
     waiter = threading.Thread(
-        target=sea_commands.run_picked_hook, args=("gated", str(work)), kwargs={"sea": loaded}
+        target=sea_commands.run_picked_hook, args=("gated", str(work)), kwargs={"sea": loaded},
+        daemon=True, name=_PICK_CALLER,
     )
     waiter.start()
-    waiter.join(0.3)
-    assert waiter.is_alive(), "the pick did not wait for the run under way"
+    _wait_for(partial(_joining_check, waiter, running))  # waits for the run under way
     release.touch()
     waiter.join(10)
     assert not waiter.is_alive()
@@ -2339,7 +2381,7 @@ def _stop_once_the_thread_is_launched(frame: object, event: str, arg: object) ->
     ids=["launched", "at-its-started-lock"],
 )
 def test_a_stop_landing_in_the_start_of_the_hook_thread_leaves_one_run(
-    tmp_path: Path, stop: Callable[..., None],
+    tmp_path: Path, stop: Callable[..., None], hooks: set[threading.Thread],
 ) -> None:
     """A Stop that lands while a pick starts the hook's thread does not let another run start.
 
@@ -2351,11 +2393,11 @@ def test_a_stop_landing_in_the_start_of_the_hook_thread_leaves_one_run(
     that lock held (gh-74174): the thread blocked on it for good before it ran anything, one
     more for each pick stopped there.  The start is one step, which a Stop waits for.
     """
-    router = _write_router(tmp_path / "seas", "gated", _GATED_PICKER.replace("LABEL", "first"))
+    router = write_sea(tmp_path / "seas", "gated", _GATED_PICKER.replace("LABEL", "first"))
     loaded = sea_commands.load_sea(router)
     work = tmp_path / "work"
     work.mkdir()
-    before = set(threading.enumerate())
+    before = hooks
     profile = sys.getprofile()
     sys.setprofile(stop)
     try:
@@ -2372,18 +2414,20 @@ def test_a_stop_landing_in_the_start_of_the_hook_thread_leaves_one_run(
     _wait_for(lambda: not _picked_hook_threads(before))
 
 
-def test_a_loaded_sea_is_picked_under_the_revision_it_was_loaded_from(tmp_path: Path) -> None:
+def test_a_loaded_sea_is_picked_under_the_revision_it_was_loaded_from(
+    tmp_path: Path, hooks: set[threading.Thread],
+) -> None:
     """The hook of a script fixed since an older load of it is not held back by that load's run.
 
     A run loads its SEA and picks it later.  The pick was keyed by the revision the file had
     when it was picked, so the stuck hook of a SEA loaded before an edit held the key of the
     edited script, and the pick of the fixed SEA shared that run instead of running its own.
     """
-    router = _write_router(tmp_path / "seas", "gated", _GATED_PICKER.replace("LABEL", "first"))
+    router = write_sea(tmp_path / "seas", "gated", _GATED_PICKER.replace("LABEL", "first"))
     work = tmp_path / "work"
     work.mkdir()
     log = work / "picked.log"
-    before = set(threading.enumerate())
+    before = hooks
     old = sea_commands.load_sea(router)
     router.write_bytes(_GATED_PICKER.replace("LABEL", "second").encode("utf-8"))
     new = sea_commands.load_sea(router)
@@ -2399,7 +2443,9 @@ def test_a_loaded_sea_is_picked_under_the_revision_it_was_loaded_from(tmp_path: 
     assert log.read_text() == "first\nsecond\n"
 
 
-def test_a_script_with_the_text_of_another_runs_its_own_hook(tmp_path: Path) -> None:
+def test_a_script_with_the_text_of_another_runs_its_own_hook(
+    tmp_path: Path, hooks: set[threading.Thread],
+) -> None:
     """A hook run is shared by the picks of one script, not by two scripts of one text.
 
     Picks were keyed by the model, the directory and the revision of the text alone.  A
@@ -2409,11 +2455,11 @@ def test_a_script_with_the_text_of_another_runs_its_own_hook(tmp_path: Path) -> 
     The picks of one file still share its run, by name or loaded, however its path is spelt.
     """
     source = _GATED_PICKER.replace("LABEL", "same")
-    old, new = (_write_router(tmp_path / folder, "gated", source) for folder in ("old", "new"))
+    old, new = (write_sea(tmp_path / folder, "gated", source) for folder in ("old", "new"))
     by_name, loaded = tmp_path / "by_name", tmp_path / "loaded"
     by_name.mkdir()
     loaded.mkdir()
-    before = set(threading.enumerate())
+    before = hooks
     for router, logged in ((old, "same\n"), (new, "same\nsame\n")):
         _write_seas_md([str(router.parent.parent)])
         sea_commands.refresh_registry()
@@ -2447,7 +2493,7 @@ while not Path(__file__).with_name('loaded').exists() and time.monotonic() < dea
 
 @pytest.mark.parametrize("retarget", [False, True])
 def test_a_load_that_waited_for_another_is_picked_under_the_text_it_ran(
-    tmp_path: Path, retarget: bool,
+    tmp_path: Path, retarget: bool, hooks: set[threading.Thread],
 ) -> None:
     """A SEA is picked under the revision of the text that ran, however long its load waited.
 
@@ -2458,7 +2504,7 @@ def test_a_load_that_waited_for_another_is_picked_under_the_text_it_ran(
     the old run.
     """
     source = _GATED_PICKER_WITH_A_GATED_IMPORT
-    router = _write_router(tmp_path / "seas", "gated", source.replace("LABEL", "first"))
+    router = write_sea(tmp_path / "seas", "gated", source.replace("LABEL", "first"))
     if retarget:
         link = router.with_name("linked_sea.py")
         link.symlink_to(router.name)
@@ -2467,25 +2513,26 @@ def test_a_load_that_waited_for_another_is_picked_under_the_text_it_ran(
     work = tmp_path / "work"
     work.mkdir()
     log = work / "picked.log"
-    before = set(threading.enumerate())
+    before = hooks
     loaded.touch()
     sea_commands.run_picked_hook("gated", str(work), wait=False, sea=sea_commands.load_sea(router))
     _wait_for(_logged(log))
     loaded.unlink()
     loading.unlink()
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="gated-load") as pool:
         try:
             overtaken = pool.submit(sea_commands.load_sea, router)
             _wait_for(loading.exists)
             waiting = pool.submit(sea_commands.load_sea, router)
+            # The overtaken load executes the import; the only loader waiting is the second.
             _wait_for(lambda: any(
                 sea_settings._waited_module(thread.ident) for thread in threading.enumerate()
+                if thread.name.startswith("gated-load")
             ))
             revised = router.with_name("revised_sea.py") if retarget else router
-            revised.write_bytes(source.replace("LABEL", "second").encode("utf-8"))
+            _publish(revised, source.replace("LABEL", "second"))
             if retarget:
-                router.unlink()
-                router.symlink_to(revised.name)
+                _relink(router, revised.name)
         finally:
             loaded.touch()
         for sea in (overtaken.result(10), waiting.result(10)):
@@ -2497,7 +2544,9 @@ def test_a_load_that_waited_for_another_is_picked_under_the_text_it_ran(
     assert log.read_text() == "first\nsecond\n"
 
 
-def test_a_script_loaded_through_a_link_is_the_file_its_text_was_read_from(tmp_path: Path) -> None:
+def test_a_script_loaded_through_a_link_is_the_file_its_text_was_read_from(
+    tmp_path: Path, hooks: set[threading.Thread],
+) -> None:
     """A loaded SEA is picked as the file its text was read from, whatever its link names since.
 
     The file was resolved once the SEA had been constructed.  A link switched to another
@@ -2506,19 +2555,18 @@ def test_a_script_loaded_through_a_link_is_the_file_its_text_was_read_from(tmp_p
     which never ran (audit 2026-11-21, S11/F4).  A pick of the first file still shares its run.
     """
     source = _GATED_PICKER_WITH_A_GATED_IMPORT.replace("LABEL", "same")
-    old, new = (_write_router(tmp_path / folder, "gated", source) for folder in ("old", "new"))
+    old, new = (write_sea(tmp_path / folder, "gated", source) for folder in ("old", "new"))
     link = tmp_path / "link"
     link.symlink_to(old.parent, target_is_directory=True)
     work = tmp_path / "work"
     work.mkdir()
     log = work / "picked.log"
-    before = set(threading.enumerate())
+    before = hooks
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
             through_link = pool.submit(sea_commands.load_sea, link / old.name)
             _wait_for(old.with_name("loading").exists)
-            link.unlink()
-            link.symlink_to(new.parent, target_is_directory=True)
+            _relink(link, new.parent)
         finally:
             for router in (old, new):
                 router.with_name("loaded").touch()
@@ -2534,7 +2582,9 @@ def test_a_script_loaded_through_a_link_is_the_file_its_text_was_read_from(tmp_p
     assert log.read_text() == "same\nsame\n"
 
 
-def test_an_edit_that_keeps_the_stamp_of_the_file_runs_its_own_hook(tmp_path: Path) -> None:
+def test_an_edit_that_keeps_the_stamp_of_the_file_runs_its_own_hook(
+    tmp_path: Path, hooks: set[threading.Thread],
+) -> None:
     """The revision a pick is keyed by is the script's text, not what a ``stat`` of it shows.
 
     Two writes of one size within one tick of the file system's clock, or an edit by a tool
@@ -2542,12 +2592,12 @@ def test_an_edit_that_keeps_the_stamp_of_the_file_runs_its_own_hook(tmp_path: Pa
     were keyed by those, so the fixed script shared the stuck hook of its old text.
     """
     folder = tmp_path / "seas"
-    router = _write_router(folder, "gated", _GATED_PICKER.replace("LABEL", "one"))
+    router = write_sea(folder, "gated", _GATED_PICKER.replace("LABEL", "one"))
     _write_seas_md([str(folder)])
     work = tmp_path / "work"
     work.mkdir()
     log = work / "picked.log"
-    before = set(threading.enumerate())
+    before = hooks
     stat = router.stat()
     sea_commands.run_picked_hook("gated", str(work), wait=False)
     _wait_for(_logged(log))
@@ -2567,7 +2617,8 @@ from pathlib import Path
 from kiss.agents.seas.base.base_sea import BaseSea
 
 Path(__file__).with_name('loading').touch()
-while not Path(__file__).with_name('loaded').exists():
+deadline = time.monotonic() + 30
+while not Path(__file__).with_name('loaded').exists() and time.monotonic() < deadline:
     time.sleep(0.01)
 
 
@@ -2580,7 +2631,9 @@ class Sea(BaseSea):
 """
 
 
-def test_a_pick_by_name_runs_under_the_revision_its_thread_loads(tmp_path: Path) -> None:
+def test_a_pick_by_name_runs_under_the_revision_its_thread_loads(
+    tmp_path: Path, hooks: set[threading.Thread],
+) -> None:
     """Picks by name of one script revision share one run, whatever the registry held before.
 
     On a registry not yet filled the first pick was keyed without a revision and the second
@@ -2588,12 +2641,12 @@ def test_a_pick_by_name_runs_under_the_revision_its_thread_loads(tmp_path: Path)
     thread ran its new text under the old revision's key, where the next pick did not find it.
     """
     folder = tmp_path / "seas"
-    router = _write_router(folder, "gated", _GATED_PICKER.replace("LABEL", "first"))
+    router = write_sea(folder, "gated", _GATED_PICKER.replace("LABEL", "first"))
     _write_seas_md([str(folder)])
     work = tmp_path / "work"
     work.mkdir()
     log, release = work / "picked.log", work / "release"
-    before = set(threading.enumerate())
+    before = hooks
     sea_commands.run_picked_hook("gated", str(work), wait=False)
     _wait_for(_logged(log))
     sea_commands.run_picked_hook("gated", str(work), wait=False)
@@ -2626,17 +2679,42 @@ def test_a_pick_by_name_runs_under_the_revision_its_thread_loads(tmp_path: Path)
     assert log.read_text() == "first\nsecond\n" and not _picked_hook_threads(before)
 
 
+def _first_frame(ws: Any, event: str, seconds: float = 30.0) -> dict[str, Any]:
+    """Return the first *event* frame *ws* receives within *seconds* in all.
+
+    Raises:
+        TimeoutError: No such frame came in time, however many others did.
+    """
+    deadline = time.monotonic() + seconds
+    while (left := deadline - time.monotonic()) > 0:
+        frame: dict[str, Any] = json.loads(ws.recv(timeout=left))
+        if frame.get("type") == event:
+            return frame
+    raise TimeoutError(f"no {event!r} frame in {seconds} s")
+
+
 def daemon_answer(daemon: RemoteDaemon, command: dict[str, Any], event: str) -> dict[str, Any]:
     """Send *command* to *daemon* over its local endpoint and return its first *event* frame."""
     ws = local_endpoint.connect(daemon.home / local_endpoint.LOCAL_ENDPOINT_FILE)
     try:
         ws.send(json.dumps(command))
-        while True:
-            frame: dict[str, Any] = json.loads(ws.recv(timeout=30))
-            if frame.get("type") == event:
-                return frame
+        return _first_frame(ws, event)
     finally:
         ws.close()
+
+
+_RELEASE_PICK = """
+import json, sys
+from kiss.agents.sorcar import sea_commands
+from kiss.server import sidebar_panels
+before = sorted(job["name"] for job in sidebar_panels.cron_jobs_report())
+sea_commands.run_picked_hook("autorouter", sys.argv[1])
+print(json.dumps({
+    "hooks_left": len(sea_commands._picked_hooks),
+    "before": before,
+    "after": sorted(job["name"] for job in sidebar_panels.cron_jobs_report()),
+}))
+"""
 
 
 def test_a_daemon_run_as_a_release_offers_the_released_commands_only(tmp_path: Path) -> None:
@@ -2651,14 +2729,21 @@ def test_a_daemon_run_as_a_release_offers_the_released_commands_only(tmp_path: P
     )
     try:
         listed = daemon_answer(daemon, {"type": "getSeaCommands"}, "seaCommands")["commands"]
-        before = cron_job_names(daemon)
         pick_autorouter(daemon, str(tmp_path))
-        time.sleep(1.0)  # the hook of a pick runs on a thread of the daemon
-        after = cron_job_names(daemon)
     finally:
         daemon.stop()
     assert listed == sorted(sea_commands.bundled_commands(private=False))
-    assert after == before
+    # The daemon runs the hook of a pick on a thread and tells nobody when it is done, so
+    # the hook is run where it can be waited for: a release process of its own.
+    env = {**os.environ, "KISS_SINGULARITY": "0", "HOME": str(tmp_path),
+           "KISS_HOME": str(tmp_path / "hook-home")}
+    ran = subprocess.run(
+        [sys.executable, "-c", _RELEASE_PICK, str(tmp_path)], env=env, cwd=tmp_path,
+        capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, check=True,
+    )
+    outcome = json.loads(ran.stdout.splitlines()[-1])
+    assert outcome["hooks_left"] == 0, ran.stderr
+    assert outcome["after"] == outcome["before"]
 
 
 def cron_job_names(daemon: RemoteDaemon) -> list[str]:
@@ -2681,7 +2766,6 @@ def pick_autorouter(daemon: RemoteDaemon, work_dir: str) -> None:
             {"type": "getSeaCommands"},
         ):
             ws.send(json.dumps(command))
-        while json.loads(ws.recv(timeout=30)).get("type") != "seaCommands":
-            pass
+        _first_frame(ws, "seaCommands")
     finally:
         ws.close()

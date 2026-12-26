@@ -2,6 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (module fixtures imported from
+#   kiss.tests.webapp.remote_static_page are used by param name)
 """End-to-end layout tests for the remote webapp in desktop mode.
 
 These tests render the REAL page returned by
@@ -30,17 +32,14 @@ to a real browser.
 
 from __future__ import annotations
 
-import functools
-import http.server
-import threading
-from collections.abc import Iterator
-from pathlib import Path
-
 import pytest
-from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Browser, Page
 
-from kiss.server.web_server import _build_html
-from kiss.tests.conftest import PageServer, goto_retrying_network_change, write_media
+from kiss.tests.webapp.remote_static_page import (  # noqa: F401
+    browser,
+    open_desktop_page,
+    remote_url,
+)
 
 # Widths at or above the 900px desktop breakpoint that the remote
 # webapp uses to dock the history panel.
@@ -59,27 +58,6 @@ HANDLE_W = 5
 # panel the user gave no width takes a fifth of the window).
 PANEL_FRACTION = 0.2
 
-# main.js only reveals #app once the websocket handshake succeeds,
-# which never happens against a static server: the shim keeps
-# retrying and re-hiding #app behind the "server is starting" veil.
-# An !important stylesheet rule beats those inline styles, so the
-# layout stays stable while every real main.js handler and every real
-# CSS rule still applies.
-_PREPARE_JS = """
-() => {
-  const style = document.createElement('style');
-  style.textContent = `
-    #app { display: flex !important; }
-    @media (width >= 900px) {
-      body.remote-chat.remote-desktop #app { display: grid !important; }
-    }
-    #kiss-server-loading { display: none !important; }
-    #auth-modal { display: none !important; }
-  `;
-  document.head.appendChild(style);
-}
-"""
-
 _LAYOUT_JS = """
 () => {
   const sidebar = document.getElementById('sidebar');
@@ -97,43 +75,6 @@ _LAYOUT_JS = """
 """
 
 
-def _serve(directory: Path) -> Iterator[str]:
-    """Serve ``directory`` over HTTP on an ephemeral port; yield its URL."""
-    handler = functools.partial(
-        http.server.SimpleHTTPRequestHandler,
-        directory=str(directory),
-    )
-    httpd = PageServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{httpd.server_address[1]}/index.html"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
-
-
-@pytest.fixture(scope="module")
-def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Serve the real remote HTML page plus the real media assets."""
-    root = tmp_path_factory.mktemp("remote-webapp")
-    (root / "index.html").write_text(_build_html(), encoding="utf-8")
-    write_media(root)
-    yield from _serve(root)
-
-
-@pytest.fixture(scope="module")
-def browser() -> Iterator[Browser]:
-    """Launch one headless Chromium for the whole module."""
-    with sync_playwright() as pw:
-        chromium = pw.chromium.launch()
-        try:
-            yield chromium
-        finally:
-            chromium.close()
-
-
 def _drag_resizer_to(page: Page, x: float) -> None:
     """Drag the history panel's resize handle, whose left edge is the
     panel's right edge, as far as puts that edge at viewport ``x``."""
@@ -148,12 +89,7 @@ def _drag_resizer_to(page: Page, x: float) -> None:
 
 def _open_desktop_page(browser: Browser, url: str, width: int) -> Page:
     """Open the remote page at ``width`` and wait until the history panel is laid out."""
-    page = browser.new_page(viewport={"width": width, "height": 900})
-    goto_retrying_network_change(page, url)
-    page.wait_for_selector("body.remote-desktop", state="attached")
-    page.evaluate(_PREPARE_JS)
-    page.wait_for_selector("#history-filter-btn", state="visible")
-    return page
+    return open_desktop_page(browser, url, width, "#history-filter-btn")
 
 
 @pytest.mark.parametrize("width", DESKTOP_WIDTHS)
@@ -277,6 +213,10 @@ def test_burger_hidden_and_panel_permanently_docked(
             "() => !document.body.classList.contains('remote-desktop')"
         )
         assert page.locator(".pane-handle:visible, .pane-grip:visible").count() == 0
+        # Widened past the breakpoint again, the panel docks again.
+        page.set_viewport_size({"width": width, "height": 900})
+        page.wait_for_function("() => document.body.classList.contains('remote-desktop')")
+        page.wait_for_selector("#menu-btn", state="hidden")
     finally:
         page.close()
 
@@ -352,3 +292,16 @@ def test_settings_form_is_narrow_on_desktop(
         assert widths["form"] >= 300, widths
     finally:
         page.close()
+
+
+def test_a_failed_page_setup_closes_the_page(
+    browser: Browser,
+    remote_url: str,
+) -> None:
+    """When the setup of a page fails (here an invalid ready selector),
+    the opener closes the page it made instead of leaking its context
+    into the browser shared by the rest of the module."""
+    contexts_before = len(browser.contexts)
+    with pytest.raises(Exception, match="selector"):
+        open_desktop_page(browser, remote_url, 1440, "[[not a selector")
+    assert len(browser.contexts) == contexts_before

@@ -13,6 +13,7 @@ creates a worktree for a repository its calling task already isolates.
 
 from __future__ import annotations
 
+import shlex
 import threading
 import unittest
 from collections.abc import Callable
@@ -41,6 +42,10 @@ from kiss.tests.server.parallel_agent_harness import (
     tool_call_response,
 )
 from kiss.tests.server.test_autocommit_wire_toggle import _FakeCredentials
+from kiss.tests.server.test_worktree_tools_e2e import (
+    discard_if_pending,
+    discard_pending_worktrees,
+)
 
 TAB = "wt-multi-repo-tab"
 
@@ -59,12 +64,16 @@ class _TwoRepoRun(unittest.TestCase):
     """A server run of one scripted task agent on repoA, with repoB beside it."""
 
     def setUp(self) -> None:
+        # Each acquisition registers its cleanup at once, so a failure
+        # later in this or a subclass's setUp still undoes it.
         self.home = IsolatedKissHome(prefix="kiss-worktree-multi-repo-")
+        self.addCleanup(self.home.cleanup)
         self.repo = self.home.repo
         self.repo_b = self.home.tmpdir / "repoB"
         init_repo(self.repo_b)
         self.home.write_config(max_budget=5.0, use_web_browser=False)
         self.credentials = _FakeCredentials()
+        self.addCleanup(self.credentials.restore)
         self.requests: list[str] = []
         self._lock = threading.Lock()
         self.script: list[dict[str, Any]] = []
@@ -73,23 +82,11 @@ class _TwoRepoRun(unittest.TestCase):
         self.step: Callable[[int], dict[str, Any]] = self._scripted_step
         self.wt_b: Path = Path()
         self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
+        self.addCleanup(discard_pending_worktrees)
         self.printer = CapturePrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.repo)
-
-    def tearDown(self) -> None:
-        with agent_state.STATE_LOCK:
-            states = list(agent_state.agent_states.values())
-        for state in states:
-            agent = state.agent
-            if agent is not None and getattr(agent, "_wt_pending", False):
-                try:
-                    agent.discard()
-                except Exception:
-                    pass
-        self.standin.stop()
-        self.credentials.restore()
-        self.home.cleanup()
 
     def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
         text = request_text(request)
@@ -262,17 +259,14 @@ class TestSubAgentReusesTheCallingTasksWorktrees(_TwoRepoRun):
         self.parent = ChatSorcarAgent("parent")
         self.parent.work_dir = str(self.repo)
         self.parent._run_tool_names = frozenset({"create_worktree"})
+        self.addCleanup(discard_if_pending, self.parent)
         self.assertIn("Created worktree", self.parent.create_worktree())
         self.assertIn("Created worktree", self.parent.create_worktree(str(self.repo_b)))
         self.parent_task_id = "0123456789abcdef0123456789abcdef"
         agent_state.register(AgentState(
             self.parent_task_id, agent=self.parent, tab_id="parent-tab", is_task_active=True,
         ))
-
-    def tearDown(self) -> None:
-        agent_state.unregister(self.parent_task_id)
-        self.parent.discard()
-        super().tearDown()
+        self.addCleanup(agent_state.unregister, self.parent_task_id)
 
     def test_child_edits_the_parents_worktrees(self) -> None:
         wt_a, wt_b = self.parent.worktrees
@@ -321,17 +315,14 @@ class TestAgentLevelMultiRepo(unittest.TestCase):
 
     def setUp(self) -> None:
         self.home = IsolatedKissHome(prefix="kiss-worktree-multi-agent-")
+        self.addCleanup(self.home.cleanup)
         self.repo = self.home.repo
         self.repo_b = self.home.tmpdir / "repoB"
         init_repo(self.repo_b)
         self.agent = ChatSorcarAgent("t")
         self.agent.work_dir = str(self.repo)
         self.agent._run_tool_names = frozenset({"create_worktree"})
-
-    def tearDown(self) -> None:
-        if self.agent._wt_pending:
-            self.agent.discard()
-        self.home.cleanup()
+        self.addCleanup(discard_if_pending, self.agent)
 
     def test_second_call_for_an_isolated_repo_names_its_worktree(self) -> None:
         self.agent.create_worktree(str(self.repo_b))
@@ -473,12 +464,15 @@ class TestAgentLevelMultiRepo(unittest.TestCase):
         self.assertEqual(wt_c.repo_root.resolve(), repo_c.resolve())
         tools = UsefulTools(work_dir=str(wt_a.work_dir))
         target = wt_c.wt_dir / "c.txt"
+        # A payload no path of the test contains: only the file's content
+        # puts it in the Bash output.
+        payload = "nested-payload-7f3a\n"
         self.assertIsNone(self.agent._guard_worktree("Write", {"file_path": str(target)}))
-        tools.Write(str(target), "C\n")
-        self.assertEqual(target.read_text(), "C\n")
+        tools.Write(str(target), payload)
+        self.assertEqual(target.read_text(), payload)
         self.assertFalse((wt_a.wt_dir / "tmp" / "repoC").exists())
-        out = tools.Bash(f"cat {target}", "read it back")
-        self.assertIn("C", out)
+        out = tools.Bash(f"cat -- {shlex.quote(target.as_posix())}", "read it back")
+        self.assertIn(payload.strip(), out)
         self.assertNotIn("parent-repo path", out)
         # repoC's checkout is still guarded: the mapped path is named.
         refusal = self.agent._guard_worktree("Write", {"file_path": str(repo_c / "c.txt")})

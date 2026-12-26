@@ -14,8 +14,9 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const {VirtualConsole} = require('jsdom');
 const {newDom, MEDIA} = require('./simplify2_harness');
-const {makeRunner} = require('./ui_antipattern_harness');
+const {makeRunner, guardPage} = require('./ui_antipattern_harness');
 const {
   panelParts,
   pageDialogs,
@@ -29,8 +30,15 @@ const {test, report} = makeRunner();
 // The real chat.html markup with its placeholders blanked and its script
 // tags removed; tips.js (and marked) are then evaluated in the page the
 // way web_server._build_html serves them (main.js is never loaded).
-function loadChatDom(cfg, {withConfig = true} = {}) {
-  const win = newDom({runScripts: 'outside-only', bodyClass: 'remote-chat'});
+// `virtualConsole` hears what the page leaves uncaught.
+function loadChatDom(cfg, {withConfig = true, virtualConsole} = {}) {
+  const win = newDom({
+    runScripts: 'outside-only',
+    bodyClass: 'remote-chat',
+    virtualConsole,
+  });
+  // An exception a listener throws fails the test (makeRunner).
+  guardPage(win);
   const run = file =>
     win.eval(fs.readFileSync(path.join(MEDIA, file), 'utf-8'));
   run('marked.min.js');
@@ -52,6 +60,17 @@ test('Tips button sits in the settings row', () => {
   assert.ok(
     tips.parentElement.classList.contains('config-update-row'),
     'Tips button must live in the .config-update-row button row',
+  );
+  assert.strictEqual(
+    tips.nextElementSibling && tips.nextElementSibling.id,
+    'cfg-update-btn',
+    'Tips button must sit directly left of the Update button',
+  );
+  const commit = doc.getElementById('autocommit-btn');
+  assert.ok(commit, 'the Git Commit button must exist');
+  assert.ok(
+    !commit.closest('#settings-panel'),
+    'Git Commit lives in the composer "..." menu, not in the settings panel',
   );
 });
 
@@ -216,4 +235,29 @@ test('bulb click does not throw when window.__TIPS__ is missing', () => {
   assert.strictEqual(counter.textContent, '');
 });
 
-report('tipsSettingsButton');
+test('tips unfolded in the Settings fold with them; a close heard after the window is gone throws nothing', async () => {
+  const uncaught = [];
+  const virtualConsole = new VirtualConsole();
+  virtualConsole.on('jsdomError', error => uncaught.push(error.cause || error));
+  const win = loadChatDom({tips: THREE_TIPS, show: false}, {virtualConsole});
+  const settings = win.document.getElementById('settings-panel');
+  const btn = win.document.getElementById('tips-btn');
+  // The page hears that the Settings closed (main.js drops their `open`
+  // class) once the script that closed them has ended.
+  const closeSettingsUnderTips = () => {
+    settings.classList.add('open');
+    btn.click();
+    assert.ok(settings.contains(panel(win)), 'the tips are unfolded');
+    settings.classList.remove('open');
+    return new Promise(resolve => setTimeout(resolve));
+  };
+  await closeSettingsUnderTips();
+  assert.strictEqual(panel(win), null, 'the tips fold with the Settings');
+  assert.strictEqual(btn.getAttribute('aria-expanded'), 'false');
+  // A suite closes the window of a test that has passed, right after
+  // its last change: the global `document` is gone when the page hears.
+  const heard = closeSettingsUnderTips();
+  win.close();
+  await heard;
+  assert.deepStrictEqual(uncaught, [], 'the page leaves nothing uncaught');
+}).then(() => report('tipsSettingsButton'));

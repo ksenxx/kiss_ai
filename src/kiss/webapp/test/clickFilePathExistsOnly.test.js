@@ -18,13 +18,23 @@ const harness = require('./simplify2_harness');
 const {send, click: clickEl, answerCheckPaths} = harness;
 const {findLinks, checkPathsOnRealFs} = require('./file_link_helpers');
 
-// A real temp workspace with one real file and no "missing" file.
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiss-filelink-'));
-const realFile = path.join(tmpDir, 'real.txt');
-fs.writeFileSync(realFile, 'hello\n');
-const missingFile = path.join(tmpDir, 'missing.txt');
-fs.mkdirSync(path.join(tmpDir, 'somedir'));
-const answerOnRealFs = checkPathsOnRealFs(tmpDir);
+// The temp workspace (tmpDir, made just before the tests run) holds
+// real.txt and no missing.txt.  Text names its files relative to it:
+// os.tmpdir() may contain a space, which no bare path in text can, so
+// absolute paths are exercised through the tool_call `path` argument,
+// which takes any path.
+const realFile = './real.txt';
+const missingFile = './missing.txt';
+
+/** The absolute path of `rel` inside the temp workspace. */
+function inTmp(rel) {
+  return path.join(tmpDir, rel);
+}
+
+/** Answer a `checkPaths` command against the real temp workspace. */
+function answerOnRealFs(msg) {
+  return checkPathsOnRealFs(tmpDir)(msg);
+}
 
 // makePage loads the real chat page (chat.html + api.js + main.js)
 // in jsdom.  When autoReply is true, every posted `checkPaths` command is
@@ -59,6 +69,46 @@ function testExistingPathIsClickable() {
   );
   win.close();
   console.log('  ok - existing path is clickable and opens');
+}
+
+// A long run of "+" beside a path is scanned once (path detection used
+// to retry the run's first component at every "+", freezing the page),
+// and a "+" inside a real path still links, as does a relative path
+// right after a "+" the start of a path may not follow (":+").
+function testPlusRunBesidePathIsLinear() {
+  const {win} = makePage();
+  const plusFile = './c++/a+b.txt';
+  fs.mkdirSync(inTmp('c++'));
+  fs.writeFileSync(inTmp(plusFile), '');
+  const run = '+'.repeat(100000);
+  // CPU time, not wall time: a loaded machine may deschedule this
+  // process for seconds, while a quadratic scan burns CPU.
+  const cpuUsage = process.threadCpuUsage || process.cpuUsage;
+  const began = cpuUsage.call(process);
+  send(win, {
+    type: 'prompt',
+    text:
+      run +
+      ' ' +
+      realFile +
+      ' ' +
+      run +
+      'x ' +
+      plusFile +
+      ' :' +
+      run +
+      'x Changes:+c++/a+b.txt',
+  });
+  const spent = cpuUsage.call(process, began);
+  assert.ok(
+    (spent.user + spent.system) / 1000 < 3000,
+    'detected in linear time',
+  );
+  assert.strictEqual(findLinks(win, realFile).length, 1);
+  assert.strictEqual(findLinks(win, plusFile).length, 1);
+  assert.strictEqual(findLinks(win, 'c++/a+b.txt').length, 1);
+  win.close();
+  console.log('  ok - a run of + beside a path is scanned once');
 }
 
 function testMissingPathIsNotClickable() {
@@ -102,7 +152,7 @@ function testMissingPathIsNotClickable() {
 
 function testDirectoryPathIsClickable() {
   const {win, posted} = makePage();
-  const dirPath = path.join(tmpDir, 'somedir');
+  const dirPath = './somedir';
   send(win, {type: 'prompt', text: 'look in ' + dirPath + ' please'});
   const links = findLinks(win, dirPath);
   assert.strictEqual(
@@ -187,7 +237,7 @@ function testFileCreatedMidRunBecomesClickableInNewPanel() {
   // Existence results must NOT be cached forever: a file the agent
   // creates mid-run must be clickable in panels rendered afterwards.
   const {win, posted} = makePage();
-  const lateFile = path.join(tmpDir, 'late.txt');
+  const lateFile = './late.txt';
   try {
     send(win, {type: 'prompt', text: 'will write ' + lateFile + ' soon'});
     assert.strictEqual(
@@ -195,7 +245,7 @@ function testFileCreatedMidRunBecomesClickableInNewPanel() {
       0,
       'path must not be clickable before the file exists',
     );
-    fs.writeFileSync(lateFile, 'created later\n');
+    fs.writeFileSync(inTmp(lateFile), 'created later\n');
     send(win, {type: 'prompt', text: 'wrote ' + lateFile + ' now'});
     const checks = posted.filter(
       m => m.type === 'checkPaths' && m.paths.indexOf(lateFile) >= 0,
@@ -211,7 +261,7 @@ function testFileCreatedMidRunBecomesClickableInNewPanel() {
       'file created mid-run must be clickable in the new panel',
     );
   } finally {
-    fs.rmSync(lateFile, {force: true});
+    fs.rmSync(inTmp(lateFile), {force: true});
   }
   win.close();
   console.log('  ok - file created mid-run becomes clickable in new panels');
@@ -219,8 +269,8 @@ function testFileCreatedMidRunBecomesClickableInNewPanel() {
 
 function testFileDeletedMidRunNotClickableInNewPanel() {
   const {win} = makePage();
-  const fleeting = path.join(tmpDir, 'fleeting.txt');
-  fs.writeFileSync(fleeting, 'x\n');
+  const fleeting = './fleeting.txt';
+  fs.writeFileSync(inTmp(fleeting), 'x\n');
   try {
     send(win, {type: 'prompt', text: 'first ' + fleeting});
     assert.strictEqual(
@@ -228,7 +278,7 @@ function testFileDeletedMidRunNotClickableInNewPanel() {
       1,
       'existing file must be clickable at first',
     );
-    fs.rmSync(fleeting);
+    fs.rmSync(inTmp(fleeting));
     send(win, {type: 'prompt', text: 'again ' + fleeting});
     assert.strictEqual(
       findLinks(win, fleeting).length,
@@ -244,7 +294,7 @@ function testFileDeletedMidRunNotClickableInNewPanel() {
       'file deleted mid-run must render as plain text in the new panel',
     );
   } finally {
-    fs.rmSync(fleeting, {force: true});
+    fs.rmSync(inTmp(fleeting), {force: true});
   }
   win.close();
   console.log('  ok - file deleted mid-run is not clickable in new panels');
@@ -423,8 +473,9 @@ function testLinkifierIdempotentOnCandidatesAndMissing() {
 
 function testToolCallExistingPathArgIsClickable() {
   const {win, posted} = makePage();
-  send(win, {type: 'tool_call', name: 'Read', path: realFile});
-  const links = findLinks(win, realFile);
+  const absRealFile = inTmp(realFile);
+  send(win, {type: 'tool_call', name: 'Read', path: absRealFile});
+  const links = findLinks(win, absRealFile);
   assert.strictEqual(
     links.length,
     1,
@@ -432,7 +483,7 @@ function testToolCallExistingPathArgIsClickable() {
   );
   clickEl(win, links[0]);
   assert.ok(
-    posted.some(m => m.type === 'openFile' && m.path === realFile),
+    posted.some(m => m.type === 'openFile' && m.path === absRealFile),
     'click on existing tool_call path arg must post openFile',
   );
   win.close();
@@ -443,15 +494,16 @@ function testToolCallMissingPathArgNotClickable() {
   // The direct tool_call path hook must go through the same existence
   // gate as linkified text: nonexistent paths stay plain text.
   const {win, posted} = makePage();
-  send(win, {type: 'tool_call', name: 'Read', path: missingFile});
+  const absMissingFile = inTmp(missingFile);
+  send(win, {type: 'tool_call', name: 'Read', path: absMissingFile});
   assert.strictEqual(
-    findLinks(win, missingFile).length,
+    findLinks(win, absMissingFile).length,
     0,
     'missing tool_call path arg must NOT be clickable',
   );
   const spans = Array.from(
     win.document.querySelectorAll('#output .tp[data-path-missing]'),
-  ).filter(el => el.textContent === missingFile);
+  ).filter(el => el.textContent === absMissingFile);
   assert.strictEqual(spans.length, 1, 'path arg text must stay visible');
   clickEl(win, spans[0]);
   assert.strictEqual(
@@ -604,6 +656,7 @@ function testBackgroundTabResolvesAgainstItsOwnWorkDir() {
 
 function runTests() {
   testExistingPathIsClickable();
+  testPlusRunBesidePathIsLinear();
   testMissingPathIsNotClickable();
   testDirectoryPathIsClickable();
   testLineSuffixCheckedAgainstStrippedPath();
@@ -624,7 +677,10 @@ function runTests() {
   testBackgroundTabResolvesAgainstItsOwnWorkDir();
 }
 
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kiss-filelink-'));
 try {
+  fs.writeFileSync(inTmp(realFile), 'hello\n');
+  fs.mkdirSync(inTmp('somedir'));
   runTests();
   console.log('clickFilePathExistsOnly.test.js: all tests passed');
 } finally {

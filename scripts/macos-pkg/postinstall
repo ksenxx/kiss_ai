@@ -9,7 +9,8 @@
 # Installer has just written to ~/.kiss/kiss_pkg ($2).  This script runs
 # the installer in it, install.sh, the one every other way of installing
 # KISS Sorcar runs: it builds the app in ~/.kiss/kiss, starts the kiss-web
-# daemon and opens the app's window.
+# daemon and opens the app's window.  The app is installed compiled, and
+# install.sh deletes the payload when it is done.
 #
 # How install.sh is run:
 #

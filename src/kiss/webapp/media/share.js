@@ -150,8 +150,8 @@
         p.classList.remove('user-pinned');
         collapsePreview(p);
       }
-      syncSubagentTabs(p);
     }
+    closeFanOutTabs([root].concat(Array.from(nested)));
   }
 
   // The shared page's sub-agent tabs.
@@ -184,6 +184,15 @@
   const exported = document.querySelectorAll('.share-subagent');
   for (let i = exported.length - 1; i >= 0; i--) {
     subagentSections[exported[i].getAttribute('data-task-id')] = exported[i];
+  }
+  // The orphan children (openOrphanChildTabs), in export order, and
+  // their ids by parent task id.
+  const orphans = document.querySelectorAll('.share-subagent[data-sub-orphan]');
+  const orphansByParent = Object.create(null);
+  for (let i = 0; i < orphans.length; i++) {
+    const pid = orphans[i].getAttribute('data-parent-task-id');
+    if (!orphansByParent[pid]) orphansByParent[pid] = [];
+    orphansByParent[pid].push(orphans[i].getAttribute('data-task-id'));
   }
 
   /**
@@ -309,12 +318,13 @@
     }
 
     makeTab(null, rootTitle.substring(0, 40));
+    // Only a sub-agent with a section is opened (openSubagentTab).
     for (let i = 0; i < openSubTabs.length; i++) {
       const section = subagentSection(openSubTabs[i]);
-      const title = section
-        ? section.getAttribute('data-sub-title') || 'Sub-agent'
-        : 'Sub-agent';
-      makeTab(openSubTabs[i], title);
+      makeTab(
+        openSubTabs[i],
+        section.getAttribute('data-sub-title') || 'Sub-agent',
+      );
     }
     const stop = refocus && list.querySelector('.chat-tab[tabindex="0"]');
     if (stop) stop.focus();
@@ -368,13 +378,8 @@
    * @param {string} taskId The parent whose transcript just opened.
    */
   function openOrphanChildTabs(taskId) {
-    const orphans = document.querySelectorAll(
-      '.share-subagent[data-sub-orphan]',
-    );
-    for (let i = 0; i < orphans.length; i++) {
-      if (orphans[i].getAttribute('data-parent-task-id') !== taskId) continue;
-      openSubagentTab(orphans[i].getAttribute('data-task-id'));
-    }
+    const children = orphansByParent[taskId] || [];
+    for (let i = 0; i < children.length; i++) openSubagentTab(children[i]);
   }
 
   /**
@@ -411,7 +416,7 @@
    * chat page's rule).  The close is remembered on the owning panel, so
    * the sub-agent stays closed until the panel is collapsed and expanded
    * again (a collapsing panel closes its tabs through `dropSubagentTabs`
-   * itself, see `syncSubagentTabs`).
+   * itself, see `closeFanOutTabs`).
    *
    * @param {string} taskId The sub-agent tab to close.
    */
@@ -430,9 +435,8 @@
       panels[i]._shareClosedSubs[taskId] = true;
     }
     if (activeClosed) {
-      const now = before.filter(
-        id => id === null || openSubTabs.indexOf(id) !== -1,
-      );
+      // dropSubagentTabs kept the open tabs in their order.
+      const now = [null].concat(openSubTabs);
       selectSubTab(now[Math.min(activeAt, now.length - 1)]);
     } else {
       renderShareTabBar();
@@ -461,7 +465,6 @@
       }
       if (activeSubTab === open) activeClosed = true;
       const section = subagentSection(open);
-      if (!section) continue;
       section.toggleAttribute('hidden', true);
       // The section's fan-outs fold, so reopening the tab never
       // resurrects grandchild tabs on its own.
@@ -480,30 +483,34 @@
   }
 
   /**
-   * Put a fan-out panel's sub-agent tabs in step with its collapsed
-   * state. A collapsed panel takes its sub-agents' tabs with it and
-   * forgives every hand-close (so expanding reopens them all); an
-   * expanded one opens a tab per sub-agent the user has not closed by
-   * hand.  Either way the strip is rebuilt once.
+   * An expanded fan-out panel opens a tab per sub-agent the user has
+   * not closed by hand; the strip is rebuilt once, if a tab opened.
    *
    * @param {Element} panelEl The .tc-run-parallel panel.
    */
-  function syncSubagentTabs(panelEl) {
-    const ids = panelSubagentIds(panelEl);
-    if (ids.length === 0) return;
-    const collapsed = panelEl.classList.contains('collapsed');
-    if (collapsed) {
-      // Every child goes, then the strip is rebuilt once; a close done
-      // by the collapsing panel returns to the root chat.
-      const activeClosed = dropSubagentTabs(ids);
-      panelEl._shareClosedSubs = {};
-      if (activeClosed) selectSubTab(null);
-      else renderShareTabBar();
-      return;
-    }
+  function expandFanOutTabs(panelEl) {
     const open = openSubTabs.length;
     openPanelTabs(panelEl);
     if (openSubTabs.length > open) renderShareTabBar();
+  }
+
+  /**
+   * The collapsed fan-out *panels* take their sub-agents' tabs with
+   * them, in one pass, and forgive every hand-close (so expanding
+   * reopens them all).  The strip is rebuilt once, if a tab went; a
+   * close of the selected tab returns to the root chat.
+   *
+   * @param {Array<Element>} panels The collapsed .tc-run-parallel panels.
+   */
+  function closeFanOutTabs(panels) {
+    let ids = [];
+    for (let i = 0; i < panels.length; i++) {
+      ids = ids.concat(panelSubagentIds(panels[i]));
+      panels[i]._shareClosedSubs = {};
+    }
+    const open = openSubTabs.length;
+    if (dropSubagentTabs(ids)) selectSubTab(null);
+    else if (openSubTabs.length < open) renderShareTabBar();
   }
 
   /**
@@ -602,9 +609,6 @@
     for (let i = 0; i < roots.length; i++) {
       if (!roots[i].classList.contains('collapsed')) openPanelTabs(roots[i]);
     }
-    const orphans = document.querySelectorAll(
-      '.share-subagent[data-sub-orphan]',
-    );
     for (let i = 0; i < orphans.length; i++) {
       const pid = orphans[i].getAttribute('data-parent-task-id');
       if (subagentSection(pid)) continue; // opens with its parent's tab
@@ -729,10 +733,10 @@
     }
     collapsePreview(panelEl);
     // A fan-out panel's sub-agent tabs follow its collapsed state.
-    if (panelEl.classList.contains('tc-run-parallel'))
-      syncSubagentTabs(panelEl);
     if (panelEl.classList.contains('collapsed')) {
       collapseNestedRunParallel(panelEl);
+    } else if (panelEl.classList.contains('tc-run-parallel')) {
+      expandFanOutTabs(panelEl);
     }
   });
 })();

@@ -26,7 +26,6 @@ import json
 import shutil
 import tempfile
 import threading
-import time
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import Server, ServerConnection, serve
@@ -35,7 +34,11 @@ import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.server.web_server import WebPrinter
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    _stop_loop_thread,
+    redirect_persistence,
+    restore_persistence,
+)
 
 
 def _make_server() -> tuple[AgentServer, list[dict]]:
@@ -118,9 +121,10 @@ class TestReplayCoalescing:
         self.saved = redirect_persistence(self.tmpdir)
 
     def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        try:
+            restore_persistence(self.saved)
+        finally:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_replay_session_coalesces_consecutive_deltas(self) -> None:
         chat_id = "chat-coalesce-1"
@@ -141,7 +145,6 @@ class TestReplayCoalescing:
         _persist_stream(first_id, _RAW_STREAM)
         span = {"startTs": 1_790_000_000_000, "endTs": 1_790_000_125_000}
         th._save_task_extra(dict(span, model="m"), first_id)
-        time.sleep(0.01)
         second_id, _ = th._add_task("second task", chat_id=chat_id)
         th._append_chat_event(
             {"type": "text_delta", "text": "second"}, task_id=second_id,
@@ -180,7 +183,6 @@ class TestReplayCoalescing:
         latching noPrevTask/noNextTask on them."""
         chat_id = "chat-empty-traj"
         first_id, _ = th._add_task("short empty task", chat_id=chat_id)
-        time.sleep(0.01)
         second_id, _ = th._add_task("current task", chat_id=chat_id)
         _persist_stream(second_id, _RAW_STREAM)
 
@@ -345,14 +347,9 @@ class TestFanoutSingleSerialization:
                 if server is not None:
                     server.close(close_connections=True)
                     await server.wait_closed()
-                loop.stop()
 
-            asyncio.run_coroutine_threadsafe(_shutdown(), loop)
-            loop_thread.join(timeout=5)
-            loop.close()
-
-
-if __name__ == "__main__":
-    import unittest
-
-    unittest.main()
+            try:
+                # The close handshake alone may take 10 s.
+                asyncio.run_coroutine_threadsafe(_shutdown(), loop).result(timeout=30)
+            finally:
+                _stop_loop_thread(loop, loop_thread)

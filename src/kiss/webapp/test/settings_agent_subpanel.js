@@ -195,6 +195,49 @@ function testRepliesForOtherMachinesAreIgnored(agent) {
   );
 }
 
+function testStaleAndLostStatusReads(agent) {
+  const {win, posted} = makePage();
+  const reads = () => posted.filter(m => m.type === agent.statusCmd);
+  send(win, {type: 'daemonStatus', connected: true});
+  openSettings(win);
+  closeSettings(win);
+  openSettings(win);
+  const [older, newer] = reads().map(m => m.generation);
+  assert.ok(older < newer, 'each read is numbered');
+  const line = statusLine(win, agent.subpanel);
+  const loggedIn = {
+    installed: true,
+    loggedIn: true,
+    authMethod: agent.loggedInAuth,
+    useSubscription: true,
+  };
+  send(win, {type: agent.statusReply, generation: newer, ...loggedIn});
+  const ok = `${agent.subpanel}-status-ok`;
+  const shown = line.textContent;
+  assert.ok(/^Logged in/.test(shown), `the newest read is shown: "${shown}"`);
+  assert.ok(line.classList.contains(ok), ok);
+  // The opening read's probe took longer: its answer is of before.
+  send(win, {type: agent.statusReply, generation: older, error: 'timed out'});
+  assert.strictEqual(line.textContent, shown, 'BUG: an older read undid it');
+  assert.ok(line.classList.contains(ok), `${ok} is kept`);
+
+  // A read whose answer went with a dropped connection is put again.
+  send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+  send(win, {type: 'daemonStatus', connected: true});
+  assert.strictEqual(reads().length, 2, 'an answered read is not put again');
+  closeSettings(win);
+  openSettings(win);
+  const tunnelReads = () =>
+    posted.filter(m => m.type === 'getTunnelStatus').length;
+  const tunnelBefore = tunnelReads();
+  send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+  send(win, {type: 'daemonStatus', connected: true});
+  assert.strictEqual(reads().length, 4, 'BUG: the lost read stays Checking');
+  assert.strictEqual(tunnelReads(), tunnelBefore + 1, 'so does the tunnel');
+  win.close();
+  console.log('  ok - an older read never repaints; a lost one is put again');
+}
+
 /**
  * Run the shared subpanel tests for `agent` (layout and defaults, status
  * line wording, config load/save, replies for other machines ignored).
@@ -204,6 +247,7 @@ function runAgentSubpanelTests(agent) {
   testStatusLineCases(agent);
   testConfigLoadAndSave(agent);
   testRepliesForOtherMachinesAreIgnored(agent);
+  testStaleAndLostStatusReads(agent);
 }
 
 module.exports = {runAgentSubpanelTests};

@@ -40,7 +40,7 @@ import pytest
 
 from kiss.core.models.model_info import _read_model_info_json
 from kiss.scripts.update_models import _write_model_info_json
-from kiss.tests.conftest import HOT_READER_PAUSE
+from kiss.tests.conftest import HOT_READER_PAUSE, TRANSIENT_REPLACE_READ_ERRORS
 
 _ROUNDS = 200
 
@@ -71,24 +71,29 @@ class TestWriterNeverPublishesATornFile:
         path = tmp_path / "MODEL_INFO.json"
         data = _catalog()
         _write_model_info_json(path, dict(data))
-        assert len(path.read_text(encoding="utf-8")) > 100_000
+        expected = path.read_text(encoding="utf-8")
+        assert len(expected) > 100_000
 
         done = threading.Event()
         failures: list[str] = []
         reads = [0]
 
         def reader() -> None:
-            while not done.is_set():
-                time.sleep(HOT_READER_PAUSE)
-                try:
-                    text = path.read_text(encoding="utf-8")
-                except OSError:
-                    continue
-                reads[0] += 1
-                try:
-                    json.loads(text)
-                except json.JSONDecodeError as exc:
-                    failures.append(f"{exc} (len={len(text)})")
+            try:
+                while not done.is_set():
+                    time.sleep(HOT_READER_PAUSE)
+                    try:
+                        text = path.read_text(encoding="utf-8")
+                    except TRANSIENT_REPLACE_READ_ERRORS:
+                        # Windows only (an empty tuple on POSIX, where every
+                        # read error is reported): the instant os.replace
+                        # swaps the file in, see the constant's comment.
+                        continue
+                    reads[0] += 1
+                    if text != expected:
+                        failures.append(f"read {len(text)} of {len(expected)} characters")
+            except BaseException as exc:  # noqa: BLE001 - reported by the test
+                failures.append(repr(exc))
 
         thread = threading.Thread(target=reader, daemon=True)
         thread.start()
@@ -105,6 +110,7 @@ class TestWriterNeverPublishesATornFile:
             done.set()
             thread.join(timeout=10)
 
+        assert not thread.is_alive(), "the reader thread did not stop"
         assert reads[0] > 10, "the reader thread never got to run"
         assert not failures, (
             f"{len(failures)} torn reads of MODEL_INFO.json during "
@@ -154,6 +160,34 @@ class TestWriterNeverPublishesATornFile:
         assert raw["vendor/huge"]["context_length"] == 500000
 
 
+class _RestoreOnFirstFailedRead(logging.Handler):
+    """Write *text* back to *path* when the reader logs its first failed attempt.
+
+    Only the catalog reads of the thread that armed it count: a failed read
+    elsewhere in the process (another test's thread) must not restore the
+    file before this thread has seen it truncated.
+    """
+
+    def __init__(self, path: Path, text: str) -> None:
+        super().__init__(logging.DEBUG)
+        self.path = path
+        self.text = text
+        self.thread = threading.get_ident()
+        self.failed_attempts = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Count a failed read; restore the catalog on the first one."""
+        if (
+            record.exc_info is None
+            or record.thread != self.thread
+            or record.funcName != _read_model_info_json.__name__
+        ):
+            return
+        self.failed_attempts += 1
+        if self.failed_attempts == 1:
+            self.path.write_text(self.text, encoding="utf-8")
+
+
 class TestReaderToleratesAConcurrentRewrite:
     """F3, reader half: import must not die on a transient torn file.
 
@@ -176,34 +210,21 @@ class TestReaderToleratesAConcurrentRewrite:
         # catalog and has not written its payload yet.
         path.write_text("", encoding="utf-8")
 
-        # The reader logs every failed attempt at DEBUG; that record is
-        # the cue for the restore, so the truncation is guaranteed to be
-        # observed first, however slowly a loaded machine schedules the
-        # threads (a fixed delay either raced the reader's first attempt
-        # or ran past its retry budget on a busy Windows VM).
+        # The reader logs every failed attempt at DEBUG; the handler restores
+        # the file inside that call, so the truncation is observed first and
+        # the restore lands before the next attempt however loaded the machine
+        # is (a restoring thread could be scheduled after the retries ran out).
         caplog.set_level(logging.DEBUG, logger="kiss.core.models.model_info")
-
-        def failed_attempts() -> int:
-            return sum(
-                1 for r in caplog.records
-                if r.name == "kiss.core.models.model_info" and r.exc_info is not None
-            )
-
-        def restore() -> None:
-            deadline = time.monotonic() + 10
-            while failed_attempts() == 0 and time.monotonic() < deadline:
-                time.sleep(0.001)
-            path.write_text(good, encoding="utf-8")
-
-        thread = threading.Thread(target=restore, daemon=True)
-        thread.start()
+        restorer = _RestoreOnFirstFailedRead(path, good)
+        logger = logging.getLogger("kiss.core.models.model_info")
+        logger.addHandler(restorer)
         try:
             raw = _read_model_info_json(path)
         finally:
-            thread.join(timeout=10)
+            logger.removeHandler(restorer)
 
         assert set(raw) == set(data)
-        assert failed_attempts() >= 1, "the reader never saw the truncated file"
+        assert restorer.failed_attempts == 1, "the reader never saw the truncated file"
 
 
 class TestNoImplicitUserLocalCatalogWrite:

@@ -28,12 +28,9 @@ answers the ``run`` with a scripted event list, optionally answers a
 
 from __future__ import annotations
 
-import asyncio
 import json
-import shutil
-import tempfile
 import threading
-from pathlib import Path
+from functools import partial
 from typing import Any
 
 import pytest
@@ -41,7 +38,8 @@ from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 
 from kiss.agents.sorcar import daemon_client
-from kiss.tests.local_ws import fake_daemon
+from kiss.tests.local_ws import ThreadedFakeDaemon
+from kiss.tests.server.pause import Pause, logged
 
 RUNNING = {"type": "status", "running": True}
 LOST = {"type": "status", "running": False, "lost": "gpu-box"}
@@ -54,7 +52,7 @@ FAILED = {"type": "result", "taskId": "t-1", "success": False, "text": "failed"}
 RUN_TOKEN = "<the run's token>"
 
 
-class _ScriptedDaemon:
+class _ScriptedDaemon(ThreadedFakeDaemon):
     """A daemon stand-in that answers the ``run`` with *script* and records commands.
 
     Every scripted event gets the run's ``tabId``, and the run's
@@ -70,25 +68,10 @@ class _ScriptedDaemon:
         """Start serving; returns once the endpoint file is written."""
         self.script = script
         self.on_stop = on_stop or []
-        self._dir = Path(tempfile.mkdtemp(prefix="kiss_tab_close_"))
-        self.endpoint_file = self._dir / "sorcar-local.json"
         self.run: dict[str, Any] = {}
         self.commands: list[dict[str, Any]] = []
         self.disconnected = threading.Event()
-        self._ready = threading.Event()
-        self._loop = asyncio.new_event_loop()
-        self._closed = asyncio.Event()
-        self._thread = threading.Thread(
-            target=self._loop.run_until_complete, args=(self._serve(),), daemon=True,
-        )
-        self._thread.start()
-        assert self._ready.wait(10), "the daemon stand-in never came up"
-
-    async def _serve(self) -> None:
-        """Keep the stand-in up until :meth:`close`."""
-        async with fake_daemon(self._dir, self._handle, endpoint_file=self.endpoint_file):
-            self._ready.set()
-            await self._closed.wait()
+        super().__init__("kiss_tab_close_")
 
     async def _handle(self, ws: ServerConnection) -> None:
         """Serve one authenticated client connection."""
@@ -114,13 +97,6 @@ class _ScriptedDaemon:
         """The types of the commands the client sent after its ``run``, once it left."""
         assert self.disconnected.wait(10), "the client never disconnected"
         return [str(c.get("type")) for c in self.commands]
-
-    def close(self) -> None:
-        """Stop serving, close every connection and remove the temp dir."""
-        self._loop.call_soon_threadsafe(self._closed.set)
-        self._thread.join(timeout=10)
-        self._loop.close()
-        shutil.rmtree(self._dir, ignore_errors=True)
 
 
 @pytest.mark.parametrize("parent_task_id", ["", "parent-task-1"])
@@ -161,9 +137,16 @@ def test_timeout_after_the_result_keeps_the_tab() -> None:
     """S3-F2: a ``result`` whose terminal status is late does not prove the task is over."""
     result = {"type": "result", "taskId": "t-1", "success": True, "text": "done"}
     daemon = _ScriptedDaemon([RUNNING, result])
+    absorbed: list[dict[str, Any]] = []
     try:
-        with pytest.raises(TimeoutError):
-            daemon_client.run("quick task", endpoint_file=daemon.endpoint_file, timeout=0.5)
+        with (
+            Pause(daemon_client._Observed.absorb.__code__, partial(logged, absorbed)),
+            pytest.raises(TimeoutError),
+        ):
+            daemon_client.run("quick task", endpoint_file=daemon.endpoint_file, timeout=2.0)
+        # The client did read the result before its deadline: the
+        # timeout, not a missed result, is what the test exercises.
+        assert [c["event"]["type"] for c in absorbed] == ["status", "result"]
         assert daemon.sent() == []
     finally:
         daemon.close()
@@ -186,25 +169,38 @@ def test_a_failed_task_closes_the_tab_once_its_terminal_status_arrived() -> None
         daemon.close()
 
 
+def _cancel_on_result(cancel: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Set *cancel* as the run's ``result`` is absorbed: a *matching* of :class:`Pause`."""
+    if frame_locals["event"].get("type") == "result":
+        cancel.set()
+    return False
+
+
 @pytest.mark.parametrize("confirmed", [True, False])
 def test_cancel_closes_the_tab_only_once_confirmed(confirmed: bool) -> None:
     """A confirmed cancel ends the task, so its tab closes; an unconfirmed one keeps it.
 
     The task's ``result`` arrived before the stop: unconfirmed, it closes nothing (S3-F2).
+    The cancel is requested only as the client absorbs that result, on the
+    client's own thread, so the stop cannot be sent before it was read.
     """
     on_stop = [{"type": "status", "running": False}] if confirmed else []
     daemon = _ScriptedDaemon([RUNNING, FAILED], on_stop=on_stop)
     cancel = threading.Event()
-    cancel.set()
     try:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(daemon_client, "_STOP_CONFIRM_GRACE_SECONDS", 0.5)
+        with (
+            pytest.MonkeyPatch.context() as patch,
+            Pause(daemon_client._Observed.absorb.__code__, partial(_cancel_on_result, cancel)),
+        ):
+            # Short only where the grace must expire; a confirmation gets headroom.
+            patch.setattr(daemon_client, "_STOP_CONFIRM_GRACE_SECONDS", 20 if confirmed else 1)
             with pytest.raises(daemon_client.CancelledError) as caught:
                 daemon_client.run(
                     "cancelled task", endpoint_file=daemon.endpoint_file, timeout=None,
                     cancel=cancel,
                 )
         assert caught.value.confirmed is confirmed
+        assert caught.value.result.task_id == "t-1", "the result was not read before the stop"
         assert daemon.sent() == (["stop", "closeTab"] if confirmed else ["stop"])
     finally:
         daemon.close()

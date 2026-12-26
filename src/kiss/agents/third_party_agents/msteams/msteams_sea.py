@@ -33,10 +33,12 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
-from itertools import chain
+from itertools import chain, islice
 from operator import itemgetter
 from typing import Any
+from urllib.parse import quote
 
 import requests
 
@@ -235,32 +237,43 @@ def _last_change(post: dict[str, Any]) -> float:
     return max(_epoch(msg.get("lastModifiedDateTime")) for msg in _thread(post))
 
 
-def _recent_message(msg: dict[str, Any], where: str, me: str) -> dict[str, Any]:
-    """Return a Graph ``chatMessage`` as ``recent_messages`` reports it.
+def _graph_reason(result: dict[str, Any]) -> str:
+    """Return Graph's explanation or the local sign-in or policy refusal."""
+    error = result.get("error", result)
+    if isinstance(error, dict):
+        error = error.get("message") or error.get("code") or "Request refused."
+    return str(error)[:300]
 
-    Args:
-        msg: The ``chatMessage`` object.
-        where: The name of the chat or channel it was read from.
-        me: The Graph id of the signed-in user.
 
-    Returns:
-        A ``{"time", "sender", "where", "text", "mine"}`` dict.  The
-        sender is the user or the app that posted; the text is the
-        subject of a channel post that has one, then the body (an HTML
-        body without its tags).
+def _chat_path(conversation: str) -> str:
+    """Return the messages endpoint for a chat id or a ``team/channel`` pair."""
+    parts = conversation.split("/")
+    if len(parts) > 2 or any(part in ("", ".", "..") for part in parts):
+        raise ValueError("Invalid MS Teams conversation.")
+    ids = [quote(part, safe=":@") for part in parts]
+    if len(ids) == 1:
+        return f"/me/chats/{ids[0]}/messages"
+    return f"/teams/{ids[0]}/channels/{ids[1]}/messages"
+
+
+def _chat_message(msg: dict[str, Any], me: str | None = None) -> dict[str, Any]:
+    """Map a Graph ``chatMessage`` to the chat page, keeping plain text's line breaks.
+
+    The sender is the user or app that posted. With no *me* this is the
+    message Graph just returned from our own POST.
     """
     sender = msg.get("from") or {}
     user = sender.get("user") or {}
     body = msg.get("body") or {}
     text = str(body.get("content") or "")
     if body.get("contentType") == "html":
-        text = html.unescape(_HTML_TAG_RE.sub(" ", text))
+        text = " ".join(html.unescape(_HTML_TAG_RE.sub(" ", text)).split())
     return {
+        "id": msg.get("id") or "",
         "time": _epoch(msg.get("createdDateTime")),
         "sender": (user or sender.get("application") or {}).get("displayName") or "",
-        "where": where,
-        "text": ": ".join(part for part in (msg.get("subject"), " ".join(text.split())) if part),
-        "mine": user.get("id") == me,
+        "text": ": ".join(part for part in (msg.get("subject"), text.strip()) if part),
+        "mine": me is None or user.get("id") == me,
     }
 
 
@@ -378,7 +391,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
         """
         result = self._get(path, params)
         if result.get("ok") is False:
-            raise RuntimeError(f"MS Teams GET {path}: {str(result.get('error', result))[:300]}")
+            raise RuntimeError(f"MS Teams GET {path}: {_graph_reason(result)}")
         return result
 
     def connect(self) -> bool:
@@ -539,7 +552,11 @@ class MSTeamsChannelBackend(ToolMethodBackend):
         me = self._read("/me")["id"]
         found: list[dict[str, Any]] = []
         for path, params, where in self._recent_chats(since) + self._recent_channels():
-            found += self._conversation(path, params, where, me, since, limit)
+            for message in self._conversation(path, params, me, since, limit):
+                del message["id"]
+                message["where"] = where
+                message["text"] = " ".join(message["text"].split())
+                found.append(message)
         found.sort(key=itemgetter("time"), reverse=True)
         return found[:limit]
 
@@ -547,7 +564,6 @@ class MSTeamsChannelBackend(ToolMethodBackend):
         self,
         path: str,
         params: dict[str, Any] | None,
-        where: str,
         me: str,
         since: float,
         limit: int,
@@ -569,13 +585,12 @@ class MSTeamsChannelBackend(ToolMethodBackend):
         Args:
             path: Graph path of the conversation's messages.
             params: Query parameters of its first page.
-            where: The name of the chat or channel.
             me: The Graph id of the signed-in user.
             since: Epoch seconds from which messages are wanted.
             limit: Most messages the caller keeps of all conversations.
 
         Returns:
-            The messages written since *since* as :func:`_recent_message`
+            The messages written since *since* as :func:`_chat_message`
             reports them, the replies Graph sent with a channel post
             among them, without system events, deleted messages and
             messages without text.
@@ -590,7 +605,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
             for msg in chain.from_iterable(map(_thread, rows)):
                 if msg.get("messageType", "message") != "message" or msg.get("deletedDateTime"):
                     continue  # a system event, a deleted message
-                message = _recent_message(msg, where, me)
+                message = _chat_message(msg, me)
                 if message["time"] >= since and message["text"]:
                     found.append(message)
             link = page.get("@odata.nextLink", "")
@@ -601,6 +616,25 @@ class MSTeamsChannelBackend(ToolMethodBackend):
                 break
             path, params = link.removeprefix(self._graph_base), None
         return found
+
+    def _chats(self, limit: int, expand: str) -> list[dict[str, Any]]:
+        """List up to *limit* chats in last-message order, following Graph's own page links."""
+        page = self._read(
+            "/me/chats",
+            {
+                "$top": min(limit, _RECENT_PAGE),
+                "$expand": expand,
+                "$orderby": "lastMessagePreview/createdDateTime desc",
+            },
+        )
+        chats: list[dict[str, Any]] = []
+        while page["value"]:
+            chats.extend(page["value"])
+            link = page.get("@odata.nextLink", "")
+            if len(chats) >= limit or not link.startswith(f"{self._graph_base}/"):
+                break
+            page = self._read(link.removeprefix(self._graph_base))
+        return chats[:limit]
 
     def _recent_chats(self, since: float) -> list[tuple[str, dict[str, Any], str]]:
         """Return the request that reads each chat with a message since *since*.
@@ -619,14 +653,7 @@ class MSTeamsChannelBackend(ToolMethodBackend):
             ``(path, query parameters, name of the chat)`` per chat; a
             chat without a topic is a ``direct message`` or a ``group chat``.
         """
-        chats = self._read(
-            "/me/chats",
-            {
-                "$top": _MAX_RECENT_CONVERSATIONS,
-                "$expand": "lastMessagePreview",
-                "$orderby": "lastMessagePreview/createdDateTime desc",
-            },
-        )["value"]
+        chats = self._chats(_MAX_RECENT_CONVERSATIONS, "lastMessagePreview")
         second_before = datetime.fromtimestamp(math.ceil(since) - 1, UTC)
         changed = second_before.strftime("%Y-%m-%dT%H:%M:%S.000Z")
         # Graph ignores a $filter whose property is not the $orderby one.
@@ -646,6 +673,18 @@ class MSTeamsChannelBackend(ToolMethodBackend):
             if _epoch((chat.get("lastMessagePreview") or {}).get("createdDateTime")) >= since
         ]
 
+    def _joined_channels(
+        self, params: dict[str, str] | None = None
+    ) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+        """Yield each joined team and channel, skipping archived ones."""
+        for team in self._read("/me/joinedTeams")["value"]:
+            if team.get("isArchived"):
+                continue
+            listed = self._read(f"/teams/{team['id']}/channels", params)
+            for channel in listed["value"]:
+                if not channel.get("isArchived"):
+                    yield team, channel
+
     def _recent_channels(self) -> list[tuple[str, dict[str, Any], str]]:
         """Return the request that reads each of the first channels of the joined teams.
 
@@ -659,22 +698,114 @@ class MSTeamsChannelBackend(ToolMethodBackend):
         Returns:
             ``(path, query parameters, "<team> / <channel>")`` per channel.
         """
-        channels: list[tuple[str, dict[str, Any], str]] = []
-        for team in self._read("/me/joinedTeams")["value"]:
-            if len(channels) >= _MAX_RECENT_CONVERSATIONS:
-                break
-            if team.get("isArchived"):
-                continue
-            listed = self._read(f"/teams/{team['id']}/channels", {"$select": "id,displayName"})
-            for channel in listed["value"]:
-                channels.append(
-                    (
-                        f"/teams/{team['id']}/channels/{channel['id']}/messages",
-                        {"$top": _RECENT_PAGE, "$expand": "replies"},
-                        f"{team.get('displayName', '')} / {channel.get('displayName', '')}",
-                    )
-                )
-        return channels[:_MAX_RECENT_CONVERSATIONS]
+        channels = self._joined_channels({"$select": "id,displayName"})
+        return [
+            (
+                f"/teams/{team['id']}/channels/{channel['id']}/messages",
+                {"$top": _RECENT_PAGE, "$expand": "replies"},
+                f"{team.get('displayName', '')} / {channel.get('displayName', '')}",
+            )
+            for team, channel in islice(channels, _MAX_RECENT_CONVERSATIONS)
+        ]
+
+    def chat_conversations(self, limit: int) -> list[dict[str, Any]]:
+        """List up to *limit* of the signed-in user's chats and joined team channels.
+
+        Chats are named for their topic or the other members. Graph gives
+        no last activity in its channel list, so channels follow the dated
+        chats. Only GETs are made, without marking anything read.
+
+        Args:
+            limit: Maximum number of conversations to return.
+
+        Returns:
+            Conversation ids, names, kinds, teams and activity times in
+            epoch seconds, most recently active first.
+
+        Raises:
+            RuntimeError: Graph or the sign-in service refused a request.
+        """
+        if limit <= 0:
+            return []
+        me = self._read("/me")["id"]
+        found: list[dict[str, Any]] = []
+        for chat in self._chats(limit, "members,lastMessagePreview"):
+            direct = chat.get("chatType") == "oneOnOne"
+            others = ", ".join(
+                member["displayName"]
+                for member in chat.get("members") or []
+                if member.get("userId") != me and member.get("displayName")
+            )
+            name = chat.get("topic") or others or ("direct message" if direct else "group chat")
+            preview = chat.get("lastMessagePreview") or {}
+            activity = preview.get("createdDateTime") or chat.get("lastUpdatedDateTime")
+            found.append(
+                {
+                    "id": chat["id"],
+                    "name": name,
+                    "kind": "direct" if direct else "group",
+                    "where": "",
+                    "time": _epoch(activity),
+                }
+            )
+        for team, channel in islice(self._joined_channels(), limit - len(found)):
+            found.append(
+                {
+                    "id": f"{team['id']}/{channel['id']}",
+                    "name": channel.get("displayName") or channel["id"],
+                    "kind": "channel",
+                    "where": team.get("displayName") or "",
+                    "time": 0.0,
+                }
+            )
+        return sorted(found, key=itemgetter("time"), reverse=True)
+
+    def chat_messages(self, conversation: str, limit: int) -> list[dict[str, Any]]:
+        """Read the newest messages in a chat or channel without moving a read or poll cursor.
+
+        Args:
+            conversation: A chat id or ``team/channel`` from :meth:`chat_conversations`.
+            limit: Maximum number of messages, including channel replies.
+
+        Returns:
+            Messages oldest first, with ids, epoch times, senders, text
+            and whether the signed-in user wrote each one.
+
+        Raises:
+            ValueError: The conversation id is malformed.
+            RuntimeError: Graph or the sign-in service refused a request.
+        """
+        if limit <= 0:
+            return []
+        path = _chat_path(conversation)
+        params: dict[str, Any] = {"$top": _RECENT_PAGE}
+        if "/" in conversation:
+            params["$expand"] = "replies"
+        else:
+            params["$orderby"] = "lastModifiedDateTime desc"
+        messages = self._conversation(path, params, self._read("/me")["id"], 0.0, limit)
+        return sorted(messages, key=itemgetter("time"))[-limit:]
+
+    def chat_send(self, conversation: str, text: str) -> dict[str, Any] | None:
+        """Send one plain-text message as the signed-in user with exactly one POST.
+
+        Args:
+            conversation: A chat id or ``team/channel`` from :meth:`chat_conversations`.
+            text: The message to send, not HTML.
+
+        Returns:
+            The sent message as in :meth:`chat_messages`, or ``None``
+            if Graph accepted the post without returning a message.
+
+        Raises:
+            ValueError: The conversation id is malformed.
+            RuntimeError: Graph or the sign-in service refused the post.
+        """
+        path = _chat_path(conversation)
+        result = self._post(path, {"body": {"content": text, "contentType": "text"}})
+        if result.get("ok") is False:
+            raise RuntimeError(f"MS Teams: {_graph_reason(result)}")
+        return _chat_message(result) if result.get("body") else None
 
     def list_teams(self, limit: int = 20) -> str:
         """List Microsoft Teams the bot/user is a member of.

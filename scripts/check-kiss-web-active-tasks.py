@@ -262,7 +262,9 @@ def _probe_active_tasks(
 
     assert isinstance(msg, dict)  # _classify_message returns "response" only for dicts.
     count = msg.get("count")
-    if not isinstance(count, int) or count < 0:
+    # ``type(...) is int``: a JSON ``false`` (a ``bool``, which is an ``int``)
+    # is no count.
+    if type(count) is not int or count < 0:
         return 1, (
             f"kiss-web probe at {url} returned non-integer "
             f"count {count!r}; refusing to kill."

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import queue
 import shutil
-import subprocess
 import tempfile
 import threading
 import unittest
@@ -32,14 +31,13 @@ from typing import Any
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import run_git
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
 
 
 def _is_inside_git_repo(path: str) -> bool:
     """True when *path* is recognised by git as part of a repository."""
-    res = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
-        cwd=path, capture_output=True, text=True,
-    )
+    res = run_git(path, "rev-parse", "--is-inside-work-tree")
     return res.returncode == 0 and res.stdout.strip() == "true"
 
 
@@ -64,35 +62,19 @@ class _NonGitHarness(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
+        # Registered before the skip below: a skipping setUp runs no tearDown.
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         if _is_inside_git_repo(self.tmpdir):
             self.skipTest(
                 f"tempdir {self.tmpdir} is inside a git repo; "
                 "cannot test non-git behavior here",
             )
-        self.server = AgentServer()
+        self.printer = CapturePrinter()
+        self.server = AgentServer(self.printer)
         self.server.work_dir = self.tmpdir
-        self.events: list[dict[str, Any]] = []
-        self._lock = threading.Lock()
-        orig = self.server.printer.broadcast
-
-        def capture(e: dict[str, Any]) -> None:
-            with self._lock:
-                self.events.append(dict(e))
-            orig(e)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
 
     def tearDown(self) -> None:
         agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _types(self) -> list[str]:
-        with self._lock:
-            return [e["type"] for e in self.events]
-
-    def _events_of(self, type_: str) -> list[dict[str, Any]]:
-        with self._lock:
-            return [dict(e) for e in self.events if e["type"] == type_]
 
 
 class TestNonGitCommandsDoNotCrash(_NonGitHarness):
@@ -100,15 +82,15 @@ class TestNonGitCommandsDoNotCrash(_NonGitHarness):
 
     def test_get_models(self) -> None:
         self.server._handle_command({"type": "getModels"})
-        assert self._events_of("models")
+        assert self.printer.events_of_type("models")
 
     def test_get_history(self) -> None:
         self.server._handle_command({"type": "getHistory"})
-        assert self._events_of("history")
+        assert self.printer.events_of_type("history")
 
     def test_get_input_history(self) -> None:
         self.server._handle_command({"type": "getInputHistory"})
-        assert self._events_of("inputHistory")
+        assert self.printer.events_of_type("inputHistory")
 
     def test_get_files(self) -> None:
         import time
@@ -117,11 +99,11 @@ class TestNonGitCommandsDoNotCrash(_NonGitHarness):
         Path(self.tmpdir, "beta.py").write_text("b\n")
         self.server._handle_command({"type": "getFiles", "prefix": ""})
         for _ in range(50):
-            evt = self._events_of("files")
+            evt = self.printer.events_of_type("files")
             if evt and evt[-1].get("files"):
                 break
             time.sleep(0.05)
-        evt = self._events_of("files")
+        evt = self.printer.events_of_type("files")
         assert evt
         names = {f["text"].lstrip("./") for f in evt[-1]["files"]}
         assert "alpha.txt" in names
@@ -144,7 +126,7 @@ class TestNonGitCommandsDoNotCrash(_NonGitHarness):
 
     def test_new_chat(self) -> None:
         self.server._handle_command({"type": "newChat", "tabId": "t-nc"})
-        assert any(e.get("type") == "showWelcome" for e in self.events)
+        assert self.printer.events_of_type("showWelcome")
 
     def test_close_tab_clean(self) -> None:
         state = _register_tab_state("t-close")
@@ -166,23 +148,23 @@ class TestNonGitCommandsDoNotCrash(_NonGitHarness):
             {"type": "getAdjacentTask", "tabId": "t-adj",
              "taskId": None, "direction": "prev"},
         )
-        evt = self._events_of("adjacent_task_events")
+        evt = self.printer.events_of_type("adjacent_task_events")
         assert evt and evt[-1]["task"] == ""
 
     def test_delete_task_with_non_string_id_is_ignored(self) -> None:
         self.server._handle_command(
             {"type": "deleteTask", "taskId": 999_999_999},
         )
-        assert not self._events_of("error")
-        assert not self._events_of("tasks_updated")
+        assert not self.printer.events_of_type("error")
+        assert not self.printer.events_of_type("tasks_updated")
 
     def test_get_config(self) -> None:
         self.server._handle_command({"type": "getConfig"})
-        assert self._events_of("configData")
+        assert self.printer.events_of_type("configData")
 
     def test_unknown_command(self) -> None:
         self.server._handle_command({"type": "doesNotExist"})
-        errs = self._events_of("error")
+        errs = self.printer.events_of_type("error")
         assert any("Unknown command" in e.get("text", "") for e in errs)
 
     def test_merge_action_is_unknown_command(self) -> None:
@@ -193,7 +175,7 @@ class TestNonGitCommandsDoNotCrash(_NonGitHarness):
         self.server._handle_command(
             {"type": "mergeAction", "action": "all-done", "tabId": "t-merge"},
         )
-        errs = self._events_of("error")
+        errs = self.printer.events_of_type("error")
         assert any("Unknown command" in e.get("text", "") for e in errs)
         assert state.is_merging is True
 
@@ -205,7 +187,7 @@ class TestNonGitWorktreeActions(_NonGitHarness):
         self.server._handle_command(
             {"type": "worktreeAction", "action": "merge", "tabId": "t-wt"},
         )
-        evt = self._events_of("worktree_result")
+        evt = self.printer.events_of_type("worktree_result")
         assert evt
         assert evt[-1]["success"] is False
         assert "No pending worktree changes" in evt[-1]["message"]
@@ -214,7 +196,7 @@ class TestNonGitWorktreeActions(_NonGitHarness):
         self.server._handle_command(
             {"type": "worktreeAction", "action": "discard", "tabId": "t-wt2"},
         )
-        evt = self._events_of("worktree_result")
+        evt = self.printer.events_of_type("worktree_result")
         assert evt and evt[-1]["success"] is False
 
     def test_worktree_action_unknown(self) -> None:
@@ -222,7 +204,7 @@ class TestNonGitWorktreeActions(_NonGitHarness):
         self.server._handle_command(
             {"type": "worktreeAction", "action": "frobnicate", "tabId": "t-wt3"},
         )
-        evt = self._events_of("worktree_result")
+        evt = self.printer.events_of_type("worktree_result")
         assert evt and evt[-1]["success"] is False
 
 
@@ -279,15 +261,13 @@ class TestNonGitRunTask(_NonGitHarness):
             })
 
             assert called["called"], "agent.run() must be called"
-            statuses = [
-                e for e in self.events if e.get("type") == "status"
-            ]
+            statuses = self.printer.events_of_type("status")
             assert any(s.get("running") is True for s in statuses)
             assert any(s.get("running") is False for s in statuses)
-            errors = self._events_of("error")
+            errors = self.printer.events_of_type("error")
             assert not errors, f"unexpected error events: {errors}"
-            assert "merge_data" not in self._types()
-            assert "merge_started" not in self._types()
+            assert not self.printer.events_of_type("merge_data")
+            assert not self.printer.events_of_type("merge_started")
             assert Path(self.tmpdir, "agent_output.txt").is_file()
         finally:
             keys.ANTHROPIC_API_KEY = saved

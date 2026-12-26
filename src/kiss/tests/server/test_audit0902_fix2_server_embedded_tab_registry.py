@@ -35,9 +35,10 @@ from pathlib import Path
 from typing import Any
 from unittest import TestCase
 
-from kiss.agents.sorcar import persistence as _persistence
 from kiss.agents.third_party_agents import _kiss_web_launcher as launcher
 from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.persistence_helpers import redirect_db, restore_db
+from kiss.tests.server.parallel_agent_harness import override_attribute
 
 _TABS_PER_SIDE = 12
 
@@ -55,13 +56,10 @@ class TestEmbeddedLauncherServerOwnsPrivateTabRegistry(TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-embedded-tabs-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         kiss_dir = self.tmp / ".kiss"
         kiss_dir.mkdir()
-        self._saved_persistence = (
-            _persistence._DB_PATH, _persistence._KISS_DIR,
-        )
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
+        self.addCleanup(restore_db, redirect_db(kiss_dir))
         self.canonical_tabs = kiss_dir / "tabs.json"
         # A tab bound to a chat, persisted by an earlier daemon session:
         # it must survive, and its chat binding must not be inherited by
@@ -70,25 +68,14 @@ class TestEmbeddedLauncherServerOwnsPrivateTabRegistry(TestCase):
             "tabId": "vscode-earlier", "chatId": "chat-earlier",
             "title": "earlier chat", "workDir": str(self.tmp),
         }]}), encoding="utf-8")
-        self._saved_launcher = (
-            launcher._API_SERVER, launcher._API_SERVER_ENDPOINT, launcher._API_SERVER_THREAD,
-        )
-        launcher._API_SERVER = None
-        launcher._API_SERVER_ENDPOINT = ""
-        launcher._API_SERVER_THREAD = None
-
-    def tearDown(self) -> None:
-        # Stops the embedded daemon (listeners, loop thread) and removes
-        # its private kiss-tp-api-* directory, which only stopping the
-        # loop left behind.
-        launcher._stop_api_server()
-        (
-            launcher._API_SERVER, launcher._API_SERVER_ENDPOINT, launcher._API_SERVER_THREAD,
-        ) = self._saved_launcher
-        (
-            _persistence._DB_PATH, _persistence._KISS_DIR,
-        ) = self._saved_persistence
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        for name, value in (
+            ("_API_SERVER", None), ("_API_SERVER_ENDPOINT", ""), ("_API_SERVER_THREAD", None),
+        ):
+            override_attribute(self, launcher, name, value)
+        # Runs first: stops the embedded daemon (listeners, loop thread)
+        # and removes its private kiss-tp-api-* directory, which only
+        # stopping the loop left behind.
+        self.addCleanup(launcher._stop_api_server)
 
     @staticmethod
     def _open_tabs(

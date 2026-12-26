@@ -20,6 +20,8 @@ const {
   fakeMatchMedia,
   clickTab,
   answering,
+  tabRecord,
+  assertNoToast,
 } = require('./simplify2_harness');
 const {spawnSubagent, finishFanOut} = require('./subagent_tab_helpers');
 const {key} = require('./ui_antipattern_harness');
@@ -36,26 +38,12 @@ function makePage(opts) {
   });
 }
 
-// The record of an open tab, or null once it is closed.
-function tabRecord(win, tabId) {
-  return win._testApi.openTabs().find(t => t.id === tabId) || null;
-}
-
 // Whether the tab is flagged as waiting for an answer (the strip's "?"
 // mark when the tab is rendered there).
 function askPending(win, tabId) {
   const rec = tabRecord(win, tabId);
   assert.ok(rec, `tab ${tabId} must exist`);
   return rec.askPending;
-}
-
-// Every toast on screen: a question must never raise one.
-function toasts(win) {
-  return win.document.querySelectorAll('.kiss-notification');
-}
-
-function assertNoToast(win, where) {
-  assert.strictEqual(toasts(win).length, 0, 'no toast ' + where);
 }
 
 // The daemon's connect-time snapshot of two open chat tabs, t1 and t2.
@@ -146,7 +134,9 @@ function testClosingTheAskingTabPostsNothingExtra() {
   send(win, {type: 'askUser', question: 'Close me?', tabId: askTab});
   assert.strictEqual(api.getActiveTabId(), askTab);
 
+  const before = page.posted.length;
   finishFanOut(win, [askTab]);
+  assert.deepStrictEqual(page.posted.slice(before), [], 'nothing is posted');
   assert.strictEqual(tabRecord(win, askTab), null, 'the tab is gone');
   assert.ok(!answering(win));
   assertNoToast(win, 'after closing the asking tab');

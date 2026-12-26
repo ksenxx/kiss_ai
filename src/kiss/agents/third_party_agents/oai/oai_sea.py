@@ -106,6 +106,19 @@ def _stored_sign_in() -> tuple[int, int] | None:
     return status.st_ino, status.st_mtime_ns
 
 
+def _load_signed_in() -> tuple[tuple[int, int] | None, dict[str, str] | None]:
+    """Return the stored sign-in (:func:`_stored_sign_in`) and its config, read under its lock.
+
+    Returns:
+        The sign-in and the config it identifies; ``(None, None)``
+        without a config.
+    """
+    if not _config.path.exists():  # no lock file is made for a config that is gone
+        return None, None
+    with config_file_lock(_config.path):
+        return _stored_sign_in(), _config.load()
+
+
 class OaiSea(BaseSea):
     """The ``/oai`` SEA."""
 
@@ -237,7 +250,7 @@ def _read_chat_map(path: Path) -> dict[str, Any]:
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -327,8 +340,7 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
 
     def connect(self) -> bool:
         """Load the stored config and start the embedded API server."""
-        sign_in = _stored_sign_in()  # looked at first: a sign-in stored meanwhile is another
-        cfg = _config.load()
+        sign_in, cfg = _load_signed_in()
         if not cfg:
             self._connection_info = "No OpenAI-compatible API config found."
             return False
@@ -412,7 +424,11 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
         came in (the store would make the account's folder anew), nor
         for one signed in again since, under the same name and with the
         same key too.  The look and the store are one step for a
-        deletion (:func:`state_changes`).
+        deletion (:func:`state_changes`) and for a sign-in or a clear
+        (the config's lock, taken once the account is seen to be there:
+        the lock would make its folder anew).  The map is kept on a
+        best-effort basis: a store that fails is logged, and the
+        answer of the task that ran is sent all the same.
 
         Args:
             sign_in: The server's sign-in when the request came in.
@@ -420,9 +436,17 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
             chat_id: The daemon chat session id to store.
             *more_keys: Further keys of the same conversation.
         """
-        with state_changes():
-            if sign_in is not None and _stored_sign_in() == sign_in:
-                _store_chat_id(key, chat_id, *more_keys)
+        if sign_in is None:
+            return
+        try:
+            with state_changes():
+                if _stored_sign_in() != sign_in:
+                    return
+                with config_file_lock(_config.path):
+                    if _stored_sign_in() == sign_in:
+                        _store_chat_id(key, chat_id, *more_keys)
+        except OSError as e:
+            logger.warning("Chat map not updated: %s", e)
 
     def _handle_chat_completions(self, handler: BaseHTTPRequestHandler) -> None:
         """Serve one ``POST /v1/chat/completions`` request."""
@@ -445,6 +469,7 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
             return
         if length > _MAX_BODY_BYTES:
             _send_error(handler, 413, "Request body too large.", "invalid_request_error")
+            drain_request_body(handler, length)
             return
         body = read_body(handler, length)
         if body is None:  # the client ended its upload early
@@ -452,7 +477,7 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
             return
         try:
             payload = json.loads(body.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (ValueError, RecursionError):  # bad JSON or UTF-8, a huge number, deep nesting
             _send_error(handler, 400, "Malformed JSON body.", "invalid_request_error")
             return
         if not isinstance(payload, dict):
@@ -572,27 +597,6 @@ class OpenAICompatChannelBackend(ToolMethodBackend):
         handler.end_headers()
         handler.wfile.write(b"data: " + json.dumps(chunk).encode("utf-8") + b"\n\n")
         handler.wfile.write(b"data: [DONE]\n\n")
-
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Return no messages: this adapter is request/response only.
-
-        Inbound messages arrive as HTTP requests and are answered in
-        the same request, so there is never a pending message queue.
-        """
-        return [], oldest
-
-    def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
-        """Unsupported: replies are delivered as HTTP responses.
-
-        Raises:
-            RuntimeError: Always; the adapter has no outbound channel.
-        """
-        raise RuntimeError(
-            "The OpenAI-compatible API adapter is inbound-only; "
-            "replies are delivered as HTTP responses."
-        )
 
     def disconnect(self) -> None:
         """Stop the embedded API server and release backend resources."""
@@ -724,15 +728,16 @@ class OpenAICompatAgent(BaseChannelAgent):
                 port_num = -1
             if not 0 <= port_num <= 65535:
                 return f"Invalid port: {port!r}"
-            _config.save(
-                {
-                    "api_key": api_key.strip(),
-                    "port": str(port_num),
-                    "bind_host": bind_host.strip() or _DEFAULT_BIND_HOST,
-                    "model_name": model_name.strip(),
-                }
-            )
-            agent._backend._sign_in = _stored_sign_in()
+            cfg = {
+                "api_key": api_key.strip(),
+                "port": str(port_num),
+                "bind_host": bind_host.strip() or _DEFAULT_BIND_HOST,
+                "model_name": model_name.strip(),
+            }
+            # The sign-in is the file this save wrote, not one another saved after it.
+            with config_file_lock(_config.path):
+                write_private_file(_config.path, json.dumps(cfg, indent=2))
+                agent._backend._sign_in = _stored_sign_in()
             agent._backend._api_key = api_key.strip()
             agent._backend._port = port_num
             agent._backend._bind_host = bind_host.strip() or _DEFAULT_BIND_HOST

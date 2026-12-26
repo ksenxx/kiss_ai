@@ -12,11 +12,13 @@ answer, matching what ``pwd`` / ``os.getcwd()`` actually return.
 
 from __future__ import annotations
 
-import http.server
 import json
+import socket
+import sys
 import tempfile
 import threading
 import unittest
+from functools import partial
 from pathlib import Path
 
 from kiss.agents.sorcar.relentless_agent import (
@@ -24,6 +26,13 @@ from kiss.agents.sorcar.relentless_agent import (
     WORK_DIR_LINE,
     RelentlessAgent,
 )
+from kiss.agents.third_party_agents._backend_utils import announced_length, read_body
+from kiss.tests.agents.third_party_agents.recording_http import (
+    RecordingHandler,
+    RecordingServer,
+    recording_server,
+)
+from kiss.tests.conftest import wait_for
 
 
 def _make_finish_response() -> dict:
@@ -64,42 +73,74 @@ def _make_finish_response() -> dict:
     }
 
 
-class _CapturingServer:
-    """Fake OpenAI-compatible server that captures the request system prompt."""
+class _FinishHandler(RecordingHandler):
+    """Fake OpenAI-compatible endpoint: records each request's JSON and answers ``finish``.
 
-    def __init__(self) -> None:
-        self.captured_system_prompt: str = ""
-        captured = self
+    Served by the suite's ``recording_server``, whose shutdown ends what an
+    open connection still reads: a request whose body was still arriving is
+    answered 503 (``read_body``) instead of holding its handler thread.
+    """
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(length)
-                try:
-                    req = json.loads(body)
-                except Exception:
-                    req = {}
-                for msg in req.get("messages", []):
-                    if msg.get("role") == "system":
-                        captured.captured_system_prompt = str(msg.get("content", ""))
-                        break
-                resp_body = json.dumps(_make_finish_response()).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(resp_body)))
-                self.end_headers()
-                self.wfile.write(resp_body)
+    def do_POST(self) -> None:  # noqa: N802
+        """Record the request body and answer with the ``finish`` tool call."""
+        body = read_body(self, announced_length(self) or 0)
+        if body is None:  # the sender closed before the body was whole
+            return
+        self.record_request(json.loads(body))
+        self._json(200, _make_finish_response())
 
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                pass
 
-        self._server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self._server.server_address[1]
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+def _system_prompt(server: RecordingServer) -> str:
+    """Return the system prompt of the last request *server* recorded with one."""
+    for request in reversed(server.requests):
+        for message in request["body"].get("messages", []):
+            if message.get("role") == "system":
+                return str(message.get("content", ""))
+    return ""
 
-    def stop(self) -> None:
-        self._server.shutdown()
+
+def _serves_one_connection(server: RecordingServer) -> bool:
+    """Return whether a handler thread of *server* holds exactly one connection."""
+    return len(server._connections) == 1
+
+
+class TestCaptureServerShutdown(unittest.TestCase):
+    """The capture server leaves no handler behind when it stops."""
+
+    def test_handler_waiting_for_the_rest_of_a_post_ends_with_the_server(self) -> None:
+        """A POST one byte into its ten-byte body is refused (503) when the server stops.
+
+        On Windows it is refused once its sender has sent the rest: Winsock
+        ends no read at a shutdown, so the stop leaves the handler reading
+        there (``ThreadedHTTPServer.stop_receiving``) and the handler finds
+        the stop when the body is in.
+        """
+        before = set(threading.enumerate())
+        with socket.socket() as client:
+            client.settimeout(10)
+            with recording_server(_FinishHandler) as server:
+                client.connect(server.server_address)
+                client.sendall(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 10\r\n\r\n{"
+                )
+                # The handler's thread holds the connection: the stop will reach it.
+                self.assertTrue(wait_for(partial(_serves_one_connection, server), 10))
+                handlers = [
+                    thread
+                    for thread in set(threading.enumerate()) - before
+                    if "process_request_thread" in thread.name
+                ]
+                self.assertEqual(len(handlers), 1, handlers)
+            # The server has stopped with the request still half sent.
+            if sys.platform == "win32":
+                client.sendall(b'"a":true}')
+            answer = b""
+            while chunk := client.recv(4096):  # to the handler's close of the connection
+                answer += chunk
+            handlers[0].join(10)
+        self.assertEqual(answer.split(b"\r\n")[0].split()[1], b"503", answer)
+        self.assertFalse(handlers[0].is_alive(), "the handler outlived the server")
+        self.assertEqual(server.requests, [])
 
 
 class TestImportantInstructionsRendering(unittest.TestCase):
@@ -121,8 +162,7 @@ class TestPwdConsistencyEndToEnd(unittest.TestCase):
     """End-to-end: drive ``RelentlessAgent.run()`` and inspect the system prompt."""
 
     def _run_with_work_dir(self, work_dir: str) -> str:
-        server = _CapturingServer()
-        try:
+        with recording_server(_FinishHandler) as server:
             agent = RelentlessAgent("PwdConsistency")
             agent.run(
                 model_name="test-model",
@@ -132,14 +172,9 @@ class TestPwdConsistencyEndToEnd(unittest.TestCase):
                 max_sub_sessions=2,
                 work_dir=work_dir,
                 verbose=False,
-                model_config={
-                    "base_url": f"http://127.0.0.1:{server.port}/v1",
-                    "api_key": "sk-test",
-                },
+                model_config={"base_url": f"{server.base_url}/v1", "api_key": "sk-test"},
             )
-        finally:
-            server.stop()
-        return server.captured_system_prompt
+        return _system_prompt(server)
 
     def test_pwd_without_worktree_mode_reports_repo_root(self) -> None:
         """Baseline: non-worktree run reports the repo root as Work dir."""

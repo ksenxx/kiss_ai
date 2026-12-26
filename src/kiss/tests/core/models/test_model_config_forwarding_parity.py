@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from typing import Any
 
 import anthropic
@@ -47,7 +47,6 @@ from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer
 from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
-    serve,
     text_part,
 )
 from kiss.tests.core.models.openai_sse_harness import (
@@ -63,14 +62,14 @@ _GEMINI_MODEL = "gemini-parity-under-test"
 _OPENAI_MODEL = "parity-under-test"
 
 
-def _chat_reply(request: Request) -> Reply:
+def chat_reply(request: Request) -> Reply:
     """Answer a Chat Completions call with one short assistant message."""
     return Reply(
         json_body={
             "id": "chatcmpl-parity",
             "object": "chat.completion",
             "created": 0,
-            "model": _OPENAI_MODEL,
+            "model": request.body["model"],
             "choices": [
                 {
                     "index": 0,
@@ -87,14 +86,14 @@ def _chat_reply(request: Request) -> Reply:
     )
 
 
-def _responses_reply(request: Request) -> Reply:
+def responses_reply(request: Request) -> Reply:
     """Answer a Responses call with one short assistant message."""
     return Reply(
         json_body={
             "id": "resp_parity",
             "object": "response",
             "created_at": 0,
-            "model": _OPENAI_MODEL,
+            "model": request.body["model"],
             "parallel_tool_calls": True,
             "tool_choice": "auto",
             "tools": [],
@@ -146,19 +145,13 @@ def _chat_stream_reply(request: Request) -> Reply:
 
 
 def _responses_stream_reply(request: Request) -> Reply:
-    """Answer a streamed Responses call with the terminal event of :func:`_responses_reply`."""
-    completed = {"response": _responses_reply(request).json_body}
+    """Answer a streamed Responses call with the terminal event of :func:`responses_reply`."""
+    completed = {"response": responses_reply(request).json_body}
     return Reply(sse_chunks=[responses_event("response.completed", completed)])
 
 
 def _discard_token(token: str) -> None:
     """Token callback whose only effect is that the adapter streams."""
-
-
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
 
 
 def anthropic_request_body(config: dict[str, Any]) -> dict[str, Any]:
@@ -192,7 +185,7 @@ def openai_chat_request_body(config: dict[str, Any], streamed: bool = False) -> 
     Returns:
         The JSON body the local ``/v1/chat/completions`` endpoint received.
     """
-    with ScriptedOpenAIServer(_chat_stream_reply if streamed else _chat_reply) as server:
+    with ScriptedOpenAIServer(_chat_stream_reply if streamed else chat_reply) as server:
         model = OpenAICompatibleModel(
             _OPENAI_MODEL,
             base_url=server.base_url,
@@ -217,7 +210,7 @@ def openai_responses_request_body(
     Returns:
         The JSON body the local ``/v1/responses`` endpoint received.
     """
-    with ScriptedOpenAIServer(_responses_stream_reply if streamed else _responses_reply) as server:
+    with ScriptedOpenAIServer(_responses_stream_reply if streamed else responses_reply) as server:
         model = OpenAICompatibleModel2(
             _OPENAI_MODEL,
             base_url=server.base_url,
@@ -425,7 +418,7 @@ class TestStreamOptionsRideOnAStreamOnly:
 
 def test_chat_completions_sends_no_null_tools() -> None:
     """A turn without tools shipped ``"tools": null``, outside the API's contract."""
-    with ScriptedOpenAIServer(_chat_reply) as server:
+    with ScriptedOpenAIServer(chat_reply) as server:
         model = OpenAICompatibleModel(_OPENAI_MODEL, base_url=server.base_url, api_key="test-key")
         model.initialize("Say ok.")
         model.generate_and_process_with_tools({})

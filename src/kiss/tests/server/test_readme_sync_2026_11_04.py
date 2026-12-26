@@ -18,6 +18,7 @@ drifting silently.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import json
 import re
@@ -46,9 +47,9 @@ _SYSTEM_PROMPT = (_REPO_ROOT / "src" / "kiss" / "SYSTEM.md").read_text(encoding=
 _TIPS = (_REPO_ROOT / "src" / "kiss" / "TIPS.md").read_text(encoding="utf-8")
 _SEA_SOURCE = (_REPO_ROOT / "src" / "kiss" / "agents" / "seas" / "coding"
                / "coding_sea.py").read_text(encoding="utf-8")
-# Read as text: importing the launcher needs the ``harbor`` package.
-_LAUNCHER_SOURCE = (_REPO_ROOT / "src" / "kiss" / "benchmarks" / "terminal_bench"
-                    / "harbor_agent.py").read_text(encoding="utf-8")
+# Parsed, not imported: importing the launcher needs the optional ``harbor`` package.
+_LAUNCHER_TREE = ast.parse((_REPO_ROOT / "src" / "kiss" / "benchmarks" / "terminal_bench"
+                            / "harbor_agent.py").read_text(encoding="utf-8"))
 #: Names of the gate as it was before 2026-11-04; none may be in the code or the prose.
 _RETIRED_GATE_NAMES = (
     "EvidenceGate", "HEDGE_PHRASES", "hedges_in", "HEDGE_REASON", "UNCHECKED_REASON", "JOB_WAIT",
@@ -59,9 +60,33 @@ _RETIRED_GATE_NAMES = (
 )
 
 
-def _defined(name: str, source: str) -> bool:
-    """Whether *name* is a function, method, attribute, constant or class of *source*."""
-    return re.search(rf"(?:def |self\.|class |^){name}\b", source, re.M) is not None
+def _harness(tmp_path: Path) -> coding_sea.ContainerHarness:
+    """A coding-SEA harness of a trial that runs in no container."""
+    config = tmp_path / "trial.json"
+    config.write_text(json.dumps({"container": "none", "prompt": "p", "model": "m",
+                                  "trajectory": str(tmp_path / "trajectory.jsonl")}))
+    return coding_sea.ContainerHarness(str(config))
+
+
+def _launcher_option_defaults() -> dict[str, object]:
+    """The constant defaults of the launcher's ``SeaOptions`` fields, module constants resolved."""
+    constants: dict[str, object] = {}
+    defaults: dict[str, object] = {}
+    for node in _LAUNCHER_TREE.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            constants.update(
+                (target.id, node.value.value) for target in node.targets
+                if isinstance(target, ast.Name)
+            )
+        if isinstance(node, ast.ClassDef) and node.name == "SeaOptions":
+            for field in node.body:
+                if not (isinstance(field, ast.AnnAssign) and isinstance(field.target, ast.Name)):
+                    continue
+                if isinstance(field.value, ast.Constant):
+                    defaults[field.target.id] = field.value.value
+                elif isinstance(field.value, ast.Name) and field.value.id in constants:
+                    defaults[field.target.id] = constants[field.value.id]
+    return defaults
 
 
 def test_readmes_name_the_router_models() -> None:
@@ -124,10 +149,7 @@ def test_server_readme_names_the_finish_guards_and_the_side_call_charge(tmp_path
     built_in = list(inspect.signature(utils.finish).parameters)
     assert list(inspect.signature(coding_sea.finish).parameters) == [*built_in, "evidence"]
     assert "`coding_sea.finish`, first in `ContainerHarness.tools()`" in _SERVER_README_FLAT
-    config = tmp_path / "trial.json"
-    config.write_text(json.dumps({"container": "none", "prompt": "p", "model": "m",
-                                  "trajectory": str(tmp_path / "trajectory.jsonl")}))
-    assert coding_sea.ContainerHarness(str(config)).tools([])[0] is coding_sea.finish
+    assert _harness(tmp_path).tools([])[0] is coding_sea.finish
 
 
 def test_server_readme_names_the_framework_flags_rule() -> None:
@@ -162,8 +184,9 @@ def test_server_readme_names_the_coding_sea_readers() -> None:
         assert retired not in _ROOT_README and retired not in _SYSTEM_PROMPT, retired
 
 
-def test_server_readme_names_the_coding_sea_gate() -> None:
+def test_server_readme_names_the_coding_sea_gate(tmp_path: Path) -> None:
     """The coding SEA's verifier reuse, reading check, review call and launcher defaults."""
+    harness = _harness(tmp_path)
     for name in ("review_call", "track_change", "under_workdir", "changes", "verifier_passed_at",
                  "record_exit_codes", "verifier_verdict", "last_verifier_run", "turn_commands",
                  "reading_check", "reading_verdict", "ledger_verdict", "READING_CHECK_PROMPT",
@@ -171,7 +194,7 @@ def test_server_readme_names_the_coding_sea_gate() -> None:
                  "MAX_READING_REFUSALS", "MAX_LEDGER_REFUSALS", "SIDE_AGENT_EVENTS",
                  "resolve_side_model", "review_usage", "evidence_report", "unanswered_verdict",
                  "finish_verdict", "REVIEW_DEADLINE", "MAX_REVIEWS", "MAX_FAILED_REVIEWS"):
-        assert _defined(name, _SEA_SOURCE), name
+        assert hasattr(coding_sea, name) or hasattr(harness, name), name
         assert f"`{name}`" in _SERVER_README or f"`ContainerHarness.{name}`" in _SERVER_README, name
     assert coding_sea.MAX_REVIEWS == 1 and coding_sea.MAX_READING_REFUSALS == 2
     assert f"`max_reviews` (`MAX_REVIEWS`, {coding_sea.MAX_REVIEWS})" in _SERVER_README
@@ -191,10 +214,9 @@ def test_server_readme_names_the_coding_sea_gate() -> None:
     assert "{blind_note}" in coding_sea.SYSTEM_PROMPT
     assert "{blind_mention}" in coding_sea.SYSTEM_PROMPT
     # The launcher's defaults, as the README states them.
-    assert 'OTHER_FAMILY = "other"' in _LAUNCHER_SOURCE and 'NO_REVIEW = "none"' in _LAUNCHER_SOURCE
-    for field, default in (("reviewer", "OTHER_FAMILY"), ("blind_verifier", "NO_REVIEW"),
-                           ("reading_check", "OTHER_FAMILY")):
-        assert re.search(rf"^    {field}: str = {default}$", _LAUNCHER_SOURCE, re.M), field
+    defaults = _launcher_option_defaults()
+    assert (defaults["reviewer"], defaults["reading_check"], defaults["blind_verifier"]) == (
+        "other", "other", "none")
     assert "`reviewer` and `reading_check` default to `other`" in _SERVER_README
     assert "`blind_verifier` to `none`" in _SERVER_README
     parser = tb_run.build_parser()
@@ -222,7 +244,7 @@ def test_server_readme_describes_file_changes_not_the_retired_regex() -> None:
         assert f"`{attribute}`" in _SERVER_README or (
             f"`SimpleCommand.{attribute}`" in _SERVER_README), attribute
     assert "`handed_text`" in _SERVER_README and hasattr(shell_scan, "handed_text")
-    assert "optimistic" in shell_scan.simple_commands.__code__.co_varnames
+    assert "optimistic" in inspect.signature(shell_scan.simple_commands).parameters
 
 
 def test_server_readme_puts_the_bash_notes_after_the_result() -> None:

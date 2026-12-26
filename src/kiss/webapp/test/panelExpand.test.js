@@ -18,7 +18,7 @@
 // the query for an open popover in `onKey`, which jsdom has none of
 // (that test presses Escape over an open popover).
 
-/* global require, __dirname, process, console, setTimeout */
+/* global require, __dirname, process, console */
 
 'use strict';
 
@@ -26,6 +26,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const {JSDOM} = require('jsdom');
+const {settle} = require('./simplify2_harness');
 
 // panelExpand.js, named for the coverage gate.
 const SOURCE =
@@ -73,11 +74,6 @@ function makePage() {
   }).window;
   win.eval(SOURCE);
   return {win, doc: win.document, PE: win.PanelExpand};
-}
-
-/** Let the page's mutation observers hear what the test just did. */
-function settle() {
-  return new Promise(resolve => setTimeout(resolve, 0));
 }
 
 /** Press a key on `target`; returns the event. */
@@ -381,7 +377,11 @@ function testSecondPanelTakesOver() {
 }
 
 // Nothing expands that has no button and is in no panel, is out of
-// the document, or is not displayed (itself or what holds it).
+// the document, or is not displayed (itself or what holds it).  Nor
+// does what the page lets leave, which is displayed while it fades
+// out (KissPresence of main.js holds its `display`): it is hidden by
+// its attribute or marked as leaving, itself or what holds it, and
+// stays as inert as the page made it.
 function testNothingExpandsThatThePageDoesNotShow() {
   const {doc, PE} = makePage();
   const users = doc.getElementById('users');
@@ -395,6 +395,21 @@ function testNothingExpandsThatThePageDoesNotShow() {
   PE.expand(users);
   assert.strictEqual(PE.expanded(), null, 'hidden');
   users.hidden = false;
+  users.setAttribute('inert', '');
+  for (const node of [users, drawer]) {
+    node.style.display = 'block';
+    node.hidden = true;
+    PE.expand(users);
+    assert.strictEqual(PE.expanded(), null, 'hidden, and seen meanwhile');
+    node.hidden = false;
+    node.dataset.leaving = '';
+    PE.expand(users);
+    assert.strictEqual(PE.expanded(), null, 'leaving');
+    delete node.dataset.leaving;
+    node.style.display = '';
+  }
+  assert.ok(users.hasAttribute('inert'), 'as inert as it was');
+  users.removeAttribute('inert');
   drawer.style.display = 'none';
   PE.expand(users);
   assert.strictEqual(PE.expanded(), null, 'in a drawer that is not displayed');

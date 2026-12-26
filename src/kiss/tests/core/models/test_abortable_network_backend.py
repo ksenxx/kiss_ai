@@ -22,7 +22,6 @@ through real servers.
 from __future__ import annotations
 
 import _thread
-import contextlib
 import functools
 import http.server
 import shutil
@@ -64,15 +63,19 @@ _REQUESTER = "abortable-backend-request"
 _STOPPED_EXIT = "watchdog-with-a-stopped-exit"
 
 # The SDKs send through two HTTP stacks with one API and unrelated classes,
-# the exceptions included: httpx on httpcore (OpenAI, Gemini) and httpx2 on
-# httpcore2 (Anthropic).  The backend speaks the one it wraps.
+# the exceptions included: httpx on httpcore (Gemini) and httpx2 on
+# httpcore2 (OpenAI, Anthropic).  The backend speaks the one it wraps.
 both_stacks = pytest.mark.parametrize("stack", [httpx, httpx2], ids=["httpx", "httpx2"])
 
 
 class _Ok(http.server.BaseHTTPRequestHandler):
-    """Answer every GET with ``ok`` and record its path on the server."""
+    """Answer every GET with ``ok`` and record its path on the server.
+
+    Its socket times out (``timeout``), so a client that goes silent ends its handler.
+    """
 
     protocol_version = "HTTP/1.1"
+    timeout = 10
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         self.server.paths.append(self.path)  # type: ignore[attr-defined]
@@ -104,6 +107,23 @@ def _serve(server: Any) -> Any:
     server.paths = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+def _serve_tls(tmp_path: Path) -> tuple[Any, Path]:
+    """Start an HTTPS :class:`_Ok` server; return it and the CA file that verifies it.
+
+    The handshake runs in the handler thread (``do_handshake_on_connect=False``):
+    run at accept, on the ``serve_forever`` thread, a client that never sent its
+    hello blocked ``shutdown`` for good.
+    """
+    certfile, keyfile, ca_file = make_test_tls(tmp_path)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Ok)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certfile, keyfile)
+    server.socket = context.wrap_socket(
+        server.socket, server_side=True, do_handshake_on_connect=False
+    )
+    return _serve(server), ca_file
 
 
 def _serve_held() -> Any:
@@ -145,14 +165,9 @@ def test_a_request_stopped_while_its_tls_connection_is_set_up_is_never_sent(
     The requester is held at *hold_at* while the pool is aborted; it
     then fails with a transport error instead of sending the request.
     """
-    certfile, keyfile, ca_file = make_test_tls(tmp_path)
-    plain = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Ok)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(certfile, keyfile)
-    plain.socket = context.wrap_socket(plain.socket, server_side=True)
-    server = _serve(plain)
+    server, ca_file = _serve_tls(tmp_path)
     url = f"https://127.0.0.1:{server.server_port}/"
-    client = stack.Client(verify=ssl.create_default_context(cafile=str(ca_file)))
+    client = stack.Client(verify=ssl.create_default_context(cafile=str(ca_file)), trust_env=False)
     try:
         make_pool_abortable(client)
         backend = client._transport._pool._network_backend
@@ -190,16 +205,11 @@ def test_an_os_trust_store_context_connects_and_still_verifies(
     connection on macOS and Windows (an empty chain), which broke every
     Anthropic call there; an untrusted server must still be refused.
     """
-    certfile, keyfile, ca_file = make_test_tls(tmp_path)
-    plain = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Ok)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(certfile, keyfile)
-    plain.socket = context.wrap_socket(plain.socket, server_side=True)
-    server = _serve(plain)
+    server, ca_file = _serve_tls(tmp_path)
     client_context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if trusted:
         client_context.load_verify_locations(cafile=str(ca_file))
-    client = stack.Client(verify=client_context)
+    client = stack.Client(verify=client_context, trust_env=False)
     try:
         make_pool_abortable(client)
         url = f"https://127.0.0.1:{server.server_port}/"
@@ -230,18 +240,9 @@ def test_a_request_stopped_in_a_handshake_the_peer_never_answers_fails_at_once(s
     never answers (it accepted the connection and went silent) waited
     out the connect timeout, 5 s on the OpenAI and Anthropic clients.
     """
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    accepted: list[socket.socket] = []
-
-    def accept_and_say_nothing() -> None:
-        with contextlib.suppress(OSError):
-            while True:
-                accepted.append(listener.accept()[0])
-
-    threading.Thread(target=accept_and_say_nothing, daemon=True).start()
-    client = stack.Client(verify=False, timeout=stack.Timeout(10.0, connect=10.0))
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(10)
+    client = stack.Client(verify=False, timeout=stack.Timeout(10.0, connect=10.0), trust_env=False)
     outcome: list[BaseException] = []
     requester = threading.Thread(
         target=_get_into,
@@ -252,18 +253,18 @@ def test_a_request_stopped_in_a_handshake_the_peer_never_answers_fails_at_once(s
     try:
         make_pool_abortable(client)
         requester.start()
-        deadline = time.monotonic() + 10
-        while not _in_a_handshake(requester):
-            assert time.monotonic() < deadline, "the request never reached its handshake"
-            time.sleep(0.01)
-        assert shutdown_pool_sockets(client), "the abort found no socket to shut down"
-        requester.join(5)
-        assert not requester.is_alive(), "the stopped request waited for the connect timeout"
-        assert outcome and isinstance(outcome[0], stack.ConnectError), outcome
+        # The one connection, accepted and left silent.
+        with listener.accept()[0]:
+            deadline = time.monotonic() + 10
+            while not _in_a_handshake(requester):
+                assert time.monotonic() < deadline, "the request never reached its handshake"
+                time.sleep(0.01)
+            assert shutdown_pool_sockets(client), "the abort found no socket to shut down"
+            requester.join(5)
+            assert not requester.is_alive(), "the stopped request waited for the connect timeout"
+            assert outcome and isinstance(outcome[0], stack.ConnectError), outcome
     finally:
         listener.close()
-        for conn in accepted:
-            conn.close()
         requester.join(15)
         client.close()
 
@@ -278,7 +279,7 @@ def test_a_read_whose_client_is_closed_under_it_ends_within_a_slice() -> None:
     timeout, would wait forever.
     """
     server = _serve_held()
-    client = httpx.Client(timeout=None)
+    client = httpx.Client(timeout=None, trust_env=False)
     try:
         make_pool_abortable(client)
         outcome: list[BaseException] = []
@@ -315,7 +316,7 @@ def test_a_read_in_slices_still_times_out_at_the_client_timeout(stack: Any) -> N
     ended the read at the first slice.
     """
     server = _serve_held()
-    client = stack.Client(timeout=0.8)
+    client = stack.Client(timeout=0.8, trust_env=False)
     try:
         make_pool_abortable(client)
         started = time.monotonic()
@@ -447,12 +448,20 @@ def _stop_as_it_calls(caller: Any, callee: Any, frame: FrameType, event: str, ar
 def _cut_request_with_a_stopped_exit(
     client: httpx.Client, url: str, hook: Any, stops: list[BaseException]
 ) -> None:
-    """Send requests under a watchdog due at once until it cuts one; *hook* stops its exit."""
+    """Send requests under a watchdog due at once until it cuts one; *hook* stops its exit.
+
+    *stops* gets the cut's transport error, then the Stop; for 10 s at most.
+    """
     sys.setprofile(hook)
     try:
         with RequestAbortWatchdog(client, 0, _STOPPED_EXIT):
-            while True:
-                client.get(url)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    client.get(url)
+                except httpx.TransportError as cut:
+                    stops.append(cut)
+                    raise
     except KeyboardInterrupt as stop:
         stops.append(stop)
     finally:
@@ -490,10 +499,14 @@ def test_a_stop_inside_the_watchdogs_exit_leaves_the_pool_usable(
         if owner_lives:
             _cut_request_with_a_stopped_exit(*args)
         else:
-            owner = threading.Thread(target=_cut_request_with_a_stopped_exit, args=args)
+            owner = threading.Thread(
+                target=_cut_request_with_a_stopped_exit, args=args, daemon=True
+            )
             owner.start()
             owner.join(30)
-        assert stops, "the Stop never landed in the watchdog's exit"
+            assert not owner.is_alive(), "the owner still sends requests"
+        assert [type(error) for error in stops][1:] == [KeyboardInterrupt], stops
+        assert isinstance(stops[0], httpx.TransportError), "the watchdog cut no request"
         stale = [thread for thread in threading.enumerate() if thread.name == _STOPPED_EXIT]
         if owner_lives:
             with RequestAbortWatchdog(client, 30):
@@ -543,8 +556,9 @@ def test_a_stop_during_the_tls_upgrade_closes_the_upgraded_socket(install: Any, 
     a Stop injected there, from the first line that holds it on, closes it, though the
     caller keeps the exception and its frames."""
     with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(10)
         port = listener.getsockname()[1]
-        stream = AbortableNetworkBackend(SyncBackend()).connect_tcp("127.0.0.1", port)
+        stream = AbortableNetworkBackend(SyncBackend()).connect_tcp("127.0.0.1", port, 10)
         peer, _ = listener.accept()
         with peer:
             peer.settimeout(10)
@@ -552,7 +566,7 @@ def test_a_stop_during_the_tls_upgrade_closes_the_upgraded_socket(install: Any, 
             install(hook)
             try:
                 with pytest.raises(KeyboardInterrupt) as stopped:
-                    stream.start_tls(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), "localhost")
+                    stream.start_tls(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), "localhost", 10)
             finally:
                 sys.setprofile(None)
                 sys.settrace(tracer)

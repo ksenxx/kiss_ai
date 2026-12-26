@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -38,9 +39,11 @@ def http_server():
 <body>
   <h1>Test</h1>
   <a href="/second">Link</a>
-  <input type="text" id="name" name="name" placeholder="Name">
-  <button>Submit</button>
-  <div style="height:5000px"></div>
+  <form action="/second">
+    <input type="text" id="name" name="name" placeholder="Name">
+    <button>Submit</button>
+  </form>
+  <div style="width:5000px;height:5000px"></div>
 </body></html>"""
 
     second_html = b"""<!DOCTYPE html>
@@ -50,23 +53,14 @@ def http_server():
     empty_html = b"""<!DOCTYPE html>
 <html><head><title>Empty</title></head><body></body></html>"""
 
-    multi_html = b"""<!DOCTYPE html>
-<html><head><title>Multi</title></head>
-<body>
-  <button>Submit</button>
-  <button>Submit</button>
-  <button>Submit</button>
-</body></html>"""
-
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             pages = {
                 "/": form_html,
                 "/second": second_html,
                 "/empty": empty_html,
-                "/multi": multi_html,
             }
-            content = pages.get(self.path, form_html)
+            content = pages.get(urlsplit(self.path).path, form_html)
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
@@ -75,11 +69,14 @@ def http_server():
         def log_message(self, format: str, /, *args: object) -> None:  # type: ignore[override]
             return
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join(timeout=10)
 
 
 @pytest.fixture(scope="module")
@@ -142,25 +139,15 @@ class TestUsefulToolsBranches:
 
     def test_bash_timeout_nonstreaming(self):
         ut = UsefulTools()
-        result = ut.Bash("sleep 100", "timeout test", timeout_seconds=0.5)
-        assert "timeout" in result.lower()
+        result = ut.Bash("echo started; sleep 20", "timeout test", timeout_seconds=1)
+        assert result.startswith(
+            "Error: Command execution timeout after 1s. Output before the timeout:\n"
+        ), result
+        assert "started" in result
 
 
 class TestTaskHistoryBranches:
     """Cover specific uncovered branches in persistence."""
-
-    def _fresh_db(self, tmp_path):
-        """Switch to a fresh DB in tmp_path, return cleanup callback."""
-        saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = tmp_path / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        return saved
-
-    def _restore_db(self, saved):
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = saved
 
     def test_load_chat_context_empty_id(self):
         assert th._load_chat_context("") == []
@@ -172,7 +159,7 @@ class TestWebUseToolIntegration:
         result = browser_tool.go_to_url("tab:list")
         assert "Open tabs" in result
 
-    def test_tab_switch_invalid(self, http_server, browser_tool):
+    def test_tab_switch_invalid(self, browser_tool):
         result = browser_tool.go_to_url("tab:999")
         assert "Error" in result
 
@@ -184,22 +171,30 @@ class TestWebUseToolIntegration:
     def test_hover_element(self, http_server, browser_tool):
         browser_tool.go_to_url(http_server + "/")
         result = browser_tool.click(1, action="hover")
-        assert isinstance(result, str)
+        assert result.startswith("Page: Test"), result
+        hovered = browser_tool.evaluate_script(
+            "() => document.querySelector('a:hover') !== null")
+        assert hovered == "true", hovered
 
     def test_type_text(self, http_server, browser_tool):
         browser_tool.go_to_url(http_server + "/")
         result = browser_tool.type_text(2, "test input")
-        assert isinstance(result, str)
+        assert 'textbox "Name": test input' in result, result
+        assert browser_tool.evaluate_script(
+            "() => document.getElementById('name').value"
+        ) == "test input"
 
     def test_type_text_with_enter(self, http_server, browser_tool):
         browser_tool.go_to_url(http_server + "/")
         result = browser_tool.type_text(2, "test", press_enter=True)
-        assert isinstance(result, str)
+        assert result.startswith("Page: Second"), result
+        assert browser_tool.evaluate_script("() => location.search") == "?name=test"
 
     def test_press_key(self, http_server, browser_tool):
         browser_tool.go_to_url(http_server + "/")
         result = browser_tool.press_key("Tab")
-        assert isinstance(result, str)
+        assert result.startswith("Page: Test"), result
+        assert browser_tool.evaluate_script("() => document.activeElement.tagName") == "A"
 
     def test_screenshot(self, http_server, browser_tool):
         browser_tool.go_to_url(http_server + "/")
@@ -249,9 +244,9 @@ try:
     assert tool._context is not None
     assert tool._browser is None
     assert "Test" in result, f"Expected 'Test' in result: {{result[:200]}}"
-    print("PASS")
 finally:
     tool.close()
+print("PASS")
 """)
             # This interpreter, not ``uv run python``: uv refuses a tree whose
             # ``.venv`` is not a directory (an agent worktree shares the main
@@ -263,20 +258,21 @@ finally:
                 timeout=180,
                 cwd=os.getcwd(),
             )
-            assert "PASS" in result.stdout, f"stdout={result.stdout}\nstderr={result.stderr}"
+            assert result.returncode == 0 and "PASS" in result.stdout, (
+                f"stdout={result.stdout}\nstderr={result.stderr}"
+            )
 
 
 class TestWebUseToolResolveLocatorBranches:
     """Test _resolve_locator branches for multiple/no elements."""
 
     def test_an_id_of_a_tree_that_is_gone_is_refused(self, http_server, browser_tool):
-        """With no numbered tree left the id is refused, not numbered against a new snapshot."""
+        """An id of the previous page's tree is refused, not numbered against the new page."""
         browser_tool.go_to_url(http_server + "/")
-        url = browser_tool._page.url
-        browser_tool._elements = []
+        browser_tool.go_to_url(http_server + "/empty")
         result = browser_tool.click(1)
         assert result.startswith("Error clicking element 1: Element with ID 1 not found."), result
-        assert browser_tool._page.url == url
+        assert browser_tool.evaluate_script("() => location.pathname") == "/empty"
 
     def test_press_key_error(self, browser_tool):
         """Press invalid key combination."""
@@ -286,10 +282,14 @@ class TestWebUseToolResolveLocatorBranches:
 
     def test_scroll_left_right(self, http_server, browser_tool):
         browser_tool.go_to_url(http_server + "/")
-        result = browser_tool.scroll("left", amount=1)
-        assert isinstance(result, str)
+        start = float(browser_tool.evaluate_script("() => scrollX"))
         result = browser_tool.scroll("right", amount=1)
-        assert isinstance(result, str)
+        assert result.startswith("Page: Test"), result
+        moved = float(browser_tool.evaluate_script("() => scrollX"))
+        assert moved > start
+        result = browser_tool.scroll("left", amount=1)
+        assert result.startswith("Page: Test"), result
+        assert float(browser_tool.evaluate_script("() => scrollX")) < moved
 
     def test_scroll_step_count_is_capped(self, http_server, browser_tool):
         """One call cannot hold the task thread for hours: the steps are capped."""
@@ -300,30 +300,15 @@ class TestWebUseToolResolveLocatorBranches:
         assert result.startswith("Page:"), result
         assert float(browser_tool.evaluate_script("() => scrollY")) > 0
 
-    def test_screenshot_error(self, browser_tool):
-        """Screenshot to invalid path."""
+    def test_screenshot_error(self, browser_tool, tmp_path):
+        """Screenshot to a path under a file, where a directory would be: no OS has such a path."""
         browser_tool.go_to_url("about:blank")
-        result = browser_tool.screenshot("/dev/null/cant/write/here.png")
-        assert isinstance(result, str)
+        (tmp_path / "file").write_text("")
+        result = browser_tool.screenshot(str(tmp_path / "file" / "cant" / "write" / "here.png"))
+        assert result.startswith("Error taking screenshot:"), result
 
     def test_type_text_error_invalid_element(self, http_server, browser_tool):
         """type_text error on non-existent element."""
         browser_tool.go_to_url(http_server + "/empty")
         result = browser_tool.type_text(999, "text")
         assert "Error" in result
-
-
-class TestUsefulToolsMoreBranches:
-    @pytest.mark.skipif(sys.platform == "win32", reason="Unix-only (uses chmod)")
-    def test_edit_exception(self):
-        """Edit on a directory should raise an error."""
-        ut = UsefulTools()
-        with tempfile.TemporaryDirectory() as d:
-            f = Path(d) / "readonly.txt"
-            f.write_text("hello old world")
-            f.chmod(0o444)
-            try:
-                result = ut.Edit(str(f), "old", "new")
-                assert "Error" in result or "Successfully" in result
-            finally:
-                f.chmod(0o644)

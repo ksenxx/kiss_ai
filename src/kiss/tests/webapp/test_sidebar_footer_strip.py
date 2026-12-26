@@ -14,7 +14,7 @@ A REAL browser (Playwright Chromium) drives a REAL
   sections, from one side of the panel to the other and down to its
   bottom edge, and holds its buttons alone (it names nobody): the
   button that reloads the app at its left end, the appearance and
-  text size buttons up to its right end, 28px squares around 16px
+  text size buttons up to its right end, 32px squares around 16px
   icons, 36px for a finger, in order, filled at once under a pointer
   and dimmed where they cannot be pressed; a panel 210px wide holds
   the six in one row, a narrower one gives the five appearance and
@@ -24,12 +24,15 @@ A REAL browser (Playwright Chromium) drives a REAL
 * the Chats panel has no strip and no refresh button: its list ends
   at the panel's bottom padding and scrolls there; on a phone nothing
   of the strip shows on the Chats screen;
-* the apps (Terminal, Browser, Office) are tiles of the panel's Apps
-  tab, inside the panel over the strip, filled under a pointer and
-  not under a phone's hover (Git commit and Create pull request are
-  lines of the composer's "..." menu); on a phone the strip's buttons
+* the apps (Terminal, Browser, Documents, Presentations, Spreadsheets,
+  Meetings) are tiles of the panel's Apps section, over the strip.
+  Their icons rise under a pointer but not under a phone's hover
+  (Git commit and Create pull request are lines of the composer's
+  "..." menu); the grid scrolls to a tile in a
+  row its share of the panel does not reach; on a phone the strip's buttons
   end 12px above the bottom edge of the screen, and 1.6px above it on
-  a screen under 400px tall;
+  a screen under 400px tall; a finger presses each over 44px, but not
+  under it where the button stands in the home indicator's inset;
 * the High contrast and Auto mode buttons are on/off buttons: in each
   of the four palettes a press switches Auto mode on and the next one
   off, and a button that is on is painted unlike one that is off, also
@@ -45,7 +48,9 @@ A REAL browser (Playwright Chromium) drives a REAL
   Terminal tile the task-info screen, each for what it opens.
 
 Monaco and xterm.js come from the real ``cdn.jsdelivr.net``; when it is
-unreachable the test that needs them skips.
+unreachable the test that needs them skips.  The terminals' shell is
+the dotfile-free bash of ``test_remote_terminal_tab.py``, with a home
+and history of its own.
 """
 
 from __future__ import annotations
@@ -68,7 +73,6 @@ from kiss.tests.webapp.test_content_tab_editing import (
     _open_editor,
 )
 from kiss.tests.webapp.test_content_tab_file_links import _inject_file_link
-from kiss.tests.webapp.test_mobile_swipe_hint import PHONE_UA, _open_phone_page
 from kiss.tests.webapp.test_mobile_swipe_screens import (
     _seed_chat,
     _swipe_left,
@@ -77,6 +81,10 @@ from kiss.tests.webapp.test_mobile_swipe_screens import (
     _wait_screen,
 )
 from kiss.tests.webapp.test_pane_layout import _drag
+from kiss.tests.webapp.test_phone_drawer_buttons import PHONE_UA, _open_phone_page
+from kiss.tests.webapp.test_remote_terminal_tab import (
+    bash_without_dotfiles,  # noqa: F401  (autouse: the terminal tiles' shells)
+)
 from kiss.tests.webapp.test_workspace_sections import (
     _open_page,
     _show_view,
@@ -87,8 +95,12 @@ _ORDER = [
     "app-refresh-btn", "theme-btn", "contrast-btn", "theme-auto-btn",
     "font-step -1", "font-step 1",
 ]
-# The apps' tiles of the task-info panel's Apps tab (#meta-launcher).
-_APP_TILES = ["terminal-btn", "browser-btn", "office-btn"]
+# The original six tiles should still fit above the fold. The added
+# shortcuts, like the other tiles after them, can scroll into view.
+_APP_TILES = [
+    "terminal-btn", "browser-btn", "documents-btn", "presentations-btn", "spreadsheets-btn",
+    "meetings-btn",
+]
 
 # The boxes [left, top, right, bottom] of the Chats panel and its
 # list, the panel's bottom padding, by how much the list is longer
@@ -97,14 +109,14 @@ _APP_TILES = ["terminal-btn", "browser-btn", "office-btn"]
 # border, the bottom of the lowest header, body or separator of its
 # sections, its strip with each button as [id, left, top, right,
 # bottom] (a font button has no id: "font-step " and its step stand
-# for it), and the grid of its Apps tab with its tiles, each as a
+# for it), and the grid of its Apps section with its tiles, each as a
 # button is.  Of the strip also the [left, right] of the room inside
 # its padding, the text it shows and the [width, height] of each
 # button's icon.  The strip's buttons are all the buttons in it.  A
 # tile that leaves the page for another view of the daemon
 # (data-href) comes after the apps' tiles, in a release that has such
 # a view, and is measured by that view's tests.  Last the box of the
-# strip along the window's bottom.
+# strip along the window's top.
 _LAYOUT_JS = """() => {
   const box = el => {
     const r = el.getBoundingClientRect();
@@ -148,7 +160,9 @@ _LAYOUT_JS = """() => {
       .map(b => [b.id || 'font-step ' + b.dataset.fontStep, ...box(b)]),
     grid: box(byId('meta-launcher')),
     tiles: Array.from(byId('meta-launcher').children).map(t => [t.id, ...box(t)]),
-    windowStrip: box(byId('bottom-strip')),
+    windowStrip: box(byId('top-strip')),
+    grips: Array.from(document.querySelectorAll(
+      '.pane-grip[data-pane="sidebar"], .pane-grip[data-pane="meta"]')).map(box),
   };
 }"""
 
@@ -162,6 +176,19 @@ _ROOT_PX = "getComputedStyle(document.documentElement).fontSize"
 _STRIP_BOTTOM_PAD = (
     "getComputedStyle(document.getElementById('meta-footer')).paddingBottom"
 )
+# Of each button of the strip, whether a press 2px past its top, right,
+# bottom and left edge is the button's.
+_PRESSED_AROUND_JS = """() => [...document.querySelectorAll('#meta-footer button')].map(button => {
+  const box = button.getBoundingClientRect();
+  const x = (box.left + box.right) / 2, y = (box.top + box.bottom) / 2;
+  return [[x, box.top - 2], [box.right + 2, y], [x, box.bottom + 2], [box.left - 2, y]]
+    .map(point => button.contains(document.elementFromPoint(...point)));
+})"""
+# The ids of what the presses from now on land on.
+_NOTE_PRESSES_JS = """() => {
+  window.pressed = [];
+  document.addEventListener('click', event => window.pressed.push(event.target.id), true);
+}"""
 # The size of the text of a row over the Chats list.
 _ROW_PX = (
     "parseFloat(getComputedStyle(document.getElementById('settings-row')).fontSize)"
@@ -221,19 +248,28 @@ def _strip(page, size: int, docked: bool = True) -> dict:
     strip lies along the bottom of the task-info panel, under the
     panel's sections from one of its sides to the other, and shows no
     text, only the *size* px buttons, a 16px icon in each, in order
-    from the refresh button at its left end up to its right end, none
-    of them clipped; that the Chats panel holds no such button and no
-    refresh button, its list ending at the panel's bottom padding; and
-    that both panels end at the strip along the window's bottom, which
-    lies under the *docked* panels from one edge of the window to the
-    other, or at the window's bottom on a phone, whose panels cover
-    the window; ``rows`` is the number of rows the buttons take."""
+    from the refresh button at its left end up to its right end (on a
+    phone each is the middle of a column 44px wide, a finger's, and
+    the columns begin and end the strip), none of them clipped; that
+    the Chats panel holds no such button and no refresh button, its
+    list ending at the panel's bottom padding; and
+    that the strip along the window's top lies over both panels from
+    one edge of the window to the other: a *docked* panel begins under
+    the grip it is moved by, which begins where the strip ends, and
+    ends at the window's lower edge; on a phone a panel begins where
+    the strip ends and ends above the screen switcher; ``rows`` is the
+    number of rows the buttons take."""
     lay: dict = page.evaluate(_LAYOUT_JS)
     height = page.viewport_size["height"]
+    window_strip = lay["windowStrip"]
+    assert window_strip[:3] == [0, 0, page.viewport_size["width"]] and window_strip[3] > 0
+    panels_top = window_strip[3]
     if docked:
-        width = page.viewport_size["width"]
-        assert lay["windowStrip"][0::2] == [0, width] and lay["windowStrip"][3] == height
-        height = lay["windowStrip"][1]
+        assert len(lay["grips"]) == 2 and all(g[1] == panels_top for g in lay["grips"])
+        (panels_top,) = {grip[3] for grip in lay["grips"]}
+    else:
+        height = page.locator("#phone-nav").bounding_box()["y"]
+    assert lay["info"][1] == lay["sidebar"][1] == panels_top
     assert lay["footer"][3] == lay["info"][3] == lay["sidebar"][3] == height
     assert lay["footer"][0::2] == lay["infoInside"], "the strip reaches the panel's sides"
     assert lay["sectionsBottom"] <= lay["footer"][1], "the sections end where the strip begins"
@@ -241,25 +277,43 @@ def _strip(page, size: int, docked: bool = True) -> dict:
     _in_order_and_inside(lay["buttons"], lay["footer"], _ORDER, size)
     assert lay["footerText"] == "", "the strip names nobody"
     assert lay["icons"] == [[16, 16]] * len(_ORDER)
-    assert lay["buttons"][0][1] == lay["footerRoom"][0], "the refresh button starts the strip"
-    assert lay["buttons"][-1][3] == lay["footerRoom"][1], "the buttons end at the right"
+    side = 0 if docked else (44 - size) / 2
+    first, last = lay["buttons"][0], lay["buttons"][-1]
+    assert first[1] - side == lay["footerRoom"][0], "the refresh button starts the strip"
+    assert last[3] + side == lay["footerRoom"][1], "the buttons end at the right"
     assert lay["sidebarTools"] == 0, "the Chats panel has no strip and no refresh button"
     assert lay["list"][3] == lay["sidebar"][3] - lay["sidebarPadBottom"]
     return lay
 
 
-def _apps_are_tiles_in_the_panel(lay: dict) -> None:
-    """The tiles of the Apps tab in the layout *lay* read in order, the
-    apps first, and are of one size (to the pixel their boxes are
-    rounded to).  Each starts inside the tab's grid, whose box lies in
-    the task-info panel, and ends above the panel's strip, as the grid
-    does."""
+# The task-info panel at rest: the machine's first answers have put the
+# Recommendations on show, which takes its height from the sections
+# over it, and no script moves a part of the panel to its new place.
+_PANEL_AT_REST_JS = """() => !document.getElementById('meta-recommendations').hidden &&
+  !document.getElementById('meta-panel').getAnimations({subtree: true}).some(animation =>
+    !(animation instanceof CSSTransition) && !(animation instanceof CSSAnimation))"""
+
+
+def _apps_are_tiles_in_the_panel(page) -> None:
+    """The tiles of the Apps section read in order, the apps first, and are
+    of one size (to the pixel their boxes are rounded to), between the
+    sides of the grid, whose box lies in the task-info panel and
+    ends above the panel's strip.  Each app's tile starts inside the
+    grid and ends above the strip.  A tile after the apps may lie under
+    the grid's lower edge, in a row the grid's share of the panel does
+    not reach: the grid scrolls, and brings each of them in whole (to
+    that pixel: the share is a fraction of one, a scroll is not).  The
+    panel is read at rest: its parts glide when a share changes."""
+    page.wait_for_function(_PANEL_AT_REST_JS)
+    lay: dict = page.evaluate(_LAYOUT_JS)
     tiles = sorted(lay["tiles"], key=lambda t: (t[2], t[1]))
     assert [t[0] for t in tiles[: len(_APP_TILES)]] == _APP_TILES
+    assert [t[0] for t in tiles[len(_APP_TILES):][:3]] == ["drive-btn", "calendar-btn", "chat-btn"]
     left, top, right, bottom = lay["grid"]
     strip_top = lay["footer"][1]
-    for _name, t_left, t_top, t_right, t_bottom in tiles:
+    for _name, t_left, _t_top, t_right, _t_bottom in tiles:
         assert left <= t_left and t_right <= right
+    for _name, _t_left, t_top, _t_right, t_bottom in tiles[: len(_APP_TILES)]:
         assert top <= t_top < bottom and t_bottom <= strip_top
     widths = [t[3] - t[1] for t in tiles]
     heights = [t[4] - t[2] for t in tiles]
@@ -267,6 +321,13 @@ def _apps_are_tiles_in_the_panel(lay: dict) -> None:
         assert min(sizes) > 0 and max(sizes) - min(sizes) <= 1, sizes
     assert lay["info"][0] <= left and right <= lay["info"][2]
     assert bottom <= strip_top, "the grid ends over the strip"
+    for name, *_box in tiles[len(_APP_TILES):]:
+        page.locator(f"#{name}").scroll_into_view_if_needed()
+        scrolled: dict = page.evaluate(_LAYOUT_JS)
+        assert scrolled["grid"] == lay["grid"], "the grid kept its box"
+        shown = next(t for t in scrolled["tiles"] if t[0] == name)
+        assert top <= shown[2] and shown[4] <= bottom + 1, f"a scroll shows {name} whole"
+    page.evaluate("document.getElementById('meta-launcher').scrollTop = 0")
 
 
 def _set_width(page, width: int) -> None:
@@ -302,39 +363,45 @@ def test_strip_ends_the_task_info_panel_on_the_desktop(browser, harness, chats):
     context, page, _frames = _open_page(browser, harness, width=1920)
     try:
         _wait_chats(page)
-        lay = _strip(page, 28)
+        lay = _strip(page, 32)
         assert page.evaluate(_STRIP_BOTTOM_PAD) == "8px"
         assert lay["rows"] == 1
-        _apps_are_tiles_in_the_panel(lay)
-        # Under a pointer a button of the strip is filled, at once.
+        _apps_are_tiles_in_the_panel(page)
+        # Under a pointer a button of the strip is filled, at once: of
+        # its looks only the give of a press takes time, not its fill.
         smaller = page.locator('[data-font-step="-1"]')
         expect(smaller).to_have_css("background-color", "rgba(0, 0, 0, 0)")
         smaller.hover()
-        expect(smaller).to_have_css("transition-duration", "0s")
+        expect(smaller).to_have_css("transition-property", "transform")
+        assert smaller.evaluate("button => button.getAnimations().length") == 0
         expect(smaller).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
-        # Under a pointer a tile is filled.
-        office = page.locator("#office-btn")
-        office.hover()
-        office.evaluate("tile => tile.getAnimations().forEach(a => a.finish())")
-        expect(office).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+        # The icon rises and brightens; the cell around it stays clear.
+        documents = page.locator("#documents-btn")
+        icon = documents.locator("svg")
+        expect(icon).to_have_css("transform", "none")
+        documents.hover()
+        expect(icon).to_have_css("filter", "brightness(1.06)")
+        expect(icon).to_have_css("transform", "matrix(1.04, 0, 0, 1.04, 0, -1)")
+        expect(documents).to_have_css("background-color", "rgba(0, 0, 0, 0)")
         # The Chats list, longer than its panel, scrolls in its box.
         assert lay["overflow"] > 0, "the list is longer than the panel"
         page.evaluate("document.getElementById('history-list').scrollTop = 1e6")
         assert page.evaluate("document.getElementById('history-list').scrollTop") > 0
-        assert _strip(page, 28)["list"] == lay["list"], "the list kept its box"
+        assert _strip(page, 32)["list"] == lay["list"], "the list kept its box"
 
         # With no file open a docked panel is a fifth of the window.
-        # The six buttons take 178px in one row: the room of the panel
-        # in a window of 1050px.  In the narrowest window that docks
-        # its panels (900px) the refresh button has the first row and
-        # the other five (148px) fill the second; a panel dragged 40px
-        # narrower (108px of room) wraps the five too.
+        # The six buttons take 192px in one row: a panel has that room
+        # (194px) in a window of 1050px.  In the narrowest window that
+        # docks its panels (900px, 164px of room) the refresh button
+        # has the first row and the other five (160px) the second; a
+        # panel dragged 40px narrower (124px of room) wraps the five
+        # too.
         _set_width(page, 1050)
-        assert _strip(page, 28)["rows"] == 1
+        assert _strip(page, 32)["rows"] == 1
         _set_width(page, 900)
-        assert _strip(page, 28)["rows"] == 2
+        assert _strip(page, 32)["rows"] == 2
         _drag(page, "#meta-resizer", 40)
-        assert _strip(page, 28)["rows"] == 3
+        assert _strip(page, 32)["rows"] == 3
 
         # A button names what its press does next.
         page.click("#theme-btn")
@@ -399,7 +466,12 @@ def test_contrast_and_auto_buttons_show_whether_they_are_on(browser, harness):
             expect(auto).to_have_attribute("aria-pressed", "false")
             assert _clear_diffs(_shot(auto), off) == 0, (hour, high)
             if to_next:
+                # The press brings another palette, which is watched arriving (main.js
+                # revealRemoteTheme): the next palette's buttons are looked at once it is
+                # there, not through what is left of the picture of this one.
                 page.click(to_next)
+                page.wait_for_function(
+                    "() => !document.documentElement.matches(':active-view-transition')")
     finally:
         context.close()
 
@@ -448,10 +520,8 @@ def test_font_buttons_resize_the_page_the_editors_and_the_terminal(browser, harn
         inc.click()
         page.keyboard.press("Escape")
 
-        # A terminal, opened with its tile of the Apps tab (the tab on
-        # show is Source Control, picked above), starts at the page's
-        # size and is refitted when it changes: smaller cells, more rows.
-        _show_view(page, "launcher")
+        # A terminal opened from Apps starts at the page's size and is
+        # refitted when that changes: smaller cells, more rows.
         page.click("#terminal-btn")
         _wait_terminal(page)
         assert page.evaluate(_XTERM_PX) == "15px"
@@ -540,8 +610,8 @@ def test_strip_on_a_phone(browser, harness, chats):
             expect(part).not_to_be_in_viewport()
 
         # Settings, a row over the list of this screen, leaves the
-        # Chats screen for its sheet.  Closing the sheet focuses the New
-        # chat button, not the composer, whose keyboard would cover half
+        # Chats screen for its sheet. Closing the sheet focuses the chat
+        # bubble, not the textbox, whose keyboard would cover half
         # the screen.
         expect(page.locator("#settings-row")).to_be_in_viewport()
         page.tap("#settings-row")
@@ -550,19 +620,31 @@ def test_strip_on_a_phone(browser, harness, chats):
         expect(page.locator("#sidebar")).not_to_be_in_viewport()
         page.tap("#settings-panel-close")
         expect(page.locator("#settings-panel")).to_be_hidden()
-        expect(page.locator("#new-chat-btn")).to_be_focused()
+        expect(page.locator("#input-drawer-btn")).to_be_focused()
 
-        # The strip is the bottom of the task-info screen: one row of
-        # 36px touch targets, which end 12px above the bottom edge of
-        # the screen.
+        # The Apps toolbar is one row of 36px buttons. Their bottom
+        # edges are 12px above the screen switcher.
         _swipe_left(cdp, rest=True)
         _wait_screen(page, "info")
         lay = _strip(page, 36, docked=False)
         assert page.evaluate(_STRIP_BOTTOM_PAD) == "12px"
-        assert {button[4] for button in lay["buttons"]} == {844 - 12}
+        assert {button[4] for button in lay["buttons"]} == {844 - 44 - 12}
         assert lay["rows"] == 1
         for button in page.locator("#meta-footer button").all():
             expect(button).to_be_in_viewport(ratio=1)
+        # Adding a home indicator moves the whole footer up with the
+        # switcher. The controls keep their 44px hit targets: a press
+        # 2px below the button is its own; 6px below is the strip's.
+        assert page.evaluate(_PRESSED_AROUND_JS) == [[True] * 4] * 6
+        cdp.send("Emulation.setSafeAreaInsetsOverride", {"insets": {"bottom": 34}})
+        assert page.evaluate(_STRIP_BOTTOM_PAD) == "12px"
+        lay = _strip(page, 36, docked=False)
+        assert {button[4] for button in lay["buttons"]} == {844 - 34 - 44 - 12}
+        assert page.evaluate(_PRESSED_AROUND_JS) == [[True] * 4] * 6
+        page.evaluate(_NOTE_PRESSES_JS)
+        page.mouse.click(190, 844 - 34 - 44 - 6)
+        assert page.evaluate("window.pressed") == ["meta-footer"]
+        cdp.send("Emulation.setSafeAreaInsetsOverride", {"insets": {"bottom": 0}})
         # A card under 400px tall (the phone on its side) has no room
         # to spare under the buttons: the strip sits a fifth as far
         # above the edge as main.css puts it, as before.
@@ -584,9 +666,17 @@ def test_strip_on_a_phone(browser, harness, chats):
         page.wait_for_function("document.querySelector('#theme-auto-btn').matches(':hover')")
         expect(auto).to_have_css("background-color", "rgba(0, 0, 0, 0)")
 
-        # Terminal, a tile of the Apps tab on this screen, leaves the
-        # screen for its tab.
-        _apps_are_tiles_in_the_panel(page.evaluate(_LAYOUT_JS))
+        # Terminal opens from Apps, which can fold and reopen without
+        # displacing the strip or folding Recommendations.
+        bar = page.locator("#meta-launcher-section .meta-section-toggle")
+        bar.tap()
+        expect(bar).to_have_attribute("aria-expanded", "false")
+        bar.tap()
+        expect(bar).to_have_attribute("aria-expanded", "true")
+        expect(page.locator("#meta-recommendations .meta-section-toggle")).to_have_attribute(
+            "aria-expanded", "true"
+        )
+        _apps_are_tiles_in_the_panel(page)
         terminal = page.locator("#terminal-btn")
         expect(terminal).to_be_in_viewport()
         # A hover on this screen, which a tap leaves where it was, puts
@@ -596,6 +686,7 @@ def test_strip_on_a_phone(browser, harness, chats):
         page.wait_for_function("document.querySelector('#terminal-btn').matches(':hover')")
         terminal.evaluate("tile => tile.getAnimations().forEach(a => a.finish())")
         expect(terminal).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+        expect(terminal.locator("svg")).to_have_css("transform", "none")
         terminal.tap()
         _wait_screen(page, "file")
         _wait_terminal(page)

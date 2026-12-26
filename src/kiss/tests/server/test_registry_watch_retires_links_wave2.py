@@ -178,7 +178,11 @@ class TestRegistryWatchRetiresLinks(RemoteMachineCase):
             push = asyncio.ensure_future(self.server._drop_unregistered_links())
             self.assertTrue(await asyncio.to_thread(read.paused.wait, 30))
             mach.save_machines([*mach.load_machines(), late])
-            async with connect(f"wss://127.0.0.1:{self.server.port}/ws", ssl=pinned) as link:
+            # One deadline for the whole exchange, inside the hold's own 60 s.
+            async with (
+                asyncio.timeout(45),
+                connect(f"wss://127.0.0.1:{self.server.port}/ws", ssl=pinned) as link,
+            ):
                 await link.send(json.dumps({"type": "auth", "machine": hello.fields()}))
                 session, _ = machine_channel.accept(hello, kem, json.loads(await link.recv()), None)
                 channel = session.channel(client=True)
@@ -188,10 +192,10 @@ class TestRegistryWatchRetiresLinks(RemoteMachineCase):
                 read.release()
                 await push
                 await link.send(channel.seal(json.dumps({"type": "ping"})))
-                async with asyncio.timeout(30):
+                answer = json.loads(channel.open(await link.recv()))
+                while answer["type"] not in ("pong", "error"):  # a registry push, say
                     answer = json.loads(channel.open(await link.recv()))
-                    while answer["type"] not in ("pong", "error"):  # a registry push, say
-                        answer = json.loads(channel.open(await link.recv()))
+        self.assertFalse(read.expired, "the push's read was let go by the hold's own expiry")
         self.assertEqual((admitted["type"], answer["type"]), ("auth_ok", "pong"), answer)
 
     async def test_a_registry_that_came_and_went_during_a_scan_admits_no_machine(self) -> None:

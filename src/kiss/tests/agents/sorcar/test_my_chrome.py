@@ -115,12 +115,14 @@ def _sign_in_url() -> str:
 def test_a_sign_in_page_goes_to_chrome_only_where_an_extension_is_connected() -> None:
     """open_here starts nothing and waits for nothing; it takes web pages only."""
     url = _sign_in_url()
-    started = time.monotonic()
-    assert my_chrome.open_here(url) == (NOT_OPENED, 0)  # no bridge is serving
+    watch = _ShutDownOnceConnected()  # never fires here: no extension connects
+    open_url = functools.partial(my_chrome.open_here, url)
+    assert _traced(watch, open_url) == (NOT_OPENED, 0)  # no bridge is serving
+    assert ChromeBridge._instance is None  # and none was started
     ChromeBridge.instance()
-    assert my_chrome.open_here(url) == (NOT_OPENED, 0)  # a bridge, but no extension
+    assert _traced(watch, open_url) == (NOT_OPENED, 0)  # a bridge, but no extension
     # The first use_my_chrome call waits 5 s for an extension; a sign-in page does not.
-    assert time.monotonic() - started < 3
+    assert (watch.waited, watch.fired) == (False, False)
     chrome = _Chrome()
     peer = _connect(chrome)
     try:
@@ -160,19 +162,40 @@ class _ShutDownOnceConnected:
         return self
 
 
+def _traced(hook: _ShutDownOnceConnected, call: Callable[[], Any]) -> Any:
+    """Return what *call* returns, run with *hook* as this thread's trace function."""
+    previous = sys.gettrace()  # coverage's tracer, when measuring
+    sys.settrace(hook)
+    try:
+        return call()
+    finally:
+        sys.settrace(previous)
+
+
+@pytest.fixture()
+def mirrored(tmp_path: Path) -> Iterator[tuple[MemoryPrinter, BrowserTabService]]:
+    """A Browser service Chrome's tabs are mirrored to, unregistered and shut down after."""
+    printer = MemoryPrinter()
+    service = BrowserTabService(printer, tmp_path / "profile")
+    tab_mirror.set_mirrors(service)
+    yield printer, service
+    tab_mirror.unset_mirrors(service)
+    service.shutdown()
+
+
 def _shown_tabs(printer: MemoryPrinter) -> list[tuple[str, str]]:
     """The address and the browser of every Browser tab *printer*'s surfaces were told to open."""
     return [(e["url"], e["browser"]) for e in printer.emitted if e["type"] == "openBrowserTab"]
 
 
-def test_the_opener_uses_only_the_bridge_it_found_connected(tmp_path: Path) -> None:
+def test_the_opener_uses_only_the_bridge_it_found_connected(
+    mirrored: tuple[MemoryPrinter, BrowserTabService],
+) -> None:
     """Sweep 2026-12-13, S7-5: a bridge shut down under the opener was started again and waited on.
 
     The tab of a page it does open is shown as the tab of a ``use_my_chrome`` action is.
     """
-    printer = MemoryPrinter()
-    service = BrowserTabService(printer, tmp_path / "profile")
-    tab_mirror.set_mirrors(service)
+    printer, _service = mirrored
     chrome = _Chrome()
     peer = _connect(chrome)
     url = _sign_in_url()
@@ -189,8 +212,6 @@ def test_the_opener_uses_only_the_bridge_it_found_connected(tmp_path: Path) -> N
     finally:
         sys.settrace(previous)
         peer.close()
-        tab_mirror.unset_mirrors(service)
-        service.shutdown()
     # The opener neither started a bridge nor waited for an extension to find one.
     assert (shutdown.fired, ChromeBridge._instance, shutdown.waited) == (True, None, False)
     assert len(chrome.commands) == 1
@@ -409,7 +430,7 @@ def _held(lock: Any) -> bool:
 
 
 def test_a_browser_tab_is_shown_only_while_the_connected_chrome_has_its_tab(
-    tmp_path: Path,
+    mirrored: tuple[MemoryPrinter, BrowserTabService],
 ) -> None:
     """Audit 2026-12-13 (S1-6, S1-7): a removal was acted on as it was read, whoever sent it.
 
@@ -424,9 +445,7 @@ def test_a_browser_tab_is_shown_only_while_the_connected_chrome_has_its_tab(
     Every wait below is for the removal's own thread and then for the Browser service: no
     sleep stands for either.
     """
-    printer = MemoryPrinter()
-    service = BrowserTabService(printer, tmp_path / "profile")
-    tab_mirror.set_mirrors(service)
+    printer, service = mirrored
     chrome, second = _Chrome(), _Chrome()
     peers = [_connect(chrome)]
     try:
@@ -480,8 +499,6 @@ def test_a_browser_tab_is_shown_only_while_the_connected_chrome_has_its_tab(
     finally:
         for peer in peers:
             peer.close()
-        tab_mirror.unset_mirrors(service)
-        service.shutdown()
 
 
 def _urls(printer: MemoryPrinter) -> list[str]:
@@ -502,7 +519,9 @@ def _open(chrome: _Chrome) -> str:
     return url
 
 
-def test_what_a_replaced_chrome_said_acts_on_its_own_tabs_only(tmp_path: Path) -> None:
+def test_what_a_replaced_chrome_said_acts_on_its_own_tabs_only(
+    mirrored: tuple[MemoryPrinter, BrowserTabService],
+) -> None:
     """Review 2026-12-13 (S1-RR3, S1-RR4): what a Chrome said counted for the last one connected.
 
     A removal read before another Chrome connected was dropped once that one had, and the
@@ -510,9 +529,7 @@ def test_what_a_replaced_chrome_said_acts_on_its_own_tabs_only(tmp_path: Path) -
     connected closed, or renamed, the Browser tab of that Chrome's tab of the same id.  A
     removal and an answer are now acted on for the connection they came from.
     """
-    printer = MemoryPrinter()
-    service = BrowserTabService(printer, tmp_path / "profile")
-    tab_mirror.set_mirrors(service)
+    printer, service = mirrored
     first, second = _Chrome(), _Chrome()
     first.tab_id = 77
     peers = [_connect(first)]
@@ -561,5 +578,3 @@ def test_what_a_replaced_chrome_said_acts_on_its_own_tabs_only(tmp_path: Path) -
     finally:
         for peer in peers:
             peer.close()
-        tab_mirror.unset_mirrors(service)
-        service.shutdown()

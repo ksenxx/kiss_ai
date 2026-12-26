@@ -5,12 +5,9 @@
 """E2E tests for Fixer-3 findings (tmp/findings-2.md F7, F9).
 
 Each test drives the real agent classes against a fresh git repo with an
-isolated persistence DB.  No mocks/patches libraries are used; where a
-finding is only reachable through an LLM call, the *parent* ``run`` of
-``SorcarAgent`` is temporarily replaced with a deterministic raising
-function (the same convention as ``test_autocommit_off_on_failure.py``)
-so the real ``ChatSorcarAgent.run`` / ``ChatSorcarAgent.run`` /
-``SorcarAgent.run`` code paths under test all execute for real.
+isolated persistence DB.  Nothing of the agent is replaced: a run fails
+because a hook its caller passed raises, and where the failure has to
+follow a tool call, a local stand-in for the model makes that call.
 
 Covered findings:
 
@@ -26,29 +23,43 @@ from __future__ import annotations
 import shutil
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import yaml
 
-import kiss.agents.sorcar.persistence as _persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.tests.server.conftest import init_repo, run_git
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    init_repo,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    tool_call_response,
+)
 
-_PARENT_CLASS = cast(Any, SorcarAgent.__mro__[1])
 
-
-def _raising_run(self: Any, *args: Any, **kwargs: Any) -> str:
-    """Deterministic parent-run replacement: always fails fast."""
+def _failing_system_prompt(_prompt: str) -> str:
+    """A caller's ``system_prompt_hook`` that fails: the run ends before its first model call."""
     raise RuntimeError("fixer3-deterministic-failure")
 
 
-def _raising_run_in_worktree(self: Any, *args: Any, **kwargs: Any) -> str:
-    """Parent-run replacement that enters a worktree, then fails fast."""
-    self.work_dir = str(Path(str(kwargs.get("work_dir") or ".")).resolve())
-    self.create_worktree()
-    raise RuntimeError("fixer3-deterministic-failure")
+def _fail_in_worktree(
+    agent: ChatSorcarAgent, messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """A caller's ``llm_call_hook``: fail the model call after *agent*'s ``create_worktree``."""
+    if agent._wt is not None:
+        raise RuntimeError("fixer3-deterministic-failure")
+    return messages
+
+
+def _enter_a_worktree(_request: dict[str, Any]) -> dict[str, Any]:
+    """The stand-in model's one reply: call the ``create_worktree`` tool."""
+    return tool_call_response("create_worktree", {})
 
 
 class _Base(unittest.TestCase):
@@ -56,35 +67,11 @@ class _Base(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-fixer3-test-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(clear_agent_states)
         self.repo = str(Path(self.tmpdir) / "repo")
-        Path(self.repo).mkdir(parents=True, exist_ok=True)
         init_repo(self.repo)
-
-        self._saved_db = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
-
-        self._original_parent_run = _PARENT_CLASS.run
-
-    def tearDown(self) -> None:
-        _PARENT_CLASS.run = self._original_parent_run
-
-        from kiss.server import agent_state
-
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-
-        _persistence._close_thread_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_db
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _setup_worktree_agent(self) -> ChatSorcarAgent:
         """Real worktree on a fresh branch with one uncommitted file."""
@@ -95,16 +82,11 @@ class _Base(unittest.TestCase):
         Path(agent._wt.wt_dir, "uncommitted.txt").write_text("pending work\n")
         return agent
 
-    @staticmethod
-    def _porcelain(cwd: Path) -> str:
-        return run_git(str(cwd), "status", "--porcelain").stdout.strip()
-
 
 class TestWorktreeFallbackExceptionContract(_Base):
     """F7: fallback (non-git) path must return YAML failure, not raise."""
 
     def test_non_git_fallback_returns_yaml_failure(self) -> None:
-        _PARENT_CLASS.run = _raising_run
         agent = ChatSorcarAgent("fixer3-f7-fallback")
         non_git = str(Path(self.tmpdir) / "not-a-repo")
         Path(non_git).mkdir(parents=True, exist_ok=True)
@@ -112,6 +94,7 @@ class TestWorktreeFallbackExceptionContract(_Base):
         result = agent.run(
             prompt_template="do something",
             work_dir=non_git,
+            system_prompt_hook=_failing_system_prompt,
         )
 
         parsed = yaml.safe_load(result)
@@ -119,13 +102,17 @@ class TestWorktreeFallbackExceptionContract(_Base):
         self.assertIn("fixer3-deterministic-failure", parsed["summary"])
 
     def test_worktree_path_returns_yaml_failure(self) -> None:
-        """Companion guard: the worktree path keeps the same contract."""
-        _PARENT_CLASS.run = _raising_run_in_worktree
+        """Companion guard: a run that fails inside its worktree keeps the same contract."""
+        model = StandInModelServer(_enter_a_worktree)
+        self.addCleanup(model.stop)
         agent = ChatSorcarAgent("fixer3-f7-worktree")
 
         result = agent.run(
             prompt_template="do something",
             work_dir=self.repo,
+            model_name=STANDIN_MODEL,
+            model_config=model.model_config,
+            llm_call_hook=partial(_fail_in_worktree, agent),
         )
 
         parsed = yaml.safe_load(result)

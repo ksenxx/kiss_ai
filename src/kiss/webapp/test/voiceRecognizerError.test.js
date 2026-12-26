@@ -21,11 +21,10 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const {makePage, waitFor, MEDIA} = require('./simplify2_harness');
+const {waitFor, MEDIA} = require('./simplify2_harness');
 const {
-  VOICE_CFG,
-  voicePageState,
-  stubVoiceSurface,
+  makeVoicePage: makeChatVoicePage,
+  FakeWorkerBase,
   micBtn,
   settle,
 } = require('./voice_page_helpers');
@@ -41,25 +40,12 @@ const {
  * out of it.
  */
 function fakeWorkerClass(workers) {
-  return class FakeWorker {
+  return class FakeWorker extends FakeWorkerBase {
     constructor() {
-      this.listeners = new Map();
-      this.posted = [];
-      this.terminated = false;
-      workers.push(this);
-    }
-    addEventListener(type, cb) {
-      const list = this.listeners.get(type) || [];
-      list.push(cb);
-      this.listeners.set(type, list);
-    }
-    removeEventListener(type, cb) {
-      const list = this.listeners.get(type) || [];
-      const i = list.indexOf(cb);
-      if (i >= 0) list.splice(i, 1);
+      super(workers);
     }
     postMessage(msg) {
-      this.posted.push(msg);
+      super.postMessage(msg);
       if (msg && msg.action === 'load') {
         this.emit({event: 'load', result: true});
       }
@@ -74,43 +60,37 @@ function fakeWorkerClass(workers) {
           '): Could not be created due to: out of memory',
       });
     }
-    terminate() {
-      this.terminated = true;
-    }
     emit(data) {
-      setImmediate(() => {
-        for (const cb of (this.listeners.get('message') || []).slice())
-          cb({data});
-      });
+      setImmediate(() => this.dispatch('message', {data}));
     }
     /** The worker died: the standard asynchronous Worker `error` event. */
     emitError(err) {
-      setImmediate(() => {
-        for (const cb of (this.listeners.get('error') || []).slice()) cb(err);
-      });
+      setImmediate(() => this.dispatch('error', err));
     }
   };
 }
 
+/**
+ * The chat page (voice_page_helpers.makeVoicePage) with no stub Vosk: the
+ * real vosk.js runs over fakeWorkerClass workers, which `page.workers`
+ * lists.  The microphone is granted at once unless `options` says not.
+ */
 function makeVoicePage(options) {
   const workers = [];
-  const page = voicePageState(
-    Object.assign({autoGrant: true, noVosk: true}, options),
-  );
-  const {win} = makePage({
-    beforeScripts: win => {
-      stubVoiceSurface(win, page);
-      win.Worker = fakeWorkerClass(workers);
-      if (typeof win.URL.createObjectURL !== 'function') {
-        win.URL.createObjectURL = () => 'blob:fake-vosk-worker';
-      }
-      win.__VOICE__ = Object.assign({}, VOICE_CFG);
-      win.localStorage.setItem('kissVoiceEnabled', '0');
-    },
-    extraScripts: ['voice.js'],
+  function installWorker(win) {
+    win.Worker = fakeWorkerClass(workers);
+    if (typeof win.URL.createObjectURL !== 'function') {
+      win.URL.createObjectURL = () => 'blob:fake-vosk-worker';
+    }
+  }
+  const page = makeChatVoicePage({
+    autoGrant: true,
+    noVosk: true,
+    ...options,
+    beforeScripts: installWorker,
   });
-  win.eval(fs.readFileSync(path.join(MEDIA, 'vosk.js'), 'utf8'));
-  return Object.assign(page, {win, workers});
+  page.win.eval(fs.readFileSync(path.join(MEDIA, 'vosk.js'), 'utf8'));
+  return Object.assign(page, {workers});
 }
 
 async function main() {

@@ -20,7 +20,6 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-import threading
 from collections.abc import Generator
 from pathlib import Path
 
@@ -30,6 +29,7 @@ from kiss.core import config as config_module
 from kiss.core.user_config import save_config
 from kiss.server.server import AgentServer
 from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
 
 _API_KEY_NAMES = (
     "ANTHROPIC_API_KEY",
@@ -86,25 +86,15 @@ class TestModelPickerLastModelPersistence:
         config_module.DEFAULT_CONFIG = config_module.Config()
 
         save_config({"last_model": "gpt-5.5"})
-        server = AgentServer()
+        printer = CapturePrinter()
+        server = AgentServer(printer)
         assert server._default_model == "gpt-5.5"
 
         save_config({"default_model": "claude-opus-4-8"})
 
-        events: list[dict] = []
-        lock = threading.Lock()
-        orig_broadcast = server.printer.broadcast
-
-        def capture(event: dict) -> None:
-            with lock:
-                events.append(dict(event))
-            orig_broadcast(event)
-
-        server.printer.broadcast = capture  # type: ignore[method-assign]
         server._get_models()
 
-        with lock:
-            model_events = [event for event in events if event.get("type") == "models"]
+        model_events = printer.events_of_type("models")
         assert model_events, "Expected a models broadcast"
         event = model_events[-1]
         available = {model["name"] for model in event["models"]}
@@ -134,23 +124,13 @@ class TestModelPickerLastModelPersistence:
                 "default_model": "stale-unavailable-model",
             })
 
-            server = AgentServer()
+            printer = CapturePrinter()
+            server = AgentServer(printer)
             assert server._default_model == "stale-unavailable-model"
 
-            events: list[dict] = []
-            lock = threading.Lock()
-            orig_broadcast = server.printer.broadcast
-
-            def capture(event: dict) -> None:
-                with lock:
-                    events.append(dict(event))
-                orig_broadcast(event)
-
-            server.printer.broadcast = capture  # type: ignore[method-assign]
             server._get_models()
 
-            with lock:
-                model_events = [e for e in events if e.get("type") == "models"]
+            model_events = printer.events_of_type("models")
             assert model_events, "Expected a models broadcast"
             event = model_events[-1]
             available = {model["name"] for model in event["models"]}

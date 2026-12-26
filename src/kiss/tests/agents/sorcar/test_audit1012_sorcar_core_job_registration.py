@@ -21,12 +21,12 @@ Both tests reproduce their race on a REAL dispatch to a local daemon
 stand-in: a trace function raises ``KeyboardInterrupt`` at the exact
 line boundary where the injected Stop lands.
 """
-
 from __future__ import annotations
 
-import inspect
+import contextlib
 import sys
 import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -34,18 +34,9 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar import agent_dispatch, cron_agent
-from kiss.agents.sorcar.agent_dispatch import DEFAULT_AGENT_PATH
+from kiss.agents.sorcar.agent_dispatch import DEFAULT_AGENT_PATH, AgentJob
+from kiss.core import user_context
 from kiss.tests.agents.sorcar.test_dispatch_timeout import _StopConfirmingDaemon
-
-# The standard library's ``Thread.start``, named before any test runs: a daemon
-# started in this process leaves a stand-in on ``threading.Thread.start`` for
-# good (``kiss.core.user_context.inherit_in_threads``), which calls this one.
-_THREAD_START = threading.Thread.start.__code__
-_START_LINES, _START_FIRST_LINE = inspect.getsourcelines(_THREAD_START)
-_START_WAIT_LINE = _START_FIRST_LINE + next(
-    offset for offset, line in enumerate(_START_LINES) if "self._started.wait()" in line
-)
-"""The line of ``Thread.start()`` at which the native thread exists but is not yet alive."""
 
 
 def _start_job(kwargs: dict[str, Any], owner: object) -> agent_dispatch.AgentJob:
@@ -55,57 +46,82 @@ def _start_job(kwargs: dict[str, Any], owner: object) -> agent_dispatch.AgentJob
     return job
 
 
-def _stop_once_the_thread_runs(frame: FrameType, event: str, arg: Any) -> Any:
-    """Trace function: raise KeyboardInterrupt at the first line where ``job.thread`` is alive.
+def _right_after_thread_start(frame: FrameType, event: str, owner: object) -> Any:
+    """The thread of *owner*'s job when *frame* is at the first line where it is alive.
 
-    Only lines of :func:`_start_job`'s own frame count: the registry
-    lock is taken and released inside ``locked_call`` (a separate
-    frame), so every such line runs with the lock free.
+    Every line of the launch counts (:func:`_start_job` and all of
+    ``agent_dispatch``), so a launch that registered the job only after
+    starting its thread is interrupted between the two steps.
     """
-    if frame.f_code is not _start_job.__code__:
-        return None
-    if event == "line":
-        thread = getattr(frame.f_locals.get("job"), "thread", None)
+    job = frame.f_locals.get("job")
+    if event == "line" and isinstance(job, AgentJob) and job.owner is owner:
+        thread = getattr(job, "thread", None)  # None while the job is being built
         if thread is not None and thread.is_alive():
+            return thread
+    return None
+
+
+def _inside_thread_start(frame: FrameType, event: str, owner: object) -> Any:
+    """The job thread when *frame* is the ``_started.wait()`` its ``Thread.start()`` enters.
+
+    The native thread has been created but has not yet reported itself
+    started, so the caller sees ``is_alive()`` false although the
+    thread will run.  Only the traced caller's own starts are seen.
+    """
+    if event != "call" or frame.f_code is not threading.Event.wait.__code__:
+        return None
+    caller = frame.f_back
+    if caller is None or caller.f_code is not user_context._thread_start.__code__:
+        return None
+    thread = caller.f_locals["self"]
+    if thread._started is frame.f_locals["self"] and thread.name.startswith("agent-job-"):
+        return thread
+    return None
+
+
+class _StopTracer:
+    """Trace function: raise KeyboardInterrupt once, where *target* finds the job thread.
+
+    The thread found is kept in :attr:`thread`, so the test checks the
+    one job this launch started rather than every job of the process.
+    """
+
+    def __init__(self, target: Callable[[FrameType, str, object], Any], owner: object) -> None:
+        self.target = target
+        self.owner = owner
+        self.thread: threading.Thread | None = None
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> Any:
+        if self.thread is not None:
+            return None
+        thread = self.target(frame, event, self.owner)
+        if thread is not None:
+            self.thread = thread
             sys.settrace(None)
             raise KeyboardInterrupt
-    return _stop_once_the_thread_runs
+        traced = frame.f_globals is vars(agent_dispatch) or frame.f_code is _start_job.__code__
+        return self if traced else None
 
 
-def _stop_inside_thread_start(frame: FrameType, event: str, arg: Any) -> Any:
-    """Trace function: raise KeyboardInterrupt inside ``Thread.start()`` of the job thread.
-
-    Fires at the ``self._started.wait()`` line: the native thread has
-    been created but has not yet reported itself started, so the
-    caller sees ``is_alive()`` false although the thread will run.
-    """
-    if frame.f_code is not _THREAD_START:
-        return None
-    if (
-        event == "line"
-        and frame.f_lineno == _START_WAIT_LINE
-        and frame.f_locals["self"].name.startswith("agent-job-")
-    ):
-        sys.settrace(None)
-        raise KeyboardInterrupt
-    return _stop_inside_thread_start
-
-
-def _start_job_interrupted_by(
-    trace: Any,
+@contextlib.contextmanager
+def _interrupted_launch(
+    target: Callable[[FrameType, str, object], Any],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[_StopConfirmingDaemon, object]:
-    """Call :func:`_start_job` on a worker thread traced by *trace* and return (daemon, owner).
+) -> Iterator[tuple[_StopConfirmingDaemon, object, threading.Thread]]:
+    """Run :func:`_start_job` on a worker interrupted where *target* fires.
 
-    The worker must have been interrupted (not returned) for the race
-    to count as exercised.
+    Yields (daemon, owner, job thread).  The worker must have been
+    interrupted (not returned) for the race to count as exercised.  On
+    every exit, a failed setup included, the owner's jobs are killed,
+    the job thread joined and the daemon closed.
     """
     daemon = _StopConfirmingDaemon()
     monkeypatch.setenv("KISS_HOME", str(tmp_path))
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
     owner = object()
+    tracer = _StopTracer(target, owner)
     kwargs = {
         "name": "sorcar",
         "prompt": "never finishes",
@@ -119,7 +135,7 @@ def _start_job_interrupted_by(
     outcome: list[str] = []
 
     def call() -> None:
-        sys.settrace(trace)
+        sys.settrace(tracer)
         try:
             _start_job(kwargs, owner)
             outcome.append("returned")
@@ -128,54 +144,56 @@ def _start_job_interrupted_by(
         finally:
             sys.settrace(None)
 
-    worker = threading.Thread(target=call, name="stopped-caller")
-    worker.start()
-    worker.join(30)
-    assert not worker.is_alive()
-    assert outcome == ["interrupted"], outcome
-    return daemon, owner
-
-
-def _job_threads() -> list[threading.Thread]:
-    return [t for t in threading.enumerate() if t.name.startswith("agent-job-")]
+    try:
+        worker = threading.Thread(target=call, name="stopped-caller", daemon=True)
+        worker.start()
+        worker.join(30)
+        assert not worker.is_alive()
+        assert outcome == ["interrupted"], outcome
+        assert tracer.thread is not None
+        yield daemon, owner, tracer.thread
+    finally:
+        agent_dispatch.kill_jobs_of(owner)
+        thread: Any = tracer.thread  # ``_started`` is CPython's private start event
+        if thread is not None and thread._started.wait(30):
+            thread.join(30)
+        daemon.close()
 
 
 def test_stop_landing_right_after_thread_start_cannot_orphan_the_sub_task(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    daemon, owner = _start_job_interrupted_by(_stop_once_the_thread_runs, tmp_path, monkeypatch)
-    try:
-        job_threads = _job_threads()
-        assert job_threads, "the job thread never started: the race was not exercised"
+    with _interrupted_launch(_right_after_thread_start, tmp_path, monkeypatch) as (
+        _daemon,
+        owner,
+        thread,
+    ):
         registered = agent_dispatch.agent_jobs_of(owner)
-        for thread in job_threads:
-            job_id = thread.name.removeprefix("agent-job-")
-            assert job_id in registered, (
-                f"{thread.name} runs a sub-task its owner cannot kill (unregistered)"
-            )
+        assert [job.thread for job in registered.values()] == [thread], (
+            f"{thread.name} runs a sub-task its owner cannot kill (unregistered)"
+        )
         # The owner's run ending stops it, as for every registered job.
         killed = agent_dispatch.kill_jobs_of(owner)
         assert killed == list(registered)
-        for thread in job_threads:
-            thread.join(30)
-            assert not thread.is_alive()
+        thread.join(30)
+        assert not thread.is_alive()
         assert agent_dispatch.agent_jobs_of(owner) == {}
-    finally:
-        for job in agent_dispatch.agent_jobs_of(owner).values():
-            job.cancel.set()
-        daemon.close()
 
 
 def test_stop_landing_inside_thread_start_cannot_orphan_the_sub_task(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    daemon, owner = _start_job_interrupted_by(_stop_inside_thread_start, tmp_path, monkeypatch)
-    try:
+    with _interrupted_launch(_inside_thread_start, tmp_path, monkeypatch) as (
+        daemon,
+        owner,
+        thread,
+    ):
         registered = agent_dispatch.agent_jobs_of(owner)
         assert len(registered) == 1
         (job,) = registered.values()
+        assert job.thread is thread
         # The owner's run ends right away: the job is cancelled although
         # its thread is not (yet) observably alive ...
         killed = agent_dispatch.kill_jobs_of(owner)
@@ -197,7 +215,3 @@ def test_stop_landing_inside_thread_start_cannot_orphan_the_sub_task(
             # kill_jobs_of runs; the stop then lands mid-flight, which is
             # the same guarantee (cancelled, never orphaned).
             assert "stopped before it finished" in job.result, job.result
-    finally:
-        for job in agent_dispatch.agent_jobs_of(owner).values():
-            job.cancel.set()
-        daemon.close()

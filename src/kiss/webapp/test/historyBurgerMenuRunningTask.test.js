@@ -6,13 +6,10 @@
 'use strict';
 
 const assert = require('assert');
+const {send, sendEmptyWorkDir} = require('./simplify2_harness');
 const {
-  makePage: makeSharedPage,
-  send,
-  sendEmptyWorkDir,
-} = require('./simplify2_harness');
-const {
-  freezeClockAndStyle,
+  FROZEN_NOW_MS,
+  makeFrozenStyledPage: makePage,
   makeRow,
   rowByTitle,
   lastGetHistory,
@@ -20,14 +17,6 @@ const {
   openChatsPanel,
   statusMark: findDot,
 } = require('./history_helpers');
-
-const FROZEN_NOW_MS = 1_700_500_000_000;
-
-function makePage() {
-  return makeSharedPage({
-    beforeScripts: win => freezeClockAndStyle(win, FROZEN_NOW_MS),
-  });
-}
 
 function findCompletedDot(row) {
   return row.querySelector('.sidebar-item-completed');

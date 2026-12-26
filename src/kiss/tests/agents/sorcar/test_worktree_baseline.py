@@ -11,6 +11,10 @@ and changed-file detection only see agent-produced changes.
 
 from __future__ import annotations
 
+import functools
+import os
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,33 +29,12 @@ from kiss.agents.sorcar.git_worktree import (
     MergeResult,
     _git,
 )
-from kiss.tests.conftest import posix_only
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", str(path)], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True,
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
+from kiss.server import agent_state
+from kiss.server.server import AgentServer
+from kiss.tests.agents.sorcar.conftest import make_repo
+from kiss.tests.conftest import posix_only, wait_for
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.worktree_helpers import worktree_changed_files
 
 
 def _create_worktree(repo: Path, branch: str) -> Path:
@@ -90,13 +73,13 @@ class TestCopyDirtyState:
 
     def test_clean_repo_returns_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             wt_dir = _create_worktree(repo, "kiss/wt-test-1")
             assert not GitWorktreeOps.copy_dirty_state(repo, wt_dir)
 
     def test_unstaged_modification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "README.md").write_text("# Modified\n")
             wt_dir = _create_worktree(repo, "kiss/wt-test-2")
             assert GitWorktreeOps.copy_dirty_state(repo, wt_dir)
@@ -104,7 +87,7 @@ class TestCopyDirtyState:
 
     def test_staged_modification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "README.md").write_text("# Staged\n")
             _git("add", "README.md", cwd=repo)
             wt_dir = _create_worktree(repo, "kiss/wt-test-3")
@@ -113,7 +96,7 @@ class TestCopyDirtyState:
 
     def test_untracked_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "new_file.txt").write_text("new content\n")
             wt_dir = _create_worktree(repo, "kiss/wt-test-4")
             assert GitWorktreeOps.copy_dirty_state(repo, wt_dir)
@@ -121,7 +104,7 @@ class TestCopyDirtyState:
 
     def test_deleted_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "README.md").unlink()
             wt_dir = _create_worktree(repo, "kiss/wt-test-5")
             assert (wt_dir / "README.md").exists()
@@ -130,7 +113,7 @@ class TestCopyDirtyState:
 
     def test_new_file_in_subdirectory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "src").mkdir()
             (repo / "src" / "app.py").write_text("print('hi')\n")
             wt_dir = _create_worktree(repo, "kiss/wt-test-6")
@@ -139,7 +122,7 @@ class TestCopyDirtyState:
 
     def test_multiple_dirty_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "README.md").write_text("# Changed\n")
             (repo / "new.txt").write_text("new\n")
             _git("add", "README.md", cwd=repo)
@@ -156,7 +139,7 @@ class TestCopyDirtyState:
         (``AD new.txt``) has no worktree file in the way and is mirrored
         the same way."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "README.md").unlink()
             (repo / "README.md").mkdir()
             (repo / "README.md" / "x.txt").write_text("inside\n")
@@ -181,8 +164,8 @@ class TestCopyDirtyState:
         worktree and branch, and leaves the user's checkout, with the
         submodule edit, intact."""
         with tempfile.TemporaryDirectory() as tmp:
-            sub = _make_repo(Path(tmp) / "sub")
-            repo = _make_repo(Path(tmp) / "repo")
+            sub = make_repo(Path(tmp) / "sub")
+            repo = make_repo(Path(tmp) / "repo")
             assert _git(
                 "-c", "protocol.file.allow=always",
                 "submodule", "add", str(sub), "sub", cwd=repo,
@@ -209,10 +192,10 @@ class TestHeadSha:
 
     def test_returns_sha(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
-            sha = GitWorktreeOps.head_sha(repo)
-            assert sha is not None
-            assert len(sha) == 40
+            repo = make_repo(Path(tmp) / "repo")
+            assert GitWorktreeOps.head_sha(repo) == _git(
+                "rev-parse", "HEAD", cwd=repo,
+            ).stdout.strip()
 
     def test_bad_dir_returns_none(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,13 +209,13 @@ class TestSquashMergeFromBaseline:
     def test_no_agent_changes(self) -> None:
         """When baseline == branch tip, nothing to merge → SUCCESS."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-test-8"
             wt_dir = _create_worktree(repo, branch)
             baseline = GitWorktreeOps.head_sha(wt_dir)
             assert baseline is not None
 
-            _git("checkout", "main", cwd=repo)
+            assert _git("checkout", "main", cwd=repo).returncode == 0
             result = GitWorktreeOps.squash_merge_from_baseline(
                 repo, branch, baseline,
             )
@@ -241,7 +224,7 @@ class TestSquashMergeFromBaseline:
     def test_only_agent_changes_merged(self) -> None:
         """Baseline (dirty state) is excluded; only agent work merged."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
 
             (repo / "README.md").write_text("# User edit\n")
             (repo / "user_file.txt").write_text("user content\n")
@@ -262,7 +245,7 @@ class TestSquashMergeFromBaseline:
 
             GitWorktreeOps.remove(repo, wt_dir)
             GitWorktreeOps.prune(repo)
-            _git("checkout", "main", cwd=repo)
+            assert _git("checkout", "main", cwd=repo).returncode == 0
 
             result = GitWorktreeOps.squash_merge_from_baseline(
                 repo, branch, baseline,
@@ -284,7 +267,7 @@ class TestSquashMergeFromBaseline:
     def test_conflict_resets_cleanly(self) -> None:
         """On conflict, resets to clean state and returns CONFLICT."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-test-10"
             wt_dir = _create_worktree(repo, branch)
             baseline = GitWorktreeOps.head_sha(wt_dir)
@@ -295,7 +278,7 @@ class TestSquashMergeFromBaseline:
 
             GitWorktreeOps.remove(repo, wt_dir)
             GitWorktreeOps.prune(repo)
-            _git("checkout", "main", cwd=repo)
+            assert _git("checkout", "main", cwd=repo).returncode == 0
             (repo / "README.md").write_text("# Conflicting main version\n")
             _git("add", "README.md", cwd=repo)
             _git("commit", "-m", "main change", cwd=repo)
@@ -317,7 +300,7 @@ class TestSquashMergeFromBaseline:
         agent's net change is what gets merged.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-test-11"
             wt_dir = _create_worktree(repo, branch)
             (wt_dir / "README.md").write_text("# Baseline\n")
@@ -337,7 +320,7 @@ class TestSquashMergeFromBaseline:
             GitWorktreeOps.commit_all(topic, "topic feature")
             merged = _git("merge", "--no-ff", "-m", "merge topic", "topic", cwd=wt_dir)
             assert merged.returncode == 0, merged.stderr
-            _git("checkout", "main", cwd=repo)
+            assert _git("checkout", "main", cwd=repo).returncode == 0
             (repo / "README.md").write_text("# Independent main work\n")
             _git("commit", "-am", "main work", cwd=repo)
 
@@ -356,7 +339,7 @@ class TestEndToEndBaselineWorkflow:
     def test_full_cycle_dirty_state_excluded_from_merge(self) -> None:
         """User has dirty files, agent works in worktree, merge only gets agent changes."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
 
             original = "line1\nline2\nline3\nline4\nline5\nline6\n"
             (repo / "code.py").write_text(original)
@@ -392,7 +375,7 @@ class TestEndToEndBaselineWorkflow:
 
             GitWorktreeOps.remove(repo, wt_dir)
             GitWorktreeOps.prune(repo)
-            _git("checkout", "main", cwd=repo)
+            assert _git("checkout", "main", cwd=repo).returncode == 0
 
             did_stash = GitWorktreeOps.stash_if_dirty(repo)
             assert did_stash
@@ -420,7 +403,7 @@ class TestEndToEndBaselineWorkflow:
     def test_backward_compat_no_baseline(self) -> None:
         """Legacy worktrees (no baseline) still use squash_merge_branch."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-legacy"
             wt_dir = _create_worktree(repo, branch)
 
@@ -429,70 +412,41 @@ class TestEndToEndBaselineWorkflow:
 
             GitWorktreeOps.remove(repo, wt_dir)
             GitWorktreeOps.prune(repo)
-            _git("checkout", "main", cwd=repo)
+            assert _git("checkout", "main", cwd=repo).returncode == 0
 
             result = GitWorktreeOps.squash_merge_branch(repo, branch)
             assert result == MergeResult.SUCCESS
             assert (repo / "agent.py").read_text() == "# agent\n"
 
-    def test_changed_files_against_baseline(self) -> None:
-        """git diff --name-only against baseline shows only agent files."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+    def test_changed_files_listed_against_dirty_baseline(self, tmp_path: Path) -> None:
+        """The listing the UI shows names the agent's committed and untracked
+        files, never the user's dirty files copied into the baseline."""
+        saved = redirect_persistence(tmp_path)
+        try:
+            repo = make_repo(tmp_path / "repo")
             (repo / "README.md").write_text("# Dirty\n")
             (repo / "user.txt").write_text("user\n")
+            agent = ChatSorcarAgent("test")
+            agent._chat_id = "baseline-changed"
+            assert agent._try_setup_worktree(repo, str(repo)) is not None
+            wt = agent._wt
+            assert wt is not None and wt.baseline_commit is not None
+            (wt.wt_dir / "agent.py").write_text("# a\n")
+            assert GitWorktreeOps.commit_all(wt.wt_dir, "agent work")
+            (wt.wt_dir / "fix.py").write_text("# fix\n")
 
-            branch = "kiss/wt-changed"
-            wt_dir = _create_worktree(repo, branch)
-            GitWorktreeOps.copy_dirty_state(repo, wt_dir)
-            GitWorktreeOps.stage_all(wt_dir)
-            GitWorktreeOps.commit_staged(
-                wt_dir, "kiss: baseline from dirty state",
+            server = AgentServer()
+            server.work_dir = str(repo)
+            state = agent_state.AgentState(
+                "task-baseline", agent=agent, tab_id="t-baseline", server_owned=True,
             )
-            baseline = GitWorktreeOps.head_sha(wt_dir)
-            assert baseline is not None
-
-            (wt_dir / "agent.py").write_text("# a\n")
-            GitWorktreeOps.stage_all(wt_dir)
-            GitWorktreeOps.commit_staged(wt_dir, "agent work")
-
-            diff = _git(
-                "diff", "--name-only", baseline, "HEAD", cwd=wt_dir,
-            )
-            changed = diff.stdout.strip().splitlines()
-            assert changed == ["agent.py"]
-
-
-    def test_uncommitted_agent_changes_visible(self) -> None:
-        """Uncommitted agent changes visible via git diff against baseline."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
-            (repo / "README.md").write_text("# Dirty\n")
-
-            branch = "kiss/wt-uncommitted"
-            wt_dir = _create_worktree(repo, branch)
-            GitWorktreeOps.copy_dirty_state(repo, wt_dir)
-            GitWorktreeOps.stage_all(wt_dir)
-            GitWorktreeOps.commit_staged(
-                wt_dir, "kiss: baseline from dirty state",
-            )
-            baseline = GitWorktreeOps.head_sha(wt_dir)
-            assert baseline is not None
-
-            (wt_dir / "fix.py").write_text("# fix\n")
-
-            diff = _git(
-                "diff", "--name-only", baseline, cwd=wt_dir,
-            )
-            changed = diff.stdout.strip().splitlines()
-            untracked = _git(
-                "ls-files", "--others", "--exclude-standard", cwd=wt_dir,
-            )
-            all_changed = set(changed) | set(
-                untracked.stdout.strip().splitlines()
-            )
-            assert "fix.py" in all_changed
-            assert "README.md" not in all_changed
+            agent_state.register(state)
+            try:
+                assert worktree_changed_files(server, "t-baseline") == ["agent.py", "fix.py"]
+            finally:
+                agent_state.unregister(state.task_id, state)
+        finally:
+            restore_persistence(saved)
 
 
 # A task's worktree setup in a process of its own: one case kills it, one stops it (SIGINT gets
@@ -503,15 +457,34 @@ _SETUP = (
     "agent = SorcarAgent('setup'); agent.work_dir = sys.argv[1]; print(agent.create_worktree())"
 )
 _GIT_DIR = '"$(git rev-parse --git-common-dir)"'
-_SETUP_PID = '"$(ps -o ppid= -p $PPID)"'  # as a hook sees it: the parent of its git
+# A hook that tells the test its pid (``hook-reached``) and holds git until the test has
+# signalled the setup process (``hook-release``, at most 60 s).
+_HOLD = (
+    'echo $$ > "$KISS_T/hook-pid" && mv "$KISS_T/hook-pid" "$KISS_T/hook-reached"; i=0\n'
+    'while [ ! -e "$KISS_T/hook-release" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done'
+)
+
+
+def _gone(pid: int) -> bool:
+    """Whether no process *pid* exists any more."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+# The cases below are built at import, on Windows too, which has no SIGKILL (the test is
+# POSIX-only).
+_SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
 @posix_only("the hooks are POSIX shell scripts")
 @pytest.mark.parametrize(("hook_name", "failure", "created", "reclaimed", "kept"), [
     # Before the dirty state is copied; the others right after the baseline commit.
     ("post-checkout", f"touch {_GIT_DIR}/kiss-preserve", False, 0, False),  # no marker can be made
-    ("post-commit", f"kill -9 {_SETUP_PID}", False, 0, True),  # dies before the record
-    ("post-commit", f"kill -INT {_SETUP_PID}", False, 0, False),  # is stopped before the record
+    ("post-commit", _SIGKILL, False, 0, True),  # dies before the record
+    ("post-commit", signal.SIGINT, False, 0, False),  # is stopped before the record
     ("post-commit", f"touch {_GIT_DIR}/config.lock", False, 0, False),  # no record can be written
     ("post-commit", "git symbolic-ref HEAD refs/heads/kiss-unborn", False, 0, False),  # no HEAD
     ("post-commit",  # the marker cannot be removed
@@ -520,19 +493,39 @@ _SETUP_PID = '"$(ps -o ppid= -p $PPID)"'  # as a hook sees it: the parent of its
     ("post-commit", "true", True, 1, False),  # nothing fails: reclaimed as before
 ])
 def test_the_copied_dirty_state_is_never_reclaimed_as_task_work(
-    tmp_path: Path, hook_name: str, failure: str, created: bool, reclaimed: int, kept: bool,
+    tmp_path: Path, hook_name: str, failure: str | signal.Signals, created: bool,
+    reclaimed: int, kept: bool,
 ) -> None:
     """Audit 2026-11-10 C/C10-F2: only a recorded baseline lets an orphan be reclaimed."""
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     seed = _git("rev-parse", "HEAD", cwd=repo).stdout
     (repo / "README.md").write_text("private draft\n")
     hook = repo / ".git" / "hooks" / hook_name
-    hook.write_text(f'#!/bin/sh\nrm "$0"\n{failure}\n')
+    held = isinstance(failure, signal.Signals)
+    body = _HOLD if held else failure
+    hook.write_text(f'#!/bin/sh\nrm "$0"\nKISS_T={shlex.quote(str(tmp_path))}\n{body}\n')
     hook.chmod(0o755)
-    setup = subprocess.run([sys.executable, "-c", _SETUP, str(repo)],
-                           capture_output=True, text=True, timeout=300)
-    assert not hook.exists(), setup.stderr  # the failure struck
-    assert ("Created worktree" in setup.stdout) == created, setup.stdout
+    setup = subprocess.Popen([sys.executable, "-c", _SETUP, str(repo)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        if isinstance(failure, signal.Signals):
+            assert wait_for((tmp_path / "hook-reached").exists, 120), "the hook never ran"
+            setup.send_signal(failure)
+        (tmp_path / "hook-release").touch()
+        stdout, stderr = setup.communicate(timeout=300)
+    finally:
+        (tmp_path / "hook-release").touch()
+        if setup.poll() is None:
+            setup.kill()
+            setup.communicate()
+    assert not hook.exists(), stderr  # the failure struck
+    assert ("Created worktree" in stdout) == created, stdout
+    if held:
+        assert setup.returncode != 0, stdout
+        hook_pid = int((tmp_path / "hook-reached").read_text())
+        assert wait_for(functools.partial(_gone, hook_pid), 120), "the hook is still running"
+    if failure == signal.SIGKILL:
+        assert setup.returncode == -signal.SIGKILL
     (repo / ".git" / "config.lock").unlink(missing_ok=True)
     _git("restore", "README.md", cwd=repo)  # the user discards the draft
     assert GitWorktreeOps.reclaim_orphaned_worktrees(repo) == reclaimed

@@ -19,7 +19,6 @@ from __future__ import annotations
 import threading
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -29,17 +28,10 @@ from kiss.agents.sorcar.sorcar_agent import _agent_usage
 from kiss.server import agent_state
 from kiss.server.task_update import TaskUpdateRunner
 from kiss.tests.agents.sorcar.local_model_server import MODEL, serve, tool_call_body
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.test_task_update_stop import stopped_on_exit
 
 DEADLINE_S = 30.0
-
-
-def _wait_until(predicate: Any, what: str) -> None:
-    """Poll *predicate* until true; fail naming *what* after :data:`DEADLINE_S`."""
-    deadline = time.monotonic() + DEADLINE_S
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError(f"timed out waiting for {what}")
-        time.sleep(0.02)
 
 
 def test_a_stopped_update_reports_the_spend_charged_to_the_task(tmp_path: Path) -> None:
@@ -63,13 +55,15 @@ def test_a_stopped_update_reports_the_spend_charged_to_the_task(tmp_path: Path) 
     script = [tool_call_body("task_context", {"task_id": task_id}, prompt_tokens=20_000)]
     runner = TaskUpdateRunner()
     try:
-        with serve(script) as (url, requests):
+        with serve(script) as (url, requests), stopped_on_exit(stop_event):
             parent.model_name = MODEL
             parent.model_config = {"base_url": url, "api_key": "local"}
             assert runner.poll(task_id, parent, force=True).running
-            _wait_until(lambda: len(requests) >= 2, "the child's model calls")
+            assert wait_for(lambda: len(requests) >= 2, DEADLINE_S), "the child's model calls"
             stop_event.set()
-            _wait_until(lambda: not runner.poll(task_id, parent).running, "the update to end")
+            assert wait_for(
+                lambda: not runner.poll(task_id, parent).running, DEADLINE_S,
+            ), "the update to end"
     finally:
         agent_state.unregister(task_id, state)
 

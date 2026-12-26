@@ -25,7 +25,8 @@ routers have in common is here, so a fix reaches every router:
 * :func:`observed_evidence`, the content of ``$KISS_HOME/AUTOROUTER.md`` a
   router splices into its prompt: a dated table plus bullets on what this
   installation's own task history shows about each model's cost, speed and
-  reliability, rewritten from ``$KISS_HOME/history.db`` outside the routers;
+  reliability, rewritten from ``$KISS_HOME/history.db`` and the ``events.db``
+  beside it outside the routers;
 * :func:`derived_prompt`, the autorouter's protocol under the name of a
   router derived from it.
 
@@ -45,22 +46,30 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
+import operator
+import os
+import stat
 import statistics
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from kiss.agents.sorcar.db_files import archive_db_path, connect_read_only
 from kiss.core import singularity
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home, machine_home
-from kiss.core.file_lock import lock_exclusive, unlock
-from kiss.core.models.model_info import MODEL_INFO, get_available_models, get_default_model
+from kiss.core.models.model_info import (
+    _callers_entry,
+    _guests_registry,
+    get_available_models,
+    get_default_model,
+)
 from kiss.core.utils import seed_file_atomically
-from kiss.scripts.sync_kiss_notes import SyncError, read_note
+from kiss.scripts.sync_kiss_notes import SyncError, lock_note, read_note
 from kiss.server import access
 from kiss.server.agent_state import current_agent
 
@@ -198,10 +207,20 @@ def derived_prompt(prompt: str, loaded: str, router: str) -> str:
 
 
 def _priced(
-    model: str, note: str, runnable: set[str], tokens_in: int, tokens_out: int
+    model: str,
+    note: str,
+    runnable: set[str],
+    tokens_in: int,
+    tokens_out: int,
+    registered: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return one candidate record: catalog prices, estimated cost and availability."""
-    info = MODEL_INFO.get(model)
+    """Return one candidate record: the caller's catalog prices, estimated cost and availability.
+
+    *registered* is the registry (``MY_MODELS.json``) as read by a caller that prices many
+    models by one reading of it (``_guests_registry``); it is read when the model needs it,
+    if omitted.
+    """
+    info = _callers_entry(model, registered)
     if info is None:
         return {"model": model, "runnable": False, "note": f"{note}; not in the model catalog"}
     cost = (info.input_price_per_1M * tokens_in + info.output_price_per_1M * tokens_out) / 1e6
@@ -215,7 +234,7 @@ def _priced(
     }
 
 
-def model_tier(model: str) -> str:
+def model_tier(model: str, registered: dict[str, Any] | None = None) -> str:
     """Return the tier of *model* decided by its catalog cost, or ``""`` when it is not priced.
 
     The cost is that of a reference unit of :data:`DEFAULT_TOKENS_IN` prompt
@@ -224,8 +243,12 @@ def model_tier(model: str) -> str:
 
     Args:
         model: A model name from the catalog.
+        registered: The registry (``MY_MODELS.json``) as read by a caller
+            that asks about many models by one reading of it
+            (:func:`~kiss.core.models.model_info._guests_registry`);
+            read when the model needs it, if omitted.
     """
-    record = _priced(model, "", set(), DEFAULT_TOKENS_IN, DEFAULT_TOKENS_OUT)
+    record = _priced(model, "", set(), DEFAULT_TOKENS_IN, DEFAULT_TOKENS_OUT, registered)
     if "estimated_usd" not in record:
         return ""
     return next(tier for tier, cap in TIER_MAX_USD.items() if record["estimated_usd"] <= cap)
@@ -242,8 +265,9 @@ def tiers_by_cost(models: Candidates) -> dict[str, Candidates]:
         :data:`TIER_NAMES`; a candidate missing from the catalog is in none.
     """
     tiers: dict[str, list[tuple[str, str]]] = {tier: [] for tier in TIER_NAMES}
+    registered = _guests_registry()
     for model, note in models:
-        tier = model_tier(model)
+        tier = model_tier(model, registered)
         if tier:
             tiers[tier].append((model, note))
     return {tier: tuple(candidates) for tier, candidates in tiers.items()}
@@ -253,10 +277,11 @@ def _candidates(
     models: Candidates, tier: str, tokens_in: int, tokens_out: int, exclude: str
 ) -> list[dict[str, Any]]:
     """Return the priced candidates of *models* in *tier*, in preference order, minus *exclude*."""
-    excluded = {name.strip() for name in exclude.replace(",", " ").split()}
+    excluded = set(exclude.replace(",", " ").split())
     runnable = set(get_available_models())
+    registered = _guests_registry()
     return [
-        _priced(model, note, runnable, tokens_in, tokens_out)
+        _priced(model, note, runnable, tokens_in, tokens_out, registered)
         for model, note in tiers_by_cost(models)[tier]
         if model not in excluded
     ]
@@ -405,15 +430,89 @@ def estimate_cost(
     )
 
 
+OBSERVED_TASKS = 5000
+"""The most tasks :func:`observed_call_costs` reads the events of.
+
+The newest in its window that made a model call.
+"""
+
+_IS_LLM_CALL = (
+    "CASE WHEN json_valid(event_json) THEN json_extract(event_json, '$.type') END = 'llm_call'"
+)
+"""SQL that keeps the ``llm_call`` rows of ``events``.
+
+The type is compared decoded: a raw text match would miss an escaped one,
+or one written without the space after its colon.  ``CASE`` fixes the
+order: ``json_extract`` raises on a row that is not JSON.
+"""
+
+
+def _llm_call_events(history_path: Path, cutoff: float) -> Iterator[tuple[str, str]]:
+    """Yield ``(task_id, event_json)`` per ``llm_call`` event of the tasks launched since *cutoff*.
+
+    *history_path* (``history.db``, its events in the ``events.db`` beside
+    it) keeps the chats used in the last 30 days; the older ones are in its
+    archive (``history.old.db`` with ``events.old.db``), which a longer
+    window reaches: it is read after the live database when it exists.
+    Both are opened read-only, and nothing is moved between them.  The
+    tasks are those of the user the calling code runs for, at most
+    :data:`OBSERVED_TASKS` in all: the newest of both databases together
+    that made a call, whichever of them holds a task.  A task without a
+    call takes the place of none: any number of newer tasks that called
+    no model hide no older call.  A task that is in both (a chat on its
+    way from one to the other) counts once, and is read where the live one
+    is.  Each database is read in one transaction, so in one snapshot: its
+    tasks and their events cannot come from two commits of a writer.
+    """
+    own, own_params = access.caller_rows_sql()
+    paths = [p for p in (history_path, Path(archive_db_path(history_path))) if p.exists()]
+    seen: set[str] = set()
+    newest: list[tuple[float, str, Path]] = []
+    with ExitStack() as opened:
+        # as_uri() in there escapes the path: a `#`, `?` or `%` in it is not URI syntax
+        conns = {
+            path: opened.enter_context(closing(connect_read_only(path, timeout=30.0)))
+            for path in paths
+        }
+        for path, conn in conns.items():
+            conn.execute("BEGIN")
+            # The newest of one database are all of it that the newest of both can hold.
+            for task_id, launched in conn.execute(
+                f"SELECT id, timestamp FROM task_history WHERE timestamp >= ? {own}"
+                "AND EXISTS (SELECT 1 FROM events "
+                f"WHERE events.task_id = task_history.id AND {_IS_LLM_CALL}) "
+                "ORDER BY timestamp DESC LIMIT ?",
+                (cutoff, *own_params, OBSERVED_TASKS),
+            ):
+                if task_id not in seen:
+                    seen.add(task_id)
+                    newest.append((launched, task_id, path))
+        newest.sort(key=operator.itemgetter(0), reverse=True)
+        del newest[OBSERVED_TASKS:]
+        for path, conn in conns.items():
+            task_ids = [task_id for _, task_id, where in newest if where == path]
+            for start in range(0, len(task_ids), 500):
+                chunk = task_ids[start : start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                yield from conn.execute(
+                    "SELECT task_id, event_json FROM events "
+                    f"WHERE task_id IN ({placeholders}) AND {_IS_LLM_CALL}",
+                    chunk,
+                )
+
+
 def observed_call_costs(days: int = 7, model: str = "") -> str:
     """Aggregate the per-call ``llm_call`` events of recent tasks by model.
 
-    Every model call an agent makes is recorded in ``history.db`` as an
-    ``llm_call`` event with the call's own tokens, USD cost and duration
-    (``KissAgent._print_llm_call``).  This reads the events of the tasks
+    Every model call an agent makes is recorded as an ``llm_call`` event
+    with the call's own tokens, USD cost and duration
+    (``KissAgent._print_llm_call``), in the ``events.db`` beside the task
+    rows of ``history.db``.  This reads the events of the tasks
     launched in the last *days* days and reports, per model, what a call
     actually cost on this installation — the observed price to check
     ``estimate_cost``'s catalog estimate against before dispatching.
+    A window longer than the 30 days ``history.db`` keeps reaches the
+    tasks of the archive as well (:func:`_llm_call_events`).
     The tasks are those of the user the calling code runs for
     (``access.caller_rows_sql``): what another user of the machine ran is
     not that user's to count.
@@ -433,78 +532,79 @@ def observed_call_costs(days: int = 7, model: str = "") -> str:
     if not db_path.exists():
         return "[]"
     cutoff = time.time() - max(1, int(days)) * 86400
-    own, own_params = access.caller_rows_sql()
-    # as_uri() escapes the path: a `#`, `?` or `%` in it is not URI syntax
-    conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
-    try:
-        task_ids = [
-            r[0]
-            for r in conn.execute(
-                f"SELECT id FROM task_history WHERE timestamp >= ? {own}"
-                "ORDER BY timestamp DESC LIMIT 5000",
-                (cutoff, *own_params),
-            )
-        ]
-        per_model: dict[str, dict[str, Any]] = {}
-        for start in range(0, len(task_ids), 500):
-            chunk = task_ids[start : start + 500]
-            placeholders = ",".join("?" * len(chunk))
-            rows = conn.execute(
-                "SELECT task_id, event_json FROM events "
-                f"WHERE task_id IN ({placeholders}) "
-                'AND event_json LIKE \'%"type": "llm_call"%\'',
-                chunk,
-            )
-            for task_id, event_json in rows:
-                event = json.loads(event_json)
-                name = str(event.get("model") or "")
-                if event.get("type") != "llm_call" or not name or (model and name != model):
-                    continue
-                agg = per_model.setdefault(
-                    name,
-                    {
-                        "costs": [],
-                        "tasks": set(),
-                        "input": 0,
-                        "output": 0,
-                        "cache_read": 0,
-                        "ms": 0,
-                    },
-                )
-                agg["costs"].append(float(event.get("cost") or 0.0))
-                agg["tasks"].add(task_id)
-                # Prompt tokens = uncached input + cache writes (Anthropic
-                # reports cache-creation tokens apart from input) + reads.
-                agg["input"] += int(event.get("input_tokens") or 0) + int(
-                    event.get("cache_write") or 0
-                )
-                agg["output"] += int(event.get("output_tokens") or 0)
-                agg["cache_read"] += int(event.get("cache_read") or 0)
-                agg["ms"] += int(event.get("duration_ms") or 0)
-    finally:
-        conn.close()
+    per_model: dict[str, dict[str, Any]] = {}
+    for task_id, event_json in _llm_call_events(db_path, cutoff):
+        try:
+            event = json.loads(event_json)
+        except (ValueError, RecursionError):  # a number too long for int()
+            continue
+        name = event.get("model")
+        numbers = _call_numbers(event)
+        if not name or not isinstance(name, str) or numbers is None:
+            continue
+        if model and name != model:
+            continue
+        agg = per_model.get(name) or {"costs": [], "tasks": set(), "sums": (0.0,) * 5}
+        sums = tuple(total + number for total, number in zip(agg["sums"], numbers))
+        # Prompt tokens (uncached input + cache writes + reads) are summed
+        # in the report too: every total stays a finite float, or the row
+        # is skipped before it touches any.
+        if not all(map(math.isfinite, (*sums, sums[1] + sums[3]))):
+            continue
+        per_model[name] = agg
+        agg["sums"] = sums
+        agg["costs"].append(numbers[0])
+        agg["tasks"].add(task_id)
     report = []
     for name, agg in per_model.items():
         calls = len(agg["costs"])
-        prompt_tokens = agg["input"] + agg["cache_read"]
+        total_usd, input_tokens, output_tokens, cache_read, ms = agg["sums"]
+        prompt_tokens = input_tokens + cache_read
         report.append(
             {
                 "model": name,
                 "calls": calls,
                 "tasks": len(agg["tasks"]),
-                "total_usd": round(sum(agg["costs"]), 4),
-                "mean_usd_per_call": round(sum(agg["costs"]) / calls, 6),
+                "total_usd": round(total_usd, 4),
+                "mean_usd_per_call": round(total_usd / calls, 6),
                 "median_usd_per_call": round(statistics.median(agg["costs"]), 6),
                 "mean_input_tokens": round(prompt_tokens / calls),
-                "mean_output_tokens": round(agg["output"] / calls),
-                "cache_read_share": round(agg["cache_read"] / prompt_tokens, 3)
-                if prompt_tokens
-                else 0.0,
-                "mean_seconds": round(agg["ms"] / calls / 1000, 1),
+                "mean_output_tokens": round(output_tokens / calls),
+                "cache_read_share": round(cache_read / prompt_tokens, 3) if prompt_tokens else 0.0,
+                "mean_seconds": round(ms / calls / 1000, 1),
             }
         )
     report.sort(key=lambda r: r["total_usd"], reverse=True)
     return json.dumps(report, indent=2)
+
+
+_CALL_FIELDS = ("cost", "input_tokens", "cache_write", "output_tokens", "cache_read", "duration_ms")
+"""The numeric fields of an ``llm_call`` event :func:`observed_call_costs` adds up."""
+
+
+def _call_numbers(event: dict[str, Any]) -> tuple[float, float, float, float, float] | None:
+    """Return *event*'s cost, prompt input, output, cache-read tokens and milliseconds.
+
+    The prompt input is ``input_tokens + cache_write`` (Anthropic reports
+    cache-creation tokens apart from input).  A missing field is 0; one
+    that is not a finite, non-negative number (``null``, a string, a
+    boolean, an integer too large for a float) makes the event unusable:
+    ``None``, so it is skipped without touching any total.
+    """
+    numbers = []
+    for field in _CALL_FIELDS:
+        value = event.get(field, 0)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return None
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        if not (math.isfinite(number) and number >= 0):
+            return None
+        numbers.append(number)
+    cost, input_tokens, cache_write, output_tokens, cache_read, ms = numbers
+    return cost, input_tokens + cache_write, output_tokens, cache_read, ms
 
 
 def ledger_path() -> Path:
@@ -551,30 +651,39 @@ def log_decision(unit: str, tier: str, model: str, reason: str, outcome: str = "
 
     Returns:
         The path of the ledger the row was appended to, or an ``Error:`` line for an
-        unknown tier.
+        unknown tier, a ledger that is not a regular file, or one that stays locked
+        (``sync_kiss_notes.LOCK_SECONDS``) or cannot be written.
     """
     if tier not in TIER_NAMES:
         return f"Error: unknown tier {tier!r}; use one of {', '.join(TIER_NAMES)}."
     path = ledger_path()
-    # Created whole and never rewritten: two first writers that both saw
-    # no ledger cannot truncate each other's rows with the header.
-    seed_file_atomically(path, LEDGER_HEADER)
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
     cells = [
         _terse(cell)
         for cell in (stamp, _current_task_id() or "-", unit, tier, model, reason, outcome)
     ]
-    with path.open("a", encoding="utf-8") as handle:
-        # Windows emulates O_APPEND with a seek to the end before each
-        # write, so two rows written at once (the sub-agents of one
-        # run) overwrote each other there; the lock on the ledger makes
-        # the append one step everywhere.  Held for one line only.
-        lock_exclusive(handle)
-        try:
+    try:
+        # Created whole and never rewritten: two first writers that both saw
+        # no ledger cannot truncate each other's rows with the header.
+        seed_file_atomically(path, LEDGER_HEADER)
+        # Opened for reading too, so a named pipe put at the path opens at
+        # once instead of waiting forever for a reader; anything that is not
+        # a regular file is refused before a byte is written.  No Python
+        # opener: its return of the bare descriptor is a point where a Stop
+        # would leak it, while ``open`` takes the descriptor in one C call.
+        with open(path, "a+", encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return f"Error: {path} is not a regular file; the row was not logged."
+            # Windows emulates O_APPEND with a seek to the end before each
+            # write, so two rows written at once (the sub-agents of one run)
+            # overwrote each other there; the lock on the ledger makes the
+            # append one step everywhere.  It is the lock sync_kiss_notes
+            # merges under, with its deadline, and closing the file releases
+            # it: the buffered row is flushed while it is still held.
+            lock_note(handle)
             handle.write("| " + " | ".join(cells) + " |\n")
-            handle.flush()
-        finally:
-            unlock(handle)
+    except (OSError, SyncError) as exc:
+        return f"Error: cannot append to {path}: {exc}"
     return f"logged to {path}"
 
 

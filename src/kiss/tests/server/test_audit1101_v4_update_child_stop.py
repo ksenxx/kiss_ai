@@ -9,7 +9,7 @@ The Task Info line's update is a ``/ask`` child
 thread.  The child's thread used to be bound to the parent task's very
 own stop event, so the registry state the printer bridge created for
 the child carried that same object: a Stop on the child's nested tab
-(``AgentServer._stop_task`` resolves the viewer tab to the child's
+(``AgentServer._signal_stop`` resolves the viewer tab to the child's
 state and sets its event) cancelled the parent task too.  A
 ``run_parallel`` child has an event of its own
 (``test_subagent_only_stop_and_inject.py``); so has the update child
@@ -20,103 +20,82 @@ child under the server's printer (which registers the child's state
 and streams its model calls) against a local OpenAI-compatible endpoint
 whose streamed reply is always one more ``task_context`` call, the real
 agent-state registry, the real subscriber mapping and the production
-``AgentServer._stop_task``.
+``AgentServer._signal_stop``.
 """
 
 from __future__ import annotations
 
-import json
+import sys
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
+
+import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _add_task
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.server.task_update import TaskUpdateRunner
-from kiss.tests.agents.sorcar.local_model_server import MODEL
+from kiss.tests.agents.sorcar.local_model_server import (
+    MODEL,
+    StreamingHandler,
+    serve,
+    tool_call_body,
+)
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.conftest import stop_task
 
 #: Longest the child may outlive the Stop click: one in-flight model
 #: call to the local endpoint plus the cooperative check after it.
 STOP_DEADLINE_S = 15.0
 
 
-class _ForeverTaskContextModel(BaseHTTPRequestHandler):
-    """An OpenAI-compatible streaming endpoint whose every reply calls ``task_context``.
-
-    The child calls the tool on every step until something stops it.
-    ``calls`` counts the requests served; one subclass per test keeps
-    the counters apart.
-    """
-
-    calls = 0
-    task_id = ""
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        pass
-
-    def do_POST(self) -> None:  # noqa: N802
-        self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
-        type(self).calls += 1
-        call = {
-            "index": 0, "id": f"call-{type(self).calls}", "type": "function",
-            "function": {
-                "name": "task_context",
-                "arguments": json.dumps({"task_id": type(self).task_id}),
-            },
-        }
-        base = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": MODEL}
-        chunks = [
-            {**base, "choices": [{
-                "index": 0, "delta": {"role": "assistant", "tool_calls": [call]},
-                "finish_reason": None,
-            }]},
-            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
-            {**base, "choices": [], "usage": {
-                "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2,
-            }},
-        ]
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        for chunk in chunks:
-            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
-
-
 @contextmanager
 def _serve_forever_task_context(
-    task_id: str,
-) -> Iterator[tuple[str, type[_ForeverTaskContextModel]]]:
-    """Serve :class:`_ForeverTaskContextModel` for *task_id* on a local port."""
-    handler = cast(
-        type[_ForeverTaskContextModel],
-        type("Handler", (_ForeverTaskContextModel,), {"calls": 0, "task_id": task_id}),
-    )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1", handler
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=30)
+    task_id: str, parent_stop: threading.Event, runner: TaskUpdateRunner,
+) -> Iterator[tuple[str, list[dict[str, Any]]]]:
+    """Serve a local model whose every reply calls ``task_context`` for *task_id*.
+
+    The child calls the tool on every step until something stops it;
+    the yielded list fills with one entry per request served.  On the
+    way out (a failed assertion included) the parent's Stop is set and
+    the update run is waited for before the endpoint goes away, so no
+    update outlives the test.
+    """
+    body = tool_call_body("task_context", {"task_id": task_id}, prompt_tokens=1)
+    with serve([body], StreamingHandler) as (url, requests):
+        try:
+            yield url, requests
+        finally:
+            parent_stop.set()
+            assert wait_for(lambda: not _running(runner, task_id), STOP_DEADLINE_S), (
+                "the update run outlived the test"
+            )
 
 
-def _wait_until(predicate: Any, timeout: float) -> None:
-    """Block until *predicate* is true (polling), or fail after *timeout*."""
-    deadline = time.time() + timeout
-    while not predicate():
-        if time.time() > deadline:
-            raise AssertionError("condition not met in time")
-        time.sleep(0.01)
+def _running(runner: TaskUpdateRunner, task_id: str) -> bool:
+    """Return whether *task_id*'s update run is in flight (a read that starts none)."""
+    upd = runner.kept(task_id)
+    return upd is not None and upd.running
+
+
+def _in_child_wait(thread: threading.Thread, event: threading.Event) -> bool:
+    """Return whether *thread* is blocked inside ``wait`` of the child's stop *event*.
+
+    The frame looked for is the base ``threading.Event.wait`` of *event*
+    (a slice of its own wait), entered only after the outer wait checked
+    the flags, not the outer ``wait`` that may not have checked yet.
+    """
+    frame = sys._current_frames().get(thread.ident or 0)
+    while frame is not None:
+        if frame.f_code is threading.Event.wait.__code__ and frame.f_locals.get("self") is event:
+            return True
+        frame = frame.f_back
+    return False
 
 
 def _child_state_of(task_id: str) -> agent_state.AgentState | None:
@@ -166,6 +145,7 @@ def _running_parent(
     return parent, task_id, parent_stop, state
 
 
+@pytest.mark.usefixtures("history_db")
 def test_stop_on_the_update_childs_tab_leaves_the_parent_running(tmp_path: Path) -> None:
     """Stop pressed on the child's nested tab: the child ends, the parent's event stays clear."""
     server = AgentServer()
@@ -175,13 +155,13 @@ def test_stop_on_the_update_childs_tab_leaves_the_parent_running(tmp_path: Path)
     parent, task_id, parent_stop, state = _running_parent(tmp_path, tab_id, server)
     runner = TaskUpdateRunner()
     try:
-        with _serve_forever_task_context(task_id) as (url, model):
+        with _serve_forever_task_context(task_id, parent_stop, runner) as (url, requests):
             parent.model_name = MODEL
             parent.model_config = {"base_url": url, "api_key": "local"}
             assert runner.poll(task_id, parent, force=True).running
             # The child is registered and well into its loop before the click.
-            _wait_until(lambda: model.calls >= 3, timeout=STOP_DEADLINE_S)
-            _wait_until(lambda: _child_state_of(task_id) is not None, timeout=STOP_DEADLINE_S)
+            assert wait_for(lambda: len(requests) >= 3, STOP_DEADLINE_S)
+            assert wait_for(lambda: _child_state_of(task_id) is not None, STOP_DEADLINE_S)
             child = _child_state_of(task_id)
             assert child is not None
             assert child.stop_event is not None
@@ -190,20 +170,16 @@ def test_stop_on_the_update_childs_tab_leaves_the_parent_running(tmp_path: Path)
             viewer = f"{tab_id}__sub_{child.task_id}"
             server.printer.subscribe_tab(child.task_id, viewer)
 
-            server._stop_task(viewer)
+            stop_task(server, viewer)
 
             acks = [e for e in events if e["type"] == "stop_ack"]
             assert [(a["tabId"], a["accepted"]) for a in acks] == [(viewer, True)]
             assert not parent_stop.is_set(), "stopping the child cancelled the parent"
             assert child.stop_event is not parent_stop, "the child must own its stop event"
-            _wait_until(
-                lambda: not runner.poll(task_id, parent).running,
-                timeout=STOP_DEADLINE_S,
-            )
-            served = model.calls
-            time.sleep(0.3)
-            assert model.calls == served, "the stopped child kept calling the model"
-            upd = runner.poll(task_id, parent)
+            assert wait_for(lambda: not _running(runner, task_id), STOP_DEADLINE_S)
+            served = len(requests)
+            upd = runner.kept(task_id)
+            assert upd is not None
             assert upd.error == "The task was stopped before this update finished."
             assert upd.text == ""
             # The parent is untouched: still registered, active, not stopped.
@@ -212,10 +188,14 @@ def test_stop_on_the_update_childs_tab_leaves_the_parent_running(tmp_path: Path)
             assert state.is_task_active
             # The child's state is gone with its run.
             assert _child_state_of(task_id) is None
+        # The server's teardown joined every handler it accepted: none
+        # recorded a request after the run ended.
+        assert len(requests) == served, "the stopped child kept calling the model"
     finally:
         agent_state.unregister(task_id, state)
 
 
+@pytest.mark.usefixtures("history_db")
 def test_stop_on_the_parent_tab_still_reaches_the_update_child(tmp_path: Path) -> None:
     """The child's own event observes the parent's: a parent Stop still ends the child.
 
@@ -231,12 +211,12 @@ def test_stop_on_the_parent_tab_still_reaches_the_update_child(tmp_path: Path) -
     parent, task_id, parent_stop, state = _running_parent(tmp_path, tab_id, server)
     runner = TaskUpdateRunner()
     try:
-        with _serve_forever_task_context(task_id) as (url, model):
+        with _serve_forever_task_context(task_id, parent_stop, runner) as (url, requests):
             parent.model_name = MODEL
             parent.model_config = {"base_url": url, "api_key": "local"}
             assert runner.poll(task_id, parent, force=True).running
-            _wait_until(lambda: model.calls >= 3, timeout=STOP_DEADLINE_S)
-            _wait_until(lambda: _child_state_of(task_id) is not None, timeout=STOP_DEADLINE_S)
+            assert wait_for(lambda: len(requests) >= 3, STOP_DEADLINE_S)
+            assert wait_for(lambda: _child_state_of(task_id) is not None, STOP_DEADLINE_S)
             child = _child_state_of(task_id)
             assert child is not None and child.stop_event is not None
             child_event = child.stop_event
@@ -249,24 +229,30 @@ def test_stop_on_the_parent_tab_still_reaches_the_update_child(tmp_path: Path) -
                 daemon=True,
             )
             waiter.start()
-            assert not child_event.wait(0.2)
+            try:
+                assert not child_event.wait(0.2)
+                # The Stop arrives while the waiter is blocked in the event's wait.
+                assert wait_for(lambda: _in_child_wait(waiter, child_event), STOP_DEADLINE_S)
 
-            server._stop_task(tab_id)
+                stop_task(server, tab_id)
 
-            assert parent_stop.is_set()
-            assert child_event.is_set()
-            waiter.join(timeout=STOP_DEADLINE_S)
+                assert parent_stop.is_set()
+                assert child_event.is_set()
+            finally:
+                # Joined on a failure too: the waiter must not outlive the test.
+                parent_stop.set()
+                waiter.join(timeout=STOP_DEADLINE_S)
+            assert not waiter.is_alive()
             assert waiter_result == [True]
-            _wait_until(
-                lambda: not runner.poll(task_id, parent).running,
-                timeout=STOP_DEADLINE_S,
-            )
-            served = model.calls
-            time.sleep(0.3)
-            assert model.calls == served, "the stopped child kept calling the model"
-            upd = runner.poll(task_id, parent)
+            assert wait_for(lambda: not _running(runner, task_id), STOP_DEADLINE_S)
+            served = len(requests)
+            upd = runner.kept(task_id)
+            assert upd is not None
             assert upd.error == "The task was stopped before this update finished."
             acks = [e for e in events if e["type"] == "stop_ack"]
             assert [(a["tabId"], a["accepted"]) for a in acks] == [(tab_id, True)]
+        # The server's teardown joined every handler it accepted: none
+        # recorded a request after the run ended.
+        assert len(requests) == served, "the stopped child kept calling the model"
     finally:
         agent_state.unregister(task_id, state)

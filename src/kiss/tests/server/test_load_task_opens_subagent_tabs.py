@@ -38,83 +38,54 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
-import threading
 
 import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
-from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    make_recording_server,
+    redirect_persistence,
+    restore_persistence,
+)
 
 
 def _make_server() -> tuple[AgentServer, list[dict]]:
-    """Create a AgentServer whose broadcasts go into an in-memory list."""
-    server = AgentServer()
+    """Create a AgentServer whose broadcasts go into an in-memory list.
+
+    Waits for the constructor's orphan sweep so it cannot race the
+    rows a test seeds afterwards.
+    """
+    server, events, _ = make_recording_server(persist=False)
     thread = server._orphan_sweep_thread
     if thread is not None:
         thread.join(timeout=30)
         assert not thread.is_alive(), "orphan sweep did not finish"
-    events: list[dict] = []
-    lock = threading.Lock()
-
-    real_broadcast = JsonPrinter.broadcast
-
-    def capture(event: dict) -> None:
-        ev = server.printer._inject_task_id(event)
-        with server.printer._lock:
-            server.printer._record_event(ev)
-        with lock:
-            events.append(ev)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    _ = real_broadcast
     return server, events
 
 
-def _seed_parent(chat_id: str, description: str = "parent task") -> str:
-    """Insert a parent ``task_history`` row + one persisted event."""
-    task_id, _ = th._add_task(description, chat_id=chat_id)
-    th._append_chat_event(
-        {"type": "text_delta", "text": "parent-event"},
-        task_id=task_id,
-    )
-    th._save_task_extra(
-        {
-            "model": "test-model",
-            "work_dir": "/tmp",
-            "version": "test",
-            "tokens": 0,
-            "cost": 0.0,
-            "is_parallel": True,
-            "is_worktree": False,
-        },
-        task_id=task_id,
-    )
-    return task_id
-
-
-def _seed_subagent(
-    *, parent_task_id: str, chat_id: str, description: str, event_text: str,
+def _seed_task(
+    chat_id: str, *, parent_task_id: str = "",
+    description: str = "parent task", event_text: str = "parent-event",
 ) -> str:
-    """Insert a sub-agent ``task_history`` row + one persisted event."""
+    """Insert a ``task_history`` row + one persisted event.
+
+    Without *parent_task_id* the row is a parallel parent task; with it,
+    a sub-agent of that parent.
+    """
     task_id, _ = th._add_task(description, chat_id=chat_id)
-    th._append_chat_event(
-        {"type": "text_delta", "text": event_text},
-        task_id=task_id,
-    )
-    th._save_task_extra(
-        {
-            "model": "test-model",
-            "work_dir": "/tmp",
-            "version": "test",
-            "tokens": 0,
-            "cost": 0.0,
-            "is_parallel": False,
-            "is_worktree": False,
-            "subagent": {"parent_task_id": parent_task_id},
-        },
-        task_id=task_id,
-    )
+    th._append_chat_event({"type": "text_delta", "text": event_text}, task_id=task_id)
+    extra: dict = {
+        "model": "test-model",
+        "work_dir": "/tmp",
+        "version": "test",
+        "tokens": 0,
+        "cost": 0.0,
+        "is_parallel": not parent_task_id,
+        "is_worktree": False,
+    }
+    if parent_task_id:
+        extra["subagent"] = {"parent_task_id": parent_task_id}
+    th._save_task_extra(extra, task_id=task_id)
     return task_id
 
 
@@ -136,8 +107,8 @@ class TestLoadParentOpensSubagentTabs:
 
     def _seed_running(self, parent_task_id: str, chat_id: str, description: str, text: str) -> str:
         """Insert a sub-agent row of *parent_task_id* whose task is running."""
-        task_id = _seed_subagent(
-            parent_task_id=parent_task_id, chat_id=chat_id,
+        task_id = _seed_task(
+            chat_id, parent_task_id=parent_task_id,
             description=description, event_text=text,
         )
         state = agent_state.AgentState(
@@ -152,7 +123,7 @@ class TestLoadParentOpensSubagentTabs:
         self,
     ) -> None:
         chat_id = "chat-parent-multi"
-        parent_id = _seed_parent(chat_id)
+        parent_id = _seed_task(chat_id)
         sub_ids = [
             self._seed_running(
                 parent_id, chat_id, f"Sub-task {i}: do work {i}", f"subagent-{i}-event",
@@ -186,7 +157,6 @@ class TestLoadParentOpensSubagentTabs:
             assert op["isSubagentTab"] is True
             assert not {"isDone", "reopened", "closedHistory", "incarnation"} & op.keys()
             assert op["description"].startswith(f"Sub-task {i}")
-            assert op["taskIndex"] == i
             assert op["parent_tab_id"] == parent_tab_id
         assert not [e for e in events if e.get("type") == "subagentDone"]
 
@@ -212,6 +182,10 @@ class TestLoadParentOpensSubagentTabs:
             server._replay_session(
                 chat_id=chat_id, tab_id=expected_sub_tab_ids[i], task_id=sub_id,
             )
+            # The fetch announces the tab as the walk did: a page titles
+            # the tab from each announcement, and a number that only the
+            # walk sent left the title on the click that fetched this.
+            assert [e for e in events if e.get("type") == "openSubagentTab"] == [opens[i]]
             fetched = [e for e in events if e.get("type") == "task_events"]
             assert len(fetched) == 1
             assert fetched[0]["tabId"] == expected_sub_tab_ids[i]
@@ -230,10 +204,10 @@ class TestLoadParentOpensSubagentTabs:
         nothing to the tab.
         """
         chat_id = "chat-parent-finished"
-        parent_id = _seed_parent(chat_id)
+        parent_id = _seed_task(chat_id)
         sub_ids = [
-            _seed_subagent(
-                parent_task_id=parent_id, chat_id=chat_id,
+            _seed_task(
+                chat_id, parent_task_id=parent_id,
                 description=f"Sub-task {i}", event_text=f"sub-{i}-event",
             )
             for i in range(2)
@@ -267,9 +241,9 @@ class TestLoadParentOpensSubagentTabs:
     def test_running_grandchild_of_a_finished_child_opens_under_the_parent_tab(self) -> None:
         """A sub-agent that outlived its parent hangs below the nearest tab that is open."""
         chat_id = "chat-parent-orphan"
-        parent_id = _seed_parent(chat_id)
-        child = _seed_subagent(
-            parent_task_id=parent_id, chat_id=chat_id,
+        parent_id = _seed_task(chat_id)
+        child = _seed_task(
+            chat_id, parent_task_id=parent_id,
             description="finished child", event_text="child-event",
         )
         grand = self._seed_running(child, chat_id, "running grandchild", "grand-event")
@@ -303,7 +277,7 @@ class TestLoadParentOpensSubagentTabs:
         sending about fifty megabytes per viewer for some twelve seconds.
         """
         chat_id = "chat-wide-fan-out"
-        parent_id = _seed_parent(chat_id)
+        parent_id = _seed_task(chat_id)
         big = "x" * 20_000
         for i in range(90):
             self._seed_running(parent_id, chat_id, f"sub {i}", big)
@@ -322,7 +296,7 @@ class TestLoadParentOpensSubagentTabs:
         self,
     ) -> None:
         chat_id = "chat-parent-no-subs"
-        parent_id = _seed_parent(chat_id)
+        parent_id = _seed_task(chat_id)
         server, events = _make_server()
 
         server._replay_session(
@@ -342,7 +316,7 @@ class TestLoadParentOpensSubagentTabs:
         recursively spawn its siblings: only the named tab is announced.
         """
         chat_id = "chat-parent-sib"
-        parent_id = _seed_parent(chat_id)
+        parent_id = _seed_task(chat_id)
         sub_a = self._seed_running(parent_id, chat_id, "Sub-task A", "sub-a-event")
         self._seed_running(parent_id, chat_id, "Sub-task B", "sub-b-event")
         server, events = _make_server()
@@ -363,7 +337,7 @@ class TestLoadParentOpensSubagentTabs:
         of stacking duplicates.
         """
         chat_id = "chat-parent-reload"
-        parent_id = _seed_parent(chat_id)
+        parent_id = _seed_task(chat_id)
         sub_ids = [
             self._seed_running(parent_id, chat_id, f"Sub-task {i}", f"sub-{i}-event")
             for i in range(2)

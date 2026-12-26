@@ -29,12 +29,11 @@ No mocks or patches.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
-import os
 import sys
 import threading
-import time
 from collections.abc import Callable, Iterator
 from types import FrameType
 from typing import Any
@@ -47,17 +46,17 @@ from kiss.agents.sorcar.merge_conflict_resolver import run_merge_sea
 from kiss.agents.sorcar.persistence import _add_task
 from kiss.core.models import model_info
 from kiss.core.models.model_info import get_available_models
-from kiss.server import agent_state
-from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
-from kiss.server.task_update import run_task_update_sea
+from kiss.server.task_update import _run_update_child, run_task_update_sea
 from kiss.tests.conftest import clear_classification_cache, executor_of
 from kiss.tests.server.conftest import clear_tab_states
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
+    CapturePrinter,
     IsolatedKissHome,
     StandInModelServer,
     finish_response,
+    join_task_threads,
     tool_call_response,
 )
 
@@ -70,18 +69,6 @@ _NO_ENDPOINT_MODEL = "audit1005-model-without-an-endpoint"
 # A model only the registry knows: it runs nowhere but at its entry's endpoint.
 _OWN_ENDPOINT_MODEL = "audit1005-model-with-its-own-endpoint"
 _SWITCH_TASK = "switch the model, then finish"
-
-
-class _CapturePrinter(JsonPrinter):
-    """Real printer recording every broadcast."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, Any]] = []
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        self.events.append(dict(event))
-        super().broadcast(event)
 
 
 def _verdict(request: dict[str, Any]) -> dict[str, Any]:
@@ -207,57 +194,65 @@ def _register_the_model_without_an_endpoint(home: IsolatedKissHome) -> None:
     }}))
 
 
-@pytest.fixture
-def home() -> Iterator[IsolatedKissHome]:
-    """Isolated ``KISS_HOME`` with the LLM classifier enabled."""
-    if STANDIN_MODEL not in get_available_models():
-        pytest.skip(f"{STANDIN_MODEL} is not configured in this environment")
-    saved = os.environ.get(_DISABLE_ENV)
-    os.environ[_DISABLE_ENV] = "0"
-    isolated = IsolatedKissHome("kiss-audit1005-classifier-")
-    isolated.write_config(classify_with_decisions=False)
-    # ``USER_MY_MODELS_PATH`` is bound at import time, so the isolated
-    # home's file must be pointed at explicitly (as
-    # ``test_settings_custom_models.py`` does) or the entry would land
-    # in the developer's real ``~/.kiss/MY_MODELS.json``.
-    saved_my_models = model_info.USER_MY_MODELS_PATH
-    model_info.USER_MY_MODELS_PATH = isolated.kiss_home / "MY_MODELS.json"
-    clear_classification_cache()
-    clear_tab_states(_TAB)
+@contextlib.contextmanager
+def model_home(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, tab: str, *, classifier: bool,
+    **config: Any,
+) -> Iterator[IsolatedKissHome]:
+    """An isolated ``KISS_HOME`` whose ``MY_MODELS.json`` is private, for runs in *tab*.
+
+    *classifier* turns the LLM task classifier on or off; *config* are
+    the keyword arguments of ``IsolatedKissHome.write_config``.
+    """
+    # monkeypatch restores the environment and the registry path even when
+    # a later set-up step raises.
+    monkeypatch.setenv(_DISABLE_ENV, "0" if classifier else "1")
+    isolated = IsolatedKissHome(prefix)
     try:
+        isolated.write_config(**config)
+        # ``USER_MY_MODELS_PATH`` is bound at import time, so the isolated
+        # home's file must be pointed at explicitly (as
+        # ``test_settings_custom_models.py`` does) or the entry would land
+        # in the developer's real ``~/.kiss/MY_MODELS.json``.
+        monkeypatch.setattr(
+            model_info, "USER_MY_MODELS_PATH", isolated.kiss_home / "MY_MODELS.json",
+        )
+        clear_classification_cache()
+        clear_tab_states(tab)
         yield isolated
     finally:
-        clear_tab_states(_TAB)
+        clear_tab_states(tab)
         clear_classification_cache()
-        model_info.USER_MY_MODELS_PATH = saved_my_models
-        if saved is None:
-            os.environ.pop(_DISABLE_ENV, None)
-        else:
-            os.environ[_DISABLE_ENV] = saved
         isolated.cleanup()
 
 
-def _wait_idle() -> None:
-    deadline = time.time() + _WAIT_S
-    while time.time() < deadline:
-        with agent_state.STATE_LOCK:
-            st = agent_state.find_by_tab(_TAB)
-            thread = st.task_thread if st is not None else None
-        if thread is None:
-            return
-        thread.join(timeout=max(0.0, deadline - time.time()))
-    raise AssertionError("tab never went idle")
+@pytest.fixture
+def home(monkeypatch: pytest.MonkeyPatch) -> Iterator[IsolatedKissHome]:
+    """Isolated ``KISS_HOME`` with the LLM classifier enabled."""
+    if STANDIN_MODEL not in get_available_models():
+        pytest.skip(f"{STANDIN_MODEL} is not configured in this environment")
+    with model_home(
+        monkeypatch, "kiss-audit1005-classifier-", _TAB, classifier=True,
+        classify_with_decisions=False,
+    ) as isolated:
+        yield isolated
+
+
+def wait_idle() -> None:
+    """Join the run's task thread; one that outlives the bound fails the test."""
+    stragglers = join_task_threads(_WAIT_S)
+    assert not stragglers, f"task threads still alive after {_WAIT_S}s: {stragglers}"
 
 
 def _run_task(
     home: IsolatedKissHome, prompt: str, model_config: dict[str, Any] | None = None,
     **fields: Any,
-) -> _CapturePrinter:
+) -> CapturePrinter:
     """Run *prompt* on :data:`STANDIN_MODEL` through a real ``AgentServer``; return its printer.
 
     *fields* are further wire fields of the ``run`` command.
     """
-    printer = _CapturePrinter()
+    printer = CapturePrinter()
     AgentServer(printer=printer)._cmd_run({
         "type": "run",
         "tabId": _TAB,
@@ -271,7 +266,7 @@ def _run_task(
         "classifyTasks": True,
         **fields,
     })
-    _wait_idle()
+    wait_idle()
     return printer
 
 
@@ -289,12 +284,10 @@ def test_classifier_uses_the_custom_models_endpoint(home: IsolatedKissHome) -> N
         }
         printer = _run_task(home, "classify me against my own endpoint")
         # The real agent ran and finished with the stand-in's summary.
-        results = [e for e in printer.events if e.get("type") == "result"]
+        results = printer.events_of_type("result")
         assert len(results) == 1 and _SUMMARY in str(results[0].get("text")), results
-        assert any(
-            e.get("type") == "status" and e.get("running") is False
-            for e in printer.events
-        ), printer.events
+        statuses = printer.events_of_type("status")
+        assert any(e.get("running") is False for e in statuses), statuses
         # Exactly two requests reached the custom endpoint, both for the
         # run's model: the classifier's structured-output call first,
         # then the agent's tool-loop call.
@@ -335,7 +328,7 @@ def test_a_registry_edit_while_classifying_leaves_the_run_its_launch_endpoint(
                 STANDIN_MODEL, endpoint=endpoint.server.url, api_key="kiss-test-key",
             ) is None
         printer = _run_task(home, "switch the model, then finish")
-        results = [e for e in printer.events if e.get("type") == "result"]
+        results = printer.events_of_type("result")
         assert len(results) == 1 and _SUMMARY in str(results[0].get("text")), results
         # The edit happened inside the launch: after the classifier's request, before the run's.
         assert (model_info.custom_model_config(STANDIN_MODEL) is not None) is switched
@@ -520,10 +513,14 @@ def test_the_merge_resolver_takes_its_parents_word_for_the_endpoint_it_inherited
 def _switch_as_the_update_child_is_built(
     set_model: Callable[[str], str], frame: FrameType, event: str, arg: Any,
 ) -> None:
-    """Profile hook: the parent's ``set_model`` runs as ``run_task_update_sea`` builds its child."""
+    """Profile hook: the parent's ``set_model`` runs as ``run_task_update_sea`` builds its child.
+
+    The child is built by ``_run_update_child``, which ``run_task_update_sea`` calls once
+    the files of the task's user are known to be open.
+    """
     if (
         event == "call" and frame.f_code is ChatSorcarAgent.__init__.__code__
-        and frame.f_back is not None and frame.f_back.f_code is run_task_update_sea.__code__
+        and frame.f_back is not None and frame.f_back.f_code is _run_update_child.__code__
     ):
         sys.setprofile(None)
         set_model(STANDIN_MODEL)

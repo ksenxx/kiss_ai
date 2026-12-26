@@ -19,7 +19,6 @@ These integration tests use real on-disk git repos (no mocks).
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -27,37 +26,8 @@ import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import _git
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import is_root, posix_only
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True,
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
 
 
 def _kiss_branches(repo: Path) -> list[str]:
@@ -81,7 +51,7 @@ class TestUnreadableDirtyFile:
         and cleans up the partially-created worktree and branch.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             secret = repo / "unreadable.txt"
             secret.write_text("secret\n")
             secret.chmod(0o000)

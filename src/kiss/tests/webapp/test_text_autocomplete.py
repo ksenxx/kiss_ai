@@ -32,13 +32,18 @@ picture:
 * the layer follows a box the page moves with no scroll and no resize
   (a row put over it, a row that grows under the pointer);
 * while the box is scrolled out of view the layer is gone and the keys
-  are the box's own again, and the layer is gone for good once the box
-  has left the page.
+  are the box's own again; it stays where the box was when the list
+  around the box is not displayed any more, is closed at once (no
+  press, no key) when that list leaves by the page's helper, and is
+  gone for good once the box has left the page;
+* the layer comes and leaves by a fade (``window.KissPresence``): it
+  says "hidden" at once, a picture of it (its list of addresses
+  included) fades where it left, also while the layer comes to the
+  next box, and nothing fades where motion is unwanted.
 """
 
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +52,8 @@ from playwright.sync_api import Page, sync_playwright
 
 from kiss.agents.sorcar import persistence
 from kiss.tests.conftest import goto_retrying_network_change
-from kiss.tests.webapp.test_codex_task_panel_style import _start_live_server
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
+from kiss.tests.webapp.test_history_filter_menu import PHONE_UA
 
 _TASK = "Refactor the session manager so every reconnect replays the pending events"
 _TYPED = "Refactor the sess"
@@ -55,7 +61,10 @@ _TYPED = "Refactor the sess"
 # Where the box `sel` is, where the copy of its text puts the ghost
 # text, where a div with the box's text layout puts the text after the
 # typed one (the usual way to find a caret), and where the button and
-# the list are.
+# the list are.  The layer is the one that is not leaving: a picture it
+# left at an earlier box fades for a moment yet, and stands before the
+# layer in the page once the page has added something behind it (as
+# _ADD_BOXES_JS does, within that moment on a fast machine).
 _MEASURE_JS = r"""
 (sel) => {
   const box = document.querySelector(sel);
@@ -64,7 +73,7 @@ _MEASURE_JS = r"""
     return {left: r.left, top: r.top, right: r.right, bottom: r.bottom,
             width: r.width, height: r.height};
   };
-  const layer = document.querySelector('.kiss-ta-layer');
+  const layer = document.querySelector('.kiss-ta-layer:not([data-leaving])');
   const ghost = layer.querySelector('.ghost-text');
   const button = layer.querySelector('.kiss-ta-btn');
   const list = layer.querySelector('.kiss-ta-list');
@@ -204,6 +213,202 @@ _ADD_ROW_JS = """
 }
 """
 
+# The frames in which the layer was not over the box `sel` while a script
+# glided the box to the place a taller row gave it (a transform, which
+# tells of nothing: no event, no change of the page), in a list that
+# keeps an animation long over in effect: how far off it was in each.
+# A frame is read in a task of its own, when its callbacks have all run.
+_GLIDE_JS = """
+async (sel) => {
+  const box = document.querySelector(sel);
+  const layer = document.querySelector('.kiss-ta-layer');
+  const row = document.getElementById('e2e-row');
+  const kept = box.parentElement.animate({opacity: [1, 1]}, {duration: 1, fill: 'forwards'});
+  await kept.finished;
+  row.style.height = '80px';
+  const glide = box.animate({transform: ['translateY(-40px)', 'none']}, {duration: 300});
+  const off = [];
+  while (glide.playState === 'running') {
+    await new Promise(requestAnimationFrame);
+    await new Promise(setTimeout);
+    const gap = layer.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    if (Math.abs(gap) > 0.5) off.push(gap);
+  }
+  kept.cancel();
+  row.style.height = '';
+  return off;
+}
+"""
+
+# How many frames are asked for in half a second after the page changed
+# next to the box `sel`: with nothing else going on, and while an
+# animation that never ends runs on what holds the box and moves nothing
+# (the app's backdrop drifts so for as long as a task runs).
+_ENDLESS_JS = """
+async (sel) => {
+  const box = document.querySelector(sel);
+  const row = document.getElementById('e2e-row');
+  const ask = window.requestAnimationFrame;
+  let asked = 0;
+  window.requestAnimationFrame = callback => {
+    asked += 1;
+    return ask.call(window, callback);
+  };
+  const counts = [];
+  for (const endless of [false, true]) {
+    const drift = box.parentElement.animate(
+      {opacity: [1, 0.99]}, {duration: 1000, iterations: endless ? Infinity : 1});
+    if (!endless) drift.finish();
+    asked = 0;
+    row.dataset.e2e = String(endless);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    counts.push(asked);
+    drift.cancel();
+  }
+  window.requestAnimationFrame = ask;
+  delete row.dataset.e2e;
+  return counts;
+}
+"""
+
+# What is drawn of the layer (the layer, or the picture it left) in each
+# of the `frames` frames after the box `sel` took or lost the keyboard
+# (`act`: 'focus' or 'blur'): its opacity, null where nothing is, and how
+# many lists of addresses; and whether the layer and its list said
+# "hidden" in the instant of the act.
+_FADE_JS = """
+([sel, act, frames]) => new Promise(resolve => {
+  const layer = document.querySelector('.kiss-ta-layer');
+  const drawn = el => el.getClientRects().length > 0;
+  const seen = [];
+  const lists = [];
+  const look = () => {
+    const shown = Array.from(document.querySelectorAll('.kiss-ta-layer')).find(drawn);
+    seen.push(shown ? Number(getComputedStyle(shown).opacity) : null);
+    lists.push(Array.from(document.querySelectorAll('.kiss-ta-list')).filter(drawn).length);
+    if (seen.length < frames) requestAnimationFrame(look);
+    else resolve({seen, lists, hidden, listHidden});
+  };
+  document.querySelector(sel)[act]();
+  const hidden = layer.hidden;
+  const listHidden = layer.querySelector('.kiss-ta-list').hidden;
+  requestAnimationFrame(look);
+})
+"""
+
+# The keyboard goes from the served box to the box `sel`: where every
+# layer or picture of one that is drawn stands in each of the `frames`
+# frames after, how opaque it is and whether it is closed off, in the
+# order the page finds them; where the two boxes are; and what the
+# picture says of itself.
+_MOVE_JS = """
+([sel, frames]) => new Promise(resolve => {
+  const left = el => Math.round(el.getBoundingClientRect().left);
+  const seen = [];
+  const look = () => {
+    seen.push(Array.from(document.querySelectorAll('.kiss-ta-layer'))
+      .filter(el => el.getClientRects().length > 0)
+      .map(el => [left(el), Number(getComputedStyle(el).opacity), el.inert]));
+    if (seen.length < frames) requestAnimationFrame(look);
+    else resolve({seen, from, to, picture});
+  };
+  const from = left(document.activeElement);
+  document.querySelector(sel).focus();
+  const to = left(document.activeElement);
+  const copy = document.querySelector('.kiss-ta-layer[data-leaving]');
+  const picture = copy && {
+    aria: copy.getAttribute('aria-hidden'),
+    ids: copy.querySelectorAll('[id], [name]').length + copy.id.length,
+  };
+  requestAnimationFrame(look);
+})
+"""
+
+# The served box of the list that scrolls goes under the list's edge in
+# one step and then, the fade of what the layer shows held, far beyond
+# it while it is locked and unlocked (which repaints the layer): how
+# many fades run on what is drawn of the layer (the layer, or the
+# picture it left), and how far that went on with the box after each.
+# A picture the layer left at an earlier box has faded before.
+_AWAY_JS = """
+async () => {
+  const frame = () => new Promise(requestAnimationFrame);
+  const scroller = document.getElementById('e2e-scroller');
+  const box = document.getElementById('e2e-name');
+  const layer = document.querySelector('.kiss-ta-layer');
+  const drawn = () => Array.from(document.querySelectorAll('.kiss-ta-layer'))
+    .find(el => el.getClientRects().length > 0);
+  const top = () => drawn().getBoundingClientRect().top;
+  while (document.querySelector('.kiss-ta-layer[data-leaving]')) await frame();
+  const from = top();
+  let rode = 0;
+  scroller.scrollTop = 60;
+  while (!layer.classList.contains('kiss-ta-away')) {
+    await frame();
+    rode = Math.max(rode, Math.abs(top() - from));
+  }
+  const fades = drawn().getAnimations();
+  fades.forEach(fade => fade.pause());
+  const left = top();
+  scroller.scrollTop = 300;
+  box.readOnly = true;
+  await frame();
+  await frame();
+  box.readOnly = false;
+  await frame();
+  const repainted = Math.abs(top() - left);
+  fades.forEach(fade => fade.finish());
+  return {fades: fades.length, rode: rode, repainted: repainted};
+}
+"""
+
+# The list around the served box is not displayed any more: how far what
+# is drawn of the layer went from where it stood until nothing of it was
+# drawn.  The list is displayed again then, and the box has the keyboard.
+_UNDRAWN_JS = """
+async () => {
+  const frame = () => new Promise(requestAnimationFrame);
+  const scroller = document.getElementById('e2e-scroller');
+  const drawn = () => Array.from(document.querySelectorAll('.kiss-ta-layer'))
+    .find(el => el.getClientRects().length > 0);
+  while (document.querySelector('.kiss-ta-layer[data-leaving]')) await frame();
+  const from = drawn().getBoundingClientRect().top;
+  let rode = 0;
+  scroller.style.display = 'none';
+  for (let shown = drawn(); shown; shown = drawn()) {
+    rode = Math.max(rode, Math.abs(shown.getBoundingClientRect().top - from));
+    await frame();
+  }
+  scroller.style.display = '';
+  document.getElementById('e2e-name').focus();
+  return rode;
+}
+"""
+
+# The list around the served box leaves by the page's helper, which
+# closes it off: whether the layer said "hidden" before anything else
+# could be pressed, and what a press on its button and Ctrl+Space in the
+# box made of the setting then.  The list is back then, and the box has
+# the keyboard.
+_CLOSED_OFF_JS = """
+async () => {
+  const frame = () => new Promise(requestAnimationFrame);
+  const scroller = document.getElementById('e2e-scroller');
+  const box = document.getElementById('e2e-name');
+  const layer = document.querySelector('.kiss-ta-layer');
+  window.KissPresence.leave(scroller, el => { el.hidden = true; });
+  await Promise.resolve();
+  const hidden = layer.hidden;
+  layer.querySelector('.kiss-ta-btn').click();
+  box.dispatchEvent(new KeyboardEvent('keydown', {key: ' ', ctrlKey: true, bubbles: true}));
+  const setting = localStorage.getItem('kissAutocomplete:e2e-name');
+  while (scroller.inert) await frame();
+  scroller.hidden = false;
+  box.focus();
+  return {hidden, setting};
+}
+"""
+
 # Whether the layer lies exactly over the box `sel`.
 _LAYER_OVER_BOX_JS = """
 (sel) => {
@@ -234,14 +439,6 @@ def _measure(page: Page, sel: str) -> dict[str, Any]:
     return measured
 
 
-def _overlap(a: dict[str, float], b: dict[str, float]) -> bool:
-    """Whether the boxes *a* and *b* share a point."""
-    return (
-        a["left"] < b["right"] and b["left"] < a["right"]
-        and a["top"] < b["bottom"] and b["top"] < a["bottom"]
-    )
-
-
 def _inside(inner: dict[str, float], outer: dict[str, float]) -> bool:
     """Whether the box *inner* lies inside *outer* (half a pixel of rounding)."""
     return (
@@ -253,48 +450,59 @@ def _inside(inner: dict[str, float], outer: dict[str, float]) -> bool:
 @pytest.mark.timeout(240)
 def test_text_boxes_complete_from_the_daemon_and_the_users(tmp_path: Path) -> None:
     task_id, _ = persistence._add_task(_TASK)
-    persistence._save_task_result("done", task_id=task_id)
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server, args=(tmp_path, ready, done, state), daemon=True,
-    )
-    thread.start()
     try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError("RemoteAccessServer startup failed") from startup_error
-        with sync_playwright() as p:
+        persistence._save_task_result("done", task_id=task_id)
+        with live_remote_server(tmp_path) as port, sync_playwright() as p:
             browser = p.chromium.launch(args=["--ignore-certificate-errors"])
             try:
                 page = browser.new_page(
                     ignore_https_errors=True, viewport={"width": 1400, "height": 900},
                 )
-                _open(page, state["port"])
+                _open(page, port)
                 _search_box_completes_from_the_history(page)
                 _button_turns_the_ghost_text_off(page)
                 _model_list_keeps_its_search_box(page)
                 _at_lists_the_users(page)
                 _box_of_several_lines(page)
                 _layer_follows_and_leaves_with_the_box(page)
+                _layer_comes_and_leaves_by_a_fade(page)
+                phone = browser.new_page(
+                    ignore_https_errors=True, viewport={"width": 390, "height": 844},
+                    is_mobile=True, has_touch=True, user_agent=PHONE_UA,
+                )
+                _button_leaves_a_finger_the_button_beside_it(phone, port)
             finally:
                 browser.close()
     finally:
-        done.set()
-        thread.join(timeout=30)
         persistence._delete_task(task_id)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
+
+
+# From now on, in every frame the ghost text is shown in: how opaque it
+# is drawn, since it came.
+_WATCH_GHOST_JS = """
+() => {
+  window.__ghostSeen = [];
+  const look = () => {
+    const ghost = document.querySelector('.kiss-ta-ghost .ghost-text');
+    if (ghost && ghost.textContent)
+      window.__ghostSeen.push(Number(getComputedStyle(ghost).opacity));
+    else window.__ghostSeen = [];
+    requestAnimationFrame(look);
+  };
+  requestAnimationFrame(look);
+}
+"""
 
 
 def _search_box_completes_from_the_history(page: Page) -> None:
-    """The daemon's answer is painted where the typed text ends; Tab takes it."""
+    """The daemon's answer fades in where the typed text ends; Tab takes it."""
     page.click("#history-search")
+    page.evaluate(_WATCH_GHOST_JS)
     page.keyboard.type(_TYPED)
-    page.wait_for_function(
-        "() => (document.querySelector('.kiss-ta-ghost .ghost-text') || {}).textContent"
-    )
+    page.wait_for_function("() => window.__ghostSeen.at(-1) === 1")
+    # No keystroke brings the answer: it is not there at once.
+    seen = page.evaluate("window.__ghostSeen")
+    assert seen[0] < 1 and seen == sorted(seen), seen
     shown = _measure(page, "#history-search")
     assert shown["value"] == _TYPED
     assert _TYPED + shown["ghost"] == _TASK, shown
@@ -464,6 +672,22 @@ def _layer_follows_and_leaves_with_the_box(page: Page) -> None:
     page.mouse.move(700, 700)
     page.wait_for_function(_LAYER_OVER_BOX_JS, arg="#e2e-name")
     assert _measure(page, "#e2e-name")["box"]["top"] == moved["box"]["top"]
+    # A script glides the box to its place: the layer is over it in every frame.
+    assert page.evaluate(_GLIDE_JS, "#e2e-name") == []
+    page.wait_for_function(_LAYER_OVER_BOX_JS, arg="#e2e-name")
+    # An animation that never ends is no glide: the layer does not look
+    # again in every frame (30 more in half a second) for as long as it runs.
+    at_rest, drifting = page.evaluate(_ENDLESS_JS, "#e2e-name")
+    assert drifting - at_rest < 10, (at_rest, drifting)
+    page.wait_for_function(_LAYER_OVER_BOX_JS, arg="#e2e-name")
+
+    # A box that goes under the edge of its list: what the layer showed
+    # fades where the box was last seen.  It does not ride on over the
+    # edge with the box, not for the one frame before the browser tells
+    # that the box is gone, nor when the layer is repainted meanwhile.
+    assert page.evaluate(_AWAY_JS) == {"fades": 1, "rode": 0, "repainted": 0}
+    page.evaluate("() => { document.getElementById('e2e-scroller').scrollTop = 0; }")
+    page.wait_for_function(_LAYER_OVER_BOX_JS, arg="#e2e-name")
 
     # Scrolled out of view with its list open: nothing floats over the
     # page, and Enter is the box's own (it takes no address nobody sees).
@@ -484,5 +708,73 @@ def _layer_follows_and_leaves_with_the_box(page: Page) -> None:
     page.keyboard.press("Enter")
     assert page.input_value("#e2e-name") == "bo@example.org"
 
+    # The list around the box is not displayed any more: what the layer
+    # showed fades where the box was, not at the corner of the window,
+    # where a box that is not drawn is measured.
+    assert page.evaluate(_UNDRAWN_JS) == 0
+    # The list leaves by the page's helper: the layer is closed with it,
+    # a frame before the browser takes the keyboard from the box, and
+    # takes no press and no key for a box that is on its way out.
+    assert page.evaluate(_CLOSED_OFF_JS) == {"hidden": True, "setting": None}
     page.evaluate("() => document.getElementById('e2e-name').remove()")
     page.wait_for_function(gone)
+
+
+# How many pixels of the row of the search of the chats, at the height
+# of its middle, a finger's press goes to the button that clears the
+# search and to the autocomplete button.
+_PRESS_BOXES_JS = """
+() => {
+  const box = document.getElementById('history-search').getBoundingClientRect();
+  const y = (box.top + box.bottom) / 2;
+  const found = {clear: 0, complete: 0};
+  for (let x = Math.round(box.left); x < window.innerWidth; x++) {
+    const at = document.elementFromPoint(x, y);
+    if (at && at.closest('#history-search-clear')) found.clear += 1;
+    if (at && at.closest('.kiss-ta-btn')) found.complete += 1;
+  }
+  return found;
+}
+"""
+
+
+def _button_leaves_a_finger_the_button_beside_it(page: Page, port: object) -> None:
+    """On a phone the button stands before the press box of the button at the field's end."""
+    goto_retrying_network_change(page, f"https://127.0.0.1:{port}/", wait_until="load")
+    page.wait_for_function("() => window.TextAutocomplete && window._testApi")
+    page.tap("#phone-nav [data-screen=chats]")
+    page.tap("#history-search")
+    page.keyboard.type("Ref")
+    page.wait_for_selector("#history-search-clear", state="visible")
+    page.wait_for_function("() => !document.querySelector('.kiss-ta-layer').getAnimations().length")
+    wide = page.evaluate(_PRESS_BOXES_JS)
+    # Each of the two takes a finger: 44 pixels, a pixel's rounding apart.
+    assert wide["clear"] >= 43 and wide["complete"] >= 43, wide
+
+
+def _layer_comes_and_leaves_by_a_fade(page: Page) -> None:
+    """The layer fades in with the keyboard and out without it, hidden at once for the page."""
+    came = page.evaluate(_FADE_JS, ["#history-search", "focus", 12])
+    assert not came["hidden"] and came["seen"][0] < 0.5 and came["seen"][-1] == 1, came
+    page.keyboard.type("@bo")
+    left = page.evaluate(_FADE_JS, ["#history-search", "blur", 12])
+    # Its picture is still there in the frame after it said "hidden",
+    # and so is the list of addresses that was open in it.
+    assert left["hidden"] and left["seen"][0] is not None and left["seen"][-1] is None, left
+    assert left["listHidden"] and left["lists"][0] == 1 and left["lists"][-1] == 0, left
+    # The keyboard goes on to another box: the picture fades at the box
+    # it left, closed off, and the layer comes to the next from nothing;
+    # the page finds the layer before its picture.
+    page.focus("#history-search")
+    page.wait_for_function("() => !document.querySelector('.kiss-ta-layer').getAnimations().length")
+    moved = page.evaluate(_MOVE_JS, ["#e2e-note", 12])
+    first = moved["seen"][0]
+    assert [at for at, _, _ in first] == [moved["to"], moved["from"]], moved
+    (_, coming, closed), (_, leaving, shut) = first
+    assert coming < 0.5 < leaving and shut and not closed, moved
+    assert moved["picture"] == {"aria": "true", "ids": 0}, moved
+    assert moved["seen"][-1] == [[moved["to"], 1, False]], moved
+    # Where motion is unwanted nothing fades.
+    page.emulate_media(reduced_motion="reduce")
+    assert page.evaluate(_FADE_JS, ["#history-search", "focus", 2])["seen"] == [1, 1]
+    assert page.evaluate(_FADE_JS, ["#history-search", "blur", 2])["seen"] == [None, None]

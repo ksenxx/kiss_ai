@@ -493,6 +493,21 @@ class SignKey:
     public: bytes
     seed: bytes | None = field(repr=False)
 
+    @functools.cached_property
+    def _private(self) -> mldsa.MLDSA87PrivateKey:
+        """The private key the seed expands to, expanded once for this object.
+
+        Expanding the seed takes 0.3 ms, a third of a signature.  A key
+        that signs more than once (a machine's own, in every handshake
+        of a machine link) keeps what its seed expanded to for as long
+        as the object itself is kept, and no longer.
+
+        Raises:
+            Unavailable: ``cryptography`` here has no ML-KEM-1024 or no ML-DSA-87.
+            ValueError: As :func:`_private_key`.
+        """
+        return _private_key(self, _post_quantum().dsa_private)
+
 
 def new_sign_key() -> SignKey:
     """Return a new ML-DSA-87 key pair.
@@ -523,8 +538,7 @@ def sign(key: SignKey, message: bytes, context: bytes) -> bytes:
         ValueError: *key* has no private seed, or its seed is not the one of
             its public half.
     """
-    private = _private_key(key, _post_quantum().dsa_private)
-    return private.sign(_signed_bytes(message, context))
+    return key._private.sign(_signed_bytes(message, context))
 
 
 def verify(public: bytes, message: bytes, signature: bytes, context: bytes) -> bool:
@@ -552,6 +566,62 @@ def verify(public: bytes, message: bytes, signature: bytes, context: bytes) -> b
     return True
 
 
+class Cipher:
+    """AES-256-GCM under one secret key, keyed once for the many objects of one purpose.
+
+    :func:`encrypt` and :func:`decrypt` key the cipher anew for every
+    object.  A channel that seals one short message after the other
+    under the same key keeps one of these per direction instead: keying
+    was a third of what a short message cost to seal.  The objects are
+    those of :func:`encrypt`, and either opens what the other made.
+    """
+
+    def __init__(self, key: bytes) -> None:
+        """Key the cipher.
+
+        Args:
+            key: 32 secret bytes.
+
+        Raises:
+            ValueError: *key* is not 32 bytes long.
+        """
+        self._aes = _aes(key)
+
+    def encrypt(self, plaintext: bytes, context: bytes) -> bytes:
+        """Encrypt *plaintext* under the key of this cipher, as :func:`encrypt` does.
+
+        Args:
+            plaintext: The bytes to protect, at most ``2**31 - 1`` of them.
+            context: What the object is; :meth:`decrypt` needs the same value.
+
+        Returns:
+            The encrypted object, 37 bytes longer than *plaintext*.
+
+        Raises:
+            ValueError: *plaintext* is too long.
+        """
+        _require_fits(plaintext)
+        nonce = secrets.token_bytes(_NONCE_SIZE)
+        return _ENCRYPTED + nonce + self._aes.encrypt(nonce, plaintext, context)
+
+    def decrypt(self, sealed: bytes, context: bytes) -> bytes:
+        """Return the plaintext of *sealed*, encrypted under the key of this cipher and *context*.
+
+        Args:
+            sealed: What :meth:`encrypt` or :func:`encrypt` returned.
+            context: The context it was encrypted with.
+
+        Raises:
+            Tampered: *sealed* is not an object encrypted under this
+                key and *context*, or it was altered since.
+        """
+        body = _body(sealed, _ENCRYPTED, _NONCE_SIZE + _TAG_SIZE)
+        try:
+            return self._aes.decrypt(body[:_NONCE_SIZE], body[_NONCE_SIZE:], context)
+        except InvalidTag:
+            raise Tampered("the encrypted object does not open with this key and context") from None
+
+
 def encrypt(key: bytes, plaintext: bytes, context: bytes) -> bytes:
     """Encrypt *plaintext* with AES-256-GCM under the secret *key*.
 
@@ -571,10 +641,7 @@ def encrypt(key: bytes, plaintext: bytes, context: bytes) -> bytes:
     Raises:
         ValueError: *key* is not 32 bytes long, or *plaintext* is too long.
     """
-    aes = _aes(key)
-    _require_fits(plaintext)
-    nonce = secrets.token_bytes(_NONCE_SIZE)
-    return _ENCRYPTED + nonce + aes.encrypt(nonce, plaintext, context)
+    return Cipher(key).encrypt(plaintext, context)
 
 
 def decrypt(key: bytes, sealed: bytes, context: bytes) -> bytes:
@@ -590,12 +657,7 @@ def decrypt(key: bytes, sealed: bytes, context: bytes) -> bytes:
         Tampered: *sealed* is not an object encrypted under *key* and
             *context*, or it was altered since.
     """
-    aes = _aes(key)
-    body = _body(sealed, _ENCRYPTED, _NONCE_SIZE + _TAG_SIZE)
-    try:
-        return aes.decrypt(body[:_NONCE_SIZE], body[_NONCE_SIZE:], context)
-    except InvalidTag:
-        raise Tampered("the encrypted object does not open with this key and context") from None
+    return Cipher(key).decrypt(sealed, context)
 
 
 def derive_key(secret: bytes, context: bytes) -> bytes:

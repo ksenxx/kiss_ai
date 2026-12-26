@@ -39,8 +39,10 @@ grace period many times over and accepts either legitimate outcome.
 from __future__ import annotations
 
 import ctypes
+import dis
 import functools
 import operator
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -62,10 +64,10 @@ from kiss.core.tool_interrupt import (
 _SET_ASYNC_EXC = tool_interrupt._SET_ASYNC_EXC
 
 
-def _wait_then_count(gate: threading.Event, out: dict[str, object]) -> None:
+def _wait_then_count(gate: threading.Lock, out: dict[str, object]) -> None:
     """Block on *gate*, then run through many check points and record the sum."""
     try:
-        gate.wait()
+        gate.acquire()
         total = 0
         for i in range(1000):
             total += i
@@ -74,19 +76,51 @@ def _wait_then_count(gate: threading.Event, out: dict[str, object]) -> None:
         out["error"] = exc
 
 
+def _acquire_call_offset() -> int:
+    """The bytecode offset of the ``CALL`` of ``gate.acquire()`` in :func:`_wait_then_count`."""
+    instructions = list(dis.get_instructions(_wait_then_count))
+    load = next(i for i, ins in enumerate(instructions) if ins.argval == "acquire")
+    return next(ins.offset for ins in instructions[load:] if ins.opname.startswith("CALL"))
+
+
+def _parked_in_acquire(worker: threading.Thread, call_offset: int) -> bool:
+    """Whether *worker* is inside the C ``acquire`` of its gate, running no bytecode.
+
+    Its innermost frame must be :func:`_wait_then_count` at the ``CALL``
+    instruction itself.  A thread that has not reached the call yet shows
+    an earlier offset, and one running a Python callback on the way into
+    it (a tracer's or a ``sys.monitoring`` tool's) shows that callback's
+    frame on top; only inside the C call does it reach no check point
+    where a pending exception could land.
+    """
+    frame = sys._current_frames().get(worker.ident or 0)
+    return (
+        frame is not None
+        and frame.f_code is _wait_then_count.__code__
+        and frame.f_lasti == call_offset
+    )
+
+
 def test_pending_async_exception_is_cleared_by_none_after_importing_tool_interrupt() -> None:
     assert callable(tool_interrupt.inject_async_exception)  # the module is imported
-    gate = threading.Event()
+    gate = threading.Lock()
+    gate.acquire()
     out: dict[str, object] = {}
     worker = threading.Thread(target=_wait_then_count, args=(gate, out), daemon=True)
+    call_offset = _acquire_call_offset()
     worker.start()
-    time.sleep(0.3)  # the worker is parked inside gate.wait() (GIL released)
-    assert worker.ident is not None
-    tid = ctypes.c_ulong(worker.ident)
-    assert _SET_ASYNC_EXC(tid, ctypes.py_object(ToolCallInterrupted)) == 1
-    assert _SET_ASYNC_EXC(tid, None) == 1  # the CPython-documented "clear"
-    gate.set()
-    worker.join(5)
+    try:
+        deadline = time.monotonic() + 10
+        while not _parked_in_acquire(worker, call_offset):
+            assert time.monotonic() < deadline, "the worker never reached its gate"
+            time.sleep(0.001)
+        assert worker.ident is not None
+        tid = ctypes.c_ulong(worker.ident)
+        assert _SET_ASYNC_EXC(tid, ctypes.py_object(ToolCallInterrupted)) == 1
+        assert _SET_ASYNC_EXC(tid, None) == 1  # the CPython-documented "clear"
+    finally:
+        gate.release()
+        worker.join(5)
     assert not worker.is_alive(), "the worker never finished"
     assert "error" not in out, f"the clear left an exception pending: {out['error']!r}"
     assert out["total"] == sum(range(1000))
@@ -115,8 +149,8 @@ def _leave_interrupt_pending_and_raise(exc_type: type[BaseException]) -> None:
     land before *exc_type* unwinds.  The raise is a ``throw`` into an
     exhausted generator, not a ctypes call: ctypes raises the
     ``ctypes.call_function`` audit event before every call, and a Python
-    audit hook (``filelock`` adds one at import, for the life of the
-    process) would be a check point for the pending exception.
+    audit hook (``filelock`` adds one when its first lock is created, for
+    the life of the process) would be a check point for the pending exception.
     """
     exc = exc_type()  # built first: a Python ``__init__`` is a check point too
     finished = (None for _ in ())
@@ -193,10 +227,12 @@ def swallow_interrupt_then_stop() -> str:
     try:
         # Armed inside the try: with a zero grace the injection may land
         # on the very next check point, which must already be protected.
-        interrupt_tool_call(token.thread_ident)
-        while not token.injected:
-            time.sleep(0.001)
-        for _ in range(1000):
+        assert interrupt_tool_call(token.thread_ident), "the interrupt was rejected"
+        # Bounded well inside the caller's 10 s join, so a watchdog that
+        # never injects fails here and ``_execute_tool``'s finally still
+        # unregisters the call.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
             time.sleep(0.001)  # check points for the injection to land on
         raise AssertionError("the injection never landed")  # pragma: no cover
     except ToolCallInterrupted:

@@ -12,7 +12,6 @@ does for ``bedrock/`` ids and ``openrouter/anthropic/`` slugs, and
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 from kiss.scripts import update_models
@@ -23,6 +22,7 @@ from kiss.scripts.update_models import (
     apply_updates_to_file,
     compute_changes,
 )
+from kiss.tests.scripts.alias_catalog import on_disk, run_updater
 
 _CC_OPUS = "cc/claude-opus-5-5"
 _CC_OPUS_4_5 = "cc/claude-opus-4-5-20251101"
@@ -57,14 +57,6 @@ def _catalog() -> dict[str, dict]:
     current[_CC_OPUS] = _entry()
     current["cc/opus"] = _entry()
     return current
-
-
-def _on_disk(current: dict[str, dict]) -> dict[str, dict]:
-    """The JSON form of ``current``: no ``None`` values, no false ``use_responses_api``."""
-    return {
-        k: {f: v for f, v in e.items() if v is not None and (f != "use_responses_api" or v)}
-        for k, e in current.items()
-    }
 
 
 def _changes(current: dict[str, dict]) -> tuple[list[dict], list[dict]]:
@@ -162,7 +154,7 @@ def test_new_key_and_new_twin_in_the_same_run() -> None:
 def test_apply_writes_the_anthropic_ladder_for_the_key(tmp_path: Path, monkeypatch) -> None:
     current = _catalog()
     target = tmp_path / "MODEL_INFO.json"
-    target.write_text(json.dumps(_on_disk(current)), encoding="utf-8")
+    target.write_text(json.dumps(on_disk(current)), encoding="utf-8")
     monkeypatch.setattr(update_models, "MODEL_INFO_PATH", target)
     updates, _ = _changes(current)
     apply_updates_to_file(updates, [], [], current)
@@ -177,76 +169,52 @@ def test_apply_writes_the_anthropic_ladder_for_the_key(tmp_path: Path, monkeypat
     assert f"{_CC_OPUS}-xhigh-xhigh" not in data
 
 
-def _run_main(
-    tmp_path: Path, monkeypatch, current: dict[str, dict], argv: list[str]
-) -> dict[str, dict]:
-    """Drive ``main()`` on ``current`` with every vendor listing empty; return the written file."""
-    target = tmp_path / "MODEL_INFO.json"
-    target.write_text(json.dumps(_on_disk(current), indent=2) + "\n", encoding="utf-8")
-    monkeypatch.setattr(update_models, "MODEL_INFO_PATH", target)
-    monkeypatch.setattr(update_models, "README_PATH", tmp_path / "README.md")
-    for fetcher in (
-        "fetch_openrouter",
-        "fetch_anthropic",
-        "fetch_gemini",
-        "fetch_openai",
-        "fetch_bedrock",
-    ):
-        monkeypatch.setattr(update_models, fetcher, lambda verbose=False: {})
-    monkeypatch.setattr(update_models, "fetch_codex_supported_slugs", lambda verbose=False: set())
-    monkeypatch.setattr(update_models, "get_current_model_info", lambda: dict(current))
-    monkeypatch.setattr(sys, "argv", ["update_models.py", *argv])
-    update_models.main()
-    written: dict[str, dict] = json.loads(target.read_text(encoding="utf-8"))
-    return written
-
-
-def test_main_repairs_a_thinking_only_drift(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_main_repairs_a_thinking_only_drift(tmp_path: Path) -> None:
     """A run with nothing else to do still gives the key its twin's aliases."""
-    data = _run_main(tmp_path, monkeypatch, _catalog(), [])
-    assert "Everything is up to date!" not in capsys.readouterr().out
+    data, out, _ = run_updater(tmp_path, _catalog(), [])
+    assert "Everything is up to date!" not in out
     assert data[_CC_OPUS]["thinking"] == "high"
     assert data[f"{_CC_OPUS}-max"]["alias_of"] == _CC_OPUS
 
 
-def _capabilities_stub(name: str, verbose: bool = False, decisions: bool = False) -> dict:
-    """What ``--test-existing`` sees: the twin confirms ``max``, the gated key probe says None."""
-    return {
-        "gen": True,
-        "emb": False,
-        "fc": True,
-        "dec": False,
-        "use_responses_api": None,
-        "thinking": "max" if name == "claude-opus-5-5" else None,
-    }
+def test_retest_keeps_the_key_aliases(tmp_path: Path) -> None:
+    """``--test-existing`` never wipes a key's aliases on its inconclusive probe.
 
-
-def test_retest_keeps_the_key_aliases(tmp_path: Path, monkeypatch, capsys) -> None:
-    """``--test-existing`` never wipes a key's aliases on its gated probe verdict."""
+    The twin's probe confirms ``max`` over the loopback Messages API; the
+    ``cc/`` key's probe reaches no CLI.  The guard for a conclusive gated
+    verdict (``_MIRRORED_PREFIXES``) is driven by the OpenRouter slug retests.
+    """
     current = _catalog()
     current[_CC_OPUS]["thinking"] = "high"
     for level in _FULL:
         current[f"{_CC_OPUS}-{level}"] = _entry(level, alias_of=_CC_OPUS)
-    monkeypatch.setattr(update_models, "test_model_capabilities", _capabilities_stub)
-    data = _run_main(tmp_path, monkeypatch, current, ["--test-existing"])
-    assert "thinking changed" not in capsys.readouterr().out
+    data, out, _ = run_updater(tmp_path, current, ["--test-existing"])
+    assert "thinking changed" not in out
     assert data[_CC_OPUS]["thinking"] == "high"
     assert {f"{_CC_OPUS}-{level}" for level in _FULL} <= set(data)
     assert data[f"{_CC_OPUS}-max"]["thinking"] == "max"
 
 
-def test_bundled_catalog_mirrors_every_claude_twin() -> None:
-    """The shipped catalog is in step: each ``cc/claude-*`` base carries its twin's ladder."""
-    from kiss.core.models.model_info import MODEL_INFO
+def _ladder(catalog: dict[str, dict], base: str | None) -> set[str]:
+    """The effort levels of the aliases of *base* in *catalog* (none for no base)."""
+    if base is None:
+        return set()
+    return {n.rsplit("-", 1)[1] for n, e in catalog.items() if e.get("alias_of") == base}
 
-    for name, info in MODEL_INFO.items():
-        if not name.startswith("cc/") or info.alias_of:
-            continue
-        twin = _claude_code_twin_key(name, MODEL_INFO)
-        expected = MODEL_INFO[twin].thinking if twin is not None else None
-        assert info.thinking == expected, name
-        ladder = {n.rsplit("-", 1)[1] for n, i in MODEL_INFO.items() if i.alias_of == name}
-        twin_ladder = {
-            n.rsplit("-", 1)[1] for n, i in MODEL_INFO.items() if twin and i.alias_of == twin
-        }
-        assert ladder == twin_ladder, name
+
+def test_bundled_catalog_mirrors_every_claude_twin() -> None:
+    """The shipped catalog is in step: each ``cc/claude-*`` base carries its twin's ladder.
+
+    Reads the package file itself: the runtime registry may be another
+    catalog (``KISS_MODEL_INFO_PATH``) with the user's overrides merged in.
+    """
+    from kiss.core.models.model_info import PACKAGE_MODEL_INFO_PATH
+
+    bundled: dict[str, dict] = json.loads(PACKAGE_MODEL_INFO_PATH.read_text(encoding="utf-8"))
+    bases = [n for n, e in bundled.items() if n.startswith("cc/") and not e.get("alias_of")]
+    assert any(_claude_code_twin_key(name, bundled) for name in bases)
+    for name in bases:
+        twin = _claude_code_twin_key(name, bundled)
+        expected = bundled[twin].get("thinking") if twin is not None else None
+        assert bundled[name].get("thinking") == expected, name
+        assert _ladder(bundled, name) == _ladder(bundled, twin), name

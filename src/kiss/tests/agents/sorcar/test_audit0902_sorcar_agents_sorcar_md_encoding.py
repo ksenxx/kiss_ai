@@ -20,10 +20,8 @@ the system prompt the model actually received.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from typing import Any
 
-import pytest
 import yaml
 
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
@@ -34,16 +32,6 @@ from kiss.tests.server.parallel_agent_harness import (
     finish_response,
     request_text,
 )
-
-
-@pytest.fixture
-def env() -> Iterator[IsolatedKissHome]:
-    """An isolated KISS_HOME (so the real ~/.kiss/AGENTS.md is never read)."""
-    isolated = IsolatedKissHome("kiss-audit0902-sorcarmd-")
-    try:
-        yield isolated
-    finally:
-        isolated.cleanup()
 
 
 class _Recorder:
@@ -57,10 +45,13 @@ class _Recorder:
         return finish_response("memory loaded")
 
 
-def test_cp1252_agents_md_is_loaded_with_replacement(env: IsolatedKissHome) -> None:
-    """Undecodable bytes are replaced; the readable memory still reaches the model."""
+def test_cp1252_agents_md_is_loaded_with_replacement(isolated_home: IsolatedKissHome) -> None:
+    """Undecodable bytes are replaced; the readable memory still reaches the model.
+
+    The home is isolated, so the real ``~/.kiss/AGENTS.md`` is never read.
+    """
     # "Remember: café" in cp1252 — the 0xE9 byte is invalid UTF-8.
-    (env.kiss_home / "AGENTS.md").write_bytes(b"# Memory\nRemember: caf\xe9 rule\n")
+    (isolated_home.kiss_home / "AGENTS.md").write_bytes(b"# Memory\nRemember: caf\xe9 rule\n")
     model = _Recorder()
     server = StandInModelServer(model)
     try:
@@ -68,7 +59,7 @@ def test_cp1252_agents_md_is_loaded_with_replacement(env: IsolatedKissHome) -> N
             prompt_template="say done",
             model_name=STANDIN_MODEL,
             model_config=server.model_config,
-            work_dir=str(env.repo),
+            work_dir=str(isolated_home.repo),
             web_tools=False,
             is_parallel=False,
             verbose=False,
@@ -79,5 +70,5 @@ def test_cp1252_agents_md_is_loaded_with_replacement(env: IsolatedKissHome) -> N
     assert payload["success"] is True, result
     assert model.requests, "the model was never called"
     prompt_text = request_text(model.requests[0])
-    assert "Remember: caf" in prompt_text
-    assert "rule" in prompt_text
+    # The invalid byte is replaced, not dropped, and the text after it survives.
+    assert "Remember: caf\ufffd rule" in prompt_text, prompt_text

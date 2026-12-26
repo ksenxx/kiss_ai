@@ -189,6 +189,15 @@ async function pageTests() {
       stop.classList.contains('stopping'),
       "another tab's ack is ignored",
     );
+    // The rejection of another call's Stop leaves this one stopping.
+    send(win, {type: 'tool_interrupt_ack', accepted: false, tabId: TAB, callId: 16});
+    assert.ok(
+      stop.classList.contains('stopping'),
+      "BUG - another call's rejection gave back this call's Stop",
+    );
+    send(win, {type: 'tool_interrupt_ack', accepted: false, tabId: TAB, callId: 17});
+    assert.ok(!stop.classList.contains('stopping'), "its own call's rejection resets");
+    click(win, stop);
     send(win, {type: 'tool_interrupt_ack', accepted: false, tabId: TAB});
     assert.ok(!stop.classList.contains('stopping'), 'a rejected ack resets');
     assert.strictEqual(stop.disabled, false);
@@ -415,8 +424,8 @@ function panelStopBody() {
   const win = dom.window;
   openWindows.push(win);
   const doc = win.document;
-  // The 30 ms reset timer is recorded and fired by hand below.
-  const resetTimers = recordTimers(win, 30);
+  // The 5 s reset timer is recorded and fired by hand below.
+  const resetTimers = recordTimers(win, 5000);
   const s = doc.createElement('script');
   s.textContent = fs.readFileSync(path.join(MEDIA, 'panelCopy.js'), 'utf8');
   doc.head.appendChild(s);
@@ -431,7 +440,7 @@ function panelStopBody() {
   panel.className = 'ev tc';
   doc.body.appendChild(panel);
   let stops = 0;
-  const btn = PanelCopy.addStopButton(panel, () => stops++, 30);
+  const btn = PanelCopy.addStopButton(panel, () => stops++);
   assert.ok(btn && btn.classList.contains('panel-stop-btn'));
   assert.strictEqual(btn.getAttribute('aria-label'), 'Stop this tool call');
   assert.strictEqual(
@@ -470,25 +479,11 @@ function panelStopBody() {
   fireTimers(resetTimers);
   assert.ok(
     !btn.classList.contains('stopping'),
-    'the stopping state clears by itself after resetMs',
+    'the stopping state clears by itself after 5 s',
   );
   assert.strictEqual(btn.disabled, false);
   click(win, btn);
   assert.strictEqual(stops, 3, 'the button can be used again');
-  // Default reset delay (no resetMs given): 5 s.
-  const defaultResets = recordTimers(win, 5000);
-  const panel2 = doc.createElement('div');
-  doc.body.appendChild(panel2);
-  const btn2 = PanelCopy.addStopButton(panel2, () => {});
-  click(win, btn2);
-  assert.ok(btn2.classList.contains('stopping'));
-  assert.strictEqual(defaultResets.length, 1, 'one 5 s reset is armed');
-  fireTimers(defaultResets);
-  assert.ok(
-    !btn2.classList.contains('stopping'),
-    'the default reset clears the stopping state',
-  );
-  assert.strictEqual(btn2.disabled, false);
 }
 
 run().catch(e => {

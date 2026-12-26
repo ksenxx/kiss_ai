@@ -48,7 +48,6 @@ from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 from kiss.tests.core.models.test_anthropic_opus_adaptive_thinking import (  # noqa: F401
-    _AnthropicAdaptiveHandler,
     _signature_only_thinking_events,
     anthropic_server,
 )

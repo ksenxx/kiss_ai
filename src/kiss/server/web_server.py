@@ -56,10 +56,13 @@ import base64
 import binascii
 import collections
 import contextlib
+import contextvars
 import errno
 import functools
+import gc
 import hashlib
 import html
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -80,8 +83,9 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import weakref
 from asyncio import sslproto
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable, Iterator
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -93,14 +97,17 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import websockets
 from websockets.asyncio.server import Server as WebSocketServer
-from websockets.asyncio.server import ServerConnection, serve
+from websockets.asyncio.server import ServerConnection, broadcast, serve
 from websockets.datastructures import Headers
+from websockets.extensions.permessage_deflate import ServerPerMessageDeflateFactory
 from websockets.http11 import Request, Response
 from websockets.protocol import State
 
+from kiss import apps
 from kiss.agents.sorcar import (
     chrome_bridge,
     cron_agent,
+    history_archive,
     local_endpoint,
     machine_channel,
     machine_inbox,
@@ -131,8 +138,8 @@ from kiss.core.browser_handoff import (
     open_with_default_app,
     set_browser_tab_opener,
 )
+from kiss.core.config import dev_install, machine_home, read_remote_urls, remote_url_file
 from kiss.core.config import get_jobs_root as get_jobs_root
-from kiss.core.config import machine_home, read_remote_urls, remote_url_file
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
 from kiss.core.processes import (
@@ -179,16 +186,18 @@ from kiss.server.commands import (
     sea_commands_event,
     str_field,
 )
-from kiss.server.dictation import DictationStreams, transcribe_command
+from kiss.server.dictation import DictationStreams, by_deadline, transcribe_command
+from kiss.server.heap_keeper import HeapKeeper
 from kiss.server.helpers import (
     MEDIA_DIR,
-    filled_media,
     media_dirs,
     media_file,
+    media_looks,
     media_sources,
     media_text,
+    read_media,
 )
-from kiss.server.http_speed import speed_up_response
+from kiss.server.http_speed import STORED_ANSWERS, replayable, speed_up_response, warm
 from kiss.server.install_problems import NOTICE_ID as INSTALL_PROBLEMS_NOTICE_ID
 from kiss.server.install_problems import install_problems_notice
 from kiss.server.json_printer import (
@@ -211,7 +220,7 @@ from kiss.server.speech import (
     save_voice_recording,
     update_voice_recording_info,
 )
-from kiss.server.stall_watchdog import start_stall_watchdog
+from kiss.server.stall_watchdog import start_loop_watchdog, start_stall_watchdog
 from kiss.server.task_update import (
     TaskUpdate,
     is_side_channel,
@@ -289,6 +298,36 @@ logging.getLogger("websockets").setLevel(logging.INFO)
 Payload = str | ConcurrentFuture[str]
 
 
+class _Bundle:
+    """The frames one send carries to a client that takes bundles.
+
+    A frame queued for such a client while an earlier send to it has
+    not begun to write joins that send instead of costing a send of
+    its own (:meth:`WebPrinter._queue_send`): a burst of events is one
+    wake-up of the event loop, one task and one WebSocket frame.  The
+    bundle has the place of its first frame in the client's send order.
+    """
+
+    __slots__ = ("frames", "chars", "joined")
+
+    def __init__(self, frame: str) -> None:
+        """Start with *frame*, the one the send was queued for."""
+        self.frames = [frame]
+        self.chars = len(frame)
+        """Characters of the frames and of the line breaks between them."""
+        self.joined = 0
+        """What the frames that joined were charged to the client's backlog."""
+
+
+# A send queued for the event loop (``WebPrinter._queue_send``): its
+# future, the context of the thread that queued it, and what
+# ``WebPrinter._locked_send`` is called with: the endpoint, the payload,
+# whether it goes ahead and the user it is meant for.
+_QueuedSend = tuple[
+    ConcurrentFuture[None], contextvars.Context, ServerConnection, Payload | _Bundle, bool, str,
+]
+
+
 VOICE_MODEL_URL = (
     "https://ccoreilly.github.io/vosk-browser/models/"
     "vosk-model-small-en-us-0.15.tar.gz"
@@ -326,6 +365,11 @@ def _open_regular_file(path: Path, work_dir: str = "") -> BinaryIO:
     whoever is current (:func:`kiss.core.guest.browsable`) is not
     opened: a ``/file/`` link opens its file here again at every
     request, so it stops opening once the folder is no longer shared.
+    The owner's file is one a guest's program can reach too when its
+    folder is lent, so the question is asked about what was opened and
+    not about its name alone (:func:`kiss.core.guest.open_shown`): a
+    link put in the place of a folder of the path after the question
+    opens no file of another user.
 
     Args:
         path: The resolved file.
@@ -337,16 +381,22 @@ def _open_regular_file(path: Path, work_dir: str = "") -> BinaryIO:
             (``FileNotFoundError``) is not shown to whoever is current.
         kiss.core.guest.Refused: A guest may not read it.
     """
-    if not guest.browsable(str(path), work_dir):
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
-    fd = guest.open_file(
-        path,
+    flags = (
         os.O_RDONLY
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_NOCTTY", 0)
-        | getattr(os, "O_BINARY", 0),
-        work_dir,
+        | getattr(os, "O_BINARY", 0)
     )
+    hidden = FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+    if guest.active():
+        if not guest.browsable(str(path), work_dir):
+            raise hidden
+        fd = guest.open_file(path, flags, work_dir)
+    else:
+        try:
+            fd = guest.open_shown(path, flags)
+        except guest.Refused:
+            raise hidden from None
     try:
         regular = stat_module.S_ISREG(os.fstat(fd).st_mode)
     except OSError:
@@ -411,8 +461,8 @@ def _ensure_voice_model() -> Path | None:
 # hashed by _media_url.  The fingerprints (see _media_fingerprint) of
 # the files the asset is made of (kiss.server.helpers.media_sources) are
 # checked on every call so the hash is recomputed after one of them
-# changes on disk.
-_MEDIA_VERSION_CACHE: dict[str, tuple[list[tuple[int, int, int, int]], str]] = {}
+# changes on disk; a file of private parts that is gone has None.
+_MEDIA_VERSION_CACHE: dict[str, tuple[list[tuple[int, int, int, int] | None], str]] = {}
 
 # Identity of this daemon process, served by GET /api/daemon.  A page
 # that reconnects after a drop compares it with the one it saw at its
@@ -449,9 +499,9 @@ page's list of machines after this and at most
 :data:`MACHINES_LISTING_GRACE_SECONDS`; it does not look while it waits
 out that grace, so a change made then is sent a poll and a grace
 after that wait.  These are the watch's own waits, not a bound on when
-a page shows the change: what the daemon does in between (following a
-rename, listing the registry, the write to each page) comes on top
-(see ``_machines_registry_watch``).
+a page shows the change.  The time the daemon takes to list the
+registry and write to each page comes on top (see
+``_machines_registry_watch``).
 """
 MACHINES_LISTING_GRACE_SECONDS = 1.0
 """Seconds the push of a changed registry waits for its pings before it lists without them.
@@ -472,9 +522,20 @@ _BIND_RETRYABLE_ERRNOS: frozenset[int] = frozenset({
 })
 
 _VERSION_CHECK_INTERVAL: float = 3600
+# How long after its start the daemon first looks for chats to move into
+# the archive of the history, and how often it looks again
+# (``RemoteAccessServer._history_archive_loop``).  A look archives nothing
+# while the last pass that did is less than a day old
+# (``history_archive.RUN_EVERY_S``).
+_HISTORY_ARCHIVE_FIRST_S = 120.0
+_HISTORY_ARCHIVE_CHECK_S = 3600.0
 # How often the daemon looks for running tasks whose time-left estimate
 # is due again (``RemoteAccessServer._sweep_task_estimates``).
 _TASK_ETA_SWEEP_S = 30.0
+# How much of the name a ``getTaskUpdate`` gives its page (``viewer``) is
+# kept with the page's word about its screen.  A daemon names its pages
+# by their connection ids, 32 characters: no sender has more kept.
+_VIEWER_NAME_CHARS = 64
 # How often an armed "Update when idle" re-checks the agent registry for
 # in-flight tasks before launching the installer.
 _IDLE_UPDATE_POLL_S: float = 5.0
@@ -554,14 +615,15 @@ class _DrainWatch:
     """Drop a peer that takes nothing of the frame being sent to it for a whole deadline.
 
     Armed by :meth:`WebPrinter._send_while_draining` around one send
-    and disarmed when the send returns.  While the send is pending the
-    watch looks at the peer's unsent bytes (:func:`_unsent_bytes`)
-    once a tick and, once they have not shrunk for *timeout* seconds,
-    aborts the transport, which ends the pending send; ``expired``
-    then tells the sender a dropped peer from one that closed by
-    itself.  It is a timer callback, not a task: a frame the socket
-    takes at once (nearly every one) costs one ``call_later`` and its
-    cancel, with no extra turn of the event loop.
+    that has to wait and disarmed when the send returns.  While the
+    send is pending the watch looks at the peer's unsent bytes
+    (:func:`_unsent_bytes`) once a tick and, once they have not shrunk
+    for *timeout* seconds, aborts the transport, which ends the
+    pending send; ``expired`` then tells the sender a dropped peer
+    from one that closed by itself.  It is a timer callback, not a
+    task: a send that waits costs one ``call_later`` and its cancel,
+    with no turn of the event loop for the watch; a frame the socket
+    takes at once (nearly every one) is not watched at all.
 
     The deadline is counted in looks, a tick each, not read off the
     clock.  A look that runs late (a long step of the daemon's own
@@ -632,7 +694,7 @@ async def _await_while_draining[T](
     wait is pending and aborts the transport once they did not shrink
     for *timeout* seconds, which ends the wait with the connection's
     closing error; a peer that keeps reading, however slowly, is never
-    given up on.  Shared by the frame sends
+    given up on.  Shared by the frame sends that have to wait
     (:meth:`WebPrinter._send_while_draining`) and the watchdog's ping
     write and pong wait (:meth:`RemoteAccessServer._ping_one_ws`),
     which sit in the same TCP stream behind the frames queued ahead
@@ -716,6 +778,16 @@ async def _send_when_room(
     return True
 
 
+_AT_ONCE_CHARS = 6000
+"""The longest frame :meth:`_HeadAwareServerConnection.write_at_once` writes.
+
+Its bytes (four a character at most, the frame's header, what
+``permessage-deflate`` and TLS add) stay well under the 32 KiB a
+connection may have unsent before ``ServerConnection.send`` waits for
+the peer (the library's ``write_limit``): written to a connection with
+nothing unsent, a frame this long leaves ``send`` nothing to wait for.
+"""
+
 _SEND_TIMEOUT = 30.0
 """Seconds a client may leave its socket unread before it is dropped.
 
@@ -797,7 +869,31 @@ minutes, and the page asks again for a replay it lost with its
 connection, so a reader dropped for its replays would be dropped again.
 """
 
+_SEND_SLICE_S = 0.004
+"""Seconds the event loop starts queued sends for before it looks at anything else.
+
+See :meth:`WebPrinter._start_some_sends`.  A send that is under way is
+finished; the slice is a bound on how many are started back to back.
+It is also how long the parts of long frames are written for between
+two turns of the loop (:meth:`WebPrinter._turn_for_parts`).
+"""
+
 _SEND_OVERHEAD_CHARS = 1024
+
+_DEFLATE = ServerPerMessageDeflateFactory(
+    client_max_window_bits=12, compress_settings={"level": 3},
+)
+"""How the daemon deflates the frames of a peer that offers ``permessage-deflate``.
+
+A page a network carries (one on this machine is sent no compressed
+frame, see :meth:`RemoteAccessServer._process_request`).  The daemon
+looks back the 32 KiB deflate allows and searches little (level 3):
+the events of a chat repeat themselves further back than the 4 KiB
+the library looks by default, so a transcript takes 18% fewer bytes
+and under 60% of the time its level 6 took.  That costs about 300 KiB
+a connection while it is open instead of about 60.  The peer's own
+frames are short; it is asked to look back 4 KiB, as before.
+"""
 
 _RECEIVE_QUEUE_FRAMES = 1024
 """The most frames of one connection that wait for its handler.
@@ -826,13 +922,37 @@ _SHARE_TASKS_MAX_REPLY_BYTES = 24 * 1024 * 1024
 _SHARE_TASKS_MAX_ID_CHARS = 256
 
 
-def _merging_tab_ids() -> list[str]:
-    """Return the tabs whose merge/discard claim is still live (see ``_await_active_merges``)."""
+def use_daemon_executor(loop: asyncio.AbstractEventLoop) -> None:
+    """Give *loop*, one the daemon owns, the daemon's default executor.
+
+    :data:`_EXECUTOR_WORKERS` threads, for the reason given there.  Only
+    for the loop of the blocking :meth:`RemoteAccessServer.start` and
+    one a launcher creates for its daemon alone: a loop an embedder
+    starts a server on (:meth:`RemoteAccessServer.start_async`) keeps
+    the executor its owner gave it, for the embedder's own work too.
+
+    Args:
+        loop: The event loop whose default executor is replaced.
+    """
+    loop.set_default_executor(
+        ThreadPoolExecutor(max_workers=_EXECUTOR_WORKERS, thread_name_prefix="kiss-web"),
+    )
+
+
+def _merging_tab_ids(admission: object) -> list[str]:
+    """Return the tabs whose merge/discard claim is still live (see ``_await_active_merges``).
+
+    Only the claims of the server labelled *admission* and of runs no
+    server admitted: the registry is the process's, and a merge of
+    another server of it is that server's to wait for
+    (:func:`_merge_claimed_by_locked`).
+    """
     with agent_state.STATE_LOCK:
         return [
             state.tab_id
             for state in agent_state.agent_states.values()
             if state.merge_in_progress()
+            and _merge_claimed_by_locked(state) in (None, admission)
         ]
 
 
@@ -920,11 +1040,18 @@ def _share_subagent_entries(
         frontier = next_frontier
     return out, used, False
 
-# ``websockets`` wraps the whole opening handshake - including a plain
-# HTTP reply produced by ``process_request`` - in ``open_timeout``.  Its
-# 10s default silently guillotines large downloads such as the 40MB
-# wake-word model, which reaches the browser as ERR_EMPTY_RESPONSE.
+# Bound the opening handshake, including preparation of an HTTP answer.
+# Once a download is under way, only a stall times it out (see
+# ``_HeadAwareServerConnection.send_context``).
 _OPEN_TIMEOUT_SECONDS = 300.0
+
+# A connection that has only been sent stored answers (the app's files,
+# ``http_speed.StoredAnswers``) is still in its opening handshake as
+# far as ``websockets`` knows, and is cut off when ``open_timeout`` is
+# over.  It answers from the store for this long, so that the last
+# such answer has as long again to reach its reader; a later request
+# is answered the ordinary way, which closes the connection.
+_STORED_ANSWER_SECONDS = _OPEN_TIMEOUT_SECONDS / 2
 
 _MAX_VOICE_AUDIO_B64 = 4 * 1024 * 1024
 
@@ -989,7 +1116,7 @@ def _rate_limit_backoff_seconds() -> int:
     return _TUNNEL_RATE_LIMIT_BACKOFF + jitter
 
 
-def _bound_loopback(*ws_servers: Any) -> tuple[str, int]:
+def _bound_loopback(*ws_servers: Any, wildcard_v4: bool = True) -> tuple[str, int]:
     """Return the ``(host, port)`` a same-machine client should dial.
 
     A listener bound to ``localhost`` or a wildcard may hold several
@@ -1001,6 +1128,10 @@ def _bound_loopback(*ws_servers: Any) -> tuple[str, int]:
 
     Args:
         ws_servers: ``websockets`` servers whose ``sockets`` are bound.
+        wildcard_v4: Whether a socket bound to ``0.0.0.0`` is reached
+            at ``127.0.0.1``.  Not on macOS while another process holds
+            that address of the port: it is that process which answers
+            there (:meth:`RemoteAccessServer._wants_loopback_alias`).
 
     Returns:
         The URL host (IPv6 in brackets) and the port of the chosen socket.
@@ -1013,7 +1144,7 @@ def _bound_loopback(*ws_servers: Any) -> tuple[str, int]:
     for sock in sockets:
         addr, port = sock.getsockname()[:2]
         if sock.family == socket.AF_INET:
-            if addr in ("127.0.0.1", "0.0.0.0"):
+            if addr == "127.0.0.1" or (wildcard_v4 and addr == "0.0.0.0"):
                 return "127.0.0.1", port
         elif sock.family == socket.AF_INET6 and addr in ("::1", "::") and v6 is None:
             v6 = ("[::1]", port)
@@ -1177,6 +1308,39 @@ def _peer_ip(connection: Any) -> str:
     """Return *connection*'s raw TCP peer address, or ``""`` when unknown."""
     addr = getattr(connection, "remote_address", None)
     return str(addr[0]) if addr else ""
+
+
+def _auth_bucket(ip: str) -> str:
+    """Return the lockout bucket of the client address *ip*.
+
+    Failed logins are counted per bucket, not per address as written:
+    a host is routinely given a whole IPv6 /64, and counted per
+    address it would have :data:`_AUTH_FAIL_MAX` guesses for each of
+    its 2**64 addresses and for each spelling of one.  An IPv4 address
+    is its own bucket, an IPv4-mapped IPv6 address
+    (``::ffff:203.0.113.9``, how a dual-stack socket names an IPv4
+    peer) the bucket of that IPv4 address, and any other IPv6 address
+    the /64 network it is in.  Brackets and a zone id (``%eth0``) are
+    not part of the address.
+
+    Args:
+        ip: A client address as :meth:`RemoteAccessServer._client_ip`
+            returns it.
+
+    Returns:
+        The bucket: ``203.0.113.9``, ``2001:db8:5:6::/64``, or *ip*
+        itself when it is no address (``"?"``).
+    """
+    try:
+        address = ipaddress.ip_address(ip.partition("%")[0].strip("[]"))
+    except ValueError:
+        return ip
+    if isinstance(address, ipaddress.IPv6Address):
+        mapped = address.ipv4_mapped
+        if mapped is None:
+            return str(ipaddress.ip_network(f"{address}/64", strict=False))
+        return str(mapped)
+    return str(address)
 
 
 def _connection_peer_is_loopback(connection: Any) -> bool:
@@ -1367,11 +1531,22 @@ class _HeadAwareServerConnection(ServerConnection):
     origin unhealthy): a first request line starting with ``HEAD ``
     gets a 200 and the connection is closed.
 
+    And it answers a request for one of the app's files from memory
+    when the answer to that very URL is stored (:meth:`_send_stored`),
+    and leaves the connection open for the next request, which is
+    looked at in the same way.  ``websockets`` sees none of these
+    requests; it gets the connection with the first request that is
+    not answered here (the page, a WebSocket upgrade, a file not yet
+    stored), answers it and closes as it always did.
+
     A connection ``websockets`` has not been given yet (sniffing, or in
     its TLS handshake) is not in the server's ``connections``, so
     ``Server.close()`` would leave it open: *sniffing* collects the raw
     transports of those connections, and
-    :meth:`RemoteAccessServer._close_ws_listeners` closes them.
+    :meth:`RemoteAccessServer._close_ws_listeners` closes them.  It
+    also holds the transport of a connection kept open after a stored
+    answer, which ``Server.close()`` would wait for until its opening
+    handshake times out.
 
     The connection of another machine's link gets a :attr:`channel` in
     its handshake (:meth:`ServerApi._admit_machine
@@ -1405,6 +1580,8 @@ class _HeadAwareServerConnection(ServerConnection):
         self._handshake_task: asyncio.Task[Any] | None = None
         self._head_buffer: bytes = b""
         self._head_checked: bool = False
+        # Until when a request is answered from the stored answers.
+        self._stored_until = time.monotonic() + _STORED_ANSWER_SECONDS
         # Whether the client left a handshake nothing had gone wrong in
         # (see ``_drop_handshake``).
         self._client_left: bool = False
@@ -1440,6 +1617,66 @@ class _HeadAwareServerConnection(ServerConnection):
                 if isinstance(error, machine_channel.ChannelError):
                     raise machine_channel.violated(error) from error
                 raise
+
+    def write_at_once(self, text: str) -> bool:
+        """Write the frame *text* now where ``await send(text)`` would not wait either.
+
+        ``send`` makes the frame, hands it to the transport and then
+        waits while the connection has more unsent than its limit.  A
+        short frame for an open connection with nothing unsent is
+        never waited for, and what is left of ``send`` then is what
+        the library's ``broadcast`` does in one plain call: no
+        coroutine, no context manager and no task for a frame the
+        socket takes at once.  Right after the pause between two
+        events of a stream, when nothing the loop runs is in the
+        processor's caches, those were 10 to 15 us of the 40 the
+        loop took to write a frame.
+
+        A machine link's frame (:attr:`channel`) is sealed and written
+        in that one call, with no wait between the two, so the other
+        end still opens the messages in the order they were sealed;
+        while a ``send`` holds the sealing lock the frame is left to
+        ``send``, which queues behind it.  A frame that was not
+        sealed, or was counted and not written, ends the connection
+        as it does in :meth:`send`.
+
+        Every other frame is left to :meth:`send`: a long one
+        (:data:`_AT_ONCE_CHARS`), and one for a connection that is
+        closing (``send`` raises its closing error) or has unsent
+        bytes (``send`` waits for the peer when they are too many).
+
+        Args:
+            text: One frame, or one part of a big one.
+
+        Returns:
+            True when *text* was written; False when ``send`` has to
+            send it.
+
+        Raises:
+            ExceptionGroup: The transport refused the frame.
+            ConnectionClosed: The channel could not seal the frame.
+        """
+        transport = self.transport
+        if (
+            len(text) > _AT_ONCE_CHARS
+            or self.state is not State.OPEN
+            or transport.is_closing()
+            or transport.get_write_buffer_size()
+        ):
+            return False
+        if self.channel is None:
+            broadcast((self,), text, raise_exceptions=True)
+            return True
+        if self._sealing.locked():
+            return False
+        try:
+            broadcast((self,), self.channel.seal(text), raise_exceptions=True)
+        except BaseException as error:
+            transport.abort()
+            if isinstance(error, machine_channel.ChannelError):
+                raise machine_channel.violated(error) from error
+            raise
+        return True
 
     @overload
     async def recv(self, decode: Literal[True]) -> str: ...
@@ -1559,10 +1796,49 @@ class _HeadAwareServerConnection(ServerConnection):
         for the write to a connection that is closed already.
         """
         self._handshake_task = asyncio.current_task()
+        self._open_timer = self.loop.call_later(_OPEN_TIMEOUT_SECONDS, self.transport.abort)
         try:
             await super().handshake(*args, **kwargs)
         finally:
+            self._open_timer.cancel()
             self._handshake_task = None
+
+    @contextlib.asynccontextmanager
+    async def send_context(self, *, expected_state: State = State.OPEN) -> AsyncIterator[None]:
+        """Drain an HTTP reply before websockets starts closing its connection."""
+        async with super().send_context(expected_state=expected_state):
+            yield
+            if expected_state is State.CONNECTING and self.protocol.close_expected():
+                # websockets 15 server.py:524-539 queues the HTTP reply then EOF.
+                # asyncio/connection.py:903-954 starts close_timeout *before*
+                # writing them and aborts after 10 s. Under TLS, drain() can
+                # return with most of the wake-word archive still queued on
+                # the TCP transport. Defer EOF (including TLS shutdown)
+                # until the reply has drained, however long that takes.
+                for data in self.protocol.data_to_send():
+                    if data:  # the empty chunk signals EOF
+                        self.transport.write(data)
+                if (
+                    self.transport.get_write_buffer_size()
+                    or self._socket_transport().get_write_buffer_size()
+                ):
+                    self._open_timer.cancel()
+                    await _await_while_draining(self.transport, self._drain_http(), _SEND_TIMEOUT)
+                if self.transport.can_write_eof():
+                    self.transport.write_eof()
+                else:
+                    self.transport.close()
+
+    async def _drain_http(self) -> None:
+        # Pipelined input would start the same timer in data_received().
+        # Let send_context start it once, after the last byte has gone.
+        timeout = self.close_timeout
+        self.close_timeout = None
+        try:
+            while not self.transport.is_closing() and _unsent_bytes(self.transport):
+                await asyncio.sleep(_PART_ROOM_TICK)
+        finally:
+            self.close_timeout = timeout
 
     def _drop_handshake(self) -> None:
         """Cancel the opening handshake of a client that has left.
@@ -1603,15 +1879,57 @@ class _HeadAwareServerConnection(ServerConnection):
             self._sniff_task.cancel()
         self._drop_handshake()
         if hasattr(self, "transport"):
+            self._sniffing.discard(self._socket_transport())
             super().connection_lost(exc)
 
+    def _socket_transport(self) -> Any:
+        """Return the transport of the connection's socket: the one under the TLS layer, if any."""
+        return self.transport if self._raw_transport is None else self._raw_transport
+
+    def _send_stored(self) -> bool:
+        """Answer the request in the buffer from the stored answers, if one answers it.
+
+        The request has to be one a stored answer may answer
+        (:func:`~kiss.server.http_speed.replayable`), from a peer the
+        page and its files are served to: one on this machine, or
+        anyone while a remote password is set, the rule of
+        :meth:`RemoteAccessServer._process_request` and of
+        :func:`_head_health_response`, checked for every request.  The
+        connection has nothing unsent (a client is sent one stored
+        answer at a time, so a peer that asks and never reads makes
+        the daemon hold one answer, not as many as it asks for) and is
+        younger than :data:`_STORED_ANSWER_SECONDS`.
+
+        Returns:
+            True when the answer was written: the connection stays open
+            and its next bytes are a new request.  False when the
+            request is ``websockets``' to answer.
+        """
+        asked = replayable(self._head_buffer)
+        if (
+            asked is None
+            or not (_connection_peer_is_loopback(self) or self._remote_password())
+            or time.monotonic() > self._stored_until
+            or self.transport.get_write_buffer_size()
+            or self._socket_transport().get_write_buffer_size()
+        ):
+            return False
+        answer = STORED_ANSWERS.find(*asked)
+        if answer is None:
+            return False
+        self.transport.writelines(answer)
+        return True
+
     def data_received(self, data: bytes) -> None:
-        """Intercept HEAD requests before the websockets parser.
+        """Intercept HEAD requests and requests with a stored answer before the websockets parser.
 
         Buffers incoming bytes until the first HTTP request line is
         complete.  If it starts with ``HEAD ``, writes a 200 OK and
-        closes.  Otherwise, feeds all buffered data to the normal
-        websockets pipeline.
+        closes.  If the bytes are a request with a stored answer
+        (:meth:`_send_stored`), writes that and takes the connection's
+        next bytes for a new request.  Otherwise, feeds all buffered
+        data to the normal websockets pipeline, which has the
+        connection from then on.
 
         Args:
             data: Raw bytes from the transport.
@@ -1632,12 +1950,18 @@ class _HeadAwareServerConnection(ServerConnection):
                 self._head_buffer = b""
                 super().data_received(buffered)
             return
-        self._head_checked = True
         first_line = self._head_buffer[:idx]
         if first_line.startswith(b"HEAD "):
+            self._head_checked = True
             self.transport.write(_head_health_response(self, self._remote_password))
             self.transport.close()
             return
+        if self._send_stored():
+            self._head_buffer = b""
+            self._sniffing.add(self._socket_transport())
+            return
+        self._head_checked = True
+        self._sniffing.discard(self._socket_transport())
         buffered = self._head_buffer
         self._head_buffer = b""
         super().data_received(buffered)
@@ -1649,10 +1973,12 @@ _OPEN_FILE_MAX_BYTES = 2_000_000
 
 # An HTML page the webapp shows in its preview frame rather than in
 # the editor (a shared chat page of a long task runs to tens of MB)
-# has no cap: past the editor cap it is served read-only, without a
-# ``version`` stamp, so the client opens the preview and no editor
-# for it, and its text travels in several frames (_reply_frames).
+# has a far higher cap: past the editor cap it is served read-only,
+# without a ``version`` stamp, so the client opens the preview and no
+# editor for it, and its text travels in several frames
+# (_reply_frames).  A page past this cap is too large to display.
 _PREVIEW_SUFFIXES: frozenset[str] = frozenset({".html", ".htm"})
+_OPEN_PREVIEW_MAX_BYTES = 64 * 1024 * 1024
 
 # The most text one ``fileContent`` frame carries.  A bigger reply is
 # split over frames of this size, every one but the last flagged
@@ -1861,6 +2187,75 @@ def _bootstrap_install_url() -> str:
         os.environ.get("KISS_UPDATE_BOOTSTRAP_URL")
         or _DEFAULT_BOOTSTRAP_INSTALL_URL
     )
+
+
+_INSTALLER_SSH = (
+    "#!/bin/sh\nexec ssh -o BatchMode=yes -o ConnectTimeout=15"
+    ' -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$@"\n'
+)
+"""The ``ssh`` the installer's git runs for an SSH remote when nothing else is chosen.
+
+Stock OpenSSH waits for a silent server forever (no ``ConnectTimeout``,
+which also bounds the banner exchange, and no ``ServerAliveInterval``),
+and a passphrase prompt in the detached installer waits for nobody.
+It is given as ``GIT_SSH``, which git takes only when neither
+``GIT_SSH_COMMAND`` nor the repository's ``core.sshCommand`` is set.
+"""
+
+_INSTALLER_GIT_ENV_VAR = "KISS_INSTALLER_GIT_ENV"
+"""The names the daemon added to its installer's environment, for the daemon it starts to drop."""
+
+
+def _add_installer_git_env(env: dict[str, str], ssh_dir: Path) -> None:
+    """Make the installer's git give up on a stalled server, keeping every setting of the user's.
+
+    A git fetch, pull or clone that hangs holds the update barrier,
+    which refuses every new task, for good.  Over HTTP git gives up
+    below 1 KiB/s for a minute, over SSH when the server does not
+    answer (:data:`_INSTALLER_SSH`, written into *ssh_dir*; not on
+    Windows, where ``GIT_SSH`` names a program, not a script), and no
+    prompt waits for a password nobody can type.  The names added are
+    listed in :data:`_INSTALLER_GIT_ENV_VAR`: the daemon the installer
+    starts inherits its environment and drops them
+    (:func:`_drop_installer_git_env`), so its terminals and agents
+    keep the user's git.
+
+    Args:
+        env: The installer's environment, changed in place.
+        ssh_dir: The folder the ``ssh`` wrapper is written into.
+    """
+    defaults = {
+        "GIT_HTTP_LOW_SPEED_LIMIT": "1024",
+        "GIT_HTTP_LOW_SPEED_TIME": "60",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    if sys.platform != "win32":
+        # Named ``ssh`` so git passes it OpenSSH's options; atomic, so
+        # a git of another installer never runs half a file.
+        ssh = ssh_dir / "installer-ssh" / "ssh"
+        tmp = ssh.with_name(f"ssh.{os.getpid()}.tmp")
+        try:
+            ssh.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(_INSTALLER_SSH)
+            tmp.chmod(0o755)
+            os.replace(tmp, ssh)
+            defaults["GIT_SSH"] = str(ssh)
+        except OSError:  # an unwritable home: SSH stays unbounded
+            pass
+    added = [name for name in defaults if name not in env]
+    for name in added:
+        env[name] = defaults[name]
+    env[_INSTALLER_GIT_ENV_VAR] = " ".join(added)
+
+
+def _drop_installer_git_env() -> None:
+    """Take out of this process's environment what a daemon added for its installer.
+
+    Called at the start of a daemon an update's installer started
+    (:func:`_add_installer_git_env`); a no-op for any other start.
+    """
+    for name in os.environ.pop(_INSTALLER_GIT_ENV_VAR, "").split():
+        os.environ.pop(name, None)
 
 
 def _find_install_script(root: Path) -> Path | None:
@@ -2738,6 +3133,14 @@ def _stderr_reader_loop(
     that the tunnel is unhealthy.  A stop-on-timeout early exit used
     to exist here and produced exactly that hang.
 
+    The pipe is closed here, when the loop ends: at EOF, which a stop
+    of the process brings about
+    (:meth:`RemoteAccessServer._terminate_tunnel_proc`), or on an error
+    of the loop, which then ends the process at its next write instead
+    of leaving it to block on a pipe nobody reads.  No other thread
+    could close it: a close waits for the read under way, for as long
+    as anything holds the pipe's write end.
+
     Args:
         stderr: A line-buffered text-mode file-like object.
         parse: Callback invoked on each line; returns a URL string when
@@ -2758,19 +3161,20 @@ def _stderr_reader_loop(
             instead of sitting out the whole URL timeout.
     """
     found = False
-    for line in iter(stderr.readline, ""):
-        if (
-            rate_limit_flag is not None
-            and not rate_limit_flag[0]
-            and _is_rate_limit_line(line)
-        ):
-            rate_limit_flag[0] = True
-        if not found:
-            url = parse(line)
-            if url is not None:
-                result[0] = url
-                found = True
-                url_found_event.set()
+    with stderr:
+        for line in iter(stderr.readline, ""):
+            if (
+                rate_limit_flag is not None
+                and not rate_limit_flag[0]
+                and _is_rate_limit_line(line)
+            ):
+                rate_limit_flag[0] = True
+            if not found:
+                url = parse(line)
+                if url is not None:
+                    result[0] = url
+                    found = True
+                    url_found_event.set()
     # EOF: the process closed its stderr, i.e. it exited.  Every line
     # has been consumed, so ``result`` and ``rate_limit_flag`` are final.
     url_found_event.set()
@@ -3297,12 +3701,19 @@ class _HostnameLookup:
         with self._lock:
             lookup = self._thread
             if lookup is None or not lookup.is_alive():
-                lookup = self._thread = threading.Thread(
+                lookup = threading.Thread(
                     target=self._resolve, name="hostname-lookup", daemon=True,
                 )
-                # Its answer is everybody's: started for nobody, whoever asks.
-                with user_context.use(None):
-                    lookup.start()
+                try:
+                    # Its answer is everybody's: started for nobody, whoever asks.
+                    with user_context.use(None):
+                        lookup.start()
+                except RuntimeError:
+                    # No thread to be had: as with a resolver that stalls, the
+                    # latest answer stands and the next caller tries again.
+                    logger.debug("Could not start the host name lookup", exc_info=True)
+                    return self._ips
+                self._thread = lookup
         lookup.join(_HOSTNAME_LOOKUP_SECONDS)
         return self._ips
 
@@ -3494,6 +3905,25 @@ def _admitted_by_locked(state: agent_state.AgentState) -> object | None:
     return state.admitted_by
 
 
+def _merge_claimed_by_locked(state: agent_state.AgentState) -> object | None:
+    """Under ``agent_state.STATE_LOCK``: the label of the agent server that holds *state*'s merge.
+
+    The server that was asked for the merge, the discard or the tab
+    disposal (``AgentState.merge_server``), which need not be the one
+    that admitted the run: a page's action goes to the server the page
+    is connected to.  The claim of a run's own thread, its merge at the
+    end of the run, is that of the server that admitted the run
+    (:func:`_admitted_by_locked`).
+
+    Returns:
+        That label, or ``None`` for the claim of a run no server admitted.
+    """
+    claim = state.merge_server
+    if claim is not None and claim[0] is state.merge_thread:
+        return claim[1]
+    return _admitted_by_locked(state)
+
+
 def _shutdown_state_owns_thread(state: Any, thread: threading.Thread) -> bool:
     """True while the swept *state* still owns its unstarted *thread*.
 
@@ -3566,6 +3996,50 @@ def _raise_open_file_limit() -> None:
             break
         except (ValueError, OSError):
             continue
+
+
+_SWITCH_INTERVAL = 0.001 if sys.platform == "win32" else 0.0005
+"""The interpreter's thread switch interval while the daemon serves, in seconds.
+
+CPython's own is 5 ms.  The event loop's thread gives the GIL up at
+every system call (each ``send`` to a socket) and may get it back only
+after the agent threads that want it have had turns of this length:
+with twenty busy agent threads that is 100 ms for one ``send`` when
+each has one turn, and nothing limits a thread to one.  The loop
+then falls minutes behind what it has to send, the keepalive
+pings of its sockets and the pings of other machines time out, and
+this machine is shown there as unreachable although it is up (demo2
+and ksen-vm-80 on 2026-12-21).
+
+Measured on 2026-12-22 with 18 busy agent threads on idle machines of
+4, 10 and 80 cores: at 5 ms the median ping took 10.7 s, 0.27 s and
+1.2 s; at 0.5 ms 0.15 s, 0.07 s and 0.06 s, with as many model calls
+a second on 10 and 80 cores and a sixth fewer on 4.  Shorter is not
+better: every thread that waits for the GIL wakes once an interval,
+which at 0.1 ms cost a whole core of system time and, on 4 cores,
+brought pings of 17 s back.  Windows waits for the GIL in whole
+milliseconds, and an interval below one makes every waiting thread
+spin: 1 ms is the least there.
+
+The transport benchmark (``scripts/transport_bench``) measured the
+same from a page's side: beside one computing thread a frame is
+written up to 5 ms late at the interpreter's own interval and a
+request sent during a flood of events is answered seconds later, and
+at half a millisecond the computing thread loses nothing measurable.
+"""
+
+
+def _shorten_switch_interval() -> None:
+    """Let a waiting thread have the interpreter after :data:`_SWITCH_INTERVAL`.
+
+    For a server that is awaited (:meth:`RemoteAccessServer.start_async`:
+    a test's, the transport benchmark's), whose process keeps the
+    interval.  The blocking :meth:`RemoteAccessServer.start` sets the
+    interval itself and gives back the one it found when it ends.  An
+    interval somebody already set shorter is left as it is.
+    """
+    if sys.getswitchinterval() > _SWITCH_INTERVAL:
+        sys.setswitchinterval(_SWITCH_INTERVAL)
 
 
 def _tls_lock_path() -> Path:
@@ -3829,6 +4303,11 @@ class FifoSendLock:
         self._ahead: collections.deque[asyncio.Future[None]] = collections.deque()
 
     @property
+    def locked(self) -> bool:
+        """Whether the lock is owned; nobody waits for one that is not."""
+        return self._locked
+
+    @property
     def ahead_waiting(self) -> int:
         """How many waiters asked to go ahead and do not own the lock yet."""
         return sum(not fut.done() for fut in self._ahead)
@@ -3940,13 +4419,56 @@ def _run_worktree_dir(work_dir: object) -> str:
     return "" if marker is None else str(Path(*parts[: marker + 2]))
 
 
+def _settle_send(fut: ConcurrentFuture[None], task: asyncio.Task[None]) -> None:
+    """Give *fut*, the future of a queued send, the outcome of *task*, which ran the send.
+
+    As ``asyncio.run_coroutine_threadsafe`` does for the future it
+    returns: a cancelled task cancels *fut*, a *fut* that was
+    cancelled meanwhile (its client left,
+    :meth:`WebPrinter.remove_client`) stays as it is, and any other
+    takes the task's exception or its completion.  The callbacks of
+    *fut* then take the send off its client's pending sends and
+    backlog.
+    """
+    if task.cancelled():
+        fut.cancel()
+    if not fut.set_running_or_notify_cancel():
+        return
+    exc = task.exception()
+    if exc is None:
+        fut.set_result(None)
+    else:
+        fut.set_exception(exc)
+
+
+def _cancel_send(task: asyncio.Task[None], fut: ConcurrentFuture[None]) -> None:
+    """Completion callback of *fut*: when it was cancelled, cancel *task*, its send.
+
+    A client that leaves has the futures of its pending sends
+    cancelled by whatever thread removes it
+    (:meth:`WebPrinter.remove_client`); a send that has started and
+    waits is a task of the event loop.  Removed on that loop, the
+    client's sends are cancelled before the removal returns, so none
+    whose turn had just come writes after it (a client that is told
+    it is no longer admitted is sent nothing else); removed from
+    another thread, they are cancelled on the loop, as
+    ``asyncio.run_coroutine_threadsafe`` has it for its future.
+    """
+    if fut.cancelled():
+        loop = task.get_loop()
+        if loop is asyncio._get_running_loop():
+            task.cancel()
+        else:
+            loop.call_soon_threadsafe(task.cancel)
+
+
 class WebPrinter(JsonPrinter):
     """Printer that broadcasts JSON events to connected WebSocket clients.
 
     Thread-safe: ``broadcast()`` is called from agent task-runner threads
     and the asyncio event loop.  A lock protects the client set, and
-    ``asyncio.run_coroutine_threadsafe`` is used to schedule sends on
-    the event loop from non-async threads.
+    a send is queued for the event loop, which is woken to start what
+    is queued (:meth:`_queue_send`), from non-async threads.
     """
 
     def __init__(self) -> None:
@@ -3956,15 +4478,29 @@ class WebPrinter(JsonPrinter):
         # The guest of each peer a guest's session token admitted
         # (kiss.server.users); a peer without an entry is the owner's.
         # What is sent for a chat tab goes to the remote peers of the
-        # tab's user only (``_send_to_remote_clients``), and a user's
+        # tab's user only (``_queue_sends``), and a user's
         # ``tabs_state`` to that user's peers (``broadcast_to_user``).
         self._guests: dict[ServerConnection, str] = {}
-        # The remote peers that are another daemon's streams, each
-        # relaying one chat tab of that daemon (``RemoteTab``): no
-        # browser, so the user of a tab does not narrow what they are
-        # sent for it (that daemon's guests have tabs here under users
-        # of their own, see ``tab_registry.peer_user``).
-        self._streams: set[ServerConnection] = set()
+        # The peers that a registered machine's key admitted: that
+        # machine's daemon, over its streams (each relaying one chat
+        # tab of that daemon, ``RemoteTab``, or the pages and shells of
+        # this machine), its request links, or a connection that says
+        # nothing of what it is for.  Such a peer is no user's by its
+        # admission: that daemon names whose each command is, and may
+        # be another person's.  Kept with each are the users it stands
+        # for: those whose tab a command of it that this machine
+        # admitted named (``register_local_tab``; that daemon's guests
+        # have tabs here under users of their own, see
+        # ``tab_registry.peer_user``), and the owner once it was
+        # answered what only the owner is (``_stands_for_locked``).  It
+        # is sent what is a user's, a tab's events and what names no
+        # tab alike, only when it stands for that user
+        # (``_is_sent_locked``).
+        self._peer_users: dict[ServerConnection, set[str]] = {}
+        # The peers that show no chat tab (another daemon's stream of
+        # this machine's terminals and browser pages, ``"views": true``
+        # in its role): what is sent for a chat tab is not sent to them.
+        self._view_clients: set[ServerConnection] = set()
         # Local peers (token-authenticated loopback connections:
         # ``daemon_client`` runs) are kept apart from
         # ``_remote_clients`` because task-event copies reach only
@@ -3975,7 +4511,10 @@ class WebPrinter(JsonPrinter):
         # socket (``"link": true`` in its ``auth`` frame).  Such a peer
         # only ever wants the replies to its own requests, so it is
         # kept out of both sets above: it gets connection-scoped
-        # replies and global events, never the tab-stamped task copies
+        # replies and the global events of its user (the guest's whose
+        # session token admitted it, else the owner's; a machine's
+        # link: of the users it stands for, ``_peer_users``), never
+        # the tab-stamped task copies
         # (streamed tokens, status, a whole ``task_events`` transcript
         # replayed by someone's history click) that ``broadcast`` fans
         # out to every other peer.
@@ -3983,12 +4522,27 @@ class WebPrinter(JsonPrinter):
         # The peers (of any set above) that join the parts of a big
         # frame; see ``add_client`` and ``_timed_send``.
         self._parts_clients: set[ServerConnection] = set()
+        # The pages of this machine (see ``add_client``): like a local
+        # peer, none is held for room between the parts of a big frame.
+        self._near_clients: set[ServerConnection] = set()
+        # The clients that take several frames in one (``"bundle": true``
+        # in their ``auth`` frame) and, for each, the queued send a
+        # frame may still join (:meth:`_queue_send`).  Under ``_ws_lock``.
+        self._bundle_clients: set[ServerConnection] = set()
+        self._open_bundles: dict[ServerConnection, _Bundle] = {}
+        # Those of ``_parts_clients`` that gather the slices of a
+        # transcript (``"slices": true`` in their ``auth`` frame); see
+        # ``add_client`` and ``_locked_send``.
+        self._slice_clients: set[ServerConnection] = set()
         # The connections of the chat pages, and whether each loads
         # transcripts in pieces (:meth:`note_page`).
         self._pages: dict[str, bool] = {}
         # Which local connection addressed which tab ids (keyed by
         # connection id); see ``register_local_tab``.
         self._local_tab_sets: dict[str, set[str]] = {}
+        # The headless tabs kept subscribed to a run they do not show,
+        # each with that run's task; see ``keep_unshown``.
+        self._unshown_runs: dict[str, str] = {}
         self._conn_endpoints: dict[str, ServerConnection] = {}
         self._ws_lock = threading.RLock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -3999,6 +4553,27 @@ class WebPrinter(JsonPrinter):
         self._send_backlog: dict[Any, int] = {}
         self._max_send_backlog: int = _SEND_BACKLOG_MAX_CHARS
         self._send_locks: dict[Any, FifoSendLock] = {}
+        # The sends queued since the event loop was last woken, which
+        # that wake-up starts (:meth:`_queue_send`), and the loop it
+        # woke; None once the loop has taken them (:meth:`_start_sends`).
+        # Under ``_ws_lock``.
+        self._outbox: list[_QueuedSend] | None = None
+        self._outbox_loop: asyncio.AbstractEventLoop | None = None
+        # The sends the event loop has taken and not started yet, the
+        # loop that took them, and whether a turn of that loop is
+        # booked to go on with them (:meth:`_start_some_sends`).  The
+        # event loop's alone.
+        self._unstarted: collections.deque[_QueuedSend] = collections.deque()
+        self._unstarted_loop: asyncio.AbstractEventLoop | None = None
+        self._starting_later = False
+        # The turns of the sends that write the parts of long frames
+        # (:meth:`_turn_for_parts`): the loop they are turns of, the
+        # lock the sends whose slice is over queue on, and until when
+        # parts are written before that loop gets a turn.  The event
+        # loop's alone.
+        self._parts_loop: asyncio.AbstractEventLoop | None = None
+        self._parts_turn = asyncio.Lock()
+        self._parts_until = 0.0
         self._send_timeout: float = _SEND_TIMEOUT
         # Asked on the event loop before each frame is written to an
         # endpoint (:meth:`_locked_send`): True for one that must be
@@ -4010,6 +4585,11 @@ class WebPrinter(JsonPrinter):
         # sent the remote password (:meth:`broadcast`).  Kept by the
         # server's connection handler, on the event loop.
         self.guest_conns: set[str] = set()
+        # Connection ids of the clients that a session admitted, whoever
+        # its user is: their browser holds that session and no remote
+        # password, and is sent none (:meth:`broadcast`).  Kept as
+        # ``guest_conns`` is.
+        self.session_conns: set[str] = set()
         # tabId -> pending worktree dir of that tab's finished (or
         # running) worktree task; see _track_worktree_event().
         self._tab_worktree_dirs: dict[str, str] = {}
@@ -4385,11 +4965,32 @@ class WebPrinter(JsonPrinter):
         # password stored than before sends its page
         # (``remotePasswordChanged``), not at all, like the other
         # events that say what is the owner's (``OWNER_EVENT_TYPES``).
+        # The connection of a registered machine's daemon is no user's:
+        # what answers a command on it is for the user whose command
+        # the calling code runs, a guest here when that daemon
+        # forwarded it for one.
+        # Nor does the browser of a session hold the password, the
+        # owner's own included (``session_conns``): a sign-out ends the
+        # session, and nothing but another password ends the password.
+        # Its ``configData`` goes out without it too, and it is told of
+        # no new one, which it may store all the same.  That of the
+        # owner's session says that its page holds one (``signOut``,
+        # as the tunnel's status says it): the settings are the first
+        # answer the Settings sheet is painted from, and a password box
+        # typed in and emptied before the page knew would be saved as
+        # an empty password, which lets nobody in from outside.
+        sender_is_guest = user_context.current() is not None
         if conn_id:
-            for_guest = conn_id in self.guest_conns
+            for_guest = conn_id in self.guest_conns or (
+                sender_is_guest
+                and locked_call(self._ws_lock, self._of_a_machine_locked, conn_id)
+            )
         else:
-            for_guest = user_context.current() is not None
+            for_guest = sender_is_guest
+        of_session = conn_id in self.session_conns
         if for_guest and event.get("type") in OWNER_EVENT_TYPES:
+            return
+        if of_session and event.get("type") == "remotePasswordChanged":
             return
         if event.get("type") == "configData":
             cfg = event.get("config")
@@ -4399,19 +5000,29 @@ class WebPrinter(JsonPrinter):
                     or os.environ.get("KISS_WORKDIR", "")
                     or os.getcwd()
                 )
-            if isinstance(cfg, dict) and for_guest:
+            if isinstance(cfg, dict) and (for_guest or of_session):
                 cfg["remote_password"] = ""
+            if of_session and not for_guest:
+                event["signOut"] = True
 
         slot = self._take_replay_slot(event)
         if slot is not None or conn_id:
             # A replay: either a running task's, whose sends were
             # reserved under ``delivery_lock`` by ``replay_snapshot``
             # (supply the payload), or a ``ready``-driven one delivered
-            # to one connection.
-            data = json.dumps(self._shown_in_tab(event))
+            # to one connection.  The text of a long transcript can
+            # travel in slices (``local_endpoint.Transcript``).
+            data = local_endpoint.frame_text(self._shown_in_tab(event))
             if slot is not None:
                 slot.set_result(data)
             else:
+                if event.get("type") == "browserTabs":
+                    # The pages of the owner's browser, which only the
+                    # owner is answered (a ``browserList``, a ``ready``):
+                    # a machine's peer that is, stands for the owner.
+                    # First, so that it misses no page that opens
+                    # while the answer is on its way.
+                    locked_call(self._ws_lock, self._stands_for_locked, conn_id, "")
                 self._send_to_conn(
                     conn_id, data, ahead=event.get("type") in URGENT_REPLY_TYPES,
                     user=conn_user,
@@ -4425,7 +5036,7 @@ class WebPrinter(JsonPrinter):
             # Encoded first: a transcript payload can be large, and the
             # lock serializes every task's deliveries.
             kept = self._tab_stamped_task_record(event)
-            data = "" if record_only else json.dumps(self._shown_in_tab(event))
+            data = "" if record_only else local_endpoint.frame_text(self._shown_in_tab(event))
             locked_call(self.delivery_lock, self._deliver_tab_stamped, event, kept, data)
             return
 
@@ -4490,7 +5101,7 @@ class WebPrinter(JsonPrinter):
         Args:
             event: The ``talk`` event (no ``tabId`` stamp).
         """
-        targets = set(self._fanout_targets(event.get("taskId")))
+        targets = set(self._fanout_plan(event.get("taskId"))[0])
         if (
             targets
             and user_context.current() is None
@@ -4499,14 +5110,22 @@ class WebPrinter(JsonPrinter):
             self._play_talk_clip_locally(event)
         locked_call(self.delivery_lock, self._fanout_stamped, event)
 
-    def _local_client_addressed(self, tab_ids: set[str]) -> bool:
+    def _local_client_addressed(self, tab_ids: set[str], streams: bool = False) -> bool:
         """Return True when a local client addressed one of *tab_ids*.
+
+        Another daemon's stream records the tabs it addresses as a
+        local client does (:meth:`register_local_tab`) and is sent what
+        the remote clients are (:meth:`add_client`).  It counts as one
+        with *streams* only: the pages it relays a talk to play the
+        clip themselves.
 
         Runs on the task thread of the ``talk`` tool, so the lock goes
         through ``locked_call`` like every other printer lock a Stop
         injection can reach.
         """
-        return locked_call(self._ws_lock, self._local_client_addressed_locked, tab_ids)
+        return locked_call(
+            self._ws_lock, self._local_client_addressed_locked, tab_ids, streams,
+        )
 
     def local_client_addressed(self, tab_id: str) -> bool:
         """Return True when a connected local client addressed *tab_id*.
@@ -4514,16 +5133,44 @@ class WebPrinter(JsonPrinter):
         A ``daemon_client`` run addresses its own ``api-…`` tab on the
         connection it waits on; the server keeps such a tab's
         subscription when a web app closes it (see
-        :meth:`JsonPrinter.cleanup_tab`).
+        :meth:`JsonPrinter.cleanup_tab`).  Another daemon's stream
+        counts as one: its closed tab stays a target of what is sent
+        for a watching tab by name, which the stream is sent
+        (:meth:`JsonPrinter.broadcast_transient`: an ``askUserDone``,
+        a model pick, the suggested next task).
 
         Args:
             tab_id: The frontend tab id.
         """
-        return self._local_client_addressed({tab_id})
+        return self._local_client_addressed({tab_id}, streams=True)
 
-    def _local_client_addressed_locked(self, tab_ids: set[str]) -> bool:
+    def _local_client_addressed_locked(self, tab_ids: set[str], streams: bool) -> bool:
         """``_local_client_addressed`` under ``_ws_lock``."""
-        return any(tabs & tab_ids for tabs in self._local_tab_sets.values())
+        return any(
+            tabs & tab_ids
+            and (streams or self._conn_endpoints.get(conn_id) in self._local_clients)
+            for conn_id, tabs in self._local_tab_sets.items()
+        )
+
+    def only_local_clients_addressed(self, tab_id: str) -> bool:
+        """Return True when the clients that addressed *tab_id* are local clients, one at least.
+
+        Such a tab can be headless: its copies then go to the local
+        clients only (:meth:`_fanout_stamped`).  A registered machine's
+        stream addresses its tab as a local client does
+        (:meth:`register_local_tab`) but is sent what the remote
+        clients are (:meth:`add_client`): the tab it addressed must
+        stay a viewer, or that machine relays nothing of the run.
+
+        Args:
+            tab_id: The frontend tab id.
+        """
+        return locked_call(self._ws_lock, self._only_local_clients_addressed_locked, tab_id)
+
+    def _only_local_clients_addressed_locked(self, tab_id: str) -> bool:
+        """``only_local_clients_addressed`` under ``_ws_lock``."""
+        addressed = self._addressed_by_locked(tab_id)
+        return bool(addressed) and addressed <= self._local_clients
 
     @staticmethod
     def _play_talk_clip_locally(event: dict[str, Any]) -> bool:
@@ -4570,7 +5217,8 @@ class WebPrinter(JsonPrinter):
         self, event: dict[str, Any], data: str, persist_id: str, record_only: bool,
     ) -> None:
         """Under ``delivery_lock``: record, persist and fan out a task event."""
-        self._record_task_event(event)
+        if self._record_task_event(event):
+            data = json.dumps(event)  # a step's usage, brought up to date as it was recorded
         if persist_id:
             _queue_chat_event(data, task_id=persist_id)
         if not record_only:
@@ -4595,11 +5243,12 @@ class WebPrinter(JsonPrinter):
         produce ambiguous JSON with duplicate keys — routed correctly
         today only because parsers happen to keep the last member.
 
-        A headless tab's copy (a tab closed on every surface, kept
-        subscribed for the local client that addressed it, see
-        :meth:`JsonPrinter.cleanup_tab`) goes to local peers only: no
+        A headless tab's copy (a tab no surface shows, subscribed for
+        the local client that addressed it, see
+        :meth:`JsonPrinter.subscribe_tab`) goes to local peers only: no
         web app has the tab, and a browser must not learn of a tab
-        the user closed.
+        the user closed.  The streams that addressed the tab get it
+        too, unless the tab shows another chat there (:meth:`keep_unshown`).
 
         Args:
             event: The task event (carrying ``taskId``).
@@ -4626,18 +5275,111 @@ class WebPrinter(JsonPrinter):
             copy = f'{stem}, "tabId": {json.dumps(tab_id)}}}'
             if tab_id in headless:
                 self._send_to_local_clients(copy, tab_id)
+                # Whose tab is asked before ``_ws_lock`` is taken, never
+                # under it: see ``_send_to_ws_clients``.
+                user = self.tab_user(tab_id)
+                for endpoint in locked_call(self._ws_lock, self._followers_locked, tab_id, user):
+                    self._schedule_send(endpoint, copy)
             else:
                 self._send_to_ws_clients(copy, tab_id)
+
+    def keep_unshown(self, tab_id: str, task_id: str) -> None:
+        """Note that headless *tab_id* is kept subscribed to *task_id*, a run it does not show.
+
+        A headless tab's copies go to the local peers and to the
+        streams that addressed the tab (:meth:`_fanout_stamped`).  Such
+        a stream is another daemon's: a page of this machine closed the
+        tab while its task ran (the server's ``_headless_client_task``
+        keeps the subscription), but that machine still shows the tab,
+        and its pages get the run through the tab's copies alone.  Sent
+        to local peers only, the copies stopped at the close: the
+        transcript there ended in the middle and no result came.
+
+        Not so when the tab shows another chat than the kept run's (a
+        chat was opened in it while its own run went on, then the tab
+        was closed here, or the run's client came back for it): that
+        machine's pages show the other chat in the tab, so the copies
+        go to the local peers alone.  Nor is the tab sent by name what
+        the tabs watching the run are (a model pick, an ``askUserDone``,
+        the run's end, :meth:`JsonPrinter._fanout_targets`): they would
+        change the other chat's tab.  Nor does a subscription to
+        another task that makes the tab a viewer again make it a
+        viewer of this run (:meth:`JsonPrinter._fanout_plan`).
+
+        The server notes the run before the cleanup that leaves the
+        tab headless, and ends the note after any other cleanup of the
+        tab (``_printer_cleanup_tab``): no copy of the kept
+        subscription finds a headless tab without it.
+
+        Args:
+            tab_id: The frontend tab id.
+            task_id: The kept run's task, or ``""`` once the tab is kept
+                for no such run.
+        """
+        if task_id:
+            locked_call(self._ws_lock, self._unshown_runs.__setitem__, tab_id, task_id)
+        else:
+            locked_call(self._ws_lock, self._unshown_runs.pop, tab_id, None)
+
+    def _unshown(self, tab_id: str, key: str) -> bool:
+        """Return whether *tab_id* is kept subscribed to the task *key* while it shows another chat.
+
+        Args:
+            tab_id: The frontend tab id.
+            key: The task's key.
+        """
+        return locked_call(self._ws_lock, self._unshown_runs.get, tab_id) == key
+
+    def _followers_locked(self, tab_id: str, user: str) -> list[ServerConnection]:
+        """Under ``_ws_lock``: the streams that get the copies of the headless *tab_id*.
+
+        Those of the remote peers that are sent what is sent for a tab
+        of *user* (:meth:`_clients_of_locked`) which addressed the tab:
+        a stream does, as a local client does, and no browser
+        (:meth:`register_local_tab`).
+
+        Args:
+            tab_id: The frontend tab id.
+            user: Whose tab that is, asked before the lock was taken: a
+                guest's address, ``""`` for the owner.
+        """
+        if tab_id in self._unshown_runs:
+            return []
+        addressed = self._addressed_by_locked(tab_id)
+        return [
+            endpoint
+            for endpoint in self._clients_of_locked(user, self._remote_clients, tab=True)
+            if endpoint in addressed
+        ]
+
+    def _addressed_by_locked(self, tab_id: str) -> set[ServerConnection | None]:
+        """Under ``_ws_lock``: the peers whose connection addressed *tab_id*.
+
+        Local clients and streams (:meth:`register_local_tab`); ``None``
+        stands for a connection that is bound to no peer any more.
+        """
+        return {
+            self._conn_endpoints.get(conn_id)
+            for conn_id, tabs in self._local_tab_sets.items()
+            if tab_id in tabs
+        }
 
     def _local_clients_for_tab(self, tab_id: str) -> list[ServerConnection]:
         """Local clients that receive a task event copy stamped *tab_id*.
 
-        Peers that never addressed a tab keep receiving every copy.  A
+        Peers that never addressed a tab keep receiving every copy of
+        the owner's tabs.  A
         headless peer that addressed only OTHER tabs (a ``run_agent``
         or benchmark client driving its own ``api-…`` tab) is skipped:
         sending every streamed token of every task to dozens of such
         clients multiplied the event loop's work by the number of
         clients and starved it (drain timeouts dropped clients).
+
+        A tab that is not the owner's goes to the peers that addressed
+        it and to no other: a program that named no tab is the owner's,
+        and what a guest's task writes is not the owner's to read.  The
+        program that runs a guest's scheduled task or sub-agent named
+        the tab it runs in.
 
         Args:
             tab_id: The frontend tab id the copy is stamped with.
@@ -4645,25 +5387,42 @@ class WebPrinter(JsonPrinter):
         Returns:
             The connections to schedule the copy on.
         """
-        return locked_call(self._ws_lock, self._local_clients_for_tab_locked, tab_id)
+        # Whose tab is asked before ``_ws_lock`` is taken, never under
+        # it: see ``_send_to_ws_clients``.
+        user = self.tab_user(tab_id)
+        return locked_call(self._ws_lock, self._local_clients_for_tab_locked, tab_id, user)
 
-    def _local_clients_for_tab_locked(self, tab_id: str) -> list[ServerConnection]:
-        """``_local_clients_for_tab`` under ``_ws_lock``."""
+    def _local_clients_for_tab_locked(self, tab_id: str, user: str) -> list[ServerConnection]:
+        """``_local_clients_for_tab`` under ``_ws_lock``.
+
+        Args:
+            tab_id: The frontend tab id the copy is stamped with.
+            user: Whose tab that is, asked before the lock was taken: a
+                guest's address, ``""`` for the owner.
+        """
+        addressed: set[Any] = set()
         skip: set[Any] = set()
         for conn_id, tabs in self._local_tab_sets.items():
-            if tabs and tab_id not in tabs:
-                endpoint = self._conn_endpoints.get(conn_id)
-                if endpoint is not None:
-                    skip.add(endpoint)
+            endpoint = self._conn_endpoints.get(conn_id)
+            if endpoint is None:
+                continue
+            if tab_id in tabs:
+                addressed.add(endpoint)
+            elif tabs:
+                skip.add(endpoint)
+        if user:
+            return [w for w in self._local_clients if w in addressed]
         return [w for w in self._local_clients if w not in skip]
 
     def replay_conn_ids(self, tab_id: str) -> list[str]:
         """Return the ids of the connections a broadcast replay of *tab_id* reaches.
 
-        Every remote browser of the tab's user and every stream of
-        another daemon, plus the local peers a
+        Every remote browser and stream of the tab's user
+        (:meth:`_is_sent_locked`: a machine's stream, when it stands
+        for that user) that shows chat tabs, plus the local peers a
         task-event copy stamped *tab_id* goes to
-        (:meth:`_local_clients_for_tab`); a daemon-link peer is never
+        (:meth:`_local_clients_for_tab`: of a guest's tab, the ones
+        that addressed it); a daemon-link peer is never
         one.  A ``ready`` that seeded the
         empty registry replays the seeded tabs to each of them
         separately, connection-scoped, so every replay refreshes the
@@ -4673,11 +5432,11 @@ class WebPrinter(JsonPrinter):
         Args:
             tab_id: The frontend tab the replay is stamped with.
         """
-        user = self.tab_user(tab_id)  # before ``_ws_lock``: see ``_send_to_remote_clients``
+        user = self.tab_user(tab_id)  # before ``_ws_lock``: see ``_send_to_ws_clients``
         with self._ws_lock:
             recipients = {
-                *self._clients_of_locked(user, self._remote_clients, streams=True),
-                *self._local_clients_for_tab_locked(tab_id),
+                *self._clients_of_locked(user, self._remote_clients, tab=True),
+                *self._local_clients_for_tab_locked(tab_id, user),
             }
             return [
                 conn_id for conn_id, endpoint in self._conn_endpoints.items()
@@ -4693,68 +5452,106 @@ class WebPrinter(JsonPrinter):
         :meth:`_local_clients_for_tab`).  The per-connection set lives
         only here, in ``_local_tab_sets``, under the printer lock.
 
+        The peer of a registered machine's daemon (its stream) stands
+        for the tab's user from then on (:meth:`_is_sent_locked`): the
+        command that named the tab was admitted as that user's, and
+        the tab was made that user's before it was (``ServerApi.dispatch``).
+
         Args:
             conn_id: The local connection's id.
             tab_id: The frontend tab id seen on a local command.
         """
+        user = self.tab_user(tab_id)  # before ``_ws_lock``: see ``_send_to_ws_clients``
         with self._ws_lock:
             self._local_tab_sets.setdefault(conn_id, set()).add(tab_id)
+            self._stands_for_locked(conn_id, user)
 
-    def unregister_local_tabs(self, conn_id: str) -> None:
+    def _stands_for_locked(self, conn_id: str, user: str) -> None:
+        """Under ``_ws_lock``: note that the connection *conn_id* stands for *user*.
+
+        Only the peer of a registered machine's daemon stands for
+        users (``_peer_users``): any other connection is its own
+        user's for as long as it lives, and nothing is noted for it.
+        Nor for that daemon's link, which stands for nobody whatever
+        it asked: it shows no tab and no page, and is sent the answers
+        to its requests alone.
+
+        Args:
+            conn_id: The connection a command of *user* was admitted
+                on, or an answer that is *user*'s alone is sent to.
+            user: A guest's address or the user of a tab kept for
+                another daemon's guest, ``""`` for the owner.
+        """
+        endpoint = self._conn_endpoints.get(conn_id)
+        if endpoint in self._peer_users and endpoint not in self._link_clients:
+            self._peer_users[endpoint].add(user)
+
+    def _of_a_machine_locked(self, conn_id: str) -> bool:
+        """Under ``_ws_lock``: whether a registered machine's key admitted the connection *conn_id*.
+
+        Such a connection is that machine's daemon's and no user's
+        (:meth:`add_client`).
+
+        Args:
+            conn_id: A connection's id.
+        """
+        return self._conn_endpoints.get(conn_id) in self._peer_users
+
+    def unregister_local_tabs(self, conn_id: str) -> set[str]:
         """Drop a disconnected local connection's local-tab registrations.
 
         Args:
             conn_id: The local connection's id.
+
+        Returns:
+            The tabs the connection had addressed.
         """
         with self._ws_lock:
-            self._local_tab_sets.pop(conn_id, None)
-
-    def _send_to_remote_clients(self, data: Payload, tab_id: str = "") -> None:
-        """Send a pre-serialised JSON payload to remote clients only.
-
-        Remote peers are browsers, the owner's (password-authenticated,
-        or on this machine) and the guests' (admitted with a session
-        token), and the streams of the daemons that have this machine
-        registered.  A browser mirrors the chat tabs of its user: what
-        is sent for a tab reaches the browsers of the tab's user and
-        every stream (its daemon relays the frames of its own tab).
-        Any other payload reaches the owner's browsers and every
-        stream, and no guest: what a guest is sent that names no tab
-        is sent to that guest (:meth:`_send_to_user`).
-
-        Args:
-            data: The JSON payload (already encoded with ``json.dumps``)
-                or a reserved replay slot that resolves to it.
-            tab_id: The chat tab the payload is sent for; empty for a
-                global event.
-        """
-        # Whose tab is asked before ``_ws_lock`` is taken, never under
-        # it: the tab registry's lock is held around a send by
-        # ``RemoteTabs._end_stream``.
-        user = self.tab_user(tab_id) if tab_id else ""
-        for endpoint in locked_call(
-            self._ws_lock, self._clients_of_locked, user, self._remote_clients, True,
-        ):
-            self._schedule_send(endpoint, data)
+            return self._local_tab_sets.pop(conn_id, set())
 
     def _clients_of_locked(
-        self, user: str | None, clients: Iterable[ServerConnection], streams: bool = False,
+        self, user: str | None, clients: Iterable[ServerConnection], tab: bool = False,
     ) -> list[ServerConnection]:
-        """Under ``_ws_lock``: those of *clients* that are *user*'s.
+        """Under ``_ws_lock``: those of *clients* that are sent what is *user*'s.
 
         Args:
             user: A guest's address, ``""`` for the owner, ``None`` for
                 everybody.
             clients: Remote or daemon-link peers.
-            streams: Whether the streams of other daemons among
-                *clients* are wanted whoever *user* is: what is sent
-                for a tab.
+            tab: Whether the payload is sent for a chat tab: a peer
+                that shows none (``_view_clients``) is left out,
+                whoever it stands for.
         """
         return [
             ws for ws in clients
-            if user is None or self._guests.get(ws, "") == user
-            or (streams and ws in self._streams)
+            if not (tab and ws in self._view_clients) and self._is_sent_locked(ws, user)
         ]
+
+    def _is_sent_locked(self, ws: ServerConnection, user: str | None) -> bool:
+        """Under ``_ws_lock``: whether the peer *ws* is sent what is *user*'s.
+
+        The one rule of who is sent a tab's events and the events that
+        name no tab, for every remote and daemon-link peer.  A peer is
+        the user's whose credential admitted it: the guest's of a
+        session token, else the owner's (the remote password, this
+        machine's token).  The peer of a registered machine's daemon
+        is nobody's by its admission (:meth:`add_client`): it is sent
+        what is *user*'s only once it stands for *user*
+        (``_peer_users``), so the daemon of another person, who is a
+        guest here, is told nothing of this machine's owner or of
+        another guest.  What is everybody's is the owner's to such a
+        peer: it is said so on a machine of one user only
+        (:meth:`_send_global`).
+
+        Args:
+            ws: A remote or daemon-link peer.
+            user: A guest's address, ``""`` for the owner, ``None`` for
+                everybody.
+        """
+        stands_for = self._peer_users.get(ws)
+        if stands_for is not None:
+            return (user or "") in stands_for
+        return user is None or self._guests.get(ws, "") == user
 
     def connected_users(self) -> list[str]:
         """Return the owner (``""``) and then every guest with a peer connected."""
@@ -4765,9 +5562,10 @@ class WebPrinter(JsonPrinter):
 
         The owner's clients are the browsers and daemon-link peers no
         guest's session token admitted and every local peer; a guest's
-        are the peers that guest's tokens admitted.  Sent under
-        ``delivery_lock``, as an event stamped with an empty tab is
-        (:meth:`broadcast`).
+        are the peers that guest's tokens admitted.  The peer of a
+        registered machine's daemon is a client of the users it stands
+        for (:meth:`_is_sent_locked`).  Sent under ``delivery_lock``,
+        as an event stamped with an empty tab is (:meth:`broadcast`).
 
         Args:
             user: A guest's address, or ``""`` for the owner.
@@ -4802,8 +5600,11 @@ class WebPrinter(JsonPrinter):
 
         An event that names a chat tab (a ``subagentDone``, see
         :func:`~kiss.server.json_printer.named_tab`) goes to the
-        browsers and the daemon-link peers of that tab's user, to every
-        stream and to every local peer: it tells of the tab and of the
+        browsers, the streams and the daemon-link peers of that tab's
+        user and to the local peers (every
+        one for a tab of the
+        owner's, those that addressed it for another user's): it tells
+        of the tab and of the
         task of a sub-agent of it (``openSubagentTab``), which no other
         user's link is to learn.  One of :data:`EVERYBODY_EVENT_TYPES`
         goes to every peer on a machine of one user; where the machine
@@ -4816,6 +5617,13 @@ class WebPrinter(JsonPrinter):
         browsers no guest's token admitted, the local and the
         daemon-link peers) when it runs for no guest.  Whatever is not
         a guest's own leaves through :meth:`_send_to_ws_clients`.
+        The stream or link of a registered machine's daemon is a peer
+        of the users it stands for, and of no other
+        (:meth:`_is_sent_locked`): what this machine's browser opens,
+        shows and closes (``openBrowserTab``, ``browserState``,
+        ``closeBrowserTab``, ``browserError``), the owner's like any
+        event that runs for no guest, reaches such a stream only once
+        it stands for the owner, and such a link never.
 
         Args:
             event: The event, for its type and the tab it names.
@@ -4839,14 +5647,14 @@ class WebPrinter(JsonPrinter):
             return
         self._send_to_ws_clients(data, about=about)
         if everybody and not about:
-            for guest in self.connected_users()[1:]:
-                self._send_to_user(guest, data, links=False)
+            for guest_user in self.connected_users()[1:]:
+                self._send_to_user(guest_user, data, links=False)
         if links:
-            # Whose tab is asked outside ``_ws_lock``, as in ``_send_to_remote_clients``.
+            # Whose tab is asked outside ``_ws_lock``, as in ``_send_to_ws_clients``.
             whose = self.tab_user(about) if about else None if everybody else ""
             self._send_to_link_clients(data, whose)
 
-    def _send_to_local_clients(self, data: Payload, tab_id: str = "") -> None:
+    def _send_to_local_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
         """Send a pre-serialised JSON payload to local peers only.
 
         Local peers are Python clients that authenticated with the
@@ -4859,10 +5667,24 @@ class WebPrinter(JsonPrinter):
                 task-event copy; only the peers that can show that tab
                 receive it (see :meth:`_local_clients_for_tab`).  Empty
                 for global events, which reach every peer.
+            about: The chat tab a global event names
+                (:func:`~kiss.server.json_printer.named_tab`).  What
+                names a tab of the owner's reaches every peer; what
+                names another user's tab (the tab of a sub-agent that
+                opened or ended under it, with the task it runs)
+                reaches the peers that addressed that tab, as the
+                tab's own events do.
         """
         endpoints: Iterable[ServerConnection]
+        # Whose tab is asked before ``_ws_lock`` is taken, never under
+        # it: see ``_send_to_ws_clients``.
+        guest = self.tab_user(about) if about and not tab_id else ""
         if tab_id:
             endpoints = self._local_clients_for_tab(tab_id)
+        elif guest:
+            endpoints = locked_call(
+                self._ws_lock, self._local_clients_for_tab_locked, about, guest,
+            )
         else:
             endpoints = locked_call(self._ws_lock, self._local_clients.copy)
         for endpoint in endpoints:
@@ -4874,15 +5696,28 @@ class WebPrinter(JsonPrinter):
         Factored out of :meth:`broadcast` so fan-out copies for
         subscribed viewer tab ids reuse the same dispatch and pending-
         future tracking as the primary broadcast.  Fans out to BOTH
-        remote and local clients in lockstep by
-        delegating to :meth:`_send_to_remote_clients` and
-        :meth:`_send_to_local_clients` (per-endpoint FIFO order is
-        preserved by each endpoint's ``send_lock``).  Daemon-link peers
+        remote and local clients (:meth:`_queue_sends`;
+        per-endpoint FIFO order is preserved by each endpoint's
+        ``send_lock``).  Daemon-link peers
         are not clients in this sense: :meth:`broadcast` sends them
         global events through :meth:`_send_to_link_clients` and
         nothing else.  A payload that names no tab reaches no guest's
         browser from here: :meth:`_send_global` sends the guests their
         share of it.
+
+        The clients are picked and their sends queued in one step
+        (:meth:`_queue_sends`), under one hold of ``_ws_lock`` and
+        one mark against an injected Stop (:meth:`_schedule_send`):
+        this runs once per streamed token and viewer tab, and a hold
+        to pick the remote peers, one to pick the local ones, and a
+        hold and a mark per send kept the task thread busy after it
+        had woken the event loop, which waits for the interpreter
+        meanwhile (with four viewers of a tab the loop began to
+        write some 7 us later).  A Stop injected into the calling
+        task thread meanwhile is therefore raised once the payload
+        is queued for all of its clients, not between two of them:
+        microseconds later, and the clients of a tab have been sent
+        the same events.
 
         Args:
             data: The JSON payload (already encoded with ``json.dumps``)
@@ -4895,10 +5730,87 @@ class WebPrinter(JsonPrinter):
                 (:func:`~kiss.server.json_printer.named_tab`, a
                 ``tabMachine``): remote
                 delivery is narrowed to the browsers of its user, and
-                every local peer gets the payload, as a global event.
+                local delivery to every peer for a tab of the owner's,
+                to the peers that addressed it for another user's tab.
         """
-        self._send_to_remote_clients(data, tab_id or about)
-        self._send_to_local_clients(data, tab_id)
+        tab = tab_id or about
+        # Whose tab is asked before ``_ws_lock`` is taken, never under
+        # it: the tab registry's lock is held around a send by
+        # ``RemoteTabs._end_stream``.
+        user = self.tab_user(tab) if tab else ""
+        tool_interrupt.call_without_injection(self._hand_off_sends, data, tab_id, about, user)
+
+    def _hand_off_sends(self, data: Payload, tab_id: str, about: str, user: str) -> None:
+        """:meth:`_send_to_ws_clients`, on a thread that raises no injected Stop meanwhile."""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        for endpoint, backlog in locked_call(
+            self._ws_lock, self._queue_sends, loop, data, tab_id, about, user,
+        ):
+            self._drop_backlogged(loop, endpoint, backlog)
+
+    def _queue_sends(
+        self, loop: asyncio.AbstractEventLoop, data: Payload, tab_id: str, about: str, user: str,
+    ) -> list[tuple[ServerConnection, int]]:
+        """Under ``_ws_lock``: queue *data* for each client it is for, the remote peers first.
+
+        Remote peers are browsers, the owner's (password-authenticated,
+        or on this machine) and the guests' (admitted with a session
+        token), and the streams of the daemons that have this machine
+        registered.  A browser mirrors the chat tabs of its user: what
+        is sent for a tab reaches the browsers of the tab's user and
+        the machines' streams that stand for that user
+        (:meth:`_is_sent_locked`; the daemon of each relays the frames
+        of its own tab) and show chat tabs (a stream of this machine's
+        terminals and browser pages said that it shows none, see
+        :meth:`add_client`).  Any other payload reaches the owner's
+        browsers and the machines' streams that stand for the owner,
+        and no guest: what a guest is sent that names no tab is sent
+        to that guest (:meth:`_send_to_user`).  Who is sent it is
+        asked of every peer for every payload: no answer is kept.
+
+        Then the local peers: those that can show the tab of a
+        task-event copy (:meth:`_local_clients_for_tab`); those that
+        addressed the tab that any other payload names, when that tab
+        is not the owner's; every one for a payload that names a tab
+        of the owner's or none.  They are picked once the sends of the
+        remote peers are queued: the first of those wakes the event
+        loop, and what the task thread does before the wake-up delays
+        the frame more than what it does while the loop thread wakes.
+
+        Args:
+            loop: The event loop the sends run on.
+            data: The payload (:meth:`_send_to_ws_clients`).
+            tab_id: The tab a task-event copy is stamped with; empty
+                for any other payload.
+            about: The chat tab a payload stamped with none names;
+                empty when it names none.
+            user: Whose chat tab the payload is sent for; ``""`` for
+                the owner's and for a payload sent for no tab.
+
+        Returns:
+            The clients that had too much queued for them already
+            (:attr:`_max_send_backlog`), each with that backlog.
+        """
+        tab = tab_id or about
+        remote = self._clients_of_locked(user, self._remote_clients, bool(tab))
+        backlogged = self._queue_for(loop, data, remote)
+        local: Iterable[ServerConnection] = self._local_clients
+        if tab_id or user:
+            local = self._local_clients_for_tab_locked(tab, user)
+        return backlogged + self._queue_for(loop, data, local)
+
+    def _queue_for(
+        self, loop: asyncio.AbstractEventLoop, data: Payload, clients: Iterable[ServerConnection],
+    ) -> list[tuple[ServerConnection, int]]:
+        """Under ``_ws_lock``: queue *data* for each of *clients*; return the backlogged ones."""
+        backlogged = []
+        for endpoint in clients:
+            backlog = self._queue_send(loop, endpoint, data, False, "")
+            if backlog is not None and backlog > self._max_send_backlog:
+                backlogged.append((endpoint, backlog))
+        return backlogged
 
     def _send_to_link_clients(self, data: str, user: str | None = None) -> None:
         """Send a global event to the daemon-link peers of *user*.
@@ -4906,8 +5818,12 @@ class WebPrinter(JsonPrinter):
         Called by :meth:`broadcast` for an event with no task id or
         with an explicit empty ``tabId`` stamp only; a task-event copy
         never reaches a link peer, which wants just the replies to its
-        own requests (and the global events some of those replies are,
-        such as ``tabs_state``).
+        own requests.  A link is its user's: the guest's whose session
+        token admitted it, else the owner's.  The link of a registered
+        machine's daemon is a peer of the users it stands for
+        (:meth:`_is_sent_locked`): as a rule of nobody, since no tab
+        that a link names is noted for it, so it is sent the replies
+        to its requests and no more.
 
         Args:
             data: The JSON payload (already encoded with ``json.dumps``).
@@ -4998,8 +5914,50 @@ class WebPrinter(JsonPrinter):
                 self._send_locks[endpoint] = lock
         return lock
 
+    def queued_sends(self, endpoint: Any) -> list[ConcurrentFuture[None]]:
+        """Return the sends queued for *endpoint* that are not done yet.
+
+        A send queued for a client (:meth:`_schedule_send`: what a
+        command's handler says from its thread) takes its turn at the
+        client's send lock when the loop starts it, one wake-up of the
+        loop later (:meth:`_start_sends`), or several behind a queue
+        of thousands; a send made on the loop (:meth:`_locked_send`: a
+        direct reply) takes its turn at once.  A handler whose thread
+        is done before the loop looks at it again never lets the loop
+        run in between, so the direct reply to the client's next
+        command was written ahead of what the handler had said.  The
+        connection keeps what this returns when a command of its
+        client has been handled (:meth:`RemoteAccessServer._ws_handler`),
+        and the reply that tells the client that all before it has
+        been said (the ``pong`` of
+        :meth:`ServerApi.ping <kiss.server.sorcar.ServerApi.ping>`)
+        waits for those sends (:meth:`sends_done`).  What is queued for
+        the client later is nothing its earlier commands said, and is
+        not waited for: the loop answers a ``ping`` between two slices
+        of a queue of thousands (:meth:`_start_some_sends`).
+
+        Args:
+            endpoint: The client connection.
+        """
+        with self._ws_lock:
+            return list(self._pending_sends.get(endpoint, ()))
+
+    @staticmethod
+    async def sends_done(sends: list[ConcurrentFuture[None]]) -> None:
+        """On the event loop: wait until each of *sends* is done (:meth:`queued_sends`).
+
+        A send that failed, or was dropped with its client, is done too.
+
+        Args:
+            sends: Sends queued for one client.
+        """
+        unfinished = [asyncio.wrap_future(send) for send in sends if not send.done()]
+        if unfinished:
+            await asyncio.wait(unfinished)
+
     async def _locked_send(
-        self, endpoint: ServerConnection, data: Payload, ahead: bool = False, user: str = "",
+        self, endpoint: ServerConnection, data: Payload | _Bundle, ahead: bool = False,
+        user: str = "",
     ) -> None:
         """Send one payload to one endpoint under its FIFO send lock.
 
@@ -5011,12 +5969,18 @@ class WebPrinter(JsonPrinter):
         browser on a slow network sees each part land (its stale
         check would take a single big frame's minutes of silence for
         a dead socket).  Any other peer gets the frame whole, as
-        before.  Between two parts an urgent reply that is waiting
+        before.  A transcript
+        (:class:`~kiss.agents.sorcar.local_endpoint.Transcript`) goes
+        to a peer that gathers slices (``slices`` in
+        :meth:`add_client`) as its slices, one frame after the other,
+        each in parts when it is bigger than one.  Between two parts
+        or slices an urgent reply that is waiting
         for the lock (:data:`URGENT_REPLY_TYPES`, queued *ahead*) is
         let through (:meth:`FifoSendLock.let_ahead`).  An urgent reply
         bigger than a part (a ``history`` page of fifty long rows runs
         past one) takes the ordinary lane instead, in parts: the parts
-        of two frames must never interleave (the joiners drop what
+        of two frames must never interleave, nor the slices of two
+        transcripts (the joiners drop what
         they had gathered of one frame at another's part), and sent
         whole it was one frame of silence to the slow peer's stale
         check for the minutes it took (A21-2).
@@ -5040,8 +6004,11 @@ class WebPrinter(JsonPrinter):
 
         Args:
             endpoint: The client connection to write to.
-            data: The JSON payload (already encoded with ``json.dumps``)
-                or a reserved replay slot that resolves to it.
+            data: The JSON payload (already encoded with ``json.dumps``),
+                a reserved replay slot that resolves to it, or the
+                bundle of frames this send was queued for
+                (:meth:`_queue_send`), which frames join until its
+                turn to write comes.
             ahead: Take the lock ahead of the waiters queued for it.
             user: The user the payload is meant for; empty when it
                 names none, and then it is written whoever the
@@ -5053,10 +6020,16 @@ class WebPrinter(JsonPrinter):
         ):
             ahead = False
         lock = self.send_lock(endpoint)
+        if not isinstance(data, _Bundle):
+            # A frame queued from now on comes after this send: it must
+            # not join a bundle that is ahead of it (_queue_send).
+            locked_call(self._ws_lock, self._open_bundles.pop, endpoint, None)
         await lock.acquire(ahead)
         owned = True
         try:
-            if isinstance(data, ConcurrentFuture):
+            if isinstance(data, _Bundle):
+                text = locked_call(self._ws_lock, self._take_bundle, endpoint, data)
+            elif isinstance(data, ConcurrentFuture):
                 # A reserved replay slot (``replay_snapshot``): hold this
                 # endpoint's FIFO place until the payload is set (or the
                 # slot is cancelled, which raises ``CancelledError``).
@@ -5065,18 +6038,27 @@ class WebPrinter(JsonPrinter):
                 text = await asyncio.shield(asyncio.wrap_future(data))
             else:
                 text = data
+            frames = (
+                text.slices
+                if isinstance(text, local_endpoint.Transcript) and endpoint in self._slice_clients
+                else [text]
+            )
             parts = (
-                local_endpoint.frame_parts(text)
+                [part for frame in frames for part in local_endpoint.frame_parts(frame)]
                 if endpoint in self._parts_clients and not ahead else [text]
             )
             # A later part waits for the peer to take the earlier ones
             # (``_PART_ROOM_BYTES``): an urgent reply then lands behind
             # about two parts, not behind megabytes the transport and
-            # the kernel buffered.  A loopback peer (a ``daemon_client``
-            # run, uncompressed) has no slow link and is not held: the
-            # looks cost it fifty times the transfer.
-            paced = endpoint not in self._local_clients
+            # the kernel buffered.  A peer on this machine (a
+            # ``daemon_client`` run, a page opened at the loopback
+            # address; both uncompressed) has no slow link and is not
+            # held: a part is more than the room on its own, so every
+            # one waited for a look, at several times the transfer.
+            paced = endpoint not in self._local_clients and endpoint not in self._near_clients
             for index, part in enumerate(parts):
+                if index:
+                    await self._turn_for_parts()
                 if index and lock.ahead_waiting:
                     owned = False
                     # A cancel while waiting (the peer went away) leaves
@@ -5092,12 +6074,47 @@ class WebPrinter(JsonPrinter):
             if owned:
                 lock.release()
 
+    async def _turn_for_parts(self) -> None:
+        """On the event loop: wait until a later part of a long frame may be written.
+
+        A part the socket takes at once is written within the step of
+        its send's task, and so is the next: the parts of a transcript,
+        each compressed and encrypted as it is written (2 to 3 ms for
+        one to a remote page, a sealing for one to a machine), kept
+        the event loop for a quarter of a second, and with it every
+        other client's frames and every timer.  So the parts of all
+        long frames together are written for :data:`_SEND_SLICE_S`,
+        and then the loop gets a turn (no timer: its sockets and
+        whatever is ready, then the next part).  The sends whose slice
+        is over take the next ones in the order they asked: several
+        viewers of one transcript share the loop, and one slice, not
+        one for each, lies between two looks at the sockets.  A long
+        frame that starts while no slice is open has its first part
+        written at once and the turn of the loop before its second.
+        """
+        loop = asyncio.get_running_loop()
+        if self._parts_loop is not loop:
+            # The turns of a loop that is gone are nobody's.
+            self._parts_loop, self._parts_turn, self._parts_until = loop, asyncio.Lock(), 0.0
+        if loop.time() < self._parts_until:
+            return
+        async with self._parts_turn:
+            # The send that held the lock before may have opened a
+            # slice it did not use up.
+            if loop.time() >= self._parts_until:
+                await asyncio.sleep(0)
+                self._parts_until = loop.time() + _SEND_SLICE_S
+
     def _closed_to(self, endpoint: ServerConnection, user: str) -> bool:
         """Return whether *endpoint* is to be sent nothing of a payload meant for *user* right now.
 
         An endpoint that is :attr:`revoked` is sent nothing at all, and
         one that is another user's nothing that names *user*
-        (:meth:`_locked_send` says whose an endpoint is).
+        (:meth:`_locked_send` says whose an endpoint is).  The owner
+        of a machine that is signed in nowhere has a name here as
+        well (:data:`users.NOBODY <kiss.server.users.NOBODY>`): what
+        was meant for that owner is not written once the machine is
+        signed in as somebody.
 
         Args:
             endpoint: The client connection.
@@ -5105,15 +6122,20 @@ class WebPrinter(JsonPrinter):
         """
         if self.revoked and self.revoked(endpoint):
             return True
-        return bool(user) and user != (self._guests.get(endpoint) or users.owner())
+        return bool(user) and user != (
+            self._guests.get(endpoint) or users.owner() or users.NOBODY
+        )
 
     def _schedule_send(
         self, endpoint: ServerConnection, data: Payload, ahead: bool = False, user: str = "",
     ) -> None:
         """Schedule one payload send to one endpoint on the event loop.
 
-        Shared by :meth:`_send_to_ws_clients` (fan-out) and
-        :meth:`_send_to_conn` (targeted reply).  ``endpoint`` is the
+        Shared by the sends to one kind of client
+        (:meth:`_send_to_local_clients`, :meth:`_send_to_link_clients`,
+        :meth:`_send_to_user`) and :meth:`_send_to_conn` (targeted
+        reply); :meth:`_send_to_ws_clients` queues a payload for all
+        of its clients in one such step.  ``endpoint`` is the
         client's :class:`ServerConnection`.  The resulting future is
         tracked in ``_pending_sends`` (M8) so a stuck/slow peer's
         pending sends can be cancelled when the client disconnects.
@@ -5124,12 +6146,14 @@ class WebPrinter(JsonPrinter):
         send is handed over
         (:func:`~kiss.core.tool_interrupt.call_without_injection`): the
         send's future is the standard library's, whose lock the event
-        loop takes as well, to chain the send and to complete it.  A
-        Stop raised where the sender had just taken that lock (to
-        register the send's completion, or to cancel the send of a
-        client that left) kept it held by a thread that unwound, and
-        the loop then waited for it for good, with every connection of
-        the daemon.
+        loop takes as well, to complete the send and to hear of its
+        cancelling.  A Stop raised where the sender had just taken
+        that lock (to register the send's completion) kept it held by
+        a thread that unwound, and the loop then waited for it for
+        good, with every connection of the daemon.  Nor does a Stop
+        come between the steps of the queueing: the wake-up of the
+        loop for a send, the send put into the outbox and counted
+        for its client (:meth:`_queue_send`).
 
         Args:
             endpoint: The client connection to write to.
@@ -5149,29 +6173,284 @@ class WebPrinter(JsonPrinter):
         loop = self._loop
         if loop is None or not loop.is_running():
             return
+        backlog = locked_call(self._ws_lock, self._queue_send, loop, endpoint, data, ahead, user)
+        if backlog is not None and backlog > self._max_send_backlog:
+            self._drop_backlogged(loop, endpoint, backlog)
+
+    def _drop_backlogged(
+        self, loop: asyncio.AbstractEventLoop, endpoint: ServerConnection, backlog: int,
+    ) -> None:
+        """Drop *endpoint*, which had too much queued for it when one more send was queued.
+
+        Args:
+            loop: The event loop the sends run on.
+            endpoint: The client connection the send was queued for.
+            backlog: The characters that were queued for it already.
+        """
+        logger.warning("Dropping a client that has %d characters queued for it", backlog)
+        # On the loop, like every other removal: this may be a task
+        # thread, where the removal's plain ``with`` on the lock
+        # could leak it to an injected Stop.
+        with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
+            loop.call_soon_threadsafe(self._drop_client, endpoint)
+
+    def _queue_send(
+        self, loop: asyncio.AbstractEventLoop, endpoint: ServerConnection, data: Payload,
+        ahead: bool, user: str,
+    ) -> int | None:
+        """Under ``_ws_lock``: queue *data* for *endpoint*, as a send of its own or in a bundle.
+
+        A frame for a client that takes bundles (:meth:`add_client`)
+        joins the send queued last for that client while that send has
+        not begun to write and has room
+        (:data:`~kiss.agents.sorcar.local_endpoint.BUNDLE_CHARS`): no
+        wake-up of the event loop, no task, no frame of its own.  The
+        order of what the client receives is the order of the queueing,
+        as before: a bundle is in the place of its first frame, and a
+        frame joins it only while nothing else was queued for the
+        client since.  So whatever cannot join ends the bundle: a
+        replay slot, an urgent reply (*ahead*), a payload meant for a
+        *user* (it is asked about on its own right before it is
+        written), a frame with a line break in it, one too big, and
+        every send that enters the client's queue on the event loop
+        (:meth:`_locked_send`).  The send is queued under the lock a
+        joining frame takes, so no frame joins a bundle that another
+        producer's send was queued ahead of.  A sender that is not
+        busy queues one frame at a time: a bundle of one, written as
+        the frame it is, not a moment later than before.
+
+        A send of its own goes to the event loop in the outbox: the
+        list of the sends queued since the loop was last woken, which
+        that wake-up starts in the order of the queueing
+        (:meth:`_start_sends`).  The first send of an outbox wakes the
+        loop, at once: before the send itself is made and put into
+        the outbox.  The loop thread takes tens of microseconds to
+        wake up, so what the producer does meanwhile delays the frame
+        less than the same work done before the wake-up, and the loop
+        takes the outbox under the lock this method is called under,
+        so it finds the send in it.  One queued before the loop has
+        taken the outbox (for the next viewer of the same event, by another
+        producer) joins the list and wakes nothing: a wake-up is a
+        write to the loop's self-pipe, and once the loop thread is up
+        and waits for the interpreter, each further write of the
+        producer hands the interpreter over and back.  An outbox is
+        the loop's that was woken for it: a printer that is given
+        another loop opens a new one.
+
+        Returns:
+            The backlog that was ahead of *data*, or None when it was
+            dropped: the endpoint unregistered or the loop closed.
+        """
+        payload: Payload | _Bundle
+        if (
+            isinstance(data, str) and not ahead and not user
+            and endpoint in self._bundle_clients
+            and len(data) <= local_endpoint.BUNDLE_CHARS and "\n" not in data
+        ):
+            bundle = self._open_bundles.get(endpoint)
+            if (
+                bundle is not None
+                and bundle.chars + 1 + len(data) <= local_endpoint.BUNDLE_CHARS
+            ):
+                waiting = self._send_backlog.get(endpoint, 0)
+                bundle.frames.append(data)
+                bundle.chars += 1 + len(data)
+                bundle.joined += len(data)
+                self._send_backlog[endpoint] = waiting + len(data)
+                return waiting
+            payload = _Bundle(data)
+        else:
+            self._open_bundles.pop(endpoint, None)
+            payload = data
+        outbox = self._outbox
+        if outbox is None or self._outbox_loop is not loop:
+            outbox = []
+            try:
+                loop.call_soon_threadsafe(self._start_sends, outbox)
+            except RuntimeError:
+                # The loop closed under the hand-off: the send is dropped.
+                logger.debug("Failed to send to client", exc_info=True)
+                return None
+            self._outbox, self._outbox_loop = outbox, loop
         # A replay's text is not counted; see _SEND_BACKLOG_MAX_CHARS.
         charge = _SEND_OVERHEAD_CHARS + (len(data) if isinstance(data, str) else 0)
-        coro = self._locked_send(endpoint, data, ahead, user)
-        try:
-            fut = asyncio.run_coroutine_threadsafe(coro, loop)
-        except Exception:
-            # The loop closed under the hand-off: the send is dropped
-            # and the never-scheduled coroutine closed (the collector
-            # would otherwise warn that it was never awaited).
-            coro.close()
-            logger.debug("Failed to send to client", exc_info=True)
-            return
-        backlog = locked_call(self._ws_lock, self._track_pending_send, endpoint, fut, charge)
+        fut: ConcurrentFuture[None] = ConcurrentFuture()
+        outbox.append((fut, contextvars.copy_context(), endpoint, payload, ahead, user))
+        backlog = self._track_pending_send(endpoint, fut, charge)
         if backlog is None:
             fut.cancel()
-            return
-        if backlog > self._max_send_backlog:
-            logger.warning("Dropping a client that has %d characters queued for it", backlog)
-            # On the loop, like every other removal: this may be a task
-            # thread, where the removal's plain ``with`` on the lock
-            # could leak it to an injected Stop.
-            with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
-                loop.call_soon_threadsafe(self._drop_client, endpoint)
+        elif isinstance(payload, _Bundle):
+            self._open_bundles[endpoint] = payload
+            fut.add_done_callback(partial(self._discard_bundle, endpoint, payload))
+        return backlog
+
+    def _start_sends(self, outbox: list[_QueuedSend]) -> None:
+        """On the event loop, woken for *outbox*: start its sends, in the order of the queueing.
+
+        Each send runs at once, in the context of the thread that
+        queued it, up to its first wait: a frame the socket takes at
+        once, which is nearly every one, is written within this one
+        callback, and its future is done before the next send starts.
+        A send that waits for nothing is made in plain calls
+        (:meth:`_sent_at_once`); any other is an eager task.
+        ``asyncio.run_coroutine_threadsafe``, which
+        handed each send over before, made the task in such a callback
+        and ran its first step one turn of the loop later.  A send that
+        has to wait (for its client's send lock, for its socket) goes
+        on as a task of the loop, tied to its future as that function
+        ties the two.  A send whose future was cancelled meanwhile
+        (its client left, :meth:`remove_client`) is not started.
+
+        Args:
+            outbox: The sends the wake-up was for; closed here, so a
+                send queued from now on wakes the loop again.
+        """
+        # Under the producers' lock: the send that woke the loop is put
+        # into the outbox after the wake-up, in the same hold of the
+        # lock (``_queue_send``), so it is in the outbox by now.
+        with self._ws_lock:
+            self._outbox = None
+        loop = asyncio.get_running_loop()
+        if self._unstarted_loop is not loop:
+            # What a loop that is gone had not started is dropped, as
+            # an outbox that loop never took is.
+            self._unstarted = collections.deque()
+            self._unstarted_loop = loop
+            self._starting_later = False
+        self._unstarted.extend(outbox)
+        if not self._starting_later:
+            self._start_some_sends()
+
+    def _start_some_sends(self) -> None:
+        """On the event loop: start the sends it has taken, oldest first, for one slice of time.
+
+        A producer that outruns the loop (a flood of events to a TLS
+        client: the loop compresses and encrypts what the producer
+        only queues) leaves it outboxes of thousands of sends, and
+        starting one of those in a single callback kept the loop from
+        everything else for half a second: no other client's frame was
+        read, no timer ran.  After :data:`_SEND_SLICE_S` the rest is
+        left for the loop's next turn, behind what became ready
+        meanwhile; the sends that arrive until then queue behind it,
+        so the order of the queueing holds.
+        """
+        self._starting_later = False
+        loop = asyncio.get_running_loop()
+        unstarted = self._unstarted
+        until = loop.time() + _SEND_SLICE_S
+        while unstarted:
+            fut, context, endpoint, payload, ahead, user = unstarted.popleft()
+            if fut.cancelled():
+                continue
+            if isinstance(endpoint, _HeadAwareServerConnection) and context.run(
+                self._sent_at_once, endpoint, payload, user,
+            ):
+                if fut.set_running_or_notify_cancel():
+                    fut.set_result(None)
+            else:
+                task = asyncio.Task(
+                    self._locked_send(endpoint, payload, ahead, user),
+                    loop=loop, context=context, eager_start=True,
+                )
+                if task.done():
+                    _settle_send(fut, task)
+                else:
+                    task.add_done_callback(partial(_settle_send, fut))
+                    fut.add_done_callback(partial(_cancel_send, task))
+            if unstarted and loop.time() >= until:
+                self._starting_later = True
+                loop.call_soon(self._start_some_sends)
+                return
+
+    def _sent_at_once(
+        self, endpoint: _HeadAwareServerConnection, payload: Payload | _Bundle, user: str,
+    ) -> bool:
+        """On the event loop: make the send of *payload* where it waits for nothing.
+
+        :meth:`_locked_send` waits for the endpoint's send lock, for a
+        replay slot, between the parts of a long frame and for the
+        socket.  The send of a short frame to an endpoint whose send
+        lock is free and whose connection has nothing unsent waits for
+        none of them: it is what that method does between two waits,
+        done here in the same order in plain calls, with no task, no
+        coroutine of the four a send runs through and no lock taken
+        that nothing can ask for meanwhile.  At 200 events a second
+        those were a good part of what the event loop did for a frame.
+
+        Args:
+            endpoint: The client connection to write to.
+            payload: What the send was queued with (:meth:`_queue_send`).
+            user: The user the payload is meant for, empty when it
+                names none (:meth:`_locked_send`).
+
+        Returns:
+            True when the send is over: the frame was written, or the
+            endpoint is closed to it (:meth:`_closed_to`), or the
+            endpoint was dropped because the frame could not be
+            written (:meth:`_timed_send`) or the endpoint not be
+            asked about.  False when :meth:`_locked_send` has to
+            make it.
+        """
+        text = locked_call(self._ws_lock, self._frame_at_once, endpoint, payload)
+        if text is None:
+            return False
+        try:
+            return self._closed_to(endpoint, user) or endpoint.write_at_once(text)
+        except Exception:
+            logger.debug("Failed to write to client", exc_info=True)
+            self._drop_client(endpoint)
+            return True
+
+    def _frame_at_once(
+        self, endpoint: ServerConnection, payload: Payload | _Bundle,
+    ) -> str | None:
+        """Under ``_ws_lock``: the frame of a send that is *endpoint*'s turn now, if it is short.
+
+        The frame is taken as :meth:`_locked_send` takes it once it
+        owns the send lock: a bundle is closed, and any other payload
+        closes the bundle that is open for the endpoint.
+
+        Returns:
+            The frame; None when the send has to wait for the
+            endpoint's send lock or for a replay slot, or its frame
+            is not a short one (:data:`_AT_ONCE_CHARS`: far less than
+            what goes in parts or slices).
+        """
+        lock = self._send_locks.get(endpoint)
+        if lock is not None and lock.locked:
+            return None
+        if isinstance(payload, _Bundle):
+            if payload.chars > _AT_ONCE_CHARS:
+                return None
+            return self._take_bundle(endpoint, payload)
+        if not isinstance(payload, str) or len(payload) > _AT_ONCE_CHARS:
+            return None
+        self._open_bundles.pop(endpoint, None)
+        return payload
+
+    def _discard_bundle(
+        self, endpoint: ServerConnection, bundle: _Bundle, fut: ConcurrentFuture[None],
+    ) -> None:
+        """Completion callback of a bundle's send: the frames that joined are no backlog now."""
+        locked_call(self._ws_lock, self._untrack_bundle, endpoint, bundle)
+
+    def _untrack_bundle(self, endpoint: ServerConnection, bundle: _Bundle) -> None:
+        """Under ``_ws_lock``: uncharge the frames that joined *bundle*, whose send ended.
+
+        Nothing can join it by now: the send closed it when its turn
+        to write came (:meth:`_take_bundle`), and a send that ended
+        before that was cancelled by :meth:`remove_client`, which
+        closed it first.
+        """
+        if endpoint in self._pending_sends:
+            self._send_backlog[endpoint] = self._send_backlog.get(endpoint, 0) - bundle.joined
+
+    def _take_bundle(self, endpoint: ServerConnection, bundle: _Bundle) -> str:
+        """Under ``_ws_lock``: close *bundle*, whose send writes now, and return its frame."""
+        if self._open_bundles.get(endpoint) is bundle:
+            del self._open_bundles[endpoint]
+        frames = bundle.frames
+        return frames[0] if len(frames) == 1 else local_endpoint.bundle_frame(frames)
 
     def _drop_client(self, endpoint: ServerConnection) -> None:
         """On the event loop: unregister *endpoint* and abort its transport, ending its handler."""
@@ -5229,11 +6508,22 @@ class WebPrinter(JsonPrinter):
         quarter of the deadline when that is shorter), and aborts the
         transport once they did not shrink for the whole deadline, so
         a peer is given up on only when it read nothing for that long,
-        however slow its link.  The send itself is awaited in place: a
-        frame the socket takes at once, which is nearly every one,
-        costs no extra turn of the event loop (a task and a waiter per
-        frame made a stream of small deltas several times slower on
-        Windows, where each turn is milliseconds).
+        however slow its link.
+
+        A short frame for a connection of the daemon's with nothing
+        unsent is written in a plain call
+        (:meth:`_HeadAwareServerConnection.write_at_once`).  Any other
+        send is started at once, as an eager task: a frame the
+        socket takes at once, which is nearly every one, is written by
+        the time the task is made, in no turn of the event loop of
+        its own (a task and a waiter per frame that each took one
+        made a stream of small deltas several times slower on Windows,
+        where each turn is milliseconds) and under no watch (the
+        timer that one arms and cancels was about a quarter of what
+        the event loop did for a small frame before it wrote it).
+        Only a send that has to wait for the write buffer is watched:
+        it goes on as that task, and returns one turn of the loop
+        later than a send awaited in place.
 
         Args:
             endpoint: The client connection to write to.
@@ -5258,14 +6548,32 @@ class WebPrinter(JsonPrinter):
                 transport, _send_when_room(transport, endpoint, text, self._closed_to, user),
                 self._send_timeout,
             )
-        await _await_while_draining(transport, endpoint.send(text), self._send_timeout)
+        if isinstance(endpoint, _HeadAwareServerConnection) and endpoint.write_at_once(text):
+            return True
+        send = asyncio.Task(endpoint.send(text), eager_start=True)
+        if send.done():
+            send.result()
+        else:
+            await _await_while_draining(transport, send, self._send_timeout)
         return True
 
     def add_client(
         self, ws: ServerConnection, local: bool = False, link: bool = False,
-        parts: bool = False, user: str = "", stream: bool = False,
+        parts: bool = False, user: str = "", stream: bool = False, bundle: bool = False,
+        near: bool = False, views: bool = False, slices: bool = False,
     ) -> None:
         """Register a WebSocket client for event broadcasting.
+
+        A peer is the user's whose credential admitted it: the guest's
+        of a session token (*user*), else the owner's (the remote
+        password, this machine's token).  One that a registered
+        machine's key admitted is that machine's daemon, and no user's:
+        it speaks through the machine's sealed channel
+        (:attr:`_HeadAwareServerConnection.channel`), names the user
+        of each command it sends, and may be another person's.
+        Whatever it says it is for, a link, a stream or nothing, it is
+        sent only what is the users' it stands for
+        (:meth:`_is_sent_locked`), and is no local peer.
 
         Args:
             ws: The WebSocket server connection to add.
@@ -5277,7 +6585,8 @@ class WebPrinter(JsonPrinter):
             link: ``True`` for another daemon's ``MachineLink`` request
                 socket, whatever *local* says: it joins
                 ``_link_clients`` instead and receives only the replies
-                to its own requests and global events, never a
+                to its own requests and the global events of its user
+                (:meth:`_is_sent_locked`), never a
                 task-event copy (a transcript replayed by a history
                 click on this daemon used to close such a socket with
                 1009 and show this machine as unreachable).
@@ -5291,35 +6600,74 @@ class WebPrinter(JsonPrinter):
                 sent a frame as the owner.
             stream: ``True`` for another daemon's stream of a chat tab
                 (``"userBrowser"`` in its ``auth`` frame), which is sent
-                what is sent for a tab of any user
-                (:meth:`_send_to_remote_clients`).  It joins
+                what is sent for the tabs of its user and what names
+                no tab and is that user's (:meth:`_is_sent_locked`; a
+                machine's: of the users it stands for, so nothing
+                until a command of it is admitted).  It joins
                 ``_remote_clients`` whatever *local* says: a local
                 peer that addressed a tab is sent no other tab's
                 frames (:meth:`_local_clients_for_tab`), and a stream
                 relays the tabs this daemon makes for its task as
                 well (a sub-agent's, whose transcript was never
                 offered to the page of a registered machine).
+            bundle: ``True`` for a peer that takes several frames in one
+                (``"bundle": true`` in its ``auth`` frame): the frames
+                that queue for it while an earlier send has not begun
+                go out as one bundle
+                (:func:`~kiss.agents.sorcar.local_endpoint.bundle_frame`);
+                any other peer gets every frame on its own.
+            near: ``True`` for a page of this machine (a direct
+                loopback peer admitted without a password): no link
+                between it and the daemon is slow, so the parts of a
+                big frame are written to it without waiting for room
+                (:meth:`_locked_send`), as to a local peer.
+            views: ``True`` for a peer that shows no chat tab
+                (``"views": true`` in its ``auth`` frame: another
+                daemon's stream of this machine's terminals and browser
+                pages): nothing that is sent for a chat tab is sent to
+                it (:meth:`_queue_sends`); a peer that does
+                not say so is sent all that its kind is sent.
+            slices: ``True`` for a peer that gathers the slices of a
+                transcript (``"slices": true`` in its ``auth`` frame),
+                which :meth:`_locked_send` then sends as such
+                (:class:`~kiss.agents.sorcar.local_endpoint.Transcript`).
+                Only a peer that joins *parts* as well is one: a slice
+                can be bigger than a part.  Any other peer gets a
+                transcript as it gets every big frame.
         """
+        machine = isinstance(ws, _HeadAwareServerConnection) and ws.channel is not None
         with self._ws_lock:
             if user:
                 self._guests[ws] = user
-            if stream:
-                self._streams.add(ws)
+            elif machine:
+                self._peer_users[ws] = set()
             if link:
                 self._link_clients.add(ws)
+            elif local and not stream and not machine:
+                self._local_clients.add(ws)
             else:
-                (self._local_clients if local and not stream else self._remote_clients).add(ws)
+                self._remote_clients.add(ws)
             if parts:
                 self._parts_clients.add(ws)
+            if bundle:
+                self._bundle_clients.add(ws)
+            if slices and parts:
+                self._slice_clients.add(ws)
+            if near:
+                self._near_clients.add(ws)
+            if views:
+                self._view_clients.add(ws)
             self._pending_sends.setdefault(ws, set())
 
     def remove_client(self, ws: ServerConnection) -> None:
         """Remove a client (local or remote) and cancel its pending sends.
 
-        Cancelling the pending ``run_coroutine_threadsafe`` futures
-        (M8) ensures a permanently stuck send queue cannot keep the
-        underlying coroutine alive after the peer is gone.  Safe to
-        call for an already removed connection.
+        Cancelling the futures of the pending sends (M8) ensures a
+        permanently stuck send queue cannot keep the underlying
+        coroutine alive after the peer is gone: a send that has not
+        started is never started, one that waits is cancelled
+        (:meth:`_start_sends`).  Safe to call for an already removed
+        connection.
 
         Args:
             ws: The WebSocket server connection to remove.
@@ -5329,8 +6677,13 @@ class WebPrinter(JsonPrinter):
             self._local_clients.discard(ws)
             self._link_clients.discard(ws)
             self._parts_clients.discard(ws)
+            self._near_clients.discard(ws)
+            self._view_clients.discard(ws)
+            self._bundle_clients.discard(ws)
+            self._slice_clients.discard(ws)
+            self._open_bundles.pop(ws, None)
             self._guests.pop(ws, None)
-            self._streams.discard(ws)
+            self._peer_users.pop(ws, None)
             pending = self._pending_sends.pop(ws, set())
             self._send_backlog.pop(ws, None)
             self._send_locks.pop(ws, None)
@@ -5477,17 +6830,29 @@ def _media_url(name: str) -> str:
     on every browser whose service worker (media/sw.js, cache first
     for ``/media``) still holds the old URL — on a phone that showed up
     as the unstyled "Working directory" sheet stuck below the chat.
+
+    Raises:
+        FileNotFoundError: No media folder has the file, and none is
+            away for the renames of an update
+            (:func:`~kiss.server.helpers.media_looks`); or the file
+            was replaced during every read of it
+            (:func:`~kiss.server.helpers.read_media`).
     """
-    # The file as this module serves it (_read_media_file), then the
-    # file of its private parts, where it has any.
-    sources = [_media_path(name), *media_sources(name)[1:]]
-    fingerprint = [_media_fingerprint(path) for path in sources]
-    cached = _MEDIA_VERSION_CACHE.get(name)
-    if cached is None or cached[0] != fingerprint:
-        ver = hashlib.sha256(filled_media(name, sources[0].read_bytes())).hexdigest()[:16]
-        cached = (fingerprint, ver)
-        _MEDIA_VERSION_CACHE[name] = cached
-    return f"/media/{name}?v={cached[1]}"
+    for _ in media_looks():
+        # The file as this module serves it (_read_media_file), then the
+        # file of its private parts, where it has any.
+        sources = [_media_path(name), *media_sources(name)[1:]]
+        try:
+            fingerprint = [_media_fingerprint(sources[0]), *map(_parts_fingerprint, sources[1:])]
+        except FileNotFoundError:
+            continue
+        cached = _MEDIA_VERSION_CACHE.get(name)
+        if cached is None or cached[0] != fingerprint:
+            ver = hashlib.sha256(read_media(name, sources[0])).hexdigest()[:16]
+            cached = (fingerprint, ver)
+            _MEDIA_VERSION_CACHE[name] = cached
+        return f"/media/{name}?v={cached[1]}"
+    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(MEDIA_DIR / name))
 
 
 def _media_folders() -> list[Path]:
@@ -5525,7 +6890,9 @@ def _sound_urls() -> dict[str, str]:
     have entries of their own in the voice config
     (``chatSendAudioUrl``, ``chatReceiveAudioUrl``).
     """
-    names = {path.name for folder in _media_folders() for path in folder.glob("sound-*.mp3")}
+    names: set[str] = set()
+    for _ in media_looks():  # the list made while an update has a folder away lacks its clips
+        names = {path.name for folder in _media_folders() for path in folder.glob("sound-*.mp3")}
     return {
         name.removeprefix("sound-").removesuffix(".mp3"): _media_url(name)
         for name in sorted(names)
@@ -5542,6 +6909,20 @@ def _media_fingerprint(path: Path) -> tuple[int, int, int, int]:
     """
     st = path.stat()
     return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+
+def _parts_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
+    """Return the :func:`_media_fingerprint` of a file of private parts, None once it is gone.
+
+    An install removes the file under a running daemon after
+    :func:`~kiss.server.helpers.media_sources` found it: the file then
+    has no parts (``singularity.webapp.fragments``), so the URL is that
+    of the released bytes rather than a failed page.
+    """
+    try:
+        return _media_fingerprint(path)
+    except FileNotFoundError:
+        return None
 
 
 _FONT_VARS_CSS = (
@@ -5583,7 +6964,7 @@ _DARK_THEME_CSS = (
     "      --theme-editor-selectionBackground: #1d3d63;\n"
     "      --theme-editor-inactiveSelectionBackground: #232b36;\n"
     "      --theme-editor-selectionHighlightBackground: #4d9fff26;\n"
-    "      --theme-editorLineNumber-foreground: #6b7787;\n"
+    "      --theme-editorLineNumber-foreground: #7a8696;\n"
     "      --theme-editorLineNumber-activeForeground: #e7edf3;\n"
     "      --theme-editorWidget-background: #1a212b;\n"
     "      --theme-editorWarning-foreground: #e3c07b;\n"
@@ -5654,7 +7035,7 @@ _LIGHT_THEME_CSS = (
     "      --theme-editor-selectionBackground: #cde2fb;\n"
     "      --theme-editor-inactiveSelectionBackground: #e2e8f0;\n"
     "      --theme-editor-selectionHighlightBackground: #1f6fe526;\n"
-    "      --theme-editorLineNumber-foreground: #8794a3;\n"
+    "      --theme-editorLineNumber-foreground: #647082;\n"
     "      --theme-editorLineNumber-activeForeground: #0b0f14;\n"
     "      --theme-editorWidget-background: #ffffff;\n"
     "      --theme-editorWarning-foreground: #9a6700;\n"
@@ -6094,8 +7475,45 @@ def _build_html() -> str:
     subs["TRICKS_JSON"] = json.dumps(bundled_tricks).replace("</", "<\\/")
     subs["MY_TRICKS_COUNT"] = "0"
     subs["TIPS_JSON"] = json.dumps(tips_data(version)).replace("</", "<\\/")
-    tpl = media_text("chat.html")
-    return re.sub(r"( ?)\{\{([A-Z_]+)\}\}", partial(_fill_placeholder, subs), tpl)
+    page = list(_page_template())
+    for at in range(1, len(page), 3):
+        page[at], page[at + 1] = _fill_placeholder(subs, page[at], page[at + 1]), ""
+    return "".join(page)
+
+
+_PLACEHOLDER_RE = re.compile(r"( ?)\{\{([A-Z_]+)\}\}")
+
+_PAGE_TEMPLATE: tuple[list[tuple[int, int, int, int]], list[str]] = ([], [])
+"""The fingerprints of ``chat.html``'s source files, and the template they gave, split."""
+
+
+def _page_template() -> list[str]:
+    """Return ``media/chat.html`` split at its ``{{PLACEHOLDER}}`` slots.
+
+    ``[text, space, key, text, space, key, ..., text]``: the stretches
+    of the template and, between two of them, the optional space in
+    front of a slot and the slot's key (:func:`_fill_placeholder`).
+
+    The file is read, its private parts are filled in and the text is
+    split when the :func:`_media_fingerprint` of one of its source
+    files is not the one the kept split was made from.  That is the
+    rule :func:`_media_url` re-hashes an asset by, so the page is as
+    current as the URLs it names, under a daemon that keeps running
+    across an in-place upgrade too.  Reading, filling and scanning its
+    140 kB for slots were 5.7 ms of the 11 ms a render of the page
+    took, 4.4 ms of them in one call that kept every other thread of
+    the daemon waiting.
+
+    Raises:
+        OSError: There is no such file, or it cannot be read.
+    """
+    global _PAGE_TEMPLATE
+    fingerprint = [_media_fingerprint(path) for path in media_sources("chat.html")]
+    kept = _PAGE_TEMPLATE
+    if kept[0] != fingerprint:
+        kept = (fingerprint, _PLACEHOLDER_RE.split(media_text("chat.html")))
+        _PAGE_TEMPLATE = kept
+    return kept[1]
 
 
 def _page_subs(version: str, commit: str) -> dict[str, str]:
@@ -6174,7 +7592,6 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
         # The browser tab names the machine the daemon runs on, so a
         # user with several servers open can tell them apart.
         "PAGE_TITLE": html.escape(_page_title()),
-        "TAGLINE": html.escape(BRAND["tagline"]),
         "HOME_DIR": html.escape(HOME_DIR),
         "CHROME_EXTENSION_DIR": html.escape(chrome_extension_dir_name(HOME_DIR)),
         "BRAND_JSON": json.dumps(
@@ -6187,7 +7604,7 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
                 "logos": machine_brand.brand_info()["logos"],
             },
         ).replace("</", "<\\/"),
-        "INPUT_PLACEHOLDER": "Ask anything... (@ for files)",
+        "INPUT_PLACEHOLDER": "Describe the outcome you want to achieve... (@ for files)",
         "ENTERKEYHINT": ' enterkeyhint="send"',
         "MODEL_NAME": "loading...",
         "VERSION_SUFFIX": f" {version}{commit_suffix}" if version else "",
@@ -6208,7 +7625,16 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
         "APP_WINDOW_SRC": _media_url("appWindow.js"),
         "AUDIO_PREFS_SRC": _media_url("audioPrefs.js"),
         "KISS_SOUNDS_SRC": _media_url("kissSounds.js"),
-        "MACHINES_PANE_SRC": _media_url("machinesPane.js"),
+        # The kit and the apps of the Apps panel (kiss/apps), in the
+        # order of its apps.json.
+        "APPS_STYLE_TAGS": "\n  ".join(
+            f'<link href="{_media_url(name)}" rel="stylesheet">'
+            for name in apps.media_names("styles")
+        ),
+        "APPS_SCRIPT_TAGS": "\n  ".join(
+            f'<script src="{_media_url(name)}"></script>'
+            for name in apps.media_names("scripts")
+        ),
         # The autocomplete of the text boxes other than the composer
         # (media/textAutocomplete.js).
         "TEXT_AUTOCOMPLETE_SRC": _media_url("textAutocomplete.js"),
@@ -6243,20 +7669,23 @@ def _page_subs(version: str, commit: str) -> dict[str, str]:
     return subs
 
 
-def _fill_placeholder(subs: dict[str, str], m: re.Match[str]) -> str:
-    """Substitute one ``{{KEY}}`` template match from *subs*.
+def _fill_placeholder(subs: dict[str, str], space: str, key: str) -> str:
+    """Return what one ``{{KEY}}`` slot of the template becomes, from *subs*.
 
-    Top-level helper so :func:`_build_html` does not need a closure.
     Attribute-string placeholders carry their own leading space; the
     template writes them after a separating space
     (``<body {{BODY_CLASS_ATTR}}>``) only so htmlhint can parse the
     tag.  Drop that space so the page renders exactly
     ``<body class="remote-chat light-theme">``.  An unknown key is
     left in place.
+
+    Args:
+        subs: The substitutions, by key.
+        space: The space the template has in front of the slot, or ``""``.
+        key: The slot's key.
     """
-    space, key = m.group(1), m.group(2)
     if key not in subs:
-        return m.group(0)
+        return f"{space}{{{{{key}}}}}"
     if key in _ATTR_STRING_KEYS:
         return subs[key]
     return space + subs[key]
@@ -6660,17 +8089,20 @@ def _read_media_file(name: str) -> bytes | None:
 
     Returns:
         The file contents as a page is to get them
-        (:func:`~kiss.server.helpers.filled_media`), or ``None`` when
+        (:func:`~kiss.server.helpers.read_media`), or ``None`` when
         the path escapes every media folder, is not a regular file, or
-        cannot be resolved or read.
+        cannot be resolved or read.  A file that no folder has while
+        an update has one away is looked for again
+        (:func:`~kiss.server.helpers.media_looks`).
     """
     try:
-        for folder in _media_folders():
-            # Check and read the same resolved path, so a symlink that
-            # changes target between the two cannot serve unchecked bytes.
-            resolved = (folder / name).resolve()
-            if resolved.is_relative_to(folder.resolve()) and resolved.is_file():
-                return filled_media(name, resolved.read_bytes())
+        for _ in media_looks():
+            for folder in _media_folders():
+                # Check and read the same resolved path, so a symlink that
+                # changes target between the two cannot serve unchecked bytes.
+                resolved = (folder / name).resolve()
+                if resolved.is_relative_to(folder.resolve()) and resolved.is_file():
+                    return read_media(name, resolved)
     except (OSError, ValueError):
         return None
     return None
@@ -6737,6 +8169,19 @@ def _read_log_from(path: Path, offset: int) -> bytes:
         return b""
 
 
+def _close_listener(listener: WebSocketServer) -> None:
+    """Stop *listener* from accepting, at once, and have the library close its connections.
+
+    The library closes a listener in a task, the listening sockets
+    first.  A loop that ends cancels its tasks (``asyncio.run``), and
+    one that had not run yet left the sockets open, accepting for
+    nobody, with nothing able to close them (the library closes a
+    listener once): they are closed here.
+    """
+    listener.close()
+    listener.server.close()
+
+
 def _close_orphaned_listener(bind: asyncio.Future[WebSocketServer]) -> None:
     """Close a listener whose creator was cancelled while awaiting the bind.
 
@@ -6748,7 +8193,7 @@ def _close_orphaned_listener(bind: asyncio.Future[WebSocketServer]) -> None:
         bind: The completed ``websockets.serve`` future.
     """
     if not bind.cancelled() and bind.exception() is None:
-        bind.result().close()
+        _close_listener(bind.result())
 
 
 def _sender_stamps(cmd: dict[str, Any]) -> dict[str, Any]:
@@ -6781,6 +8226,140 @@ and a server that stops unregisters only its own: registered and
 unregistered each in one step, so that a stop which the process's next
 daemon overtakes takes none of that daemon's down.
 """
+
+_live_servers_lock = threading.Lock()
+_live_servers: weakref.WeakSet[RemoteAccessServer] = weakref.WeakSet()
+"""The servers of this process that listen and have not stopped, under the lock above.
+
+What the process has one of is theirs together.  No guest's program may
+connect to the port of any of them
+(:meth:`RemoteAccessServer._join_live_servers`), and the MCP connections
+and the talk player are ended by a server that stops while no other
+serves (:func:`_end_for_the_process`).  Held weakly: a
+server that was dropped without a stop serves nothing once it is
+collected, and is not counted from then on.
+"""
+
+
+def _block_live_ports() -> None:
+    """Keep the guests' programs from every port a live server listens on.
+
+    Called under :data:`_live_servers_lock` by the server that joined or left.
+    """
+    guest.set_blocked_ports(
+        port for server in _live_servers for port in server._listening_ports
+    )
+
+
+_process_teardown_lock = threading.Lock()
+"""Held while a server that stops ends what the process has one of.
+
+A server that binds meanwhile is not seen by the one that ends them,
+and its tasks would connect and talk through what is being ended: it
+takes no request before the lock is free
+(:func:`_await_process_teardown`).  Taken before :data:`_live_servers_lock`,
+never inside it.
+"""
+
+
+def _end_for_the_process(end: Callable[[], object]) -> None:
+    """Run *end*, which ends something the process has one of, unless a server of it serves.
+
+    Args:
+        end: The blocking teardown.  Runs under
+            :data:`_process_teardown_lock`, so that the look at
+            :data:`_live_servers` and the teardown are one step for a
+            server that joins them meanwhile.
+    """
+    with _process_teardown_lock:
+        with _live_servers_lock:
+            live = bool(_live_servers)
+        if not live:
+            end()
+
+
+def _await_process_teardown() -> None:
+    """Wait for the teardown in flight of what the process has one of (blocking).
+
+    For a server that has joined :data:`_live_servers`: none starts
+    from then on, and the one that started before has ended on return.
+    """
+    with _process_teardown_lock:
+        pass
+
+
+def _off_the_loops_executor[T](
+    work: Callable[[], T], worker: ThreadPoolExecutor | None = None,
+) -> asyncio.Future[T]:
+    """Start the blocking *work* on a thread that is not one of the running loop's executor.
+
+    On a loop the server was started on
+    (:meth:`RemoteAccessServer.start_async`) that executor is an
+    embedder's: work in its queue waits for whatever else runs there,
+    and work that waits long on one of its workers keeps the rest
+    waiting.
+
+    Args:
+        work: The blocking call; runs in the caller's context, as with
+            ``asyncio.to_thread``.
+        worker: The caller's executor of one thread, for work that
+            recurs.  A thread is started for *work* otherwise.
+
+    Returns:
+        The future of *work*.
+    """
+    executor = worker or ThreadPoolExecutor(max_workers=1, thread_name_prefix="kiss-web-own")
+    job = asyncio.get_running_loop().run_in_executor(
+        executor, partial(contextvars.copy_context().run, work),
+    )
+    if worker is None:
+        executor.shutdown(wait=False)  # Its thread ends with the work.
+    return job
+
+
+async def _off_loop_to_the_end[T](
+    work: Callable[..., T], *args: object, worker: ThreadPoolExecutor | None = None,
+) -> T:
+    """Run the blocking *work* off the loop and wait for its end, a cancellation included.
+
+    A cancelled ``asyncio.to_thread`` ends the wait, not the worker:
+    what the caller does next (a rollback, a shutdown) would overtake
+    the worker, which then takes or writes for a server that is gone.
+    Here a cancelled caller goes on waiting, and is cancelled once the
+    worker has ended: what it took can be given back, what it wrote
+    taken back.  The loop runs meanwhile.  The wait is for the
+    executor's future, not for a task around it: the tasks are all
+    cancelled when their loop ends (``asyncio.run``).
+
+    The work is a step of a start, of its rollback or of a stop, or one
+    that a stop waits for: it has a thread that the loop's executor
+    cannot keep from it (:func:`_off_the_loops_executor`).  A stop that
+    waited in an embedder's queue stayed advertised meanwhile, or
+    listening, behind the start it was to interrupt.
+
+    Args:
+        work: The blocking call; runs in the caller's context, as with
+            ``asyncio.to_thread``.
+        args: Its arguments.
+        worker: As for :func:`_off_the_loops_executor`.
+
+    Returns:
+        What *work* returned.
+
+    Raises:
+        asyncio.CancelledError: The caller was cancelled meanwhile.  The
+            work has ended all the same, and what it raised is dropped.
+    """
+    job = _off_the_loops_executor(partial(work, *args), worker)
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        while not job.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait([job])
+        if not job.cancelled():
+            job.exception()  # retrieved: the cancellation is what the caller is told
+        raise
 
 
 class RemoteAccessServer:
@@ -6917,8 +8496,8 @@ class RemoteAccessServer:
         self._tunnel_force_restart_next_allowed = 0.0
         # Serialises publishing a freshly spawned cloudflared into
         # ``_tunnel_proc`` against ``_stop_tunnel``: cancelling the
-        # watchdog task does not stop an in-flight executor
-        # ``_start_tunnel``, so without this a stop could see "no
+        # watchdog task does not stop the ``_start_tunnel`` in flight on
+        # its thread, so without this a stop could see "no
         # process" and the start could publish a live one afterwards.
         self._tunnel_lock = threading.Lock()
         self._tunnel_stopped = False
@@ -6996,6 +8575,10 @@ class RemoteAccessServer:
         self._machine_keys_cache: tuple[object, dict[bytes, str]] = (None, {})
         self._latest_version: str | None = None
         self._version_check_task: asyncio.Task[None] | None = None
+        self._history_archive_task: asyncio.Task[None] | None = None
+        # Set when the server stops: ends the archive pass under way, which
+        # runs on a worker thread that a cancelled task does not stop.
+        self._history_archive_stop = threading.Event()
         self._task_eta_sweep_task: asyncio.Task[None] | None = None
         self._machines_watch_task: asyncio.Task[None] | None = None
         self._user_settings_watch_task: asyncio.Task[None] | None = None
@@ -7006,6 +8589,18 @@ class RemoteAccessServer:
         # True once this instance's listener was bound: from then on it
         # may have admitted agent tasks; see :meth:`start_async`.
         self._listened = False
+        # Cleared while a start waits for what its requests are answered
+        # with: the tabs of the daemon it replaces
+        # (:meth:`_bind_listeners`), and what a server of this process
+        # that stopped is still ending (:func:`_await_process_teardown`).
+        # No request is answered until then (:meth:`_process_request`).
+        self._may_answer = asyncio.Event()
+        self._may_answer.set()
+        # Whether the last :meth:`_write_local_endpoint_file` published
+        # this server's endpoint; see :meth:`_watchdog_reclaim_loopback`.
+        self._endpoint_published = False
+        # Ends the connector sync this server started (:meth:`_bind_listeners`).
+        self._hosted_sync = threading.Event()
         self._shutdown_future: asyncio.Future[None] | None = None
         self._local_url = f"http://localhost:{self.port}"
         self._active_url: str | None = None
@@ -7064,6 +8659,15 @@ class RemoteAccessServer:
         self._update_models_starting = False
         self._update_models_watch_task: asyncio.Task[None] | None = None
         self._lifecycle_lock = asyncio.Lock()
+        # The shutdown in flight, which every ``stop_async`` waits for.
+        self._stop_task: asyncio.Task[None] | None = None
+        # The port of every socket of the listener, for the guests' port
+        # blocklist (see ``_join_live_servers``, which assigns it under
+        # ``_live_servers_lock``).
+        self._listening_ports: frozenset[int] = frozenset()
+        # What handled each signal :meth:`start` routed to this server,
+        # until :meth:`_restore_signal_handlers` gives it back.
+        self._signals_before: dict[int, Any] = {}
         # Whether ``_on_sea_commands_changed`` is subscribed to the SEA
         # slash-command registry (see ``_start_sea_command_watcher``).
         self._sea_command_subscribed = False
@@ -7118,6 +8722,11 @@ class RemoteAccessServer:
                     "no remote password is set", addr,
                 )
             return _no_password_refusal()
+        # A request waits here while a start takes the tabs over
+        # (:meth:`_bind_listeners`): none is answered on the tabs read
+        # when this server was built, nor while a server of this process
+        # that stopped ends the MCP connections and the talk player.
+        await self._may_answer.wait()
         try:
             path = unquote(urlsplit(request.path).path)
         except ValueError:
@@ -7136,6 +8745,16 @@ class RemoteAccessServer:
                 200, "text/html; charset=utf-8", html_page.encode("utf-8"),
             )
         if path == "/ws":
+            if (
+                "Sec-WebSocket-Extensions" in request.headers
+                and self._on_this_machine(connection, request)
+            ):
+                # A page on this machine: its frames never touch a wire, and
+                # deflating them costs the event loop more than sending them
+                # (125 us for an event of 4 KiB).  Without the offer the
+                # handshake agrees on no compression; anybody a network or a
+                # tunnel carries keeps it.
+                del request.headers["Sec-WebSocket-Extensions"]
             return None
         if simpleapp is not None and (
             path == simpleapp.PREFIX or path.startswith(simpleapp.PREFIX + "/")
@@ -7279,8 +8898,7 @@ class RemoteAccessServer:
         if path.startswith("/media/"):
             media_body = await asyncio.to_thread(_read_media_file, path[7:])
             if media_body is not None:
-                ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
-                return _http_response(200, ctype, media_body)
+                return _http_response(200, _media_type(path[7:]), media_body)
         return _error_page(
             404,
             "There is nothing at this address",
@@ -7299,19 +8917,31 @@ class RemoteAccessServer:
         (:meth:`~kiss.server.html_views.HtmlViews.get`).  The document
         goes out under :data:`~kiss.server.html_views.RESPONSE_HEADERS`
         and in no other way: sandboxed into an opaque origin, its
-        scripts cannot reach the chat page this host serves.  No file
-        is ever read for this route, and the name after the token only
-        labels the browser tab.
+        scripts cannot reach the chat page this host serves.  The HTML
+        document is never read from disk for this route, and the name
+        after the token only labels the browser tab.
+
+        A request shows no credential but the address itself, so a
+        document is served only while the daemon still works for the
+        sender of the ``stageHtmlView`` that carried it
+        (``TaskRunner._removed_user_refusal``) and that sender's files
+        are open.  This daemon serves one user, the owner, whose
+        documents are always served; one that serves several serves
+        none of a guest whose stay ended since or whose files are
+        locked or closed, and keeps it no longer.
 
         Args:
             path: The request's URL-decoded path, starting ``/view/``.
 
         Returns:
             The document, or a 404 page when none is staged under the
-            token (never staged, dropped for newer ones, or lost with
-            a daemon restart).
+            token (never staged, dropped for newer ones or with what
+            the daemon kept for its sender, or lost with a daemon
+            restart).
         """
-        document = await self._html_views.get(path.split("/")[2])
+        document = await self._html_views.get(
+            path.split("/")[2], self._agent_server._removed_user_refusal,
+        )
         if document is None:
             return _error_page(
                 404,
@@ -7360,7 +8990,15 @@ class RemoteAccessServer:
             query = ""
         try:
             opened = self._file_links.open(path.split("/")[2], self._open_linked_file)
-        except (OSError, guest.Refused) as exc:
+        except guest.Refused as exc:
+            # A guest of the machine whose files were locked or closed
+            # since the link was made, or who may no longer read the
+            # file: the sentence as it is.
+            return _error_page(
+                404, "This file can no longer be read", str(exc),
+                "Opening the linked file was refused.",
+            )
+        except OSError as exc:
             return _error_page(
                 404,
                 "This file can no longer be read",
@@ -7392,15 +9030,19 @@ class RemoteAccessServer:
             size = os.fstat(f.fileno()).st_size
             range_header = request.headers.get("Range", "")
             if not file_links.counts_bytes(range_header):
-                if size > _FILE_LINK_WHOLE_MAX_BYTES:
+                # The cap holds for the bytes read, not only the stat
+                # size: a file still being appended to can outgrow it.
+                cap = _FILE_LINK_WHOLE_MAX_BYTES
+                body = b"" if size > cap else f.read(cap + 1)
+                if size > cap or len(body) > cap:
                     return _error_page(
                         413,
                         "This file is too large to fetch whole",
                         "Play it in its tab, or copy it off the machine another way.",
-                        f"{size} bytes; a /file/ answer without a Range "
-                        f"header carries at most {_FILE_LINK_WHOLE_MAX_BYTES}.",
+                        f"Over {_FILE_LINK_WHOLE_MAX_BYTES} bytes, the most a /file/ "
+                        "answer without a Range header carries.",
                     )
-                return _http_response(200, mime, f.read(), headers)
+                return _http_response(200, mime, body, headers)
             span = file_links.byte_range(range_header, size, _FILE_LINK_CHUNK_BYTES)
             body = b""
             if span is not None:
@@ -7413,7 +9055,9 @@ class RemoteAccessServer:
             206, mime, body, [*headers, ("Content-Range", f"bytes {span[0]}-{last}/{size}")],
         )
 
-    def _open_linked_file(self, path: Path, work_dir: str, sender: dict[str, Any]) -> BinaryIO:
+    def _open_linked_file(
+        self, path: Path, work_dir: str, sender: dict[str, Any],
+    ) -> BinaryIO | None:
         """Open the file *path* of a ``/file/`` link for *sender*, whom the link was given to.
 
         A request for a link shows no credential but the link itself,
@@ -7430,13 +9074,17 @@ class RemoteAccessServer:
             work_dir: The work folder of the command.
             sender: The stamps of who sent the command (:func:`_sender_stamps`).
 
+        Returns:
+            The open file; ``None`` for a sender nothing is done for
+            here any more, whose link is kept no longer
+            (:meth:`FileLinks.open <kiss.server.file_links.FileLinks.open>`).
+
         Raises:
-            OSError: As :func:`_open_regular_file`; ``FileNotFoundError``
-                also for a sender nothing is done for here any more.
+            OSError: As :func:`_open_regular_file`.
             kiss.core.guest.Refused: A guest may not read it.
         """
         if self._agent_server._removed_user_refusal(sender):
-            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+            return None
         return _open_regular_file(path, work_dir)
 
     def _machine_keys(self) -> dict[bytes, str]:
@@ -7634,7 +9282,8 @@ class RemoteAccessServer:
         not served either: the session token of an allowed user, sent
         where the password goes, is answered 403 with
         :data:`kiss.server.users.OWNER_ONLY`, for the trajectories are
-        those of the owner's runs: a run made for a guest saves none
+        those of the owner's runs: a run saves one only when its caller
+        asks for it, and a run made for a guest saves none
         (``Base._save``).  A wrong
         non-empty password counts toward the per-IP lockout shared
         with the handshake (429 while it holds); a credential-less
@@ -7690,7 +9339,7 @@ class RemoteAccessServer:
         )
 
     def _client_ip(self, websocket: ServerConnection) -> str:
-        """Return the rate-limit bucket key (source IP) of *websocket*.
+        """Return the source IP of *websocket*, whose bucket is the rate-limit key.
 
         The public WSS port is reached through the local ``cloudflared``
         tunnel, which connects over **loopback**.  Using the raw TCP
@@ -7712,7 +9361,8 @@ class RemoteAccessServer:
         connections always fall back to their real TCP address.
 
         Returns:
-            A stable per-client string used as the rate-limit key, or
+            A stable per-client string, whose bucket
+            (:func:`_auth_bucket`) is the rate-limit key, or
             ``"?"`` when the peer address is unknown or a relayed
             request names no client that can be believed
             (:func:`_forwarded_client_ip`).  A loopback address means
@@ -7726,51 +9376,53 @@ class RemoteAccessServer:
         return peer_ip or "?"
 
     def _auth_lock_remaining(self, ip: str) -> float:
-        """Return the seconds left in *ip*'s rate-limit lock (0.0 if none).
+        """Return the seconds left in the rate-limit lock of *ip*'s bucket (0.0 if none).
 
-        An IP is locked while it has :data:`_AUTH_FAIL_MAX` failures
-        within the most recent :data:`_AUTH_FAIL_WINDOW` seconds, so
-        the lock ends when the oldest of its last
+        A bucket (:func:`_auth_bucket`: an IPv4 address, the /64 of an
+        IPv6 address) is locked while it has :data:`_AUTH_FAIL_MAX`
+        failures within the most recent :data:`_AUTH_FAIL_WINDOW`
+        seconds, so the lock ends when the oldest of its last
         :data:`_AUTH_FAIL_MAX` failures leaves the window; the returned
         value is the time until then, so callers can tell a locked-out
         client exactly when to retry.
         """
         now = time.monotonic()
-        fails = self._prune_auth_failures(ip, now)
+        fails = self._prune_auth_failures(_auth_bucket(ip), now)
         if len(fails) < _AUTH_FAIL_MAX:
             return 0.0
         return max(0.0, _AUTH_FAIL_WINDOW - (now - fails[-_AUTH_FAIL_MAX]))
 
-    def _prune_auth_failures(self, ip: str, now: float) -> list[float]:
-        """Drop *ip*'s failures older than the window; return the rest.
+    def _prune_auth_failures(self, bucket: str, now: float) -> list[float]:
+        """Drop *bucket*'s failures older than the window; return the rest.
 
-        An IP with no recent failure loses its entry altogether, so
-        the dict stays bounded to IPs that failed recently.
+        A bucket (:func:`_auth_bucket`) with no recent failure loses its
+        entry altogether, so the dict stays bounded to buckets that
+        failed recently.
         """
         fails = [
-            t for t in self._auth_failures.get(ip, ())
+            t for t in self._auth_failures.get(bucket, ())
             if now - t <= _AUTH_FAIL_WINDOW
         ]
         if fails:
-            self._auth_failures[ip] = fails
+            self._auth_failures[bucket] = fails
         else:
-            self._auth_failures.pop(ip, None)
+            self._auth_failures.pop(bucket, None)
         return fails
 
     def _record_auth_failure(self, ip: str) -> None:
-        """Record a failed authentication attempt from *ip*.
+        """Record a failed authentication attempt from *ip*, in its bucket.
 
-        Also sweeps fully-expired entries for EVERY tracked IP:
-        :meth:`_auth_lock_remaining` only prunes the entry of the IP that
-        reconnects, so on a public tunnel an attacker rotating source
-        addresses would otherwise leave one stale entry per distinct
-        IP forever.  The sweep bounds the dict to IPs that failed
-        within the last :data:`_AUTH_FAIL_WINDOW` seconds.
+        Also sweeps fully-expired entries for EVERY tracked bucket:
+        :meth:`_auth_lock_remaining` only prunes the entry of the bucket
+        that reconnects, so on a public tunnel an attacker rotating
+        source addresses would otherwise leave one stale entry per
+        distinct bucket forever.  The sweep bounds the dict to buckets
+        that failed within the last :data:`_AUTH_FAIL_WINDOW` seconds.
         """
         now = time.monotonic()
-        for other_ip in list(self._auth_failures):
-            self._prune_auth_failures(other_ip, now)
-        self._auth_failures.setdefault(ip, []).append(now)
+        for bucket in list(self._auth_failures):
+            self._prune_auth_failures(bucket, now)
+        self._auth_failures.setdefault(_auth_bucket(ip), []).append(now)
 
     @property
     def local_token(self) -> str:
@@ -7882,11 +9534,13 @@ class RemoteAccessServer:
         tab_user = guest_user or auth.token
 
         self._printer.add_client(
-            websocket, local=is_local, link=auth.link, parts=auth.parts, user=tab_user,
-            stream=bool(auth.user_browser) and not auth.token,
+            websocket, local=is_local, link=auth.link, parts=auth.parts, bundle=auth.bundle,
+            user=tab_user, near=auth.kind == "loopback", views=auth.views,
+            stream=bool(auth.user_browser) and not auth.token, slices=auth.slices,
         )
-        # ``link``: a daemon-link peer, told only global events and the
-        # replies to its own requests (see ``WebPrinter.add_client``).
+        # ``link``: a daemon-link peer, told only the replies to its own
+        # requests and the global events of its user; one a machine's key
+        # admitted, the replies alone (see ``WebPrinter.add_client``).
         conn_state: dict[str, Any] = {
             "conn_id": uuid.uuid4().hex, "link": auth.link, "token": auth.token,
             "tabUser": tab_user,
@@ -7929,6 +9583,9 @@ class RemoteAccessServer:
         password_watch: asyncio.Task[None] | None = None
         if auth.kind == "remote":
             conn_state["password"] = auth.password
+            # The browser of a session holds no password, and is sent none.
+            if self._admitted_by_session(conn_state):
+                self._printer.session_conns.add(conn_id)
             self._password_sessions[websocket] = conn_state
             password_watch = asyncio.create_task(self._watch_password_session(websocket))
         try:
@@ -7985,6 +9642,9 @@ class RemoteAccessServer:
                         "connection kept",
                         cmd.get("type", ""), exc_info=True,
                     )
+                # What the command said to its client: the ``pong`` of a
+                # ``ping`` sent next goes after it (``ServerApi.ping``).
+                conn_state["said"] = self._printer.queued_sends(websocket)
         except websockets.exceptions.ConnectionClosed:
             pass
         except Exception:
@@ -7995,9 +9655,8 @@ class RemoteAccessServer:
             self._password_sessions.pop(websocket, None)
             self._dictation.forget(websocket)
             self._printer.guest_conns.discard(conn_id)
+            self._printer.session_conns.discard(conn_id)
             try:
-                if is_local:
-                    self._printer.unregister_local_tabs(conn_id)
                 # Whether the browser said that its page is going away
                 # (closed, loaded anew, gone to another address): it
                 # closed the connection first, with that code.  Every
@@ -8111,7 +9770,7 @@ class RemoteAccessServer:
         two separately let an old password end up under the current
         stamp, where no later ``stat`` could tell it from a fresh read.
         """
-        stamp = file_stamp(Path(user_config.CONFIG_PATH))
+        stamp = file_stamp(user_config.CONFIG_PATH)
         cached_stamp, password = self._remote_password_cache
         if stamp != cached_stamp:
             password = str(load_config().get("remote_password", "") or "")
@@ -8140,8 +9799,20 @@ class RemoteAccessServer:
         (``simpleapp.for_anyone``), which shows nothing of the owner's.
         That one is made in the guest's name: the channels remember the
         screens that came on each user's TV apart, the owner's under no
-        name.  A token whose session names no user any more makes no
-        call rather than one in the owner's name.
+        name in the machine home, a guest's in the guest's own store
+        while it is open, and look for videos about the subjects of the
+        owner's tasks for the owner's TV alone.  A token whose session
+        names no user any more makes no call rather than one in the
+        owner's name.
+
+        The answer says whose call it was (``viewer``: a guest's
+        name, ``""`` for the owner; the refusal of a token without a
+        user names nobody).  The page goes by the sign-in its
+        browser keeps, which another account's may replace while the
+        TV is on: a page that holds something of one account sends
+        that account's name with its calls, is answered none of them
+        for another (``simpleapp.answer``), and loads itself anew when
+        an answer names another.
 
         Args:
             websocket: The page's connection.
@@ -8164,6 +9835,8 @@ class RemoteAccessServer:
             reply = await asyncio.get_running_loop().run_in_executor(
                 _SIMPLEAPP_EXECUTOR, simpleapp.answer, self._local_endpoint_file, frame, guest,
             )
+        if guest or not auth.token:
+            reply["viewer"] = guest
         if auth.kind == "remote" and self._session_ended(conn_state):
             await self._shut_out(websocket)
             return
@@ -8175,7 +9848,8 @@ class RemoteAccessServer:
         The page (``singularity.sdlc.hosted``) passed the web app's
         ``auth`` handshake.  Its calls are made as the guest whose
         session token admitted it, else as the owner of the machine
-        (``owner@<hostname>`` in the app while the machine is signed in
+        (in the app ``owner@`` and the host name up to its first dot,
+        which is no account's address, while the machine is signed in
         nowhere).  Another daemon's link is nobody's page: it is closed.
 
         Args:
@@ -8521,6 +10195,26 @@ class RemoteAccessServer:
             send_signin, partial(broadcast_to_conn, self._printer, conn_id=conn_id),
         )
 
+    def _ask_before_reset(self, conn_id: str) -> bool:
+        """Have the page of *conn_id* ask before a restart that would end a task; say whether so.
+
+        For a "Reset Server" that its page sent without asking, since
+        none of its tabs runs a task (``serverReset`` with ``confirmed:
+        false``).  A task of another window, or one admitted since the
+        page looked, runs here all the same, and the restart would end
+        it with nobody asked: the page is sent ``server_reset_confirm``
+        and asks then.  With no task in flight none is admitted from
+        that verdict on (:meth:`_active_tabs_holding_runs`), so the
+        restart that follows ends none either.
+
+        Args:
+            conn_id: Requesting connection id.
+        """
+        if not self._active_tabs_holding_runs(_MAX_RESTART_HOLD_S):
+            return False
+        broadcast_to_conn(self._printer, {"type": "server_reset_confirm"}, conn_id)
+        return True
+
     async def _handle_server_reset(self, conn_id: str = "") -> None:
         """Restart the ``kiss-web`` daemon at the user's request.
 
@@ -8539,6 +10233,10 @@ class RemoteAccessServer:
         ``kiss-web`` that re-adopts the same port and ``cloudflared``
         tunnel — so the public URL is preserved across the reset.
 
+        No new task is admitted from here to the restart (the hold of
+        :meth:`_active_tabs_holding_runs`, for as long as one lasts): a
+        task started during the delay was ended by the ``SIGTERM``.
+
         Args:
             conn_id: Requesting connection id (``""`` to broadcast).
         """
@@ -8549,6 +10247,8 @@ class RemoteAccessServer:
         # would signal the process of an embedder after the stop.
         if self._shutdown_initiated or self._server_reset_handle is not None:
             return
+        with agent_state.STATE_LOCK:  # the lock ``_cmd_run`` admits a task under
+            self._agent_server._restart_hold_until = time.monotonic() + _MAX_RESTART_HOLD_S
         broadcast_to_conn(self._printer, {
             "type": "notification",
             "id": "server-reset-restarting",
@@ -8945,6 +10645,11 @@ class RemoteAccessServer:
         script answer its ``[Y/n]`` questions with their
         defaults (it would anyway, having no terminal to ask on), and
         ``stdin=DEVNULL`` detaches it from the daemon's stdin.
+        ``KISS_DEV_INSTALL=1`` is what both installers read in place of
+        ``--dev``: it is set on a development install
+        (:func:`kiss.core.config.dev_install`) and removed otherwise, so
+        an update keeps the kind of install the machine has and a
+        customer's never becomes a development one.
         Failures are emitted as ``error`` events instead of raised,
         stamped with the requesting connection's ``connId`` (when
         non-empty) so only the window that clicked "Update" renders the
@@ -8972,6 +10677,13 @@ class RemoteAccessServer:
         # which a white-label brand's daemon never reads.
         env = child_environ()
         env["KISS_HOME"] = str(machine_home())
+        _add_installer_git_env(env, self._update_log_path.parent)
+        # The kind of install goes on with the update, in the environment
+        # rather than as ``--dev``: the bootstrap of a clone made before
+        # the flag existed hands no argument to the root install.sh.
+        env.pop("KISS_DEV_INSTALL", None)
+        if dev_install():
+            env["KISS_DEV_INSTALL"] = "1"
         # The installer serves its cwd from the restarted daemon: keep
         # this daemon's work dir (never the clone's directory, which an
         # update would otherwise turn into the user's work dir).
@@ -9346,22 +11058,58 @@ class RemoteAccessServer:
         Returns:
             The speaker number (1, 2, ...) or ``None`` on failure.
         """
-        with self._voice_speaker_lock:
-            if self._voice_speaker_broken:
-                return None
-            try:
+        try:
+            with self._voice_speaker_lock:
+                if self._voice_speaker_broken:
+                    return None
                 if self._voice_speaker_identifier is None:
-                    self._voice_speaker_identifier = SpeakerIdentifier(
-                        default_models_dir(),
-                    )
-                return self._voice_speaker_identifier.speaker_of(pcm)
-            except Exception:
-                self._voice_speaker_broken = True
-                logger.exception("voice speaker identification failed")
-                return None
+                    try:
+                        self._voice_speaker_identifier = SpeakerIdentifier(
+                            default_models_dir(),
+                        )
+                    except Exception:
+                        # Before the lock is left: nobody who waits for
+                        # it loads the model once more.
+                        self._voice_speaker_broken = True
+                        raise
+                identifier = self._voice_speaker_identifier
+            # Without the lock: the identifier takes its callers one at
+            # a time itself, and a guest's voice may wait there for the
+            # guest's store, which nobody else's voice is to wait for.
+            return identifier.speaker_of(pcm)
+        except Exception:
+            # The model is the machine's, and no error of it quotes what
+            # was said: logged in full, whoever spoke.
+            self._voice_speaker_broken = True
+            logger.exception("voice speaker identification failed")
+            return None
 
-    async def _handle_voice_transcribe(
+    def _handle_voice_transcribe(
         self, cmd: dict[str, Any], endpoint: Any,
+    ) -> Coroutine[Any, Any, None]:
+        """Take a remote-web client's speech as it arrives; return what writes it down.
+
+        The returned coroutine (:meth:`_write_down_voice`) may wait its
+        turn behind the connection's earlier speech, so a dictated
+        utterance is over and the time the speech is answered in runs
+        from now (:meth:`DictationStreams.submit`).
+
+        Args:
+            cmd: The parsed ``voiceTranscribe`` command.
+            endpoint: The client connection to reply to.
+
+        Returns:
+            The coroutine that transcribes the speech and replies.
+        """
+        round_tag = cmd.get("round")
+        if not isinstance(round_tag, int) or isinstance(round_tag, bool):
+            round_tag = None
+        dictated = round_tag if cmd.get("dictation") is True else None
+        deadline = self._dictation.submit(endpoint, dictated)
+        return self._write_down_voice(cmd, endpoint, round_tag, deadline)
+
+    async def _write_down_voice(
+        self, cmd: dict[str, Any], endpoint: Any, round_tag: int | None, deadline: float,
     ) -> None:
         """Write down a remote-web client's speech, as it was said.
 
@@ -9413,13 +11161,22 @@ class RemoteAccessServer:
         ready by now (:meth:`DictationStreams.transcript`); with this
         message the utterance is over, whatever audio it carries.
 
+        Speech whose connection has gone by the time its turn comes is
+        neither kept nor transcribed nor answered; nor is it
+        transcribed when the connection goes while it is kept.  What
+        is not written down by *deadline* is answered as no words, and
+        a speaker not identified by then as none: the page has given
+        the speech up by then, and its later speech waits behind it.
+
         Args:
             cmd: The parsed ``voiceTranscribe`` command.
             endpoint: The client connection to reply to.
+            round_tag: The command's integer ``round``, or ``None``.
+            deadline: When the answer is due, on the event loop's clock
+                (:meth:`DictationStreams.submit`).
         """
-        round_tag = cmd.get("round")
-        if not isinstance(round_tag, int) or isinstance(round_tag, bool):
-            round_tag = None
+        if self._dictation.gone(endpoint):
+            return
         raw = cmd.get("audio", "")
         pcm = b""
         if isinstance(raw, str) and 0 < len(raw) <= _MAX_VOICE_AUDIO_B64:
@@ -9453,14 +11210,16 @@ class RemoteAccessServer:
             }
             recording = None
             if not guest.active():
-                recording = await self._loop.run_in_executor(
+                recording = await by_deadline(self._loop.run_in_executor(
                     None, save_voice_recording, pcm, info,
-                )
+                ), deadline)
+            if self._dictation.gone(endpoint):
+                return
             try:
                 if dictation:
-                    result = await self._dictation.transcript(endpoint, round_tag, pcm)
+                    result = await self._dictation.transcript(endpoint, round_tag, pcm, deadline)
                 else:
-                    result = await self._loop.run_in_executor(
+                    heard = await by_deadline(self._loop.run_in_executor(
                         None,
                         partial(
                             transcribe_command,
@@ -9469,23 +11228,22 @@ class RemoteAccessServer:
                             wake_agreed=wake_agreed,
                             wake_samples=wake_samples,
                         ),
-                    )
+                    ), deadline)
+                    result = heard if heard is not None else {"text": "", "language": None}
                 text = result["text"]
                 language = result["language"]
             except Exception:
                 # A failed transcription must still reply with empty
                 # text so the client can clear its transcribing
                 # spinner (F4-15).
-                logger.warning(
-                    "voiceTranscribe transcription failed", exc_info=True,
-                )
+                user_context.log_failure(logger, "voiceTranscribe transcription failed")
                 text = ""
                 language = None
             if recording is not None:
                 info.update(text=text, language=language, accepted=bool(text))
-                await self._loop.run_in_executor(
+                await by_deadline(self._loop.run_in_executor(
                     None, update_voice_recording_info, recording, info,
-                )
+                ), deadline)
             if text and not dictation:
                 # Speaker identification uses the capture alone: the
                 # client's wakeSamples marks where the prepended
@@ -9493,13 +11251,13 @@ class RemoteAccessServer:
                 speaker_pcm = pcm
                 if wake_samples is not None:
                     speaker_pcm = pcm[2 * wake_samples:]
-                speaker = await self._loop.run_in_executor(
+                speaker = await by_deadline(self._loop.run_in_executor(
                     None, self._identify_voice_speaker, speaker_pcm,
-                )
+                ), deadline)
         elif dictation:
             # Nothing to transcribe: what the page sent ahead of the
             # utterance is given up, and no request is made.
-            await self._dictation.transcript(endpoint, round_tag, pcm)
+            await self._dictation.transcript(endpoint, round_tag, pcm, deadline)
         await self._reply_direct(
             endpoint,
             {
@@ -9677,8 +11435,14 @@ class RemoteAccessServer:
                     return resolved
         except (OSError, ValueError) as exc:
             # ValueError: a path with an embedded NUL byte.  The caller
-            # reports "File not found": the log keeps the real reason.
-            logger.warning("cannot resolve %r under %r: %s", raw_path, work_dir, exc)
+            # reports "File not found": the log keeps the real reason
+            # (of a guest's path, folder and error what kind each is:
+            # the log is the machine's).
+            logger.warning(
+                "cannot resolve %r under %r: %s",
+                user_context.log_value(raw_path), user_context.log_value(work_dir),
+                user_context.log_error(exc),
+            )
             return None
         return None
 
@@ -9742,8 +11506,13 @@ class RemoteAccessServer:
                 return None
             return path
         except (OSError, ValueError) as exc:
-            # ValueError: a path with an embedded NUL byte.
-            logger.warning("cannot resolve report %r under %r: %s", raw_path, work_dir, exc)
+            # ValueError: a path with an embedded NUL byte.  Logged as
+            # in :meth:`_resolve_tab_file`.
+            logger.warning(
+                "cannot resolve report %r under %r: %s",
+                user_context.log_value(raw_path), user_context.log_value(work_dir),
+                user_context.log_error(exc),
+            )
             return None
 
     async def _handle_open_file(
@@ -9822,7 +11591,8 @@ class RemoteAccessServer:
         files, files larger than :data:`_OPEN_FILE_MAX_BYTES`, and
         binary files (NUL byte in the first 8 KiB) produce an ``error``
         reply instead of content.  An HTML page (``_PREVIEW_SUFFIXES``)
-        has no cap: past the editor cap it is sent without ``version``,
+        has the cap :data:`_OPEN_PREVIEW_MAX_BYTES` instead: past the
+        editor cap it is sent without ``version``,
         so the client shows its preview frame read-only, and in frames
         of :data:`_FILE_CONTENT_CHUNK_CHARS` (every one but the last
         flagged ``more``, see :func:`_reply_frames`).  A path naming a
@@ -9894,6 +11664,7 @@ class RemoteAccessServer:
                 # the read, and the whole of it would land in one frame.
                 preview = not download and path.suffix.lower() in _PREVIEW_SUFFIXES
                 cap = _OPEN_BINARY_MAX_BYTES if mime else _OPEN_FILE_MAX_BYTES
+                limit = _OPEN_PREVIEW_MAX_BYTES if preview else cap
                 with _open_regular_file(path, work_dir) as f:
                     size = os.fstat(f.fileno()).st_size
                     # A video or a sound file: the client plays it from a
@@ -9904,7 +11675,7 @@ class RemoteAccessServer:
                     data = f.read(8192) if stream else b""
                     if b"\0" not in data:
                         stream = ""
-                        data += f.read() if preview else f.read(cap + 1 - len(data))
+                        data += f.read(limit + 1 - len(data))
                 if stream:
                     reply["path"] = str(path)
                     reply["name"] = path.name
@@ -9915,7 +11686,8 @@ class RemoteAccessServer:
                     return reply
                 binary = not mime and b"\0" in data[:8192]
                 oversize = len(data) > cap
-                if (binary or (oversize and not preview)) and not download:
+                too_large = len(data) > limit
+                if (binary or too_large) and not download:
                     # No tab can show its content (a binary file of any
                     # size, a file past its cap): the reply names the
                     # resolved file and says what it is, and the client
@@ -9928,7 +11700,7 @@ class RemoteAccessServer:
                     reply["size"] = size
                     reply["mime"] = mimetypes.guess_type(path.name, strict=False)[0] or ""
                     reply.update(self._file_link(cmd, path, work_dir, size))
-                if oversize and not preview:
+                if too_large:
                     reply["error"] = f"File too large to display: {raw_path}"
                     if not download:
                         reply["tooLarge"] = True
@@ -9988,6 +11760,12 @@ class RemoteAccessServer:
     ) -> dict[str, Any]:
         """Issue an ``openFile`` reply's ``/file/`` link to *path* (:mod:`kiss.server.file_links`).
 
+        The file was read while the daemon worked for the command's
+        sender.  Where it does so no longer by now
+        (``TaskRunner._removed_user_refusal``, what
+        :meth:`_open_linked_file` asks at every request), no link is
+        kept: the address in the reply is that of a token no link has.
+
         Args:
             cmd: The ``openFile`` command: the link is its sender's
                 (:meth:`_open_linked_file`).
@@ -10000,7 +11778,9 @@ class RemoteAccessServer:
             for a file too big for the link to answer whole
             (:data:`_FILE_LINK_WHOLE_MAX_BYTES`), ``noDownload``.
         """
-        token = self._file_links.issue(path, work_dir, _sender_stamps(cmd))
+        token = self._file_links.issue(
+            path, work_dir, _sender_stamps(cmd), self._agent_server._removed_user_refusal,
+        )
         link: dict[str, Any] = {"url": f"/file/{token}/{quote(path.name)}"}
         if size > _FILE_LINK_WHOLE_MAX_BYTES:
             link["noDownload"] = True
@@ -10070,7 +11850,18 @@ class RemoteAccessServer:
         The file is replaced atomically
         (:func:`~kiss.core.utils.atomic_write_text`) with its
         permission bits preserved, and written byte-for-byte as UTF-8
-        without newline translation so CRLF files stay CRLF.
+        without newline translation so CRLF files stay CRLF.  Where a
+        program of another user can write a folder around the file
+        (:func:`kiss.server.fs_actions._saved_by_name`) the owner's is
+        written in its folder as that folder is opened for the write
+        (:func:`kiss.server.fs_actions._pinned`), and what was opened
+        is asked about again: a link that a guest's program puts in the
+        place of a folder of the path, once the path was resolved,
+        leads the save into no folder of another user.  The bits kept
+        are then those of the entry of that folder that the save
+        replaces, looked at as it is: what is no file by then (a link
+        put in its place) is replaced by a file that its owner alone
+        reads and writes, with no bits of what the link leads to.
 
         Args:
             cmd: The parsed ``saveFile`` command (``path``,
@@ -10087,7 +11878,7 @@ class RemoteAccessServer:
         token = self._cmd_str(cmd, "token")
         expected_version = self._cmd_str(cmd, "version")
         force = cmd.get("force") is True
-        from kiss.server.fs_actions import MUTATION_LOCK
+        from kiss.server.fs_actions import MUTATION_LOCK, _pinned, _saved_by_name
 
         def _write_file() -> dict[str, Any]:
             reply: dict[str, Any] = {
@@ -10152,10 +11943,22 @@ class RemoteAccessServer:
                     if not self._written_for_guest(path, data, work_dir):
                         # *path* is resolved inside the tab's folder: a link
                         # put there since then is replaced, not written through.
-                        atomic_write_text(
-                            path, content, mode=stat_module.S_IMODE(st.st_mode),
-                            follow_symlink=False,
-                        )
+                        if _saved_by_name(str(path)):
+                            atomic_write_text(
+                                path, content, mode=stat_module.S_IMODE(st.st_mode),
+                                follow_symlink=False,
+                            )
+                        else:
+                            # A program of another user can write around the file: it is written
+                            # in its folder as that is opened now, which is asked about again.
+                            with _pinned(path.parent, "", path.name) as folder:
+                                held = folder / path.name
+                                kept = held.lstat().st_mode  # of the entry that is replaced
+                                regular = stat_module.S_ISREG(kept)
+                                atomic_write_text(
+                                    held, content, follow_symlink=False,
+                                    mode=stat_module.S_IMODE(kept) if regular else 0o600,
+                                )
                     reply["ok"] = True
                     reply["version"] = _file_version(data)
             except guest.Refused as exc:
@@ -10308,7 +12111,10 @@ class RemoteAccessServer:
         document.  A ``token`` that does not match
         :data:`~kiss.server.html_views.TOKEN_RE` or an ``html`` that is
         not text is ignored, and there is no reply: the browser tab
-        shows the outcome.
+        shows the outcome.  The document is kept as its sender's
+        (:func:`_sender_stamps`), for as long as the daemon works for
+        that sender (:meth:`HtmlViews.stage
+        <kiss.server.html_views.HtmlViews.stage>`).
 
         Args:
             cmd: The parsed ``stageHtmlView`` command (``token``,
@@ -10316,7 +12122,10 @@ class RemoteAccessServer:
         """
         document = cmd.get("html")
         if isinstance(document, str):
-            await self._html_views.stage(self._cmd_str(cmd, "token"), document)
+            await self._html_views.stage(
+                self._cmd_str(cmd, "token"), document, _sender_stamps(cmd),
+                self._agent_server._removed_user_refusal,
+            )
 
     async def _handle_share_chat(
         self, cmd: dict[str, Any], endpoint: Any,
@@ -10401,6 +12210,11 @@ class RemoteAccessServer:
                     guest.write_text(out_path, page, work_dir)
                 reply["ok"] = True
                 reply["path"] = str(out_path)
+            except guest.Refused as exc:
+                # A guest of the machine whose files were locked or
+                # closed since the command was let in, or outside the
+                # folders they may write: the sentence as it is.
+                reply["error"] = str(exc)
             except Exception as exc:
                 reply["error"] = f"Failed to write the chat page: {exc}"
             return reply
@@ -10782,7 +12596,10 @@ class RemoteAccessServer:
         connection alone, and a client that vanished mid-request must
         not surface an error.  A ``fileContent`` reply with more text
         than one frame carries goes out as several frames
-        (:func:`_reply_frames`).  A sidebar panel's reply
+        (:func:`_reply_frames`), and a long piece of a transcript (a
+        ``taskEventsPiece``) in slices to a client that gathers them
+        (:func:`~kiss.agents.sorcar.local_endpoint.frame_text`).  A
+        sidebar panel's reply
         (:data:`URGENT_REPLY_TYPES`, the ``machines`` rows for one)
         goes ahead of the frames queued for the connection, as it does
         from :meth:`WebPrinter.broadcast`.
@@ -10790,7 +12607,9 @@ class RemoteAccessServer:
         ahead = reply.get("type") in URGENT_REPLY_TYPES
         try:
             for frame in _reply_frames(reply):
-                await self._printer._locked_send(endpoint, json.dumps(frame), ahead)
+                await self._printer._locked_send(
+                    endpoint, local_endpoint.frame_text(frame), ahead,
+                )
         except Exception:
             logger.debug("%s: failed to write reply", what, exc_info=True)
 
@@ -11289,9 +13108,11 @@ class RemoteAccessServer:
         has done so far, never a file the task left on disk.
         :class:`~kiss.server.task_update.TaskUpdateRunner` owns the updates: this poll makes it
         run the agent when the tab's task has no update yet (so from
-        the task's start), when the update is
-        :data:`~kiss.server.task_update.UPDATE_INTERVAL_S` old
-        (:data:`~kiss.server.task_update.VISIBLE_UPDATE_INTERVAL_S`
+        the task's start), when the update is no longer fresh
+        (:attr:`~kiss.server.task_update.TaskUpdate.due_at`: as old as
+        the task was when it was asked for, and
+        :data:`~kiss.server.task_update.UPDATE_INTERVAL_S` old at most,
+        :data:`~kiss.server.task_update.VISIBLE_UPDATE_INTERVAL_S`
         while a page has the task's chat on its screen), or when
         the poll carries ``refresh: true`` (the panel's refresh button,
         or the user putting the chat on screen in the place of another);
@@ -11310,6 +13131,7 @@ class RemoteAccessServer:
              "dueAt": <epoch ms>,                # next unforced run
              "etaAt": <epoch ms>,                # estimated finish
              "etaLowAt": <epoch ms>, "etaHighAt": <epoch ms>,
+             "etaAskedAt": <epoch ms>,           # they count from it
              "unchanged": true,                  # sig == cmd knownSig
              "tabId": <echo of cmd tabId>, "taskId": <task id>,
              "token": <echo of cmd token>}
@@ -11319,7 +13141,9 @@ class RemoteAccessServer:
         ``knownSig`` matches it is answered with ``unchanged: true`` and
         no ``content``.  ``etaAt`` is when the update agent expects the
         task to finish and ``etaLowAt``..``etaHighAt`` the range it may
-        fall in; all three are 0 when there is no estimate.  A task
+        fall in, as of ``etaAskedAt`` (the panel ages them from there
+        while the task keeps running); all four are 0 when there is no
+        estimate.  A task
         whose history row is not allocated yet, from its submit on
         (its worker thread is installed and still sets the run up), is
         answered as one whose first update is running, with no ``taskId``
@@ -11338,8 +13162,8 @@ class RemoteAccessServer:
         ``exists: false`` with empty content
         and no estimate — the client renders that as an empty subpanel
         rather than an error.  So does the tab of somebody who may not
-        read the task; ``refresh`` counts for those who may send the
-        task a message (its own user, or ``full`` on it).
+        read the task; ``refresh`` and ``visible: true`` count for those
+        who may send the task a message (its own user, or ``full`` on it).
 
         ``visible`` is the page's word about its screen, for a task
         that runs and has its row
@@ -11349,10 +13173,14 @@ class RemoteAccessServer:
         update that is due by the shorter interval; ``false`` says
         that the chat has left it, which runs nothing, with a
         ``refresh`` or without, and is answered with the update the
-        task has and the interval that holds without that page.  The
-        word is kept under the connection it came in on and, where a
-        daemon forwards the words of its pages over one link, under
-        the page it names (``viewer``): a page ends no word but its own.
+        task has and the interval that holds without that page.  So is
+        the ``true`` of somebody who may read the task and send it no
+        message: each update is a call of the model that the task's
+        user pays, so their word is not kept.  The word is kept under
+        the connection it came in on and, where a daemon forwards the
+        words of its pages over one link, under the page it names
+        (``viewer``, of which :data:`_VIEWER_NAME_CHARS` characters
+        count): a page ends no word but its own.
 
         Args:
             cmd: The parsed ``getTaskUpdate`` command (``tabId``,
@@ -11378,6 +13206,7 @@ class RemoteAccessServer:
             "etaAt": 0,
             "etaLowAt": 0,
             "etaHighAt": 0,
+            "etaAskedAt": 0,
         }
         state = self._tab_task_state(tab_id) if tab_id else None
         agent = state.agent if state is not None else None
@@ -11410,19 +13239,28 @@ class RemoteAccessServer:
                     if named else None
                 )
             elif named and not await asyncio.to_thread(task_end_ms, task_id):
-                if isinstance(visible, bool):
-                    viewer = f"{self._cmd_str(cmd, 'connId')}/{self._cmd_str(cmd, 'viewer')}"
-                    await asyncio.to_thread(
-                        agent_server.task_updates.seen, task_id, viewer, visible,
-                    )
                 # The update is part of the task: its agent runs for the
                 # user the task runs for (a guest's in that guest's
                 # context, whoever asks), and only who may send the task
-                # a message has it run ahead of its time.  Nothing is run
-                # for the word that the chat has left the sender's screen.
-                force = force and not await asyncio.to_thread(
-                    agent_server._drive_refusal, agent_server._sender(cmd), tab_id, state,
-                )
+                # a message has it run ahead of its time or written more
+                # often.  The refresh of anybody else is dropped, and
+                # their word that the chat is on a screen is taken for
+                # the word that it is on none of theirs.
+                if force or visible is True:
+                    refused = await asyncio.to_thread(
+                        agent_server._drive_refusal, agent_server._sender(cmd), tab_id, state,
+                    )
+                    force = force and not refused
+                    if refused and visible is True:
+                        visible = False
+                if isinstance(visible, bool):
+                    page = self._cmd_str(cmd, "viewer")[:_VIEWER_NAME_CHARS]
+                    viewer = f"{self._cmd_str(cmd, 'connId')}/{page}"
+                    await asyncio.to_thread(
+                        agent_server.task_updates.seen, task_id, viewer, visible,
+                    )
+                # Nothing is run for the word that the chat has left the
+                # sender's screen.
                 update = await asyncio.to_thread(
                     self._poll_task_update, state.tab_id, task_id, agent, force,
                     visible is not False,
@@ -11501,8 +13339,12 @@ class RemoteAccessServer:
         with agent_state.STATE_LOCK:
             active = _snapshot_active_tabs()
             if not active and seconds > 0:
-                self._agent_server._restart_hold_until = (
-                    time.monotonic() + min(seconds, _MAX_RESTART_HOLD_S)
+                # Never ahead of a hold already armed (a "Reset Server"
+                # under way): a short probe must not let a run in before
+                # that restart.
+                self._agent_server._restart_hold_until = max(
+                    self._agent_server._restart_hold_until,
+                    time.monotonic() + min(seconds, _MAX_RESTART_HOLD_S),
                 )
             return active
 
@@ -11744,14 +13586,15 @@ class RemoteAccessServer:
     def _webclip_url(self) -> str:
         """Return the URL a Home Screen web clip opens, ``''`` when no phone can reach the daemon.
 
-        The tunnel URL when one is up (it reaches the phone anywhere),
+        The tunnel URL when one is up and may be told
+        (:meth:`_advertised_tunnel_url`: it reaches the phone anywhere),
         else the first LAN URL (same network only); never the local
         URL, which only this machine resolves.  The same preference
         as :func:`kiss.scripts.webclip.default_url` reading the URL
         file.  Blocking like :meth:`_lan_urls` (it reads the config
         file); callers on the event loop use ``asyncio.to_thread``.
         """
-        return self._current_tunnel_url() or next(iter(self._lan_urls()), "")
+        return self._advertised_tunnel_url() or next(iter(self._lan_urls()), "")
 
     def _remote_url_message(self, url: str) -> dict[str, object]:
         """Build the ``remote_url`` event every connected client receives.
@@ -12173,7 +14016,9 @@ class RemoteAccessServer:
 
         The cap, a non-dict element and a blanked ``tabId`` /
         ``chatId`` are logged with a ``warning``; a blanked ``title``
-        or ``workDir`` is not.
+        or ``workDir`` is not.  The warning names the value that the
+        owner's page sent, and of a guest's what type it is
+        (:func:`kiss.core.user_context.log_value`).
 
         Args:
             cmd: The ``ready`` command dict.
@@ -12195,16 +14040,21 @@ class RemoteAccessServer:
         cleaned: list[dict[str, str]] = []
         for rt in restored:
             if not isinstance(rt, dict):
-                logger.warning("ignoring non-dict restoredTabs entry: %r", rt)
+                logger.warning(
+                    "ignoring non-dict restoredTabs entry: %r", user_context.log_value(rt),
+                )
                 continue
             rt_id = rt.get("tabId", "")
             if not isinstance(rt_id, str):
-                logger.warning("ignoring non-str restoredTabs tabId: %r", rt_id)
+                logger.warning(
+                    "ignoring non-str restoredTabs tabId: %r", user_context.log_value(rt_id),
+                )
                 rt_id = ""
             chat_id = rt.get("chatId", "")
             if not isinstance(chat_id, str):
                 logger.warning(
-                    "ignoring non-str restoredTabs chatId: %r", chat_id,
+                    "ignoring non-str restoredTabs chatId: %r",
+                    user_context.log_value(chat_id),
                 )
                 chat_id = ""
             title = rt.get("title", "")
@@ -12273,6 +14123,12 @@ class RemoteAccessServer:
         # a guest is told their own models, history and settings.
         stamps = _sender_stamps(cmd)
         owner = stamps["isOwner"] is True
+        # The CHATS page the client asked for right before this ready
+        # goes out ahead of every reply below, as far as this daemon's
+        # own rows go: the page handles its frames in the order they
+        # arrive, and its list came last, behind the model list and
+        # the settings.
+        await self._server_api.await_own_history(conn_id)
         await self._run_cmd({
             "type": "getModels", "connId": conn_id,
             "generation": request_generation(cmd), **stamps,
@@ -12543,6 +14399,7 @@ class RemoteAccessServer:
             # The page's name for this prompt, echoed in every answer
             # about it (``task_runner._prompt_of``).
             "promptId": cmd.get("promptId"),
+            "automatic": cmd.get("automatic", False),
             # Who sent it (``ServerApi.dispatch`` stamped the ``submit``):
             # the task, or the message to a running one, is recorded
             # with that user.
@@ -12813,6 +14670,22 @@ class RemoteAccessServer:
             logger.debug("Failed to start tunnel", exc_info=True)
         return None
 
+    async def _start_tunnel_on_a_thread_of_its_own(self) -> str | None:
+        """Run :meth:`_start_tunnel` on a thread started for it; return the public URL.
+
+        The start waits for its client for minutes (a quarter of an
+        hour more for a sign-in): on a worker of the loop's executor
+        it kept whatever else needed one waiting behind it
+        (:func:`_off_the_loops_executor`), once the :meth:`_stop_tunnel`
+        that ends the wait.
+
+        Returns:
+            What :meth:`_start_tunnel` returned.  A caller that is
+            cancelled is cancelled at once, and the start goes on by
+            itself, to the end a stop gives it.
+        """
+        return await _off_the_loops_executor(self._start_tunnel)
+
     def _tunnel_superseded(self) -> bool:
         """Whether the tunnel a backend is about to bring up is wanted no more.
 
@@ -12965,9 +14838,9 @@ class RemoteAccessServer:
                 this machine has there, else one made from its host name.
 
         Returns:
-            The ``tunnelLogin`` reply: the ``url`` and the one-time
-            ``code`` the user approves the sign-in with (``completeUrl``
-            has the code filled in), or the ``error``.
+            The private ``tunnelLogin`` reply: a ``browserUrl`` to open,
+            a legacy device prompt (``url``, ``code``, ``completeUrl``),
+            or the ``error`` that kept the sign-in from starting.
         """
         if not self.use_tunnel:
             reply = {"error": _NO_TUNNEL}
@@ -13466,10 +15339,7 @@ class RemoteAccessServer:
             # detached the tunnel: spawning a fresh cloudflared now
             # would orphan it or needlessly rotate the public URL.
             return
-        assert self._loop is not None
-        tunnel_url = await self._loop.run_in_executor(
-            None, self._start_tunnel,
-        )
+        tunnel_url = await self._start_tunnel_on_a_thread_of_its_own()
         if self._shutdown_initiated or self._tunnel_switch_wanted:
             # Shutdown began while the tunnel start was in flight (the
             # entry guard above ran before the flag was set): publish
@@ -13519,7 +15389,9 @@ class RemoteAccessServer:
         :meth:`_reset_tunnel_proc_state`) so the next restart starts
         cleanly.  Leaves
         :attr:`_active_url` and the URL file alone so the file is not
-        removed before a replacement tunnel writes its own URL.
+        removed before a replacement tunnel writes its own URL.  The
+        stderr pipe of the process is closed by its reader, at the EOF
+        this brings about (:func:`_stderr_reader_loop`).
 
         When *kill_adopted* is False (default — used on graceful
         kiss-web shutdown) and the current tunnel was *adopted* from a
@@ -13655,6 +15527,40 @@ class RemoteAccessServer:
                 logger.debug("Version check failed", exc_info=True)
             await asyncio.sleep(_VERSION_CHECK_INTERVAL)
 
+    async def _history_archive_loop(self) -> None:
+        """Move the chats nobody used for a month out of the history, once a day.
+
+        ``history.db`` and ``events.db`` hold the chats of the last
+        :data:`history_archive.LIVE_DAYS
+        <kiss.agents.sorcar.history_archive.LIVE_DAYS>` days; the older
+        ones go to ``history.old.db`` and ``events.old.db``
+        (:func:`history_archive.run
+        <kiss.agents.sorcar.history_archive.run>`), which only a search
+        of the prompts reads.  The first look is made
+        :data:`_HISTORY_ARCHIVE_FIRST_S` after the daemon started, not
+        while its clients connect, and one every
+        :data:`_HISTORY_ARCHIVE_CHECK_S` after: a look within a day of
+        the last pass that archived what was due does nothing, so a
+        daemon that is restarted often archives daily all the same,
+        and so do several daemons on one history, one of them at a time.
+
+        A pass moves the chats that became due since the last one, on
+        a worker thread, a chat at a time; the server stopping ends it
+        after the chat at hand (``_history_archive_stop``), and the
+        next pass goes on from there.
+        """
+        delay = _HISTORY_ARCHIVE_FIRST_S
+        while True:
+            await asyncio.sleep(delay)
+            delay = _HISTORY_ARCHIVE_CHECK_S
+            try:
+                await asyncio.to_thread(
+                    history_archive.run, None, self._history_archive_stop,
+                    history_archive.RUN_EVERY_S,
+                )
+            except Exception:
+                logger.warning("History archive pass failed", exc_info=True)
+
     async def _machines_registry_watch(self) -> None:
         """Push the machine list to every client when the registry file changes.
 
@@ -13680,24 +15586,10 @@ class RemoteAccessServer:
         and a change it finds then ends them (their list would be of
         the registry before it) and is pushed in turn.
 
-        A machine renamed by another process (a ``/machine rename``
-        task, the CLI) first keeps what this daemon files under its
-        name (:meth:`ServerApi.follow_renames
-        <kiss.server.sorcar.ServerApi.follow_renames>`), whatever
-        becomes of the push.
-
         How soon the watch sends a change: after the poll and at most
         the grace.  It does not look at the file while it waits out
         the grace, so a second change made then is sent a poll and a
-        grace after that wait.  Following a rename comes before both,
-        and its time is not bounded here: for each renamed machine a
-        chat is bound to, one after the other, the view stream under
-        the old name is closed and one under the new name is opened
-        (:meth:`RemoteViews.rename_machine
-        <kiss.server.remote_views.RemoteViews.rename_machine>`), and a
-        machine that stopped answering holds each for as long as the
-        link lets it (:data:`~kiss.agents.sorcar.machines.REQUEST_TIMEOUT`
-        for the handshake).
+        grace after that wait.
         """
         seen = file_stamp(machines.machines_file())
         pinged: asyncio.Future[None] | None = None
@@ -13711,7 +15603,6 @@ class RemoteAccessServer:
                     seen = stamp
                     if pinged is not None:
                         pinged.cancel()
-                    await self._server_api.follow_renames()
                     pinged = asyncio.ensure_future(self._push_changed_registry())
                     done, _pending = await asyncio.wait(
                         {pinged}, timeout=MACHINES_LISTING_GRACE_SECONDS,
@@ -13848,7 +15739,25 @@ class RemoteAccessServer:
             except Exception:
                 logger.debug("Watchdog app sweep error", exc_info=True)
 
-    async def _watch_machine_inbox(self) -> None:
+    def _make_machine_inbox(self) -> Path | None:
+        """Return the inbox of this daemon's home for machines, made when missing.
+
+        That it is there tells a login that this daemon answers it, so
+        it is made before the endpoint file that a login finds the
+        daemon by (:meth:`_bind_listeners`).  A home that cannot have
+        one is logged, and this daemon is then added by URL only.
+        Blocking.
+
+        Returns:
+            The inbox, or ``None`` for a home that cannot have one.
+        """
+        try:
+            return machine_inbox.inbox(machine_home())
+        except OSError:
+            logger.warning("This daemon has no inbox for machines", exc_info=True)
+            return None
+
+    async def _watch_machine_inbox(self, folder: Path) -> None:
         """Answer the enrolment requests that logins of this account leave in the inbox.
 
         A machine that adds this one over ssh (``/machine add
@@ -13856,32 +15765,51 @@ class RemoteAccessServer:
         its request into the inbox of this daemon's home
         (:mod:`kiss.agents.sorcar.machine_inbox`) and waits there for
         the reply.  The inbox is looked at every
-        :data:`MACHINE_INBOX_POLL` seconds; each request is carried out
-        (:meth:`_admit_enrolment`) and answered.  Polling rather than a
-        signal from the login: a signal sent to a daemon that predates
-        the handler, or to a pid reused since a stale endpoint file was
-        written, would kill it.
+        :data:`MACHINE_INBOX_POLL` seconds, and again at once after a
+        request was answered (:meth:`_answer_machine_inbox`).
+        Polling rather than a signal from the login: a signal sent to a
+        daemon that predates the handler, or to a pid reused since a
+        stale endpoint file was written, would kill it.
 
-        The inbox is made first: that it is there tells a login that
-        this daemon answers it.  A home that cannot have one is logged,
-        and this daemon is then added by URL only.
+        A request is one piece of work, which a stop of this daemon
+        waits for once it listens no more and is no longer advertised:
+        the request is out of the inbox, where no later daemon finds
+        it, so it is answered first.  One request at most, however
+        many wait (an enrolment waits up to a minute for the registry
+        of machines, three times as long as a login waits for its
+        reply): the others stay in the inbox for the next daemon, as
+        does what a login leaves afterwards.  That minute is spent on a
+        worker of the watcher's own.
+
+        Args:
+            folder: The inbox (:meth:`_make_machine_inbox`).
         """
+        worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kiss-web-inbox")
         try:
-            folder = await asyncio.to_thread(machine_inbox.inbox, machine_home())
-        except OSError:
-            logger.warning("This daemon has no inbox for machines", exc_info=True)
-            return
-        while True:
-            waiting = await asyncio.to_thread(machine_inbox.take_requests, folder)
-            for request_id, request in waiting:
-                # Per request: the requests are out of the inbox once taken, so a
-                # reply that cannot be written must not cost the others theirs.
-                try:
-                    reply = await asyncio.to_thread(self._admit_enrolment, request)
-                    await asyncio.to_thread(machine_inbox.put_reply, folder, request_id, reply)
-                except Exception:
-                    logger.warning("Could not answer the inbox for machines", exc_info=True)
-            await asyncio.sleep(MACHINE_INBOX_POLL)
+            while True:
+                if not await _off_loop_to_the_end(
+                    self._answer_machine_inbox, folder, worker=worker,
+                ):
+                    await asyncio.sleep(MACHINE_INBOX_POLL)
+        finally:
+            worker.shutdown(wait=False)
+
+    def _answer_machine_inbox(self, folder: Path) -> bool:
+        """Carry out and answer the oldest request that waits in the inbox *folder*.  Blocking.
+
+        A daemon that is stopping takes nothing out of the inbox.
+
+        Returns:
+            Whether a request was taken: another one may wait.
+        """
+        taken = None if self._shutdown_initiated else machine_inbox.take_request(folder)
+        if taken is None:
+            return False
+        try:
+            machine_inbox.put_reply(folder, taken[0], self._admit_enrolment(taken[1]))
+        except Exception:
+            logger.warning("Could not answer the inbox for machines", exc_info=True)
+        return True
 
     async def _refresh_tls_cert(self) -> None:
         """Keep the live context's auto-generated certificate current.
@@ -13994,8 +15922,9 @@ class RemoteAccessServer:
     def _close_ws_listeners(self, remove_endpoint_file: bool = True) -> None:
         """Stop accepting on the wildcard and loopback WSS listeners.
 
-        ``close()`` only; callers that must wait for the sockets to be
-        released (:meth:`stop_async`) await ``wait_closed()`` themselves.
+        The listening sockets are closed at once (:func:`_close_listener`);
+        callers that must wait for the connections to end
+        (:meth:`stop_async`) await ``wait_closed()`` themselves.
         The wildcard server object is kept so its pending
         ``serve_forever()`` observes the close.  Connections still
         sniffing their first byte or in their TLS handshake are not the
@@ -14006,12 +15935,13 @@ class RemoteAccessServer:
             remove_endpoint_file: Also withdraw the local endpoint file
                 (inline; the sidecar flock wait is bounded by
                 ``local_endpoint._LOCK_TIMEOUT``).  :meth:`stop_async`
-                passes ``False`` and removes it off-loop instead.
+                and the rollback of a start pass ``False`` and remove
+                it off-loop instead (:meth:`_withdraw_endpoint`).
         """
         if self._ws_server is not None:
-            self._ws_server.close()
+            _close_listener(self._ws_server)
         if self._ws_loopback_server is not None:
-            self._ws_loopback_server.close()
+            _close_listener(self._ws_loopback_server)
         for transport in list(self._sniffing):
             transport.close()
         if remove_endpoint_file:
@@ -14079,18 +16009,21 @@ class RemoteAccessServer:
         race with the new instance's ``_save_url_file`` and leave
         ``kiss-web --url`` with no URL.
 
-        Sets :attr:`_tunnel_stopped` under :attr:`_tunnel_lock` so an
-        in-flight executor :meth:`_start_tunnel` (whose watchdog task
+        Sets :attr:`_tunnel_stopped` under :attr:`_tunnel_lock` so a
+        :meth:`_start_tunnel` in flight on its thread (whose watchdog task
         was cancelled, not stopped) kills its own cloudflared instead
         of publishing it after this method has already returned.  The
-        client of another provider is stopped the same way.
+        client of another provider is stopped the same way, and the
+        sign-in that a Settings sheet of this server began
+        (:meth:`_start_tunnel_login`) is abandoned; one that another
+        server of the process began stays.
         """
         with self._tunnel_lock:
             self._tunnel_stopped = True
             self._terminate_tunnel_proc()
             if self._tunnel_backend is not None:
                 self._tunnel_backend.stop()
-        tunnel_backends.cancel_login()
+        tunnel_backends.cancel_login(self._tunnel_signed_in)
         self._reset_tunnel_backoff_state()
 
     def _detach_tunnel(self) -> None:
@@ -14145,7 +16078,8 @@ class RemoteAccessServer:
         no later detach would find it.
 
         Only cloudflared is left running.  The client of another
-        provider is stopped: the next daemon starts its own.
+        provider is stopped: the next daemon starts its own.  So is
+        the sign-in this server began, as in :meth:`_stop_tunnel`.
         """
         with self._tunnel_lock:
             self._tunnel_detached = True
@@ -14155,7 +16089,7 @@ class RemoteAccessServer:
             self._reset_tunnel_proc_state()
             if self._tunnel_backend is not None:
                 self._tunnel_backend.stop()
-        tunnel_backends.cancel_login()
+        tunnel_backends.cancel_login(self._tunnel_signed_in)
         self._reset_tunnel_backoff_state()
 
     @staticmethod
@@ -14250,9 +16184,6 @@ class RemoteAccessServer:
         """Bind this server and its printer to the running event loop."""
         self._loop = asyncio.get_running_loop()
         self._printer._loop = self._loop
-        self._loop.set_default_executor(
-            ThreadPoolExecutor(max_workers=_EXECUTOR_WORKERS, thread_name_prefix="kiss-web"),
-        )
 
     def _new_agent_server(self) -> AgentServer:
         """Return the backend server of this daemon: what runs its tasks and their commands.
@@ -14354,6 +16285,16 @@ class RemoteAccessServer:
         This daemon gives out no session tokens (:meth:`_user_session`): always empty.
         """
         return ""
+
+    def _admitted_by_session(self, conn_state: dict[str, Any]) -> bool:
+        """Whether a session admitted the connection of *conn_state*, and not the remote password.
+
+        The browser of such a connection holds that session and no
+        password, and is sent none (``WebPrinter.session_conns``).
+        This daemon gives out no session tokens
+        (:meth:`_user_session`): never.
+        """
+        return False
 
     def _user_of(self, token: str) -> str:
         """Return whose the commands of a connection are, as of now.
@@ -14464,22 +16405,31 @@ class RemoteAccessServer:
             # cancellation must not leave a half-bound WSS listener
             # live in an embedder that catches the exception.
             self._close_partial_setup()
-            # Then the services.d helpers and the SEA-registry watcher
-            # _bind_listeners started, off the loop: stopping a helper
-            # that ignores SIGTERM waits STOP_GRACE_SECONDS before the
-            # SIGKILL, and the watcher stop joins its poller.  The
-            # guests' stores go last (a start cancelled while it sealed
-            # is waited for, then undone), and here only when no
-            # listener was bound: one that was took commands, and the
-            # caller stops the tasks they started before it seals the
-            # stores they write (:meth:`_shutdown_children`).
-            await asyncio.to_thread(self._services.stop)
-            if connect_hosted is not None:
-                connect_hosted.stop()
-            await asyncio.to_thread(self._stop_sea_command_watcher)
-            if not self._listened:
-                await asyncio.to_thread(self._stop_guest_services)
+            # The rest waits, so off the loop, and as one step, which a
+            # cancellation that lands meanwhile does not cut short.
+            await _off_loop_to_the_end(self._undo_setup)
             raise
+
+    def _undo_setup(self) -> None:
+        """Undo what a failed or cancelled :meth:`_setup_server` left besides its listeners.
+
+        Blocking.  The endpoint file first (its lock is waited for,
+        ``local_endpoint._LOCK_TIMEOUT``).  Then the services.d helpers
+        and the SEA-registry watcher :meth:`_bind_listeners` started:
+        stopping a helper that ignores SIGTERM waits
+        STOP_GRACE_SECONDS before the SIGKILL, and the watcher stop
+        joins its poller.  The guests' stores go last (a start
+        cancelled while it sealed is waited for, then undone), and
+        here only when no listener was bound: one that was took
+        commands, and the caller stops the tasks they started before
+        it seals the stores they write (:meth:`_shutdown_children`).
+        """
+        local_endpoint.remove_endpoint_if_owned(self._local_endpoint_file, self._local_token)
+        self._services.stop()
+        self._hosted_sync.set()
+        self._stop_sea_command_watcher()
+        if not self._listened:
+            self._stop_guest_services()
 
     def _enter_shutdown(self) -> None:
         """Enter the stopping state: this server restarts and updates nothing from here on.
@@ -14495,13 +16445,28 @@ class RemoteAccessServer:
         stopping.
         """
         self._shutdown_initiated = True
+        self._history_archive_stop.set()
         if self._server_reset_handle is not None:
             self._server_reset_handle.cancel()
             self._server_reset_handle = None
         self._cancel_update_when_idle()
 
+    async def _withdraw_endpoint(self) -> None:
+        """Remove the local endpoint file while it is this server's.
+
+        Off the loop, which an embedder's own tasks share: the lock of
+        the file is waited for (``local_endpoint._LOCK_TIMEOUT``).
+        """
+        await _off_loop_to_the_end(
+            local_endpoint.remove_endpoint_if_owned, self._local_endpoint_file, self._local_token,
+        )
+
     def _close_partial_setup(self) -> None:
-        """Tear down listeners and loops armed by a failed/cancelled ``_setup_server``."""
+        """Tear down listeners and loops armed by a failed/cancelled ``_setup_server``.
+
+        The endpoint file is left to the caller, which removes it off
+        the loop next (:meth:`_undo_setup`, :meth:`_withdraw_endpoint`).
+        """
         # No surfaces will ever attach to this server: neither sign-in
         # pages nor the user's Chrome tabs must be sent to its Browser tab.
         self._uninstall_browser_handoffs()
@@ -14511,6 +16476,7 @@ class RemoteAccessServer:
         # leave them running in an embedder that caught the error).
         for task in (
             self._machine_inbox_task, self._watchdog_task, self._version_check_task,
+            self._history_archive_task,
             self._task_eta_sweep_task, self._machines_watch_task,
             self._user_settings_watch_task, self._deferred_restart_task,
         ):
@@ -14518,9 +16484,10 @@ class RemoteAccessServer:
                 task.cancel()
         self._machine_inbox_task = self._watchdog_task = None
         self._version_check_task = self._machines_watch_task = None
+        self._history_archive_task = None
         self._task_eta_sweep_task = None
         self._user_settings_watch_task = self._deferred_restart_task = None
-        self._close_ws_listeners()
+        self._close_ws_listeners(remove_endpoint_file=False)
         self._ws_server = None
         self._ws_loopback_server = None
 
@@ -14543,6 +16510,33 @@ class RemoteAccessServer:
             self.user_browser.uninstall()
             set_browser_tab_opener(None)
             tab_mirror.unset_mirrors(self._agent_server.browser_tabs)
+
+    def _join_live_servers(self) -> None:
+        """Count this server among the process's that listen, and keep the guests from its port.
+
+        Called before the first connection is served (the caller has
+        not yielded since the bind), and again by a server that moved
+        to another port.  No guest's program may connect to a port a
+        server of this process listens on, whatever the owner setting
+        ``guest_tcp_ports`` lets through: over loopback it would be
+        taken for the owner.  The ports of all of them are named
+        together, so that a server which binds opens no other one's
+        port to the guests, and each server names the port of every
+        socket of its listener: one that left the choice to the system
+        got a port per address family, and :attr:`port` is one of them
+        (the loopback alias binds that one too).
+        """
+        ports = frozenset(sock.getsockname()[1] for sock in self._ws_server.sockets)
+        with _live_servers_lock:
+            self._listening_ports = ports
+            _live_servers.add(self)
+            _block_live_ports()
+
+    def _leave_live_servers(self) -> None:
+        """Count this server out: the guests are kept from the ports of the others alone."""
+        with _live_servers_lock:
+            _live_servers.discard(self)
+            _block_live_ports()
 
     async def _serve_wss(self, host: str) -> WebSocketServer:
         """Start a WSS listener for this server on ``host:self.port``.
@@ -14576,7 +16570,10 @@ class RemoteAccessServer:
             process_request=self._process_request,
             # gzip for text bodies, a year of caching for hashed media.
             process_response=speed_up_response,
-            open_timeout=_OPEN_TIMEOUT_SECONDS,
+            extensions=[_DEFLATE],
+            # Enforced by _HeadAwareServerConnection.handshake so it can
+            # stop counting once a slow HTTP reader starts taking the body.
+            open_timeout=None,
             ping_interval=None,
             ping_timeout=None,
             max_size=_MAX_LINE_BYTES,
@@ -14665,18 +16662,24 @@ class RemoteAccessServer:
         (at most :data:`_BIND_RETRY_ATTEMPTS` times) instead of leaving
         the daemon without its loopback alias.  A port the caller chose
         keeps the warn-and-reclaim behaviour of :meth:`_bind_loopback_alias`.
+
+        The listener given up is closed as :meth:`stop_async` closes
+        one: the peers still being sniffed go with it, and the wait for
+        its connections is bounded (the next bind is on another port,
+        so nothing waits for this one to be released).
         """
         for attempt in range(_BIND_RETRY_ATTEMPTS):
             bound = await self._bind_loopback_alias()
             if bound or not ephemeral or attempt + 1 == _BIND_RETRY_ATTEMPTS:
                 return
-            self._ws_server.close()
-            await self._ws_server.wait_closed()
+            self._close_ws_listeners(remove_endpoint_file=False)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._ws_server.wait_closed(), timeout=2)
             self.port = 0
             self._ws_server = await self._serve_wss(self.host)
             self.port = _bound_loopback(self._ws_server)[1]
             self._local_url = f"http://localhost:{self.port}"
-            guest.set_blocked_ports([self.port])
+            self._join_live_servers()
 
     async def _watchdog_reclaim_loopback(self) -> None:
         """Retry :meth:`_bind_loopback_alias` while another process holds ``127.0.0.1``.
@@ -14688,17 +16691,28 @@ class RemoteAccessServer:
         cancelling ``to_thread`` does not stop the worker, which
         used to write the stopped listener's endpoint back after
         ``stop_async`` had removed it (audit 2026-11-01).
+
+        A write that failed (the endpoint lock was another's for
+        longer than it waits) is made again at the next tick, until
+        one succeeded (:attr:`_endpoint_published`): the alias is
+        bound by then, and a tick that looked at the alias alone left
+        the daemon unpublished for good.
         """
-        if self._ws_loopback_server is not None or not self._wants_loopback_alias():
+        if not self._wants_loopback_alias() or (
+            self._ws_loopback_server is not None and self._endpoint_published
+        ):
             return
         async with self._lifecycle_lock:
-            if self._shutdown_initiated or not await self._bind_loopback_alias():
+            if self._shutdown_initiated:
                 return
-            logger.info(
-                "Reclaimed 127.0.0.1:%d: http://127.0.0.1:%d reaches this "
-                "server again",
-                self.port, self.port,
-            )
+            if self._ws_loopback_server is None:
+                if not await self._bind_loopback_alias():
+                    return
+                logger.info(
+                    "Reclaimed 127.0.0.1:%d: http://127.0.0.1:%d reaches this "
+                    "server again",
+                    self.port, self.port,
+                )
             # No endpoint was published while the alias was missing
             # (``_write_local_endpoint_file``): publish it now.  Off the
             # loop: the endpoint lock may be waited for (bounded, 5 s).
@@ -14719,11 +16733,19 @@ class RemoteAccessServer:
         (a LAN-only listener whose ``127.0.0.1`` alias another process
         holds): a same-machine client is a non-loopback peer on the LAN
         address, where plaintext is refused and the token never
-        honoured, so that endpoint could only fail.
+        honoured, so that endpoint could only fail.  Nor is a wildcard
+        listener reached at ``127.0.0.1`` while it wants that alias
+        and another process holds it (macOS): the endpoint would send
+        this machine's clients, with the token, to that process.  Its
+        IPv6 socket is published instead when it has one.
         :meth:`_watchdog_reclaim_loopback` publishes once the alias is
-        bound.
+        bound.  Blocking (the endpoint lock, bounded).
         """
-        host, port = _bound_loopback(self._ws_loopback_server, self._ws_server)
+        self._endpoint_published = False
+        host, port = _bound_loopback(
+            self._ws_loopback_server, self._ws_server,
+            wildcard_v4=not self._wants_loopback_alias(),
+        )
         if not sorcar_api.is_loopback_ip(host.strip("[]")):
             logger.warning(
                 "No loopback listener: local clients cannot reach this daemon "
@@ -14745,6 +16767,7 @@ class RemoteAccessServer:
                 pid=os.getpid(),
             ),
         )
+        self._endpoint_published = True
 
     async def _bind_listeners(self) -> None:
         """Bind the WSS listener(s), publish the local endpoint, start the tunnel."""
@@ -14835,24 +16858,40 @@ class RemoteAccessServer:
             set_browser_tab_opener(browser_tabs.open_for_user, browser_tabs.waits_for_user)
             tab_mirror.set_mirrors(browser_tabs)
         # Before the first connection is served (this task has not
-        # yielded since the bind): no guest's program may connect to
-        # the daemon's own port, whatever the owner setting
-        # ``guest_tcp_ports`` lets through.  Over loopback it would be
-        # taken for the owner.
-        guest.set_blocked_ports([self.port])
-        # Nor may a command be taken on the tabs read when this server
-        # was built: the daemon it replaces took commands until its
-        # listener closed, and gets the time a shutdown may take to stop
-        # its tasks and write the tabs a last time.
-        self._agent_server.take_over_tabs(_SHUTDOWN_EXIT_FAILSAFE)
+        # yielded since the bind): this server is one of the process's
+        # that listen, and no guest's program may connect to its port.
+        self._join_live_servers()
+        # Nor may a command be taken while a server of this process
+        # that stopped ends the MCP connections and the talk player, or
+        # on the tabs read when this server was built: the daemon it
+        # replaces took commands until its listener closed, and gets
+        # the time a shutdown may take to stop its tasks and write the
+        # tabs a last time.  Both are waited for off the loop, which an
+        # embedder's own tasks share; the requests that arrive
+        # meanwhile wait for them (:meth:`_process_request`).  A start
+        # cancelled here ends once the takeover has: the registry it
+        # took is then there for the rollback to let go.
+        self._may_answer.clear()
+        try:
+            await asyncio.to_thread(_await_process_teardown)
+            await _off_loop_to_the_end(
+                self._agent_server.take_over_tabs, _SHUTDOWN_EXIT_FAILSAFE,
+            )
+        finally:
+            self._may_answer.set()
         await self._bind_loopback_alias_or_repick_port(ephemeral)
+        # A machine that adds this one over ssh finds this daemon by
+        # the endpoint file written next, and takes a daemon without
+        # an inbox for one too old to have it: the inbox comes first.
+        inbox = await asyncio.to_thread(self._make_machine_inbox)
         # Local clients (``run_agent`` and other ``daemon_client``
         # runs) may connect from here on: the endpoint file is written before
         # the tunnel wait below so they need not wait out the
-        # password/tunnel startup.  Written inline (a small file under
-        # the endpoint lock) so a cancellation of this startup cannot
-        # race a detached writer that publishes after the rollback.
-        self._write_local_endpoint_file()
+        # password/tunnel startup.  Off the loop (the endpoint lock may
+        # be waited for), and to its end when this startup is
+        # cancelled: the rollback then removes what was published,
+        # where a writer left behind would publish after it.
+        await _off_loop_to_the_end(self._write_local_endpoint_file)
         # The services.d helpers find this daemon through the endpoint
         # file, so they start now, not after the tunnel wait below.
         self._services.start()
@@ -14864,12 +16903,13 @@ class RemoteAccessServer:
         # The owner's connectors follow the accounts the owner has at KISS
         # Connect (singularity.connect.hosted_client) while this daemon runs.
         if connect_hosted is not None:
-            connect_hosted.start()
+            self._hosted_sync = connect_hosted.start()
         # A machine that adds this one over ssh finds the endpoint file
         # from here on, so its request must be answered from here on
         # too, not after the tunnel wait below (cancelled with the
         # listeners by _close_partial_setup).
-        self._machine_inbox_task = asyncio.create_task(self._watch_machine_inbox())
+        if inbox is not None:
+            self._machine_inbox_task = asyncio.create_task(self._watch_machine_inbox(inbox))
 
         tunnel_url: str | None = None
         if self.use_tunnel:
@@ -14955,9 +16995,7 @@ class RemoteAccessServer:
                         _terminate_orphan_cloudflared, self.port,
                         f"the tunnel provider is {self._tunnel_backend.provider}",
                     )
-                tunnel_url = await asyncio.to_thread(
-                    self._start_tunnel,
-                )
+                tunnel_url = await self._start_tunnel_on_a_thread_of_its_own()
                 spawned = self._tunnel_proc
                 if spawned is not None:
                     own_tunnel_pid = spawned.pid
@@ -14995,6 +17033,7 @@ class RemoteAccessServer:
         self._version_check_task = asyncio.create_task(
             self._version_check_loop(),
         )
+        self._history_archive_task = asyncio.create_task(self._history_archive_loop())
         self._task_eta_sweep_task = asyncio.create_task(self._task_eta_sweep_loop())
         self._machines_watch_task = asyncio.create_task(
             self._machines_registry_watch(),
@@ -15101,14 +17140,16 @@ class RemoteAccessServer:
         old printer.  Blocking: the poller join waits up to 5 s.
         Nothing for a server that never subscribed (one that serves
         the programs of its own process alone): the poller is the
-        process's, started for the daemon that serves.
+        process's, started for the daemon that serves.  It goes on
+        for another server of the process that is subscribed by now
+        (the next daemon, started while this one stops).
         """
         from kiss.agents.sorcar import sea_commands
 
         if self._sea_command_subscribed:
             sea_commands.unsubscribe(self._on_sea_commands_changed)
             self._sea_command_subscribed = False
-            sea_commands.stop_registry_watcher()
+            sea_commands.stop_registry_watcher(unless_subscribed=True)
 
     async def _serve_async(self) -> None:
         """Internal async entry point for the server.
@@ -15119,53 +17160,71 @@ class RemoteAccessServer:
         SIGTERM/"Reset Server" shutdown path, which cannot be swallowed
         by whatever coroutine the loop happens to be executing (unlike
         an injected ``KeyboardInterrupt``).
+
+        The listeners serve from the setup on, so whatever ends this
+        coroutine after it closes them and withdraws the endpoint
+        file: a stop that lands while the cron store is waited for,
+        before that future exists, cancels this coroutine there (the
+        ``KeyboardInterrupt`` of :meth:`_request_loop_shutdown`).
+
+        The loop is this daemon's own (:meth:`start` creates it for this
+        coroutine), so it gets the daemon's executor.
         """
+        use_daemon_executor(asyncio.get_running_loop())
         await self._setup_server()
-        print(f"{PRODUCT_NAME} remote access: {self._local_url}", file=sys.stderr)
-        print(f"Local machine:             {self._loopback_url}", file=sys.stderr)
-        for lan_url in self._lan_urls():
-            print(f"LAN:                       {lan_url}", file=sys.stderr)
-        if self.use_tunnel and self._active_url != self._local_url:
-            print(f"Cloudflare tunnel:         {self._active_url}", file=sys.stderr)
-        elif self.use_tunnel:
-            print("Warning: cloudflared tunnel failed to start", file=sys.stderr)
-        # Scheduled automations (cron) run in a background daemon
-        # thread for the daemon's whole lifetime; prompt jobs are
-        # submitted back to this daemon through its own local WSS
-        # endpoint.  Only this blocking lifecycle (the real `kiss-web`
-        # daemon) owns the scheduler: `start_async()` embedders —
-        # in-process helper daemons and tests — must not fire the
-        # user's scheduled jobs.  The jobs of the home the previous
-        # daemon ran from (a brand install or an rsorcar deploy moves
-        # the daemon between ~/.kiss and a brand's ~/.<brand>) are
-        # carried over first, then the default jobs every installation
-        # gets (the 6-hourly /recommendations run) are seeded, once per
-        # home.  Both take the cron store's blocking ``flock``, so they
-        # run off the loop: a concurrent ``kiss-web cron`` CLI or the
-        # previous daemon's scheduler mid-save must not freeze the
-        # already-published listeners (and the SIGTERM handler, which
-        # is delivered through the loop) while the lock is held.
-        # A daemon started with ``scheduler=False`` does none of
-        # this: its home never ticks, adopts or seeds a job.
-        cron_stop = None
-        if self._scheduler:
-            await asyncio.to_thread(cron_agent.adopt_previous_home_jobs)
-            await asyncio.to_thread(cron_agent.seed_default_jobs)
-            cron_stop = cron_agent.start_scheduler_thread(
-                endpoint_file=str(self._local_endpoint_file),
-            )
-        logger.info("daemon ready: cron scheduler %s", "on" if cron_stop else "off")
-        loop = asyncio.get_running_loop()
-        self._shutdown_future = loop.create_future()
         serve_task: asyncio.Task[None] = asyncio.ensure_future(
             self._ws_server.serve_forever(),  # type: ignore[union-attr]
         )
+        cron_stop = None
+        loop_watchdog = None
         try:
+            print(f"{PRODUCT_NAME} remote access: {self._local_url}", file=sys.stderr)
+            print(f"Local machine:             {self._loopback_url}", file=sys.stderr)
+            for lan_url in self._lan_urls():
+                print(f"LAN:                       {lan_url}", file=sys.stderr)
+            if self.use_tunnel and self._active_url != self._local_url:
+                print(f"Cloudflare tunnel:         {self._active_url}", file=sys.stderr)
+            elif self.use_tunnel:
+                print("Warning: cloudflared tunnel failed to start", file=sys.stderr)
+            # Scheduled automations (cron) run in a background daemon
+            # thread for the daemon's whole lifetime; prompt jobs are
+            # submitted back to this daemon through its own local WSS
+            # endpoint.  Only this blocking lifecycle (the real `kiss-web`
+            # daemon) owns the scheduler: `start_async()` embedders —
+            # in-process helper daemons and tests — must not fire the
+            # user's scheduled jobs.  The jobs of the home the previous
+            # daemon ran from (a brand install or an rsorcar deploy moves
+            # the daemon between ~/.kiss and a brand's ~/.<brand>) are
+            # carried over first, then the default jobs every installation
+            # gets (the 6-hourly /recommendations run) are seeded, once per
+            # home.  Both take the cron store's blocking ``flock``, so they
+            # run off the loop: a concurrent ``kiss-web cron`` CLI or the
+            # previous daemon's scheduler mid-save must not freeze the
+            # already-published listeners (and the SIGTERM handler, which
+            # is delivered through the loop) while the lock is held.
+            # A daemon started with ``scheduler=False`` does none of
+            # this: its home never ticks, adopts or seeds a job.
+            if self._scheduler:
+                await asyncio.to_thread(cron_agent.adopt_previous_home_jobs)
+                await asyncio.to_thread(cron_agent.seed_default_jobs)
+                cron_stop = cron_agent.start_scheduler_thread(
+                    endpoint_file=str(self._local_endpoint_file),
+                )
+            logger.info("daemon ready: cron scheduler %s", "on" if cron_stop else "off")
+            loop = asyncio.get_running_loop()
+            # A loop that falls behind (its thread waits for a lock or a
+            # busy database, or is kept from the GIL by busy workers)
+            # answers no page and no machine while the workers run on:
+            # where its thread is then is logged.
+            loop_watchdog = start_loop_watchdog()
+            self._shutdown_future = loop.create_future()
             await asyncio.wait(
                 {serve_task, self._shutdown_future},
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
+            if loop_watchdog is not None:
+                loop_watchdog.stop()
             # Joins the scheduler thread (up to 30 s when a tick is
             # stuck on a slow disk): off the loop, which is still
             # delivering the final frames to connected clients.
@@ -15282,7 +17341,8 @@ class RemoteAccessServer:
         completes the ``asyncio.wait`` in :meth:`_serve_async`, so
         ``asyncio.run`` unwinds and :meth:`start` runs its shutdown
         ``finally``.  If the future does not exist yet (SIGTERM landed
-        while :meth:`_setup_server` was still binding listeners) raise
+        while :meth:`_setup_server` was still binding listeners, or
+        while the cron store was waited for) raise
         ``KeyboardInterrupt`` instead: from a plain loop callback the
         exception is re-raised by ``Handle._run`` straight out of
         ``run_forever`` — no foreign coroutine frame can swallow it.
@@ -15300,7 +17360,10 @@ class RemoteAccessServer:
         :meth:`_handle_shutdown_signal` so the event loop stays live
         (flushing the "Restarting…" notification, answering pings)
         while the in-flight agent worker threads are cooperatively
-        stopped and joined.  Ordering matters:
+        stopped and joined.  New repository work is refused from the
+        first instant (:meth:`ServerApi.stop_admitting`): a Merge, a
+        Git Commit or a Create PR pressed during the waits below would
+        start behind them.  Ordering matters:
 
         0. :meth:`_detach_tunnel` FIRST — spawn the stderr drain shim
            that keeps the detached ``cloudflared`` alive, before any
@@ -15335,6 +17398,7 @@ class RemoteAccessServer:
         # write, and the next kiss-web found "pidfile points to dead
         # pid" and minted a fresh public URL.  A healthy tunnel must
         # survive this daemon's death no matter how the daemon dies.
+        self._server_api.stop_admitting()
         try:
             self._detach_tunnel()
         except Exception:  # noqa: BLE001 — shutdown must proceed regardless
@@ -15391,7 +17455,10 @@ class RemoteAccessServer:
         Called from every shutdown path (SIGTERM, the blocking
         ``start()`` cleanup, and the embedder/test ``stop_async()``)
         right after the in-flight agent tasks have been joined, so no
-        agent can open a fresh connection afterwards.
+        agent can open a fresh connection afterwards.  The managers
+        are the process's: :meth:`_shutdown_children` leaves them to a
+        server of this process that still serves, and SIGTERM, which
+        ends the process, to none.
         ``disconnect_all`` is idempotent, so the repeated calls a
         single shutdown makes are harmless no-ops, and it leaves the
         manager usable for an embedder that starts another server in
@@ -15437,7 +17504,8 @@ class RemoteAccessServer:
             timeout: Maximum wall-clock seconds to wait, in aggregate,
                 for all in-flight merges.
         """
-        tabs = [t for t in _merging_tab_ids() if t not in self._merges_given_up]
+        admission = self._agent_server._admission
+        tabs = [t for t in _merging_tab_ids(admission) if t not in self._merges_given_up]
         if not tabs:
             return
         logger.warning(
@@ -15448,7 +17516,7 @@ class RemoteAccessServer:
         deadline = time.monotonic() + timeout
         while tabs and time.monotonic() < deadline:
             time.sleep(0.05)
-            tabs = [t for t in _merging_tab_ids() if t not in self._merges_given_up]
+            tabs = [t for t in _merging_tab_ids(admission) if t not in self._merges_given_up]
         if tabs:
             self._merges_given_up.update(tabs)
             logger.error(
@@ -15630,13 +17698,32 @@ class RemoteAccessServer:
         common non-OOM kill causes.  Both are routed through
         :meth:`_handle_shutdown_signal`.  Registration is best-effort:
         it silently no-ops when not on the main thread or when the
-        signal is unsupported on the current platform.
+        signal is unsupported on the current platform.  What handled a
+        signal before is noted first (a signal that lands right after
+        the registration ends :meth:`start` at once), for
+        :meth:`_restore_signal_handlers`; a handler that Python did not
+        install cannot be given back and counts as the default.
         """
         for sig in _SHUTDOWN_SIGNALS:
+            before = signal.getsignal(sig)
+            self._signals_before[sig] = signal.SIG_DFL if before is None else before
             try:
                 signal.signal(sig, self._handle_shutdown_signal)
             except (OSError, ValueError):
-                pass
+                del self._signals_before[sig]
+
+    def _restore_signal_handlers(self) -> None:
+        """Give each signal still routed to this server back to what handled it before.
+
+        The last of :meth:`start`'s cleanup, which the signals do not
+        interrupt (:meth:`_handle_shutdown_signal`).  Left with the
+        stopped server they were ignored for the rest of the process's
+        life: its handler only logs once the shutdown began.
+        """
+        while self._signals_before:
+            sig, before = self._signals_before.popitem()
+            if signal.getsignal(sig) == self._handle_shutdown_signal:
+                signal.signal(sig, before)
 
     def start(self) -> None:
         """Start the server (blocks until interrupted).
@@ -15660,26 +17747,39 @@ class RemoteAccessServer:
             self.port,
         )
         logger.info("Initial memory: rss=%.1fMB pid=%d", _rss_mb(), pid)
-        # A GIL-holding stall (2026-09-12: a quadratic regex over a
-        # 5.8 MB tool result) freezes every thread, including logging;
-        # the C-level watchdog still dumps all thread stacks to stderr.
-        # Disarmed at the end of the ``finally`` below so an in-process
-        # restart (or a test) does not leave a heartbeat thread behind.
-        stall_watchdog = start_stall_watchdog()
-
-        self._install_signal_handlers()
-        # Index the home directory for the ``@``-mention picker now, on
-        # the registry's worker thread, so the first ``@`` in any tab
-        # below it answers from a warm index instead of waiting on a
-        # scan (a restart reloads the persisted listings in well under
-        # a second).
-        file_index = self._agent_server._file_index
-        file_index.ensure(file_index.home)
-        # The daemon owns the Chrome extension bridge whenever the
-        # ``chrome_bridge`` setting is on (``saveConfig`` starts it too).
-        chrome_bridge.start_if_enabled()
-
+        stall_watchdog = None
+        switch_interval = sys.getswitchinterval()
+        # The preparation is inside the ``try``: a signal that lands in
+        # it finds no loop and raises ``KeyboardInterrupt`` right here
+        # (:meth:`_handle_shutdown_signal`), which gets the cleanup of
+        # the ``finally`` like one that lands in the loop.
         try:
+            # A GIL-holding stall (2026-09-12: a quadratic regex over a
+            # 5.8 MB tool result) freezes every thread, including logging;
+            # the C-level watchdog still dumps all thread stacks to stderr.
+            # Disarmed at the end of the ``finally`` below so an in-process
+            # restart (or a test) does not leave a heartbeat thread behind.
+            stall_watchdog = start_stall_watchdog()
+
+            self._install_signal_handlers()
+            # Index the home directory for the ``@``-mention picker now, on
+            # the registry's worker thread, so the first ``@`` in any tab
+            # below it answers from a warm index instead of waiting on a
+            # scan (a restart reloads the persisted listings in well under
+            # a second).
+            file_index = self._agent_server._file_index
+            file_index.ensure(file_index.home)
+            # The daemon owns the Chrome extension bridge whenever the
+            # ``chrome_bridge`` setting is on (``saveConfig`` starts it too).
+            chrome_bridge.start_if_enabled()
+
+            # The loop's thread must not wait for the GIL behind every
+            # busy agent thread for 5 ms each (:data:`_SWITCH_INTERVAL`).
+            sys.setswitchinterval(_SWITCH_INTERVAL)
+            logger.info(
+                "Thread switch interval: %gms (the interpreter's own: %gms)",
+                _SWITCH_INTERVAL * 1000, switch_interval * 1000,
+            )
             asyncio.run(self._serve_async())
             if self._shutdown_initiated:
                 logger.info("Server shutting down: pid=%d (SIGTERM)", pid)
@@ -15687,6 +17787,10 @@ class RemoteAccessServer:
             logger.info("Server shutting down: pid=%d (KeyboardInterrupt)", pid)
         finally:
             self._shutdown_initiated = True
+            # The interpreter's own interval again, for a process that
+            # outlives the server (a test's).  Half a microsecond more:
+            # the interval is kept in whole microseconds, cut off.
+            sys.setswitchinterval(switch_interval + 5e-7)
             # Detach the tunnel FIRST (mirrors _shutdown_on_sigterm's
             # step 0).  This ``finally`` also serves the
             # KeyboardInterrupt / pre-loop-SIGTERM paths, which never
@@ -15696,11 +17800,14 @@ class RemoteAccessServer:
             # cloudflared without its stderr drain shim (SIGPIPE
             # death -> rotated public URL).  A no-op when the sigterm
             # thread already detached.
-            self._detach_tunnel()
-            self._shutdown_children()
-            chrome_bridge.ChromeBridge.shutdown()
-            if stall_watchdog is not None:
-                stall_watchdog.stop()
+            try:
+                self._detach_tunnel()
+                self._shutdown_children()
+                chrome_bridge.ChromeBridge.shutdown()
+            finally:
+                if stall_watchdog is not None:
+                    stall_watchdog.stop()
+                self._restore_signal_handlers()
             logger.info("Server stopped: pid=%d", pid)
             self._force_exit_if_worker_stuck()
 
@@ -15748,7 +17855,10 @@ class RemoteAccessServer:
         worker threads (12 s aggregate), interactive merges/discards
         running in the default executor (30 s aggregate — they rewrite
         the repository, so nothing else is torn down before them),
-        MCP servers, the tab registry's deferred re-save (a no-op when
+        MCP servers (the process's, like the talk player below: both
+        are left to the tasks of a server of this process that still
+        serves, :data:`_live_servers`, and end with the one that stops
+        last), the tab registry's deferred re-save (a no-op when
         the last save succeeded, and left out by a server that never
         listened) before its file is let go for the next daemon
         (:meth:`TabRegistry.release`), the streamed Browser tab (unregistered
@@ -15775,7 +17885,8 @@ class RemoteAccessServer:
 
         self._stop_active_agent_tasks()
         self._await_active_merges()
-        self._disconnect_mcp_servers()
+        self._leave_live_servers()
+        _end_for_the_process(self._disconnect_mcp_servers)
         # A daemon that never listened holds the tabs it read when it was
         # built, and the one serving the home has changed them since.
         if self._listened:
@@ -15789,9 +17900,8 @@ class RemoteAccessServer:
         self._server_api.remote_views.close_all()
         self._server_api.signin.shutdown()
         self._services.stop()
-        if connect_hosted is not None:
-            connect_hosted.stop()
-        talk_player.shutdown()
+        self._hosted_sync.set()
+        _end_for_the_process(talk_player.shutdown)
         self._stop_sea_command_watcher()
         self._agent_server._file_index.stop()
         self._agent_server._stop_complete_worker()
@@ -15813,8 +17923,8 @@ class RemoteAccessServer:
         stops that tunnel too (:meth:`_stop_tunnel`, off the loop, on
         top of :meth:`_setup_server`'s own rollback): with no listener
         and no watchdog nothing would ever supervise or adopt the
-        spawned ``cloudflared``, and a spawn still in flight in the
-        executor reaps its child instead of installing it
+        spawned ``cloudflared``, and a spawn still in flight on its
+        thread reaps its child instead of installing it
         (:attr:`_tunnel_stopped`).  The URL file it published, which
         now advertises a closed listener, goes the same way
         (:meth:`_remove_own_url_file`, after the write still in flight
@@ -15837,17 +17947,22 @@ class RemoteAccessServer:
         stop closes those of the last start alone.
         """
         _raise_open_file_limit()
+        _shorten_switch_interval()
         async with self._lifecycle_lock:
             if self._shutdown_initiated or self._ws_server is not None:
                 return
             try:
                 await self._setup_server()
             except BaseException:
-                if self._listened:
-                    await asyncio.to_thread(self._shutdown_children)
-                await asyncio.to_thread(self._stop_tunnel)
-                await asyncio.to_thread(self._remove_own_url_file)
+                await _off_loop_to_the_end(self._undo_start)
                 raise
+
+    def _undo_start(self) -> None:
+        """Stop what the rollback of its setup leaves to a failed :meth:`start_async`.  Blocking."""
+        if self._listened:
+            self._shutdown_children()
+        self._stop_tunnel()
+        self._remove_own_url_file()
 
     async def start_private_async(self) -> None:
         """Serve local clients only: loopback WSS on an ephemeral port.
@@ -15876,11 +17991,27 @@ class RemoteAccessServer:
                 self._ws_server = await self._serve_wss("127.0.0.1")
                 self._listened = True
                 self.port = _bound_loopback(self._ws_server)[1]
-                self._write_local_endpoint_file()
+                self._join_live_servers()
+                # As in _bind_listeners: no request is answered while a
+                # server of this process ends what the process has one of,
+                # and the endpoint file is written off the loop, to its
+                # end when this start is cancelled.
+                self._may_answer.clear()
+                try:
+                    await asyncio.to_thread(_await_process_teardown)
+                    await _off_loop_to_the_end(self._write_local_endpoint_file)
+                finally:
+                    self._may_answer.set()
             except BaseException:
                 # A cancelled or failed start must not leave a listener
-                # (or an endpoint file pointing at one) behind.
+                # (or an endpoint file pointing at one) behind.  It
+                # served no connection: it has no children to stop.
+                # Counted out before the wait for the endpoint file: a
+                # cancellation that lands during it lets nothing after
+                # it run.
                 self._close_partial_setup()
+                self._leave_live_servers()
+                await self._withdraw_endpoint()
                 raise
 
     async def stop_async(self) -> None:
@@ -15911,10 +18042,56 @@ class RemoteAccessServer:
         user to sign in is given a quarter of an hour) has that wait
         ended first: the tunnel is stopped before the lock is waited
         for, as well as after.
+
+        The shutdown itself (:meth:`_stop`) is one task, which this
+        call and every call made while it runs wait for behind a
+        shield: a caller that is cancelled (an embedder's timeout) is
+        cancelled, and the shutdown finishes all the same.  Half of it
+        left the listeners serving and the endpoint file advertised
+        with the watchdog gone, on a server latched as stopped that
+        nothing could start again.
         """
         self._enter_shutdown()
+        if self._stop_task is None or self._stop_task.done():
+            # Started eagerly: inside the ``try`` of ``_stop`` before
+            # anything can cancel it.
+            self._stop_task = asyncio.Task(
+                self._stop(), loop=asyncio.get_running_loop(), eager_start=True,
+            )
+        await asyncio.shield(self._stop_task)
+
+    async def _stop(self) -> None:
+        """Shut the server down, cancellations notwithstanding: the task of :meth:`stop_async`.
+
+        Only the end of its loop cancels this task: ``asyncio.run``
+        cancels every task once its main has returned (an embedder
+        whose own wait for the stop was cancelled or timed out), and
+        waits for them; an embedder that had cancelled them all itself
+        has them cancelled twice.  Each time the steps are gone through
+        again, each a no-op where it was done, so that the loop does
+        not close on a server that listens and is advertised.
+        """
+        cancelled = False
+        while True:
+            try:
+                await self._shut_down()
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _shut_down(self) -> None:
+        """Go through the steps of the shutdown (:meth:`stop_async`).
+
+        Each is a no-op where it was done.  The blocking ones are
+        waited for to their end, a cancellation included
+        (:func:`_off_loop_to_the_end`): the next round of a cancelled
+        shutdown (:meth:`_stop`) starts none while the one before is
+        still at work.
+        """
         if self._lifecycle_lock.locked():
-            await asyncio.to_thread(self._stop_tunnel)
+            await _off_loop_to_the_end(self._stop_tunnel)
         async with self._lifecycle_lock:
             await _cancel_task(self._watchdog_task)
             self._watchdog_task = None
@@ -15923,12 +18100,12 @@ class RemoteAccessServer:
             self._ping_tasks.clear()
             await _cancel_task(self._tunnel_check_task)
             self._tunnel_check_task = None
-            await _cancel_task(self._machine_inbox_task)
-            self._machine_inbox_task = None
             await _cancel_task(self._tls_refresh_task)
             self._tls_refresh_task = None
             await _cancel_task(self._version_check_task)
             self._version_check_task = None
+            await _cancel_task(self._history_archive_task)
+            self._history_archive_task = None
             await _cancel_task(self._task_eta_sweep_task)
             self._task_eta_sweep_task = None
             await _cancel_task(self._machines_watch_task)
@@ -15961,21 +18138,21 @@ class RemoteAccessServer:
             # No page is left to dictate: the sessions of the utterances
             # they were dictating end here, not after the loop.
             await self._dictation.close()
-            # Off-loop: the sidecar flock wait is bounded (5 s) but
-            # would otherwise freeze the loop during shutdown.
-            await asyncio.to_thread(
-                local_endpoint.remove_endpoint_if_owned,
-                self._local_endpoint_file, self._local_token,
-            )
+            await self._withdraw_endpoint()
+            # The request the inbox watcher is carrying out is answered
+            # first (:meth:`_answer_machine_inbox`): only now, when no
+            # page and no login reaches this server any more.
+            await _cancel_task(self._machine_inbox_task)
+            self._machine_inbox_task = None
             # Every child of this daemon (worker threads, merges, MCP,
             # the streamed browser, terminal shells, remote streams):
             # the same sequence as ``start()``'s ``finally``, off the
             # loop so the final frames to connected clients (and any
             # embedder's own tasks) are not frozen by its bounded waits.
-            await asyncio.to_thread(self._shutdown_children)
+            await _off_loop_to_the_end(self._shutdown_children)
             # ``_stop_tunnel`` blocks in ``Popen.wait(timeout=5)`` while
             # cloudflared shuts down; off the loop for the same reason.
-            await asyncio.to_thread(self._stop_tunnel)
+            await _off_loop_to_the_end(self._stop_tunnel)
             # Only a URL file this server wrote: a private (loopback-
             # only) daemon shares the home with the canonical kiss-web
             # daemon and never writes the file, so removing it here
@@ -15984,7 +18161,7 @@ class RemoteAccessServer:
             # file while this shutdown ran keeps it.  Off the loop: it
             # waits for a republish still writing.
             if not self._local_only:
-                await asyncio.to_thread(self._remove_own_url_file)
+                await _off_loop_to_the_end(self._remove_own_url_file)
 
 
 def _proc_live(starting: bool, proc: subprocess.Popen[bytes] | None) -> bool:
@@ -16131,6 +18308,104 @@ def server_class() -> type[RemoteAccessServer]:
     return several_users
 
 
+_OLDER_GENERATION_THRESHOLDS = (5, 1)
+"""The collector's second and third threshold in a daemon (Python's are 10 and 10).
+
+With Python's, a full collection comes after a hundred young ones:
+after 200,000 containers when all of them stay, which is what loading
+code is (the model SDKs, the SEA files), and walking those took 100 ms
+and more.  With these it comes after 20,000 at most: a few
+milliseconds, after which the :class:`~kiss.server.heap_keeper.HeapKeeper`
+freezes what has grown large.  Lower thresholds collect sooner; they
+take nothing out of the collector's reach.
+"""
+
+
+def settle_heap() -> None:
+    """Take what the process holds now out of the garbage collector's rounds.
+
+    A full collection walks every container the process holds.  The
+    modules, classes and tables a daemon loads once are most of them,
+    and walking them took 100 to 170 ms each time, in the middle of
+    whatever the daemon was sending: a replayed transcript arrived
+    that much later, a burst of events at half its rate.  Called once,
+    when the daemon's process has loaded its code and is about to
+    serve: what is garbage by then is collected, and everything else
+    is left alone from then on, so a collection walks only what was
+    made since.  An object of today that ends up in a cycle of garbage
+    is never freed, which what a process loads at its start does not.
+
+    What the daemon loads after this call (the model SDKs of its
+    start-up threads, the SEA files of the first page) is kept out of
+    the long walks by a :class:`~kiss.server.heap_keeper.HeapKeeper`,
+    which also frees, in a sweep, what a frozen object can leave behind:
+    the settlement is the keeper's first freeze, so its sweeps come
+    from here on.  The second collection has nothing to walk: it resets the
+    collector's count of long-lived objects, so that its next full
+    collections come early and small instead of after a quarter of
+    the frozen heap has piled up.
+
+    For the process of a daemon only: a process that goes on to do
+    something else (a test that starts a server) keeps what it holds
+    under the collector.  A process settled again keeps its one
+    keeper.
+    """
+    gc.collect()
+    gc.freeze()
+    gc.collect()
+    gc.set_threshold(gc.get_threshold()[0], *_OLDER_GENERATION_THRESHOLDS)
+    HeapKeeper().install().freeze()
+
+
+_LOADED_WITH_THE_PAGE = re.compile(r'(?:src|href)="/media/([A-Za-z0-9_.-]+)\?v=[0-9a-f]{16}"')
+"""A file the page loads as it opens: named in an attribute, with the hash of its bytes."""
+
+
+def _media_type(name: str) -> str:
+    """The ``Content-Type`` the media file *name* is answered with."""
+    return mimetypes.guess_type("/media/" + name)[0] or "application/octet-stream"
+
+
+def warm_page() -> None:
+    """Compress the page and the files it loads, before the first browser asks for them.
+
+    A daemon that had just started compressed each of them on its
+    first request: 0.19 s of a processor for the 39 files of a first
+    page load, 0.11 s of it for ``main.js``, the file the page waits
+    for longest.  Its start does it now, in a thread of its own: the
+    page, then its files, the largest first.  A request that comes
+    meanwhile waits for the result under way
+    (:class:`~kiss.server.http_speed.GzipCache`).  The files the page
+    loads on demand (the speech recogniser's 5.8 MB) are left to
+    their first request.
+
+    Raises:
+        OSError: The page's template is missing or cannot be read.
+    """
+    page = _build_html()
+    warm("text/html; charset=utf-8", page.encode("utf-8"))
+    files = []
+    for name in set(_LOADED_WITH_THE_PAGE.findall(page)):
+        body = _read_media_file(name) or b""
+        files.append((len(body), name, body))
+    for _, name, body in sorted(files, reverse=True):
+        warm(_media_type(name), body)
+
+
+def warm_page_soon() -> None:
+    """Start :func:`warm_page` in the thread ``page-warm`` and return at once.
+
+    The warm-up saves time and nothing waits for it.  Where the system
+    refuses the thread (the process has as many as it may, or there is
+    no memory for a stack) the daemon starts all the same, and
+    compresses each file on its first request.
+    """
+    try:
+        threading.Thread(target=warm_page, name="page-warm", daemon=True).start()
+    except RuntimeError:
+        logger.warning("The page is not compressed ahead: no thread for it", exc_info=True)
+
+
 def main() -> None:  # pragma: no cover — CLI entry point
     """CLI entry point for the remote access server."""
     import argparse
@@ -16156,6 +18431,7 @@ def main() -> None:  # pragma: no cover — CLI entry point
         _trust_local_ca()
         return
 
+    _drop_installer_git_env()
     tunnel_token, tunnel_url = _resolve_tunnel_settings()
 
     suppress_error_dialogs()
@@ -16166,6 +18442,8 @@ def main() -> None:  # pragma: no cover — CLI entry point
         work_dir=args.workdir,
         tunnel_backend=_configured_tunnel_backend(),
     )
+    settle_heap()
+    warm_page_soon()
     server.start()
 
 

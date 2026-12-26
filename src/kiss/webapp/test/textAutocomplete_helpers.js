@@ -153,7 +153,8 @@ const HEARD = PRESS.flatMap(name => [name, name]);
  * the daemon with (`asked`), the 300 ms waits before it asks
  * (`timers`), the keys, the `input` events, the presses and the lifted
  * fingers that reached the page's own listeners (`keys`, `inputs`,
- * `presses`, `touches`) and what the page left uncaught (`errors`).
+ * `presses`, `touches`: a lift whose default the module prevented is
+ * none of the page's) and what the page left uncaught (`errors`).
  */
 function watch(win) {
   const page = {
@@ -177,8 +178,8 @@ function watch(win) {
     win.document.addEventListener(name, () => page.presses.push(name), true);
   }
   // As the page hears a swipe between a phone's screens (mobileSwipe.js).
-  const lifted = () => {
-    page.touches += 1;
+  const lifted = e => {
+    if (!e.defaultPrevented) page.touches += 1;
   };
   win.document.addEventListener('touchend', lifted, true);
   windows.push(win);
@@ -218,14 +219,6 @@ async function run({makePage, body}) {
   const page = makePage();
   await body(page);
   assert.deepStrictEqual(page.errors, [], 'nothing is left uncaught');
-}
-
-/**
- * The page's next turn: what it had queued has run (a box that opened
- * a list of its own, or was locked, is told of to the module so).
- */
-function turn() {
-  return new Promise(resolve => setImmediate(resolve));
 }
 
 /** Give the box at *selector* the keyboard. */
@@ -415,11 +408,16 @@ function composerList(page) {
   );
 }
 
-/** Type *draft* into the composer and let the daemon list *files* for its mention. */
+/**
+ * Type *draft* into the composer and let the daemon list *files* for
+ * its mention; the typing must have asked for them, once.
+ */
 function mention(page, draft, files) {
+  const before = page.posted.length;
   typeInto(page.win, page.inp, draft);
-  const asked = ofType(page.posted, 'getFiles').pop();
-  send(page.win, {type: 'files', prefix: asked.prefix, files});
+  const asked = ofType(page.posted.slice(before), 'getFiles');
+  assert.strictEqual(asked.length, 1, 'one getFiles for ' + draft);
+  send(page.win, {type: 'files', prefix: asked[0].prefix, files});
 }
 
 /** Run the tests of onPage in turn, then tell how they went, as suite *name*. */
@@ -444,7 +442,9 @@ module.exports = {
   chatPage,
   onPage,
   main,
-  turn,
+  // The page's next turn: what it had queued has run (a box that opened
+  // a list of its own, or was locked, is told of to the module so).
+  turn: harness.flushMicrotasks,
   focus,
   served,
   type,

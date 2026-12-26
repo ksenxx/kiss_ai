@@ -2,32 +2,24 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Integration tests for race conditions in sorcar/ and server/.
+"""Integration tests for races of the chat-context cache of ``kiss.agents.sorcar.persistence``.
 
-These tests deliberately interleave concurrent threads to reproduce
-specific race conditions identified in
-``kiss.agents.sorcar.persistence`` and
-``kiss.server.autocomplete``.
-
-Each test inserts a small ``random.uniform(0, 0.05)`` sleep at the
-suspected racing statement, then runs the involved threads many times
-to make the failure deterministic.
+The concurrent reader is held at a real point of the product (the
+return of its SQL read) by a trace on its own thread, so each
+interleaving happens on every run.
 """
 
 from __future__ import annotations
 
-import os
-import random
-import shutil
 import subprocess
 import sys
-import tempfile
 import threading
-import time
-from pathlib import Path
+from types import FrameType
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
+from kiss.tests.conftest import source_pinned_env
 
 _PEER_SCRIPT = """
 import sys
@@ -38,116 +30,82 @@ persistence._save_task_result(sys.argv[2], task_id=sys.argv[1])
 """
 
 
-def _redirect(tmpdir: str):
-    """Point persistence at a temporary DB and reset cached state."""
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    th._invalidate_chat_context_cache("")
-    return old
+class _ParkAtReturn:
+    """A trace that holds the thread it follows as *code* returns, until ``release``."""
+
+    def __init__(self, code: Any) -> None:
+        self.code = code
+        self.reached = threading.Event()
+        self.release = threading.Event()
+        self.expired = False
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> Any:
+        if frame.f_code is not self.code:
+            return None
+        if event == "return":
+            self.reached.set()
+            self.expired = not self.release.wait(30)
+        return self
 
 
-def _restore(saved):
-    (th._DB_PATH, th._KISS_DIR) = saved
-    th._invalidate_chat_context_cache("")
+def _read_parked(chat_id: str, park: _ParkAtReturn, errors: list[BaseException]) -> None:
+    """Read *chat_id*'s context text with *park* tracing this thread; failures go to *errors*."""
+    sys.settrace(park)
+    try:
+        th._load_chat_context_text(chat_id)
+        if park.expired:
+            raise AssertionError("the parked read resumed on its 30 s expiry, not on release")
+    except BaseException as exc:  # noqa: BLE001 - re-raised by the test thread
+        errors.append(exc)
+    finally:
+        sys.settrace(None)
 
 
-class TestChatContextCacheStaleWrite:
+class TestChatContextCacheStaleWrite(TempDbTestBase):
     """Race 1: ``_load_chat_context_text`` writes stale data into cache.
 
-    Reader R1 misses the cache, runs the SQL read (under the read
-    lock) and gets snapshot ``D1``.  Before R1 stores the result, a
-    writer W commits a new task and invalidates the cache.  A second
-    reader R2 misses, runs the SQL read, gets ``D2`` (with W's new
-    task) and stores ``D2`` into the cache.  R1 then stores ``D1``,
-    permanently overwriting the fresh ``D2`` and returning stale data
-    on every subsequent call until another invalidation happens.
+    Reader R1 misses the cache and runs the SQL read, getting snapshot
+    ``D1``.  Before R1 stores the result, the main thread commits a new
+    task (invalidating the cache) and caches the fresh ``D2``.  R1 then
+    stores ``D1``: without the cache generation check that store
+    evicts the main thread's fresh entry, and its next read queries again.
     """
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._stop_event_writer()
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_stale_cache_write(self) -> None:
         chat_id = "race-chat"
         th._add_task("task-zero", chat_id=chat_id)
-
-        r1_in_sql = threading.Event()
-        let_r1_finish = threading.Event()
-
-        original = th._load_chat_context
-        call_count = {"n": 0}
-        cc_lock = threading.Lock()
-
-        def staged_load_chat_context(cid: str):
-            with cc_lock:
-                call_count["n"] += 1
-                n = call_count["n"]
-            data = original(cid)
-            if n == 1:
-                r1_in_sql.set()
-                time.sleep(random.uniform(0.001, 0.05))
-                let_r1_finish.wait(timeout=5)
-            return data
-
-        th._load_chat_context = staged_load_chat_context  # type: ignore[assignment]
-
+        park = _ParkAtReturn(th._load_chat_context.__code__)
+        errors: list[BaseException] = []
+        r1 = threading.Thread(target=_read_parked, args=(chat_id, park, errors), daemon=True)
+        r1.start()
         try:
-            def reader_one() -> None:
-                th._load_chat_context_text(chat_id)
-
-            t_r1 = threading.Thread(target=reader_one)
-            t_r1.start()
-            assert r1_in_sql.wait(timeout=5)
-
+            assert park.reached.wait(30)
             th._add_task("task-one", chat_id=chat_id)
-
-            def reader_two() -> None:
-                th._load_chat_context_text(chat_id)
-
-            t_r2 = threading.Thread(target=reader_two)
-            t_r2.start()
-            t_r2.join(timeout=5)
-
             assert "task-one" in th._load_chat_context_text(chat_id)
-
-            let_r1_finish.set()
-            t_r1.join(timeout=5)
-
-            cached_after = th._load_chat_context_text(chat_id)
-            assert "task-one" in cached_after, (
-                "stale chat-context cache survived a concurrent invalidation"
-            )
         finally:
-            th._load_chat_context = original  # type: ignore[assignment]
-            let_r1_finish.set()
+            park.release.set()
+            r1.join(30)
+        assert not r1.is_alive() and not errors, errors
+
+        statements: list[str] = []
+        db = th._get_db()
+        db.set_trace_callback(statements.append)
+        try:
+            assert "task-one" in th._load_chat_context_text(chat_id)
+        finally:
+            db.set_trace_callback(None)
+        assert not [s for s in statements if s.lstrip().upper().startswith("SELECT")], (
+            "the stale reader's store evicted the fresh chat-context cache entry", statements
+        )
 
 
-class TestChatContextCachePeerCommit:
+class TestChatContextCachePeerCommit(TempDbTestBase):
     """Race 2 (A11-5 astra / A11-4 fable): a peer process's commit left the cached text stale.
 
     The invalidation of :func:`_invalidate_chat_context_cache` reaches
     this process only; a result another process committed (a CLI run,
     a database sync) was served from the cache for ever after.
     """
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._stop_event_writer()
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_a_peer_process_commit_refreshes_the_cached_text(self) -> None:
         chat_id = "peer-chat"
@@ -157,7 +115,7 @@ class TestChatContextCachePeerCommit:
 
         peer = subprocess.run(
             [sys.executable, "-c", _PEER_SCRIPT, task_id, "new result from peer"],
-            env={**os.environ, "KISS_HOME": str(th._KISS_DIR)},
+            env=source_pinned_env(KISS_HOME=str(th._KISS_DIR)),
             capture_output=True, text=True, timeout=120, check=False,
         )
         assert peer.returncode == 0, peer.stderr

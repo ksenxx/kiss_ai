@@ -15,6 +15,7 @@ Usage::
 
 from __future__ import annotations
 
+import codecs
 import json
 import queue
 import socket
@@ -25,6 +26,7 @@ import weakref
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._backend_utils import drain_queue_messages
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
@@ -43,6 +45,10 @@ _config = ChannelConfig(
         "nick",
     ),
 )
+
+# The numerics a server refuses a registration with (no or bad nick, nick in use or
+# colliding, not registered, bad password, banned): the session cannot be used.
+_REGISTRATION_REFUSALS = frozenset({"431", "432", "433", "436", "451", "464", "465"})
 
 
 class IrcSea(ChannelSea):
@@ -313,12 +319,14 @@ class IRCChannelBackend(ToolMethodBackend):
             inbox: The queue of the messages received on *sock*.
         """
         buf = ""
+        # A character cut in two by a read is decoded once its last byte has arrived.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         while True:
             try:
                 data = sock.recv(4096)
                 if not data:  # pragma: no branch
                     break
-                buf += data.decode("utf-8", errors="replace")
+                buf += decoder.decode(data)
                 while "\r\n" in buf:  # pragma: no branch
                     line, buf = buf.split("\r\n", 1)
                     self._handle_line(line, sock, inbox)
@@ -337,22 +345,35 @@ class IRCChannelBackend(ToolMethodBackend):
         PING is answered directly on *sock* — never via
         :meth:`_send_raw`, whose connect-on-demand would call
         :meth:`disconnect` from this reader thread and leak the fresh
-        socket it opens.
+        socket it opens.  A refused registration or an ``ERROR`` hangs
+        *sock* up: the server will not take what is sent on it, so the
+        connect that waits for the reader reports the failure and the
+        next send connects again.
 
         Args:
             line: The raw IRC protocol line (without CRLF).
             sock: The socket the line arrived on.
             inbox: The queue of the messages received on *sock*.
         """
-        if line.startswith("PING"):  # pragma: no branch
-            sock.sendall(f"PONG {line[5:]}\r\n".encode("utf-8", errors="replace"))
+        # [:prefix] command params [:trailing], the fields apart by runs of spaces.
+        prefix, _, rest = line.partition(" ") if line.startswith(":") else ("", "", line)
+        middle, colon, trailing = rest.partition(" :")
+        params = [p for p in middle.split(" ") if p] + ([trailing] if colon else [])
+        command = params.pop(0) if params else ""
+        if command == "PING":  # pragma: no branch
+            pong = f"PONG :{params[-1]}" if params else "PONG"
+            sock.sendall(f"{pong}\r\n".encode("utf-8", errors="replace"))
         else:
-            parts = line.split(" ", 3)
-            if len(parts) >= 4 and parts[1] == "PRIVMSG":
-                prefix = parts[0].lstrip(":")
-                nick = prefix.split("!")[0]
-                target = parts[2]
-                text = parts[3].removeprefix(":")
+            # 437 refuses a nick (the registration's) or a channel (a JOIN's).
+            channel_prefixes = ("#", "&", "+", "!")
+            nick_unavailable = (
+                command == "437" and len(params) >= 2 and not params[1].startswith(channel_prefixes)
+            )
+            if command == "ERROR" or command in _REGISTRATION_REFUSALS or nick_unavailable:
+                _hang_up(sock)
+            elif len(params) == 2 and command == "PRIVMSG":
+                nick = prefix.lstrip(":").split("!")[0]
+                target, text = params
                 inbox.put(
                     {
                         "ts": str(time.time()),
@@ -371,12 +392,11 @@ class IRCChannelBackend(ToolMethodBackend):
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
         """Return buffered messages of the server last connected to."""
-        messages: list[dict[str, Any]] = []
-        inbox = self._message_queue
-        while not inbox.empty() and len(messages) < limit:  # pragma: no branch
-            msg = inbox.get_nowait()
-            if not channel_id or msg.get("target") == channel_id:  # pragma: no branch
-                messages.append(msg)
+        messages = drain_queue_messages(
+            self._message_queue,
+            limit=limit,
+            keep=lambda msg: not channel_id or msg.get("target") == channel_id,
+        )
         return messages, oldest
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
@@ -511,21 +531,6 @@ class IRCChannelBackend(ToolMethodBackend):
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
-    def get_topic(self, channel: str) -> str:
-        """Get the topic of an IRC channel.
-
-        Args:
-            channel: Channel name.
-
-        Returns:
-            JSON string with ok status (topic comes via server response).
-        """
-        try:
-            self._send_raw(f"TOPIC {channel}")
-            return json.dumps({"ok": True, "note": "Topic will appear in server messages"})
-        except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
-
     def set_topic(self, channel: str, topic: str) -> str:
         """Set the topic of an IRC channel.
 
@@ -556,21 +561,6 @@ class IRCChannelBackend(ToolMethodBackend):
         try:
             self._send_raw(f"KICK {channel} {nick}" + (f" :{reason}" if reason else ""))
             return json.dumps({"ok": True})
-        except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
-
-    def whois(self, nick: str) -> str:
-        """Get WHOIS information about a user.
-
-        Args:
-            nick: Nickname to look up.
-
-        Returns:
-            JSON string with ok status (data comes via server response).
-        """
-        try:
-            self._send_raw(f"WHOIS {nick}")
-            return json.dumps({"ok": True, "note": "WHOIS info will appear in server messages"})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 

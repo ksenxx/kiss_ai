@@ -16,7 +16,7 @@ channel module is imported.
 from __future__ import annotations
 
 import json
-import socket
+import shlex
 import subprocess
 import sys
 import time
@@ -40,7 +40,7 @@ from kiss.tests.agents.sorcar.test_cron_agent import (  # noqa: F401
     _stops_a_run,
     _wait_for_run,
 )
-from kiss.tests.conftest import find_free_port, posix_only
+from kiss.tests.conftest import posix_only
 from kiss.tests.local_ws import open_local_connection
 from kiss.tests.server.pause import Pause
 
@@ -49,7 +49,7 @@ from kiss.tests.server.pause import Pause
 # scheduler's stop is held where it stops that run, after it has looked for the runs
 # to stop, and the client asks for a run of job B, whose answer the script prints.
 _SIGTERMED_DAEMON = r"""
-import asyncio, json, os, signal, sys
+import asyncio, json, os, signal
 from pathlib import Path
 
 from kiss.agents.sorcar import cron_agent
@@ -67,27 +67,31 @@ def stops_a_run(local_vars):
 
 async def main():
     server = RemoteAccessServer(
-        host="127.0.0.1", port=int(sys.argv[1]), use_tunnel=False, work_dir=str(home),
+        host="127.0.0.1", port=0, use_tunnel=False, work_dir=str(home),
         local_endpoint_file=str(home / "sorcar-local.json"),
     )
     server._install_signal_handlers()
     serving = asyncio.ensure_future(server._serve_async())
-    while server._shutdown_future is None:
-        await asyncio.sleep(0.05)
+    async with asyncio.timeout(60):
+        while server._shutdown_future is None:
+            assert not serving.done(), serving.result()
+            await asyncio.sleep(0.05)
     reader, writer = await open_local_connection(server)
 
     async def run_now(job_id):
         ask = {"type": "cronAction", "action": "run_now", "jobId": job_id}
         writer.write(json.dumps(ask).encode() + b"\n")
-        await writer.drain()
-        while True:
-            reply = json.loads(await asyncio.wait_for(reader.readline(), 60))
-            if reply.get("type") == "cronJobs":
-                return reply["error"]
+        async with asyncio.timeout(60):
+            await writer.drain()
+            while True:
+                reply = json.loads(await reader.readline())
+                if reply.get("type") == "cronJobs":
+                    return reply["error"]
 
-    await run_now("A")
-    while not (home / "A").exists():
-        await asyncio.sleep(0.05)
+    assert await run_now("A") == ""
+    async with asyncio.timeout(60):
+        while not (home / "A").exists():
+            await asyncio.sleep(0.05)
     with Pause(tool_interrupt.inject_async_exception.__code__, stops_a_run) as stop:
         os.kill(os.getpid(), signal.SIGTERM)
         assert await asyncio.to_thread(stop.paused.wait, 60)
@@ -146,14 +150,10 @@ def test_kiss_web_daemon_runs_scheduler_thread(tmp_path: Path) -> None:
     ))
     _set_job_fields(job["id"], next_run_at=time.time() - 1)  # due on the first tick
 
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-
     async def _run() -> None:
         server = RemoteAccessServer(
             host="127.0.0.1",
-            port=port,
+            port=0,
             use_tunnel=False,
             work_dir=str(tmp_path),
             local_endpoint_file=str(tmp_path / "sorcar-local.json"),
@@ -215,14 +215,12 @@ def test_run_now_is_refused_once_the_daemon_is_shutting_down(tmp_path: Path) -> 
     }
     cron_agent.save_jobs([
         # Ends by itself should a failed run leave it behind.
-        {**job, "id": "A", "name": "running", "command": f"echo $$ > {tmp_path / 'A'}; sleep 60"},
-        {**job, "id": "B", "name": "late", "command": f"touch {tmp_path / 'B'}"},
+        {**job, "id": "A", "name": "running",
+         "command": f"echo $$ > {shlex.quote(str(tmp_path / 'A'))}; sleep 60"},
+        {**job, "id": "B", "name": "late", "command": f"touch {shlex.quote(str(tmp_path / 'B'))}"},
     ])
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
     daemon = subprocess.run(
-        [sys.executable, "-c", _SIGTERMED_DAEMON, str(port)],
+        [sys.executable, "-c", _SIGTERMED_DAEMON],
         capture_output=True, text=True, timeout=120,
     )
     assert daemon.returncode == 0, daemon.stderr
@@ -254,33 +252,38 @@ def test_a_stopping_scheduler_host_starts_no_run(tmp_path: Path) -> None:
     }
     cron_agent.save_jobs([
         # Ends by itself should a failed run leave it behind.
-        {**job, "id": "A", "name": "running", "command": f"touch {tmp_path / 'A'}; sleep 60"},
-        {**job, "id": "B", "name": "late", "command": f"touch {tmp_path / 'B'}"},
+        {**job, "id": "A", "name": "running",
+         "command": f"touch {shlex.quote(str(tmp_path / 'A'))}; sleep 60"},
+        {**job, "id": "B", "name": "late", "command": f"touch {shlex.quote(str(tmp_path / 'B'))}"},
     ])
 
     async def _serve_and_stop() -> list[object]:
         server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), use_tunnel=False, work_dir=str(tmp_path),
+            host="127.0.0.1", port=0, use_tunnel=False, work_dir=str(tmp_path),
             local_endpoint_file=str(tmp_path / "sorcar-local.json"),
         )
         serving = asyncio.ensure_future(server._serve_async())
         try:
-            while server._shutdown_future is None:
-                await asyncio.sleep(0.05)
+            async with asyncio.timeout(60):
+                while server._shutdown_future is None:
+                    assert not serving.done(), serving.result()
+                    await asyncio.sleep(0.05)
             reader, writer = await open_local_connection(server)
 
             async def run_now(job_id: str) -> str:
                 ask = {"type": "cronAction", "action": "run_now", "jobId": job_id}
                 writer.write(json.dumps(ask).encode() + b"\n")
-                await writer.drain()
-                while True:
-                    reply = json.loads(await asyncio.wait_for(reader.readline(), 60))
-                    if reply.get("type") == "cronJobs":
-                        return str(reply["error"])
+                async with asyncio.timeout(60):
+                    await writer.drain()
+                    while True:
+                        reply = json.loads(await reader.readline())
+                        if reply.get("type") == "cronJobs":
+                            return str(reply["error"])
 
             assert await run_now("A") == ""
-            while not (tmp_path / "A").exists():
-                await asyncio.sleep(0.05)
+            async with asyncio.timeout(60):
+                while not (tmp_path / "A").exists():
+                    await asyncio.sleep(0.05)
             with Pause(tool_interrupt.inject_async_exception.__code__, _stops_a_run) as stop:
                 server._shutdown_future.set_result(None)
                 assert await asyncio.to_thread(stop.paused.wait, 60)
@@ -294,6 +297,9 @@ def test_a_stopping_scheduler_host_starts_no_run(tmp_path: Path) -> None:
                 await asyncio.to_thread(cron_agent.tick),
             ]
         finally:
+            # A failure before the serve loop ended leaves it running: end it first.
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
             # ``_serve_async`` only unwinds the listeners; the registry
             # watcher and its subscription belong to ``stop_async``.
             await server.stop_async()

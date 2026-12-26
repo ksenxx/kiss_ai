@@ -5,12 +5,9 @@
 
 // End-to-end tests for the composer drawer in the remote web app.
 //
-// The composer opens reachable.  #input-drawer-btn, the round twin of
-// Send at the left end of the button bar, folds all of it away but
-// itself, and brings it back; that choice holds across reloads.  By
-// itself the textbox folds away only on a phone while a task is
-// running, where the transcript needs the room: that fold keeps the
-// button bar (#input-footer) below the textbox.
+// On a phone the composer starts folded. New chat and the bubble
+// open it; switching chats or starting a task folds it again. On
+// desktop the user's choice holds across reloads.
 // (The task's text is no longer a fixed drawer above the transcript: it
 // opens the transcript as a regular event panel, see
 // taskPanelExpandFullText.test.js.)
@@ -125,18 +122,24 @@ function assertBtnState(win, id, expanded) {
   );
 }
 
-// How the composer stands: all of it on show; folded by a phone while
-// a task runs, which keeps the button bar; folded by the user's press
+// How the composer stands: all of it on show; folded by the phone
+// (a docked tablet keeps the button bar); folded by the user's press
 // on #input-drawer-btn, which leaves that button alone to bring the
 // rest back.
 const OPEN = 'open';
 const PHONE_FOLD = 'folded by the phone';
 const USER_FOLD = 'folded by the user';
 
-/** The ids of the children of #`id` that are displayed, in order. */
+/** Whether `el` is on show by its own style: displayed, and not hidden. */
+function onShow(win, el) {
+  const style = win.getComputedStyle(el);
+  return style.display !== 'none' && style.visibility !== 'hidden';
+}
+
+/** The ids of the children of #`id` that are on show, in order. */
 function shownChildren(win, id) {
   return Array.from(win.document.getElementById(id).children)
-    .filter(child => win.getComputedStyle(child).display !== 'none')
+    .filter(child => onShow(win, child))
     .map(child => child.id);
 }
 
@@ -155,20 +158,22 @@ function assertInputDrawer(win, state, why) {
     `input drawer must be ${state}: ${why}`,
   );
   assertBtnState(win, 'input-drawer-btn', state === OPEN);
-  const wrapDisplay = cs(win, 'input-wrap').display;
-  if (state === OPEN) {
-    assert.notStrictEqual(
-      wrapDisplay,
-      'none',
-      `the text area must be visible: ${why}`,
-    );
-  } else {
-    assert.strictEqual(
-      wrapDisplay,
-      'none',
-      `the text area must be hidden: ${why}`,
-    );
-  }
+  // A fold does not take the row of the text area out of the page: the
+  // row closes (main.css #input-wrap), and a closed row is hidden, the
+  // text area in it too, which so takes no focus and is not read out.
+  const row = cs(win, 'input-wrap');
+  assert.deepStrictEqual(
+    [
+      row.display,
+      row.gridTemplateRows,
+      row.visibility,
+      cs(win, 'task-input').visibility,
+    ],
+    state === OPEN
+      ? ['grid', '1fr', 'visible', 'visible']
+      : ['grid', '0fr', 'hidden', 'hidden'],
+    `the text area must be ${state === OPEN ? 'visible' : 'hidden'}: ${why}`,
+  );
   // The button stays in every state, with what holds it: it folds the
   // composer away, or brings it back.
   const chain = ['input-area', 'input-container', 'input-footer'].map(id =>
@@ -212,11 +217,22 @@ function assertInputDrawer(win, state, why) {
 function declared(win, target, prop, skip = null) {
   let value = '';
   for (const sheet of win.document.styleSheets) {
-    for (const rule of sheet.cssRules) {
-      const names = (rule.selectorText || '').split(',').map(s => s.trim());
-      if (!names.some(name => name.endsWith(target) && !(skip && name.includes(skip)))) continue;
-      value = rule.style.getPropertyValue(prop) || value;
+    value = declaredIn(sheet.cssRules, target, prop, skip) || value;
+  }
+  return value;
+}
+
+// declared() over *rules*, those inside a group (a @media) included.
+function declaredIn(rules, target, prop, skip) {
+  let value = '';
+  for (const rule of rules) {
+    if (!rule.selectorText && rule.cssRules) {
+      value = declaredIn(rule.cssRules, target, prop, skip) || value;
+      continue;
     }
+    const names = (rule.selectorText || '').split(',').map(s => s.trim());
+    if (!names.some(name => name.endsWith(target) && !(skip && name.includes(skip)))) continue;
+    value = rule.style.getPropertyValue(prop) || value;
   }
   return value;
 }
@@ -374,16 +390,20 @@ function testDrawerStateSurvivesTaskChurn() {
 
 // While the text box shows, the button is a small handle on the top
 // edge of the composer box, lifted 2px so that it ends where the first
-// line of the text begins.  In the button bar (the composer folded)
+// line of the text begins: its offsets put its 20px of height from
+// 12px above that edge to 8px under it (no transform, which would
+// slide while a fold turns the handle into the twin).  In the button
+// bar (the composer folded)
 // it is the round twin of Send: the rules of Send's size, shape,
 // colours and hover name it too, so the two look alike, and on a phone
-// a finger gets 40px of it.
+// a finger gets 44px of it.
 function testDrawerButtonIsTheTwinOfSend() {
   const {win} = makePage({userAgent: UA_IPHONE});
+  click(win, 'input-drawer-btn');
   const handle = cs(win, 'input-drawer-btn');
   assert.deepStrictEqual(
     [handle.position, handle.top, handle.width, handle.height, handle.borderRadius],
-    ['absolute', '-2px', '44px', '20px', '999px'],
+    ['absolute', '-12px', '44px', '20px', '999px'],
     'over an open composer the button is a pill on its top edge',
   );
   click(win, 'input-drawer-btn');
@@ -415,18 +435,27 @@ function testDrawerButtonIsTheTwinOfSend() {
       `the button must have the ${prop} of Send`,
     );
   }
-  // The ground of the two, at rest and under the pointer.
-  for (const state of ['', ':hover']) {
-    const ground = declared(win, '#send-btn' + state, 'background');
-    assert.ok(ground, `Send has a ground of its own${state}`);
+  // The ground of the two, and what the pointer does to them: the
+  // ground stays, the two lift and glow.
+  const ground = declared(win, '#send-btn', 'background');
+  assert.ok(ground, 'Send has a ground of its own');
+  assert.strictEqual(
+    declared(win, '#input-drawer-btn', 'background', ':not(.drawer-collapsed'),
+    ground,
+    'the button must have the ground of Send',
+  );
+  for (const prop of ['transform', 'box-shadow']) {
+    const hover = declared(win, '#send-btn:hover:not(:disabled)', prop);
+    assert.ok(hover, `Send answers the pointer with its ${prop}`);
     assert.strictEqual(
-      declared(win, '#input-drawer-btn' + state, 'background', ':not(.drawer-collapsed)'),
-      ground,
-      `the button must have the ground of Send${state}`,
+      declared(win, '#input-drawer-btn:hover', prop, ':not(.drawer-collapsed'),
+      hover,
+      `the button must have the ${prop} of Send under the pointer`,
     );
   }
-  // On a phone the button carries a box 2px wider than itself on
-  // every side, which takes the finger: 40px of a 36px button.
+  // Under a finger the button carries a box that takes the press, as
+  // far out on every side as --touch-min is more than the button:
+  // 44px of a 36px button.
   assert.ok(
     win.document.querySelector('body.remote-mobile #input-drawer-btn'),
     "the page is a phone's",
@@ -435,9 +464,13 @@ function testDrawerButtonIsTheTwinOfSend() {
   assert.strictEqual(twin.position, 'relative');
   assert.strictEqual(declared(win, target, 'position'), 'absolute');
   assert.strictEqual(
-    parseFloat(twin.height) - 2 * parseFloat(declared(win, target, 'inset', ':not(.drawer-collapsed)')),
-    40,
-    'a finger gets 40px of the button',
+    declared(win, target, 'inset', ':not(.drawer-collapsed'),
+    'min(0px, (100% - var(--touch-min)) / 2)',
+    'a finger gets --touch-min of the button each way',
+  );
+  assert.strictEqual(
+    win.getComputedStyle(win.document.documentElement).getPropertyValue('--touch-min'),
+    '44px',
   );
   win.close();
 }
@@ -505,9 +538,7 @@ const UA_DESKTOP =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36';
 
-// The whole point of requirement 3: a phone with nothing running shows the
-// textbox and the buttons.
-function testMobileRemoteIdleShowsComposer() {
+function testMobileRemoteStartsFolded() {
   for (const [name, ua] of [
     ['iPhone Safari', UA_IPHONE],
     ['Android Chrome', UA_ANDROID],
@@ -519,7 +550,9 @@ function testMobileRemoteIdleShowsComposer() {
       d.body.classList.contains('remote-mobile'),
       `${name}: the body is marked as a phone's`,
     );
-    assertInputDrawer(win, OPEN, `${name}: nothing is running, so type away`);
+    assertInputDrawer(win, PHONE_FOLD, `${name}: idle, folded`);
+    click(win, 'input-drawer-btn');
+    assertInputDrawer(win, OPEN, `${name}: the bubble opens the composer`);
     const container = d.getElementById('input-container');
     assert.ok(
       container.contains(d.getElementById('task-input')),
@@ -548,29 +581,23 @@ function testMobileRemoteIdleShowsComposer() {
   }
 }
 
-// While a task runs the phone gives the transcript the screen, and hands the
-// composer back the moment the task ends.
 function testMobileRemoteFollowsRunningState() {
   const {win, posted} = makePage({userAgent: UA_IPHONE});
   showTaskPanel(win, posted);
-  assertInputDrawer(win, OPEN, 'idle phone shows the composer');
+  click(win, 'input-drawer-btn');
+  assertInputDrawer(win, OPEN, 'opened before a run');
 
   setRunning(win, posted, true);
   assertInputDrawer(win, PHONE_FOLD, 'a running task folds a phone composer');
 
   setRunning(win, posted, false);
-  assertInputDrawer(win, OPEN, 'the finished task hands the composer back');
+  assertInputDrawer(win, PHONE_FOLD, 'a finished task does not open the composer');
   win.close();
 }
 
-// A page opened on a task already running shows the whole composer: the
-// launch replay's `status` marks the run `attached` (one the page did
-// not see start), and nothing folds.  Only the chat on screen counts: a
-// task this page started in another chat folds nothing here, and its
-// own chat is folded again when the user goes back to it.
-function testMobileRemoteOpenedOnRunningTaskShowsComposer() {
+function testMobileRemoteChangesChatFolded() {
   const {win} = makePage({userAgent: UA_ANDROID});
-  assertInputDrawer(win, OPEN, 'nothing running yet');
+  assertInputDrawer(win, PHONE_FOLD, 'nothing running yet');
   send(win, {
     type: 'tabs_state',
     tabs: [
@@ -586,13 +613,15 @@ function testMobileRemoteOpenedOnRunningTaskShowsComposer() {
     tabId: 'tab-live',
     startTs: 1000,
   });
-  assertInputDrawer(win, OPEN, 'the app opened on a run already going');
+  assertInputDrawer(win, PHONE_FOLD, 'the app opened on a run already going');
+  click(win, 'input-drawer-btn');
   // The run ends; the next one, which the page sees start, folds it.
   send(win, {type: 'status', running: false, tabId: 'tab-live'});
   send(win, {type: 'status', running: true, tabId: 'tab-live', startTs: 2000});
   assertInputDrawer(win, PHONE_FOLD, 'a run seen to start folds it');
+  click(win, 'input-drawer-btn');
   win._testApi.switchToTab('tab-idle');
-  assertInputDrawer(win, OPEN, 'another chat on screen: nothing folds');
+  assertInputDrawer(win, PHONE_FOLD, 'an idle chat opens folded too');
   win._testApi.switchToTab('tab-live');
   assertInputDrawer(win, PHONE_FOLD, 'back on the running chat');
   win.close();
@@ -675,6 +704,7 @@ function testMobileUserChoicePersists() {
   const wv1 = makePage({userAgent: UA_IPHONE});
   showTaskPanel(wv1.win, wv1.posted);
   click(wv1.win, 'input-drawer-btn');
+  click(wv1.win, 'input-drawer-btn');
   assertInputDrawer(wv1.win, USER_FOLD, 'the user folded the composer away');
   setRunning(wv1.win, wv1.posted, false);
   assertInputDrawer(
@@ -697,19 +727,19 @@ function testMobileUserChoicePersists() {
     USER_FOLD,
     'an idle phone must not undo the restored fold either',
   );
+  setRunning(wv2.win, wv2.posted, true);
   click(wv2.win, 'input-drawer-btn');
   setRunning(wv2.win, wv2.posted, true);
-  assertInputDrawer(
-    wv2.win,
-    OPEN,
-    'a running task must not fold a composer the user opened by hand',
-  );
+  assertInputDrawer(wv2.win, OPEN, 'a repeated status leaves a manual expansion alone');
+  const reloaded = makePage({userAgent: UA_IPHONE, initialState: wv2.getState()});
+  assertInputDrawer(reloaded.win, PHONE_FOLD, 'a manual expansion does not survive reload');
+  reloaded.win.close();
   wv2.win.close();
 }
 
 // A blob from an older build has no `*UserSet` flags, so it cannot prove the
 // user ever clicked anything: the defaults win.
-function testLegacyStateDoesNotResurrectFoldedComposer() {
+function testLegacyStateUsesDeviceDefault() {
   const folded = {
     tabs: [{title: 'old chat', chatId: 'tab-1'}],
     activeTabIndex: 0,
@@ -717,19 +747,16 @@ function testLegacyStateDoesNotResurrectFoldedComposer() {
     inputDrawerCollapsed: true,
   };
   for (const ua of [UA_IPHONE, UA_DESKTOP]) {
+    const initial = ua === UA_IPHONE ? PHONE_FOLD : OPEN;
     const wv = makePage({userAgent: ua, initialState: folded});
-    assertInputDrawer(
-      wv.win,
-      OPEN,
-      'a legacy blob must not resurrect a folded composer',
-    );
+    assertInputDrawer(wv.win, initial, 'old state uses the device default');
     wv.win.close();
 
     const wvV2 = makePage({
       userAgent: ua,
       initialState: {...folded, drawersVersion: 2},
     });
-    assertInputDrawer(wvV2.win, OPEN, 'a v2 blob cannot fold the composer');
+    assertInputDrawer(wvV2.win, initial, 'v2 state uses the device default');
     wvV2.win.close();
   }
 
@@ -755,8 +782,8 @@ function testMalformedStateGracefulBoot() {
     );
     assertInputDrawer(
       win,
-      OPEN,
-      `a ${JSON.stringify(bad)} blob falls back to a reachable composer`,
+      PHONE_FOLD,
+      `a ${JSON.stringify(bad)} blob falls back to the phone default`,
     );
     win.close();
   }
@@ -870,9 +897,8 @@ function testMobileRemoteNeverFocusesComposerByCode() {
 
 // "+" on a phone opens the new chat with its textbox unfolded and focused
 // when a running task folded it, and later news of the task running
-// elsewhere does not fold it again.  The user's own fold takes "+" away
-// with the rest of the button bar; a composer the user brought back by
-// hand holds until "+", which hands the fold back to the running state.
+// elsewhere does not fold it again. Test the sidebar row first, then
+// the composer's own New chat button when the composer is open.
 function testMobileNewChatUnfoldsAndFocusesComposer() {
   const {win, posted, getState} = makePage({userAgent: UA_IPHONE});
   const d = win.document;
@@ -886,7 +912,7 @@ function testMobileNewChatUnfoldsAndFocusesComposer() {
   );
 
   inp.blur();
-  click(win, 'new-chat-btn');
+  click(win, 'new-chat-row');
   const newTab = win._testApi.getActiveTabId();
   assert.notStrictEqual(newTab, readyTabId(posted), '+ opens a new chat');
   assertInputDrawer(win, OPEN, '+ unfolds the textbox of the new chat');
@@ -958,14 +984,14 @@ async function runTests() {
     testDrawerButtonsLoseFocusAfterClick,
     testRemoteCollapsedPadding,
     testMissingDrawerButtonsGracefulBoot,
-    testMobileRemoteIdleShowsComposer,
+    testMobileRemoteStartsFolded,
     testMobileRemoteFollowsRunningState,
-    testMobileRemoteOpenedOnRunningTaskShowsComposer,
+    testMobileRemoteChangesChatFolded,
     testDesktopRemoteDefaults,
     testUserAgentDataMobileRemote,
     testIpadMasqueradeRemote,
     testMobileUserChoicePersists,
-    testLegacyStateDoesNotResurrectFoldedComposer,
+    testLegacyStateUsesDeviceDefault,
     testMalformedStateGracefulBoot,
     testMobileRemoteNeverFocusesComposerByCode,
     testMobileNewChatUnfoldsAndFocusesComposer,

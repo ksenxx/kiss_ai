@@ -333,6 +333,22 @@ def _surrogate_tag(key: bytes, nonce: str) -> str:
 _PRE_GENERATION = "pre-generation"
 
 
+def _check_generation(service: str, payload: dict[str, Any], generation: str | None) -> None:
+    """Raise if the entry *payload* just read is no longer of *generation*.
+
+    Args:
+        service: Connector service name.
+        payload: The service's entry, read under the vault lock.
+        generation: The generation the caller's request is pinned
+            to; ``None`` skips the check.
+
+    Raises:
+        RuntimeError: When the credential was replaced since.
+    """
+    if generation is not None and _generation_of(payload) != generation:
+        raise RuntimeError(f"the '{service}' credential was replaced after this request started")
+
+
 def _generation_of(payload: dict[str, Any]) -> str:
     """Return the credential generation of a vault entry's *payload*.
 
@@ -411,15 +427,16 @@ class CredentialVault:
             yield
 
     def _vault_dir(self) -> Path:
-        """Return the vault directory, creating it with 0700 permissions.
+        """Return the vault directory, without creating it.
+
+        Only :meth:`store` creates it: a read, clear or sweep after the
+        ``KISS_HOME`` was deleted must not bring the deleted tree back
+        (the daemon serving it exits once its state directory is gone).
 
         Returns:
             Path to ``$KISS_HOME/muse_auth/vault``.
         """
-        path = muse_auth_dir() / "vault"
-        path.mkdir(parents=True, exist_ok=True)
-        path.chmod(0o700)
-        return path
+        return muse_auth_dir() / "vault"
 
     def _entry_path(self, service: str) -> Path:
         """Return the vault file for *service*.
@@ -498,6 +515,9 @@ class CredentialVault:
                 payload["hosts"] = list(hosts)
             if insecure_hosts:
                 payload["insecure_hosts"] = list(insecure_hosts)
+            folder = self._vault_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            folder.chmod(0o700)
             write_private_file(self._entry_path(service), json.dumps(payload))
             self._entry_gone(service)
         return True
@@ -541,15 +561,13 @@ class CredentialVault:
 
         Returns:
             The stored payload dict, or ``{}`` when the service is not
-            enrolled or the file is unreadable.
+            enrolled or the file is unreadable or holds no JSON object.
         """
-        path = self._entry_path(service)
-        if not path.exists():
-            return {}
         try:
-            return dict(json.loads(path.read_text()))
-        except (OSError, ValueError):
+            payload = json.loads(self._entry_path(service).read_text())
+        except (OSError, ValueError, RecursionError):
             return {}
+        return payload if isinstance(payload, dict) else {}
 
     def enrolled_hosts(self, service: str) -> tuple[str, ...]:
         """Return the extra hosts enrolled with a service's credential.
@@ -607,7 +625,7 @@ class CredentialVault:
                 stored since is another sign-in, and stays.
         """
         with self._lock:
-            if generation not in (None, self.generation(service)):
+            if generation is not None and generation != self.generation(service):
                 return
             path = self._entry_path(service)
             if path.exists():
@@ -716,45 +734,20 @@ class CredentialVault:
             path = self._entry_path(service)
             if not path.exists():
                 raise KeyError(f"no vault credential for service '{service}'")
-            info = json.loads(path.read_text())["authorized_user_info"]
-        if info.get("kind") == "header":
-            # Header/query-kind credentials never call resolve_token,
-            # so the generation is checked here; other kinds are checked
-            # inside resolve_token (avoiding a redundant double-check).
-            with self._lock:
-                self._check_generation(service, generation)
+            payload = json.loads(path.read_text())
+        info = payload["authorized_user_info"]
+        kind = info.get("kind")
+        if kind not in ("header", "query", "path"):
+            # Token kinds are checked by resolve_token, on the entry it reads.
+            return "header", "Authorization", f"Bearer {self.resolve_token(service, generation)}"
+        _check_generation(service, payload, generation)
+        if kind == "header":
             return "header", str(info["header"]), str(info["token"])
-        if info.get("kind") == "query":
-            with self._lock:
-                self._check_generation(service, generation)
+        if kind == "query":
             return "query", str(info["param"]), str(info["token"])
-        if info.get("kind") == "path":
-            with self._lock:
-                self._check_generation(service, generation)
-            # Path placement has no header/parameter name: the value
-            # replaces the surrogate inside the URL path itself.
-            return "path", "", str(info["token"])
-        return "header", "Authorization", f"Bearer {self.resolve_token(service, generation)}"
-
-    def _check_generation(self, service: str, generation: str | None) -> None:
-        """Raise if the stored generation no longer matches *generation*.
-
-        Must be called with the lock held.
-
-        Args:
-            service: Connector service name.
-            generation: The generation the caller's request is pinned
-                to; ``None`` skips the check.
-
-        Raises:
-            RuntimeError: When the credential was replaced since.
-        """
-        if generation is None:
-            return
-        if _generation_of(self._payload(service)) != generation:
-            raise RuntimeError(
-                f"the '{service}' credential was replaced after this request started"
-            )
+        # Path placement has no header/parameter name: the value
+        # replaces the surrogate inside the URL path itself.
+        return "path", "", str(info["token"])
 
     def token_status(self, service: str) -> str:
         """Return whether *service*'s credential still yields a token, without handing it out.
@@ -812,40 +805,54 @@ class CredentialVault:
                 after the caller's request started.
         """
         ends = time.monotonic() + REFRESH_SECONDS
+        timed_out = RuntimeError(
+            f"the '{service}' token was not refreshed within {REFRESH_SECONDS:g}s"
+        )
         while True:
-            left = ends - time.monotonic()
-            if left <= 0:
-                raise RuntimeError(
-                    f"the '{service}' token was not refreshed within {REFRESH_SECONDS:g}s"
-                )
             mine = threading.Event()
-            with self._lock:
+            # The wait for the vault lock is spent from the same budget.
+            if not self._lock.acquire(timeout=max(0.0, ends - time.monotonic())):
+                raise timed_out
+            try:
                 path = self._entry_path(service)
                 if not path.exists():
                     raise KeyError(f"no vault credential for service '{service}'")
                 payload = json.loads(path.read_text())
-                self._check_generation(service, generation)
+                _check_generation(service, payload, generation)
                 token = _usable_token(service, payload)
                 if token is not None:
                     return token
                 under_way = self._refreshes.setdefault(service, mine)
-            if under_way is not mine:
-                # One refresh per entry: wait for it, as long as this call has,
-                # then read the entry again.
-                under_way.wait(left)
-                continue
+            finally:
+                self._lock.release()
+            left = ends - time.monotonic()
             try:
-                token = _refresh(service, payload, left)
+                if left <= 0:
+                    raise timed_out
+                if under_way is not mine:
+                    # One refresh per entry: wait for it, as long as this call
+                    # has, then read the entry again.
+                    under_way.wait(left)
+                    continue
+                # Replaced or cleared meanwhile, the old entry's token or failure
+                # is neither stored nor handed out: the next round reads the new
+                # entry (and a request pinned to the old one fails as replaced).
+                try:
+                    token = _refresh(service, payload, left)
+                except Exception:
+                    with self._lock:
+                        if self.generation(service) == _generation_of(payload):
+                            raise
+                    continue
                 with self._lock:
-                    if path.exists() and self.generation(service) == _generation_of(payload):
+                    if self.generation(service) == _generation_of(payload):
                         write_private_file(path, json.dumps(payload))
                         return token
-                # Replaced or cleared meanwhile: the old entry's token is neither
-                # stored nor handed out, and the next round reads the new entry.
             finally:
-                with self._lock:
-                    # Retired by a store or clear, it is no longer there, and a
-                    # refresh of the new entry may be: that one is not ended.
-                    if self._refreshes.get(service) is mine:
-                        del self._refreshes[service]
-                    mine.set()
+                if under_way is mine:
+                    with self._lock:
+                        # Retired by a store or clear, it is no longer there, and
+                        # a refresh of the new entry may be: that one is not ended.
+                        if self._refreshes.get(service) is mine:
+                            del self._refreshes[service]
+                        mine.set()

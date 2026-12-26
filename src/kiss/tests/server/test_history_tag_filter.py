@@ -13,18 +13,14 @@ offers exactly the tags :func:`classify_task_tags` can emit.
 
 from __future__ import annotations
 
-import re
-import shutil
-import tempfile
+from html.parser import HTMLParser
+
+import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.task_metadata import ALL_TAGS, classify_task_tags
 from kiss.server import web_server
-from kiss.tests.server.conftest import (
-    make_capturing_server,
-    redirect_persistence,
-    restore_persistence,
-)
+from kiss.tests.server.conftest import make_capturing_server
 
 from .test_history_chat_first_task import _history_sessions
 
@@ -38,17 +34,9 @@ def _finished(task: str, result: str = "done") -> str:
     return task_id
 
 
+@pytest.mark.usefixtures("history_db")
 class TestTagFilterQueries:
     """``_load_history`` (with and without ``query``) filters by tag in SQL."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_tag_filter_sql_accepts_only_lowercase_words(self) -> None:
         assert th._tag_filter_sql("") == ("", ())
@@ -111,17 +99,9 @@ class TestTagFilterQueries:
         assert [str(r["id"]) for r in th._load_history(tag="review")] == [parent]
 
 
+@pytest.mark.usefixtures("history_db")
 class TestGetHistoryCommand:
     """The ``getHistory`` command threads ``tag`` down to the query."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_command_filters_and_echoes_offset(self) -> None:
         _finished("Write the paper introduction")
@@ -174,8 +154,46 @@ class TestDropdownVocabulary:
         # Sub-agent rows are never listed in the history panel
         # (``_HISTORY_NOT_SUBAGENT``), so the one tag only they carry
         # would always yield an empty list and is not offered.
-        html = (web_server.MEDIA_DIR / "chat.html").read_text(encoding="utf-8")
-        select = re.search(r'<select id="hf-tag".*?</select>', html, re.S)
-        assert select is not None
-        options = re.findall(r'<option value="([^"]*)"', select.group(0))
-        assert options == ["", *(t for t in ALL_TAGS if t != "subagent")]
+        page = _SelectOptions("hf-tag")
+        page.feed((web_server.MEDIA_DIR / "chat.html").read_text(encoding="utf-8"))
+        page.close()
+        assert page.found, "chat.html has no <select id=hf-tag>"
+        assert page.values == ["", *(t for t in ALL_TAGS if t != "subagent")]
+
+
+class _SelectOptions(HTMLParser):
+    """Collect the option values of the ``<select>`` with a given id, as a browser parses it.
+
+    Attribute order, quoting and line layout do not matter; an option
+    without a ``value`` attribute has its text as its value, as in the DOM.
+    """
+
+    def __init__(self, select_id: str) -> None:
+        super().__init__()
+        self._select_id = select_id
+        self._inside = False
+        self._text_option = False
+        self.found = False
+        self.values: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Enter the wanted select, or record one of its options."""
+        attributes = dict(attrs)
+        if tag == "select" and attributes.get("id") == self._select_id:
+            self._inside = self.found = True
+        elif tag == "option" and self._inside:
+            value = attributes.get("value")
+            self._text_option = value is None
+            self.values.append(value or "")
+
+    def handle_data(self, data: str) -> None:
+        """Take the text of a value-less option as its value."""
+        if self._text_option:
+            self.values[-1] += data.strip()
+
+    def handle_endtag(self, tag: str) -> None:
+        """Leave the option or the select."""
+        if tag == "option":
+            self._text_option = False
+        elif tag == "select":
+            self._inside = False

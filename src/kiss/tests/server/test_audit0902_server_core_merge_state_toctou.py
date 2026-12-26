@@ -26,18 +26,28 @@ ever runs.
 
 from __future__ import annotations
 
+import functools
 import shutil
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import CodeType
 from typing import Any
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.conftest import seed_worktree
+from kiss.tests.conftest import seed_worktree, wait_for
+from kiss.tests.server.conftest import run_recording
+
+
+def _parked_in(thread: threading.Thread, code: CodeType) -> bool:
+    """Whether *thread*'s innermost Python frame runs *code* (a C-level lock wait in it)."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    return frame is not None and frame.f_code is code
 
 
 class _WindowAgent(ChatSorcarAgent):
@@ -54,6 +64,7 @@ class _WindowAgent(ChatSorcarAgent):
         ))
         self.window_entered = threading.Event()
         self.window_release = threading.Event()
+        self.window_expired = False
         self.blocking_thread: threading.Thread | None = None
         self.merge_calls = 0
         self.release_calls = 0
@@ -64,8 +75,9 @@ class _WindowAgent(ChatSorcarAgent):
         """Block the designated thread's FIRST read, then behave normally.
 
         ``_repo_root`` is the LAST agent attribute the worktree action
-        reads before it takes ``_state_lock``, so blocking here parks
-        the merge thread exactly in the check-then-act window.  The
+        reads before it claims the merge, so blocking here parks the
+        merge thread exactly in the check-then-act window (inside
+        ``_state_lock`` once the state is resolved under it).  The
         value is computed before blocking so the merge thread keeps
         working with the snapshot it took, as the real race would.
         """
@@ -75,7 +87,7 @@ class _WindowAgent(ChatSorcarAgent):
             and not self.window_entered.is_set()
         ):
             self.window_entered.set()
-            self.window_release.wait(timeout=30)
+            self.window_expired = not self.window_release.wait(timeout=30)
         return value
 
     def merge(self, conflict_resolver: Any = None) -> str:
@@ -97,14 +109,6 @@ class TestWorktreeActionStateToctou(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-audit0902-toctou-")
         self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
-
-        def capture(event: dict[str, Any]) -> None:
-            with self._events_lock:
-                self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
 
     def tearDown(self) -> None:
         with agent_state.STATE_LOCK:
@@ -123,31 +127,45 @@ class TestWorktreeActionStateToctou(unittest.TestCase):
         self.server.tab_registry.open_tab(tab_id, "audit")
 
         results: dict[str, dict[str, Any]] = {}
+        errors: list[BaseException] = []
 
         def merge_click() -> None:
             results["merge"] = self.server._handle_worktree_action(
                 "merge", tab_id,
             )
 
-        merger = threading.Thread(target=merge_click, daemon=True)
+        merger = threading.Thread(target=run_recording, args=(merge_click, errors), daemon=True)
+        closer = threading.Thread(
+            target=run_recording,
+            args=(functools.partial(self.server._close_tab, tab_id), errors),
+            daemon=True,
+        )
         agent.blocking_thread = merger
         merger.start()
-        assert agent.window_entered.wait(timeout=30), (
-            "merge thread never reached the state-resolution window"
-        )
-
-        closer = threading.Thread(
-            target=self.server._close_tab, args=(tab_id,), daemon=True,
-        )
-        closer.start()
-        # Give the close every chance to run inside the window.  With
-        # the state resolved under the lock, the close blocks here
-        # until the merge thread is released below.
-        closer.join(timeout=0.5)
-        agent.window_release.set()
-        merger.join(timeout=30)
-        closer.join(timeout=30)
+        try:
+            assert agent.window_entered.wait(timeout=30), (
+                "merge thread never reached the state-resolution window"
+            )
+            # The merge resolves the agent's worktree under ``_state_lock``.
+            acquired = self.server._state_lock.acquire(blocking=False)
+            if acquired:
+                self.server._state_lock.release()
+            assert not acquired, (
+                "BUG: the merge read the agent's worktree outside _state_lock"
+            )
+            closer.start()
+            # The close runs inside the window: it waits for that lock.
+            assert wait_for(functools.partial(
+                _parked_in, closer, type(self.server)._close_tab.__code__,
+            )), "the close never reached _state_lock"
+        finally:
+            agent.window_release.set()
+            merger.join(timeout=30)
+            if closer.ident is not None:
+                closer.join(timeout=30)
         assert not merger.is_alive() and not closer.is_alive()
+        assert errors == []
+        assert not agent.window_expired, "the merge thread's window outlived its wait"
 
         disposals = agent.merge_calls + agent.release_calls
         assert disposals == 1, (

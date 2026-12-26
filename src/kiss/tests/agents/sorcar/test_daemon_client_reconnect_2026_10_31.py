@@ -16,17 +16,20 @@ an isolated home, a task whose model is the scripted stand-in server
 (its second model call blocks until the test releases it, so the task
 runs for as long as each scenario needs), and a loopback TCP relay
 between the client and the daemon that the test cuts (every live
-connection closed) or pauses (new connections refused) mid-task.
+connection closed) or pauses (new connections closed on arrival) mid-task.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import socket
 import sys
 import textwrap
 import threading
 import time
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from types import CodeType
 from typing import Any
@@ -36,7 +39,7 @@ import pytest
 from kiss.agents.sorcar import daemon_client, local_endpoint, persistence, sea_commands
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.core.config import kiss_home
-from kiss.core.locked import _race_delay
+from kiss.core.locked import _race_delay, locked_call
 from kiss.server import agent_state, task_runner, task_update
 from kiss.server.server import AgentServer
 from kiss.server.web_server import RemoteAccessServer
@@ -102,9 +105,13 @@ class _TcpRelay:
     """A loopback TCP relay in front of the daemon that the test can cut or pause.
 
     ``cut`` closes every live connection (the client sees EOF, like a
-    daemon that dropped it); ``pause`` closes the listener so new
-    connections are refused (like a daemon that is down) until
-    ``resume`` binds it again on the same port.
+    daemon that dropped it); ``pause`` makes the relay hang up on every
+    new connection, its upgrade request read and neither answered nor
+    relayed (the client's handshake fails, like with a daemon that is
+    down), until ``resume``.  One listening socket holds the port for the
+    relay's whole life and shares it with nobody (no ``SO_REUSEPORT``):
+    no other listener can take the port, or a connection meant for the
+    relay, while it is paused.
     """
 
     def __init__(self, daemon_port: int) -> None:
@@ -113,79 +120,103 @@ class _TcpRelay:
         self.daemon_port = daemon_port
         self._lock = threading.Lock()
         self._live: list[socket.socket] = []
+        self._threads: list[threading.Thread] = []
+        self._paused = False
+        self._closed = False
+        # Counts the pauses: a pair whose upstream connect a pause came
+        # during is dropped, also when the relay was resumed since.
+        self._pauses = 0
+        # Connections relayed to the daemon (not those closed while paused).
         self.accepted = 0
-        # While set, bytes from the client are read and discarded: the
+        # While set, everything from the client is read and discarded: the
         # connection stays up but nothing reaches the daemon.
         self.drop_to_daemon = False
-        # When positive, a connection's client-to-daemon chunks from
-        # this ordinal on are discarded: 3 lets the websocket upgrade
-        # request (1) and the ``auth`` frame (2) through and swallows
-        # the ``resumeSession`` a reconnect sends next, so the daemon
-        # never replays the run on that connection.
-        self.swallow_from_chunk = 0
-        self.dropped = 0
+        # When positive, a connection's client-to-daemon DATA frames from
+        # this ordinal on are withheld, its upgrade request and control
+        # frames still relayed: 2 lets the ``auth`` frame (1) through and
+        # withholds the ``resumeSession`` a reconnect sends next, so the
+        # daemon never replays the run on that connection.
+        self.swallow_from_frame = 0
         # Client-to-daemon websocket DATA frames (``auth``, ``run``,
-        # ``resumeSession``, ``stop``) relayed / swallowed: unlike the
-        # byte counts, these ignore the HTTP upgrade and the control
-        # frames (pongs to the daemon's keep-alive pings, the client's
-        # own pings), so a test can wait for a specific command.
+        # ``resumeSession``, ``stop``) relayed / withheld; the HTTP upgrade
+        # and the control frames (pongs to the daemon's keep-alive pings,
+        # the client's own pings) are not counted, so a test can wait for
+        # a specific command.
         self.forwarded_messages = 0
         self.dropped_messages = 0
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.port = self._listener.getsockname()[1]
-        self._serve(self._listener)
+        self._start(self._accept_loop)
 
-    def _serve(self, listener: socket.socket) -> None:
-        threading.Thread(
-            target=self._accept_loop, args=(listener,), name="relay-accept", daemon=True,
-        ).start()
+    def _start(self, target: Callable[..., None], *args: Any) -> None:
+        thread = threading.Thread(
+            target=target, args=args, name=f"relay{target.__name__}", daemon=True,
+        )
+        thread.start()
+        self._threads.append(thread)
 
-    def _accept_loop(self, listener: socket.socket) -> None:
+    def _accept_loop(self) -> None:
         while True:
             try:
-                client, _ = listener.accept()
+                client, _ = self._listener.accept()
             except OSError:
-                return  # the listener was closed (pause / close)
+                return  # the listener was shut (close)
+            with self._lock:
+                paused, pauses = self._paused, self._pauses
+            if paused:
+                _hang_up(client)
+                continue
             try:
-                upstream = socket.create_connection(("127.0.0.1", self.daemon_port))
+                upstream = socket.create_connection(
+                    ("127.0.0.1", self.daemon_port), timeout=_CONNECT_SECONDS,
+                )
+                upstream.settimeout(None)
             except OSError:
-                client.close()
+                _hang_up(client)
                 continue
             with self._lock:
-                self.accepted += 1
-                self._live.extend((client, upstream))
-            for src, dst, to_daemon in ((client, upstream, True), (upstream, client, False)):
-                threading.Thread(
-                    target=self._forward, args=(src, dst, to_daemon), name="relay-forward",
-                    daemon=True,
-                ).start()
+                # A pause or close that came during the connect fences this
+                # pair off, also when the relay was resumed since.
+                stale = self._closed or pauses != self._pauses
+                if not stale:
+                    self.accepted += 1
+                    self._live.extend((client, upstream))
+                    self._start(self._forward, client, upstream, True)
+                    self._start(self._forward, upstream, client, False)
+            if stale:
+                _shut(upstream)
+                _hang_up(client)
 
     def _forward(self, src: socket.socket, dst: socket.socket, to_daemon: bool) -> None:
-        """Copy bytes from *src* to *dst* until either side ends, then end both."""
-        chunks = 0
-        frames_in = _DataFrameCounter()
+        """Copy *src* to *dst* until either side ends, then end both.
+
+        The client's side is relayed a whole unit (its upgrade request, a
+        frame) at a time, so what is withheld does not depend on how TCP
+        split the stream.
+        """
+        splitter = _FrameSplitter()
+        data_frames = 0
         try:
             while True:
                 data = src.recv(65536)
                 if not data:
                     break
-                chunks += 1
-                swallow = self.drop_to_daemon or (
-                    self.swallow_from_chunk and chunks >= self.swallow_from_chunk
-                )
-                # A frame counts with the chunk that completes it, so a
-                # frame split by TCP is attributed to the chunk that
-                # decided its fate (forwarded or swallowed) last.
-                frames = frames_in.feed(data) if to_daemon else 0
-                if to_daemon and swallow:
-                    with self._lock:
-                        self.dropped += len(data)
-                        self.dropped_messages += frames
+                if not to_daemon:
+                    dst.sendall(data)
                     continue
-                dst.sendall(data)
-                if to_daemon:
-                    with self._lock:
-                        self.forwarded_messages += frames
+                for unit, is_data in splitter.feed(data):
+                    data_frames += is_data
+                    withheld = self.drop_to_daemon or (
+                        is_data and 0 < self.swallow_from_frame <= data_frames
+                    )
+                    if not withheld:
+                        dst.sendall(unit)
+                    if is_data:
+                        with self._lock:
+                            if withheld:
+                                self.dropped_messages += 1
+                            else:
+                                self.forwarded_messages += 1
         except OSError:
             pass
         _shut(src)
@@ -199,21 +230,32 @@ class _TcpRelay:
             _shut(sock)
 
     def pause(self) -> None:
-        """Refuse new connections until :meth:`resume`."""
-        # A close alone leaves the thread blocked in ``accept`` holding
-        # the kernel socket open (it would keep accepting); the shutdown
-        # wakes it so the port is really closed.
-        _shut(self._listener)
+        """Close every connection that arrives from now on, unrelayed, until :meth:`resume`."""
+        with self._lock:
+            self._paused = True
+            self._pauses += 1
 
     def resume(self) -> None:
-        """Accept connections again, on the same port."""
-        self._listener = socket.create_server(("127.0.0.1", self.port))
-        self._serve(self._listener)
+        """Relay new connections again (a no-op unless paused)."""
+        with self._lock:
+            self._paused = False
 
     def close(self) -> None:
-        """Stop accepting and drop every connection."""
-        self.pause()
+        """Stop accepting, drop every connection and join the relay's threads."""
+        with self._lock:
+            self._closed = True
+        # A close alone leaves the thread blocked in ``accept`` holding
+        # the kernel socket open; the shutdown wakes it.
+        _shut(self._listener)
+        # The close fences off a pair still being connected, so the cut
+        # leaves no forwarder running; an acceptor ends within one
+        # upstream connect and one hang-up, both bounded.
         self.cut()
+        deadline = time.monotonic() + _CONNECT_SECONDS + _HANG_UP_SECONDS + 10
+        for thread in self._threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        alive = [thread.name for thread in self._threads if thread.is_alive()]
+        assert not alive, f"relay threads still running after close: {alive}"
 
 
 def _frame_length(buf: bytes) -> int | None:
@@ -237,36 +279,55 @@ def _frame_length(buf: bytes) -> int | None:
     return total if len(buf) >= total else None
 
 
-class _DataFrameCounter:
-    """Count the websocket data frames (text or binary) of one client-to-daemon byte stream.
+class _FrameSplitter:
+    """Split one client-to-daemon byte stream into its HTTP upgrade request and its frames.
 
-    Fed every chunk of the stream in order; a frame counts once its last
-    byte has been fed, whatever the TCP segmentation (a header split
+    Fed every chunk of the stream in order; a unit is returned once its
+    last byte has been fed, whatever the TCP segmentation (a header split
     across two reads, two frames in one read).  The stream starts with
-    the HTTP upgrade request, which is no frame: it is skipped up to its
-    blank line.  Control frames (ping, pong, close) and continuations
-    are not counted.
+    the HTTP upgrade request, which is no frame: it ends at its blank
+    line.  Data frames (text or binary) are told from control frames
+    (ping, pong, close) and continuations.
     """
 
     def __init__(self) -> None:
         self._pending = b""
         self._in_upgrade = True
 
-    def feed(self, data: bytes) -> int:
-        """Add *data* to the stream and return the data frames it completed."""
+    def feed(self, data: bytes) -> list[tuple[bytes, bool]]:
+        """Add *data* to the stream and return the units it completed, each with
+        whether it is a data frame."""
         self._pending += data
+        units: list[tuple[bytes, bool]] = []
         if self._in_upgrade:
             end = self._pending.find(b"\r\n\r\n")
             if end < 0:
-                return 0
+                return units
+            units.append((self._pending[: end + 4], False))
             self._pending = self._pending[end + 4 :]
             self._in_upgrade = False
-        count = 0
         while (total := _frame_length(self._pending)) is not None:
-            if self._pending[0] & 0x0F in (0x1, 0x2):
-                count += 1
+            units.append((self._pending[:total], self._pending[0] & 0x0F in (0x1, 0x2)))
             self._pending = self._pending[total:]
-        return count
+        return units
+
+
+def _note_attached(attached: threading.Event, entered: dict[str, Any]) -> bool:
+    """A *matching* of :class:`Pause` that holds nothing: notes a replay that ended attached."""
+    if entered["attached"] is True:
+        attached.set()
+    return False
+
+
+def _acquiring(thread: threading.Thread, lock: Any) -> bool:
+    """Whether *thread* is in ``locked_call``'s acquire loop for *lock* (not holding it)."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    return (
+        frame is not None
+        and frame.f_code is locked_call.__code__
+        and frame.f_locals.get("lock") is lock
+        and "wait" in frame.f_locals
+    )
 
 
 def _shut(sock: socket.socket) -> None:
@@ -276,6 +337,41 @@ def _shut(sock: socket.socket) -> None:
     except OSError:
         pass
     sock.close()
+
+
+# The relay's bounds, so that no peer holds its acceptor: the upstream
+# connect, and the wait for a whole upgrade request (and how much of one
+# is read) before a hang-up, however slowly or however much the peer sends.
+_CONNECT_SECONDS = 10.0
+_HANG_UP_SECONDS = 10.0
+_MAX_UPGRADE_BYTES = 65536
+
+
+def _hang_up(client: socket.socket) -> None:
+    """Close *client* once its upgrade request has arrived, unanswered and unrelayed.
+
+    The client then reports a failed handshake, which
+    ``local_endpoint.connect`` raises as its ``ConnectionError``.  A
+    client hung up on before it wrote its request gets websockets'
+    ``ConnectionClosedError`` from the dial instead, which
+    ``local_endpoint._dial`` does not translate: ``daemon_client.run``
+    then ends on it without another attempt.
+    """
+    deadline = time.monotonic() + _HANG_UP_SECONDS
+    head = b""
+    try:
+        while b"\r\n\r\n" not in head and len(head) < _MAX_UPGRADE_BYTES:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break  # a request dripped in: the deadline is for all of it
+            client.settimeout(left)
+            data = client.recv(_MAX_UPGRADE_BYTES - len(head))
+            if not data:
+                break
+            head += data
+    except OSError:  # a client that sent nothing in time, or is gone
+        pass
+    _shut(client)
 
 
 class ReconnectHarness(LocalDaemonTestCase):
@@ -372,7 +468,28 @@ class ReconnectHarness(LocalDaemonTestCase):
 
         worker = threading.Thread(target=target, name="daemon-client-run", daemon=True)
         worker.start()
+        # Runs before the relay, the daemon and the home go, also when an
+        # assertion ended the test before it collected the run.
+        self.addCleanup(self._end_client, worker, kwargs.get("cancel"))
         return worker, out
+
+    def _end_client(self, worker: threading.Thread, cancel: threading.Event | None) -> None:
+        """Let a run the test left behind end: the relay open, the model released, then join.
+
+        Every gate the run's model calls wait on is released first (a
+        subclass's per-block ``gates`` too), and the join runs even when
+        the relay could not be reopened.
+        """
+        try:
+            self.release.set()
+            for gate in getattr(self, "gates", {}).values():
+                gate.set()
+            if cancel is not None:
+                cancel.set()
+            self.relay.resume()
+        finally:
+            worker.join(60)
+            self.assertFalse(worker.is_alive(), "the daemon client's run did not end")
 
     def _await_blocked_task(self) -> None:
         """Wait until the task sits in its blocked second model call and the client knows it."""
@@ -399,6 +516,19 @@ class ReconnectHarness(LocalDaemonTestCase):
         self.assertTrue(
             self.seen_running.wait(timeout=60), "the client never got the run's first events",
         )
+
+    @contextlib.contextmanager
+    def _reattached(self) -> Iterator[None]:
+        """Leave the block once the client's replay ended re-attached to the running task.
+
+        Armed before the block cuts or reopens the relay, so that replay
+        is not missed.  A model call released after the block ends its
+        task live: the result is not the replay of a finished task.
+        """
+        attached = threading.Event()
+        with Pause(daemon_client._Inbox.replay_done.__code__, partial(_note_attached, attached)):
+            yield
+            self.assertTrue(attached.wait(timeout=60), "the client never re-attached")
 
     def _collect(self, worker: threading.Thread, out: dict[str, Any]) -> Any:
         worker.join(timeout=180)
@@ -443,11 +573,11 @@ class ReconnectTest(ReconnectHarness):
         with self.assertLogs(daemon_client.logger, level="INFO") as logs:
             worker, out = self._start_run(reconnect_seconds=60.0)
             self._await_blocked_task()
-            self.relay.cut()
-            self.assertTrue(
-                wait_for(lambda: self.relay.accepted >= 2, timeout=60),
-                "the client never reconnected through the relay",
-            )
+            # Released once the client's replay ended re-attached to the
+            # running task, so its result is live, not a finished replay.
+            with self._reattached():
+                self.relay.cut()
+            self.assertGreaterEqual(self.relay.accepted, 2)
             self.release.set()
             result = self._collect(worker, out)
         self.assertIsInstance(result, daemon_client.TaskResult, result)
@@ -589,17 +719,20 @@ class ReconnectTest(ReconnectHarness):
         # What a daemon restart leaves behind: the task's history row
         # without a result and no live state for it.
         agent_state.unregister(state.task_id, state)
-        self.relay.resume()
-        error = self._collect(worker, out)
-        self.assertIsInstance(error, daemon_client.ConnectionLostError, error)
-        self.assertIn("neither running nor finished with a result", str(error))
-        self.assertEqual(error.task_result.tokens, TOKENS_PER_CALL)
-        self.assertEqual(error.task_result.reconnects, 1)
-        # Let the (now unregistered) task end before the daemon is torn down.
-        self.release.set()
-        if thread is not None:
-            thread.join(timeout=120)
-            self.assertFalse(thread.is_alive(), "the task thread did not end")
+        try:
+            self.relay.resume()
+            error = self._collect(worker, out)
+            self.assertIsInstance(error, daemon_client.ConnectionLostError, error)
+            self.assertIn("neither running nor finished with a result", str(error))
+            self.assertEqual(error.task_result.tokens, TOKENS_PER_CALL)
+            self.assertEqual(error.task_result.reconnects, 1)
+        finally:
+            # Let the (now unregistered) task end before the daemon is torn
+            # down: ``join_tasks`` no longer sees it.
+            self.release.set()
+            if thread is not None:
+                thread.join(timeout=120)
+        self.assertFalse(thread is not None and thread.is_alive(), "the task thread did not end")
 
     def test_a_second_drop_while_a_stop_awaits_confirmation_is_a_lost_connection(self) -> None:
         """After a reconnect, a stop was sent and the connection drops again: not resumed."""
@@ -716,8 +849,9 @@ class ReconnectTest(ReconnectHarness):
             joiner = local_endpoint.FrameJoiner()
             deadline = time.monotonic() + 60
             while True:
-                self.assertLess(time.monotonic(), deadline, "no transcript was broadcast")
-                whole = joiner.feed(json.loads(viewer.recv(timeout=60)))
+                left = deadline - time.monotonic()
+                self.assertGreater(left, 0, "no transcript was broadcast")
+                whole = joiner.feed(json.loads(viewer.recv(timeout=left)))
                 if whole is None:
                     continue
                 frame = whole[0]
@@ -792,20 +926,26 @@ class ReconnectTest(ReconnectHarness):
             self._await_blocked_task()
             # The reconnect's ``resumeSession`` never reaches the daemon:
             # the new connection is up but the run is not replayed.
-            self.relay.swallow_from_chunk = 3
+            self.relay.swallow_from_frame = 2
             self.relay.cut()
             self.assertTrue(
-                wait_for(lambda: self.relay.accepted >= 2 and self.relay.dropped > 0, timeout=60),
+                wait_for(
+                    lambda: self.relay.accepted >= 2 and self.relay.dropped_messages > 0,
+                    timeout=60,
+                ),
                 "the client never reconnected through the relay",
             )
-            self.relay.swallow_from_chunk = 0
+            self.relay.swallow_from_frame = 0
             paused_at = time.monotonic()
-            self.relay.cut()
-            self.assertTrue(
-                wait_for(lambda: self.relay.accepted >= 3, timeout=60),
-                "the client did not reconnect a second time",
-            )
-            self.assertGreaterEqual(time.monotonic() - paused_at, 1.0)
+            # The task is released once the second reconnection's replay
+            # ended re-attached to it: its result is live.
+            with self._reattached():
+                self.relay.cut()
+                self.assertTrue(
+                    wait_for(lambda: self.relay.accepted >= 3, timeout=60),
+                    "the client did not reconnect a second time",
+                )
+                self.assertGreaterEqual(time.monotonic() - paused_at, 1.0)
             self.release.set()
             result = self._collect(worker, out)
         self.assertIsInstance(result, daemon_client.TaskResult, result)
@@ -840,16 +980,19 @@ class ReconnectTest(ReconnectHarness):
             self._await_blocked_task()
             persistence._close_thread_db()
             persistence._DB_PATH = blocked
-            try:
-                self.relay.cut()
-                self.assertTrue(
-                    wait_for(lambda: self.relay.accepted >= 3, timeout=30),
-                    "the client did not ask for the replay a second time",
-                )
-            finally:
-                persistence._close_thread_db()
-                persistence._DB_PATH = db_file
-                blocked.rmdir()
+            # The task is released once a replay the daemon could read
+            # ended re-attached to it: its result is live.
+            with self._reattached():
+                try:
+                    self.relay.cut()
+                    self.assertTrue(
+                        wait_for(lambda: self.relay.accepted >= 3, timeout=30),
+                        "the client did not ask for the replay a second time",
+                    )
+                finally:
+                    persistence._close_thread_db()
+                    persistence._DB_PATH = db_file
+                    blocked.rmdir()
             self.release.set()
             result = self._collect(worker, out)
         self.assertIsInstance(result, daemon_client.TaskResult, result)
@@ -868,15 +1011,20 @@ class ReconnectTest(ReconnectHarness):
         the daemon, so no replay comes and nothing else drops: the
         client itself must give up when the window opened by the first
         cut is spent (review of 2026-10-31: it waited for the next drop
-        instead, 1.5 s and counting on a 0.3 s window).
+        instead, 1.5 s and counting on a 0.3 s window).  The receive is
+        capped by the window's remaining time, so the error lands at the
+        deadline, well before the next periodic wake
+        (``_NO_DEADLINE_WAKE_SECONDS``, 10 s after the receive began).
         """
         worker, out = self._start_run(reconnect_seconds=2.0)
         self._await_blocked_task()
-        self.relay.swallow_from_chunk = 3
+        self.relay.swallow_from_frame = 2
         cut_at = time.monotonic()
         self.relay.cut()
         self.assertTrue(
-            wait_for(lambda: self.relay.accepted >= 2 and self.relay.dropped > 0, timeout=60),
+            wait_for(
+                lambda: self.relay.accepted >= 2 and self.relay.dropped_messages > 0, timeout=60,
+            ),
             "the client never reconnected through the relay",
         )
         error = self._collect(worker, out)
@@ -885,31 +1033,12 @@ class ReconnectTest(ReconnectHarness):
         self.assertIn("the run was not resumed within 2s (1 attempt(s))", str(error))
         self.assertIn("the re-established connection delivered no replay of the run", str(error))
         self.assertGreaterEqual(elapsed, 2.0)
-        self.assertLess(elapsed, 30.0)
+        self.assertLess(elapsed, daemon_client._NO_DEADLINE_WAKE_SECONDS)
         self.assertEqual(error.task_result.tokens, TOKENS_PER_CALL)
         self.assertEqual(error.task_result.reconnects, 1)
         self.assertEqual(self.relay.accepted, 2)
         # The task itself runs on: the error is the client's, not the task's.
         self.assertFalse(self._task_over())
-
-    def test_a_short_window_ends_the_wait_for_the_replay_on_time(self) -> None:
-        """The reviewer's numbers: a 0.3 s window, the replay never comes, the wait ends at once.
-
-        The receive is capped by the window's remaining time, so the
-        error lands at the deadline and not at the next periodic wake.
-        """
-        worker, out = self._start_run(reconnect_seconds=0.3)
-        self._await_blocked_task()
-        self.relay.swallow_from_chunk = 3
-        cut_at = time.monotonic()
-        self.relay.cut()
-        error = self._collect(worker, out)
-        elapsed = time.monotonic() - cut_at
-        self.assertIsInstance(error, daemon_client.ConnectionLostError, error)
-        self.assertIn("the run was not resumed within 0.3s", str(error))
-        self.assertGreaterEqual(elapsed, 0.3)
-        self.assertLess(elapsed, 5.0)
-        self.assertEqual(error.task_result.tokens, TOKENS_PER_CALL)
 
 
 class SequentialBlocksReconnectTest(ReconnectHarness):
@@ -963,11 +1092,9 @@ class SequentialBlocksReconnectTest(ReconnectHarness):
         )
         self.server._printer.broadcast({"type": "status", "running": True, "tabId": probe.tab_id})
         self.assertTrue(running.wait(timeout=60), "the client never got past the late charge")
-        self.relay.cut()
-        self.assertTrue(
-            wait_for(lambda: self.relay.accepted >= 2, timeout=60),
-            "the client never reconnected through the relay",
-        )
+        with self._reattached():
+            self.relay.cut()
+        self.assertGreaterEqual(self.relay.accepted, 2)
         self.release.set()
         result = self._collect(worker, out)
         self.assertIsInstance(result, daemon_client.TaskResult, result)
@@ -1115,7 +1242,10 @@ class BlocksOverWhileAwayTest(ReconnectHarness):
         self.gates[1].set()
         self.gates[2].set()
         self.assertTrue(self.entered[3].wait(timeout=120), "block 3 never began")
-        self._reconnect()
+        # Block 3 is released once the client's replay ended re-attached
+        # to the run: its result is live, not a finished run's replay.
+        with self._reattached():
+            self._reconnect()
         self.gates[3].set()
         self._check_outcome(worker, out, [1, 2, 3])
 
@@ -1445,16 +1575,31 @@ class BlocksOverWhileAwayTest(ReconnectHarness):
             lambda entered: entered["event"].get("type") == "task_events"
             and entered["event"].get("task_id") == first,
         )
-        with frame:
-            self.relay.resume()
-            self.assertTrue(frame.paused.wait(timeout=60), "the daemon never replayed block 1")
-            charge.start()
-            charge.join(timeout=1)
-            self.assertEqual(
-                self._history_row(first)["tokens"], TOKENS_PER_CALL,
-                "the row was charged while its frame was on its way",
-            )
-        charge.join(timeout=60)
+        try:
+            with frame:
+                self.relay.resume()
+                self.assertTrue(
+                    frame.paused.wait(timeout=60), "the daemon never replayed block 1",
+                )
+                charge.start()
+                # The charge is at the lock the held frame's sender owns,
+                # which no other thread can take either.
+                self.assertTrue(
+                    wait_for(lambda: _acquiring(charge, persistence.TASK_USAGE_LOCK), 60),
+                    "the charge never reached the usage lock",
+                )
+                probed = persistence.TASK_USAGE_LOCK.acquire(blocking=False)
+                if probed:  # the regression: give the lock back before failing
+                    persistence.TASK_USAGE_LOCK.release()
+                self.assertFalse(probed, "the usage lock was free while the frame was held")
+                self.assertEqual(
+                    self._history_row(first)["tokens"], TOKENS_PER_CALL,
+                    "the row was charged while its frame was on its way",
+                )
+        finally:
+            if charge.ident is not None:  # started
+                charge.join(timeout=60)
+                self.assertFalse(charge.is_alive(), "the charge never ended")
         self.assertEqual(self._history_row(first)["tokens"], TOKENS_PER_CALL + 500)
         result = self._collect(worker, out)
         self.assertIsInstance(result, daemon_client.TaskResult, result)
@@ -1607,8 +1752,11 @@ class TabTakenByANewerRunTest(ReconnectHarness):
         self.assertEqual(self._bound(second)[2], [self.tab_id])
         self.second_release.set()
         joiner = local_endpoint.FrameJoiner()
+        deadline = time.monotonic() + 120
         while True:
-            whole = joiner.feed(json.loads(self.surface.recv(timeout=120)))
+            left = deadline - time.monotonic()
+            self.assertGreater(left, 0, "the newer run's result never reached the tab")
+            whole = joiner.feed(json.loads(self.surface.recv(timeout=left)))
             frame = whole[0] if whole else None
             if (
                 isinstance(frame, dict)

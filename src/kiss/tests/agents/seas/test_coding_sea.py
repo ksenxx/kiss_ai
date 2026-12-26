@@ -44,6 +44,18 @@ from kiss.tests.agents.seas.sea_contract import assert_no_removed_getters
 MODEL = "gpt-5.6-luna"
 
 
+def trajectory_records(path: Path) -> list[dict[str, Any]]:
+    """Every record of the trajectory log *path*, one per LF-ended line; a bad line fails.
+
+    Not ``str.splitlines``: it also breaks at U+2028, U+2029 and U+0085, text
+    inside a record's strings (a model's answer, a command's output).  A blank
+    line, or a last record without its LF, is a bad line too.
+    """
+    *lines, tail = path.read_text(encoding="utf-8").split("\n")
+    assert tail == "", f"the last record of {path} has no LF: {tail!r}"
+    return [json.loads(line) for line in lines]
+
+
 def test_hooks_log_every_call_and_answer_interactive_tools(tmp_path: Path) -> None:
     """Every LLM call is counted; the tool hook logs calls and answers human-only tools."""
     # The hook ends the trial when its container is gone, so the test needs a
@@ -126,10 +138,7 @@ def test_hooks_log_every_call_and_answer_interactive_tools(tmp_path: Path) -> No
         **WORKER_DEFAULTS, "hidden": True,
     }
     assert "/app" in harness.system_prompt() and "wall-clock" not in harness.system_prompt()
-    events = [
-        json.loads(line)
-        for line in (tmp_path / "trajectory.jsonl").read_text().splitlines()
-    ]
+    events = trajectory_records(tmp_path / "trajectory.jsonl")
     assert [e["event"] for e in events].count("llm_call") == 7 + (live is not None)
     turns = [e["turn"] for e in events if e["event"] == "llm_call"]
     assert turns[:7] == [1, 2, 3, 200, 201, 202, 203]
@@ -288,10 +297,7 @@ def test_edit_tool_results_list_referencing_tests(tmp_path: Path) -> None:
         # mentions both names: ranks first
         assert note.index("test_fields.py") < note.index("test_other.py")
         assert note.endswith("before you finish.]")  # nothing follows: no wall-clock note
-        events = [
-            json.loads(line)
-            for line in (tmp_path / "trajectory.jsonl").read_text().splitlines()
-        ]
+        events = trajectory_records(tmp_path / "trajectory.jsonl")
         assert [e["tests"] for e in events if e["event"] == "test_context"] == [
             [["tests/test_fields.py", 3], ["tests/test_other.py", 3]]
         ]
@@ -392,6 +398,10 @@ def test_shell_guards_and_finish_gate(tmp_path: Path) -> None:
     assert plain.on_tool_call("Bash", args) == ALLOW and args["timeout_seconds"] == 900
     args = {"command": "ls -la", "timeout_seconds": 30}
     assert plain.on_tool_call("Bash", args) == ALLOW and args["timeout_seconds"] == 30
+    # P162-1: an install the host Bash tool lifts (any shell reading of it) is lifted here too
+    for command in ('X="a b" pip install x', "pip \\\ninstall x", 'p"ip" install x'):
+        args = {"command": command, "timeout_seconds": 30}
+        assert plain.on_tool_call("Bash", args) == ALLOW and args["timeout_seconds"] == 900
     # a Bash call without a timeout gets the trial's default, not the tool's 30 s
     args = {"command": "pytest -q"}
     assert plain.on_tool_call("Bash", args) == ALLOW
@@ -484,7 +494,7 @@ def test_shell_guards_and_finish_gate(tmp_path: Path) -> None:
                      '["cat > /testbed/app.py <<EOF\nx\nEOF"]'):
         assert gated3.on_tool_call("run_commands_parallel", {"commands": commands}) == ledger
     assert plain.on_tool_call("Write", {"file_path": "/app/x", "content": ""}) == ALLOW  # no gate
-    events = [json.loads(line) for line in (tmp_path / "trajectory.jsonl").read_text().splitlines()]
+    events = trajectory_records(tmp_path / "trajectory.jsonl")
     gate_events = [e for e in events
                    if e.get("tool") == "finish" and e["args"].get("success") is True]
     assert [e["blocked"] for e in gate_events] == [False, True, True, False, True]
@@ -509,7 +519,7 @@ def test_shell_guards_and_finish_gate(tmp_path: Path) -> None:
     assert f"up to {coding_sea.MAX_GATE_ROUNDS} rounds" in prompt
     assert coding_sea.READING_NOTE not in prompt and coding_sea.BLIND_NOTE not in prompt
     assert coding_sea.BLIND_MENTION not in prompt and "independent check" not in prompt
-    with_blind = harness(blind_verifier="m").system_prompt()
+    with_blind = harness(finish_gate=True, blind_verifier="m").system_prompt()
     assert coding_sea.BLIND_NOTE in with_blind and coding_sea.READING_NOTE not in with_blind
     assert f"runs your verifier{coding_sea.BLIND_MENTION} and one read-only review" in with_blind
     with_reading = harness(reading_check="m").system_prompt()
@@ -567,8 +577,7 @@ def test_generated_trial_sea_binds_to_a_shared_harness(tmp_path: Path) -> None:
             {"role": "user", "content": "x"}
         ]
     assert harness.turns == 1
-    trajectory = (tmp_path / "sea-trial" / "trajectory.jsonl").read_text().splitlines()
-    events = [json.loads(line) for line in trajectory]
+    events = trajectory_records(tmp_path / "sea-trial" / "trajectory.jsonl")
     # the first model call records the shell the checks will run with (no
     # container here: no path, no digest) before the call itself
     assert [e["event"] for e in events if e["event"] != "container_gone"] == [
@@ -690,23 +699,24 @@ def _docker_client() -> Any:
 def _live_container(image: str, setup: str) -> Any:
     """A running container of *image* after *setup* ran in it, or ``None`` without Docker.
 
-    ``None`` also when *image* is not pulled yet: ``containers.run`` would
-    pull it with no deadline, and these tests skip rather than wait on
-    the network.  The caller removes the container in a ``finally``; one
-    whose run was killed before that ends by itself after an hour, and
-    the Docker daemon then removes it.
+    ``None`` also when *image* is not pulled yet (or is removed while
+    this runs): ``containers.run`` would pull it with no deadline, and
+    these tests skip rather than wait on the network, so the container
+    is created, which never pulls, and then started.  The caller removes
+    the container in a ``finally``; one whose run was killed before that
+    ends by itself after an hour, and the Docker daemon then removes it.
     """
     client = _docker_client()
     if client is None:
         return None
     try:
-        client.images.get(image)
+        live = client.containers.create(image, "sleep 3600", auto_remove=True)
     except docker.errors.ImageNotFound:  # type: ignore[attr-defined]
         return None
     # For each forced removal by a caller dockerd logs "error removing container ... already in
     # progress": its own auto-removal met the caller's, which goes through.
-    live = client.containers.run(image, "sleep 3600", detach=True, auto_remove=True)
     try:
+        live.start()
         exit_code, out = live.exec_run(["sh", "-c", setup])
         assert exit_code == 0, out
     except BaseException:
@@ -762,13 +772,16 @@ def test_shell_notes_report_survivors_and_changed_inputs(tmp_path: Path) -> None
             "/app/data.csv", "/app/sub/keep.txt", "/app/gone.txt", "/app/mine.py",
             "/app/real.txt", "/app/extra.txt", "/app/last.txt"}
 
-        def shell(command: str, *exited: str) -> dict[str, Any]:
+        def shell(command: str, *exited: str, running: tuple[str, ...] = ()) -> dict[str, Any]:
             """Run *command* as one tool call; *exited* names the processes that must be
-            gone from the container before the post-call snapshot is taken."""
+            gone from the container, and *running* those that must run there (a
+            background child past its ``exec``), before the post-call snapshot is taken."""
             assert harness.on_tool_call("Bash", {"command": command}) == ALLOW
             live.exec_run(["sh", "-c", command])
             for wanted in exited:
                 _wait_until(harness, wanted, present=False)
+            for wanted in running:
+                _wait_until(harness, wanted, present=True)
             result = {"role": "tool", "content": "ran"}
             harness.on_llm_call([result])
             return result
@@ -780,7 +793,7 @@ def test_shell_notes_report_survivors_and_changed_inputs(tmp_path: Path) -> None
             return shell(f"kill {pids}", *exited)
 
         # A background process that outlives its call is reported once, with its pid.
-        result = shell("cd /app && nohup sleep 300 >/dev/null 2>&1 &")
+        result = shell("cd /app && nohup sleep 300 >/dev/null 2>&1 &", running=("sleep 300",))
         assert "started by your last shell command(s) are still running" in result["content"]
         assert "sleep 300" in result["content"]
         # An unrelated command: no repeat.
@@ -801,7 +814,8 @@ def test_shell_notes_report_survivors_and_changed_inputs(tmp_path: Path) -> None
         assert "still running" not in result["content"] and harness.tracked_pids == set()
         # Children a reported process spawns later (a build's compiler steps) are tracked
         # silently: no note per turn, but a missed kill lists them with their parent.
-        result = shell("cd /app && nohup sh -c 'sleep 1; sleep 301' >/dev/null 2>&1 &")
+        result = shell("cd /app && nohup sh -c 'sleep 1; sleep 301' >/dev/null 2>&1 &",
+                       running=("sh -c sleep 1; sleep 301",))
         assert "started by your last shell command(s)" in result["content"]
         assert "sleep 1; sleep 301" in result["content"]
         _wait_until(harness, "sleep 301", present=True)
@@ -823,7 +837,8 @@ def test_shell_notes_report_survivors_and_changed_inputs(tmp_path: Path) -> None
         wait_go2 = "while [ ! -f /tmp/go2 ]; do sleep 0.05; done"
         result = shell(
             f"cd /app && nohup sh -c '{wait_go1}; exec sleep 302' >/dev/null 2>&1 & "
-            f"cd /app && nohup sh -c '{wait_go1}; sleep 303 & {wait_go2}' >/dev/null 2>&1 &"
+            f"cd /app && nohup sh -c '{wait_go1}; sleep 303 & {wait_go2}' >/dev/null 2>&1 &",
+            running=(f"sh -c {wait_go1}; exec sleep 302", f"sh -c {wait_go1}; sleep 303"),
         )
         assert "started by your last shell command(s)" in result["content"]
         assert not [cmd for _pid, cmd in (harness.process_snapshot() or {}).values()
@@ -871,8 +886,7 @@ def test_shell_notes_report_survivors_and_changed_inputs(tmp_path: Path) -> None
         result = shell("rm /app/data.csv /app/mine.py /app/real.txt /app/new.txt "
                        "/app/sub/keep.txt /app/last.txt")
         assert "/app/last.txt (deleted)" in result["content"] and harness.file_snapshot() == {}
-        lines = (tmp_path / "trajectory.jsonl").read_text().splitlines()
-        events = [json.loads(line) for line in lines]
+        events = trajectory_records(tmp_path / "trajectory.jsonl")
         assert [e["event"] for e in events].count("shell_note") == 12
     finally:
         live.remove(force=True)
@@ -917,10 +931,17 @@ def test_shell_notes_adopt_survivors_as_jobs(tmp_path: Path) -> None:
         assert harness.jobs is agent._container_jobs
         harness.on_llm_call([{"role": "user", "content": "Do the task."}])
 
-        def shell(command: str, **kwargs: Any) -> str:
-            """Run *command* as one ``Bash`` tool call of a turn; the result with the notes."""
+        def shell(command: str, *running: str, **kwargs: Any) -> str:
+            """Run *command* as one ``Bash`` tool call of a turn; the result with the notes.
+
+            *running* names the programs the command leaves in the background: the
+            post-call snapshot is taken once each runs (a shell that has forked one
+            but not yet exec()ed it would be recorded under the shell's name).
+            """
             assert harness.on_tool_call("Bash", {"command": command, **kwargs}) == ALLOW
             result = {"role": "tool", "content": str(tools["Bash"](command, "run", **kwargs))}
+            for wanted in running:
+                _wait_until(harness, wanted, present=True)
             harness.on_llm_call([result])
             return result["content"]
 
@@ -929,7 +950,7 @@ def test_shell_notes_adopt_survivors_as_jobs(tmp_path: Path) -> None:
         # The log is the redirection's target, resolved against the command's cd
         # (a quoted directory is one word; the last of two redirections is the one).
         note = shell("cd '/app/run dir' && nohup sh -c 'echo begun; exec tail -s 300 -f /dev/null' "
-                     "> /app/other.log > run.log 2>&1 &")
+                     "> /app/other.log > run.log 2>&1 &", "tail -s 300 ")
         match = re.search(r"left running as job (\w+) \(tail -s 300 -f /dev/null, "
                           r"log /app/run dir/run.log\)", note)
         assert match is not None, note
@@ -945,12 +966,14 @@ def test_shell_notes_adopt_survivors_as_jobs(tmp_path: Path) -> None:
         # No redirection: no log.  A command line the shell rewrote (quotes) still
         # gets the only log of the turn; /dev/null is no log.
         note = shell("nohup sh -c 'exec tail -s 301 -f /dev/null' >/dev/null 2>&1 & "
-                     "nohup sh -c 'exec tail -s 302 -f /dev/null' &")
+                     "nohup sh -c 'exec tail -s 302 -f /dev/null' &",
+                     "tail -s 301 ", "tail -s 302 ")
         for seconds in (301, 302):
             assert re.search(
                 rf"left running as job \w+ \(tail -s {seconds} -f /dev/null, no log\)", note,
             ), note
-        note = shell("nohup python3 -c 'import time; time.sleep(303)' > /app/py.log 2>&1 &")
+        note = shell("nohup python3 -c 'import time; time.sleep(303)' > /app/py.log 2>&1 &",
+                     "python3 -c import time; time.sleep(303)")
         assert re.search(r"left running as job \w+ \(python3 -c import time; time.sleep\(303\), "
                          r"log /app/py.log\)", note), note
         # A job the registry started is its own: no survivors note for its processes.
@@ -959,7 +982,8 @@ def test_shell_notes_adopt_survivors_as_jobs(tmp_path: Path) -> None:
         # A survivor the registry cannot adopt keeps the plain wording.
         live.exec_run(["sh", "-c", f"mv {JOBS_DIR} {JOBS_DIR}.bak && touch {JOBS_DIR}"])
         try:
-            note = shell("nohup sh -c 'exec tail -s 305 -f /dev/null' >/dev/null 2>&1 &")
+            note = shell("nohup sh -c 'exec tail -s 305 -f /dev/null' >/dev/null 2>&1 &",
+                         "tail -s 305 ")
         finally:
             live.exec_run(["sh", "-c", f"rm -f {JOBS_DIR}; mv {JOBS_DIR}.bak {JOBS_DIR}"])
         assert re.search(r"still running: \d+ tail -s 305 -f /dev/null \(parent 1\)\. Before",
@@ -967,7 +991,8 @@ def test_shell_notes_adopt_survivors_as_jobs(tmp_path: Path) -> None:
         assert "left running" not in note
         # Every survivor is adopted; past the listing cap the rest are only counted.
         known = set(harness.background_jobs)
-        note = shell("for i in $(seq 310 318); do nohup sleep $i >/dev/null 2>&1 & done")
+        note = shell("for i in $(seq 310 318); do nohup sleep $i >/dev/null 2>&1 & done",
+                     *(f"sleep {i}" for i in range(310, 319)))
         assert note.count("left running as job") == 8 and "; and 1 more. Before" in note
         assert sorted(cmd for job, cmd in harness.background_jobs.items() if job not in known) == [
             f"sleep {i}" for i in range(310, 319)]
@@ -1008,7 +1033,8 @@ def test_shell_notes_adopt_survivors_as_jobs(tmp_path: Path) -> None:
                  "open('/tmp/named', 'w').close()\n"
                  "while not os.path.exists('/tmp/named.done'): time.sleep(0.1)")
         live.exec_run(["python3", "-c", named], detach=True)
-        marked = live.exec_run(["sh", "-c", "until [ -e /tmp/named ]; do sleep 0.1; done"])
+        marked = live.exec_run(["sh", "-c", "i=0; until [ -e /tmp/named ]; do "
+                                "i=$((i+1)); [ $i -le 300 ] || exit 1; sleep 0.1; done"])
         census = harness.process_snapshot() or {}
         assert marked.exit_code == 0 and live.exec_run(["touch", "/tmp/named.done"]).exit_code == 0
         assert [cmd for _ppid, cmd in census.values() if "os.O_WRONLY" in cmd]
@@ -1020,8 +1046,7 @@ def test_shell_notes_adopt_survivors_as_jobs(tmp_path: Path) -> None:
         note = harness.survivors_note({(pid, start + "0"): info}, [])
         assert f"still running: {pid} sleep 318 (parent " in note and "left running" not in note
         assert set(harness.background_jobs) == known
-        events = [json.loads(line)
-                  for line in (tmp_path / "trajectory.jsonl").read_text().splitlines()]
+        events = trajectory_records(tmp_path / "trajectory.jsonl")
         failed = [e for e in events if e["event"] == "adopt_failed"]
         assert len(failed) == 2 and failed[0]["error"].startswith("Error: process ")
         assert failed[1]["error"] == f"Error: process {pid} is not running"

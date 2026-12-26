@@ -150,10 +150,14 @@
 #      database has and the other lacks is added to the receiving database
 #      the way the web app adds it when it opens an older database.  Only a
 #      remote without a usable database (first deploy) — or a merge that
-#      fails for another reason — falls back to a full copy, which stops the
+#      fails for another reason — falls back to a full copy (of the live
+#      database: the chats the web app has archived in history.old.db and
+#      events.old.db follow as rows of a later sync), which stops the
 #      remote web app for the swap, keeps the database it replaces as
-#      history.db.replaced (with the usage counters of that database carried
-#      into the new one), and starts the web app again before returning.
+#      history.db.replaced-<time>, with events.db.replaced-<time> beside it
+#      when it kept its events in an events.db (and the usage counters of that
+#      database carried into the new one), and starts the web app again
+#      before returning.
 #   4c. Sync the agent's memory (~/.kiss/memories, or the ``memory_dir`` of
 #      ~/.kiss/config.json) both ways on every run, so the agent on either
 #      machine remembers what the agent on the other learned.
@@ -177,8 +181,9 @@
 #      date unite their table rows and bullets, and the ledger becomes the
 #      union of both machines' rows in time order -- and writes the result on
 #      both machines.
-#   5. Run install.sh in the synced folder (the app under ~/.kiss/kiss, its
-#      Python environment, the sorcar CLI, Playwright, cloudflared).
+#   5. Run install.sh --dev in the synced folder (a developer's install,
+#      which keeps that folder: the app under ~/.kiss/kiss, its Python
+#      environment, the sorcar CLI, Playwright, cloudflared).
 #   6. Build the Python environment with ``uv sync`` and start ``kiss-web`` as
 #      a systemd *user* service with lingering enabled, so the web app keeps
 #      running after you log out and comes back after a reboot.  A web app
@@ -322,6 +327,7 @@ for helper in scripts/install-ssh-identity.sh scripts/install-remote-prereqs.sh 
               scripts/collect-github-auth.sh scripts/install-github-auth.sh \
               src/kiss/scripts/sync_db.py src/kiss/agents/sorcar/chat_summary.py \
               src/kiss/agents/sorcar/history_columns.py \
+              src/kiss/agents/sorcar/db_files.py \
               src/kiss/scripts/relocate_work_dir.py \
               src/kiss/scripts/carry_over_tables.py \
               src/kiss/scripts/db_fingerprint.py \
@@ -421,8 +427,9 @@ fi
 # 1c. Room for the deploy on the remote's disk
 #
 # Everything a deploy writes lands under the remote's $HOME: the whole task
-# database (step 4b, as large as this machine's ~/.kiss/history.db), the
-# checkout, its .venv and uv's cache.  A cloud VM is often a
+# database (step 4b, as large as this machine's: ~/.kiss/history.db and
+# events.db, and the archive of old chats in history.old.db and
+# events.old.db), the checkout, its .venv and uv's cache.  A cloud VM is often a
 # 10 GB boot disk with a large data disk mounted beside it, and none of that
 # fits on the boot disk: the upload died with "gzip: stdout: No space left
 # on device", the deploy went on, and every later step failed on a full
@@ -439,10 +446,18 @@ DISK_HEADROOM_GB="${SORCAR_DISK_HEADROOM_GB:-3}"
     || die "SORCAR_DISK_HEADROOM_GB must be a whole number of gigabytes, got '$DISK_HEADROOM_GB'."
 LOCAL_DB="${KISS_HOME:-$HOME/.kiss}/history.db"
 DB_BYTES=0
-# The -wal holds committed pages the main file does not have yet; the
-# snapshot that travels contains both.
-for db_part in "$LOCAL_DB" "$LOCAL_DB-wal"; do
-    [[ -f "$db_part" ]] && DB_BYTES=$((DB_BYTES + $(wc -c < "$db_part")))
+# A database the web app has split in two keeps its events in events.db
+# beside history.db, and the chats nobody used for a month in an archive of
+# two more files, history.old.db and events.old.db.  The snapshot a first
+# deploy uploads holds the first two, and the archived chats follow as the
+# rows the next sync finds missing on the remote, so a remote that has none
+# of it yet ends up with all four.  Each -wal holds committed pages its main
+# file does not have yet.
+for db_part in "$LOCAL_DB" "${LOCAL_DB%/*}/events.db" \
+               "${LOCAL_DB%.db}.old.db" "${LOCAL_DB%/*}/events.old.db"; do
+    for db_file in "$db_part" "$db_part-wal"; do
+        [[ -f "$db_file" ]] && DB_BYTES=$((DB_BYTES + $(wc -c < "$db_file")))
+    done
 done
 NEED_BYTES=$((DB_BYTES + DISK_HEADROOM_GB * 1024 * 1024 * 1024))
 if [[ "${SORCAR_SKIP_DISK_CHECK:-}" != "1" ]]; then
@@ -587,7 +602,10 @@ fi
 GITHUB_USER="${SORCAR_GITHUB_USER:-ksenxx}"
 # The main repository's branch, not this worktree's: a worktree's branch
 # belongs to the agent running there, and its files are that branch's work.
-GIT_BRANCH="${SORCAR_GIT_BRANCH:-$(git -C "$MAIN_REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)}"
+# The full ref, stripped: ``--abbrev-ref`` says ``heads/main`` when a tag is
+# called ``main`` too.  A detached HEAD is not on a branch, and says HEAD.
+GIT_BRANCH="${SORCAR_GIT_BRANCH:-$(git -C "$MAIN_REPO" symbolic-ref -q HEAD 2>/dev/null || echo HEAD)}"
+GIT_BRANCH="${GIT_BRANCH#refs/heads/}"
 case "$GIT_BRANCH" in
     kiss/wt-*|HEAD|"")
         warn "'$GIT_BRANCH' cannot be checked out remotely — deploying 'main' instead."
@@ -881,8 +899,10 @@ rinfo "Repository: $(git log -1 --format='%h %s' 2>/dev/null || echo 'no commits
 # KISS_SKIP_LAUNCH: no daemon start or browser launch; this script starts
 # the web app itself as a systemd user service below.
 # --non-interactive: no [Y/n] questions (there is no pty anyway).
-rinfo "Running install.sh ..."
-KISS_SKIP_LAUNCH=1 bash "$REMOTE_DIR/install.sh" --non-interactive
+# --dev: a developer's install; without it install.sh would delete the
+# folder we just shipped, which the steps below and the next deploy use.
+rinfo "Running install.sh --dev ..."
+KISS_SKIP_LAUNCH=1 bash "$REMOTE_DIR/install.sh" --non-interactive --dev
 
 # --- 6a. Python environment ------------------------------------------------
 # ~/.cargo/bin, where an older installer of uv put it, is not on the PATH of

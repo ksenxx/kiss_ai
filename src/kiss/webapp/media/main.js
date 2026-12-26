@@ -3,6 +3,388 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
+// presence:start
+/**
+ * Presence (window.KissPresence): no element of the page is there in
+ * one frame and gone in the next, or the reverse.  What comes fades
+ * in; what leaves fades out and is hidden or removed after that.  The
+ * page's state never waits for the picture: whatever hides an element
+ * (a class, `hidden`, a style) is set at once, and an element that is
+ * to be removed is closed off at once (`inert`, `data-leaving` for
+ * the page's scripts to tell, and no id on it or in it that a lookup
+ * would find), so that no press, focus, screen reader or script
+ * reaches what is on its way out.  Only the opacity is animated.
+ * Nothing is animated, and all of it happens at once, where motion is
+ * unwanted (prefers-reduced-motion), where nobody looks (a hidden
+ * page) and in a browser that cannot animate; what is under way when
+ * the page comes to be so ends there and then (stopMotion).
+ *
+ * One element has one fade at most: a fade under way gives way to the
+ * next one, which sets out from the opacity the element is seen at.
+ * A fade keeps nothing on its element when it has ended, however it
+ * ended: it ran to its end, somebody cancelled it, the page stopped
+ * showing motion, or the element was taken out of the document
+ * meanwhile.
+ *
+ * This part of the file needs nothing of the rest of it:
+ * test/presence_helpers.js gives it to a page that has no main.js.
+ */
+window.KissPresence = (function () {
+  // As long as the stylesheet's fast changes (--dur-fast); a leaving
+  // is shorter than a coming, so the page never feels held.  A fade
+  // out stays at its end until its element is hidden or removed
+  // (onFaded): no frame shows the element once more.  Each fills
+  // backwards: the browser gives an animation its start time a frame
+  // after it was made, and a page that is busy then reads its clock
+  // a hair before that time.  An animation that does not fill shows
+  // nothing of itself there, so what comes would stand in full for
+  // that frame before it fades in.
+  const COME = {duration: 120, easing: 'ease-out', fill: 'backwards'};
+  const LEAVE = {duration: 100, easing: 'ease-in', fill: 'both'};
+  // As long as a row may glide at most.
+  const SLIDE = {duration: 200, easing: 'ease-out', fill: 'backwards'};
+  // element -> the fade that runs on it: {animation, leaves, from,
+  // removes, ids, closed, held}.  `leaves` tells a leaving from a
+  // coming, which set out from the opacity `from`; `removes` says
+  // that the element is taken out of the document once it has faded,
+  // and `ids` are the ids it and what is in it go without until then
+  // (mark); `closed` says that the leaving made the element inert,
+  // which it was not before; `held` keeps a hidden element displayed
+  // while it fades (leave).
+  const fades = new WeakMap();
+  // element -> the slide that runs on it: {animation, from}, `from`
+  // being how far down the slide set out.
+  const slides = new WeakMap();
+  // animation -> what is done once it is over (whenOver): the fades
+  // above, and the animations that the page's scripts run themselves
+  // and clear up after.
+  const watched = new Map();
+
+  /**
+   * Whether a change of *el* is shown at once, with no fade: a caller
+   * that would prepare a fade (a picture of what leaves) asks first.
+   *
+   * @param {Element} el The element.
+   * @returns {boolean}
+   */
+  function atOnce(el) {
+    return (
+      typeof el.animate !== 'function' ||
+      document.hidden ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  }
+
+  /**
+   * The opacity *el* is seen at while a fade runs on it; null when
+   * none does.
+   */
+  function seenAt(el) {
+    return fades.has(el) ? window.getComputedStyle(el).opacity : null;
+  }
+
+  /** Wait for the end of *animation* no longer (whenOver). */
+  function forget(animation) {
+    watched.delete(animation);
+    animation.onfinish = null;
+    animation.oncancel = null;
+  }
+
+  /** An animation that is waited for has finished or was cancelled. */
+  function onOver(event) {
+    const over = watched.get(event.target);
+    forget(event.target);
+    over(event.target);
+  }
+
+  /**
+   * Call *over* with *animation* once it is over, however it ends: it
+   * ran to its end, somebody cancelled it, or the page stopped
+   * showing motion, which cancels it first (stopMotion).  For an
+   * animation that a script runs itself and has to clear up after:
+   * `onfinish` alone leaves what the animation needed on the page
+   * for good when the animation does not run to its end.  *over* is
+   * called once, and takes away whatever the animation needed.
+   *
+   * @param {Animation} animation The animation; its `onfinish` and
+   *     `oncancel` are this helper's from now on.
+   * @param {function(Animation)} over What is done when it is over.
+   */
+  function whenOver(animation, over) {
+    watched.set(animation, over);
+    animation.onfinish = onOver;
+    animation.oncancel = onOver;
+  }
+
+  /**
+   * The page shows no motion from now on (it was hidden, or its user
+   * asked for less motion): what is under way ends in this very
+   * step, not when the page is looked at again.  Every animation
+   * that is waited for (whenOver) is cancelled and told over, and
+   * whatever else runs to an end (a glide, a change that the
+   * stylesheet eases) is at that end.
+   */
+  function stopMotion() {
+    if (!atOnce(document.body)) return;
+    for (const animation of Array.from(watched.keys())) {
+      // What was told over before it may have ended this one too.
+      const over = watched.get(animation);
+      if (!over) continue;
+      forget(animation);
+      animation.cancel();
+      over(animation);
+    }
+    for (const animation of document.getAnimations()) {
+      const effect = animation.effect;
+      if (effect && effect.getComputedTiming().endTime !== Infinity)
+        animation.finish();
+    }
+  }
+
+  /**
+   * End the *fade* of *el*, whichever way it ends: nothing of it
+   * stays on the element, and one that was leaving can be reached
+   * again and has its ids.
+   */
+  function end(el, fade) {
+    fades.delete(el);
+    forget(fade.animation);
+    fade.animation.cancel();
+    if (fade.held) fade.held.cancel();
+    if (fade.closed) el.inert = false;
+    if (!fade.removes) return;
+    delete el.dataset.leaving;
+    for (const [named, id] of fade.ids) named.id = id;
+  }
+
+  /** A fade is over (begin): it is out of the document if it removes. */
+  function onFaded(animation) {
+    const el = animation.effect.target;
+    const fade = fades.get(el);
+    if (fade.removes) el.remove();
+    end(el, fade);
+  }
+
+  /**
+   * Run the *fade* of *el*, which has none under way.
+   *
+   * @param {Element} el The element.
+   * @param {Object} fade What is known of the fade but its animation.
+   * @param {Object|Object[]} keyframes What the animation shows.
+   * @param {Object} timing COME or LEAVE.
+   */
+  function begin(el, fade, keyframes, timing) {
+    fade.animation = el.animate(keyframes, timing);
+    whenOver(fade.animation, onFaded);
+    fades.set(el, fade);
+  }
+
+  /**
+   * *el*, which leaves, leaves the document: it is marked
+   * `data-leaving` for as long as its *fade* runs, and neither it nor
+   * anything in it has an id meanwhile, so that a lookup finds what
+   * is in the page and not what is on its way out of it.
+   */
+  function mark(el, fade) {
+    fade.removes = true;
+    el.dataset.leaving = '';
+    fade.ids = [];
+    for (const named of [el, ...el.querySelectorAll('[id]')]) {
+      if (!named.id) continue;
+      fade.ids.push([named, named.id]);
+      named.removeAttribute('id');
+    }
+  }
+
+  /**
+   * Close *el* off for as long as it leaves.
+   *
+   * @param {Element} el The element.
+   * @param {boolean} removes Whether it leaves the document.
+   * @returns {Object} Its fade, to begin.
+   */
+  function closeOff(el, removes) {
+    const fade = {leaves: true, removes: false, closed: !el.inert};
+    el.inert = true;
+    if (removes) mark(el, fade);
+    return fade;
+  }
+
+  /**
+   * Fade *el* in, up to the opacity that is its own, from the opacity
+   * *from*; an element that was leaving stays, and comes back from
+   * the opacity it is seen at.  One that is fading in goes on.
+   */
+  function rise(el, from) {
+    const fade = fades.get(el);
+    if (fade && !fade.leaves) return;
+    const seen = fade ? Number(seenAt(el)) : from;
+    if (fade) end(el, fade);
+    if (atOnce(el)) return;
+    begin(el, {leaves: false, from: seen}, {offset: 0, opacity: seen}, COME);
+  }
+
+  /**
+   * *el* has just been shown or put into the document: it fades in,
+   * up to the opacity that is its own.  An element that was leaving
+   * stays, and comes back from the opacity it is seen at.
+   *
+   * @param {Element} el The element, shown.
+   */
+  function come(el) {
+    rise(el, 0);
+  }
+
+  /**
+   * *el* has been taken off the screen at once, by a caller that
+   * shows what leaves in another way or had shown nothing of it yet:
+   * a fade that runs on it ends, and the element comes anew the next
+   * time it is shown.
+   *
+   * @param {Element} el The element.
+   */
+  function halt(el) {
+    const fade = fades.get(el);
+    if (fade) end(el, fade);
+  }
+
+  /**
+   * *el* has just taken the place of *before*, which the caller has
+   * hidden or removed: the eye sees one thing that stays.  If
+   * *before* was still fading in, *el* fades in from where that fade
+   * had got to (as far as its timing tells: the opacity that is the
+   * element's own is taken as full); else *el* is there at once.
+   *
+   * @param {Element} el The element that came.
+   * @param {Element} before The element whose place it took.
+   */
+  function follow(el, before) {
+    const fade = fades.get(before);
+    if (!fade || fade.leaves) return;
+    // No progress: the fade is over and its end not told yet.
+    const progress = fade.animation.effect.getComputedTiming().progress;
+    end(before, fade);
+    rise(el, progress === null ? 1 : fade.from + (1 - fade.from) * progress);
+  }
+
+  /**
+   * *el* is shown and is to be hidden where it is.  *hide* is the
+   * caller's own way of hiding it and is called with it before this
+   * returns: what the page's scripts read of the element says
+   * "hidden" at once.  Its picture stays for as long as it fades (an
+   * animation holds its `display`; a rule that hides with !important
+   * hides at once), inert meanwhile.  The fade itself animates the
+   * opacity alone: such an animation the browser draws without the
+   * page's thread, so the picture fades while that thread is busy,
+   * where an animation that also set `display` would stand still and
+   * then be gone.
+   *
+   * @param {Element} el The element.
+   * @param {function(Element)} hide Hides the element it is given:
+   *     takes a class off, sets `hidden` or a style.
+   */
+  function leave(el, hide) {
+    const fade = fades.get(el);
+    if ((fade && fade.leaves) || atOnce(el)) {
+      hide(el);
+      return;
+    }
+    const style = window.getComputedStyle(el);
+    const shown = {display: style.display, opacity: style.opacity};
+    if (fade) end(el, fade);
+    hide(el);
+    if (shown.display === 'none' || !el.isConnected) return;
+    const leaving = closeOff(el, false);
+    leaving.held = el.animate(
+      {display: [shown.display, shown.display]},
+      {fill: 'both'},
+    );
+    begin(el, leaving, {opacity: [shown.opacity, 0]}, LEAVE);
+  }
+
+  /**
+   * *el* is to leave the document: it stays in it for as long as it
+   * fades, inert, marked `data-leaving` and with no id on it or in
+   * it, and is removed then.  Called back meanwhile (come), it is
+   * the element it was, ids and all.
+   *
+   * @param {Element} el The element.
+   */
+  function remove(el) {
+    const fade = fades.get(el);
+    if (fade && fade.leaves) {
+      if (!fade.removes) mark(el, fade);
+      return;
+    }
+    const from = seenAt(el);
+    if (fade) end(el, fade);
+    if (atOnce(el) || !el.isConnected) {
+      el.remove();
+      return;
+    }
+    begin(el, closeOff(el, true), {opacity: from ? [from, 0] : [0]}, LEAVE);
+  }
+
+  /** A slide is over (slide), however it ended: nothing of it is kept. */
+  function onSlid(animation) {
+    slides.delete(animation.effect.target);
+  }
+
+  /**
+   * *el* was drawn *by* px further down than it is now (the page was
+   * scrolled, or what stood over it went): it slides from there to
+   * its place.  One element has one slide at most: a slide under way
+   * gives way to the next one, which sets out from where the element
+   * is seen.  Only `translate` is animated, which needs no layout,
+   * and nothing of a slide stays on its element when it is over.
+   *
+   * @param {Element} el The element, laid out where it is to be.
+   * @param {number} by How far down it was drawn, in px (further up
+   *     where negative).
+   * @param {boolean} [across] *by* is how far to the right it was
+   *     drawn (to the left where negative): an element of a row,
+   *     which only ever slides along its row.
+   */
+  function slide(el, by, across) {
+    const under = slides.get(el);
+    let from = by;
+    if (under) {
+      // No progress: the slide is over.
+      const progress = under.animation.effect.getComputedTiming().progress;
+      if (progress !== null) from += under.from * (1 - progress);
+      forget(under.animation);
+      under.animation.cancel();
+      slides.delete(el);
+    }
+    if (!from || atOnce(el)) return;
+    const set = across ? from + 'px 0' : '0 ' + from + 'px';
+    const animation = el.animate({translate: [set, '0 0']}, SLIDE);
+    slides.set(el, {animation: animation, from: from});
+    whenOver(animation, onSlid);
+  }
+
+  // Where nothing is animated (a browser that cannot, the DOM of the
+  // node tests) nothing is ever under way.
+  if (typeof document.getAnimations === 'function') {
+    document.addEventListener('visibilitychange', stopMotion);
+    window
+      .matchMedia('(prefers-reduced-motion: reduce)')
+      .addEventListener('change', stopMotion);
+  }
+
+  return {
+    atOnce: atOnce,
+    come: come,
+    follow: follow,
+    halt: halt,
+    leave: leave,
+    remove: remove,
+    slide: slide,
+    whenOver: whenOver,
+  };
+})();
+// presence:end
+
 (function () {
   // media/transport.js: postMessage sends to the daemon,
   // getState/setState persist in sessionStorage.
@@ -169,6 +551,11 @@
       footer.appendChild(span);
     }
     span.textContent = fmtElapsedMs(ms);
+    // While the model writes into a Thinking panel, its foot is not
+    // drawn and the header's line shows the figure instead (main.css,
+    // `.llm-panel.panel-active`).
+    if (el.classList.contains('llm-panel'))
+      el.dataset.elapsed = span.textContent;
   }
 
   /** Show the time since *el*, a panel stamped with data-start-ms, began. */
@@ -259,10 +646,13 @@
   /**
    * Stop the ticking and pulsing of every active panel under *root*
    * without sealing it.  A bare `status running: false` says the task
-   * is not running but is not a terminal event — a refused submit on a
-   * busy tab broadcasts one too (commands.py, _refuse_run) — so a later
-   * tool_result must still render the panel's true duration
-   * (finalizePanelTime) and a tab switch may revive it
+   * is not running here but is not a terminal event — the daemon
+   * sends one for a submit it refuses on a tab with no live task, and
+   * for a machine whose stream was lost while its task may run on
+   * there (commands.py, _refuse_run) — so a later tool_result must
+   * still render the panel's true duration (finalizePanelTime).  Until
+   * then the panel stands still, also when its tab comes back on
+   * screen: restoreTab revives the panels of a tab that runs only
    * (reviveActivePanelTimes).
    *
    * @param {Element|DocumentFragment|null} root The tab's transcript.
@@ -329,13 +719,16 @@
    *
    * @param {Element|DocumentFragment|null} root The task's transcript:
    *   #output, a hidden tab's fragment or an adjacent-task container.
+   * @returns {boolean} Whether a panel was folded.
    */
   function foldTrajectory(root) {
-    if (!root || !root.children) return;
+    if (!root || !root.children) return false;
     // Nothing reads a message that still waits for the agent.
     root.querySelectorAll('.steer-waiting').forEach(endSteerWaiting);
     const parts = trajectoryParts(root);
-    if (!parts.outside.length) return;
+    if (!parts.outside.length) return false;
+    // A fold that waited (foldTabTrajectory) is done with this one.
+    parts.outside[0].classList.remove('fold-due');
     const panel = trajectoryPanelFor(root, parts);
     const sub = panel.querySelector(':scope > .trajectory-sub');
     for (let i = 0; i < parts.outside.length; i++)
@@ -346,6 +739,7 @@
     // The Task Info line of the task on screen follows its Trajectory
     // panel.
     if (root === O) syncTaskInfo();
+    return true;
   }
 
   /**
@@ -404,10 +798,49 @@
    * screen and its detached fragment when it is hidden; a terminal
    * event for a tab this client no longer has is a no-op.
    *
+   * The transcript on screen folds under a reader who follows its
+   * end, in one step, which the handler of the event shows them as a
+   * move and not as a cut (seenChatRows, settleChatRows).
+   * Under a reader who scrolled up it keeps the shape it had while
+   * the task ran, so that nothing they read moves: its first panel is
+   * marked `fold-due` (foldWaits), and the fold is done once the
+   * transcript has left the screen (foldDueTrajectory), or by the
+   * replay that builds it anew.
+   *
    * @param {string|undefined} evTabId The terminal event's tab id.
    */
   function foldTabTrajectory(evTabId) {
-    foldTrajectory(tabTranscript(evTabId));
+    const root = tabTranscript(evTabId);
+    if (root !== O) {
+      foldTrajectory(root);
+    } else if (!userScrollLock) {
+      foldTrajectory(O);
+    } else {
+      const first = trajectoryParts(O).outside[0];
+      if (first) first.classList.add('fold-due');
+    }
+  }
+
+  /**
+   * Whether the fold of the transcript on screen waits for it to
+   * leave the screen (foldTabTrajectory).  The lines that a finished
+   * task has after its Task Info line wait with it (syncTaskInfo):
+   * they would come in above the reader.
+   *
+   * @returns {boolean}
+   */
+  function foldWaits() {
+    return !!O.querySelector(':scope > .fold-due');
+  }
+
+  /**
+   * Fold the transcript *root*, which has left the screen, if the
+   * fold of its finished task waited for that (foldTabTrajectory).
+   *
+   * @param {DocumentFragment} root The parked transcript of a tab.
+   */
+  function foldDueTrajectory(root) {
+    if (root.querySelector('.fold-due')) foldTrajectory(root);
   }
   // trajectory-coverage:end
 
@@ -556,9 +989,11 @@
    * @param {Event} e The click.
    */
   function toggleTaskInfo(e) {
+    const seen = seenFold(e.currentTarget.parentNode);
     flipChatLine(e);
     syncMetaInfoPolling();
     settleTaskInfo();
+    settleFold(seen);
   }
 
   /**
@@ -594,7 +1029,8 @@
    * on screen after *anchor*, or at the head of *anchor* where that
    * is the welcome page of a chat with no task yet; with none, take
    * it off (parkTaskInfo).  A line that was away comes as the reader
-   * left it in this transcript (taskInfoOpened).
+   * left it in this transcript (taskInfoOpened), and fades in where
+   * a picture of it is still seen to go (onTaskInfoBack).
    *
    * @param {?Element} anchor The element the line follows, the
    *   welcome page it heads, or null.
@@ -604,14 +1040,15 @@
       parkTaskInfo();
       return;
     }
-    if (taskInfoLine.parentNode === taskInfoHome)
-      setChatLineOpen(taskInfoLine, taskInfoOpened);
+    const away = taskInfoLine.parentNode === taskInfoHome;
+    if (away) setChatLineOpen(taskInfoLine, taskInfoOpened);
     if (anchor === welcome) {
       if (anchor.firstElementChild !== taskInfoLine)
         moveTaskInfo(anchor, anchor.firstChild);
     } else if (anchor.nextElementSibling !== taskInfoLine) {
       moveTaskInfo(anchor.parentNode, anchor.nextSibling);
     }
+    if (away) onTaskInfoBack();
   }
 
   /**
@@ -713,13 +1150,42 @@
   function hideWelcome() {
     leaveWelcome();
     welcome.style.display = 'none';
+    // The height it was held at for its leave (holdWelcome).
+    welcome.style.removeProperty('max-height');
+  }
+
+  /**
+   * Whether the transcript on screen is the bare text of a chat that
+   * was just opened from the Chats list, its transcript asked for
+   * (requestReplay) and not in yet.  The lines of the chat wait for
+   * it (openHistoryTask) and come with it (replayTaskEvents), after
+   * its Trajectory panel: stood under the text meanwhile, as the
+   * daemon's word on the tab's state would have them (syncTaskInfo),
+   * they would move down a row a moment later.
+   *
+   * @param {Element} anchor What the Task Info line would follow
+   *   (taskInfoAnchor).
+   * @returns {boolean}
+   */
+  function transcriptAwaited(anchor) {
+    const tab = getTab(activeTabId);
+    return (
+      !!tab &&
+      !!tab.replayRequested &&
+      anchor.classList.contains('task-panel') &&
+      !O.querySelector(
+        ':scope > :not(.task-panel):not(.chat-line):not(#welcome)',
+      )
+    );
   }
 
   /**
    * Stand the Task Info line of the tab's own task where the
    * transcript on screen has it outside compact mode's view, which
    * places the line itself (placeCompactCard): after the task's
-   * Trajectory panel or its text (taskInfoAnchor).  A chat with no
+   * Trajectory panel or its text (taskInfoAnchor).  Under the bare
+   * text of a chat whose transcript is on its way the lines stay as
+   * they are (transcriptAwaited).  A chat with no
    * task yet has it at the head of its welcome page (shownWelcome):
    * its rows say what the chat's next task would run under, and its
    * Max budget row takes that task's budget (renderMetaBudget).  A
@@ -727,19 +1193,23 @@
    * as it shows no Live card (syncCompactMode).  After the line of a
    * task that is over stand the Timeline line and the Artifacts line
    * (placeTaskLines); a task that runs has them in compact mode's
-   * view alone.
+   * view alone, and so has one that ended under a reader who had
+   * scrolled up, until its panels fold (foldWaits).
    *
    * @param {boolean=} running Whether the task of the transcript on
    *   screen runs: the page's flag, but for a tab that is being put
-   *   on screen (restoreTab), which the flag does not describe yet.
+   *   on screen (restoreTab), which the flag does not describe yet,
+   *   and for a task whose result ended compact mode's view of it
+   *   (compactAnswered): its lines are those of a task that is over.
    */
-  function syncTaskInfo(running = isRunning) {
+  function syncTaskInfo(running = isRunning && !compactAnswered()) {
     if (O.classList.contains('compact-mode')) return;
     const anchor = document.body.classList.contains('content-tab-open')
       ? null
       : taskInfoAnchor(O) || shownWelcome();
+    if (anchor && anchor !== welcome && transcriptAwaited(anchor)) return;
     placeTaskInfo(anchor);
-    if (anchor && anchor !== welcome && !running) {
+    if (anchor && anchor !== welcome && !running && !foldWaits()) {
       placeTaskLines();
     } else {
       dropCompactTimeline();
@@ -797,10 +1267,12 @@
    * @param {Event} e The click.
    */
   function toggleNeighbourInfo(e) {
+    const seen = seenFold(e.currentTarget.parentNode);
     const line = flipChatLine(e);
     const body = line.lastElementChild;
     if (!body.firstChild) body.appendChild(neighbourInfoList(line.parentNode));
     settleTaskInfo();
+    settleFold(seen);
   }
 
   /**
@@ -1020,6 +1492,9 @@
     if (!compactArtifacts.isConnected) {
       setChatLineOpen(compactArtifacts, compactArtifactsOpened);
       compactTimeline.after(compactArtifacts);
+      // As the Timeline line does (placeCompactTimeline).
+      if (O.classList.contains('compact-mode'))
+        window.KissPresence.come(compactArtifacts);
     }
     const open = !compactArtifacts.classList.contains('collapsed');
     showArtifacts(open ? pictures : []);
@@ -1040,9 +1515,11 @@
    * @param {Event} e The click.
    */
   function toggleCompactArtifacts(e) {
+    const seen = seenFold(e.currentTarget.parentNode);
     flipChatLine(e);
     syncCompactArtifacts();
     followChatEnd();
+    settleFold(seen);
   }
 
   /**
@@ -1062,6 +1539,231 @@
     delete compactArtifacts.lastElementChild.dataset.note;
   }
   // chatlines-coverage:end
+
+  // welcomestarters-coverage:start
+  // The timer that ends the leave of the welcome page that is under
+  // way (sendWelcomeOff); 0 when none is.
+  let welcomeLeaveTimer = 0;
+  // The animation whose end that leave waits for once its time is
+  // over (onWelcomeLeaveDue); null when it waits for none.
+  let welcomeLeaveFade = null;
+  // The picture of the Task Info line that goes with that page
+  // (standWelcomeLine); null when the page has none.
+  let welcomeLeaveLine = null;
+  // Whether the Task Info line has still to fade in where it stands
+  // next (onTaskInfoBack): its picture set out with that page and
+  // the line has stood nowhere since.
+  let taskInfoComes = false;
+
+  /**
+   * The welcome page gives way to the first task of its chat: it is
+   * hidden (hideWelcome), and is seen to go.  For the time the
+   * stylesheet takes to send it off (main.css, #welcome.leaving: the
+   * length of its animation; none where nothing moves, and the page
+   * is gone at once) it lies over the transcript that takes its
+   * place, fixed where it stood.  It leaves #output for that, whose
+   * children are the transcript's alone and which the task's `clear`
+   * empties a moment later, and its inline display stays `none`,
+   * which is what the page goes by: the stylesheet shows it while it
+   * leaves.  The Task Info line that headed it has left (leaveWelcome)
+   * and a picture of it goes with the page in its place
+   * (standWelcomeLine).  The page keeps the rows it was laid out in:
+   * some go by what the chat column sets (--corner-room, main.css),
+   * which the page leaves, and what is seen to go would hop first.
+   * For as long as it leaves it is a picture and no more: no key, no
+   * press and no screen reader reaches a starter of it (inert), and
+   * the page's scripts can tell (`data-leaving`).  It keeps its ids:
+   * it is the page's one welcome page, hidden and not replaced, and
+   * the stylesheet draws it by them.  The leave is over when its
+   * animation is, however that ends (watchWelcomeLeave), and with
+   * its time where no animation is seen to run.
+   */
+  function sendWelcomeOff() {
+    if (!shownWelcome()) {
+      hideWelcome();
+      return;
+    }
+    const box = welcome.getBoundingClientRect();
+    const rows = window.getComputedStyle(welcome).gridTemplateRows;
+    const scrolled = standWelcomeLine();
+    hideWelcome();
+    welcome.classList.add('leaving');
+    const seconds = parseFloat(
+      window.getComputedStyle(welcome).animationDuration,
+    );
+    if (!(seconds > 0)) {
+      welcome.classList.remove('leaving');
+      dropWelcomeLine();
+      return;
+    }
+    welcome.style.position = 'fixed';
+    welcome.style.left = box.left + 'px';
+    welcome.style.top = box.top + 'px';
+    welcome.style.width = box.width + 'px';
+    welcome.style.height = box.height + 'px';
+    welcome.style.gridTemplateRows = rows;
+    welcome.inert = true;
+    welcome.dataset.leaving = '';
+    document.body.appendChild(welcome);
+    scrollPictures(scrolled);
+    welcomeLeaveTimer = setTimeout(onWelcomeLeaveDue, seconds * 1000);
+    watchWelcomeLeave();
+  }
+
+  /**
+   * End the leave of the welcome page, if one is under way: the page
+   * is out of the document, where the `clear` of a task leaves it,
+   * can be reached again where it is shown next, and is laid out by
+   * the stylesheet alone again.
+   */
+  function endWelcomeLeave() {
+    if (!welcomeLeaveTimer) return;
+    clearTimeout(welcomeLeaveTimer);
+    welcomeLeaveTimer = 0;
+    welcomeLeaveFade = null;
+    welcome.inert = false;
+    delete welcome.dataset.leaving;
+    welcome.classList.remove('leaving');
+    for (const set of [
+      'position',
+      'left',
+      'top',
+      'width',
+      'height',
+      'grid-template-rows',
+    ]) {
+      welcome.style.removeProperty(set);
+    }
+    welcome.remove();
+    dropWelcomeLine();
+  }
+  // welcomestarters-coverage:end
+
+  /**
+   * The welcome page is about to leave (sendWelcomeOff) with the Task
+   * Info line at its head.  The line itself leaves it at once
+   * (leaveWelcome) and stands in the transcript that comes only with
+   * the task's `clear`, which is another message of the server: a
+   * frame drawn between the two would show the page without its
+   * line.  So a picture of the line (pictureOf) takes its place in
+   * the page and goes with it, closed to the keyboard and to a
+   * screen reader, until the page has left (dropWelcomeLine).
+   * (This and the two that follow are not under the coverage fences
+   * of their callers: jsdom draws no picture and runs no animation.)
+   *
+   * @returns {Array<{el: Element, top: number, left: number}>} The
+   *   parts of the picture that the line's reader had scrolled (a
+   *   long amount in the Max budget row's box), to be scrolled as
+   *   far once the page is laid out where it leaves (scrollPictures).
+   */
+  function standWelcomeLine() {
+    const scrolled = [];
+    if (taskInfoLine.parentNode !== welcome) return scrolled;
+    welcomeLeaveLine = pictureOf(taskInfoLine, scrolled);
+    welcomeLeaveLine.inert = true;
+    taskInfoLine.before(welcomeLeaveLine);
+    taskInfoComes = true;
+    return scrolled;
+  }
+
+  /**
+   * Take the picture of the Task Info line out of the welcome page,
+   * if the page has one (standWelcomeLine): the page has left, or is
+   * not seen to go.
+   */
+  function dropWelcomeLine() {
+    if (welcomeLeaveLine) welcomeLeaveLine.remove();
+    welcomeLeaveLine = null;
+    taskInfoComes = false;
+  }
+
+  /**
+   * The Task Info line, which was away, stands in a transcript again
+   * (placeTaskInfo).  The first time it does while its picture is
+   * still seen to go with the welcome page it headed
+   * (standWelcomeLine) the line fades in: its reader sees it leave
+   * one place and come to the other, not jump.  It fades in once: a
+   * transcript that is laid out again meanwhile (a replay) stands
+   * the line again, where its reader has just seen it come.
+   */
+  function onTaskInfoBack() {
+    if (!taskInfoComes) return;
+    taskInfoComes = false;
+    window.KissPresence.come(taskInfoLine);
+  }
+
+  /**
+   * Whether *animation* is the stylesheet's that sends the welcome
+   * page off (main.css, welcome-leave).
+   */
+  function isWelcomeLeave(animation) {
+    return animation.animationName === 'welcome-leave';
+  }
+
+  /**
+   * The welcome page has begun to leave (sendWelcomeOff): its leave
+   * is over when the stylesheet's animation is, however that ends
+   * (KissPresence.whenOver): it ran to its end, somebody cancelled
+   * it, or the page stopped showing motion.  A page whose animation
+   * has ended is not left lying over the transcript for the rest of
+   * the time it was given.
+   * (Not under the coverage fence above, nor are the next three:
+   * jsdom runs no animation.)
+   */
+  function watchWelcomeLeave() {
+    if (!welcome.getAnimations) return;
+    const fade = welcome.getAnimations().find(isWelcomeLeave);
+    if (!fade) return;
+    welcomeLeaveFade = fade;
+    window.KissPresence.whenOver(fade, onWelcomeLeaveOver);
+  }
+
+  /**
+   * The time the stylesheet takes to send the welcome page off is
+   * over.  Its animation runs by the clock of the frames, and a busy
+   * page draws the first of them late: an animation that still runs
+   * ends the leave itself (watchWelcomeLeave), so that the page is
+   * not taken away part of the way.  Where none is seen to run, and
+   * on a hidden page, which draws no frame and whose animation
+   * stands still, the leave ends with its time.
+   */
+  function onWelcomeLeaveDue() {
+    const fade = welcomeLeaveFade;
+    if (fade && fade.playState === 'running' && !document.hidden) return;
+    endWelcomeLeave();
+  }
+
+  /**
+   * The animation that sends the welcome page off (watchWelcomeLeave)
+   * is over: so is that leave, unless it was ended meanwhile (the
+   * page came back) and this is the last word of an animation that
+   * went with it.
+   *
+   * @param {Animation} fade The animation.
+   */
+  function onWelcomeLeaveOver(fade) {
+    if (fade === welcomeLeaveFade) endWelcomeLeave();
+  }
+
+  /**
+   * The prompt of a chat's first task is about to leave the composer
+   * (sendMessage), which loses the lines that prompt took.  The
+   * welcome page on screen is laid out in the room over the composer
+   * and stays until the daemon's echo of the task sends it off
+   * (sendWelcomeOff): grown into the room the composer gives up, all
+   * it shows would move down in one frame, and it would be seen to
+   * go from where its reader never had it.  So the page grows no
+   * higher than it is, until it is hidden (hideWelcome; sendWelcomeOff
+   * has measured it by then) or shown anew (showWelcomeScreen); in
+   * less room it is laid out as ever.  A page that has no box (a
+   * file is shown in the transcript's place) is not seen to go, and
+   * is left as it is.
+   * (Not under a coverage fence: jsdom lays nothing out.)
+   */
+  function holdWelcome() {
+    const height = shownWelcome() ? welcome.getBoundingClientRect().height : 0;
+    if (height) welcome.style.maxHeight = height + 'px';
+  }
 
   // @@singularity:discovery-graph@@
   // compactmode-coverage:start
@@ -1114,8 +1816,10 @@
   // off (the choice is kept for this browser and all its windows).
   // With the mode off a complex task (one the pre-run classifier did
   // not call simple, by its `task_settings`) goes into the mode when
-  // its first progress report arrives.  The menu line shows the mode
-  // of the task on screen and turns it on and off.
+  // its first progress report arrives, unless the reader turned the
+  // mode off in the task's chat tab, before the task or while it
+  // runs.  The menu line shows the mode of the task on screen and
+  // turns it on and off.
   const COMPACT_MODE_KEY = 'kissCompactMode';
   // What the Live card says until the task's first progress report.
   const COMPACT_NO_REPORT =
@@ -1134,7 +1838,8 @@
   // (syncCompactMode): the mode tasks start in (compactStart), until
   // the menu line or the task's first progress report gives the tab
   // one of its own (its `compactOwn`, which the next task to start in
-  // the tab drops).
+  // the tab drops, unless the menu line turned the mode off there and
+  // tasks still start without it: the `clear` event).
   let compactMode = compactStart();
   // Whether the task update on hand is being renewed (renderTaskUpdate):
   // the card's refresh button turns meanwhile.
@@ -1145,12 +1850,15 @@
   // The progress report of the last task update: sanitized markup, ''
   // while there is none (renderTaskUpdate).
   let compactReport = '';
-  // The report and the chips the card shows now (paintCompactCard).
-  let compactShown = '';
+  // The chips the card shows now (paintCompactCard).
   let compactChips = '';
   // The panels the view made one line, in the transcript on screen
   // (compactSweep): the only ones marked `compact-line`.
   let compactLines = [];
+  // The lines the view showed under the Live card after its last
+  // sweep (compactSweep): its Trajectory line, if it stood, and its
+  // rows, the only panels marked `compact-row`.
+  let compactStood = [];
   // Whether the reader had the Trajectory line of the transcript on
   // screen open when the view's own panel went (compactDropPanel).
   // It is the transcript's, whatever becomes of its events meanwhile:
@@ -1175,8 +1883,11 @@
   let compactTimelineOpened = false;
   // The task whose chart the open Timeline line asks for, at once and
   // then every COMPACT_TIMELINE_MS (syncCompactTimeline): '' while the
-  // line is folded or away, and while its task has no id yet.
+  // line is folded or away, and while its task has no id yet.  A task
+  // id names a task of one machine: the machine the line asks is the
+  // tab's (compactTimelineMachine, '' for this one).
   let compactTimelineTask = '';
+  let compactTimelineMachine = '';
   let compactTimelineTimer = null;
   // Counts the charts asked for: an answer carries the count of its
   // request.
@@ -1245,6 +1956,20 @@
   }
 
   /**
+   * The chat tab on screen has another mode as its own (the menu
+   * line's word, the first progress report of its task): the page
+   * follows (syncCompactMode), and a transcript that takes the mode's
+   * view or loses it while its task runs is shown doing so as a
+   * move, not as a cut (settleChatRows): the Live card and the lines
+   * of the view fade out where they stood, the rows glide.
+   */
+  function switchCompactView() {
+    const seen = seenChatRows();
+    syncCompactMode();
+    settleChatRows(seen);
+  }
+
+  /**
    * Turn compact mode on or off, as the menu line last did (here or
    * in another window of the browser): the tasks that start from now
    * start so, and the task of the chat tab on screen has the mode as
@@ -1256,7 +1981,7 @@
     compactStored = on;
     const tab = compactTab();
     if (tab) tab.compactOwn = on;
-    syncCompactMode();
+    switchCompactView();
   }
 
   /** The menu line: turn the mode on, or off again, and keep the choice. */
@@ -1304,7 +2029,7 @@
   function compactOnReport() {
     if (!compactReport || !compactSwitchDue()) return;
     compactTab().compactOwn = true;
-    syncCompactMode();
+    switchCompactView();
   }
 
   renderCompactSetting();
@@ -1450,6 +2175,41 @@
   }
 
   /**
+   * The lines compact mode's view shows under the Live card are
+   * *lines* now: its Trajectory line, if it stands, and its rows
+   * (compactStood has the ones before).  A line that came where one
+   * left takes that one's place in the same frame, the first that
+   * came the place of the first that left: the line stays and its
+   * text changes, so the style sheet gives these lines no entrance of
+   * a new panel, under which the place would stand empty for a frame
+   * at every event, and a line that takes the place of one that was
+   * still fading in goes on with its fade (KissPresence.follow).
+   * Where more lines came than left, the last of them came where none
+   * stood, and fade in: the first row of a task, the row under the
+   * Trajectory line that the first folded event brought, a warning
+   * under the Thinking line.  Under an open Trajectory line no row
+   * leaves its place (it reads on there, folded): every new line
+   * fades in.
+   *
+   * @param {Array<Element>} lines The lines of this sweep, in order.
+   * @param {boolean} open Whether the Trajectory line stands open.
+   */
+  function compactLinesCome(lines, open) {
+    // The lines that left their place, in order.
+    const left = [];
+    if (!open)
+      for (const line of compactStood)
+        if (lines.indexOf(line) < 0) left.push(line);
+    let taken = 0;
+    for (const line of lines) {
+      if (compactStood.indexOf(line) >= 0) continue;
+      if (taken < left.length) window.KissPresence.follow(line, left[taken++]);
+      else window.KissPresence.come(line);
+    }
+    compactStood = lines;
+  }
+
+  /**
    * Whether the Trajectory panel *panel* holds events of its own: the
    * ones folded into it, or the ones the daemon still holds for it (a
    * lazily loaded task's).
@@ -1499,7 +2259,8 @@
    * anew from the transcript as it is.  Each event panel is one of
    * three things.  Kept: shown as it is (compactKeeps); the answer to
    * the reader's last `/ask` is one, marked `compact-answer`, which
-   * the style sheet shows before the Live card.  A row: shown as its one
+   * the style sheet shows before the Live card.  A row, marked
+   * `compact-row`: shown as its one
    * line; the current event is one (the last panel, messages that
    * wait for the agent, what a `summary` call left behind it and the
    * `/ask` answers aside), and so is the Thinking panel the model
@@ -1560,6 +2321,7 @@
             p.classList.contains('panel-active')));
       p.classList.toggle('compact-folded', !kept && !row);
       p.classList.toggle('compact-answer', p === answer);
+      p.classList.toggle('compact-row', row);
       if (row) rows.push(p);
       else if (!kept) folded.push(i);
     }
@@ -1613,10 +2375,9 @@
         compactEmpty(outside, folded);
       collapsePreview(panel);
     }
-    O.classList.toggle(
-      'compact-open',
-      !!panel && !panel.classList.contains('collapsed'),
-    );
+    const open = !!panel && !panel.classList.contains('collapsed');
+    O.classList.toggle('compact-open', open);
+    compactLinesCome(panel ? [panel].concat(rows) : rows, open);
     return panel || outside[0] || null;
   }
 
@@ -1723,6 +2484,7 @@
         continue;
       panels[i] = gonePanelOf(p);
       p.replaceWith(panels[i]);
+      forgetFileLinksIn(p);
     }
   }
 
@@ -1920,7 +2682,7 @@
     refresh.disabled = compactUpdating;
     refresh.classList.toggle('spinning', compactUpdating);
     const now = Date.now();
-    const eta = metaEta ? metaEta.at : 0;
+    const eta = metaEta ? agedEta(metaEta, now).at : 0;
     let when = 'Running for ' + compactSpan(now - t0);
     if (eta > now) when += ' \u00b7 about ' + compactSpan(eta - now) + ' left';
     const whenEl = compactCard.querySelector('.compact-live-when');
@@ -1949,15 +2711,6 @@
       compactChips = chips;
       compactCard.querySelector('.compact-live-chips').innerHTML = chips;
     }
-    if (compactShown !== compactReport) {
-      compactShown = compactReport;
-      const report = compactCard.querySelector('.compact-live-report');
-      report.innerHTML = compactReport || COMPACT_NO_REPORT;
-      // The report's pictures are files of the polled task's work dir.
-      loadInlineImages(report, undefined, metaInfoTabId);
-      // A report of another height moved the transcript's end.
-      followChatEnd();
-    }
   }
 
   /**
@@ -1979,9 +2732,11 @@
    * @param {Event} e The click.
    */
   function toggleCompactTimeline(e) {
+    const seen = seenFold(e.currentTarget.parentNode);
     flipChatLine(e);
     syncCompactTimeline();
     followChatEnd();
+    settleFold(seen);
   }
 
   /** Say *text* in the Timeline line, in place of a chart. */
@@ -2011,7 +2766,7 @@
           taskId: compactTimelineTask,
           token: 'timeline-' + ++compactTimelineSeq,
         },
-        tabBoundMachine(activeTabId),
+        compactTimelineMachine,
       ),
     );
   }
@@ -2073,21 +2828,26 @@
    * content tab shown in the chat's place), and in place of another
    * task's it says that the chart is loading.  Called whenever the
    * line is stood, dropped, opened or folded, which is on every event
-   * of the running task: it does something only when the task the
-   * line shows has changed.
+   * of the running task, and when the tab on screen is bound to
+   * another machine: it does something only when the task the line
+   * shows, or its machine, has changed.
    */
   function syncCompactTimeline() {
     const open =
       compactTimeline.isConnected &&
       !compactTimeline.classList.contains('collapsed');
     const taskId = open ? taskIdStr(currentTaskId) : '';
+    const machine = taskId ? tabBoundMachine(activeTabId) : '';
     const body = compactTimeline.lastElementChild;
-    if (open && body.dataset.task !== taskId) {
-      body.dataset.task = taskId;
+    const owner = JSON.stringify([machine, taskId]);
+    if (open && body.dataset.task !== owner) {
+      body.dataset.task = owner;
       setCompactTimelineNote('Loading\u2026');
     }
-    if (taskId === compactTimelineTask) return;
+    if (taskId === compactTimelineTask && machine === compactTimelineMachine)
+      return;
     compactTimelineTask = taskId;
+    compactTimelineMachine = machine;
     // An answer still on its way is for the task shown before.
     compactTimelineShown = compactTimelineSeq;
     compactTimelineFinal = false;
@@ -2103,15 +2863,19 @@
   /**
    * Stand the Timeline line in the transcript on screen after
    * *anchor*.  A line that was away comes as the reader left it in
-   * this transcript (compactTimelineOpened).
+   * this transcript (compactTimelineOpened); in the view of a running
+   * task it fades in (after a task that is over the line is stood
+   * again, where its reader saw it a moment ago: syncTaskInfo).
    *
    * @param {Element} anchor The element the line follows.
    */
   function placeCompactTimeline(anchor) {
-    if (!compactTimeline.isConnected)
-      setChatLineOpen(compactTimeline, compactTimelineOpened);
+    const came = !compactTimeline.isConnected;
+    if (came) setChatLineOpen(compactTimeline, compactTimelineOpened);
     if (anchor.nextElementSibling !== compactTimeline)
       anchor.after(compactTimeline);
+    if (came && O.classList.contains('compact-mode'))
+      window.KissPresence.come(compactTimeline);
     syncCompactTimeline();
   }
 
@@ -2144,7 +2908,12 @@
    * amount (onMetaBudgetBlur).  A transcript without its task's text
    * (a task the page caught running, of which it saw no `clear`) has
    * them before *first*, or none of them while it has no event
-   * either (parkTaskInfo).
+   * either (parkTaskInfo).  A chat that still shows its welcome page
+   * (its first task is sent and the server has not answered) keeps
+   * the Task Info line at the head of that page until the page
+   * leaves (sendWelcomeOff): taken off here, the line was gone for
+   * the frames in between, and what stood under it closed up.  A
+   * card that was away fades in.
    *
    * @param {?Element} first The first of the task's events on the
    *   page (compactSweep), or null.
@@ -2154,7 +2923,7 @@
     if (text) {
       placeTaskInfo(text);
     } else if (!first) {
-      parkTaskInfo();
+      if (!shownWelcome()) parkTaskInfo();
       compactCard.remove();
       return;
     } else if (compactCard.nextElementSibling !== first) {
@@ -2165,7 +2934,9 @@
       moveTaskInfo(O, first);
     }
     const last = placeTaskLines();
+    const came = !compactCard.isConnected;
     if (last.nextElementSibling !== compactCard) last.after(compactCard);
+    if (came) window.KissPresence.come(compactCard);
     paintCompactCard();
   }
 
@@ -2185,11 +2956,18 @@
     O.classList.remove('compact-mode', 'compact-open');
     compactReopen([]);
     compactLines = [];
+    compactStood = [];
     // A `summary` call's digest may hold panels marked before it took
     // them: every mark in the transcript goes.
-    const marked = O.querySelectorAll('.compact-folded, .compact-answer');
+    const marked = O.querySelectorAll(
+      '.compact-folded, .compact-answer, .compact-row',
+    );
     for (let i = 0; i < marked.length; i++)
-      marked[i].classList.remove('compact-folded', 'compact-answer');
+      marked[i].classList.remove(
+        'compact-folded',
+        'compact-answer',
+        'compact-row',
+      );
     const panel = O.querySelector('.compact-trajectory');
     if (panel) {
       panel.classList.remove('compact-trajectory');
@@ -2219,11 +2997,52 @@
   }
 
   /**
+   * Whether compact mode is on and the transcript on screen holds the
+   * result of its task.  The result is the task's last word, and the
+   * view of a running task ends with it (syncCompactMode,
+   * compactViewEnding): the end of the task follows within
+   * milliseconds or, where the daemon has work left, seconds, and a
+   * view that ended only then stood beside the result meanwhile, in
+   * a transcript taller by the card that was scrolled to its end and
+   * back a frame later.  The result of a session that ended for the
+   * task to continue (`.rc-continue`) is one of the task's events.
+   *
+   * @param {boolean} [on] Whether the mode is on: the page's flag,
+   *   but for a tab that is being put on screen (restoreTab), which
+   *   the flag does not describe yet.
+   * @returns {boolean}
+   */
+  function compactAnswered(on = compactMode) {
+    return on && !!O.querySelector(':scope > .rc:not(.rc-continue)');
+  }
+
+  /**
+   * Whether the event *ev*, about to be rendered into *target*, ends
+   * compact mode's view of the transcript on screen: it is the result
+   * of the task (compactAnswered).  The end of the view changes the
+   * transcript as the end of the task does, and is shown the same way
+   * (processOutputEvent, finishTabTask).
+   *
+   * @param {object} ev The event.
+   * @param {Element|DocumentFragment} target Where it is rendered.
+   * @returns {boolean}
+   */
+  function compactViewEnding(ev, target) {
+    return (
+      ev.type === 'result' &&
+      !ev.is_continue &&
+      target === O &&
+      O.classList.contains('compact-mode')
+    );
+  }
+
+  /**
    * Bring the page in line with compact mode.  The mode is that of
    * the chat tab on screen: its own (`compactOwn`: the menu line's or
    * the first progress report's word for its task), else the one
    * tasks start in (compactStart); the menu line says it.  While the
-   * tab's task runs with the mode on, the transcript on screen shows
+   * tab's task runs with the mode on and has not given its result
+   * (compactAnswered), the transcript on screen shows
    * the mode's view (compactSweep) with the lines of the chat and
    * the Live card after its task's text; otherwise the view comes off
    * (compactOff) and the lines of the chat stand where a transcript
@@ -2241,9 +3060,12 @@
       compactMode = on;
       renderCompactSetting();
     }
-    // Whether the transcript on screen is that of a task that runs.
+    // Whether the transcript on screen is that of a task that runs
+    // and whose view the mode has not ended.
     const running =
-      isRunning && !document.body.classList.contains('content-tab-open');
+      isRunning &&
+      !document.body.classList.contains('content-tab-open') &&
+      !compactAnswered();
     if (compactMode && running) {
       O.classList.add('compact-mode');
       placeCompactCard(compactSweep());
@@ -2401,6 +3223,24 @@
   );
 
   /**
+   * *raw* rendered by marked and sanitized, or null without marked or
+   * when marked cannot parse it (megabytes of text, or thousands of
+   * nested quotes, overflow its stack): every caller then shows the
+   * text as it is, so one message cannot throw out of the event handler.
+   *
+   * @param {string} raw The Markdown source.
+   * @returns {string|null} Sanitized markup, or null.
+   */
+  function renderedMarkdown(raw) {
+    if (typeof marked === 'undefined') return null;
+    try {
+      return kissSanitize(marked.parse(raw));
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  /**
    * Normalize a result summary for HTML rendering.
    *
    * New finish() results are already HTML. Persisted events from before the
@@ -2418,7 +3258,8 @@
     ) {
       return text;
     }
-    if (typeof marked !== 'undefined') return marked.parse(text);
+    const html = renderedMarkdown(text);
+    if (html !== null) return html;
     return '<p>' + esc(text).replace(/\n/g, '<br>') + '</p>';
   }
 
@@ -2484,10 +3325,75 @@
     return null;
   }
 
+  /**
+   * Where each notice of *stack* is drawn: [notice, top] pairs.
+   *
+   * @param {Element} stack The notices' container.
+   * @returns {Array<[Element, number]>}
+   */
+  function noticeTops(stack) {
+    const tops = [];
+    for (const toast of stack.children)
+      tops.push([toast, toast.getBoundingClientRect().top]);
+    return tops;
+  }
+
+  /**
+   * The notices have another place since *tops* was noted
+   * (noticeTops): each glides there from where it was drawn
+   * (KissPresence.slide), not in one frame.
+   *
+   * @param {Array<[Element, number]>} tops What noticeTops returned.
+   */
+  function glideNotices(tops) {
+    for (const [toast, top] of tops)
+      window.KissPresence.slide(toast, top - toast.getBoundingClientRect().top);
+  }
+
+  /**
+   * Notification *id* goes: its user or its time closed it, the
+   * daemon took it back, or it speaks of what its user has just left.
+   * From this task on it takes no press and no focus, and what is
+   * under it does (KissPresence.remove closes it off and marks it
+   * `data-leaving`); only its picture fades, where anything fades.
+   * It gives its room up at once (the stylesheet lays a notice with
+   * that mark out over the notices, at its place in the row) and
+   * the other notices glide to their places: left in its row for
+   * its fade, it would let them go there in one frame when the fade
+   * is over.  Its place is the row's, not where it is drawn: on its
+   * way in it is drawn beside that place (kiss-notification-in) and
+   * goes on from there.  Nothing is set on the notice itself: out
+   * of the page, it keeps nothing of the place it left from.
+   *
+   * @param {*} id The notification id.
+   */
   function removeNotification(id) {
     clearNotificationTimer(id);
     const toast = findNotification(document, id);
-    if (toast && toast.parentNode) toast.parentNode.removeChild(toast);
+    if (!toast || 'leaving' in toast.dataset) return;
+    // A notice that holds the focus loses it as it is closed off, or
+    // taken out in this step where no motion is wanted, before it
+    // carries a mark: the loss arms no timer for it
+    // (scheduleNotificationDismiss).
+    toast.kissNotificationState.gone = true;
+    const tops = noticeTops(toast.parentNode);
+    window.KissPresence.remove(toast);
+    glideNotices(tops);
+  }
+
+  /**
+   * The notice *toast*, which was on its way out
+   * (removeNotification), is the one notice again: it is back in
+   * its row, from the opacity it is seen at (KissPresence.come,
+   * which takes its mark off), and the others glide to make room
+   * for it.
+   *
+   * @param {Element} toast The notice.
+   */
+  function takeNotificationBack(toast) {
+    const tops = noticeTops(toast.parentNode);
+    window.KissPresence.come(toast);
+    glideNotices(tops);
   }
 
   /**
@@ -2499,7 +3405,10 @@
     const state = toast.kissNotificationState;
     const id = state.id;
     clearNotificationTimer(id);
-    if (state.sticky) return;
+    // A notice that leaves is gone (removeNotification; one that is
+    // taken back is shown anew, with a new state): the focus or the
+    // pointer it loses on its way out arms nothing.
+    if (state.sticky || state.gone) return;
     if (toast.kissPointerInside || toast.contains(document.activeElement))
       return;
     // Errors never reach here: showNotification makes them sticky.
@@ -2525,6 +3434,11 @@
     const sticky =
       severity === 'error' ||
       (ev.sticky !== false && (!!ev.sticky || actions.length > 0));
+    // A notice that comes takes room over the ones that are there,
+    // and one that is drawn anew may take more or less than it had:
+    // where the notices are drawn now is where they set out from
+    // once it has its room (glideNotices, below).
+    const tops = noticeTops(container);
     if (!toast) {
       toast = document.createElement('article');
       toast.className = 'kiss-notification';
@@ -2547,6 +3461,8 @@
       toast.addEventListener('focusout', () =>
         scheduleNotificationDismiss(toast),
       );
+    } else if ('leaving' in toast.dataset) {
+      takeNotificationBack(toast);
     }
     toast.kissNotificationState = {id: id, severity: severity, sticky: sticky};
     toast.className = 'kiss-notification kiss-notification-' + severity;
@@ -2581,11 +3497,9 @@
     closeBtn.addEventListener('click', () => removeNotification(id));
     if (ev.dontShowAgain) {
       // "Do not show this again": ticking it retires the notice for
-      // good.  A page-side notice passes `onDontShowAgain`, which
-      // records the choice (localStorage, this browser); a daemon
-      // notice has none, so the daemon is told instead and retires it
-      // for every browser of this daemon, answering with a close for
-      // the toast.  This window drops the toast at once either way.
+      // good.  The daemon is told, retires it for every browser of
+      // this daemon and answers with a close for the toast; this
+      // window drops the toast at once.
       const optOut = document.createElement('label');
       optOut.className = 'kiss-notification-opt-out';
       const box = document.createElement('input');
@@ -2593,8 +3507,7 @@
       box.className = 'kiss-notification-opt-out-box';
       box.addEventListener('change', () => {
         if (!box.checked) return;
-        if (typeof ev.onDontShowAgain === 'function') ev.onDontShowAgain();
-        else api.send({type: 'dismissNotice', id: String(id)});
+        api.send({type: 'dismissNotice', id: String(id)});
         removeNotification(id);
       });
       optOut.appendChild(box);
@@ -2653,6 +3566,9 @@
       });
       toast.appendChild(actionRow);
     }
+    // The notice has all it shows, and so its room: the others glide
+    // to their places, not there in one frame.
+    glideNotices(tops);
     const liveRegion = document.getElementById('kiss-notification-live-region');
     if (liveRegion) {
       liveRegion.textContent = '';
@@ -2820,7 +3736,9 @@
   /**
    * Whether the user can see and reach *el* now: it is on the page,
    * nothing that holds it hides it or keeps it out of reach
-   * (OUT_OF_REACH), and no panel that fills the window
+   * (OUT_OF_REACH), the app whose window holds it is on show
+   * (appOnScreen: its tab is the content tab shown, which on a phone
+   * means the content screen is up), and no panel that fills the window
    * (media/panelExpand.js) lies over it.  This is the one answer to
    * "can a question be asked here", read from the page's own state as
    * the style sheet reads it: a test page has no layout to measure.
@@ -2830,6 +3748,8 @@
    */
   function inReach(el) {
     if (!el || !el.isConnected || el.closest(OUT_OF_REACH)) return false;
+    const app = window.KissApps.appOf(el);
+    if (app && !appOnScreen(app.id)) return false;
     const filling = window.PanelExpand && window.PanelExpand.expanded();
     return !filling || filling.contains(el);
   }
@@ -3071,7 +3991,7 @@
   // chat's own model is never silently replaced by the agent's.
   let agentModel = '';
   let allModels = [];
-  // The picker is the picker of the machine the bottom strip's drop-down
+  // The picker is the picker of the machine the top strip's drop-down
   // shows (see syncModelPickerMachine): every machine's last `models`
   // reply as {models, selected} ('' = this daemon, seeded with the
   // template's model), `selected` being the machine's default model,
@@ -3290,6 +4210,17 @@
   // again keeps its place.
   let historyRenderedView = null;
   let historyRenderedStream = null;
+  // As everything of the page comes and leaves (KissPresence): so do
+  // the rows of the list where none of them glides (settleHistoryRows).
+  const HISTORY_COME = {duration: 120, easing: 'ease-out', fill: 'backwards'};
+  const HISTORY_LEAVE = {duration: 100, easing: 'ease-in', fill: 'backwards'};
+  // What seenHistoryRows gives where a change of the list is shown at
+  // once: settleHistoryRows then only ends the change.
+  const HISTORY_UNSEEN = [];
+  // Whether the rows of the list are noted for a change that is under
+  // way (seenHistoryRows ... settleHistoryRows): what changes the list
+  // within it is part of it, and is shown with it.
+  let historyRowsNoted = false;
   // Whether that chat's tab runs a task: its panel, its project's and
   // the running task's row then carry the running mark too.
   let historyActiveRunning = false;
@@ -3319,12 +4250,19 @@
   // step of the list that scrolls there (scrollHistoryUnderFinger), 0
   // while none is due.
   let historyTouchPress = null;
-  // For each chat, how many of its moves to a project, or out of one,
-  // the daemon has not answered yet (moveChatToProject).  What the
-  // daemon says meanwhile is from before the newest of them: a first
-  // page of a project's rows, the answer to an older move of the chat
-  // and a list of the chats in projects.
+  // For each chat, the `moveId`s, oldest first, of its moves to a
+  // project, or out of one, that the daemon has not answered yet
+  // (moveChatToProject).  What the daemon says meanwhile is from before
+  // the newest: a first page of a project's rows, the answer to an
+  // older move of the chat, another page's move of it and a list of the
+  // chats in projects.
   const historyChatMoves = new Map();
+  // What this page's moveIds begin with: no other page's are its own.
+  const CHAT_MOVE_PREFIX = Math.random().toString(36).slice(2) + ':';
+  let chatMoveCount = 0;
+  // Whether the daemon has echoed the moveId of a move of this page's:
+  // one older than the page echoes none (settleChatMove).
+  let daemonEchoesMoves = false;
   // Settings of the active tab's OWN current task (model, worktree /
   // parallel modes, budget, start time, chat / task / parent ids) —
   // what the Task Info line of that task shows (#task-info). Mirrors
@@ -3343,7 +4281,9 @@
   let visibleNeighbour = null;
   let oldestLoadedTaskId = null;
   let newestLoadedTaskId = null;
-  let adjacentLoading = false;
+  // The direction ('prev' or 'next') of the neighbour this page asked
+  // for and awaits (loadNeighbourTask); '' while none is on its way.
+  let adjacentLoading = '';
   let noPrevTask = false;
   let noNextTask = false;
   // The task the reader is looking at: the tab's own task, or the
@@ -3364,7 +4304,7 @@
   let tabs = [];
   let activeTabId = '';
   // The machine the tasks of a new chat run on when nothing says
-  // otherwise ('' = this machine): the bottom strip's drop-down pick,
+  // otherwise ('' = this machine): the top strip's drop-down pick,
   // ONE global setting the daemon persists (config `last_machine`) and
   // broadcasts to every surface (`machineChanged`).  A chat opened
   // from another one ("+", openNewChat) takes that chat's machine
@@ -3402,7 +4342,7 @@
   // `work_dir`, the Settings sheet's "Default working directory".
   let configWorkDir = '';
   // Per chat tab, the folder of this machine the user picked for it in
-  // the bottom strip's drop-down: where its tasks run, whatever the
+  // the top strip's drop-down: where its tasks run, whatever the
   // defaults say.  A chat without an entry follows the defaults.  The
   // pick is the tab's in the daemon's tab registry (the `pickedWorkDir`
   // of its `tabs_state` row), where every surface reads it: this map
@@ -3453,6 +4393,10 @@
   // settings of their own (kiss/agents/sorcar/projects.py).
   let projects = [];
   const chatProjects = new Map();
+  // Whether the daemon has listed its projects on this page: until its
+  // first `projects` event, no project is not the daemon's word that
+  // it has none (paintCachedHistory).
+  let projectsKnown = false;
   // Per tab, the project its chat goes into while the daemon has not
   // created that chat yet (the strip's pick on a new chat, or the
   // project row the chat was opened from): sent as `projectId` with
@@ -3652,6 +4596,9 @@
       isSubagentTab: false,
       parentTabId: null,
       lastTaskFailed: false,
+      // The task that did not succeed was stopped by the user: it
+      // has not failed (isStoppedResult, the task_stopped case).
+      lastTaskStopped: false,
       hasRunTask: false,
       // Whether compact mode is on for the tab's task by the menu
       // line's or its first progress report's word; null while the
@@ -3665,6 +4612,9 @@
       // answer names it so the daemon can tell two asks of the same
       // text apart.
       askQuestionId: '',
+      // Which answering of a question that is (enterAnswerMode), 0 when
+      // none is open: two asks of the same words are told apart.
+      askEpoch: 0,
       // The prompt the user was composing when the question arrived:
       // parked while the composer is the answer box, back afterwards.
       promptDraft: '',
@@ -3743,7 +4693,7 @@
    *               ran.
    *
    * Either is about the machine the tab's task runs on (its binding):
-   * a tab whose picker shows another machine -- the bottom strip's
+   * a tab whose picker shows another machine -- the top strip's
    * drop-down moved while the task ran -- shows no override.
    */
   function applyModelPick(tabId, model, source) {
@@ -3767,6 +4717,54 @@
     }
   }
   // modelpick-coverage:end
+
+  // ---- When the composer's model button is first drawn ----
+  //
+  // The page is served with a placeholder for the model's name, and the
+  // button is as wide as the name on it: drawn with the placeholder, it
+  // would move when the daemon names the model.  main.css draws it once
+  // the body is `model-known` (revealModelBtn).
+
+  // Whether the daemon's first list of tabs has come (reconcileTabs):
+  // the chat on screen is the registry's from then on, and with it the
+  // model the button names (a chat may have one of its own).
+  let tabsListed = false;
+  // Whether the machine the picker shows has answered with its
+  // models, were they none (noteMachineModels).
+  let modelsAnswered = false;
+  // The timer of a page that has the list of tabs and no list of
+  // models, or the reverse (awaitModelBtn): 0 until then.
+  let modelBtnWait = 0;
+
+  /**
+   * Draw the composer's model button, which main.css hides until the
+   * body is `model-known`: it fades in at the box it keeps.  Drawn
+   * once, it stays: a later model of the chat changes the name on it.
+   */
+  function revealModelBtn() {
+    clearTimeout(modelBtnWait);
+    document.body.classList.add('model-known');
+    window.KissPresence.come(modelBtn);
+  }
+
+  /**
+   * An answer of the daemon is taken: the model button is drawn once
+   * the page knows the model of the chat on screen, which is when the
+   * daemon has listed its tabs (a chat may have a model of its own)
+   * and the machine the picker shows its models (the daemon lists its
+   * own before its tabs, however long that takes it).  A machine that
+   * lists none within WORK_DIR_WAIT_MS of the list of tabs, having
+   * none or not answering, gets the button with what the page has,
+   * and so does a page whose daemon answers with its models, were
+   * they none, and that long after still lists no tabs (its registry
+   * failed): the button is never kept from the user.
+   */
+  function awaitModelBtn() {
+    if (document.body.classList.contains('model-known')) return;
+    if (tabsListed && allModels.length > 0) revealModelBtn();
+    else if ((tabsListed || modelsAnswered) && !modelBtnWait)
+      modelBtnWait = setTimeout(revealModelBtn, WORK_DIR_WAIT_MS);
+  }
 
   // ccusage-coverage:start
   // ---- The model picker's tooltip: the Claude plan's usage ----
@@ -4018,12 +5016,7 @@
    */
   function usageResetText(at, now) {
     const minutes = Math.ceil((at - now) / ETA_MINUTE_MS);
-    const hours = Math.floor((minutes % 1440) / 60);
-    const left =
-      minutes < 1440
-        ? etaSpanText(minutes)
-        : Math.floor(minutes / 1440) + ' d' + (hours ? ' ' + hours + ' h' : '');
-    return 'in ' + left + ' (' + etaClockText(at, now) + ')';
+    return 'in ' + etaSpanText(minutes) + ' (' + etaClockText(at, now) + ')';
   }
 
   /**
@@ -4192,6 +5185,10 @@
     if (!tab) return;
     if (tab.isContentTab) return;
     tab.welcomeVisible = welcome ? welcome.style.display !== 'none' : true;
+    // What its reader sees of the chat is seen to go (sendChatOff): a
+    // welcome page that is seen to go already goes on, over what
+    // comes.
+    sendChatOff();
     leaveWelcome();
     if (welcome && welcome.parentNode === O) O.removeChild(welcome);
     // Compact mode is a view of the transcript on screen: the tab
@@ -4210,6 +5207,11 @@
     tab.soughtTaskId = '';
     tab.outputFragment = document.createDocumentFragment();
     while (O.firstChild) tab.outputFragment.appendChild(O.firstChild);
+    // trajectory-coverage:start
+    // Off the screen, the panels of a task that ended under a reader
+    // who had scrolled up fold as those of any finished task.
+    foldDueTrajectory(tab.outputFragment);
+    // trajectory-coverage:end
     // The thread's pagination anchors and edges describe this
     // transcript (the neighbours spliced into it), so they travel on
     // the fragment and go with it when the transcript is replaced.
@@ -4370,11 +5372,20 @@
   // filechat-coverage:end
 
   function restoreTab(tab) {
+    // The welcome page stays where the chat that goes showed it, or
+    // was seen to go with it a moment ago (saveCurrentTab), and the
+    // chat that comes shows it too.  Any other chat that is still on
+    // screen here goes with its tab, which closed and saved nothing
+    // of it (closeTab), and is seen to go as well.
+    const greeted =
+      tab.welcomeVisible && (!!welcomeLeaveTimer || !!shownWelcome());
+    if (!greeted) sendChatOff();
     // The split layout's content pane keeps whatever it shows across
     // chat switches; a stacked surface puts the chat back in place of
     // the content tab it was showing.
     if (!splitLayout()) hideContentArea();
     activeTabId = tab.id;
+    collapseMobileInputDrawer();
     // Every chat tab activation funnels through here — switching, creating,
     // and falling back after a close — so this is the one place that
     // records which chat is on screen. Content tabs deliberately do not
@@ -4410,7 +5421,10 @@
     if (restoredTranscript) {
       O.appendChild(tab.outputFragment);
       tab.outputFragment = null;
-      reviveActivePanelTimes(O);
+      // The open steps of a task that runs tick and pulse again; those
+      // of a tab at rest stay as its last status left them
+      // (pauseActivePanels).
+      if (tab.isRunning) reviveActivePanelTimes(O);
       // The detach reset the scroll offsets of the transcript's
       // subpanels (real browsers destroy detached scrollers): put the
       // locked ones back where the user was reading.  The chat itself
@@ -4425,8 +5439,11 @@
       // are those of a task that is over, which the tab says here:
       // the page's flag is still that of the tab that left (the
       // callers set it next), and lines stood for a task that runs
-      // would leave the landing past the end once they go.
-      syncTaskInfo(tab.isRunning);
+      // would leave the landing past the end once they go.  A task
+      // whose result ended compact mode's view reads as over.
+      // compactmode-coverage:start
+      syncTaskInfo(tab.isRunning && !compactAnswered(compactOn(tab)));
+      // compactmode-coverage:end
     }
     currentTaskSettings = tab.taskSettings || null;
     currentTaskName = (tab.taskText || '').trim();
@@ -4455,6 +5472,9 @@
     if (welcome) {
       if (tab.welcomeVisible) {
         showWelcomeScreen();
+        // The page comes as the rows of a transcript do, under what
+        // is seen to go.
+        if (!greeted) window.KissPresence.come(welcome);
       } else {
         welcome.style.display = 'none';
       }
@@ -4503,6 +5523,7 @@
     // A welcome tab stays where showWelcomeScreen put it: at the top.
     if (restoredTranscript && !tab.welcomeVisible) landOpenedTranscript();
     // landing-coverage:end
+    if (restoredTranscript && !tab.welcomeVisible) bringChatOn();
     // visibletask-coverage:start
     // The shown task is derived from the restored transcript, which may
     // land inside a neighbouring task, rather than from the tab's own
@@ -4521,7 +5542,15 @@
   // palettes web_server.py inlines).  The text size is the root font
   // size in px, which every CSS size is a rem or em of: 13 unless the
   // font buttons of the side panel's strip (#meta-footer) changed it.
-  // All three are persisted in localStorage.
+  // All three are persisted in localStorage.  A browser that has
+  // stored none of the three theme modes is in a fourth, 'system',
+  // which is never stored: the palette of the system's colour scheme
+  // (prefers-color-scheme), followed when the system switches.
+  //
+  // The palette rule (resolveRemoteTheme; the script in the <head> of
+  // chat.html applies the same before the first frame): the page is
+  // dark when the stored theme is 'dark', when it is 'auto' at night,
+  // and when no theme mode is stored and the system asks for dark.
   const REMOTE_THEME_KEY = 'kissRemoteTheme';
   const REMOTE_CONTRAST_KEY = 'kissRemoteContrast';
   const REMOTE_FONT_SIZE_KEY = 'kissRemoteFontSize';
@@ -4533,6 +5562,8 @@
   const AUTO_DARK_FROM_HOUR = 19;
   const AUTO_LIGHT_FROM_HOUR = 7;
   const AUTO_THEME_CHECK_MS = 60 * 1000;
+  // What a system that asks for the dark palette matches.
+  const SYSTEM_DARK_QUERY = '(prefers-color-scheme: dark)';
 
   const THEME_SUN_SVG =
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>';
@@ -4576,7 +5607,11 @@
   // The current choices, read once from storage: a page whose storage
   // refuses writes (private browsing) still switches for the session.
   const appearance = {
-    theme: readAppearance(REMOTE_THEME_KEY, ['light', 'dark', 'auto'], 'light'),
+    theme: readAppearance(
+      REMOTE_THEME_KEY,
+      ['light', 'dark', 'auto'],
+      'system',
+    ),
     contrast: readAppearance(REMOTE_CONTRAST_KEY, ['low', 'high'], 'low'),
     fontSize: readFontSize(),
   };
@@ -4611,15 +5646,50 @@
       : 'light';
   }
 
+  // usability-coverage:start
+  /**
+   * Whether the system asks for the dark palette; a browser that
+   * cannot say asks for none.
+   * @returns {boolean}
+   */
+  function systemPrefersDark() {
+    return (
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia(SYSTEM_DARK_QUERY).matches
+    );
+  }
+
   /**
    * The palette ('light' or 'dark') a theme mode shows right now.
-   * @param {string} mode 'light', 'dark' or 'auto'.
+   * @param {string} mode 'light', 'dark', 'auto' or 'system'.
    * @returns {string}
    */
   function resolveRemoteTheme(mode) {
     if (mode === 'auto') return autoThemeForHour(new Date().getHours());
+    if (mode === 'system') return systemPrefersDark() ? 'dark' : 'light';
     return mode === 'dark' ? 'dark' : 'light';
   }
+
+  /**
+   * The system switched its colour scheme: a page with no theme
+   * stored wears the system's palette, one with a stored theme stays
+   * as it is.
+   */
+  function onSystemSchemeChange() {
+    if (appearance.theme === 'system') applyRemoteTheme('system');
+  }
+
+  /**
+   * Hear of the system's colour scheme from here on
+   * (onSystemSchemeChange), in a browser that can tell.
+   */
+  function followSystemScheme() {
+    if (typeof window.matchMedia !== 'function') return;
+    window
+      .matchMedia(SYSTEM_DARK_QUERY)
+      .addEventListener('change', onSystemSchemeChange);
+  }
+  // usability-coverage:end
 
   // The theme button names the palette it switches TO: "Dark mode"
   // with a moon while the page is light, "Light mode" with a sun while
@@ -4693,8 +5763,9 @@
 
   /**
    * Show a theme mode and the saved contrast: 'light' and 'dark' paint
-   * that palette, 'auto' the one for the current hour.
-   * @param {string} mode 'light', 'dark' or 'auto'.
+   * that palette, 'auto' the one for the current hour, 'system' the
+   * one the system asks for.
+   * @param {string} mode 'light', 'dark', 'auto' or 'system'.
    */
   function applyRemoteTheme(mode) {
     const theme = resolveRemoteTheme(mode);
@@ -4713,6 +5784,7 @@
     }
     tabs.forEach(t => {
       if (t.terminalView) t.terminalView.retheme();
+      if (t.officeAi || t.connect) sendAppTheme(t.officeAi || t.connect);
     });
     restylePreviewMenus();
   }
@@ -4785,36 +5857,148 @@
     monaco.editor.setTheme(name);
   }
 
-  /** Pin the palette opposite to the one on screen (leaves auto mode). */
-  function toggleRemoteTheme() {
-    const next = document.body.classList.contains('light-theme')
-      ? 'dark'
-      : 'light';
-    saveAppearance(REMOTE_THEME_KEY, next);
-    applyRemoteTheme(next);
+  /**
+   * Whether a change of the page can be shown as a view transition
+   * with a type, the name by which the stylesheet tells the page's
+   * view transitions apart (main.css theme-reveal): the browser has
+   * view transitions and their types, the page is on screen and the
+   * user has not asked for less motion.
+   * @returns {boolean}
+   */
+  function canShowViewTransition() {
+    return (
+      'startViewTransition' in document &&
+      'ViewTransitionTypeSet' in window &&
+      !document.hidden &&
+      !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
   }
 
-  /** Flip between the low- and high-contrast variants of the palette. */
-  function toggleRemoteContrast() {
-    const next = document.body.classList.contains('high-contrast')
-      ? 'low'
-      : 'high';
-    saveAppearance(REMOTE_CONTRAST_KEY, next);
+  /**
+   * A view transition that the browser gave up before it began (a
+   * newer one took its place, or the page was hidden in between) has
+   * changed the page all the same: there is nothing to make good.
+   */
+  function ignoreSkippedTransition() {}
+
+  /**
+   * Show the saved appearance after a press on an appearance button.
+   * A press that brings other colours is watched arriving: the
+   * browser's view transition lays a picture of the old look over
+   * the page, and a hole that opens from the button shows the new
+   * look through it (the types theme-reveal and theme-revealed in
+   * main.css).  The page under the picture is live: a press there
+   * acts as it does at rest, and the hole goes on opening.  The page
+   * changes at once where that cannot be shown
+   * (canShowViewTransition), and after a press that changes no
+   * colour (auto mode switched off, or on while the hour's palette
+   * is on screen).  A press on an appearance button during a reveal
+   * starts its own: the browser ends the running one, whose look is
+   * on the page by then.
+   * @param {HTMLElement} button The pressed button.
+   */
+  function revealRemoteTheme(button) {
+    if (!canShowViewTransition() || showsSavedAppearance()) {
+      applyRemoteTheme(appearance.theme);
+      return;
+    }
+    // The change of the page marks the transition it belongs to
+    // (showRevealedTheme), which exists only once the browser has
+    // been handed that change: the change finds it here.
+    const reveal = {};
+    reveal.transition = document.startViewTransition({
+      update: showRevealedTheme.bind(null, button, reveal),
+      types: ['theme-reveal'],
+    });
+    reveal.transition.ready.catch(ignoreSkippedTransition);
+  }
+
+  /**
+   * Whether the page wears the saved appearance: the palette of the
+   * saved theme mode, at the saved contrast.
+   * @returns {boolean}
+   */
+  function showsSavedAppearance() {
+    const worn = document.body.classList;
+    const light = resolveRemoteTheme(appearance.theme) === 'light';
+    return (
+      worn.contains('light-theme') === light &&
+      worn.contains('high-contrast') === (appearance.contrast === 'high')
+    );
+  }
+
+  /**
+   * A reveal's change of the page (revealRemoteTheme), which the
+   * browser asks for once it has its picture of the old look: put the
+   * saved appearance on the page and tell the stylesheet where the
+   * circle opens, around the middle of *button* and as far as the
+   * corner of the window that is farthest from there.  The three
+   * lengths are written in the task that changes the palette: either
+   * makes the browser style every element again, both together make
+   * it do so once.  From here on the transition is of the type
+   * theme-revealed as well, under which the stylesheet takes the
+   * root element out of it: the browser has its picture of the old
+   * look and takes none of the new one, so the page itself is seen
+   * through the hole and answers every press.  A reveal that a later
+   * press ended before it began is marked too, to no effect: the
+   * mark is on the transition, not on the page.
+   * @param {HTMLElement} button The pressed button.
+   * @param {{transition: ViewTransition}} reveal The reveal's own
+   *   view transition.
+   */
+  function showRevealedTheme(button, reveal) {
+    const box = button.getBoundingClientRect();
+    const x = box.left + box.width / 2;
+    const y = box.top + box.height / 2;
+    const reach = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y),
+    );
+    const root = document.documentElement.style;
+    root.setProperty('--reveal-x', x + 'px');
+    root.setProperty('--reveal-y', y + 'px');
+    root.setProperty('--reveal-r', reach + 'px');
     applyRemoteTheme(appearance.theme);
+    reveal.transition.types.add('theme-revealed');
+  }
+
+  /**
+   * Pin the palette opposite to the saved appearance's (leaves auto
+   * mode): the one on screen, or the one a press just before brought
+   * and whose reveal has not put it there yet.
+   * @param {Event} event The press on the theme button.
+   */
+  function toggleRemoteTheme(event) {
+    const next =
+      resolveRemoteTheme(appearance.theme) === 'light' ? 'dark' : 'light';
+    saveAppearance(REMOTE_THEME_KEY, next);
+    revealRemoteTheme(event.currentTarget);
+  }
+
+  /**
+   * Flip between the low- and high-contrast variants of the palette,
+   * from the saved one (see toggleRemoteTheme).
+   * @param {Event} event The press on the contrast button.
+   */
+  function toggleRemoteContrast(event) {
+    const next = appearance.contrast === 'high' ? 'low' : 'high';
+    saveAppearance(REMOTE_CONTRAST_KEY, next);
+    revealRemoteTheme(event.currentTarget);
   }
 
   /**
    * Switch auto mode (light from 7 am, dark from 7 pm) on, or off when
    * it is on: off pins the palette on screen, so the page looks the
    * same.
+   * @param {Event} event The press on the auto button.
    */
-  function toggleAutoRemoteTheme() {
+  function toggleAutoRemoteTheme(event) {
     let next = 'auto';
     if (appearance.theme === 'auto') {
       next = document.body.classList.contains('light-theme') ? 'light' : 'dark';
     }
     saveAppearance(REMOTE_THEME_KEY, next);
-    applyRemoteTheme(next);
+    revealRemoteTheme(event.currentTarget);
   }
 
   /**
@@ -4861,12 +6045,9 @@
       : undefined;
   }
 
-  // Monaco builds the right-click menu of an editor in a shadow tree
-  // of its own (a .shadow-root-host child of the editor's node), out
-  // of reach of main.css, and sizes its text in px there.  This rule,
-  // given to each such tree, sizes the menu by the text size instead,
-  // which a shadow tree inherits; the doubled class outranks Monaco's
-  // rule wherever its sheet lands in the tree.
+  // Monaco builds its right-click menu in a shadow tree, out of reach
+  // of main.css. The doubled class overrides Monaco's fixed pixel size
+  // with the page's text size, which the shadow tree inherits.
   const MONACO_MENU_CSS =
     '.monaco-menu.monaco-menu{font-size:var(--theme-font-size)}';
 
@@ -4894,9 +6075,13 @@
    * @param {HTMLElement} holder The element the editor was created in.
    */
   function sizeMonacoMenus(holder) {
-    holder.querySelectorAll('.monaco-editor').forEach(node => {
-      monacoMenuObserver.observe(node, {childList: true});
-    });
+    // In a diff, Monaco puts the menu host beside the .monaco-editor
+    // inside each side's .editor wrapper, not inside the editor itself.
+    holder
+      .querySelectorAll('.monaco-editor, .monaco-diff-editor > .editor')
+      .forEach(node => {
+        monacoMenuObserver.observe(node, {childList: true});
+      });
   }
 
   /**
@@ -5001,7 +6186,7 @@
   /** Open a terminal tab. */
   function onTerminalClick() {
     closeMetaDrawer();
-    openTerminalTab();
+    pressTabOpen(openTerminalTab);
   }
 
   /**
@@ -5027,49 +6212,186 @@
     });
   }
 
-  /** Ask the daemon for the link that shows KISS Office to this page's user. */
-  function onOfficeClick() {
+  // The chat and workspace each Office or Connect click came from, by
+  // the `request` token its command carries and the daemon's link
+  // echoes: a link that comes after a switch to another chat is that
+  // click's.  Each click is forgotten when its answer comes or, sent
+  // on a connection that dropped, when the next one is up
+  // (resumeFrameLinks).
+  const frameLinkOwners = new Map();
+
+  /**
+   * @returns {{tabId: string, machine: string, workDir: string}} The
+   *     chat on screen and its workspace.
+   */
+  function frameLinkHere() {
+    const workspace = ownerWorkspace();
+    return {
+      tabId: ownerChatTabId(),
+      machine: workspace.machine,
+      workDir: workspace.workDir,
+    };
+  }
+
+  /**
+   * Remember who asks: the fields of the officeOpen or connectOpen
+   * that asks for a link for the chat *owner*.
+   * @param {string} type The command, 'officeOpen' or 'connectOpen'.
+   * @param {{tabId: string, machine: string, workDir: string}} owner
+   *     The chat that was on screen at the click (frameLinkHere).
+   * @returns {{theme: string, request: string}} The command's fields.
+   */
+  function frameLinkAsk(type, owner) {
+    const request = frameNonce();
+    frameLinkOwners.set(request, {type, owner});
+    return {theme: appPalette().theme, request: request};
+  }
+
+  /**
+   * Who asked for the link *ev*: the click its `request` names, or the
+   * chat on screen for a link that names none (an older daemon's,
+   * which answers its clicks of *type* in order).
+   * @param {{request: (string|undefined)}} ev The daemon's answer.
+   * @param {string} type The command *ev* answers.
+   * @returns {?{tabId: string, machine: string, workDir: string}} null
+   *     for a click this page forgot.
+   */
+  function frameLinkOwner(ev, type) {
+    if (!ev.request) {
+      for (const [request, asked] of frameLinkOwners) {
+        if (asked.type !== type) continue;
+        frameLinkOwners.delete(request);
+        break;
+      }
+      return frameLinkHere();
+    }
+    const asked = frameLinkOwners.get(ev.request);
+    frameLinkOwners.delete(ev.request);
+    return asked ? asked.owner : null;
+  }
+
+  /**
+   * The daemon is back after an outage: a click it was sent on the
+   * connection that dropped is never answered, so only the clicks the
+   * transport still owes it are remembered.
+   * @param {Array<Object>} unconfirmed The commands not yet delivered.
+   */
+  function resumeFrameLinks(unconfirmed) {
+    const owed = new Set(unconfirmed.map(f => f && f.request));
+    for (const request of frameLinkOwners.keys()) {
+      if (!owed.has(request)) frameLinkOwners.delete(request);
+    }
+  }
+
+  // The Office tiles, keyed by the `app` of officeOpen and its reply.
+  // A file kind selects its editor; Drive opens the whole office.
+  const OFFICE_APPS = new Map([
+    ['doc', 'Documents'],
+    ['slides', 'Presentations'],
+    ['sheet', 'Spreadsheets'],
+    ['drive', 'Drive'],
+  ]);
+
+  // The daemon opens one app at a time. Keep each request's intent
+  // (create a file or navigate) and the chat its click came from
+  // until its signed link comes back.
+  const officeAsked = new Map();
+
+  /**
+   * Start a blank file from an editor tile, or show Drive.
+   * @param {Event} e The click on the tile.
+   */
+  function onOfficeAppClick(e) {
+    const app = e.currentTarget.dataset.officeApp;
+    openOfficeApp(app, app !== 'drive');
+  }
+
+  /**
+   * The switcher navigates without replacing an open editor. New files
+   * get their own tabs. A double tap while a link is pending opens one.
+   * @param {string} app A key of OFFICE_APPS.
+   * @param {boolean} create Whether to open a new untitled file.
+   */
+  function openOfficeApp(app, create = false) {
     closeMetaDrawer();
+    const tab = !create && tabs.find(t => t.officeApp === app);
+    if (tab) {
+      switchToTab(tab.id);
+      return;
+    }
+    if (officeAsked.has(app)) return;
+    officeAsked.set(app, {create, owner: frameLinkHere()});
+    if (officeAsked.size === 1) askForOfficeApp(app);
+  }
+
+  /**
+   * Ask the daemon for the link that shows an app of KISS Office to
+   * this page's user, in the palette of this page, for the chat its
+   * click came from.
+   * @param {string} app The app: a key of officeAsked.
+   */
+  function askForOfficeApp(app) {
     api.officeOpen({
-      theme: document.body.classList.contains('light-theme') ? 'light' : 'dark',
+      app: app,
+      ...frameLinkAsk('officeOpen', officeAsked.get(app).owner),
     });
   }
 
   /**
    * The daemon's answer to officeOpen (kiss/server/office.py): show
-   * KISS Office, the documents and files of the tunnel server this
-   * machine is signed in to, in a tab of its own, or say why it cannot
-   * be opened.  The link is good for one use, so every answer gets a
-   * new frame; the frame is another origin's and talks to the office
-   * alone.  Of this page it asks one thing, a chat with a model of
-   * the user's (the AI bridge below), and says the nonce this page
-   * adds to its link (`ai`) when it does.  An office of this page's
-   * own origin is
+   * the requested Office app in a tab of its own, named after the app,
+   * or say why it cannot be opened.  The link is good for one use, so
+   * every answer gets a new frame; the frame is another origin's and
+   * talks to the office alone.  Of this page it asks two things: a
+   * chat with a model of the user's (the AI bridge below) and another
+   * app of the office (onOfficeAppMessage); it says the nonce this
+   * page adds to its link (`ai`) when it does.  An office of this
+   * page's own origin is
    * not framed: the sandbox lets the office's scripts run as their
    * origin, which the office needs for its own requests, and that
    * origin would be this page's, with this page in their reach.
    * Of what a frame of another origin is denied the office gets two
    * things its menus use: it may write to the clipboard (Copy as
    * Markdown) and open the print dialog (Print).
-   * @param {{url: (string|undefined), error: (string|undefined)}} ev
+   * @param {{app: string, url: (string|undefined),
+   *     error: (string|undefined), request: (string|undefined)}} ev
    *     The answer.
    */
   function openOfficeTab(ev) {
+    // @@singularity:office-pass@@
+    const owner = frameLinkOwner(ev, 'officeOpen');
+    // A link for a click this page forgot is not the answer its app
+    // waits for now: that press, and the apps behind it, wait on.
+    const asked = owner && officeAsked.get(ev.app);
+    if (owner) {
+      officeAsked.delete(ev.app);
+      const [next] = officeAsked.keys();
+      if (next) askForOfficeApp(next);
+    }
+    const name = OFFICE_APPS.get(ev.app);
     const own =
       ev.url && new URL(ev.url, location.href).origin === location.origin;
     if (!ev.url || own) {
+      // A notice of the app's own: what went wrong with one app stays
+      // on the page when the next one fails.
       showNotification({
-        id: 'office-open-error',
+        id: 'office-open-error-' + ev.app,
         severity: 'error',
-        message: own
-          ? 'KISS Office must be served from another origin than this page.'
-          : ev.error || 'KISS Office could not be opened.',
+        message:
+          name +
+          ': ' +
+          (own
+            ? 'KISS Office must be served from another origin than this page.'
+            : ev.error || 'KISS Office could not be opened.'),
       });
       return;
     }
-    const tab = newFrameTab('Office');
+    if (!owner || resultOwnerClosed(owner.tabId)) return;
+    const tab = newFrameTab(name, owner);
+    tab.officeApp = ev.app;
     const frame = document.createElement('iframe');
     frame.className = 'office-frame';
+    frame.title = 'KISS ' + name;
     frame.setAttribute(
       'sandbox',
       'allow-scripts allow-same-origin allow-downloads allow-popups allow-forms allow-modals allow-presentation',
@@ -5091,29 +6413,42 @@
       // What bounds a chat: the daemon's answer to the frame's hello.
       limits: null,
     };
-    frame.src = ev.url + '&ai=' + nonce;
+    const newFile = asked && asked.create ? '&new=' + ev.app : '';
+    openAppFrame(tab.officeAi, ev.url + newFile + '&ai=' + nonce);
     newContentViewEl(tab, 'office-tab-view').appendChild(frame);
-    switchToTab(tab.id);
+    showFrameTab(tab);
   }
 
   /**
    * Add the tab that shows an app of the tunnel server in a frame (the
    * Office, Connect).
    * @param {string} title The tab's name.
+   * @param {{tabId: string, machine: string, workDir: string}} owner
+   *     The chat whose click asked for it (frameLinkOwner).
    * @returns {Object} The new tab, not yet shown.
    */
-  function newFrameTab(title) {
-    const workspace = ownerWorkspace();
+  function newFrameTab(title, owner) {
     const tab = makeTab(title);
     tab.isContentTab = true;
     tab.contentNotAFile = true;
     tab.contentPath = '';
     // The side views keep showing the chat the tab was opened from.
-    tab.ownerTabId = ownerChatTabId();
-    tab.ownerBrowseMachine = workspace.machine;
-    tab.ownerBrowseWorkDir = workspace.workDir;
+    tab.ownerTabId = owner.tabId;
+    tab.ownerBrowseMachine = owner.machine;
+    tab.ownerBrowseWorkDir = owner.workDir;
     tabs.push(tab);
     return tab;
+  }
+
+  /**
+   * Show the frame tab *tab*, or, when the user went on to another
+   * chat since the click, add it in the background.
+   * @param {Object} tab The tab newFrameTab made.
+   */
+  function showFrameTab(tab) {
+    // The owner is the ownerChatTabId() of the click.
+    if (tab.ownerTabId === ownerChatTabId()) switchToTab(tab.id);
+    else renderBackgroundContentTab(tab);
   }
 
   /**
@@ -5126,12 +6461,47 @@
     ).join('');
   }
 
+  /** The palette on screen. In Auto the frames wait for this page's minute check. */
+  function appPalette() {
+    const classes = document.body.classList;
+    return {
+      theme: classes.contains('light-theme') ? 'light' : 'dark',
+      high: classes.contains('high-contrast'),
+    };
+  }
+
+  /** Send the current palette only to the origin of this app's link. */
+  function sendAppTheme(app) {
+    const {theme, high} = appPalette();
+    app.frame.contentWindow?.postMessage(
+      {type: 'kiss-theme', nonce: app.nonce, mode: theme, high},
+      app.origin,
+    );
+  }
+
+  /** The link gives the first paint. Catch changes while the page was loading. */
+  function openAppFrame(app, url) {
+    app.frame.addEventListener('load', () => sendAppTheme(app));
+    app.frame.src = url + (appPalette().high ? '&contrast=high' : '');
+  }
+
   /** Ask the daemon for the link that shows KISS Connect to this page's user. */
   function onConnectClick() {
+    openConnectFor('');
+  }
+
+  /**
+   * Ask the daemon for the link that shows KISS Connect to this page's
+   * user, at one service: an app that wants its user signed in there
+   * names it, and KISS Connect opens with that service in view.
+   * @param {string} focus The service as KISS Connect calls it
+   *     ("googledrive"), or '' for none.
+   */
+  function openConnectFor(focus) {
     closeMetaDrawer();
-    api.connectOpen({
-      theme: document.body.classList.contains('light-theme') ? 'light' : 'dark',
-    });
+    const command = frameLinkAsk('connectOpen', frameLinkHere());
+    if (focus) command.focus = focus;
+    api.connectOpen(command);
   }
 
   /**
@@ -5143,15 +6513,17 @@
    * frame is another origin's and talks to KISS Connect alone.  A
    * sign-in opens the provider's own page in a window that the frame's
    * sandbox does not reach (a provider shows its page to no sandbox),
-   * and a device code is there to be copied.  The frame tells this
+   * and there is no sign-in by a device code.  The frame tells this
    * page one thing, that something changed (onConnectMessage), and
    * says the nonce this page adds to its link (`n`) when it does.
    * As with the office, a KISS Connect of this page's own origin is
    * not framed.
-   * @param {{url: (string|undefined), error: (string|undefined)}} ev
-   *     The answer.
+   * @param {{url: (string|undefined), error: (string|undefined),
+   *     request: (string|undefined)}} ev The answer.
    */
   function openConnectTab(ev) {
+    // @@singularity:connect-pass@@
+    const owner = frameLinkOwner(ev, 'connectOpen');
     const own =
       ev.url && new URL(ev.url, location.href).origin === location.origin;
     if (!ev.url || own) {
@@ -5164,7 +6536,8 @@
       });
       return;
     }
-    const tab = newFrameTab('Connect');
+    if (!owner || resultOwnerClosed(owner.tabId)) return;
+    const tab = newFrameTab('Connect', owner);
     const frame = document.createElement('iframe');
     frame.className = 'office-frame';
     frame.setAttribute(
@@ -5178,9 +6551,9 @@
       origin: new URL(ev.url, location.href).origin,
       nonce: frameNonce(),
     };
-    frame.src = ev.url + '&n=' + tab.connect.nonce;
+    openAppFrame(tab.connect, ev.url + '&n=' + tab.connect.nonce);
     newContentViewEl(tab, 'office-tab-view').appendChild(frame);
-    switchToTab(tab.id);
+    showFrameTab(tab);
   }
 
   /**
@@ -5209,7 +6582,10 @@
   /**
    * The daemon's connectSynced: the connectors of this page's user are
    * in step with KISS Connect, so the Connectors panel shows them anew;
-   * or what kept one of them, or all, from it.
+   * or what kept one of them, or all, from it.  The apps that wait for
+   * a sign-in made there hear of it: the window's `kiss-connect-synced`
+   * event has every answer, and the frames of the Office tabs are told
+   * of one that is `ok` (`connected`, of the sync with Google).
    * @param {{ok: (boolean|undefined), error: (string|undefined),
    *     errors: (Object<string, string>|undefined)}} ev The answer.
    */
@@ -5225,7 +6601,12 @@
         message: refused.join('\n'),
       });
     }
-    if (ev.ok) requestAppsRefresh();
+    window.dispatchEvent(new CustomEvent('kiss-connect-synced', {detail: ev}));
+    if (!ev.ok) return;
+    requestAppsRefresh();
+    tabs.forEach(t => {
+      if (t.officeAi) postGoogleToOffice(t, {op: 'connected'});
+    });
   }
 
   // ---- The AI bridge of KISS Office (protocol "kiss-office-ai" 1) ----
@@ -5375,11 +6756,182 @@
   /**
    * The connection to the daemon dropped: tell every office frame.
    * The chats it was waiting for are stopped there and never answer.
+   * Nor does an app that was asked for on that connection get its
+   * answer: its tile asks again.  An app that was asked for and still
+   * waits in the transport is given up there (transport.js,
+   * _GIVEN_UP_AT_DROP), so it is not sent beside the next one.
    */
   function officeAiDown() {
     tabs.forEach(t => {
       if (t.officeAi) postToOffice(t, {type: 'down'});
     });
+    officeAsked.clear();
+  }
+
+  /**
+   * A message some window posted to this page: when the frame of an
+   * Office tab asks for another app (a press in the switcher of the
+   * office's top bar), show it without creating a file.
+   * The frame is heard under the rule of the AI bridge: it is
+   * the frame of an Office tab, shows the office and says the nonce
+   * this page wrote into its link.  The apps of the office are opened
+   * here; the enterprise version knows one more, Meetings.
+   * @param {MessageEvent} event The message.
+   */
+  function onOfficeAppMessage(event) {
+    const msg = event.data;
+    if (!msg || msg.type !== 'kiss-office-app' || !event.source) return;
+    const tab = tabs.find(
+      t => t.officeAi && t.officeAi.frame.contentWindow === event.source,
+    );
+    if (!tab) return;
+    const bridge = tab.officeAi;
+    if (event.origin !== bridge.origin || msg.nonce !== bridge.nonce) return;
+    if (OFFICE_APPS.has(msg.app)) openOfficeApp(msg.app);
+    // @@singularity:office-app-meetings@@
+  }
+
+  // ---- The sync with Google (protocol "kiss-office-google" 1) ----
+  //
+  // An app copies what this page's user has at Google into the user's
+  // KISS Drive, with the sign-in the user made at KISS Connect.  Drive,
+  // Documents, Spreadsheets and Presentations ask for it from the frame
+  // of an Office tab, an app of this page asks here (requestGoogleSync).
+  // The page sends the daemon a googleSync command
+  // (kiss/server/commands.py) and hands the googleSynced answer to
+  // whoever asked: as the window's `kiss-google-synced` event, and into
+  // the frame that asked.  A frame is heard under the rule of the AI
+  // bridge, and says two things more: which documents it made of the
+  // copies (`note`), and that KISS Connect is to be shown for a sign-in
+  // (`connect`).
+
+  // What an Office tab syncs.
+  const OFFICE_GOOGLE_APPS = new Set(['drive', 'doc', 'sheet', 'slides']);
+
+  // The syncs this page asked the daemon for and has no answer to: the
+  // app of each and, for the one of a frame, its Office tab (`bridge`)
+  // and the id of the frame's request.
+  const googleAsked = [];
+
+  /**
+   * Post a message of the sync with Google into the office frame of a
+   * tab.  It arrives only while the frame shows the office.
+   * @param {Object} tab An Office tab.
+   * @param {Object} message The message: its op and its fields.
+   */
+  function postGoogleToOffice(tab, message) {
+    const bridge = tab.officeAi;
+    const frameWindow = bridge.frame.contentWindow;
+    if (!frameWindow) return;
+    frameWindow.postMessage(
+      Object.assign(
+        {protocol: 'kiss-office-google', version: 1, nonce: bridge.nonce},
+        message,
+      ),
+      bridge.origin,
+    );
+  }
+
+  /**
+   * Ask the daemon to copy what this page's user has at Google for an
+   * app into the user's KISS Drive.  The answer is the window's
+   * `kiss-google-synced` event (onGoogleSynced); while the connection
+   * to the daemon is down it is given here, as an error.
+   * @param {string} app drive, doc, sheet, slides or chat.
+   * @param {{bridge: string, id: string}=} frame For the frame of an
+   *     Office tab: the tab's id and the id of the frame's request.
+   */
+  function requestGoogleSync(app, frame) {
+    const asked = Object.assign({app: app}, frame);
+    googleAsked.push(asked);
+    if (daemonConnected) api.googleSync(asked);
+    else googleSyncDown();
+  }
+
+  /**
+   * The daemon's googleSynced: the answer to a sync that this page
+   * asked for.  It is the window's `kiss-google-synced` event first.  A
+   * listener that takes the answer for itself cancels the event (the
+   * page of a user who is not the machine's owner, told where to get a
+   * pass, gets one and asks again): the sync then stays asked.  Else
+   * the answer goes into the frame of the Office tab that asked, when
+   * a frame did.
+   * @param {Object} ev The googleSynced event.
+   */
+  function onGoogleSynced(ev) {
+    const told = new CustomEvent('kiss-google-synced', {
+      detail: ev,
+      cancelable: true,
+    });
+    if (!window.dispatchEvent(told)) return;
+    const at = googleAsked.findIndex(
+      a => a.app === ev.app && a.bridge === ev.bridge && a.id === ev.id,
+    );
+    if (at < 0) return;
+    googleAsked.splice(at, 1);
+    const tab = tabs.find(t => t.officeAi && t.id === ev.bridge);
+    if (!tab) return;
+    const reply = Object.assign({}, ev);
+    delete reply.type;
+    delete reply.bridge;
+    delete reply.id;
+    postGoogleToOffice(tab, {id: ev.id, op: 'synced', reply: reply});
+  }
+
+  /**
+   * The connection to the daemon dropped, or is down: the syncs this
+   * page asked for get no answer from the daemon, so each is answered
+   * here.  A sync that the daemon runs goes on there; the next one
+   * finds its copies.
+   */
+  function googleSyncDown() {
+    googleAsked.slice().forEach(asked => {
+      onGoogleSynced(
+        Object.assign(
+          {
+            type: 'googleSynced',
+            ok: false,
+            error: 'KISS Sorcar has lost the connection to its daemon.',
+          },
+          asked,
+        ),
+      );
+    });
+    googleAsked.length = 0;
+  }
+
+  /**
+   * A message some window posted to this page: when the frame of an
+   * Office tab asks for a sync with Google (`sync`), says which
+   * documents it made of the copies of a sync (`note`), or wants KISS
+   * Connect shown at a service (`connect`), do so.  The frame is heard
+   * under the rule of the AI bridge: it is the frame of an Office tab,
+   * shows the office and says the nonce this page wrote into its link.
+   * @param {MessageEvent} event The message.
+   */
+  function onOfficeGoogleMessage(event) {
+    const msg = event.data;
+    if (!msg || msg.protocol !== 'kiss-office-google' || !event.source) return;
+    const tab = tabs.find(
+      t => t.officeAi && t.officeAi.frame.contentWindow === event.source,
+    );
+    if (!tab || msg.version !== 1) return;
+    const bridge = tab.officeAi;
+    if (event.origin !== bridge.origin || msg.nonce !== bridge.nonce) return;
+    if (msg.op === 'connect') {
+      openConnectFor(typeof msg.focus === 'string' ? msg.focus : '');
+    } else if (!OFFICE_GOOGLE_APPS.has(msg.app)) {
+      return;
+    } else if (msg.op === 'sync') {
+      const id = typeof msg.id === 'string' ? msg.id : '';
+      requestGoogleSync(msg.app, {bridge: tab.id, id: id});
+    } else if (msg.op === 'note' && msg.natives) {
+      api.googleSyncNote({
+        app: msg.app,
+        natives: msg.natives,
+        revisions: msg.revisions,
+      });
+    }
   }
 
   /**
@@ -5400,7 +6952,6 @@
    */
   function onNewChatClick() {
     openNewChat();
-    showMobileNewChatComposer();
   }
 
   /**
@@ -5617,6 +7168,10 @@
    */
   function signinPageArrived(ev) {
     if (!signinWindowOpen() || !signinAnswersCurrentClick(ev)) return;
+    // The click's page, named a second time: the daemon repeats it to
+    // the connection a click is made again on (resumeSignin).  The
+    // tab it loaded in and what the user typed stay as they are.
+    if (signinPasteRow.style.display !== 'none') return;
     const note = document.createDocumentFragment();
     if (signinTab && !signinTab.closed) {
       signinTab.location.href = ev.url;
@@ -5669,7 +7224,51 @@
     setSigninNote('Sign-in failed: ' + (ev.error || 'unknown error'), true);
   }
 
-  /** Hand the pasted redirect address or code to the daemon's sign-in. */
+  /**
+   * The daemon is back after an outage.  A click whose sign-in page
+   * had not come by then went out on the connection that died, and its
+   * answers with it: the click is over, and the user may click again.
+   * One the transport still owes (it is among *unconfirmed*: made
+   * during the outage) goes out on this connection and is answered.
+   * A click whose page had come runs on in the daemon, which still
+   * answers the connection that died: the click is made again under
+   * the same token.  The daemon starts nothing for it and answers this
+   * connection from then on (signin.py SigninLogin.start), or repeats
+   * the answer that ended the sign-in while the page was away.  Without
+   * it the outcome of a paste went to the connection that died, and the
+   * window said "Finishing the sign-in…" for good.
+   *
+   * @param {Array<Object>} unconfirmed The commands the transport
+   *     still owes the daemon (the `daemonStatus` event's).
+   */
+  function resumeSignin(unconfirmed) {
+    if (!signinAttempt) return;
+    if (signinPasteRow.style.display !== 'none') {
+      api.send({
+        type: 'signinLogin',
+        provider: signinProvider,
+        attempt: signinAttempt,
+      });
+      return;
+    }
+    const owed = unconfirmed.some(
+      f => f && f.type === 'signinLogin' && f.attempt === signinAttempt,
+    );
+    if (owed) return;
+    signinProvider = '';
+    signinAttempt = '';
+    dropSigninTab();
+    setSigninNote(
+      'The connection was lost before the sign-in started. Try again.',
+      true,
+    );
+  }
+
+  /**
+   * Hand the pasted redirect address or code to the daemon's sign-in.
+   * Its answer comes to this connection, also after an outage since
+   * the click (resumeSignin).
+   */
   function sendSigninPaste() {
     const text = signinPasteInput.value.trim();
     if (!text) return;
@@ -5829,6 +7428,140 @@
     target.focus({preventScroll: true});
   }
 
+  // How the strip opens for a sub-agent that began under the chat on
+  // show (openTabStrip): shut for 300 ms, then as long as a row
+  // glides.  A sub-agent that is over within the 300 ms never opened
+  // it: the report on a task's progress, which a daemon starts right
+  // after the Send, is over in 100 ms with a fast model.
+  const TAB_STRIP_OPEN = {
+    delay: 300,
+    duration: 200,
+    easing: 'ease-out',
+    fill: 'backwards',
+  };
+  // The same glide with no wait: how the strip closes
+  // (closeTabStrip), and how one that was closing opens again.
+  const TAB_STRIP_GLIDE = {...TAB_STRIP_OPEN, delay: 0};
+  // The strip, shut: it takes no room and shows nothing.  Its margin
+  // is the room it takes back from over it where its chat fills a
+  // phone's window (remote-codex.css).
+  const TAB_STRIP_SHUT = {
+    height: '0px',
+    marginTop: '0px',
+    paddingTop: '0px',
+    paddingBottom: '0px',
+    borderBottomWidth: '0px',
+    opacity: 0,
+  };
+  // The animation that opens the strip, from openTabStrip until the
+  // strip is hidden or shows another chat; null otherwise.
+  let tabStripOpening = null;
+  // The animation that closes the strip, from closeTabStrip until it
+  // is over (endTabStripClose); null otherwise.
+  let tabStripClosing = null;
+
+  /**
+   * The strip *tabBar* as it is seen now, at rest or on its way open
+   * or shut: the keyframe that a glide of it sets out from.
+   *
+   * @param {Element} tabBar The strip, displayed.
+   * @returns {Object} The keyframe.
+   */
+  function seenTabStrip(tabBar) {
+    const style = window.getComputedStyle(tabBar);
+    return {
+      height: style.height,
+      marginTop: style.marginTop,
+      paddingTop: style.paddingTop,
+      paddingBottom: style.paddingBottom,
+      borderBottomWidth: style.borderBottomWidth,
+      opacity: style.opacity,
+    };
+  }
+
+  /**
+   * End the closing of the strip *tabBar*, if one is under way: its
+   * picture is gone, and the strip can be reached when it is shown.
+   *
+   * @param {Element} tabBar The strip.
+   */
+  function endTabStripClose(tabBar) {
+    if (!tabStripClosing) return;
+    tabStripClosing.cancel();
+    tabStripClosing = null;
+    tabBar.inert = false;
+  }
+
+  /**
+   * The animation that closes the strip is over (closeTabStrip): it
+   * ran to its end, or the page stopped showing motion.  The tabs
+   * that the picture went on showing give way to the tabs there are
+   * (renderTabBar).  One that was ended before (endTabStripClose
+   * cancels it) is none of the strip's any more.
+   *
+   * @param {Animation} animation The animation.
+   */
+  function onTabStripClosed(animation) {
+    if (animation !== tabStripClosing) return;
+    endTabStripClose(animation.effect.target);
+    renderTabBar();
+  }
+
+  /**
+   * Close the strip *tabBar*, which leaves under the reader's eyes
+   * and which renderTabBar hides right after this: for scripts, the
+   * keyboard and a screen reader it is gone at once (its style says
+   * hidden, and it is inert), and only its picture lags.  The picture
+   * keeps the tabs it showed (renderTabBar) and gives its room back
+   * by the glide the strip opened with, backwards from where the
+   * strip is seen (it may be on its way open), while it fades out:
+   * the transcript below it glides up and never moves in one frame,
+   * and no tab is gone before the strip.  A strip that showed nothing
+   * yet is gone at once, and so is every strip where nothing is
+   * animated (KissPresence.atOnce).
+   *
+   * @param {Element} tabBar The strip, still displayed.
+   */
+  function closeTabStrip(tabBar) {
+    if (window.KissPresence.atOnce(tabBar)) return;
+    const seen = seenTabStrip(tabBar);
+    if (!(parseFloat(seen.height) > 0)) return;
+    const held = {display: window.getComputedStyle(tabBar).display};
+    tabBar.inert = true;
+    tabStripClosing = tabBar.animate(
+      [
+        {...held, ...seen},
+        {...held, ...TAB_STRIP_SHUT},
+      ],
+      TAB_STRIP_GLIDE,
+    );
+    window.KissPresence.whenOver(tabStripClosing, onTabStripClosed);
+  }
+
+  /**
+   * Open the strip *tabBar*, which renderTabBar has just displayed
+   * under the reader's eyes: the strip and its tabs are there for
+   * scripts, the keyboard and a screen reader at once, and only its
+   * picture lags.  It takes no room and shows nothing for the delay
+   * of TAB_STRIP_OPEN; then its room opens while it fades in, so the
+   * transcript below it glides down and never moves in one frame.  A
+   * strip hidden again before that (renderTabBar) was never seen and
+   * moved nothing.  A strip that was closing is seen: it turns round
+   * where it is, with no wait.  Where nothing is animated
+   * (KissPresence.atOnce) the strip is there in full at once.
+   *
+   * @param {Element} tabBar The strip, displayed, its tabs in it.
+   */
+  function openTabStrip(tabBar) {
+    const seen = tabStripClosing && seenTabStrip(tabBar);
+    endTabStripClose(tabBar);
+    if (window.KissPresence.atOnce(tabBar)) return;
+    const open = {height: window.getComputedStyle(tabBar).height};
+    tabStripOpening = seen
+      ? tabBar.animate([seen, open], TAB_STRIP_GLIDE)
+      : tabBar.animate([TAB_STRIP_SHUT, open], TAB_STRIP_OPEN);
+  }
+
   function renderTabBar() {
     const tabList = document.getElementById('tab-list');
     const tabBar = document.getElementById('tab-bar');
@@ -5858,7 +7591,24 @@
     // itself to switch to (a run_parallel fan-out's sub-agent tabs); a
     // single conversation needs no tab strip.
     const shown = fileScreen || members.length > 1;
+    // The strip of the chat that was on show at the last repaint.  One
+    // that comes to it (a sub-agent of it began) opens by a glide
+    // (openTabStrip); one that comes with its chat or with a file
+    // screen is there with it, whatever was opening.
+    const stays = shown && !fileScreen && activeTabId === lastScrolledTabId;
+    const opens = stays && tabBar.style.display === 'none';
+    // The strip that leaves that chat (its last sub-agent is over)
+    // closes by the same glide (closeTabStrip), which goes on until
+    // the strip comes back (openTabStrip) or its chat leaves the
+    // screen.
+    const leaves = !shown && activeTabId === lastScrolledTabId;
+    if (leaves && tabBar.style.display !== 'none') closeTabStrip(tabBar);
+    else if (!leaves && !opens) endTabStripClose(tabBar);
     tabBar.style.display = shown ? '' : 'none';
+    if (!stays && tabStripOpening) {
+      tabStripOpening.cancel();
+      tabStripOpening = null;
+    }
 
     // Chat tabs are proper a11y tabs: keyboard users reach them with
     // Tab, screen readers announce "<title>, tab, selected", and
@@ -5867,7 +7617,10 @@
     tabList.setAttribute('aria-label', fileScreen ? 'Open files' : 'Chat tabs');
 
     const focused = focusedStripEntry(tabList);
-    renderStrip(tabList, members, activeTabId);
+    // The tabs of a strip that closes are its picture: they stay as
+    // they were seen until it is gone (onTabStripClosed).
+    if (!leaves || !tabStripClosing) renderStrip(tabList, members, activeTabId);
+    if (opens) openTabStrip(tabBar);
 
     // A hidden strip (a lone chat) has nothing to scroll.
     const activeEl = shown ? tabList.querySelector('.chat-tab.active') : null;
@@ -5879,6 +7632,9 @@
     else if (focused) focusInputWithRetry();
 
     renderContentTabBar(split);
+    // The tab on show, and whether a file is open, are what the
+    // phone's screen switcher says.
+    syncPhoneNav();
   }
 
   /**
@@ -5916,9 +7672,13 @@
    * (morphTabElement) and moves only when the order changed.  The
    * browser sends a click to the common ancestor of the node pressed
    * and the node released, so a row rebuilt between the two (a status
-   * update, a new title) would swallow the click on a tab.
+   * update, a new title) would swallow the click on a tab.  No tab is
+   * there or gone, or moves, in one frame beside tabs that stay: the
+   * one that came fades in, a picture of the one that left fades out
+   * (sendTabsOff) and the others glide to their places (glideTabs).
    */
   function renderStrip(list, members, selectedId) {
+    const places = tabPlaces(list);
     // Roving tabindex (WAI-ARIA tabs pattern, manual activation): only
     // the selected tab is a Tab stop; the arrow keys move focus between
     // tabs (see moveTabFocus) and Enter/Space activate.  If the
@@ -5930,13 +7690,29 @@
         ? members[0].id
         : null;
     // The nodes of the tabs that left go first, so that no node kept
-    // has to move to make room.
+    // has to move to make room.  What fades in the row since an
+    // earlier repaint (sendTabsOff) is a picture, no tab of the row's.
     const shown = new Set(members.map(t => t.id));
     const kept = new Map();
+    const left = [];
     Array.from(list.children).forEach(el => {
+      if ('leaving' in el.dataset) return;
       if (shown.has(el.dataset.tabId)) kept.set(el.dataset.tabId, el);
-      else el.remove();
+      else left.push(el);
     });
+    // A tab that left tabs that stay fades out where it was drawn:
+    // its picture does, taken while the tab is drawn still.  The tabs
+    // of a row that keeps none go with it, one that was not drawn
+    // (its row is hidden) had nothing to show, and nothing fades
+    // where the page shows no motion.
+    const stood = new Map(places);
+    const pictures =
+      kept.size && !window.KissPresence.atOnce(list)
+        ? left
+            .filter(el => stood.get(el).width)
+            .map(el => [tabPicture(el), stood.get(el)])
+        : [];
+    for (const el of left) el.remove();
     members.forEach((tab, i) => {
       let el = buildTabElement(tab, {
         selected: tab.id === selectedId,
@@ -5950,7 +7726,117 @@
       if (list.children[i] !== el) {
         list.insertBefore(el, list.children[i] || null);
       }
+      // A tab that comes beside tabs that stay fades in.  The tabs of
+      // a strip that had none come with it: at the page's start, and
+      // with the pane the first content tab brings (blendPane).
+      if (!old && kept.size) window.KissPresence.come(el);
     });
+    sendTabsOff(list, pictures);
+    glideTabs(places);
+  }
+
+  /**
+   * Where each tab of the row *list* is drawn: [tab element, its box]
+   * pairs, of the pictures that fade in the row as well.
+   *
+   * @param {Element} list The tab row.
+   * @returns {Array<[Element, DOMRect]>}
+   */
+  function tabPlaces(list) {
+    const places = [];
+    for (const el of list.children)
+      places.push([el, el.getBoundingClientRect()]);
+    return places;
+  }
+
+  /**
+   * The tabs of a row have another place since *places* was noted
+   * (tabPlaces): a tab came between them or left them, one has a
+   * longer name, or the row gave back what it was scrolled by.  Each
+   * tab still in the row glides there from where it was drawn
+   * (KissPresence.slide, along the row), not in one frame.
+   *
+   * @param {Array<[Element, DOMRect]>} places What tabPlaces returned.
+   */
+  function glideTabs(places) {
+    for (const [el, seen] of places) {
+      if (!el.isConnected) continue;
+      const by = seen.left - el.getBoundingClientRect().left;
+      window.KissPresence.slide(el, by, true);
+    }
+  }
+
+  /**
+   * A picture of the tab *el* as it is drawn now: a copy of it and
+   * of all it holds in which each element has the style it is drawn
+   * with as its own, and nothing else of what it was (no class, id,
+   * role or data).  Nothing that looks for a tab finds its picture:
+   * no selector of the page's scripts, of a stylesheet or of a
+   * test.  What turned or pulsed in the tab stands still in its
+   * picture, as it was seen last.
+   *
+   * @param {Element} el The tab, in the document (an element out of
+   *     it is not drawn).
+   * @returns {Element} Its picture, out of the document.
+   */
+  function tabPicture(el) {
+    const picture = el.cloneNode(true);
+    const copies = [picture, ...picture.querySelectorAll('*')];
+    [el, ...el.querySelectorAll('*')].forEach((part, i) => {
+      const copy = copies[i];
+      // What a drawing (SVG) shows is told by its attributes.
+      const drawing = copy.namespaceURI !== 'http://www.w3.org/1999/xhtml';
+      for (const {name} of Array.from(copy.attributes))
+        if (!drawing || name === 'class' || name === 'id')
+          copy.removeAttribute(name);
+      // All but what would move it, and the sides that are named by
+      // the direction of the text: each of those is listed as the
+      // side of the box that it is as well.
+      const style = window.getComputedStyle(part);
+      for (let j = 0; j < style.length; j++)
+        if (!/^(animation|transition)|\b(inline|block)\b/.test(style[j]))
+          copy.style.setProperty(style[j], style.getPropertyValue(style[j]));
+    });
+    return picture;
+  }
+
+  /**
+   * The tabs of *pictures* are out of their row *list*, which stays
+   * with the tabs it has now: they are closed, and no tab of the
+   * row's any more.  Only what was seen of them lags: the picture of
+   * each (tabPicture) fades in the row, after the row's tabs, out of
+   * reach and marked `data-leaving` (KissPresence.remove).  It takes
+   * no room there and stands where its tab was drawn, so the tabs
+   * after it glide into that room (glideTabs).  The row was laid out
+   * without the tabs before this: a row that was scrolled further
+   * than its tabs now reach gave that back while its tabs glide, not
+   * when the fades are over.
+   *
+   * @param {Element} list The tab row, laid out without the tabs.
+   * @param {Array<[Element, DOMRect]>} pictures The picture of each
+   *     tab that left, and where the tab was drawn (tabPlaces): a
+   *     tab that glided was drawn where the glide had it.
+   */
+  function sendTabsOff(list, pictures) {
+    if (!pictures.length) return;
+    const box = list.getBoundingClientRect();
+    const left = box.left + list.clientLeft - list.scrollLeft;
+    const top = box.top + list.clientTop - list.scrollTop;
+    for (const [picture, seen] of pictures) {
+      Object.assign(picture.style, {
+        position: 'absolute',
+        boxSizing: 'border-box',
+        inset: `${seen.top - top}px auto auto ${seen.left - left}px`,
+        width: `${seen.width}px`,
+        height: `${seen.height}px`,
+        minWidth: '0',
+        maxWidth: 'none',
+        margin: '0',
+        translate: 'none',
+      });
+      list.appendChild(picture);
+      window.KissPresence.remove(picture);
+    }
   }
 
   /**
@@ -6015,6 +7901,217 @@
     layoutPanes();
   }
 
+  // ---- A step of the panes, shown as a blend -------------------------
+  //
+  // The first file, browser or terminal tab brings the content pane
+  // and the last one to close takes it away (split layout); on a
+  // stacked surface a content tab takes the chat's place and gives it
+  // back.  Each is one step of the layout: the chat's column gets
+  // another width and its lines wrap anew, the composer lies
+  // elsewhere, a pane or a strip is there or is not.  No move can
+  // carry lines that wrap anew, so the picture of the window before
+  // the step blends into the one after it (a view transition, as for
+  // a panel that takes the window in panelExpand.js): nothing jumps
+  // and nothing pops.  The browser takes its first picture in its
+  // next frame, so the step waits for that frame, whole (blendPane):
+  // the page is never half way, and what reads it finds all of the
+  // step or none of it.  What the user does before that frame finds
+  // the step made (settlePaneBlend).
+
+  // How long the two pictures blend: as long as the stylesheet's fast
+  // changes (--dur-fast), as whatever comes to the page fades in.
+  const PANE_BLEND_MS = 120;
+  // The step that waits for the browser's next frame, as {run, args,
+  // transition}: `run` is null once the step is made.  Null while the
+  // browser has no blend of this file to begin.
+  let paneBlend = null;
+
+  /**
+   * The blend has begun: its pictures change in PANE_BLEND_MS, not in
+   * the quarter of a second a browser gives them.
+   */
+  function pacePaneBlend() {
+    for (const animation of document.getAnimations()) {
+      const part = animation.effect && animation.effect.pseudoElement;
+      if (part && part.startsWith('::view-transition')) {
+        animation.effect.updateTiming({duration: PANE_BLEND_MS});
+      }
+    }
+  }
+
+  /**
+   * A blend that was not shown as asked: the browser gave it up for
+   * another one that began (the theme's reveal, a panel that takes
+   * the window), or settlePaneBlend did.  Its step is made all the
+   * same.  A step that threw is told once, as the rejection of the
+   * step's own promise; the blend's two other promises, which fail
+   * with it, get this handler.
+   */
+  function onPaneBlendSkipped() {}
+
+  /**
+   * Make the step that waits for the browser (blendPane), if one
+   * does, here and now and with no blend: a press, a key or the next
+   * step of the panes finds the page as it was asked for, and nothing
+   * is changed after it for what came before.  The browser still
+   * calls onPaneBlendUpdate for the blend that is given up, which has
+   * nothing left to make.
+   */
+  function settlePaneBlend() {
+    if (!paneBlend || !paneBlend.run) return;
+    const {run, args, transition} = paneBlend;
+    paneBlend.run = null;
+    transition.skipTransition();
+    run(...args);
+  }
+
+  /**
+   * The browser has the first picture of the blend it was asked for,
+   * or gave the blend up: the step that waited for it is made now,
+   * unless it was made already (settlePaneBlend).
+   */
+  function onPaneBlendUpdate() {
+    const {run, args} = paneBlend;
+    paneBlend = null;
+    if (run) run(...args);
+  }
+
+  /**
+   * Make a step that changes which panes the window shows, by calling
+   * *run* with *args*, and blend the window's picture before it into
+   * the one after it.  The step is made in the browser's next frame,
+   * once the browser has the first picture (onPaneBlendUpdate), or
+   * before that when the user goes on (settlePaneBlend).  It is made
+   * here and now, with no blend, where the browser has no view
+   * transitions (jsdom), where nobody looks (a hidden page), where
+   * motion is unwanted, and while the browser has not begun the blend
+   * it was last asked for: two steps that close are one for the eye.
+   *
+   * @param {function} run Makes the step.
+   * @param {...*} args What *run* is called with.
+   */
+  function blendPane(run, ...args) {
+    settlePaneBlend();
+    if (
+      paneBlend ||
+      typeof document.startViewTransition !== 'function' ||
+      window.KissPresence.atOnce(document.body)
+    ) {
+      run(...args);
+      return;
+    }
+    const transition = document.startViewTransition(onPaneBlendUpdate);
+    paneBlend = {run, args, transition};
+    transition.ready.then(pacePaneBlend, onPaneBlendSkipped);
+    transition.finished.catch(onPaneBlendSkipped);
+  }
+
+  // What the user does next is done to the page they asked for.
+  window.addEventListener('pointerdown', settlePaneBlend, true);
+  window.addEventListener('keydown', settlePaneBlend, true);
+  window.addEventListener('click', settlePaneBlend, true);
+
+  /**
+   * Whether closing content tab *tab* changes which panes the window
+   * shows: it is the last content tab, so the split layout's content
+   * pane leaves with it, and a stacked surface gives its strip up
+   * and has the chat back.  A tab that leaves others behind is
+   * closed at once: the window answers no press while its pictures
+   * blend, and tabs are closed one press after the other.
+   *
+   * @param {object} tab The content tab.
+   * @returns {boolean}
+   */
+  function closingTabChangesPanes(tab) {
+    return !tabs.some(t => t.isContentTab && t !== tab);
+  }
+
+  /**
+   * The user closes tab *tabId* with the tab's own button.  A close
+   * that changes the panes is shown as a blend (blendPane); one that
+   * asks first (unsaved edits) changes nothing yet.
+   *
+   * @param {string} tabId The tab's id.
+   */
+  function pressTabClose(tabId) {
+    const tab = getTab(tabId);
+    if (
+      tab &&
+      tab.isContentTab &&
+      !tab.contentDirty &&
+      closingTabChangesPanes(tab)
+    ) {
+      blendPane(closeTab, tabId);
+    } else {
+      closeTab(tabId);
+    }
+  }
+
+  /**
+   * The Projects page asks to be closed (its new project was saved,
+   * or cancelled): closeProjectsTab, as a blend where that changes
+   * the panes (blendPane).
+   */
+  function pressProjectsClose() {
+    if (closingTabChangesPanes(projectsTab())) blendPane(closeProjectsTab);
+    else closeProjectsTab();
+  }
+
+  /**
+   * Whether a content tab that opens now changes which panes the
+   * window shows: the split layout's content pane comes with its
+   * first tab, and on a stacked surface the tab takes the place of
+   * the chat on screen.
+   *
+   * @returns {boolean}
+   */
+  function openingTabChangesPanes() {
+    return !document.body.classList.contains(
+      splitLayout() ? 'content-pane-open' : 'content-tab-open',
+    );
+  }
+
+  /**
+   * The user opens a content tab (the terminal, the Projects page)
+   * by calling *open*: as a blend where that changes the panes
+   * (blendPane).
+   *
+   * @param {function} open Opens the tab and brings it forward.
+   */
+  function pressTabOpen(open) {
+    if (openingTabChangesPanes()) blendPane(open);
+    else open();
+  }
+
+  /**
+   * Whether the file the daemon sent as *ev* changes which panes the
+   * window shows (openingTabChangesPanes): on a stacked surface only
+   * a tab that comes forward does.
+   *
+   * @param {object} ev The `fileContent` reply.
+   * @param {boolean} mayFocus Whether the file's tab may come forward.
+   * @returns {boolean}
+   */
+  function fileContentChangesPanes(ev, mayFocus) {
+    if (ev.error || !(mayFocus || splitLayout())) return false;
+    return openingTabChangesPanes();
+  }
+
+  /**
+   * Show the file the daemon sent as *ev* (handleFileContent), as a
+   * blend where it changes the panes (blendPane).
+   *
+   * @param {object} ev The `fileContent` reply.
+   * @param {boolean} mayFocus Whether the file's tab may come forward.
+   */
+  function showFileContent(ev, mayFocus) {
+    if (fileContentChangesPanes(ev, mayFocus)) {
+      blendPane(handleFileContent, ev, mayFocus, ev.tabId);
+    } else {
+      handleFileContent(ev, mayFocus, ev.tabId);
+    }
+  }
+
   /**
    * Build one tab element for the group strip or the content pane's
    * row.  opts.selected marks it the highlighted tab of its row,
@@ -6057,6 +8154,8 @@
       if (tab.isTerminalTab) fileIcon.classList.add('terminal-tab-icon');
       // The Projects page wears the icon of the sidebar row that opens it.
       if (tab.isProjectsTab) fileIcon.innerHTML = PROJECTS_ICON_SVG;
+      // An app's tab wears a small copy of the app's icon.
+      if (tab.appId) paintAppTabIcon(fileIcon, tab.appId);
       fileIcon.title = tab.contentPath || '';
       el.appendChild(fileIcon);
     } else if (tab.isSubagentTab) {
@@ -6072,11 +8171,13 @@
         el.appendChild(spinner);
       } else if (tab.hasRunTask) {
         // Green tick after a successful task, red cross after a
-        // failed one.
+        // failed one, a grey square after one the user stopped.
         const icon = document.createElement('span');
-        icon.className = tab.lastTaskFailed
-          ? 'chat-tab-status chat-tab-fail status-cross'
-          : 'chat-tab-status chat-tab-ok status-tick';
+        icon.className = !tab.lastTaskFailed
+          ? 'chat-tab-status chat-tab-ok status-tick'
+          : tab.lastTaskStopped
+            ? 'chat-tab-status chat-tab-stopped status-stopped'
+            : 'chat-tab-status chat-tab-fail status-cross';
         el.appendChild(icon);
       }
     }
@@ -6118,15 +8219,16 @@
         'aria-label',
         tab.contentDirty ? 'Close tab (unsaved changes)' : 'Close tab',
       );
+      closeBtn.dataset.tooltip = closeBtn.getAttribute('aria-label');
       closeBtn.addEventListener('click', e => {
         e.stopPropagation();
-        closeTab(tab.id);
+        pressTabClose(tab.id);
       });
       closeBtn.addEventListener('keydown', e => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           e.stopPropagation();
-          closeTab(tab.id);
+          pressTabClose(tab.id);
         }
       });
       el.appendChild(closeBtn);
@@ -6187,8 +8289,6 @@
     activateAdjacentTab(tab);
     renderTabBar();
     persistTabState();
-    // The phone's composer follows the chat now on screen.
-    syncMobileInputDrawer();
   }
 
   // Which tab takes over when the tab the user was on is closed.
@@ -6341,7 +8441,7 @@
         tabs.findIndex(t => t.id === id),
         1,
       );
-      forgetClosedTabState(id);
+      forgetClosedTabState(gone);
       if (fromServer || (gone.isSubagentTab && !gone.inRegistry)) continue;
       api.closeTab({tabId: id, ack: armCloseShield(id)});
     }
@@ -6434,10 +8534,12 @@
    * picked for it, the ready reports it had not delivered, and the
    * answers the page holds for it (the ones it sent, sentAnswers, and
    * the one kept for its question, savedAskDrafts), which have no text
-   * box to come back to.
-   * @param {string} id The closed tab's id.
+   * box to come back to, and the pending frames of its stream.
+   * @param {object} tab The closed tab.
    */
-  function forgetClosedTabState(id) {
+  function forgetClosedTabState(tab) {
+    const id = tab.id;
+    discardStreamFrames(tab);
     forgetPendingFileLinks(id);
     tabMachinePicks.delete(id);
     tabProjectPicks.delete(id);
@@ -6597,9 +8699,12 @@
   const panePrefs = {sidebar: null, content: null, meta: null};
   let paneWidths = {};
   const paneMins = {};
-  // The gesture in progress: a handle's drag ({name, x, width}: the
-  // pane, and the pointer and the width at the press) or a grip's
-  // ({name, order}: the pane, and the order to go back to).
+  // The gesture in progress, owned by the pointer that pressed first
+  // (pointerId): a handle's drag ({name, x, width, to}: the pane, the
+  // pointer and the width at the press, and where the pointer has
+  // moved to since the grid was written, null once the grid shows it)
+  // or a grip's ({name, order, grip}: the pane, the order to go back
+  // to and the grip pressed).
   let paneResize = null;
   let paneMove = null;
 
@@ -6670,11 +8775,12 @@
    * End the drag of a handle or a grip whose pane has left the screen
    * (the content pane's last tab closed, the window left the desktop
    * layout) while the pointer is still down on it: the handle's drag
-   * keeps the widths it reached, the grip's is given up.
+   * keeps the widths the grid shows (a move not written yet is
+   * dropped: the pane has no column to size), the grip's is given up.
    */
   function endDragOfGonePane() {
     const shown = splitLayout() ? shownPanes() : [];
-    if (paneResize && !shown.includes(paneResize.name)) onPaneHandlePointerUp();
+    if (paneResize && !shown.includes(paneResize.name)) endPaneResize();
     if (paneMove && !shown.includes(paneMove.name)) endPaneMove(false);
   }
 
@@ -6694,8 +8800,8 @@
     if (!splitLayout()) {
       app.style.removeProperty('grid-template-columns');
       app.style.removeProperty('grid-template-areas');
-      app.style.removeProperty('--sidebar-w');
-      app.style.removeProperty('--meta-w');
+      document.getElementById('sidebar').style.removeProperty('--sidebar-w');
+      document.getElementById('meta-panel').style.removeProperty('--meta-w');
       return;
     }
     const sized = shownPanes().filter(name => name !== 'chat');
@@ -6732,9 +8838,17 @@
    * Write the panes' order and widths (paneOrder, paneWidths) into
    * #app's grid: a column per pane on screen and, on the edge of
    * each sized pane that faces the chat, the column of its handle.
-   * The side panels read their width from --sidebar-w and --meta-w
-   * (remote-codex.css), and each handle says which side of its pane
-   * it is on and how far it can go.
+   * Each side panel is told its width on its own element (--sidebar-w
+   * on #sidebar, --meta-w on #meta-panel; remote-codex.css sizes the
+   * panel's padding by it): a custom property written on #app is
+   * handed down to every element of the page, and each step of a
+   * handle's drag would style them all again.  Each handle says which
+   * side of its pane it is on and how wide the pane is, and after
+   * every layout but the steps of a handle's drag how far it can go
+   * (renderPaneLimits).  A layout writes what it changes and no more:
+   * a style property set to the value it has is no change to the
+   * browser, an attribute is (writeAttribute), and the content pane's
+   * editor is laid out when the width of its pane is another.
    */
   function renderPaneLayout() {
     const app = document.getElementById('app');
@@ -6758,27 +8872,69 @@
     const rows = columns[0].areas.map(
       (_area, row) => '"' + columns.map(c => c.areas[row]).join(' ') + '"',
     );
-    // The strip along the bottom of the window runs under every pane.
-    rows.push('"' + columns.map(() => 'bottom').join(' ') + '"');
+    // The strip along the top of the window runs over every pane.
+    rows.unshift('"' + columns.map(() => 'top').join(' ') + '"');
     app.style.setProperty(
       'grid-template-columns',
       columns.map(c => c.width).join(' '),
     );
     app.style.setProperty('grid-template-areas', rows.join(' '));
-    app.style.setProperty('--sidebar-w', paneWidths.sidebar + 'px');
-    app.style.setProperty('--meta-w', paneWidths.meta + 'px');
+    document
+      .getElementById('sidebar')
+      .style.setProperty('--sidebar-w', paneWidths.sidebar + 'px');
+    document
+      .getElementById('meta-panel')
+      .style.setProperty('--meta-w', paneWidths.meta + 'px');
+    let editorSized = false;
     for (const handle of app.querySelectorAll('.pane-handle')) {
       const name = handle.dataset.pane;
       if (!(name in paneWidths)) continue;
       handle.classList.toggle('pane-handle-after', paneHandleSide(name) === 1);
+      const width = String(paneWidths[name]);
+      if (writeAttribute(handle, 'aria-valuenow', width) && name === 'content')
+        editorSized = true;
+    }
+    // A step of a handle's drag moves how far the handles beside it
+    // can go (the pane across them gives or takes the room): that is
+    // told once, when the handle is let go (onPaneHandlePointerUp).
+    if (!paneResize) renderPaneLimits();
+    // The pane's editor sized itself to a column that is another now.
+    if (editorSized) layoutShownContentEditor();
+  }
+
+  /**
+   * Give the element `el` the attribute `name` with `value`, unless
+   * it has it: an attribute written with the value it holds is a
+   * change all the same to whatever watches the element (the
+   * accessibility tree, a MutationObserver).
+   *
+   * @param {Element} el The element.
+   * @param {string} name The attribute.
+   * @param {string} value Its value.
+   * @returns {boolean} Whether the attribute was written.
+   */
+  function writeAttribute(el, name, value) {
+    if (el.getAttribute(name) === value) return false;
+    el.setAttribute(name, value);
+    return true;
+  }
+
+  /**
+   * Tell each handle on screen how far it can go: down to its pane's
+   * least width, and up by what the pane across it has to give.  A
+   * limit is written where it changed: after every layout but the
+   * steps of a handle's drag (renderPaneLayout), and once when the
+   * dragged handle is let go.
+   */
+  function renderPaneLimits() {
+    for (const handle of document.querySelectorAll('.pane-handle')) {
+      const name = handle.dataset.pane;
+      if (!(name in paneWidths)) continue;
       const across = paneAcrossHandle(name);
       const slack = Math.max(0, paneWidth(across) - paneMins[across]);
-      handle.setAttribute('aria-valuemin', String(paneMins[name]));
-      handle.setAttribute('aria-valuenow', String(paneWidths[name]));
-      handle.setAttribute('aria-valuemax', String(paneWidths[name] + slack));
+      writeAttribute(handle, 'aria-valuemin', String(paneMins[name]));
+      writeAttribute(handle, 'aria-valuemax', String(paneWidths[name] + slack));
     }
-    // The pane's editor sized itself to a column that may have changed.
-    layoutShownContentEditor();
   }
 
   /**
@@ -6786,24 +8942,32 @@
    * takes it, within its minimum and what the pane across the handle
    * can give, and that pane gives or takes the difference (the chat by
    * itself, a sized one here), so only the boundary under the handle
-   * moves.  The two widths become the user's preferences.
+   * moves.  The two widths become the user's preferences; a width
+   * the bounds leave as it was changes nothing.
+   *
+   * @returns {string[]} The sized panes whose width changed hands.
    */
   function resizePane(name, width) {
     const across = paneAcrossHandle(name);
     const old = paneWidths[name];
     const most = old + Math.max(0, paneWidth(across) - paneMins[across]);
     const next = Math.max(paneMins[name], Math.min(most, Math.round(width)));
+    if (next === old) return [];
     paneWidths[name] = panePrefs[name] = next;
     if (across !== 'chat') {
       paneWidths[across] = panePrefs[across] = paneWidths[across] + old - next;
     }
     renderPaneLayout();
+    return across === 'chat' ? [name] : [name, across];
   }
 
-  /** Keep the user's pane widths across reloads. */
-  function storePanePrefs() {
+  /**
+   * Keep the widths of the panes `names` across reloads.  Only those:
+   * the other keys may hold what another window of the page stored.
+   */
+  function storePanePrefs(names) {
     try {
-      for (const name of Object.keys(PANE_WIDTH_KEYS)) {
+      for (const name of names) {
         if (panePrefs[name] === null) {
           window.localStorage.removeItem(PANE_WIDTH_KEYS[name]);
         } else {
@@ -6853,31 +9017,78 @@
     } catch {}
   }
 
-  /** A handle is pressed: its drag sizes its pane from the width it has. */
+  /** Whether the pointer of `e` is the one that started `gesture`. */
+  function ownsGesture(gesture, e) {
+    return gesture !== null && gesture.pointerId === e.pointerId;
+  }
+
+  /**
+   * A handle is pressed: its drag sizes its pane from the width it
+   * has.  A press while another drag is in progress is ignored.
+   */
   function onPaneHandlePointerDown(e) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || paneResize || paneMove) return;
     e.preventDefault();
     const name = e.currentTarget.dataset.pane;
-    paneResize = {name, x: e.clientX, width: paneWidths[name]};
+    // `sized`: the panes the drag gave a width, to be stored.
+    paneResize = {
+      name,
+      x: e.clientX,
+      width: paneWidths[name],
+      to: null,
+      pointerId: e.pointerId,
+      sized: new Set(),
+    };
     document.body.classList.add('sidebar-resizing');
     capturePointer(e.currentTarget, e);
   }
 
+  /**
+   * The pressed handle is dragged.  The grid is written once a frame,
+   * for the pointer's last place (sizePaneToPointer), however many
+   * moves the frame brings.
+   */
   function onPaneHandlePointerMove(e) {
-    if (!paneResize) return;
-    const moved = (e.clientX - paneResize.x) * paneHandleSide(paneResize.name);
-    resizePane(paneResize.name, paneResize.width + moved);
+    if (!ownsGesture(paneResize, e)) return;
+    const waiting = paneResize.to !== null;
+    paneResize.to = e.clientX;
+    if (!waiting) requestAnimationFrame(sizePaneToPointer);
   }
 
   /**
-   * The handle is let go (or its pointer lost, or its pane gone from
-   * the screen): the widths are kept.
+   * Size the dragged handle's pane to the place the pointer has moved
+   * to, unless the grid shows it already: the frame of a move finds
+   * nothing to do when the handle was let go before it came.
    */
-  function onPaneHandlePointerUp() {
-    if (!paneResize) return;
+  function sizePaneToPointer() {
+    if (!paneResize || paneResize.to === null) return;
+    const {name, x, width, to, sized} = paneResize;
+    paneResize.to = null;
+    const asked = width + (to - x) * paneHandleSide(name);
+    for (const pane of resizePane(name, asked)) sized.add(pane);
+  }
+
+  /**
+   * The handle's pointer is let go, cancelled or lost: its pane takes
+   * the pointer's last place at once, the drag ends, and each handle
+   * is told how far it can go from where the drag left the panes.
+   */
+  function onPaneHandlePointerUp(e) {
+    if (!ownsGesture(paneResize, e)) return;
+    sizePaneToPointer();
+    endPaneResize();
+    renderPaneLimits();
+  }
+
+  /**
+   * End the handle's drag (its pointer let go or lost, or its pane
+   * gone from the screen): the widths the panes have are kept.
+   */
+  function endPaneResize() {
+    const {sized} = paneResize;
     paneResize = null;
     document.body.classList.remove('sidebar-resizing');
-    storePanePrefs();
+    storePanePrefs(sized);
   }
 
   /** The arrow keys move the focused handle, and its boundary, 16px. */
@@ -6886,14 +9097,20 @@
     e.preventDefault();
     const name = e.currentTarget.dataset.pane;
     const step = e.key === 'ArrowRight' ? PANE_KEY_STEP : -PANE_KEY_STEP;
-    resizePane(name, paneWidths[name] + step * paneHandleSide(name));
-    storePanePrefs();
+    storePanePrefs(
+      resizePane(name, paneWidths[name] + step * paneHandleSide(name)),
+    );
   }
 
-  /** A double click on a handle gives its pane its share of the window back. */
+  /**
+   * A double click on a handle gives its pane its share of the window
+   * back; not while a drag (another pointer's) owns the panes.
+   */
   function onPaneHandleDblClick(e) {
-    panePrefs[e.currentTarget.dataset.pane] = null;
-    storePanePrefs();
+    if (paneResize || paneMove) return;
+    const name = e.currentTarget.dataset.pane;
+    panePrefs[name] = null;
+    storePanePrefs([name]);
     layoutPanes();
   }
 
@@ -6969,12 +9186,20 @@
       shown.length;
   }
 
-  /** A grip is pressed: its drag moves its pane among the others. */
+  /**
+   * A grip is pressed: its drag moves its pane among the others.  A
+   * press while another drag is in progress is ignored.
+   */
   function onPaneGripPointerDown(e) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || paneResize || paneMove) return;
     e.preventDefault();
     const grip = e.currentTarget;
-    paneMove = {name: grip.dataset.pane, order: paneOrder};
+    paneMove = {
+      name: grip.dataset.pane,
+      order: paneOrder,
+      grip,
+      pointerId: e.pointerId,
+    };
     grip.focus();
     grip.classList.add('dragging');
     document.body.classList.add('pane-moving');
@@ -6988,7 +9213,7 @@
    * (a fast pointer may have passed more than one).
    */
   function onPaneGripPointerMove(e) {
-    if (!paneMove) return;
+    if (!ownsGesture(paneMove, e)) return;
     for (let i = 1; i < paneOrder.length; i++) {
       const step = paneStepToward(paneMove.name, e.clientX);
       if (!step) return;
@@ -7004,10 +9229,9 @@
    * @param {boolean} keep Whether the grip was let go.
    */
   function endPaneMove(keep) {
-    if (!paneMove) return;
-    const {name, order} = paneMove;
+    const {name, order, grip} = paneMove;
     paneMove = null;
-    document.querySelector('.pane-grip.dragging').classList.remove('dragging');
+    grip.classList.remove('dragging');
     document.body.classList.remove('pane-moving');
     document.removeEventListener('keydown', onPaneMoveKeyDown, true);
     if (paneOrder === order) return;
@@ -7020,12 +9244,13 @@
     }
   }
 
-  function onPaneGripPointerUp() {
-    endPaneMove(true);
+  function onPaneGripPointerUp(e) {
+    if (ownsGesture(paneMove, e)) endPaneMove(true);
   }
 
-  function onPaneGripPointerCancel() {
-    endPaneMove(false);
+  /** The grip's pointer is cancelled or lost: the move is given up. */
+  function onPaneGripPointerCancel(e) {
+    if (ownsGesture(paneMove, e)) endPaneMove(false);
   }
 
   /** Escape, while a grip is dragged, gives the move up. */
@@ -7036,21 +9261,49 @@
     endPaneMove(false);
   }
 
-  /** The arrow keys move the focused grip's pane one place. */
+  /**
+   * The arrow keys move the focused grip's pane one place; not while a
+   * grip is dragged, whose order Escape may still give up.
+   */
   function onPaneGripKeyDown(e) {
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
     e.preventDefault();
+    if (paneMove) return;
     const name = e.currentTarget.dataset.pane;
     if (!shiftPane(name, e.key === 'ArrowLeft' ? -1 : 1)) return;
     storePaneOrder();
     announcePanePlace(name);
   }
 
-  /** A double click on a grip puts the panes back in their first order. */
+  /**
+   * A double click on a grip puts the panes back in their first order;
+   * not while a drag (another pointer's) owns the panes.
+   */
   function onPaneGripDblClick() {
+    if (paneResize || paneMove) return;
     paneOrder = PANE_NAMES.slice();
     storePaneOrder();
     renderPaneLayout();
+  }
+
+  /**
+   * The window has another size: the panes get their columns in it,
+   * and a chat that follows its end is put back there at once.  The
+   * browser has already laid the window out, in the columns of the
+   * window before.  The chat of a window that got wider was wider
+   * there than it is now, and where that made its transcript shorter
+   * the browser scrolled the chat to that bottom.  The scroll event of
+   * that follows this one, ahead of the chat's ResizeObserver: a chat
+   * that follows its end is back there by then, where it would else
+   * be taken for one its reader scrolled up.  A chat with no box is
+   * left as it is, and so is a held one (onChatResize).  The panes of
+   * a window that grew past 900px are docked later, after the scroll
+   * event (applyRemoteDesktop): an idle chat whose transcript fitted
+   * the window in between is at its top by then, and stays there.
+   */
+  function onWindowResize() {
+    layoutPanes();
+    if (O.clientHeight) followChatEnd();
   }
 
   /**
@@ -7073,6 +9326,7 @@
       handle.addEventListener('pointermove', onPaneHandlePointerMove);
       handle.addEventListener('pointerup', onPaneHandlePointerUp);
       handle.addEventListener('pointercancel', onPaneHandlePointerUp);
+      handle.addEventListener('lostpointercapture', onPaneHandlePointerUp);
       handle.addEventListener('keydown', onPaneHandleKeyDown);
       handle.addEventListener('dblclick', onPaneHandleDblClick);
     }
@@ -7081,10 +9335,11 @@
       grip.addEventListener('pointermove', onPaneGripPointerMove);
       grip.addEventListener('pointerup', onPaneGripPointerUp);
       grip.addEventListener('pointercancel', onPaneGripPointerCancel);
+      grip.addEventListener('lostpointercapture', onPaneGripPointerCancel);
       grip.addEventListener('keydown', onPaneGripKeyDown);
       grip.addEventListener('dblclick', onPaneGripDblClick);
     }
-    window.addEventListener('resize', layoutPanes);
+    window.addEventListener('resize', onWindowResize);
   }
   // panelayout-coverage:end
 
@@ -7152,11 +9407,8 @@
 
   function setChatSurfaceVisible(visible) {
     if (O) O.style.display = visible ? '' : 'none';
-    // The composer's button row stays on screen on every layout: a
-    // content tab still offers New chat and ... (more
-    // actions). CSS scoped by `content-tab-open` hides the text box
-    // and the chat-only controls (Inject promptlet, model picker,
-    // Send) instead — they act on a transcript that is not on screen.
+    // A stacked content tab hides the entire composer on mobile. A
+    // mouse-only window keeps the row that opens its two drawers.
     inputAreaEl.style.display = '';
     document.body.classList.toggle('content-tab-open', !visible);
     // Compact mode's view is of the chat on screen: it goes with the
@@ -7184,7 +9436,12 @@
     // height 0, where a reveal cannot scroll; retry now that the tab
     // is visible and laid out.
     revealPendingContentLine(tab);
-    if (split) return;
+    if (split) {
+      // The view of an app that comes on screen loads
+      // (workspaceViewShown).
+      if (tab.appId) refreshSidebarDataViews(false);
+      return;
+    }
     // A content tab browses the workspace of the chat it was opened
     // from (sidebarWorkDir), which may differ from the previous tab's.
     refreshSidebarDataViews(false);
@@ -7201,8 +9458,10 @@
    */
   function renderContentTabStop() {
     const chat = getTab(chatTargetTabId());
-    stopBtn.style.display =
-      chat && !chat.isContentTab && chat.isRunning ? 'flex' : 'none';
+    const running = !!(chat && !chat.isContentTab && chat.isRunning);
+    stopBtn.style.display = running ? 'flex' : 'none';
+    // The page's running look goes with Stop (see setRunningState).
+    document.body.classList.toggle('task-running', running);
     renderStopButton();
   }
   // filechat-coverage:end
@@ -7395,10 +9654,14 @@
   // The WebSocket came back (a `ready` after a reconnect): every
   // terminal tab asks for its shell again; the daemon re-attaches one
   // that survived the outage and starts a fresh one otherwise.
-  function reattachTerminalTabs() {
+  // *all* false: only the tabs whose last ask could not go out.
+  // Returns whether the asks went out (not before authentication).
+  function reattachTerminalTabs(all) {
+    let sent = true;
     tabs.forEach(t => {
-      if (t.terminalView) t.terminalView.reconnect();
+      if (t.terminalView && !t.terminalView.reconnect(all)) sent = false;
     });
+    return sent;
   }
 
   function terminalEvent(ev) {
@@ -7443,7 +9706,7 @@
     // state; inside restoreTab the module flag still described the tab
     // the user just left, and a running tab restored from behind an
     // idle one came back with nothing folded.
-    collapseOlderPanels(O, newTab.id);
+    collapseOlderPanels(O);
     if (!newTab.isRunning) {
       stopTimer();
       removeSpinner();
@@ -7488,10 +9751,22 @@
    */
   function requestReplay(req) {
     const tab = getTab(req.tabId);
+    const prior = tab.replayRequested;
+    const taskId = taskIdStr(req.taskId);
     tab.replayRequested = {
-      taskId: taskIdStr(req.taskId),
+      taskId: taskId,
       req: req,
       at: _subagentClock,
+      // The tasks of the requests this one supersedes, one entry per
+      // request still unanswered: their replies, still on their way,
+      // would show those tasks until this one's comes, so they are
+      // dropped (task_events).  A reply of the task asked for is never
+      // dropped: the daemon may leave an earlier request unanswered.
+      superseded: !prior
+        ? []
+        : prior.taskId === ''
+          ? prior.superseded
+          : prior.superseded.concat(prior.taskId),
     };
     if (req.chatId && !tab.backendChatId) tab.statusKnown = false;
     // The transcript comes in pieces: the folded panels are fetched
@@ -7653,6 +9928,11 @@
     const clicked = taskIdStr(taskId);
     const hasTaskId = clicked !== '';
     const deferred = !tab.isContentTab && !!tab.replayPending;
+    // The replay of another task on its way would replace what a
+    // scroll shows: the clicked task is asked for too (requestReplay
+    // drops the superseded reply).
+    const replaying =
+      !!tab.replayRequested && tab.replayRequested.taskId !== clicked;
     const readBack = hasTaskId && tab.isRunning;
     if (deferred && hasTaskId && !readBack) tab.replayPending = null;
     switchToTab(tab.id);
@@ -7665,7 +9945,7 @@
     if (readBack) {
       if (!deferred) seekSoughtTask();
     } else if (!tab.isContentTab && hasTaskId) {
-      if (deferred || !scrollChatToTask(taskId)) {
+      if (deferred || !scrollChatToTask(taskId) || replaying) {
         requestReplay(
           remoteResume(
             {chatId: chatId, taskId: taskId, tabId: tab.id},
@@ -7886,8 +10166,17 @@
         t.ownerTabId = tab.ownerTabId;
     }
     tabs.splice(idx, 1);
+    // An app's window outlives its tab: it waits in the dock for the
+    // next time the app opens.
+    if (tab.appId) dockApp(tab.appId);
     disposeTabContentView(tab);
-    if (!tab.isBrowserTab && !tab.isTerminalTab && !tab.isProjectsTab) {
+    if (
+      !tab.isBrowserTab &&
+      !tab.isTerminalTab &&
+      !tab.isProjectsTab &&
+      !tab.isMeetingsTab &&
+      !tab.appId
+    ) {
       closedFileOpens.set(
         tab.contentPath + '\n' + (tab.ownerBrowseMachine || ''),
         fileOpenSeq,
@@ -7983,7 +10272,7 @@
         resolve(window.monaco);
         return;
       }
-      const base = 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min';
+      const base = 'https://cdn.jsdelivr.net/npm/monaco-editor@0.58.0/min';
       const timer = setTimeout(() => {
         retire();
         reject(new Error('Monaco load timeout'));
@@ -8085,9 +10374,13 @@
       sizeMonacoMenus(holder);
       tab.contentEditor = editor;
       appendContentMenuBar(tab, holder, editable);
+      // The editor and its menus were not there a frame ago.
+      window.KissPresence.come(holder);
       if (editable) {
         tab.contentSavedVersionId = contentVersionId(tab);
-        editor.onDidChangeModelContent(() => {
+        // On undo and redo, Monaco restores the alternative version id
+        // after the editor's change event but before the model's.
+        editor.getModel().onDidChangeContent(() => {
           setContentTabDirty(tab, contentTabUnsaved(tab));
         });
       }
@@ -8156,6 +10449,7 @@
       tab.contentEditor = editor;
       tab.contentDiffModels = models;
       appendContentMenuBar(tab, holder, false);
+      window.KissPresence.come(holder);
     }
     function onCdnFailure() {
       if (!holder.isConnected || holder.firstChild) return;
@@ -8253,7 +10547,7 @@
           run: tab => saveContentTab(tab, false),
         },
         '-',
-        {label: 'Close Editor', run: tab => closeTab(tab.id)},
+        {label: 'Close Editor', run: tab => pressTabClose(tab.id)},
       ],
     },
     {
@@ -8646,6 +10940,8 @@
       bar.appendChild(btn);
     });
     holder.parentNode.insertBefore(bar, holder);
+    // The menus were not there a frame ago: they come with the editor.
+    window.KissPresence.come(bar);
     // A previewable tab switched back to its preview while Monaco was
     // still loading: the menus appear with the source.
     if (tab.contentPreviewHolder && !tab.contentSourceMode) {
@@ -8697,7 +10993,11 @@
 
   /**
    * Point a file tab at *to*, the path its file was renamed or moved
-   * to: the tab's title and its save bar follow.
+   * to: the tab's title and its save bar follow.  A file shown without
+   * its text (a file card, a player, a picture, a PDF) is read again
+   * under its new path: its view holds the old reply's name, /file/
+   * link and path, so until the new reply comes (or when the read
+   * fails) the tab shows a card whose actions go by the new path.
    *
    * @param {object} tab The content tab.
    * @param {string} to The new path.
@@ -8705,6 +11005,20 @@
   function moveContentTab(tab, to) {
     tab.contentPath = to;
     tab.title = pathBaseName(to);
+    if (!tab.contentHasText && !tab.contentNotAFile) {
+      disposeTabContentView(tab);
+      const view = newContentViewEl(tab);
+      renderFileInfo(
+        tab,
+        view,
+        {name: tab.title, path: to},
+        '',
+        'Renamed. Reload it from disk if it does not show.',
+      );
+      appendContentRefreshBtn(tab, view);
+      if (shownContentTabId() === tab.id) showContentTab(tab);
+      reloadContentTab(tab);
+    }
     const bar = tab.contentSaveBar;
     if (!bar) return;
     paintContentSavePath(bar.querySelector('.content-save-path'), to);
@@ -10144,6 +12458,7 @@
         : 0;
     if (openSeq && openSeq <= (closedFileOpens.get(path + '\n' + machine) || 0))
       return;
+    // @@singularity:user-key-file-content@@
     // A file whose content no tab can show (binary, past its cap) that
     // was opened (a clicked link, an Explorer row) or reloaded still
     // gets its tab, which says what the file is and offers its
@@ -11281,6 +13596,12 @@
    *     pick is.
    */
   function openNewChat(machine) {
+    activateFreshChat(machine);
+    showMobileNewChatComposer();
+  }
+
+  /** Select or create the fresh chat for a user-requested New action. */
+  function activateFreshChat(machine) {
     // Over a file on a stacked surface the chat the user is on is the
     // one the file belongs to.  It comes back on screen first: the
     // composer the file hides holds whatever chat was left for a file,
@@ -11331,7 +13652,7 @@
    * Have the new chat `tab` run its first task on `machine`: where its
    * drop-down would show another machine (tabMachine), `machine`
    * becomes its pick, kept until the submit like one made in the
-   * drop-down, and the bottom strip is repainted.
+   * drop-down, and the top strip is repainted.
    *
    * @param {Object} tab A chat tab no task has touched (isFreshChat).
    * @param {string} machine The registered machine's name, '' for
@@ -11348,17 +13669,21 @@
    * Open a fresh tab for a history row's task: the tab's label names
    * the task and its transcript opens with the task panel, so the text
    * is on screen at once — read-only when there is nothing to resume,
-   * and until the replay rebuilds the transcript otherwise.
+   * and until the replay rebuilds the transcript otherwise.  The tab
+   * of a task comes with no welcome page: the one its reader was on
+   * is seen to go meanwhile (sendChatOff), and none takes its place.
+   * A welcome page that is not seen to go waits hidden at the head of
+   * the transcript, where the page has it under a task's text.
    *
    * @param {string} taskText The row's task text.
    */
   function openHistoryTaskInNewTab(taskText) {
-    createNewTab();
     const t = (taskText || '').trim();
+    createNewTab(undefined, !!t);
     if (!t) return;
     currentTaskName = t;
     setShownTask(t);
-    hideWelcome();
+    if (!welcomeLeaveTimer) O.appendChild(welcome);
     setOwnTaskPanel(O, t);
   }
 
@@ -11369,8 +13694,11 @@
    * @param {string=} machine The registered machine the chat's tasks
    *     run on (the strip's drop-down shows it picked); '' or omitted
    *     for this machine.
+   * @param {boolean=} tasked The tab is opened for a task that its
+   *     caller shows in it next (openHistoryTaskInNewTab): it comes
+   *     with no welcome page.
    */
-  function createNewTab(machine) {
+  function createNewTab(machine, tasked) {
     // Opening a chat is the user taking over: the launch is over, and no
     // backend event may move them off the tab they just asked for.
     closeLaunchSwitch();
@@ -11380,6 +13708,7 @@
     saveCurrentTab();
     const tab = makeTab('new chat');
     tab.inputValue = pendingText;
+    tab.welcomeVisible = !tasked;
     // Picked before the tab shows, so its first header repaint and
     // the side panels' sync (restoreTab) already see the machine; a
     // tab opened without one shows the global pick (tabMachine).
@@ -11497,8 +13826,20 @@
       }
     });
     const shownChat = getTab(chatTabIdForHost());
+    // Whether that chat shows the welcome page: on screen it is the
+    // page's display that says, behind a file what the chat left with
+    // (saveCurrentTab).
+    const onWelcome =
+      !!shownChat &&
+      (shownChat.id === activeTabId
+        ? welcome.style.display !== 'none'
+        : shownChat.welcomeVisible);
     transport.setState({
       chatId: shownChat ? persistedTabId(shownChat) : '',
+      // The chat on screen shows a task: the next page instance keeps
+      // its welcome page out of sight until the daemon has listed the
+      // tabs (welcomeHeld), as this one does while it waits for them.
+      chatHasTask: welcomeHeld || (!!shownChat && !onWelcome),
       inputDrafts,
       askDrafts,
       // sharing-coverage:start
@@ -11771,6 +14112,15 @@
         if (e.chatId) {
           tab.hasRunTask = true;
           tab.statusKnown = false;
+          // Its chat has a transcript, which is on its way: put on
+          // screen before that, the tab shows no welcome page.  The
+          // chat this page went away from on its welcome page had no
+          // task (chatHasTask): it comes back as it left, and the
+          // daemon's offer of its transcript says whether it has one
+          // now (the `replay_deferred` case, withdrawWelcome).
+          // welcomestarters-coverage:start
+          tab.welcomeVisible = !welcomeHeld && e.tabId === savedActiveTabId;
+          // welcomestarters-coverage:end
         }
       } else if (!tab.isSubagentTab && e.title) {
         tab.title = clipTabTitle(e.title);
@@ -11807,9 +14157,13 @@
         : pending.misses >= PENDING_OPEN_MAX_MISSES;
       if (settled) pendingOpenTabs.delete(id);
     });
-    // A snapshot without the id confirms the close: the shield lifts.
+    // A snapshot without the id confirms the close: the shield lifts --
+    // unless it answers not even the tab's open, still pending after it
+    // on a daemon that echoes acks: taken before the open, it says
+    // nothing of the close, and the open's answer may still list the tab.
     pendingCloseTabs.forEach((_shield, id) => {
-      if (!listedClosed.has(id)) pendingCloseTabs.delete(id);
+      if (listedClosed.has(id) || (acked && pendingOpenTabs.has(id))) return;
+      pendingCloseTabs.delete(id);
     });
 
     // A removed registry tab takes its local sub-agent descendants
@@ -11864,7 +14218,7 @@
     // Only chat tabs and their sub-agent descendants are removed here
     // (content tabs are never in the registry and carry no
     // parentTabId), so there is no editor to dispose.
-    removedIds.forEach(forgetClosedTabState);
+    for (const t of tabs) if (removedIds.has(t.id)) forgetClosedTabState(t);
     tabs = next;
     // placeSubagentTabAfterParent splices `tabs`, so walk a copy: each
     // sub-agent is visited once, in its current order, and sibling
@@ -11908,11 +14262,15 @@
       }
       // The previously selected tab is gone: the draft the boot tab
       // showed for it follows the screen to the tab taking it
-      // (restoreTab shows tab.inputValue).
+      // (restoreTab shows tab.inputValue).  Once the persisted copies
+      // expired (an empty registry came first), the placeholder's text
+      // is that draft.
       const activeDraft =
         savedInputDrafts && savedActiveTabId
           ? savedInputDrafts[savedActiveTabId]
-          : '';
+          : retiredPlaceholder
+            ? inp.value
+            : '';
       // A tab that holds files of its own (read, being read or
       // refused) keeps its draft whole: the text on screen, given to
       // it, would be sent with files attached to another text.
@@ -11948,10 +14306,20 @@
       // or the chat closed elsewhere keeps its timer, spinner, task and
       // transcript alive under the file.
       if (target.isContentTab) clearChatSurface();
+      // The welcome page of the placeholder was no chat's: a chat with
+      // a task takes its place at once, and it is not seen to go
+      // (sendChatOff).
+      if (retiredPlaceholder && !target.welcomeVisible) hideWelcome();
       activateAdjacentTab(target);
     }
     savedActiveTabId = '';
     savedInputDrafts = null;
+    // The tab on screen is the registry's now, or a chat with no task:
+    // the welcome page is its to show or not (see welcomeHeld).
+    welcomeHeld = false;
+    welcome.style.visibility = '';
+    // So is the model the composer's button names (awaitModelBtn).
+    tabsListed = true;
     // Nor does a saved machine, project or budget pick outlive its
     // tab: a tab that closed while this page was away never closes
     // here (forgetClosedTabState).
@@ -11963,6 +14331,9 @@
     }
     // chatdefaults-coverage:start
     if (picksMoved) showChatDefaults();
+    // A snapshot may be the first to name a folder for the chat on
+    // screen (a row's pickedWorkDir or workDir): the strip shows it.
+    if (chatWorkDir(activeMachine())) revealWorkDir();
     // chatdefaults-coverage:end
     reportSurvivingChatTab();
     // A chat on its way into a tab since before the last reconnect,
@@ -11998,22 +14369,14 @@
   const DRAWERS_VERSION = 3;
   const isMobileRemote = isMobileRemoteWebApp();
   // A phone or tablet reaches the chats and the task info by swiping
-  // (the phone screens, see onMobileSwipe), so remote-codex.css drops
-  // the composer's two drawer buttons under this class.  A narrow
-  // mouse-only window keeps them: it cannot swipe.
+  // (the phone screens, see onMobileSwipe) and through the screen
+  // switcher (#phone-nav), so remote-codex.css drops the composer's
+  // two drawer buttons under this class.  A narrow mouse-only window
+  // keeps them: it cannot swipe.
   if (isMobileRemote) document.body.classList.add('remote-mobile');
-  // The composer stays reachable by default. On a phone the textbox folds
-  // away while a task is running (see syncMobileInputDrawer) to give the
-  // transcript more room; the button bar below it stays visible then.
-  // A click on #input-drawer-btn folds the whole composer away, the
-  // button bar too, and leaves that button alone to bring it back (see
-  // applyDrawerState).  Only such a click may fold it across a reload, so
-  // a folded composer is restored only when the persisted blob says a
-  // click put it there.
-  // `inputDrawerUserSet` records that click; without it the default wins,
-  // which is what keeps a reload or a reconnect from re-folding a composer
-  // the user never folded.
-  let inputDrawerCollapsed = false;
+  // A phone starts folded, even after a reload of an open composer.
+  // On desktop only a deliberate fold carries over to the next visit.
+  let inputDrawerCollapsed = isMobileRemote;
   let inputDrawerUserSet = false;
   // The state the host persisted before this load (null on a first
   // boot); read once for the drawer, draft and machine-pick blocks.
@@ -12023,7 +14386,11 @@
       bootState &&
       typeof bootState === 'object' &&
       bootState.drawersVersion >= DRAWERS_VERSION;
-    if (_drawersTrusted && bootState.inputDrawerUserSet) {
+    if (
+      _drawersTrusted &&
+      bootState.inputDrawerUserSet &&
+      (!isMobileRemote || bootState.inputDrawerCollapsed)
+    ) {
       inputDrawerCollapsed = !!bootState.inputDrawerCollapsed;
       inputDrawerUserSet = true;
     }
@@ -12147,10 +14514,20 @@
 
   const O = document.getElementById('output');
   const welcome = document.getElementById('welcome');
+  // The page reloaded on a chat that showed a task (persistTabState,
+  // chatHasTask): until the daemon's first list of the tabs
+  // (reconcileTabs) puts that chat back, the welcome page of the boot
+  // placeholder is kept out of sight rather than flashed before the
+  // chat's transcript.  It keeps its place and its display, which is
+  // what the page goes by.
+  // welcomestarters-coverage:start
+  let welcomeHeld = !!(bootState && bootState.chatHasTask);
+  if (welcomeHeld) welcome.style.visibility = 'hidden';
+  // welcomestarters-coverage:end
   const inp = document.getElementById('task-input');
-  // The placeholder the composer goes back to once a pending
-  // ask_user_question is answered (syncAskComposer).
-  inp.dataset.defaultPlaceholder = inp.placeholder;
+  // syncAskComposer restores the current task hint after an answer.
+  const fullTaskHint = inp.placeholder;
+  let taskHint = fullTaskHint;
   // Pending deferred composer focus retries (focusInputWithRetry).
   let inputFocusRetryTimers = [];
   const sendBtn = document.getElementById('send-btn');
@@ -12232,6 +14609,9 @@
   const summariesToggleBtn = document.getElementById('cfg-summaries');
   const shareBtn = document.getElementById('share-btn');
   const inputDrawerBtn = document.getElementById('input-drawer-btn');
+  // The Stop that stands beside that button while a phone's composer
+  // is folded away and a task runs (the remote stylesheet shows it).
+  const drawerStopBtn = document.getElementById('drawer-stop-btn');
   const inputAreaEl = document.getElementById('input-area');
   const statusTokens = document.getElementById('status-tokens');
   const statusBudget = document.getElementById('status-budget');
@@ -12315,14 +14695,16 @@
   const metaPanel = document.getElementById('meta-panel');
   // ---- Task-info panel sections: collapse, scroll, vertical resize ----
   //
-  // #meta-panel stacks <section class="meta-section"> elements
-  // (Machines, Explorer, whatever comes next).  Each is a header row with
-  // a chevron toggle button (.meta-section-toggle) and a scrolling body
+  // #meta-panel stacks <section class="meta-section"> elements (the
+  // Apps, then the Recommendations).  Each is a header row with a
+  // chevron toggle button (.meta-section-toggle) and a scrolling body
   // (.meta-section-body); the section wrappers are `display: contents`,
   // so headers and bodies are the panel's own flex items and a header
-  // is never squeezed.  By default every expanded body gets an EQUAL
-  // share of the height the headers leave (flex: 1 1 0px), whatever its
-  // content: a body with more content than its share scrolls.  The
+  // is never squeezed.  By default an expanded body gets its
+  // section's data-share of the height the headers leave (flex:
+  // <share> 1 0px, metaSectionWeight: the Apps three parts,
+  // Recommendations one), whatever its content: a body with more
+  // content than its share scrolls.  The
   // .meta-section-resizer after a section is the separator line before
   // the next shown section; while both sides are expanded it drags the
   // boundary: the body above takes a fixed height (flex: 0 1 <px>), the
@@ -12334,54 +14716,34 @@
   // as headers over 0px bodies; applyMetaSectionLayout publishes the
   // equal share as --meta-body-share on the panel.  Collapse state
   // and dragged heights persist in localStorage; every section starts
-  // expanded, except on the first load after an install or an update
-  // (resetMetaSectionsForVersion folds the stack).  A
-  // .meta-section-pinned section (Recommendations) sits on the bottom
-  // strip (metaSectionPinned): its body is as tall as its content
-  // (main.css, at most an equal share) instead of taking a share, so
-  // the last body that SHARES fills the leftover height and a
-  // separator is a handle only between bodies that share; and only
-  // its own chevron folds it, whatever happens to the other sections
-  // (stackedMetaSections).  Adding a
-  // panel is one more <section> plus its resizer in chat.html: nothing
-  // else here names a particular section.
-  //
-  // A TABBED section (Apps · Explorer · Source Control, Skills ·
-  // Extensions · Plugins, Connectors · Schedule · Spend) has a tab strip
-  // (.meta-tabs, role tablist) under its header.  A tab (.meta-tab)
-  // names its pane with aria-controls, and the pane of the picked tab
-  // is the one on show (selectMetaTab); the pick persists in
-  // localStorage like the collapse state.  The panes either share the
-  // section's one body (Skills · Extensions · Plugins) or are
-  // .meta-pane elements with a body each, and then the body of the
-  // pane on show is the section's (metaSectionBody).  What else in
-  // the section is of one pane only (a header button, a search row)
-  // names that pane with data-pane and shows with it.
+  // expanded, and the first load after an install or an update opens
+  // them all again and forgets dragged heights
+  // (resetMetaSectionsForVersion).  Adding a panel is one more
+  // <section> plus its resizer in chat.html: nothing else here names
+  // a particular section.
   const META_SECTION_COLLAPSED_KEY = 'kiss-meta-section-collapsed:';
   const META_SECTION_HEIGHT_KEY = 'kiss-meta-section-h:';
-  const META_SECTION_TAB_KEY = 'kiss-meta-section-tab:';
   const META_SECTION_KEY_STEP = 16;
-  /** Dragged body heights (px) by section id; absent = an equal share. */
+  /** Dragged body heights (px) by section id; absent = its share. */
   const metaSectionHeights = {};
-  /**
-   * How far the section's body was scrolled when a tab's pane was
-   * last on show (px), by tab id; absent = at its top.
-   */
-  const metaTabScrollTops = {};
+  // The separator drag in progress ({resizer, pointerId}), or null: one
+  // at a time in the panel, and only its pointer moves its boundary or
+  // ends it (ownsGesture).
+  let metaSectionDrag = null;
+
+  /** End the separator drag (its pointer let go or lost, the window left). */
+  function endMetaSectionDrag() {
+    metaSectionDrag = null;
+    document.body.classList.remove('meta-section-resizing');
+  }
 
   function metaSections() {
     return Array.from(document.querySelectorAll('#meta-panel > .meta-section'));
   }
 
-  /**
-   * A section's scrolling body: its own, or for a tabbed section whose
-   * panes have a body each (.meta-pane) the one of the pane on show.
-   */
+  /** A section's scrolling body. */
   function metaSectionBody(section) {
-    return section.querySelector(
-      '.meta-section > .meta-section-body, ' +
-        '.meta-pane:not([hidden]) > .meta-section-body',
-    );
+    return section.querySelector('.meta-section > .meta-section-body');
   }
 
   /** The separator right after a section (null when the markup has none). */
@@ -12403,23 +14765,16 @@
     );
   }
 
-  /** Whether a section is pinned to the bottom strip (Recommendations). */
-  function metaSectionPinned(section) {
-    return section.classList.contains('meta-section-pinned');
-  }
-
   /**
-   * The sections that fold and open together (a click on a header, a
-   * task start): every one but a pinned one, which stays as its own
-   * chevron left it.
+   * How many parts of the panel's free height a section's body takes
+   * beside the others: its data-share (chat.html: the Apps section 3,
+   * Recommendations 1), else 1.
+   *
+   * @param {Element} section The .meta-section element.
+   * @returns {number} The parts.
    */
-  function stackedMetaSections() {
-    return metaSections().filter(section => !metaSectionPinned(section));
-  }
-
-  /** Whether a section's body takes a share of the panel: expanded, not pinned. */
-  function metaSectionShares(section) {
-    return metaSectionExpanded(section) && !metaSectionPinned(section);
+  function metaSectionWeight(section) {
+    return Number(section.dataset.share) || 1;
   }
 
   /**
@@ -12429,15 +14784,16 @@
    */
   function applyMetaSectionLayout() {
     const sections = metaSections();
-    const sharing = sections.filter(metaSectionShares);
-    const last = sharing[sharing.length - 1];
+    const expanded = sections.filter(metaSectionExpanded);
+    const last = expanded[expanded.length - 1];
     for (const section of sections) {
       const body = metaSectionBody(section);
-      // A pinned body is sized by main.css alone.
-      if (body && !metaSectionPinned(section)) {
+      if (body) {
         const h = metaSectionHeights[section.id];
         body.style.flex =
-          section === last || h === undefined ? '1 1 0px' : '0 1 ' + h + 'px';
+          section === last || h === undefined
+            ? metaSectionWeight(section) + ' 1 0px'
+            : '0 1 ' + h + 'px';
       }
       const resizer = metaSectionResizer(section);
       if (!resizer) continue;
@@ -12446,46 +14802,25 @@
         !metaSectionShown(section) || !below.some(metaSectionShown);
       const draggable =
         !resizer.hidden &&
-        metaSectionShares(section) &&
-        below.some(metaSectionShares);
+        metaSectionExpanded(section) &&
+        below.some(metaSectionExpanded);
       resizer.classList.toggle('static', !draggable);
       resizer.setAttribute('aria-disabled', draggable ? 'false' : 'true');
       resizer.tabIndex = draggable ? 0 : -1;
     }
-    pinMetaSectionsToBottom(sections);
-    publishMetaSectionShare(sections.filter(metaSectionExpanded));
-  }
-
-  /**
-   * Pin a shown pinned section (Recommendations) to the bottom strip:
-   * the separator over it (the one after the shown section above it;
-   * its own header when no section shows above it) gets the
-   * `meta-pin-start` class, whose auto top margin (main.css) takes the
-   * free height the strip's own auto margin holds otherwise, so the
-   * empty room opens above the section, not under it.
-   *
-   * @param {Element[]} sections The panel's sections.
-   */
-  function pinMetaSectionsToBottom(sections) {
-    for (const el of document.querySelectorAll('#meta-panel .meta-pin-start'))
-      el.classList.remove('meta-pin-start');
-    const shown = sections.filter(metaSectionShown);
-    const pinned = shown.find(metaSectionPinned);
-    if (!pinned) return;
-    const above = shown[shown.indexOf(pinned) - 1];
-    const start =
-      (above && metaSectionResizer(above)) || pinned.firstElementChild;
-    start.classList.add('meta-pin-start');
+    publishMetaSectionShare(expanded);
   }
 
   /**
    * The lowest bottom edge of the boxes laid out in *box*: its
-   * children, and for a child that is `display: contents` (a section,
-   * the panes of a tabbed section) that child's own, as far down as
+   * children, and for a child that is `display: contents` (a section)
+   * that child's own, as far down as
    * that goes.  A box ends where its bottom margin does: the bottom
    * strip's takes the panel's bottom padding back (main.css
    * #meta-footer), so the strip itself ends that much lower.
-   * -Infinity when none has a box.
+   * -Infinity when none has a box.  A part that is out of the layout
+   * (`position: absolute`: one that left and still fades out where
+   * it stood, holdSidePart) is not laid out in *box*.
    *
    * @param {Element} box The flex container.
    * @returns {number} The bottom edge, in viewport pixels.
@@ -12498,6 +14833,7 @@
         bottom = Math.max(bottom, flexItemsBottom(child));
         continue;
       }
+      if (style.position === 'absolute') continue;
       const r = child.getBoundingClientRect();
       if (r.width || r.height) {
         bottom = Math.max(
@@ -12535,21 +14871,13 @@
 
   /**
    * Set --meta-body-share on #meta-panel to the height one expanded
-   * body gets when all of them share the panel equally (a pinned body
-   * counts as one of them, though it may take less); main.css derives
+   * body gets when all of them share the panel equally; main.css derives
    * every body's minimum height from it.  Measured, not computed: the
    * bodies fill exactly what the headers, status lines, separators,
    * margins and padding leave, whatever the surface's CSS, so their
    * heights add up to that free space.  The exceptions: minimums
    * left over from a taller panel, which overflow it (that excess is
-   * what the panel cuts off, metaPanelCut, and comes off again), and
-   * a panel none of whose bodies takes a share (only a pinned one is
-   * open), where the auto margin over the bottom group (the strip's,
-   * or the pinned section's: pinMetaSectionsToBottom) holds the rest
-   * of the free space and is counted in.  So the share never depends
-   * on how tall a pinned body is, which main.css caps at it.  Nor on
-   * the folder dialog open at the top of the Explorer, which has room
-   * the bodies gave it (main.css) and get back: it counts as theirs.
+   * what the panel cuts off, metaPanelCut, and comes off again).
    * Nothing is touched to measure, so scroll positions stay.  0px
    * without layout (jsdom, a display:none panel).
    */
@@ -12560,13 +14888,7 @@
       const body = metaSectionBody(section);
       if (body) bodies += body.getBoundingClientRect().height;
     }
-    const picker = metaPanel.querySelector('#folder-picker');
-    if (picker) bodies += picker.getBoundingClientRect().height;
-    const holder = metaPanel.querySelector('.meta-pin-start');
-    const slack = holder
-      ? parseFloat(window.getComputedStyle(holder).marginTop) || 0
-      : 0;
-    const free = Math.max(0, bodies + slack - metaPanelCut());
+    const free = Math.max(0, bodies - metaPanelCut());
     const share = expanded.length ? free / expanded.length : 0;
     metaPanel.style.setProperty('--meta-body-share', share.toFixed(2) + 'px');
   }
@@ -12604,10 +14926,10 @@
   const META_SECTIONS_VERSION_KEY = 'kiss-meta-sections-version';
 
   /**
-   * The first page load after an install or an update: fold every
-   * section of the stack and open the pinned one, whatever collapse
-   * state this browser profile stored before, so the panel shows its
-   * pinned section (Recommendations) alone.  *version* is the
+   * The first page load after an install or an update: open every
+   * section, whatever collapse state this browser profile stored
+   * before, so the panel shows the Apps over the Recommendations as
+   * a new install does.  *version* is the
    * daemon's running version, the same stamp tips.js keys its
    * once-per-version guard on (the page embeds it in window.__TIPS__
    * and the daemon re-sends it with `tipsData`); the version is
@@ -12628,8 +14950,10 @@
       /* storage unavailable: treat the load as the first of this version */
     }
     if (seen === version) return;
-    for (const section of metaSections())
-      markMetaSectionCollapsed(section, !metaSectionPinned(section));
+    for (const section of metaSections()) {
+      markMetaSectionCollapsed(section, false);
+      storeMetaSectionHeight(section, undefined);
+    }
     applyMetaSectionLayout();
     try {
       localStorage.setItem(META_SECTIONS_VERSION_KEY, version);
@@ -12640,7 +14964,7 @@
 
   /**
    * Fix a section's body height (px) and persist it.  Pass undefined to
-   * return the body to its equal share of the panel.
+   * return the body to its share of the panel (metaSectionWeight).
    */
   function setMetaSectionHeight(section, height) {
     storeMetaSectionHeight(section, height);
@@ -12672,7 +14996,7 @@
    * arrow keys move the boundary between that section's body and the
    * expanded bodies below it (each keeps the minimum height main.css
    * gives .meta-section-body); a double-click returns the section to
-   * its equal share.
+   * its share (metaSectionWeight).
    */
   function setupMetaSectionResizer(resizer) {
     const section = resizer.previousElementSibling;
@@ -12681,14 +15005,12 @@
     let startY = 0;
     let startH = 0;
     let maxH = 0;
-    let dragging = false;
 
     /**
      * Record the start height and the drag's range, and pin every
      * expanded body ABOVE the section at its current height: equal-share
      * bodies there would otherwise give up or take space as the
-     * boundary moves, shifting the separators above it.  Only the
-     * bodies that share count: a pinned section's keeps its height.
+     * boundary moves, shifting the separators above it.
      */
     function measure() {
       const sections = metaSections();
@@ -12697,7 +15019,7 @@
         const otherBody = metaSectionBody(other);
         if (
           otherBody &&
-          metaSectionShares(other) &&
+          metaSectionExpanded(other) &&
           metaSectionHeights[other.id] === undefined
         )
           storeMetaSectionHeight(
@@ -12710,7 +15032,7 @@
       maxH = startH;
       for (const other of sections.slice(index + 1)) {
         const otherBody = metaSectionBody(other);
-        if (otherBody && metaSectionShares(other))
+        if (otherBody && metaSectionExpanded(other))
           maxH += otherBody.getBoundingClientRect().height;
       }
     }
@@ -12733,26 +15055,38 @@
       resizer.setAttribute('aria-valuemax', String(Math.round(maxH)));
     }
 
-    function endDrag() {
-      if (!dragging) return;
-      dragging = false;
-      document.body.classList.remove('meta-section-resizing');
+    /** Whether `e` is of this separator's drag's pointer. */
+    function ownsDrag(e) {
+      return (
+        ownsGesture(metaSectionDrag, e) && metaSectionDrag.resizer === resizer
+      );
+    }
+
+    /** The drag's pointer is let go, cancelled or lost. */
+    function endDrag(e) {
+      if (ownsDrag(e)) endMetaSectionDrag();
     }
 
     resizer.addEventListener('pointerdown', e => {
-      if (e.button !== 0 || resizer.classList.contains('static')) return;
+      if (
+        e.button !== 0 ||
+        metaSectionDrag ||
+        resizer.classList.contains('static')
+      )
+        return;
       e.preventDefault();
-      dragging = true;
+      metaSectionDrag = {resizer, pointerId: e.pointerId};
       startY = e.clientY;
       measure();
       document.body.classList.add('meta-section-resizing');
-      if (resizer.setPointerCapture) resizer.setPointerCapture(e.pointerId);
+      capturePointer(resizer, e);
     });
     resizer.addEventListener('pointermove', e => {
-      if (dragging) resizeTo(startH + e.clientY - startY);
+      if (ownsDrag(e)) resizeTo(startH + e.clientY - startY);
     });
     resizer.addEventListener('pointerup', endDrag);
     resizer.addEventListener('pointercancel', endDrag);
+    resizer.addEventListener('lostpointercapture', endDrag);
     resizer.addEventListener('dblclick', () => {
       if (!resizer.classList.contains('static'))
         setMetaSectionHeight(section, undefined);
@@ -12772,120 +15106,14 @@
   }
 
   /**
-   * A click on a section's header: a collapsed section of the stack
-   * opens and every other one of the stack folds (the panel shows one
-   * section at a time, as much of it as fits, over its pinned one); an
-   * open section just folds.  The pinned section folds and opens
-   * alone.
+   * A click on a section's header: the section folds, or opens.
    *
    * @param {Element} section The .meta-section element clicked.
    */
   function onMetaSectionToggle(section) {
-    const collapsed = section.classList.contains('collapsed');
-    if (!collapsed || metaSectionPinned(section)) {
-      setMetaSectionCollapsed(section, !collapsed);
-      return;
-    }
-    for (const other of stackedMetaSections())
-      markMetaSectionCollapsed(other, other !== section);
-    applyMetaSectionLayout();
-  }
-
-  /** The tabs of a tab strip, in order. */
-  function metaTabs(strip) {
-    return Array.from(strip.querySelectorAll('.meta-tab'));
-  }
-
-  /**
-   * Show the pane of a tab of a tabbed section instead of the one on
-   * show, scrolled as it was left, and with it what else in the
-   * section is that pane's alone ([data-pane]: a header button, a
-   * search row).  The other panes keep what they hold for when their
-   * tab is picked again.  The pick persists.
-   *
-   * @param {Element} tab The .meta-tab to pick.
-   */
-  function selectMetaTab(tab) {
-    const section = tab.closest('.meta-section');
-    const tabs = metaTabs(tab.parentElement);
-    const shown = tabs.find(
-      other => other.getAttribute('aria-selected') === 'true',
-    );
-    // Read before any pane is shown or hidden: a body the panes share
-    // is scrolled elsewhere once its layout has two panes, or none,
-    // and a hidden pane's own body has no scroll offset to read.
-    metaTabScrollTops[shown.id] = metaSectionBody(section).scrollTop;
-    const paneId = tab.getAttribute('aria-controls');
-    for (const other of tabs) {
-      const picked = other === tab;
-      other.setAttribute('aria-selected', String(picked));
-      other.tabIndex = picked ? 0 : -1;
-      document.getElementById(other.getAttribute('aria-controls')).hidden =
-        !picked;
-    }
-    for (const el of section.querySelectorAll('[data-pane]'))
-      el.hidden = el.dataset.pane !== paneId;
-    // The body of the pane now on show takes the section's share.
-    applyMetaSectionLayout();
-    metaSectionBody(section).scrollTop = metaTabScrollTops[tab.id] || 0;
-    try {
-      localStorage.setItem(META_SECTION_TAB_KEY + section.id, tab.id);
-    } catch (_e) {
-      /* storage unavailable: the pick lasts for this page only */
-    }
-  }
-
-  /** A click on a tab picks it. */
-  function onMetaTabClick(e) {
-    selectMetaTab(e.currentTarget);
-  }
-
-  /**
-   * The keyboard in a tab strip (the WAI-ARIA tabs pattern, a tab
-   * picked as it is reached): ArrowLeft and ArrowRight go to the tab
-   * before and after, around the ends, Home and End to the first and
-   * the last.  The picked tab is the strip's one Tab stop.  The tab
-   * reached is clicked, so whatever else listens for a pick of it (a
-   * view that loads when it shows) hears this one too.
-   *
-   * @param {KeyboardEvent} e The keydown, on a tab.
-   */
-  function onMetaTabKey(e) {
-    const tabs = metaTabs(e.currentTarget);
-    const count = tabs.length;
-    const at = tabs.indexOf(e.target);
-    let to = -1;
-    if (e.key === 'ArrowLeft') to = (at + count - 1) % count;
-    else if (e.key === 'ArrowRight') to = (at + 1) % count;
-    else if (e.key === 'Home') to = 0;
-    else if (e.key === 'End') to = count - 1;
-    if (to < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
-    e.preventDefault();
-    tabs[to].click();
-    tabs[to].focus();
-  }
-
-  /**
-   * Wire the tab strips of the tabbed sections, and pick in each the
-   * tab that was picked when the page was last open (the first one,
-   * as chat.html has it, when none is stored).
-   */
-  function setupMetaTabs() {
-    for (const strip of document.querySelectorAll('#meta-panel .meta-tabs')) {
-      const tabs = metaTabs(strip);
-      strip.addEventListener('keydown', onMetaTabKey);
-      for (const tab of tabs) tab.addEventListener('click', onMetaTabClick);
-      let stored = null;
-      try {
-        stored = localStorage.getItem(
-          META_SECTION_TAB_KEY + strip.closest('.meta-section').id,
-        );
-      } catch (_e) {
-        /* storage unavailable: every strip starts on its first tab */
-      }
-      const picked = tabs.find(tab => tab.id === stored);
-      if (picked) selectMetaTab(picked);
-    }
+    const seen = seenSidePanel();
+    setMetaSectionCollapsed(section, !section.classList.contains('collapsed'));
+    settleSidePanel(seen);
   }
 
   function setupMetaSections() {
@@ -12901,7 +15129,7 @@
         );
         height = localStorage.getItem(META_SECTION_HEIGHT_KEY + section.id);
       } catch (_e) {
-        /* storage unavailable: every section starts expanded, equal share */
+        /* storage unavailable: every section starts expanded, at its share */
       }
       if (collapsed === '1') markMetaSectionCollapsed(section, true);
       if (height !== null && /^\d+$/.test(height))
@@ -12912,7 +15140,8 @@
     )) {
       setupMetaSectionResizer(resizer);
     }
-    setupMetaTabs();
+    // A window left mid-drag may never see its pointer let go.
+    window.addEventListener('blur', endMetaSectionDrag);
     applyMetaSectionLayout();
     // The page knows the running version at load.
     if (window.__TIPS__ && typeof window.__TIPS__.version === 'string')
@@ -12948,12 +15177,15 @@
   // (src/kiss/agents/seas/eta/eta_sea.py) short answer to "what has
   // this task done so far, and what are its partial results?" for the
   // task running in the visible tab. The daemon shares this update
-  // with the sidebar. It runs /eta automatically every 5 minutes
-  // while a page has the task's chat on its screen (the page says so,
-  // syncTaskSeen) and every 30 minutes otherwise, when the user
-  // presses Refresh, and when the user puts the chat on screen in the
-  // place of another (setMetaInfoTarget). The client checks for the
-  // latest result every META_INFO_POLL_MS while the task runs and
+  // with the sidebar. It runs /eta automatically when the task starts,
+  // again once the last run's answer is as old as the task was when
+  // that run was asked for (two minutes at least: about each time the
+  // task is twice as old), and every 5 minutes at
+  // the latest while a page has the task's chat on its screen (the
+  // page says so, syncTaskSeen), every 30 minutes otherwise, when the
+  // user presses Refresh, and when the user puts the chat on screen in
+  // the place of another (setMetaInfoTarget). The client checks for
+  // the latest result every META_INFO_POLL_MS while the task runs and
   // something on screen shows it (taskUpdateWanted);
   // the reply's sig makes an unchanged update cost one small message
   // per poll, and a run in flight renders as the block's "updating"
@@ -13040,8 +15272,8 @@
    */
   function taskUpdateBodyHTML(text) {
     if (/^\s*</.test(text)) return kissSanitize(text);
-    if (typeof marked !== 'undefined') return kissSanitize(marked.parse(text));
-    return esc(text);
+    const html = renderedMarkdown(text);
+    return html === null ? esc(text) : html;
   }
 
   /** Format an epoch-ms timestamp as a short local clock time. */
@@ -13058,9 +15290,10 @@
   // A task update carries the update agent's estimate of when the task
   // finishes (the taskUpdate fields etaAt, etaLowAt and etaHighAt: the
   // most likely, the earliest and the latest plausible time, epoch ms;
-  // all 0 without an estimate).  #meta-info-eta words it as the time
+  // all 0 without an estimate; etaAskedAt: the instant they count
+  // from).  #meta-info-eta words it as the time
   // left, "About 12 min left (8 to 20 min), done around 09:14", and
-  // counts it down between updates: the line is rewritten every
+  // ages it between updates (agedEta): the line is rewritten every
   // META_ETA_TICK_MS while an estimate is shown.  No estimate, no
   // timer: the line empties and the timer stops when an update has no
   // estimate and whenever the progress block empties (renderTaskUpdate(null):
@@ -13069,18 +15302,21 @@
   const metaInfoEta = document.getElementById('meta-info-eta');
   const META_ETA_TICK_MS = 15000;
   const ETA_MINUTE_MS = 60000;
-  /** The shown estimate ({at, low, high}, epoch ms); null without one. */
+  /** The shown estimate ({at, low, high, asked}, epoch ms); null without one. */
   let metaEta = null;
   let metaEtaTimer = null;
 
   /**
    * The estimate a taskUpdate reply carries.  A reply with the likely
-   * time alone is a point estimate: its bounds are that time.
+   * time alone is a point estimate: its bounds are that time.  `asked`
+   * is the instant the estimate counts from (etaAskedAt): 0 in the
+   * reply of a daemon of an earlier release, whose estimate is counted
+   * down as it is.
    *
-   * @param {{etaAt?: number, etaLowAt?: number, etaHighAt?: number}} ev
-   *     The reply.
-   * @returns {{at: number, low: number, high: number}|null} The
-   *     estimate, null when the reply has none.
+   * @param {{etaAt?: number, etaLowAt?: number, etaHighAt?: number,
+   *     etaAskedAt?: number}} ev The reply.
+   * @returns {{at: number, low: number, high: number, asked: number}|null}
+   *     The estimate, null when the reply has none.
    */
   function taskUpdateEta(ev) {
     const at = Number(ev.etaAt);
@@ -13089,21 +15325,192 @@
       at: at,
       low: Number(ev.etaLowAt) || at,
       high: Number(ev.etaHighAt) || at,
+      asked: Number(ev.etaAskedAt) || 0,
+    };
+  }
+
+  // ---- An estimate ages while its task keeps running ----
+  //
+  // An estimate is a distribution of the task's finish: half of the
+  // finishes come before the likely time, a tenth before the low end
+  // and a tenth after the high end, with a normal curve in the
+  // logarithm of the time on each side of the likely one.  The task
+  // still runs, which rules out every finish before now: the line
+  // shows the middle and the 10% and 90% points of the finishes still
+  // possible instead of counting the first estimate down to zero.
+  // This is the arithmetic of kiss.agents.sorcar.eta_aging.aged, by
+  // which the judge of the estimates scores what the panel shows.
+
+  // The ends of a range are this many spreads from the likely time.
+  const ETA_RANGE_SPREADS = 1.2815515655446004;
+  // The spread (ln units) of a range end that equals the likely time.
+  const ETA_MIN_SPREAD = 0.1;
+  // Further out the curve is below what a float tells from zero: an
+  // older estimate ages on in proportion to its age.
+  const ETA_MAX_SPREADS = 8;
+
+  /**
+   * The share of the standard normal curve above *z* (the erfc of
+   * Numerical Recipes: off by less than 1.2e-7 of the share, in the
+   * tails too).
+   *
+   * @param {number} z The point.
+   * @returns {number} The share, between 0 and 1.
+   */
+  function normalAbove(z) {
+    const x = Math.abs(z) / Math.SQRT2;
+    const t = 1 / (1 + 0.5 * x);
+    const series =
+      1.00002368 +
+      t *
+        (0.37409196 +
+          t *
+            (0.09678418 +
+              t *
+                (-0.18628806 +
+                  t *
+                    (0.27886807 +
+                      t *
+                        (-1.13520398 +
+                          t *
+                            (1.48851587 +
+                              t * (-0.82215223 + t * 0.17087277)))))));
+    const tail = 0.5 * t * Math.exp(-x * x - 1.26551223 + t * series);
+    return z < 0 ? 1 - tail : tail;
+  }
+
+  /**
+   * The point of the standard normal curve that has the share *p* of
+   * the curve below it, for a share of 0.9 at most (Acklam's
+   * algorithm: off by less than 1.2e-9 of the point).
+   *
+   * @param {number} p The share, above 0.
+   * @returns {number} The point.
+   */
+  function normalPoint(p) {
+    if (p < 0.02425) {
+      const q = Math.sqrt(-2 * Math.log(p));
+      return (
+        (((((-7.784894002430293e-3 * q - 3.223964580411365e-1) * q -
+          2.400758277161838) *
+          q -
+          2.549732539343734) *
+          q +
+          4.374664141464968) *
+          q +
+          2.938163982698783) /
+        ((((7.784695709041462e-3 * q + 3.224671290700398e-1) * q +
+          2.445134137142996) *
+          q +
+          3.754408661907416) *
+          q +
+          1)
+      );
+    }
+    const q = p - 0.5;
+    const r = q * q;
+    return (
+      ((((((-3.969683028665376e1 * r + 2.209460984245205e2) * r -
+        2.759285104469687e2) *
+        r +
+        1.38357751867269e2) *
+        r -
+        3.066479806614716e1) *
+        r +
+        2.506628277459239) *
+        q) /
+      (((((-5.447609879822406e1 * r + 1.615858368580409e2) * r -
+        1.556989798598866e2) *
+        r +
+        6.680131188771972e1) *
+        r -
+        1.328068155288572e1) *
+        r +
+        1)
+    );
+  }
+
+  /**
+   * The finish that the share *share* of the finishes still possible
+   * come before.
+   *
+   * @param {number} share The share, between 0 and 1.
+   * @param {{now: number, age: number, below: number, above: number,
+   *     possible: number, reached: number}} curve The curve of the
+   *     estimate (agedEta): the present, the age of the estimate, the
+   *     spread below and above the likely time, the share of the
+   *     finishes that are still possible and the logarithm of the age
+   *     over the likely time.
+   * @returns {number} The finish, epoch ms.
+   */
+  function agedFinish(share, curve) {
+    const z = -normalPoint(curve.possible * (1 - share));
+    const reach = z * (z > 0 ? curve.above : curve.below);
+    return curve.now + curve.age * (Math.exp(reach - curve.reached) - 1);
+  }
+
+  /**
+   * The estimate *eta* as it stands at the time *now*, its task still
+   * running: the likely finish and the range among the finishes that
+   * are still possible.  Right after the estimate that is the
+   * estimate itself; as its likely time nears, the time left stops
+   * falling, and past its range the time left grows with its age, as
+   * that of a task that has outrun its estimate does.  An estimate
+   * that does not say which instant it counts from is returned as it
+   * is, and so is one asked for after *now*.
+   *
+   * @param {{at: number, low: number, high: number, asked?: number}} eta
+   *     The estimate.
+   * @param {number} now The present, epoch ms.
+   * @returns {{at: number, low: number, high: number}} The estimate
+   *     for the present.
+   */
+  function agedEta(eta, now) {
+    const age = now - eta.asked;
+    if (!(eta.asked > 0) || !(age > 0)) return eta;
+    const best = Math.max(eta.at - eta.asked, 1000);
+    const low = Math.max(Math.min(eta.low - eta.asked, best), 1000);
+    const high = Math.max(eta.high - eta.asked, best);
+    const curve = {
+      now: now,
+      age: age,
+      below: Math.max(Math.log(best / low) / ETA_RANGE_SPREADS, ETA_MIN_SPREAD),
+      above: Math.max(
+        Math.log(high / best) / ETA_RANGE_SPREADS,
+        ETA_MIN_SPREAD,
+      ),
+    };
+    const reached = Math.log(age / best);
+    const spread = reached > 0 ? curve.above : curve.below;
+    const spreads = Math.min(reached / spread, ETA_MAX_SPREADS);
+    curve.possible = normalAbove(spreads);
+    curve.reached = spreads * spread;
+    return {
+      at: agedFinish(0.5, curve),
+      low: agedFinish(0.1, curve),
+      high: agedFinish(0.9, curve),
     };
   }
 
   /**
    * Whole minutes as the estimate line words a time span: minutes
-   * under an hour ("12 min"), hours and minutes from there ("1 h 20
-   * min", "2 h").
+   * under an hour ("12 min"), hours and minutes under a day ("1 h 20
+   * min", "2 h"), days and hours from there ("4 d 14 h", "2 d"): a
+   * task of days is not told in minutes.
    *
    * @param {number} minutes The span.
    * @returns {string} The text.
    */
   function etaSpanText(minutes) {
     if (minutes < 60) return minutes + ' min';
+    const hours = Math.floor(minutes / 60);
     const rest = minutes % 60;
-    return Math.floor(minutes / 60) + ' h' + (rest ? ' ' + rest + ' min' : '');
+    if (hours < 24) return hours + ' h' + (rest ? ' ' + rest + ' min' : '');
+    return (
+      Math.floor(hours / 24) +
+      ' d' +
+      (hours % 24 ? ' ' + (hours % 24) + ' h' : '')
+    );
   }
 
   /**
@@ -13111,7 +15518,8 @@
    * one: " (8 to 20 min)", or " (up to 20 min)" once the earliest
    * finish is under a minute away.  Empty when the latest finish is
    * under a minute away too, or when the range says nothing *likely*
-   * (the likely span's text) does not.
+   * (the likely span's text) does not: its two ends read alike (a
+   * range of minutes within one hour of a task of days).
    *
    * @param {{low: number, high: number}} eta The estimate.
    * @param {number} now The present, epoch ms.
@@ -13125,10 +15533,10 @@
     if (eta.low - now < ETA_MINUTE_MS)
       return high === likely ? '' : ' (up to ' + high + ')';
     const lowMinutes = Math.round((eta.low - now) / ETA_MINUTE_MS);
-    if (lowMinutes === highMinutes) return '';
+    const low = etaSpanText(lowMinutes);
+    if (low === high) return '';
     // Two spans under an hour share the unit: "8 to 20 min".
-    const low = highMinutes < 60 ? lowMinutes : etaSpanText(lowMinutes);
-    return ' (' + low + ' to ' + high + ')';
+    return ' (' + (highMinutes < 60 ? lowMinutes : low) + ' to ' + high + ')';
   }
 
   /**
@@ -13156,17 +15564,20 @@
    * @returns {string} The line.
    */
   function etaText(eta, now) {
-    if (now > eta.high) return 'Taking longer than estimated';
-    if (eta.at - now < ETA_MINUTE_MS)
-      return 'Less than a minute left' + etaRangeText(eta, now, '');
-    const likely = etaSpanText(Math.round((eta.at - now) / ETA_MINUTE_MS));
+    // Aged, an estimate is never behind the present: only one that
+    // cannot be aged is "taking longer".
+    const live = agedEta(eta, now);
+    if (now > live.high) return 'Taking longer than estimated';
+    if (live.at - now < ETA_MINUTE_MS)
+      return 'Less than a minute left' + etaRangeText(live, now, '');
+    const likely = etaSpanText(Math.round((live.at - now) / ETA_MINUTE_MS));
     return (
       'About ' +
       likely +
       ' left' +
-      etaRangeText(eta, now, likely) +
+      etaRangeText(live, now, likely) +
       ', done around ' +
-      etaClockText(eta.at, now)
+      etaClockText(live.at, now)
     );
   }
 
@@ -13206,9 +15617,14 @@
     if (!metaInfoContent) return;
     const content =
       state && typeof state.content === 'string' ? state.content : '';
-    // Compact mode's Live card shows the same report: setMetaEta, run
-    // on every path below, paints it.
     compactReport = content.trim() ? taskUpdateBodyHTML(content) : '';
+    // Compact mode's Live card shows the same report, written anew with
+    // every update: the same markup in another task's report names
+    // that task's files.
+    const cardReport = compactCard.querySelector('.compact-live-report');
+    cardReport.innerHTML = compactReport || COMPACT_NO_REPORT;
+    // A report of another height moved the transcript's end.
+    if (compactCard.isConnected) followChatEnd();
     const running = !!(state && state.running);
     compactUpdating = running;
     const error = state && typeof state.error === 'string' ? state.error : '';
@@ -13249,8 +15665,8 @@
     if (content.trim()) {
       setMetaInfoHTML(compactReport);
       // The update is the polled task's own report: its pictures are
-      // files of that task's work dir.
-      loadInlineImages(metaInfoContent, undefined, metaInfoTabId);
+      // files of that task's work dir, each read once for both views.
+      loadInlineImages([metaInfoContent, cardReport], undefined, metaInfoTabId);
     } else {
       let pending = 'No update yet.';
       if (running) pending = 'Preparing the first update\u2026';
@@ -13570,7 +15986,7 @@
     };
     metaInfoTask = taskIdStr(ev.taskId);
     // Only a report is worth showing again, and an estimate is worth
-    // keeping for the Chats rows of the task (historyRowTime): a state
+    // keeping for the Chats rows of the task (historyRowState): a state
     // still preparing the first one says no more than an empty block.
     if (content.trim() || state.eta) rememberTaskUpdate(metaInfoTask, state);
     renderTaskUpdate(state);
@@ -13709,6 +16125,7 @@
     if (window.PanelExpand) window.PanelExpand.close(metaPanel);
     const wasOpen = metaPanel.classList.contains('open');
     metaPanel.classList.toggle('open', open);
+    syncPhoneNav();
     if (metaDrawerBtn) {
       metaDrawerBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
     }
@@ -13728,9 +16145,8 @@
     // on an off-screen control.  A phone hides both (see
     // body.remote-mobile): there opening lands on the drawer itself,
     // which can take the focus while it is open and no longer (the
-    // docked desktop panel never can), and closing hands focus to
-    // the footer button beside the toggle's place; the textbox would
-    // raise the soft keyboard.
+    // docked desktop panel never can), and closing returns focus
+    // without raising the soft keyboard (drawerStandIn).
     try {
       if (open && !wasOpen) {
         if (isMobileRemote) {
@@ -13740,9 +16156,7 @@
           metaCloseBtn.focus();
         }
       } else if (!open && wasOpen) {
-        const back = isMobileRemote
-          ? document.getElementById('new-chat-btn')
-          : metaDrawerBtn;
+        const back = drawerStandIn(metaDrawerBtn);
         if (
           back &&
           document.activeElement &&
@@ -13775,14 +16189,13 @@
   }
 
   // skillspanel-coverage:start
-  // ---- Right sidebar: the Skills · Extensions · Plugins subpanel ----
+  // ---- The Skills, Extensions and Plugins apps ----
   //
-  // A GLOBAL subpanel like Schedule or Connectors, asked for, held
+  // GLOBAL views like Schedule or Connectors, asked for, held
   // and re-targeted with them (requestSidebarPanels, holdSidebarPanels).
-  // It has three tabs, each with a pane of its own (makeSkillsPane):
-  // Skills, Extensions (Gemini CLI extensions) and Plugins (Claude
-  // Code plugins).  The metasections block shows the pane and the
-  // search row of the picked tab (selectMetaTab).  An extension or a
+  // Three apps of src/kiss/apps/, each with a pane of its own
+  // (makeSkillsPane) and its search row: Skills, Extensions (Gemini
+  // CLI extensions) and Plugins (Claude Code plugins).  An extension or a
   // plugin is a `package` to the daemon, of the `kind` its commands
   // and replies name.  A pane has:
   //
@@ -13841,10 +16254,9 @@
   // user's, whichever the folder: its commands name their `kind`
   // instead.
   //
-  // The tab strip and the search row are fixed and everything else is
-  // inside the section's scrolling body, so no reply changes the
-  // heights the sections share: nothing here lays them out.
-  const skillsRefreshBtn = document.getElementById('meta-skills-refresh');
+  // Each list is the window of an app of its own (the Skills,
+  // Extensions and Plugins apps of src/kiss/apps), with its search row
+  // and its refresh button in the window's bar.
   const SKILL_ADD_SVG =
     '<svg width="11" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>';
   const SKILL_COUNT_FORMAT = new Intl.NumberFormat('en-US', {
@@ -13923,7 +16335,7 @@
       kind: kind,
       commands: commands,
       texts: texts,
-      tab: paneElement(kind, 'tab'),
+      refreshBtn: paneElement(kind, 'refresh'),
       query: paneElement(kind, 'query'),
       searchBtn: paneElement(kind, 'search-btn'),
       found: paneElement(kind, 'found'),
@@ -13948,8 +16360,14 @@
       // awaited.  Kept while the subpanel shows another machine: the
       // check goes on there, and its row must not offer a second one.
       installs: new Map(),
-      // Whether the refresh button awaits the pane's list.
-      refreshing: false,
+      // The `listGeneration` of the pane's newest refresh, and the one
+      // the refresh button awaits the list of (0 for none): every
+      // command of the pane sent meanwhile carries it (paneCommand),
+      // so the list a daemon makes for it in place of the refresh's
+      // (it makes only the last of those waiting together) ends the
+      // wait too, and a list asked before the refresh does not.
+      listGeneration: 0,
+      refreshing: 0,
     };
   }
 
@@ -13988,7 +16406,8 @@
    * subpanels show (panelCommand) and, for a package, with the pane's
    * `kind`; for a skill, with the folder whose skills are listed
    * (skillsListFolder).  Without one, none is named: the machine's
-   * daemon then uses its own.
+   * daemon then uses its own.  While the refresh button awaits the
+   * pane's list, also with its `listGeneration` (renderPaneList).
    *
    * @param {Object} pane The pane.
    * @param {Object=} fields The command's fields.
@@ -13998,6 +16417,7 @@
     const cmd = panelCommand(fields);
     if (pane.kind !== 'skill') cmd.kind = pane.kind;
     else if (skillsListFolder) cmd.workDir = skillsListFolder;
+    if (pane.refreshing) cmd.listGeneration = pane.refreshing;
     return cmd;
   }
 
@@ -14024,11 +16444,15 @@
    * machine (holdSkillsPane): its rows, each with a Delete that would
    * name the new folder, are the skills of the folder left behind,
    * and a found skill is "Added" where the folder searched in has it.
+   *
+   * @returns {boolean} Whether the folder changed.
    */
   function adoptSkillsFolder() {
-    if (skillsFolder() === skillsListFolder) return;
-    skillsListFolder = skillsFolder();
+    const folder = skillsFolder();
+    if (folder === skillsListFolder) return false;
+    skillsListFolder = folder;
     holdSkillsPane(SKILLS_PANE);
+    return true;
   }
 
   /**
@@ -14040,27 +16464,31 @@
    * now would be queued and sent on top of it.
    */
   function syncSkillsFolder() {
-    if (skillsFolder() === skillsListFolder) return;
-    if (daemonConnected) requestPaneList(SKILLS_PANE);
-    else adoptSkillsFolder();
+    if (adoptSkillsFolder() && daemonConnected)
+      api[SKILLS_PANE.commands.list](paneCommand(SKILLS_PANE));
   }
 
-  /** Ask the shown machine for the three lists again (the refresh button). */
-  function requestSkillsRefresh() {
+  /**
+   * Ask the shown machine for a pane's list again (its app's refresh
+   * button).
+   *
+   * @param {Object} pane The pane.
+   */
+  function requestSkillsRefresh(pane) {
     if (!daemonConnected) return;
-    for (const pane of SKILLS_PANES) {
-      pane.refreshing = true;
-      requestPaneList(pane);
-    }
-    paintSkillsRefresh();
+    pane.refreshing = ++pane.listGeneration;
+    requestPaneList(pane);
+    paintSkillsRefresh(pane);
   }
 
-  /** The refresh button turns, disabled, until every list it asked for has come. */
-  function paintSkillsRefresh() {
-    setRefreshSpin(
-      skillsRefreshBtn,
-      SKILLS_PANES.some(pane => pane.refreshing),
-    );
+  /**
+   * A pane's refresh button turns, disabled, until the list it asked
+   * for has come.
+   *
+   * @param {Object} pane The pane.
+   */
+  function paintSkillsRefresh(pane) {
+    setRefreshSpin(pane.refreshBtn, pane.refreshing !== 0);
   }
 
   /**
@@ -14073,6 +16501,9 @@
    * request made before the folder changed, or follows a skill added
    * in the folder left behind, and the list asked for since is on its
    * way.  One without the field (an older daemon's reply) is taken.
+   * The refresh button's wait ends at the list that repeats its
+   * `listGeneration` or a later one, not at a list asked before; any
+   * list without the field (an older daemon's) ends it.
    *
    * @param {{type: string, kind?: string, skills?: Array<Object>,
    *     packages?: Array<Object>, error: string, workDir?: string}} ev
@@ -14082,8 +16513,9 @@
     const pane = messagePane(ev);
     if (!pane || otherFolderReply(pane, ev)) return;
     ensureSidebarPanelsPoll();
-    pane.refreshing = false;
-    paintSkillsRefresh();
+    if (!('listGeneration' in ev) || ev.listGeneration >= pane.refreshing)
+      pane.refreshing = 0;
+    paintSkillsRefresh(pane);
     const items = pane.kind === 'skill' ? ev.skills : ev.packages;
     paintPaneList(
       pane,
@@ -14892,8 +17324,8 @@
    * @param {Object} pane The pane.
    */
   function releasePaneWaits(pane) {
-    pane.refreshing = false;
-    paintSkillsRefresh();
+    pane.refreshing = 0;
+    paintSkillsRefresh(pane);
     pane.searching = false;
     for (const [key, install] of pane.installs) {
       if (install.status === 'checking') pane.installs.delete(key);
@@ -14928,7 +17360,7 @@
         pane,
         [],
         'This server runs an older version, without ' +
-          pane.tab.textContent +
+          window.KissApps.get(pane.kind + 's').name +
           '. Restart it to finish the update.',
       );
       releasePaneWaits(pane);
@@ -14975,6 +17407,7 @@
    * @param {Object} pane The pane.
    */
   function startSkillsPane(pane) {
+    pane.refreshBtn.addEventListener('click', () => requestSkillsRefresh(pane));
     pane.searchBtn.addEventListener('click', () =>
       requestPaneSearch(pane, pane.query.value.trim()),
     );
@@ -14987,9 +17420,8 @@
     });
   }
 
-  /** Boot the subpanel: its refresh button and its three panes. */
+  /** Boot the three panes. */
   function startSkillsPanel() {
-    skillsRefreshBtn.addEventListener('click', requestSkillsRefresh);
     for (const pane of SKILLS_PANES) startSkillsPane(pane);
   }
   // skillspanel-coverage:end
@@ -14997,10 +17429,10 @@
   // sidebarpanels-coverage:start
   // ---- Right sidebar: Schedule, Apps and Spend subpanels ----
   //
-  // Three GLOBAL subpanels under the per-task ones in #meta-panel,
-  // the tabs of its Connectors · Schedule · Spend section (the
-  // metasections block shows the pane of the picked tab,
-  // selectMetaTab):
+  // Three GLOBAL views, each the window of an app of the Apps panel
+  // (the Schedule, Connectors and Spend apps of src/kiss/apps, opened
+  // in a content tab), and the Recommendations subpanel under the
+  // Apps one in #meta-panel:
   //
   // * Schedule lists the scheduled cron jobs (daemon reply `cronJobs`
   //   to getCronJobs, kiss/server/sidebar_panels.py cron_jobs_report);
@@ -15020,6 +17452,14 @@
   // All are requested at boot and whenever the daemon (re)connects,
   // and polled every SIDEBAR_PANELS_POLL_MS once the daemon has
   // answered (the daemon caches the apps probe).
+  //
+  // The Apps subpanel itself (#meta-launcher, the grid of the apps'
+  // tiles) has a search box over the grid that leaves the tiles whose
+  // name has the text typed (filterLauncherTiles): the page's own
+  // filter, of which the daemon hears nothing.
+  const launcherGrid = document.getElementById('meta-launcher');
+  const launcherQuery = document.getElementById('meta-launcher-query');
+  const launcherStatus = document.getElementById('meta-launcher-status');
   const scheduleList = document.getElementById('meta-schedule-list');
   const scheduleStatus = document.getElementById('meta-schedule-status');
   const scheduleRefreshBtn = document.getElementById('meta-schedule-refresh');
@@ -15047,6 +17487,12 @@
   );
   const recommendationSteps = recommendationsBody.querySelectorAll(
     '.recommendation-step',
+  );
+  const recommendationsQuery = document.getElementById(
+    'meta-recommendations-query',
+  );
+  const recommendationsNone = document.getElementById(
+    'meta-recommendations-none',
   );
   const SIDEBAR_PANELS_POLL_MS = 30000;
   // The accounts of apps with a connect task launched from this page,
@@ -15110,10 +17556,24 @@
   // renderAppsStatus): the news of another account does not end it.
   // The ones under way are over when the daemon goes away
   // (abandonAppAction; one the transport has yet to send is under way
-  // again once it is back, resumeAppActions); all of them when a
-  // daemon older than the actions refuses one (noteAppActionRefusal)
-  // and when another machine is shown (holdSidebarPanels).
+  // again once it is back, resumeAppActions), and all of them when a
+  // daemon older than the actions refuses one (noteAppActionRefusal).
+  // One under way on a machine no longer shown stays under way until
+  // its reply (settleAppActionAway): shown again meanwhile, its
+  // account offers no second action on top of it.  The failures are
+  // told no more once another machine is shown (holdSidebarPanels).
+  // Only the notes of the machine shown are painted (shownAppActions).
   const appActions = new Map();
+  // machine -> {again}: the machines whose re-probe of their apps (a
+  // `getAppsStatus` with `refresh`) is unanswered.  The refresh button
+  // spins while the shown machine's is, until the reply that repeats
+  // `refresh`, not at a cached poll's reply, also when that machine
+  // was left and shown again meanwhile.  One re-probe per machine is
+  // in flight at a time: one asked for meanwhile (`again`) is sent at
+  // its reply (settleAppsReprobe), so no earlier reply ends the wait
+  // of a later re-probe.  One the transport still owes after a
+  // reconnect is unanswered again (resumeAppActions).
+  const appsReprobes = new Map();
   // Whether the line tells of the app actions: that one is under way,
   // then what went wrong with it.  It then names no tile, not even
   // the one with the keyboard's focus, until the pointer or the focus
@@ -15130,7 +17590,7 @@
   let sidebarPanelsTimer = 0;
   // The registered machine the Schedule, Connectors, Skills
   // Extensions Plugins, Spend and Recommendations subpanels show ('' for
-  // this daemon): the one the bottom strip's drop-down has picked for
+  // this daemon): the one the top strip's drop-down has picked for
   // the active chat (a content tab keeps its owner chat's, like the
   // Explorer: sidebarMachine).
   // Set by each request, compared by syncSidebarPanelsMachine at every
@@ -15142,17 +17602,19 @@
   let panelsMachine = '';
 
   /**
-   * The key of *account* of *app* on the machine the subpanels show,
-   * in the waits (appsAwaitingAuth, appsAwaitingChannel) and the
-   * actions under way (appActions).
+   * The key of *account* of *app* on *machine*, in the waits
+   * (appsAwaitingAuth, appsAwaitingChannel) and the actions under way
+   * (appActions).
    *
    * @param {string} app The app's name.
    * @param {string} account The account's name; '' gives what the
    *     keys of all the app's accounts begin with.
+   * @param {string=} machine The machine; the one the subpanels show
+   *     by default.
    * @returns {string} The key.
    */
-  function appAuthKey(app, account) {
-    return panelsMachine + '/' + app + '/' + account;
+  function appAuthKey(app, account, machine = panelsMachine) {
+    return machine + '/' + app + '/' + account;
   }
 
   /**
@@ -15167,9 +17629,21 @@
     return Boolean(note) && !note.failed;
   }
 
-  /** Whether an app action on any account is under way: the refresh button then spins. */
-  function appActionsUnderWay() {
-    return Array.from(appActions.keys()).some(appActionUnderWay);
+  /** The notes (appActions) of the machine the subpanels show. */
+  function shownAppActions() {
+    const prefix = panelsMachine + '/';
+    const shown = [];
+    for (const [key, note] of appActions)
+      if (key.startsWith(prefix)) shown.push(note);
+    return shown;
+  }
+
+  /** Whether the Connectors refresh button spins: a re-probe or an app action of the machine shown is unanswered. */
+  function appsRefreshSpins() {
+    return (
+      appsReprobes.has(panelsMachine) ||
+      shownAppActions().some(note => !note.failed)
+    );
   }
 
   /** Whether an app connect launched for the machine the subpanels show is still waiting. */
@@ -15219,7 +17693,7 @@
 
   /**
    * Ask the daemon for the Schedule, Connectors, Skills Extensions
-   * Plugins, Spend and Recommendations data of the machine the bottom
+   * Plugins, Spend and Recommendations data of the machine the top
    * strip shows, and for this daemon's machine registry (the list of
    * the strip's drop-down: noteMachines).  When the strip's
    * machine is not the one the subpanels show (however the change
@@ -15236,15 +17710,19 @@
     retargetSidebarPanels();
     api.getCronJobs(panelCommand());
     api.getMachines();
-    api.getAppsStatus(panelCommand(refreshApps ? {refresh: true} : undefined));
+    const pending = appsReprobes.get(panelsMachine);
+    const reprobe = refreshApps && !pending;
+    if (refreshApps && pending) pending.again = true;
+    api.getAppsStatus(panelCommand(reprobe ? {refresh: true} : undefined));
     requestSkillsPanes();
     api.getSpendReport(panelCommand());
     api.getRecommendations(panelCommand());
+    if (reprobe) appsReprobes.set(panelsMachine, {again: false});
     if (refreshApps) setRefreshSpin(appsRefreshBtn, true);
   }
 
   /**
-   * The bottom strip's machine may have changed (a pick, a tab switch,
+   * The top strip's machine may have changed (a pick, a tab switch,
    * the daemon's binding): when the subpanels show another machine,
    * ask for the new one's data (requestSidebarPanels holds them).
    * While the daemon is away they are only held: the reconnect
@@ -15320,7 +17798,7 @@
    * jobs, apps, skills, extensions, plugins, spend and tips
    * are never acted on for the new one's.  A row's editor is closed: it
    * edits a job of the machine left behind; so is a row's open menu,
-   * and the replies it held back (cronReplies) are dropped: they are
+   * and the reply it held back (heldCronJobs) is dropped: it is
    * that machine's.  The spend data stays
    * with the graph it drew (a wider panel redraws it,
    * onSpendGraphResize).
@@ -15328,15 +17806,17 @@
   function holdSidebarPanels() {
     closeScheduleForms();
     closeRowMenuIn(scheduleList);
-    cronReplies.length = 0;
+    heldCronJobs = null;
     holdPanel(scheduleList, scheduleStatus, 'Loading\u2026');
     // No tile of a held grid is pointed at: the status line is back
     // at the count.  The window of an app's accounts on the machine
-    // left behind is void, and so is what the line had to tell of the
-    // app actions there: the ones under way are over for the page
-    // (their replies are that machine's, panelReplyShown), and what
-    // went wrong with the others was about that machine's accounts.
-    appActions.clear();
+    // left behind is void, and so is what went wrong with its app
+    // actions; the ones under way there stay so until their replies
+    // (appActions), told only while that machine is shown, and so does
+    // its re-probe (appsReprobes).
+    for (const [key, note] of appActions)
+      if (note.failed) appActions.delete(key);
+    setRefreshSpin(appsRefreshBtn, appsRefreshSpins());
     pointAtAppTile(null);
     closeAppWindow(false);
     holdPanel(appsList, appsStatusLine, 'Checking\u2026');
@@ -15386,8 +17866,26 @@
       appsQuery,
       document.getElementById('meta-apps-query-clear'),
     );
-    if (typeof ResizeObserver === 'function')
-      new ResizeObserver(refitAppWindow).observe(metaPanel);
+    launcherQuery.addEventListener('input', filterLauncherTiles);
+    launcherQuery.parentElement.addEventListener(
+      'keydown',
+      onLauncherSearchKey,
+    );
+    wireSearchClear(
+      launcherQuery,
+      document.getElementById('meta-launcher-query-clear'),
+    );
+    // A tile that comes or goes after the load, one that is hidden or
+    // shown for a reason of its own and one whose name changes are
+    // asked the same question (the classes the filter sets are not
+    // watched, so it does not hear itself).
+    new MutationObserver(filterLauncherTiles).observe(launcherGrid, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['hidden', 'aria-label'],
+    });
     startSkillsPanel();
     spendRefreshBtn.addEventListener('click', () =>
       api.getSpendReport(panelCommand()),
@@ -15412,6 +17910,22 @@
     recommendationsSection
       .querySelector('.meta-section-toggle')
       .addEventListener('click', restartRecommendationsCycle);
+    recommendationsSection.addEventListener(
+      'kiss-panel-expand',
+      onRecommendationsExpand,
+    );
+    recommendationsQuery.addEventListener(
+      'input',
+      onRecommendationsSearchInput,
+    );
+    recommendationsQuery.parentElement.addEventListener(
+      'keydown',
+      onRecommendationsSearchKey,
+    );
+    wireSearchClear(
+      recommendationsQuery,
+      document.getElementById('meta-recommendations-query-clear'),
+    );
     // The command of an example line (the first line of the Schedule
     // body) inserts itself into the message box, as an
     // id of the Task Info list does.
@@ -15445,7 +17959,7 @@
         }
       }
       // A re-probe is for the machine the subpanels show; when the
-      // bottom strip moved to another, the request re-targets them
+      // top strip moved to another, the request re-targets them
       // and that machine's cached answer will do.
       requestSidebarPanels(
         sidebarMachine() === panelsMachine && appsAwaitingAuthShown(),
@@ -15469,6 +17983,7 @@
 
   /** The daemon connection dropped: no pending re-probe or app action will be answered. */
   function stopSidebarRefreshSpins() {
+    appsReprobes.clear();
     setRefreshSpin(appsRefreshBtn, false);
     abandonAppAction();
     releaseSkillsWaits();
@@ -15679,17 +18194,17 @@
   // (every poll reply) leaves a row as the user set it.
   const scheduleUnfolded = new Set();
 
-  // The `cronJobs` replies for the machine shown that are yet to be
-  // painted, oldest first ([the reply, the form state whose save it
-  // answers]).  A row's open menu holds them back (panelRowMenuParks):
-  // they are painted in the order they came once the menu is closed,
-  // or with the first reply the menu does not hold back.
-  const cronReplies = [];
+  // The newest `cronJobs` reply for the machine shown that is yet to
+  // be painted, null for none.  A row's open menu holds it back
+  // (panelRowMenuParks): it is painted once the menu is closed, or
+  // replaced by the next reply.  Each reply settles the editor at
+  // arrival (settleScheduleEdit), so only the newest list waits.
+  let heldCronJobs = null;
 
-  // The saves the editors sent and still await the reply to, oldest
-  // first ({machine, action, key, state}: the machine the subpanels
-  // showed, the cronAction, the job it named -- the daemon echoes it
-  // -- and the editor's state above).
+  // The Schedule updates the editors sent and still await the reply
+  // to, oldest first ({machine, generation, state}: the machine the
+  // subpanels showed, the save's stamp and the editor's state above,
+  // whose `id` is the job the update named -- the daemon echoes it).
   // The reply to a save closes or re-arms the form that sent it, not
   // whichever form is open when it lands: a form cancelled with its
   // save in flight and the one saved in its place both await a reply,
@@ -15713,11 +18228,11 @@
   let cronSaveGeneration = 0;
 
   /**
-   * Take, off pendingCronSaves, the oldest save a `cronJobs` reply
+   * Take, off pendingCronSaves, the oldest save an `update` reply
    * answers: the save whose `generation` the reply echoes when it
-   * echoes one, else the same action naming the same job (a reply
-   * naming none, from a daemon that does not echo it, answers the
-   * oldest of the action), sent to the machine the reply is from.
+   * echoes one, else the update of the same job (a reply naming none,
+   * from a daemon that does not echo it, answers the oldest update),
+   * sent to the machine the reply is from.
    *
    * @param {string|undefined} action The reply's `action`.
    * @param {*} key The reply's `jobId` (undefined when it carries
@@ -15730,13 +18245,13 @@
    *     action, a save the disconnect released meanwhile).
    */
   function takePendingSave(action, key, machine, generation) {
+    if (action !== 'update') return null;
     const i = pendingCronSaves.findIndex(
       p =>
         p.machine === machine &&
-        p.action === action &&
         (generation
           ? p.generation === generation
-          : key == null || p.key === String(key)),
+          : key == null || String(p.state.id) === String(key)),
     );
     return i < 0 ? null : pendingCronSaves.splice(i, 1)[0].state;
   }
@@ -15976,10 +18491,8 @@
         const generation = ++cronSaveGeneration;
         pendingCronSaves.push({
           machine: panelsMachine,
-          action: 'update',
-          key: String(job.id),
-          state: scheduleEdit,
           generation,
+          state: scheduleEdit,
         });
         cronAction({
           action: 'update',
@@ -16266,23 +18779,51 @@
   }
 
   /**
-   * Take a `cronJobs` reply for the machine shown: it is painted,
-   * after the replies held back before it, unless a row's open menu
-   * holds it back too (panelRowMenuParks).
+   * Take a `cronJobs` reply for the machine shown: it settles the
+   * editor (settleScheduleEdit) and is painted, unless a row's open
+   * menu holds it back (panelRowMenuParks) in place of the reply held
+   * before it.
    *
    * @param {Object} ev The reply (renderCronJobs).
    * @param {Object|null} saved The form state whose save it answers
    *     (takePendingSave), or null.
    */
   function showCronJobs(ev, saved) {
-    cronReplies.push([ev, saved]);
+    settleScheduleEdit(ev, saved);
+    heldCronJobs = ev;
     const removed = ev.action === 'remove' ? String(ev.jobId) : '';
     if (!panelRowMenuParks(scheduleList, removed)) paintCronReplies();
   }
 
-  /** Paint the `cronJobs` replies held back, oldest first. */
+  /** Paint the `cronJobs` reply held back, if any. */
   function paintCronReplies() {
-    for (const [ev, saved] of cronReplies.splice(0)) renderCronJobs(ev, saved);
+    const ev = heldCronJobs;
+    heldCronJobs = null;
+    if (ev) renderCronJobs(ev);
+  }
+
+  /**
+   * What a `cronJobs` reply does to the open editor (scheduleEdit),
+   * painted or not: the reply to its save closes it, or re-arms its
+   * Save when the daemon refused the save; an editor whose job the
+   * list lacks (deleted from another surface, or by the cron agent)
+   * has nothing to edit and is dropped, or it would reopen on a job
+   * of the same id scheduled later.  An errored reply lists nothing
+   * and says nothing about the job.
+   *
+   * @param {{jobs: Array<Object>, error?: string}} ev The reply.
+   * @param {Object|null} saved The form state whose save the reply
+   *     answers (takePendingSave), or null.
+   */
+  function settleScheduleEdit(ev, saved) {
+    const error = String(ev.error || '');
+    const jobs = Array.isArray(ev.jobs) ? ev.jobs : [];
+    if (saved && saved === scheduleEdit) {
+      if (error) scheduleEdit.saving = false;
+      else scheduleEdit = null;
+    }
+    if (!error && scheduleEdit && !jobs.some(j => j.id === scheduleEdit.id))
+      scheduleEdit = null;
   }
 
   /**
@@ -16307,15 +18848,16 @@
    * keyboard stays where it was: in the editor's field, on the row or
    * on the row's button.  No row's menu is open meanwhile, or it is
    * the menu that asked for the removal the reply answers
-   * (showCronJobs holds every other reply back).
+   * (showCronJobs holds every other reply back); that menu, and one
+   * that has closed and is still drawn, is seen to go though its row
+   * is dropped (showRowMenuLeaving).
    *
    * @param {{jobs: Array<Object>, action?: string, error?: string,
    *     jobId?: string}} ev The reply.
-   * @param {Object|null} saved The form state whose save the reply
-   *     answers (takePendingSave), or null.
    */
-  function renderCronJobs(ev, saved) {
+  function renderCronJobs(ev) {
     ensureSidebarPanelsPoll();
+    showRowMenuLeaving(scheduleList);
     // Held rows are the previous machine's: the field with the
     // keyboard in them does not carry over.
     if (releaseView(scheduleList)) scheduleList.textContent = '';
@@ -16331,16 +18873,6 @@
         ? ''
         : 'No scheduled jobs. Ask Sorcar to schedule one, e.g. "every morning at 9 summarize my email".');
     scheduleStatus.classList.toggle('is-error', Boolean(error));
-    if (saved && saved === scheduleEdit) {
-      if (error) scheduleEdit.saving = false;
-      else scheduleEdit = null;
-    }
-    // An editor whose job is gone (deleted from another surface, or by
-    // the cron agent) has nothing to edit: drop it, or it would reopen
-    // on a job of the same id scheduled later.  An errored reply lists
-    // nothing and says nothing about the job.
-    if (!error && scheduleEdit && !jobs.some(j => j.id === scheduleEdit.id))
-      scheduleEdit = null;
     for (const job of jobs) {
       const li = scheduleRow(job);
       scheduleList.appendChild(li);
@@ -16353,7 +18885,7 @@
   }
 
   // -------------------------------------------------------------------
-  // The machine drop-down of the bottom strip (#bottom-strip) shows the
+  // The machine drop-down of the top strip (#top-strip) shows the
   // registered machine the active tab's next task runs on (tabMachine;
   // '' = this machine): the machine of the task the chat shows, or the
   // global pick for a new chat.  A pick is the global setting (the
@@ -16419,21 +18951,19 @@
   // @@singularity:drive-home@@
 
   // welcomebrand-coverage:start
-  // The welcome screen greets with the brand installed on the machine
-  // the chat's tasks run on.  This daemon's brand is in the page as
-  // served (ownBrand).  A registered machine names its brand in its row
-  // of the `machines` report: the product name, the tagline and the
-  // version of its two logos (machineBrands).  The logos themselves, a
+  // The welcome screen shows the brand installed on the machine the
+  // chat's tasks run on: its logos, named for it (their alt text).
+  // This daemon's brand is in the page as served (ownBrand).  A
+  // registered machine names its brand in its row of the `machines`
+  // report: the product name, the tagline (not shown) and the version
+  // of its two logos (machineBrands).  The logos themselves, a
   // megabyte, are fetched from the machine the first time its welcome
   // screen is on screen (getBrandLogos), unless it holds the very
   // pictures of this daemon.
-  const welcomeTitle = welcome.querySelector('h2');
-  const welcomeTagline = welcome.querySelector('p');
   const welcomeLogo = document.getElementById('welcome-logo');
   const welcomeLogoDark = document.getElementById('welcome-logo-dark');
   const ownBrand = {
-    title: welcomeTitle.textContent,
-    tagline: welcomeTagline.textContent,
+    productName: welcomeLogo.alt,
     logos: {
       logo: welcomeLogo.getAttribute('src'),
       logoDark: welcomeLogoDark.getAttribute('src'),
@@ -16441,22 +18971,35 @@
   };
   // name -> {productName, tagline, logos}, as the machine last named it.
   const machineBrands = new Map();
-  // name -> {logo, logoDark} (data: URLs); null while they are asked for.
+  // name -> {digest, logo, logoDark, askedFor}: the pictures (data:
+  // URLs) of the version `digest` of the machine's logos, answering a
+  // fetch of version `askedFor`; without `logo` while they are asked
+  // for.  One fetch per machine is out at a time, so its answer is of
+  // the version it records (noteBrandLogos).
   const machineLogos = new Map();
 
   /**
    * Note the brand a reachable machine's row of the `machines` report
-   * names.  Pictures of another version than the row's are dropped:
-   * the brand was replaced there.
+   * names, null for none (its daemon reports none: one from before
+   * brands were).  Pictures of another version than the row's are
+   * dropped: the brand was replaced there.  A fetch on its way is
+   * left to its answer, which then finds it of another version.
    *
    * @param {string} name The registered name.
-   * @param {{productName: string, tagline: string, logos: string}} brand
+   * @param {?{productName: string, tagline: string, logos: string}} brand
    *     The machine's brand.
    */
   function noteMachineBrand(name, brand) {
-    const known = machineBrands.get(name);
-    if (known && known.logos !== brand.logos) machineLogos.delete(name);
-    machineBrands.set(name, brand);
+    const held = machineLogos.get(name);
+    if (held && (!brand || held.digest !== brand.logos)) {
+      // A fetch on its way asked for a version no longer named: an
+      // answer that does not name its own (an older daemon's) is not
+      // kept, even if the version asked for is named again by then.
+      if (held.logo) machineLogos.delete(name);
+      else held.digest = '';
+    }
+    if (brand) machineBrands.set(name, brand);
+    else machineBrands.delete(name);
   }
 
   /**
@@ -16471,20 +19014,24 @@
   function paintWelcomeBrand() {
     const machine = activeMachine();
     const brand = machineBrands.get(machine);
-    welcomeTitle.textContent = brand
-      ? 'Welcome to ' + brand.productName
-      : ownBrand.title;
-    welcomeTagline.textContent = brand ? brand.tagline : ownBrand.tagline;
+    const {productName} = brand || ownBrand;
+    welcomeLogo.alt = welcomeLogoDark.alt = productName;
     let logos = ownBrand.logos;
     if (brand && brand.logos !== (window.__BRAND__ || {}).logos) {
-      logos = machineLogos.get(machine);
+      const held = machineLogos.get(machine);
+      logos = held && held.logo && held.digest === brand.logos ? held : null;
+      // Pictures of another version are replaced, once per version
+      // named: a machine that keeps answering with another is not
+      // asked in a loop.
+      const stale =
+        held && !logos && held.logo && held.askedFor !== brand.logos;
       if (
-        logos === undefined &&
+        (!held || stale) &&
         O.contains(welcome) &&
         welcome.style.display !== 'none' &&
         (reachableMachines || []).includes(machine)
       ) {
-        machineLogos.set(machine, null);
+        machineLogos.set(machine, {digest: brand.logos});
         api.getBrandLogos({machine: machine});
       }
     }
@@ -16498,17 +19045,30 @@
    * The answer to getBrandLogos: keep the machine's pictures and show
    * them when its chat is on screen.  A refused fetch (`error`: the
    * machine went away) is forgotten, so a later paint asks again; none
-   * is made here, which would ask in a loop.
+   * is made here, which would ask in a loop.  The pictures are kept
+   * as the version `digest` names (the version of the very bytes, from
+   * a daemon that says it; else the one asked for), shown only while
+   * the machine's brand names that version: pictures of a brand
+   * replaced while they were on their way are not shown under the new
+   * one, and the paint asks once for the current ones.  An answer no
+   * fetch awaits is passed over.
    *
    * @param {{machine: string, logo?: string, logoDark?: string,
-   *     error?: string}} ev The `brandLogos` event.
+   *     digest?: string, error?: string}} ev The `brandLogos` event.
    */
   function noteBrandLogos(ev) {
-    if (ev.error) {
-      machineLogos.delete(ev.machine);
-      return;
-    }
-    machineLogos.set(ev.machine, {logo: ev.logo, logoDark: ev.logoDark});
+    const held = machineLogos.get(ev.machine);
+    if (!held || held.logo) return;
+    machineLogos.delete(ev.machine);
+    if (ev.error) return;
+    const digest = ev.digest || held.digest;
+    if (digest)
+      machineLogos.set(ev.machine, {
+        digest: digest,
+        logo: ev.logo,
+        logoDark: ev.logoDark,
+        askedFor: held.digest,
+      });
     paintWelcomeBrand();
   }
 
@@ -16527,7 +19087,7 @@
     for (const [machine, logos] of machineLogos) {
       const sends = cmd =>
         cmd && cmd.type === 'getBrandLogos' && cmd.machine === machine;
-      if (!logos && !owed.some(sends)) machineLogos.delete(machine);
+      if (!logos.logo && !owed.some(sends)) machineLogos.delete(machine);
     }
   }
   // welcomebrand-coverage:end
@@ -16712,6 +19272,7 @@
   function renderChatMachine() {
     const chosen = activeMachine();
     const registered = registeredMachines || [];
+    const named = chatMachineSelect.options.length > 0;
     const entries = [];
     if (localMachineName || registered.length || chosen) {
       const names = registered.slice();
@@ -16735,6 +19296,11 @@
       stripButton(chatMachineSelect).title = chatMachineTooltip(chosen);
     }
     renderStripLabel(chatMachineSelect);
+    // The drop-down takes its room in the strip with its first name
+    // (main.css): it fades in there, as the folder behind it does
+    // (revealWorkDir).
+    if (!named && entries.length)
+      window.KissPresence.come(chatMachineSelect.parentNode);
     renderStripSeparator();
     // The project drop-down beside it is for a chat of this machine.
     renderChatProject();
@@ -16771,7 +19337,10 @@
     for (const m of rows) {
       if (!m || m.local || !m.name) continue;
       if (m.label) labels[m.name] = m.label;
-      if (m.brand) noteMachineBrand(m.name, m.brand);
+      // A reachable row without a brand is its daemon's word that it
+      // has none; an unreachable one says nothing of it.
+      if (m.brand || m.status === 'reachable')
+        noteMachineBrand(m.name, m.brand || null);
     }
     const relabelled = noteMachineLabels(labels);
     renderChatMachine();
@@ -16796,41 +19365,41 @@
    * drop-down (noteMachines) and for the Machines pane.  A list that
    * is not the registry (a guest's: the machines that let the guest
    * sign in) is for the pane alone: the drop-down offers where a task
-   * can be sent from this page.  A machine it
-   * tells renamed (`renamed`) keeps the chats headed to it: a pick
-   * not submitted yet names the machine as it is called now (what the
-   * daemon keeps, a tab's binding and the global pick, it renames
-   * and announces itself).
+   * can be sent from this page.
    *
-   * @param {{machines?: Array<Object>,
-   *     renamed?: {name: string, newName: string}}} ev The event.
+   * @param {{machines?: Array<Object>}} ev The event.
    */
   function onMachines(ev) {
     const rows = Array.isArray(ev.machines) ? ev.machines : [];
-    if (ev.renamed) {
-      const {name, newName} = ev.renamed;
-      tabMachinePicks.forEach((pick, id) => {
-        if (pick === name) tabMachinePicks.set(id, String(newName));
-      });
-      persistTabState();
-    }
     registryListed = rows.some(m => m && m.local);
     noteMachines(registryListed ? rows : []);
     if (machinesPane) machinesPane.machines(ev);
   }
 
   /**
-   * Put `text` (an example of the Machines pane) into the chat's text
-   * box, which takes the keyboard; the drawer that holds the pane on
-   * a narrow screen closes over it.
+   * Put the chat that holds the text box back on screen where a content
+   * tab shows in its place (a stacked surface, such as a phone, showing
+   * an app), before text goes into the box: the chat the user came from
+   * (chatTargetTabId) comes back, its own draft restored before the
+   * text joins it.
+   */
+  function showComposerChat() {
+    const shown = getTab(activeTabId);
+    if (splitLayout() || !(shown && shown.isContentTab)) return;
+    switchToTab(chatTargetTabId());
+  }
+
+  /**
+   * Put `text` (an example of the Machines app) into the chat's text
+   * box in place of what it held, as insertIntoComposer brings the box
+   * on screen and gives it the keyboard.
    *
    * @param {string} text The text.
    */
   function insertMachinePrompt(text) {
-    inp.value = text;
-    inp.dispatchEvent(new Event('input', {bubbles: true}));
-    setMetaDrawerOpen(false);
-    focusInputWithRetry(true);
+    showComposerChat();
+    inp.value = '';
+    insertIntoComposer(text);
   }
 
   /**
@@ -16888,7 +19457,7 @@
   }
 
   /**
-   * The button of a drop-down of the bottom strip: it shows the entry
+   * The button of a drop-down of the top strip: it shows the entry
    * in use and opens the list, and is the first thing in the span
    * that holds the drop-down (chat.html).
    *
@@ -16901,7 +19470,7 @@
   }
 
   /**
-   * Give a drop-down of the bottom strip its list with a search box
+   * Give a drop-down of the top strip its list with a search box
    * (media/searchSelect.js): the button opens it, and a pick in it is
    * the select's `change`.  On a page without the script the button
    * shows the entry in use and opens nothing.
@@ -17233,15 +19802,14 @@
    * push the grid down, from under the pointer.  The line is a live
    * region for the summaries only: of a tile a screen reader reads
    * the tile's own label, and would read the line's copy of it after
-   * that.  A summary may take a line more than a tile's text, of the
-   * room an open window has under it (refitAppWindow).
+   * that.
    */
   function showAppsStatus() {
     const focused = appsList.querySelector('.app-tile-main:focus-visible');
     const tile = appsActionTold
       ? null
       : appTilePointed || (focused && focused.parentElement);
-    const notes = Array.from(appActions.values());
+    const notes = shownAppActions();
     const wrong = new Set(
       notes.filter(note => note.failed).map(note => note.told),
     );
@@ -17256,7 +19824,6 @@
       : told.join(' \u00b7 ') || appsSummary;
     appsStatusLine.classList.toggle('names-tile', Boolean(tile));
     appsStatusLine.classList.toggle('is-error', !tile && wrong.size > 0);
-    refitAppWindow();
   }
 
   /**
@@ -17334,6 +19901,68 @@
    */
   function onAppsSearchKey(e) {
     if (appsQuery.value) pressOnEscape(e, '.search-clear-btn');
+  }
+
+  /**
+   * Whether the Apps search box asks for *tile*: the text typed
+   * there, the blanks around it left out, is in the name the tile
+   * shows or in the name it has for assistive technology (its
+   * aria-label: the tile that shows "Documents" is "Open KISS
+   * Documents" there, and "kiss doc" asks for it), whatever the case
+   * of either.  The "Open" such a name begins with is the button's
+   * verb and in no app's name: left in, "en" or "pe" would ask for
+   * every tile.  An empty box asks for every tile.
+   *
+   * @param {HTMLElement} tile A tile of the Apps grid.
+   * @returns {boolean} Whether the search leaves the tile on show.
+   */
+  function launcherTileMatches(tile) {
+    const text = launcherQuery.value.trim().toLowerCase();
+    const names = Array.from(
+      tile.querySelectorAll('.launcher-tile-name'),
+      shown => shown.textContent,
+    );
+    names.push((tile.getAttribute('aria-label') || '').replace(/^Open /, ''));
+    return names.some(name => name.toLowerCase().includes(text));
+  }
+
+  /**
+   * Leave the tiles the Apps search box asks for and take the others
+   * out (launcherTileMatches): a tile that is out has no box, so the
+   * tiles left close ranks in the grid and the Tab key stops at none
+   * of the others.  The search marks a tile with a class of its own
+   * and never touches `hidden`: a tile that is hidden for another
+   * reason stays hidden whatever is typed, and is none of the tiles
+   * left.  The line under the box says when no tile is left.
+   */
+  function filterLauncherTiles() {
+    let left = 0;
+    for (const tile of launcherGrid.querySelectorAll('.launcher-tile')) {
+      const asked = launcherTileMatches(tile);
+      tile.classList.toggle('launcher-tile-out', !asked);
+      if (asked && !tile.hidden) left++;
+    }
+    launcherStatus.textContent = left ? '' : 'No apps found';
+  }
+
+  /**
+   * A key pressed in the Apps search row.  Enter in the box opens the
+   * first tile left on show, as a press on it would (on the row's ×
+   * the key is that button's own press).  Escape empties a box that
+   * has a text, as the × does (wireSearchClear), and closes nothing
+   * else then; in an empty box it is left to what else closes on it
+   * (the drawer, the panel that fills the window).
+   *
+   * @param {KeyboardEvent} e The row's keydown.
+   */
+  function onLauncherSearchKey(e) {
+    if (launcherQuery.value) pressOnEscape(e, '.search-clear-btn');
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+    if (e.target !== launcherQuery) return;
+    const first = launcherGrid.querySelector(
+      '.launcher-tile:not([hidden]):not(.launcher-tile-out)',
+    );
+    if (first) first.click();
   }
 
   /**
@@ -17424,8 +20053,7 @@
    * it is, with the question it asks and the keyboard in it, whatever
    * the reply tells of another account or another app; only a row
    * that changed is built anew, and only the row of an account that
-   * is gone leaves.  The foot follows (paintAppWindowFoot), and the
-   * grid's body is made tall enough for the window (fitAppWindow).
+   * is gone leaves.  The foot follows (paintAppWindowFoot).
    * The keyboard stays in the window: when the control that had it is
    * gone or takes none (a button disabled while its action is under
    * way), the close button takes it.
@@ -17471,7 +20099,6 @@
     const active = document.activeElement;
     if (held && (!box.contains(active) || active.hidden))
       box.querySelector('.app-accounts-close').focus({preventScroll: true});
-    fitAppWindow();
   }
 
   /**
@@ -17667,44 +20294,6 @@
   }
 
   /**
-   * Make the grid's body tall enough for the open window under its
-   * tile's row, all of it in view: the share a body gets of a phone's
-   * drawer is shorter than that.  Measured in fractions of a pixel
-   * and rounded up: the whole pixels of offsetTop and offsetHeight
-   * can add up to one too few, and a scroll to the window would then
-   * cut the top off the tile.  A window of many accounts needs more
-   * than the panel has once every other body is at its smallest, and
-   * the panel cuts off what does not fit in it: the body then gets
-   * what the panel has, to the fraction of a pixel (metaPanelCut: a
-   * fraction left over is cut off the bottom strip), and scrolls to
-   * the rest of the window, from where it was scrolled to (the taller
-   * body of the measurement has less to scroll and would leave it
-   * further up).
-   */
-  function fitAppWindow() {
-    const box = appWindow;
-    const scrolled = appsList.scrollTop;
-    const needed = Math.ceil(
-      box.getBoundingClientRect().bottom -
-        box.previousElementSibling.getBoundingClientRect().top,
-    );
-    appsList.style.minHeight = needed + 'px';
-    appsList.style.minHeight = Math.max(0, needed - metaPanelCut()) + 'px';
-    appsList.scrollTop = scrolled;
-  }
-
-  /**
-   * Fit the grid's body to the open window again (fitAppWindow), if
-   * one is open, when the room for it may have changed: the panel was
-   * resized (a narrower one wraps the window's lines, a shorter one
-   * has less to give) or the status line over the grid was rewritten
-   * and takes another number of lines.
-   */
-  function refitAppWindow() {
-    if (appWindow) fitAppWindow();
-  }
-
-  /**
    * The name an account gets from the *text* typed for it, as a
    * machine accepts one (channel_accounts.checked): lower case
    * letters, digits and "_", every run of anything else between them
@@ -17785,8 +20374,7 @@
     form.insertBefore(hint, buttons);
     appWindow.querySelector('.app-accounts-add').before(form);
     paintAppWindowFoot(app);
-    fitAppWindow();
-    // All of the window where the body has the room for it, else the
+    // All of the window where the grid has the room for it, else the
     // form at least.
     appWindow.scrollIntoView({block: 'nearest'});
     form.scrollIntoView({block: 'nearest'});
@@ -17854,15 +20442,13 @@
     const held = form.contains(document.activeElement);
     form.remove();
     paintAppWindowFoot(appsShown.get(appWindow.kissApp));
-    fitAppWindow();
     if (held)
       appWindow.querySelector('.app-accounts-add').focus({preventScroll: true});
   }
 
   /**
    * Close the window of an app's accounts, if one is open: its box
-   * leaves the grid, whose body is back at the height of its share,
-   * and its tile is drawn as any other.
+   * leaves the grid and its tile is drawn as any other.
    *
    * @param {boolean} refocus Whether the focus goes back to the
    *   window's tile, as a closing toast's goes to its opener, unless
@@ -17883,7 +20469,6 @@
     if (refocus && !elsewhere) tile.firstChild.focus();
     setAppTileOpen(tile, false);
     box.remove();
-    appsList.style.minHeight = '';
   }
 
   /**
@@ -17937,15 +20522,23 @@
 
   /**
    * Note that app action *action* on *account* of *app* is under way
-   * (sendAppAction; resumeAppActions for one the transport sends
-   * after a reconnect): the newest thing the status line tells.
+   * on *machine* (sendAppAction; resumeAppActions for one the
+   * transport sends after a reconnect): on the machine shown, the
+   * newest thing the status line tells.
    *
    * @param {{name: string, label: string}} app The app.
    * @param {string} account The account's name.
    * @param {string} action The action.
+   * @param {string=} machine The machine it acts on; the one the
+   *     subpanels show by default.
    */
-  function noteAppActionUnderWay(app, account, action) {
-    const key = appAuthKey(app.name, account);
+  function noteAppActionUnderWay(
+    app,
+    account,
+    action,
+    machine = panelsMachine,
+  ) {
+    const key = appAuthKey(app.name, account, machine);
     // The newest note: taken out first, it goes in last.
     appActions.delete(key);
     appActions.set(key, {
@@ -17960,6 +20553,7 @@
         '\u2026',
       failed: false,
     });
+    if (machine !== panelsMachine) return;
     appsSummary = appsCountText(Array.from(appsShown.values()));
     appsFailed = false;
     appsActionTold = true;
@@ -17973,18 +20567,30 @@
    * yet to send (an `appAction` among *unconfirmed*: its button was
    * pressed as the socket was closing, before the page heard of the
    * drop) goes out on this connection, once, and is answered: it is
-   * under way again on the machine the subpanels show, and its
-   * account's row offers no second one on top of it.  The others
-   * went out on the connection that died (abandonAppAction).
+   * under way again on the machine it names, and its account's row
+   * offers no second one on top of it, also once a machine not shown
+   * now is shown again, or the grid, emptied by a failed probe, lists
+   * its app again.  The others went out on the connection that died
+   * (abandonAppAction).  So it is with a re-probe of a machine's apps
+   * (appsReprobes): one the transport still owes is unanswered again.
    *
    * @param {Array<Object>=} unconfirmed The commands the transport
    *     still owes the daemon (the `daemonStatus` event's).
    */
   function resumeAppActions(unconfirmed) {
     for (const cmd of Array.isArray(unconfirmed) ? unconfirmed : []) {
-      const app = cmd && cmd.type === 'appAction' && appsShown.get(cmd.app);
-      if (app && String(cmd.machine || '') === panelsMachine)
-        noteAppActionUnderWay(app, cmd.account, cmd.action);
+      const machine = String((cmd && cmd.machine) || '');
+      if (cmd && cmd.type === 'getAppsStatus' && cmd.refresh) {
+        if (!appsReprobes.has(machine))
+          appsReprobes.set(machine, {again: false});
+        setRefreshSpin(appsRefreshBtn, appsRefreshSpins());
+      }
+      if (!cmd || cmd.type !== 'appAction') continue;
+      const app = (machine === panelsMachine && appsShown.get(cmd.app)) || {
+        name: cmd.app,
+        label: cmd.app,
+      };
+      noteAppActionUnderWay(app, cmd.account, cmd.action, machine);
     }
   }
 
@@ -18044,7 +20650,7 @@
   function renderAppsStatus(ev, answered) {
     ensureSidebarPanelsPoll();
     releaseView(appsList);
-    setRefreshSpin(appsRefreshBtn, appActionsUnderWay());
+    setRefreshSpin(appsRefreshBtn, appsRefreshSpins());
     appsRun = String(ev.run || '');
     appsSerial = Number(ev.serial) || 0;
     const apps = (Array.isArray(ev.apps) ? ev.apps : []).map(appWithAccounts);
@@ -18096,7 +20702,7 @@
     // reply has no news.
     const told =
       Boolean(answered && ev.error) ||
-      (appsActionTold && Boolean(appActions.size || !news));
+      (appsActionTold && Boolean(shownAppActions().length || !news));
     if (painted !== appsPainted) {
       appsPainted = painted;
       appTilePointed = null;
@@ -18169,8 +20775,10 @@
    */
   function handleAppsStatus(ev) {
     const paint = !appsReplyIsOld(ev) && (!ev.action || Array.isArray(ev.apps));
+    settleAppsReprobe(ev);
     if (!ev.action) {
       if (paint) renderAppsStatus(ev, '');
+      else setRefreshSpin(appsRefreshBtn, appsRefreshSpins());
       return;
     }
     const account = ev.account || 'default';
@@ -18186,6 +20794,47 @@
     if (paint) renderAppsStatus(ev, key);
     else endAppAction(Boolean(ev.error));
     api.getCronJobs(panelCommand());
+  }
+
+  /**
+   * Take `appsStatus` reply *ev* of a machine the subpanels do not
+   * show: the reply to an app action there ends it (appActions), so
+   * its account offers its buttons again once that machine is shown;
+   * nothing else of it is painted or told.
+   *
+   * @param {{action?: string, app?: string, account?: string,
+   *   forwarded?: boolean, machine?: string}} ev The reply.
+   */
+  function settleAppActionAway(ev) {
+    settleAppsReprobe(ev);
+    if (!ev.action) return;
+    const account = ev.account || 'default';
+    appActions.delete(appAuthKey(ev.app, account, replyMachine(ev)));
+  }
+
+  /**
+   * Take `appsStatus` reply *ev* for the re-probe of its machine
+   * (appsReprobes): the reply to it (it repeats `refresh`) ends its
+   * wait, or sends the re-probe asked for meanwhile; the reply to an
+   * app action or a cached poll (`refresh: false`) does not.  An
+   * older daemon repeats nothing: any poll's reply ends it.
+   *
+   * @param {{action?: string, refresh?: boolean, forwarded?: boolean,
+   *   machine?: string}} ev The reply.
+   */
+  function settleAppsReprobe(ev) {
+    if (ev.action || ('refresh' in ev && !ev.refresh)) return;
+    const machine = replyMachine(ev);
+    const reprobe = appsReprobes.get(machine);
+    if (!reprobe) return;
+    if (!reprobe.again) {
+      appsReprobes.delete(machine);
+      return;
+    }
+    reprobe.again = false;
+    api.getAppsStatus(
+      machine ? {refresh: true, machine: machine} : {refresh: true},
+    );
   }
 
   /**
@@ -18219,8 +20868,8 @@
    * @param {boolean} failed Whether the action failed.
    */
   function endAppAction(failed) {
-    setRefreshSpin(appsRefreshBtn, appActionsUnderWay());
-    appsActionTold = failed || (appsActionTold && appActions.size > 0);
+    setRefreshSpin(appsRefreshBtn, appsRefreshSpins());
+    appsActionTold = failed || (appsActionTold && shownAppActions().length > 0);
     paintAppWindow();
     showAppsStatus();
   }
@@ -18233,14 +20882,18 @@
    * more: the first one after the reconnect rewrites the line, also
    * when it finds no tile changed (renderAppsStatus).  What went
    * wrong with an action before stays its account's, and is what the
-   * line tells then (showAppsStatus).
+   * line tells then (showAppsStatus).  The ones under way on a machine
+   * not shown are over too, untold.
    */
   function abandonAppAction() {
-    const underWay = Array.from(appActions.keys()).filter(appActionUnderWay);
-    if (!underWay.length) return;
-    appsSummary = appActions.get(underWay[underWay.length - 1]).told;
+    const shown = shownAppActions()
+      .filter(note => !note.failed)
+      .pop();
+    for (const key of Array.from(appActions.keys()))
+      if (appActionUnderWay(key)) appActions.delete(key);
+    if (!shown) return;
+    appsSummary = shown.told;
     appsFailed = false;
-    for (const key of underWay) appActions.delete(key);
     appsPainted = '';
     paintAppWindow();
     showAppsStatus();
@@ -18253,13 +20906,17 @@
    * disk and not yet restarted keeps serving the new page) and sends
    * no `appsStatus` for an action: the actions are over, and the
    * status line says what to do about it, as its text at rest.  With
-   * no action under way (it is over for the page: another machine is
-   * shown by now) the refusal tells nothing.
+   * no action under way (on any machine: the refusal is this
+   * daemon's) the refusal tells nothing.
    *
    * @param {string} text The event's text.
    */
   function noteAppActionRefusal(text) {
-    if (!appActionsUnderWay() || text !== 'Unknown command: appAction') return;
+    if (
+      !Array.from(appActions.keys()).some(appActionUnderWay) ||
+      text !== 'Unknown command: appAction'
+    )
+      return;
     appActions.clear();
     appsSummary =
       'This server runs an older version, without connector actions. Restart it to finish the update.';
@@ -18406,6 +21063,7 @@
     inp.dispatchEvent(new Event('input', {bubbles: true}));
     setMetaDrawerOpen(false);
     if (submit) sendMessage();
+    else if (isMobileRemote) showMobileNewChatComposer();
     else focusInputWithRetry(true);
     retireIdleChat(left);
   }
@@ -18488,10 +21146,11 @@
    * task channel) and in which tab.  The app's tile is then drawn
    * working and the account's row in the open window says what the
    * task is doing, until a reply reports the outcome or the task ends
-   * (endAppTaskWait); the window offers no second task for the
-   * account meanwhile.  While the daemon is away nothing is launched
-   * (appsOffline): marking the account as waiting without a task
-   * would leave its row dead until the wait lapsed.
+   * (endAppTaskWait), or the daemon refuses its prompt (the wait's
+   * `prompt`, the tab's unackedPrompt of it); the window offers no
+   * second task for the account meanwhile.  While the daemon is away
+   * nothing is launched (appsOffline): marking the account as waiting
+   * without a task would leave its row dead until the wait lapsed.
    *
    * @param {{name: string, label: string}} app The app.
    * @param {string} account The account's name.
@@ -18506,6 +21165,7 @@
     awaiting.set(appAuthKey(app.name, account), {
       at: Date.now(),
       tab: activeTabId,
+      prompt: getTab(activeTabId).unackedPrompts.at(-1),
     });
     // The tile is painted waiting here, not from a reply: the grid
     // matches none any more, so the next one builds it, also when the
@@ -18528,12 +21188,19 @@
    * connected or its channel when the task did its job, and without
    * the task's row when it was abandoned or failed.
    *
+   * With *refused*, the daemon turned prompts of the tab away
+   * (restoreRefusedPrompt): only a wait whose launch prompt is one of
+   * them ends, as its task never started; a refused follow-up leaves
+   * the setup it was typed into waiting.
+   *
    * @param {string|undefined} tabId The tab whose task ended.
+   * @param {Array<object>} [refused] The refused prompts of the tab.
    */
-  function endAppTaskWait(tabId) {
+  function endAppTaskWait(tabId, refused) {
     for (const awaiting of [appsAwaitingAuth, appsAwaitingChannel]) {
       for (const [key, wait] of awaiting) {
         if (wait.tab !== tabId) continue;
+        if (refused && !refused.includes(wait.prompt)) continue;
         awaiting.delete(key);
         if (daemonConnected)
           requestSidebarPanels(awaiting === appsAwaitingAuth);
@@ -18559,9 +21226,20 @@
   // puts its task in a new chat's composer, where the user reads it
   // before sending, and tells the daemon which row was opened
   // (`recommendationClicked`), which is what the next run learns from.
+  // A task the rotation took off show stays listed for one more turn;
+  // at the turn after that its row is gone and the daemon drops it
+  // from the stored list (`recommendationSeen`, onRecommendationsCycle).
   // The chevron of the section's header folds the
   // body away (the metasections block), and the rotation rests until
-  // it is back.  The section is hidden until the machine has answered
+  // it is back.  While the section fills the window
+  // (media/panelExpand.js, allRecommendationsShown) it is the list of
+  // ALL the tasks instead: no row is inert, they stand one under the
+  // other (main.css) and are activated as the card's row is, the step
+  // buttons are away and the rotation rests; the search box over the
+  // list leaves the rows that have every word typed
+  // (searchRecommendations).  Back at its size among the others it is
+  // the card again, on the task it was on (onRecommendationsExpand).
+  // The section is hidden until the machine has answered
   // and stays from then on: without a task its body says in the
   // cards' place why there is none, the machine's error
   // (#meta-recommendations-status), else that none is suggested yet or
@@ -18572,10 +21250,34 @@
   const RECOMMENDATIONS_CYCLE_MS = 30000;
   /** The index of the row on show. */
   let recommendationShown = 0;
+  /**
+   * How far the list of all the tasks was scrolled when a reply last
+   * changed rows it had: the place the rows of a later reply take
+   * after one that left none (paintRecommendations).  0 once the
+   * search box changed (onRecommendationsSearchInput).
+   */
+  let recommendationsScrolled = 0;
   /** The interval that shows the next row (0 with fewer than two rows). */
   let recommendationsTimer = 0;
+  /** The machine whose list the rows hold (panelsMachine's form, '' for this daemon). */
+  let recommendationsFrom = '';
+  /**
+   * The task the rotation took off show at its last turn ('' before
+   * one), and the machine whose list it was in.
+   */
+  let recommendationLeft = {task: '', machine: ''};
   /** Whether the pointer is over the body. */
   let recommendationsHovered = false;
+
+  /**
+   * Whether every task is on show, a row each: the section fills the
+   * window (the class main.css lists the rows by).
+   *
+   * @returns {boolean}
+   */
+  function allRecommendationsShown() {
+    return recommendationsSection.classList.contains('kiss-expanded');
+  }
 
   /**
    * Paint the Recommendations subpanel from the daemon's reply.
@@ -18589,13 +21291,34 @@
     const tasks = (Array.isArray(ev.tasks) && !error ? ev.tasks : [])
       .map(task => String(task || '').trim())
       .filter(Boolean);
+    const held = Array.from(
+      recommendationsList.children,
+      li => li.dataset.task,
+    );
+    const listed = JSON.stringify(tasks) === JSON.stringify(held);
+    // An answer that says what the card shows (the poll's reply, most
+    // times) changes nothing: the row on show stays, with the time it
+    // has left.  Of any other the reader is shown the way, as at a
+    // press on the header of a card (settleSidePanel): the machine's
+    // first answer puts the section on show, a later one changes what
+    // the card holds (settleRecommendations), and what such a press
+    // had leave just before goes on fading.
+    const same =
+      listed &&
+      !recommendationsSection.hidden &&
+      error === recommendationsStatus.textContent;
+    const seen = same ? null : seenSidePanel(true);
+    const stood = seenRecommendations(seen);
+    recommendationsFrom = replyMachine(ev);
     recommendationsSection.hidden = false;
     recommendationsStatus.textContent = error;
     recommendationsEmpty.hidden = Boolean(error) || tasks.length > 0;
-    paintRecommendations(tasks);
+    if (!listed) paintRecommendations(tasks);
     // The section came on show, or its card came or went: re-measure
     // the bodies' share.
     applyMetaSectionLayout();
+    if (!same) settleRecommendations(seen, stood);
+    settleSidePanel(seen);
   }
 
   /**
@@ -18610,49 +21333,158 @@
   }
 
   /**
-   * Show *tasks* in the Recommendations body, a row each, the first on
-   * show.  The tasks the rows already hold (the poll's reply, most
-   * times) change nothing: the row on show stays, with the time it has
-   * left.
+   * Show *tasks*, which are not the ones the rows hold, in the
+   * Recommendations body, a row each, the first on show.  A task that
+   * the list held keeps its row, and one that held its place is not
+   * touched; the rows of the tasks that are listed no more are gone.
+   * In the list of all the tasks nothing is taken from its reader:
+   * the card stays on its task while that task is listed (it is on
+   * the first one otherwise), and the keyboard stays on its row,
+   * which is given it back when the browser took it as the row moved
+   * to another place in the list; it goes to the search box when
+   * that row is gone.  The list stays scrolled as it is, and the
+   * rows that come after a reply without a task are scrolled as the
+   * list was before that reply.
    *
    * @param {string[]} tasks The tasks.
    */
   function paintRecommendations(tasks) {
-    const held = Array.from(
-      recommendationsList.children,
-      li => li.dataset.task,
-    );
-    if (JSON.stringify(tasks) === JSON.stringify(held)) return;
-    recommendationsList.textContent = '';
-    for (const task of tasks) {
-      const li = document.createElement('li');
-      li.className = 'sidebar-panel-row recommendation-row';
-      li.tabIndex = 0;
-      li.dataset.task = task;
-      li.dataset.tooltip = 'Open a new chat with this task';
-      li.appendChild(sidebarPanelSpan('sidebar-panel-name', task));
-      recommendationsList.appendChild(li);
+    const kept = new Map();
+    const all = allRecommendationsShown();
+    const bare = !recommendationsList.childElementCount;
+    if (all && !bare) recommendationsScrolled = recommendationsList.scrollTop;
+    const focused = document.activeElement;
+    const held = all && recommendationsList.contains(focused);
+    const on = all && recommendationsList.children[recommendationShown];
+    for (const li of recommendationsList.children)
+      kept.set(li.dataset.task, li);
+    for (let at = 0; at < tasks.length; at++) {
+      const task = tasks[at];
+      let li = kept.get(task);
+      kept.delete(task);
+      if (!li) {
+        li = document.createElement('li');
+        li.className = 'sidebar-panel-row recommendation-row';
+        li.tabIndex = 0;
+        li.dataset.task = task;
+        li.dataset.tooltip = 'Open a new chat with this task';
+        li.appendChild(sidebarPanelSpan('sidebar-panel-name', task));
+      }
+      const here = recommendationsList.children[at] || null;
+      if (here !== li) recommendationsList.insertBefore(li, here);
     }
+    while (recommendationsList.childElementCount > tasks.length)
+      recommendationsList.lastElementChild.remove();
     // A lone task has none before or after it.
     for (const btn of recommendationSteps) btn.disabled = tasks.length < 2;
-    if (tasks.length) showRecommendation(0);
+    // A row that is listed no more, like no row, has no place: -1.
+    const at = Array.prototype.indexOf.call(recommendationsList.children, on);
+    if (tasks.length) showRecommendation(Math.max(at, 0));
+    searchRecommendations();
+    if (all && bare) recommendationsList.scrollTop = recommendationsScrolled;
     restartRecommendationsCycle();
+    if (held && document.activeElement !== focused)
+      (focused.isConnected ? focused : recommendationsQuery).focus({
+        preventScroll: true,
+      });
   }
 
   /**
    * Put the row at *index* on show, from its top: every other row goes
-   * out of sight and reach (inert, which main.css hides).
+   * out of sight and reach (inert, which main.css hides).  In the
+   * list of all the tasks no row does, and the list stays scrolled as
+   * it is: the row is the one the card will show.
    *
    * @param {number} index The row's index.
    */
   function showRecommendation(index) {
     const rows = recommendationsList.children;
+    const all = allRecommendationsShown();
     recommendationShown = index;
     for (let i = 0; i < rows.length; i++) {
-      rows[i].toggleAttribute('inert', i !== index);
+      rows[i].toggleAttribute('inert', !all && i !== index);
       rows[i].classList.remove('recommendation-in', 'recommendation-out');
     }
+    if (!all) recommendationsList.scrollTop = 0;
+  }
+
+  /**
+   * Whether the search box over the list of all the tasks asks for
+   * *row*: its task has every word typed there, whatever the case of
+   * either.  An empty box asks for every row.
+   *
+   * @param {HTMLElement} row A row of the list.
+   * @returns {boolean} Whether the search leaves the row on show.
+   */
+  function recommendationMatches(row) {
+    const task = row.dataset.task.toLowerCase();
+    return recommendationsQuery.value
+      .toLowerCase()
+      .split(/\s+/)
+      .every(word => task.includes(word));
+  }
+
+  /**
+   * The search of the list of all the tasks, as the list and the box
+   * are now: the search row is there while the section lists every
+   * task (also when a reply left none: the keyboard keeps its place
+   * in the box), the rows the box does not ask for are out
+   * (recommendationMatches; main.css gives them no box), and the line
+   * under the box says when it asks for none.  The card shows its
+   * task whatever was typed: the box is emptied when the list ends
+   * (onRecommendationsExpand).
+   */
+  function searchRecommendations() {
+    const rows = recommendationsList.children;
+    let left = 0;
+    for (const row of rows) {
+      const asked = recommendationMatches(row);
+      row.classList.toggle('recommendation-unasked', !asked);
+      if (asked) left++;
+    }
+    recommendationsQuery.parentElement.hidden = !allRecommendationsShown();
+    recommendationsNone.textContent =
+      rows.length && !left ? 'No recommendations found' : '';
+  }
+
+  /**
+   * The search box of the list of all the tasks changed (also when
+   * the section empties it as it takes or gives back the window,
+   * onRecommendationsExpand): the rows are searched anew, and the
+   * place noted for the rows of a later reply
+   * (recommendationsScrolled) was of another search.
+   */
+  function onRecommendationsSearchInput() {
+    recommendationsScrolled = 0;
+    searchRecommendations();
+  }
+
+  /**
+   * A key pressed in the search row of the list of all the tasks:
+   * Escape empties a box that has a text, as the row's × does
+   * (wireSearchClear), and closes nothing else then.  In an empty box
+   * the key is left to the panel, which gives the window back.
+   *
+   * @param {KeyboardEvent} e The row's keydown.
+   */
+  function onRecommendationsSearchKey(e) {
+    if (recommendationsQuery.value) pressOnEscape(e, '.search-clear-btn');
+  }
+
+  /**
+   * The section was given the window, or gave it back
+   * (media/panelExpand.js).  Filling the window it lists every task,
+   * from the first: no row is inert, and the search box over the list
+   * is empty.  Back at its size among the others it is the card, on
+   * the task it was on (panelExpand.js scrolls it as it was), which
+   * has its 30 seconds.
+   */
+  function onRecommendationsExpand() {
+    recommendationsQuery.value = '';
+    recommendationsQuery.dispatchEvent(new Event('input'));
     recommendationsList.scrollTop = 0;
+    showRecommendation(recommendationShown);
+    restartRecommendationsCycle();
   }
 
   /**
@@ -18677,31 +21509,55 @@
 
   /**
    * Start the rotation's 30 seconds over; it runs only while there is
-   * a next task to show.
+   * a next task to show, and rests while every task is on show.
    */
   function restartRecommendationsCycle() {
     clearInterval(recommendationsTimer);
     recommendationsTimer =
-      recommendationsList.childElementCount > 1
+      recommendationsList.childElementCount > 1 && !allRecommendationsShown()
         ? setInterval(onRecommendationsCycle, RECOMMENDATIONS_CYCLE_MS)
         : 0;
   }
 
   /**
-   * The rotation's tick: the next task, unless the body is folded
-   * away (whoever folded it: the fold is read here, not kept in the
-   * timer) or someone is at the task on show (the pointer is over the
-   * body, or the keyboard focus is in it), who is left to read it,
-   * open it or step on.
+   * The rotation's tick: the next task, unless the page is hidden, the
+   * body is folded away (whoever folded it: the fold is read here, not
+   * kept in the timer) or someone is at the task on show (the pointer
+   * is over the body, or the keyboard focus is in it), who is left to
+   * read it, open it or step on.  The task the last tick took off show
+   * has been kept one turn: its row goes, and the machine whose list
+   * it was in is told to drop it from the stored list (none is when
+   * the rows are of another machine's list since).  A lone row left
+   * stays on show.
    */
   function onRecommendationsCycle() {
     if (
+      document.hidden ||
       recommendationsSection.classList.contains('collapsed') ||
       recommendationsHovered ||
       recommendationsBody.contains(document.activeElement)
     )
       return;
-    stepRecommendation(1);
+    const rows = recommendationsList.children;
+    const on = rows[recommendationShown];
+    const left = recommendationLeft;
+    const seen =
+      left.machine === recommendationsFrom &&
+      Array.prototype.find.call(rows, li => li.dataset.task === left.task);
+    recommendationLeft = {task: on.dataset.task, machine: recommendationsFrom};
+    if (seen && seen !== on) {
+      seen.remove();
+      recommendationShown = Array.prototype.indexOf.call(rows, on);
+      const cmd = {task: left.task};
+      if (left.machine) cmd.machine = left.machine;
+      api.recommendationSeen(cmd);
+    }
+    if (rows.length > 1) {
+      stepRecommendation(1);
+      return;
+    }
+    for (const btn of recommendationSteps) btn.disabled = true;
+    restartRecommendationsCycle();
   }
 
   /**
@@ -18880,7 +21736,10 @@
     spendByDate = new Map(spendReport.days.map(day => [day.date, day]));
     const error = String(ev.error || '');
     spendStatus.textContent =
-      error || (spendReport.total.tasks ? '' : 'No spend recorded yet.');
+      error ||
+      (spendReport.total.tasks
+        ? ''
+        : 'No spend recorded yet. Run a task and its cost shows here.');
     spendStatus.classList.toggle('is-error', Boolean(error));
     drawSpendGraph();
     applyMetaSectionLayout();
@@ -19203,30 +22062,25 @@
   }
   // sidebarpanels-coverage:end
 
-  // ---- Workspace views: the Explorer and Source Control tabs ----
+  // ---- Workspace views: the Explorer and Source Control apps ----
   //
-  // The remote webapp's task-info panel carries a collapsible section
-  // for the workspace, Apps · Explorer · Source Control.  Its first
-  // tab, Apps, is a grid of buttons in chat.html that asks the daemon
-  // for nothing; the other two are the workspace's views: Explorer
-  // (the file tree, listDir -> dirListing) and Source Control
-  // (gitStatus -> "Changes", gitLog -> commit "Graph").  The section
-  // starts `hidden` in chat.html; setupWorkspaceViews lifts that.
-  const workspaceSection = document.getElementById('meta-explorer');
+  // Two apps of the Apps panel (src/kiss/apps/explorer and
+  // source_control) are the workspace's views: Explorer (the file
+  // tree, listDir -> dirListing) and Source Control (gitStatus ->
+  // "Changes", gitLog -> commit "Graph").  A view loads while its
+  // app's tab is on screen (workspaceViewShown).
   const explorerPane = document.getElementById('meta-explorer-pane');
   const scmPane = document.getElementById('meta-scm-pane');
   const explorerTree = document.getElementById('explorer-tree');
   const scmChangesList = document.getElementById('scm-changes');
   const scmChangesCount = document.getElementById('scm-changes-count');
-  const scmHeaderCount = document.getElementById('scm-hdr-count');
   const scmGraphList = document.getElementById('scm-graph');
   const scmGraphCount = document.getElementById('scm-graph-count');
   const scmBranchEl = document.getElementById('scm-branch');
   const scmBodyEl = document.getElementById('scm-body');
-  // Task news that arrived while a view was out of sight (the section
-  // collapsed, the other view's tab picked, the panel hidden behind
-  // the drawer or the phone drawer closed) is remembered here, so the
-  // view reloads when it next shows.
+  // Task news that arrived while a view was out of sight (its app
+  // closed or another tab on show) is remembered here, so the view
+  // reloads when it next shows.
   let explorerDirty = false;
   let scmDirty = false;
 
@@ -19364,19 +22218,12 @@
 
   /**
    * Whether a workspace view (Explorer or Source Control) is on
-   * screen: the panel is open, the views' section is shown and
-   * expanded, and the view's tab is the picked one.
+   * screen: the tab of its app is the content tab on show.
    *
-   * @param {Element|null} pane #meta-explorer-pane or #meta-scm-pane.
+   * @param {Element} pane #meta-explorer-pane or #meta-scm-pane.
    */
   function workspaceViewShown(pane) {
-    return (
-      !!pane &&
-      !pane.hidden &&
-      !workspaceSection.hidden &&
-      !workspaceSection.classList.contains('collapsed') &&
-      metaPanelIsOpen()
-    );
+    return appOnScreen(window.KissApps.appOf(pane).id);
   }
 
   /**
@@ -19389,9 +22236,9 @@
    * have written files or committed.
    *
    * Only a view on screen reloads right away.  Task news marks BOTH
-   * views dirty first, so a view out of sight (the section collapsed,
-   * the other view's tab picked, the panel hidden) reloads the moment
-   * it shows instead of staying stale.  The Schedule, Connectors,
+   * views dirty first, so a view out of sight (its app closed or
+   * behind another tab) reloads the moment it shows instead of
+   * staying stale.  The Schedule, Connectors,
    * Skills Extensions Plugins, Spend and Recommendations subpanels
    * follow the same machine as the views, from here too
    * (syncSidebarPanelsMachine), as do the model picker and an open
@@ -19418,8 +22265,8 @@
     } else if (!sidebarWorkDir()) {
       // No workspace, so nothing to ask git for and no reason to wait
       // until the view shows: it lets go of the workspace the chat
-      // left now, and with it the count on the section's header,
-      // which is on show whichever tab is picked.
+      // left now, and with it the count on the app's icon, which is
+      // on show whichever tab is.
       requestSourceControl('', sidebarMachine());
     }
   }
@@ -19540,8 +22387,10 @@
   // One .explorer-row per entry; a folder row is followed by an
   // .explorer-kids container holding its children once listed.
   // `explorerDirs` maps a folder's request path to its node so a
-  // dirListing reply (token = generation + ':' + path) finds it; the
-  // generation lets a rebuilt tree ignore replies meant for the old one.
+  // dirListing reply (token = serial + ':' + key, explorerToken) finds
+  // it; the node takes only the reply to its latest request, so one
+  // meant for an earlier request, for the old tree of a rebuild or for
+  // the node a removed and re-added folder had is passed over.
   // The working directory shown as the first top-level folder.  Extra
   // top-level folders the user added with "Add Folder to Explorer..."
   // (explorerExtraRoots, kept in localStorage) follow it; every row and
@@ -19554,12 +22403,21 @@
   let explorerRoot = '';
   let explorerMachine = '';
   let explorerRootsKey = '';
-  let explorerGeneration = 0;
+  let explorerListSerial = 0;
   const explorerDirs = new Map();
   const EXPLORER_ROOTS_KEY = 'kiss-explorer-roots';
-  let explorerExtraRoots = loadExplorerExtraRoots();
+  let explorerExtraRoots = storedExplorerExtraRoots() || [];
+  // The changes made here that storage has yet to hold (a save failed:
+  // storage full), oldest first, as {dir, add}: they are made again on
+  // the list read next (withExplorerRootChanges), so a later save
+  // keeps them, and the other pages' changes too.
+  let explorerRootsUnsaved = [];
 
-  function loadExplorerExtraRoots() {
+  /**
+   * The added folders as stored now, or null when this browser keeps
+   * no storage (the page's own list is then all there is).
+   */
+  function storedExplorerExtraRoots() {
     try {
       const raw = window.localStorage.getItem(EXPLORER_ROOTS_KEY);
       const list = raw ? JSON.parse(raw) : [];
@@ -19569,8 +22427,32 @@
           : [],
       );
     } catch {
-      return [];
+      return null;
     }
+  }
+
+  /**
+   * Take the added folders as stored now: another page of this browser
+   * may have added or removed some, whether or not its storage event
+   * has come yet.  Called on that event and before this page changes
+   * the list (addExplorerRoot, changeExplorerRoots), so that saving it
+   * drops none of the other page's.  The changes made here that a
+   * failed save left out of storage are made on it again.
+   */
+  function adoptStoredExplorerRoots() {
+    const stored = storedExplorerExtraRoots();
+    if (stored) showExplorerExtraRoots(withExplorerRootChanges(stored));
+  }
+
+  /** *roots* with the changes storage has yet to hold made on them. */
+  function withExplorerRootChanges(roots) {
+    let out = roots;
+    for (const change of explorerRootsUnsaved) {
+      if (!change.add) out = out.filter(p => !samePath(p, change.dir));
+      else if (!out.some(p => samePath(p, change.dir)))
+        out = out.concat([change.dir]);
+    }
+    return out;
   }
 
   /** *roots* without a second spelling of a folder already in it. */
@@ -19588,7 +22470,10 @@
         EXPLORER_ROOTS_KEY,
         JSON.stringify(explorerExtraRoots),
       );
-    } catch {}
+      explorerRootsUnsaved = [];
+    } catch {
+      // Storage is full: the changes are kept to be made again.
+    }
   }
 
   /** Whether *p* is spelled as a Windows path (drive letter or UNC share). */
@@ -19659,8 +22544,17 @@
     return machine ? roots : dedupeRoots(roots.concat(explorerExtraRoots));
   }
 
-  function explorerToken(key) {
-    return explorerGeneration + ':' + key;
+  /**
+   * A fresh token for a listing of *node* (registered under *key*),
+   * recorded as the one reply the node awaits (handleDirListing).
+   *
+   * @param {Object} node The folder's node.
+   * @param {string} key Its key in explorerDirs.
+   * @returns {string} The token the listDir request carries.
+   */
+  function explorerToken(node, key) {
+    node.token = ++explorerListSerial + ':' + key;
+    return node.token;
   }
 
   /**
@@ -19802,7 +22696,6 @@
     explorerRoot = wd;
     if (machine !== undefined) explorerMachine = machine;
     setExplorerRootsKey(roots);
-    explorerGeneration++;
     explorerDirs.clear();
     // Whatever the tree was kept for (awaitExplorerListing) is replaced.
     explorerAwaited = null;
@@ -19826,7 +22719,7 @@
       // (toggleExplorerDir); the reply in hand then fills it.
       node.loading = true;
       toggleExplorerDir(node.row, true);
-      handleDirListing({...listing, token: explorerToken(key)});
+      handleDirListing({...listing, token: explorerToken(node, key)});
     }
     rovingFocus(explorerTree, '.explorer-row', null);
   }
@@ -19893,54 +22786,100 @@
   function addExplorerRoot(dir) {
     dir = normalizeRootPath(dir);
     if (!dir || isRootDir(dir) || sidebarMachine()) return;
-    const wd = sidebarWorkDir();
-    const known = explorerRoots(wd, '').some(p => samePath(p, dir));
-    if (known) {
-      const node = explorerDirs.get(explorerKey(dir, dir));
-      if (node && !node.row.classList.contains('expanded'))
-        toggleExplorerDir(node.row, true);
-      return;
-    }
-    const inSync = explorerTree && explorerTreeInSync();
-    explorerExtraRoots.push(dir);
-    saveExplorerExtraRoots();
-    if (!explorerTree) return;
-    if (!inSync) {
-      buildExplorerRoot(wd, explorerRoots(wd, ''), dir, '');
-      return;
-    }
-    appendExplorerRootRow(dir, false, true);
-    setExplorerRootsKey(explorerRoots(wd, ''));
-    rovingFocus(explorerTree, '.explorer-row', null);
+    adoptStoredExplorerRoots();
+    const known = explorerRoots(sidebarWorkDir(), '').some(p =>
+      samePath(p, dir),
+    );
+    if (!known) changeExplorerRoots(dir, true);
+    const node = explorerDirs.get(explorerKey(dir, dir));
+    if (node && !node.row.classList.contains('expanded'))
+      toggleExplorerDir(node.row, true);
   }
 
   /** "Remove Folder from Explorer": forget an added top-level folder. */
   function removeExplorerRoot(dir) {
-    const before = explorerExtraRoots.length;
-    const inSync = explorerTree && explorerTreeInSync();
-    explorerExtraRoots = explorerExtraRoots.filter(p => !samePath(p, dir));
-    if (explorerExtraRoots.length === before) return;
+    changeExplorerRoots(dir, false);
+  }
+
+  /**
+   * Add (*add*) or remove folder *dir* of the added folders, on the
+   * list as stored now (adoptStoredExplorerRoots), show the result and
+   * save it.
+   *
+   * @param {string} dir The folder.
+   * @param {boolean} add Whether it is added, else removed.
+   */
+  function changeExplorerRoots(dir, add) {
+    explorerRootsUnsaved.push({dir: dir, add: add});
+    showExplorerExtraRoots(
+      withExplorerRootChanges(storedExplorerExtraRoots() || explorerExtraRoots),
+    );
     saveExplorerExtraRoots();
-    if (!explorerTree) return;
-    const node = explorerDirs.get(explorerKey(dir, dir));
-    const roots = explorerRoots(explorerRoot, explorerMachine);
-    if (
-      !inSync ||
-      !node ||
-      node.row.parentNode !== explorerTree ||
-      !roots.length
-    ) {
-      buildExplorerRoot(explorerRoot, roots);
+  }
+
+  /**
+   * Make *extras* the added folders and show them.  A tree that shows
+   * this machine's working directory as the chat has it (no other
+   * machine or folder is awaited) and every top-level folder it is to
+   * show has its rows come and go in place: the other folders keep
+   * theirs, and a name being typed into one of them its box.  A tree
+   * of a local folder that is not up to date is rebuilt.  A tree of a
+   * remote machine shows none of the added folders, and one that
+   * waits for another machine or folder shows the new list once that
+   * one answers (adoptAwaitedListing).
+   *
+   * @param {Array<string>} extras The added folders.
+   */
+  function showExplorerExtraRoots(extras) {
+    const wd = sidebarWorkDir();
+    const local =
+      !!explorerTree &&
+      !explorerMachine &&
+      !sidebarMachine() &&
+      wd === explorerRoot &&
+      !explorerAwaited;
+    const inSync = local && explorerTreeInSync();
+    const before = explorerRoots(wd, '');
+    explorerExtraRoots = extras;
+    if (!local) return;
+    const after = explorerRoots(wd, '');
+    if (!inSync || !after.length) {
+      buildExplorerRoot(wd, after, '', '');
       return;
     }
-    // Drop just that folder's rows and nodes; the others stay as they are.
-    const hadFocus = explorerHasFocus();
+    let refocus = false;
+    for (const dir of before)
+      if (!after.some(p => samePath(p, dir)))
+        refocus = dropExplorerRootRows(dir) || refocus;
+    for (const dir of after)
+      if (!before.some(p => samePath(p, dir)))
+        appendExplorerRootRow(dir, false, false);
+    setExplorerRootsKey(after);
+    rovingFocus(explorerTree, '.explorer-row', null);
+    if (refocus) focusExplorerStop();
+  }
+
+  /**
+   * Take the rows and nodes of top-level folder *dir* out of the tree;
+   * the other folders keep theirs.
+   *
+   * @param {string} dir The folder.
+   * @returns {boolean} Whether the keyboard was in them, or nowhere
+   *   (the context menu that removed the folder took its item away):
+   *   the tree takes it then (focusExplorerStop).
+   */
+  function dropExplorerRootRows(dir) {
+    const node = explorerDirs.get(explorerKey(dir, dir));
+    const focused = document.activeElement;
+    const owned =
+      !focused ||
+      focused === document.body ||
+      node.row.contains(focused) ||
+      node.kids.contains(focused);
     dropExplorerSubtree(dir, dir);
     node.kids.remove();
     node.row.remove();
-    setExplorerRootsKey(roots);
-    rovingFocus(explorerTree, '.explorer-row', null);
-    if (hadFocus) focusExplorerStop();
+    return owned;
   }
 
   /**
@@ -20163,9 +23102,16 @@
     ['modified-desc', 'Modified (Descending)'],
   ]);
   // explorerSortKey -> order, the most recent choice last.
-  const explorerSortChoices = loadExplorerSortChoices();
+  let explorerSortChoices = storedExplorerSortChoices() || new Map();
+  // The choices made here that storage has yet to hold, oldest first,
+  // as [key, order] (as explorerRootsUnsaved for the added folders).
+  let explorerSortUnsaved = [];
 
-  function loadExplorerSortChoices() {
+  /**
+   * The sort choices as stored now, or null when there is no storage
+   * or it holds not what saveExplorerSortChoices wrote.
+   */
+  function storedExplorerSortChoices() {
     try {
       const saved = window.localStorage.getItem(EXPLORER_SORT_KEY) || '[]';
       // An order this version does not know is forgotten.
@@ -20173,9 +23119,27 @@
         JSON.parse(saved).filter(pair => EXPLORER_SORT_LABELS.has(pair[1])),
       );
     } catch {
-      // No storage, or not what saveExplorerSortChoices wrote.
-      return new Map();
+      return null;
     }
+  }
+
+  /**
+   * Take the sort choices as stored now: another page of this browser
+   * may have made one, whether or not its storage event has come yet.
+   * Called on that event and before this page makes one
+   * (setExplorerSortOrder), so that saving drops none of the other
+   * page's.  The choices made here that a failed save left out of
+   * storage are made on them again.
+   */
+  function adoptStoredExplorerSortChoices() {
+    const stored = storedExplorerSortChoices();
+    if (!stored) return;
+    for (const [key, order] of explorerSortUnsaved) {
+      // Made again, a choice becomes the most recent one.
+      stored.delete(key);
+      stored.set(key, order);
+    }
+    explorerSortChoices = stored;
   }
 
   function saveExplorerSortChoices() {
@@ -20186,7 +23150,10 @@
           Array.from(explorerSortChoices).slice(-EXPLORER_SORT_MAX),
         ),
       );
-    } catch {}
+      explorerSortUnsaved = [];
+    } catch {
+      // Storage is full: the choices are kept to be made again.
+    }
   }
 
   function explorerSortKey(machine, path) {
@@ -20220,12 +23187,21 @@
    */
   function setExplorerSortOrder(machine, path, order) {
     const key = explorerSortKey(machine, path);
+    explorerSortUnsaved.push([key, order]);
     // Set again, a choice becomes the most recent one.
     explorerSortChoices.delete(key);
     explorerSortChoices.set(key, order);
+    adoptStoredExplorerSortChoices();
     saveExplorerSortChoices();
     reloadExplorerDirs(path);
   }
+
+  // Another page of this browser changed the added folders or the sort
+  // choices: this one follows, so its next save keeps them.
+  window.addEventListener('storage', ev => {
+    if (ev.key === EXPLORER_ROOTS_KEY) adoptStoredExplorerRoots();
+    else if (ev.key === EXPLORER_SORT_KEY) adoptStoredExplorerSortChoices();
+  });
 
   /**
    * The Sort item of a folder's menu: a submenu of the orders, the one
@@ -20265,7 +23241,7 @@
       }
       if (!node.loaded) return;
       node.loading = true;
-      listExplorerDir(node.path, node.root, explorerToken(key));
+      listExplorerDir(node.path, node.root, explorerToken(node, key));
     });
   }
 
@@ -20407,7 +23383,7 @@
       row.classList.add('loading');
       node.kids.textContent = '';
       explorerNote(node.kids, node.depth + 1, 'Loading...');
-      listExplorerDir(path, node.root, explorerToken(key));
+      listExplorerDir(path, node.root, explorerToken(node, key));
     }
   }
 
@@ -20424,6 +23400,7 @@
     explorerDirs.forEach(node => {
       if (!node.loading) return;
       node.loading = false;
+      node.token = '';
       node.refreshAfterLoad = false;
       node.row.classList.remove('loading');
       if (!node.loaded) toggleExplorerDir(node.row, false);
@@ -20440,12 +23417,11 @@
       adoptAwaitedListing(ev);
       return;
     }
-    const sep = token.indexOf(':');
-    if (sep < 0 || parseInt(token.slice(0, sep), 10) !== explorerGeneration)
-      return;
-    const node = explorerDirs.get(token.slice(sep + 1));
-    if (!node) return;
+    const key = token.slice(token.indexOf(':') + 1);
+    const node = explorerDirs.get(key);
+    if (!node || node.token !== token) return;
     node.loading = false;
+    node.token = '';
     node.loaded = true;
     if (node.refreshAfterLoad) {
       // A forced refresh arrived while this listing was in flight, so
@@ -20453,7 +23429,7 @@
       // coalesced follow-up request now that the slot is free.
       node.refreshAfterLoad = false;
       node.loading = true;
-      listExplorerDir(node.path, node.root, token);
+      listExplorerDir(node.path, node.root, explorerToken(node, key));
     }
     // The spinner stays while the coalesced follow-up is in flight.
     if (!node.loading) node.row.classList.remove('loading');
@@ -20480,17 +23456,26 @@
     const focused = document.activeElement;
     const focusedInKids = focused && kids.contains(focused) ? focused : null;
     if (ev.error) {
+      // A name box further down keeps the branch it is in: the child
+      // folder's row and container (whose sub-tree stays registered).
+      // A failed listing says nothing of the entry being gone.
+      const kept = new Set([editing, editingKids]);
+      if (!editing && explorerInputRow && kids.contains(explorerInputRow)) {
+        let branch = explorerInputRow;
+        while (branch.parentNode !== kids) branch = branch.parentNode;
+        kept.add(branch).add(branch.previousElementSibling);
+      }
       // The removed folder rows take their registered sub-trees with
       // them, as below: a node left behind would be re-listed by every
       // later refresh though it is no longer in the tree.
       kids
         .querySelectorAll(':scope > .explorer-row.is-dir[data-explorer-path]')
         .forEach(r => {
-          if (r !== editing)
+          if (!kept.has(r))
             dropExplorerSubtree(node.root, r.dataset.explorerPath);
         });
       Array.from(kids.childNodes).forEach(n => {
-        if (n !== editing && n !== editingKids) kids.removeChild(n);
+        if (!kept.has(n)) kids.removeChild(n);
       });
       explorerNote(kids, depth, String(ev.error));
       // The removed rows took the tree's one tab stop with them, and
@@ -20753,16 +23738,29 @@
       if (!seen || (explorerRowIsRoot(r) && !explorerRowIsRoot(seen)))
         byPath.set(key, r);
     }
-    const rows = Array.from(byPath.values());
-    return rows.filter(r => {
-      return !rows.some(other => {
-        return (
-          other !== r &&
-          other.classList.contains('is-dir') &&
-          pathWithin(r.dataset.explorerPath, other.dataset.explorerPath)
-        );
-      });
-    });
+    const dirs = new Set();
+    for (const [key, r] of byPath)
+      if (r.classList.contains('is-dir')) dirs.add(key);
+    const rows = [];
+    for (const [key, r] of byPath) if (!inSelectedDir(key, dirs)) rows.push(r);
+    return rows;
+  }
+
+  /**
+   * Whether a folder of *dirs* holds the entry *key*: one of its
+   * ancestors, cut at each separator, is in the set (each a
+   * rootIdentity, as *key* is).  One look-up per ancestor, so a menu
+   * opened on thousands of selected rows opens at once.
+   *
+   * @param {string} key The entry's rootIdentity.
+   * @param {Set<string>} dirs The rootIdentity of each selected folder.
+   * @returns {boolean}
+   */
+  function inSelectedDir(key, dirs) {
+    const sep = isWindowsPath(key) ? '\\' : '/';
+    for (let i = key.indexOf(sep); i >= 0; i = key.indexOf(sep, i + 1))
+      if (dirs.has(key.slice(0, i))) return true;
+    return false;
   }
 
   // ---- Source Control ----
@@ -21025,14 +24023,13 @@
    * One tick of the badge poll: ask git for the sidebar workspace's
    * status under the current token, so the reply repaints the changes
    * and the badge; a workspace the view has not loaded yet is loaded
-   * whole instead.  Nothing is asked while the badge is off screen
-   * (the task-info panel closed or hidden): the first tick after the
-   * panel comes back catches up.
+   * whole instead.  Nothing is asked while neither the badge (on the
+   * app's icon in the side panel) nor the app is on screen: the first
+   * tick after one comes back catches up.
    */
   function pollScmBadge() {
     if (document.hidden || !daemonConnected) return;
-    if (!metaPanelIsOpen() || !workspaceSection || workspaceSection.hidden)
-      return;
+    if (!metaPanelIsOpen() && !workspaceViewShown(scmPane)) return;
     const wd = sidebarWorkDir();
     const machine = sidebarMachine();
     if (!wd) return;
@@ -21121,15 +24118,15 @@
   };
 
   /**
-   * Show the number of uncommitted files on the Changes row and on the
-   * header of the Apps · Explorer · Source Control section (so it reads
-   * while the section is folded or shows another tab).
+   * Show the number of uncommitted files on the Changes row and, as a
+   * badge, on the Source Control app's icon (so it reads while the app
+   * is closed).
    *
    * @param {number} total The count; 0 clears both.
    */
   function setScmChangesCount(total) {
     scmChangesCount.textContent = total ? String(total) : '';
-    scmHeaderCount.textContent = scmChangesCount.textContent;
+    window.KissApps.setBadge('source-control', scmChangesCount.textContent);
   }
 
   /**
@@ -21454,10 +24451,12 @@
     return SCM_LANE_COLORS[i % SCM_LANE_COLORS.length];
   }
 
-  /** The SVG cell drawing one row of the lane graph. */
-  function renderGraphCell(layout, lanesShown, isWorktree) {
+  /**
+   * The SVG cell drawing one row of the lane graph, *h* pixels high:
+   * as high as the row, so that the lanes of two rows meet.
+   */
+  function renderGraphCell(layout, lanesShown, isWorktree, h) {
     const w = lanesShown * SCM_LANE_W;
-    const h = SCM_ROW_H;
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('class', 'scm-graph-cell');
     svg.setAttribute('width', String(w));
@@ -21745,15 +24744,21 @@
     });
     lanesShown = Math.min(lanesShown, SCM_MAX_LANES);
     const repo = scmLog.repo || (scmStatus && scmStatus.repo) || '';
+    // How high the stylesheet has a commit's row (a finger's row on a
+    // phone: main.css --scm-row-h).
+    const rowHeight =
+      parseFloat(
+        window.getComputedStyle(scmGraphList).getPropertyValue('--scm-row-h'),
+      ) || SCM_ROW_H;
     rows.forEach((row, i) => {
       scmGraphList.appendChild(
-        createScmCommitRow(row, layouts[i], lanesShown, repo),
+        createScmCommitRow(row, layouts[i], lanesShown, repo, rowHeight),
       );
     });
     rovingFocus(scmBodyEl, SCM_ITEMS);
   }
 
-  function createScmCommitRow(commit, layout, lanesShown, repo) {
+  function createScmCommitRow(commit, layout, lanesShown, repo, rowHeight) {
     const wrap = document.createElement('div');
     wrap.className = 'scm-commit-wrap';
     const row = document.createElement('div');
@@ -21767,7 +24772,9 @@
     row.title = commit.isWorktree
       ? 'Working tree changes'
       : [commit.sha, commit.author, commit.date, '', commit.subject].join('\n');
-    row.appendChild(renderGraphCell(layout, lanesShown, !!commit.isWorktree));
+    row.appendChild(
+      renderGraphCell(layout, lanesShown, !!commit.isWorktree, rowHeight),
+    );
     const main = document.createElement('div');
     main.className = 'scm-commit-main';
     const subject = document.createElement('span');
@@ -23625,7 +26632,7 @@
   //
   // A browser of the host's folders: the path box and the list
   // navigate (listDir with a `picker:` token), "Select Folder" makes the
-  // folder the workspace — the same pin the bottom strip's drop-down
+  // folder the workspace — the same pin the top strip's drop-down
   // sets — so the Explorer, the Source Control view and new tasks
   // follow it.  In "Add Folder to Explorer" mode the dialog also offers
   // the working directories selected so far (renderPickerRecentFolders),
@@ -23682,6 +26689,8 @@
   const PROMPT_FILE_NAME = 'prompt.md';
   const PROMPT_ROOT_REFUSED =
     'A prompt cannot be saved in a file-system root; pick a folder.';
+  const PICK_FIELD_LOCKED =
+    'The form is being saved; select the folder again once it is open.';
   // The "New Folder" request the dialog waits for (token
   // 'picker-new:<seq>'): a later one, leaving the folder on screen or
   // closing the dialog raises the number, and the earlier request's
@@ -23699,6 +26708,16 @@
   // becomes the saved workspace.
   let folderPickerListed = '';
   let folderPickerSelectPending = 0; // the listing request (seq) a Select waits for
+  // In "Open Folder" mode that Select is the chat's folder check in
+  // flight (workDirChecks) until the listing comes: a prompt sent
+  // meanwhile waits for the pick (heldForWorkDirCheck), and a newer
+  // folder gesture for the chat, or the check's timeout, supersedes it
+  // (dropPickerSelect).
+  let folderPickerSelectCheck = null;
+  // In "select" mode the button that Select fills, marked busy until
+  // its listing comes: a form is not saved without what it awaits
+  // (projects.js save).
+  let folderPickerBusy = null;
 
   /**
    * The dialog, built on first use: a region named by its title, which
@@ -23755,9 +26774,7 @@
     // over does, and the listing only fills the browser.
     panel
       .querySelector('.folder-picker-file-name')
-      .addEventListener('input', () => {
-        folderPickerSelectPending = 0;
-      });
+      .addEventListener('input', dropPickerSelect);
     panel
       .querySelector('.folder-picker-replace-btn')
       .addEventListener('click', replacePromptFile);
@@ -23891,6 +26908,37 @@
     }
     folderPickerNavigate(dir);
     folderPickerSelectPending = folderPickerSeq;
+    if (folderPickerTarget) {
+      folderPickerBusy = folderPickerTarget;
+      folderPickerBusy.setAttribute('aria-busy', 'true');
+    }
+    if (folderPickerMode !== 'workdir') return;
+    const tabId = folderPickerTab.id;
+    startWorkDirCheck(dir, folderPickerMachine, tabId);
+    folderPickerSelectCheck = workDirChecks.get(
+      workDirCheckKey(folderPickerMachine, tabId),
+    );
+  }
+
+  /**
+   * The Select waiting for its listing (selectPickedFolder) is over:
+   * taken, taken back, or left with the folder or the dialog.  Its
+   * folder check ends if it is still the chat's.
+   * @returns {?object} That check ({path, heldSend, ...}), or null when
+   *     there was none or a newer folder gesture for the chat, or the
+   *     check's timeout (abandonWorkDirCheck), has superseded it.
+   */
+  function dropPickerSelect() {
+    folderPickerSelectPending = 0;
+    if (folderPickerBusy) folderPickerBusy.removeAttribute('aria-busy');
+    folderPickerBusy = null;
+    const check = folderPickerSelectCheck;
+    folderPickerSelectCheck = null;
+    if (!check) return null;
+    const key = workDirCheckKey(check.machine, check.tabId);
+    if (workDirChecks.get(key) !== check) return null;
+    endWorkDirCheck(key);
+    return check;
   }
 
   /**
@@ -23903,9 +26951,11 @@
    * saves the prompt in any other folder and stays open until the
    * daemon has written the file.
    * @param {string} dir The folder.
+   * @param {?object} [heldSend] "Open Folder": the prompt that waited
+   *     for the pick (heldForWorkDirCheck), if one did.
    * @returns {boolean} Whether the pick closed the dialog.
    */
-  function applyPickedFolder(dir) {
+  function applyPickedFolder(dir, heldSend) {
     // promptsave-coverage:start
     if (isRootDir(dir)) {
       setFolderPickerNote(
@@ -23924,14 +26974,20 @@
       closeFolderPicker();
       addExplorerRoot(dir);
     } else if (folderPickerMode === 'select') {
+      // A form locked while it is saved (projects.js lockForm) takes
+      // no edit: the dialog stays, to pick again once it opens.
       const target = folderPickerTarget;
+      if (target.disabled) {
+        setFolderPickerNote(PICK_FIELD_LOCKED);
+        return false;
+      }
       closeFolderPicker();
       pickFieldValue(target, dir);
     } else {
       // "Open Folder": the folder of the chat the dialog opened on.
       const tabId = folderPickerTab.id;
       closeFolderPicker();
-      applyPickedWorkDir(dir, folderPickerMachine, tabId);
+      applyPickedWorkDir(dir, folderPickerMachine, tabId, heldSend);
     }
     return true;
   }
@@ -24250,7 +27306,7 @@
    * @param {HTMLElement} [opener] The control the dialog opens for,
    *     which gets the keyboard back when it closes: the drop-down's
    *     button the pick goes into ('select' mode), the composer's Save
-   *     button ('save' mode), the button of the bottom strip's working
+   *     button ('save' mode), the button of the top strip's working
    *     directory drop-down ('workdir' mode); when absent, the focused
    *     element (the Explorer's row
    *     whose menu asked, in 'add' mode).
@@ -24394,7 +27450,7 @@
    * on its way is the dialog's any more.
    */
   function closeFolderPicker() {
-    folderPickerSelectPending = 0;
+    dropPickerSelect();
     folderPickerTarget = null;
     folderPickerTab = null;
     folderPickerNewSeq++;
@@ -24435,7 +27491,16 @@
     }
     if (!folderPickerEl || folderPickerEl.hidden) return;
     promptSaveToken = '';
-    folderPickerNavigate(folderPickerDir);
+    // A Select of a form's folder still waiting for its listing asks
+    // again, its button still busy (projects.js save waits for it).
+    if (
+      folderPickerMode === 'select' &&
+      folderPickerSelectPending === folderPickerSeq
+    ) {
+      selectPickedFolder(folderPickerDir);
+    } else {
+      folderPickerNavigate(folderPickerDir);
+    }
   }
   // promptsave-coverage:end
 
@@ -24443,7 +27508,7 @@
     if (!folderPickerEl || !path) return;
     // Any navigation supersedes a Select still waiting on its listing,
     // and what was listed is no longer what is on screen.
-    folderPickerSelectPending = 0;
+    dropPickerSelect();
     folderPickerListed = '';
     // A "New Folder" asked for in the folder being left has no say in
     // this one (listing the same folder again leaves it).
@@ -24477,7 +27542,7 @@
     const untouched = pickerPathValue(input) === folderPickerDir;
     if (ev.error) {
       note.textContent = String(ev.error);
-      folderPickerSelectPending = 0;
+      dropPickerSelect();
       return;
     }
     folderPickerDir = ev.path || folderPickerDir;
@@ -24487,10 +27552,18 @@
       // A "Select Folder" on a typed path: the daemon listed THAT
       // path, so it is a real folder -- pick it (its canonical
       // spelling) now; a refused root stays listed with the reason.
-      // A path typed over it meanwhile is the user's newer intent:
-      // the listing only fills the browser then.
-      folderPickerSelectPending = 0;
-      if (untouched && applyPickedFolder(folderPickerDir)) return;
+      // A path typed over it meanwhile is the user's newer intent, as
+      // is a folder picked for the chat elsewhere since (its check
+      // superseded this one's): the listing only fills the browser
+      // then.
+      const check = dropPickerSelect();
+      const current = !!check || folderPickerMode !== 'workdir';
+      if (
+        untouched &&
+        current &&
+        applyPickedFolder(folderPickerDir, check && check.heldSend)
+      )
+        return;
     }
     const dirs = (Array.isArray(ev.entries) ? ev.entries : []).filter(en => {
       return en && en.isDir && typeof en.name === 'string';
@@ -24528,7 +27601,7 @@
    * default of Settings stay as they are.  A
    * folder of a registered *machine* (the drop-down of a chat whose
    * tasks go there) is adopted by that machine's daemon as its working
-   * directory, and the bottom strip follows the daemon's
+   * directory, and the top strip follows the daemon's
    * machineWorkDirs answer (handleMachineWorkDirs): until that answer
    * the pick is the machine's check in flight (startWorkDirCheck), for
    * a task sent meanwhile would name the folder being left.  A check
@@ -24547,11 +27620,20 @@
    */
   function applyPickedWorkDir(dir, machine, tabId, heldSend) {
     if (machine) {
-      api.setWorkDir({
+      // Sent on the connection that is up or not at all: a queued pick
+      // would reach the machine after its check gave it up, or after a
+      // newer pick of another window.
+      const command = {
         workDir: dir,
         machine: machine,
         token: startWorkDirCheck(dir, machine, tabId, heldSend),
-      });
+        type: 'setWorkDir',
+      };
+      if (transport.postLive(command)) return;
+      endWorkDirCheck(workDirCheckKey(machine, tabId));
+      setWorkDirError(
+        `The daemon is unreachable: the working directory of ${machine} is unchanged.`,
+      );
       return;
     }
     endWorkDirCheck(workDirCheckKey(machine, tabId));
@@ -24584,6 +27666,61 @@
     showSelectedWorkDir(dir);
     renderDefaultWorkDirSetting();
     paintProjectsPage();
+    revealWorkDir();
+  }
+
+  // How long a page whose daemon answers it waits for the answers
+  // that tell what the top strip's line says (revealStrip), and the
+  // timer of that wait: 0 until the daemon's first answer.
+  const WORK_DIR_WAIT_MS = 2000;
+  let workDirWait = 0;
+  // Whether the page was told the folder of the chat on screen.
+  let workDirTold = false;
+
+  /**
+   * The page was told the folder of the chat on screen, by the
+   * daemon's settings (configData, which names the machine too), its
+   * default folder (adoptWorkDir), the folder of the chat's tab
+   * (reconcileTabs) or of the machine the chat runs on
+   * (handleMachineWorkDirs): the line of the top strip is shown once
+   * the daemon has listed its projects as well (handleProjectsEvent),
+   * which it usually has by then.
+   */
+  function revealWorkDir() {
+    workDirTold = true;
+    if (projectsKnown) revealStrip();
+  }
+
+  /**
+   * Show the line of the top strip (the machine, the working
+   * directory and the project): main.css hides its parts until the
+   * body is `settings-known`.  The line stands in the middle of the
+   * strip, so each part's place depends on what the others say: it
+   * is shown when the page knows the folder and the projects, and so
+   * drawn where it stays.  A page that is not told both within
+   * WORK_DIR_WAIT_MS of the daemon's first answer (awaitWorkDir)
+   * shows what it has: the folder of the tab's last task, else "No
+   * working directory".  What the page learns later changes the line
+   * where it is.
+   */
+  function revealStrip() {
+    if (document.body.classList.contains('settings-known')) return;
+    clearTimeout(workDirWait);
+    renderChatWorkDir();
+    document.body.classList.add('settings-known');
+  }
+
+  /**
+   * The daemon answered this page: its settings and its projects are
+   * among its first answers, so a strip that is still not told both
+   * WORK_DIR_WAIT_MS after the first one shows what it has
+   * (revealStrip).  The wait is not counted from the page's start: a
+   * daemon that is still starting, or a password that is still typed,
+   * would have the strip say "No working directory" first and say
+   * something else, at another place, when the settings arrive.
+   */
+  function awaitWorkDir() {
+    if (!workDirWait) workDirWait = setTimeout(revealStrip, WORK_DIR_WAIT_MS);
   }
   // chatdefaults-coverage:end
 
@@ -24604,7 +27741,7 @@
     refreshSidebarDataViews(true);
     // The daemon records every selected directory at the front of
     // recent_work_dirs (record_recent_work_dir: one row per directory,
-    // the list capped); mirror that here so the bottom strip's
+    // the list capped); mirror that here so the top strip's
     // drop-down, the CHATS WORKDIR filter and an open folder picker
     // list it right away, before the next configData or history reply.
     recentWorkDirs = [{path: dir, ts: Date.now() / 1000}]
@@ -24622,7 +27759,7 @@
     if (inp && getAtCtx()) checkAutocomplete();
   }
 
-  // ---- The working directory drop-down of the bottom strip ------------
+  // ---- The working directory drop-down of the top strip ------------
   // The directories selected so far as the daemon reports them in
   // configData.recent_work_dirs: {path, ts} rows, ts = epoch seconds of
   // the last selection, kept most recently selected first.
@@ -24651,7 +27788,7 @@
 
   /**
    * Report why a working directory was refused, as an error
-   * notification: the refusal of a pick in the bottom strip's
+   * notification: the refusal of a pick in the top strip's
    * drop-down is never silent.
    *
    * @param {string} text The reason; '' reports nothing.
@@ -24744,7 +27881,7 @@
   // chatdefaults-coverage:end
 
   /**
-   * Append an option to one of the bottom strip's drop-downs.
+   * Append an option to one of the top strip's drop-downs.
    *
    * @param {HTMLSelectElement} select The drop-down.
    * @param {string} value The option's value.
@@ -24763,7 +27900,7 @@
   }
 
   /**
-   * Whether one of the bottom strip's drop-downs lists exactly
+   * Whether one of the top strip's drop-downs lists exactly
    * `entries`.  Its list is painted again whenever its options change,
    * under a press of its user too (media/searchSelect.js), so a
    * repaint leaves options that already read the same alone.
@@ -24791,7 +27928,7 @@
   // first) and its configured default task budget (maxBudget: what a
   // task submitted there without one of its own runs under; null
   // until known), or the error of a machine that could not be asked.
-  // The bottom strip's drop-down lists the directories, not this
+  // The top strip's drop-down lists the directories, not this
   // daemon's, while the active tab runs its tasks on the machine; the
   // Task Info rows of a chat headed there show the directory and the
   // budget until its task has settings of its own.
@@ -24883,6 +28020,8 @@
     // Task Info rows (the Machine row names the bound machine; without
     // task settings the Workdir and Max budget rows show the machine's).
     showMachineWorkDirs(tabId === activeTabId ? machine : '');
+    // An open Timeline line asks the tab's machine for the chart.
+    syncCompactTimeline();
   }
 
   /**
@@ -24967,7 +28106,14 @@
     });
     // The Settings sheet of the machine shows its default folder.
     if (machine === settingsMachine) renderDefaultWorkDirSetting();
-    if (activeMachine() === machine) renderChatWorkDir();
+    // chatdefaults-coverage:start
+    if (activeMachine() === machine) {
+      renderChatWorkDir();
+      // The reply may be the first to name the folder of the chat on
+      // screen: the strip shows it.
+      revealWorkDir();
+    }
+    // chatdefaults-coverage:end
     // The Task Info rows of the chat the panel describes (the visible
     // chat, or the one a content tab left it on) show the directory
     // and budget just reported while its task has no settings.
@@ -25021,7 +28167,7 @@
   /**
    * The directories a WORKDIR menu offers: every directory selected so
    * far on the machine, most recent first.  For this machine (the
-   * bottom strip's drop-down of a local tab and the CHATS filter) two
+   * top strip's drop-down of a local tab and the CHATS filter) two
    * folders nobody may have selected lead the list: the directory the
    * active chat's next task runs in and the one its defaults give
    * (its project's, else the default of Settings), so a chat that has
@@ -25050,7 +28196,7 @@
   }
 
   /**
-   * Repaint the bottom strip's working directory drop-down: the
+   * Repaint the top strip's working directory drop-down: the
    * directory the active chat's next task runs in (selected), every
    * other directory selected so far (configData.recent_work_dirs: a
    * directory is listed only once someone selected it as the working
@@ -25134,7 +28280,7 @@
   }
 
   /**
-   * Show the entry in use of a drop-down of the bottom strip in the
+   * Show the entry in use of a drop-down of the top strip in the
    * label of its button (chat.html).  The button is as wide as that
    * one name, so its down chevron follows the name directly.  A label
    * that already shows the entry is left alone.
@@ -25150,18 +28296,44 @@
   }
 
   /**
-   * Show the ">" of the bottom strip only once the machine drop-down
+   * Show the ">" of the top strip only once the machine drop-down
    * has a name to put before it (the directory drop-down always has
    * at least its "Choose ..." entry).
    */
   function renderStripSeparator() {
-    const sep = document.getElementById('bottom-strip-sep');
+    const sep = document.getElementById('top-strip-sep');
     if (!sep) return;
-    sep.hidden = !chatMachineSelect.options.length;
+    showStripParts([sep], chatMachineSelect.options.length > 0);
   }
 
   /**
-   * A pick in the bottom strip's working directory drop-down:
+   * Show or hide *parts* of the top strip that their `hidden`
+   * hides: they fade in where they come (KissPresence).  Parts that
+   * leave give their room up at once, and pictures of them fade
+   * where they stood (showControlLeaving, each taken before the
+   * first part is hidden): the names beside them share the row anew
+   * in the step of the change, not in the frame in which a fade
+   * ends.  The picture of a drop-down is one of its button (the
+   * first thing in it, stripButton): a copy of its list would be an
+   * open list to the page.  A part that is as asked is left alone.
+   *
+   * @param {Element[]} parts The parts: a separator, or the span
+   *     that holds a drop-down.
+   * @param {boolean} shown Whether they are to be seen.
+   */
+  function showStripParts(parts, shown) {
+    const changed = [];
+    for (const el of parts) if (el.hidden === shown) changed.push(el);
+    if (!shown)
+      for (const el of changed) showControlLeaving(el.firstElementChild || el);
+    for (const el of changed) {
+      el.hidden = !shown;
+      if (shown) window.KissPresence.come(el);
+    }
+  }
+
+  /**
+   * A pick in the top strip's working directory drop-down:
    * "Choose ..." opens the in-page folder picker; a listed directory
    * becomes the folder of
    * the chat on screen (openWorkDir) -- or, for a chat whose tasks run
@@ -25187,7 +28359,7 @@
 
   /**
    * Remember the daemon's list of selected working directories and
-   * repaint the bottom strip's drop-down, the CHATS WORKDIR filter and
+   * repaint the top strip's drop-down, the CHATS WORKDIR filter and
    * the folder picker's "Recently opened" section.
    *
    * @param {Array} rows configData.recent_work_dirs ({path, ts} rows).
@@ -25247,7 +28419,7 @@
    * The folder picker's "Recently opened" section: in "Add Folder to
    * Explorer" mode it lists the working directories selected so far
    * that the Explorer does not show yet, each added with one click;
-   * the section is hidden in "Open Folder" mode (the bottom strip's
+   * the section is hidden in "Open Folder" mode (the top strip's
    * drop-down already lists them) and when nothing is left to offer.
    */
   function renderPickerRecentFolders() {
@@ -25364,7 +28536,7 @@
   }
   // chatdefaults-coverage:end
 
-  /** Wire the bottom strip's working directory drop-down. */
+  /** Wire the top strip's working directory drop-down. */
   function setupChatWorkDir() {
     if (!chatWorkDirSelect) return;
     chatWorkDirSelect.addEventListener('change', onChatWorkDirChange);
@@ -25389,7 +28561,7 @@
   // The Settings sheet's and every project panel's (media/projects.js):
   // the widget of their "Default model" (wirePickField), a button that
   // opens the picker's drop-down under itself, here with the folders
-  // of the bottom strip's drop-down, for a folder that is stored as a
+  // of the top strip's drop-down, for a folder that is stored as a
   // setting instead of being adopted at once.
 
   /**
@@ -25627,7 +28799,7 @@
   // projects-coverage:start
 
   /**
-   * Repaint the bottom strip's project drop-down for the chat on
+   * Repaint the top strip's project drop-down for the chat on
    * screen: "Default" (no project), then every project, the chat's
    * own one selected.  Hidden while there is no project, and for a chat whose
    * tasks run on a registered machine (a project's settings are this
@@ -25638,8 +28810,13 @@
     const tab = getTab(activeTabId);
     const shown =
       projects.length > 0 && !!tab && !tab.isContentTab && !tabMachine(tab.id);
-    chatProjectSelect.parentNode.hidden = !shown;
-    document.getElementById('chat-project-sep').hidden = !shown;
+    showStripParts(
+      [
+        document.getElementById('chat-project-sep'),
+        chatProjectSelect.parentNode,
+      ],
+      shown,
+    );
     if (!shown) return;
     // @@singularity:chat-project-shared@@
     const current = tabProjectId(tab);
@@ -25721,32 +28898,59 @@
    * move, and a page of rows that comes before the daemon's answer
    * (historyChatMoves) is one from before it, which is not taken
    * (noteHistoryProjectPage).  Neither is the daemon's answer to an
-   * older move of the chat (settleChatMove).  A move the daemon
-   * refuses is undone (noteChatProjectRefused).
+   * older move of the chat, nor another page's move of it, until the
+   * daemon echoes the move's `moveId` (settleChatMove).  A move the
+   * daemon refuses is undone (noteChatProjectRefused).
    *
    * @param {string} chatId The chat.
    * @param {string} id The project's id, '' for none.
    */
   function moveChatToProject(chatId, id) {
-    api.setChatProject({chatId, projectId: id});
+    const moveId = CHAT_MOVE_PREFIX + ++chatMoveCount;
+    api.setChatProject({chatId, projectId: id, moveId});
     holdHistoryChatRows(chatId, id);
-    historyChatMoves.set(chatId, (historyChatMoves.get(chatId) || 0) + 1);
+    awaitChatMove(chatId, moveId);
     noteChatProject(chatId, id);
   }
 
   /**
-   * The daemon answered a move of chat *chatId*: with the chatProject
-   * that every page gets, or with its refusal.  While a newer move of
-   * the chat by this page is unanswered, the page shows that one.
+   * Await the daemon's answer to move *moveId* of chat *chatId*, after
+   * the moves of the chat it has not answered yet.
    *
    * @param {string} chatId The chat.
+   * @param {string} moveId The move's `moveId`.
+   */
+  function awaitChatMove(chatId, moveId) {
+    const pending = historyChatMoves.get(chatId) || [];
+    pending.push(moveId);
+    historyChatMoves.set(chatId, pending);
+  }
+
+  /**
+   * The daemon said where chat *chatId* is now, or refused to move it:
+   * the answer to this page's newest move of it when it echoes that
+   * move's *moveId*.  The daemon answers the moves of a chat in their
+   * order, to every page: while this page's newest move is unanswered,
+   * what it says of the chat is from before it, and the page shows
+   * that move.  The answer to one of the page's moves answers the
+   * older ones too.  A daemon older than the page echoes no `moveId`:
+   * until the daemon has echoed one, an answer that names no move is
+   * the answer to the oldest move awaited; after, it is another's (a
+   * task's move of its chat).
+   *
+   * @param {string} chatId The chat.
+   * @param {*} moveId The `moveId` the daemon echoed, if any.
    * @returns {boolean} Whether a move of the chat is still unanswered.
    */
-  function settleChatMove(chatId) {
-    const left = (historyChatMoves.get(chatId) || 0) - 1;
-    if (left > 0) historyChatMoves.set(chatId, left);
-    else historyChatMoves.delete(chatId);
-    return left > 0;
+  function settleChatMove(chatId, moveId) {
+    const pending = historyChatMoves.get(chatId);
+    if (!pending) return false;
+    let answered = pending.indexOf(moveId);
+    if (answered >= 0) daemonEchoesMoves = true;
+    else if (moveId === undefined && !daemonEchoesMoves) answered = 0;
+    pending.splice(0, answered + 1);
+    if (pending.length === 0) historyChatMoves.delete(chatId);
+    return pending.length > 0;
   }
 
   /**
@@ -25766,8 +28970,7 @@
     historyChatMoves.clear();
     for (const cmd of unconfirmed) {
       if (cmd && cmd.type === 'setChatProject') {
-        const chatId = String(cmd.chatId);
-        historyChatMoves.set(chatId, (historyChatMoves.get(chatId) || 0) + 1);
+        awaitChatMove(String(cmd.chatId), cmd.moveId);
       }
     }
   }
@@ -25780,10 +28983,11 @@
    * again: the reply lists the chat where it is (handleProjectsEvent).
    *
    * @param {string} chatId The chat.
+   * @param {*} moveId The `moveId` of the move refused, if the daemon echoed one.
    * @param {string} text The daemon's reason.
    */
-  function noteChatProjectRefused(chatId, text) {
-    settleChatMove(chatId);
+  function noteChatProjectRefused(chatId, moveId, text) {
+    settleChatMove(chatId, moveId);
     showNotification({
       id: 'chat-project-refused',
       severity: 'error',
@@ -25806,6 +29010,7 @@
    */
   function handleProjectsEvent(ev) {
     projects = ev.projects;
+    projectsKnown = true;
     if (ev.chatProjects) {
       const moved = Array.from(historyChatMoves.keys(), chatId => [
         chatId,
@@ -25826,6 +29031,14 @@
       }
     }
     projectsChanged();
+    // The top strip's line waited for this list if the folder was
+    // told first (revealWorkDir).
+    if (workDirTold) revealStrip();
+    // The rows the last visit kept waited for this list where the
+    // Chats list groups by project (paintCachedHistory): they are
+    // painted under the panels while the first page of the list is on
+    // its way.
+    if (historyPageOneInFlight()) paintCachedHistory();
   }
 
   /**
@@ -25890,7 +29103,7 @@
           desktopNoticeNote: desktopNoticeNote,
           askDesktopNotices: askDesktopNotices,
           // @@singularity:projects-share-text@@
-          close: closeProjectsTab,
+          close: pressProjectsClose,
         },
       );
       paintProjectsPage();
@@ -25965,12 +29178,12 @@
    * drawer it was reached from.
    */
   function onProjectsRowClick() {
-    openProjectsTab();
+    pressTabOpen(openProjectsTab);
     closeSidebar();
   }
 
   /**
-   * A pick in the bottom strip's project drop-down.  It comes from a
+   * A pick in the top strip's project drop-down.  It comes from a
    * chat tab: the strip is hidden while a content tab is shown in the
    * chat's place.
    */
@@ -25988,23 +29201,111 @@
   }
   // projects-coverage:end
 
+  // apps-coverage:start
+  // ---- The apps of the Apps panel, as tabs ----------------------------
+  // An icon of the side panel's Apps grid opens its app (an app of
+  // src/kiss/apps: Explorer, Source Control, Machines, Skills, ...) in
+  // a content tab, one per app and window, as the Projects page opens.
+  // The tab shows the app's window (the kit's KissApps), which moves
+  // out of the page's dock (#app-dock) into the tab's view and back
+  // into the dock when the tab closes (dockApp), so what it shows is
+  // kept for the next time it opens.  An app opens at the size of the
+  // content pane; its expand button is the pane's, as for a file.
+
   /**
-   * Wire the Explorer and Source Control views of the task-info
-   * panel.  A view (re)loads when its section is expanded and when
-   * its tab is picked; the loads that follow the panel coming back on
-   * screen are triggered by setMetaDrawerOpen.
+   * The tab of an app, if it is open.
+   *
+   * @param {string} id The app's id.
+   * @returns {object|undefined} The tab.
+   */
+  function appTab(id) {
+    return tabs.find(t => t.appId === id);
+  }
+
+  /**
+   * Show an app, opening its tab when there is none.  The tab belongs
+   * to the chat whose workspace is on screen, like a file opened from
+   * the Explorer.
+   *
+   * @param {string} id The app's id.
+   */
+  function openApp(id) {
+    const app = window.KissApps.get(id);
+    let tab = appTab(id);
+    if (!tab) {
+      const workspace = ownerWorkspace();
+      tab = makeTab(app.title);
+      tab.isContentTab = true;
+      tab.contentNotAFile = true;
+      tab.contentPath = '';
+      tab.appId = id;
+      tab.ownerTabId = ownerChatTabId();
+      tab.ownerBrowseMachine = workspace.machine;
+      tab.ownerBrowseWorkDir = workspace.workDir;
+      tabs.push(tab);
+      newContentViewEl(tab, 'kapp-tab-view').appendChild(app.window);
+      app.tile.classList.add('kapp-open');
+    }
+    closeMetaDrawer();
+    switchToTab(tab.id);
+  }
+
+  /**
+   * Put an app's window back into the dock: its tab is closing.
+   *
+   * @param {string} id The app's id.
+   */
+  function dockApp(id) {
+    const app = window.KissApps.get(id);
+    document.getElementById('app-dock').appendChild(app.window);
+    app.tile.classList.remove('kapp-open');
+  }
+
+  /**
+   * Whether an app is on screen: its tab is the content tab on show.
+   *
+   * @param {string} id The app's id.
+   * @returns {boolean} Whether it is.
+   */
+  function appOnScreen(id) {
+    const tab = appTab(id);
+    return Boolean(tab) && shownContentTabId() === tab.id;
+  }
+
+  /**
+   * Draw the icon of an app's tab: the app's drawing on its colour.
+   *
+   * @param {HTMLElement} icon The tab's icon.
+   * @param {string} id The app's id.
+   */
+  function paintAppTabIcon(icon, id) {
+    const app = window.KissApps.get(id);
+    icon.innerHTML = window.KissApps.iconSvg(app.icon, 12);
+    icon.classList.add('kapp-tab-icon', 'kapp-tint-' + app.tint);
+  }
+
+  /**
+   * An icon of the Apps grid was pressed: open its app.
+   *
+   * @param {MouseEvent} e The click.
+   */
+  function onAppTileClick(e) {
+    openApp(e.currentTarget.dataset.app);
+  }
+
+  /** Wire the icons of the Apps grid. */
+  function setupApps() {
+    for (const app of window.KissApps.list())
+      app.tile.addEventListener('click', onAppTileClick);
+  }
+  // apps-coverage:end
+
+  /**
+   * Wire the Explorer and Source Control views (their apps).  A view
+   * (re)loads when its app's tab comes on screen (showContentTab).
    */
   function setupWorkspaceViews() {
-    if (workspaceSection) {
-      workspaceSection.hidden = false;
-      // Runs after the metasections block's own click listener, which
-      // toggled the section or picked the tab: a view that is on show
-      // now loads.
-      for (const control of workspaceSection.querySelectorAll(
-        '.meta-section-toggle, .meta-tab',
-      ))
-        control.addEventListener('click', () => refreshSidebarDataViews(false));
-    }
+    setupApps();
     applyMetaSectionLayout();
     const explorerRefresh = document.getElementById('explorer-refresh');
     if (explorerRefresh) {
@@ -26154,6 +29455,10 @@
   // always lands it at the top.
   function showWelcomeScreen() {
     if (!welcome) return;
+    // It is back before it was seen to go (sendWelcomeOff).
+    endWelcomeLeave();
+    // It takes the room it is given again (holdWelcome).
+    welcome.style.removeProperty('max-height');
     welcome.style.display = '';
     if (!O.contains(welcome)) O.appendChild(welcome);
     // The Task Info line of a chat with no task yet heads the page.
@@ -26162,6 +29467,57 @@
     // On screen now: a machine's logos are fetched for it.
     paintWelcomeBrand();
   }
+
+  // welcomestarters-coverage:start
+  /**
+   * The daemon's word that the chat of *tab* has no task: its offer of
+   * the chat's transcript names none (the `replay_deferred` case), or
+   * its answer to a request for that transcript is the tab's state
+   * alone and says so (the `status` case).
+   * The tab was kept blank for a transcript held to be on its way
+   * (reconcileTabs) and shows its welcome page instead, at once when
+   * it is on screen.  A tab that shows a task keeps it, as one whose
+   * task runs does: the daemon has no row yet of a first task that
+   * runs, and none ever of a run that failed as it started.  So does
+   * one whose task is on its way (its text was echoed, which sent the
+   * welcome page off): the daemon's word was made before that task.
+   * A welcome page that is on screen stays as its reader has it: the
+   * daemon says the same again when the page asks or reconnects.
+   * One that comes fades in (KissPresence.come), as that of a new
+   * chat does (restoreTab).
+   *
+   * @param {object} tab The chat tab the daemon's word is for.
+   */
+  function showTasklessChat(tab) {
+    const shown = tab.id === activeTabId;
+    const task = shown
+      ? currentTaskName || pendingTaskText
+      : tab.taskText || tab.pendingTaskText;
+    if (tab.isRunning || task) return;
+    tab.welcomeVisible = true;
+    if (shown && !shownWelcome()) {
+      showWelcomeScreen();
+      window.KissPresence.come(welcome);
+    }
+  }
+
+  /**
+   * The daemon's word that the chat of *tab* has a task: its offer of
+   * the chat's transcript names one (the `replay_deferred` case).
+   * The tab that came back on the welcome page this page went away
+   * from (reconcileTabs) shows it no longer, at once when it is on
+   * screen: another surface ran the chat's first task since, and its
+   * transcript is on its way, as that of every other chat with a task
+   * is when its tab comes back.  The page is seen to go, as it is
+   * when the chat's first task starts here (sendWelcomeOff).
+   *
+   * @param {object} tab The chat tab the offer is for.
+   */
+  function withdrawWelcome(tab) {
+    tab.welcomeVisible = false;
+    if (tab.id === activeTabId) sendWelcomeOff();
+  }
+  // welcomestarters-coverage:end
 
   /**
    * Record *text* as the task the reader is looking at (the tab's own
@@ -27061,17 +30417,16 @@
    * (height, clear button, ghost text, prompt-history cycling).  The
    * mobile task-info drawer closes first, a panel that fills the
    * window over the box gives the window back and a folded box
-   * unfolds, so the box the text went into is on screen; it then
-   * stays unfolded
-   * like one unfolded by its handle (a running task must not fold it
-   * again under the typing, syncMobileInputDrawer).  The box is
-   * focused on a phone too, where code otherwise leaves the soft
+   * unfolds to show the inserted text and stays open just as if the
+   * user had tapped its handle. The box is focused on a phone too,
+   * where code otherwise leaves the soft
    * keyboard down (focusInputWithRetry): the tap asked for the text
    * to go where the typing continues.
    *
    * @param {string} text The text to insert.
    */
   function insertIntoComposer(text) {
+    showComposerChat();
     const start = inp.selectionStart;
     const end = inp.selectionEnd;
     setMetaDrawerOpen(false);
@@ -27090,6 +30445,30 @@
     inp.setSelectionRange(start + text.length, start + text.length);
     inp.dispatchEvent(new Event('input', {bubbles: true}));
   }
+
+  // The starters are the welcome screen's, not the Task Info's: the
+  // gate of their own suite covers them (welcomeStarters.coverage.js).
+  // taskinfo-coverage:end
+  // welcomestarters-coverage:start
+  /**
+   * A press on a starter of the welcome screen (#welcome-chips,
+   * chat.html) types its prompt into the message box (see
+   * insertIntoComposer) and sends nothing: most starters end where
+   * the user's own words begin.  The caret then ends the box, also
+   * when the prompt went in before a draft: the typing goes on there.
+   *
+   * @param {Event} e A click on the welcome screen.
+   */
+  function onWelcomeChipClick(e) {
+    const chip = e.target.closest('.welcome-chip');
+    if (!chip) return;
+    insertIntoComposer(chip.dataset.prompt);
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+  }
+
+  welcome.addEventListener('click', onWelcomeChipClick);
+  // welcomestarters-coverage:end
+  // taskinfo-coverage:start
 
   /**
    * The page's selection as a value to compare with a later one: its
@@ -27380,8 +30759,13 @@
   function saveMetaTags(tags, refocus) {
     metaTagsSaving = {tags: tags, refocus: refocus};
     renderMetaTags();
+    // The edit is made on the tags shown: the daemon refuses it when
+    // another window's edit has replaced them since.
     api.setTaskTags(
-      onMachine({taskId: metaTagsTask, tags: tags}, metaTagsMachine),
+      onMachine(
+        {taskId: metaTagsTask, tags: tags, expectedTags: metaTags.tags},
+        metaTagsMachine,
+      ),
     );
   }
 
@@ -27717,14 +31101,14 @@
    * show, or what the chat's next task would run under
    * (nextTaskDefaults).
    *
-   * The value is a button where the user may change it: in a chat
-   * that takes tasks and, while its task runs, in a sub-agent's tab,
-   * which starts none.  It is text in a chat another user shared
-   * (chatShared: a daemon takes the budget of a task, as its tags,
-   * from its owner alone) and where no chat is on screen.  A press
-   * opens a box (onMetaBudgetClick), which a repaint leaves as the
-   * user has it.  There is no box while a change awaits its answer:
-   * the value is busy then.
+   * The value is a button where the user may change it
+   * (mayChangeBudget): in a chat that takes tasks and, while its task
+   * runs, in a sub-agent's tab, which starts none.  It is text where
+   * the budget is another user's to change (a daemon takes the budget
+   * of a running task from the user it runs for alone) and where no
+   * chat is on screen.  A press opens a box (onMetaBudgetClick),
+   * which a repaint leaves as the user has it.  There is no box while
+   * a change awaits its answer: the value is busy then.
    *
    * The box, the note under the value and what an answer said of the
    * budget are of the chat, the machine and the task the row was
@@ -27745,8 +31129,7 @@
       noteMetaBudget('');
     }
     const taskId = chat ? tabRunningTaskId(chat) : '';
-    const editable =
-      !!chat && !chatShared() && (!!taskId || !chat.isSubagentTab);
+    const editable = !!chat && mayChangeBudget(chat);
     // The settings of a task are the last word on its budget: what an
     // answer named before they came is past, whether the box is open
     // and whether the chat runs the task at this moment or not.
@@ -27957,7 +31340,9 @@
    * settings on: the amount is sent when the tab holds the settings
    * of the task it runs.  While another change of that task awaits
    * its answer the amount waits on, and is sent after that answer
-   * (showTaskBudget).
+   * (showTaskBudget).  The settings say whom the task runs for: an
+   * amount kept for a task whose budget turns out not to be the
+   * user's to change (mayChangeBudget) is dropped.
    *
    * @param {string} tabId A chat tab.
    */
@@ -27967,7 +31352,10 @@
     const taskId = tabRunningTaskId(tab);
     const own = tabTaskSettings(tab);
     if (!taskId || taskIdStr(own && own.task_id) !== taskId) return;
-    if (sendTaskBudget(tab, taskId, tabBudgetAsks.get(tabId)))
+    if (
+      !mayChangeBudget(tab) ||
+      sendTaskBudget(tab, taskId, tabBudgetAsks.get(tabId))
+    )
       tabBudgetAsks.delete(tabId);
   }
 
@@ -28002,6 +31390,7 @@
     const sent = budgetSaves.get(save);
     if (!sent) return;
     budgetSaves.delete(save);
+    // @@singularity:budget-refused@@
     // The task takes its next change now: an amount kept for it while
     // this one was under way.  The row is painted below with that
     // amount asked for, where the row is the task's.
@@ -28222,7 +31611,7 @@
    * and the budget it gets there (nextTaskBudget for this machine: the
    * chat's project's, else the configured default; the machine's
    * machineWorkDirs reply's maxBudget otherwise; null until known).
-   * The bottom strip's drop-downs and
+   * The top strip's drop-downs and
    * the Explorer follow the same machine and directory, so the panel
    * never contradicts them.
    *
@@ -28345,13 +31734,20 @@
   // drawer-coverage:start
   function applyDrawerState() {
     if (inputAreaEl && inputDrawerBtn) {
+      // The round button of a folded composer is the handle on the
+      // composer's edge once the composer is back: a picture of it
+      // fades out where it stood.  A composer that was still leaving
+      // had its handle all along.
+      if (
+        !inputDrawerCollapsed &&
+        inputAreaEl.classList.contains('drawer-collapsed') &&
+        !('leaving' in inputAreaEl.dataset)
+      )
+        showControlLeaving(inputDrawerBtn);
       inputAreaEl.classList.toggle('drawer-collapsed', inputDrawerCollapsed);
       // The user's own fold takes the button bar along (main.css): all
-      // that stays of the composer is the button.  The fold a phone or
-      // tablet makes while a task runs (syncMobileInputDrawer) keeps
-      // the bar in a tablet's docked layout; in a phone's card layout
-      // (a window under 900px) either fold leaves the button alone,
-      // floating over the transcript (remote-codex.css).
+      // that stays of the composer is the button. A tablet keeps its
+      // docked bar on an automatic fold; a phone shows just the bubble.
       inputAreaEl.classList.toggle(
         'drawer-folded',
         inputDrawerCollapsed && inputDrawerUserSet,
@@ -28379,31 +31775,17 @@
   }
   applyDrawerState();
 
-  // A phone screen is too small for the transcript and the input textbox
-  // at once. While the task of the chat on screen runs the transcript
-  // wins and the textbox folds away: in a phone's card layout (a window
-  // under 900px) all that stays is the floating button, as when the
-  // user folds it; in a tablet's docked layout the button bar stays,
-  // which only the user's fold takes along.  The moment the task ends
-  // the textbox comes back so the user can start the next task.  Only a
-  // run this page saw start folds it (`foldOnPhone`, set by its
-  // `status`): a page opened on a run already going, or on another chat
-  // while tasks run elsewhere, shows the whole composer.  Once the user
-  // works the handle themselves that choice holds until "+" is pressed.
-  function syncMobileInputDrawer() {
-    if (!isMobileRemote || inputDrawerUserSet) return;
-    const shown = getTab(activeTabId);
-    const wantCollapsed =
-      !!shown && isLaunchRunning(shown) && !!shown.foldOnPhone;
-    if (inputDrawerCollapsed === wantCollapsed) return;
-    inputDrawerCollapsed = wantCollapsed;
+  // Expansion belongs to this visit to a chat. Switching chats or
+  // starting a task folds the box; replay and completion leave it alone.
+  function collapseMobileInputDrawer() {
+    if (!isMobileRemote || inputDrawerCollapsed) return;
+    inputDrawerCollapsed = true;
+    inputDrawerUserSet = false;
     applyDrawerState();
-    persistTabState();
   }
 
-  // "+" on a phone: the new chat opens with its textbox unfolded, whatever
-  // folded it (a task running elsewhere or the handle), and the textbox
-  // takes the focus.  The tap is the user gesture that lets the phone
+  // New chat on a phone opens the textbox and gives it focus.
+  // The tap is the user gesture that lets the phone
   // raise its keyboard, so the focus is given here rather than through
   // focusInputWithRetry, which leaves a phone's focus alone.
   function showMobileNewChatComposer() {
@@ -28500,12 +31882,78 @@
   }
   // launchswitch-coverage:end
 
+  /** Hide *el* by its own style (showByStyle). */
+  function hideByStyle(el) {
+    el.style.display = 'none';
+  }
+
+  /**
+   * Show or hide *el*, a control that its own style hides: it fades
+   * in when it comes and out when it goes (KissPresence), and nothing
+   * happens to one that stays as it is.
+   *
+   * @param {HTMLElement} el The control.
+   * @param {boolean} shown Whether it is to show.
+   */
+  function showByStyle(el, shown) {
+    if ((el.style.display !== 'none') === shown) return;
+    if (!shown) {
+      window.KissPresence.leave(el, hideByStyle);
+      return;
+    }
+    el.style.display = '';
+    window.KissPresence.come(el);
+  }
+
+  /**
+   * Show a picture of the control *el* fading out where it stands,
+   * before the page's state gives the element another look and
+   * another place in the same step (the round button of a folded
+   * composer, which is the handle on the composer's edge once the
+   * composer is back).  The picture wears the look the browser has
+   * worked out for the control and all it holds, which goes by the
+   * control's id and by the state that is about to change, and is as
+   * large as the control is seen.  It stands in the body, where
+   * nothing clips it and nothing can reach it (KissPresence.remove).
+   *
+   * @param {Element} el The control, drawn as it is to be seen
+   *     leaving.
+   */
+  function showControlLeaving(el) {
+    if (window.KissPresence.atOnce(el)) return;
+    const box = el.getBoundingClientRect();
+    if (!box.width) return;
+    const picture = el.cloneNode(true);
+    const drawn = [el, ...el.querySelectorAll('*')];
+    const copies = [picture, ...picture.querySelectorAll('*')];
+    for (let i = 0; i < drawn.length; i++) {
+      copies[i].removeAttribute('id');
+      const look = window.getComputedStyle(drawn[i]);
+      for (const name of look)
+        copies[i].style.setProperty(name, look.getPropertyValue(name));
+    }
+    picture.setAttribute('aria-hidden', 'true');
+    Object.assign(picture.style, {
+      position: 'fixed',
+      inset: `${box.top}px auto auto ${box.left}px`,
+      width: box.width + 'px',
+      height: box.height + 'px',
+      margin: '0',
+      transform: 'none',
+      animation: 'none',
+      transition: 'none',
+      pointerEvents: 'none',
+    });
+    document.body.appendChild(picture);
+    window.KissPresence.remove(picture);
+  }
+
   /** Show the composer's clear, save and autocomplete buttons while it has text. */
   function syncClearBtn() {
-    const display = inp.value ? '' : 'none';
-    if (inputClearBtn) inputClearBtn.style.display = display;
-    inputSaveBtn.style.display = display;
-    autocompleteBtn.style.display = display;
+    const shown = !!inp.value;
+    if (inputClearBtn) showByStyle(inputClearBtn, shown);
+    showByStyle(inputSaveBtn, shown);
+    showByStyle(autocompleteBtn, shown);
   }
 
   /** Grow or shrink the composer to fit its text. */
@@ -28530,11 +31978,25 @@
       thinkEl: null,
       thinkBuf: '',
       thinkRaf: 0,
+      // The message being written (addStreamedText): its element, its
+      // whole text, the text of its blocks that may still change, the
+      // nodes drawn for those, the HTML of the blocks drawn for good,
+      // the frame that draws next, whose files its text names, the
+      // links its text has defined so far, the height and the width
+      // the browser last found for it, and the observer that tells
+      // them (onStreamedTextSized).
       txtEl: null,
       txtBuf: '',
-      txtNode: null,
-      txtPending: '',
+      txtTail: '',
+      txtLive: [],
+      txtHtml: '',
       txtRaf: 0,
+      txtWorkDir: undefined,
+      txtOwner: undefined,
+      txtLinks: null,
+      txtHeight: 0,
+      txtWidth: 0,
+      txtSizes: null,
       bashPanel: null,
       bashBuf: '',
       bashRaf: 0,
@@ -28550,6 +32012,8 @@
     // replacement.
     cancelStreamTailSweep();
     // streamtail-coverage:end
+    cancelStreamFrames(state);
+    cancelStreamFrames(llmPanelState);
     state = mkS();
     llmPanel = null;
     llmPanelState = mkS();
@@ -28558,12 +32022,34 @@
     stepCount = 0;
   }
 
+  /**
+   * Cancel the pending flush frames of *tState* (see mkS) without
+   * writing their text: the transcript they would write into is being
+   * thrown away, and a frame run after that would link its detached
+   * panel (registering its spans, asking the daemon about its paths).
+   * The message being written is observed no more: told the size of an
+   * element that left the page, its observer would ask for the frame
+   * again (onStreamedTextSized).
+   */
+  function cancelStreamFrames(tState) {
+    cancelAnimationFrame(tState.thinkRaf);
+    cancelAnimationFrame(tState.txtRaf);
+    cancelAnimationFrame(tState.bashRaf);
+    tState.thinkRaf = 0;
+    tState.txtRaf = 0;
+    tState.bashRaf = 0;
+    if (tState.txtSizes) tState.txtSizes.disconnect();
+  }
+
   function resetAdjacentState() {
-    adjacentLoading = false;
+    adjacentLoading = '';
     // A loader stranded by a tab switch (the reply was addressed to the
     // switched-away tab and dropped) came back with the restored
     // transcript; without its request it would sit there forever.
+    // Nobody saw it there, nor one that was leaving when its tab did:
+    // they go at once.
     removeAdjacentLoader();
+    for (const el of O.querySelectorAll(ADJACENT_LOADER)) el.remove();
     oldestLoadedTaskId = currentTaskId;
     newestLoadedTaskId = currentTaskId;
     noPrevTask = false;
@@ -28589,25 +32075,115 @@
     noNextTask = saved.noNext;
   }
 
+  // How long the task after the transcript's end may take to load
+  // before a row says so: a task that is there sooner needs no word
+  // of its loading.
+  const ADJACENT_LOADER_WAIT_MS = 300;
+  // The wait for that row (showAdjacentLoader), 0 while none runs.
+  let adjacentLoaderWait = 0;
+  // The rows of showAdjacentLoader in the transcript: the one that
+  // shows, which alone has the id `adjacent-loader`, and one that is
+  // on its way out (removeAdjacentLoader).  Neither is a row of a
+  // task.
+  const ADJACENT_LOADER = '.adjacent-loader-prev, .adjacent-loader-next';
+
+  /**
+   * Show that the chat's task beyond the transcript's *direction* edge
+   * is being fetched (loadNeighbourTask): a row at that edge of the
+   * transcript.  The row of the next task is the transcript's last
+   * line, below all that is read: it shows once the task has taken
+   * ADJACENT_LOADER_WAIT_MS to load, and nothing but the row waits
+   * for that.  The row of the previous task takes no room
+   * (.adjacent-loader-prev in main.css: its line hangs over the
+   * transcript's top, and waits there by its own rule), so no panel
+   * moves when it comes or leaves.
+   *
+   * @param {string} direction 'prev' or 'next'.
+   */
   function showAdjacentLoader(direction) {
     removeAdjacentLoader();
-    const loader = mkEl('div', 'adjacent-loader');
-    loader.id = 'adjacent-loader';
-    loader.textContent =
-      'Loading ' + (direction === 'prev' ? 'previous' : 'next') + ' task…';
-    if (direction === 'prev') {
-      O.insertBefore(loader, O.firstChild);
-      // The row pushed the transcript down: a chat that follows its end
-      // is put back there (the browser's anchoring is off for it).
-      followChatEnd();
-    } else {
-      O.appendChild(loader);
-    }
+    if (direction === 'prev') putAdjacentLoader(direction);
+    else
+      adjacentLoaderWait = setTimeout(
+        putAdjacentLoader,
+        ADJACENT_LOADER_WAIT_MS,
+        direction,
+      );
   }
 
+  /**
+   * Put the row of showAdjacentLoader into the transcript.  The row
+   * of the next task comes as all of the page does (KissPresence).
+   *
+   * @param {string} direction 'prev' or 'next'.
+   */
+  function putAdjacentLoader(direction) {
+    adjacentLoaderWait = 0;
+    const loader = mkEl('div', 'adjacent-loader adjacent-loader-' + direction);
+    loader.id = 'adjacent-loader';
+    const line = mkEl('span');
+    line.textContent =
+      'Loading ' + (direction === 'prev' ? 'previous' : 'next') + ' task…';
+    loader.appendChild(line);
+    if (direction === 'prev') {
+      O.insertBefore(loader, O.firstChild);
+      return;
+    }
+    O.appendChild(loader);
+    window.KissPresence.come(loader);
+  }
+
+  /**
+   * The fetch that showAdjacentLoader told of is over: its row, if it
+   * shows, leaves as all of the page does (it stays for as long as it
+   * fades, marked `data-leaving` and without its id: no row of the
+   * transcript any more, and not the row that the next fetch shows),
+   * and a row that still waits never comes.
+   */
   function removeAdjacentLoader() {
-    const el = document.getElementById('adjacent-loader');
-    if (el && el.parentNode) el.parentNode.removeChild(el);
+    clearTimeout(adjacentLoaderWait);
+    adjacentLoaderWait = 0;
+    const el = O.querySelector(':scope > #adjacent-loader');
+    if (el) window.KissPresence.remove(el);
+  }
+
+  /**
+   * No task takes the place of the row of the next task that leaves
+   * (removeAdjacentLoader): the row gives its room up at once.  Left
+   * in the transcript for its fade it would hold its room until the
+   * fade is over, and a transcript that rests at its end would come
+   * down by the row's height in one frame then.  The row fades on
+   * where it stood, beside the transcript (foldedHome) and cut to
+   * what the view showed of it, and the rows that the shorter
+   * transcript brings down glide there from where they stood
+   * (glideRow), as the rows over a panel that folds do.
+   */
+  function closeAdjacentLoaderRoom() {
+    const el = O.querySelector(':scope > .adjacent-loader-next[data-leaving]');
+    if (!el) return;
+    const view = O.getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    const origin = foldedHome.getBoundingClientRect();
+    const top = O.scrollTop;
+    el.style.cssText =
+      'position:absolute;' +
+      `top:${box.top - origin.top}px;left:${box.left - origin.left}px;` +
+      `width:${box.width}px;height:${box.height}px;` +
+      `clip-path:inset(${Math.max(view.top - box.top, 0)}px 0 ` +
+      `${Math.max(box.bottom - view.bottom, 0)}px)`;
+    foldedHome.appendChild(el);
+    // How far the rows came down: the transcript rested at its end.
+    const down = top - O.scrollTop;
+    if (down < 1) return;
+    const timing = glideTiming(O);
+    let glide = null;
+    for (let row = O.lastElementChild; row; row = row.previousElementSibling) {
+      // A row that the page hides has no box, and ends nothing.
+      const stands = row.getBoundingClientRect();
+      if (stands.height && stands.bottom <= view.top) break;
+      glide = glideRow(row, -down, 0, timing);
+    }
+    if (glide) window.KissPresence.whenOver(glide, onFoldSettled);
   }
 
   /**
@@ -28647,27 +32223,32 @@
     // usage event must not inherit the live task's numbers below.
     const savedTab = getTab(activeTabId);
     const savedTaskFailed = savedTab ? savedTab.lastTaskFailed : false;
+    const savedTaskStopped = savedTab ? savedTab.lastTaskStopped : false;
     const lent = borrowStatusRow('', '', '');
     // visibletask-coverage:end
-    if (events && events.length > 0) {
-      // tableak-coverage:start
-      replayEventsInto(container, events, {
-        ownerTabId: ownerTabId || activeTabId,
-        onFollowupClick: onFollowupClick || null,
-      });
-      // tableak-coverage:end
+    // A renderer that throws must not leave the live row lent.
+    try {
+      if (events && events.length > 0) {
+        // tableak-coverage:start
+        replayEventsInto(container, events, {
+          ownerTabId: ownerTabId || activeTabId,
+          onFollowupClick: onFollowupClick || null,
+        });
+        // tableak-coverage:end
+      }
+      const row = readStatusRow();
+      container.dataset.metricTokens = row.tokens;
+      container.dataset.metricBudget = row.budget;
+      container.dataset.metricSteps = row.steps;
+    } finally {
+      // visibletask-coverage:start
+      returnStatusRow(lent);
+      if (savedTab) {
+        savedTab.lastTaskFailed = savedTaskFailed;
+        savedTab.lastTaskStopped = savedTaskStopped;
+      }
+      // visibletask-coverage:end
     }
-    container.dataset.metricTokens = statusTokens
-      ? statusTokens.textContent
-      : '';
-    container.dataset.metricBudget = statusBudget
-      ? statusBudget.textContent
-      : '';
-    container.dataset.metricSteps = statusSteps ? statusSteps.textContent : '';
-    // visibletask-coverage:start
-    returnStatusRow(lent);
-    if (savedTab) savedTab.lastTaskFailed = savedTaskFailed;
-    // visibletask-coverage:end
     return container;
   }
 
@@ -28698,8 +32279,38 @@
    */
   function readerAnchor() {
     for (let el = O.firstElementChild; el; el = el.nextElementSibling)
-      if (el.id !== 'adjacent-loader' && el !== welcome) return el;
+      if (!el.matches(ADJACENT_LOADER) && el !== welcome) return el;
     return null;
+  }
+
+  /**
+   * The row of the transcript on screen that a reader who scrolled up
+   * has at the top of their view: of the children that reach below
+   * the transcript's top edge, the one that begins highest.  That is
+   * the first of them in the transcript, but in compact mode's view
+   * of a task with an answer, which draws the answer above the Live
+   * card that stands before it (main.css, `order`): the card is far
+   * below a reader of the answer, and goes with the view.  The
+   * reader's place is measured against the row while the page
+   * changes the transcript around them (the end of the task:
+   * finishTabTask).
+   *
+   * @returns {Element|null} Null for a reader who follows the chat's
+   *   end, and where no row is in view.
+   */
+  function heldReaderRow() {
+    if (!userScrollLock) return null;
+    const top = O.getBoundingClientRect().top;
+    let held = null;
+    let heldTop = Infinity;
+    for (let el = O.firstElementChild; el; el = el.nextElementSibling) {
+      const box = el.getBoundingClientRect();
+      if (box.bottom > top && box.top < heldTop) {
+        held = el;
+        heldTop = box.top;
+      }
+    }
+    return held;
   }
 
   /**
@@ -28710,15 +32321,1474 @@
    * scrollTop for part of the change (and never does at scrollTop 0).
    * The scroll lock is derived from where that leaves the chat, now:
    * the scroll event of this move comes a frame later, when the
-   * transcript may have been laid out anew.
+   * transcript may have been laid out anew.  An element that the
+   * change took off the transcript marks no place any more.
    *
-   * @param {Element|null} anchor The element readerAnchor() returned.
+   * @param {Element|null} anchor The element readerAnchor() or
+   *   heldReaderRow() returned.
    * @param {number} top Its viewport top before the change.
    */
   function restoreReaderAnchor(anchor, top) {
-    if (!anchor) return;
+    if (!anchor || anchor.parentNode !== O) return;
     O.scrollTop += anchor.getBoundingClientRect().top - top;
     updateUserScrollLock();
+  }
+
+  // The rows of the transcript on screen that glide to a new place,
+  // each with the animation that takes it there (settleChatRows); the
+  // rows of the Chats list likewise (settleHistoryRows).  A row is
+  // here for as long as its glide runs (noteGlide).
+  const rowGlides = new WeakMap();
+
+  /**
+   * Note *glide* as the move of the row *el* that is under way
+   * (rowGlides), until it is over, however it ends
+   * (KissPresence.whenOver): it ran to its end, a later move of the
+   * row cancelled it, or the page stopped showing motion.
+   *
+   * @param {Element} el The row.
+   * @param {Animation} glide Its move.
+   */
+  function noteGlide(el, glide) {
+    rowGlides.set(el, glide);
+    window.KissPresence.whenOver(glide, forgetGlide);
+  }
+
+  /**
+   * *glide* is over (noteGlide): it is the move of its row no longer.
+   *
+   * @param {Animation} glide The move.
+   * @returns {boolean} Whether the row rests: false where it has
+   *   begun another move since, which tells of its own end.
+   */
+  function forgetGlide(glide) {
+    const el = glide.effect.target;
+    if (rowGlides.get(el) !== glide) return false;
+    rowGlides.delete(el);
+    return true;
+  }
+
+  /**
+   * The glides of the rows of the transcript (settleChatRows) are
+   * over, however they ended: the sticky task prompt is placed by
+   * where the rows rest.
+   *
+   * @param {Animation} glide The last of the glides.
+   */
+  function onChatRowsSettled(glide) {
+    if (forgetGlide(glide)) updateStickyTask();
+  }
+
+  /**
+   * How long and how eased the slow changes of *el* are, as the
+   * stylesheet has them (--dur-slow, --ease): no time at all under
+   * prefers-reduced-motion.  The animation fills backwards, as all
+   * that the page's scripts make do (KissPresence, COME): in a frame
+   * that finds it a hair before its start, *el* is drawn where it
+   * sets out from, not where it ends.
+   *
+   * @param {Element} el An element of the page.
+   * @returns {{duration: number, easing: string, fill: string}} The
+   *   timing of an animation of *el* (Element.animate), in
+   *   milliseconds.
+   */
+  function slowTiming(el) {
+    const style = window.getComputedStyle(el);
+    return {
+      duration: parseFloat(style.getPropertyValue('--dur-slow')) * 1000,
+      easing: style.getPropertyValue('--ease').trim(),
+      fill: 'backwards',
+    };
+  }
+
+  /**
+   * The rows of the transcript on screen that are in its view: its
+   * children that have a box there, from the last one up.
+   *
+   * @returns {Array<Element>}
+   */
+  function chatRowsInView() {
+    const view = O.getBoundingClientRect();
+    const rows = [];
+    for (let el = O.lastElementChild; el; el = el.previousElementSibling) {
+      const box = el.getBoundingClientRect();
+      // A child without a box, or with no height, is no row.
+      if (!box.height) continue;
+      // The rows before one that is above the view are above it too.
+      if (box.bottom <= view.top) break;
+      if (box.top < view.bottom) rows.push(el);
+    }
+    return rows;
+  }
+
+  /**
+   * Note where a reader who follows the chat's end sees the rows of
+   * the transcript, before a change that moves them in one step (the
+   * end of a task: finishTabTask): settleChatRows then shows that
+   * change as a move.
+   *
+   * @returns {Array<{el: Element, box: DOMRect, line: boolean,
+   *   opacity: number}>|null} The rows in view with their boxes;
+   *   `line` says that the row reads as one line of compact mode's
+   *   view (compactSweep), `opacity` how far a row that is still
+   *   coming in has come (1: it is there).  Null where nothing is to
+   *   be shown: for a reader who scrolled up, whose rows stay where
+   *   they are (heldReaderRow), for a transcript with no box, under
+   *   prefers-reduced-motion and in a browser that animates nothing.
+   */
+  function seenChatRows() {
+    if (userScrollLock || !O.clientHeight || typeof O.animate !== 'function')
+      return null;
+    if (!(slowTiming(O).duration > 0)) return null;
+    const seen = [];
+    for (const el of chatRowsInView())
+      seen.push({
+        el: el,
+        box: el.getBoundingClientRect(),
+        line: el.classList.contains('compact-line'),
+        opacity: Number(window.getComputedStyle(el).opacity),
+      });
+    return seen;
+  }
+
+  /**
+   * Show the rows that folded into the Trajectory panel while they
+   * fade out, each where its reader saw it: pictures of them in a
+   * block beside the transcript that goes when it has faded
+   * (showFoldedParts).  Each picture stands in the box its row had
+   * in the window, and the block is cut to the transcript's view.
+   * The rows themselves are in the panel as its other rows are,
+   * folded away and untouched: a reader who unfolds the panel within
+   * the fade finds them in its flow.  A row leaves as its reader saw
+   * it:
+   *   - the picture of one that was a line of compact mode's view,
+   *     which the end of the view opened again (compactOff), is that
+   *     line, with its header's preview (main.css gives such a
+   *     picture the look of the view's line);
+   *   - the picture of one that was still coming in sets out from
+   *     where that row had got to, and is not shown fuller first.
+   *
+   * @param {Array<{el: Element, box: DOMRect, line: boolean,
+   *   opacity: number}>} rows The rows, which have no box any more,
+   *   as seenChatRows noted them.
+   */
+  function showFoldedRows(rows) {
+    const view = O.getBoundingClientRect();
+    const host = showFoldedParts(
+      rows,
+      new window.DOMRect(0, 0, window.innerWidth, window.innerHeight),
+    );
+    // The block stands at the window's corner.
+    host.style.clipPath =
+      `inset(${view.top}px ${-view.right}px ` +
+      `${-view.bottom}px ${view.left}px)`;
+    for (let i = 0; i < rows.length; i++) {
+      // The block holds a frame for each row, with its picture.
+      const frame = host.children[i];
+      if (rows[i].opacity < 1)
+        frame.animate(
+          {opacity: [rows[i].opacity, 0]},
+          {duration: FOLD_CLOSE_MS, easing: 'ease-in', fill: 'both'},
+        );
+      if (!rows[i].line) continue;
+      const picture = frame.firstElementChild;
+      picture.classList.add('compact-line');
+      if (!picture.classList.contains('collapsible')) continue;
+      picture.classList.add('collapsed');
+      collapsePreview(picture);
+    }
+  }
+
+  /**
+   * Show what left the transcript's view since its reader saw it
+   * (compact mode's Live card, when the task is over) while it fades
+   * out, each element where it stood: a picture of it, a copy with
+   * no id in it that nothing can reach, for the element itself is
+   * where the page's scripts have it (out of the document, hidden,
+   * in a chat that is not on screen).  The pictures lie over the
+   * transcript's view in a block beside the transcript, where no
+   * script that reads the transcript finds them; the block has no
+   * size (it stands at the view's corner and shows what lies in the
+   * view) and goes when it has faded (KissPresence.remove).
+   *
+   * @param {Array<{el: Element, box: DOMRect}>} left The elements,
+   *   with the boxes they had.
+   */
+  function showLeftRows(left) {
+    const host = mkEl('div', 'rows-left');
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText =
+      'position:fixed;top:0;left:0;width:0;height:0;pointer-events:none';
+    O.after(host);
+    // The block is placed from where it is found: an ancestor that
+    // is transformed (a phone's cards) is what it is fixed to.
+    const origin = host.getBoundingClientRect();
+    const view = O.getBoundingClientRect();
+    host.style.top = view.top - origin.top + 'px';
+    host.style.left = view.left - origin.left + 'px';
+    host.style.clipPath = `inset(0 ${-view.width}px ${-view.height}px 0)`;
+    for (const row of left) {
+      const picture = row.el.cloneNode(true);
+      picture.removeAttribute('id');
+      for (const el of picture.querySelectorAll('[id]'))
+        el.removeAttribute('id');
+      picture.style.cssText =
+        'position:absolute;margin:0;animation:none;' +
+        `top:${row.box.top - view.top}px;` +
+        `left:${row.box.left - view.left}px;width:${row.box.width}px`;
+      host.appendChild(picture);
+    }
+    window.KissPresence.remove(host);
+  }
+
+  /**
+   * A picture of *el* as its reader sees it: a copy of it and of
+   * what is drawn in it, with no id in it that a script could reach.
+   * What is not drawn is left out (the body of a folded panel, the
+   * whole run that the Trajectory panel of a finished task holds),
+   * so a picture costs what is on screen and no more.
+   *
+   * @param {Element} el An element that is drawn.
+   * @param {Array<{el: Element, top: number, left: number}>} scrolled
+   *   Takes the copies of the parts that their reader has scrolled,
+   *   with where they stand: a copy is at its start until it is laid
+   *   out (sendChatOff).
+   * @returns {Element} The picture, in no document.
+   */
+  function pictureOf(el, scrolled) {
+    const picture = el.cloneNode(false);
+    picture.removeAttribute('id');
+    for (let node = el.firstChild; node; node = node.nextSibling) {
+      // A text (3) is copied; an element (1) is, if it is drawn.
+      if (node.nodeType === 3) {
+        picture.appendChild(node.cloneNode(false));
+      } else if (
+        node.nodeType === 1 &&
+        window.getComputedStyle(node).display !== 'none'
+      ) {
+        picture.appendChild(pictureOf(node, scrolled));
+      }
+    }
+    if (el.scrollTop || el.scrollLeft)
+      scrolled.push({el: picture, top: el.scrollTop, left: el.scrollLeft});
+    return picture;
+  }
+
+  /**
+   * Scroll the parts of pictures that have just been laid out as far
+   * as what they show was scrolled (pictureOf).
+   *
+   * @param {Array<{el: Element, top: number, left: number}>} scrolled
+   *   The parts, with where they stand.
+   */
+  function scrollPictures(scrolled) {
+    for (const part of scrolled) part.el.scrollTo(part.left, part.top);
+  }
+
+  /**
+   * Whether *box* shows in the window: a transcript need not (a
+   * phone's chat card that another card has taken the place of).
+   *
+   * @param {DOMRect} box The box of an element.
+   * @returns {boolean}
+   */
+  function inWindow(box) {
+    return (
+      box.bottom > 0 &&
+      box.top < window.innerHeight &&
+      box.right > 0 &&
+      box.left < window.innerWidth
+    );
+  }
+
+  /**
+   * What takes the place of the chat that left is in (the script that
+   * sent the chat off has ended, and no frame was drawn since): a
+   * line of the page's own that stands in the transcript again (Task
+   * Info, Timeline, Artifacts, in a chat that has a task) never left
+   * its reader, and the picture taken of it goes unseen.  A line
+   * that left keeps its picture, which fades.
+   *
+   * @param {Array<{line: Element, picture: Element}>} lines The
+   *   page's lines that sendChatOff took pictures of.
+   */
+  function dropStoodLines(lines) {
+    for (const {line, picture} of lines)
+      if (line.parentNode === O) picture.remove();
+  }
+
+  /**
+   * Whether a card of the phone layout lies over all that the window
+   * shows of *view*, at rest and letting nothing through: an open
+   * drawer (the Chats list, the task's info) or the cover of a turn
+   * to the file (main.css, #card-cover).  Its reader sees nothing of
+   * what is under it; a card that still slides, or one that is a
+   * pane beside the chat, hides nothing here.
+   *
+   * @param {DOMRect} view The box of the transcript.
+   * @returns {boolean}
+   */
+  function underCard(view) {
+    for (const card of document.querySelectorAll(
+      '#sidebar, #meta-panel, #card-cover',
+    )) {
+      const style = window.getComputedStyle(card);
+      const box = card.getBoundingClientRect();
+      if (
+        style.visibility === 'visible' &&
+        style.opacity === '1' &&
+        !/rgba|\//.test(style.backgroundColor) &&
+        box.left <= Math.max(view.left, 0) &&
+        box.top <= Math.max(view.top, 0) &&
+        box.right >= Math.min(view.right, window.innerWidth) &&
+        box.bottom >= Math.min(view.bottom, window.innerHeight)
+      )
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * The chat on screen is about to leave it: another takes its place
+   * (saveCurrentTab), or its tab closed (restoreTab).  What its reader
+   * sees of it is seen to go, over what comes:
+   *   - the rows of its transcript that show in the window fade out
+   *     where they stand.  The rows themselves go where the page's
+   *     scripts have them at once (the tab's fragment, nowhere); what
+   *     fades is their pictures (pictureOf), taken here, before the
+   *     page changes a row for the way (compactOff), and laid over
+   *     the transcript's view in a block beside the transcript, as
+   *     those of showLeftRows are;
+   *   - the welcome page of a chat with no task leaves as it does
+   *     when the chat's first task starts (sendWelcomeOff).  A chat
+   *     that comes with no task either takes it back before it is
+   *     seen to go (showWelcomeScreen).
+   * A picture sets out from the opacity its row is seen at: a row
+   * that is still fading in gives way as far as it has come (its
+   * picture has a fade of its own, from there, in the block's), and
+   * one that no frame has shown (the chat of a tab the page passed
+   * through on its way to another) is not seen to go at all.  The
+   * page's own lines are among the rows; which of them left is known
+   * once what comes is in (dropStoodLines).  Nor is
+   * anything where nothing is shown to move (as seenChatRows has it),
+   * where the transcript is not on screen (a content tab in its
+   * place) or where a card of the phone lies over it (underCard: the
+   * Chats list a chat is picked from).
+   */
+  function sendChatOff() {
+    if (!O.firstElementChild || typeof O.animate !== 'function') return;
+    const view = O.getBoundingClientRect();
+    if (!view.height || !(slowTiming(O).duration > 0)) return;
+    if (underCard(view)) return;
+    // A welcome page that is held out of sight (the page's start)
+    // is not seen to go.
+    if (
+      shownWelcome() &&
+      inWindow(welcome.getBoundingClientRect()) &&
+      window.getComputedStyle(welcome).visibility !== 'hidden'
+    ) {
+      sendWelcomeOff();
+      return;
+    }
+    const host = mkEl('div', 'rows-left');
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText =
+      'position:fixed;top:0;left:0;width:0;height:0;pointer-events:none';
+    const scrolled = [];
+    const fading = [];
+    const lines = [];
+    for (const el of chatRowsInView()) {
+      const box = el.getBoundingClientRect();
+      const seenAt = Number(window.getComputedStyle(el).opacity);
+      if (el === welcome || !seenAt || !inWindow(box)) continue;
+      const picture = pictureOf(el, scrolled);
+      // The block has no width for a row to be a part of.
+      picture.style.cssText =
+        'position:absolute;margin:0;max-width:none;' +
+        `opacity:${seenAt};top:${box.top - view.top}px;` +
+        `left:${box.left - view.left}px;width:${box.width}px`;
+      host.appendChild(picture);
+      if (seenAt < 1) fading.push(picture);
+      if (
+        el === taskInfoLine ||
+        el === compactTimeline ||
+        el === compactArtifacts
+      )
+        lines.push({line: el, picture: picture});
+    }
+    if (!host.firstChild) return;
+    O.after(host);
+    // The block is placed from where it is found, as showLeftRows
+    // places its own.
+    const origin = host.getBoundingClientRect();
+    host.style.top = view.top - origin.top + 'px';
+    host.style.left = view.left - origin.left + 'px';
+    host.style.clipPath = `inset(0 ${-view.width}px ${-view.height}px 0)`;
+    scrollPictures(scrolled);
+    // A picture is the row as it stood: an entrance the stylesheet
+    // gives a new row (.ev) would play in it once more.
+    for (const animation of host.getAnimations({subtree: true}))
+      if (animation.animationName) animation.cancel();
+    for (const picture of fading) window.KissPresence.remove(picture);
+    window.KissPresence.remove(host);
+    Promise.resolve(lines).then(dropStoodLines);
+  }
+
+  /**
+   * Whether its reader has the transcript on screen whole: the text
+   * of its first task is in.  The text of a chat that was just opened
+   * is still coming in when its transcript arrives soon after (the
+   * entrance the stylesheet gives a row, .ev): the row that comes in
+   * its place goes on from where it had got to (resumeTextEntrance).
+   *
+   * @returns {boolean}
+   */
+  function chatSeenWhole() {
+    const shown = O.querySelector(':scope > .task-panel');
+    return !!shown && window.getComputedStyle(shown).opacity === '1';
+  }
+
+  /**
+   * How far the entrance of the text on screen has got, in ms: the
+   * text of a chat that was just opened is still coming in (the
+   * entrance the stylesheet gives a row, .ev) and nothing else of
+   * its chat is on screen.  null otherwise, and where the page
+   * cannot tell (no animations to ask for).
+   *
+   * @returns {?number}
+   */
+  function textEntranceAt() {
+    const text = O.querySelector(':scope > .task-panel');
+    const more = O.querySelector(
+      ':scope > :not(.task-panel):not(.chat-line):not(#welcome)',
+    );
+    if (!text || more || !text.getAnimations) return null;
+    const entrance = text
+      .getAnimations()
+      .find(animation => animation.animationName);
+    return entrance ? entrance.currentTime : null;
+  }
+
+  /**
+   * The text at the head of the transcript goes on coming in from
+   * *at* ms of its entrance: it has taken the place of the bare text
+   * of its chat, which had got that far (textEntranceAt), so its
+   * reader sees one text that comes in once.
+   *
+   * @param {number} at How far the entrance had got, in ms.
+   */
+  function resumeTextEntrance(at) {
+    const text = O.querySelector(':scope > .task-panel');
+    for (const animation of text ? text.getAnimations() : [])
+      if (animation.animationName) animation.currentTime = at;
+  }
+
+  /**
+   * The transcript a tab kept is back on screen (restoreTab): its
+   * rows in view fade in, under what is seen to go (sendChatOff).
+   * None of them is there at once, whether the stylesheet brings a
+   * row of its kind in (.ev) or not (the text of a step in the full
+   * transcript).
+   */
+  function bringChatOn() {
+    for (const row of chatRowsInView()) window.KissPresence.come(row);
+  }
+
+  /**
+   * The transcript on screen changed its shape in one step since
+   * *seen* was noted (seenChatRows): its reader is shown the change
+   * as a move, not as a cut.  The frame of the change draws
+   * everything where it was, and from there, for as long and as
+   * eased as the stylesheet's slow changes are (slowTiming),
+   *   - a row that is still in the transcript glides to its new
+   *     place (a transform: the layout is final at once);
+   *   - a row that folded into the Trajectory panel fades out where
+   *     it stood, as a picture (showFoldedRows);
+   *   - a row that is new to the view fades in, the Trajectory panel
+   *     among them, whole;
+   *   - a row that has no box any more (it left the page, or the
+   *     view that the transcript took hides it) fades out where it
+   *     stood (showLeftRows).
+   *
+   * @param {Array<{el: Element, box: DOMRect}>|null} seen What
+   *   seenChatRows returned before the change.
+   */
+  function settleChatRows(seen) {
+    if (!seen) return;
+    const timing = slowTiming(O);
+    // The glides under way end here, all of them before a row is
+    // measured where the layout has it: a row that glides stretches
+    // what the transcript can scroll over, and a transcript that is
+    // scrolled into the stretch moves when the stretch goes.
+    for (const row of seen) {
+      const glide = rowGlides.get(row.el);
+      if (glide) glide.cancel();
+    }
+    const known = new Set();
+    const folded = [];
+    const left = [];
+    let glide = null;
+    for (const row of seen) {
+      known.add(row.el);
+      if (row.el.getClientRects().length) {
+        const dy = row.box.top - row.el.getBoundingClientRect().top;
+        if (Math.abs(dy) < 1) continue;
+        glide = row.el.animate(
+          [{transform: `translateY(${dy}px)`}, {transform: 'none'}],
+          timing,
+        );
+        noteGlide(row.el, glide);
+      } else if (
+        row.el.parentElement &&
+        row.el.parentElement.matches('.trajectory.collapsed > .trajectory-sub')
+      ) {
+        folded.push(row);
+      } else {
+        left.push(row);
+      }
+    }
+    if (folded.length) showFoldedRows(folded);
+    if (left.length) showLeftRows(left);
+    for (const el of chatRowsInView())
+      if (!known.has(el)) el.animate([{opacity: 0}, {opacity: 1}], timing);
+    // The sticky task prompt gives way to a control that rests half
+    // under it: where the rows rest shows when their glides end, which
+    // they do together.
+    if (glide) window.KissPresence.whenOver(glide, onChatRowsSettled);
+  }
+
+  // ---- A fold of the transcript, shown as a move ----
+  //
+  // A press on the header of a panel (a step, the Trajectory line, a
+  // line of the chat) opens the panel or folds it, and the layout is
+  // final in that step: what the panel holds is there or gone, and
+  // all that stands under it has another place.  The reader is shown
+  // the way from the one picture to the other (seenFold before the
+  // change, settleFold after it): what came fades in, what left
+  // fades out where it stood, and what stands under the panel glides
+  // to its place, off what came and over what left.
+
+  // How long the rows glide when a panel folded, in milliseconds: no
+  // longer than what the panel held takes to leave (KissPresence).
+  const FOLD_CLOSE_MS = 100;
+  // Where the pictures of what a panel held are shown while they
+  // fade (showFoldedParts): a block of no size beside the transcript,
+  // there from the start.  A node put among the children of #app has
+  // the browser style again whatever a sibling rule of the stylesheet
+  // names under #app (on a phone every button of the page); one put
+  // into this block does not, and the block's place tells where the
+  // pictures go without the page being laid out for it.
+  const foldedHome = mkEl('div', 'folded-home');
+  foldedHome.style.cssText =
+    'position:absolute;top:0;left:0;width:0;height:0;pointer-events:none';
+  if (O.parentNode) O.parentNode.insertBefore(foldedHome, O.nextSibling);
+
+  /**
+   * How long and how eased a row glides to another place, as the
+   * stylesheet has it (--dur-base, --ease): no time at all under
+   * prefers-reduced-motion.  It fills backwards (slowTiming).
+   *
+   * @param {Element} el An element of the page.
+   * @returns {{duration: number, easing: string, fill: string}} The
+   *   timing of an animation of *el* (Element.animate), in
+   *   milliseconds.
+   */
+  function glideTiming(el) {
+    const style = window.getComputedStyle(el);
+    return {
+      duration: parseFloat(style.getPropertyValue('--dur-base')) * 1000,
+      easing: style.getPropertyValue('--ease').trim(),
+      fill: 'backwards',
+    };
+  }
+
+  /**
+   * Have the row *el* of the transcript glide: it is drawn *from*
+   * pixels under its place at first and *to* pixels under it at the
+   * end, and where the layout has it after that.  A glide of the row
+   * that is under way gives way to this one.
+   *
+   * @param {Element} el The row.
+   * @param {number} from Where the glide sets out, in pixels down.
+   * @param {number} to Where it ends, in pixels down.
+   * @param {{duration: number, easing: string}} timing How long and
+   *   how eased the glide is.
+   * @returns {Animation} The glide.
+   */
+  function glideRow(el, from, to, timing) {
+    const before = rowGlides.get(el);
+    if (before) before.cancel();
+    const glide = el.animate(
+      [
+        {transform: `translateY(${from}px)`},
+        {transform: `translateY(${to}px)`},
+      ],
+      timing,
+    );
+    noteGlide(el, glide);
+    return glide;
+  }
+
+  /**
+   * What stands under *panel* in the transcript: the elements that
+   * follow it, among its siblings and then among those of each
+   * element around it out to the transcript, down to the first that
+   * starts at *bottom* or under it and, by *stood*, did so before.
+   *
+   * @param {Element} panel A panel of the transcript on screen.
+   * @param {number} bottom The lower edge of the transcript's view.
+   * @param {Map<Element, number>} stood The upper edges that
+   *   elements had when they were last noted; empty for none.
+   * @returns {Array<{el: Element, top: number}>} The elements that
+   *   have a height, each with the upper edge of its box, from the
+   *   one next to the panel on.
+   */
+  function rowsBelow(panel, bottom, stood) {
+    const rows = [];
+    for (let at = panel; at !== O; at = at.parentElement)
+      for (let el = at.nextElementSibling; el; el = el.nextElementSibling) {
+        const box = el.getBoundingClientRect();
+        if (!box.height) continue;
+        rows.push({el: el, top: box.top});
+        if (box.top >= bottom && !(stood.get(el) < bottom)) return rows;
+      }
+    return rows;
+  }
+
+  /**
+   * Whether *el* holds elements alone: no text of its own stands
+   * between them.
+   *
+   * @param {Element} el An element.
+   * @returns {boolean}
+   */
+  function holdsElementsOnly(el) {
+    for (const node of el.childNodes)
+      if (node.nodeType === 3 && node.data.trim()) return false;
+    return !!el.firstElementChild;
+  }
+
+  /**
+   * The children of *el* that show in *view*, each with its box.
+   *
+   * @param {Element} el An element of the transcript on screen.
+   * @param {DOMRect} view The transcript's view.
+   * @returns {Array<{el: Element, box: DOMRect, parts: null}>}
+   */
+  function partsInView(el, view) {
+    const parts = [];
+    for (const child of el.children) {
+      const box = child.getBoundingClientRect();
+      if (box.height && box.bottom > view.top && box.top < view.bottom)
+        parts.push({el: child, box: box, parts: null});
+    }
+    return parts;
+  }
+
+  /**
+   * Note what the reader sees of *panel* and of what stands under it,
+   * before a press on its header opens or folds it: settleFold then
+   * shows that change as a move.
+   *
+   * @param {Element} panel The panel whose header was pressed.
+   * @returns {{panel: Element, timing: {duration: number,
+   *   easing: string}, view: DOMRect, top: number,
+   *   rows: Map<Element, number>,
+   *   parts: Array<{el: Element, box: DOMRect, parts: Array|null}>
+   *   }|null} How the rows glide (glideTiming), the transcript's
+   *   view, the upper edge of the panel, the upper edges of what
+   *   stands under it (rowsBelow) and what the panel shows of what
+   *   it holds, each part with its box; of a part taller than the
+   *   view that holds elements alone, `parts` has the ones in view.
+   *   Null where nothing is to be shown: the panel is not drawn in
+   *   the transcript on screen, the page is hidden, under
+   *   prefers-reduced-motion and in a browser that animates nothing.
+   */
+  function seenFold(panel) {
+    if (typeof O.animate !== 'function' || document.hidden) return null;
+    if (!O.contains(panel) || !panel.getClientRects().length) return null;
+    const timing = glideTiming(O);
+    if (!(timing.duration > 0)) return null;
+    const view = O.getBoundingClientRect();
+    const rows = new Map();
+    for (const row of rowsBelow(panel, view.bottom, new Map()))
+      rows.set(row.el, row.top);
+    const parts = [];
+    for (const child of panel.children) {
+      if (!child.getClientRects().length) continue;
+      const box = child.getBoundingClientRect();
+      const tall = box.height > view.height && holdsElementsOnly(child);
+      parts.push({
+        el: child,
+        box: box,
+        parts: tall ? partsInView(child, view) : null,
+      });
+    }
+    return {
+      panel: panel,
+      timing: timing,
+      view: view,
+      top: panel.getBoundingClientRect().top,
+      rows: rows,
+      parts: parts,
+    };
+  }
+
+  /**
+   * A picture of *part* as its reader saw it (seenFold): a copy that
+   * nothing can reach (no id in it) and that does not arrive again
+   * (a copy of a row would play the row's animation), with the box
+   * the part had.  The copy of a part that was noted with the ones
+   * it showed (`parts`) holds pictures of those alone.
+   *
+   * @param {{el: Element, box: DOMRect, parts: Array|null}} part The
+   *   part.
+   * @param {{top: number, left: number}} origin The corner of the
+   *   box that the picture is placed in, in the window.
+   * @returns {Element} The picture.
+   */
+  function pictureOfPart(part, origin) {
+    const picture = part.el.cloneNode(!part.parts);
+    picture.removeAttribute('id');
+    for (const el of picture.querySelectorAll('[id], .ev')) {
+      el.removeAttribute('id');
+      el.style.animation = 'none';
+    }
+    picture.style.cssText =
+      'position:absolute;margin:0;animation:none;' +
+      `top:${part.box.top - origin.top}px;` +
+      `left:${part.box.left - origin.left}px;` +
+      `width:${part.box.width}px;height:${part.box.height}px`;
+    for (const child of part.parts || [])
+      picture.appendChild(pictureOfPart(child, part.box));
+    return picture;
+  }
+
+  /**
+   * Show what a panel held and folded away while it fades out, each
+   * part where it stood: pictures of the parts (pictureOfPart), each cut
+   * to what the transcript's view showed of it, in a block beside
+   * the transcript where no script that reads the transcript finds
+   * them (as showLeftRows has it).  The block has no size, stands at
+   * the upper left corner of the view (in foldedHome, from whose
+   * place it is put there) and goes when it has faded
+   * (KissPresence.remove).
+   *
+   * @param {Array<{el: Element, box: DOMRect, parts: Array|null}>}
+   *   left The parts, with the boxes they had.
+   * @param {DOMRect} view The transcript's view.
+   * @returns {Element} The block.
+   */
+  function showFoldedParts(left, view) {
+    const origin = foldedHome.getBoundingClientRect();
+    const host = mkEl('div', 'rows-left');
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText =
+      'position:absolute;width:0;height:0;pointer-events:none;' +
+      `top:${view.top - origin.top}px;left:${view.left - origin.left}px`;
+    for (const part of left) {
+      const top = Math.max(part.box.top, view.top);
+      const frame = mkEl('div');
+      frame.style.cssText =
+        'position:absolute;overflow:hidden;' +
+        `top:${top - view.top}px;left:${part.box.left - view.left}px;` +
+        `width:${part.box.width}px;` +
+        `height:${Math.min(part.box.bottom, view.bottom) - top}px`;
+      frame.appendChild(pictureOfPart(part, {top: top, left: part.box.left}));
+      host.appendChild(frame);
+    }
+    foldedHome.appendChild(host);
+    window.KissPresence.remove(host);
+    return host;
+  }
+
+  /**
+   * The rows of a fold rest where the layout has them (settleFold).
+   * What the page derives from where the transcript rests is derived
+   * again, as on a scroll: a scroll event that came while the rows
+   * glided told of rows on their way.  A row that glides to a place
+   * further up stretches what the transcript scrolls over until it
+   * is there, so a held chat that the fold left at its end was still
+   * found short of it (as in autoScrollChat, a hold seen at the end
+   * is out of date); and the task on screen was named, and the
+   * sticky task prompt placed, by where the rows were drawn.  The
+   * glides are over however they ended (KissPresence.whenOver); rows
+   * that a later fold moves anew tell of their own rest.
+   *
+   * @param {Animation} glide The last of the glides.
+   */
+  function onFoldSettled(glide) {
+    if (!forgetGlide(glide)) return;
+    if (userScrollLock) updateUserScrollLock();
+    updateVisibleTask();
+  }
+
+  /**
+   * A press on the header of a panel has opened or folded it since
+   * *seen* was noted (seenFold), and the page has put its reader
+   * where they belong: the layout is final, and the reader is shown
+   * the way to it.  The frame of the change draws everything where
+   * it was, and from there
+   *   - a row under the panel glides to its place (a transform), for
+   *     as long and as eased as the stylesheet's changes are
+   *     (glideTiming), in FOLD_CLOSE_MS when the panel folded.  The
+   *     rows glide as one block, and only as far as the view shows
+   *     their way: the rows under a panel that opens further than
+   *     the view reaches glide to the view's edge, and the ones that
+   *     come up when such a panel folds set out from that edge;
+   *   - where the page scrolled the transcript (one that got shorter
+   *     rests at its end, a chat that follows its end went there),
+   *     the rows over the panel glide to their place with the
+   *     panel's header;
+   *   - what came into the panel fades in (KissPresence.come), and
+   *     is uncovered from the header down as the rows under the
+   *     panel give way (a clip, on what came alone: the card of an
+   *     open panel is placed by its header, and the browser lays it
+   *     out again in every frame of an animation of the panel);
+   *   - what left the panel fades out where it stood, under its
+   *     header (showFoldedParts), and is covered from below as the
+   *     rows under it close in (a clip, on the block of the
+   *     pictures alone).
+   * All is measured before the first of these begins: a measure
+   * after it would lay the page out once more.
+   *
+   * @param {Object|null} seen What seenFold returned before the
+   *   change.
+   */
+  function settleFold(seen) {
+    if (!seen) return;
+    const {panel, timing, view} = seen;
+    // The moves under way end here, before a row is measured where
+    // the layout has it (settleChatRows).
+    for (const el of seen.rows.keys()) {
+      const before = rowGlides.get(el);
+      if (before) before.cancel();
+    }
+    if (panel.classList.contains('collapsed'))
+      timing.duration = Math.min(timing.duration, FOLD_CLOSE_MS);
+    // How far under its place the panel stood: the page scrolled.
+    const shift = seen.top - panel.getBoundingClientRect().top;
+    const rows = rowsBelow(panel, view.bottom, seen.rows);
+    // How far under its place each row stood (`far`).  A row that
+    // was out of view came with the one before it.
+    let room = 0;
+    let first = null;
+    for (const row of rows) {
+      const was = seen.rows.get(row.el);
+      if (was !== undefined) room = was - row.top - shift;
+      row.far = room + shift;
+      if (!first && Math.abs(row.far) >= 1) first = row;
+    }
+    // The share of the rows' way that the view shows: of the way of
+    // the first of them, from where it stood to where it stands, the
+    // part over the view's lower edge.
+    const rises = !!first && first.far > 0;
+    const share = first
+      ? Math.max(
+          0,
+          Math.min(
+            1,
+            (view.bottom - first.top - Math.min(first.far, 0)) /
+              Math.abs(first.far),
+          ),
+        )
+      : 1;
+    // The rows over the panel that go with its header.
+    const over = [];
+    if (Math.abs(shift) >= 1) {
+      const row = panel.closest('#output > *');
+      for (let el = row; el; el = el.previousElementSibling) {
+        const box = el.getBoundingClientRect();
+        if (!box.height) continue;
+        // The rows before one that was and is over the view are too.
+        if (box.bottom + Math.max(shift, 0) <= view.top) break;
+        over.push(el);
+      }
+    }
+    const shown = new Set();
+    const left = [];
+    for (const part of seen.parts) {
+      shown.add(part.el);
+      if (part.el.getClientRects().length) continue;
+      if (part.box.bottom > view.top && part.box.top < view.bottom)
+        left.push(part);
+    }
+    const came = [];
+    for (const child of panel.children)
+      if (!shown.has(child) && child.getClientRects().length)
+        came.push({el: child, bottom: child.getBoundingClientRect().bottom});
+    // The block of the pictures is measured too (showFoldedParts).
+    const pictures = left.length ? showFoldedParts(left, view) : null;
+    let glide = null;
+    for (const row of rows) {
+      // Rows that rise set out late, rows that sink end early.
+      row.from = rises ? row.far * share : row.far;
+      row.to = rises ? 0 : row.far * (1 - share);
+      // A row in the panel's own row of the transcript is carried by
+      // the glide of that row.
+      const carried = row.el.parentElement === O ? 0 : shift;
+      if (Math.abs(row.from - carried - row.to) >= 1)
+        glide = glideRow(row.el, row.from - carried, row.to, timing);
+    }
+    for (const el of over) glide = glideRow(el, shift, 0, timing);
+    // Where the rows rest shows when their glides end, which they do
+    // together (settleChatRows).
+    if (glide) window.KissPresence.whenOver(glide, onFoldSettled);
+    // The edge that uncovers and covers is the upper edge of the
+    // first row under the panel, which the panel's header sees
+    // `shift` further off at first.
+    const below = rows[0];
+    for (const part of came) {
+      window.KissPresence.come(part.el);
+      // How much of the part that row lies over at first.
+      const covered = below ? part.bottom + shift - below.top - below.from : 0;
+      if (covered >= 1)
+        part.el.animate(
+          {
+            clipPath: [
+              `inset(-999px -999px ${covered}px -999px)`,
+              `inset(-999px -999px ${part.bottom - below.top - below.to}px -999px)`,
+            ],
+          },
+          timing,
+        );
+    }
+    if (!pictures) return;
+    // The pictures go with the header, and show down to the first
+    // row under the panel, or to the view's edge.
+    const edge = below ? below.top - view.top : view.height;
+    const lead = below ? below.from : 0;
+    const rest = below ? below.to : 0;
+    pictures.animate(
+      {
+        transform: ['translateY(0px)', `translateY(${-shift}px)`],
+        clipPath: [
+          `inset(0px ${-view.width}px ${-Math.min(edge + lead, view.height)}px 0px)`,
+          `inset(0px ${-view.width}px ${-Math.min(edge + rest, view.height) - shift}px 0px)`,
+        ],
+      },
+      timing,
+    );
+  }
+
+  // ---- A card of the side panel, shown as a move ----
+  //
+  // A press on the header of a card of the side panel opens the card
+  // or folds it, and folds the card that was open; a press on a tab
+  // of a card shows another pane.  As in a fold of the transcript the
+  // layout is final in that step, and the reader is shown the way
+  // (seenSidePanel before the change, settleSidePanel after it): the
+  // headers glide to their places, what came fades in where they
+  // give way, and what left fades out where it stood.
+
+  // What left the side panel and is shown where it stood for as long
+  // as it fades (holdSidePart): {animations: Animation[], panes:
+  // Set<Element>, closed: Element[]}, the animations that show it,
+  // the panes that are held open for it and the parts that it made
+  // inert; null when nothing fades.
+  let sideHold = null;
+
+  /**
+   * What left the side panel has faded (the first of its fades has
+   * ended: all are equally long), or gives way to the next change
+   * of the panel: nothing of the fade stays on its parts, which are
+   * hidden as the page has them.  Its fades are cancelled with it,
+   * and none of them ends a later one (onSideFadeOver).
+   */
+  function endSideHold() {
+    if (!sideHold) return;
+    for (const animation of sideHold.animations) animation.cancel();
+    for (const el of sideHold.closed) el.inert = false;
+    sideHold = null;
+  }
+
+  /**
+   * A fade of a part that left the side panel is over (holdSidePart):
+   * it ran to its end, or was cancelled.  What fades with it ends
+   * with it; the fade of what ended before ends nothing.
+   *
+   * @param {Animation} fade The fade.
+   */
+  function onSideFadeOver(fade) {
+    if (sideHold && sideHold.animations.includes(fade)) endSideHold();
+  }
+
+  /**
+   * Show *el*, a part that left the side panel, where it stood while
+   * it fades out: the element itself (what it scrolled to, drew and
+   * was styled by its id included), taken out of the layout, so its
+   * room is given up at once, and inert.  Animations hold it there,
+   * over the rules that hide it, and all are cancelled once it has
+   * faded (endSideHold);
+   * they fill until then, so no frame shows the part once more.  The
+   * fade animates the opacity alone, as KissPresence.leave has it
+   * and for as long.
+   *
+   * @param {{animations: Animation[], closed: Element[]}} hold What
+   *   fades with it (sideHold).
+   * @param {Element} el The part.
+   * @param {{box: DOMRect, display: string, opacity: string}} was
+   *   How it was seen (seenSidePanel).
+   * @param {{top: number, left: number}} origin The corner that the
+   *   part is placed from (sidePartOrigin).
+   */
+  function holdSidePart(hold, el, was, origin) {
+    const stood = {
+      display: was.display,
+      position: 'absolute',
+      top: `${was.box.top - origin.top}px`,
+      left: `${was.box.left - origin.left}px`,
+      width: `${was.box.width}px`,
+      height: `${was.box.height}px`,
+      minHeight: '0px',
+      maxHeight: 'none',
+      margin: '0px',
+    };
+    hold.animations.push(el.animate([stood, stood], {fill: 'both'}));
+    const fade = el.animate(
+      {opacity: [was.opacity, 0]},
+      {duration: FOLD_CLOSE_MS, easing: 'ease-in', fill: 'both'},
+    );
+    window.KissPresence.whenOver(fade, onSideFadeOver);
+    hold.animations.push(fade);
+    if (!el.inert) {
+      el.inert = true;
+      hold.closed.push(el);
+    }
+  }
+
+  /**
+   * The corner that *el*, a part of the side panel that is out of
+   * the layout, is placed from: that of the padding box of the panel
+   * or, of a part of a card that fills the window (panelExpand.js),
+   * of the card, which a scrolled box shows further up.
+   *
+   * @param {Element} el The part.
+   * @returns {{top: number, left: number}} The corner, in the window.
+   */
+  function sidePartOrigin(el) {
+    const home = el.closest('#meta-panel > .kiss-expanded') || metaPanel;
+    const box = home.getBoundingClientRect();
+    return {
+      top: box.top + home.clientTop - home.scrollTop,
+      left: box.left + home.clientLeft - home.scrollLeft,
+    };
+  }
+
+  /**
+   * What #meta-panel lays out, in order: its children, and of a
+   * section, which has no box of its own (`display: contents`), what
+   * it holds.
+   *
+   * @param {Element} box The panel or a section of it.
+   * @param {Element[]} items What was found so far.
+   * @returns {Element[]} *items*, with what *box* lays out added.
+   */
+  function sidePanelItems(box, items) {
+    for (const child of box.children) {
+      if (child.matches('.meta-section')) sidePanelItems(child, items);
+      else items.push(child);
+    }
+    return items;
+  }
+
+  /**
+   * Note what the reader sees of the side panel, before a press
+   * opens or folds a card of it or shows another tab of one, or an
+   * answer of the machine shows the Recommendations card or changes
+   * what it holds: settleSidePanel then shows that change as a move.
+   *
+   * @param {boolean} [fadesOn] Whether what left at the change before
+   *   goes on fading where it stood: this change is no press, brings
+   *   none of it back and has nothing leave.
+   * @returns {{timing: {duration: number, easing: string},
+   *   parts: Map<Element, {box: DOMRect, display: string,
+   *   opacity: string, scrollTop: number}>}|null} How the headers
+   *   glide (glideTiming) and what the panel shows (sidePanelItems),
+   *   each part with its box, the `display` and the opacity it is
+   *   seen with and how far it is scrolled.  Null where nothing is
+   *   to be shown: the panel is not drawn, the page is hidden, under
+   *   prefers-reduced-motion and in a browser that animates nothing.
+   *   What left at the change before and still fades is gone first
+   *   (endSideHold) unless *fadesOn*: the panel is noted as the page
+   *   has it.
+   */
+  function seenSidePanel(fadesOn) {
+    if (!metaPanel || typeof metaPanel.animate !== 'function') return null;
+    if (!fadesOn) endSideHold();
+    if (document.hidden || !metaPanel.getClientRects().length) return null;
+    const timing = glideTiming(metaPanel);
+    if (!(timing.duration > 0)) return null;
+    const parts = new Map();
+    for (const el of sidePanelItems(metaPanel, [])) {
+      if (!el.getClientRects().length) continue;
+      const style = window.getComputedStyle(el);
+      parts.set(el, {
+        box: el.getBoundingClientRect(),
+        display: style.display,
+        opacity: style.opacity,
+        scrollTop: el.scrollTop,
+      });
+    }
+    return {timing: timing, parts: parts};
+  }
+
+  /**
+   * A press has opened or folded a card of the side panel, or shown
+   * another tab of one, or an answer of the machine has shown the
+   * Recommendations card or changed what it holds
+   * (settleRecommendations), since *seen* was noted (seenSidePanel): the
+   * layout is final, and the reader is shown the way to it, as
+   * settleFold shows a fold of the transcript.  The frame of the
+   * change draws everything where it was, and from there
+   *   - a part that stays (a header, a separator, the bottom strip)
+   *     glides to its place (a transform), for as long and as eased
+   *     as the stylesheet's changes are (glideTiming), in
+   *     FOLD_CLOSE_MS when nothing came;
+   *   - a part that came (a tab strip, a status line, a body) fades
+   *     in (KissPresence.come);
+   *   - a part that left fades out where it stood, out of the layout
+   *     (holdSidePart), scrolled as far as it was.
+   * What glides is drawn over what comes and leaves (a `z-index`
+   * for as long as it glides; the parts are flex items): a header
+   * never passes under the body it glides off or onto.  No part is
+   * cut to what the headers have uncovered: a clip that moves has
+   * the browser paint its part again in every frame, which a slow
+   * device shows as late frames.
+   * All is measured before the first of these begins.
+   *
+   * @param {Object|null} seen What seenSidePanel returned before the
+   *   change.
+   */
+  function settleSidePanel(seen) {
+    if (!seen) return;
+    const timing = seen.timing;
+    // The moves under way end here, before a part is measured where
+    // the layout has it (settleFold).
+    for (const el of seen.parts.keys()) {
+      const before = rowGlides.get(el);
+      if (before) before.cancel();
+    }
+    // The parts, each as it was (`was`) and where it is (`box`); one
+    // that left with the corner it is placed from (`origin`).
+    const rows = [];
+    let folds = true;
+    for (const el of sidePanelItems(metaPanel, [])) {
+      const was = seen.parts.get(el);
+      const box = el.getClientRects().length
+        ? el.getBoundingClientRect()
+        : null;
+      if (!was && !box) continue;
+      if (!was) folds = false;
+      rows.push({
+        el: el,
+        was: was,
+        box: box,
+        origin: box ? null : sidePartOrigin(el),
+      });
+    }
+    if (folds) timing.duration = Math.min(timing.duration, FOLD_CLOSE_MS);
+    const hold = {animations: [], closed: []};
+    for (const row of rows) {
+      if (!row.was) window.KissPresence.come(row.el);
+      else if (!row.box) holdSidePart(hold, row.el, row.was, row.origin);
+      else if (Math.abs(row.was.box.top - row.box.top) >= 1) {
+        glideRow(row.el, row.was.box.top - row.box.top, 0, timing);
+        row.el.animate({zIndex: [1, 1]}, timing);
+      }
+    }
+    if (!hold.animations.length) return;
+    sideHold = hold;
+    // A part that left lost what it had scrolled to with its box,
+    // and has a box again.
+    for (const row of rows)
+      if (!row.box && row.was.scrollTop) row.el.scrollTop = row.was.scrollTop;
+  }
+
+  // ---- What the Recommendations card holds, changed as a move ----
+  //
+  // A later answer of the machine changes what the card shows in its
+  // body: another row, the line that there is no task, a step button
+  // more or less.  The layout is final in that step, and as the rows
+  // of the Chats list do (settleHistoryRows) what left fades out
+  // where it stood, in a copy that is no part of the card, while what
+  // came fades in where it stays; the headers that give or take the
+  // room glide (settleSidePanel).
+
+  /**
+   * Whether *el*, a part of the body of the Recommendations card, is
+   * drawn: it has a box and is in sight (a step button with nothing
+   * to step to and a row off show keep their room out of sight).
+   *
+   * @param {Element} el The part.
+   * @returns {boolean}
+   */
+  function recommendationPartDrawn(el) {
+    return (
+      el.getClientRects().length > 0 &&
+      window.getComputedStyle(el).visibility === 'visible'
+    );
+  }
+
+  /**
+   * What the body of the Recommendations card shows: the step
+   * buttons, the line that says why there is no task (the machine's
+   * error, or that none is suggested) and the rows (the one on show
+   * and, while a step slides, the one that it replaces).
+   *
+   * @returns {Element[]} Those of them that are drawn.
+   */
+  function recommendationParts() {
+    return [
+      ...recommendationSteps,
+      recommendationsStatus,
+      recommendationsEmpty,
+      ...recommendationsList.children,
+    ].filter(recommendationPartDrawn);
+  }
+
+  /**
+   * How opaque *el*, a part that the body of the Recommendations card
+   * shows, is seen there: by its own opacity and by that of what
+   * holds it in the body.  A row comes with its list, which fades in
+   * for it (settleRecommendations).
+   *
+   * @param {Element} el The part (recommendationParts).
+   * @returns {number}
+   */
+  function recommendationOpacity(el) {
+    let opacity = 1;
+    for (let at = el; at !== recommendationsBody; at = at.parentNode)
+      opacity *= window.getComputedStyle(at).opacity;
+    return opacity;
+  }
+
+  /**
+   * How opaque the body of the Recommendations card is drawn on the
+   * page: by its own opacity and by that of all that holds it (a card
+   * that comes on show fades in with its body).
+   *
+   * @returns {number}
+   */
+  function recommendationsBodyOpacity() {
+    let opacity = 1;
+    for (
+      let at = recommendationsBody;
+      at && at.nodeType === 1;
+      at = at.parentNode
+    )
+      opacity *= window.getComputedStyle(at).opacity;
+    return opacity;
+  }
+
+  /** The least opacity at which a part that a frame draws is seen. */
+  const RECOMMENDATION_SEEN_MIN = 0.05;
+  /**
+   * How many frames in a row the page asks for while parts wait to be
+   * seen (half a second at 60 Hz, longer than a fade of the panel):
+   * what is transparent for longer stays so, and an idle page asks
+   * for no frame.
+   */
+  const RECOMMENDATION_UNSEEN_FRAMES = 30;
+  /**
+   * The parts of the body of the Recommendations card that an answer
+   * of the machine brought or changed and no frame has shown since:
+   * the reader has seen nothing of them, whatever their opacity says
+   * (a row that joins a list which is fading in has the list's).
+   */
+  const undrawnRecommendations = new Set();
+  /** How many frames are asked for still; none is under way at 0. */
+  let recommendationFramesLeft = 0;
+
+  /**
+   * A frame draws the card.  Of the parts that waited for it the
+   * reader sees those that it draws opaque enough: a card that comes
+   * on show fades in from nothing, so its first frame shows none of
+   * them, and they wait for the next.  A part that is drawn no more
+   * (recommendationPartDrawn) waits for none.
+   */
+  function onRecommendationsDrawn() {
+    const held = recommendationsBodyOpacity();
+    for (const el of undrawnRecommendations)
+      if (
+        !recommendationPartDrawn(el) ||
+        recommendationOpacity(el) * held >= RECOMMENDATION_SEEN_MIN
+      )
+        undrawnRecommendations.delete(el);
+    recommendationFramesLeft -= 1;
+    if (undrawnRecommendations.size && recommendationFramesLeft)
+      requestAnimationFrame(onRecommendationsDrawn);
+    else {
+      undrawnRecommendations.clear();
+      recommendationFramesLeft = 0;
+    }
+  }
+
+  /**
+   * *parts* of the body of the Recommendations card came or changed
+   * in this step: no frame has shown them yet, so an answer that
+   * takes them away before one does has nothing of them to show
+   * leaving (seenRecommendations).  A hidden page draws no frame:
+   * they stay unseen until it is looked at again.
+   *
+   * @param {Element[]} parts The parts (recommendationParts).
+   */
+  function noteUndrawnRecommendations(parts) {
+    if (!parts.length) return;
+    for (const el of undrawnRecommendations)
+      if (!el.isConnected) undrawnRecommendations.delete(el);
+    for (const el of parts) undrawnRecommendations.add(el);
+    const asked = recommendationFramesLeft > 0;
+    recommendationFramesLeft = RECOMMENDATION_UNSEEN_FRAMES;
+    if (!asked) requestAnimationFrame(onRecommendationsDrawn);
+  }
+
+  /**
+   * Note what the body of the Recommendations card shows, before an
+   * answer of the machine changes it: settleRecommendations then
+   * shows that change as a move.
+   *
+   * @param {Object|null} seen What seenSidePanel returned for this
+   *   change.
+   * @returns {Map<Element, {box: DOMRect, view: DOMRect,
+   *   opacity: number, copy: Element}>|null} The parts that are drawn
+   *   (recommendationParts) and that a frame has shown
+   *   (noteUndrawnRecommendations) and shows still, each with its
+   *   box, the box of what holds it (`view`: the list cuts a row that
+   *   slides, or is taller than the list may be, to its own box), the
+   *   opacity it is seen with on the page (recommendationOpacity
+   *   times recommendationsBodyOpacity: its copy, which the body
+   *   holds, is then never drawn more opaque than the part was, also
+   *   while the body fades in) and a copy of it as it is.
+   *   Null where nothing is to be shown: the panel shows no move
+   *   (*seen* is null), or the body is not drawn (the section is
+   *   hidden still) or folded (a press that folded it just before
+   *   has it fade as it was).
+   */
+  function seenRecommendations(seen) {
+    if (
+      !seen ||
+      !seen.parts.has(recommendationsBody) ||
+      recommendationsSection.classList.contains('collapsed')
+    )
+      return null;
+    const stood = new Map();
+    const held = recommendationsBodyOpacity();
+    for (const el of recommendationParts()) {
+      const opacity = recommendationOpacity(el) * held;
+      if (undrawnRecommendations.has(el) || opacity < RECOMMENDATION_SEEN_MIN)
+        continue;
+      stood.set(el, {
+        box: el.getBoundingClientRect(),
+        view: el.parentNode.getBoundingClientRect(),
+        opacity,
+        copy: el.cloneNode(true),
+      });
+    }
+    return stood;
+  }
+
+  /**
+   * Keep a part that the body of the Recommendations card shows no
+   * more drawn where it stood while it fades out: its copy, in an
+   * element of its own that is as opaque as the part was and as
+   * large as what was seen of it (showLeavingHistoryRows), out of
+   * the layout, over the body.  That element is no part of the card,
+   * whose rows are counted in its list: it is out of reach, marked
+   * `data-leaving` and has no id in it from the start, and is gone
+   * when it has faded (KissPresence.remove).  It is styled as a list
+   * of the panel is, so a row's copy reads as the row did.
+   *
+   * @param {{box: DOMRect, view: DOMRect, opacity: number,
+   *   copy: Element}} was The part as it was noted
+   *   (seenRecommendations).
+   */
+  function showLeavingRecommendation(was) {
+    const origin = sidePartOrigin(recommendationsBody);
+    const left = Math.max(was.box.left, was.view.left);
+    const top = Math.max(was.box.top, was.view.top);
+    const over = document.createElement('div');
+    over.className = 'sidebar-panel-list';
+    over.style.cssText =
+      'position:absolute;overflow:hidden;' +
+      `top:${top - origin.top}px;left:${left - origin.left}px;` +
+      `width:${Math.min(was.box.right, was.view.right) - left}px;` +
+      `height:${Math.min(was.box.bottom, was.view.bottom) - top}px;` +
+      `opacity:${was.opacity}`;
+    // The copy is as large as the part was, whatever gave the part
+    // its size.  A row is copied as it stood, not as it slid in, and
+    // is none that the card shows: inert as a row off show is, and in
+    // sight by its own style.
+    was.copy.classList.remove('recommendation-in', 'recommendation-out');
+    was.copy.inert = true;
+    Object.assign(was.copy.style, {
+      position: 'absolute',
+      boxSizing: 'border-box',
+      top: `${was.box.top - top}px`,
+      left: `${was.box.left - left}px`,
+      width: `${was.box.width}px`,
+      height: `${was.box.height}px`,
+      maxHeight: 'none',
+      margin: '0',
+      visibility: 'visible',
+    });
+    over.appendChild(was.copy);
+    recommendationsBody.appendChild(over);
+    window.KissPresence.remove(over);
+  }
+
+  /**
+   * An answer of the machine has changed what the Recommendations card
+   * holds since *stood* was noted (seenRecommendations).  The layout
+   * is final, and the reader is shown the way to it:
+   *   - a part that is drawn as it was (its element, its text, its
+   *     place and its height) is left alone;
+   *   - any other part that is drawn fades in where it is
+   *     (KissPresence.come): a row or a line that came, and one that
+   *     stays in another box.  A row comes with its list, which has
+   *     no box while it is empty and draws only the row on show;
+   *   - what was drawn and is so no more fades out where it stood
+   *     (showLeavingRecommendation).
+   * The body is noted where it is now: what it shows changes in
+   * place, so it does not glide with the headers (settleSidePanel),
+   * which would draw a taller body over the strip under it.
+   * All is measured before the first of these begins.  What came or
+   * changed is drawn by no frame yet (noteUndrawnRecommendations):
+   * every part where nothing was noted (the card came on show, or
+   * nobody is shown the way).
+   *
+   * @param {Object|null} seen What seenSidePanel returned before the
+   *   change.
+   * @param {Map<Element, Object>|null} stood What seenRecommendations
+   *   returned before the change.
+   */
+  function settleRecommendations(seen, stood) {
+    if (!stood) {
+      noteUndrawnRecommendations(recommendationParts());
+      return;
+    }
+    seen.parts.get(recommendationsBody).box =
+      recommendationsBody.getBoundingClientRect();
+    const came = [];
+    for (const el of recommendationParts()) {
+      const was = stood.get(el);
+      const box = el.getBoundingClientRect();
+      if (
+        was &&
+        was.copy.textContent === el.textContent &&
+        Math.abs(was.box.top - box.top) < 1 &&
+        Math.abs(was.box.left - box.left) < 1 &&
+        Math.abs(was.box.height - box.height) < 1
+      )
+        stood.delete(el);
+      else came.push(el);
+    }
+    noteUndrawnRecommendations(came);
+    for (const el of came)
+      window.KissPresence.come(
+        el.parentNode === recommendationsList ? recommendationsList : el,
+      );
+    for (const was of stood.values()) showLeavingRecommendation(was);
   }
 
   /**
@@ -28740,13 +33810,18 @@
     if (direction === 'prev') followChatEnd();
     const anchor = direction === 'prev' ? readerAnchor() : null;
     const anchorTop = anchor ? anchor.getBoundingClientRect().top : 0;
-    removeAdjacentLoader();
-    adjacentLoading = false;
+    // A reply at the other edge (another surface asked for it) is
+    // spliced as well, but this page's own request is still on its way.
+    if (direction === adjacentLoading) {
+      removeAdjacentLoader();
+      adjacentLoading = '';
+    }
 
     const hasTaskId = taskId !== undefined && taskId !== null && taskId !== '';
     if (!hasTaskId && !task) {
       if (direction === 'prev') noPrevTask = true;
       else noNextTask = true;
+      closeAdjacentLoaderRoom();
       restoreReaderAnchor(anchor, anchorTop);
       return;
     }
@@ -28763,6 +33838,7 @@
       if (rendered) {
         if (direction === 'prev') oldestLoadedTaskId = taskId;
         else newestLoadedTaskId = taskId;
+        closeAdjacentLoaderRoom();
         restoreReaderAnchor(anchor, anchorTop);
         return;
       }
@@ -28800,7 +33876,12 @@
       O.insertBefore(container, O.firstChild);
       if (hasTaskId) oldestLoadedTaskId = taskId;
     } else {
-      O.appendChild(container);
+      // The task takes the place of the row that told of its loading,
+      // which fades under it (removeAdjacentLoader).
+      O.insertBefore(
+        container,
+        O.querySelector(':scope > .adjacent-loader-next'),
+      );
       if (hasTaskId) newestLoadedTaskId = taskId;
       // The thread reads on below, where the "Loading next task…" row
       // was, and the page scrolled nothing: the scroll lock is derived
@@ -28859,7 +33940,16 @@
     }
   }
 
+  /**
+   * Show *suggestion* after the composer's text as its ghost text, or
+   * none where there is none.  A suggestion that arrives where none
+   * was shown fades in; one that takes the place of another is there
+   * at once, as the text that goes with the next key is gone at once.
+   *
+   * @param {string} suggestion What the daemon would write on.
+   */
   function updateGhost(suggestion) {
+    const fresh = !currentGhost;
     currentGhost = suggestion || '';
     if (!ghostOverlay || !currentGhost) {
       clearGhost();
@@ -28873,6 +33963,7 @@
       '<span class="ghost-text">' +
       esc(currentGhost) +
       '</span>';
+    if (fresh) window.KissPresence.come(ghostOverlay.lastChild);
     syncGhostScroll();
   }
 
@@ -29100,9 +34191,10 @@
   }
 
   // The custom tooltip for [data-tooltip] elements.  It opens after a
-  // 400 ms hover, or at once when the element takes keyboard focus (a
-  // hover-only tooltip is invisible to keyboard users), and closes on
-  // mouseout, focusout, scroll and Escape.
+  // 400 ms hover of a mouse, or at once when the element takes keyboard
+  // focus (a hover-only tooltip is invisible to keyboard users), and
+  // closes on mouseout, focusout, scroll and Escape.  A finger opens
+  // none (noteTooltipInput): nothing would close it again.
   const tooltipEl = document.createElement('div');
   tooltipEl.id = 'custom-tooltip';
   tooltipEl.setAttribute('role', 'tooltip');
@@ -29182,23 +34274,51 @@
     const el = e.relatedTarget;
     return el && el.closest ? el.closest('[data-tooltip]') : null;
   }
+  // usability-coverage:start
+  // Whether a focus is the keyboard's: the reader's last key came
+  // after their last press of a pointer, the rule of :focus-visible
+  // (true on a page nobody has pressed yet).
+  let focusByKey = true;
+  // Whether the pointer that last came over an element is a finger.
+  let hoverByFinger = false;
+  /**
+   * Note what the reader works the page with, for the tooltip: the
+   * focus that a press gives a control, or a script gives one after
+   * the press, opens none, and neither do the mouse events a browser
+   * makes of a finger's tap, which no `mouseout` follows.
+   *
+   * @param {Event} e A `keydown`, `pointerdown` or `pointerover`.
+   */
+  function noteTooltipInput(e) {
+    if (e.type === 'pointerover') hoverByFinger = e.pointerType === 'touch';
+    else focusByKey = e.type === 'keydown';
+  }
+  ['keydown', 'pointerdown', 'pointerover'].forEach(type =>
+    document.addEventListener(type, noteTooltipInput, {
+      capture: true,
+      passive: true,
+    }),
+  );
   document.addEventListener('mouseover', e => {
     const target = e.target.closest('[data-tooltip]');
-    if (!target || tooltipRelated(e) === target) return;
+    if (!target || hoverByFinger || tooltipRelated(e) === target) return;
     clearTimeout(tooltipTimer);
     tooltipTimer = setTimeout(() => showTooltipFor(target), 400);
   });
+  // usability-coverage:end
   document.addEventListener('mouseout', e => {
     const target = e.target.closest('[data-tooltip]');
     if (!target || tooltipRelated(e) === target) return;
     hideTooltip();
   });
+  // usability-coverage:start
   document.addEventListener('focusin', e => {
     const target = e.target.closest('[data-tooltip]');
-    if (!target) return;
+    if (!target || !focusByKey) return;
     clearTimeout(tooltipTimer);
     showTooltipFor(target);
   });
+  // usability-coverage:end
   document.addEventListener('focusout', e => {
     if (!e.target.closest('[data-tooltip]')) return;
     hideTooltip();
@@ -29327,9 +34447,15 @@
   // mergeSplitPathText() pull "HOME" out of its hljs-variable span.
   // The first alternative is a Windows drive path ("C:\Users\me\a.py"
   // or "C:/Users/me/a.py"): a daemon on Windows reports its files that
-  // way, and they must be as clickable as POSIX paths.
+  // way, and they must be as clickable as POSIX paths.  A relative
+  // path's first component is tried at one place of a run of its
+  // characters only: the run's start, or (when the lookbehind refuses
+  // the start, "Changes:+a/b") just after the run's first "+".  Every
+  // other place reaches the same end of the run, so it fails or matches
+  // as that one did, and retrying it after every "+" of a long run is
+  // quadratic.
   const _LINK_FILEPATH_RE =
-    /(?<![\w@:%/.~$-])((?:[A-Za-z]:[\\/][A-Za-z0-9_.\\/+-]*[A-Za-z0-9_+\\/-]|(?:(?:~|\.{1,2})?\/|[A-Za-z0-9_+-]+\/)[A-Za-z0-9_./+-]*[A-Za-z0-9_+/-])(?::\d+)?)/g;
+    /(?<![\w@:%/.~$-])((?:[A-Za-z]:[\\/][A-Za-z0-9_.\\/+-]*[A-Za-z0-9_+\\/-]|(?:(?:~|\.{1,2})?\/|(?:(?<!\+)|(?<=[@:%/.~$][A-Za-z0-9_-]*\+))[A-Za-z0-9_+-]+\/)[A-Za-z0-9_./+-]*[A-Za-z0-9_+/-])(?::\d+)?)/g;
   // Cheap pre-check before running _LINK_FILEPATH_RE over a text node.
   function _mayHoldPath(text) {
     return !!text && (text.indexOf('/') >= 0 || text.indexOf(':\\') >= 0);
@@ -29361,14 +34487,17 @@
    * @returns {string} The address.
    */
   function trimWebUrl(url) {
+    // How often each bracket occurs in what is left: counted once, as a
+    // rescan per trimmed closer is quadratic in a long run of them.
+    const count = {};
+    for (const ch of url) count[ch] = (count[ch] || 0) + 1;
     let end = url.length;
     while (end > 0) {
       const ch = url[end - 1];
       if (!/[.,;:!?\u2026]/.test(ch)) {
         const opener = _WEB_URL_OPENER[ch];
-        if (!opener) break;
-        const head = url.slice(0, end);
-        if (head.split(opener).length >= head.split(ch).length) break;
+        if (!opener || (count[opener] || 0) >= count[ch]) break;
+        count[ch]--;
       }
       end--;
     }
@@ -29835,6 +34964,21 @@
       checks: dropPendingPathChecksOf(owner),
       images: forgetReplayImages(owner),
     };
+  }
+
+  /**
+   * Drop the file-link spans of *root*, a subtree its transcript lost
+   * for good, from the pending registry: no reply can make them
+   * clickable, a reconnect must not ask about them again, and the
+   * registry must not keep the removed nodes alive.  The in-flight
+   * keys stay: spans still on screen may share them.
+   *
+   * @param {Element} root The removed subtree.
+   */
+  function forgetFileLinksIn(root) {
+    for (const span of root.querySelectorAll('[data-path-tab]')) {
+      _pendingFileLinkSpans.delete(span);
+    }
   }
 
   /**
@@ -30362,6 +35506,7 @@
     headerEl.addEventListener('keydown', onDisclosureHeaderKey);
     headerEl.addEventListener('click', e => {
       e.stopPropagation();
+      const seen = seenFold(panelEl);
       panelEl.classList.toggle('collapsed');
       // The panel's state is the user's choice from here on: compact
       // mode does not open again the one it folded (compactReopen).
@@ -30381,6 +35526,7 @@
       syncCompactMode();
       collapsePreview(panelEl);
       deriveIdleChatLock();
+      settleFold(seen);
     });
     addCopyButton(panelEl);
     addPanelTimestamp(panelEl, ts);
@@ -30804,31 +35950,6 @@
     }
   }
 
-  /**
-   * True while the task of *tabId* is running.
-   *
-   * The visible tab's flag is the module-level `isRunning` that
-   * setRunningState keeps in step with it; a tab that is not on screen
-   * carries the flag on itself. Reading it per tab is what lets a
-   * background transcript collapse its panels exactly like a visible
-   * one -- it used to consult the visible tab's flag and so never
-   * collapsed anything.
-   *
-   * The module flag, not the tab's own, is deliberately what the
-   * visible tab answers with: the `status running:false` handler flips
-   * the tab's flag first and only then calls setRunningState, whose
-   * flush of a pending stream-tail sweep must still see the task as
-   * running to settle its collapse debt.
-   *
-   * @param {string} tabId The tab that owns a transcript.
-   * @returns {boolean} Whether that tab's task is running.
-   */
-  function streamTabIsRunning(tabId) {
-    if (tabId === activeTabId) return isRunning;
-    const tab = getTab(tabId);
-    return !!(tab && tab.isRunning);
-  }
-
   /** How many of the newest panels a streaming transcript keeps open. */
   const STREAM_OPEN_PANELS = 2;
 
@@ -30838,14 +35959,17 @@
    * next to the one being streamed.
    *
    * @param {Element|DocumentFragment} container The transcript.
-   * @param {string} tabId The tab that owns it.
    */
-  function collapseOlderPanels(container, tabId) {
-    // Only an attached transcript is collapsed as it streams.  A
-    // background tab's fragment is collapsed once, when it is restored
-    // (see activateAdjacentTab).
+  function collapseOlderPanels(container) {
+    // Only the attached transcript, the visible tab's, is collapsed as
+    // it streams.  A background tab's fragment is collapsed once, when
+    // it is restored (see activateAdjacentTab).
     if (!container || container.nodeType !== 1) return;
-    if (!streamTabIsRunning(tabId)) return;
+    // The module flag, not the tab's own: the `status running:false`
+    // handler flips the tab's flag first and only then calls
+    // setRunningState, whose flush of a pending stream-tail sweep must
+    // still see the task as running to settle its collapse debt.
+    if (!isRunning) return;
     // A replay folds the whole transcript once, at its end
     // (collapseAllExceptResult); folding after every replayed event
     // would rebuild each older panel's preview O(events x panels) times.
@@ -30913,12 +36037,93 @@
     return final;
   }
 
-  function removeResultPanels(container) {
+  /**
+   * Take the result panels out of the transcript *container*: all of
+   * them, or with *kind* those of that class alone (`rc-continue`:
+   * the results of the sessions that handed their task on).
+   *
+   * @param {Element|DocumentFragment|null} container The transcript.
+   * @param {string} [kind] The class of the panels to take.
+   */
+  function removeResultPanels(container, kind = 'rc') {
     if (!container || !container.children) return;
     for (let i = container.children.length - 1; i >= 0; i--) {
       const child = container.children[i];
-      if (child.classList && child.classList.contains('rc')) child.remove();
+      if (child.classList && child.classList.contains(kind)) {
+        child.remove();
+        forgetFileLinksIn(child);
+      }
     }
+  }
+
+  // auroracontract-coverage:start
+  // How long a result card that arrived live wears rc-live: longer
+  // than the sheen that passes over it once (main.css), and so short
+  // that a card put back on screen later (its tab, picked again) does
+  // not shine a second time, and that the page is at rest again a
+  // second after the result came.
+  const RESULT_LIVE_MS = 1000;
+
+  /**
+   * The result card *rc* is no longer one that just arrived: the band
+   * of light that crossed it (createResultPanel) goes with the mark.
+   *
+   * @param {Element} rc A result card (createResultPanel).
+   */
+  function endResultLive(rc) {
+    rc.classList.remove('rc-live');
+    for (const sheen of rc.querySelectorAll(':scope > .rc-sheen'))
+      sheen.remove();
+  }
+
+  // How long the user's bubble that arrived live wears arriving:
+  // longer than what it says takes to rise into it (main.css), and so
+  // short that a bubble put back on screen later (its chat, picked
+  // again) does not show that a second time.
+  const BUBBLE_ARRIVAL_MS = 2000;
+
+  /**
+   * The user's bubble *panel* has just arrived: the task that starts
+   * in the chat, a message typed into the running task, the answer to
+   * its question.  It says so for BUBBLE_ARRIVAL_MS.  A bubble that a
+   * replay rebuilds has not arrived: it stands as it stays.
+   *
+   * @param {Element|null} panel The bubble (createUserTextPanel);
+   *   null when the task that starts has no text to show.
+   */
+  function bubbleArrives(panel) {
+    if (!panel || _replaying) return;
+    panel.classList.add('arriving');
+    setTimeout(endBubbleArrival, BUBBLE_ARRIVAL_MS, panel);
+  }
+
+  /**
+   * The bubble *panel* is no longer one that just arrived.
+   *
+   * @param {Element} panel A bubble (bubbleArrives).
+   */
+  function endBubbleArrival(panel) {
+    panel.classList.remove('arriving');
+  }
+  // auroracontract-coverage:end
+
+  // What the daemon's result of a task the user stopped says
+  // (server/task_runner.py, _cancel_outcome).  The daemon sends that
+  // result as a failure, and nothing else of it tells the stop: the
+  // task_stopped that ends the task comes after the card is drawn,
+  // and the replay of a stored task leaves it out.
+  const STOPPED_RESULT_TEXT = 'Task stopped by user';
+
+  /**
+   * Whether *ev* is the result of a task the user stopped.  Such a
+   * task has not failed: neither its card (createResultPanel) nor
+   * its tab (buildTabElement) says that it has.
+   *
+   * @param {object} ev A `result` event.
+   * @returns {boolean} True for the daemon's result of a Stop.
+   */
+  function isStoppedResult(ev) {
+    return ev.success === false && ev.text === STOPPED_RESULT_TEXT;
   }
 
   function createResultPanel(ev, summaryOverride, workDir, ownerTabId) {
@@ -30931,6 +36136,9 @@
     if (ev.is_continue) {
       rb += '<div class="rc-status">Status: Continue</div>';
       rawBody += 'Status: Continue\n\n';
+    } else if (isStoppedResult(ev)) {
+      rb += '<div class="rc-status rc-status-stopped">Status: Stopped</div>';
+      rawBody += 'Status: Stopped\n\n';
     } else if (ev.success === false) {
       rb += '<div class="rc-status rc-status-fail">Status: FAILED</div>';
       rawBody += 'Status: FAILED\n\n';
@@ -30957,6 +36165,19 @@
       '">' +
       rb +
       '</div>';
+    // A result that arrives live is marked too, for RESULT_LIVE_MS;
+    // one that a replay rebuilds never is.  A band of light crosses
+    // the live card once (main.css .rc-sheen).  It is an element of
+    // the card: the task may end while the card is live, and Chromium
+    // counts an animated pseudo-element of a card that glides to its
+    // new place (settleChatRows) as a layout shift, an element not.
+    // auroracontract-coverage:start
+    if (!_replaying) {
+      rc.classList.add('rc-live');
+      rc.appendChild(mkEl('span', 'rc-sheen'));
+      setTimeout(endResultLive, RESULT_LIVE_MS, rc);
+    }
+    // auroracontract-coverage:end
     // An HTML summary's source is not in dataset.rawText: the copy
     // button must copy the panel as the reader SEES it (formatted
     // text), never the raw HTML markup, so the rendered body is
@@ -31206,6 +36427,9 @@
   // is fetched (getReplayImage) once its <img> comes into view, which
   // a folded panel's or a hidden tab's never does.
   const pendingReplayImages = new Map();
+  // The token each picture asked for is awaited under: a picture is
+  // asked for once however often it is reported in view.
+  const replayImageTokens = new WeakMap();
   // Every lazy picture not shown yet (watched by the observer, or
   // asked for): forgetReplayImages drops a discarded transcript's
   // with it.  The observer would otherwise keep them -- and the
@@ -31262,8 +36486,7 @@
   function unwatchReplayImage(img) {
     lazyReplayImages.delete(img);
     if (replayImageObserver) replayImageObserver.unobserve(img);
-    for (const [token, awaited] of Array.from(pendingReplayImages))
-      if (awaited === img) pendingReplayImages.delete(token);
+    pendingReplayImages.delete(replayImageTokens.get(img));
   }
 
   /**
@@ -31278,11 +36501,10 @@
     const dropped = [];
     for (const img of Array.from(lazyReplayImages)) {
       if (img.dataset.replayOwner !== owner) continue;
+      // An awaited picture is lazy too: this drops its request.
       unwatchReplayImage(img);
       dropped.push(img);
     }
-    for (const [token, img] of Array.from(pendingReplayImages))
-      if (img.dataset.replayOwner === owner) pendingReplayImages.delete(token);
     return dropped;
   }
 
@@ -31305,8 +36527,10 @@
    * the picture *img* stands for; handleReplayImage shows it.
    */
   function requestReplayImage(img) {
+    if (pendingReplayImages.has(replayImageTokens.get(img))) return;
     const token = 'rimg-' + ++replayImageSeq;
     pendingReplayImages.set(token, img);
+    replayImageTokens.set(img, token);
     const owner = img.dataset.replayOwner || '';
     api.getReplayImage(
       onMachine(
@@ -31464,7 +36688,7 @@
   function applyLazyGap(ctx, gap, workDir, ownerTabId) {
     if (gap.of === 'tool_call') {
       streamSealPanel(ctx, gap.ts);
-      ctx.llmPanelState = mkS();
+      streamFreshPanelState(ctx);
       closeBashPanel(ctx.state, workDir, ownerTabId);
       ctx.state.lastToolCallEl = null;
     } else if (gap.of === 'result' || gap.of === 'stop') {
@@ -31857,16 +37081,20 @@
    * that produced the panel.  A picture the daemon cannot serve keeps
    * its alt text and says why in its tooltip.
    *
-   * @param {Element} root The rendered (sanitized) panel body.
+   * @param {Element|Element[]} root The rendered (sanitized) panel
+   *     body, or several views of the same markup: a file they share
+   *     is read once for all of them.
    * @param {string} workDir The owning task's work dir.
    * @param {string} ownerTabId The tab that owns the transcript.
    */
   function loadInlineImages(root, workDir, ownerTabId) {
-    if (!root || !root.querySelectorAll) return;
+    if (!root) return;
     const owner = String(ownerTabId === undefined ? activeTabId : ownerTabId);
     const machine = tabBoundMachine(owner);
     const wd = transcriptFileWorkDir(machine, workDir, owner);
-    const imgs = root.querySelectorAll('img[src]');
+    const imgs = []
+      .concat(root)
+      .flatMap(el => Array.from(el.querySelectorAll('img[src]')));
     // One request per distinct src; the images that share it.
     const bySrc = new Map();
     for (let i = 0; i < imgs.length; i++) {
@@ -32018,6 +37246,10 @@
   // by nobody since, however far a new layout of its transcript took
   // its end away.
   let chatEndTop = 0;
+  // Where the chat rested when it last heard that it was scrolled: its
+  // reader's place, from which a layout that the reader never saw is
+  // not to move them (moveRow).
+  let chatTop = 0;
 
   function distanceFromBottom(el) {
     return Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
@@ -32177,10 +37409,9 @@
     stickyTaskOpen = open;
     stickyTask.classList.toggle('sticky-task-open', open);
     stickyTaskToggle.setAttribute('aria-expanded', String(open));
-    stickyTaskToggle.setAttribute(
-      'aria-label',
-      open ? 'Show less of the task' : 'Show the whole task',
-    );
+    const next = open ? 'Show less of the task' : 'Show the whole task';
+    stickyTaskToggle.setAttribute('aria-label', next);
+    stickyTaskToggle.dataset.tooltip = next;
     stickyTaskText.scrollTop = 0;
   }
   setStickyTaskOpen(false);
@@ -32224,6 +37455,14 @@
   // null while it does not.
   let heldTaskPanel = null;
 
+  // What the folded prompt was last measured under, besides its text:
+  // the look of the page (its theme and mode, in the body's classes,
+  // and the text size), the prompt's width and the chat's box.  A
+  // prompt measured under the same is cut as it was left: measuring
+  // moves the toggle out of the bubble's row and back, which is a
+  // style update and a layout each way, at every event of a stream.
+  let stickyTaskMeasured = '';
+
   /**
    * Note `panel` as the one the sticky task prompt stands for.  It
    * does not show while it is (`task-held`, main.css): the prompt
@@ -32241,6 +37480,54 @@
     if (panel) panel.classList.add('task-held');
     else setStickyTaskOpen(false);
     heldTaskPanel = panel;
+  }
+
+  // What takes a press in a transcript: a link, a button, a header
+  // that folds its panel.
+  const PRESSABLE_SEL = 'a[href], button, summary, [role="button"]';
+
+  /**
+   * Whether *el* is drawn across the lower edge of *box*: part of it
+   * above that edge, within the box's width, and part of it below.
+   *
+   * @param {Element} el The element.
+   * @param {DOMRect} box The box.
+   * @returns {boolean}
+   */
+  function liesAcross(el, box) {
+    const at = el.getBoundingClientRect();
+    return (
+      at.top < box.bottom - 1 &&
+      at.bottom > box.bottom + 1 &&
+      at.left < box.right &&
+      at.right > box.left
+    );
+  }
+
+  /**
+   * Whether the folded prompt lies over a control of the transcript
+   * that its reader has no way to read on to: in the mobile mode,
+   * where the prompt is a line over a narrow chat, the transcript of
+   * a chat that is not running rests at the end of its scroll range
+   * and a control that takes a press (PRESSABLE_SEL) lies across the
+   * prompt's lower edge.  The prompt gives way to it
+   * (updateStickyTask).
+   *
+   * @param {DOMRect} box Where the prompt is drawn.
+   * @returns {boolean}
+   */
+  function stickyTaskCoversPress(box) {
+    const tab = getTab(activeTabId);
+    if (!isMobileRemote || stickyTaskOpen || (tab && tab.isRunning))
+      return false;
+    if (O.scrollTop < O.scrollHeight - O.clientHeight - 1) return false;
+    for (const row of chatRowsInView()) {
+      // A control across the edge is a row across it, or in one.
+      if (!liesAcross(row, box)) continue;
+      for (const el of [row, ...row.querySelectorAll(PRESSABLE_SEL)])
+        if (el.matches(PRESSABLE_SEL) && liesAcross(el, box)) return true;
+    }
+    return false;
   }
 
   /**
@@ -32262,27 +37549,45 @@
    * (`--sticky-task-cap`), and keeps its place however short the chat
    * gets and whatever starts under it: it goes when its panel shows
    * again or when another task's region covers the chat's top edge,
-   * and that task's text comes folded.
+   * and that task's text comes folded.  A prompt that covers a
+   * control its reader cannot free (stickyTaskCoversPress) gives way:
+   * it is drawn clear and takes no press (`sticky-task-away`,
+   * main.css), and its panel shows as the transcript has it.  The
+   * prompt and its panel come and leave as all of the page does
+   * (presentStickyTask).
    */
   function updateStickyTask() {
     const view = O.getBoundingClientRect();
     const top = chatRestTop();
     const at = O.scrollTop > 0 ? regionAtChatTop(top) : null;
     const panel = at && regionTaskPanel(at.region);
-    stickyTask.hidden = !panel;
+    const shown = !stickyTask.hidden;
     if (!panel) {
-      holdTaskPanel(null);
+      presentStickyTask(shown, true, null);
       return;
     }
+    // The prompt is measured as it shows.
+    stickyTask.hidden = false;
     // The reader opened the prompt on the task it showed.
     if (stickyTaskOpen && panel !== heldTaskPanel) setStickyTaskOpen(false);
     const real = panel.getBoundingClientRect();
     const text = panel.dataset.rawText;
-    if (stickyTaskText.textContent !== text) stickyTaskText.textContent = text;
+    if (stickyTaskText.textContent !== text) {
+      stickyTaskText.textContent = text;
+      stickyTaskMeasured = '';
+    }
     stickyTask.style.width = real.width + 'px';
     stickyTask.style.right = view.right - real.right + 'px';
     stickyTask.style.setProperty('--sticky-task-cap', view.height / 2 + 'px');
-    if (!stickyTaskOpen) {
+    const measured = [
+      document.body.className,
+      appearance.fontSize,
+      real.width,
+      view.width,
+      view.height,
+    ].join(' ');
+    if (!stickyTaskOpen && measured !== stickyTaskMeasured) {
+      stickyTaskMeasured = measured;
       // Whether the lines cut the text is seen at the bubble's whole
       // width: beside the toggle they would cut it sooner.  The
       // toggle leaves the bubble's row for that and stays on the
@@ -32297,15 +37602,18 @@
     }
     const height = stickyTask.offsetHeight;
     const shift = stickyTaskOpen ? 0 : Math.min(0, at.end - top - height);
-    stickyTask.hidden =
+    const hide =
       real.top >= top - 1 ||
       real.bottom > top + height - 1 ||
       shift <= -height ||
       (!stickyTaskOpen && height * 3 > view.height);
-    holdTaskPanel(stickyTask.hidden ? null : panel);
     stickyTask.style.transform = 'translateY(' + shift + 'px)';
     // What the push moved above the chat's top edge does not show.
     stickyTask.style.clipPath = 'inset(' + -shift + 'px -24px -24px -24px)';
+    const away =
+      !hide && stickyTaskCoversPress(stickyTask.getBoundingClientRect());
+    stickyTask.classList.toggle('sticky-task-away', away);
+    presentStickyTask(shown, hide, hide || away ? null : panel);
   }
 
   /**
@@ -32331,13 +37639,17 @@
   /**
    * The wheel turned over the sticky task prompt, which lies over the
    * transcript but outside its scroller: the transcript scrolls all
-   * the same.  The distance is in pixels in every browser as long as
-   * the event's `deltaMode` is not read first.  Over an open prompt
-   * the wheel is the prompt's: it scrolls the text, and the
-   * transcript stays.
+   * the same, by the wheel's distance and no further.  The browser is
+   * told to scroll nothing itself: a transcript it scrolls as a layer
+   * of its own would go the distance a second time, under the prompt.
+   * The distance is in pixels in every browser as long as the event's
+   * `deltaMode` is not read first.  Over an open prompt the wheel is
+   * the prompt's: it scrolls the text, and the transcript stays.
    */
   function onStickyTaskWheel(e) {
-    if (!stickyTaskOpen) O.scrollTop += e.deltaY;
+    if (stickyTaskOpen) return;
+    e.preventDefault();
+    O.scrollTop += e.deltaY;
   }
 
   // Where the finger that drags the sticky task prompt was last.
@@ -32353,13 +37665,177 @@
 
   stickyTaskBody.addEventListener('click', onStickyTaskClick);
   stickyTaskToggle.addEventListener('click', onStickyTaskToggle);
-  stickyTask.addEventListener('wheel', onStickyTaskWheel, {passive: true});
+  stickyTask.addEventListener('wheel', onStickyTaskWheel, {passive: false});
   stickyTask.addEventListener('touchstart', onStickyTaskTouch, {passive: true});
   stickyTask.addEventListener('touchmove', onStickyTaskTouch, {passive: true});
   // A chat of another width wraps its transcript anew.
   if (typeof ResizeObserver === 'function')
     new ResizeObserver(updateStickyTask).observe(O);
   // stickytask-coverage:end
+
+  // How far apart, in pixels, the sticky task prompt and the task
+  // panel it stands for may be drawn and still be one bubble to the
+  // eye.
+  const STICKY_TASK_NEAR = 4;
+
+  /**
+   * Whether an animation runs on *el*: it is on its way in or out.
+   *
+   * @param {Element} el An element of the page.
+   * @returns {boolean} False in a browser that animates nothing.
+   */
+  function isFading(el) {
+    return (
+      typeof el.getAnimations === 'function' && el.getAnimations().length > 0
+    );
+  }
+
+  /**
+   * Whether the sticky task prompt and *panel*, the task panel it
+   * stands for, are one bubble to the eye, so that one drawn over
+   * the other is a bubble that stays: the panel lies where the
+   * prompt does (a text that fits the prompt, in a chat that was
+   * scrolled there slowly) and neither is on its way in or out.
+   *
+   * @param {Element} panel The task panel.
+   * @returns {boolean}
+   */
+  function taskPanelUnderSticky(panel) {
+    const real = panel.getBoundingClientRect();
+    const box = stickyTask.getBoundingClientRect();
+    return (
+      Math.abs(real.top - box.top) <= STICKY_TASK_NEAR &&
+      Math.abs(real.bottom - box.bottom) <= STICKY_TASK_NEAR &&
+      !isFading(panel) &&
+      !isFading(stickyTask)
+    );
+  }
+
+  // The name of the fade of a task panel's picture (fadeTaskPanel),
+  // by which it is told from the panel's other animations.
+  const TASK_PANEL_FADE = 'task-held';
+
+  /**
+   * The fade that the picture of *panel*, a task panel, is in
+   * (fadeTaskPanel).
+   *
+   * @param {Element} panel The task panel.
+   * @returns {Animation|undefined} Undefined when none runs.
+   */
+  function taskPanelFade(panel) {
+    if (typeof panel.getAnimations !== 'function') return undefined;
+    for (const fade of panel.getAnimations())
+      if (fade.id === TASK_PANEL_FADE) return fade;
+    return undefined;
+  }
+
+  /**
+   * *panel*, a task panel, is held from now on (holdTaskPanel) or is
+   * held no more: its picture leaves or comes as all of the page
+   * does, by its opacity (100 ms out, 120 ms in), in place of being
+   * cut or drawn in one frame.  A panel that *stays* is held under a
+   * prompt that comes where the panel is drawn: it shows in full
+   * until that prompt has come, so that the bubble the two are to
+   * the eye never dims; its fade stands still for that long and ends
+   * with the prompt's (endTaskPanelStay), whenever the browser began
+   * that one.  The fade keeps the panel unclipped (`task-held`
+   * clips it, main.css) for as long as it runs; a picture that was
+   * still on its way turns around where it is.  Nothing of the fade
+   * stays on the panel after it.  The panel fades with its prompt:
+   * where that one comes and leaves at once (KissPresence: under
+   * prefers-reduced-motion, on a hidden page, in a browser that
+   * animates nothing), so does the panel.
+   *
+   * @param {Element} panel The task panel.
+   * @param {boolean} held Whether it is held from now on.
+   * @param {boolean} stays Whether a panel that is held from now on
+   *     shows in full until its prompt has come.
+   */
+  function fadeTaskPanel(panel, held, stays) {
+    let fade = taskPanelFade(panel);
+    if (!fade) {
+      if (!isFading(stickyTask)) return;
+      const gone = stays ? {clipPath: 'none'} : {clipPath: 'none', opacity: 0};
+      fade = panel.animate([{clipPath: 'none'}, gone], {
+        id: TASK_PANEL_FADE,
+        duration: held && !stays ? 100 : 120,
+        easing: 'ease-in',
+      });
+    }
+    // Out is the fade played forwards, in is it played backwards (an
+    // ease-in played backwards eases out).  It fills the side it sets
+    // out from (slowTiming), and not the side it ends at.
+    fade.playbackRate = held ? 1 : -1;
+    fade.effect.updateTiming({fill: held ? 'backwards' : 'forwards'});
+    fade.play();
+    if (!held || !stays) return;
+    // A browser gives each animation a start of its own, and a busy
+    // one starts this fade a frame or two before the prompt's: run
+    // by its own time it would end, and the panel be clipped, under
+    // a prompt that is still coming.
+    fade.pause();
+    Promise.allSettled(
+      stickyTask.getAnimations().map(coming => coming.finished),
+    ).then(endTaskPanelStay);
+  }
+
+  /**
+   * The prompt has come, or left again before it had: the panel that
+   * stayed under it for that long (fadeTaskPanel) is clipped from now
+   * on, as a held one is.  A panel whose fade has turned around or
+   * ended meanwhile is let be.
+   */
+  function endTaskPanelStay() {
+    const fade = heldTaskPanel && taskPanelFade(heldTaskPanel);
+    if (fade && fade.playState === 'paused') fade.finish();
+  }
+
+  /**
+   * Hide *prompt*, the sticky task prompt, the way the page reads it
+   * as not shown.
+   *
+   * @param {Element} prompt The prompt.
+   */
+  function hideStickyTask(prompt) {
+    prompt.hidden = true;
+  }
+
+  /**
+   * Show the sticky task prompt or hide it, with the task panel it
+   * stands for from now on (holdTaskPanel).  What scripts read of
+   * both says so at once; their pictures follow as all of the page's
+   * do: the prompt comes and leaves by its opacity, and so does the
+   * panel, the other way (fadeTaskPanel).  Where the two are one
+   * bubble to the eye (taskPanelUnderSticky) the panel does not fade,
+   * which would dim the bubble: it shows in full under the prompt
+   * for as long as the prompt comes, and at once under one that
+   * leaves.  A prompt that stays and gives way to a control fades by
+   * its own rule (`sticky-task-away`, main.css): the panel under it
+   * shows at once, uncovered as the prompt fades, and fades out under
+   * a prompt that comes back.  A prompt that stands for no panel
+   * takes no press: its picture is still there while it leaves.
+   *
+   * @param {boolean} shown Whether the prompt showed until now.
+   * @param {boolean} hide Whether it shows no more.
+   * @param {Element|null} panel The task panel it stands for from now
+   *     on, null for none.
+   */
+  function presentStickyTask(shown, hide, panel) {
+    const before = heldTaskPanel;
+    // The prompt takes the place of its panel where the panel is
+    // drawn, or the panel that of the prompt: measured before either
+    // fades.
+    const under = panel !== before && taskPanelUnderSticky(before || panel);
+    stickyTask.toggleAttribute('inert', !panel);
+    if (shown && hide) window.KissPresence.leave(stickyTask, hideStickyTask);
+    else stickyTask.hidden = hide;
+    if (!shown && !hide) window.KissPresence.come(stickyTask);
+    if (panel && panel !== before) fadeTaskPanel(panel, true, under);
+    holdTaskPanel(panel);
+    if (!before || before === panel) return;
+    if ((hide && !under) || taskPanelFade(before))
+      fadeTaskPanel(before, false, false);
+  }
 
   // A chat starts out following its end.
   resetUserScrollLock();
@@ -32454,11 +37930,14 @@
    * browser laid its transcript out anew.  An idle chat still at its
    * top (the welcome screen, a transcript that fitted its viewport)
    * stays on its top; a running chat's place is its end, wherever it
-   * is.
+   * is.  So is that of an idle chat at its top that rested off it
+   * (chatEndTop): a layout that the transcript fitted, on the way to
+   * this one, has left the chat there (onWindowResize).
    */
   function followChatEnd() {
+    if (userScrollLock) return;
     const tab = getTab(activeTabId);
-    if (!userScrollLock && ((tab && tab.isRunning) || O.scrollTop > 0))
+    if ((tab && tab.isRunning) || O.scrollTop > 0 || chatEndTop > 0)
       scrollChatToEnd();
   }
 
@@ -32473,12 +37952,15 @@
    * was held and now rests at its bottom follows its end again.  A
    * running chat is left as it is (one that follows its end is taken
    * there by its next output), and so is an idle chat at its top.
+   * The task the reader is looking at is derived anew, as after a
+   * scroll: the change may have put another task of the thread there.
    */
   function deriveIdleChatLock() {
     const tab = getTab(activeTabId);
     if (!(tab && tab.isRunning) && O.scrollTop > 0) updateUserScrollLock();
-    // What the change moved may be the start of a task.
-    updateStickyTask();
+    // What the change moved may be the start of a task (the sticky
+    // task prompt), and the task that fills the chat.
+    updateVisibleTask();
   }
 
   /**
@@ -32510,11 +37992,561 @@
    */
   function onChatResize() {
     if (!O.clientHeight) return;
+    // Keep the hint on one line, even in the narrow chat beside an open file.
+    const hint = O.clientWidth < 520 ? 'Describe the outcome...' : fullTaskHint;
+    if (hint !== taskHint) {
+      taskHint = hint;
+      if (!document.body.classList.contains('ask-answering'))
+        inp.placeholder = hint;
+    }
     if (userScrollLock) updateUserScrollLock();
     else followChatEnd();
   }
-  if (typeof ResizeObserver === 'function')
-    new ResizeObserver(onChatResize).observe(O);
+  if (typeof ResizeObserver === 'function') {
+    const chatResize = new ResizeObserver(onChatResize);
+    chatResize.observe(O);
+    // Before layoutPanes sizes the side panes, a wider window can
+    // briefly unwrap the text and clamp the scroll offset. Watch the
+    // grid too: the chat itself can end up exactly as wide as before.
+    chatResize.observe(document.getElementById('app'));
+  }
+
+  // The rows of the chat column that take the room of what is open in
+  // them (chat.html), each with the side of it that faces the
+  // transcript: the panels at the top of the pane and the settings
+  // stand over the transcript, the panels right above the composer
+  // under it.  A row is as tall as what is open in it, so when a panel
+  // opens, closes or is filled, the transcript beside the row moves.
+  // The composer is a row too: it changes its shape with its fold and
+  // with what the chat's place shows (onComposerLook).  A composer
+  // that only changes its height keeps its foot, the row of buttons,
+  // where it is.
+  const flowRows = new Map();
+  for (const [id, side] of [
+    ['chat-panels', 'Bottom'],
+    ['settings-panel', 'Bottom'],
+    ['composer-panels', 'Top'],
+    ['input-area', 'Top'],
+  ]) {
+    const row = document.getElementById(id);
+    if (row) flowRows.set(row, side);
+  }
+  // How tall the box of each row is: as it was last drawn
+  // (noteRowHeights), or as moveRow left it.
+  const rowHeights = new Map();
+  // The rows on their way to a new height (moveRow): the animation
+  // that takes each there, the heights it starts and ends at (`from`,
+  // `to`), the height of the row's box while it runs (`box`), and,
+  // if the rows of the welcome page are held meanwhile, the parts of
+  // that page that went with the room (`held`: holdWelcomeRows).
+  const rowSettles = new Map();
+  // The panels that were drawn when their row last settled.
+  const drawnPanels = new WeakSet();
+  // The rows whose panel filled the window when they last settled.
+  const expandedRows = new WeakSet();
+
+  /**
+   * The rows were laid out for a frame: note how tall each is drawn,
+   * and which of its panels are.
+   */
+  function noteRowHeights(entries) {
+    for (const entry of entries) {
+      rowHeights.set(entry.target, entry.borderBoxSize[0].blockSize);
+      for (const panel of rowPanels(entry.target))
+        if (panelDrawn(panel)) drawnPanels.add(panel);
+    }
+  }
+
+  /**
+   * The panels that open in *row*: the children of a row that holds
+   * panels (#chat-panels, #composer-panels), or the row itself (the
+   * settings, the composer and the strip are rows of their own).
+   */
+  function rowPanels(row) {
+    return row.id.endsWith('-panels') ? Array.from(row.children) : [row];
+  }
+
+  /**
+   * Whether *panel* is drawn: its box has a height.  Of the composer
+   * the box around its text field tells: a composer that is folded
+   * away on a phone keeps the room a home indicator takes.
+   */
+  function panelDrawn(panel) {
+    const box = panel === inputAreaEl ? inputContainer : panel;
+    return box.getBoundingClientRect().height > 0;
+  }
+
+  /**
+   * The panels of *row* that were drawn when the row last settled and
+   * are not any more: they closed since.  The ones drawn now are noted
+   * for the next time.
+   */
+  function closedPanels(row) {
+    const closed = [];
+    for (const panel of rowPanels(row)) {
+      if (panelDrawn(panel)) drawnPanels.add(panel);
+      else if (drawnPanels.delete(panel)) closed.push(panel);
+    }
+    return closed;
+  }
+
+  /**
+   * How tall the reader sees *row* now: as tall as its box was last
+   * drawn and, while it settles, less or more by the margin that the
+   * settling gives that box (rowFrame), as far as it has got.  The
+   * box of a row that settles is the one it set out with, but for
+   * the composer's: the row of its text field closes and opens in
+   * steps of its own meanwhile (main.css #input-wrap).
+   */
+  function seenRowHeight(row) {
+    const drawn = rowHeights.get(row) || 0;
+    const settle = rowSettles.get(row);
+    if (!settle) return drawn;
+    const progress = settle.animation.effect.getComputedTiming().progress;
+    const room =
+      settle.from +
+      (settle.to - settle.from) * (progress === null ? 1 : progress);
+    return drawn + room - settle.box;
+  }
+
+  /**
+   * One end of the animation that takes a row to a new height
+   * (moveRow).  While it runs the row's box is at most *box* pixels
+   * tall, however much room the column would give it; of that box,
+   * *height* pixels are given room and are seen: a margin on the side
+   * of the transcript takes the rest of the room back (or keeps room
+   * that the box no longer fills), and a clip hides the part that has
+   * none.  The composer alone has no such cap (main.css lifts it):
+   * it is never squeezed, and the row of its text field opens in
+   * steps of its own while the composer settles.  A row that slides
+   * whole out of the floor of the window, or into it, takes its room
+   * from the transcript all the same, and is drawn that much lower:
+   * its box stays where the row will stand, and what moves the row
+   * is no layout (the browser counts a box that a layout moves, frame
+   * by frame, as a shift of the page).
+   *
+   * @param {string} side 'Top' or 'Bottom': the row's side that faces
+   *     the transcript; 'Floor' for a row that slides whole.
+   * @param {number} box The height of the row's box.
+   * @param {number} height The height the row is seen at.
+   * @returns {Object} The keyframe.
+   */
+  function rowFrame(side, box, height) {
+    const hidden = Math.max(0, box - height);
+    if (side === 'Floor')
+      return {
+        maxHeight: box + 'px',
+        marginTop: height - box + 'px',
+        translate: `0 ${box - height}px`,
+        clipPath: `inset(0 0 ${hidden}px 0)`,
+      };
+    return {
+      maxHeight: box + 'px',
+      ['margin' + side]: height - box + 'px',
+      clipPath:
+        side === 'Top'
+          ? `inset(${hidden}px 0 0 0)`
+          : `inset(0 0 ${hidden}px 0)`,
+    };
+  }
+
+  /**
+   * Close *panel* off while it is seen leaving its row (moveRow), or
+   * open it again (endRowSettle): nothing of a panel that leaves can
+   * be reached, by a press, the focus, a key or a screen reader.  Of
+   * the composer the button that folded it away stays in reach, and
+   * a press on it brings the composer back: what is closed off there
+   * is all the rest, the siblings of that button and of every box
+   * around it (a composer that does not hold the button is closed
+   * off whole).
+   *
+   * @param {Element} panel A panel of a row (rowPanels).
+   * @param {boolean} inert Whether it is closed off.
+   */
+  function setLeavingInert(panel, inert) {
+    if (panel !== inputAreaEl || !panel.contains(inputDrawerBtn)) {
+      panel.inert = inert;
+      return;
+    }
+    for (let kept = inputDrawerBtn; kept !== panel; kept = kept.parentElement)
+      for (const sibling of kept.parentElement.children)
+        if (sibling !== kept) sibling.inert = inert;
+  }
+
+  /**
+   * End the settling of *row*, if one is under way: the row has the
+   * room of what is open in it, the panels that were still drawn
+   * while they left it are gone, and a welcome page whose rows were
+   * held (holdWelcomeRows) lays them out by its box again.  A part
+   * that went with the room is the layout's again: where a row that
+   * turns round lets the page into a box with room for it, the part
+   * comes back from the opacity it is seen at.  A part that has
+   * faded out has nothing to come back from: a fade begun on it now
+   * would run unseen, and the part would be first seen again as
+   * opaque as that fade had got.
+   */
+  function endRowSettle(row) {
+    const settle = rowSettles.get(row);
+    if (!settle) return;
+    rowSettles.delete(row);
+    settle.animation.cancel();
+    if (settle.held) {
+      welcome.style.gridTemplateRows = '';
+      welcome.style.alignContent = '';
+      for (const part of settle.held) {
+        part.style.display = '';
+        part.style.height = '';
+        part.style.maxHeight = '';
+        if (part.getAnimations().length) window.KissPresence.come(part);
+      }
+    }
+    for (const panel of rowPanels(row)) {
+      if (!('leaving' in panel.dataset)) continue;
+      delete panel.dataset.leaving;
+      setLeavingInert(panel, false);
+      // It was drawn until now: a row that settles anew before the
+      // panel is gone goes on closing over it (closedPanels).
+      drawnPanels.add(panel);
+    }
+    // What was just written to the row is not news of it.
+    rowWatch.takeRecords();
+  }
+
+  /**
+   * The boxes of the parts of the welcome *page* (its children) as
+   * they are laid out now, and after them the page's own.
+   */
+  function welcomeBoxes(page) {
+    return [...page.children, page].map(el => el.getBoundingClientRect());
+  }
+
+  /**
+   * A row gives up room to a transcript that shows the welcome *page*,
+   * or takes room from it; the page's box is as high as the
+   * transcript.  By that height the page has a logo and a supporting
+   * line or has none (main.css #welcome): a box that grows into the room in
+   * steps, or shrinks out of it, gets or loses such a part whole in
+   * one frame, and lays its block out around that in that frame.  So
+   * a page that gets or loses a part with the room is laid out for
+   * the room it ends with from the first step on: its rows are held
+   * as high as they end (*rows*) and at its foot, which the row over
+   * it leaves where it is, and the transcript uncovers or covers
+   * them as it goes.  What a box that is still taller has more goes
+   * to the room over the block (the second row) and the room under
+   * it (the last): the room under it gets the share by which the
+   * block stood higher than it ends, so the block goes down as the
+   * box shrinks, in the row's own time and with no row switched off
+   * half way, and what heads the page (the Task Info line) stays
+   * under the row that opens.  A part that came fades in where it
+   * stays.  A part that went is hidden at once and fades out
+   * (KissPresence.leave) in the box it stood in, which its own
+   * height keeps for it until the rows are let go.  Each part that
+   * stood glides from where it stood to where the held rows have it
+   * (KissPresence: at once where motion is unwanted and in a hidden
+   * page).  The rows are let go when the row has settled
+   * (endRowSettle).  A page that keeps its parts follows the row,
+   * and so does one whose foot moves (the row is under it).
+   *
+   * The row's animation is at its first frame (moveRow): the page is
+   * laid out as it stood.
+   *
+   * @param {Element} page The welcome page.
+   * @param {string} rows The heights of its rows with the room.
+   * @param {Array<DOMRect>} places Its boxes with the room
+   *     (welcomeBoxes).
+   * @param {boolean} turned The row turned round on a way for which
+   *     the page's rows were held (settleRow): its parts set out
+   *     anew from where they are seen.  The rows are held whether a
+   *     part comes or goes or none does, and the block stands where
+   *     it ends from the first step on: the parts glide there, and
+   *     no layout that follows the row moves them under that glide
+   *     and past their places.
+   * @returns {?Array<Element>} The parts that went, if the page's
+   *     rows are held; else null.
+   */
+  function holdWelcomeRows(page, rows, places, turned) {
+    const parts = Array.from(page.children);
+    const stood = welcomeBoxes(page);
+    const came = parts.map(
+      (part, at) => places[at].height > 0 && !stood[at].height,
+    );
+    const went = parts.filter(
+      (part, at) => stood[at].height > 0 && !places[at].height,
+    );
+    const room = places[parts.length];
+    const foot = Math.abs(room.bottom - stood[parts.length].bottom);
+    if (!(came.includes(true) || went.length || turned) || foot >= 1)
+      return null;
+    for (const part of went) {
+      window.KissPresence.leave(part, hideByStyle);
+      part.style.height = stood[parts.indexOf(part)].height + 'px';
+      part.style.maxHeight = 'none';
+    }
+    // How far the parts that stay go down, the least of them, as a
+    // share of what the box is taller by than it ends.
+    const taller = stood[parts.length].height - room.height;
+    const ways = parts
+      .map((part, at) => places[at].top - stood[at].top)
+      .filter((way, at) => stood[at].height > 0 && places[at].height > 0);
+    const share =
+      !turned && taller > 0 && ways.length
+        ? Math.max(0, Math.min(...ways)) / taller
+        : 0;
+    const more = `(100% - ${room.height}px) * ${share}`;
+    const heights = rows.split(' ');
+    const over = parseFloat(heights[1]);
+    const last = heights.length - 1;
+    heights[1] = `max(${over}px, calc(100% - ${room.height - over}px - ${more}))`;
+    heights[last] = `calc(${heights[last]} + ${more})`;
+    page.style.gridTemplateRows = heights.join(' ');
+    if (taller < 0) page.style.alignContent = 'end';
+    const held = welcomeBoxes(page);
+    parts.forEach((part, at) => {
+      if (came[at]) window.KissPresence.come(part);
+      else window.KissPresence.slide(part, stood[at].top - held[at].top);
+    });
+    return went;
+  }
+
+  /**
+   * Take *row* from the height it is seen at to the height of what is
+   * open in it now, in steps the eye can follow, instead of pushing
+   * the transcript there in one frame.  The row's box has its new
+   * height at once; what is animated is the room it is given
+   * (rowFrame), for as long and as eased as the stylesheet's slow
+   * changes are (slowTiming: no time at all under
+   * prefers-reduced-motion, and the row is there at once).  A panel
+   * that closed stays drawn while the room closes over it, marked
+   * `data-leaving` for the stylesheet (main.css) and inert, so that
+   * nothing of it can be reached.  A panel that fills the window
+   * (.kiss-expanded) is not in its row: the row is not animated
+   * under it, and is there at once when the panel goes back into it
+   * (the row was not seen as tall as the window, and a room that
+   * closed from there would squeeze the panel and the transcript
+   * meanwhile).  The row of the composer's text field has no part in
+   * this: where the composer keeps its row of buttons it closes and
+   * opens in steps of its own, as long and as eased (main.css
+   * #input-wrap), and the composer is measured here as that row
+   * stands when its look changes.
+   *
+   * The row is measured in a layout the reader never sees: the row at
+   * its new height, the transcript taller or shorter by the
+   * difference.  The browser scrolls a transcript that grew in it
+   * back as far as its new end; once the animation gives the
+   * transcript its old box again, its reader is put back where their
+   * last scroll left them (chatTop), and one who follows the end at
+   * the end.  A welcome page that gets a part with the room the row
+   * gives up, or loses one with the room the row takes, is laid out
+   * for the room it ends with from the first step on, and its parts
+   * glide (holdWelcomeRows).
+   *
+   * @param {Element} row The row (a key of flowRows), with no
+   *     settling under way.
+   * @param {number} from The height the row is seen at.
+   * @param {boolean} turned The row turned round on a way for which
+   *     the rows of the welcome page were held (settleRow).
+   */
+  function moveRow(row, from, turned) {
+    // A composer that comes or goes whole (a phone folds it away)
+    // slides out of the floor or into it: its box leaves the window.
+    const whole =
+      row === inputAreaEl && !(drawnPanels.has(row) && panelDrawn(row));
+    const closed = closedPanels(row);
+    const to = row.getBoundingClientRect().height;
+    rowHeights.set(row, to);
+    const timing = slowTiming(row);
+    const expanded =
+      row.matches('.kiss-expanded') ||
+      row.querySelector(':scope > .kiss-expanded');
+    const back = expandedRows.delete(row);
+    if (expanded) expandedRows.add(row);
+    if (Math.abs(to - from) < 1 || !(timing.duration > 0) || expanded || back)
+      return;
+    const scrolledBack = distanceFromBottom(O) < 1 && O.scrollTop < chatTop;
+    // The welcome page with the room that the row leaves it, before
+    // the panels that leave the row are drawn in it again.
+    const page = shownWelcome();
+    const rows = page && window.getComputedStyle(page).gridTemplateRows;
+    const places = page && welcomeBoxes(page);
+    for (const panel of closed) {
+      panel.dataset.leaving = '';
+      setLeavingInert(panel, true);
+    }
+    const box = closed.length ? row.getBoundingClientRect().height : to;
+    // The box that is drawn while the row settles (seenRowHeight).
+    rowHeights.set(row, box);
+    const side = whole ? 'Floor' : flowRows.get(row);
+    const animation = row.animate(
+      [rowFrame(side, box, from), rowFrame(side, box, to)],
+      timing,
+    );
+    window.KissPresence.whenOver(animation, onRowSettled);
+    rowSettles.set(row, {
+      animation: animation,
+      from: from,
+      to: to,
+      box: box,
+      held: page && holdWelcomeRows(page, rows, places, turned),
+    });
+    rowWatch.takeRecords();
+    if (scrolledBack) O.scrollTop = chatTop;
+    followChatEnd();
+  }
+
+  /**
+   * The animation of a row is over (moveRow): it ran to its end, or
+   * somebody cancelled it, and then the row is seen as arrived
+   * (seenRowHeight) and what was leaving it is let go all the same.
+   * What is open in the row may have grown while it ran (a list that
+   * the daemon answered with): the row goes on from where it is
+   * seen.  The composer, whose box shrank or grew by itself
+   * meanwhile (the row of its text field: main.css #input-wrap), is
+   * seen where it is already.  The animation of a settling that was
+   * ended before (endRowSettle cancels it) is none of this row's any
+   * more.
+   *
+   * @param {Animation} animation The animation.
+   */
+  function onRowSettled(animation) {
+    const row = animation.effect.target;
+    const settle = rowSettles.get(row);
+    if (!settle || settle.animation !== animation) return;
+    const seen = seenRowHeight(row);
+    endRowSettle(row);
+    moveRow(row, seen, false);
+  }
+
+  /**
+   * Something changed in *row*: if it is to be taller or shorter than
+   * the reader sees it, it gets there in steps (moveRow).  A row that
+   * is on its way and still fills the box it had when it set out is
+   * left alone until it arrives (onRowSettled); one that no longer
+   * does goes on from where it is seen, without the panels that were
+   * leaving it.  A welcome page whose rows were held for the room
+   * the row was on its way to (holdWelcomeRows) is let go on that
+   * way, and is laid out by its box again: each part of it that is
+   * drawn there sets out anew from where it was seen
+   * (KissPresence.slide, which takes the rest of the slide it was on
+   * into account), instead of ending that slide over a layout it was
+   * not made for; a part that was not seen (it went with the room,
+   * and has faded) has no place to set out from.
+   *
+   * @param {Element} row The row (a key of flowRows).
+   * @param {boolean} again A panel that was leaving the row has
+   *     changed since: it may be open again.
+   */
+  function settleRow(row, again) {
+    const settle = rowSettles.get(row);
+    const filled =
+      settle && Math.abs(row.getBoundingClientRect().height - settle.box) < 1;
+    if (filled && !again) return;
+    const seen = seenRowHeight(row);
+    let stood = [];
+    if (settle && settle.held) {
+      // The row's box is as tall as what is open in it now, and the
+      // room its animation gives it was made for the box it set out
+      // with (a row that is hidden has no room at all): the
+      // transcript makes up for the difference while the page is
+      // read, so that it is laid out as it was last drawn.
+      const short = row.getClientRects().length
+        ? settle.box - row.getBoundingClientRect().height
+        : seen;
+      O.style.marginTop = short + 'px';
+      stood = welcomeBoxes(welcome);
+      O.style.marginTop = '';
+    }
+    endRowSettle(row);
+    moveRow(row, seen, stood.length > 0);
+    const places = stood.length ? welcomeBoxes(welcome) : [];
+    for (let at = 0; at < places.length - 1; at++)
+      if (places[at].height > 0 && stood[at].height > 0)
+        window.KissPresence.slide(
+          welcome.children[at],
+          stood[at].top - places[at].top,
+        );
+  }
+
+  /** The row of the chat column that *node* is in, if it is in one. */
+  function rowOf(node) {
+    for (const row of flowRows.keys()) if (row.contains(node)) return row;
+    return null;
+  }
+
+  /**
+   * Something changed in the rows of the chat column (the records of
+   * rowWatch): each row that changed settles.
+   */
+  function onRowsChanged(records) {
+    const changed = new Map();
+    for (const record of records) {
+      const row = rowOf(record.target);
+      if (!row) continue;
+      const again =
+        record.type === 'attributes' && 'leaving' in record.target.dataset;
+      changed.set(row, changed.get(row) || again);
+    }
+    for (const [row, again] of changed) settleRow(row, again);
+  }
+
+  // Whatever changes a row (a panel's class, its `hidden`, its style,
+  // its content, a panel that joins or leaves) is heard before the
+  // next frame is drawn.
+  const rowWatch = new MutationObserver(onRowsChanged);
+
+  /**
+   * The composer was folded or unfolded (the classes of #input-area),
+   * or what the chat's place shows changed (the classes of the body):
+   * the composer settles.  One that was leaving goes on from where it
+   * is seen, and one that was never drawn has nowhere to come from.
+   *
+   * @param {Array<MutationRecord>} records The records of lookWatch.
+   */
+  function onComposerLook(records) {
+    if (!records.some(composerLooksAnew)) return;
+    if (rowHeights.has(inputAreaEl))
+      settleRow(inputAreaEl, 'leaving' in inputAreaEl.dataset);
+  }
+
+  /**
+   * Whether *record* (of lookWatch) tells of a change that gives the
+   * composer another shape: any change of its own classes, and of the
+   * body's the coming or going of `content-tab-open`.  The body's
+   * other classes (a task that runs, the theme, the layout a window
+   * of another width gets) leave the composer as it is or change it
+   * at once.
+   */
+  function composerLooksAnew(record) {
+    if (record.target === inputAreaEl) return true;
+    const had = (record.oldValue || '')
+      .split(/\s+/)
+      .includes('content-tab-open');
+    return had !== record.target.classList.contains('content-tab-open');
+  }
+
+  if (typeof ResizeObserver === 'function') {
+    const rowSizes = new ResizeObserver(noteRowHeights);
+    // What is typed into the composer changes its height at once: of
+    // this row only a change of shape is heard.
+    const lookWatch = new MutationObserver(onComposerLook);
+    for (const row of flowRows.keys()) {
+      rowSizes.observe(row);
+      if (row === inputAreaEl) {
+        lookWatch.observe(row, {attributes: true, attributeFilter: ['class']});
+        continue;
+      }
+      rowWatch.observe(row, {
+        attributes: true,
+        characterData: true,
+        childList: true,
+        subtree: true,
+      });
+    }
+    lookWatch.observe(document.body, {
+      attributes: true,
+      attributeFilter: ['class'],
+      attributeOldValue: true,
+    });
+  }
 
   /**
    * A picture of the transcript on screen has loaded, or has failed to
@@ -32532,6 +38564,282 @@
   // picture.  A hidden tab's transcript is not under O.
   O.addEventListener('load', onChatPictureSized, true);
   O.addEventListener('error', onChatPictureSized, true);
+
+  /**
+   * Whether a reader sees what the stream brings to *el* come: *el*
+   * is in the transcript on screen, which is written live (a replay
+   * draws all it holds in one go) and read in full (compact mode
+   * brings its own lines, compactLinesCome) by a reader at its end.
+   * What comes there fades in (streamCome).  One who scrolled up has
+   * the end of the transcript under the window: nothing that is
+   * added there is seen coming, and nothing is done for it.
+   *
+   * @param {Element} el A panel of a transcript, or a part of one.
+   * @returns {boolean} Whether what comes to *el* fades in.
+   */
+  function streamComes(el) {
+    return !_replaying && !compactMode && !userScrollLock && O.contains(el);
+  }
+
+  // What the stream brings fades in as all that comes to the page
+  // does (KissPresence): from nothing, STREAM_FADE_MS long, easing
+  // out.  Its animation then stays at its end, STREAM_HELD_MS in all.
+  // The browser lays an element out again when an animation of its
+  // opacity has ended: at the start of the next frame, for whatever
+  // reads a size first.  The stream's sweep reads its sizes just
+  // there, counting on a page that is laid out (onStreamTailLaidOut).
+  // So a fade of the stream does not end by itself while the stream
+  // runs: the sweep ends it when it has read (endStreamFades), and
+  // the frame that is drawn then lays the element out with all the
+  // rest.  The time of the animation is eased, not its keyframe
+  // alone: all of the fade is in the first part of it, and nothing
+  // moves in the rest, which costs the browser no work per frame
+  // (keyframes that hold a value have it recalculate the style of
+  // the element in every frame).  The fades under way are in
+  // `streamFades`.
+  const STREAM_FADE_MS = 120;
+  const STREAM_HELD_MS = 1000;
+  const STREAM_FADE = {
+    duration: STREAM_HELD_MS,
+    easing: `linear(0, 1 ${(100 * STREAM_FADE_MS) / STREAM_HELD_MS}%, 1)`,
+    fill: 'backwards',
+  };
+  const streamFades = [];
+
+  /**
+   * *el* is what the stream just brought to a reader who sees it come
+   * (streamComes): it fades in, up to the opacity that is its own.
+   * Nothing fades where KissPresence fades nothing (in a browser
+   * that cannot animate, on a hidden page and where motion is
+   * unwanted), nor in a browser that does not know the easing of
+   * STREAM_FADE: what comes is there at once.
+   *
+   * @param {Element} el The element, in the document.
+   */
+  function streamCome(el) {
+    if (
+      typeof el.animate !== 'function' ||
+      document.hidden ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
+      !window.CSS.supports('animation-timing-function', STREAM_FADE.easing)
+    ) {
+      return;
+    }
+    const fade = el.animate(
+      {offset: 0, opacity: 0, easing: 'ease-out'},
+      STREAM_FADE,
+    );
+    fade.onfinish = onStreamFadeOver;
+    streamFades.push(fade);
+  }
+
+  /**
+   * *el* has just taken the place of *before* in a message that is
+   * being written: the eye sees one thing that stays, and *el* goes
+   * on with the fade *before* was coming with.
+   *
+   * @param {Element} el The element that came.
+   * @param {Element} before The element whose place it took.
+   */
+  function streamFollows(el, before) {
+    for (const fade of streamFades) {
+      if (fade.effect.target === before) fade.effect.target = el;
+    }
+  }
+
+  /**
+   * A fade of the stream has run out, with no sweep to end it: the
+   * stream stood still meanwhile.
+   *
+   * @param {AnimationPlaybackEvent} event The end of the animation.
+   */
+  function onStreamFadeOver(event) {
+    streamFades.splice(streamFades.indexOf(event.target), 1);
+  }
+
+  /**
+   * The stream's sweep has read its sizes: the fades that have shown
+   * their elements come end here, and nothing of them stays.
+   */
+  function endStreamFades() {
+    for (let i = streamFades.length - 1; i >= 0; i--) {
+      const fade = streamFades[i];
+      if (fade.currentTime >= STREAM_FADE_MS) {
+        fade.onfinish = null;
+        fade.cancel();
+        streamFades.splice(i, 1);
+      }
+    }
+  }
+
+  // A table that is being written is laid out anew with every row: a
+  // cell longer than those over it makes its column wider and pushes
+  // the columns after it to the right, headings and all.  Their place
+  // is theirs at once; their picture sets out from where it stood and
+  // glides there (glideStreamedColumns), STREAM_GLIDE_PX px a second:
+  // under 2px a frame where 60 are drawn a second.  A cell that
+  // glides is painted on the table's ground, so that it covers what
+  // the wider column holds where the cell still stands, and uncovers
+  // it as it goes: a way that would take longer than STREAM_GLIDE_MS
+  // is gone faster, so that nothing is covered for longer, in a
+  // message that has ended least of all.
+  const STREAM_GLIDE_PX = 100;
+  const STREAM_GLIDE_MS = 300;
+  // table -> {lefts, glides}: where each of its columns begins (the
+  // widths of the headings before it, added up: the browser tells
+  // those to a part of a px, whatever glides) as last drawn, and by
+  // column the glide that runs on its cells ({from, keyframes,
+  // timing, animations}; `from`: how far beside its place the column
+  // set out, px to the left as a negative number; `animations`: cell
+  // -> its animation), null where none does.
+  const streamColumns = new WeakMap();
+
+  /**
+   * The tables among *nodes*, blocks of a message that is being
+   * written, and those inside them: a table of a list item or of a
+   * quote.
+   *
+   * @param {Array<Node>} nodes The blocks, and the text between them.
+   * @returns {Array<Element>} The tables.
+   */
+  function streamedTables(nodes) {
+    const tables = [];
+    for (const node of nodes) {
+      if (node.nodeName === 'TABLE') tables.push(node);
+      else if (node.nodeType === 1)
+        tables.push(...node.querySelectorAll('table'));
+    }
+    return tables;
+  }
+
+  /**
+   * How far beside its place the column of *glide* is drawn now, in
+   * px (to the left: negative): 0 where no glide runs.
+   *
+   * @param {object|null|undefined} glide The glide of a column.
+   * @returns {number} The rest of its way.
+   */
+  function streamGlideRest(glide) {
+    if (!glide) return 0;
+    // No progress: the glide is over.
+    const first = glide.animations.values().next().value;
+    const progress = first.effect.getComputedTiming().progress;
+    return progress === null ? 0 : glide.from * (1 - progress);
+  }
+
+  /** The glide of a cell is over (glideStreamedColumn): it kept nothing. */
+  function onStreamGlideOver() {}
+
+  /**
+   * The cells of column *at* of *table* that are not on the way yet
+   * go with *glide*, the glide of their column, where its other
+   * cells are: every cell is given the time the glide began at
+   * (left to the browser, a glide begins with the frame after the
+   * one it was made in, and a cell that joined before that frame
+   * would begin a frame late).  A row of a table written as HTML may
+   * be shorter than its first one.  The glides are told to the page
+   * (KissPresence.whenOver): they end when it stops showing motion,
+   * also those of a chat that is off screen.
+   *
+   * @param {HTMLTableElement} table The table, laid out.
+   * @param {number} at The column.
+   * @param {object} glide The glide of the column.
+   */
+  function joinStreamedGlide(table, at, glide) {
+    for (const row of table.rows) {
+      const cell = row.cells[at];
+      if (!cell || glide.animations.has(cell)) continue;
+      const animation = cell.animate(glide.keyframes, glide.timing);
+      animation.startTime = glide.began;
+      window.KissPresence.whenOver(animation, onStreamGlideOver);
+      glide.animations.set(cell, animation);
+    }
+  }
+
+  /**
+   * Have column *at* of *table* glide to its place from *from* px
+   * beside it: every cell of it, at the same pace
+   * (joinStreamedGlide).
+   *
+   * @param {HTMLTableElement} table The table, laid out.
+   * @param {number} at The column.
+   * @param {number} from Where its picture sets out, in px (negative:
+   *     to the left of its place).
+   * @returns {object} The glide ({from, began, keyframes, timing,
+   *     animations}).
+   */
+  function glideStreamedColumn(table, at, from) {
+    const glide = {
+      from: from,
+      began: document.timeline.currentTime,
+      keyframes: {
+        translate: [from + 'px 0', '0 0'],
+        backgroundColor: ['var(--code-bg)', 'var(--code-bg)'],
+      },
+      timing: {
+        duration: Math.min(STREAM_GLIDE_MS, (-from / STREAM_GLIDE_PX) * 1000),
+        easing: 'linear',
+        fill: 'backwards',
+      },
+      animations: new Map(),
+    };
+    joinStreamedGlide(table, at, glide);
+    return glide;
+  }
+
+  /**
+   * *table*, a table of a message that is being written, has just
+   * been drawn.  A column that stands further right than it was drawn
+   * last glides there from where it is seen.  One that stands where
+   * it stood goes on as it does, and where it is on its way the
+   * cells that came go with it (joinStreamedGlide): a row that makes
+   * nothing wider gives the glide no more time, so what the column
+   * covers on its way is covered for STREAM_GLIDE_MS at most,
+   * however many rows come meanwhile.  A column that stands
+   * further left (a cell got shorter) is there at once: a picture to
+   * the right of its place would stand out of the table, which
+   * scrolls what it cannot hold.
+   * Nothing glides where nothing is animated (KissPresence.atOnce),
+   * and a table that is not laid out (its chat is not on screen) or
+   * has no row yet (one written as HTML) is taken as new the next
+   * time.
+   *
+   * The places are read here, right after the drawing: the browser
+   * lays the page out for this frame now instead of at its end, once
+   * all the same, for a glide changes nothing of the layout.
+   *
+   * @param {HTMLTableElement} table The table.
+   */
+  function glideStreamedColumns(table) {
+    const was = streamColumns.get(table);
+    streamColumns.delete(table);
+    if (!table.offsetParent || !table.rows.length) return;
+    const now = {lefts: [], glides: []};
+    let left = 0;
+    for (const head of table.rows[0].cells) {
+      now.lefts.push(left);
+      left += parseFloat(window.getComputedStyle(head).width);
+    }
+    streamColumns.set(table, now);
+    if (!was) return;
+    const still = window.KissPresence.atOnce(table);
+    for (let at = 0; at < now.lefts.length; at++) {
+      const glide = was.glides[at];
+      const rest = streamGlideRest(glide);
+      const by = was.lefts[at] - now.lefts[at];
+      if (!by && !(rest && still)) {
+        if (rest) joinStreamedGlide(table, at, glide);
+        now.glides[at] = glide;
+        continue;
+      }
+      if (glide) {
+        for (const animation of glide.animations.values()) animation.cancel();
+      }
+      const from = Math.min(0, rest + by);
+      now.glides[at] =
+        from && !still ? glideStreamedColumn(table, at, from) : null;
+    }
+  }
 
   function autoScrollStreamed(el) {
     // Scroll every scrollable panel enclosing a streamed text update,
@@ -32624,9 +38932,16 @@
     }
   }
 
-  /** Flush the buffered thinking text of *tState* into its `.think` block. */
+  /**
+   * Flush the buffered thinking text of *tState* into its `.think`
+   * block, which comes with its first text (streamComes): the block
+   * is a new line of the panel then, and more text of a line that
+   * stands after that.
+   */
   function appendThinkText(tState) {
-    appendStreamedText(tState.thinkEl, tState.thinkBuf);
+    const el = tState.thinkEl;
+    if (!el.firstChild && streamComes(el)) streamCome(el);
+    appendStreamedText(el, tState.thinkBuf);
     tState.thinkBuf = '';
   }
 
@@ -32651,32 +38966,787 @@
 
   /**
    * A panel body of class *cls* holding *raw* rendered as Markdown
-   * (highlighted, file paths linkified) — or as plain text without
-   * marked, or when marked cannot parse it (megabytes of text overflow
-   * its stack) — with the raw text kept for the copy button.
+   * (highlighted, file paths linkified) — or as plain text where
+   * renderedMarkdown cannot render it — with the raw text kept for the
+   * copy button.
    */
   function markdownBody(cls, raw, workDir, ownerTabId) {
     const el = mkEl('div', cls);
-    let html = null;
-    if (typeof marked !== 'undefined' && raw) {
-      try {
-        html = kissSanitize(marked.parse(raw));
-      } catch (_e) {
-        // Shown as it is, below.
-      }
-    }
+    const html = raw ? renderedMarkdown(raw) : null;
     if (html === null) {
       el.textContent = raw;
     } else {
-      el.classList.add('md-body');
-      el.innerHTML = html;
-      hlBlock(el);
-      linkifyFilePaths(el, workDir, ownerTabId);
-      loadInlineImages(el, workDir, ownerTabId);
+      fillMarkdown(el, html, workDir, ownerTabId);
     }
     el.dataset.rawText = raw;
     return el;
   }
+
+  // streammd-coverage:start
+  /**
+   * Fill *el* with *html*, Markdown as kissSanitize left marked's
+   * output: its code blocks highlighted, its file paths linkified and
+   * the pictures it names by a path asked for.
+   *
+   * @param {Element} el A panel body, or the holder of a part of one.
+   * @param {string} html The sanitized HTML.
+   * @param {string|undefined} workDir The owning task's work dir.
+   * @param {string|undefined} ownerTabId The tab owning the transcript.
+   */
+  function fillMarkdown(el, html, workDir, ownerTabId) {
+    el.classList.add('md-body');
+    el.innerHTML = html;
+    hlBlock(el);
+    linkifyFilePaths(el, workDir, ownerTabId);
+    loadInlineImages(el, workDir, ownerTabId);
+  }
+
+  // What a message that is being written keeps out of its Markdown
+  // until more of its last line has come: the line while it is nothing
+  // but the marks a block begins with (a bullet, a list's number, `#`,
+  // `>`, a fence, a rule or the second row of a table in the making),
+  // and the address of a link that is not closed yet, from its `(` on.
+  // Drawn at once, a `-` under a paragraph would make a heading of it
+  // for a frame, the next item of a list with blank lines would begin
+  // as a paragraph that cuts the list in two, the closing fence of a
+  // code block would be a line of its code until its third backtick,
+  // and a long address would fill lines that its `)` takes away.
+  const STREAM_HELD_RE =
+    /^[ \t]*(?:[-+*=_#>~`|:][-+*=_#>~`|: \t]*|\d{1,9}[.)]?)?$|(\])\([^)\s]*$/;
+
+  /**
+   * How much of *text*, the part of a message being written that may
+   * still change, is drawn now: all of it but the blanks at its end
+   * and what STREAM_HELD_RE keeps of its last line.
+   *
+   * @param {string} text The text, with `\n` line ends.
+   * @returns {number} The length of the text to draw.
+   */
+  function streamedTextShown(text) {
+    const line = text.lastIndexOf('\n') + 1;
+    let end = text.length;
+    while (end > line && (text[end - 1] === ' ' || text[end - 1] === '\t')) {
+      end -= 1;
+    }
+    const held = STREAM_HELD_RE.exec(text.slice(line, end));
+    return held ? line + held.index + (held[1] ? 1 : 0) : end;
+  }
+
+  /**
+   * marked's reading of the blocks of *src* into *tokens*, for the
+   * lexer of a message that is being written (lexStreamedText).
+   * While it reads, the lexer says which blocks it is filling
+   * (`blocks`: those of the message, of a list item or of a quote),
+   * so that a link definition can leave a block among them
+   * (streamedDefinition).
+   *
+   * @param {object} lexer The lexer.
+   * @param {string} src The text of the blocks.
+   * @param {Array<object>} [tokens] Where the blocks go.
+   * @param {boolean} [clipped] marked's own: whether the paragraph
+   *     *tokens* end with goes on in *src* (a quote read line by line).
+   * @returns {Array<object>} The blocks.
+   */
+  function streamedBlockTokens(lexer, src, tokens = [], clipped = false) {
+    const outer = lexer.blocks;
+    lexer.blocks = tokens;
+    marked.Lexer.prototype.blockTokens.call(lexer, src, tokens, clipped);
+    lexer.blocks = outer;
+    return tokens;
+  }
+
+  /**
+   * marked's reading of a link definition at the start of *src*, for
+   * the lexer of a message that is being written (lexStreamedText).
+   * marked keeps the link and leaves the definition among the blocks,
+   * a block of its own that draws nothing, unless it takes the
+   * definition for more text of the paragraph before it.  Such a
+   * block is told from the others here by its `def`: what marked
+   * read.
+   *
+   * The line of a definition the message ends with (*open*) may not
+   * have ended: half an address, or a line that is no definition
+   * once it is whole (`[^1]: a note`).  No block may take its link
+   * from it, so marked gets it under a name no text can use (names
+   * are read with their blanks as one space each).
+   *
+   * @param {object} lexer The lexer.
+   * @param {boolean} open Whether more text may come.
+   * @param {string} src The text that is left to read.
+   * @returns {object|undefined} marked's token of the definition, if
+   *     *src* begins with one.
+   */
+  function streamedDefinition(lexer, open, src) {
+    const token = marked.Tokenizer.prototype.def.call(lexer.tokenizer, src);
+    if (!token) return token;
+    const last = lexer.blocks[lexer.blocks.length - 1];
+    if (last && (last.type === 'paragraph' || last.type === 'text')) {
+      return token;
+    }
+    // marked reads a definition without the end of its line.
+    const ended =
+      lexer.blocks !== lexer.tokens || src.length > token.raw.length;
+    return {...token, tag: open && !ended ? '\n' : token.tag, def: token};
+  }
+
+  /**
+   * The blocks of *text*, text of a message that is being written,
+   * as marked's lexer reads them when a link definition is a block
+   * too (streamedDefinition) and the links of *links* are defined
+   * already: by the blocks of the message before *text*.
+   *
+   * @param {string} text The text, with `\n` line ends.
+   * @param {object} links The links defined before it, by their names.
+   * @param {boolean} open Whether more text may come after *text*.
+   * @returns {Array<object>} The blocks.
+   */
+  function lexStreamedText(text, links, open) {
+    const lexer = new marked.Lexer({
+      ...marked.defaults,
+      tokenizer: new marked.Tokenizer(),
+    });
+    lexer.blockTokens = streamedBlockTokens.bind(null, lexer);
+    lexer.tokenizer.def = streamedDefinition.bind(null, lexer, open);
+    Object.assign(lexer.tokens.links, links);
+    return lexer.lex(text);
+  }
+
+  /**
+   * Note the link *token* defines in *links*, if it is the block of a
+   * definition (streamedDefinition) and the first of its name: the
+   * first definition of a link is the one that holds, as in marked.
+   *
+   * @param {object} links The links defined so far, by their names.
+   * @param {object} token A block, or a token inside one.
+   */
+  function noteStreamedDefinition(links, token) {
+    const def = token.def;
+    if (def && !links[def.tag]) {
+      links[def.tag] = {href: def.href, title: def.title};
+    }
+  }
+
+  /**
+   * Have the next frame draw the message *tState* writes
+   * (showStreamedText): one drawing a frame, whoever asks for it.
+   *
+   * @param {object} tState The stream state of the message.
+   */
+  function queueStreamedFrame(tState) {
+    if (!tState.txtRaf) {
+      tState.txtRaf = requestAnimationFrame(() => showStreamedText(tState));
+    }
+  }
+
+  /**
+   * Take *text*, the next piece of the message *tState* writes at the
+   * end of *target*, to be drawn in the next frame (showStreamedText):
+   * one drawing a frame however many pieces came, and none while the
+   * page is hidden.  The first piece opens the message: a Markdown
+   * body from the start, or without marked plain text in one text
+   * node, where the blank lines of a piece are closed up.  Its state
+   * begins with it: no link is defined yet (`txtLinks`), no height is
+   * kept (`txtHeight`), and where the browser has a ResizeObserver,
+   * one tells the size the browser finds for the message (`txtSizes`,
+   * onStreamedTextSized).
+   *
+   * @param {object} tState The stream state the message is written in.
+   * @param {Element|DocumentFragment} target Where the message goes.
+   * @param {string} text The piece.
+   * @param {string|undefined} workDir The owning task's work dir.
+   * @param {string|undefined} ownerTabId The tab owning the transcript.
+   */
+  function addStreamedText(tState, target, text, workDir, ownerTabId) {
+    const plain = typeof marked === 'undefined';
+    if (!tState.txtEl) {
+      tState.txtEl = mkEl('div', plain ? 'txt' : 'txt md-body');
+      if (plain) {
+        tState.txtLive = [document.createTextNode('')];
+        tState.txtEl.appendChild(tState.txtLive[0]);
+      }
+      target.appendChild(tState.txtEl);
+      tState.txtLinks = Object.create(null);
+      tState.txtHeight = 0;
+      tState.txtSizes = null;
+      if (typeof ResizeObserver === 'function') {
+        tState.txtSizes = new ResizeObserver(entries =>
+          onStreamedTextSized(tState, entries[0]),
+        );
+        tState.txtSizes.observe(tState.txtEl);
+      }
+    }
+    tState.txtBuf += text;
+    tState.txtTail += plain ? text.replace(/\n\n+/g, '\n') : text;
+    tState.txtWorkDir = workDir;
+    tState.txtOwner = ownerTabId;
+    queueStreamedFrame(tState);
+  }
+
+  /**
+   * Draw *tokens*, blocks of the message *tState* is writing that
+   * can change no more, for good: as the end of a message draws all
+   * of it (fillMarkdown), in a holder off the page, so that only
+   * their own text is walked, whatever the length of the message, and
+   * the message gets the stamps linkifyFilePaths leaves on what it
+   * fills.  They are shown where the frames drew them while they
+   * were written (`txtLive`), by the blocks that stand there
+   * (showStreamedBlocks): a block that was on the page stays on it
+   * when it is complete.  Text they begin with (a block whose tag was
+   * not let through) joins the text the block before them ended with:
+   * one node, as the whole text parsed at once gives.  The links they
+   * define are known to the blocks after them (`txtLinks`).
+   *
+   * @param {object} tState The stream state of the message.
+   * @param {Array<object>} tokens The blocks, as marked's lexer read them.
+   * @param {boolean} comes Whether a block that is new fades in.
+   */
+  function sealStreamedBlocks(tState, tokens, comes) {
+    const el = tState.txtEl;
+    marked.walkTokens(
+      tokens,
+      noteStreamedDefinition.bind(null, tState.txtLinks),
+    );
+    const html = kissSanitize(marked.parser(tokens));
+    const holder = document.createElement('div');
+    fillMarkdown(holder, html, tState.txtWorkDir, tState.txtOwner);
+    el.dataset.linkWd = holder.dataset.linkWd;
+    el.dataset.linkTab = holder.dataset.linkTab;
+    tState.txtHtml += html;
+    // What the frame before drew for the blocks after these stays
+    // where it is, for the frame to draw those blocks over it.
+    const nodes = Array.from(holder.childNodes);
+    const rest = tState.txtLive.slice(nodes.length);
+    tState.txtLive = tState.txtLive.slice(0, nodes.length);
+    const first = showStreamedBlocks(tState, nodes, comes)[0];
+    tState.txtLive = rest;
+    const before = first && first.previousSibling;
+    if (before && before.nodeType === 3 && first.nodeType === 3) {
+      before.appendData(first.data);
+      first.remove();
+    }
+  }
+
+  /**
+   * The nodes of *tokens*, blocks of a message that may still change:
+   * drawn as they are, and without the address of their pictures.  A
+   * picture is asked for once, when its block is complete, and shows
+   * its alt text until then.
+   *
+   * @param {Array<object>} tokens The blocks, as marked's lexer read them.
+   * @returns {Array<Node>} Their nodes, off the page.
+   */
+  function streamedBlockNodes(tokens) {
+    const holder = document.createElement('div');
+    holder.innerHTML = kissSanitize(marked.parser(tokens));
+    for (const img of holder.querySelectorAll('img')) {
+      img.removeAttribute('src');
+      img.removeAttribute('srcset');
+    }
+    return Array.from(holder.childNodes);
+  }
+
+  /**
+   * The last text among *nodes* and what they hold that is more than
+   * blanks: where a block that is being written gets its text.
+   *
+   * @param {Array<Node>} nodes Blocks, and the blank text between them.
+   * @returns {Text|null} The text node, null when they hold no text.
+   */
+  function lastStreamedText(nodes) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const walker = document.createTreeWalker(nodes[i], NodeFilter.SHOW_TEXT);
+      let text = nodes[i].nodeType === 3 ? nodes[i] : walker.lastChild();
+      while (text && !/\S/.test(text.data)) text = walker.previousNode();
+      if (text) return text;
+    }
+    return null;
+  }
+
+  /**
+   * Whether *nodes*, what a frame draws for the blocks that are still
+   * written, is what the frame before drew for them (*live*, on the
+   * page) with more text in its last text and nothing else: a frame
+   * of a paragraph, a list item or a code block that goes on.  That
+   * text is then added to the text on the page and the blocks stay
+   * the nodes they are: what a reader has selected in them stays
+   * selected, and the frame gives the page no new element to style.
+   *
+   * @param {Array<Node>} live The nodes on the page.
+   * @param {Array<Node>} nodes The nodes of this frame.
+   * @returns {boolean} Whether the page now shows what *nodes* hold.
+   */
+  function growStreamedBlocks(live, nodes) {
+    const was = lastStreamedText(live);
+    const now = lastStreamedText(nodes);
+    if (!was || !now || live.length !== nodes.length) return false;
+    const old = was.data;
+    const text = now.data;
+    const more = text.length - old.length;
+    if (more > 0) {
+      // The text came before what the two end alike with: the line
+      // end marked closes a code block with.
+      let at = old.length;
+      while (at > 0 && old[at - 1] === text[at - 1 + more]) at -= 1;
+      was.insertData(at, text.slice(at, at + more));
+    }
+    for (let i = 0; i < live.length; i++) {
+      if (!live[i].isEqualNode(nodes[i])) return false;
+    }
+    return true;
+  }
+
+  // The elements Markdown makes blocks of, and their parts that begin
+  // a line of their own: what a message that is being written keeps
+  // when it is drawn anew, and what fades in where it is new
+  // (redrawStreamedBlocks).
+  const STREAM_BLOCK_TAGS = new Set([
+    'P',
+    'UL',
+    'OL',
+    'LI',
+    'TABLE',
+    'THEAD',
+    'TBODY',
+    'TR',
+    'TD',
+    'TH',
+    'PRE',
+    'BLOCKQUOTE',
+    'H1',
+    'H2',
+    'H3',
+    'H4',
+    'H5',
+    'H6',
+    'HR',
+  ]);
+
+  /**
+   * Whether *old*, an element of a message that is being written,
+   * stays on the page when the message is drawn anew with *node* in
+   * its place: a block stays the block it is, and so does the code
+   * of a code block.  Anything else is drawn with the new node: the
+   * page knows the span of a file path and a picture that is asked
+   * for by their nodes (linkifyFilePaths, loadInlineImages).
+   *
+   * @param {Node} old The node on the page.
+   * @param {Node} node The node that is to show there.
+   * @returns {boolean} Whether *old* stays and shows what *node* holds.
+   */
+  function keepsStreamedBlock(old, node) {
+    return (
+      old.nodeName === node.nodeName &&
+      (STREAM_BLOCK_TAGS.has(node.nodeName) || node.nodeName === 'CODE')
+    );
+  }
+
+  /**
+   * Give *old*, an element that stays (keepsStreamedBlock), the
+   * attributes of *node*, all of them and no other: nothing but the
+   * drawing of the message gives its blocks an attribute.
+   *
+   * @param {Element} old The element on the page.
+   * @param {Element} node The element as it is drawn now.
+   */
+  function takeStreamedAttributes(old, node) {
+    for (const name of old.getAttributeNames()) {
+      if (!node.hasAttribute(name)) old.removeAttribute(name);
+    }
+    for (const name of node.getAttributeNames()) {
+      const value = node.getAttribute(name);
+      if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+    }
+  }
+
+  /**
+   * Have *parent* show *nodes* where it shows *live*, its last child
+   * nodes, and keep of those what a reader would take for the same
+   * thing, node by node in their order: a text stays and gets the
+   * new text, a block stays (keepsStreamedBlock), gets the new
+   * attributes and shows the new nodes inside it by the same rule.
+   * So a block that is drawn anew (a mark that closed in it, a code
+   * block that got its colours, a table that got a row) is the
+   * element it was: it neither leaves nor comes, wherever the page
+   * has scrolled to meanwhile.  A node that cannot stay gives way to
+   * the new one, which goes on with the fade the old one was coming
+   * with (streamFollows).  A node with none before it is added, and
+   * a block among them fades in if *comes* says so: a new paragraph,
+   * a new item of a list, a new row of a table.  What is inside a
+   * line never fades; it takes the place of text that stood there.
+   *
+   * @param {Element} parent The message, or a block of it that stays.
+   * @param {Array<Node>} live Its nodes that are drawn anew.
+   * @param {Array<Node>} nodes The nodes to show, off the page.
+   * @param {boolean} comes Whether a new block fades in (streamComes).
+   * @returns {Array<Node>} The nodes of *parent* that show them.
+   */
+  function redrawStreamedBlocks(parent, live, nodes, comes) {
+    const shown = nodes.slice();
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const old = live[i];
+      if (!old) {
+        parent.appendChild(node);
+        if (comes && STREAM_BLOCK_TAGS.has(node.nodeName)) streamCome(node);
+      } else if (old.nodeType === 3 && node.nodeType === 3) {
+        if (old.data !== node.data) old.data = node.data;
+        shown[i] = old;
+      } else if (keepsStreamedBlock(old, node)) {
+        takeStreamedAttributes(old, node);
+        redrawStreamedBlocks(
+          old,
+          Array.from(old.childNodes),
+          Array.from(node.childNodes),
+          comes,
+        );
+        shown[i] = old;
+      } else {
+        parent.replaceChild(node, old);
+        if (old.nodeType === 1 && node.nodeType === 1) streamFollows(node, old);
+      }
+    }
+    for (const old of live.slice(nodes.length)) old.remove();
+    return shown;
+  }
+
+  /**
+   * Have the page show *nodes*, blocks of the message *tState* is
+   * writing, where what the frame before drew for them is
+   * (`txtLive`): that gets the text that came when no more than text
+   * differs (growStreamedBlocks), and is drawn anew else, keeping the
+   * blocks it has (redrawStreamedBlocks).
+   *
+   * @param {object} tState The stream state of the message.
+   * @param {Array<Node>} nodes The blocks as the page is to show them.
+   * @param {boolean} comes Whether a block that is new fades in.
+   * @returns {Array<Node>} The nodes on the page that show them.
+   */
+  function showStreamedBlocks(tState, nodes, comes) {
+    const live = tState.txtLive;
+    if (growStreamedBlocks(live, nodes)) return live;
+    return redrawStreamedBlocks(tState.txtEl, live, nodes, comes);
+  }
+
+  /**
+   * How many of *tokens*, the blocks marked's lexer read from the
+   * text of a message that is being written, can change no more:
+   * those before the last one that draws something.  A link
+   * definition draws nothing: the block before it stays open while
+   * definitions follow it, for it may use their links.
+   *
+   * The block after a definition may be its title (it begins with a
+   * quote or `(`, behind spaces or tabs, which marked leaves in the
+   * text it read): the block before that definition stays open with
+   * the two.  And a block is read with the definition right above
+   * it: marked takes an indented line there for text, where it would
+   * be code without the definition.  So the first block that stays
+   * open keeps such a definition with it.
+   *
+   * @param {Array<object>} tokens The blocks, as lexStreamedText read them.
+   * @returns {number} The number of blocks that are complete.
+   */
+  function streamedBlocksComplete(tokens) {
+    let complete = 0;
+    let before = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i].type !== 'space' && !tokens[i].def) {
+        before = complete;
+        complete = i;
+      }
+    }
+    if (
+      complete &&
+      tokens[complete - 1].def &&
+      /^[ \t]*["'(]/.test(tokens[complete].raw)
+    ) {
+      complete = before;
+    }
+    if (complete && tokens[complete - 1].def) complete -= 1;
+    return complete;
+  }
+
+  /**
+   * The text of *tokens*, the last blocks marked's lexer read from
+   * *text*: its last lines, as many as the blocks hold.  Lines are
+   * counted, not characters: marked reads the tabs a line begins
+   * with as four blanks each, so the `raw` of a block may be longer
+   * than its text.
+   *
+   * A link definition that another one follows is read for good: its
+   * link goes to *links* as the lexer has it (*known*: the first of
+   * its name), and its lines, with the blank ones after it, are left
+   * out of the text.  So a row of definitions, however long, costs a
+   * frame its last two.  The one that follows begins at the margin:
+   * indented, it would be more of a list item that came to stand
+   * right before it.
+   *
+   * @param {string} text The text that was read, with `\n` line ends.
+   * @param {Array<object>} tokens The blocks at its end.
+   * @param {object} known The links the lexer read, by their names.
+   * @param {object} links The links defined so far, by their names.
+   * @returns {string} Their text.
+   */
+  function streamedBlocksText(text, tokens, known, links) {
+    const lines = text.split('\n');
+    let start = lines.length - 1;
+    let blank = 0;
+    let def = false;
+    for (let i = tokens.length - 1; i >= 0; i--) {
+      const token = tokens[i];
+      const held = token.raw.split('\n').length - 1;
+      start -= held;
+      if (token.type === 'space') {
+        blank += held;
+        continue;
+      }
+      // A definition behind a tag on its line shares the line.
+      const begins = i === 0 || tokens[i - 1].raw.endsWith('\n');
+      if (token.def && def && begins) {
+        links[token.def.tag] = known[token.def.tag];
+        lines.splice(start, held + blank);
+      }
+      def = !!token.def && token.raw.startsWith('[');
+      blank = 0;
+    }
+    return lines.slice(Math.max(start, 0)).join('\n');
+  }
+
+  /**
+   * Draw what has come of the message *tState* is writing: in the
+   * frame of its text_delta events (showStreamedText), when the frame
+   * is not waited for (flushStreamFrames) and at its end
+   * (endStreamedText, *final*).
+   *
+   * Without marked the text is appended to the message's text node
+   * as it is.
+   *
+   * With it the message is Markdown from its first piece on.  Only
+   * the text of the blocks that may still change (`txtTail`) is read
+   * again: every block before the last one that has text in it is
+   * complete, so it is drawn once, for good (sealStreamedBlocks), and
+   * leaves `txtTail`; the rest is drawn where the frame before drew
+   * it (`txtLive`), by the blocks that stand there
+   * (showStreamedBlocks).  A frame so costs what the block the model
+   * is at costs, not what the message does.  At the end every block
+   * is complete.
+   *
+   * The text is read with `\n` line ends; a `\r` at the end waits for
+   * the `\n` that may follow it.  A link definition is a block like
+   * any other (lexStreamedText), and the links of the blocks that
+   * left `txtTail` are known to the frames after them (`txtLinks`).
+   * What stays in `txtTail` is found by its lines
+   * (streamedBlocksText), so every text is cut where its last block
+   * begins, whatever it holds, and of a row of definitions only the
+   * last two stay.  Text marked cannot read (megabytes
+   * of it overflow its stack) is not drawn: the end of the message
+   * shows it as it is.
+   *
+   * @param {object} tState The stream state of the message.
+   * @param {boolean} final Whether the message has ended.
+   */
+  function drawStreamedText(tState, final) {
+    if (typeof marked === 'undefined') {
+      tState.txtLive[0].appendData(tState.txtTail);
+      tState.txtTail = '';
+      return;
+    }
+    const cr = !final && tState.txtTail.endsWith('\r') ? 1 : 0;
+    const text = tState.txtTail
+      .slice(0, tState.txtTail.length - cr)
+      .replace(/\r\n|\r/g, '\n');
+    const shown = final ? text.length : streamedTextShown(text);
+    let tokens;
+    try {
+      tokens = lexStreamedText(text.slice(0, shown), tState.txtLinks, !final);
+    } catch (_e) {
+      return;
+    }
+    // Before a reader who sees it come (streamComes), the message
+    // fades in with all that its first drawing shows, and after that
+    // every block that is new fades in by itself.
+    const el = tState.txtEl;
+    const seen = streamComes(el);
+    const comes = seen && !!el.firstChild;
+    const tables = streamedTables(tState.txtLive);
+    const complete = final ? tokens.length : streamedBlocksComplete(tokens);
+    if (complete) sealStreamedBlocks(tState, tokens.slice(0, complete), comes);
+    const live = tokens.slice(complete);
+    tState.txtLive = showStreamedBlocks(
+      tState,
+      streamedBlockNodes(live),
+      comes,
+    );
+    // The columns of the tables that were being written, one that is
+    // complete now among them, and of those that are: where a row
+    // made one wider, the columns after it glide to their places.
+    tables.push(...streamedTables(tState.txtLive));
+    for (const table of new Set(tables)) glideStreamedColumns(table);
+    if (seen && !comes && el.firstChild) streamCome(el);
+    tState.txtTail = final
+      ? ''
+      : streamedBlocksText(
+          text.slice(0, shown),
+          live,
+          tokens.links,
+          tState.txtLinks,
+        ) +
+        text.slice(shown) +
+        (cr ? '\r' : '');
+  }
+
+  /**
+   * The browser has laid out the message *tState* writes and found
+   * it another size: after the layout of a frame, before the frame
+   * is painted (its ResizeObserver).  The height is noted for the
+   * frames to come to keep (showStreamedText), and a reader at the
+   * newest line is kept there; neither costs a layout here, the
+   * browser has just done it.  In compact mode the frame keeps the
+   * reader there itself.
+   *
+   * A message that got another width (a window that was resized, a
+   * panel that opened beside the chat) breaks its lines anew: the
+   * height it keeps tells nothing of its text any more.  None is
+   * noted then, and a frame is asked for that lets go of the one
+   * that is kept; the browser tells the height the message has
+   * without it.
+   *
+   * @param {object} tState The stream state of the message.
+   * @param {ResizeObserverEntry} entry The size the browser found.
+   */
+  function onStreamedTextSized(tState, entry) {
+    const size = entry.borderBoxSize[0];
+    const stale = tState.txtHeight > 0 && size.inlineSize !== tState.txtWidth;
+    tState.txtHeight = stale ? 0 : size.blockSize;
+    tState.txtWidth = size.inlineSize;
+    if (stale) queueStreamedFrame(tState);
+    if (!compactMode) autoScrollStreamed(tState.txtEl);
+  }
+
+  /**
+   * Whether a row of the transcript on screen stands under the row
+   * that holds *el*: the last row is another one.  (What stands under
+   * a message in its own row, the line of its times, is empty while
+   * the message is written.)
+   *
+   * @param {Element} el An element of a transcript.
+   * @returns {boolean} Whether a row follows the row of *el*.
+   */
+  function rowsUnder(el) {
+    const last = O.lastElementChild;
+    return !!last && !last.contains(el);
+  }
+
+  /**
+   * The frame of a message that is being written: draw the text that
+   * has come.
+   *
+   * A block that is drawn again may come out shorter than it was (a
+   * mark that closed, a link that got its address).  The message
+   * then keeps the height it had, so that nothing above a reader at
+   * its end moves back, until its text has grown past that height or
+   * the message ends: before it draws, the frame gives the message
+   * the height the browser last found for it as its least height
+   * (`txtHeight`, onStreamedTextSized).  The frame reads no size
+   * itself, neither for that nor to keep a reader at the newest
+   * line: a size read after the drawing would have the browser lay
+   * the page out twice in the frame.  The least height is written as
+   * the style attribute, whole, so that removing the attribute
+   * leaves none: an attribute Chromium has not written out yet (a
+   * `style.minHeight` that was set) is left behind empty when it is
+   * removed.
+   *
+   * Where no observer tells the size (a browser without
+   * ResizeObserver) the frame keeps the reader at the newest line
+   * itself, and no height; so it does in compact mode, where the row
+   * of the message has a line to bring up to date (syncCompactMode),
+   * and where a row stands under the message's (rowsUnder: a
+   * warning that came while it is written).  Chromium scores how far
+   * the rows of a page moved before it tells the observers the new
+   * sizes: a line more would push such a row down in that score, and
+   * out of view, though the reader is back at the end before the
+   * frame is painted.
+   *
+   * @param {object} tState The stream state of the message.
+   */
+  function showStreamedText(tState) {
+    const el = tState.txtEl;
+    tState.txtRaf = 0;
+    if (tState.txtHeight) {
+      el.setAttribute('style', 'min-height: ' + tState.txtHeight + 'px');
+    } else {
+      el.removeAttribute('style');
+    }
+    drawStreamedText(tState, false);
+    if (!tState.txtSizes || compactMode || rowsUnder(el))
+      autoScrollStreamed(el);
+  }
+
+  /**
+   * End the message *tState* is writing, if it writes one: at its
+   * text_end, or with the panel it is written into (streamSealPanel)
+   * when the stream was cut short.
+   *
+   * What the frames drew is completed (drawStreamedText), and replaced
+   * by the whole text drawn in one go only where the two differ: a
+   * link definition that came after the text that uses it, HTML that
+   * one block opens and another closes.  So the end of a message
+   * changes nothing the reader sees, as a rule.  A message no frame
+   * has drawn (a replay delivers all of a message in one task) is
+   * drawn in one go, and one marked cannot parse is shown as plain
+   * text, as markdownBody shows it.  Without marked the text that is
+   * pending is appended and its file paths are linkified.  The
+   * message is observed no more and keeps no height: it is as tall
+   * as its text.
+   *
+   * @param {object} tState The stream state of the message.
+   */
+  function endStreamedText(tState) {
+    const el = tState.txtEl;
+    if (tState.txtRaf) {
+      cancelAnimationFrame(tState.txtRaf);
+      tState.txtRaf = 0;
+    }
+    if (!el) return;
+    if (tState.txtSizes) tState.txtSizes.disconnect();
+    el.removeAttribute('style');
+    if (typeof marked === 'undefined') {
+      drawStreamedText(tState, true);
+      linkifyFilePaths(el, tState.txtWorkDir, tState.txtOwner);
+      loadInlineImages(el, tState.txtWorkDir, tState.txtOwner);
+    } else {
+      let html = null;
+      try {
+        html = kissSanitize(marked.parse(tState.txtBuf));
+      } catch (_e) {
+        // Shown as it is, below.
+      }
+      if (html === null) {
+        el.classList.remove('md-body');
+        el.textContent = tState.txtBuf;
+      } else {
+        const drawn = tState.txtHtml !== '' || tState.txtLive.length > 0;
+        if (drawn) drawStreamedText(tState, true);
+        if (!drawn || tState.txtHtml !== html) {
+          // Filled as a message no frame has drawn: under the stamps
+          // its blocks left on it, each code block would be stamped
+          // as well (highlightBlockPreservingLinks).
+          delete el.dataset.linkWd;
+          delete el.dataset.linkTab;
+          fillMarkdown(el, html, tState.txtWorkDir, tState.txtOwner);
+          // The message comes whole, as the first drawing of a frame
+          // would have brought it (drawStreamedText).
+          if (!drawn && streamComes(el)) streamCome(el);
+        }
+      }
+      el.dataset.rawText = tState.txtBuf;
+    }
+    tState.txtEl = null;
+    tState.txtBuf = '';
+    tState.txtTail = '';
+    tState.txtLive = [];
+    tState.txtHtml = '';
+  }
+  // streammd-coverage:end
 
   /**
    * Write out the text *tState*'s pending frames hold (thinking, words
@@ -32699,8 +39769,7 @@
     if (tState.txtRaf) {
       cancelAnimationFrame(tState.txtRaf);
       tState.txtRaf = 0;
-      if (tState.txtNode) tState.txtNode.appendData(tState.txtPending);
-      tState.txtPending = '';
+      drawStreamedText(tState, false);
     }
     if (tState.bashRaf) {
       cancelAnimationFrame(tState.bashRaf);
@@ -32785,55 +39854,19 @@
       case 'thinking_end':
         endThinkingBlock(tState);
         break;
+      // The model's words are drawn as Markdown while they come, a
+      // frame at a time, so that their end changes nothing a reader
+      // sees (addStreamedText, endStreamedText).
       case 'text_delta':
-        if (!tState.txtEl) {
-          tState.txtEl = mkEl('div', 'txt');
-          target.appendChild(tState.txtEl);
-          tState.txtBuf = '';
-          tState.txtNode = document.createTextNode('');
-          tState.txtEl.appendChild(tState.txtNode);
-          tState.txtPending = '';
-          tState.txtRaf = 0;
-        }
-        {
-          const _td = ev.text || '';
-          tState.txtBuf += _td;
-          tState.txtPending += _td.replace(/\n\n+/g, '\n');
-        }
-        if (!tState.txtRaf) {
-          tState.txtRaf = requestAnimationFrame(() => {
-            tState.txtRaf = 0;
-            if (tState.txtNode && tState.txtPending) {
-              tState.txtNode.appendData(tState.txtPending);
-              autoScrollStreamed(tState.txtEl);
-            }
-            tState.txtPending = '';
-          });
-        }
+        addStreamedText(tState, target, ev.text || '', evWorkDir, evOwnerTab);
         break;
       case 'text_end':
-        if (tState.txtRaf) {
-          cancelAnimationFrame(tState.txtRaf);
-          tState.txtRaf = 0;
-        }
-        if (tState.txtEl) {
-          if (typeof marked !== 'undefined') {
-            tState.txtEl.classList.add('md-body');
-            tState.txtEl.innerHTML = kissSanitize(
-              marked.parse(tState.txtBuf || ''),
-            );
-            hlBlock(tState.txtEl);
-            tState.txtEl.dataset.rawText = tState.txtBuf || '';
-          } else if (tState.txtNode && tState.txtPending) {
-            tState.txtNode.appendData(tState.txtPending);
-          }
-          linkifyFilePaths(tState.txtEl, evWorkDir, evOwnerTab);
-          loadInlineImages(tState.txtEl, evWorkDir, evOwnerTab);
-          tState.txtEl = null;
-          tState.txtBuf = '';
-          tState.txtNode = null;
-          tState.txtPending = '';
-        }
+        // What is still to draw is drawn for this event's task and
+        // tab: a sub-agent's tab may have been renamed since the last
+        // piece (retagSubagentTab).
+        tState.txtWorkDir = evWorkDir;
+        tState.txtOwner = evOwnerTab;
+        endStreamedText(tState);
         break;
       case 'tool_call': {
         // The flushed text belongs to the PREVIOUS tool's bash
@@ -32844,6 +39877,8 @@
         stashPendingReport(tState, ev, evWorkDir);
         const c = mkEl('div', 'ev tc');
         const hdr = mkEl('div', 'tc-h');
+        // The tool's name, for the glyph the stylesheet draws before it.
+        hdr.dataset.tool = ev.name || 'Tool';
         const hdrName = mkEl('span', 'tc-h-name');
         hdrName.textContent = ev.name || 'Tool';
         hdr.appendChild(hdrName);
@@ -33053,8 +40088,10 @@
           // them all from there when it is opened.
           const away = adopt.some(p => p.dataset.gone);
           for (let ai = adopt.length - 1; ai >= 0; ai--) {
-            if (away) adopt[ai].remove();
-            else sub.appendChild(adopt[ai]);
+            if (away) {
+              adopt[ai].remove();
+              forgetFileLinksIn(adopt[ai]);
+            } else sub.appendChild(adopt[ai]);
           }
           c.appendChild(sub);
           for (let pi = preserve.length - 1; pi >= 0; pi--) {
@@ -33160,6 +40197,7 @@
             ev.ts,
           );
           // @@singularity:prompt-user-2@@
+          bubbleArrives(answer);
           target.appendChild(answer);
           // The tool returned: the question is answered.  A tab still
           // answering it (the answer was given on another surface while
@@ -33237,6 +40275,15 @@
             createResultPanel(ev, finalSummary, evWorkDir, evOwnerTab),
           );
         } else {
+          // The result of the task's last session, as it arrives,
+          // takes the place of the results of the sessions that
+          // handed the task on, as the merged result that follows it
+          // at once does (above): a transcript that reads as over
+          // from here (compact mode's view ends with the result,
+          // compactAnswered) would show them for the moment in
+          // between.  A replay shows what was stored.
+          if (!ev.is_continue && !_replaying)
+            removeResultPanels(target, 'rc-continue');
           target.appendChild(
             createResultPanel(ev, undefined, evWorkDir, evOwnerTab),
           );
@@ -33257,7 +40304,9 @@
       case 'system_prompt':
       case 'prompt': {
         if (ev.steer) {
-          target.appendChild(steerMessagePanel(ev, target, evOwnerTab));
+          const message = steerMessagePanel(ev, target, evOwnerTab);
+          bubbleArrives(message);
+          target.appendChild(message);
           break;
         }
         const cls = t === 'system_prompt' ? 'system-prompt' : 'prompt';
@@ -33275,10 +40324,7 @@
         // it.  A pending early panel the user unfolded keeps its state
         // when the authoritative text replaces its body.
         if (fresh) el = mkEl('div', 'ev ' + cls + ' collapsed');
-        const body =
-          typeof marked !== 'undefined'
-            ? kissSanitize(marked.parse(ev.text || ''))
-            : esc(ev.text || '');
+        else forgetFileLinksIn(el);
         el.innerHTML =
           '<div class="' +
           cls +
@@ -33287,9 +40333,12 @@
           '</div>' +
           '<div class="' +
           cls +
-          '-body md-body">' +
-          body +
-          '</div>';
+          '-body"></div>';
+        // A prompt is plain text and is shown as it was sent, every
+        // character: Markdown would read the tags, the fences and the
+        // underscores that it names as markup.
+        const bodyEl = el.lastChild;
+        bodyEl.textContent = ev.text || '';
         if (ev.early) {
           el.dataset.early = '1';
         } else {
@@ -33300,13 +40349,8 @@
         addCollapse(el, header, ev.ts);
         // @@singularity:prompt-user-3@@
         collapsePreview(el);
-        hlBlock(el);
         if (fresh) target.appendChild(el);
-        const bodyEl = el.querySelector('.' + cls + '-body');
-        if (bodyEl) {
-          linkifyFilePaths(bodyEl, evWorkDir, evOwnerTab);
-          loadInlineImages(bodyEl, evWorkDir, evOwnerTab);
-        }
+        linkifyFilePaths(bodyEl, evWorkDir, evOwnerTab);
         break;
       }
       case 'ask_answer': {
@@ -33326,6 +40370,8 @@
         // its answer but the result of the tool that asks.
         const c = mkEl('div', 'ev tc tc-question tc-question-asked');
         const hdr = mkEl('div', 'tc-h tc-h-question');
+        // It wears the glyph of the tool whose panel it looks like.
+        hdr.dataset.tool = 'ask_user_question';
         const hdrName = mkEl('span', 'tc-h-name');
         hdrName.textContent = 'Question';
         hdr.appendChild(hdrName);
@@ -33498,6 +40544,22 @@
   }
 
   /**
+   * Cancel the pending flush frames of *tab*'s stream (cancelStreamFrames):
+   * its transcript is being thrown away (a clear, a welcome page, a
+   * replay replacing it, the tab closing).  The visible tab's stream is
+   * the module-level one.
+   * @param {object} tab The tab whose transcript goes.
+   */
+  function discardStreamFrames(tab) {
+    if (tab.id === activeTabId) {
+      cancelStreamFrames(state);
+      cancelStreamFrames(llmPanelState);
+    }
+    if (tab.streamState) cancelStreamFrames(tab.streamState);
+    if (tab.streamLlmPanelState) cancelStreamFrames(tab.streamLlmPanelState);
+  }
+
+  /**
    * Store the renderer state of *ctx* on *tab*, where a background
    * tab's stream resumes from it (loadStreamCtxFrom) and a tab switch
    * finds it (restoreTab).
@@ -33532,12 +40594,29 @@
   }
 
   /**
+   * Give the stream of *ctx* a fresh thoughts-panel renderer state.
+   * The words the old state still buffers for a frame are written into
+   * its panel first: no discard of the transcript reaches a state
+   * dropped here, so its frame would outlive the transcript (and a
+   * transcript serialized before the frame would miss the words).
+   * Thoughts and answers only: a Bash panel streams in `ctx.state`.
+   * @param {object} ctx The transcript's stream context.
+   */
+  function streamFreshPanelState(ctx) {
+    flushStreamFrames(ctx.llmPanelState);
+    ctx.llmPanelState = mkS();
+  }
+
+  /**
    * Close the open thoughts panel of *ctx* at *ts* (a tool call's time;
    * absent, the local clock: the task ended); the next stream event
    * opens a fresh one.  A provisional panel nothing was said into is
    * withdrawn.
    */
   function streamSealPanel(ctx, ts) {
+    // The words a stream wrote here without ending them (a task that
+    // was stopped or failed sends no text_end) end with the panel.
+    endStreamedText(ctx.llmPanelState);
     if (ctx.llmPanel && ctx.llmPanel._provisional)
       discardProvisionalPanel(ctx.llmPanel);
     else if (ctx.llmPanel) finalizePanelTime(ctx.llmPanel, ts);
@@ -33550,8 +40629,11 @@
     if (provisional) panel._provisional = true;
     ctx.llmPanel = panel;
     ctx.container.appendChild(panel);
-    collapseOlderPanels(ctx.container, ctx.tabId);
-    ctx.llmPanelState = mkS();
+    // The style sheet gives every `.ev` row an entrance; a Thinking
+    // panel is none of those, and comes here.
+    if (streamComes(panel)) streamCome(panel);
+    collapseOlderPanels(ctx.container);
+    streamFreshPanelState(ctx);
     ctx.pendingPanel = false;
   }
 
@@ -33580,7 +40662,7 @@
     if (t === 'tool_call') {
       ctx.lastToolName = ev.name || '';
       streamSealPanel(ctx, ev.ts);
-      ctx.llmPanelState = mkS();
+      streamFreshPanelState(ctx);
     }
     if (t === 'tool_result' && ctx.lastToolName !== 'finish') {
       // Words stand in the Thinking panel (the event of their call was
@@ -33619,7 +40701,7 @@
   function streamEnd(ctx, ev, target) {
     const t = ev.type;
     if (target === ctx.container) {
-      collapseOlderPanels(ctx.container, ctx.tabId);
+      collapseOlderPanels(ctx.container);
     }
     if (t === 'tool_result' && ctx.lastToolName !== 'finish' && !ctx.llmPanel) {
       // The agent is thinking again; the panel its words will land in is
@@ -33676,6 +40758,7 @@
         rTab.hasRunTask = true;
         if (ev.success === false && !ev.is_continue) {
           rTab.lastTaskFailed = true;
+          rTab.lastTaskStopped = isStoppedResult(ev);
         }
       }
       ctx.pendingPanel = true;
@@ -33716,12 +40799,23 @@
   // re-derive every panel's chevron state, auto-scroll the latest
   // event panel's subpanels and the chat, and re-derive the static
   // task panel and status row from what is visible — but once per
-  // animation frame instead of once per chunk.  Its callback is always
-  // registered after the chunk's own flush callback, so within a frame
-  // it observes the flushed text.
+  // animation frame instead of once per chunk.
+  //
+  // The pass takes two frames.  Its first callback is always
+  // registered after the chunk's own flush callback, so it runs in
+  // the frame that draws the chunk, after the drawing: it folds the
+  // older panels with it and reads no size (onStreamTailDrawn).  A
+  // size read there has the browser lay the page out for the script,
+  // in every frame of a message being written.  The sizes are read
+  // by the frame after it, before anything of that frame is drawn
+  // (onStreamTailLaidOut): the browser has laid the text out by then.
+  // The reader of the newest line is not kept waiting: the flush that
+  // drew the text keeps them there (autoScrollStreamed).
   let _tailSweepRaf = 0;
   let _tailSweepTabId = '';
   let _tailSweepCollapse = false;
+  // Whether a chunk has come since the pending frame was asked for.
+  let _tailSweepAgain = false;
 
   function runStreamTailSweep() {
     const needCollapse = _tailSweepCollapse;
@@ -33730,7 +40824,7 @@
     // switch itself; sweeping the replacement would collapse panels
     // an event of ITS stream never asked to collapse.
     if (_tailSweepTabId !== activeTabId) return;
-    if (needCollapse) collapseOlderPanels(O, activeTabId);
+    if (needCollapse) collapseOlderPanels(O);
     applyChevronState();
     autoScrollLatestEventPanel(O.lastElementChild);
     updateVisibleTask();
@@ -33744,6 +40838,7 @@
       _tailSweepRaf = 0;
     }
     _tailSweepCollapse = false;
+    _tailSweepAgain = false;
   }
 
   function flushStreamTailSweep() {
@@ -33759,7 +40854,41 @@
     if (!_tailSweepRaf) return;
     cancelAnimationFrame(_tailSweepRaf);
     _tailSweepRaf = 0;
+    _tailSweepAgain = false;
     runStreamTailSweep();
+  }
+
+  /**
+   * The frame that drew the chunks of the pending sweep, after their
+   * drawing: fold the older panels now, in the frame that shows the
+   * new text, and leave what reads sizes to the next frame
+   * (onStreamTailLaidOut).  Every chunk that came so far is drawn.
+   */
+  function onStreamTailDrawn() {
+    if (_tailSweepCollapse && _tailSweepTabId === activeTabId) {
+      collapseOlderPanels(O);
+    }
+    _tailSweepCollapse = false;
+    _tailSweepAgain = false;
+    _tailSweepRaf = requestAnimationFrame(onStreamTailLaidOut);
+  }
+
+  /**
+   * The frame after the one that drew, before its own drawing: the
+   * browser has laid the new text out, so the sweep reads its sizes
+   * for nothing.  A chunk that came since the last frame is drawn
+   * after this sweep (its flush was registered later): the next
+   * frame sweeps again for it.  What the stream has shown come is
+   * through with its fade now that the sizes are read
+   * (endStreamFades).
+   */
+  function onStreamTailLaidOut() {
+    _tailSweepRaf = _tailSweepAgain
+      ? requestAnimationFrame(onStreamTailLaidOut)
+      : 0;
+    _tailSweepAgain = false;
+    runStreamTailSweep();
+    endStreamFades();
   }
 
   function scheduleStreamTailSweep(needsCollapse) {
@@ -33773,11 +40902,11 @@
     }
     _tailSweepTabId = activeTabId;
     if (needsCollapse) _tailSweepCollapse = true;
-    if (_tailSweepRaf) return;
-    _tailSweepRaf = requestAnimationFrame(() => {
-      _tailSweepRaf = 0;
-      runStreamTailSweep();
-    });
+    if (_tailSweepRaf) {
+      _tailSweepAgain = true;
+      return;
+    }
+    _tailSweepRaf = requestAnimationFrame(onStreamTailDrawn);
   }
   // streamtail-coverage:end
 
@@ -33801,6 +40930,16 @@
     const where = streamBegin(ctx, ev);
     const target = where.target;
     const tState = where.state;
+    // compactmode-coverage:start
+    // The result that ends compact mode's view changes the transcript
+    // as the end of a task does (finishTabTask): what a reader who
+    // scrolled up sees stays where it is, and what a reader who
+    // follows the chat's end sees arrives where it is put, in steps.
+    const ending = compactViewEnding(ev, target);
+    const held = ending ? heldReaderRow() : null;
+    const seen = ending ? seenChatRows() : null;
+    // compactmode-coverage:end
+    const heldTop = held ? held.getBoundingClientRect().top : 0;
     handleOutputEvent(ev, target, tState);
     // Whose the event's arrival is, a user's or the agent's, is settled
     // now: a streamed chunk waits for a frame to show (below), and a
@@ -33818,8 +40957,10 @@
     // reflows per chunk, O(n²) over a long task.  The flush frame
     // auto-scrolls the panels it grows itself (autoScrollStreamed), so
     // for those chunks one coalesced sweep per frame replaces the
-    // per-event tail with no visible difference — rAF callbacks run
-    // before the next paint.  A chunk that opened or adopted a thoughts
+    // per-event tail with no visible difference: the fold comes in
+    // the frame that draws the chunk, and what reads sizes in the
+    // frame after it (onStreamTailDrawn).  A chunk that opened or
+    // adopted a thoughts
     // panel (streamBegin counted a step) restructured the transcript
     // NOW, and a chunk rendered without a pending flush wrote its text
     // NOW: both take the full synchronous tail.  (A first text chunk
@@ -33849,6 +40990,9 @@
         : (t === 'tool_result' && tState.lastToolCallEl) || O.lastElementChild;
     streamEnd(ctx, ev, target);
     // compactmode-coverage:start
+    // The task's panels fold as they do at its end, before the view
+    // comes off.
+    if (ending) foldTabTrajectory(ctx.tabId);
     // The event may have changed what compact mode shows: a row's
     // line, a panel it keeps, what the Trajectory line counts.
     if (compactMode) syncCompactMode();
@@ -33858,6 +41002,12 @@
       Object.assign(currentTaskMetrics, readStatusRow());
     }
     autoScrollLatestEventPanel(autoScrollPanel, input);
+    // compactmode-coverage:start
+    if (ending) {
+      restoreReaderAnchor(held, heldTop);
+      settleChatRows(seen);
+    }
+    // compactmode-coverage:end
     applyChevronState();
     // visibletask-coverage:start
     // The event may have changed the transcript's shape, so the task
@@ -34027,11 +41177,14 @@
     );
     // visibletask-coverage:end
 
-    handleOutputEvent(ev, where.target, where.state, undefined, tab.id);
-
-    // visibletask-coverage:start
-    returnStatusRow(lent, tab);
-    // visibletask-coverage:end
+    try {
+      handleOutputEvent(ev, where.target, where.state, undefined, tab.id);
+    } finally {
+      // visibletask-coverage:start
+      // Also when a renderer throws: the visible tab gets its row back.
+      returnStatusRow(lent, tab);
+      // visibletask-coverage:end
+    }
 
     streamEnd(ctx, ev, where.target);
     if (ev.type === 'result' && ev.step_count) {
@@ -34057,7 +41210,7 @@
   function loadNeighbourTask(dir) {
     const taskId = dir === 'prev' ? oldestLoadedTaskId : newestLoadedTaskId;
     if (taskId === undefined || taskId === null || taskId === '') return;
-    adjacentLoading = true;
+    adjacentLoading = dir;
     showAdjacentLoader(dir);
     api.getAdjacentTask({
       tabId: activeTabId,
@@ -34198,7 +41351,7 @@
     const children = O.children;
     for (let i = 0; i < children.length; i++) {
       const el = children[i];
-      if (el.id === 'welcome' || el.id === 'adjacent-loader') continue;
+      if (el.id === 'welcome' || el.matches(ADJACENT_LOADER)) continue;
       if (el.classList.contains('adjacent-task')) {
         if (mainFirst) {
           regions.push({
@@ -34233,8 +41386,7 @@
    * the transcript entirely it degrades into "the nearest region", which
    * is the first one above the content and the last one below it.
    */
-  function getVisibleRegionIndex(regions) {
-    const pinned = pinnedRegionTarget();
+  function getVisibleRegionIndex(regions, pinned) {
     if (pinned)
       for (let i = 0; i < regions.length; i++)
         if (regions[i].first === pinned.el) return i;
@@ -34254,20 +41406,6 @@
     return bestIdx;
   }
 
-  /**
-   * The task region the reader is looking at, or null when the transcript
-   * holds nothing but this tab's own task.
-   *
-   * With no neighbour spliced in there is nothing to disambiguate, and the
-   * panel may be showing a read-only history preview that has no region of
-   * its own, so callers must leave the panel alone.
-   */
-  function visibleRegion() {
-    if (!O.querySelector('.adjacent-task[data-task]')) return null;
-    const regions = getTaskRegions();
-    return regions[getVisibleRegionIndex(regions)];
-  }
-
   /** The `.adjacent-task` container of a region, null for the tab's own. */
   function regionNeighbour(region) {
     return region.first.classList.contains('adjacent-task')
@@ -34276,25 +41414,31 @@
   }
 
   /**
-   * Derive the task the reader is looking at from what is on screen:
-   * the tab's label names it (setShownTask) and the history list
-   * highlights it (reportVisibleTask).  Each task of the thread has
-   * its Task Info line in its own region, so no row follows the
-   * reader: the line of the tab's own task keeps describing that
-   * task.
+   * Update the tab label and the sidebar selection from the visible
+   * transcript. Task Info stays with each task in its own region.
    */
   function updateVisibleTask() {
     // The sticky task prompt follows the transcript as the label does.
     updateStickyTask();
-    const region = visibleRegion();
-    if (!region) return;
+    // With no neighbours, leave the tab's task or read-only preview alone.
+    if (!O.querySelector('.adjacent-task[data-task]')) return;
+    const regions = getTaskRegions();
+    const pinned = pinnedRegionTarget();
+    const region = regions[getVisibleRegionIndex(regions, pinned)];
     setShownTask(region.task || currentTaskName);
-    visibleNeighbour = regionNeighbour(region);
+    // A short last task may never fill the viewport. At the end select
+    // it in Chats, unless an explicit click put another task here.
+    const selected =
+      !pinned && distanceFromBottom(O) <= 1
+        ? regions[regions.length - 1]
+        : region;
+    visibleNeighbour = regionNeighbour(selected);
     reportVisibleTask();
   }
   // visibletask-coverage:end
 
   O.addEventListener('scroll', () => {
+    chatTop = O.scrollTop;
     // A scroll event comes a frame after its scroll, when the
     // transcript may have been laid out anew (a new width eases in
     // over several frames) and its end be further down.  A chat that
@@ -34310,10 +41454,8 @@
   });
 
   // visibletask-coverage:start
-  // The region a programmatic scroll (scrollChatToTask) put at the top of
-  // the viewport, with the scroll offset it landed on: that region is the
-  // one the reader is looking at until the transcript scrolls again,
-  // whatever share of the viewport it covers.
+  // Keep the clicked region selected until the reader scrolls away from
+  // the offset it landed on, whatever share of the viewport it covers.
   let pinnedRegion = null;
 
   function pinnedRegionTarget() {
@@ -34345,15 +41487,19 @@
 
   function scrollTaskRegionToTop(region) {
     putTaskRegionAtTop(region);
+    pinTaskRegion(region);
+  }
+
+  // A click can change tasks without moving the scrollbar.
+  function pinTaskRegion(region) {
     pinnedRegion = {el: region.first, scrollTop: O.scrollTop};
     updateVisibleTask();
   }
   // visibletask-coverage:end
 
   /**
-   * Scroll the transcript so the task with `taskId` sits at the top of
-   * the viewport.  `scrollTaskRegionToTop` pins the region and re-derives
-   * the shown task, so the clicked task is what the tab label names.
+   * Scroll to `taskId` and select it: the end of the transcript for
+   * the running task, the top of its region for any other task.
    *
    * Returns true when the task is shown by this tab — a region in the
    * transcript, either the tab's own task (`currentTaskId`) or a
@@ -34379,8 +41525,10 @@
         // The tab's own task, still running: its chat lands at the
         // end, where the output arrives, not on the task's text.
         const tab = getTab(activeTabId);
-        if (!neighbour && tab && tab.isRunning) landOpenedTranscript();
-        else scrollTaskRegionToTop(region);
+        if (!neighbour && tab && tab.isRunning) {
+          landOpenedTranscript();
+          pinTaskRegion(region);
+        } else scrollTaskRegionToTop(region);
         // landing-coverage:end
         return true;
       }
@@ -34437,14 +41585,28 @@
 
   let endTs = 0;
   /**
+   * *seconds* of a task's run as its status label tells them: "5s",
+   * "2m 5s", "3h 2m 5s" and, from a day on, "4d 20h 12m" (a run that
+   * long is not read to the second).
+   */
+  function runTimeText(seconds) {
+    const s = seconds % 60;
+    const minutes = Math.floor(seconds / 60);
+    const m = minutes % 60;
+    const hours = Math.floor(minutes / 60);
+    if (hours >= 24) {
+      return Math.floor(hours / 24) + 'd ' + (hours % 24) + 'h ' + m + 'm';
+    }
+    if (hours > 0) return hours + 'h ' + m + 'm ' + s + 's';
+    return (minutes > 0 ? m + 'm ' : '') + s + 's';
+  }
+  /**
    * The status label of a task that is over, and so the Task Info
    * panel's Time row: the time it took, as "2m 5s" (the units of the
-   * "Running 2m 5s" a running task shows there).
+   * "Running 2m 5s" a running task shows there: runTimeText).
    */
   function doneLabelFor(startMs, endMs) {
-    const ds = Math.max(0, Math.floor((endMs - startMs) / 1000));
-    const dm = Math.floor(ds / 60);
-    return (dm > 0 ? dm + 'm ' : '') + (ds % 60) + 's';
+    return runTimeText(Math.max(0, Math.floor((endMs - startMs) / 1000)));
   }
   // donelabel-coverage:start
   /**
@@ -34556,10 +41718,8 @@
       setRunningState(false);
       return;
     }
-    const s = Math.floor((Date.now() - t0) / 1000);
-    const m = Math.floor(s / 60);
     statusText.textContent =
-      'Running ' + (m > 0 ? m + 'm ' : '') + (s % 60) + 's';
+      'Running ' + runTimeText(Math.floor((Date.now() - t0) / 1000));
     // Compact mode's Live card tells the same time, in minutes.
     paintCompactCard();
   }
@@ -34641,10 +41801,15 @@
     );
   }
 
-  /** Whether the keyboard is in the content pane (editor, terminal,
-   *  browser screen): the composer must not take it from there. */
+  /** Whether the keyboard is in a content view of the content pane
+   *  (editor, terminal, browser screen): the composer must not take it
+   *  from there.  An app's window (.kapp: Explorer, Machines, ...) is
+   *  a panel, not such a view, as it was in the side panel. */
   function contentViewHasFocus() {
-    return Boolean(contentArea && contentArea.contains(document.activeElement));
+    const el = document.activeElement;
+    return Boolean(
+      contentArea && contentArea.contains(el) && !el.closest('.kapp'),
+    );
   }
 
   /** Whether *el* is a text-entry control (typing goes into it). */
@@ -34819,8 +41984,9 @@
    * A list that holds every row has asked for more than it holds (its
    * last reply was short), so a row that joins them is not missed.
    * The rows painted from the last visit were asked for by no request
-   * of this page.  The list stays as it is until all the rows are in
-   * (gatherHistoryRefresh).
+   * of this page, and those that wait for the daemon's projects are
+   * counted before they are painted (paintCachedHistory).  The list
+   * stays as it is until all the rows are in (gatherHistoryRefresh).
    */
   function requestHistoryFromStart() {
     const rows = Math.max(
@@ -34880,6 +42046,19 @@
   }
 
   /**
+   * The view of the list that rows asked with *stream* make now, as
+   * one string: the view they were asked with and how Group by has
+   * the list group them (noteHistoryView).
+   *
+   * @param {string} stream The view the rows were asked with
+   *     (historyViewKey).
+   * @returns {string}
+   */
+  function historyViewOf(stream) {
+    return JSON.stringify([stream, historyLegacyView, historyByProject]);
+  }
+
+  /**
    * Note the view of the rows the list is about to show: the view
    * they were asked with, *stream*, and how Group by has the list
    * group them.  Another view than the one on screen starts at the
@@ -34891,7 +42070,7 @@
    * @returns {boolean} Whether that is the view on screen.
    */
   function noteHistoryView(stream) {
-    const view = JSON.stringify([stream, historyLegacyView, historyByProject]);
+    const view = historyViewOf(stream);
     const same = view === historyRenderedView;
     if (!same) {
       historyList.scrollTop = 0;
@@ -35017,23 +42196,38 @@
    * over rows already on screen or into a filtered view, and no later
    * page is asked for from cached rows (loadMoreHistory): the caller's
    * resetHistoryPagination marks page one in flight right after.
+   * In a list that groups by project the rows wait until the daemon
+   * has listed its projects: painted before, they would be pushed
+   * down by the panels of the projects a moment later, and what the
+   * last visit knew of the projects says nothing of this one's.  The
+   * daemon's list of them paints the rows (handleProjectsEvent) while
+   * page one, asked for meanwhile for as many rows as wait, stays
+   * awaited; a daemon that never lists its projects lists its chats
+   * with that page.
    */
   function paintCachedHistory() {
     if (historyCachePainted) return;
-    historyCachePainted = true;
-    if (allHistSessions.length > 0 || historyViewFiltered()) return;
     const cached = ownHistoryCache();
-    if (!cached || !Array.isArray(cached.sessions) || !cached.sessions.length)
+    const rows =
+      cached && Array.isArray(cached.sessions) ? cached.sessions : [];
+    const wanted =
+      rows.length > 0 && allHistSessions.length === 0 && !historyViewFiltered();
+    if (wanted && historyByProject && !historyLegacyView && !projectsKnown) {
+      historyAsked = Math.max(historyAsked, rows.length);
       return;
+    }
+    historyCachePainted = true;
+    if (!wanted) return;
     adoptMachineLabels(cached.machineLabels || {});
     historyCachePainting = true;
     try {
       renderHistory(
-        cached.sessions,
+        rows,
         0,
         historyGeneration,
         false,
-        cached.sessions.length >= HISTORY_PAGE,
+        rows.length >= HISTORY_PAGE,
+        historyLoading,
       );
     } finally {
       historyCachePainting = false;
@@ -35065,7 +42259,7 @@
 
   /**
    * Note machine labels from a `history` reply (or the cached page):
-   * the rows' machine chips are built with them, and the bottom strip's
+   * the rows' machine chips are built with them, and the top strip's
    * drop-down and the Task Info line's Machine
    * row follow a change.
    * @param {Object} labels Machine name to label.
@@ -35116,6 +42310,12 @@
    * list the filters left short (a first page of mostly cron rows).
    * It keeps the row out of sight while the rows end within the panel
    * and the list has tasks to show.
+   *
+   * A refresh folded into the flight of the page that just came in
+   * (refreshHistory) goes out as that page's handler ends
+   * (flushHistoryRefresh) and starts the list over: it asks for these
+   * rows too, and a request of their own, which the daemon would
+   * answer first, would only be dropped as stale.
    */
   function loadMoreHistory() {
     if (historyLoading || !historyHasMore || historyCachePainting) return;
@@ -35125,7 +42325,8 @@
     loader.id = 'history-loader';
     loader.textContent = 'Loading...';
     historyList.appendChild(loader);
-    requestHistory(historyOffset, limit);
+    if (historyRefreshWanted) historyAsked = historyOffset + limit;
+    else requestHistory(historyOffset, limit);
   }
 
   /**
@@ -35150,13 +42351,16 @@
   // So a refresh is single-flight: while page one is in flight the
   // refresh is folded into it and ONE refetch goes out when its reply
   // lands (see the `history` handler), so a late change is still
-  // picked up and every reply sent is shown.
-  function refreshHistory() {
+  // picked up and every reply sent is shown.  A connection's
+  // announcement is no news (*news* false): the page one in flight
+  // then was asked for since the last outage, and the transport sends
+  // it on this connection, so its reply is the list as it is now.
+  function refreshHistory(news = true) {
     if (sidebar.classList.contains('open')) {
-      if (historyPageOneInFlight()) {
-        historyRefreshWanted = true;
-      } else {
+      if (!historyPageOneInFlight()) {
         requestHistoryFromStart();
+      } else if (news) {
+        historyRefreshWanted = true;
       }
     }
     // Task news (a run started or finished, a commit landed) may have
@@ -35187,13 +42391,30 @@
    * reconnects, instead of losing the whole screen on every blip of a
    * flaky connection.  Without `banner` the overlay covers a hidden
    * `#app` (cold start, auth lockout, dismissed password prompt).
+   *
+   * The cover of the whole window leaves as everything of the page
+   * does (KissPresence.leave): `#app` is shown under it in this very
+   * step and takes the presses, and the cover, hidden for scripts and
+   * inert, is drawn for as long as it fades.  One that comes back
+   * meanwhile (inert still: its leave is under way) is the one cover
+   * again, from the opacity it is seen at (come); a cover that was
+   * gone, and the bar, are there at once.  The bar goes at once: a
+   * fade would show it as the cover it is without its class.
    */
   function setServerLoading(loading, banner) {
     const overlay = document.getElementById('kiss-server-loading');
     const app = document.getElementById('app');
     const asBanner = loading && !!banner;
     if (overlay) {
-      overlay.style.display = loading ? '' : 'none';
+      const bar = overlay.classList.contains('kiss-server-loading--banner');
+      if (loading || bar) {
+        if (loading && !asBanner && overlay.inert)
+          window.KissPresence.come(overlay);
+        else window.KissPresence.halt(overlay);
+        overlay.style.display = loading ? '' : 'none';
+      } else {
+        window.KissPresence.leave(overlay, hideByStyle);
+      }
       overlay.classList.toggle('kiss-server-loading--banner', asBanner);
     }
     if (app) app.style.display = loading && !asBanner ? 'none' : '';
@@ -35248,8 +42469,7 @@
     return window.KissAudio ? window.KissAudio.play(player) : player.play();
   }
 
-  function playTalkAudio(ev, onDone) {
-    const done = typeof onDone === 'function' ? onDone : function () {};
+  function playTalkAudio(ev, done) {
     let player = null;
     let stallTimer = 0;
     const finish = () => {
@@ -35370,6 +42590,7 @@
    */
   function playSendSound(ofProject) {
     if (window.KissSounds) window.KissSounds.play(SEND_SOUND_KEY, ofProject);
+    buzzPhone(SEND_SOUND_KEY, ofProject);
   }
 
   /**
@@ -35380,6 +42601,25 @@
    */
   function playReceiveSound(ofProject) {
     if (window.KissSounds) window.KissSounds.play(FINISH_SOUND_KEY, ofProject);
+  }
+
+  /**
+   * The short buzz a phone gives with a chat sound: with "sent" for
+   * a message the composer just handed to the daemon, and with
+   * "received" for a task of the user's that finished (not for a
+   * question).  It is given where that sound is on for the chat, by
+   * the project's say or else by this browser's box, heard or not,
+   * and where the browser can (navigator.vibrate: no iPhone has it).
+   * Neither caller sees the events of a replay.
+   *
+   * @param {string} key SEND_SOUND_KEY or FINISH_SOUND_KEY.
+   * @param {object} ofProject As for playSendSound.
+   */
+  function buzzPhone(key, ofProject) {
+    if (!isMobileRemote || typeof navigator.vibrate !== 'function') return;
+    const on =
+      ofProject.on === undefined ? chatSoundEnabled(key) : ofProject.on;
+    if (on) navigator.vibrate(8);
   }
 
   /**
@@ -35592,20 +42832,46 @@
    * one they are at tells them (notifyOfChat).  Of the pages of a
    * user who is at none, one shows it (unlessToldElsewhere).
    *
+   * The browser answers about the other pages later: what is told is
+   * asked again then (desktopNoticeWanted), as the user may have come
+   * back to the window, or turned the notice off, meanwhile.
+   *
    * @param {object} tab The chat's tab.
-   * @param {string} title What the chat did.
+   * @param {string} projectId The chat's project, '' for none.
+   * @param {object} notice What the chat did: a value of CHAT_NOTICES.
    * @param {string} text The chat, and what more there is to tell.
    * @param {(string|number|undefined)} which Which finish or
    *     question of the chat it is, in the daemon's word
    *     (notifyOfChat); nothing where the daemon gave none.
    */
-  function notifyOnDesktop(tab, title, text, which) {
-    if (!document.hidden && document.hasFocus()) return;
-    if (!desktopNoticesGranted()) return;
+  function notifyOnDesktop(tab, projectId, notice, text, which) {
+    if (!desktopNoticeWanted(projectId, notice.setting)) return;
     unlessFocusedElsewhere(() =>
-      unlessToldElsewhere(which ? tab.id + ':' + which : '', () =>
-        showChatDesktopNotice(tab, title, text),
-      ),
+      unlessToldElsewhere(which ? tab.id + ':' + which : '', () => {
+        if (desktopNoticeWanted(projectId, notice.setting))
+          showChatDesktopNotice(tab, notice.title, text);
+      }),
+    );
+  }
+
+  /**
+   * Whether a notification of the system is to tell now what a chat
+   * of project *projectId* did: the user is away from the window (it
+   * is hidden, or another one has the focus), the browser allows it,
+   * and the project, else this browser, has both that and "Also
+   * notify on the desktop" told (chatNoticeChoice).
+   *
+   * @param {string} projectId The chat's project, '' for none.
+   * @param {string} setting The box of what the chat did:
+   *     `notify_finished` or `notify_question`.
+   * @returns {boolean} True when it is to tell.
+   */
+  function desktopNoticeWanted(projectId, setting) {
+    return (
+      (document.hidden || !document.hasFocus()) &&
+      desktopNoticesGranted() &&
+      chatNoticeChoice(projectId, setting) &&
+      chatNoticeChoice(projectId, 'notify_desktop')
     );
   }
 
@@ -35621,6 +42887,7 @@
    * @param {string} text The chat, and what more there is to tell.
    */
   function showChatDesktopNotice(tab, title, text) {
+    // @@singularity:desk-notice-over@@
     try {
       const notice = new window.Notification(title, {
         body: text,
@@ -35634,6 +42901,7 @@
         switchToTab(tab.id);
         notice.close();
       };
+      // @@singularity:desk-notice@@
     } catch (_e) {}
   }
 
@@ -35678,6 +42946,10 @@
   // What the boxes say.  Kept here, so that a page that cannot use
   // its storage still does what its user chose.
   const noticeChoices = {};
+  // Where the browser keeps them.
+  const NOTICE_KEYS = new Set(
+    Object.values(NOTICE_CHOICES).map(choice => choice.key),
+  );
   // What a chat tells of: the box that says whether it does, and the
   // title and the severity of its notice.  A chat that failed has
   // finished: its box is that one.
@@ -35723,12 +42995,14 @@
 
   /**
    * Read the boxes of "Notifications" from the browser's storage and
-   * show them.  Also the page's `storage` listener: whichever key
-   * another page of the profile changed, all are read again.
+   * show them: every box, or only the one kept under *key*.
+   *
+   * @param {string=} key The storage key of the one box to read.
    */
-  function loadNoticeChoices() {
+  function loadNoticeChoices(key) {
     for (const setting of Object.keys(NOTICE_CHOICES)) {
       const choice = NOTICE_CHOICES[setting];
+      if (key && key !== choice.key) continue;
       let stored = null;
       try {
         stored = window.localStorage.getItem(choice.key);
@@ -35765,7 +43039,16 @@
       storeNoticeChoice(setting, box.checked),
     );
   }
-  window.addEventListener('storage', loadNoticeChoices);
+  // Another page of the profile changed the box kept under the key of
+  // the event, or cleared the storage (no key): only that box is read
+  // again, or every box.  A choice the storage had no room to keep
+  // (storeNoticeChoice) stays as the user made it until then: the
+  // event of another key, or of another storage, tells nothing of it.
+  window.addEventListener('storage', ev => {
+    if (ev.storageArea !== window.localStorage) return;
+    if (ev.key === null) loadNoticeChoices();
+    else if (NOTICE_KEYS.has(ev.key)) loadNoticeChoices(ev.key);
+  });
   // The user may have changed the browser's answer in its site
   // settings since: the line under "Also notify on the desktop" is
   // read again whenever the subpanel is unfolded.
@@ -35846,8 +43129,7 @@
         sticky: false,
         actions: [{label: 'Show chat', onClick: () => switchToTab(tab.id)}],
       });
-    if (chatNoticeChoice(projectId, 'notify_desktop'))
-      notifyOnDesktop(tab, notice.title, text, which);
+    notifyOnDesktop(tab, projectId, notice, text, which);
   }
 
   /**
@@ -35950,11 +43232,13 @@
   // one of the Settings sheet's "Sounds" changes (media/kissSounds.js
   // has taken the change by then: its listeners are on the controls
   // themselves), as it is for the boxes of "Notifications" and for a
-  // change made in another page of the browser (renderNoticeChoices).
+  // change made in another page of the browser (renderNoticeChoices;
+  // kissSounds.js tells of a sound's: `kiss-sounds-change`).
   for (const type of ['input', 'change'])
     document
       .getElementById('sounds-body')
       .addEventListener(type, paintProjectsPage);
+  window.addEventListener('kiss-sounds-change', paintProjectsPage);
   // @@singularity:userchat-notices@@
   // chatsound-coverage:end
 
@@ -36328,6 +43612,9 @@
   // Raised when a daemon that HAD been up went away, so the reconnect
   // re-announces `ready` (tab-registry sync + transcript replay).
   let daemonWasDown = false;
+  // Set by a reconnect until every terminal tab has asked for its
+  // shell again on the new connection (reattachTerminalTabs).
+  let terminalsDetached = false;
   // True while the outage keeps the chat on screen under the reconnect
   // banner (the remote shim's `reconnecting` flag): the user could go on
   // reading and tapping, so the reconnect is not a launch (see
@@ -36527,11 +43814,14 @@
           // that never comes must not leave the loader row up and every
           // later scroll blocked behind adjacentLoading; sidebar
           // fs/git requests awaiting a reply are equally dead.
-          adjacentLoading = false;
+          adjacentLoading = '';
           removeAdjacentLoader();
+          closeAdjacentLoaderRoom();
           // Nor may a history page asked for before the outage hold
           // the refresh the reconnect asks for (refreshHistory).
           historyPageOneSentAt = 0;
+          // Nor a project's page, the refresh after it.
+          historyProjectAsks.clear();
           // A promptlet add's confirmation is equally dead: left
           // pending, the next unrelated error after the reconnect
           // would show under the Add box as its rejection.  The typed
@@ -36542,26 +43832,39 @@
           // A custom-model save likewise: no later refusal is its
           // answer, and the next list tells whether it landed or
           // hands its draft back (myModelsData).
-          pendingCustomModelSaves.forEach(p => {
-            p.refused = true;
-          });
+          pendingCustomModelSaves
+            .concat(...parkedCustomModelSaves.values())
+            .forEach(p => {
+              p.refused = true;
+            });
           // A "Sign in with ChatGPT" awaiting its device code never
           // gets it: the button works again, and the status poll a
           // code had started ends with the daemon's `codex login`.
           renderCodexLogin(null);
           stopCodexLoginPoll();
-          // Nor does a tunnel sign-in awaiting its page and code: its
-          // button works again.
-          tunnelLoginWaiting = false;
+          // A tunnel sign-in awaiting its first reply loses it too: its
+          // button works again; nor does a mode change get its answer.
+          finishTunnelStart();
+          tunnelModeAwaited = 0;
           // Nor do the chats KISS Office was waiting for.
           officeAiDown();
+          // Nor do the syncs with Google that this page asked for.
+          googleSyncDown();
           // @@singularity:allowed-users-disconnect@@
           // @@singularity:user-key-disconnect@@
           renderTunnelSettings();
           if (pendingSidebarRequests.size > 0) {
             // The user asked for something and would otherwise wait
-            // forever for a reply that is never coming.
+            // forever for a reply that is never coming.  An upload of
+            // a drop is given up, and its batch goes on with the next
+            // file (held for the next connection: uploadSettled).
+            const given = Array.from(pendingSidebarRequests.values());
             pendingSidebarRequests.clear();
+            given.forEach(r => {
+              if (r.action === 'upload' && !r.settled) {
+                uploadSettled(r, {error: 'the connection dropped'});
+              }
+            });
             updateNotification({
               id: 'sidebar-action-error',
               message:
@@ -36578,6 +43881,14 @@
           // coming.
           scmStatusPending = false;
           scmLogPending = false;
+          // So is the last word of an update the settings sheet asked
+          // for: the daemon sends it to the asking connection only.
+          if (settingsUpdatePending)
+            setSettingsUpdateStatus(
+              "The server connection dropped; the update's outcome is unknown.",
+              false,
+              '',
+            );
         }
         if (ev.connected) {
           // A password-protected transport announces `connected` twice
@@ -36654,6 +43965,9 @@
             // A move of a chat likewise: awaited still while the
             // transport owes it (resumeChatMoves).
             resumeChatMoves(unconfirmed);
+            resumeSignin(unconfirmed);
+            resumeSettingsStatuses();
+            resumeFrameLinks(unconfirmed);
             // A prompt likewise: one the transport still owes (they
             // are a tab's newest) goes out on this connection and is
             // answered as usual.  The others went out on the one that
@@ -36680,9 +43994,22 @@
             // batch or held back behind it, it goes out on this one
             // and asks for this resync.  A second one would have the
             // daemon resync this window twice.
-            if (!unconfirmed.some(f => f && f.type === 'ready')) sendReady();
+            if (!unconfirmed.some(f => f && f.type === 'ready')) {
+              sendReady();
+              // The projects and the chats in them are asked for again:
+              // a change made while this page was away sent it no event.
+              api.getProjects();
+            }
+            terminalsDetached = true;
             _subagentsBelowNoChatUnasked = true;
           }
+          // Terminal tabs are this surface's alone: nothing in the
+          // daemon's replay re-creates them, so after an outage they
+          // re-claim their shells once the connection is authenticated
+          // (their opens go live, never in a batch the transport
+          // re-sends; on a password prompt's `connected` they cannot go
+          // yet), as does any open that could not go out before.
+          terminalsDetached = !reattachTerminalTabs(terminalsDetached);
           // modelpick-coverage:start
           // While the daemon was away this window may have missed both a
           // task ending and its picker hand-back, so no agent override
@@ -36695,7 +44022,7 @@
           // the file links they were for stay grey for ever.
           reissueFileLinkChecks();
           relistFolderPicker();
-          refreshHistory();
+          refreshHistory(false);
           if (cameUp) requestSidebarPanels(false);
           // @@singularity:users-request@@
           // @@singularity:drive-home-request@@
@@ -36751,13 +44078,13 @@
         // file though, so open it in the background rather than throw it
         // away -- the tab is waiting for them when they switch over.
         if (ev.tabId !== undefined && !isForActiveTab(ev)) {
-          handleFileContent(ev, false, ev.tabId);
+          showFileContent(ev, false);
           return;
         }
         // tableak-coverage:end
         // "Open to the Side" (Explorer menu) asked for the file without
         // leaving the current tab; the daemon echoes that request flag.
-        handleFileContent(ev, ev.background !== true, ev.tabId);
+        showFileContent(ev, ev.background !== true);
         return;
       // A save reply is matched to its content tab by the per-request
       // token it echoes (see saveContentTab), so no active-tab check
@@ -36826,26 +44153,25 @@
         handleGitLog(ev);
         return;
       case 'share_tasks': {
-        // The export in flight takes the answer to its own request,
-        // once: the one echoing the token of its click or, from a
-        // daemon that echoes none (an older version), the tab and chat
-        // it asked for.  Any other answers an export that is over (a
+        // Only the answer to the newest request is taken, once: the
+        // one echoing the token of its click or, from a daemon that
+        // echoes none (an older version), the tab and chat it asked
+        // for.  The newest export may have been given up on (a
         // machine's history is forwarded in the background, and can
-        // come after the failsafe gave its export up, when a retry for
-        // the same tab and chat is in flight): it is not this export's
-        // to end.
-        if (shareInFlight) {
-          if (
-            !shareAsked ||
-            (typeof ev.token === 'string'
-              ? ev.token !== shareAsked.token
-              : ev.tabId !== shareAsked.tabId ||
-                String(ev.chatId || '') !== shareAsked.chatId)
-          ) {
-            break;
-          }
-          shareAsked = null;
+        // come after the failsafe): its late answer still writes the
+        // page.  An answer to any earlier request, or a second answer,
+        // is dropped: it would end the retry in flight, or write an
+        // older page over the one a retry has written since.
+        if (
+          !shareAsked ||
+          (typeof ev.token === 'string'
+            ? ev.token !== shareAsked.token
+            : ev.tabId !== shareAsked.tabId ||
+              String(ev.chatId || '') !== shareAsked.chatId)
+        ) {
+          break;
         }
+        shareAsked = null;
         // The export splices the transcript on screen into the chat's
         // persisted tasks, so a reply for a tab that is no longer
         // highlighted would serialize the WRONG screen: it is dropped,
@@ -36969,8 +44295,9 @@
         // this daemon.  The reading back to a task (seekSoughtTask)
         // ends with it: no replay follows here to take it up again.
         if (ev.lost && evTab && evTab.id === activeTabId) {
-          adjacentLoading = false;
+          adjacentLoading = '';
           removeAdjacentLoader();
+          closeAdjacentLoaderRoom();
           evTab.soughtTaskId = '';
         }
         if (!ev.running) {
@@ -37027,27 +44354,35 @@
         // sharing-coverage:end
         // The run the tab shows, by the start its status names: what a
         // Stop pressed in the tab is for (stopBtn's click).  Kept apart
-        // from the tab's clock, which replayed rows set as well.
+        // from the tab's clock, which replayed rows set as well.  A
+        // running status that names no start while the tab runs is of
+        // the same run (a submit queued to it as a message): the run
+        // stays named.
         if (statusTab) {
-          statusTab.runStart =
-            ev.running && typeof ev.startTs === 'number' && ev.startTs > 0
-              ? ev.startTs
-              : 0;
+          if (!ev.running) statusTab.runStart = 0;
+          else if (typeof ev.startTs === 'number' && ev.startTs > 0)
+            statusTab.runStart = ev.startTs;
+          else if (!statusTab.isRunning) statusTab.runStart = 0;
         }
         if (evTab) {
           evTab.statusKnown = true;
-          // A run this page saw start folds a phone's textbox while it
-          // runs; one it found going (`attached`) does not
-          // (syncMobileInputDrawer).
-          if (justStarted) evTab.foldOnPhone = true;
-          else if (!ev.running) evTab.foldOnPhone = false;
+          if (justStarted && evTab.id === activeTabId)
+            collapseMobileInputDrawer();
           // donelabel-coverage:start
           // The clock of the tab on screen is the surface's, stopped below.
           if (!ev.running && evTab.isRunning && evTab.id !== activeTabId) {
             stopTabClock(evTab);
           }
           // donelabel-coverage:end
-          setTabRunning(evTab, !!ev.running);
+          // A tab the Stop button acts on is on the surface, painted by
+          // setRunningState below; the button of no other shows.
+          noteTabRunning(evTab, !!ev.running);
+          // welcomestarters-coverage:start
+          // The daemon was asked for the chat's transcript and the chat
+          // has none (server.py _replay_session, nothing to replay):
+          // the tab stops waiting for one.
+          if (ev.latestTaskId === '') showTasklessChat(evTab);
+          // welcomestarters-coverage:end
           // modelpick-coverage:start
           // Belt and braces for the daemon's `modelPick` restore: a task
           // that stops without one (a killed daemon, a submit refused at
@@ -37101,6 +44436,22 @@
           endTs = Date.now();
           // donelabel-coverage:end
         }
+        // trajectory-coverage:start
+        // The end of a task changes the transcript on screen only
+        // when that transcript is the task's.  A chat its reader left
+        // for another one keeps its transcript off the screen, and so
+        // does a chat behind the file that stands for it
+        // (mirrorsActive: the file is shown, no transcript is): the
+        // steps fold there, and nothing on screen is measured or moved.
+        const endsOnScreen = !ev.running && tabTranscript(ev.tabId) === O;
+        // A reader who scrolled up keeps their row where it is when
+        // this status is the end of the task (finishTabTask).
+        const held = endsOnScreen ? heldReaderRow() : null;
+        // What a reader who follows the chat's end sees arrives
+        // where the end puts it, in steps (settleChatRows).
+        const seen = endsOnScreen ? seenChatRows() : null;
+        // trajectory-coverage:end
+        const heldTop = held ? held.getBoundingClientRect().top : 0;
         if (ev.tabId === undefined || ev.tabId === activeTabId) {
           // A run that starts in the chat on screen brings its own
           // transcript (its `clear` follows): the Task Info line of
@@ -37128,14 +44479,14 @@
         // and this finds nothing to adopt.
         if (!ev.running) foldTabTrajectory(ev.tabId);
         // trajectory-coverage:end
+        restoreReaderAnchor(held, heldTop);
+        settleChatRows(seen);
         renderTabBar();
         refreshHistory();
         // Only news of a task that IS running may move the user. A task
         // finishing must not: the launch already brought them to it, and the
         // result they were brought to see is the last thing to pull them off.
         if (ev.running) switchToLatestRunningTab();
-        // After the switch: the phone's composer follows the chat on screen.
-        syncMobileInputDrawer();
         break;
       }
       case 'models':
@@ -37144,12 +44495,20 @@
       case 'tool_interrupt_ack': {
         // A rejected interrupt (no running tool call owned the tab)
         // gives the button back at once instead of after its reset
-        // timer, so the UI never looks like a stop is in progress.
+        // timer, so the UI never looks like a stop is in progress.  It
+        // is the Stop of the panel of the call it names (an older
+        // daemon names none: every Stop of the tab): another panel's
+        // Stop may be one the daemon accepted and still honours.
         if (ev.accepted) break;
         const ackRoot = tabTranscript(ev.tabId);
         if (!ackRoot || !ackRoot.querySelectorAll) break;
         const stopping = ackRoot.querySelectorAll('.panel-stop-btn.stopping');
         for (let i = 0; i < stopping.length; i++) {
+          if (
+            typeof ev.callId === 'number' &&
+            stopping[i].parentNode.dataset.callId !== String(ev.callId)
+          )
+            continue;
           if (stopping[i]._kissClearStopping) stopping[i]._kissClearStopping();
         }
         break;
@@ -37179,7 +44538,7 @@
         break;
       // @@singularity:shares-events@@
       case 'chatProject':
-        if (!settleChatMove(String(ev.chatId))) {
+        if (!settleChatMove(String(ev.chatId), ev.moveId)) {
           noteChatProject(String(ev.chatId), String(ev.projectId));
         }
         break;
@@ -37216,6 +44575,12 @@
         }
         daemonOpensBrowser = ev.opensBrowser === true;
         applyLocalConfig(ev.config || {});
+        // chatdefaults-coverage:start
+        // The top strip's line is seen from here on, or with the
+        // daemon's projects (revealWorkDir): it knows its machine and
+        // its folder now, so it is drawn where it stays.
+        revealWorkDir();
+        // chatdefaults-coverage:end
         // While the sheet shows another machine's settings, a later
         // configData reply of this daemon's (a reconnect's `ready`, a
         // save's echo) must not repaint the form.
@@ -37260,10 +44625,32 @@
           }
           break;
         }
-        if (!replyIsForSettings(ev)) break;
+        if (!replyIsForSettings(ev)) {
+          // Another machine's list is not painted, but it answers the
+          // saves sent to that machine and parked with it; a draft never
+          // sent (no generation) waits for the sheet's return to it.
+          const machine = ev.forwarded ? String(ev.machine) : '';
+          const parked = parkedCustomModelSaves.get(machine);
+          if (parked && Array.isArray(ev.models)) {
+            const unanswered = new Set(
+              unconfirmedCustomModelSaves(
+                parked.filter(p => p.generation),
+                ev.models,
+              ),
+            );
+            parkedCustomModelSaves.set(
+              machine,
+              parked.filter(p => !p.generation || unanswered.has(p)),
+            );
+          }
+          break;
+        }
         myModels = Array.isArray(ev.models) ? ev.models : [];
         myModelsListed = true;
-        confirmCustomModelSave();
+        pendingCustomModelSaves = unconfirmedCustomModelSaves(
+          pendingCustomModelSaves,
+          myModels,
+        );
         // The edited model vanished (deleted from another window, or
         // renamed by this very edit's save): drop the edit state so the
         // boxes stop claiming to edit an entry that no longer exists.
@@ -37282,13 +44669,19 @@
         // The claude login of the machine the settings sheet is for.  A
         // real status always carries `useSubscription`; a forwarded
         // reply without it is the link's own error (machine unreachable).
-        if (loginReplyShown(ev, typeof ev.useSubscription !== 'boolean'))
+        if (
+          loginReplyShown(ev, typeof ev.useSubscription !== 'boolean') &&
+          takeCliStatus(ev)
+        )
           renderClaudeCodeStatus(ev);
         break;
       case 'codexStatus':
         // The codex login of the machine the settings sheet is for; the
         // same forwarded-error rule as claudeCodeStatus.
-        if (loginReplyShown(ev, typeof ev.useSubscription !== 'boolean'))
+        if (
+          loginReplyShown(ev, typeof ev.useSubscription !== 'boolean') &&
+          takeCliStatus(ev)
+        )
           renderCodexStatus(ev);
         break;
       case 'claudeCodeUsage':
@@ -37302,6 +44695,9 @@
         break;
       case 'connectSynced':
         onConnectSynced(ev);
+        break;
+      case 'googleSynced':
+        onGoogleSynced(ev);
         break;
       case 'officeAiReply':
         onOfficeAiReply(ev);
@@ -37437,7 +44833,7 @@
       // @@singularity:user-key-events@@
       // @@singularity:drive-home-event@@
       case 'machines':
-        // This daemon's registry is the list of the bottom strip's
+        // This daemon's registry is the list of the top strip's
         // drop-down; a forwarded reply is a registered machine's own
         // registry, which the drop-down does not list.
         if (ev.forwarded) break;
@@ -37470,6 +44866,7 @@
         break;
       case 'appsStatus':
         if (panelReplyShown(ev)) handleAppsStatus(ev);
+        else settleAppActionAway(ev);
         break;
       case 'skills':
       case 'packages':
@@ -37506,7 +44903,7 @@
         // of an earlier view (another WORKDIR filter) is not this
         // view's, which asked for its own rows (requestHistory).
         if (ev.project) {
-          if ((ev.generation || 0) === historyGeneration) {
+          if ((ev.generation || 0) >= historyProjectViewStart()) {
             noteHistoryProjectPage(
               String(ev.project),
               ev.sessions || [],
@@ -37514,6 +44911,7 @@
               ev.limit,
             );
           }
+          settleHistoryProjectAsk(String(ev.project), ev.generation || 0);
           break;
         }
         let sessions = ev.sessions || [];
@@ -37774,7 +45172,11 @@
           const refusedTab = isAddressed(ev)
             ? findTabByEvt(ev)
             : getTab(activeTabId);
-          if (refusedTab) restoreRefusedPrompt(refusedTab, ev.promptIds);
+          if (refusedTab)
+            endAppTaskWait(
+              refusedTab.id,
+              restoreRefusedPrompt(refusedTab, ev.promptIds),
+            );
         }
         // sharing-coverage:start
         // Likewise the answer it was just sent, which it takes from
@@ -37791,7 +45193,7 @@
         // which the list showed before the daemon answered: the chat
         // goes back, and a notification says why, in the banner's stead.
         if (ev.code === 'chat_project_refused') {
-          noteChatProjectRefused(String(ev.chatId), ev.text);
+          noteChatProjectRefused(String(ev.chatId), ev.moveId, ev.text);
           break;
         }
         // A remote chat the daemon could not fetch (the machine is
@@ -37886,6 +45288,7 @@
           ev.tabId !== undefined ? getTab(ev.tabId) : getTab(activeTabId);
         if (clearTab) {
           clearTab.lastTaskFailed = false;
+          clearTab.lastTaskStopped = false;
           clearTab.hasRunTask = true;
           // The run the daemon echoed is on: nothing to put back.
           stopWaitingFor(
@@ -37902,7 +45305,13 @@
           // (compactSwitchDue).
           clearTab.taskSettings = null;
           if (clearTab.id === activeTabId) currentTaskSettings = null;
-          clearTab.compactOwn = null;
+          // The tab's own word for the mode was for the task replaced,
+          // and goes with it; but for the word of a reader who turned
+          // the mode off in this tab, which holds where tasks start
+          // without the mode: the new task starts as they do, and its
+          // first report does not take it into the mode
+          // (compactSwitchDue).
+          if (clearTab.compactOwn || compactStart()) clearTab.compactOwn = null;
           // Its live events are the transcript now: a transcript the
           // daemon withheld on the last ready (pinned to the replaced
           // task) must not be fetched over them.
@@ -37919,8 +45328,12 @@
           clearTab.goneOpen = '';
           clearTab.goneAsked = false;
           // The run that took the task a history click scrolled to is
-          // on (or another surface's run replaced the transcript).
+          // on (or another surface's run replaced the transcript), and
+          // a read back to a task clicked before it (seekSoughtTask)
+          // ends: resumed by the new transcript's next neighbour, it
+          // would scroll away and pick the old task to continue.
           clearTab.continueTaskId = '';
+          clearTab.soughtTaskId = '';
           clearTab.selectionEpoch++;
           // The tab shows no task until the new run's first id-bearing
           // event names it: left on the replaced task, a tab switch in
@@ -37961,6 +45374,7 @@
           }
           setShownTask(currentTaskName);
           setOwnTaskPanel(O, currentTaskName);
+          bubbleArrives(O.querySelector(':scope > .task-panel'));
           setTaskSettings(null);
           showSpinner();
           // The new transcript is on screen: compact mode's Live card
@@ -37979,6 +45393,7 @@
             setOwnTaskPanel(clearTab.outputFragment, clearTab.taskText);
             clearTab.welcomeVisible = false;
           }
+          discardStreamFrames(clearTab);
           saveStreamCtxTo(clearTab, mkStreamCtx(null, clearTab.id));
           clearTab.statusTokensText = '';
           clearTab.statusBudgetText = '';
@@ -38017,6 +45432,8 @@
           } else {
             forgetPendingFileLinks(swTabId);
             swTab.outputFragment = null;
+            discardStreamFrames(swTab);
+            saveStreamCtxTo(swTab, mkStreamCtx(null, swTabId));
             swTab.welcomeVisible = true;
           }
         }
@@ -38041,6 +45458,16 @@
           !!ev.pendingIdle,
         );
         break;
+      case 'server_reset_confirm':
+        // The daemon's answer to a "Reset Server" that asked nobody:
+        // a task runs there that is none of this window's, and the
+        // restart would end it.  The question is asked where its
+        // button is: settings closed since, or turned to another
+        // machine, have none.
+        if (settingsPanel.classList.contains('open') && !settingsMachine) {
+          openServerResetConfirm();
+        }
+        break;
       case 'followup_suggestion': {
         // The daemon sends the bar only after the whole task lifecycle
         // (auto-commit, worktree merge) has finished, typically many
@@ -38062,9 +45489,13 @@
         // tableak-coverage:start
         if (!isForActiveTab(ev)) break;
         // tableak-coverage:end
+        // The bar joins the transcript under its reader's eyes: the
+        // rows it pushes up glide there (settleChatRows).
+        const seen = seenChatRows();
         const fu = mkFollowupBar(ev.text, copyFollowupToInput);
         O.appendChild(fu);
         autoScrollLatestEventPanel(fu);
+        settleChatRows(seen);
         break;
       }
       case 'tasks_updated':
@@ -38073,6 +45504,9 @@
         // A suggestion the task asked for leaves the Recommendations
         // card now.
         refreshRecommendations();
+        // The daemon says this when a task update has ended, too: the
+        // progress block on screen asks for it now, not at its next poll.
+        if (metaInfoTimer !== null) requestTaskUpdate();
         break;
 
       case 'openExternalResult':
@@ -38101,6 +45535,14 @@
           chatId: ev.chatId || '',
           taskId: ev.taskId || '',
         };
+        // welcomestarters-coverage:start
+        // An offer that names a task is of a chat that has one, and
+        // one that names the chat's latest task as none is of a chat
+        // with no task (a machine's relay names no latest task at
+        // all, and says nothing of it).
+        if (ev.taskId || ev.latestTaskId) withdrawWelcome(rdTab);
+        else if (ev.latestTaskId === '') showTasklessChat(rdTab);
+        // welcomestarters-coverage:end
         // The ready named the tab the page showed when it was sent;
         // the user may have moved meanwhile.
         // Fetch now when the tab on screen is this one or sits under
@@ -38131,13 +45573,24 @@
       case 'task_events': {
         const teTabId = ev.tabId || activeTabId;
         const teTab = getTab(teTabId);
+        const teAsked = teTab && teTab.replayRequested;
+        const teStale = teAsked
+          ? teAsked.superseded.indexOf(taskIdStr(ev.task_id))
+          : -1;
+        if (teStale >= 0 && !replayAnswersRequest(teTab, ev)) {
+          teAsked.superseded.splice(teStale, 1);
+          break;
+        }
         // @@singularity:tab-access-replay@@
         // faildot-coverage:start
         // The replay REPLACES the tab's transcript, so the status icon
         // must describe the replayed task: its own failed `result`
         // re-raises the flag (streamEnd), a successful one leaves it
         // down. Mirrors the reset `clear` does when a task starts.
-        if (teTab) teTab.lastTaskFailed = false;
+        if (teTab) {
+          teTab.lastTaskFailed = false;
+          teTab.lastTaskStopped = false;
+        }
         // faildot-coverage:end
         // The daemon sends a running task's `status` before its replay,
         // so once the replay is here the tab's state is settled.
@@ -38286,7 +45739,8 @@
           // open tool_call panel, the current thoughts panel) — the
           // old state points into the discarded fragment, and a live
           // event routed through it would render into detached panels
-          // and vanish.
+          // and vanish.  Its pending frames go with the old fragment.
+          discardStreamFrames(teTab);
           saveStreamCtxTo(teTab, bgCtx);
           if (bgCtx.stepCount > 0)
             teTab.statusStepsText = 'Steps: ' + bgCtx.stepCount;
@@ -38314,7 +45768,9 @@
           if (ev.task_id !== undefined) currentTaskId = ev.task_id;
           resetAdjacentState();
           setShownTask(ev.task);
-          hideWelcome();
+          // A welcome page that is still on screen is seen to go, over
+          // the transcript that takes its place.
+          sendWelcomeOff();
           updateActiveTabTitle(ev.task);
         } else if (ev.task_id !== undefined && ev.task_id !== null) {
           currentTaskId = ev.task_id;
@@ -38400,7 +45856,7 @@
           // tableak-coverage:end
           if (stt) {
             pendingTaskText = stt;
-            hideWelcome();
+            sendWelcomeOff();
             updateActiveTabTitle(stt);
           }
           // Neither the shown task nor its id or settings change here,
@@ -38579,12 +46035,14 @@
         // end that sounds is told too (notifyChatEnded), as the tab
         // shows it: a task that says it did not succeed has failed.
         if (isUsersTaskEnd(ev)) {
-          playReceiveSound(projectChatSounds(ev.chatId));
+          const ofProject = projectChatSounds(ev.chatId);
+          playReceiveSound(ofProject);
+          buzzPhone(FINISH_SOUND_KEY, ofProject);
           notifyChatEnded(ev, ev.success === false ? 'failed' : 'finished');
         }
         // chatsound-coverage:end
         // The task may have registered a machine (`/machine add`):
-        // the bottom strip's drop-down lists it (the report is cached
+        // the top strip's drop-down lists it (the report is cached
         // unless the registry changed).
         if (daemonConnected) api.getMachines();
         break;
@@ -38611,7 +46069,9 @@
           }
         }
         // A task that failed or was stopped is over too: its tab shows
-        // the time it ran, and the failure dot says how it ended.
+        // the time it ran, and its dot says how it ended: the failure
+        // dot, or the stopped one after the user's Stop.
+        if (t === 'task_stopped') markTabStopped(ev.tabId);
         finishTabTask(ev, endedTaskTime(ev), true);
         // chatsound-coverage:start
         // A task of the user's that failed is told, in silence (the
@@ -38628,7 +46088,9 @@
         // A sub-agent started: its tab opens under the nearest open
         // ancestor of its parent's tab (a page that shows none of them
         // opens nothing) and asks the daemon for what the sub-agent
-        // did so far.
+        // did so far.  Every window that shows the parent gets this
+        // spawn and asks for itself: the replay is scoped to this window,
+        // so N windows do not each receive N copies of it.
         const spawnParent = nearestOpenAncestorTab(ev.parent_tab_id);
         if (ev.parent_tab_id && !spawnParent) break;
         if (ev.task_id === undefined || ev.task_id === null) break;
@@ -38641,7 +46103,7 @@
         );
         spawnedTab.currentTaskId = ev.task_id;
         setTabRunning(spawnedTab, true);
-        requestReplay({taskId: ev.task_id, tabId: spawnedTab.id});
+        requestReplay({taskId: ev.task_id, tabId: spawnedTab.id, scoped: true});
         break;
       }
       case 'openSubagentTab': {
@@ -38869,10 +46331,13 @@
       'data-tooltip',
       stopping ? 'Stopping — waiting for the agent' : 'Stop agent',
     );
+    // The Stop beside the button of a phone's folded composer pulses
+    // with this one (remote-codex.css #drawer-stop-btn.stopping).
+    if (drawerStopBtn) drawerStopBtn.classList.toggle('stopping', stopping);
     // @@singularity:stop-onlooker@@
     // The Max budget row goes by the same chat: the task it runs is
-    // the one whose budget the row shows and changes, unless another
-    // user shared the chat.
+    // the one whose budget the row shows, and changes where that is
+    // the user's to change (mayChangeBudget).
     renderMetaBudget();
   }
 
@@ -38893,9 +46358,32 @@
     }
   }
 
+  /**
+   * Stop the task of the chat on screen: what a press on Stop does,
+   * on the composer's own button (#stop-btn) and on the one that
+   * stands beside the button of a phone's folded composer
+   * (#drawer-stop-btn).
+   */
+  function stopShownTask() {
+    // On a content tab the stop must land on the run of the chat it
+    // stands for, not on the file view's id.
+    const target = chatTargetTabId();
+    markStopping(target, true);
+    // The click is for the run the tab shows: held back while the
+    // connection is down, it must not stop a task started since.
+    const shown = getTab(target);
+    api.stop(
+      shown && shown.runStart
+        ? {tabId: target, runStartTs: shown.runStart}
+        : {tabId: target},
+    );
+  }
+
   // filechat-coverage:start
   /**
-   * Set a tab's running state, dropping any pending stop along with it.
+   * Record a tab's running state, dropping any pending stop along with
+   * it, and paint nothing: for a caller that paints the surface itself
+   * afterwards (setRunningState).
    *
    * `isStopping` means "a stop is in flight for the task THIS tab is
    * running", so it must not outlive that task: a background tab that
@@ -38905,7 +46393,7 @@
    * @param {object} tab The tab to update.
    * @param {boolean} running Whether that tab is now running a task.
    */
-  function setTabRunning(tab, running) {
+  function noteTabRunning(tab, running) {
     tab.isRunning = running;
     if (!running) {
       tab.isStopping = false;
@@ -38914,9 +46402,21 @@
       // of the one found running when a lost machine is back.
       tabBudgetAsks.delete(tab.id);
     }
-    if (tab.id === activeTabId) renderStopButton();
-    // A content tab on screen stands for this chat: Stop is its.
-    else if (tab.id === chatTargetTabId()) renderContentTabStop();
+  }
+
+  /**
+   * Set a tab's running state (noteTabRunning) and, when a content tab
+   * on screen stands for it, repaint the Stop button, which is its.
+   * Every caller follows up the running state of the tab on screen
+   * with setRunningState, which paints that one.
+   *
+   * @param {object} tab The tab to update.
+   * @param {boolean} running Whether that tab is now running a task.
+   */
+  function setTabRunning(tab, running) {
+    noteTabRunning(tab, running);
+    if (tab.id !== activeTabId && tab.id === chatTargetTabId())
+      renderContentTabStop();
   }
   // filechat-coverage:end
 
@@ -38938,7 +46438,7 @@
     {
       const activeTab = getTab(activeTabId);
       if (activeTab && !activeTab.isContentTab) {
-        setTabRunning(activeTab, running);
+        noteTabRunning(activeTab, running);
       }
     }
     syncMetaInfoRunning(running);
@@ -38946,6 +46446,11 @@
     reportVisibleTask();
     sendBtn.style.display = 'flex';
     stopBtn.style.display = running ? 'flex' : 'none';
+    // body.task-running is on the page exactly while Stop is: the
+    // stylesheets hang the running look on it (the comet around the
+    // composer, the drift of the backdrop, the dot on the Agent button
+    // of the phone's screen switcher).
+    document.body.classList.toggle('task-running', running);
     renderStopButton();
     renderChatMachine();
     renderChatWorkDir();
@@ -38989,12 +46494,29 @@
    * counted into the Trajectory preview and then removed from under
    * it, and a lone one would leave an empty Trajectory panel behind.
    *
+   * A reader who scrolled up in the transcript on screen keeps the
+   * row they are at where it is: the panels stay unfolded for them
+   * (foldTabTrajectory), and the chat is scrolled by as much as the
+   * end of the task moved that row (heldReaderRow).
+   *
    * @param {object} ev The terminal event (tabId, startTs, endTs).
    * @param {string} label The status row's text: the time the task took
    *     (endedTaskTime).
    * @param {boolean} failed Whether the tab shows the failure dot.
    */
   function finishTabTask(ev, label, failed) {
+    // trajectory-coverage:start
+    // The task of a chat that is off the screen ends in the
+    // transcript kept for it: nothing on screen is measured or moved.
+    const onScreen = tabTranscript(ev.tabId) === O;
+    // What a reader who scrolled up sees stays where it is while the
+    // end of the task changes the transcript around it.
+    const held = onScreen ? heldReaderRow() : null;
+    // What a reader who follows the chat's end sees arrives where
+    // the end of the task puts it, in steps.
+    const seen = onScreen ? seenChatRows() : null;
+    // trajectory-coverage:end
+    const heldTop = held ? held.getBoundingClientRect().top : 0;
     markTabDone(ev.tabId, failed);
     sealTabPanelTimes(ev.tabId, ev.endTs);
     clearActionProgressForTab(ev.tabId);
@@ -39002,6 +46524,8 @@
     foldTabTrajectory(ev.tabId);
     // trajectory-coverage:end
     setReady(label, ev.tabId, ev.startTs, ev.endTs);
+    restoreReaderAnchor(held, heldTop);
+    settleChatRows(seen);
     // A sub-agent's own terminal event is not the user's task finishing:
     // its tab (nested under its parent's) is about to be closed by
     // `subagentDone`, so neither the tab nor its report may come to the
@@ -39049,6 +46573,20 @@
       // faildot-coverage:end
       endTabQuestion(tab);
     }
+  }
+
+  /**
+   * Record that the user stopped the task of *tabId* (its
+   * `task_stopped`): the tab's dot is then the stopped one, not the
+   * failure dot (buildTabElement).  Like the failure, it lasts until
+   * the tab starts or replays a task.
+   *
+   * @param {string|undefined} tabId The tab whose task was stopped;
+   *     undefined means the visible tab.
+   */
+  function markTabStopped(tabId) {
+    const tab = getTab(tabId !== undefined ? tabId : activeTabId);
+    if (tab) tab.lastTaskStopped = true;
   }
 
   /**
@@ -39271,12 +46809,14 @@
     // message: the editor of one that waits goes, and the note of an
     // edit that was not saved.
     const drop = live.querySelectorAll(
-      '#welcome, #adjacent-loader, .adjacent-task, :scope > .task-panel, ' +
+      `#welcome, ${ADJACENT_LOADER}, .adjacent-task, :scope > .task-panel, ` +
         ':scope > .chat-line, .prompt-user, .steer-edit-box, .steer-edit-note',
     );
     for (let i = 0; i < drop.length; i++) drop[i].remove();
     // An exported page asks the daemon nothing: no Edit, Force or Delete.
     live.querySelectorAll('.steer-waiting').forEach(endSteerWaiting);
+    // Nor has it a composer: a "Suggested next" bar is a plain box.
+    live.querySelectorAll('button.followup-bar').forEach(staticFollowupBar);
     const origPanels = Array.from(
       O.querySelectorAll('.tc-run-parallel'),
     ).filter(p => !p.closest('.adjacent-task'));
@@ -39870,18 +47410,21 @@
   // Forgotten when another export starts: the answer to an earlier
   // one's write is not that export's to end.
   let shareWrite = null;
-  // The tab and chat whose tasks the export in flight asked the daemon
+  // The tab and chat whose tasks the newest export asked the daemon
   // for (`shareChatTasks`) and the token of its click, which tells its
   // answer from that of an earlier click on the same chat, until the
-  // `share_tasks` answer echoing them is taken; forgotten whenever an
-  // export starts or ends.
+  // `share_tasks` answer echoing them is taken; forgotten when another
+  // export starts.  An export given up on keeps it: its late answer
+  // is still taken while no other export has started.
   let shareAsked = null;
   function setShareInFlight(pending) {
     const ended = !!shareInFlight && !pending;
     if (shareInFlight) clearTimeout(shareInFlight);
     heldShare = null;
-    shareAsked = null;
-    if (pending) shareWrite = null;
+    if (pending) {
+      shareAsked = null;
+      shareWrite = null;
+    }
     shareInFlight = pending
       ? setTimeout(setShareInFlight, 120000, false)
       : null;
@@ -40165,26 +47708,58 @@
     insertIntoComposer(lead + text + trail);
   }
 
+  // usability-coverage:start
+  // The arrow of the "Suggested next" bar, drawn as the page's other
+  // glyphs are (a 24px box, stroke 2, the text's colour).
+  const FOLLOWUP_ARROW_SVG =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" ' +
+    'stroke="currentColor" stroke-width="2" stroke-linecap="round" ' +
+    'stroke-linejoin="round"><path d="M5 12h14"/>' +
+    '<path d="m12 5 7 7-7 7"/></svg>';
+
   /**
    * Build the "Suggested next" bar shown for a followup_suggestion
-   * event, identical for live streams and history replays.
+   * event, identical for live streams and history replays: a button,
+   * which the keyboard reaches and Enter and Space press as a click
+   * does.
    *
    * @param {string} text The suggested follow-up prompt.
    * @param {?function} onClick Click handler, called with *text*, or
    *     null for a static bar (share-page export, whose serialized
-   *     HTML cannot carry listeners).
+   *     HTML cannot carry listeners): a plain box that looks the same.
    * @returns {HTMLElement} The bar, ready to append.
    */
   function mkFollowupBar(text, onClick) {
-    const fu = mkEl('div', 'followup-bar');
+    const fu = mkEl(onClick ? 'button' : 'div', 'followup-bar');
     fu.innerHTML =
       '<span class="fu-label">Suggested next</span>' +
       '<span class="fu-text">' +
       esc(text) +
+      '</span>' +
+      '<span class="fu-arrow" aria-hidden="true">' +
+      FOLLOWUP_ARROW_SVG +
       '</span>';
-    if (onClick) fu.addEventListener('click', () => onClick(text));
+    if (onClick) {
+      fu.type = 'button';
+      fu.setAttribute('aria-label', 'Use the suggested next task: ' + text);
+      fu.addEventListener('click', () => onClick(text));
+    }
     return fu;
   }
+
+  /**
+   * Put the static form of a "Suggested next" bar in the place of
+   * *bar*, a pressable one in a copy of the transcript (the share
+   * export, shareLiveTranscript).
+   *
+   * @param {HTMLElement} bar The copied bar.
+   */
+  function staticFollowupBar(bar) {
+    bar.replaceWith(
+      mkFollowupBar(bar.querySelector('.fu-text').textContent, null),
+    );
+  }
+  // usability-coverage:end
 
   /**
    * Render the recorded *events* of a transcript into *container* and
@@ -40267,6 +47842,11 @@
       // The stand-ins of the result cards left out (applyLazyGap) have
       // stopped the summaries rendered after them.
       container.querySelectorAll('.lazy-stop').forEach(el => el.remove());
+    } catch (e) {
+      // The caller throws the replayed transcript away: so go its frames.
+      cancelStreamFrames(ctx.state);
+      cancelStreamFrames(ctx.llmPanelState);
+      throw e;
     } finally {
       _deferHighlight = prevDefer;
       _replaying = prevReplaying;
@@ -40302,6 +47882,11 @@
         open[i].dataset.startMs = open[i].dataset.startTs;
       }
       reviveActivePanelTimes(container);
+    } else {
+      // The words a finished transcript breaks off in (its task was
+      // killed in mid-sentence, and no event closed them) get no more
+      // text: they end here.
+      endStreamedText(ctx.llmPanelState);
     }
     // (A piece holds no question: a summary leaves those out of the
     // panels it folds, and an open one is not under a Trajectory.)
@@ -40333,6 +47918,18 @@
   }
 
   /**
+   * The lines of the chat (Task Info, Timeline, Artifacts) that stand
+   * in the transcript on screen fade in: a transcript has just taken
+   * the place of one that did not show them (replayTaskEvents), and
+   * its rows come in beside them (the stylesheet's entrance of a
+   * row, .ev).
+   */
+  function comeChatLines() {
+    for (const line of [taskInfoLine, compactTimeline, compactArtifacts])
+      if (line.parentNode === O) window.KissPresence.come(line);
+  }
+
+  /**
    * Replace the visible transcript with the replayed `events`.
    *
    * A transcript rebuilt unasked while the user is reading it — a
@@ -40348,14 +47945,25 @@
    * (openReplayedTrajectory).  With
    * *sameTask*, the transcript is of the task the one on screen is
    * of: the lines of the chat (Task Info, Timeline, Artifacts) come
-   * back as the reader left them, open or folded.
+   * back as the reader left them, open or folded.  One of another
+   * task takes the place of what is on screen (the text of a chat
+   * that was just opened, the task of a chat another task of which
+   * is picked in the Chats list): that is seen to go (sendChatOff)
+   * once its reader has it whole (chatSeenWhole); a bare text that
+   * is still coming in goes on coming in at the head of the
+   * transcript (resumeTextEntrance).
    */
   function replayTaskEvents(events, freshOpen, opened, sameTask) {
+    const textAt = textEntranceAt();
+    if (!sameTask && chatSeenWhole()) sendChatOff();
     const keepScroll =
       !freshOpen &&
       userScrollLock &&
       Array.from(O.children).some(el => el !== welcome);
     const keptScrollTop = O.scrollTop;
+    // Lines that the transcript on screen did not show come in with
+    // the rows of the one that takes its place (comeChatLines).
+    const linesStood = taskInfoLine.parentNode === O;
     // The lines of the chat leave the transcript that goes, each
     // saying how its reader left it (clearOutput forgets that).
     dropCompactTimeline();
@@ -40393,6 +48001,11 @@
     // A running task's replay left its panels in the open: compact
     // mode folds them as it folds the live stream's.
     syncCompactMode();
+    if (!linesStood) comeChatLines();
+    // The suggested next task is not a row of the stylesheet's (.ev),
+    // which brings the replayed rows in: it comes in beside them.
+    const followup = O.querySelector(':scope > .followup-bar');
+    if (followup) window.KissPresence.come(followup);
     if (keepScroll) {
       O.scrollTop = keptScrollTop;
       // The lock follows the restored position (a shorter transcript
@@ -40404,6 +48017,7 @@
       // finished one).
       landOpenedTranscript();
     }
+    if (textAt !== null) resumeTextEntrance(textAt);
     updateStickyTask();
     Object.assign(currentTaskMetrics, readStatusRow());
     applyChevronState();
@@ -40786,7 +48400,7 @@
     if (settingsPanel && settingsPanel.classList.contains('open')) {
       closeSettingsPanel();
     }
-    // The machine and folder the bottom strip's drop-down shows for the
+    // The machine and folder the top strip's drop-down shows for the
     // tab: a tab picked onto a registered machine commits that
     // machine's folder (the daemon forwards the command there), any
     // other this daemon's.
@@ -40828,7 +48442,7 @@
   /**
    * Ask the daemon to push the branch of the chat's folder and open a
    * pull request for it (createPrAction), on the machine and in the
-   * folder the bottom strip shows for the chat, as Git commit does.
+   * folder the top strip shows for the chat, as Git commit does.
    * The daemon reports progress in a toast and ends with `pr_done`.
    */
   function triggerCreatePr() {
@@ -40962,16 +48576,119 @@
     api.ready(ready);
     reportedChatTabId = chatTabId;
     // readychat-coverage:end
-    // Terminal tabs are this surface's alone: nothing in the daemon's
-    // replay re-creates them, so they re-claim their shells here.
-    reattachTerminalTabs();
     // @@singularity:userchat-reconnect@@
-    // The projects and the chats in them, asked at every (re)connect:
-    // a change made while this page was away sent it no event.
-    api.getProjects();
   }
 
+  // ---- The phone layout's four screens ------------------------------
+  //
+  // Below the desktop breakpoint the remote page's four side-by-side
+  // panes become four cards that each fill the screen, in the same
+  // left-to-right order: the chats (the history drawer), the chat,
+  // the open file (a content tab shown in place of the chat) and the
+  // task info (the right drawer).  The card on view (its screen,
+  // below) is read from the drawers and the active tab, so the buttons
+  // that open the drawers, the tab strip, the gestures that turn the
+  // cards (init, "The phone layout's four cards") and the screen
+  // switcher stay in step.
+  const SCREEN_CHATS = 0;
+  const SCREEN_CHAT = 1;
+  const SCREEN_FILE = 2;
+  const SCREEN_INFO = 3;
+
+  /** The mobile screen on view now. */
+  function mobileScreen() {
+    if (sidebar.classList.contains('open')) return SCREEN_CHATS;
+    if (metaPanel && metaPanel.classList.contains('open')) {
+      return SCREEN_INFO;
+    }
+    const active = getTab(activeTabId);
+    return active && active.isContentTab ? SCREEN_FILE : SCREEN_CHAT;
+  }
+
+  /** The content tab the file screen shows: the active one, else the
+   *  file viewed last, else the first open one; null when none. */
+  function mobileFileTab() {
+    const active = getTab(activeTabId);
+    if (active && active.isContentTab) return active;
+    const last = getTab(lastViewedContentTabId);
+    if (last && last.isContentTab) return last;
+    return tabs.find(t => t.isContentTab) || null;
+  }
+
+  // mobilecards-coverage:start
+  // ---- The phone's screen switcher -----------------------------------
+  //
+  // #phone-nav (chat.html) is the map of the four screens: a button
+  // for each, in their order, and a pill that stands under the button
+  // of the one on view.  Where the pill stands is its own custom
+  // property --nav-pos, in screens from the left: a whole number at
+  // rest, and the part of the way its card has gone while a finger
+  // holds one (holdCard), when the bar wears the class `dragging`.
+  // The property is written on the pill, whose transform reads it
+  // (remote-codex.css), and not on the bar: there every box in the
+  // bar would inherit it and be restyled at each move of a finger,
+  // and a property registered as not inherited, which the pill alone
+  // takes from the bar by `inherit`, is not worked out again in
+  // WebKit (every browser on an iPhone) when the bar's value changes:
+  // the pill never left its first button there.  A press on a button
+  // turns to its card as a swipe does (onPhoneNavClick).
+  //
+  // The data-screen of the bar's buttons, by SCREEN_* constant.
+  const SCREEN_NAMES = ['chats', 'chat', 'file', 'info'];
+  // The id of the notice that a press on the Content button raises while
+  // no file is open (onPhoneNavClick).
+  const NO_FILE_NOTICE = 'no-file-open';
+  const phoneNav = document.getElementById('phone-nav');
+  const phoneNavPill = document.getElementById('phone-nav-pill');
+  // The cards' motion, which the bar follows: cardDrag is the card
+  // that follows a finger now and how far that finger is along (px,
+  // negative: to the left); cardTurn the turn between the chat and
+  // the file that the cover is coming in for.
+  let cardDrag = null;
+  let cardTurn = null;
+
+  /**
+   * Bring the screen switcher in step with the cards.  The pill
+   * stands under the button of the screen on view, or of the one a
+   * turn under the cover is going to (as soon as the turn starts);
+   * that button is current, and the Content button
+   * says that it has no card while no file is open (aria-disabled:
+   * a disabled button would get no press, and a press on it says
+   * how a file is opened, onPhoneNavClick).  While a finger holds a
+   * card the pill is that finger's (holdCard) and stays where it is.
+   * The notice of that press is for the screen it came up on: it
+   * leaves as another screen comes on view (the settings open on
+   * the chat's, from the chats'), whose controls it would lie over.
+   *
+   * Whatever changes what mobileScreen() and mobileFileTab() read
+   * ends here: the drawers (openHistorySidebar, closeSidebar,
+   * setMetaDrawerOpen, applyRemoteDesktop), the tabs (renderTabBar)
+   * and the cards' motion (dropCard, coverTurn, finishCardTurn).
+   */
+  function syncPhoneNav() {
+    const screen = cardTurn ? cardTurn.next : mobileScreen();
+    if (!cardDrag) phoneNavPill.style.setProperty('--nav-pos', String(screen));
+    for (const btn of phoneNav.querySelectorAll('.phone-nav-btn')) {
+      const own = SCREEN_NAMES.indexOf(btn.dataset.screen);
+      if (own !== screen) {
+        btn.removeAttribute('aria-current');
+      } else if (!btn.hasAttribute('aria-current')) {
+        btn.setAttribute('aria-current', 'page');
+        removeNotification(NO_FILE_NOTICE);
+      }
+      if (own === SCREEN_FILE)
+        btn.setAttribute('aria-disabled', String(!mobileFileTab()));
+    }
+  }
+  // mobilecards-coverage:end
+
   function init() {
+    // The projects and the chats in them are asked for first, before
+    // the first page of the Chats list (setupEventListeners asks for
+    // it where the list is docked): the daemon answers a page's
+    // commands in turn, so the list is first drawn with its project
+    // panels and no chat is pushed down by them a moment later.
+    api.getProjects();
     setupEventListeners();
     renderTabBar();
     // Show the composer draft adopted into the boot tab's inputValue —
@@ -41007,7 +48724,126 @@
     return !shift && !isMobileRemote;
   }
 
+  // usability-coverage:start
+  /**
+   * A key pressed in the composer's "..." menu: Up, Down, Home and
+   * End move the keyboard among the menu's items, as in every menu
+   * of the page (menuKeyNav).  The separators between the menu's
+   * groups are no items, and neither is an item that is disabled
+   * while its request runs.
+   *
+   * @param {KeyboardEvent} e The key; its currentTarget is the menu.
+   */
+  function onMoreMenuKey(e) {
+    window.ContentContextMenu.menuKeyNav(
+      e,
+      Array.from(
+        e.currentTarget.querySelectorAll('.more-menu-item:not(:disabled)'),
+      ),
+      null,
+    );
+  }
+  // usability-coverage:end
+
+  const phoneHeights = new Map();
+  let phoneKeyboardUp = false;
+
+  /**
+   * Compare the visible height with the full height at this width.
+   * A turn can show us a width for the first time with the keyboard
+   * already up. Keep it up until the view grows there; only then do
+   * we have a full height to compare with on the next turn.
+   * Some phones shrink only the visual viewport: keep fixed content
+   * above the inset those leave, but don't follow a pinch zoom.
+   * Android Back can dismiss the keyboard without taking focus from
+   * the field. Give the bar its row back then, not on blur alone.
+   * @param {Event} [e] A resize or scroll of the visual viewport.
+   */
+  function syncPhoneKeyboard(e) {
+    const view = window.visualViewport;
+    const inset =
+      view.scale === 1
+        ? Math.max(0, window.innerHeight - view.height - view.offsetTop)
+        : 0;
+    document.body.style.setProperty('--phone-keyboard', `${inset}px`);
+    if (e?.type === 'scroll' || view.scale !== 1) return;
+    const classes = document.body.classList;
+    const seen = phoneHeights.get(view.width);
+    const shortened = seen?.full
+      ? view.height < seen.height
+      : phoneKeyboardUp && (!seen || view.height <= seen.height);
+    phoneKeyboardUp =
+      shortened &&
+      (classes.contains('phone-editing') ||
+        document.activeElement.matches(':read-write'));
+    if (!seen || !phoneKeyboardUp) {
+      phoneHeights.set(view.width, {
+        height: view.height,
+        full: !phoneKeyboardUp,
+      });
+    }
+    if (phoneKeyboardUp) {
+      classes.add('phone-editing', 'phone-keyboard');
+    } else if (classes.contains('phone-keyboard')) {
+      classes.remove('phone-editing', 'phone-keyboard');
+    }
+  }
+
+  /**
+   * Hide the switcher for text fields, including contenteditable. A
+   * :has(:focus:read-write) on the body makes the browser restyle the
+   * page even when only the pinned prompt changes as the chat scrolls.
+   * A button such as Clear can take focus on press and give it back
+   * on click, without a resize in between. The field gets the layout
+   * of the keyboard that's still up. After Back, typing in the same
+   * field fades the bar again even without a new focus event.
+   * @param {Event} e A focus change, edit or press in the page.
+   */
+  function syncPhoneEditing(e) {
+    const classes = document.body.classList;
+    const next =
+      e.type === 'focusout' ? e.relatedTarget : document.activeElement;
+    const editing =
+      classes.contains('phone-edit-press') || !!next?.matches(':read-write');
+    classes.toggle('phone-editing', editing);
+    classes.toggle('phone-keyboard', editing && phoneKeyboardUp);
+  }
+
+  /**
+   * A tap moves focus on mousedown, before the browser picks the
+   * mouseup target. Keep the field's layout until then, or the bar
+   * pushes Send out from under the finger and the click misses it.
+   * A drag or a switch to another window can take the release away.
+   *
+   * @param {Event} e The press, release or interruption.
+   */
+  function holdPhoneEditLayout(e) {
+    const classes = document.body.classList;
+    if (e.type === 'mousedown') {
+      if (
+        classes.contains('phone-editing') &&
+        !classes.contains('remote-desktop')
+      )
+        classes.add('phone-edit-press');
+    } else if (classes.contains('phone-edit-press')) {
+      classes.remove('phone-edit-press');
+      syncPhoneEditing(e);
+    }
+  }
+
   function setupEventListeners() {
+    if (isMobileRemote && window.visualViewport) {
+      document.addEventListener('focusin', syncPhoneEditing, true);
+      document.addEventListener('focusout', syncPhoneEditing, true);
+      document.addEventListener('input', syncPhoneEditing, true);
+      document.addEventListener('mousedown', holdPhoneEditLayout, true);
+      document.addEventListener('mouseup', holdPhoneEditLayout, true);
+      document.addEventListener('dragstart', holdPhoneEditLayout, true);
+      window.addEventListener('blur', holdPhoneEditLayout);
+      window.visualViewport.addEventListener('resize', syncPhoneKeyboard);
+      window.visualViewport.addEventListener('scroll', syncPhoneKeyboard);
+      syncPhoneKeyboard();
+    }
     sendBtn.addEventListener('click', sendMessage);
     // The page is served with enterkeyhint="send"; where Enter adds a
     // line instead, the keyboard must show its Enter key.
@@ -41132,20 +48968,8 @@
     autocomplete.addEventListener('mousedown', e => {
       e.preventDefault();
     });
-    stopBtn.addEventListener('click', () => {
-      // On a content tab the stop must land on the run of the chat it
-      // stands for, not on the file view's id.
-      const target = chatTargetTabId();
-      markStopping(target, true);
-      // The click is for the run the tab shows: held back while the
-      // connection is down, it must not stop a task started since.
-      const shown = getTab(target);
-      api.stop(
-        shown && shown.runStart
-          ? {tabId: target, runStartTs: shown.runStart}
-          : {tabId: target},
-      );
-    });
+    stopBtn.addEventListener('click', stopShownTask);
+    if (drawerStopBtn) drawerStopBtn.addEventListener('click', stopShownTask);
     if (shareBtn) {
       shareBtn.addEventListener('click', () => {
         if (shareInFlight) return;
@@ -41211,43 +49035,21 @@
       });
     }
 
-    /** Ask, under the row of "Reset Server", whether to restart the
-     *  server while a task runs. */
-    function openServerResetConfirm() {
-      if (!serverResetConfirmModal) return;
-      serverResetConfirmModal.hidden = false;
-      // Enter must never abort the running task by default: the safe
-      // button (Cancel) takes focus, the destructive one is a deliberate
-      // Tab/click away.
-      const safeBtn = serverResetConfirmCancelBtn || serverResetConfirmOkBtn;
-      if (safeBtn) {
-        try {
-          safeBtn.focus();
-        } catch (_err) {}
-      }
-      // The focus brings only its button into the settings' view: the
-      // question shows whole, its text and both answers.
-      serverResetConfirmModal.scrollIntoView({block: 'nearest'});
-    }
-    /** Take the question back; the focus it held returns to the
-     *  button that asked (handFocusBack). */
-    function closeServerResetConfirm() {
-      if (!serverResetConfirmModal) return;
-      handFocusBack(serverResetConfirmModal, serverResetBtn);
-      serverResetConfirmModal.hidden = true;
-    }
-    function isServerResetConfirmOpen() {
-      return !!(serverResetConfirmModal && !serverResetConfirmModal.hidden);
-    }
-
     if (serverResetBtn) {
       serverResetBtn.addEventListener('click', e => {
         e.preventDefault();
         e.stopPropagation();
         if (isServerResetConfirmOpen()) return;
-        const agentRunning = tabs.some(tab => tab && tab.isRunning);
+        // A task submitted but not yet announced (its prompt still
+        // unacknowledged) is about to run: it is asked about too.
+        const agentRunning = tabs.some(
+          tab => tab && (tab.isRunning || tab.unackedPrompts.length > 0),
+        );
         if (!agentRunning) {
-          api.serverReset();
+          // Nobody was asked: a daemon that runs a task all the same
+          // (another window's) has this page ask before it restarts
+          // (`server_reset_confirm`).
+          api.serverReset({confirmed: false});
           return;
         }
         openServerResetConfirm();
@@ -41270,7 +49072,7 @@
         e.preventDefault();
         e.stopPropagation();
         closeServerResetConfirm();
-        api.serverReset();
+        api.serverReset({confirmed: true});
       });
     }
     if (serverResetConfirmCancelBtn) {
@@ -41341,12 +49143,19 @@
       if (e.key === 'Enter') {
         e.preventDefault();
         const ti = modelDDIdx >= 0 ? modelDDIdx : 0;
-        if (items[ti]) items[ti].click();
+        if (!items[ti]) return;
+        // The pick closes the list, and the keyboard goes back to the
+        // button the list was open for, as on Escape: the search box
+        // of a list on its way out takes no more keys.
+        const field = modelDDField;
+        items[ti].click();
+        (field || modelBtn).focus();
       }
     });
     // Escape closes the list wherever the keyboard is in it (the search
-    // box, its clear button), and the keyboard goes back to the
-    // "Default model" button the list was open for.
+    // box, its clear button), and the keyboard goes back to the button
+    // the list was open for: a "Default model" button, or the
+    // composer's own.
     modelDropdown.addEventListener('keydown', e => {
       // Keys inside an IME composition belong to the IME.
       if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
@@ -41354,7 +49163,7 @@
       // chatdefaults-coverage:start
       const field = modelDDField;
       closeModelDD();
-      if (field) field.focus();
+      (field || modelBtn).focus();
       // chatdefaults-coverage:end
     });
     // A list open for a "Default model" button sits inside the form
@@ -41389,16 +49198,36 @@
         hideAC();
       }
     });
+    /**
+     * Bring the Chats drawer in.  Focus follows it, as it does the
+     * task info's (setMetaDrawerOpen): it lands on the drawer's close
+     * button or, on a phone, which hides that button, on the card
+     * itself, which can take the focus while it is open and no longer
+     * (closeSidebar, applyRemoteDesktop); the search box would raise
+     * the soft keyboard.  The drawer comes to the reader: the page
+     * does not scroll to where it slides in from.
+     */
     function openHistorySidebar() {
       sidebar.classList.add('open');
+      syncPhoneNav();
+      if (isMobileRemote) {
+        sidebar.tabIndex = -1;
+        sidebar.focus({preventScroll: true});
+      } else {
+        sidebarClose.focus({preventScroll: true});
+      }
       paintCachedHistory();
       requestHistoryFromStart();
       // The drawer may have missed task news while closed.
       refreshSidebarDataViews(false);
     }
+    // The burger brings the chats in as the screen switcher does
+    // (turnCardTo): one card is on show at a time, so the task info
+    // goes when they come, and a turn between the chat and the file
+    // that is under way ends first.
     function toggleHistorySidebar() {
       if (sidebar.classList.contains('open')) closeSidebar(true);
-      else openHistorySidebar();
+      else turnCardTo(SCREEN_CHATS);
     }
     if (menuBtn) {
       menuBtn.addEventListener('click', toggleHistorySidebar);
@@ -41435,6 +49264,7 @@
         moreMenu.classList.toggle('open', open);
         moreBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
       });
+      moreMenu.addEventListener('keydown', onMoreMenuKey);
       // Close on any menu item click.  Capture phase, so an item whose
       // own handler stops the click still closes it.
       moreMenu.addEventListener(
@@ -41478,17 +49308,25 @@
     document
       .querySelectorAll('.launcher-tile[data-enterprise]')
       .forEach(tile => tile.addEventListener('click', onEnterpriseTileClick));
-    bindButton('office-btn', onOfficeClick);
+    document
+      .querySelectorAll('.launcher-tile[data-office-app]')
+      .forEach(tile => tile.addEventListener('click', onOfficeAppClick));
     bindButton('connect-btn', onConnectClick);
     // @@singularity:view-button-bind@@
     bindButton('autocommit-btn', triggerManualGitCommit);
     bindButton('create-pr-btn', triggerCreatePr);
     sidebarClose.addEventListener('click', () => closeSidebar(true));
     // The mobile task-info drawer (remote < 900px): toggled from the
-    // composer's footer, dismissed by its close button.
+    // composer's footer, dismissed by its close button.  It comes in
+    // as the screen switcher brings it (turnCardTo), the chats sent
+    // back and a turn that is under way ended.
     if (metaDrawerBtn) {
       metaDrawerBtn.addEventListener('click', () => {
-        setMetaDrawerOpen(!(metaPanel && metaPanel.classList.contains('open')));
+        if (metaPanel && metaPanel.classList.contains('open')) {
+          setMetaDrawerOpen(false);
+        } else {
+          turnCardTo(SCREEN_INFO);
+        }
       });
     }
     if (metaCloseBtn) {
@@ -41550,40 +49388,12 @@
     document.addEventListener('keydown', onPopupEscape);
     // ---- The phone layout's four cards, swiped left and right --------
     //
-    // Below the desktop breakpoint the remote page's four side-by-side
-    // panes become four cards that each fill the screen, in the same
-    // left-to-right order: the chats (the history drawer), the chat,
-    // the open file (a content tab shown in place of the chat) and the
-    // task info (the right drawer).  A swipe turns one card in the
+    // The four screens of the phone layout (SCREEN_*, mobileScreen) are
+    // cards that each fill the screen.  A swipe turns one card in the
     // finger's direction; the file is skipped while no content tab is
     // open, and a swipe back from it returns to the chat it was reached
-    // from.  The card on view (its screen, below) is read from the
-    // drawers and the active tab, so the buttons that open the drawers
-    // and the tab strip stay in step with the gesture.
-    const SCREEN_CHATS = 0;
-    const SCREEN_CHAT = 1;
-    const SCREEN_FILE = 2;
-    const SCREEN_INFO = 3;
-
-    /** The mobile screen on view now. */
-    function mobileScreen() {
-      if (sidebar.classList.contains('open')) return SCREEN_CHATS;
-      if (metaPanel && metaPanel.classList.contains('open')) {
-        return SCREEN_INFO;
-      }
-      const active = getTab(activeTabId);
-      return active && active.isContentTab ? SCREEN_FILE : SCREEN_CHAT;
-    }
-
-    /** The content tab the file screen shows: the active one, else the
-     *  file viewed last, else the first open one; null when none. */
-    function mobileFileTab() {
-      const active = getTab(activeTabId);
-      if (active && active.isContentTab) return active;
-      const last = getTab(lastViewedContentTabId);
-      if (last && last.isContentTab) return last;
-      return tabs.find(t => t.isContentTab) || null;
-    }
+    // from.  A press on a button of the screen switcher (#phone-nav)
+    // turns to that button's card the same way.
 
     /** Put *screen* (a SCREEN_* constant) on view. */
     function showMobileScreen(screen) {
@@ -41606,7 +49416,11 @@
       }
       if (!active || !active.isContentTab) return;
       const chat = getTab(chatTabIdForHost());
+      // The file's last chat may have closed (here or on another
+      // surface): the chat's card is then a fresh chat, as it is when
+      // the last tab closes (closeTab).
       if (chat) switchToTab(chat.id);
+      else createNewTab();
     }
 
     /** The view of the streamed browser page *target* is part of (the
@@ -41658,12 +49472,9 @@
     // comes in over the one on view and gives way to it once it covers
     // the screen.
     //
-    // cardDrag is the card that follows a finger now and how far that
-    // finger is along (px, negative: to the left); cardTurn the turn
-    // between the chat and the file that the cover is coming in for.
+    // What moves now is kept in cardDrag and cardTurn, beside the
+    // screen switcher that follows them (syncPhoneNav).
     const cardCover = document.getElementById('card-cover');
-    let cardDrag = null;
-    let cardTurn = null;
 
     /** The screen a swipe in *direction* ('left' / 'right') turns to
      *  from the one on view, skipping the file while no content tab is
@@ -41691,29 +49502,47 @@
     /** Hold *card* (see movingCard), which turns to the screen *next*,
      *  *dx* px along from where it rests: it is the card that follows
      *  the finger until dropCard().  The cover is first named after
-     *  the chat or the file it stands in for, and put on its side. */
+     *  the chat or the file it stands in for, and put on its side.
+     *  The pill of the screen switcher goes the same part of the way
+     *  from the button of the screen on view to that of *next*.
+     *  While the finger keeps the same card, a move writes that
+     *  card's transform and the pill's custom property and nothing
+     *  else (the window is measured before either is written), so
+     *  the page is not laid out again under the finger. */
     function holdCard(card, next, dx) {
+      const screen = mobileScreen();
+      const along = Math.abs(dx) / window.innerWidth;
       if (!cardDrag || cardDrag.el !== card.el) {
         dropCard();
         if (card.el === cardCover) {
+          // With no chat left the chat that comes is a fresh one
+          // (showMobileScreen): the cover wears the name it will have.
           const tab =
             next === SCREEN_FILE ? mobileFileTab() : getTab(chatTabIdForHost());
-          cardCover.textContent = tab ? tabLabel(tab) : '';
+          cardCover.textContent = tab ? tabLabel(tab) : clipTabTitle('');
           cardCover.className = card.rest < 0 ? 'from-left' : '';
         }
+        card.el.classList.add('card-dragged');
+        phoneNav.classList.add('dragging');
       }
       cardDrag = {el: card.el, dx};
-      card.el.classList.add('card-dragged');
       card.el.style.transform = `translateX(calc(${card.rest}% + ${dx}px))`;
+      phoneNavPill.style.setProperty(
+        '--nav-pos',
+        String(screen + (next - screen) * along),
+      );
     }
 
     /** Let go of the card that follows the finger, if any: it slides
-     *  to where its state puts it. */
+     *  to where its state puts it, and so does the pill of the screen
+     *  switcher. */
     function dropCard() {
       if (!cardDrag) return;
       cardDrag.el.classList.remove('card-dragged');
       cardDrag.el.style.transform = '';
       cardDrag = null;
+      phoneNav.classList.remove('dragging');
+      syncPhoneNav();
     }
 
     /** Whether the page is zoomed in: it pans under a finger then.
@@ -41763,13 +49592,22 @@
     }
 
     /** Turn one card along in *direction* ('left' / 'right'), if
-     *  there is one that way.  A drawer slides from where the finger
-     *  left it; the chat and the file change under the cover. */
+     *  there is one that way. */
     function turnCard(direction) {
+      // A turn under way ends first: the card that comes is the
+      // neighbour of the one it shows.
+      finishCardTurn();
+      turnCardTo(nextMobileScreen(direction));
+    }
+
+    /** Turn to the screen *next* (a SCREEN_* constant) from another
+     *  one; null, or the screen on view, turns nothing.  A drawer
+     *  slides from where the finger left it; the chat and the file
+     *  change under the cover. */
+    function turnCardTo(next) {
       finishCardTurn();
       const screen = mobileScreen();
-      const next = nextMobileScreen(direction);
-      if (next !== null) {
+      if (next !== null && next !== screen) {
         // The file that fills the window (media/panelExpand.js) lies
         // over the drawers and the cover: it gives the window back to
         // the card that comes.
@@ -41793,12 +49631,14 @@
         // left the last time.
         void cardCover.offsetWidth;
       }
+      // The turn is under way from here: the pill of the screen
+      // switcher sets out for *next* as the cover is let go.
+      cardTurn = {next, timer: 0};
       cardCover.classList.add('turning');
       dropCard();
       const seconds = parseFloat(
         window.getComputedStyle(cardCover).transitionDuration,
       );
-      cardTurn = {next, timer: 0};
       if (seconds > 0) {
         cardTurn.timer = setTimeout(finishCardTurn, seconds * 1000);
       } else {
@@ -41815,14 +49655,52 @@
       cardTurn = null;
       if (!splitLayout()) showMobileScreen(next);
       cardCover.className = 'leaving';
+      // The screen that came may be another than the turn set out for
+      // (its file was closed meanwhile): the switcher says which.
+      syncPhoneNav();
     }
+
+    /** A press on a button of the screen switcher turns to its card,
+     *  as a swipe does.  The Content button turns nothing while no file
+     *  is open: a notice that leaves by itself says how one is
+     *  opened, one notice however often the button is pressed. */
+    function onPhoneNavClick(e) {
+      const btn = e.target.closest('.phone-nav-btn');
+      if (!btn) return;
+      if (btn.getAttribute('aria-disabled') === 'true') {
+        showNotification({
+          id: NO_FILE_NOTICE,
+          title: 'No file is open',
+          message:
+            'Tap a file name in a chat, or pick one in Apps under Explorer.',
+        });
+        return;
+      }
+      turnCardTo(SCREEN_NAMES.indexOf(btn.dataset.screen));
+    }
+
+    /** Left and Right move the focus along the buttons of the screen
+     *  switcher and stop at its ends.  A chord (Alt+Left: the
+     *  browser's Back) is not theirs. */
+    function onPhoneNavKey(e) {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const btns = Array.from(phoneNav.querySelectorAll('.phone-nav-btn'));
+      const step = e.key === 'ArrowRight' ? 1 : -1;
+      const to = btns[btns.indexOf(e.target) + step];
+      if (!to) return;
+      e.preventDefault();
+      to.focus();
+    }
+    phoneNav.addEventListener('click', onPhoneNavClick);
+    phoneNav.addEventListener('keydown', onPhoneNavKey);
     // mobilecards-coverage:end
 
-    /** The sideways scroll offsets of the open Monaco editors: an
+    /** The sideways scroll offset of each open Monaco editor: an
      *  editor scrolls through transforms, so mobileSwipe.js cannot tell
      *  from the DOM that a drag scrolled it. */
     function editorScrollLefts() {
-      const lefts = [];
+      const lefts = new Map();
       tabs.forEach(t => {
         const editor = t.contentEditor;
         if (!editor) return;
@@ -41831,7 +49709,7 @@
         const sides = editor.getModifiedEditor
           ? [editor.getOriginalEditor(), editor.getModifiedEditor()]
           : [editor];
-        sides.forEach(side => lefts.push(side.getScrollLeft()));
+        sides.forEach(side => lefts.set(side, side.getScrollLeft()));
       });
       return lefts;
     }
@@ -41888,50 +49766,11 @@
         passive: true,
       });
     }
-    // ---- The swipe hint ----------------------------------------------
-    //
-    // A phone has no buttons for the chats and task-info screens (see
-    // body.remote-mobile), and nothing on the page shows that they are
-    // swiped to.  So the first time the page is on the phone layout it
-    // says so in a sticky notice, until the user ticks "Do not show
-    // this again" (kept in this browser's localStorage: the gesture is
-    // this device's, and a desktop never shows the notice).
-    const SWIPE_HINT_KEY = 'kiss-swipe-hint-dismissed';
-    let swipeHintShown = false;
-
-    /** Record the hint's "Do not show this again" choice. */
-    function dismissSwipeHint() {
-      try {
-        window.localStorage.setItem(SWIPE_HINT_KEY, '1');
-      } catch {}
-    }
-
-    /** Show the swipe hint, once per page, on a phone that has not
-     *  opted out. */
-    function showSwipeHint() {
-      if (swipeHintShown || !isMobileRemote || !window.MobileSwipe) return;
-      let dismissed = false;
-      try {
-        dismissed = window.localStorage.getItem(SWIPE_HINT_KEY) === '1';
-      } catch {}
-      if (dismissed) return;
-      swipeHintShown = true;
-      showNotification({
-        id: 'swipe-hint',
-        severity: 'info',
-        sticky: true,
-        title: 'Swipe to see the other panels',
-        message:
-          'Swipe left or right across the middle of the screen to move ' +
-          'between the chat history, the chat, the open files, and the side panel.',
-        dontShowAgain: true,
-        onDontShowAgain: dismissSwipeHint,
-      });
-    }
     setupWorkspaceViews();
     setupChatWorkDir();
     setupProjects();
     applyRemoteTheme(appearance.theme);
+    followSystemScheme();
     applyFontSize();
     setupPaneLayout();
     if (typeof window.matchMedia === 'function') {
@@ -41945,6 +49784,11 @@
           // Desktop docks the task-info panel permanently; the mobile
           // drawer state must not linger under it.
           setMetaDrawerOpen(false);
+          // It docks the chats too: the card of a phone, which held
+          // the focus itself (openHistorySidebar), can no longer, and
+          // hands it on as when it closes (closeSidebar).
+          if (document.activeElement === sidebar) focusSidebarStandIn();
+          sidebar.removeAttribute('tabindex');
           if (!sidebar.classList.contains('open')) {
             sidebar.classList.add('open');
             paintCachedHistory();
@@ -41959,7 +49803,6 @@
           // (and inert, so its off-screen close button leaves the tab
           // order — setMetaDrawerOpen re-checks the body class).
           setMetaDrawerOpen(false);
-          showSwipeHint();
         }
         // Desktop puts the panes side by side; narrower windows stack
         // them (a content tab replaces the chat).
@@ -41967,11 +49810,36 @@
         // A task starts in compact mode in the narrower layout; the
         // task update is polled as the layout and the mode now have it.
         setCompactLayout(!desktopMq.matches);
+        // The Chats drawer was opened or closed here, past the
+        // functions that tell the phone's screen switcher.
+        syncPhoneNav();
+      };
+      /**
+       * The window has crossed the least width of the desktop layout.
+       * The body is marked while the layout changes and until the
+       * styles of the new one hold (remote-codex.css, .layout-crossing:
+       * under the mark no pane has a transition, and a docked pane is
+       * clear).  A panel that is a drawer again is closed at once, not
+       * seen sliding away across the chat from where it stood docked,
+       * and a pane that is docked again fades in from clear when the
+       * mark goes.  The page's box is read so that the styles under
+       * the mark hold before the transitions are back; and the mark
+       * goes whatever the change of layout ran into, for a docked pane
+       * left under it would stay clear.
+       */
+      const crossRemoteDesktop = () => {
+        document.body.classList.add('layout-crossing');
+        try {
+          applyRemoteDesktop();
+          document.body.getBoundingClientRect();
+        } finally {
+          document.body.classList.remove('layout-crossing');
+        }
       };
       if (typeof desktopMq.addEventListener === 'function') {
-        desktopMq.addEventListener('change', applyRemoteDesktop);
+        desktopMq.addEventListener('change', crossRemoteDesktop);
       } else if (typeof desktopMq.addListener === 'function') {
-        desktopMq.addListener(applyRemoteDesktop);
+        desktopMq.addListener(crossRemoteDesktop);
       }
       applyRemoteDesktop();
     }
@@ -42020,10 +49888,16 @@
         // and are no fields of the form: an edit of one leaves nothing
         // to save on close.
         if (e.target.closest('#tunnel-controls')) return;
+        // A text box's `input` events marked it as it was typed; the
+        // `change` its blur fires after a leave saved and cleared the
+        // marks (onSettingsLeft) is no new edit.
+        if (e.type === 'change' && isTextEntry(e.target)) return;
         // @@singularity:settings-edit-allowed-users@@
         // @@singularity:settings-edit-user-key@@
-        // The field now holds the user's own value.
-        if (e.target && e.target.id) settingsEditedFields.add(e.target.id);
+        // The field now holds the user's own value.  A custom model's
+        // name is no setting (only Add / Save send it): nothing to save.
+        if (e.target.id && e.target.id !== 'cfg-custom-model-name')
+          settingsEditedFields.add(e.target.id);
         if (e.target && e.target.id === 'cfg-max-budget') syncMaxBudgetNote();
         // Typed into a Custom Models box while an Add or Save awaits
         // its answer: a refusal must leave this newer typing alone
@@ -42079,7 +49953,10 @@
       // inside the previous one no longer apply, and the panels flip
       // to the right default NOW (the refetch below may be answered by
       // the identical-refresh fast path, which rebuilds nothing).
+      // The tasks they show or hide come or leave (settleHistoryRows).
+      const seen = seenHistoryRows();
       reapplyAllHistoryGroupCollapse(true);
+      settleHistoryRows(seen);
       requestHistory();
     });
     wireSearchClear(historySearch, historySearchClear);
@@ -42110,7 +49987,7 @@
     } = getHistoryFilterEls();
     [hfRunning, hfErrors, hfCompleted, hfFavorite, hfCron, hfSea].forEach(
       el => {
-        if (el) el.addEventListener('change', applyHistoryFilterVisibility);
+        if (el) el.addEventListener('change', showHistoryFilterChange);
       },
     );
     // A date the user picked is theirs: the history reply's range no
@@ -42133,8 +50010,11 @@
       if (!el) return;
       el.addEventListener('change', () => {
         resetHistoryPagination();
+        // What hides or folds meanwhile leaves (settleHistoryRows).
+        const seen = seenHistoryRows();
         applyHistoryFilterVisibility();
         if (el === hfTag) reapplyAllHistoryGroupCollapse(true);
+        settleHistoryRows(seen);
         requestHistory();
       });
     });
@@ -42244,6 +50124,8 @@
     window.addEventListener('message', onPreviewHello);
 
     window.addEventListener('message', onOfficeAiMessage);
+    window.addEventListener('message', onOfficeAppMessage);
+    window.addEventListener('message', onOfficeGoogleMessage);
     window.addEventListener('message', onConnectMessage);
     window.addEventListener('message', event => {
       // Daemon frames are re-dispatched by transport.js as synthetic
@@ -42255,13 +50137,26 @@
       // inject events.
       if (event.source && event.source !== window) return;
       if (!event.data || typeof event.data !== 'object') return;
+      // chatdefaults-coverage:start
+      // An answer of the daemon's own (daemonStatus is the transport's
+      // word on the connection): the strip waits for its folder from
+      // here on.
+      if (event.data.type !== 'daemonStatus') awaitWorkDir();
+      // chatdefaults-coverage:end
       handleEvent(event.data);
+      // The answer may be the one that tells the model of the chat on
+      // screen: its button is drawn once that is known.
+      awaitModelBtn();
       // @@singularity:share-rows-repaint@@
     });
 
+    // voice.js's audio goes out on the connection that is up, or not at
+    // all: the event is cancelled then (see postToDaemon there).
     window.addEventListener('kiss-voice-post', event => {
-      const detail = event && event.detail;
-      if (detail && detail.type) api.send(detail);
+      const detail = event.detail;
+      if (!detail || !detail.type || !transport.postLive(detail)) {
+        event.preventDefault();
+      }
     });
     // tips.js's "Don't show tips again": sent to the daemon as a
     // `tipsOptOut` message so the choice outlives the page.
@@ -42575,9 +50470,11 @@
    * Explorer is fetched from the daemon, a picture of a page from its
    * address) is waited for first; where it is on its machine (`path`,
    * `machine`) stays with the slot, for the daemon to name to the
-   * agent (wireAttachment).  A file that went into the message another
-   * way meanwhile (the path of one too large to attach) has said so
-   * itself: its slot goes without an error chip (`told`).
+   * agent (wireAttachment).  One that arrives as text instead
+   * ({word, notice}: the path of a file too large to attach) puts that
+   * text into the message of the chat whose composer holds `ownerFiles`
+   * by then (putInPlaceOfFile), unless the user removed its chip
+   * meanwhile, and its slot goes without an error chip.
    *
    * Args:
    *   file: The File; for one on its way, what stands for it.
@@ -42585,7 +50482,7 @@
    *   ownerFiles: The picking tab's attachment list.
    *   ownerErrors: The picking tab's attachment error list.
    *   arriving: For a file on its way, the promise of
-   *     {file, path, machine}.
+   *     {file, path, machine} or {word, notice} (machineFile).
    *
    * Returns:
    *   A promise for whether the slot now holds a usable attachment.
@@ -42597,8 +50494,18 @@
     ownerErrors,
     arriving,
   ) {
+    // Read before the first wait: the answering under way where the
+    // file was dropped.
+    const dropped = chatOfAttachments(ownerFiles);
+    const asked = dropped ? dropped.askEpoch : 0;
     try {
       const from = arriving ? await arriving : {file};
+      if (!from.file) {
+        // The chat the slot's list is in now: "+" moves it with the draft.
+        const chat = ownerFiles.includes(slot) && chatOfAttachments(ownerFiles);
+        if (chat) putInPlaceOfFile(chat, from, asked);
+        throw toldError();
+      }
       // An empty file has no bytes to send (and a browser's reader
       // gives an address without data for it, which reads as a failure).
       if (!from.file.size) throw new Error('the file is empty');
@@ -42655,7 +50562,7 @@
    *     placeholder chip shows.
    *   owner: The chat tab the file is for; the active one by default.
    *   arriving: For a file on its way, the promise of
-   *     {file, path, machine} (fillAttachmentSlot).
+   *     {file, path, machine} or {word, notice} (fillAttachmentSlot).
    *
    * Returns:
    *   A promise that settles once the slot is filled or has been dropped.
@@ -42839,12 +50746,23 @@
   async function fileFromUrl(url, name) {
     const held = fileFromDataUrl(url, name || fileNameFromUrl(url, ''));
     if (held) return held;
-    const response = await window.fetch(url);
-    if (!response.ok) throw new Error('it could not be fetched');
-    const blob = await response.blob();
+    // Bounded: a site that never sends the bytes would leave the chip
+    // (and Send) waiting, or an upload to the Explorer, for ever.
+    const blob = await withDeadline(
+      fetchBlob(url),
+      DROPPED_FILE_TIMEOUT_MS,
+      'it could not be fetched in time',
+    );
     return new window.File([blob], name || fileNameFromUrl(url, blob.type), {
       type: blob.type,
     });
+  }
+
+  /** The bytes at *url*, fetched; rejects for an answer that is not ok. */
+  async function fetchBlob(url) {
+    const response = await window.fetch(url);
+    if (!response.ok) throw new Error('it could not be fetched');
+    return response.blob();
   }
 
   /**
@@ -42877,6 +50795,38 @@
     const draft = composerTextOf(chat);
     const lead = !draft || /\s$/.test(draft) ? '' : ' ';
     setComposerTextOf(chat, draft + lead + text);
+  }
+
+  /**
+   * The chat whose composer holds the attachment list *files*: the
+   * chat on screen for the live list, else the chat that keeps it (the
+   * list moves with its draft: saveCurrentTab, takeAttachmentsFrom;
+   * a file view on screen keeps the live list of the chat it was left
+   * from).  Null for a list no chat holds any more.
+   */
+  function chatOfAttachments(files) {
+    const shown = getTab(activeTabId);
+    if (files === attachments && shown && !shown.isContentTab) return shown;
+    return tabs.find(t => !t.isContentTab && t.attachments === files) || null;
+  }
+
+  /**
+   * Put the text that came for a dropped file (*given*: {word, notice},
+   * machineFile) into the message of chat *chat*, and tell the user
+   * why.  When a question came after the drop (*asked* is the askEpoch
+   * of where it was dropped), the message the file was dropped on is
+   * parked (enterAnswerMode): the text joins it, not the answer being
+   * typed.
+   */
+  function putInPlaceOfFile(chat, given, asked) {
+    if (chat.askPendingQuestion !== null && chat.askEpoch !== asked) {
+      const draft = chat.promptDraft || '';
+      const lead = !draft || /\s$/.test(draft) ? '' : ' ';
+      chat.promptDraft = draft + lead + given.word;
+    } else {
+      putIntoMessage(chat, given.word);
+    }
+    if (given.notice) sayOfDrop(given.notice);
   }
 
   /**
@@ -43040,15 +50990,9 @@
    */
   function takeDrop(brought, chat) {
     const sorted = sortDrop(brought);
-    sorted.arriving.forEach(({name, got}) => {
-      const arriving = got.then(given => {
-        if (given.file) return given;
-        putIntoMessage(chat, given.word);
-        if (given.notice) sayOfDrop(given.notice);
-        throw toldError();
-      });
-      readFileAsAttachment({name}, chat, arriving);
-    });
+    sorted.arriving.forEach(({name, got}) =>
+      readFileAsAttachment({name}, chat, got),
+    );
     sorted.files.forEach(file => readFileAsAttachment(file, chat));
     if (sorted.notice) sayOfDrop(sorted.notice);
     if (sorted.words.length) putIntoMessage(chat, sorted.words.join(' '));
@@ -44150,7 +52094,9 @@
    * frame; a frame that left the screen (its tab was left, the
    * preview was drawn again) tells nothing of where it is in this
    * page, and the pointer comes to this page itself from then on
-   * (onPreviewDragMouseMove).
+   * (onPreviewDragMouseMove).  Its release or cancel, told after it
+   * left (the frame was hidden while the word was on its way), still
+   * ends the drag: dropped nowhere, as the frame was not there.
    */
   function onPreviewDragSaid(e) {
     const port = e.target;
@@ -44164,7 +52110,11 @@
     // The bridge is there to tell (repeatPreviewDrag).
     if (drag) drag.silent = 0;
     const box = iframe.getClientRects()[0];
-    if (!box || said.t === 'alive') return;
+    if (!box) {
+      if (drag && (said.t === 'end' || said.t === 'cancel')) endPreviewDrag();
+      return;
+    }
+    if (said.t === 'alive') return;
     const x = box.left + iframe.clientLeft + said.x;
     const y = box.top + iframe.clientTop + said.y;
     if (said.t === 'start') startPreviewDrag(port, said, x, y);
@@ -44818,7 +52768,7 @@
       // project's default, else the default of its machine.
       model: chatModel(activeTabId),
       tabId: activeTabId,
-      // The machine the tab's tasks run on (the bottom strip's
+      // The machine the tab's tasks run on (the top strip's
       // drop-down); '' is this machine.  Sent: the daemon's binding
       // is the pick from here on.
       machine: tabMachine(activeTabId),
@@ -44903,6 +52853,9 @@
       tabMachinePicks.set(tab.id, msg.machine);
     }
     persistTabState();
+    // The welcome page stays where it stands while the composer
+    // loses the lines of the prompt.
+    holdWelcome();
     resetComposerAfterSend();
     playSendSound(tabChatSounds(tab, 'send_sound'));
   }
@@ -45020,7 +52973,7 @@
     document.body.classList.toggle('ask-answering', answering);
     // On a phone Enter adds a line (enterSends): the Send button answers.
     inp.placeholder = !answering
-      ? inp.dataset.defaultPlaceholder
+      ? taskHint
       : isMobileRemote
         ? 'Type your answer and tap Send'
         : 'Type your answer and press Enter';
@@ -45091,6 +53044,7 @@
    *
    * @param {object} tab The tab the refusal is for.
    * @param {Array<string>|undefined} ids The prompt ids it names.
+   * @returns {Array<object>} The refused prompts (unackedPrompt).
    */
   function restoreRefusedPrompt(tab, ids) {
     // A refusal that names no prompt is the oldest waiting one's (the
@@ -45098,7 +53052,7 @@
     // down after its echo) or not (a run refused unechoed, too long
     // say, or a follow-up).
     const refused = answeredPrompts(tab, ids, () => true);
-    if (!refused.length) return;
+    if (!refused.length) return refused;
     stopWaitingFor(tab, refused);
     refused.forEach(p => forgetWaitingPrompt(tab, p));
     // Several at once are the messages a finished task left, refused
@@ -45111,6 +53065,7 @@
       continueTaskId: selected.continueTaskId,
       selectionEpoch: selected.selectionEpoch,
     });
+    return refused;
   }
 
   /**
@@ -45329,6 +53284,9 @@
     }
   }
 
+  // How many times a tab entered answer mode (tab.askEpoch).
+  let askEpochs = 0;
+
   // Entering answer mode: whatever the user had typed was a prompt, so it
   // is parked in tab.promptDraft and the composer starts empty for the
   // answer. Text typed before a question is never sent as its answer.
@@ -45339,6 +53297,7 @@
   // that Enter.
   function enterAnswerMode(tab, question) {
     tab.askPendingQuestion = question;
+    tab.askEpoch = ++askEpochs;
     tab.awaitingAttachments = null;
     const check = workDirChecks.get(
       workDirCheckKey(tabMachine(tab.id), tab.id),
@@ -45369,6 +53328,7 @@
   function retireAskForTab(tab) {
     tab.askPendingQuestion = null;
     tab.askQuestionId = '';
+    tab.askEpoch = 0;
     tab.askPanelAdded = false;
     const panel = lastQuestionPanel(tab);
     if (panel) setQuestionPanelPending(panel, false);
@@ -45530,11 +53490,14 @@
   function renderModelItem(m, current) {
     const d = mkEl('div', 'model-item' + (m.name === current ? ' active' : ''));
     // Entries that are not priced models (the ``autorouter`` / ``bestrouter`` SEAs)
-    // carry a ``cost_label`` string instead of per-1M prices.
-    const price =
+    // carry a ``cost_label`` string instead of per-1M prices.  A price
+    // below half a cent gets four decimals (fmtCost): two would show a
+    // model that is charged for as "$0.00 / $0.00".
+    const price = esc(
       typeof m.cost_label === 'string'
-        ? esc(m.cost_label)
-        : '$' + m.inp.toFixed(2) + ' / $' + m.out.toFixed(2);
+        ? m.cost_label
+        : fmtCost(m.inp) + ' / ' + fmtCost(m.out),
+    );
     // The name span ellipsizes from the START (RTL line, like the
     // pill label) so the distinctive end of a long name stays visible
     // and the list never scrolls horizontally on narrow screens; the
@@ -45609,6 +53572,13 @@
    * @param {string} q The search box's text.
    */
   function renderModelList(q) {
+    // The row the keyboard is on stays so while its model is listed (a
+    // models reply repaints the open list under the user's keys); a
+    // highlight left from a closed list is none (closeModelDD).
+    const sel =
+      modelDDIdx >= 0 &&
+      modelList.querySelector('.model-item.sel .model-item-name');
+    const kept = sel ? sel.textContent : null;
     modelList.innerHTML = '';
     modelDDIdx = -1;
     const ql = q.toLowerCase();
@@ -45650,6 +53620,13 @@
       }
       modelList.appendChild(renderModelItem(m, current));
     });
+    if (kept) {
+      const items = modelList.querySelectorAll('.model-item');
+      modelDDIdx = Array.from(items).findIndex(
+        it => it.querySelector('.model-item-name').textContent === kept,
+      );
+      updateSel(items, modelDDIdx);
+    }
     // Content changes only ever happen through this render, so this is
     // the one spot that must re-fit the open dropdown to the viewport.
     if (modelDropdown.classList.contains('open')) positionModelDD();
@@ -45741,6 +53718,9 @@
       field && field.dataset.kind === 'folder' ? 'folders' : 'models';
     modelSearch.placeholder = 'Search ' + what + '...';
     modelSearch.setAttribute('aria-label', 'Search ' + what);
+    // The caption says what the two numbers of a model's row are.
+    modelDropdown.querySelector('.model-list-caption').hidden =
+      what !== 'models';
     modelDropdown.classList.add('open');
     // The open list is where a cc/ model's usage tooltip would be.
     refreshModelTooltip();
@@ -45909,6 +53889,7 @@
     // project that has none of its own shows.
     if (!machine) paintProjectsPage();
     if (machine === modelsMachine) {
+      modelsAnswered = true;
       allModels = models;
       refreshModelLabel();
     }
@@ -45926,7 +53907,7 @@
   }
 
   /**
-   * Point the model picker at the machine the bottom strip's drop-down
+   * Point the model picker at the machine the top strip's drop-down
    * shows, the one the side panels show (sidebarMachine), and show the
    * model of the chat on screen (chatModel), which the chat's machine,
    * its project or the tab on screen may just have changed.  A move to
@@ -46004,7 +53985,7 @@
     if (!search || !clearBtn) return;
     // The × shows while there is a query to clear.
     search.addEventListener('input', () => {
-      clearBtn.style.display = search.value ? '' : 'none';
+      showByStyle(clearBtn, !!search.value);
     });
     clearBtn.addEventListener('click', () => {
       search.value = '';
@@ -46040,7 +54021,7 @@
     refreshModelTooltip();
     modelDropdown.style.right = '';
     modelSearch.value = '';
-    if (modelSearchClear) modelSearchClear.style.display = 'none';
+    if (modelSearchClear) showByStyle(modelSearchClear, false);
     modelDDIdx = -1;
   }
 
@@ -46182,6 +54163,44 @@
     if (POPOVERS && menu.matches(':popover-open')) menu.hidePopover();
   }
 
+  // The row menu that has closed and is still drawn, on its way out
+  // (the sheet has a menu fade out), or null.
+  let leavingRowMenu = null;
+
+  /**
+   * The rows of *list* are about to be replaced while a row menu is
+   * drawn in it: one that has closed and is on its way out, or the
+   * open one whose delete was confirmed (the others hold the list
+   * back, historyRowMenuParks).  The menu goes with its row; a
+   * picture of it fades where it hangs, from as opaque as the menu is
+   * seen: a copy that nothing can reach (KissPresence.remove), in the
+   * body and over everything as the top layer is, with what the
+   * sheet gives an open menu alone.
+   *
+   * @param {HTMLElement} list The list whose rows go.
+   */
+  function showRowMenuLeaving(list) {
+    const menu =
+      leavingRowMenu && list.contains(leavingRowMenu)
+        ? leavingRowMenu
+        : openRowMenuIn(list);
+    if (!menu || window.KissPresence.atOnce(menu)) return;
+    const look = window.getComputedStyle(menu);
+    const scrolled = [];
+    const picture = pictureOf(menu, scrolled);
+    picture.removeAttribute('popover');
+    picture.setAttribute('aria-hidden', 'true');
+    Object.assign(picture.style, {
+      display: look.display,
+      opacity: look.opacity,
+      backdropFilter: look.backdropFilter,
+      zIndex: 2147483647,
+    });
+    document.body.appendChild(picture);
+    scrollPictures(scrolled);
+    window.KissPresence.remove(picture);
+  }
+
   /** The row menu open in the Chats panel, if any. */
   function historyOpenRowMenu() {
     return openRowMenuIn(historyList);
@@ -46221,7 +54240,9 @@
    * panel back: the rebuild would take the menu from under the pointer.
    * A menu whose delete was confirmed (its Delete is spent) waits for
    * exactly that rebuild, which removes the deleted row and the menu
-   * with it.
+   * with it.  A menu that has closed holds nothing back: the rebuild
+   * lands as it closes, and what is still seen of the menu goes on
+   * fading (showRowMenuLeaving).
    */
   function historyRowMenuParks() {
     // @@singularity:share-parks-note@@
@@ -46380,6 +54401,7 @@
     moreBtn.className = 'sidebar-item-more';
     moreBtn.innerHTML = SIDEBAR_MORE_SVG;
     moreBtn.setAttribute('aria-label', label);
+    moreBtn.dataset.tooltip = label;
     moreBtn.popoverTargetElement = actions;
     moreBtn.addEventListener('click', e => e.stopPropagation());
     actions.setAttribute('popover', 'auto');
@@ -46389,7 +54411,11 @@
     actions.addEventListener('click', e => e.stopPropagation());
     actions.addEventListener('keydown', onSidebarRowMenuKey);
     actions.addEventListener('beforetoggle', e => {
+      leavingRowMenu = e.newState === 'open' ? null : actions;
       if (e.newState !== 'open') return;
+      // A menu opened again on its way out has not put its delete
+      // question away yet (onSidebarRowMenuGone).
+      resetInlineConfirms(actions);
       // A tooltip is drawn under the top layer: it would stick out
       // from behind the menu.
       hideTooltip();
@@ -46402,17 +54428,38 @@
         if (first) first.focus({preventScroll: true});
         return;
       }
-      // The delete question does not outlive its menu, the
-      // keyboard's return to the "…" button is no reason for
+      // The keyboard's return to the "…" button is no reason for
       // the row's tooltip (the tooltip of a row opens when something
-      // in it takes the focus), and a refresh that waited for the menu
-      // to close lands now.
-      resetInlineConfirms(actions);
+      // in it takes the focus).
       // @@singularity:share-dialog-close@@
       hideTooltip();
+      // A refresh of the list that the open menu held back lands
+      // now: nothing waits for a menu that is on its way out.
       historyMaybeApplyPending();
+      // The menu is gone when what the sheet has it fade with has
+      // ended, however that ends: at once where nothing fades.
+      const fades = actions.getAnimations ? actions.getAnimations() : [];
+      if (!fades.length) onSidebarRowMenuGone(actions);
+      else
+        Promise.allSettled(fades.map(fade => fade.finished)).then(() =>
+          onSidebarRowMenuGone(actions),
+        );
     });
     return moreBtn;
+  }
+
+  /**
+   * The row menu *actions* has closed and is drawn no more.  Its
+   * delete question does not outlive it: sooner, the question would
+   * fold back in a menu that is still seen.  A menu that was opened
+   * again meanwhile is not gone.
+   *
+   * @param {HTMLElement} actions The row's .sidebar-item-actions strip.
+   */
+  function onSidebarRowMenuGone(actions) {
+    if (actions.matches(':popover-open')) return;
+    if (leavingRowMenu === actions) leavingRowMenu = null;
+    resetInlineConfirms(actions);
   }
 
   // sharing-coverage:start
@@ -46482,6 +54529,23 @@
   function chatShared() {
     // @@singularity:chat-shared@@
     return false;
+  }
+
+  /**
+   * Whether the user may change the amount of the Max budget row of
+   * *chat* (renderMetaBudget): in a chat that takes tasks and, while
+   * its task runs, in a sub-agent's tab, which starts none.  A daemon
+   * takes the budget of a running task from the user the task runs
+   * for, and from nobody else: a task of another user is not the
+   * user's to budget, nor is an amount kept for it sent
+   * (flushAskedBudget).
+   *
+   * @param {object} chat A chat tab.
+   * @returns {boolean}
+   */
+  function mayChangeBudget(chat) {
+    // @@singularity:budget-of-another@@
+    return !!tabRunningTaskId(chat) || !chat.isSubagentTab;
   }
 
   // @@singularity:sharing-5@@
@@ -47230,41 +55294,83 @@
   }
 
   /**
-   * Time left by the Task Progress estimate, or age since this task
-   * ended.  A running row counts down to the estimate its daemon sent
-   * with it (`etaAt`; 0 says its last update had none).  A daemon of
-   * an earlier release sends none for as long as the task runs, so a
-   * row without one promises no estimate: it counts down to the one
-   * Task Progress last painted of its task (taskUpdateCache), which
-   * such a daemon does answer, and says no more than that the task
-   * runs until there is one.
+   * How this task ended ("done", "failed"), or the time left by its
+   * Task Progress estimate.  A running row shows the time left by the
+   * estimate its daemon sent with it (`etaAt`; 0 says its last update
+   * had none), aged as the Task Progress line ages it (agedEta) when
+   * the daemon sent its range and the instant it counts from too.  A
+   * daemon of an earlier release sends none for as long as the task
+   * runs, so a row without one promises no estimate: it counts down
+   * to the one Task Progress last painted of its task
+   * (taskUpdateCache), which such a daemon does answer, and says no
+   * more than that the task runs until there is one.
    */
-  function historyRowTime(data) {
-    if (data.outcome) {
-      const end = validEpochMs(data.endTs);
-      if (!isFinite(end)) return data.outcome;
-      return data.outcome + ' ' + taskLaunchedAgoText(end);
-    }
-    let etaAt = data.etaAt;
-    if (etaAt === undefined) {
+  function historyRowState(data) {
+    if (data.outcome) return data.outcome;
+    let eta = taskUpdateEta(data);
+    if (data.etaAt === undefined) {
       const kept = taskUpdateCache.get(data.taskId);
       if (!kept || !kept.eta) return 'running';
-      etaAt = kept.eta.at;
+      eta = kept.eta;
     }
-    const left = validEpochMs(etaAt) - Date.now();
+    const now = Date.now();
+    const left = eta ? validEpochMs(agedEta(eta, now).at) - now : NaN;
     if (!isFinite(left)) return 'time left unknown';
     return left > 0 ? daysHoursMinutesText(left) + ' left' : 'past estimate';
   }
 
-  /** Refresh the subtitle without rebuilding the row or disturbing an open menu. */
+  // usability-coverage:start
+  // One formatter for the hour and minute of every row: a Date's own
+  // toLocaleTimeString builds one at each call.
+  const historyClock = new Intl.DateTimeFormat([], {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  /**
+   * When the task of the subtitle *line* ended: the hour and minute
+   * where the row stands under the separator of the day it ended on,
+   * which names the day, else the age ("2 hours ago").  A chat of a
+   * project and whatever is listed under Running or Pinned stands
+   * under no day, and a chat stands under the day of its newest task
+   * only.
+   *
+   * @param {HTMLElement} line A row's .sidebar-item-sub.
+   * @returns {string} '' for a running task, and for a row whose data
+   *   carries no finish time (none is invented).
+   */
+  function historyRowEnded(line) {
+    const end = validEpochMs(line.dataset.endTs);
+    if (!isFinite(end)) return '';
+    const item =
+      line.closest('.history-chat-group') || line.closest('.sidebar-item');
+    const underItsDay =
+      !!item &&
+      item.parentElement === historyList &&
+      !HISTORY_SECTIONS[historyItemSection(item)] &&
+      historyDayBucket(end / 1000) ===
+        historyDayBucket(Number(item.dataset.ts));
+    return underItsDay ? historyClock.format(end) : taskLaunchedAgoText(end);
+  }
+
+  /**
+   * Refresh the subtitle without rebuilding the row or disturbing an
+   * open menu: the task's state, the machine of a task that ran on
+   * another one, and when a finished task ended.  The time stands
+   * last, where a narrow row cuts its line.
+   *
+   * @param {HTMLElement} line A row's .sidebar-item-sub.
+   */
   function paintHistoryRowSubLine(line) {
+    const parts = [historyRowState(line.dataset)];
     const remote = line.dataset.machineName;
-    const name = remote
-      ? machineLabel(remote)
-      : localMachineName || 'this machine';
-    const text = historyRowTime(line.dataset) + ' · ' + name;
+    if (remote) parts.push(machineLabel(remote));
+    const ended = historyRowEnded(line);
+    if (ended) parts.push(ended);
+    const text = parts.join(' · ');
     if (line.textContent !== text) line.textContent = text;
   }
+  // usability-coverage:end
 
   /**
    * Refresh the subtitles of the Chats list: the estimate kept of a
@@ -47289,6 +55395,11 @@
     } else {
       line.dataset.taskId = taskIdStr(session.task_id);
       if (session.etaAt !== undefined) line.dataset.etaAt = session.etaAt;
+      if (session.etaAskedAt) {
+        line.dataset.etaLowAt = session.etaLowAt;
+        line.dataset.etaHighAt = session.etaHighAt;
+        line.dataset.etaAskedAt = session.etaAskedAt;
+      }
     }
     paintHistoryRowSubLine(line);
     scheduleLaunchedAgoRefresh();
@@ -47310,13 +55421,10 @@
     )) {
       chip.textContent = name || 'this machine';
     }
-    historyList
-      .querySelectorAll('.sidebar-item-sub:not([data-machine-name])')
-      .forEach(paintHistoryRowSubLine);
   }
 
   /**
-   * Rebuild the WORKDIR filter: All, then the bottom strip's working
+   * Rebuild the WORKDIR filter: All, then the top strip's working
    * directories in order (the current one, then the ones adopted
    * before, newest first).  Fed by the daemon's `history` reply
    * (workDirs) and, between replies, by the client's own copy of the
@@ -47390,6 +55498,23 @@
   // one list and whether the newest reply was a full page.
   const historyOpenProjects = new Set();
   const historyProjectPages = new Map();
+  // By project id, its pages on their way: {upTo: the number
+  // (historyProjectSeq) of the last one sent, sentAt: when it went,
+  // depth: the most rows one reaches to, again: a refresh came
+  // meanwhile}.  Task news waits for them (requestHistoryProjectRows),
+  // so that no reply is outdated by the next news and the refresh asks
+  // for every row they bring.  The daemon answers in order, so the
+  // reply that echoes `upTo` is the last: the late reply of an ask
+  // given up on settles no newer one, and a lost one holds none.
+  const historyProjectAsks = new Map();
+  // The number of the last project page asked for, the `generation`
+  // its reply echoes: one sequence for every project and view.
+  let historyProjectSeq = 0;
+  // The project pages' view (WORKDIR and sharing filters, sign-in) and
+  // the number (historyProjectSeq) of its first page: a reply to an
+  // earlier view's request is not this view's.
+  let historyProjectView = '';
+  let historyProjectViewFrom = 0;
   // How many rows of one project the list asks the daemon for at a
   // time (its own page, HISTORY_PROJECT_PAGE of
   // kiss/agents/sorcar/projects.py); a reply with fewer rows than were
@@ -47405,21 +55530,28 @@
   const historyEditedSummaries = new Map();
   const HISTORY_TITLE_OVERLAY_MS = 10000;
   let historyTitleExpiryTimer = null;
+  let historyTitleExpiryDeadline = Infinity;
   let historyMidnightTimer = null;
 
   /**
    * Refresh the history once the retyped title shown for *edited*
    * (a historyEditedSummaries entry) is past its bound, unless a
-   * refresh is already due for an earlier one.
+   * refresh is already due for an earlier one: a later one waits for
+   * that refresh, which arms the next bound of what it keeps.
    */
   function scheduleHistoryTitleExpiry(edited) {
-    if (historyTitleExpiryTimer) return;
+    const deadline = edited.ts + HISTORY_TITLE_OVERLAY_MS + 100;
+    if (historyTitleExpiryTimer && deadline >= historyTitleExpiryDeadline) {
+      return;
+    }
+    clearTimeout(historyTitleExpiryTimer);
+    historyTitleExpiryDeadline = deadline;
     historyTitleExpiryTimer = setTimeout(
       () => {
         historyTitleExpiryTimer = null;
         refreshHistory();
       },
-      Math.max(0, edited.ts + HISTORY_TITLE_OVERLAY_MS + 100 - Date.now()),
+      Math.max(0, deadline - Date.now()),
     );
   }
 
@@ -47497,34 +55629,32 @@
   }
 
   /**
-   * Tell the history list which chat and task the reader is looking
-   * at now, of which machine -- the one the chat tab the Task Info
-   * rows describe is bound to (chatTargetTabId) -- and whether that
-   * tab runs a task.  The task is named by its settings: those of the
-   * spliced-in neighbour the reader scrolled to (visibleNeighbour),
-   * else the ones the Task Info rows of the tab's own task are
-   * painted from; without them the active tab's own chat binding and
-   * task id stand in.
+   * Tell Chats which task to highlight. Sub-agents have tabs but no
+   * history rows, so their whole group points to the main task. In a
+   * chat transcript the selected neighbour has its own id even when
+   * its saved settings do not.
    *
    * @returns {boolean} Whether the shown chat, task, machine or project
    *   changed, or the tab began or ceased to run a task (the highlight
    *   was repainted).
    */
   function reportVisibleTask() {
-    const s = visibleNeighbour
-      ? adjacentTaskSettings.get(visibleNeighbour) || null
-      : metaShownSettings;
-    const tab = getTab(activeTabId);
-    const chatId = String((s && s.chat_id) || (tab && tab.backendChatId) || '');
-    const rawTask =
-      s && s.task_id !== undefined && s.task_id !== null
-        ? s.task_id
-        : currentTaskId;
-    const chat = getTab(chatTargetTabId());
-    const machine = tabBoundMachine(chatTargetTabId());
+    let chat = getTab(chatTargetTabId());
+    let settings = metaShownSettings;
+    let taskId = currentTaskId;
+    if (chat?.isSubagentTab) {
+      chat = rootTabOf(chat);
+      settings = tabTaskSettings(chat);
+      taskId = chat.currentTaskId;
+    } else if (visibleNeighbour) {
+      settings = adjacentTaskSettings.get(visibleNeighbour);
+      taskId = visibleNeighbour.dataset.taskId ?? currentTaskId;
+    }
+    const chatId = String(settings?.chat_id || chat?.backendChatId || '');
+    const machine = tabBoundMachine(chat?.id);
     return setHistoryActiveTask(
       chatId,
-      taskIdStr(rawTask),
+      taskIdStr(settings?.task_id ?? taskId),
       machine,
       visibleChatProject(chatId, machine),
       !!(chat && chat.isRunning),
@@ -47593,7 +55723,13 @@
     if ((!sameTask || running) && !historyInUse) {
       historyActiveScrollPending = true;
     }
+    // What this changes in the list is shown as a move
+    // (settleHistoryRows): the panel of the chat unfolds as its task
+    // starts, that of the chat it left folds, the list scrolls to the
+    // row.  In a list that is being built it is part of that change.
+    const seen = seenHistoryRows();
     applyHistoryActiveTask();
+    settleHistoryRows(seen);
     return true;
   }
 
@@ -47771,6 +55907,23 @@
     btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   }
 
+  // usability-coverage:start
+  /**
+   * Name the header of a chat's group *text*: its title shows it, cut
+   * where the row is too narrow, and the header's tooltip holds it in
+   * full.  The title alone names the header for screen readers:
+   * without the label the name would run on into the buttons' text.
+   *
+   * @param {HTMLElement} titleEl The header's .history-chat-title.
+   * @param {string} text The chat's title.
+   */
+  function nameHistoryGroupHeader(titleEl, text) {
+    titleEl.textContent = text;
+    titleEl.parentElement.setAttribute('aria-label', text);
+    titleEl.parentElement.dataset.tooltip = text;
+  }
+  // usability-coverage:end
+
   /**
    * Keep *group*'s header naming the chat. The daemon stamps every row
    * with the chat's `chat_summary` (the 6–8 word summary written to
@@ -47795,10 +55948,8 @@
         session.chat_summary !== edited.text &&
         Date.now() - edited.ts <= HISTORY_TITLE_OVERLAY_MS
       ) {
-        if (titleEl.textContent !== edited.text) {
-          titleEl.textContent = edited.text;
-          titleEl.parentElement.setAttribute('aria-label', edited.text);
-        }
+        if (titleEl.textContent !== edited.text)
+          nameHistoryGroupHeader(titleEl, edited.text);
         scheduleHistoryTitleExpiry(edited);
         return;
       }
@@ -47825,11 +55976,7 @@
         .map(l => l.trim())
         .filter(Boolean)[0] || 'Untitled';
     if (titleEl.textContent === text) return;
-    titleEl.textContent = text;
-    // The title alone names the header for screen readers: without the
-    // label the name would run on into the buttons' and the "... ago"
-    // line's text.
-    titleEl.parentElement.setAttribute('aria-label', text);
+    nameHistoryGroupHeader(titleEl, text);
   }
 
   /**
@@ -48061,6 +56208,8 @@
    *   same reason: a read-only tab would be bound to no machine.
    */
   function openHistoryTask(s, wholeChat) {
+    // A history visit can return to the current tab without calling restoreTab.
+    collapseMobileInputDrawer();
     // The task text goes to the read-only task panel only.  #task-input
     // holds the user's own draft for the NEXT prompt and is never written.
     const taskText = historyRowText(s);
@@ -48084,6 +56233,13 @@
           req.taskId = s.task_id;
         }
         requestReplay(remoteResume(req, machine, taskText));
+        // The lines of the chat come with its transcript, after its
+        // Trajectory panel: under the bare text they would stand a
+        // row higher until then (transcriptAwaited).  The Task Info
+        // line had begun to come there (onTaskInfoBack): it comes
+        // anew with the transcript, not with the rest of that fade.
+        parkTaskInfo();
+        window.KissPresence.halt(taskInfoLine);
       }
     }
     retireIdleChat(left);
@@ -48118,7 +56274,10 @@
           historyReveal.delete('chat');
         }
       }
+      // The chat's tasks come or leave, and the rows under them glide.
+      const seen = seenHistoryRows();
       applyHistoryGroupCollapsed(group);
+      settleHistoryRows(seen);
     });
     return btn;
   }
@@ -48144,13 +56303,22 @@
     input.className = 'history-chat-title-input';
     input.value = original;
     input.setAttribute('aria-label', 'Chat summary');
+    // A title of two lines gives way to a box of one, and the title
+    // typed may take two again: the rows under the chat glide there.
+    const seen = seenHistoryRows();
     titleEl.textContent = '';
     titleEl.appendChild(input);
+    // The header's tooltip would stand under the text being typed:
+    // it is back when the box closes (nameHistoryGroupHeader).
+    delete header.dataset.tooltip;
+    hideTooltip();
     group.classList.add('renaming');
+    settleHistoryRows(seen);
     let done = false;
     function finish(save) {
       if (done) return;
       done = true;
+      const shown = seenHistoryRows();
       const text = input.value.trim();
       input.remove();
       group.classList.remove('renaming');
@@ -48167,8 +56335,7 @@
         } else {
           historyEditedSummaries.delete(chatId);
         }
-        titleEl.textContent = text || original;
-        header.setAttribute('aria-label', titleEl.textContent);
+        nameHistoryGroupHeader(titleEl, text || original);
         api.setChatSummary(
           historyWrite(
             {chatId: chatId, summary: text},
@@ -48176,7 +56343,7 @@
           ),
         );
       } else {
-        titleEl.textContent = original;
+        nameHistoryGroupHeader(titleEl, original);
         // The box kept every refresh from the title, the one that the
         // expiry of an earlier retyped title asked for among them: the
         // header shows what they would have left, and a bound of that
@@ -48185,6 +56352,7 @@
           updateHistoryGroupHeader(group, group._kissLastSession);
         }
       }
+      settleHistoryRows(shown);
       // A refresh that changed the rows waited for the box to close.
       historyMaybeApplyPending();
     }
@@ -48318,8 +56486,11 @@
     group.className = 'history-chat-group';
     group.setAttribute('role', 'group');
     group.dataset.chatId = chatId;
-    // The chat's latest task time decides its day bucket.
+    // The chat's latest task time decides its day bucket, and its
+    // first row its place among the chats of that instant
+    // (historySectionOrder).
     group.dataset.ts = String(ts);
+    group._kissIndex = historyRenderedRows.length;
     group.appendChild(historyGroupHeader(group, chatId, itemAccess(session)));
     const body = document.createElement('div');
     body.className = 'history-chat-body';
@@ -48757,7 +56928,10 @@
       historyReveal.delete('project');
       historyRevealedProject = '';
     }
+    // The project's chats come or leave, and the rows under them glide.
+    const seen = seenHistoryRows();
     toggleHistoryProject(id);
+    settleHistoryRows(seen);
   }
 
   /**
@@ -48813,9 +56987,9 @@
    * Ask the daemon for a page of the rows of project *id*'s chats,
    * from row *offset* on, under the list's WORKDIR and sharing
    * filters (a `history` reply that names its project:
-   * noteHistoryProjectPage).  The request is one of the list's view
-   * (`generation`, which the reply echoes): its answer is dropped once
-   * the view has changed.
+   * noteHistoryProjectPage).  The request's number (historyProjectSeq)
+   * goes as its `generation`, which the reply echoes: its answer is
+   * dropped once the view has changed.
    *
    * @param {string} id The project's id.
    * @param {number} offset How many of the project's rows come before
@@ -48823,13 +56997,19 @@
    * @param {number} limit How many rows the page holds at most.
    */
   function requestHistoryProjectPage(id, offset, limit) {
+    historyProjectViewStart();
+    const ask = historyProjectAsks.get(id) || {upTo: 0, depth: 0, again: false};
+    ask.upTo = ++historyProjectSeq;
+    ask.sentAt = Date.now();
+    ask.depth = Math.max(ask.depth, offset + limit);
+    historyProjectAsks.set(id, ask);
     api.getHistory({
       project: id,
       workDir: historyFilter('hf-workdir'),
       scope: historyFilter('hf-sharing'),
       offset,
       limit,
-      generation: historyGeneration,
+      generation: ask.upTo,
     });
   }
 
@@ -48844,8 +57024,22 @@
    * @param {string} id The project's id.
    */
   function requestHistoryProjectRows(id) {
+    historyProjectViewStart();
+    const ask = historyProjectAsks.get(id);
+    if (ask && Date.now() - ask.sentAt < HISTORY_FETCH_STALL_MS) {
+      ask.again = true;
+      return;
+    }
+    // A page asked for longer ago than that may be lost: nothing waits
+    // on it, and the refresh asks for the rows it reaches to too.  The
+    // daemon answers in order, so a slow one that still comes comes
+    // first, and the refresh's rows follow it.
+    historyProjectAsks.delete(id);
     const held = historyProjectPages.get(id);
-    const rows = held ? held.rows.length + (held.more ? 0 : 1) : 0;
+    const rows = Math.max(
+      held ? held.rows.length + (held.more ? 0 : 1) : 0,
+      ask ? ask.depth : 0,
+    );
     requestHistoryProjectPage(id, 0, Math.max(HISTORY_PROJECT_PAGE, rows));
   }
 
@@ -48856,6 +57050,46 @@
   function requestHistoryProjectPages() {
     if (!historyProjectsShown()) return;
     for (const id of historyOpenProjects) requestHistoryProjectRows(id);
+  }
+
+  /**
+   * The number (historyProjectSeq) from which the replies to the
+   * project pages are of the view on screen.  A view that changed
+   * since the last call begins at the next page asked for, and nothing
+   * waits on the pages of the view before.
+   *
+   * @returns {number}
+   */
+  function historyProjectViewStart() {
+    const view = [
+      historyFilter('hf-workdir'),
+      historyFilter('hf-sharing'),
+      historySignIn,
+    ].join('\n');
+    if (view !== historyProjectView) {
+      historyProjectView = view;
+      historyProjectViewFrom = historyProjectSeq + 1;
+      historyProjectAsks.clear();
+    }
+    return historyProjectViewFrom;
+  }
+
+  /**
+   * A page of project *id*'s rows is in, of whatever view: the refresh
+   * that came while the ask's pages were on their way goes once the
+   * last of them is answered.
+   *
+   * @param {string} id The project the reply names.
+   * @param {number} seq The number of the page it answers (its
+   *     echoed `generation`).
+   */
+  function settleHistoryProjectAsk(id, seq) {
+    const ask = historyProjectAsks.get(id);
+    if (!ask || seq < ask.upTo) return;
+    historyProjectAsks.delete(id);
+    if (ask.again && historyOpenProjects.has(id) && historyProjectsShown()) {
+      requestHistoryProjectRows(id);
+    }
   }
 
   /**
@@ -48883,8 +57117,9 @@
     mergePendingFlags(sessions);
     const held = historyProjectPages.get(id);
     const rows = held ? held.rows : [];
+    const more = sessions.length >= limit;
     if (offset === 0) {
-      if (held && historySessionsEqual(rows, sessions)) {
+      if (held && held.more === more && historySessionsEqual(rows, sessions)) {
         // As for the stream's rows (renderHistory): the page says which
         // of the rows it confirms still show an unanswered toggle.
         sessions.forEach((s, i) => adoptHistoryFlagStashes(rows[i], s));
@@ -48895,7 +57130,7 @@
     }
     historyProjectPages.set(id, {
       rows: offset === 0 ? sessions : rows.concat(sessions),
-      more: sessions.length >= limit,
+      more,
     });
     projectsRevision++;
     refreshHistoryProjects();
@@ -49592,10 +57827,19 @@
     return item.classList.contains('history-project') ? 2 : 3;
   }
 
-  /** The sections in their order, newest first within each. */
+  /**
+   * The sections in their order, newest first within each, and the
+   * items of one instant (or of none) as the daemon lists them, after
+   * the panels of the projects.  Where the list holds an item does
+   * not tell: a first page leaves the panels that did not change
+   * where they stand and lists what it builds after them
+   * (keepHistoryRows).
+   */
   function historySectionOrder(a, b) {
     return (
-      historyItemSection(a) - historyItemSection(b) || historyNewestFirst(a, b)
+      historyItemSection(a) - historyItemSection(b) ||
+      historyNewestFirst(a, b) ||
+      (a._kissIndex ?? -1) - (b._kissIndex ?? -1)
     );
   }
 
@@ -49606,6 +57850,12 @@
    * is set or lifted.  Reuse rows and groups so folds and focus survive.
    */
   function relabelHistoryDaySeparators() {
+    // What moves is shown as a move (settleHistoryRows): a pin takes
+    // an item to the Pinned section and its lifting takes it back, a
+    // star hides or shows a row of the Favorites, a new day or time
+    // zone sorts the rows under other days.  In a list that is being
+    // built it is part of that change.
+    const seen = seenHistoryRows();
     historyList.querySelectorAll('.history-day-sep').forEach(sep => {
       sep.remove();
     });
@@ -49645,6 +57895,8 @@
         historyList.insertBefore(sep, item);
       }
     });
+    // A row says when by where it now stands (historyRowEnded).
+    paintHistoryRowSubLines();
     if (items.length) applyHistoryFilterVisibility();
     // An item that moved took the keyboard focus out of the control
     // that held it.  The control has it back once what holds it is
@@ -49654,6 +57906,7 @@
       historyShownFor(focused).focus({preventScroll: true});
     }
     scheduleHistoryMidnightRelabel(items.length > 0);
+    settleHistoryRows(seen);
   }
 
   /**
@@ -50090,10 +58343,415 @@
     return machine ? Object.assign({}, fields, {machine: machine}) : fields;
   }
 
+  // historyglide-coverage:start
+  /** The step that noted the rows of the Chats list is over. */
+  function forgetHistoryRows() {
+    historyRowsNoted = false;
+  }
+
+  /**
+   * What a row of the Chats list stands for, the same across the
+   * redraws of the list, which build a row that changed anew: a label (its
+   * section or day), a project's panel, a chat's panel (one per chat,
+   * whatever machines its tasks ran on: historyGroupFor), a task's
+   * row (historySessionKey), what a project's panel says under its
+   * chats (its note, its "Show more chats") or what a list without a
+   * row says (data-empty-list: renderHistory).
+   *
+   * @param {Element} el A child of the list or of a panel's body.
+   * @returns {string} The row's key; '' for the panel of a chat
+   *   without an id, which is drawn where it belongs at once.
+   */
+  function historyRowKey(el) {
+    const {day, projectId, chatId} = el.dataset;
+    if (day) return 'day ' + day;
+    if (projectId) return 'project ' + projectId;
+    if (chatId) return 'chat ' + chatId;
+    const session = allHistSessions[historyRenderedRows.indexOf(el)];
+    if (session) return historySessionKey(session);
+    if (!el.matches('.history-project-note, .history-project-more-rows'))
+      return el.dataset.emptyList || '';
+    const panel = el.parentElement.parentElement;
+    return el.className + ' of ' + panel.dataset.projectId;
+  }
+
+  /**
+   * Note the rows of the Chats list that are in its view under
+   * *parent*, each before the rows of its own unfolded panel.
+   *
+   * @param {Element} parent The list, or the body of a panel of it.
+   * @param {DOMRect} view The list's box.
+   * @param {Set<Element>} known Rows that are noted out of the view
+   *   too: those that were in it before a change made in place, which
+   *   may have moved them out of it (settleHistoryRows).
+   * @param {Object|null} up The row of the panel whose body *parent*
+   *   is, null for the list.
+   * @param {Array<Object>} rows Where the rows are noted, each as
+   *   {el, key, box, opacity, up, open, veil, inner, lead}: its
+   *   element, its key (historyRowKey), the box it is drawn in, how
+   *   opaque it is drawn in its panel, the row of that panel, whether
+   *   it is a panel that shows its body, how opaque and in what box
+   *   that body is drawn, and how far under the top of that box the
+   *   first row that the body shows is, in the view or above it.
+   * @returns {Array<Object>} *rows*.
+   */
+  function historyRowsInView(parent, view, known, up, rows) {
+    for (let el = parent.firstElementChild; el; el = el.nextElementSibling) {
+      const box = el.getBoundingClientRect();
+      // What is not shown has no box, and what follows a row that is
+      // under the view is under it too.
+      if (!box.height) continue;
+      if (up && up.lead === undefined) up.lead = box.top - up.inner.top;
+      if (!known.has(el)) {
+        if (box.bottom <= view.top) continue;
+        if (box.top >= view.bottom) break;
+      }
+      const key = historyRowKey(el);
+      if (!key) continue;
+      const opacity = Number(window.getComputedStyle(el).opacity);
+      // An unfolded panel shows its rows in its body, its last child.
+      const open =
+        el.matches('.history-project, .history-chat-group') &&
+        !el.classList.contains('collapsed');
+      const body = el.lastElementChild;
+      const veil = open ? Number(window.getComputedStyle(body).opacity) : 1;
+      const inner = open ? body.getBoundingClientRect() : null;
+      const row = {el, key, box, opacity, up, open, veil, inner};
+      rows.push(row);
+      if (open) historyRowsInView(body, view, known, row, rows);
+    }
+    return rows;
+  }
+
+  /**
+   * End the move or the fade that settleHistoryRows began on *el*, a
+   * row of the Chats list or the body of a panel of it.
+   *
+   * @param {Element} el The row or the body.
+   */
+  function endHistoryGlide(el) {
+    const glide = rowGlides.get(el);
+    if (glide) glide.cancel();
+  }
+
+  /**
+   * Note where the rows of the Chats list are drawn, before the list
+   * changes: it is built anew or gets its next page (renderHistory),
+   * or a change is made in place (a row changes its height, a panel
+   * folds or unfolds, a pin takes a row to another section, a filter
+   * hides rows).  settleHistoryRows, called once the change is made,
+   * shows what it changed as a move.
+   *
+   * @returns {Array<Object>|null} The rows in view (historyRowsInView);
+   *   HISTORY_UNSEEN where the change is shown at once: on a hidden
+   *   page, for a list that is not laid out or that is off the screen
+   *   (the Chats card of a phone), under prefers-reduced-motion and in
+   *   a browser that animates nothing.  Null within a change whose
+   *   rows are noted already (a list that is being built names its
+   *   days and marks the task on screen): that change shows this one.
+   */
+  function seenHistoryRows() {
+    if (historyRowsNoted) return null;
+    historyRowsNoted = true;
+    // The change ends with its settleHistoryRows, and with the step
+    // that began it at the latest: one that an error cut short keeps
+    // no later change from being shown.
+    Promise.resolve().then(forgetHistoryRows);
+    if (
+      document.hidden ||
+      typeof historyList.animate !== 'function' ||
+      !historyList.clientHeight ||
+      !(slowTiming(historyList).duration > 0)
+    ) {
+      return HISTORY_UNSEEN;
+    }
+    const view = historyList.getBoundingClientRect();
+    if (view.right <= 0 || view.left >= window.innerWidth)
+      return HISTORY_UNSEEN;
+    const rows = historyRowsInView(historyList, view, new Set(), null, []);
+    // The moves and fades under way end here (rowGlides): a row, and
+    // the body of a panel, goes on from where, and as opaque as, it
+    // was seen.
+    for (const row of rows) {
+      endHistoryGlide(row.el);
+      if (row.open) endHistoryGlide(row.el.lastElementChild);
+    }
+    return rows;
+  }
+
+  /**
+   * The fade of rows that left the Chats list is over
+   * (showLeavingHistoryRows), whether it ran to its end or was
+   * cancelled: what drew them over the list is gone.
+   *
+   * @param {Animation} fade Their fade.
+   */
+  function endLeavingHistoryRows(fade) {
+    fade.effect.target.remove();
+  }
+
+  /**
+   * What left the Chats list as one, of the rows it shows no more
+   * (*seen*, the rows that are in view still marked `kept`): a row
+   * with all that is in it, or the body of a panel that folded.  A row
+   * whose panel left the list too is part of that panel, and one that
+   * a change made in place moved out of the view stays in the list,
+   * where it glides.
+   *
+   * @param {Array<Object>} seen What seenHistoryRows returned.
+   * @returns {Array<Object>} Each as {el, box, opacity}: the element
+   *   that is shown no more, the box it was drawn in and how opaque.
+   */
+  function leavingHistoryRows(seen) {
+    const leavers = [];
+    const folded = new Set();
+    for (const row of seen) {
+      if (row.kept || (row.up && !row.up.kept)) continue;
+      const veil = row.up ? row.up.veil : 1;
+      const body = row.el.parentElement;
+      // The list holds the row out of sight: it hides the row itself
+      // (a filter), or the body the row is in (its panel folded).
+      if (!row.el.isConnected || !row.up || body.getClientRects().length) {
+        leavers.push({el: row.el, box: row.box, opacity: row.opacity * veil});
+      } else if (!folded.has(body)) {
+        folded.add(body);
+        leavers.push({el: body, box: row.up.inner, opacity: veil});
+      }
+    }
+    return leavers;
+  }
+
+  /**
+   * The copy of *part* in *copy*, a copy of *el* with all that is in
+   * it.
+   *
+   * @param {Element} part An element in *el*, or *el*.
+   * @param {Element} el The element that was copied.
+   * @param {Element} copy Its copy.
+   * @returns {Element} What stands for *part* in *copy*.
+   */
+  function historyCopyOf(part, el, copy) {
+    if (part === el) return copy;
+    const up = part.parentElement;
+    const at = Array.prototype.indexOf.call(up.children, part);
+    return historyCopyOf(up, el, copy).children[at];
+  }
+
+  /**
+   * Keep what the Chats list shows no more drawn where it stood while
+   * it fades out (leavingHistoryRows): each in a copy, over the list,
+   * in an element of its own that is as large as what left and no
+   * larger, clipped as the list clips its rows.  That element is
+   * beside the list, where no pointer, keyboard or screen reader
+   * reaches it, and is gone when the fade has run
+   * (endLeavingHistoryRows).  It is no part of the list: what reads
+   * the list's rows finds none there.  The copy of a panel shows the
+   * rows that were seen in it, where they were seen: a filter hides
+   * the rows of a panel one by one, then the panel.
+   *
+   * @param {Array<Object>} seen What seenHistoryRows returned, the
+   *   rows that are in view still marked `kept`.
+   * @param {DOMRect} view The list's box.
+   * @param {{duration: number, easing: string}} timing How long and
+   *   how eased the fade is.
+   */
+  function showLeavingHistoryRows(seen, view, timing) {
+    const leavers = leavingHistoryRows(seen);
+    if (!leavers.length) return;
+    // The rows keep the room the list leaves for its scrollbar.
+    const gutter = window
+      .getComputedStyle(historyList)
+      .getPropertyValue('--history-gutter');
+    const dx = historyList.offsetLeft - view.left;
+    const dy = historyList.offsetTop - view.top;
+    for (const {el, box, opacity} of leavers) {
+      const left = Math.max(box.left, view.left);
+      const top = Math.max(box.top, view.top);
+      const over = document.createElement('div');
+      over.className = 'history-leaving';
+      over.inert = true;
+      over.setAttribute('aria-hidden', 'true');
+      over.style.cssText =
+        'position:absolute;overflow:hidden;' +
+        `left:${left + dx}px;top:${top + dy}px;` +
+        `width:${Math.min(box.right, view.right) - left}px;` +
+        `height:${Math.min(box.bottom, view.bottom) - top}px`;
+      over.style.setProperty('--history-gutter', gutter);
+      // The copy is shown, whatever hid the element, and as opaque as
+      // the element was seen: the fade sets out from there.
+      const copy = el.cloneNode(true);
+      Object.assign(copy.style, {
+        display: '',
+        position: 'absolute',
+        margin: '0',
+        left: box.left - left + 'px',
+        top: box.top - top + 'px',
+        width: box.width + 'px',
+        opacity: 1,
+      });
+      for (let at = 1; at < seen.length; at++) {
+        const row = seen[at];
+        if (row.el.style.display !== 'none' || row.el === el) continue;
+        if (!el.contains(row.el)) continue;
+        const style = historyCopyOf(row.el, el, copy).style;
+        style.display = '';
+        // The rows above the view were not noted and stay hidden: the
+        // first row of a body that was noted keeps their room.
+        if (seen[at - 1] !== row.up) continue;
+        style.marginTop = row.box.top - row.up.inner.top - row.up.lead + 'px';
+      }
+      over.appendChild(copy);
+      historyList.parentElement.appendChild(over);
+      window.KissPresence.whenOver(
+        over.animate([{opacity: opacity}, {opacity: 0}], timing),
+        endLeavingHistoryRows,
+      );
+    }
+  }
+
+  /**
+   * The Chats list changed since *seen* was noted (seenHistoryRows):
+   * its reader is shown what changed as a move, not as a cut.  The
+   * frame of the change draws every row where, and as opaque as, it
+   * was seen, and from there
+   *   - a row that is still in view, or that a change made in place
+   *     moved out of it, glides to its new place (a transform: the
+   *     layout is final at once), with its panel where that glides
+   *     too; one that was drawn at no opacity goes on fading in where
+   *     it stays;
+   *   - a row that is new to the view fades in: by itself, or with
+   *     what brings it, which fades in as one (its panel, or the body
+   *     of its panel where that unfolded);
+   *   - a row that is in view no more fades out where it stood
+   *     (showLeavingHistoryRows).
+   * Where a row glides, all of it takes as long and is as eased as
+   * the stylesheet's slow changes are (slowTiming): the room of a row
+   * that comes or leaves opens or closes as the others move.  Where
+   * none does (a list that is filled, its next page, rows at its end)
+   * the rows come and leave as everything of the page does
+   * (HISTORY_COME, HISTORY_LEAVE).
+   * The rows in view are measured in one pass, before anything is
+   * written; the others are neither measured nor moved.
+   *
+   * @param {Array<Object>|null} seen What seenHistoryRows returned
+   *   before the change.
+   * @param {boolean} [built] Whether the change built the list from a
+   *   first page (renderHistory), not one made in place: a row that
+   *   it moved out of the view leaves where it stood, whether the list
+   *   kept its element (keepHistoryRows) or built it anew.
+   */
+  function settleHistoryRows(seen, built) {
+    if (!seen) return;
+    historyRowsNoted = false;
+    if (seen === HISTORY_UNSEEN) return;
+    const view = historyList.getBoundingClientRect();
+    const drawn = new Map();
+    const known = new Set();
+    for (const row of seen) {
+      drawn.set(row.key, row);
+      if (!built) known.add(row.el);
+    }
+    const rows = historyRowsInView(historyList, view, known, null, []);
+    let glides = false;
+    for (const row of rows) {
+      // How far from its place (dx, dy) and how opaque (from) a row is
+      // drawn as the move begins: as it was seen, else (a new row) as
+      // far as its panel is, and not at all unless that brings it.
+      const lift = row.up || {dx: 0, dy: 0, brings: false};
+      const was = drawn.get(row.key);
+      if (was) was.kept = true;
+      // A row that was drawn at no opacity (its fade had not begun) was
+      // not seen where it stood: it comes where it stays.
+      const stood = was && was.opacity ? was : null;
+      row.dx = stood ? stood.box.left - row.box.left : lift.dx;
+      row.dy = stood ? stood.box.top - row.box.top : lift.dy;
+      row.from = was ? was.opacity : lift.brings ? row.opacity : 0;
+      // How opaque the body of a panel is drawn as the move begins: as
+      // it was seen, and not at all where the panel unfolded.  A panel
+      // that is new, or whose body is, brings the rows in it.
+      row.unveils = was ? (was.open ? was.veil : 0) : row.veil;
+      row.brings = !was || lift.brings || (row.open && !was.open);
+      // Its panel takes the row along: the row moves by what is left.
+      row.x = row.dx - lift.dx;
+      row.y = row.dy - lift.dy;
+      row.moves = Math.abs(row.x) >= 1 || Math.abs(row.y) >= 1;
+      glides = glides || row.moves;
+    }
+    const timing = slowTiming(historyList);
+    showLeavingHistoryRows(seen, view, glides ? timing : HISTORY_LEAVE);
+    const coming = glides ? timing : HISTORY_COME;
+    for (const row of rows) {
+      if (row.open && row.unveils !== row.veil) {
+        const body = row.el.lastElementChild;
+        noteGlide(
+          body,
+          body.animate([{opacity: row.unveils}, {opacity: row.veil}], coming),
+        );
+      }
+      // A row that is drawn as it stays is left alone.
+      if (!row.moves && row.from === row.opacity) continue;
+      const glide = row.el.animate(
+        [
+          {transform: `translate(${row.x}px, ${row.y}px)`, opacity: row.from},
+          {transform: 'none', opacity: row.opacity},
+        ],
+        coming,
+      );
+      noteGlide(row.el, glide);
+    }
+  }
+  // historyglide-coverage:end
+
+  /**
+   * Keep what a first page leaves as it is: the panel of every chat of
+   * the list itself (not one under a project's panel, which is built
+   * with its chats) that *sessions* lists with the very rows the panel
+   * shows, in their order.  The page then holds, in place of its own,
+   * the rows those panels were built from, which their presses act on,
+   * as a page that reads like the whole list leaves them all
+   * (renderHistory); each takes the page's word on the toggles the
+   * daemon has not agreed with (adoptHistoryFlagStashes).
+   *
+   * @param {Array<Object>} sessions The page's rows, newest first.
+   * @returns {Map<Object, HTMLElement>} The task rows that stay, each
+   *     by the row of the page that it shows.
+   */
+  function keepHistoryRows(sessions) {
+    // A chat's id -> where the page lists the chat's rows.
+    const listed = new Map();
+    sessions.forEach((s, at) => {
+      if (!listed.has(s.id)) listed.set(s.id, []);
+      listed.get(s.id).push(at);
+    });
+    // A chat's panel -> where the list holds the rows it shows.
+    const panels = new Map();
+    historyRenderedRows.forEach((row, at) => {
+      const group = row._kissGroup;
+      if (!group || group._kissPanel || !group.dataset.chatId) return;
+      if (!panels.has(group)) panels.set(group, []);
+      panels.get(group).push(at);
+    });
+    const kept = new Map();
+    panels.forEach((held, group) => {
+      const page = listed.get(group.dataset.chatId) || [];
+      const rows = held.map(at => allHistSessions[at]);
+      const like = page.map(at => sessions[at]);
+      if (!historySessionsEqual(rows, like)) return;
+      rows.forEach((s, n) => {
+        adoptHistoryFlagStashes(s, like[n]);
+        sessions[page[n]] = s;
+        kept.set(s, historyRenderedRows[held[n]]);
+      });
+    });
+    return kept;
+  }
+
   /**
    * Show page *sessions* of the Chats list, asked for as *generation*:
    * the list is built from a first page (unless it reads like the rows
-   * on screen, or a held press parks it), a later one extends it.
+   * on screen, or a held press parks it), a later one extends it.  A
+   * list that is built keeps the panels of the chats that the page
+   * lists as it shows them (keepHistoryRows).
    *
    * @param {Array<Object>} sessions The page's rows, newest first.
    * @param {number} offset How many rows of the stream come before.
@@ -50118,6 +58776,9 @@
     // "Loading..." row it leaves alone.
     if (offset !== 0 && offset !== historyOffset) return;
 
+    // The rows of a later page come at the list's end, where its
+    // "Loading..." row goes (settleHistoryRows).
+    let seen = offset ? seenHistoryRows() : null;
     mergePendingFlags(sessions, held);
     const loader = awaited
       ? historyList.querySelector('#history-loader')
@@ -50142,6 +58803,9 @@
     let focusHeaderCtrl = '';
     let focusProject = null;
     let keptScrollTop = null;
+    // The task rows that a first page leaves as they are, each by the
+    // row of the page that it shows (keepHistoryRows).
+    let kept = new Map();
     if (offset === 0) {
       // A refresh that returns exactly what is already on screen keeps
       // the existing DOM.  `tasks_updated` broadcasts arrive whenever
@@ -50160,15 +58824,27 @@
       // or of a filter asks at once, and the answer to an earlier
       // request was dropped above.  Not so the rows the list held and
       // is built from again while a page is on its way: those are of
-      // the view on screen.
-      const stream = awaited ? historyRenderedStream : historyViewKey();
-      if (
-        historyStreamSessions.length === sessions.length &&
-        sessions.length > 0 &&
+      // the view on screen.  The rows a visit kept are of the view
+      // asked for (paintCachedHistory paints them into no other): the
+      // daemon's answer goes on from them (settleHistoryRows).
+      // projects-coverage:start
+      const stream =
+        awaited && !historyCachePainting
+          ? historyRenderedStream
+          : historyViewKey();
+      // projects-coverage:end
+      // Whether the rows on screen were built as this page's would be:
+      // with the clock, the machines' names, the grouping and the
+      // projects of now.
+      const builtAlike =
         historyRenderedTz === tzNow &&
         historyRenderedLabels === labelsNow &&
         historyRenderedLegacy === historyLegacyView &&
-        historyRenderedProjects === historyProjectsStamp() &&
+        historyRenderedProjects === historyProjectsStamp();
+      if (
+        historyStreamSessions.length === sessions.length &&
+        sessions.length > 0 &&
+        builtAlike &&
         historySessionsEqual(historyStreamSessions, sessions)
       ) {
         // The page says which of the rows it confirms still show a
@@ -50192,16 +58868,22 @@
         clearHistoryParkSafety();
         historyOffset = sessions.length;
         historyHasMore = more;
+        // The same rows found by another search, or grouped another way,
+        // are another view all the same: what that view folds, hides
+        // and scrolls is shown as a move (settleHistoryRows).  A
+        // refresh of the view on screen, which is routine, changes
+        // nothing and notes no row.
+        if (historyViewOf(stream) !== historyRenderedView)
+          seen = seenHistoryRows();
         applyHistoryFilterVisibility();
         // The rows did not change, but the collapse DEFAULT may have:
         // a search whose results equal the loaded page (and the later
         // clearing of that search) lands here, and its matches must
         // still expand — or fold back — accordingly.
         reapplyAllHistoryGroupCollapse(false);
-        // The same rows found by another search, or grouped another way,
-        // are another view all the same.
         noteHistoryView(stream);
         syncHistoryActiveTask();
+        settleHistoryRows(seen);
         return;
       }
       if (historyPressHeld()) {
@@ -50265,6 +58947,22 @@
           }
         }
       }
+      // The rows go on from where they are drawn now
+      // (settleHistoryRows), read while the list still holds them and
+      // before another view scrolls it to its top: a row that the new
+      // list shows too glides to its place there, the others come and
+      // leave.  A list that held no row is filled so, as a whole.
+      seen = seenHistoryRows();
+      // Emptying the list drops its scroll offset.  The view the list
+      // had (a refresh of its rows, the same rows built again) is put
+      // back where it was once the rows exist: the user may be reading
+      // it, far from the task on screen.  Another view (a search, a
+      // filter, another grouping) starts at its top (noteHistoryView).
+      if (noteHistoryView(stream)) keptScrollTop = historyList.scrollTop;
+      // A chat that the page lists as the list shows it keeps its
+      // panel, with all that is in it: what has the keyboard there
+      // keeps it, and a press that is under way lands where it began.
+      if (builtAlike) kept = keepHistoryRows(sessions);
       // Offset-0 renders assign the pagination cursor instead of
       // trusting resetHistoryPagination(): a duplicate offset-0 reply
       // in the same generation (a scroll racing a deferred rebuild)
@@ -50279,20 +58977,39 @@
       historyStreamSessions = [];
       historyChatGroups.clear();
       scheduleHistoryMidnightRelabel(false);
-      // Emptying the list drops its scroll offset.  The view the list
-      // had (a refresh of its rows, the same rows built again) is put
-      // back where it was once the rows exist: the user may be reading
-      // it, far from the task on screen.  Another view (a search, a
-      // filter, another grouping) starts at its top (noteHistoryView).
-      if (noteHistoryView(stream)) keptScrollTop = historyList.scrollTop;
-      historyList.innerHTML = '';
+      // The list is emptied of all but the panels that stay and the
+      // rows that a pin took out of one (placeHistoryPinnedItems),
+      // each where it stands: out of the list it would lose the
+      // keyboard.  What is built is listed after them and sorted in
+      // (relabelHistoryDaySeparators).  A row menu that is still drawn
+      // in what goes is seen to go (showRowMenuLeaving); in a panel
+      // that stays it goes on as it is.
+      const staying = new Set();
+      kept.forEach(row => staying.add(row).add(row._kissGroup));
+      Array.from(historyList.childNodes).forEach(node => {
+        if (staying.has(node)) return;
+        if (node.nodeType === 1) showRowMenuLeaving(node);
+        node.remove();
+      });
       buildHistoryProjectPanels();
       // A project's panel is listed even while there is no task at all.
       if (sessions.length === 0 && historyProjectPanels.size === 0) {
-        historyList.innerHTML =
-          '<div class="sidebar-empty">No conversations yet</div>';
+        // usability-coverage:start
+        // A list with no chat names the next step; one that a search
+        // or a filter emptied says so, as its rows that a filter
+        // hides do (applyHistoryFilters).  Each is a row of the list
+        // (historyRowKey): it comes and leaves as the others do.
+        historyList.innerHTML = historyViewFiltered()
+          ? '<div class="sidebar-empty" data-empty-list="no match">' +
+            'No tasks match the filter</div>'
+          : '<div class="sidebar-empty" data-empty-list="no chats">' +
+            '<div class="sidebar-empty-head">No chats yet</div>' +
+            '<div class="sidebar-empty-hint">Press New and type a task.</div>' +
+            '</div>';
+        // usability-coverage:end
         historyHasMore = more;
         refreshHistorySeaOptions();
+        settleHistoryRows(seen);
         return;
       }
     }
@@ -50310,6 +59027,21 @@
     });
 
     shown.forEach(s => {
+      const stays = kept.get(s);
+      if (stays) {
+        // The row stays, in its chat's panel: the list counts both
+        // again, in the page's order.
+        const group = stays._kissGroup;
+        if (historyChatGroups.get(s.id) !== group) {
+          historyChatGroups.set(s.id, group);
+          group._kissIndex = historyRenderedRows.length;
+        }
+        stays._kissIndex = historyRenderedRows.length;
+        // A retyped title past its bound gives way to the daemon's.
+        updateHistoryGroupHeader(group, s);
+        historyRenderedRows.push(stays);
+        return;
+      }
       const div = document.createElement('div');
       div.className = 'sidebar-item running-item';
       div.tabIndex = 0;
@@ -50328,8 +59060,8 @@
       Object.keys(HISTORY_FLAGS).forEach(field => {
         stampHistoryRowFlag(div, field, s);
       });
-      // '1' for a task the cron scheduler launched (hidden unless Cron
-      // tasks is set to Shown in the Filter and group menu).
+      // '1' for a task started by the scheduler, an agent or a program
+      // (hidden unless Cron tasks is set to Shown in Filter and group).
       div.dataset.cron = s.is_cron ? '1' : '0';
       div.dataset.workDir = s.work_dir || '';
       div.dataset.sea = typeof s.sea === 'string' ? s.sea.trim() : '';
@@ -50465,6 +59197,8 @@
     } else if (focusProject) {
       focusHistoryProjectControl(focusProject);
     }
+    // Last: the rows are measured where the list has come to rest.
+    settleHistoryRows(seen, offset === 0);
   }
 
   // ---- The Filter and group menu ----
@@ -50961,10 +59695,21 @@
     paintHistoryFilterMenu();
   }
 
+  /**
+   * A filter of the rows the list holds changed (a box of the Filter
+   * menu, its dates): the rows it hides leave and those it shows come
+   * (settleHistoryRows).
+   */
+  function showHistoryFilterChange() {
+    const seen = seenHistoryRows();
+    applyHistoryFilterVisibility();
+    settleHistoryRows(seen);
+  }
+
   /** The user set a date box: keep it, and re-filter the loaded rows. */
   function onHistoryDateRangeChange() {
     historyDateRangeUserSet = true;
-    applyHistoryFilterVisibility();
+    showHistoryFilterChange();
   }
 
   function autofillHistoryDateRange(range) {
@@ -50975,7 +59720,7 @@
     if (range.min == null || range.max == null) {
       hfFrom.value = '';
       hfTo.value = '';
-      applyHistoryFilterVisibility();
+      showHistoryFilterChange();
       return;
     }
     const isoOfSec = sec => {
@@ -50989,7 +59734,7 @@
     if (!fromIso || !toIso) return;
     hfFrom.value = fromIso;
     hfTo.value = toIso;
-    applyHistoryFilterVisibility();
+    showHistoryFilterChange();
   }
 
   function openCustomDatePicker(input, anchorBtn) {
@@ -51212,9 +59957,9 @@
     const showErrors = hfErrors.checked;
     const showCompleted = hfCompleted.checked;
     const onlyFavorite = hfFavorite && hfFavorite.checked;
-    // Cron tasks are Hidden by default: the tasks the scheduler
-    // launched (data-cron="1") are hidden until the setting is Shown;
-    // the other rows never depend on it.
+    // Tasks started by the scheduler, an agent or a program
+    // (data-cron="1") stay hidden until Cron tasks is set to Shown.
+    // The setting does not affect tasks started by a user.
     const showCron = !!(hfCron && hfCron.checked);
     // '' = every SEA, HF_SEA_NONE = plain runs only, otherwise
     // the exact SEA name.
@@ -51246,7 +59991,12 @@
       if (!isNaN(d.getTime())) fromTs = d.getTime() / 1000;
     }
     if (hfTo && hfTo.value) {
-      const d = new Date(hfTo.value + 'T23:59:59.999');
+      // The next local midnight, exclusive: a time in the To day's last
+      // millisecond is of that day (timestamps carry fractions).
+      // setHours(24): a midnight that a clock change skips parses as
+      // 01:00, whose next day's 01:00 would admit an hour too many.
+      const d = new Date(hfTo.value + 'T00:00:00');
+      d.setHours(24, 0, 0, 0);
       if (!isNaN(d.getTime())) toTs = d.getTime() / 1000;
     }
     const rows = historyList.querySelectorAll('.sidebar-item');
@@ -51258,7 +60008,7 @@
       if (cat === 'running') catOk = showRunning;
       else if (cat === 'errors') catOk = showErrors;
       else if (cat === 'completed') catOk = showCompleted;
-      const dateOk = ts >= fromTs && ts <= toTs;
+      const dateOk = ts >= fromTs && ts < toTs;
       const favOk =
         !onlyFavorite ||
         row.dataset.favorite === '1' ||
@@ -51390,7 +60140,7 @@
   }
 
   // The registered machine whose settings the open settings sheet
-  // shows and saves ('' = this daemon): the bottom strip's machine when
+  // shows and saves ('' = this daemon): the top strip's machine when
   // the sheet opened.  Every settings command (getConfig, saveConfig
   // and the custom-model ones) carries it, and the server forwards the
   // command to that machine's daemon and stamps the reply with it.
@@ -51478,6 +60228,24 @@
     closeHistoryRowMenu();
     closeHistoryFilterMenu();
     sidebar.classList.remove('open');
+    syncPhoneNav();
+    // Focus follows the drawer (openHistorySidebar): what the closed
+    // drawer still holds goes to the control that stands in for it,
+    // not stranded on what is off screen.  Last: a phone's card can
+    // hold the focus no longer, and a browser takes it off at once
+    // then.
+    if (sidebar.contains(document.activeElement)) focusSidebarStandIn();
+    sidebar.removeAttribute('tabindex');
+  }
+
+  /**
+   * Hand the focus of the Chats sidebar, whose drawer closed, to the
+   * control that stands in for it (drawerStandIn); a phone showing a
+   * file with no tab to name has none, and the focus stays.
+   */
+  function focusSidebarStandIn() {
+    const back = drawerStandIn(menuBtn);
+    if (back) back.focus();
   }
 
   /**
@@ -51525,24 +60293,16 @@
   }
 
   /**
-   * The control that stands in for one of the task-info panel while
-   * the panel is out of reach (inert): the closed drawer's toggle or,
-   * on a phone, which hides the toggle, the footer button beside its
-   * place (setMetaDrawerOpen).
+   * Phones hide the drawer toggles. Return focus to the visible file
+   * tab or the chat handle, not to a button inside the folded composer.
+   * @param {HTMLElement} toggle The drawer's own toggle.
+   * @returns {Element|null} The control to focus after closing.
    */
-  function metaPanelStandIn() {
-    return isMobileRemote
-      ? document.getElementById('new-chat-btn')
-      : metaDrawerBtn;
-  }
-
-  /**
-   * The control that stands in for one of the Chats sidebar while its
-   * drawer is closed: the drawer's toggle or, on a phone, which hides
-   * the toggle, the footer button beside its place.
-   */
-  function sidebarStandIn() {
-    return isMobileRemote ? document.getElementById('new-chat-btn') : menuBtn;
+  function drawerStandIn(toggle) {
+    if (!isMobileRemote) return toggle;
+    return document.body.classList.contains('content-tab-open')
+      ? document.querySelector('#tab-list .chat-tab.active')
+      : inputDrawerBtn;
   }
 
   /**
@@ -51553,7 +60313,7 @@
    * Explorer..." was picked on) is off screen once the drawer closed,
    * and one in the Chats sidebar (the Settings row) once its click
    * closed that drawer: the panel's stand-in gets the focus
-   * (metaPanelStandIn, sidebarStandIn).  Anything else falls back to
+   * (drawerStandIn).  Anything else falls back to
    * the composer.
    */
   function focusSheetOpener(panel, opener) {
@@ -51570,9 +60330,9 @@
     } else if (panel && panel.contains(target)) {
       target = null;
     } else if (target.closest('#meta-panel[inert]')) {
-      target = metaPanelStandIn();
+      target = drawerStandIn(metaDrawerBtn);
     } else if (target.closest('#sidebar:not(.open)')) {
-      target = sidebarStandIn();
+      target = drawerStandIn(menuBtn);
     }
     if (!target) target = inp;
     try {
@@ -51583,11 +60343,15 @@
   /**
    * Whether a popup opened after the sheet owns the Escape key: the
    * date picker, an in-place promptlet editor, the model dropdown, the
-   * list of a drop-down of the bottom strip (media/searchSelect.js),
-   * the Connectors search row with the keyboard in it and a text in
-   * its box (the key empties the box: onAppsSearchKey), a
-   * popover, the composer's autocomplete (the sheet covers nothing, so
-   * the composer beside it takes typing), something unfolded in place
+   * list of a drop-down of the top strip (media/searchSelect.js),
+   * the search row of the Connectors app or of the Apps subpanel with
+   * the keyboard in it and a text in its box (the key empties the
+   * box: onAppsSearchKey, onLauncherSearchKey; the search row of the
+   * list of all the recommendations is there only while its section
+   * fills the window, which has the key before any sheet), a
+   * popover, the composer's autocomplete and its "..." menu (the
+   * sheet covers nothing, so the composer beside it takes typing and
+   * presses), something unfolded in place
    * inside `panel` (an inline Delete / Cancel confirm, a question
    * asked there, the help of a settings box, the folder dialog) or the
    * folder dialog, the sign-in window or a question open beside the
@@ -51601,14 +60365,19 @@
     // The promptlet editor counts only while on screen: a search query
     // that filters its row out leaves the draft latched (editingTrickIndex
     // stays set) with nothing for Escape to close before the sheet.
-    if (editingTrickRow && editingTrickRow.isConnected) return true;
+    // It is a popup of its own sheet only: left in the closed promptlet
+    // sheet, it is none of Settings'.
+    if (panel === tricksPanel && editingTrickRow && editingTrickRow.isConnected)
+      return true;
     if (openInlineConfirm(panel)) return true;
     if (document.getElementById('kiss-datepicker-pop')) return true;
     if (modelDropdown && modelDropdown.classList.contains('open')) return true;
+    if (document.querySelector('#more-menu.open')) return true;
     if (document.querySelector('.search-select:not([hidden])')) return true;
     if (
-      appsQuery.value &&
-      appsQuery.parentElement.contains(document.activeElement)
+      [appsQuery, launcherQuery].some(
+        box => box.value && box.parentElement.contains(document.activeElement),
+      )
     )
       return true;
     return false;
@@ -51730,6 +60499,35 @@
     );
   }
 
+  /** Ask, under the row of "Reset Server", whether to restart the
+   *  server while a task runs. */
+  function openServerResetConfirm() {
+    if (!serverResetConfirmModal) return;
+    serverResetConfirmModal.hidden = false;
+    // Enter must never abort the running task by default: the safe
+    // button (Cancel) takes focus, the destructive one is a deliberate
+    // Tab/click away.
+    const safeBtn = serverResetConfirmCancelBtn || serverResetConfirmOkBtn;
+    if (safeBtn) {
+      try {
+        safeBtn.focus();
+      } catch (_err) {}
+    }
+    // The focus brings only its button into the settings' view: the
+    // question shows whole, its text and both answers.
+    serverResetConfirmModal.scrollIntoView({block: 'nearest'});
+  }
+  /** Take the question back; the focus it held returns to the
+   *  button that asked (handFocusBack). */
+  function closeServerResetConfirm() {
+    if (!serverResetConfirmModal) return;
+    handFocusBack(serverResetConfirmModal, serverResetBtn);
+    serverResetConfirmModal.hidden = true;
+  }
+  function isServerResetConfirmOpen() {
+    return !!(serverResetConfirmModal && !serverResetConfirmModal.hidden);
+  }
+
   /** The question, the help or the folder dialog unfolded in place in
    *  the Settings sheet (.config-question, .config-help,
    *  #folder-picker, an .inline-question), or null. */
@@ -51793,7 +60591,7 @@
 
   // machinescope-coverage:start
   /**
-   * The bottom strip's machine may have changed while the settings
+   * The top strip's machine may have changed while the settings
    * sheet is open (a tab switch, the daemon's binding, another
    * surface's global pick): the sheet follows it.  The edits made so
    * far are saved to the machine they were made for (an unsaved
@@ -51811,7 +60609,7 @@
   // machinescope-coverage:end
 
   /**
-   * Point the open settings sheet at the machine the bottom strip shows
+   * Point the open settings sheet at the machine the top strip shows
    * and ask that machine's daemon for its settings, custom models and
    * sign-in states.
    */
@@ -51826,16 +60624,63 @@
     api.getConfig(settingsCommand({}));
     api.getMyModels(settingsCommand({}));
     renderClaudeCodeStatus(null);
-    api.getClaudeCodeStatus(settingsCommand({}));
+    askCliStatus('claudeCodeStatus');
     renderCodexStatus(null);
     renderCodexLogin(null);
     stopCodexLoginPoll();
-    api.getCodexStatus(settingsCommand({}));
+    askCliStatus('codexStatus');
     resetTunnelSettings();
     pinInternetAccessPanel();
     // Numbered as a poll's question is (showTunnelStatus): the answer
     // to an earlier opening that comes after a later read's is not taken.
     api.getTunnelStatus(settingsCommand({generation: ++tunnelPollAsked}));
+  }
+
+  // The newest CLI status read the sheet put, by reply type, and the
+  // newest whose answer it painted.  Each read is stamped with its
+  // number (`generation`), which the reply repeats: the late answer of
+  // an older read (a slower probe) does not undo a newer one, and a
+  // read whose answer went with a dropped connection is put again
+  // (resumeSettingsStatuses).  A daemon older than the echo repeats
+  // none: its answer counts as the newest read's.
+  const cliStatusAsked = {claudeCodeStatus: 0, codexStatus: 0};
+  const cliStatusAnswered = {claudeCodeStatus: 0, codexStatus: 0};
+
+  /**
+   * Ask the sheet's machine for a CLI login status.
+   * @param {string} type The reply: 'claudeCodeStatus' or 'codexStatus'.
+   */
+  function askCliStatus(type) {
+    const cmd = settingsCommand({generation: ++cliStatusAsked[type]});
+    if (type === 'codexStatus') api.getCodexStatus(cmd);
+    else api.getClaudeCodeStatus(cmd);
+  }
+
+  /**
+   * Whether the sheet's CLI status *ev* answers a read no older than
+   * the one whose answer is on show; it is then the one on show.
+   * @param {object} ev A claudeCodeStatus or codexStatus reply.
+   * @returns {boolean}
+   */
+  function takeCliStatus(ev) {
+    const generation = Number(ev.generation) || cliStatusAsked[ev.type];
+    if (generation < cliStatusAnswered[ev.type]) return false;
+    cliStatusAnswered[ev.type] = generation;
+    return true;
+  }
+
+  /**
+   * The connection came back while the open sheet waited for its
+   * machine's statuses: their answers went with the dropped one, so
+   * those reads are put again (the edits and typed boxes stay).
+   */
+  function resumeSettingsStatuses() {
+    if (!settingsPanel || !settingsPanel.classList.contains('open')) return;
+    Object.keys(cliStatusAsked).forEach(type => {
+      if (cliStatusAnswered[type] < cliStatusAsked[type]) askCliStatus(type);
+    });
+    if (!tunnelStatus)
+      api.getTunnelStatus(settingsCommand({generation: ++tunnelPollAsked}));
   }
 
   /**
@@ -51856,7 +60701,9 @@
     }
     let text;
     let ok = false;
-    if (!status.installed) {
+    // A status without `installed` is of a probe that never ran (its
+    // thread could not start): its `error` says why.
+    if (status.installed === false) {
       text =
         'The claude CLI is not installed on this machine: cc/ models need it.';
     } else if (status.error) {
@@ -51913,7 +60760,7 @@
     if (status.authMethod === 'chatgpt') stopCodexLoginPoll();
     let text;
     let ok = false;
-    if (!status.installed) {
+    if (status.installed === false) {
       text =
         'The codex CLI is not installed on this machine: codex/ models need it.';
     } else if (status.error) {
@@ -52016,7 +60863,7 @@
         return;
       }
       if (document.hidden || !daemonConnected) return;
-      api.getCodexStatus(settingsCommand({}));
+      askCliStatus('codexStatus');
     }, CODEX_LOGIN_POLL_MS);
   }
 
@@ -52048,10 +60895,10 @@
   // with no sign-in waiting and for TUNNEL_POLL_LIMIT_MS at most (a
   // daemon push would be dropped by the machine link, which forwards
   // one reply per request).  Past that limit it goes on only for a
-  // sign-in whose code is on show, until that sign-in is over.
+  // sign-in whose card is on show, until that sign-in is over.
   const TUNNEL_POLL_MS = 2000;
   const TUNNEL_POLL_LIMIT_MS = 5 * 60 * 1000;
-  // How long the code of a sign-in is watched at most: its tunnel
+  // How long a sign-in is watched at most: its tunnel
   // server keeps no sign-in open for more than a quarter of an hour.
   const TUNNEL_LOGIN_LIMIT_MS = 16 * 60 * 1000;
   let tunnelPoll = null;
@@ -52069,6 +60916,12 @@
   let tunnelPollAsked = 0;
   let tunnelPollFrom = 0;
   let tunnelPollAnswered = 0;
+  // The number of the newest mode change (setTunnelMode, numbered as a
+  // poll's question is) not answered yet, 0 for none: only its answer
+  // shows a refusal, an older change's answer is dropped, and while it
+  // is on its way a poll's URL (that of the mode it replaces) ends no
+  // poll.
+  let tunnelModeAwaited = 0;
   // The last tunnelStatus of the sheet's machine: null until it
   // answers, and after an answer that lists no modes.
   let tunnelStatus = null;
@@ -52077,12 +60930,20 @@
   let tunnelModePick = '';
   // Why the daemon refused the last mode picked ('' = it did not).
   let tunnelModeError = '';
-  // The sheet's last tunnelLogin reply, when the watch of its code
-  // ends at the latest (epoch ms, TUNNEL_LOGIN_LIMIT_MS), and whether
-  // a sign-in button still waits for a reply.
-  let tunnelLoginReply = null;
+  // A waiting card or the last sign-in error, the polling deadline
+  // (epoch ms), and the click awaiting a reply. Only that click can
+  // launch a browser sign-in, never a repaint or replay.
+  let tunnelLoginCard = null;
+  let tunnelLoginError = '';
   let tunnelLoginEnd = 0;
-  let tunnelLoginWaiting = false;
+  let tunnelLoginStart = null;
+  // How many sign-ins the buttons started, each stamped with its number
+  // (`generation`), which its tunnelLogin repeats: the reply of one a
+  // newer one replaced (its late card, its cancellation) is dropped.
+  let tunnelLoginGeneration = 0;
+  // The server and name boxes as the last sign-in sent them: its
+  // approval refills only those not typed in since.
+  let tunnelLoginBoxes = {};
   // The server, name and tunnel-address boxes typed into since the
   // sheet opened: a status does not repaint these.
   const tunnelTypedBoxes = new Set();
@@ -52183,7 +61044,7 @@
     // A sign-in that waits, for the daemon's answer or for its user's
     // approval, holds the buttons that would start another: Cancel on
     // its card ends it first.
-    const signingIn = tunnelLoginWaiting || tunnelLoginCodeShown();
+    const signingIn = !!tunnelLoginStart || !!tunnelLoginCard;
     for (const btn of [el('tunnel-login-google'), el('tunnel-login-okta')]) {
       btn.hidden = !(status.providers || []).includes(btn.dataset.provider);
       setTunnelLoginButtonDisabled(btn, signingIn);
@@ -52191,15 +61052,6 @@
     el('tunnel-server-apply-row').hidden = !status.account;
     setTunnelLoginButtonDisabled(el('tunnel-server-apply'), signingIn);
     renderTunnelLoginStatus(status);
-  }
-
-  /**
-   * Whether the sheet shows the card of a sign-in that waits for its
-   * user's approval: the page to open and the code to enter there.
-   * @returns {boolean}
-   */
-  function tunnelLoginCodeShown() {
-    return !!(tunnelLoginReply && tunnelLoginReply.code);
   }
 
   /**
@@ -52270,38 +61122,37 @@
 
   /**
    * Paint what stands under the sign-in buttons: the sign-in a button
-   * started (waiting for the daemon, then the card with the page to
-   * open and the code to enter there, signInCard.js, until it is
-   * approved, fails or is cancelled), else why the last one failed.
+   * started (waiting for the daemon, then the signInCard.js card until
+   * approval, failure or cancellation), else why the last one failed.
    * The card is brought into sight: the buttons may have been at the
    * edge of the sheet.  What a daemon sent is set as text.
    * @param {object} status The sheet's tunnelStatus.
    */
   function renderTunnelLoginStatus(status) {
     const line = document.getElementById('tunnel-login-status');
-    const reply = tunnelLoginReply || {};
+    const waiting = !!tunnelLoginStart;
     // Why the last sign-in failed, which a newer one hides from its
     // start to its end: a status that drops it then changes nothing.
     const failure =
-      tunnelLoginWaiting || reply.code ? '' : reply.error || status.loginError;
+      waiting || tunnelLoginCard ? '' : tunnelLoginError || status.loginError;
     // Repainted only when it changed: a poll's status must not replace
     // the link under the pointer, the code being selected or the
     // button of the card that has the focus.
-    const shown = JSON.stringify([tunnelLoginWaiting, reply, failure]);
+    const shown = JSON.stringify([waiting, !!tunnelLoginCard, failure]);
     if (line.dataset.shown === shown) return;
     line.dataset.shown = shown;
     line.textContent = '';
     line.classList.remove('tunnel-login-error');
-    if (tunnelLoginWaiting) {
+    if (waiting) {
       line.textContent = 'Starting the sign-in\u2026';
-    } else if (reply.code) {
-      line.append(window.SignInCard.build(reply, cancelTunnelLogin));
+    } else if (tunnelLoginCard) {
+      line.append(tunnelLoginCard);
     } else if (failure) {
       line.textContent = failure;
       line.classList.add('tunnel-login-error');
     }
     line.hidden = !line.textContent;
-    if (tunnelLoginCodeShown()) line.scrollIntoView({block: 'nearest'});
+    if (tunnelLoginCard) line.scrollIntoView({block: 'nearest'});
   }
 
   /**
@@ -52349,9 +61200,23 @@
    * @param {object} ev The reply event.
    */
   function showTunnelStatus(ev) {
-    if (ev.generation > 0) {
+    // Why the mode picked was refused: only the answer to the newest
+    // mode change says, or one that is no poll's answer (an action's,
+    // numbered 0, or a daemon's older than the echo, which numbers
+    // none and is taken for the mode change's answer as before).
+    let refusal = '';
+    if (ev.generation > 0 && ev.generation === tunnelModeAwaited) {
+      tunnelModeAwaited = 0;
+      refusal = ev.error;
+      // The polls already put may have read the mode before it: only
+      // a status asked for from now on concludes the change.
+      tunnelPollFrom = tunnelPollAsked;
+    } else if (ev.generation > 0) {
       if (ev.generation <= Math.max(tunnelPollFrom, tunnelPollAnswered)) return;
       tunnelPollAnswered = ev.generation;
+    } else {
+      if (typeof ev.generation !== 'number') tunnelModeAwaited = 0;
+      refusal = ev.error;
     }
     tunnelStatus = Array.isArray(ev.modes) ? ev : null;
     tunnelSignedOutMachine =
@@ -52360,39 +61225,64 @@
     // @@singularity:allowed-users-answered@@
     pinInternetAccessPanel();
     if (tunnelStatus) {
-      if (ev.error) {
+      if (refusal) {
         // The daemon refused the mode picked: the one in force is back
         // in the dropdown, with the reason under it.
-        tunnelModeError = ev.error;
+        tunnelModeError = refusal;
         tunnelModePick = '';
       }
       if (ev.mode === tunnelModePick) tunnelModePick = '';
       if (answersTunnelPoll(ev) && ev.login !== 'pending') {
-        if (tunnelLoginCodeShown()) {
-          // The sign-in whose code is on show is over.  Approved, the
-          // boxes take the address and name the daemon stored for it.
-          tunnelLoginReply = null;
-          if (!ev.loginError) tunnelTypedBoxes.clear();
+        if (tunnelLoginCard) {
+          // The sign-in whose card is on show is over.  Approved, the
+          // boxes it sent take the address and name the daemon stored
+          // for it, unless typed in since.
+          tunnelLoginCard = null;
+          if (!ev.loginError) {
+            for (const [id, sent] of Object.entries(tunnelLoginBoxes)) {
+              if (document.getElementById(id).value === sent)
+                tunnelTypedBoxes.delete(id);
+            }
+          }
         }
-        // The tunnel is up and no sign-in waits: nothing left to watch.
-        if (ev.url) stopTunnelPoll();
+        // The tunnel is up, no mode change is on its way and no sign-in
+        // waits: nothing left to watch.
+        if (ev.url && !tunnelModeAwaited) stopTunnelPoll();
       }
     }
     renderTunnelSettings();
   }
 
   /**
-   * Take the tunnelLogin reply of a sign-in button: the page to open
-   * and the code to enter there, whose approval the poll then watches
-   * for, or why the sign-in could not start.
+   * Consume the click once. In the standalone app, even a remote
+   * machine's sign-in opens via the local daemon. Otherwise use only
+   * the tab reserved by that click, not a new popup after the reply.
+   * @param {string} [browserUrl] Omitted on failure, cancel or device login.
+   */
+  function finishTunnelStart(browserUrl) {
+    const start = tunnelLoginStart;
+    if (!start) return;
+    tunnelLoginStart = null;
+    if (start.app && browserUrl) openWebLink(browserUrl);
+    else window.SignInCard.finishTab(start.tab, browserUrl);
+  }
+
+  /**
+   * Take the reply to a sign-in button and start watching for approval.
    * @param {object} ev The reply event.
    */
   function showTunnelLogin(ev) {
-    tunnelLoginWaiting = false;
-    tunnelLoginReply = ev;
-    if (ev.code) {
+    if (!tunnelLoginStart) return;
+    // A reply that repeats no number is a daemon's older than the echo.
+    if (ev.generation && ev.generation !== tunnelLoginGeneration) return;
+    tunnelLoginCard = window.SignInCard.build(ev, cancelTunnelLogin);
+    if (tunnelLoginCard) {
+      finishTunnelStart(ev.browserUrl);
       tunnelLoginEnd = Date.now() + TUNNEL_LOGIN_LIMIT_MS;
       startTunnelPoll();
+    } else {
+      finishTunnelStart();
+      tunnelLoginError = ev.error || 'The sign-in failed. Try again.';
     }
     renderTunnelSettings();
   }
@@ -52409,8 +61299,13 @@
     const mode = tunnelStatus.modes.find(m => m.id === id);
     tunnelModePick = id;
     tunnelModeError = '';
-    if (!tunnelModeHint(mode, tunnelStatus)) {
-      api.setTunnelMode(settingsCommand({mode: id}));
+    tunnelModeAwaited = tunnelModeHint(mode, tunnelStatus)
+      ? 0
+      : ++tunnelPollAsked;
+    if (tunnelModeAwaited) {
+      api.setTunnelMode(
+        settingsCommand({mode: id, generation: tunnelModeAwaited}),
+      );
       startTunnelPoll();
     }
     renderTunnelSettings();
@@ -52425,9 +61320,11 @@
     const el = id => document.getElementById(id);
     tunnelModePick = el('cfg-tunnel-mode').value;
     tunnelModeError = '';
+    tunnelModeAwaited = ++tunnelPollAsked;
     api.setTunnelMode(
       settingsCommand({
         mode: tunnelModePick,
+        generation: tunnelModeAwaited,
         token: el('cfg-tunnel-token').value.trim(),
         url: el('cfg-tunnel-url').value.trim(),
       }),
@@ -52452,12 +61349,24 @@
   function startTunnelLogin(e) {
     const el = id => document.getElementById(id);
     const typed = !tunnelStatus.signInRequired;
-    tunnelLoginWaiting = true;
-    tunnelLoginReply = null;
+    const provider = e.currentTarget.dataset.provider || tunnelStatus.provider;
+    const app = inAppWindow();
+    tunnelLoginStart = {
+      app,
+      tab: app ? null : window.SignInCard.reserveTab(),
+    };
+    tunnelLoginError = '';
     tunnelModeError = '';
+    tunnelLoginBoxes = typed
+      ? {
+          'cfg-tunnel-server': el('cfg-tunnel-server').value,
+          'cfg-tunnel-name': el('cfg-tunnel-name').value,
+        }
+      : {};
     api.startTunnelLogin(
       settingsCommand({
-        provider: e.currentTarget.dataset.provider || tunnelStatus.provider,
+        provider,
+        generation: ++tunnelLoginGeneration,
         server: typed ? el('cfg-tunnel-server').value.trim() : '',
         name: typed ? el('cfg-tunnel-name').value.trim() : '',
       }),
@@ -52468,11 +61377,10 @@
   /**
    * "Cancel" on the card of a sign-in that waits for its user: the
    * card goes, the sign-in buttons work again and the sheet's machine
-   * abandons the sign-in, so that the code that was on show signs
-   * nobody in any more.  Its tunnelStatus reply says that none waits.
+   * abandons the sign-in. Its tunnelStatus reply says that none waits.
    */
   function cancelTunnelLogin() {
-    tunnelLoginReply = null;
+    tunnelLoginCard = null;
     api.cancelTunnelLogin(settingsCommand({}));
     renderTunnelSettings();
   }
@@ -52486,9 +61394,14 @@
   function logoutTunnel() {
     tunnelModePick = '';
     tunnelModeError = '';
-    tunnelLoginReply = null;
+    retireTunnelLogin();
     tunnelPollFrom = tunnelPollAsked;
-    api.tunnelLogout(settingsCommand({}));
+    // Its answer is awaited as a mode change's is: the polls put before
+    // the sign-out took effect (one ticks while it is on its way) are
+    // retired when it comes, as is the answer of a mode change it
+    // replaced.
+    tunnelModeAwaited = ++tunnelPollAsked;
+    api.tunnelLogout(settingsCommand({generation: tunnelModeAwaited}));
     renderTunnelSettings();
   }
 
@@ -52505,12 +61418,11 @@
 
   /**
    * Start (or restart) asking the sheet's machine for its tunnel
-   * status, for TUNNEL_POLL_LIMIT_MS from now.  A closed sheet starts
-   * none: a reply that arrives late has no sheet to update.
+   * status for TUNNEL_POLL_LIMIT_MS from now. Closing the sheet drops
+   * its pending sign-in, so late replies cannot start another poll.
    */
   function startTunnelPoll() {
     stopTunnelPoll();
-    if (!settingsPanel.classList.contains('open')) return;
     tunnelPollFrom = tunnelPollAsked;
     tunnelPoll = setInterval(
       pollTunnelStatus,
@@ -52522,7 +61434,7 @@
   /**
    * One tick of the tunnel poll: it ends past `deadline`, and asks
    * nothing while the page is hidden or the daemon is away.  A sign-in
-   * whose code is on show is watched to its own end, which its tunnel
+   * whose card is on show is watched to its own end, which its tunnel
    * server sets (it keeps none open for more than a quarter of an
    * hour): the card and the disabled buttons would otherwise outlive
    * it.  Past tunnelLoginEnd the sign-in is over whatever its machine
@@ -52533,14 +61445,27 @@
    */
   function pollTunnelStatus(deadline) {
     const now = Date.now();
-    if (tunnelLoginCodeShown() && now > tunnelLoginEnd) {
-      tunnelLoginReply = null;
+    if (tunnelLoginCard && now > tunnelLoginEnd) {
+      tunnelLoginCard = null;
       renderTunnelSettings();
     }
-    if (now > deadline && !tunnelLoginCodeShown()) stopTunnelPoll();
+    if (now > deadline && !tunnelLoginCard) stopTunnelPoll();
     else if (!document.hidden && daemonConnected) {
       api.getTunnelStatus(settingsCommand({generation: ++tunnelPollAsked}));
     }
+  }
+
+  /**
+   * The sheet waits for no sign-in any more (a sign-out, another
+   * machine, the sheet opened again): the buttons work again, the card
+   * and the last error go, and the reply of a sign-in on its way, its
+   * card or its cancellation, is dropped (showTunnelLogin takes one
+   * only while a click waits for it).
+   */
+  function retireTunnelLogin() {
+    finishTunnelStart();
+    tunnelLoginError = '';
+    tunnelLoginCard = null;
   }
 
   /** Stop the poll started by startTunnelPoll, if any. */
@@ -52559,8 +61484,8 @@
     tunnelStatus = null;
     tunnelModePick = '';
     tunnelModeError = '';
-    tunnelLoginReply = null;
-    tunnelLoginWaiting = false;
+    tunnelModeAwaited = 0;
+    retireTunnelLogin();
     tunnelTypedBoxes.clear();
     // @@singularity:allowed-users-reset-1@@
     // A token typed for that machine and not applied is no token of the
@@ -52598,6 +61523,7 @@
     const ids = [
       'cfg-max-budget',
       'cfg-remote-password',
+      'cfg-custom-model-name',
       'cfg-custom-endpoint',
       'cfg-custom-api-key',
       'cfg-custom-headers',
@@ -52606,6 +61532,7 @@
       const node = document.getElementById(id);
       if (node) node.value = '';
     });
+    syncMaxBudgetNote();
     wirePickField(
       document.getElementById('cfg-refusal-fallback-model'),
       'fallback',
@@ -52633,7 +61560,9 @@
     setSettingsUpdateStatus('', false, '');
     stopCodexLoginPoll();
     stopTunnelPoll();
+    finishTunnelStart();
     setPanelOpen(settingsPanel, false);
+    // @@singularity:settings-closed@@
     if (settingsMachine) {
       // The form and the custom-model list showed another machine's
       // values: paint this daemon's back, the run toggles at once and
@@ -52667,20 +61596,31 @@
    * @param {string} machine The machine the sheet now shows.
    */
   function switchSettingsMachine(machine) {
-    // The edit a move away took out of the boxes still waits for the
-    // list of the machine left now (the sheet came and went before it
-    // arrived; never sent, it has no number): it goes on waiting for
-    // that machine, unless a newer edit of its models was parked since.
-    const unplaced = pendingCustomModelSaves.find(p => !p.generation);
-    if (unplaced && !parkedCustomModelEdits.has(settingsMachine))
-      parkedCustomModelEdits.set(settingsMachine, {...unplaced, typed: false});
+    // An Add begun in the boxes (a name typed, not sent) is the machine
+    // left now's, as are its saves still awaiting an answer and the
+    // drafts that wait for its list: they wait for that machine (its
+    // refusal still finds them, restoreRefusedCustomModelSave) and
+    // come back with the sheet's return to it.
+    const add = readCustomModelBoxes();
+    customModelAddRestored = false;
+    if (add.name) {
+      pendingCustomModelSaves.push({
+        originalName: null,
+        values: add,
+        typed: false,
+        refused: true,
+      });
+    }
+    pendingCustomModelSaves.forEach(p => {
+      p.typed = false;
+    });
+    parkedCustomModelSaves.set(settingsMachine, pendingCustomModelSaves);
     settingsMachine = machine;
     // The other machine's answer to a save is not for these boxes; the
-    // edit a move away from this one took out of them is, once this
-    // machine's models are listed (placeRefusedCustomModelSaves).
-    const parked = parkedCustomModelEdits.get(machine);
-    parkedCustomModelEdits.delete(machine);
-    pendingCustomModelSaves = parked ? [parked] : [];
+    // drafts of this one are, once its models are listed
+    // (placeRefusedCustomModelSaves).
+    pendingCustomModelSaves = parkedCustomModelSaves.get(machine) || [];
+    parkedCustomModelSaves.delete(machine);
     // Nor is what is unfolded in the sheet: the folder dialog, the
     // question of "Reset Server", the help of a box.
     resetInlineConfirms(settingsPanel);
@@ -53197,6 +62137,8 @@
       tricks[index] = text;
     }
     renderTricks(tricks);
+    // A refused draft that waited for the editor takes it now.
+    placeRefusedTrickEdits(tricks);
   }
 
   const SIDEBAR_EDIT_SVG =
@@ -53630,7 +62572,9 @@
   let lastCustomCfgValues = null;
   // The saveMyModels sent to the machine the sheet shows and not
   // answered yet, oldest first ({originalName -- null for an Add --
-  // values, typed}); a switch of the sheet's machine empties it.
+  // values, loaded -- the edit's customModelEditLoaded, the values it
+  // began from --, typed}); a switch of the sheet's machine parks it
+  // with that machine's (parkedCustomModelSaves).
   // Add and Save clear or put back the boxes at once (the daemon's
   // myModelsData repaints the list), but the daemon may still refuse
   // the save: the client-side validation knows only the last list,
@@ -53647,12 +62591,19 @@
   // one waits; so does an Add's while the name box holds another draft.
   let pendingCustomModelSaves = [];
   let customModelSaveGeneration = 0;
-  // The custom-model edits a move of the sheet to another machine took
-  // out of the boxes with changes typed into them (parkCustomModelEdit),
-  // by the machine they are for, each as a refused save: its draft
-  // comes back when the sheet lists that machine's models again.  In
-  // memory only (a draft may hold an API key).
-  const parkedCustomModelEdits = new Map();
+  // The pendingCustomModelSaves of the machines the sheet does not
+  // show, by machine (switchSettingsMachine): their saves still
+  // awaiting an answer, and the drafts a move took out of the boxes
+  // (an edit with changes typed into it, parkCustomModelEdit; an Add
+  // begun), each as a refused save: they come back when the sheet
+  // lists that machine's models again.  In memory only (a draft may
+  // hold an API key).
+  const parkedCustomModelSaves = new Map();
+  // An Add's draft is back in the boxes (placeRefusedCustomModelSaves):
+  // written, not typed, so settingsEditedFields does not guard its
+  // endpoint, key and headers; a repaint of the settings leaves them
+  // alone while it stands (its name in the name box), until it is sent.
+  let customModelAddRestored = false;
   // The Custom Models boxes: the name, and the three shared with the
   // config form's custom-endpoint fields.
   const CUSTOM_MODEL_BOX_IDS = [
@@ -53814,9 +62765,14 @@
    */
   function parkCustomModelEdit() {
     if (customModelEditIsDirty()) {
-      parkedCustomModelEdits.set(settingsMachine, {
+      // It replaces an older draft of the same model that waits unsent.
+      pendingCustomModelSaves = pendingCustomModelSaves.filter(
+        p => p.generation || p.originalName !== customModelEditName,
+      );
+      pendingCustomModelSaves.push({
         originalName: customModelEditName,
         values: readCustomModelBoxes(),
+        loaded: customModelEditLoaded,
         typed: false,
         refused: true,
       });
@@ -53843,7 +62799,9 @@
     if (customModelBoxSnapshot) {
       const snap = customModelBoxSnapshot;
       const dirty = customModelPreEditDirty || new Set();
-      const cfg = lastCustomCfgValues;
+      // The boxes held a restored Add: its own values come back whole.
+      const cfg =
+        customModelAddRestored && snap.name ? null : lastCustomCfgValues;
       const restored = {name: snap.name};
       [
         ['cfg-custom-endpoint', 'endpoint'],
@@ -53938,18 +62896,27 @@
     pendingCustomModelSaves.push({
       originalName: customModelEditName,
       values: values,
+      loaded: customModelEditLoaded,
       generation: msg.generation,
       typed: false,
       refused: false,
     });
     if (customModelEditName !== null) {
       msg.originalName = customModelEditName;
+      // The daemon refuses the edit when another window changed the
+      // model since it began.
+      msg.original = {
+        endpoint: customModelEditLoaded.endpoint,
+        apiKey: customModelEditLoaded.apiKey,
+        headers: customModelEditLoaded.headers,
+      };
       api.saveMyModel(settingsCommand(msg));
       cancelCustomModelEdit();
       placeRefusedCustomModelSaves();
       return;
     }
     api.saveMyModel(settingsCommand(msg));
+    customModelAddRestored = false;
     // The entry is added; a stale name left behind would make the next
     // Add silently overwrite it. The endpoint / key / headers boxes
     // keep what the user typed — they are also the config form's
@@ -53959,19 +62926,23 @@
   }
 
   /**
-   * The sheet's machine listed its custom models: a save awaiting its
-   * answer is done once the list holds the entry as sent -- the saved
-   * name with every value sent (the daemon writes all of them) and,
-   * for a rename, the old name gone.  The daemon broadcasts every
-   * surface's save to all: another surface's list that merely names
-   * the same model (it took the name first, or saved other values)
-   * answers nothing, and the refusal that follows still finds the
-   * draft to bring back.
+   * A machine listed its custom models *models*: a save of *queue*
+   * awaiting its answer is done once the list holds the entry as sent
+   * -- the saved name with every value sent (the daemon writes all of
+   * them) and, for a rename, the old name gone.  The daemon broadcasts
+   * every surface's save to all: another surface's list that merely
+   * names the same model (it took the name first, or saved other
+   * values) answers nothing, and the refusal that follows still finds
+   * the draft to bring back.
+   *
+   * @param {Array<object>} queue The machine's pending saves.
+   * @param {Array<object>} models The machine's list.
+   * @returns {Array<object>} The saves of *queue* still unanswered.
    */
-  function confirmCustomModelSave() {
-    pendingCustomModelSaves = pendingCustomModelSaves.filter(pending => {
+  function unconfirmedCustomModelSaves(queue, models) {
+    return queue.filter(pending => {
       const v = pending.values;
-      const saved = myModels.some(
+      const saved = models.some(
         m =>
           m &&
           m.name === v.name &&
@@ -53983,7 +62954,7 @@
         pending.originalName !== null && pending.originalName !== v.name;
       return !(
         saved &&
-        (!renamed || !myModels.some(m => m && m.name === pending.originalName))
+        (!renamed || !models.some(m => m && m.name === pending.originalName))
       );
     });
   }
@@ -53995,19 +62966,23 @@
    * same: nothing to bring back).  A daemon that echoes no number
    * means the oldest not yet refused (it answers in order).  The
    * draft comes back for a fix (`placeRefusedCustomModelSaves`) --
-   * while the sheet still shows that machine.
+   * at once while the sheet shows that machine, else when it shows it
+   * again (parkedCustomModelSaves).
    *
    * @param {string} machine The machine whose refusal arrived.
    * @param {number} [generation] The refused save's number.
    */
   function restoreRefusedCustomModelSave(machine, generation) {
-    if (machine !== settingsMachine) return;
-    const pending = pendingCustomModelSaves.find(p =>
+    const shown = machine === settingsMachine;
+    const queue = shown
+      ? pendingCustomModelSaves
+      : parkedCustomModelSaves.get(machine) || [];
+    const pending = queue.find(p =>
       generation ? p.generation === generation : !p.refused,
     );
     if (!pending) return;
     pending.refused = true;
-    placeRefusedCustomModelSaves();
+    if (shown) placeRefusedCustomModelSaves();
   }
 
   /**
@@ -54040,7 +63015,11 @@
         const model = myModels.find(m => m && m.name === pending.originalName);
         if (!model) continue;
         startCustomModelEdit(model);
+        // Still the values the draft's edit began from: a model changed
+        // since is not overwritten by re-sending the draft.
+        customModelEditLoaded = pending.loaded;
       }
+      customModelAddRestored = isAdd;
       writeCustomModelBoxes(pending.values);
     }
   }
@@ -54234,6 +63213,7 @@
     // A copy of the number here could only ever drift away from it, so
     // the box shows what the daemon sent and nothing when it sent none.
     if (cfg.max_budget != null) setValue('cfg-max-budget', cfg.max_budget);
+    syncMaxBudgetNote();
     // The model a task continues on when its own refuses a request on
     // content policy (user_config.DEFAULTS.refusal_fallback_model);
     // a daemon older than the setting names none.
@@ -54295,7 +63275,9 @@
     // values (a programmatic write, so settingsEditedFields does not
     // guard it), a later configData reply (a reconnect's `ready`, a
     // save's echo) must not repaint them.
-    if (customModelEditName === null) {
+    const addRestored =
+      customModelAddRestored && el('cfg-custom-model-name').value !== '';
+    if (customModelEditName === null && !addRestored) {
       setValue('cfg-custom-endpoint', cfg.custom_endpoint || '');
       setValue('cfg-custom-api-key', cfg.custom_api_key || '');
       setValue('cfg-custom-headers', cfg.custom_headers || '');
@@ -54312,27 +63294,31 @@
   function syncMaxBudgetNote() {
     const box = document.getElementById('cfg-max-budget');
     if (!box) return;
-    let note = document.getElementById('cfg-max-budget-note');
-    if (!note) {
-      note = document.createElement('div');
-      note.id = 'cfg-max-budget-note';
-      note.className = 'config-field-note config-field-note-error';
-      note.hidden = true;
-      const label = box.closest('label') || box;
-      label.parentNode.insertBefore(note, label.nextSibling);
-      box.setAttribute('aria-describedby', note.id);
-    }
     const bad =
       (box.validity && box.validity.badInput) ||
       (box.value.trim() !== '' && !Number.isFinite(parseFloat(box.value)));
-    const empty = !bad && box.value.trim() === '';
-    note.textContent = bad
+    // A box blanked by the form (another machine, no reply yet) is
+    // nothing the user left empty.
+    const empty =
+      !bad && box.value.trim() === '' && settingsEditedFields.has(box.id);
+    const text = bad
       ? 'Not a number: this is ignored and the saved budget is kept.'
       : empty
         ? 'Empty: the saved budget is kept.'
         : '';
-    note.hidden = !note.textContent;
     box.setAttribute('aria-invalid', bad ? 'true' : 'false');
+    let note = document.getElementById('cfg-max-budget-note');
+    if (!note) {
+      if (!text) return;
+      note = document.createElement('div');
+      note.id = 'cfg-max-budget-note';
+      note.className = 'config-field-note config-field-note-error';
+      const label = box.closest('label') || box;
+      label.parentNode.insertBefore(note, label.nextSibling);
+      box.setAttribute('aria-describedby', note.id);
+    }
+    note.textContent = text;
+    note.hidden = !text;
   }
 
   /**

@@ -6,24 +6,13 @@
 'use strict';
 
 const assert = require('assert');
+const {send, sendEmptyWorkDir, rowsByTitle} = require('./simplify2_harness');
 const {
-  makePage: makeSharedPage,
-  send,
-  sendEmptyWorkDir,
-  rowsByTitle,
-} = require('./simplify2_harness');
-const {
-  freezeClockAndStyle,
+  FROZEN_NOW_MS,
+  makeFrozenStyledPage: makePage,
   makeRow,
   statusMark: dotOf,
 } = require('./history_helpers');
-
-const FROZEN_NOW_MS = 1_700_500_000_000;
-
-function makePage() {
-  const {win, posted} = makeSharedPage({beforeScripts: win => freezeClockAndStyle(win, FROZEN_NOW_MS)});
-  return {win, posted};
-}
 
 function openSidebar(win) {
   const sidebar = win.document.getElementById('sidebar');

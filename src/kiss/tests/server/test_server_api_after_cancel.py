@@ -12,6 +12,10 @@ coroutine instead of dropping it unawaited (asyncio then prints
 ``RuntimeWarning: coroutine ... was never awaited`` at GC).  The tests
 go through the real schedule and shutdown path on a ``ServerApi`` with
 a bare backend (the constructor touches none of it).
+
+Each sequence runs under :data:`_DEADLINE` in the test's own task (a
+regressed shutdown or ordering fails instead of hanging the process), and
+the future a predecessor waits on is cancelled when the test ends.
 """
 
 from __future__ import annotations
@@ -23,6 +27,9 @@ import unittest
 import warnings
 
 from kiss.server.sorcar import ApiContext, ServerApi
+
+# Seconds a test's sequence of awaits may take; each step is immediate.
+_DEADLINE = 10
 
 
 class _Backend:
@@ -39,11 +46,18 @@ class TestAfterCancel(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.api = ServerApi(_Backend())  # type: ignore[arg-type]
 
+    def blocker(self) -> asyncio.Future[None]:
+        """A future nothing resolves, cancelled when the test ends."""
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.addCleanup(future.cancel)
+        return future
+
     async def test_cancel_before_first_step_closes_reply(self) -> None:
         """Shutdown right after scheduling (the task never ran) closes the reply."""
         inner = _nothing()
         self.api._spawn_after(self.api._pending_history, "conn", inner)
-        await self.api.cancel_background_replies()
+        async with asyncio.timeout(_DEADLINE):
+            await self.api.cancel_background_replies()
         self.assertEqual(inspect.getcoroutinestate(inner), inspect.CORO_CLOSED)
         self.assertEqual(self.api._pending_history, {})
 
@@ -54,7 +68,7 @@ class TestAfterCancel(unittest.IsolatedAsyncioTestCase):
         async def reply() -> None:
             ran.append("reply")
 
-        blocked = asyncio.get_running_loop().create_future()
+        blocked = self.blocker()
 
         async def predecessor() -> None:
             await blocked
@@ -64,7 +78,8 @@ class TestAfterCancel(unittest.IsolatedAsyncioTestCase):
         self.api._spawn_after(self.api._pending_history, "conn", inner)
         await asyncio.sleep(0)  # both tasks take their first step
         self.assertEqual(inspect.getcoroutinestate(inner), inspect.CORO_CREATED)
-        await self.api.cancel_background_replies()
+        async with asyncio.timeout(_DEADLINE):
+            await self.api.cancel_background_replies()
         self.assertEqual(inspect.getcoroutinestate(inner), inspect.CORO_CLOSED)
         self.assertEqual(ran, [])
         self.assertEqual(self.api._pending_history, {})
@@ -72,7 +87,7 @@ class TestAfterCancel(unittest.IsolatedAsyncioTestCase):
     async def test_replies_run_in_order_after_predecessor(self) -> None:
         """Without a cancel the replies of one key run one after the other."""
         ran: list[str] = []
-        release = asyncio.get_running_loop().create_future()
+        release = self.blocker()
 
         async def first() -> None:
             await release
@@ -86,7 +101,8 @@ class TestAfterCancel(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual(ran, [])
         release.set_result(None)
-        await asyncio.gather(*self.api._background_replies)
+        async with asyncio.timeout(_DEADLINE):
+            await asyncio.gather(*self.api._background_replies)
         self.assertEqual(ran, ["first", "second"])
         self.assertEqual(self.api._pending_history, {})
 
@@ -102,7 +118,7 @@ class TestAfterCancel(unittest.IsolatedAsyncioTestCase):
         awaited``).  No machine is contacted: nothing here runs.
         """
         cmd = {"type": "setFavorite", "taskId": "task-1", "isFavorite": True, "machine": "box"}
-        blocked = asyncio.get_running_loop().create_future()
+        blocked = self.blocker()
 
         async def predecessor() -> None:
             await blocked
@@ -112,12 +128,15 @@ class TestAfterCancel(unittest.IsolatedAsyncioTestCase):
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", RuntimeWarning)
-            self.api._spawn_after(self.api._pending_actions, ("queued", "box"), predecessor())
-            await self.api.dispatch(dict(cmd), context("queued"))
-            await asyncio.sleep(0)  # the write now waits on its predecessor
-            await self.api.dispatch(dict(cmd), context("fresh"))  # never takes a step
-            await self.api.cancel_background_replies()
-            await asyncio.sleep(0)
+            async with asyncio.timeout(_DEADLINE):
+                self.api._spawn_after(
+                    self.api._pending_actions, ("queued", "box"), predecessor(),
+                )
+                await self.api.dispatch(dict(cmd), context("queued"))
+                await asyncio.sleep(0)  # the write now waits on its predecessor
+                await self.api.dispatch(dict(cmd), context("fresh"))  # never takes a step
+                await self.api.cancel_background_replies()
+                await asyncio.sleep(0)
             gc.collect()
         self.assertEqual(
             [str(w.message) for w in caught if "never awaited" in str(w.message)], [],

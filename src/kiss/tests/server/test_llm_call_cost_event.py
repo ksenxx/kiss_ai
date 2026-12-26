@@ -4,9 +4,12 @@
 with the call's own tokens, USD cost and duration; ``JsonPrinter``
 broadcasts and records it; and the autorouter SEAs'
 ``observed_call_costs`` tool aggregates the persisted events per model.
-The model here is a scripted stand-in (the repository's pattern for
-driving ``_execute_step`` without a network call); everything else —
-agent, printer, persistence, tool — is real.
+One run drives a real model against a scripted OpenAI-compatible
+endpoint, so the provider's usage block is read by the real extraction
+code.  The settlement fault cases (a failure after or before billing, a
+Stop at every line of the fee accounting) need failures no endpoint can
+place exactly, so they use a scripted stand-in model; everything else
+(agent, printer, persistence, tool) is real.
 """
 
 from __future__ import annotations
@@ -32,7 +35,49 @@ from kiss.core.models.model import (
 )
 from kiss.core.models.model_info import calculate_cost
 from kiss.server.json_printer import JsonPrinter
+from kiss.tests.core.models.openai_sse_harness import (
+    Reply,
+    Request,
+    ScriptedOpenAIServer,
+    chat_chunk,
+)
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+
+# The usage block the scripted endpoint reports for its one call.
+_USAGE = {
+    "prompt_tokens": 1000,
+    "completion_tokens": 100,
+    "total_tokens": 1100,
+    "prompt_tokens_details": {"cached_tokens": 300},
+}
+
+
+def _finish_reply(request: Request) -> Reply:
+    """Answer every call with one ``finish`` tool call and :data:`_USAGE`."""
+    call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "finish", "arguments": json.dumps({"result": "ok"})},
+    }
+    base = {"id": "chatcmpl-1", "created": 0, "model": "gpt-4o-mini"}
+    if not request.body.get("stream"):
+        message = {"role": "assistant", "content": None, "tool_calls": [call]}
+        return Reply(json_body={
+            **base,
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}],
+            "usage": _USAGE,
+        })
+    base["object"] = "chat.completion.chunk"
+    delta = {"role": "assistant", "tool_calls": [{"index": 0, **call}]}
+    return Reply(sse_chunks=[
+        chat_chunk({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}),
+        chat_chunk(
+            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+        ),
+        chat_chunk({**base, "choices": [], "usage": _USAGE}),
+        b"data: [DONE]\n\n",
+    ])
 
 
 class _ScriptedModel:
@@ -55,9 +100,6 @@ class _ScriptedModel:
         self.raise_partial = raise_partial
         self.raise_unbilled = raise_unbilled
         self._partial: Any = None
-
-    def initialize(self, prompt: str, attachments: list[Any] | None = None) -> None:
-        self.conversation.append({"role": "user", "content": prompt})
 
     def generate_and_process_with_tools(
         self,
@@ -113,6 +155,28 @@ def _recording_printer() -> JsonPrinter:
 
 class TestAgentEmitsLlmCall:
     """One ``llm_call`` per model call, priced like the budget."""
+
+    def test_a_run_against_an_endpoint_records_the_usage_it_reports(self) -> None:
+        """The provider's usage block, read by the real model, is what the event carries."""
+        printer = _recording_printer()
+        agent = KISSAgent("LlmCallEndToEnd")
+        with ScriptedOpenAIServer(_finish_reply) as server:
+            result = agent.run(
+                model_name="gpt-4o-mini",
+                prompt_template="Say ok.",
+                max_steps=3,
+                max_budget=1.0,
+                verbose=False,
+                printer=printer,
+                model_config={"base_url": server.base_url, "api_key": "test-key"},
+            )
+        assert "ok" in result
+        (call,) = [e for e in printer.stop_recording() if e["type"] == "llm_call"]
+        # OpenAI counts cached tokens inside ``prompt_tokens``.
+        assert (call["input_tokens"], call["output_tokens"], call["cache_read"]) == (700, 100, 300)
+        expected_cost = calculate_cost("gpt-4o-mini", 700, 100, 300, 0, 0)
+        assert call["cost"] == pytest.approx(expected_cost)
+        assert call["cost"] == pytest.approx(agent.budget_used)
 
     def test_event_carries_the_calls_own_tokens_cost_and_duration(self) -> None:
         printer = _recording_printer()
@@ -278,7 +342,10 @@ class TestAgentEmitsLlmCall:
         run (``_bill_unclaimed_transcription_fees``, called twice here)
         bills it; after it nothing is owed.  Every line of the three
         methods is tried, for a fee settled with a model call and for
-        one settled as the run ends.
+        one settled as the run ends, until a trial runs through with no
+        Stop: reaching the safety cap first fails the test.  Stops land
+        before the store on both routes, and after it too as the run
+        ends (the model call's store is its last line).
         """
         fee = 90 * WHISPER_USD_PER_SECOND
         tokens = calculate_cost("gpt-4o-mini", 500, 20, 0, 0, 0)
@@ -287,9 +354,10 @@ class TestAgentEmitsLlmCall:
             KISSAgent._unbilled_transcription_fees.__code__,
             KISSAgent._bill_unclaimed_transcription_fees.__code__,
         }
-        stops: dict[str, int] = {"call": 0, "end": 0}
-        for settled_with in stops:
-            for stop_at in range(1, 200):
+        # Whether anything was billed when the Stop landed, per stopped trial.
+        billed_at_stop: dict[str, set[bool]] = {"call": set(), "end": set()}
+        for settled_with, billed_seen in billed_at_stop.items():
+            for stop_at in range(1, 5000):
                 agent = _agent(_ScriptedModel((500, 20, 0, 0)), None)
                 lines = 0
 
@@ -317,6 +385,7 @@ class TestAgentEmitsLlmCall:
                         stopped = True
                     finally:
                         sys.settrace(tracer)
+                settled_at_stop = agent.budget_used > 0
                 agent._bill_unclaimed_transcription_fees()
                 agent._bill_unclaimed_transcription_fees()
                 call_billed = agent.total_tokens_used == 520
@@ -331,8 +400,10 @@ class TestAgentEmitsLlmCall:
                 if not stopped:
                     assert call_billed == (settled_with == "call")
                     break
-                stops[settled_with] += 1
-        assert stops["call"] >= 15 and stops["end"] >= 8, stops
+                billed_seen.add(settled_at_stop)
+            else:
+                pytest.fail(f"no trial of {settled_with!r} ran without a Stop")
+        assert billed_at_stop == {"call": {False}, "end": {False, True}}
 
 
 class TestObservedCallCosts:
@@ -408,3 +479,42 @@ class TestObservedCallCosts:
         wide = json.loads(observed_call_costs(days=60, model="m1"))
         assert wide[0]["calls"] == 3
         assert json.loads(observed_call_costs(model="nonesuch")) == []
+        # Compact JSON and an escaped type count; a damaged row, an array,
+        # a cost that is no usable number and tokens whose sum overflows a
+        # float are skipped without dropping the other rows.
+        db = th._get_db()
+        for seq, raw in enumerate((
+            '{"type":"llm_call","model":"m3","cost":1.25}',
+            '{"type":"llm\\u005fcall","model":"m3","cost":0.75}',
+            '{"type": "llm_call", "model": "m2", "cost": 0.5',
+            '[{"type": "llm_call", "model": "m2", "cost": 0.5}]',
+            '{"type": "llm_call", "model": "m2", "cost": "lots"}',
+            '{"type": "llm_call", "model": "m2", "cost": true}',
+            '{"type": "llm_call", "model": "m2", "cost": false}',
+            '{"type": "llm_call", "model": "m2", "cost": ""}',
+            '{"type": "llm_call", "model": "m2", "cost": null}',
+            '{"type": "llm_call", "model": "m2", "cost": {}}',
+            '{"type": "llm_call", "model": "m2", "cost": -1}',
+            '{"type": "llm_call", "model": "m2", "cost": 1e999}',
+            '{"type": "llm_call", "model": "m2", "cost": 1' + "0" * 400 + "}",
+            '{"type": "llm_call", "model": "m2", "cost": 1' + "0" * 5000 + "}",
+            '{"type": "llm_call", "model": "m4", "input_tokens": 1e308, "cache_write": 1e308}',
+        ), start=1000):
+            db.execute(
+                "INSERT INTO events (task_id, seq, event_json, timestamp) VALUES (?, ?, ?, 0)",
+                (other, seq, raw),
+            )
+        # More than 5,000 newer tasks without calls hide no older call.
+        columns = [r[1] for r in db.execute("PRAGMA table_info(task_history)")]
+        copied = ", ".join(columns[2:])
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5001) "
+            f"INSERT INTO task_history ({', '.join(columns)}) "
+            f"SELECT 'pad' || i, timestamp + 60, {copied} FROM n, task_history WHERE id = ?",
+            (recent,),
+        )
+        db.commit()
+        report = {r["model"]: r for r in json.loads(observed_call_costs(days=7))}
+        assert report["m3"]["calls"] == 2 and report["m3"]["total_usd"] == 2.0
+        assert report["m2"]["calls"] == 1 and report["m1"]["calls"] == 2
+        assert "m4" not in report

@@ -40,7 +40,8 @@ def test_cut_search_equals_the_uncut_exact_scan(tmp_path: Path) -> None:
     memory = MemoryDir(tmp_path / "memory")
     for i in range(PAGES):
         memory.write(f"page-{i}", f"note {i} with its own words {i * 7919}")
-    index = VectorIndex(memory, embed=near_tie_embedding)
+    # Page vectors only: a statement-ranked search never reaches the cut.
+    index = VectorIndex(memory, embed=near_tie_embedding, statements=False)
     index.sync()
     for query in ("first query", "second query", "a third, longer query text"):
         exact = [(hit.name, hit.score) for hit in index.search(query, k=PAGES, min_score=-1.0)]

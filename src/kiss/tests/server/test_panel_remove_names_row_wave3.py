@@ -38,9 +38,14 @@ class PanelRemoveNamesRowTest(IsolatedAsyncioTestCase):
     """``cronAction`` / ``machineAction`` replies name their ``jobId`` / ``name``."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
+        # Each resource's cleanup is registered as it is acquired, so a
+        # failed connection still stops the started server (LIFO) before
+        # its files go: unittest skips the teardown of a failed setUp.
+        tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        self.addCleanup(mach.save_machines, [])
         mach.save_machines([])
-        root = Path(self.tmpdir)
+        root = Path(tmpdir)
         certfile = root / "cert.pem"
         keyfile = root / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
@@ -50,24 +55,20 @@ class PanelRemoveNamesRowTest(IsolatedAsyncioTestCase):
             local_endpoint_file=root / "sorcar-local.json",
         )
         await self.server.start_async()
+        self.addAsyncCleanup(self.server.stop_async)
         self.reader, self.writer = await open_local_connection(self.server)
-
-    async def asyncTearDown(self) -> None:
-        self.writer.close()
-        await self.server.stop_async()
-        mach.save_machines([])
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(self.writer.close)
 
     async def _ask(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
         self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
         await self.writer.drain()
-        for _ in range(100):
-            line = await asyncio.wait_for(self.reader.readline(), timeout=20.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == reply_type:
-                return msg
-        raise AssertionError(f"no {reply_type} reply")
+        async with asyncio.timeout(20.0):  # one deadline for the whole exchange
+            while True:
+                line = await self.reader.readline()
+                assert line, "local connection closed"
+                msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                if msg.get("type") == reply_type:
+                    return msg
 
     async def test_a_refused_job_removal_names_its_job(self) -> None:
         reply = await self._ask(

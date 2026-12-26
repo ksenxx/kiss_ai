@@ -86,11 +86,8 @@ function makePage(opts) {
       'tips.js',
       'panelExpand.js',
     ].concat(extraScripts),
-    // The names the coverage gate finds the two files by.
-    sourceUrl: {
-      'main.js': 'panelexpand-main.js',
-      'panelExpand.js': 'panel-expand.js',
-    },
+    // The name the coverage gate finds panelExpand.js by.
+    sourceUrl: {'panelExpand.js': 'panel-expand.js'},
     beforeScripts(w) {
       const applyMedia = desktop ? /\(width >= 900px\)/ : /\(width < 900px\)/;
       stubRaf(w);
@@ -226,24 +223,22 @@ function assertBack(page, why) {
 
 /**
  * `panel`, whose name is `name`, fills the window at a press of its
- * button (or by `expand`, for a panel whose button the page does not
- * show before) and gives it back each way there is: the same button,
+ * button and gives it back each way there is: the same button,
  * Escape (pressed where the keyboard is after the press, on the
  * button) and PanelExpand.close().
  */
-function assertFillsAndComesBack(page, panel, name, expand) {
+function assertFillsAndComesBack(page, panel, name) {
   const {win, PE} = page;
   const button = buttonOf(panel);
-  const open = expand || (() => click(win, button));
-  open();
+  click(win, button);
   assertFills(page, panel, name);
   click(win, button);
   assertBack(page, name + ': its button');
   assert.strictEqual(button.getAttribute('aria-label'), 'Expand ' + name);
-  open();
+  click(win, button);
   key(win, button, 'Escape');
   assertBack(page, name + ': Escape');
-  open();
+  click(win, button);
   PE.close();
   assertBack(page, name + ': PanelExpand.close()');
 }

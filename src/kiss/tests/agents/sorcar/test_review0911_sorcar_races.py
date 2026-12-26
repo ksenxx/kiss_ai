@@ -38,14 +38,13 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -53,7 +52,15 @@ import pytest
 import kiss.agents.sorcar.persistence as persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import _git
+from kiss.core.file_lock import lock_exclusive
 from kiss.tests.agents.sorcar import rwlock_probe
+from kiss.tests.agents.sorcar.conftest import (
+    event_texts,
+    flock_held_by_peer,
+    make_repo,
+    reclaim_lock_path,
+    wait_for_frame,
+)
 
 # ---------------------------------------------------------------------------
 # Finding 2: _RWLock vs. asynchronously injected KeyboardInterrupt
@@ -62,34 +69,13 @@ from kiss.tests.agents.sorcar import rwlock_probe
 _ACQUIRE_TIMEOUT_S = 5.0
 
 
-def _lock_usable(lock: persistence._RWLock) -> bool:
-    """Return True when a fresh writer AND reader can still get the lock.
-
-    A stranded ``_readers`` count blocks writers forever; a stranded
-    ``_writer`` / ``_pending_writers`` blocks everyone.  Each probe
-    runs in its own real thread with a hard timeout.
-    """
-    results: list[bool] = []
-
-    def writer() -> None:
-        with lock.write_lock():
-            results.append(True)
-
-    def reader() -> None:
-        with lock.read_lock():
-            results.append(True)
-
-    for target in (writer, reader):
-        thread = threading.Thread(target=target, daemon=True)
-        thread.start()
-        thread.join(timeout=_ACQUIRE_TIMEOUT_S)
-        if thread.is_alive():
-            return False
-    return len(results) == 2
+def _waiting_on_condition(frame: FrameType) -> bool:
+    """Whether *frame* is a ``threading.Condition.wait`` (a blocked pending writer)."""
+    return frame.f_code is threading.Condition.wait.__code__
 
 
 def _run_victim_with_injection(
-    lock: persistence._RWLock, acquire: Any, nth_line_event: int,
+    acquire: Any, nth_line_event: int, release_when_waiting: threading.Event | None = None,
 ) -> bool:
     """Acquire *lock* in a real thread, raising KeyboardInterrupt at the
     *nth* traced line event of the ACQUISITION phase in persistence.py.
@@ -101,9 +87,10 @@ def _run_victim_with_injection(
     acquisition windows (the ones the audit demonstrated) are swept.
 
     Args:
-        lock: The lock under test.
         acquire: ``lock.read_lock`` or ``lock.write_lock``.
         nth_line_event: 1-based acquisition line event to interrupt at.
+        release_when_waiting: Set once the victim has ended or blocks
+            in the condition wait as a real pending writer, or ``None``.
 
     Returns:
         Whether the counter was reached (False: the acquisition ran to
@@ -134,6 +121,11 @@ def _run_victim_with_injection(
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
+    if release_when_waiting is not None:
+        try:
+            wait_for_frame(thread, _waiting_on_condition)
+        finally:
+            release_when_waiting.set()
     thread.join(timeout=_ACQUIRE_TIMEOUT_S * 4)
     assert not thread.is_alive(), (
         f"victim wedged with injection at line event {nth_line_event}"
@@ -151,13 +143,12 @@ def _sweep_injection_points(acquire_name: str) -> None:
     """
     for nth in range(1, 200):
         lock = persistence._RWLock()
-        injected = _run_victim_with_injection(
-            lock, getattr(lock, acquire_name), nth,
-        )
-        assert _lock_usable(lock), (
+        injected = _run_victim_with_injection(getattr(lock, acquire_name), nth)
+        # The message must not read the occupancy: that takes the very
+        # condition a wedged victim may still hold.
+        assert rwlock_probe.usable(lock, _ACQUIRE_TIMEOUT_S), (
             f"_RWLock permanently wedged by a KeyboardInterrupt "
-            f"delivered at line event {nth}: readers={rwlock_probe.readers(lock)} "
-            f"writer={rwlock_probe.writer(lock)} pending={rwlock_probe.pending_writers(lock)}"
+            f"delivered at line event {nth} of {acquire_name}"
         )
         if not injected:
             return
@@ -201,19 +192,14 @@ class TestRWLockAsyncInterrupt:
             holder.start()
             assert reader_in.wait(timeout=_ACQUIRE_TIMEOUT_S)
 
-            release_timer = threading.Timer(0.2, release_reader.set)
-            release_timer.start()
             try:
-                injected = _run_victim_with_injection(
-                    lock, lock.write_lock, nth,
-                )
+                injected = _run_victim_with_injection(lock.write_lock, nth, release_reader)
             finally:
                 release_reader.set()
-                release_timer.cancel()
                 holder.join(timeout=_ACQUIRE_TIMEOUT_S)
-            assert _lock_usable(lock), (
-                f"contended write_lock wedged at line event {nth}: "
-                f"pending={rwlock_probe.pending_writers(lock)} writer={rwlock_probe.writer(lock)}"
+            assert not holder.is_alive(), f"the reader never left at line event {nth}"
+            assert rwlock_probe.usable(lock, _ACQUIRE_TIMEOUT_S), (
+                f"contended write_lock wedged at line event {nth}"
             )
             if not injected:
                 return
@@ -246,30 +232,6 @@ class TestRWLockAsyncInterrupt:
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def kiss_home() -> Iterator[Path]:
-    """Point persistence at a throwaway KISS_HOME for this test."""
-    home = Path(tempfile.mkdtemp(prefix="kiss-review0911-"))
-    saved_env = os.environ.get("KISS_HOME")
-    saved = (persistence._DB_PATH, persistence._KISS_DIR)
-    os.environ["KISS_HOME"] = str(home)
-    persistence._KISS_DIR = home
-    persistence._DB_PATH = home / "history.db"
-    try:
-        yield home
-    finally:
-        persistence._close_thread_db()
-        (
-            persistence._DB_PATH,
-            persistence._KISS_DIR,
-        ) = saved
-        if saved_env is None:
-            os.environ.pop("KISS_HOME", None)
-        else:
-            os.environ["KISS_HOME"] = saved_env
-        shutil.rmtree(home, ignore_errors=True)
-
-
 def _journal_row(task_id: str, text: str, timestamp: float) -> str:
     """Return one serialized journal line for *task_id*."""
     return json.dumps({
@@ -280,15 +242,8 @@ def _journal_row(task_id: str, text: str, timestamp: float) -> str:
     }) + "\n"
 
 
-def _event_texts(task_id: str) -> list[str]:
-    """Return the ``text`` of every persisted event of *task_id*, by seq."""
-    db = persistence._get_db()
-    rows = db.execute(
-        "SELECT event_json FROM events WHERE task_id = ? ORDER BY seq",
-        (task_id,),
-    ).fetchall()
-    return [json.loads(row[0]).get("text", "") for row in rows]
-
+_CRASHED_EXIT_STATUS = 77
+"""The crashed replayer's deliberate status, unlike a traceback's 1."""
 
 _CRASHED_REPLAYER_SCRIPT = """
 import json
@@ -308,16 +263,11 @@ with open(snapshot, encoding="utf-8") as stream:
             float(record["timestamp"]),
             str(record["origin_db_path"]),
         ))
-# The first half of _replay_journal_snapshot: commit the batch (with
-# its exactly-once marker when the parameter exists), then die before
-# the os.unlink — the exact crash window under test.
-try:
-    persistence._write_event_batch(
-        batch, replay_marker=os.path.basename(snapshot),
-    )
-except TypeError:  # pre-fix signature without the marker
-    persistence._write_event_batch(batch)
-os._exit(1)
+# The first half of _replay_journal_snapshot: commit the batch with
+# its exactly-once marker, then die before the os.unlink — the exact
+# crash window under test.
+persistence._write_event_batch(batch, replay_marker=os.path.basename(snapshot))
+os._exit(int(sys.argv[2]))
 """
 
 
@@ -325,7 +275,7 @@ class TestJournalReplayExactlyOnce:
     """Finding 4: a committed-then-unremoved snapshot must not replay."""
 
     def test_snapshot_surviving_its_commit_is_not_replayed_again(
-        self, kiss_home: Path,
+        self, redirected_kiss_dir: Path,
     ) -> None:
         """A real second process replays the claimed snapshot up to and
         including the database commit, then dies (``os._exit``) before
@@ -340,17 +290,20 @@ class TestJournalReplayExactlyOnce:
         snapshot.write_text(_journal_row(task_id, "only once", 10.0), "utf-8")
 
         crashed = subprocess.run(
-            [sys.executable, "-c", _CRASHED_REPLAYER_SCRIPT, str(snapshot)],
-            env={**os.environ, "KISS_HOME": str(kiss_home)},
+            [
+                sys.executable, "-c", _CRASHED_REPLAYER_SCRIPT,
+                str(snapshot), str(_CRASHED_EXIT_STATUS),
+            ],
+            env={**os.environ, "KISS_HOME": str(redirected_kiss_dir)},
             capture_output=True, text=True, timeout=120,
         )
-        assert crashed.returncode == 1, crashed.stderr
+        assert crashed.returncode == _CRASHED_EXIT_STATUS, crashed.stderr
         assert snapshot.exists(), "the crashed replayer must leave the file"
-        assert _event_texts(task_id) == ["only once"]
+        assert event_texts(task_id) == ["only once"]
 
         persistence._replay_failed_events()
 
-        assert _event_texts(task_id) == ["only once"], (
+        assert event_texts(task_id) == ["only once"], (
             "a snapshot that had already committed was replayed again: "
             "journal replay is not exactly-once across a crash between "
             "the database commit and the snapshot unlink"
@@ -358,7 +311,7 @@ class TestJournalReplayExactlyOnce:
         assert not snapshot.exists(), "the recovered snapshot must be removed"
 
     def test_marker_is_pruned_and_replay_still_works_later(
-        self, kiss_home: Path,
+        self, redirected_kiss_dir: Path,
     ) -> None:
         """After a fully successful replay the marker row is pruned, and
         a NEW snapshot that reuses the same claimed name (PID + random
@@ -377,14 +330,14 @@ class TestJournalReplayExactlyOnce:
 
         snapshot.write_text(_journal_row(task_id, "second", 2.0), "utf-8")
         persistence._replay_failed_events()
-        assert _event_texts(task_id) == ["first", "second"]
+        assert event_texts(task_id) == ["first", "second"]
 
 
 class TestJournalSnapshotOrdering:
     """Finding 5: snapshots must replay oldest-first by age, not name."""
 
     def test_snapshots_replay_in_chronological_order(
-        self, kiss_home: Path,
+        self, redirected_kiss_dir: Path,
     ) -> None:
         """An older snapshot whose ``<pid>-<uuid>`` name sorts AFTER a
         newer one must still replay first, so its events get the lower
@@ -402,12 +355,17 @@ class TestJournalSnapshotOrdering:
             sidecar.name + ".consumed-1000-aaaaaaaaaaaa",
         )
         older.write_text(_journal_row(task_id, "older event", 100.0), "utf-8")
-        time.sleep(0.05)  # distinct mtimes even on coarse filesystems
         newer.write_text(_journal_row(task_id, "newer event", 200.0), "utf-8")
+        # Ages set outright, seconds apart: coarse filesystems can give
+        # two quick writes one mtime.
+        now = time.time()
+        os.utime(older, (now - 20, now - 20))
+        os.utime(newer, (now - 10, now - 10))
+        assert older.stat().st_mtime < newer.stat().st_mtime
 
         persistence._replay_failed_events()
 
-        assert _event_texts(task_id) == ["older event", "newer event"], (
+        assert event_texts(task_id) == ["older event", "newer event"], (
             "journal snapshots were replayed in filename order, not "
             "chronological order: newer events received lower seqs"
         )
@@ -418,48 +376,17 @@ class TestJournalSnapshotOrdering:
 # ---------------------------------------------------------------------------
 
 
-def _make_repo(path: Path) -> Path:
-    """Create a git repo on branch ``main`` with one committed file."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True, check=True,
-    )
-    for key, val in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, val],
-            capture_output=True, check=True,
-        )
-    (path / "f.txt").write_text("f0\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True, check=True,
-    )
-    return path
+def _waiting_on_flock(frame: FrameType) -> bool:
+    """Whether *frame* is ``lock_exclusive`` between two probes of a held flock."""
+    return frame.f_code is lock_exclusive.__code__
 
 
-_FLOCK_HOLDER_SCRIPT = """
-import os
-import sys
-import time
-
-from kiss.core.file_lock import lock_exclusive, unlock
-
-lock_path, held_marker, release_marker = sys.argv[1], sys.argv[2], sys.argv[3]
-handle = open(lock_path, "a+")
-lock_exclusive(handle)
-open(held_marker, "w").close()
-deadline = time.monotonic() + 60
-while time.monotonic() < deadline:
-    if os.path.exists(release_marker):
-        break
-    time.sleep(0.02)
-unlock(handle)
-handle.close()
-"""
+def _merge(agent: ChatSorcarAgent, outcome: list[object]) -> None:
+    """Run the real merge; append its message or the exception it raised."""
+    try:
+        outcome.append(agent.merge())
+    except BaseException as exc:  # reported by the asserting test
+        outcome.append(exc)
 
 
 class TestMergeHoldsCrossProcessLock:
@@ -474,7 +401,7 @@ class TestMergeHoldsCrossProcessLock:
         Without the flock the merge runs concurrently and the peer's
         failure-path ``git reset --hard`` can wipe its staged work."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo", {"f.txt": "f0\n"})
             agent = ChatSorcarAgent("review0911-merge-lock")
             agent.work_dir = str(repo)
             assert agent.create_worktree().startswith("Created worktree ")
@@ -484,52 +411,20 @@ class TestMergeHoldsCrossProcessLock:
             result = _git("commit", "-m", "agent work", cwd=agent._wt.wt_dir)
             assert result.returncode == 0, result.stderr
 
-            common = subprocess.run(
-                ["git", "-C", str(repo), "rev-parse", "--git-common-dir"],
-                capture_output=True, text=True, check=True,
-            ).stdout.strip()
-            common_dir = Path(common)
-            if not common_dir.is_absolute():
-                common_dir = (repo / common_dir).resolve()
-            lock_path = common_dir / "kiss-reclaim.lock"
-            held = Path(tmp) / "held"
-            release = Path(tmp) / "release"
-
-            holder = subprocess.Popen(
-                [
-                    sys.executable, "-c", _FLOCK_HOLDER_SCRIPT,
-                    str(lock_path), str(held), str(release),
-                ],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-            try:
-                deadline = time.monotonic() + 30
-                while not held.exists():
-                    assert time.monotonic() < deadline, "holder never locked"
-                    time.sleep(0.02)
-
-                merged = threading.Event()
-                message: list[str] = []
-
-                def do_merge() -> None:
-                    message.append(agent.merge())
-                    merged.set()
-
-                merger = threading.Thread(target=do_merge, daemon=True)
+            outcome: list[object] = []
+            merger = threading.Thread(target=_merge, args=(agent, outcome), daemon=True)
+            with flock_held_by_peer(reclaim_lock_path(repo)):
                 merger.start()
-                assert not merged.wait(timeout=2.0), (
+                assert wait_for_frame(merger, _waiting_on_flock, timeout=60), (
+                    f"merge ended without waiting for the held flock: {outcome!r}"
+                )
+                assert not outcome, (
                     "merge() completed while another process held the "
                     "cross-process repository lock: normal merges do "
                     "not take the flock that serializes multi-command "
                     "main-worktree transactions between processes"
                 )
-
-                release.write_text("go")
-                assert merged.wait(timeout=60), "merge never finished"
-                merger.join(timeout=10)
-            finally:
-                release.write_text("go")
-                out, err = holder.communicate(timeout=60)
-                assert holder.returncode == 0, f"holder failed: {out}\n{err}"
-
-            assert (repo / "agent.txt").exists(), message
+            merger.join(timeout=60)
+            assert not merger.is_alive(), "merge never finished after the release"
+            assert len(outcome) == 1 and isinstance(outcome[0], str), outcome
+            assert (repo / "agent.txt").exists(), outcome

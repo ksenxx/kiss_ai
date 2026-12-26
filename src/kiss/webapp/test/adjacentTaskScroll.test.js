@@ -408,7 +408,29 @@ function testThreadEdgesFollowTheRun() {
   console.log('PASS the thread edges follow the run on screen');
 }
 
+// A running task is the last of its thread: a scroll past the bottom
+// asks for no next task until the run ends.
+function testNoNextTaskWhileRunning() {
+  const {win, posted, tabId, O} = setupPage();
+  const asked = () => getAdjacent(posted).map(m => [m.direction, m.taskId]);
+  send(win, {type: 'setTaskText', text: 'My new task', tabId});
+  send(win, {type: 'clear', tabId});
+  send(win, {type: 'status', running: true, tabId});
+  send(win, {type: 'system_output', text: 'working\n', tabId, taskId: '43'});
+  O.scrollTop = O.scrollHeight - O.clientHeight;
+  wheel(win, O, 50, 10);
+  assert.deepStrictEqual(asked(), [], 'a running task has no next task');
+  send(win, {type: 'task_done', tabId, taskId: '43'});
+  send(win, {type: 'status', running: false, tabId});
+  O.scrollTop = O.scrollHeight - O.clientHeight;
+  wheel(win, O, 50, 10);
+  assert.deepStrictEqual(asked(), [['next', '43']], 'the finished task reads on');
+  win.close();
+  console.log('PASS no next task is asked for while the task runs');
+}
+
 testEarlyPromptPoisoning();
+testNoNextTaskWhileRunning();
 testNoEmptyTaskIdRequest();
 testTaskEventsWithoutTitle();
 testPrevRequestRenderAndChain();

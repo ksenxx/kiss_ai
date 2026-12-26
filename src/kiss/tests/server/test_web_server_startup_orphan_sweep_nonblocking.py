@@ -52,7 +52,7 @@ from unittest import IsolatedAsyncioTestCase
 import kiss.agents.sorcar.persistence as _persistence
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import open_local_connection
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import close_db, redirect_db, restore_db
 from kiss.tests.server.conftest import find_free_port
 
 _SENTINEL = "Agent Failed Abruptly"
@@ -93,36 +93,33 @@ class StartupNotBlockedByLockedDbTest(IsolatedAsyncioTestCase):
     """Server must bind its sockets while history.db is write-locked."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-orphan-sweep-")
-        tmp = Path(self.tmpdir)
-        kiss_dir = tmp / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
-        self.db_path = kiss_dir / "history.db"
+        tmpdir = tempfile.TemporaryDirectory(prefix="kiss-orphan-sweep-")
+        self.addCleanup(tmpdir.cleanup)
+        tmp = Path(tmpdir.name)
+        self.addCleanup(restore_db, redirect_db(tmp / ".kiss"))
+        self.db_path = tmp / ".kiss" / "history.db"
         self.endpoint_file = tmp / "sorcar-local.json"
         self.url_file = tmp / "remote-url.json"
         self.server: RemoteAccessServer | None = None
         self.locker: sqlite3.Connection | None = None
+        # Cleanups unwind last-in first: this one runs before restore_db.
+        self.addAsyncCleanup(self._release_lock_and_stop)
 
-    async def asyncTearDown(self) -> None:
-        if self.server is not None:
-            await self.server.stop_async()
+    async def _release_lock_and_stop(self) -> None:
+        """Free the write lock, stop the server, then wait for its sweep."""
         if self.locker is not None:
             try:
                 self.locker.rollback()
             except sqlite3.Error:
                 pass
             self.locker.close()
-        close_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved
+        if self.server is None:
+            return
+        await self.server.stop_async()
+        sweep = self.server._agent_server._orphan_sweep_thread
+        if sweep is not None:
+            await asyncio.to_thread(sweep.join, 60)
+            self.assertFalse(sweep.is_alive(), "orphan sweep never finished")
 
     async def test_startup_binds_listener_while_db_write_locked(self) -> None:
         """End-to-end reproduction of the slow install-restart.

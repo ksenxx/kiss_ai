@@ -34,8 +34,13 @@ import pytest
 from playwright.sync_api import Browser, BrowserContext, Locator, Page, expect, sync_playwright
 
 from kiss.agents.sorcar import persistence
+from kiss.agents.sorcar.local_endpoint import bundle_frames
 from kiss.core import user_config
-from kiss.tests.conftest import goto_retrying_network_change, reload_retrying_network_change
+from kiss.tests.conftest import (
+    goto_retrying_network_change,
+    reload_retrying_network_change,
+    wait_two_frames,
+)
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
 from kiss.tests.webapp.test_mobile_swipe_screens import (
     _drag,
@@ -107,11 +112,15 @@ class _Window(NamedTuple):
 
 
 def _record(frames: list[dict[str, Any]], payload: str | bytes) -> None:
-    """Append the JSON frame *payload* to *frames*; a frame that is not JSON is skipped."""
-    try:
-        frames.append(json.loads(payload))
-    except ValueError:
-        pass
+    """Append each JSON frame of *payload* to *frames*; a frame that is not JSON is skipped.
+
+    A payload may be a bundle of frames (``local_endpoint.bundle_frame``).
+    """
+    for frame in bundle_frames(payload):
+        try:
+            frames.append(json.loads(frame))
+        except ValueError:
+            pass
 
 
 def _watch(window: _Window, socket: Any) -> None:
@@ -130,9 +139,22 @@ def _after_page_timers(page: Page, ms: int) -> None:
 
     A timer the page had already set and that is due within *ms* has run
     when this returns, however slow the machine is.  ``wait_for_timeout``
-    counts on the test's clock and promises no such thing.
+    counts on the test's clock and promises no such thing.  The page sets
+    a flag from its own timer and the test waits for that flag with a
+    deadline, so a page whose timers never run fails the wait after
+    *ms* + 30 s instead of holding the test.
     """
-    page.evaluate("ms => new Promise(resolve => setTimeout(resolve, ms))", ms)
+    flag = page.evaluate(
+        """ms => {
+             const flag = '__afterTimers' + Math.random();
+             setTimeout(() => { window[flag] = true; }, ms);
+             return flag;
+           }""",
+        ms,
+    )
+    page.wait_for_function(
+        "flag => window[flag] === true", arg=flag, polling=25, timeout=ms + 30_000,
+    )
 
 
 def _after_frames(page: Page) -> None:
@@ -140,11 +162,10 @@ def _after_frames(page: Page) -> None:
 
     What scrolled just before has told the page by then: a ``scroll`` event
     is sent at the start of the frame after the scroll, before that frame's
-    animation callbacks run.
+    animation callbacks run.  A page that draws no frames (hidden, not
+    painting) fails the wait after 10 s instead of holding the test.
     """
-    page.evaluate(
-        "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))",
-    )
+    wait_two_frames(page)
 
 
 def _settle(window: _Window, focus_requests: int) -> None:
@@ -162,7 +183,7 @@ def _settle(window: _Window, focus_requests: int) -> None:
             before this load began.
     """
     page = window.page
-    page.wait_for_selector("#task-input", state="visible", timeout=30000)
+    page.wait_for_selector("#input-drawer-btn", state="visible", timeout=30000)
     page.wait_for_function(
         "() => !!(window._testApi && window._testApi.getActiveTabId())", timeout=30000,
     )
@@ -185,8 +206,7 @@ class _Windows:
         """Open the daemon's page in a window of its own and wait until it has settled.
 
         The window uses US English and UTC, so a date box reads month, day,
-        year and "today" is the UTC day.  A phone's one-time swipe hint counts
-        as dismissed long ago: it would cover the top of the screen.
+        year and "today" is the UTC day.
 
         Args:
             phone: False for a 1280 x 900 desktop window with a mouse, True for
@@ -207,7 +227,6 @@ class _Windows:
             ignore_https_errors=True, locale="en-US", timezone_id="UTC", **options,
         )
         self._contexts.append(context)
-        context.add_init_script("localStorage.setItem('kiss-swipe-hint-dismissed', '1')")
         window = _Window(context.new_page(), [], [])
         window.page.on("websocket", functools.partial(_watch, window))
         goto_retrying_network_change(window.page, self._harness.base_url + "/")
@@ -488,6 +507,36 @@ def _show_chats(page: Page) -> None:
     """
     _swipe_right(_touch_session(page), rest=True)
     _wait_screen(page, "chats")
+
+
+def _tap_row(page: Page, key: str) -> None:
+    """Tap the menu row of the setting *key*, as a thumb that can reach it does.
+
+    On a phone a submenu hangs from its row: under it, over the rows below,
+    or, where the room over the row is larger, over it and the rows above.
+    An open submenu that lies over the row to tap is closed first (Escape):
+    the tap would pick one of its options.
+    """
+    if any(_covers(page, SUBMENU(shown), ROW(key)) for shown in _open_submenus(page)):
+        page.keyboard.press("Escape")
+        assert _open_submenus(page) == []
+    page.tap(ROW(key))
+
+
+# The setting of the lowest row of the menu whose middle a thumb can touch:
+# it is inside the menu's box and under no open submenu or calendar.
+_FREE_ROW_JS = """menu => {
+  const inside = (box, x, y) =>
+    x > box.left && x < box.right && y > box.top && y < box.bottom;
+  const shown = menu.getBoundingClientRect();
+  const cards = [...menu.querySelectorAll('.fg-submenu:popover-open, .kiss-datepicker')]
+    .map(card => card.getBoundingClientRect());
+  return [...menu.querySelectorAll(':scope > .fg-row')].filter(row => {
+    const box = row.getBoundingClientRect();
+    const x = box.left + box.width / 2, y = box.top + box.height / 2;
+    return box.height > 0 && inside(shown, x, y) && !cards.some(card => inside(card, x, y));
+  }).map(row => row.dataset.fg).pop();
+}"""
 
 
 def _swipe_from(page: Page, selector: str, by: float) -> None:
@@ -775,11 +824,43 @@ def _await_frame(page: Page, frames: list[dict[str, Any]], kind: str, **fields: 
     """Wait for a frame of type *kind* that carries *fields*; returns the newest one."""
     deadline = time.monotonic() + 10
     while True:
-        for frame in reversed(frames):
+        newest_first: Iterator[dict[str, Any]] = reversed(frames)
+        for frame in newest_first:
             if frame.get("type") == kind and all(frame.get(k) == v for k, v in fields.items()):
                 return frame
         assert time.monotonic() < deadline, f"no {kind} frame with {fields}"
         page.wait_for_timeout(25)
+
+
+def test_only_the_prompt_typed_on_the_page_is_shown_by_default(
+    harness: _ServerHarness, windows: _Windows,
+) -> None:
+    """Two real help runs, through the API and the browser, and the history a fresh page gets."""
+    from kiss.agents.sorcar import daemon_client
+
+    automatic = daemon_client.run(
+        "/sh help", work_dir=str(harness.work_dir), timeout=60,
+        endpoint_file=Path(harness.tmpdir) / "sorcar-local.json", cron_job=False,
+    )
+    assert automatic.success, automatic
+    composer = windows.open()
+    composer.page.fill("#task-input", "/sh HELP")
+    composer.page.click("#send-btn")
+    sent = _await_frame(composer.page, composer.sent, "submit")
+    _await_frame(composer.page, composer.received, "result", tabId=sent["tabId"])
+
+    window = windows.open()
+    history = _await_frame(window.page, window.received, "history")
+    assert {s["title"]: s["is_cron"] for s in history["sessions"]} == {
+        "/sh HELP": False, "/sh help": True,
+    }
+    typed = next(s["id"] for s in history["sessions"] if s["title"] == "/sh HELP")
+    assert typed and typed != automatic.chat_id
+    _expect_listed(window.page, [typed])
+    pick_filter_option(window.page, "cron", "Shown")
+    _expect_listed(window.page, [typed, automatic.chat_id])
+    pick_filter_option(window.page, "cron", "Hidden")
+    _expect_listed(window.page, [typed])
 
 
 def test_a_tag_picked_in_the_menu_is_applied_by_the_daemon(
@@ -1368,12 +1449,14 @@ def test_on_a_phone_the_menu_and_every_submenu_stay_inside_the_screen(
 ) -> None:
     """On a 390 x 844 touch screen the menu and each submenu open whole, and close alone.
 
-    A submenu has no room beside the menu there: it opens under its row, over
-    the rows below, so the rows are tapped from the last to the first.
+    A submenu has no room beside the menu there: it hangs from its row, under
+    it and over the rows below where it fits or has more room, else over it
+    and the rows above.  The rows are tapped from the last to the first, and
+    a submenu that lies over the next row is closed first (``_tap_row``).
     Checks: a tap on the button opens the menu inside the screen; a tap on
     each row opens that row's submenu and no other, inside the screen and
-    never over the row itself (the Tag list is too long for the room under
-    its row and is cut to it); the long Tag list scrolls to its last option,
+    never over the row itself (the Tag list is too long for the room on
+    either side of its row and is cut to it); the long Tag list scrolls to its last option,
     whose tap ticks it and filters the list through the daemon, and stays
     scrolled there when the pick repaints the menu; Escape closes the
     submenu, the next Escape the menu, and the Chats drawer under them stays
@@ -1391,7 +1474,7 @@ def test_on_a_phone_the_menu_and_every_submenu_stay_inside_the_screen(
     assert _off_screen(page, MENU) == {}
 
     for key in reversed(SETTINGS):
-        page.tap(ROW(key))
+        _tap_row(page, key)
         expect(page.locator(SUBMENU(key))).to_be_visible()
         assert _open_submenus(page) == [key]
         assert _off_screen(page, SUBMENU(key)) == {}, key
@@ -1428,10 +1511,10 @@ def test_on_a_short_phone_screen_a_submenu_goes_with_its_row_when_the_menu_scrol
     Checks, with the Tag submenu open: a thumb that swipes the menu up moves
     the Tag row, and the submenu is still inside the screen and not over the
     row, where a tap meant for the row would pick a tag.  With the calendar of
-    the From box open: a swipe back down closes the calendar, which hangs from
-    a box that goes with the submenu, and the Date submenu is inside the
-    screen and not over its row.  With no submenu open a swipe only scrolls
-    the menu.
+    the From box open: a swipe back down (from the lowest row in sight that
+    no card covers) closes the calendar, which hangs from a box that goes
+    with the submenu, and the Date submenu is inside the screen and not over
+    its row.  With no submenu open a swipe only scrolls the menu.
     """
     _seed_week(harness)
     page = windows.open(phone=True).page
@@ -1461,7 +1544,7 @@ def test_on_a_short_phone_screen_a_submenu_goes_with_its_row_when_the_menu_scrol
     page.tap("#hf-from-btn")
     calendar = page.locator(SUBMENU("date") + " .kiss-datepicker")
     expect(calendar).to_be_visible()
-    _swipe_from(page, ROW("group"), 120)
+    _swipe_from(page, ROW(menu.evaluate(_FREE_ROW_JS)), 120)
     assert menu.evaluate(scrolled) < up
     expect(calendar).to_have_count(0)
     assert _open_submenus(page) == ["date"]
@@ -1470,7 +1553,8 @@ def test_on_a_short_phone_screen_a_submenu_goes_with_its_row_when_the_menu_scrol
 
     page.keyboard.press("Escape")
     expect(page.locator(SUBMENU("date"))).to_be_hidden()
-    _swipe_from(page, ROW("tag"), -120)
+    # The menu is back at its top, where its cut may end above the Tag row.
+    _swipe_from(page, ROW(menu.evaluate(_FREE_ROW_JS)), -120)
     assert menu.evaluate(scrolled) > 0
     assert _open_submenus(page) == []
     expect(menu).to_be_visible()
@@ -1493,11 +1577,14 @@ def test_on_a_phone_with_a_home_indicator_no_card_ends_inside_its_inset(
     The phone says the lowest 34 pixels of its screen are the home
     indicator's.  Checks: on the 844 pixel screen the calendar of the From
     box hangs under its box; on a screen that ends 15 pixels under that
-    place the calendar stands over its box instead of ending inside the
-    inset, and the menu, now too long for the screen, is cut 34 pixels above
-    the screen's lower edge and scrolls; on the phone turned on its side
-    (844 x 390) the Tag list, longer than the screen is high, opens beside
-    the menu and ends 34 pixels above the lower edge as well.
+    place, or under the menu where that ends first (the released product
+    alone has four rows fewer than a daemon with the private features, and
+    its menu ends above the calendar), the calendar stands over its box
+    instead of ending inside the inset, and the menu, now too long for the
+    screen, is cut 34 pixels above the screen's lower edge and scrolls; on
+    the phone turned on its side (844 x 390) the Tag list, longer than the
+    screen is high, opens beside the menu and ends 34 pixels above the lower
+    edge as well.
     """
     _seed_week(harness)
     page = windows.open(phone=True).page
@@ -1507,7 +1594,7 @@ def test_on_a_phone_with_a_home_indicator_no_card_ends_inside_its_inset(
     _show_chats(page)
     under = _open_from_calendar(page)
     assert under["top"] > _box(page, "#hf-from-btn")["bottom"], under
-    height = round(under["bottom"]) + 15
+    height = round(min(under["bottom"], _box(page, MENU)["bottom"])) + 15
     page.set_viewport_size({"width": 390, "height": height})
     _after_frames(page)
     over = _open_from_calendar(page)
@@ -1536,7 +1623,7 @@ def test_on_a_phone_rows_and_options_are_as_tall_as_the_more_menus_rows(
     """On a phone every row and option is at least as tall as a row of the More menu.
 
     The More menu's rows get a touch-target height on a phone
-    (``remote-codex.css``).  Checks: every row of the menu, every option of
+    (``--menu-row-h`` of ``main.css``).  Checks: every row of the menu, every option of
     every submenu and Clear dates are at least that tall.
     """
     _seed_week(harness)
@@ -1550,7 +1637,7 @@ def test_on_a_phone_rows_and_options_are_as_tall_as_the_more_menus_rows(
     page.tap(BUTTON)
     heights = {"rows": page.locator(MENU).evaluate(_HEIGHTS_JS)}
     for key in reversed(SETTINGS):
-        page.tap(ROW(key))
+        _tap_row(page, key)
         expect(page.locator(SUBMENU(key))).to_be_visible()
         heights[key] = page.locator(SUBMENU(key)).evaluate(_HEIGHTS_JS)
     short = {key: min(found) for key, found in heights.items() if min(found) < target}

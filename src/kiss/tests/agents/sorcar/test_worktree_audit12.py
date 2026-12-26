@@ -30,8 +30,11 @@ BUG-62 (removed in audit14/RED-8): the previously-tested
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import (
@@ -66,41 +69,32 @@ def _make_repo(tmp_path: Path, name: str = "repo") -> Path:
     return repo
 
 
-def _create_worktree_branch(
-    repo: Path, branch: str, dirty_file: str | None = None,
-) -> tuple[Path, str | None]:
-    """Create a worktree branch with optional baseline from dirty state."""
+def _create_worktree_branch(repo: Path, branch: str) -> tuple[Path, str]:
+    """Create a worktree branch whose baseline commit holds a copied ``dirty.txt``."""
     wt_dir = repo / ".kiss-worktrees" / branch.replace("/", "_")
     assert GitWorktreeOps.create(repo, branch, wt_dir)
     GitWorktreeOps.save_original_branch(repo, branch, "main")
-
-    baseline: str | None = None
-    if dirty_file:
-        (wt_dir / dirty_file).write_text("dirty content\n")
-        GitWorktreeOps.stage_all(wt_dir)
-        GitWorktreeOps.commit_staged(
-            wt_dir, "kiss: baseline", no_verify=True,
-        )
-        baseline = GitWorktreeOps.head_sha(wt_dir)
-        if baseline:
-            GitWorktreeOps.save_baseline_commit(repo, branch, baseline)
+    start = GitWorktreeOps.head_sha(wt_dir)
+    (wt_dir / "dirty.txt").write_text("dirty content\n")
+    GitWorktreeOps.stage_all(wt_dir)
+    assert GitWorktreeOps.commit_staged(wt_dir, "kiss: baseline", no_verify=True)
+    baseline = GitWorktreeOps.head_sha(wt_dir)
+    assert baseline is not None and baseline != start
+    GitWorktreeOps.save_baseline_commit(repo, branch, baseline)
     return wt_dir, baseline
 
 
 def _add_agent_commit(wt_dir: Path, fname: str, content: str) -> None:
     """Add a commit in the worktree simulating agent work."""
     (wt_dir / fname).write_text(content)
-    GitWorktreeOps.stage_all(wt_dir)
-    GitWorktreeOps.commit_staged(wt_dir, f"agent: edit {fname}")
+    assert GitWorktreeOps.commit_all(wt_dir, f"agent: edit {fname}")
 
 
-def _cleanup(repo: Path, branch: str, wt_dir: Path) -> None:
-    """Best-effort cleanup."""
-    if wt_dir.exists():
-        GitWorktreeOps.remove(repo, wt_dir)
-    GitWorktreeOps.prune(repo)
-    if GitWorktreeOps.branch_exists(repo, branch):
-        GitWorktreeOps.delete_branch(repo, branch)
+def _git_out(repo: Path, *args: str) -> str:
+    """The stdout of ``git *args`` in *repo*, which must succeed."""
+    return subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout
 
 
 class TestBug59RevListReturnCode:
@@ -116,7 +110,7 @@ class TestBug59RevListReturnCode:
     """
 
     def test_invalid_baseline_returns_conflict_not_crash(
-        self, tmp_path: Path,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Invalid baseline must fail gracefully, not produce misleading error."""
         repo = _make_repo(tmp_path)
@@ -129,20 +123,21 @@ class TestBug59RevListReturnCode:
         GitWorktreeOps.remove(repo, wt_dir)
         GitWorktreeOps.prune(repo)
 
+        before = _git_out(repo, "rev-parse", "HEAD", "main")
         bogus = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-        result = GitWorktreeOps.squash_merge_from_baseline(
-            repo, branch, bogus,
-        )
+        with caplog.at_level(logging.WARNING):
+            result = GitWorktreeOps.squash_merge_from_baseline(
+                repo, branch, bogus,
+            )
         assert result == MergeResult.CONFLICT, (
             "BUG-59: squash_merge_from_baseline should return CONFLICT "
             "for invalid baseline, not proceed to cherry-pick"
         )
-
-        status = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=repo, capture_output=True, text=True,
+        assert f"rev-list failed for baseline {bogus}..{branch}" in caplog.text, (
+            "the rev-list failure must be what rejected the merge"
         )
-        assert not status.stdout.strip(), (
+        assert _git_out(repo, "rev-parse", "HEAD", "main") == before
+        assert _git_out(repo, "status", "--porcelain") == "", (
             "Repo should be clean after failed merge with invalid baseline"
         )
 
@@ -153,16 +148,13 @@ class TestBug59RevListReturnCode:
         """Regression: valid baseline must still produce SUCCESS."""
         repo = _make_repo(tmp_path)
         branch = "kiss/wt-bug59b-1"
-        wt_dir, baseline = _create_worktree_branch(
-            repo, branch, dirty_file="dirty.txt",
-        )
+        wt_dir, baseline = _create_worktree_branch(repo, branch)
 
         _add_agent_commit(wt_dir, "agent.txt", "agent work\n")
 
         GitWorktreeOps.remove(repo, wt_dir)
         GitWorktreeOps.prune(repo)
 
-        assert baseline is not None
         result = GitWorktreeOps.squash_merge_from_baseline(
             repo, branch, baseline,
         )
@@ -181,15 +173,11 @@ class TestBug59RevListReturnCode:
         """Baseline with no subsequent commits returns SUCCESS."""
         repo = _make_repo(tmp_path)
         branch = "kiss/wt-bug59c-1"
-        wt_dir, baseline = _create_worktree_branch(
-            repo, branch, dirty_file="dirty.txt",
-        )
-
+        wt_dir, baseline = _create_worktree_branch(repo, branch)
 
         GitWorktreeOps.remove(repo, wt_dir)
         GitWorktreeOps.prune(repo)
 
-        assert baseline is not None
         result = GitWorktreeOps.squash_merge_from_baseline(
             repo, branch, baseline,
         )
@@ -224,6 +212,8 @@ class TestBug60DoMergeTypeGuard:
         _add_agent_commit(wt_dir, "agent.txt", "agent work\n")
         GitWorktreeOps.remove(repo, wt_dir)
         GitWorktreeOps.prune(repo)
+        _git_out(repo, "branch", "None")
+        before = _git_out(repo, "rev-parse", "HEAD")
 
         agent = ChatSorcarAgent("test")
         seed_worktree(agent, GitWorktree(
@@ -242,11 +232,11 @@ class TestBug60DoMergeTypeGuard:
             "BUG-60: _do_merge should return CHECKOUT_FAILED when "
             "original_branch is None, not attempt checkout"
         )
-
-        current = GitWorktreeOps.current_branch(repo)
-        assert current != "None", (
-            "BUG-60: git should not have checked out a branch called 'None'"
+        assert GitWorktreeOps.current_branch(repo) == "main", (
+            "BUG-60: git should not have checked out the branch called 'None'"
         )
+        assert _git_out(repo, "rev-parse", "HEAD") == before
+        assert _git_out(repo, "status", "--porcelain") == ""
 
         if GitWorktreeOps.branch_exists(repo, branch):
             GitWorktreeOps.delete_branch(repo, branch)

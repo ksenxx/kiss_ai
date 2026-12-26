@@ -31,12 +31,15 @@ import os
 import subprocess
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import skipUnless
 
+import pytest
+
 import kiss.server.web_server as ws
-from kiss.server import agent_state
+from kiss.server import agent_state, deferred_restart
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
@@ -71,12 +74,44 @@ exit 0
 """
 
 
+def _reads(name: str, loc: dict[str, Any]) -> bool:
+    """Pause matcher: the environment looks up the value of *name*."""
+    return bool(loc["key"] == name)
+
+
+def test_a_settings_save_during_the_claim_does_not_lose_the_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key removed between the listing of the names and its read raised ``KeyError``.
+
+    The record was gone by then, so no later poll finished the restart.
+    """
+    monkeypatch.setenv("KISS_TEST_REMOVED_KEY", "1")
+    installer = tmp_path / "install.sh"
+    installer.write_text("")
+    record = tmp_path / deferred_restart.RESTART_PENDING_FILE
+    record.write_text(json.dumps({"installer": str(installer), "home": "h", "workdir": ""}))
+    read = type(os.environ).__getitem__.__code__
+    with (
+        ThreadPoolExecutor(1) as pool,
+        Pause(read, partial(_reads, "KISS_TEST_REMOVED_KEY")) as pause,
+    ):
+        claimed = pool.submit(deferred_restart.claim, record)
+        assert pause.paused.wait(30)
+        del os.environ["KISS_TEST_REMOVED_KEY"]  # what a settings save does to a deleted key
+        pause.release()
+        command = claimed.result(30)
+    assert command is not None
+    assert command[0][1:] == [str(installer), "--restart-only", "--non-interactive"]
+    assert command[2]["KISS_HOME"] == "h" and "KISS_TEST_REMOVED_KEY" not in command[2]
+
+
 class DeferredRestartTest(_UpdateCheckTestBase):
     """The daemon runs ``install.sh --restart-only`` once its tasks are done."""
 
     async def asyncSetUp(self) -> None:
         # Before the server starts: its poller reads the interval per sleep.
-        self._orig_poll = ws._IDLE_UPDATE_POLL_S
+        self.addCleanup(setattr, ws, "_IDLE_UPDATE_POLL_S", ws._IDLE_UPDATE_POLL_S)
         ws._IDLE_UPDATE_POLL_S = 0.05
         await super().asyncSetUp()
         tmp = Path(self.tmpdir)
@@ -99,18 +134,20 @@ class DeferredRestartTest(_UpdateCheckTestBase):
         self._tasks: list[agent_state.AgentState] = []
 
     async def asyncTearDown(self) -> None:
-        for task in self._tasks:
-            agent_state.unregister(task.task_id, task)
-        self.release.write_text("")
-        proc = self.server._update_proc
-        if proc is not None and proc.poll() is None:
-            try:
-                await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), 6)
-            except (TimeoutError, subprocess.TimeoutExpired):
-                proc.kill()
-                proc.wait()
-        await super().asyncTearDown()
-        ws._IDLE_UPDATE_POLL_S = self._orig_poll
+        try:
+            for task in self._tasks:
+                agent_state.unregister(task.task_id, task)
+            self.release.write_text("")
+            proc = self.server._update_proc
+            if proc is not None:
+                # Waited for off the loop; one still running after 5 s is killed.
+                try:
+                    await asyncio.to_thread(proc.wait, 5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    await asyncio.to_thread(proc.wait, 5)
+        finally:
+            await super().asyncTearDown()
 
     # -- helpers --------------------------------------------------------
 
@@ -157,17 +194,35 @@ class DeferredRestartTest(_UpdateCheckTestBase):
                 raise AssertionError(f"timed out waiting for {what}")
             await asyncio.sleep(0.02)
 
-    async def _polls(self, count: int = 10) -> None:
-        """Give the poller *count* chances to act."""
-        await asyncio.sleep(count * ws._IDLE_UPDATE_POLL_S + 0.1)
+    def _note_record_check(self, checks: list[None], loc: dict[str, Any]) -> bool:
+        """Pause matcher that holds nothing: a look for the record, in *checks*."""
+        if loc["self"] == self.record:
+            checks.append(None)
+        return False
+
+    async def _a_whole_poll(self) -> None:
+        """Return once a whole poll of the deferred-restart loop has run since the call.
+
+        Every poll starts by looking for the record: the poll of the first
+        look from here on has ended (or raised the barrier) by the second.
+        """
+        checks: list[None] = []
+        with Pause(Path.exists.__code__, partial(self._note_record_check, checks)):
+            await self._wait_until(lambda: len(checks) >= 2, "a whole poll")
+
+    def _dropped(self) -> bool:
+        return not (
+            self.record.exists() or self._barrier_up() or self.server._update_in_progress()
+        )
 
     async def _assert_dropped(self) -> None:
-        """The record goes away without a restart and the barrier stays down."""
-        await self._wait_until(lambda: not self.record.exists(), "the record to be dropped")
-        await self._polls()
+        """The record goes away without a restart; the guard and the barrier come down.
+
+        The poll that drops it holds both while the record is claimed.
+        """
+        await self._wait_until(self._dropped, "the record to be dropped")
+        self.assertIsNone(self.server._update_proc)
         self.assertFalse(self.mark.exists())
-        self.assertFalse(self._barrier_up())
-        self.assertFalse(self.server._update_in_progress())
         leftovers = [
             p.name for p in Path(self.tmpdir).iterdir() if p.name.startswith(self.record.name)
         ]
@@ -181,7 +236,7 @@ class DeferredRestartTest(_UpdateCheckTestBase):
     async def test_restart_waits_for_the_running_task_then_runs_the_installer(self) -> None:
         task = self._start_task("busy")
         self._write_record(self._record_json())
-        await self._polls()
+        await self._a_whole_poll()
         # A task is in flight: nothing happens and runs are still admitted.
         self.assertFalse(self.mark.exists())
         self.assertTrue(self.record.exists())
@@ -203,7 +258,7 @@ class DeferredRestartTest(_UpdateCheckTestBase):
         await self._wait_until(lambda: not self._barrier_up(), "the barrier to drop")
         self.assertFalse(self.server._update_in_progress())
         self.mark.unlink()
-        await self._polls()
+        await self._a_whole_poll()
         self.assertFalse(self.mark.exists())
 
     async def test_a_record_left_by_the_update_installer_is_finished_after_it_exits(
@@ -230,7 +285,7 @@ class DeferredRestartTest(_UpdateCheckTestBase):
         update_proc = self.server._update_proc
         go.write_text("")
         await self._wait_until(self.record.exists, "the deferred restart to be recorded")
-        await self._polls()
+        await self._a_whole_poll()
         # The update installer still runs: the record waits for it.
         self.assertFalse(self.mark.exists())
         self.assertTrue(self.record.exists())

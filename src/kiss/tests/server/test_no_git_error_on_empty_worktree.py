@@ -19,6 +19,10 @@ Fix:
   continues to work after the task ends).
 - Replace "Not a git repository" with "No pending worktree changes to
   act on" for the lost-state scenario.
+
+The tasks run a custom model registered in an isolated ``MY_MODELS.json``,
+so the server admits them on any machine; the agent's run itself is
+replaced by one that creates the worktree.
 """
 
 from __future__ import annotations
@@ -29,11 +33,20 @@ import unittest
 from pathlib import Path
 from typing import Any, cast
 
-import kiss.agents.sorcar.persistence as _persistence
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core.models import model_info
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import init_repo
+from kiss.tests.server._ntfy_emulator import unroutable_base_url
+from kiss.tests.server.conftest import (
+    init_repo,
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.parallel_agent_harness import override_attribute
+
+_MODEL = "empty-worktree-model"
+"""The custom model the tasks are run with."""
 
 
 class TestNoGitRepoErrorOnEmptyWorktree(unittest.TestCase):
@@ -41,40 +54,54 @@ class TestNoGitRepoErrorOnEmptyWorktree(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-wt-err-test-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.repo = str(Path(self.tmpdir) / "repo")
         Path(self.repo).mkdir(parents=True, exist_ok=True)
         init_repo(self.repo)
 
-        self._saved_db = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        override_attribute(
+            self, model_info, "USER_MY_MODELS_PATH", Path(self.tmpdir) / "MY_MODELS.json",
         )
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
+        assert model_info.save_custom_model(_MODEL, endpoint=unroutable_base_url() + "/v1") is None
+        self.addCleanup(model_info.delete_custom_model, _MODEL)
 
-        self.server = AgentServer()
+        self.server, self.events = make_capturing_server()
         self.server.work_dir = self.repo
-        self.events: list[dict[str, Any]] = []
-
-        def capture(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
 
         self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
+        self.created: list[str] = []
+        override_attribute(self, self._parent_class, "run", self._worktree_run(""))
 
-        def stub_run(self_agent: Any, **kwargs: object) -> str:
+    def _worktree_run(self, file_name: str) -> Any:
+        """An agent run that creates the worktree, writes *file_name* there if any, and succeeds.
+
+        Each worktree created is recorded in ``self.created``.
+        """
+        created = self.created
+
+        def run(self_agent: Any, **kwargs: object) -> str:
             self_agent.work_dir = str(Path(str(kwargs.get("work_dir") or ".")).resolve())
-            assert "Created worktree" in self_agent.create_worktree()
-            return "success: true\nsummary: no changes\n"
+            created.append(self_agent.create_worktree())
+            if file_name:
+                (Path(self_agent.work_dir) / file_name).write_text("agent output\n")
+            return "success: true\nsummary: done\n"
 
-        self._parent_class.run = stub_run
+        return run
+
+    def _run_task(self, tab_id: str) -> None:
+        """Run a task in *tab_id*; assert it created a worktree and ended successfully."""
+        self.server._run_task({
+            "prompt": f"task in {tab_id}",
+            "workDir": self.repo,
+            "tabId": tab_id,
+            "model": _MODEL,
+        })
+        assert len(self.created) == 1 and "Created worktree" in self.created[0], self.created
+        done = [e for e in self.events if e.get("type") == "task_done"]
+        assert [e.get("success") for e in done] == [True], self.events
 
     def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
         for state in agent_state.snapshot():
             if state.agent is not None and state.agent._wt_pending:
                 try:
@@ -83,26 +110,11 @@ class TestNoGitRepoErrorOnEmptyWorktree(unittest.TestCase):
                     pass
         agent_state.agent_states.clear()
 
-        _persistence._close_thread_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_db
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_no_not_a_git_repo_error_after_empty_worktree_task(self) -> None:
         """After a worktree task with no changes, worktreeAction must not
         return "Not a git repository"."""
         tab_id = "t-empty-wt"
-
-        self.server._run_task({
-            "prompt": "task with no changes",
-            "workDir": self.repo,
-            "tabId": tab_id,
-            "model": "",
-        })
-
-        self.events.clear()
+        self._run_task(tab_id)
         result = self.server._handle_worktree_action("merge", tab_id)
 
         assert "Not a git repository" not in result.get("message", ""), (
@@ -112,15 +124,7 @@ class TestNoGitRepoErrorOnEmptyWorktree(unittest.TestCase):
     def test_worktree_discard_after_empty_task_no_git_error(self) -> None:
         """Discard action also must not report "Not a git repository"."""
         tab_id = "t-discard-wt"
-
-        self.server._run_task({
-            "prompt": "task with no changes",
-            "workDir": self.repo,
-            "tabId": tab_id,
-            "model": "",
-        })
-
-        self.events.clear()
+        self._run_task(tab_id)
         result = self.server._handle_worktree_action("discard", tab_id)
 
         assert "Not a git repository" not in result.get("message", ""), (
@@ -131,21 +135,8 @@ class TestNoGitRepoErrorOnEmptyWorktree(unittest.TestCase):
         """When the agent modifies files and the task ends, merge/discard
         should succeed (agent preserved)."""
         tab_id = "t-with-changes"
-
-        def stub_with_file(self_agent: Any, **kwargs: object) -> str:
-            self_agent.work_dir = str(Path(str(kwargs.get("work_dir") or ".")).resolve())
-            assert "Created worktree" in self_agent.create_worktree()
-            (Path(self_agent.work_dir) / "output.txt").write_text("agent output\n")
-            return "success: true\nsummary: created file\n"
-
-        self._parent_class.run = stub_with_file
-
-        self.server._run_task({
-            "prompt": "task with changes",
-            "workDir": self.repo,
-            "tabId": tab_id,
-            "model": "",
-        })
+        self._parent_class.run = self._worktree_run("output.txt")
+        self._run_task(tab_id)
 
         state = agent_state.find_by_tab(tab_id)
         assert state is not None

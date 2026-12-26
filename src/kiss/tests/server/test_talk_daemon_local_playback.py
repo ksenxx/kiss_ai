@@ -8,7 +8,8 @@ The ``talk`` tool ships a GPT-synthesized MP3 inside the broadcast event.
 A browser plays it itself, but a local client of the daemon's own
 machine (a ``sorcar`` CLI or ``daemon_client`` run) has no player, so
 the daemon plays the clip on its own speakers whenever such a client
-addressed the talk's tab, and stays silent when only browsers did.
+addressed the talk's tab, and stays silent when only browsers did, or
+the stream of another machine, whose pages play it.
 
 These tests run a REAL ``RemoteAccessServer`` and REAL token-bearing
 local WSS client connections (no mocks); the daemon's audio player is a
@@ -28,18 +29,32 @@ import sys
 import tempfile
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
+import pytest
+
 from kiss.core.processes import pid_alive
 from kiss.server import talk_player
 from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.conftest import posix_only
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence, write_fake_player
+from kiss.tests.server.conftest import (
+    environ,
+    redirect_persistence,
+    restore_persistence,
+    wait_value,
+    write_fake_player,
+)
+from kiss.tests.server.test_user_browser_relay import (
+    Daemon,
+    daemon,  # noqa: F401  (fixture used by param name)
+)
 
 MP3_BYTES = b"ID3\x03\x00fake-mp3-frames-" + bytes(range(64))
 MP3_B64 = base64.b64encode(MP3_BYTES).decode("ascii")
+CONTROL_BYTES = b"ID3\x03\x00control-clip-" + bytes(range(32))
 
 
 def _talk_event(
@@ -60,25 +75,24 @@ def _talk_event(
     return event
 
 
-def _reset_shared_player() -> None:
-    """Discard the daemon's shared player so each test starts with a fresh talkId dedupe."""
-    with talk_player._shared_lock:
-        talk_player._shared_player = None
-
-
 class TestTalkDaemonLocalPlayback(IsolatedAsyncioTestCase):
     """The daemon plays talk clips for headless local clients."""
 
     async def asyncSetUp(self) -> None:
+        # Each cleanup is registered as its resource is acquired, so a
+        # failing setup undoes what it did (in reverse order) too.
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.marker_dir = Path(self.tmpdir) / "markers"
         player = write_fake_player(Path(self.tmpdir), self.marker_dir)
-        self.saved_play_cmd = os.environ.get("KISS_SORCAR_PLAY_CMD")
-        os.environ["KISS_SORCAR_PLAY_CMD"] = (
-            f"{shlex.quote(sys.executable)} {shlex.quote(str(player))}"
-        )
-        _reset_shared_player()
+        self.enterContext(environ(
+            KISS_SORCAR_PLAY_CMD=f"{shlex.quote(sys.executable)} {shlex.quote(str(player))}",
+        ))
+        # A fresh shared player (and talkId dedupe) per test; the one
+        # left at the end is stopped with its worker.
+        talk_player.shutdown()
+        self.addCleanup(talk_player.shutdown)
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
         from kiss.tests.local_ws import _generate_self_signed_cert
@@ -92,19 +106,9 @@ class TestTalkDaemonLocalPlayback(IsolatedAsyncioTestCase):
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
         self.task_id = uuid.uuid4().hex
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self.saved_play_cmd is None:
-            os.environ.pop("KISS_SORCAR_PLAY_CMD", None)
-        else:
-            os.environ["KISS_SORCAR_PLAY_CMD"] = self.saved_play_cmd
-        _reset_shared_player()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect(
         self, tab_id: str
@@ -176,6 +180,22 @@ class TestTalkDaemonLocalPlayback(IsolatedAsyncioTestCase):
         markers = sorted(self.marker_dir.glob("*.json"))
         return [json.loads(m.read_text()) for m in markers]
 
+    async def _assert_only_control_plays(self, cli_tab: str, why: str) -> None:
+        """Play a control clip for the local client of *cli_tab*: it must be the only one played.
+
+        The daemon plays the clips it admitted one at a time in
+        admission order, so a probe talk admitted (wrongly) before this
+        control would have left its marker before the control's.
+        """
+        control_task = uuid.uuid4().hex
+        self.server._printer.subscribe_tab(control_task, cli_tab)
+        control = _talk_event(control_task, "talk-control-" + control_task, with_clip=True)
+        control["audioB64"] = base64.b64encode(CONTROL_BYTES).decode("ascii")
+        self.server._printer.broadcast(control)
+        markers = await asyncio.to_thread(self._wait_markers, 1)
+        played = [base64.b64decode(m["audio_b64"]) for m in markers]
+        self.assertEqual(played, [CONTROL_BYTES], why)
+
     async def test_daemon_plays_clip_for_local_client(self) -> None:
         """A local client addressed the tab: the daemon plays the clip.
 
@@ -211,11 +231,8 @@ class TestTalkDaemonLocalPlayback(IsolatedAsyncioTestCase):
 
         talks = await self._collect_talks(reader, 1)
         self.assertEqual(len(talks), 1)
-        await asyncio.sleep(0.3)
-        self.assertEqual(
-            len(list(self.marker_dir.glob("*.json"))),
-            0,
-            "the daemon must not spawn a player for a clipless talk",
+        await self._assert_only_control_plays(
+            cli_tab, "the daemon must not spawn a player for a clipless talk",
         )
         writer.close()
 
@@ -241,13 +258,14 @@ class TestTalkDaemonLocalPlayback(IsolatedAsyncioTestCase):
         talks = await self._collect_talks(reader, 1)
         self.assertEqual(len(talks), 1)
         self.assertEqual(talks[0]["tabId"], remote_tab)
-        await asyncio.sleep(0.3)
-        self.assertEqual(
-            len(list(self.marker_dir.glob("*.json"))),
-            0,
+        cli_tab = "cli-" + uuid.uuid4().hex[:8]
+        _cli_reader, cli_writer = await self._connect(cli_tab)
+        await self._assert_only_control_plays(
+            cli_tab,
             "no local client addressed the tab, so the daemon must not "
             "play the clip on its own speakers",
         )
+        cli_writer.close()
         writer.close()
 
     async def test_stopping_the_server_ends_the_playing_clip(self) -> None:
@@ -274,8 +292,6 @@ class TestTalkDaemonLocalPlayback(IsolatedAsyncioTestCase):
         self.server._printer.broadcast(
             _talk_event(self.task_id, "talk-daemon-6", with_clip=True)
         )
-        # A failing run must not leave the hung player behind.
-        self.addCleanup(talk_player.shared_player().shutdown)
         deadline = time.monotonic() + 10.0
         while not (record.exists() and record.read_text().endswith("\n")):
             self.assertLess(time.monotonic(), deadline, "the daemon never started the player")
@@ -287,3 +303,49 @@ class TestTalkDaemonLocalPlayback(IsolatedAsyncioTestCase):
 
         self.assertFalse(pid_alive(int(pid)), "the player outlived the daemon")
         self.assertFalse(os.path.exists(clip), "the temp clip outlived the daemon")
+
+
+def _say(running: Daemon, talk_id: str, clip: bytes) -> None:
+    """Say *clip* as the ``talk`` tool does, on the task's thread: the printer names the task."""
+    event = _talk_event("", talk_id, with_clip=True)
+    del event["taskId"]
+    event["audioB64"] = base64.b64encode(clip).decode("ascii")
+    running.server._printer.broadcast(event)
+
+
+def _played(marker_dir: Path) -> list[bytes]:
+    """The clips the fake player played so far, as its markers in *marker_dir* record them."""
+    return [
+        base64.b64decode(json.loads(marker.read_text())["audio_b64"])
+        for marker in marker_dir.glob("*.json")
+    ]
+
+
+@posix_only("the relay harness of test_user_browser_relay.py runs there only")
+def test_a_talk_in_the_tab_of_another_machines_stream_is_not_played_here(
+    daemon: Daemon, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    """Only the stream of a registered machine addressed the tab: this machine stays silent.
+
+    The stream is sent the talk with its clip; that machine's daemon
+    relays it to the pages that show the tab, and they play it.  Played
+    here as well, it would sound on the machine that runs the task,
+    where the tab's user is not.  The control clip, which the stream's
+    task says in a tab a local client addressed too, is the only one
+    played: clips are played one at a time, in the order they were
+    admitted in.
+    """
+    marker_dir = tmp_path / "markers"
+    player = write_fake_player(tmp_path, marker_dir)
+    monkeypatch.setenv(
+        "KISS_SORCAR_PLAY_CMD", f"{shlex.quote(sys.executable)} {shlex.quote(str(player))}",
+    )
+    talk_player.shutdown()  # a fresh shared player; the daemon's stop ends it
+    mac, cli = daemon.stream("mac"), daemon.cli()
+    daemon.task(mac, "mac-tab", partial(_say, daemon, "talk-stream", MP3_BYTES)).result(60)
+    assert mac.wait("talk", tabId="mac-tab")["audioB64"] == MP3_B64
+    cli.send({"type": "getInputHistory", "tabId": "cli-tab"})
+    cli.wait("inputHistory")
+    daemon.task(mac, "cli-tab", partial(_say, daemon, "talk-control", CONTROL_BYTES)).result(60)
+    played = wait_value(partial(_played, marker_dir), what="a played clip")
+    assert played == [CONTROL_BYTES], "the clip of the stream's tab was played on this machine"

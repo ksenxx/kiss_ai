@@ -36,16 +36,17 @@ from kiss.core.models.model_info import (
     ModelInfo,
     OpenAICompatibleProvider,
     _builds_responses_adapter,
+    _callers_endpoint,
+    _callers_entry,
     _configured_providers,
+    _current_model_info,
     _entry_str,
+    _guests_registry,
     _is_registered_endpoint_model,
-    _loaded_model_info,
     _lookup_model_info,
     _match_openai_compatible_provider,
     _native_provider,
-    _output_price,
     _read_my_models,
-    _registered_endpoint,
     _strip_provider_prefix,
     _strip_thinking_alias,
     _twin_key,
@@ -53,6 +54,7 @@ from kiss.core.models.model_info import (
     bedrock_claude_name,
     bedrock_model_id,
     bedrock_openai_name,
+    claude_alias_level,
     custom_model_config,
     get_fallback_model,
     get_model_provider,
@@ -244,7 +246,11 @@ def _endpoint_url(base_url: str) -> str:
 
 
 def _chat_tool_turn(
-    name: str, registered: dict[str, Any], config: dict[str, Any], asks_effort: bool
+    name: str,
+    registered: dict[str, Any],
+    config: dict[str, Any],
+    asks_effort: bool,
+    verdicts: dict[tuple[str, str], bool | None],
 ) -> tuple[str, bool]:
     """Return the API a tool turn of the Chat adapter goes to, and whether it carries the effort.
 
@@ -261,6 +267,9 @@ def _chat_tool_turn(
         registered: The registry as the caller read it.
         config: The model configuration of the run.
         asks_effort: Whether the run names an effort, a null one included.
+        verdicts: What the caller has read so far of the endpoints'
+            ``tools`` + effort verdicts, an unknown one included; the
+            one read here is added.
 
     Returns:
         ``("responses" or "chat", whether the request carries the effort)``.
@@ -277,8 +286,10 @@ def _chat_tool_turn(
         and endpoint.delegate_tools_to_responses
     ):
         return "responses", True
-    accepted = chat.OpenAICompatibleModel._tools_reasoning_effort_capability((base_url, api_model))
-    return "chat", accepted is not False
+    key = (base_url, chat.effort_verdict_model(api_model, config))
+    if key not in verdicts:
+        verdicts[key] = chat.OpenAICompatibleModel._tools_reasoning_effort_capability(key)
+    return "chat", verdicts[key] is not False
 
 
 def _effort_of(setting: Any) -> str:
@@ -337,22 +348,27 @@ def _claude_thinking(
     return "" if asked == default else asked
 
 
-def _level_run(base: str, effort: str) -> str:
+def _level_run(base: str, effort: str, registered: dict[str, Any]) -> str:
     """Return the level *effort* is run at on a route that lowers a level the model lacks.
 
     The Claude Code CLI and OpenRouter's OpenAI models take every level
     and run one the model lacks at the highest it has below: ``xhigh``
     is ``high`` on ``cc/claude-opus-4-6`` and ``max`` is ``xhigh`` on
     ``openrouter/openai/gpt-5.5``.  The levels a model has are the ones
-    the catalog lists for it (its own and its effort aliases'); a model
-    it lists none for keeps the level asked.
+    the catalog lists for it (its own and its effort aliases'), as the
+    caller reads them (``model_info._callers_entry``); a model it lists
+    none for keeps the level asked.
 
     Args:
         base: The catalog name of the model, without an effort alias.
         effort: The level asked for.
+        registered: The registry as the caller read it.
     """
     listed = {
-        info.thinking for name, info in MODEL_INFO.items() if base in (name, info.alias_of)
+        info.thinking
+        for name in MODEL_INFO
+        if (info := _callers_entry(name, registered)) is not None
+        and base in (name, info.alias_of)
     }
     if effort in listed or effort not in EFFORT_LEVELS:
         return effort
@@ -382,6 +398,7 @@ def _model_and_effort(
     model_name: str,
     model_config: dict[str, Any] | None = None,
     registered: dict[str, Any] | None = None,
+    verdicts: dict[tuple[str, str], bool | None] | None = None,
 ) -> tuple[str, str, str]:
     """Return *model_name* as its model id without the route, its reasoning effort and its thinking.
 
@@ -411,8 +428,8 @@ def _model_and_effort(
     but framework flags; given a provider setting and no ``base_url``,
     the factory calls the provider its name stands for.  A generated
     effort alias of such a model runs on its base's endpoint and is
-    that gateway's model too
-    (:func:`~kiss.core.models.model_info._registered_endpoint`), while
+    that gateway's model too, for whoever's request goes there
+    (:func:`~kiss.core.models.model_info._callers_endpoint`), while
     a registered name sent to another ``base_url`` (:func:`_endpoint_url`)
     is that gateway's, as any name sent there is.
 
@@ -466,6 +483,10 @@ def _model_and_effort(
             one reading answers every question about both, so a Settings
             edit that lands meanwhile cannot make a model differ from
             itself.  Read here when omitted.
+        verdicts: The endpoints' ``tools`` + effort verdicts as that
+            caller's comparison read them (:func:`_chat_tool_turn`),
+            shared by its two sides for the same reason: a turn may
+            learn one meanwhile.  Read here when omitted.
     """
     name = model_name.strip()
     if registered is None:
@@ -480,9 +501,9 @@ def _model_and_effort(
         name = _strip_provider_prefix(name)
     built = name  # the name the factory builds the adapter with
     info = _lookup_model_info(built, registered)
-    found = _registered_endpoint(built, registered)
+    runs_on = _callers_endpoint(built, registered)
     sent_to = _endpoint_url(str(config.get("base_url") or ""))
-    own_endpoint = found is not None and sent_to == _endpoint_url(_entry_str(found[1], "endpoint"))
+    own_endpoint = runs_on is not None and sent_to == _endpoint_url(_entry_str(runs_on, "endpoint"))
     level = run_effort(info, config)
     if level:
         config = {**config, "reasoning_effort": level}  # as ``KISSAgent._turn_effort`` writes it
@@ -502,7 +523,8 @@ def _model_and_effort(
         base = bedrock_claude_name(base) or bedrock_openai_name(base) or base
     else:
         entry = info if alias == built else _lookup_model_info(alias, registered)
-        thinking = entry.thinking if entry else None
+        # An unlisted Claude alias runs at its suffix's level (claude_alias_level).
+        thinking = (entry.thinking if entry else None) or claude_alias_level(alias, registered)
     # The factory's order: an endpoint of the run's, an OpenAI-compatible vendor, a native route.
     if "base_url" in config or _match_openai_compatible_provider(name):
         route = _OPENAI_COMPATIBLE
@@ -529,11 +551,16 @@ def _model_and_effort(
         return model, effort, _claude_thinking(alias, sent_model, config, body)
     if route != _OPENAI_COMPATIBLE:
         # A CLI: no request body, and Claude Code's lowers a level the model lacks.
-        return model, _level_run(base, effort) if route == "Claude Code CLI" else effort, ""
+        at = _level_run(base, effort, registered) if route == "Claude Code CLI" else effort
+        return model, at, ""
     api, with_effort = "responses", True  # GPT on Bedrock speaks the Responses API
     if (gateway or not bedrock) and not _builds_responses_adapter(built, info, registered, config):
         api, with_effort = _chat_tool_turn(
-            built, registered, config, asked is not None or bool(thinking)
+            built,
+            registered,
+            config,
+            asked is not None or bool(thinking),
+            {} if verdicts is None else verdicts,
         )
     chat = import_provider_module("kiss.core.models.openai_compatible_model")
     sent_model = str(body.get("model", chat._provider_model_name(built, registered)))
@@ -551,7 +578,7 @@ def _model_and_effort(
     listed = f"openrouter/{sent_model}"  # the catalog name of a model OpenRouter is asked for
     at_openrouter = vendor is not None and vendor.name == "openrouter"
     if at_openrouter and listed.startswith(_OPENAI_OPENROUTER_PREFIXES):
-        effort = _level_run(listed, effort)
+        effort = _level_run(listed, effort, registered)
     return model, effort, _thinking_of(reasoning)
 
 
@@ -586,8 +613,9 @@ def same_model_and_effort(
         config_b: The one *model_b* runs with, if any.
     """
     registered = _read_my_models()
-    return _model_and_effort(model_a, config_a, registered) == _model_and_effort(
-        model_b, config_b, registered
+    verdicts: dict[tuple[str, str], bool | None] = {}
+    return _model_and_effort(model_a, config_a, registered, verdicts) == _model_and_effort(
+        model_b, config_b, registered, verdicts
     )
 
 
@@ -625,10 +653,13 @@ def other_effort_model(
     name = _strip_provider_prefix(model_name.strip())
     base = _strip_thinking_alias(name)
     effort = _model_and_effort(model_name, model_config)[1]
+    registered = _guests_registry()
     aliases = {
         info.thinking: alias
-        for alias, info in MODEL_INFO.items()
-        if info.alias_of == base and alias != name
+        for alias in MODEL_INFO
+        if (info := _callers_entry(alias, registered)) is not None
+        and info.alias_of == base
+        and alias != name
     }
     rank = (*EFFORT_LEVELS, effort).index(effort)
     for level in (*reversed(EFFORT_LEVELS[:rank]), *EFFORT_LEVELS[rank + 1:]):
@@ -698,31 +729,40 @@ def _strong_bedrock_models() -> Iterator[str]:
     GPT models as well: a caller of the default's family is left the
     strongest registered model of the other one (:func:`_bedrock_rank`;
     an effort alias is no model of its own).  A registry without a
-    ``bedrock/`` model yields the bare prefix, which is no model.
+    ``bedrock/`` model yields the bare prefix, which is no model.  One
+    reading of the registry picks and ranks them all.
     """
-    default = registered_bedrock_model(cheapest=False) or BEDROCK_PREFIX
-    yield default
     registered = _read_my_models()
-    others = [
-        name
-        for name, info in MODEL_INFO.items()
-        if name.startswith(BEDROCK_PREFIX)
-        and info.is_generation_supported
-        and not info.alias_of
-        and not same_family(name, default)
-        and _loaded_model_info(name, registered) is not None
-    ]
-    yield from sorted(others, key=_bedrock_rank)[-1:]
+    default = registered_bedrock_model(cheapest=False, registered=registered) or BEDROCK_PREFIX
+    yield default
+    ranks: dict[str, tuple[float, float]] = {}
+    for name in MODEL_INFO:
+        if not name.startswith(BEDROCK_PREFIX) or same_family(name, default):
+            continue
+        info = _current_model_info(name, registered)
+        if info is not None and info.is_generation_supported and not info.alias_of:
+            ranks[name] = _bedrock_rank(name, info, registered)
+    yield from sorted(ranks, key=ranks.__getitem__)[-1:]
 
 
-def _bedrock_rank(name: str) -> tuple[float, float]:
+def _bedrock_rank(name: str, info: ModelInfo, registered: dict[str, Any]) -> tuple[float, float]:
     """Return what ranks the ``bedrock/`` id *name* among the ids of its family.
 
     The model of the highest list price is the strongest, as for a
     default the registry lacks the preferred model of, and the cheapest
-    id of a model (its ``global.`` profile) is the one to call.
+    id of a model (its ``global.`` profile) is the one to call.  Both
+    prices are those of the registry *registered* as it is (an entry
+    edited or given to another model since start ranks as it is now),
+    and an id whose price-family entry is gone from it ranks by its own.
+
+    Args:
+        name: The ``bedrock/`` id.
+        info: Its entry in *registered* (:func:`_current_model_info`).
+        registered: The registry as the caller that ranks the ids read it.
     """
-    return _output_price(bedrock_catalog_name(name) or name), -_output_price(name)
+    family = bedrock_catalog_name(name, registered)
+    measured = _current_model_info(family, registered) if family else None
+    return ((measured or info).output_price_per_1M, -info.output_price_per_1M)
 
 
 def other_worker_model(

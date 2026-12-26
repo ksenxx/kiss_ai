@@ -9,14 +9,17 @@ two daemons with different databases cannot share a process.
 :func:`start_remote_daemon` runs this module as a subprocess with its
 own ``KISS_HOME``: the child writes the ``remote_password`` into that
 home's ``config.json``, seeds its ``history.db`` with the given tasks,
-then serves on ``127.0.0.1:<port>`` until it is killed.  It prints one
-JSON line, ``{"tasks": {"<chat_id>/<task>": "<task_id>"}, "pid": <pid>}``,
-once the rows are in place.
+then serves on ``127.0.0.1:<port>`` until it is killed.  Once the rows
+are in place it writes ``{"tasks": {"<chat_id>/<task>": "<task_id>"}, "pid": <pid>}``
+to the file the parent named for this launch (``--seeded-file``, in
+that home).  The parent waits for that file and for the endpoint by
+polling against one deadline: no pipe a stuck child (or a descendant
+that inherited it) could leave the parent blocked on.
 
 The child binds port 0 and the OS picks the port: the parent learns it
 from the endpoint file the daemon publishes once the listener is bound
 (``sorcar-local.json`` under the child's home, which also carries the
-child's pid).  The pid to match is the one the child printed, not
+child's pid).  The pid to match is the one the child wrote, not
 ``Popen.pid``: on Windows a virtual environment's ``python.exe`` is
 CPython's venv launcher, which runs the real interpreter as a child
 process, so the daemon's ``os.getpid()`` differs from the pid the
@@ -30,15 +33,17 @@ test talks to the wrong daemon.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
+import secrets
 import shlex
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -52,9 +57,10 @@ def _python(script: str) -> str:
 
 
 MARKING_REBOOT = _python(
-    "import os, tempfile; "
-    "home = os.environ.get('KISS_HOME') or tempfile.gettempdir(); "
-    "open(os.path.join(home, 'kiss-reboot-marker'), 'a').write('rebooted\\n')"
+    "import os, tempfile\n"
+    "home = os.environ.get('KISS_HOME') or tempfile.gettempdir()\n"
+    "with open(os.path.join(home, 'kiss-reboot-marker'), 'a', encoding='utf-8') as f:\n"
+    "    f.write('rebooted\\n')\n"
 )
 """The session's ``KISS_REBOOT_COMMAND``: a line in ``kiss-reboot-marker`` of the daemon's home.
 
@@ -71,13 +77,13 @@ HARMLESS_REBOOTS = frozenset({MARKING_REBOOT, FAILING_REBOOT, SLEEPING_REBOOT})
 """Every ``KISS_REBOOT_COMMAND`` a test daemon may start with (:func:`require_harmless_reboot`)."""
 
 _STDERR_FILE = "daemon-stderr.log"
-"""The file of a daemon's home its stderr goes to (:func:`start_remote_daemon`)."""
+"""The file of a daemon's home its stdout and stderr go to (:func:`start_remote_daemon`)."""
 
 
 class RemoteDaemon:
     """Handle of a daemon started by :func:`start_remote_daemon`."""
 
-    def __init__(self, process: subprocess.Popen[str], home: Path, port: int,
+    def __init__(self, process: subprocess.Popen[bytes], home: Path, port: int,
                  password: str, task_ids: dict[str, str], pid: int) -> None:
         self.process = process
         self.home = home
@@ -94,20 +100,18 @@ class RemoteDaemon:
         return f"https://127.0.0.1:{self.port}"
 
     def stop(self) -> None:
-        """Kill the child, wait for it and close its pipe."""
+        """Kill the child and wait for it."""
         _kill(self.process)
 
 
-def _kill(process: subprocess.Popen[str]) -> None:
-    """Kill *process*, wait for it and close the pipe its seed line came through."""
+def _kill(process: subprocess.Popen[bytes]) -> None:
+    """Kill *process* and wait for it."""
     if process.poll() is None:
         process.kill()
     try:
         process.wait(timeout=20)
     except subprocess.TimeoutExpired:
         pass
-    assert process.stdout is not None
-    process.stdout.close()
 
 
 def require_test_home() -> Path:
@@ -125,15 +129,57 @@ def require_test_home() -> Path:
 
     Raises:
         AssertionError: When the home is not under the temp directory.
+            Raised, not asserted: ``python -O`` must not take the
+            check away.
     """
     from kiss.core.config import machine_home
 
     home = Path(machine_home()).resolve()
-    assert Path(tempfile.gettempdir()).resolve() in home.parents, (
-        f"{home} is not a test home: run this from src/kiss/tests, or set KISS_HOME "
-        "to a directory under the temp directory"
-    )
+    if Path(tempfile.gettempdir()).resolve() not in home.parents:
+        raise AssertionError(
+            f"{home} is not a test home: run this from src/kiss/tests, or set KISS_HOME "
+            "to a directory under the temp directory"
+        )
     return home
+
+
+# Checked at import, not only by start_remote_daemon: a probe script that
+# copied a test's set-up imported this module, emptied "this machine's"
+# list of machines with ``save_machines([])`` and only then started the
+# daemon, so the check in start_remote_daemon came after the real
+# ``~/.kiss/machines.json`` of the daemon it ran on had been wiped.  Not
+# in the daemon child (this file run as ``__main__``): start_remote_daemon
+# checked its parent, and the child's home is the test's own directory,
+# which ``pytest --basetemp`` may put outside the temp directory.
+if __name__ != "__main__":
+    require_test_home()
+
+
+def forget_machines() -> None:
+    """Leave this machine with no registered machine, no pin and no open link.
+
+    ``save_machines([])`` retires every link and forgets every remembered
+    history page under its lock.  Only the home of a test session is
+    emptied (:func:`require_test_home`).
+    """
+    from kiss.agents.sorcar import machines
+
+    home = require_test_home()
+    machines.save_machines([])
+    pins = home / machines.MACHINE_CERTS_DIR
+    for pin in pins.iterdir() if pins.is_dir() else ():
+        pin.unlink(missing_ok=True)
+
+
+def held_by(daemon: RemoteDaemon) -> list[dict[str, Any]]:
+    """Return the entries of the machines in the ``machines.json`` of *daemon*'s home."""
+    from kiss.agents.sorcar import machines
+
+    try:
+        text = (daemon.home / machines.MACHINES_FILE).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    return list(json.loads(text)["machines"])
 
 
 def require_harmless_reboot(env: Mapping[str, str]) -> None:
@@ -185,9 +231,14 @@ def start_remote_daemon(
         password: Its remote password (stored hashed); empty means loopback-only.
         seed: Rows for its ``task_history``: dicts with ``chat_id``,
             ``task`` and optionally ``task_id`` (forced), ``timestamp``
-            (forced), ``result``, ``suggested`` (the task's
+            (forced), ``events`` (the events of its transcript, in
+            order, as a task leaves them in the database), ``result``,
+            ``suggested`` (the task's
             ``finish(suggested_next_task=...)``), ``end_ts`` (when it
-            ended, in milliseconds), ``pinned`` and ``chat_pinned``
+            ended, in milliseconds), ``cron`` (true: the cron
+            scheduler launched it), ``parent_task_id`` (the task is a
+            sub-agent's: the id, 32 lowercase hex digits, of the task
+            that started it), ``pinned`` and ``chat_pinned``
             (true: the task, its chat, is pinned in the CHATS panel)
             and ``running`` (true: the daemon holds the task as
             running until it is stopped; ``"later"``: from the moment
@@ -195,7 +246,7 @@ def start_remote_daemon(
             the daemon answers with ``run-<task id>.done``).
         certfile: Serve this certificate instead of a generated local CA.
         keyfile: The key of *certfile*.
-        timeout: Seconds to wait for the child to publish its endpoint.
+        timeout: Seconds the child has to seed its database and publish its endpoint.
         config: More ``config.json`` keys of the child (a model
             endpoint for a daemon that runs tasks).
         port: Bind this port instead of an OS-picked one (to restart a
@@ -237,47 +288,49 @@ def start_remote_daemon(
     # text does not fit on the command line.
     seed_file = home / "seed.json"
     seed_file.write_text(json.dumps(seed or []), encoding="utf-8")
+    # Where the child names its task ids and pid once seeded: a file of this launch's
+    # own, so a launch never takes another one's daemon (of the same home) for its own.
+    seeded_file = home / f"seeded-{secrets.token_hex(8)}.json"
     cmd = [
         sys.executable, "-m", "kiss.tests.remote_daemon",
         "--password", password, "--seed-file", str(seed_file),
+        "--seeded-file", str(seeded_file),
         "--config", json.dumps(config or {}), "--port", str(port), "--host", host,
     ]
     if certfile is not None and keyfile is not None:
         cmd += ["--certfile", str(certfile), "--keyfile", str(keyfile)]
     if not scheduler:
         cmd.append("--no-scheduler")
-    # The child's stderr is kept in its home: a child that dies names the reason there.
-    with (home / _STDERR_FILE).open("w", encoding="utf-8") as stderr:
-        process = subprocess.Popen(
-            cmd, env=child_env, cwd=str(home), stdout=subprocess.PIPE, stderr=stderr, text=True,
-        )
-    assert process.stdout is not None
+    # The child's output is kept in its home: a child that dies names the reason there.
+    with (home / _STDERR_FILE).open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(cmd, env=child_env, cwd=str(home), stdout=log, stderr=log)
+    deadline = time.monotonic() + timeout
     try:
-        line = process.stdout.readline()
-        if not line:
-            # Its stdout ended, so the child is exiting.  The exit code is all there is to
-            # tell why when it wrote nothing to stderr (a child the OS could not start).
-            code = process.wait(timeout=20)
-            raise RuntimeError(
-                f"remote daemon exited with {code} before seeding{_stderr_tail(home)}"
-            )
-        seeded = json.loads(line)
-        task_ids, pid = seeded["tasks"], seeded["pid"]
-        deadline = time.monotonic() + timeout
+        seeded: dict[str, Any] | None = None
         while time.monotonic() < deadline:
+            if seeded is None and seeded_file.exists():
+                seeded = json.loads(seeded_file.read_text(encoding="utf-8"))
+                seeded_file.unlink()
             if process.poll() is not None:
+                # The exit code is all there is to tell why when the child wrote
+                # nothing to stderr (a child the OS could not start).
+                when = "" if seeded else " before seeding"
                 raise RuntimeError(
-                    f"remote daemon exited with {process.returncode}{_stderr_tail(home)}"
+                    f"remote daemon exited with {process.returncode}{when}{_stderr_tail(home)}"
                 )
-            # A stale file from an earlier daemon of the same home names
-            # another pid: wait for this child's record.
-            endpoint = local_endpoint.read_endpoint(endpoint_file)
-            if endpoint is not None and endpoint.pid == pid:
-                bound = urlsplit(endpoint.url).port
-                assert bound is not None, endpoint.url
-                return RemoteDaemon(process, home, bound, password, task_ids, pid)
+            # A stale endpoint file from an earlier daemon of the same home
+            # names another pid: wait for this child's record.
+            if seeded:
+                endpoint = local_endpoint.read_endpoint(endpoint_file)
+                if endpoint is not None and endpoint.pid == seeded["pid"]:
+                    bound = urlsplit(endpoint.url).port
+                    assert bound is not None, endpoint.url
+                    return RemoteDaemon(
+                        process, home, bound, password, seeded["tasks"], seeded["pid"],
+                    )
             time.sleep(0.1)
-        raise RuntimeError(f"remote daemon did not publish {endpoint_file} within {timeout}s")
+        what = f"publish {endpoint_file}" if seeded else "announce itself"
+        raise RuntimeError(f"remote daemon did not {what} within {timeout}s{_stderr_tail(home)}")
     except BaseException:
         # The caller gets no handle to stop: a child that did not start,
         # or whose start was interrupted, ends here.
@@ -350,6 +403,51 @@ def _watch_database_redirect(home: Path, original: Path) -> None:
         time.sleep(0.05)
 
 
+def _hold_flag_update(hold: Path, marker: Path, statement: str) -> None:
+    """Touch *marker* when *statement* (a SQLite trace line) is a task flag's ``UPDATE``.
+
+    Then wait for *hold* to be gone, half a minute at most: the write
+    of a daemon whose test died goes on too, and the daemon can stop.
+    """
+    if statement.lstrip().startswith("UPDATE task_history SET is_"):
+        marker.touch()
+        deadline = time.monotonic() + 30
+        while hold.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+
+def _holding_flag_writes(
+    home: Path, set_task_flag: Callable[[str, str, bool], bool],
+    task_id: str, column: str, value: bool,
+) -> bool:
+    """Run *set_task_flag*, its ``UPDATE`` held for as long as a test says.
+
+    Opt-in, by ``hold-flag-writes`` in *home*.  ``flag-write-<task_id>``
+    is touched whenever the ``UPDATE`` starts, and the statement goes on
+    once ``hold-flag-writes`` is gone.  SQLite traces a statement as it
+    begins, before it takes or waits for the database: the held write
+    has the write lock of the daemon's process and nothing of the
+    database.  A test that takes the database meanwhile knows the write
+    it lets go is the one that meets it: whatever else the daemon
+    writes on its own has ended, or waits for that lock.  The statement
+    starts again while the database is busy, so the marker touched once
+    more says that the write waits for the database.
+    """
+    hold = home / "hold-flag-writes"
+    if not hold.exists():
+        return set_task_flag(task_id, column, value)
+    from kiss.agents.sorcar import persistence as th
+
+    db = th._get_db()  # this thread's connection: the one *set_task_flag* writes with
+    db.set_trace_callback(
+        functools.partial(_hold_flag_update, hold, home / f"flag-write-{task_id}"),
+    )
+    try:
+        return set_task_flag(task_id, column, value)
+    finally:
+        db.set_trace_callback(None)
+
+
 def main() -> None:
     """Child entry point: write the config, seed the database, serve on ``--port`` (0: any)."""
     parser = argparse.ArgumentParser()
@@ -357,6 +455,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--seed-file", default=None)
+    parser.add_argument("--seeded-file", required=True)
     parser.add_argument("--config", default="{}")
     parser.add_argument("--certfile", default=None)
     parser.add_argument("--keyfile", default=None)
@@ -386,6 +485,9 @@ def main() -> None:
                 (float(row["timestamp"]), task_id),
             )
             db.commit()
+        for event in row.get("events") or ():
+            th._queue_chat_event(event, task_id)
+        th._flush_chat_events(task_id)
         if row.get("result"):
             th._save_task_result(row["result"], task_id=task_id)
         if row.get("suggested"):
@@ -395,6 +497,10 @@ def main() -> None:
             th._flush_chat_events(task_id)
         if row.get("end_ts"):
             th._save_task_extra({"endTs": row["end_ts"]}, task_id=task_id)
+        if row.get("cron"):
+            th._save_task_extra({"is_cron": True}, task_id=task_id)
+        if row.get("parent_task_id"):
+            th._save_task_extra({"parent_task_id": row["parent_task_id"]}, task_id=task_id)
         if row.get("pinned"):
             th._set_task_pinned(task_id, True)
         if row.get("chat_pinned"):
@@ -407,10 +513,14 @@ def main() -> None:
             _hold_running(task_id, chat_id)
         task_ids[f"{chat_id}/{row['task']}"] = task_id
     th._close_thread_db()
+    th._set_task_flag = functools.partial(_holding_flag_writes, home, th._set_task_flag)
     threading.Thread(
         target=_watch_database_redirect, args=(home, Path(th._DB_PATH)), daemon=True,
     ).start()
-    print(json.dumps({"tasks": task_ids, "pid": os.getpid()}), flush=True)
+    # Written whole and then renamed: the parent never reads half of it.
+    partial = Path(f"{args.seeded_file}.part")
+    partial.write_text(json.dumps({"tasks": task_ids, "pid": os.getpid()}), encoding="utf-8")
+    os.replace(partial, args.seeded_file)
     # The daemon of this installation, as ``kiss-web`` builds it: the
     # one that serves several users where the private features are
     # installed, the one-user daemon elsewhere (and under

@@ -32,14 +32,17 @@ Channels are probed concurrently, each with a deadline: a channel whose
 constructor hangs (a network call, a stuck bridge) is reported with
 ``authenticated: null`` instead of delaying every other row.
 
-A status check must not change anything.  In Muse-auth mode (the
+A status check changes as little as it can.  In Muse-auth mode (the
 default, see :mod:`kiss.agents.third_party_agents.muse_auth`) building
 an agent mints a vault surrogate -- an entry the auth daemon keeps --
 and migrates legacy plaintext credentials into the vault.  So the probe
 asks the vault once which services are enrolled, then builds the agents
-with Muse-auth switched off (``KISS_MUSE_AUTH=0``, which only reads the
+with Muse-auth switched off (``KISS_MUSE_AUTH=0``, which reads the
 legacy credential files); a channel counts as connected when either
-source has its credential.
+source has its credential.  Building an agent can still write a
+refreshed token: a legacy Discord user sign-in whose access token is
+about to expire is refreshed as the agent is built, and the new token
+is saved to its ``config.json``.
 
 The subprocess works for whoever the caller works for
 (:mod:`kiss.core.user_context`): it is started as a trusted helper of
@@ -48,13 +51,16 @@ the caller's store, so a guest's panel shows and forgets the guest's own
 sign-ins.  For a guest it runs with Muse-auth off (the credential daemon
 is the owner's, and none is started for a guest) and with ``--guest``:
 whatever a connector's status check or clear tool connects to, it is a
-public address (:func:`kiss.core.guard_proxy.guard_process`), and every
-connector is built and asked in the guest's context, as in the daemon.
-A connector that is the owner's on this machine (WhatsApp) therefore
-shows no guest as connected, and a guest's Disconnect deletes nothing
-of it.  The guest's e-mail address and home reach the subprocess in its
-environment (:data:`_GUEST_USER`, :data:`_GUEST_HOME`), not on its
-command line, which every program of the machine can read.
+public address (:func:`kiss.core.guard_proxy.guard_process`), and a
+connector is built and asked in the guest's context, as in the daemon:
+a guest's Disconnect deletes nothing of a connector that is the owner's
+on this machine (WhatsApp).  The probe builds and lists for a guest the
+connectors a guest may run, and no other
+(:func:`kiss.agents.sorcar.sea_commands.caller_runs_connector`): the
+owner's are not in a guest's panel.  The guest's e-mail address and
+home reach the subprocess in its environment (:data:`_GUEST_USER`,
+:data:`_GUEST_HOME`), not on its command line, which every program of
+the machine can read.
 """
 
 from __future__ import annotations
@@ -74,6 +80,7 @@ from typing import Any
 
 from kiss.agents.sorcar.agent_dispatch import available_channels
 from kiss.agents.sorcar.channel_workspace import use_workspace
+from kiss.agents.sorcar.sea_commands import caller_runs_connector
 from kiss.agents.third_party_agents import _google_oauth, channel_accounts
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
@@ -84,6 +91,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
 )
 from kiss.core import guard_proxy, guest, singularity, user_context
 from kiss.core.config import kiss_home
+from kiss.core.processes import run_process_group
 from kiss.core.user_context import UserContext
 
 logger = logging.getLogger(__name__)
@@ -116,6 +124,7 @@ _MODULE = "kiss.agents.third_party_agents.auth_status"
 
 def _run_module(
     *args: str, module: str = _MODULE, timeout: float = PROBE_PROCESS_TIMEOUT_SECONDS,
+    ended: Callable[[], None] | None = None, extra_env: dict[str, str] | None = None,
 ) -> Any:
     """Run a connector helper module as a subprocess and return the JSON of its last output line.
 
@@ -125,7 +134,10 @@ def _run_module(
     daemon's environment names for the connectors (:data:`_ENDPOINTS`).
     Python is started with ``-P``: it then takes no code from the folder
     the daemon runs in, which may be one a guest's programs write to (a
-    work folder shared with the guest).
+    work folder shared with the guest).  The subprocess ends with the
+    call (:func:`kiss.core.processes.run_process_group`): a task that
+    is stopped while it starts or waits for its helper leaves none at
+    work on a store that is sealed after the task.
 
     Args:
         *args: The command-line arguments (none: the status probe).
@@ -133,6 +145,13 @@ def _run_module(
             starts with :func:`helper_context`
             (:mod:`kiss.agents.third_party_agents.recent_messages`).
         timeout: Seconds the subprocess may take.
+        ended: Called every moment while the subprocess runs and once
+            more when it has ended, or ``None``: what it raises ends
+            the subprocess and is raised here, in place of an answer.
+        extra_env: More variables of the subprocess's environment: what
+            it is given that the command line, which other programs of
+            the machine can read, is not to show (a text to send,
+            :mod:`kiss.agents.third_party_agents.chat_apps`).
 
     Raises:
         OSError, subprocess.TimeoutExpired, ValueError, IndexError: The
@@ -141,32 +160,37 @@ def _run_module(
     """
     env = guest.helper_env()
     env.update({name: os.environ[name] for name in _ENDPOINTS if name in os.environ})
+    env.update(extra_env or {})
     for_guest = []
     ctx = user_context.current()
     if ctx is not None:
         for_guest = ["--guest"]
         env[_GUEST_USER], env[_GUEST_HOME] = ctx.user, str(ctx.home)
     with guest.helper():
-        proc = subprocess.run(
-            [sys.executable, "-P", "-m", module, *for_guest, *args],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-            env=env,
+        proc = run_process_group(
+            [sys.executable, "-P", "-m", module, *for_guest, *args], timeout, env, ended,
         )
-    return json.loads(proc.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+    if ended is not None:
+        ended()  # A subprocess that ended by itself since the last call is not asked about.
+    return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def probe_statuses() -> list[dict[str, Any]]:
+def probe_statuses(ended: Callable[[], None] | None = None) -> list[dict[str, Any]]:
     """Run the auth-status probe subprocess and parse its JSON answer.
+
+    Args:
+        ended: Called every moment while the probe runs and once more
+            when it has ended, or ``None``: what it raises ends the
+            probe and is raised here, in place of what it found
+            (:func:`kiss.core.guest.store_held` gives one that tells
+            the probe of a guest who locks their files to end).
 
     Returns:
         The probe's status list (see :func:`channel_status`); empty when
         the probe failed.
     """
     try:
-        data = _run_module()
+        data = _run_module(ended=ended)
     except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
         logger.warning("apps auth-status probe failed", exc_info=True)
         return []
@@ -669,7 +693,11 @@ def disconnect_channel(name: str, account: str = channel_accounts.DEFAULT) -> st
 def all_channel_statuses(
     timeout: float = PROBE_TIMEOUT_SECONDS, enrolled: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Probe every installed channel agent concurrently.
+    """Probe every installed channel agent the caller may run, concurrently.
+
+    The owner runs them all; for a guest of the machine no other than
+    those of :func:`~kiss.agents.sorcar.sea_commands.caller_runs_connector`
+    is built, asked or listed.
 
     Args:
         timeout: Seconds to wait for all probes; channels still running
@@ -681,7 +709,7 @@ def all_channel_statuses(
         One status dict per channel (see :func:`channel_status`), in
         channel-name order.
     """
-    names = available_channels()
+    names = [name for name in available_channels() if caller_runs_connector(name)]
     pool = ThreadPoolExecutor(max_workers=_MAX_WORKERS)
     futures = {name: pool.submit(channel_status, name, enrolled) for name in names}
     wait(futures.values(), timeout=timeout)

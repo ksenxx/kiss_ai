@@ -63,19 +63,20 @@ import asyncio
 import contextlib
 import json
 import tempfile
+from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core import user_config
 from kiss.server.web_server import (
     _AUTH_FAIL_MAX,
     _AUTH_FAIL_WINDOW,
     RemoteAccessServer,
 )
-from kiss.tests.server.conftest import FORWARDED_VISITOR, find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import FORWARDED_VISITOR, no_verify_ssl, scope_config_to
 
 _PASSWORD = "correct-horse-battery-staple"
 
@@ -84,28 +85,24 @@ class TestRemoteWebappAlwaysPrompts(IsolatedAsyncioTestCase):
     """The password modal (``auth_required``) must always reach a visitor."""
 
     async def asyncSetUp(self) -> None:
-        """Start a real ``RemoteAccessServer`` with a known password."""
-        self._port = find_free_port()
-        self._orig_config: str | None = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": _PASSWORD})
+        """Start a real ``RemoteAccessServer`` with a known password in a private config.
 
+        The cleanups (server stop, config redirection undone, directory
+        removed) are registered before anything can fail.
+        """
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
+        scope_config_to(self, root / "config")
+        user_config.save_config({"remote_password": _PASSWORD})
+        (root / "repo").mkdir()
         self._server = RemoteAccessServer(
             host="127.0.0.1",
-            port=self._port,
-            work_dir=tempfile.mkdtemp(),
+            port=0,
+            work_dir=str(root / "repo"),
             use_tunnel=False,
         )
+        self.addAsyncCleanup(self._server.stop_async)  # also undoes a start that failed midway
         await self._server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        """Stop the server and restore the user's saved config."""
-        await self._server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
+        self._port = self._server.port  # the port the OS picked
 
     async def _ws_connect(self) -> Any:
         """Open a fresh WSS connection to /ws on the test server."""
@@ -318,13 +315,11 @@ class TestRemoteWebappAlwaysPrompts(IsolatedAsyncioTestCase):
         prompt.  A subsequent empty probe must still get auth_required.
         """
         for _ in range(_AUTH_FAIL_MAX * 2):
-            try:
-                async with await self._ws_connect() as ws:
+            async with await self._ws_connect() as ws:
+                with contextlib.suppress(ConnectionClosed):  # the server may close first
                     await ws.send(json.dumps({"type": "ready", "tabId": "t"}))
-                    with self.assertRaises(ConnectionClosed):
-                        await asyncio.wait_for(ws.recv(), timeout=5)
-            except Exception:
-                pass
+                with self.assertRaises(ConnectionClosed):
+                    await asyncio.wait_for(ws.recv(), timeout=5)
         self.assertEqual(
             await self._probe(""),
             "auth_required",

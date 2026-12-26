@@ -17,11 +17,15 @@
 // the batch re-sent on the next connection (wave 4: it never joins the
 // re-sent batch, see transportUnconfirmedBatch_wave4.test.js).
 //
-// The real shim over a fake WebSocket whose sockets are born CONNECTING
-// (transport_page_helpers.js); the reconnect backoff timers are fired by
-// hand.  transportHeldFramesEveryCommand_wave3.test.js checks that the
-// frames of transportHeldFrames_helpers.js are one of every command of
-// media/api.js.
+// The tests every frame of a kind gets
+// (transportHeldFramesLoopback_helpers.js) run on the real shim over a
+// real WebSocket to a daemon's end on a loopback port, with the timers
+// of the page.  The other cases run on the real shim over a fake
+// WebSocket whose sockets are born CONNECTING
+// (transport_page_helpers.js); their reconnect backoff timers are fired
+// by hand.  transportHeldFramesEveryCommand_wave3.test.js checks that
+// the frames of transportHeldFrames_helpers.js are one of every command
+// of media/api.js.
 
 const assert = require('assert');
 const {
@@ -51,10 +55,12 @@ const {
   GIVEN_UP_FRAMES,
   newPage,
   sentTypes,
+} = require('./transportHeldFrames_helpers');
+const {
   testOnceFrames,
   testGivenUpFrames,
   testHeldGivenUpFrames,
-} = require('./transportHeldFrames_helpers');
+} = require('./transportHeldFramesLoopback_helpers');
 
 // The chat.html pages a test built: the runner closes them when the
 // test has ended, so a failed one leaves no page timer running.
@@ -349,6 +355,50 @@ async function main() {
       },
     );
   }
+
+  // Audit 2026-12-21 (P260-8): main.js asks for an awaited replayed
+  // picture again at every drop.  The copy the shim still held went out
+  // as well, one more for every connection that died before its auth.
+  await test(
+    'on the page: a replayed picture awaited over repeated failed ' +
+      'reconnects is asked for once when the daemon is back',
+    async () => {
+      const {win, sockets, sent} = await newAppPage();
+      const tabId = win._testApi.getActiveTabId();
+      sockets[0].fireMessage({
+        type: 'task_events',
+        tabId,
+        task_id: 't1',
+        task: 'images',
+        events: [
+          {type: 'tool_call', name: 'screenshot'},
+          {
+            type: 'tool_result',
+            tool_name: 'screenshot',
+            content: 'image',
+            images: [{mime: 'image/png', lazy: {taskId: 't1', index: 0}}],
+          },
+        ],
+      });
+      assert.strictEqual(sent('getReplayImage').length, 1, 'asked at once');
+      sockets[0].fireClose();
+      for (let drop = 0; drop < 3; drop++) {
+        win.dispatchEvent(new win.Event('online'));
+        sockets.at(-1).fireOpen();
+        sockets.at(-1).fireClose(); // died before its auth_ok
+      }
+      win.dispatchEvent(new win.Event('online'));
+      authenticate(sockets.at(-1));
+      const asked = frames(sockets.at(-1)).filter(
+        f => f.type === 'getReplayImage',
+      );
+      assert.strictEqual(
+        asked.length,
+        1,
+        'BUG - every given-up request of the outages was sent',
+      );
+    },
+  );
 
   // Audit 2026-12-13 (W6-2): a Stop names no run.  One clicked while
   // the daemon was unreachable travelled in the reconnect's batch, so a

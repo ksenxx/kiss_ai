@@ -36,6 +36,8 @@ from typing import Any
 from kiss.server import agent_state
 from kiss.server.autocomplete import read_active_file_head
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import in_call, wait_for
+from kiss.tests.server.pause import Pause
 
 
 class TestAutocompleteFifoAndWorkDirInvalidation(unittest.TestCase):
@@ -49,6 +51,7 @@ class TestAutocompleteFifoAndWorkDirInvalidation(unittest.TestCase):
         self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
 
     def tearDown(self) -> None:
+        self.server._stop_complete_worker()
         agent_state.agent_states.clear()
         self._tmp.cleanup()
 
@@ -208,11 +211,12 @@ class TestAutocompleteFifoAndWorkDirInvalidation(unittest.TestCase):
         ``setWorkDir`` (which takes the same lock) cannot return until
         an in-flight publication has finished.
 
-        The broadcast hook widens the historical microsecond gap into a
-        deterministic 0.3 s one: it signals when the worker has passed
-        the freshness check and entered publication, then sleeps before
-        recording the event.  The hook never blocks on the main thread,
-        so it is deadlock-free whichever side of the lock it runs on.
+        A :class:`Pause` holds the worker at the entry of the real
+        ``_emit_scoped`` of the stale reply, past every freshness check.
+        ``setWorkDir`` then runs on a second thread; while the worker is
+        held it must stay blocked (it needs the lock the publication
+        owns), and the event count it sees on return must already
+        include the stale reply.
         """
         old_root = self.root / "old_ws2"
         old_root.mkdir()
@@ -221,32 +225,48 @@ class TestAutocompleteFifoAndWorkDirInvalidation(unittest.TestCase):
         old_file = old_root / "legacy.py"
         old_file.write_text("staleFenceIdentifier = 1\n", encoding="utf-8")
 
-        in_emit = threading.Event()
-
-        def gating_broadcast(event: dict[str, Any]) -> None:
-            if event.get("query") == "staleFen" and not in_emit.is_set():
-                in_emit.set()
-                time.sleep(0.3)
-            self.events.append(event)
-
-        self.server.printer.broadcast = gating_broadcast  # type: ignore[assignment]
-        self.server._cmd_complete({
-            "type": "complete",
-            "query": "staleFen",
-            "activeFile": str(old_file),
-            "connId": "win-fence",
-        })
-        self.assertTrue(
-            in_emit.wait(5.0), "worker never reached publication",
+        entered = threading.Event()
+        at_return: list[int] = []
+        setter = threading.Thread(
+            target=self._set_work_dir, args=(str(new_root), entered, at_return), daemon=True,
         )
-        # The worker is now inside publication, past every freshness
-        # check.  A returned setWorkDir must fence it out.
-        self.server._cmd_set_work_dir({
-            "type": "setWorkDir",
-            "workDir": str(new_root),
-            "connId": "win-fence",
-        })
-        events_at_return = len(self.events)
+        emit = AgentServer._emit_scoped.__code__
+        with Pause(emit, _is_stale_publication) as hold:
+            self.server._cmd_complete({
+                "type": "complete",
+                "query": "staleFen",
+                "activeFile": str(old_file),
+                "connId": "win-fence",
+            })
+            try:
+                self.assertTrue(hold.paused.wait(5.0), "worker never reached publication")
+                # The held publication owns the lock setWorkDir takes.
+                unlocked = self.server._state_lock.acquire(blocking=False)
+                if unlocked:
+                    self.server._state_lock.release()
+                self.assertFalse(unlocked, "the publication is not under _state_lock")
+                setter.start()
+                self.assertTrue(entered.wait(5.0), "setWorkDir never started")
+                self.assertTrue(
+                    wait_for(lambda: in_call(setter, "_cmd_set_work_dir"), 5.0),
+                    "setWorkDir never ran",
+                )
+                setter.join(0.3)
+                self.assertTrue(
+                    setter.is_alive(),
+                    "setWorkDir returned while a checked stale publication was in flight",
+                )
+            finally:
+                hold.release()
+                if setter.ident is not None:
+                    setter.join(10)
+        self.assertFalse(setter.is_alive(), "setWorkDir deadlocked")
+        self.assertFalse(hold.expired, "the publication hold timed out")
+        events_at_return = at_return[0]
+        self.assertTrue(
+            any(ev.get("query") == "staleFen" for ev in self.events[:events_at_return]),
+            "the held publication finished after setWorkDir returned",
+        )
         # Drain the worker with a sentinel on another connection.
         self.server._cmd_complete({
             "type": "complete",
@@ -266,6 +286,21 @@ class TestAutocompleteFifoAndWorkDirInvalidation(unittest.TestCase):
             "an old-workspace autocomplete event was broadcast after "
             "setWorkDir had already returned",
         )
+
+    def _set_work_dir(self, work_dir: str, entered: threading.Event, at_return: list[int]) -> None:
+        """Switch ``win-fence`` to *work_dir*, noting entry and the event count on return."""
+        entered.set()
+        self.server._cmd_set_work_dir({
+            "type": "setWorkDir",
+            "workDir": work_dir,
+            "connId": "win-fence",
+        })
+        at_return.append(len(self.events))
+
+
+def _is_stale_publication(frame_locals: dict[str, Any]) -> bool:
+    """Match the publication of the old-workspace ``staleFen`` reply."""
+    return bool(frame_locals["event"].get("query") == "staleFen")
 
 
 if __name__ == "__main__":

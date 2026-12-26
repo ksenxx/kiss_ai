@@ -31,30 +31,47 @@ from kiss.server.json_printer import JsonPrinter
 
 
 class _GatedPrinter(JsonPrinter):
-    """Printer whose ``system_output`` broadcast waits for a release signal."""
+    """Printer whose ``system_output`` broadcast waits for a release signal.
+
+    It also records which thread broadcast the held ``system_output``
+    and when the emitter thread entered its own flush.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.events: list[dict[str, Any]] = []
         self.in_broadcast = threading.Event()
         self.release = threading.Event()
+        self.released = False
+        self.broadcaster: threading.Thread | None = None
+        self.emitter: threading.Thread | None = None
+        self.emitter_flushing = threading.Event()
 
     def broadcast(self, event: dict[str, Any]) -> None:
         """Record *event*; hold a ``system_output`` send until released."""
         if event.get("type") == "system_output":
+            self.broadcaster = threading.current_thread()
             self.in_broadcast.set()
-            self.release.wait(timeout=5)
+            self.released = self.release.wait(timeout=30)
         self.events.append(event)
+
+    def flush_bash_output(self, task_id: Any) -> None:
+        """Signal the emitter's arrival at its flush, then flush."""
+        if threading.current_thread() is self.emitter:
+            self.emitter_flushing.set()
+        super().flush_bash_output(task_id)
 
 
 def _buffer_fragment_with_armed_timer(printer: _GatedPrinter, task: str) -> None:
-    """Print one bash fragment so it is buffered and the flush timer is armed."""
+    """Print one bash fragment so it is buffered and the flush timer is armed.
+
+    A last flush stamped in the future keeps ``print`` from flushing at
+    once however late this thread runs, so only the timer sends it.
+    """
     printer._thread_local.task_id = task
     with printer._bash_lock:
-        printer._bash_state.last_flush = time.monotonic()
+        printer._bash_state.last_flush = time.monotonic() + 3600
     printer.print("trailing output\n", type="bash_stream")
-    with printer._bash_lock:
-        assert printer._bash_states[task].timer is not None
 
 
 def _emit_tool_result(printer: _GatedPrinter) -> None:
@@ -80,21 +97,30 @@ def _run_gated(
 ) -> list[str]:
     """Let the timer flush start broadcasting, run *emit* on a thread, return event types.
 
-    Asserts that *emit* is still blocked while the timer's broadcast is
-    held (before the fix it completed immediately).
+    Asserts that *emit*, once inside its flush, is still blocked while
+    the timer's broadcast is held (before the fix it completed
+    immediately).
     """
-    assert printer.in_broadcast.wait(timeout=5), "timer flush never fired"
     emitter = threading.Thread(target=_on_task_thread, args=(printer, task, emit), daemon=True)
-    emitter.start()
-    emitter.join(timeout=0.3)
+    printer.emitter = emitter
     try:
+        assert printer.in_broadcast.wait(timeout=30), "timer flush never fired"
+        assert isinstance(printer.broadcaster, threading.Timer), printer.broadcaster
+        emitter.start()
+        assert printer.emitter_flushing.wait(timeout=30), "the emitter never flushed"
+        emitter.join(timeout=0.3)
         assert emitter.is_alive(), (
             "the agent thread's flush did not wait for the in-flight timer broadcast"
         )
     finally:
         printer.release.set()
-    emitter.join(timeout=5)
+        if emitter.ident is not None:
+            emitter.join(timeout=30)
+        if printer.broadcaster is not None:
+            printer.broadcaster.join(timeout=30)
     assert not emitter.is_alive()
+    assert printer.broadcaster is not None and not printer.broadcaster.is_alive()
+    assert printer.released, "the held broadcast timed out instead of being released"
     return [e["type"] for e in printer.events]
 
 

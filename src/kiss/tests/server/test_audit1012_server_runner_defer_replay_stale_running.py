@@ -88,6 +88,7 @@ class TestDeferReplayStaleRunning(TestCase):
         self.server.work_dir = str(self.work_dir)
         self.parked = threading.Event()
         self.release_park = threading.Event()
+        self.defer_errors: list[BaseException] = []
 
     def tearDown(self) -> None:
         (self.tmp / "release").write_text("1", encoding="utf-8")
@@ -151,11 +152,14 @@ class TestDeferReplayStaleRunning(TestCase):
                 if not self.release_park.wait(timeout=30):
                     raise TimeoutError("parked too long before the running broadcast")
 
+        previous = sys.gettrace()
         sys.settrace(hook)
         try:
             self.server._defer_replay(chat_id, tab_id, None, _RECONNECTING_CONN)
+        except BaseException as e:  # surfaced on the test thread
+            self.defer_errors.append(e)
         finally:
-            sys.settrace(None)
+            sys.settrace(previous)
 
     def test_task_ending_inside_deferred_attach_window(self) -> None:
         launcher, viewer, chat_id = "defer-launcher", "defer-viewer", "chat-defer"
@@ -177,18 +181,31 @@ class TestDeferReplayStaleRunning(TestCase):
         # The task ends INSIDE the window: the viewer is subscribed, so
         # the end-of-run fan-out sends it ``running=false`` — before
         # the parked thread's optimistic ``running=true``.
-        (self.tmp / "release").write_text("1", encoding="utf-8")
-        self.assertTrue(
-            self._wait(
-                lambda: False in self._statuses_seen_by(viewer, _OTHER_CONN),
-                30.0,
-            ),
-            "the end-of-run fan-out never reached the attached viewer",
-        )
-
-        self.release_park.set()
-        deferrer.join(timeout=30)
+        try:
+            (self.tmp / "release").write_text("1", encoding="utf-8")
+            self.assertTrue(
+                self._wait(
+                    lambda: False in self._statuses_seen_by(viewer, _OTHER_CONN),
+                    30.0,
+                ),
+                "the end-of-run fan-out never reached the attached viewer",
+            )
+        finally:
+            self.release_park.set()
+            deferrer.join(timeout=30)
         self.assertFalse(deferrer.is_alive())
+        self.assertEqual(self.defer_errors, [])
+        # The deferral resumed past the park and ran to its end: the
+        # reconnecting client got its offer.
+        self.assertTrue(
+            any(
+                ev.get("type") == "replay_deferred"
+                and ev.get("tabId") == viewer
+                and ev.get("connId") == _RECONNECTING_CONN
+                for ev in list(self.printer.emitted)
+            ),
+            "the deferred replay never sent its offer to the reconnecting client",
+        )
 
         self.assertIs(
             self._statuses_seen_by(viewer, _RECONNECTING_CONN)[-1],

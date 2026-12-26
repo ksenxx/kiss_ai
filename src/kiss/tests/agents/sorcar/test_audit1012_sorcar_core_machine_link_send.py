@@ -23,9 +23,11 @@ deflating does not shrink.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -33,6 +35,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -93,7 +96,22 @@ def _admit(tls: ssl.SSLSocket, key: pqc.SignKey) -> bytes:
 def _admit_then_stop_reading(
     raw: socket.socket, ctx: ssl.SSLContext, sign_key: pqc.SignKey, stop: threading.Event,
 ) -> None:
-    """Serve the connection *raw*: the upgrade, the link's handshake, then no read until *stop*."""
+    """Serve the connection *raw*: the upgrade, the link's handshake, then no read until *stop*.
+
+    The server's teardown shuts the socket down, which ends a read still under way here.
+    """
+    raw.settimeout(10.0)  # a peer that stalls mid-handshake cannot keep this thread
+    try:
+        _upgrade_and_admit(raw, ctx, sign_key, stop)
+    except OSError:
+        if not stop.is_set():
+            raise
+
+
+def _upgrade_and_admit(
+    raw: socket.socket, ctx: ssl.SSLContext, sign_key: pqc.SignKey, stop: threading.Event,
+) -> None:
+    """The body of :func:`_admit_then_stop_reading`."""
     with ctx.wrap_socket(raw, server_side=True) as tls:
         request = b""
         while b"\r\n\r\n" not in request:
@@ -121,6 +139,24 @@ def _admit_then_stop_reading(
         stop.wait(60)
 
 
+def _request_then_close(link: MachineLink, outcome: list[object]) -> None:
+    """Send one request on *link*, then close it; record the error and both durations.
+
+    Run on a thread other than the one whose request failed: the link's
+    lock is re-entrant, so an acquisition that request leaked would
+    admit its own thread again and block every other.
+    """
+    started = time.monotonic()
+    try:
+        link.request({"type": "history"}, "history", timeout=2.0)
+    except MachineError as exc:
+        outcome.append(exc)
+    outcome.append(time.monotonic() - started)
+    started = time.monotonic()
+    link.close()
+    outcome.append(time.monotonic() - started)
+
+
 def _auth_ok_then_deaf_server(
     tmp: Path, sign_key: pqc.SignKey,
 ) -> tuple[threading.Thread, int, Path, threading.Event]:
@@ -145,21 +181,32 @@ def _auth_ok_then_deaf_server(
 
     def serve() -> None:
         connections: list[threading.Thread] = []
+        # A duplicate of each accepted socket: shutting it down ends whatever read its
+        # handler is in (the TLS wrapper takes over the original's descriptor).
+        controls: list[socket.socket] = []
         try:
             while not stop.is_set():
                 try:
                     raw, _ = listener.accept()
                 except TimeoutError:
                     continue
-                connections.append(
-                    threading.Thread(
-                        target=_admit_then_stop_reading, args=(raw, ctx, sign_key, stop),
-                        name="deaf-daemon-connection", daemon=True,
-                    ),
+                controls.append(raw.dup())
+                connection = threading.Thread(
+                    target=_admit_then_stop_reading, args=(raw, ctx, sign_key, stop),
+                    name="deaf-daemon-connection", daemon=True,
                 )
-                connections[-1].start()
+                try:
+                    connection.start()
+                except BaseException:
+                    raw.close()
+                    raise
+                connections.append(connection)
         finally:
             listener.close()
+            for control in controls:
+                with contextlib.suppress(OSError):
+                    control.shutdown(socket.SHUT_RDWR)
+                control.close()
             for connection in connections:
                 connection.join(5)
 
@@ -186,14 +233,18 @@ def test_request_to_a_daemon_that_stopped_reading_fails_in_time_and_frees_the_li
         with pytest.raises(MachineError, match="did not answer: .* did not accept"):
             link.request({"type": "history", "pad": pad}, "history", timeout=2.0)
         assert time.monotonic() - started < 10.0
-        # The lock is free again: the next request fails fast (backoff), it does not block.
-        started = time.monotonic()
-        with pytest.raises(MachineError):
-            link.request({"type": "history"}, "history", timeout=2.0)
-        assert time.monotonic() - started < 1.0
-        started = time.monotonic()
-        link.close()
-        assert time.monotonic() - started < 1.0
+        # The lock is free again: from another thread the next request fails
+        # fast (backoff, same error) and the close does not block.
+        outcome: list[Any] = []
+        other = threading.Thread(target=_request_then_close, args=(link, outcome), daemon=True)
+        other.start()
+        other.join(10)
+        assert not other.is_alive(), "the failed request left the link's lock held"
+        error, request_s, close_s = outcome
+        assert isinstance(error, MachineError)
+        assert re.search("did not answer: .* did not accept", str(error)), error
+        assert request_s < 1.0
+        assert close_s < 1.0
     finally:
         link.close()
         stop.set()

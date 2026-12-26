@@ -10,10 +10,12 @@
 # Run it as the user who installed KISS Sorcar, after the Linux installer
 # (scripts/build-linux-run.sh) or install.sh has finished.  It checks that
 # the install recorded no problem and left the update lock free, that the
-# installed app has the version of the sources this file is part of, that
-# the kiss-web daemon serves the app (as the user's systemd service, where
-# the user has a systemd session), that a new login shell finds the sorcar
-# command and that Chromium loads a web page.
+# installed app has the version KISS_CHECK_VERSION names (without it, the
+# version of the sources this file is part of), that a customer's install
+# (one without --dev) left no source code of KISS Sorcar on the machine,
+# that the kiss-web daemon serves the app (as the user's systemd service,
+# where the user has a systemd session), that a new login shell finds the
+# sorcar command and that Chromium loads a web page.
 #
 # With --tasks it then runs two small tasks and checks the files each
 # leaves behind.  The API key of a model provider must have been entered
@@ -28,8 +30,10 @@
 # A task may spend at most 2 USD.  KISS_CHECK_MODEL names the model to use
 # (default: the best model for the configured API keys).
 #
-# The Linux installer ships this file (~/.kiss/kiss_pkg/scripts), and
-# scripts/check-linux-run.sh runs it in a container of a distribution.
+# scripts/check-linux-run.sh and scripts/check-linux-vm.sh copy this file
+# into the container or machine they check and run it there, with the
+# version of the installer they ran: the installer's own copy of this
+# file is deleted with the sources it unpacked.
 
 set -euo pipefail
 
@@ -45,12 +49,28 @@ fail() {
 
 usage() {
     # Print the usage: this file's header comment from "Check" on.
-    sed -n '6,32p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '6,36p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 expect_file() {
     # Fail unless file $1 holds the text $2.
     [ "$(cat "$1" 2>/dev/null)" = "$2" ] || fail "$1 holds '$(cat "$1" 2>/dev/null)', not '$2'"
+}
+
+check_no_source() {
+    # Fail when a customer's install (the state directory has no
+    # .dev-install, which install.sh --dev writes) left source code of
+    # KISS Sorcar on this machine: a copy of the sources an installer
+    # made, or in the app a Python file other than the version, the one
+    # install.sh keeps as text.
+    local copy left app="$HOME/.kiss/kiss"
+    [ ! -e "$HOME/.kiss/.dev-install" ] || return 0
+    for copy in "$HOME/.kiss/kiss_ai" "$HOME/.kiss/kiss_pkg"; do
+        [ ! -e "$copy" ] || fail "the install left the source code in $copy"
+    done
+    left="$(find "$app" -name .venv -prune -o -name '*.py' -type f \
+        ! -path "$app/src/kiss/core/_version.py" -print)"
+    [ -z "$left" ] || fail "the install left source code in the app:"$'\n'"$left"
 }
 
 check_install() {
@@ -68,9 +88,10 @@ check_install() {
              flock($f, LOCK_EX | LOCK_NB)
                  or die "FAIL: something the install started still holds the update lock\n"' \
         "$HOME/.kiss/.update.lock" || exit 1
-    expected="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$SOURCES/src/kiss/core/_version.py")"
+    expected="${KISS_CHECK_VERSION:-$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$SOURCES/src/kiss/core/_version.py")}"
     installed="$("$PYTHON" -c 'import kiss; print(kiss.__version__)')"
     [ "$installed" = "$expected" ] || fail "the installed app is version $installed, not $expected"
+    check_no_source
     # install.sh makes the daemon the user's service under the same condition.
     if systemctl --user show-environment > /dev/null 2>&1; then
         systemctl --user is-active --quiet kiss-web.service \

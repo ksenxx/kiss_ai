@@ -5,12 +5,12 @@
 # ruff: noqa: F811  (the `kiss_home` module fixture is imported from
 #   kiss.tests.server.test_inject_panel_order and is intentionally
 #   shadowed by test parameters of the same name)
-"""Inject-panel tests that read the REAL bundled ``src/kiss/INJECTIONS.md``.
+"""Inject-panel test that reads the REAL bundled ``src/kiss/INJECTIONS.md``.
 
-Split out of ``kiss.tests.server.test_inject_panel_order``: these two
-tests exercise the production fallback to the bundled package data file,
+Split out of ``kiss.tests.server.test_inject_panel_order``: this test
+exercises the production fallback to the bundled package data file,
 which lives outside the kiss.core/kiss.agents.sorcar/kiss.server layers,
-so they keep a webapp-side home while the hermetic (env-pinned) tests
+so it keeps a webapp-side home while the hermetic (env-pinned) tests
 moved to tests/server.
 """
 
@@ -38,12 +38,3 @@ def test_no_injections_path_falls_back_to_bundled_package_file(
     tricks = read_tricks_data()["tricks"]
     assert tricks[0] == MY_INJECTION_DEFAULT_BODY
     assert len(tricks) >= 2
-
-
-def test_default_trick_renders_at_least_once_on_fresh_install(
-    kiss_home: Path,
-) -> None:
-    """A fresh install (no MY_INJECTION.md, no env overrides for INJECTIONS)
-    still shows the default test-first trick in the inject panel."""
-    tricks = read_tricks_data()["tricks"]
-    assert MY_INJECTION_DEFAULT_BODY in tricks

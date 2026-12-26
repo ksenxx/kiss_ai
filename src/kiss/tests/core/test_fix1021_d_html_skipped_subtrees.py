@@ -49,3 +49,15 @@ def test_unbalanced_end_tags_never_skip_the_rest() -> None:
     html = "</head></script><p>kept</p>"
     assert html_to_rich(html).plain == "kept"
     assert html_to_markdown(html) == "kept"
+
+
+def test_the_body_ends_a_head_whose_end_tag_is_omitted() -> None:
+    """``</head>`` is optional in HTML: a document without it rendered nothing at all."""
+    html = (
+        "<!doctype html><html><head><title>Report</title><style>p{}</style>"
+        "<body><h3>Passed</h3><p>Done</p></body></html>"
+    )
+    assert html_to_rich(html).plain == "Passed\n\nDone"
+    assert html_to_markdown(html) == "### Passed\n\nDone"
+    # A body tag in the title or a script is their text, not the head's end.
+    assert html_to_markdown("<head><title><body>t</title></head>x") == "x"

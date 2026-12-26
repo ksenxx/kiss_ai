@@ -12,108 +12,10 @@ response that simulates the entire agentic loop.
 """
 
 import json
-import os
-import subprocess
-from typing import Any
+from pathlib import Path
 
-from kiss.core.models.claude_code_model import ClaudeCodeModel, _find_consecutive_tool_calls_end
-
-
-class _FakeStdout:
-    def __init__(self, data: str) -> None:
-        self._lines = data.splitlines(keepends=True)
-        self._pos = 0
-
-    def __iter__(self) -> "_FakeStdout":
-        return self
-
-    def __next__(self) -> str:
-        if self._pos >= len(self._lines):
-            raise StopIteration
-        line = self._lines[self._pos]
-        self._pos += 1
-        return line
-
-    def read(self) -> str:
-        rest = "".join(self._lines[self._pos:])
-        self._pos = len(self._lines)
-        return rest
-
-    def close(self) -> None:
-        pass
-
-
-def _build_fake_popen_class(events: list[dict[str, Any]]) -> type:
-    stream_data = "\n".join(json.dumps(e) for e in events) + "\n"
-
-    class FakePopen:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self.returncode = 0
-            # No OS process backs this fake; pid 0 never names one, so
-            # _CLIProcess.close() on Windows gets ProcessLookupError from
-            # kill_process_group instead of taskkill-ing a stranger.
-            self.pid = 0
-            self.stdin = open(os.devnull, "wb")
-            self.stdout = _FakeStdout(stream_data)
-            self.stderr = _FakeStdout("")
-            self._terminated = False
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-        def poll(self) -> int | None:
-            return 0 if self._terminated else None
-
-        def terminate(self) -> None:
-            self._terminated = True
-
-        def kill(self) -> None:
-            self._terminated = True
-
-    return FakePopen
-
-
-def _run_with_events(
-    events: list[dict[str, Any]],
-    function_map: dict[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], str, ClaudeCodeModel]:
-    m = ClaudeCodeModel("cc/opus")
-    m.initialize("test")
-    if function_map is None:
-        function_map = {
-            "Bash": lambda command, **kw: "ok",
-            "go_to_url": lambda url: "page content",
-        }
-    fake_popen = _build_fake_popen_class(events)
-    original_popen = subprocess.Popen
-    subprocess.Popen = fake_popen  # type: ignore[assignment,misc]
-    try:
-        function_calls, content, _ = m.generate_and_process_with_tools(function_map)
-    finally:
-        subprocess.Popen = original_popen  # type: ignore[assignment,misc]
-    return function_calls, content, m
-
-
-def _run_with_events_and_response(
-    events: list[dict[str, Any]],
-    function_map: dict[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], str, dict[str, Any], ClaudeCodeModel]:
-    """Same as _run_with_events but also returns the raw response dict."""
-    m = ClaudeCodeModel("cc/opus")
-    m.initialize("test")
-    if function_map is None:
-        function_map = {
-            "Bash": lambda command, **kw: "ok",
-            "go_to_url": lambda url: "page content",
-        }
-    fake_popen = _build_fake_popen_class(events)
-    original_popen = subprocess.Popen
-    subprocess.Popen = fake_popen  # type: ignore[assignment,misc]
-    try:
-        function_calls, content, response = m.generate_and_process_with_tools(function_map)
-    finally:
-        subprocess.Popen = original_popen  # type: ignore[assignment,misc]
-    return function_calls, content, response, m
+from kiss.core.models.claude_code_model import _find_consecutive_tool_calls_end
+from kiss.tests.core.models.conftest import run_tool_turn
 
 
 class TestFindConsecutiveToolCallsEnd:
@@ -178,7 +80,7 @@ class TestFindConsecutiveToolCallsEnd:
 class TestEarlyStopOnToolCalls:
     """The streaming parser must stop early when tool_calls are detected."""
 
-    def test_stops_before_hallucinated_result(self) -> None:
+    def test_stops_before_hallucinated_result(self, fake_claude: Path) -> None:
         """Model generates tool call + hallucinated result; only tool call extracted."""
         tool_json = json.dumps(
             {"tool_calls": [{"name": "Bash", "arguments": {"command": "mkdir -p /tmp"}}]}
@@ -202,7 +104,7 @@ class TestEarlyStopOnToolCalls:
             {"type": "stream_event", "event": {"type": "content_block_stop"}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert m._stopped_for_tool_calls is True
         assert len(function_calls) == 1
@@ -211,7 +113,7 @@ class TestEarlyStopOnToolCalls:
         assert "go_to_url" not in names
         assert "fake.com" not in content
 
-    def test_multiple_tool_calls_in_one_block_all_extracted(self) -> None:
+    def test_multiple_tool_calls_in_one_block_all_extracted(self, fake_claude: Path) -> None:
         """Multiple tool calls in a SINGLE tool_calls array are all kept."""
         tool_json = json.dumps(
             {"tool_calls": [
@@ -231,14 +133,14 @@ class TestEarlyStopOnToolCalls:
             {"type": "stream_event", "event": {"type": "content_block_stop"}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert len(function_calls) == 2
         names = {fc["name"] for fc in function_calls}
         assert "Bash" in names
         assert "go_to_url" in names
 
-    def test_tool_calls_in_chunks(self) -> None:
+    def test_tool_calls_in_chunks(self, fake_claude: Path) -> None:
         """Tool call JSON split across multiple text_delta chunks."""
         full = '{"tool_calls": [{"name": "Bash", "arguments": {"command": "ls"}}]}'
         mid = len(full) // 2
@@ -258,12 +160,12 @@ class TestEarlyStopOnToolCalls:
             {"type": "stream_event", "event": {"type": "content_block_stop"}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert len(function_calls) == 1
         assert function_calls[0]["name"] == "Bash"
 
-    def test_simulated_agentic_loop_halted(self) -> None:
+    def test_simulated_agentic_loop_halted(self, fake_claude: Path) -> None:
         """The model simulates an entire agentic loop; only first tool call extracted.
 
         This reproduces the exact bug from task 941: the cc/opus model
@@ -305,7 +207,7 @@ class TestEarlyStopOnToolCalls:
             {"type": "stream_event", "event": {"type": "content_block_stop"}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert m._stopped_for_tool_calls is True
         assert len(function_calls) == 1
@@ -313,7 +215,7 @@ class TestEarlyStopOnToolCalls:
         assert "nps.gov" not in content
         assert "travelyosemite" not in content
 
-    def test_no_tool_calls_does_not_stop_early(self) -> None:
+    def test_no_tool_calls_does_not_stop_early(self, fake_claude: Path) -> None:
         """When there are no tool_calls, the full response is captured."""
         events = [
             {"type": "stream_event", "event": {
@@ -329,13 +231,13 @@ class TestEarlyStopOnToolCalls:
              "usage": {"input_tokens": 10, "output_tokens": 5}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert m._stopped_for_tool_calls is False
         assert function_calls == []
         assert content == "Hello, I can help you."
 
-    def test_two_consecutive_blocks_both_extracted(self) -> None:
+    def test_two_consecutive_blocks_both_extracted(self, fake_claude: Path) -> None:
         """Two consecutive tool_calls blocks (only whitespace between) both collected."""
         tool1 = json.dumps(
             {"tool_calls": [{"name": "Bash", "arguments": {"command": "ls"}}]}
@@ -363,7 +265,7 @@ class TestEarlyStopOnToolCalls:
             {"type": "stream_event", "event": {"type": "content_block_stop"}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert m._stopped_for_tool_calls is True
         assert len(function_calls) == 2
@@ -372,7 +274,7 @@ class TestEarlyStopOnToolCalls:
         assert "go_to_url" in names
         assert "Done." not in content
 
-    def test_consecutive_blocks_without_trailing_text(self) -> None:
+    def test_consecutive_blocks_without_trailing_text(self, fake_claude: Path) -> None:
         """Consecutive blocks followed by content_block_stop (no trailing text)."""
         tool1 = json.dumps(
             {"tool_calls": [{"name": "Bash", "arguments": {"command": "ls"}}]}
@@ -394,14 +296,14 @@ class TestEarlyStopOnToolCalls:
              "usage": {"input_tokens": 10, "output_tokens": 20}},
         ]
 
-        function_calls, content, m = _run_with_events(events)
+        function_calls, content, _, m = run_tool_turn(fake_claude, events)
 
         assert len(function_calls) == 2
         names = {fc["name"] for fc in function_calls}
         assert "Bash" in names
         assert "go_to_url" in names
 
-    def test_usage_captured_after_early_stop(self) -> None:
+    def test_usage_captured_after_early_stop(self, fake_claude: Path) -> None:
         """After early stop for tool_calls, usage aggregated from the
         per-message ``message_delta`` events is captured so cost is not
         reported as $0.  The queued ``result`` event must NOT be consumed:
@@ -434,7 +336,7 @@ class TestEarlyStopOnToolCalls:
                        "cache_read_input_tokens": 0}},
         ]
 
-        function_calls, content, response, m = _run_with_events_and_response(events)
+        function_calls, content, response, m = run_tool_turn(fake_claude, events)
 
         assert m._stopped_for_tool_calls is True
         assert len(function_calls) == 1
@@ -443,7 +345,7 @@ class TestEarlyStopOnToolCalls:
         assert usage.get("input_tokens") == 1234
         assert usage.get("output_tokens") == 56
 
-    def test_usage_captured_with_simulated_agentic_loop(self) -> None:
+    def test_usage_captured_with_simulated_agentic_loop(self, fake_claude: Path) -> None:
         """Same as test_simulated_agentic_loop_halted but usage arrives via
         message_delta events (summed across messages) before the stop."""
         first_tool = json.dumps(
@@ -495,7 +397,7 @@ class TestEarlyStopOnToolCalls:
                                           "ephemeral_1h_input_tokens": 0}}},
         ]
 
-        function_calls, content, response, m = _run_with_events_and_response(events)
+        function_calls, content, response, m = run_tool_turn(fake_claude, events)
 
         assert m._stopped_for_tool_calls is True
         assert len(function_calls) == 1

@@ -18,14 +18,18 @@ What the Chrome itself says is read from its own HTTP endpoint (the
 titles of its tabs) and from its DevTools endpoint (whether a client is
 attached to a tab), never from the code under test.
 
-Every branch of the code these tests are for is reached by them or by
-the modules that were there before (the service's own tabs, a tool
-that is not attached); none needed a test double.
+Every branch of the code these tests are for that a real endpoint
+reaches is reached by them or by the modules that were there before
+(the service's own tabs, a tool that is not attached), without a test
+double; the few that none reaches are named where they would be tested
+(``test_a_service_that_is_no_devtools_is_let_go_of``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import functools
+import gc
 import http.server
 import io
 import json
@@ -41,51 +45,57 @@ import sys
 import threading
 import time
 import urllib.request
+import warnings
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
+import psutil
 import pytest
 from PIL import Image
-from playwright.sync_api import sync_playwright
+from playwright._impl._driver import compute_driver_executable
+from playwright.sync_api import Error as PlaywrightError
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 from websockets.sync.server import ServerConnection, serve
 
 from kiss.agents.sorcar import tab_mirror, web_stealth, web_use_tool
+from kiss.agents.sorcar.chrome_bridge import _release_server
 from kiss.agents.sorcar.tab_mirror import MirrorError, TabGoneError
 from kiss.agents.sorcar.web_use_tool import WebUseTool, _DevToolsTab
 from kiss.core.processes import kill_process_tree, popen_process_group
 from kiss.core.tool_interrupt import ToolCallInterrupted
+from kiss.server.browser_mirror import MirroredTab
 from kiss.server.browser_tab import BrowserTabService
 from kiss.server.frame_flow import MAX_IN_FLIGHT
 from kiss.server.server import AgentServer
 from kiss.server.standalone_app import playwright_chromium
-from kiss.tests.agents.sorcar.test_web_use_tool_attach_stop_wave2 import _stop_once
+from kiss.tests.conftest import refused_port
+from kiss.tests.server.bounded_playwright import BoundedPlaywright, driver_of, leftovers
 from kiss.tests.server.frame_picture import picture
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses, logged, stop_once
 from kiss.tests.server.test_browser_tab_service import (
     ConnPrinter,
     _browser_pid,
     _click,
     _events,
+    _resume,
+    _stop,
     _Viewer,
     _wait,
 )
 from kiss.tests.test_standalone_app_hangs import _trickle
 
-pytestmark = pytest.mark.skipif(
-    not (Path.home() / ".cache" / "ms-playwright").is_dir(),
-    reason="Playwright browsers not installed",
-)
-
 _MEDIA = Path(__file__).resolve().parents[2] / "webapp" / "media"
 
 # The page of the user's Chrome that is mirrored: a field that puts what
 # is typed into the title, a red square, a blue button that says when it
-# was pressed, and a link that opens another tab.
+# was pressed, and a link that opens another tab.  The link is black: the
+# square and the button are found in a picture by their colour, and a
+# pixel that a glyph of a blue link fills (a Mac's font has one) is the
+# button's blue.
 _BOARD = (
     "<title>Board</title><body style='margin:0;background:#fff'>"
     "<input style='position:fixed;left:40px;top:40px;width:200px;height:30px'"
@@ -94,7 +104,8 @@ _BOARD = (
     "background:#f00'></div>"
     "<button style='position:fixed;left:600px;top:300px;width:120px;height:60px;border:0;"
     "background:#00f' onclick=\"document.title = 'pressed'\"></button>"
-    "<a href='/popup' target='_blank' style='position:fixed;left:40px;top:400px'>Open popup</a>"
+    "<a href='/popup' target='_blank' style='position:fixed;left:40px;top:400px;color:#000'>"
+    "Open popup</a>"
     "</body>"
 )
 # A page larger than its window both ways, whose title is how far it is scrolled.
@@ -103,12 +114,13 @@ _WIDE = (
     "<script>addEventListener('scroll', () => { document.title = scrollX + ',' + scrollY; });"
     "</script></body>"
 )
-# A page that a press keeps busy for three seconds, having said that the press came
-# (the site's ``hits`` has ``/pressed`` then): its Chrome answers the press when it is done.
+# A page that a press keeps busy until the test lets the site answer its ``/pressed``
+# (``_Site.answer``; the site's ``hits`` has ``/pressed`` then): its Chrome answers the
+# press when it is done.
 _SLOW = (
     "<title>Slow</title><body style='margin:0;height:100vh' onmousedown=\""
     "const said = new XMLHttpRequest(); said.open('GET', '/pressed', false); said.send();"
-    "const end = Date.now() + 3000; while (Date.now() < end) {} document.title = 'Woke'\">"
+    "document.title = 'Woke'\">"
     "</body>"
 )
 _PAGES = {
@@ -151,9 +163,12 @@ class _Site(http.server.BaseHTTPRequestHandler):
     """
 
     hits: list[str] = []
+    answer = threading.Event()  # set: a ``/pressed`` is answered (the ``site`` fixture's own)
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         self.hits.append(self.path)
+        if self.path == "/pressed":
+            self.answer.wait(60)
         moved = re.fullmatch(r"/moved/(\d+)(/.*)", self.path)
         body = _PAGES.get(self.path, "<title>missing</title>").encode()
         self.send_response(302 if moved else 404 if self.path.startswith("/gone/") else 200)
@@ -168,10 +183,31 @@ class _Site(http.server.BaseHTTPRequestHandler):
         return
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def _stepping_history(session: _DevToolsTab, args: dict[str, Any]) -> bool:
+    """Whether *session* is asked for its history by a Back or Forward: a *matching* of Pause.
+
+    Of the mirror's ``_step_history``, not of the report of its state,
+    which asks the same question after every page event.
+    """
+    if args["self"] is not session or args["method"] != "Page.getNavigationHistory":
+        return False
+    frame: Any = sys._getframe()
+    while frame is not None and frame.f_code is not MirroredTab._step_history.__code__:
+        frame = frame.f_back
+    return frame is not None
+
+
+def _handing_over(
+    session: _DevToolsTab, url: str, called: threading.Event, args: dict[str, Any]
+) -> bool:
+    """Note *session*'s ``Page.navigate`` to *url* handed to its mirror's thread; never pause.
+
+    A *matching* of :class:`Pause` on ``ThreadPoolExecutor.submit``, bound
+    with ``partial``: what ``MirroredTab.call`` queues for the tab's thread.
+    """
+    if args["args"] == (session.send, "Page.navigate", {"url": url}):
+        called.set()
+    return False
 
 
 def _ask(endpoint: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -193,10 +229,7 @@ class _UserChrome:
     """
 
     def __init__(self, profile: Path, first_url: str, display: str = "") -> None:
-        # Asked on a thread of its own: the lookup may start a sync
-        # Playwright, which must not share a thread with a tool's.
-        with ThreadPoolExecutor(1) as pool:
-            executable = pool.submit(playwright_chromium).result(timeout=120)
+        executable = playwright_chromium()
         if executable is None:
             pytest.skip("Playwright's Chromium is not installed")
         self._profile = profile
@@ -226,11 +259,13 @@ class _UserChrome:
             )
         try:
             _wait(self._answers, "the user's Chrome to start")
-        except AssertionError as late:
-            # Nobody has this Chrome to stop it yet: it is not left behind, and one that
-            # died is told from one that is slow.
+        except BaseException as late:
+            # Nobody has this Chrome to stop it yet: it is not left behind, whatever ended
+            # the wait, and one that died is told from one that is slow.
             status = self.proc.poll()
             self.stop()
+            if not isinstance(late, AssertionError):
+                raise
             state = "still running" if status is None else f"exited with status {status}"
             last = said.read_text(errors="replace")[-2000:]
             raise AssertionError(f"{late} (its process was {state}); it said:\n{last}") from None
@@ -294,14 +329,45 @@ class _UserChrome:
             kill_process_tree(self.proc)
             self.proc.wait(timeout=30)
 
+    @contextmanager
+    def stopped(self) -> Iterator[None]:
+        """Stop the browser; its address refuses every connect while the context is open.
+
+        The released port is bound again at once by the local end of an
+        established loopback connection (what ``refused_port`` does with
+        a port of its own), so no other test can serve on ``url`` while
+        a probe asks it.  A port another process took first is detected
+        by the failed bind and skips the test: its probes would reach a
+        stranger.
+        """
+        self.stop()
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as anchor,
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder,
+        ):
+            anchor.bind(("127.0.0.1", 0))
+            anchor.listen(1)
+            # The browser's closed connections may leave TIME_WAIT entries on the port.
+            holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                holder.bind(("127.0.0.1", self._port))
+            except OSError as exc:
+                pytest.skip(f"port {self._port} was taken once the browser exited: {exc}")
+            # Cleared once bound: a listener with SO_REUSEADDR could share the port otherwise.
+            holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+            holder.connect(anchor.getsockname())
+            yield
+
 
 @pytest.fixture
 def site() -> Iterator[str]:
     _Site.hits.clear()
+    _Site.answer = threading.Event()
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Site)
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    _Site.answer.set()  # a press the test held is let go whatever happened
     httpd.shutdown()
     httpd.server_close()
 
@@ -340,23 +406,30 @@ def display() -> Iterator[str]:
     if shutil.which("Xvfb") is None:
         pytest.skip("Xvfb is not installed")
     read, write = os.pipe()
-    xvfb = subprocess.Popen(
-        ["Xvfb", "-displayfd", str(write), "-screen", "0", "1400x900x24", "-nolisten", "tcp"],
-        pass_fds=[write],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    os.close(write)
-    # Written once the display is up: the number, and then the end of its line.  The line
-    # is read whole: an Xvfb whose pipe is closed between the two dies of it ("Cannot write
-    # display number"), and the Chrome meant for it finds no display, or that of the next
-    # Xvfb to take the number, which is gone when the test it belongs to ends.
-    with os.fdopen(read) as said:
-        number = said.readline().strip()
-    assert number, "Xvfb did not start"
-    yield f":{number}"
-    xvfb.terminate()
-    xvfb.wait(timeout=30)
+    try:
+        xvfb = popen_process_group(
+            ["Xvfb", "-displayfd", str(write), "-screen", "0", "1400x900x24", "-nolisten", "tcp"],
+            pass_fds=[write],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except BaseException:
+        os.close(read)
+        raise
+    finally:
+        os.close(write)
+    # Written once the display is up: the number, and then the end of its line, read whole
+    # under a deadline: an Xvfb whose pipe is closed between the two dies of it ("Cannot
+    # write display number"), and the Chrome meant for it finds no display, or that of the
+    # next Xvfb to take the number, which is gone when the test it belongs to ends.
+    try:
+        number = web_stealth._read_display_number(read, xvfb, threading.Event())
+        assert number, "Xvfb did not start"
+        yield number
+    finally:
+        os.close(read)
+        kill_process_tree(xvfb)
+        xvfb.wait(timeout=30)
 
 
 def _opened(printer: ConnPrinter, count: int = 1) -> dict[str, Any]:
@@ -399,7 +472,8 @@ def _frame_of(viewer: _Viewer, since: int, page: tuple[int, int], wide: int) -> 
     """
 
     def found() -> dict[str, Any] | None:
-        for frame in reversed(viewer.frames()[since:]):
+        newest_first: Iterator[dict[str, Any]] = reversed(viewer.frames()[since:])
+        for frame in newest_first:
             width, height = picture(frame).size
             proportional = abs(height * page[0] - width * page[1]) <= page[0]
             if (frame["width"], frame["height"]) == page and width == wide and proportional:
@@ -481,7 +555,8 @@ def test_an_attached_tab_is_announced_once_and_streamed_only_while_watched(
     server, printer = daemon
     board = chrome.target("Board")
     size = chrome.evaluate(board, _SIZE_JS)
-    page = (1000, int(size.split(",")[1]))
+    # The page's own width: a window with a frame (Windows) leaves it less than its 1000.
+    page = (int(size.split(",")[0]), int(size.split(",")[1]))
     assert tool.attach_to_chrome(chrome.url).startswith("Page: Board\n")
     assert _opened(printer) == {
         "type": "openBrowserTab",
@@ -704,7 +779,8 @@ def test_a_session_is_attached_only_while_somebody_watches_and_let_go_at_shutdow
     server, printer = daemon
     service = server.browser_tabs
     board = chrome.target("Board")
-    page = (1000, int(chrome.evaluate(board, "innerHeight")))
+    size = chrome.evaluate(board, _PAGE_SIZE_JS)
+    page = (int(size.split(",")[0]), int(size.split(",")[1]))
     session = _DevToolsTab(chrome.url, board)
     tab_mirror.mirror("board", session, site + "/board", "Board")
     assert _tabs_shown(server, printer) == ["browser__1"]
@@ -820,7 +896,8 @@ def test_a_tab_let_go_keeps_the_address_its_tool_gives_when_its_page_answers_lat
     viewer.show(500, 400)
     _wait(viewer.frames, "a frame")
     asked = Pause(
-        _DevToolsTab.send.__code__, lambda args: args["method"] == "Page.getNavigationHistory"
+        _DevToolsTab.send.__code__,
+        lambda args: args["self"] is session and args["method"] == "Page.getNavigationHistory",
     )
     with asked:
         _navigate(server, "browser__1", "reload")
@@ -857,12 +934,12 @@ def test_a_viewer_that_is_gone_is_forgotten_by_a_mirror_though_the_daemons_brows
     mirrored.show(500, 400)
     _wait(lambda: chrome.attached(board), "the session to be attached")
     browser = _browser_pid(tmp_path / "profile")
-    os.kill(browser, signal.SIGSTOP)
+    _stop(browser)
     try:
         service.viewer_gone("c1")
         _wait(lambda: not chrome.attached(board), "the session to be let go")
     finally:
-        os.kill(browser, signal.SIGCONT)
+        _resume(browser)
 
 
 def test_the_viewers_address_bar_wheel_and_finger_act_on_the_mirrored_tab(
@@ -873,7 +950,8 @@ def test_the_viewers_address_bar_wheel_and_finger_act_on_the_mirrored_tab(
     scroll; an address that cannot be loaded is an error in the tab."""
     server, printer = daemon
     board = chrome.target("Board")
-    server.browser_tabs.mirror("board", _DevToolsTab(chrome.url, board), site + "/board", "Board")
+    session = _DevToolsTab(chrome.url, board)
+    server.browser_tabs.mirror("board", session, site + "/board", "Board")
     viewer = _Viewer(server, printer, _opened(printer)["tab_id"], "c1")
     viewer.show(500, 400)
     _wait(viewer.frames, "a frame")
@@ -898,12 +976,34 @@ def test_the_viewers_address_bar_wheel_and_finger_act_on_the_mirrored_tab(
     _navigate(server, "browser__1", "back")
     _navigate(server, "browser__1", "forward")
     _state(printer, "browser__1", states, url=site + "/wide", canGoBack=True, canGoForward=False)
+    # A Back, then a Go asked while the tab's thread is still busy: the Go is done last.
+    # The Back used to look its entry up, let the Go run, and then go to that entry.
+    history = Pause(_DevToolsTab.send.__code__, functools.partial(_stepping_history, session))
+    go_queued = threading.Event()
+    noted_go = Pause(
+        ThreadPoolExecutor.submit.__code__,
+        functools.partial(_handing_over, session, site + "/next", go_queued),
+    )
+    with Pauses(history, noted_go):
+        _navigate(server, "browser__1", "back")
+        assert history.paused.wait(30)
+        _navigate(server, "browser__1", "go", site + "/next")
+        # The Go is queued for the tab's thread while the Back still holds it.
+        assert go_queued.wait(30), "the Go never reached the tab's thread"
+    _wait(lambda: chrome.titles() == ["Next"], "the page asked for last")
+    _input(server, "browser__1", kind="touch", id=9, x=100, y=100)
+    _wait(lambda: _events(printer, "browserTouch", id=9), "the commands before to be done")
+    time.sleep(0.5)
+    assert chrome.titles() == ["Next"]
+    _navigate(server, "browser__1", "go", site + "/wide")
+    _wait(lambda: chrome.titles() == ["0,0"], "the wide page again")
     loads = _Site.hits.count("/wide")
     _navigate(server, "browser__1", "reload")
     _wait(lambda: _Site.hits.count("/wide") == loads + 1, "the page to be loaded again")
     assert not _events(printer, "browserError")
-    _navigate(server, "browser__1", "go", f"http://127.0.0.1:{_free_port()}/")
-    refused = _wait(lambda: _events(printer, "browserError", tab_id="browser__1"), "the error")
+    with refused_port() as port:
+        _navigate(server, "browser__1", "go", f"http://127.0.0.1:{port}/")
+        refused = _wait(lambda: _events(printer, "browserError", tab_id="browser__1"), "the error")
     assert "ERR_CONNECTION_REFUSED" in refused[0]["text"]
 
     # The viewer leaves while the page it asked for is on its way (both are asked before
@@ -946,9 +1046,12 @@ def test_a_tab_in_the_background_of_its_chrome_window_is_still_streamed(
         viewer.show(500, 400)
         _frame_of(viewer, 0, page, 500)
         user_chrome.evaluate(board, "document.body.style.background = '#0f0'")
-        _wait(lambda: _is_green(viewer.frames()[-1]), "a picture of the page as it is now")
-        seen = len(viewer.frames())
-        time.sleep(1.5)  # some five pictures drawn
+        draws: list[dict[str, Any]] = []
+        with Pause(MirroredTab._draw.__code__, functools.partial(logged, draws)):
+            _wait(lambda: _is_green(viewer.frames()[-1]), "a picture of the page as it is now")
+            seen = len(viewer.frames())
+            drawn = len(draws)
+            _wait(lambda: len(draws) >= drawn + 4, "the page at rest to be drawn again")
         assert len(viewer.frames()) == seen
         assert user_chrome.evaluate(board, "document.visibilityState") == "hidden"
         assert user_chrome.evaluate(board, _PAGE_SIZE_JS) == size
@@ -971,6 +1074,9 @@ def test_a_viewer_that_does_not_acknowledge_its_frames_is_sent_no_backlog(
     silent = {"type": "browserViewport", "tab_id": "browser__1", "connId": "c2"}
     server._handle_command({**silent, "width": 500, "height": 400})
     _wait(lambda: _events(printer, "browserFrame", connId="c2"), "the picture of a page at rest")
+    # It acknowledges that one, and no frame after: a viewer that has acknowledged is
+    # owed no grace (a viewer that never has is sent more after ``ACK_GRACE``).
+    server._handle_command({"type": "browserFrameAck", "tab_id": "browser__1", "connId": "c2"})
     seen = len(quick.frames())
     chrome.evaluate(
         board,
@@ -978,7 +1084,7 @@ def test_a_viewer_that_does_not_acknowledge_its_frames_is_sent_no_backlog(
         " document.body.style.background === 'red' ? 'blue' : 'red'; }, 40)",
     )
     _wait(lambda: len(quick.frames()) >= seen + 8, "frames for the viewer that acknowledges")
-    assert len(_events(printer, "browserFrame", connId="c2")) == MAX_IN_FLIGHT
+    assert len(_events(printer, "browserFrame", connId="c2")) == 1 + MAX_IN_FLIGHT
 
 
 def test_a_tab_that_ends_while_its_session_is_being_attached_shows_nothing_more(
@@ -1057,9 +1163,51 @@ def test_a_tab_closed_behind_a_press_under_way_is_let_go_after_a_shutdown_too(
     _closed(printer, "browser__1")
     server.browser_tabs.shutdown()
     assert chrome.attached(slow)  # the press is still under way
+    _Site.answer.set()
     _wait(lambda: "Woke" in chrome.titles(), "the page to be done with the press")
     _wait(lambda: not chrome.attached(slow), "the session to be let go", 10)
     _wait(lambda: not _mirror_threads() + _session_threads(), "the mirror's threads to end", 10)
+
+
+def test_a_tab_hidden_behind_presses_its_page_is_slow_to_answer_is_let_go_soon(
+    daemon: tuple[AgentServer, ConnPrinter], chrome: _UserChrome, site: str
+) -> None:
+    """The presses not yet made when the viewer hides the tab are dropped after a while.
+
+    The first press keeps the page busy until the time of the others is
+    up, and the others are never made.  The detach used
+    to wait behind every press asked for, however many the viewer made.
+    """
+    server, printer = daemon
+    slow = chrome.open_tab(site + "/slow", "Slow")
+    tab_mirror.mirror("slow", _DevToolsTab(chrome.url, slow), site + "/slow", "Slow")
+    viewer = _Viewer(server, printer, _opened(printer)["tab_id"], "c1")
+    viewer.show(500, 400)
+    _wait(viewer.frames, "a frame")
+    pressed = _Site.hits.count("/pressed")
+    for _ in range(4):
+        _click(server, "browser__1", 100, 100)
+    _wait(lambda: _Site.hits.count("/pressed") == pressed + 1, "the first press to reach the page")
+    # A resize right before the hide: its screencast restart waits behind the
+    # presses with the lock the hide's let-go takes.
+    viewer.show(501, 400)
+    # The viewer comes back while the session is being let go: the restart
+    # dropped for being late is no refusal to tell it of.
+    with Pause(_DevToolsTab.detach.__code__, lambda local: True) as detaching:
+        viewer.hide()
+        mirror = server.browser_tabs._mirrors["browser__1"]
+        _wait(
+            lambda: mirror._drain_by is not None and time.monotonic() > mirror._drain_by,
+            "the time of the presses not yet made to be up",
+        )
+        _Site.answer.set()  # the first press is done only now
+        assert detaching.paused.wait(8), "the session was not let go soon"
+        viewer.show(500, 400)
+        _wait(lambda: "c1" in mirror._viewers, "the return")
+    assert _Site.hits.count("/pressed") == pressed + 1
+    shown = len(viewer.frames())
+    _wait(lambda: len(viewer.frames()) > shown, "a frame after the return", 20)
+    assert not _events(printer, "browserError")
 
 
 def test_the_tabs_go_to_the_service_registered_last_until_it_is_unregistered(
@@ -1152,11 +1300,11 @@ def test_the_devtools_session_of_a_tab_by_itself(
     monkeypatch.setattr(web_use_tool, "_DEVTOOLS_TAB_TIMEOUT_SECS", 1.0)
     with pytest.raises(MirrorError, match="did not answer Runtime.evaluate"):
         other.send("Runtime.evaluate", {"expression": "while (true) {}"})
-    chrome.stop()
-    _wait(lambda: ended[1:], "the report of the lost connection")
-    assert ended[1:] == ["The connection to the browser was lost."]
-    with pytest.raises(MirrorError, match="cannot be reached") as unreachable:
-        _DevToolsTab(chrome.url, board).attach(lambda method, _params: None, ended.append)
+    with chrome.stopped():
+        _wait(lambda: ended[1:], "the report of the lost connection")
+        assert ended[1:] == ["The connection to the browser was lost."]
+        with pytest.raises(MirrorError, match="cannot be reached") as unreachable:
+            _DevToolsTab(chrome.url, board).attach(lambda method, _params: None, ended.append)
     assert not isinstance(unreachable.value, TabGoneError)  # the Chrome may be back; its tab is not
 
 
@@ -1174,10 +1322,10 @@ def test_a_chrome_that_is_gone_takes_its_browser_tabs_along(
     viewer = _Viewer(server, printer, "browser__1", "c1")
     viewer.show(500, 400)
     _wait(viewer.frames, "a frame")
-    chrome.stop()
-    _closed(printer, "browser__1")
-    assert not _events(printer, "closeBrowserTab", tab_id="browser__2")
-    assert tool.attach_to_chrome(chrome.url).startswith("Error attaching to Chrome at ")
+    with chrome.stopped():
+        _closed(printer, "browser__1")
+        assert not _events(printer, "closeBrowserTab", tab_id="browser__2")
+        assert tool.attach_to_chrome(chrome.url).startswith("Error attaching to Chrome at ")
     _closed(printer, "browser__2")
     assert _tabs_shown(server, printer) == []
 
@@ -1207,15 +1355,17 @@ def _carry(
     printer: ConnPrinter,
     done: Callable[[], Any],
     what: str,
-) -> list[dict[str, Any]]:
+    fed: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
     """Be the connection between the page's *view* and the daemon until *done*.
 
     The view's messages go to the daemon as its connection "c1" would
-    send them, the daemon's frames for it go to the view (acknowledged,
-    as the page does).  Returns the messages the view sent.
+    send them, the daemon's frames for it after the *fed* first go to the
+    view (each once, acknowledged, as the page does).  Returns the
+    messages the view sent and the number of frames fed so far, the
+    *fed* of the next call.
     """
     sent: list[dict[str, Any]] = []
-    fed = 0
     deadline = time.monotonic() + 60
     while True:
         for message in view.evaluate("window.sent.splice(0)"):
@@ -1229,11 +1379,285 @@ def _carry(
             view.evaluate("frame => window.view.frame(frame)", frame)
         fed = len(frames)
         if done():
-            return sent
+            return sent, fed
         assert time.monotonic() < deadline, f"timed out waiting for {what}"
         time.sleep(0.05)
 
 
+# The drivers Playwright is given in place of its ``node``, as the body of a shell script:
+# one that says nothing, and one that is Playwright's own until that ends, and then lives on.
+# The other two end, and leave their output to an heir: at once, and after Playwright's own.
+_SILENT = "sleep 600\n"
+_UNENDING = '"{node}" "$@"\nsleep 600\n'
+_HEIR_AT_START = "sleep 600 &\n"
+_HEIR_AT_END = '"{node}" "$@"\nsleep 600 &\n'
+
+
+def _stand_in_driver(script: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have Playwright start the shell *script*, a real process, in place of its ``node``."""
+    stand_in = tmp_path / "node"
+    stand_in.write_text("#!/bin/sh\n" + script.format(node=compute_driver_executable()[0]))
+    stand_in.chmod(0o755)
+    monkeypatch.setenv("PLAYWRIGHT_NODEJS_PATH", str(stand_in))
+
+
+def _driver_tree(owner: BoundedPlaywright) -> list[psutil.Process]:
+    """The driver of *owner* and the processes under it; none before it has a driver."""
+    driver = driver_of(owner.manager)
+    if driver is not None:
+        with suppress(psutil.NoSuchProcess):
+            root = psutil.Process(driver.pid)
+            return [root, *root.children(recursive=True)]
+    return []
+
+
+class _Cut(BaseException):
+    """What a signal raises in the main thread, as the timeout of a test does."""
+
+
+def _cut(_signal: int, _frame: Any) -> None:
+    raise _Cut
+
+
+def _signal_once_asleep(owner: BoundedPlaywright, tree: list[psutil.Process], main: int) -> None:
+    """Signal the thread *main* once the driver of *owner* is at its ``sleep``.
+
+    The driver's processes are put in *tree*.  Without a ``sleep``
+    within 30 seconds the signal is sent all the same, and *tree*
+    stays empty: the thread waits no longer.
+    """
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        found = _driver_tree(owner)
+        with suppress(psutil.NoSuchProcess):
+            if any(proc.name() == "sleep" for proc in found):
+                tree.extend(found)
+                break
+        time.sleep(0.01)
+    signal.pthread_kill(main, signal.SIGUSR1)
+
+
+@contextmanager
+def _cut_once_asleep(owner: BoundedPlaywright, tree: list[psutil.Process]) -> Iterator[None]:
+    """Raise ``_Cut`` in the block once the driver of *owner* is at its ``sleep``.
+
+    Cut as the timeout of a test cuts a wait: by what a signal raises
+    in the main thread.  The driver's processes are put in *tree*.
+    """
+    cutter = threading.Thread(
+        target=_signal_once_asleep, args=(owner, tree, threading.get_ident()), daemon=True
+    )
+    handler = signal.signal(signal.SIGUSR1, _cut)
+    try:
+        cutter.start()
+        yield
+    finally:
+        cutter.join(60)
+        signal.signal(signal.SIGUSR1, handler)
+
+
+def _assert_nothing_left(owner: BoundedPlaywright, tree: list[psutil.Process]) -> None:
+    """Fail unless the session of *owner* is all gone, the processes *tree* it had included."""
+    assert tree, "the driver was never seen"
+    assert leftovers(owner.manager) == []
+    _, alive = psutil.wait_procs(tree, timeout=10)
+    assert alive == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a script as the driver, cut by a signal")
+def test_a_playwright_driver_that_stays_silent_does_not_outlive_its_cut_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver that starts and says nothing: the wait for it is cut, and nothing of it is left.
+
+    Neither the driver and what it started, nor Playwright's event
+    loop, a task of it, or a pipe to the driver.  The driver is a real
+    process that Playwright starts in place of its ``node``.
+    """
+    _stand_in_driver(_SILENT, tmp_path, monkeypatch)
+    owner = BoundedPlaywright()
+    tree: list[psutil.Process] = []
+    with pytest.raises(_Cut), _cut_once_asleep(owner, tree), owner:
+        pytest.fail("a driver that says nothing started Playwright")
+    _assert_nothing_left(owner, tree)
+
+
+def _signal_as_it_starts(owner: BoundedPlaywright, after: float, main: int) -> None:
+    """Signal the thread *main*, *after* seconds from when *owner* sets out to start its driver."""
+    deadline = time.monotonic() + 30
+    while not hasattr(owner.manager, "_connection") and time.monotonic() < deadline:
+        time.sleep(0.0002)
+    time.sleep(after)
+    signal.pthread_kill(main, signal.SIGUSR1)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a script as the driver, cut by a signal")
+@pytest.mark.parametrize("after", [0.0, 0.001, 0.002, 0.003, 0.004])
+def test_a_playwright_start_cut_as_its_driver_is_started_leaves_nothing(
+    after: float, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start cut before its driver is there, or as asyncio starts it: nothing of it is left.
+
+    No process, and nothing Python warns about when it collects it:
+    what a signal raises right then would leave the half-made
+    transport of the process, which nobody has a name for.
+    """
+    _stand_in_driver(_SILENT, tmp_path, monkeypatch)
+    gc.collect()  # what earlier tests left is not this start's
+    owner = BoundedPlaywright()
+    cutter = threading.Thread(
+        target=_signal_as_it_starts, args=(owner, after, threading.get_ident()), daemon=True
+    )
+    handler = signal.signal(signal.SIGUSR1, _cut)
+    try:
+        cutter.start()
+        with pytest.raises(_Cut), owner:
+            pytest.fail("a driver that says nothing started Playwright")
+    finally:
+        cutter.join(60)
+        signal.signal(signal.SIGUSR1, handler)
+    assert leftovers(owner.manager) == []
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        del owner
+        gc.collect()
+    assert [str(warning.message) for warning in caught] == []
+    children = psutil.Process().children(recursive=True)
+    assert [child for child in children if str(tmp_path) in " ".join(child.cmdline())] == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a script as the driver, cut by a signal")
+def test_a_playwright_driver_that_does_not_end_does_not_outlive_its_cut_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver that lives on after Playwright let go of it: that wait is cut, nothing is left."""
+    _stand_in_driver(_UNENDING, tmp_path, monkeypatch)
+    owner = BoundedPlaywright()
+    tree: list[psutil.Process] = []
+    with pytest.raises(_Cut), _cut_once_asleep(owner, tree), owner as playwright:
+        assert playwright.chromium.name == "chromium"
+    _assert_nothing_left(owner, tree)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a script as the driver")
+def test_a_playwright_driver_that_stays_silent_is_given_up_on_at_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The start has a deadline of its own: the silent driver is killed at it, nothing is left."""
+    _stand_in_driver(_SILENT, tmp_path, monkeypatch)
+    owner = BoundedPlaywright(seconds=1)
+    with pytest.raises(TimeoutError, match="took over 1 s to start"), owner:
+        pytest.fail("a driver that says nothing started Playwright")
+    assert leftovers(owner.manager) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a script as the driver")
+def test_a_playwright_driver_that_does_not_end_is_killed_at_the_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The end has a deadline too: the driver that lives on is killed at it, nothing is left."""
+    _stand_in_driver(_UNENDING, tmp_path, monkeypatch)
+    owner = BoundedPlaywright()
+    tree: list[psutil.Process] = []
+    with pytest.raises(TimeoutError, match="took over 1 s to end"), owner as playwright:
+        assert playwright.chromium.name == "chromium"
+        tree.extend(_driver_tree(owner))
+        owner.seconds = 1
+    _assert_nothing_left(owner, tree)
+
+
+def _assert_no_heir_left(owner: BoundedPlaywright, tmp_path: Path) -> None:
+    """Fail unless the session of *owner* is all gone, with what the stand-in driver started.
+
+    Whoever its parent is by now: each such process was started with
+    the driver's environment, which names the stand-in in *tmp_path*.
+    """
+    assert leftovers(owner.manager) == []
+    stand_in = str(tmp_path / "node")
+    started = [
+        proc
+        for proc in psutil.process_iter(["environ"])
+        if (proc.info["environ"] or {}).get("PLAYWRIGHT_NODEJS_PATH") == stand_in
+    ]
+    _, alive = psutil.wait_procs(started, timeout=10)
+    assert alive == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="who holds a pipe is read from /proc")
+@pytest.mark.timeout(240)  # an heir that is not killed holds the start for its 600 seconds
+def test_a_playwright_driver_that_ended_does_not_hold_the_start_through_its_heir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver that ended at once, its output left to what it started: the deadline holds.
+
+    Playwright reads the output to its end, which the heir keeps from
+    coming, and the heir is under no driver any more.  It is killed
+    all the same, and nothing is left.
+    """
+    _stand_in_driver(_HEIR_AT_START, tmp_path, monkeypatch)
+    owner = BoundedPlaywright(seconds=1)
+    with pytest.raises(TimeoutError, match="took over 1 s to start"), owner:
+        pytest.fail("a driver that says nothing started Playwright")
+    _assert_no_heir_left(owner, tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="who holds a pipe is read from /proc")
+@pytest.mark.timeout(240)  # an heir that is not killed holds the end for its 600 seconds
+def test_a_playwright_driver_that_ended_does_not_hold_the_end_through_its_heir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same at the end: the driver ends as Playwright lets go of it, and leaves an heir."""
+    _stand_in_driver(_HEIR_AT_END, tmp_path, monkeypatch)
+    owner = BoundedPlaywright()
+    with pytest.raises(TimeoutError, match="took over 1 s to end"), owner as playwright:
+        assert playwright.chromium.name == "chromium"
+        owner.seconds = 1
+    _assert_no_heir_left(owner, tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a driver stopped by a signal")
+@pytest.mark.timeout(240)  # a stopped driver that is not killed never answers
+def test_a_playwright_driver_that_stops_answering_is_killed_at_the_deadline_of_its_use() -> None:
+    """The use of a session has a deadline too: a driver stopped in the midst of a call is killed.
+
+    The call fails then, leaving says why, and nothing is left.
+    """
+    owner = BoundedPlaywright(use=2)
+    tree: list[psutil.Process] = []
+    with pytest.raises(TimeoutError, match="was used for over 2 s"), owner as playwright:
+        tree.extend(_driver_tree(owner))
+        tree[0].suspend()
+        playwright.chromium.launch()
+        pytest.fail("a stopped driver answered")
+    _assert_nothing_left(owner, tree)
+
+
+def test_a_playwright_driver_that_cannot_be_started_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No driver to start: Playwright's error comes through, and its event loop is closed."""
+    monkeypatch.setenv("PLAYWRIGHT_NODEJS_PATH", str(tmp_path / "missing"))
+    owner = BoundedPlaywright()
+    with pytest.raises(FileNotFoundError), owner:
+        pytest.fail("Playwright started without a driver")
+    assert leftovers(owner.manager) == []
+
+
+async def _enter(owner: BoundedPlaywright) -> None:
+    """Enter *owner* where an event loop runs, which Playwright's sync API refuses."""
+    with owner:
+        pytest.fail("Playwright's sync API started inside an event loop")
+
+
+def test_playwright_refused_where_an_event_loop_runs_leaves_that_loop_alone() -> None:
+    """Playwright's refusal comes through, and the loop that runs is neither ended nor closed."""
+    owner = BoundedPlaywright()
+    with pytest.raises(PlaywrightError, match="inside the asyncio loop"):
+        asyncio.run(_enter(owner))
+    assert leftovers(owner.manager) == []
+
+
+@pytest.mark.timeout(240)  # the whole test; the start and the end of Playwright have their own
 def test_the_page_shows_a_tab_of_other_proportions_undistorted_and_presses_where_it_shows(
     daemon: tuple[AgentServer, ConnPrinter], chrome: _UserChrome, site: str
 ) -> None:
@@ -1249,7 +1673,7 @@ def test_the_page_shows_a_tab_of_other_proportions_undistorted_and_presses_where
     height = int(chrome.evaluate(board, "innerHeight"))
     server.browser_tabs.mirror("board", _DevToolsTab(chrome.url, board), site + "/board", "Board")
     tab_id = _opened(printer)["tab_id"]
-    with sync_playwright() as playwright:
+    with BoundedPlaywright() as playwright:
         browser = playwright.chromium.launch()
         try:
             view = browser.new_page()
@@ -1257,7 +1681,7 @@ def test_the_page_shows_a_tab_of_other_proportions_undistorted_and_presses_where
             view.add_style_tag(path=str(_MEDIA / "main.css"))
             view.add_script_tag(path=str(_MEDIA / "browserTab.js"))
             view.evaluate(_MOUNT_VIEW_JS, tab_id)
-            sent = _carry(
+            sent, fed = _carry(
                 view, server, printer, lambda: view.evaluate(_PICTURE_SHOWN_JS), "a picture"
             )
             report = next(m for m in sent if m["type"] == "browserViewport")
@@ -1274,8 +1698,8 @@ def test_the_page_shows_a_tab_of_other_proportions_undistorted_and_presses_where
             box = screen.bounding_box()
             assert box is not None
             view.mouse.click(box["x"] + (left + right) / 2, box["y"] + (top + bottom) / 2)
-            sent = _carry(
-                view, server, printer, lambda: chrome.titles() == ["pressed"], "the press"
+            sent, _ = _carry(
+                view, server, printer, lambda: chrome.titles() == ["pressed"], "the press", fed
             )
             press = next(
                 m["event"] for m in sent
@@ -1286,38 +1710,37 @@ def test_the_page_shows_a_tab_of_other_proportions_undistorted_and_presses_where
             browser.close()
 
 
-class _TroubledBrowser:
-    """A DevTools endpoint of the test's own that answers by a script, as no browser does.
+def _echo(hung_up: threading.Event, ws: ServerConnection) -> None:
+    """Send every message of *ws* back until its peer hangs up, which sets *hung_up*.
 
-    For the answers a Chromium never gives, which a test can therefore
-    get from nothing else; every other test here asks a real one.  Its
-    Nth connection plays the Nth of *scripts*: it answers each command
-    it reads with the next message of the script, then reads on until
-    the session hangs up (``hung_up``).
+    A peer that says nothing for 30 seconds is hung up on from here and
+    *hung_up* stays unset, so that the thread of a connection never
+    waits for good for a session that does not let go.
     """
+    try:
+        while True:
+            ws.send(ws.recv(timeout=30))
+    except ConnectionClosed:
+        hung_up.set()
+    except TimeoutError:
+        ws.close()
 
-    def __init__(self, *scripts: list[dict[str, Any]]) -> None:
-        self._scripts = iter(scripts)
-        self.hung_up = threading.Semaphore(0)
-        self._server = serve(self._play, "127.0.0.1", 0, compression=None)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
-    def __enter__(self) -> str:
-        self._thread.start()
-        return f"ws://127.0.0.1:{self._server.socket.getsockname()[1]}"
+@contextmanager
+def _echo_service() -> Iterator[tuple[str, threading.Event]]:
+    """A websocket service that is no DevTools: a real one, which sends back what it is sent.
 
-    def __exit__(self, *exc: object) -> None:
-        self._server.shutdown()
-        self._thread.join(30)
-
-    def _play(self, ws: ServerConnection) -> None:
-        for answer in next(self._scripts):
-            asked = json.loads(ws.recv())
-            ws.send(json.dumps({"id": asked["id"], **answer}))
-        with suppress(ConnectionClosed):
-            for _ in ws:
-                pass
-        self.hung_up.release()
+    Yields its address and what is set once a connection to it was hung up.
+    """
+    hung_up = threading.Event()
+    server = serve(functools.partial(_echo, hung_up), "127.0.0.1", 0, compression=None)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    try:
+        thread.start()
+        yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}", hung_up
+    finally:
+        server.socket.close()  # what _release_server expects of a server
+        _release_server(server, thread)  # its wake-up channel closed too
 
 
 def _is_attach_answer(args: dict[str, Any]) -> bool:
@@ -1326,29 +1749,30 @@ def _is_attach_answer(args: dict[str, Any]) -> bool:
     return isinstance(answer, dict) and "sessionId" in (answer.get("result") or {})
 
 
-def test_a_browser_whose_answers_are_no_devtools_is_let_go_of() -> None:
-    """An answer without the tabs, or without a session's name, fails the attach and leaves nothing.
+def test_a_service_that_is_no_devtools_is_let_go_of() -> None:
+    """A websocket service that is no browser fails the attach and keeps nothing of it.
 
-    Either used to escape as a ``KeyError`` that the service does not
-    expect, with the connection open and its reader running for good,
-    and a session named ``null`` was attached as the session "None".
-    A failed start of the reader's thread is closed the same way; no
-    test reaches it, as only a process out of threads fails there.
+    What it answers the question for its tabs with (here the question
+    itself, sent back) names none: that used to escape as a ``KeyError``
+    that the service does not expect, with the connection open and its
+    reader running for good.
+
+    Not reachable with a real endpoint, and not faked here, in
+    ``_DevToolsLink.__init__``: an answer to ``Target.attachToTarget``
+    that names no session (no ``sessionId``, one that is ``null``, a
+    ``result`` that is ``null``).  It takes an endpoint that lists the
+    tab first, as only a browser does, and a browser names the session
+    of every attach it answers; such an answer fails the attach by the
+    ``except`` lines this test reaches.  Nor a failed start of the
+    reader's thread, which is closed the same way: only a process out
+    of threads fails there.
     """
-    tabs: dict[str, Any] = {"result": {"targetInfos": [{"targetId": "t"}]}}
-    unnamed: list[dict[str, Any]] = [
-        {"result": {}},
-        {"result": {"sessionId": None}},
-        {"result": None},
-    ]
-    browser = _TroubledBrowser([{"result": {}}], *([tabs, answer] for answer in unnamed))
-    with browser as endpoint:
+    with _echo_service() as (endpoint, hung_up):
         session = _DevToolsTab(endpoint, "t")
-        for _ in range(1 + len(unnamed)):
-            with pytest.raises(MirrorError, match="no DevTools"):
-                session.attach(lambda _method, _params: None, lambda _reason: None)
-            assert browser.hung_up.acquire(timeout=10), "the connection stayed open"
-            assert not _session_threads()
+        with pytest.raises(MirrorError, match="answers as no DevTools do"):
+            session.attach(lambda _method, _params: None, lambda _reason: None)
+        assert hung_up.wait(10), "the connection stayed open"
+        assert not _session_threads()
 
 
 def test_a_tab_closed_right_behind_its_attach_answer_is_reported(
@@ -1364,19 +1788,30 @@ def test_a_tab_closed_right_behind_its_attach_answer_is_reported(
     ended: list[str] = []
     following = chrome.open_tab(site + "/next", "Next")
     session = _DevToolsTab(chrome.url, following)
-    with Pause(getattr(Future, "_Future__get_result").__code__, _is_attach_answer) as taking:
-        attaching = threading.Thread(
-            target=session.attach, args=(lambda _method, _params: None, ended.append), daemon=True
-        )
-        attaching.start()
-        assert taking.paused.wait(30)
+    errors: list[BaseException] = []
+
+    def attach() -> None:
         try:
+            session.attach(lambda _method, _params: None, ended.append)
+        except BaseException as exc:  # noqa: BLE001 — asserted empty below
+            errors.append(exc)
+
+    with Pause(getattr(Future, "_Future__get_result").__code__, _is_attach_answer) as taking:
+        attaching = threading.Thread(target=attach, daemon=True)
+        try:
+            attaching.start()
+            assert taking.paused.wait(30)
             chrome.close_tab(following)
             _wait(lambda: ended, "the report of the tab's end", timeout=10)
         finally:
             taking.release()
-            attaching.join(30)
-            session.detach()
+            try:
+                if attaching.ident is not None:  # started
+                    attaching.join(30)
+                    assert not attaching.is_alive(), "the attach did not end"
+            finally:
+                session.detach()
+    assert errors == []
     assert ended == ["The tab was closed."]
     assert not _session_threads()
 
@@ -1392,21 +1827,23 @@ def test_a_command_given_up_on_is_forgotten_and_its_late_answer_ignored(
     ended: list[str] = []
     session = _DevToolsTab(chrome.url, chrome.target("Board"))
     session.attach(lambda _method, _params: None, ended.append)
-    link = session._link
-    assert link is not None
-    late = {"expression": "new Promise(done => setTimeout(done, 1500))", "awaitPromise": True}
-    with monkeypatch.context() as short:
-        short.setattr(web_use_tool, "_DEVTOOLS_TAB_TIMEOUT_SECS", 0.5)
-        for _ in range(2):
-            with pytest.raises(MirrorError, match="did not answer Runtime.evaluate"):
-                session.send("Runtime.evaluate", late)
-            assert not link._answers
-    # Both late answers have come by the time this one does.
-    last = {"expression": "new Promise(done => setTimeout(() => done(7), 2000))"}
-    seven = session.send("Runtime.evaluate", {**last, "awaitPromise": True})
-    assert seven["result"]["value"] == 7
-    assert not ended
-    session.detach()
+    try:
+        link = session._link
+        assert link is not None
+        late = {"expression": "new Promise(done => setTimeout(done, 1500))", "awaitPromise": True}
+        with monkeypatch.context() as short:
+            short.setattr(web_use_tool, "_DEVTOOLS_TAB_TIMEOUT_SECS", 0.5)
+            for _ in range(2):
+                with pytest.raises(MirrorError, match="did not answer Runtime.evaluate"):
+                    session.send("Runtime.evaluate", late)
+                assert not link._answers
+        # Both late answers have come by the time this one does.
+        last = {"expression": "new Promise(done => setTimeout(() => done(7), 2000))"}
+        seven = session.send("Runtime.evaluate", {**last, "awaitPromise": True})
+        assert seven["result"]["value"] == 7
+        assert not ended
+    finally:
+        session.detach()
     assert not _session_threads()
 
 
@@ -1502,7 +1939,7 @@ def test_a_stop_while_attaching_again_leaves_no_browser_tab_without_an_owner(
     shown = _opened(printer)["tab_id"]
     fired = threading.Event()
     with (
-        Pause(web_use_tool._cdp_call.__code__, functools.partial(_stop_once, fired)),
+        Pause(web_use_tool._cdp_call.__code__, functools.partial(stop_once, fired)),
         pytest.raises(ToolCallInterrupted),
     ):
         tool.attach_to_chrome(chrome.url)

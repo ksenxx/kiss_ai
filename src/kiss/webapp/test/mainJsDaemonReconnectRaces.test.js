@@ -38,28 +38,26 @@ const {
   click,
 } = require('./simplify2_harness');
 const {installAudio} = require('./speech_helpers');
-const {freezeClock} = require('./history_helpers');
-
-const FROZEN_NOW_MS = 1_700_500_000_000;
+const {freezeClock, FROZEN_NOW_MS} = require('./history_helpers');
 
 // `desktop` adds remote-desktop to the body, as the page does on a wide
-// screen.  Intervals are recorded, not run, so a test fires a poll tick
-// by hand.  The page's clock stands still: the close shield lapses 5 s
-// after the close, so on the host's clock a stalled run would lift it
-// under a test that expects it up (testCloseShieldExpiresAfterTtl moves
-// the clock itself).
+// screen.  Intervals run on a virtual clock: a test advances it with
+// `clock.tick(ms)` to fire the live poll ticks.  The page's clock
+// stands still: the close shield lapses 5 s after the close, so on the
+// host's clock a stalled run would lift it under a test that expects
+// it up (testCloseShieldExpiresAfterTtl moves the clock itself).
 function makePage(desktop) {
-  let intervals;
+  let clock;
   const {win, posted} = buildPage({
     bodyClass: 'remote-chat' + (desktop ? ' remote-desktop' : ''),
     beforeScripts: w => {
       stubRaf(w);
       freezeClock(w, FROZEN_NOW_MS);
-      intervals = fakeIntervals(w).intervals;
+      clock = fakeIntervals(w);
       fakeMatchMedia(w, true);
     },
   });
-  return {win, posted, intervals};
+  return {win, posted, clock};
 }
 
 function daemon(win, connected) {
@@ -208,11 +206,21 @@ function testUaPauseReleasesTalkQueue() {
 
 // --- F3 ---------------------------------------------------------------------
 
+/** How many task-update and sidebar-panel polls *posted* holds. */
+function pollCounts(posted) {
+  return {
+    getTaskUpdate: msgsOf(posted, 'getTaskUpdate').length,
+    getCronJobs: msgsOf(posted, 'getCronJobs').length,
+    getAppsStatus: msgsOf(posted, 'getAppsStatus').length,
+    getSpendReport: msgsOf(posted, 'getSpendReport').length,
+  };
+}
+
 function testPollersPauseWhileDisconnected() {
   // remote-desktop: the side panel is always docked, so its panels
   // are polled.  The task-update poll is wanted while the Task Info
   // line of the tab's running task stands open in the chat.
-  const {win, posted, intervals} = makePage(true);
+  const {win, posted, clock} = makePage(true);
   send(win, {type: 'configData', config: {}, apiKeys: {}});
   daemon(win, true);
   send(win, {type: 'status', running: true});
@@ -223,37 +231,31 @@ function testPollersPauseWhileDisconnected() {
     0,
     'the docked side panel starts no task-update poll',
   );
-  // The page has other 5 s timers (the Source Control badge): the
-  // task-update poll's is the one that opening the line arms.
-  const armedBefore = new Set(intervals);
   click(win, win.document.querySelector('#output > #task-info > .tc-h'));
   assert.strictEqual(
     msgsOf(posted, 'getTaskUpdate').length,
     1,
     'the open Task Info line of a running task starts the poll',
   );
-  const metaTick = intervals.find(i => i.ms === 5000 && !armedBefore.has(i));
-  assert.ok(metaTick, 'the 5 s task-update interval is armed');
   // The daemon's first sidebar reply arms the 30 s sidebar poll.
   send(win, {type: 'cronJobs', jobs: []});
-  const sidebarTick = intervals.find(i => i.ms === 30000);
-  assert.ok(sidebarTick, 'the 30 s sidebar-panels interval is armed');
 
+  // 30 s of the live schedule: six 5 s task-update polls and one
+  // sidebar-panels tick.
+  const sixAndOne = {
+    getTaskUpdate: 6,
+    getCronJobs: 1,
+    getAppsStatus: 1,
+    getSpendReport: 1,
+  };
   posted.length = 0;
-  metaTick.cb();
-  sidebarTick.cb();
-  assert.strictEqual(msgsOf(posted, 'getTaskUpdate').length, 1);
-  assert.strictEqual(msgsOf(posted, 'getCronJobs').length, 1);
-  assert.strictEqual(msgsOf(posted, 'getAppsStatus').length, 1);
-  assert.strictEqual(msgsOf(posted, 'getSpendReport').length, 1);
+  clock.tick(30000);
+  assert.deepStrictEqual(pollCounts(posted), sixAndOne, 'both pollers tick');
 
   // Outage: the ticks keep firing but must post nothing.
   send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
   posted.length = 0;
-  for (let i = 0; i < 5; i++) {
-    metaTick.cb();
-    sidebarTick.cb();
-  }
+  clock.tick(150000);
   assert.deepStrictEqual(
     posted.map(m => m.type),
     [],
@@ -262,13 +264,15 @@ function testPollersPauseWhileDisconnected() {
   );
 
   // Reconnect: the connected handler refreshes the sidebar itself and
-  // the next ticks post again.
+  // the live ticks post again.
   daemon(win, true);
   posted.length = 0;
-  metaTick.cb();
-  sidebarTick.cb();
-  assert.strictEqual(msgsOf(posted, 'getTaskUpdate').length, 1);
-  assert.strictEqual(msgsOf(posted, 'getCronJobs').length, 1);
+  clock.tick(30000);
+  assert.deepStrictEqual(
+    pollCounts(posted),
+    sixAndOne,
+    'REGRESSION: the outage stopped a poller for good',
+  );
   win.close();
   console.log('PASS pollers pause while disconnected and resume after');
 }

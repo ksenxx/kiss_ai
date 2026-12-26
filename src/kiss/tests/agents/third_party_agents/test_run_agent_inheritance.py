@@ -872,21 +872,21 @@ def test_parent_container_is_attached_by_the_sub_task(
     directory — the parent's mounted tree — so the sub-task works in the
     parent's tree like a ``run_parallel`` child.
     """
-    import docker
+    import docker.errors
 
     from kiss.agents.sorcar.docker_manager import ATTACH_PREFIX, DockerManager
 
     # ``closing`` releases the client's connection pool even when the
-    # container fails to start.
+    # container fails to start.  The name is chosen first so the cleanup
+    # finds a container that ``run`` created but did not return (a failed
+    # start, a lost reply).
+    name = f"kiss-inherit-{uuid.uuid4().hex}"
     with contextlib.closing(docker.from_env()) as client:
-        container = client.containers.run(
-            "python:3.11-slim",
-            command="sleep infinity",
-            detach=True,
-            name=f"kiss-inherit-{uuid.uuid4().hex[:8]}",
-        )
-        container_id = str(container.id)
         try:
+            container = client.containers.run(
+                "python:3.11-slim", command="sleep infinity", detach=True, name=name
+            )
+            container_id = str(container.id)
             parent = _parent_after_a_run(env.repo)
             with DockerManager(ATTACH_PREFIX + container_id) as manager:
                 parent.docker_manager = manager
@@ -899,4 +899,5 @@ def test_parent_container_is_attached_by_the_sub_task(
             _dispatch(parent)
             assert _sent(daemon)["dockerImage"] == ""
         finally:
-            container.remove(force=True)
+            with contextlib.suppress(docker.errors.NotFound):
+                client.containers.get(name).remove(force=True)

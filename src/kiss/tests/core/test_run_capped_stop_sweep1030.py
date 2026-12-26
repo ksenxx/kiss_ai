@@ -52,15 +52,19 @@ from kiss.core.processes import (
     SIGKILL,
     CappedOutput,
     _capped_timeout,
+    _read_until_exit,
     _wait_exited,
+    exited_unreaped,
     kill_process_tree,
     pid_alive,
     popen_process_group,
     run_capped,
     run_process_group,
+    signal_unreaped_child,
     start_process_group,
+    waitid_exited,
 )
-from kiss.core.tool_interrupt import inject_async_exception
+from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
 from kiss.tests.conftest import posix_only
 from kiss.tests.lock_injection import inject, lock_is_free
 
@@ -211,15 +215,11 @@ def test_stop_at_the_timeout_acquire_leaves_the_guard_free() -> None:
 
 
 # (innermost frame, its caller) of a thread waiting on its child's pipes: the
-# readiness wait of ``_read_some`` and of ``communicate`` on POSIX (whose loop
-# is ``subprocess._communicate_io_posix`` since Python 3.15), then the
-# poll and the reader-thread join that stand for them on Windows, where
-# ``Thread.join`` is :func:`kiss.core.thread_join.bounded_join`.
+# readiness wait of ``_read_some`` and ``_read_until_exit`` on POSIX, then the
+# poll that stands for it on Windows.
 _PIPE_WAITS = {
-    ("select", "_pipe_readable"),
-    ("select", "_communicate_io_posix"),
-    ("_windows_pipe_readable", "_pipe_readable"),
-    ("bounded_join", "_communicate"),
+    ("select", "_readable_pipes"),
+    ("_windows_readable_pipes", "_readable_pipes"),
 }
 
 
@@ -261,47 +261,57 @@ def test_stop_while_waiting_on_a_quiet_pipe_kills_and_reaps_the_child(
     daemon's own: its injector sets it at once in a thread that is not
     starting a child.
     """
-    raised: list[BaseException] = []
-
-    def body() -> None:
-        try:
-            run()
-        except BaseException as exc:  # the injected Stop is the expected outcome
-            raised.append(exc)
-
-    worker = threading.Thread(target=body, daemon=True)
+    worker = _Worker(run)
     worker.start()
     proc = _wait_in_pipe_select(worker)
     try:
         assert inject_async_exception(worker.ident or 0, KeyboardInterrupt) == 1
         worker.join(10)
         assert not worker.is_alive(), "the Stop sat behind the pipe wait"
-        assert isinstance(raised[0], KeyboardInterrupt)
+        assert isinstance(worker.raised, KeyboardInterrupt)
         # The child sleeps for a minute: an exit status now means the
         # except handler killed and reaped it.
         assert proc.returncode is not None
     finally:
-        kill_process_tree(proc)  # pipe EOF releases a wait the Stop could not
-        worker.join(10)
-        proc.wait(10)
+        if proc.returncode is None:  # pipe EOF releases a wait the Stop could not
+            _kill_unreaped(proc)
+            worker.join(10)
+            proc.wait(10)
 
 
-class _ThreadStartStop:
-    """Profile hook parking the worker as it enters *code* (``Thread.start``: its timer's).
+def _kill_unreaped(proc: subprocess.Popen[Any]) -> None:
+    """Kill *proc*, a child with no descendants, only while it is still this process's.
 
-    ``run_capped`` has started its child by then; the Stop is injected
-    while the worker is parked and is raised the moment the hook
-    returns, i.e. from inside ``timer.start()``.
+    The worker may reap it at any moment: a group kill after that reap
+    could reach a stranger that inherited the pid.  On Windows the
+    ``Popen`` handle pins the process, so ``kill`` names it alone.
+    """
+    if IS_WINDOWS:  # pragma: no cover — Windows-only branch
+        proc.kill()
+    else:
+        signal_unreaped_child(proc.pid, SIGKILL)
+
+
+class _ParkAt:
+    """Profile hook parking the worker at *event* (``call`` or ``return``) of *code*.
+
+    Only once a ``Popen`` is held on the worker's stack (a local named
+    ``proc``), i.e. its child has been or is being started.  The Stop
+    injected while the worker is parked is raised the moment the hook
+    returns: on entering *code* (``timer.start()``, say), or as *code*
+    returns to its caller, before the caller binds its result to any
+    name (``Popen.__init__``: the child is running).
     """
 
-    def __init__(self, code: CodeType = threading.Thread.start.__code__) -> None:
+    def __init__(self, code: CodeType, event: str) -> None:
         self.code = code
+        self.event = event
         self.parked = threading.Event()
         self.resume = threading.Event()
-        self.proc: subprocess.Popen[bytes] | None = None
+        self.proc: subprocess.Popen[Any] | None = None
 
     def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
-        if event != "call" or frame.f_code is not self.code:
+        if event != self.event or frame.f_code is not self.code:
             return
         proc = _stack_local(frame, "proc")
         if not isinstance(proc, subprocess.Popen):
@@ -310,6 +320,16 @@ class _ThreadStartStop:
         self.proc = proc
         self.parked.set()
         self.resume.wait(30)
+
+
+def _entering(code: CodeType = threading.Thread.start.__code__) -> _ParkAt:
+    """Park as the worker enters *code* (``Thread.start``: ``run_capped`` started its child)."""
+    return _ParkAt(code, "call")
+
+
+def _returning(code: CodeType = subprocess.Popen.__init__.__code__) -> _ParkAt:
+    """Park as *code* returns (``Popen.__init__``: the child is running)."""
+    return _ParkAt(code, "return")
 
 
 class _GroupKillLog:
@@ -329,32 +349,8 @@ class _GroupKillLog:
             self.group_kills.append(frame.f_locals["proc"].returncode)
 
 
-class _SpawnReturnStop:
-    """Profile hook parking the worker as the function compiled to *code* returns.
-
-    ``Popen.__init__`` by default: the child is running.  The Stop
-    injected while the worker is parked is raised the moment the hook
-    returns, i.e. as that call returns to its caller, before the caller
-    binds its result to any name.
-    """
-
-    def __init__(self, code: CodeType = subprocess.Popen.__init__.__code__) -> None:
-        self.code = code
-        self.parked = threading.Event()
-        self.resume = threading.Event()
-        self.proc: subprocess.Popen[Any] | None = None
-
-    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
-        if event != "return" or frame.f_code is not self.code:
-            return
-        sys.setprofile(None)
-        self.proc = _stack_local(frame, "proc")
-        self.parked.set()
-        self.resume.wait(30)
-
-
 def _stop_while_parked(
-    hook: _ThreadStartStop | _SpawnReturnStop,
+    hook: _ParkAt,
     run: Callable[[], object],
     log: _GroupKillLog | None = None,
 ) -> tuple[_Worker, subprocess.Popen[Any]]:
@@ -414,7 +410,7 @@ def test_stop_while_starting_the_timer_kills_and_reaps_the_child(keep_stderr: in
     which left stderr to that drain, kept the pipe open.
     """
     _stop_while_parked(
-        _ThreadStartStop(),
+        _entering(),
         partial(
             run_capped, _py("import time; time.sleep(60)"),
             limit=1000, timeout=60, keep_stderr=keep_stderr,
@@ -435,7 +431,7 @@ def test_stop_while_creating_the_timer_kills_and_reaps_the_child(keep_stderr: in
     not yet: the pipe is the handler's to close.
     """
     _stop_while_parked(
-        _ThreadStartStop(threading.Timer.__init__.__code__),
+        _entering(threading.Timer.__init__.__code__),
         partial(
             run_capped, _py("import time; time.sleep(60)"),
             limit=1000, timeout=60, keep_stderr=keep_stderr,
@@ -474,13 +470,12 @@ def test_stop_landing_as_the_spawn_returns_kills_and_reaps_the_child(
     could already be a stranger's.  On Windows the reaped leader's pid
     stays the ``Popen`` handle's, and its Job Object may still hold
     descendants (see :func:`kiss.core.processes.pid_handed_on`), so
-    ``run_capped``'s handler ends the group once more there, with the
-    leader's exit status set; ``run_process_group`` kills only an
-    unreaped leader on every platform.
+    each runner's handler ends the group once more there, with the
+    leader's exit status set.
     """
     log = _GroupKillLog()
-    _stop_while_parked(_SpawnReturnStop(), run, log)
-    if IS_WINDOWS and run.func is run_capped:  # pragma: no cover — Windows-only branch
+    _stop_while_parked(_returning(), run, log)
+    if IS_WINDOWS:  # pragma: no cover — Windows-only branch
         assert len(log.group_kills) == 2, "the Job Object of the reaped leader was not ended"
         assert log.group_kills[0] is None and log.group_kills[1] is not None
     else:
@@ -502,7 +497,7 @@ def test_stop_landing_as_the_spawning_call_returns_kills_and_reaps_the_child(
     initialise it inside their ``try``.
     """
     log = _GroupKillLog()
-    _stop_while_parked(_SpawnReturnStop(start_process_group.__code__), run, log)
+    _stop_while_parked(_returning(start_process_group.__code__), run, log)
     assert log.group_kills == [None], "the group was signalled after its leader was reaped"
 
 
@@ -677,51 +672,34 @@ def test_stop_sent_seconds_before_the_exec_ends_takes_the_child_down(
     assert sent < 1 < held, f"sent in {sent:.2f}s, raised {held:.2f}s after it was sent"
 
 
-@pytest.mark.parametrize(
-    "parked_in",
-    [
-        subprocess.Popen.communicate,
-        pytest.param(
-            threading.Thread.start,
-            marks=pytest.mark.skipif(not IS_WINDOWS, reason="POSIX communicate starts no thread"),
-        ),
-    ],
-    ids=["communicate", "reader-start"],
-)
-def test_stop_raised_as_communicate_begins_kills_the_child_and_closes_its_pipes(
-    parked_in: Any,
-) -> None:
-    """A Stop raised as ``communicate`` begins, before a reader runs, leaves no pipe open.
+def test_stop_raised_as_the_read_begins_kills_the_child_and_closes_its_pipes() -> None:
+    """A Stop raised as ``run_process_group`` starts reading the pipes leaves no pipe open.
 
-    On Windows ``communicate`` reads each pipe on a thread of its own,
-    which closes it at EOF, so ``run_process_group``'s handler left
-    both pipes alone once ``communicate`` had been entered: a Stop
-    raised there, before either reader existed, left them open for as
-    long as the caller kept the error; so did one raised as the first
-    reader was started, which was made by then and never ran.  The
-    handler now leaves a pipe only to a reader that claimed it.  POSIX
-    closes both pipes either way: the Windows branch runs on Windows
-    only, where this test is the regression, and nothing short of a
-    double for the platform reaches it here.  Nor is a reader that
-    cannot start (the address-space limit that provokes it is POSIX's)
-    or that starts while the handler runs (a window of a few bytecodes)
-    reproducible there: both end in the claim this test checks.
+    On Windows ``communicate`` read each pipe on a thread of its own,
+    which closed it at EOF, so the handler left both pipes alone: a
+    Stop raised before either reader ran left them open for as long as
+    the caller kept the error.  The pipes are now read on the calling
+    thread, and the handler closes both.
     """
     _stop_while_parked(
-        _ThreadStartStop(parked_in.__code__),
+        _entering(_read_until_exit.__code__),
         partial(run_process_group, _py("import time; time.sleep(60)"), timeout=60),
     )
 
 
 _LEAVING_LAUNCHER = """\
 import pathlib, subprocess, sys
+kept = None if sys.argv[2:] else subprocess.DEVNULL
 child = subprocess.Popen(
     [sys.executable, "-I", "-S", "-c", "import time; time.sleep(60)"],
-    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    stdin=subprocess.DEVNULL, stdout=kept, stderr=kept,
 )
 pathlib.Path(sys.argv[1]).write_text(str(child.pid))
 """
-"""A launcher leaving a minute's sleeper in its group (its Job Object); writes its pid, exits."""
+"""A launcher leaving a minute's sleeper in its group (its Job Object); writes its pid, exits.
+
+Given a second argument, the sleeper inherits the launcher's stdout and stderr.
+"""
 
 
 def _running(pid: int) -> bool:
@@ -761,21 +739,133 @@ def test_stop_landing_as_the_exited_leader_is_seen_takes_its_descendants_down(
     marker = tmp_path / "grandchild.pid"
     log = _GroupKillLog()
     _stop_while_parked(
-        _SpawnReturnStop(_wait_exited.__code__),
+        _returning(_wait_exited.__code__),
         partial(run_capped, _py(_LEAVING_LAUNCHER) + [str(marker)], limit=1000, timeout=60),
         log,
     )
+    _assert_the_sleeper_was_killed(marker, log)
+
+
+def _assert_the_sleeper_was_killed(marker: Path, log: _GroupKillLog) -> None:
+    """The sleeper whose pid *marker* holds is gone within 10 s, its group killed once.
+
+    That kill found the leader unreaped: ``returncode`` ``None`` on
+    POSIX, the status ``poll`` read on Windows, which never reaps.
+    The sleeper is not this process's child: a sleeper left running
+    ends by itself within its minute, and is never signalled by its
+    bare pid, which may be a stranger's by then.
+    """
     grandchild = int(marker.read_text())
+    deadline = time.monotonic() + 10
+    while _running(grandchild) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not _running(grandchild), "the exited leader's descendant outlived the Stop"
+    assert log.group_kills == [0 if IS_WINDOWS else None]
+
+
+def test_stop_after_the_leader_exited_kills_the_descendant_holding_its_pipes(
+    tmp_path: Path,
+) -> None:
+    """A Stop raised while a descendant of the exited leader holds the pipes kills the group.
+
+    ``run_process_group`` read the pipes with ``communicate``, which
+    reaps a leader that has exited as a ``KeyboardInterrupt`` passes
+    through it.  The handler took the reaped leader's group id for one
+    that could be a stranger's and sent no signal: the sleeper the
+    launcher left in its group, with both pipes, ran out its minute.
+    The leader is now only watched until the group's last signal.
+    """
+    marker = tmp_path / "grandchild.pid"
+    log = _GroupKillLog()
+    command = _py(_LEAVING_LAUNCHER) + [str(marker), "the sleeper keeps the pipes"]
+    worker = _Worker(partial(run_process_group, command, timeout=60), log=log)
+    worker.start()
+    proc = _wait_in_pipe_select(worker)
+    deadline = time.monotonic() + 30
+    while not exited_unreaped(proc):
+        assert time.monotonic() < deadline, "the launcher never exited"
+        time.sleep(0.01)
+    assert inject_async_exception(worker.ident or 0, KeyboardInterrupt) == 1
+    worker.join(10)
     try:
-        deadline = time.monotonic() + 10
-        while _running(grandchild) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert not _running(grandchild), "the exited leader's descendant outlived the Stop"
-        assert log.group_kills == [0 if IS_WINDOWS else None]
+        assert isinstance(worker.raised, KeyboardInterrupt), "the Stop sat behind the pipe wait"
+        _assert_the_sleeper_was_killed(marker, log)
     finally:
-        if _running(grandchild):
-            with contextlib.suppress(OSError):
-                os.kill(grandchild, SIGKILL)
+        if proc.returncode is None:
+            kill_process_tree(proc)
+            worker.join(10)
+            proc.wait(10)
+
+
+class _ReapReturnStop:
+    """Profile hook parking the worker as the ``waitpid`` that reaped its child returns.
+
+    ``Popen._try_wait`` hands the status on to be stored only after
+    that call: the child is reaped and ``returncode`` is still ``None``.
+    A ``waitpid`` that found the child running is let through.
+    """
+
+    def __init__(self) -> None:
+        self.parked = threading.Event()
+        self.resume = threading.Event()
+        self.proc: subprocess.Popen[Any] | None = None
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
+        reaping = subprocess.Popen._try_wait.__code__  # type: ignore[attr-defined]
+        if event != "c_return" or frame.f_code is not reaping:
+            return
+        proc = frame.f_locals["self"]
+        with contextlib.suppress(ChildProcessError):
+            waitid_exited(proc.pid)
+            return  # still this process's child: nothing was reaped
+        sys.setprofile(None)
+        self.proc = proc
+        self.parked.set()
+        self.resume.wait(30)
+
+
+@posix_only("Windows never reaps: the ``Popen`` handle keeps the pid the child's")
+def test_stop_raised_as_the_reap_returns_signals_no_group() -> None:
+    """A Stop raised as the ``waitpid`` that reaped the leader returns signals nobody.
+
+    The Stop of a tool call (``ToolCallInterrupted``; ``Popen.wait``
+    answers a ``KeyboardInterrupt`` by storing a status itself) left
+    ``returncode`` ``None`` on the reaped leader.  ``run_process_group``
+    reaped inside ``communicate``, under the handler that kills the
+    group of a child still running: it signalled the group of a pid
+    that the kernel was free to hand on.  The reap now follows that
+    handler's ``try``.
+    """
+    hook = _ReapReturnStop()
+    log = _GroupKillLog()
+    worker = _Worker(partial(run_process_group, _py("pass"), timeout=60), hook, log)
+    worker.start()
+    assert hook.parked.wait(30), "the worker never reaped its child"
+    proc = hook.proc
+    assert proc is not None and proc.stdout is not None and proc.stderr is not None
+    assert inject_async_exception(worker.ident or 0, ToolCallInterrupted) == 1
+    hook.resume.set()
+    worker.join(10)
+    assert isinstance(worker.raised, ToolCallInterrupted)
+    assert log.group_kills == [], "the group id of a reaped leader was signalled"
+    assert proc.stdout.closed and proc.stderr.closed, "the child's pipes were left open"
+
+
+def test_stop_raised_as_the_final_wait_begins_reaps_the_leader_and_signals_no_group() -> None:
+    """A Stop raised as ``run_process_group`` enters its reap still reaps, and signals nobody.
+
+    The reap follows the handler that kills the group: the child has
+    exited by then.  A Stop raised as the ``wait`` began left the leader
+    a zombie for as long as the caller kept the error.
+    """
+    log = _GroupKillLog()
+    worker, proc = _stop_while_parked(
+        _entering(subprocess.Popen.wait.__code__),
+        partial(run_process_group, _py("pass"), timeout=60),
+        log,
+    )
+    assert proc.returncode == 0
+    assert log.group_kills == [], "the group of an exited leader was signalled"
 
 
 @pytest.mark.parametrize("run", _runners(["/nonexistent/kiss-no-such-command"]))

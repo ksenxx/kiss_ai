@@ -13,9 +13,9 @@ Covers:
   a NEW process-group leader, and (3) ``_stop_monitor`` to fire inside
   that window (its post-``stop_event`` grace is <=0.2s) — PID recycling
   cannot be forced deterministically from user space.  Per the testing
-  policy the guard is therefore tested directly: a reaped process must
-  make ``_kill_process_group`` a no-op, while a live process group must
-  still be killed.
+  policy the guard is therefore tested directly: a reaped shell's group
+  (a descendant it left running) must not be signalled, while a live
+  process group must still be killed.
 * F-R1 — ``Bash`` has one uniform error contract whether or not a
   ``stream_callback`` is installed (the redundant pre-``try`` branch
   that bypassed the ``except`` is gone).
@@ -30,10 +30,13 @@ Covers:
 from __future__ import annotations
 
 import os
+import shlex
 import signal
 import stat
-import time
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from kiss.agents.sorcar.useful_tools import (
     UsefulTools,
@@ -42,33 +45,58 @@ from kiss.agents.sorcar.useful_tools import (
 )
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.processes import popen_process_group
-from kiss.tests.conftest import IS_WINDOWS
+from kiss.tests.conftest import IS_WINDOWS, posix_only, wait_for
+
+
+def _reap(process: subprocess.Popen) -> None:
+    """Kill the group of *process* if a failed test left the shell running, and reap it."""
+    if process.poll() is None:
+        if IS_WINDOWS:
+            process.kill()
+        else:  # unreaped, so the group named after the pid is still the shell's
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=10)
 
 
 class TestKillProcessGroupReapedGuard:
     """F-RC2: no ``killpg`` after the shell has been reaped."""
 
-    def test_reaped_process_is_left_alone(self) -> None:
+    @posix_only("a descendant left behind in the reaped shell's process group")
+    def test_reaped_process_is_left_alone(self, tmp_path: Path) -> None:
         # After wait() the PID/PGID may already belong to an unrelated
-        # process; _kill_process_group must not signal it.
-        process = popen_process_group(**_popen_kwargs("exit 0"))
-        assert process.wait(timeout=10) == 0
-        returncode = process.returncode
-        start = time.monotonic()
-        _kill_process_group(process)  # must be a silent no-op
-        assert time.monotonic() - start < 1.0
-        assert process.returncode == returncode, (
-            "the reaped process's recorded exit status must be untouched"
+        # process; _kill_process_group must not signal it.  The shell
+        # leaves a descendant in its group that answers once released:
+        # a group signal after the reap would kill it before it answers.
+        release, ack = tmp_path / "release", tmp_path / "ack"
+        released = f"[ -e {shlex.quote(str(release))} ]"
+        descendant = (
+            f"i=0; while ! {released} && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done;"
+            f" {released} && echo ok > {shlex.quote(str(ack))}"
         )
+        process = popen_process_group(
+            **_popen_kwargs(f"({descendant}) </dev/null >/dev/null 2>&1 & exit 0"),
+        )
+        try:
+            assert process.wait(timeout=10) == 0
+            _kill_process_group(process)  # must leave the reaped shell's group alone
+        finally:
+            try:
+                release.touch()  # the descendant ends on its own
+            finally:
+                _reap(process)  # a shell that never exited; a reaped one is left alone
+        assert wait_for(ack.exists, timeout=30), "the reaped shell's group was signalled"
 
     def test_live_process_group_is_still_killed(self) -> None:
         process = popen_process_group(**_popen_kwargs("sleep 300"))
-        assert process.poll() is None
-        _kill_process_group(process)
-        if IS_WINDOWS:  # taskkill /F reports no signal, only a non-zero exit
-            assert process.wait(timeout=10) != 0
-        else:
-            assert process.wait(timeout=10) == -signal.SIGKILL
+        try:
+            assert process.poll() is None
+            _kill_process_group(process)
+            if IS_WINDOWS:  # taskkill /F reports no signal, only a non-zero exit
+                assert process.wait(timeout=10) != 0
+            else:
+                assert process.wait(timeout=10) == -signal.SIGKILL
+        finally:
+            _reap(process)
 
 
 class TestBashUniformErrorContract:
@@ -90,9 +118,14 @@ class TestBashUniformErrorContract:
         assert "out-line" in out_a and "err-line" in out_a
         assert any("out-line" in chunk for chunk in streamed)
 
-    def test_a_long_command_runs_whole(self, tmp_path: Path) -> None:
+    def test_a_long_command_runs_whole(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """A command past 8,186 characters runs to its end: on Windows Git bash cut such an
         argument and ran what was left, here the `echo` without its pipe and last line."""
+        # The variable is the Windows transport of a long command; one
+        # inherited from the caller's environment would show up below.
+        monkeypatch.delenv("KISS_BASH_COMMAND", raising=False)
         tools = UsefulTools(work_dir=str(tmp_path))
         out = tools.Bash(
             "echo " + "x" * 20000 + " | wc -c\necho \"$KISS_BASH_COMMAND\" end", "long",
@@ -106,8 +139,6 @@ class TestBashUniformErrorContract:
         is the same ``Error:`` result with a stream callback as without
         it: only an exception of the callback itself propagates (A10-2)."""
         if IS_WINDOWS or os.geteuid() == 0:
-            import pytest
-
             pytest.skip("needs a directory the test user may not enter")
         locked = tmp_path / "locked"
         locked.mkdir()

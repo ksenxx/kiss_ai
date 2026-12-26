@@ -35,15 +35,19 @@ printer; nothing is mocked.
 
 from __future__ import annotations
 
+import dis
 import functools
 import io
 import logging
 import sqlite3
+import sys
 import threading
 import time
+import traceback
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -120,6 +124,32 @@ class _Worker:
         assert not self.thread.is_alive(), "the worker never ended"
 
 
+def _in_acquire_of(frame: FrameType, lock: object) -> bool:
+    """Whether *frame* is in a ``<local>.acquire(...)`` call on *lock*: waiting for it."""
+    if not any(value is lock for value in frame.f_locals.values()):
+        return False
+    attribute = ""
+    for instruction in dis.get_instructions(frame.f_code):
+        if instruction.offset == frame.f_lasti:
+            return instruction.opname.startswith("CALL") and attribute == "acquire"
+        if instruction.opname == "LOAD_ATTR":
+            attribute = instruction.argval
+    return False
+
+
+def _wait_until_waiting_for(thread: threading.Thread, lock: object) -> None:
+    """Return once *thread* waits in an ``acquire`` of *lock* (``locked_call``'s or a plain one)."""
+    deadline = time.monotonic() + 30
+    frame = None
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(thread.ident or 0)
+        if frame is not None and _in_acquire_of(frame, lock):
+            return
+        time.sleep(0.005)
+    stack = "".join(traceback.format_stack(frame)) if frame is not None else "(ended)"
+    raise AssertionError(f"the worker never waited for the lock; it is at:\n{stack}")
+
+
 def _task_rows(home: IsolatedKissHome) -> list[tuple[str, str, int]]:
     with closing(sqlite3.connect(home.kiss_home / "history.db")) as db:
         return db.execute("SELECT id, result, end_ts FROM task_history").fetchall()
@@ -142,8 +172,7 @@ def _stop_in_the_publication(
         with agent._task_id_lock:
             publication.release()
             assert worker.thread.ident is not None
-            # The worker is now waiting for the lock this thread holds.
-            time.sleep(0.2)
+            _wait_until_waiting_for(worker.thread, agent._task_id_lock)
             inject_keyboard_interrupt(worker.thread.ident)
             worker.join()
     assert [type(exc) for exc in worker.errors] == [KeyboardInterrupt]
@@ -205,8 +234,7 @@ def test_second_stop_in_the_finish_hook_completes_the_cleanup(home: IsolatedKiss
         with agent_state.STATE_LOCK:
             finish_hook.release()
             assert worker.thread.ident is not None
-            # The hook is now waiting for STATE_LOCK, which this thread holds.
-            time.sleep(0.2)
+            _wait_until_waiting_for(worker.thread, agent_state.STATE_LOCK)
             inject_keyboard_interrupt(worker.thread.ident)
         worker.join()
     assert [type(exc) for exc in worker.errors] == [KeyboardInterrupt]
@@ -280,7 +308,7 @@ def test_a_failing_stop_recording_is_logged_and_the_cleanup_completes(
     assert [type(exc) for exc in worker.errors] == [KeyboardInterrupt]
     task_id = agent.last_task_id
     logged = [r for r in caplog.records if r.getMessage() == f"stop_recording({task_id!r}) raised"]
-    assert len(logged) == 1 and logged[0].exc_info is not None
+    assert len(logged) == 1 and isinstance(logged[0].exc_info, tuple)
     assert logged[0].exc_info[0] is RuntimeError
     # The remaining cleanup steps still ran.
     assert worker.binding_after == [CALLER_BINDING]

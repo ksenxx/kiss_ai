@@ -17,7 +17,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from kiss.core.kiss_agent import KISSAgent
 from kiss.core.tool_verdict import ALLOW, REISSUE_REMINDER, Verdict, refusal_result, refuse
 from kiss.tests.core.test_run_hooks import (
     _multi_tool_call_response,
@@ -74,11 +73,8 @@ def test_hook_refusal_is_prefixed_and_the_next_other_tool_carries_the_reminder()
 
     executions, tools = _tools()
     requests_log: list[dict[str, Any]] = []
-    server = _serve(respond, requests_log)
-    try:
-        result, _agent = _run_agent(server, tools, tool_call_hook=_deny_hook)
-    finally:
-        server.shutdown()
+    with _serve(respond, requests_log) as base_url:
+        result, _agent = _run_agent(base_url, tools, tool_call_hook=_deny_hook)
 
     assert result == "OK"
     assert executions == ["lint", "check_build"]
@@ -107,24 +103,8 @@ def test_reissuing_the_refused_tool_settles_the_debt_without_a_reminder() -> Non
 
     executions, tools = _tools()
     requests_log: list[dict[str, Any]] = []
-    server = _serve(respond, requests_log)
-    try:
-        agent = KISSAgent("test-refusal-settled")
-        agent.tool_call_guard = guard
-        result = agent.run(
-            model_name="gpt-4o-mini",
-            prompt_template="Check the build.",
-            tools=tools,
-            max_steps=10,
-            max_budget=5.0,
-            verbose=False,
-            model_config={
-                "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
-                "api_key": "sk-test",
-            },
-        )
-    finally:
-        server.shutdown()
+    with _serve(respond, requests_log) as base_url:
+        result, _agent = _run_agent(base_url, tools, tool_call_guard=guard)
 
     assert result == "OK"
     assert executions == ["check_build", "lint"]
@@ -153,11 +133,8 @@ def test_the_latest_refusal_is_the_one_reminded_and_only_once() -> None:
 
     executions, tools = _tools()
     requests_log: list[dict[str, Any]] = []
-    server = _serve(respond, requests_log)
-    try:
-        result, _agent = _run_agent(server, tools, tool_call_hook=_deny_hook)
-    finally:
-        server.shutdown()
+    with _serve(respond, requests_log) as base_url:
+        result, _agent = _run_agent(base_url, tools, tool_call_hook=_deny_hook)
 
     assert result == "OK"
     assert executions == ["check_build", "lint"]
@@ -190,11 +167,8 @@ def test_a_refused_finish_owes_no_reminder() -> None:
 
     executions, tools = _tools()
     requests_log: list[dict[str, Any]] = []
-    server = _serve(respond, requests_log)
-    try:
-        result, _agent = _run_agent(server, tools, tool_call_hook=gate)
-    finally:
-        server.shutdown()
+    with _serve(respond, requests_log) as base_url:
+        result, _agent = _run_agent(base_url, tools, tool_call_hook=gate)
     assert result == "OK"
     assert executions == ["lint"]
     assert _results(requests_log[2]) == [

@@ -49,10 +49,10 @@ def test_load_config_survives_huge_integer_budget(config_home: Path) -> None:
 def test_apply_config_to_env_survives_huge_integer_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # apply_config_to_env writes several fields of DEFAULT_CONFIG, not only
+    # max_budget: bind a private copy for this test so none of them leak.
     monkeypatch.setattr(
-        config_module.DEFAULT_CONFIG,
-        "max_budget",
-        config_module.DEFAULT_CONFIG.max_budget,
+        config_module, "DEFAULT_CONFIG", config_module.DEFAULT_CONFIG.model_copy(deep=True)
     )
     user_config.apply_config_to_env({"max_budget": HUGE_INT})
     assert config_module.DEFAULT_CONFIG.max_budget == user_config.DEFAULTS["max_budget"]
@@ -132,6 +132,11 @@ def test_save_config_refuses_to_replace_link_into_unreadable_dir(config_home: Pa
 def test_save_config_still_replaces_undecodable_file(config_home: Path) -> None:
     cfg_path = config_home / "config.json"
     cfg_path.write_text("{not json", encoding="utf-8")
+    user_config.save_config({"work_dir": "/tmp"})
+    assert json.loads(cfg_path.read_text(encoding="utf-8")) == {"work_dir": "/tmp"}
+    # So is a file nested deeper than JSON is decoded: it reads as empty, for every reader.
+    cfg_path.write_text('{"email": ' + "[" * 100_000 + "]" * 100_000 + "}", encoding="utf-8")
+    assert user_config.load_config() == user_config.sanitize_config(user_config.DEFAULTS)
     user_config.save_config({"work_dir": "/tmp"})
     assert json.loads(cfg_path.read_text(encoding="utf-8")) == {"work_dir": "/tmp"}
 

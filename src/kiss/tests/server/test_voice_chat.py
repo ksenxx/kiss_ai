@@ -20,6 +20,7 @@ a state held in its startup window (``_register_starting_task``).
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 import kiss.core.user_config as user_config
@@ -29,6 +30,25 @@ from kiss.tests.server.test_server_liveness_and_run_refusals import (
     _UNAVAILABLE_MODEL,
     _ServerHarness,
 )
+
+
+def _run_ended(tab_id: str, frame: dict[str, Any]) -> bool:
+    """Whether *frame* is the idle ``status`` of *tab_id*: its run has ended."""
+    return (
+        frame.get("type") == "status"
+        and frame.get("running") is False
+        and frame.get("tabId") == tab_id
+    )
+
+
+def _echo_or_start(tab_id: str, frame: dict[str, Any]) -> bool:
+    """Whether *frame* echoes a prompt of *tab_id* or starts a run there (``clear``)."""
+    return frame.get("type") in ("prompt", "clear") and frame.get("tabId") == tab_id
+
+
+def _types(frames: list[dict[str, Any]]) -> list[Any]:
+    """The types of *frames*, for a failure message."""
+    return [f.get("type") for f in frames]
 
 
 class TestVoiceChat(_ServerHarness):
@@ -45,12 +65,10 @@ class TestVoiceChat(_ServerHarness):
             "model": _UNAVAILABLE_MODEL,
             **stamp,
         })
-        frames = await self._collect_frames(
-            reader,
-            lambda m: m.get("type") == "status"
-            and m.get("running") is False
-            and m.get("tabId") == tab_id,
-        )
+        frames = await self._collect_frames(reader, functools.partial(_run_ended, tab_id))
+        # The run's end itself, not what came before a timeout: the next
+        # submit from the tab must not find the run still going.
+        self.assertTrue(frames and _run_ended(tab_id, frames[-1]), _types(frames))
         chats = [
             f["chat_id"] for f in frames
             if f.get("type") == "clear" and f.get("tabId") == tab_id
@@ -69,10 +87,9 @@ class TestVoiceChat(_ServerHarness):
             "model": _UNAVAILABLE_MODEL,
             "voiceChat": True,
         })
-        return await self._collect_frames(
-            reader,
-            lambda m: m.get("type") in ("prompt", "clear") and m.get("tabId") == tab_id,
-        )
+        frames = await self._collect_frames(reader, functools.partial(_echo_or_start, tab_id))
+        self.assertTrue(frames and _echo_or_start(tab_id, frames[-1]), _types(frames))
+        return frames
 
     async def test_spoken_tasks_share_the_chat_the_config_names(self) -> None:
         """``configData`` names the voice chat, and the tab the page asks it

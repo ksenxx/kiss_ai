@@ -11,9 +11,10 @@ without a browser use a real WebSocket, as a page does.
 
 Branches that no test reaches, and why:
 
-* ``office_ai._start_chat``: the thread of a chat that cannot start (``RuntimeError`` when the
-  process is out of threads).  Only a process that is really out of threads takes it, and then
-  the test's own threads would not start either.
+* ``office_ai._start_chat`` and ``_session_model``: the thread of a chat, or of a router's
+  settings, that cannot start (``RuntimeError`` when the process is out of threads).  Only a
+  process that is really out of threads takes it, and then the test's own threads would not
+  start either.
 * ``office_ai._account``: a history that cannot be written (the ``except`` that logs it), and
   one whose row for the spend is gone right after it was made (the other warning).  The
   database of the suite is a file of its own that can always be written, and only a deletion
@@ -33,31 +34,37 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
+import itertools
 import json
 import logging
+import math
 import os
 import re
 import socket
 import sqlite3
 import struct
-import subprocess
 import sys
 import threading
 import time
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from websockets.asyncio.client import ClientConnection, connect
+from websockets.asyncio.server import ServerConnection
 
 from kiss.agents.sorcar import persistence, sea_commands
 from kiss.core.config import kiss_home
 from kiss.core.models.model_info import get_default_model
+from kiss.core.processes import run_process_group
 from kiss.server import office_ai
-from kiss.tests.conftest import posix_only, requires_anthropic_api_key
+from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.conftest import posix_only, requires_anthropic_api_key, wait_for
 from kiss.tests.server.conftest import no_verify_ssl
+from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     _request,
@@ -68,6 +75,7 @@ from kiss.tests.webapp.test_office_tab import (
     SANDBOX,
     login,  # noqa: F401  (fixture of ``office``)
     office,  # noqa: F401  (fixture used by param name)
+    the_tile_opens_the_office,
 )
 from kiss.tests.webapp.test_remote_terminal_tab import (
     _close_active_tab,
@@ -76,13 +84,30 @@ from kiss.tests.webapp.test_remote_terminal_tab import (
 )
 from kiss.tests.webapp.test_workspace_sections import _show_view
 
-pytestmark = [
-    pytest.mark.live_api,
-    requires_anthropic_api_key,
-    pytest.mark.skipif(
-        not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries"
-    ),
-]
+# The marks are the tests' own: the accounting and router tests below run on any POSIX machine.
+needs_office = pytest.mark.skipif(
+    not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries"
+)
+
+
+def asks_a_model(test: Callable[..., None]) -> Callable[..., None]:
+    """Mark *test* as one that has the daemon ask a real model: it needs the key, and is live."""
+    marked: Callable[..., None] = pytest.mark.live_api(requires_anthropic_api_key(test))
+    return marked
+
+
+def opens_the_office_tile(test: Callable[..., None]) -> Callable[..., None]:
+    """Mark *test* as one that opens the office that the Office tile frames: it needs the
+    binaries and the tile that opens the office."""
+    marked: Callable[..., None] = needs_office(the_tile_opens_the_office(test))
+    return marked
+
+
+def frames_the_office(test: Callable[..., None]) -> Callable[..., None]:
+    """Mark *test* as one that asks a real model from the office that the Office tile frames:
+    it needs the key, the binaries and the tile that opens the office."""
+    return asks_a_model(opens_the_office_tile(test))
+
 
 MODEL = "claude-haiku-5-5"
 # Another model of the user's: the default where a model that is picked must answer, so that
@@ -114,12 +139,54 @@ ASK = """async (request) => {
     return {code: error.code, message: error.message};
   }
 }"""
-# A chat that is not waited for: `asked` settles with its end, `pieces` holds its text so far.
+# A chat that is not waited for: `asked` settles with its end, `pieces` holds its text so far,
+# `settled` says whether it has ended, and `textBeforeEnd` whether text came while it had not.
 START = """(request) => {
   window.pieces = [];
-  window.asked = Office.ai.chat({...request, onText: (text) => pieces.push(text)}).then(
-    (result) => ({result}), (error) => ({code: error.code}));
+  window.settled = false;
+  window.textBeforeEnd = false;
+  const onText = (text) => {
+    textBeforeEnd ||= !settled;
+    pieces.push(text);
+  };
+  window.asked = Office.ai.chat({...request, onText}).then(
+    (result) => ({result}), (error) => ({code: error.code})).finally(() => { settled = true; });
 }"""
+# The promise of the expression `promise`, which rejects once 30 s have passed without its
+# answer rather than hold Playwright: what a test waits for of the bridge.  Its timer is
+# cleared as soon as it settles.
+ANSWERED = """(() => {{
+  let timer;
+  const late = new Promise((_, fail) => {{
+    timer = setTimeout(() => fail(new Error({promise!r} + ': no answer in 30 s')), 30000);
+  }});
+  return Promise.race([{promise}, late]).finally(() => clearTimeout(timer));
+}})()"""
+# What the window that runs it hears of requests it posts to the Sorcar page itself, not
+# through Office.ai: `asking` is called with `ask`, which posts one bridge message with the
+# nonce, and the promise resolves to the [id, code] of the error each of `ids` is answered
+# with, in the order they came; it rejects naming the ids still unanswered once 30 s have
+# passed.  The listener and the timer are removed either way.
+RAW_ERRORS = """(nonce, ids, asking) => new Promise((resolve, reject) => {
+  const heard = [];
+  let timer;
+  const settle = (how, value) => {
+    clearTimeout(timer);
+    removeEventListener('message', listen);
+    how(value);
+  };
+  const listen = ({data}) => {
+    if (!data || !data.error || !ids.includes(data.id)) return;
+    heard.push([data.id, data.error.code]);
+    if (heard.length === ids.length) settle(resolve, heard);
+  };
+  timer = setTimeout(() => {
+    const left = ids.filter((id) => !heard.some(([one]) => one === id));
+    settle(reject, new Error('no answer in 30 s to ' + left.join(', ')));
+  }, 30000);
+  addEventListener('message', listen);
+  asking((message) => parent.postMessage({kissOfficeAi: 1, nonce, ...message}, '*'));
+})"""
 # A bridge message posted from the window that runs it to the window `target` names.
 POST = """([target, message]) => {
   const frame = (page) => page.querySelector('iframe.office-frame').contentWindow;
@@ -131,6 +198,15 @@ POST = """([target, message]) => {
   to[target]().postMessage({kissOfficeAi: 1, ...message}, '*');
 }"""
 FORGED = {"message": {"role": "assistant", "content": "FORGED", "tool_calls": []}, "finish": "stop"}
+# Counts in `forgeries` the bridge messages the window that runs it gets that carry FORGED.
+FORGERIES_SEEN = """() => {
+  window.forgeries = 0;
+  addEventListener('message', ({data}) => {
+    if (!data || !data.kissOfficeAi) return;
+    const said = data.result ? data.result.message.content : data.text;
+    forgeries += said === 'FORGED';
+  });
+}"""
 # Keeps what the bridge carries to the window that runs it, and touches none of it: of a chat
 # that is asked for the model that it names ('' for none), of one that ended the model that
 # answered, or the code that it was refused with (`carried`); and how often the models that
@@ -171,7 +247,7 @@ def charge(barrier):
     from kiss.server import office_ai
 
     def found_no_row(frame, event, arg):
-        if frame.f_code is persistence._add_late_task_usage.__code__:
+        if frame.f_code is persistence._add_late_usage.__code__:
             if event == "return":
                 sys.settrace(None)
                 barrier.wait(60)
@@ -264,11 +340,9 @@ def _chats_settle_at(count: int, seconds: float = 15) -> bool:
 
 
 def _office_frame(page, office: str):
-    """Open the Office tab of the Sorcar page *page*; the office's frame, once it has drawn its
-    Drive.  The office is online before it has run all its scripts, and it closes its menus
-    when it then draws the Drive: a press before that would lose its menu."""
+    """Open Drive and wait for its first list, which closes any menu opened too soon."""
     _show_view(page, "launcher")
-    page.click("#office-btn")
+    page.click("#drive-btn")
     inside = page.frame_locator("iframe.office-frame")
     inside.locator("body[data-status='online']").wait_for(timeout=30000)
     inside.locator(".side nav button[data-view='folder'][aria-current='page']").wait_for(
@@ -278,11 +352,15 @@ def _office_frame(page, office: str):
 
 
 def _open_office(browser, harness: ExplorerHarness, office: str):
-    """Open the Sorcar page and its Office tab; the context, the page and the office's frame,
+    """Open the Sorcar page and its Drive tab; the context, the page and the office's frame,
     which the page has answered for the models of its user."""
     context, page = _open_page(browser, harness)
-    framed = _office_frame(page, office)
-    assert framed.evaluate("Office.ai.ready") is True
+    try:
+        framed = _office_frame(page, office)
+        assert framed.evaluate("Office.ai.ready") is True
+    except BaseException:  # the caller gets no context to close
+        context.close()
+        raise
     return context, page, framed
 
 
@@ -312,6 +390,22 @@ def _until(framed, condition: str) -> None:
         time.sleep(0.02)
 
 
+# Sets `turned` to the number it is given once the page has drawn itself once more and run
+# what was due before; not awaited, as a hidden frame draws nothing.
+TURN = "(n) => { requestAnimationFrame(() => setTimeout(() => { window.turned = n; })); }"
+_TURNS = itertools.count(1)
+
+
+def _turn(framed) -> None:
+    """Return once the office's frame has drawn itself once more and run what was due before.
+
+    Waited for with `_until`'s deadline: ``evaluate`` of a promise has none.
+    """
+    n = next(_TURNS)
+    framed.evaluate(TURN, n)
+    _until(framed, f"window.turned === {n}")
+
+
 def _nonce(page) -> str:
     """The nonce the Sorcar page wrote into the link of its office frame."""
     found = re.search(
@@ -319,6 +413,15 @@ def _nonce(page) -> str:
     )
     assert found is not None
     return found.group(1)
+
+
+def _raw_errors(framed, nonce: str, ids: list[str], asking: str) -> list[list[str]]:
+    """The [id, code] of the error each of *ids* is answered with when *framed* posts the
+    requests of the JavaScript function *asking* to the Sorcar page itself (see
+    ``RAW_ERRORS``); Playwright raises, naming the ids still unanswered, after 30 s."""
+    script = f"(nonce) => ({RAW_ERRORS})(nonce, {json.dumps(ids)}, {asking})"
+    errors: list[list[str]] = framed.evaluate(script, nonce)
+    return errors
 
 
 def _tell(sender, message: dict[str, Any]) -> None:
@@ -364,10 +467,40 @@ def _files_kept(harness: ExplorerHarness) -> bytes:
     return b"\n".join(kept)
 
 
+async def _pages(harness: ExplorerHarness) -> list[ServerConnection]:
+    """The connection of every page of the daemon."""
+    return list(harness.server._printer._remote_clients)
+
+
+async def _close(pages: list[ServerConnection]) -> None:
+    """Close the connections *pages*, as a daemon that goes away does."""
+    for page in pages:
+        await page.close()
+
+
 async def _drop_pages(harness: ExplorerHarness) -> None:
     """Close the connection of every page of the daemon, as a daemon that goes away does."""
-    for page in list(harness.server._printer._remote_clients):
-        await page.close()
+    await _close(await _pages(harness))
+
+
+def _is_none_of(pages: list[ServerConnection], frame_locals: dict[str, Any]) -> bool:
+    """Whether a ``_ws_handler`` call serves a connection that is none of *pages*: a *matching*
+    of ``Pause``, bound with ``partial``."""
+    return frame_locals["websocket"] not in pages
+
+
+@contextlib.contextmanager
+def _pages_dropped(harness: ExplorerHarness) -> Iterator[None]:
+    """Close the connection of every page of the daemon, as a daemon that goes away does, and
+    hold the daemon where it would serve the next connection until the block is left: no page
+    is connected again inside it.  (A browser that is taken offline instead keeps back what
+    its open socket is sent from then on: a text of an answer that comes before the close
+    keeps the close from the page, which then hears of it a minute later.)"""
+    pages = harness.run(_pages(harness))
+    serves_another = functools.partial(_is_none_of, pages)
+    with Pause(RemoteAccessServer._ws_handler.__code__, serves_another):
+        harness.run(_close(pages))
+        yield
 
 
 def _spent(harness: ExplorerHarness, model: str = MODEL) -> dict[str, Any]:
@@ -376,6 +509,12 @@ def _spent(harness: ExplorerHarness, model: str = MODEL) -> dict[str, Any]:
     report = _request(harness, {"type": "getSpendReport"}, "spendReport")
     rows = [row for row in report["totalByModel"] if row["model"] == model]
     return rows[0] if rows else {"cost": 0.0, "tokens": 0, "tasks": 0}
+
+
+def spent_at_least(spent: float, asked: float) -> bool:
+    """Whether *spent*, a difference of two totals of the Spend panel, is at least *asked*: the
+    floating-point error of the subtraction aside."""
+    return spent >= asked or math.isclose(spent, asked, rel_tol=1e-9)
 
 
 async def _signed_in(stack: contextlib.AsyncExitStack, ws_url: str) -> ClientConnection:
@@ -510,6 +649,7 @@ async def _asked_beside(
         return heard, beside
 
 
+@asks_a_model
 def test_a_request_names_no_place_and_only_its_page_hears_the_answer(
     harness: ExplorerHarness,
 ) -> None:
@@ -552,8 +692,47 @@ def test_a_request_names_no_place_and_only_its_page_hears_the_answer(
     assert [event["event"] for event in beside] == ["ready"] and beside[0]["limits"] == LIMITS
 
 
-async def _crowd(ws_url: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Ask more chats at once than a tab may, and than the daemon runs; what was heard.
+def _held_at_entry(entered: list[str], go: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note the id of the chat whose worker enters ``_run_chat`` and hold the worker until
+    *go* is set (60 s at most): a *matching* of ``Pause``, bound with ``partial``.  It never
+    pauses, so each worker is held, not the first alone."""
+    entered.append(frame_locals["key"][2])
+    go.wait(60)
+    return False
+
+
+def _ends_chat(chat_id: str, frame_locals: dict[str, Any]) -> bool:
+    """Whether a ``_reply`` call sends the last event of the chat *chat_id*: a *matching* of
+    ``Pause``, bound with ``partial``."""
+    return frame_locals["chat_id"] == chat_id and frame_locals["event"] in ("done", "error")
+
+
+def _end_held(chat_id: str) -> Pause:
+    """The daemon held where it sends the last event of the chat *chat_id*, until released."""
+    return Pause(office_ai._reply.__code__, functools.partial(_ends_chat, chat_id))
+
+
+@contextlib.contextmanager
+def _workers_held() -> Iterator[tuple[list[str], threading.Event]]:
+    """Hold every chat worker of the daemon where it starts, before its model call, until
+    the event yielded is set or the block is left; the list yielded is the ids of the chats
+    whose workers started.  A held chat keeps its slot: what is admitted meanwhile is what the
+    slots allow, however fast a model answers."""
+    entered: list[str] = []
+    go = threading.Event()
+    with Pause(office_ai._run_chat.__code__, functools.partial(_held_at_entry, entered, go)):
+        try:
+            yield entered, go
+        finally:
+            go.set()
+
+
+async def _crowd(
+    ws_url: str, entered: list[str], go: threading.Event
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Ask more chats at once than a tab may, and than the daemon runs, while their workers
+    are held (``_workers_held``); the refusals heard then, the chats admitted, and what the
+    admitted ones end with once *go* is set.
 
     Nine chats of one tab, eight of each of three more and one of a fifth; then, when all
     have ended, a chat with a time limit it cannot meet and one that the page's end cancels.
@@ -564,30 +743,45 @@ async def _crowd(ws_url: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]
         for tab, chats in (("tab-1", 9), ("tab-2", 8), ("tab-3", 8), ("tab-4", 8), ("tab-5", 1)):
             for number in range(chats):
                 await page.send(_command("chat", f"{tab}.{number}", request, bridge=tab))
-        crowd = await _replies(page, 34)
+        refused = await _replies(page, 2)  # nothing admitted can end while it is held
+        deadline = time.monotonic() + 30
+        while len(entered) < office_ai._CHATS_MAX:
+            assert time.monotonic() < deadline, entered
+            await asyncio.sleep(0.02)
+        admitted = list(entered)
+        go.set()
+        crowd = await _replies(page, office_ai._CHATS_MAX)
         await page.send(_command("chat", "slow", {**LONG, "timeout": 1}))
         slow = await _replies(page, 1)
         await page.send(_command("chat", "left", {**LONG, "stream": True}))
         while json.loads(await asyncio.wait_for(page.recv(), 50)).get("event") != "text":
             pass
-        return crowd, slow
+        return refused, admitted, crowd, slow
 
 
+@asks_a_model
 def test_the_daemon_runs_eight_chats_of_a_tab_and_thirty_two_in_all(
     harness: ExplorerHarness,
 ) -> None:
     """Invariant 3: the chats at a time, the time limit, and the end of the page that asked."""
-    crowd, slow = harness.run(_crowd(harness.ws_url))
-    done = [event for event in crowd if event["event"] == "done"]
-    busy = [event["id"] for event in crowd if event.get("error", {}).get("code") == "busy"]
-    assert len(done) == 32 and len(busy) == 2
-    assert sum(chat.startswith("tab-1.") for chat in busy) >= 1
-    assert all("40" in event["result"]["message"]["content"] for event in done)
+    with _workers_held() as (entered, go):
+        refused, admitted, crowd, slow = harness.run(_crowd(harness.ws_url, entered, go))
+    # The ninth chat of a tab, and the thirty-third in all, while every slot is taken.
+    assert [(event["id"], event["error"]["code"]) for event in refused] == [
+        ("tab-1.8", "busy"),
+        ("tab-5.0", "busy"),
+    ]
+    assert len(admitted) == office_ai._CHATS_MAX
+    assert {event["id"] for event in crowd} == set(admitted)
+    assert "tab-1.8" not in admitted and "tab-5.0" not in admitted
+    assert all(event["event"] == "done" for event in crowd)
+    assert all("40" in event["result"]["message"]["content"] for event in crowd)
     assert slow[-1]["error"]["code"] == "timeout"
     # The page that asked the last chat is gone: nobody reads the essay, and nobody writes it.
     assert _chats_settle_at(0, 10)
 
 
+@frames_the_office
 def test_a_chat_is_answered_by_the_users_model_and_its_cost_is_accounted(
     browser,
     harness: ExplorerHarness,
@@ -599,12 +793,13 @@ def test_a_chat_is_answered_by_the_users_model_and_its_cost_is_accounted(
     monkeypatch.setenv("KISS_MODEL", MODEL)  # the user's default, where no setting names another
     caplog.set_level(logging.INFO)
     caplog.set_level(logging.DEBUG, logger="kiss")
+    first_day = time.strftime("%Y-%m-%d")
     before = _spent(harness)
     context, page, framed = _open_office(browser, harness, office)
     try:
         assert page.locator("iframe.office-frame").get_attribute("sandbox") == SANDBOX
         assert framed.evaluate("[Office.ai.available, Office.ai.limits]") == [True, LIMITS]
-        listed = framed.evaluate("Office.ai.models()")
+        listed = framed.evaluate(ANSWERED.format(promise="Office.ai.models()"))
         names = [model["name"] for model in listed["models"]]
         offered = harness.server._agent_server._offered_models()
         agents = [str(e["name"]) for e in offered if str(e["name"]).startswith(("cc/", "codex/"))]
@@ -667,12 +862,14 @@ def test_a_chat_is_answered_by_the_users_model_and_its_cost_is_accounted(
     finally:
         context.close()
     after = _spent(harness)
+    days = len({first_day, time.strftime("%Y-%m-%d")})
     calls = [by_default, named, capital, product]
-    assert after["cost"] - before["cost"] >= sum(answer["cost"] for answer in calls)
+    spent, asked = after["cost"] - before["cost"], sum(answer["cost"] for answer in calls)
+    assert spent_at_least(spent, asked), (spent, asked)
     assert after["tokens"] - before["tokens"] >= sum(
         answer["usage"]["total_tokens"] for answer in calls
     )
-    assert after["tasks"] - before["tasks"] in (0, 1)  # one row a day for the model
+    assert after["tasks"] - before["tasks"] in range(days + 1)  # a row a day for the model
     kept = _history_text(harness)
     assert "KISS Office AI" in kept and marker not in kept and "Paris" not in kept
     assert marker.encode() not in _files_kept(harness)
@@ -682,17 +879,25 @@ def test_a_chat_is_answered_by_the_users_model_and_its_cost_is_accounted(
 @posix_only("the launcher forks its two processes")
 def test_two_processes_on_one_home_record_every_charge(tmp_path: Path) -> None:
     """Invariant 4: the charges of two processes that both find no row yet are both kept."""
-    launched = subprocess.run(
+    # Both charges are of one local day: a time zone where it is about noon now.
+    ahead = 12 - time.gmtime().tm_hour
+    launched = run_process_group(
         [sys.executable, "-c", RACE],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env={**os.environ, "KISS_HOME": str(tmp_path), "PYTHONPATH": os.pathsep.join(sys.path)},
+        180,
+        env={
+            **os.environ,
+            "KISS_HOME": str(tmp_path),
+            "PYTHONPATH": os.pathsep.join(sys.path),
+            "TZ": f"NOON{-ahead:+d}",  # POSIX counts the hours west of UTC
+        },
     )
     assert launched.returncode == 0, launched.stderr
     with contextlib.closing(sqlite3.connect(tmp_path / "history.db")) as db:
-        rows = db.execute("SELECT steps, tokens, cost, success FROM task_history").fetchall()
-    assert rows == [(2, 200, 1.0, 1)], launched.stderr  # one row, the sums of both charges
+        rows = db.execute(
+            "SELECT steps, tokens, cost, success, is_cron FROM task_history"
+        ).fetchall()
+    # One automatic row with the sums of both charges, not a user prompt.
+    assert rows == [(2, 200, 1.0, 1, 1)], launched.stderr
 
 
 def test_a_model_removed_from_the_settings_is_refused_by_the_next_chat(
@@ -711,6 +916,7 @@ def test_a_model_removed_from_the_settings_is_refused_by_the_next_chat(
     assert refused == {"c1": "model_not_allowed"}
 
 
+@asks_a_model
 def test_a_router_of_the_picker_runs_a_chat_on_its_session_model(
     harness: ExplorerHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -762,19 +968,214 @@ def test_a_router_of_the_picker_runs_a_chat_on_its_session_model(
     ]
 
 
+def _offered_with(router: str) -> tuple[list[dict[str, Any]], str]:
+    """What a daemon offers: the router *router* and MODEL."""
+    return [
+        {"name": router, "vendor": "Router", "inp": 0.0, "out": 0.0},
+        {"name": MODEL, "vendor": "Anthropic", "inp": 1.0, "out": 5.0},
+    ], MODEL
+
+
+def _listed(router: str = "officeslow") -> list[str]:
+    """The names a ``models`` request lists where *router* is offered."""
+    command = {"connId": "c1", "bridge": "b1", "id": "i1", "op": "models"}
+    offered = functools.partial(_offered_with, router)
+    heard: list[dict[str, Any]] = []  # its own: chats of the test send to theirs meanwhile
+    office_ai.handle(command, "", offered, functools.partial(_append, heard))
+    (listing,) = heard
+    return [model["name"] for model in listing["models"]]
+
+
+def _list_into(listings: list[list[str]]) -> None:
+    """Append to *listings* what ``_listed`` lists: the work of a thread that lists."""
+    listings.append(_listed())
+
+
+def _append(heard: list[dict[str, Any]], event: dict[str, Any], conn_id: str) -> None:
+    """The ``send`` of the bridge in ``_listed``: *event* is appended to *heard*."""
+    heard.append(event)
+
+
+def _session_readers() -> int:
+    """How many routers' settings the bridge is reading now: each has a thread of this name."""
+    return sum(thread.name == "office-ai-session-model" for thread in threading.enumerate())
+
+
+def _router_work(producers: list[threading.Thread]) -> list[str]:
+    """The threads that may still read a router: *producers* alive, chats and readers."""
+    names = ("office-ai-chat", "office-ai-session-model", "sea-model-check")
+    return [thread.name for thread in producers if thread.is_alive()] + [
+        thread.name for thread in threading.enumerate() if thread.name in names
+    ]
+
+
+@contextlib.contextmanager
+def _gates(*gates: Path) -> Iterator[list[threading.Thread]]:
+    """The FIFOs *gates*, which routers' code reads, and a list for the test's own threads
+    that list models: at the end each gate is written to until none of those threads, no
+    chat and no router reader runs (10 s at most, else the test fails), however it ended, so
+    nothing reads a router once the registry is restored."""
+    for gate in gates:
+        os.mkfifo(gate)
+    producers: list[threading.Thread] = []
+    try:
+        yield producers
+    finally:
+        deadline = time.monotonic() + 10
+        while _router_work(producers) and time.monotonic() < deadline:
+            for gate in gates:
+                _open_gate(gate)
+            time.sleep(0.02)
+        assert not _router_work(producers), _router_work(producers)
+
+
+def _open_gate(gate: Path) -> bool:
+    """Write to the FIFO *gate* where a reader has it open; whether one had."""
+    try:
+        writer = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:  # ENXIO: no reader has opened it
+        return False
+    try:
+        os.write(writer, b"x")
+    finally:
+        os.close(writer)
+    return True
+
+
+def _readers_settle_at(count: int) -> bool:
+    """Whether the bridge reads *count* routers' settings within 10 s."""
+    deadline = time.monotonic() + 10
+    while _session_readers() != count and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return _session_readers() == count
+
+
+def _release(gate: Path) -> None:
+    """Let the reader that opens the FIFO *gate* within 10 s read it."""
+    deadline = time.monotonic() + 10
+    while not _open_gate(gate):
+        assert time.monotonic() < deadline, f"nobody read {gate}"
+        time.sleep(0.02)
+
+
+def _held(gate: Path) -> str:
+    """Router settings that answer MODEL once the FIFO *gate* is written."""
+    read = f"__import__('pathlib').Path({str(gate)!r}).read_text()"  # closes the FIFO it read
+    return f"{read} and settings | {{'model': {MODEL!r}}}"
+
+
+def _chat_ended(
+    heard: list[dict[str, Any]], chat_id: str, request: dict[str, Any], router: str = "officeslow",
+) -> str:
+    """The error code the chat *request* ends with within 2 s where *router* is offered,
+    cancelled 0.2 s in unless it sets a timeout (``""`` when it has not ended by then)."""
+    command = {"connId": "c1", "bridge": "b1", "id": chat_id, "op": "chat", "request": request}
+    send, offered = functools.partial(_append, heard), functools.partial(_offered_with, router)
+    office_ai.handle(command, "", offered, send)
+    if "timeout" not in request:
+        time.sleep(0.2)
+        office_ai.handle({**command, "op": "cancel"}, "", offered, send)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        ends = [e for e in list(heard) if e["id"] == chat_id and e["event"] in ("done", "error")]
+        if ends:
+            return str(ends[0].get("error", {}).get("code", "done"))
+        time.sleep(0.02)
+    return ""
+
+
+@posix_only("the router's settings() waits on a FIFO")
+def test_a_router_whose_settings_do_not_return_holds_no_listing(tmp_path: Path) -> None:
+    """A router whose ``settings()`` does not return (it reads a FIFO nobody writes yet) holds
+    no chat past its timeout or its cancel, and is left out of a models listing after
+    ``MODEL_CHECK_TIMEOUT_SECONDS``; a later listing is answered at once and starts no second
+    reader, and the router edited to answer is listed though the old text's reader still
+    waits."""
+    gate = tmp_path / "gate"
+    heard: list[dict[str, Any]] = []
+    listings: list[list[str]] = []
+    with routers_picked(tmp_path, {"officeslow": _held(gate)}), _gates(gate) as producers:
+        asker = threading.Thread(target=_list_into, args=(listings,), daemon=True)
+        producers.append(asker)
+        asker.start()
+        ask = {"messages": [{"role": "user", "content": "Say hi."}], "model": MODEL}
+        assert _chat_ended(heard, "t1", {**ask, "timeout": 0.2}) == "timeout"
+        assert _chat_ended(heard, "t2", ask) == "cancelled"
+        asker.join(sea_commands.MODEL_CHECK_TIMEOUT_SECONDS + 10)
+        assert not asker.is_alive() and listings == [[MODEL]]
+        started = time.monotonic()
+        assert _listed() == [MODEL] and time.monotonic() - started < 1
+        assert _session_readers() == 1
+        script = tmp_path / "officeslow" / "officeslow_sea.py"
+        script.write_text(ROUTER_SEA.format(settings=ROUTERS[ROUTER]), encoding="utf-8")
+        assert _listed() == ["officeslow", MODEL]
+        _release(gate)  # the old reader's open has been waiting for a writer
+
+
+@posix_only("the router's base class waits on a FIFO")
+def test_a_router_whose_base_is_repaired_is_listed_once_a_thread_is_free(tmp_path: Path) -> None:
+    """An edit of a router's base class alone is a new revision of the router: each of two
+    held texts of the base has a reader, a third text is not read beside them (no answer of
+    another text is its model), and once one of them has returned the repaired router is
+    listed."""
+    gates = [tmp_path / "g1", tmp_path / "gate2"]  # held texts of two sizes: two revisions
+    base = tmp_path / "base.py"
+    script = tmp_path / "officebased" / "officebased_sea.py"
+    script.parent.mkdir()
+    script.write_text(
+        "from kiss.agents.sorcar.sea_commands import sea_class\n\n\n"
+        f"class Sea(sea_class({str(base)!r})):\n    pass\n",
+        encoding="utf-8",
+    )
+    heard: list[dict[str, Any]] = []
+    ask = {"messages": [{"role": "user", "content": "Say hi."}], "model": MODEL, "timeout": 0.2}
+    with routers_picked(tmp_path, {}), _gates(*gates):
+        for number, gate in enumerate(gates):
+            base.write_text(ROUTER_SEA.format(settings=_held(gate)), encoding="utf-8")
+            assert _chat_ended(heard, f"b{number}", ask, "officebased") == "timeout"
+            assert _readers_settle_at(number + 1)
+        base.write_text(ROUTER_SEA.format(settings=ROUTERS[ROUTER]), encoding="utf-8")
+        assert _listed("officebased") == [MODEL] and _session_readers() == 2
+        _release(gates[0])
+        assert _readers_settle_at(1)
+        assert _listed("officebased") == ["officebased", MODEL]
+        _release(gates[1])
+        assert _readers_settle_at(0)
+
+
+@posix_only("the router's register_as_model() waits on a FIFO")
+def test_a_chat_ends_while_the_picker_waits_for_a_router(tmp_path: Path) -> None:
+    """A chat whose model list waits for a router's ``register_as_model()`` (it reads a FIFO
+    nobody writes yet) ends at its timeout and at its cancel, not at the picker's deadline."""
+    gate = tmp_path / "gate"
+    script = tmp_path / "officereg" / "officereg_sea.py"
+    script.parent.mkdir()
+    held = ROUTER_SEA.format(settings=ROUTERS[ROUTER]).replace(
+        "return True", f"return __import__('pathlib').Path({str(gate)!r}).read_text() == 'x'"
+    )
+    script.write_text(held, encoding="utf-8")
+    heard: list[dict[str, Any]] = []
+    ask = {"messages": [{"role": "user", "content": "Say hi."}], "model": MODEL}
+    with routers_picked(tmp_path, {}), _gates(gate):
+        assert _chat_ended(heard, "r1", {**ask, "timeout": 0.2}, "officereg") == "timeout"
+        assert _chat_ended(heard, "r2", ask, "officereg") == "cancelled"
+        _release(gate)
+        assert _listed("officereg") == ["officereg", MODEL]
+
+
+@frames_the_office
 def test_text_streams_before_the_final_message(
     browser, harness: ExplorerHarness, office: str
 ) -> None:
     context, _page, framed = _open_office(browser, harness, office)
     try:
         framed.evaluate(START, {"messages": [COUNT], "model": MODEL})
-        # Text is there while the chat has not ended.
-        early = framed.evaluate("""async () => {
-          while (!pieces.length) await new Promise((resolve) => setTimeout(resolve, 5));
-          return Promise.race([asked, 'pending']);
-        }""")
-        assert early == "pending"
-        answer = framed.evaluate("asked")["result"]
+        _until(framed, "settled")
+        ended = framed.evaluate("asked")
+        assert "result" in ended, ended
+        answer = ended["result"]
+        # Text was there while the chat had not ended.
+        assert framed.evaluate("textBeforeEnd") is True
         pieces = framed.evaluate("pieces")
         assert len(pieces) > 1 and "".join(pieces) == answer["message"]["content"]
         assert re.findall(r"\d+", answer["message"]["content"]) == [str(n) for n in range(1, 41)]
@@ -782,6 +1183,7 @@ def test_text_streams_before_the_final_message(
         context.close()
 
 
+@frames_the_office
 def test_a_tool_call_is_answered_by_the_page_and_the_model_uses_the_value(
     browser,
     harness: ExplorerHarness,
@@ -818,6 +1220,7 @@ def test_a_tool_call_is_answered_by_the_page_and_the_model_uses_the_value(
         context.close()
 
 
+@frames_the_office
 def test_a_picture_is_seen_by_the_model(browser, harness: ExplorerHarness, office: str) -> None:
     context, _page, framed = _open_office(browser, harness, office)
     try:
@@ -833,6 +1236,7 @@ def test_a_picture_is_seen_by_the_model(browser, harness: ExplorerHarness, offic
         context.close()
 
 
+@frames_the_office
 def test_a_pdf_is_read_by_the_model(browser, harness: ExplorerHarness, office: str) -> None:
     """A user's message may hold a PDF (the import of a table from a PDF sends one): the
     model reads what the page of the PDF shows."""
@@ -850,6 +1254,7 @@ def test_a_pdf_is_read_by_the_model(browser, harness: ExplorerHarness, office: s
         context.close()
 
 
+@frames_the_office
 def test_an_abort_a_closed_tab_and_a_lost_daemon_stop_the_model(
     browser,
     harness: ExplorerHarness,
@@ -899,9 +1304,15 @@ def test_an_abort_a_closed_tab_and_a_lost_daemon_stop_the_model(
         }""",
             [{"messages": [PONG], "model": MODEL}, _nonce(page)],
         )
-        harness.run(_drop_pages(harness))
-        assert framed.evaluate("lost") == [{"code": "unavailable"}, "unavailable", "unavailable"]
-        assert "quiet" not in framed.evaluate("heard")
+        # The daemon serves no connection meanwhile: the page cannot connect again before the
+        # frame has asked.
+        with _pages_dropped(harness):
+            assert framed.evaluate(ANSWERED.format(promise="lost")) == [
+                {"code": "unavailable"},
+                "unavailable",
+                "unavailable",
+            ]
+            assert "quiet" not in framed.evaluate("heard")
         assert _chats_settle_at(0, 10)
         # The page connects again by itself: the same frame asks again.
         page.wait_for_function(
@@ -924,15 +1335,16 @@ def test_an_abort_a_closed_tab_and_a_lost_daemon_stop_the_model(
         context.close()
 
 
+@frames_the_office
 def test_a_burst_waits_for_its_turn_and_every_chat_completes(
     browser, harness: ExplorerHarness, office: str
 ) -> None:
     context, _page, framed = _open_office(browser, harness, office)
-    most = 0
     try:
-        # Twenty chats at once, of which the last is taken back while it waits.
-        framed.evaluate(
-            """(model) => {
+        with _workers_held() as (entered, go):
+            # Twenty chats at once, of which the last is taken back while it waits.
+            framed.evaluate(
+                """(model) => {
           const stop = new AbortController();
           const count = (n) => `Count from ${n} to ${n + 30}, one number per line.`;
           const ask = (n) => Office.ai.chat({
@@ -945,23 +1357,29 @@ def test_a_burst_waits_for_its_turn_and_every_chat_completes(
           });
           stop.abort();
         }""",
-            MODEL,
-        )
+                MODEL,
+            )
+            # While no chat can end, the page has as many running as a tab may, all admitted.
+            assert wait_for(lambda: len(entered) >= LIMITS["concurrent"], 30), entered
+            with office_ai._chats_lock:
+                occupied = len(office_ai._chats)
+            admitted = list(entered)
+            go.set()
         deadline = time.monotonic() + 120
         while (answers := framed.evaluate("answers")) is None:
             assert time.monotonic() < deadline
-            most = max(most, _chats_running())
-            time.sleep(0.01)
+            time.sleep(0.05)
     finally:
         context.close()
+    assert len(admitted) == occupied == LIMITS["concurrent"]
     assert answers[-1] == "cancelled"
+    # More than the daemon lets a tab run were asked, and none was turned away: they waited.
     for at, answer in enumerate(answers[:-1]):
         first = 100 * (at + 1)
         assert str(first) in answer and str(first + 30) in answer
-    # More than the daemon lets a tab run were asked, and none was turned away: they waited.
-    assert most == LIMITS["concurrent"]
 
 
+@opens_the_office_tile
 def test_the_sorcar_page_hears_only_its_office_frame_with_its_nonce(
     browser,
     harness: ExplorerHarness,
@@ -995,39 +1413,53 @@ def test_the_sorcar_page_hears_only_its_office_frame_with_its_nonce(
         context.close()
 
 
+@frames_the_office
 def test_the_office_hears_only_its_parent_with_its_nonce(
     browser, harness: ExplorerHarness, office: str
 ) -> None:
     """Invariant 1, the office's page: only its parent's message with the nonce is a reply."""
     context, page, framed = _open_office(browser, harness, office)
+    first, second = _end_held("1"), _end_held("2")  # the page's first request has the id 1
     try:
-        nonce, stranger = _nonce(page), _stranger(page)
-        request = {"messages": [COUNT], "model": MODEL}
-        framed.evaluate(START, request)
-        _until(framed, "pieces.length > 0")
-        for chat in ("1", "2"):  # the page's first request has the id 1
-            done = {"type": "done", "id": chat, "result": FORGED}
-            text = {"type": "text", "id": chat, "text": "FORGED"}
-            page.evaluate(POST, ["own", {**done, "nonce": "0" * 32}])  # the parent, another nonce
-            page.evaluate(POST, ["own", {**text, "nonce": "0" * 32}])
-            page.evaluate(POST, ["own", done])  # and none
-            stranger.evaluate(
-                POST, ["office", {**done, "nonce": nonce}]
-            )  # the nonce, another window
-            stranger.evaluate(POST, ["office", {**text, "nonce": nonce}])
-        answer = framed.evaluate("asked")["result"]
-        assert "FORGED" not in answer["message"]["content"] + "".join(framed.evaluate("pieces"))
-        assert "40" in answer["message"]["content"] and answer["cost"] > 0
-        # The same message from the parent with the nonce is the reply: nothing else differed.
-        framed.evaluate(START, request)
-        _until(framed, "pieces.length > 0")
-        page.evaluate(POST, ["own", {"type": "done", "id": "2", "result": FORGED, "nonce": nonce}])
-        assert framed.evaluate("asked") == {"result": FORGED}
+        with Pauses(first, second):
+            nonce, stranger = _nonce(page), _stranger(page)
+            request = {"messages": [COUNT], "model": MODEL}
+            framed.evaluate(FORGERIES_SEEN)
+            framed.evaluate(START, request)
+            assert first.paused.wait(60)  # the model has answered; the page has not heard it
+            for chat in ("1", "2"):
+                done = {"type": "done", "id": chat, "result": FORGED}
+                text = {"type": "text", "id": chat, "text": "FORGED"}
+                page.evaluate(POST, ["own", {**done, "nonce": "0" * 32}])  # another nonce
+                page.evaluate(POST, ["own", {**text, "nonce": "0" * 32}])
+                page.evaluate(POST, ["own", done])  # and none
+                stranger.evaluate(
+                    POST, ["office", {**done, "nonce": nonce}]
+                )  # the nonce, another window
+                stranger.evaluate(POST, ["office", {**text, "nonce": nonce}])
+            _until(framed, "forgeries === 10")  # the office has had every one of them
+            assert framed.evaluate("settled") is False
+            first.release()
+            answer = framed.evaluate(ANSWERED.format(promise="asked"))["result"]
+            assert "FORGED" not in answer["message"]["content"] + "".join(
+                framed.evaluate("pieces")
+            )
+            assert "40" in answer["message"]["content"] and answer["cost"] > 0
+            # The same message from the parent with the nonce is the reply: nothing else
+            # differed.  The daemon's own last event of this chat waits meanwhile.
+            framed.evaluate(START, request)
+            assert second.paused.wait(60)
+            page.evaluate(
+                POST, ["own", {"type": "done", "id": "2", "result": FORGED, "nonce": nonce}]
+            )
+            assert framed.evaluate(ANSWERED.format(promise="asked")) == {"result": FORGED}
     finally:
         context.close()
+    assert not first.expired and not second.expired
     assert _chats_settle_at(0, 30)
 
 
+@needs_office
 def test_a_frame_the_page_did_not_make_is_not_answered_and_works_without_ai(
     browser,
     harness: ExplorerHarness,
@@ -1083,14 +1515,15 @@ def test_a_frame_the_page_did_not_make_is_not_answered_and_works_without_ai(
         context.close()
 
 
+@needs_office
 def test_the_office_opened_in_a_window_of_its_own_has_no_ai(
     browser, harness: ExplorerHarness, office: str
 ) -> None:
     """Invariant 5: without a parent nothing is asked and nothing is thrown."""
     link = _request(harness, {"type": "officeOpen", "theme": "dark"}, "officeLink")["url"]
     context = browser.new_context(viewport={"width": 1300, "height": 800})
-    page = context.new_page()
     try:
+        page = context.new_page()
         errors: list[str] = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.on("console", lambda said: errors.append(said.text) if said.type == "error" else None)
@@ -1112,6 +1545,8 @@ def test_the_office_opened_in_a_window_of_its_own_has_no_ai(
         context.close()
 
 
+@needs_office
+@the_tile_opens_the_office
 def test_a_chat_before_the_hello_is_refused_by_the_sorcar_page(
     browser, harness: ExplorerHarness, office: str
 ) -> None:
@@ -1121,24 +1556,20 @@ def test_a_chat_before_the_hello_is_refused_by_the_sorcar_page(
     try:
         context.route("**/office/ai.js", lambda route: route.abort())
         _show_view(page, "launcher")
-        page.click("#office-btn")
+        page.click("#documents-btn")
         inside = page.frame_locator("iframe.office-frame")
         inside.locator("body[data-status='online']").wait_for(timeout=30000)
         framed = next(one for one in page.frames if one.url.startswith(office))
         assert framed.evaluate("typeof Office.ai") == "undefined"
-        refused = framed.evaluate(
-            """(nonce) => new Promise((resolve) => {
-          const heard = [];
-          addEventListener('message', ({data}) => {
-            if (['early', 'sound'].includes(data.id)) heard.push([data.id, data.error.code]);
-            if (heard.length === 2) resolve(heard);
-          });
-          const ask = (message) => parent.postMessage({kissOfficeAi: 1, nonce, ...message}, '*');
+        refused = _raw_errors(
+            framed,
+            _nonce(page),
+            ["early", "sound"],
+            """(ask) => {
           const request = {messages: [{role: 'user', content: 'hello'}]};
           ask({type: 'chat', id: 'early', request});
           ask({type: 'transcribe', id: 'sound', audio: 'AAAA'});
-        })""",
-            _nonce(page),
+        }""",
         )
         assert refused == [["early", "unavailable"], ["sound", "unavailable"]]
         assert _chats_running() == 0
@@ -1146,6 +1577,7 @@ def test_a_chat_before_the_hello_is_refused_by_the_sorcar_page(
         context.close()
 
 
+@frames_the_office
 def test_a_request_that_is_too_large_is_refused_by_each_page(
     browser, harness: ExplorerHarness, office: str
 ) -> None:
@@ -1166,24 +1598,17 @@ def test_a_request_that_is_too_large_is_refused_by_each_page(
         # A frame that does not ask through Office.ai: the Sorcar page measures the request
         # itself.  This one is larger than a frame the daemon takes from a page (64 MiB): put
         # on the page's connection it would have cost the page that connection.
-        raw = framed.evaluate(
-            """async (nonce) => {
-          const answers = new Promise((resolve) => {
-            const heard = [];
-            addEventListener('message', ({data}) => {
-              if (['raw', 'ring'].includes(data.id)) heard.push([data.id, data.error.code]);
-              if (heard.length === 2) resolve(heard);
-            });
-          });
-          const ask = (id, request) =>
-            parent.postMessage({kissOfficeAi: 1, nonce, type: 'chat', id, request}, '*');
+        raw = _raw_errors(
+            framed,
+            _nonce(page),
+            ["raw", "ring"],
+            """(ask) => {
           const ring = {};
           ring.ring = ring;
-          ask('raw', {messages: [{role: 'user', content: 'x'.repeat(70 << 20)}]});
-          ask('ring', ring);
-          return answers;
+          const long = {messages: [{role: 'user', content: 'x'.repeat(70 << 20)}]};
+          ask({type: 'chat', id: 'raw', request: long});
+          ask({type: 'chat', id: 'ring', request: ring});
         }""",
-            _nonce(page),
         )
         assert raw == [["raw", "too_large"], ["ring", "bad_request"]]
         assert (

@@ -65,11 +65,8 @@ from kiss.tests.server.test_browser_tab_service import (
     page_server,  # noqa: F401 - pytest fixture
 )
 
-_HOLD = 3.0
-"""Seconds the tests keep the service's lifecycle lock after the Stop."""
-
-_SLICE_MARGIN = 1.5
-"""How soon after the Stop the task thread must have left the service."""
+_HOLD_DEADLINE = 120.0
+"""Seconds a held lifecycle lock is kept at most, should a test fail before releasing it."""
 
 
 class _Caller(threading.Thread):
@@ -79,54 +76,69 @@ class _Caller(threading.Thread):
         super().__init__(daemon=True)
         self.call = call
         self.error: BaseException | None = None
-        self.ended_at = 0.0
 
     def run(self) -> None:
         try:
             self.call()
         except BaseException as exc:  # noqa: BLE001 - the injected Stop is the outcome
             self.error = exc
-        self.ended_at = time.monotonic()
 
 
-async def _hold_lifecycle_lock(service: BrowserTabService, seconds: float) -> None:
-    """Keep the service's lifecycle lock, as a launch, close or teardown does."""
-    async with service._launch_lock:
-        await asyncio.sleep(seconds)
+class _HeldLock:
+    """The service's lifecycle lock, kept on its loop until :meth:`release`.
+
+    As a launch, close or teardown in progress keeps it: every open
+    queues behind it for as long as the test wants.
+    """
+
+    def __init__(self, service: BrowserTabService) -> None:
+        self._loop = ensure_loop(service)
+        self._released = asyncio.Event()
+        self.future = asyncio.run_coroutine_threadsafe(self._hold(service), self._loop)
+        _wait(service._launch_lock.locked, "the lock held")
+
+    async def _hold(self, service: BrowserTabService) -> None:
+        async with service._launch_lock:
+            await asyncio.wait_for(self._released.wait(), _HOLD_DEADLINE)
+
+    def release(self) -> None:
+        """Let the lock go (from any thread)."""
+        self._loop.call_soon_threadsafe(self._released.set)
 
 
 def _stop_while_queued(
-    service: BrowserTabService, call: Callable[[], object],
-) -> concurrent.futures.Future[None]:
-    """Stop a task thread whose *call* waits behind the held lifecycle lock.
+    service: BrowserTabService, held: _HeldLock, call: Callable[[], object],
+) -> None:
+    """Stop a task thread whose *call* waits behind the *held* lifecycle lock.
 
-    Returns the future of the hold (done :data:`_HOLD` seconds after the
-    Stop), once the thread has ended with the injected interrupt.
+    The thread must end with the injected interrupt while the lock is
+    still held: the Stop did not wait for the open.
     """
-    loop = ensure_loop(service)
-    held = asyncio.run_coroutine_threadsafe(_hold_lifecycle_lock(service, _HOLD), loop)
-    _wait(service._launch_lock.locked, "the lock held")
     caller = _Caller(call)
     caller.start()
     _wait(lambda: service._launch_lock._waiters, "the open queued behind the lock")
-    stopped_at = time.monotonic()
     assert caller.ident is not None
     assert inject_async_exception(caller.ident, KeyboardInterrupt) == 1
-    caller.join(_HOLD + 120)
+    caller.join(30)
+    assert not caller.is_alive(), "the Stop waited for the open"
     assert isinstance(caller.error, KeyboardInterrupt), caller.error
-    assert caller.ended_at - stopped_at < _SLICE_MARGIN, "the Stop waited for the open"
-    assert not held.done(), "the thread left before the open could go on"
-    return held
+    assert not held.future.done(), "the lock was let go before the thread left"
 
 
 def test_stop_reaches_an_agent_waiting_for_the_browser(tmp_path: Path) -> None:
     service = BrowserTabService(ConnPrinter(), tmp_path / "profile")
+    held = _HeldLock(service)
     try:
-        _stop_while_queued(service, service.open_for_agent)
+        _stop_while_queued(service, held, service.open_for_agent)
     finally:
         # Shut down while the open is still queued: it then finds the
         # service closed and launches nothing.
-        service.shutdown()
+        shutdown = threading.Thread(target=service.shutdown, daemon=True)
+        shutdown.start()
+        _wait(lambda: service._closed, "the shutdown started")
+        held.release()
+        shutdown.join(60)
+    assert not shutdown.is_alive(), "the shutdown never ended"
 
 
 def _loop_threads() -> set[threading.Thread]:
@@ -259,6 +271,12 @@ def _profiled(hook: Callable[..., None], call: Callable[[], object]) -> None:
         sys.setprofile(None)
 
 
+def _busy_until(busy: threading.Event, free: threading.Event) -> None:
+    """On the loop thread: keep the loop busy (*busy* set) until *free* is set."""
+    busy.set()
+    free.wait(_HOLD_DEADLINE)
+
+
 def _stopped_as_it_takes_its_lock(call: Callable[[], object], taker: Any, *under: Any) -> None:
     """Make *call* on a task thread stopped where *taker*, running in *under*, took its lock."""
     caller = _Caller(functools.partial(_profiled, stop_as_it_takes_its_lock(taker, *under), call))
@@ -314,14 +332,20 @@ def test_a_stop_as_a_wait_for_the_loop_takes_its_lock_leaves_the_loop_free(
     """
     service = BrowserTabService(ConnPrinter(), tmp_path / "profile")
     try:
-        # The loop is busy: the request is pending when it is waited for.
-        ensure_loop(service).call_soon_threadsafe(time.sleep, 0.2)
-        if under[-1] is _result_in_slices:
-            future = service._run_threadsafe(functools.partial(asyncio.sleep, 0))
-            call: Callable[[], object] = functools.partial(_result_in_slices, future, 10)
-        else:
-            call = functools.partial(service.viewer_gone, "nobody")
-        _stopped_as_it_takes_its_lock(call, taker, *under)
+        # The loop is busy until the Stop has landed: the request is
+        # pending when it is waited for.
+        busy, free = threading.Event(), threading.Event()
+        ensure_loop(service).call_soon_threadsafe(_busy_until, busy, free)
+        assert busy.wait(10), "the loop never ran the blocker"
+        try:
+            if under[-1] is _result_in_slices:
+                future = service._run_threadsafe(functools.partial(asyncio.sleep, 0))
+                call: Callable[[], object] = functools.partial(_result_in_slices, future, 10)
+            else:
+                call = functools.partial(service.viewer_gone, "nobody")
+            _stopped_as_it_takes_its_lock(call, taker, *under)
+        finally:
+            free.set()
         ran = functools.partial(asyncio.sleep, 0, "ran")
         assert service._run_threadsafe(ran).result(10) == "ran"
     finally:
@@ -342,8 +366,12 @@ def _assert_abandoned_tab_closed(service: BrowserTabService, printer: ConnPrinte
 def test_a_stopped_agent_open_closes_the_tab_it_still_opens(daemon: Any) -> None:
     server, printer = daemon
     service = server.browser_tabs
-    held = _stop_while_queued(service, service.open_for_agent)
-    held.result(_HOLD + 10)
+    held = _HeldLock(service)
+    try:
+        _stop_while_queued(service, held, service.open_for_agent)
+    finally:
+        held.release()
+    held.future.result(10)
     _assert_abandoned_tab_closed(service, printer)
 
 
@@ -354,8 +382,12 @@ def test_a_stopped_user_hand_off_closes_the_tab_it_still_opens(
     server, printer = daemon
     service = server.browser_tabs
     monkeypatch.setenv("KISS_HEADLESS", "1")
-    held = _stop_while_queued(service, functools.partial(service.open_for_user, page_server))
-    held.result(_HOLD + 10)
+    held = _HeldLock(service)
+    try:
+        _stop_while_queued(service, held, functools.partial(service.open_for_user, page_server))
+    finally:
+        held.release()
+    held.future.result(10)
     _assert_abandoned_tab_closed(service, printer)
     # The service is unharmed: the next hand-off opens and keeps its tab.
     assert service.open_for_user(page_server) is True
@@ -397,12 +429,13 @@ def test_a_user_hand_off_stopped_while_its_page_loads_closes_the_tab(
         # The tab is the user's to act on: focused everywhere, page loading.
         focused = _wait(lambda: _events(printer, "openBrowserTab", focus=True), "focus", 90)
         tab_id = focused[0]["tab_id"]
-        stopped_at = time.monotonic()
         assert caller.ident is not None
         assert inject_async_exception(caller.ident, KeyboardInterrupt) == 1
-        caller.join(120)
+        # The page answers only once released: a caller that ends before
+        # then did not wait for it.
+        caller.join(30)
+        assert not caller.is_alive(), "the Stop waited for the page"
         assert isinstance(caller.error, KeyboardInterrupt), caller.error
-        assert caller.ended_at - stopped_at < _SLICE_MARGIN, "the Stop waited for the page"
         _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the tab closed", 60)
         assert tab_id not in service._pages
     finally:

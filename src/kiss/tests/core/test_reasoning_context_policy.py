@@ -24,7 +24,6 @@ import copy
 import hashlib
 import json
 import logging
-import os
 import re
 import sys
 from types import FrameType
@@ -54,7 +53,6 @@ from kiss.core.models.openai_compatible_model2 import (
     OpenAICompatibleModel2,
     supports_reasoning_context,
 )
-from kiss.core.printer import Printer
 from kiss.tests.agents.sorcar.local_model_server import MODEL as CHAT_MODEL
 from kiss.tests.agents.sorcar.local_model_server import serve as serve_chat
 from kiss.tests.agents.sorcar.local_model_server import tool_call_body
@@ -62,6 +60,7 @@ from kiss.tests.core import local_anthropic_provider as provider
 from kiss.tests.core import local_anthropic_server as anthropic_server
 from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
 from kiss.tests.core.test_context_compaction import PASSBACK_MODEL, Write, big_output
+from kiss.tests.core.test_failover_other_family_2026_10_31 import CapturePrinter
 
 APPLIED = [{"type": "clear_thinking_20251015", "cleared_thinking_turns": 3,
             "cleared_input_tokens": 1234}]
@@ -76,17 +75,11 @@ TOOL_USE_EDIT = {
 """The provider's own clearing, under the rule :func:`_session` gives the agent."""
 
 
-class _Recorder(Printer):
-    """A printer that keeps every event it is given."""
+class _Recorder(CapturePrinter):
+    """A streaming printer that keeps every event it is given."""
 
     def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-
-    def print(self, content: Any, type: str = "text", **kwargs: Any) -> None:
-        self.events.append({"type": type, "content": content, **kwargs})
-
-    def token_callback(self, token: str) -> None:
-        pass
+        super().__init__(streaming=True)
 
     def steps(self, event_type: str) -> list[int]:
         """Return the steps of the recorded events of *event_type*, in order."""
@@ -947,7 +940,9 @@ def test_a_request_rejected_for_stale_thinking_is_sent_again_without_it(
     assert 9_000 <= clear["freed"] == pytest.approx(clear["dropped_tokens"], rel=0.05)
 
 
-def test_a_rejection_on_the_responses_api_takes_claudes_reasoning_items_the_same_way() -> None:
+def test_a_rejection_on_the_responses_api_takes_claudes_reasoning_items_the_same_way(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     # The same edit by a hook on the route of OpenRouter's Responses API,
     # before the sixth request: the upstream rejects the reasoning items
     # signed over the result as it was, and the seventh request is the sixth
@@ -964,7 +959,11 @@ def test_a_rejection_on_the_responses_api_takes_claudes_reasoning_items_the_same
             model.add_message_to_conversation("user", "User says: go on.")
 
     agent.pre_step_hook = edit
-    sent, shown = _claude_session_on_responses(agent)
+    with caplog.at_level(logging.WARNING, logger="kiss.core.kiss_agent"):
+        sent, shown = _claude_session_on_responses(agent)
+    (warning,) = [r.getMessage() for r in caplog.records if r.name == "kiss.core.kiss_agent"]
+    assert "5 reasoning blocks" in warning and "Provider returned error" in warning
+    assert "bound to a different conversation" not in warning
     reasoning = [sum(item.get("type") == "reasoning" for item in items) for items in sent]
     assert reasoning == [*range(6), *range(10)]
     *resent, _message = sent[6]
@@ -985,7 +984,7 @@ def test_responses_requests_render_the_current_turns_reasoning_only_on_gpt_5_6(
     config: dict[str, Any] = {
         "use_responses_api": True, "base_url": "http://127.0.0.1:9/v1", "api_key": "local",
     }
-    os.environ.setdefault("OPENAI_API_KEY", "local")
+    monkeypatch.setenv("OPENAI_API_KEY", "local")
     new = build_model("gpt-5.6-luna", model_config=config)
     assert isinstance(new, OpenAICompatibleModel2)
     new.initialize("task")

@@ -45,6 +45,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import os
 import secrets
 import socket
 import socketserver
@@ -52,7 +53,6 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import FrameType
 from typing import Any, cast
@@ -95,12 +95,17 @@ from kiss.agents.sorcar.mcp_servers import (
     add_mcp_server,
     build_oauth_provider,
     load_mcp_servers,
-    save_mcp_server,
     user_mcp_config_path,
 )
 from kiss.core.file_lock import exclusive_file_lock, unlock
-from kiss.tests.conftest import occupy_loopback_port, wait_for
-from kiss.tests.server.pause import Pause, Pauses, on_thread
+from kiss.tests.agents.sorcar.mcp_config_seed import seed_mcp_server
+from kiss.tests.conftest import (
+    nproc_limit_lowered_to_one,
+    occupy_loopback_port,
+    thread_start_can_be_starved,
+    wait_for,
+)
+from kiss.tests.server.pause import Pause, Pauses, any_call, on_thread
 
 # ---------------------------------------------------------------------------
 # A real OAuth-protected MCP server
@@ -254,9 +259,10 @@ class _AuthMCPServer:
     """
 
     def __init__(self, wrap: Any = None, transport: str = "http") -> None:
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = int(sock.getsockname()[1])
+        # Served on this listener: a port number given up and bound again
+        # could be taken by a concurrent test in between.
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        port = int(self._listener.getsockname()[1])
         self.transport = transport
         self.base = f"http://127.0.0.1:{port}"
         self.url = f"{self.base}/{'mcp' if transport == 'http' else 'sse'}"
@@ -275,20 +281,30 @@ class _AuthMCPServer:
         mcp.add_tool(_echo)
         app = mcp.streamable_http_app() if transport == "http" else mcp.sse_app()
         self.app: Any = wrap(app, self.base) if wrap else app
-        config = uvicorn.Config(self.app, host="127.0.0.1", port=port, log_level="error")
-        self._server = uvicorn.Server(config)
-        self._thread = threading.Thread(target=self._server.run, daemon=True)
+        self._server = uvicorn.Server(uvicorn.Config(self.app, log_level="error"))
+        self._thread = threading.Thread(
+            target=self._server.run, args=([self._listener],), daemon=True
+        )
 
     def start(self) -> None:
-        self._thread.start()
+        """Serve on the thread; a server that does not start is stopped and fails the test."""
+        try:
+            self._thread.start()
+        except BaseException:
+            self._listener.close()
+            raise
         deadline = time.monotonic() + 20
         while not self._server.started:
-            assert time.monotonic() < deadline, "uvicorn did not start"
+            if not self._thread.is_alive() or time.monotonic() > deadline:
+                self.stop()
+                raise AssertionError("uvicorn did not start")
             time.sleep(0.02)
 
     def stop(self) -> None:
+        """Stop serving and close the listener."""
         self._server.should_exit = True
         self._thread.join(timeout=10)
+        self._listener.close()
 
 
 def _echo(text: str) -> str:
@@ -304,6 +320,10 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("KISS_HOME", str(kiss_home))
     monkeypatch.setenv("KISS_HEADLESS", "1")
     monkeypatch.delenv("KISS_MCP_CLIENT_METADATA_URL", raising=False)
+    # A pre-registered client of the environment skips registration: tests set their own.
+    for var in list(os.environ):
+        if var.startswith("KISS_MCP_") and var.endswith(("_CLIENT_ID", "_CLIENT_SECRET")):
+            monkeypatch.delenv(var)
     return kiss_home
 
 
@@ -322,6 +342,17 @@ def server(home: Path) -> Iterator[_AuthMCPServer]:
         yield srv
     finally:
         srv.stop()
+
+
+def test_a_server_whose_thread_cannot_start_closes_its_listener(home: Path) -> None:
+    """Out of threads, the server's start fails and leaves no listener open."""
+    if not thread_start_can_be_starved():
+        pytest.skip("RLIMIT_NPROC does not starve Thread.start here (Windows or root)")
+    srv = _AuthMCPServer()
+    with nproc_limit_lowered_to_one(), pytest.raises(RuntimeError):
+        srv.start()
+    # The freed port may be reused by another test's listener, so check the socket itself.
+    assert srv._listener.fileno() == -1
 
 
 @pytest.fixture(autouse=True)
@@ -730,20 +761,15 @@ def test_manager_refreshes_a_token_that_expires_while_connected(
     """
     _login(server)
     storage = FileTokenStorage("authdemo", server.url)
-    tokens = storage._read()["tokens"]
-    old = tokens["access_token"]
-    # Expires in 3 s on the server; the stored record (an integer
-    # ``expires_in``, as the token model demands) puts it 2 s past the
-    # 60 s refresh margin, so it is valid when the connection starts and
-    # due for a refresh before the tool call below.
-    server.provider.access[old] = server.provider.access[old].model_copy(
-        update={"expires_at": int(time.time()) + 3}
-    )
-    storage.put("tokens", {**tokens, "expires_in": 62})
+    old = storage._read()["tokens"]["access_token"]
     manager = MCPManager()
     try:
         assert [conn.error for conn in manager.connect_all(_twins(server))] == ["", ""]
-        time.sleep(2.5)
+        tokens = storage._read()["tokens"]
+        assert tokens["access_token"] == old, "refreshed while connecting"
+        # Its stored expiry passes while connected.  The server still takes
+        # the token, so only a refresh from the stored deadline replaces it.
+        storage.put("tokens", {**tokens, "expires_in": 0})
         # Both hold the old grant in memory: the second to refresh must
         # find the first one's in the store, not present the used token.
         for cfg in _twins(server):
@@ -918,12 +944,13 @@ def test_half_open_redirect_connection_does_not_pin_the_port(
     half_open = socket.create_connection(("127.0.0.1", mcp_oauth.MCP_REDIRECT_PORT), timeout=10)
     try:
         half_open.sendall(b"GET /callback HTTP/1.1\r\n")
-        time.sleep(0.5)  # the redirect server has accepted the connection by now
+        assert wait_for(functools.partial(_serving, session, half_open), timeout=10)
         session.cancel()
         assert session.wait(10)
         assert session.done is False
         assert session.error == "sign-in cancelled"
-        assert half_open.recv(1) == b""  # the server closed the half-open connection
+        with contextlib.suppress(*_ENDED_BY_THE_SERVER):
+            assert half_open.recv(1) == b""  # the server closed the half-open connection
 
         replacement = MCPLoginSession.start(_cfg(server))
         assert replacement.auth_url, replacement.error
@@ -934,15 +961,11 @@ def test_half_open_redirect_connection_does_not_pin_the_port(
         half_open.close()
 
 
-def _callback_connection_accepted() -> bool:
-    """Whether the redirect server is inside its request handler (a connection accepted)."""
-    handling = BaseHTTPRequestHandler.handle_one_request.__code__
-    for top in sys._current_frames().values():
-        frame: FrameType | None = top
-        while frame is not None:
-            if frame.f_code is handling:
-                return True
-            frame = frame.f_back
+def _serving(session: MCPLoginSession, client: socket.socket) -> bool:
+    """Whether *session*'s redirect server is serving the connection *client* opened."""
+    accepted = cast(mcp_oauth._RedirectServer, session._server).accepted
+    with contextlib.suppress(OSError):  # ended meanwhile
+        return accepted is not None and accepted.getpeername() == client.getsockname()
     return False
 
 
@@ -973,7 +996,7 @@ def test_cancel_ends_a_callback_connection_that_keeps_the_handler_busy(
     feeder = threading.Thread(target=keep_the_header_coming, daemon=True)
     try:
         slow.sendall(b"GET /callback HTTP/1.1\r\nX-Slow: ")
-        assert wait_for(_callback_connection_accepted, timeout=10)
+        assert wait_for(functools.partial(_serving, session, slow), timeout=10)
         feeder.start()
         session.cancel()
         assert session.wait(10), "the accepted connection kept the cancelled flow alive"
@@ -1018,7 +1041,7 @@ def test_the_deadline_ends_a_callback_connection_that_keeps_the_handler_busy(
     feeder = threading.Thread(target=keep_the_header_coming, daemon=True)
     try:
         slow.sendall(b"GET /callback HTTP/1.1\r\nX-Slow: ")
-        assert wait_for(_callback_connection_accepted, timeout=10)
+        assert wait_for(functools.partial(_serving, session, slow), timeout=10)
         assert not session._finished.is_set(), "the flow ended before the connection was served"
         feeder.start()
         assert session.wait(6.0 + 5.0), "the busy connection kept the timed-out flow alive"
@@ -1165,6 +1188,8 @@ def test_browser_tab_that_follows_an_immediate_redirect_does_not_deadlock(
         assert session.wait(30)
         assert session.done, session.error
         assert time.monotonic() - started < 20
+        # The flow can end before the opener's thread returns from the tab.
+        assert session._url_ready.wait(10)
         assert session.opened_in == "browser_tab"
         assert _session_answer(session)["ok"] is True
     finally:
@@ -1185,6 +1210,7 @@ def test_a_session_cancelled_before_its_page_opens_opens_nothing(
     """
     from kiss.core.browser_handoff import set_browser_tab_opener
 
+    profile = threading.getprofile()
     seen: list[str] = []
     entered, cancelled = threading.Event(), threading.Event()
     openers: list[threading.Thread] = []
@@ -1204,7 +1230,7 @@ def test_a_session_cancelled_before_its_page_opens_opens_nothing(
     try:
         session = MCPLoginSession.start(_cfg(server), wait_seconds=0)
         assert entered.wait(30), session.error
-        threading.setprofile(None)
+        threading.setprofile(profile)
         session.cancel()
         cancelled.set()
         openers[0].join(10)
@@ -1213,7 +1239,7 @@ def test_a_session_cancelled_before_its_page_opens_opens_nothing(
         assert session.wait(10)
         assert _session_answer(session)["error"].endswith("sign-in cancelled")
     finally:
-        threading.setprofile(None)
+        threading.setprofile(profile)
         cancelled.set()
         set_browser_tab_opener(None)
 
@@ -1270,16 +1296,10 @@ def test_flow_finishing_before_the_page_opened_never_publishes_a_url_hand_off(
         while not session.auth_url and time.monotonic() < deadline:
             time.sleep(0.05)
         assert session.auth_url
-        # The flow has (or is about to have) finished while the opener still
-        # lingers: nothing may be answered as consent_required now.
-        for _ in range(20):
-            answer = _session_answer(session)
-            assert answer.get("status") != "consent_required", answer
-            if answer.get("ok"):
-                break
-            time.sleep(0.1)
-        release.set()
+        assert _session_answer(session).get("status") != "consent_required"
+        # The flow finishes while the opener still lingers: its answer is the success.
         assert session.wait(30) and session.done, session.error
+        assert not session.ready
         assert _session_answer(session)["ok"] is True
     finally:
         release.set()
@@ -1295,11 +1315,9 @@ def test_session_answer_before_url_is_pending(server: _AuthMCPServer) -> None:
     }
 
 
-def test_unreachable_server_reports_error(home: Path) -> None:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    cfg = MCPServerConfig(name="dead", transport="http", url=f"http://127.0.0.1:{port}/mcp")
+def test_unreachable_server_reports_error(home: Path, refusing_port: int) -> None:
+    url = f"http://127.0.0.1:{refusing_port}/mcp"
+    cfg = MCPServerConfig(name="dead", transport="http", url=url)
     session = MCPLoginSession.start(cfg)
     assert session.wait(30)
     assert session.done is False
@@ -1367,7 +1385,6 @@ def test_login_stuck_on_a_silent_server_times_out(
 
 def test_seed_preregistered_client(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     storage = FileTokenStorage("my-server.v2")
-    monkeypatch.delenv("KISS_MCP_MY_SERVER_V2_CLIENT_ID", raising=False)
     assert seed_preregistered_client(storage, "my-server.v2") is False
     assert asyncio.run(storage.get_client_info()) is None
 
@@ -1689,6 +1706,11 @@ def _resolved(name: str, url: str, work_dir: str, outcomes: list[object]) -> Non
         outcomes.append(str(exc))
 
 
+def _after(first: Pause, thread: threading.Thread, frame_locals: dict[str, Any]) -> bool:
+    """Match *thread* once *first* held it: a *matching* of :class:`Pause`, with ``partial``."""
+    return first.paused.is_set() and on_thread(thread, frame_locals)
+
+
 def test_resolve_keeps_the_server_another_caller_configured_first(
     home: Path, work_dir: str,
 ) -> None:
@@ -1698,26 +1720,31 @@ def test_resolve_keeps_the_server_another_caller_configured_first(
     later save replaced the server of the caller that came first, and
     both went on to sign in: one of them at a URL that the config no
     longer had.  The later caller is held as it sets out to save, and
-    again as it lets go of the config lock: the file cannot be read
-    from there on.  A caller that read it once more, to learn which
-    server it has, took a failed read for its own server saved.
+    again as it lets go of the config lock: the file is moved away
+    from there on (no mode keeps root from reading it).  A caller that
+    read it once more, to learn which server it has, took a failed
+    read for its own server saved.
     """
     first_url, other_url = "https://mcp.example.test/mcp", "https://other.example.test/mcp"
     for name, late_url in (("same", first_url), ("other", other_url)):
         outcomes: list[object] = []
         late = threading.Thread(target=_resolved, args=(name, late_url, work_dir, outcomes))
         saving = Pause(add_mcp_server.__code__, functools.partial(on_thread, late))
-        decided = Pause(unlock.__code__, functools.partial(on_thread, late))
+        # Not the first lock it lets go of: its look for the name reads the packages under theirs.
+        decided = Pause(unlock.__code__, functools.partial(_after, saving, late))
         with Pauses(saving, decided):
             late.start()
             assert saving.paused.wait(30), "the later caller never set out to save its server"
             first = resolve_server(name, first_url, "", work_dir)
             saving.release()
             assert decided.paused.wait(30), "the later caller never looked at the config"
-            user_mcp_config_path().chmod(0)
-            decided.release()
-            late.join(30)
-        user_mcp_config_path().chmod(0o600)
+            config = user_mcp_config_path()
+            config.rename(config.with_suffix(".aside"))
+            try:
+                decided.release()
+                late.join(30)
+            finally:
+                config.with_suffix(".aside").rename(config)
         assert not late.is_alive()
         assert load_mcp_servers(work_dir)[name] == first
         if late_url == first_url:
@@ -1747,8 +1774,8 @@ def test_resolve_finds_the_project_server_configured_since_it_looked(
     with Pause(add_mcp_server.__code__, functools.partial(on_thread, late)) as saving:
         late.start()
         assert saving.paused.wait(30), "the caller never set out to save its server"
-        save_mcp_server(project, "project", work_dir)
-        save_mcp_server(user, "user", work_dir)
+        seed_mcp_server(project, "project", work_dir)
+        seed_mcp_server(user, "user", work_dir)
         saving.release()
         late.join(30)
     assert not late.is_alive()
@@ -1810,7 +1837,7 @@ def test_finish_answers_for_its_own_projects_server_only(
         work_dir = tmp_path / project
         work_dir.mkdir()
         cfg = MCPServerConfig(name="shared", transport="http", url=url)
-        save_mcp_server(cfg, "project", str(work_dir))
+        seed_mcp_server(cfg, "project", str(work_dir))
         tools[project] = make_mcp_auth_tools(str(work_dir))
     (_, finish_a), (connect_b, finish_b) = tools["a"], tools["b"]
     answer = json.loads(connect_b("shared"))
@@ -1828,17 +1855,20 @@ def test_finish_answers_for_its_own_projects_server_only(
 def test_finish_delivers_url_that_arrived_after_connect(
     server: _AuthMCPServer, home: Path, work_dir: str
 ) -> None:
-    # Discovery outlasts connect's wait: the session exists (and is the
-    # active one) but has no URL yet, so connect would answer "pending".
-    save_mcp_server(_cfg(server), "user", work_dir)  # as connect does for a new server
-    session = MCPLoginSession.start(_cfg(server), wait_seconds=0)
-    assert MCPLoginSession.active("authdemo") is session
-    assert _session_answer(session) == {
-        "ok": False,
-        "status": "pending",
-        "error": "still contacting the server or opening the sign-in page; retry",
-    }
-    assert session.url_shown is False
+    # The page outlasts connect's wait: the session exists (and is the
+    # active one) but is not ready yet, so connect would answer "pending".
+    add_mcp_server(_cfg(server), work_dir)  # as connect does for a new server
+    with Pause(MCPLoginSession._open_for_user.__code__, any_call) as opening:
+        session = MCPLoginSession.start(_cfg(server), wait_seconds=0)
+        assert MCPLoginSession.active("authdemo") is session
+        assert opening.paused.wait(30), session.error
+        assert _session_answer(session) == {
+            "ok": False,
+            "status": "pending",
+            "error": "still contacting the server or opening the sign-in page; retry",
+        }
+        assert session.url_shown is False
+    assert session._url_ready.wait(10)
 
     _connect, finish = make_mcp_auth_tools(work_dir)
     handed_over = json.loads(finish("authdemo"))
@@ -1884,14 +1914,46 @@ def test_auth_tools_errors(home: Path, work_dir: str, monkeypatch: pytest.Monkey
 # ---------------------------------------------------------------------------
 
 
-def _approve_when_ready(name: str) -> None:
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
+def _ready(name: str) -> bool:
+    """Whether *name*'s sign-in has its page ready: its URL known and its hand-off settled."""
+    session = MCPLoginSession.active(name)
+    return session is not None and session.ready
+
+
+def _approve_when_ready(name: str, delay: float, failures: list[BaseException]) -> None:
+    """Play the user's browser: approve *name*'s sign-in *delay* seconds after its page is ready.
+
+    A failure (no page in time, a failed request) is noted in *failures*
+    and the sign-in cancelled, so ``main`` returns at once.
+    """
+    try:
+        assert wait_for(functools.partial(_ready, name)), "the sign-in page never got ready"
+        time.sleep(delay)
+        _approve(cast(MCPLoginSession, MCPLoginSession.active(name)).auth_url)
+    except BaseException as exc:
+        failures.append(exc)
         session = MCPLoginSession.active(name)
-        if session is not None and session.auth_url:
-            _approve(session.auth_url)
-            return
-        time.sleep(0.05)
+        if session is not None:
+            session.cancel()
+
+
+def _main_approved(monkeypatch: pytest.MonkeyPatch, argv: list[str], delay: float = 0.0) -> int:
+    """Run ``main(argv)`` while a browser thread approves its sign-in; fail on what it hit.
+
+    The sign-in deadline is shortened, for a session that thread never got to.
+    """
+    monkeypatch.setattr(mcp_oauth, "_LOGIN_TIMEOUT", 60.0)
+    failures: list[BaseException] = []
+    browser = threading.Thread(
+        target=_approve_when_ready, args=(argv[0], delay, failures), daemon=True
+    )
+    browser.start()
+    try:
+        status = mcp_oauth.main(argv)
+    finally:
+        browser.join(40)
+    assert not failures, failures
+    return status
 
 
 def test_main_usage_and_errors(
@@ -1911,10 +1973,7 @@ def test_main_signs_in(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(work_dir)
-    browser = threading.Thread(target=_approve_when_ready, args=("authdemo",), daemon=True)
-    browser.start()
-    assert mcp_oauth.main(["authdemo", server.url]) == 0
-    browser.join(10)
+    assert _main_approved(monkeypatch, ["authdemo", server.url]) == 0
     out = capsys.readouterr().out
     assert "Open this URL, sign in, and click Allow:\nhttp://127.0.0.1:" in out
     assert "MCP server 'authdemo' is connected" in out
@@ -1942,28 +2001,13 @@ def test_main_says_where_the_sign_in_page_opened(
 
     set_user_browser_opener(default_browser)
     try:
-        browser = threading.Thread(target=_approve_when_ready, args=("authdemo",), daemon=True)
-        browser.start()
-        assert mcp_oauth.main(["authdemo", server.url]) == 0
-        browser.join(10)
+        assert _main_approved(monkeypatch, ["authdemo", server.url]) == 0
     finally:
         set_user_browser_opener(None)
     out = capsys.readouterr().out
     assert "The sign-in page has opened in your browser: sign in and click Allow there." in out
     assert f"If no browser window appeared, open:\n{opened[0]}" in out
     assert "Open this URL" not in out
-
-
-def _approve_after_delay(name: str, delay: float) -> None:
-    """Approve *name*'s sign-in *delay* seconds after its URL appeared."""
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        session = MCPLoginSession.active(name)
-        if session is not None and session.auth_url:
-            time.sleep(delay)
-            _approve(session.auth_url)
-            return
-        time.sleep(0.05)
 
 
 def test_main_prints_url_once_while_waiting(
@@ -1974,12 +2018,9 @@ def test_main_prints_url_once_while_waiting(
 ) -> None:
     monkeypatch.chdir(work_dir)
     # The approval lands only after several of main's 1-second waits.
-    browser = threading.Thread(target=_approve_after_delay, args=("authdemo", 2.5), daemon=True)
-    browser.start()
     started = time.monotonic()
-    assert mcp_oauth.main(["authdemo", server.url]) == 0
+    assert _main_approved(monkeypatch, ["authdemo", server.url], delay=2.5) == 0
     assert time.monotonic() - started >= 2.5
-    browser.join(10)
     out = capsys.readouterr().out
     assert out.count("Open this URL, sign in, and click Allow:\n") == 1
     assert out.count(f"{server.base}/authorize?") == 1
@@ -1994,8 +2035,5 @@ def test_main_refused(
 ) -> None:
     server.provider.refuse = True
     monkeypatch.chdir(work_dir)
-    browser = threading.Thread(target=_approve_when_ready, args=("authdemo",), daemon=True)
-    browser.start()
-    assert mcp_oauth.main(["authdemo", server.url, "http"]) == 1
-    browser.join(10)
+    assert _main_approved(monkeypatch, ["authdemo", server.url, "http"]) == 1
     assert "sign-in refused (access_denied)" in capsys.readouterr().out

@@ -26,6 +26,7 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,9 @@ from websockets.exceptions import ConnectionClosed
 from kiss.agents.sorcar import exec_bridge
 from kiss.benchmarks.terminal_bench import exec_bridge_server
 from kiss.benchmarks.terminal_bench.exec_bridge_server import ExecBridgeServer
+from kiss.tests.conftest import wait_for
 from kiss.tests.local_ws import fake_daemon
+from kiss.tests.loop_thread import LoopThread
 
 
 @dataclass
@@ -55,13 +58,24 @@ class SwitchableEnvironment:
     ``alive`` false makes ``exec`` raise the way Harbor's Modal environment
     does once the sandbox is gone (``NotFoundError``); ``fail_next`` makes the
     next *n* commands fail while the sandbox is otherwise fine (a transient
-    provider error).  ``commands`` records what was asked.
+    provider error); ``deadline`` makes every command raise the deadline error
+    of Harbor's Docker and Podman environments; ``reply`` is what every command
+    other than a kill returns instead (GKE's deadline reply, say).
+    ``held_probe`` holds a ``true`` probe until it is set, then fails it;
+    ``held_launch`` holds any other command until a kill sets it, and that kill
+    returns only once the held command has ended.  ``commands`` records what
+    was asked.
     """
 
     def __init__(self, workdir: str) -> None:
         self.workdir = workdir
         self.alive = True
         self.fail_next = 0
+        self.deadline = False
+        self.reply: ExecResult | None = None
+        self.held_probe: asyncio.Event | None = None
+        self.held_launch: asyncio.Event | None = None
+        self.holding = 0  # held launches still waiting
         self.commands: list[str] = []
 
     def type(self) -> str:
@@ -72,6 +86,26 @@ class SwitchableEnvironment:
         self.commands.append(command)
         if not self.alive:
             raise RuntimeError("Modal Sandbox with container ID ta-01 not found")
+        killing = "kill_marked" in command
+        probing = "true" in command and "ls" not in command and not killing
+        if self.deadline and not killing:
+            raise RuntimeError(f"Command timed out after {timeout_sec} seconds")
+        if self.reply is not None and not killing:
+            return self.reply
+        if self.held_probe is not None and probing:
+            await self.held_probe.wait()
+            raise ConnectionError("probe lost")
+        if self.held_launch is not None and not probing:
+            if killing:
+                self.held_launch.set()
+                while self.holding:  # the held launch ends during this sweep
+                    await asyncio.sleep(0.01)
+            else:
+                self.holding += 1
+                try:
+                    await self.held_launch.wait()
+                finally:
+                    self.holding -= 1
         if self.fail_next:
             self.fail_next -= 1
             raise ConnectionError("provider hiccup")
@@ -83,23 +117,29 @@ def _probes(env: SwitchableEnvironment) -> int:
     return sum("true" in c and "ls" not in c for c in env.commands)
 
 
-class _Loop:
-    """An asyncio loop on its own thread, as Harbor's loop is to the bridge thread."""
+def _release_and_close(env: SwitchableEnvironment, bridge: ExecBridgeServer, loop: LoopThread,
+                       runners: list[threading.Thread]) -> None:
+    """Let *env*'s held commands go on, join the *runners* (each appended only once
+    started), then close *bridge* and *loop* even if a join fails.
 
-    def __init__(self) -> None:
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
-
-    def close(self) -> None:
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join(timeout=5)
-        self.loop.close()
+    A test that failed while a launch or a probe was held would otherwise
+    leave its runner waiting for a reply from a loop that is gone.
+    """
+    try:
+        for gate in (env.held_launch, env.held_probe):
+            if gate is not None:
+                loop.loop.call_soon_threadsafe(gate.set)
+        for runner in runners:
+            runner.join(timeout=60)
+    finally:
+        bridge.close()
+        loop.close()
+    assert not any(runner.is_alive() for runner in runners), "a bridged command never returned"
 
 
 def test_bridge_records_a_lost_environment_but_not_a_transient_failure() -> None:
     """``lost`` is set when a command and the probe both fail, never for a one-off error."""
-    loop = _Loop()
+    loop = LoopThread()
     env = SwitchableEnvironment("/app")
     bridge = ExecBridgeServer(env, loop.loop)
     try:
@@ -130,19 +170,145 @@ def test_bridge_records_a_lost_environment_but_not_a_transient_failure() -> None
 
         # the trial runner's confirmation: still gone -> confirmed; answering -> cleared
         t0 = time.monotonic()
-        assert _confirm(bridge, loop) is True and bridge.lost == output
+        assert _confirm(bridge, loop) == output and bridge.lost == output
         assert time.monotonic() - t0 >= exec_bridge_server.LOST_CONFIRM_S
         env.alive = True
-        assert _confirm(bridge, loop) is False and bridge.lost == ""
-        assert _confirm(bridge, loop) is False  # nothing recorded: nothing to confirm
+        assert _confirm(bridge, loop) == "" and bridge.lost == ""
+        assert _confirm(bridge, loop) == ""  # nothing recorded: nothing to confirm
     finally:
         bridge.close()
         loop.close()
 
 
-def _confirm(bridge: ExecBridgeServer, loop: _Loop) -> bool:
+def _sweeps(env: SwitchableEnvironment, token: str) -> int:
+    """How many kills of the tree tagged *token* the bridge sent *env*."""
+    return sum("kill_marked ''" in c and token in c for c in env.commands)
+
+
+def test_bridge_kills_on_a_provider_deadline_and_bounds_its_killed_tokens(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A provider's "timed out" error kills the tagged tree like ``TimeoutError``; the
+    reaper sweeps once more after the exec ended; old killed tokens are forgotten."""
+    loop = LoopThread()
+    env = SwitchableEnvironment("/app")
+    bridge = ExecBridgeServer(env, loop.loop)
+    runners: list[threading.Thread] = []
+    try:
+        env.deadline = True
+        reply = asyncio.run_coroutine_threadsafe(
+            exec_bridge_server.exec_once(env, "sleep 9", 1, "tok-deadline"), loop.loop,
+        ).result(timeout=60)
+        assert reply == {"exit_code": None, "output": ""}
+        assert _sweeps(env, "tok-deadline") == 1
+        env.deadline = False
+        # GKE and ACK return their deadline as exit 124; a command's own 124 is just an exit
+        env.reply = ExecResult(None, "Command timed out after 1 seconds", 124)
+        assert _exec(env, loop, "tok-gke") == {"exit_code": None, "output": ""}
+        assert _sweeps(env, "tok-gke") == 1
+        own = "Command timed out after 2 seconds; retries disabled"  # not the 1 s deadline
+        env.reply = ExecResult("partial", own, 124)
+        assert _exec(env, loop, "tok-own") == {"exit_code": 124, "output": "partial" + own}
+        env.reply = ExecResult(None, "Command timed out after 2 seconds", 124)
+        assert _exec(env, loop, "tok-own")["exit_code"] == 124
+        assert _sweeps(env, "tok-own") == 0
+        env.reply = None
+
+        # a /kill whose pending launch ends during its first sweep still gets a later one
+        env.held_launch = asyncio.Event()
+        ran: list[dict[str, Any]] = []
+        runner = threading.Thread(target=_run_into, args=(bridge, "tok-late", ran), daemon=True)
+        runner.start()
+        runners.append(runner)
+        assert wait_for(lambda: env.holding == 1)  # tok-late's launch is in the provider
+        assert any("tok-late" in c and "sleep 9" in c for c in env.commands)
+        bridge.kill("tok-late")
+        runner.join(timeout=30)
+        assert ran == [{"exit_code": 0, "output": ""}]
+        assert wait_for(lambda: _sweeps(env, "tok-late") == 2)
+        env.held_launch = None
+
+        monkeypatch.setattr(exec_bridge_server, "CANCELLED_CAP", 2)
+        for token in ("k1", "k2", "k3"):  # killed after their commands ended
+            bridge.kill(token)
+        assert list(bridge.cancelled) == ["k2", "k3"]
+    finally:
+        _release_and_close(env, bridge, loop, runners)
+
+
+def _run_into(bridge: ExecBridgeServer, token: str, replies: list[dict[str, Any]]) -> None:
+    """Run ``sleep 9`` tagged *token* through *bridge* and append its reply to *replies*."""
+    replies.append(bridge.run("sleep 9", 30, token))
+
+
+def _exec(env: SwitchableEnvironment, loop: LoopThread, token: str) -> dict[str, Any]:
+    """Run ``exec_once`` of a command tagged *token* on the environment's loop."""
+    return asyncio.run_coroutine_threadsafe(
+        exec_bridge_server.exec_once(env, "sleep 9", 1, token), loop.loop).result(timeout=60)
+
+
+def test_confirmation_yields_to_a_command_that_ran_during_its_probe(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A probe that fails after a command of the agent ran meanwhile records and confirms
+    no loss: neither the failed command's own probe nor the trial runner's confirmation."""
+    monkeypatch.setattr(exec_bridge_server, "LOST_CONFIRM_S", 0.0)
+    loop = LoopThread()
+    env = SwitchableEnvironment("/app")
+    bridge = ExecBridgeServer(env, loop.loop)
+    runners: list[threading.Thread] = []
+    try:
+        env.fail_next = 1  # a command fails and its probe hangs ...
+        env.held_probe = asyncio.Event()
+        ran: list[dict[str, Any]] = []
+        runner = threading.Thread(target=_run_into, args=(bridge, "tok-a", ran), daemon=True)
+        runner.start()
+        runners.append(runner)
+        assert wait_for(lambda: _probes(env) == 1)
+        assert exec_bridge.bridge_exec(bridge.url, "ls", 5) == (0, "")  # the sandbox answers
+        loop.loop.call_soon_threadsafe(env.held_probe.set)  # ... and then the probe fails
+        runner.join(timeout=30)
+        assert ran[0]["exit_code"] == 255 and bridge.lost == ""
+
+        bridge.lost = "exec failed: RuntimeError: gone"  # an earlier command and probe failed
+        env.held_probe = asyncio.Event()
+        confirming = asyncio.run_coroutine_threadsafe(bridge.confirm_lost(), loop.loop)
+        assert wait_for(lambda: _probes(env) == 2)
+        assert exec_bridge.bridge_exec(bridge.url, "ls", 5) == (0, "")
+        loop.loop.call_soon_threadsafe(env.held_probe.set)
+        assert confirming.result(timeout=30) == "" and bridge.lost == ""
+    finally:
+        _release_and_close(env, bridge, loop, runners)
+
+
+def _confirm(bridge: ExecBridgeServer, loop: LoopThread) -> str:
     """Run ``bridge.confirm_lost()`` on the environment's loop, as the trial runner does."""
     return asyncio.run_coroutine_threadsafe(bridge.confirm_lost(), loop.loop).result(timeout=60)
+
+
+async def _beside(run: Awaitable[Any], helper: Awaitable[Any],
+                  seconds: float = 120.0) -> tuple[asyncio.Future[Any], Any]:
+    """Await the agent's *run* beside the *helper* that drives its trial, under one deadline.
+
+    A helper that fails (a trial that never started, a bridge that never
+    answered) fails the test at once, instead of leaving the agent waiting
+    on a daemon task nobody stops.  Whichever of the two is still running
+    when the wait ends is cancelled and awaited.
+
+    Returns:
+        The agent's finished task, for the caller to check how *run* ended,
+        and the helper's result.
+    """
+    agent, side = asyncio.ensure_future(run), asyncio.ensure_future(helper)
+    try:
+        async with asyncio.timeout(seconds):
+            await asyncio.wait({agent, side}, return_when=asyncio.FIRST_EXCEPTION)
+            # A failed helper raises here; otherwise the agent has ended or ends next.
+            helped = await side
+            await asyncio.wait({agent})
+        return agent, helped
+    finally:
+        for task in (agent, side):
+            task.cancel()
+        await asyncio.gather(agent, side, return_exceptions=True)
 
 
 class _TrialDaemon:
@@ -211,21 +377,22 @@ def test_harbor_agent_ends_the_trial_when_the_sandbox_is_lost(tmp_path: Path) ->
     async def agent_command() -> tuple[int | None, str]:
         """What the trial agent's Bash tool does: one command through the bridge, after the
         sandbox died."""
-        await asyncio.wait_for(daemon.started.wait(), 10)
+        await daemon.started.wait()
         config = json.loads((logs / "config.json").read_text())
         url = config["container"][len("exec:"):]
         env.alive = False
         return await asyncio.to_thread(exec_bridge.bridge_exec, url, "ls /app", 5)
 
-    async def main() -> tuple[tuple[int | None, str], float]:
+    async def main() -> tuple[asyncio.Future[Any], tuple[int | None, str], float]:
         async with fake_daemon(home, daemon.handle, endpoint_file=home / ENDPOINT_FILE):
-            command = asyncio.ensure_future(agent_command())
             t0 = time.monotonic()
-            with pytest.raises(harbor_agent.EnvironmentLostError, match="Modal Sandbox"):
-                await agent.run("do it", env, context)  # type: ignore[arg-type]
-            return await command, time.monotonic() - t0
+            run, helped = await _beside(
+                agent.run("do it", env, context), agent_command())  # type: ignore[arg-type]
+            return run, helped, time.monotonic() - t0
 
-    (code, output), seconds = asyncio.run(main())
+    run, (code, output), seconds = asyncio.run(main())
+    with pytest.raises(harbor_agent.EnvironmentLostError, match="Modal Sandbox"):
+        run.result()
     assert code == 255 and "Modal Sandbox" in output
     # the daemon task was stopped and its spend recorded before the error was raised
     assert [c["type"] for c in daemon.commands] == ["stop"]
@@ -261,7 +428,7 @@ def test_harbor_agent_confirms_a_loss_found_just_before_the_task_finished(tmp_pa
 
     async def last_command_then_finish() -> None:
         """The agent's last command fails on the dead sandbox; the agent then finishes."""
-        await asyncio.wait_for(daemon.started.wait(), 10)
+        await daemon.started.wait()
         config = json.loads((logs / "config.json").read_text())
         env.alive = False
         code, _ = await asyncio.to_thread(
@@ -269,14 +436,15 @@ def test_harbor_agent_confirms_a_loss_found_just_before_the_task_finished(tmp_pa
         assert code == 255
         daemon.finish.set()
 
-    async def main() -> None:
+    async def main() -> asyncio.Future[Any]:
         async with fake_daemon(home, daemon.handle, endpoint_file=home / ENDPOINT_FILE):
-            command = asyncio.ensure_future(last_command_then_finish())
-            with pytest.raises(harbor_agent.EnvironmentLostError, match="Modal Sandbox"):
-                await agent.run("do it", env, context)  # type: ignore[arg-type]
-            await command
+            run, _ = await _beside(
+                agent.run("do it", env, context),  # type: ignore[arg-type]
+                last_command_then_finish())
+            return run
 
-    asyncio.run(main())
+    with pytest.raises(harbor_agent.EnvironmentLostError, match="Modal Sandbox"):
+        asyncio.run(main()).result()
     assert daemon.commands == []  # the task was never stopped: it had finished
     assert context.cost_usd == 0.05 and context.metadata is not None
     assert context.metadata["error"] == "" and context.metadata["agent_success"] is True

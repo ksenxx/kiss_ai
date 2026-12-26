@@ -22,19 +22,22 @@ working directory is another repository, driven by headless Chromium:
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import Browser, Page, sync_playwright
 
 from kiss.agents.sorcar import machines as mach
-from kiss.tests.conftest import pick_in_strip
-from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
+from kiss.tests.conftest import goto_retrying_network_change, pick_in_strip
+from kiss.tests.remote_daemon import RemoteDaemon, forget_machines, start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     _git,
     harness,  # noqa: F401  (module fixture)
 )
+from kiss.tests.webapp.test_workspace_sections import _show_view
 
 
 @pytest.fixture(scope="module")
@@ -49,7 +52,7 @@ def browser():
 class Box:
     """The remote daemon ``box`` whose working directory is a repository."""
 
-    def __init__(self, harness: ExplorerHarness) -> None:
+    def __init__(self, harness: ExplorerHarness, cleanup: contextlib.ExitStack) -> None:
         root = Path(harness.tmpdir)
         self.work = root / "box-work"
         self.work.mkdir()
@@ -63,19 +66,16 @@ class Box:
         self.daemon: RemoteDaemon = start_remote_daemon(
             self.home, password="pw-box", config={"work_dir": str(self.work)},
         )
-        mach.save_machines([])
+        cleanup.callback(self.daemon.stop)
+        forget_machines()
         mach.add_and_introduce("box", self.daemon.url, "pw-box")
-
-    def stop(self) -> None:
-        self.daemon.stop()
-        mach.save_machines([])
 
 
 @pytest.fixture(scope="module")
-def box(harness: ExplorerHarness):
-    b = Box(harness)
-    yield b
-    b.stop()
+def box(harness: ExplorerHarness) -> Iterator[Box]:
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(forget_machines)
+        yield Box(harness, cleanup)
 
 
 ROOT_PATHS = (
@@ -93,35 +93,28 @@ def _open(browser: Browser, harness: ExplorerHarness) -> Page:
         ignore_https_errors=True, viewport={"width": 1280, "height": 900},
         service_workers="block",
     )
-    context.add_init_script(
-        "localStorage.setItem('kissTipsOptOut', '1');"
-        # A folder added to this daemon's Explorer earlier.
-        "localStorage.setItem('kiss-explorer-roots', JSON.stringify(['"
-        + str(harness.plain_dir).replace("\\", "\\\\") + "']));",
-    )
-    page = context.new_page()
-    page.goto(harness.base_url + "/")
-    page.wait_for_selector("#task-input", state="visible", timeout=30000)
-    page.wait_for_function(
-        "() => [...document.querySelectorAll('#chat-machine option')]"
-        ".some(o => o.value === 'box')",
-        timeout=20000,
-    )
-    # The page opens on the Apps tab of the workspace section: the
-    # Explorer lists its folders once its own tab is picked.
-    _show(page, "explorer")
-    page.wait_for_selector(".explorer-row.is-file", state="attached", timeout=15000)
+    try:
+        context.add_init_script(
+            "localStorage.setItem('kissTipsOptOut', '1');"
+            # A folder added to this daemon's Explorer earlier.
+            "localStorage.setItem('kiss-explorer-roots', JSON.stringify(['"
+            + str(harness.plain_dir).replace("\\", "\\\\") + "']));",
+        )
+        page = context.new_page()
+        goto_retrying_network_change(page, harness.base_url + "/")
+        page.wait_for_selector("#task-input", state="visible", timeout=30000)
+        page.wait_for_function(
+            "() => [...document.querySelectorAll('#chat-machine option')]"
+            ".some(o => o.value === 'box')",
+            timeout=20000,
+        )
+        # Explorer lists its folders once its app is on screen.
+        _show_view(page, "explorer")
+        page.wait_for_selector(".explorer-row.is-file", timeout=15000)
+    except BaseException:
+        context.close()
+        raise
     return page
-
-
-def _show(page: Page, view: str) -> None:
-    """Bring the workspace view *view* (``explorer`` or ``scm``) on show:
-    expand the views' section (the panel shows one section at a time)
-    and pick the view's tab."""
-    if page.locator("#meta-explorer.collapsed").count():
-        page.click("#meta-explorer .meta-section-toggle")
-    page.wait_for_selector("#meta-explorer:not(.collapsed)", state="attached", timeout=5000)
-    page.click(f"#meta-{view}-tab")
 
 
 def _wait_roots(page: Page, roots: list[str]) -> None:
@@ -152,7 +145,7 @@ def test_machine_pick_shows_the_machines_explorer_and_source_control(
         )
         names = page.evaluate(FILE_NAMES)
         assert "README.md" not in names, names
-        _show(page, "scm")
+        _show_view(page, "scm")
         _wait_branch(page, "box-main")
         page.wait_for_function(
             "() => [...document.querySelectorAll('#scm-graph .scm-commit')]"
@@ -162,7 +155,7 @@ def test_machine_pick_shows_the_machines_explorer_and_source_control(
         # Home again: this daemon's repository and folders.
         pick_in_strip(page, "chat-machine", "")
         _wait_branch(page, "main")
-        _show(page, "explorer")
+        _show_view(page, "explorer")
         _wait_roots(page, [str(harness.work_dir), str(harness.plain_dir)])
         page.wait_for_function(
             "() => (" + FILE_NAMES + ")().includes('README.md')", timeout=15000,

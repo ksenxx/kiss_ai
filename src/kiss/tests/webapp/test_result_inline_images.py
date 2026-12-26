@@ -137,13 +137,21 @@ class TestResultInlineImages:
                 ".includes('src=\"data:image/png;base64,'); }",
                 timeout=30000,
             )
-            frame = next(
-                f for f in page.frames
-                if f != page.main_frame and "Report" in (f.content() or "")
-            )
+            # Setting that srcdoc is what navigates the frame, so right
+            # now the frame may still hold its empty first document or
+            # be swapping it: reading each frame's content() here to
+            # find the report raced that navigation (a content read
+            # while the navigation commits raises).  The frame is
+            # reached through its <iframe> instead, and the wait
+            # (which Playwright retries across a navigation) checks
+            # the report's heading too.
+            frame = page.locator(".content-html-frame").element_handle().content_frame()
+            assert frame is not None
             frame.wait_for_function(
-                "() => { const i = document.getElementById('fig');"
-                " return i && i.complete && i.naturalWidth > 0"
+                "() => { const h = document.querySelector('h1');"
+                " const i = document.getElementById('fig');"
+                " return h && h.textContent === 'Report'"
+                " && i && i.complete && i.naturalWidth > 0"
                 " && document.title === 'loaded'; }",
                 timeout=30000,
             )

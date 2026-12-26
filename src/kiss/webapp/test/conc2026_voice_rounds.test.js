@@ -49,6 +49,14 @@
 //          reply that was always refused. The timer ends the capture
 //          with its round.
 //
+//  P265-12 A later wake re-armed the one transcribe timer of every posted
+//          round, so an older round's words could still be typed past
+//          its minute.  Each posted round has its own timer.
+//
+//  P265-11 Audio posted while the daemon was unreachable was queued and
+//          uploaded on reconnect, long after its round was given up.
+//          It goes out on the live connection or not at all.
+//
 // jsdom provides no speech engine, audio graph, or microphone, so the
 // harness supplies the minimal window.Vosk / AudioContext / mediaDevices
 // capabilities the page expects from its embedder — the same approach as
@@ -109,7 +117,11 @@ async function main() {
       // The daemon answers round B. Its words belong to tab B, the tab on
       // screen — never to the abandoned round's tab A.
       posted.length = 0;
-      send(win, {type: 'voiceSpeech', text: 'round B words QC1', round: roundB});
+      send(win, {
+        type: 'voiceSpeech',
+        text: 'round B words QC1',
+        round: roundB,
+      });
       const subs = submits(posted);
       assert.strictEqual(
         subs.length,
@@ -154,7 +166,11 @@ async function main() {
       // are submitted where they were spoken.
       clickTab(win, first);
       posted.length = 0;
-      send(win, {type: 'voiceSpeech', text: 'round A words QC3', round: roundA});
+      send(win, {
+        type: 'voiceSpeech',
+        text: 'round A words QC3',
+        round: roundA,
+      });
       assert.deepStrictEqual(
         submits(posted).map(m => ({onA: m.tabId === first, prompt: m.prompt})),
         [{onA: true, prompt: 'round A words QC3'}],
@@ -176,8 +192,8 @@ async function main() {
       await startPipeline(page);
       wake(page); // capture begins: one round
       // The 45 s wake-flash safety timer fires mid-capture (the audio clock
-      // fell behind the wall clock); voice.js cancels every outstanding
-      // round and takes the overlay down.
+      // fell behind the wall clock); voice.js gives the capture up with
+      // its round and takes the overlay down.
       fireTimer(page, 45000);
       assert.ok(
         !micBtn(win).classList.contains('voice-triggered'),
@@ -238,6 +254,12 @@ async function main() {
       };
       posted.length = 0;
       send(win, late);
+      // Checked while B is on screen: switching away saves B's input
+      // into its tab, out of sight of the check below.
+      assert.ok(
+        !win.document.getElementById('task-input').value.includes('QR1'),
+        "not drafted into chat B's input",
+      );
       // Nor on chat A itself: the timer cancelled the round, and a
       // cancelled round's words are typed nowhere.
       clickTab(win, first);
@@ -280,7 +302,11 @@ async function main() {
       wake(page); // round B begins on chat B
       speak(page);
       const audio = posted.filter(m => m.type === 'voiceTranscribe');
-      assert.strictEqual(audio.length, 2, 'only rounds A and B ever posted audio');
+      assert.strictEqual(
+        audio.length,
+        2,
+        'only rounds A and B ever posted audio',
+      );
 
       // Only round B's reply ever arrives, with the tag the daemon echoes.
       // It belongs to the live round, never to the cancelled round A.
@@ -295,6 +321,74 @@ async function main() {
         [{onB: true, prompt: 'valid words spoken in chat B QR2'}],
         "round B's words must reach the chat that spoke them: " +
           JSON.stringify(posted),
+      );
+      win.close();
+    },
+  );
+
+  await test(
+    'P265-12: each posted round is given up a minute after its own audio, ' +
+      'whatever wake came after it',
+    async () => {
+      const page = makeVoicePage();
+      const {win, posted} = page;
+      const {first} = twoTabs(win);
+      clickTab(win, first);
+      await startPipeline(page);
+      const roundA = speakRound(page);
+      const roundB = speakRound(page);
+      const live = page.timers.filter(
+        t => !t.cleared && !t.fired && t.ms === 60000,
+      );
+      assert.strictEqual(live.length, 2, 'one timer per posted round');
+      // Round A's minute runs out; round B still awaits its words.
+      win.clearTimeout(live[0].id);
+      live[0].fired = true;
+      live[0].cb(...live[0].args);
+      assert.ok(micBtn(win).classList.contains('voice-transcribing'));
+      posted.length = 0;
+      send(win, {type: 'voiceSpeech', text: 'late words of A', round: roundA});
+      assert.deepStrictEqual(submits(posted), [], 'round A was given up');
+      send(win, {type: 'voiceSpeech', text: 'words of B', round: roundB});
+      assert.deepStrictEqual(
+        submits(posted).map(m => m.prompt),
+        ['words of B'],
+      );
+      assert.ok(!micBtn(win).classList.contains('voice-transcribing'));
+      assert.ok(live[1].cleared, "the answered round's timer is cleared");
+      win.close();
+    },
+  );
+
+  await test(
+    'P265-11: a round spoken while the daemon is unreachable posts nothing ' +
+      'and awaits no transcript',
+    async () => {
+      const page = makeVoicePage();
+      const {win, posted} = page;
+      await startPipeline(page);
+      page.setLive(false);
+      wake(page);
+      feed(lastProcessor(page), true, 2);
+      feed(lastProcessor(page), false, 8);
+      assert.deepStrictEqual(
+        posted.filter(m => m.type === 'voiceTranscribe'),
+        [],
+      );
+      assert.ok(!micBtn(win).classList.contains('voice-transcribing'));
+      assert.ok(!micBtn(win).classList.contains('voice-triggered'));
+      assert.strictEqual(
+        page.timers.filter(t => !t.cleared && !t.fired && t.ms === 60000)
+          .length,
+        0,
+      );
+      page.setLive(true);
+      const round = speakRound(page);
+      posted.length = 0;
+      send(win, {type: 'voiceSpeech', text: 'back online', round});
+      assert.deepStrictEqual(
+        submits(posted).map(m => m.prompt),
+        ['back online'],
       );
       win.close();
     },

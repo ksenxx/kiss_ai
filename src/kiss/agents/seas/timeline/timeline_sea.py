@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Callable
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -95,16 +96,18 @@ def _marks(run: history.Run) -> str:
 
 def _openings(agents: list[history.Agent]) -> list[str]:
     """Return one line per distinct opening of *agents*, in the order first seen."""
-    first: dict[str, float] = {}
+    # The first start and the count of each opening, in the order first seen.
+    groups: dict[str, tuple[float, int]] = {}
     for agent in agents:
-        first.setdefault(agent.opening[:LISTED_CHARS], agent.start)
-    counts = Counter(agent.opening[:LISTED_CHARS] for agent in agents)
+        opening = agent.opening[:LISTED_CHARS]
+        start, count = groups.get(opening, (agent.start, 0))
+        groups[opening] = (start, count + 1)
     lines = [
-        f"- {counts[opening]} x, first at {start:.0f} min: {opening}"
-        for opening, start in first.items()
+        f"- {count} x, first at {start:.0f} min: {opening}"
+        for opening, (start, count) in islice(groups.items(), MAX_LISTED)
     ]
-    more = len(lines) - MAX_LISTED
-    return lines[:MAX_LISTED] + ([f"... and {more} more openings"] if more > 0 else [])
+    more = len(groups) - MAX_LISTED
+    return lines + ([f"... and {more} more openings"] if more > 0 else [])
 
 
 def _assign(agents: list[history.Agent], roles: str) -> str:
@@ -153,8 +156,8 @@ def _opening_role(agent: history.Agent) -> str:
     return agent.opening[:LISTED_CHARS] + "…" * (len(agent.opening) > LISTED_CHARS)
 
 
-def task_timeline(task_id: str) -> str:
-    """Return the SVG timeline of the task *task_id*, drawn with no model.
+def run_timeline(run: history.Run) -> str:
+    """Return the SVG timeline of *run*, its roles read off the task texts with no model.
 
     The sub-agents whose task texts open alike (:func:`_opening_role`)
     share a role.  A chart has ``len(chart.PALETTE)`` colours: of more
@@ -163,15 +166,12 @@ def task_timeline(task_id: str) -> str:
     sub-agent with no task text.
 
     Args:
-        task_id: The whole id of a task the caller may read.
+        run: The run; its dispatched sub-agents are given their roles.
 
     Returns:
-        The chart, or ``""`` when it has no bar to draw: the history
-        holds no such task, or the task has started no sub-agent.
+        The chart, or ``""`` when the run has started no sub-agent.
     """
-    task = load_task(task_id)
-    run = history.read_run(task) if task is not None else None
-    if run is None or not run.agents:
+    if not run.agents:
         return ""
     dispatched = [agent for agent in run.agents if agent.role != history.MERGE]
     counts = Counter(map(_opening_role, dispatched))
@@ -181,6 +181,20 @@ def task_timeline(task_id: str) -> str:
         role = _opening_role(agent)
         agent.role = role if role and role in own else OTHER
     return chart.render(run)
+
+
+def task_timeline(task_id: str) -> str:
+    """Return the SVG timeline of the task *task_id*, drawn with no model (:func:`run_timeline`).
+
+    Args:
+        task_id: The whole id of a task the caller may read.
+
+    Returns:
+        The chart, or ``""`` when it has no bar to draw: the history
+        holds no such task, or the task has started no sub-agent.
+    """
+    task = load_task(task_id)
+    return run_timeline(history.read_run(task)) if task is not None else ""
 
 
 def timeline_agents(task: str) -> str:
@@ -236,8 +250,10 @@ def draw_timeline(task: str, roles: str, svg_file: str = "") -> str:
     path = Path(caller.work_dir if caller is not None else Path.cwd()) / name
     path.parent.mkdir(parents=True, exist_ok=True)
     # Whole or not at all: two timelines of one task written at once left a
-    # file holding one chart and the tail of the other.
-    atomic_write_text(path, chart.render(run), create_mode=0o666)
+    # file holding one chart and the tail of the other.  The chart takes the
+    # place of a link at its name: whoever else writes the work folder could
+    # have the chart written over a file elsewhere through one.
+    atomic_write_text(path, chart.render(run), create_mode=0o666, follow_symlink=False)
     held = Counter(agent.role for agent in run.agents)
     bars = ", ".join(f"{role} ({count})" for role, count in held.items())
     # A relative path is named with forward slashes on Windows too: a result shows

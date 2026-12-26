@@ -29,330 +29,167 @@ path — exactly the symptom users saw.
 Fix
 ===
 1. Replace the ``{ ... } | tee`` wrapper with
-   ``exec > >(trap '' INT TERM; exec tee -a "$LOG_FILE") 2>&1`` so the
-   install body runs in the OUTER (trap-handled) shell and the tee child
-   ignores the process-group SIGINT/SIGTERM (otherwise tee dies with the
-   group signal and the outer shell's next write is killed by SIGPIPE).
+   ``exec > >(trap '' INT TERM HUP; exec 9>&-; exec tee -a "$LOG_FILE") 2>&1``
+   so the install body runs in the OUTER (trap-handled) shell and the
+   tee child ignores the process-group SIGINT/SIGTERM (otherwise tee
+   dies with the group signal and the outer shell's next write is killed
+   by SIGPIPE).
 2. Add ``handle_hup`` + ``trap handle_hup HUP`` to re-route stdout/stderr
    to the log file when the controlling terminal closes — so PTY closure
    no longer kills bash mid-step.
 
-The tests below assert both the structural invariants and the behavioural
-ones (SIGINT delivered to install.sh's body fires the trap; SIGHUP runs
-``handle_hup`` and the script keeps going).
+The tests run install.sh's own signal helpers and its ``kiss-log-tee``
+block, both extracted verbatim, in a harness bash of a session of its
+own with the signals at their defaults (as from a terminal).  The body
+logs a startup line through the tee, then holds in ``run_with_heartbeat``
+on a release gate.  Once the startup line is in the log (so tee has set
+its signal dispositions and runs), the test signals the harness, waits
+for the handler's diagnostic in the log while the body is still held,
+releases the body and checks that it completed, that its later output
+still reached the log and that nothing of the harness outlived it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
-import re
+import shlex
 import signal
 import subprocess
-import textwrap
-import time
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from kiss.core.processes import exit_status_unreaped
 from kiss.tests.conftest import posix_only
+from kiss.tests.scripts.test_install_app_script import extract_block
+from kiss.tests.scripts.test_install_script_heartbeat import (
+    INSTALL_SCRIPT,
+    _exit_status,
+    _extract_signal_helpers,
+    _gated,
+    _log,
+    _survivors,
+    _wait_until,
+)
 
-pytestmark = posix_only("bash install.sh with POSIX signals and preexec_fn")
+pytestmark = posix_only("bash install.sh with POSIX signals")
 
-REPO = Path(__file__).resolve().parents[4]
-INSTALL_SCRIPT = REPO / "install.sh"
+TEE_UP = "TEE-UP"
+BODY_DONE = "BODY-DONE"
+
+SIGNAL_DEFAULTS = (
+    sys.executable, "-c",
+    "import os, signal, sys\n"
+    "for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGPIPE, signal.SIGXFSZ):\n"
+    "    signal.signal(s, signal.SIG_DFL)\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n",
+)
+"""Prefix of an argv that runs it with its signals at their defaults, as from a terminal.
+
+The reset runs after exec (no ``preexec_fn``) in this Python, so the
+suite needs no perl.  PIPE and XFSZ are reset too: Python ignores them
+at startup and an ignore survives the ``execvp``.
+"""
 
 
-def _read_install_sh() -> str:
-    """Return ``install.sh`` source text, ensuring the script is present."""
-    assert INSTALL_SCRIPT.exists(), f"install.sh not found at {INSTALL_SCRIPT}"
-    return INSTALL_SCRIPT.read_text(encoding="utf-8")
+def _install_log(tmp_path: Path) -> str:
+    """What has reached the install log through the tee so far."""
+    path = tmp_path / "install.log"
+    return path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
 
 
-def test_install_sh_uses_exec_tee_not_pipeline_subshell() -> None:
-    """The install body must run in the outer (trap-handled) shell.
+@contextlib.contextmanager
+def _tee_harness(tmp_path: Path) -> Iterator[subprocess.Popen[bytes]]:
+    """Run the installer's signal helpers and log tee around a gated step.
 
-    Wrapping the install body in ``{ ... } 2>&1 | tee "$LOG_FILE"`` forks
-    a pipeline subshell, and bash resets all trapped signals to their
-    default disposition inside subshells.  That made the existing
-    ``trap handle_interrupt INT TERM`` ineffective and let a single PTY
-    ``\\x03`` from a terminal's teardown kill the script.
+    The harness's terminal output goes to ``harness.log``, the tee's
+    copy to ``install.log``.  Yields once the startup line is in the
+    install log and the gated step holds.  On the way out the step is
+    released and the harness's group killed while its leader is
+    unreaped (so the group is still this test's); the leader is then
+    reaped, also when the harness never started.
     """
-    src = _read_install_sh()
-    exec_pattern = (
-        r"exec\s*>\s*>\(\s*trap\s+''\s+INT\s+TERM(\s+HUP)?\s*;\s*"
-        r'exec\s+9>&-\s*;\s*exec\s+tee\s+-a\s+"?\$LOG_FILE"?\s*\)\s*2>&1'
-    )
-    assert re.search(exec_pattern, src), (
-        "install.sh must use `exec > >(trap '' INT TERM; exec 9>&-; exec tee "
-        "-a \"$LOG_FILE\") 2>&1` so the install body runs in the outer "
-        "trap-handled shell instead of a pipeline subshell, AND the tee "
-        "child ignores the process-group SIGINT/SIGTERM that a "
-        "terminal teardown delivers.  Without the inner trap guard tee "
-        "dies with the group signal and the outer shell's next write "
-        "(the trap diagnostic itself) is killed by SIGPIPE.  The separate "
-        "`exec 9>&-` keeps the update-lock fd out of tee: tee outlives the "
-        "shell by a few milliseconds after closing its stdout, so without "
-        "it a caller that saw the output end could still find the lock "
-        "held -- and `exec tee ... 9>&-` is not enough, since bash 3.2 "
-        "(macOS) leaks its undo copy of fd 9 into tee."
-    )
-    code_only = "\n".join(
-        line
-        for line in src.splitlines()
-        if not line.lstrip().startswith("#")
-    )
-    forbidden = r'\}\s*2>&1\s*\|\s*tee\s+"?\$LOG_FILE"?'
-    m = re.search(forbidden, code_only)
-    assert m is None, (
-        "install.sh still wraps the install body in `{ ... } 2>&1 | tee "
-        "\"$LOG_FILE\"` — that runs the body in a pipeline subshell and "
-        "neutralises the SIGINT/SIGTERM trap.  Found: "
-        f"{m.group(0) if m else ''!r}"
-    )
-
-
-def test_install_sh_traps_sighup_for_pty_teardown() -> None:
-    """install.sh must trap SIGHUP so PTY closure does not kill the script.
-
-    When the terminal that ran ``install.sh`` goes away (the daemon that
-    hosted it is restarted by step [5/5]; the user closes the window),
-    the teardown sequence is ``\\x03`` (Ctrl+C) followed by closing the
-    PTY (SIGHUP).  Without a SIGHUP trap, bash's default disposition
-    terminates the script — leaving the install half done.
-    """
-    src = _read_install_sh()
-    assert re.search(r"^\s*handle_hup\s*\(\)\s*\{", src, flags=re.MULTILINE), (
-        "install.sh must define a `handle_hup()` function that re-routes "
-        "stdout/stderr to the log file when the controlling terminal is "
-        "closed (SIGHUP from the terminal's disposal)."
-    )
-    assert re.search(r"^\s*trap\s+handle_hup\s+HUP\b", src, flags=re.MULTILINE), (
-        "install.sh must install `trap handle_hup HUP` so PTY closure runs "
-        "the re-route handler instead of killing bash mid-step."
-    )
-    handler_match = re.search(
-        r"handle_hup\s*\(\)\s*\{([^}]*)\}", src, flags=re.DOTALL
-    )
-    assert handler_match is not None
-    body = handler_match.group(1)
-    assert "exec" in body and "$LOG_FILE" in body, (
-        "handle_hup must `exec >>$LOG_FILE 2>&1` so the script keeps "
-        "logging after the controlling PTY closes."
-    )
-
-
-def _reset_signals() -> None:
-    """Restore default terminal-signal dispositions in the harness child.
-
-    POSIX requires a non-interactive shell to start asynchronous
-    (``cmd &``) children with SIGINT/SIGQUIT *ignored*, and ignored
-    dispositions survive fork+exec — so when the pytest session itself is
-    launched as a background job (CI runners, ``nohup pytest &``, parallel
-    test drivers), the harness bash would inherit ``SIG_IGN`` for SIGINT.
-    Bash cannot trap a signal that was ignored on entry to the shell, so
-    ``trap handle_interrupt INT`` would silently never install and the
-    ``os.killpg(..., SIGINT)`` below would be a no-op.  Resetting to
-    ``SIG_DFL`` (via ``preexec_fn``, i.e. post-fork/pre-exec) restores the
-    disposition the harness — and a real terminal —
-    assumes.
-    """
-    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, signal.SIG_DFL)
-
-
-def _wait_for_log(log: Path, needle: str, timeout: float = 10.0) -> str:
-    """Re-read *log* until *needle* appears or *timeout* elapses.
-
-    The SIGINT diagnostic reaches the log through the process-substitution
-    ``tee -a`` child, which may not have been scheduled to drain its pipe
-    by the time the harness shell itself has exited — a flake seen only
-    under heavy parallel test load.  Polling removes that window.  Returns
-    the last-read log text either way so assertion messages stay useful.
-    """
-    deadline = time.time() + timeout
-    text = ""
-    while time.time() < deadline:
-        text = (
-            log.read_text(encoding="utf-8", errors="replace")
-            if log.exists()
-            else ""
-        )
-        if needle in text:
-            return text
-        time.sleep(0.1)
-    return text
-
-
-def _outer_trap_harness(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
-    """Build a harness mirroring install.sh's outer trap + exec-tee pattern.
-
-    Returns (harness_path, log_path, marker_path, ready_path).  The
-    harness sets up ``handle_interrupt`` (single-signal: ignore +
-    diagnostic), pipes output through ``tee -a`` via ``exec``, touches
-    the ready marker (traps installed, redirection live), then enters a
-    long ``sleep`` in the outer shell.  If the trap fires the sleep is
-    interrupted and the script continues to touch the marker.
-    """
-    log = tmp_path / "install.log"
-    marker = tmp_path / "post_signal_marker"
-    ready = tmp_path / "harness_ready"
     harness = tmp_path / "harness.sh"
     harness.write_text(
-        textwrap.dedent(
-            f"""\
-            #!/bin/bash
-            set -eo pipefail
-            LOG_FILE="{log}"
-            mkdir -p "$(dirname "$LOG_FILE")"
-            handle_interrupt() {{
-                echo "Interrupt received but ignored"
-            }}
-            handle_hup() {{
-                exec >>"$LOG_FILE" 2>&1 || true
-                echo "Controlling terminal closed (SIGHUP)"
-            }}
-            trap handle_interrupt INT TERM
-            trap handle_hup HUP
-            exec > >(trap '' INT TERM; exec tee -a "$LOG_FILE") 2>&1
-            : > "{ready}"
-            # Mimic install.sh's body — a long-running step that must
-            # survive a stray PTY-injected signal.
-            for _ in 1 2 3 4 5 6 7 8 9 10; do
-                sleep 0.5 || true
-            done
-            : > "{marker}"
-            """
-        ),
+        "#!/bin/bash\nset -eo pipefail\n"
+        f"LOG_FILE={shlex.quote(str(tmp_path / 'install.log'))}\n"
+        + _extract_signal_helpers(INSTALL_SCRIPT)
+        + extract_block("kiss-log-tee")
+        + f"echo {TEE_UP}\n"
+        + f'run_with_heartbeat "gated" {_gated(tmp_path)}\n'
+        + f"echo {BODY_DONE}\n: > {shlex.quote(str(tmp_path / 'after'))}\n",
         encoding="utf-8",
     )
-    harness.chmod(0o755)
-    return harness, log, marker, ready
+    env = {**os.environ, "KISS_HEARTBEAT_INTERVAL": "60"}
+    env.pop("_KISS_BRAND_PASS", None)
+    with open(tmp_path / "harness.log", "wb") as out:
+        proc = subprocess.Popen(
+            [*SIGNAL_DEFAULTS, "bash", str(harness)],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            cwd=str(tmp_path),
+            env=env,
+        )
+    try:
+        _wait_until(
+            lambda: TEE_UP in _install_log(tmp_path) and (tmp_path / "ready").exists(),
+            f"the harness to start; output:\n{_log(tmp_path)}",
+        )
+        yield proc
+    finally:
+        (tmp_path / "release").touch()
+        # macOS refuses a group that holds only zombies (a harness that has exited).
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=10)
+
+
+def _assert_held_then_completes(proc: subprocess.Popen[bytes], tmp_path: Path) -> None:
+    """The signalled harness still holds; released, it completes cleanly."""
+    assert exit_status_unreaped(proc) is None, _log(tmp_path)
+    (tmp_path / "release").touch()
+    assert _exit_status(proc, tmp_path) == 0, _log(tmp_path) + _install_log(tmp_path)
+    assert (tmp_path / "after").exists(), _log(tmp_path)
+    _wait_until(lambda: BODY_DONE in _install_log(tmp_path), "the body's last line in the log")
+    survivors = _survivors(proc)
+    assert not survivors, f"left in the harness's group: {survivors}"
 
 
 @pytest.mark.process_killer
 def test_install_sh_outer_trap_survives_sigint(tmp_path: Path) -> None:
-    """SIGINT to the install body must fire the trap and keep going.
+    """A SIGINT to the whole group fires the outer trap; tee and the body survive it.
 
-    Reproduces the post-fix invariant: with
-    ``exec > >(trap '' INT TERM; exec tee -a $LOG_FILE) 2>&1`` instead of
-    ``{ ... } | tee``, the install body runs in the outer shell whose
-    ``trap handle_interrupt INT TERM`` is still active, and the tee child
-    ignores the group signal so the trap's diagnostic write cannot die on
-    a broken pipe.  A single stray SIGINT (the kind a terminal injects when
-    being torn down) prints the trap diagnostic and the
-    script keeps going to write the post-signal marker.
-
-    Before the fix this same harness — but with ``{ ... } | tee`` — would
-    die instantly with a bare ``^C`` and the marker would never appear.
+    With the ``{ ... } | tee`` wrapper the body ran in a pipeline
+    subshell with the trap reset and died at once with a bare ``^C``.
+    Now the outer shell's ``handle_interrupt`` logs its diagnostic
+    through the tee, which ignores the group signal, and the body goes
+    on to log its last line.
     """
-    harness, log, marker, ready = _outer_trap_harness(tmp_path)
-    proc = subprocess.Popen(
-        ["bash", str(harness)],
-        start_new_session=True,
-        preexec_fn=_reset_signals,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.time() + 15.0
-        while time.time() < deadline and not ready.exists():
-            time.sleep(0.05)
-        assert ready.exists(), "harness never reached the install body"
+    with _tee_harness(tmp_path) as proc:
         os.killpg(proc.pid, signal.SIGINT)
-        try:
-            rc = proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise
-    finally:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
-    log_text = _wait_for_log(log, "Interrupt received but ignored")
-    assert rc == 0, (
-        "harness aborted on a single stray SIGINT — the outer trap is no "
-        f"longer effective.  rc={rc!r}\nLog:\n{log_text}"
-    )
-    assert marker.exists(), (
-        "the install body did not run to completion after the SIGINT — "
-        f"the trap did not fire or the script was killed.\nLog:\n{log_text}"
-    )
-    assert "Interrupt received but ignored" in log_text, (
-        "the handle_interrupt diagnostic was not logged — the outer trap "
-        f"did not fire.\nLog:\n{log_text}"
-    )
+        _wait_until(
+            lambda: "Interrupt received but ignored" in _install_log(tmp_path),
+            f"the trap's diagnostic in the log; output:\n{_log(tmp_path)}",
+        )
+        _assert_held_then_completes(proc, tmp_path)
 
 
 @pytest.mark.process_killer
 def test_install_sh_outer_trap_survives_sighup(tmp_path: Path) -> None:
-    """SIGHUP must trigger the re-route handler and the script must keep going.
+    """A SIGHUP (the terminal closing) runs ``handle_hup`` and the install goes on.
 
-    When the terminal that hosted install.sh closes,
-    bash receives SIGHUP.  ``handle_hup`` ``exec``s stdout/stderr onto the
-    log file and returns.  The remaining install steps then keep running
-    (writing into the log only) — which is what allows the kiss-web kill
-    and the marker write to actually finish.
+    ``handle_hup`` moves stdout/stderr onto the log file and returns;
+    the remaining steps keep running, writing into the log only.
     """
-    harness, log, marker, ready = _outer_trap_harness(tmp_path)
-    proc = subprocess.Popen(
-        ["bash", str(harness)],
-        start_new_session=True,
-        preexec_fn=_reset_signals,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.time() + 15.0
-        while time.time() < deadline and not ready.exists():
-            time.sleep(0.05)
-        assert ready.exists(), "harness never reached the install body"
+    with _tee_harness(tmp_path) as proc:
         os.kill(proc.pid, signal.SIGHUP)
-        try:
-            rc = proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise
-    finally:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
-    log_text = _wait_for_log(log, "Controlling terminal closed (SIGHUP)")
-    assert rc == 0, (
-        "harness aborted on SIGHUP — handle_hup did not absorb the PTY "
-        f"closure.  rc={rc!r}\nLog:\n{log_text}"
-    )
-    assert marker.exists(), (
-        "the install body did not run to completion after SIGHUP — the "
-        f"script was killed before the post-signal step.\nLog:\n{log_text}"
-    )
-    assert "Controlling terminal closed (SIGHUP)" in log_text, (
-        "handle_hup did not print its diagnostic into the log file after "
-        f"the PTY-close signal.\nLog:\n{log_text}"
-    )
-
-
-def test_install_sh_explains_subshell_trap_reset() -> None:
-    """A comment in install.sh explains the bash subshell-trap-reset rule.
-
-    A future maintainer must not "simplify" the install by reintroducing
-    the ``{ ... } | tee`` wrapper.  The narrative comment documenting why
-    that pattern is unsafe is the canonical rationale.
-    """
-    src = _read_install_sh()
-    assert "subshell" in src, (
-        "install.sh should retain a comment mentioning the bash subshell "
-        "trap-reset rule that justified replacing `{ ... } | tee` with "
-        "`exec > >(tee -a ...) 2>&1`."
-    )
-    assert "reset" in src.lower() and "trap" in src.lower(), (
-        "install.sh should retain a comment explaining that bash resets "
-        "trapped signals to default disposition inside pipeline subshells."
-    )
+        _wait_until(
+            lambda: "Controlling terminal closed (SIGHUP)" in _install_log(tmp_path),
+            f"handle_hup's diagnostic in the log; output:\n{_log(tmp_path)}",
+        )
+        _assert_held_then_completes(proc, tmp_path)
+        assert BODY_DONE not in _log(tmp_path), "output after SIGHUP must go to the log only"

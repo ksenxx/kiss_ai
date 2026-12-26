@@ -27,17 +27,22 @@ def _has_bash() -> bool:
     return subprocess.run(**_popen_kwargs("true"), capture_output=True).returncode == 0
 
 
+# The octal escape emits the byte 0xFF under dash and bash alike (dash's
+# printf prints ``\xff`` as four literal ASCII characters).
+_INVALID_UTF8 = "printf 'head\\377tail\\n'"
+
+
 def test_nonstreaming_bash_survives_invalid_utf8_output() -> None:
     """A successful command whose output contains invalid UTF-8 must not
     be reported as an error, and its decodable output must be returned."""
     assert _has_bash()
     tools = UsefulTools()
-    result = tools.Bash("printf 'head\\xfftail\\n'", "emit invalid utf-8")
+    result = tools.Bash(_INVALID_UTF8, "emit invalid utf-8")
     assert "codec can't decode" not in result, (
         f"Bash lost all output to a decode error: {result!r}"
     )
     assert not result.startswith("Error"), result
-    assert "head" in result and "tail" in result, result
+    assert "head\ufffdtail" in result, result
 
 
 def test_streaming_bash_survives_invalid_utf8_output() -> None:
@@ -45,16 +50,16 @@ def test_streaming_bash_survives_invalid_utf8_output() -> None:
     assert _has_bash()
     chunks: list[str] = []
     tools = UsefulTools(stream_callback=chunks.append)
-    result = tools.Bash("printf 'head\\xfftail\\n'", "emit invalid utf-8")
+    result = tools.Bash(_INVALID_UTF8, "emit invalid utf-8")
     assert not result.startswith("Error"), result
-    assert "head" in result and "tail" in result, result
-    assert any("head" in c for c in chunks), chunks
+    assert "head\ufffdtail" in result, result
+    assert "\ufffd" in "".join(chunks), chunks
 
 
 def test_nonstreaming_bash_invalid_utf8_nonzero_exit_keeps_output() -> None:
     """Even on failure, the decodable part of the output must survive."""
     assert _has_bash()
     tools = UsefulTools()
-    result = tools.Bash("printf 'diag\\xff\\n'; exit 3", "fail with binary output")
+    result = tools.Bash("printf 'diag\\377\\n'; exit 3", "fail with binary output")
     assert result.startswith("Error (exit code 3)"), result
-    assert "diag" in result, result
+    assert "diag\ufffd" in result, result

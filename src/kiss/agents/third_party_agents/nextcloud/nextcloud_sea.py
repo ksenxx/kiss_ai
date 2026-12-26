@@ -171,6 +171,46 @@ def _stored_sign_in() -> tuple[str | None, str]:
     return text, credential_generation("nextcloud") if muse_auth_enabled() else ""
 
 
+# The latest sign-in or clear of each user and account (ConsentSession._key): a
+# sign-in is stored only while it is the latest, checked and stored as one step,
+# and a clear reads what it clears in one step too (reentrant: it takes its turn there).
+_turn_lock = threading.RLock()
+_turns: dict[Any, int] = {}
+
+
+def _current_turn() -> int:
+    """Return the turn of the latest sign-in or clear (``0`` before the first)."""
+    with _turn_lock:
+        return _turns.get(ConsentSession._key("nextcloud"), 0)
+
+
+def _take_turn(after: int | None = None) -> int:
+    """Start a sign-in or a clear, ending the turn of every one started before it.
+
+    A browser sign-in that is still being checked when a direct
+    sign-in or a clear starts is then not stored over it, and the
+    pending one is cancelled in the same step: one finished in between
+    neither takes the new turn as its baseline nor finds its session.
+
+    Args:
+        after: For a browser sign-in, the :func:`_current_turn` seen
+            before its grant was collected: no turn is taken when
+            another sign-in or a clear started since.
+
+    Returns:
+        The turn, for :func:`_apply_credentials`; ``0``, which stores
+        nothing, when *after* is not the latest turn any more.
+    """
+    key = ConsentSession._key("nextcloud")
+    with _turn_lock:
+        if after is not None and _turns.get(key, 0) != after:
+            return 0
+        _turns[key] = _turns.get(key, 0) + 1
+        if after is None:
+            ConsentSession.cancel_active("nextcloud")
+        return _turns[key]
+
+
 class NextcloudTalkChannelBackend(ToolMethodBackend):
     """Channel backend for Nextcloud Talk REST API."""
 
@@ -810,9 +850,11 @@ class NextcloudTalkAgent(BaseChannelAgent):
                 if not (username.strip() and password.strip()):
                     return "username and password must be given together (or neither)."
                 # Hand-supplied credentials supersede any browser sign-in
-                # still pending; drop it so a late grant cannot overwrite them.
-                ConsentSession.cancel_active("nextcloud")
-                return _apply_credentials(agent._backend, url, username.strip(), password.strip())
+                # still pending or being checked: a late grant does not overwrite them.
+                turn = _take_turn()
+                return _apply_credentials(
+                    agent._backend, url, username.strip(), password.strip(), turn
+                )
             try:
                 session = NextcloudLoginSession("nextcloud", url)
             except Exception as e:
@@ -832,6 +874,7 @@ class NextcloudTalkAgent(BaseChannelAgent):
                 The validation result, a pending status while the user has
                 not granted access yet, or an error message.
             """
+            seen = _current_turn()
             session, status = ConsentSession.finish("nextcloud")
             if status == "pending":
                 return json.dumps(consent_pending())
@@ -845,6 +888,7 @@ class NextcloudTalkAgent(BaseChannelAgent):
                 session.server_url(),
                 str(session.result["loginName"]),
                 str(session.result["appPassword"]),
+                _take_turn(after=seen),
                 login_flow=True,
             )
 
@@ -857,23 +901,19 @@ class NextcloudTalkAgent(BaseChannelAgent):
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
             from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
 
-            ConsentSession.cancel_active("nextcloud")
-            # The sign-in that is cleared is the one stored now.  Revoking its
+            # The sign-in that is cleared is the one stored now, and the one this
+            # agent's backend holds unless another agent made it: a sign-in of this
+            # process is stored wholly before the look or after it.  Revoking its
             # app password takes a request, during which this agent or another
-            # may sign in: that sign-in is not this one, and stays.  Wired first,
-            # the surrogate of the revocation is this sign-in's: a later
-            # store ends it.
+            # may sign in: that sign-in is not this one, and stays.
             backend = agent._backend
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception):  # moves a password left in the config to the vault
                 backend._wire_deferred()
-            signed_in = _stored_sign_in()
-            wired = (backend._url, backend._auth, backend._surrogate)
-            try:
-                stored = json.loads(signed_in[0] or "{}")
-                browser_made = stored.get("login_flow") == "true"
-            except (ValueError, AttributeError):
-                stored, browser_made = {}, False
-            revoked = browser_made and _revocation_backend(backend, stored).revoke_app_password()
+            with _turn_lock:
+                _take_turn()
+                wired = (backend._url, backend._auth, backend._surrogate)
+                signed_in, revoker = _sign_in_to_clear()
+            revoked = revoker is not None and revoker.revoke_app_password()
             # The config and the vault credential go as one clear: a sign-in
             # that another agent makes meanwhile stays whole or goes whole.
             with config_file_lock(_config.path):
@@ -881,12 +921,13 @@ class NextcloudTalkAgent(BaseChannelAgent):
                     if muse_auth_enabled():
                         clear_credentials("nextcloud", signed_in[1])
                     _config.path.unlink(missing_ok=True)
-            if (backend._url, backend._auth, backend._surrogate) == wired:  # no sign-in since
-                backend._url = ""
-                backend._auth = ("", "")
-                backend._surrogate = ""
-                backend._http = requests
-                backend._muse = False
+            with _turn_lock:
+                if (backend._url, backend._auth, backend._surrogate) == wired:  # no sign-in since
+                    backend._url = ""
+                    backend._auth = ("", "")
+                    backend._surrogate = ""
+                    backend._http = requests
+                    backend._muse = False
             if revoked:
                 return "Nextcloud authentication cleared; the app password was revoked."
             return "Nextcloud authentication cleared."
@@ -899,30 +940,49 @@ class NextcloudTalkAgent(BaseChannelAgent):
         ]
 
 
-def _revocation_backend(
-    live: NextcloudTalkChannelBackend, stored: dict[str, str]
-) -> NextcloudTalkChannelBackend:
-    """Return a backend of its own that signs in as the stored sign-in, to revoke its password.
+def _sign_in_to_clear() -> tuple[tuple[str | None, str], NextcloudTalkChannelBackend | None]:
+    """Return the stored sign-in and, for a browser one, a backend of its own to revoke it.
 
-    A sign-in made while the revocation is under way, through *live*
-    too, changes neither what this backend sends nor whom it sends it
-    as.  While Muse-auth is off the stored config holds the password
-    (what *live* holds may be an older sign-in's); with it on, the
-    surrogate *live* was wired with stands for the vault credential,
-    and a later store ends it.
+    Both are read under the config's lock, so the backend signs in as
+    that sign-in: while Muse-auth is off with the password its config
+    holds, with it on with a surrogate minted for its vault credential
+    (a later store ends it).  A sign-in made while the revocation is
+    under way, through the agent's own backend too, changes neither
+    what the returned backend sends nor whom it sends it as.
 
-    Args:
-        live: The agent's backend, wired already when Muse-auth is on.
-        stored: The stored config of the sign-in to revoke.
+    Returns:
+        :func:`_stored_sign_in`, and the backend (``None`` for a
+        sign-in the browser did not make, or one that cannot be read).
     """
-    backend = NextcloudTalkChannelBackend()
-    if live._muse:
-        backend._url, backend._auth, backend._surrogate = live._url, live._auth, live._surrogate
-        backend._http, backend._muse = live._http_obj, True
-    else:
-        backend._url = stored.get("url", "")
-        backend._auth = (stored.get("username", ""), stored.get("password", ""))
-    return backend
+    from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
+    from kiss.agents.third_party_agents.muse_auth.client import (
+        MuseBoundarySession,
+        mint_surrogate,
+    )
+
+    if not _config.path.exists():  # no lock file is made for a config that is gone
+        return _stored_sign_in(), None
+    with config_file_lock(_config.path):
+        signed_in = _stored_sign_in()
+        try:
+            stored = json.loads(signed_in[0] or "{}")
+            if stored.get("login_flow") != "true":
+                return signed_in, None
+        except (ValueError, AttributeError):
+            return signed_in, None
+        revoker = NextcloudTalkChannelBackend()
+        revoker._url = stored.get("url", "")
+        revoker._auth = (stored.get("username", ""), stored.get("password", ""))
+        if muse_auth_enabled():
+            try:
+                handle = mint_surrogate("nextcloud")
+            except Exception:
+                return signed_in, None
+            if handle is None:
+                return signed_in, None
+            revoker._surrogate = handle.token
+            revoker._http, revoker._muse = MuseBoundarySession("nextcloud"), True
+    return signed_in, revoker
 
 
 def _apply_credentials(
@@ -930,6 +990,7 @@ def _apply_credentials(
     url: str,
     username: str,
     password: str,
+    turn: int,
     login_flow: bool = False,
 ) -> str:
     """Validate and store a Nextcloud login name plus (app) password.
@@ -938,13 +999,15 @@ def _apply_credentials(
     (:func:`_muse_authenticate`); legacy mode validates it directly and
     writes ``config.json``.  The ``login_flow`` marker is stored in the
     same write as the credentials it describes, so it can never end up
-    on a sign-in that another agent made meanwhile.
+    on a sign-in that another agent made meanwhile.  Nothing is stored
+    once a later sign-in or a clear has started (*turn*).
 
     Args:
         backend: The agent's Nextcloud backend to (re)wire.
         url: Nextcloud server base URL (validated, no trailing slash).
         username: Login name.
         password: Password or app password.
+        turn: The :func:`_take_turn` of this sign-in.
         login_flow: True for an app password that a browser sign-in
             issued for this client only, so clearing the connection
             revokes it again.
@@ -962,20 +1025,30 @@ def _apply_credentials(
     metadata = {"url": url, "username": username}
     if login_flow:
         metadata["login_flow"] = "true"
-    if muse_auth_enabled():
-        return _muse_authenticate(backend, metadata, password)
-    _config.save({**metadata, "password": password})
-    backend._url = url
-    backend._auth = (username, password)
+    with _turn_lock:
+        if _turns.get(ConsentSession._key("nextcloud")) != turn:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "Not stored: another Nextcloud sign-in or a sign-out "
+                    "was started meanwhile.",
+                }
+            )
+        if muse_auth_enabled():
+            return _muse_authenticate(backend, metadata, password)
+        _config.save({**metadata, "password": password})
+        backend._url = url
+        backend._auth = (username, password)
     return json.dumps({"ok": True, "message": "Nextcloud credentials saved."})
 
 
 def _probe_credentials(url: str, username: str, password: str) -> tuple[bool, str]:
     """Check a login name plus (app) password with a strict ``/room`` read.
 
-    A throwaway backend issues the request directly (no proxy/netrc
-    environment, no redirects) so the check touches neither the live
-    backend nor any stored credential.
+    The request is sent directly (no proxy/netrc environment, no
+    redirect followed: the answer is the configured server's own), so
+    the check touches neither the live backend nor any stored
+    credential.
 
     Args:
         url: Nextcloud server base URL (validated, no trailing slash).
@@ -988,15 +1061,22 @@ def _probe_credentials(url: str, username: str, password: str) -> tuple[bool, st
     """
     probe = NextcloudTalkChannelBackend()
     probe._url = url
-    probe._auth = (username, password)
-    session = requests.Session()
-    session.trust_env = False
-    probe._http = session
     try:
-        with session:
-            return probe._validate_credentials()
+        with requests.Session() as session:
+            session.trust_env = False
+            resp = session.get(
+                f"{probe._base()}/room",
+                auth=(username, password),
+                headers=probe._headers(),
+                timeout=30,
+                allow_redirects=False,
+            )
+        _ocs_data(resp)
+    except _OcsError as e:
+        return False, str(e)
     except Exception as e:
         return False, f"{type(e).__name__} while validating the credentials"
+    return True, ""
 
 
 def _make_backend() -> NextcloudTalkChannelBackend:

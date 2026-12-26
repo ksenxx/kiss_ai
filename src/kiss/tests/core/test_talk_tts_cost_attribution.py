@@ -6,11 +6,9 @@
 
 Core-only tests (depending only on ``kiss.core``) moved here from
 ``kiss.tests.server.test_talk_tts_cost_attribution``; the non-core tests remain there.
+The live call's billed usage is checked by
+``test_talk_speech_synthesis_e2e.test_synthesize_returns_playable_mp3_and_billed_usage``.
 """
-
-import os
-
-import pytest
 
 from kiss.core.speech_synthesis import synthesize_talk_audio
 
@@ -31,19 +29,3 @@ class TestSynthesizeTalkAudioUsage:
         )
         assert usage["budget_used"] == 0.0
         assert usage["total_tokens_used"] == 0
-
-    @pytest.mark.live_api
-    @pytest.mark.skipif(
-        not os.environ.get("OPENAI_API_KEY"),
-        reason="requires OPENAI_API_KEY for a live gpt-audio-1.5 call",
-    )
-    def test_live_synthesis_reports_positive_audio_billed_usage(self) -> None:
-        usage: dict = {}
-        result = synthesize_talk_audio("Hello there.", usage_out=usage)
-        assert result is not None
-        audio_b64, mime = result
-        assert mime == "audio/mpeg"
-        assert len(audio_b64) > 100
-        assert usage["budget_used"] > 0
-        assert usage["total_tokens_used"] > 0
-        assert usage["budget_used"] > 100 * 10.0 / 1e6

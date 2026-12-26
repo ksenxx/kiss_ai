@@ -23,10 +23,11 @@ from kiss.core.processes import run_process_group
 
 SAVE_ONE_TRAJECTORY = """
 from kiss.core import config as config_module
-from kiss.core.base import Base
+from kiss.core.base import Base, collecting_trajectories
 
 config_module._artifact_dir = {artifact_dir!r}
-agent = Base("audit1101 c5 tokens")
+with collecting_trajectories():
+    agent = Base("audit1101 c5 tokens")
 agent._add_message("user", "hello")
 agent._save()
 print(agent.get_trajectory_path())

@@ -18,40 +18,13 @@ ones the asker's filter (``visible``) leaves out.
 """
 
 import json
-import shutil
-import tempfile
-import time
 
 import kiss.agents.sorcar.persistence as th
 from kiss.server import access
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
-def _redirect(tmpdir: str):
-    """Redirect the DB to a temp dir and reset the singleton connection."""
-    from pathlib import Path
-
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved):
-    (th._DB_PATH, th._KISS_DIR) = saved
-
-
-class TestAdjacentSkipsSubagent:
-    def setup_method(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self):
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
+class TestAdjacentSkipsSubagent(TempDbTestBase):
     def _mark_subagent(self, task_id: str, parent_task_id: str) -> None:
         """Persist the subagent marker on a task_history row, mirroring
         what a daemon-dispatched sub-agent's :meth:`ChatSorcarAgent.run` writes."""
@@ -60,47 +33,27 @@ class TestAdjacentSkipsSubagent:
             task_id=task_id,
         )
 
-    def test_prev_skips_subagent_row_in_between(self):
-        """prev from C must reach A, skipping the sub-agent row B."""
+    def test_prev_and_next_skip_subagent_row_in_between(self):
+        """prev from C reaches A and next from A reaches C, skipping the sub-agent row B.
+
+        Rows added in the same clock tick tie on ``timestamp``; the query
+        breaks ties by rowid, so insertion order is the navigation order.
+        """
         chat_id = "scroll-chat"
         a_id, _ = th._add_task("parent A", chat_id=chat_id)
         th._append_chat_event({"ev": "a"}, task_id=a_id)
-        time.sleep(0.01)
         b_id, _ = th._add_task("subagent B", chat_id=chat_id)
         th._append_chat_event({"ev": "b"}, task_id=b_id)
         self._mark_subagent(b_id, parent_task_id=a_id)
-        time.sleep(0.01)
         c_id, _ = th._add_task("parent C", chat_id=chat_id)
         th._append_chat_event({"ev": "c"}, task_id=c_id)
 
         prev = th._get_adjacent_task_by_chat_id(chat_id, c_id, "prev")
         assert prev is not None, "expected a previous task before C"
-        assert prev["task_id"] == a_id, (
-            f"adjacent scroll surfaced sub-agent row "
-            f"{prev['task_id']} (task={prev['task']!r}); expected parent A"
-        )
-        assert prev["task"] == "parent A"
-
-    def test_next_skips_subagent_row_in_between(self):
-        """next from A must reach C, skipping the sub-agent row B."""
-        chat_id = "scroll-chat-2"
-        a_id, _ = th._add_task("parent A", chat_id=chat_id)
-        th._append_chat_event({"ev": "a"}, task_id=a_id)
-        time.sleep(0.01)
-        b_id, _ = th._add_task("subagent B", chat_id=chat_id)
-        th._append_chat_event({"ev": "b"}, task_id=b_id)
-        self._mark_subagent(b_id, parent_task_id=a_id)
-        time.sleep(0.01)
-        c_id, _ = th._add_task("parent C", chat_id=chat_id)
-        th._append_chat_event({"ev": "c"}, task_id=c_id)
-
+        assert (prev["task_id"], prev["task"]) == (a_id, "parent A")
         nxt = th._get_adjacent_task_by_chat_id(chat_id, a_id, "next")
         assert nxt is not None, "expected a next task after A"
-        assert nxt["task_id"] == c_id, (
-            f"adjacent scroll surfaced sub-agent row "
-            f"{nxt['task_id']} (task={nxt['task']!r}); expected parent C"
-        )
-        assert nxt["task"] == "parent C"
+        assert (nxt["task_id"], nxt["task"]) == (c_id, "parent C")
 
     def test_no_adjacent_when_only_subagent_neighbours(self):
         """If the only earlier/later rows are sub-agents, return None
@@ -108,10 +61,8 @@ class TestAdjacentSkipsSubagent:
         chat_id = "sub-only"
         a_id, _ = th._add_task("parent A", chat_id=chat_id)
         th._append_chat_event({"ev": "a"}, task_id=a_id)
-        time.sleep(0.01)
         sub1_id, _ = th._add_task("sub 1", chat_id=chat_id)
         self._mark_subagent(sub1_id, parent_task_id=a_id)
-        time.sleep(0.01)
         sub2_id, _ = th._add_task("sub 2", chat_id=chat_id)
         self._mark_subagent(sub2_id, parent_task_id=a_id)
 

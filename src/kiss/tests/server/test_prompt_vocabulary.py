@@ -51,7 +51,7 @@ from kiss.tests.server.conftest import (
     redirect_persistence,
     restore_persistence,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, any_call
 
 _BUILD = prompt_vocabulary.PromptVocabulary._build.__code__
 _BATCHES = prompt_vocabulary._batches.__code__
@@ -105,10 +105,6 @@ def _no_build_running() -> bool:
     return all(thread.name != "prompt-vocabulary" for thread in threading.enumerate())
 
 
-def _any_thread(_locals: dict[str, Any]) -> bool:
-    return True
-
-
 class _ReadingWork:
     """How much SQLite had done for the reading thread each time it asked for more rows.
 
@@ -145,13 +141,21 @@ def composer(tmp_path: Path) -> Iterator[_Composer]:
     # read this test's database before the test asks.
     assert wait_for(_no_build_running)
     saved = redirect_persistence(tmp_path)
-    composer = _Composer()
+    worker_alive = False
     try:
-        yield composer
+        composer = _Composer()
+        try:
+            yield composer
+        finally:
+            composer.server._stop_complete_worker()
+            worker = composer.server._complete_worker
+            worker_alive = worker is not None and worker.is_alive()
     finally:
-        composer.server._stop_complete_worker()
-        assert wait_for(_no_build_running)
+        # A reading still going reads the database put back: it only reads,
+        # and the next test's fixture waits for it before it redirects.
+        quiet = wait_for(_no_build_running)
         restore_persistence(saved)
+    assert quiet and not worker_alive, "a completion thread outlived the test"
 
 
 def test_word_of_an_old_task_in_another_chat_completes(composer: _Composer) -> None:
@@ -411,19 +415,19 @@ def test_request_never_reads_the_history_itself(composer: _Composer) -> None:
     one after a write that adds no prompt: each only wakes the thread.
     """
     th._add_task("tune the ocelotScheduler")
-    with Pause(_BUILD, _any_thread) as build:
+    with Pause(_BUILD, any_call) as build:
         assert composer.words("the ocel") == []  # no index yet
         assert build.paused.wait(10)
         assert composer.words("the ocel") == []
     assert composer.offers("the ocel", ["ocelotScheduler"])
     assert wait_for(_no_build_running)
-    with Pause(_BUILD, _any_thread) as build:
+    with Pause(_BUILD, any_call) as build:
         th._add_task("tune the ocelotDispatcher too")
         assert composer.words("the ocel") == ["ocelotScheduler"]
         assert build.paused.wait(10)
     assert composer.offers("the ocel", ["ocelotDispatcher", "ocelotScheduler"])
     assert wait_for(_no_build_running)
-    with Pause(_BUILD, _any_thread) as build:
+    with Pause(_BUILD, any_call) as build:
         th._record_model_usage("a-model")
         assert composer.words("the ocel") == ["ocelotDispatcher", "ocelotScheduler"]
         assert build.paused.wait(10)
@@ -537,13 +541,13 @@ def test_another_database_brings_its_own_words(composer: _Composer, tmp_path: Pa
     assert wait_for(_no_build_running)
     saved = redirect_persistence(tmp_path / "other")
     th._add_task("feed the alpineOnly herd")
-    with Pause(_BUILD, _any_thread) as build:
+    with Pause(_BUILD, any_call) as build:
         assert composer.words("the alp") == []
         assert build.paused.wait(10)
     assert composer.offers("the alp", ["alpineOnly"])
     assert wait_for(_no_build_running)
-    th._DB_PATH, th._KISS_DIR = saved
-    with Pause(_BUILD, _any_thread) as build:
+    restore_persistence(saved)
+    with Pause(_BUILD, any_call) as build:
         assert composer.ask("the alp")[0] == []
         assert build.paused.wait(10)
     assert wait_for(lambda: composer.ask("the alp")[0] == [_word("alpacaOnly")])
@@ -563,7 +567,7 @@ def test_failed_reading_is_tried_again_by_a_later_request(
     assert wait_for(_no_build_running)
     th._add_task("feed the giraffeCalf too")
     database = th._DB_PATH
-    with Pause(_BUILD, _any_thread) as build:
+    with Pause(_BUILD, any_call) as build:
         assert composer.words("see giraf") == ["giraffeMarker"]
         assert build.paused.wait(10)
         th._DB_PATH = tmp_path  # a directory: sqlite cannot open it
@@ -593,8 +597,8 @@ def test_unreadable_database_gives_no_entries(composer: _Composer, tmp_path: Pat
 
 def _keep_completing(done: threading.Event, failures: list[BaseException]) -> None:
     """Ask for the llamas until *done*, then until all are offered; record what goes wrong."""
-    mine = _Composer()
     try:
+        mine = _Composer()
         while not done.is_set():
             assert set(mine.words("the lla")) <= {f"llama{n:02d}" for n in range(40)}
         assert mine.offers("the lla", [f"llama{n:02d}" for n in range(20)])
@@ -611,14 +615,19 @@ def test_requests_on_several_threads_come_to_see_every_committed_task(
     failures: list[BaseException] = []
     done = threading.Event()
     readers = [
-        threading.Thread(target=_keep_completing, args=(done, failures)) for _ in range(4)
+        threading.Thread(target=_keep_completing, args=(done, failures), daemon=True)
+        for _ in range(4)
     ]
-    for reader in readers:
-        reader.start()
-    for number in range(40):
-        th._add_task(f"groom the llama{number:02d}")
-    done.set()
-    for reader in readers:
-        reader.join(60)
-        assert not reader.is_alive()
+    try:
+        for reader in readers:
+            reader.start()
+        for number in range(40):
+            th._add_task(f"groom the llama{number:02d}")
+    finally:
+        done.set()
+        deadline = time.monotonic() + 60
+        for reader in readers:
+            if reader.ident is not None:
+                reader.join(max(0.0, deadline - time.monotonic()))
+    assert not any(reader.is_alive() for reader in readers)
     assert failures == []

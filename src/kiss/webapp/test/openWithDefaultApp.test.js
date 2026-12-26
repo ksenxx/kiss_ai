@@ -89,11 +89,15 @@ function page(url, opensBrowser, machine, split) {
 
 /**
  * Click the link and answer its openFile as the daemon does for a file
- * no tab can show, *fields* on top.  Returns the request.
+ * no tab can show, *fields* on top.  Returns the request, which must
+ * be the one the click made (a link off screen makes none).
  */
 function clickAndRefuse(ctx, fields) {
+  const before = ofType(ctx.posted, 'openFile').length;
   click(ctx.win, ctx.link);
-  const request = ofType(ctx.posted, 'openFile').pop();
+  const made = ofType(ctx.posted, 'openFile').slice(before);
+  assert.strictEqual(made.length, 1, 'the click asks for the file once');
+  const request = made[0];
   send(ctx.win, {
     type: 'fileContent',
     path: FILE,
@@ -208,16 +212,24 @@ function sendBytes(ctx, token, fields) {
   });
 }
 
-/** The content view on screen. */
+/** The content view on screen (the one the content area shows). */
 function shownView(ctx) {
   const views = ctx.win.document.querySelectorAll('.content-tab-view');
-  return views[views.length - 1];
+  return Array.from(views).find(view => view.style.display !== 'none');
 }
 
-/** The view the split layout's content pane shows. */
-function paneView(ctx) {
-  const views = ctx.win.document.querySelectorAll('.content-tab-view');
-  return Array.from(views).find(view => view.style.display !== 'none');
+/** The content view of the tab of the file at *path*, shown or not. */
+function viewOf(ctx, path) {
+  const tab = contentTabs(ctx.win).find(t => t.contentPath === path);
+  return ctx.win.document.querySelector(
+    '.content-tab-view[data-tab-id="' + tab.id + '"]',
+  );
+}
+
+/** Bring the content tab of the file at *path* on screen. */
+function showTab(ctx, path) {
+  const tab = contentTabs(ctx.win).find(t => t.contentPath === path);
+  ctx.win._testApi.switchToTab(tab.id);
 }
 
 /**
@@ -379,17 +391,17 @@ function testDownloadSavesTheFile() {
     '5.0 MB \u00b7 unknown type',
     'Too large to show here.',
   ]);
-  clickAndRefuse(ctx, {size: 1});
+  openAgain(ctx, {size: 1});
   assert.strictEqual(cardTexts(ctx)[1], '1 byte \u00b7 image/tiff');
-  clickAndRefuse(ctx, {size: 300 * 1024 * 1024 * 1024});
+  openAgain(ctx, {size: 300 * 1024 * 1024 * 1024});
   assert.strictEqual(cardTexts(ctx)[1], '300 GB \u00b7 image/tiff');
   // A file its link cannot answer whole has no download to offer.
-  clickAndRefuse(ctx, {noDownload: true});
+  openAgain(ctx, {noDownload: true});
   assert.deepStrictEqual(cardTexts(ctx).slice(2), [
     NO_PREVIEW + NO_LINK,
     [],
   ]);
-  clickAndRefuse(ctx, {noDownload: true, tooLarge: true});
+  openAgain(ctx, {noDownload: true, tooLarge: true});
   assert.strictEqual(cardTexts(ctx)[2], 'Too large to show here.' + NO_LINK);
   // Bytes that are here are saved all the same.
   sendBytes(ctx, '', {noDownload: true});
@@ -455,7 +467,7 @@ function testVideosAndSoundsPlayFromTheirLinks() {
     mime: 'audio/mpeg',
     url: '/file/a/song.mp3',
   };
-  clickAndRefuse(ctx, song);
+  assert.strictEqual(openAgain(ctx, song), 'open:2');
   const audio = shownView(ctx).querySelector('audio.content-media');
   assert.strictEqual(audio.getAttribute('src'), '/file/a/song.mp3');
   // Its parts stop coming (the daemon restarted: its links are gone).
@@ -479,25 +491,32 @@ function testVideosAndSoundsPlayFromTheirLinks() {
   assert.strictEqual(players(ctx)[0].currentTime, 0);
   players(ctx)[0].dispatchEvent(new ctx.win.Event('playing'));
   assert.strictEqual(loseAt(ctx, 7).token, 'reload:3');
-  // The file is gone by then.  Its tab, behind the video's, says that
-  // it stopped (no toast: it is not on screen), and its Download asks
-  // for the bytes instead of following the dead link.
+  // The file is gone by then, and the user has brought the video's tab
+  // forward.  The song's tab, behind it, says that it stopped (no
+  // toast: it is not on screen), and its Download asks for the bytes
+  // instead of following the dead link.
   const gone = {path: song.path, name: 'song.mp3', error: 'File not found'};
+  showTab(ctx, clip.path);
   answerReload(ctx, ofType(ctx.posted, 'openFile').pop(), gone);
   assert.strictEqual(takeToast(ctx.win), '');
+  const behind = viewOf(ctx, song.path);
+  assert.notStrictEqual(behind, shownView(ctx), 'the song is behind');
   assert.deepStrictEqual(
-    [players(ctx).length, cardTexts(ctx).slice(2)],
+    [behind.querySelectorAll('.content-media').length, cardTexts(ctx, behind).slice(2)],
     [0, [STOPPED, ['Download', 'Open with Default App']]],
   );
-  assert.strictEqual(action(ctx, 'Download').tagName, 'BUTTON');
+  const download = Array.from(
+    behind.querySelectorAll('.content-file-info-btn'),
+  ).find(b => b.textContent === 'Download');
+  assert.strictEqual(download.tagName, 'BUTTON');
   // Opened again from the chat, the file starts at its beginning:
   // where the lost player was is for the answer to its own request.
-  assert.strictEqual(openAgain(ctx, {...song, url: '/file/d/song.mp3'}), 'open:2');
+  assert.strictEqual(openAgain(ctx, {...song, url: '/file/d/song.mp3'}), 'open:3');
   assert.deepStrictEqual(playing(ctx), [['/file/d/song.mp3', 0]]);
   // So it does when the open is answered before that request, whose
   // late answer then finds no taker.
   const late = loseAt(ctx, 9);
-  assert.strictEqual(openAgain(ctx, {...song, url: '/file/e/song.mp3'}), 'open:3');
+  assert.strictEqual(openAgain(ctx, {...song, url: '/file/e/song.mp3'}), 'open:4');
   answerReload(ctx, late, {...song, url: '/file/f/song.mp3'});
   assert.deepStrictEqual(playing(ctx), [['/file/e/song.mp3', 0]]);
   // A dropped connection swallows the answer: the tab says that it
@@ -715,7 +734,7 @@ function testALateDownloadRepaintsItsOwnTab() {
   // The user opens another file of the chat before the bytes arrive.
   clickAndRefuse(ctx, {path: WD + '/next.bin', name: 'next.bin'});
   sendBytes(ctx, asked.token);
-  assert.strictEqual(cardTexts(ctx, paneView(ctx))[0], 'next.bin');
+  assert.strictEqual(cardTexts(ctx)[0], 'next.bin');
   // The bytes are in scan.tiff's tab, behind it.
   const [scan] = contentTabs(ctx.win);
   click(
@@ -724,7 +743,7 @@ function testALateDownloadRepaintsItsOwnTab() {
       '#content-tab-list .chat-tab[data-tab-id="' + scan.id + '"]',
     ),
   );
-  assert.deepStrictEqual(cardTexts(ctx, paneView(ctx)).slice(0, 3), [
+  assert.deepStrictEqual(cardTexts(ctx).slice(0, 3), [
     'scan.tiff',
     '8 bytes \u00b7 image/tiff',
     'Ready to save.',

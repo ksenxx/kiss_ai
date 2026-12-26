@@ -2,6 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (module fixtures imported from
+#   kiss.tests.webapp.remote_static_page are used by param name)
 """E2E tests: the top of the Chats panel.
 
 The history panel begins with the row of the button that makes the
@@ -27,17 +29,14 @@ is rendered in headless Chromium at several widths.
 
 from __future__ import annotations
 
-import functools
-import http.server
-import threading
-from collections.abc import Iterator
-from pathlib import Path
-
 import pytest
-from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Browser, Page
 
-from kiss.server.web_server import _build_html
-from kiss.tests.conftest import PageServer, goto_retrying_network_change, write_media
+from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.webapp.remote_static_page import (  # noqa: F401  (fixtures used by param name)
+    browser,
+    remote_url,
+)
 from kiss.tests.webapp.test_phone_machine_dropdown import _IPHONE_UA
 
 NARROW_WIDTHS = (320, 390, 600, 899)
@@ -113,40 +112,6 @@ _GEOMETRY_JS = """
 """
 
 
-def _serve(directory: Path) -> Iterator[str]:
-    """Serve ``directory`` over HTTP on an ephemeral port; yield its URL."""
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(directory))
-    httpd = PageServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{httpd.server_address[1]}/index.html"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
-
-
-@pytest.fixture(scope="module")
-def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Serve the real remote HTML page plus the real media assets."""
-    root = tmp_path_factory.mktemp("remote-webapp")
-    (root / "index.html").write_text(_build_html(), encoding="utf-8")
-    write_media(root)
-    yield from _serve(root)
-
-
-@pytest.fixture(scope="module")
-def browser() -> Iterator[Browser]:
-    """Launch one headless Chromium for the whole module."""
-    with sync_playwright() as pw:
-        chromium = pw.chromium.launch()
-        try:
-            yield chromium
-        finally:
-            chromium.close()
-
-
 def _open_page(browser: Browser, url: str, width: int, phone: bool = False) -> Page:
     """Open the remote page at ``width`` with the history drawer open.
     ``phone`` makes Chromium a touch phone (``body.remote-mobile``)."""
@@ -154,21 +119,16 @@ def _open_page(browser: Browser, url: str, width: int, phone: bool = False) -> P
     if phone:
         options.update(is_mobile=True, has_touch=True, user_agent=_IPHONE_UA)
     page = browser.new_page(**options)
-    goto_retrying_network_change(page, url)
-    page.wait_for_selector(_EXPAND_BTN, state="attached")
-    page.evaluate(_PREPARE_JS, _EXPAND_BTN)
-    page.wait_for_selector("#new-chat-row", state="visible")
+    try:
+        goto_retrying_network_change(page, url)
+        page.wait_for_selector(_EXPAND_BTN, state="attached")
+        page.evaluate(_PREPARE_JS, _EXPAND_BTN)
+        page.wait_for_selector("#new-chat-row", state="visible")
+    except BaseException:
+        # The caller's ``finally`` closes the page only once it is returned.
+        page.close()
+        raise
     return page
-
-
-def _disjoint(a: dict[str, float], b: dict[str, float]) -> bool:
-    """True when the two boxes share no point."""
-    return (
-        a["right"] <= b["left"]
-        or b["right"] <= a["left"]
-        or a["bottom"] <= b["top"]
-        or b["bottom"] <= a["top"]
-    )
 
 
 def _assert_rows_under_the_expand_row_above_search(geo: dict) -> None:
@@ -194,7 +154,6 @@ def test_narrow_mouse_window_keeps_the_expand_button_clear_of_the_close_button(
         page.wait_for_function("() => !document.body.classList.contains('remote-desktop')")
         geo = page.evaluate(_GEOMETRY_JS, _EXPAND_BTN)
         assert geo["closeVisible"] and geo["expandVisible"], geo
-        assert _disjoint(geo["expand"], geo["close"]), geo
         assert geo["expand"]["right"] <= geo["close"]["left"], geo
         assert geo["hitIsExpand"], geo
         assert geo["above"] == ["sidebar-close", "kiss-expand-btn", *_ROWS], geo

@@ -56,9 +56,10 @@ from kiss.tests.conftest import (
     IS_WINDOWS,
     find_free_port,
     nproc_limit_lowered_to_one,
+    source_pinned_env,
     thread_start_can_be_starved,
 )
-from kiss.tests.server.pause import Pause, on_thread
+from kiss.tests.server.pause import Pause, Pauses, noted, on_thread
 
 # ---------------------------------------------------------------------------
 # Local token endpoint
@@ -158,9 +159,20 @@ def _query(session: LoopbackPkceSession) -> dict[str, str]:
     return {k: v[0] for k, v in parse_qs(parts.query).items()}
 
 
+def _redirect(port: int, session: LoopbackPkceSession, code: str) -> None:
+    """Play the browser: land the redirect that carries *session*'s state on *port*."""
+    requests.get(
+        f"http://127.0.0.1:{port}/callback",
+        params={"code": code, "state": _query(session)["state"]},
+        timeout=10,
+    )
+
+
 def _can_bind(port: int) -> bool:
     with socket.socket() as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # On Windows ``SO_REUSEADDR`` binds over a live listener: probe without it there.
+        if not IS_WINDOWS:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(("127.0.0.1", port))
         except OSError:
@@ -285,12 +297,7 @@ def test_pkce_access_denied_redirect(token_server: _TokenServer, service: str) -
 def test_pkce_slack_style_ok_false(token_server: _TokenServer, service: str) -> None:
     token_server.reply = (200, {"ok": False, "error": "invalid_code"})
     session = _start(service, token_server)
-    port = _port(session)
-    requests.get(
-        f"http://127.0.0.1:{port}/callback",
-        params={"code": "bad", "state": _query(session)["state"]},
-        timeout=10,
-    )
+    _redirect(_port(session), session, "bad")
     finished, status = ConsentSession.finish(service, wait_seconds=15)
     assert finished is None
     assert status == "code exchange refused (invalid_code)"
@@ -301,12 +308,7 @@ def test_pkce_slack_style_ok_true_is_success(token_server: _TokenServer, service
     body = {"ok": True, "authed_user": {"access_token": "xoxp-1"}}
     token_server.reply = (200, body)
     session = _start(service, token_server)
-    port = _port(session)
-    requests.get(
-        f"http://127.0.0.1:{port}/callback",
-        params={"code": "good", "state": _query(session)["state"]},
-        timeout=10,
-    )
+    _redirect(_port(session), session, "good")
     finished, status = ConsentSession.finish(service, wait_seconds=15)
     assert status == "ok"
     assert finished is session
@@ -327,12 +329,7 @@ def test_pkce_http_error_and_200_error_field(
     """A refused exchange reports the token endpoint's error, or the HTTP status without one."""
     token_server.reply = reply
     session = _start(service, token_server)
-    port = _port(session)
-    requests.get(
-        f"http://127.0.0.1:{port}/callback",
-        params={"code": "c", "state": _query(session)["state"]},
-        timeout=10,
-    )
+    _redirect(_port(session), session, "c")
     finished, status = ConsentSession.finish(service, wait_seconds=15)
     assert finished is None
     assert status == expected
@@ -349,11 +346,7 @@ def test_pkce_wrong_path_404_then_callback_completes(
     assert (finished, status) == (None, "pending")
     assert session._callback is None
 
-    requests.get(
-        f"http://127.0.0.1:{port}/callback",
-        params={"code": "c2", "state": _query(session)["state"]},
-        timeout=10,
-    )
+    _redirect(port, session, "c2")
     finished, status = ConsentSession.finish(service, wait_seconds=15)
     assert status == "ok"
     assert token_server.forms[0]["code"] == "c2"
@@ -389,11 +382,7 @@ def test_pkce_cancel_releases_port(token_server: _TokenServer, service: str) -> 
     try:
         second = _start(other, token_server)
         assert LoopbackPkceSession._port_owner is second
-        requests.get(
-            f"http://127.0.0.1:{_port(second)}/callback",
-            params={"code": "after-cancel", "state": _query(second)["state"]},
-            timeout=10,
-        )
+        _redirect(_port(second), second, "after-cancel")
         finished, status = ConsentSession.finish(other, wait_seconds=15)
         assert status == "ok"
         assert finished is second
@@ -415,11 +404,7 @@ def test_pkce_second_session_replaces_first(token_server: _TokenServer, service:
         finished, status = ConsentSession.finish(service, wait_seconds=15)
         assert (finished, status) == (None, "sign-in failed")
 
-        requests.get(
-            f"http://127.0.0.1:{port}/callback",
-            params={"code": "second", "state": _query(second)["state"]},
-            timeout=10,
-        )
+        _redirect(port, second, "second")
         finished, status = ConsentSession.finish(other, wait_seconds=15)
         assert status == "ok"
         assert finished is second
@@ -443,11 +428,7 @@ def test_pkce_accounts_of_one_service_share_the_listener(
         with use_workspace("team"):
             third = _start(service, token_server, port)
         assert LoopbackPkceSession._port_owner is first and first._cancelled is False
-        requests.get(
-            f"http://127.0.0.1:{port}/callback",
-            params={"code": "second", "state": _query(second)["state"]},
-            timeout=10,
-        )
+        _redirect(port, second, "second")
         with use_workspace("work"):
             assert ConsentSession.finish(service, wait_seconds=15) == (second, "ok")
         # The listening account's sign-in started again ends the first one, whose listener
@@ -480,12 +461,14 @@ def test_pkce_accounts_of_one_service_share_the_listener(
 
 def test_pkce_port_in_use_raises_oserror(token_server: _TokenServer, service: str) -> None:
     with socket.socket() as holder:
+        if sys.platform == "win32":  # else the session's SO_REUSEADDR server binds over it
+            holder.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         holder.bind(("127.0.0.1", 0))
         holder.listen(1)
-        port = holder.getsockname()[1]
+        uri = f"http://localhost:{holder.getsockname()[1]}/callback"
         provider = PkceProvider(f"{token_server.base}/authorize", f"{token_server.base}/token")
         with pytest.raises(OSError):
-            LoopbackPkceSession(service, provider, "cid", f"http://localhost:{port}/callback", {})
+            LoopbackPkceSession(service, provider, "cid", uri, {}).cancel()  # frees a wrong bind
 
 
 def test_pkce_expires_without_redirect(token_server: _TokenServer, service: str) -> None:
@@ -589,15 +572,6 @@ def test_pkce_concurrent_constructors_leave_one_port_owner(
     assert _can_bind(port)
 
 
-def _redirect(port: int, session: LoopbackPkceSession, code: str) -> None:
-    """Play the browser: land the redirect that carries *session*'s state on *port*."""
-    requests.get(
-        f"http://127.0.0.1:{port}/callback",
-        params={"code": code, "state": _query(session)["state"]},
-        timeout=10,
-    )
-
-
 def test_pkce_sign_in_replaced_before_it_registered_leaves_the_newer_one(
     token_server: _TokenServer, service: str
 ) -> None:
@@ -659,17 +633,22 @@ def test_pkce_finish_finds_a_sign_in_that_is_registering_with_its_thread_running
     """A finish that arrives while a sign-in starts its poll thread answers ``pending``."""
     session = _start(service, token_server, register=False)
     registering = threading.Thread(target=session.register, daemon=True)
+    hold = Pause(threading.Thread.start.__code__, partial(on_thread, registering))
+    entered = threading.Event()
+    finish_code = ConsentSession.__dict__["finish"].__func__.__code__
+    # The pool is left last: the hold is released before its shutdown waits for the finish.
     with (
-        Pause(threading.Thread.start.__code__, partial(on_thread, registering)) as pause,
         concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool,
+        Pauses(hold, Pause(finish_code, partial(noted, entered))),
     ):
         registering.start()
-        assert pause.paused.wait(30.0)  # held as it starts the session's poll thread
+        assert hold.paused.wait(30.0)  # held as it starts the session's poll thread
         finishing = pool.submit(ConsentSession.finish, service, 0.0)
+        assert entered.wait(30.0)
         # The finish does not get the session before that thread runs: it waits for the
         # registry, which a session enters started.
-        concurrent.futures.wait([finishing], timeout=0.3)
-        pause.release()
+        assert not concurrent.futures.wait([finishing], timeout=0.3).done
+        hold.release()
         assert finishing.result(timeout=30.0) == (None, "pending")
     registering.join(30.0)
     assert not registering.is_alive() and session._thread.is_alive()
@@ -740,9 +719,11 @@ def interrupted_cancel(owner):
     # A request whose headers do not end keeps the serving thread in its handler.
     browser = socket.create_connection(("127.0.0.1", port), timeout=30)
     browser.sendall(b"GET /nope HTTP/1.1\r\n")
-    # Not before the handler has the request: a thread that has not accepted it
-    # yet ends at its first look at ``closing``, and the cancel waits for nothing.
-    if not runs(BaseHTTPRequestHandler.handle_one_request.__code__, thread):
+    # Not before the handler reads those headers: a thread that has not accepted
+    # the request yet ends at its first look at ``closing``, and the cancel waits
+    # for nothing.  ``handle_one_request`` does not tell that: the thread may be
+    # on its way out of it for the request that ``listening`` saw answered.
+    if not runs(BaseHTTPRequestHandler.parse_request.__code__, thread):
         raise SystemExit("the serving thread never took the request")
     threading.Thread(target=interrupt_main_in_its_join).start()
     try:
@@ -789,6 +770,7 @@ def test_pkce_cancel_interrupted_in_its_wait_leaves_the_port_to_the_next_sign_in
     """
     result = subprocess.run(
         [sys.executable, "-c", _INTERRUPTED_CANCEL, str(find_free_port())],
+        env=source_pinned_env(),
         capture_output=True,
         text=True,
         timeout=120,

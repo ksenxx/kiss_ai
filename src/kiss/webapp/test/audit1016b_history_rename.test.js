@@ -198,6 +198,41 @@ function testAFailedRenameExpiresItsRetypedTitle() {
   console.log('  ok - a failed rename shows its title for ten seconds only');
 }
 
+// Audit 2026-12-21 (P262-6): two chats retyped in turn each get their
+// own expiry, however the first is retyped again meanwhile: the
+// refresh of the first's bound leaves the earlier bound of the second
+// armed, not only the first's later one.
+function testEachRetypedTitleExpiresInTime() {
+  const {win, posted} = openChatsPage();
+  const now = 1700000000000;
+  freezeClock(win, now);
+  const first = recordTimers(win, 10100);
+  const second = recordTimers(win, 1000);
+  const rows = [
+    makeRow({id: 'A', task_id: 1, chat_summary: 'Db A'}),
+    makeRow({id: 'B', task_id: 2, chat_summary: 'Db B'}),
+  ];
+  sendHistory(win, posted, rows);
+  rename(win, 'A', 'new A');
+  win.Date.now = () => now + 1000;
+  rename(win, 'B', 'new B');
+  win.Date.now = () => now + 9000;
+  rename(win, 'A', 'newer A');
+  win.Date.now = () => now + 10100;
+  first[0].fn();
+  sendHistory(win, posted, rows);
+  assert.strictEqual(title(win, 'B').textContent, 'new B', 'within its bound');
+  const armed = second.filter(t => !t.cleared);
+  assert.strictEqual(armed.length, 1, "BUG - B's bound has no expiry armed");
+  win.Date.now = () => now + 11100;
+  armed[0].fn();
+  sendHistory(win, posted, rows);
+  assert.strictEqual(title(win, 'B').textContent, 'Db B');
+  assert.strictEqual(title(win, 'A').textContent, 'newer A');
+  win.close();
+  console.log('  ok - each retyped title expires at its own bound');
+}
+
 /** Retype *chatId*'s title as *text* through a double-click and Enter. */
 function rename(win, chatId, text) {
   mouse(win, title(win, chatId), 'dblclick', 2);
@@ -210,4 +245,5 @@ function rename(win, chatId, text) {
 testDoubleClickOpensTheChatOnce();
 testRemoteOnlyChatIsRenamedOnItsMachine();
 testAFailedRenameExpiresItsRetypedTitle();
+testEachRetypedTitleExpiresInTime();
 console.log('audit1016b_history_rename.test.js: all tests passed');

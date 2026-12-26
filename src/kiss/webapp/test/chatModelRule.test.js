@@ -48,7 +48,12 @@ const {
 } = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {openSettings, closeSettings, MACHINES} = require('./settings_helpers');
-const {assertJsonEqual} = require('./workdir_helpers');
+const {
+  assertJsonEqual,
+  project,
+  pickProject,
+  submitPrompt,
+} = require('./workdir_helpers');
 
 const windows = [];
 const {test, report} = makeRunner({windows});
@@ -83,20 +88,8 @@ const FOLDERS = {
   ],
 };
 
-/** A project as the daemon's `projects` event lists it. */
-function project(id, name, settings) {
-  return {
-    id,
-    name,
-    description: '',
-    settings: settings || {},
-    isPinned: false,
-    createdAt: NOW - 1000,
-    updatedAt: NOW - 1000,
-  };
-}
-const PAPER = project('p1', 'Paper', {default_model: 'steady'});
-const SITE = project('p2', 'Site');
+const PAPER = project('p1', 'Paper', {default_model: 'steady'}, NOW);
+const SITE = project('p2', 'Site', {}, NOW);
 
 /** This daemon's `models` reply, with `selected` as its default model. */
 function sendModels(win, selected) {
@@ -177,23 +170,6 @@ function markedInPill(win) {
   return name;
 }
 
-/** Send `text` and return the `submit` the page posted for it. */
-function submit(win, posted, text) {
-  const before = ofType(posted, 'submit').length;
-  typeInto(win, byId(win, 'task-input'), text);
-  click(win, byId(win, 'send-btn'));
-  const sent = ofType(posted, 'submit');
-  assert.strictEqual(sent.length, before + 1, 'one submit is posted');
-  return sent[before];
-}
-
-/** Pick project `id` in the chat header's project drop-down. */
-function pickProject(win, id) {
-  const select = byId(win, 'chat-project');
-  select.value = id;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
-}
-
 /**
  * The model pick of every tab as the page told it to the daemon, which
  * keeps it with the tab: the model (and its machine, '' for this one)
@@ -220,14 +196,14 @@ test('a chat runs on its own pick, else its project\u2019s default model, else t
   // 3. Nothing picked, no project: the default of Settings.
   assert.strictEqual(pill(win), 'base');
   assert.strictEqual(markedInPill(win), 'base');
-  assert.strictEqual(submit(win, posted, 'one').model, 'base');
+  assert.strictEqual(submitPrompt(win, posted, 'one').model, 'base');
   send(win, {type: 'task_done', tabId});
 
   // 2. The chat's project names a model.
   pickProject(win, 'p1');
   assert.strictEqual(pill(win), 'steady');
   assert.strictEqual(markedInPill(win), 'steady');
-  assert.strictEqual(submit(win, posted, 'two').model, 'steady');
+  assert.strictEqual(submitPrompt(win, posted, 'two').model, 'steady');
   send(win, {type: 'task_done', tabId});
   assert.deepStrictEqual(ofType(posted, 'selectModel'), [], 'no pick was made');
 
@@ -247,7 +223,7 @@ test('a chat runs on its own pick, else its project\u2019s default model, else t
     },
   ]);
   assert.ok(told[0].ack, 'the daemon answers the pick by its token');
-  assert.strictEqual(submit(win, posted, 'three').model, 'other');
+  assert.strictEqual(submitPrompt(win, posted, 'three').model, 'other');
   send(win, {type: 'task_done', tabId});
   assert.deepStrictEqual(
     ofType(posted, 'saveConfig'),
@@ -285,12 +261,12 @@ test('a pick is the chat\u2019s alone: the other chats, a new chat and the Setti
   assert.strictEqual(pill(win), 'base', 'a new chat starts on the default');
   assert.strictEqual(markedInPill(win), 'base');
   pickModel(win, 'fresh');
-  assert.strictEqual(submit(win, posted, 'in two').model, 'fresh');
+  assert.strictEqual(submitPrompt(win, posted, 'in two').model, 'fresh');
 
   win._testApi.switchToTab(one);
   assert.strictEqual(pill(win), 'other');
   assert.strictEqual(markedInPill(win), 'other');
-  assert.strictEqual(submit(win, posted, 'in one').model, 'other');
+  assert.strictEqual(submitPrompt(win, posted, 'in one').model, 'other');
   // The daemon was told each tab's model, and keeps them with the tabs.
   assert.deepStrictEqual(toldPicks(posted), {
     [one]: {model: 'other', machine: ''},
@@ -310,7 +286,7 @@ test('a pick is the chat\u2019s alone: the other chats, a new chat and the Setti
   assert.strictEqual(pill(after.win), 'other');
   after.win._testApi.switchToTab(two);
   assert.strictEqual(pill(after.win), 'fresh');
-  assert.strictEqual(submit(after.win, after.posted, 'back').model, 'fresh');
+  assert.strictEqual(submitPrompt(after.win, after.posted, 'back').model, 'fresh');
   assert.deepStrictEqual(ofType(after.posted, 'selectModel'), []);
 
   // The chat the tab's own task made keeps the pick: the daemon binds
@@ -359,10 +335,10 @@ test('a chat without a pick follows a default that changes; a chat with a pick d
   assert.strictEqual(pill(win), 'steady', 'the project still names its own');
   win._testApi.switchToTab(follower);
   assert.strictEqual(pill(win), 'fresh');
-  assert.strictEqual(submit(win, posted, 'follow').model, 'fresh');
+  assert.strictEqual(submitPrompt(win, posted, 'follow').model, 'fresh');
   win._testApi.switchToTab(picked);
   assert.strictEqual(pill(win), 'other');
-  assert.strictEqual(submit(win, posted, 'stay').model, 'other');
+  assert.strictEqual(submitPrompt(win, posted, 'stay').model, 'other');
 
   // The chat on screen follows at once, and a list that names no
   // default leaves it where it was.
@@ -375,7 +351,7 @@ test('a chat without a pick follows a default that changes; a chat with a pick d
   // A project's own default changes, here or on another surface, and
   // a chat is put in a project on another surface.
   win._testApi.switchToTab(inPaper);
-  const moved = project('p1', 'Paper', {default_model: 'fresh'});
+  const moved = project('p1', 'Paper', {default_model: 'fresh'}, NOW);
   send(win, {type: 'projects', projects: [moved, SITE]});
   assert.strictEqual(pill(win), 'fresh');
   win._testApi.switchToTab(follower);
@@ -390,7 +366,7 @@ test('a chat without a pick follows a default that changes; a chat with a pick d
   assert.strictEqual(pill(win), 'base');
   send(win, {type: 'chatProject', chatId: 'c1', projectId: 'p1'});
   assert.strictEqual(pill(win), 'fresh');
-  assert.strictEqual(submit(win, posted, 'in paper').model, 'fresh');
+  assert.strictEqual(submitPrompt(win, posted, 'in paper').model, 'fresh');
   assert.deepStrictEqual(
     ofType(posted, 'selectModel').map(m => m.model),
     ['other'],
@@ -401,7 +377,7 @@ test('a chat without a pick follows a default that changes; a chat with a pick d
 test('the end of a task and a new chat\u2019s welcome leave a chat on its defaults', () => {
   const {win, posted} = openPage();
   const tabId = win._testApi.getActiveTabId();
-  submit(win, posted, 'go');
+  submitPrompt(win, posted, 'go');
   // The running agent switches models on itself: shown while it lasts.
   send(win, {type: 'modelPick', tabId, model: 'steady', source: 'agent'});
   assert.strictEqual(pill(win), 'steady');
@@ -418,7 +394,7 @@ test('the end of a task and a new chat\u2019s welcome leave a chat on its defaul
   send(win, {type: 'showWelcome', tabId: fresh, model: 'fresh'});
   sendModels(win, 'base');
   assert.strictEqual(pill(win), 'base');
-  assert.strictEqual(submit(win, posted, 'next').model, 'base');
+  assert.strictEqual(submitPrompt(win, posted, 'next').model, 'base');
 });
 
 test('a model picked for one machine does not count on another, and a project\u2019s default model is a model of this machine', () => {
@@ -469,7 +445,7 @@ test('a model picked for one machine does not count on another, and a project\u2
   assert.strictEqual(pill(win), 'steady');
   pickMachine(win, 'gpu-box');
   assert.strictEqual(pill(win), 'gpu-b');
-  const sent = submit(win, posted, 'train');
+  const sent = submitPrompt(win, posted, 'train');
   assert.deepStrictEqual([sent.model, sent.machine], ['gpu-b', 'gpu-box']);
 });
 
@@ -494,20 +470,54 @@ function searches(win) {
   return [box.placeholder, box.getAttribute('aria-label')];
 }
 
+/** The caption above the open list's rows, '' while it shows none. */
+function caption(win) {
+  const line = byId(win, 'model-dropdown').querySelector('.model-list-caption');
+  return line.hidden ? '' : line.textContent;
+}
+
+// What the two numbers of a model's row are.
+const PRICES = 'Input / output, $ per 1M tokens';
+
 test('"Default model" of the Settings sheet opens the picker\u2019s own list under itself, as "Default working directory" beside it does with the folders; its pick is saved with the sheet and moves the chats that follow the default', () => {
   const {win, posted} = openPage();
   const follower = win._testApi.getActiveTabId();
   win._testApi.createNewTab();
   const picked = win._testApi.getActiveTabId();
-  pickModel(win, 'steady');
+  // Enter picks the first row the search box found, and the keyboard
+  // goes back to the pill as on Escape, not left in a closed list.
+  click(win, byId(win, 'model-btn'));
+  typeInto(win, byId(win, 'model-search'), 'stea');
+  byId(win, 'model-search').dispatchEvent(
+    new win.KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  assert.ok(!listOpen(win), 'a pick closes the list');
+  assert.strictEqual(win.document.activeElement, byId(win, 'model-btn'));
 
   // What the pill's list shows for this daemon's models.
   click(win, byId(win, 'model-btn'));
   const pillGroups = groups(win);
   const pillRows = priced(win);
+  assert.strictEqual(caption(win), PRICES);
   click(win, byId(win, 'model-btn'));
   // steady, picked a moment ago, has joined base under Recently Used.
   assert.deepStrictEqual(pillGroups, ['Recently Used', 'openai', 'google']);
+  // Escape closes the pill's list and hands the keyboard back to the
+  // pill, as in every menu of the page.
+  click(win, byId(win, 'model-btn'));
+  byId(win, 'model-search').dispatchEvent(
+    new win.KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  assert.ok(!listOpen(win));
+  assert.strictEqual(win.document.activeElement, byId(win, 'model-btn'));
 
   openSettings(win);
   const field = byId(win, 'cfg-default-model');
@@ -575,6 +585,7 @@ test('"Default model" of the Settings sheet opens the picker\u2019s own list und
     'Search folders...',
     'Search folders',
   ]);
+  assert.strictEqual(caption(win), '', 'folders have no prices');
   const FOLDER_ROWS = [
     '/home/u',
     '/work/other',
@@ -587,6 +598,7 @@ test('"Default model" of the Settings sheet opens the picker\u2019s own list und
   click(win, field);
   assert.strictEqual(list.parentNode, field.parentNode);
   assert.deepStrictEqual(searches(win), ['Search models...', 'Search models']);
+  assert.strictEqual(caption(win), PRICES);
   assert.deepStrictEqual(priced(win), pillRows, 'the box is empty again');
   click(win, field);
   closeSettings(win);
@@ -677,7 +689,11 @@ test('"Fallback model on a content-policy refusal" of the Settings sheet shows t
       config: {refusal_fallback_model: model},
       apiKeys: {},
     });
-  send(win, {type: 'models', models: MODELS.concat([router]), selected: 'base'});
+  send(win, {
+    type: 'models',
+    models: MODELS.concat([router]),
+    selected: 'base',
+  });
   sendFallback('steady');
 
   openSettings(win);
@@ -788,7 +804,10 @@ test('until the daemon names its models the "Default model" button is empty, as 
   assert.strictEqual(fallback.textContent, '');
   click(win, fallback);
   assert.ok(listOpen(win));
-  assert.strictEqual(byId(win, 'model-dropdown').parentNode, fallback.parentNode);
+  assert.strictEqual(
+    byId(win, 'model-dropdown').parentNode,
+    fallback.parentNode,
+  );
   click(win, fallback);
   assert.ok(!listOpen(win));
   send(win, {type: 'configData', config: {}, apiKeys: {}});

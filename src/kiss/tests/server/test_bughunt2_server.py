@@ -27,30 +27,30 @@ early branch must still perform the state updates the normal
 
 from __future__ import annotations
 
-import shutil
 import tempfile
 import threading
 import unittest
-from pathlib import Path
 from typing import Any
 
-import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
-class _ReplayNoRowBase(unittest.TestCase):
-    """Shared fixture: isolated DB + broadcast capture."""
+class ReplayCaptureBase(unittest.TestCase):
+    """Shared fixture: isolated DB + capture of the task-id-stamped broadcasts.
+
+    Also the fixture of ``test_bughunt5_replay_phantom_state``.
+    """
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt2-noresult-")
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-
+        # Cleanups run last first: the registry is cleared and the
+        # persistence restored (writer drained, owner marker released)
+        # before the directory goes, whichever later step fails.
+        tmpdir = self.enterContext(tempfile.TemporaryDirectory(prefix="kiss-replay-"))
+        self.addCleanup(restore_persistence, redirect_persistence(tmpdir))
+        self.addCleanup(agent_state.agent_states.clear)
         self.server = AgentServer()
         self.events: list[dict[str, Any]] = []
         self._events_lock = threading.Lock()
@@ -61,12 +61,6 @@ class _ReplayNoRowBase(unittest.TestCase):
                 self.events.append(ev)
 
         self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self.saved  # type: ignore[assignment]
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _make_running_state(
         self, tab_id: str, chat_id: str, task_id: str,
@@ -90,7 +84,7 @@ class _ReplayNoRowBase(unittest.TestCase):
             return [e for e in self.events if e.get("tabId") == tab_id]
 
 
-class TestNoRowReplayRegistersChatViewer(_ReplayNoRowBase):
+class TestNoRowReplayRegistersChatViewer(ReplayCaptureBase):
     """Viewer resumed through the row-write race must still be fanned
     out to by the next task started on the same chat."""
 
@@ -121,7 +115,7 @@ class TestNoRowReplayRegistersChatViewer(_ReplayNoRowBase):
         )
 
 
-class TestNoRowReplayClearsFrontendClosed(_ReplayNoRowBase):
+class TestNoRowReplayClearsFrontendClosed(ReplayCaptureBase):
     """Re-resuming a close-marked busy tab through the race window must
     cancel the pending deferred disposal (normal path clears
     ``frontend_closed``; the no-row branch must too)."""
@@ -146,7 +140,7 @@ class TestNoRowReplayClearsFrontendClosed(_ReplayNoRowBase):
         )
 
 
-class TestNoRowReplayAssociatesChatId(_ReplayNoRowBase):
+class TestNoRowReplayAssociatesChatId(ReplayCaptureBase):
     """The no-row branch must re-associate the tab with the resumed
     chat in ``_tab_chat_views``, mirroring the found-row path, so a
     follow-up run continues the resumed chat."""

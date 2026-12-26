@@ -54,6 +54,19 @@
     return [daemon.tabsState()];
   }
 
+  // The registered machine each tab is bound to, by tab id.  The tab a
+  // chat of a registered machine is opened in, or a task is sent to one
+  // from, is bound to that machine, and a chat of this one opened there
+  // later takes the binding away; the page is told of either change
+  // (remote_tabs.py: BINDING_COMMANDS, _tell_machine; main.js:
+  // setTabBoundMachine).
+  const boundMachines = {};
+  function bindMachine(tabId, machine) {
+    if ((boundMachines[tabId] || '') === machine) return [];
+    boundMachines[tabId] = machine;
+    return [{type: 'tabMachine', tabId: tabId, machine: machine}];
+  }
+
   // The task's row in the store of the Chats sidebar (daemon_history.js),
   // there from the task's first start on.
   function listing() {
@@ -73,7 +86,9 @@
 
   // commands.py: _cmd_run; task_runner.py: _run_task, _move_chat_to_project
   // (the chat joins the project the header named); main.js: handleEvent
-  // (the setTaskText, clear, status and chatProject cases).
+  // (the setTaskText, clear, status and chatProject cases).  A task sent to
+  // a registered machine has its tab bound there before its first frame
+  // (remote_tabs.py: _bind announces the binding, then the submit is forwarded).
   function submit(command) {
     const now = Date.now();
     const ids = command.promptId ? [command.promptId] : [];
@@ -84,13 +99,16 @@
       sent: {}, answer: '', update: null,
     };
     run.starts[live.taskId] = now;
-    const events = [
-      {type: 'status', running: true, tabId: run.tabId},
-      {type: 'setTaskText', text: command.prompt, tabId: run.tabId, promptIds: ids},
-      {type: 'clear', chat_id: live.chatId, tabId: run.tabId, workDir: live.workDir,
-        promptIds: ids},
-      {type: 'status', running: true, tabId: run.tabId, startTs: now},
-    ].concat(bindTab(run.tabId, live.chatId, command.prompt, live.taskId, live.workDir));
+    const events = bindMachine(run.tabId, command.machine || '').concat(
+      [
+        {type: 'status', running: true, tabId: run.tabId},
+        {type: 'setTaskText', text: command.prompt, tabId: run.tabId, promptIds: ids},
+        {type: 'clear', chat_id: live.chatId, tabId: run.tabId, workDir: live.workDir,
+          promptIds: ids},
+        {type: 'status', running: true, tabId: run.tabId, startTs: now},
+      ],
+      bindTab(run.tabId, live.chatId, command.prompt, live.taskId, live.workDir),
+    );
     if (command.projectId) {
       events.push({type: 'chatProject', chatId: live.chatId, projectId: command.projectId,
         tabId: ''});
@@ -133,6 +151,9 @@
       if (event.tool_name === 'ask_user_question') event.content = run.answer || live.answer;
       if (event.taskId !== undefined) sent.push(event);
       daemon.emit(event);
+      // The binding of a sub-agent's tab ends with the sub-agent
+      // (remote_tabs.py: the done frame, then _tell_machine(tab, '')).
+      if (event.type === 'subagentDone') bindMachine(event.tab_id, '').forEach(daemon.emit);
     }
     if (step.phase === 'question') list({awaiting_answer: true});
     if (step.phase === 'answer') list({awaiting_answer: false});
@@ -218,16 +239,18 @@
   }
 
   // server.py: _replay_session for a sub-agent that still runs: its tab,
-  // the running status and what it has printed so far.
+  // the running status and what it has printed so far.  The tab is bound
+  // to the machine its task's tab is bound to, before its frames
+  // (remote_tabs.py: the sub-agent tab's _tell_machine).
   function attachSubagent(tabId, taskId) {
     const started = run.starts[taskId];
-    return [
+    return bindMachine(tabId, boundMachines[run.tabId] || '').concat([
       subagentTabEvent(tabId, taskId, live.subagents[taskId], String(live.taskId)),
       {type: 'status', running: true, tabId: tabId, startTs: started, attached: true},
       {type: 'task_events', events: (run.sent[taskId] || []).slice(), task: live.subagents[taskId],
         task_id: taskId, chat_id: live.chatId, tabId: tabId,
         extra: JSON.stringify({model: live.model, work_dir: live.workDir, startTs: started})},
-    ];
+    ]);
   }
 
   // server.py: _replay_session for the task a submit started, which no
@@ -265,9 +288,9 @@
           chat_id: command.chatId || '', extra: '', tabId: tabId},
       ];
     }
-    const events = task.parent
+    const events = bindMachine(tabId, command.machine || '').concat(task.parent
       ? [subagentTabEvent(tabId, taskId, task.task, task.parent)]
-      : bindTab(tabId, task.chatId, task.task, taskId, JSON.parse(task.extra).work_dir);
+      : bindTab(tabId, task.chatId, task.task, taskId, JSON.parse(task.extra).work_dir));
     const status = {type: 'status', running: task.running, tabId: tabId};
     if (task.running) status.startTs = task.startTs;
     events.push(status, {
@@ -363,6 +386,25 @@
     return reply;
   }
 
+  // web_server.py: _handle_get_task_timeline; sidebar_panels.py:
+  // _machine_reply (a registered machine's answer names the machine);
+  // main.js: showCompactTimeline.  The chart of a chat of the history
+  // (data_run.py: _timelines), empty for a task with no sub-agent or that
+  // the history does not hold, and that of the build once it has ended:
+  // the chart tells all of its days.  The data holds no chart of a task
+  // still being played, nor of the other tasks a submit plays: their
+  // Timeline line gets no answer and says that the chart is loading (an
+  // empty chart would say that the task has started no sub-agent).
+  function getTaskTimeline(command) {
+    const svg = data.timelines[command.taskId];
+    const played = run && command.taskId === String(live.taskId);
+    if (played && (!run.ended || svg === undefined)) return undefined;
+    const reply = {type: 'taskTimeline', taskId: command.taskId, token: command.token || '',
+      svg: svg || ''};
+    if (command.machine) reply.machine = command.machine;
+    return reply;
+  }
+
   daemon.run = {play: play, last: last, position: position, script: script, sequel: sequel};
   daemon.on('submit', submit);
   daemon.on('setTaskBudget', setTaskBudget);
@@ -371,4 +413,5 @@
   daemon.on('resumeSession', resumeSession);
   daemon.on('getTaskEvents', getTaskEvents);
   daemon.on('getAdjacentTask', getAdjacentTask);
+  daemon.on('getTaskTimeline', getTaskTimeline);
 })();

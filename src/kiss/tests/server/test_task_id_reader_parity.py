@@ -10,7 +10,7 @@ it as the ``last_task_id`` property, which reads under the *same*
 lock.  Two server-side readers still reached past that property into
 the private attribute:
 
-* ``commands._queue_prompt_on_owner`` — stamps a follow-up prompt queued while
+* ``commands._admit_steer`` — stamps a follow-up prompt queued while
   a task runs, so the echo lands in the running task's transcript.
 * ``json_printer._persist_event`` — decides which task an event
   belongs to before persisting it.
@@ -30,6 +30,9 @@ patch, fake or test double, and no paid model call.
 
 from __future__ import annotations
 
+import json
+import shutil
+import tempfile
 import threading
 import unittest
 from typing import Any
@@ -38,59 +41,71 @@ import kiss.agents.sorcar.persistence as persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import (
+    join_run_workers,
+    redirect_persistence,
+    restore_persistence,
+)
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     CapturePrinter,
     IsolatedKissHome,
     StandInModelServer,
     finish_response,
+    join_task_threads,
     request_text,
     wait_for,
 )
-from kiss.tests.server.test_autocommit_wire_toggle import (
-    _FakeCredentials,
-)
+from kiss.tests.server.test_autocommit_wire_toggle import _FakeCredentials
 
 #: Marker routing the stand-in to the "block until released" script.
 _BLOCK_MARKER = "K2-BLOCK-UNTIL-RELEASED"
+#: The prompt queued while the first run is held.
+_FOLLOWUP = "a follow-up typed mid-run"
 
 
 class _ReaderHarness(unittest.TestCase):
     """Real server + agents + repo + local model endpoint."""
 
     def setUp(self) -> None:
+        # Each cleanup is registered as its resource is acquired; they
+        # run in reverse, the task threads joined first.
         self.home = IsolatedKissHome(prefix="kiss-k2-readers-")
+        self.addCleanup(self.home.cleanup)
         self.repo = self.home.repo
         self.home.write_config(max_budget=5.0, use_web_browser=False)
         self.credentials = _FakeCredentials()
+        self.addCleanup(self.credentials.restore)
         self.release = threading.Event()
         self.blocked = threading.Event()
-        self.calls: list[str] = []
-        self._calls_lock = threading.Lock()
+        self.followup_seen = threading.Event()
         self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
+        self.earlier = set(threading.enumerate())
+        self.addCleanup(self._release_and_join)
         self.printer = CapturePrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.repo)
 
-    def tearDown(self) -> None:
+    def _release_and_join(self) -> None:
+        """Release the held model call and join every task thread, failing on a straggler.
+
+        The registered threads are joined first (one still to start is
+        waited for), then every ``_run_task`` worker this test started,
+        so a run whose slot is already cleared and the rerun its cleanup
+        dispatches are joined too.  A straggler is kept as a leftover,
+        so the isolated home is retired only once it has ended.
+        """
         self.release.set()
-        with agent_state.STATE_LOCK:
-            threads = [
-                state.task_thread
-                for state in agent_state.agent_states.values()
-                if state.task_thread is not None
-            ]
-        for thread in threads:
-            thread.join(timeout=30)
-        self.standin.stop()
-        self.credentials.restore()
-        self.home.cleanup()
+        stragglers = join_task_threads(30)
+        join_run_workers(self.earlier)
+        self.assertEqual(stragglers, [], "a task thread outlived its 30 s join")
 
     def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
         """Script the agent from the marker carried in the prompt."""
         text = request_text(request)
-        with self._calls_lock:
-            self.calls.append(text)
+        if _FOLLOWUP in text:
+            self.followup_seen.set()
         if _BLOCK_MARKER in text:
             self.blocked.set()
             self.release.wait(timeout=60)
@@ -122,7 +137,7 @@ class _ReaderHarness(unittest.TestCase):
 
 
 class TestQueuedPromptIsStampedWithTheLiveTaskId(_ReaderHarness):
-    """``commands._queue_prompt_on_owner`` resolves the running agent's id."""
+    """``commands._admit_steer`` resolves the running agent's id."""
 
     def test_followup_echo_carries_the_running_tasks_id(self) -> None:
         """A prompt typed mid-run is echoed into that run's transcript."""
@@ -137,12 +152,12 @@ class TestQueuedPromptIsStampedWithTheLiveTaskId(_ReaderHarness):
         )
         running_task_id = agent.last_task_id
 
-        self.server._cmd_run(self._run_cmd("a follow-up typed mid-run"))
+        self.server._cmd_run(self._run_cmd(_FOLLOWUP))
 
         echoes = [
             event
             for event in self.printer.events_of_type("prompt")
-            if event.get("text") == "a follow-up typed mid-run"
+            if event.get("text") == _FOLLOWUP
         ]
         self.assertTrue(echoes, "the queued follow-up was never echoed")
         self.assertEqual(
@@ -151,10 +166,26 @@ class TestQueuedPromptIsStampedWithTheLiveTaskId(_ReaderHarness):
             "the queued follow-up was not attributed to the running task",
         )
         self.release.set()
+        # The follow-up is answered, by the run that read it or by the
+        # rerun it got, before the cleanup joins the task threads: the
+        # rerun's thread is then registered and joined too.
+        self.assertTrue(
+            self.followup_seen.wait(timeout=60), "the queued follow-up never ran",
+        )
 
 
-class TestEventsAreNeverFiledUnderAnEmptyTaskId(_ReaderHarness):
+class TestEventsAreNeverFiledUnderAnEmptyTaskId(unittest.TestCase):
     """``json_printer._persist_event`` must reject an unpublished id."""
+
+    def setUp(self) -> None:
+        tmpdir = tempfile.mkdtemp(prefix="kiss-k2-unpublished-")
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(tmpdir))
+        self.printer = CapturePrinter()
+
+    def _broadcast(self, task_id: str, text: str) -> None:
+        """Broadcast a display event of the state *task_id*."""
+        self.printer.broadcast({"type": "text_end", "text": text, "taskId": task_id})
 
     def test_agent_that_never_ran_persists_nothing(self) -> None:
         """A state whose agent has not run yet files no events.
@@ -176,18 +207,21 @@ class TestEventsAreNeverFiledUnderAnEmptyTaskId(_ReaderHarness):
         self.addCleanup(agent_state.unregister, state.task_id, state)
         self.assertEqual(agent.last_task_id, "")
 
-        self.printer.broadcast(
-            {
-                "type": "text_end",
-                "text": "an event nobody owns",
-                "taskId": state.task_id,
-            },
-        )
+        self._broadcast(state.task_id, "an event nobody owns")
+        # Positive control: once the agent has published a row id, the
+        # same state's event is filed under it.
+        published, _ = persistence._add_task("k2 published", "")
+        with agent._task_id_lock:
+            agent._last_task_id = published
+        self._broadcast(state.task_id, "an event its task owns")
 
         persistence._flush_chat_events()
-        self.assertFalse(
-            persistence._load_chat_events_by_task_id(""),
-            "an event was persisted under an empty task id",
+        rows = persistence._get_db().execute("SELECT task_id, event_json FROM events")
+        filed = [(task_id, json.loads(event)["text"]) for task_id, event in rows]
+        self.assertEqual(
+            filed,
+            [(published, "an event its task owns")],
+            "an event of the unpublished run was persisted",
         )
 
 

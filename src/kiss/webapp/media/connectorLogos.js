@@ -3,8 +3,8 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// The logos of the Connectors grid (the #meta-apps section of the task
-// panel, renderAppsStatus in main.js): by connector name, the brand's
+// The logos of the Connectors grid (the Connectors app,
+// src/kiss/apps/connectors/, renderAppsStatus in main.js): by connector name, the brand's
 // glyph as one SVG path on a 24x24 view box and the brand's colour as
 // six hex digits.  window.ConnectorLogos is a Map of them.  A connector
 // without an entry is drawn as a monogram of its label: no glyph is

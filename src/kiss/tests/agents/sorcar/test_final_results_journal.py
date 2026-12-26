@@ -39,37 +39,41 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import sys
-import tempfile
 import threading
 import time
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 from kiss.tests.conftest import is_root, made_unreadable
+from kiss.tests.persistence_helpers import task_result
+from kiss.tests.server.pause import Pause
 
 _SENTINEL = "Agent Failed Abruptly"
 _KILLED = "Task terminated unexpectedly (process killed)"
 
 
-class TestFinalResultsJournal:
-    """End-to-end coverage of the final-results sidecar journal."""
+def _reads_on(thread: threading.Thread, path: str, frame_locals: dict[str, Any]) -> bool:
+    """Match *thread* reading the journal file *path*: a *matching* of :class:`Pause`."""
+    return threading.current_thread() is thread and frame_locals.get("path") == path
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
 
-    def teardown_method(self) -> None:
+def _sweep(swept: list[int], errors: list[BaseException]) -> None:
+    """Run the orphan sweep into *swept*; an exception goes to *errors*."""
+    try:
+        swept.append(th._recover_orphaned_tasks(set()))
+    except BaseException as exc:  # noqa: BLE001 — relayed to the test thread
+        errors.append(exc)
+    finally:
         th._close_thread_db()
-        (th._DB_PATH, th._KISS_DIR) = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+
+class TestFinalResultsJournal(TempDbTestBase):
+    """End-to-end coverage of the final-results sidecar journal."""
 
     def _sidecar(self) -> str:
         return th._final_results_path(str(th._DB_PATH))
@@ -82,13 +86,6 @@ class TestFinalResultsJournal:
                    "is_parallel": False, "is_worktree": False},
         )
         return task_id
-
-    def _row_result(self, task_id: str) -> str:
-        row = th._get_db().execute(
-            "SELECT result FROM task_history WHERE id = ?", (task_id,),
-        ).fetchone()
-        assert row is not None
-        return str(row["result"])
 
     def _simulate_wal_loss(self, task_id: str) -> None:
         """Reset the row to its creation state, as if the committed
@@ -104,7 +101,7 @@ class TestFinalResultsJournal:
         """A saved result lands in both the DB row and the sidecar."""
         task_id = self._add_sentinel_task("journalled task")
         th._save_task_result("<p>done</p>", task_id=task_id)
-        assert self._row_result(task_id) == "<p>done</p>"
+        assert task_result(task_id) == "<p>done</p>"
         assert th._load_final_results(self._sidecar()) == {
             task_id: {"result": "<p>done</p>", "success": None},
         }
@@ -136,11 +133,11 @@ class TestFinalResultsJournal:
         n = th._recover_orphaned_tasks(set())
 
         assert n == 3
-        assert self._row_result(finished_id) == "<h3>real summary</h3>"
-        assert self._row_result(killed_id) == _KILLED
+        assert task_result(finished_id) == "<h3>real summary</h3>"
+        assert task_result(killed_id) == _KILLED
         # The agent's verdict is restored with the text, so the history
         # still shows the run as failed (``success`` column, not text).
-        assert self._row_result(verdict_id) == "<p>could not</p>"
+        assert task_result(verdict_id) == "<p>could not</p>"
         row = th._get_db().execute(
             "SELECT success FROM task_history WHERE id IN (?, ?) ORDER BY id = ?",
             (finished_id, verdict_id, verdict_id),
@@ -157,47 +154,31 @@ class TestFinalResultsJournal:
         deletes them; a sweep that had listed a spill and read the old
         sidecar then found the spill gone, skipped it (a missing journal
         file reads as empty) and labelled the task "process killed" for
-        good.  ``sys.settrace`` is thread-local: it parks only the
-        sweep's thread, at the spill's read, while the prune runs.
+        good.  A :class:`Pause` holds only the sweep's thread, at the
+        spill's read, while the prune runs.
         """
         task_id = self._add_sentinel_task("result in a spill")
         sidecar = self._sidecar()
         record = {"task_id": task_id, "result": "<p>spilled</p>", "success": 1, "ts": time.time()}
         spill = th._spill_journal_lines(sidecar, [json.dumps(record) + "\n"])
         self._simulate_wal_loss(task_id)
-        parked, resume = threading.Event(), threading.Event()
-        journal_lines = th._journal_lines.__code__
-
-        def trace(frame, event, arg):  # type: ignore[no-untyped-def]
-            if (
-                frame.f_code is journal_lines and event == "call"
-                and frame.f_locals.get("path") == spill and not parked.is_set()
-            ):
-                parked.set()
-                assert resume.wait(timeout=15)
-            return None
-
         swept: list[int] = []
-
-        def sweep() -> None:
-            sys.settrace(trace)
+        errors: list[BaseException] = []
+        thread = threading.Thread(target=_sweep, args=(swept, errors), daemon=True)
+        hold = Pause(th._journal_lines.__code__, partial(_reads_on, thread, spill))
+        with hold:
+            thread.start()
             try:
-                swept.append(th._recover_orphaned_tasks(set()))
+                assert hold.paused.wait(timeout=15), f"the sweep never reached the spill: {errors}"
+                th._prune_final_results_journal(sidecar)  # the peer's prune
+                assert not os.path.exists(spill)
             finally:
-                sys.settrace(None)
-                th._close_thread_db()
-
-        thread = threading.Thread(target=sweep, daemon=True)
-        thread.start()
-        assert parked.wait(timeout=15), "the sweep never reached the spill"
-        th._prune_final_results_journal(sidecar)  # the peer's prune
-        assert not os.path.exists(spill)
-        resume.set()
-        thread.join(30)
+                hold.release()
+                thread.join(30)
         assert not thread.is_alive(), "the sweep did not finish"
-
+        assert not hold.expired and errors == []
         assert swept == [1]
-        assert self._row_result(task_id) == "<p>spilled</p>"
+        assert task_result(task_id) == "<p>spilled</p>"
 
     @pytest.mark.skipif(is_root(), reason="root reads a file of any mode")
     def test_sweep_waits_for_a_journal_file_it_cannot_read(self) -> None:
@@ -235,7 +216,7 @@ class TestFinalResultsJournal:
                 th._prune_final_results_journal(sidecar)
             assert {path: Path(path).read_bytes() for path in files} == files
             for task_id in (in_sidecar, in_spill, killed):
-                assert self._row_result(task_id) == _SENTINEL
+                assert task_result(task_id) == _SENTINEL
 
         assert th._recover_orphaned_tasks(set()) == 3
         rows = th._get_db().execute(
@@ -262,9 +243,9 @@ class TestFinalResultsJournal:
         # Files open by name; the names cannot be read.
         with made_unreadable(Path(sidecar).parent):
             assert th._recover_orphaned_tasks(set()) == 0
-        assert self._row_result(task_id) == _SENTINEL
+        assert task_result(task_id) == _SENTINEL
         assert th._recover_orphaned_tasks(set()) == 1
-        assert self._row_result(task_id) == "<p>spilled</p>"
+        assert task_result(task_id) == "<p>spilled</p>"
 
     def test_last_journal_entry_wins(self) -> None:
         """A re-saved result supersedes the earlier journal entry."""
@@ -273,7 +254,16 @@ class TestFinalResultsJournal:
         th._save_task_result("<p>second</p>", task_id=task_id)
         self._simulate_wal_loss(task_id)
         th._recover_orphaned_tasks(set())
-        assert self._row_result(task_id) == "<p>second</p>"
+        assert task_result(task_id) == "<p>second</p>"
+        # Two saves in one clock tick share a ts: the last line still wins
+        # after a prune rewrites the journal, whatever the lines' text order.
+        sidecar = self._sidecar()
+        now = time.time()
+        with open(sidecar, "w", encoding="utf-8") as stream:
+            for result, ts in (("z-first", now), ("a-second", now), ("stale", 1.0)):
+                stream.write(json.dumps({"task_id": "tie", "result": result, "ts": ts}) + "\n")
+        th._prune_final_results_journal(sidecar)
+        assert th._load_final_results(sidecar)["tie"]["result"] == "a-second"
 
     def test_load_skips_corrupt_and_mistyped_lines(self) -> None:
         """Torn writes, mistyped entries, bytes that are not UTF-8 and a line
@@ -316,7 +306,7 @@ class TestFinalResultsJournal:
         os.makedirs(self._sidecar())  # open(sidecar, "a") -> OSError
         task_id = self._add_sentinel_task("unwritable sidecar")
         th._save_task_result("<p>still saved</p>", task_id=task_id)
-        assert self._row_result(task_id) == "<p>still saved</p>"
+        assert task_result(task_id) == "<p>still saved</p>"
 
     def test_sweep_prunes_stale_journal_entries(self) -> None:
         """Entries older than the cap (and corrupt lines: not JSON, nested
@@ -361,4 +351,4 @@ class TestFinalResultsJournal:
         """A live-owner sentinel row is neither restored nor killed."""
         task_id = self._add_sentinel_task("still running")
         assert th._recover_orphaned_tasks(set()) == 0
-        assert self._row_result(task_id) == _SENTINEL
+        assert task_result(task_id) == _SENTINEL

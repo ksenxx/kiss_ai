@@ -13,13 +13,23 @@ daemon's home, as a login to the machine's account does.  What a
 machine knows afterwards is asked of the machine itself, over A's link
 to it, or read from its home.
 
+The tests whose adds run at the same time, or beside a removal, are
+probes of :mod:`kiss.tests.agents.sorcar.mesh_add_probes`: each runs in
+a child process, which is machine A in a home of its own and starts the
+daemons it adds (:func:`_probe`).  What else a test runs beside its own
+thread is started on a daemon thread (``mesh_add_probes._start``), its
+outcome asked for with a bound.  It takes no lock of the registry, but
+for the add of
+``test_a_card_taken_while_the_registry_is_busy_is_told_again_harmlessly``,
+whose machines are signed in to accounts, which a probe's are not.
+
 An add names the users of the adding machine.  A machine has one user,
 its owner, and lets none of them in: the daemons of the tests of that
 are started as the daemon of such a machine (``one_user``), whatever
 else the installation holds.
 
 Not covered: a request file in a daemon's inbox that belongs to another
-account, which :func:`kiss.agents.sorcar.machine_inbox.take_requests`
+account, which :func:`kiss.agents.sorcar.machine_inbox.take_request`
 answers as it does a file that is no request.  Making one takes a
 second account.
 """
@@ -38,17 +48,14 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import wait
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
-from websockets.sync.client import ClientConnection
-from websockets.sync.client import connect as ws_connect
 from websockets.sync.connection import Connection
-from websockets.typing import Origin
 
 from kiss.agents.seas.machine import machine_sea
 from kiss.agents.sorcar import machine_inbox
@@ -64,23 +71,39 @@ from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.utils import atomic_write_text
 from kiss.server import sidebar_panels, users
 from kiss.server.web_server import MACHINE_INBOX_POLL, _get_local_ips, _save_url_file
-from kiss.tests.conftest import is_root, posix_only
+from kiss.tests.agents.sorcar import mesh_add_probes
+from kiss.tests.agents.sorcar.mesh_add_probes import (
+    ANSWER_SECONDS,
+    PASSWORD,
+    _ask,
+    _dial_of_c,
+    _events,
+    _machines_at,
+    _page,
+    _start,
+    _status_seen_by,
+)
+from kiss.tests.agents.sorcar.mesh_add_probes import _knows as _knows  # for the private suite
+from kiss.tests.conftest import find_free_port, is_root, posix_only, wait_for
+from kiss.tests.lock_injection import run_in_child
 from kiss.tests.remote_daemon import _STDERR_FILE, RemoteDaemon, start_remote_daemon
 from kiss.tests.server.conftest import sign_in
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import Pause
 from kiss.tests.ssh_server import SSHD, SshServer, start_sshd
 
 needs_sshd = pytest.mark.skipif(not SSHD, reason="no sshd on this host")
 
-PASSWORD = "mesh-pw"
-"""The remote password of every daemon here that has one."""
 RELAY = "https://127.0.0.1:1"
 """The tunnel server the machines are signed in to.  Nothing dials it: who a home is signed in
 as is read from the login saved in the home."""
 OWNER_A, OWNER_B, OWNER_C = "owner-a@example.com", "owner-b@example.com", "owner-c@example.com"
 GUEST = "guest@example.com"
-ANSWER_SECONDS = 30.0
-"""How long a machine has to answer a request of a test."""
+PROBE_SECONDS = 300.0
+"""How long a probe of :mod:`mesh_add_probes` may run, the starts of its daemons included."""
+OWNERS = {"user": "", "isOwner": True}
+"""How A's daemon names its owner, who is signed in nowhere, in a command it sends for them: a
+machine that is signed in nowhere as well carries that out as its own owner's.  A command that
+names no user is nobody's: a machine answers its ``ping`` and refuses what else it asks."""
 ODD, GOOD = "0" * 31 + "1", "0" * 31 + "2"
 """The ids of two requests left in an inbox."""
 NO_REQUEST = {"error": "the enrolment request is not an object"}
@@ -122,7 +145,10 @@ def _start_daemon(
         name: The home's directory, and the name the home is signed in under.
         owner: The account the machine is signed in to the tunnel server
             with; empty for a machine that is signed in nowhere.
-        port: The port to listen on (a daemon started again listens where it did); 0 for any.
+        port: The port to listen on (a daemon started again listens where it did); 0 for
+            a leased one below the ephemeral range (:func:`find_free_port`), which neither
+            another daemon started meanwhile nor an outgoing connection is handed while
+            this daemon is down.
         password: Its remote password; empty for a daemon that has none.
         host: The address it listens on; ``0.0.0.0`` for every address of this host.
         one_user: Start the daemon of a machine that has one user, its owner, in every
@@ -134,7 +160,9 @@ def _start_daemon(
     env = {"HOME": str(home)}
     if one_user:
         env["KISS_SINGULARITY"] = "0"
-    daemon = start_remote_daemon(home, password=password, port=port, host=host, env=env)
+    daemon = start_remote_daemon(
+        home, password=password, port=port or find_free_port(), host=host, env=env,
+    )
     stack.callback(daemon.stop)
     return daemon
 
@@ -170,27 +198,6 @@ def sshd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Sshds]:
         yield partial(_start_sshd, tmp_path / "sshd", stack, monkeypatch)
 
 
-def _ask(name: str, command: dict[str, Any], reply: str) -> dict[str, Any]:
-    """Send *command* to the registered machine *name* over A's link; return its *reply*."""
-    machine = mach.find_machine(name)
-    assert machine is not None
-    return mach.link_for(machine).request(command, reply, ANSWER_SECONDS)
-
-
-def _machines_at(name: str) -> dict[str, tuple[str, str]]:
-    """Ask the machine *name* which machines are registered on it, each dialled anew.
-
-    Returns:
-        By the name each has there: the address it is dialled at, and
-        ``"reachable"`` when it answered, else why it did not.
-    """
-    rows = _ask(name, {"type": "getMachines", "refresh": True}, "machines")["machines"]
-    return {
-        row["name"]: (row["address"], row["error"] or row["status"])
-        for row in rows if not row["local"]
-    }
-
-
 def _name_there() -> str:
     """Return the name that this machine has on the other machines here.
 
@@ -201,41 +208,11 @@ def _name_there() -> str:
     return f"{mach.local_machine_name()}-2"
 
 
-def _knows(daemon: RemoteDaemon, key: str) -> bool:
-    """Whether the registry in the daemon's home holds the machine with *key*."""
-    try:
-        registry = json.loads((daemon.home / mach.MACHINES_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return key in [entry.get("key") for entry in registry["machines"]]
-
-
 def _fingerprint_at(name: str) -> str:
     """Ask the machine *name* for the fingerprint of its own key, as its Machines panel shows it."""
-    own = _ask(name, {"type": "getMachines"}, "machines")["machines"][0]
+    own = _ask(name, {"type": "getMachines", **OWNERS}, "machines")["machines"][0]
     assert own["local"]
     return str(own["fingerprint"])
-
-
-def _page(daemon: RemoteDaemon) -> ClientConnection:
-    """Open a page in a browser of the daemon's own machine: its owner's, let in as it is."""
-    here = f"127.0.0.1:{daemon.port}"
-    page = ws_connect(f"ws://{here}/ws", origin=Origin(f"http://{here}"), max_size=None)
-    page.send(json.dumps({"type": "auth"}))
-    return page
-
-
-def _events(page: Connection, kind: str) -> Iterator[dict[str, Any]]:
-    """Yield every event of the type *kind* that *page* is sent from now on, as they come.
-
-    Raises:
-        TimeoutError: :data:`ANSWER_SECONDS` have passed since the first one was asked for.
-    """
-    deadline = time.monotonic() + ANSWER_SECONDS
-    while True:
-        event = json.loads(page.recv(timeout=max(0.0, deadline - time.monotonic())))
-        if event.get("type") == kind:
-            yield event
 
 
 def _machines_pushed(page: Connection) -> Iterator[list[str]]:
@@ -253,10 +230,7 @@ def _machines_pushed(page: Connection) -> Iterator[list[str]]:
 def _inbox(daemon: RemoteDaemon) -> Path:
     """Return the inbox of the daemon's home, once the daemon has made it: it does as it starts."""
     inbox = daemon.home / machine_inbox.INBOX_DIR
-    deadline = time.monotonic() + ANSWER_SECONDS
-    while not inbox.is_dir():
-        assert time.monotonic() < deadline, f"the daemon did not make {inbox}"
-        time.sleep(0.01)
+    assert wait_for(inbox.is_dir, ANSWER_SECONDS), f"the daemon did not make {inbox}"
     return inbox
 
 
@@ -267,15 +241,16 @@ def _log(daemon: RemoteDaemon) -> str:
 
 def _logged(daemon: RemoteDaemon, text: str) -> None:
     """Wait until the daemon has written *text* to its log."""
-    deadline = time.monotonic() + ANSWER_SECONDS
-    while text not in _log(daemon):
-        assert time.monotonic() < deadline, f"the daemon did not log {text!r}"
-        time.sleep(0.05)
+    logged = wait_for(lambda: text in _log(daemon), ANSWER_SECONDS)
+    assert logged, f"the daemon did not log {text!r}"
 
 
 def _ssh_clients(port: int) -> list[str]:
     """Return the command line of every ``ssh`` that is logged in, or logging in, at *port*."""
-    listed = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True, check=True)
+    listed = subprocess.run(
+        ["ps", "-eo", "args="], capture_output=True, text=True, errors="replace", check=True,
+        timeout=ANSWER_SECONDS,
+    )
     return [
         line for line in listed.stdout.splitlines()
         if line.startswith("ssh ") and f" -p {port} " in line
@@ -311,11 +286,9 @@ def _replies(inbox: Path, *request_ids: str) -> list[tuple[int, Any]]:
     A reply is waited for as long as a login waits for it.
     """
     files = [inbox / f"{request_id}.reply" for request_id in request_ids]
-    deadline = time.monotonic() + machine_inbox.WAIT_SECONDS
-    while not all(file.exists() for file in files):
-        missing = [file.name for file in files if not file.exists()]
-        assert time.monotonic() < deadline, f"the daemon left {missing} unanswered"
-        time.sleep(0.05)
+    answered = wait_for(lambda: all(file.exists() for file in files), machine_inbox.WAIT_SECONDS)
+    missing = [file.name for file in files if not file.exists()]
+    assert answered, f"the daemon left {missing} unanswered"
     return [
         (stat.S_IMODE(file.stat().st_mode), json.loads(file.read_text(encoding="utf-8")))
         for file in files
@@ -339,12 +312,35 @@ def test_machines_added_one_after_the_other_all_reach_each_other(daemon: Daemons
     assert _machines_at("c") == {there: (a.url, "reachable"), "b": (b.url, "reachable")}
 
 
-def _registered_second(local: dict[str, Any]) -> bool:
-    """Whether the machine that ``machine_status`` is about to dial is the registry's second."""
-    return [machine.name for machine in mach.load_machines()][1:] == [local["machine"].name]
+def _probe(tmp_path: Path, name: str, daemons: str, **args: str) -> dict[str, Any]:
+    """Run the probe *name* of :mod:`mesh_add_probes` in a child process; return its page.
+
+    The child is machine A in a KISS home of its own, ``tmp_path/probe``, and starts the
+    daemons it adds.  A probe whose add deadlocked ends as a process does: by itself where
+    it waited for the add, or killed after :data:`PROBE_SECONDS` with its daemons, which
+    are of its process group.  No thread of it is left in this process, and no lock.
+
+    Args:
+        tmp_path: The test's directory: the homes are made in it.
+        name: The probe, a key of ``mesh_add_probes.PROBES``.
+        daemons: The names of the daemons the probe starts, a letter each.  Each gets a
+            port leased here, where a daemon started again listens too.
+        args: The probe's own arguments.
+
+    Returns:
+        What the probe returned, as JSON gives it back: a tuple is a list.
+    """
+    ports = {daemon: find_free_port() for daemon in daemons}
+    call = f"run({name!r}, {str(tmp_path)!r}, {ports!r}, **{args!r})"
+    home = tmp_path / "probe"
+    printed = run_in_child(mesh_add_probes.__name__, call, PROBE_SECONDS, KISS_HOME=str(home))
+    assert (home / mach.MACHINES_FILE).exists(), "the probe registered no machine in its home"
+    assert mach.load_machines() == [], "the probe registered a machine in the home of this process"
+    page: dict[str, Any] = json.loads(printed)
+    return page
 
 
-def test_machines_added_at_the_same_time_are_introduced_to_each_other(daemon: Daemons) -> None:
+def test_machines_added_at_the_same_time_are_introduced_to_each_other(tmp_path: Path) -> None:
     """Two adds read the registry before either registered its machine: B and C still meet.
 
     The registry is locked until B and C have both carried out their enrolment, so neither
@@ -353,45 +349,17 @@ def test_machines_added_at_the_same_time_are_introduced_to_each_other(daemon: Da
     the other's card or has it queued, whatever becomes of the add that is held.  Let go, it
     introduces them.
     """
-    b, c = daemon("b"), daemon("c")
-    there, own = {"b": b, "c": c}, mach.own_card()["key"]
-    with (
-        ThreadPoolExecutor(max_workers=2) as pool,
-        Pause(mach.machine_status.__code__, _registered_second) as held,
-    ):
-        with mach.registry_lock():
-            adds = [
-                pool.submit(mach.add_and_introduce, name, there[name].url, PASSWORD)
-                for name in there
-            ]
-            deadline = time.monotonic() + ANSWER_SECONDS
-            while not (_knows(b, own) and _knows(c, own)):
-                assert time.monotonic() < deadline, "an enrolment was not carried out"
-                time.sleep(0.01)
-        assert held.paused.wait(ANSWER_SECONDS), "no add registered second"
-        assert wait(adds, ANSWER_SECONDS, FIRST_COMPLETED).done, "the other add did not end"
-        first, second = mach.load_machines()
-        queued = mach.queued_introductions()  # read first: a card leaves it once it is taken
-        for one, other in ((first, second), (second, first)):
-            card = mach.card_of(other)
-            assert card in queued.get(one.key, []) or _knows(there[one.name], other.key)
-        held.release()
-        introduced = sorted(add.result().introduced for add in adds)
+    page = _probe(tmp_path, "added_at_the_same_time", "bc")
 
-    assert introduced in ([[], ["b"]], [[], ["c"]])  # by the add that registered second
-    assert _machines_at("b").get("c") == (c.url, "reachable")
-    assert _machines_at("c").get("b") == (b.url, "reachable")
-    assert mach.queued_introductions() == {}
-
-
-def _dial_of_c(local: dict[str, Any]) -> bool:
-    """Whether ``machine_status`` is about to dial the machine registered as ``c``."""
-    return bool(local["machine"].name == "c")
+    assert page["introduced"] in ([[], ["b"]], [[], ["c"]])  # by the add that registered second
+    assert page["c_at_b"] == [page["c"], "reachable"]
+    assert page["b_at_c"] == [page["b"], "reachable"]
+    assert page["queued"] == {}
 
 
 @pytest.mark.parametrize("busy", ["the registry", "the file of host names"])
 def test_a_registry_that_is_busy_once_the_machine_is_registered_fails_no_add(
-    busy: str, daemon: Daemons, monkeypatch: pytest.MonkeyPatch,
+    busy: str, tmp_path: Path,
 ) -> None:
     """What an add has yet to do once its machine is registered needs no turn at the registry.
 
@@ -401,49 +369,16 @@ def test_a_registry_that_is_busy_once_the_machine_is_registered_fails_no_add(
     add: C is introduced to B, and D's card of C was queued with the registration.  B's
     has yet to leave the queue, which costs B being told it once more.
     """
-    monkeypatch.setattr(mach, "HOSTS_LOCK_TIMEOUT", 0.2)
-    hosts = (mach.machine_home() / mach.HOSTS_FILE).with_suffix(".lock")
-    b, c, d = daemon("b"), daemon("c"), daemon("d")
-    for name, there in (("b", b), ("d", d)):
-        mach.add_and_introduce(name, there.url, PASSWORD)
-    d.stop()
-    with (
-        ThreadPoolExecutor(max_workers=1) as pool,
-        Pause(mach.machine_status.__code__, _dial_of_c) as held,
-    ):
-        add = pool.submit(mach.add_and_introduce, "c", c.url, PASSWORD)
-        assert held.paused.wait(ANSWER_SECONDS), "C was not registered"
-        with mach.registry_lock() if busy == "the registry" else exclusive_file_lock(hosts):
-            held.release()
-            added = add.result(2 * mach.REGISTRY_LOCK_TIMEOUT)
+    page = _probe(tmp_path, "busy_once_registered", "bcd", busy=busy)
 
-    assert (added.introduced, added.queued) == (["b"], ["d"])
-    keys, card = {m.name: m.key for m in mach.load_machines()}, mach.card_of(added.machine)
-    assert mach.queued_introductions() == {keys["b"]: [card], keys["d"]: [card]}
-    assert _machines_at("b")["c"] == (c.url, "reachable")
-    assert mach.queued_introductions() == {keys["d"]: [card]}
+    assert (page["introduced"], page["queued"]) == (["b"], ["d"])
+    keys, card = page["keys"], page["card"]
+    assert page["queued_at_the_end"] == {keys["b"]: [card], keys["d"]: [card]}
+    assert page["c_at_b"] == [page["c"], "reachable"]
+    assert page["queued_once_b_answered"] == {keys["d"]: [card]}
 
 
-def _of_machine_at(url: str, local: dict[str, Any]) -> bool:
-    """Whether ``_register``, ``machine_status`` or ``_meet`` is entered for the one at *url*."""
-    return bool(local["machine"].url == url)
-
-
-def _write_of(url: str, local: dict[str, Any]) -> bool:
-    """Whether ``save_machines`` is about to write a registry that names the machine at *url*."""
-    return any(machine.url == url for machine in local["machines"])
-
-
-def _status_seen_by(daemon: RemoteDaemon, url: str) -> str:
-    """Ask the daemon's own page how the machine at *url* answers the daemon, dialled anew."""
-    with _page(daemon) as page:
-        page.send(json.dumps({"type": "getMachines", "refresh": True, "generation": 1}))
-        answers = (event for event in _events(page, "machines") if event.get("generation") == 1)
-        rows = next(answers)["machines"]
-    return next(str(row["error"] or row["status"]) for row in rows if row["address"] == url)
-
-
-def test_an_add_whose_name_another_add_is_taking_ends_as_any_add(daemon: Daemons) -> None:
+def test_an_add_whose_name_another_add_is_taking_ends_as_any_add(tmp_path: Path) -> None:
     """An add dials, presents and tells its machine with its own pin, whatever pin its name has.
 
     A has E, and adds C as ``same``: C learns of E as it enrols, and E refuses C, which it does
@@ -455,74 +390,35 @@ def test_an_add_whose_name_another_add_is_taking_ends_as_any_add(daemon: Daemons
     registered with, E and B are told C's card with it, by which they dial C, and C is told
     that they took it, so it dials E anew.  D's add then takes the name here.
     """
-    b, c, d, e = daemon("b"), daemon("c"), daemon("d"), daemon("e")
-    mach.add_and_introduce("e", e.url, PASSWORD)
-    register = Pause(mach._register.__code__, partial(_of_machine_at, c.url))
-    dial = Pause(mach.machine_status.__code__, partial(_of_machine_at, c.url))
-    write = Pause(mach.save_machines.__code__, partial(_write_of, d.url))
-    with ThreadPoolExecutor(max_workers=2) as pool, Pauses(register, dial, write):
-        first = pool.submit(mach.add_and_introduce, "same", c.url, PASSWORD)
-        assert register.paused.wait(ANSWER_SECONDS), "C did not enrol"
-        assert "not registered there" in _status_seen_by(c, e.url)
-        mach.add_and_introduce("b", b.url, PASSWORD)
-        register.release()
-        assert dial.paused.wait(ANSWER_SECONDS), "C was not registered"
-        second = pool.submit(mach.add_and_introduce, "same", d.url, PASSWORD)
-        assert write.paused.wait(ANSWER_SECONDS), "D's pin was not published"
-        dial.release()
-        added = first.result(ANSWER_SECONDS)
-        # Each held until released: B was registered between C's enrolment and C's
-        # registration, and C's add ran from its dial to its end with D's pin published
-        # and D's entry not written.
-        assert not (register.expired or dial.expired or write.expired)
-        assert (added.introduced, added.queued) == (["e", "b"], [])
-        assert _status_seen_by(c, e.url) == "reachable"
+    page = _probe(tmp_path, "name_another_add_is_taking", "bcde")
+    b, c, d, e = (page[name] for name in "bcde")
 
-    assert second.result(ANSWER_SECONDS).introduced == ["e", "b"]
-    assert [m.url for m in mach.load_machines()] == [e.url, b.url, d.url]
+    assert page["introduced_by_d"] == ["e", "b"]
+    assert page["registered"] == [e, b, d]
     for there in ("e", "b"):
-        seen = dict(_machines_at(there).values())  # by address: each names them as it can
-        assert (seen[c.url], seen[d.url]) == ("reachable", "reachable"), there
+        seen = page["seen_by"][there]
+        assert (seen[c], seen[d]) == ("reachable", "reachable"), there
 
 
-def test_an_add_whose_machine_is_added_again_under_another_name_presents_it_to_nobody(
-    daemon: Daemons,
+def test_an_add_whose_machine_is_removed_and_added_again_presents_it_to_nobody(
+    tmp_path: Path,
 ) -> None:
     """An add that finds its key registered under another name ends without presenting it.
 
     A adds C as ``old``, and adds B while that add is held before it registers C, so B's card
-    is queued for C.  The add as ``old`` is then held at its dial while C is added again as
-    ``new`` at ``localhost``, and that add is held at its own dial.  The add as ``old`` then
+    is queued for C.  The add as ``old`` is then held at its dial while C is removed and
+    added as ``new`` at ``localhost``, and that add is held at its own dial.  The first then
     ends as replaced: it tells C nothing, and B is not told C's card as ``old``, an entry
     that is gone.  The add as ``new`` then introduces C to B at ``localhost``.
     """
-    b, c = daemon("b"), daemon("c")
-    new = c.url.replace("127.0.0.1", "localhost")
-    register = Pause(mach._register.__code__, partial(_of_machine_at, c.url))
-    old_dial = Pause(mach.machine_status.__code__, partial(_of_machine_at, c.url))
-    new_dial = Pause(mach.machine_status.__code__, partial(_of_machine_at, new))
-    with ThreadPoolExecutor(max_workers=2) as pool, Pauses(register, old_dial, new_dial):
-        first = pool.submit(mach.add_and_introduce, "old", c.url, PASSWORD)
-        assert register.paused.wait(ANSWER_SECONDS), "C did not enrol"
-        mach.add_and_introduce("b", b.url, PASSWORD)
-        register.release()
-        assert old_dial.paused.wait(ANSWER_SECONDS), "C was not registered as old"
-        second = pool.submit(mach.add_and_introduce, "new", new, PASSWORD)
-        assert new_dial.paused.wait(ANSWER_SECONDS), "C was not registered as new"
-        old_dial.release()
-        replaced = first.result(ANSWER_SECONDS)
-        assert (replaced.introduced, replaced.queued) == ([], [])
-        assert not _knows(b, replaced.machine.key)
-        new_dial.release()
-        assert second.result(ANSWER_SECONDS).introduced == ["b"]
-        assert not (register.expired or old_dial.expired or new_dial.expired)
+    page = _probe(tmp_path, "added_again_under_another_name", "bc")
 
-    assert [(m.name, m.url) for m in mach.load_machines()] == [("b", b.url), ("new", new)]
-    assert dict(_machines_at("b").values())[new] == "reachable"
+    assert page["registered"] == [["b", page["b"]], ["new", page["new"]]]
+    assert page["seen_by_b"][page["new"]] == "reachable"
 
 
 def test_an_add_presents_its_machine_to_the_machines_added_while_it_dialled(
-    daemon: Daemons,
+    tmp_path: Path,
 ) -> None:
     """A machine added during the dial of another add is presented that add's machine.
 
@@ -530,38 +426,17 @@ def test_an_add_presents_its_machine_to_the_machines_added_while_it_dialled(
     is refused by C, which is then down, so B's card stays queued for C.  C comes back and its
     add ends: it tells C B's card after its dial, and presents C to B, which dials it.
     """
-    c, b = daemon("c"), daemon("b")
-    c_dial = Pause(mach.machine_status.__code__, partial(_of_machine_at, c.url))
-    b_meet = Pause(mach._meet.__code__, partial(_of_machine_at, b.url))
-    with ThreadPoolExecutor(max_workers=2) as pool, Pauses(c_dial, b_meet):
-        first = pool.submit(mach.add_and_introduce, "c", c.url, PASSWORD)
-        assert c_dial.paused.wait(ANSWER_SECONDS), "C was not registered"
-        second = pool.submit(mach.add_and_introduce, "b", b.url, PASSWORD)
-        assert b_meet.paused.wait(ANSWER_SECONDS), "B was not dialled"
-        assert "not registered there" in _status_seen_by(b, c.url)
-        c.stop()
-        b_meet.release()
-        added_b = second.result(ANSWER_SECONDS)
-        assert (added_b.introduced, added_b.queued) == ([], ["c"])
-        c = daemon("c", port=c.port)
-        c_dial.release()
-        added_c = first.result(ANSWER_SECONDS)
-        assert not (c_dial.expired or b_meet.expired)
+    page = _probe(tmp_path, "added_while_it_dialled", "bc")
 
-    assert _knows(c, added_b.machine.key)
-    assert not mach.queued_introductions()
-    assert _status_seen_by(b, c.url) == "reachable"
+    assert page["c_knows_b"]
+    assert not page["queued"]
+    assert page["c_seen_by_b"] == "reachable"
     # B's registration queued that introduction, not C's: C's add reports none.
-    assert (added_c.introduced, added_c.queued) == ([], [])
-
-
-def _presenting_to(url: str, local: dict[str, Any]) -> bool:
-    """Whether ``_present`` is about to present a card to the machine at *url* alone."""
-    return [machine.url for machine in local["others"]] == [url]
+    assert page["added_c"] == [[], []]
 
 
 def test_an_add_names_back_to_its_machine_the_machines_that_took_its_card(
-    daemon: Daemons,
+    tmp_path: Path,
 ) -> None:
     """The machines that take the card of an added machine are named to it once more.
 
@@ -570,54 +445,11 @@ def test_an_add_names_back_to_its_machine_the_machines_that_took_its_card(
     back, and C's add, let go, tells C B's card: C dials B, which refuses it, as B does not
     know C yet.  C's add then presents C to B and names B to C once more, so C dials B anew.
     """
-    b, c = daemon("b"), daemon("c")
-    b_register = Pause(mach._register.__code__, partial(_of_machine_at, b.url))
-    c_dial = Pause(mach.machine_status.__code__, partial(_of_machine_at, c.url))
-    present = Pause(mach._present.__code__, partial(_presenting_to, b.url))
-    with ThreadPoolExecutor(max_workers=2) as pool, Pauses(b_register, c_dial, present):
-        add_b = pool.submit(mach.add_and_introduce, "b", b.url, PASSWORD)
-        assert b_register.paused.wait(ANSWER_SECONDS), "B did not enrol"
-        add_c = pool.submit(mach.add_and_introduce, "c", c.url, PASSWORD)
-        assert c_dial.paused.wait(ANSWER_SECONDS), "C was not registered"
-        b.stop()
-        c.stop()
-        b_register.release()
-        with pytest.raises(mach.AddedUnreachableError):
-            add_b.result(ANSWER_SECONDS)
-        at_c, at_b = mach.load_machines()
-        queued = {at_c.key: [mach.card_of(at_b)], at_b.key: [mach.card_of(at_c)]}
-        assert mach.queued_introductions() == queued
-        c, b = daemon("c", port=c.port), daemon("b", port=b.port)
-        c_dial.release()
-        assert present.paused.wait(ANSWER_SECONDS), "C was not presented to B"
-        assert _knows(c, at_b.key) and not _knows(b, at_c.key)
-        assert "not registered there" in _status_seen_by(c, b.url)
-        present.release()
-        assert add_c.result(ANSWER_SECONDS).introduced == []
-        assert not (b_register.expired or c_dial.expired or present.expired)
+    page = _probe(tmp_path, "names_back_the_machines_that_took_its_card", "bc")
 
-    assert not mach.queued_introductions()
-    assert _knows(b, at_c.key)
-    assert _status_seen_by(c, b.url) == "reachable"
-
-
-def _change(change: str, machine: mach.Machine) -> list[tuple[Path, int]]:
-    """Make the *change* that a test names, for the add of *machine* from its dial on.
-
-    Returns:
-        The paths whose mode was changed, each with the mode to give it back.
-    """
-    if change == "C gives its card from another address":
-        card = dict(mach.card_of(machine), url=machine.url.replace("localhost", "127.0.0.1"))
-        assert mach.register_cards([], sender=card) == []
-        return []
-    if change == "the pins are read-only":
-        path, mode = machine.cert_file().parent, 0o500
-    else:
-        path, mode = mach.machine_home() / mach.MACHINES_FILE, 0
-    restore = [(path, stat.S_IMODE(path.stat().st_mode))]
-    path.chmod(mode)
-    return restore
+    assert not page["queued"]
+    assert page["b_knows_c"]
+    assert page["b_seen_by_c"] == "reachable"
 
 
 FILE_MODES = [
@@ -632,7 +464,7 @@ FILE_MODES = [
     "C gives its card from another address",
 ])
 def test_an_add_whose_entry_names_no_other_registration_ends_as_any_add(
-    change: str, daemon: Daemons,
+    change: str, tmp_path: Path,
 ) -> None:
     """Only another registration of its name or of its key ends an add before it introduces.
 
@@ -643,26 +475,11 @@ def test_an_add_whose_entry_names_no_other_registration_ends_as_any_add(
     entry.  None of that is a machine of C's name with another key or of C's key under
     another name, and the add ends as any add: C is introduced to B, which dials it.
     """
-    b, c = daemon("b"), daemon("c")
-    mach.add_and_introduce("b", b.url, PASSWORD)
-    address = c.url.replace("127.0.0.1", "localhost")
-    dial = Pause(mach.machine_status.__code__, partial(_of_machine_at, address))
-    with ThreadPoolExecutor(max_workers=1) as pool, Pauses(dial):
-        add = pool.submit(mach.add_and_introduce, "c", address, PASSWORD)
-        assert dial.paused.wait(ANSWER_SECONDS), "C was not registered"
-        entry = mach.find_machine("c")
-        assert entry is not None
-        restore = _change(change, entry)
-        try:
-            dial.release()
-            added = add.result(ANSWER_SECONDS)
-        finally:
-            for path, mode in restore:
-                path.chmod(mode)
+    page = _probe(tmp_path, "entry_names_no_other_registration", "bc", change=change)
 
-    assert not dial.expired
-    assert (added.introduced, added.queued) == (["b"], [])
-    assert dict(_machines_at("b").values())[address] == "reachable"
+    assert not page["expired"]
+    assert (page["introduced"], page["queued"]) == (["b"], [])
+    assert page["seen_by_b"][page["address"]] == "reachable"
 
 
 def test_a_machine_that_was_down_is_told_of_the_new_one_when_it_answers_again(
@@ -685,18 +502,18 @@ def test_a_machine_that_was_down_is_told_of_the_new_one_when_it_answers_again(
     assert mach.queued_introductions() == {card_of_b["key"]: [mach.card_of(added.machine)]}
     assert mach.added_summary(added) == (
         f"Added c: dialled at {c.url}, key {added.machine.fingerprint()}. "
-        "Could not reach b: they are told the next time they answer."
+        "Not yet introduced to b: they are told the next time they answer."
     )
 
     daemon("b", port=b.port)  # B is back: the same home, where it listened
     # Named to C once more, B is dialled by C whatever C found while B was down.
-    _ask("c", {"type": "machineIntroduce", "cards": [card_of_b]}, "machineIntroduced")
+    _ask("c", {"type": "machineIntroduce", "cards": [card_of_b], **OWNERS}, "machineIntroduced")
     assert _machines_at("c")["b"][1].endswith(
         "refused the link: this machine is not registered there: "
         "add that machine here again, or this one there"
     )
 
-    _ask("b", {"type": "ping"}, "pong")
+    _ask("b", {"type": "ping"}, "pong")  # A's first request to B, a probe, tells B the queue
     assert mach.queued_introductions() == {}
     assert _machines_at("b")["c"] == (c.url, "reachable")
     assert _machines_at("c")["b"] == (b.url, "reachable")
@@ -802,10 +619,7 @@ def _publish_tunnel(daemon: RemoteDaemon, url: str) -> None:
     before that is overwritten.
     """
     published = daemon.home / "remote-url.json"
-    deadline = time.monotonic() + ANSWER_SECONDS
-    while not published.exists():
-        assert time.monotonic() < deadline, f"the daemon did not write {published}"
-        time.sleep(0.05)
+    assert wait_for(published.exists, ANSWER_SECONDS), f"the daemon did not write {published}"
     urls = json.loads(published.read_text(encoding="utf-8"))
     published.write_text(json.dumps({**urls, "tunnel": url}), encoding="utf-8")
 
@@ -926,28 +740,110 @@ def test_a_machine_without_an_address_is_told_of_a_new_one_once_it_can_be_dialle
     assert (added.introduced, added.queued) == ([], ["b"])
     assert mach.queued_introductions() == {known.key: [mach.card_of(added.machine)]}
     assert mach.added_summary(added).endswith(
-        " Could not reach b: they are told the next time they answer."
+        " Not yet introduced to b: they are told the next time they answer."
     )
 
     assert mach.register_cards([card_of_b]) == []
     assert mach.find_machine("b") == known
-    _ask("b", {"type": "ping"}, "pong")
+    _ask("b", {"type": "ping", **OWNERS}, "pong")
     assert mach.queued_introductions() == {}
     assert _machines_at("b").get("c") == (c.url, "reachable")
     assert _machines_at("c").get("b") == (b.url, "reachable")
 
 
-def test_an_entry_of_an_older_version_meets_the_other_machines_at_its_first_use(
+def _older_entry(home: Path, name: str, remote: RemoteDaemon) -> mach.Machine:
+    """Give *home* the entry and pin an older version wrote for *remote*, without its key."""
+    pin = home / mach.MACHINE_CERTS_DIR / f"{name}.pem"
+    pin.parent.mkdir(parents=True, exist_ok=True)
+    pin.write_text(mach.pin_certificate(remote.url), encoding="utf-8")
+    path = home / mach.MACHINES_FILE
+    registry = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"machines": []}
+    entry = {"name": name, "url": remote.url, "password": PASSWORD}
+    registry["machines"].append(entry)
+    atomic_write_text(path, json.dumps(registry))
+    return mach.Machine(**entry)
+
+
+def test_two_older_entries_keep_their_names_when_one_machine_enrols_first(
+    daemon: Daemons, home: Path,
+) -> None:
+    """A dials B first. B's panel enrols its old ``a`` despite the card A just gave B."""
+    # Start each daemon with its entry already present, so the registry watch does not
+    # dial it while the two machines are being set up.
+    b = daemon("b")
+    _older_entry(home, "b", b)
+    b.stop()
+    a = daemon("a")
+    _older_entry(b.home, "a", a)
+    b = daemon("b", port=b.port)
+
+    assert list(_machines_at("b")) == ["a"]
+    assert _machines_at("b") == {"a": (a.url, "reachable")}
+    saved = json.loads((b.home / mach.MACHINES_FILE).read_text(encoding="utf-8"))
+    assert saved["machines"] == [{"name": "a", "url": a.url, "key": mach.own_card()["key"]}]
+    assert not (b.home / mach.MACHINE_CERTS_DIR / f"{_name_there()}.pem").exists()
+
+
+def test_an_older_entry_keeps_its_name_when_a_peer_introduces_the_machine_first(
     daemon: Daemons,
+) -> None:
+    """C adds B as ``b`` and introduces it to A, where it is already called ``box``."""
+    a, b, c = daemon("a"), daemon("b"), daemon("c")
+    peer = mach.add_and_introduce("c", c.url, PASSWORD).machine
+    a.stop()  # As above, do not let A's registry watch dial the old entry before C adds B.
+    old = _older_entry(a.home, "box", b)
+    a = daemon("a", port=a.port)
+    with _page(c) as page:
+        page.send(json.dumps({
+            "type": "machineAction", "action": "add", "name": "b",
+            "address": b.url, "machinePassword": PASSWORD,
+        }))
+        added = next(event for event in _events(page, "machines") if event["action"] == "add")
+    assert not added["error"] and f"Introduced to {_name_there()}." in added["info"], added
+    fingerprint = next(row["fingerprint"] for row in added["machines"] if row["name"] == "b")
+
+    # The panel pings on the daemon alongside its registry watch. A newly keyed entry
+    # reads 'checking' until the next ping; the link must already reach B by the old name.
+    assert _status_seen_by(a, b.url) in {"checking", "reachable"}
+    assert _fingerprint_at("box") == fingerprint != ""
+    remaining, box = mach.load_machines()
+    assert remaining == peer
+    assert box == mach.Machine("box", b.url, key=box.key) and box.fingerprint() == fingerprint
+    assert PASSWORD not in mach.machines_file().read_text(encoding="utf-8")
+    assert old.cert_file().exists() and not mach.Machine("b").cert_file().exists()
+
+
+def test_a_refused_write_leaves_the_link_to_an_older_entry_without_a_key(
+    daemon: Daemons, home: Path,
+) -> None:
+    """Only a successful write gives the link its key and removes the duplicate's pin."""
+    b = daemon("b")
+    duplicate = mach.add_and_introduce("b", b.url, PASSWORD).machine
+    old = _older_entry(home, "box", b)
+    link = mach.link_for(old)
+    hosts = home / mach.HOSTS_FILE
+    hosts.write_text("[]", encoding="utf-8")
+    with pytest.raises(mach.MachineError, match="no JSON object"):
+        link.request({"type": "ping"}, "pong")
+    assert link.machine == old and mach.load_machines() == [duplicate, old]
+    assert duplicate.cert_file().exists()
+
+    hosts.unlink()
+    mach.forget_connections()  # End the back-off; try again on the same link.
+    assert link.request({"type": "ping"}, "pong")["type"] == "pong"
+    assert mach.load_machines() == [link.machine] == [mach.Machine("box", b.url, key=duplicate.key)]
+    assert not duplicate.cert_file().exists()
+
+
+def test_an_entry_of_an_older_version_meets_the_other_machines_at_its_first_use(
+    daemon: Daemons, home: Path,
 ) -> None:
     """B's entry has a password and no key, C was added: B's first dial enrols B, and both meet."""
     b, c = daemon("b"), daemon("c")
     mach.add_and_introduce("c", c.url, PASSWORD)
-    old = mach.Machine(name="b", url=b.url, password=PASSWORD)
-    old.cert_file().write_text(mach.pin_certificate(b.url), encoding="utf-8")
-    mach.save_machines([*mach.load_machines(), old])
+    old = _older_entry(home, "b", b)
 
-    assert mach.machine_status(old) == "reachable"
+    assert mach.ping_machine(old, asker=OWNERS)["type"] == "pong"  # the owner's first use of it
 
     assert mach.queued_introductions() == {}
     assert _machines_at("b").get("c") == (c.url, "reachable")
@@ -956,30 +852,18 @@ def test_an_entry_of_an_older_version_meets_the_other_machines_at_its_first_use(
 
 @posix_only("daemon B is frozen with SIGSTOP")
 def test_the_pin_of_a_name_given_to_another_machine_outlives_the_removal_of_the_first(
-    daemon: Daemons,
+    tmp_path: Path,
 ) -> None:
     """B is removed while it does not answer; C gets its name meanwhile, and keeps its own pin.
 
     The removal says that B could not be told, and what is left to do.
     """
-    b, c = daemon("b"), daemon("c")
-    mach.add_and_introduce("box", b.url, PASSWORD)
-    os.kill(b.pid, signal.SIGSTOP)  # B is asked to forget this machine, and looks at nothing
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            removal = pool.submit(mach.remove_and_tell, "box")
-            deadline = time.monotonic() + ANSWER_SECONDS
-            while mach.load_machines():
-                assert time.monotonic() < deadline, "the entry was not removed"
-                time.sleep(0.01)
-            added = mach.add_and_introduce("box", c.url, PASSWORD)
-            untold = removal.result()
-    finally:
-        os.kill(b.pid, signal.SIGCONT)
+    page = _probe(tmp_path, "name_given_to_another_machine_during_the_removal", "bc")
 
-    assert added.machine.cert_file().exists()
-    assert _ask("box", {"type": "ping"}, "pong")["type"] == "pong"
-    assert untold and mach.removed_summary("box", untold) == (
+    assert page["pinned"] is True
+    assert page["answer"] == "pong"
+    untold = page["untold"]
+    assert untold and page["summary"] == (
         f"Removed machine 'box' from this machine only. It could not be told ({untold}), so "
         "it still has this machine registered: remove this machine there as well."
     )
@@ -1101,16 +985,18 @@ def test_a_daemon_whose_home_cannot_have_an_inbox_is_added_by_its_url_alone(
     assert _fingerprint_at("far") == added.machine.fingerprint() != ""
 
 
-def _answer(inbox: Path, reply: str) -> None:
+def _answer(inbox: Path, reply: str, over: threading.Event) -> None:
     """Answer the next request that a login leaves in *inbox* with the text *reply*.
 
     What the daemon of the home would do, were it looking: the reply is written whole, under
-    the id of the request, for this account alone.
+    the id of the request, for this account alone.  No request is waited for once *over*
+    is set: the login has ended.
     """
     deadline = time.monotonic() + ANSWER_SECONDS
     while not (waiting := list(inbox.glob("*.request"))):
         assert time.monotonic() < deadline, "no login left a request"
-        time.sleep(0.01)
+        if over.wait(0.01):
+            return
     atomic_write_text(waiting[0].with_suffix(".reply"), reply, mode=0o600)
 
 
@@ -1141,11 +1027,16 @@ def test_an_add_over_ssh_that_is_answered_with_no_reply_of_a_daemon_registers_no
     server = sshd(b.home)
     inbox = _inbox(b)
     os.kill(b.pid, signal.SIGSTOP)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        answered = pool.submit(_answer, inbox, reply.replace("CARD", json.dumps(mach.own_card())))
+    over = threading.Event()
+    answered = _start(_answer, inbox, reply.replace("CARD", json.dumps(mach.own_card())), over)
 
+    try:
         assert _refusal("far", server.login) == told.format(ssh=server.login)
-        answered.result()
+    finally:
+        # A login that ended without a request leaves nobody waiting for one.
+        over.set()
+        wait([answered], ANSWER_SECONDS)
+    answered.result(0)
     assert mach.load_machines() == []
 
 
@@ -1173,13 +1064,13 @@ def _publish(endpoint: LocalEndpoint, direct: str) -> None:
     write_endpoint(default_endpoint_path(), endpoint)
 
 
-def _publish_until(stop: threading.Event, endpoint: LocalEndpoint, direct: str) -> int:
-    """Publish (:func:`_publish`) again and again until *stop* is set; return how many times."""
-    times = 0
+def _publish_until(
+    stop: threading.Event, endpoint: LocalEndpoint, direct: str, times: list[int],
+) -> None:
+    """Publish (:func:`_publish`) again and again until *stop* is set, counting in ``times[0]``."""
     while not stop.is_set():
         _publish(endpoint, direct)
-        times += 1
-    return times
+        times[0] += 1
 
 
 def test_an_address_read_while_the_daemon_publishes_it_again_is_whole(home: Path) -> None:
@@ -1201,16 +1092,27 @@ def test_an_address_read_while_the_daemon_publishes_it_again_is_whole(home: Path
     whole = {"tunnel": "", "direct": direct, "port": 4433, "cert": "PEM"}
     _publish(endpoint, direct)
     stop = threading.Event()
-    with ThreadPoolExecutor(1) as pool:
-        publishing = pool.submit(_publish_until, stop, endpoint, direct)
-        try:
-            read = [mach.own_address() for _ in range(500)]
-        finally:
-            stop.set()
-        published = publishing.result()
+    published = [0]
+    publishing = _start(_publish_until, stop, endpoint, direct, published)
+    try:
+        reads, wrong = 0, list[dict[str, Any]]()
+        first = seen = -2
+        deadline = time.monotonic() + ANSWER_SECONDS
+        # A whole publication starts after the first read and ends before the last one.
+        while reads < 500 or seen < first + 2:
+            assert time.monotonic() < deadline, "the address was not published again"
+            seen = published[0]
+            address = mach.own_address()
+            reads += 1
+            if first < 0:
+                first = published[0]
+            if address != whole:
+                wrong.append(address)
+    finally:
+        stop.set()
+    publishing.result(ANSWER_SECONDS)
 
-    assert [address for address in read if address != whole] == []
-    assert published > 1  # it was published again while it was read
+    assert wrong == []
 
 
 @needs_sshd
@@ -1256,24 +1158,24 @@ def test_an_add_over_ssh_whose_login_fails_says_what_ssh_said(tmp_path: Path, ss
 @needs_sshd
 def test_a_login_that_outlasts_its_time_is_killed() -> None:
     """The login of an add is given so many seconds, the daemon's answer included, and no more."""
-    with socket.socket() as silent:  # a host that takes the connection and never says a word
-        silent.bind(("127.0.0.1", 0))
+    # The login runs on a daemon thread, and the sockets close with this block: a login that
+    # outlived its time fails the test at the bound and ends with the silent host.
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))  # a host that takes the connection and never says a word
         silent.listen()
+        silent.settimeout(ANSWER_SECONDS)
         port = silent.getsockname()[1]
         address = f"somebody@127.0.0.1:{port}"
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            login = pool.submit(mach._enrol_over_ssh, address, mach.enrol_request(), 2.0)
-            while not _ssh_clients(port):
-                assert not login.done(), "the login ended before its ssh was seen"
-                time.sleep(0.05)
-            with pytest.raises(mach.MachineError) as failed:
-                login.result()
+        login = _start(mach._enrol_over_ssh, address, mach.enrol_request(), 2.0)
+        connection, _ = silent.accept()  # ssh got as far as the host, however late it is seen
+        with connection, pytest.raises(mach.MachineError) as failed:
+            login.result(timeout=ANSWER_SECONDS)
 
     assert str(failed.value) == f"ssh {address} did not answer in time"
     assert _ssh_clients(port) == []
 
 
-# Not covered below: a file that is gone from the inbox by the time ``take_requests`` asks
+# Not covered below: a file that is gone from the inbox by the time ``take_request`` asks
 # how old it is, which the daemon passes over.  The file was listed a moment before, so a
 # login would have to give up and delete its request between the two, and a test cannot
 # place a login there without putting something of its own in the place of the daemon's look.
@@ -1385,6 +1287,7 @@ def test_a_daemon_closes_its_inbox_to_others_and_looks_into_none_that_is_not_its
     _drop(inbox, ODD, request)
     _drop(inbox, GOOD, request, written=time.time() - machine_inbox.STALE_SECONDS - 60)
     time.sleep(2 * MACHINE_INBOX_POLL)  # the daemon looks at least once meanwhile
+    assert machine_inbox.take_request(inbox) is None  # a look of its own, which surely ran
 
     assert sorted(entry.name for entry in inbox.iterdir()) == [f"{ODD}.request", f"{GOOD}.request"]
 
@@ -1403,6 +1306,7 @@ def test_an_inbox_that_was_gone_for_a_while_is_answered_again_once_it_is_back(
     (inbox / f"{ODD}.reply").unlink()
     inbox.rmdir()
     time.sleep(2 * MACHINE_INBOX_POLL)  # the daemon looks at least once meanwhile
+    assert machine_inbox.take_request(inbox) is None  # a look of its own, which surely ran
     inbox.mkdir(mode=0o700)
     _drop(inbox, GOOD, request)
 
@@ -1412,23 +1316,29 @@ def test_an_inbox_that_was_gone_for_a_while_is_answered_again_once_it_is_back(
     assert CANNOT_ANSWER not in _log(b)
 
 
-@pytest.mark.parametrize("later", [True, False], ids=["a later look", "the same look"])
+@pytest.mark.parametrize("later", [True, False], ids=["a later look", "both waiting"])
 def test_a_reply_that_cannot_be_written_costs_no_other_request_its_answer(
     daemon: Daemons, later: bool,
 ) -> None:
     """Where the reply to a request belongs is a directory that is not empty: the daemon logs it.
 
-    The other request is answered all the same, whether the daemon finds it at a later look
-    or takes it at the same one, after the request that it cannot answer.
+    The other request is answered all the same, whether it comes after the daemon failed
+    the first one or waits beside it, to be taken after it.
     """
     b = daemon("b")
     inbox = _inbox(b)
     request = json.dumps(mach.enrol_request()).encode()
-    (inbox / f"{ODD}.reply" / "kept").mkdir(parents=True)
-    _drop(inbox, ODD, request, written=time.time() - 60)  # the older of the two: answered first
+    # Both waiting: they are left in a full inbox put in the place of the empty one at once.
+    filled = inbox if later else inbox.with_name(f"{inbox.name}.filled")
+    filled.mkdir(mode=0o700, exist_ok=True)
+    (filled / f"{ODD}.reply" / "kept").mkdir(parents=True)
+    _drop(filled, ODD, request, written=time.time() - 60)  # the older of the two: answered first
     if later:
         _logged(b, CANNOT_ANSWER)
-    _drop(inbox, GOOD, request)
+    _drop(filled, GOOD, request)
+    if not later:
+        inbox.rmdir()
+        filled.rename(inbox)
 
     [(_, good)] = _replies(inbox, GOOD)
 
@@ -1459,23 +1369,90 @@ def test_an_entry_of_an_older_version_enrols_over_ssh_at_its_first_use(
 def test_a_machine_added_over_ssh_joins_the_mesh_and_answers_for_the_users(
     home: Path, daemon: Daemons, sshd: Sshds,
 ) -> None:
-    """A adds B by password and C over ssh: C dials B, B dials C, and C refuses A's owner.
+    """A adds B by password and C over ssh: C dials B, B dials C, and C lets in nobody else.
 
-    B and C are machines of one account: the list of a machine has, for its owner, the
-    machines that let that owner sign in.
+    The three are machines of one account.  Its list has, for its owner, the machines that
+    let that owner sign in.
     """
-    sign_in(home, relay=RELAY, name="a", email=OWNER_A)
+    sign_in(home, relay=RELAY, name="a", email=OWNER_C)
     b, c = daemon("b", owner=OWNER_C), daemon("c", owner=OWNER_C, one_user=True)
-    mach.add_and_introduce("b", b.url, PASSWORD)
+    mach.add_and_introduce("b", b.url, PASSWORD, owner=users.owner())
 
     added = mach.add_and_introduce(
-        "c", sshd(c.home).login, users=users.machine_users(), owner=users.owner(),
+        "c", sshd(c.home).login, users=[*users.machine_users(), OWNER_A], owner=users.owner(),
     )
 
     assert (added.introduced, added.queued) == (["b"], [])
     assert (added.users, added.refused) == ([], [f"{OWNER_A}: {users.ONE_USER}"])
-    assert _machines_at("c")["b"] == (b.url, "reachable")
-    assert _machines_at("b")["c"] == (c.url, "reachable")
+    assert _machines_at("c", OWNER_C)["b"] == (b.url, "reachable")
+    assert _machines_at("b", OWNER_C)["c"] == (c.url, "reachable")
+
+
+def test_a_machine_of_another_owner_and_a_new_machine_reach_each_other(
+    home: Path, daemon: Daemons,
+) -> None:
+    """A is the machine of one owner, B, C and D are another's: each add links them both ways.
+
+    An introduction is the business of the daemon that sends it, as a removal is, and no
+    user's: B registers C on the word of A, which B registered, whoever owns A.  C has known B
+    since its enrolment.  A card that waited while B was down is told at A's first request on
+    a new socket to B, whoever it is for: here a guest's, which B refuses.
+    """
+    sign_in(home, relay=RELAY, name="a", email=OWNER_A)
+    b, c = daemon("b", owner=OWNER_C), daemon("c", owner=OWNER_C)
+    mach.add_and_introduce("b", b.url, PASSWORD, owner=users.owner())
+
+    added = mach.add_and_introduce("c", c.url, PASSWORD, owner=users.owner())
+
+    assert (added.introduced, added.queued) == (["b"], [])
+    assert mach.queued_introductions() == {}
+    assert _machines_at("b", OWNER_C)["c"] == (c.url, "reachable")
+    assert _machines_at("c", OWNER_C)["b"] == (b.url, "reachable")
+
+    b.stop()
+    d = daemon("d", owner=OWNER_C)
+    later = mach.add_and_introduce("d", d.url, PASSWORD, owner=users.owner())
+    assert (later.introduced, later.queued) == (["c"], ["b"])
+    daemon("b", owner=OWNER_C, port=b.port)  # B is back: the same home, where it listened
+    guests = {"type": "ping", "user": GUEST, "isOwner": False}
+    assert _ask("b", guests, "pong", errors=True)["error"]
+    assert mach.queued_introductions() == {}
+    assert _machines_at("b", OWNER_C)["d"] == (d.url, "reachable")
+    assert _machines_at("d", OWNER_C)["b"] == (b.url, "reachable")
+
+
+@pytest.mark.parametrize("busy", ["the registry", "the file of host names"])
+def test_a_card_taken_while_the_registry_is_busy_is_told_again_harmlessly(
+    busy: str, home: Path, daemon: Daemons, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B takes the card of C while A cannot write its registry: the card stays in A's file.
+
+    A is the machine of one owner, B and C are another's.  The registry is taken from the
+    moment the add registered C, as in
+    ``test_a_registry_that_is_busy_once_the_machine_is_registered_fails_no_add``: the card
+    that B took cannot leave B's queue in the file.  A's next handshake with B, once the
+    registry is free, tells it once more, which changes nothing at B, and takes it off the
+    file.
+    """
+    monkeypatch.setattr(mach, "HOSTS_LOCK_TIMEOUT", 0.2)
+    hosts = (mach.machine_home() / mach.HOSTS_FILE).with_suffix(".lock")
+    sign_in(home, relay=RELAY, name="a", email=OWNER_A)
+    b, c = daemon("b", owner=OWNER_C), daemon("c", owner=OWNER_C)
+    known = mach.add_and_introduce("b", b.url, PASSWORD, owner=users.owner()).machine
+    owners = {"type": "ping", "user": OWNER_A, "isOwner": True}  # A's owner is nobody at B
+    with Pause(mach.machine_status.__code__, _dial_of_c) as held:
+        add = _start(partial(mach.add_and_introduce, "c", c.url, PASSWORD, owner=users.owner()))
+        assert held.paused.wait(ANSWER_SECONDS), "C was not registered"
+        with mach.registry_lock() if busy == "the registry" else exclusive_file_lock(hosts):
+            held.release()
+            added = add.result(2 * mach.REGISTRY_LOCK_TIMEOUT)
+            assert (added.introduced, added.queued) == (["b"], [])
+    assert mach.queued_introductions() == {known.key: [mach.card_of(added.machine)]}
+    assert _machines_at("b", OWNER_C)["c"] == (c.url, "reachable")
+    mach.close_links()  # A's next request to B is on a socket that A has yet to open
+    assert _ask("b", owners, "pong", errors=True)["error"]
+    registry = json.loads((home / mach.MACHINES_FILE).read_text(encoding="utf-8"))
+    assert "introductions" not in registry
 
 
 @needs_sshd

@@ -41,7 +41,7 @@ Usage (from the repo root, with the benchmark daemon running)::
 from __future__ import annotations
 
 import asyncio
-import json
+import contextlib
 import shlex
 import threading
 from pathlib import Path
@@ -59,7 +59,12 @@ from harbor.models.agent.context import AgentContext  # type: ignore[import-unty
 from kiss.agents.sorcar.exec_bridge import BRIDGE_PREFIX
 from kiss.benchmarks.terminal_bench.daemon import DEFAULT_HOME, ENDPOINT_FILE
 from kiss.benchmarks.terminal_bench.exec_bridge_server import ExecBridgeServer
-from kiss.benchmarks.terminal_bench.trial import run_trial
+from kiss.benchmarks.terminal_bench.trial import (
+    in_trial_thread,
+    record_metrics,
+    run_trial,
+    stopped_metrics,
+)
 
 AGENT_VERSION = "2026.11.04"
 
@@ -71,6 +76,8 @@ OTHER_FAMILY = "other"
 NO_REVIEW = "none"
 #: Seconds between two looks at the exec bridge's ``lost`` state while a trial runs.
 LOST_POLL_S = 5.0
+#: Seconds the ``docker ps`` lookup of :func:`main_container` may take.
+DOCKER_PS_TIMEOUT_S = 30
 
 
 class EnvironmentLostError(RuntimeError):
@@ -104,7 +111,7 @@ class SeaOptions(AgentOptions):
     #: models); ``""`` sends the level of the model's catalog entry (``high``
     #: for a bare base name such as ``claude-opus-5-5``, the suffix level
     #: for a ``-{level}`` alias, nothing for a model without one).
-    reasoning_effort: str = ""
+    reasoning_effort: str | None = ""
 
 
 class SeaHarborAgent(BaseAgent):
@@ -114,7 +121,7 @@ class SeaHarborAgent(BaseAgent):
     #: Task-supplied Agent Skills and MCP servers are listed in the instruction
     #: (:func:`skills_note`, :func:`mcp_note`), which is what Harbor's capability
     #: definitions ask for ("discoverable through its native configuration or prompt").
-    capabilities = AgentCapabilities(skills=True, mcp_servers=True)
+    capabilities = AgentCapabilities(skills=True, mcp_servers=True, reasoning_effort=True)
 
     @staticmethod
     def name() -> str:
@@ -158,8 +165,8 @@ class SeaHarborAgent(BaseAgent):
             # Every exit after the bridge started (a failed setup exec, Harbor's
             # cancellation, the normal end) stops its server thread.
             if bridge is not None:
-                await asyncio.to_thread(bridge.close)
-        self.record(context, metrics)
+                await in_trial_thread(bridge.close)
+        record_metrics(context, Path(self.logs_dir), metrics)
 
     async def run_sea(
         self,
@@ -203,10 +210,10 @@ class SeaHarborAgent(BaseAgent):
                              if options.reasoning_effort else None),
         }
         cancel = threading.Event()
-        job = asyncio.ensure_future(asyncio.to_thread(
+        job = in_trial_thread(
             run_trial, Path(self.logs_dir), config,
             Path(options.home).expanduser() / ENDPOINT_FILE, cancel,
-        ))
+        )
         try:
             # ``asyncio.wait`` never cancels the job, so Harbor's cancellation
             # of this coroutine leaves the trial thread to the handler below.
@@ -214,41 +221,25 @@ class SeaHarborAgent(BaseAgent):
             while not job.done():
                 await asyncio.wait({job}, timeout=LOST_POLL_S)
                 if bridge is not None and bridge.lost and not lost:
-                    if await bridge.confirm_lost():
-                        lost = bridge.lost
+                    lost = await bridge.confirm_lost()
+                    if lost:
                         cancel.set()  # the stopped job ends the loop
-            metrics = job.result()
+            metrics: dict[str, Any] = job.result()
             # A sandbox lost just before the task finished on its own is
             # confirmed too: its result could not be verified anyway, and an
             # error is what the job re-runs.
-            if bridge is not None and bridge.lost and not lost and await bridge.confirm_lost():
-                lost = bridge.lost
+            if bridge is not None and bridge.lost and not lost:
+                lost = await bridge.confirm_lost()
             if lost:
-                self.record(context, metrics)
+                record_metrics(context, Path(self.logs_dir), metrics)
                 raise EnvironmentLostError(lost)
             return metrics
         except asyncio.CancelledError:
             # Harbor's agent timeout: stop the daemon task and wait for the client
             # to confirm it (bounded by its stop grace), so the spend so far is
             # recorded before Harbor moves on to the verifier.
-            cancel.set()
-            self.record(context, await asyncio.shield(job))
+            record_metrics(context, Path(self.logs_dir), await stopped_metrics(job, cancel))
             raise
-
-    def record(self, context: AgentContext, metrics: dict[str, Any]) -> None:
-        """Report the trial's spend to Harbor and write ``result.json`` next to the SEA.
-
-        Only the cost is reported as a figure: the daemon's token count is a
-        total, which Harbor's input/output token fields do not represent, so it
-        stays in the metadata.
-
-        Args:
-            context: Harbor's agent context of the trial.
-            metrics: The :func:`run_trial` metrics.
-        """
-        context.cost_usd = metrics["cost_usd"]
-        context.metadata = metrics
-        (Path(self.logs_dir) / "result.json").write_text(json.dumps(metrics, indent=1, default=str))
 
 
 async def main_container(environment: BaseEnvironment) -> str:
@@ -262,6 +253,10 @@ async def main_container(environment: BaseEnvironment) -> str:
 
     Args:
         environment: Harbor's running environment.
+
+    Raises:
+        TimeoutError: ``docker ps`` hung for :data:`DOCKER_PS_TIMEOUT_S`; like a
+            cancellation, it kills the lookup first.
     """
     project = _sanitize_docker_compose_project_name(environment.session_id)
     proc = await asyncio.create_subprocess_exec(
@@ -270,7 +265,17 @@ async def main_container(environment: BaseEnvironment) -> str:
         "--filter", "label=com.docker.compose.service=main",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
-    out, _ = await proc.communicate()
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), DOCKER_PS_TIMEOUT_S)
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        # reaped before the error goes on, through any further cancellation
+        reaped = asyncio.ensure_future(proc.wait())
+        while not reaped.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(reaped)
+        raise
     ids = out.decode().split()
     if len(ids) == 1:
         return ids[0]
@@ -293,7 +298,8 @@ def mcp_note(servers: list[Any]) -> str:
         return ""
     lines = []
     for server in servers:
-        endpoint = server.url or " ".join([server.command or "", *server.args]).strip()
+        argv = [server.command, *server.args] if server.command else list(server.args)
+        endpoint = server.url or shlex.join(argv)
         lines.append(f"- {server.name} (transport {server.transport}): {endpoint}")
     return ("\n\nMCP servers provided by the task, reachable from this container (no MCP "
             "client is built into your tools; use a client library or HTTP from the "
@@ -318,7 +324,7 @@ async def skills_note(environment: BaseEnvironment, skills_dir: str | None) -> s
         f"find {shlex.quote(skills_dir)} -mindepth 2 -maxdepth 2 -name SKILL.md -type f | sort",
         timeout_sec=10,
     )
-    paths = (found.stdout or "").split()
+    paths = (found.stdout or "").splitlines()
     if found.return_code != 0 or not paths:
         return ""
     return ("\n\nAgent skills are available in this environment; read the SKILL.md of a "

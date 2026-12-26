@@ -9,7 +9,7 @@
 // ($KISS_HOME/TIPS_DISABLED) and reaches a browser through the `tipsData`
 // event the daemon answers every `ready` with.  For an opted-out user
 // server/tips.py `tips_data` sends `{tips, show: false, optOut: true,
-// version}` (pinned by tests/server/test_tips_opt_out_bootstrap_wave2.py).
+// version}` (pinned by tests/server/test_ready_bootstrap_events.py).
 // main.js hands the event to tips.js.  On a browser that never stored the
 // choice itself the tips window must stay closed and, opened from the
 // Tips button, show the box ticked; an event without the opt-out (or

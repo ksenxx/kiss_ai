@@ -34,6 +34,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -74,29 +75,44 @@ def test_stop_right_after_writer_start_joins_writer_before_stdin_closes() -> Non
     stdin_closed_at_write: list[bool] = []
 
     def writer_profile(frame: Any, event: str, arg: Any) -> None:
-        if event == "c_call" and arg is os.write and not ready.is_set():
+        writer = threading.current_thread()
+        if (
+            event == "c_call"
+            and arg is os.write
+            and writer.name == "cli-stdin-write"
+            and not ready.is_set()
+        ):
+            writers.append(writer)  # published before ready, so the releaser always sees it
             ready.set()
             assert release.wait(30)
             stdin_closed_at_write.append(stdin.closed)
 
+    stopped: list[bool] = []
+
     def caller_trace(frame: Any, event: str, arg: Any) -> Any:
         if event == "line" and frame.f_code is _CLIProcess.send_prompt.__code__:
             writer = frame.f_locals.get("writer")
-            if writer is not None and writer.ident is not None and not writers:
-                writers.append(writer)
+            if writer is not None and writer.ident is not None and not stopped:
+                stopped.append(True)
                 assert ready.wait(10)
                 raise KeyboardInterrupt("Stop right after writer.start()")
         return caller_trace
 
     def release_writer_when_close_cannot_race() -> None:
-        assert ready.wait(30)
-        while not closed.wait(0.005):
-            if _is_joining(main_ident, writers[0]):
-                break
-        release.set()
+        try:
+            if not ready.wait(30):
+                return
+            deadline = time.monotonic() + 30
+            while not closed.wait(0.005) and time.monotonic() < deadline:
+                if _is_joining(main_ident, writers[0]):
+                    break
+        finally:
+            release.set()
 
-    releaser = threading.Thread(target=release_writer_when_close_cannot_race)
+    releaser = threading.Thread(target=release_writer_when_close_cannot_race, daemon=True)
     releaser.start()
+    previous_trace = sys.gettrace()
+    previous_profile = threading.getprofile()
     threading.setprofile(writer_profile)
     sys.settrace(caller_trace)
     try:
@@ -105,8 +121,8 @@ def test_stop_right_after_writer_start_joins_writer_before_stdin_closes() -> Non
                 proc.send_prompt("R1_PROMPT_BYTES")
         writer_alive_after_close = writers[0].is_alive()
     finally:
-        sys.settrace(None)
-        threading.setprofile(None)
+        sys.settrace(previous_trace)
+        threading.setprofile(previous_profile)
         closed.set()
         release.set()
         releaser.join(30)

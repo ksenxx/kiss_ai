@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""``MatrixChannelBackend.recent_messages`` reads the rooms' history and changes nothing.
+"""Matrix room history, the chat's room list and its single-request sends.
 
 Every request goes through the real nio ``AsyncClient`` the backend builds, against a
 local homeserver stand-in.
@@ -43,6 +43,9 @@ _BOB = "@bob:example.org"
 _DEV = "!dev:example.org"
 _DM = "!dm:example.org"
 _OPS = "!ops:example.org"
+_GROUP = "!group:example.org"
+_DIRECT = f"/user/{_ME}/account_data/m.direct"
+_SEND = f"/rooms/{_DEV}/send/m.room.message"
 _NOW = 1796700000.0
 _SINCE = _NOW - 3 * 86400
 _REACTION = {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$10", "key": "+1"}}
@@ -73,13 +76,13 @@ def _message(age: float, sender: str, where: str, text: str, mine: bool = False)
 
 
 class _Homeserver(RecordingServer):
-    """Homeserver stand-in answering ``GET`` requests from two tables.
+    """Homeserver stand-in answering Matrix reads and sends from two tables.
 
     ``answers`` maps a client-server path (unquoted, without the
     ``/_matrix/client/v3`` prefix) to its JSON answer, of which a history
     is cut to the ``limit`` newest events asked for, and ``refused`` holds
-    the paths answered 403 ``M_FORBIDDEN``; any other request, and every
-    request that is not a ``GET``, is answered 404 ``M_NOT_FOUND``.
+    the paths answered 403 ``M_FORBIDDEN``. A ``PUT`` to send a message is
+    looked up without its transaction id. Other requests get 404 ``M_NOT_FOUND``.
     """
 
     def __init__(self, address: tuple[str, int], handler: type) -> None:
@@ -108,7 +111,9 @@ class _Handler(RecordingHandler):
         """Record the request; answer the path's refusal, its answer or 404."""
         entry = self.record_request(self._read_body())
         path = unquote(entry["path"]).removeprefix(_V3)
-        answer = self.server.answers.get(path) if self.command == "GET" else None
+        if self.command == "PUT" and "/send/m.room.message/" in path:
+            path = path.rsplit("/", 1)[0]
+        answer = self.server.answers.get(path) if self.command in ("GET", "PUT") else None
         if path in self.server.refused:
             self._json(403, {"errcode": "M_FORBIDDEN", "error": "refused"})
         elif answer is None:
@@ -272,6 +277,7 @@ def test_read_moves_no_sync_token_and_changes_no_file(
     """Between two polls of the gateway the read makes no sync and leaves every file as it was."""
     homeserver.serve_rooms({_DEV: [_text(_ANN, 10, "ping")]})
     homeserver.answers["/sync"] = {"next_batch": "s2"}
+    homeserver.answers[f"/rooms/{_DEV}/state/m.room.name"] = {"name": "Dev"}
     _config.save({"homeserver_url": homeserver.base_url, "access_token": "tok", "user_id": _ME})
     state_path = derive_state_path(MatrixAgent, "Matrix", "default", _DEV)
     backend = MatrixAgent()._backend
@@ -281,6 +287,8 @@ def test_read_moves_no_sync_token_and_changes_no_file(
         before = _files(isolated_kiss_home)
         assert {_config.path, state_path} <= before.keys()
         assert [message["text"] for message in backend.recent_messages(_SINCE, 25)] == ["ping"]
+        assert [room["id"] for room in backend.chat_conversations(10)] == [_DEV]
+        assert [message["text"] for message in backend.chat_messages(_DEV, 25)] == ["ping"]
         assert _files(isolated_kiss_home) == before
         assert (cursor, backend._next_batch, backend._client.next_batch) == ("s2", "s2", "s2")
         backend.poll_messages(_DEV, cursor)
@@ -289,3 +297,141 @@ def test_read_moves_no_sync_token_and_changes_no_file(
     syncs = [r["query"].get("since") for r in homeserver.requests if r["path"].endswith("/sync")]
     assert syncs == [None, ["s2"]]
     assert {request["method"] for request in homeserver.requests} == {"GET"}
+
+
+@pytest.fixture
+def chat(homeserver: _Homeserver) -> Iterator[MatrixChannelBackend]:
+    """A signed-in agent, not yet connected, whose token has no stored user id."""
+    homeserver.serve_rooms({_DEV: []})
+    _config.save({"homeserver_url": homeserver.base_url, "access_token": "tok"})
+    agent = MatrixAgent()
+    assert agent._is_authenticated()
+    try:
+        yield agent._backend
+    finally:
+        agent._backend.disconnect()
+
+
+def test_chat_conversations(homeserver: _Homeserver, chat: MatrixChannelBackend) -> None:
+    """Name direct, group and channel rooms and take the most recently active, not first joined."""
+    homeserver.serve_rooms(
+        {
+            _OPS: [],
+            _DEV: [_text(_ME, 60, "ready")],
+            _DM: [_text(_ANN, 7.25, "hi")],
+            _GROUP: [_text(_BOB, 10, "lunch?")],
+        }
+    )
+    homeserver.answers[_DIRECT] = {_ANN: [_DM, "!left:example.org"]}
+    homeserver.answers[f"/rooms/{_DM}/state/m.room.member/{_ANN}"] = {"displayname": "Ann Lee"}
+    homeserver.answers[f"/rooms/{_GROUP}/joined_members"] = {
+        "joined": {_ME: {}, _BOB: {}, _ANN: {"display_name": "Ann"}}
+    }
+    homeserver.answers[f"/rooms/{_DEV}/state/m.room.name"] = {"name": "Dev"}
+    homeserver.answers[f"/rooms/{_OPS}/state/m.room.canonical_alias"] = {
+        "alias": "#ops:example.org"
+    }
+    rooms = chat.chat_conversations(10)
+    assert [(r["id"], r["name"], r["kind"], r["time"]) for r in rooms] == [
+        (_DM, "Ann Lee", "direct", _NOW - 7.25),
+        (_GROUP, f"{_BOB}, Ann", "group", _NOW - 10),
+        (_DEV, "Dev", "channel", _NOW - 60),
+        (_OPS, "#ops:example.org", "channel", 0.0),
+    ]
+    assert {r["where"] for r in rooms} == {"example.org"}
+    assert chat.chat_conversations(2) == rooms[:2]
+    assert homeserver.seen().count("/account/whoami") == 1
+    requests = {(r["method"], r["authorization"]) for r in homeserver.requests}
+    assert requests == {("GET", "Bearer tok")}
+
+
+def test_chat_without_direct_map(homeserver: _Homeserver, chat: MatrixChannelBackend) -> None:
+    """A missing m.direct account record is normal; an unnamed pair is still a direct chat."""
+    homeserver.answers[f"/rooms/{_DEV}/joined_members"] = {"joined": {_ME: {}, _BOB: {}}}
+    assert chat.chat_conversations(1) == [
+        {"id": _DEV, "name": _BOB, "kind": "direct", "where": "example.org", "time": 0.0}
+    ]
+
+
+def test_chat_messages(homeserver: _Homeserver, chat: MatrixChannelBackend) -> None:
+    """Return the last text messages in reading order and look up each sender just once."""
+    homeserver.serve_rooms(
+        {
+            _DEV: [
+                _text(_ME, 10.5, "yes"),
+                _event(_ANN, 15, _REACTION, "m.reaction"),
+                _text(_ANN, 20, "ready?"),
+                _text(_ANN, 30, " "),
+                _text(_ANN, 40, "hi", "m.notice"),
+                _text(_ME, 50, "too old"),
+            ]
+        }
+    )
+    member = f"/rooms/{_DEV}/state/m.room.member/{_ANN}"
+    homeserver.answers[member] = {"displayname": "Ann"}
+    assert chat.chat_messages(_DEV, 3) == [
+        {"id": "$40", "time": _NOW - 40, "sender": "Ann", "text": "hi", "mine": False},
+        {"id": "$20", "time": _NOW - 20, "sender": "Ann", "text": "ready?", "mine": False},
+        {"id": "$10.5", "time": _NOW - 10.5, "sender": _ME, "text": "yes", "mine": True},
+    ]
+    assert homeserver.seen().count(member) == 1
+    history = [r["query"] for r in homeserver.requests if r["path"].endswith("/messages")]
+    assert history == [{"dir": ["b"], "limit": [str(_RECENT_ROOM_EVENTS)]}]
+
+
+def test_chat_send(homeserver: _Homeserver, chat: MatrixChannelBackend) -> None:
+    """A send writes one text event; Matrix acknowledges the id but supplies no timestamp."""
+    homeserver.answers[_SEND] = {"event_id": "$sent"}
+    homeserver.answers[f"/rooms/{_DEV}/state/m.room.member/{_ME}"] = {"displayname": "Lee"}
+    text = "Can we ship?\nThanks!"
+    assert chat.chat_send(_DEV, text) == {
+        "id": "$sent",
+        "time": 0.0,
+        "sender": "Lee",
+        "text": text,
+        "mine": True,
+    }
+    (write,) = [r for r in homeserver.requests if r["method"] != "GET"]
+    assert (write["method"], write["authorization"]) == ("PUT", "Bearer tok")
+    path, transaction = unquote(write["path"]).rsplit("/", 1)
+    assert path == _V3 + _SEND and transaction
+    assert write["body"] == {"msgtype": "m.text", "body": text}
+
+
+def test_chat_never_sends_plaintext_to_encrypted_rooms(
+    homeserver: _Homeserver, chat: MatrixChannelBackend
+) -> None:
+    """An access token alone cannot decrypt or safely post in an encrypted room."""
+    homeserver.answers[f"/rooms/{_DEV}/state/m.room.encryption"] = {
+        "algorithm": "m.megolm.v1.aes-sha2"
+    }
+    assert chat.chat_conversations(1) == []
+    with pytest.raises(RuntimeError, match="encrypted"):
+        chat.chat_send(_DEV, "private")
+    assert {r["method"] for r in homeserver.requests} == {"GET"}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/joined_rooms",
+        _DIRECT,
+        f"/rooms/{_DEV}/joined_members",
+        f"/rooms/{_DEV}/state/m.room.encryption",
+    ],
+)
+def test_chat_list_refused(homeserver: _Homeserver, chat: MatrixChannelBackend, path: str) -> None:
+    """A refusal must not be taken for an empty account or a missing optional state event."""
+    homeserver.refused.add(path)
+    with pytest.raises(RuntimeError, match="M_FORBIDDEN refused"):
+        chat.chat_conversations(5)
+
+
+def test_chat_history_and_send_refused(homeserver: _Homeserver, chat: MatrixChannelBackend) -> None:
+    """Refusals of room history and sending reach the caller; a rejected send is not retried."""
+    homeserver.refused.update({f"/rooms/{_DEV}/messages", _SEND})
+    with pytest.raises(RuntimeError, match=f"history of {_DEV} failed: M_FORBIDDEN refused"):
+        chat.chat_messages(_DEV, 5)
+    with pytest.raises(RuntimeError, match=f"send to {_DEV} failed: M_FORBIDDEN refused"):
+        chat.chat_send(_DEV, "no")
+    assert len(homeserver.paths("PUT")) == 1

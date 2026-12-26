@@ -7,7 +7,9 @@
 const assert = require('assert');
 const {test} = require('node:test');
 
-const {createSorcarApi, SORCAR_API_COMMANDS} = require('../media/api.js');
+const {loadSorcarApi} = require('./sorcarApi_helpers.js');
+
+const {createSorcarApi, SORCAR_API_COMMANDS} = loadSorcarApi();
 const {makePage} = require('./simplify2_harness.js');
 
 test('every api.js method posts its catalog command', () => {

@@ -30,6 +30,7 @@ place where a drop moves nothing, is tested in jsdom:
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import re
 import time
@@ -38,7 +39,7 @@ import pytest
 from playwright.sync_api import CDPSession, Locator, Page, expect
 
 from kiss.agents.sorcar import persistence
-from kiss.tests.webapp.test_history_filter_menu import _after_frames
+from kiss.tests.webapp.test_history_filter_menu import _after_frames, _after_page_timers
 from kiss.tests.webapp.test_history_panel_tints import _var_color
 from kiss.tests.webapp.test_history_pinned import (
     _DAY,
@@ -68,6 +69,12 @@ def _panel(page: Page, project_id: str) -> Locator:
     return page.locator(f'#history-list .history-project[data-project-id="{project_id}"]')
 
 
+# Whether no row of the Chats list is on its way: what still runs there
+# is the stylesheet's (the mark of a running task).
+_LIST_AT_REST_JS = """() => document.querySelector('#history-list')
+  .getAnimations({subtree: true}).every(run => run.animationName || run.transitionProperty)"""
+
+
 def _centre(locator: Locator) -> tuple[float, float]:
     """The middle of *locator*, which is on screen.
 
@@ -76,11 +83,14 @@ def _centre(locator: Locator) -> tuple[float, float]:
     move, those of every unfolded project, which the page asks for
     again -- and an element the list has replaced in between has no
     box: the one that took its place, in the same spot, is measured.
+    The rows of a list built anew glide to their places
+    (``settleHistoryRows`` of main.js): the box is read where they rest.
     """
     deadline = time.monotonic() + _TIMEOUT / 1000
     while True:
         left_ms = (deadline - time.monotonic()) * 1000
         assert left_ms > 0, locator
+        locator.page.wait_for_function(_LIST_AT_REST_JS, timeout=left_ms)
         box = locator.bounding_box(timeout=left_ms)
         assert time.monotonic() < deadline, locator
         if box is not None:
@@ -137,11 +147,13 @@ def test_a_chat_is_dragged_into_a_project_and_out_of_it(browser, harness) -> Non
     chat_a = _seed("alpha one", "", today)
     chat_b = _seed("beta one", "", today - 600)
     persistence._set_chat_project(chat_b, paper)
-    context, page = _open(browser, harness, **_DESKTOP)
-    watching_context, watching = _open(browser, harness, **_DESKTOP)
-    errors: list[object] = []
-    page.on("pageerror", functools.partial(errors.append))
-    try:
+    with contextlib.ExitStack() as windows:
+        context, page = _open(browser, harness, **_DESKTOP)
+        windows.callback(context.close)
+        watching_context, watching = _open(browser, harness, **_DESKTOP)
+        windows.callback(watching_context.close)
+        errors: list[object] = []
+        page.on("pageerror", functools.partial(errors.append))
         alpha = "chat:alpha one (Pin chat)"
         loose = ["sep:Today", alpha]
         folded = ["sep:Projects", "project:Paper (Pin project)", "project:Site (Pin project)"]
@@ -204,21 +216,20 @@ def test_a_chat_is_dragged_into_a_project_and_out_of_it(browser, harness) -> Non
             re.compile(r"\bhistory-active-chat\b")
         )
 
-        # The chat on screen and its project carry the selected row's
-        # fill, the project whether its panel is folded or not; another
-        # project has none.
+        # The chat on screen carries the brand's wash behind its bar,
+        # and its project the selected row's fill, whether its panel is
+        # folded or not; another project has none.
         _header(page, chat_b).locator(".history-chat-title").click()
         selected = _var_color(page, "--selected")
-        for filled in (_header(page, chat_b), _project(page, paper)):
-            expect(filled).to_have_css("background-color", selected)
+        expect(_header(page, chat_b)).to_have_css(
+            "background-image", re.compile(r"^linear-gradient\(.*, linear-gradient\(")
+        )
+        expect(_project(page, paper)).to_have_css("background-color", selected)
         expect(_project(page, site)).not_to_have_css("background-color", selected)
         _project(page, paper).locator(_FOLD).click()
         expect(_panel(page, paper)).to_have_class(re.compile(r"\bcollapsed\b"))
         expect(_project(page, paper)).to_have_css("background-color", selected)
         assert not errors, errors
-    finally:
-        watching_context.close()
-        context.close()
 
 
 def test_the_menu_of_a_chat_moves_it_on_a_phone(browser, harness) -> None:
@@ -388,7 +399,7 @@ def test_a_finger_held_on_a_chat_drags_it_on_a_phone(browser, harness) -> None:
         for step in range(1, 6):
             _touch(session, "touchMove", x, y - 12 * step)
         page.wait_for_function(f"({scrolled})() > 0")
-        page.wait_for_timeout(700)
+        _after_page_timers(page, 700)
         expect(ghost).to_have_count(0)
         _touch(session, "touchEnd", x, y - 60)
         page.evaluate(to_top)

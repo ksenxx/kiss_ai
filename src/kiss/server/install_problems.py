@@ -27,6 +27,7 @@ from typing import Any
 
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.config import machine_home
+from kiss.core.utils import read_bytes_waiting_for_writer
 
 PROBLEMS_FILE = ".install-problems"
 """Basename, under ``$KISS_HOME``, of the file ``install.sh`` writes."""
@@ -63,7 +64,8 @@ def install_problems(since: float = 0.0) -> list[str]:
 
     Empty when no install failed, when the last failed install is older
     than :data:`NOTICE_DAYS` or was recorded before *since*, or when the
-    file cannot be read.
+    file cannot be read.  Only a regular file is read: a named pipe at
+    its path has no writer, and a plain ``open`` of it never returns.
 
     Args:
         since: As for :func:`marker_is_fresh`.
@@ -72,9 +74,10 @@ def install_problems(since: float = 0.0) -> list[str]:
     if not marker_is_fresh(path, since):
         return []
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw = read_bytes_waiting_for_writer(path, regular_only=True)
     except OSError:
         return []
+    lines = raw.decode("utf-8", errors="replace").splitlines()
     return [line.strip() for line in lines if line.strip()]
 
 

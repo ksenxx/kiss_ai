@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import shlex
 import shutil
 import time
 from collections.abc import Callable
@@ -57,14 +58,19 @@ from kiss.tests.server.test_server_liveness_and_run_refusals import (
     _ServerHarness,
 )
 
-#: A ``pre-commit`` hook that lets a task worktree's own commit pass and
-#: holds the checkout's merge commit until the release file appears (20 s
-#: at most), then rejects it.  ``{started}`` appears once it is waiting.
+#: A ``pre-commit`` hook that lets every commit outside the checkout
+#: pass (a hook runs at the top of the tree it commits, and only the
+#: checkout has a ``.git`` directory: a worktree's is a file), the task
+#: worktree's own among them, and holds the checkout's merge commit until the release file
+#: appears, then rejects it.  ``{started}`` appears once it is waiting;
+#: ``{expired}`` appears if two minutes, longer than every wait of the
+#: test, passed with no release.
 _BLOCK_THEN_REJECT_MERGE = """#!/bin/sh
-case "$PWD" in */.kiss-worktrees/*) exit 0 ;; esac
-touch "{started}"
+[ -d .git ] || exit 0
+touch {started}
 i=0
-while [ ! -f "{release}" ] && [ $i -lt 400 ]; do
+while [ ! -f {release} ]; do
+  if [ $i -ge 2400 ]; then touch {expired}; exit 1; fi
   sleep 0.05
   i=$((i+1))
 done
@@ -570,12 +576,18 @@ class TestFileLinkResolution(_ServerHarness):
         tools.Read(str(report))
         self.assertIn("Successfully wrote", tools.Write(str(report), "NEW\n"))
         present = self.server._agent_server._present_pending_worktree
-        self.assertTrue(await asyncio.to_thread(present, tab, discard_if_empty=False))
-        started, release = (Path(self.tmpdir) / name for name in ("started", "release"))
+        self.assertTrue(await asyncio.to_thread(present, tab))
+        started, release, expired = (
+            Path(self.tmpdir) / name for name in ("started", "release", "expired")
+        )
         hook = self.work_dir / ".git" / "hooks" / "pre-commit"
         hook.parent.mkdir(exist_ok=True)
         hook.write_text(
-            _BLOCK_THEN_REJECT_MERGE.format(started=started, release=release),
+            _BLOCK_THEN_REJECT_MERGE.format(
+                started=shlex.quote(started.as_posix()),
+                release=shlex.quote(release.as_posix()),
+                expired=shlex.quote(expired.as_posix()),
+            ),
             encoding="utf-8",
             newline="\n",
         )
@@ -594,6 +606,7 @@ class TestFileLinkResolution(_ServerHarness):
         finally:
             release.touch()
         await self._until(lambda: not self._merging(tab))
+        self.assertFalse(expired.exists(), "the hook gave up before the test released it")
         failed = await self._report(reader, writer, str(report), self.work_dir, tab, since=since)
         put_back = [report.read_text(encoding="utf-8"), len(agent.worktrees)]
         put_back_at = report.stat().st_mtime * 1000
@@ -1023,29 +1036,39 @@ class TestFileLinkResolution(_ServerHarness):
         return frames
 
     async def test_path_only_submit_opens_the_worktree_copy(self) -> None:
-        """A path-only submit opens the pending worktree copy -- no run."""
+        """A path-only submit opens the pending worktree copy -- no run.
+
+        Every frame from the submit on is kept: the two replies, the
+        answer to a dispatch fence sent right behind the submit (the
+        connection's commands are handled in order), and half a second
+        more for broadcasts scheduled from another thread.  None of
+        them says the tab runs, and the daemon holds no task of it.
+        """
         wt_tab = "tab-wt-submit"
         wt_dir = self._pending_worktree(wt_tab)
         reader, writer = await self._connect()
 
         await self._submit(writer, "reports/analysis.html", wt_tab)
-        opened = await self._drain_until(
-            reader, lambda m: m.get("type") == "promptOpened", timeout=10.0,
-        )
-        self.assertEqual(opened["tabId"], wt_tab)
-        content = await self._drain_until(
-            reader, lambda m: m.get("type") == "fileContent", timeout=10.0,
-        )
+        await self._send(writer, {"type": "activeTasksQuery"})
+        awaited = {"promptOpened", "fileContent", "activeTasksResponse"}
+        seen: set[object] = set()
+
+        def all_awaited_seen(frame: dict[str, Any]) -> bool:
+            seen.add(frame.get("type"))
+            return awaited <= seen
+
+        frames = await self._collect_frames(reader, all_awaited_seen)
+        frames += await self._collect_frames(reader, lambda m: False, timeout=0.5)
+
+        by_type = {f.get("type"): f for f in frames}
+        self.assertLessEqual(awaited, by_type.keys(), frames)
+        self.assertEqual(by_type["promptOpened"]["tabId"], wt_tab)
+        content = by_type["fileContent"]
         self.assertEqual(
             content["path"],
             str((wt_dir / "reports" / "analysis.html").resolve()),
         )
         self.assertEqual(content["tabId"], wt_tab)
-        # No task started: nothing reports the tab as running.
-        await self._await_dispatch(reader, writer)
-        frames = await self._collect_frames(
-            reader, lambda m: False, timeout=0.5,
-        )
         self.assertFalse(
             [
                 f for f in frames
@@ -1054,6 +1077,7 @@ class TestFileLinkResolution(_ServerHarness):
             ],
             f"a path-only submit must not start a task: {frames}",
         )
+        self.assertIsNone(agent_state.find_by_tab(wt_tab))
 
     async def test_work_dir_directory_does_not_shadow_worktree_file(
         self,
@@ -1077,12 +1101,11 @@ class TestFileLinkResolution(_ServerHarness):
         )
         self.assertEqual(content["content"], "<h1>wt copy</h1>\n")
 
-    async def test_non_path_prompt_still_starts_a_task(self) -> None:
-        """An ordinary prompt runs (and ends at the no-model guard)."""
-        tab_id = "tab-run"
+    async def _assert_submit_starts_a_task(self, prompt: str, tab_id: str) -> None:
+        """Submit *prompt* on *tab_id*: it runs and opens nothing."""
         reader, writer = await self._connect()
 
-        await self._submit(writer, "summarize the repo", tab_id)
+        await self._submit(writer, prompt, tab_id)
         frames = await self._frames_until_idle(reader, tab_id)
 
         self.assertTrue(
@@ -1091,26 +1114,16 @@ class TestFileLinkResolution(_ServerHarness):
                 and f.get("tabId") == tab_id
                 for f in frames
             ),
-            f"a non-path prompt must start a task: {frames}",
+            f"{prompt!r} must start a task: {frames}",
         )
         self.assertFalse([f for f in frames if f.get("type") == "promptOpened"])
         self.assertFalse([f for f in frames if f.get("type") == "fileContent"])
 
+    async def test_non_path_prompt_still_starts_a_task(self) -> None:
+        """An ordinary prompt runs (and ends at the no-model guard)."""
+        await self._assert_submit_starts_a_task("summarize the repo", "tab-run")
+
     async def test_directory_prompt_still_starts_a_task(self) -> None:
         """The shortcut is for regular files: a directory name is a task."""
-        tab_id = "tab-dir-run"
         (self.work_dir / "reports").mkdir()
-        reader, writer = await self._connect()
-
-        await self._submit(writer, "reports", tab_id)
-        frames = await self._frames_until_idle(reader, tab_id)
-
-        self.assertTrue(
-            any(
-                f.get("type") == "status" and f.get("running") is True
-                and f.get("tabId") == tab_id
-                for f in frames
-            ),
-            f"a directory-path prompt must start a task: {frames}",
-        )
-        self.assertFalse([f for f in frames if f.get("type") == "promptOpened"])
+        await self._assert_submit_starts_a_task("reports", "tab-dir-run")

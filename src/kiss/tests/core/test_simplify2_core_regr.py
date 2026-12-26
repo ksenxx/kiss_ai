@@ -30,17 +30,6 @@ import pytest
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.codex_model import CodexModel
-from kiss.tests.core.models.test_simplify2_core_regr import (  # noqa: F401
-    CLI_MODEL_CLASSES,
-    make_cli,
-)
-
-
-def test_cli_models_get_embedding_raises() -> None:
-    for cls in CLI_MODEL_CLASSES:
-        m = make_cli(cls)
-        with pytest.raises(KISSError, match="does not support embeddings"):
-            m.get_embedding("text")
 
 
 def test_cli_model_subclasses_keep_transport_error_names() -> None:

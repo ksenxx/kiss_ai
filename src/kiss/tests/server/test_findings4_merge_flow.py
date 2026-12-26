@@ -18,38 +18,34 @@ real on-disk git repos and worktrees — no mocks):
 
 from __future__ import annotations
 
-import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import assert_repo_root, run_git, run_git_checked
+from kiss.tests.server.conftest import init_repo, run_git_checked
 from kiss.tests.server.worktree_helpers import worktree_changed_files
 
 from ._memory_printer import MemoryPrinter
 
 
 def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True, check=True,
-    )
-    assert_repo_root(path)
-    run_git_checked(path, "config", "user.email", "t@t.com")
-    run_git_checked(path, "config", "user.name", "T")
-    (path / "README.md").write_text("# Test\n")
-    run_git_checked(path, "add", ".")
-    run_git_checked(path, "commit", "-m", "initial")
+    """Return *path*, made a repository on ``main`` with one commit."""
+    init_repo(path)
     return path
 
 
-def _setup_wt_tab(
-    server: AgentServer, repo: Path, tab_id: str,
-) -> tuple[Any, ChatSorcarAgent, Path]:
-    """Create a worktree agent and register its tab's agent state."""
+@contextmanager
+def _wt_tab(
+    repo: Path, tab_id: str,
+) -> Iterator[tuple[agent_state.AgentState, ChatSorcarAgent, Path]]:
+    """Yield a worktree agent of *repo* whose tab's agent state is registered.
+
+    On exit the worktree is discarded and that state unregistered, the
+    latter even when the discard raises.
+    """
     wt_agent = ChatSorcarAgent("wt")
     wt_agent._chat_id = tab_id
     wt_work = wt_agent._try_setup_worktree(repo, str(repo))
@@ -61,19 +57,21 @@ def _setup_wt_tab(
         server_owned=True,
     )
     agent_state.register(state)
-    return state, wt_agent, Path(wt_work)
+    try:
+        yield state, wt_agent, Path(wt_work)
+    finally:
+        try:
+            wt_agent.discard()
+        finally:
+            agent_state.unregister(state.task_id, state)
 
 
 def _commit_in_worktree(wt_dir: Path, fname: str, content: str) -> None:
     (wt_dir / fname).write_text(content)
-    add = run_git(wt_dir, "add", ".")
-    assert add.returncode == 0, add.stderr
-    commit = run_git(wt_dir, "commit", "-m", f"agent: add {fname}")
-    assert commit.returncode == 0, commit.stderr
-    status = run_git(wt_dir, "status", "--porcelain")
-    assert status.stdout.strip() == "", (
-        f"worktree not clean after commit: {status.stdout!r}"
-    )
+    run_git_checked(wt_dir, "add", ".")
+    run_git_checked(wt_dir, "commit", "-m", f"agent: add {fname}")
+    status = run_git_checked(wt_dir, "status", "--porcelain")
+    assert status.strip() == "", f"worktree not clean after commit: {status!r}"
 
 
 class TestF420ReplayDoesNotResetActiveReview:
@@ -87,9 +85,8 @@ class TestF420ReplayDoesNotResetActiveReview:
         server = AgentServer(printer=printer)
         server.work_dir = str(repo)
 
-        tab, wt_agent, wt_dir = _setup_wt_tab(server, repo, "wt-420")
-        _commit_in_worktree(wt_dir, "work.txt", "agent work\n")
-        try:
+        with _wt_tab(repo, "wt-420") as (tab, _wt_agent, wt_dir):
+            _commit_in_worktree(wt_dir, "work.txt", "agent work\n")
             tab.is_merging = True
             printer.emitted.clear()
 
@@ -101,10 +98,7 @@ class TestF420ReplayDoesNotResetActiveReview:
                 "review, erasing accepted/rejected hunk resolutions"
             )
             assert "worktree_done" not in replayed_types
-        finally:
             tab.is_merging = False
-            wt_agent.discard()
-            agent_state.agent_states.clear()
 
 
 class TestF421GitFailureNotMistakenForClean:
@@ -117,24 +111,21 @@ class TestF421GitFailureNotMistakenForClean:
         server = AgentServer(printer=MemoryPrinter())
         server.work_dir = str(repo)
 
-        tab, wt_agent, wt_dir = _setup_wt_tab(server, repo, "wt-421")
-        _commit_in_worktree(wt_dir, "committed.txt", "agent work\n")
+        with _wt_tab(repo, "wt-421") as (_tab, _wt_agent, wt_dir):
+            _commit_in_worktree(wt_dir, "committed.txt", "agent work\n")
 
-        # The user renames the original branch while the task runs;
-        # the recorded original branch name no longer resolves.
-        rename = run_git(repo, "branch", "-m", "main", "renamed")
-        assert rename.returncode == 0, rename.stderr
-        try:
-            changed = worktree_changed_files(server, "wt-421")
-            assert "committed.txt" in changed, (
-                "a worktree with COMMITTED task work was reported as "
-                f"clean ({changed!r}); automatic finalization would "
-                "discard the branch and delete the work"
-            )
-        finally:
-            run_git(repo, "branch", "-m", "renamed", "main")
-            wt_agent.discard()
-            agent_state.agent_states.clear()
+            # The user renames the original branch while the task runs;
+            # the recorded original branch name no longer resolves.
+            run_git_checked(repo, "branch", "-m", "main", "renamed")
+            try:
+                changed = worktree_changed_files(server, "wt-421")
+                assert "committed.txt" in changed, (
+                    "a worktree with COMMITTED task work was reported as "
+                    f"clean ({changed!r}); automatic finalization would "
+                    "discard the branch and delete the work"
+                )
+            finally:
+                run_git_checked(repo, "branch", "-m", "renamed", "main")
 
 
 class TestF422CommittedChangesReachWorktreePrompt:
@@ -148,11 +139,10 @@ class TestF422CommittedChangesReachWorktreePrompt:
         server = AgentServer(printer=printer)
         server.work_dir = str(repo)
 
-        tab, wt_agent, wt_dir = _setup_wt_tab(server, repo, "wt-422")
-        # The agent COMMITS its work: the worktree status is clean,
-        # so a "HEAD" diff base sees nothing.
-        _commit_in_worktree(wt_dir, "committed.txt", "agent work\n")
-        try:
+        with _wt_tab(repo, "wt-422") as (tab, wt_agent, wt_dir):
+            # The agent COMMITS its work: the worktree status is clean,
+            # so a "HEAD" diff base sees nothing.
+            _commit_in_worktree(wt_dir, "committed.txt", "agent work\n")
             printer.emitted.clear()
             server._present_pending_worktree("wt-422")
 
@@ -170,8 +160,5 @@ class TestF422CommittedChangesReachWorktreePrompt:
             assert wt_agent._wt_pending, (
                 "presenting must not finalize or discard the branch"
             )
-        finally:
             with server._state_lock:
                 tab.is_merging = False
-            wt_agent.discard()
-            agent_state.agent_states.clear()

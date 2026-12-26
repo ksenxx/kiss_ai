@@ -12,8 +12,13 @@ const path = require('path');
 const projectRoot = path.resolve(__dirname, '..');
 
 const {JSDOM} = require('jsdom');
-const {makeRunner} = require('./ui_antipattern_harness');
-const {stubClipboard} = require('./simplify2_harness');
+const {makeRunner, guardPage} = require('./ui_antipattern_harness');
+const {
+  stubClipboard,
+  settle,
+  recordTimers,
+  fireTimers,
+} = require('./simplify2_harness');
 const {
   panelParts,
   assertTipsInline,
@@ -21,6 +26,9 @@ const {
   THREE_TIPS,
 } = require('./tips_helpers');
 const {test, report} = makeRunner();
+
+// The delay of the "Copied!" / "Failed" label reset (media/panelCopy.js).
+const RESET_MS = 1500;
 
 // A page with tips.js (and its PanelCopy dependency) loaded over
 // `window.__TIPS__ = cfg`.  `withStorage` gives the page an http origin
@@ -42,6 +50,8 @@ function loadTipsDom(
     runScripts: 'outside-only',
     url: withStorage ? 'http://localhost/' : undefined,
   });
+  // An exception a listener throws fails the test (makeRunner).
+  guardPage(dom.window);
   if (seenVersion !== undefined) {
     dom.window.localStorage.setItem('kissTipsSeenVersion', seenVersion);
   }
@@ -161,137 +171,11 @@ function copyButtons(body) {
   return Array.from(body.querySelectorAll('button.tips-copy'));
 }
 
-test('tips region is as wide as its container, at a fixed viewport-capped height', () => {
-  const win = loadTipsDom({tips: THREE_TIPS, show: true});
-  const {root} = panelParts(win);
-  const css = root.querySelector('style').textContent;
-  const panelDecls = css.split('.tips-panel {')[1].split('}')[0];
-  // The height is a fixed pixel size capped by the viewport (`min(Npx,
-  // Mvh)`), never a content-driven or unbounded one: paging to a longer
-  // or shorter tip moves neither the buttons nor the page under the
-  // region.  The exact pixels are the designer's, but both terms must
-  // be positive and the viewport term at most half of it: the region
-  // shares the window with the page it sits in.
-  const m = /(?:^|[^-])height:\s*min\((\d+)px,\s*(\d+)vh\)/.exec(panelDecls);
-  assert.ok(m, 'fixed, viewport-capped region height');
-  const [px, viewport] = [Number(m[1]), Number(m[2])];
-  assert.ok(px > 0, `positive pixel height: ${m[0].trim()}`);
-  assert.ok(
-    viewport > 0 && viewport <= 50,
-    `height viewport cap must be in (0, 50]vh: ${m[0].trim()}`,
-  );
-  // The width is the container's (the settings column, the chat pane):
-  // the region names none of its own.
-  assert.doesNotMatch(panelDecls, /width/, 'no width of its own');
-  assert.doesNotMatch(
-    panelDecls,
-    /(max|min)-height/,
-    'no min/max bounds: the height is fixed',
-  );
-  assert.ok(
-    panelDecls.includes('box-sizing: border-box'),
-    'fixed size must include the region border',
-  );
-  // In #chat-panels, a flex column that shrinks its children when the
-  // window is short (main.css), the host is a shrinking item that
-  // passes the squeeze on to the region, whose body scrolls (below).
-  const hostDecls = css.split(':host {')[1].split('}')[0];
-  for (const decl of [
-    'display: flex',
-    'flex-direction: column',
-    'flex: 0 1 auto',
-    'min-height: 0',
-  ]) {
-    assert.ok(hostDecls.includes(decl), `host must declare ${decl}`);
-  }
-  // Squeezed under its header and footer, the region scrolls as one
-  // (measured in Chromium: tests/webapp/test_tips_window.py).
-  assert.ok(
-    panelDecls.includes('overflow: auto'),
-    'a scrolling flex item may shrink below its content',
-  );
-});
-
-test('tips body scrolls when the content overflows the fixed region', () => {
-  const win = loadTipsDom({tips: THREE_TIPS, show: true});
-  const {root, body} = panelParts(win);
-  const css = root.querySelector('style').textContent;
-  const bodyRule = css.split('.tips-body {')[1];
-  assert.ok(bodyRule, '.tips-body rule must exist');
-  const decls = bodyRule.split('}')[0];
-  assert.ok(decls.includes('overflow: auto'), 'body must scroll on overflow');
-  assert.ok(decls.includes('flex: 1 1 auto'), 'body fills the fixed region');
-  // A flex item's automatic minimum is its content, so the body names
-  // a smaller one: three lines of text (the line-height is 1.5), under
-  // which the region scrolls instead.
-  assert.match(
-    decls,
-    /min-height:\s*4\.5em/,
-    'body must be allowed to shrink so overflow: auto can engage',
-  );
-  assert.strictEqual(body.className, 'tips-body');
-});
-
-test('tips region is styled from the shared design tokens, never a fixed palette', () => {
-  const win = loadTipsDom({tips: THREE_TIPS, show: true});
-  const {root} = panelParts(win);
-  const css = root.querySelector('style').textContent;
-  // The tokens main.css defines on :root (and remote-codex.css
-  // re-derives for the remote light theme) inherit into the shadow
-  // root, so the region follows both remote themes.  Each of these
-  // must be read through var().
-  for (const token of [
-    '--surface2',
-    '--code-bg',
-    '--fg',
-    '--dim',
-    '--icon',
-    '--border',
-    '--border-input',
-    '--hover',
-    '--accent',
-    '--radius-lg',
-    '--space-3',
-    '--dur-slow',
-    '--primary-bg',
-    '--primary-fg',
-    '--primary-hover-bg',
-    '--ring-focus',
-    '--font-ui',
-    '--font-mono',
-  ]) {
-    assert.ok(css.includes('var(' + token), `token ${token} must be read`);
-  }
-  // The accent is kept for links, the checkbox and nothing else: the
-  // header icon, the progress bar and the Next button are neutral.
-  for (const cls of ['.tips-icon', '.tips-progress-bar', '.tips-next']) {
-    const decls = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
-      .filter(rule => rule[1].includes(cls))
-      .map(rule => rule[2]);
-    assert.ok(decls.length > 0, `${cls} must be styled`);
-    assert.ok(
-      !decls.join(';').includes('--accent'),
-      `${cls} must not use the accent`,
-    );
-  }
-  // Every literal colour is a fallback inside var(...).  A colour that
-  // stands alone would bypass the theme.
-  const stripped = css.replace(/var\([^()]*(?:\([^()]*\)[^()]*)*\)/g, '');
-  const literalColors = stripped.match(/#[0-9a-fA-F]{3,8}\b|rgba?\(/g) || [];
-  assert.deepStrictEqual(
-    literalColors,
-    [],
-    `colours outside var() fallbacks: ${literalColors.join(', ')}`,
-  );
-  // The region is a hairline box on the field surface, like the
-  // question and the help that unfold in Settings (main.css
-  // .config-question): it reads none of the tokens of a window over
-  // the page (its layer, its scrim, its raised card).
-  for (const token of ['--z-dialog', '--scrim', '--shadow-lg', '--menu-bg']) {
-    assert.ok(!css.includes(token), `token ${token} must not be read`);
-  }
-  assert.ok(!css.includes('z-index'), 'the region takes no layer');
-});
+// The region's box (as wide as its container, a fixed height under half
+// the window that paging keeps), the scrolling of its body in a short
+// window, that no box of it lies over the page, and the theme colours
+// of the region, its icon, progress bar and Next button in both themes
+// are measured in Chromium: tests/webapp/test_tips_window.py.
 
 test('header shows the lightbulb icon and the reading progress grows per tip', () => {
   const win = loadTipsDom({tips: THREE_TIPS, show: true});
@@ -337,6 +221,24 @@ test('Left/Right arrow keys page through the tips while the focus is in them', (
   key(close, 'ArrowLeft');
   key(close, 'ArrowLeft');
   assert.strictEqual(counter.textContent, '1 / 3', 'clamped at the first tip');
+
+  // Paging from a Copy button of a tip, which goes with that tip: the
+  // focus stays in the tips (on the button that pages on), so the
+  // next arrow and Escape still answer; and the next tip is shown from
+  // its top, not at the offset the last one was scrolled to.
+  const coded = loadTipsDom({tips: ['```\nls\n```', 'two', 'three'], show: true});
+  const parts = panelParts(coded);
+  parts.body.querySelector('.tips-copy').focus();
+  Object.defineProperty(parts.body, 'scrollTop', {value: 400, writable: true});
+  key(parts.body.querySelector('.tips-copy'), 'ArrowRight');
+  assert.deepStrictEqual(
+    [parts.counter.textContent, parts.root.activeElement, parts.body.scrollTop],
+    ['2 / 3', parts.next, 0],
+  );
+  key(parts.next, 'ArrowLeft');
+  assert.strictEqual(parts.counter.textContent, '1 / 3');
+  assert.strictEqual(key(parts.root.activeElement, 'Escape'), false);
+  assert.ok(!parts.host.isConnected, 'Escape closes them');
 });
 
 /** loadTipsDom on an http origin so localStorage works. */
@@ -491,24 +393,6 @@ test('navigation re-creates copy buttons for each tip', () => {
   assert.strictEqual(copyButtons(body).length, 1);
 });
 
-function tickAsync() {
-  return new Promise(resolve => setTimeout(resolve, 0));
-}
-
-/**
- * Replace the window's setTimeout with a recorder that never fires, so a
- * test can run the "Copied!" reset by hand (unlike the chat harness's
- * captureTimers, which keeps real timers).
- */
-function recordTimers(win) {
-  const timers = [];
-  win.setTimeout = fn => {
-    timers.push(fn);
-    return 0;
-  };
-  return timers;
-}
-
 // The copy tests await clipboard promises, so they run one after another
 // inside this async block; `test` returns the promise of an async body.
 (async () => {
@@ -516,10 +400,10 @@ function recordTimers(win) {
     const win = loadTipsDom({tips: [CODE_TIP], show: true});
     const {body} = panelParts(win);
     const {writes: copied} = stubClipboard(win);
-    const timers = recordTimers(win);
+    const timers = recordTimers(win, RESET_MS);
     const btn = copyButtons(body)[0];
     btn.click();
-    await tickAsync();
+    await settle();
     assert.strictEqual(copied.length, 1, 'clipboard.writeText called once');
     assert.strictEqual(copied[0], body.querySelector('pre code').textContent);
     assert.ok(
@@ -528,7 +412,7 @@ function recordTimers(win) {
     );
     assert.strictEqual(btn.textContent, 'Copied!');
     assert.strictEqual(timers.length, 1, 'a label-reset timer is scheduled');
-    timers[0]();
+    fireTimers(timers);
     assert.strictEqual(btn.textContent, 'Copy', 'label resets after the timer');
   });
 
@@ -545,13 +429,13 @@ function recordTimers(win) {
       value: undefined,
     });
     win.document.execCommand = () => false;
-    const timers = recordTimers(win);
+    const timers = recordTimers(win, RESET_MS);
     const btn = copyButtons(body)[0];
     btn.click();
-    await tickAsync();
+    await settle();
     assert.strictEqual(btn.textContent, 'Failed');
     assert.strictEqual(timers.length, 1, 'a label-reset timer is scheduled');
-    timers[0]();
+    fireTimers(timers);
     assert.strictEqual(btn.textContent, 'Copy', 'label resets after Failed');
   });
 

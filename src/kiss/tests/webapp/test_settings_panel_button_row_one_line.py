@@ -32,18 +32,19 @@ into the remote page.
 
 from __future__ import annotations
 
-import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import ViewportSize, sync_playwright
+from playwright.sync_api import Browser, ViewportSize, sync_playwright
+
+from kiss.tests.webapp.chat_html_blocks import settings_panel_markup
 
 _MEDIA_DIR = (
     Path(__file__).resolve().parents[3] / "kiss" / "webapp" / "media"
 )
 _MAIN_CSS = _MEDIA_DIR / "main.css"
 _REMOTE_CSS = _MEDIA_DIR / "remote-codex.css"
-_HTML = _MEDIA_DIR / "chat.html"
 
 #: Ids of the four buttons of ``.config-update-row``, in DOM order.
 _BUTTON_IDS = (
@@ -62,34 +63,6 @@ _PHONE_VIEWPORT = ViewportSize(width=390, height=844)
 #: That phone zoomed in to 250%: the checkbox labels, one line each on
 #: the phone itself, run to several lines.
 _ZOOMED_PHONE_VIEWPORT = ViewportSize(width=156, height=338)
-
-
-def _extract_settings_panel_markup() -> str:
-    """Return the literal ``<div id="settings-panel" …>…</div>`` block.
-
-    Balances ``<div>`` / ``</div>`` pairs in the shipped ``chat.html``
-    from the panel's opening tag to its matching close tag so the test
-    lays out the very same DOM the user sees.
-    """
-    src = _HTML.read_text(encoding="utf-8")
-    match = re.search(r'<div id="settings-panel"[^>]*>', src)
-    assert match, "settings-panel div not found in chat.html"
-    start = match.start()
-    i = match.end()
-    depth = 1
-    div_open = re.compile(r"<div\b", re.IGNORECASE)
-    div_close = re.compile(r"</div>", re.IGNORECASE)
-    while depth > 0:
-        nxt_open = div_open.search(src, i)
-        nxt_close = div_close.search(src, i)
-        assert nxt_close, "unbalanced <div> for settings-panel"
-        if nxt_open and nxt_open.start() < nxt_close.start():
-            depth += 1
-            i = nxt_open.end()
-        else:
-            depth -= 1
-            i = nxt_close.end()
-    return src[start:i].replace("{{VERSION_SUFFIX}}", "")
 
 
 def _build_remote_page(body_class: str = "remote-chat remote-desktop") -> str:
@@ -112,7 +85,7 @@ def _build_remote_page(body_class: str = "remote-chat remote-desktop") -> str:
     Returns:
         The complete HTML string.
     """
-    panel = _extract_settings_panel_markup()
+    panel = settings_panel_markup()
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -210,10 +183,25 @@ _MEASURE_JS = """
 """
 
 
-def _measure_action_row(viewport: ViewportSize, body_class: str) -> dict:
-    """Lay the settings panel out in Chromium and measure its action row.
+@pytest.fixture(scope="module")
+def _browser() -> Iterator[Browser]:
+    """One headless Chromium for every measurement of this module."""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            yield browser
+        finally:
+            browser.close()
+
+
+def _measure_action_row(
+    browser: Browser, viewport: ViewportSize, body_class: str
+) -> dict:
+    """Lay the settings panel out in a fresh context of *browser* and
+    measure its action row.
 
     Args:
+        browser: The module's Chromium.
         viewport: Size of the browser viewport to render at.
         body_class: Class attribute for ``<body>``, which selects the
             desktop or the mobile layout.
@@ -222,31 +210,28 @@ def _measure_action_row(viewport: ViewportSize, body_class: str) -> dict:
         The panel geometry plus a per-button record for each of the
         action buttons (see ``_MEASURE_JS``).
     """
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        try:
-            context = browser.new_context(viewport=viewport)
-            page = context.new_page()
-            page.set_content(_build_remote_page(body_class), wait_until="load")
-            page.wait_for_selector("#cfg-server-reset-btn")
-            result = page.evaluate(_MEASURE_JS, list(_BUTTON_IDS))
-            context.close()
-        finally:
-            browser.close()
+    context = browser.new_context(viewport=viewport)
+    try:
+        page = context.new_page()
+        page.set_content(_build_remote_page(body_class), wait_until="load")
+        page.wait_for_selector("#cfg-server-reset-btn")
+        result = page.evaluate(_MEASURE_JS, list(_BUTTON_IDS))
+    finally:
+        context.close()
     assert isinstance(result, dict)
     return result
 
 
 @pytest.fixture(scope="module")
-def _measurements():
+def _measurements(_browser: Browser) -> dict:
     """Measure the action row in the settings panel of the desktop page."""
-    return _measure_action_row(_DESKTOP_VIEWPORT, "remote-chat remote-desktop")
+    return _measure_action_row(_browser, _DESKTOP_VIEWPORT, "remote-chat remote-desktop")
 
 
 @pytest.fixture(scope="module")
-def _phone_measurements():
+def _phone_measurements(_browser: Browser) -> dict:
     """Measure the action row in the settings panel of a phone, as wide as its window."""
-    return _measure_action_row(_PHONE_VIEWPORT, "remote-chat")
+    return _measure_action_row(_browser, _PHONE_VIEWPORT, "remote-chat")
 
 
 def test_all_action_buttons_share_one_line(_measurements) -> None:
@@ -361,12 +346,12 @@ def test_narrow_sheet_keeps_buttons_inside_and_labels_unwrapped(
         )
 
 
-def test_checkboxes_sit_on_the_first_line_of_their_labels() -> None:
+def test_checkboxes_sit_on_the_first_line_of_their_labels(_browser: Browser) -> None:
     """A checkbox is centred on the first line of its label, not on the
     whole paragraph: on a zoomed-in phone, where a label runs to
     several lines, its box is level with the label's first words, as
     the box of a one-line label is."""
-    boxes = _measure_action_row(_ZOOMED_PHONE_VIEWPORT, "remote-chat")["checkboxes"]
+    boxes = _measure_action_row(_browser, _ZOOMED_PHONE_VIEWPORT, "remote-chat")["checkboxes"]
     assert max(box["lines"] for box in boxes) >= 3, (
         f"no label wraps, so nothing is exercised: {boxes}"
     )

@@ -21,8 +21,10 @@ the re-exec'd child that does the work, and the pid recorded is that
 child's.  Every long-lived process the script launches (the kiss-web daemon,
 the browser) gets fd 9 closed so it cannot keep the lock alive.
 
-Every test runs the REAL root ``install.sh --non-interactive`` -- exactly
-the daemon's invocation -- from a throwaway checkout (the script plus a
+Every test runs the REAL root ``install.sh --non-interactive --dev`` -- a
+developer's install, which leaves the checkout it is run from as it is,
+as the daemon's Update button asks for on a development install -- from
+a throwaway checkout (the script plus a
 two-file ``src/kiss``) against a throwaway ``$HOME``, with a whitelist
 ``PATH`` that contains only bash, perl, the coreutils the script needs and
 these stubs:
@@ -45,6 +47,16 @@ takes the detached-process branch of the daemon restart) and a ready-made
 daemon and the browser opened on the webapp each leave a background
 ``sleep`` behind, standing in for the processes a real install leaves
 running.
+
+Why these programs are stand-ins here.  ``git``, ``curl`` and ``uv`` are
+where a run is held, which is what makes the order of the lock's events
+observable; the real ``curl`` would also download uv and cloudflared from
+the network.  ``cloudflared`` is there so that the installer downloads
+none, ``xdg-open`` because the real one opens a browser in the user's
+desktop session, and ``uname`` so that every machine takes the Linux
+branch.  The lock around an installation that the real git and the real
+uv make, offline, with a daemon of the test's own on a loopback port, is
+tested in ``test_install_update_lock_real_uv.py``.
 
 So no test can install anything, modify this repository or touch the real
 ``~/.kiss``.
@@ -99,23 +111,46 @@ WHITELISTED_TOOLS = (
 STUB_GIT = """#!/bin/bash
 # Stand-in for git: the first call (``git rev-parse`` while listing the
 # app files) is the hold point; every call fails so ``find`` lists them.
-# The hold also ends when the test's folder is gone: the installer runs in
-# a session of its own and outlives a pytest that is killed mid-test (two
-# such installers spun here for two days on the Mac, 2026-11-24 to 26).
+# The hold also ends when the test's folder is gone, or after 5 minutes
+# (status 99): the installer runs in a session of its own and outlives a
+# pytest that is killed mid-test, whose folder stays (two such installers
+# spun here for two days on the Mac, 2026-11-24 to 26).
 echo "$$" >> "$KISS_TEST_MARK_DIR/started"
-while [ ! -e "$KISS_TEST_RELEASE" ] && [ -d "$KISS_TEST_MARK_DIR" ]; do sleep 0.05; done
+n=0
+while [ ! -e "$KISS_TEST_RELEASE" ] && [ -d "$KISS_TEST_MARK_DIR" ]; do
+    [ $((n += 1)) -le 6000 ] || exit 99
+    sleep 0.05
+done
 exit 1
 """
 
 STUB_CURL = """#!/bin/bash
 # Stand-in for curl (reached by ensure_uv): hold, then fail offline.
 echo "$$" >> "$KISS_TEST_MARK_DIR/curl-started"
-while [ ! -e "$KISS_TEST_RELEASE2" ] && [ -d "$KISS_TEST_MARK_DIR" ]; do sleep 0.05; done
+n=0
+while [ ! -e "$KISS_TEST_RELEASE2" ] && [ -d "$KISS_TEST_MARK_DIR" ]; do
+    [ $((n += 1)) -le 6000 ] || exit 99
+    sleep 0.05
+done
 exit 22
 """
 
+SIGNAL_DEFAULTS = (
+    "perl", "-e",
+    '$SIG{$_} = "DEFAULT" for qw(INT TERM HUP); exec { $ARGV[0] } @ARGV or die "exec: $!\\n"',
+)
+"""Prefix of an argv that runs it with SIGINT, SIGTERM and SIGHUP at their defaults.
+
+A pytest started in the background of a non-interactive shell hands its
+children SIGINT ignored, and bash cannot trap a signal that was ignored
+on entry: the installer's ``handle_interrupt`` would never run.  A fresh
+perl resets them and execs, where a ``preexec_fn`` would run Python in
+the forked copy of a multithreaded pytest."""
+
 # Full-run stubs.  Each long-lived leftover records its pid in the
-# ``daemon`` mark so the test can prove it is alive and clean it up.
+# ``daemon`` mark so the test can prove it is alive, and runs until the
+# ``stop`` mark (tearDown), its folder's removal or a minute: no test
+# signals a pid that may have been handed to a stranger.
 #
 # ``uv sync`` builds a fake venv: ``python`` answers the one import the
 # script asks it (the runtime's home) and otherwise runs the real
@@ -137,7 +172,11 @@ EOF
         cat > "$app/.venv/bin/kiss-web" <<'EOF'
 #!/bin/bash
 echo "$$" >> "$KISS_TEST_MARK_DIR/daemon"
-exec sleep 60
+n=0
+while [ ! -e "$KISS_TEST_MARK_DIR/stop" ] && [ -d "$KISS_TEST_MARK_DIR" ]; do
+    [ $((n += 1)) -le 1200 ] || exit 0
+    sleep 0.05
+done
 EOF
         chmod 755 "$app/.venv/bin/python" "$app/.venv/bin/kiss-web"
         ;;
@@ -158,7 +197,11 @@ exit 0
 
 STUB_XDG_OPEN = """#!/bin/bash
 echo "$$" >> "$KISS_TEST_MARK_DIR/daemon"
-exec sleep 60
+n=0
+while [ ! -e "$KISS_TEST_MARK_DIR/stop" ] && [ -d "$KISS_TEST_MARK_DIR" ]; do
+    [ $((n += 1)) -le 1200 ] || exit 0
+    sleep 0.05
+done
 """
 
 REFUSED = "another KISS update is already running (pid "
@@ -171,6 +214,7 @@ def _parent_pid(pid: int) -> int:
         capture_output=True,
         text=True,
         check=False,
+        timeout=10,
     )
     return int(out.stdout.strip() or "-1")
 
@@ -250,16 +294,14 @@ class RootInstallLockTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._release_all()
-        for proc in self._procs:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-        daemon = self.marks / "daemon"
-        if daemon.exists():
-            for pid in daemon.read_text().split():
-                if _alive(int(pid)):
-                    os.kill(int(pid), signal.SIGKILL)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        (self.marks / "stop").touch()
+        try:
+            for proc in self._procs:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=10)
+        finally:
+            shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _write_stub(self, name: str, body: str) -> None:
         (self.stubs / name).write_text(body)
@@ -274,12 +316,12 @@ class RootInstallLockTest(unittest.TestCase):
         # open(2) on the FIFO until the test opens it, which releases every
         # waiting reader at once (a reader arriving later passes straight
         # through: the test keeps the FIFO open).
-        argv = ["bash", str(self.script), "--non-interactive"]
+        argv = [*SIGNAL_DEFAULTS, "bash", str(self.script), "--non-interactive", "--dev"]
         if gate is not None:
             argv = [
-                "bash", "-c",
+                *SIGNAL_DEFAULTS, "bash", "-c",
                 f'echo $$ >> "{self.marks}/ready"; exec 8<"{gate}"; exec 8<&-; '
-                f'exec bash "{self.script}" --non-interactive',
+                f'exec bash "{self.script}" --non-interactive --dev',
             ]
         proc = subprocess.Popen(
             argv,
@@ -295,7 +337,7 @@ class RootInstallLockTest(unittest.TestCase):
 
     def _run(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["bash", str(self.script), "--non-interactive"],
+            ["bash", str(self.script), "--non-interactive", "--dev"],
             cwd=self.tmp,
             env={**self.env, **(extra_env or {})},
             stdin=subprocess.DEVNULL,
@@ -357,7 +399,7 @@ class RootInstallLockTest(unittest.TestCase):
 
     def _dead_pid(self) -> int:
         proc = subprocess.Popen(["true"])
-        proc.wait()
+        proc.wait(timeout=10)
         return proc.pid
 
     def test_refusal_names_the_live_holder_not_the_previous_runs_pid(self) -> None:
@@ -365,21 +407,39 @@ class RootInstallLockTest(unittest.TestCase):
         # its flock on exit but nothing rewrites the file.  A contender that
         # loses the lock before the new holder has written its own pid must
         # keep polling instead of reporting that dead pid.  Here the holder is
-        # this test process, which writes its pid 0.2 s after the contender
-        # starts -- long after a bash re-exec reaches acquire_update_lock.
+        # this test process, and the contender's first read of the file (its
+        # ``cat``) is held until the test has written its own pid there: that
+        # read gets the dead pid, a later one the live holder.
         self.lock_file.parent.mkdir(parents=True)
         self.lock_file.write_text(f"{self._dead_pid()}\n")
+        real_cat = shutil.which("cat")
+        self._write_stub("cat", f"""#!/bin/bash
+if [ "$1" = "{self.lock_file}" ]; then
+    echo read >> "{self.marks}/lock-reads"
+    if [ ! -e "{self.marks}/first-read" ]; then
+        stale=$("{real_cat}" "$1")
+        : > "{self.marks}/first-read"
+        n=0
+        while [ ! -e "{self.marks}/written" ] && [ $((n += 1)) -le 600 ]; do sleep 0.05; done
+        echo "$stale"
+        exit 0
+    fi
+fi
+exec "{real_cat}" "$@"
+""")
         fd = os.open(self.lock_file, os.O_RDWR)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             loser = self._start()
-            time.sleep(0.2)
+            self._wait_for((self.marks / "first-read").exists, "the first read of the lock")
             self.lock_file.write_text(f"{os.getpid()}\n")
+            (self.marks / "written").touch()
             lost, _ = loser.communicate(timeout=30)
         finally:
             os.close(fd)
         self.assertEqual(loser.returncode, 1, lost)
         self.assertIn(f"{REFUSED}{os.getpid()}); exiting.", lost)
+        self.assertGreaterEqual(self._count("lock-reads"), 2, lost)
         self.assertEqual(self._count("started"), 0)
 
     def test_eight_simultaneous_contenders_admit_exactly_one_installer(self) -> None:
@@ -396,7 +456,7 @@ class RootInstallLockTest(unittest.TestCase):
                 f"trial {trial}: eight contenders at the gate",
             )
             # Opening the FIFO (O_RDWR never blocks) releases every reader.
-            gate_fd = os.open(gate, os.O_RDWR)
+            self.addCleanup(os.close, os.open(gate, os.O_RDWR))
             self._wait_for(
                 lambda: self._count("started") >= trial + 1,
                 f"trial {trial}: the winner",
@@ -425,7 +485,6 @@ class RootInstallLockTest(unittest.TestCase):
                 self.assertIn(f"{REFUSED}{holder}); exiting.", lost)
             self.assertEqual(self._count("started"), trial + 1)
             self.assertTrue(_lock_is_free(self.lock_file))
-            os.close(gate_fd)
             self.release.unlink()
             self.release2.unlink()
             self._procs.clear()
@@ -448,6 +507,13 @@ class RootInstallLockTest(unittest.TestCase):
         self.assertTrue(_lock_is_free(self.lock_file))
 
     def test_sigterm_releases_the_lock(self) -> None:
+        # The clock stands still: both TERMs fall in the installer's 3 s
+        # window however long this runner is held up between them.
+        real_date = shutil.which("date")
+        self._write_stub(
+            "date", f'#!/bin/bash\n[ "$1" != +%s ] || {{ echo 1000; exit 0; }}\n'
+            f'exec "{real_date}" "$@"\n',
+        )
         first = self._start()
         self._wait_for(lambda: self._count("started") == 1, "first installer")
         holder = self._lock_pid()
@@ -476,39 +542,32 @@ class RootInstallLockTest(unittest.TestCase):
         # hold the run at the curl stub instead of the git stub.  The dirty
         # file must survive the whole run untouched, and the lock must be
         # released on exit.
+        # The real git takes the stub's place, and only it joins the PATH.
         real_git = shutil.which("git")
         assert real_git is not None
-        git_env = {
-            **self.env,
-            "PATH": f"{self.env['PATH']}:{Path(real_git).parent}",
+        git_vars = {
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "t",
             "GIT_AUTHOR_EMAIL": "t@example.com",
             "GIT_COMMITTER_NAME": "t",
             "GIT_COMMITTER_EMAIL": "t@example.com",
         }
+        git_env = {**self.env, **git_vars}
         (self.stubs / "git").unlink()
+        (self.stubs / "git").symlink_to(Path(real_git).resolve())
         for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "seed"]):
             subprocess.run(
                 [real_git, *args], cwd=self.project, env=git_env, check=True, capture_output=True,
+                timeout=30,
             )
         dirty = self.project / "local-edit.txt"
         dirty.write_text("uncommitted\n")
         head_before = subprocess.run(
             [real_git, "rev-parse", "HEAD"],
-            cwd=self.project, env=git_env, check=True, capture_output=True, text=True,
+            cwd=self.project, env=git_env, check=True, capture_output=True, text=True, timeout=30,
         ).stdout
 
-        first = subprocess.Popen(
-            ["bash", str(self.script), "--non-interactive"],
-            cwd=self.tmp,
-            env=git_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        self._procs.append(first)
+        first = self._start(git_vars)
         self._wait_for(lambda: self._count("curl-started") == 1, "curl stage")
         self.assertFalse(_lock_is_free(self.lock_file), "lock not held while installing")
         self.assertTrue(dirty.exists(), "install.sh stashed or removed the dirty file")
@@ -520,7 +579,7 @@ class RootInstallLockTest(unittest.TestCase):
         self.assertEqual(dirty.read_text(), "uncommitted\n", "the dirty file was modified")
         head_after = subprocess.run(
             [real_git, "rev-parse", "HEAD"],
-            cwd=self.project, env=git_env, check=True, capture_output=True, text=True,
+            cwd=self.project, env=git_env, check=True, capture_output=True, text=True, timeout=30,
         ).stdout
         self.assertEqual(head_before, head_after, "install.sh moved HEAD")
         # The tracked files reached the app directory through git ls-files.
@@ -589,7 +648,6 @@ class RootInstallLockTest(unittest.TestCase):
             '{\n  "loopback": "http://127.0.0.1:8443",\n'
             '  "tunnel": "https://example.trycloudflare.com"\n}\n'
         )
-        self._release_all()
 
         first = self._start({
             "DISPLAY": ":0",
@@ -598,6 +656,7 @@ class RootInstallLockTest(unittest.TestCase):
         })
         self._wait_for(lambda: self._count("started") == 1, "first installer")
         self.assertFalse(_lock_is_free(self.lock_file), "lock not held while installing")
+        self._release_all()
         out, _ = first.communicate(timeout=60)
         self.assertEqual(first.returncode, 0, out)
         self.assertIn("=== App install complete ===", out)

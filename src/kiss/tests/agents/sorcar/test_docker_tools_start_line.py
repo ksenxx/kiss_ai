@@ -29,26 +29,31 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar.docker_tools import DockerTools
 
+#: Deadline of one host command: past every wait of :func:`_awk_that_waits` (30 s).
+_HOST_TIMEOUT = 60
+
 
 def _host_bash(command: str, _description: str, env: dict[str, str] | None = None) -> str:
     """Run the synthesised shell snippet on the host (no Docker required), in *env* if given."""
-    proc = subprocess.run(
-        ["bash", "-c", command],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-    )
+    try:
+        proc = subprocess.run(
+            ["bash", "-c", command],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+            timeout=_HOST_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return f"Error: command timed out after {_HOST_TIMEOUT}s"
     out = proc.stdout
     if proc.returncode != 0:
         out += f"\n[exit code: {proc.returncode}]\n{proc.stderr}"
@@ -81,16 +86,6 @@ def _awk_that_waits(bin_dir: Path, counted: Path, released: Path) -> None:
 def _read_into(results: list[str], tools: DockerTools, path: str, max_lines: int) -> None:
     """Thread body: ``Read`` the first *max_lines* lines of *path* and keep the result."""
     results.append(tools.Read(path, max_lines=max_lines))
-
-
-@pytest.fixture
-def temp_dir() -> Iterator[Path]:
-    d = Path(tempfile.mkdtemp()).resolve()
-    cwd = Path.cwd()
-    os.chdir(d)
-    yield d
-    os.chdir(cwd)
-    shutil.rmtree(d, ignore_errors=True)
 
 
 def _make_numbered(p: Path, n: int) -> None:
@@ -192,7 +187,7 @@ def test_a_file_replaced_while_it_is_read_is_answered_as_one_version(temp_dir: P
     env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
     reader = DockerTools(functools.partial(_host_bash, env=env))
     results: list[str] = []
-    read = threading.Thread(target=_read_into, args=(results, reader, str(p), 2))
+    read = threading.Thread(target=_read_into, args=(results, reader, str(p), 2), daemon=True)
     read.start()
     try:
         deadline = time.monotonic() + 30
@@ -203,7 +198,7 @@ def test_a_file_replaced_while_it_is_read_is_answered_as_one_version(temp_dir: P
         assert written.startswith("Successfully wrote"), written
     finally:
         released.touch()
-        read.join(30)
+        read.join(_HOST_TIMEOUT + 10)
     assert not read.is_alive()
     assert results[0] in (
         "old-1\nold-2\n[truncated: 1 more lines]\n",

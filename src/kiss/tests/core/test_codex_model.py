@@ -4,7 +4,7 @@
 # add your name here
 """Tests for CodexModel — Codex CLI backend."""
 
-import shutil
+from pathlib import Path
 
 import pytest
 
@@ -14,17 +14,15 @@ from kiss.core.models.codex_model import (
     CodexModel,
     _find_codex_cli,
 )
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
-from kiss.tests.core.models.test_codex_model import (  # noqa: F401
-    _has_codex,
-    requires_codex_cli,
-)
+from kiss.tests.core.models.test_codex_model import requires_codex_cli
 
 
 class TestFindCodexCli:
 
-    def test_find_codex_cli_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(shutil, "which", lambda _name: None)
+    def test_find_codex_cli_missing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("PATH", str(tmp_path))
         monkeypatch.setattr(codex_module, "_UI_CANDIDATE_PATHS", ())
         with pytest.raises(KISSError, match="not found"):
             _find_codex_cli()

@@ -96,6 +96,21 @@ function abortControl() {
   };
 }
 
+// The wall-clock time the page's controlled clock starts at: the notes
+// a test writes are stamped from it, so their age is the test's alone.
+const EPOCH = 1800000000000;
+
+/**
+ * Page clocks under the test's control: `passed` ms have run on both,
+ * and the wall clock is set back by `back` ms.  Neither moves by itself.
+ */
+function controlledClocks() {
+  const clocks = {passed: 0, back: 0};
+  clocks.Date = {now: () => EPOCH + clocks.passed - clocks.back};
+  clocks.performance = {now: () => clocks.passed};
+  return clocks;
+}
+
 /**
  * Run the page's script as the popup itself (window.name set) or as the
  * app window, against `base`, recording what it does to the window.
@@ -313,13 +328,14 @@ async function main() {
         res.writeHead(200, {'Content-Type': 'application/json'});
         res.end('{"open":false}');
       });
+      const clocks = controlledClocks();
       try {
-        const items = {kissAppWindowOpening: String(Date.now())};
-        const actions = runPage(daemon.base, '', null, null, items);
+        const items = {kissAppWindowOpening: String(EPOCH)};
+        const actions = runPage(daemon.base, '', null, null, items, clocks);
         await waitFor(() => asked > 2, 'the page asks again', WATCHDOG_MS);
         assert.deepStrictEqual(actions, [], 'no popup beside the one on its way');
         // The note is good for 12 s: here it is put back by that long.
-        const stale = String(Date.now() - 12000);
+        const stale = String(EPOCH - 12000);
         items.kissAppWindowOpening = stale;
         assert.strictEqual(
           await firstAction(actions),
@@ -333,11 +349,16 @@ async function main() {
         // since it was written), nor is one that is no time: the page
         // opens its popup at the daemon's first answer.  It used to wait
         // for as long as the clock stayed behind the note.
-        for (const note of [String(Date.now() + 3600000), 'Infinity']) {
+        for (const note of [String(EPOCH + 3600000), 'Infinity']) {
           const before = asked;
-          const later = runPage(daemon.base, '', null, null, {
-            kissAppWindowOpening: note,
-          });
+          const later = runPage(
+            daemon.base,
+            '',
+            null,
+            null,
+            {kissAppWindowOpening: note},
+            clocks,
+          );
           assert.strictEqual(
             await firstAction(later),
             'open:kiss-app-window:popup,left=0,top=0,width=800,height=600',
@@ -360,25 +381,19 @@ async function main() {
         res.writeHead(200, {'Content-Type': 'application/json'});
         res.end('{"open":false}');
       });
-      // The page's clocks under the test's control (as the deadline is
-      // above): `passed` ms more have run on both, and the wall clock
-      // was set back by `back` ms.
-      let passed = 0;
-      let back = 0;
-      const clocks = {
-        Date: {now: () => Date.now() + passed - back},
-        performance: {now: () => performance.now() + passed},
-      };
+      // The page's clocks under the test's control, as the deadline is
+      // above.
+      const clocks = controlledClocks();
       try {
-        const items = {kissAppWindowOpening: String(Date.now())};
+        const items = {kissAppWindowOpening: String(EPOCH)};
         const actions = runPage(daemon.base, '', null, null, items, clocks);
         await waitFor(() => asked > 1, 'the page asks again', WATCHDOG_MS);
         assert.deepStrictEqual(actions, [], 'no popup beside the one on its way');
         // 12 s on, the clock is set back to the moment of the note: by
         // the clock the note is new.  The page used to wait 12 s more
         // (longer than the watchdog here), and again at every such step.
-        passed = 12000;
-        back = Date.now() + passed - Number(items.kissAppWindowOpening);
+        clocks.passed = 12000;
+        clocks.back = 12000;
         assert.strictEqual(
           await firstAction(actions),
           'open:kiss-app-window:popup,left=0,top=0,width=800,height=600',

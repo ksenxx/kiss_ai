@@ -43,7 +43,7 @@ const {
 } = require('./workdir_helpers');
 const {
   all,
-  showPane,
+  showApp,
   menuItem,
   rightClick,
   runMenuItem,
@@ -751,6 +751,117 @@ async function main() {
     win.close();
   });
 
+  await test("Another page's added folders are taken on its storage event and kept by this page's save (P258-7)", async () => {
+    const {win, posted} = makePage();
+    openExplorer(win, posted, []);
+    const ANOTHER = '/another/page';
+    const stored = () =>
+      JSON.parse(win.localStorage.getItem('kiss-explorer-roots'));
+    const shown = () => rootRows(win).map(r => r.dataset.explorerPath);
+    const storageEvent = () =>
+      win.dispatchEvent(
+        new win.StorageEvent('storage', {
+          key: 'kiss-explorer-roots',
+          storageArea: win.localStorage,
+        }),
+      );
+    const otherPageStores = roots =>
+      win.localStorage.setItem('kiss-explorer-roots', JSON.stringify(roots));
+    // The other page's folder row comes in beside the working
+    // directory's, which stays as it is: nothing is listed again.
+    const wdRow = rootRows(win)[0];
+    let from = posted.length;
+    otherPageStores([ANOTHER]);
+    storageEvent();
+    assert.deepStrictEqual(shown(), [WD, ANOTHER]);
+    assert.strictEqual(rootRows(win)[0], wdRow);
+    assert.deepStrictEqual(ofType(posted.slice(from), 'listDir'), []);
+    // A change of the other page whose event has not come yet is taken
+    // before this page saves its own, and its late event changes nothing.
+    otherPageStores([ANOTHER, '/third']);
+    addFolderByPath(win, posted, OTHER);
+    assert.deepStrictEqual(stored(), [ANOTHER, '/third', OTHER]);
+    assert.deepStrictEqual(shown(), [WD, ANOTHER, '/third', OTHER]);
+    storageEvent();
+    assert.deepStrictEqual(shown(), [WD, ANOTHER, '/third', OTHER]);
+    // A folder the other page removed does not come back either.
+    otherPageStores([OTHER]);
+    storageEvent();
+    assert.deepStrictEqual(shown(), [WD, OTHER]);
+    otherPageStores([]);
+    click(win, rootRows(win)[1].querySelector('.explorer-root-remove'));
+    assert.deepStrictEqual(stored(), []);
+    assert.deepStrictEqual(shown(), [WD]);
+    // An unrelated key, or a storage that is the same, asks nothing.
+    from = posted.length;
+    win.dispatchEvent(new win.StorageEvent('storage', {key: 'other-key'}));
+    win.dispatchEvent(
+      new win.StorageEvent('storage', {key: 'kiss-explorer-roots'}),
+    );
+    assert.deepStrictEqual(posted.slice(from), []);
+    // The other page adds this page's working directory, then removes
+    // it: it shows once, as the working directory, whose row stays and
+    // is listed again by a refresh.
+    const wdRowNow = rootRows(win)[0];
+    otherPageStores([WD]);
+    storageEvent();
+    assert.deepStrictEqual(shown(), [WD]);
+    otherPageStores([]);
+    storageEvent();
+    assert.deepStrictEqual(shown(), [WD]);
+    assert.strictEqual(rootRows(win)[0], wdRowNow);
+    from = posted.length;
+    click(win, win.document.getElementById('explorer-refresh'));
+    assert.ok(ofType(posted.slice(from), 'listDir').some(m => m.path === WD));
+    // A folder added while the storage is full is kept, and saved with
+    // the other page's once there is room again.
+    const ls = win.localStorage;
+    let used = 'filler'.length;
+    for (let i = 0; i < ls.length; i++)
+      used += ls.key(i).length + ls.getItem(ls.key(i)).length;
+    ls.setItem('filler', 'x'.repeat(5000000 - used));
+    addFolderByPath(win, posted, OTHER);
+    assert.deepStrictEqual(stored(), [], 'nothing could be saved');
+    ls.removeItem('filler');
+    otherPageStores([ANOTHER]);
+    storageEvent();
+    // (A row that is on screen keeps its place; the new one comes last.)
+    assert.deepStrictEqual(shown(), [WD, OTHER, ANOTHER]);
+    addFolderByPath(win, posted, '/third');
+    assert.deepStrictEqual(stored(), [ANOTHER, OTHER, '/third']);
+    win.close();
+  });
+
+  await test('A folder removed and added again takes only the reply to its new listing (P258-8)', async () => {
+    const {win, posted} = makePage();
+    openExplorer(win, posted, []);
+    const treeListing = () =>
+      ofType(posted, 'listDir')
+        .filter(m => m.workDir === OTHER && !String(m.token).startsWith('picker:'))
+        .pop();
+    addFolderByPath(win, posted, OTHER);
+    const first = treeListing();
+    click(win, rootRows(win)[1].querySelector('.explorer-root-remove'));
+    addFolderByPath(win, posted, OTHER);
+    const second = treeListing();
+    assert.notStrictEqual(second.token, first.token);
+    send(win, {
+      type: 'dirListing',
+      token: first.token,
+      path: OTHER,
+      root: OTHER,
+      entries: [{name: 'old.txt', path: OTHER + '/old.txt', isDir: false}],
+    });
+    assert.ok(!rowFor(win, OTHER + '/old.txt'), 'the old listing is passed over');
+    assert.ok(rootRows(win)[1].classList.contains('loading'), 'still waiting');
+    answer(win, posted, OTHER, [
+      {name: 'new.txt', path: OTHER + '/new.txt', isDir: false},
+    ], OTHER);
+    assert.ok(rowFor(win, OTHER + '/new.txt'));
+    assert.ok(!rootRows(win)[1].classList.contains('loading'));
+    win.close();
+  });
+
   await test('POSIX folder names may end in a backslash or a space', async () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, []);
@@ -811,7 +922,7 @@ async function main() {
     const A = '/tmp/lit\\name/one';
     const B = '/tmp/lit\\name/two';
     send(win, {type: 'configData', config: {work_dir: A}});
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     answer(
       win,
       posted,
@@ -861,7 +972,7 @@ async function main() {
     });
     const WWD = 'C:\\Repo';
     send(win, {type: 'configData', config: {work_dir: WWD}});
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     answer(
       win,
       posted,
@@ -883,6 +994,7 @@ async function main() {
       tabId: 'tab-1',
     });
     const tabsBefore = all(win, '.chat-tab').length;
+    showApp(win, 'explorer');
     rightClick(win, rowFor(win, WWD + '\\folder'));
     click(win, menuItem(win, 'Delete'));
     confirmDelete(win, rowFor(win, WWD + '\\folder'));
@@ -907,7 +1019,7 @@ async function main() {
     const {win, posted, copied} = makePage();
     const A = '/tmp/lit\\name';
     send(win, {type: 'configData', config: {work_dir: A}});
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     answer(
       win,
       posted,

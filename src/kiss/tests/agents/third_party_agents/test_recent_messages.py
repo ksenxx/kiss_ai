@@ -32,6 +32,7 @@ place: ``main`` prints one JSON array or nothing.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import errno
 import os
@@ -42,6 +43,7 @@ import threading
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -69,6 +71,8 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     recording_server,
 )
 from kiss.tests.agents.third_party_agents.whatsapp_bridge import make_messages_db
+from kiss.tests.conftest import source_pinned_env, wait_for
+from kiss.tests.server.pause import Pause
 
 _MODULE = "kiss.agents.third_party_agents.recent_messages"
 _CHAT = "14155550100@s.whatsapp.net"
@@ -89,7 +93,8 @@ class _Slack(RecordingServer):
     ``search.messages`` answers ``matches``, or ``matches_of`` the
     request's ``Authorization`` header when it holds one; with ``error``
     set Slack refuses every call with it; while ``released`` is cleared
-    it answers no call (only those of the ``held`` headers, if any).
+    it answers no call (only those of the ``held`` headers, if any), and
+    ``holding`` is set once it keeps one back.
     """
 
     def __init__(self, address: tuple[str, int], handler: type) -> None:
@@ -100,6 +105,7 @@ class _Slack(RecordingServer):
         self.error = ""
         self.released = threading.Event()
         self.released.set()
+        self.holding = threading.Event()
 
 
 class _SlackHandler(RecordingHandler):
@@ -110,6 +116,8 @@ class _SlackHandler(RecordingHandler):
         self._read_raw()
         request = self.record_request(None)
         if not slack.held or request["authorization"] in slack.held:
+            if not slack.released.is_set():
+                slack.holding.set()
             slack.released.wait(60)
         if slack.error:
             self._json(200, {"ok": False, "error": slack.error})
@@ -122,10 +130,50 @@ class _SlackHandler(RecordingHandler):
 
 @pytest.fixture
 def slack(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Slack]:
-    """Slack's stand-in, which the Slack channel of this process and of its subprocesses calls."""
+    """Slack's stand-in, which the Slack channel of this process and of its subprocesses calls.
+
+    The subprocesses (which inherit this environment) import this checkout's ``kiss``.
+    """
     with recording_server(_SlackHandler, _Slack) as server:
         monkeypatch.setenv("KISS_SLACK_BASE_URL", server.base_url)
+        monkeypatch.setenv("PYTHONPATH", source_pinned_env()["PYTHONPATH"])
         yield server
+
+
+def _settled(ready: threading.Event, pending: int, futures: list[Any]) -> bool:
+    """Whether *ready* is set and at most *pending* of the readers' *futures* are not done."""
+    return ready.is_set() and sum(not future.done() for future in futures) <= pending
+
+
+def _deadline_after(
+    thread: threading.Thread, ready: threading.Event, pending: int, frame_locals: dict[str, Any]
+) -> bool:
+    """Keep *thread*'s wait for the readers from starting until they are :func:`_settled`.
+
+    A *matching* of :class:`Pause` on :func:`concurrent.futures.wait`, bound with
+    ``partial``, that lets the call go on (for at most 30 seconds of waiting): the
+    deadline of :func:`all_channel_messages` then counts from the state the test set up,
+    not from a cold start of the readers.
+    """
+    if threading.current_thread() is thread:
+        wait_for(partial(_settled, ready, pending, frame_locals["fs"]))
+    return False
+
+
+def _read_at_deadline(
+    since: float, ready: threading.Event, pending: int, timeout: float
+) -> list[dict[str, Any]]:
+    """Return ``all_channel_messages(since, 5, timeout)``, its deadline as :func:`_deadline_after`.
+
+    Args:
+        since: Epoch seconds; only messages newer than it are read.
+        ready: Set once the reader the test keeps back is where it is held.
+        pending: How many readers may still be reading when the deadline starts.
+        timeout: The deadline, counted from there.
+    """
+    gate = partial(_deadline_after, threading.current_thread(), ready, pending)
+    with Pause(concurrent.futures.wait.__code__, gate):
+        return all_channel_messages(since, 5, timeout=timeout)
 
 
 def _now() -> float:
@@ -296,7 +344,7 @@ def test_every_signed_in_slack_workspace_is_read_as_a_section_of_its_own(slack: 
     slack.held = {"Bearer xoxp-of-the-lab"}
     slack.released.clear()
     try:
-        late = all_channel_messages(since, 5, timeout=1.0)
+        late = _read_at_deadline(since, slack.holding, 1, timeout=1.0)
     finally:
         slack.released.set()
     assert late == [
@@ -321,20 +369,20 @@ def test_every_signed_in_slack_workspace_is_read_as_a_section_of_its_own(slack: 
     slack.matches_of[again] = slack.matches_of["Bearer xoxp-of-the-owner"]
     slack_sea._save_token("xoxp-of-the-owner-again", workspace="learningsystems")
     slack.held = {again}
+    slack.holding.clear()
     slack.released.clear()
     sections: list[dict[str, Any]] = []
-    worker = threading.Thread(target=_channel_sections, args=("slack", since, 5, sections))
+    worker = threading.Thread(
+        target=_channel_sections, args=("slack", since, 5, sections), daemon=True
+    )
     worker.start()
     try:
-        asked = time.monotonic()
-        while time.monotonic() < asked + 30 and not any(
-            call["authorization"] == again for call in slack.requests
-        ):
-            time.sleep(0.01)
+        assert slack.holding.wait(30)
         being_read = list(sections)
     finally:
         slack.released.set()
-    worker.join()
+        worker.join(30)
+    assert not worker.is_alive()
     assert being_read == [
         default,
         {"name": "slack", "label": "Slack (learningsystems)", "messages": [],
@@ -405,7 +453,7 @@ def test_a_channel_that_answers_too_late_is_reported_as_timed_out(
     # is read as before.
     slack.released.clear()
     try:
-        late = all_channel_messages(since, 5, timeout=1.0)
+        late = _read_at_deadline(since, slack.holding, 1, timeout=1.0)
     finally:
         slack.released.set()
     assert late == [
@@ -438,38 +486,63 @@ def test_channels_slow_to_look_up_their_sign_in_keep_no_other_from_being_read(
     pipe = tmp_path / "pipe"
     os.mkfifo(pipe)
     reading_end = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
-    writing_end = os.open(pipe, os.O_WRONLY)
-    os.close(reading_end)
-    held = [isolated_kiss_home / "third_party_agents" / file for file in _SIGN_IN_FILES]
-    for file in held:
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.symlink_to(pipe)
     try:
-        late = all_channel_messages(since, 5, timeout=1.0)
+        writing_end = os.open(pipe, os.O_WRONLY)
     finally:
+        os.close(reading_end)
+    held = [isolated_kiss_home / "third_party_agents" / file for file in _SIGN_IN_FILES]
+    ready = threading.Event()
+    ready.set()
+    try:
         for file in held:
-            file.unlink()
-        os.close(writing_end)
-        # The seven lookups end, each having read nothing.  That close is the end of the
-        # file for every reader on Linux.  On macOS it is for the reader that returns first
-        # only: its return takes the mark off the pipe again (XNU fifo_read, "Clear EOF
-        # indication after first such return"), and the others waited on, in worker threads
-        # the interpreter waits for at its exit, so that the test run never ended.  A
-        # writing end is therefore opened and closed again for as long as a reader holds
-        # the pipe; with none left the open is refused with ENXIO.  Any other refusal, as
-        # with no descriptor free for a moment, says nothing about the readers and is tried
-        # again; for ten seconds, after which the test fails rather than hang.
-        refusal: OSError | None = None
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
-                refusal = None
-            except OSError as error:
-                if error.errno == errno.ENXIO:
-                    break
-                refusal = error
-            time.sleep(0.01)
-        else:
-            raise AssertionError("lookups still read the pipe") from refusal
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.symlink_to(pipe)
+        # The deadline starts once only the readers held by the pipe are left: the seven
+        # and Slack's, whose account with no name reads its token file.
+        late = _read_at_deadline(since, ready, len(held), timeout=1.0)
+    finally:
+        # Renamed, the pipe is out of reach of a lookup that has not opened it yet: it
+        # finds no sign-in.  The lookups that have are ended by _drain.
+        try:
+            pipe = pipe.rename(tmp_path / "unreachable")
+        except OSError:
+            # Still reachable: a late lookup is let through for as long as the process runs.
+            threading.Thread(target=_let_through, args=(pipe,), daemon=True).start()
+            raise
+        finally:
+            _drain(pipe, writing_end)
     assert late == in_time
+
+
+def _let_through(pipe: Path) -> None:
+    """Open and close a writing end of *pipe* for ever: a reader that opens it reads its end."""
+    while True:
+        with contextlib.suppress(OSError):  # ENXIO: no reader at the moment
+            os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        time.sleep(0.01)
+
+
+def _drain(pipe: Path, writing_end: int) -> None:
+    """Close the test's *writing_end* of *pipe* and wait until no lookup reads it."""
+    os.close(writing_end)
+    # The held lookups end, each having read nothing.  That close is the end of the
+    # file for every reader on Linux.  On macOS it is for the reader that returns first
+    # only: its return takes the mark off the pipe again (XNU fifo_read, "Clear EOF
+    # indication after first such return"), and the others waited on, in worker threads
+    # the interpreter waits for at its exit, so that the test run never ended.  A
+    # writing end is therefore opened and closed again for as long as a reader holds
+    # the pipe; with none left the open is refused with ENXIO.  Any other refusal, as
+    # with no descriptor free for a moment, says nothing about the readers and is tried
+    # again; for ten seconds, after which the test fails rather than hang.
+    refusal: OSError | None = None
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+            refusal = None
+        except OSError as error:
+            if error.errno == errno.ENXIO:
+                return
+            refusal = error
+        time.sleep(0.01)
+    raise AssertionError("lookups still read the pipe") from refusal

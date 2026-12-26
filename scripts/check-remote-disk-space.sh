@@ -32,7 +32,6 @@
 set -euo pipefail
 
 info() { printf '\033[0;32m[INFO]\033[0m  %s\n' "$*"; }
-warn() { printf '\033[1;33m[WARN]\033[0m  %s\n' "$*"; }
 err()  { printf '\033[0;31m[ERR]\033[0m  %s\n' "$*" >&2; }
 die()  { err "$@"; exit 1; }
 
@@ -51,12 +50,32 @@ DB_BYTES="${DB_BYTES:-0}"
 TARGET="${TARGET:-user@$HOST}"
 
 # --- Scratch files a sync that did not finish may have left ------------------
-for scratch in "$HOME/.kiss/history.db.incoming" "$HOME/.kiss/history.db.outgoing"; do
-    [ -f "$scratch" ] || continue
-    size="$(wc -c < "$scratch" | tr -d ' ')"
-    rm -f "$scratch"
-    info "Removed ~/.kiss/${scratch##*/} ($(human "$size")) on $HOST, left by an interrupted task-database sync."
-done
+# A sync of another deploy to this machine may be writing them or about to
+# read them: they are leftovers only when the flock(2) a sync holds for its
+# whole run on ~/.kiss/history.db.sync.lock is free, and this shell keeps the
+# lock (fd 9) until it exits so that no sync starts while they go.  Emptying
+# the lock file takes the files from a sync whose lock connection dropped
+# while it carried on: its commands on them check that the file still holds
+# its token.  Without python3 no sync runs here (its remote half is python3).
+scratch_is_free() {
+    command -v python3 >/dev/null 2>&1 || return 0
+    exec 9>>"$HOME/.kiss/history.db.sync.lock"
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null \
+        && : > "$HOME/.kiss/history.db.sync.lock"
+}
+INCOMING="$HOME/.kiss/history.db.incoming" OUTGOING="$HOME/.kiss/history.db.outgoing"
+if [ ! -f "$INCOMING" ] && [ ! -f "$OUTGOING" ]; then
+    :
+elif ! scratch_is_free; then
+    info "A task-database sync is running on $HOST: its scratch files in ~/.kiss stay."
+else
+    for scratch in "$INCOMING" "$OUTGOING"; do
+        [ -f "$scratch" ] || continue
+        size="$(wc -c < "$scratch" | tr -d ' ')"
+        rm -f "$scratch"
+        info "Removed ~/.kiss/${scratch##*/} ($(human "$size")) on $HOST, left by an interrupted task-database sync."
+    done
+fi
 
 # --- The filesystem $HOME is on ----------------------------------------------
 # df -P is the portable form: one line per filesystem, 1024-byte blocks,
@@ -76,7 +95,7 @@ fi
 HEADROOM_BYTES=$((NEED_BYTES > DB_BYTES ? NEED_BYTES - DB_BYTES : 0))
 err "Not enough room on $HOST: $(human "$FREE_BYTES") free in $HOME (the $(human "$SIZE_BYTES") filesystem at $MOUNT)," \
     "and the deploy needs about $(human "$NEED_BYTES"):" \
-    "$(human "$DB_BYTES") for the task database (~/.kiss/history.db) plus $(human "$HEADROOM_BYTES") for the checkout," \
+    "$(human "$DB_BYTES") for the task database (~/.kiss/history.db and events.db, with their archive) plus $(human "$HEADROOM_BYTES") for the checkout," \
     "its Python environment (.venv, ~/.cache/uv) and the tools install.sh brings (code-server, Node.js)."
 
 # The five largest things in the home directory, so the reader knows whether

@@ -26,11 +26,12 @@ caller's ``model_config`` is never inherited by another model), which no test ma
 
 from __future__ import annotations
 
-import asyncio
+import os
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -38,7 +39,7 @@ from typing import Any
 import pytest
 import yaml
 
-from kiss.agents.sorcar import agent_dispatch
+from kiss.agents.sorcar import agent_dispatch, persistence
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar.agent_dispatch import (
     NO_OTHER_FAMILY_NOTE,
@@ -56,25 +57,28 @@ from kiss.agents.sorcar.fanout_guard import (
     same_model_conflict,
     undivided_work,
 )
+from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core import config as config_module
 from kiss.core.models.model_families import family_of, other_family_model
 from kiss.core.models.model_info import delete_custom_model, save_custom_model
 from kiss.server import sorcar
-from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.persistence_helpers import close_db
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     IsolatedKissHome,
     OfflineFastModel,
     StandInModelServer,
     finish_response,
+    join_task_threads,
     request_text,
+    serve_local_daemon,
     tool_call_response,
 )
 from kiss.tests.server.pause import Pause
 
 WAYS_OUT = (
     "Ways out: do the work inline in this task; or name the disjoint files/commands in each "
-    "task of a run_parallel; or pass another model or effort (model="
+    "task of a run_parallel; or pass another model or effort"
 )
 PARENT_MARK = "PARENT-TASK"
 
@@ -82,14 +86,62 @@ PARENT_MARK = "PARENT-TASK"
 # --- the daemon ---------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _unpinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear a benchmark pin the environment may carry; the pin tests set it themselves."""
+    monkeypatch.delenv(PIN_TASK_MODEL_ENV, raising=False)
+
+
 @pytest.fixture
 def env() -> Iterator[IsolatedKissHome]:
+    """An isolated home; leaving it checks that nothing of the test still holds it."""
+    owner = persistence._owner_state
+    earlier = set(threading.enumerate())
     home = IsolatedKissHome(prefix="kiss-same-family-dispatch-")
-    home.write_config(classify_tasks=False)
     try:
+        home.write_config(classify_tasks=False)
         yield home
     finally:
+        # A task thread still writing would reopen the DB at the restored path.
+        stragglers = join_task_threads(30.0)
+        workers = _unfinished_loop_workers(earlier, 30.0)
+        close_db()
         home.cleanup()
+        assert not stragglers, f"task threads still alive after 30s: {stragglers}"
+        assert not workers, f"executor workers of the daemon's loop alive after 30s: {workers}"
+        # The home's task-owner marker is released and the previous one is back.
+        assert persistence._owner_state is owner
+        held = [path for path in _open_paths() if path.startswith(str(home.tmpdir))]
+        assert not held, held
+
+
+def _unfinished_loop_workers(earlier: set[threading.Thread], timeout: float) -> list[str]:
+    """Join the loop executor workers started since *earlier*; return the names still alive.
+
+    Closing the daemon's loop tells the workers of its default executor
+    (``asyncio_<n>``) to end without waiting for them.  Each holds a
+    connection to the home's history database, which ``close_db``
+    closes only for a thread that has ended.
+    """
+    deadline = time.monotonic() + timeout
+    workers = [
+        thread for thread in threading.enumerate()
+        if thread not in earlier and thread.name.startswith("asyncio_")
+    ]
+    for worker in workers:
+        worker.join(max(0.0, deadline - time.monotonic()))
+    return [worker.name for worker in workers if worker.is_alive()]
+
+
+def _open_paths() -> list[str]:
+    """Return what this process's open descriptors point at (``[]`` without ``/proc``)."""
+    paths = []
+    for fd in os.listdir("/proc/self/fd") if os.path.isdir("/proc/self/fd") else []:
+        try:
+            paths.append(os.readlink(f"/proc/self/fd/{fd}"))
+        except OSError:  # the listing's own descriptor, closed already
+            pass
+    return paths
 
 
 @pytest.fixture
@@ -97,18 +149,8 @@ def daemon(env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch) -> Iterator[s
     """A real local daemon; yields its endpoint file, which the parent's dispatches use."""
     endpoint_file = str(env.tmpdir / "sorcar-local.json")
     monkeypatch.setenv("KISS_SORCAR_LOCAL", endpoint_file)
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
-    server = RemoteAccessServer(local_endpoint_file=endpoint_file, work_dir=str(env.repo))
-    asyncio.run_coroutine_threadsafe(server.start_private_async(), loop).result(timeout=30)
-    try:
+    with serve_local_daemon(endpoint_file, str(env.repo)):
         yield endpoint_file
-    finally:
-        asyncio.run_coroutine_threadsafe(server.stop_async(), loop).result(timeout=15)
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=5)
-        loop.close()
 
 
 class _ScriptedParent:
@@ -311,40 +353,40 @@ def test_review_with_no_other_family_stays_on_the_callers_model_and_says_so(
 # --- the plan -----------------------------------------------------------------------
 
 
-class _Caller:
-    """A calling agent on the stand-in model whose current task text is *task*."""
-
-    work_dir = ""
-    model_name = STANDIN_MODEL
-    model_config: dict[str, Any] | None = None
-
-    def __init__(self, task: str = "PARENT do the work") -> None:
-        self.task_description = task
+def _caller(task: str = "PARENT do the work") -> SorcarAgent:
+    """A real calling agent on the stand-in model whose current task text is *task*."""
+    agent = SorcarAgent("same-family-caller")
+    agent.work_dir = ""
+    agent.model_name = STANDIN_MODEL
+    agent.model_config = None
+    agent.task_description = task
+    return agent
 
 
 def _plan(task: str, caller: Any = None, **kwargs: Any) -> dict[str, Any] | str:
-    return plan_run_agent("", task, "", parent_agent=caller or _Caller(), **kwargs)
+    return plan_run_agent("", task, "", parent_agent=caller or _caller(), **kwargs)
 
 
-def _only_another_family_configured() -> tuple[OfflineFastModel, str]:
-    """Enter a context with one credential, for a family other than the stand-in's.
+@contextmanager
+def _only_another_family_configured() -> Iterator[str]:
+    """Run the block with one credential, for a family other than the stand-in's.
 
-    Returns:
-        The entered context (the caller exits it) and the second-opinion
-        model it makes :func:`other_family_model` choose.
+    The credentials and ``PATH`` are restored when the block ends, also when
+    the check of the chosen model fails.
+
+    Yields:
+        The second-opinion model the credential makes :func:`other_family_model` choose.
     """
-    offline = OfflineFastModel()
-    offline.__enter__()
-    config_module.DEFAULT_CONFIG.ANTHROPIC_API_KEY = "kiss-test-key"
-    chosen = other_family_model(STANDIN_MODEL)
-    assert chosen and family_of(chosen) == "anthropic", chosen
-    return offline, chosen
+    with OfflineFastModel():
+        config_module.DEFAULT_CONFIG.ANTHROPIC_API_KEY = "kiss-test-key"
+        chosen = other_family_model(STANDIN_MODEL)
+        assert chosen and family_of(chosen) == "anthropic", chosen
+        yield chosen
 
 
 def test_review_on_the_inherited_family_is_rerouted_to_another_family() -> None:
     """A review the call did not pin runs on other_family_model(parent), with the note."""
-    offline, chosen = _only_another_family_configured()
-    try:
+    with _only_another_family_configured() as chosen:
         for task, profile in (
             ("Review the diff for bugs", ""),  # inferred from the text
             ("Verify the listed changes", "review"),  # explicit profile
@@ -362,18 +404,15 @@ def test_review_on_the_inherited_family_is_rerouted_to_another_family() -> None:
         plan = _plan("Review the diff for bugs", model=chosen)
         assert isinstance(plan, dict), plan
         assert plan["model_name"] == chosen and plan["model_note"] == ""
-    finally:
-        offline.__exit__(None, None, None)
 
 
 def test_a_fan_out_is_judged_task_by_task_from_one_plan() -> None:
     """``run_parallel`` plans once; each other task re-makes the prompt and the verdict."""
-    offline, chosen = _only_another_family_configured()
-    try:
+    with _only_another_family_configured() as chosen:
         tasks = ["Verify src/a.py", "Verify src/b.py"]
         first = _plan(tasks[0], tool_profile="review", sibling_tasks=tasks)
         assert isinstance(first, dict), first
-        second = sibling_plan(first, tasks[1], "", _Caller(), tasks, {})
+        second = sibling_plan(first, tasks[1], "", _caller(), tasks, {})
         assert isinstance(second, dict), second
         assert tasks[1] in second["prompt"] and tasks[0] not in second["prompt"]
         assert second["model_name"] == chosen and second["model_note"] == SECOND_OPINION_NOTE
@@ -385,11 +424,9 @@ def test_a_fan_out_is_judged_task_by_task_from_one_plan() -> None:
         mixed = ["Review the diff for bugs", "Implement the feature"]
         first = _plan(mixed[0], sibling_tasks=mixed)
         assert isinstance(first, dict), first
-        refused = sibling_plan(first, mixed[1], "", _Caller(), mixed, {})
+        refused = sibling_plan(first, mixed[1], "", _caller(), mixed, {})
         assert isinstance(refused, str) and "names no file" in refused, refused
-        assert run_agents_parallel("", mixed, parent_agent=_Caller()) == refused
-    finally:
-        offline.__exit__(None, None, None)
+        assert run_agents_parallel("", mixed, parent_agent=_caller()) == refused
 
 
 def test_sea_that_pins_its_model_is_a_pinned_reviewer(tmp_path: Path) -> None:
@@ -402,22 +439,19 @@ def test_sea_that_pins_its_model_is_a_pinned_reviewer(tmp_path: Path) -> None:
         "        return settings | {'model': 'gpt-4o'}\n",
         encoding="utf-8",
     )
-    offline, _chosen = _only_another_family_configured()
-    try:
+    with _only_another_family_configured():
         plan = plan_run_agent(str(tmp_path), "Review the diff for bugs", str(sea),
-                              parent_agent=_Caller())
+                              parent_agent=_caller())
         assert isinstance(plan, dict), plan
         assert plan["model_name"] == "" and plan["model_note"] == ""
         # The same SEA running a non-review child: another model than the caller's may start,
         # the caller's own model at its own effort is the same model with less context.
-        allowed = plan_run_agent(str(tmp_path), "probe the host", str(sea), parent_agent=_Caller())
+        allowed = plan_run_agent(str(tmp_path), "probe the host", str(sea), parent_agent=_caller())
         assert isinstance(allowed, dict), allowed
-        caller = _Caller()
+        caller = _caller()
         caller.model_name = "gpt-4o"
         refused = plan_run_agent(str(tmp_path), "probe the host", str(sea), parent_agent=caller)
         assert isinstance(refused, str) and "a sub-agent on gpt-4o is this task's own" in refused
-    finally:
-        offline.__exit__(None, None, None)
 
 
 def test_sea_with_a_system_prompt_of_its_own_may_run_on_the_callers_model(tmp_path: Path) -> None:
@@ -453,25 +487,25 @@ def test_sea_with_a_system_prompt_of_its_own_may_run_on_the_callers_model(tmp_pa
     )
     with OfflineFastModel():
         refused = plan_run_agent(str(tmp_path), "probe the host", str(plain),
-                                 parent_agent=_Caller())
+                                 parent_agent=_caller())
         assert isinstance(refused, str), refused
         assert f"a sub-agent on {STANDIN_MODEL} is this task's own model" in refused
         for sea in (own, inherited):
             plan = plan_run_agent(str(tmp_path), "probe the host", str(sea),
-                                  parent_agent=_Caller())
+                                  parent_agent=_caller())
             assert isinstance(plan, dict), plan
             assert plan["model_name"] == "" and plan["model_note"] == ""
             assert plan["sea_path"] == str(sea) and plan["inherit"] is True
         # A fan-out of the same SEA is a fan-out: its tasks must name disjoint pieces.
         tasks = ["probe the host", "probe the network"]
-        refused = plan_run_agent(str(tmp_path), tasks[0], str(own), parent_agent=_Caller(),
+        refused = plan_run_agent(str(tmp_path), tasks[0], str(own), parent_agent=_caller(),
                                  siblings=2, sibling_tasks=tasks)
         assert isinstance(refused, str) and "names no file" in refused, refused
         tasks = ["edit src/a.py", "edit src/b.py"]
-        first = plan_run_agent(str(tmp_path), tasks[0], str(own), parent_agent=_Caller(),
+        first = plan_run_agent(str(tmp_path), tasks[0], str(own), parent_agent=_caller(),
                                siblings=2, sibling_tasks=tasks)
         assert isinstance(first, dict), first
-        assert isinstance(sibling_plan(first, tasks[1], str(tmp_path), _Caller(), tasks, {}), dict)
+        assert isinstance(sibling_plan(first, tasks[1], str(tmp_path), _caller(), tasks, {}), dict)
 
 
 def test_daemon_that_pins_its_model_keeps_the_review_on_it(
@@ -479,16 +513,13 @@ def test_daemon_that_pins_its_model_keeps_the_review_on_it(
 ) -> None:
     """A benchmark daemon pins every task to its model: no re-route, and the note says so."""
     monkeypatch.setenv(PIN_TASK_MODEL_ENV, "1")
-    offline, _chosen = _only_another_family_configured()
-    try:
+    with _only_another_family_configured():
         plan = _plan("Review the diff for bugs")
         assert isinstance(plan, dict), plan
         assert plan["model_name"] == ""
         assert plan["model_note"] == (
             "(no other family configured: this daemon pins every task to its model)"
         )
-    finally:
-        offline.__exit__(None, None, None)
 
 
 def test_daemon_that_pins_its_model_refuses_a_sea_that_names_one(
@@ -524,7 +555,7 @@ def test_daemon_that_pins_its_model_refuses_a_sea_that_names_one(
         f"        return settings | {{'model': {STANDIN_MODEL!r}}}\n",
         encoding="utf-8",
     )
-    caller = _Caller("PARENT do the work with sub-agents")  # the family rule lets these pass
+    caller = _caller("PARENT do the work with sub-agents")  # the family rule lets these pass
     monkeypatch.setenv(PIN_TASK_MODEL_ENV, "1")
     refused = plan_run_agent(str(tmp_path), "do the thing", str(other), parent_agent=caller)
     assert isinstance(refused, str) and "pins every task to its model" in refused, refused
@@ -556,7 +587,7 @@ def test_another_model_or_effort_is_allowed_without_pieces() -> None:
         "own effort, the same model with less context"
     ) in refused
     # The launch the family rule refused 29 times on 2026-11-11: Opus medium -> Fable max.
-    caller = _Caller()
+    caller = _caller()
     caller.model_name = "claude-opus-5-5-medium"
     plan = _plan("probe the host", caller=caller, model="claude-fable-5-2-max")
     assert isinstance(plan, dict), plan
@@ -588,7 +619,7 @@ def test_the_effort_a_model_configuration_asks_for_outranks_the_catalogs(tmp_pat
     probe = "probe the host"
     at_high = '{"model_config": {"reasoning_effort": "high"}}'
     at_max = '{"model_config": {"reasoning_effort": "max"}}'
-    caller = _Caller()
+    caller = _caller()
     caller.model_name = "claude-fable-5-2"  # the catalog runs it at high
     assert isinstance(_plan(probe, caller=caller), str)
     # The same name at another effort is another worker; the max alias at high is the caller.
@@ -624,7 +655,7 @@ def test_a_bedrock_id_is_the_claude_model_behind_it() -> None:
     probe = "probe the host"
     us = "bedrock/us.anthropic.claude-opus-4-6-v1:0"
     world = "bedrock/global.anthropic.claude-opus-4-6-v1:0"
-    caller = _Caller()
+    caller = _caller()
     caller.model_name = "claude-opus-4-6"  # the catalog runs it at high
     for same in (us, world, f"{us}-high"):
         refused = _plan(probe, caller=caller, model=same)
@@ -650,7 +681,7 @@ def test_a_bedrock_id_is_the_claude_model_behind_it() -> None:
 def test_a_provider_prefix_comes_off_before_the_effort_alias_is_read() -> None:
     """``anthropic/claude-opus-5-5-max`` is ``claude-opus-5-5-max``, as the factory runs it."""
     probe = "probe the host"
-    caller = _Caller()
+    caller = _caller()
     caller.model_name = "claude-opus-5-5-max"
     assert isinstance(_plan(probe, caller=caller, model="anthropic/claude-opus-5-5-max"), str)
     assert isinstance(_plan(probe, caller=caller, model="anthropic/claude-opus-5-5-medium"), dict)
@@ -675,11 +706,10 @@ def test_refusal_covers_every_shortfall_and_names_the_pin_to_pass() -> None:
     else a strong model of its own family: the first the rule lets through as the
     sub-task would run it.
     """
-    offline, chosen = _only_another_family_configured()
-    try:
+    with _only_another_family_configured() as chosen:
         refused = _plan("probe the host")
         assert isinstance(refused, str), refused
-        assert refused.endswith(f'{WAYS_OUT}"{chosen}").'), refused
+        assert refused.endswith(f'{WAYS_OUT} (model="{chosen}").'), refused
         assert "and one sub-task is no fan-out over disjoint work." in refused
         tasks = ["KID-1 edit src/a.py", "KID-2 say done"]
         refused = _plan(tasks[0], sibling_tasks=tasks)
@@ -697,7 +727,7 @@ def test_refusal_covers_every_shortfall_and_names_the_pin_to_pass() -> None:
         assert allowed["model_name"] == "" and allowed["model_note"] == ""
         # The one credential is the caller's own vendor's: the pin is its model at the nearest
         # effort below its own, else the nearest above, and it passes when passed.
-        caller = _Caller()
+        caller = _caller()
         for model, config, pin in (
             ("claude-fable-5-2", None, "claude-fable-5-2-medium"),
             ("claude-fable-5-2-max", None, "claude-fable-5-2-xhigh"),
@@ -707,7 +737,8 @@ def test_refusal_covers_every_shortfall_and_names_the_pin_to_pass() -> None:
         ):
             caller.model_name, caller.model_config = model, config
             refused = _plan("probe the host", caller=caller)
-            assert isinstance(refused, str) and refused.endswith(f'{WAYS_OUT}"{pin}").'), refused
+            assert isinstance(refused, str), refused
+            assert refused.endswith(f'{WAYS_OUT} (model="{pin}").'), refused
             assert isinstance(_plan("probe the host", caller=caller, model=pin), dict), pin
         # The sub-task's own configuration sets the effort, which outranks an alias's: no
         # alias is a way out, another model of the family is, with that configuration.
@@ -715,19 +746,18 @@ def test_refusal_covers_every_shortfall_and_names_the_pin_to_pass() -> None:
         at_high = '{"model_config": {"reasoning_effort": "high"}}'
         refused = _plan("probe the host", caller=caller, options=at_high)
         assert isinstance(refused, str), refused
-        assert refused.endswith(f'{WAYS_OUT}"claude-opus-5-5").'), refused
+        assert refused.endswith(f'{WAYS_OUT} (model="claude-opus-5-5").'), refused
         alias = _plan("probe the host", caller=caller, model="claude-fable-5-2-medium",
                       options=at_high)
         assert isinstance(alias, str), alias
         pinned = _plan("probe the host", caller=caller, model="claude-opus-5-5", options=at_high)
         assert isinstance(pinned, dict), pinned
-    finally:
-        offline.__exit__(None, None, None)
     with OfflineFastModel():  # a model without effort aliases, its vendor's the one credential
         config_module.DEFAULT_CONFIG.OPENAI_API_KEY = "kiss-test-key"
         caller.model_name, caller.model_config = "gpt-4o", None
         refused = _plan("probe the host", caller=caller)
-        assert isinstance(refused, str) and refused.endswith(f'{WAYS_OUT}"gpt-6-astra").'), refused
+        assert isinstance(refused, str), refused
+        assert refused.endswith(f'{WAYS_OUT} (model="gpt-6-astra").'), refused
         assert isinstance(_plan("probe the host", caller=caller, model="gpt-6-astra"), dict)
     with OfflineFastModel():  # the caller's own name inherits its effort: no way out, not named
         config_module.DEFAULT_CONFIG.GEMINI_API_KEY = "kiss-test-key"
@@ -754,13 +784,13 @@ def test_review_that_asks_for_changes_is_implementation_work_and_is_refused() ->
 def test_only_the_current_chat_task_counts_as_the_parents_ask() -> None:
     """An earlier task of the chat that asked for sub-agents does not license a later one."""
     history = f"use sub-agents here\n\n{CHAT_TASK_HEADING} (work on it now)\n\nprobe the host"
-    refused = _plan("say done", caller=_Caller(history))
+    refused = _plan("say done", caller=_caller(history))
     assert isinstance(refused, str) and WAYS_OUT in refused, refused
-    allowed = _plan("say done", caller=_Caller(f"{history} with a second opinion"))
+    allowed = _plan("say done", caller=_caller(f"{history} with a second opinion"))
     assert isinstance(allowed, dict), allowed
     for ask in ("Subagents", "a sub-task", "subtasks", "run_parallel", "run_agent",
                 "parallel agents", "adversarial testing", "adversarial training", "a reviewer"):
-        assert isinstance(_plan("say done", caller=_Caller(f"do it with {ask}")), dict), ask
+        assert isinstance(_plan("say done", caller=_caller(f"do it with {ask}")), dict), ask
 
 
 def test_children_that_inherit_nothing_are_left_alone(env: IsolatedKissHome) -> None:

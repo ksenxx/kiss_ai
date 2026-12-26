@@ -38,6 +38,7 @@ from kiss.agents.sorcar.sea_commands import check_sea, evaluate_sea, load_sea, r
 from kiss.agents.sorcar.sea_settings import SeaError
 from kiss.agents.sorcar.skills import Skill, load_skill_content
 from kiss.tests.agents.sorcar.conftest import isolated_sea_registry
+from kiss.tests.agents.sorcar.conftest import write_sea as _write_sea
 
 
 @pytest.fixture(autouse=True)
@@ -45,14 +46,6 @@ def _reset_sea_commands() -> Iterator[None]:
     """Drop the registry state before and after each test, and the test ``SEAS.md``."""
     with isolated_sea_registry():
         yield
-
-
-def _write_sea(folder: Path, name: str, source: str) -> Path:
-    """Write ``<folder>/<name>/<name>_sea.py`` with *source* and return it."""
-    path = folder / name / f"{name}_sea.py"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source, encoding="utf-8")
-    return path
 
 
 _UNREGISTERED_HOOK_SEA = """\

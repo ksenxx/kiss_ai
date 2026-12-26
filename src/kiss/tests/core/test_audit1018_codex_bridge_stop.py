@@ -33,6 +33,7 @@ Findings of the 2026-10-18 core audit, each reproduced end to end:
 from __future__ import annotations
 
 import _thread
+import contextlib
 import functools
 import json
 import socket
@@ -50,7 +51,12 @@ from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.core import stop_signal, tool_interrupt
 from kiss.core.kiss_agent import KISSAgent, NativeTurn
 from kiss.core.kiss_error import BudgetExceededError
-from kiss.core.models.codex_mcp_bridge import STOP_WAIT_SECONDS, ServedCall, ToolBridge
+from kiss.core.models.codex_mcp_bridge import (
+    STOP_WAIT_SECONDS,
+    ServedCall,
+    ToolBridge,
+    _BridgeHandler,
+)
 from kiss.core.models.codex_model import CodexModel
 from kiss.core.models.model import _CLIProcess, _StreamReadTimeoutError
 from kiss.core.tool_interrupt import (
@@ -72,6 +78,7 @@ from kiss.tests.core.test_codex_mcp_bridge import (
     exhaust,
 )
 from kiss.tests.lock_injection import hammer
+from kiss.tests.server.pause import Pause
 
 
 def _schema(*names: str) -> list[dict[str, Any]]:
@@ -367,6 +374,13 @@ def test_fatal_limit_on_the_bridge_ends_the_turn_at_once(
     assert len(tool_msgs) == 1 and "budget exceeded" in tool_msgs[0]
 
 
+def _handled_by(server: object, entered: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note a handler of *server* starting, and let it go on: a *matching* of ``Pause``."""
+    if frame_locals["self"].server is server:
+        entered.set()
+    return False
+
+
 def test_a_call_still_being_read_when_the_block_ends_is_refused() -> None:
     """A handler accepted but not yet registered when the block ends runs no tool after it.
 
@@ -380,15 +394,21 @@ def test_a_call_still_being_read_when_the_block_ends_is_refused() -> None:
         executed.append(call)
         return call["name"], "done"
 
-    with ToolBridge(NOOP_SCHEMA, execute) as bridge:
-        port = bridge.port
-        client = socket.create_connection(("127.0.0.1", port))
-        request = {"op": "call", "name": "noop", "arguments": {}, "token": bridge._server.token}
-        client.sendall(json.dumps(request)[:-1].encode())  # no "}" and newline yet
-        time.sleep(0.3)  # the handler is accepted and blocked in readline
-    client.sendall(b"}\n")
-    reply = json.loads(client.makefile("rb").readline())
-    client.close()
+    entered = threading.Event()
+    with contextlib.ExitStack() as stack:
+        with ToolBridge(NOOP_SCHEMA, execute) as bridge:
+            handle = _BridgeHandler.handle.__code__
+            with Pause(handle, functools.partial(_handled_by, bridge._server, entered)):
+                client = stack.enter_context(
+                    socket.create_connection(("127.0.0.1", bridge.port), timeout=15)
+                )
+                token = bridge._server.token
+                request = {"op": "call", "name": "noop", "arguments": {}, "token": token}
+                client.sendall(json.dumps(request)[:-1].encode())  # no "}" and newline yet
+                # The block may end only once this bridge's handler is reading.
+                assert entered.wait(10), "the bridge never accepted the client"
+        client.sendall(b"}\n")
+        reply = json.loads(client.makefile("rb").readline())
     assert reply == {"error": "KISSError: the KISS tool bridge is closed"}
     assert executed == []
 

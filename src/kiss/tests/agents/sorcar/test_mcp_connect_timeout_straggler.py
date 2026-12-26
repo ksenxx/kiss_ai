@@ -25,9 +25,6 @@ real MCP stdio transport; no mocks.
 
 from __future__ import annotations
 
-import os
-import signal
-import subprocess
 import sys
 import threading
 import time
@@ -42,18 +39,14 @@ from kiss.agents.sorcar import mcp_servers
 from kiss.agents.sorcar.mcp_servers import MCPManager, MCPServerConfig
 from kiss.core import tool_interrupt
 from kiss.core.processes import pid_alive as _pid_alive
-from kiss.tests.agents.sorcar.test_mcp_connection_lifecycle import _run_under_hook
+from kiss.tests.agents.sorcar.test_mcp_connection_lifecycle import (
+    _run_under_hook,
+    _stop_at_the_orphan_append,
+)
 
-
-def _force_kill(pid: int) -> None:
-    """Kill a leaked child outright (``SIGKILL``; ``taskkill`` on Windows)."""
-    try:
-        if sys.platform == "win32":
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
+# A child the manager failed to reap is left to ``kiss.tests.subprocess_reaper``,
+# which holds its ``Popen``: killing a bare pid number here could hit an
+# unrelated process that reused it.
 
 
 def _wait_pid_dead(pid: int, deadline_s: float) -> bool:
@@ -101,7 +94,6 @@ def test_connect_timeout_straggler_killed_on_shutdown(
     monkeypatch.setattr(mcp_servers, "CONNECT_TIMEOUT", 1.0)
     pidfile = tmp_path / "child.pid"
     manager = MCPManager()
-    child_pid = 0
     try:
         conn = manager.connect(_spawn_silent_config(pidfile, "silent-shutdown"))
         assert conn.error, "timed-out connect must stamp an error"
@@ -114,8 +106,6 @@ def test_connect_timeout_straggler_killed_on_shutdown(
         )
     finally:
         manager.shutdown()
-        if child_pid and _pid_alive(child_pid):
-            _force_kill(child_pid)
 
 
 @pytest.mark.slow
@@ -128,28 +118,26 @@ def test_stopped_connect_waiter_leaves_the_handshake_its_deadline(
     Stop injected into that thread took the only deadline with it, and
     the silent child sat in the pool for ever, unready and so never
     evicted, its task never cancelled.  The handshake now carries its
-    own deadline on the manager loop.  The deadline leaves the Stop time
-    to land while ``connect()`` still waits: under load the child can take
-    over a second to write its pid, and a waiter that timed out first
-    returns without the Stop.
+    own deadline on the manager loop.  The waiter stops itself as it
+    enters its wait for the handshake, so the Stop always lands while
+    ``connect()`` still waits.
     """
     timeout = 5.0
     monkeypatch.setattr(mcp_servers, "CONNECT_TIMEOUT", timeout)
     pidfile = tmp_path / "child.pid"
     config = _spawn_silent_config(pidfile, "silent-stopped-waiter")
     manager = MCPManager(max_connections=1)
-    child_pid = 0
     errors: list[BaseException] = []
+    waiter = threading.Thread(
+        target=_run_under_hook,
+        args=(_stop_as_the_wait_starts, partial(manager.connect, config), errors),
+    )
     try:
-        waiter = threading.Thread(
-            target=_run_under_hook, args=(None, partial(manager.connect, config), errors),
-        )
         waiter.start()
+        waiter.join(30)
+        assert not waiter.is_alive(), "the stopped connect() never returned"
+        assert len(errors) == 1 and isinstance(errors[0], KeyboardInterrupt), errors
         child_pid = _read_child_pid(pidfile)
-        assert waiter.ident is not None
-        tool_interrupt.inject_async_exception(waiter.ident, KeyboardInterrupt)
-        waiter.join(10)
-        assert not waiter.is_alive() and isinstance(errors[0], KeyboardInterrupt), errors
         grace = mcp_servers._CONNECT_STRAGGLER_GRACE_S
         assert _wait_pid_dead(child_pid, timeout + grace + 15.0), (
             "silent MCP child survived its stopped connect() waiter — the "
@@ -171,19 +159,29 @@ def test_stopped_connect_waiter_leaves_the_handshake_its_deadline(
         assert list(manager._connections.values()) == [good]
     finally:
         manager.shutdown()
-        if child_pid and _pid_alive(child_pid):
-            _force_kill(child_pid)
+        if waiter.ident is not None:
+            waiter.join(30)
+
+
+def _stop_as_the_wait_starts(frame: FrameType, event: str, arg: Any) -> None:
+    """Profile hook: inject the task Stop as ``connect()`` starts waiting for the handshake."""
+    if event == "call" and frame.f_code is tool_interrupt.wait_interruptible.__code__:
+        sys.setprofile(None)
+        tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
 
 
 def _spawn_gated_config(pidfile: Path, go: Path, name: str) -> MCPServerConfig:
-    """A real FastMCP child that records its pid, then serves only once *go* exists."""
+    """A real FastMCP child that records its pid, then serves tool ``sentinel`` once *go* exists."""
     code = (
         "import os, time\n"
         "from mcp.server.fastmcp import FastMCP\n"
+        "mcp = FastMCP('gated')\n"
+        "mcp.tool(name='sentinel')(lambda: 'ok')\n"
         f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
-        f"while not os.path.exists({str(go)!r}):\n"
+        "deadline = time.monotonic() + 120\n"
+        f"while not os.path.exists({str(go)!r}) and time.monotonic() < deadline:\n"
         "    time.sleep(0.02)\n"
-        "FastMCP('gated').run()\n"
+        "mcp.run()\n"
     )
     return MCPServerConfig(
         name=name, transport="stdio", command=sys.executable, args=("-c", code),
@@ -192,14 +190,23 @@ def _spawn_gated_config(pidfile: Path, go: Path, name: str) -> MCPServerConfig:
 
 def _stop_as_the_orphaning_returns(frame: FrameType, event: str, arg: Any) -> None:
     """Profile hook: inject the task Stop as ``_orphan_timed_out`` has just orphaned the record."""
-    if event == "return" and frame.f_code is MCPManager._orphan_timed_out.__code__ and arg:
+    if (event == "return" and frame.f_code is MCPManager._orphan_timed_out.__code__
+            and frame.f_locals["conn"] in frame.f_locals["self"]._orphans):
         sys.setprofile(None)
         tool_interrupt.inject_async_exception(threading.get_ident(), KeyboardInterrupt)
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize(
+    "hook",
+    [
+        _stop_as_the_orphaning_returns,
+        partial(_stop_at_the_orphan_append, MCPManager._orphan_timed_out),
+    ],
+    ids=["once-orphaned", "before-it-is-an-orphan"],
+)
 def test_stop_as_the_timed_out_connection_is_orphaned_still_stops_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    hook: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Stop landing right after the orphaning must not leave a live, never-stopped connection.
 
@@ -210,22 +217,26 @@ def test_stop_as_the_timed_out_connection_is_orphaned_still_stops_it(
     handshake's own deadline then connected and parked for ever, its
     child alive until the daemon's shutdown, since no eviction looks at
     the orphans.  The stop is now signalled under the lock, as the
-    eviction does.
+    eviction does, and the record leaves the pool for the orphans in
+    one step no Stop splits.
     """
     monkeypatch.setattr(mcp_servers, "CONNECT_TIMEOUT", 1.0)
+    # A generous grace: neither the straggler reaper nor the handshake's
+    # own deadline may end the connection before the handshake lands.
+    monkeypatch.setattr(mcp_servers, "_CONNECT_STRAGGLER_GRACE_S", 60.0)
     pidfile, go = tmp_path / "child.pid", tmp_path / "go"
     config = _spawn_gated_config(pidfile, go, "gated-orphan")
     manager = MCPManager()
-    child_pid = 0
     errors: list[BaseException] = []
+    waiter = threading.Thread(
+        target=_run_under_hook,
+        args=(hook, partial(manager.connect, config), errors),
+    )
     try:
-        waiter = threading.Thread(
-            target=_run_under_hook,
-            args=(_stop_as_the_orphaning_returns, partial(manager.connect, config), errors),
-        )
         waiter.start()
         waiter.join(30)
-        assert not waiter.is_alive() and isinstance(errors[0], KeyboardInterrupt), errors
+        assert not waiter.is_alive(), "the stopped connect() never returned"
+        assert len(errors) == 1 and isinstance(errors[0], KeyboardInterrupt), errors
         child_pid = _read_child_pid(pidfile)
         assert _pid_alive(child_pid), "child should still be waiting to serve"
         [conn] = manager._orphans
@@ -235,11 +246,19 @@ def test_stop_as_the_timed_out_connection_is_orphaned_still_stops_it(
         assert conn.finished.wait(20), (
             "the orphaned connection parked for ever: its stop was never signalled"
         )
+        assert [tool.name for tool in conn.tools] == ["sentinel"], (
+            f"the handshake never landed, so nothing was parked: {conn.error}"
+        )
         assert _wait_pid_dead(child_pid, 20.0), "the orphaned connection's child survived"
+        deadline = time.monotonic() + 10
+        while manager._orphans and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not manager._orphans, "the finished orphan was kept until the shutdown"
     finally:
+        go.write_text("go", encoding="utf-8")
         manager.shutdown()
-        if child_pid and _pid_alive(child_pid):
-            _force_kill(child_pid)
+        if waiter.ident is not None:
+            waiter.join(30)
 
 
 @pytest.mark.slow
@@ -250,7 +269,6 @@ def test_connect_timeout_straggler_killed_after_grace(
     monkeypatch.setattr(mcp_servers, "CONNECT_TIMEOUT", 1.0)
     pidfile = tmp_path / "child.pid"
     manager = MCPManager()
-    child_pid = 0
     try:
         conn = manager.connect(_spawn_silent_config(pidfile, "silent-grace"))
         assert conn.error, "timed-out connect must stamp an error"
@@ -262,5 +280,3 @@ def test_connect_timeout_straggler_killed_after_grace(
         )
     finally:
         manager.shutdown()
-        if child_pid and _pid_alive(child_pid):
-            _force_kill(child_pid)

@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import io
-from collections.abc import Generator
 from typing import Any
 
 import pytest
@@ -28,7 +27,6 @@ from kiss.core.print_to_console import ConsolePrinter
 from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
-    serve,
     text_part,
 )
 from kiss.tests.core.models.openai_sse_harness import (
@@ -39,12 +37,6 @@ from kiss.tests.core.models.openai_sse_harness import (
 )
 
 _IMAGE_MODEL = "gemini-3.1-flash-image"
-
-
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
 
 
 def _image_usage(image_tokens: int) -> dict[str, Any]:

@@ -22,7 +22,6 @@ injected into the thread — a test double — to reproduce.
 
 from __future__ import annotations
 
-import inspect
 import os
 import shlex
 import sys
@@ -56,15 +55,32 @@ def _wait_for(path: Path, timeout: float = 10.0) -> None:
     assert path.exists(), f"{path.name} never appeared"
 
 
+def _gated_command(tmp_path: Path) -> tuple[str, Path, Path, Path]:
+    """Return a job command whose first run waits for a release file, and its paths.
+
+    Every run appends to ``runs.log``.  Only the run that creates the
+    ``claim`` directory (``mkdir`` is atomic) touches ``started`` and
+    waits, for at most 30 s, for ``release``: a duplicate run wrongly
+    admitted while the first one waits records itself and exits, so it
+    can never hold the test's controller away from its release.
+
+    Returns:
+        ``(command, started, release, runs)``.
+    """
+    started, release, runs = tmp_path / "started", tmp_path / "release", tmp_path / "runs.log"
+    claim = shlex.quote(str(tmp_path / "claim"))
+    command = (
+        f"echo run >> {shlex.quote(str(runs))}; "
+        f"if mkdir {claim} 2>/dev/null; then touch {shlex.quote(str(started))}; i=0; "
+        f"while [ ! -f {shlex.quote(str(release))} ] && [ $i -lt 600 ]; "
+        f"do sleep 0.05; i=$((i+1)); done; fi; echo done"
+    )
+    return command, started, release, runs
+
+
 def test_run_now_is_registered_and_refused_while_running(tmp_path: Path) -> None:
     """A run_now run blocks a tick and a second run_now of the same job."""
-    started = tmp_path / "started"
-    release = tmp_path / "release"
-    runs = tmp_path / "runs.log"
-    command = (
-        f"echo run >> {shlex.quote(str(runs))}; touch {shlex.quote(str(started))}; "
-        f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.05; done; echo done"
-    )
+    command, started, release, runs = _gated_command(tmp_path)
     created = yaml.safe_load(
         cron_job(
             "create",
@@ -72,6 +88,7 @@ def test_run_now_is_registered_and_refused_while_running(tmp_path: Path) -> None
             command=command,
             schedule="every 1h",
             deliver="local",
+            timeout="60",
         )
     )
     job_id = created["created"]["id"]
@@ -132,43 +149,34 @@ def test_run_now_stopped_between_registration_and_run_is_unregistered(tmp_path: 
 
     The server's stop watchdog injects ``KeyboardInterrupt`` at an
     arbitrary bytecode; this test delivers one at exactly the first
-    line after the registration block through ``sys.settrace`` (which
-    only traces this thread), then checks the job is not stuck as
-    "already running" for the next ``run_now``.
+    line of ``cron_job`` that runs once this thread is registered,
+    through ``sys.settrace`` (which only traces this thread), then
+    checks the job is not stuck as "already running" for the next
+    ``run_now``.
     """
     created = yaml.safe_load(
         cron_job("create", name="x", command="echo hi", schedule="every 1h", deliver="local")
     )
     job_id = created["created"]["id"]
-    source_lines = inspect.getsource(cron_agent).splitlines()
-    first_line = inspect.getsourcelines(cron_job)[1]
-    claimed_line = next(
-        first_line + i
-        for i, line in enumerate(source_lines[first_line - 1 :])
-        if line.strip() == "if not claimed:"
-    )
     me = threading.current_thread()
 
     def interrupt_after_registration(frame: Any, event: str, _arg: Any) -> Any:
         if frame.f_code is not cron_job.__code__:
-            return None
-        # The first statement after the registration block (the
-        # ``locked_call`` of ``_claim_run`` under the jobs lock), i.e.
-        # once both locks are released again.
-        if (
-            event == "line"
-            and frame.f_lineno >= claimed_line
-            and cron_agent._running.get(job_id) is me
-        ):
+            return None  # no line events inside the locked registration call
+        # The first line event in ``cron_job``'s own frame once this
+        # thread is registered: the ``locked_call`` of ``_claim_run``
+        # has returned, so ``_running_lock`` is released again.
+        if event == "line" and cron_agent._running.get(job_id) is me:
             raise KeyboardInterrupt
         return interrupt_after_registration
 
+    previous = sys.gettrace()
     sys.settrace(interrupt_after_registration)
     try:
         with pytest.raises(KeyboardInterrupt):
             cron_job("run_now", job_id=job_id)
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
     assert job_id not in cron_agent.running_job_ids()
     assert yaml.safe_load(cron_job("run_now", job_id=job_id))["ran"]["last_status"] == "ok"
 
@@ -185,15 +193,11 @@ def test_run_now_from_a_dispatched_cron_session_registers_canonically(tmp_path: 
 
     loaded_cron_job = load_sea(Path(cron_agent.__file__)).tools([])[0]
     assert loaded_cron_job is not cron_job
-    started = tmp_path / "started"
-    release = tmp_path / "release"
-    runs = tmp_path / "runs.log"
-    command = (
-        f"echo run >> {shlex.quote(str(runs))}; touch {shlex.quote(str(started))}; "
-        f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.05; done"
-    )
+    command, started, release, runs = _gated_command(tmp_path)
     created = yaml.safe_load(
-        loaded_cron_job("create", name="slow", command=command, schedule="every 1h")
+        loaded_cron_job(
+            "create", name="slow", command=command, schedule="every 1h", timeout="60",
+        )
     )
     job_id = created["created"]["id"]
     jobs = load_jobs()
@@ -243,9 +247,11 @@ def test_stop_scheduler_thread_joins_the_loop_before_forgetting_the_endpoint(
     endpoint = tmp_path / "sorcar-local.json"
     for _ in range(10):
         stop = cron_agent.start_scheduler_thread(interval=0.01, endpoint_file=str(endpoint))
-        assert stop.thread.name == "kiss-cron-scheduler"
-        assert cron_agent._daemon_endpoint_file == str(endpoint)
-        cron_agent.stop_scheduler_thread(stop)
+        try:
+            assert stop.thread.name == "kiss-cron-scheduler"
+            assert cron_agent._daemon_endpoint_file == str(endpoint)
+        finally:
+            cron_agent.stop_scheduler_thread(stop)
         assert not stop.thread.is_alive()
         assert cron_agent._daemon_endpoint_file is None
 
@@ -268,35 +274,41 @@ def test_timed_out_command_with_pipe_holding_straggler_is_reaped(tmp_path: Path)
     :func:`cron_agent._kill_command_tree`) that inherits the job's
     stdout/stderr pipes.  The bounded drain after the kill then times
     out; the runner must close its pipe ends and reap the killed shell
-    instead of leaving it a zombie with a ``ResourceWarning``.
+    instead of leaving it a zombie with a ``ResourceWarning``.  The
+    straggler ends itself once ``release`` appears (the ``finally``
+    touches it however the test ends) or after 60 s.
     """
     if os.name == "nt" or not Path("/usr/bin/setsid").exists() or not os.path.isdir("/proc"):
         pytest.skip("POSIX setsid and /proc required")
     shell_pid_file = tmp_path / "shell.pid"
-    orphan_pid_file = tmp_path / "orphan.pid"
-    inner = f"echo $$ > {shlex.quote(str(orphan_pid_file))}; exec sleep 300"
+    ready = tmp_path / "straggler.ready"
+    release = tmp_path / "release"
+    inner = (
+        f"touch {shlex.quote(str(ready))}; i=0; "
+        f"while [ ! -f {shlex.quote(str(release))} ] && [ $i -lt 1200 ]; "
+        f"do sleep 0.05; i=$((i+1)); done"
+    )
+    # shell.pid is complete before the straggler is forked, so before ``ready``.
     command = (
         f"echo $$ > {shlex.quote(str(shell_pid_file))}; "
         f"( setsid sh -c {shlex.quote(inner)} & ); sleep 300"
     )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        start = time.monotonic()
-        status, text = cron_agent._run_command_job(
-            {"id": "t-straggler", "command": command},
-            tmp_path,
-            0.5,
-        )
-        elapsed = time.monotonic() - start
     try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            start = time.monotonic()
+            # 2 s: room for the shell and setsid to start the straggler first.
+            status, text = cron_agent._run_command_job(
+                {"id": "t-straggler", "command": command},
+                tmp_path,
+                2.0,
+            )
+            elapsed = time.monotonic() - start
         assert status == "error"
-        assert text == "command timed out after 0.5s"
+        assert text == "command timed out after 2s"
         assert elapsed < 30
-        _wait_for(orphan_pid_file, timeout=1.0)
+        _wait_for(ready)  # started within the 2 s, so it outlived the kill
         assert not _is_zombie(int(shell_pid_file.read_text().strip()))
         assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
     finally:
-        try:
-            os.kill(int(orphan_pid_file.read_text().strip()), 9)
-        except (OSError, ValueError):
-            pass
+        release.touch()

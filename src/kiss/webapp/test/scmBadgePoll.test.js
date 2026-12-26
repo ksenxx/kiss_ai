@@ -3,68 +3,18 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-// End-to-end (JSDOM) tests for the badge poll of the Explorer · Source
-// Control header: once the daemon is connected, main.js asks git for
-// the workspace's status every 5 s (gitStatus only, under the current
-// token) so the badge counts the files being modified even while the
-// section is folded or shows the Explorer, the tab picked on a first
-// visit; the poll pauses while the page is hidden or the daemon is
-// away, and a workspace the view has not loaded yet is loaded whole.
+// End-to-end (JSDOM) tests for the Source Control tile's badge. Once the
+// daemon is connected, main.js asks git for the workspace's status every
+// 5 s (gitStatus only, under the current token), even with the app closed.
+// The poll pauses while the page is hidden, the daemon is away or both
+// the panel and app are off screen. An unloaded workspace loads whole.
 
 'use strict';
 
 const assert = require('assert');
-const {
-  makePage: makeChatPage,
-  send,
-  stubRaf,
-  fakeMatchMedia,
-  fakeIntervals,
-  ofType,
-  lastMsg,
-  byId,
-} = require('./simplify2_harness');
-
-const WD = '/ws/repo';
-
-function makePage(narrow) {
-  let clock;
-  const {win, posted} = makeChatPage({
-    bodyClass: 'remote-chat',
-    extraScripts: ['marked.min.js'],
-    beforeScripts(win) {
-      clock = fakeIntervals(win);
-      stubRaf(win);
-      fakeMatchMedia(win, !narrow);
-    },
-  });
-  return {win, posted, clock};
-}
-
-function statusReply(token, n) {
-  const changes = [];
-  for (let i = 0; i < n; i += 1) {
-    changes.push({
-      path: 'f' + i + '.py',
-      absPath: WD + '/f' + i + '.py',
-      status: 'M',
-      group: 'changes',
-    });
-  }
-  return {
-    type: 'gitStatus',
-    token,
-    workDir: WD,
-    repo: WD,
-    branch: 'main',
-    changes,
-  };
-}
-
-/** Pick the Source Control tab: its view is then the one on show. */
-function showSourceControl(win) {
-  byId(win, 'meta-scm-tab').click();
-}
+const {send, ofType, lastMsg, byId} = require('./simplify2_harness');
+const {showApp, scmBadge} = require('./ui_antipattern_harness');
+const {WD, makePage, statusReply} = require('./scm_badge_helpers');
 
 function setHidden(win, hidden) {
   Object.defineProperty(win.document, 'hidden', {
@@ -83,12 +33,9 @@ function subjects(win) {
 
 function testBadgeFollowsTheWorkingTree() {
   const {win, posted, clock} = makePage();
-  const section = byId(win, 'meta-explorer');
-  // Folded: the view itself is not loaded, only the badge matters.
-  if (!section.classList.contains('collapsed'))
-    section
-      .querySelector('.meta-section-toggle')
-      .dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
+  // The app has not opened: only the tile and its badge are on screen.
+  assert.ok(byId(win, 'app-dock').contains(byId(win, 'source-control-app')));
+  assert.ok(scmBadge(win).hidden);
   send(win, {type: 'daemonStatus', connected: true});
   send(win, {type: 'configData', config: {work_dir: WD}});
   const before = ofType(posted, 'gitStatus').length;
@@ -104,8 +51,9 @@ function testBadgeFollowsTheWorkingTree() {
     'the first tick loads the unloaded workspace whole (status + log)',
   );
   send(win, statusReply(st[st.length - 1].token, 3));
+  assert.ok(!scmBadge(win).hidden);
   assert.strictEqual(
-    byId(win, 'scm-hdr-count').textContent,
+    scmBadge(win).textContent,
     '3',
     'the badge shows the number of modified files',
   );
@@ -122,9 +70,10 @@ function testBadgeFollowsTheWorkingTree() {
     'a same-workspace tick does not re-ask for the log',
   );
   send(win, statusReply(again[again.length - 1].token, 1));
-  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '1');
+  assert.strictEqual(scmBadge(win).textContent, '1');
   send(win, statusReply(again[again.length - 1].token, 0));
-  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '');
+  assert.strictEqual(scmBadge(win).textContent, '');
+  assert.ok(scmBadge(win).hidden, 'a clean tree hides the badge');
   win.close();
   console.log('  ok - the badge follows the working tree every 5 s');
 }
@@ -178,19 +127,17 @@ function testNoWorkspaceNoPoll() {
     n,
     'without a workspace there is nothing to count',
   );
-  // A workspace with a changed file, counted behind the Explorer's
-  // tab (the one picked).  Once the chat has no workspace again the
-  // count, of a repository that is no longer the chat's, goes at once,
-  // out of sight as the Source Control view is, and git is asked for
-  // nothing.
+  // Count a changed file while Explorer is on screen. Leaving the
+  // workspace clears the count without opening Source Control.
+  showApp(win, 'explorer');
   send(win, {type: 'configData', config: {work_dir: WD}});
   clock.tick(5000);
   send(win, statusReply(lastToken(posted), 1));
-  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '1');
+  assert.strictEqual(scmBadge(win).textContent, '1');
   const asked = ofType(posted, 'gitStatus').length;
   send(win, {type: 'configData', config: {work_dir: ''}});
   assert.strictEqual(
-    byId(win, 'scm-hdr-count').textContent,
+    scmBadge(win).textContent,
     '',
     'the count goes with the workspace, whichever tab is picked',
   );
@@ -234,7 +181,7 @@ function lastToken(posted) {
 function testUnchangedPollReplyKeepsFocus() {
   const {win, posted, clock} = makePage();
   const doc = win.document;
-  showSourceControl(win);
+  showApp(win, 'source-control');
   send(win, {type: 'daemonStatus', connected: true});
   send(win, {type: 'configData', config: {work_dir: WD}});
   const tok = lastToken(posted);
@@ -256,7 +203,7 @@ function testUnchangedPollReplyKeepsFocus() {
   );
   assert.ok(rows[1].isConnected, 'the row was not rebuilt');
   assert.ok(commit.isConnected, 'the graph was not rebuilt');
-  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '3');
+  assert.strictEqual(scmBadge(win).textContent, '3');
 
   // The graph row keeps its focus too.
   commit.focus();
@@ -272,14 +219,14 @@ function testUnchangedPollReplyKeepsFocus() {
     1,
     'a changed reply rebuilds the list',
   );
-  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '1');
+  assert.strictEqual(scmBadge(win).textContent, '1');
   win.close();
   console.log(
     '  ok - an unchanged poll reply keeps focus; a changed one updates',
   );
 }
 
-function testNoPollWhileThePanelIsOffScreen() {
+function testPollWhilePanelOrAppIsOnScreen() {
   // Phone: the task-info panel is a drawer that starts closed.
   {
     const {win, posted, clock} = makePage(true);
@@ -299,6 +246,16 @@ function testNoPollWhileThePanelIsOffScreen() {
     assert.ok(
       ofType(posted, 'gitStatus').length > n,
       'the open drawer polls again',
+    );
+    send(win, statusReply(lastToken(posted), 0));
+    showApp(win, 'source-control');
+    assert.ok(!byId(win, 'meta-panel').classList.contains('open'));
+    const opened = ofType(posted, 'gitStatus').length;
+    clock.tick(5000);
+    assert.strictEqual(
+      ofType(posted, 'gitStatus').length,
+      opened + 1,
+      'the open app keeps polling after the phone drawer closes',
     );
     win.close();
   }
@@ -330,7 +287,7 @@ function testNoPollWhileThePanelIsOffScreen() {
     );
     win.close();
   }
-  console.log('  ok - no poll while the task-info panel is off screen');
+  console.log('  ok - poll while the panel or Source Control is on screen');
 }
 
 // A26_fable-1: the tick must not queue a new gitStatus behind one the
@@ -358,7 +315,7 @@ function testOneOutstandingStatusRequest() {
 
   // The reply lands: the next tick asks again.
   send(win, statusReply(lastToken(posted), 2));
-  assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '2');
+  assert.strictEqual(scmBadge(win).textContent, '2');
   clock.tick(5000);
   assert.strictEqual(
     ofType(posted, 'gitStatus').length,
@@ -396,7 +353,7 @@ function testOneOutstandingStatusRequest() {
 // the graph is rebuilt from the fresh pair, not from the old log.
 function testAMovedHeadReloadsTheLog() {
   const {win, posted, clock} = makePage();
-  showSourceControl(win);
+  showApp(win, 'source-control');
   const worktree = (reply, head) =>
     Object.assign(reply, {
       worktrees: [
@@ -497,7 +454,7 @@ function commitEntry(sha, parents, subject) {
 // `HEAD -> main` until the next full refresh.
 function testACheckoutAtTheSameCommitReloadsTheLog() {
   const {win, posted, clock} = makePage();
-  showSourceControl(win);
+  showApp(win, 'source-control');
   const doc = win.document;
   const A = 'a1b2c3d';
   const head = () => doc.querySelector('#scm-graph .scm-ref.is-head');
@@ -576,7 +533,7 @@ function testACheckoutAtTheSameCommitReloadsTheLog() {
 // refresh.
 function testAFailedLogIsAskedAgain() {
   const {win, posted, clock} = makePage();
-  showSourceControl(win);
+  showApp(win, 'source-control');
   const doc = win.document;
   const graph = () => byId(win, 'scm-graph').textContent;
   const withTree = reply =>
@@ -628,7 +585,7 @@ function testAFailedLogIsAskedAgain() {
 // so the log is rightly not re-asked -- and the badges must still move.
 function testStatusOnlyWorktreeChangesRepaintTheBadges() {
   const {win, posted, clock} = makePage();
-  showSourceControl(win);
+  showApp(win, 'source-control');
   const doc = win.document;
   const A = 'a'.repeat(40);
   const B = 'b'.repeat(40);
@@ -704,7 +661,7 @@ function testStatusOnlyWorktreeChangesRepaintTheBadges() {
 // for the status-only poll (testAMovedHeadReloadsTheLog).
 function testAFullRefreshAsksTheLogOnce() {
   const {win, posted} = makePage();
-  showSourceControl(win);
+  showApp(win, 'source-control');
   const withTree = (reply, head) => {
     const tree = worktreeEntry(WD, 'repo', head, true);
     tree.changes = reply.changes || [];
@@ -743,7 +700,7 @@ function main() {
   testPollPausesWhenHiddenOrDisconnected();
   testNoWorkspaceNoPoll();
   testUnchangedPollReplyKeepsFocus();
-  testNoPollWhileThePanelIsOffScreen();
+  testPollWhilePanelOrAppIsOnScreen();
   testOneOutstandingStatusRequest();
   testAMovedHeadReloadsTheLog();
   testACheckoutAtTheSameCommitReloadsTheLog();

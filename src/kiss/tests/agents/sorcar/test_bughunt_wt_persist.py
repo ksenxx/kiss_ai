@@ -4,7 +4,7 @@
 # add your name here
 """Bug-hunt integration tests for ``git_worktree.copy_dirty_state``.
 
-Each test builds a REAL temporary git repository (via subprocess git)
+Each test builds a REAL temporary git repository (via the conftest git helpers)
 and a REAL ``git worktree`` — no mocks, patches, or fakes — and
 verifies that ``GitWorktreeOps.copy_dirty_state`` mirrors the main
 worktree's dirty state into the task worktree correctly.
@@ -13,36 +13,22 @@ worktree's dirty state into the task worktree correctly.
 from __future__ import annotations
 
 import shutil
-import subprocess
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
-
-
-def _run(cmd: list[str], cwd: Path) -> None:
-    """Run a command in *cwd*, raising on failure."""
-    subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True)
-
-
-def _init_repo(path: Path) -> None:
-    """Create a fresh git repo with identity config at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    _run(["git", "init", "-b", "main"], path)
-    _run(["git", "config", "user.email", "test@test.com"], path)
-    _run(["git", "config", "user.name", "Test"], path)
-    _run(["git", "config", "commit.gpgsign", "false"], path)
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 
 
 def _status_codes(repo: Path) -> set[str]:
     """Return the set of two-char porcelain status codes in *repo*."""
-    out = subprocess.run(
-        ["git", "status", "--porcelain", "-uall"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
+    out = git(repo, "status", "--porcelain", "-uall")
     return {line[:2] for line in out.splitlines() if len(line) >= 4}
+
+
+def _make_repo_with_dir_a(repo: Path) -> Path:
+    """Create *repo* with ``a/x.txt`` committed."""
+    (repo / "a").mkdir(parents=True)
+    return make_repo(repo, {"a/x.txt": "x\n"})
 
 
 def test_copy_dirty_state_staged_rename_then_deleted_new_file(
@@ -59,12 +45,8 @@ def test_copy_dirty_state_staged_rename_then_deleted_new_file(
     the NEW path still existed as a file in the main worktree, so the
     stale ``old.txt`` (checked out from HEAD) survived in the worktree.
     """
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    (repo / "old.txt").write_text("content\n")
-    _run(["git", "add", "-A"], repo)
-    _run(["git", "commit", "-m", "init"], repo)
-    _run(["git", "mv", "old.txt", "new.txt"], repo)
+    repo = make_repo(tmp_path / "repo", {"old.txt": "content\n"})
+    git(repo, "mv", "old.txt", "new.txt")
     (repo / "new.txt").unlink()
     assert "RD" in _status_codes(repo)
 
@@ -92,12 +74,7 @@ def test_copy_dirty_state_tracked_dir_replaced_by_file(
     directory copied the file inside the directory instead of replacing
     it.
     """
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    (repo / "a").mkdir()
-    (repo / "a" / "x.txt").write_text("x\n")
-    _run(["git", "add", "-A"], repo)
-    _run(["git", "commit", "-m", "init"], repo)
+    repo = _make_repo_with_dir_a(tmp_path / "repo")
     shutil.rmtree(repo / "a")
     (repo / "a").write_text("now a file\n")
 
@@ -109,7 +86,6 @@ def test_copy_dirty_state_tracked_dir_replaced_by_file(
 
     assert (wt / "a").is_file()
     assert (wt / "a").read_text() == "now a file\n"
-    assert not (wt / "a" / "a").exists() if (wt / "a").is_dir() else True
 
 
 def test_copy_dirty_state_staged_dir_to_file_then_deleted(
@@ -127,15 +103,10 @@ def test_copy_dirty_state_staged_dir_to_file_then_deleted(
     raising ``IsADirectoryError``/``PermissionError`` and crashing the
     whole worktree setup.
     """
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    (repo / "a").mkdir()
-    (repo / "a" / "x.txt").write_text("x\n")
-    _run(["git", "add", "-A"], repo)
-    _run(["git", "commit", "-m", "init"], repo)
-    _run(["git", "rm", "-r", "a"], repo)
+    repo = _make_repo_with_dir_a(tmp_path / "repo")
+    git(repo, "rm", "-q", "-r", "a")
     (repo / "a").write_text("f\n")
-    _run(["git", "add", "a"], repo)
+    git(repo, "add", "a")
     (repo / "a").unlink()
     assert "AD" in _status_codes(repo)
 

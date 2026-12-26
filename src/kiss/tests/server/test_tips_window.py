@@ -43,22 +43,14 @@ from kiss.tests.server.conftest import environ
 class TestReadTips(unittest.TestCase):
     """``read_tips`` parses ``# Tip`` sections from TIPS.md."""
 
-    def _with_tips(self, content: str) -> list[str]:
-        import os
-        import tempfile
-
+    def _with_tips(self, content: str | None) -> list[str]:
+        """Parse a private ``TIPS.md`` holding *content* (``None``: no such file)."""
         with tempfile.TemporaryDirectory() as tmp:
             tips_file = Path(tmp) / "TIPS.md"
-            tips_file.write_text(content)
-            prev = os.environ.get("KISS_TIPS_PATH")
-            os.environ["KISS_TIPS_PATH"] = str(tips_file)
-            try:
+            if content is not None:
+                tips_file.write_text(content)
+            with environ(KISS_TIPS_PATH=str(tips_file)):
                 return read_tips()
-            finally:
-                if prev is None:
-                    del os.environ["KISS_TIPS_PATH"]
-                else:
-                    os.environ["KISS_TIPS_PATH"] = prev
 
     def test_parses_body_after_each_tip_line(self) -> None:
         """Every line starting with ``# Tip`` begins a new tip."""
@@ -82,17 +74,7 @@ class TestReadTips(unittest.TestCase):
 
     def test_missing_file_yields_empty_list(self) -> None:
         """A missing TIPS.md degrades gracefully to ``[]``."""
-        import os
-
-        prev = os.environ.get("KISS_TIPS_PATH")
-        os.environ["KISS_TIPS_PATH"] = "/nonexistent/TIPS.md"
-        try:
-            self.assertEqual(read_tips(), [])
-        finally:
-            if prev is None:
-                del os.environ["KISS_TIPS_PATH"]
-            else:
-                os.environ["KISS_TIPS_PATH"] = prev
+        self.assertEqual(self._with_tips(None), [])
 
 
 class TestTipsInRemoteHtml(unittest.TestCase):
@@ -151,6 +133,7 @@ class TestTipsInRemoteHtml(unittest.TestCase):
         _html, cfg = self._render("# Tip\n\nHello.\n", opted_out=True)
         self.assertEqual(cfg["tips"], ["Hello."])
         self.assertIs(cfg["show"], False)
+        self.assertIs(cfg["optOut"], True)
 
     def test_tips_disabled_follows_the_marker(self) -> None:
         with tempfile.TemporaryDirectory() as home:

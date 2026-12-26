@@ -66,11 +66,32 @@ function composer(win) {
   return win.document.getElementById('task-input');
 }
 
+/** The ids of the running tabs and the state of the composer controls. */
+function controls(win) {
+  const byId = id => win.document.getElementById(id);
+  return {
+    // Copied into a Node array: the page's array is of another realm.
+    runningTabs: [
+      ...win._testApi
+        .openTabs()
+        .filter(t => t.isRunning)
+        .map(t => t.id),
+    ],
+    inputDisabled: composer(win).disabled,
+    sendDisabled: byId('send-btn').disabled,
+    sendDisplay: byId('send-btn').style.display,
+    stopDisplay: byId('stop-btn').style.display,
+  };
+}
+
 function testPlusFromBusyChatMovesTheDraft() {
   const {win, getState} = makePage();
   const boot = win._testApi.getActiveTabId();
   send(win, {type: 'setTaskText', text: 'long task'});
   send(win, {type: 'status', running: true, tabId: boot});
+  const busy = controls(win);
+  assert.deepStrictEqual(busy.runningTabs, [boot], 'the chat is busy');
+  assert.strictEqual(busy.stopDisplay, 'flex', 'the busy chat shows Stop');
   composer(win).value = 'carry me';
 
   clickPlus(win);
@@ -79,6 +100,17 @@ function testPlusFromBusyChatMovesTheDraft() {
   assert.notStrictEqual(fresh, boot, 'a new chat opens');
   assert.strictEqual(composer(win).value, 'carry me', 'the draft moved');
   assert.ok(chatIds(win).includes(boot), 'the busy chat stays open');
+  assert.deepStrictEqual(
+    controls(win),
+    {
+      runningTabs: [boot],
+      inputDisabled: false,
+      sendDisabled: false,
+      sendDisplay: 'flex',
+      stopDisplay: 'none',
+    },
+    'the new chat is idle and ready while the busy chat keeps running',
+  );
 
   win._testApi.switchToTab(boot);
   assert.strictEqual(

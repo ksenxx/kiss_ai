@@ -12,13 +12,17 @@ the daemon serves the brand from its first start.  A hook that fails is
 reported as a warning and the install still completes; a file without
 the executable bit is skipped; a missing hook directory is fine.
 
-Each test extracts the hook loop verbatim from ``install.sh`` and runs
-it under real bash in a sandboxed ``$KISS_HOME`` -- no mocks, no patches.
+Each test runs the hook loop verbatim from ``install.sh``, with the
+functions it calls (``warn``, ``update_brand_checkout``), under real
+bash with the installer's ``set -eo pipefail`` in a sandboxed
+``$KISS_HOME`` -- no mocks, no patches.  Where step [5/5] runs the hooks
+in a full install (after the step starts, before the daemon restart) is
+checked by ``tests/scripts/test_install_brand_applied.py``.
 """
 
 from __future__ import annotations
 
-import re
+import shlex
 import subprocess
 import textwrap
 from pathlib import Path
@@ -26,43 +30,37 @@ from pathlib import Path
 import pytest
 
 from kiss.tests.conftest import posix_only
+from kiss.tests.scripts.test_install_app_script import extract_block
 
 pytestmark = posix_only("install.sh is a bash script run under real bash")
 
-_INSTALL_SH = Path(__file__).resolve().parents[4] / "install.sh"
+_PARENT_STDIN = "PARENT-STDIN-SENTINEL"
 
-
-def _extract_hook_loop() -> str:
-    """The ``for hook in "$KISS_HOME_DIR"/post-install.d/* ... done`` loop,
-    preceded by the ``kiss-install-problems`` block (its ``warn``)."""
-    text = _INSTALL_SH.read_text(encoding="utf-8")
-    match = re.search(
-        r'^( *)for hook in "\$KISS_HOME_DIR"/post-install\.d/\*; do\n.*?^\1done\n',
-        text,
-        re.S | re.M,
-    )
-    assert match, "install.sh lost its post-install hook loop"
-    problems = re.search(
-        r"^# BEGIN: kiss-install-problems.*?^# END: kiss-install-problems\n", text, re.S | re.M
-    )
-    assert problems, "install.sh lost its kiss-install-problems block"
-    return problems.group(0) + textwrap.dedent(match.group(0))
+_HOOK_HARNESS = (
+    "set -eo pipefail\n"
+    + extract_block("kiss-install-problems")
+    + extract_block("kiss-brand-checkout")
+    + textwrap.dedent(extract_block("kiss-post-install-hooks"))
+    + 'read -r parent_line\necho "HOOKS-DONE $parent_line"\n'
+)
+"""The installer's hook loop and the functions it calls; the parent then
+reads its own stdin, which the hooks must not have consumed."""
 
 
 def _run_hooks(kiss_home: Path, app_dir: Path) -> subprocess.CompletedProcess[str]:
-    script = (
-        "set -u\n"
-        f"KISS_HOME_DIR={kiss_home.as_posix()!r}\n"
-        f"APP_DIR={app_dir.as_posix()!r}\n"
-        + _extract_hook_loop()
-        + "echo HOOKS-DONE\n"
-    )
+    """Run the hook loop for *kiss_home*/*app_dir* with a sentinel line on stdin."""
     return subprocess.run(
-        ["bash", "-c", script],
+        ["bash", "-c", _HOOK_HARNESS],
+        input=_PARENT_STDIN + "\n",
         capture_output=True,
         text=True,
         timeout=60,
-        env={"PATH": "/usr/bin:/bin", "HOME": kiss_home.parent.as_posix()},
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": kiss_home.parent.as_posix(),
+            "KISS_HOME_DIR": kiss_home.as_posix(),
+            "APP_DIR": app_dir.as_posix(),
+        },
         check=False,
     )
 
@@ -84,7 +82,7 @@ def test_hooks_run_in_order_with_env_no_stdin_and_tolerate_failure(
                 stdin=closed
                 read -r -t 1 _line && stdin=open
                 printf '%s KISS_HOME=%s KISS_APP_DIR=%s stdin=%s\\n' \\
-                    {name} "$KISS_HOME" "$KISS_APP_DIR" "$stdin" >> {record.as_posix()!r}
+                    {name} "$KISS_HOME" "$KISS_APP_DIR" "$stdin" >> {shlex.quote(record.as_posix())}
                 """
             ),
             encoding="utf-8",
@@ -97,7 +95,10 @@ def test_hooks_run_in_order_with_env_no_stdin_and_tolerate_failure(
     result = _run_hooks(kiss_home, app_dir)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout.endswith("HOOKS-DONE\n"), "a failing hook must not stop the install"
+    assert result.stderr == "", result.stderr
+    assert result.stdout.endswith(f"HOOKS-DONE {_PARENT_STDIN}\n"), (
+        "a failing hook must not stop the install, and no hook may read the installer's stdin"
+    )
     assert record.read_text(encoding="utf-8") == (
         f"10-brand KISS_HOME={kiss_home.as_posix()} "
         f"KISS_APP_DIR={app_dir.as_posix()} stdin=closed\n"
@@ -119,21 +120,8 @@ def test_missing_hook_directory_is_not_an_error(tmp_path: Path) -> None:
     kiss_home.mkdir()
     result = _run_hooks(kiss_home, tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout == "HOOKS-DONE\n"
-
-
-def test_install_sh_documents_the_hooks_in_step_5_5() -> None:
-    text = _INSTALL_SH.read_text(encoding="utf-8")
-    assert 'report_step "[5/5]' in text
-    step5 = text.index('report_step "[5/5]')
-    assert step5 < text.index(
-        'for hook in "$KISS_HOME_DIR"/post-install.d/*'
-    ), "the hooks belong to the finishing step"
-    # Searched from step [5/5] on: a --restart-only run starts the daemon
-    # before step [1/5] and runs no hook at all.
-    assert text.index('for hook in "$KISS_HOME_DIR"/post-install.d/*') < text.index(
-        "start_kiss_web_daemon \"$APP_DIR\"", step5
-    ), "hooks run before the daemon restart"
+    assert result.stderr == "", result.stderr
+    assert result.stdout == f"HOOKS-DONE {_PARENT_STDIN}\n"
 
 
 if __name__ == "__main__":

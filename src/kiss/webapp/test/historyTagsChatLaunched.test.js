@@ -29,6 +29,12 @@ const {
   makeSession: session,
 } = require('./history_helpers');
 const {HOUR_MS, makePage, groups} = require('./historyTagsChatLaunched_helpers');
+const {fireTimers} = require('./simplify2_harness');
+
+/** The recorded sweeps that are still due: neither cleared nor fired. */
+function liveSweeps(sweeps) {
+  return sweeps.filter(t => !t.cleared && !t.fired);
+}
 
 /** The class names of what follows the age label *launched* in its menu. */
 function following(launched) {
@@ -169,7 +175,7 @@ function testChatLineFollowsTheNewestTaskState() {
 }
 
 function testRefreshSweepRepaintsBothLabels() {
-  const {win, timers} = makePage();
+  const {win, sweeps} = makePage();
   const now = win.Date.now();
   loadHistory(win, [
     session({
@@ -188,9 +194,9 @@ function testRefreshSweepRepaintsBothLabels() {
   labels.forEach(el => {
     el.dataset.launchTs = String(now - 7 * HOUR_MS);
   });
-  const sweeps = timers.filter(t => t.ms === 30000);
-  assert.ok(sweeps.length >= 1, 'the sweep timer is armed');
-  sweeps[sweeps.length - 1].cb();
+  const armed = liveSweeps(sweeps);
+  assert.strictEqual(armed.length, 1, 'one live sweep timer is armed');
+  fireTimers(armed);
   const after = Array.from(
     win.document.querySelectorAll('#history-list .sidebar-item-launched'),
   ).map(el => el.textContent);
@@ -199,6 +205,7 @@ function testRefreshSweepRepaintsBothLabels() {
     ['7 hours ago', '7 hours ago'],
     'the sweep repaints the chat line and the task row alike',
   );
+  assert.strictEqual(liveSweeps(sweeps).length, 1, 'the sweep re-arms');
   win.close();
   console.log('  ok - the 30 s sweep repaints the chat line and the task row');
 }

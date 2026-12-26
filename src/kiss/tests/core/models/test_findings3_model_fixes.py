@@ -34,7 +34,6 @@ from kiss.core.models.openai_compatible_model import (
     _provider_model_name,
 )
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 
 _ASSISTANT_TOOL_CALL_MSG = {
     "role": "assistant",

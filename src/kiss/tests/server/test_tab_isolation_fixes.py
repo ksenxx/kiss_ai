@@ -8,27 +8,35 @@ Covers the following violations from the earlier audit that the user
 asked to fix:
 
 - A7: Printer usage offsets must be per-task, not shared.
-- B4: ``adjacent_task_events`` must always carry a ``tabId`` so a
-  missing frontend tab_id cannot reach every tab.
-- B5: ``commitMessage`` events generated in the background thread must
-  carry a ``tabId`` so the result only reaches the requesting tab.
 - C1: ``_cmd_get_adjacent_task`` must not fall back to the globally
   latest chat when the tab has no chat association.
 - C2: ``_replay_session`` with an empty ``tab_id`` must not
   synthesize a phantom registry entry keyed by ``chat_id``.
-- C4: ``_stop_task(None)`` must not stop every tab's task.
+- C4: a Stop without a tab id must not stop every tab's task.
+
+B4 (``adjacent_task_events`` always carries a ``tabId``) is pinned by
+``test_tab_routing_subset.TestAdjacentTaskRouted.test_no_tab_id_still_tags_event``.
 
 All tests use real ``AgentServer`` instances (no mocks).
 """
 
 from __future__ import annotations
 
+import functools
+import shutil
+import tempfile
 import threading
-import time
 import unittest
 
+import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
-from kiss.tests.server.conftest import make_capturing_server
+from kiss.tests.server.conftest import (
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
+    run_workers,
+    stop_task,
+)
 
 
 class TestA7PrinterOffsetsAreIsolated(unittest.TestCase):
@@ -55,7 +63,7 @@ class TestA7PrinterOffsetsAreIsolated(unittest.TestCase):
     def test_offsets_concurrent_threads_do_not_clobber(self) -> None:
         server, _ = make_capturing_server()
         printer = server.printer
-        barrier = threading.Barrier(2)
+        barrier = threading.Barrier(2, timeout=10)
         results: dict[str, tuple[int, float, int]] = {}
 
         def worker(tid: str, vals: tuple[int, float, int]) -> None:
@@ -70,14 +78,15 @@ class TestA7PrinterOffsetsAreIsolated(unittest.TestCase):
                 printer.steps_offset,
             )
 
-        t1 = threading.Thread(target=worker, args=("A", (100, 1.5, 5)))
-        t2 = threading.Thread(target=worker, args=("B", (200, 2.5, 7)))
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-        assert results["A"] == (100, 1.5, 5)
-        assert results["B"] == (200, 2.5, 7)
+        errors = run_workers(
+            [
+                functools.partial(worker, "A", (100, 1.5, 5)),
+                functools.partial(worker, "B", (200, 2.5, 7)),
+            ],
+            timeout=30,
+        )
+        assert errors == []
+        assert results == {"A": (100, 1.5, 5), "B": (200, 2.5, 7)}
 
     def test_cleanup_task_drops_offsets(self) -> None:
         server, _ = make_capturing_server()
@@ -89,120 +98,93 @@ class TestA7PrinterOffsetsAreIsolated(unittest.TestCase):
         assert printer.tokens_offset == 0
 
 
-class TestB4AdjacentTaskAlwaysTagged(unittest.TestCase):
-    """B4: adjacent_task_events must never leak to all tabs."""
+class _SeededChatCase(unittest.TestCase):
+    """Run on a private history database holding two tasks of chat ``seeded-chat``."""
 
-    def test_empty_tab_id_still_tags_event_so_cross_tab_broadcast_is_impossible(
-        self,
-    ) -> None:
-        server, events = make_capturing_server()
-        server._get_adjacent_task(
-            chat_id="none",
-            task_id=None,
-            direction="prev",
-            tab_id="",
-        )
-        ate = [e for e in events if e.get("type") == "adjacent_task_events"]
-        assert len(ate) == 1
-        assert "tabId" in ate[0]
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp()
+        self.saved = redirect_persistence(self.tmpdir)
+        agent_state.agent_states.clear()
+        self.first, _ = th._add_task("first task", chat_id="seeded-chat")
+        self.second, _ = th._add_task("second task", chat_id="seeded-chat")
+
+    def tearDown(self) -> None:
+        agent_state.agent_states.clear()
+        restore_persistence(self.saved)
+        shutil.rmtree(self.tmpdir)
 
 
-class TestC1AdjacentTaskNoGlobalFallback(unittest.TestCase):
+class TestC1AdjacentTaskNoGlobalFallback(_SeededChatCase):
     """C1: no fallback to globally-latest chat when the tab has no chat id.
 
     When neither a registered agent state nor a ``_tab_chat_views``
     association exists for the tab (freshly created tab),
-    ``_cmd_get_adjacent_task`` must call ``_get_adjacent_task`` with
-    an empty chat_id rather than silently falling back to the
-    globally most-recent history row, which would make arrow-key
-    navigation traverse *another* tab's conversation.
+    ``_cmd_get_adjacent_task`` must look up an empty chat id rather
+    than silently falling back to the globally most-recent history
+    row, which would make arrow-key navigation traverse *another*
+    tab's conversation.
     """
 
-    def test_empty_chat_id_is_passed_through_without_global_fallback(self) -> None:
-        server, _ = make_capturing_server()
-        captured: list[tuple[str, str | None, str, str, tuple[str, str] | None]] = []
-
-        def stub(
-            chat_id: str,
-            task_id: str | None,
-            direction: str,
-            tab_id: str = "",
-            *,
-            view: tuple[str, str] | None = None,
-            conn_id: str = "",
-            lazy: bool = False,
-        ) -> None:
-            captured.append((chat_id, task_id, direction, tab_id, view))
-
-        server._get_adjacent_task = stub  # type: ignore[assignment]
+    def test_unbound_tab_gets_no_task_of_the_latest_chat(self) -> None:
+        server, events = make_capturing_server()
+        # Positive control: the seeded chat does have a task before the second.
+        server._get_adjacent_task("seeded-chat", self.second, "prev", tab_id="P")
         server._cmd_get_adjacent_task({
             "type": "getAdjacentTask", "tabId": "T",
-            "taskId": None, "direction": "prev",
+            "taskId": self.second, "direction": "prev",
         })
-        assert captured == [("", None, "prev", "T", ("", ""))]
+        found = {
+            e["tabId"]: e["task_id"] for e in events if e.get("type") == "adjacent_task_events"
+        }
+        assert found == {"P": self.first, "T": None}, found
 
 
-class TestC2ReplayRequiresTabId(unittest.TestCase):
-    """C2: _replay_session with empty tab_id must not synthesize phantom state.
-
-    Patches the persistence loader so a replay would normally succeed;
-    the test proves that the empty-tab_id guard prevents creation of a
-    phantom registry entry keyed by ``chat_id``.
-    """
-
-    def setUp(self) -> None:
-        from kiss.server import server as smod
-        self._smod = smod
-        self._orig_loader = smod._load_latest_chat_events_by_chat_id
-
-        def fake_loader(chat_id: str) -> dict[str, object]:
-            return {
-                "events": [{"type": "text_delta", "text": "x"}],
-                "task": "t",
-                "extra": "{}",
-            }
-
-        smod._load_latest_chat_events_by_chat_id = fake_loader  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        self._smod._load_latest_chat_events_by_chat_id = self._orig_loader  # type: ignore[assignment]
-        agent_state.agent_states.clear()
+class TestC2ReplayRequiresTabId(_SeededChatCase):
+    """C2: _replay_session with empty tab_id must not synthesize phantom state."""
 
     def test_empty_tab_id_does_not_create_state_keyed_by_chat_id(self) -> None:
-        server, _ = make_capturing_server()
-        server._replay_session("some-chat-id", tab_id="")
-        assert "some-chat-id" not in agent_state.agent_states
-        assert "some-chat-id" not in server._tab_chat_views
+        server, events = make_capturing_server()
+        server._replay_session("seeded-chat", tab_id="")
+        assert events == []
+        assert "seeded-chat" not in agent_state.agent_states
+        assert "" not in server._tab_chat_views
+        assert "seeded-chat" not in server._tab_chat_views
+        # Positive control: the same chat replays into a named tab.
+        server._replay_session("seeded-chat", tab_id="T")
+        assert server._tab_chat_views.get("T") == "seeded-chat"
+        assert any(e.get("type") == "task_events" for e in events), events
 
 
 class TestC4StopRequiresTabId(unittest.TestCase):
-    """C4: _stop_task(None) must not stop every tab's task."""
+    """C4: a Stop without a tab id must not stop every tab's task."""
 
     def tearDown(self) -> None:
         agent_state.agent_states.clear()
 
     def test_stop_without_tab_id_is_no_op(self) -> None:
         server, _ = make_capturing_server()
-        ev1 = threading.Event()
-        ev2 = threading.Event()
-        t1 = threading.Thread(target=lambda: time.sleep(1), daemon=True)
-        t2 = threading.Thread(target=lambda: time.sleep(1), daemon=True)
-        t1.start()
-        t2.start()
-        state1 = agent_state.AgentState(
-            "task-1", tab_id="1", server_owned=True,
-            stop_event=ev1, task_thread=t1,
-        )
-        state2 = agent_state.AgentState(
-            "task-2", tab_id="2", server_owned=True,
-            stop_event=ev2, task_thread=t2,
-        )
-        agent_state.register(state1)
-        agent_state.register(state2)
-        server._stop_task(None)  # type: ignore[arg-type]
-        time.sleep(0.2)
-        assert not ev1.is_set()
-        assert not ev2.is_set()
+        release = threading.Event()
+        threads = [
+            threading.Thread(target=release.wait, args=(30,), daemon=True) for _ in range(2)
+        ]
+        stop_events = [threading.Event(), threading.Event()]
+        try:
+            for i, (thread, stop_event) in enumerate(zip(threads, stop_events, strict=True)):
+                thread.start()
+                agent_state.register(agent_state.AgentState(
+                    f"task-{i}", tab_id=str(i), server_owned=True,
+                    stop_event=stop_event, task_thread=thread,
+                ))
+            stop_task(server, None)  # type: ignore[arg-type]
+            assert not any(e.is_set() for e in stop_events)
+            # Positive control: a Stop naming tab 0 stops that task alone.
+            stop_task(server, "0")
+            assert [e.is_set() for e in stop_events] == [True, False]
+        finally:
+            release.set()
+            for thread in threads:
+                thread.join(10)
+        assert not any(thread.is_alive() for thread in threads)
 
 
 if __name__ == "__main__":

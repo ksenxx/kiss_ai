@@ -19,12 +19,12 @@ holding its stdout) are real.
 from __future__ import annotations
 
 import asyncio
-import os
 import threading
 import time
 
 from kiss.server.signin import SIGNIN_HOOK
 from kiss.tests.conftest import posix_only
+from kiss.tests.server.test_services_and_http_speed import alive
 from kiss.tests.server.test_signin_window import NOT_LOGGED_IN, SigninHookCase
 
 pytestmark = posix_only("the hook stub is a shell script")
@@ -48,21 +48,6 @@ esac
 """
 
 
-def _alive(pid: int) -> bool:
-    """Whether a process with *pid* exists (a zombie counts as alive).
-
-    Signal 0 probes without delivering anything; it works on macOS too,
-    which has no ``/proc``.
-    """
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 class TestCancelEndsTheHooksHelper(SigninHookCase):
     """``signinCancel`` ends the hook's helper and frees the relay thread at once."""
 
@@ -81,7 +66,7 @@ class TestCancelEndsTheHooksHelper(SigninHookCase):
                 break
             await asyncio.sleep(0.01)
         helper_pid = int(pid_file.read_text().strip())
-        self.assertTrue(_alive(helper_pid), "the hook's helper is running")
+        self.assertTrue(alive(helper_pid), "the hook's helper is running")
         relay = next(t for t in threading.enumerate() if t.name == "signin-login")
 
         started = time.monotonic()
@@ -90,10 +75,10 @@ class TestCancelEndsTheHooksHelper(SigninHookCase):
         self.assertFalse(relay.is_alive(), "the relay thread stayed blocked on the helper's pipe")
         self.assertLess(time.monotonic() - started, 5.0)
         for _ in range(500):
-            if not _alive(helper_pid):
+            if not await asyncio.to_thread(alive, helper_pid):
                 break
             await asyncio.sleep(0.01)
-        self.assertFalse(_alive(helper_pid), "the helper outlived the cancel")
+        self.assertFalse(alive(helper_pid), "the helper outlived the cancel")
         for _ in range(500):
             if not self.server._server_api.signin._ending:
                 break

@@ -16,6 +16,7 @@ The function is run by bash straight out of install.sh.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -28,27 +29,37 @@ pytestmark = posix_only("runs the brand_home_dir_name function of install.sh und
 
 _REPO = Path(__file__).resolve().parents[3]
 _INSTALL = _REPO / "install.sh"
-# ``brand_home_dir_name`` reads the key through ``brand_field``, defined
-# right above it; both are extracted verbatim.
-_FUNCTION = re.compile(
-    r"^brand_field\(\) \{\n.*?^\}\nbrand_home_dir_name\(\) \{\n.*?^\}\n", re.M | re.S
-)
 
 
-def _home_dir_name(project_dir: Path, kiss_home: str | None = None) -> tuple[str, str]:
-    """Return ``(brand_home_dir_name, KISS_HOME_DIR)`` as install.sh computes them."""
-    match = _FUNCTION.search(_INSTALL.read_text(encoding="utf-8"))
-    assert match, "brand_field() + brand_home_dir_name() not found in install.sh"
-    script = (
-        f"PROJECT_DIR={str(project_dir)!r}\nHOME=/home/u\n"
-        + (f"KISS_HOME={kiss_home!r}\n" if kiss_home is not None else "unset KISS_HOME\n")
-        + match.group(0)
-        + 'BRAND_HOME_DIR_NAME="$(brand_home_dir_name)"\n'
-        'KISS_HOME_DIR="${KISS_HOME:-$HOME/$BRAND_HOME_DIR_NAME}"\n'
-        'printf "%s\\n%s\\n" "$BRAND_HOME_DIR_NAME" "$KISS_HOME_DIR"\n'
+def home_dir_setup() -> str:
+    """Return install.sh from ``brand_field() {`` through its ``KISS_HOME_DIR=`` line.
+
+    That is the installer's own derivation of the state directory, run
+    verbatim: the brand functions, ``BRAND_HOME_DIR_NAME``, the anchoring of
+    a relative ``$KISS_HOME`` and the assignment.  It reads ``$PROJECT_DIR``.
+    """
+    match = re.search(
+        r"^brand_field\(\) \{\n.*?^KISS_HOME_DIR=.*?\n", _INSTALL.read_text(encoding="utf-8"),
+        re.M | re.S,
     )
+    assert match, "install.sh no longer derives KISS_HOME_DIR after brand_field()"
+    return match.group(0)
+
+
+def _home_dir_name(
+    project_dir: Path, kiss_home: str | None = None, cwd: Path | None = None,
+) -> tuple[str, str]:
+    """Return ``(BRAND_HOME_DIR_NAME, KISS_HOME_DIR)`` as install.sh computes them.
+
+    ``$KISS_HOME`` is *kiss_home*, or unset for ``None``; bash runs in *cwd*.
+    """
+    env = {"PATH": os.environ["PATH"], "PROJECT_DIR": str(project_dir), "HOME": "/home/u"}
+    if kiss_home is not None:
+        env["KISS_HOME"] = kiss_home
+    script = home_dir_setup() + 'printf "%s\\n%s\\n" "$BRAND_HOME_DIR_NAME" "$KISS_HOME_DIR"\n'
     out = subprocess.run(
-        ["bash", "-c", script], check=True, capture_output=True, text=True
+        ["bash", "-c", script], check=True, capture_output=True, text=True, env=env,
+        cwd=cwd, timeout=60,
     ).stdout.splitlines()
     return out[0], out[1]
 
@@ -65,6 +76,8 @@ def test_checkout_brand_json_drives_the_default(tmp_path: Path) -> None:
     assert _home_dir_name(tmp_path) == (".s10s", "/home/u/.s10s")
     assert _home_dir_name(tmp_path, "/tmp/private") == (".s10s", "/tmp/private")
     assert _home_dir_name(tmp_path, "") == (".s10s", "/home/u/.s10s")
+    # A relative $KISS_HOME is one of the directory the installer runs in.
+    assert _home_dir_name(tmp_path, "rel", tmp_path) == (".s10s", f"{tmp_path}/rel")
 
 
 def test_brand_overlay_wins_over_the_checkout(tmp_path: Path) -> None:

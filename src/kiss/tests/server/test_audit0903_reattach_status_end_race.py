@@ -32,12 +32,9 @@ task ends in setup and no LLM is ever invoked.
 from __future__ import annotations
 
 import os
-import shutil
 import sys
 import tempfile
-import textwrap
 import threading
-import time
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -45,29 +42,13 @@ from unittest import TestCase
 
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import wait_for
 from kiss.tests.server._memory_printer import MemoryPrinter
-
-_BLOCKING_SCRIPT = textwrap.dedent(
-    """
-    import pathlib
-    import time
-
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def settings(self, settings):
-            \"\"\"Block until released, then raise (the task ends in setup).\"\"\"
-            (_DIR / "entered").write_text("1", encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release").exists():
-                    raise RuntimeError("released")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the release")
-    """
+from kiss.tests.server.parallel_agent_harness import (
+    blocking_sea_script,
+    join_workers,
+    parked_worker,
+    rmtree_when_drained,
 )
 
 
@@ -141,23 +122,21 @@ class TestReattachStatusEndRace(TestCase):
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
         self.script = self.tmp / "agent.py"
-        self.script.write_text(_BLOCKING_SCRIPT, encoding="utf-8")
+        self.script.write_text(blocking_sea_script(), encoding="utf-8")
         self.printer = _ParkingPrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.work_dir)
+        # Cleanups run last-first: release every gate, then join the
+        # workers pinned while parked, then remove the directory.
+        self.addCleanup(rmtree_when_drained, self.tmp)
+        self.workers: list[threading.Thread] = []
+        self.addCleanup(join_workers, self.workers, 90.0)
+        self.addCleanup(self._release_gates)
 
-    def tearDown(self) -> None:
+    def _release_gates(self) -> None:
         (self.tmp / "release").write_text("1", encoding="utf-8")
         self.printer.release.set()
         self.printer.release_events.set()
-        deadline = time.monotonic() + 90
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _statuses(self, tab_id: str) -> list[bool]:
         return [
@@ -165,14 +144,6 @@ class TestReattachStatusEndRace(TestCase):
             for ev in list(self.printer.emitted)
             if ev.get("type") == "status" and ev.get("tabId") == tab_id
         ]
-
-    def _wait(self, predicate: Any, timeout: float) -> bool:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.02)
-        return False
 
     def _start_parked_run(self, tab_id: str, chat_id: str) -> None:
         self.server._cmd_run({
@@ -191,9 +162,10 @@ class TestReattachStatusEndRace(TestCase):
             "seaPath": str(self.script),
         })
         self.assertTrue(
-            self._wait((self.tmp / "entered").exists, 30.0),
+            wait_for((self.tmp / "entered").exists, 30.0),
             "the run never reached the SEA getter",
         )
+        self.workers.append(parked_worker(tab_id))
 
     def test_viewer_attaching_as_task_ends_receives_running_false(self) -> None:
         launcher, viewer, chat_id = "launcher-tab", "viewer-tab", "chat-race"
@@ -221,7 +193,7 @@ class TestReattachStatusEndRace(TestCase):
         # the subscription and its fan-out cannot miss the viewer.
         (self.tmp / "release").write_text("1", encoding="utf-8")
         self.assertFalse(
-            self._wait(lambda: False in self._statuses(launcher), 1.0),
+            wait_for(lambda: False in self._statuses(launcher), 1.0),
             "the run ended while the viewer's attach was mid-subscription",
         )
 
@@ -234,13 +206,13 @@ class TestReattachStatusEndRace(TestCase):
             "the replay never told the viewer the task was running",
         )
         self.assertTrue(
-            self._wait(
+            wait_for(
                 lambda: False in self._statuses(launcher), 30.0,
             ),
             "the run never broadcast its terminal status",
         )
         self.assertTrue(
-            self._wait(lambda: self._statuses(viewer)[-1] is False, 5.0),
+            wait_for(lambda: self._statuses(viewer)[-1] is False, 5.0),
             "BUG: the viewer tab was left with running=true forever — "
             "the task ended between the reattach liveness check and "
             "the subscription, so the end fan-out missed it and "
@@ -319,7 +291,7 @@ class TestReattachStatusEndRace(TestCase):
         # the viewer just received predates it.
         (self.tmp / "release").write_text("1", encoding="utf-8")
         self.assertTrue(
-            self._wait(
+            wait_for(
                 lambda: False in self._statuses(launcher), 30.0,
             ),
             "the run never broadcast its terminal status",
@@ -362,7 +334,7 @@ class TestReattachStatusEndRace(TestCase):
         )
         self.assertFalse(final_results[-1].get("success"))
         self.assertTrue(
-            self._wait(lambda: self._statuses(viewer)[-1] is False, 5.0),
+            wait_for(lambda: self._statuses(viewer)[-1] is False, 5.0),
             f"no corrective running=false after the re-snapshot: "
             f"{self._statuses(viewer)}",
         )
@@ -402,7 +374,7 @@ class TestReattachStatusEndRace(TestCase):
 
         (self.tmp / "release").write_text("1", encoding="utf-8")
         self.assertTrue(
-            self._wait(
+            wait_for(
                 lambda: bool(self._statuses(viewer))
                 and self._statuses(viewer)[-1] is False,
                 30.0,
@@ -438,7 +410,7 @@ class TestReattachStatusEndRace(TestCase):
         replayer.start()
         self.assertTrue(self.printer.events_parked.wait(timeout=30))
         (self.tmp / "release").write_text("1", encoding="utf-8")
-        self.assertTrue(self._wait(lambda: False in self._statuses(launcher), 30.0))
+        self.assertTrue(wait_for(lambda: False in self._statuses(launcher), 30.0))
         self.printer.release_events.set()
         replayer.join(timeout=30)
         self.assertFalse(replayer.is_alive())
@@ -481,8 +453,8 @@ class TestReattachStatusEndRace(TestCase):
 
         (self.tmp / "release").write_text("1", encoding="utf-8")
         self.assertTrue(
-            self._wait(
-                lambda: self._statuses(viewer)
+            wait_for(
+                lambda: bool(self._statuses(viewer))
                 and self._statuses(viewer)[-1] is False,
                 30.0,
             ),

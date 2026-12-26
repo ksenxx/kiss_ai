@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +32,7 @@ import pytest
 
 from kiss.agents.sorcar import persistence
 from kiss.core.file_lock import lock_exclusive
+from kiss.tests.conftest import source_pinned_env
 
 _FAILING_MARKER_CHILD = """
 import json, resource, signal
@@ -60,7 +60,7 @@ def test_failed_marker_write_leaves_no_marker_file(tmp_path: Path) -> None:
     """Failed publishes return "" and leave no file; a later one succeeds."""
     proc = subprocess.run(
         [sys.executable, "-c", _FAILING_MARKER_CHILD],
-        env={**os.environ, "KISS_HOME": str(tmp_path)},
+        env=source_pinned_env(KISS_HOME=str(tmp_path)),
         capture_output=True, text=True, timeout=120, check=False,
     )
     assert proc.returncode == 0, proc.stderr
@@ -93,7 +93,7 @@ def test_failed_spill_write_leaves_no_staging_file(tmp_path: Path) -> None:
     journal_dir.mkdir()
     proc = subprocess.run(
         [sys.executable, "-c", _FAILING_SPILL_CHILD, str(journal_dir / "events.journal")],
-        env={**os.environ, "KISS_HOME": str(tmp_path / "home")},
+        env=source_pinned_env(KISS_HOME=str(tmp_path / "home")),
         capture_output=True, text=True, timeout=120, check=False,
     )
     assert proc.stdout.strip() == "refused []", proc.stdout + proc.stderr

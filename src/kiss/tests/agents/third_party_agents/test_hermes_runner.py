@@ -263,8 +263,7 @@ class TestChannelState:
         state = default_channel_state()
         state["failures"] = 3
         save_channel_state(path, state)
-        assert path.exists()
-        assert not path.with_suffix(".tmp").exists()
+        assert [p.name for p in path.parent.iterdir()] == [path.name]  # no staging file left
         # NTFS has no POSIX mode bits: the 0600 of mkstemp is a no-op there.
         assert IS_WINDOWS or stat.S_IMODE(path.stat().st_mode) == 0o600
         assert load_channel_state(path)["failures"] == 3
@@ -279,15 +278,25 @@ class TestChannelState:
         [
             b"{not json",
             b"\xff",  # not UTF-8
-            b'{"failures": ' + b"9" * 5000 + b"}",  # an integer past Python's digit limit
             b"[" * 200_000,  # nested past the parser's depth
         ],
-        ids=["not-json", "not-utf8", "long-integer", "deep-nesting"],
+        ids=["not-json", "not-utf8", "deep-nesting"],
     )
     def test_load_corrupt_returns_default_schema(self, tmp_path: Path, raw: bytes) -> None:
         """A corrupt file yields the default schema instead of raising."""
         path = tmp_path / "bad.json"
         path.write_bytes(raw)
+        assert load_channel_state(path) == default_channel_state()
+
+    @pytest.mark.skipif(
+        not 0 < sys.get_int_max_str_digits() <= 1_000_000,
+        reason="integer digits are unlimited or the limit is too large to exceed cheaply",
+    )
+    def test_load_integer_past_the_digit_limit_returns_default_schema(self, tmp_path: Path) -> None:
+        """An integer longer than this interpreter's digit limit is a corrupt file too."""
+        path = tmp_path / "bad.json"
+        digits = b"9" * (sys.get_int_max_str_digits() + 1)
+        path.write_bytes(b'{"failures": ' + digits + b"}")
         assert load_channel_state(path) == default_channel_state()
 
     def test_load_merges_missing_keys(self, tmp_path: Path) -> None:
@@ -340,14 +349,13 @@ class TestChannelState:
         directory squatting on the old fixed ``.tmp`` name is harmless
         and concurrent savers cannot overwrite each other's temp file.
         """
-        path = tmp_path / "state.json"
+        path = tmp_path / "state" / "state.json"
         path.with_suffix(".tmp").mkdir(parents=True)
         state = default_channel_state()
         state["failures"] = 7
         save_channel_state(path, state)
         assert load_channel_state(path)["failures"] == 7
-        leftovers = [p for p in tmp_path.iterdir() if p.is_file() and p.name.endswith(".tmp")]
-        assert leftovers == []
+        assert sorted(p.name for p in path.parent.iterdir()) == ["state.json", "state.tmp"]
 
 
 class TestTickLock:
@@ -1524,4 +1532,5 @@ class TestStateSchemaValidation:
         runner = _make_runner(backend, state_path)
         assert runner.run_once() == 0
         assert backend.polled_oldest == ["0"]
-        assert load_channel_state(state_path) == {**default_channel_state(), **kept}
+        # The tick records its channel (none here) in the state.
+        assert load_channel_state(state_path) == {**default_channel_state(), **kept, "channel": ""}

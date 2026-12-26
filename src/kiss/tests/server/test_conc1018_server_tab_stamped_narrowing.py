@@ -35,6 +35,7 @@ import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
 def _replays_of(events: list[dict[str, Any]], chat_id: str) -> list[dict[str, Any]]:
@@ -46,27 +47,22 @@ class TestTabStampedNarrowing(unittest.IsolatedAsyncioTestCase):
     """Stamped non-task events follow the local-peer narrowing."""
 
     async def asyncSetUp(self) -> None:
+        # Cleanups run last registered first: the server's stop, then the
+        # persistence restore, then the removal of the directory, each
+        # even when an earlier one or the start failed.
         agent_state.agent_states.clear()
+        self.addCleanup(agent_state.agent_states.clear)
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-conc1018-stamped-")
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_private_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self.saved
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect(self) -> tuple[LocalReader, LocalWriter]:
         reader, writer = await open_local_connection(self.server)

@@ -19,9 +19,18 @@ The fix substitutes all ``{key}`` tokens in a single pass over the
 template, so replacement values are never rescanned.
 """
 
+import pytest
+
+from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
 
 TEST_MODEL = "gemini-3-flash-preview"
+
+
+@pytest.fixture(autouse=True)
+def _gemini_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the Gemini client a key: it is not built without one, and no request is sent."""
+    monkeypatch.setattr(DEFAULT_CONFIG, "GEMINI_API_KEY", "test-key")
 
 
 def _substituted_prompt(template: str, arguments: dict[str, str]) -> str:

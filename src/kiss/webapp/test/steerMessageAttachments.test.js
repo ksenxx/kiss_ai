@@ -12,7 +12,13 @@
 'use strict';
 
 const assert = require('assert');
-const {makePage: makeChatPage, send, stubRaf} = require('./simplify2_harness');
+const {
+  makePage: makeChatPage,
+  send,
+  stubRaf,
+  ofType,
+  readyTabId,
+} = require('./simplify2_harness');
 const {typeAndEnter} = require('./attachment_helpers');
 
 function makePage() {
@@ -20,7 +26,7 @@ function makePage() {
     beforeScripts: stubRaf,
     extraScripts: ['marked.min.js', 'voice.js'],
   });
-  const tab = posted.find(m => m.type === 'ready').tabId;
+  const tab = readyTabId(posted);
   send(win, {type: 'clear', chat_id: 'chat-a', tabId: tab});
   send(win, {type: 'status', running: true, tabId: tab, startTs: Date.now()});
   send(win, {type: 'daemonStatus', connected: true});
@@ -32,7 +38,7 @@ function testTextOnlySteeringMessageSendsNoAttachments() {
   const {win, posted, tab} = makePage();
   posted.length = 0;
   typeAndEnter(win, 'just text');
-  const sent = posted.filter(m => m.type === 'appendUserMessage');
+  const sent = ofType(posted, 'appendUserMessage');
   assert.strictEqual(sent.length, 1, JSON.stringify(posted));
   assert.strictEqual(sent[0].prompt, 'just text');
   assert.strictEqual(sent[0].tabId, tab);
@@ -40,7 +46,7 @@ function testTextOnlySteeringMessageSendsNoAttachments() {
   assert.ok(
     Array.isArray(sent[0].attachments) && sent[0].attachments.length === 0,
   );
-  assert.strictEqual(posted.filter(m => m.type === 'submit').length, 0);
+  assert.strictEqual(ofType(posted, 'submit').length, 0);
   assert.strictEqual(win.document.getElementById('task-input').value, '');
   win.close();
   console.log('  ok - a text-only message carries an empty attachment list');

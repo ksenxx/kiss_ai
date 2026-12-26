@@ -37,12 +37,9 @@ import pytest
 from kiss.agents.sorcar.docker_manager import _KILL_WAIT_S
 from kiss.agents.sorcar.exec_bridge import bridge_exec
 from kiss.benchmarks.terminal_bench.exec_bridge_server import ExecBridgeServer
-from kiss.tests.agents.seas.test_coding_sea_evidence_gate import (
-    LocalEnvironment,
-    _close,
-    _Loop,
-)
+from kiss.tests.agents.seas.test_coding_sea_evidence_gate import LocalEnvironment, _close
 from kiss.tests.conftest import wait_for
+from kiss.tests.loop_thread import LoopThread
 
 #: Seconds the command waits before touching ``late``: the kill's budget.
 _LATE_AFTER_S = 300
@@ -57,7 +54,7 @@ linux_only = pytest.mark.skipif(sys.platform != "linux", reason="the tagged-tree
 @linux_only
 def test_an_interrupt_in_the_wait_kills_the_remote_command(tmp_path: Path) -> None:
     """A ``KeyboardInterrupt`` thrown into the wait ends the command on the environment too."""
-    loop = _Loop()
+    loop = LoopThread()
     server = ExecBridgeServer(LocalEnvironment(str(tmp_path)), loop.loop)
     started, late = tmp_path / "started", tmp_path / "late"
     errors: list[str] = []

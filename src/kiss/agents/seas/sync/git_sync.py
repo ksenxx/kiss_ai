@@ -20,7 +20,8 @@ deterministically and in one call:
    refspec updates the tracking ref also in a single-branch clone);
 3. ``git merge --no-edit`` of the commit fetched when the current
    branch is behind it (a fast-forward when it has no commits of its
-   own), unless it would write over an ignored file of this checkout;
+   own), unless it would write over an ignored file of this checkout
+   (:func:`_ignored_in_the_way`);
 4. ``git push <remote> <commit>:refs/heads/<branch>`` — the commit the
    merge left the current branch at, to the remote branch of the same
    name.
@@ -60,11 +61,18 @@ import re
 import socket
 import stat
 import subprocess
+import urllib.parse
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from kiss.agents.sorcar.git_worktree import _guarded, _reclaim_process_lock, repo_lock
+from kiss.agents.sorcar.git_worktree import (
+    GitWorktreeOps,
+    _git_text,
+    _guarded,
+    _reclaim_process_lock,
+    repo_lock,
+)
 from kiss.core import stop_signal, tool_interrupt
 from kiss.core.kiss_error import KISSError
 from kiss.core.locked import ACQUIRE_SLICE_SECONDS, LockTimeoutError, locked_call
@@ -86,8 +94,22 @@ LISTED_FILES = 20
 """How many of the committed files the report names before ``... and N more``."""
 
 
+def _printable(report: str) -> str:
+    """Return *report* as the agent can be sent it, the bytes of a name that are not text escaped.
+
+    Git's output keeps a byte that is not UTF-8 as a lone surrogate
+    (:func:`_git`), which names the file to git and to the file system
+    but is not text a model request or the task history can hold: it is
+    written the way Python writes it, ``\\udcff`` for the byte ``ff``.
+    """
+    return report.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 class GitSyncError(Exception):
     """A step of :func:`sync` failed; the message is the report for the agent."""
+
+    def __init__(self, report: str) -> None:
+        super().__init__(_printable(report))
 
 
 def _raise_if_stopped(what: str) -> None:
@@ -115,8 +137,13 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     stopped, it is ended together with the hook or transport it
     started, ``SIGTERM`` first: git then removes the lock files it
     holds (``index.lock``), which a killed ``git add`` left behind for
-    every later command to fail on.  The output is decoded as UTF-8,
-    which is how git writes paths and messages on every platform.
+    every later command to fail on.  The output is read as every git
+    of the daemon is (:func:`kiss.agents.sorcar.git_worktree._git_text`):
+    UTF-8, which is how git writes paths and messages on every
+    platform, a byte that is not kept as a surrogate escape, and the
+    names of a ``-z`` or ``rev-parse`` command left byte for byte (a
+    carriage return in one is not a line end), so that a name read
+    here names the same file to the next command.
     Like every git the daemon starts, it asks who else can write the
     checkout (:func:`kiss.agents.sorcar.git_worktree._guarded`): on a
     machine with guests, a checkout that another user can write gets
@@ -136,15 +163,20 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         argv = ["git", "-C", str(repo), *args]
         # As before, with this process's environment, unless the guard has an answer.
         argv, env = _guarded(argv, repo, child_environ(), None) or (argv, None)
-        return run_process_group(
+        proc = run_process_group(
             argv,
             GIT_TIMEOUT_SECONDS,
             env=env,
             between_slices=functools.partial(_raise_if_stopped, f"{command} was killed"),
             graceful=True,
+            text=False,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         raise GitSyncError(f"{command} could not run: {exc}") from exc
+    verbatim = "-z" in args or args[:1] == ("rev-parse",)
+    return subprocess.CompletedProcess(
+        argv, proc.returncode, _git_text(proc.stdout, verbatim), _git_text(proc.stderr, verbatim)
+    )
 
 
 def _stdout(repo: Path, *args: str, ok: tuple[int, ...] = (0,)) -> str:
@@ -345,28 +377,52 @@ def _in_the_place_of(repo: Path, name: str) -> str | None:
     return name
 
 
-def _ignored_in_the_way(repo: Path, tip: str) -> list[str]:
-    """Return the ignored files of the checkout *repo* that merging the commit *tip* would replace.
+def _merged_tree(repo: Path, ref: str, tip: str) -> str:
+    """Return the tree that merging the commit *tip* into ``HEAD`` leaves in the working tree.
 
-    ``git merge`` writes a file of the other side over an ignored file
-    in its place without a word (``--no-overwrite-ignore`` stops a
-    fast-forward only).  The files in question are the ones the other
-    side added or changed since the common ancestor that ``HEAD`` does
-    not have; in their place is a file of that name, the files of a
-    directory of that name, or a file named like a directory above
-    (:func:`_in_the_place_of`).
+    *tip* itself for a fast-forward.  Else the tree git writes for the
+    merge of the two heads, computed apart from the checkout
+    (:meth:`kiss.agents.sorcar.git_worktree.GitWorktreeOps._merged_tree`):
+    every file where the merge puts it, the files it stops on included.
+    That is not always where the other side has it: a file added there
+    to a directory that was renamed here goes to the renamed directory
+    (``merge.directoryRenames``), as a conflict or at once.
+
+    Raises:
+        GitSyncError: When git cannot compute the merge (two histories
+            without a common commit).
     """
-    names = ("diff", "--name-only", "--no-renames")
-    theirs = set(_paths(repo, *names, "--diff-filter=AMT", f"HEAD...{tip}"))
-    absent = _paths(repo, *names, "--diff-filter=A", "HEAD", tip)
-    places = (_in_the_place_of(repo, name) for name in absent if name in theirs)
+    if _git(repo, "merge-base", "--is-ancestor", "HEAD", tip).returncode == 0:
+        return tip
+    merged = GitWorktreeOps._merged_tree(repo, "HEAD", tip, None, [])
+    if merged is None:
+        raise GitSyncError(
+            f"git could not work out what merging {ref} writes to this checkout (the two "
+            "histories may have no commit in common). Nothing was merged. Merge it by hand "
+            f"(`git merge {ref}`), then call git_sync again."
+        )
+    return merged[0]
+
+
+def _ignored_in_the_way(repo: Path, merged: str) -> list[str]:
+    """Return the ignored files of the checkout *repo* that a merge leaving *merged* would replace.
+
+    ``git merge`` writes a file over an ignored file in its place
+    without a word (``--no-overwrite-ignore`` stops a fast-forward
+    only).  The files in question are the ones of the tree *merged*
+    (:func:`_merged_tree`) that ``HEAD`` does not have; in their place
+    is a file of that name, the files of a directory of that name, or a
+    file named like a directory above (:func:`_in_the_place_of`).
+    """
+    added = _paths(repo, "diff", "--name-only", "--no-renames", "--diff-filter=A", "HEAD", merged)
+    places = (_in_the_place_of(repo, name) for name in added)
     local = sorted({f":(literal){place}" for place in places if place is not None})
     if not local:
         return []
     return _paths(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "--", *local)
 
 
-def _merge(repo: Path, ref: str, tip: str, branch: str) -> str:
+def _merge(repo: Path, ref: str, tip: str, branch: str, report: list[str]) -> str:
     """Merge the commit *tip* into *branch*, the current one of the checkout whose top is *repo*.
 
     Args:
@@ -377,16 +433,20 @@ def _merge(repo: Path, ref: str, tip: str, branch: str) -> str:
             what was checked for ignored files is what is merged,
             whatever a fetch makes of the tracking ref meanwhile.
         branch: The current branch.
+        report: The report lines so far; the merge's line is appended.
 
     Returns:
-        The report line.
+        The commit the merge left *branch* at.  The report line and its
+        check for conflict markers are about that commit, whatever a
+        hook of the merge has made of ``HEAD`` and the working tree
+        since.
 
     Raises:
         GitSyncError: The merge stopped on conflicts (left in progress,
             the conflicted files listed) or did not start (for example an
             ignored file would be overwritten).
     """
-    ignored = _ignored_in_the_way(repo, tip)
+    ignored = _ignored_in_the_way(repo, _merged_tree(repo, ref, tip))
     if ignored:
         raise GitSyncError(
             f"Merging {ref} would overwrite {len(ignored)} ignored file(s) of this checkout: "
@@ -412,22 +472,24 @@ def _merge(repo: Path, ref: str, tip: str, branch: str) -> str:
             )
         detail = (proc.stderr or proc.stdout).strip()
         raise GitSyncError(f"git merge {ref} did not start:\n{detail}")
-    after = _output(repo, "rev-parse", "HEAD")
+    after = _output(repo, "rev-parse", f"refs/heads/{branch}")
     changed = _paths(repo, "diff", "--name-only", before, after)
     kind = "Fast-forwarded to" if after == tip else "Merged"
     line = f"{kind} {ref}: now at {after[:12]} ({len(changed)} files changed)."
     with_markers = []
     if changed:
-        # ``git grep`` exits with 1 when no file matches.
-        with_markers = _paths(
-            repo, "grep", "-l", "-E", _CONFLICT_MARKER_PATTERN, "--", *changed, ok=(0, 1)
-        )
+        # The files of the commit, each by its name (a name is not a pathspec),
+        # printed as ``<commit>:<name>``.  ``git grep`` exits with 1 when none matches.
+        literal = [f":(literal){name}" for name in changed]
+        grep = ("grep", "-l", "-E", _CONFLICT_MARKER_PATTERN, after, "--", *literal)
+        with_markers = [name.removeprefix(f"{after}:") for name in _paths(repo, *grep, ok=(0, 1))]
     if with_markers:
         line += (
             "\nWARNING: conflict markers are committed in the merged files (they came from "
             "the remote, not from this merge): " + ", ".join(with_markers)
         )
-    return line
+    report.append(line)
+    return after
 
 
 def _fetch_and_merge(repo: Path, remote: str, name: str, branch: str, report: list[str]) -> str:
@@ -470,9 +532,8 @@ def _merge_fetched(repo: Path, ref: str, tracking: str, branch: str, report: lis
     ahead, behind = _output(repo, "rev-list", "--left-right", "--count", f"HEAD...{tip}").split()
     report.append(f"Fetched {ref}: {branch} is {ahead} ahead and {behind} behind.")
     if int(behind):
-        report.append(_merge(repo, ref, tip, branch))
-    else:
-        report.append(f"Nothing to merge: {ref} is already part of {branch}.")
+        return _merge(repo, ref, tip, branch, report)
+    report.append(f"Nothing to merge: {ref} is already part of {branch}.")
     return _output(repo, "rev-parse", f"refs/heads/{branch}")
 
 
@@ -505,12 +566,16 @@ def repo_key(url: str) -> tuple[str, str]:
     ``ssh://host/r`` is absolute; they still compare equal, the hosting
     services' equivalence being the common case.)  A local path gives
     ``("", <path>)`` exactly as written but for a trailing slash
-    (``/srv/r`` and ``/srv/r.git`` are two directories).
+    (``/srv/r`` and ``/srv/r.git`` are two directories), and so does
+    the ``file://`` URL of that directory, whose percent escapes are
+    decoded (``file:///srv/my%20r`` is ``("", "/srv/my r")``); the file
+    server such a URL may name, other than ``localhost``, is its host.
     """
     text = url.strip()
     if "://" in text:
         # A URL: ``scheme://[user[:password]@]host[:port]/path``.
-        authority, _, path = text.split("://", 1)[1].partition("/")
+        scheme, _, rest = text.partition("://")
+        authority, root, path = rest.partition("/")
         host = _host_without_user(authority)
         if host.startswith("["):
             # ``[::1]`` or ``[::1]:2222``: the port is after the bracket.
@@ -519,6 +584,12 @@ def repo_key(url: str) -> tuple[str, str]:
         else:
             address, _, port = host.partition(":")
         host = f"{address.lower()}:{port}" if port else address.lower()
+        if scheme.lower() == "file":
+            # Byte-exact, as the file system names it: ``%FE`` and ``%FF`` stay two names.
+            local = urllib.parse.unquote(root + path, errors="surrogateescape")
+            if _WINDOWS_DRIVE.match(local[1:]):
+                local = local[1:]  # ``file:///C:/repos/r`` is the directory ``C:/repos/r``
+            return "" if host == "localhost" else host, local.rstrip("/") or local
         return host, _strip_dot_git(path.strip("/"))
     if _WINDOWS_DRIVE.match(text):
         return "", text.replace("\\", "/").rstrip("/")
@@ -589,7 +660,7 @@ def remote_url(repo: str, ref: str = "origin/main") -> str:
     url = _remote_url(Path(repo), remote)
     if url is None:
         raise GitSyncError(f"{repo} is not a git checkout with a remote {remote!r}")
-    return public_url(url)
+    return _printable(public_url(url))
 
 
 def known_work_dirs() -> list[str]:
@@ -625,7 +696,8 @@ def locate_checkout(repo: str, remote: str, url: str) -> tuple[Path, str]:
     repository, not a path, because the checkout can live anywhere on
     this machine.
 
-    URLs are shown without their credentials (:func:`public_url`).
+    URLs are shown without their credentials (:func:`public_url`), and
+    the note is text for the report (:func:`_printable`).
 
     Raises:
         GitSyncError: When neither *repo* nor any known work dir is a
@@ -647,7 +719,8 @@ def locate_checkout(repo: str, remote: str, url: str) -> tuple[Path, str]:
             continue
         found = _remote_url(other, remote)
         if found is not None and repo_key(found) == wanted:
-            return other, f"{what}; syncing the checkout of that repository at {other} instead."
+            note = f"{what}; syncing the checkout of that repository at {other} instead."
+            return other, _printable(note)
     raise GitSyncError(
         f"{what}, and no directory this daemon has worked in is a checkout of "
         f"{public_url(url)} either. Open the repository's checkout in a tab on this machine "
@@ -691,7 +764,7 @@ def sync(repo: str, ref: str = "origin/main", url: str = "") -> str:
         if not path.is_dir():
             raise GitSyncError(f"{repo} is not a directory")
     try:
-        return _sync_checkout(path, ref, remote, remote_branch, [note] if note else [])
+        return _printable(_sync_checkout(path, ref, remote, remote_branch, [note] if note else []))
     except GitSyncError as exc:
         if not note or str(exc).startswith(note):
             raise

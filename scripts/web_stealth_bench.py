@@ -81,16 +81,16 @@ URLS = [
     "-Bhowmick-Saha/f5d7aaf00f43a18cf20fba144cdf88039a502262",
 ]
 
-# URL -> (the vendor label of the expected puzzle, or a tuple of the labels
-# the site may answer with; a fragment of the content page's title, also
-# expected in the Crossref page's title).  Pages that show a CAPTCHA puzzle
+# URL -> (the vendor labels of the puzzles the site may answer with; a
+# fragment of the content page's title, also expected among the works
+# the Crossref page lists).  Pages that show a CAPTCHA puzzle
 # to this network's IP address even in an un-automated Chrome with a fresh
 # profile (checked 31 Oct and 1 Nov 2026 for semanticscholar.org): the pass
 # is that puzzle being recognised and the same paper opened on Crossref, or
 # the content page when the site's policy has relaxed.  AWS WAF's blank
 # token challenge comes first and, on a loaded machine, can outlast its
 # 12 s wait before handing over to the puzzle; Crossref answers either.
-KNOWN_PUZZLES: dict[str, tuple[str | tuple[str, ...], str]] = {
+KNOWN_PUZZLES: dict[str, tuple[tuple[str, ...], str]] = {
     URLS[-1]: (
         (web_stealth.AWS_WAF_CAPTCHA, web_stealth.AWS_WAF_CHALLENGE),
         "Enhancing the performance of kNN",
@@ -115,21 +115,16 @@ def verdict(tool: WebUseTool, url: str, result: str) -> str:
     if result.startswith("Error"):
         return "ERROR " + first[:120]
     try:
-        # Bounded read: a renderer stuck in a busy loop raises instead of
-        # hanging the whole run.
-        title, body, scripts = tool._read_page(
-            tool._page,
-            "() => [document.title, document.body ? document.body.innerText.slice(0, 1500) : '',"
-            " Array.from(document.scripts, s => s.src).filter(Boolean).join(' ').slice(0, 4000)]",
-        )
+        # Bounded read: a renderer stuck in a busy loop (or a page that
+        # crashed since) raises instead of hanging or ending the run.  The
+        # title is the one the vendor was told from, not the tree's.
+        title, vendor = tool._challenge_snapshot()
     except Exception as exc:  # noqa: BLE001 — any read failure is an ERROR row
         return f"ERROR page read failed: {type(exc).__name__}"
-    vendor = web_stealth.challenge_vendor(str(title), str(body), str(scripts))
     if url in KNOWN_PUZZLES:
-        expected, content_title = KNOWN_PUZZLES[url]
-        labels = (expected,) if isinstance(expected, str) else expected
+        labels, content_title = KNOWN_PUZZLES[url]
         named = next((label for label in labels if f"({label})" in first), None)
-        has_content = content_title.lower() in str(title).lower()
+        has_content = content_title.lower() in title.lower()
         if vendor is None and first.startswith("Note:") and named and "Crossref" in first:
             # The Crossref page is titled after the words searched for, so
             # the paper is looked for among the works it lists.
@@ -145,10 +140,26 @@ def verdict(tool: WebUseTool, url: str, result: str) -> str:
                 return f"FALLBACK({named}) {first[:160]}"
             return f"BLOCKED({named}) Crossref lists no work titled {content_title!r}"
         if vendor is None and not first.startswith("Note:") and not has_content:
-            return f"BLOCKED({vendor}) unrecognised page titled {str(title)[:60]!r}"
+            return f"BLOCKED({vendor}) unrecognised page titled {title[:60]!r}"
     if vendor or first.startswith("Note:"):
         return f"BLOCKED({vendor}) {first[:160]}"
     return "OK"
+
+
+def page_header(result: str) -> tuple[str, str]:
+    """Return the URL and the title that head the page tree in *result*.
+
+    Args:
+        result: The text ``go_to_url`` returned: the tree, behind a
+            ``Note:`` when a block stayed, or an error message.
+
+    Returns:
+        ``(url, title)``, each ``""`` when *result* holds no tree.
+    """
+    lines = result.splitlines()
+    title = next((line[len("Page: ") :] for line in lines if line.startswith("Page: ")), "")
+    url = next((line[len("URL: ") :] for line in lines if line.startswith("URL: ")), "")
+    return url, title
 
 
 def main() -> int:
@@ -171,11 +182,12 @@ def main() -> int:
             status = verdict(tool, url, result)
             loaded += status == "OK"
             fallbacks += status.startswith("FALLBACK(")
-            # ``page.url`` is local state; the title comes from the tree's
-            # first line, so a hung renderer cannot stall the report.
+            # The final URL and the title come from the tree's header, so
+            # neither a hung renderer nor a page that is gone stalls the report.
+            final_url, title = page_header(result)
             print(
                 f"{status:40s} {time.monotonic() - started:5.1f}s {url}\n"
-                f"    -> {tool._page.url[:100]} {result.splitlines()[0][:100]!r}",
+                f"    -> {final_url[:100]} {title[:100]!r}",
                 flush=True,
             )
     finally:

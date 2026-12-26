@@ -4,13 +4,13 @@
 # add your name here
 """Compact digests of a persisted Sorcar task's transcript.
 
-The persisted event stream of a task (``$KISS_HOME/history.db``) is far
-too large to hand to an LLM raw: thousands of streamed ``text_delta``
-/ ``thinking_delta`` chunks, multi-kilobyte tool arguments and shell
-output.  This module turns it into numbered *entries* (one per tool
-call, tool result, coalesced thought / assistant text / shell output,
-progress summary, user message, ``/ask`` answer, final result) and
-renders them two ways:
+The persisted event stream of a task (``$KISS_HOME/events.db``, beside
+the task rows of ``history.db``) is far too large to hand to an LLM
+raw: thousands of streamed ``text_delta`` / ``thinking_delta`` chunks,
+multi-kilobyte tool arguments and shell output.  This module turns it
+into numbered *entries* (one per tool call, tool result, coalesced
+thought / assistant text / shell output, progress summary, user
+message, ``/ask`` answer, final result) and renders them two ways:
 
 * :func:`transcript_page` — a clipped, optionally filtered page of
   entries (the task-update agent's ``task_transcript`` tool);
@@ -20,20 +20,28 @@ renders them two ways:
   character budget.
 
 Both read the live database in-process (queued events are
-flushed first), so a running task's newest steps are visible.
+flushed first), so a running task's newest steps are visible.  A task
+of a chat nobody used for a month is in the archive
+(``history.old.db`` with ``events.old.db``,
+:mod:`~kiss.agents.sorcar.history_archive`): a tool that is handed its
+id reads it there, where it stays, inside :func:`where_task_is`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
+import logging
 import os
 import re
+import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from kiss.agents.seas.base.round_plan import declared_rounds, tool_rounds
 from kiss.agents.sorcar.chat_summary import end_ms, launch_ms
 from kiss.agents.sorcar.edit_guards import HeredocCopy, _home_path, heredoc_copy
 from kiss.agents.sorcar.edit_matching import reindent, tolerant_matches
@@ -50,6 +58,8 @@ from kiss.agents.sorcar.shell_scan import (
 )
 from kiss.agents.sorcar.useful_tools import _absolutize, _crlf_edit, _edit_pairs
 from kiss.core.printer import event_cost
+
+logger = logging.getLogger(__name__)
 
 # Per-kind clip limits (characters) applied when an entry is rendered.
 _CLIP: dict[str, int] = {
@@ -117,11 +127,6 @@ _NOT_PASSED = re.compile(
 # words itself and exit 0, so such a result proves what both readings do;
 # one that printed them and failed is a :data:`_NOT_PASSED` result, read first.
 _REWRITTEN = re.compile(r"(?:Applied as|Appended through) (Write|Edit)\(")
-# The keyword ``coproc`` as a command spells it: a line the shell joins counts.
-_COPROC = re.compile(r"(?:\\\n)*".join("coproc"))
-# The most spellings of it :func:`_runs_coproc` reads, at one scan each: no log
-# names the word that often, and a text that does is not worth the time.
-_COPROC_PROBES = 1000
 # The most places :func:`_without_bodies` asks the scan about, at one scan each.
 _BODY_PROBES = 50
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -171,8 +176,12 @@ _PRINTF_ASSIGNS = re.compile(r"%[^%A-Za-z]*[hjlLtz]*n")
 _EXPORTED = re.compile(rf"({_NAME.pattern})(?:\+?=[^{{}}]*)?", re.DOTALL)
 # An assignment word by its name: not an element's (a subscript is an expression).
 _ASSIGNED = re.compile(rf"({_NAME.pattern})\+?=")
-# The variable that a loop names.
-_NAMED = re.compile(rf"\b(?:for|select)\s+({_NAME.pattern})")
+# The variable that a loop names, and the one a coprocess may (``coproc HOME { :; }``
+# sets ``HOME``, which a later ``~`` expands; the scan reads the word only to forget it).
+# A coprocess name that holds a quote, a backslash or a ``$`` anywhere
+# (``H'OME'``, ``H${n}``: bash removes quotes and expands it) may be any name:
+# ``_UNPROVEN`` refuses it.
+_NAMED = re.compile(rf"\b(?:for|select|coproc)\s+({_NAME.pattern})")
 # Syntax in which bash may assign a variable, or evaluate an expression that
 # assigns one, where the scan reads no command: arithmetic (``((PATH=1))``,
 # ``$[...]``, ``[[ t -eq 1 ]]``), an array (``a=([k]=v)``), the variable of a
@@ -188,6 +197,7 @@ _UNPROVEN = re.compile(
     r"\(\(|\[\[|=\(|`|\}[<>]|\$\{?(?:OLD)?PWD\b"
     rf"|\$(?![A-Za-z_0-9@*#?$!-]|\((?!\()|\{{(?:{_NAME.pattern}|\d+)(?:\}}|:?[-+?])"
     r"|[\s/.,:=%^+~\])}|&;<>]|\Z)"
+    r"|\bcoproc\s+[^\s;&|<>()]*['\"\\$]"
 )
 
 # Events that carry no progress information (UI signalling, streaming
@@ -219,6 +229,8 @@ class Entry:
     kind: str
     text: str
     name: str = ""
+    # Explicit task reports only: (unfinished rounds, report time in epoch ms).
+    round_plan: tuple[int, int] | None = None
 
     def render(self, limit: int | None = None) -> str:
         """Return the entry as one clipped line block.
@@ -241,26 +253,36 @@ def clip(text: object, limit: int) -> str:
     return s[:limit] + f" …[{len(s) - limit} more chars]"
 
 
+def _round_plan(count: int | None, event: dict[str, Any]) -> tuple[int, int] | None:
+    """Date the task's report so /eta can account for subsequent progress."""
+    return (count, _event_ms(event)) if count is not None else None
+
+
 class _StreamBuffer:
     """Collects consecutive streamed chunks of one kind into one entry."""
 
     def __init__(self) -> None:
         self.kind = ""
         self.parts: list[str] = []
+        self.first: dict[str, Any] = {}
 
-    def add(self, entries: list[Entry], kind: str, text: str) -> None:
-        """Buffer *text*; a change of *kind* first flushes the buffer."""
+    def add(self, entries: list[Entry], kind: str, event: dict[str, Any]) -> None:
+        """Buffer the text of *event*; a change of *kind* first flushes the buffer."""
         if kind != self.kind:
             self.flush(entries)
             self.kind = kind
-        self.parts.append(text)
+            self.first = event
+        self.parts.append(str(event.get("text") or ""))
 
     def flush(self, entries: list[Entry]) -> None:
         """Append the buffered chunks as one entry and clear the buffer."""
         if self.parts:
             text = "".join(self.parts).strip()
             if text:
-                entries.append(Entry(self.kind, text))
+                entry = Entry(self.kind, text)
+                if self.kind == "ASSISTANT":
+                    entry.round_plan = _round_plan(declared_rounds(text), self.first)
+                entries.append(entry)
         self.kind = ""
         self.parts = []
 
@@ -282,11 +304,12 @@ def _tool_call_entry(ev: dict[str, Any]) -> Entry:
     """Return the entry of a ``tool_call`` event."""
     name = str(ev.get("name") or "?")
     args = _tool_call_args(ev)
-    if name == "summary":
-        return Entry("SUMMARY", str(args.get("description") or ""))
     if name == "finish":
         return Entry("FINISH", json.dumps(args, ensure_ascii=False))
-    return Entry("TOOL CALL", json.dumps(args, ensure_ascii=False) if args else "", name)
+    plan = _round_plan(tool_rounds(name, args), ev)
+    if name == "summary":
+        return Entry("SUMMARY", str(args.get("description") or ""), round_plan=plan)
+    return Entry("TOOL CALL", json.dumps(args, ensure_ascii=False) if args else "", name, plan)
 
 
 def digest_events(events: list[dict[str, Any]]) -> tuple[list[Entry], str]:
@@ -295,11 +318,16 @@ def digest_events(events: list[dict[str, Any]]) -> tuple[list[Entry], str]:
     Consecutive ``thinking_delta`` / ``text_delta`` / ``system_output``
     chunks coalesce into one entry each; every ``tool_call`` and
     ``tool_result`` becomes one entry.  The first ``prompt`` event
-    (the chat-augmented task prompt) is dropped in favour of the
-    history row's own task text; later ``prompt`` events are messages
-    the user sent to the running task and become ``USER`` entries,
-    except ``/ask`` questions, which surface through their
-    ``ask_answer`` event as ``ASK ANSWER`` entries instead.
+    that is no message to the running task (``steer``: one can be
+    recorded before the task prints its prompt) is the chat-augmented
+    task prompt, dropped in favour of the history row's own task text.
+    The other ``prompt`` events are messages the user sent to the
+    running task and become ``USER`` entries, except ``/ask``
+    questions (:func:`_asks`), which surface through their
+    ``ask_answer`` event as ``ASK ANSWER`` entries instead; a question
+    that waited in the agent's queue (its echo is flagged ``read``, or a
+    ``steer_settled`` event names it: the task had no row yet) was read
+    by the agent as a message, and is one.
 
     Args:
         events: The task's event dicts in sequence order.
@@ -313,19 +341,23 @@ def digest_events(events: list[dict[str, Any]]) -> tuple[list[Entry], str]:
     stream = _StreamBuffer()
     spend = ""
     seen_prompt = False
+    queued = {
+        name for ev in events if ev.get("type") == "steer_settled" for name in _prompt_ids(ev)
+    }
     for ev in events:
         kind = str(ev.get("type") or "")
         if kind in _STREAMED_EVENT_TYPES:
-            stream.add(entries, _STREAMED_EVENT_TYPES[kind], str(ev.get("text") or ""))
+            stream.add(entries, _STREAMED_EVENT_TYPES[kind], ev)
             continue
         stream.flush(entries)
         if kind == "usage_info":
             spend = str(ev.get("text") or "") or _totals_spend(ev) or spend
         elif kind == "prompt":
-            text = str(ev.get("text") or "").strip()
-            if seen_prompt and not text.startswith("/ask"):
-                entries.append(Entry("USER", text))
-            seen_prompt = True
+            text = str(ev.get("text") or "")
+            if not (ev.get("steer") or seen_prompt):
+                seen_prompt = True
+            elif not _asks(text) or ev.get("read") or queued.intersection(_prompt_ids(ev)):
+                entries.append(Entry("USER", text.strip()))
         elif kind in _SKIPPED_EVENT_TYPES:
             continue
         elif kind == "tool_call":
@@ -346,6 +378,24 @@ def digest_events(events: list[dict[str, Any]]) -> tuple[list[Entry], str]:
                 entries.append(Entry(kind.upper(), str(text)))
     stream.flush(entries)
     return entries, spend
+
+
+def _asks(text: str) -> bool:
+    """Whether the message *text* is an ``/ask <question>``, as the daemon decides it.
+
+    The SEA slash-command parser does (``commands._ask_question_of``):
+    ``/askme``, a leading space and a bare ``/ask`` make an ordinary message.
+    """
+    from kiss.agents.sorcar.sea_commands import _split_slash_command
+
+    command = _split_slash_command(text)
+    return command is not None and command[0] == "ask" and bool(command[1])
+
+
+def _prompt_ids(ev: dict[str, Any]) -> list[str]:
+    """Return the ids the page names the message of *ev* by (``promptIds``), those that are text."""
+    names = ev.get("promptIds")
+    return [name for name in names if isinstance(name, str)] if isinstance(names, list) else []
 
 
 def _totals_spend(ev: dict[str, Any]) -> str:
@@ -404,6 +454,85 @@ def _fmt_duration(seconds: int) -> str:
     return f"{minutes} min {secs} s"
 
 
+@contextlib.contextmanager
+def where_task_is(task_id: str) -> Iterator[None]:
+    """Make the reads of ``persistence`` in the block see the database that holds task *task_id*.
+
+    The live one, or for a task that is not in it the archive
+    (:func:`~kiss.agents.sorcar.history_archive.archive_view`): a chat
+    nobody used for a month is there with all its sub-tasks, and is
+    read where it is.  Nothing is brought back for a digest.
+
+    For a tool that is handed a task id.  In one block it asks whether
+    its user may read the task (``kiss.server.access.caller_reads``)
+    and reads it with this module, so an archived task is judged by
+    its own row as a live one is.  Outside such a block the readers of
+    this module see the live database alone, and an archived task is
+    none to them: whoever asked about it before reading was answered
+    for an id that names no task.  The same holds in the block when
+    the archive cannot be opened (logged).
+
+    Args:
+        task_id: The ``task_history`` row id, without white space around it.
+    """
+    from kiss.agents.sorcar import history_archive, persistence
+
+    db = persistence._get_db()
+    with persistence._rw_lock.read_lock():
+        live = db.execute("SELECT 1 FROM task_history WHERE id = ?", (task_id,)).fetchone()
+    with contextlib.ExitStack() as archive:
+        if live is None:
+            try:
+                archive.enter_context(history_archive.archive_view())
+            except sqlite3.Error:
+                logger.warning("could not look for task %s in the archive", task_id, exc_info=True)
+        yield
+
+
+def _file_versions(db: sqlite3.Connection) -> list[int]:
+    """Return ``PRAGMA data_version`` of every database file of *db*.
+
+    A file's number changes when another connection commits to that
+    file.  In a transaction it is read from the file as the transaction
+    sees it: of a file not read yet, that read is the first one, which
+    fixes what the transaction sees of the file from then on.
+    """
+    return [
+        db.execute(f'PRAGMA "{name}".data_version').fetchone()[0]
+        for _seq, name, _file in db.execute("PRAGMA database_list").fetchall()
+    ]
+
+
+_SNAPSHOT_ATTEMPTS = 100
+"""How many times :func:`load_task` begins its read at most, in a history that changes each time."""
+
+
+@contextlib.contextmanager
+def _own_connection() -> Iterator[sqlite3.Connection]:
+    """Open what the calling thread's connection shows on a connection nothing else reads.
+
+    The live history read-only, or inside :func:`where_task_is` the
+    archive.  What the thread's connection sees of a file is fixed by
+    the first read of that file that has not ended since: one of a
+    transaction the caller has open, or of a SELECT that is not read
+    to its end (somebody holds its cursor, or a stop left it behind
+    and it is not collected yet).  Nothing has read anything on a new
+    connection.
+    """
+    from kiss.agents.sorcar import db_files, history_archive, persistence
+
+    persistence._get_db()  # on this thread's first call, sets the database up
+    with contextlib.ExitStack() as opened:
+        view = None
+        if getattr(persistence._thread_local, "archive_view", None) is not None:
+            view = opened.enter_context(history_archive.archive_view())
+        if view is None:
+            path = persistence._current_db_path()
+            view = opened.enter_context(contextlib.closing(db_files.connect_read_only(path)))
+            view.row_factory = sqlite3.Row
+        yield view
+
+
 def load_task(task_id: str) -> dict[str, Any] | None:
     """Return the history row of *task_id* with its events, or ``None``.
 
@@ -412,23 +541,51 @@ def load_task(task_id: str) -> dict[str, Any] | None:
     ``task_history`` column (``task``, ``result``, ``model``,
     ``work_dir``, ``start_ts``, ``end_ts``, ``cost``, ``steps``,
     ``chat_id``, ``parent_task_id``, ...) plus ``events`` (list of
-    event dicts in sequence order).
+    event dicts in sequence order).  A task of an archived chat is
+    found inside :func:`where_task_is` only.
+
+    The row and the events are what the history held at one instant.
+    They are read on a connection of the call's own
+    (:func:`_own_connection`): what a transaction of the caller's has
+    not committed is not in the history, and the read neither sees it
+    nor ends that transaction.
+
+    Raises:
+        sqlite3.OperationalError: When the history changed during each
+            of :data:`_SNAPSHOT_ATTEMPTS` attempts to read it.
     """
     from kiss.agents.sorcar import persistence
 
     persistence._flush_chat_events(task_id)
-    # The connection is taken before the lock (a first call on this
+    # The connection is opened before the lock (a first call on this
     # thread may wait out a migration or a sidecar recovery) and the
     # transcript is decoded after it: the lock is writer-preferring,
     # so anything slow under it stalls every write in the process.
-    db = persistence._get_db()
-    with persistence._rw_lock.read_lock():
-        row = db.execute(
-            persistence._HISTORY_SELECT + "WHERE id = ?", (task_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        event_rows = persistence._select_event_rows(db, task_id)
+    with _own_connection() as db, persistence._rw_lock.read_lock():
+        # One snapshot: the lock holds up this process's writers only, and another's
+        # write committed between the two SELECTs (the task's end, its deletion) gave a
+        # row and a transcript that the history never held together.  The history is
+        # several files (``db_files``, and the archive's inside :func:`where_task_is`),
+        # and a deferred transaction sees each as of its first read of that file, not as
+        # of BEGIN: what another process commits between two first reads (the last event
+        # flushed, then the result saved) shows in one file and not in the other.  When
+        # no file's version changed since just before BEGIN, the transaction sees them
+        # all as they were then; otherwise it is begun again, a bounded number of times:
+        # the lock is held meanwhile.
+        for _attempt in range(_SNAPSHOT_ATTEMPTS):
+            versions = _file_versions(db)
+            db.execute("BEGIN")
+            if _file_versions(db) == versions:
+                break
+            db.execute("COMMIT")
+        else:
+            raise sqlite3.OperationalError(
+                f"the history changed during each of {_SNAPSHOT_ATTEMPTS} reads of task {task_id}"
+            )
+        row = db.execute(persistence._HISTORY_SELECT + "WHERE id = ?", (task_id,)).fetchone()
+        event_rows = [] if row is None else persistence._select_event_rows(db, task_id)
+    if row is None:
+        return None
     task = persistence._history_row_to_dict(row)
     task["events"] = persistence._decode_event_rows(event_rows)
     return task
@@ -487,7 +644,7 @@ def header_lines(task: dict[str, Any], spend: str, total: int, now: float = 0.0)
 def _timed_header(
     task: dict[str, Any], entries: list[Entry], spend: str, now: float = 0.0,
 ) -> list[str]:
-    """Return the ``== Task ==`` section: :func:`header_lines`, the last event's age and now.
+    """Return the task header, last event's age, latest reported round plan and current time.
 
     *now* is the instant the section is dated at (``time.time()``
     seconds); 0 is the present.
@@ -499,6 +656,14 @@ def _timed_header(
     if last_ms:
         ago = _fmt_duration(int(now - last_ms / 1000))
         lines.append(f"Last event: {_fmt_ts(last_ms)} ({ago} ago)")
+    planned = next((e.round_plan for e in reversed(entries) if e.round_plan is not None), None)
+    if planned is not None:
+        count, stated_ms = planned
+        said = str(count) if count >= 0 else "unknown"
+        when = _fmt_ts(stated_ms)
+        if stated_ms:
+            when += f", {_fmt_duration(int(now - stated_ms / 1000))} ago"
+        lines.append(f"Rounds still planned: {said} (reported {when})")
     lines.append(
         f"Now: {_fmt_ts(int(now * 1000))} "
         f"(local: {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(now))})"
@@ -541,8 +706,9 @@ def _usage_as_of(task_id: str, as_of_ms: int) -> dict[str, int | float]:
 
     db = persistence._get_db()
     with persistence._rw_lock.read_lock():
+        # The columns as the decoder reads them, by position.
         rows = db.execute(
-            "SELECT event_json, timestamp FROM events "
+            "SELECT seq, timestamp, event_json FROM events "
             "WHERE task_id = ? AND event_json LIKE '%\"usage_info\"%'",
             (task_id,),
         ).fetchall()
@@ -919,30 +1085,6 @@ def _harmless(command: SimpleCommand) -> bool:
     return "=" not in name and "[" not in name and not name.startswith("-")
 
 
-def _runs_coproc(command: str, cwd: str | None) -> bool:
-    """Whether a ``coproc`` in the text of *command* may be the keyword.
-
-    The scan reads ``coproc cat > f`` as the ``cat`` it starts, whose
-    status the shell does not wait for.  Each spelling of the word
-    (:data:`_COPROC`) is replaced, one at a time, by a word the text
-    does not hold, its joined lines included: where it was the keyword,
-    that word is now the name of a command.  Text (a file name, a
-    delimiter, a here-document's body, a comment) stays text, and
-    nothing of a body becomes that command: the new word is nowhere else.
-    A text with more spellings than :data:`_COPROC_PROBES` is not read:
-    it may run one.
-    """
-    runs = re.findall("x+", command.replace("\\\n", ""))
-    word = "x" * (max(map(len, runs), default=0) + 1)
-    for probed, found in enumerate(_COPROC.finditer(command)):
-        other = command[:found.start()] + word + command[found.end():]
-        if probed == _COPROC_PROBES or any(
-            simple.words and simple.words[0].text == word for simple in simple_commands(other, cwd)
-        ):
-            return True
-    return False
-
-
 def _unproven(text: str) -> bool:
     """Whether *text* holds syntax of :data:`_UNPROVEN` or names a variable that is not free.
 
@@ -1016,10 +1158,12 @@ def _made_copies(command: str, cwd: str | None) -> list[tuple[str, bool, str]]:
     whole command shows, as
     :func:`~kiss.agents.seas.coding.gate_readers.verifier_decides` reads
     a verifier's.  So the copy stands at the top level, not negated,
-    piped, in the background or after ``||``; every command before it,
+    piped, after ``||`` or run while the shell goes on (in the
+    background, as a ``coproc``:
+    :attr:`~kiss.agents.sorcar.shell_scan.SimpleCommand.asynchronous`);
+    every command before it,
     a function's at each call too, is one known to leave the shell alone
-    (:func:`_harmless`); the command runs no ``coproc``
-    (:func:`_runs_coproc`) and, outside the here-document bodies the scan
+    (:func:`_harmless`); the command, outside the here-document bodies the scan
     places in it (:func:`_without_bodies`), holds no syntax that assigns
     behind the scan (:func:`_unproven`); and
     everything after it follows ``&&``: ``copy && echo ok`` fails when the copy
@@ -1043,11 +1187,9 @@ def _made_copies(command: str, cwd: str | None) -> list[tuple[str, bool, str]]:
     """
     everything = simple_commands(command, cwd, derived=True, cdpath=inherited_cdpath)
     commands = [simple for simple in everything if not simple.derived]
-    if _runs_coproc(command, cwd) or _unproven(_without_bodies(command, cwd, commands)):
-        return []
     plain = [
         simple.group is None and simple.reader is None
-        and not (simple.piped or simple.conditional or simple.background or simple.negated)
+        and not (simple.piped or simple.conditional or simple.asynchronous or simple.negated)
         for simple in commands
     ]
     # The status shows a copy from the last command on that does not follow ``&&`` ...
@@ -1071,6 +1213,9 @@ def _made_copies(command: str, cwd: str | None) -> list[tuple[str, bool, str]]:
             path = resolve(simple.cwd, target[0])
         if path is not None and os.path.basename(path) in _PROGRESS_LOG_NAMES:
             made.append((os.path.normpath(host_path(path)), target[1], simple.heredoc_body or ""))
+    # Read last: it scans the command again, and most commands copy into no log.
+    if made and _unproven(_without_bodies(command, cwd, commands)):
+        return []
     return made
 
 
@@ -1200,8 +1345,8 @@ def progress_log_tail(task: dict[str, Any], limit: int = _PROGRESS_LOG_CHARS) ->
 def context(task_id: str, max_chars: int = MAX_CONTEXT_CHARS, as_of_ms: int = 0) -> str:
     """Return the one-shot context of a task for answering a question about it.
 
-    Sections: header (status, timing, spend, current time), sub-agent
-    tasks, the tail of the progress log the task's own writes keep (see
+    Sections: header (status, timing, spend, planned rounds if reported,
+    current time), sub-agent tasks, the tail of the progress log (see
     :func:`progress_log_tail`), and the transcript entries, oldest first.
     When the whole text would exceed *max_chars*, whole transcript
     entries are dropped OLDEST first and
@@ -1245,14 +1390,16 @@ def context(task_id: str, max_chars: int = MAX_CONTEXT_CHARS, as_of_ms: int = 0)
     if not entries:
         return head + "(no transcript entries yet)"
     blocks = [f"[{i}] {e.render()}" for i, e in enumerate(entries)]
+    whole = "\n".join(blocks)
     budget = max_chars - len(head)
+    if len(whole) <= budget:
+        return head + whole
     first = len(blocks) - 1
     used = len(blocks[first])
     while first > 0:
         older = first - 1
-        # An elision marker line is still needed unless *older* is entry 0.
-        reserve = len(_elision(older)) + 1 if older else 0
-        if used + 1 + len(blocks[older]) + reserve > budget:
+        # The marker line of the entries before *older* stays reserved.
+        if used + 1 + len(blocks[older]) + len(_elision(older)) + 1 > budget:
             break
         first = older
         used += 1 + len(blocks[older])

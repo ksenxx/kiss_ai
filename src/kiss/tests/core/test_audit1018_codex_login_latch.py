@@ -149,11 +149,13 @@ def test_a_request_after_the_cli_exited_starts_a_new_login(slow_codex: _SlowCode
 
 def test_status_commands_answer_their_sender(slow_codex: _SlowCodex) -> None:
     server = _Server()
-    server._cmd_get_codex_status({"connId": "c7"})
+    server._cmd_get_codex_status({"connId": "c7", "generation": 4})
     (status,) = server.replies("codexStatus", 1)
-    assert status["connId"] == "c7"
+    # The number of the sheet's read comes back: a slower, older probe's
+    # late answer is not painted over a newer one.
+    assert (status["connId"], status["generation"]) == ("c7", 4)
     assert status["loggedIn"] is False
-    server._cmd_get_claude_code_status({"connId": "c8"})
+    server._cmd_get_claude_code_status({"connId": "c8", "generation": 5})
     (claude,) = server.replies("claudeCodeStatus", 1)
-    assert claude["connId"] == "c8"
+    assert (claude["connId"], claude["generation"]) == ("c8", 5)
     assert "loggedIn" in claude

@@ -21,6 +21,7 @@ import json
 import threading
 import time
 
+import openai
 import pytest
 
 from kiss.core.kiss_error import KISSError
@@ -92,35 +93,11 @@ def _function_call_responder(request: Request) -> Reply:
 class TestEmbeddingsRequestIsBounded:
     """audit-I F2: a silent embeddings endpoint cannot hold the thread for 1800 s."""
 
-    def test_silent_endpoint_raises_within_the_configured_timeout(self) -> None:
-        """``get_embedding`` raises KISSError a few seconds after the request is queued."""
-        gate = threading.Event()
-
-        def never_answer(request: Request) -> Reply:
-            assert request.path.endswith("/embeddings"), request.path
-            return Reply(json_body={"data": []}, headers_gate=gate)
-
-        with ScriptedOpenAIServer(never_answer) as server:
-            try:
-                model = OpenAICompatibleModel(
-                    _MODEL,
-                    base_url=server.base_url,
-                    api_key="k",
-                    model_config={"timeout": 0.5},
-                )
-                started = time.monotonic()
-                with pytest.raises(KISSError, match="Embedding generation failed"):
-                    model.get_embedding("hello")
-                elapsed = time.monotonic() - started
-            finally:
-                gate.set()
-        # 0.5 s, retried once by the SDK, plus its backoff: far below the
-        # 60 s default and the client's 1800 s.
-        assert elapsed < 10, f"get_embedding took {elapsed:.1f}s to give up"
-        assert EMBEDDINGS_TIMEOUT < 1800
-
-    def test_batch_request_is_bounded_too(self) -> None:
-        """``get_embeddings`` shares the bounded request."""
+    @pytest.mark.parametrize("given", ["hello", ["a", "b"]], ids=["single", "batch"])
+    def test_silent_endpoint_raises_within_the_configured_timeout(
+        self, given: str | list[str]
+    ) -> None:
+        """``get_embedding(s)`` gives up on a request the endpoint received and never answers."""
         gate = threading.Event()
 
         def never_answer(request: Request) -> Reply:
@@ -132,13 +109,25 @@ class TestEmbeddingsRequestIsBounded:
                     _MODEL, base_url=server.base_url, api_key="k", model_config={"timeout": 0.5}
                 )
                 assert model.get_embeddings([]) == []
+                assert server.requests == [], "an empty batch was sent"
                 started = time.monotonic()
-                with pytest.raises(KISSError, match="Embedding generation failed"):
-                    model.get_embeddings(["a", "b"])
+                with pytest.raises(KISSError, match="Embedding generation failed") as raised:
+                    if isinstance(given, str):
+                        model.get_embedding(given)
+                    else:
+                        model.get_embeddings(given)
                 elapsed = time.monotonic() - started
             finally:
                 gate.set()
-        assert elapsed < 10, f"get_embeddings took {elapsed:.1f}s to give up"
+        received = server.requests
+        assert received and all(r.path.endswith("/embeddings") for r in received), received
+        assert received[0].body["input"] == given
+        cause = raised.value.__cause__
+        assert isinstance(cause, TimeoutError | openai.APITimeoutError), repr(cause)
+        # 0.5 s, retried once by the SDK, plus its backoff: far below the
+        # 60 s default and the client's 1800 s.
+        assert elapsed < 10, f"the embedding took {elapsed:.1f}s to give up"
+        assert EMBEDDINGS_TIMEOUT < 1800
 
 
 def _embeddings_body(data: list[dict]) -> dict:

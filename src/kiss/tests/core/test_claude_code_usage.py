@@ -14,8 +14,8 @@ Covered: the rows of a subscriber's usage screen, every shape of answer
 the CLI's schema allows (absent windows, plans without a Sonnet row,
 usage credits with and without a monthly limit on a personal plan and
 on a seat), a login without plan limits, a CLI that refuses the request,
-exits or stays silent, a CLI that is missing or cannot start, and one
-that no thread could be started to read.
+exits or stays silent (while a process it started keeps its output pipe
+open), and a CLI that is missing or cannot start.
 
 Run::
 
@@ -26,8 +26,8 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
+import signal
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -47,24 +47,39 @@ _PANEL_TOKEN = "sk-ant-oat01-panel"
 _RESET_ISO = "2026-11-26T18:59:59.943648+00:00"
 _RESET_EPOCH = 1795719599
 
-# The fake ``claude``: with $cfg[refusal] it prints that to stderr and
-# exits 1 without reading its stdin (a CLI too old for an option).
+# The fake ``claude``: with $cfg[refusal] it prints those chunks to stderr
+# and exits 1 without reading its stdin (a CLI too old for an option).
 # Otherwise it reads the request, records it with argv, its pid and the
-# credentials it sees, prints $cfg[lines] (REQUEST_ID standing for the id
-# it was sent) and waits for its stdin to close, as the real CLI does.
+# credentials it sees, prints the chunks of $cfg[progress] to stderr and
+# $cfg[lines] (REQUEST_ID standing for the id it was sent) and waits for
+# its stdin to close, as the real CLI does.  Each stderr chunk is flushed
+# and followed by a pause, so that it is read on its own.
+# With $cfg[holder] it first starts a process in a session of its own that
+# inherits its output pipe, and records that pid too; with $cfg[babbles]
+# it never stops printing.
 _FAKE_CLAUDE = """#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, subprocess, sys, time
 cfg = json.loads(pathlib.Path({cfg_path!r}).read_text())
+def write_chunks(chunks):
+    for chunk in chunks:
+        sys.stderr.write(chunk)
+        sys.stderr.flush()
+        time.sleep(0.1)
 if "refusal" in cfg:
-    sys.stderr.write(cfg["refusal"])
+    write_chunks(cfg["refusal"])
     sys.exit(1)
 request = json.loads(sys.stdin.readline())
+holder = subprocess.Popen(["sleep", "60"], start_new_session=True) if cfg.get("holder") else None
 pathlib.Path({record_path!r}).write_text(json.dumps({{
-    "argv": sys.argv[1:], "pid": os.getpid(), "request": request,
+    "argv": sys.argv[1:], "pid": os.getpid(), "request": request, "holder": holder and holder.pid,
     "env": {{k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")}},
 }}))
+write_chunks(cfg.get("progress", []))
 for line in cfg["lines"]:
     print(line.replace("REQUEST_ID", request["request_id"]), flush=True)
+while cfg.get("babbles"):
+    print("still starting", flush=True)
+    time.sleep(0.01)
 sys.stdin.read()
 """
 
@@ -179,9 +194,21 @@ _SESSION = {"five_hour": _window(8)}
 _SESSION_ROW = [_row("Current session", 8)]
 
 
+def test_a_reply_after_a_carriage_return_progress_message_is_read(
+    fake_claude: _FakeClaude,
+) -> None:
+    """A progress message on stderr that a bare CR ends is a line of its own.
+
+    Read up to line feeds only, it was the start of the reply's line,
+    which then was no JSON, and the ask waited out its timeout.
+    """
+    fake_claude.answers(_usage("max", _SESSION), progress=["Initializing...\r"])
+    assert claude_usage()["limits"] == _SESSION_ROW
+
+
 @pytest.mark.parametrize(
     ("plan", "limits", "rows", "credits"),
-    [
+    (
         # A plan without a Sonnet row, windows it does not have, and no credits.
         ("pro", {**_SESSION, "seven_day": None, "seven_day_sonnet": _window(3)},
          _SESSION_ROW, None),
@@ -229,7 +256,7 @@ _SESSION_ROW = [_row("Current session", 8)]
         ("max", {**_SESSION, "extra_usage": {"is_enabled": True, "monthly_limit": 1000,
                                              "used_credits": 10, "utilization": 37.9}},
          _SESSION_ROW, {"currency": "USD", "used": 10, "limit": 1000, "percent": 37}),
-    ],
+    ),
 )
 def test_the_report_follows_the_shape_of_the_answer(
     fake_claude: _FakeClaude, plan: str | None, limits: dict[str, Any],
@@ -261,13 +288,16 @@ def test_a_login_without_plan_limits_is_not_an_error(fake_claude: _FakeClaude) -
          None, "cannot report the plan's usage: Unsupported control request subtype: get_usage"),
         ([_response(subtype="success", response=None)], None, "cannot report the plan's usage"),
         # A CLI that exits instead of answering: what it printed is the reason.
-        ([], "error: unknown option '--safe-mode'\n",
+        ([], ["error: unknown option '--safe-mode'\n"],
          "(exit 1) reported no plan usage: error: unk"),
-        ([], "", "reported no plan usage: (no output)"),
+        ([], [], "reported no plan usage: (no output)"),
+        # Lines a CR, a CRLF split over two reads and an LF end.
+        ([], ["Loading\r", "\nStarting\r", "error: no login\n"],
+         "reported no plan usage: Loading\nStarting\nerror: no login"),
     ],
 )
 def test_a_cli_that_does_not_report_is_an_error(
-    fake_claude: _FakeClaude, lines: list[str], refusal: str | None, error: str
+    fake_claude: _FakeClaude, lines: list[str], refusal: list[str] | None, error: str
 ) -> None:
     """Every failure of the CLI comes back as ``error``, with the CLI's own words."""
     if refusal is None:
@@ -280,14 +310,30 @@ def test_a_cli_that_does_not_report_is_an_error(
     assert "limits" not in report
 
 
-def test_a_silent_cli_is_ended_at_the_timeout(fake_claude: _FakeClaude) -> None:
-    """No answer within the timeout: an error, and the CLI does not outlive the call."""
-    fake_claude.answers()
+@pytest.mark.parametrize("babbles", [False, True])
+def test_a_cli_without_an_answer_is_ended_at_the_timeout(
+    fake_claude: _FakeClaude, babbles: bool
+) -> None:
+    """No answer within the timeout, from a CLI that is silent or keeps printing: an error.
+
+    The CLI does not outlive the call.  Nor does the reading of its output,
+    which a process the CLI started in a session of its own (the kill does
+    not reach it) keeps open: no thread and no descriptor is left waiting
+    for that process to end.
+    """
+    fake_claude.answers(holder=True, babbles=babbles)
+    before = threading.active_count(), len(os.listdir("/dev/fd"))
     report = claude_usage(timeout=1.0)
-    assert report == {
-        "installed": True, "error": "`claude` did not report the plan's usage within 1s",
-    }
-    assert not pid_alive(fake_claude.asked()["pid"])
+    asked = fake_claude.asked()
+    try:
+        assert report == {
+            "installed": True, "error": "`claude` did not report the plan's usage within 1s",
+        }
+        assert not pid_alive(asked["pid"])
+        assert pid_alive(asked["holder"])
+        assert (threading.active_count(), len(os.listdir("/dev/fd"))) == before
+    finally:
+        os.kill(asked["holder"], signal.SIGKILL)
 
 
 def test_without_the_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -306,45 +352,6 @@ def test_a_cli_that_cannot_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     report = claude_usage()
     assert report["installed"] is True
     assert "`claude` could not report the plan's usage: " in report["error"]
-
-
-# A process that can start no thread: the stack it asks for (an exbibyte)
-# is more than any address space holds.  It reads the usage, then looks
-# for a child process it has not reaped: the CLI, if that was left behind.
-_READ_WITHOUT_THREADS = """
-import json, os, threading
-from kiss.core.models.claude_code_usage import claude_usage
-
-threading.stack_size(2**60)
-report = claude_usage()
-try:
-    os.waitpid(-1, os.WNOHANG)
-    children = "left"
-except ChildProcessError:
-    children = "none"
-print(json.dumps({"report": report, "children": children}))
-"""
-
-
-def test_a_cli_that_no_thread_can_read_is_ended(fake_claude: _FakeClaude) -> None:
-    """The CLI is started before the thread that reads it: when that cannot start, it is reaped.
-
-    Run in a process of its own: the stack size is the whole process's,
-    and the test runner starts threads too.
-    """
-    fake_claude.answers()
-    proc = subprocess.run(
-        [sys.executable, "-c", _READ_WITHOUT_THREADS],
-        capture_output=True, text=True, timeout=120, check=False,
-    )
-    assert proc.returncode == 0, proc.stderr[-3000:]
-    assert json.loads(proc.stdout) == {
-        "report": {
-            "installed": True,
-            "error": "`claude` could not report the plan's usage: can't start new thread",
-        },
-        "children": "none",
-    }
 
 
 def test_get_claude_code_usage_command_answers_the_sender(fake_claude: _FakeClaude) -> None:

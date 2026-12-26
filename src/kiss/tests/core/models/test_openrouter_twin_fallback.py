@@ -30,8 +30,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import pytest
@@ -46,6 +45,7 @@ from kiss.core.models.model_info import (
     get_fallback_model,
     openrouter_twin,
 )
+from kiss.tests.core.models.openai_sse_harness import serve_loopback
 
 
 def _entry(fallback: str | None = None, **extra: Any) -> ModelInfo:
@@ -208,10 +208,16 @@ def _recording_handler(
     return _Handler
 
 
-def _serve(handler: type[BaseHTTPRequestHandler]) -> tuple[HTTPServer, str]:
-    server = HTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, f"http://127.0.0.1:{server.server_address[1]}/v1"
+def _route_openrouter_to(monkeypatch: Any, url: str) -> None:
+    """Stand *url* in for openrouter.ai as the OpenRouter provider's ``base_url``."""
+    monkeypatch.setattr(
+        model_info,
+        "OPENAI_COMPATIBLE_PROVIDERS",
+        tuple(
+            dataclasses.replace(p, base_url=url) if p.name == "openrouter" else p
+            for p in model_info.OPENAI_COMPATIBLE_PROVIDERS
+        ),
+    )
 
 
 class TestTwinFallbackEndToEnd:
@@ -235,19 +241,13 @@ class TestTwinFallbackEndToEnd:
 
         primary_seen: list[dict[str, Any]] = []
         twin_seen: list[dict[str, Any]] = []
-        primary_server, primary_url = _serve(_recording_handler(primary_seen, 400, _CREDIT_ERROR))
-        twin_server, twin_url = _serve(_recording_handler(twin_seen, 200, _finish_response()))
-        # Stand in for openrouter.ai: the twin must arrive here, not at
-        # the caller's ``base_url``.
-        monkeypatch.setattr(
-            model_info,
-            "OPENAI_COMPATIBLE_PROVIDERS",
-            tuple(
-                dataclasses.replace(p, base_url=twin_url) if p.name == "openrouter" else p
-                for p in model_info.OPENAI_COMPATIBLE_PROVIDERS
-            ),
-        )
-        try:
+        with (
+            serve_loopback(_recording_handler(primary_seen, 400, _CREDIT_ERROR)) as primary_url,
+            serve_loopback(_recording_handler(twin_seen, 200, _finish_response())) as twin_url,
+        ):
+            # The twin must arrive at the OpenRouter stand-in, not at the
+            # caller's ``base_url``.
+            _route_openrouter_to(monkeypatch, twin_url)
             agent = KISSAgent("twin-fallback")
             result = agent.run(
                 model_name=primary,
@@ -263,9 +263,6 @@ class TestTwinFallbackEndToEnd:
                     "extra_headers": {"Authorization": "Bearer sk-primary-header"},
                 },
             )
-        finally:
-            primary_server.shutdown()
-            twin_server.shutdown()
         assert result == "done on twin"
         assert agent.model_name == twin
         assert [r["model"] for r in primary_seen] == [primary]
@@ -304,19 +301,13 @@ class TestTwinFallbackEndToEnd:
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 pass
 
-        server, url = _serve(_Handler)
-        openrouter_server, openrouter_url = _serve(
-            _recording_handler(openrouter_seen, 200, _finish_response())
-        )
-        monkeypatch.setattr(
-            model_info,
-            "OPENAI_COMPATIBLE_PROVIDERS",
-            tuple(
-                dataclasses.replace(p, base_url=openrouter_url) if p.name == "openrouter" else p
-                for p in model_info.OPENAI_COMPATIBLE_PROVIDERS
-            ),
-        )
-        try:
+        with (
+            serve_loopback(_Handler) as url,
+            serve_loopback(
+                _recording_handler(openrouter_seen, 200, _finish_response())
+            ) as openrouter_url,
+        ):
+            _route_openrouter_to(monkeypatch, openrouter_url)
             agent = KISSAgent("declared-twin-fallback")
             result = agent.run(
                 model_name=primary,
@@ -326,9 +317,6 @@ class TestTwinFallbackEndToEnd:
                 verbose=False,
                 model_config={"base_url": url, "api_key": "sk-test"},
             )
-        finally:
-            server.shutdown()
-            openrouter_server.shutdown()
         assert result == "done on twin"
         assert agent.model_name == twin
         assert [r["model"] for r in seen] == [primary, "synthetic/gpt-declared-twin-under-test"]

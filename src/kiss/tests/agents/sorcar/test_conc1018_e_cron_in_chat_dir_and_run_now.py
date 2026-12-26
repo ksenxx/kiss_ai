@@ -24,8 +24,10 @@ from __future__ import annotations
 import os
 import stat
 import threading
-import time
+from concurrent.futures import Future
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -34,6 +36,7 @@ from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.cron_agent import cron_job, load_jobs
 from kiss.tests.conftest import is_root, posix_only
 from kiss.tests.persistence_helpers import use_home
+from kiss.tests.server.pause import Pause, logged, on_thread
 
 
 @pytest.fixture(autouse=True)
@@ -50,9 +53,9 @@ def _created(reply: str) -> dict:
     return dict(parsed["created"])
 
 
-def test_in_chat_job_without_work_dir_runs_in_a_stable_chat_directory(tmp_path: Path) -> None:
-    """The chat's work directory exists after the run and is the same on the next run."""
-    job = _created(
+def _morning_job() -> dict:
+    """Create the ``in_chat`` prompt job (no ``work_dir``) of the chat-directory tests."""
+    return _created(
         cron_job(
             "create",
             name="morning",
@@ -62,17 +65,60 @@ def test_in_chat_job_without_work_dir_runs_in_a_stable_chat_directory(tmp_path: 
             in_chat=True,
         )
     )
+
+
+def _run_now_into(future: Future[str], job_id: str) -> None:
+    """Thread body: ``run_now`` *job_id*, its reply or exception into *future*."""
+    try:
+        future.set_result(cron_job("run_now", job_id=job_id))
+    except BaseException as exc:
+        future.set_exception(exc)
+
+
+def _run_now_across(job_id: str, jobs: list[dict[str, Any]]) -> Any:
+    """``run_now`` held at the store lock's entry while *jobs* are saved under the lock.
+
+    Before the fix the job was loaded ahead of the lock, so the held
+    thread had its stale copy already.  Returns the parsed reply.
+    """
+    future: Future[str] = Future()
+    thread = threading.Thread(target=_run_now_into, args=(future, job_id), daemon=True)
+    at_the_store = Pause(
+        cron_agent._jobs_lock.__wrapped__.__code__,  # type: ignore[attr-defined]
+        partial(on_thread, thread),
+    )
+    with at_the_store:
+        thread.start()
+        assert at_the_store.paused.wait(30)
+        with cron_agent._jobs_lock(blocking=True):
+            cron_agent.save_jobs(jobs)
+        at_the_store.release()
+        reply = future.result(timeout=60)
+    assert not at_the_store.expired
+    return yaml.safe_load(reply)
+
+
+def test_in_chat_job_without_work_dir_runs_in_a_stable_chat_directory(tmp_path: Path) -> None:
+    """The chat's work directory exists after the run and is the same on the next run."""
+    job = _morning_job()
     stored = next(j for j in load_jobs() if j["id"] == job["id"])
     assert not stored.get("work_dir")
 
-    reply = yaml.safe_load(cron_job("run_now", job_id=job["id"]))
-    assert reply["ran"]["last_status"] == "error"  # no daemon: the run is recorded as failed
-    stored = next(j for j in load_jobs() if j["id"] == job["id"])
-    assert "Cannot connect" in stored["last_summary"]
+    calls: list[dict[str, Any]] = []
+    with Pause(cron_agent._run_prompt_job.__code__, partial(logged, calls)):
+        reply = yaml.safe_load(cron_job("run_now", job_id=job["id"]))
+        assert reply["ran"]["last_status"] == "error"  # no daemon: the run is recorded as failed
+        stored = next(j for j in load_jobs() if j["id"] == job["id"])
+        assert "Cannot connect" in stored["last_summary"]
 
-    chat_dir = tmp_path / "cron" / "chats" / job["id"]
-    assert chat_dir.is_dir(), "the in_chat run's work directory must survive the run"
-    assert cron_agent._job_work_dir(stored, tmp_path / "scratch") == chat_dir
+        chat_dir = tmp_path / "cron" / "chats" / job["id"]
+        assert chat_dir.is_dir(), "the in_chat run's work directory must survive the run"
+        (chat_dir / "sentinel").write_text("kept")
+        reply = yaml.safe_load(cron_job("run_now", job_id=job["id"]))
+    assert reply["ran"]["last_status"] == "error", reply
+    # Both runs were given the chat directory, and the second found the first's file there.
+    assert [Path(call["run_dir"]) for call in calls] == [chat_dir, chat_dir]
+    assert (chat_dir / "sentinel").read_text() == "kept", "the next run reuses the directory"
     # The per-run scratch directories are still cleaned up.
     runs_dir = tmp_path / "cron" / "runs"
     assert not runs_dir.exists() or list(runs_dir.iterdir()) == []
@@ -99,16 +145,7 @@ def test_in_chat_directory_that_cannot_be_created_is_a_recorded_run_error(
     tmp_path: Path,
 ) -> None:
     """A failed chat-directory mkdir is the run's error, and the scratch dir is removed."""
-    job = _created(
-        cron_job(
-            "create",
-            name="morning",
-            prompt="/good_morning now",
-            schedule="0 8 * * *",
-            deliver="none",
-            in_chat=True,
-        )
-    )
+    job = _morning_job()
     chats_dir = tmp_path / "cron" / "chats"
     chats_dir.mkdir(parents=True)
     os.chmod(chats_dir, stat.S_IRUSR | stat.S_IXUSR)
@@ -136,27 +173,11 @@ def test_run_now_executes_the_job_as_stored_when_the_lock_is_released(tmp_path: 
             deliver="local",
         )
     )
-    replies: list[str] = []
-
-    def run_now() -> None:
-        replies.append(cron_job("run_now", job_id=job["id"]))
-
-    with cron_agent._jobs_lock(blocking=True):
-        thread = threading.Thread(target=run_now, daemon=True)
-        thread.start()
-        # Let run_now reach the store lock (and, before the fix, load its
-        # stale copy of the job) while this thread still holds it.
-        time.sleep(1.0)
-        assert thread.is_alive()
-        jobs = load_jobs()
-        for stored in jobs:
-            if stored["id"] == job["id"]:
-                stored["command"] = "echo NEW-OUTPUT"
-        cron_agent.save_jobs(jobs)
-    thread.join(timeout=60)
-    assert not thread.is_alive()
-
-    reply = yaml.safe_load(replies[0])
+    jobs = load_jobs()
+    for stored in jobs:
+        if stored["id"] == job["id"]:
+            stored["command"] = "echo NEW-OUTPUT"
+    reply = _run_now_across(job["id"], jobs)
     assert reply["ran"]["last_status"] == "ok", reply
     output = (tmp_path / "cron" / "output" / f"{job['id']}.md").read_text()
     assert "NEW-OUTPUT" in output
@@ -176,20 +197,6 @@ def test_run_now_of_a_job_removed_while_waiting_for_the_lock_does_not_run(
             deliver="local",
         )
     )
-    replies: list[str] = []
-
-    def run_now() -> None:
-        replies.append(cron_job("run_now", job_id=job["id"]))
-
-    with cron_agent._jobs_lock(blocking=True):
-        thread = threading.Thread(target=run_now, daemon=True)
-        thread.start()
-        time.sleep(1.0)
-        assert thread.is_alive()
-        cron_agent.save_jobs([j for j in load_jobs() if j["id"] != job["id"]])
-    thread.join(timeout=60)
-    assert not thread.is_alive()
-
-    reply = yaml.safe_load(replies[0])
+    reply = _run_now_across(job["id"], [j for j in load_jobs() if j["id"] != job["id"]])
     assert reply == {"error": f"no job with id {job['id']!r}"}, reply
     assert not (tmp_path / "cron" / "output" / f"{job['id']}.md").exists()

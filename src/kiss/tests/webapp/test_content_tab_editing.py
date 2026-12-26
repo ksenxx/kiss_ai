@@ -27,21 +27,20 @@ unreachable the editor cannot exist, so those tests skip.
 
 from __future__ import annotations
 
+import functools
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
 from kiss.server.web_server import _file_version
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.conftest import wait_for
 from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.webapp.test_content_tab_file_links import (
     _inject_file_link,
     _open_page,
-    _wait_ready,
     browser,  # noqa: F401  (module fixture used by param name)
 )
 
@@ -137,13 +136,19 @@ def _answer(page, kind: str, label: str) -> None:
 def _dismiss_toasts(page) -> None:
     """Close every notification toast: the container sits over the top
     of the content area where the Save bar lives, and Playwright refuses
-    to click through it (a real user would dismiss it the same way)."""
-    for _ in range(10):
-        closes = page.locator(".kiss-notification-close")
-        if closes.count() == 0:
-            return
-        closes.first.click()
-        page.wait_for_timeout(50)
+    to click through it (a real user would dismiss it the same way).
+    A toast that was closed fades out, marked data-leaving.
+
+    One page-side pass clicks the close button of every toast that is
+    not leaving yet: their handler closes the toast off synchronously
+    (it takes no press from then on), and a toast that expires on its
+    own between a count and a Playwright click would leave that click
+    waiting out its whole timeout for a button that is gone."""
+    page.evaluate(
+        "() => document.querySelectorAll("
+        "'.kiss-notification:not([data-leaving]) .kiss-notification-close')"
+        ".forEach(b => b.click())",
+    )
 
 
 def _click_save(page) -> None:
@@ -151,18 +156,19 @@ def _click_save(page) -> None:
     page.click(_SAVE_BTN)
 
 
+def _holds(path: Path, needle: str) -> bool:
+    try:
+        return needle in path.read_text()
+    except PermissionError:
+        # Windows refuses to open a file for the instant the daemon's
+        # atomic ``Path.replace`` swaps it in; poll again.
+        return False
+
+
 def _wait_for_disk(path: Path, needle: str, timeout: float = 20) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            if needle in path.read_text():
-                return
-        except PermissionError:
-            # Windows refuses to open a file for the instant the daemon's
-            # atomic ``Path.replace`` swaps it in; poll again.
-            pass
-        time.sleep(0.05)
-    raise AssertionError(f"{needle!r} never reached {path}")
+    assert wait_for(functools.partial(_holds, path, needle), timeout), (
+        f"{needle!r} never reached {path}"
+    )
 
 
 class TestContentTabEditing:
@@ -457,6 +463,12 @@ class TestContentTabEditing:
             _open_editor(page, str(path), "lnk-e8")
             _type_at_end(page, "unsaved = 1")
             page.wait_for_selector(_DIRTY_TAB, timeout=10000)
+            # The tab's close button says what a press finds, to a screen
+            # reader and in its tooltip.
+            close = page.locator(".chat-tab.content-tab .chat-tab-close")
+            said = "Close tab (unsaved changes)"
+            assert close.get_attribute("aria-label") == said
+            assert close.get_attribute("data-tooltip") == said
 
             # The question is asked in the file's own view (not by
             # window.confirm, not in the notification area), with "Keep
@@ -483,6 +495,38 @@ class TestContentTabEditing:
             assert page.locator("#task-input").is_visible()
             assert path.read_text() == _SOURCE
             assert not any(f.get("type") == "closeTab" for f in sent)
+
+            # "Save and close" writes the edit to disk, then closes.
+            _open_editor(page, str(path), "lnk-e8")
+            _type_at_end(page, "saved = 1")
+            page.wait_for_selector(_DIRTY_TAB, timeout=10000)
+            page.click(".chat-tab.content-tab .chat-tab-close")
+            _wait_for_question(page, "close-dirty", choices)
+            _answer(page, "close-dirty", "Save and close")
+            _wait_for_disk(path, "saved = 1")
+            page.wait_for_function(
+                "() => document.querySelectorAll('.chat-tab.content-tab').length === 0",
+                timeout=10000,
+            )
+            assert path.read_bytes() == (_SOURCE + "saved = 1").encode()
+
+            # A file changed on disk meanwhile is not overwritten by
+            # "Save and close": the conflict is asked, and "Keep editing"
+            # keeps the tab, its edit and the file as the disk has it.
+            _open_editor(page, str(path), "lnk-e8")
+            path.write_text("rewritten_by_agent = True\n")
+            _type_at_end(page, "mine = 1")
+            page.wait_for_selector(_DIRTY_TAB, timeout=10000)
+            page.click(".chat-tab.content-tab .chat-tab-close")
+            _wait_for_question(page, "close-dirty", choices)
+            _answer(page, "close-dirty", "Save and close")
+            _wait_for_question(
+                page, "file-save-conflict", ["Overwrite", "Reload from disk", "Keep editing"]
+            )
+            _answer(page, "file-save-conflict", "Keep editing")
+            assert page.locator(_DIRTY_TAB).count() == 1
+            assert "mine = 1" in _editor_text(page)
+            assert path.read_text() == "rewritten_by_agent = True\n"
         finally:
             context.close()
 
@@ -527,31 +571,52 @@ class TestContentTabEditing:
             assert first["token"].startswith(tab_id + ":")
             _type_at_end(page, "\nsecond = 2")
             page.wait_for_selector(_DIRTY_TAB, timeout=10000)
-            # A straggler acknowledging the FIRST save arrives now.
-            page.evaluate(
-                """([token, p]) => window.dispatchEvent(new MessageEvent(
-                     'message', {data: {type: 'fileSaved', ok: true,
-                       path: p, name: 'edit_tokens.py', token: token,
-                       version: 'stale:0'}}))""",
-                [first["token"], str(path)],
+            # The second save goes out and, in the same JS task (so the
+            # real reply cannot come first), a straggler acknowledging
+            # the FIRST save arrives while the second is still awaited.
+            status, dirty = page.evaluate(
+                """([saveBtn, statusSel, dirtySel, token, p]) => {
+                     document.querySelector(saveBtn).click();
+                     window.dispatchEvent(new MessageEvent('message', {data: {
+                       type: 'fileSaved', ok: true, path: p,
+                       name: 'edit_tokens.py', token: token, version: 'stale:0'}}));
+                     return [document.querySelector(statusSel).innerText,
+                             !!document.querySelector(dirtySel)];
+                   }""",
+                [_SAVE_BTN, _STATUS, _DIRTY_TAB, first["token"], str(path)],
             )
-            page.wait_for_timeout(300)
-            assert page.locator(_DIRTY_TAB).count() == 1
-            assert page.locator(_STATUS).inner_text() == "Unsaved changes"
-            assert page.locator(_SAVE_BTN).is_enabled()
-            # The real second save uses a new token and still succeeds
-            # (the stale stamp above was not taken either).
-            page.keyboard.press("Control+s")
+            assert (status, dirty) == ("Saving\u2026", True)
+            # The real reply to the second save settles the tab.
             _wait_for_disk(path, "second = 2")
             page.wait_for_function(
                 "sel => document.querySelector(sel).innerText === 'Saved'",
                 arg=_STATUS, timeout=10000,
             )
+            assert page.locator(_DIRTY_TAB).count() == 0
             saves = [f for f in sent if f.get("type") == "saveFile"]
             assert len(saves) == 2
             assert saves[1]["token"] != saves[0]["token"]
             assert saves[1]["token"].startswith(tab_id + ":")
-            assert saves[1]["version"] != "stale:0"
+            # A straggler arriving with no save awaited must not replace
+            # the version the next save claims to overwrite.
+            disk_version = _file_version(path.read_bytes())
+            page.evaluate(
+                """([token, p]) => window.dispatchEvent(new MessageEvent('message', {
+                     data: {type: 'fileSaved', ok: true, path: p,
+                            name: 'edit_tokens.py', token: token, version: 'stale:0'}}))""",
+                [first["token"], str(path)],
+            )
+            _type_at_end(page, "\nthird = 3")
+            page.wait_for_selector(_DIRTY_TAB, timeout=10000)
+            page.keyboard.press("Control+s")
+            _wait_for_disk(path, "third = 3")
+            page.wait_for_function(
+                "sel => document.querySelector(sel).innerText === 'Saved'",
+                arg=_STATUS, timeout=10000,
+            )
+            saves = [f for f in sent if f.get("type") == "saveFile"]
+            assert len(saves) == 3
+            assert saves[2]["version"] == disk_version
         finally:
             context.close()
 
@@ -592,22 +657,8 @@ class TestContentTabEditing:
     def test_fallback_viewer_has_no_save_bar(self, browser, harness) -> None:
         """With the Monaco CDN unreachable the pre/code fallback is a
         viewer only: no Save bar, and Ctrl+S sends nothing."""
-        context = browser.new_context(ignore_https_errors=True)
-        context.route(
-            "https://cdn.jsdelivr.net/**", lambda route: route.abort(),
-        )
-        page = context.new_page()
-        sent: list[dict] = []
-        page.on(
-            "websocket",
-            lambda ws: ws.on(
-                "framesent",
-                lambda payload: sent.append(__import__("json").loads(payload)),
-            ),
-        )
+        context, page, sent = _open_page(browser, harness, abort_cdn=True)
         try:
-            goto_retrying_network_change(page, harness.base_url + "/")
-            _wait_ready(page)
             path = _fresh_file(harness, "edit_fallback.py")
             _inject_file_link(page, str(path), "lnk-fb")
             page.click("#lnk-fb")

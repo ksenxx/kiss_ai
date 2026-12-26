@@ -27,10 +27,7 @@ import unittest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.persistence import _add_task, _save_task_extra
-from kiss.tests.agents.sorcar.test_task_history_strip_worktree import (  # noqa: F401
-    _redirect,
-    _restore,
-)
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
 class TestSaveTaskExtraEndToEnd(unittest.TestCase):
@@ -40,11 +37,10 @@ class TestSaveTaskExtraEndToEnd(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
+        self.saved = redirect_persistence(self.tmpdir)
 
     def tearDown(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
+        restore_persistence(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _read_extra(self, task_id: str) -> dict:

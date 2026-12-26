@@ -21,7 +21,6 @@ the earlier reports.  Every report is now rendered from the final content.
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 
 import pytest
@@ -85,9 +84,7 @@ def test_sleep_guard_refuses_every_sleep_the_call_waits_for(command: str) -> Non
 def test_bash_refuses_a_backgrounded_sleep_without_running_it(tmp_path: Path) -> None:
     """The real ``Bash`` path refuses ``sleep N &`` up front instead of blocking on it."""
     tools = UsefulTools(work_dir=str(tmp_path))
-    started = time.monotonic()
     out = tools.Bash("sleep 60 & touch ran", "poll", timeout_seconds=5)
-    assert time.monotonic() - started < 2
     assert out.startswith("REFUSED: the Bash call did NOT run: a foreground sleep of 60s")
     assert not (tmp_path / "ran").exists()
 

@@ -24,6 +24,7 @@ paper) is measured outside the test suite, with real models:
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -62,6 +63,7 @@ from kiss.tests.agents.sorcar.test_cost_audit_20261023 import (
     _model_costs,
     history_db,  # noqa: F401  (the fixture)
 )
+from kiss.tests.conftest import posix_only
 from kiss.tests.core.models import gemini_sse_harness
 from kiss.tests.core.models.gemini_sse_harness import GeminiScript, chunk, text_part
 
@@ -353,6 +355,9 @@ def test_reflection_prompt_is_the_official_prompt_around_the_records_whole() -> 
     assert [gepa_sea.markdown(value) for value in values] == ["\n", "\n", "None\n\n", "x\n\n"]
     assert gepa_sea.markdown(("a", "b")) == "### Item 1\na\n\n### Item 2\nb\n\n"
     assert "```\n\n```\n\nYour task" in gepa_sea.reflection_prompt("t", [])  # no records
+    # A text that names a slot of the template is sent as it is, and the records once.
+    tagged = gepa_sea.reflection_prompt("Learn the <side_info> tag.", _RECORDS)
+    assert tagged == prompt.replace("Solve it.", "Learn the <side_info> tag.", 1)
 
 
 def test_proposal_reads_a_reply_as_the_official_parser_does() -> None:
@@ -542,6 +547,22 @@ def test_reflect_reads_a_gemini_reply_cut_at_the_output_limit(
     assert results[1].startswith(f"proposal written to {tmp_path / 'new' / '1'}: 5 ")
     assert (tmp_path / "new" / "1").read_text() == "Solve"
     assert (tmp_path / "new" / "2").read_text() == "Solve it."
+    # A proposal is published whole or not at all: one that cannot be written as UTF-8
+    # (a lone surrogate) leaves the earlier proposal in place, not a file cut empty.
+    gemini_endpoint[1].play([chunk([text_part("```\nBad \ud800\n```")], finish_reason="STOP")])
+    with registered(caller, "gepa-gemini-test"), pytest.raises(UnicodeEncodeError):
+        gepa_sea.reflect("text", "records.json", "new/2")
+    assert (tmp_path / "new" / "2").read_text() == "Solve it."
+
+
+@posix_only("a named pipe")
+def test_reflect_refuses_a_named_pipe_for_its_records(tmp_path: Path) -> None:
+    """A named pipe that nobody writes is refused, not opened: its open never returned."""
+    os.mkfifo(tmp_path / "pipe")
+    caller = ChatSorcarAgent("gepa-pipe-test")
+    caller.work_dir = str(tmp_path)
+    with registered(caller, "gepa-pipe-test"), pytest.raises(OSError):
+        gepa_sea.reflect("text", "pipe", "new")
 
 
 @pytest.mark.usefixtures("history_db")

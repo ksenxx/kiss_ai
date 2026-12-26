@@ -16,9 +16,11 @@ reply afterwards.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import shutil
 import socket
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -26,21 +28,41 @@ from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from kiss.agents.sorcar import machines as mach
+from kiss.server import sidebar_panels
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
+from kiss.tests.remote_daemon import forget_machines
+from kiss.tests.server.pause import Pause, Pauses
+
+
+def _pings(name: str, local: dict[str, Any]) -> bool:
+    """Pause matcher at ``MachineLink.request``: a ``ping`` of machine *name*."""
+    return bool(local["cmd"].get("type") == "ping" and local["self"].machine.name == name)
+
+
+def _dials_for_work_dirs(_local: dict[str, Any]) -> bool:
+    """Pause matcher at ``MachineLink._dial``: a dial made by ``machine_work_dirs``."""
+    frame = sys._getframe()
+    while frame is not None and frame.f_code is not sidebar_panels.machine_work_dirs.__code__:
+        frame = frame.f_back  # type: ignore[assignment]
+    return frame is not None
 
 
 class TestMachineActionInBackground(IsolatedAsyncioTestCase):
     """``machineAction``, ``getMachineWorkDirs`` and ``setWorkDir(machine)`` run off the stream."""
 
     async def asyncSetUp(self) -> None:
+        # Cleanups, each registered as its resource starts, not asyncTearDown:
+        # unittest skips the tear-down when the set-up fails.
         self.tmpdir = tempfile.mkdtemp()
-        mach.save_machines([])
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        forget_machines()
+        self.addCleanup(forget_machines)  # the pins of the silent machines, too
         root = Path(self.tmpdir)
         # A listener that accepts connections and never speaks: every
         # handshake against it runs to its timeout.
         self.silent = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(self.silent.close)
         self.silent.bind(("127.0.0.1", 0))
         self.silent.listen(8)
         self.silent_url = f"https://127.0.0.1:{self.silent.getsockname()[1]}"
@@ -48,19 +70,15 @@ class TestMachineActionInBackground(IsolatedAsyncioTestCase):
         keyfile = root / "key.pem"
         _generate_self_signed_cert(self.certfile, keyfile)
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(self.certfile),
+            host="127.0.0.1", port=0, certfile=str(self.certfile),
             keyfile=str(keyfile), url_file=root / "remote-url.json",
             local_endpoint_file=root / "sorcar-local.json",
         )
+        # Registered before the start: one that fails part-way is stopped too.
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
         self.reader, self.writer = await open_local_connection(self.server)
-
-    async def asyncTearDown(self) -> None:
-        self.writer.close()
-        await self.server.stop_async()
-        self.silent.close()
-        mach.save_machines([])
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(self.writer.close)
 
     async def _send(self, cmd: dict[str, Any]) -> None:
         self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
@@ -69,8 +87,12 @@ class TestMachineActionInBackground(IsolatedAsyncioTestCase):
     async def _assert_pong_is_prompt(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
         """Send *cmd* then ``ping``; the pong must not wait for *cmd*'s *reply_type* reply.
 
-        Returns the *reply_type* reply, which must take the silent
-        host's handshake timeout at least.
+        Returns the *reply_type* reply.  The order of the two is the test;
+        the reply's error, the silent listener's TLS handshake timing out,
+        proves the machine held the command, however long the client
+        took to send it (a time bound on the client's clock would not:
+        the registry watcher's ping of a machine just registered may have
+        started the link's wait before the command was sent).
         """
         await self._send(cmd)
         sent = time.monotonic()
@@ -88,9 +110,10 @@ class TestMachineActionInBackground(IsolatedAsyncioTestCase):
             elif msg.get("type") == reply_type:
                 break
         self.assertIsNotNone(pong_at, "the pong waited for the machine round trip")
-        assert pong_at is not None
-        self.assertLess(pong_at - sent, 4.0)
-        self.assertGreaterEqual(time.monotonic() - sent, mach.REQUEST_TIMEOUT)
+        self.assertIn(
+            "timed out", msg.get("error", ""),
+            "the machine did not hold the command: the test exercised nothing",
+        )
         return msg
 
     def _register_silent_machine(self, name: str) -> None:
@@ -113,21 +136,52 @@ class TestMachineActionInBackground(IsolatedAsyncioTestCase):
         self.assertNotEqual(reply["error"], "")
         self.assertEqual([m["name"] for m in reply["machines"]][1:], [])
 
+    async def _next_of(self, *types: str) -> dict[str, Any]:
+        """Return the next message of one of *types*, waited for 60 s in all."""
+        async with asyncio.timeout(60.0):
+            while True:
+                line = await self.reader.readline()
+                assert line, "local connection closed"
+                msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                if msg.get("type") in types:
+                    return msg
+
+    async def _assert_pong_while_dialing(self, name: str, cmd: dict[str, Any]) -> dict[str, Any]:
+        """Register silent machine *name*, send *cmd* for it and ``ping`` while its dial is held.
+
+        The registry watch's ping of the new machine is held at its
+        request first: its timeout would back the link off, and *cmd*
+        would be answered with that cached failure without dialing.
+        *cmd*'s own dial is held at its start, past the back-off check,
+        and the ``pong`` must arrive meanwhile.  Returns the
+        ``machineWorkDirs`` reply, which follows once the dial is let go.
+        """
+        watched = Pause(mach.MachineLink.request.__code__, functools.partial(_pings, name))
+        dialing = Pause(mach.MachineLink._dial.__code__, _dials_for_work_dirs)
+        with Pauses(watched, dialing):
+            self._register_silent_machine(name)
+            self.assertTrue(await asyncio.to_thread(watched.paused.wait, 60.0))
+            await self._send(cmd)
+            self.assertTrue(await asyncio.to_thread(dialing.paused.wait, 60.0))
+            await self._send({"type": "ping"})
+            first = await self._next_of("pong", "machineWorkDirs")
+            self.assertEqual(first["type"], "pong", "the pong waited for the machine")
+        reply = await self._next_of("machineWorkDirs")
+        self.assertFalse(watched.expired or dialing.expired)
+        self.assertIn("timed out", reply["error"])
+        return reply
+
     async def test_work_dirs_of_a_silent_machine_do_not_block_ping(self) -> None:
         # Each command gets a machine of its own, registered right
-        # before it: a link that timed out (on the request, or on the
-        # registry watcher's ping of a new machine) backs off and
-        # answers the next request at once.
-        self._register_silent_machine("mute")
-        reply = await self._assert_pong_is_prompt(
-            {"type": "getMachineWorkDirs", "machine": "mute"}, "machineWorkDirs",
+        # before it: a link that timed out backs off and answers the
+        # next request at once.
+        reply = await self._assert_pong_while_dialing(
+            "mute", {"type": "getMachineWorkDirs", "machine": "mute"},
         )
         self.assertEqual(reply["machine"], "mute")
-        self.assertNotEqual(reply["error"], "")
         self.assertNotIn("set", reply)
-        self._register_silent_machine("mute2")
-        reply = await self._assert_pong_is_prompt(
-            {"type": "setWorkDir", "machine": "mute2", "workDir": self.tmpdir}, "machineWorkDirs",
+        reply = await self._assert_pong_while_dialing(
+            "mute2", {"type": "setWorkDir", "machine": "mute2", "workDir": self.tmpdir},
         )
         self.assertEqual(reply["machine"], "mute2")
         self.assertIs(reply["set"], True)

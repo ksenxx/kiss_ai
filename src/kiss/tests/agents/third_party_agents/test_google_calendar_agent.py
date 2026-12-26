@@ -22,20 +22,20 @@ from typing import Any, cast
 
 import pytest
 
-from kiss.agents.third_party_agents._google_oauth import service_dir
 from kiss.agents.third_party_agents.gcal.gcal_sea import (
     _SERVICE,
     GoogleCalendarChannelBackend,
 )
 from kiss.tests.agents.third_party_agents.google_test_utils import (
     TOKEN,
-    read_json,
+    assert_tool_errors,
     sign_in,
+    update_record,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
-    serve_recording,
+    recording_server,
 )
 
 _EVENT = {
@@ -81,16 +81,15 @@ class _CalendarRequestHandler(RecordingHandler):
         body = self._read_body()
         entry = self.record_request(body)
         if not self.bearer_ok(TOKEN):
-            self._reply(401, json.dumps({"error": {"code": 401, "message": "Unauthorized"}}))
+            self._json(401, {"error": {"code": 401, "message": "Unauthorized"}})
             return
         path, query = entry["path"], entry["query"]
         if "/calendars/boom/" in path:
-            self._reply(500, json.dumps({"error": {"code": 500, "message": "boom"}}))
+            self._json(500, {"error": {"code": 500, "message": "boom"}})
         elif self.command == "GET" and path == "/plaintext":
-            payload = b"pong"
-            self._reply(200, payload, "text/plain")
+            self._reply(200, b"pong", "text/plain")
         elif self.command == "GET" and path == "/users/me/calendarList":
-            self._reply(200, json.dumps(_CALENDARS))
+            self._json(200, _CALENDARS)
         elif self.command == "GET" and path.endswith("/events"):
             page: dict[str, Any] = {"items": [_EVENT]}
             if query.get("pageToken") == ["tok-1"]:
@@ -112,45 +111,35 @@ class _CalendarRequestHandler(RecordingHandler):
                 asked = cast(RecordingServer, self.server).requests
                 stuck = sum(request["query"].get("q") == ["stuck"] for request in asked)
                 page = {"items": _LONG_EVENTS[: 30 if stuck <= 5 else 1], "nextPageToken": "30"}
-            self._reply(200, json.dumps(page))
+            self._json(200, page)
         elif self.command == "GET" and "/events/" in path:
-            self._reply(200, json.dumps(_EVENT))
+            self._json(200, _EVENT)
         elif self.command == "POST" and path.endswith("/events/quickAdd"):
             text = query.get("text", [""])[0]
-            self._reply(200, json.dumps({"id": "qa1", "summary": text, "status": "confirmed"}))
+            self._json(200, {"id": "qa1", "summary": text, "status": "confirmed"})
         elif self.command == "POST" and path.endswith("/events"):
-            self._reply(200, json.dumps({"id": "new-ev"} | (body or {})))
+            self._json(200, {"id": "new-ev"} | (body or {}))
         elif self.command == "PATCH" and "/events/" in path:
             event_id = path.rsplit("/", 1)[1]
-            self._reply(200, json.dumps({"id": event_id} | (body or {})))
+            self._json(200, {"id": event_id} | (body or {}))
         elif self.command == "DELETE" and "/events/" in path:
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()
         else:
-            self._reply(404, json.dumps({"error": {"code": 404, "message": "Not found"}}))
+            self._json(404, {"error": {"code": 404, "message": "Not found"}})
 
     do_GET = do_POST = do_PATCH = do_DELETE = _handle  # noqa: N815
 
 
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
-
 @pytest.fixture()
-def gcal_server():
-    """Start the emulated Calendar server on a free port; yield the recording server."""
-    yield from serve_recording(_CalendarRequestHandler)
-
-
-@pytest.fixture()
-def backend(gcal_server, google):
+def backend(google):
     """A connected backend pointed at the emulated Calendar server."""
-    server = gcal_server
-    base_url = server.base_url
-    sign_in(google, _SERVICE)
-    b = GoogleCalendarChannelBackend()
-    b._base_url = base_url
-    return b, server
+    with recording_server(_CalendarRequestHandler) as server:
+        sign_in(google, _SERVICE)
+        b = GoogleCalendarChannelBackend()
+        b._base_url = server.base_url
+        yield b, server
 
 
 def test_list_calendars(backend) -> None:
@@ -214,13 +203,15 @@ def test_list_events_over_the_cap_come_by_shorter_pages(backend) -> None:
     b, _ = backend
     ids: list[str] = []
     token = "0"
-    while token:
+    for _ in _LONG_EVENTS:  # a page holds an event at least: no more pages than events
         raw = b.gcal_list_events(query="long", page_token=token)
         result = json.loads(raw)
         assert len(raw) <= 8000 and result["ok"] is True and "truncated" not in result
         ids += [event["id"] for event in result["events"]]
         token = result.get("next_page_token", "")
-    assert ids == [event["id"] for event in _LONG_EVENTS]
+        if not token:
+            break
+    assert not token and ids == [event["id"] for event in _LONG_EVENTS]
     # One event too long for a result is cut inside its text: the token and the id never are.
     raw = b.gcal_list_events(query="long token")
     result = json.loads(raw)
@@ -419,12 +410,8 @@ def _call_every_tool(b: GoogleCalendarChannelBackend) -> list[str]:
 def test_wrong_token_returns_ok_false(backend) -> None:
     """A 401 from the server yields ok:false JSON from every tool — no exception."""
     b, _ = backend
-    record = service_dir(_SERVICE) / "oauth.json"
-    record.write_text(json.dumps({**read_json(record), "access_token": "wrong-token"}))
-    for result_str in _call_every_tool(b):
-        result = json.loads(result_str)
-        assert result["ok"] is False
-        assert "401" in result["error"]
+    update_record(_SERVICE, access_token="wrong-token")
+    assert_tool_errors(_call_every_tool(b), "401")
 
 
 def test_server_error_returns_ok_false(backend) -> None:
@@ -445,7 +432,4 @@ def test_connection_refused_returns_ok_false(backend, refusing_port: int) -> Non
     """Tools return ok:false when the server is unreachable — never raise."""
     b, _ = backend
     b._base_url = f"http://127.0.0.1:{refusing_port}"
-    for result_str in _call_every_tool(b):
-        result = json.loads(result_str)
-        assert result["ok"] is False
-        assert result["error"]
+    assert_tool_errors(_call_every_tool(b))

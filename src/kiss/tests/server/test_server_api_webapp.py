@@ -40,12 +40,19 @@ from kiss.server.sorcar import ServerApi, passwords_equal
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server.conftest import (
     FORWARDED_VISITOR,
-    find_free_port,
     no_verify_ssl,
     write_trajectory,
 )
 
 _PASSWORD = "webapp-api-test-password"
+
+
+def _restore_config(text: str | None) -> None:
+    """Put back the saved config *text*; None removes the file the test wrote."""
+    if text is not None:
+        CONFIG_PATH.write_text(text)
+    elif CONFIG_PATH.exists():
+        CONFIG_PATH.unlink()
 
 
 class TestPasswordsEqual(unittest.TestCase):
@@ -136,34 +143,28 @@ class TestRemoteWebappThroughApi(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        """Start a real ``RemoteAccessServer`` with a known password."""
-        self._port = find_free_port()
-        self._orig_config: str | None = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        """Start a real ``RemoteAccessServer`` with a known password.
+
+        It binds an ephemeral port itself (no port is probed and freed
+        before the start, for another binder to take).  Each stage's
+        undo is registered before the stage, so a failed start still
+        stops the server and restores the config.
+        """
+        orig_config = CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
+        self.addCleanup(_restore_config, orig_config)
         save_config({"remote_password": _PASSWORD})
         work_dir = tempfile.mkdtemp(prefix="kiss_api_wd_")
         self.addCleanup(shutil.rmtree, work_dir, True)
         self._server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self._port,
-            work_dir=work_dir,
-            use_tunnel=False,
+            host="127.0.0.1", port=0, work_dir=work_dir, use_tunnel=False,
         )
+        self.addAsyncCleanup(self._server.stop_async)
         await self._server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        """Stop the server and restore the user's saved config."""
-        await self._server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
 
     async def _ws_connect(self) -> Any:
         """Open a fresh WSS connection to /ws on the test server."""
         return await connect(
-            f"wss://127.0.0.1:{self._port}/ws", ssl=no_verify_ssl(),
+            f"wss://127.0.0.1:{self._server.port}/ws", ssl=no_verify_ssl(),
             additional_headers=FORWARDED_VISITOR,
         )
 

@@ -20,9 +20,8 @@ resolved kwargs and a final ``UPDATE`` from its ``finally``.
 Real SQLite history in an isolated ``KISS_HOME``; the printer is the
 real ``CapturePrinter`` (``JsonPrinter``) whose ``start_recording``
 raises; the run whose bookkeeping is checked is a real
-``ChatSorcarAgent.run`` whose ``super().run`` resolves to a
-``SorcarAgent`` subclass that reports usage without a live model (the
-same MRO pattern ``test_replay_events_outside_chat.py`` uses).
+``ChatSorcarAgent`` run on the stand-in model server, and its row is
+compared with the usage that run counted itself.
 """
 
 from __future__ import annotations
@@ -37,10 +36,12 @@ import yaml
 
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
     CapturePrinter,
     IsolatedKissHome,
+    StandInModelServer,
+    finish_response,
 )
 
 _COLUMNS = (
@@ -49,14 +50,19 @@ _COLUMNS = (
 )
 
 
+def _finish_at_once(_request: dict[str, Any]) -> dict[str, Any]:
+    """The stand-in model's answer to every request: ``finish``."""
+    return finish_response("done")
+
+
 @pytest.fixture
-def env() -> Iterator[IsolatedKissHome]:
-    """An isolated KISS_HOME + history DB."""
-    isolated = IsolatedKissHome("kiss-audit0902-fix-final-save-")
+def model_config() -> Iterator[dict[str, Any]]:
+    """The model configuration of a stand-in model server that ends a run in one step."""
+    server = StandInModelServer(_finish_at_once)
     try:
-        yield isolated
+        yield server.model_config
     finally:
-        isolated.cleanup()
+        server.stop()
 
 
 class _RecorderDown(CapturePrinter):
@@ -64,25 +70,6 @@ class _RecorderDown(CapturePrinter):
 
     def start_recording(self) -> None:
         raise RuntimeError("recording unavailable")
-
-
-class _UsageReportingAgent(SorcarAgent):
-    """A ``SorcarAgent`` whose ``run`` resolves the run like ``_reset`` does
-    and reports a fixed spend, without invoking a model."""
-
-    usage: tuple[float, int, int] = (5e-06, 15, 3)
-
-    def run(self, *args: Any, **kwargs: Any) -> str:  # type: ignore[override]
-        self._launch_model_name = self._resolve_model_name(kwargs.get("model_name"))
-        self.model_name = self._launch_model_name
-        self._is_parallel = bool(kwargs.get("is_parallel", True))
-        self.work_dir = str(Path(kwargs.get("work_dir") or ".").resolve())
-        self.budget_used, self.total_tokens_used, self.total_steps = self.usage
-        return str(yaml.dump({"success": True, "summary": "done"}, sort_keys=False))
-
-
-class _OfflineChatAgent(ChatSorcarAgent, _UsageReportingAgent):
-    """Real ``ChatSorcarAgent.run`` bookkeeping over the offline run above."""
 
 
 def _row(task_id: str) -> dict[str, Any]:
@@ -96,91 +83,76 @@ def _row(task_id: str) -> dict[str, Any]:
     return {col: row[col] for col in _COLUMNS}
 
 
-def test_standalone_run_persists_steps_with_tokens_and_cost(env: IsolatedKissHome) -> None:
-    """#8: a completed standalone run records its step count."""
-    agent = _OfflineChatAgent("audit0902-fix-steps")
-    agent.run(
-        prompt_template="count my steps",
-        model_name="claude-fable-5-1",
-        work_dir=str(env.repo),
+def _run(
+    agent: ChatSorcarAgent, model_config: dict[str, Any], work_dir: Path, max_budget: float,
+) -> dict[str, Any]:
+    """Run *agent* on the stand-in model; return the row its settings and usage call for."""
+    result = agent.run(
+        prompt_template="say done",
+        model_name=STANDIN_MODEL,
+        model_config=model_config,
+        work_dir=str(work_dir),
+        web_tools=False,
         is_parallel=False,
-        max_budget=2.5,
+        max_budget=max_budget,
+        verbose=False,
     )
-    row = _row(agent.last_task_id)
-    assert row["steps"] == 3, row
-    assert row["tokens"] == 15
-    assert row["cost"] == pytest.approx(5e-06)
-    assert row["model"] == "claude-fable-5-1"
-    assert row["is_parallel"] == 0
-    assert row["work_dir"] == str(env.repo.resolve())
-    assert row["max_budget"] == pytest.approx(2.5)
-
-
-def test_setup_failure_on_reused_agent_records_this_runs_settings_and_zero_usage(
-    env: IsolatedKissHome,
-) -> None:
-    """#5: a reused agent whose second run dies before ``super().run``
-    persists the second run's model/mode and no usage — not the first's."""
-    first_dir = env.repo
-    second_dir = Path(tempfile.mkdtemp(prefix="audit0902-second-", dir=env.tmpdir))
-    agent = _OfflineChatAgent("audit0902-fix-reused")
-    agent.usage = (12.34, 1234, 7)
-    agent.run(
-        prompt_template="first run",
-        model_name="claude-fable-5-1",
-        work_dir=str(first_dir),
-        is_parallel=True,
-        max_budget=20.0,
-    )
-    first_id = agent.last_task_id
-    assert _row(first_id) == {
-        "model": "claude-fable-5-1",
-        "work_dir": str(first_dir.resolve()),
-        "is_parallel": 1,
-        "tokens": 1234,
-        "cost": pytest.approx(12.34),
-        "steps": 7,
-        "max_budget": pytest.approx(20.0),
+    assert yaml.safe_load(result)["success"] is True, result
+    assert agent.total_steps >= 1, "the run took no step"
+    assert agent.total_tokens_used > 0 and agent.budget_used > 0, "the run counted no usage"
+    return {
+        "model": STANDIN_MODEL,
+        "work_dir": str(work_dir.resolve()),
+        "is_parallel": 0,
+        "tokens": agent.total_tokens_used,
+        "cost": pytest.approx(agent.budget_used),
+        "steps": agent.total_steps,
+        "max_budget": pytest.approx(max_budget),
     }
 
+
+def test_standalone_run_persists_steps_with_tokens_and_cost(
+    isolated_home: IsolatedKissHome, model_config: dict[str, Any],
+) -> None:
+    """#8: a completed standalone run records the steps, tokens and cost it counted."""
+    agent = ChatSorcarAgent("audit0902-fix-steps")
+    counted = _run(agent, model_config, isolated_home.repo, 2.5)
+    assert _row(agent.last_task_id) == counted
+
+
+@pytest.mark.parametrize("in_repo", [False, True], ids=["plain-dir", "repo"])
+@pytest.mark.parametrize("reused", [False, True], ids=["fresh", "reused"])
+def test_setup_failure_records_this_runs_settings_and_zero_usage(
+    isolated_home: IsolatedKissHome, model_config: dict[str, Any], reused: bool, in_repo: bool,
+) -> None:
+    """#5: a run that dies before ``super().run`` persists its own model, mode
+    and work_dir and no usage, on a never-run agent and on one that ran before."""
+    plain = Path(tempfile.mkdtemp(prefix="audit0902-plain-", dir=isolated_home.tmpdir))
+    repo = isolated_home.repo
+    earlier_dir, work_dir = (plain, repo) if in_repo else (repo, plain)
+    agent = ChatSorcarAgent("audit0902-fix-setup-failure")
+    earlier_id, earlier = "", {}
+    if reused:
+        earlier = _run(agent, model_config, earlier_dir, 20.0)
+        earlier_id = agent.last_task_id
+        assert _row(earlier_id) == earlier
     with pytest.raises(RuntimeError, match="recording unavailable"):
         agent.run(
             prompt_template="never runs",
             model_name="gpt-5.6-sol",
-            work_dir=str(second_dir),
-            is_parallel=False,
+            work_dir=str(work_dir),
             max_budget=1.5,
             printer=_RecorderDown(),
         )
-    second_id = agent.last_task_id
-    assert second_id and second_id != first_id
-    assert _row(second_id) == {
+    assert agent.last_task_id and agent.last_task_id != earlier_id
+    assert _row(agent.last_task_id) == {
         "model": "gpt-5.6-sol",
-        "work_dir": str(second_dir.resolve()),
-        "is_parallel": 0,
+        "work_dir": str(work_dir.resolve()),
+        "is_parallel": 1,  # the default of this run, not the earlier run's mode
         "tokens": 0,
         "cost": 0.0,
         "steps": 0,
         "max_budget": pytest.approx(1.5),
     }
-    # The first run's row is untouched.
-    assert _row(first_id)["tokens"] == 1234
-
-
-def test_setup_failure_on_fresh_agent_records_resolved_settings(
-    env: IsolatedKissHome,
-) -> None:
-    """A never-run agent has no usage fields at all; the row still gets
-    the resolved model/mode and zero usage."""
-    agent = ChatSorcarAgent("audit0902-fix-fresh")
-    with pytest.raises(RuntimeError, match="recording unavailable"):
-        agent.run(
-            prompt_template="never runs",
-            model_name="claude-fable-5-1",
-            work_dir=str(env.repo),
-            printer=_RecorderDown(),
-        )
-    row = _row(agent.last_task_id)
-    assert row["model"] == "claude-fable-5-1"
-    assert row["is_parallel"] == 1
-    assert (row["tokens"], row["cost"], row["steps"]) == (0, 0.0, 0)
+    if reused:
+        assert _row(earlier_id) == earlier, "the earlier run's row was touched"

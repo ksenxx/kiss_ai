@@ -73,16 +73,6 @@ from kiss.core.models.anthropic_model import (
 )
 from kiss.core.models.model_info import MODEL_INFO
 
-_ANTHROPIC_FINISH_TOOL = {
-    "name": "finish",
-    "description": "Finish the task",
-    "input_schema": {
-        "type": "object",
-        "properties": {"result": {"type": "string"}},
-        "required": ["result"],
-    },
-}
-
 
 def _opus5_thinking_events() -> list[tuple[str, str]]:
     """SSE pairs for a claude-opus-5 turn with a real thinking stream.
@@ -322,11 +312,10 @@ class _AnthropicOpus5Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="module")
 def anthropic_server() -> Generator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicOpus5Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    with ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicOpus5Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
 
 
 class TestClaudeOpus5ThinkingConfig:
@@ -350,35 +339,12 @@ class TestClaudeOpus5ThinkingConfig:
     def test_uses_adaptive_thinking_helper_returns_true(self) -> None:
         assert _uses_adaptive_thinking(_claude_profile("claude-opus-5")) is True
 
-    def test_build_kwargs_sets_thinking_adaptive_for_opus_5(self) -> None:
-        """The wire request must carry adaptive thinking with summarized
-        display — without ``display`` the API defaults to ``"omitted"``
-        and returns signature-only (invisible) thinking blocks."""
-        m = AnthropicModel("claude-opus-5", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs()
-        assert kwargs.get("thinking") == {
-            "type": "adaptive",
-            "display": "summarized",
-        }, kwargs.get("thinking")
-
     def test_build_kwargs_attaches_interleaved_beta_for_opus_5(self) -> None:
         m = AnthropicModel("claude-opus-5", api_key="test-key")
         m.conversation = [{"role": "user", "content": "ping"}]
         kwargs = m._build_create_kwargs()
         beta = kwargs.get("extra_headers", {}).get("anthropic-beta", "")
         assert "interleaved-thinking-2025-05-14" in beta, beta
-
-    def test_build_kwargs_never_forces_tool_use_for_opus_5_tools(self) -> None:
-        """Forced ``tool_choice=any`` silently disables adaptive thinking."""
-        m = AnthropicModel("claude-opus-5", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs(tools=[_ANTHROPIC_FINISH_TOOL])
-        assert "tool_choice" not in kwargs, kwargs.get("tool_choice")
-        assert kwargs.get("thinking") == {
-            "type": "adaptive",
-            "display": "summarized",
-        }, kwargs.get("thinking")
 
     def test_build_kwargs_uses_opus_max_tokens_default(self) -> None:
         """Opus-family thinking models default to 65536 max_tokens."""
@@ -553,9 +519,10 @@ class TestOpus5EndToEndThinkingStream:
             token_callback=tokens.append,
             thinking_callback=thinking_events.append,
         )
-        m.client = anthropic.Anthropic(api_key="test-key", base_url=anthropic_server)
         m.conversation = [{"role": "user", "content": "hi"}]
-        m._create_message(m._build_create_kwargs())
+        with anthropic.Anthropic(api_key="test-key", base_url=anthropic_server) as client:
+            m.client = client
+            m._create_message(m._build_create_kwargs())
 
         assert thinking_events == [True, False], thinking_events
         joined = "".join(tokens)
@@ -579,9 +546,10 @@ class TestOpus5EndToEndThinkingStream:
             token_callback=tokens.append,
             thinking_callback=thinking_events.append,
         )
-        m.client = anthropic.Anthropic(api_key="test-key", base_url=anthropic_server)
         m.conversation = [{"role": "user", "content": "hi"}]
-        m._create_message(m._build_create_kwargs())
+        with anthropic.Anthropic(api_key="test-key", base_url=anthropic_server) as client:
+            m.client = client
+            m._create_message(m._build_create_kwargs())
 
         assert thinking_events == [], thinking_events
         assert "Quick answer." in "".join(tokens)

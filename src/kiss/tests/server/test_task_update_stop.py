@@ -6,7 +6,7 @@
 
 The Task Info line's update is a ``/ask`` child
 (:func:`kiss.server.task_update.run_task_update_sea`) run on its own
-thread.  ``AgentServer._stop_task`` sets the stop event of the task
+thread.  ``AgentServer._signal_stop`` sets the stop event of the task
 that owns the tab; the child used to run on a thread with no stop
 event bound at all, so a Stop ended the task while its update child
 kept calling the model until its budget cap.  The child now shares
@@ -16,14 +16,16 @@ Real pieces throughout: a ``TaskUpdateRunner`` running the production
 child against a scripted local model endpoint whose one scripted reply
 repeats forever (the child would call ``task_context`` until its
 budget ran out), the real agent-state registry and the production
-``AgentServer._stop_task``.
+``AgentServer._signal_stop``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -42,20 +44,39 @@ from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.server.task_update import TaskUpdateRunner, _ChildStopEvent
 from kiss.tests.agents.sorcar.local_model_server import MODEL, serve, tool_call_body
+from kiss.tests.conftest import wait_for
 from kiss.tests.lock_injection import stop_as_it_takes_its_lock
+from kiss.tests.server.conftest import stop_task
+from kiss.tests.server.pause import Pause, any_call
 
 #: Longest the child may outlive the Stop click: one in-flight model
 #: call to the local endpoint plus the cooperative check after it.
 STOP_DEADLINE_S = 15.0
 
 
-def _wait_until(predicate: Any, timeout: float) -> None:
-    """Block until *predicate* is true (polling), or fail after *timeout*."""
-    deadline = time.time() + timeout
-    while not predicate():
-        if time.time() > deadline:
-            raise AssertionError("condition not met in time")
-        time.sleep(0.01)
+def join_update_threads(timeout: float) -> None:
+    """Wait (*timeout* seconds in all) for every task-update thread to end; fail naming any left."""
+    deadline = time.monotonic() + timeout
+    workers = [t for t in threading.enumerate() if t.name.startswith("task-update-")]
+    for worker in workers:
+        worker.join(max(0.0, deadline - time.monotonic()))
+    alive = [worker.name for worker in workers if worker.is_alive()]
+    assert not alive, f"update threads still running after {timeout:g} s: {alive}"
+
+
+@contextlib.contextmanager
+def stopped_on_exit(stop_event: threading.Event) -> Iterator[None]:
+    """On leaving the block, however it ends, set *stop_event* and wait for the updates to end.
+
+    Entered inside the model endpoint's ``serve`` block, so a failed
+    wait or assertion still stops a child whose scripted reply repeats
+    forever, before its endpoint closes and its task is unregistered.
+    """
+    try:
+        yield
+    finally:
+        stop_event.set()
+        join_update_threads(STOP_DEADLINE_S)
 
 
 def test_stop_on_the_parent_tab_ends_its_running_update(tmp_path: Path) -> None:
@@ -96,25 +117,23 @@ def test_stop_on_the_parent_tab_ends_its_running_update(tmp_path: Path) -> None:
     ]
     runner = TaskUpdateRunner()
     try:
-        with serve(script) as (url, requests):
+        with serve(script) as (url, requests), stopped_on_exit(stop_event):
             parent.model_name = MODEL
             parent.model_config = {"base_url": url, "api_key": "local"}
             assert runner.poll(task_id, parent, force=True).running
             # The child is well into its loop before the click.
-            _wait_until(lambda: len(requests) >= 3, timeout=STOP_DEADLINE_S)
+            assert wait_for(lambda: len(requests) >= 3, STOP_DEADLINE_S), "the child never looped"
 
-            server._stop_task(tab_id)
+            stop_task(server, tab_id)
 
             assert stop_event.is_set()
             assert [e["type"] for e in events] == ["stop_ack"]
             assert events[0]["accepted"] is True
-            _wait_until(
-                lambda: not runner.poll(task_id, parent).running,
-                timeout=STOP_DEADLINE_S,
-            )
-            served = len(requests)
-            time.sleep(0.3)
-            assert len(requests) == served, "the stopped child kept calling the model"
+            assert wait_for(
+                lambda: not runner.poll(task_id, parent).running, STOP_DEADLINE_S,
+            ), "the stopped update kept running"
+            # Its thread has ended: the stopped child calls the model no more.
+            join_update_threads(STOP_DEADLINE_S)
             # The stop is the update's quiet end, not a failure the
             # thread dies of: the panel is told the task was stopped.
             upd = runner.poll(task_id, parent)
@@ -122,21 +141,6 @@ def test_stop_on_the_parent_tab_ends_its_running_update(tmp_path: Path) -> None:
             assert upd.text == ""
     finally:
         agent_state.unregister(task_id, state)
-
-
-class _EntryGate:
-    """A profile hook that parks the thread entering *code* until released; it replaces no code."""
-
-    def __init__(self, code: Any) -> None:
-        self.code = code
-        self.entered = threading.Event()
-        self.release = threading.Event()
-
-    def __call__(self, frame: Any, event: str, arg: Any) -> None:
-        if event == "call" and frame.f_code is self.code:
-            self.entered.set()
-            assert self.release.wait(60), "gate timed out"
-            sys.setprofile(None)
 
 
 def _next_run(state: agent_state.AgentState, parent: ChatSorcarAgent, task_id: str) -> None:
@@ -164,7 +168,7 @@ def test_an_update_scheduled_before_the_stop_starts_nothing_after_it(
     no state, once the tab's next run had re-keyed it), so the child ran
     unbound and called the model for a stopped task, on the usage of
     whatever its agent ran by then.  The thread is held at its entry
-    while the production ``_stop_task`` and ``_release_run_state`` end
+    while the production Stop and ``_release_run_state`` end
     the task; with *agent_reused* the tab's next run then takes the
     state and the agent over.  A task that ends by itself (*ending*
     ``end``) or goes on under its next block's row (``next block``)
@@ -195,17 +199,16 @@ def test_an_update_scheduled_before_the_stop_starts_nothing_after_it(
         ),
     ]
     runner = TaskUpdateRunner()
-    gate = _EntryGate(TaskUpdateRunner._run.__code__)
     try:
-        with serve(script) as (url, requests):
+        with (
+            serve(script) as (url, requests),
+            stopped_on_exit(stop_event),
+            Pause(TaskUpdateRunner._run.__code__, any_call) as gate,
+        ):
             parent.model_name = MODEL
             parent.model_config = {"base_url": url, "api_key": "local"}
-            threading.setprofile(gate)
-            try:
-                assert runner.poll(task_id, parent, force=True).running
-                assert gate.entered.wait(STOP_DEADLINE_S), "the update's thread never started"
-            finally:
-                threading.setprofile(None)
+            assert runner.poll(task_id, parent, force=True).running
+            assert gate.paused.wait(STOP_DEADLINE_S), "the update's thread never started"
 
             next_id, _ = _add_task("Next task prompt", chat_id=chat_id, extra=dict(extra))
             if ending == "block over":
@@ -224,7 +227,7 @@ def test_an_update_scheduled_before_the_stop_starts_nothing_after_it(
                 assert state.stop_event is stop_event
             else:
                 if ending == "stop":
-                    server._stop_task(tab_id)
+                    stop_task(server, tab_id)
                 locked_call(
                     agent_state.STATE_LOCK, server._release_run_state, state, {}, tab_id, "", "",
                 )
@@ -233,12 +236,13 @@ def test_an_update_scheduled_before_the_stop_starts_nothing_after_it(
                     locked_call(agent_state.STATE_LOCK, _next_run, state, parent, next_id)
             assert stop_event.is_set() == (ending == "stop")
             usage = _agent_usage(parent)
-            gate.release.set()
+            gate.release()
 
-            _wait_until(
+            assert wait_for(
                 lambda: bool(requests) or not runner.poll(task_id, parent).running,
-                timeout=STOP_DEADLINE_S,
-            )
+                STOP_DEADLINE_S,
+            ), "the update of a task whose run is over never ended"
+            assert not gate.expired, "the update's thread was held past the window"
             # Nor does a poll that finds the task's run over start one.
             late = runner.poll(task_id, parent, force=True)
             assert not late.running

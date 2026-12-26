@@ -41,7 +41,7 @@ BOOTSTRAP = Path(__file__).resolve().parents[4] / "scripts" / "install.sh"
 ARCHIVE_URL = "https://github.com/ksenxx/kiss_ai/archive/refs/heads/main.zip"
 
 # What the bootstrap runs on Linux besides the commands a test stands in for.
-LINUX_TOOLS = ("bash", "cat", "head", "mkdir", "mv", "perl", "rm", "sed", "sleep", "unzip")
+LINUX_TOOLS = ("bash", "cat", "head", "mkdir", "mv", "perl", "rm", "sed", "sleep", "unzip", "wc")
 
 pytestmark = [
     posix_only("runs the real bash bootstrap scripts/install.sh"),
@@ -77,15 +77,11 @@ def test_mac_without_git_installs_from_the_zip_archive(tmp_path: Path) -> None:
     write_command(
         bin_dir, "curl", f'echo "curl $*" >> "{calls}"\n[ "$2" != -o ] || cp "{archive}" "$3"'
     )
+    run = ["bash", str(BOOTSTRAP)]
+    env = {"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin"}
     result = subprocess.run(
-        ["bash", str(BOOTSTRAP)],
-        cwd=tmp_path,
-        env={"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin"},
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
+        run, cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=120, check=False,
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
@@ -99,8 +95,19 @@ def test_mac_without_git_installs_from_the_zip_archive(tmp_path: Path) -> None:
     # one download: no ``xcode-select --install``, no Homebrew installer.
     assert calls.read_text().splitlines() == [
         "xcode-select -p",
-        f"curl -L -o main.zip {ARCHIVE_URL}",
+        "curl -L -o main.zip -f --connect-timeout 30 --speed-limit 1024 --speed-time 60"
+        f" --retry 2 {ARCHIVE_URL}",
     ]
+    # A download that fails (an HTTP error, a stall) leaves the copy that is
+    # installed as it was, and nothing of its own behind.
+    write_command(bin_dir, "curl", "exit 22")
+    result = subprocess.run(
+        run, cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert (home / ".kiss" / "kiss_ai" / "install.sh").is_file()
+    assert sorted(p.name for p in (home / ".kiss").iterdir()) == [".update.lock", "kiss_ai"]
 
 
 def test_linux_without_git_and_curl_downloads_the_archive_with_wget(tmp_path: Path) -> None:
@@ -119,19 +126,39 @@ def test_linux_without_git_and_curl_downloads_the_archive_with_wget(tmp_path: Pa
         (bin_dir / tool).symlink_to(shutil.which(tool) or tool)
     write_command(bin_dir, "uname", "echo Linux")
     write_command(bin_dir, "wget", f'echo "wget $*" >> "{calls}"\ncat "{archive}" > "$3"')
+    # What a run that was interrupted left is removed; a directory of the
+    # user's that merely has a name like it, or an old unpacked tree, stays.
+    (home / ".kiss" / "kiss_ai-main").mkdir(parents=True)
+    (home / ".kiss" / "kiss_ai-main" / "install.sh").write_text("stale\n")
+    (home / ".kiss" / "kiss_ai.new.1" / "kiss_ai").mkdir(parents=True)
+    (home / ".kiss" / "kiss_ai.new.1" / ".kiss-install-staging").touch()
+    (home / ".kiss" / "kiss_ai.new.backup").mkdir()
+    (home / ".kiss" / "kiss_ai.new.backup" / "draft.txt").write_text("mine\n")
+    run = ["bash", str(BOOTSTRAP)]
+    env = {"HOME": str(home), "PATH": str(bin_dir), "KISS_DOWNLOAD_STALL_SECONDS": "2"}
     result = subprocess.run(
-        ["bash", str(BOOTSTRAP)],
-        cwd=tmp_path,
-        env={"HOME": str(home), "PATH": str(bin_dir)},
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
+        run, cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=120, check=False,
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
     assert "No supported package manager found; cannot install git automatically." in output
     assert (home / "handed-over.txt").read_text() == "ran\n"
     assert not (home / ".kiss" / "main.zip").exists()
-    assert calls.read_text().splitlines() == [f"wget -q -O main.zip {ARCHIVE_URL}"]
+    assert calls.read_text().splitlines() == [
+        f"wget -q -O main.zip --tries=3 --timeout=60 {ARCHIVE_URL}"
+    ]
+    kept = [".update.lock", "kiss_ai", "kiss_ai-main", "kiss_ai.new.backup"]
+    assert sorted(p.name for p in (home / ".kiss").iterdir()) == kept
+    assert (home / ".kiss" / "kiss_ai.new.backup" / "draft.txt").read_text() == "mine\n"
+    # A download that trickles in (a byte a second, never ending: wget's own
+    # --timeout never fires) is ended, and the copy installed stays.
+    write_command(bin_dir, "wget", 'while :; do printf x >> "$3"; sleep 1; done')
+    result = subprocess.run(
+        run, cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "The download is slower than 1 KiB/s; giving up." in result.stderr
+    assert (home / ".kiss" / "kiss_ai" / "install.sh").is_file()
+    assert sorted(p.name for p in (home / ".kiss").iterdir()) == kept

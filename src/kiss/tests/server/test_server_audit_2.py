@@ -32,23 +32,21 @@ R2: ``clip_autocomplete_suggestion`` applied to local completions is
 
 Inconsistencies fixed
 ---------------------
-I2: ``tab_id`` parameter types are now consistently ``str = ""``.
+I2: ``tab_id`` parameter types are now consistently ``str = ""`` (an
+    omitted tab is exercised by ``tests/webapp/test_frontend_server_wiring.py``,
+    an explicit one by ``test_worktree_chat_workflow.py``).
 I3: ``_broadcast_worktree_done`` now always includes ``tabId``.
 """
 
 from __future__ import annotations
 
-import inspect
-import typing
 import unittest
 
 from kiss.server.helpers import (
     clip_autocomplete_suggestion,
     model_vendor,
 )
-from kiss.server.merge_flow import _MergeFlowMixin
 from kiss.server.server import AgentServer
-from kiss.server.task_runner import _TaskRunnerMixin
 
 
 class TestActiveFileMatchesLongestFirst(unittest.TestCase):
@@ -122,49 +120,6 @@ class TestClipAutocompleteSuggestionRedundant(unittest.TestCase):
     def test_no_op_for_underscore_suffix(self) -> None:
         result = clip_autocomplete_suggestion("server", "_config")
         assert result == "_config", f"Expected identity, got {result!r}"
-
-
-
-class TestTabIdTypeConsistency(unittest.TestCase):
-    """I2 fix: ``tab_id`` parameter types and defaults are now
-    consistently ``str = ""`` across all methods.
-    """
-
-    def test_all_use_str_default_empty(self) -> None:
-        """All tab_id params with defaults use ``str`` type and ``""`` default."""
-        methods_with_defaults: dict[str, typing.Any] = {}
-        for name, method in [
-            ("_handle_worktree_action", _MergeFlowMixin._handle_worktree_action),
-            ("_commit_main_tree", _MergeFlowMixin._commit_main_tree),
-            ("_stop_task", _TaskRunnerMixin._stop_task),
-        ]:
-            sig = inspect.signature(method)  # type: ignore[arg-type]
-            for pname, param in sig.parameters.items():
-                if "tab" in pname.lower() and param.default is not inspect.Parameter.empty:
-                    methods_with_defaults[name] = param.default
-
-        defaults = set(methods_with_defaults.values())
-        assert defaults == {""}, (
-            f"I2 fix: all tab_id defaults should be '', got: {methods_with_defaults}"
-        )
-
-    def test_consistent_type_annotations(self) -> None:
-        """All tab_id params with defaults annotate as ``str``."""
-        annotations: dict[str, str] = {}
-        for name, method in [
-            ("_handle_worktree_action", _MergeFlowMixin._handle_worktree_action),
-            ("_stop_task", _TaskRunnerMixin._stop_task),
-        ]:
-            sig = inspect.signature(method)  # type: ignore[arg-type]
-            for pname, param in sig.parameters.items():
-                if "tab" in pname.lower() and param.default is not inspect.Parameter.empty:
-                    annotations[name] = str(param.annotation)
-
-        for name, ann in annotations.items():
-            assert "None" not in ann, (
-                f"I2 fix: {name} tab_id annotation should be str, got: {ann}"
-            )
-
 
 
 

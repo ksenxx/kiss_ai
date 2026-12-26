@@ -26,37 +26,20 @@ from __future__ import annotations
 
 import os
 import tempfile
-import textwrap
-import time
+import threading
 from pathlib import Path
 from typing import Any
 from unittest import TestCase
 
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import wait_for
 from kiss.tests.server._memory_printer import MemoryPrinter
-
-_BLOCKING_SCRIPT = textwrap.dedent(
-    """
-    import pathlib
-    import time
-
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def settings(self, settings):
-            \"\"\"Block until released, then raise (the task ends in setup).\"\"\"
-            (_DIR / "entered").write_text("1", encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release").exists():
-                    raise RuntimeError("setup exploded")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the release")
-    """
+from kiss.tests.server.parallel_agent_harness import (
+    blocking_sea_script,
+    join_workers,
+    parked_worker,
+    rmtree_when_drained,
 )
 
 
@@ -70,28 +53,20 @@ class TestSetupFailureResultReachesViewer(TestCase):
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
         self.script = self.tmp / "agent.py"
-        self.script.write_text(_BLOCKING_SCRIPT, encoding="utf-8")
+        self.script.write_text(
+            blocking_sea_script(on_release='raise RuntimeError("setup exploded")'),
+            encoding="utf-8",
+        )
         self.printer = MemoryPrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.work_dir)
-
-    def tearDown(self) -> None:
-        (self.tmp / "release").write_text("1", encoding="utf-8")
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        agent_state.agent_states.clear()
-
-    def _wait(self, predicate: Any, timeout: float) -> bool:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.02)
-        return False
+        # Cleanups run last-first: release the getter, then join the
+        # worker pinned while parked (failing before the registry is
+        # cleared), then remove the directory.
+        self.addCleanup(rmtree_when_drained, self.tmp)
+        self.workers: list[threading.Thread] = []
+        self.addCleanup(join_workers, self.workers, 60.0)
+        self.addCleanup((self.tmp / "release").write_text, "1", encoding="utf-8")
 
     def _events(self, tab_id: str, type_: str) -> list[dict[str, Any]]:
         return [
@@ -117,9 +92,10 @@ class TestSetupFailureResultReachesViewer(TestCase):
             "seaPath": str(self.script),
         })
         self.assertTrue(
-            self._wait((self.tmp / "entered").exists, 30.0),
+            wait_for((self.tmp / "entered").exists, 30.0),
             "the run never reached the SEA getter",
         )
+        self.workers.append(parked_worker(launcher))
         # Every surface must show the launcher running during SEA setup,
         # not only after the (possibly unbounded) getters finish.
         started = self._events(launcher, "status")
@@ -143,7 +119,7 @@ class TestSetupFailureResultReachesViewer(TestCase):
 
         (self.tmp / "release").write_text("1", encoding="utf-8")
         self.assertTrue(
-            self._wait(
+            wait_for(
                 lambda: any(
                     ev.get("running") is False
                     for ev in self._events(viewer, "status")

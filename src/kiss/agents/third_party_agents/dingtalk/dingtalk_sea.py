@@ -24,7 +24,6 @@ import hmac
 import io
 import json
 import logging
-import secrets
 import socket
 import sys
 import threading
@@ -36,7 +35,14 @@ from urllib.parse import quote_plus
 import requests
 
 from kiss.agents.seas.base.base_sea import ChannelSea
-from kiss.agents.third_party_agents._account_inbox import INBOX_FILE, account_inbox
+from kiss.agents.third_party_agents._account_inbox import (
+    InboxBackend,
+    clear_sign_in_files,
+    keep_message,
+    replace_sign_in,
+    sign_in_change,
+    sign_in_id,
+)
 from kiss.agents.third_party_agents._backend_utils import (
     ThreadedHTTPServer,
     announced_length,
@@ -47,9 +53,7 @@ from kiss.agents.third_party_agents._backend_utils import (
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
-    ToolMethodBackend,
     channel_main,
-    config_file_lock,
 )
 from kiss.core.config import kiss_home
 
@@ -186,24 +190,18 @@ def _verify_inbound(outgoing_token: str, timestamp_ms: str, sign: str) -> bool:
     return hmac.compare_digest(expected, sign)
 
 
-def _keep_message(body: bytes, sign_in: str) -> int:
+def _keep_message(body: bytes, sign_in: str | None) -> int:
     """Keep the message of a verified callback in the account's inbox file.
-
-    A gateway tick polls once and exits; the message waits in the file
-    for the poll of a later tick's backend.  It is kept with the
-    ``sign_in`` id it was received for, which a poll takes it by.
 
     Args:
         body: The request body as it was read.
-        sign_in: The ``sign_in`` id of the configuration the listener was
-            started with (empty for one stored before the id existed).
+        sign_in: The :func:`.sign_in_id` the listener was started with.
 
     Returns:
         The HTTP status to answer: 200 once the message is in the file;
         400 for a body that is no callback (not a JSON object); 503 when
-        the message was not kept, so that DingTalk sends it again (the
-        inbox is full, the configuration was cleared or replaced
-        meanwhile, or the file cannot be written).
+        the message was not kept (:func:`.keep_message`), so that
+        DingTalk sends it again.
     """
     try:
         payload = json.loads(body)
@@ -213,58 +211,54 @@ def _keep_message(body: bytes, sign_in: str) -> int:
             "username": str(payload.get("senderNick", "")),
             "text": str((payload.get("text") or {}).get("content", "")),
             "channel_id": str(payload.get("conversationId", "")),
-            "sign_in": sign_in,
         }
     except (ValueError, AttributeError):
         return 400
-    try:
-        with account_inbox(_config) as inbox:
-            # Read under the inbox lock, which a sign-in and a clear hold while
-            # they change the configuration: a listener of an earlier sign-in
-            # keeps nothing for the one that replaced it.
-            stored = _config.load()
-            current = stored is not None and stored.get("sign_in", "") == sign_in
-            if len(inbox) >= _MAX_INBOX_MESSAGES or not current:
-                return 503
-            inbox.append(message)
-    except OSError:
-        return 503
-    return 200
+    return 200 if keep_message(_config, message, _MAX_INBOX_MESSAGES, sign_in) else 503
 
 
-class DingTalkChannelBackend(ToolMethodBackend):
+class DingTalkChannelBackend(InboxBackend):
     """Channel backend for DingTalk group robots.
 
     Sends messages via the custom-robot incoming webhook URL, signing
     requests when a ``secret`` is configured.  Receives messages via an
     embedded HTTP server acting as the outgoing-robot callback URL,
     verifying the ``sign`` header when an ``outgoing_token`` is
-    configured, and keeps them in the account's inbox file until a poll
-    takes them.
+    configured, and keeps them in the account's inbox; a poll takes
+    those of its conversation and discards the others
+    (:meth:`.InboxBackend.poll_messages`).
     """
+
+    _inbox_config = _config
+    _inbox_chat_key = "channel_id"
 
     def __init__(self) -> None:
         self._webhook_url: str = ""
         self._secret: str = ""
         self._outgoing_token: str = ""
         self._port: int = _DEFAULT_WEBHOOK_PORT
-        self._sign_in: str = ""
         self._webhook_server: ThreadedHTTPServer | None = None
         self._webhook_thread: threading.Thread | None = None
         self._send_lock = threading.Lock()
         self._connection_info: str = ""
 
-    def connect(self) -> bool:
-        """Load DingTalk config and start the outgoing-robot callback server."""
+    def _load_config(self) -> bool:
+        """Wire the backend from the stored configuration; return whether there is one."""
+        self._sign_in = sign_in_id(_config)  # read first: a later replacement makes it stale
         cfg = _config.load()
         if not cfg:
-            self._connection_info = "No DingTalk config found."
             return False
         self._webhook_url = cfg["webhook_url"]
         self._secret = cfg.get("secret", "")
         self._outgoing_token = cfg.get("outgoing_token", "")
         self._port = _port_from_config(cfg)
-        self._sign_in = cfg.get("sign_in", "")
+        return True
+
+    def connect(self) -> bool:
+        """Load DingTalk config and start the outgoing-robot callback server."""
+        if not self._load_config():
+            self._connection_info = "No DingTalk config found."
+            return False
         self._connection_info = "DingTalk configured"
         return self._start_webhook_server(self._port)
 
@@ -348,33 +342,6 @@ class DingTalkChannelBackend(ToolMethodBackend):
         if isinstance(data, dict) and data.get("errcode", 0) != 0:
             raise RuntimeError(f"DingTalk send failed: {data}")
 
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Take up to ``limit`` received messages out of the account's inbox.
-
-        Messages of other conversations than ``channel_id`` (when given)
-        are discarded, as are those kept for an earlier sign-in (a sign-in
-        or a clear that was stopped before it removed them); matching ones
-        beyond ``limit`` stay for the next poll.  A backend whose sign-in
-        (the one :meth:`connect` loaded) was cleared or replaced since
-        takes nothing and leaves the inbox as it is: the messages in it
-        are another sign-in's.
-        """
-        with account_inbox(_config) as inbox:
-            stored = _config.load()  # under the inbox lock, like the keeper's check
-            if stored is None or stored.get("sign_in", "") != self._sign_in:
-                return [], oldest
-            messages = [
-                m
-                for m in inbox
-                if m.get("sign_in", "") == self._sign_in
-                and (not channel_id or m.get("channel_id") == channel_id)
-            ]
-            inbox[:] = messages[limit:]
-        taken = [{k: v for k, v in m.items() if k != "sign_in"} for m in messages[:limit]]
-        return taken, oldest
-
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a DingTalk text message via the incoming webhook.
 
@@ -449,12 +416,7 @@ class DingTalkAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("DingTalk Agent")
         self._backend = DingTalkChannelBackend()
-        cfg = _config.load()
-        if cfg:
-            self._backend._webhook_url = cfg["webhook_url"]
-            self._backend._secret = cfg.get("secret", "")
-            self._backend._outgoing_token = cfg.get("outgoing_token", "")
-            self._backend._port = _port_from_config(cfg)
+        self._backend._load_config()
 
     def _is_authenticated(self) -> bool:
         """Return True if the backend is authenticated."""
@@ -508,25 +470,17 @@ class DingTalkAgent(BaseChannelAgent):
                 return f"port must be an integer, got {port!r}."
             if not 1 <= port_num <= 65535:
                 return f"port must be an integer in 1..65535, got {port!r}."
-            agent._backend._webhook_url = webhook_url.strip()
-            agent._backend._secret = secret.strip()
-            agent._backend._outgoing_token = outgoing_token.strip()
-            agent._backend._port = port_num
-            inbox = _config.account_path(INBOX_FILE)
-            # One step under the inbox lock, where a callback is admitted: the
-            # messages kept for the configuration that is replaced go with it,
-            # and its listeners keep nothing more (their ``sign_in`` is another).
-            with config_file_lock(inbox):
-                _config.save(
-                    {
-                        "webhook_url": webhook_url.strip(),
-                        "secret": secret.strip(),
-                        "outgoing_token": outgoing_token.strip(),
-                        "port": str(agent._backend._port),
-                        "sign_in": secrets.token_hex(8),
-                    }
-                )
-                inbox.unlink(missing_ok=True)
+            data = {
+                "webhook_url": webhook_url.strip(),
+                "secret": secret.strip(),
+                "outgoing_token": outgoing_token.strip(),
+                "port": str(port_num),
+            }
+            with sign_in_change(_config):  # saved and published as one step
+                # Another webhook is another sign-in: what was kept for the
+                # stored one goes with it, and its listeners keep nothing more.
+                replace_sign_in(_config, data, "webhook_url")
+                agent._backend._load_config()
             return json.dumps({"ok": True, "message": "DingTalk configured."})
 
         def clear_dingtalk_auth() -> str:
@@ -535,16 +489,13 @@ class DingTalkAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            inbox = _config.account_path(INBOX_FILE)
-            # One step under the inbox lock: a message that is being kept is
-            # written first, and one kept for a sign-in that follows stays.
-            with config_file_lock(inbox):
-                _config.clear()
-                inbox.unlink(missing_ok=True)
-            agent._backend._webhook_url = ""
-            agent._backend._secret = ""
-            agent._backend._outgoing_token = ""
-            agent._backend._port = _DEFAULT_WEBHOOK_PORT
+            with sign_in_change(_config):  # no sign-in lands between the config and its inbox
+                clear_sign_in_files(_config)
+                agent._backend._webhook_url = ""
+                agent._backend._secret = ""
+                agent._backend._outgoing_token = ""
+                agent._backend._port = _DEFAULT_WEBHOOK_PORT
+                agent._backend._sign_in = sign_in_id(_config)
             return "DingTalk configuration cleared."
 
         return [check_dingtalk_auth, authenticate_dingtalk, clear_dingtalk_auth]
@@ -553,14 +504,9 @@ class DingTalkAgent(BaseChannelAgent):
 def _make_backend() -> DingTalkChannelBackend:
     """Create a configured backend for channel poll mode."""
     backend = DingTalkChannelBackend()
-    cfg = _config.load()
-    if not cfg:
+    if not backend._load_config():
         print("Not configured. Run: kiss-dingtalk -t 'authenticate'")
         sys.exit(1)
-    backend._webhook_url = cfg["webhook_url"]
-    backend._secret = cfg.get("secret", "")
-    backend._outgoing_token = cfg.get("outgoing_token", "")
-    backend._port = _port_from_config(cfg)
     return backend
 
 

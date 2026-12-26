@@ -1684,7 +1684,10 @@ class OverleafChannelBackend(ToolMethodBackend):
                         steps.append({"step": "commit", "rc": rc, "output": out})
                     elif rc != 0:
                         steps.append({"step": "diff", "rc": rc, "output": out})
-                for args in (["pull", "--rebase"], ["push"]):
+                # This pull fetches in no submodule: by git's default its fetch can go on to
+                # fetch in repositories inside the clone, each by its own settings, and one
+                # that the index does not list can be among them.
+                for args in (["pull", "--rebase", "--no-recurse-submodules"], ["push"]):
                     if rc != 0:
                         break
                     rc, out = self._git(args, cwd)

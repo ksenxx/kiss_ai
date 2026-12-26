@@ -31,25 +31,8 @@ from kiss.tests.server._memory_printer import MemoryPrinter
 class TestTalkTool(unittest.TestCase):
     """The ``talk`` tool is a default tool and broadcasts talk events."""
 
-    def test_talk_is_a_default_tool(self) -> None:
-        """``talk`` must be present in the default SorcarAgent tool list."""
-        agent = _make_agent(MemoryPrinter())
-        names = [
-            t.__name__ for t in agent._get_tools() if callable(t)
-        ]
-        self.assertIn("talk", names)
-
-    def test_talk_signature_language_then_text(self) -> None:
-        """First parameter is ``language``, second is ``text``."""
-        import inspect
-
-        agent = _make_agent(MemoryPrinter())
-        talk = _find_tool(agent._get_tools(), "talk")
-        params = list(inspect.signature(talk).parameters)
-        self.assertEqual(params[:2], ["language", "text"])
-
-    def test_talk_signature_optional_emotion_third(self) -> None:
-        """Third parameter is ``emotion`` and defaults to empty (neutral).
+    def test_talk_default_tool_signature(self) -> None:
+        """``talk`` is a default tool taking ``(language, text, emotion="")``.
 
         The default keeps ``talk(language, text)`` calls — and every
         existing caller — working unchanged while letting the agent

@@ -319,6 +319,9 @@ def _sets_noexec(args: list[str]) -> bool:
 def verifier_command(commands: list[SimpleCommand], verifier_path: str) -> SimpleCommand | None:
     """The first of the scanned *commands* that runs the verifier at *verifier_path*, or ``None``.
 
+    As the gate runs it, without an argument: with one the script may
+    take another path (``bash verify.sh --quick``), whose exit is not
+    that of the gate's run.
     ``bash <scratch dir>/verify.sh`` (``sh``, with no option but the
     switches of :data:`SHELL_SWITCH`: ``bash -n`` parses the script
     without running it, ``bash -s`` reads one from stdin instead; the
@@ -362,7 +365,8 @@ def verifier_command(commands: list[SimpleCommand], verifier_path: str) -> Simpl
         if not all(SHELL_SWITCH.fullmatch(word.text) for word in words[:at]):
             continue
         path = resolve(simple.cwd, words[at]) if at < len(words) else None
-        if path is not None and os.path.realpath(host_path(path)) == verifier:
+        if (path is not None and words[at] is argv[-1]
+                and os.path.realpath(host_path(path)) == verifier):
             return simple
     return None
 
@@ -823,10 +827,10 @@ def low_effort(model_config: dict[str, Any] | None, model_name: str) -> dict[str
         model_config: The run's model overrides, or ``None``.
         model_name: The reviewer model.
     """
-    from kiss.core.models.model_info import MODEL_INFO
+    from kiss.core.models.model_info import _callers_entry
 
     kept = dict(default_effort(model_config) or {})
-    info = MODEL_INFO.get(model_name)
+    info = _callers_entry(model_name)
     if info is not None and info.thinking:
         kept["reasoning_effort"] = REVIEW_RETRY_EFFORT
     return kept or None
@@ -857,7 +861,10 @@ def call_stop_event(seconds: float, done: threading.Event,
     Bound as the stop event of the thread that makes a side call
     (:mod:`kiss.core.stop_signal`), it gives the model call a deadline
     without losing the run's Stop: a watcher thread polls both until
-    *done* is set (the call ended) or it fires.
+    *done* is set (the call ended) or it fires.  A run that is already
+    stopped, or a deadline with no time left, sets the event here: the
+    watcher first looks a poll after it starts, and the call, shown an
+    unset event until then, would have sent its request.
 
     Args:
         seconds: The deadline.
@@ -867,9 +874,12 @@ def call_stop_event(seconds: float, done: threading.Event,
     """
     if stop is None:
         stop = threading.Event()
-    threading.Thread(target=_watch_call, name="side-call-deadline", daemon=True,
-                     args=(stop, done, stop_signal.get_thread_stop_event(),
-                           time.monotonic() + seconds)).start()
+    previous = stop_signal.get_thread_stop_event()
+    if seconds <= 0 or (previous is not None and previous.is_set()):
+        stop.set()
+    if not stop.is_set():  # nothing to watch for once it is set
+        threading.Thread(target=_watch_call, name="side-call-deadline", daemon=True,
+                         args=(stop, done, previous, time.monotonic() + seconds)).start()
     return stop
 
 

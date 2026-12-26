@@ -21,7 +21,6 @@ evaluated as the daemon evaluates a SEA run; no test doubles.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +32,7 @@ from kiss.agents.sorcar.sea_commands import evaluate_sea
 from kiss.agents.sorcar.sorcar_agent import WEB_TOOLS_OFF_NOTE
 from kiss.core import config as config_module
 from kiss.tests.agents.seas.sea_contract import system_message, tool_results
+from kiss.tests.agents.sorcar.conftest import AGENTS_MD
 from kiss.tests.agents.sorcar.local_model_server import (
     MODEL,
     finish_body,
@@ -44,7 +44,6 @@ PROMPT = (
     "You are a guess-the-number environment.\n"
     "Reply with exactly one tool call per turn; the observation is the tool's result.\n"
 )
-AGENTS_MD = "Standing instruction from the user's AGENTS.md: answer in haiku."
 EDITOR_FILE = "/somewhere/open.py"
 
 
@@ -53,16 +52,6 @@ class ExactPromptSea(BaseSea):
 
     def system_prompt(self, system_prompt: str) -> str:
         return PROMPT
-
-
-@pytest.fixture
-def agents_md() -> Iterator[Path]:
-    """The user's ``AGENTS.md`` under the test ``KISS_HOME``, present for the test only."""
-    path = config_module.agents_md_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(AGENTS_MD + "\n", encoding="utf-8")
-    yield path
-    path.unlink(missing_ok=True)
 
 
 def _run(tmp_path: Path, plain_io: bool, tool_profile: str) -> list[dict[str, Any]]:

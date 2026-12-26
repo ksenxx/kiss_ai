@@ -28,6 +28,7 @@ from kiss.agents.sorcar.git_worktree import (
     GitWorktree,
     GitWorktreeOps,
     _git,
+    _holds_marked_files,
     _own_index,
     _porcelain_entries,
     _reclaim_process_lock,
@@ -41,6 +42,7 @@ from kiss.agents.sorcar.sorcar_agent import (
     _persisted_task_id,
 )
 from kiss.agents.sorcar.useful_tools import remap_vanished_worktree
+from kiss.core.kiss_error import KISSError
 from kiss.server import agent_state, sidebar_panels
 from kiss.server.agent_state import AgentState
 from kiss.server.task_update import charge_side_channel_usage
@@ -85,6 +87,16 @@ def _git_paths(cwd: str, command: str, *args: str) -> list[str] | None:
     if result.returncode != 0:
         return None
     return [path for path in result.stdout.split("\0") if path]
+
+
+_NAMES = ("--name-only", "--no-renames", "--ignore-submodules=none")
+"""How the changes of a pending worktree are listed (``git diff``, ``git log``).
+
+By path, a rename as both of its paths, and a submodule whenever its
+commit or its files changed: ``submodule.<name>.ignore`` and
+``diff.ignoreSubmodules`` hide that from the user's own ``git diff``,
+and a worktree listed without it is discarded with the submodule's work.
+"""
 
 
 def _stage_all(work_path: Path, env: dict[str, str] | None = None) -> tuple[str, str]:
@@ -243,6 +255,7 @@ class _MergeFlowMixin:
         printer: JsonPrinter
         work_dir: str
         _state_lock: threading.RLock
+        _admission: object
 
         def _dispose_if_closed(self, tab_id: str) -> None: ...
 
@@ -398,7 +411,13 @@ class _MergeFlowMixin:
                 # Commit directly (staged changes were verified
                 # above) so a failure's actual git output —
                 # pre-commit hook rejection text, identity/config
-                # errors, … — can be reported to the user.
+                # errors, … — can be reported to the user.  A ``git add``
+                # or a commit another git user makes in the instant
+                # before this one reads the index and ``HEAD`` is in it:
+                # only a commit published by its parent (``commit-tree`` +
+                # ``update-ref``) closes that, and it would skip what
+                # ``git commit`` does besides: hooks, signing, ending a
+                # merge or cherry-pick.
                 commit_result = _git("commit", "-m", msg, cwd=str(work_path))
             if commit_result.returncode == 0:
                 self._broadcast_autocommit_done(
@@ -466,8 +485,9 @@ class _MergeFlowMixin:
         A no-op while the tab is busy: a running task may be writing
         into the worktree, and a merge or discard may be in flight.  The
         presentation runs under the tab's ``is_merging`` claim, taken in
-        the same locked section that observed the tab free, so two
-        simultaneous resumes cannot race its empty-branch auto-discard.
+        the same locked section that observed the tab free: no run,
+        Merge, Discard or second resume starts on the tab before the
+        claim is released, and a tab closed meanwhile is disposed then.
 
         Args:
             tab_id: The tab to check for a pending worktree.
@@ -481,6 +501,7 @@ class _MergeFlowMixin:
                 return
             state.is_merging = True
             state.merge_thread = threading.current_thread()
+            state.merge_server = (state.merge_thread, self._admission)
         try:
             self._present_pending_worktree(tab_id)
         finally:
@@ -489,91 +510,65 @@ class _MergeFlowMixin:
                 state.merge_thread = None
             self._dispose_if_closed(tab_id)
 
-    def _present_pending_worktree(
-        self, tab_id: str, *, discard_if_empty: bool = True,
-    ) -> bool:
-        """Auto-discard an empty pending worktree or emit ``worktree_done``.
+    def _present_pending_worktree(self, tab_id: str, *, announce_discard: bool = False) -> bool:
+        """Discard the pending worktrees of *tab_id* that hold no work and present the others.
 
-        Single source of truth for post-task / session-resume handling
-        of a pending worktree.
+        What a finished task and a resumed session do with the worktrees
+        the tab's agent still holds.  The caller holds the tab (the task
+        that just ended on it, or the ``is_merging`` claim of
+        :meth:`_emit_pending_worktree`), so no run, Merge or Discard
+        starts on it meanwhile.
 
-        - No pending worktree: return.
-        - Worktree has changed files: broadcast ``worktree_done`` so
-          the user gets the Merge / Discard / Do nothing buttons.
-        - Worktree has no changes and *discard_if_empty* is True:
-          auto-discard the empty branch (stale resumed sessions).
-        - Worktree has no changes and *discard_if_empty* is False:
-          leave the branch to the caller (the post-task path discards
-          it itself, announcing the discard).
+        - Every worktree verified to hold no change: each is discarded
+          if it still holds none (:meth:`_discard_if_clean`).  A discard
+          that a repository's lock refuses leaves its worktree and
+          those after it pending, and the tab is told the refusal
+          (a failed ``worktree_result``) in the words its Discard
+          button would report it in, after a task and on a resume.
+        - Anything else (changed files, changes git cannot list, a
+          worktree that could not be removed): ``worktree_done`` gives
+          the user the Merge / Discard / Do nothing buttons for what is
+          pending.
 
         Args:
             tab_id: The tab with a pending worktree.
-            discard_if_empty: When True (default), auto-discard the
-                branch if no files changed.
+            announce_discard: Whether the pages are told
+                (``worktree_result``) that everything was discarded:
+                after a task, whose file links and reports they drop;
+                not on a resume, which shows nothing of it.
 
         Returns:
-            ``True`` when ``worktree_done`` was broadcast, ``False``
-            otherwise.
+            Whether ``worktree_done`` was broadcast.
         """
         state = agent_state.find_by_tab(tab_id)
-        if state is None:
-            return False
-        wt_agent = state.agent
+        wt_agent = state.agent if state is not None else None
         if wt_agent is None or not wt_agent._wt_pending:
             return False
+        branch = wt_agent._wt_branch
         listing = self._list_pending(wt_agent)
-        changed = any(files for _wt, files in listing)
-        # A worktree whose changes git could not enumerate is not
-        # empty, it is unknown: it is kept and presented, never
-        # auto-discarded (its branch and files may hold the only copy of
-        # the task's work).
-        unreadable = _unreadable_worktrees(listing)
-        if not changed and not unreadable and discard_if_empty:
-            with self._state_lock:
-                # Ownership re-check: the reads above ran outside the
-                # lock, so a new task may have started on the tab and
-                # set up the very worktree the probe just found empty.
-                # Refuse unless the tab is still the one we read, still
-                # holds this pending worktree, and is either idle or
-                # busy solely with OUR claim (the session-resume caller
-                # already owns ``is_merging`` on this thread).
-                if (
-                    agent_state.find_by_tab(tab_id) is not state
-                    or state.agent is not wt_agent
-                    or not wt_agent._wt_pending
-                ):
-                    return False
-                if state.busy() and state.merge_thread is not threading.current_thread():
-                    return False
-                prev_merging = state.is_merging
-                prev_thread = state.merge_thread
-                state.is_merging = True
-                state.merge_thread = threading.current_thread()
+        if all(files == [] for _wt, files in listing):
             try:
-                # Re-probe UNDER the claim: a task could have written
-                # output and fully finished between the empty answer
-                # above and the claim.  With the claim held, task
-                # admission refuses new runs on this tab, so this
-                # answer cannot go stale before it is acted on.  A
-                # caller that already held the claim (the resume's
-                # ``_emit_pending_worktree``) probed under it above.
-                if prev_thread is not threading.current_thread():
-                    listing = self._list_pending(wt_agent)
-                    changed = any(files for _wt, files in listing)
-                    unreadable = _unreadable_worktrees(listing)
-                if not changed and not unreadable:
-                    wt_agent.discard()
-            finally:
-                with self._state_lock:
-                    state.is_merging = prev_merging
-                    state.merge_thread = prev_thread
-                # A close that arrived during the discard saw the
-                # tab busy and deferred disposal; nothing later
-                # would dispose it.
-                self._dispose_if_closed(tab_id)
-        if not changed and not unreadable:
-            return False
-        for wt in unreadable:
+                messages = [self._discard_if_clean(wt_agent, wt) for wt, _files in listing]
+            except KISSError as e:
+                # A repository's lock is refused (a link is where its
+                # file goes, another process keeps it): its worktree
+                # and those after it stay pending.
+                messages = [str(e)]
+            if all(messages):
+                if announce_discard or wt_agent._wt_pending:
+                    self.printer.broadcast({
+                        "type": "worktree_result",
+                        "tabId": tab_id,
+                        "action": "discard",
+                        "branch": branch,
+                        "success": not wt_agent._wt_pending,
+                        "message": "\n\n".join(messages),
+                    })
+                return False
+        # A worktree whose changes git could not enumerate is not
+        # empty, it is unknown: it is kept and presented (its branch
+        # and files may hold the only copy of the task's work).
+        for wt in _unreadable_worktrees(listing):
             logger.warning(
                 "Cannot list the changes of pending worktree %s (branch %s); "
                 "the worktree is kept for the user to merge or discard",
@@ -588,10 +583,45 @@ class _MergeFlowMixin:
             "branch": wt_agent._wt_branch,
             "worktreeDir": str(wt_agent._wt_dir),
             "worktreeWorkDir": str(wt_agent._wt_work_dir),
-            "worktrees": [_worktree_ref(wt) for wt, _files in listing],
+            "worktrees": [_worktree_ref(wt) for wt in _pending_worktrees(wt_agent)],
             "tabId": tab_id,
         })
         return True
+
+    def _discard_if_clean(self, wt_agent: Any, wt: GitWorktree) -> str:
+        """Discard the pending *wt* of *wt_agent* if it still holds no work; nothing is forced.
+
+        Unlike the user's Discard, this one is nobody's decision: it
+        must not delete a file or a commit.  An editor or a shell takes
+        none of the repository's locks, so the worktree is listed again
+        under them (a merge of this or another Sorcar process is over
+        by then), its directory is removed by git's own look for late
+        files (:meth:`GitWorktreeOps.remove_clean`), and its branch is
+        compared once more before the agent deletes it, only at the
+        commit compared (``_discard_removed_one``).
+
+        Args:
+            wt_agent: The agent the worktree is pending on.
+            wt: The worktree, found without changes by the caller.
+
+        Returns:
+            The agent's confirmation of the discard; ``""`` when the
+            worktree is kept, still pending on the agent.
+        """
+        with repo_lock(wt.repo_root), _reclaim_process_lock(wt.repo_root):
+            if self._changed_files_of(wt) != []:
+                return ""
+            kept = GitWorktreeOps.remove_clean(wt.repo_root, wt.wt_dir)
+            if kept:
+                logger.warning("Pending worktree %s is kept: %s", wt.wt_dir, kept)
+                return ""
+            # The directory is gone: what is listed now is the branch.
+            tip = _git(
+                "rev-parse", "--verify", "-q", f"refs/heads/{wt.branch}", cwd=wt.repo_root,
+            ).stdout.strip()
+            if not tip or self._changed_files_of(wt) != []:
+                return ""
+            return str(wt_agent._discard_removed_one(wt, tip))
 
     @staticmethod
     def _resolve_base_ref(
@@ -610,7 +640,9 @@ class _MergeFlowMixin:
         Args:
             git_dir: Directory to run git commands in.
             baseline: Baseline commit SHA, or ``None``.
-            original_branch: The user's original branch name.
+            original_branch: The user's original branch name.  It is
+                looked up as the branch it is: git reads a bare name as
+                a tag of that name first.
             tip: The tip ref to compute merge-base against (default ``HEAD``).
 
         Returns:
@@ -620,7 +652,7 @@ class _MergeFlowMixin:
         """
         if baseline and _is_valid_baseline(git_dir, baseline):
             return baseline
-        mb = _git("merge-base", tip, original_branch, cwd=git_dir)
+        mb = _git("merge-base", tip, f"refs/heads/{original_branch}", cwd=git_dir)
         if mb.returncode == 0 and mb.stdout.strip():
             return mb.stdout.strip()
         return None
@@ -646,8 +678,12 @@ class _MergeFlowMixin:
         An empty list is a VERIFIED clean worktree: callers auto-discard
         on it.  When the comparison cannot be made (no original branch
         on record, a missing object, an unreadable index, a base that
-        no longer resolves and no unique commits to fall back on), the
-        answer is ``None`` — the changes are unknown, not absent.
+        no longer resolves and no unique commits to fall back on, a
+        file on disk that git was told not to compare), the answer is
+        ``None`` — the changes are unknown, not absent.
+
+        The two branches are named by their full refs: git reads a bare
+        name as a tag of that name first, and compared the wrong commit.
 
         Args:
             wt: A pending worktree.
@@ -658,12 +694,17 @@ class _MergeFlowMixin:
         """
         if not wt.original_branch:
             return None
+        branch_ref = f"refs/heads/{wt.branch}"
+        original_ref = f"refs/heads/{wt.original_branch}"
         if wt.wt_dir.exists():
-            branch_ref = f"refs/heads/{wt.branch}"
+            # A file git was told not to compare is compared by nothing
+            # below, nor by ``git worktree remove``.
+            if _holds_marked_files(wt.wt_dir):
+                return None
             base_ref = self._resolve_base_ref(
                 str(wt.wt_dir), wt.baseline_commit, wt.original_branch,
-            ) or wt.original_branch
-            files = _git_paths(str(wt.wt_dir), "diff", "--name-only", "--no-renames", base_ref)
+            ) or original_ref
+            files = _git_paths(str(wt.wt_dir), "diff", *_NAMES, base_ref)
             if files is None:
                 # The diff query failed (e.g. the original branch was
                 # renamed/deleted so base_ref no longer resolves).  A
@@ -676,7 +717,9 @@ class _MergeFlowMixin:
                 # mistaken for a clean worktree.
                 # Both sides of a rename are listed, as by a
                 # ``diff --no-renames``.
-                status = _git("status", "--porcelain", "-z", cwd=str(wt.wt_dir))
+                status = _git(
+                    "status", "--porcelain", "-z", "--ignore-submodules=none", cwd=str(wt.wt_dir),
+                )
                 if status.returncode != 0:
                     return None
                 files = [
@@ -686,7 +729,7 @@ class _MergeFlowMixin:
                     if path is not None
                 ]
                 unique = _git_paths(
-                    str(wt.wt_dir), "log", "--pretty=format:", "--name-only", "--no-renames",
+                    str(wt.wt_dir), "log", "--pretty=format:", *_NAMES,
                     "HEAD", branch_ref, "--not", f"--exclude={wt.branch}", "--branches",
                 )
                 if unique is None:
@@ -700,9 +743,7 @@ class _MergeFlowMixin:
                 # moved off the task's branch) is invisible to it, and
                 # the worktree would be discarded as clean.
                 for other in ("--cached", "HEAD", branch_ref):
-                    hidden = _git_paths(
-                        str(wt.wt_dir), "diff", "--name-only", "--no-renames", base_ref, other,
-                    )
+                    hidden = _git_paths(str(wt.wt_dir), "diff", *_NAMES, base_ref, other)
                     if hidden is None:
                         return None
                     files.extend(hidden)
@@ -716,17 +757,15 @@ class _MergeFlowMixin:
             return sorted(set(files))
         base_ref = self._resolve_base_ref(
             str(wt.repo_root), wt.baseline_commit, wt.original_branch,
-            tip=wt.branch,
-        ) or wt.original_branch
-        files = _git_paths(
-            str(wt.repo_root), "diff", "--name-only", "--no-renames", base_ref, wt.branch,
-        )
+            tip=branch_ref,
+        ) or original_ref
+        files = _git_paths(str(wt.repo_root), "diff", *_NAMES, base_ref, branch_ref)
         if files is None:
             # Same fallback as above for a branch without a directory:
             # the files of the commits unique to the branch.
             files = _git_paths(
-                str(wt.repo_root), "log", "--pretty=format:", "--name-only", "--no-renames",
-                wt.branch, "--not", f"--exclude={wt.branch}", "--branches",
+                str(wt.repo_root), "log", "--pretty=format:", *_NAMES,
+                branch_ref, "--not", f"--exclude={wt.branch}", "--branches",
             )
             if files is None:
                 return None
@@ -851,8 +890,10 @@ class _MergeFlowMixin:
             # ``_await_active_merges`` instead waits for this claim
             # (released in the ``finally`` below) so the repository
             # is never left mid-merge; the thread is recorded so an
-            # orphaned claim can be detected (``merge_in_progress``).
+            # orphaned claim can be detected (``merge_in_progress``),
+            # and this server so its shutdown is the one that waits.
             state.merge_thread = threading.current_thread()
+            state.merge_server = (state.merge_thread, self._admission)
         try:
             # One lock per isolated repository, in the order every
             # thread takes several in, so two tabs acting on the same
@@ -936,8 +977,10 @@ class _MergeFlowMixin:
         (:func:`~kiss.server.task_update.charge_side_channel_usage`:
         the row and its finished ancestors get it, and their new totals
         reach the tabs as a persisted ``usage_info``, *tab_id*
-        included so its live status row updates now).  No live agent
-        is passed: the spend is already on *agent*'s counters.
+        included while it still shows *agent*'s task, also once its
+        subscription lapsed, so its live status row updates now).  No
+        live agent is passed: the spend is already on *agent*'s
+        counters.
 
         Args:
             agent: The worktree agent that ran the merge.
@@ -946,6 +989,9 @@ class _MergeFlowMixin:
             tab_id: The tab whose status row to refresh.
         """
         budget, tokens, steps = _agent_usage(agent)
+        state = agent_state.find_by_tab(tab_id)
+        if state is None or state.agent is not agent:
+            tab_id = ""  # the tab was closed or runs another agent now
         charge_side_channel_usage(
             self.printer,
             None,

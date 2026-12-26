@@ -245,13 +245,15 @@ function testThinkingIsPlainTextInsideThoughts() {
   );
 }
 
-// Only the user's words sit in a bubble: a neutral wash
-// (--bubble-user-tint) with one 10px corner all round under a subtle
-// 1px hairline in the panel border colour (--border; JSDOM drops a
-// var() border colour, so test_codex_task_panel_style.py checks it in
-// Chromium).
+// Only the user's words sit in a bubble: a wash of the brand gradient
+// (--grad-brand-soft) over glass, rounded by 18px but for the 6px
+// corner that points to its speaker, under a subtle 1px hairline
+// (JSDOM drops a var() border colour, so test_codex_task_panel_style.py
+// checks it in Chromium).
 // The agent's side is plain on the canvas: a tool call is a line with
-// no fill and no frame, and the result is prose under a hairline.
+// no fill and no frame.  The result, the agent's reply, is the one
+// card there: glass under a hairline, with a line of the brand
+// gradient along its top edge.
 // JSDOM hands back the unresolved var() names of the colours, which is
 // what we compare.
 function testOnlyTheUserPanelsAreBubbles() {
@@ -274,13 +276,13 @@ function testOnlyTheUserPanelsAreBubbles() {
     const cs = win.getComputedStyle(panel);
     assert.strictEqual(
       cs.background,
-      'var(--bubble-user-tint)',
-      'the ' + name + ' wears the user bubble tint',
+      'var(--grad-brand-soft) var(--glass-bg, var(--surface))',
+      'the ' + name + ' wears the brand wash over glass',
     );
     assert.strictEqual(
       cs.borderRadius,
-      '10px',
-      'the ' + name + ' has one 10px corner all round',
+      '18px 6px 18px 18px',
+      'the ' + name + ' is rounded by 18px but for its 6px speaker corner',
     );
     assert.strictEqual(
       cs.borderTopStyle,
@@ -303,17 +305,23 @@ function testOnlyTheUserPanelsAreBubbles() {
   assert.ok(result, 'the transcript rendered the result card');
   const rcs = win.getComputedStyle(result);
   assert.strictEqual(
-    rcs.backgroundColor,
-    'rgba(0, 0, 0, 0)',
-    'the result is prose on the canvas, with no fill of its own',
+    rcs.background,
+    'var(--glass-bg, var(--surface))',
+    'the result is a card of glass',
   );
-  assert.strictEqual(rcs.borderRadius, '', 'the result has no card corner');
-  // jsdom cannot read back a border shorthand with a var() colour, so
-  // the hairline over the result is read from the stylesheet text.
+  assert.strictEqual(rcs.borderRadius, '14px', 'the result has a card\'s corner');
+  // jsdom cannot read back a border shorthand with a var() colour, nor
+  // compute a pseudo-element, so the hairline round the result and the
+  // brand line along its top are read from the stylesheet text.
   assert.match(
     lastCssRule(MAIN_CSS, '.rc'),
-    /(?:^|[;\s])border-top:\s*1px solid var\(--border\)\s*;/,
-    'a hairline sets the result off from the tool lines above it',
+    /(?:^|[;\s])border:\s*1px solid var\(--glass-border\)\s*;/,
+    'a hairline frames the result',
+  );
+  assert.match(
+    lastCssRule(MAIN_CSS, '.rc::before'),
+    /(?:^|[;\s])background:\s*var\(--grad-brand\)\s*;/,
+    'a line of the brand gradient runs along the top of the result',
   );
   assert.strictEqual(
     rcs.width,
@@ -342,10 +350,10 @@ function testOnlyTheUserPanelsAreBubbles() {
   }).win;
   for (const page of [win, remote]) {
     const root = page.getComputedStyle(page.document.documentElement);
-    for (const token of ['--bubble-user-tint', '--panel-tint']) {
+    for (const token of ['--grad-brand-soft', '--panel-tint']) {
       assert.ok(
         root.getPropertyValue(token).includes('color-mix('),
-        `${token} is a defined colour mix on the page`,
+        `${token} is built of defined colour mixes on the page`,
       );
     }
   }

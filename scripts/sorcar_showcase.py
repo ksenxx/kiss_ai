@@ -30,7 +30,9 @@ import argparse
 import shutil
 import sys
 import tempfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import ui_theme_screenshots as shots
 from playwright.sync_api import Browser, BrowserContext, ConsoleMessage, WebError, sync_playwright
@@ -114,6 +116,8 @@ def shoot_tour(
         complaints.watch(context)
         page, app = stage.open_stage(context, base, layout, "dark", scenes, False)
         film = stage.Film(page, app, layout, frames_dir)
+        # The page of the long build, which the Browser tab shows, has a context of its own.
+        film.watch = complaints.watch
         storyboard.play(film, scenes)
         return film.frames
     finally:
@@ -166,26 +170,55 @@ def main() -> int:
         help="play everything against the page and write no picture",
     )
     args = parser.parse_args()
+    return run_film(parser, args, "the page", (), render, args.scale, args.scenes)
+
+
+def run_film(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, pages: str,
+    browser_args: Sequence[str], render: Callable[..., list[str]], *render_args: Any,
+) -> int:
+    """Render a film into ``args.out_dir``, or rehearse it; return the exit status.
+
+    Without ``args.rehearse``, ffmpeg must be installed (else ``parser``
+    stops the script) and the output folder is made, both before the
+    minutes of photographing.  The media server and Chromium run while
+    ``render(browser, base, out, *render_args)`` plays the film, and stop
+    after it even when it fails; it returns the errors the pages
+    reported, which are printed to stderr.
+
+    Args:
+        parser: The command line's parser.
+        args: Its parsed arguments: ``rehearse`` and ``out_dir``.
+        pages: What the rehearsal's verdict names ("the page", "the pages").
+        browser_args: The command-line switches Chromium is launched with.
+        render: Plays the film; an ``out`` of None rehearses only.
+        *render_args: Passed to ``render`` after ``out``.
+
+    Returns:
+        1 when a page reported an error, else 0.
+    """
     out = None if args.rehearse else args.out_dir
     if out is not None:
-        # Before the minutes of photographing, not after them.
         if shutil.which("ffmpeg") is None:
             parser.error("ffmpeg is not installed (macOS: brew install ffmpeg)")
         out.mkdir(parents=True, exist_ok=True)
     server, base = shots.start_media_server()
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
-            complaints = render(browser, base, out, args.scale, args.scenes)
-            browser.close()
+            browser = playwright.chromium.launch(args=list(browser_args))
+            try:
+                complaints = render(browser, base, out, *render_args)
+            finally:
+                browser.close()
     finally:
         server.shutdown()
+        server.server_close()
     for complaint in complaints:
         print(complaint, file=sys.stderr)
     if complaints:
         return 1
     if out is None:
-        print("rehearsed: the page reported no error")
+        print(f"rehearsed: {pages} reported no error")
     return 0
 
 

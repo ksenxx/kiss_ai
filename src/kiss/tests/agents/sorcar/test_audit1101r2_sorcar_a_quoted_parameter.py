@@ -168,7 +168,9 @@ def _bash_runs(command: str, tmp_path: Path) -> bool:
     """Whether bash runs the ``{m}`` substitution of *command*: it touches a marker."""
     marker = tmp_path / "marker"
     marker.unlink(missing_ok=True)
-    env = {key: value for key, value in os.environ.items() if key not in ("U", "V")}
+    # A minimal environment without ``U`` and ``V``: the test process's
+    # ``BASH_ENV``, exported functions or ``SHELLOPTS`` would change the answer.
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/"), "LC_ALL": "C"}
     subprocess.run(
         ["bash", "-c", command.replace("{m}", f"$(touch {marker})")],
         capture_output=True, check=False, timeout=10, env=env,

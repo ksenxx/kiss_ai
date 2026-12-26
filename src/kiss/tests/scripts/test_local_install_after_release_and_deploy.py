@@ -49,32 +49,10 @@ cache flushed, not a failed deploy) and ``scripts/test_move_home_to_disk.sh``
 ``debian:13`` container; the suite skips itself where docker is unusable).
 """
 
-import os
-import subprocess
-import sys
-from pathlib import Path
-
 from kiss.tests.conftest import posix_only
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
+from kiss.tests.scripts.shell_suite import run_suite
 
 pytestmark = posix_only("runs the bash test suites under scripts/")
-
-
-def run_suite(script_name: str) -> None:
-    """Run one shell test suite from scripts/ and assert it passes fully."""
-    result = subprocess.run(
-        ["bash", str(REPO_ROOT / "scripts" / script_name)],
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-        timeout=600,
-        check=False,
-        env={**os.environ, "KISS_TEST_PYTHON": sys.executable},
-    )
-    assert result.returncode == 0, f"{script_name} failed:\n{result.stdout}\n{result.stderr}"
-    # A suite that needs docker says "SKIP:" and exits 0 where there is none.
-    assert "ALL TESTS PASSED" in result.stdout or result.stdout.startswith("SKIP:"), result.stdout
 
 
 def test_release_runs_local_install_before_finishing() -> None:
@@ -114,4 +92,4 @@ def test_wait_for_public_url_does_not_fail_over_the_remotes_dns_cache() -> None:
 
 def test_move_home_to_disk_bind_mounts_the_home_onto_the_disk() -> None:
     """move-home-to-disk.sh must move a home onto a disk and bring it back at the same path."""
-    run_suite("test_move_home_to_disk.sh")
+    run_suite("test_move_home_to_disk.sh", skippable=True)  # SKIP: where docker is unusable

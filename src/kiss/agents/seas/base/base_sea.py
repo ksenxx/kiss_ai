@@ -5,10 +5,9 @@
 """The classes every Sorcar Extension Agent (SEA) derives from.
 
 A SEA is a Python file ``xxx/xxx_sea.py`` that defines exactly one
-subclass of :class:`BaseSea`.  The subclass overrides the methods it
-needs; every method here passes its input through (the root layer's
-one rule of its own is the ``summary`` cadence, see :class:`BaseSea`),
-so a SEA defines only what it changes::
+subclass of :class:`BaseSea`.  The root layer lets calls run, adding
+progress reminders when needed. A SEA overrides only the methods it
+changes::
 
     from kiss.agents.seas.base.base_sea import WorkerSea
 
@@ -28,7 +27,7 @@ so a SEA defines only what it changes::
 What a SEA *is* is its base class: :class:`BaseSea` is an ordinary
 Sorcar session with the caller's or the user's settings;
 :class:`WorkerSea` a focused tool-bound run on the caller's tree as it
-is (no worktree tools, no classifier, no browser, no memory);
+is (no worktree tools, no app tools, no classifier, no browser, no memory);
 :class:`ChannelSea` a worker that serves an external service (Slack,
 email, cron) from a scratch directory, inherits nothing from the
 calling task and holds a channel workspace (every behaviour is listed
@@ -77,7 +76,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from kiss.agents.seas.base.round_plan import declared_rounds, tool_rounds
 from kiss.core.config import kiss_home
+from kiss.core.context_compaction import _call_slots, _result_texts
 from kiss.core.llm_reply import LLMReply
 from kiss.core.tool_schema import tool_schema
 from kiss.core.tool_verdict import ALLOW, Verdict, allow_with_note, end_run, refuse
@@ -105,13 +106,29 @@ WORKER_DEFAULTS: dict[str, Any] = {
 WORKTREE_TOOL_NAMES: frozenset[str] = frozenset({"create_worktree", "commit_and_merge"})
 """The tools :class:`WorkerSea` drops: a worker edits the caller's tree in place."""
 
+APP_TOOL_NAMES: frozenset[str] = frozenset({"app_tool_search", "app_tool_call"})
+"""The tools that reach every app the user is signed in to (the ``apps`` tool group).
+
+Built by :func:`kiss.agents.third_party_agents.app_tools.make_app_tools`.
+:class:`WorkerSea` drops them: a worker does one bounded job, and a
+channel agent, which may be answering what a third party wrote, works
+on its own service only.
+"""
+
+ROUND_PLAN_NOTE = (
+    "\nFor /eta, start your next tool description or reply with `Rounds left: N.` "
+    "Count unfinished rounds or review cycles, including the current one. "
+    "Use 0 for none, -1 if unknown. Update it as rounds end. No extra turn."
+)
+
 SUMMARY_EVERY_STEPS = 10
 """A run with the ``summary`` tool must call it at every step that is a multiple of this."""
 
 SUMMARY_DUE_NOTE = (
     "\n\nA summary is due (one is owed at every step that is a multiple of {every}): make "
-    "summary(description=...) the first tool call of your next reply, recapping your steps since "
-    "the last summary, and go on with the task in the same reply."
+    "summary(description=..., rounds_left=...) the first tool call of your next reply, recapping "
+    "your steps since the last summary and stating the rounds you still plan, and go on with the "
+    "task in the same reply."
 )
 """Appended to the result of every tool call but ``summary`` and ``finish`` while a summary is due.
 
@@ -130,10 +147,12 @@ def channel_work_dir() -> str:
 
 
 class BaseSea:
-    """The SEA contract and the root layer of every run; each method returns its input unchanged.
+    """The SEA contract and the root layer of every run.
 
-    The one rule the root layer enforces is the ``summary`` cadence: a
-    run whose toolset holds the ``summary`` tool must call it at every
+    A task with the shell tools gets one reminder after its first tool
+    turn if it omitted its round count. This also works without summaries.
+
+    A run with the ``summary`` tool must call it at every
     :data:`SUMMARY_EVERY_STEPS`-th step (the system prompt's "Periodic
     Activity Summaries" rule).  ``tools`` notes whether the tool is
     there, ``llm_response_hook`` reads the step of every reply (the
@@ -152,6 +171,9 @@ class BaseSea:
     A continuation session restarts the footer's count at 1, as it
     restarts the model's context, so the cadence restarts with it.
     """
+
+    _ask_for_rounds = False
+    """Whether to ask for a missing plan once, alongside the first tool result."""
 
     has_summary_tool = False
     """Whether the run's toolset holds the ``summary`` tool (set by ``tools``)."""
@@ -249,7 +271,9 @@ class BaseSea:
         """
         self.step = 0
         self.summary_due = False
-        self.has_summary_tool = any(getattr(t, "__name__", "") == "summary" for t in tools)
+        names = {getattr(t, "__name__", "") for t in tools}
+        self.has_summary_tool = "summary" in names
+        self._ask_for_rounds = "Bash" in names
         return tools
 
     def tool_call_hook(self, name: str, args: dict[str, Any]) -> Verdict:
@@ -285,8 +309,33 @@ class BaseSea:
     def llm_call_hook(self, new_messages: list[Any]) -> list[Any]:
         """Return the messages to send given the *new_messages* of the next LLM call.
 
-        The root layer passes them on unchanged.
+        Ask once for a missing plan on the first tool turn's usage footer.
+        A verdict note would change tool output or be lost on refusal.
         """
+        if not self.step or not self._ask_for_rounds:
+            return new_messages
+        # Only calls run natively during the turn are replayed here rather
+        # than in reply.tool_calls. Check the whole batch before asking.
+        native = _call_slots(new_messages)
+        if native:
+            from kiss.core.models.model import parse_tool_arguments
+
+            for _, name, holder, key in native:
+                if tool_rounds(name, parse_tool_arguments(holder[key])) is not None:
+                    self._ask_for_rounds = False
+                    return new_messages
+        for message in new_messages:
+            # Native results predate this step's usage line. It is on the
+            # existing continuation message, not the result sent mid-turn.
+            if native and message.get("role") == "user" and isinstance(message.get("content"), str):
+                texts = [(message, "content")]
+            else:
+                texts = [part for _, parts in _result_texts(message) for part in parts]
+            for holder, key in texts:
+                self._ask_for_rounds = False
+                if f"\n\nSteps: {self.step}/" in holder[key]:
+                    holder[key] += ROUND_PLAN_NOTE
+                    return new_messages
         return new_messages
 
     def llm_response_hook(self, reply: LLMReply) -> Verdict:
@@ -312,6 +361,12 @@ class BaseSea:
         is a continuation session restarting the count: a debt of the
         previous session, whose context is gone, is dropped with it.
         """
+        # Look at the whole turn: the count may be on a later call in the batch.
+        if self._ask_for_rounds and (
+            declared_rounds(reply.text) is not None
+            or any(tool_rounds(c["name"], c["arguments"]) is not None for c in reply.tool_calls)
+        ):
+            self._ask_for_rounds = False
         if reply.step <= self.step:
             self.summary_due = False
         self.step = reply.step
@@ -343,7 +398,9 @@ class WorkerSea(BaseSea):
     caller's tree as it is: :meth:`tools` drops the ``create_worktree``
     and ``commit_and_merge`` tools, so the run never moves into a git
     worktree of its own (``/merge`` resolves conflicts in the checkout
-    that holds them).
+    that holds them).  It also drops the tools that reach every
+    connected app (:data:`APP_TOOL_NAMES`): a worker works on what it
+    is given, a channel agent on its own service.
     """
 
     def settings(self, settings: dict[str, Any]) -> dict[str, Any]:
@@ -351,10 +408,14 @@ class WorkerSea(BaseSea):
         return settings | WORKER_DEFAULTS
 
     def tools(self, tools: list[Callable[..., Any]]) -> list[Callable[..., Any]]:
-        """Return *tools* without the worktree tools (the worker edits the tree in place)."""
+        """Return *tools* without the worktree tools and the app tools.
+
+        The worker edits the tree in place, and reaches no app but the
+        ones its own SEA adds tools for.
+        """
         return [
             tool for tool in tools
-            if getattr(tool, "__name__", "") not in WORKTREE_TOOL_NAMES
+            if getattr(tool, "__name__", "") not in WORKTREE_TOOL_NAMES | APP_TOOL_NAMES
         ]
 
 

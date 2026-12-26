@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import tempfile
 import time
 from typing import Any
@@ -30,33 +31,37 @@ from unittest import IsolatedAsyncioTestCase
 from websockets.asyncio.client import connect
 
 from kiss.core.user_config import CONFIG_PATH, save_config
-from kiss.server.web_server import _AUTH_FAIL_MAX, RemoteAccessServer
+from kiss.server.web_server import _AUTH_FAIL_MAX, _AUTH_FAIL_WINDOW, RemoteAccessServer
 from kiss.tests.server.conftest import FORWARDED_VISITOR, find_free_port, no_verify_ssl
 
 _PASSWORD = "correct-horse-battery-staple"
 _VISITOR_IP = FORWARDED_VISITOR["X-Forwarded-For"]
 
 
+def _restore_config(original: str | None) -> None:
+    """Put back the config file text *original* (``None``: there was no file)."""
+    if original is not None:
+        CONFIG_PATH.write_text(original)
+    elif CONFIG_PATH.exists():
+        CONFIG_PATH.unlink()
+
+
 class TestLockoutRetryAfter(IsolatedAsyncioTestCase):
     """A locked visitor is told the real time left on its lock."""
 
     async def asyncSetUp(self) -> None:
+        # Each resource gets its cleanup as it is acquired: unittest runs
+        # cleanups even when asyncSetUp fails part-way.
         self._port = find_free_port()
-        self._orig_config: str | None = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        self.addCleanup(_restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None)
         save_config({"remote_password": _PASSWORD})
+        work_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(work_dir.cleanup)
         self._server = RemoteAccessServer(
-            host="127.0.0.1", port=self._port, work_dir=tempfile.mkdtemp(), use_tunnel=False,
+            host="127.0.0.1", port=self._port, work_dir=work_dir.name, use_tunnel=False,
         )
         await self._server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self._server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
+        self.addAsyncCleanup(self._server.stop_async)
 
     async def _auth(self, password: str) -> dict[str, Any]:
         """Open one WSS connection, send one ``auth`` frame, return the first reply."""
@@ -70,10 +75,30 @@ class TestLockoutRetryAfter(IsolatedAsyncioTestCase):
             reply: dict[str, Any] = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
             return reply
 
-    def _age_failures(self, seconds: float) -> None:
-        """Make every logged failure of the visitor *seconds* older."""
-        failures = self._server._auth_failures
-        failures[_VISITOR_IP] = [t - seconds for t in failures[_VISITOR_IP]]
+    def _move_lock_end(self, seconds_from_now: float) -> float:
+        """Shift the visitor's logged failures so its lock ends *seconds_from_now*.
+
+        Returns:
+            The new lock end on the ``time.monotonic()`` clock.
+        """
+        lock_end = time.monotonic() + seconds_from_now
+        failures = self._server._auth_failures[_VISITOR_IP]
+        shift = lock_end - (failures[-_AUTH_FAIL_MAX] + _AUTH_FAIL_WINDOW)
+        self._server._auth_failures[_VISITOR_IP] = [t + shift for t in failures]
+        return lock_end
+
+    async def _assert_locked_until(self, password: str, lock_end: float) -> None:
+        """Assert a login with *password* is refused until monotonic *lock_end*.
+
+        The server rounds the time left up at the moment it checks, which
+        lies between the two timestamps around the login.
+        """
+        earliest = time.monotonic()
+        reply = await self._auth(password)
+        latest = time.monotonic()
+        self.assertEqual(reply.get("type"), "auth_locked")
+        self.assertGreaterEqual(reply["retry_after"], math.ceil(lock_end - latest))
+        self.assertLessEqual(reply["retry_after"], math.ceil(lock_end - earliest))
 
     async def test_retry_after_is_when_the_oldest_failure_leaves_the_window(self) -> None:
         now = time.monotonic()
@@ -82,14 +107,11 @@ class TestLockoutRetryAfter(IsolatedAsyncioTestCase):
         ]
         self.assertEqual(_AUTH_FAIL_MAX, 5)
 
-        locked = await self._auth("wrong-guess")
-        self.assertEqual(locked.get("type"), "auth_locked")
-        retry_after = locked["retry_after"]
-        self.assertIn(retry_after, (20, 21), "the lock ends 60 s after the oldest failure")
+        # The lock ends 60 s after the oldest failure, 20 s from *now*.
+        await self._assert_locked_until("wrong-guess", now + 20.0)
 
-        # Two seconds before retry_after the visitor is still locked out...
-        self._age_failures(retry_after - 2)
-        self.assertEqual((await self._auth(_PASSWORD)).get("type"), "auth_locked")
-        # ...and once retry_after has passed the right password gets in.
-        self._age_failures(2.5)
+        # Shortly before the lock ends the visitor is still locked out...
+        await self._assert_locked_until(_PASSWORD, self._move_lock_end(5.0))
+        # ...and once it has ended the right password gets in.
+        self._move_lock_end(-0.5)
         self.assertEqual((await self._auth(_PASSWORD)).get("type"), "auth_ok")

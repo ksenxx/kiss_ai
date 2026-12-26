@@ -15,8 +15,9 @@ Driven through ``plan_run_agent`` as ``run_agent`` / ``run_parallel`` drive it.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -31,47 +32,71 @@ from kiss.agents.sorcar.agent_dispatch import (
     sandbox_of,
     slash_task_conflict,
 )
+from kiss.agents.sorcar.docker_manager import DockerManager
+from kiss.agents.sorcar.exec_bridge import ExecBridge
+from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
 
 
-class _Caller:
-    """A calling agent as ``plan_run_agent`` and ``inherit_from_parent`` see it."""
+@pytest.fixture(autouse=True)
+def _unpinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every case starts without the launching daemon's model pin; pinned cases set it."""
+    monkeypatch.delenv(PIN_TASK_MODEL_ENV, raising=False)
 
-    model_name = "trial-model"
-    work_dir = ""
+
+def _caller(docker_manager: Any = None) -> SorcarAgent:
+    """A real Sorcar agent, never run, as ``plan_run_agent`` and ``inherit_from_parent`` see it.
+
+    Never run, it has no budget yet: its sub-tasks get the default one.
+    """
+    agent = SorcarAgent("trial-caller")
+    agent.model_name = "trial-model"
     # The caller's task asks for sub-agents, so a child on its own model
     # family passes ``fanout_guard.same_model_conflict`` (the confinement
     # checks under test come first anyway).
-    task_description = "probe the sandbox with sub-agents"
-
-    def __init__(self, docker_manager: object = None) -> None:
-        self.docker_manager = docker_manager
-
-    def _subagent_budget_share(self, siblings: int = 1) -> float:
-        return 1.0
-
-    def isolated_repos(self) -> dict[str, str]:
-        return {}
+    agent.task_description = "probe the sandbox with sub-agents"
+    agent.docker_manager = docker_manager
+    return agent
 
 
-def _bridged() -> _Caller:
-    """A caller whose tools run on a remote environment through an exec bridge."""
-    return _Caller(SimpleNamespace(url="http://127.0.0.1:33255"))
+def _bridged() -> SorcarAgent:
+    """A caller whose tools run on a remote environment through an exec bridge.
+
+    The bridge is never connected: planning reads only its URL.
+    """
+    return _caller(ExecBridge("exec:http://127.0.0.1:33255"))
 
 
-def _contained() -> _Caller:
-    """A caller whose tools run in a Docker container."""
-    return _Caller(SimpleNamespace(container=SimpleNamespace(id="c0ffee")))
+@pytest.fixture(scope="module")
+def container_manager() -> Iterator[DockerManager]:
+    """A started container; the container cases are skipped without a Docker daemon."""
+    if not is_docker_available():
+        pytest.skip("Docker daemon is not running")
+    with DockerManager(IMAGE) as manager:
+        yield manager
 
 
-def test_sandbox_of_names_the_container_or_bridge() -> None:
+@pytest.fixture(params=["bridge", "container"])
+def sandboxed(request: pytest.FixtureRequest) -> SorcarAgent:
+    """A caller in an exec bridge, then one in a real container."""
+    if request.param == "bridge":
+        return _bridged()
+    return _caller(request.getfixturevalue("container_manager"))
+
+
+def test_sandbox_of_names_the_bridge_and_no_host_sandbox() -> None:
     assert sandbox_of(_bridged()) == "exec bridge http://127.0.0.1:33255"
-    assert sandbox_of(_contained()) == "container c0ffee"
-    assert sandbox_of(_Caller()) == "" and sandbox_of(None) == ""
+    assert sandbox_of(_caller()) == "" and sandbox_of(None) == ""
+
+
+def test_sandbox_of_names_a_started_container(container_manager: DockerManager) -> None:
+    assert container_manager.container is not None
+    expected = f"container {container_manager.container.id}"
+    assert sandbox_of(_caller(container_manager)) == expected
     # a manager without a started container (an image not yet attached) is no sandbox
-    assert sandbox_of(_Caller(SimpleNamespace(container=None))) == ""
+    assert sandbox_of(_caller(DockerManager(IMAGE))) == ""
 
 
-@pytest.mark.parametrize("caller", [_bridged(), _contained()], ids=["bridge", "container"])
 @pytest.mark.parametrize(("agent", "task", "options", "reason"), [
     ("", "probe the host", '{"inherit": false}',
      "options['inherit'] = false would run it on the host"),
@@ -89,11 +114,11 @@ def test_sandbox_of_names_the_container_or_bridge() -> None:
      "options['use_memory'] = true would read and write the host's memory"),
 ])
 def test_sandboxed_caller_may_not_send_a_sub_task_elsewhere(
-    tmp_path: Path, caller: _Caller, agent: str, task: str, options: str, reason: str,
+    tmp_path: Path, sandboxed: SorcarAgent, agent: str, task: str, options: str, reason: str,
 ) -> None:
-    plan = plan_run_agent(str(tmp_path), task, agent, options=options, parent_agent=caller)
+    plan = plan_run_agent(str(tmp_path), task, agent, options=options, parent_agent=sandboxed)
     assert isinstance(plan, str), plan
-    assert plan.startswith("Error: ") and sandbox_of(caller) in plan and reason in plan
+    assert plan.startswith("Error: ") and sandbox_of(sandboxed) in plan and reason in plan
     assert "its sub-tasks must run there too" in plan
 
 
@@ -119,14 +144,13 @@ def test_slash_task_rule_applies_to_every_task_of_run_parallel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``run_parallel`` plans once and reuses the plan: a later slash task is refused up front."""
-    monkeypatch.delenv(PIN_TASK_MODEL_ENV, raising=False)
     # a slash that is no registered command is plain text (a path, a fraction)
     assert slash_task_conflict(_bridged(), "/usr/bin/env is where?") == ""
-    assert slash_task_conflict(_Caller(), "/sh echo hi") == ""  # host caller, no pin
+    assert slash_task_conflict(_caller(), "/sh echo hi") == ""  # host caller, no pin
     assert slash_task_conflict(None, "/sh echo hi") == ""
     assert "slash command /sh" in slash_task_conflict(_bridged(), "/sh echo hi")
     monkeypatch.setenv(PIN_TASK_MODEL_ENV, "1")
-    assert "pins every task" in slash_task_conflict(_Caller(), "/sh echo hi")
+    assert "pins every task" in slash_task_conflict(_caller(), "/sh echo hi")
     monkeypatch.delenv(PIN_TASK_MODEL_ENV)
     # nothing is started: the error comes back alone, before the first task is planned
     result = run_agents_parallel(str(tmp_path), ["ordinary task", "/sh cat /etc/hostname"],
@@ -135,35 +159,37 @@ def test_slash_task_rule_applies_to_every_task_of_run_parallel(
     assert "slash command /sh" in result and "ordinary" not in result
     monkeypatch.setenv(PIN_TASK_MODEL_ENV, "1")
     result = run_agents_parallel(str(tmp_path), ["ordinary task", "/sh echo hi"],
-                                 parent_agent=_Caller())
+                                 parent_agent=_caller())
     assert result.startswith("Error: this daemon pins every task to its model, trial-model")
 
 
-def test_plain_inheriting_sub_task_shares_the_sandbox(tmp_path: Path) -> None:
+def test_plain_inheriting_sub_task_shares_the_sandbox(
+    tmp_path: Path, sandboxed: SorcarAgent,
+) -> None:
     """The one allowed shape: the plain sub-agent, inheriting; it attaches to the same sandbox."""
-    for caller, expected in ((_bridged(), "exec:http://127.0.0.1:33255"),
-                             (_contained(), "container:c0ffee")):
-        plan = plan_run_agent(str(tmp_path), "run the tests", "", tool_profile="shell",
-                              options='{"inherit": true, "use_memory": false}',
-                              parent_agent=caller, siblings=2)
-        assert isinstance(plan, dict), plan
-        assert plan["inherit"] is True and plan["sea_path"] == DEFAULT_AGENT_PATH
-        inherited = agent_dispatch.inherit_from_parent(
-            caller, plan["model_name"], plan["budget"], plan["options"],
-            script_picks_model=False, siblings=2,
-        )
-        assert inherited.docker_image.startswith(expected.split(":")[0] + ":")
-        assert inherited.docker_image == expected
-        assert inherited.model_name == "trial-model"
+    plan = plan_run_agent(str(tmp_path), "run the tests", "", tool_profile="shell",
+                          options='{"inherit": true, "use_memory": false}',
+                          parent_agent=sandboxed, siblings=2)
+    assert isinstance(plan, dict), plan
+    assert plan["inherit"] is True and plan["sea_path"] == DEFAULT_AGENT_PATH
+    inherited = agent_dispatch.inherit_from_parent(
+        sandboxed, plan["model_name"], plan["budget"], plan["options"],
+        script_picks_model=False, siblings=2,
+    )
+    manager = sandboxed.docker_manager
+    expected = ("exec:http://127.0.0.1:33255" if isinstance(manager, ExecBridge)
+                else f"container:{manager.container.id}")
+    assert inherited.docker_image == expected
+    assert inherited.model_name == "trial-model"
 
 
 def test_a_host_caller_keeps_every_option(tmp_path: Path) -> None:
     """Without a sandbox nothing changes: ``inherit: false`` and a command SEA still plan."""
     plan = plan_run_agent(str(tmp_path), "probe", "", options='{"inherit": false}',
-                          parent_agent=_Caller())
+                          parent_agent=_caller())
     assert isinstance(plan, dict) and plan["inherit"] is False
     plan = plan_run_agent(str(tmp_path), "echo hi", "sh", tool_profile="bash",
-                          parent_agent=_Caller())
+                          parent_agent=_caller())
     assert isinstance(plan, dict) and plan["sea_path"] != DEFAULT_AGENT_PATH
 
 
@@ -191,7 +217,7 @@ def test_pinning_daemon_refuses_another_model_or_model_config(
                           options='{"inherit": false}', parent_agent=caller)
     assert isinstance(plan, str) and "inherit" in plan and "pins" not in plan
     # a slash command's SEA may pick its own model: refused under the pin for a host caller too
-    plan = plan_run_agent(str(tmp_path), "/sh echo hi", "", parent_agent=_Caller())
+    plan = plan_run_agent(str(tmp_path), "/sh echo hi", "", parent_agent=_caller())
     assert isinstance(plan, str) and "slash command /sh" in plan and "pins" in plan
 
 
@@ -202,7 +228,7 @@ def test_pinning_daemon_refuses_a_sub_task_that_does_not_inherit(
     caller's model nor its model configuration, so under the pin it ran on the daemon's
     defaults, the caller's own model named or not; so did a channel, which never inherits."""
     monkeypatch.setenv(PIN_TASK_MODEL_ENV, "1")
-    caller = _Caller()
+    caller = _caller()
     for model in ("", "trial-model"):
         plan = plan_run_agent(str(tmp_path), "review this", "", model=model,
                               options='{"inherit": false}', parent_agent=caller)
@@ -234,7 +260,6 @@ def test_pinning_daemon_refuses_a_sub_task_that_does_not_inherit(
 def test_without_the_pin_another_model_is_allowed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv(PIN_TASK_MODEL_ENV, raising=False)
     plan = plan_run_agent(str(tmp_path), "review this", "", model="other-model",
                           parent_agent=_bridged())
     assert isinstance(plan, dict) and plan["model_name"] == "other-model"

@@ -94,7 +94,8 @@ def tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> UsefulTools:
     return tools
 
 
-def _redirected_append(tools: UsefulTools, command: str) -> ToolRedirect:
+def redirected_append(tools: UsefulTools, command: str) -> ToolRedirect:
+    """The redirect *tools*' Bash answers the append *command* with (it runs nothing)."""
     with pytest.raises(ToolRedirect) as raised:
         tools.Bash(command, "append", timeout_seconds=5)
     return raised.value
@@ -107,7 +108,7 @@ def test_an_append_landing_as_the_write_opens_the_file_is_kept(
     log = tmp_path / "log.txt"
     log.write_text("initial\n")
     tools.Read(str(log))
-    redirect = _redirected_append(tools, "cat >> log.txt <<'EOF'\nrequested\nEOF")
+    redirect = redirected_append(tools, "cat >> log.txt <<'EOF'\nrequested\nEOF")
     assert redirect.arguments == {"file_path": str(log), "content": "initial\nrequested\n"}
 
     def append_concurrently() -> None:
@@ -134,7 +135,7 @@ def test_an_append_into_a_file_removed_meanwhile_recreates_it_with_the_body(
     log = tmp_path / "log.txt"
     log.write_text("initial\n")
     tools.Read(str(log))
-    redirect = _redirected_append(tools, "cat >> log.txt <<'EOF'\nrequested\nEOF")
+    redirect = redirected_append(tools, "cat >> log.txt <<'EOF'\nrequested\nEOF")
     log.unlink()
     assert tools.Write(**redirect.arguments) == f"Successfully wrote 18 characters to {log}"
     assert log.read_text() == "requested\n"
@@ -162,7 +163,7 @@ def test_an_append_into_a_file_gone_since_the_check_keeps_what_another_writer_cr
         log.unlink()
 
     with AppendWhen(enters_write_instead, remove_now) as removed:
-        redirect = _redirected_append(tools, "cat >> log.txt <<'EOF'\nrequested\nEOF")
+        redirect = redirected_append(tools, "cat >> log.txt <<'EOF'\nrequested\nEOF")
     assert removed.made == 1, "the file was not removed between the check and the reread"
     assert redirect.arguments == {"file_path": str(log), "content": "requested\n"}
     # Another writer creates the file while the Write is being decided.

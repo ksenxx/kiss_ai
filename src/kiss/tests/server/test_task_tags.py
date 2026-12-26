@@ -22,12 +22,14 @@ an edit through two real browsers, from the click to the database.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -38,11 +40,12 @@ import pytest
 from playwright.sync_api import Page, expect, sync_playwright
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files, history_archive
 from kiss.agents.sorcar.task_metadata import ALL_TAGS
 from kiss.scripts import backfill_task_metadata as backfill
 from kiss.server import commands
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
+from kiss.tests.conftest import in_call, wait_for
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.server.conftest import (
     make_capturing_server,
@@ -125,6 +128,45 @@ class TestTaskTagsOfARow:
             for task_id, _tags, why in refusals
         ]
         assert _stored(self.paper) == ["work", "paper"]
+
+    def test_two_edits_made_on_the_same_tags_do_not_undo_each_other(self) -> None:
+        """Two windows show ``[work, paper]``: one removes paper, then the other adds coding.
+
+        The second edit was made on tags the row no longer holds: storing
+        it would bring paper back.  It is refused with the tags stored.
+        """
+        server, events = make_capturing_server()
+        shown = ["work", "paper"]
+        for conn, tags in (("c1", ["work"]), ("c2", [*shown, "coding"])):
+            server._handle_command({
+                "type": "setTaskTags", "taskId": self.paper, "tags": tags,
+                "expectedTags": shown, "connId": conn,
+            })
+        assert _stored(self.paper) == ["work"]
+        assert events[-1] == _tags_event(
+            self.paper, ["work"], error=commands._TAGS_CHANGED_MEANWHILE, connId="c2",
+        )
+        # Made on the tags stored, an edit goes through; one naming none
+        # (an older page's) writes whatever the row holds.
+        assert th._set_task_tags(self.paper, ["work", "coding"], set(), ["work"]) is True
+        assert th._set_task_tags(self.paper, ["review"], set()) is True
+        assert _stored(self.paper) == ["review"]
+        # A malformed base is refused, not dropped: dropped, the edit
+        # would be stored over whatever the row holds.
+        events.clear()
+        bases: list[Any] = ["review", ["review", 7], ["work,paper"]]
+        for base in bases:
+            server._handle_command({
+                "type": "setTaskTags", "taskId": self.paper, "tags": ["coding"],
+                "expectedTags": base, "connId": "c1",
+            })
+        assert events == [
+            _tags_event(
+                self.paper, ["review"], error="The tags shown are not a task's tags.",
+                connId="c1",
+            )
+        ] * len(bases)
+        assert _stored(self.paper) == ["review"]
 
     def test_a_history_that_cannot_be_opened_is_answered_with_the_failure(self) -> None:
         """A directory stands where ``history.db`` was: both commands are still answered.
@@ -227,6 +269,25 @@ class TestTaskTagsOfARow:
         assert _stored(edited) == ["review"]
         assert th._load_task_tags(derived, set()) == (tags, True)
 
+    def test_a_refresh_derives_the_tags_of_an_archived_chat_where_it_is(
+        self, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The archive is tagged in place, like the database it is of: nothing comes back for it."""
+        # Last used 45 days ago, with the tags of a release whose classifier knew fewer of them.
+        th._get_db().execute(
+            "UPDATE task_history SET timestamp = ?, tags = 'paper' WHERE id = ?",
+            (time.time() - 45 * 86_400, self.paper),
+        )
+        assert history_archive.run().tasks == 1
+        archive = db_files.archive_db_path(th._DB_PATH)
+
+        assert backfill.main(["--db", str(th._DB_PATH), "--refresh"]) == 0
+        assert f"{archive}: tagged 1 tasks" in capsys.readouterr().out
+        by_id = "SELECT tags FROM task_history WHERE id = ?"
+        with contextlib.closing(sqlite3.connect(archive)) as conn:
+            assert conn.execute(by_id, (self.paper,)).fetchone() == ("work,paper",)
+        assert th._get_db().execute(by_id, (self.paper,)).fetchone() is None
+
     @pytest.mark.parametrize("edit", [False, True], ids=["read", "edit"])
     @pytest.mark.parametrize("replaces", [False, True], ids=["no row", "a dead daemon's row"])
     def test_a_task_starting_past_the_liveness_probe_is_not_the_row_probed(
@@ -235,8 +296,9 @@ class TestTaskTagsOfARow:
         """The probe holds no lock: a task can start on the id before the statement it guards.
 
         The task's row was not there to probe, or replaces one a dead daemon
-        left, and a backfill tags it at once.  The probe's "not alive" is
-        not about this row: its task runs, so its tags are read-only.
+        left, and has tags at once (a backfill of an earlier release tagged
+        the row of a running task).  The probe's "not alive" is not about
+        this row: its task runs, so its tags are read-only.
         """
         server, events = make_capturing_server()
         task_id, pending = uuid.uuid4().hex, [True]
@@ -255,7 +317,9 @@ class TestTaskTagsOfARow:
                 pending.clear()
                 th._delete_task(task_id)
                 th._add_task("Write the paper introduction", task_id=task_id)
-                assert backfill.main(["--db", str(th._DB_PATH)]) == 0
+                th._get_db().execute(
+                    "UPDATE task_history SET tags = 'work,paper,failed' WHERE id = ?", (task_id,),
+                )
             return False
 
         command = {"type": "setTaskTags", "tags": ["review"]} if edit else {"type": "getTaskTags"}
@@ -265,6 +329,18 @@ class TestTaskTagsOfARow:
         tags, refusal = ["work", "paper", "failed"], {"error": NO_TAGS} if edit else {}
         assert events == [_tags_event(task_id, tags, editable=False, connId="c1", **refusal)]
         assert _stored(task_id) == tags
+
+
+def _two_tag_handlers() -> bool:
+    """Whether two threads are inside a ``getTaskTags`` or ``setTaskTags`` command."""
+    handlers = ("_cmd_get_task_tags", "_cmd_set_task_tags")
+    inside = [t for t in threading.enumerate() if any(in_call(t, name) for name in handlers)]
+    return len(inside) == 2
+
+
+def _tags_sent(frames: list[dict[str, Any]]) -> list[list[str]]:
+    """The tags of each ``taskTags`` among *frames*, in order."""
+    return [frame["tags"] for frame in frames if frame["type"] == "taskTags"]
 
 
 class TestTaskTagsOnTheWire(IsolatedAsyncioTestCase):
@@ -279,8 +355,9 @@ class TestTaskTagsOnTheWire(IsolatedAsyncioTestCase):
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
+        # Port 0: the listener takes the port the kernel gives it.
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(certfile),
+            host="127.0.0.1", port=0, certfile=str(certfile),
             keyfile=str(keyfile), url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
@@ -386,25 +463,33 @@ class TestTaskTagsOnTheWire(IsolatedAsyncioTestCase):
         printer sent its connection, in that order.
         """
         edit = {"type": "setTaskTags", "taskId": self.paper, "tags": ["review"]}
-        for first in ({"type": "getTaskTags"}, {"type": "setTaskTags", "tags": ["coding"]}):
+        get = {"type": "getTaskTags"}
+        for first in (get, {"type": "setTaskTags", "tags": ["coding"]}):
             with self.subTest(first=first["type"]):
+                # What each page is sent, in order: the first command's
+                # publication (a read's answer is its sender's alone), then the edit's.
+                first_tags = _stored(self.paper) if first is get else first["tags"]
+                expected_one = [["review"]] if first is get else [first_tags, ["review"]]
                 with Pause(commands._task_tags_event.__code__, bool) as held:
                     await self._write(0, {**first, "taskId": self.paper})
                     self.assertTrue(await asyncio.to_thread(held.paused.wait, 20.0))
-                    # Half a second to overtake the held answer: an edit
-                    # that has to wait for it is still waiting then.
-                    await self._write(1, edit, {"type": "ping"})
-                    await asyncio.sleep(0.5)
-                # The other page's pong follows its edit's events to every page.
-                await self._until_pong(1)
-                sent = [f["tags"] for f in await self._sent_to(0) if f["type"] == "taskTags"]
-                self.assertEqual(sent[-1], _stored(self.paper))
+                    await self._write(1, edit)
+                    # The edit is inside its handler while the first is held
+                    # there: it competes for the publication, not after it.
+                    self.assertTrue(
+                        await asyncio.to_thread(wait_for, _two_tag_handlers, 20.0),
+                        "the edit never reached its handler while the first was held",
+                    )
+                self.assertEqual(_tags_sent(await self._sent_to(1)), expected_one)
+                self.assertEqual(_tags_sent(await self._sent_to(0)), [first_tags, ["review"]])
                 self.assertEqual(_stored(self.paper), ["review"])
 
     async def test_a_task_tagged_while_it_runs_is_read_only_until_it_ends(self) -> None:
-        """Tags do not say a task is over: a metadata backfill tags the row of a running one too."""
+        """Tags do not say a task is over: an earlier release's backfill tagged a running one."""
         running, _ = th._add_task("Still running, no tags yet")
-        self.assertEqual(backfill.main(["--db", str(th._DB_PATH)]), 0)
+        th._get_db().execute(
+            "UPDATE task_history SET tags = 'work,failed' WHERE id = ?", (running,),
+        )
         shown = _tags_event(running, ["work", "failed"], editable=False)
         get = {"type": "getTaskTags", "taskId": running}
         self.assertEqual(await self._sent_to(0, get), [shown])
@@ -435,8 +520,9 @@ def _wait_for_tags(pages: list[Page], tags: list[str]) -> None:
 
 def test_an_edit_in_one_browser_shows_in_the_other_and_in_the_chats_list() -> None:
     """Two real pages on one real daemon, both showing the same finished task."""
-    harness = _ServerHarness()
-    try:
+    with contextlib.ExitStack() as stack:
+        harness = _ServerHarness()
+        stack.callback(harness.stop)
         chat, prompt = "chat-task-tags", "Write the paper introduction"
         task_id = _finished(prompt, chat, {"work_dir": str(harness.work_dir)})
         assert th._set_task_tags(task_id, ["work", "testing", "paper"], set())
@@ -450,42 +536,40 @@ def test_an_edit_in_one_browser_shows_in_the_other_and_in_the_chats_list() -> No
             th._queue_chat_event(event, task_id=task_id)
         th._flush_chat_events()
         group = f'#history-list .history-chat-group[data-chat-id="{chat}"]'
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(args=["--ignore-certificate-errors"])
-            pages: list[Page] = []
-            errors: list[str] = []
-            for _ in range(2):
-                _context, page, _sent = _open_page(browser, harness)
-                page.set_viewport_size({"width": 1400, "height": 900})
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                # The chat's task sits folded under its header, the Task Info list under the
-                # line of that name in the task's transcript, which is on screen once the
-                # task's result is.
-                page.locator(f"{group} .history-chat-header > .history-chat-collapse").click()
-                page.locator(f"{group} .sidebar-item").click()
-                expect(page.locator("#output .rc-body")).to_have_text("done", timeout=30000)
-                page.locator("#task-info > .tc-h").click()
-                pages.append(page)
-            one, two = pages
-            _wait_for_tags(pages, ["work", "testing", "paper"])
-
-            one.locator("#meta-tags .meta-tag-remove").first.click()
-            _wait_for_tags(pages, ["testing", "paper"])
-            assert _stored(task_id) == ["testing", "paper"]
-
-            two.select_option("#meta-tags .meta-tag-add", "review")
-            _wait_for_tags(pages, ["testing", "review", "paper"])
-            assert _stored(task_id) == ["testing", "review", "paper"]
-            # The task's Chats row, which the Tag filter reads, follows on the other page too.
-            expect(one.locator(f"{group} .sidebar-item")).to_have_attribute(
-                "data-tags", "testing,review,paper", timeout=30000,
-            )
-            assert errors == []
-            # Each page asked for its Connectors subpanel on connecting, and the daemon
+        playwright = stack.enter_context(sync_playwright())
+        browser = playwright.chromium.launch(args=["--ignore-certificate-errors"])
+        stack.callback(browser.close)
+        pages: list[Page] = []
+        errors: list[str] = []
+        for _ in range(2):
+            _context, page, _sent = _open_page(browser, harness)
+            # Each page asks for its Connectors subpanel on connecting, and the daemon
             # answers once its probe of the apps, a subprocess, has ended: a daemon
-            # stopped before that leaves the probe running.
-            for page in pages:
-                page.wait_for_function(_APPS_ANSWERED_JS, timeout=60000)
-            browser.close()
-    finally:
-        harness.stop()
+            # stopped before that leaves the probe running.  The wait runs before the
+            # browser closes and the daemon stops, whether or not the test failed.
+            stack.callback(page.wait_for_function, _APPS_ANSWERED_JS, timeout=60000)
+            page.set_viewport_size({"width": 1400, "height": 900})
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            # The chat's task sits folded under its header, the Task Info list under the
+            # line of that name in the task's transcript, which is on screen once the
+            # task's result is.
+            page.locator(f"{group} .history-chat-header > .history-chat-collapse").click()
+            page.locator(f"{group} .sidebar-item").click()
+            expect(page.locator("#output .rc-body")).to_have_text("done", timeout=30000)
+            page.locator("#task-info > .tc-h").click()
+            pages.append(page)
+        one, two = pages
+        _wait_for_tags(pages, ["work", "testing", "paper"])
+
+        one.locator("#meta-tags .meta-tag-remove").first.click()
+        _wait_for_tags(pages, ["testing", "paper"])
+        assert _stored(task_id) == ["testing", "paper"]
+
+        two.select_option("#meta-tags .meta-tag-add", "review")
+        _wait_for_tags(pages, ["testing", "review", "paper"])
+        assert _stored(task_id) == ["testing", "review", "paper"]
+        # The task's Chats row, which the Tag filter reads, follows on the other page too.
+        expect(one.locator(f"{group} .sidebar-item")).to_have_attribute(
+            "data-tags", "testing,review,paper", timeout=30000,
+        )
+        assert errors == []

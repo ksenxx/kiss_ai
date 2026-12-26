@@ -35,18 +35,22 @@ check-to-use window is actually hit.)
 
 from __future__ import annotations
 
-import dataclasses
-import os
+import json
 import sys
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 import kiss.agents.sorcar.mcp_servers as mcp_servers_module
-from kiss.agents.sorcar.mcp_servers import MCPManager, MCPServerConfig
+from kiss.agents.sorcar.mcp_servers import (
+    MCPManager,
+    MCPServerConfig,
+    claude_project_mcp_config_path,
+    load_mcp_servers,
+    project_mcp_config_path,
+)
 from kiss.agents.sorcar.useful_tools import UsefulTools
 
 _SERVER_SCRIPT = '''
@@ -100,39 +104,6 @@ def _stdio_config(
     )
 
 
-@pytest.fixture
-def real_stdin(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> Iterator[None]:
-    """Give ``sys.stdin`` (and the MCP errlog) a real file descriptor.
-
-    The MCP stdio transport passes ``sys.stderr`` as the spawned
-    server's stderr and calls ``.fileno()`` on it; under pytest the std
-    streams are capture objects without a real descriptor, so the
-    transport cannot start.  Point stdin at ``os.devnull`` and the
-    transport's bound ``errlog`` default at a plain file (same
-    technique as ``test_sorcar_mcp.py`` and
-    ``test_fixer5_mcp_web_bugs.py``).
-    """
-    # ``os.devnull`` has a real descriptor on every platform (Windows has
-    # no pty) and nothing reads stdin while the client talks to the child.
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-
-    from mcp.client.stdio import stdio_client
-
-    wrapped = stdio_client.__wrapped__  # type: ignore[attr-defined]
-    monkeypatch.setattr(wrapped, "__defaults__", (errlog,))
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
-
-
-
 def test_source_change_reuses_live_connection(
     tmp_path: Path, real_stdin: None,
 ) -> None:
@@ -143,15 +114,22 @@ def test_source_change_reuses_live_connection(
     moved (e.g. from ``.mcp.json`` to ``.kiss/mcp.json``) compared
     unequal and the healthy connection was torn down and re-established.
     """
+    script = _stdio_config(tmp_path)
+    entry = {"mcpServers": {"testsrv": {"command": script.command, "args": list(script.args)}}}
+    claude_file = claude_project_mcp_config_path(str(tmp_path))
+    claude_file.write_text(json.dumps(entry), encoding="utf-8")
+    cfg = load_mcp_servers(str(tmp_path))["testsrv"]
+    claude_file.unlink()
+    native_file = project_mcp_config_path(str(tmp_path))
+    native_file.parent.mkdir()
+    native_file.write_text(json.dumps(entry), encoding="utf-8")
+    moved = load_mcp_servers(str(tmp_path))["testsrv"]
+    assert moved == cfg
     manager = MCPManager()
     try:
-        cfg = _stdio_config(tmp_path)
         conn1 = manager.connect(cfg)
         assert conn1.error == ""
         assert conn1.session is not None
-
-        moved = dataclasses.replace(cfg)
-        assert moved == cfg and moved is not cfg
         conn2 = manager.connect(moved)
         assert conn2 is conn1, "healthy connection was torn down on a source change"
         assert manager.call_tool("testsrv", "add", {"a": 2, "b": 3}) == "5"
@@ -183,17 +161,17 @@ def test_call_tool_session_nulled_between_check_and_use(
         assert conn.error == ""
         assert conn.session is not None
         real_session = conn.session
-        stop_flipping = threading.Event()
+        stop = threading.Event()
         escaped: list[BaseException] = []
 
         def flipper() -> None:
-            while not stop_flipping.is_set():
+            while not stop.is_set():
                 conn.session = None
                 conn.session = real_session
 
         def caller() -> None:
             deadline = time.monotonic() + 25
-            while time.monotonic() < deadline and not escaped:
+            while time.monotonic() < deadline and not stop.is_set() and not escaped:
                 try:
                     result = manager.call_tool("testsrv", "add", {"a": 1, "b": 2})
                 except BaseException as exc:  # noqa: BLE001 - recorded for assertion
@@ -203,26 +181,24 @@ def test_call_tool_session_nulled_between_check_and_use(
                     escaped.append(TypeError(f"non-string result: {result!r}"))
                     return
 
+        flip_threads = [threading.Thread(target=flipper, daemon=True) for _ in range(3)]
+        call_threads = [threading.Thread(target=caller, daemon=True) for _ in range(4)]
+        started: list[threading.Thread] = []
         old_interval = sys.getswitchinterval()
-        flip_threads = [
-            threading.Thread(target=flipper, daemon=True) for _ in range(3)
-        ]
-        call_threads = [
-            threading.Thread(target=caller, daemon=True) for _ in range(4)
-        ]
-        sys.setswitchinterval(1e-6)
-        for thread in flip_threads + call_threads:
-            thread.start()
         try:
+            sys.setswitchinterval(1e-6)
+            for thread in flip_threads + call_threads:
+                thread.start()
+                started.append(thread)
             for thread in call_threads:
                 thread.join(timeout=60)
-                assert not thread.is_alive()
         finally:
             sys.setswitchinterval(old_interval)
-            stop_flipping.set()
-            for thread in flip_threads:
+            stop.set()
+            for thread in started:
                 thread.join(timeout=10)
             conn.session = real_session
+        assert not [t for t in started if t.is_alive()], "a worker thread never ended"
         assert not escaped, f"call_tool leaked an exception: {escaped[0]!r}"
     finally:
         manager.shutdown()
@@ -252,22 +228,19 @@ def test_connect_timeout_straggler_is_torn_down_not_poisoned(
         conn = manager.connect(cfg)
         assert time.monotonic() - start < 5.5
         assert conn.error == "connection timed out"
+        key = mcp_servers_module._connection_key(cfg)
+        with manager._lock:
+            assert key not in manager._connections, "timed-out record left in the pool"
 
-        assert conn.ready.wait(60), "connection attempt never concluded"
-        time.sleep(0.5)
-
-        record = manager._connections.get(cfg.name)
-        assert record is None or not (
-            record.session is not None and record.error
-        ), "poisoned record: live session marked failed"
-
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 60
         while not conn.task.done():
             assert time.monotonic() < deadline, (
                 "timed-out connection's task leaked (never unwound)"
             )
             time.sleep(0.1)
         assert conn.session is None
+        with manager._lock:
+            assert key not in manager._connections, "late handshake re-published the record"
 
         monkeypatch.setattr(mcp_servers_module, "CONNECT_TIMEOUT", 45.0)
         fresh = manager.connect(cfg)

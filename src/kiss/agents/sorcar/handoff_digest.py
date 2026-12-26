@@ -50,8 +50,6 @@ SUMMARY_CHARS = 1500
 """Characters kept of a ``summary`` text older than the ones :data:`SUMMARIES_CHARS` keeps whole."""
 SUMMARIES_CHARS = 40_000
 """Characters of ``summary`` texts kept whole, counted from the newest one back."""
-ARG_CHARS = 120
-"""Characters of an argument kept in the title of a call."""
 HANDOFF_ARG_CHARS = 400
 """Characters of an argument kept in the call lists of a hand-off: a command to run again."""
 STEP_WORDS_CHARS = 400
@@ -65,7 +63,7 @@ STEP_RESULT_TAIL = 1000
 
 A test run, a build and a failing command state their verdict last.
 Written from the first :data:`RESULT_CHARS` characters of each result
-and :data:`ARG_CHARS` of each argument, the small model's summaries of
+and the first 120 characters of each argument, the small model's summaries of
 nine runs of the shared bench (2026-12-19) conveyed 42% of the key
 facts of their steps and the task model's own summaries 85% (one blind
 judge, the same 27 comparisons); from these clips and the prompt of
@@ -371,7 +369,7 @@ def describe_written_files(paths: Collection[Path]) -> list[str]:
     return lines
 
 
-def _call_title(call: ToolCall, arg_chars: int = ARG_CHARS) -> str:
+def _call_title(call: ToolCall, arg_chars: int) -> str:
     """Return ``name(arg, ...)`` on one line, each argument cut to *arg_chars* characters."""
     parts = []
     for key, value in call.args.items():

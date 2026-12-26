@@ -393,6 +393,7 @@ def test_a_task_whose_questions_cannot_be_written_or_judged_is_asked_again(
     attempts: list[tuple[bytes, list[bytes]]] = [
         (questions("not a question"), []),  # a list, but of no question: not the answer []
         (questions(*UNGROUNDED), []),  # questions, but none quotes the report
+        (questions(dict(Q_PORT, fact="port \ud800")), []),  # a fact that is no UTF-8
         (questions(Q_PORT), [unusable]),  # no list from the check against the report
         (questions(Q_PORT, Q_BACKUPS), [stated(1)]),  # no verdict on the second question
         (questions(Q_PORT, Q_BACKUPS), [unsure]),  # nor is one beside a word that is none
@@ -414,6 +415,13 @@ def test_a_task_whose_questions_cannot_be_written_or_judged_is_asked_again(
     assert "questions: 1; hits: 1;" in report
     assert [r["outcome"] for r in log_records(memory_root)] == ["hit"]
     assert MemoryDir(memory_root).page_names() == ["pg-ports"]
+    # A fact is limited in bytes, so five of them fit the embedded 8192 bytes of their page
+    # in any script: 250 CJK characters (750 bytes) are too long, 600 ASCII ones are not;
+    # a lone surrogate is no UTF-8 at all, so its question is dropped, not a crash.
+    cjk, ascii_fact = dict(Q_PORT, fact="東京" * 125), dict(Q_PORT, fact="p" * 600)
+    broken = dict(Q_PORT, fact="port \ud800")
+    kept = memory_quiz_sea.grounded([cjk, broken, ascii_fact], REPORT)
+    assert [question["fact"] for question in kept] == [ascii_fact["fact"]]
 
 
 def test_a_task_whose_log_lines_were_cut_short_is_asked_again(

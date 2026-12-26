@@ -16,10 +16,9 @@ a real daemon.
   machine's key (the local row this machine's own), empty for an older
   version's entry, which has no key until it is enrolled.
 * ``machineAction`` adds (after a real handshake: a wrong password is
-  refused), removes and renames machines, answering with the fresh
-  list; the reply to an ``add`` that worked says what it did
-  (``info``), the reply to a ``rename`` both names.  An action it does
-  not know is refused and changes nothing.
+  refused) and removes machines, answering with the fresh list; the
+  reply to an ``add`` that worked says what it did (``info``). A rename
+  from an older page or an unknown action is refused and changes nothing.
 * A registry that changed, whoever wrote it, is pushed to every page
   at once: without waiting for a machine that hangs, and while the
   pings of an earlier change are still under way.
@@ -41,41 +40,29 @@ import json
 import math
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
+import pytest
+
 from kiss.agents.sorcar import cron_agent, machine_channel
 from kiss.agents.sorcar import machines as mach
-from kiss.core import user_config
-from kiss.core.locked import locked_call
-from kiss.core.user_config import load_config, save_config
 from kiss.server import sidebar_panels
 from kiss.server.web_server import (
     MACHINES_LISTING_GRACE_SECONDS,
     MACHINES_REGISTRY_POLL_SECONDS,
     RemoteAccessServer,
 )
-from kiss.tests.conftest import find_free_port
+from kiss.tests.conftest import refused_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_sidebar_panels import _step_wall_clock_back
-
-# What the page of another daemon on the same ``config.json`` does when it picks a machine.
-_PICK_ELSEWHERE = """
-from kiss.core.user_config import save_config
-save_config({"last_machine": "elsewhere"})
-"""
-
-
-def _writes_the_config(local: dict[str, Any]) -> bool:
-    """Pause matcher at ``locked_call``: a write of ``config.json``, before it takes its locks."""
-    return local["lock"] is user_config._config_lock
 
 
 def _fingerprint(daemon: RemoteDaemon) -> str:
@@ -94,11 +81,59 @@ def _fingerprint(daemon: RemoteDaemon) -> str:
 _UNHEARD_KEY = machine_channel.encoded(b"the key of no daemon")
 
 
+def _status_of_box(rows: list[dict[str, Any]]) -> str:
+    """Return the status that the report *rows* has for the machine ``box``."""
+    return next(str(row["status"]) for row in rows if row["name"] == "box")
+
+
 def _forget_machine_pings() -> None:
     """Drop the cached machine pings (and host names) so the next report pings anew."""
     with sidebar_panels._machines_lock:
         sidebar_panels._machines_pinged_at = -math.inf
+        sidebar_panels._machines_cache = []
         mach._hosts.clear()
+
+
+def _reports_asked() -> int:
+    """Count the threads inside ``machines_report`` that have dated their request.
+
+    A report past its ``requested_at`` while another holds the lock is
+    queued on that lock: what the tests wait for instead of a sleep.
+    """
+    code = sidebar_panels.machines_report.__code__
+    asked = 0
+    for frame in sys._current_frames().values():
+        caller: FrameType | None = frame
+        while caller is not None and caller.f_code is not code:
+            caller = caller.f_back
+        if caller is not None and "requested_at" in caller.f_locals:
+            asked += 1
+    return asked
+
+
+async def _until_registry_pushes_end() -> None:
+    """Wait until no pinged registry push of the daemon's watch runs; fail after 60 seconds.
+
+    The watch sends the registry unpinged first when its pings outlast
+    ``MACHINES_LISTING_GRACE_SECONDS``: the pinged list follows it.  A
+    push still running at the deadline fails the test (``TimeoutError``)
+    instead of letting its late list pass for silence.
+    """
+    code = RemoteAccessServer._push_changed_registry.__code__
+    pushes = [
+        task for task in asyncio.all_tasks()
+        if getattr(task.get_coro(), "cr_code", None) is code
+    ]
+    if pushes:
+        async with asyncio.timeout(60):
+            await asyncio.wait(pushes)
+
+
+async def _until_reports_asked(count: int) -> None:
+    """Wait, 30 seconds at most, until *count* reports have dated their request."""
+    async with asyncio.timeout(30):
+        while _reports_asked() < count:
+            await asyncio.sleep(0.01)
 
 
 class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
@@ -111,6 +146,8 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         # are forgotten, as the tear-down did.
         self.tmpdir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        # Past the raw generations some tests send themselves.
+        self.generation = 100
         self.saved_jobs = cron_agent.load_jobs()
         self.addCleanup(cron_agent.save_jobs, self.saved_jobs)
         cron_agent.save_jobs([])
@@ -126,7 +163,7 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(certfile),
+            host="127.0.0.1", port=0, certfile=str(certfile),
             keyfile=str(keyfile), url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
@@ -136,22 +173,46 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         self.reader, self.writer = await open_local_connection(self.server)
         self.addCleanup(self.writer.close)
 
-    async def _ask(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
-        """Send *cmd* and return the first *reply_type* message."""
+    async def _receive(self, fields: dict[str, Any], timeout: float) -> dict[str, Any]:
+        """Return the next message that carries every item of *fields*.
+
+        *timeout* bounds the whole wait, however many other frames come
+        meanwhile: on expiry ``TimeoutError`` names the last of them.  A
+        closed connection fails the test at once.
+        """
+        last: dict[str, Any] | None = None
+        try:
+            async with asyncio.timeout(timeout):
+                while True:
+                    line = await self.reader.readline()
+                    assert line, "local connection closed"
+                    msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                    if fields.items() <= msg.items():
+                        return msg
+                    last = msg
+        except TimeoutError:
+            raise TimeoutError(
+                f"no message with {fields} within {timeout}s; last other frame: {last}",
+            ) from None
+
+    async def _ask(self, cmd: dict[str, Any], reply_type: str, **match: Any) -> dict[str, Any]:
+        """Send *cmd* and return the first *reply_type* message carrying *match*."""
         self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
         await self.writer.drain()
-        for _ in range(100):
-            line = await asyncio.wait_for(self.reader.readline(), timeout=90.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == reply_type:
-                return msg
-        raise AssertionError(f"no {reply_type} reply")
+        return await self._receive({"type": reply_type, **match}, 90.0)
 
     async def _machines(self, **fields: Any) -> dict[str, Any]:
-        return await self._ask({"type": "getMachines", **fields}, "machines")
+        """Ask for the list of machines and return the reply to this request.
 
-    async def _registry_pushes_settled(self) -> None:
+        Each request carries a generation of its own, which its reply
+        echoes: a list pushed unasked carries none, so it is never taken
+        for the answer.
+        """
+        self.generation += 1
+        cmd = {"type": "getMachines", "generation": self.generation, **fields}
+        return await self._ask(cmd, "machines", generation=self.generation)
+
+    async def _registry_pushes_settled(self) -> dict[str, Any]:
         """Read the pushes the test's own writes to ``machines.json`` trigger.
 
         The daemon polls the registry every ``MACHINES_REGISTRY_POLL_SECONDS``
@@ -161,22 +222,23 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         listing asked right after them.  Waits for the push that lists
         every registered machine with what its ping said (the daemon
         first lists a machine it is still pinging as ``checking``, when
-        the pings take long): it follows the last write, and no other
-        can come until the registry changes again.
+        the pings take long), and returns it: it follows the last write,
+        and no other can come until the registry changes again.
         """
         names = [socket.gethostname().split(".")[0], *(m.name for m in mach.load_machines())]
+        deadline = time.monotonic() + MACHINES_REGISTRY_POLL_SECONDS + 30.0
         while True:
-            pushed = await self._next_pushed("machines", MACHINES_REGISTRY_POLL_SECONDS + 30.0)
+            pushed = await self._next_pushed("machines", max(0.0, deadline - time.monotonic()))
             rows = pushed["machines"]
             if [row["name"] for row in rows] == names and all(
                 row["status"] != "checking" for row in rows
             ):
-                return
+                return pushed
 
     async def test_get_machines_lists_local_then_registered_with_status(self) -> None:
         """The local row leads; a live remote is reachable, dead addresses are not."""
         await asyncio.to_thread(mach.add_and_introduce, "box", self.remote.url, "pw-remote")
-        dead_port = find_free_port()
+        dead_port = self.enterContext(refused_port())
         mach.save_machines([
             *mach.load_machines(),
             mach.Machine(name="dead", url=f"https://127.0.0.1:{dead_port}", key=_UNHEARD_KEY),
@@ -252,16 +314,7 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
 
     async def _next_pushed(self, reply_type: str, timeout: float) -> dict[str, Any]:
         """Return the next *reply_type* message the daemon sends unasked."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            line = await asyncio.wait_for(
-                self.reader.readline(), timeout=max(0.1, deadline - time.monotonic()),
-            )
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == reply_type:
-                return msg
-        raise AssertionError(f"no {reply_type} pushed within {timeout}s")
+        return await self._receive({"type": reply_type}, timeout)
 
     async def test_a_registry_written_behind_the_daemon_is_pushed_to_every_client(self) -> None:
         """A machine added by another process (a /machine add task, the CLI) is pushed unasked."""
@@ -271,17 +324,24 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         # rewritten machines.json and sends the fresh list without a
         # getMachines, so each surface's list of machines takes in
         # the newcomer.
+        # The first push may be provisional (``checking`` while the ping
+        # runs): the settled one says what the ping heard.
         await asyncio.to_thread(mach.add_and_introduce, "box", self.remote.url, "pw-remote")
-        pushed = await self._next_pushed("machines", 15.0)
+        pushed = await self._registry_pushes_settled()
         self.assertEqual((pushed["action"], pushed["error"]), ("", ""))
         self.assertEqual([row["name"] for row in pushed["machines"]][1:], ["box"])
         self.assertEqual(pushed["machines"][1]["status"], "reachable")
         # Removal is pushed too.
         await asyncio.to_thread(mach.remove_and_tell, "box")
-        gone = await self._next_pushed("machines", 15.0)
+        gone = await self._registry_pushes_settled()
         self.assertEqual([row["name"] for row in gone["machines"]][1:], [])
-        # An unchanged registry pushes nothing more.
-        with self.assertRaises((AssertionError, asyncio.TimeoutError)):
+        # That list may be the unpinged one: the pinged list follows it.
+        # A reply asked once the push has ended comes after all it sent.
+        await _until_registry_pushes_end()
+        await self._machines()
+        # An unchanged registry pushes nothing more: only silence passes,
+        # a closed connection fails.
+        with self.assertRaises(TimeoutError):
             await self._next_pushed("machines", 5.0)
 
     async def test_every_page_lists_a_changed_registry_at_once(self) -> None:
@@ -343,7 +403,7 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         # A machine registered while that one is still dialled (nothing
         # listens at its address: its own dial fails at once).
         late = mach.Machine(
-            name="late", url=f"https://127.0.0.1:{find_free_port()}",
+            name="late", url=f"https://127.0.0.1:{self.enterContext(refused_port())}",
             key=machine_channel.encoded(b"the key of another"),
         )
         mach.save_machines([*mach.load_machines(), late])
@@ -411,7 +471,8 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         mach.save_machines([
             *mach.load_machines(),
             mach.Machine(
-                name="dead", url=f"https://127.0.0.1:{find_free_port()}", key=_UNHEARD_KEY,
+                name="dead", url=f"https://127.0.0.1:{self.enterContext(refused_port())}",
+                key=_UNHEARD_KEY,
             ),
         ])
         await self._registry_pushes_settled()
@@ -445,25 +506,79 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
     async def test_a_refresh_asked_for_during_a_ping_pings_again(self) -> None:
         """A report asked for with ``refresh`` holds a ping made after it was asked for.
 
-        The cached ping was dated when it ended.  A refresh asked for
+        The cached ping was once dated only when it ended.  A refresh asked for
         while an older report was still at work, its machines heard
         already, found a ping newer than itself and returned what that
         report had heard: a machine stopped in between was reachable
         (``test_machine_brand`` in a loaded run).
+
+        The log names the machine once when it stops answering, with
+        the reason its row shows, and once when it answers again: a
+        failed ping leaves nothing else to tell later why a machine
+        was shown as unreachable.
         """
         await asyncio.to_thread(mach.add_and_introduce, "box", self.remote.url, "pw-remote")
+        # The daemon's own ping of the new registry is over before the
+        # pause goes in: the ping it holds is the first report's.
+        await self._registry_pushes_settled()
         _forget_machine_pings()
         report = sidebar_panels.machines_report
-        with Pause(sidebar_panels._resolve_ip.__code__, lambda _entered: True) as heard:
-            first = asyncio.create_task(asyncio.to_thread(report, "127.0.0.1", 1))
-            self.assertTrue(await asyncio.to_thread(heard.paused.wait, 30))
-            await asyncio.to_thread(self.remote.stop)
-            second = asyncio.create_task(asyncio.to_thread(report, "127.0.0.1", 1, True))
-            await asyncio.sleep(0.5)  # asked for, and waiting for the first report
-            heard.release()
-        reports = await asyncio.gather(first, second)
-        heard_as = [next(row["status"] for row in rows if row["name"] == "box") for rows in reports]
-        self.assertEqual(heard_as, ["reachable", "unreachable"])
+        with self.assertLogs(sidebar_panels.logger, "INFO") as logged:
+            with Pause(sidebar_panels._resolve_ip.__code__, lambda _entered: True) as heard:
+                first = asyncio.create_task(asyncio.to_thread(report, "127.0.0.1", 1))
+                self.assertTrue(await asyncio.to_thread(heard.paused.wait, 30))
+                await asyncio.to_thread(self.remote.stop)
+                second = asyncio.create_task(asyncio.to_thread(report, "127.0.0.1", 1, True))
+                await _until_reports_asked(2)
+                heard.release()
+            reports = await asyncio.gather(first, second)
+            self.assertFalse(heard.expired, "the first report's ping was held past its limit")
+            heard_as = [_status_of_box(rows) for rows in reports]
+            self.assertEqual(heard_as, ["reachable", "unreachable"])
+            # Still away at the next ping: it is not named a second time.
+            again = await asyncio.to_thread(report, "127.0.0.1", 1, True)
+            self.assertEqual(_status_of_box(again), "unreachable")
+            self.remote = await asyncio.to_thread(
+                start_remote_daemon, self.remote.home, password="pw-remote", port=self.remote.port,
+            )
+            self.addCleanup(self.remote.stop)
+            deadline = time.monotonic() + 60
+            # Its link waits out the back-off of the failed dial first.
+            while _status_of_box(await asyncio.to_thread(report, "127.0.0.1", 1, True)) == (
+                "unreachable"
+            ):
+                self.assertLess(time.monotonic(), deadline, "box did not answer again")
+                await asyncio.sleep(0.5)
+        error = next(row["error"] for row in reports[1] if row["name"] == "box")
+        self.assertEqual(
+            [(record.levelname, record.getMessage()) for record in logged.records],
+            [
+                ("WARNING", f"Machine box does not answer its ping: {error}"),
+                ("INFO", "Machine box answers its ping again"),
+            ],
+        )
+
+    async def test_a_report_queued_behind_a_ping_slower_than_the_ttl_shares_it(self) -> None:
+        """The cached ping is aged from when it ended: a report that waited for it pings no more."""
+        await asyncio.to_thread(mach.add_and_introduce, "box", self.remote.url, "pw-remote")
+        # The daemon's push of the new registry (a refresh) would ping again after the first.
+        await self._registry_pushes_settled()
+        _forget_machine_pings()
+        report = sidebar_panels.machines_report
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(sidebar_panels, "MACHINES_STATUS_TTL_SECONDS", 0.5)
+            patch.setattr(sidebar_panels, "MACHINES_DOWN_TTL_SECONDS", 0.5)
+            with Pause(sidebar_panels._resolve_ip.__code__, lambda _entered: True) as heard:
+                first = asyncio.create_task(asyncio.to_thread(report, "127.0.0.1", 1))
+                self.assertTrue(await asyncio.to_thread(heard.paused.wait, 30))
+                await asyncio.sleep(0.6)  # the round outlasts the TTL
+                asked_at = time.monotonic()
+                second = asyncio.create_task(asyncio.to_thread(report, "127.0.0.1", 1))
+                await _until_reports_asked(2)
+                heard.release()
+            await asyncio.gather(first, second)
+        self.assertFalse(heard.expired, "the first report's ping was held past its limit")
+        self.assertLess(sidebar_panels._machines_ping_started_at, asked_at)
 
     async def _act(self, cmd: dict[str, Any]) -> dict[str, Any]:
         """Send the ``machineAction`` *cmd* and return its reply.
@@ -474,12 +589,7 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         own ``add`` and ``remove`` too (:meth:`_registry_pushes_settled`):
         such a push may come before the reply, and is not it.
         """
-        self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await self.writer.drain()
-        while True:
-            reply = await self._next_pushed("machines", 90.0)
-            if reply["action"] == cmd["action"]:
-                return reply
+        return await self._ask(cmd, "machines", action=cmd["action"])
 
     async def test_machine_action_adds_after_a_handshake_and_removes(self) -> None:
         """A wrong password is refused and registers nothing; add and remove send the list."""
@@ -521,22 +631,18 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
         self.assertNotIn("info", bogus)
         self.assertEqual([row["name"] for row in bogus["machines"]], names)
         self.assertEqual(mach.load_machines(), registered)
-        # A name the registry refuses says why and changes nothing; the
-        # machine's own name is no change, and no page is told of one.
-        rename = {"type": "machineAction", "action": "rename", "name": "127.0.0.1"}
-        for new_name, why in (("not a name", "Invalid machine name"), (names[0], "this machine")):
-            unnamed = await self._act({**rename, "newName": new_name})
-            self.assertIn(why, unnamed["error"])
-            self.assertNotIn("info", unnamed)
-        unchanged = await self._act({**rename, "newName": " 127.0.0.1 "})
-        self.assertEqual((unchanged["error"], mach.load_machines()), ("", registered))
-        self.assertNotIn("info", unchanged)
-        # A new name is answered with both; nothing here is bound to the
-        # machine, picked for it or recorded for it, and nothing else is sent.
-        renamed = await self._act({**rename, "newName": "lab"})
-        self.assertEqual((renamed["error"], renamed["info"]), ("", "127.0.0.1 is now called lab."))
-        self.assertEqual([row["name"] for row in renamed["machines"]], [names[0], "lab"])
-        removed = await self._act({"type": "machineAction", "action": "remove", "name": "lab"})
+        # An older page may still ask for a rename. It gets a clear refusal,
+        # the original listing, and a working connection to delete from.
+        denied = await self._act({
+            "type": "machineAction", "action": "rename", "name": "127.0.0.1", "newName": "lab",
+        })
+        self.assertEqual(denied["error"], "Registered machines cannot be renamed.")
+        self.assertNotIn("info", denied)
+        self.assertEqual([row["name"] for row in denied["machines"]], names)
+        self.assertEqual(mach.load_machines(), registered)
+        removed = await self._act(
+            {"type": "machineAction", "action": "remove", "name": "127.0.0.1"},
+        )
         self.assertEqual(removed["error"], "")
         self.assertNotIn("info", removed)
         self.assertEqual(len(removed["machines"]), 1)
@@ -571,99 +677,6 @@ class TestMachinesAndCronActions(IsolatedAsyncioTestCase):
             r"^Removed machine 'box' from this machine only\. It could not be told \(.+\), so it "
             r"still has this machine registered: remove this machine there as well\.$",
         )
-
-    async def _sent_until(self, field: str, value: Any = None) -> list[dict[str, Any]]:
-        """Return what the daemon sends up to the first message with *field* (*value*, if given)."""
-        sent: list[dict[str, Any]] = []
-        async with asyncio.timeout(30.0):
-            while True:
-                line = await self.reader.readline()
-                assert line, "local connection closed"
-                sent.append(json.loads(line.decode("utf-8")))
-                if field in sent[-1] and value in (None, sent[-1][field]):
-                    return sent
-
-    def _assert_followed_once(self, sent: list[dict[str, Any]], name: str, new_name: str) -> None:
-        """Check that *sent* heads new chats to *new_name* and tells of that one rename only."""
-        self.assertIn(
-            ("machineChanged", new_name), [(msg["type"], msg.get("machine")) for msg in sent],
-        )
-        self.assertEqual(
-            [msg["renamed"] for msg in sent if "renamed" in msg],
-            [{"name": name, "newName": new_name}],
-        )
-
-    async def test_the_rename_of_a_machine_known_by_no_key_is_followed(self) -> None:
-        """What is filed under the name follows the rename of an entry without a key, one time.
-
-        The daemon knows a machine by its key, and an entry an older
-        version wrote, which has none until the machine is reached, by
-        its address.  Whoever renames it, the machine new chats are
-        headed to follows and every page is told once: the command
-        while a report's pings hold it up after its write (the registry
-        watch sees the rename first), another process (a ``/machine
-        rename`` task, the CLI), and the command on its own.  So does
-        the rename by another process that also reaches the machine
-        for the first time before this daemon looks again: the entry
-        has its key by then, and is the one at the address still.
-        A machine picked while a rename is being followed stays picked:
-        the follow is held (a :class:`Pause` hook) where it heads new
-        chats to the new name, and goes on once the page has picked.
-        So does one picked by another process (a second daemon on the
-        same ``config.json``) once this daemon has read the file: the
-        follow is held again, as it goes to write.
-        """
-        silent = mach.Machine("old", url=f"https://127.0.0.1:{find_free_port()}")
-        await asyncio.to_thread(mach.save_machines, [silent])
-        await self._registry_pushes_settled()
-        self.addCleanup(save_config, {"last_machine": ""})
-        await self._ask({"type": "setMachine", "machine": "old"}, "machineChanged")
-        rename = {"type": "machineAction", "action": "rename", "name": "old", "newName": "new"}
-        # The lock a report holds while it pings: the command waits for
-        # it once the registry is written.
-        with sidebar_panels._machines_lock:
-            self.writer.write(json.dumps(rename).encode("utf-8") + b"\n")
-            await self.writer.drain()
-            sent = await self._sent_until("renamed")
-        sent += await self._sent_until("action", "rename")
-        self.assertEqual((sent[-1]["error"], sent[-1]["info"]), ("", "old is now called new."))
-        self._assert_followed_once(sent, "old", "new")
-
-        await asyncio.to_thread(mach.rename_machine, "new", "newer")
-        self._assert_followed_once(await self._sent_until("renamed"), "new", "newer")
-
-        again = {**rename, "name": "newer", "newName": "last"}
-        self.writer.write(json.dumps(again).encode("utf-8") + b"\n")
-        await self.writer.drain()
-        sent = await self._sent_until("action", "rename")
-        self.assertEqual((sent[-1]["error"], sent[-1]["info"]), ("", "newer is now called last."))
-        self._assert_followed_once(sent, "newer", "last")
-
-        enrolled = mach.Machine("enrolled", url=silent.url, key=_UNHEARD_KEY)
-        await asyncio.to_thread(mach.save_machines, [enrolled])
-        self._assert_followed_once(await self._sent_until("renamed"), "last", "enrolled")
-
-        set_machine = self.server._agent_server._cmd_set_machine.__code__
-        with Pause(set_machine, lambda local: local["cmd"]["machine"] == "moved") as follow:
-            await asyncio.to_thread(mach.rename_machine, "enrolled", "moved")
-            self.assertTrue(await asyncio.to_thread(follow.paused.wait, 30))
-            picked = await self._ask({"type": "setMachine", "machine": "picked"}, "machineChanged")
-            self.assertEqual(picked["machine"], "picked")
-            follow.release()
-            sent = await self._sent_until("renamed")
-        self.assertNotIn("machineChanged", [msg["type"] for msg in sent])
-        self.assertEqual(load_config()["last_machine"], "picked")
-
-        await self._ask({"type": "setMachine", "machine": "moved"}, "machineChanged")
-        elsewhere = [sys.executable, "-c", _PICK_ELSEWHERE]
-        with Pause(locked_call.__code__, _writes_the_config) as write:
-            await asyncio.to_thread(mach.rename_machine, "moved", "again")
-            self.assertTrue(await asyncio.to_thread(write.paused.wait, 30))
-            await asyncio.to_thread(subprocess.run, elsewhere, check=True, timeout=60)
-            write.release()
-            sent = await self._sent_until("renamed")
-        self.assertNotIn("machineChanged", [msg["type"] for msg in sent])
-        self.assertEqual(load_config()["last_machine"], "elsewhere")
 
     async def test_cron_action_edits_the_stored_job_and_reports_errors(self) -> None:
         """Pause, resume, update, run now and remove answer with the fresh list."""

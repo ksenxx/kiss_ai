@@ -35,8 +35,10 @@ if ! docker info >/dev/null 2>&1; then
     exit 0
 fi
 
+# The container belongs to the docker daemon, not to this script's process group: the
+# deadline inside it ends it (and --rm removes it) before the pytest wrapper's 600 s.
 docker run --rm -i --privileged -v "$REPO_ROOT/scripts/move-home-to-disk.sh:/move.sh:ro" \
-    debian:13 bash -s <<'IN_CONTAINER'
+    debian:13 timeout -k 10 500 bash -s <<'IN_CONTAINER'
 set -e
 fail() { echo "FAIL: $1"; exit 1; }
 pass() { echo "PASS: $1"; }

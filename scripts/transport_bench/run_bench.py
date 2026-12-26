@@ -2,611 +2,650 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Benchmark the daemon's local WSS transport.
+"""Benchmark the wire paths of KISS Sorcar between every pair of parties.
 
-Drives ONE real ``kiss-web`` daemon (:mod:`bench_daemon`) through the
-same JSON command API over each transport in turn and records, per
-workload and transport, latency percentiles plus the daemon's CPU time
-and resident memory read from ``/proc``:
+Starts two real ``kiss-web`` daemons in homes of their own
+(:mod:`harness`: ``B`` runs the tasks, ``A`` has ``B`` registered as a
+machine) and measures, per pair of parties (a page on loopback, a page
+behind TLS, a local client, a page watching a tab across a machine
+link, a headless Chromium page running the real ``transport.js``):
 
-``connect``     connection setup until the first ``pong`` (TCP + TLS +
-                upgrade + token ``auth`` handshake).
-``ping``        sequential ``ping`` -> ``pong`` round trips on one
-                persistent connection.
-``models``      sequential ``getModels`` -> ``models`` request/reply
-                (a multi-KB catalog payload).
-``burst``       the daemon broadcasts a burst of padded events from a
-                worker thread to C connected clients; one-way delivery
-                latency from the daemon's ``t0`` stamp.
-``task``        a real agent task whose stand-in model streams N text
-                deltas (:mod:`fake_model`); one-way latency of every
-                ``text_delta`` and the task's wall time.
+* interactive latency: connection set-up to the first reply, request /
+  reply round trips, and the one-way delivery latency of a paced stream
+  of events (from the moment the task hands an event to its printer to
+  the moment the viewer's handler has it);
+* throughput: events and megabytes per second of a flood of events
+  delivered completely and in order, and the time to open a long chat;
+* cost: the daemons' CPU time and the bytes they put on the wire, per
+  event;
+* stops: every time a daemon's event loop ran late by 10 ms or more
+  (``bench_daemon.StopProbe``) and every collection of its garbage
+  collector, per workload (``stops`` in the results), and from outside
+  the longest time between two events of a stream at a viewer
+  (``gap_max_ms``);
+* page loads: the daemon's real page in Chromium until it is usable, a
+  first load and a reload, with the time the daemon's event loop worked
+  for it (:mod:`page_load`).
 
-Transports: ``wss`` (permessage-deflate negotiated, as browsers do);
-``wss-nocomp`` (the client declines compression).  Both authenticate
-with the token from the daemon's endpoint file, so the daemon treats
-them as local clients.  The ``uds`` numbers in
-``reports/transport_bench_uds_vs_wss.json`` were measured before the
-Unix socket was removed and cannot be re-run on this tree.
+Usage (from the repository root; the benchmark needs ``node``, ``ss``
+and, for the ``browser`` pairs, Playwright's Chromium)::
 
-Usage (from the repo root)::
+    uv run python scripts/transport_bench/run_bench.py --set dev --out results.json
+    uv run python scripts/transport_bench/report.py baseline.json --candidate results.json
 
-    uv run python scripts/transport_bench/run_bench.py --rounds 3
-
-The raw results, and the logs of the two child processes next to them,
-go to ``transport_bench/results.json`` in the agents' temp directory
-(``<OS temp dir>/kiss-tmp``) unless ``--out`` names another file.
+The workloads are in :mod:`workloads` (``dev``, ``heldout``, ``smoke``
+for daemons that have just started; ``dev2``, ``heldout2`` for daemons
+in their late life);
+``--only`` keeps those whose name contains the given text.  The results
+go to ``--out`` (default: ``transport_bench/results.json`` in the agents'
+temp directory), the logs of every process to a ``logs`` directory
+beside it.  With ``sudo`` at hand the benchmark raises its own priority
+(and so that of every process it starts; ``--priority``), which steadies
+the numbers on a busy machine, and before every workload it waits until
+both daemons are idle.  ``--profile DIR`` samples the daemons of every
+workload with Python's sampling profiler (``profiling.sampling``, which
+needs ``sudo`` to attach) and leaves one collapsed-stack file per
+workload and daemon in ``DIR``; a profiled run's numbers are not for
+comparison.  ``--tree PARTY=DIR`` runs a party (daemon ``A``, daemon ``B``
+or the viewers, ``clients``) from another checkout of the repository:
+that one version still talks to another is shown by the ``smoke`` set
+passing with an older checkout for one party at a time.  ``--src DIR``
+measures the product code of the checkout ``DIR`` with this checkout's
+benchmark scripts, and ``--cpus LIST`` keeps the benchmark and all its
+processes on those processors (two benchmarks then run side by side).
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import math
 import os
-import queue
-import resource
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from websockets.asyncio.client import connect as ws_connect
+from harness import MACHINE, PAIRS, PASSWORD, Bench, Daemon, Viewer, sent_since
+from workloads import (
+    SEEDS,
+    SET_SEEDS,
+    SETS,
+    Age,
+    BusyRoundTrips,
+    Connect,
+    LoadsUnderStream,
+    PageLoads,
+    Replay,
+    RoundTrips,
+    Stream,
+    Workload,
+)
 
-from kiss.agents.sorcar import local_endpoint
 from kiss.core.kiss_tmp import kiss_tmp_dir
 
-HERE = Path(__file__).resolve().parent
-MAX_BYTES = 64 * 1024 * 1024
+STREAM_TIMEOUT = 300.0
+"""Seconds a viewer may take to receive a stream."""
+
+SAMPLES: dict[str, dict[str, list[float]]] = {}
+"""The single measurements of the workloads that keep them (page loads), by workload name."""
 
 
-# ---------------------------------------------------------------- stats
+def quantiles(spans_ns: list[int]) -> dict[str, float]:
+    """Summarise nanosecond samples in milliseconds (nearest-rank percentiles)."""
+    ordered = sorted(spans_ns)
 
-
-def percentiles(samples_ns: list[int]) -> dict[str, float]:
-    """Summarise nanosecond samples in milliseconds.
-
-    Percentiles use the nearest-rank definition: the p-quantile is the
-    ``ceil(p * n)``-th smallest sample.
-    """
-    if not samples_ns:
-        return {"n": 0}
-    s = sorted(samples_ns)
-
-    def q(p: float) -> float:
-        return s[max(0, math.ceil(p * len(s)) - 1)] / 1e6
+    def rank(p: float) -> float:
+        return ordered[max(0, math.ceil(p * len(ordered)) - 1)] / 1e6
 
     return {
-        "n": len(s), "p50_ms": q(0.5), "p95_ms": q(0.95), "p99_ms": q(0.99),
-        "mean_ms": statistics.fmean(s) / 1e6, "max_ms": s[-1] / 1e6,
-        "min_ms": s[0] / 1e6,
+        "p50_ms": rank(0.5), "p95_ms": rank(0.95), "p99_ms": rank(0.99),
+        "mean_ms": statistics.fmean(ordered) / 1e6, "max_ms": ordered[-1] / 1e6,
     }
 
 
-# ---------------------------------------------------------- /proc probes
+def median_of(reps: list[dict[str, float]]) -> dict[str, float]:
+    """Return the per-metric median of the repetitions' results."""
+    return {name: statistics.median(rep[name] for rep in reps) for name in reps[0]}
 
 
-class ProcStats:
-    """CPU seconds and resident memory of the benchmark daemon.
-
-    CPU time comes from the daemon itself (``cpu`` control command ->
-    ``time.process_time_ns()``, all threads, ns resolution); memory from
-    ``/proc/<pid>/status``.
-    """
-
-    def __init__(self, pid: int, daemon: Child) -> None:
-        self.pid = pid
-        self.daemon = daemon
-
-    def cpu_seconds(self) -> float:
-        """User + system CPU time consumed so far."""
-        self.daemon.write("cpu")
-        return int(self.daemon.expect("CPU")[1]) / 1e9
-
-    def memory_kb(self) -> dict[str, int]:
-        """``VmRSS`` and ``VmHWM`` (peak RSS since the last reset) in KiB."""
-        out: dict[str, int] = {}
-        for line in Path(f"/proc/{self.pid}/status").read_text().splitlines():
-            if line.startswith(("VmRSS:", "VmHWM:")):
-                out[line.split(":")[0]] = int(line.split()[1])
-        return out
-
-    def reset_peak(self) -> None:
-        """Reset ``VmHWM`` so the next reading is this phase's peak."""
-        try:
-            Path(f"/proc/{self.pid}/clear_refs").write_text("5")
-        except OSError:
-            pass
+def involved(bench: Bench, pair: str) -> list[Daemon]:
+    """Return the daemons an event of *pair* passes: ``B`` and, across the link, ``A``."""
+    daemons = [bench.daemons["B"]]
+    if PAIRS[pair].daemon == "A":
+        daemons.append(bench.daemons["A"])
+    return daemons
 
 
-class Phase:
-    """Measure daemon + client CPU and daemon memory over a steady-state window.
-
-    Workloads call :meth:`start` once their connections are open and
-    :meth:`stop` before closing them, so connection setup and teardown
-    never land in the per-message CPU figures.  ``daemon_rss_peak_kb``
-    is the largest of the ``VmHWM`` reading (reset at :meth:`start`) and
-    the before/after ``VmRSS`` readings: procfs RSS counters are
-    per-thread cached, so ``VmHWM`` alone can lag behind ``VmRSS``.
-    """
-
-    def __init__(self, daemon: ProcStats) -> None:
-        self.daemon = daemon
-        self.result: dict[str, float] = {}
-
-    def start(self) -> None:
-        """Snapshot CPU and memory at the start of the measured window."""
-        self.daemon.reset_peak()
-        self.mem0 = self.daemon.memory_kb()
-        self.cpu0 = self.daemon.cpu_seconds()
-        ru = resource.getrusage(resource.RUSAGE_SELF)
-        self.client0 = ru.ru_utime + ru.ru_stime
-        self.t0 = time.monotonic()
-
-    def stop(self) -> dict[str, float]:
-        """Close the window and return its resource deltas."""
-        wall = time.monotonic() - self.t0
-        ru = resource.getrusage(resource.RUSAGE_SELF)
-        mem1 = self.daemon.memory_kb()
-        before, after = self.mem0.get("VmRSS", 0), mem1.get("VmRSS", 0)
-        self.result = {
-            "wall_s": wall,
-            "daemon_cpu_s": self.daemon.cpu_seconds() - self.cpu0,
-            "client_cpu_s": ru.ru_utime + ru.ru_stime - self.client0,
-            "daemon_rss_before_kb": before,
-            "daemon_rss_after_kb": after,
-            "daemon_rss_peak_kb": max(mem1.get("VmHWM", 0), before, after),
-        }
-        self.result["daemon_cpu_pct"] = 100 * self.result["daemon_cpu_s"] / wall if wall else 0
-        self.result["client_cpu_pct"] = 100 * self.result["client_cpu_s"] / wall if wall else 0
-        return self.result
-
-
-# ----------------------------------------------------------- transports
-
-
-class WssConn:
-    """One authenticated WebSocket connection to the daemon's WSS port."""
-
-    def __init__(self, ws: Any) -> None:
-        self.ws = ws
-        self.bytes_in = 0
-
-    async def send(self, cmd: dict[str, Any]) -> None:
-        await self.ws.send(json.dumps(cmd))
-
-    async def recv(self) -> dict[str, Any]:
-        raw = await self.ws.recv()
-        self.bytes_in += len(raw)
-        return dict(json.loads(raw))
-
-    async def close(self) -> None:
-        await self.ws.close()
-
-
-class Transport:
-    """Factory for connections of one transport flavour."""
-
-    def __init__(self, name: str, endpoint_file: str) -> None:
-        self.name = name
-        endpoint = local_endpoint.read_endpoint(Path(endpoint_file))
-        if endpoint is None:
-            raise RuntimeError(f"no endpoint file at {endpoint_file}")
-        self.endpoint = endpoint
-        self.ssl = local_endpoint.client_ssl_context(endpoint)
-
-    async def connect(self) -> WssConn:
-        """Open one connection ready to accept commands."""
-        ws = await ws_connect(
-            self.endpoint.url, ssl=self.ssl, max_size=MAX_BYTES,
-            compression="deflate" if self.name == "wss" else None,
-            ping_interval=None,
-        )
-        conn = WssConn(ws)
-        await conn.send({"type": "auth", "token": self.endpoint.token})
-        first = await conn.recv()
-        if first.get("type") != "auth_ok" or not first.get("local"):
-            raise RuntimeError(f"local auth failed: {first}")
-        return conn
-
-
-async def wait_for(conn: WssConn, wanted: str, timeout: float = 30) -> dict[str, Any]:
-    """Return the first event of type *wanted*, skipping others."""
-    deadline = time.monotonic() + timeout
-    while True:
-        ev = await asyncio.wait_for(conn.recv(), timeout=max(0.01, deadline - time.monotonic()))
-        if ev.get("type") == wanted:
-            return ev
-
-
-# ------------------------------------------------------------ workloads
-
-
-async def bench_connect(tr: Transport, n: int, phase: Phase) -> dict[str, Any]:
-    """Connection setup cost: to handshake done and to first pong.
-
-    Here setup IS the workload, so the whole loop is measured.
-    """
-    setup: list[int] = []
-    first_pong: list[int] = []
-    phase.start()
-    for _ in range(n):
-        t0 = time.monotonic_ns()
-        conn = await tr.connect()
-        t1 = time.monotonic_ns()
-        await conn.send({"type": "ping"})
-        await wait_for(conn, "pong")
-        t2 = time.monotonic_ns()
-        await conn.close()
-        setup.append(t1 - t0)
-        first_pong.append(t2 - t0)
-    return {"setup": percentiles(setup), "first_pong": percentiles(first_pong),
-            "proc": phase.stop()}
-
-
-async def bench_request_reply(
-    tr: Transport, n: int, cmd: dict[str, Any], reply: str, phase: Phase,
-) -> dict[str, Any]:
-    """Sequential request/reply round trips on one persistent connection."""
-    conn = await tr.connect()
-    rtt: list[int] = []
-    conn.bytes_in = 0
-    phase.start()
-    for _ in range(n):
-        t0 = time.monotonic_ns()
-        await conn.send(cmd)
-        await wait_for(conn, reply)
-        rtt.append(time.monotonic_ns() - t0)
-    out = {"rtt": percentiles(rtt), "reply_bytes_avg": conn.bytes_in / n, "proc": phase.stop()}
-    await conn.close()
-    return out
-
-
-async def _drain_burst(conn: WssConn, n: int) -> tuple[list[int], int, int]:
-    """Receive *n* ``bench_event`` events; return one-way latencies."""
-    lat: list[int] = []
-    seen = 0
-    while seen < n:
-        ev = await asyncio.wait_for(conn.recv(), timeout=120)
-        if ev.get("type") != "bench_event":
-            continue
-        lat.append(time.monotonic_ns() - ev["t0"])
-        seen += 1
-    return lat, time.monotonic_ns(), conn.bytes_in
-
-
-async def bench_burst(
-    tr: Transport, daemon: Child, clients: int, n: int, payload: int, gap_us: int,
-    phase: Phase,
-) -> dict[str, Any]:
-    """Daemon-side broadcast burst to *clients* connections of *tr*."""
-    conns = [await tr.connect() for _ in range(clients)]
-    for c in conns:
-        c.bytes_in = 0
-    drains = [asyncio.create_task(_drain_burst(c, n)) for c in conns]
-    await asyncio.sleep(0.2)
-    phase.start()
-    started = time.monotonic_ns()
-    daemon.write(f"burst {n} {payload} {gap_us}")
-    results = await asyncio.gather(*drains)
-    ack = await asyncio.to_thread(daemon.expect, "BURST_DONE")
-    proc = phase.stop()
-    emit_ns = int(ack[1])
-    for c in conns:
-        await c.close()
-    all_lat = [x for lat, _, _ in results for x in lat]
-    last_recv = max(t for _, t, _ in results)
-    total_bytes = sum(b for _, _, b in results)
-    return {
-        "latency": percentiles(all_lat),
-        "emit_wall_s": emit_ns / 1e9,
-        "deliver_wall_s": (last_recv - started) / 1e9,
-        "events_per_s": clients * n / ((last_recv - started) / 1e9),
-        "bytes_in_total": total_bytes,
-        "per_client_p95_ms": [percentiles(lat)["p95_ms"] for lat, _, _ in results],
-        "proc": proc,
-    }
-
-
-async def bench_task(
-    tr: Transport, viewers: int, chunks: int, gap_us: int, model_url: str,
-    work_dir: str, tab: str, phase: Phase,
-) -> dict[str, Any]:
-    """Run one real streamed agent task; time every ``text_delta``.
-
-    The stand-in model streams *chunks* text deltas *gap_us* apart, so
-    ``gap_us=0`` floods the pipeline and ``gap_us=5000`` mimics a fast
-    model at 200 tokens/s.  *viewers* extra connections of the same
-    transport watch the stream, like additional open surfaces.
-    """
-    runner = await tr.connect()
-    extra = [await tr.connect() for _ in range(viewers)]
-    runner.bytes_in = 0
-
-    async def drain_viewer(c: WssConn) -> list[int]:
-        lat: list[int] = []
-        while True:
-            ev = await asyncio.wait_for(c.recv(), timeout=180)
-            if ev.get("type") == "text_delta":
-                lat.append(time.monotonic_ns() - ev["t0"])
-            elif ev.get("type") == "status" and ev.get("running") is False:
-                return lat
-
-    viewer_tasks = [asyncio.create_task(drain_viewer(c)) for c in extra]
-    phase.start()
-    t_start = time.monotonic_ns()
-    await runner.send({
-        "type": "run", "tabId": tab,
-        "prompt": f"benchmark: stream text chunks={chunks} gap_us={gap_us}",
-        "model": "gpt-4o-mini",
-        "modelConfig": {"base_url": model_url, "api_key": "bench"},
-        "workDir": work_dir, "useWorktree": False, "autoCommit": False,
-        "classifyTasks": False, "webTools": False, "useMemory": False,
-    })
-    deltas: list[int] = []
-    counts: dict[str, int] = {}
-    first_delta_ns = 0
-    while True:
-        ev = await asyncio.wait_for(runner.recv(), timeout=180)
-        typ = ev.get("type", "")
-        counts[typ] = counts.get(typ, 0) + 1
-        if typ == "text_delta":
-            if not first_delta_ns:
-                first_delta_ns = time.monotonic_ns()
-            deltas.append(time.monotonic_ns() - ev["t0"])
-        elif typ == "status" and ev.get("running") is False and ev.get("tabId") == tab:
-            break
-    t_end = time.monotonic_ns()
-    viewer_lat = await asyncio.gather(*viewer_tasks) if extra else []
-    proc = phase.stop()
-    for c in [runner, *extra]:
-        await c.close()
-    return {
-        "text_delta_latency": percentiles(deltas),
-        "viewer_text_delta_latency": percentiles([x for lat in viewer_lat for x in lat]),
-        "task_wall_s": (t_end - t_start) / 1e9,
-        "stream_wall_s": (t_end - first_delta_ns) / 1e9 if first_delta_ns else 0,
-        "events": counts,
-        "runner_bytes_in": runner.bytes_in,
-        "proc": proc,
-    }
-
-
-# -------------------------------------------------------------- driver
-
-
-class Child:
-    """A child process whose stdout lines are read by a thread into a queue.
-
-    stderr goes to *log* so a chatty child can never block on a full pipe.
-    """
-
-    def __init__(self, cmd: list[str], env: dict[str, str], log: Path) -> None:
-        self.name = Path(cmd[1]).name
-        self.log = log
-        self.log_file = log.open("w")
-        self.proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log_file,
-            text=True, bufsize=1, env=env, cwd=str(HERE.parents[1]),
-        )
-        self.lines: queue.Queue[str] = queue.Queue()
-        threading.Thread(target=self._pump, daemon=True).start()
-
-    def _pump(self) -> None:
-        assert self.proc.stdout is not None
-        for line in self.proc.stdout:
-            self.lines.put(line)
-        self.lines.put("")
-
-    def expect(self, prefix: str, timeout: float = 120) -> list[str]:
-        """Return the fields of the next stdout line starting with *prefix*."""
-        deadline = time.monotonic() + timeout
-        while True:
-            line = self.lines.get(timeout=max(0.01, deadline - time.monotonic()))
-            if not line:
-                raise RuntimeError(f"{self.name} exited; see {self.log}")
-            if line.startswith(prefix):
-                return line.split()
-
-    def write(self, line: str) -> None:
-        """Send one control line to the child's stdin."""
-        assert self.proc.stdin is not None
-        self.proc.stdin.write(line + "\n")
-        self.proc.stdin.flush()
-
-    def stop(self, quit_line: str | None) -> None:
-        """Ask the child to quit (or kill it) and close the log."""
-        try:
-            if quit_line is not None:
-                self.write(quit_line)
-                self.proc.wait(timeout=30)
-            else:
-                self.proc.kill()
-                self.proc.wait(timeout=10)
-        except Exception:
-            self.proc.kill()
-        for pipe in (self.proc.stdin, self.proc.stdout):
-            try:
-                if pipe is not None:
-                    pipe.close()
-            except OSError:
-                pass
-        self.log_file.close()
-
-
-async def _one_pass(
-    tr: Transport, daemon: Child, stats: ProcStats, model_url: str, work_dir: str,
-    label: str, scale: float, ns: argparse.Namespace,
-) -> dict[str, Any]:
-    """Run every workload once on *tr*; *scale* shrinks the counts (warm-up)."""
-
-    def count(n: int) -> int:
-        return max(2, int(n * scale))
-
-    out: dict[str, Any] = {}
-    idle = Phase(stats)
-    idle.start()
-    await asyncio.sleep(2 * scale)  # daemon idle reference (no client connected)
-    out["idle"] = {"proc": idle.stop()}
-    out["connect"] = await bench_connect(tr, count(ns.connects), Phase(stats))
-    out["ping"] = await bench_request_reply(
-        tr, count(ns.pings), {"type": "ping"}, "pong", Phase(stats))
-    out["models"] = await bench_request_reply(
-        tr, count(ns.models_reqs), {"type": "getModels"}, "models", Phase(stats))
-    for gap_us in ns.burst_gaps_us:
-        for clients in ns.burst_clients:
-            for payload in ns.burst_payloads:
-                key = f"burst_c{clients}_b{payload}_g{gap_us}"
-                out[key] = await bench_burst(
-                    tr, daemon, clients, count(ns.burst_events), payload, gap_us, Phase(stats))
-    for spec in ns.task_configs:
-        chunks, gap_us, viewers = (int(x) for x in spec.split(":"))
-        key = f"task_n{chunks}_g{gap_us}_v{viewers}"
-        out[key] = await bench_task(
-            tr, viewers, count(chunks), gap_us, model_url, work_dir,
-            f"bench-{tr.name}-{label}-{key}", Phase(stats))
-    return out
-
-
-async def run_all(ns: argparse.Namespace) -> dict[str, Any]:
-    """Start the processes, run every workload per transport, collect."""
-    tmp = Path(tempfile.mkdtemp(prefix="kiss-transport-bench-"))
-    kiss_home = tmp / "kiss_home"
-    work_dir = tmp / "work"
-    kiss_home.mkdir()
-    work_dir.mkdir()
-    (kiss_home / "config.json").write_text(json.dumps({
-        "remote_password": "", "classify_tasks": False, "is_worktree": False,
-        "auto_commit": False, "max_budget": 100,
-    }))
-    env = {**os.environ, "KISS_HOME": str(kiss_home), "PYTHONUNBUFFERED": "1"}
-    env.pop("KISS_SORCAR_LOCAL", None)
-
-    logs = Path(ns.out).parent
-    logs.mkdir(parents=True, exist_ok=True)
-    model: Child | None = None
-    daemon: Child | None = None
+def run_connect(bench: Bench, work: Connect) -> dict[str, float]:
+    """Time fresh connections of the pair, dial to first reply."""
+    if PAIRS[work.pair].machine:
+        return quantiles(bench.daemons["A"].link_spans(MACHINE, work.count))
+    viewer = bench.viewer(work.pair)
     try:
-        model = Child([sys.executable, str(HERE / "fake_model.py"),
-                       "--chunk-chars", str(ns.chunk_chars)], env, logs / "fake_model.log")
-        model_port = int(model.expect("READY")[1])
-        model_url = f"http://127.0.0.1:{model_port}/v1"
-
-        port = ns.port or _free_port()
-        daemon = Child([sys.executable, str(HERE / "bench_daemon.py"),
-                        "--kiss-home", str(kiss_home), "--work-dir", str(work_dir),
-                        "--port", str(port)], env, logs / "daemon.log")
-        ready = daemon.expect("READY")
-        daemon_pid, endpoint_file = int(ready[1]), ready[3]
-        stats = ProcStats(daemon_pid, daemon)
-        baseline_mem = stats.memory_kb()
-
-        transports = [Transport(n, endpoint_file) for n in ns.transports]
-        results: dict[str, Any] = {
-            "config": vars(ns), "daemon_pid": daemon_pid,
-            "daemon_baseline_rss_kb": baseline_mem.get("VmRSS", 0),
-            "python": sys.version, "rounds": [],
-        }
-        # Warm-up: one full pass per transport with small counts, discarded,
-        # so lazy imports (agent, model catalog) and caches settle before
-        # any measured phase.
-        for tr in transports:
-            await _one_pass(tr, daemon, stats, model_url, str(work_dir), "warm", scale=0.05, ns=ns)
-        for rnd in range(ns.rounds):
-            # Rotate so every transport takes every position once per
-            # len(transports) rounds (drift and thermal effects spread evenly).
-            shift = rnd % len(transports)
-            order = transports[shift:] + transports[:shift]
-            round_out: dict[str, Any] = {}
-            for tr in order:
-                round_out[tr.name] = await _one_pass(
-                    tr, daemon, stats, model_url, str(work_dir), str(rnd), 1.0, ns)
-                print(f"round {rnd} {tr.name}: done", file=sys.stderr, flush=True)
-            results["rounds"].append(round_out)
+        return quantiles(viewer.ask(300.0, op="connects", count=work.count)["spans"])
     finally:
-        if daemon is not None:
-            daemon.stop("quit")
-        if model is not None:
-            model.stop(None)
-        shutil.rmtree(tmp, ignore_errors=True)
-    return results
+        bench.close(viewer)
 
 
-def _free_port() -> int:
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+def run_round_trips(bench: Bench, work: RoundTrips) -> dict[str, float]:
+    """Time the workload's round trips and the daemons' CPU per round trip."""
+    viewer = bench.viewer(work.pair)
+    daemons = involved(bench, work.pair)
+    match = {"machine": work.cmd["machine"]} if "machine" in work.cmd else {}
+    try:
+        viewer.ask(op="open")
+        ask = {"op": "rr", "cmd": work.cmd, "reply": work.reply, "match": match}
+        viewer.ask(30.0, count=5, **ask)
+        cpu = [daemon.cpu_ns() for daemon in daemons]
+        answer = viewer.ask(600.0, count=work.count, **ask)
+        cpu = [daemon.cpu_ns() - before for daemon, before in zip(daemons, cpu)]
+    finally:
+        bench.close(viewer)
+    if answer["error"]:
+        raise RuntimeError(f"{work.key}: the reply carried the error {answer['error']!r}")
+    return {**quantiles(answer["spans"]), "cpu_us": sum(cpu) / work.count / 1e3}
 
 
-def pooled(results: dict[str, Any]) -> dict[str, Any]:
-    """Merge the rounds: pool latency samples' summaries by median of rounds."""
-    out: dict[str, Any] = {}
-    for rnd in results["rounds"]:
-        for tr, wl in rnd.items():
-            for key, val in wl.items():
-                out.setdefault(tr, {}).setdefault(key, []).append(val)
-    return out
+def measure_stream(
+    bench: Bench, work: Stream, viewers: list[Viewer], run_id: str,
+) -> dict[str, float]:
+    """Let the task stream *run_id* and measure its delivery to every viewer."""
+    daemons = involved(bench, work.pair)
+    bench.wait_for(f"{run_id}.armed")
+    for viewer in viewers:
+        viewer.ask(op="collect", id=run_id, n=work.n)
+    cpu = [daemon.cpu_ns() for daemon in daemons]
+    readings = [daemon.sent_bytes() for daemon in daemons]
+    (bench.sea_dir / f"{run_id}.go").write_text("", encoding="utf-8")
+    answers = [viewer.answer(STREAM_TIMEOUT) for viewer in viewers]
+    cpu = [daemon.cpu_ns() - before for daemon, before in zip(daemons, cpu)]
+    sent = [sent_since(before, daemon.sent_bytes()) for daemon, before in zip(daemons, readings)]
+    if not all(answer["ordered"] for answer in answers):
+        raise RuntimeError(f"{work.key}: events arrived out of order")
+    seconds = max(answer["total"] for answer in answers) / 1e9
+    spans = quantiles([span for answer in answers for span in answer["spans"]])
+    gaps = quantiles([gap for answer in answers for gap in answer["gaps"]])
+    metrics = {
+        "lat_p50_ms": spans["p50_ms"], "lat_p95_ms": spans["p95_ms"],
+        "lat_p99_ms": spans["p99_ms"], "lat_max_ms": spans["max_ms"],
+        "gap_p99_ms": gaps["p99_ms"], "gap_max_ms": gaps["max_ms"],
+        "events_per_s": work.n / seconds, "mb_per_s": work.n * work.size / seconds / 1e6,
+        "cpu_us_per_event": sum(cpu) / work.n / 1e3,
+        # The last hop reaches every viewer; the hop across the link, B -> A, is one stream.
+        "wire_bytes_per_event": sent[-1] / (work.n * work.viewers),
+    }
+    if len(sent) > 1:
+        metrics["link_bytes_per_event"] = sent[0] / work.n
+    return metrics
 
 
-def _fmt_table(results: dict[str, Any]) -> str:
-    """Render one Markdown table row per (workload, transport)."""
-    agg = pooled(results)
-    lines = ["| workload | transport | p50 ms | p95 ms | p99 ms | daemon CPU % | client CPU % "
-             "| daemon peak RSS MB |", "|---|---|---|---|---|---|---|---|"]
-    for tr, wls in agg.items():
-        for key, rounds in wls.items():
-            lat_key = {"connect": "first_pong", "ping": "rtt", "models": "rtt"}.get(
-                key, "latency" if key.startswith("burst") else "text_delta_latency")
-            if not all(lat_key in r and "p50_ms" in r[lat_key] for r in rounds):
-                continue
-            p50 = statistics.median(r[lat_key]["p50_ms"] for r in rounds)
-            p95 = statistics.median(r[lat_key]["p95_ms"] for r in rounds)
-            p99 = statistics.median(r[lat_key]["p99_ms"] for r in rounds)
-            dcpu = statistics.median(r["proc"]["daemon_cpu_pct"] for r in rounds)
-            ccpu = statistics.median(r["proc"]["client_cpu_pct"] for r in rounds)
-            rss = max(r["proc"]["daemon_rss_peak_kb"] for r in rounds) / 1024
-            lines.append(f"| {key} | {tr} | {p50:.3f} | {p95:.3f} | {p99:.3f} | {dcpu:.1f} "
-                         f"| {ccpu:.1f} | {rss:.0f} |")
-    return "\n".join(lines)
+def run_stream(bench: Bench, work: Stream, serial: int) -> dict[str, float]:
+    """Run one task that streams the workload ``reps`` times; return the median metrics."""
+    tab = f"bench-tab-{serial}"
+    ids = [f"s{serial}r{rep}" for rep in range(work.reps)]
+    params = [{"id": run_id, "n": work.n, "size": work.size, "rate": work.rate} for run_id in ids]
+    (bench.sea_dir / "params.json").write_text(json.dumps(params), encoding="utf-8")
+    viewers = [bench.viewer(work.pair) for _ in range(work.viewers)]
+    reps = []
+    try:
+        for viewer in viewers:
+            viewer.ask(120.0, op="open")
+        viewers[0].tell(op="send", cmd=bench.run_command(work.pair, tab))
+        for run_id in ids:
+            reps.append(measure_stream(bench, work, viewers, run_id))
+            if run_id == ids[-1]:
+                ended = {"type": "status", "tabId": tab, "running": False}
+                viewers[0].tell(op="await", match=ended)
+            (bench.sea_dir / f"{run_id}.release").write_text("", encoding="utf-8")
+        viewers[0].answer(120.0)
+        viewers[0].tell(op="send", cmd={"type": "closeTab", "tabId": tab})
+        time.sleep(0.3)
+    finally:
+        for run_id in ids:  # a task left waiting would hold its daemon for minutes
+            (bench.sea_dir / f"{run_id}.go").touch()
+            (bench.sea_dir / f"{run_id}.release").touch()
+        for viewer in viewers:
+            bench.close(viewer)
+    return median_of(reps)
+
+
+def run_replay(bench: Bench, work: Replay, serial: int) -> dict[str, float]:
+    """Open the seeded chat ``reps`` times, each in a fresh tab; return the median metrics."""
+    chat = bench.daemons["B"].chats[work.chat]
+    daemons = involved(bench, work.pair)
+    viewer = bench.viewer(work.pair)
+    reps = []
+    try:
+        viewer.ask(120.0, op="open")
+        for rep in range(work.reps):
+            tab = f"replay-tab-{serial}-{rep}"
+            cmd: dict[str, Any] = {
+                "type": "resumeSession", "chatId": chat["chat"], "taskId": chat["task"],
+                "tabId": tab, "lazy": work.lazy,
+            }
+            if PAIRS[work.pair].machine:
+                cmd["machine"] = PAIRS[work.pair].machine
+            cpu = [daemon.cpu_ns() for daemon in daemons]
+            readings = [daemon.sent_bytes() for daemon in daemons]
+            answer = viewer.ask(900.0, op="replay", cmd=cmd)
+            cpu = [daemon.cpu_ns() - before for daemon, before in zip(daemons, cpu)]
+            sent = [sent_since(before, daemon.sent_bytes())
+                    for daemon, before in zip(daemons, readings)]
+            viewer.tell(op="send", cmd={"type": "closeTab", "tabId": tab})
+            time.sleep(0.3)
+            reps.append({
+                "ms": answer["ns"] / 1e6, "events": answer["events"],
+                "mb": answer["chars"] / 1e6, "mb_per_s": answer["chars"] / answer["ns"] * 1e3,
+                "cpu_ms": sum(cpu) / 1e6, "wire_mb": sent[-1] / 1e6,
+                **({"link_mb": sent[0] / 1e6} if len(sent) > 1 else {}),
+            })
+    finally:
+        bench.close(viewer)
+    return median_of(reps)
+
+
+def age_tasks(bench: Bench, work: Age, serial: int, lanes: list[tuple[str, Viewer]]) -> None:
+    """Run the tasks of *work*, one per lane at a time, each lane going round its tabs."""
+    ids = [f"age{serial}t{task}" for task in range(work.tasks)]
+    params = [
+        {"id": run_id, "n": work.n, "size": work.size, "rate": 0, "single": True}
+        for run_id in ids
+    ]
+    (bench.sea_dir / "params.json").write_text(json.dumps(params), encoding="utf-8")
+    for run_id in ids:  # nobody measures these streams: they start and end by themselves
+        (bench.sea_dir / f"{run_id}.go").touch()
+        (bench.sea_dir / f"{run_id}.release").touch()
+    tabs_of_lane = max(1, work.tabs // len(lanes))
+    for first in range(0, work.tasks, len(lanes)):
+        busy = lanes[: work.tasks - first]
+        for lane, (pair, viewer) in enumerate(busy):
+            tab = f"age-tab-{serial}-{lane}-{first // len(lanes) % tabs_of_lane}"
+            viewer.tell(op="send", cmd=bench.run_command(pair, tab))
+            viewer.tell(op="await", match={"type": "status", "tabId": tab, "running": False})
+        for _pair, viewer in busy:
+            viewer.answer(300.0)
+    for lane, (_pair, viewer) in enumerate(lanes):
+        for tab in range(tabs_of_lane):
+            closed = {"type": "closeTab", "tabId": f"age-tab-{serial}-{lane}-{tab}"}
+            viewer.tell(op="send", cmd=closed)
+
+
+def age_replays(bench: Bench, work: Age, serial: int, lanes: list[tuple[str, Viewer]]) -> None:
+    """Open the long chat of *work* whole, three times in ten across the machine link."""
+    chat = bench.daemons["B"].chats[work.chat]
+    for rep in range(work.replays):
+        pair, viewer = lanes[-1] if rep % 10 in (3, 6, 9) else lanes[0]
+        tab = f"age-replay-{serial}-{rep}"
+        cmd: dict[str, Any] = {
+            "type": "resumeSession", "chatId": chat["chat"], "taskId": chat["task"],
+            "tabId": tab, "lazy": False,
+        }
+        if PAIRS[pair].machine:
+            cmd["machine"] = PAIRS[pair].machine
+        viewer.ask(900.0, op="replay", cmd=cmd)
+        viewer.tell(op="send", cmd={"type": "closeTab", "tabId": tab})
+        time.sleep(0.3)
+
+
+def run_age(bench: Bench, work: Age, serial: int) -> dict[str, float]:
+    """Let both daemons live through the tasks and the replays of *work*; return what it took.
+
+    The last lane's viewer is a page of ``A`` whose tabs run on ``B``
+    across the machine link; the other lanes are pages of ``B``.
+    """
+    pairs = ["page-ws"] * (work.watchers - 1) + ["link"]
+    lanes = [(pair, bench.viewer(pair)) for pair in pairs]
+    began = time.monotonic()
+    try:
+        for _pair, viewer in lanes:
+            viewer.ask(120.0, op="open")
+        steps = [age_tasks, age_replays]
+        for step in reversed(steps) if work.replays_first else steps:
+            step(bench, work, serial, lanes)
+        time.sleep(0.3)
+    finally:
+        for _pair, viewer in lanes:
+            bench.close(viewer)
+    return {
+        "seconds": time.monotonic() - began, "tasks": work.tasks, "replays": work.replays,
+        **{f"rss_mb_{name}": daemon.rss_kb() / 1024 for name, daemon in bench.daemons.items()},
+    }
+
+
+def daemon_clocks(daemon: Daemon) -> tuple[int, int, int]:
+    """Return the time now and *daemon*'s loop time and CPU time so far, in nanoseconds."""
+    return time.monotonic_ns(), daemon.loop_ns(), daemon.cpu_ns()
+
+
+LOAD_KINDS = ("first", "reload1", "reload")
+"""The loads of one browser context, in order: the first load, the reload right after the service
+worker's install, and the reload after that (the steady state: ``reload``)."""
+
+
+def run_page_loads(bench: Bench, work: PageLoads) -> dict[str, float]:
+    """Time first loads and reloads of the page of ``B`` and the daemon's work for each.
+
+    Every load starts on idle daemons.  A first load's share of the
+    daemon's time includes what the page's new service worker fetched.
+    The daemon's time for a load is what it used from the load's start
+    until it was idle again, less what an idle daemon uses in as long
+    (measured right before the load: the stop probe's timer, mostly).
+    """
+    daemon = bench.daemons["B"]
+    url = bench.page_url(work.tls)
+    password = PASSWORD if work.tls else ""
+    loads: dict[str, list[dict[str, float]]] = {kind: [] for kind in LOAD_KINDS}
+    loop_ns: dict[str, list[float]] = {kind: [] for kind in LOAD_KINDS}
+    cpu_ns: dict[str, list[float]] = {kind: [] for kind in LOAD_KINDS}
+    loader = bench.page_loader()
+    try:
+        for _ in range(work.count):
+            for kind in LOAD_KINDS:
+                bench.settle()
+                idle = daemon_clocks(daemon)
+                time.sleep(0.5)
+                before = daemon_clocks(daemon)
+                if kind == "first":
+                    load = loader.ask(120.0, op="first", url=url, password=password)
+                    load["worker"] = loader.ask(120.0, op="worker")["active"]
+                else:
+                    load = loader.ask(120.0, op="reload")
+                bench.settle()
+                after = daemon_clocks(daemon)
+                loads[kind].append(load)
+                share = (after[0] - before[0]) / (before[0] - idle[0])
+                loop_ns[kind].append(after[1] - before[1] - share * (before[1] - idle[1]))
+                cpu_ns[kind].append(after[2] - before[2] - share * (before[2] - idle[2]))
+            loader.ask(60.0, op="close")
+    finally:
+        bench.close(loader)
+    metrics: dict[str, float] = {}
+    samples = SAMPLES.setdefault(work.key, {})
+    for kind in LOAD_KINDS:
+        usable = [load["usable"] for load in loads[kind]]
+        samples[kind] = usable
+        spans = quantiles([round(ms * 1e6) for ms in usable])
+        metrics.update({
+            f"{kind}_p50_ms": spans["p50_ms"], f"{kind}_p95_ms": spans["p95_ms"],
+            f"{kind}_max_ms": spans["max_ms"],
+            f"{kind}_loop_ms": statistics.median(loop_ns[kind]) / 1e6,
+            f"{kind}_cpu_ms": statistics.median(cpu_ns[kind]) / 1e6,
+            f"{kind}_worker": statistics.fmean(bool(load["worker"]) for load in loads[kind]),
+        })
+        for part in ("composer", "history", "dcl", "response_end", "requests", "transfer"):
+            metrics[f"{kind}_{part}"] = statistics.median(load[part] for load in loads[kind])
+    return metrics
+
+
+def load_cycles(loader: Viewer, url: str, password: str, viewers: list[Viewer]) -> int:
+    """Load the page of *url* (a first load, then a reload) until every viewer has answered."""
+    count = 0
+    while any(viewer.lines.empty() for viewer in viewers):
+        loader.ask(120.0, op="first", url=url, password=password)
+        loader.ask(120.0, op="worker")
+        loader.ask(120.0, op="reload")
+        loader.ask(60.0, op="close")
+        count += 2
+    return count
+
+
+def run_loads_under_stream(bench: Bench, work: LoadsUnderStream, serial: int) -> dict[str, float]:
+    """Stream to the viewers while the page of ``B`` is loaded over and over; return the gaps."""
+    tab = f"bench-tab-{serial}"
+    run_id = f"s{serial}r0"
+    params = [{"id": run_id, "n": work.n, "size": work.size, "rate": work.rate}]
+    (bench.sea_dir / "params.json").write_text(json.dumps(params), encoding="utf-8")
+    viewers = [bench.viewer(work.pair) for _ in range(work.viewers)]
+    loader = bench.page_loader()
+    password = PASSWORD if work.tls else ""
+    try:
+        for viewer in viewers:
+            viewer.ask(120.0, op="open")
+        # Chromium is up and the page's files are in the daemon's caches before the stream starts.
+        loader.ask(120.0, op="first", url=bench.page_url(work.tls), password=password)
+        loader.ask(60.0, op="close")
+        viewers[0].tell(op="send", cmd=bench.run_command(work.pair, tab))
+        bench.wait_for(f"{run_id}.armed")
+        for viewer in viewers:
+            viewer.ask(op="collect", id=run_id, n=work.n)
+        (bench.sea_dir / f"{run_id}.go").write_text("", encoding="utf-8")
+        loads = load_cycles(loader, bench.page_url(work.tls), password, viewers)
+        answers = [viewer.answer(STREAM_TIMEOUT) for viewer in viewers]
+        viewers[0].tell(op="await", match={"type": "status", "tabId": tab, "running": False})
+        (bench.sea_dir / f"{run_id}.release").write_text("", encoding="utf-8")
+        viewers[0].answer(120.0)
+        viewers[0].tell(op="send", cmd={"type": "closeTab", "tabId": tab})
+        time.sleep(0.3)
+    finally:
+        (bench.sea_dir / f"{run_id}.go").touch()
+        (bench.sea_dir / f"{run_id}.release").touch()
+        bench.close(loader)
+        for viewer in viewers:
+            bench.close(viewer)
+    if not all(answer["ordered"] for answer in answers):
+        raise RuntimeError(f"{work.key}: events arrived out of order")
+    spans = quantiles([span for answer in answers for span in answer["spans"]])
+    gaps = quantiles([gap for answer in answers for gap in answer["gaps"]])
+    return {
+        "gap_max_ms": gaps["max_ms"], "gap_p99_ms": gaps["p99_ms"],
+        "lat_p99_ms": spans["p99_ms"], "lat_max_ms": spans["max_ms"], "loads": loads,
+    }
+
+
+def run_busy_round_trips(bench: Bench, work: BusyRoundTrips, serial: int) -> dict[str, float]:
+    """Time round trips of one tab while a task streams to another tab of the pair."""
+    tab = f"bench-tab-{serial}"
+    run_id = f"s{serial}r0"
+    params = [{"id": run_id, "n": work.n, "size": work.size, "rate": work.rate}]
+    (bench.sea_dir / "params.json").write_text(json.dumps(params), encoding="utf-8")
+    watcher = bench.viewer(work.pair)
+    asker = bench.viewer(work.pair)
+    match = {"machine": work.cmd["machine"]} if "machine" in work.cmd else {}
+    ask = {"op": "rr", "cmd": work.cmd, "reply": work.reply, "match": match, "count": 20}
+    spans: list[int] = []
+    try:
+        watcher.ask(120.0, op="open")
+        asker.ask(120.0, op="open")
+        asker.ask(30.0, **ask)
+        watcher.tell(op="send", cmd=bench.run_command(work.pair, tab))
+        bench.wait_for(f"{run_id}.armed")
+        watcher.ask(op="collect", id=run_id, n=work.n)
+        (bench.sea_dir / f"{run_id}.go").write_text("", encoding="utf-8")
+        while watcher.lines.empty():
+            answer = asker.ask(600.0, **ask)
+            if answer["error"]:
+                raise RuntimeError(f"{work.key}: the reply carried the error {answer['error']!r}")
+            spans += answer["spans"]
+            time.sleep(0.02)
+        stream = watcher.answer(STREAM_TIMEOUT)
+        watcher.tell(op="await", match={"type": "status", "tabId": tab, "running": False})
+        (bench.sea_dir / f"{run_id}.release").write_text("", encoding="utf-8")
+        watcher.answer(120.0)
+        watcher.tell(op="send", cmd={"type": "closeTab", "tabId": tab})
+        time.sleep(0.3)
+    finally:
+        (bench.sea_dir / f"{run_id}.go").touch()
+        (bench.sea_dir / f"{run_id}.release").touch()
+        bench.close(watcher)
+        bench.close(asker)
+    if not stream["ordered"]:
+        raise RuntimeError(f"{work.key}: events arrived out of order")
+    gaps = quantiles(stream["gaps"])
+    return {
+        **quantiles(spans), "count": len(spans), "gap_max_ms": gaps["max_ms"],
+        "events_per_s": work.n / (stream["total"] / 1e9),
+    }
+
+
+def run_workload(bench: Bench, work: Workload, serial: int) -> dict[str, float]:
+    """Run one workload and return its metrics."""
+    if isinstance(work, Connect):
+        return run_connect(bench, work)
+    if isinstance(work, RoundTrips):
+        return run_round_trips(bench, work)
+    if isinstance(work, Stream):
+        return run_stream(bench, work, serial)
+    if isinstance(work, Age):
+        return run_age(bench, work, serial)
+    if isinstance(work, PageLoads):
+        return run_page_loads(bench, work)
+    if isinstance(work, LoadsUnderStream):
+        return run_loads_under_stream(bench, work, serial)
+    if isinstance(work, BusyRoundTrips):
+        return run_busy_round_trips(bench, work, serial)
+    return run_replay(bench, work, serial)
+
+
+def take_stops(bench: Bench) -> dict[str, Any]:
+    """Return what the stop probe of each daemon noted since the last call.
+
+    A daemon of an older checkout (``--tree``) has no probe and notes nothing.
+    """
+    noted: dict[str, Any] = {}
+    for name, daemon in bench.daemons.items():
+        try:
+            noted[name] = daemon.stops()
+        except RuntimeError:
+            noted[name] = {"stops": [], "collections": []}
+    return noted
+
+
+PRIORITIES = {
+    "fifo": ["chrt", "-f", "-p", "10"],
+    "nice": ["renice", "-n", "-20", "-p"],
+}
+"""The command that raises a process's priority, by the name of ``--priority``."""
+
+
+def raise_priority(how: str) -> bool:
+    """Raise the priority of this process, and so of every child it starts; say whether it did.
+
+    ``fifo`` is the real-time class (nothing of the machine's other work
+    pre-empts the benchmark), ``nice`` the highest ordinary priority;
+    both need ``sudo`` without a password, and without it the benchmark
+    runs at the priority it was started with.
+    """
+    if how not in PRIORITIES:
+        return False
+    done = subprocess.run(
+        ["sudo", "-n", *PRIORITIES[how], str(os.getpid())], capture_output=True, check=False,
+    )
+    return done.returncode == 0
+
+
+def start_profiles(bench: Bench, work: Workload, where: Path) -> list[subprocess.Popen[bytes]]:
+    """Attach a sampling profiler to every daemon *work* passes; its stacks go to *where*."""
+    where.mkdir(parents=True, exist_ok=True)
+    name = work.key.replace("/", "_")
+    return [
+        subprocess.Popen(
+            ["sudo", "-n", sys.executable, "-m", "profiling.sampling", "attach", "-a",
+             "--mode", "cpu", "-r", "4khz", "--collapsed",
+             "-o", str(where / f"{name}-{daemon.name}.txt"), str(daemon.pid)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        for daemon in involved(bench, getattr(work, "pair", "link"))
+    ]
+
+
+def stop_profiles(profilers: list[subprocess.Popen[bytes]]) -> None:
+    """Interrupt the profilers, which write their stacks as they end."""
+    for profiler in profilers:
+        subprocess.run(["sudo", "-n", "pkill", "-INT", "-P", str(profiler.pid)], check=False)
+    for profiler in profilers:
+        profiler.wait(60)
+
+
+def parse_cpus(text: str) -> set[int]:
+    """Return the processors a list such as ``20-27,60-67`` names."""
+    cpus: set[int] = set()
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def terminated(signum: int, frame: object) -> None:
+    """Turn a termination signal into an exit, so that the benchmark stops what it started."""
+    raise SystemExit(128 + signum)
 
 
 def main() -> None:
-    """Parse arguments, run the benchmark, write JSON and print a table."""
-    ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rounds", type=int, default=3)
-    ap.add_argument("--transports", nargs="+", default=["wss", "wss-nocomp"])
-    ap.add_argument("--connects", type=int, default=50)
-    ap.add_argument("--pings", type=int, default=2000)
-    ap.add_argument("--models-reqs", type=int, default=300)
-    ap.add_argument("--burst-events", type=int, default=5000)
-    ap.add_argument("--burst-payloads", nargs="+", type=int, default=[200, 4096])
-    ap.add_argument("--burst-clients", nargs="+", type=int, default=[1, 4])
-    ap.add_argument("--burst-gaps-us", nargs="+", type=int, default=[0, 2000])
-    ap.add_argument("--chunk-chars", type=int, default=40)
-    ap.add_argument(
-        "--task-configs", nargs="+", default=["1000:5000:0", "1000:5000:3", "2000:0:0"],
-        help="real-task workloads as chunks:gap_us:viewers",
-    )
-    ap.add_argument("--port", type=int, default=0)
-    ap.add_argument(
-        "--out", default=str(kiss_tmp_dir() / "transport_bench" / "results.json"),
-        help="raw results file (default: %(default)s)",
-    )
+    """Run the chosen set of workloads and write the results."""
+    signal.signal(signal.SIGTERM, terminated)
+    default_out = kiss_tmp_dir() / "transport_bench" / "results.json"
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0])
+    ap.add_argument("--set", choices=sorted(SETS), default="dev")
+    ap.add_argument("--only", default="", help="run the workloads whose name contains this")
+    ap.add_argument("--out", default=str(default_out),
+                    help=f"raw results file (default: {default_out})")
+    ap.add_argument("--priority", choices=[*PRIORITIES, "none"], default="nice")
+    ap.add_argument("--profile", default="", help="directory for the daemons' sampled stacks")
+    ap.add_argument("--tree", action="append", default=[], metavar="PARTY=DIR",
+                    help="run a party (A, B or clients) from the checkout DIR: a mixed-version run")
+    ap.add_argument("--src", default="", metavar="DIR",
+                    help="measure the product code of the checkout DIR with these scripts")
+    ap.add_argument("--cpus", default="", metavar="LIST",
+                    help="the processors of the benchmark and its processes, e.g. 20-27,60-67")
+    ap.add_argument("--no-probe", action="store_true",
+                    help="run the daemons without the timer of their stop probe")
     ns = ap.parse_args()
-    results = asyncio.run(run_all(ns))
-    out = Path(ns.out)
+    if ns.cpus:
+        os.sched_setaffinity(0, parse_cpus(ns.cpus))
+    trees = {party: Path(tree).resolve() for party, tree in (one.split("=", 1) for one in ns.tree)}
+    out = Path(ns.out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(results, indent=1))
-    print(_fmt_table(results))
-    print(f"\nraw results: {out}")
+    results: dict[str, Any] = {
+        "set": ns.set, "priority": ns.priority if raise_priority(ns.priority) else "none",
+        "load_before": os.getloadavg()[0],
+        "trees": {party: str(tree) for party, tree in trees.items()},
+        "src": ns.src, "cpus": ns.cpus, "probe": not ns.no_probe,
+        "workloads": {}, "errors": {}, "stops": {}, "spans": {},
+    }
+    tmp = Path(tempfile.mkdtemp(prefix="run-", dir=out.parent))
+    started = time.monotonic()
+    src = Path(ns.src).resolve() if ns.src else None
+    bench = Bench(
+        tmp, out.parent / "logs", SET_SEEDS.get(ns.set, SEEDS), trees, src, not ns.no_probe,
+    )
+    results["remote_host"] = bench.remote_host
+    try:
+        results["stops"]["start"] = take_stops(bench)
+        for serial, work in enumerate(SETS[ns.set]):
+            if ns.only not in work.key:
+                continue
+            bench.settle()
+            began = time.monotonic()
+            wall = time.time()
+            profilers = start_profiles(bench, work, Path(ns.profile)) if ns.profile else []
+            try:
+                metrics = run_workload(bench, work, serial)
+            except (RuntimeError, TimeoutError, OSError, KeyError) as exc:
+                results["errors"][work.key] = repr(exc)
+                print(f"FAILED {work.key}: {exc!r}", flush=True)
+                continue
+            finally:
+                stop_profiles(profilers)
+                results["stops"][work.key] = take_stops(bench)
+                results["spans"][work.key] = [wall, time.time()]
+            results["workloads"][work.key] = metrics
+            shown = " ".join(f"{name}={value:.4g}" for name, value in metrics.items())
+            print(f"{work.key} [{time.monotonic() - began:.0f}s] {shown}", flush=True)
+        results["rss_mb"] = {name: daemon.rss_kb() / 1024 for name, daemon in bench.daemons.items()}
+    finally:
+        bench.stop()
+        shutil.rmtree(tmp, ignore_errors=True)
+    results["samples"] = SAMPLES
+    results["load_after"] = os.getloadavg()[0]
+    results["seconds"] = time.monotonic() - started
+    out.write_text(json.dumps(results, indent=1), encoding="utf-8")
+    print(f"wrote {out} ({results['seconds']:.0f}s, {len(results['errors'])} failed)", flush=True)
 
 
 if __name__ == "__main__":

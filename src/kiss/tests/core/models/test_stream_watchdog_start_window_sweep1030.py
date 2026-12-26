@@ -153,11 +153,12 @@ def test_a_stop_as_the_watchdog_is_disarmed_still_closes_the_stream(hook: Any) -
     stream = _Stream()
     events = stop_aware_events(stream, stall_timeout=_STALL, name=_NAME)
     assert next(events) == "first"
+    previous = sys.getprofile()
     sys.setprofile(hook)
     try:
         with pytest.raises(KeyboardInterrupt):
             events.close()
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
     assert stream.closed, "the Stop in the disarm skipped the stream's close"
     assert _no_watchdog_within(5.0), "the Stop in the disarm left the watchdog running"

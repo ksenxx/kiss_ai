@@ -157,29 +157,86 @@
     }
   }
 
+  /** Whether *kind* sounds in this browser, as the storage has it. */
+  function storedOn(kind) {
+    const own = stored(KINDS[kind].key);
+    const on =
+      own === null && KINDS[kind].oldKey ? stored(KINDS[kind].oldKey) : own;
+    return on !== 'off';
+  }
+
   /**
-   * Read what this browser plays from its storage, and show it.  Also
-   * the page's `storage` listener: whichever key another page of the
-   * profile changed (every key on a `clear()`), all are read again.
-   * A sound stored by a page that knows more sounds than this one is
-   * no choice here, nor is a volume that is no percentage.
+   * The sound the storage has this browser play for *kind*.  A sound
+   * stored by a page that knows more sounds than this one is no
+   * choice here.
    */
-  function load() {
-    for (const kind of Object.keys(KINDS)) {
-      const own = stored(KINDS[kind].key);
-      const on =
-        own === null && KINDS[kind].oldKey ? stored(KINDS[kind].oldKey) : own;
-      const id = stored(KINDS[kind].key + 'Choice');
-      chosen[kind] = {
-        on: on !== 'off',
-        id: known(kind, id) ? id : KINDS[kind].sounds[0][0],
-      };
-    }
+  function storedChoice(kind) {
+    const id = stored(KINDS[kind].key + 'Choice');
+    return known(kind, id) ? id : KINDS[kind].sounds[0][0];
+  }
+
+  /** Read the volume from the storage: one that is no percentage is full. */
+  function readVolume() {
     const text = stored(VOLUME_KEY);
     const percent = text ? Number(text) : NaN;
     volume = percent >= 0 && percent <= 100 ? percent / 100 : 1;
+  }
+
+  /** Show what this browser plays, and play it so where it sounds now. */
+  function show() {
     render();
     // @@singularity:tune-rings-load@@
+  }
+
+  /** Read what this browser plays from its storage, and show it. */
+  function load() {
+    for (const kind of Object.keys(KINDS)) {
+      chosen[kind] = {on: storedOn(kind), id: storedChoice(kind)};
+    }
+    readVolume();
+    show();
+  }
+
+  /**
+   * The page's `storage` listener: another page of the profile changed
+   * *event*.key, or cleared the storage (no key): every choice is read
+   * again.  Only a choice the key holds is read otherwise (whether a
+   * kind sounds, or which sound it plays), so that a choice the
+   * browser had no room to keep (a full storage) is not undone by a
+   * change of another key; an event of another storage (a frame's
+   * session storage) tells of no choice.  A choice read again is told
+   * to the page (`kiss-sounds-change` on the window: main.js paints
+   * the Projects page, which shows what a project inherits).
+   */
+  function follow(event) {
+    let area = null;
+    try {
+      area = global.localStorage;
+    } catch (_e) {}
+    if (!area || event.storageArea !== area) return;
+    if (event.key === null) {
+      load();
+    } else {
+      let read = event.key === VOLUME_KEY;
+      for (const kind of Object.keys(KINDS)) {
+        const {key, oldKey} = KINDS[kind];
+        // The older page's key holds a kind's box only while its own
+        // key holds nothing.
+        const held = event.key === oldKey && stored(key) === null;
+        if (event.key === key || held) {
+          chosen[kind].on = storedOn(kind);
+          read = true;
+        }
+        if (event.key === key + 'Choice') {
+          chosen[kind].id = storedChoice(kind);
+          read = true;
+        }
+      }
+      if (!read) return;
+      if (event.key === VOLUME_KEY) readVolume();
+      show();
+    }
+    global.dispatchEvent(new global.CustomEvent('kiss-sounds-change'));
   }
 
   // @@singularity:tune-rings@@
@@ -188,11 +245,10 @@
    * Choose the sound of a kind, for this browser.
    *
    * @param {string} kind A kind of sound: a key of KINDS.
-   * @param {string} id One of the kind's sounds; any other id is
-   *     ignored.
+   * @param {string} id One of the kind's sounds (its list offers no
+   *     other).
    */
   function setChoice(kind, id) {
-    if (!known(kind, id)) return;
     chosen[kind].id = id;
     store(KINDS[kind].key + 'Choice', id);
     render();
@@ -218,24 +274,19 @@
   function setEnabled(kind, on) {
     chosen[kind].on = !!on;
     store(KINDS[kind].key, on ? 'on' : 'off');
-    render();
-    // @@singularity:tune-rings-enabled@@
+    show();
   }
 
   /**
    * Set how loud the sounds of this page are, for this browser.  The
    * next sound to start takes it.
    *
-   * @param {number} level From 0 to 1; a level beyond is taken for
-   *     the nearest of the two, and what is no number is ignored.
+   * @param {number} level From 0 to 1 (the slider's percent).
    */
   function setVolume(level) {
-    const next = Math.min(1, Math.max(0, Number(level)));
-    if (Number.isNaN(next)) return;
-    volume = next;
+    volume = level;
     store(VOLUME_KEY, String(Math.round(volume * 100)));
-    render();
-    // @@singularity:tune-rings-volume@@
+    show();
   }
 
   /**
@@ -555,7 +606,7 @@
   document
     .getElementById('cfg-sounds-test')
     .addEventListener('click', () => preview('receive', chosen.receive.id));
-  global.addEventListener('storage', load);
+  global.addEventListener('storage', follow);
   document.addEventListener('pointerdown', soundDeferred, true);
   document.addEventListener('keydown', soundDeferred, true);
   load();
@@ -566,10 +617,7 @@
     // @@singularity:ring-export@@
     sounds,
     choice,
-    setChoice,
     enabled,
-    setEnabled,
     level,
-    setVolume,
   };
 })(window);

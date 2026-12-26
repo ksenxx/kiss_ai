@@ -26,17 +26,19 @@ check stayed behind in tests/webapp.
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
+import contextlib
 import json
 import os
 import tempfile
 import threading
 import unittest
+from collections.abc import AsyncIterator
 from typing import Any
 
 from kiss.server.sorcar import API, ApiCommand, validate_command
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import open_local_connection
+from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
+from kiss.tests.server.parallel_agent_harness import run_on_loop, shutdown_server, stop_loop
 
 
 class TestValidateCommand(unittest.TestCase):
@@ -102,102 +104,86 @@ class TestServerApiOverLocalConnection(unittest.TestCase):
     """The live daemon dispatcher enforces the API over a real local connection."""
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
+        # Each stage is undone by a cleanup registered as it is set up, so
+        # a failed start still stops the server and the loop; a shutdown
+        # that fails or overruns raises instead of closing a running loop.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
         self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True
-        )
-        self.loop_thread.start()
+        loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        loop_thread.start()
+        self.addCleanup(stop_loop, self.loop, loop_thread)
         self.server = RemoteAccessServer(
-            local_endpoint_file=os.path.join(self.tmp.name, "sorcar-local.json"),
-            url_file=os.path.join(self.tmp.name, "remote-url.json"),
+            local_endpoint_file=os.path.join(tmp.name, "sorcar-local.json"),
+            url_file=os.path.join(tmp.name, "remote-url.json"),
         )
+        self.addCleanup(shutdown_server, self.server, self.loop)
         # Loopback WSS on an ephemeral port: the production ``_ws_handler``
         # without the public daemon's tunnel, URL file and watchdogs.
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_private_async(), self.loop,
-        ).result(timeout=30)
+        run_on_loop(self.loop, self.server.start_private_async(), timeout=30)
 
-    def tearDown(self) -> None:
-        concurrent.futures.wait(
-            [asyncio.run_coroutine_threadsafe(self.server.stop_async(), self.loop)],
-            timeout=30,
-        )
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-        self.tmp.cleanup()
+    @contextlib.asynccontextmanager
+    async def _connection(
+        self,
+    ) -> AsyncIterator[tuple[LocalReader, LocalWriter]]:
+        """Open a local connection to the daemon, closed when the block ends."""
+        reader, writer = await open_local_connection(self.server)
+        try:
+            yield reader, writer
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
-    def _roundtrip(
-        self, cmd: dict[str, Any], want_type: str
+    @staticmethod
+    async def _exchange(
+        reader: LocalReader, writer: LocalWriter,
+        sent: list[Any], want_type: str | None,
     ) -> dict[str, Any]:
-        """Send *cmd* over a fresh local connection; return the first
-        received event of type *want_type*."""
+        """Write each of *sent* as a JSON line; return the first reply of type *want_type*.
 
-        async def _talk() -> dict[str, Any]:
-            reader, writer = await open_local_connection(self.server)
-            try:
-                writer.write(json.dumps(cmd).encode() + b"\n")
-                await writer.drain()
-                while True:
-                    line = await asyncio.wait_for(
-                        reader.readline(), timeout=10
-                    )
-                    if not line:
-                        raise AssertionError(
-                            f"connection closed before a {want_type!r} event"
-                        )
-                    event: dict[str, Any] = json.loads(line)
-                    if event.get("type") == want_type:
-                        return event
-            finally:
-                writer.close()
-                await writer.wait_closed()
+        With *want_type* None the very first reply is returned, whatever
+        its type: the cases whose earlier values must draw no reply.
+        """
+        for value in sent:
+            writer.write(json.dumps(value).encode() + b"\n")
+        await writer.drain()
+        while True:
+            line = await asyncio.wait_for(reader.readline(), timeout=10)
+            if not line:
+                raise AssertionError(f"connection closed before a {want_type!r} event")
+            event: dict[str, Any] = json.loads(line)
+            if want_type is None or event.get("type") == want_type:
+                return event
 
-        return asyncio.run_coroutine_threadsafe(_talk(), self.loop).result(
-            timeout=15
-        )
+    async def _talk(self, sent: list[Any], want_type: str | None) -> dict[str, Any]:
+        """Run :meth:`_exchange` over a fresh connection."""
+        async with self._connection() as (reader, writer):
+            return await self._exchange(reader, writer, sent, want_type)
+
+    def _roundtrip(self, sent: list[Any], want_type: str | None) -> dict[str, Any]:
+        """Run :meth:`_talk` on the daemon's loop; one that overruns is cancelled there."""
+        result: dict[str, Any] = run_on_loop(self.loop, self._talk(sent, want_type), timeout=15)
+        return result
 
     def test_unknown_command_gets_error_reply(self) -> None:
-        event = self._roundtrip(
-            {"type": "bogusCommand", "tabId": "tab-x"}, "error"
-        )
+        event = self._roundtrip([{"type": "bogusCommand", "tabId": "tab-x"}], "error")
         self.assertEqual(event["text"], "Unknown command: bogusCommand")
         self.assertEqual(event["tabId"], "tab-x")
 
     def test_missing_required_field_gets_error_reply(self) -> None:
-        event = self._roundtrip({"type": "userAnswer"}, "error")
+        event = self._roundtrip([{"type": "userAnswer"}], "error")
         self.assertEqual(
             event["text"], "Invalid userAnswer command: missing answer"
         )
         self.assertNotIn("tabId", event)
 
     def test_non_object_command_is_dropped_connection_survives(self) -> None:
-        async def _talk() -> dict[str, Any]:
-            reader, writer = await open_local_connection(self.server)
-            try:
-                writer.write(b'["not", "an", "object"]\n')
-                writer.write(
-                    json.dumps({"type": "bogusCommand"}).encode() + b"\n"
-                )
-                await writer.drain()
-                line = await asyncio.wait_for(reader.readline(), timeout=10)
-                event: dict[str, Any] = json.loads(line)
-                return event
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        event = asyncio.run_coroutine_threadsafe(_talk(), self.loop).result(
-            timeout=15
-        )
+        event = self._roundtrip([["not", "an", "object"], {"type": "bogusCommand"}], None)
         self.assertEqual(event.get("type"), "error")
         self.assertEqual(event.get("text"), "Unknown command: bogusCommand")
 
     def test_valid_api_command_reaches_its_handler(self) -> None:
-        event = self._roundtrip(
-            {"type": "activeTasksQuery"}, "activeTasksResponse"
-        )
+        event = self._roundtrip([{"type": "activeTasksQuery"}], "activeTasksResponse")
         self.assertIn("tabs", event)
         self.assertEqual(event["count"], 0)
 
@@ -209,60 +195,27 @@ class TestServerApiOverLocalConnection(unittest.TestCase):
         ``ServerApi.auth`` instead of replying ``Unknown command``.
         """
 
-        async def _talk() -> dict[str, Any]:
-            reader, writer = await open_local_connection(self.server)
-            try:
-                writer.write(
-                    json.dumps({"type": "auth", "password": "x"}).encode() + b"\n"
-                )
-                writer.write(
-                    json.dumps({"type": "activeTasksQuery"}).encode() + b"\n"
-                )
-                await writer.drain()
-                line = await asyncio.wait_for(reader.readline(), timeout=10)
-                event: dict[str, Any] = json.loads(line)
-                return event
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        event = asyncio.run_coroutine_threadsafe(_talk(), self.loop).result(
-            timeout=15
+        event = self._roundtrip(
+            [{"type": "auth", "password": "x"}, {"type": "activeTasksQuery"}], None,
         )
         self.assertEqual(event.get("type"), "activeTasksResponse", event)
 
     def test_error_reply_goes_only_to_the_sender(self) -> None:
-        async def _talk() -> tuple[dict[str, Any], dict[str, Any]]:
-            reader_a, writer_a = await open_local_connection(self.server)
-            reader_b, writer_b = await open_local_connection(self.server)
-            try:
-                writer_a.write(
-                    json.dumps({"type": "bogusCommand"}).encode() + b"\n"
-                )
-                await writer_a.drain()
-                line_a = await asyncio.wait_for(
-                    reader_a.readline(), timeout=10
-                )
-                writer_b.write(
-                    json.dumps({"type": "activeTasksQuery"}).encode() + b"\n"
-                )
-                await writer_b.drain()
-                line_b = await asyncio.wait_for(
-                    reader_b.readline(), timeout=10
-                )
-                return json.loads(line_a), json.loads(line_b)
-            finally:
-                writer_a.close()
-                writer_b.close()
-                await writer_a.wait_closed()
-                await writer_b.wait_closed()
-
-        event_a, event_b = asyncio.run_coroutine_threadsafe(
-            _talk(), self.loop
-        ).result(timeout=15)
+        event_a, event_b = run_on_loop(self.loop, self._two_senders(), timeout=15)
         self.assertEqual(event_a.get("type"), "error")
         self.assertEqual(event_a.get("text"), "Unknown command: bogusCommand")
         self.assertEqual(event_b.get("type"), "activeTasksResponse")
+
+    async def _two_senders(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """An unknown command on one connection, then a valid one on a second.
+
+        Each returns its first reply: the second connection's must be its
+        own answer, not the first one's error.
+        """
+        async with self._connection() as a, self._connection() as b:
+            event_a = await self._exchange(*a, [{"type": "bogusCommand"}], None)
+            event_b = await self._exchange(*b, [{"type": "activeTasksQuery"}], None)
+        return event_a, event_b
 
 
 class TestServerApiCodeBindings(unittest.TestCase):

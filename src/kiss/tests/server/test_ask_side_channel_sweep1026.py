@@ -35,13 +35,7 @@ the state is the one charged.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import shutil
-import tempfile
-import threading
-import time
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -53,13 +47,14 @@ from kiss.agents.sorcar.persistence import _add_task
 from kiss.agents.sorcar.sorcar_agent import _agent_usage
 from kiss.server import agent_state, commands
 from kiss.server.agent_state import AgentState
-from kiss.server.server import AgentServer
-from kiss.tests.local_ws import fake_daemon
+from kiss.tests.conftest import wait_for
+from kiss.tests.local_ws import ThreadedFakeDaemon
+from kiss.tests.server.conftest import make_capturing_server
 
 pytestmark = pytest.mark.usefixtures("clean_registry")
 
 
-class _UnconfirmedStopDaemon:
+class _UnconfirmedStopDaemon(ThreadedFakeDaemon):
     """A daemon stand-in whose task dies on ``stop`` but never confirms it.
 
     Sends ``status running=true``; on the client's ``stop`` it sends
@@ -69,24 +64,9 @@ class _UnconfirmedStopDaemon:
 
     def __init__(self) -> None:
         """Serve the stand-in from a thread with its own event loop."""
-        self._dir = Path(tempfile.mkdtemp(prefix="kiss_ask_unconfirmed_"))
-        self.endpoint_file = self._dir / "sorcar-local.json"
-        self._loop = asyncio.new_event_loop()
-        self._stop = asyncio.Event()
-        self._ready = threading.Event()
-        self._thread = threading.Thread(
-            target=self._loop.run_until_complete, args=(self._main(),), daemon=True,
-        )
-        self._thread.start()
-        if not self._ready.wait(timeout=30):
-            raise RuntimeError("stand-in daemon did not start")
+        super().__init__("kiss_ask_unconfirmed_")
 
-    async def _main(self) -> None:
-        async with fake_daemon(self._dir, self._serve, endpoint_file=self.endpoint_file):
-            self._ready.set()
-            await self._stop.wait()
-
-    async def _serve(self, ws: ServerConnection) -> None:
+    async def _handle(self, ws: ServerConnection) -> None:
         tab_id = json.loads(await ws.recv()).get("tabId", "")
         await ws.send(json.dumps({"type": "status", "running": True, "tabId": tab_id}))
         try:
@@ -102,22 +82,22 @@ class _UnconfirmedStopDaemon:
         except Exception:
             return
 
-    def close(self) -> None:
-        """Shut down the listener and remove the temp endpoint dir."""
-        self._loop.call_soon_threadsafe(self._stop.set)
-        self._thread.join(timeout=10)
-        self._loop.close()
-        shutil.rmtree(self._dir, ignore_errors=True)
+
+_DEADLINE = 2.0
 
 
 @pytest.fixture
 def daemon(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """A running :class:`_UnconfirmedStopDaemon` with short client deadlines."""
+    """A running :class:`_UnconfirmedStopDaemon` with short client deadlines.
+
+    The deadline also bounds the connect (``open_timeout``) and the grace
+    covers the stand-in's spend report, so both leave room for a loaded host.
+    """
     stand_in = _UnconfirmedStopDaemon()
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(stand_in.endpoint_file))
-    monkeypatch.setattr(commands, "_ASK_TIMEOUT_SECONDS", 0.3)
-    monkeypatch.setattr(daemon_client, "_STOP_CONFIRM_GRACE_SECONDS", 0.5)
+    monkeypatch.setattr(commands, "_ASK_TIMEOUT_SECONDS", _DEADLINE)
+    monkeypatch.setattr(daemon_client, "_STOP_CONFIRM_GRACE_SECONDS", 2.0)
     yield stand_in
     stand_in.close()
 
@@ -127,36 +107,11 @@ def test_unconfirmed_stop_timeout_carries_the_spend_seen_so_far(daemon: Any) -> 
     with pytest.raises(daemon_client.StopUnconfirmedTimeoutError) as excinfo:
         daemon_client.run(
             "never finishes", endpoint_file=daemon.endpoint_file,
-            timeout=0.3, stop_on_timeout=True,
+            timeout=_DEADLINE, stop_on_timeout=True,
         )
     result = excinfo.value.result
     assert (result.cost, result.tokens, result.steps) == (pytest.approx(0.01), 3, 1)
     assert result.success is False and result.task_id == "ask-child"
-
-
-def _server() -> tuple[AgentServer, list[dict[str, Any]]]:
-    """A real server whose printer's broadcasts land in a list."""
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def _capture(event: dict[str, Any]) -> None:
-        with lock:
-            events.append(event)
-
-    server.printer.broadcast = _capture  # type: ignore[assignment]
-    return server, events
-
-
-def _wait_for_answer(events: list[dict[str, Any]]) -> dict[str, Any]:
-    """Return the ``ask_answer`` broadcast once it lands (bounded)."""
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        for event in list(events):
-            if event.get("type") == "ask_answer":
-                return event
-        time.sleep(0.02)
-    raise AssertionError("no ask_answer broadcast")
 
 
 def test_ask_through_the_command_charges_the_live_owner(daemon: Any) -> None:
@@ -175,11 +130,12 @@ def test_ask_through_the_command_charges_the_live_owner(daemon: Any) -> None:
     )
     state.is_task_active = True
     agent_state.register(state)
-    server, events = _server()
+    server, events = make_capturing_server()
 
     server._cmd_append_user_message({"tabId": "tab-ask", "prompt": "/ask why?"})
 
-    answer = _wait_for_answer(events)
+    assert wait_for(lambda: any(e.get("type") == "ask_answer" for e in events))
+    [answer] = [e for e in events if e.get("type") == "ask_answer"]
     assert answer["success"] is False and answer["taskId"] == owner_task
     assert "did not finish" in answer["text"]
     assert state.pending_user_messages == []

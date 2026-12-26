@@ -12,7 +12,14 @@
 //     nothing stored) sends its frames bare: no password key at all;
 //   * the auth frame says the page joins the parts of a big frame
 //     (`parts: true`), and the shim joins them (`_joinPart`): the page
-//     sees the frame whole, a part out of sequence is dropped.
+//     sees the frame whole, a part out of sequence is dropped;
+//   * the auth frame says the page takes several frames in one
+//     (`bundle: true`), and the shim handles each frame of a bundle in
+//     order (`_bundleFrames`), a frame it cannot handle included;
+//   * the auth frame says the page gathers the slices of a transcript
+//     (`slices: true`), and the shim gathers them (`_joinSlice`): the
+//     page sees the one frame with every event, the slices of a
+//     transcript the daemon gave up are dropped.
 const assert = require('assert');
 const {
   newAuthDom,
@@ -51,13 +58,16 @@ async function run() {
     const {window} = newAuthDom('http://127.0.0.1:8787/');
     window.localStorage.setItem('sorcar-remote-pwd', 'Secret20Chars0000000');
     const sockets = [];
-    installFakeWebSocket(window, sockets);
+    // Born CONNECTING, as a browser's socket is: what the app posts
+    // before the open is queued, not sent (a send would throw).
+    installFakeWebSocket(window, sockets, {connecting: true});
     const timers = installFakeTimers(window);
     bootShim(window);
     const transport = window.acquireTransport();
     transport.postMessage({type: 'ready'});
     transport.postMessage({});
     const sock = sockets[0];
+    assert.deepStrictEqual(frames(sock), [], 'nothing leaves before the open');
     sock.fireOpen();
     sock.fireMessage({type: 'auth_ok'});
     transport.postMessage({type: 'runTask', prompt: 'a "quoted" {thing}'});
@@ -66,7 +76,7 @@ async function run() {
       // The daemon answers the batch's ping; the held frame goes out.
       sock.fireMessage({type: 'pong'});
       assert.deepStrictEqual(frames(sock), [
-        {type: 'auth', password: 'Secret20Chars0000000', parts: true},
+        {type: 'auth', password: 'Secret20Chars0000000', parts: true, bundle: true, slices: true},
         {password: 'Secret20Chars0000000', type: 'ready'},
         {password: 'Secret20Chars0000000'},
         {password: 'Secret20Chars0000000', type: 'ping'},
@@ -86,7 +96,7 @@ async function run() {
       openNextSocket(sockets, timers, 0);
       sockets[1].fireOpen();
       assert.deepStrictEqual(frames(sockets[1]), [
-        {type: 'auth', password: '', parts: true},
+        {type: 'auth', password: '', parts: true, bundle: true, slices: true},
       ]);
       ok('post-auth auth_failed forgets the password; the reconnect probes with ""');
     } catch (err) {
@@ -111,7 +121,7 @@ async function run() {
       // ping, then a live frame.  Socket 1 confirmed its own batch, so
       // nothing of it is sent again.
       assert.deepStrictEqual(frames(sockets[1]).slice(1), [
-        {type: 'auth', password: 'NewPassword000000000', parts: true},
+        {type: 'auth', password: 'NewPassword000000000', parts: true, bundle: true, slices: true},
         {password: 'NewPassword000000000', type: 'getConfig'},
         {password: 'NewPassword000000000', type: 'ping'},
         {password: 'NewPassword000000000', type: 'ping'},
@@ -139,7 +149,7 @@ async function run() {
     transport.postMessage({type: 'getConfig'});
     try {
       assert.deepStrictEqual(frames(sock), [
-        {type: 'auth', password: '', parts: true},
+        {type: 'auth', password: '', parts: true, bundle: true, slices: true},
         {type: 'ready'},
         {type: 'ping'},
         {type: 'getConfig'},
@@ -196,7 +206,7 @@ async function run() {
     transport.postMessage({type: 'ping'});
     try {
       assert.deepStrictEqual(frames(sock), [
-        {type: 'auth', password: 'Secret20Chars0000000', parts: true},
+        {type: 'auth', password: 'Secret20Chars0000000', parts: true, bundle: true, slices: true},
         {
           password: 'Secret20Chars0000000', type: 'saveConfig',
           config: {remote_password: 'Rotated0Password0001'},
@@ -229,7 +239,7 @@ async function run() {
       openNextSocket(sockets, timers, 0);
       sockets[1].fireOpen();
       assert.deepStrictEqual(frames(sockets[1]), [
-        {type: 'auth', password: '', parts: true},
+        {type: 'auth', password: '', parts: true, bundle: true, slices: true},
       ]);
       const refusal = 'Remote access is turned off: no remote password is set.';
       sockets[1].fireMessage({type: 'error', code: 'localhost_only', text: refusal});
@@ -262,7 +272,7 @@ async function run() {
     transport.postMessage({type: 'getConfig'});
     try {
       assert.deepStrictEqual(frames(sock), [
-        {type: 'auth', password: 'Secret20Chars0000000', parts: true},
+        {type: 'auth', password: 'Secret20Chars0000000', parts: true, bundle: true, slices: true},
         {
           password: 'Secret20Chars0000000', type: 'saveConfig',
           config: {remote_password: ''},
@@ -310,7 +320,7 @@ async function run() {
       });
     try {
       assert.deepStrictEqual(frames(sock).slice(0, 1), [
-        {type: 'auth', password: '', parts: true},
+        {type: 'auth', password: '', parts: true, bundle: true, slices: true},
       ]);
       received.length = 0;
       part(0, big.slice(0, half), true);
@@ -332,6 +342,148 @@ async function run() {
       ok('the parts of a big frame are joined; a part out of sequence is dropped');
     } catch (err) {
       fail('parts joining', err);
+    }
+    window.close();
+  }
+
+  // 9b. The frames of a burst come as one bundle (the daemon's
+  //     bundle_frame): its head line, then a frame per line.  The page
+  //     sees each in order; a line that cannot be handled is reported
+  //     as an error of its own and the lines after it still arrive.
+  {
+    const {window} = newAuthDom('http://127.0.0.1:8787/');
+    const sockets = [];
+    installFakeWebSocket(window, sockets);
+    const timers = installFakeTimers(window);
+    bootShim(window);
+    const received = [];
+    window.addEventListener('message', (ev) => {
+      if (ev.data && ev.data.type !== 'daemonStatus')
+        received.push(JSON.stringify(ev.data));
+    });
+    window.acquireTransport();
+    const sock = sockets[0];
+    sock.fireOpen();
+    sock.fireMessage({type: 'auth_ok', local: false});
+    sock.fireMessage({type: 'pong'});
+    const head = '{"type": "bundle"}\n';
+    const delta = n => JSON.stringify({type: 'text_delta', text: 'line\n' + n});
+    try {
+      received.length = 0;
+      sock.onmessage({data: head + [delta(1), delta(2), delta(3)].join('\n')});
+      assert.deepStrictEqual(received, [delta(1), delta(2), delta(3)]);
+      ok('the frames of a bundle reach the page one by one, in order');
+
+      received.length = 0;
+      const armed = timers.length;
+      sock.onmessage({data: head + [delta(4), 'not json', delta(5)].join('\n')});
+      assert.deepStrictEqual(received, [delta(4), delta(5)]);
+      assert.strictEqual(timers.length, armed + 1, 'the bad line is reported');
+      assert.throws(() => timers[armed].fn(), window.SyntaxError);
+      // The last line of a bundle fails as a frame on its own does.
+      assert.throws(
+        () => sock.onmessage({data: head + delta(6) + '\nnot json'}),
+        window.SyntaxError,
+      );
+      assert.deepStrictEqual(received, [delta(4), delta(5), delta(6)]);
+      ok('a line that cannot be handled does not take the rest of its bundle');
+    } catch (err) {
+      fail('bundle frames', err);
+    }
+    window.close();
+  }
+
+  // 9c. A transcript comes as slices (the daemon's Transcript): `slice`
+  //     frames that each carry a run of its events under the
+  //     transcript's id, then the frame itself with the last events and
+  //     that id as `sliced`.  The page sees the one frame: its keys in
+  //     their order, every event, no `sliced`.  A plain frame between
+  //     two slices passes through; a slice bigger than a part comes in
+  //     parts; the slices of a transcript the daemon gave up are
+  //     dropped at another's and with the connection; a frame whose
+  //     slices were not gathered is dropped.
+  {
+    const {window} = newAuthDom('http://127.0.0.1:8787/');
+    const sockets = [];
+    installFakeWebSocket(window, sockets);
+    const timers = installFakeTimers(window);
+    bootShim(window);
+    const received = [];
+    window.addEventListener('message', (ev) => {
+      if (ev.data && ev.data.type !== 'daemonStatus')
+        received.push(JSON.stringify(ev.data));
+    });
+    window.acquireTransport();
+    const sock = sockets[0];
+    sock.fireOpen();
+    sock.fireMessage({type: 'auth_ok', local: false});
+    sock.fireMessage({type: 'pong'});
+    const events = Array.from({length: 7}, (_, n) => ({type: 'text_delta', text: 'e' + n}));
+    const slice = (id, from, to) => ({type: 'slice', id, events: events.slice(from, to)});
+    // The frame the slices belong to: `events` between its other keys,
+    // as in a replay, and `sliced` last.
+    const last = (id, from) => ({
+      type: 'task_events', events: events.slice(from), tabId: 't1', sliced: id,
+    });
+    const whole = JSON.stringify({type: 'task_events', events, tabId: 't1'});
+    try {
+      received.length = 0;
+      sock.fireMessage(slice(1, 0, 3));
+      sock.fireMessage(slice(1, 3, 5));
+      assert.deepStrictEqual(received, [], 'a slice shows nothing');
+      sock.fireMessage({type: 'tasks_updated'});
+      sock.fireMessage(last(1, 5));
+      assert.deepStrictEqual(received, [JSON.stringify({type: 'tasks_updated'}), whole]);
+      ok('the slices of a transcript reach the page as one frame; a plain frame passes between them');
+
+      // A slice in two parts (as the daemon serialises a part, see 9),
+      // and a slice that names no list of events.
+      received.length = 0;
+      const text = JSON.stringify(slice(2, 0, 5));
+      const half = Math.ceil(text.length / 2);
+      const part = (seq, data, more) =>
+        sock.onmessage({
+          data:
+            '{"type": "part", "seq": ' + seq + ', "data": ' + JSON.stringify(data) +
+            (more ? ', "more": true}' : '}'),
+        });
+      part(0, text.slice(0, half), true);
+      part(1, text.slice(half), false);
+      assert.deepStrictEqual(received, [], 'the slice a part completes shows nothing');
+      sock.fireMessage({type: 'slice', id: 2});
+      sock.fireMessage(last(2, 5));
+      assert.deepStrictEqual(received, [whole]);
+      ok('a slice that came in parts is gathered like any other');
+
+      // Given up after its first slice: the next transcript starts anew,
+      // and the frame of a transcript whose slices are gone is dropped.
+      received.length = 0;
+      sock.fireMessage(slice(3, 0, 3));
+      sock.fireMessage(slice(4, 0, 5));
+      sock.fireMessage(last(4, 5));
+      assert.deepStrictEqual(received, [whole]);
+      sock.fireMessage(last(3, 3));
+      sock.fireMessage(last(4, 5));
+      assert.deepStrictEqual(received, [whole], 'a frame without its slices is dropped');
+      ok('the slices of a transcript the daemon gave up are dropped at the next one');
+
+      // What was gathered on a connection goes with it: the daemon the
+      // page reaches next counts its transcripts from one again.
+      received.length = 0;
+      sock.fireMessage(slice(1, 0, 5));
+      sock.close();
+      const next = openNextSocket(sockets, timers, 0);
+      next.fireOpen();
+      next.fireMessage({type: 'auth_ok', local: false});
+      next.fireMessage({type: 'pong'});
+      next.fireMessage(last(1, 5));
+      assert.deepStrictEqual(received, [], 'the frame alone is not the transcript');
+      next.fireMessage(slice(1, 0, 5));
+      next.fireMessage(last(1, 5));
+      assert.deepStrictEqual(received, [whole]);
+      ok('a new connection starts with no slice gathered');
+    } catch (err) {
+      fail('transcript slices', err);
     }
     window.close();
   }

@@ -69,6 +69,7 @@ class _ReplayParker:
         self.server = server
         self.gates = {name: (threading.Event(), threading.Event()) for name in names}
         self.thread: threading.Thread | None = None
+        self.error: BaseException | None = None
 
     def _trace(self, frame: FrameType, event: str, arg: Any) -> None:
         """Park the calling thread when it enters a gated function the first time."""
@@ -82,6 +83,8 @@ class _ReplayParker:
         sys.settrace(self._trace)
         try:
             self.server._replay_session(chat_id, tab_id, conn_id=conn_id)
+        except BaseException as exc:  # handed to the test thread by finish()
+            self.error = exc
         finally:
             sys.settrace(None)
 
@@ -106,11 +109,19 @@ class _ReplayParker:
             release.set()
 
     def finish(self) -> bool:
-        """Release every gate and wait for the replay; True when it ended."""
+        """Release every gate and wait for the replay; True when it ended.
+
+        Raises:
+            BaseException: What the replay raised, so a crashed replay
+                fails the test instead of passing its negative checks.
+        """
         self.release_all()
         if self.thread is None:
             return True
         self.thread.join(timeout=30)
+        error, self.error = self.error, None
+        if error is not None:
+            raise error
         return not self.thread.is_alive()
 
 
@@ -126,19 +137,26 @@ class _ServerCase(unittest.TestCase):
     """A real server over a scratch history database."""
 
     def setUp(self) -> None:
+        # Cleanups, registered as each resource is taken, run last-in
+        # first-out even when a later setUp step fails: the parked
+        # replays end before the registry, the database and the
+        # directory go.
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-sweep1030-replay-")
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         clear_agent_states()
+        self.addCleanup(clear_agent_states)
         self.printer = MemoryPrinter()
         self.server = AgentServer(printer=self.printer)
         self.parkers: list[_ReplayParker] = []
+        self.addCleanup(self._finish_parkers)
 
-    def tearDown(self) -> None:
+    def _finish_parkers(self) -> None:
+        """Release and join every replay the test started."""
         for parker in self.parkers:
-            parker.finish()
-        clear_agent_states()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+            parker.release_all()
+        for parker in self.parkers:
+            self.assertTrue(parker.finish(), "a parked replay outlived its test")
 
     def _parker(self, *names: str) -> _ReplayParker:
         parker = _ReplayParker(self.server, *names)

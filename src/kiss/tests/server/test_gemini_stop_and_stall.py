@@ -2,8 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-# ruff: noqa: F811  (the `gemini_endpoint` module fixture is imported from
-# the core/models twin of this file and injected via test parameters)
+# ruff: noqa: F811  (the `gemini_endpoint` fixture is imported from
+# gemini_sse_harness and injected via test parameters)
 """End-to-end tests: a quiet Gemini stream must be stoppable and must time out.
 
 Finding **I2** of ``tmp/audit/03-core-models-c.md``: Gemini was the only
@@ -31,18 +31,15 @@ import time
 
 import pytest
 
+from kiss.core.models.gemini_model import GeminiModel
 from kiss.server.json_printer import JsonPrinter
-from kiss.tests.core.models.gemini_sse_harness import (
+from kiss.tests.core.models.gemini_sse_harness import (  # noqa: F401
     GeminiScript,
     chunk,
+    gemini_endpoint,
     text_part,
 )
-from kiss.tests.core.models.test_gemini_stop_and_stall import (  # noqa: F401
-    _DEADLINE,
-    _MODEL,
-    _make_model,
-    gemini_endpoint,
-)
+from kiss.tests.core.models.test_gemini_stop_and_stall import _DEADLINE, _MODEL
 
 _UNREACHABLE_STALL = 120.0
 
@@ -57,7 +54,15 @@ class TestStopAbortsQuietGeminiStream:
         """One chunk arrives, then silence; Stop must land within seconds."""
         base_url, script = gemini_endpoint
         script.play([chunk([text_part("Working on it")])], after="silent")
-        model = _make_model(monkeypatch, base_url, _UNREACHABLE_STALL)
+        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
+        consumed = threading.Event()
+        model = GeminiModel(
+            _MODEL,
+            api_key="test-key",
+            model_config={"stream_stall_timeout": _UNREACHABLE_STALL},
+            token_callback=lambda token: consumed.set(),
+        )
+        model.initialize("Explain the stop button.")
 
         stop_event = threading.Event()
         printer = JsonPrinter()
@@ -75,16 +80,26 @@ class TestStopAbortsQuietGeminiStream:
 
         worker = threading.Thread(target=target, daemon=True)
         worker.start()
-        assert script.serving.wait(timeout=_DEADLINE), "server never served"
-        time.sleep(0.5)
-        stopped_at = time.monotonic()
-        stop_event.set()
-
-        worker.join(_DEADLINE)
-        assert not worker.is_alive(), (
-            f"generate() still running {_DEADLINE}s after Stop — the stop "
-            f"event never reaches the Gemini stream"
-        )
+        try:
+            try:
+                assert consumed.wait(timeout=_DEADLINE), "the client never consumed the chunk"
+                assert worker.is_alive(), "generate() returned before the Stop"
+                stopped_at = time.monotonic()
+            finally:
+                stop_event.set()
+                worker.join(_DEADLINE)
+                ended_by_stop = not worker.is_alive()
+            assert ended_by_stop, (
+                f"generate() still running {_DEADLINE}s after Stop — the stop "
+                f"event never reaches the Gemini stream"
+            )
+        finally:
+            # Pass or fail, free the silent handler so a generate() the Stop
+            # missed returns; a raise here chains the original failure.
+            script.release.set()
+            worker.join(_DEADLINE)
+            if worker.is_alive():
+                raise AssertionError("generate() still running after the endpoint was released")
         assert isinstance(outcome.get("error"), KeyboardInterrupt)
         elapsed = float(outcome["finished_at"]) - stopped_at  # type: ignore[arg-type]
         assert elapsed < 5.0, f"Stop took {elapsed:.1f}s to land"

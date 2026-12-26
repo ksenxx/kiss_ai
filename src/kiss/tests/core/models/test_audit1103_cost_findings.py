@@ -174,7 +174,7 @@ def _cc(tmp_path: Path) -> ClaudeCodeModel:
     return ClaudeCodeModel("cc/opus", {"work_dir": str(tmp_path), "timeout": 30})
 
 
-def _turn(messages: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+def _turn(messages: list[dict[str, Any]]) -> dict[str, Any]:
     """A multi-request API-billed turn whose ``usage`` sums *messages* (priced value wins)."""
     usage: dict[str, Any] = {}
     for message in messages:
@@ -191,7 +191,6 @@ def _turn(messages: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
         "requests": len(messages),
         "usage": usage,
         "request_usages": [dict(m) for m in messages],
-        **extra,
     }
 
 

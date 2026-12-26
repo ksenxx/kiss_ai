@@ -24,7 +24,6 @@ their own); the concurrent trials then exercise the real race.
 
 from __future__ import annotations
 
-import asyncio
 import os
 
 from kiss.tests.server.test_content_tab_file_links import (
@@ -32,9 +31,8 @@ from kiss.tests.server.test_content_tab_file_links import (
 )
 from kiss.tests.server.test_save_file_command import (
     _open,
-    _run_list,
     _save,
-    _ws_request,
+    assert_racing_saves_have_one_winner,
 )
 
 
@@ -56,26 +54,6 @@ def test_same_size_rewrite_in_the_same_tick_is_a_conflict(harness) -> None:  # n
 
 def test_concurrent_equal_length_saves_have_one_winner(harness) -> None:  # noqa: F811
     target = harness.work_dir / "same_tick_race.txt"
-    for trial in range(8):
+    for _trial in range(8):
         target.write_text("start\n")
-        opened = _open(harness, str(target))
-
-        async def _one(text: str) -> dict:
-            return (await _ws_request(
-                harness,
-                [{
-                    "type": "saveFile", "path": str(target), "content": text,
-                    "version": opened["version"], "token": text.strip(),
-                }],
-                "fileSaved",
-            ))[0]
-
-        async def _both() -> list[dict]:
-            return list(await asyncio.gather(_one("alpha\n"), _one("other\n")))
-
-        replies = _run_list(harness, _both())
-        winners = [r for r in replies if r["ok"]]
-        assert len(winners) == 1, (trial, replies)
-        assert target.read_text() == winners[0]["token"] + "\n"
-        loser = next(r for r in replies if not r["ok"])
-        assert loser.get("conflict") is True, loser
+        assert_racing_saves_have_one_winner(harness, target, ["alpha\n", "other\n"])

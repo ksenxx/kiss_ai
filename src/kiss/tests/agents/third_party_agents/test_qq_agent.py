@@ -19,6 +19,7 @@ import signal
 import socket
 import sys
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -43,12 +44,11 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     raw_post_status,
     recording_server,
     send_pieces,
+    trickle,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, any_call
 
 _SECRET = "kiss-qq-test-secret"
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 def _derive_key(secret: str) -> Ed25519PrivateKey:
@@ -105,27 +105,27 @@ class _QQApiHandler(RecordingHandler):
 class _StoppedInFirstSend(_QQApiHandler):
     """Stops the process as Ctrl-C does, a real SIGINT, while its first message request is open."""
 
-    def _read_raw(self) -> bytes:
-        """Read the request whole, then interrupt the sender of the first message request.
+    def record_request(self, body: Any, **extra: Any) -> dict[str, Any]:
+        """Record the request, then interrupt the sender of the first message request.
 
-        The sender is interrupted once its request is here, body and all:
-        it sends the head and the body one after the other, and on a busy
-        machine a signal sent when the head had come stopped it before the
-        body, so that request was never recorded (two sends counted where
-        the test expects three).
+        The signal follows the record, body and all, so the interrupted
+        request is counted however long this handler waits to answer it
+        (sent sooner, the sender recovered and sent the two later replies
+        before this one was recorded: two sends counted where the test
+        expects three).
 
-        That it was the first is noted before the signal, not read from
-        the requests served: this one is recorded after the signal, and
-        on a busy machine the interrupted sender's next message request
-        arrived first and was interrupted too, outside the test's
-        ``pytest.raises`` (which ended the whole pytest process).
+        That it was the first is marked before the signal, not read from
+        the requests served: on a busy machine the interrupted sender's
+        next message request arrived while this handler waited and was
+        interrupted too, outside the test's ``pytest.raises`` (which ended
+        the whole pytest process).
         """
-        raw = super()._read_raw()
+        entry = super().record_request(body, **extra)
         marks = vars(self.server)
-        if self.path != _TOKEN_PATH and not marks.get("interrupted"):
+        if entry["path"] != _TOKEN_PATH and not marks.get("interrupted"):
             marks["interrupted"] = True
             os.kill(os.getpid(), signal.SIGINT)
-        return raw
+        return entry
 
 
 def _token_hits(api: RecordingServer) -> int:
@@ -169,11 +169,6 @@ def _post_event(port: int, event_type: str, data: dict[str, Any]) -> requests.Re
 def _post_into(answers: list[int], port: int, msg_id: str) -> None:
     """Post a C2C event and note the status it is answered with: the target of a thread."""
     answers.append(_post_event(port, "C2C_MESSAGE_CREATE", _c2c(msg_id)).status_code)
-
-
-def _every_call(_frame_locals: dict[str, Any]) -> bool:
-    """Hold the first call: a *matching* of :class:`Pause`."""
-    return True
 
 
 def _c2c(msg_id: str) -> dict[str, Any]:
@@ -453,7 +448,7 @@ def test_event_is_kept_for_the_sign_in_that_verified_it() -> None:
     answers: list[int] = []
     poster = threading.Thread(target=_post_into, args=(answers, port, "A1"), daemon=True)
     try:
-        with Pause(QQChannelBackend._queue_event.__code__, _every_call) as verified:
+        with Pause(QQChannelBackend._queue_event.__code__, any_call) as verified:
             poster.start()
             assert verified.paused.wait(10)
             authenticate = tools_by_name(agent)["authenticate_qq"]
@@ -506,14 +501,16 @@ def test_tick_stopped_in_its_reply_runs_no_second_task(
 def test_inbox_is_left_to_the_bot_signed_in_and_never_emptied_unread() -> None:
     """A backend of a bot signed out of the account, or an inbox it cannot read, changes nothing."""
     _authenticated_agent(api_base="http://127.0.0.1:1/")
-    stale = QQChannelBackend()
-    stale_port = connect_on_ephemeral_port(_config, stale, "_webhook_server")
-    tools = tools_by_name(QQAgent())
-    assert json.loads(tools["authenticate_qq"](appid="qq_app2", secret=_SECRET))["ok"] is True
-    backend = QQChannelBackend()
-    port = connect_on_ephemeral_port(_config, backend, "_webhook_server")
-    inbox = _config.account_path("inbox.json")
-    try:
+    with ExitStack() as cleanup:  # each listener is stopped, whichever step fails
+        stale = QQChannelBackend()
+        stale_port = connect_on_ephemeral_port(_config, stale, "_webhook_server")
+        cleanup.callback(stale.disconnect)
+        tools = tools_by_name(QQAgent())
+        assert json.loads(tools["authenticate_qq"](appid="qq_app2", secret=_SECRET))["ok"] is True
+        backend = QQChannelBackend()
+        port = connect_on_ephemeral_port(_config, backend, "_webhook_server")
+        cleanup.callback(backend.disconnect)
+        inbox = _config.account_path("inbox.json")
         assert _post_event(port, "C2C_MESSAGE_CREATE", _c2c("B1")).status_code == 200
         accepted = inbox.read_bytes()
         # The account was signed in as another bot since ``stale`` connected.
@@ -541,9 +538,6 @@ def test_inbox_is_left_to_the_bot_signed_in_and_never_emptied_unread() -> None:
         inbox.rmdir()
         inbox.write_bytes(accepted)
         assert [m["msg_id"] for m in backend.poll_messages("", "0")[0]] == ["B1"]
-    finally:
-        stale.disconnect()
-        backend.disconnect()
 
 
 def test_webhook_stalled_request_is_dropped() -> None:
@@ -555,7 +549,7 @@ def test_webhook_stalled_request_is_dropped() -> None:
         assert backend._webhook_server is not None
         handler: Any = backend._webhook_server.RequestHandlerClass  # typed as a factory
         assert handler.timeout is not None and handler.timeout <= 60
-        handler.timeout = 0.2  # the deadline of this server only: the class is made per connect
+        handler.timeout = 0.3  # the deadline of this server only: the class is made per connect
         for stalled in (
             b"POST / HTTP/1.1\r\nContent-Le",
             b"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc",
@@ -563,8 +557,8 @@ def test_webhook_stalled_request_is_dropped() -> None:
             with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
                 sock.sendall(stalled)
                 assert sock.recv(1024) == b""  # closed by the server, with no answer
-        # No pause of this sender is as long as the deadline; its request takes longer.
-        assert send_pieces(port, _raw_event("T1"), gap=0.1) == b""
+        # No pause of this sender is as long as the deadline; its request takes 0.5 s.
+        assert trickle(port, _raw_event("T1"), handler.timeout, gap=0.1) == b""
         assert backend.poll_messages("", "0") == ([], "0")
     finally:
         backend.disconnect()

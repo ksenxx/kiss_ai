@@ -23,15 +23,14 @@ const {
   makeBareVoicePage,
   micBtn,
   startPipeline,
-  wake,
-  speak,
+  speakRound,
   fireTimer,
 } = require('./voice_page_helpers');
-const {test, report} = makeRunner();
 
-// Every window built; closed after the run so the armed safety timers
-// do not keep node alive and a failed assertion cannot hang the suite.
+// Every window built; the runner closes them when each test has ended,
+// pass or fail, so no armed safety timer keeps node alive.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
 /** A bare voice.js window over the stubbed voice surface. */
 function makeWindow() {
@@ -40,20 +39,16 @@ function makeWindow() {
   return page;
 }
 
-// Say the wake word, speak for half a second and fall silent for two:
-// the round's audio is posted and the yellow transcribing flash is on.
-function speakRound(page) {
-  wake(page);
-  speak(page);
+// Speak a round (speakRound): its audio is posted and the yellow
+// transcribing flash is on.  Returns the round's tag, which the daemon
+// echoes in its reply.
+function flashingRound(page) {
+  const round = speakRound(page);
   assert.ok(
     micBtn(page.win).classList.contains('voice-transcribing'),
     `the round must show the yellow transcribing flash: ${micBtn(page.win).className}`,
   );
-}
-
-// The tag of the round posted last, which the daemon echoes in its reply.
-function lastRoundTag(page) {
-  return page.posted.filter(m => m.type === 'voiceTranscribe').pop().round;
+  return round;
 }
 
 async function main() {
@@ -67,7 +62,7 @@ async function main() {
       const inp = win.document.getElementById('task-input');
 
       await startPipeline(page);
-      speakRound(page); // round A: audio posted, reply never comes
+      flashingRound(page); // round A: audio posted, reply never comes
       assert.strictEqual(
         posted.filter(m => m.type === 'voiceTranscribe').length,
         1,
@@ -79,12 +74,8 @@ async function main() {
         'the safety timeout must clear the stale yellow flash',
       );
 
-      speakRound(page); // round B
-      send(win, {
-        type: 'voiceSpeech',
-        text: 'hello world',
-        round: lastRoundTag(page),
-      });
+      const roundB = flashingRound(page);
+      send(win, {type: 'voiceSpeech', text: 'hello world', round: roundB});
 
       assert.ok(
         !btn.classList.contains('voice-transcribing'),
@@ -101,16 +92,12 @@ async function main() {
     const btn = micBtn(win);
 
     await startPipeline(page);
-    speakRound(page);
+    flashingRound(page);
     fireTimer(page, 60000);
 
     for (let round = 1; round <= 3; round++) {
-      speakRound(page);
-      send(win, {
-        type: 'voiceSpeech',
-        text: `part${round}`,
-        round: lastRoundTag(page),
-      });
+      const tag = flashingRound(page);
+      send(win, {type: 'voiceSpeech', text: `part${round}`, round: tag});
       assert.ok(
         !btn.classList.contains('voice-transcribing'),
         `round ${round} must clear the yellow flash`,
@@ -124,10 +111,8 @@ async function main() {
     const btn = micBtn(win);
 
     await startPipeline(page);
-    speakRound(page);
-    const older = lastRoundTag(page);
-    speakRound(page);
-    const newer = lastRoundTag(page);
+    const older = flashingRound(page);
+    const newer = flashingRound(page);
 
     send(win, {type: 'voiceSpeech', text: 'first', round: older});
     assert.ok(
@@ -139,7 +124,6 @@ async function main() {
     assert.ok(!btn.classList.contains('voice-transcribing'));
   });
 
-  windows.forEach(win => win.close());
   report('voiceMicFlashStuckYellow');
 }
 

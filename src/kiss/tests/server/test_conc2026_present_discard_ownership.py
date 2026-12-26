@@ -29,12 +29,13 @@ worktree is still pending, and the tab is idle or busy solely with the
 CURRENT thread's own claim (the ``_emit_pending_worktree`` caller).
 
 Everything here is real: a real git repository, a real linked worktree
-created by ``ChatSorcarAgent``, real ``run`` / ``worktreeAction``
-commands dispatched through ``AgentServer._handle_command``, real
-threads.  Only the LLM call is replaced by a deterministic stub
-function (no mocks), and the racing threads are parked at natural
-seams via wrappers that delegate to the real methods — the same
-technique as ``test_review2_stale_run_undo._Base``.
+created by the agent's own ``create_worktree`` tool, real ``run`` /
+``worktreeAction`` commands dispatched through
+``AgentServer._handle_command``, real threads.  The model is a local
+stand-in that scripts each task (``create_worktree``, what the test
+queued, ``finish``), and the racing presenter is held at a natural
+seam by a :class:`~kiss.tests.server.pause.Pause`, which observes the
+real method and replaces nothing.
 """
 
 from __future__ import annotations
@@ -44,76 +45,174 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import deque
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-import kiss.agents.sorcar.persistence as _persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.server._memory_printer import MemoryPrinter
-from kiss.tests.server.conftest import init_repo, kiss_wt_branches
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    init_repo,
+    join_run_workers,
+    kiss_wt_branches,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    OfflineFastModel,
+    StandInModelServer,
+    finish_response,
+    tool_call_response,
+)
 from kiss.tests.server.pause import Pause
+
+_WAIT = 30.0
+
+#: A model reply: the task writes ordinary output into its worktree (its Bash tool's directory).
+_LATE_WRITE = tool_call_response("Bash", {
+    "command": "printf 'must survive\\n' > late-output.txt",
+    "description": "write the late output",
+})
+
+
+def _create_worktree() -> dict[str, Any]:
+    """A task's first model reply: isolate in a worktree, with the agent's own tool."""
+    return tool_call_response("create_worktree", {})
+
+
+def _held(
+    started: threading.Event, release: threading.Event, reply: dict[str, Any],
+) -> dict[str, Any]:
+    """A model reply held from *started* until *release* (bounded), then *reply*.
+
+    The task has its worktree by then and waits for the model, so the
+    worktree stays live, with nothing written into it, until the release.
+    A reply nobody released ends the task without what *reply* asks for.
+    """
+    started.set()
+    if not release.wait(_WAIT):
+        return finish_response("the held model reply was never released")
+    return reply
+
+
+def _about_to_discard(
+    thread: threading.Thread, found_empty: list[Any], frame_locals: dict[str, Any],
+) -> bool:
+    """Match *thread* entering ``_discard_if_clean``; note the worktree its probe found empty."""
+    if threading.current_thread() is not thread:
+        return False
+    found_empty.append(frame_locals["wt"])
+    return True
+
+
+class _ProbeGate:
+    """Hold one thread once, right after its presentation's unlocked changed-files probe.
+
+    That probe (the server's real ``_list_pending``) opens a
+    presentation's race window.  A presentation whose probe found every
+    pending worktree empty goes on to ``_discard_if_clean``, and the
+    thread is held as it enters it (a :class:`Pause`: the real method
+    is observed, nothing is replaced); ``found_empty`` then holds the
+    worktree it is about to discard.  On exit the hold is released and
+    the held thread is joined (bounded).
+    """
+
+    def __init__(self, thread: threading.Thread) -> None:
+        self.thread = thread
+        self.found_empty: list[Any] = []
+        self._pause = Pause(
+            AgentServer._discard_if_clean.__code__,
+            partial(_about_to_discard, thread, self.found_empty),
+            hold=_WAIT,
+        )
+        self.parked = self._pause.paused
+
+    def __enter__(self) -> _ProbeGate:
+        self._pause.__enter__()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._pause.__exit__(*exc)
+        if self.thread.ident is not None:
+            self.thread.join(_WAIT)
+
+    def resume(self) -> None:
+        """Release the held thread and require it to end within the bound."""
+        self._pause.release()
+        self.thread.join(_WAIT)
+        assert not self.thread.is_alive(), "the held presenter never finished"
+        assert not self._pause.expired, "the held presenter was released by its timeout"
 
 
 class TestPresentDiscardOwnership(unittest.TestCase):
-    """Real server, real git repo, isolated persistence, stubbed LLM."""
+    """Real server, real git repo, isolated persistence, a local stand-in for the model."""
 
     def setUp(self) -> None:
+        # Every resource is undone by a cleanup registered as soon as it
+        # exists (cleanups run last-first, also after a failed setUp or
+        # test): the task threads end first, then the worktrees go, the
+        # stand-in model stops and the history DB is drained and released
+        # before the tree holding it is removed.
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-conc2026-mc1-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.repo = str(Path(self.tmpdir) / "repo")
-        Path(self.repo).mkdir(parents=True, exist_ok=True)
         init_repo(self.repo)
-
-        self._saved_db = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
-
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self._earlier = set(threading.enumerate())
+        self.enterContext(OfflineFastModel())
+        self._replies: deque[Callable[[], dict[str, Any]]] = deque()
+        self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
+        self.addCleanup(self._discard_pending_worktrees)
+        self._releases: list[threading.Event] = []
+        self.addCleanup(self._end_tasks)
         self.printer = MemoryPrinter()
         self.server = AgentServer(self.printer)
         self.server.work_dir = self.repo
 
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
+    def _respond(self, _request: dict[str, Any]) -> dict[str, Any]:
+        """The stand-in model: the next reply queued for the task, then ``finish``."""
+        try:
+            reply = self._replies.popleft()
+        except IndexError:
+            return finish_response()
+        return reply()
 
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
+    def _end_tasks(self) -> None:
+        """Let every held model reply go and require every task worker to end.
+
+        The workers are the live ``_run_task`` threads this test started,
+        not the registry's ``task_thread`` field, which a finishing run
+        clears before its terminal status.
+        """
+        for release in self._releases:
+            release.set()
+        join_run_workers(self._earlier, timeout=_WAIT)
+
+    @staticmethod
+    def _discard_pending_worktrees() -> None:
+        """Discard every worktree a test left pending, then empty the registry."""
         for state in agent_state.snapshot():
             if state.agent is not None and state.agent._wt_pending:
                 try:
                     state.agent.discard()
                 except Exception:  # pragma: no cover — cleanup best-effort
                     pass
-        agent_state.agent_states.clear()
-        _persistence._close_thread_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_db
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        clear_agent_states()
 
     # -- helpers ---------------------------------------------------
 
-    def _stub_llm(self, filename: str | None) -> None:
-        """Deterministic agent: isolate in a worktree, write *filename*
-        (or nothing) there, succeed without ``commit_and_merge``."""
-
-        def stub_run(_agent: object, **kwargs: object) -> str:
-            agent = cast(ChatSorcarAgent, _agent)
-            agent._enter_work_dir(str(kwargs.get("work_dir") or ""))
-            message = agent.create_worktree()
-            assert agent._wt_pending, message
-            if filename:
-                Path(agent.work_dir, filename).write_text("agent output\n")
-            return "success: true\nsummary: stub\n"
-
-        self._parent_class.run = stub_run
+    def _release_event(self) -> threading.Event:
+        """Return an event a held model reply waits on; tearDown sets it on every path."""
+        release = threading.Event()
+        self._releases.append(release)
+        return release
 
     def _status_ends(self, tab_id: str) -> list[dict[str, Any]]:
         return [
@@ -124,13 +223,21 @@ class TestPresentDiscardOwnership(unittest.TestCase):
             and ev.get("tabId") == tab_id
         ]
 
-    def _dispatch_run(self, tab_id: str) -> None:
+    def _dispatch_run(self, tab_id: str, *then: Callable[[], dict[str, Any]]) -> None:
+        """Start a task that isolates itself in a worktree, gets the replies *then* and finishes.
+
+        It never calls ``commit_and_merge``: its first ``finish`` with the
+        worktree unmerged is refused once, the next one ends the task.
+        """
+        self._replies.extend((_create_worktree, *then))
         self.server._handle_command({
             "type": "run",
             "prompt": "task",
             "workDir": self.repo,
             "tabId": tab_id,
-            "model": "",
+            "model": STANDIN_MODEL,
+            "modelConfig": self.standin.model_config,
+            "classifyTasks": False,
         })
 
     def _wait_task_end(self, tab_id: str, before: int) -> None:
@@ -149,10 +256,15 @@ class TestPresentDiscardOwnership(unittest.TestCase):
         ``kiss/wt-*`` worktree — what a daemon that died mid-task
         leaves behind) is made on the idle tab's agent directly.
         """
-        self._stub_llm(None)
         before = len(self._status_ends(tab_id))
         self._dispatch_run(tab_id)
         self._wait_task_end(tab_id, before)
+        discarded = [
+            (ev.get("action"), ev.get("success"))
+            for ev in list(self.printer.emitted)
+            if ev.get("type") == "worktree_result" and ev.get("tabId") == tab_id
+        ]
+        assert discarded == [("discard", True)], f"the task left no worktree: {discarded}"
         state = agent_state.find_by_tab(tab_id)
         assert state is not None
         agent = state.agent or ChatSorcarAgent("Sorcar")
@@ -181,45 +293,12 @@ class TestPresentDiscardOwnership(unittest.TestCase):
         tab_id = "tab-mc1-own"
         old_wt_dir, _old_branch = self._make_pending_empty_worktree(tab_id)
 
-        # Park thread A inside its presentation, right after the
-        # unlocked changed-files probe — the production race window.
-        orig_probe = self.server._list_pending
-        a_thread_box: list[threading.Thread] = []
-        a_parked = threading.Event()
-        a_release = threading.Event()
-        parked_once = threading.Event()
-
-        def parking_probe(wt_agent: Any) -> list[Any]:
-            result = orig_probe(wt_agent)
-            if (
-                a_thread_box
-                and threading.current_thread() is a_thread_box[0]
-                and not parked_once.is_set()
-            ):
-                parked_once.set()
-                a_parked.set()
-                a_release.wait(timeout=60)
-            return result
-
-        self.server._list_pending = (  # type: ignore[method-assign]
-            parking_probe  # type: ignore[assignment]
-        )
-
-        # The task's LLM stub isolates itself in a fresh worktree and
-        # parks so that worktree stays live (and empty) while A resumes.
+        # The task isolates itself in a fresh worktree and its next model
+        # call is held, so that worktree stays live (and empty) while A
+        # resumes.
         stub_started = threading.Event()
-        stub_release = threading.Event()
-
-        def parked_stub(_agent: object, **kwargs: object) -> str:
-            agent = cast(ChatSorcarAgent, _agent)
-            agent._enter_work_dir(str(kwargs.get("work_dir") or ""))
-            message = agent.create_worktree()
-            assert agent._wt_pending, message
-            stub_started.set()
-            stub_release.wait(timeout=60)
-            return "success: true\nsummary: stub\n"
-
-        self._parent_class.run = parked_stub
+        stub_release = self._release_event()
+        held_finish = partial(_held, stub_started, stub_release, finish_response())
 
         a_error: list[BaseException] = []
 
@@ -230,14 +309,15 @@ class TestPresentDiscardOwnership(unittest.TestCase):
                 a_error.append(exc)
 
         thread_a = threading.Thread(target=present, daemon=True)
-        a_thread_box.append(thread_a)
-        try:
+        # Park A inside its presentation, right after the unlocked
+        # changed-files probe — the production race window.
+        with _ProbeGate(thread_a) as gate:
             thread_a.start()
-            self.assertTrue(a_parked.wait(timeout=30), "A never probed")
+            self.assertTrue(gate.parked.wait(_WAIT), "A never probed")
 
             # A new run starts on the tab inside A's window: it retires
             # the old pending worktree and sets up a fresh one.
-            self._dispatch_run(tab_id)
+            self._dispatch_run(tab_id, held_finish)
             deadline = time.time() + 30
             wt_dir: Path | None = None
             fresh_branch: str | None = None
@@ -264,9 +344,7 @@ class TestPresentDiscardOwnership(unittest.TestCase):
             # A resumes: its re-probe finds the fresh worktree empty —
             # and must now refuse the discard because the tab is busy
             # with a thread that is not A.
-            a_release.set()
-            thread_a.join(timeout=30)
-            self.assertFalse(thread_a.is_alive(), "A never finished")
+            gate.resume()
             self.assertEqual(a_error, [])
 
             self.assertTrue(
@@ -281,14 +359,9 @@ class TestPresentDiscardOwnership(unittest.TestCase):
                 "presentation left a stale is_merging claim",
             )
             self.assertIsNone(state.merge_thread)
-        finally:
-            a_release.set()
-            stub_release.set()
-            self.server._list_pending = (  # type: ignore[method-assign]
-                orig_probe
-            )
 
         # The parked task finishes normally afterwards.
+        stub_release.set()
         self._wait_task_end(tab_id, before=1)
 
     def test_present_refuses_while_a_foreign_thread_holds_the_claim(
@@ -302,31 +375,6 @@ class TestPresentDiscardOwnership(unittest.TestCase):
         tab_id = "tab-mc1-foreign"
         wt_dir, branch = self._make_pending_empty_worktree(tab_id)
 
-        # Park thread B inside its presentation, right after the
-        # changed-files probe, while it holds the is_merging claim
-        # taken by _emit_pending_worktree.
-        orig_probe = self.server._list_pending
-        b_thread_box: list[threading.Thread] = []
-        b_parked = threading.Event()
-        b_release = threading.Event()
-        parked_once = threading.Event()
-
-        def parking_probe(wt_agent: Any) -> list[Any]:
-            result = orig_probe(wt_agent)
-            if (
-                b_thread_box
-                and threading.current_thread() is b_thread_box[0]
-                and not parked_once.is_set()
-            ):
-                parked_once.set()
-                b_parked.set()
-                b_release.wait(timeout=60)
-            return result
-
-        self.server._list_pending = (  # type: ignore[method-assign]
-            parking_probe  # type: ignore[assignment]
-        )
-
         b_error: list[BaseException] = []
 
         def emit() -> None:
@@ -336,19 +384,20 @@ class TestPresentDiscardOwnership(unittest.TestCase):
                 b_error.append(exc)
 
         thread_b = threading.Thread(target=emit, daemon=True)
-        b_thread_box.append(thread_b)
-        try:
+        # Park B inside its presentation, right after the changed-files
+        # probe, while it holds the is_merging claim taken by
+        # _emit_pending_worktree.
+        with _ProbeGate(thread_b) as gate:
             thread_b.start()
-            self.assertTrue(b_parked.wait(timeout=30), "B never probed")
+            self.assertTrue(gate.parked.wait(_WAIT), "B never probed")
 
             state = agent_state.find_by_tab(tab_id)
             assert state is not None
             self.assertTrue(state.is_merging)
             self.assertIs(state.merge_thread, thread_b)
 
-            # A concurrent presenter (a second resume that saw the tab
-            # idle an instant before B claimed) must refuse.
-            self.server._present_pending_worktree(tab_id)
+            # A concurrent presenter (a second resume) must refuse.
+            self.server._emit_pending_worktree(tab_id)
 
             self.assertTrue(
                 wt_dir.exists(),
@@ -368,15 +417,8 @@ class TestPresentDiscardOwnership(unittest.TestCase):
             # B resumes and, as the claim owner, discards the empty
             # branch itself; the claim is released afterwards — the
             # tab must NOT be wedged by a stale restore.
-            b_release.set()
-            thread_b.join(timeout=30)
-            self.assertFalse(thread_b.is_alive(), "B never finished")
+            gate.resume()
             self.assertEqual(b_error, [])
-        finally:
-            b_release.set()
-            self.server._list_pending = (  # type: ignore[method-assign]
-                orig_probe
-            )
 
         self.assertFalse(wt_dir.exists(), "owner's own discard never ran")
         self.assertNotIn(branch, kiss_wt_branches(self.repo))
@@ -398,28 +440,6 @@ class TestPresentDiscardOwnership(unittest.TestCase):
         tab_id = "tab-mc1-gone"
         wt_dir, branch = self._make_pending_empty_worktree(tab_id)
 
-        orig_probe = self.server._list_pending
-        a_thread_box: list[threading.Thread] = []
-        a_parked = threading.Event()
-        a_release = threading.Event()
-        parked_once = threading.Event()
-
-        def parking_probe(wt_agent: Any) -> list[Any]:
-            result = orig_probe(wt_agent)
-            if (
-                a_thread_box
-                and threading.current_thread() is a_thread_box[0]
-                and not parked_once.is_set()
-            ):
-                parked_once.set()
-                a_parked.set()
-                a_release.wait(timeout=60)
-            return result
-
-        self.server._list_pending = (  # type: ignore[method-assign]
-            parking_probe  # type: ignore[assignment]
-        )
-
         a_error: list[BaseException] = []
 
         def present() -> None:
@@ -429,10 +449,9 @@ class TestPresentDiscardOwnership(unittest.TestCase):
                 a_error.append(exc)
 
         thread_a = threading.Thread(target=present, daemon=True)
-        a_thread_box.append(thread_a)
-        try:
+        with _ProbeGate(thread_a) as gate:
             thread_a.start()
-            self.assertTrue(a_parked.wait(timeout=30), "A never probed")
+            self.assertTrue(gate.parked.wait(_WAIT), "A never probed")
 
             # The user clicks Discard while A is parked: the real
             # worktreeAction command discards the pending branch.
@@ -448,9 +467,7 @@ class TestPresentDiscardOwnership(unittest.TestCase):
             assert agent is not None
             self.assertFalse(agent._wt_pending)
 
-            a_release.set()
-            thread_a.join(timeout=30)
-            self.assertFalse(thread_a.is_alive(), "A never finished")
+            gate.resume()
             self.assertEqual(a_error, [])
 
             self.assertFalse(
@@ -459,11 +476,6 @@ class TestPresentDiscardOwnership(unittest.TestCase):
             )
             self.assertIsNone(state.merge_thread)
             self.assertFalse(state.busy())
-        finally:
-            a_release.set()
-            self.server._list_pending = (  # type: ignore[method-assign]
-                orig_probe
-            )
 
     def test_stale_empty_probe_never_discards_late_task_output(self) -> None:
         """Review finding 8: the discard decision must not rest on a
@@ -481,44 +493,11 @@ class TestPresentDiscardOwnership(unittest.TestCase):
         """
         tab_id = "tab-mc1-stale-empty"
         stub_started = threading.Event()
-        allow_write = threading.Event()
+        allow_write = self._release_event()
 
-        def late_writer(_agent: object, **kwargs: object) -> str:
-            agent = cast(ChatSorcarAgent, _agent)
-            agent._enter_work_dir(str(kwargs.get("work_dir") or ""))
-            message = agent.create_worktree()
-            assert agent._wt_pending, message
-            stub_started.set()
-            assert allow_write.wait(30)
-            Path(agent.work_dir, "late-output.txt").write_text("must survive\n")
-            return "success: true\nsummary: late writer\n"
-
-        self._parent_class.run = late_writer
-
-        orig_probe = self.server._list_pending
-        presenter_box: list[threading.Thread] = []
-        presenter_probed = threading.Event()
-        allow_presenter = threading.Event()
-        probed_once = threading.Event()
-
-        def parking_probe(wt_agent: Any) -> list[Any]:
-            result = orig_probe(wt_agent)
-            if (
-                presenter_box
-                and threading.current_thread() is presenter_box[0]
-                and not probed_once.is_set()
-            ):
-                probed_once.set()
-                assert all(
-                    files == [] for _wt, files in result
-                ), "the first probe must be the empty one"
-                presenter_probed.set()
-                assert allow_presenter.wait(60)
-            return result
-
-        self.server._list_pending = (  # type: ignore[method-assign]
-            parking_probe  # type: ignore[assignment]
-        )
+        # The task isolates itself in a worktree; its next model call is
+        # held, then answered with the write of its output.
+        late_write = partial(_held, stub_started, allow_write, _LATE_WRITE)
 
         errors: list[BaseException] = []
 
@@ -529,10 +508,9 @@ class TestPresentDiscardOwnership(unittest.TestCase):
                 errors.append(exc)
 
         presenter = threading.Thread(target=present, daemon=True)
-        presenter_box.append(presenter)
         before = len(self._status_ends(tab_id))
-        try:
-            self._dispatch_run(tab_id)
+        with _ProbeGate(presenter) as gate:
+            self._dispatch_run(tab_id, late_write)
             self.assertTrue(stub_started.wait(30), "task never started")
             deadline = time.time() + 30
             state = None
@@ -553,8 +531,11 @@ class TestPresentDiscardOwnership(unittest.TestCase):
             self.assertTrue(wt_dir.exists())
 
             presenter.start()
-            self.assertTrue(
-                presenter_probed.wait(30), "presenter never probed",
+            self.assertTrue(gate.parked.wait(_WAIT), "presenter never probed")
+            self.assertEqual(
+                [wt.wt_dir for wt in gate.found_empty],
+                [wt_dir],
+                "the first probe must be the empty one",
             )
 
             # The task writes AFTER the empty probe, then fully ends.
@@ -569,9 +550,7 @@ class TestPresentDiscardOwnership(unittest.TestCase):
             self.assertFalse(state.busy())
 
             emitted_before = len(self.printer.emitted)
-            allow_presenter.set()
-            presenter.join(30)
-            self.assertFalse(presenter.is_alive(), "presenter never ended")
+            gate.resume()
             self.assertEqual(errors, [])
 
             # The completed output survives, on disk and on the branch.
@@ -595,12 +574,6 @@ class TestPresentDiscardOwnership(unittest.TestCase):
             )
             self.assertFalse(state.is_merging, "stale is_merging claim")
             self.assertIsNone(state.merge_thread)
-        finally:
-            allow_write.set()
-            allow_presenter.set()
-            self.server._list_pending = (  # type: ignore[method-assign]
-                orig_probe
-            )
 
     def test_idle_empty_pending_worktree_is_still_auto_discarded(self) -> None:
         """The ownership re-check must not break the legitimate path:

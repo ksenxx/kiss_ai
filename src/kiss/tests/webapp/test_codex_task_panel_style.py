@@ -22,21 +22,29 @@ Features on the remote webapp (served by ``RemoteAccessServer``):
    the Filter and group menu, whose button sits right of the search
    box) is the same flat rows, newest first.  The chat-panel headers
    of the grouped view are plain rows on the list background (the
-   neutral ``--hover`` fill only under the pointer) and carry no tooltip.
-3. A chat header and a task panel show an ellipsized title and the
-   row's buttons above a smaller line with the time and machine. Only
-   chat headers have a fold button. The other actions are in a menu.
+   neutral ``--hover`` fill only under the pointer); their tooltip is
+   the chat's whole title.
+3. A chat header and a task panel show an ellipsized title (a chat's
+   on up to two lines, a task's on one) and the row's buttons above a
+   smaller line with the time and machine. Only chat headers have a
+   fold button. The other actions are in a menu.
 
-Static (regex) tests pin the CSS/JS wiring; the live tests boot the
-production ``RemoteAccessServer`` + headless Chromium and assert the
-COMPUTED styles and the real layout boxes.
+The live tests boot the production ``RemoteAccessServer`` + headless
+Chromium and assert the COMPUTED styles and the real layout boxes.
 """
 
 from __future__ import annotations
 
-import asyncio
+import multiprocessing
+import os
 import re
-import threading
+import signal
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -45,106 +53,10 @@ from playwright.sync_api import Locator, expect, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.agents.sorcar.machines import local_machine_name
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.core.processes import process_identity
+from kiss.tests.conftest import goto_retrying_network_change, posix_only
+from kiss.tests.webapp.live_server_process import _start_live_server, readable
 from kiss.tests.webapp.test_history_filter_menu import pick_filter_option
-
-MEDIA_DIR = Path(__file__).resolve().parents[2] / "webapp" / "media"
-CODEX_CSS = MEDIA_DIR / "remote-codex.css"
-MAIN_CSS = MEDIA_DIR / "main.css"
-MAIN_JS = MEDIA_DIR / "main.js"
-
-
-def test_main_js_history_rows_carry_no_colour() -> None:
-    """renderHistory writes no inline colours on history rows in either
-    view: no background, no text colour, no per-chat ``--task-color``."""
-    js = MAIN_JS.read_text(encoding="utf-8")
-    start = js.index("function renderHistory(")
-    # The function ends where the next one of its nesting level begins.
-    following = re.search(r"\n  function \w+\(", js[start:])
-    assert following is not None, "a function follows renderHistory in main.js"
-    body = js[start : start + following.start()]
-    assert "running-item" in body, "the slice is the function that builds the rows"
-    assert "style.backgroundColor" not in body, (
-        "renderHistory must not set an inline background color on "
-        "history rows (inline styles beat every stylesheet)"
-    )
-    assert "style.color" not in body, (
-        "renderHistory must not set an inline text color on history rows"
-    )
-    assert "--task-color" not in js, "no per-chat colour is stamped anywhere"
-    assert "chatIdBgColor" not in js, "the per-chat hue hash is gone"
-
-
-def test_main_css_page_rows_are_neutral() -> None:
-    """main.css's task panels are flat: transparent until hovered,
-    theme foreground text, no per-chat colour bar in either view."""
-    css = MAIN_CSS.read_text(encoding="utf-8")
-    # A task panel is a `sidebar-item running-item` row (main.js): the
-    # base rule paints it transparent in the theme foreground, and the
-    # .running-item rule must not restate or override either.
-    base = re.search(r"\n\.sidebar-item\s*\{([^}]*)\}", css)
-    assert base, ".sidebar-item rule missing from main.css"
-    assert "background: transparent" in base.group(1), base.group(1)
-    assert "color: var(--fg)" in base.group(1), base.group(1)
-    m = re.search(r"\n\.running-item\s*\{([^}]*)\}", css)
-    assert m, ".running-item rule missing from main.css"
-    rule = m.group(1)
-    assert "background" not in rule, (
-        f".running-item must paint no background of its own; got: {rule!r}"
-    )
-    assert not re.search(r"(?<![-\w])color:", rule), (
-        f".running-item must keep the theme foreground; got: {rule!r}"
-    )
-    assert "--task-color" not in css, "main.css reads no per-chat colour"
-    assert "legacy-view" not in css, "the legacy flat list has no styling of its own"
-
-
-def test_main_css_chat_header_neutral_single_line() -> None:
-    """The grouped view's chat-panel header is a plain row on the list
-    background (the faint neutral --hover fill only under the pointer,
-    never an accent band) and shows its title on one ellipsized line."""
-    css = MAIN_CSS.read_text(encoding="utf-8")
-    header = re.search(r"\n\.history-chat-header\s*\{([^}]*)\}", css)
-    assert header, ".history-chat-header rule missing"
-    assert "background: transparent" in header.group(1), header.group(1)
-    assert "var(--accent)" not in header.group(1), header.group(1)
-    hover = re.search(r"\n\.history-chat-header:hover\s*\{([^}]*)\}", css)
-    assert hover, ".history-chat-header:hover rule missing"
-    assert hover.group(1).strip() == "background-color: var(--hover);", (
-        f"the hover background must be the neutral --hover fill; got: {hover.group(1)!r}"
-    )
-    # --hover is the theme's list.hoverBackground; its dark fallback is
-    # white at a faint alpha (two hex digits after #ffffff).
-    fill = re.search(
-        r"--hover:\s*var\(--theme-list-hoverBackground,\s*#ffffff([0-9a-f]{2})\);", css
-    )
-    assert fill, "--hover must be list.hoverBackground with a translucent white fallback"
-    assert 3 <= int(fill.group(1), 16) / 255 * 100 <= 10, (
-        f"the hover fill is not faint: {fill.group(0)}"
-    )
-    title = re.search(r"\n\.history-chat-title\s*\{([^}]*)\}", css)
-    assert title, ".history-chat-title rule missing"
-    assert "white-space: nowrap" in title.group(1)
-    assert "text-overflow: ellipsis" in title.group(1)
-    assert "line-clamp" not in title.group(1)
-
-
-def _hue_of(rgba: str) -> float:
-    """The HSL hue (degrees) of a computed ``rgb(...)`` / ``rgba(...)``
-    color string."""
-    nums = re.findall(r"[\d.]+", rgba)
-    r, g, b = (float(n) / 255 for n in nums[:3])
-    hi, lo = max(r, g, b), min(r, g, b)
-    if hi == lo:
-        return 0.0
-    d = hi - lo
-    if hi == r:
-        h = ((g - b) / d) % 6
-    elif hi == g:
-        h = (b - r) / d + 2
-    else:
-        h = (r - g) / d + 4
-    return h * 60
 
 
 def _rgb_of(color: str) -> list[float]:
@@ -165,28 +77,6 @@ def _alpha_of(rgba: str) -> float:
     ``color(srgb ...)`` color string; 1 when the color is opaque."""
     nums = re.findall(r"[\d.]+", rgba.replace("srgb", ""))
     return float(nums[3]) if len(nums) > 3 else 1.0
-
-
-# The remote palette's selection fill (remote-codex.css maps every
-# semantic name onto a --theme-* variable with the dark palette's value
-# as the fallback).
-SELECTED = "var(--theme-list-inactiveSelectionBackground, #ffffff26)"
-
-
-def test_remote_history_row_is_neutral() -> None:
-    """The remote page adds no row fill of its own: the rows are the
-    flat main.css rows (transparent, editor foreground), lit only by the
-    remote hover colour under the pointer."""
-    codex_css = CODEX_CSS.read_text(encoding="utf-8")
-    assert re.search(r"body\.remote-chat \.running-item\s*\{", codex_css) is None, (
-        "remote-codex.css must not restyle .running-item (no selection fill)"
-    )
-    assert f"background-color: {SELECTED}" not in codex_css, (
-        "no history row is painted with list.inactiveSelectionBackground"
-    )
-    assert "--task-color" not in codex_css, (
-        "remote-codex.css must not reference --task-color anywhere"
-    )
 
 
 _INJECT_PAGE_JS = r"""
@@ -255,11 +145,11 @@ _INJECT_PAGE_JS = r"""
     </div>
     <div class="ev system-prompt">
       <div class="system-prompt-h">System prompt</div>
-      <div class="system-prompt-body md-body">system prompt body</div>
+      <div class="system-prompt-body">system prompt body</div>
     </div>
     <div class="ev prompt">
       <div class="prompt-h">Prompt</div>
-      <div class="prompt-body md-body">prompt body</div>
+      <div class="prompt-body">prompt body</div>
     </div>
     <div class="ev merge-info">
       <div class="merge-info-hdr">\u2731 Reviewing 1 change(s)</div>
@@ -428,6 +318,7 @@ _PROBE_STYLES_JS = r"""(() => {
     taskPanelColor: tpText.color,
     taskPanelHeaderColor: tpHeader.color,
     taskPanelBg: tp.backgroundColor,
+    taskPanelWash: tp.backgroundImage,
     taskPanelBorderWidth: tp.borderTopWidth,
     taskPanelBorderStyle: tp.borderTopStyle,
     taskPanelBorderColor: tp.borderTopColor,
@@ -465,56 +356,148 @@ _LEGACY_VIEW_PROBE_JS = r"""(() => {
     borderRightColor: cs.borderRightColor,
     borderLeftColor: cs.borderLeftColor,
     inlineStyle: row.getAttribute('style'),
-    activeRow: row.classList.contains('history-active-task'),
   };
 })()"""
 
 
-def _start_live_server(
-    tmp_path: Path,
-    ready: threading.Event,
-    done: threading.Event,
-    state: dict[str, object],
-) -> None:
-    """Run the production RemoteAccessServer until *done* is set.
+@contextmanager
+def live_remote_server(tmp_path: Path, stop_seconds: float = 30) -> Iterator[int]:
+    """Yield a real daemon's port; reap it before retiring test configuration.
 
-    Stores the bound ephemeral port in ``state['port']`` (or the
-    startup exception in ``state['error']``) and sets *ready*.
+    The child inherits the test's isolated KISS_HOME and settings on disk, not
+    mutable module globals. It stops when this process closes its end of the
+    stop pipe, which cannot wait for the child, or ends without closing it.
+    A stalled shutdown is terminated, then killed if necessary, before
+    reporting the timeout (with any body error as context).
+
+    Args:
+        tmp_path: The daemon's work directory; its certificate goes there too.
+        stop_seconds: How long the daemon may take to stop on its own.
     """
-    from kiss.server.web_server import RemoteAccessServer
-    from kiss.tests.local_ws import _generate_self_signed_cert
-
-    certfile = tmp_path / "cert.pem"
-    keyfile = tmp_path / "key.pem"
-    _generate_self_signed_cert(certfile, keyfile)
-
-    async def scenario() -> None:
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=0,
-            work_dir=str(tmp_path),
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=tmp_path / "remote-url.json",
-            local_endpoint_file=tmp_path / "sorcar-local.json",
-        )
-        started = False
+    ctx = multiprocessing.get_context("spawn")
+    receiving, sending = ctx.Pipe(duplex=False)
+    stop, stopping = ctx.Pipe(duplex=False)
+    process = ctx.Process(
+        target=_start_live_server,
+        args=(tmp_path, stop, sending),
+        name=f"kiss-live-server-{tmp_path.name}",
+        daemon=True,
+    )
+    process.start()
+    sending.close()
+    stop.close()
+    try:
+        assert receiving.poll(30), "RemoteAccessServer failed to start"
+        status, value = receiving.recv()
+        assert status == "ready", f"RemoteAccessServer startup failed: {value}"
+        assert isinstance(value, int), value
+        yield value
+    finally:
+        stopping.close()
+        process.join(timeout=stop_seconds)
+        timed_out = process.is_alive()
+        if timed_out:
+            process.terminate()
+            process.join(timeout=5)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
         try:
-            await server.start_async()
-            started = True
-            assert server._ws_server is not None
-            state["port"] = next(iter(server._ws_server.sockets)).getsockname()[1]
-            ready.set()
-            while not done.is_set():
-                await asyncio.sleep(0.02)
-        except BaseException as exc:  # pragma: no cover - defensive
-            state["error"] = exc
-            ready.set()
+            assert not process.is_alive(), "RemoteAccessServer could not be killed"
+            assert not timed_out, "RemoteAccessServer failed to stop; child terminated"
+            if readable(receiving):
+                try:
+                    status, value = receiving.recv()
+                except EOFError:
+                    pass
+                else:
+                    raise AssertionError(f"RemoteAccessServer failed while serving: {value}")
+            assert process.exitcode == 0, f"RemoteAccessServer exited with {process.exitcode}"
         finally:
-            if started:
-                await server.stop_async()
+            receiving.close()
+            if not process.is_alive():
+                process.close()
 
-    asyncio.run(scenario())
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="requires POSIX process suspension")
+def test_live_server_reaps_stalled_child_after_body_error(tmp_path: Path) -> None:
+    """A suspended daemon cannot outlive a failing page setup or its fixture's config."""
+    child = None
+    pid = port = 0
+    with pytest.raises(AssertionError, match="failed to stop; child terminated") as error:
+        with live_remote_server(tmp_path, stop_seconds=1) as port:
+            child = next(
+                process
+                for process in multiprocessing.active_children()
+                if process.name == f"kiss-live-server-{tmp_path.name}"
+            )
+            assert child.pid is not None
+            pid = child.pid
+            os.kill(pid, signal.SIGSTOP)
+            raise RuntimeError("settings page setup failed")
+    assert isinstance(error.value.__context__, RuntimeError)
+    assert str(error.value.__context__) == "settings page setup failed"
+    assert child not in multiprocessing.active_children()
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    with socket.socket() as probe:
+        probe.settimeout(2)
+        assert probe.connect_ex(("127.0.0.1", port)) != 0
+
+
+# Holds a daemon the way a test does and notes "<port> <daemon pid>" for the test.
+_OWNER_SCRIPT = """\
+import multiprocessing
+import os
+import sys
+import time
+from pathlib import Path
+
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
+
+served, note = Path(sys.argv[1]), Path(sys.argv[2])
+with live_remote_server(served) as port:
+    (daemon,) = multiprocessing.active_children()
+    note.with_suffix(".tmp").write_text(f"{port} {daemon.pid}")
+    os.replace(note.with_suffix(".tmp"), note)
+    time.sleep(600)
+"""
+
+
+@posix_only("the owner is killed with SIGKILL")
+def test_live_server_ends_when_its_owner_is_killed(tmp_path: Path) -> None:
+    """A daemon whose test process was killed outright stops instead of serving on."""
+    served = tmp_path / "served"
+    served.mkdir()
+    note = tmp_path / "owner.txt"
+    owner = subprocess.Popen([sys.executable, "-c", _OWNER_SCRIPT, str(served), str(note)])
+    daemon_pid, identity = 0, None
+    try:
+        deadline = time.monotonic() + 60
+        while not note.exists():
+            assert owner.poll() is None, "the owner ended before its daemon served"
+            assert time.monotonic() < deadline, "the owner's daemon did not come up"
+            time.sleep(0.05)
+        port, daemon_pid = map(int, note.read_text().split())
+        identity = process_identity(daemon_pid)
+        assert identity is not None
+        with socket.create_connection(("127.0.0.1", port), timeout=5):
+            pass
+        owner.kill()
+        owner.wait(timeout=10)
+        deadline = time.monotonic() + 30
+        while process_identity(daemon_pid) == identity:
+            assert time.monotonic() < deadline, "the daemon outlived its killed owner"
+            time.sleep(0.1)
+        with socket.socket() as probe:
+            probe.settimeout(2)
+            assert probe.connect_ex(("127.0.0.1", port)) != 0
+    finally:
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=10)
+        if identity is not None and process_identity(daemon_pid) == identity:
+            os.kill(daemon_pid, signal.SIGKILL)
 
 
 @pytest.mark.timeout(180)
@@ -527,22 +510,7 @@ def test_live_task_panel_typography_and_history_rows(
     remote palette; chat headers are plain rows with no fill of their
     own; history rows are flat, carry no per-chat colour and are one
     line of text with no fold button."""
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server,
-        args=(tmp_path, ready, done, state),
-        daemon=True,
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError("RemoteAccessServer startup failed") from startup_error
-        port = state["port"]
-
+    with live_remote_server(tmp_path) as port:
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--ignore-certificate-errors"])
             try:
@@ -594,23 +562,19 @@ def test_live_task_panel_typography_and_history_rows(
                             headerText: g.querySelector(
                                 '.history-chat-title'
                             ).textContent,
-                            whiteSpace: getComputedStyle(
-                                g.querySelector('.history-chat-title')
-                            ).whiteSpace,
+                            titleLines: g.querySelector(
+                                '.history-chat-title'
+                            ).getBoundingClientRect().height / parseFloat(
+                                getComputedStyle(
+                                    g.querySelector('.history-chat-title')
+                                ).lineHeight
+                            ),
                             headerBg: getComputedStyle(
                                 g.querySelector('.history-chat-header')
                             ).backgroundColor,
-                            accent: (() => {
-                                const probe = document.createElement('i');
-                                probe.style.color = 'var(--accent)';
-                                document.body.appendChild(probe);
-                                const c = getComputedStyle(probe).color;
-                                probe.remove();
-                                return c;
-                            })(),
                             headerTooltip: g.querySelector(
                                 '.history-chat-header'
-                            ).hasAttribute('data-tooltip'),
+                            ).getAttribute('data-tooltip'),
                             headerTitleAttr: g.querySelector(
                                 '.history-chat-header'
                             ).hasAttribute('title'),
@@ -627,19 +591,34 @@ def test_live_task_panel_typography_and_history_rows(
                 assert group_probe["headerText"] == "Test task", (
                     "the chat header shows the chat's first task text: " + repr(group_probe)
                 )
-                assert group_probe["whiteSpace"] == "nowrap", (
-                    "the chat header shows one line of text: " + repr(group_probe)
+                assert group_probe["titleLines"] == pytest.approx(1, abs=0.1), (
+                    "a short title takes one line: " + repr(group_probe)
                 )
                 assert _alpha_of(group_probe["headerBg"]) == 0, (
                     "the chat header is a plain row with no fill of its own: "
                     + repr(group_probe)
                 )
-                assert group_probe["headerTooltip"] is False, (
-                    "the chat header carries no tooltip: " + repr(group_probe)
+                assert group_probe["headerTooltip"] == "Test task", (
+                    "the chat header's tooltip is its whole title: " + repr(group_probe)
                 )
                 assert group_probe["headerTitleAttr"] is False, (
                     "the chat header carries no title attribute: " + repr(group_probe)
                 )
+                # Under the pointer the header lights with a faint
+                # neutral fill, never an accent band.
+                header = page.locator("#history-list .history-chat-header").first
+                header.hover()
+                # The fill fades in over --dur-base: read it once the
+                # background transition has run to its end.
+                header.evaluate(
+                    "el => Promise.all(el.getAnimations().map(a => a.finished))"
+                )
+                hover_bg = header.evaluate("el => getComputedStyle(el).backgroundColor")
+                page.mouse.move(0, 0)
+                assert 0.03 <= _alpha_of(hover_bg) <= 0.1, hover_bg
+                # The light theme's ink is the blue-black #0b0f14
+                # (chroma 9); an accent band is far more saturated.
+                assert _chroma_of(hover_bg) <= 12, hover_bg
                 page.evaluate(_EXPAND_GROUP_JS)
                 page.wait_for_selector(
                     "#history-list .running-item",
@@ -776,10 +755,6 @@ def test_live_task_panel_typography_and_history_rows(
                 ).count()
             finally:
                 browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
 
     assert legacy["buttonVisible"] is True, repr(legacy)
     assert legacy["buttonLeft"] >= legacy["searchRight"], (
@@ -807,15 +782,11 @@ def test_live_task_panel_typography_and_history_rows(
     assert legacy["restoredGroups"] >= 1, (
         "Group by: Chat restores the chat panels: " + repr(legacy)
     )
-    thread_error = state.get("error")
-    if isinstance(thread_error, BaseException):
-        raise AssertionError("RemoteAccessServer thread failed") from thread_error
-
     assert float(probes["taskPanelFontSize"].removesuffix("px")) == pytest.approx(
-        14, abs=0.01
+        15, abs=0.01
     ), (
-        "the task text is the transcript's reading size, --fs-lg "
-        "(1.077rem of the injected 13px root size): " + repr(probes)
+        "the task text is the transcript's prose size, --fs-prose "
+        "(1.154rem of the injected 13px root size): " + repr(probes)
     )
     assert probes["thinkColor"] != "MISSING", (
         "the injected transcript must render a .think text block: " + repr(probes)
@@ -829,17 +800,18 @@ def test_live_task_panel_typography_and_history_rows(
         "(main.css .task-panel-text: var(--fg)): " + repr(probes)
     )
     # The thinking text is plain text inside the Thoughts panel, with no
-    # tint of its own; the task panel alone sits on the user bubble's
-    # neutral wash (--bubble-user-tint: the page foreground at 7%), under
-    # a subtle 1px hairline in the panel border colour.
+    # tint of its own; the task panel alone is the user's bubble: a wash
+    # of the brand gradient (--grad-brand-soft: its three hues at 12% in
+    # this light page) over glass, under a subtle 1px hairline.
     assert _alpha_of(probes["thinkBg"]) == 0, (
         "the thinking text paints no background of its own: " + repr(probes)
     )
-    assert _rgb_of(probes["taskPanelBg"]) == pytest.approx(
-        _rgb_of(probes["fgColor"]), abs=1
-    ), "the task panel background must be a wash of the page foreground: " + repr(probes)
-    assert 0.06 <= _alpha_of(probes["taskPanelBg"]) <= 0.08, (
-        "the task panel wash is 7% of the page foreground: " + repr(probes)
+    wash = re.findall(r"color\(srgb [\d.]+ [\d.]+ [\d.]+ / ([\d.]+)\)", probes["taskPanelWash"])
+    assert probes["taskPanelWash"].startswith("linear-gradient(") and wash == ["0.12"] * 3, (
+        "the task panel wash is the brand gradient at 12%: " + repr(probes)
+    )
+    assert 0 < _alpha_of(probes["taskPanelBg"]) < 1, (
+        "the wash lies over glass, not over an opaque fill: " + repr(probes)
     )
     assert probes["taskPanelBorderStyle"] == "solid", probes
     assert probes["taskPanelBorderWidth"] == "1px", (
@@ -890,8 +862,11 @@ _PROBE_ROW_LINE_JS = r"""row => {
   const moreBox = more.getBoundingClientRect();
   return {
     textLines: textBox.height / parseFloat(getComputedStyle(text).lineHeight),
-    ellipsized: text.scrollWidth > text.clientWidth
-      && getComputedStyle(text).textOverflow === 'ellipsis',
+    // Cut at the end of its one line, or after the last line of a clamp.
+    ellipsized: getComputedStyle(text).webkitLineClamp === 'none'
+      ? text.scrollWidth > text.clientWidth
+        && getComputedStyle(text).textOverflow === 'ellipsis'
+      : text.scrollHeight > text.clientHeight,
     aroundText: rowBox.height - textBox.height - subBox.height,
     subText: sub.textContent,
     subLines: subBox.height / parseFloat(getComputedStyle(sub).lineHeight),
@@ -960,11 +935,11 @@ def _open_row_menu(row: Locator) -> dict[str, Any]:
     return menu
 
 
-def _assert_two_line_row(line: dict[str, Any], what: str) -> None:
-    """*line* (``_PROBE_ROW_LINE_JS``) is one ellipsized line of text
-    ending in the "…" button, over one smaller line, with the row's
-    menu closed."""
-    assert line["textLines"] == pytest.approx(1, abs=0.1), f"{what}: {line}"
+def _assert_two_line_row(line: dict[str, Any], what: str, text_lines: int = 1) -> None:
+    """*line* (``_PROBE_ROW_LINE_JS``) is a long text cut with an
+    ellipsis after *text_lines* lines, the "…" button at the end of its
+    first line, over one smaller line, with the row's menu closed."""
+    assert line["textLines"] == pytest.approx(text_lines, abs=0.1), f"{what}: {line}"
     assert line["ellipsized"] is True, f"{what}: a long text is cut with an ellipsis: {line}"
     assert line["subLines"] == pytest.approx(1, abs=0.1), f"{what}: {line}"
     assert line["subUnderText"] is True, f"{what}: the small line is under the text: {line}"
@@ -1010,9 +985,11 @@ def test_live_history_rows_show_time_and_machine_below_the_title(
     tmp_path: Path,
 ) -> None:
     """Served page + real Chromium: a chat header and a task panel of
-    the task history show the time and machine under one ellipsized
-    title line. Its right end holds the "…" button, after the fold
-    chevron on a header.  The "…" button opens the row's menu under it: one named
+    the task history show the time and machine under an ellipsized
+    title (a chat's wraps onto a second line before it is cut, a
+    task's is one line). The right end of its first line holds the "…"
+    button, after the fold chevron on a header.  The "…" button opens
+    the row's menu under it: one named
     line per action, the destructive one last, then when the task was
     launched and the machine it ran on (the daemon's own for a task
     that ran here).  Choosing a line closes the menu and acts on the
@@ -1022,22 +999,7 @@ def test_live_history_rows_show_time_and_machine_below_the_title(
     exactly as ``RemoteAccessServer`` serves it (``body.remote-chat``
     + remote-codex.css).
     """
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server,
-        args=(tmp_path, ready, done, state),
-        daemon=True,
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError("RemoteAccessServer startup failed") from startup_error
-        port = state["port"]
-
+    with live_remote_server(tmp_path) as port:
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--ignore-certificate-errors"])
             try:
@@ -1116,23 +1078,20 @@ def test_live_history_rows_show_time_and_machine_below_the_title(
                     "1d 2h 4m left · gpu-box", timeout=10000,
                 )
                 # A running row without an estimate (a daemon of an earlier
-                # release sends none) promises none.
+                # release sends none) promises none; a task of this machine
+                # names no machine.
                 page.evaluate(_INJECT_HISTORY_JS, {"is_running": True})
                 expect(task.locator(".sidebar-item-sub")).to_have_text(
-                    f"running · {local_machine_name()}", timeout=10000,
+                    "running", timeout=10000,
                 )
             finally:
                 browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
-    thread_error = state.get("error")
-    if isinstance(thread_error, BaseException):
-        raise AssertionError("RemoteAccessServer thread failed") from thread_error
 
-    _assert_two_line_row(header_line, "chat header")
-    assert re.fullmatch(r"done .+ ago · gpu-box", header_line["subText"]), header_line
+    # Under the separator of its day the line ends with the hour and
+    # minute the task ended.
+    ended = r"done · gpu-box · \d\d:\d\d(\s[AP]M)?"
+    _assert_two_line_row(header_line, "chat header", text_lines=2)
+    assert re.fullmatch(ended, header_line["subText"]), header_line
     _assert_row_menu(
         header_menu,
         "Chat actions",
@@ -1141,7 +1100,7 @@ def test_live_history_rows_show_time_and_machine_below_the_title(
     )
     assert header_menu_left_open is False, "choosing a line closes the menu"
     _assert_two_line_row(task_line, "task panel")
-    assert re.fullmatch(r"done .+ ago · gpu-box", task_line["subText"]), task_line
+    assert re.fullmatch(ended, task_line["subText"]), task_line
     _assert_row_menu(
         task_menu,
         "Task actions",

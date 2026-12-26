@@ -11,10 +11,10 @@ replacing the remote database wholesale it was gone for good.
 
 These tests run the real script against a sandbox "remote": a fake ``ssh``
 on ``PATH`` executes the remote half locally with ``HOME`` pointed at
-another directory.  Unlike the fake ssh of ``test_sync_task_db.py`` this one
-understands the options ``sync_db.py`` passes (``-o BatchMode=yes``), so the
-delta merge — the path a real deploy takes — is what is exercised here, in
-both directions, over databases with the real schema.
+another directory.  It understands the options ``sync_db.py`` passes
+(``-o BatchMode=yes``), so the delta merge — the path a real deploy takes —
+is what is exercised here, in both directions, over databases with the real
+schema.
 """
 
 from __future__ import annotations
@@ -22,39 +22,29 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
-from kiss.agents.sorcar import cron_agent
+from kiss.agents.sorcar import cron_agent, db_files, events_split
 from kiss.agents.sorcar.history_columns import OWNER_DDL
 from kiss.tests.conftest import posix_only
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import redirect_db, restore_db
+from kiss.tests.scripts.ssh_stand_in import FAKE_SSH
+from kiss.tests.scripts.sync_task_db_sandbox import SyncTaskDbSandbox
 
-_ROOT = Path(__file__).resolve().parents[4]
-_SCRIPT = _ROOT / "scripts" / "sync-task-db.sh"
-_RELOCATE = _ROOT / "src" / "kiss" / "scripts" / "relocate_work_dir.py"
-
-# ssh accepts its options before the destination; sync_db.py passes
-# ``-o BatchMode=yes``, and a caller may add ``-p`` or ``-i``.
-_FAKE_SSH = """#!/bin/bash
-while [ $# -gt 0 ]; do
-    case "$1" in
-        -o|-p|-i|-l|-F|-c) shift 2 ;;
-        -*) shift ;;
-        *) break ;;
-    esac
-done
-shift                       # drop the user@host argument
-export HOME="$REMOTE_HOME"
-exec bash -c "$*"
-"""
+_SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+_RELOCATE = _SCRIPTS / "relocate_work_dir.py"
+_FINGERPRINT = _SCRIPTS / "db_fingerprint.py"
 
 _LAPTOP = "/Users/me/work/kiss"
 _SERVER = "/home/ubuntu/kiss"
@@ -79,27 +69,46 @@ def _make_db(
         chat_id: Chat every task is recorded as belonging to.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(path)
-    th._init_tables(con)
-    for task_id in task_ids:
-        con.execute(
-            "INSERT INTO task_history(id, timestamp, task, work_dir, steps,"
-            " has_events, chat_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (task_id, 1.0, f"task {task_id}", work_dir, steps, int(events > 0), chat_id),
-        )
-        for seq in range(events):
+    with closing(sqlite3.connect(path)) as con:
+        th._init_tables(con)
+        for task_id in task_ids:
             con.execute(
-                "INSERT INTO events(task_id, seq, event_json, timestamp)"
-                " VALUES (?, ?, ?, ?)",
-                (task_id, seq, json.dumps({"task": task_id, "seq": seq}), 1.0),
+                "INSERT INTO task_history(id, timestamp, task, work_dir, steps,"
+                " has_events, chat_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (task_id, 1.0, f"task {task_id}", work_dir, steps, int(events > 0), chat_id),
             )
-    con.commit()
-    con.close()
+            for seq in range(events):
+                con.execute(
+                    "INSERT INTO events(task_id, seq, event_json, timestamp)"
+                    " VALUES (?, ?, ?, ?)",
+                    (task_id, seq, json.dumps({"task": task_id, "seq": seq}), 1.0),
+                )
+        con.commit()
+
+
+def _open_read_only(path: Path) -> sqlite3.Connection:
+    """Open *path* read-only, by a URI in which a ``#``, ``?`` or ``%`` is escaped."""
+    return sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
+
+
+def _connect(
+    case: unittest.TestCase, path: Path, read_only: bool = False, events: bool = False
+) -> sqlite3.Connection:
+    """Open *path*; the connection is closed when *case* ends, whether it passed or not.
+
+    With *events* the database's events file is attached, for SQL that names ``events``.
+    """
+    if events:
+        con = db_files.connect_read_only(path) if read_only else db_files.connect(path)
+    else:
+        con = _open_read_only(path) if read_only else sqlite3.connect(path)
+    case.addCleanup(con.close)
+    return con
 
 
 def _tasks(path: Path) -> dict[str, str]:
     """Return every task's id mapped to its recorded work directory."""
-    con = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    con = _open_read_only(path)
     try:
         return {
             str(task_id): str(work_dir)
@@ -113,7 +122,7 @@ def _tasks(path: Path) -> dict[str, str]:
 
 def _chat_summaries(path: Path) -> list[tuple[str, str, int]]:
     """Return every ``(chat_id, summary, last_launched)`` row, ordered by chat id."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = _open_read_only(path)
     try:
         return [
             (str(c), str(s), int(n))
@@ -130,22 +139,21 @@ _PROJECT_KEY = "sk-ant-stays-at-home-0123456789abcdef"
 
 def _add_project(path: Path, chat_id: str) -> None:
     """Give a database a project with an API key of its own and put *chat_id* in it."""
-    con = sqlite3.connect(path)
-    con.execute(
-        "INSERT INTO projects(id, name, settings) VALUES ('P1', 'Paper', ?)",
-        (json.dumps({"api_keys": {"ANTHROPIC_API_KEY": _PROJECT_KEY}}),),
-    )
-    con.execute(
-        "INSERT INTO chat_summaries(chat_id, summary, project_id) VALUES (?, 'about', 'P1')",
-        (chat_id,),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(path)) as con:
+        con.execute(
+            "INSERT INTO projects(id, name, settings) VALUES ('P1', 'Paper', ?)",
+            (json.dumps({"api_keys": {"ANTHROPIC_API_KEY": _PROJECT_KEY}}),),
+        )
+        con.execute(
+            "INSERT INTO chat_summaries(chat_id, summary, project_id) VALUES (?, 'about', 'P1')",
+            (chat_id,),
+        )
+        con.commit()
 
 
 def _projects(path: Path) -> tuple[list[str], list[str]]:
     """Return the ids of a database's projects and the chats it has in one."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = _open_read_only(path)
     try:
         return (
             [str(row[0]) for row in con.execute("SELECT id FROM projects")],
@@ -161,21 +169,20 @@ _GUEST = "guest-who-stays-at-home@example.org"
 
 def _add_share(path: Path, chat_id: str) -> None:
     """Make *chat_id* a guest's chat in a database, shared by the guest with the owner."""
-    con = sqlite3.connect(path)
-    con.execute(OWNER_DDL)
-    con.execute("INSERT INTO chat_owners(chat_id, user) VALUES (?, ?)", (chat_id, _GUEST))
-    con.execute(
-        "INSERT INTO shares(kind, object_id, grantee, mode, granted_by, created_at)"
-        " VALUES ('chat', ?, 'owner@example.org', 'full', ?, 1.0)",
-        (chat_id, _GUEST),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(path)) as con:
+        con.execute(OWNER_DDL)
+        con.execute("INSERT INTO chat_owners(chat_id, user) VALUES (?, ?)", (chat_id, _GUEST))
+        con.execute(
+            "INSERT INTO shares(kind, object_id, grantee, mode, granted_by, created_at)"
+            " VALUES ('chat', ?, 'owner@example.org', 'full', ?, 1.0)",
+            (chat_id, _GUEST),
+        )
+        con.commit()
 
 
 def _shares(path: Path) -> tuple[list[str], list[str]]:
     """Return the chats a database's shares name and the chats it says the owner of."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = _open_read_only(path)
     try:
         owned: list[str] = []
         if con.execute("PRAGMA table_info(chat_owners)").fetchall():
@@ -190,18 +197,17 @@ _JOB_PROMPT = "prompt-of-a-job-that-stays-at-home"
 
 def _add_job(path: Path, job_id: str) -> None:
     """Give a database a scheduled job, a row of ``cron`` as ``cron_agent.save_jobs`` writes it."""
-    con = sqlite3.connect(path)
-    con.execute(
-        "INSERT INTO cron(id, job) VALUES (?, ?)",
-        (job_id, json.dumps({"id": job_id, "name": "nightly", "prompt": _JOB_PROMPT})),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(path)) as con:
+        con.execute(
+            "INSERT INTO cron(id, job) VALUES (?, ?)",
+            (job_id, json.dumps({"id": job_id, "name": "nightly", "prompt": _JOB_PROMPT})),
+        )
+        con.commit()
 
 
 def _jobs(path: Path) -> list[str]:
     """Return the ids of a database's scheduled jobs."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = _open_read_only(path)
     try:
         return [str(row[0]) for row in con.execute("SELECT id FROM cron")]
     finally:
@@ -213,19 +219,18 @@ _WAITING = "message-that-waits-at-home"
 
 def _add_waiting_message(path: Path, chat_id: str) -> None:
     """Have a message of the machine's owner wait in *chat_id* for its owner's answer."""
-    con = sqlite3.connect(path)
-    con.execute(
-        "INSERT INTO write_requests(chat_id, user, by_owner, peer, id, command, created_at)"
-        " VALUES (?, '', 1, 0, 'W1', ?, 1.0)",
-        (chat_id, json.dumps({"type": "run", "prompt": _WAITING})),
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(path)) as con:
+        con.execute(
+            "INSERT INTO write_requests(chat_id, user, by_owner, peer, id, command, created_at)"
+            " VALUES (?, '', 1, 0, 'W1', ?, 1.0)",
+            (chat_id, json.dumps({"type": "run", "prompt": _WAITING})),
+        )
+        con.commit()
 
 
 def _waiting(path: Path) -> list[str]:
     """Return the chats of a database that a message waits in."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = _open_read_only(path)
     try:
         return [str(row[0]) for row in con.execute("SELECT chat_id FROM write_requests")]
     finally:
@@ -258,17 +263,14 @@ def _finish_tasks(path: Path) -> None:
     the placeholder result the sync holds back; this is what the web app
     writes when the task ends.
     """
-    con = sqlite3.connect(path)
-    con.execute(
-        "UPDATE task_history SET result = 'done', end_ts = ?", (time.time(),)
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(path)) as con:
+        con.execute("UPDATE task_history SET result = 'done', end_ts = ?", (time.time(),))
+        con.commit()
 
 
 def _delete_task(path: Path, task_id: str, chat_id: str = "") -> None:
     """Delete a task from a database as the web app's History panel does."""
-    con = sqlite3.connect(path)
+    con = db_files.connect(path)
     try:
         th._delete_task_rows(con, [task_id], chat_id)
     finally:
@@ -277,7 +279,7 @@ def _delete_task(path: Path, task_id: str, chat_id: str = "") -> None:
 
 def _deleted(path: Path) -> list[str]:
     """Return the ids of the tasks a database records as deleted, sorted."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = _open_read_only(path)
     try:
         return sorted(str(r[0]) for r in con.execute("SELECT id FROM deleted_tasks"))
     finally:
@@ -286,7 +288,7 @@ def _deleted(path: Path) -> list[str]:
 
 def _steps(path: Path, task_id: str) -> int:
     """Return the step count recorded for *task_id*."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = _open_read_only(path)
     try:
         return int(
             con.execute(
@@ -299,7 +301,7 @@ def _steps(path: Path, task_id: str) -> int:
 
 def _event_seqs(path: Path, task_id: str) -> list[int]:
     """Return the sequence numbers of *task_id*'s events, in order."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = db_files.connect_read_only(path)
     try:
         return [
             int(row[0])
@@ -311,44 +313,89 @@ def _event_seqs(path: Path, task_id: str) -> list[int]:
         con.close()
 
 
+def _event_rows(path: Path) -> list[tuple[int, str, int]]:
+    """Return ``(id, task_id, seq)`` of every event of a database, wherever it keeps them."""
+    con = db_files.connect_read_only(path)
+    try:
+        return [
+            (int(row[0]), str(row[1]), int(row[2]))
+            for row in con.execute("SELECT id, task_id, seq FROM events ORDER BY id")
+        ]
+    finally:
+        con.close()
+
+
+def _event_fields(path: Path) -> list[str]:
+    """Return what ``db_fingerprint.py`` says of the events of the database at *path*."""
+    line = subprocess.run(
+        [sys.executable, str(_FINGERPRINT), str(path)],
+        capture_output=True, text=True, check=True, timeout=60,
+    ).stdout
+    return line.split()[3:6]
+
+
+def _holds_tasks(path: Path) -> bool:
+    """Tell whether the tasks of the database at *path* can be read now."""
+    try:
+        return bool(_tasks(path))
+    except sqlite3.Error:
+        return False
+
+
+# Not staged here: the web app giving a database of one file its events file between
+# the two looks a snapshot has at it (the copy would be the history file alone, and the
+# script stops: "the database became two files while it was copied").  Nothing outside
+# the snapshot's process shows the instant between those two statements.
+def _replay_once_the_history_is_copied(history: Path, holding: threading.Event) -> None:
+    """Rewrite the events of task R1 and its row in one transaction, as a journal replay does.
+
+    The transaction has the write locks of both files before the snapshot
+    starts, which a snapshot shows by deleting what an earlier run left of its
+    target.  It is committed once the history file is copied -- a snapshot that
+    asked for no lock before that let it through there -- and after 1.5 s where
+    the snapshot waits for the locks before it copies anything.
+    """
+    target = history.with_name("history.db.outgoing")
+    with closing(db_files.connect(history, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        holding.set()
+        limit = time.monotonic() + 120
+        while os.path.exists(f"{target}-shm") and time.monotonic() < limit:
+            time.sleep(0.01)
+        limit = time.monotonic() + 1.5
+        while not _holds_tasks(target) and time.monotonic() < limit:
+            time.sleep(0.01)
+        writer.execute("DELETE FROM events WHERE task_id = 'R1'")
+        writer.executemany(
+            "INSERT INTO events(task_id, seq, event_json, timestamp) VALUES ('R1', ?, '{}', 1.0)",
+            [(0,), (1,), (2,)],
+        )
+        writer.execute("UPDATE task_history SET steps = 7 WHERE id = 'R1'")
+        writer.execute("COMMIT")
+
+
+def _declared(path: Path) -> dict[str, str]:
+    """Return what the one file *path* declares, by name: ``<type> <sql>``."""
+    con = _open_read_only(path)
+    try:
+        return {
+            str(name): f"{kind} {sql}"
+            for kind, name, sql in con.execute(
+                "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL"
+            )
+        }
+    finally:
+        con.close()
+
+
 @posix_only("drives the bash sync-task-db.sh with a bash ssh stand-in")
-class SyncTaskDbBothWaysTest(unittest.TestCase):
+class SyncTaskDbBothWaysTest(SyncTaskDbSandbox):
     """A deploy must leave both machines holding both machines' tasks."""
 
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp()
-        self.local_kiss = Path(self.tmp) / "laptop" / ".kiss"
-        self.remote_home = Path(self.tmp) / "server"
-        self.remote_kiss = self.remote_home / ".kiss"
-        self.remote_kiss.mkdir(parents=True)
-        self.local_kiss.mkdir(parents=True)
+        super().setUp()
         self.local_db = self.local_kiss / "history.db"
         self.remote_db = self.remote_kiss / "history.db"
-        bindir = Path(self.tmp) / "bin"
-        bindir.mkdir()
-        fake_ssh = bindir / "ssh"
-        fake_ssh.write_text(_FAKE_SSH)
-        fake_ssh.chmod(0o755)
-        # The fake ssh runs the "remote" half locally, and changing HOME does
-        # not give it a private systemd — without this stand-in the tests
-        # would stop and start the developer's own kiss-web service.
-        systemctl = bindir / "systemctl"
-        systemctl.write_text("#!/bin/bash\nexit 0\n")
-        systemctl.chmod(0o755)
-        self.env = dict(os.environ)
-        self.env["PATH"] = f"{bindir}:{self.env['PATH']}"
-        self.env["KISS_HOME"] = str(self.local_kiss)
-        self.env["REMOTE_HOME"] = str(self.remote_home)
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _sync(self, *dirs: str) -> subprocess.CompletedProcess[str]:
-        """Run the real script against the sandbox remote."""
-        return subprocess.run(
-            ["bash", str(_SCRIPT), "user@example.com", *dirs],
-            env=self.env, capture_output=True, text=True, timeout=300,
-        )
 
     def test_tasks_from_both_machines_end_up_on_both(self) -> None:
         """The point of the exercise: neither side loses, both sides gain."""
@@ -404,7 +451,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         Finished work should travel now; live work can travel on the next run.
         """
         _make_db(self.local_db, ["DONE"], work_dir=_LAPTOP, events=1)
-        con = sqlite3.connect(self.local_db)
+        con = _connect(self, self.local_db, events=True)
         con.execute("UPDATE task_history SET end_ts = ? WHERE id = 'DONE'", (time.time(),))
         con.execute(
             "INSERT INTO task_history(id, timestamp, task, work_dir, has_events)"
@@ -439,7 +486,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         """
         _make_db(self.local_db, ["L1"], work_dir=f"{_LAPTOP}/.kiss-worktrees/w")
         _make_db(self.remote_db, ["R1"], work_dir=_SERVER)
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db)
         con.execute(
             "INSERT INTO task_history(id, timestamp, task, work_dir)"
             " VALUES ('R2', 1.0, 'elsewhere', '/home/ubuntu/other')"
@@ -477,7 +524,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         server = "/home/o'brien/kiss"
         _make_db(self.local_db, ["L1"], work_dir=f"{laptop}/.kiss-worktrees/w")
         _make_db(self.remote_db, ["R1"], work_dir=server)
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db)
         con.execute(
             "INSERT INTO task_history(id, timestamp, task, work_dir)"
             " VALUES ('R2', 1.0, 'elsewhere', ?)",
@@ -543,14 +590,14 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         """A flag set on a row this machine already has is never reverted."""
         _make_db(self.local_db, ["T"], steps=5)
         _make_db(self.remote_db, ["T"], steps=5)
-        con = sqlite3.connect(self.local_db)
+        con = _connect(self, self.local_db)
         con.execute("UPDATE task_history SET is_favorite = 1 WHERE id = 'T'")
         con.commit()
         con.close()
 
         self.assertEqual(self._sync(_LAPTOP, _SERVER).returncode, 0)
 
-        con = sqlite3.connect(f"file:{self.local_db}?mode=ro", uri=True)
+        con = _connect(self, self.local_db, read_only=True)
         favourite = con.execute(
             "SELECT is_favorite FROM task_history WHERE id = 'T'"
         ).fetchone()[0]
@@ -567,7 +614,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         _make_db(self.local_db, ["T"], steps=4)
         _make_db(self.remote_db, ["T"], steps=4)
         for database, note in ((self.local_db, "here"), (self.remote_db, "there")):
-            con = sqlite3.connect(database)
+            con = _connect(self, database)
             con.execute("UPDATE task_history SET result = ? WHERE id = 'T'", (note,))
             con.commit()
             con.close()
@@ -575,7 +622,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         self.assertEqual(self._sync(_LAPTOP, _SERVER).returncode, 0)
 
         for database, note in ((self.local_db, "here"), (self.remote_db, "there")):
-            con = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+            con = _connect(self, database, read_only=True)
             kept = con.execute(
                 "SELECT result FROM task_history WHERE id = 'T'"
             ).fetchone()[0]
@@ -594,7 +641,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         the next fallback would bury them.
         """
         _make_db(self.local_db, ["L1"])
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db)
         con.executescript(
             "CREATE TABLE task_history(id TEXT PRIMARY KEY, work_dir TEXT);"
             "CREATE TABLE events(task_id TEXT, event_json TEXT);"
@@ -649,6 +696,154 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         self.assertIn("not in sync yet", result.stderr)
         self.assertFalse(self.local_db.exists())
 
+    def test_a_sync_of_another_deploy_holds_the_remote_off(self) -> None:
+        """Two deploys to one machine share its scratch files: one waits.
+
+        Pass 1 leaves the remote's snapshot in ~/.kiss/history.db.outgoing and
+        the full upload lands in ~/.kiss/history.db.incoming, at fixed names,
+        and the disk check of another deploy removed them mid-transfer.  A
+        sync holds ~/.kiss/history.db.sync.lock on the remote for its whole
+        run; one that cannot take it in time changes nothing.
+        """
+        import fcntl  # POSIX-only, as the whole class
+
+        _make_db(self.remote_db, ["R1"])
+        lock_path = self.remote_kiss / "history.db.sync.lock"
+        with open(lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.env["KISS_SYNC_LOCK_WAIT_TENTHS"] = "5"
+            busy = self._sync(_LAPTOP, _SERVER)
+        # A free lock may still take a loaded machine seconds to start holding.
+        self.env["KISS_SYNC_LOCK_WAIT_TENTHS"] = "600"
+        self.assertNotEqual(busy.returncode, 0)
+        self.assertIn("Another deploy has been syncing the task database", busy.stdout)
+        self.assertIn("not in sync yet", busy.stderr)
+        self.assertFalse(self.local_db.exists())
+
+        done = self._sync(_LAPTOP, _SERVER)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(sorted(_tasks(self.local_db)), ["R1"])
+        # The sync let go of the lock when it ended.
+        with open(lock_path, "a") as lock:
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline, "the sync kept its lock")
+                    time.sleep(0.05)
+
+    def test_a_sync_that_lost_the_remote_lock_leaves_the_scratch_files_alone(self) -> None:
+        """Another taker of the lock writes over its token: the run stops touching the files.
+
+        The lock's own connection can drop while the run's other commands
+        still get through; whoever takes the lock then (a second sync, the
+        disk check) owns the scratch files.  The fake ssh hands the lock
+        over right before the download, and before the swap of an upload:
+        it kills the run's lock holder and a second holder, a child of the
+        test, takes the lock.  The second holder lets go once the run's
+        restart of the web app is blocked waiting for the lock, which Linux
+        shows in /proc/locks, or once the test opens its gate after the run.
+        The run neither downloads, nor swaps, nor removes the files, and the
+        web app it stopped is started only once the lock is free.
+        """
+        tmp = Path(self.tmp)
+        ssh = tmp / "bin" / "ssh"
+        lock = self.remote_kiss / "history.db.sync.lock"
+        go, ready, released = tmp / "go", tmp / "ready", tmp / "released"
+        gate, starts = tmp / "gate", tmp / "starts"
+        # A restart blocked on the lock for longer than this gives up.
+        self.env["KISS_SYNC_LOCK_WAIT_TENTHS"] = "600"
+        # Linux lists a process blocked in flock(2) in /proc/locks as
+        # "-> FLOCK ... maj:min:inode".  Elsewhere the wait cannot be seen:
+        # the holder lets go at once and the order of the start is not checked.
+        observable = Path("/proc/locks").exists()
+        takeover = tmp / "takeover.py"
+        # It marks its release while still holding the lock, so a start that
+        # finds no mark ran under the second holder's lock.  A lock it cannot
+        # take in 10 s makes it give up with status 1.
+        takeover.write_text(
+            "import fcntl, os, sys, time\n"
+            "lock, go, ready, gate, released, observable = sys.argv[1:]\n"
+            "def waited_on(ino):\n"
+            "    with open('/proc/locks') as locks:\n"
+            "        return any(l.split()[1] == '->' and f':{ino} ' in l for l in locks)\n"
+            "while not os.path.exists(go):\n"
+            "    if os.path.exists(gate):\n"
+            "        sys.exit(2)\n"
+            "    time.sleep(0.05)\n"
+            "deadline = time.monotonic() + 10\n"
+            "with open(lock, 'a') as f:\n"
+            "    while True:\n"
+            "        try:\n"
+            "            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "            break\n"
+            "        except BlockingIOError:\n"
+            "            if time.monotonic() > deadline:\n"
+            "                sys.exit(1)\n"
+            "            time.sleep(0.05)\n"
+            "    f.truncate(0); f.write('taken'); f.flush()\n"
+            "    open(ready, 'w').close()\n"
+            "    ino = os.fstat(f.fileno()).st_ino\n"
+            "    while observable == '1' and not (os.path.exists(gate) or waited_on(ino)):\n"
+            "        time.sleep(0.05)\n"
+            "    open(released, 'w').close()\n"
+        )
+        systemctl = tmp / "bin" / "systemctl"
+        # Decided on entry: "during" is a start that did not wait for the lock.
+        systemctl.write_text(
+            f'#!/bin/bash\n[ "$2" = start ] || exit 0\n'
+            f'{{ [ -e "{released}" ] && echo after || echo during; }} >> "{starts}"\n'
+        )
+        pid = tmp / "holder.pid"
+        for trigger in ("gzip -1 -c", "EXPECTED="):
+            for marker in (go, ready, released, gate):
+                marker.unlink(missing_ok=True)
+            ssh.write_text(FAKE_SSH.replace("exec bash", f"""\
+case "$*" in *token_hex*) echo $$ > "{pid}" ;; esac
+case "$*" in *"{trigger}"*)
+    pkill -9 -P "$(cat "{pid}")"; kill -9 "$(cat "{pid}")"
+    touch "{go}"
+    for _ in $(seq 300); do [ -e "{ready}" ] && break; sleep 0.05; done
+    [ -e "{ready}" ] || exit 1 ;;
+esac
+exec bash"""))
+            if trigger == "EXPECTED=":
+                self.remote_db.unlink()
+                _make_db(self.local_db, ["L1"])
+            else:
+                _make_db(self.remote_db, ["R1"])
+            taker = subprocess.Popen(
+                [sys.executable, str(takeover), str(lock), str(go), str(ready),
+                 str(gate), str(released), "1" if observable else "0"],
+                stdin=subprocess.DEVNULL,
+            )
+            try:
+                result = self._sync(_LAPTOP, _SERVER)
+                # The second holder lets go before the next round starts.
+                gate.touch()
+                self.assertEqual(taker.wait(timeout=30), 0, "the second holder failed")
+            finally:
+                if taker.poll() is None:
+                    taker.kill()
+                taker.wait()
+            self.assertTrue(ready.exists() and released.exists())
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            if trigger == "EXPECTED=":
+                self.assertIn("The upload did not verify", result.stderr)
+                self.assertFalse(self.remote_db.exists())
+                self.assertTrue((self.remote_kiss / "history.db.incoming").exists())
+                # One start, and only once the restart's wait made the holder let go.
+                recorded = starts.read_text().split()
+                self.assertEqual(len(recorded), 1, recorded)
+                if observable:
+                    self.assertEqual(recorded, ["after"])
+            else:
+                self.assertIn("Downloading the task database from", result.stdout)
+                self.assertFalse(self.local_db.exists())
+                self.assertTrue((self.remote_kiss / "history.db.outgoing").exists())
+
     def test_a_half_answered_probe_counts_as_no_answer(self) -> None:
         """A connection that dies mid-command must not look like a reply.
 
@@ -658,12 +853,17 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         bring back".
         """
         _make_db(self.remote_db, ["R1"])
-        half = Path(self.tmp) / "bin" / "ssh"
-        half.write_text("#!/bin/bash\necho ok\nexit 255\n")
-        half.chmod(0o755)
+        probed = Path(self.tmp) / "probed"
+        # Only the database probe half-answers; the lock and the adoption go through.
+        (Path(self.tmp) / "bin" / "ssh").write_text(FAKE_SSH.replace("exec bash", f"""\
+if [ "$*" = "python3 -" ]; then
+    touch {shlex.quote(str(probed))}; echo ok; exit 255
+fi
+exec bash"""))
 
         result = self._sync(_LAPTOP, _SERVER)
 
+        self.assertTrue(probed.exists(), result.stdout + result.stderr)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Could not read the task database", result.stdout)
         self.assertEqual(sorted(_tasks(self.remote_db)), ["R1"])
@@ -680,7 +880,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         for database, task_id, work_dir in (
             (self.local_db, "L1", _LAPTOP), (self.remote_db, "R1", _SERVER)
         ):
-            con = sqlite3.connect(database)
+            con = _connect(self, database)
             con.execute(
                 "CREATE TABLE task_history(id TEXT PRIMARY KEY, work_dir TEXT)"
                 " WITHOUT ROWID"
@@ -743,6 +943,48 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
 
         self.assertEqual(_tasks(self.remote_db), {"L1": _SERVER, "L2": _SERVER})
         self.assertEqual(_backups(self.remote_kiss), [])
+
+    def test_machines_of_one_user_are_never_asked_whose_the_tasks_are(self) -> None:
+        """Neither a whole download nor a whole upload has sync_db.py look for other users.
+
+        That question is for a machine that keeps ``own-rows.json``
+        beside its history; without the file the remote gets the
+        commands it got before there was one to look for.
+        """
+        log = Path(self.tmp) / "ssh.log"
+        (Path(self.tmp) / "bin" / "ssh").write_text(
+            FAKE_SSH.replace(
+                "exec bash", f'printf "%s\\n" "$*" >> {shlex.quote(str(log))}\nexec bash')
+        )
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER)
+
+        download = self._sync(_LAPTOP, _SERVER)
+        self.remote_db.unlink()
+        upload = self._sync(_LAPTOP, _SERVER)
+
+        for result in (download, upload):
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("other people", result.stdout)
+        self.assertIn("Task database created at", download.stdout)
+        self.assertIn("Task database replaced on", upload.stdout)
+        asked = log.read_text()
+        self.assertIn("systemctl --user stop kiss-web.service", asked)
+        self.assertNotIn("_own_rows", asked)
+        self.assertEqual(_tasks(self.remote_db), {"R1": _SERVER})
+
+    def test_a_remote_that_cannot_be_made_ready_for_the_upload_stops_the_run(self) -> None:
+        """What is left of an earlier upload cannot be removed: nothing is uploaded over it."""
+        _make_db(self.local_db, ["L1"], work_dir=_LAPTOP)
+        stuck = self.remote_kiss / "history.db.incoming"
+        stuck.mkdir()
+        (stuck / "kept").touch()
+
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Could not prepare user@example.com for the upload.", result.stderr)
+        self.assertFalse(self.remote_db.exists())
+        self.assertTrue((stuck / "kept").exists())
 
     def test_a_machines_projects_stay_on_it_when_its_whole_database_travels(self) -> None:
         """Projects are a machine's own, and their settings can hold API keys.
@@ -812,7 +1054,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
     def test_a_database_whose_projects_cannot_be_taken_out_does_not_travel(self) -> None:
         """A copy that may still hold a project's API keys is not sent, either way."""
         _make_db(self.remote_db, ["R1"])
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db)
         con.execute("DROP TABLE projects")
         con.execute("CREATE VIEW projects AS SELECT 'P1' AS id")  # rows cannot be deleted from it
         con.commit()
@@ -866,6 +1108,88 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
             [b"corrupt one", b"corrupt two"],
         )
 
+    def test_a_remote_database_that_is_locked_is_not_an_unreadable_one(self) -> None:
+        """What SQLite cannot get into may hold every task: the sync stops and says why.
+
+        Any error of the probe used to mean ``unreadable``: a history that a
+        writer kept locked for longer than SQLite waits was set aside and
+        replaced by this machine's, and the sync reported success.
+        """
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER)
+        _make_db(self.local_db, ["L1"], work_dir=_LAPTOP)
+        writer = _connect(self, self.remote_db)
+        writer.execute("BEGIN EXCLUSIVE")
+
+        result = self._sync(_LAPTOP, _SERVER)
+        writer.rollback()
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            f"Could not read the task database on user@example.com"
+            f" ({self.remote_db}: database is locked).",
+            result.stderr,
+        )
+        self.assertEqual(sorted(_tasks(self.remote_db)), ["R1"])
+        self.assertEqual(sorted(_tasks(self.local_db)), ["L1"])
+        self.assertEqual(_backups(self.remote_kiss), [])
+
+    def test_a_history_behind_a_link_that_cannot_be_followed_is_not_a_missing_one(self) -> None:
+        """A link to a disk that is not there is not "no history yet", on either machine.
+
+        ``missing`` had the upload take the name from the history the link
+        leads to, with no copy kept; here the download took it the same way.
+        """
+        _make_db(self.local_db, ["L1"], work_dir=_LAPTOP)
+        self.remote_db.symlink_to(self.remote_home / "unmounted" / "history.db")
+
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"({self.remote_db}: No such file or directory).", result.stderr)
+        self.assertTrue(self.remote_db.is_symlink())
+
+        self.remote_db.unlink()
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER)
+        self.local_db.unlink()
+        self.local_db.symlink_to(self.local_kiss / "unmounted" / "history.db")
+
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"{self.local_db} is a link that leads to no file", result.stderr)
+        self.assertTrue(self.local_db.is_symlink())
+        self.assertEqual(sorted(_tasks(self.remote_db)), ["R1"])
+
+    def test_histories_no_program_has_open_are_read_by_the_computers_own_python3(self) -> None:
+        """A closed WAL database has no ``-wal`` file, which a Mac's own python3 does not create.
+
+        Its read-only connection failed with "unable to open database file".
+        The renaming of the laptop's ``sorcar.db`` died of it, and the
+        server's history was taken for an unreadable one: set aside and
+        replaced by the laptop's, with the sync reporting success.  Run
+        under that python3 whichever ``python3`` is first on ``PATH``;
+        elsewhere the computer's own creates the file, and this is one more
+        sync that has to merge.
+        """
+        self._use_system_python3()
+        legacy = self.local_kiss / "sorcar.db"
+        _make_db(legacy, ["L1"], work_dir=_LAPTOP)
+        _make_db(self.remote_db, ["R1", "R2"], work_dir=_SERVER)
+        for database in (legacy, self.remote_db):
+            with closing(db_files.connect(database)) as con:
+                con.execute("PRAGMA journal_mode=WAL")  # of the history file and its events file
+            for file in (database, Path(db_files.events_db_path(database))):
+                self.assertEqual(file.read_bytes()[18:20], b"\x02\x02", file)  # a WAL database
+                self.assertFalse(file.with_name(file.name + "-wal").exists(), file)
+
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(legacy), "history.db")
+        self.assertEqual(sorted(_tasks(self.local_db)), ["L1", "R1", "R2"])
+        self.assertEqual(sorted(_tasks(self.remote_db)), ["L1", "R1", "R2"])
+        self.assertEqual(_backups(self.remote_kiss), [])
+
     def test_a_replacement_keeps_the_previous_databases_wal_as_well(self) -> None:
         """The -wal holds committed pages the main file does not have yet."""
         _make_db(self.local_db, ["L1"])
@@ -874,7 +1198,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         # the -wal is there at all: SQLite folds it away on the last close.
         # Dropping ``events`` makes the remote unmergeable, which is what
         # sends the push down its wholesale path.
-        live = sqlite3.connect(self.remote_db)
+        live = _connect(self, self.remote_db, events=True)
         live.execute("PRAGMA journal_mode=WAL")
         live.execute("DROP TABLE events")
         live.execute(
@@ -897,6 +1221,222 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         self.assertEqual(sorted(_tasks(kept[0])), ["R1"])
         self.assertFalse((self.remote_kiss / "history.db-wal").exists())
 
+    def test_a_database_of_two_files_is_replaced_and_kept_as_the_pair_it_is(self) -> None:
+        """The upload is one file that holds its events; what it replaces is kept as both files.
+
+        Dropping ``events`` from the remote's events file makes the remote
+        unmergeable, which is what sends the push down its wholesale path;
+        the file still holds a row of another of its tables.
+        """
+        _make_db(self.local_db, ["L1"], work_dir=_LAPTOP, events=3)
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER)
+        for path in (self.local_db, self.remote_db):
+            _finish_tasks(path)
+        con = _connect(self, self.remote_db, events=True)
+        con.execute("INSERT INTO stub_transcripts VALUES ('R1', 0, 1)")
+        con.execute("DROP TABLE events")
+        con.commit()
+        con.close()
+        archive = [self.remote_kiss / "history.old.db", self.remote_kiss / "events.old.db"]
+        for path in archive:
+            path.write_bytes(b"the archive: " + path.name.encode())
+        sent = _event_rows(self.local_db)
+
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The snapshot of the two files here is one database, complete in itself ...
+        declared = _declared(self.remote_db)
+        self.assertTrue(declared["events"].startswith("table "), declared["events"])
+        self.assertIn("task_id TEXT NOT NULL REFERENCES task_history(id)", declared["events"])
+        self.assertLessEqual(
+            {"idx_ev_task_id", "idx_ev_task_seq", "replayed_journals", "stub_transcripts"},
+            set(declared),
+        )
+        self.assertFalse((self.remote_kiss / "events.db").exists())
+        self.assertEqual(_event_rows(self.remote_db), sent)
+        # ... and the pair it replaced is kept under one stamp, a database still.
+        (kept,) = _backups(self.remote_kiss)
+        events_kept = Path(db_files.events_db_path(kept))
+        self.assertEqual(events_kept.name, kept.name.replace("history", "events", 1))
+        self.assertIn(f"~/.kiss/{kept.name} and ~/.kiss/{events_kept.name}", result.stdout)
+        self.assertEqual(sorted(_tasks(kept)), ["R1"])
+        con = _connect(self, kept, read_only=True, events=True)
+        self.assertEqual(con.execute("SELECT task_id FROM stub_transcripts").fetchall(), [("R1",)])
+        con.close()
+        for path in archive:
+            self.assertEqual(path.read_bytes(), b"the archive: " + path.name.encode())
+
+    def test_a_first_download_brings_the_events_of_a_remote_that_keeps_two_files(self) -> None:
+        """The snapshot is one file with the events of its tasks in it, and of no other task.
+
+        Its tasks and their events are of one moment, whatever is committed
+        there while it is made.  What is here without a history file is kept
+        under names of its own: an events file, and the -wal and -shm of a
+        history file that is gone, which SQLite would read into the one arriving.
+        """
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER, events=2)
+        _finish_tasks(self.remote_db)
+        con = _connect(self, self.remote_db, events=True)
+        con.execute(
+            "INSERT INTO events(task_id, seq, event_json, timestamp)"
+            " VALUES ('NO-ROW', 0, '{}', 1.0)"
+        )
+        con.commit()
+        con.close()
+        orphans = {
+            name: f"{name}, left here without its history".encode()
+            for name in ("events.db", "events.db-wal", "history.db-wal", "history.db-shm")
+        }
+        for name, left in orphans.items():
+            (self.local_kiss / name).write_bytes(left)
+        # Names of the next minutes that an earlier run kept something under.
+        earlier = [
+            self.local_kiss / time.strftime(
+                "history.db.replaced-%Y%m%dT%H%M%SZ-wal", time.gmtime(time.time() + ahead)
+            )
+            for ahead in range(-2, 300)
+        ]
+        for path in earlier:
+            path.write_bytes(b"kept by an earlier run")
+        (self.remote_kiss / "history.db.outgoing-shm").write_bytes(b"left by a run that died")
+        holding = threading.Event()
+        replay = threading.Thread(
+            target=_replay_once_the_history_is_copied, args=(self.remote_db, holding)
+        )
+        replay.start()
+        self.assertTrue(holding.wait(60))
+
+        result = self._sync(_LAPTOP, _SERVER)
+        replay.join(120)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The snapshot waited for the transaction that held the locks: all of it arrived,
+        # the row and the events it rewrote, and not the row of before it with them.
+        after = (7, [("R1", 0), ("R1", 1), ("R1", 2)])
+        for path in (self.remote_db, self.local_db):
+            rows = [row[1:] for row in _event_rows(path) if row[1] != "NO-ROW"]
+            self.assertEqual((_steps(path, "R1"), rows), after, path)
+        self.assertEqual(len(_event_rows(self.local_db)), 3)
+        self.assertEqual(len(_event_rows(self.remote_db)), 4)
+        # A database and its own snapshot are summarised alike: by the events of their tasks.
+        self.assertEqual(_event_fields(self.local_db), _event_fields(self.remote_db))
+        self.assertEqual({path.read_bytes() for path in earlier}, {b"kept by an earlier run"})
+        kept = {
+            re.sub(r"\.replaced-\w+\+", "", path.name): path
+            for path in set(self.local_kiss.glob("*.replaced-*")) - set(earlier)
+        }
+        self.assertEqual({name: path.read_bytes() for name, path in kept.items()}, orphans)
+        for path in kept.values():
+            self.assertIn(f"kept: {path}.", result.stdout)
+        self.assertFalse((self.remote_kiss / "history.db.outgoing").exists())
+
+    def test_a_first_download_that_cannot_be_put_in_place_moves_nothing_aside(self) -> None:
+        """A rename that fails, of what is here or of the file arriving, undoes the ones made.
+
+        Left half-done, an events file stood there without the -wal that holds its rows.
+        """
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER)
+        _finish_tasks(self.remote_db)
+        orphans = {
+            name: f"{name}, left here without its history".encode()
+            for name in ("events.db", "events.db-wal", "events.db-shm", "history.db-wal")
+        }
+        for name, left in orphans.items():
+            (self.local_kiss / name).write_bytes(left)
+        mv = Path(self.tmp) / "bin" / "mv"
+        for refused in ("events.db-shm", "incoming.db"):
+            with self.subTest(refused=refused):
+                mv.write_text(
+                    "#!/bin/bash\n"
+                    f'if [[ "$1" == */{refused} ]]; then echo "mv: refused" >&2; exit 1; fi\n'
+                    'exec /usr/bin/env PATH=/usr/bin:/bin mv "$@"\n'
+                )
+                mv.chmod(0o755)
+
+                result = self._sync(_LAPTOP, _SERVER)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("mv: refused", result.stderr)
+                self.assertIn("were left there", result.stdout)
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in self.local_kiss.iterdir()}, orphans
+                )
+
+    def test_a_replacement_that_fails_leaves_the_remote_its_events_file(self) -> None:
+        """The step before the last cannot be taken: the pair there is under its names, whole.
+
+        The script ended there with the events file renamed away from the
+        history file it belongs to.
+        """
+        _make_db(self.local_db, ["L1"], work_dir=_LAPTOP)
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER)
+        for path in (self.local_db, self.remote_db):
+            _finish_tasks(path)
+        con = _connect(self, self.remote_db, events=True)
+        con.execute("INSERT INTO stub_transcripts VALUES ('R1', 0, 1)")
+        con.execute("DROP TABLE events")  # unmergeable: the push replaces the pair
+        con.commit()
+        con.close()
+        events = (self.remote_kiss / "events.db").read_bytes()
+        (self.remote_kiss / "sorcar-local.json").mkdir()  # what ``rm -f`` cannot remove
+
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the previous one is still here", result.stderr)
+        self.assertEqual(sorted(_tasks(self.remote_db)), ["R1"])
+        self.assertEqual((self.remote_kiss / "events.db").read_bytes(), events)
+        self.assertEqual(list(self.remote_kiss.glob("events.db.replaced-*")), [])
+
+    def test_a_remote_events_file_that_cannot_be_read_is_reported_as_the_history_file_is(
+        self,
+    ) -> None:
+        """``unreadable``, not ``incompatible``: the pair is replaced, and kept as it was."""
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER)
+        (self.remote_kiss / "events.db").write_bytes(b"this is not a database")
+        _make_db(self.local_db, ["L1"], work_dir=_LAPTOP)
+        _finish_tasks(self.local_db)
+
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("The database on user@example.com is unreadable", result.stdout)
+        self.assertEqual(sorted(_tasks(self.remote_db)), ["L1"])
+        (kept,) = _backups(self.remote_kiss)
+        self.assertEqual(sorted(_tasks(kept)), ["R1"])
+        self.assertEqual(
+            Path(db_files.events_db_path(kept)).read_bytes(), b"this is not a database"
+        )
+
+    def _sync_with_an_older_release(self, older: Path, newer: Path) -> None:
+        """Sync a database that is one file (*older*) with one that is two (*newer*)."""
+        _make_db(self.local_db, ["L1"], work_dir=_LAPTOP, events=2)
+        _make_db(self.remote_db, ["R1"], work_dir=_SERVER, events=3)
+        for path in (self.local_db, self.remote_db):
+            _finish_tasks(path)
+        events_split.join_events_file(str(older))
+        self.assertFalse(Path(db_files.events_db_path(older)).exists())
+
+        result = self._sync(_LAPTOP, _SERVER)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for path in (older, newer):
+            self.assertEqual(_event_seqs(path, "L1"), [0, 1])
+            self.assertEqual(_event_seqs(path, "R1"), [0, 1, 2])
+        # Each is still what its release reads: the events in the one file, or beside it.
+        self.assertTrue(_declared(older)["events"].startswith("table "))
+        self.assertFalse(Path(db_files.events_db_path(older)).exists())
+        self.assertTrue(_declared(newer)["events"].startswith("index "))
+
+    def test_a_remote_of_an_older_release_is_one_file_and_stays_one(self) -> None:
+        """Its events are in history.db itself; the rows travel both ways all the same."""
+        self._sync_with_an_older_release(older=self.remote_db, newer=self.local_db)
+
+    def test_this_machine_on_an_older_release_is_one_file_and_stays_one(self) -> None:
+        """The same with the releases the other way round."""
+        self._sync_with_an_older_release(older=self.local_db, newer=self.remote_db)
+
     def test_a_remote_one_release_behind_is_merged_both_ways(self) -> None:
         """The deploy syncs before it upgrades the remote, so the remote's
         table is routinely a column or two behind this machine's.  Neither
@@ -907,7 +1447,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         """
         _make_db(self.local_db, ["L1"])
         _make_db(self.remote_db, ["R1"])
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db)
         (ddl,) = con.execute(
             "SELECT sql FROM sqlite_master WHERE name = 'task_history'"
         ).fetchone()
@@ -932,13 +1472,12 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         self.assertEqual(sorted(_tasks(self.local_db)), ["L1", "R-cron", "R1"])
         self.assertEqual(sorted(_tasks(self.remote_db)), ["L1", "R-cron", "R1"])
         for path in (self.local_db, self.remote_db):
-            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-            self.assertEqual(
-                dict(con.execute("SELECT id, is_cron FROM task_history").fetchall()),
-                {"L1": 0, "R1": 0, "R-cron": 1},
-                path,
-            )
-            con.close()
+            with closing(_open_read_only(path)) as con:
+                self.assertEqual(
+                    dict(con.execute("SELECT id, is_cron FROM task_history").fetchall()),
+                    {"L1": 0, "R1": 0, "R-cron": 1},
+                    path,
+                )
 
     def test_a_remote_whose_rows_cannot_be_taken_is_left_alone(self) -> None:
         """Refusing beats replacing: the rows are still only on the server.
@@ -953,7 +1492,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         """
         _make_db(self.local_db, ["L1"])
         _make_db(self.remote_db, [])
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db)
         (ddl,) = con.execute(
             "SELECT sql FROM sqlite_master WHERE name = 'task_history'"
         ).fetchone()
@@ -977,30 +1516,28 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
 
     def test_the_history_panel_here_lists_the_remotes_tasks(self) -> None:
         """The pulled database is what this machine's History panel reads."""
-        saved = (th._KISS_DIR, th._DB_PATH)
+        saved = redirect_db(self.remote_kiss)
         try:
-            th._KISS_DIR = self.remote_kiss
-            th._DB_PATH = self.remote_db
-            close_db()
             for i in range(7):
                 th._add_task(f"server task {i}", "", {"work_dir": _SERVER})
-
-            th._KISS_DIR = self.local_kiss
-            th._DB_PATH = self.local_db
-            close_db()
+        finally:
+            restore_db(saved)
+        saved = redirect_db(self.local_kiss)
+        try:
             th._add_task("laptop task", "", {"work_dir": _LAPTOP})
-            close_db()
-            # A task that has only started is held back; these have ended.
-            _finish_tasks(self.remote_db)
-            _finish_tasks(self.local_db)
+        finally:
+            restore_db(saved)
+        # A task that has only started is held back; these have ended.
+        _finish_tasks(self.remote_db)
+        _finish_tasks(self.local_db)
 
-            self.assertEqual(self._sync(_LAPTOP, _SERVER).returncode, 0)
+        self.assertEqual(self._sync(_LAPTOP, _SERVER).returncode, 0)
 
-            close_db()
+        saved = redirect_db(self.local_kiss)
+        try:
             listed = {str(e["task"]): str(e["work_dir"]) for e in th._load_history()}
         finally:
-            th._KISS_DIR, th._DB_PATH = saved
-            close_db()
+            restore_db(saved)
         self.assertEqual(len(listed), 8)
         self.assertEqual(listed["server task 3"], _LAPTOP)
         self.assertEqual(listed["laptop task"], _LAPTOP)
@@ -1021,7 +1558,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
             "L2": ("run the tests", 300.0, 300500),
         }
         for db in (self.local_db, self.remote_db):
-            con = sqlite3.connect(db)
+            con = _connect(self, db)
             for task_id, (text, timestamp, start_ts) in texts.items():
                 con.execute(
                     "UPDATE task_history SET task = ?, timestamp = ?, start_ts = ? WHERE id = ?",
@@ -1063,7 +1600,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         self.assertEqual(sorted(_tasks(self.local_db)), ["L1", "R1"])
         self.assertEqual(sorted(_tasks(self.remote_db)), ["L1", "R1"])
         self.assertEqual(_deleted(self.remote_db), ["GONE"])
-        con = sqlite3.connect(f"file:{self.remote_db}?mode=ro", uri=True)
+        con = _connect(self, self.remote_db, read_only=True, events=True)
         self.assertEqual(
             con.execute("SELECT count(*) FROM events WHERE task_id = 'GONE'").fetchone()[0], 0
         )
@@ -1101,7 +1638,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         _make_db(self.local_db, ["L1", "L2"], chat_id="paper")
         _make_db(self.remote_db, [], chat_id="paper")
         self.assertEqual(self._sync(_LAPTOP, _SERVER).returncode, 0)
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db)
         con.execute("UPDATE chat_summaries SET user_summary = 'My paper' WHERE chat_id = 'paper'")
         con.commit()
         con.close()
@@ -1110,7 +1647,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         self.assertEqual(self._sync(_LAPTOP, _SERVER).returncode, 0)
 
         self.assertEqual(sorted(_tasks(self.remote_db)), ["L1"])
-        con = sqlite3.connect(f"file:{self.remote_db}?mode=ro", uri=True)
+        con = _connect(self, self.remote_db, read_only=True)
         self.assertEqual(
             con.execute("SELECT chat_id, user_summary FROM chat_summaries").fetchall(),
             [("paper", "My paper")],
@@ -1135,7 +1672,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         """
         _make_db(self.local_db, ["L1"])
         _make_db(self.remote_db, ["RUNNING"])
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db)
         con.execute("UPDATE task_history SET result = 'Agent Failed Abruptly', timestamp = 1.0")
         con.commit()
         con.close()
@@ -1164,7 +1701,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         """
         _make_db(self.local_db, ["L1"])
         _make_db(self.remote_db, ["R_DONE", "R_STARTED", "R_BUSY"], events=1)
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db, events=True)
         con.execute(
             "UPDATE task_history SET result = 'Agent Failed Abruptly' WHERE id = 'R_STARTED'"
         )
@@ -1179,7 +1716,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
         self.assertEqual(sorted(_tasks(self.remote_db)), ["L1", "R_BUSY", "R_DONE", "R_STARTED"])
 
         _finish_tasks(self.remote_db)
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db, events=True)
         con.execute("UPDATE events SET timestamp = 1.0")
         con.commit()
         con.close()
@@ -1189,7 +1726,7 @@ class SyncTaskDbBothWaysTest(unittest.TestCase):
     def test_a_first_download_leaves_the_servers_running_task_behind(self) -> None:
         """No database here yet: the server's copy arrives without its running task."""
         _make_db(self.remote_db, ["R_DONE", "R_STARTED"], work_dir=_SERVER)
-        con = sqlite3.connect(self.remote_db)
+        con = _connect(self, self.remote_db)
         con.execute(
             "UPDATE task_history SET result = 'Agent Failed Abruptly' WHERE id = 'R_STARTED'"
         )
@@ -1231,7 +1768,7 @@ class RelocateWorkDirTest(unittest.TestCase):
 
     def test_metadata_that_is_not_an_object_is_left_alone(self) -> None:
         """The legacy ``extra`` column may hold anything at all."""
-        con = sqlite3.connect(self.db)
+        con = _connect(self, self.db)
         con.execute("CREATE TABLE task_history(id INTEGER PRIMARY KEY, extra TEXT)")
         con.executemany(
             "INSERT INTO task_history(id, extra) VALUES (?, ?)",
@@ -1244,7 +1781,7 @@ class RelocateWorkDirTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "1")
 
-        con = sqlite3.connect(self.db)
+        con = _connect(self, self.db)
         rows = dict(con.execute("SELECT id, extra FROM task_history"))
         con.close()
         self.assertEqual(rows[1], "[1, 2]")
@@ -1253,7 +1790,7 @@ class RelocateWorkDirTest(unittest.TestCase):
 
     def test_a_database_recording_no_work_directory_is_left_alone(self) -> None:
         """Neither column present: nothing to translate, no failure."""
-        con = sqlite3.connect(self.db)
+        con = _connect(self, self.db)
         con.execute("CREATE TABLE task_history(id INTEGER PRIMARY KEY, task TEXT)")
         con.execute("INSERT INTO task_history(id, task) VALUES (1, 't')")
         con.commit()

@@ -15,6 +15,7 @@ records the URL it was given: a real launch, no mocks.
 
 from __future__ import annotations
 
+import functools
 import os
 import stat
 import sys
@@ -25,6 +26,7 @@ from typing import Any
 
 import pytest
 
+from kiss.tests.conftest import wait_for
 from kiss.tests.server.conftest import make_capturing_server
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX $BROWSER script")
@@ -50,9 +52,24 @@ def recorder(tmp_path: Path) -> Iterator[Path]:
                 os.environ[key] = value
 
 
+def _holds_lines(log: Path, count: int) -> bool:
+    """Whether *log* exists and holds *count* complete lines or more."""
+    return log.exists() and log.read_text(encoding="utf-8").count("\n") >= count
+
+
+def recorded(log: Path, count: int) -> list[str]:
+    """The lines of *log* once it holds *count* of them.
+
+    A launcher still running after the opener's grace period is reported
+    opened, so its write to *log* may follow the reply.
+    """
+    assert wait_for(functools.partial(_holds_lines, log, count)), f"{log}: not {count} lines"
+    return log.read_text(encoding="utf-8").splitlines()
+
+
 def _wait_for(events: list[dict[str, Any]], etype: str, timeout: float = 15.0) -> dict[str, Any]:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         for ev in list(events):
             if ev.get("type") == etype:
                 return ev
@@ -67,7 +84,7 @@ def test_link_is_opened_in_the_default_browser(recorder: Path) -> None:
     assert result["opened"] is True
     assert result["url"] == "https://example.com/docs?x=1"
     assert result["connId"] == "c-app", "the answer goes to the requesting window only"
-    assert recorder.read_text(encoding="utf-8").splitlines() == ["https://example.com/docs?x=1"]
+    assert recorded(recorder, 1) == ["https://example.com/docs?x=1"]
 
 
 def test_a_second_click_on_the_same_link_opens_it_again(recorder: Path) -> None:
@@ -79,7 +96,7 @@ def test_a_second_click_on_the_same_link_opens_it_again(recorder: Path) -> None:
     server._cmd_open_external({"url": "https://example.com/twice", "connId": "c-app"})
     result = _wait_for(events, "openExternalResult")
     assert result["opened"] is True
-    assert recorder.read_text(encoding="utf-8").splitlines() == [
+    assert recorded(recorder, 2) == [
         "https://example.com/twice",
         "https://example.com/twice",
     ]
@@ -100,6 +117,8 @@ def test_only_web_links_are_opened(recorder: Path) -> None:
     for bad in ("file:///etc/passwd", "javascript:alert(1)", "ftp://x/y", "", None, 7):
         server._cmd_open_external({"url": bad, "connId": "c-bad"})
     server._cmd_open_external({"connId": "c-bad"})
-    time.sleep(0.3)
-    assert events == []
-    assert not recorder.exists()
+    # The link sent last is answered once the refused ones would have been.
+    server._cmd_open_external({"url": "https://example.com/ok", "connId": "c-ok"})
+    _wait_for(events, "openExternalResult")
+    assert [event["connId"] for event in events] == ["c-ok"]
+    assert recorded(recorder, 1) == ["https://example.com/ok"]

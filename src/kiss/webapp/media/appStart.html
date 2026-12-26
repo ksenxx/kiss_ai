@@ -37,43 +37,193 @@
   popup) then replaces it.  A page that merely navigated the app
   window could not close it afterwards (Chromium lets a script close
   only a window it opened, or one still on its first page).
+
+  The page is the first picture of one start.  What replaces it is
+  the webapp under its loading cover (#kiss-server-loading of
+  chat.html, styled in main.css; on macOS appWindow.html comes in
+  between and shows the same), and then the webapp.  So this page is
+  that picture already: the webapp's canvas and its aurora, and the
+  cover's block (the ring and a line of text) under the cover's own
+  names and rules, which puts both where the cover has them, and the
+  page that replaces this one moves nothing.  The app's name and the
+  late texts (the seconds, the hint) hang off that block and take no
+  room in it, so nothing moves when they appear either.  The ring
+  turns with the clock (the second script), as appWindow.html's does:
+  a page that takes this one's place and does the same shows its ring
+  at the angle this one's was at, instead of a ring that starts over.
+  test_app_start_page.py holds the pages against each other.
 -->
 <html>
 <head>
   <meta charset="utf-8">
   <meta name="color-scheme" content="light dark">
   <title></title>
+  <script src="theme.js"></script>
   <style>
-    /* The chat page's canvas, text colours and type: the dark palette
-       of web_server.py, and its light palette where the system asks
-       for a light page. */
-    html, body {
-      height: 100%;
-      margin: 0;
-      font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      background: #0b0f14;
-      color: #e7edf3;
+    /* The file:// launcher follows the system until the daemon is up
+       and can read the settings of its own origin. */
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f14;
+      --fg: #e7edf3;
+      --dim: #93a1b0;
+      --faint: #8391a0;
+      --brand-a: #8b5cf6;
+      --brand-b: #4d9fff;
+      --brand-c: #22d3ee;
+      --aurora-a: color-mix(in srgb, var(--brand-a) 14%, transparent);
+      --aurora-b: color-mix(in srgb, var(--brand-b) 12%, transparent);
+      --aurora-c: color-mix(in srgb, var(--brand-c) 10%, transparent);
     }
-    .note { font-size: 13px; color: #93a1b0; min-height: 1.4em; }
-    @media (prefers-color-scheme: light) {
-      html, body { background: #f8fafc; color: #0b0f14; }
-      .note { color: #4a5666; }
+
+    :root[data-theme=light] {
+      color-scheme: light;
+      --bg: #f8fafc;
+      --fg: #0b0f14;
+      --dim: #4a5666;
+      --faint: #5b6778;
+      --brand-a: #7c3aed;
+      --brand-b: #1f6fe5;
+      --brand-c: #0891b2;
+      --aurora-a: color-mix(in srgb, var(--brand-a) 10%, transparent);
+      --aurora-b: color-mix(in srgb, var(--brand-b) 9%, transparent);
+      --aurora-c: color-mix(in srgb, var(--brand-c) 8%, transparent);
     }
+
+    :root.high-contrast {
+      --bg: light-dark(#fff, #000);
+      --fg: light-dark(#000, #fff);
+      --dim: var(--fg);
+      --faint: var(--fg);
+      --brand-a: var(--fg);
+      --brand-b: var(--fg);
+      --brand-c: var(--fg);
+    }
+
+    .high-contrast body::before { content: none; }
+
+    /* The webapp's canvas and type (main.css, body). */
+    html, body { background: var(--bg); color: var(--fg); }
+
     body {
+      margin: 0;
+      font: 13px / 1.5 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    /* The loading cover and its block (main.css, #kiss-server-loading
+       and the three rules after it), value for value.  The cover is
+       opaque and stacks what is in it, as the webapp's does: text on
+       it is then drawn as the webapp draws it. */
+    #kiss-server-loading {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+    }
+
+    /* The aurora (main.css, #app::before), at rest as on an idle
+       webapp: the same three lights on a layer of the same size,
+       between the cover's canvas and its block.  The webapp's is a
+       layer the compositor blends in, and so is this one (will-change):
+       painted with the cover instead, a tenth of its pixels come out
+       a level off. */
+    #kiss-server-loading::before {
+      content: '';
+      position: fixed;
+      inset: -10%;
+      z-index: -1;
+      pointer-events: none;
+      will-change: transform;
+      background:
+        radial-gradient(ellipse 52% 46% at 14% 10%, var(--aurora-a), transparent 72%),
+        radial-gradient(ellipse 48% 42% at 86% 12%, var(--aurora-b), transparent 72%),
+        radial-gradient(ellipse 60% 38% at 50% 94%, var(--aurora-c), transparent 72%);
+    }
+
+    .kiss-server-loading-inner {
+      position: relative;
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: center;
-      gap: 14px;
+      gap: 12px;
+      text-align: center;
+      padding: 16px;
     }
-    h1 { font-size: 20px; font-weight: 600; margin: 0; }
+
+    .kiss-server-loading-spinner {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: conic-gradient(from 90deg, transparent 6%, var(--brand-a) 40%, var(--brand-b) 72%, var(--brand-c));
+      mask: radial-gradient(farthest-side, transparent calc(100% - 3.5px), #000 calc(100% - 3px));
+      animation: status-spin 1s linear infinite;
+    }
+
+    @keyframes status-spin {
+      to { rotate: 360deg; }
+    }
+
+    .kiss-server-loading-msg {
+      position: relative;
+      color: var(--dim);
+    }
+
+    /* Where the system asks for no motion the ring stands still. */
+    @media (prefers-reduced-motion: reduce) {
+      .kiss-server-loading-spinner { animation: none; }
+    }
+
+    /* What this page has and the cover has not.  The line holds room
+       for its three dots; the seconds hang off its end, and the name
+       and the hint off the block's top and bottom, each a line as wide
+       as the window may need, centred on the block.  None of them is
+       in the block's flow: the ring and the line stay where they are
+       whatever these say. */
     .dots { display: inline-block; width: 1.5em; text-align: left; }
+
+    #waited {
+      position: absolute;
+      top: 0;
+      left: 100%;
+      margin-left: 0.25em;
+      white-space: nowrap;
+    }
+
+    #name, #hint {
+      position: absolute;
+      left: 50%;
+      width: 90vw;
+      margin: 0 0 0 -45vw;
+    }
+
+    #name {
+      bottom: 100%;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--faint);
+    }
+
+    #hint {
+      top: 100%;
+      color: var(--dim);
+    }
   </style>
 </head>
 <body>
-  <h1 id="name"></h1>
-  <div class="note">Starting<span class="dots" id="dots"></span> <span id="waited"></span></div>
-  <div class="note" id="hint"></div>
+  <div id="kiss-server-loading">
+    <div class="kiss-server-loading-inner">
+      <h1 id="name"></h1>
+      <div class="kiss-server-loading-spinner" aria-hidden="true"></div>
+      <div class="kiss-server-loading-msg">Starting<span class="dots" id="dots"></span> <span id="waited"></span></div>
+      <div id="hint" role="status"></div>
+    </div>
+  </div>
   <script>
     (function () {
       'use strict';
@@ -125,6 +275,12 @@
       }
       tick();
     })();
+  </script>
+  <script>
+    // The ring turns with the clock: a turn begins with each second.
+    document.querySelector('.kiss-server-loading-spinner').getAnimations().forEach(function (turn) {
+      turn.startTime = -(performance.timeOrigin % 1000);
+    });
   </script>
 </body>
 </html>

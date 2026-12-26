@@ -18,9 +18,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -30,14 +32,17 @@ from kiss.agents.seas import tier_routing
 from kiss.agents.seas.autorouter import autorouter_sea
 from kiss.agents.seas.autorouter.autorouter_sea import AutorouterSea
 from kiss.agents.seas.base.base_sea import BaseSea, WorkerSea
-from kiss.agents.sorcar import sea_commands
+from kiss.agents.sorcar import archive_moves, history_archive, persistence, sea_commands
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.cron_agent import load_jobs
 from kiss.agents.sorcar.sea_apply import apply_sea
 from kiss.agents.sorcar.sea_settings import resolve_settings
+from kiss.core.locked import locked_call
 from kiss.core.models.model_info import MODEL_INFO, get_available_models
 from kiss.scripts.sync_kiss_notes import lock_note
+from kiss.server import agent_state
 from kiss.tests.agents.seas.conftest import (
+    persist_task,
     registered,
     run_sea,
     runnable_candidates,
@@ -54,7 +59,7 @@ from kiss.tests.agents.sorcar.local_model_server import (
     tool_call_body,
 )
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
-from kiss.tests.persistence_helpers import use_home
+from kiss.tests.persistence_helpers import close_db, use_home
 
 _SEA_PATH = Path(autorouter_sea.__file__).resolve()
 _TOOL_NAMES = {
@@ -91,9 +96,7 @@ def test_sea_methods_follow_the_contract() -> None:
     # tokens of protocol text plus at most EVIDENCE_MAX_CHARS of evidence.
     protocol = prompt.replace(tier_routing.observed_evidence(), "")
     assert len(protocol) <= 5_000, len(protocol)
-    assert len(prompt) <= 5_000 + tier_routing.EVIDENCE_MAX_CHARS + len(
-        tier_routing.EVIDENCE_CUT
-    )
+    assert len(prompt) <= 5_000 + tier_routing.EVIDENCE_MAX_CHARS + len(tier_routing.EVIDENCE_CUT)
     assert [tool.__name__ for tool in sea.tools([print])][0] == "print"
     assert {tool.__name__ for tool in sea.tools([])} == _TOOL_NAMES
     assert sea.settings({}) == {
@@ -289,6 +292,54 @@ def test_observed_call_costs_reads_a_history_whose_path_has_uri_syntax(
     assert sorted(p.name for p in home.iterdir()) == ["history.db"]
 
 
+def test_observed_call_costs_reads_the_archive_for_a_window_past_thirty_days(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A window longer than the 30 days ``history.db`` keeps counts the archived tasks, each once.
+
+    One call each in a recent task, in a task of a chat the daily pass
+    archived, and in a task a pass left in both places (copied, not yet
+    deleted).  Reading the archive brings nothing back.
+    """
+    use_home(monkeypatch, tmp_path / "home")
+    call = {"type": "llm_call", "model": "m1", "cost": 0.5, "input_tokens": 10}
+    then = time.time() - 45 * 86400
+    persist_task("recent", [call], "done")
+    old = persist_task(
+        "archived", [call], "done",
+        timestamp=then, startTs=int(then * 1000), endTs=int(then * 1000) + 500,
+    )
+    assert history_archive.run().tasks == 1
+    both = persist_task("on its way to the archive", [call], "done")
+    conn = archive_moves.open_pairs(persistence._current_db_path())
+    assert conn is not None
+    with closing(conn):
+        archive_moves.set_unit(conn, [both], [])
+        with archive_moves.txn(conn, "IMMEDIATE"):
+            archive_moves.copy_events_out(conn, archive_moves.event_differences(conn))
+            for table in archive_moves.TABLES:
+                archive_moves.copy_out(conn, table)
+
+    week = json.loads(tier_routing.observed_call_costs(days=7))
+    assert [(r["calls"], r["tasks"]) for r in week] == [(2, 2)]
+    two_months = json.loads(tier_routing.observed_call_costs(days=60))
+    assert [(r["calls"], r["tasks"], r["total_usd"]) for r in two_months] == [(3, 3, 1.5)]
+    live = {row[0] for row in persistence._get_db().execute("SELECT id FROM task_history")}
+    assert len(live) == 2 and old not in live
+    # The cap keeps the newest tasks of both databases together, each once: neither the
+    # archive's copy of a live task nor an older task that is still live takes the place
+    # of the archived one.
+    monkeypatch.setattr(tier_routing, "OBSERVED_TASKS", 3)
+    assert json.loads(tier_routing.observed_call_costs(days=60)) == two_months
+    older = then - 10 * 86400
+    persist_task(
+        "older and still live", [{**call, "model": "m2"}], "done",
+        timestamp=older, startTs=int(older * 1000), endTs=int(older * 1000) + 500,
+    )
+    assert json.loads(tier_routing.observed_call_costs(days=60)) == two_months
+    close_db()
+
+
 def test_observed_evidence_cuts_an_over_long_file_at_a_line_break(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -419,6 +470,151 @@ def test_log_decision_writes_a_table_in_the_kiss_home_with_a_dash_task_id_outsid
     exact = "x" * tier_routing.CELL_MAX_CHARS
     tier_routing.log_decision(exact, "small", "m", "r")
     assert f"| {exact} | small |" in ledger.read_text(encoding="utf-8").splitlines()[-1]
+    # A KISS home the first row cannot be created in is an Error line too.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        locked = tmp_path / "locked"
+        locked.mkdir(mode=0o500)
+        monkeypatch.setenv("KISS_HOME", str(locked))
+        assert tier_routing.log_decision("x", "small", "m", "r").startswith(
+            f"Error: cannot append to {locked / 'MODEL_DECISIONS.md'}"
+        )
+        monkeypatch.setenv("KISS_HOME", str(home))
+    if not hasattr(os, "mkfifo"):
+        return
+    # A named pipe nobody reads at the ledger's path is refused at once; a
+    # child writes to it, so an open that waited could not hang pytest.
+    ledger.unlink()
+    os.mkfifo(ledger)
+    child = subprocess.run(
+        [sys.executable, "-c", _LOG_ONE_ROW],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "KISS_HOME": str(home)},
+    )
+    assert child.stdout.startswith(f"Error: cannot append to {ledger}: "), child.stderr
+    assert ledger.is_fifo()
+    # A device (a link to one) is no ledger either.
+    ledger.unlink()
+    ledger.symlink_to(os.devnull)
+    assert tier_routing.log_decision("x", "small", "m", "r") == (
+        f"Error: {ledger} is not a regular file; the row was not logged."
+    )
+
+
+_LOG_ONE_ROW = (
+    "from kiss.agents.seas import tier_routing\n"
+    "print(tier_routing.log_decision('x', 'small', 'm', 'r'))\n"
+)
+"""A child's script: log one row to ``$KISS_HOME``'s ledger and print the result."""
+
+
+class _InterruptedAppend:
+    """Interrupt :func:`tier_routing.log_decision` at its *line*-th step and watch the ledger.
+
+    ``trace`` (for ``sys.settrace``) raises ``KeyboardInterrupt`` the way a
+    Stop does, at a line or a return of ``log_decision`` or of any Python
+    function it calls (an opener returning its descriptor); ``profile`` (for
+    ``sys.setprofile``, which outlives the interrupt) looks at the ledger at
+    every call and return after it: once
+    the ledger exists, its bytes may change only while its lock is held,
+    or the next lock holder saw the rows before the append and the append
+    landed after it.
+
+    ``locked_call``'s own lines are not steps: CPython raises a Stop only
+    where it checks for one (after a call, at a function's entry, at a
+    backward jump), and ``locked_call`` has no such point between its
+    critical section and the release in its ``finally``.  A line tracer
+    raises on the ``finally`` itself, which left the daemon's state lock
+    with the test's thread and hung every later test of the process.
+    """
+
+    def __init__(self, line: int, ledger: Path) -> None:
+        self.left = line
+        self.ledger = ledger
+        self.free_bytes: bytes | None = None
+        self.changed_while_free = False
+        self.active = False
+
+    def trace(self, frame: Any, event: str, arg: Any) -> Any:
+        """Trace ``log_decision`` and its callees; interrupt at the chosen step."""
+        top = frame.f_code is tier_routing.log_decision.__code__
+        if event == "call":
+            self.active = self.active or top
+            stepped = self.active and frame.f_code is not locked_call.__code__
+            return self.trace if stepped else None
+        if event in ("line", "return"):
+            self.left -= 1
+            if self.left == 0:
+                raise KeyboardInterrupt
+        if event == "return" and top:
+            self.active = False
+        return self.trace
+
+    def profile(self, frame: Any, event: str, arg: Any) -> None:
+        """Record the ledger's bytes when its lock is free; flag a change between two such."""
+        import fcntl
+
+        try:
+            with open(self.ledger, "rb") as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.free_bytes = None
+                    return
+                data = probe.read()
+        except FileNotFoundError:
+            return
+        if self.free_bytes is not None and data != self.free_bytes:
+            self.changed_while_free = True
+        self.free_bytes = data
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the probe of the lock is flock")
+def test_log_decision_interrupted_anywhere_appends_under_the_lock_and_leaks_no_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Stop between the buffered write and its flush released the lock before the row
+    reached the file, and one as the opener returned its descriptor leaked it."""
+    monkeypatch.setenv("KISS_HOME", str(tmp_path))
+    ledger = tmp_path / "MODEL_DECISIONS.md"
+    saved_trace, saved_profile = sys.gettrace(), sys.getprofile()
+    # Every step of the run that creates the ledger, then of one that appends.
+    for creates in (True, False):
+        line, result = 0, ""
+        watch = _InterruptedAppend(0, ledger)
+        # Until a run takes fewer steps than the one interrupted: a Stop some
+        # callee swallows lets the run log its row, and the steps after it
+        # are still to be tried.
+        while watch.left <= 0:
+            line += 1
+            if creates:
+                ledger.unlink(missing_ok=True)
+            watch = _InterruptedAppend(line, ledger)
+            sys.setprofile(watch.profile)
+            sys.settrace(watch.trace)
+            try:
+                result = tier_routing.log_decision(f"unit {line}", "small", "m", "r")
+            except KeyboardInterrupt:
+                result = ""
+            finally:
+                sys.settrace(saved_trace)
+                sys.setprofile(saved_profile)
+            assert not watch.changed_while_free, f"interrupted at step {line}"
+            # The row's task id is read under the daemon's state lock: left
+            # with this thread, it hangs every later test of the process.
+            leaked = agent_state.STATE_LOCK._is_owned()  # type: ignore[attr-defined]
+            if leaked:
+                agent_state.STATE_LOCK.release()
+            assert not leaked, f"interrupted at step {line}"
+            if ledger.exists() and os.path.isdir("/proc/self/fd"):
+                fds = [os.path.join("/proc/self/fd", fd) for fd in os.listdir("/proc/self/fd")]
+                assert not any(os.path.exists(fd) and os.path.samefile(fd, ledger) for fd in fds), (
+                    f"interrupted at step {line}"
+                )
+        assert result == f"logged to {ledger}" and line > 50
+        rows = ledger.read_text(encoding="utf-8").splitlines()[4:]
+        assert rows and all(row.endswith(" | r | pending |") for row in rows)
 
 
 def test_agent_run_offers_routing_and_dispatch_tools_and_logs_with_the_task_id(

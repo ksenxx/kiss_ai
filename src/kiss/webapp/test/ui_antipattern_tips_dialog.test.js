@@ -20,14 +20,26 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const {
-  loadTipsPage: loadChatDom,
+  loadTipsPage,
   tipsHost: panel,
   pageDialogs,
   assertTipsInline,
   assertPageTakesClick,
 } = require('./tips_helpers');
 const {makeRunner, makePage, click, key} = require('./ui_antipattern_harness');
-const {test, report} = makeRunner();
+const {settle} = require('./simplify2_harness');
+
+// Every page built; the runner closes them when each test has ended,
+// pass or fail.
+const windows = [];
+const {test, report} = makeRunner({windows});
+
+/** The bare chat page running tips.js (tips_helpers.loadTipsPage). */
+function loadChatDom(cfg, storage) {
+  const win = loadTipsPage(cfg, storage);
+  windows.push(win);
+  return win;
+}
 
 const TIPS_JS = path.join(__dirname, '..', 'media', 'tips.js');
 
@@ -248,15 +260,11 @@ test("the daemon's tips take no focus; closing them returns the one they hold", 
   assert.strictEqual(doc.activeElement, composer);
 });
 
-/** One turn of the event loop: a MutationObserver has reported by then. */
-function tick() {
-  return new Promise(resolve => setTimeout(resolve, 0));
-}
-
 (async () => {
   // The real page (main.js opens and closes the Settings) with tips.js.
   await test('the tips unfolded in the Settings fold with them', async () => {
     const {win} = makePage();
+    windows.push(win);
     win.__TIPS__ = TIPS;
     win.eval(fs.readFileSync(TIPS_JS, 'utf8'));
     const doc = win.document;
@@ -278,7 +286,7 @@ function tick() {
     beside.focus();
     key(win, beside, 'Escape');
     assert.ok(!settingsOpen(), 'Escape beside the tips closes the settings');
-    await tick();
+    await settle(); // the settings' MutationObserver has reported
     assert.strictEqual(panel(win), null, 'the tips fold with the settings');
     assert.strictEqual(tipsBtn.getAttribute('aria-expanded'), 'false');
     assert.strictEqual(
@@ -288,7 +296,7 @@ function tick() {
     );
     click(win, settingsBtn);
     assert.ok(settingsOpen(), 'the settings reopen');
-    await tick();
+    await settle();
     assert.strictEqual(panel(win), null, 'with no tips unfolded');
     assert.strictEqual(tipsBtn.getAttribute('aria-expanded'), 'false');
     click(win, tipsBtn);
@@ -297,7 +305,7 @@ function tick() {
     // The settings' own button closes them the same way.
     click(win, settingsBtn);
     assert.ok(!settingsOpen());
-    await tick();
+    await settle();
     assert.strictEqual(panel(win), null);
     assert.strictEqual(tipsBtn.getAttribute('aria-expanded'), 'false');
     // The daemon's tips, under the chat header, are no part of the
@@ -306,13 +314,12 @@ function tick() {
     const ownRow = panel(win);
     assert.strictEqual(ownRow.parentElement.id, 'chat-panels');
     click(win, settingsBtn);
-    await tick();
+    await settle();
     click(win, settingsBtn);
     assert.ok(!settingsOpen());
-    await tick();
+    await settle();
     assert.strictEqual(panel(win), ownRow, 'the tips of the page stay');
     assert.strictEqual(tipsBtn.getAttribute('aria-expanded'), 'true');
-    win.close();
   });
 
   report('ui_antipattern_tips_dialog');

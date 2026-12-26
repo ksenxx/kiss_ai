@@ -12,6 +12,9 @@ const {
   stubRaf,
   clickTab,
   lastMsg,
+  ofType,
+  modelLabel: pickerText,
+  pickModel,
 } = require('./simplify2_harness');
 const {typeAndEnter} = require('./attachment_helpers');
 
@@ -21,13 +24,6 @@ function makePage(templateModel, seededState) {
     initialState: seededState,
     beforeScripts: stubRaf,
   });
-}
-
-function pickerText(win) {
-  // Strip the U+200E marks refreshModelLabel adds for the pill's
-  // leading-truncation (RTL line) rendering.
-  const el = win.document.getElementById('model-name');
-  return ((el && el.textContent) || '').replace(/\u200e/g, '');
 }
 
 function testRestoredTabInheritsTemplateModelOnLaunch() {
@@ -106,27 +102,33 @@ function testModelsEventPropagatesIntoTabState() {
   );
 }
 
+/** model-a and model-b, in records of their own as off the wire. */
+function twoModels() {
+  return ['model-a', 'model-b'].map(name => {
+    return {name, inp: 1, out: 1, uses: 0, vendor: 'v'};
+  });
+}
+
 // A reconnect's `ready` is answered with the daemon's model list too.
 // Its `selected` is the daemon's default model, not the model of any
 // chat: the answer to a ready sent BEFORE the user's pick cannot hand
 // the tab the default back.
 function testReconnectReplyKeepsTheModelPickedSince() {
   const {win, posted} = makePage('model-a');
-  const models = ['model-a', 'model-b'].map(name => {
-    return {name, inp: 1, out: 1, uses: 0, vendor: 'v'};
-  });
   send(win, {type: 'daemonStatus', connected: true});
-  send(win, {type: 'models', models, selected: 'model-a'});
+  send(win, {type: 'models', models: twoModels(), selected: 'model-a'});
   send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+  const mark = posted.length;
   send(win, {type: 'daemonStatus', connected: true});
-  assert.ok(lastMsg(posted, 'ready'), 'the reconnect announces the page');
+  assert.strictEqual(
+    ofType(posted.slice(mark), 'ready').length,
+    1,
+    'the reconnect announces the page',
+  );
   win._testApi.endLaunch();
-  win.document.getElementById('model-btn').click();
-  Array.from(win.document.querySelectorAll('#model-list .model-item'))
-    .find(el => el.textContent.includes('model-b'))
-    .click();
+  pickModel(win, 'model-b');
   // The daemon's late answer to that ready.
-  send(win, {type: 'models', models, selected: 'model-a'});
+  send(win, {type: 'models', models: twoModels(), selected: 'model-a'});
   assert.strictEqual(
     pickerText(win),
     'model-b',

@@ -25,48 +25,29 @@ different folders never share results.
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kiss.server.file_index import FileIndexRegistry
-from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import local_view
+from kiss.tests.server.conftest import file_names, local_view
+from kiss.tests.server.test_file_index import _Server, _wait
 
-_Picker = tuple[str, str, AgentServer, list[dict[str, Any]]]
-
-
-def _wait_for_files_event(
-    events: list[dict[str, Any]], timeout: float = 5.0,
-) -> dict[str, Any]:
-    """Return the first non-loading ``files`` event in *events*.
-
-    Polls until either such an event appears or *timeout* elapses.
-    The handler emits a ``loading=True`` placeholder when the root is
-    not indexed yet and then a populated event once the registry
-    worker has built the index; only the latter is meaningful for
-    these assertions.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        for e in list(events):
-            if e.get("type") == "files" and not e.get("loading"):
-                return e
-        time.sleep(0.01)
-    raise AssertionError(f"no populated files event arrived; got {events}")
+_Picker = tuple[str, str, _Server]
 
 
-def _names(entries: list[Any]) -> list[str]:
-    """Project the ``text`` field out of ranked file suggestions."""
-    return [e["text"] if isinstance(e, dict) else str(e) for e in entries]
+def _first_reply_per_tab(daemon: _Server) -> dict[str, dict[str, Any]]:
+    """The first non-loading ``files`` reply of each tab, keyed by tab id."""
+    replies: dict[str, dict[str, Any]] = {}
+    for e in daemon.populated():
+        replies.setdefault(str(e.get("tabId")), e)
+    return replies
 
 
 @pytest.fixture()
 def picker(tmp_path: Path) -> Iterator[_Picker]:
-    """Yield ``(a, b, server, events)``: two workspaces and a daemon on ``a``.
+    """Yield ``(a, b, daemon)``: two workspaces and a daemon on ``a``.
 
     Folder ``a`` contains only ``alpha.txt``; folder ``b`` contains
     only ``beta.txt``.  Each filename uniquely identifies which
@@ -74,9 +55,9 @@ def picker(tmp_path: Path) -> Iterator[_Picker]:
     ambiguity.  The server's file-index registry is a private one
     whose home is an empty directory, so both workspaces are roots
     of their own and nothing outside ``tmp_path`` is scanned.
-    ``events`` collects every ``printer.broadcast`` call (appended
-    under a lock: the populated reply arrives from the registry's
-    worker thread while the test polls from the main thread).
+    ``daemon`` records every ``printer.broadcast`` call under a lock
+    (the populated reply arrives from the registry's worker thread
+    while the test polls from the main thread).
     """
     a = tmp_path / "a"
     b = tmp_path / "b"
@@ -87,22 +68,11 @@ def picker(tmp_path: Path) -> Iterator[_Picker]:
     home = tmp_path / "home"
     home.mkdir()
 
-    server = AgentServer()
-    server.work_dir = str(a)
-    server._file_index.stop()
-    server._file_index = FileIndexRegistry(home=str(home), cache_dir=tmp_path / "cache")
-    captured: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def capture(event: dict[str, Any]) -> None:
-        with lock:
-            captured.append(dict(event))
-
-    server.printer.broadcast = capture  # type: ignore[method-assign]
+    daemon = _Server(tmp_path, home, str(a), [])
     try:
-        yield str(a), str(b), server, captured
+        yield str(a), str(b), daemon
     finally:
-        server._file_index.stop()
+        daemon.server._file_index.stop()
 
 
 def test_get_files_uses_explicit_work_dir_overriding_daemon_default(
@@ -116,13 +86,12 @@ def test_get_files_uses_explicit_work_dir_overriding_daemon_default(
     tab's file picker leaked the daemon-wide files regardless of
     which folder the tab was tied to.
     """
-    _a, b, server, events = picker
+    _a, b, daemon = picker
 
-    server._handle_command(
+    daemon.server._handle_command(
         {"type": "getFiles", "prefix": "", "workDir": b},
     )
-    populated = _wait_for_files_event(events)
-    files = _names(populated["files"])
+    files = file_names(daemon.wait_populated())
     assert "./beta.txt" in files, (
         f"workDir=b must index folder B; got {files}"
     )
@@ -137,50 +106,64 @@ def test_get_files_per_tab_indexes_are_independent(
     """Two tabs pointed at different folders must each get their own
     file list — no cross-contamination from a shared index.
 
-    Sends two ``getFiles`` commands back-to-back with different
-    ``workDir`` values and asserts each event reflects only the
-    files in its respective folder.  Then checks the registry holds
+    Two tabs on their own connections send cold ``getFiles`` commands
+    for different ``workDir`` values before either index is built;
+    each tab's reply must carry its own tab, connection and folder and
+    list only that folder's files.  Then checks the registry holds
     one index per root, each listing only its own files, and
     re-queries directory A: with its index warm the reply must be
-    synchronous (no ``loading`` placeholder) and still folder-A only.
+    sent before ``_handle_command`` returns (no ``loading``
+    placeholder) and still be folder-A only.
     """
-    a, b, server, events = picker
+    a, b, daemon = picker
+    server = daemon.server
 
-    server._handle_command(
-        {"type": "getFiles", "prefix": "", "workDir": a},
-    )
-    a_evt = _wait_for_files_event(events)
-    a_files = _names(a_evt["files"])
-    assert "./alpha.txt" in a_files
-    assert "./beta.txt" not in a_files
-
-    events.clear()
-    server._handle_command(
-        {"type": "getFiles", "prefix": "", "workDir": b},
-    )
-    b_evt = _wait_for_files_event(events)
-    b_files = _names(b_evt["files"])
-    assert "./beta.txt" in b_files
-    assert "./alpha.txt" not in b_files
+    # The registry worker is held on another root while both requests
+    # arrive, so both are outstanding at once.
+    entered, gate = threading.Event(), threading.Event()
+    unrelated = str(daemon.tmp_path / "unrelated")
+    daemon.hold_worker(entered, gate)
+    try:
+        assert entered.wait(10.0), "the registry worker never ran the holding job"
+        server._handle_command(
+            {"type": "getFiles", "prefix": "", "workDir": a, "connId": "ca", "tabId": "ta"},
+        )
+        server._handle_command(
+            {"type": "getFiles", "prefix": "", "workDir": b, "connId": "cb", "tabId": "tb"},
+        )
+        held = [(e["tabId"], e.get("loading")) for e in daemon.files_events()]
+        assert held == [("ta", True), ("tb", True)], held
+    finally:
+        gate.set()
+    _wait(lambda: {"ta", "tb"} <= _first_reply_per_tab(daemon).keys())
+    replies = _first_reply_per_tab(daemon)
+    for tab, conn, folder, own, other in (
+        ("ta", "ca", a, "./alpha.txt", "./beta.txt"),
+        ("tb", "cb", b, "./beta.txt", "./alpha.txt"),
+    ):
+        reply = replies[tab]
+        assert (reply["connId"], reply["workDir"]) == (conn, folder), reply
+        files = file_names(reply)
+        assert own in files and other not in files, (tab, files)
 
     registry = server._file_index
-    assert set(registry._indexes) == {a, b}
+    assert set(registry._indexes) == {a, b, unrelated}
     view_a = local_view(registry, a)
     view_b = local_view(registry, b)
     assert view_a is not None and view_b is not None
     assert "alpha.txt" in view_a and "beta.txt" not in view_a
     assert "beta.txt" in view_b and "alpha.txt" not in view_b
 
-    events.clear()
+    daemon.clear()
     server._handle_command(
-        {"type": "getFiles", "prefix": "", "workDir": a},
+        {"type": "getFiles", "prefix": "", "workDir": a, "connId": "ca", "tabId": "ta"},
     )
-    a2 = _wait_for_files_event(events)
-    assert "./alpha.txt" in _names(a2["files"])
-    assert "./beta.txt" not in _names(a2["files"])
-    assert not any(e.get("loading") for e in events), (
-        f"a warm index must answer synchronously; got {events}"
+    warm = daemon.files_events()
+    assert [(e.get("loading"), e["tabId"]) for e in warm] == [(None, "ta")], (
+        f"a warm index must answer synchronously; got {warm}"
     )
+    assert "./alpha.txt" in file_names(warm[0])
+    assert "./beta.txt" not in file_names(warm[0])
 
 
 def test_every_files_reply_echoes_the_work_dir_it_was_asked_for(
@@ -198,20 +181,20 @@ def test_every_files_reply_echoes_the_work_dir_it_was_asked_for(
     compares against once the config arrived (a page that typed ``@``
     before it sent ``""``).
     """
-    _a, b, server, events = picker
+    _a, b, daemon = picker
 
-    server._handle_command(
+    daemon.server._handle_command(
         {"type": "getFiles", "prefix": "", "workDir": b, "connId": "c1", "tabId": "t1"},
     )
-    _wait_for_files_event(events)
-    replies = [e for e in events if e.get("type") == "files"]
+    daemon.wait_populated()
+    replies = daemon.files_events()
     assert [bool(e.get("loading")) for e in replies] == [True, False], replies
     assert [e.get("workDir") for e in replies] == [b, b], replies
 
-    del events[:]
-    server._handle_command({"type": "getFiles", "prefix": "", "workDir": ""})
-    populated = _wait_for_files_event(events)
-    assert populated["workDir"] == server.work_dir != ""
+    daemon.clear()
+    daemon.server._handle_command({"type": "getFiles", "prefix": "", "workDir": ""})
+    populated = daemon.wait_populated()
+    assert populated["workDir"] == daemon.server.work_dir != ""
 
 
 def test_get_files_falls_back_to_daemon_work_dir_when_workdir_missing(
@@ -224,11 +207,10 @@ def test_get_files_falls_back_to_daemon_work_dir_when_workdir_missing(
     updated to stamp ``workDir`` (e.g. older clients) — the handler
     must still serve files, just from the daemon's default folder.
     """
-    _a, _b, server, events = picker
+    _a, _b, daemon = picker
 
-    server._handle_command({"type": "getFiles", "prefix": ""})
-    populated = _wait_for_files_event(events)
-    files = _names(populated["files"])
+    daemon.server._handle_command({"type": "getFiles", "prefix": ""})
+    files = file_names(daemon.wait_populated())
     assert "./alpha.txt" in files, (
         f"missing workDir must fall back to daemon work_dir; got {files}"
     )
@@ -244,16 +226,15 @@ def test_get_files_empty_string_workdir_falls_back_to_daemon_work_dir(
     ``workDir``, so the handler must treat an empty string the
     same as a missing field — and never index folder B.
     """
-    _a, b, server, events = picker
+    _a, b, daemon = picker
 
-    server._handle_command(
+    daemon.server._handle_command(
         {"type": "getFiles", "prefix": "", "workDir": ""},
     )
-    populated = _wait_for_files_event(events)
-    files = _names(populated["files"])
+    files = file_names(daemon.wait_populated())
     assert "./alpha.txt" in files
     assert "./beta.txt" not in files, (
         f"empty workDir must NOT index folder B; got {files}"
     )
-    assert b not in server._file_index._indexes
-    assert local_view(server._file_index, b) is None
+    assert b not in daemon.server._file_index._indexes
+    assert local_view(daemon.server._file_index, b) is None

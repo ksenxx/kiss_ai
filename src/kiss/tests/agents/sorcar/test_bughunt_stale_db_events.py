@@ -29,20 +29,7 @@ import tempfile
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
-
-
-def _redirect(tmpdir: str):
-    """Redirect the DB to a temp dir and reset the singleton connection."""
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved):
-    (th._DB_PATH, th._KISS_DIR) = saved
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
 class TestStaleDbEvents:
@@ -50,14 +37,13 @@ class TestStaleDbEvents:
         self.tmpdir_a = tempfile.mkdtemp()
         self.tmpdir_b = tempfile.mkdtemp()
         th._flush_chat_events()
-        self.saved = _redirect(self.tmpdir_a)
+        self.saved = redirect_persistence(self.tmpdir_a)
 
     def teardown_method(self):
         th._flush_chat_events()
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir_a, ignore_errors=True)
-        shutil.rmtree(self.tmpdir_b, ignore_errors=True)
+        restore_persistence(self.saved)
+        shutil.rmtree(self.tmpdir_a)
+        shutil.rmtree(self.tmpdir_b)
 
     def _events_for(self, task_id: str) -> list:
         loaded = th._load_chat_events_by_task_id(task_id)

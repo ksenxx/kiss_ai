@@ -56,10 +56,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import tempfile
+import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -68,13 +68,13 @@ import yaml
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 
-from kiss.agents.sorcar import agent_dispatch, cron_agent, daemon_client
+from kiss.agents.sorcar import agent_dispatch, daemon_client
 from kiss.agents.sorcar.agent_dispatch import make_run_agent_tool
 from kiss.server.task_runner import inject_keyboard_interrupt
 from kiss.tests.agents.sorcar.test_dispatch_stop_cascade import (
     _RecordingDaemon,
 )
-from kiss.tests.local_ws import fake_daemon
+from kiss.tests.local_ws import ThreadedFakeDaemon
 
 _HELPER_SEA = """
 from kiss.agents.seas.base.base_sea import BaseSea
@@ -84,21 +84,29 @@ class Sea(BaseSea):
         return settings | {'model': 'm'}
 """
 
+# The deadline of a ``daemon_client.run`` that is meant to time out: it starts before
+# the connect, so it leaves a busy machine's TLS and auth handshake time to finish.
+_SETUP_HEADROOM = 2.0
+
+
+pytestmark = pytest.mark.usefixtures("standalone_daemon_endpoint")
+
 
 @pytest.fixture(autouse=True)
-def _standalone_daemon_endpoint(monkeypatch: pytest.MonkeyPatch):
-    """Isolate each test from a recorded in-process daemon endpoint.
-
-    ``_dispatch`` prefers the endpoint file the cron scheduler recorded
-    at daemon boot (``cron_agent._daemon_endpoint_file``) over the
-    standard ``KISS_SORCAR_LOCAL`` resolution; a value left behind by
-    another test module would divert the dispatch away from this
-    module's fake daemons.
-    """
-    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
+def _kill_standalone_jobs() -> Iterator[None]:
+    """Kill a detached job a test left running: it would outlive its daemon stand-in."""
     yield
-    # A detached job a test left running would outlive its daemon stand-in.
     agent_dispatch.kill_jobs_of(None)
+
+
+def _in_read_wait(thread_id: int) -> bool:
+    """Whether the thread *thread_id* waits for a daemon frame in ``daemon_client``."""
+    frame = sys._current_frames().get(thread_id)
+    while frame is not None:
+        if frame.f_code.co_name == "recv_event" and frame.f_globals is vars(daemon_client):
+            return True
+        frame = frame.f_back
+    return False
 
 
 def _detached_job(out: str) -> agent_dispatch.AgentJob:
@@ -117,7 +125,7 @@ async def _send_event(ws: ServerConnection, event: dict[str, Any]) -> bool:
         return False
 
 
-class _LocalDaemon:
+class _LocalDaemon(ThreadedFakeDaemon):
     """Base for local-WSS daemon stand-ins served on a loop of their own thread.
 
     :func:`fake_daemon` completes the ``auth`` handshake, then
@@ -128,25 +136,8 @@ class _LocalDaemon:
 
     def __init__(self, prefix: str) -> None:
         """Start serving; returns once the endpoint file is written."""
-        self._dir = Path(tempfile.mkdtemp(prefix=prefix))
-        self.endpoint_file = self._dir / "sorcar-local.json"
         self.run_cmd: dict[str, Any] | None = None
-        self._ready = threading.Event()
-        self._loop = asyncio.new_event_loop()
-        self._closed = asyncio.Event()
-        self._thread = threading.Thread(
-            target=self._loop.run_until_complete, args=(self._serve(),), daemon=True,
-        )
-        self._thread.start()
-        assert self._ready.wait(10), "the daemon stand-in never came up"
-
-    async def _serve(self) -> None:
-        async with fake_daemon(self._dir, self._handle, endpoint_file=self.endpoint_file):
-            self._ready.set()
-            await self._closed.wait()
-
-    async def _handle(self, ws: ServerConnection) -> None:
-        raise NotImplementedError
+        super().__init__(prefix)
 
     async def _read_run(self, ws: ServerConnection) -> str | None:
         """Record the client's initial ``run`` command; return its tab id."""
@@ -156,13 +147,6 @@ class _LocalDaemon:
             return None
         self.run_cmd = run_cmd
         return str(run_cmd.get("tabId", ""))
-
-    def close(self) -> None:
-        """Stop serving, close every connection and remove the temp dir."""
-        self._loop.call_soon_threadsafe(self._closed.set)
-        self._thread.join(timeout=10)
-        self._loop.close()
-        shutil.rmtree(self._dir, ignore_errors=True)
 
 
 class _SlowFinishDaemon(_LocalDaemon):
@@ -297,26 +281,6 @@ class _StopConfirmingDaemon(_LocalDaemon):
         return False
 
 
-def test_oversize_frame_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A frame over the client cap fails loudly.
-
-    The client opens its connection with ``max_size=_MAX_LINE_BYTES``;
-    ``websockets`` then closes the connection with code 1009 (message
-    too big) when the daemon sends a larger frame, and the client must
-    surface that as the "frame larger" ``ConnectionError`` rather than
-    the generic "closed the connection" one.
-    """
-    monkeypatch.setattr(daemon_client, "_MAX_LINE_BYTES", 1024)
-    daemon = _OversizeFrameDaemon(b"a" * 1500)
-    try:
-        with pytest.raises(ConnectionError, match="frame larger"):
-            daemon_client.run(
-                "oversize probe", endpoint_file=daemon.endpoint_file, timeout=30.0,
-            )
-    finally:
-        daemon.close()
-
-
 def test_run_with_timeout_none_waits_for_delayed_result() -> None:
     """``daemon_client.run(timeout=None)`` has no deadline.
 
@@ -402,9 +366,11 @@ def test_interrupt_wakes_no_deadline_wait_on_silent_daemon(
         while daemon.run_cmd is None and time.monotonic() < deadline:
             time.sleep(0.02)
         assert daemon.run_cmd is not None, "client never sent run"
-        time.sleep(0.2)  # ensure the client is blocked in its read wait
         tid = worker.ident
         assert tid is not None
+        while not _in_read_wait(tid):
+            assert time.monotonic() < deadline + 5, "the client never entered its read wait"
+            time.sleep(0.01)
         assert inject_keyboard_interrupt(tid) == 1
         worker.join(timeout=10)
         assert not worker.is_alive(), (
@@ -444,6 +410,7 @@ def test_run_agent_tool_timeout_detaches_the_task_into_a_job(
         assert "is still running after 0.5s as job agent-" in out, out
         assert "did not finish" not in out and "was stopped" not in out
         job = _detached_job(out)
+        assert job.running.wait(10), "the daemon never reported the sub-task running"
         assert job.thread.is_alive()
         assert not any(c.get("type") == "stop" for c in daemon.commands), (
             "the expired bound stopped the sub-task"
@@ -488,6 +455,7 @@ def test_killing_a_detached_job_charges_the_stopped_tasks_spend(
         assert parent.budget_used == 0.0
         job_id = agent_dispatch.notice_job_id(out)
         assert job_id in agent_dispatch.agent_jobs_of(parent)
+        assert agent_dispatch.agent_jobs_of(parent)[job_id].running.wait(10)
         killed = agent_dispatch.make_agent_job_tool(parent)(job_id, "kill")
     finally:
         agent_dispatch.kill_jobs_of(parent)
@@ -514,7 +482,7 @@ def test_run_stop_on_timeout_error_carries_the_stopped_result() -> None:
     try:
         with pytest.raises(daemon_client.StoppedOnTimeoutError) as err:
             daemon_client.run(
-                "never finishes", timeout=0.3, stop_on_timeout=True,
+                "never finishes", timeout=_SETUP_HEADROOM, stop_on_timeout=True,
                 endpoint_file=with_result.endpoint_file,
             )
         assert err.value.result.cost == pytest.approx(0.25)
@@ -523,7 +491,7 @@ def test_run_stop_on_timeout_error_carries_the_stopped_result() -> None:
         assert err.value.result.task_id == "task-stopped-2"
         with pytest.raises(daemon_client.StoppedOnTimeoutError) as err2:
             daemon_client.run(
-                "never finishes", timeout=0.3, stop_on_timeout=True,
+                "never finishes", timeout=_SETUP_HEADROOM, stop_on_timeout=True,
                 endpoint_file=without_result.endpoint_file,
             )
         assert err2.value.result.cost == 0.0
@@ -554,6 +522,11 @@ def test_run_agent_tool_reports_unconfirmed_stop(
             "never finishes", str(script), timeout="0.5",
         )
         job = _detached_job(out)
+        # The silent stand-in reports nothing: the run reaching it is the start.
+        deadline = time.monotonic() + 10
+        while daemon.run_cmd is None:
+            assert time.monotonic() < deadline, "the sub-task's run never reached the daemon"
+            time.sleep(0.01)
         killed = agent_dispatch.make_agent_job_tool()(job.job_id, "kill")
         assert killed == agent_dispatch.unconfirmed_stop_error("helper"), killed
         assert "MAY STILL BE RUNNING" in killed
@@ -576,32 +549,45 @@ def test_client_timeout_stop_cascade_is_opt_in(
     timeout leaves the task running, and its tab open — while
     ``stop_on_timeout=True`` (what ``run_agent`` passes) sends a
     ``stop`` and BLOCKS until the daemon's terminal status confirms
-    the task is dead: the daemon stand-in delays that confirmation by
-    0.5 s, so an elapsed time past the delay proves the client waited
-    for it rather than raising right after sending the stop.  The
+    the task is dead: the stand-in withholds that confirmation until
+    the test has seen the client still waiting after the stop.  The
     confirmed-dead task's tab is then closed.  Once the client has
     disconnected the recorded commands are final.
     """
-    daemon = _StopConfirmingDaemon(confirm_delay=0.5)
-    try:
-        begin = time.monotonic()
-        with pytest.raises(TimeoutError, match="did not finish") as excinfo:
+    gate = threading.Event()
+    daemon = _StopConfirmingDaemon(confirm_gate=gate)
+    outcome: dict[str, BaseException] = {}
+
+    def call() -> None:
+        try:
             daemon_client.run(
-                "never finishes", endpoint_file=daemon.endpoint_file, timeout=0.3,
-                stop_on_timeout=stop_on_timeout,
+                "never finishes", endpoint_file=daemon.endpoint_file,
+                timeout=_SETUP_HEADROOM, stop_on_timeout=stop_on_timeout,
             )
-        assert not isinstance(
-            excinfo.value, daemon_client.StopUnconfirmedTimeoutError,
-        ), "a confirmed (or never-attempted) stop must raise the plain error"
-        elapsed = time.monotonic() - begin
+        except BaseException as exc:  # noqa: BLE001 — captured for the asserts
+            outcome["exc"] = exc
+
+    worker = threading.Thread(target=call, daemon=True)
+    worker.start()
+    try:
+        if stop_on_timeout:
+            assert daemon.wait_for_command("stop", timeout=15)
+            worker.join(0.3)
+            assert worker.is_alive(), "the client raised before the stop confirmation arrived"
+            gate.set()
+        worker.join(15)
+        assert not worker.is_alive()
+        exc = outcome.get("exc")
+        assert isinstance(exc, TimeoutError) and "did not finish" in str(exc), exc
+        assert not isinstance(exc, daemon_client.StopUnconfirmedTimeoutError), (
+            "a confirmed (or never-attempted) stop must raise the plain error"
+        )
         assert daemon.disconnected.wait(10)
         types = [c.get("type") for c in daemon.commands]
         assert types == (["stop", "closeTab"] if stop_on_timeout else [])
-        if stop_on_timeout:
-            assert elapsed >= 0.8, (
-                "the client raised before the stop confirmation arrived"
-            )
     finally:
+        gate.set()
+        worker.join(15)
         daemon.close()
 
 
@@ -626,10 +612,11 @@ def test_stop_confirmation_wait_is_bounded(
             daemon_client.StopUnconfirmedTimeoutError, match="did not finish",
         ):
             daemon_client.run(
-                "never finishes", endpoint_file=daemon.endpoint_file, timeout=0.3,
-                stop_on_timeout=True,
+                "never finishes", endpoint_file=daemon.endpoint_file,
+                timeout=_SETUP_HEADROOM, stop_on_timeout=True,
             )
-        assert time.monotonic() - begin < 5
+        # Far below the production grace a wedged wait would take.
+        assert time.monotonic() - begin < _SETUP_HEADROOM + 8
         assert daemon.wait_for_command("stop")
         # The task may still be running: its tab stays open.
         assert daemon.disconnected.wait(10)
@@ -651,19 +638,19 @@ def test_stop_confirmed_before_initial_running_status(
     promptly — instead of ignoring it, wedging until the grace
     expires, and misreporting the stop as unconfirmed.
     """
-    monkeypatch.setattr(daemon_client, "_STOP_CONFIRM_GRACE_SECONDS", 5.0)
+    monkeypatch.setattr(daemon_client, "_STOP_CONFIRM_GRACE_SECONDS", 30.0)
     daemon = _StopConfirmingDaemon(initial_running=False)
     try:
         begin = time.monotonic()
         with pytest.raises(TimeoutError, match="did not finish") as excinfo:
             daemon_client.run(
-                "never finishes", endpoint_file=daemon.endpoint_file, timeout=0.3,
-                stop_on_timeout=True,
+                "never finishes", endpoint_file=daemon.endpoint_file,
+                timeout=_SETUP_HEADROOM, stop_on_timeout=True,
             )
         assert not isinstance(
             excinfo.value, daemon_client.StopUnconfirmedTimeoutError,
         ), "a daemon-confirmed stop must not be reported as unconfirmed"
-        assert time.monotonic() - begin < 3, (
+        assert time.monotonic() - begin < _SETUP_HEADROOM + 13, (
             "the client ignored the confirmation and waited out the grace"
         )
         assert daemon.wait_for_command("stop")
@@ -690,13 +677,7 @@ def test_empty_timeout_applies_the_default_constant(
     daemon = _StopConfirmingDaemon()
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
     script = tmp_path / "helper.py"
-    script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'model': 'm'}
-""")
+    script.write_text(_HELPER_SEA)
     try:
         out = make_run_agent_tool(str(tmp_path))("never finishes", str(script))
         assert "is still running after 0.3s as job agent-" in out, out

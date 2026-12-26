@@ -46,6 +46,14 @@ for the daemon's life (CPython gh-74174).
 agent_states: dict[str, AgentState] = {}
 """The registry: task id → live agent state."""
 
+chat_admissions: dict[str, int] = {}
+"""Chat id → how many runs were registered on it, or moved onto it, so far (sub-agents not counted).
+
+A replay reads it when it attaches its tab and tells by it a run of
+the chat admitted since, also once that run is over and unregistered
+(``AgentServer._admitted_since_locked``).
+"""
+
 
 def drain_queue(q: queue.Queue[str]) -> None:
     """Discard every item queued in *q* without blocking.
@@ -119,11 +127,13 @@ class AgentState:
         "is_task_active",
         "is_merging",
         "merge_thread",
+        "merge_server",
         "interrupted_by_shutdown",
         "stop_acknowledged",
         "frontend_closed",
         "closed_by_run",
         "publication",
+        "published",
         "use_parallel",
         "last_user_prompt",
         "client_run_token",
@@ -214,6 +224,16 @@ class AgentState:
         # not in ``task_thread``; shutdown waits for the claim, not the
         # (pooled, long-lived) thread.
         self.merge_thread: threading.Thread | None = None
+        # The agent server whose merge, discard or tab disposal the
+        # claim is (its ``_admission``), with the thread that claimed
+        # it for that server: it holds only while that thread is
+        # ``merge_thread``, so no release has to clear it.  That server
+        # need not be the one that admitted the run (``admitted_by``):
+        # a worktree is merged by the server the action was sent to,
+        # and that server's shutdown waits for the claim.  The claim
+        # of a run's own thread carries none: the server that admitted
+        # the run waits for it.
+        self.merge_server: tuple[threading.Thread, object] | None = None
         self.interrupted_by_shutdown: bool = False
         # Raised by the task runner the moment a cancelling
         # ``KeyboardInterrupt`` has been caught and turned into the
@@ -234,6 +254,12 @@ class AgentState:
         # run's script changes of the tab is published only while the tab
         # is still at it.
         self.publication: int | None = None
+        # The tokens the registry gave that publication, which it adds
+        # under its lock as it lists the tab (``TabRegistry.update_tab``).
+        # The state has them from the row's change on, ``publication``
+        # from the run's announcement: a tab that loses its row in
+        # between is known by them (``server._run_since_removal``).
+        self.published: list[int] = []
         self.use_parallel: bool = True
         self.last_user_prompt: str = ""
         # The client-minted per-submission ``taskId`` of the ``run``
@@ -358,6 +384,18 @@ def register(state: AgentState) -> None:
 
 def _register_locked(state: AgentState) -> None:
     agent_states[state.task_id] = state
+    if not state.is_subagent:
+        admit_to_chat_locked(state.chat_id)
+
+
+def admit_to_chat_locked(chat_id: str) -> None:
+    """Under :data:`STATE_LOCK`: count a run admitted to *chat_id* in :data:`chat_admissions`.
+
+    Args:
+        chat_id: The chat the run is on; ``""`` (no chat yet) counts nothing.
+    """
+    if chat_id:
+        chat_admissions[chat_id] = chat_admissions.get(chat_id, 0) + 1
 
 
 def _unregister_locked(task_id: str, state: AgentState | None) -> None:

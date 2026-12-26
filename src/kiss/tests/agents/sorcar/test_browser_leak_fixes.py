@@ -18,6 +18,7 @@ These tests use a REAL headless Chromium (no mocks) and assert on the
 actual OS process state via :func:`kiss.core.processes.pid_alive`.
 """
 
+import functools
 import json
 import logging
 import os
@@ -27,6 +28,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path
 
 import pytest
 
@@ -39,35 +43,54 @@ from kiss.agents.sorcar.web_use_tool import (
     _Watchdog,
     _watchdog_kill,
 )
-from kiss.core.processes import pid_alive, process_identity
-from kiss.tests.conftest import posix_only
-from kiss.tests.server.pause import Pause
+from kiss.core.processes import (
+    kill_env_marked,
+    pid_alive,
+    process_identity,
+    run_process_group,
+    signal_unreaped_child,
+)
+from kiss.tests.conftest import posix_only, source_pinned_env
+from kiss.tests.server.pause import Pause, on_thread
 
 _posix_only = pytest.mark.skipif(
     sys.platform == "win32", reason="POSIX process/signal semantics required"
 )
 
 
-def _pid_alive(pid: int) -> bool:
-    """Return True iff the OS process *pid* exists (``os.kill(pid, 0)`` is Ctrl+C on Windows)."""
-    return pid_alive(pid)
+#: Never a live process: above every POSIX pid_max (Linux caps it at 2**22,
+#: macOS at 99998).  A reaped child's pid would do only until it is reused.
+_DEAD_PID = 2**22 + 1
 
 
 def _wait_dead(pid: int, timeout: float = 10.0) -> bool:
     """Poll until *pid* exits, returning True if it died within *timeout*."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not _pid_alive(pid):
+        if not pid_alive(pid):
             return True
         time.sleep(0.1)
-    return not _pid_alive(pid)
+    return not pid_alive(pid)
 
 
-def _dead_pid() -> int:
-    """Return a PID that is guaranteed dead (spawn-and-reap a child)."""
-    proc = subprocess.Popen(["true"])
-    proc.wait()
-    return proc.pid
+@contextmanager
+def _frozen(driver_pid: int, thaw_after: float) -> Iterator[None]:
+    """Hold this process's child *driver_pid* stopped (SIGSTOP) for the block.
+
+    A timer thaws it after *thaw_after* seconds should the block hang.
+    Both signals go through :func:`signal_unreaped_child`: the block kills
+    and reaps the driver, and its pid may name a stranger by then.
+    """
+    thaw = threading.Timer(thaw_after, signal_unreaped_child, (driver_pid, signal.SIGCONT))
+    thaw.daemon = True
+    thaw.start()
+    try:
+        assert signal_unreaped_child(driver_pid, signal.SIGSTOP), "the driver was not frozen"
+        yield
+    finally:
+        thaw.cancel()
+        thaw.join(10)
+        signal_unreaped_child(driver_pid, signal.SIGCONT)
 
 
 def _launch(tool: WebUseTool) -> int:
@@ -76,7 +99,7 @@ def _launch(tool: WebUseTool) -> int:
     assert not result.startswith("Error"), result
     pid = tool._browser_pid
     assert pid is not None, "browser PID was not recorded at launch"
-    assert _pid_alive(pid), "recorded browser PID is not a live process"
+    assert pid_alive(pid), "recorded browser PID is not a live process"
     return pid
 
 
@@ -92,7 +115,8 @@ class TestBrowserProcessKilledOnClose:
             tool.close()
         assert _wait_dead(pid), f"Chromium (pid {pid}) leaked after close()"
 
-    def test_cross_thread_close_kills_process(self, tmp_path):
+    @pytest.mark.parametrize("abandon", [False, True], ids=["accepted", "late-launch"])
+    def test_cross_thread_close_kills_process(self, tmp_path, abandon):
         """Reproduces leak cause: cross-thread close.
 
         Sync-Playwright objects are greenlet-bound to their creating
@@ -108,28 +132,25 @@ class TestBrowserProcessKilledOnClose:
         be killed and reaped as well, or one ``node run-driver`` stays
         for every closed tool until the daemon exits.
         """
-        box: dict = {}
-
-        def _worker() -> None:
-            tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
-            box["pid"] = _launch(tool)
-            box["driver_pid"] = tool._playwright._impl_obj._connection._transport._proc.pid
-            box["tool"] = tool
-
-        t = threading.Thread(target=_worker)
-        t.start()
-        t.join(timeout=120)
-        assert not t.is_alive(), "worker thread hung"
-        assert "pid" in box, "browser failed to launch in worker thread"
-        assert _pid_alive(box["driver_pid"]), "the Playwright driver is not a live process"
-        box["tool"].close()
-        assert _wait_dead(box["pid"]), (
-            f"Chromium (pid {box['pid']}) leaked after cross-thread close()"
-        )
-        # A zombie still answers ``kill(pid, 0)``: the driver must be reaped too.
-        assert _wait_dead(box["driver_pid"]), (
-            f"Playwright driver (pid {box['driver_pid']}) leaked after cross-thread close()"
-        )
+        # A launch can install Chromium for 900 s. A thread join alone cannot
+        # contain it; the child and any detached browser are bounded externally.
+        home = str(tmp_path / "child-home")
+        try:
+            result = run_process_group(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, tempfile; tmp = tempfile.gettempdir(); "
+                    f"import {__name__} as t; "
+                    "os.environ['TMPDIR'] = tempfile.tempdir = tmp; "
+                    f"t._cross_thread_close({str(tmp_path / 'prof')!r}, {abandon!r})",
+                ],
+                timeout=360,
+                env=source_pinned_env(KISS_HOME=home, KISS_BROWSER_SCENARIO=home),
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+        finally:
+            kill_env_marked(f"KISS_BROWSER_SCENARIO={home}")
 
     def test_ensure_browser_relaunch_kills_previous_process(self, tmp_path):
         """A crash-recovery relaunch must not leave the old process behind."""
@@ -177,8 +198,9 @@ class TestBrowserProcessKilledOnClose:
         """
         if shutil.which("unshare") is None:
             pytest.skip("unshare is not installed")
-        namespace = ["unshare", "-Urpf", "--mount-proc"]
-        if subprocess.run([*namespace, "true"], capture_output=True).returncode != 0:
+        # --kill-child: a timed-out run's kill of unshare ends the probe too.
+        namespace = ["unshare", "-Urpf", "--mount-proc", "--kill-child"]
+        if subprocess.run([*namespace, "true"], capture_output=True, timeout=60).returncode:
             pytest.skip("unprivileged user namespaces are unavailable")
         probe = f"import {__name__} as t; t._signal_after_pid_reuse()"
         result = subprocess.run(
@@ -198,19 +220,9 @@ class TestBrowserProcessKilledOnClose:
         ``_stop_playwright`` for good: it is killed and reaped instead."""
         playwright = web_stealth.playwright_api().sync_playwright().start()
         driver_pid = playwright._impl_obj._connection._transport._proc.pid
-        os.kill(driver_pid, signal.SIGSTOP)
-        resume = threading.Timer(60, os.kill, args=(driver_pid, signal.SIGCONT))
-        resume.daemon = True
-        resume.start()
         started = time.monotonic()
-        try:
+        with _frozen(driver_pid, 60):
             _stop_playwright(playwright)
-        finally:
-            resume.cancel()
-            try:
-                os.kill(driver_pid, signal.SIGCONT)
-            except OSError:
-                pass
         elapsed = time.monotonic() - started
         assert elapsed < 30, f"the stop waited {elapsed:.0f}s for the frozen driver"
         assert _wait_dead(driver_pid), f"Playwright driver (pid {driver_pid}) leaked"
@@ -227,24 +239,79 @@ class TestBrowserProcessKilledOnClose:
         tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
         pid = _launch(tool)
         driver_pid = tool._playwright._impl_obj._connection._transport._proc.pid
-        os.kill(driver_pid, signal.SIGSTOP)
-        resume = threading.Timer(90, os.kill, args=(driver_pid, signal.SIGCONT))
-        resume.daemon = True
-        resume.start()
         started = time.monotonic()
-        try:
+        with _frozen(driver_pid, 90):
             assert tool.close() == "Browser closed."
-        finally:
-            resume.cancel()
-            try:
-                os.kill(driver_pid, signal.SIGCONT)
-            except OSError:
-                pass
         elapsed = time.monotonic() - started
         assert elapsed < 60, f"close() waited {elapsed:.0f}s for the frozen driver"
         assert tool._playwright is None and tool._context is None
         assert _wait_dead(pid), f"Chromium (pid {pid}) leaked after close()"
         assert _wait_dead(driver_pid), f"Playwright driver (pid {driver_pid}) leaked"
+
+
+def _cross_thread_close(profile: str, abandon: bool) -> None:
+    """Run the ownership handshake, including a launch released after cancellation."""
+    tool = WebUseTool(user_data_dir=profile, headless=True)
+    ready, decision = threading.Event(), threading.Event()
+    accepted = False
+    accepting = True
+    ownership = threading.Lock()
+    errors: list[BaseException] = []
+    pids: dict[str, int] = {}
+    deadline = time.monotonic() + 240
+
+    def worker() -> None:
+        nonlocal accepting
+        try:
+            try:
+                pids["browser"] = _launch(tool)
+                pids["driver"] = tool._playwright._impl_obj._connection._transport._proc.pid
+                ready.set()
+                assert decision.wait(max(0, deadline - time.monotonic())), "no ownership decision"
+            finally:
+                with ownership:
+                    accepting = False
+                    transferred = accepted
+                if not transferred:
+                    tool.close()
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            ready.set()  # failures must wake the receiving thread too
+
+    thread = threading.Thread(target=worker, daemon=True)
+    held = Pause(_launch.__code__, functools.partial(on_thread, thread))
+    try:
+        with held if abandon else nullcontext():
+            thread.start()
+            if abandon:
+                assert held.paused.wait(30), "worker never reached launch"
+                decision.set()  # revoke acceptance before releasing the late launch
+                held.release()
+            else:
+                assert ready.wait(max(0, deadline - time.monotonic())), "worker launch timed out"
+                assert "driver" in pids, f"browser failed to launch: {errors}"
+                assert pid_alive(pids["driver"]), "the Playwright driver is not live"
+                with ownership:
+                    assert accepting, "worker already reclaimed ownership"
+                    accepted = True
+                decision.set()
+    finally:
+        # No transfer can be accepted after this point. A late/failing worker
+        # closes its own tool; only an acknowledged transfer is closed here.
+        decision.set()
+        try:
+            if thread.ident is not None:
+                thread.join(max(0, deadline - time.monotonic()))
+        finally:
+            if accepted:
+                tool.close()
+        assert not thread.is_alive(), "worker outlived the scenario deadline"
+        if errors:
+            raise BaseExceptionGroup("browser worker failed", errors)
+    assert pids, "worker never launched"
+    for name, pid in pids.items():
+        assert _wait_dead(pid), f"{name} (pid {pid}) leaked after cross-thread close()"
 
 
 def _signal_after_pid_reuse() -> None:
@@ -262,9 +329,10 @@ def _signal_after_pid_reuse() -> None:
     announcing = Pause(
         logging.Logger.warning.__code__, lambda frame: "Killing leaked" in str(frame.get("msg"))
     )
+    done = threading.Event()
     with announcing:
         worker = threading.Thread(
-            target=_terminate_pid_escalating, args=(target.pid, identity), daemon=True
+            target=_terminate_then_set, args=(target.pid, identity, done), daemon=True
         )
         worker.start()
         assert announcing.paused.wait(30), "the kill was never announced"
@@ -281,12 +349,19 @@ def _signal_after_pid_reuse() -> None:
             stranger.wait()
         assert stranger is not None
         announcing.release()
-        worker.join(30)
+        assert done.wait(30), "the kill attempt never returned (its traceback is above)"
+        assert not announcing.expired, "the hold ended on its own before the pid was reused"
     time.sleep(0.5)
     report = {"target": target.pid, "stranger": stranger.pid, "stranger_exit": stranger.poll()}
     stranger.kill()
     stranger.wait()
     print(json.dumps(report), flush=True)
+
+
+def _terminate_then_set(pid: int, identity: str | None, done: threading.Event) -> None:
+    """Thread body: run ``_terminate_pid_escalating(pid, identity)``, then set *done*."""
+    _terminate_pid_escalating(pid, identity)
+    done.set()
 
 
 _windows_only = pytest.mark.skipif(
@@ -297,11 +372,54 @@ _windows_only = pytest.mark.skipif(
 _PYTHON = getattr(sys, "_base_executable", sys.executable)
 _TREE_SCRIPT = """\
 import os, subprocess, sys, time
-if int(sys.argv[1]):
-    subprocess.Popen([sys.executable, __file__, str(int(sys.argv[1]) - 1)])
-print(os.getpid(), flush=True)
+from pathlib import Path
+level, folder = int(sys.argv[1]), Path(sys.argv[2])
+if level:
+    subprocess.Popen([sys.executable, __file__, str(level - 1), str(folder)])
+marker = folder / f"{level}.pid"
+part = marker.with_suffix(".part")
+part.write_text(str(os.getpid()))
+os.replace(part, marker)
 time.sleep(300)
 """
+
+
+def _wait_tree(root: subprocess.Popen, folder: Path, timeout: float = 30) -> set[int]:
+    """Wait for all three independent ready markers, never for an inherited pipe."""
+    deadline = time.monotonic() + timeout
+    markers = [folder / f"{level}.pid" for level in range(3)]
+    while not all(marker.exists() for marker in markers):
+        assert root.poll() is None, "tree root exited before startup"
+        assert time.monotonic() < deadline, "tree startup timed out"
+        time.sleep(0.02)
+    return {int(marker.read_text()) for marker in markers}
+
+
+def _end_child(proc: subprocess.Popen, tree: bool = False) -> None:
+    """A failed tree kill must not skip the direct child's bounded kill and reap."""
+    try:
+        if tree:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=60
+            )
+    finally:
+        try:
+            proc.kill()
+        finally:
+            proc.wait(60)
+
+
+def test_tree_startup_missing_marker_times_out(tmp_path):
+    """A live ancestor cannot keep an incomplete startup protocol waiting forever."""
+    script = tmp_path / "tree.py"
+    script.write_text(_TREE_SCRIPT)
+    root = subprocess.Popen([_PYTHON, str(script), "0", str(tmp_path)])
+    try:
+        with pytest.raises(AssertionError, match="tree startup timed out"):
+            _wait_tree(root, tmp_path, timeout=0.3)
+        assert root.poll() is None
+    finally:
+        _end_child(root)
 
 
 def _windows_descendants(pid: int) -> set[int]:
@@ -356,22 +474,23 @@ class TestWindowsKillEndsBrowserChildren:
         which ends the watchdog, and the children must be gone by then."""
         script = tmp_path / "tree.py"
         script.write_text(_TREE_SCRIPT)
-        root = subprocess.Popen([_PYTHON, str(script), "2"], stdout=subprocess.PIPE, text=True)
-        stranger = subprocess.Popen(["ping", "-n", "300", "127.0.0.1"], stdout=subprocess.DEVNULL)
-        try:
-            assert root.stdout is not None
-            tree = {int(root.stdout.readline()) for _ in range(3)}
+        # Register each cleanup before attempting the next spawn. ExitStack
+        # runs the other callback even if taskkill, kill, or wait fails.
+        with ExitStack() as cleanup:
+            root = subprocess.Popen([_PYTHON, str(script), "2", str(tmp_path)])
+            cleanup.callback(_end_child, root, tree=True)
+            stranger = subprocess.Popen(
+                ["ping", "-n", "300", "127.0.0.1"], stdout=subprocess.DEVNULL
+            )
+            cleanup.callback(_end_child, stranger)
+            tree = _wait_tree(root, tmp_path)
             assert root.pid in tree and len(tree) == 3, tree
             watchdog = _Watchdog(0.2, _watchdog_kill, (root.pid, process_identity(root.pid)))
-            _under_timer(watchdog, root.wait)
+            _under_timer(watchdog, functools.partial(root.wait, 60))
             assert watchdog.acted, "the watchdog never fired"
             leaked = {pid for pid in tree if not _wait_dead(pid, 5.0)}
             assert not leaked, f"child processes {sorted(leaked)} outlived the killed root"
             assert stranger.poll() is None, "a process outside the tree was killed"
-        finally:
-            stranger.kill()
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(root.pid)], capture_output=True)
-            root.kill()
 
     def test_watchdog_kill_ends_chromiums_child_processes(self, tmp_path):
         tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
@@ -465,11 +584,10 @@ class TestStaleEscalationDirCleanup:
     def test_stale_escalation_dirs_cleaned_at_launch(self, tmp_path):
         base = tmp_path / "profile"
         base.mkdir()
-        dead = _dead_pid()
         for i in (1, 2):
             stale = tmp_path / f"profile_{i}"
             stale.mkdir()
-            os.symlink(f"testhost-{dead}", str(stale / "SingletonLock"))
+            os.symlink(f"testhost-{_DEAD_PID}", str(stale / "SingletonLock"))
         tool = WebUseTool(user_data_dir=str(base), headless=True)
         try:
             pid = _launch(tool)

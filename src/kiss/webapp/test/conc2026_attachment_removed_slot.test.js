@@ -50,6 +50,15 @@ function errorChips(win) {
 
 async function main() {
   const {win, decodeCount, fireDeadline} = makeHeldDeadlinePage();
+  try {
+    await removedSlotFailureIsMoot(win, decodeCount, fireDeadline);
+  } finally {
+    win.close();
+  }
+  console.log('conc2026_attachment_removed_slot: OK');
+}
+
+async function removedSlotFailureIsMoot(win, decodeCount, fireDeadline) {
   win._testApi.endLaunch();
 
   // A pending HEIC whose decode is wedged is removed by the user BEFORE
@@ -85,14 +94,9 @@ async function main() {
     /IMG_0001\.HEIC/,
     'the removed attachment must not reappear in the composer',
   );
-
-  console.log('conc2026_attachment_removed_slot: OK');
 }
 
-main().then(
-  () => process.exit(0),
-  err => {
-    console.error(err && err.stack ? err.stack : err);
-    process.exit(1);
-  },
-);
+main().catch(err => {
+  console.error(err && err.stack ? err.stack : err);
+  process.exitCode = 1;
+});

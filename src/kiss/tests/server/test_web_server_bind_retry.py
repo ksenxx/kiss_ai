@@ -30,7 +30,7 @@ constants so the loop terminates in well under a second.
 
 from __future__ import annotations
 
-import asyncio
+import logging
 import socket
 import tempfile
 from unittest import IsolatedAsyncioTestCase
@@ -50,6 +50,20 @@ def _occupy_port() -> tuple[socket.socket, int]:
     sock.bind(("127.0.0.1", 0))
     sock.listen(1)
     return sock, int(sock.getsockname()[1])
+
+
+class _CloseOnRetry(logging.Handler):
+    """Close *busy* when the server logs its first bind-retry warning."""
+
+    def __init__(self, busy: socket.socket) -> None:
+        super().__init__(logging.WARNING)
+        self.busy = busy
+        self.retries = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.levelno == logging.WARNING and record.msg.startswith("WSS bind to "):
+            self.retries += 1
+            self.busy.close()
 
 
 class _BindRetryTestBase(IsolatedAsyncioTestCase):
@@ -81,10 +95,16 @@ class TestPortBusyExitsCleanly(_BindRetryTestBase):
                 work_dir=self._tmpdir.name,
                 local_endpoint_file=f"{self._tmpdir.name}/sorcar-local.json",
             )
-            with self.assertRaises(SystemExit) as ctx:
-                await server._setup_server()
+            with self.assertLogs(ws_mod.logger, logging.WARNING) as logs:
+                with self.assertRaises(SystemExit) as ctx:
+                    await server._setup_server()
             self.assertEqual(ctx.exception.code, 2)
             self.assertIsNone(server._ws_server)
+            retries = [r for r in logs.records if r.msg.startswith("WSS bind to ")]
+            self.assertEqual(
+                [r.levelname for r in retries],
+                ["WARNING"] * (ws_mod._BIND_RETRY_ATTEMPTS - 1) + ["ERROR"],
+            )
         finally:
             busy.close()
 
@@ -103,12 +123,8 @@ class TestPortFreesDuringRetry(_BindRetryTestBase):
         ws_mod._BIND_RETRY_BACKOFF = (0.05,) * 6
 
         busy, port = _occupy_port()
-
-        async def _free_after_delay() -> None:
-            await asyncio.sleep(0.12)
-            busy.close()
-
-        free_task = asyncio.create_task(_free_after_delay())
+        freer = _CloseOnRetry(busy)
+        ws_mod.logger.addHandler(freer)
         server = RemoteAccessServer(
             host="127.0.0.1",
             port=port,
@@ -117,9 +133,11 @@ class TestPortFreesDuringRetry(_BindRetryTestBase):
         )
         try:
             await server._setup_server()
+            self.assertEqual(freer.retries, 1, "the first bind must fail and be retried")
             self.assertIsNotNone(server._ws_server)
         finally:
-            await free_task
+            ws_mod.logger.removeHandler(freer)
+            busy.close()
             await server.stop_async()
 
 
@@ -153,41 +171,6 @@ class TestNonRetryableErrnoFailsFast(_BindRetryTestBase):
                 1,
                 "Non-retryable errno must not be retried; got "
                 f"{len(attempts)} attempts",
-            )
-        finally:
-            ws_mod.serve = real_serve  # type: ignore[misc,assignment]
-
-
-class TestRetryableErrnoIsRetried(_BindRetryTestBase):
-    """Retryable OSError exhausts the configured attempt count."""
-
-    async def test_retryable_errno_exhausts_attempts(self) -> None:
-        """``EADDRINUSE`` from ``serve`` must be retried, then SystemExit."""
-        import errno as _errno
-
-        attempts: list[int] = []
-        real_serve = ws_mod.serve
-
-        async def _fake_serve(*args: object, **kwargs: object) -> object:
-            attempts.append(1)
-            raise OSError(_errno.EADDRINUSE, "Address already in use")
-
-        ws_mod.serve = _fake_serve  # type: ignore[misc,assignment]
-        try:
-            server = RemoteAccessServer(
-                host="127.0.0.1",
-                port=12345,
-                work_dir=self._tmpdir.name,
-                local_endpoint_file=f"{self._tmpdir.name}/sorcar-local.json",
-            )
-            with self.assertRaises(SystemExit) as ctx:
-                await server._setup_server()
-            self.assertEqual(ctx.exception.code, 2)
-            self.assertEqual(
-                len(attempts),
-                ws_mod._BIND_RETRY_ATTEMPTS,
-                f"Expected {ws_mod._BIND_RETRY_ATTEMPTS} bind attempts; "
-                f"got {len(attempts)}",
             )
         finally:
             ws_mod.serve = real_serve  # type: ignore[misc,assignment]

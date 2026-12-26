@@ -5,7 +5,12 @@
 
 'use strict';
 
-const {send} = require('./simplify2_harness');
+const {send, output} = require('./simplify2_harness');
+
+/** The transcript's top-level elements, the welcome screen left out. */
+function topLevel(win) {
+  return Array.from(output(win).children).filter(el => el.id !== 'welcome');
+}
 
 /** Send one thinking/tool step before checking prompt-panel collapse behavior. */
 function sendStep(win, i) {
@@ -26,4 +31,4 @@ function sendStep(win, i) {
   });
 }
 
-module.exports = {sendStep};
+module.exports = {sendStep, topLevel};

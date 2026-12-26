@@ -27,29 +27,28 @@ non-``Exception`` ``BaseException``) persists the explicit
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 import yaml
 
-import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _load_chat_context
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.agents.sorcar.relentless_agent import RelentlessAgent
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
-def _redirect_db(tmpdir: Path) -> tuple:
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = tmpdir / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
+class _RaisingRun(RelentlessAgent):
+    """The run ``SorcarAgent.run`` delegates to, raising the agent's ``raised``."""
+
+    raised: BaseException
+
+    def run(self, **kwargs: Any) -> str:  # type: ignore[override]
+        raise self.raised
 
 
-def _restore_db(saved: tuple) -> None:
-    th._close_thread_db()
-    (th._DB_PATH, th._KISS_DIR) = saved
+class _InterruptedChatAgent(ChatSorcarAgent, _RaisingRun):  # type: ignore[misc]
+    """A ``ChatSorcarAgent`` whose ``super().run`` in ``SorcarAgent.run`` is ``_RaisingRun.run``."""
 
 
 def _run_interrupted_and_get_persisted_result(
@@ -57,16 +56,10 @@ def _run_interrupted_and_get_persisted_result(
 ) -> str:
     """Run a ChatSorcarAgent whose underlying run raises *exc*; return
     the result text persisted for the task row."""
-    saved = _redirect_db(tmp_path)
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    original_run = parent_class.run
-
-    def raising_run(self_agent: Any, **kwargs: Any) -> str:
-        raise exc
-
-    parent_class.run = raising_run
+    saved = redirect_db(tmp_path / ".kiss")
     try:
-        agent = ChatSorcarAgent("interrupted-result")
+        agent = _InterruptedChatAgent("interrupted-result")
+        agent.raised = exc
         if isinstance(exc, Exception):
             # ``SorcarAgent.run`` turns an ordinary exception into a
             # ``success: false`` result; only a stop-class
@@ -80,8 +73,7 @@ def _run_interrupted_and_get_persisted_result(
         assert context, "task was not persisted at all"
         return str(context[-1].get("result") or "")
     finally:
-        parent_class.run = original_run
-        _restore_db(saved)
+        restore_db(saved)
 
 
 def test_keyboard_interrupt_persists_explicit_marker(tmp_path: Path) -> None:

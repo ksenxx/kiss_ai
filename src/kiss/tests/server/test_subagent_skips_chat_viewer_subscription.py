@@ -19,7 +19,6 @@ registering the launching tab.
 
 from __future__ import annotations
 
-import threading
 import unittest
 import uuid
 from typing import Any
@@ -27,7 +26,7 @@ from typing import Any
 import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import make_capturing_server
 
 CHAT_ID = "chat-shared"
 VIEWER_TAB = "idle-viewer-tab"
@@ -38,27 +37,20 @@ class TestSubagentSkipsChatViewerSubscription(unittest.TestCase):
     """``_on_run_task_id_allocated(is_subagent=True)`` leaves chat viewers alone."""
 
     def setUp(self) -> None:
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
-
-        def recording_broadcast(event: dict[str, Any]) -> None:
-            with self._events_lock:
-                self.events.append(event)
-
-        self.server.printer.broadcast = recording_broadcast  # type: ignore[assignment]
+        self.server, self.events = make_capturing_server()
         with self.server._state_lock:
             self.server._tab_chat_views[VIEWER_TAB] = CHAT_ID
-        agent_state.register(
+        self._register(
             AgentState("viewer-key", chat_id=CHAT_ID, tab_id=VIEWER_TAB, server_owned=True),
         )
 
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
+    def _register(self, state: AgentState) -> None:
+        """Register *state* for this test alone: it is unregistered when the test ends."""
+        agent_state.register(state)
+        self.addCleanup(agent_state.unregister, state.task_id)
 
     def _viewer_events(self) -> list[dict[str, Any]]:
-        with self._events_lock:
-            return [e for e in self.events if e.get("tabId") == VIEWER_TAB]
+        return [e for e in list(self.events) if e.get("tabId") == VIEWER_TAB]
 
     def _subscribers(self, task_id: str) -> set[str]:
         with self.server.printer._lock:
@@ -99,7 +91,7 @@ class TestSubagentSkipsChatViewerSubscription(unittest.TestCase):
         # the run's chat and owns its state, which has no row yet.
         with self.server._state_lock:
             self.server._tab_chat_views[launcher] = CHAT_ID
-        agent_state.register(
+        self._register(
             AgentState(
                 "rowless-key", chat_id=CHAT_ID, tab_id=launcher,
                 server_owned=True, is_task_active=True,

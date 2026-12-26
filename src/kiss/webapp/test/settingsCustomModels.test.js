@@ -300,6 +300,37 @@ function testEditSaveCancelRestoreBoxes() {
     'http://mine:9/v1',
     'Save restores the pre-edit box values',
   );
+  // The save carries the values its edit began from, so the daemon
+  // can refuse it when another window changed the model meanwhile.
+  const loaded = {
+    endpoint: 'http://localhost:8080/v1',
+    apiKey: 'sk-a',
+    headers: 'X-A: 1',
+  };
+  assert.deepStrictEqual({...msg.original}, loaded);
+  // Another window's save lands, then this one's refusal: the draft
+  // that comes back is still measured against what its edit began from.
+  send(win, {
+    type: 'myModelsData',
+    models: [{...MODELS[0], endpoint: 'http://other/v1'}, MODELS[1]],
+  });
+  send(win, {
+    type: 'error',
+    command: 'saveMyModel',
+    generation: msg.generation,
+    text: 'changed elsewhere',
+  });
+  assert.strictEqual(boxValues(win).name, 'renamed-model', 'the draft is back');
+  const before = posted.length;
+  click(win, saveBtn);
+  const retries = posted.slice(before).filter(m => m.type === 'saveMyModel');
+  assert.strictEqual(retries.length, 1, 'Save sends the retry');
+  assert.ok(retries[0].generation > msg.generation, 'the retry is a new save');
+  assert.deepStrictEqual(
+    {...retries[0].original},
+    loaded,
+    'BUG - the restored draft was re-based on the newer values',
+  );
 
   win.close();
   console.log('  ok - Edit/Save/Cancel load and restore the boxes');
@@ -543,6 +574,8 @@ function testCancelRestoresAuthoritativeConfigValues() {
   // after Cancel, a later configData still repaints the box.
   click(win, win.document.querySelectorAll('.custom-model-edit-btn')[0]);
   typeInto(win, 'cfg-custom-endpoint', 'http://model-edit/v1');
+  // The name is no setting (collectConfigForm never reads it).
+  typeInto(win, 'cfg-custom-model-name', 'renamed');
   click(win, win.document.getElementById('custom-model-cancel-btn'));
   send(win, {
     type: 'configData',

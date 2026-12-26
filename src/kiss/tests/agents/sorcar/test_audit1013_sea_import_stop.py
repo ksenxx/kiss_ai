@@ -43,6 +43,7 @@ from kiss.core.tool_interrupt import (
 
 _SCRIPT = """
 import builtins
+builtins._audit1013_entered.set()
 builtins._audit1013_gate.wait(10)
 raise KeyboardInterrupt("stop landed here")
 """
@@ -51,6 +52,7 @@ _MODEL_SEA = """
 import builtins
 from kiss.agents.seas.base.base_sea import BaseSea
 
+builtins._audit1013_entered.set()
 builtins._audit1013_gate.wait(10)
 
 
@@ -58,6 +60,32 @@ class GatedModelSea(BaseSea):
     def register_as_model(self):
         return True
 """
+
+
+def _install_gate() -> tuple[threading.Event, threading.Event]:
+    """Publish the gated scripts' ``(entered, gate)`` events as builtins."""
+    entered = threading.Event()
+    gate = threading.Event()
+    builtins._audit1013_entered = entered  # type: ignore[attr-defined]
+    builtins._audit1013_gate = gate  # type: ignore[attr-defined]
+    return entered, gate
+
+
+def _remove_gate(gate: threading.Event, thread: threading.Thread) -> None:
+    """Open *gate*, join the *thread* that may wait on it, then remove the builtins."""
+    gate.set()
+    if thread.ident is not None:
+        thread.join(10)
+    del builtins._audit1013_entered  # type: ignore[attr-defined]
+    del builtins._audit1013_gate  # type: ignore[attr-defined]
+
+
+def _wait_entered(entered: threading.Event, thread: threading.Thread, outcome: dict) -> None:
+    """Wait until the gated script runs on *thread*; fail early if the thread ended first."""
+    deadline = time.monotonic() + 30
+    while not entered.wait(0.01):
+        assert thread.is_alive(), outcome
+        assert time.monotonic() < deadline, "the gated script never started"
 
 
 def _import_on_task_thread(path: Path, stop_event: threading.Event, outcome: dict) -> None:
@@ -75,19 +103,19 @@ def _run(tmp_path: Path, stop_before_raise: bool) -> BaseException | None:
     """Import the gated script on a stoppable thread, with or without a pending stop."""
     path = tmp_path / "sea.py"
     path.write_text(_SCRIPT)
-    gate = threading.Event()
-    builtins._audit1013_gate = gate  # type: ignore[attr-defined]
+    entered, gate = _install_gate()
     stop_event = threading.Event()
     outcome: dict = {}
-    thread = threading.Thread(target=_import_on_task_thread, args=(path, stop_event, outcome))
+    thread = threading.Thread(
+        target=_import_on_task_thread, args=(path, stop_event, outcome), daemon=True
+    )
     try:
         thread.start()
+        _wait_entered(entered, thread, outcome)  # the stop lands during the import
         if stop_before_raise:
             stop_event.set()
-        gate.set()
-        thread.join(10)
     finally:
-        del builtins._audit1013_gate  # type: ignore[attr-defined]
+        _remove_gate(gate, thread)
     assert not thread.is_alive()
     return outcome.get("error")
 
@@ -121,14 +149,12 @@ def test_per_tool_stop_during_model_sea_import_does_not_poison_cache(tmp_path: P
     """The panel's Stop inside the import escapes, and the healthy SEA stays a model."""
     path = tmp_path / "gated_sea.py"
     path.write_text(_MODEL_SEA)
-    gate = threading.Event()
-    builtins._audit1013_gate = gate  # type: ignore[attr-defined]
+    entered, gate = _install_gate()
     outcome: dict = {}
-    thread = threading.Thread(target=_lookup_inside_tool_call, args=(path, outcome))
+    thread = threading.Thread(target=_lookup_inside_tool_call, args=(path, outcome), daemon=True)
     try:
         thread.start()
-        while "token" not in outcome:
-            time.sleep(0.01)
+        _wait_entered(entered, thread, outcome)
         assert thread.ident is not None
         assert interrupt_tool_call(thread.ident, "run_agent")
         # The real watchdog injects after its grace period.
@@ -144,8 +170,7 @@ def test_per_tool_stop_during_model_sea_import_does_not_poison_cache(tmp_path: P
         # imports it (the gate stays open) and finds the model.
         assert sea_commands._registers_as_model(path) is True
     finally:
-        gate.set()
-        del builtins._audit1013_gate  # type: ignore[attr-defined]
+        _remove_gate(gate, thread)
 
 
 if __name__ == "__main__":

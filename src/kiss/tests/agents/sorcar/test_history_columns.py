@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import sqlite3
+import sys
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -80,7 +81,7 @@ def test_module_is_stdlib_only() -> None:
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"__future__", "logging", "socket", "sqlite3", "collections"}, imported
+    assert imported <= sys.stdlib_module_names, imported
 
 
 @pytest.mark.parametrize(
@@ -170,7 +171,7 @@ def test_complete_rows_runs_the_backfills_it_is_asked_for(conn: sqlite3.Connecti
 
     assert history_columns.complete_rows(conn, ["success", "no_such_column"]) == []
     assert flags(conn) == {"cron": 0}
-    assert history_columns.complete_rows(conn, {"is_cron", "is_cron", "owner"}) == ["is_cron"]
+    assert history_columns.complete_rows(conn, ["is_cron", "is_cron", "owner"]) == ["is_cron"]
     assert flags(conn) == {"cron": 1}
 
 

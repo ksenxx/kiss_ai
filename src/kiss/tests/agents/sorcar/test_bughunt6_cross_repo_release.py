@@ -25,37 +25,16 @@ git repos (no mocks).
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, _git
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 
 def _make_repo(path: Path, branch: str) -> Path:
     """Create a real git repo on *branch* with one initial commit."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", branch, str(path)],
-        capture_output=True,
-        check=True,
-    )
-    for key, val in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, val],
-            capture_output=True,
-            check=True,
-        )
-    (path / "f.txt").write_text(f"{branch} base\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "init"],
-        capture_output=True,
-        check=True,
-    )
-    return path
+    return make_repo(path, {"f.txt": f"{branch} base\n"}, branch)
 
 
 def _start_task_in(agent: ChatSorcarAgent, repo: Path) -> None:

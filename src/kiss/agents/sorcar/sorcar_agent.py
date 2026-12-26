@@ -29,6 +29,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
+from kiss.agents.seas.base.base_sea import APP_TOOL_NAMES
 from kiss.agents.sorcar import projects
 from kiss.agents.sorcar.agent_dispatch import (
     MODEL_SWITCH_LOCK,
@@ -110,6 +111,7 @@ from kiss.core.models.model_info import (
     OPENAI_COMPATIBLE_PROVIDERS,
     _match_openai_compatible_provider,
     _native_provider,
+    _read_my_models,
     _strip_provider_prefix,
     bedrock_openai_name,
     custom_model_config,
@@ -161,6 +163,8 @@ TOOL_GROUPS: dict[str, frozenset[str]] = {
     "agents": frozenset({"run_agent", "agent_job", "run_parallel", "number_of_cores"}),
     # MCP servers: their tools plus the OAuth sign-in pair.
     "mcp": MCP_AUTH_TOOL_NAMES,
+    # The apps the user is signed in to: their tools, found and run on demand.
+    "apps": APP_TOOL_NAMES,
     # Project and user skills.
     "skills": frozenset({"skill"}),
     # Talk with the user.
@@ -176,7 +180,9 @@ Groups are the building blocks of composite profiles: a profile name
 may join any number of :data:`TOOL_PROFILES` keys with ``+``
 (``"shell+edit+browser"``), and :func:`resolve_tool_profile` returns the
 union of their tool sets.  The ``mcp`` and ``skills`` groups gate tools
-that exist only when servers or skills are configured.
+that exist only when servers or skills are configured; the two tools of
+the ``apps`` group exist in the runs the daemon starts (it hands a run
+their builder, ``run(app_tools=...)``), and look at the apps when called.
 """
 
 TOOL_PROFILES: dict[str, frozenset[str] | None] = {
@@ -398,6 +404,15 @@ through them or through curl/wget substitutes; answer from local files and
 your own knowledge, and say so when a fact could be outdated.
 """
 
+MEMORY_DIR_NOT_USED = "{refusal}: the memory of this task is {root}."
+"""What a run tells its tab when the ``memory_dir`` of the settings is passed over."""
+
+MEMORY_DIR_NOTE = """
+
+# The memory folder of the settings is not used
+{why} Say so in your final answer.
+"""
+
 GUEST_NOTE = """
 
 # Guest of this machine
@@ -456,7 +471,7 @@ def _guest_system_prompt(system_prompt: str, ctx: user_context.UserContext) -> s
     return _for_guest(system_prompt) + GUEST_NOTE.format(user=ctx.user, home=ctx.home)
 
 
-def summary(description: str) -> str:
+def summary(description: str, rounds_left: int = -1) -> str:
     """Every 10 steps: summarize your steps since the last `summary` call.
 
     Args:
@@ -464,11 +479,15 @@ def summary(description: str) -> str:
             what the agent did since the last call to `summary`, written
             in Markdown format (use bullet lists for the steps, and
             ``**bold**`` / backtick code spans).
+        rounds_left: Planned rounds or review cycles still unfinished,
+            including any in progress. Count parallel reviews and their
+            fixes as one cycle. Give /eta your current plan, not the
+            round limit: 0 for none, -1 if unknown.
 
     Returns:
         A short confirmation string.
     """
-    del description
+    del description, rounds_left
     return ""
 
 
@@ -585,17 +604,14 @@ def _memory_settings() -> tuple[bool, Path]:
     the stored value — ``0``/``false``/``no``/``off`` (any case) disable,
     anything else enables — so one process or test can flip memory
     without editing the config file.  Pages live in the config's
-    ``memory_dir`` when set, else ``$KISS_HOME/memories``.  A guest of
-    the machine (:mod:`kiss.core.guest`) has the pages of their own
-    store only: ``memory_dir`` is the owner's setting and names the
-    owner's memory.
+    ``memory_dir`` when set, else ``$KISS_HOME/memories``
+    (:func:`_memory_dir`).
 
     Returns:
         ``(enabled, root)`` where *root* is the memory page directory
         (created lazily on first write by
         :class:`kiss.core.memoryfield.pages.MemoryDir`).
     """
-    from kiss.core.config import kiss_home
     from kiss.core.user_config import load_config
 
     cfg = load_config()
@@ -604,9 +620,39 @@ def _memory_settings() -> tuple[bool, Path]:
         enabled = env not in ("0", "false", "no", "off")
     else:
         enabled = bool(cfg.get("use_memory", True))
+    return enabled, _memory_dir(cfg)[0]
+
+
+def _memory_dir(cfg: dict[str, Any]) -> tuple[Path, str]:
+    """Return the memory page directory under the settings *cfg*, and why it is not ``memory_dir``.
+
+    Pages live in ``memory_dir`` when set, else in
+    ``$KISS_HOME/memories``.  A guest of the machine
+    (:mod:`kiss.core.guest`) has the pages of their own store only:
+    ``memory_dir`` is the owner's setting and names the owner's memory.
+    It names no folder of another user of the machine that was not
+    shared with the owner, and none that holds such a folder
+    (:func:`kiss.core.guest.another_users`; the real path decides, so a
+    link to one is one): a memory is read and written with the folders
+    in it, the memories of its repositories.  The owner's pages are
+    then in ``$KISS_HOME/memories`` too.
+
+    Args:
+        cfg: The settings, as :func:`kiss.core.user_config.load_config`
+            returns them.
+
+    Returns:
+        ``(root, refusal)``: the page directory, and ``''`` or why the
+        ``memory_dir`` of *cfg* is not it, a sentence without a full
+        stop (always ``''`` for a guest and in an installation with one
+        user).
+    """
+    from kiss.core.config import kiss_home
+
     raw_dir = "" if guest.active() else str(cfg.get("memory_dir", "")).strip()
-    root = Path(raw_dir).expanduser() if raw_dir else kiss_home() / "memories"
-    return enabled, root
+    named = Path(raw_dir).expanduser()
+    refusal = guest.another_users(str(named.absolute()), True) if raw_dir else ""
+    return (named if raw_dir and not refusal else kiss_home() / "memories"), refusal
 
 
 # Commands models reach for out of habit.  Where one is not installed the call
@@ -676,6 +722,15 @@ def _repo_memory_domains(work_dir: str) -> dict[str, str]:
     instead.  Pages about the repository's code, architecture and
     conventions live there rather than in the general memory of daily work.
 
+    Git is asked as the daemon asks it everywhere
+    (:func:`kiss.agents.sorcar.git_worktree._for_whoever`).  Where
+    another user of this machine can write the repository
+    (:func:`kiss.agents.sorcar.project_files.others_write`), it names
+    the memory only as a folder on the way to *work_dir*: the main
+    checkout of a linked worktree elsewhere does not, the worktree's own
+    top-level does, and a repository whose files send git out of the
+    folder attaches no memory.
+
     Args:
         work_dir: The run's effective working directory
             (:func:`resolve_work_dir`).  It may not exist yet (the run
@@ -685,19 +740,22 @@ def _repo_memory_domains(work_dir: str) -> dict[str, str]:
     Returns:
         ``{memory_name: description}`` for :class:`MemoryTools`'s *domains*.
     """
+    from kiss.agents.sorcar import project_files
+    from kiss.agents.sorcar.git_worktree import _for_whoever, _git_command
     from kiss.core.memoryfield.pages import slugify
     from kiss.core.memoryfield.tools import GENERAL
 
     cwd = _existing_ancestor(Path(work_dir))
     if not cwd.is_dir():
         return {}
+    cmd, env = _git_command(("rev-parse", "--git-common-dir", "--show-toplevel"), cwd)
     try:
-        # In a guest's sandbox for a guest, who may not work in every folder.
-        result = run_capped(
-            ["git", "rev-parse", "--git-common-dir", "--show-toplevel"],
-            limit=2 * 4096 + 2, timeout=10, cwd=cwd,
-        )
-    except OSError:
+        # As every git command the daemon runs by itself: in a guest's sandbox
+        # for a guest, who may not work in every folder, and guarded where
+        # another user of the machine can write the repository.
+        argv, env = _for_whoever(cmd, cwd, env, None)
+        result = run_capped(argv, limit=2 * 4096 + 2, timeout=10, env=env)
+    except (OSError, ValueError):
         return {}
     # Paths are bytes: decoded as Python decodes file names, so a checkout
     # whose name is not valid UTF-8 is named rather than aborting the run.
@@ -705,7 +763,17 @@ def _repo_memory_domains(work_dir: str) -> dict[str, str]:
     if result.returncode != 0 or len(lines) != 2:
         return {}  # not a repository, or a bare one (no work tree)
     common_dir = (cwd / lines[0]).resolve()
-    repo = common_dir.parent if common_dir.name == ".git" else Path(lines[1]).resolve()
+    top = Path(lines[1]).resolve()
+    repo = common_dir.parent if common_dir.name == ".git" else top
+    if project_files.others_write(str(repo / ".git")):
+        # Whoever else can write a repository decides where it is and what
+        # it is called.  It names this run's memory only as a folder on the
+        # way to the work folder, which the user chose by working there.
+        here = cwd.resolve()
+        on_the_way = [folder for folder in (repo, top) if folder in (here, *here.parents)]
+        if not on_the_way:
+            return {}
+        repo = on_the_way[0]
     name = slugify(repo.name)
     if name == GENERAL:
         name = f"{GENERAL}-repo"  # the general memory's own name is reserved
@@ -961,7 +1029,8 @@ def _viewer_tab_ids(printer: Any, task_id: str | None) -> list[str]:
     A ``JsonPrinter`` names them with ``viewer_tab_ids``: its
     subscribers minus the tabs it keeps subscribed for a headless
     client alone (a ``daemon_client`` run's tab every web app closed,
-    see ``JsonPrinter.cleanup_tab``), which show nowhere and must not
+    or the one a sub-agent was dispatched in, see
+    ``JsonPrinter.cleanup_tab``), which show nowhere and must not
     parent a spawn.  ``[]`` when the printer has no registry
     (headless, a bare ``Printer``) or when *task_id* is empty.
 
@@ -1642,6 +1711,16 @@ def _guest_mkdir(path: str, mode: int) -> None:
         raise PermissionError(str(e)) from e
 
 
+def _end_jobs(jobs: list[BackgroundJob]) -> None:
+    """Have the watchers of *jobs* kill them, and give the watchers 5 s to end.
+
+    5 s is a watcher's own wait for a killed shell to be gone.
+    """
+    for job in jobs:
+        job.kill.set()
+    concurrent.futures.wait([job.ended for job in jobs], timeout=5)
+
+
 #: Every agent of this process that is still referenced, for
 #: :meth:`SorcarAgent._live_worktree_branches`.  The lock covers the
 #: additions against the iteration of a reader on another thread.
@@ -1764,6 +1843,10 @@ class SorcarAgent(RelentlessAgent):
         # running under kiss-web: show_browser() then puts the page in
         # the Browser tab on every surface instead of a local window.
         self._live_browser: Any = None
+        # What builds the two app tools (``run(app_tools=...)``): the
+        # daemon's, for the apps of whoever the run is for.  None (no
+        # daemon) leaves the run without them.
+        self._app_tools: Callable[[], list[Callable[..., Any]]] | None = None
         self._is_parallel: bool = True
         # The caller's extra tools of the current run (``run(tools=...)``:
         # a SEA's ``tools()`` additions, plus whatever this
@@ -2348,7 +2431,9 @@ class SorcarAgent(RelentlessAgent):
             )
             old_base_url = _endpoint_url(old_model)
             old_api_key = getattr(old_model, "api_key", None)
-            custom = custom_model_config(model_name)
+            # One reading: the model is built by the entry its endpoint is taken from.
+            registered = _read_my_models()
+            custom = custom_model_config(model_name, registered)
             if custom or self._model_owns_endpoint:
                 # A settings-panel custom model (a ``MY_MODELS.json`` entry
                 # with its own endpoint) runs against THAT endpoint, as the
@@ -2403,6 +2488,7 @@ class SorcarAgent(RelentlessAgent):
                 model_config=new_config or None,
                 token_callback=old_model.token_callback,
                 thinking_callback=old_model.thinking_callback,
+                registered=registered,
             )
             old_family = _model_family(old_model.model_name)
             if (
@@ -2463,6 +2549,12 @@ class SorcarAgent(RelentlessAgent):
                 tools.extend(make_mcp_auth_tools(self.work_dir or "."))
             except Exception:
                 logger.warning("MCP sign-in tool setup failed", exc_info=True)
+        if self._app_tools is not None:
+            # Every app the user is signed in to, behind two tools: the
+            # apps' own tools are looked up when the task needs one, so
+            # no run carries their definitions.  Building the pair looks
+            # at no app; a profile without the ``apps`` group drops it below.
+            tools.extend(self._app_tools())
         if allowed is None or "run_agent" in allowed:
             # Scheduled automations (cron) are not a built-in tool: the
             # agent dispatches them via run_agent(agent="cron", ...), which
@@ -2512,12 +2604,18 @@ class SorcarAgent(RelentlessAgent):
         # synthesized name is checked against the run's real toolset
         # (plus the static built-in list, which keeps the names stable
         # across profiles and covers ``finish``, added by the executor).
-        if allowed is None or allowed & MCP_AUTH_TOOL_NAMES:
+        # A profile that names the skills and not the ``mcp`` group gets
+        # one tool of the block and no server: the one that says which
+        # skills of the folder were refused (``refused_project_files``).
+        if allowed is None or allowed & (MCP_AUTH_TOOL_NAMES | {"skill"}):
             try:
                 from kiss.agents.sorcar.mcp_servers import _RESERVED_TOOL_NAMES, make_mcp_tools
 
                 taken = {tool.__name__ for tool in tools} | set(taken_names)
-                tools.extend(make_mcp_tools(self.work_dir or ".", taken | _RESERVED_TOOL_NAMES))
+                tools.extend(make_mcp_tools(
+                    self.work_dir or ".", taken | _RESERVED_TOOL_NAMES,
+                    servers=allowed is None or bool(allowed & MCP_AUTH_TOOL_NAMES),
+                ))
             except Exception:
                 logger.warning("MCP tool setup failed", exc_info=True)
         return tools
@@ -3161,6 +3259,7 @@ class SorcarAgent(RelentlessAgent):
         use_memory: bool | None = None,
         tool_profile: str = "",
         live_browser: Any = None,
+        app_tools: Callable[[], list[Callable[..., Any]]] | None = None,
         prompt_suffix: str = "",
         system_prompt_hook: Callable[[str], str] | None = None,
         tools_hook: Callable[[list[Callable[..., Any]]], list[Callable[..., Any]]] | None = None,
@@ -3209,6 +3308,13 @@ class SorcarAgent(RelentlessAgent):
                 ``show_browser()`` opens the page in the Browser tab on
                 every surface (forwarded to every sub-agent).  None (no
                 daemon) shows a local window instead.
+            app_tools: Builds the tools of the ``apps`` group
+                (``app_tool_search`` and ``app_tool_call``, which find
+                and run the tools of the apps the user is signed in to);
+                the run holds them where its tool profile keeps that
+                group.  The daemon passes the connectors' builder; None
+                (no daemon) leaves the run without app tools, since this
+                layer imports no connector.
             prompt_suffix: The caller-supplied text (the daemon's
                 ``appendToPrompt`` wire field, e.g. a ``run_agent``
                 call's ``add_to_prompt`` option) that the caller has
@@ -3296,7 +3402,8 @@ class SorcarAgent(RelentlessAgent):
                 (the composites ``"full"``, ``"review"``, ``"assistant"``,
                 ``"bash"`` or the groups ``"shell"``, ``"edit"``,
                 ``"browser"``, ``"memory"``, ``"agents"``, ``"mcp"``,
-                ``"skills"``, ``"user"``, ``"decide"``, ``"control"``),
+                ``"apps"``, ``"skills"``, ``"user"``, ``"decide"``,
+                ``"control"``),
                 several keys joined with ``+`` (``"shell+edit+browser"``
                 keeps the union of their tools; see
                 :func:`resolve_tool_profile`), or ``""`` (the default)
@@ -3350,6 +3457,7 @@ class SorcarAgent(RelentlessAgent):
         self._use_web_tools = web_tools
         self._summaries = DEFAULT_CONFIG.summaries
         self._live_browser = live_browser
+        self._app_tools = app_tools
         self._use_memory_override = use_memory
         self._is_parallel = is_parallel
         self._append_basic_tools = append_basic_tools
@@ -3496,7 +3604,8 @@ class SorcarAgent(RelentlessAgent):
                     # never a tool this run cannot have:
                     # the browser needs the settings panel's "Use web
                     # tools", the fan-out needs parallel mode, memory needs
-                    # a memory root, ``decide`` the decisions model,
+                    # a memory root, the app tools the daemon's builder,
+                    # ``decide`` the decisions model,
                     # ``skill`` a configured user or project skill,
                     # ``summary`` the settings panel's "Show/hide
                     # summaries", the worktree tools a host (not
@@ -3518,6 +3627,8 @@ class SorcarAgent(RelentlessAgent):
                         offered -= {"run_parallel", "number_of_cores"}
                     if memory_root is None:
                         offered -= MEMORY_TOOL_NAMES
+                    if app_tools is None:
+                        offered -= APP_TOOL_NAMES
                     if not decisions_tool_available():
                         offered.discard("decide")
                     if "skill" in offered:
@@ -3540,6 +3651,7 @@ class SorcarAgent(RelentlessAgent):
                     system_instructions += web_tools_off_note
                 if self._memory_tools is not None:
                     system_instructions += "\n\n" + self._memory_tools.protocol()
+                    system_instructions += self._memory_dir_note(memory_root)
                 # The arguments are filled in here, once: what is appended
                 # below (a recalled page may quote ``{task}``) is not a
                 # template, so the base run is given no arguments.
@@ -4177,14 +4289,25 @@ class SorcarAgent(RelentlessAgent):
             Text telling the agent where to continue, to append to the
             merge message.
         """
-        if not GitWorktreeOps.reattach(wt.repo_root, wt.branch, wt.wt_dir):
+        try:
+            attached = GitWorktreeOps.reattach(wt.repo_root, wt.branch, wt.wt_dir)
+        except GitDirUnwritableError:  # no lock to check it out under, as the merge found
+            attached = False
+        if not attached:
             return (
                 f"\n\nThe worktree could not be checked out again; the work is "
                 f"on branch '{wt.branch}' for the user to merge or discard. Make no "
                 "further edits and finish."
             )
         wt_work_dir = self._wt_work_dir_of(wt)
-        wt_work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            GitWorktreeOps.make_work_dir(wt.repo_root, wt.wt_dir, wt_work_dir)
+        except OSError as exc:  # a link on the way to it: no folder is made where it leads
+            return (
+                f"\n\nThe worktree is checked out again at {wt.wt_dir}, but its work "
+                f"folder could not be made ({exc}); the work is on branch '{wt.branch}' "
+                "for the user to merge or discard. Make no further edits and finish."
+            )
         self._share_main_checkout(wt.repo_root, wt.wt_dir)
         if self._work_dir_in_checkout_of(wt.repo_root):
             self._enter_work_dir(str(wt_work_dir))
@@ -4498,10 +4621,8 @@ class SorcarAgent(RelentlessAgent):
                         logger.warning("Baseline commit failed in new worktree")
                         GitWorktreeOps.cleanup_partial(repo, branch, wt_dir)
                         return None
-                marker = GitWorktreeOps._preserve_marker_path(repo, branch)
                 try:
-                    if marker is not None:  # pragma: no branch — it was written above
-                        marker.unlink()
+                    GitWorktreeOps.remove_preserve_marker(repo, branch)
                 except OSError:
                     # The branch stays preserved, the safe outcome for an orphan.
                     logger.warning("Preserve marker of new worktree not removed", exc_info=True)
@@ -4517,7 +4638,13 @@ class SorcarAgent(RelentlessAgent):
                 baseline_commit=baseline_commit,
                 work_dir=wt_work_dir,
             )
-            wt_work_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                GitWorktreeOps.make_work_dir(repo, wt_dir, wt_work_dir)
+            except OSError:  # a link on the way to it: no folder is made where it leads
+                logger.warning("Failed to make the work folder of the new worktree", exc_info=True)
+                del self._wts[repo.resolve()]
+                GitWorktreeOps.cleanup_partial(repo, branch, wt_dir)
+                return None
             self._share_main_checkout(repo, wt_dir)
             return wt_work_dir
 
@@ -5000,9 +5127,18 @@ class SorcarAgent(RelentlessAgent):
                 "Then retry the merge."
             )
 
-        result, resolved_by_agent, stash_warning, cleanup_warning = self._do_merge(
-            wt, conflict_resolver=conflict_resolver,
-        )
+        try:
+            result, resolved_by_agent, stash_warning, cleanup_warning = self._do_merge(
+                wt, conflict_resolver=conflict_resolver,
+            )
+        except GitDirUnwritableError as exc:
+            # The git dir takes no lock file (a link is where it goes):
+            # the merge runs under that lock or not at all.
+            return (
+                f"Cannot merge: {exc}. Nothing was merged; the work is committed "
+                f"on branch '{wt.branch}'. Retry the merge once the repository's "
+                "git dir takes its lock file again, or discard the branch."
+            )
         stash_suffix = ""
         if resolved_by_agent:
             stash_suffix = " The merge agent resolved the conflicts."
@@ -5111,6 +5247,11 @@ class SorcarAgent(RelentlessAgent):
 
         Raises:
             RuntimeError: If no worktree task is pending.
+            KISSError: A repository's lock cannot be taken (a link is
+                where its file goes, another process keeps it): the
+                worktree of that repository is not discarded and stays
+                pending, as do those after it; the ones before it are
+                discarded.
         """
         if not self._wts:
             raise RuntimeError("No pending worktree task to discard")
@@ -5152,6 +5293,31 @@ class SorcarAgent(RelentlessAgent):
         if delete_warning:
             return f"Partially discarded branch '{wt.branch}'.{checkout_warning}{delete_warning}"
         return f"Discarded branch '{wt.branch}'.{checkout_warning}"
+
+    def _discard_removed_one(self, wt: GitWorktree, tip: str) -> str:
+        """Retire the pending *wt*, whose directory is gone, deleting its branch only at *tip*.
+
+        The discard of a worktree found without work (the server's
+        ``_discard_if_clean``), which nobody decided on: nothing is
+        forced.  A branch that left *tip*, the commit it was verified
+        at, or that a worktree checked out again, is kept, and so is
+        the worktree's pending entry.
+
+        Args:
+            wt: A pending worktree of this agent whose directory was removed.
+            tip: The commit its branch was found without work at.
+
+        Returns:
+            The confirmation; ``""`` when the worktree stays pending.
+        """
+        with repo_lock(wt.repo_root), _reclaim_process_lock(wt.repo_root):
+            if wt.wt_dir.exists() or not GitWorktreeOps.delete_branch(
+                wt.repo_root, wt.branch, tip=tip,
+            ):
+                return ""
+        self._restore_work_dir_after_teardown(wt)
+        self._wts.pop(_repo_key(wt), None)
+        return f"Discarded branch '{wt.branch}'."
 
     # ------------------------------------------------------------------
     # Pending worktrees of earlier runs
@@ -5347,6 +5513,34 @@ class SorcarAgent(RelentlessAgent):
     # ------------------------------------------------------------------
     # Warnings
     # ------------------------------------------------------------------
+
+    def _memory_dir_note(self, root: Path | None) -> str:
+        """Say why this run's memory is not the settings' ``memory_dir``; return the model's note.
+
+        A ``memory_dir`` of the owner's settings that is passed over
+        (:func:`_memory_dir`) leaves the run with the pages in *root*.
+        The run says why: to its tab at once, as a warning, and to the
+        model in a note of the system prompt that asks for it in the
+        final answer, which also reaches a run nobody watches.  The
+        setting is looked at again for this: each look is judged when
+        it is made, the one that chose *root* too.
+
+        Args:
+            root: The memory page directory of this run.
+
+        Returns:
+            The note to append to the system prompt; ``""`` when the
+            settings name no ``memory_dir`` or the one in use.
+        """
+        from kiss.core.user_config import load_config
+
+        refusal = _memory_dir(load_config())[1]
+        if not refusal:
+            return ""
+        why = MEMORY_DIR_NOT_USED.format(refusal=refusal, root=root)
+        self.add_warning(why)
+        self._flush_warnings(self.printer)
+        return MEMORY_DIR_NOTE.format(why=why)
 
     def add_warning(self, text: str, *, prepend: bool = False) -> None:
         """Combine *text* with the pending warning atomically.
@@ -5563,15 +5757,10 @@ class SorcarAgent(RelentlessAgent):
         if folder is None or not self._private_dir_made:
             return
         try:
-            jobs = list(self._background_jobs.values())
-            for job in jobs:
-                job.kill.set()
-            # 5 s is a watcher's own wait for a killed shell to be gone.  The
-            # Stop is held back for the wait: raised as it takes the lock of
-            # a job's future, it left that job's watcher blocked for good.
-            call_without_injection(
-                concurrent.futures.wait, [job.ended for job in jobs], timeout=5,
-            )
+            # The Stop is held back for the step.  Raised as a job's event or
+            # future takes its lock, it left that job's watcher blocked for
+            # good; raised between two jobs, it left the later ones unasked.
+            call_without_injection(_end_jobs, list(self._background_jobs.values()))
         finally:
             stop: KeyboardInterrupt | None = None
             while True:
@@ -5764,7 +5953,7 @@ class SorcarAgent(RelentlessAgent):
         """The charge of :meth:`_charge_persisted_usage` (``TASK_USAGE_LOCK`` held)."""
         from kiss.agents.sorcar.persistence import (
             _add_keyed_task_usage,
-            _add_late_task_usage,
+            _add_late_usage,
             _unpublished_keyed_charge,
         )
 
@@ -5780,7 +5969,10 @@ class SorcarAgent(RelentlessAgent):
             else:
                 updated = charged[0]
         else:
-            updated = _add_late_task_usage(task_id, tokens, budget, steps)[0]
+            added = _add_late_usage(task_id, tokens, budget, steps)
+            if added is None:
+                return  # kept for the row, which is sealed away: nothing to bank
+            updated = added[0]
         if not updated:
             _attribute_sub_usage(self, budget, tokens, steps, epoch=epoch, key=key)
             return
@@ -5938,8 +6130,13 @@ def main() -> None:
     # a skipped save would leave the row's "Agent Failed Abruptly"
     # sentinel behind for every CLI run.
     from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+    from kiss.agents.sorcar.daemon_client import CRON_JOB_ENV
 
     agent = ChatSorcarAgent("Sorcar CLI")
+    # The command-line prompt is the user's own, unless the scheduler
+    # invoked the CLI as a command job. No daemon stamps this run.
+    agent.automatic = False
+    agent.is_cron_job = os.environ.get(CRON_JOB_ENV) == "1"
     result = agent.run(
         model_name=model_name,
         prompt_template=task,

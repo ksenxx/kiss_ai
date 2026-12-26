@@ -47,15 +47,16 @@ class _Printing:
         self.printer = printer
 
     def __call__(self) -> None:
+        # The streaming state is per thread: mark this (possibly restarted)
+        # worker's RESULT rule open so the write never draws one through rich.
+        self.printer._bash_streamed = True
         self.printer.print("line\n", type="bash_stream")
 
 
 def test_injected_interrupt_never_leaks_the_printer_lock() -> None:
     printer = ConsolePrinter(file=io.StringIO())
-    # The first bash_stream write draws a rich rule; do it here so the
-    # worker's writes never enter rich (see the module docstring).
-    printer.print("first\n", type="bash_stream")
-    hammer(_Printing(printer), {"_lock": printer._lock}, contend=printer._lock)
+    locks: dict[str, object] = {"_lock": printer._lock, "rich": printer._console._lock}
+    hammer(_Printing(printer), locks, contend=printer._lock)
     assert lock_is_free(printer._lock)
     # The printer is still usable from this thread afterwards.
     printer.print("after", type="text")

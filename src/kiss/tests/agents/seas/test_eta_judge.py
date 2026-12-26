@@ -45,6 +45,8 @@ from kiss.agents.sorcar import (
     task_digest,
     time_left,
 )
+from kiss.agents.sorcar.eta_aging import aged
+from kiss.agents.sorcar.sea_settings import SeaError
 from kiss.agents.sorcar.time_left import Split, TimeLeft
 from kiss.tests.agents.seas.conftest import persist_task
 from kiss.tests.agents.seas.sea_contract import tool_results
@@ -117,13 +119,19 @@ class LocalEta(EtaSea):
 """
 # More of that class: each run of the script adds the question it asks, a line that names
 # its target, to the file ``{log}``, then stays in its script until its replay is stopped
-# (30 s at most), so the pool's thread takes no other run before that.
+# (30 s at most), so the pool's thread takes no other run before that; the run whose target
+# is ``{broken}`` (when not empty) raises in its script, once another run is in its own.
 LOGGED_RUNS = """
     def prompt(self, task):
+        import pathlib, time
         from kiss.core.stop_signal import get_thread_stop_event
 
         with open({log!r}, "a", encoding="utf-8") as log:
             log.write(task.replace("\\n", " ") + "\\n")
+        if {broken!r} and {broken!r} in task:
+            while len(pathlib.Path({log!r}).read_text().splitlines()) < 2:
+                time.sleep(0.01)
+            raise RuntimeError("broken prompt")
         get_thread_stop_event().wait(30)
         return super().prompt(task)
 """
@@ -315,7 +323,7 @@ def test_restate_writes_the_corrected_sentence_that_split_reads_back() -> None:
 
 def test_predictions_are_one_observation_per_estimate_that_states_numbers() -> None:
     start = float(int(time.time())) - 7200.0
-    task = persist_run(start, start + 3000.0)
+    task = persist_run(start, start + 3000.0, machine="vm-b")  # a task a sync copied in
     for begin, end in ((100.0, 500.0), (550.0, 1100.0), (1300.0, 0.0)):  # the last still runs
         persist_task(
             "Review", (), "reviewed" if end else None, parent_task_id=task,
@@ -347,7 +355,7 @@ def test_predictions_are_one_observation_per_estimate_that_states_numbers() -> N
         "low_s": 480.0, "best_s": 720.0, "high_s": 1200.0,
         "update_index": 0, "prev_best_s": 0.0, "prev_asked_at": 0.0,
         "is_subagent": False, "is_cron": False, "sea": "", "prompt_chars": len(PROMPT),
-        "children": 2, "children_running": 1,
+        "children": 2, "children_running": 1, "machine": "vm-b",
         "id": first, "answered_at": start + 645.0, "model": "model-b", "cost": 0.25,
         "shown_low_s": 540.0, "shown_best_s": 1140.0, "shown_high_s": 2460.0,
         "ended_at": start + 3000.0, "success": True, "actual_s": 2400.0,
@@ -487,6 +495,69 @@ def test_measure_scores_the_most_likely_value_and_the_range() -> None:
     assert eta_judge.measure(close)["within_2x"] == 0.667
 
 
+def shown_estimate(
+    task_id: str, asked_at: float, actual_s: float, estimate: TimeLeft, took: float = 0.0,
+    elapsed_s: float = 3600.0,
+) -> dict[str, Any]:
+    """Return a scored estimate as :func:`eta_judge.panel` takes it, answered after *took* s.
+
+    Its task had run for *elapsed_s* when it was asked for: an hour unless the test says
+    otherwise, so the panel asks for the next one half an hour later.
+    """
+    return {
+        "task_id": task_id, "asked_at": asked_at, "answered_at": asked_at + took,
+        "actual_s": actual_s, "estimate": estimate, "elapsed_s": elapsed_s,
+    }
+
+
+def minute_off(estimate: TimeLeft, age_s: float, left_s: float) -> float:
+    """Return how far off the panel is showing *estimate*, *age_s* old, *left_s* from the end."""
+    return abs(math.log(max(aged(estimate, age_s).best, 60.0) / max(left_s, 60.0)))
+
+
+def test_panel_scores_the_time_left_shown_at_every_minute_of_a_task() -> None:
+    assert eta_judge.panel([]) == {"tasks": 0}
+    good, far = TimeLeft(900.0, 1830.0, 3600.0), TimeLeft(30.0, 6000.0, 9000.0)
+    young = TimeLeft(100.0, 300.0, 900.0)
+    items = [
+        # Task a ends at 1830.  Its panel shows the first estimate, aged, for 30 minutes and
+        # the one asked for at 1800 for the last; the refresh at 600 is not at the panel's pace.
+        shown_estimate("a", 1800.0, 30.0, far),
+        shown_estimate("a", 600.0, 1230.0, far),
+        shown_estimate("a", 0.0, 1830.0, good),
+        # Task b: one minute, 6000 s shown with 50 s left, which count as a minute.
+        shown_estimate("b", 0.0, 50.0, far),
+        # Task c: an estimate answered after its task ended was never shown.
+        shown_estimate("c", 100.0, 20.0, good, took=30.0),
+        # Task d: 20 s shown with 40 s left read "less than a minute" both: no error.
+        shown_estimate("d", 0.0, 40.0, TimeLeft(5.0, 20.0, 30.0)),
+        # Task e is asked about from its start and ends 330 s into it.  An estimate stays
+        # fresh for as long as its task had run, two minutes at least: the panel shows the
+        # ones asked for 15, 150 and 295 s into the task (the last 145 s after the one
+        # before it, within the slack of PANEL_PACE on its 150 s), and those at 60 and
+        # 250 s are not at its pace.
+        shown_estimate("e", 5015.0, 315.0, young, elapsed_s=15.0),
+        shown_estimate("e", 5060.0, 270.0, far, elapsed_s=60.0),
+        shown_estimate("e", 5150.0, 180.0, young, elapsed_s=150.0),
+        shown_estimate("e", 5250.0, 80.0, far, elapsed_s=250.0),
+        shown_estimate("e", 5295.0, 35.0, young, elapsed_s=295.0),
+    ]
+    a_off = [minute_off(good, 60.0 * at, 1830.0 - 60.0 * at) for at in range(30)]
+    a_off.append(math.log(100.0))
+    # Fresh, the first estimate was exact.  Aged it is not: it cannot know the end is near.
+    assert a_off[0] == 0.0 and 2.0 < a_off[29] < 2.5
+    # Task e's six minutes: the age of the estimate on the panel and the real time left.
+    e_shown = [(0.0, 315.0), (60.0, 255.0), (120.0, 195.0), (45.0, 135.0), (105.0, 75.0)]
+    e_off = [minute_off(young, age, left) for age, left in [*e_shown, (20.0, 15.0)]]
+    assert max(e_off) < math.log(10.0)  # none of them is off by a factor of ten
+    assert eta_judge.panel(items) == {
+        "tasks": 4, "minutes": 39,
+        "panel_error": round((sum(a_off) / 31 + math.log(100.0) + 0.0 + sum(e_off) / 6) / 4, 3),
+        "minute_error": round((sum(a_off) + math.log(100.0) + sum(e_off)) / 39, 3),
+        "off_10x": round(2 / 39, 3),
+    }
+
+
 def test_backtest_scores_the_estimates_with_enough_history_before_them(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -498,6 +569,11 @@ def test_backtest_scores_the_estimates_with_enough_history_before_them(
     report = eta_judge.backtest_report(items)
     assert report["tasks"] == len(late) and report["agent"]["n"] == report["sea"]["n"] == len(items)
     assert report["sea"]["mean_log_error"] < report["agent"]["mean_log_error"]
+    # The panel showed the first, the second and the fourth estimate of a task, asked for
+    # 300, 900 and 2100 s into it (the third and the fifth follow the one before them more
+    # closely than its pace), from the first answer, 301 s into the 3000, to the end: 45 minutes.
+    assert (report["panel"]["tasks"], report["panel"]["minutes"]) == (len(late), 45 * len(late))
+    assert 0.0 < report["panel"]["panel_error"] < 1.0
     assert eta_judge.main(["backtest", "--split", "all"]) == 0
     assert json.loads(capsys.readouterr().out) == report
     # What the judge scores is what the SEA itself makes of the agent's estimate then.
@@ -563,6 +639,7 @@ def test_scorecard_reports_scored_estimates_by_group(capsys: pytest.CaptureFixtu
     # The agent's most likely value is 0.4 of the real time left; the one shown is twice it.
     assert (card["agent"]["bias"], card["shown"]["bias"]) == (0.4, 0.8)
     assert card["shown"]["mean_log_error"] < card["agent"]["mean_log_error"]
+    assert (card["panel"]["tasks"], card["panel"]["minutes"]) == (n, 45 * n)
     assert list(card["by_stage"]) == ["0-33% of the run", "33-67% of the run", "67-100% of the run"]
     assert [*card["by_size"], *card["by_model"]] == ["00-10 min", "10-60 min", "model-a"]
     for name in ("by_stage", "by_size", "by_model", "by_day"):
@@ -579,7 +656,9 @@ def test_the_commands_report_a_history_without_a_scored_estimate(
     file = str(eta_observations.PREDICTOR_SCRIPT)
     assert eta_judge.main(["backtest", "--sea", file, "--split", "heldout"]) == 0
     none = {"n": 0}
-    assert json.loads(capsys.readouterr().out) == {"tasks": 0, "agent": none, "sea": none}
+    assert json.loads(capsys.readouterr().out) == {
+        "tasks": 0, "agent": none, "sea": none, "panel": {"tasks": 0},
+    }
     # A history without a scored estimate has no moment to ask at: no model is asked.
     assert eta_judge.main(["replay", "--sea", file, "--split", "dev", "--n", "40"]) == 0
     assert json.loads(capsys.readouterr().out) == {
@@ -771,7 +850,7 @@ def test_a_replay_interrupted_as_it_submits_its_runs_starts_none_of_those_queued
     log = tmp_path / "runs.log"
     ctrl_c = partial(_ctrl_c_as_the_fourth_run_is_submitted, itertools.count(1), log)
     with serve([finish_body(answer(AGENT))]) as (url, _):
-        source = (LOCAL_SEA + LOGGED_RUNS).format(url=url, more={}, log=str(log))
+        source = (LOCAL_SEA + LOGGED_RUNS).format(url=url, more={}, log=str(log), broken="")
         sea = write_sea(tmp_path, source)
         with Pause(ThreadPoolExecutor.submit.__code__, ctrl_c), pytest.raises(KeyboardInterrupt):
             eta_judge.replay(Path(sea), made, "all", 4, MODEL, 1)
@@ -779,6 +858,33 @@ def test_a_replay_interrupted_as_it_submits_its_runs_starts_none_of_those_queued
     entered = log.read_text("utf-8").splitlines()
     target = eta_observations.target_text(first["task_id"], first["asked_at"])
     assert len(entered) == 1 and target in entered[0], entered
+
+
+def test_a_replay_run_that_raises_stops_the_others_and_starts_none_queued(
+    tmp_path: Path,
+) -> None:
+    """Audit P154-2: of two runs at a time, the second raised while the first was under way.
+
+    The first went on to its 30 s end unstopped and the queued ones started, each paid for
+    and its answer dropped; the replay raised the failure only once the first was over.
+    """
+    synthetic_history()
+    made = eta_observations.predictions()
+    targets = [
+        eta_observations.target_text(one["task_id"], one["asked_at"])
+        for one in eta_judge.moments(made, "all", 4)
+    ]
+    log = tmp_path / "runs.log"
+    with serve([finish_body(answer(AGENT))]) as (url, _):
+        source = LOCAL_SEA + LOGGED_RUNS
+        sea = write_sea(tmp_path, source.format(url=url, more={}, log=str(log), broken=targets[1]))
+        started = time.monotonic()
+        with pytest.raises(SeaError, match="broken prompt"):
+            eta_judge.replay(Path(sea), made, "all", 4, MODEL, 2)
+        assert time.monotonic() - started < 20
+    entered = log.read_text("utf-8").splitlines()
+    assert len(entered) == 2, entered  # the two runs under way, none of those queued
+    assert all(any(target in line for line in entered) for target in targets[:2]), entered
 
 
 def test_context_as_of_a_past_instant_is_the_task_as_it_stood() -> None:

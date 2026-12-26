@@ -23,7 +23,8 @@ const assert = require('assert');
 const path = require('path');
 const {
   makePage: makeChatPage,
-  captureTimers,
+  recordTimers,
+  fireTimers,
   loadRemoteCss,
 } = require('./simplify2_harness');
 const {
@@ -31,31 +32,37 @@ const {
   makeSession,
   historyRows,
   freezeClock,
+  // The pages' clock stays at this instant, and the tests date their
+  // sessions from it (`win.Date.now()`): a label's age is then the
+  // fixture's, however long after it the page renders.
+  FROZEN_NOW_MS,
 } = require('./history_helpers');
 
 const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
-// The pages' clock stays at this instant, and the tests date their sessions
-// from it (`win.Date.now()`): a label's age is then the fixture's, however
-// long after it the page renders.
-const FROZEN_NOW_MS = 1_700_500_000_000;
 
 /**
- * Build a chat page under jsdom.  When *captureTimeouts* is set, every
- * `setTimeout` the page arms is also returned in `timeouts` as `{cb, ms}`
- * so a test can fire a long timer on demand instead of waiting for it.
+ * Build a chat page under jsdom.  When *recordSweeps* is set, every 30 s
+ * `setTimeout` the page arms (the launched-ago sweep) is recorded in
+ * `sweeps` (simplify2_harness.recordTimers) instead of scheduled, so a
+ * test fires it on demand instead of waiting for it.
  */
-function makePage(captureTimeouts) {
-  let timeouts;
-  const {win, posted} = makeChatPage({
+function makePage(recordSweeps) {
+  let sweeps;
+  const {win} = makeChatPage({
     beforeScripts(win) {
       loadRemoteCss(win);
       freezeClock(win, FROZEN_NOW_MS);
-      if (captureTimeouts) timeouts = captureTimers(win);
+      if (recordSweeps) sweeps = recordTimers(win, 30000);
     },
   });
-  return {win, posted, timeouts};
+  return {win, sweeps};
+}
+
+/** The recorded sweeps that are still due: neither cleared nor fired. */
+function liveSweeps(sweeps) {
+  return sweeps.filter(t => !t.cleared && !t.fired);
 }
 
 // ---------------------------------------------------------------------------
@@ -238,32 +245,32 @@ function testFutureClockSkew() {
 // ---------------------------------------------------------------------------
 
 function testPeriodicRefresh() {
-  const {win, timeouts} = makePage(true);
+  const {win, sweeps} = makePage(true);
   const now = win.Date.now();
   loadHistory(win, [
     makeSession({startTs: now - 45 * 1000}), // "just now" at render time
   ]);
   const ago = historyRows(win)[0].querySelector('.sidebar-item-launched');
   assert.strictEqual(ago.textContent, 'just now');
-  const sweeps = timeouts.filter(t => t.ms === 30000);
+  const armed = liveSweeps(sweeps);
   assert.strictEqual(
-    sweeps.length,
+    armed.length,
     1,
-    'rendering a label arms exactly one 30 s sweep',
+    'rendering a label arms exactly one live 30 s sweep',
   );
   // Age the label past the minute boundary by rewinding its stored
   // launch instant, then fire the armed sweep on demand instead of
   // waiting 30 s of wall-clock time for it.
   ago.dataset.launchTs = String(now - 120 * 1000);
-  sweeps[0].cb();
+  fireTimers(armed);
   assert.strictEqual(
     ago.textContent,
     '2 minutes ago',
     'the periodic sweep must refresh on-screen labels in place',
   );
   assert.strictEqual(
-    timeouts.filter(t => t.ms === 30000).length,
-    2,
+    liveSweeps(sweeps).length,
+    1,
     'the sweep re-arms itself while a label is still on screen',
   );
   win.close();

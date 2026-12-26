@@ -32,54 +32,61 @@ table of the handlers of its own frame (cpython gh-130279), so a Stop
 raised on the back-edge of a loop written inside the ``try`` would
 escape the ``except KeyboardInterrupt`` and kill the producer; raised
 in ``spin``, it reaches the producer at its covered call.
+
+The injections run in a child interpreter with its own KISS home: a
+writer they wedge cannot be drained, and every drain of the process (the
+tests' database reset, the exit hook) would wait for it for good.  A
+failing child reports and leaves without draining; a hung one is ended
+with its stacks.
 """
 
 from __future__ import annotations
 
+import faulthandler
 import gc
 import json
+import os
 import random
+import subprocess
+import sys
 import threading
 import time
-from collections.abc import Iterator
+import traceback
 from pathlib import Path
-
-import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.server.task_runner import inject_keyboard_interrupt
-from kiss.tests.persistence_helpers import close_db, queued_events
+from kiss.tests.persistence_helpers import queued_events
 
 _INJECTIONS = 250
 
 
-@pytest.fixture
-def no_cyclic_gc() -> Iterator[None]:
-    """Run the test with the cyclic collector off (collected once up front)."""
+def test_injected_stops_inside_queue_chat_event_never_wedge_the_writer(tmp_path: Path) -> None:
+    """Hundreds of real Stops landing inside ``_queue_chat_event`` leave the
+    writer alive, the condition free, and every returned event persisted."""
+    proc = subprocess.run(
+        [sys.executable, "-c", f"import {__name__} as m; m.run_injections()"],
+        env={**os.environ, "KISS_HOME": str(tmp_path)},
+        capture_output=True, text=True, timeout=300, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-5000:]
+
+
+def run_injections() -> None:
+    """Child-process body of the test above; exits at once, undrained, on a failure."""
+    faulthandler.dump_traceback_later(240, exit=True)
     gc.collect()
     gc.disable()
     try:
-        yield
-    finally:
-        gc.enable()
+        _inject_stops()
+    except BaseException:
+        traceback.print_exc()
+        sys.stderr.flush()
+        os._exit(1)
 
 
-@pytest.fixture
-def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """Point persistence at a fresh database under *tmp_path*."""
-    monkeypatch.setattr(th, "_KISS_DIR", tmp_path)
-    monkeypatch.setattr(th, "_DB_PATH", tmp_path / "history.db")
-    close_db()
-    yield tmp_path
-    close_db()
-
-
-@pytest.mark.usefixtures("no_cyclic_gc")
-def test_injected_stops_inside_queue_chat_event_never_wedge_the_writer(
-    isolated_db: Path,
-) -> None:
-    """Hundreds of real Stops landing inside ``_queue_chat_event`` leave the
-    writer alive, the condition free, and every returned event persisted."""
+def _inject_stops() -> None:
+    """Inject the Stops into a flat-out producer and check the three invariants."""
     task_id, _chat = th._add_task("stop inside _queue_chat_event")
     event = json.dumps({"type": "text", "text": "x"})
     th._queue_chat_event(event, task_id)
@@ -138,8 +145,12 @@ def test_injected_stops_inside_queue_chat_event_never_wedge_the_writer(
             break
         # Let the writer catch up while the producer is parked (the flat-out
         # producer starves it of the GIL), so the final flush stays short.
-        while th._pending_count() > 5000:
+        drained = time.monotonic() + 30
+        while th._pending_count() > 5000 and time.monotonic() < drained:
             time.sleep(0.005)
+        if (pending := th._pending_count()) > 5000:
+            problems.append(f"injection {n}: the writer never drained {pending} events")
+            break
         paused.clear()
         resume.set()
     stop.set()

@@ -81,6 +81,7 @@ from kiss.tests.agents.sorcar.local_model_server import (
     serve,
     text_body,
 )
+from kiss.tests.conftest import wait_for
 from kiss.tests.core.models.openai_sse_harness import (
     Reply,
     Request,
@@ -148,17 +149,31 @@ FAILED_PING = json.dumps(
     {**json.loads(WARM_PING), "status": "failed", "error": UPSTREAM_FAILED}
 ).encode()
 
-# How long ``slow_tool`` runs.
-_SLOW_TOOL_SECONDS = 1.0
+
+class _SlowTool:
+    """How the running ``slow_tool`` call ends; :func:`_run_agent` sets it for each run.
+
+    The call waits for ``pings`` keep-alive pings to reach the server (each
+    note on ``arrived``, at most 30 s apiece), then runs ``quiet`` seconds
+    more, the window in which a test that claims no (further) ping comes
+    would see one.
+    """
+
+    pings = 0
+    quiet = 0.0
+    arrived = threading.Semaphore(0)
 
 
 def slow_tool(timeout_seconds: int) -> str:
-    """Sleep for ``_SLOW_TOOL_SECONDS`` (standing in for a long build) and report it.
+    """Run until the pings :class:`_SlowTool` names came, standing in for a long build.
 
     Args:
         timeout_seconds: Declared timeout; only its size matters to the keep-alive.
     """
-    time.sleep(_SLOW_TOOL_SECONDS)
+    for _ in range(_SlowTool.pings):
+        if not _SlowTool.arrived.acquire(timeout=30):
+            break
+    time.sleep(_SlowTool.quiet)
     return f"slept with timeout {timeout_seconds}"
 
 
@@ -442,9 +457,7 @@ def test_every_lever_off_sends_the_request_of_before(
             id="Bedrock's adapter behind a gateway",
         ),
         pytest.param(CUSTOM, GPT, _request_of_before(GPT), id="bare GPT name"),
-        pytest.param(
-            LOOKALIKE, GPT, _request_of_before(GPT), id="a path that names OpenAI's host"
-        ),
+        pytest.param(LOOKALIKE, GPT, _request_of_before(GPT), id="a path that names OpenAI's host"),
     ],
 )
 def test_a_custom_gateway_gets_the_request_of_before(
@@ -766,8 +779,19 @@ def _slow_step(call_id: str = "call_1") -> bytes:
     )
 
 
+class _NotedPings(list[dict[str, Any]]):
+    """The pings a :class:`PingAnsweringHandler` records, each noted to ``slow_tool``."""
+
+    def append(self, ping: dict[str, Any]) -> None:
+        """Record *ping* and let the running ``slow_tool`` count it."""
+        super().append(ping)
+        _SlowTool.arrived.release()
+
+
 def _ping_handler(ping_body: bytes) -> type[PingAnsweringHandler]:
-    return type("Handler", (PingAnsweringHandler,), {"pings": [], "ping_body": ping_body})
+    return type(
+        "Handler", (PingAnsweringHandler,), {"pings": _NotedPings(), "ping_body": ping_body}
+    )
 
 
 def _run_agent(
@@ -775,12 +799,18 @@ def _run_agent(
     route: str = OPENROUTER,
     model_name: str = CLAUDE,
     printer: JsonPrinter | None = None,
+    *,
+    pings: int = 0,
+    quiet: float = 0.0,
     **config: Any,
 ) -> KISSAgent:
     """Run a real agent that calls ``slow_tool`` and finishes, sending its requests to *route*.
 
-    With a *printer* its steps are streamed, as those of every task with a client are.
+    Each ``slow_tool`` call waits for *pings* pings, then runs *quiet* seconds
+    more (see :class:`_SlowTool`).  With a *printer* its steps are streamed,
+    as those of every task with a client are.
     """
+    _SlowTool.pings, _SlowTool.quiet, _SlowTool.arrived = pings, quiet, threading.Semaphore(0)
     agent = KISSAgent("cache-levers")
     result = agent.run(
         model_name=model_name,
@@ -797,15 +827,27 @@ def _run_agent(
     return agent
 
 
+# Three ping intervals of 0.2 s: the window in which a ping that should not come would.
+_QUIET_SECONDS = 0.6
+
+
 def _run_with_pings(
-    monkeypatch: pytest.MonkeyPatch, ping_body: bytes, script: list[bytes] | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    ping_body: bytes,
+    script: list[bytes] | None = None,
+    *,
+    pings: int,
+    quiet: float = 0.0,
 ) -> tuple[KISSAgent, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run the agent with a 0.2 s ping interval; return it, the step requests and the pings."""
+    """Run the agent with a 0.2 s ping interval; return it, the step requests and the pings.
+
+    Each tool call waits for *pings* pings, then runs *quiet* seconds more.
+    """
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.2)
     script = script or [_slow_step(), FINISH_STEP]
     handler = _ping_handler(ping_body)
     with _serve(script, handler) as requests:
-        agent = _run_agent(len(script))
+        agent = _run_agent(len(script), pings=pings, quiet=quiet)
     return agent, requests, handler.pings
 
 
@@ -814,9 +856,9 @@ def test_a_ping_is_the_last_request_capped_at_one_output_token(
     monkeypatch: pytest.MonkeyPatch, prefix: bool
 ) -> None:
     _set_levers(monkeypatch, prefix=prefix)
-    agent, steps, pings = _run_with_pings(monkeypatch, WARM_PING)
+    agent, steps, pings = _run_with_pings(monkeypatch, WARM_PING, pings=2)
     assert len(steps) == 2
-    # A 1 s tool with a 0.2 s interval gets about four pings.
+    # The tool ran until its second ping came.
     assert len(pings) >= 2
     for ping in pings:
         assert ping == {**steps[0], "max_output_tokens": 1}
@@ -850,7 +892,9 @@ def test_a_ping_that_found_the_cache_cold_ends_the_pings_of_its_tool_call(
     monkeypatch: pytest.MonkeyPatch, ping_body: bytes, ping_cost: float
 ) -> None:
     script = [_slow_step(), _slow_step(), FINISH_STEP]
-    agent, steps, pings = _run_with_pings(monkeypatch, ping_body, script)
+    agent, steps, pings = _run_with_pings(
+        monkeypatch, ping_body, script, pings=1, quiet=_QUIET_SECONDS
+    )
     # One ping for each of the two tool calls, each the request of its own step.
     assert [ping["input"] for ping in pings] == [steps[0]["input"], steps[1]["input"]]
     _set_levers(monkeypatch, pings=False)
@@ -887,7 +931,7 @@ def test_no_ping_is_sent(
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.2)
     handler = _ping_handler(WARM_PING)
     with _serve([_slow_step(), FINISH_STEP], handler) as requests:
-        _run_agent(2, route, model_name, **config)
+        _run_agent(2, route, model_name, quiet=1.0, **config)
     assert len(requests) == 2 and handler.pings == []
 
 
@@ -1173,6 +1217,7 @@ class _StepsAndPings:
     def __call__(self, request: Request) -> Reply:
         if request.body.get("max_output_tokens") == 1:
             self.pings.append(time.monotonic())
+            _SlowTool.arrived.release()
             return self.ping_reply
         self.steps.append(time.monotonic())
         step = self.script[len(self.steps) - 1]
@@ -1190,14 +1235,15 @@ def test_a_ping_that_hangs_is_given_up_before_the_next_step_is_sent(
     responder = _StepsAndPings([_slow_step("call_0"), FINISH_STEP], hanging)
     with ScriptedOpenAIServer(responder) as server, _routed_to(server.base_url):
         try:
-            agent = _run_agent(2)
+            agent = _run_agent(2, pings=1)
         finally:
             gate.set()
     assert len(responder.pings) == 1 and len(responder.steps) == 2
-    # The 1 s tool was over 0.7 s before the ping was given up, 1.5 s after
-    # it was started.  The keep-alive's warning marks that moment on the wall
-    # clock (the server notes an arrival on the monotonic one): the next step
-    # arrived after it, however long the ping took to reach the server.
+    # The tool was over as the ping reached the server, before the ping was
+    # given up 1.5 s after it was started.  The keep-alive's warning marks
+    # that moment on the wall clock (the server notes an arrival on the
+    # monotonic one): the next step arrived after it, however long the ping
+    # took to reach the server.
     [given_up] = [r.created for r in caplog.records if "ping given up after" in r.getMessage()]
     assert responder.steps[1] + (time.time() - time.monotonic()) >= given_up
     # The ping returned no usage: the two steps are all that was billed.
@@ -1238,25 +1284,32 @@ def test_a_ping_given_up_raises_a_timeout_and_the_adapter_goes_on(
     ping: dict[str, Any] = {}
     side: dict[str, Any] = {}
     if given_up_by == "deadline":
-        monkeypatch.setattr(responses_adapter, "_PING_TIMEOUT_SECONDS", 0.5)
+        # Long enough for the ping to reach the server first on a loaded machine.
+        monkeypatch.setattr(responses_adapter, "_PING_TIMEOUT_SECONDS", 3.0)
     responder = _StepsAndPings([echo_step, held, OK_REPLY], hanging)
     with ScriptedOpenAIServer(responder) as server, _routed_to(server.base_url):
         adapter = _build(OPENROUTER, CLAUDE, TWO_PART_PROMPT)
         _tool_round_trip(adapter)
         client = adapter.client
         asker = threading.Thread(target=_ask_on, args=(client, side))
-        asker.start()
-        arrived_by = time.monotonic() + 20
-        while len(responder.steps) < 2 and time.monotonic() < arrived_by:
-            time.sleep(0.01)
         pinger = threading.Thread(target=_ping_carrying_stop, args=(adapter, stop, ping))
-        pinger.start()
-        if given_up_by == "stop":
-            threading.Timer(0.3, stop.set).start()
-        pinger.join(20)
-        ping_gate.set()
-        side_gate.set()
-        asker.join(20)
+        try:
+            asker.start()
+            assert wait_for(lambda: len(responder.steps) >= 2), "the side request never came"
+            pinger.start()
+            # Both requests are open on the server when the ping is given up.
+            assert wait_for(lambda: len(responder.pings) >= 1), "the ping never came"
+            if given_up_by == "stop":
+                stop.set()
+            pinger.join(20)
+        finally:
+            stop.set()
+            ping_gate.set()
+            side_gate.set()
+            for worker in (pinger, asker):
+                if worker.ident is not None:
+                    worker.join(20)
+        assert not pinger.is_alive() and not asker.is_alive()
         # Not the connection error of the teardown, and with a Stop far
         # sooner than the 30 s a ping is given.
         assert isinstance(ping.get("error"), TimeoutError), ping
@@ -1278,7 +1331,7 @@ def test_a_ping_the_gateway_rejects_ends_the_pings_and_not_the_task(
     overloaded = Reply(status=500, json_body={"error": {"message": "overloaded"}})
     responder = _StepsAndPings([_slow_step("call_0"), FINISH_STEP], overloaded)
     with ScriptedOpenAIServer(responder) as server, _routed_to(server.base_url):
-        agent = _run_agent(2)
+        agent = _run_agent(2, pings=1, quiet=_QUIET_SECONDS)
     assert len(responder.pings) == 1 and len(responder.steps) == 2
     assert agent.total_tokens_used == 20_050 + 21_020
 
@@ -1296,7 +1349,9 @@ def test_a_ping_answered_as_failed_is_billed_and_keeps_nothing_warm(
     """The reply reports 19,900 tokens read and a failure: nothing says the cache holds them."""
     ping_body = json.dumps({**json.loads(WARM_PING), **failure}).encode()
     with caplog.at_level(logging.INFO, logger="kiss.core.kiss_agent"):
-        agent, _steps, pings = _run_with_pings(monkeypatch, ping_body)
+        agent, _steps, pings = _run_with_pings(
+            monkeypatch, ping_body, pings=1, quiet=_QUIET_SECONDS
+        )
     # It ends the pings of its tool call, as one the gateway rejects does.
     assert len(pings) == 1 and "kept warm" not in caplog.text
     # What it read was billed all the same: its 20,001 tokens beside the two steps'.
@@ -1321,7 +1376,7 @@ def test_the_pings_of_a_streamed_step_are_recorded_as_pings_and_leave_its_footer
     ]
     responder = _StepsAndPings(steps, _stream_of(("response.incomplete", WARM_PING)))
     with ScriptedOpenAIServer(responder) as server, _routed_to(server.base_url):
-        _run_agent(2, printer=printer)
+        _run_agent(2, printer=printer, pings=2)
         bodies = [request.body for request in server.requests]
     assert len(responder.pings) >= 2 and all(body["stream"] for body in bodies)
     calls = [event for event in printer.stop_recording() if event["type"] == "llm_call"]

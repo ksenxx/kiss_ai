@@ -42,6 +42,7 @@ const {
   typeAndEnter,
   submits,
   settle,
+  watchNextRead,
   failDecode,
   chipPending,
   removeChip,
@@ -526,28 +527,6 @@ async function waitingSendKeepsItsRoute() {
     assert.deepStrictEqual(sent(page), [['local send', '/work/one']]);
     win.close();
   }
-}
-
-/**
- * Watch the next FileReader the page builds.  The page's only reader is
- * the one blobToBase64 opens for a pasted file, once isHeifFile has
- * looked at its header, so the first one built after a paste is that
- * file's.  Returns a predicate that turns true at the reader's
- * `loadend`: the read is observed, not waited out, so a check does not
- * depend on how long the FileReader takes.
- */
-function watchNextRead(win) {
-  const RealFileReader = win.FileReader;
-  let read = false;
-  win.FileReader = function () {
-    win.FileReader = RealFileReader;
-    const reader = new RealFileReader();
-    reader.addEventListener('loadend', () => {
-      read = true;
-    });
-    return reader;
-  };
-  return () => read;
 }
 
 async function main() {

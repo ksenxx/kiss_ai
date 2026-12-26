@@ -32,7 +32,7 @@
 //   how loud, and a button that plays it) and "Notifications" show the
 //   project's own choices, else this browser's, which they follow; Save
 //   stores what differs from the browser;
-// * the project drop-down of the bottom strip puts a chat in a project,
+// * the project drop-down of the top strip puts a chat in a project,
 //   and a chat in a project runs in the project's default working
 //   directory, whatever folder was picked for it in the strip.
 //
@@ -61,7 +61,14 @@ const {
   flushMicrotasks,
 } = require('./simplify2_harness');
 const {makeRunner, all, key} = require('./ui_antipattern_harness');
-const {currentDir, pick: pickWorkDir, CHOOSE} = require('./workdir_helpers');
+const {
+  currentDir,
+  pick: pickWorkDir,
+  CHOOSE,
+  workDirChecks,
+  answerWorkDirCheck,
+  submitPrompt: submit,
+} = require('./workdir_helpers');
 const {MACHINES} = require('./settings_helpers');
 const {installAudio} = require('./speech_helpers');
 const {
@@ -755,9 +762,10 @@ test('a project\u2019s panel: the pin is stored at once, unsaved edits outlive a
 
 /**
  * A project's panel with `p1` in it, and what its saves do: `saved()`
- * the project of the last save sent, `refuse()` the daemon's refusal
- * of it, `answered()` the daemon's answer to it, `accept(stored)` that
- * answer followed by its list, `p1` as *stored*.
+ * the project of the last save sent, `changed()` what that save says
+ * it changes, `refuse()` the daemon's refusal of it, `answered()` the
+ * daemon's answer to it, `accept(stored)` that answer followed by its
+ * list, `p1` as *stored*.
  */
 function savingPanel() {
   const {win, posted} = openPage();
@@ -782,11 +790,13 @@ function savingPanel() {
     accept,
     refuse: () => answer('projectError'),
     saved: () => plain(sent().project),
+    changed: () => plain(sent().changed),
+    saves: () => ofType(posted, 'saveProject'),
   };
 }
 
 test('a save sends the name and the description as the daemon last sent them unless the user edited them: the box of a form with unsaved edits is not repainted, and its old text undid another page\u2019s rename', () => {
-  const {win, panel, first, list, accept, saved} = savingPanel();
+  const {win, panel, first, list, accept, saved, saves} = savingPanel();
   const texts = () => [saved().name, saved().description];
 
   // A description typed, then another page's rename.
@@ -807,7 +817,15 @@ test('a save sends the name and the description as the daemon last sent them unl
   assert.deepStrictEqual(texts(), ['Paper v3', 'theirs']);
   // A second Save before the first is answered sends the typed name
   // again, not the one of the list that does not have it yet.
+  const before = saves();
   press(win, panel, 'project-save');
+  const after = saves();
+  assert.strictEqual(after.length, before.length + 1, 'the second Save is sent');
+  assert.notStrictEqual(
+    after[after.length - 1].requestId,
+    before[before.length - 1].requestId,
+    'under a request id of its own',
+  );
   assert.deepStrictEqual(texts(), ['Paper v3', 'theirs']);
   const third = Object.assign({}, theirs, {name: 'Paper v3'});
   accept(third);
@@ -980,6 +998,96 @@ test('between the daemon\u2019s answer to a save and the list that has it, the p
     settings: {api_keys: {}, max_budget: 44},
     id: 'p1',
   });
+});
+
+test('the save of a project names what it changes, for the daemon to keep the rest as it has it stored: what the user left alone is sent as the page has it, which another page\u2019s save has made old; a save names what the saves before it changed as well, until the daemon confirms one', () => {
+  const page = savingPanel();
+  const {win, panel, first, list, answered, accept, refuse, saved, changed} = page;
+  const budget = value => fill(win, panel, '.project-max-budget', value);
+  const save = () => press(win, panel, 'project-save');
+  const keyBox = name => 'input[data-key="' + name + '_API_KEY"]';
+
+  // Another page renamed the project and the list that says so is on
+  // its way: the budget set here goes with the old name, not named.
+  budget('9');
+  save();
+  const request = page.saves().pop();
+  assert.deepStrictEqual(plain(request), {
+    type: 'saveProject',
+    project: {
+      name: 'Paper',
+      description: '',
+      settings: {max_budget: 9, api_keys: {}},
+      id: 'p1',
+    },
+    requestId: request.requestId,
+    changed: ['settings.max_budget'],
+  });
+  const theirs = Object.assign({}, first, {name: 'Theirs'});
+  list(theirs);
+  accept(Object.assign({}, theirs, {settings: {max_budget: 9}}));
+  assert.strictEqual(panel.querySelector('.project-name').value, 'Theirs');
+
+  // Each kind of change: a text, a setting dropped, one set, a key.  A
+  // key box emptied changes nothing in a project that has no such key.
+  fill(win, panel, '.project-name', ' Mine ');
+  fill(win, panel, '.project-description', 'typed');
+  budget('');
+  setBox(win, panel, 'use_memory', true);
+  fill(win, panel, keyBox('GEMINI'), ' g-proj ');
+  fill(win, panel, keyBox('ANTHROPIC'), '');
+  save();
+  assert.deepStrictEqual(changed(), [
+    'name',
+    'description',
+    'settings.max_budget',
+    'settings.use_memory',
+    'api_keys.GEMINI_API_KEY',
+  ]);
+  const settings = {use_memory: true, api_keys: {GEMINI_API_KEY: 'g-proj'}};
+  const mine = project('p1', 'Mine', {description: 'typed', settings});
+  accept(mine);
+  // A text typed as it is names nothing; a key the project has, emptied, does.
+  fill(win, panel, '.project-name', 'Mine');
+  save();
+  assert.deepStrictEqual(changed(), []);
+  answered();
+  fill(win, panel, keyBox('GEMINI'), '');
+  save();
+  assert.deepStrictEqual(changed(), ['api_keys.GEMINI_API_KEY']);
+  accept(Object.assign({}, mine, {settings: {use_memory: true}}));
+
+  // A field set back to what the panel\u2019s project has while its save is
+  // out is named still (the daemon has the other value once it took
+  // that save), and so is what a save changed that the daemon refused,
+  // the connection dropped under, or Cancel let go of.
+  budget('12');
+  save();
+  budget('');
+  save();
+  assert.deepStrictEqual(
+    [saved().settings, changed()],
+    [{use_memory: true, api_keys: {}}, ['settings.max_budget']],
+  );
+  refuse();
+  fill(win, panel, '.project-description', 'again');
+  save();
+  assert.deepStrictEqual(changed(), ['settings.max_budget', 'description']);
+  send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+  send(win, {type: 'daemonStatus', connected: true});
+  save();
+  press(win, panel, 'project-cancel');
+  fill(win, panel, '.project-name', 'Ours');
+  save();
+  assert.deepStrictEqual(
+    [saved().description, changed()],
+    ['typed', ['settings.max_budget', 'description', 'name']],
+  );
+  // The daemon\u2019s answer: the panel\u2019s project is as that save sent it.
+  answered();
+  fill(win, panel, '.project-description', 'last');
+  save();
+  assert.deepStrictEqual(changed(), ['description']);
 });
 
 test('a new project\u2019s form is locked while its create is on its way: a second Save sends nothing and no field takes an edit, Cancel stays; a refusal opens it for another try, and so do an older daemon\u2019s \u201cunknown command\u201d and a dropped connection', () => {
@@ -1249,10 +1357,12 @@ function soundRow(row) {
   ];
 }
 
-/** Tick or untick the box `id` of the Settings sheet, as the user does. */
-function setSheetBox(win, id, on) {
-  byId(win, id).checked = on;
-  byId(win, id).dispatchEvent(new win.Event('change', {bubbles: true}));
+/** Untick the ticked box `id` of the Settings sheet, as the user does. */
+function untickSheetBox(win, id) {
+  const box = byId(win, id);
+  assert.ok(box.checked, id + ' starts ticked');
+  click(win, box);
+  assert.ok(!box.checked, id + ' is unticked');
 }
 
 /** Press Save in the panel of project `id`; the settings it sends. */
@@ -1261,7 +1371,12 @@ function savedSettings(page, host, id) {
   return plain(lastMsg(page.posted, 'saveProject').project.settings);
 }
 
-test('a panel\u2019s "Sounds" and "Notifications" fold like the groups of the keys; "Sounds" shows for each chat sound the project\u2019s own choice (whether it plays, which sound) and the project\u2019s volume, else this browser\u2019s; a project saved with the one box there was shows that choice in both boxes; Save stores what differs from the browser', () => {
+/** What the last save sent says it changes, by name. */
+function savedChanges(page) {
+  return plain(lastMsg(page.posted, 'saveProject').changed).sort();
+}
+
+test('a panel\u2019s "Sounds" and "Notifications" fold like the groups of the keys; "Sounds" shows for each chat sound the project\u2019s own choice (whether it plays, which sound) and the project\u2019s volume, else this browser\u2019s; a project saved with the one box there was shows that choice in both boxes; Save stores what differs from the browser, and names as changed what the user set, not what the page leaves out or renames on its own', () => {
   const page = openSoundPage();
   const {win} = page;
   send(win, {
@@ -1355,6 +1470,9 @@ test('a panel\u2019s "Sounds" and "Notifications" fold like the groups of the ke
     finish_sound: false,
     api_keys: {},
   });
+  // The user changed the description, and that is all the save names:
+  // the daemon keeps the one box, which reads as the two sent.
+  assert.deepStrictEqual(savedChanges(page), ['description']);
   // One given the sounds with the one box, and one sound taken from
   // it now: that is all it differs in from this browser.
   setBox(win, panelOf(host, 'old-loud'), 'send_sound', false);
@@ -1362,10 +1480,12 @@ test('a panel\u2019s "Sounds" and "Notifications" fold like the groups of the ke
     send_sound: false,
     api_keys: {},
   });
+  assert.deepStrictEqual(savedChanges(page), ['settings.send_sound']);
   assert.deepStrictEqual(savedSettings(page, host, 'old-mixed'), {
     finish_sound: false,
     api_keys: {},
   });
+  assert.deepStrictEqual(savedChanges(page), []);
   // A sound picked and a volume set are the project's own; the text
   // beside the slider follows it as it moves.
   pickOption(win, soundList(plainPanel, 'finish_sound'), 'bell');
@@ -1376,6 +1496,8 @@ test('a panel\u2019s "Sounds" and "Notifications" fold like the groups of the ke
     sound_volume: 55,
     api_keys: {},
   });
+  const listAndVolume = ['settings.finish_sound_choice', 'settings.sound_volume'];
+  assert.deepStrictEqual(savedChanges(page), listAndVolume);
   // Set to what this browser plays anyway, a choice is the project's
   // no more: Save leaves it out, as it does the box that says what the
   // browser's does.
@@ -1387,12 +1509,17 @@ test('a panel\u2019s "Sounds" and "Notifications" fold like the groups of the ke
     finish_sound: false,
     api_keys: {},
   });
+  // The box left out was not touched, so the save does not name it:
+  // what another page saved for it since stays (the list that says so
+  // may still be on its way).
+  assert.deepStrictEqual(savedChanges(page), listAndVolume);
   // A sound this page has not got is kept for the pages that have it.
   fill(win, panelOf(host, 'newer'), '.project-description', 'Kept');
   assert.deepStrictEqual(savedSettings(page, host, 'newer'), {
     finish_sound_choice: 'gong',
     api_keys: {},
   });
+  assert.deepStrictEqual(savedChanges(page), ['description']);
 });
 
 test('the button of a row of "Sounds" plays the sound the row lists as loud as the panel\u2019s slider says; a panel follows the sounds of this browser as they change, in the Settings sheet or in another page; a page that plays no sounds lists none', () => {
@@ -1429,7 +1556,7 @@ test('the button of a row of "Sounds" plays the sound the row lists as loud as t
   // A box, a list and the slider of the Settings sheet's "Sounds": a
   // panel shows them at once for what its project has no say on.
   assert.deepStrictEqual(soundsShown(follower), [true, 'classic', true, 'classic', '100 100%']);
-  setSheetBox(win, 'cfg-send-sound', false);
+  untickSheetBox(win, 'cfg-send-sound');
   pickOption(win, byId(win, 'cfg-finish-sound-choice'), 'chime');
   byId(win, 'cfg-sounds-volume').value = '30';
   byId(win, 'cfg-sounds-volume').dispatchEvent(new win.Event('input', {bubbles: true}));
@@ -1441,8 +1568,19 @@ test('the button of a row of "Sounds" plays the sound the row lists as loud as t
   );
   // Another page of the browser mutes "Chat finished".
   win.localStorage.setItem('kissFinishSound', 'off');
-  win.dispatchEvent(new win.StorageEvent('storage', {key: 'kissFinishSound'}));
+  win.dispatchEvent(
+    new win.StorageEvent('storage', {key: 'kissFinishSound', storageArea: win.localStorage}),
+  );
   assert.deepStrictEqual(soundsShown(follower), [false, 'classic', false, 'chime', '30 30%']);
+  // A key of another page's that is no sound's paints nothing: the
+  // question of a panel's Delete stays open.
+  press(win, plainPanel, 'project-delete');
+  win.localStorage.setItem('kissCompactMode', 'off');
+  win.dispatchEvent(
+    new win.StorageEvent('storage', {key: 'kissCompactMode', storageArea: win.localStorage}),
+  );
+  assert.ok(!plainPanel.querySelector('.project-confirm').hidden, 'BUG - the question went');
+  press(win, plainPanel, 'project-delete-no');
   // A project that asks for the muted sound keeps that choice alone.
   setBox(win, follower, 'send_sound', true);
   assert.deepStrictEqual(savedSettings(page, host, 'follower'), {
@@ -1453,7 +1591,12 @@ test('the button of a row of "Sounds" plays the sound the row lists as loud as t
   // A browser that muted the one box there was shows both unticked.
   const muted = openSoundPage();
   muted.win.localStorage.setItem('kissVictorySound', 'off');
-  muted.win.dispatchEvent(new muted.win.StorageEvent('storage', {key: 'kissVictorySound'}));
+  muted.win.dispatchEvent(
+    new muted.win.StorageEvent('storage', {
+      key: 'kissVictorySound',
+      storageArea: muted.win.localStorage,
+    }),
+  );
   const mutedHost = openProjects(muted.win);
   click(muted.win, mutedHost.querySelector('.projects-new-btn'));
   assert.deepStrictEqual(soundsShown(newPanel(mutedHost)), [
@@ -1561,10 +1704,19 @@ test('a panel\u2019s "Notifications" shows for each box the project\u2019s own c
   // A box of the Settings sheet's "Notifications" unticked, here or in
   // another page of the browser: a panel shows it at once for what
   // its project has no say on.
-  setSheetBox(win, 'cfg-notify-question', false);
+  untickSheetBox(win, 'cfg-notify-question');
   assert.deepStrictEqual(notices('follower'), [true, false, false]);
   win.localStorage.setItem('kissNotifyFinished', 'off');
-  win.dispatchEvent(new win.StorageEvent('storage', {key: 'kissNotifyFinished'}));
+  win.dispatchEvent(
+    new win.StorageEvent('storage', {key: 'kissNotifyFinished', storageArea: win.localStorage}),
+  );
+  assert.deepStrictEqual(notices('follower'), [false, false, false]);
+  // A change of the page's session storage, which no other page
+  // shares, is no change of the boxes (P261-5).
+  win.localStorage.setItem('kissNotifyFinished', 'on');
+  win.dispatchEvent(
+    new win.StorageEvent('storage', {key: 'kissNotifyFinished', storageArea: win.sessionStorage}),
+  );
   assert.deepStrictEqual(notices('follower'), [false, false, false]);
 });
 
@@ -1944,9 +2096,37 @@ test('the folder dialog open in a panel is no part of the panel\u2019s form: a p
   fill(win, panel, '.project-name', 'Site');
   pickIn(win, folderButton(panel), CHOOSE_ROW);
   assert.ok(!dialog.hidden && panel.contains(dialog));
+  // A Save pressed while a folder typed and selected is being checked
+  // waits for it: the project is not created without that folder.
+  const before = posted.length;
+  typeInto(win, pathBox, '/work/site');
+  click(win, dialog.querySelector('.folder-picker-select'));
   press(win, panel, 'project-save');
+  assert.deepStrictEqual(ofType(posted.slice(before), 'saveProject'), []);
+  assert.match(panel.querySelector('.project-error').textContent, /being checked/);
+  // The connection drops and comes back meanwhile: the folder is asked
+  // for again, still awaited.
+  const asked = dialogListing(posted).token;
+  send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+  send(win, {type: 'daemonStatus', connected: true});
+  assert.notStrictEqual(dialogListing(posted).token, asked);
+  press(win, panel, 'project-save');
+  assert.deepStrictEqual(ofType(posted.slice(before), 'saveProject'), []);
+  send(win, {type: 'dirListing', token: dialogListing(posted).token, path: '/work/site', entries: []});
+  assert.deepStrictEqual([shown(folderButton(panel)), dialog.hidden], ['/work/site', true]);
+  pickIn(win, folderButton(panel), CHOOSE_ROW);
+  press(win, panel, 'project-save');
+  assert.strictEqual(lastMsg(posted, 'saveProject').project.settings.default_work_dir, '/work/site');
   assert.ok(panel.querySelector('.project-name').disabled, 'the form is locked');
   assert.strictEqual(dialog.querySelectorAll(':disabled').length, 0);
+  // A folder selected meanwhile does not slip into the locked form:
+  // the dialog stays open and says why, also when the folder was typed
+  // and its listing comes after the lock.
+  typeInto(win, pathBox, '/work/new');
+  click(win, dialog.querySelector('.folder-picker-select'));
+  send(win, {type: 'dirListing', token: dialogListing(posted).token, path: '/work/new', entries: []});
+  assert.deepStrictEqual([shown(folderButton(panel)), dialog.hidden], ['/work/site', false]);
+  assert.match(dialog.querySelector('.folder-picker-note').textContent, /being saved/);
   // The answer closes the page, and the dialog with it; the strip's
   // folder drop-down then opens it at the top of the chat, in use.
   const save = lastMsg(posted, 'saveProject');
@@ -1958,26 +2138,6 @@ test('the folder dialog open in a panel is no part of the panel\u2019s form: a p
     [false, 'chat-panels', 0],
   );
 });
-
-/** The folders the page asked the daemon to check before taking them. */
-function workDirChecks(posted) {
-  return ofType(posted, 'listDir').filter(m =>
-    String(m.token).startsWith('workdir:'),
-  );
-}
-
-/** Answer the page's last working-directory check: the folder exists. */
-function confirmWorkDir(win, posted) {
-  const check = workDirChecks(posted).pop();
-  send(win, {type: 'dirListing', token: check.token, path: check.path, entries: []});
-}
-
-/** Send `prompt` from the input box. */
-function submit(win, posted, prompt) {
-  typeInto(win, byId(win, 'task-input'), prompt);
-  click(win, byId(win, 'send-btn'));
-  return lastMsg(posted, 'submit');
-}
 
 test('the strip\u2019s project drop-down puts the chat in a project; the chat then runs in the project\u2019s default folder, on which the strip\u2019s folder drop-down is locked: a folder picked there has no say', () => {
   // No page script: the sidebar's row opens nothing, the rest works.
@@ -2017,7 +2177,7 @@ test('the strip\u2019s project drop-down puts the chat in a project; the chat th
   assert.strictEqual(budget.textContent, '$25.00');
   // In no project the chat runs in the folder picked in the strip.
   pickWorkDir(win, '/work/other');
-  confirmWorkDir(win, posted);
+  answerWorkDirCheck(win, posted, '/work/other');
   assert.strictEqual(lastMsg(posted, 'pickWorkDir').workDir, '/work/other');
   assert.strictEqual(currentDir(win), '/work/other');
   assert.ok(!folders.disabled);
@@ -2059,15 +2219,18 @@ test('the strip\u2019s project drop-down puts the chat in a project; the chat th
   // chat runs in the new project's folder (Site has none: the default
   // folder of the Settings sheet).
   pickOption(win, select, 'p2');
-  assert.deepStrictEqual(plain(lastMsg(posted, 'setChatProject')), {
+  const move = plain(lastMsg(posted, 'setChatProject'));
+  assert.deepStrictEqual(move, {
     type: 'setChatProject',
     chatId: 'c9',
     projectId: 'p2',
+    moveId: move.moveId,
   });
+  assert.ok(move.moveId, 'the move is named, for its answer to echo');
   assert.strictEqual(select.value, 'p2');
   locked('/work/ws');
   assert.strictEqual(budget.textContent, '$25.00', 'Site has no budget of its own');
-  send(win, {type: 'chatProject', chatId: 'c9', projectId: 'p2'});
+  send(win, {type: 'chatProject', chatId: 'c9', projectId: 'p2', moveId: move.moveId});
   // Site leaves "Use web tools" to the product: the chat's next task
   // is sent with the Settings sheet's.
   const next = submit(win, posted, 'and publish it');

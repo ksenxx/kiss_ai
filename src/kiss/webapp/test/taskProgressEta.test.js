@@ -7,14 +7,17 @@
 // in the Task Info line of the chat (#meta-info-eta in media/chat.html,
 // the tasketa block of media/main.js).  A `taskUpdate` reply carries
 // the update agent's estimate of when the task finishes (etaAt,
-// etaLowAt, etaHighAt, epoch ms; zeros without one,
-// kiss.server.task_update):
+// etaLowAt, etaHighAt, epoch ms; zeros without one; etaAskedAt, the
+// instant they count from, kiss.server.task_update):
 //
 // * the line words it as the time left, with the plausible range and
 //   the clock time of the finish, under the status line;
-// * the page counts it down between updates, every 15 s;
-// * under a minute it reads "Less than a minute left", past the latest
-//   plausible finish "Taking longer than estimated";
+// * the page rewrites it between updates, every 15 s: an estimate
+//   that says when it was asked for ages (the time left among the
+//   finishes still possible, kiss.agents.sorcar.eta_aging), one that
+//   does not (a daemon of an earlier release) is counted down;
+// * under a minute it reads "Less than a minute left"; counted down
+//   past the latest plausible finish, "Taking longer than estimated";
 // * without an estimate there is no line and no timer, and the timer
 //   stops when the task ends, the tab changes or the next task starts.
 //
@@ -144,8 +147,7 @@ function assertHistoryLines(page, time) {
     page.win.document.querySelectorAll('#history-list .sidebar-item-sub'),
     line => line.textContent,
   );
-  const line = time + ' \u00b7 this machine';
-  assert.deepStrictEqual(lines, [line, line]);
+  assert.deepStrictEqual(lines, [time, time]);
 }
 
 /** How many countdown timers the page keeps. */
@@ -258,6 +260,21 @@ async function main() {
         ' ' +
         clockLabel(page, finish),
     );
+    // A task of days is told in days and hours, not in a hundred hours.
+    const days = 4 * 1440 + 14 * 60 + 20;
+    estimate(page, days, 4 * 1440, 5 * 1440 + 30);
+    assert.strictEqual(
+      etaLine(page),
+      'About 4 d 14 h left (4 d to 5 d), done around ' +
+        new page.win.Date(NOON + days * MIN).toLocaleDateString([], {
+          weekday: 'short',
+        }) +
+        ' ' +
+        clockLabel(page, NOON + days * MIN),
+    );
+    // Two days out, a range within one hour would read "2 d to 2 d".
+    estimate(page, 2 * 1440 + 20, 2 * 1440 + 5, 2 * 1440 + 45);
+    assert.ok(etaLine(page).startsWith('About 2 d left, done around '));
   });
 
   await test('under a minute the line says so; past the latest finish the task is taking longer than estimated', () => {
@@ -447,6 +464,82 @@ async function main() {
     update(page, {exists: false});
     assert.strictEqual(etaLine(page), '');
     assertHistoryLines(page, 'running');
+  });
+
+  await test('an estimate that says when it was asked for ages while the task keeps running', () => {
+    const page = runningPage();
+    const row = makeSession({is_running: true});
+    sendHistory(page.win, page.posted, [row]);
+    const around = seconds =>
+      ', done around ' + clockLabel(page, NOON + seconds * 1000);
+    // 10 min left (5 to 20) as of noon.  The times below are those of
+    // kiss.agents.sorcar.eta_aging.aged, the same arithmetic
+    // (test_eta_aging.py states them in seconds).
+    const asked = {
+      etaAt: NOON + 10 * MIN,
+      etaLowAt: NOON + 5 * MIN,
+      etaHighAt: NOON + 20 * MIN,
+      etaAskedAt: NOON,
+    };
+    update(page, asked);
+    assert.strictEqual(
+      etaLine(page),
+      'About 10 min left (5 to 20 min)' + around(600),
+    );
+    assertHistoryLines(page, '10m left');
+    // A minute on, next to no finish is ruled out: a minute less.
+    advance(page, 60000);
+    assert.strictEqual(
+      etaLine(page),
+      'About 9 min left (4 to 19 min)' + around(600),
+    );
+    // At the likely time the task still runs: the time left has
+    // stopped falling.
+    advance(page, 540000);
+    assert.strictEqual(
+      etaLine(page),
+      'About 4 min left (up to 14 min)' + around(600 + 264),
+    );
+    // Two hours on, long past the range, the task has the more left
+    // the longer it has run.  Counted down, the line would have read
+    // "Taking longer than estimated" for 100 minutes by now.
+    advance(page, 6600000);
+    assert.strictEqual(
+      etaLine(page),
+      'About 10 min left (1 to 34 min)' + around(7200 + 577),
+    );
+    assertHistoryLines(page, '10m left');
+    // The Chats row ages the estimate its daemon sent with it too.
+    sendHistory(page.win, page.posted, [Object.assign({}, row, asked)]);
+    assertHistoryLines(page, '10m left');
+  });
+
+  await test('a point estimate ages too, and one asked for after the present is shown as it is', () => {
+    const page = runningPage();
+    const around = seconds =>
+      ', done around ' + clockLabel(page, NOON + seconds * 1000);
+    update(page, {etaAt: NOON + 10 * MIN, etaAskedAt: NOON});
+    assert.strictEqual(etaLine(page), 'About 10 min left' + around(600));
+    // An estimate without a range has a small spread of its own.
+    advance(page, 540000);
+    assert.strictEqual(
+      etaLine(page),
+      'About 1 min left (up to 2 min)' + around(540 + 71),
+    );
+    advance(page, 120000);
+    assert.strictEqual(
+      etaLine(page),
+      'Less than a minute left (up to 1 min)',
+    );
+    // A daemon whose clock runs ahead of the page's asked "later than
+    // now": nothing has aged, the estimate is counted down.
+    update(page, {
+      etaAt: page.now + 10 * MIN,
+      etaAskedAt: page.now + 2 * MIN,
+    });
+    assert.strictEqual(etaLine(page), 'About 10 min left' + around(660 + 600));
+    advance(page, 60000);
+    assert.strictEqual(etaLine(page), 'About 9 min left' + around(660 + 600));
   });
 
   report('taskProgressEta');

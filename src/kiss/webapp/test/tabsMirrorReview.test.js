@@ -7,62 +7,25 @@
 //  [5] a cap-rejected `openTab` is answered with `openTabRejected`,
 //      which drops the local pending tab, and pending ids that no
 //      snapshot ever confirms expire instead of staying immune.
+//
+// What a reconnect does to an open the transport still owes (held
+// behind a batch awaiting its `pong`, sent again after a connection
+// died) is tested in Chromium over a real WebSocket:
+// src/kiss/tests/webapp/test_tabs_reconnect_handshake_live.py.
 
 'use strict';
 
 const assert = require('assert');
 const harness = require('./simplify2_harness');
 const {trackWindow, runTests} = require('./workdir_helpers');
-const {
-  installFakeWebSocket,
-  bootShim,
-  frames,
-} = require('./transport_page_helpers');
 const {send, tabIds: openTabIds} = harness;
+const {historyRows, makeRow} = require('./history_helpers');
 
 /** A chat page, closed by the runner once its test ends. */
 function makePage() {
   const page = harness.makePage();
   trackWindow(page.win);
   return page;
-}
-
-/**
- * A chat page on the REAL transport (media/transport.js) over a fake
- * WebSocket born CONNECTING, so what the daemon would receive, and
- * when, is exactly what the shim sends: the commands it queues during
- * an outage, re-sends while a reconnect's batch is unconfirmed, or
- * holds back behind one.  `connect()` completes the handshake of the
- * socket the shim opened last; `reconnect()` makes the shim open the
- * next one at once (it reconnects without backoff on `online`) and
- * completes that handshake, which flushes the queued batch and
- * announces `daemonStatus` to main.js.
- */
-function makeTransportPage() {
-  const win = harness.newDom({runScripts: 'outside-only'});
-  trackWindow(win);
-  const sockets = [];
-  installFakeWebSocket(win, sockets, {connecting: true});
-  bootShim(win);
-  harness.loadPageScripts(win);
-  function connect() {
-    const sock = sockets[sockets.length - 1];
-    sock.fireOpen();
-    sock.fireMessage({type: 'auth_ok'});
-    return sock;
-  }
-  function reconnect() {
-    const before = sockets.length;
-    win.dispatchEvent(new win.Event('online'));
-    assert.strictEqual(sockets.length, before + 1, 'the shim reconnected');
-    return connect();
-  }
-  return {win, sockets, connect, reconnect};
-}
-
-/** Every `openTab` frame sent on any socket of a transport page. */
-function openTabFrames(sockets) {
-  return sockets.flatMap(frames).filter(f => f.type === 'openTab');
 }
 
 const {ofType: msgsOf, snapshotEntry} = harness;
@@ -118,6 +81,13 @@ function testOpenTabRejectedForLastTabKeepsLocalPlaceholder() {
     msgsOf(posted, 'openTab').length,
     opensBefore,
     'a rejection must not trigger another openTab (registration loop)',
+  );
+  // Later empty snapshots keep sparing it, as they spare any placeholder.
+  send(win, {type: 'tabs_state', tabs: []});
+  assert.deepStrictEqual(
+    openTabIds(win),
+    [newId],
+    'the rejected sole tab is the placeholder an empty registry spares',
   );
 }
 
@@ -214,6 +184,38 @@ function testPendingOpenWaitsForItsAcknowledgment() {
     ['t1'],
     'the acknowledging snapshot that omits the tab retires the open',
   );
+}
+
+// A tab opened and closed here before the daemon answered either: a
+// snapshot taken before the open omits the tab and answers neither
+// command, so it says nothing of the close, and the open's answer,
+// which still lists the tab, must not bring it back.  The close's
+// answer settles it.
+function testCloseOfAnUnansweredOpenOutlivesAnOlderSnapshot() {
+  const {win, posted} = makePage();
+  const root = snapshotEntry('t1', 'one', 'chat-1');
+  send(win, {type: 'tabs_state', tabs: [root], acks: []});
+  win.document.getElementById('new-chat-btn').click();
+  const open = msgsOf(posted, 'openTab')[0];
+  // Back to chat-1 from its history row: the new chat, unused, closes.
+  send(win, {
+    type: 'history',
+    offset: 0,
+    generation: 0,
+    sessions: [makeRow({id: 'chat-1', task_id: '1', title: 'one', has_events: true})],
+  });
+  historyRows(win)[0].click();
+  const close = msgsOf(posted, 'closeTab').pop();
+  assert.strictEqual(close.tabId, open.tabId);
+  send(win, {type: 'tabs_state', tabs: [root], acks: []});
+  send(win, {
+    type: 'tabs_state',
+    tabs: [root, snapshotEntry(open.tabId, 'new chat')],
+    acks: [open.ack],
+  });
+  assert.deepStrictEqual(openTabIds(win), ['t1'], 'the closed tab stays closed');
+  send(win, {type: 'tabs_state', tabs: [root], acks: [close.ack]});
+  assert.deepStrictEqual(openTabIds(win), ['t1']);
 }
 
 // A18-1: an open the daemon had not acknowledged when the connection
@@ -423,164 +425,6 @@ function testAnsweredOpensDoNotSurviveAnEmptyRegistry() {
     2,
     'the placeholder is not announced',
   );
-
-  // A rejected sole tab stays as the local placeholder: later empty
-  // snapshots keep sparing it, as they spare any placeholder.
-  const b = makePage();
-  send(b.win, {type: 'tabs_state', tabs: [snapshotEntry('t1', 'one')]});
-  b.win._testApi.createNewTab();
-  const newId = msgsOf(b.posted, 'openTab')[0].tabId;
-  send(b.win, {type: 'tabs_state', tabs: []});
-  send(b.win, {type: 'openTabRejected', tabId: newId});
-  send(b.win, {type: 'tabs_state', tabs: []});
-  assert.deepStrictEqual(
-    openTabIds(b.win),
-    [newId],
-    'the rejected sole tab is the placeholder an empty registry spares',
-  );
-}
-
-// Round 3 (a): the shield follows the transport's real delivery state.
-// A frame posted while a reconnect's batch awaits its `pong` is held
-// back behind the batch, connected or not, and sent only after the
-// `pong` -- through as many reconnects as it takes.  Until then the
-// open was never sent: a snapshot omitting the tab is no verdict on
-// it, and retiring the shield at a reconnect lost the tab and its
-// draft to the next unrelated snapshot, after which the open, sent at
-// last, recreated the tab empty.  The real shim over a fake socket:
-// the open's delivery is whatever the shim does with it.
-function heldOpenSurvivesReconnects(openOffline) {
-  const {win, sockets, connect, reconnect} = makeTransportPage();
-  const root = snapshotEntry('t1', 'one');
-  const first = connect();
-  first.fireMessage({type: 'pong'});
-  first.fireMessage({type: 'tabs_state', tabs: [root], acks: []});
-  first.fireClose();
-  // A command queued during the outage makes the reconnect's batch,
-  // which awaits its `pong`; the open is posted behind it.
-  win.acquireTransport().postMessage({type: 'getSettings'});
-  const second = reconnect();
-  if (openOffline) second.fireClose();
-  win._testApi.createNewTab();
-  const newId = openTabIds(win).find(id => id !== 't1');
-  const input = win.document.getElementById('task-input');
-  input.value = 'unsent draft';
-  input.dispatchEvent(new win.Event('input', {bubbles: true}));
-  assert.deepStrictEqual(openTabFrames(sockets), [], 'the open is held back');
-  if (!openOffline) second.fireClose();
-  const unrelated = {type: 'tabs_state', tabs: [root], acks: ['other-surface']};
-  let sock = reconnect();
-  sock.fireMessage(unrelated);
-  assert.deepStrictEqual(
-    openTabIds(win),
-    ['t1', newId],
-    'REGRESSION: an unrelated snapshot dropped a tab whose open the ' +
-      'transport has not sent yet',
-  );
-  if (openOffline) {
-    sock.fireClose();
-    sock = reconnect();
-    sock.fireMessage(unrelated);
-    assert.deepStrictEqual(
-      openTabIds(win),
-      ['t1', newId],
-      'REGRESSION: the second reconnect dropped the still-unsent open',
-    );
-  }
-  assert.deepStrictEqual(openTabFrames(sockets), [], 'still not sent');
-  sock.fireMessage({type: 'pong'});
-  const sent = openTabFrames(sockets);
-  assert.strictEqual(sent.length, 1, 'the open goes out once, after the pong');
-  assert.strictEqual(sent[0].tabId, newId);
-  sock.fireMessage({
-    type: 'tabs_state',
-    tabs: [root, snapshotEntry(newId, sent[0].title)],
-    acks: [sent[0].ack],
-  });
-  assert.deepStrictEqual(openTabIds(win), ['t1', newId]);
-  win._testApi.switchToTab(newId);
-  assert.strictEqual(input.value, 'unsent draft', 'the draft survived');
-}
-
-function testHeldOpenMadeOnlineSurvivesReconnects() {
-  heldOpenSurvivesReconnects(false);
-}
-
-function testHeldOpenMadeOfflineSurvivesReconnects() {
-  heldOpenSurvivesReconnects(true);
-}
-
-// Round 3 (b), the page's side: an open made during an outage goes out
-// in the reconnect's batch; when that connection dies before the
-// daemon's `pong`, the shim re-sends the batch on the next one, token
-// and all (at-least-once), and main.js announces nothing on top.  The
-// daemon decides a token once (OpenTabOutcome.REPLAYED, see
-// test_web_server_tab_mirroring.py): its answer echoes the token and
-// lists the tab, or omits it when another surface closed it in
-// between.  The shield, kept while the open is owed, settles on that
-// answer either way -- never on an unrelated snapshot before it.
-function testReplayedOpenIsSettledByTheDaemonsAnswer() {
-  const {win, sockets, connect, reconnect} = makeTransportPage();
-  const root = snapshotEntry('t1', 'one');
-  const first = connect();
-  first.fireMessage({type: 'pong'});
-  first.fireMessage({type: 'tabs_state', tabs: [root], acks: []});
-  first.fireClose();
-  win._testApi.createNewTab();
-  const newId = openTabIds(win).find(id => id !== 't1');
-  const second = reconnect();
-  const [open] = openTabFrames(sockets);
-  assert.ok(open && open.tabId === newId, 'the queued open went out');
-  // The daemon processed it, but this connection died before its
-  // answer and the batch's pong arrived; the user closed the tab on
-  // another surface meanwhile.
-  second.fireClose();
-  const third = reconnect();
-  assert.deepStrictEqual(
-    openTabFrames(sockets),
-    [open, open],
-    'the shim re-sends the open with its token; main.js adds no open',
-  );
-  third.fireMessage({
-    type: 'tabs_state',
-    tabs: [root],
-    acks: ['other-surface'],
-  });
-  assert.deepStrictEqual(
-    openTabIds(win),
-    ['t1', newId],
-    'REGRESSION: an unrelated snapshot dropped the tab whose open the ' +
-      'transport is still delivering',
-  );
-  third.fireMessage({type: 'tabs_state', tabs: [root], acks: [open.ack]});
-  assert.deepStrictEqual(
-    openTabIds(win),
-    ['t1'],
-    'the acknowledging answer rules: the tab closed elsewhere is gone',
-  );
-  third.fireMessage({type: 'pong'});
-  assert.strictEqual(openTabFrames(sockets).length, 2, 'nothing more is sent');
-}
-
-// The `ready` of a reconnect whose `pong` is lost was never sent: the
-// shim holds it back behind the batch awaiting that `pong`, and sends
-// it on the connection that follows.  main.js announces no second one
-// there, which would have the daemon resync this page twice.
-function testReadyGoesOutOncePerConnectionAfterALostPong() {
-  const {win, connect, reconnect} = makeTransportPage();
-  const first = connect();
-  first.fireMessage({type: 'pong'});
-  first.fireClose();
-  // A command queued during the outage makes the reconnect's batch.
-  win.acquireTransport().postMessage({type: 'getSettings'});
-  reconnect().fireClose(); // died before its pong
-  const third = reconnect();
-  third.fireMessage({type: 'pong'});
-  assert.strictEqual(
-    frames(third).filter(f => f.type === 'ready').length,
-    1,
-    'BUG: `ready` went out twice on one connection',
-  );
 }
 
 const tests = [
@@ -588,12 +432,9 @@ const tests = [
   testOpenTabRejectedForLastTabKeepsLocalPlaceholder,
   testUnconfirmedPendingOpenExpiresAfterSnapshots,
   testPendingOpenWaitsForItsAcknowledgment,
+  testCloseOfAnUnansweredOpenOutlivesAnOlderSnapshot,
   testUnacknowledgedOpenIsNotReannouncedAfterReconnect,
   testAnsweredOpensDoNotSurviveAnEmptyRegistry,
-  testHeldOpenMadeOnlineSurvivesReconnects,
-  testHeldOpenMadeOfflineSurvivesReconnects,
-  testReplayedOpenIsSettledByTheDaemonsAnswer,
-  testReadyGoesOutOncePerConnectionAfterALostPong,
 ];
 
 runTests(tests.map(fn => [fn.name, fn]));

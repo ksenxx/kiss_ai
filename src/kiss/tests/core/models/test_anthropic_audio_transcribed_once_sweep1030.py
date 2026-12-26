@@ -39,6 +39,7 @@ from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.model import (
     WHISPER_USD_PER_SECOND,
     Attachment,
+    _record_transcription_fee,
     collect_transcription_fees,
 )
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
@@ -236,13 +237,66 @@ def test_a_ping_given_up_while_its_next_transcription_is_set_up_starts_none(
         keep_alive = prompt_cache_keepalive.PromptCacheKeepAlive(model, {}, None, 0.0)
         with Pause(make_pool_abortable.__code__, partial(_after_the_first, whisper)) as setup:
             with keep_alive:  # the first ping is due at once
-                assert setup.paused.wait(10), "the second transcription was never set up"
-                keep_alive._stop.set()  # what ``stop()`` does first; its wait follows below
-                setup.release()
+                try:  # released before the block's own join of the ping, on every path
+                    assert setup.paused.wait(10), "the second transcription was never set up"
+                    keep_alive._stop.set()  # what ``stop()`` does first; its wait follows
+                finally:
+                    setup.release()
             assert not keep_alive._thread.is_alive()
         assert whisper == ["/v1/audio/transcriptions"]
         assert fees == [pytest.approx(_CLIP_SECONDS * WHISPER_USD_PER_SECOND)]
         assert requests == [] and keep_alive.responses == []
+
+
+def _stop_the_task(stop: threading.Event, _frame_locals: dict[str, Any]) -> bool:
+    """``Pause`` matcher: press Stop as the answered transcription is billed, and go on."""
+    stop.set()
+    return False
+
+
+@pytest.mark.parametrize("on_ping", [False, True], ids=["agent request", "keep-alive ping"])
+def test_a_task_stopped_as_its_transcript_is_answered_sends_no_request(
+    monkeypatch: pytest.MonkeyPatch, whisper: list[str], on_ping: bool
+) -> None:
+    """A Stop that lands once Whisper has answered keeps the paid transcript and sends nothing.
+
+    The watchdog looks for a Stop every 100 ms, so a fast reply is taken
+    under one: the stopped task then sent its request, or its keep-alive
+    the ping, with the transcript in it.  Now the transcript is
+    remembered and billed once, the agent's request raises the Stop and
+    the ping is dropped; once the task goes on, its next request carries
+    the transcript without a second Whisper call.
+    """
+    task_stop = threading.Event()
+    outer_stop = stop_signal.get_thread_stop_event()
+    stop_signal.set_thread_stop_event(task_stop)
+    try:
+        with anthropic_server.serve([]) as (url, requests), collect_transcription_fees() as fees:
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+            model = AnthropicModel(anthropic_server.MODEL, api_key="local")
+            model.initialize("Summarize the recording.")
+            model.add_message_to_conversation(
+                "user", "[attached]", attachments=[Attachment(_clip(), "audio/wav")]
+            )
+            with Pause(_record_transcription_fee.__code__, partial(_stop_the_task, task_stop)):
+                if on_ping:
+                    keep_alive = prompt_cache_keepalive.PromptCacheKeepAlive(
+                        model, {}, None, 0.0, max_pings=1
+                    )
+                    with keep_alive:  # the ping is due at once
+                        assert task_stop.wait(10), "the ping transcribed nothing"
+                    assert not keep_alive._thread.is_alive() and keep_alive.responses == []
+                else:
+                    with pytest.raises(KeyboardInterrupt):
+                        model.generate_and_process_with_tools({})
+            assert requests == [] and len(whisper) == 1
+            assert fees == [pytest.approx(_CLIP_SECONDS * WHISPER_USD_PER_SECOND)]
+            task_stop.clear()  # the task goes on
+            assert model.keep_prompt_cache_warm({}) is not None
+        assert len(whisper) == 1 and len(fees) == 1
+        assert [_transcripts(request) for request in requests] == [[_FIRST_TRANSCRIPT]]
+    finally:
+        stop_signal.set_thread_stop_event(outer_stop)
 
 
 def test_the_transcript_cache_forgets_the_clip_used_longest_ago(whisper: list[str]) -> None:

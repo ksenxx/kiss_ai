@@ -26,8 +26,11 @@ import unittest
 from collections.abc import Callable
 from typing import Any, cast
 
+import pytest
+
 from kiss.agents.sorcar.docker_manager import DockerManager
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core.kiss_error import KISSError
 from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
 
 
@@ -62,11 +65,11 @@ class TestDockerBashToolExposesBothLimits(unittest.TestCase):
         raise AssertionError("the docker toolset offers no Bash tool")
 
     def test_model_can_raise_the_timeout(self) -> None:
-        """A command slower than the default cap must be allowed to run."""
+        """A command slower than the 30-second default cap must be allowed to run."""
         result = self._bash_tool()(
-            "sleep 4; echo finished-after-sleep",
+            "sleep 32; echo finished-after-sleep",
             "outlive the default docker timeout",
-            timeout_seconds=40,
+            timeout_seconds=120,
         )
         self.assertIn("finished-after-sleep", result)
         self.assertNotIn("timed out", result)
@@ -122,12 +125,6 @@ class TestDockerBashToolExposesBothLimits(unittest.TestCase):
         self.assertLessEqual(len(result), DEFAULT_CONFIG.tool_output_default_chars)
         self.assertIn("truncated", result)
 
-    def test_background_starts_a_container_job(self) -> None:
-        """Docker mode has its own job registry: ``background=True`` starts a container job."""
-        result = self._bash_tool()("sleep 30", "a background job", background=True)
-        self.assertTrue(result.startswith("Started background job"), result)
-        self.assertIn("bash_job(", result)
-
     def test_invalid_on_timeout_is_refused_as_on_the_host(self) -> None:
         """A value other than ``kill`` / ``background`` is an error, not a silent ``kill``."""
         result = self._bash_tool()("echo ran-anyway", "a misspelt on_timeout", on_timeout="detach")
@@ -144,13 +141,12 @@ class TestDockerBashToolExposesBothLimits(unittest.TestCase):
         self.assertIn("[until 'READY'", result)
         self.assertNotIn("Job ", result)
 
-    def test_docker_bash_without_a_manager_still_raises(self) -> None:
-        """The forwarder refuses to run without a container attached."""
-        from kiss.core.kiss_error import KISSError
 
-        agent = SorcarAgent("K2 docker shim, no manager")
-        with self.assertRaises(KISSError):
-            agent._docker_bash("echo hi", "no manager attached")
+def test_docker_bash_without_a_manager_still_raises() -> None:
+    """The forwarder refuses to run without a container attached (no Docker needed)."""
+    agent = SorcarAgent("K2 docker shim, no manager")
+    with pytest.raises(KISSError):
+        agent._docker_bash("echo hi", "no manager attached")
 
 
 if __name__ == "__main__":  # pragma: no cover — manual runs

@@ -29,9 +29,11 @@ from typing import Any, cast
 
 import pytest
 
+from kiss.core import utils
 from kiss.core.memoryfield.pages import MemoryDir
-from kiss.core.utils import atomic_write_text, read_bytes_waiting_for_writer
+from kiss.core.utils import atomic_write_bytes, atomic_write_text, read_bytes_waiting_for_writer
 from kiss.tests.conftest import HOT_READER_PAUSE, IS_WINDOWS, posix_only
+from kiss.tests.server.pause import Pause, any_call
 
 # Windows has no umask-derived mode bits and its chmod only toggles the
 # read-only flag (S_IMODE is always 0o666 or 0o444), so the permission
@@ -226,6 +228,55 @@ def test_atomic_write_text_helper_permission_contract(tmp_path: Path) -> None:
         ]
     finally:
         os.umask(old_umask)
+
+
+@_mode_bits_only
+def test_a_replaced_link_hands_on_no_permission_bits(tmp_path: Path) -> None:
+    """A link that an overwrite replaces hands on no bits: its own, or those it leads to.
+
+    Read through the link, the bits kept were those of a file elsewhere
+    (another user's, where others can write the folder) or of a folder.
+    A regular file keeps its bits: the test above.
+    """
+    theirs, page, note = tmp_path / "theirs.txt", tmp_path / "page.md", tmp_path / "note.txt"
+    theirs.write_text("THEIRS")
+    theirs.chmod(0o604)
+    page.symlink_to(theirs)
+    note.symlink_to(tmp_path)
+    atomic_write_bytes(page, b"mine", follow_symlink=False)
+    atomic_write_text(note, "mine")  # a link to a folder is replaced whoever asks
+    assert not page.is_symlink() and not note.is_symlink()
+    assert (oct(_mode(page)), oct(_mode(note))) == ("0o600", "0o600")
+    assert (theirs.read_text(), _mode(theirs)) == ("THEIRS", 0o604)
+
+
+@_mode_bits_only
+def test_a_link_at_the_staged_name_gets_no_file_elsewhere_the_kept_bits(tmp_path: Path) -> None:
+    """The bits a replaced file hands on are given to the staged file itself, not to its name.
+
+    Set by path once the staged file was closed, they went to whatever
+    stood at that name by then: a program of another user that can write
+    the folder put a link there, and a file elsewhere got the bits of
+    the file being replaced.  That program is a second thread here, and
+    the writer is held where it is about to hand the bits on.
+    """
+    lent, elsewhere = tmp_path / "lent", tmp_path / "private.txt"
+    lent.mkdir()
+    elsewhere.write_text("OWNER")
+    elsewhere.chmod(0o600)
+    page = lent / "page.md"
+    page.write_text("old")
+    page.chmod(0o666)
+    writer = threading.Thread(target=atomic_write_bytes, args=(page, b"new"))
+    with Pause(utils._try_chmod.__code__, any_call) as handing_on:
+        writer.start()
+        assert handing_on.paused.wait(10)
+        (staged,) = (entry for entry in lent.iterdir() if entry != page)
+        staged.unlink()
+        staged.symlink_to(elsewhere)
+        handing_on.release()
+        writer.join(10)
+    assert (elsewhere.read_text(), oct(_mode(elsewhere))) == ("OWNER", "0o600")
 
 
 @_mode_bits_only

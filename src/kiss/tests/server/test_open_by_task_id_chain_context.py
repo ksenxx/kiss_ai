@@ -24,75 +24,86 @@ Spec
 * The prompt's "Previous tasks and results" section holds the tasks on
   the path root -> parent, at most ``MAX_TASKS`` (10) of them: the
   first 2 and the last 8.
+
+The runs are real; their model is a local stand-in that calls
+``finish``, and a prompt is read in the request that model receives.
 """
 
 from __future__ import annotations
 
 import functools
 import re
-import shutil
-import subprocess
-import tempfile
-import time
+import threading
 import unittest
 from collections.abc import Callable
-from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _load_task_lineage
+from kiss.core.models import model_info
 from kiss.server import agent_state, task_runner
 from kiss.server.server import AgentServer
 from kiss.tests.server.conftest import (
-    make_recording_server,
-    patch_sorcar_parent_run,
-    redirect_persistence,
-    restore_persistence,
-    restore_sorcar_parent_run,
+    environ,
+    join_run_workers,
+    make_capturing_server,
+    run_recording,
 )
+from kiss.tests.server.parallel_agent_harness import (
+    IsolatedKissHome,
+    PromptLog,
+    StandInModelServer,
+    tool_names,
+)
+from kiss.tests.server.pause import Pause, any_call
 
 _CONTEXT_TASK_RE = re.compile(r"^### Task \d+\n(.*)$", re.MULTILINE)
 
-
-def _init_git_repo(tmpdir: str) -> None:
-    subprocess.run(["git", "init", tmpdir], capture_output=True, check=True)
-    subprocess.run(["git", "config", "user.email", "t@t"], cwd=tmpdir,
-                   capture_output=True, check=True)
-    subprocess.run(["git", "config", "user.name", "T"], cwd=tmpdir,
-                   capture_output=True, check=True)
-    Path(tmpdir, ".gitkeep").touch()
-    Path(tmpdir, ".gitignore").write_text(".kiss/\n")
-    subprocess.run(["git", "add", "."], cwd=tmpdir, capture_output=True, check=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=tmpdir,
-                   capture_output=True, check=True)
+# A ``MY_MODELS`` entry of the test's own home: the run's admission
+# guard admits it without any provider key or CLI on the machine.
+_MODEL = "chain-context-local-model"
 
 
-class _PromptCapture:
-    """Captures the ``prompt_template`` the underlying agent receives
-    and returns a canned YAML success result (no LLM calls)."""
+class _PromptCapture(PromptLog):
+    """The stand-in model of the runs: keeps each run's prompt and ends the run at once.
 
-    def __init__(self) -> None:
-        self.prompts: list[str] = []
-        self.counter = 0
-        # Called once, inside the first run: what the user does in the
-        # tab while its task is running.
-        self.during_first_run: Callable[[], None] | None = None
+    ``during_first_run`` is called once, while the first run waits for
+    its model's answer: what the user queues behind the tab's task
+    while it is running.
+    """
 
-    def fake_run(self, agent_self: object, **kwargs: object) -> str:
-        self.prompts.append(str(kwargs.get("prompt_template", "")))
-        self.counter += 1
-        if self.counter == 1 and self.during_first_run is not None:
+    during_first_run: Callable[[], None] | None = None
+
+    def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Answer *request* as :class:`PromptLog` does, the user's part done first."""
+        if "finish" in tool_names(request) and not self.prompts and self.during_first_run:
             self.during_first_run()
-        summary = f"run-{self.counter} done"
-        printer = kwargs.get("printer")
-        if printer is not None and hasattr(printer, "broadcast"):
-            cast(Any, printer).broadcast({
-                "type": "result",
-                "text": summary,
-                "success": True,
-            })
-        return f"success: true\nsummary: {summary}\n"
+        return super().__call__(request)
+
+
+def _acted_once(
+    act: Callable[[], None], acted: threading.Event, _frame_locals: dict[str, Any],
+) -> bool:
+    """Do *act* at the first entry and hold nobody: a *matching* of :class:`Pause`."""
+    if not acted.is_set():
+        acted.set()
+        act()
+    return False
+
+
+def _past_the_last_look(act: Callable[[], None]) -> Pause:
+    """Have the user do *act* in a tab whose run has had its last look at the tab's messages.
+
+    A run's loop reads what is typed meanwhile before each model call
+    and as it finishes.  *act* is done on the run's thread as the row
+    of its last task is saved: the loop is over and the follow-up queue
+    closed, and the tab is not released yet.
+    """
+    return Pause(
+        task_runner._TaskRunnerMixin._persist_subtask_row.__code__,
+        functools.partial(_acted_once, act, threading.Event()),
+    )
 
 
 def _context_tasks(prompt: str) -> list[str]:
@@ -121,17 +132,14 @@ def _run_and_wait(server: AgentServer, tab_id: str, prompt: str,
     """Send a ``run`` of *prompt* (plus the wire *fields*) and wait for its end."""
     server._handle_command({
         "type": "run", "prompt": prompt,
-        "model": "claude-fable-5", "workDir": work_dir,
+        "model": _MODEL, "workDir": work_dir,
         "tabId": tab_id, **fields,
     })
     with agent_state.STATE_LOCK:
         state = agent_state.find_by_tab(tab_id)
         t = state.task_thread if state is not None else None
     if t is not None:
-        # A hang guard, not a latency bound: even with the agent faked,
-        # the run spawns ~60 git processes (worktree create, baseline
-        # commit, discard) -- ~0.3 s on Linux, ~3 s on an idle Windows
-        # VM and 15-30 s there with a dozen other test processes running.
+        # A hang guard, not a latency bound.
         t.join(timeout=60)
         assert not t.is_alive()
 
@@ -194,22 +202,29 @@ def _open_by_task_id(server: AgentServer, tab_id: str, chat_id: str,
 
 
 class _ChainContextBase(unittest.TestCase):
-    """Shared fixture: temp DB + git repo + captured-prompt server."""
+    """Shared fixture: isolated home and repo, a local model, a captured-prompt server."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-        _init_git_repo(self.tmpdir)
-        self.server, self.events, self.lock = make_recording_server()
+        self.earlier = set(threading.enumerate())
+        home = IsolatedKissHome("kiss-chain-context-")
+        self.addCleanup(home.cleanup)
+        self.repo = str(home.repo)
+        self.enterContext(environ(KISS_DISABLE_TASK_CLASSIFIER="1"))
+        self.addCleanup(
+            setattr, model_info, "USER_MY_MODELS_PATH", model_info.USER_MY_MODELS_PATH,
+        )
+        model_info.USER_MY_MODELS_PATH = home.kiss_home / "MY_MODELS.json"
         self.capture = _PromptCapture()
-        self.original_run = patch_sorcar_parent_run(self.capture.fake_run)
-
-    def tearDown(self) -> None:
-        restore_sorcar_parent_run(self.original_run)
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
+        endpoint = StandInModelServer(self.capture)
+        self.addCleanup(endpoint.stop)
+        assert model_info.save_custom_model(
+            _MODEL, endpoint=endpoint.url, api_key="kiss-test-key",
+        ) is None
+        self.addCleanup(model_info.delete_custom_model, _MODEL)
+        self.server, _ = make_capturing_server()
+        # Runs first: no run (a re-dispatched one included) outlives the
+        # test into the cleanups above.
+        self.addCleanup(join_run_workers, self.earlier)
 
     def _run_twice(self, tab: str, chat_id: str, first: str, second: str) -> None:
         """Run two tasks one after the other in *tab*, on chat *chat_id* (``""``: a new one).
@@ -223,7 +238,7 @@ class _ChainContextBase(unittest.TestCase):
         for prompt in (first, second):
             self.server._run_task({
                 "type": "run", "prompt": prompt,
-                "model": "claude-fable-5", "workDir": self.tmpdir,
+                "model": _MODEL, "workDir": self.repo,
                 "tabId": tab, "chatId": chat_id,
             })
         assert len(self.capture.prompts) == 2
@@ -262,7 +277,7 @@ class TestChatTree(_ChainContextBase):
 
         tab = "tab-tree-trim"
         _open_by_task_id(self.server, tab, "chatX", ids[-1])
-        _run_and_wait(self.server, tab, "trim check", self.tmpdir)
+        _run_and_wait(self.server, tab, "trim check", self.repo)
 
         prompt = self.capture.prompts[0]
         kept = (1, 2, 6, 7, 8, 9, 10, 11, 12, 13)
@@ -281,7 +296,7 @@ class TestChatTree(_ChainContextBase):
 
         tab = "tab-tree-legacy"
         _open_by_task_id(self.server, tab, "chatL", two)
-        _run_and_wait(self.server, tab, "legacy check", self.tmpdir)
+        _run_and_wait(self.server, tab, "legacy check", self.repo)
 
         prompt = self.capture.prompts[0]
         assert _context_tasks(prompt) == ["one task", "two task"], prompt
@@ -293,7 +308,7 @@ class TestChatTree(_ChainContextBase):
 
         tab = "tab-tree-deleted"
         _open_by_task_id(self.server, tab, "chatD", three)
-        _run_and_wait(self.server, tab, "deleted check", self.tmpdir)
+        _run_and_wait(self.server, tab, "deleted check", self.repo)
 
         prompt = self.capture.prompts[0]
         assert _context_tasks(prompt) == ["one task", "three task"], prompt
@@ -310,7 +325,7 @@ class TestChatTree(_ChainContextBase):
 
         tab = "tab-chain-cycle"
         _open_by_task_id(self.server, tab, "chatC", b_id)
-        _run_and_wait(self.server, tab, "cycle check", self.tmpdir)
+        _run_and_wait(self.server, tab, "cycle check", self.repo)
 
         prompt = self.capture.prompts[0]
         assert _context_tasks(prompt) == ["cyc-a task", "cyc-b task"], prompt
@@ -333,7 +348,7 @@ class TestChatTree(_ChainContextBase):
         # run while the state's merge review is open.
         self.server._run_task({
             "type": "run", "prompt": "rejected run",
-            "model": "claude-fable-5", "workDir": self.tmpdir,
+            "model": _MODEL, "workDir": self.repo,
             "tabId": tab,
         })
         assert not self.capture.prompts, "rejected run must not reach agent"
@@ -341,9 +356,42 @@ class TestChatTree(_ChainContextBase):
 
         with self.server._state_lock:
             merging_state.is_merging = False
-        _run_and_wait(self.server, tab, "accepted run", self.tmpdir)
+        _run_and_wait(self.server, tab, "accepted run", self.repo)
         prompt = self.capture.prompts[0]
         assert _context_tasks(prompt) == ["one task"], prompt
+
+    def test_task_loaded_before_a_run_survives_a_reconnect_during_its_setup(self) -> None:
+        """A page that (re)connects resumes the tab as the run published it: unpinned.
+
+        Whole (the tab that page shows) or as an offer, the resume
+        unpins the tab; the run took the load when it was admitted.
+        """
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                chat, tab = f"chatS{deferred:d}", f"tab-tree-setup-{deferred:d}"
+                _, two, _ = _seed_chat(chat, ["one", "two", "three"])
+                _open_by_task_id(self.server, tab, chat, two)
+                errors: list[BaseException] = []
+                run = threading.Thread(target=run_recording, args=(functools.partial(
+                    _run_and_wait, self.server, tab, "four task", self.repo,
+                ), errors))
+                before = len(self.capture.prompts)
+                held = Pause(task_runner._TaskRunnerMixin._take_continued_task.__code__, any_call)
+                try:
+                    with held:
+                        run.start()
+                        assert held.paused.wait(60)
+                        self.server._handle_command({
+                            "type": "resumeSession", "chatId": chat, "tabId": tab,
+                            "replayConnId": "conn-1", "deferred": deferred,
+                        })
+                        assert tab not in self.server._tab_opened_task_ids
+                finally:
+                    run.join(60)
+                assert not run.is_alive() and not errors, errors
+                assert not held.expired, "the run was released by the hold's timeout"
+                (prompt,) = self.capture.prompts[before:]
+                assert _context_tasks(prompt) == ["one task", "two task"], prompt
 
     def test_task_named_by_the_page_is_continued_and_takes_the_pin(self) -> None:
         one, two, _ = _seed_chat("chatP", ["one", "two", "three"])
@@ -354,12 +402,12 @@ class TestChatTree(_ChainContextBase):
         # one: it asked the daemon for nothing and comes with the run.
         self.server._run_task({
             "type": "run", "prompt": "four task",
-            "model": "claude-fable-5", "workDir": self.tmpdir,
+            "model": _MODEL, "workDir": self.repo,
             "tabId": tab, "chatId": "chatP", "continueTaskId": one,
         })
         self.server._run_task({
             "type": "run", "prompt": "five task",
-            "model": "claude-fable-5", "workDir": self.tmpdir,
+            "model": _MODEL, "workDir": self.repo,
             "tabId": tab,
         })
         assert _chat_of("four task") == _chat_of("five task") == "chatP"
@@ -375,17 +423,16 @@ class TestChatTree(_ChainContextBase):
         tab = "tab-tree-leftover"
         # Typed while the run is on and never read by it: the daemon
         # runs it next, as a task of its own, from the run's command.
-        self.capture.during_first_run = functools.partial(
+        with _past_the_last_look(functools.partial(
             self.server._cmd_run, {"tabId": tab, "prompt": "four task"},
-        )
-        self.server._run_task({
-            "type": "run", "prompt": "three task",
-            "model": "claude-fable-5", "workDir": self.tmpdir,
-            "tabId": tab, "chatId": "chatQ", "continueTaskId": one,
-        })
-        deadline = time.monotonic() + 60
-        while len(self.capture.prompts) < 2 and time.monotonic() < deadline:
-            time.sleep(0.05)
+        )):
+            self.server._run_task({
+                "type": "run", "prompt": "three task",
+                "model": _MODEL, "workDir": self.repo,
+                "tabId": tab, "chatId": "chatQ", "continueTaskId": one,
+            })
+        # The daemon's run of ``four`` has ended, not just started.
+        join_run_workers(self.earlier)
 
         first, second = self.capture.prompts
         assert _context_tasks(first) == ["one task"], first
@@ -404,16 +451,9 @@ class TestChatTree(_ChainContextBase):
         """Run *prompt* (plus the wire *fields*) in *tab* and whatever is queued behind it."""
         self.server._run_task({
             "type": "run", "prompt": prompt,
-            "model": "claude-fable-5", "workDir": self.tmpdir,
+            "model": _MODEL, "workDir": self.repo,
             "tabId": tab, **fields,
         })
-
-    def _wait_for(self, done: Callable[[], bool]) -> None:
-        """Wait for a run the daemon starts itself (a hang guard, not a latency bound)."""
-        deadline = time.monotonic() + 60
-        while not done() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert done()
 
     def test_task_queued_on_a_run_continues_the_task_loaded_before_it(self) -> None:
         one, _ = _seed_chat("chatK", ["one", "two"])
@@ -456,10 +496,11 @@ class TestChatTree(_ChainContextBase):
         # runs it next, as a run of its own, and it keeps the click.
         self._send_during_first_run(tab, "<task>/sync help</task>", continueTaskId=one)
         self._run(tab, "three task", chatId="chatC2")
-        self._wait_for(lambda: th._get_db().execute(
+        join_run_workers(self.earlier)
+        assert th._get_db().execute(
             "SELECT 1 FROM task_history WHERE task = '/sync help' AND result != ?",
             ("Agent Failed Abruptly",),
-        ).fetchone() is not None)
+        ).fetchone() is not None
 
         assert len(self.capture.prompts) == 1, "a help exchange runs no agent"
         assert _lineage_of("/sync help") == ["one task", "/sync help"]
@@ -470,22 +511,15 @@ class TestChatTree(_ChainContextBase):
 
         tab = "tab-tree-late"
 
-        def send_after_the_last_drain() -> None:
-            # The run's loop is past its last look at the queue: the
-            # task waits as a message of the tab for the daemon to run
-            # it next, and is still a task of its own.
-            with agent_state.STATE_LOCK:
-                state = agent_state.find_by_tab(tab)
-                assert state is not None
-                state.followup_queue_closed = True
-            self.server._handle_command({
-                "type": "appendUserMessage", "tabId": tab,
-                "prompt": "<task>four task</task>", "continueTaskId": one,
-            })
-
-        self.capture.during_first_run = send_after_the_last_drain
-        self._run(tab, "three task", chatId="chatE")
-        self._wait_for(lambda: len(self.capture.prompts) == 2)
+        # The run's loop is past its last look at the queue: the task
+        # waits as a message of the tab for the daemon to run it next,
+        # and is still a task of its own.
+        with _past_the_last_look(functools.partial(self.server._handle_command, {
+            "type": "appendUserMessage", "tabId": tab,
+            "prompt": "<task>four task</task>", "continueTaskId": one,
+        })):
+            self._run(tab, "three task", chatId="chatE")
+        join_run_workers(self.earlier)
 
         _, four = self.capture.prompts
         assert _context_tasks(four) == ["one task"], four
@@ -509,16 +543,16 @@ class TestChatTree(_ChainContextBase):
             assert routed is True
             task_runner._end_run_before_loop(state)
             reruns, redispatch, _ = self.server._release_run_state(
-                state, {"tabId": tab}, tab, "", "claude-fable-5",
+                state, {"tabId": tab}, tab, "", _MODEL,
             )
         assert redispatch
         assert [str(prompt) for prompt, _ in reruns] == ["<task>four task</task>"]
         self.server._redispatch_leftover_prompts(
-            {"type": "run", "model": "claude-fable-5", "workDir": self.tmpdir,
+            {"type": "run", "model": _MODEL, "workDir": self.repo,
              "tabId": tab, "chatId": "chatV"},
             reruns,
         )
-        self._wait_for(lambda: len(self.capture.prompts) == 1)
+        join_run_workers(self.earlier)
 
         (four,) = self.capture.prompts
         assert _context_tasks(four) == ["one task"], four
@@ -532,14 +566,14 @@ class TestChatTree(_ChainContextBase):
         # ``/xxx help`` is answered without an agent, by a row of the chat.
         self.server._run_task({
             "type": "run", "prompt": "/sync help",
-            "model": "claude-fable-5", "workDir": self.tmpdir,
+            "model": _MODEL, "workDir": self.repo,
             "tabId": tab, "chatId": "chatH",
         })
         assert not self.capture.prompts, "a help exchange runs no agent"
         assert _lineage_of("/sync help") == ["one task", "/sync help"]
         assert _chat_of("/sync help") == "chatH"
 
-        _run_and_wait(self.server, tab, "three task", self.tmpdir)
+        _run_and_wait(self.server, tab, "three task", self.repo)
         prompt = self.capture.prompts[0]
         assert _context_tasks(prompt) == ["one task", "/sync help"], prompt
 
@@ -555,7 +589,7 @@ class TestChainContextCleared(_ChainContextBase):
         self.server._handle_command({
             "type": "resumeSession", "chatId": "chatA", "tabId": tab,
         })
-        _run_and_wait(self.server, tab, "post-clear check", self.tmpdir)
+        _run_and_wait(self.server, tab, "post-clear check", self.repo)
 
         prompt = self.capture.prompts[0]
         assert _context_tasks(prompt) == ["one task", "two task"], prompt
@@ -565,7 +599,7 @@ class TestChainContextCleared(_ChainContextBase):
 
         tab = "tab-fallback"
         _open_by_task_id(self.server, tab, "chatE", "missing-task-id")
-        _run_and_wait(self.server, tab, "fallback check", self.tmpdir)
+        _run_and_wait(self.server, tab, "fallback check", self.repo)
 
         prompt = self.capture.prompts[0]
         assert _context_tasks(prompt) == ["koala task"], prompt
@@ -577,7 +611,7 @@ class TestChainContextCleared(_ChainContextBase):
         tab = "tab-clear-newchat"
         _open_by_task_id(self.server, tab, "chatA", one)
         self.server._handle_command({"type": "newChat", "tabId": tab})
-        _run_and_wait(self.server, tab, "fresh chat check", self.tmpdir)
+        _run_and_wait(self.server, tab, "fresh chat check", self.repo)
 
         prompt = self.capture.prompts[0]
         assert "Previous tasks and results" not in prompt, prompt

@@ -18,7 +18,9 @@ recorded with the difference instead of its own usage.
 The scripted agent below follows the real ``run`` contract by calling
 the real ``_reset`` (the same code path production runs take) before
 recording the subtask's usage, so the runner sees exactly the counter
-values a live agent produces.
+values a live agent produces.  The run names a loopback stand-in model
+endpoint with a dummy key, so the runner admits it with no provider
+configured and no developer account is ever selected.
 """
 
 from __future__ import annotations
@@ -33,11 +35,15 @@ import pytest
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _add_task
-from kiss.core.models.model_info import get_available_models
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
 
 _USAGE: dict[str, tuple[int, float, int]] = {
     "a0902 first": (300, 0.30, 6),
@@ -104,7 +110,7 @@ class _ResettingAgent(ChatSorcarAgent):
 
 
 def _fetch_rows(tasks: list[str]) -> dict[str, tuple[int, float, int]]:
-    """Fetch ``(tokens, cost, steps)`` per task text from the history DB."""
+    """Fetch ``(tokens, cost, steps)`` per task text from the history DB: one row each."""
     conn = sqlite3.connect(str(persistence._DB_PATH))
     try:
         rows = conn.execute(
@@ -114,27 +120,38 @@ def _fetch_rows(tasks: list[str]) -> dict[str, tuple[int, float, int]]:
         ).fetchall()
     finally:
         conn.close()
+    assert sorted(r[0] for r in rows) == sorted(tasks), rows
     return {r[0]: (r[1], r[2], r[3]) for r in rows}
+
+
+def _finish(request: dict[str, Any]) -> dict[str, Any]:
+    """Answer any model call with ``finish`` (the scripted agent makes none)."""
+    return finish_response()
 
 
 @pytest.fixture
 def server_and_printer(
-    tmp_path: Path,
-) -> Iterator[tuple[AgentServer, _CapturePrinter, str]]:
-    models = get_available_models()
-    if not models:
-        pytest.skip("no models configured in this environment")
-    printer = _CapturePrinter()
-    server = AgentServer(printer)
-    yield server, printer, models[0]
-    with agent_state.STATE_LOCK:
-        for st in list(agent_state.agent_states.values()):
-            if st.tab_id.startswith("a0902"):
-                agent_state.agent_states.pop(st.task_id, None)
+    empty_history: None,
+) -> Iterator[tuple[AgentServer, _CapturePrinter, dict[str, Any]]]:
+    """An ``AgentServer`` with a capturing printer, and the stand-in model's ``modelConfig``.
+
+    The history starts empty, so each row read back is this test's run.
+    """
+    model = StandInModelServer(_finish)
+    try:
+        printer = _CapturePrinter()
+        server = AgentServer(printer)
+        yield server, printer, model.model_config
+    finally:
+        model.stop()
+        with agent_state.STATE_LOCK:
+            for st in list(agent_state.agent_states.values()):
+                if st.tab_id.startswith("a0902"):
+                    agent_state.agent_states.pop(st.task_id, None)
 
 
 def _run(
-    server: AgentServer, model: str, tmp_path: Path, tab_id: str, prompt: str,
+    server: AgentServer, model_config: dict[str, Any], tmp_path: Path, tab_id: str, prompt: str,
 ) -> _ResettingAgent:
     agent = _ResettingAgent("Sorcar")
     # A previous task on the tab left the agent (and thus its counters)
@@ -151,7 +168,9 @@ def _run(
         "tabId": tab_id,
         "prompt": prompt,
         "workDir": str(tmp_path),
-        "model": model,
+        "model": STANDIN_MODEL,
+        "modelConfig": model_config,
+        "classifyTasks": False,
         "useWorktree": False,
         "autoCommit": False,
         "_state_key": state.task_id,
@@ -160,16 +179,15 @@ def _run(
 
 
 def test_each_subtask_row_records_its_own_usage(
-    server_and_printer: tuple[AgentServer, _CapturePrinter, str],
+    server_and_printer: tuple[AgentServer, _CapturePrinter, dict[str, Any]],
     tmp_path: Path,
 ) -> None:
-    server, _printer, model = server_and_printer
+    server, _printer, model_config = server_and_printer
     _run(
-        server, model, tmp_path, "a0902-rows",
+        server, model_config, tmp_path, "a0902-rows",
         "<task>a0902 first</task>\n<task>a0902 second</task>",
     )
     rows = _fetch_rows(["a0902 first", "a0902 second"])
-    assert set(rows) == {"a0902 first", "a0902 second"}
     for task_text, (tokens, cost, steps) in rows.items():
         want_tokens, want_cost, want_steps = _USAGE[task_text]
         assert tokens == want_tokens, (
@@ -182,12 +200,12 @@ def test_each_subtask_row_records_its_own_usage(
 
 
 def test_failure_banner_reports_the_failed_subtasks_own_usage(
-    server_and_printer: tuple[AgentServer, _CapturePrinter, str],
+    server_and_printer: tuple[AgentServer, _CapturePrinter, dict[str, Any]],
     tmp_path: Path,
 ) -> None:
-    server, printer, model = server_and_printer
+    server, printer, model_config = server_and_printer
     _run(
-        server, model, tmp_path, "a0902-banner",
+        server, model_config, tmp_path, "a0902-banner",
         "<task>a0902 first</task>\n<task>a0902 third fails</task>",
     )
     banners = [

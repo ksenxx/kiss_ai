@@ -34,13 +34,11 @@ const assert = require('assert');
 const h = require('./ui_antipattern_harness');
 const {typeInto, waitFor, persistedDrafts} = require('./simplify2_harness');
 const {barButtons} = require('./worktree_bar_helpers');
+const {pastePng} = require('./attachment_helpers');
 
 const {test, report} = h.makeRunner();
 
-const FILE_ENTRIES = [
-  {name: 'foo.py', path: h.WD + '/foo.py', isDir: false},
-  {name: 'src', path: h.WD + '/src', isDir: true},
-];
+const {FILE_ENTRIES} = h;
 
 function switchWorkDir(win, dir) {
   h.send(win, {type: 'configData', config: {work_dir: dir}});
@@ -111,6 +109,25 @@ function closeControl(win) {
   return win.document.querySelector('.chat-tab.content-tab .chat-tab-close');
 }
 
+/**
+ * Open a dirty file tab and arm Save and close on it: the save is in
+ * flight, the tab still open.  Returns the save's token.
+ */
+async function pendingSaveAndClose(ctx) {
+  const {win, posted} = ctx;
+  await h.openDirtyContentTab(ctx);
+  h.click(win, closeControl(win));
+  h.click(win, h.questionButton(dirtyQuestion(win), 'Save and close'));
+  const saves = h.ofType(posted, 'saveFile');
+  assert.strictEqual(saves.length, 1, 'the save is in flight');
+  return saves[0].token;
+}
+
+/** The daemon reports the save of *token* done. */
+function landSave(win, token) {
+  h.send(win, {type: 'fileSaved', token, ok: true, version: 'ver-2'});
+}
+
 /** The text of the notice of a refused sidebar action, or null. */
 function actionError(win) {
   const notice = h.toast(win, 'sidebar-action-error');
@@ -119,15 +136,17 @@ function actionError(win) {
   );
 }
 
-/**
- * The daemon is back as a new version: its `tipsData` folds every
- * section of the side panel's stack.  It is the one fold that needs no
- * gesture of the user's, so the one that can happen under an open menu
- * (a press on a section's chevron closes the menu first).
- */
-function foldSections(win) {
-  const version = '2026.12.18';
-  h.send(win, {type: 'tipsData', tips: [], show: false, version});
+/** A file arrives over an app without a user click closing its row menu. */
+function openFileOverMenu(win, row) {
+  h.send(win, {
+    type: 'fileContent',
+    tabId: win._testApi.getActiveTabId(),
+    path: h.WD + '/other.txt',
+    name: 'other.txt',
+    content: 'another tab',
+  });
+  assert.strictEqual(row.closest('.kapp-tab-view').style.display, 'none');
+  assert.ok(!h.byId(win, 'sidebar-context-menu').hidden, 'menu still open');
 }
 
 /** Rename the Explorer entry at *from* to *to*; returns the request. */
@@ -147,18 +166,6 @@ function exists(win, request, error) {
     error: error || 'exists',
     exists: true,
   });
-}
-
-/** Paste a tiny PNG into the composer, as the clipboard does. */
-function pastePng(win, name) {
-  const file = new win.File([new Uint8Array([137, 80, 78, 71])], name, {
-    type: 'image/png',
-  });
-  const ev = new win.Event('paste', {bubbles: true, cancelable: true});
-  Object.defineProperty(ev, 'clipboardData', {
-    value: {items: [{kind: 'file', getAsFile: () => file}]},
-  });
-  h.byId(win, 'task-input').dispatchEvent(ev);
 }
 
 async function main() {
@@ -256,23 +263,14 @@ async function main() {
 
   await test('R1-3 Keep editing withdraws a pending save-and-close; the save still lands', async () => {
     const ctx = h.makePage();
-    const {win, posted, created} = ctx;
-    await h.openDirtyContentTab(ctx);
-    h.click(win, closeControl(win));
-    h.click(win, h.questionButton(dirtyQuestion(win), 'Save and close'));
-    const saves = h.ofType(posted, 'saveFile');
-    assert.strictEqual(saves.length, 1, 'the save is in flight');
+    const {win, created} = ctx;
+    const token = await pendingSaveAndClose(ctx);
     // Second thoughts before the reply: close again, then Keep editing.
     h.click(win, closeControl(win));
     const again = dirtyQuestion(win);
     assert.ok(again, 'the question is asked again');
     h.click(win, h.questionButton(again, 'Keep editing'));
-    h.send(win, {
-      type: 'fileSaved',
-      token: saves[0].token,
-      ok: true,
-      version: 'ver-2',
-    });
+    landSave(win, token);
     assert.strictEqual(h.contentTabStrips(win).length, 1, 'the tab stays');
     assert.ok(
       !win.document.querySelector('.chat-tab.content-tab .chat-tab-dirty'),
@@ -284,20 +282,12 @@ async function main() {
 
   await test('R1-3 Escape on the re-asked question also withdraws the pending close', async () => {
     const ctx = h.makePage();
-    const {win, posted} = ctx;
-    await h.openDirtyContentTab(ctx);
-    h.click(win, closeControl(win));
-    h.click(win, h.questionButton(dirtyQuestion(win), 'Save and close'));
-    const saves = h.ofType(posted, 'saveFile');
+    const {win} = ctx;
+    const token = await pendingSaveAndClose(ctx);
     h.click(win, closeControl(win));
     h.key(win, win.document.activeElement, 'Escape');
     assert.strictEqual(dirtyQuestion(win), null, 'Escape closed the question');
-    h.send(win, {
-      type: 'fileSaved',
-      token: saves[0].token,
-      ok: true,
-      version: 'v2',
-    });
+    landSave(win, token);
     assert.strictEqual(h.contentTabStrips(win).length, 1, 'the tab stays');
     win.close();
   });
@@ -306,12 +296,9 @@ async function main() {
 
   await test('R1-4 cancelling a question returns focus to the opener', async () => {
     const ctx = h.makePage();
-    const {win, posted} = ctx;
-    await h.openDirtyContentTab(ctx);
+    const {win} = ctx;
     // First arm a save-and-close, so the cancel has an effect to prove.
-    h.click(win, closeControl(win));
-    h.click(win, h.questionButton(dirtyQuestion(win), 'Save and close'));
-    const saves = h.ofType(posted, 'saveFile');
+    const token = await pendingSaveAndClose(ctx);
     const control = closeControl(win);
     control.focus();
     h.key(win, control, 'Enter');
@@ -335,12 +322,7 @@ async function main() {
       control,
       'focus is back on the close control, not on body',
     );
-    h.send(win, {
-      type: 'fileSaved',
-      token: saves[0].token,
-      ok: true,
-      version: 'v2',
-    });
+    landSave(win, token);
     assert.strictEqual(
       h.contentTabStrips(win).length,
       1,
@@ -782,6 +764,7 @@ async function main() {
     });
     await h.sleep(0);
     created[0].editor._type('edited');
+    h.showApp(win, 'explorer');
     const sent = h.ofType(posted, 'fsAction').length;
     h.click(win, h.questionButton(clash(), 'Replace'));
     const asked = h.all(win, '.inline-question');
@@ -793,10 +776,10 @@ async function main() {
     assert.strictEqual(asked[0].parentNode, src, 'in the same row');
     h.click(win, h.questionButton(asked[0], 'Keep editing'));
     assert.strictEqual(h.ofType(posted, 'fsAction').length, sent, 'kept');
-    // Another tab of the pane is picked before the daemon answers: the
-    // Explorer is not on screen to ask in.
+    // Another app is opened before the daemon answers: the Explorer
+    // is not on screen to ask in.
     const late = paste();
-    h.showPane(win, 'meta-scm-tab');
+    h.showApp(win, 'source-control');
     exists(win, late);
     assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
     assert.strictEqual(
@@ -905,14 +888,10 @@ async function main() {
     h.click(win, h.questionButton(h.question(win, 'fs-delete'), 'Delete'));
     assert.strictEqual(actionError(win), gone('a.txt'));
     assert.strictEqual(h.ofType(posted, 'fsAction').length, 3, 'none sent');
-    // A new version of the daemon folds the Explorer under the open
-    // menu of b.txt, which the tree lists still.
+    // A file takes the place of Explorer under the open menu of b.txt,
+    // which the tree lists still.
     h.rightClick(win, rows[1]);
-    foldSections(win);
-    assert.ok(
-      rows[1].closest('.meta-section').classList.contains('collapsed'),
-      'precondition: the Explorer is folded',
-    );
+    openFileOverMenu(win, rows[1]);
     h.click(win, h.menuItem(win, 'Delete'));
     assert.strictEqual(h.all(win, '.inline-question').length, 0, 'not asked');
     assert.strictEqual(actionError(win), gone('b.txt'));
@@ -1123,29 +1102,20 @@ async function main() {
     win.close();
   });
 
-  await test('C1 a clash answered under a panel that fills the window is reported; in the Explorer that fills it, folded or not, and in a drawer over the chat that fills a phone, it is asked', () => {
+  await test('C1 a clash covered by an expanded panel is reported; in an expanded content pane or a phone showing Explorer it is asked', () => {
     const {win, posted} = h.makePage({scripts: ['panelExpand.js']});
     // Connected, the page shows #app, which a panel can then fill.
     h.send(win, {type: 'daemonStatus', connected: true});
     const entries = ['a', 'b'].map(name => ({name, isDir: false}));
     h.openExplorer(win, posted, entries);
-    const explorer = h.byId(win, 'explorer-tree').closest('.meta-section');
-    for (const [panel, folds] of [
-      [h.byId(win, 'app'), false],
-      [h.byId(win, 'sidebar'), false],
-      [explorer, false],
-      // A new version of the daemon folds every section of the stack:
-      // the one that fills the window shows what it holds all the same.
-      [explorer, true],
-    ]) {
+    const content = h.byId(win, 'content-pane');
+    for (const panel of [h.byId(win, 'app'), h.byId(win, 'sidebar'), content]) {
       const request = renameTo(win, posted, h.WD + '/a', 'b');
       win.PanelExpand.expand(panel);
       assert.strictEqual(win.PanelExpand.expanded(), panel, 'precondition');
-      if (folds) foldSections(win);
-      assert.strictEqual(explorer.classList.contains('collapsed'), folds);
       exists(win, request);
       const asked = h.all(win, '.inline-question');
-      if (panel === explorer) {
+      if (panel === content) {
         assert.strictEqual(asked.length, 1, 'asked in the Explorer on screen');
         assert.strictEqual(
           asked[0].parentNode,
@@ -1165,16 +1135,15 @@ async function main() {
       win.PanelExpand.close();
     }
     win.close();
-    // On a phone the drawers open over a chat that fills the window.
+    // On a phone Explorer replaces the chat even when #app fills the window.
     const phone = h.makePage({narrow: true, scripts: ['panelExpand.js']});
     h.send(phone.win, {type: 'daemonStatus', connected: true});
-    h.click(phone.win, h.byId(phone.win, 'meta-drawer-btn'));
     h.openExplorer(phone.win, phone.posted, entries);
     const request = renameTo(phone.win, phone.posted, h.WD + '/a', 'b');
     phone.win.PanelExpand.expand(h.byId(phone.win, 'app'));
     exists(phone.win, request);
     const asked = h.all(phone.win, '.inline-question');
-    assert.strictEqual(asked.length, 1, 'asked in the drawer over the chat');
+    assert.strictEqual(asked.length, 1, 'asked in the Explorer on screen');
     assert.strictEqual(
       asked[0].parentNode,
       h.explorerRow(phone.win, h.WD + '/b'),
@@ -1265,7 +1234,7 @@ async function main() {
     win.close();
   });
 
-  await test('C1 a commit menu whose commit is gone, or whose drawer is closed or section folded, asks nothing and leaves an open question alone', () => {
+  await test('C1 a commit menu whose commit is gone or whose app is off screen asks nothing and leaves an open question alone', () => {
     const gone =
       'Source Control no longer shows the repository of commit ' +
       h.SHA_B.slice(0, 7) +
@@ -1291,44 +1260,41 @@ async function main() {
     assert.strictEqual(draft.previousElementSibling, commitRow(win, h.SHA_A));
     assert.strictEqual(actionError(win), gone);
     win.close();
-    // On the phone the drawer of the graph closes under the open menu.
+    // On a phone the chat takes the place of the graph under the menu.
     const phone = h.makePage({narrow: true});
-    const drawerBtn = h.byId(phone.win, 'meta-drawer-btn');
-    h.click(phone.win, drawerBtn);
+    const chat = phone.win._testApi.getActiveTabId();
     h.openScm(phone.win, phone.posted);
-    answerScm(phone.win, phone.posted, h.WD, [h.SHA_B]);
     h.rightClick(phone.win, commitRow(phone.win, h.SHA_B));
-    h.click(phone.win, drawerBtn);
-    assert.ok(h.byId(phone.win, 'meta-panel').hasAttribute('inert'), 'closed');
+    phone.win._testApi.switchToTab(chat);
+    assert.strictEqual(
+      h.byId(phone.win, 'content-tab-area').style.display,
+      'none',
+    );
+    assert.ok(!h.byId(phone.win, 'sidebar-context-menu').hidden);
     h.click(phone.win, h.menuItem(phone.win, 'Create Branch...'));
     assert.strictEqual(h.all(phone.win, '.inline-question').length, 0);
     assert.strictEqual(actionError(phone.win), gone);
     phone.win.close();
-    // A new version of the daemon folds the section of the graph under
-    // the open menu.
-    const folded = h.makePage();
-    h.openScm(folded.win, folded.posted);
-    const rowA = commitRow(folded.win, h.SHA_A);
-    h.runMenuItem(folded.win, rowA, 'Create Branch...');
-    const kept = h.question(folded.win, 'git-create-branch');
-    h.rightClick(folded.win, commitRow(folded.win, h.SHA_B));
-    foldSections(folded.win);
-    assert.ok(
-      rowA.closest('.meta-section').classList.contains('collapsed'),
-      'precondition: the section of the graph is folded',
-    );
-    h.click(folded.win, h.menuItem(folded.win, 'Create Branch...'));
-    assert.strictEqual(h.question(folded.win, 'git-create-branch'), kept);
+    // On a desktop a file takes the place of the graph under the menu.
+    const covered = h.makePage();
+    h.openScm(covered.win, covered.posted);
+    const rowA = commitRow(covered.win, h.SHA_A);
+    h.runMenuItem(covered.win, rowA, 'Create Branch...');
+    const kept = h.question(covered.win, 'git-create-branch');
+    h.rightClick(covered.win, commitRow(covered.win, h.SHA_B));
+    openFileOverMenu(covered.win, rowA);
+    h.click(covered.win, h.menuItem(covered.win, 'Create Branch...'));
+    assert.strictEqual(h.question(covered.win, 'git-create-branch'), kept);
     assert.strictEqual(kept.previousElementSibling, rowA, 'not replaced');
-    assert.strictEqual(actionError(folded.win), gone);
+    assert.strictEqual(actionError(covered.win), gone);
     // Cancelled, it does not send the focus to its row, out of sight.
     h.questionInput(kept).focus();
-    h.key(folded.win, h.questionInput(kept), 'Escape');
+    h.key(covered.win, h.questionInput(kept), 'Escape');
     assert.strictEqual(
-      folded.win.document.activeElement,
-      h.byId(folded.win, 'task-input'),
+      covered.win.document.activeElement,
+      h.byId(covered.win, 'task-input'),
     );
-    folded.win.close();
+    covered.win.close();
   });
 
   // ---- R2-1 -----------------------------------------------------------

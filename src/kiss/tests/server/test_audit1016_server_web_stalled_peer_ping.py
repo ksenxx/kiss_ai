@@ -63,20 +63,43 @@ async def _flood(conn: ServerConnection, done: asyncio.Event) -> None:
         done.set()
 
 
+def _restore_config(text: str | None) -> None:
+    """Put the user config file back to *text* (``None``: there was none)."""
+    if text is not None:
+        CONFIG_PATH.write_text(text)
+    elif CONFIG_PATH.exists():
+        CONFIG_PATH.unlink()
+
+
+async def _cancel_and_wait(task: asyncio.Task[None]) -> None:
+    """Cancel *task* and wait until it has ended."""
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
 class TestStalledPeerPing(IsolatedAsyncioTestCase):
     """A ping of a peer that stopped reading ends within the send timeout."""
 
     async def asyncSetUp(self) -> None:
         self.port = find_free_port()
-        self._orig_config = CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
+        self.addCleanup(
+            _restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None,
+        )
         save_config({"remote_password": ""})
+        work_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(work_dir.cleanup)
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=self.port,
-            work_dir=tempfile.mkdtemp(),
+            work_dir=work_dir.name,
             use_tunnel=False,
         )
         self.server._printer._send_timeout = 1.0
+        # Registered before the start: a setup that fails halfway (a
+        # failed start, a failed watcher stop) skips asyncTearDown, and
+        # the cleanup still stops whatever the start brought up.
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
         # The ping must end on its own account: stop the daemon's own
         # periodic senders (the version check's ``update_available``
@@ -98,13 +121,6 @@ class TestStalledPeerPing(IsolatedAsyncioTestCase):
         # only 5 s for it.
         await asyncio.to_thread(sea_commands.stop_registry_watcher, 60.0)
         await asyncio.to_thread(self.server._stop_sea_command_watcher)
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
 
     async def _connect(self) -> tuple[object, ServerConnection]:
         """Open one authenticated browser peer; return (client, server endpoint)."""
@@ -128,7 +144,7 @@ class TestStalledPeerPing(IsolatedAsyncioTestCase):
 
         gone = asyncio.Event()
         flood = asyncio.create_task(_flood(endpoint, gone))
-        self.addCleanup(flood.cancel)
+        self.addAsyncCleanup(_cancel_and_wait, flood)
         # Wait until the server side is held in the drain for good: the
         # loopback socket buffers grow for a while before they are
         # full, so the transport must keep unsent bytes continuously,
@@ -143,7 +159,8 @@ class TestStalledPeerPing(IsolatedAsyncioTestCase):
             elif time.monotonic() - stalled_since >= 1.0:
                 break
             await asyncio.sleep(0.05)
-        self.assertIsNotNone(stalled_since, "the peer never blocked the server's writes")
+        else:
+            self.fail("the peer never blocked the server's writes for a whole second")
 
         # Bounded by the longest legitimate wait a bounded ping can make
         # (the pong timeout, should the ping frame itself squeeze
@@ -163,7 +180,14 @@ class TestStalledPeerPing(IsolatedAsyncioTestCase):
         self.assertTrue(
             endpoint.transport.is_closing(), "stalled peer's transport must close",
         )
-        self.assertNotIn(endpoint, self.server._printer._remote_clients)
+        # ``gone`` only says the flood's send failed; the connection
+        # handler unregisters the peer when it ends, a moment later.
+        deadline = time.monotonic() + 5
+        while endpoint in self.server._printer._remote_clients:
+            self.assertLess(
+                time.monotonic(), deadline, "the dropped peer stayed registered",
+            )
+            await asyncio.sleep(0.02)
 
     async def test_ping_of_reading_peer_delivers_heartbeat(self) -> None:
         client, endpoint = await self._connect()

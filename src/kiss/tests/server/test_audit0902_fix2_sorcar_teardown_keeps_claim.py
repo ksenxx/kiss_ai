@@ -27,7 +27,6 @@ process would build, and a real retry once the lock is gone.
 
 from __future__ import annotations
 
-import subprocess
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -39,6 +38,7 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import kiss_wt_branches
 from kiss.tests.server.parallel_agent_harness import IsolatedKissHome, OfflineFastModel
 
 
@@ -108,14 +108,6 @@ def env() -> Iterator[_Env]:
         e.cleanup()
 
 
-def _wt_branches(repo: Path) -> list[str]:
-    out = subprocess.run(
-        ["git", "-C", str(repo), "branch", "--list", "kiss/wt-*"],
-        capture_output=True, text=True, check=True,
-    ).stdout
-    return [line.strip().lstrip("+* ").strip() for line in out.splitlines() if line.strip()]
-
-
 def _same_daemon_reclaim(env: _Env) -> int:
     """Run the reclaim exactly as another task in this daemon would.
 
@@ -130,9 +122,17 @@ def _same_daemon_reclaim(env: _Env) -> int:
     )
 
 
-def _assert_untouched(env: _Env, agent: ChatSorcarAgent, wt_dir: Path, branch: str) -> None:
+def _close_recording(server: AgentServer, tab_id: str, errors: list[BaseException]) -> None:
+    """Close *tab_id* on a worker thread, recording what it raises for the test."""
+    try:
+        server._close_tab(tab_id)
+    except BaseException as exc:
+        errors.append(exc)
+
+
+def _assert_untouched(env: _Env, wt_dir: Path, branch: str) -> None:
     assert wt_dir.is_dir(), "the kept worktree directory was deleted"
-    assert branch in _wt_branches(env.repo), "the kept branch was deleted"
+    assert branch in kiss_wt_branches(env.repo), "the kept branch was deleted"
     assert not (env.repo / "agent.txt").exists(), "unaccepted work was published to main"
     assert (wt_dir / "agent.txt").is_file()
 
@@ -169,11 +169,11 @@ def test_close_tab_with_marker_failure_survives_same_daemon_reclaim(env: _Env) -
 
         # A second task in the same daemon runs its reclaim pass now.
         assert _same_daemon_reclaim(env) == 0
-        _assert_untouched(env, agent, wt_dir, branch)
+        _assert_untouched(env, wt_dir, branch)
         # (c) even a reclaim that sees NO live exclusion (the own-pid
         # exemption is what made this destructive) respects the claim.
         assert GitWorktreeOps.reclaim_orphaned_worktrees(env.repo, exclude_branches=set()) == 0
-        _assert_untouched(env, agent, wt_dir, branch)
+        _assert_untouched(env, wt_dir, branch)
         # Still not on disk: only the process-local claim protected it.
         assert not GitWorktreeOps._preserve_marker_on_disk(env.repo, branch)
     finally:
@@ -188,7 +188,7 @@ def test_close_tab_with_marker_failure_survives_same_daemon_reclaim(env: _Env) -
     assert agent._wt is None
     assert not agent._wt_pending
     assert agent_state.find_by_tab(tab_id) is None
-    _assert_untouched(env, agent, wt_dir, branch)
+    _assert_untouched(env, wt_dir, branch)
     # With the marker durable the process-local claim is gone: a reclaim
     # in a fresh process would now rely on the marker alone.
     marker = GitWorktreeOps._preserve_marker_path(env.repo, branch)
@@ -197,7 +197,7 @@ def test_close_tab_with_marker_failure_survives_same_daemon_reclaim(env: _Env) -
     assert not GitWorktreeOps.load_preserve_marker(env.repo, branch)
     GitWorktreeOps.save_preserve_marker(env.repo, branch)
     assert GitWorktreeOps.reclaim_orphaned_worktrees(env.repo, exclude_branches=set()) == 0
-    _assert_untouched(env, agent, wt_dir, branch)
+    _assert_untouched(env, wt_dir, branch)
 
 
 def test_deferred_disposal_with_marker_failure_keeps_state(env: _Env) -> None:
@@ -230,7 +230,7 @@ def test_deferred_disposal_with_marker_failure_keeps_state(env: _Env) -> None:
         assert branch in env.server.printer.live_worktree_branches()
         assert _same_daemon_reclaim(env) == 0
         assert GitWorktreeOps.reclaim_orphaned_worktrees(env.repo, exclude_branches=set()) == 0
-        _assert_untouched(env, agent, wt_dir, branch)
+        _assert_untouched(env, wt_dir, branch)
     finally:
         if lock.exists():
             lock.unlink()
@@ -240,7 +240,7 @@ def test_deferred_disposal_with_marker_failure_keeps_state(env: _Env) -> None:
     assert GitWorktreeOps.load_preserve_marker(env.repo, branch)
     assert agent._wt is None
     assert agent_state.find_by_tab(tab_id) is None
-    _assert_untouched(env, agent, wt_dir, branch)
+    _assert_untouched(env, wt_dir, branch)
 
 
 def test_concurrent_close_during_teardown_is_deferred_not_duplicated(env: _Env) -> None:
@@ -262,7 +262,9 @@ def test_concurrent_close_during_teardown_is_deferred_not_duplicated(env: _Env) 
         with calls_lock:
             calls["n"] += 1
         entered.set()
-        assert release.wait(timeout=30)
+        # Longer than every wait the test spends before it releases the gate.
+        if not release.wait(timeout=120):
+            raise AssertionError("the parked close was never released")
         return original()
 
     # Real agent, real preserve — only its entry is gated so the second
@@ -272,29 +274,36 @@ def test_concurrent_close_during_teardown_is_deferred_not_duplicated(env: _Env) 
     lock = env.repo / ".git" / "kiss-preserve"
     lock.rmdir()  # empty: the worktree setup removed its own marker
     lock.write_text("")
+    errors: list[BaseException] = []
+    first, second = (
+        threading.Thread(target=_close_recording, args=(env.server, tab_id, errors), daemon=True)
+        for _ in range(2)
+    )
     try:
-        first = threading.Thread(target=env.server._close_tab, args=(tab_id,), daemon=True)
         first.start()
         assert entered.wait(timeout=30)
-        second = threading.Thread(target=env.server._close_tab, args=(tab_id,), daemon=True)
         second.start()
         second.join(timeout=30)
         assert not second.is_alive(), "the second close blocked behind the first teardown"
         state = agent_state.find_by_tab(tab_id)
         assert state is not None and state.frontend_closed is True
-        release.set()
-        first.join(timeout=60)
-        assert not first.is_alive()
     finally:
-        if lock.exists():
+        # Release and join before the blocker goes: the parked close must
+        # finish while the marker still cannot be written.
+        release.set()
+        for worker in (first, second):
+            if worker.ident is not None:
+                worker.join(timeout=60)
+        if lock.exists() and not (first.is_alive() or second.is_alive()):
             lock.unlink()
+    assert not first.is_alive() and not second.is_alive(), "a close never finished"
+    assert errors == []
 
     assert calls["n"] == 1, "the worktree was retired more than once"
     assert agent._wt is wt
     assert agent_state.find_by_tab(tab_id) is not None
-    _assert_untouched(env, agent, wt_dir, branch)
+    _assert_untouched(env, wt_dir, branch)
 
-    release.set()
     env.server._close_tab(tab_id)
     assert calls["n"] == 2
     assert agent._wt is None

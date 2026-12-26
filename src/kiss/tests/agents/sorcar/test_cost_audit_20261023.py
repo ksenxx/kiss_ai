@@ -18,36 +18,37 @@
 No mocks: a temporary history database driven through the persistence
 API the daemon uses, and a real local ``/v1/messages`` server streaming
 to the real Anthropic SDK under a real ``KISSAgent``.
+
+Why the streamed turn of (2) is scripted: the provider alone decides how
+many tokens a turn writes to its cache and in which event it reports
+them, so no request makes a live model send a ``message_start`` split
+that is smaller than the aggregate its ``message_delta`` ends with.
+That combination of counters is reachable only with a server that
+streams it.  Not covered here, since it needs a paid Anthropic key:
+that a live streamed turn's cache writes are charged at the same rate.
 """
 
 from __future__ import annotations
 
 import json
-import shutil
-import tempfile
+from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar import persistence as th
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.model_info import calculate_cost
-from kiss.tests.agents.sorcar.test_history_date_range import (
-    _redirect,
-    _restore,
-    _set_timestamp,
-)
+from kiss.tests.agents.sorcar.test_history_date_range import _set_timestamp
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer, sse
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
 @pytest.fixture
-def history_db():
+def history_db(tmp_path: Path):
     """Point the persistence DB at an empty temporary directory."""
-    tmpdir = tempfile.mkdtemp()
-    saved = _redirect(tmpdir)
+    saved = redirect_persistence(tmp_path)
     yield
-    th._close_thread_db()
-    _restore(saved)
-    shutil.rmtree(tmpdir, ignore_errors=True)
+    restore_persistence(saved)
 
 
 def _llm_call(model: str, cost: float, tokens: int) -> dict[str, object]:

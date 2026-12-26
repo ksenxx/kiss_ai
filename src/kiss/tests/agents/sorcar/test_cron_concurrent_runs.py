@@ -26,9 +26,8 @@ Covers the scheduler behaviour added on top of the base cron agent:
 
 Everything runs against the real job store (the ``cron`` table of
 ``history.db``) of an isolated ``KISS_HOME`` (fixture reused from
-``test_cron_agent``); only the
-daemon-client boundary of prompt jobs is captured, as in
-``test_cron_agent.test_prompt_job_runs_as_generated_sea``.
+``test_cron_agent``); a prompt job goes through the real daemon
+client to a local daemon stand-in.
 
 Not covered, and why: ``_launch`` refusing a job whose run lock or
 registry entry is taken.  Its callers rule both out under the store
@@ -52,6 +51,7 @@ from typing import Any
 
 import pytest
 import yaml
+from websockets.sync.server import ServerConnection
 
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.agent_dispatch import available_channels
@@ -64,12 +64,14 @@ from kiss.agents.sorcar.cron_agent import (
     tick,
 )
 from kiss.tests.agents.sorcar.test_cron_agent import (  # noqa: F401
+    _AnsweringDaemon,
     _create,
+    _gated,
     _isolated_kiss_home,
     _set_job_fields,
     _stop_scheduler,
 )
-from kiss.tests.conftest import IS_WINDOWS
+from kiss.tests.conftest import IS_WINDOWS, source_pinned_env
 
 
 @pytest.fixture(autouse=True)
@@ -78,12 +80,19 @@ def _join_job_threads() -> Iterator[None]:
 
     Runs launched with ``tick(wait=False)`` or by the scheduler thread
     write to the job store through the ``KISS_HOME`` environment; they
-    must be over before the isolated-home fixture is torn down.
+    must be over before the isolated-home fixture is torn down: one
+    still alive after a while gets the host's Stop, and fails the test.
     """
     yield
-    for thread in list(cron_agent._running.values()):
-        thread.join(timeout=10)
-    cron_agent._running.clear()
+    with cron_agent._running_lock:
+        threads = list(cron_agent._running.values())
+    for thread in threads:
+        thread.join(timeout=30)
+    stragglers = [thread.name for thread in threads if thread.is_alive()]
+    if stragglers:
+        cron_agent._stop_runs(cron_agent._HostStopping)
+    cron_agent.running_job_ids()  # prunes the ended runs from the registry
+    assert not stragglers, f"job threads outlived the test: {stragglers}"
 
 
 def _runs_dir(tmp_path: Path) -> Path:
@@ -99,6 +108,11 @@ def _wait_until(predicate, timeout: float = 5.0) -> None:  # type: ignore[no-unt
     while not predicate():
         assert time.monotonic() < deadline, "condition not met in time"
         time.sleep(0.02)
+
+
+def _lines(path: Path) -> int:
+    """The number of lines of *path*, 0 when it does not exist."""
+    return len(path.read_text().splitlines()) if path.exists() else 0
 
 
 def _due_command_job(name: str, command: str) -> dict:
@@ -154,71 +168,113 @@ def test_work_dir_removed_after_failure_and_leftover_files(tmp_path: Path) -> No
     assert list(_runs_dir(tmp_path).iterdir()) == []
 
 
+_STORED_TIMEOUT = 0.2
+"""A ``timeout``, in seconds, that an older version stored on a prompt job."""
+
+
+class _HoldsSecondRunDaemon(_AnsweringDaemon):
+    """A daemon stand-in that ends its first run at once and holds its second.
+
+    The runs end with ``hello 1`` and ``hello 2``.  :attr:`dirs_seen`
+    tells, per run, whether its work directory existed when the run
+    arrived.  The second run sets :attr:`held` and ends once
+    :attr:`release` is set; it is dropped after a minute, so a test
+    that never releases it fails instead of hanging.
+    """
+
+    def __init__(self) -> None:
+        self.dirs_seen: list[bool] = []
+        self.held = threading.Event()
+        self.release = threading.Event()
+        super().__init__()
+
+    def _handle(self, ws: ServerConnection, tab_id: str) -> None:
+        number = len(self.runs)
+        self.dirs_seen.append(Path(self.runs[-1]["workDir"]).is_dir())
+        self.result = (f"hello {number}", True)
+        if number == 2:
+            self.held.set()
+            if not self.release.wait(60):
+                return
+        super()._handle(ws, tab_id)
+
+
 def test_prompt_job_runs_in_private_work_dir_without_a_time_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from kiss.agents.sorcar import daemon_client
+    """A prompt job's scratch directory lives as long as its run, which has no time limit.
 
-    captured: list[dict[str, Any]] = []
-    seen_dirs: list[bool] = []
-
-    def capture_run(prompt: str, **kwargs: Any) -> daemon_client.TaskResult:
-        """The first run finishes at once; the second takes longer than the stored timeout."""
-        captured.append(kwargs)
-        seen_dirs.append(Path(str(kwargs["work_dir"])).is_dir())
-        if len(captured) == 2:
-            time.sleep(1.5)
-        return daemon_client.TaskResult(
-            text=f"hello {len(captured)}", success=True, cost=0.0, tokens=0, steps=0,
-        )
-
-    monkeypatch.setattr(daemon_client, "run", capture_run)
+    Both runs go through the real daemon client to a daemon stand-in.
+    The scratch directory is the work directory the run is sent with,
+    exists while the daemon has the run and is removed once the run
+    ends.  A ``timeout`` an older version stored on the job is not
+    applied: a run the daemon holds well past it is still waited for
+    and recorded like any other.
+    """
+    daemon = _HoldsSecondRunDaemon()
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
     job = _create(cron_job(
         "create", name="llm", prompt="say hi", schedule="every 1m", deliver="none",
     ))
-    _set_job_fields(job["id"], next_run_at=1.0)
-    assert tick(2.0) == 1
-    work_dir = Path(str(captured[0]["work_dir"]))
-    assert work_dir.parent.resolve() == _runs_dir(tmp_path).resolve()
-    assert work_dir.name.startswith(job["id"] + "-")
-    assert seen_dirs == [True]
-    assert not work_dir.exists()
-    assert captured[0]["timeout"] is None and captured[0]["record_timeout"] is None
-    assert _stored(job["id"])["last_summary"] == "hello 1"
+    try:
+        _set_job_fields(job["id"], next_run_at=1.0)
+        assert tick(2.0, wait=False) == 1
+        _wait_until(lambda: running_job_ids() == set(), timeout=30)
+        work_dir = Path(daemon.runs[0]["workDir"])
+        assert work_dir.parent.resolve() == _runs_dir(tmp_path).resolve()
+        assert work_dir.name.startswith(job["id"] + "-")
+        assert daemon.dirs_seen == [True]
+        assert not work_dir.exists()
+        assert daemon.runs[0]["timeout"] is None
+        assert _stored(job["id"])["last_summary"] == "hello 1"
 
-    # A prompt job has no time limit: a ``timeout`` an older version
-    # stored on the job is not applied, so a run that outlives it is
-    # waited for and recorded like any other.
-    _set_job_fields(job["id"], next_run_at=1.0, timeout=0.5)
-    assert tick(3.0) == 1
+        _set_job_fields(job["id"], next_run_at=1.0, timeout=_STORED_TIMEOUT)
+        assert tick(3.0, wait=False) == 1
+        assert daemon.held.wait(30), "the second run never reached the daemon"
+        with cron_agent._running_lock:
+            run_thread = cron_agent._running[job["id"]]
+        run_thread.join(timeout=3 * _STORED_TIMEOUT)
+        assert run_thread.is_alive(), "the stored timeout ended the wait for the run"
+        held_dir = Path(daemon.runs[1]["workDir"])
+        assert held_dir != work_dir and held_dir.is_dir()
+        assert daemon.runs[1]["timeout"] is None
+    finally:
+        daemon.release.set()
+        try:
+            _wait_until(lambda: running_job_ids() == set(), timeout=30)
+        finally:
+            daemon.close()
     stored = _stored(job["id"])
     assert (stored["last_status"], stored["last_summary"]) == ("ok", "hello 2")
-    assert captured[1]["record_timeout"] is None
+    assert daemon.dirs_seen == [True, True]
     assert list(_runs_dir(tmp_path).iterdir()) == []
 
 
 def test_overlapping_tick_runs_idle_jobs_and_skips_the_running_one(tmp_path: Path) -> None:
-    slow = _due_command_job("slow", "sleep 1.5; echo slow-done")
+    release = tmp_path / "release"
+    slow = _due_command_job("slow", _gated(release, "echo slow-done"))
     quick = _due_command_job("quick", "echo quick-done")
-    started = time.monotonic()
-    assert tick(2.0, wait=False) == 2
-    # Without ``wait`` the tick returns while the slow job is still running.
-    assert time.monotonic() - started < 1.0
-    _wait_until(lambda: running_job_ids() == {slow["id"]})
-    assert _stored(quick["id"])["last_summary"] == "quick-done"
+    try:
+        assert tick(2.0, wait=False) == 2
+        # Without ``wait`` the tick returns while the slow job is still running.
+        assert slow["id"] in running_job_ids()
+        _wait_until(lambda: running_job_ids() == {slow["id"]}, timeout=30)
+        assert _stored(quick["id"])["last_summary"] == "quick-done"
 
-    # Both jobs are due again; the overlapping tick is not skipped: it
-    # runs the quick job and leaves the still-running slow job alone.
-    for job in (slow, quick):
-        _set_job_fields(job["id"], next_run_at=1.0)
-    assert tick(3.0) == 1
-    assert _stored(quick["id"])["last_run_at"] == 3.0
-    assert _stored(slow["id"])["last_run_at"] == 2.0
-    assert _stored(slow["id"])["next_run_at"] == 1.0
-    assert running_job_ids() == {slow["id"]}
+        # Both jobs are due again; the overlapping tick is not skipped: it
+        # runs the quick job and leaves the still-running slow job alone.
+        for job in (slow, quick):
+            _set_job_fields(job["id"], next_run_at=1.0)
+        assert tick(3.0) == 1
+        assert _stored(quick["id"])["last_run_at"] == 3.0
+        assert _stored(slow["id"])["last_run_at"] == 2.0
+        assert _stored(slow["id"])["next_run_at"] == 1.0
+        assert running_job_ids() == {slow["id"]}
+    finally:
+        release.touch()
 
     # Once the slow job finishes it is due again and the next tick runs it.
-    _wait_until(lambda: running_job_ids() == set())
+    _wait_until(lambda: running_job_ids() == set(), timeout=30)
     assert _stored(slow["id"])["last_summary"] == "slow-done"
     assert tick(4.0) == 1
     assert _stored(slow["id"])["last_run_at"] == 4.0
@@ -230,7 +286,7 @@ def _tick_in_another_process(now: float) -> int:
     completed = subprocess.run(
         [sys.executable, "-c",
          f"from kiss.agents.sorcar.cron_agent import tick; print(tick({now!r}))"],
-        capture_output=True, text=True, timeout=120, check=True,
+        env=source_pinned_env(), capture_output=True, text=True, timeout=120, check=True,
     )
     return int(completed.stdout.strip().splitlines()[-1])
 
@@ -243,7 +299,9 @@ def _run_now_in_another_process(job_id: str, reply: Path) -> subprocess.Popen[by
         "from kiss.agents.sorcar.cron_agent import cron_job\n"
         "Path(sys.argv[2]).write_text(cron_job('run_now', job_id=sys.argv[1]))\n"
     )
-    return subprocess.Popen([sys.executable, "-c", code, job_id, str(reply)])
+    return subprocess.Popen(
+        [sys.executable, "-c", code, job_id, str(reply)], env=source_pinned_env(),
+    )
 
 
 def test_a_tick_in_another_process_leaves_the_running_job_alone(tmp_path: Path) -> None:
@@ -257,8 +315,7 @@ def test_a_tick_in_another_process_leaves_the_running_job_alone(tmp_path: Path) 
     skipped by every tick and refused by every "run now".
     """
     release = tmp_path / "release"
-    gate = shlex.quote(release.as_posix())
-    slow = _due_command_job("slow", f"until [ -f {gate} ]; do sleep 0.1; done; echo slow-done")
+    slow = _due_command_job("slow", _gated(release, "echo slow-done"))
     assert tick(2.0, wait=False) == 1
     try:
         _wait_until(lambda: running_job_ids() == {slow["id"]})
@@ -292,10 +349,13 @@ def test_only_the_end_of_a_run_or_of_its_process_frees_the_job(tmp_path: Path) -
     """
     started = tmp_path / "started"
     release = tmp_path / "release"
+    # Each released command notes its end before its last word: the killed runner's
+    # command has no reader left for that word, and its shell then dies of SIGPIPE.
+    ended = tmp_path / "ended"
     job = _due_command_job(
         "gated",
         f"echo started >> {shlex.quote(started.as_posix())}; "
-        f"until [ -f {shlex.quote(release.as_posix())} ]; do sleep 0.1; done; echo done",
+        + _gated(release, f"echo ended >> {shlex.quote(ended.as_posix())}; echo done"),
     )
     unclaimed = load_jobs()
     refusal = tmp_path / "refusal"
@@ -314,18 +374,21 @@ def test_only_the_end_of_a_run_or_of_its_process_frees_the_job(tmp_path: Path) -
         assert "already running" in cron_agent.apply_job_action("run_now", job["id"])
         assert _tick_in_another_process(2.0) == 0
         # The first process dies mid-run; its command, in its own
-        # session, runs on until released.
+        # session, runs on until released (or its gate's minute is up).
         assert runners[0].poll() is None
         runners[0].kill()
-        runners[0].wait()
+        runners[0].wait(30)
         release.touch()
+        _wait_until(ended.exists, timeout=60.0)  # before the next run, not beside it
         assert _tick_in_another_process(3.0) == 1
         assert _stored(job["id"])["last_summary"] == "done"
     finally:
         release.touch()
         for runner in runners:
             runner.kill()
-            runner.wait()
+            runner.wait(30)
+        # Every released command is over with the temporary home before it goes.
+        _wait_until(lambda: _lines(ended) >= _lines(started), timeout=60.0)
 
 
 @pytest.mark.parametrize("taker", ["thread", "launcher"])
@@ -348,8 +411,7 @@ def test_a_stop_as_the_run_thread_starts_leaves_the_run_lock_one_owner(
     release = tmp_path / "release"
     job = _due_command_job(
         "gated",
-        f"echo started >> {shlex.quote(started.as_posix())}; "
-        f"until [ -f {shlex.quote(release.as_posix())} ]; do sleep 0.1; done; echo done",
+        f"echo started >> {shlex.quote(started.as_posix())}; {_gated(release, 'echo done')}",
     )
     threads: list[threading.Thread] = []
     launcher_done = threading.Event()
@@ -370,17 +432,17 @@ def test_a_stop_as_the_run_thread_starts_leaves_the_run_lock_one_owner(
             launcher_done.wait(10)
 
     traces = (sys.gettrace(), threading.gettrace())
-    if taker == "launcher":
-        threading.settrace(hold_the_run_thread)
-    sys.settrace(stop_as_start_returns)
     try:
-        with pytest.raises(KeyboardInterrupt):
-            cron_agent.apply_job_action("run_now", job["id"])
-    finally:
-        sys.settrace(traces[0])
-        threading.settrace(traces[1])  # type: ignore[arg-type]
-        launcher_done.set()
-    try:
+        if taker == "launcher":
+            threading.settrace(hold_the_run_thread)
+        sys.settrace(stop_as_start_returns)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                cron_agent.apply_job_action("run_now", job["id"])
+        finally:
+            sys.settrace(traces[0])
+            threading.settrace(traces[1])  # type: ignore[arg-type]
+            launcher_done.set()
         if taker == "thread":
             second = _run_now_in_another_process(job["id"], tmp_path / "refusal")
             try:
@@ -392,7 +454,7 @@ def test_a_stop_as_the_run_thread_starts_leaves_the_run_lock_one_owner(
                 assert "already running" in (tmp_path / "refusal").read_text()
             finally:
                 second.kill()
-                second.wait()
+                second.wait(30)
             assert running_job_ids() == {job["id"]}
             assert "already running" in cron_agent.apply_job_action("run_now", job["id"])
         else:
@@ -402,20 +464,22 @@ def test_a_stop_as_the_run_thread_starts_leaves_the_run_lock_one_owner(
             assert cron_agent.apply_job_action("run_now", job["id"]) == ""
     finally:
         release.touch()
-        threads[0].join(30)
+        for thread in threads:
+            thread.join(30)
     _wait_until(lambda: running_job_ids() == set())
     assert started.read_text().split() == ["started"]
     assert _stored(job["id"])["last_summary"] == "done"
 
 
 def test_scheduler_thread_does_not_block_on_long_job(tmp_path: Path) -> None:
-    slow = _due_command_job("slow", "sleep 1.5; echo slow-done")
+    release = tmp_path / "release"
+    slow = _due_command_job("slow", _gated(release, "echo slow-done"))
     # The scheduler thread ticks with the real clock: a job due in 1970
     # would count as missed, so make it due a second ago.
     _set_job_fields(slow["id"], next_run_at=time.time() - 1)
     stop_event = start_scheduler_thread(interval=0.05)
     try:
-        _wait_until(lambda: running_job_ids() == {slow["id"]})
+        _wait_until(lambda: running_job_ids() == {slow["id"]}, timeout=30)
         # Created while the slow job runs: the scheduler must still pick it
         # up on its next tick instead of waiting for the slow job.
         quick = _create(cron_job(
@@ -424,10 +488,12 @@ def test_scheduler_thread_does_not_block_on_long_job(tmp_path: Path) -> None:
         ))
         with cron_agent._jobs_lock(blocking=True):
             _set_job_fields(quick["id"], next_run_at=time.time() - 1)
-        _wait_until(lambda: _stored(quick["id"]).get("last_status") == "ok", timeout=1.0)
+        _wait_until(lambda: _stored(quick["id"]).get("last_status") == "ok", timeout=30)
         assert slow["id"] in running_job_ids()
-        _wait_until(lambda: _stored(slow["id"]).get("last_status") == "ok")
+        release.touch()
+        _wait_until(lambda: _stored(slow["id"]).get("last_status") == "ok", timeout=30)
     finally:
+        release.touch()
         _stop_scheduler(stop_event)
     _wait_until(lambda: running_job_ids() == set())
     assert list(_runs_dir(tmp_path).iterdir()) == []

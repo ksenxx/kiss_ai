@@ -4,7 +4,7 @@
 # add your name here
 """What the Anthropic API does with a request where the cost of a session depends on it.
 
-Four behaviours of the provider, computed from the request body alone, for
+Four behaviours of the provider, computed from requests recorded by
 the local stand-in (:mod:`kiss.tests.core.local_anthropic_server`):
 
 * The prompt cache (:class:`PromptCache`): a request reads the longest
@@ -40,6 +40,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import threading
 from typing import Any
 
 CHARS_PER_TOKEN = 2.5
@@ -86,8 +87,17 @@ def _content(message: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _unmarked(block: dict[str, Any]) -> dict[str, Any]:
-    """Return *block* without its cache breakpoint, which is not part of what the model reads."""
-    return {k: v for k, v in block.items() if k != "cache_control"}
+    """Return *block* without its cache breakpoints, which are not part of what the model reads.
+
+    That is the block's own and those of the blocks inside it (:func:`_nested`).
+    """
+    unmarked = {k: v for k, v in block.items() if k != "cache_control"}
+    name, inside = _nested(block)
+    if name == "tool_result.content":
+        unmarked["content"] = [_unmarked(inner) for inner in inside]
+    elif name:
+        unmarked["source"] = {**block["source"], "content": [_unmarked(inner) for inner in inside]}
+    return unmarked
 
 
 def _text(block: dict[str, Any]) -> str:
@@ -175,15 +185,10 @@ def _breakpoint(path: str, block: dict[str, Any]) -> tuple[dict[str, Any] | None
     return own, None
 
 
-def _on_bedrock(request: dict[str, Any]) -> bool:
-    """Tell whether *request* is an InvokeModel body: one with Bedrock's ``anthropic_version``."""
-    return str(request.get("anthropic_version", "")).startswith("bedrock")
-
-
 def _min_cacheable_tokens(request: dict[str, Any]) -> int:
     """Return the size of the shortest prefix the model of *request* caches on its platform."""
     model = str(request.get("model", ""))
-    if _on_bedrock(request) and model.startswith("claude-opus-4-7"):
+    if request.get("_bedrock") and model.startswith("claude-opus-4-7"):
         return 4096
     return next(
         (size for name, size in MIN_CACHEABLE_TOKENS.items() if model.startswith(name)), 1024
@@ -202,6 +207,8 @@ class PromptCache:
         self.entries: dict[str, tuple[float, float]] = {}
         """A stored prefix's lifetime and the time it was last written or read, by its digest."""
         self.now = 0.0
+        self.lock = threading.Lock()
+        """Serializes :meth:`usage`, which sessions sharing the cache call from their threads."""
 
     def usage(self, request: dict[str, Any]) -> dict[str, Any]:
         """Return the usage the provider reports for *request*, and store its prefixes.
@@ -228,10 +235,19 @@ class PromptCache:
         write from there to its last breakpoint, and the full price for
         what follows.
 
+        An entry is read only by requests to the model and platform that
+        wrote it.
+
         Args:
             request: The request body as the model reads it.
         """
-        digest = hashlib.sha256()
+        with self.lock:
+            return self._usage(request, self.now)
+
+    def _usage(self, request: dict[str, Any], now: float) -> dict[str, Any]:
+        """Do :meth:`usage` at the time *now*, with :attr:`lock` held."""
+        partition = [bool(request.get("_bedrock")), str(request.get("model", ""))]
+        digest = hashlib.sha256(json.dumps(partition).encode())
         prefixes: list[tuple[str, int]] = []
         tokens = 0
         for text, separator in _cached_texts(request):
@@ -246,7 +262,7 @@ class PromptCache:
         points = [(point, ttl) for point, ttl in points if prefixes[point][1] >= minimum]
         live = {
             key: lifetime for key, (lifetime, touched) in self.entries.items()
-            if self.now - touched < lifetime
+            if now - touched < lifetime
         }
         hour_miss = max(
             (point for point, ttl in points if ttl == "1h" and prefixes[point][0] not in live),
@@ -262,9 +278,9 @@ class PromptCache:
             hit = next((index for index in window if readable[index]), None)
             if hit is not None:
                 read = max(read, prefixes[hit][1])
-                self.entries[prefixes[hit][0]] = (live[prefixes[hit][0]], self.now)
+                self.entries[prefixes[hit][0]] = (live[prefixes[hit][0]], now)
             if hit != point:
-                self.entries[prefixes[point][0]] = (LIFETIMES[ttl], self.now)
+                self.entries[prefixes[point][0]] = (LIFETIMES[ttl], now)
         cached = max((prefixes[point][1] for point, _ttl in points), default=0)
         hour = max((prefixes[point][1] for point, ttl in points if ttl == "1h"), default=0)
         return {
@@ -301,7 +317,7 @@ def cache_control_error(request: dict[str, Any]) -> str | None:
     block of white space alone is refused as well, with or without a
     breakpoint (``evidence/OA/probes.json``, ``N1/blank_system_block``).
     """
-    on_bedrock = _on_bedrock(request)
+    on_bedrock = request.get("_bedrock")
     if on_bedrock and "cache_control" in request:
         return "cache_control: InvokeModel has no automatic caching (ValidationException)."
     system = request.get("system")
@@ -343,6 +359,8 @@ def cache_control_error(request: dict[str, Any]) -> str | None:
             )
     lifetimes: list[str] = []
     for path, cache_control in markers:
+        if _lifetime(cache_control) not in LIFETIMES:
+            return f"{path}: Input should be '5m' or '1h'"
         if (
             on_bedrock and "ttl" in cache_control
             and not request["model"].startswith(BEDROCK_ONE_HOUR_MODELS)

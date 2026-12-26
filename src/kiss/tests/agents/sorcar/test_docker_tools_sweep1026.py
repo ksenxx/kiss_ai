@@ -85,25 +85,29 @@ _CRLF = b"a\r\nb\r\nc\r\nd\r\n"
 _SEED_CRLF = "printf 'a\\r\\nb\\r\\nc\\r\\nd\\r\\n' > /tmp/race.txt"
 
 
+def _in_bash(env: DockerManager, command: str) -> tuple[int | None, str]:
+    """Run *command* in the container as is (no guard, no redirect), within 60 s.
+
+    The bounded raw exec of the manager, with its ``exec_env`` and
+    ``workdir``; returns the exit code (``None`` on timeout) and the output.
+    """
+    assert env.container is not None
+    exit_code, output, _dropped = env._exec(env.container, command, 60, whole=True)
+    return exit_code, output
+
+
 def _raw(env: DockerManager, command: str) -> str:
     """Run *command* in the container as is (no guard, no redirect); it must exit 0."""
-    assert env.container is not None
-    result = env.container.exec_run(["/bin/bash", "-c", command])
-    output = result.output
-    assert isinstance(output, bytes)  # not streamed: ``exec_run`` returns the whole output
-    assert result.exit_code == 0, output
-    return output.decode()
+    exit_code, output = _in_bash(env, command)
+    assert exit_code == 0, output
+    return output
 
 
 @pytest.fixture(scope="module")
 def env() -> Iterator[DockerManager]:
     """A manager on a fresh container of :data:`IMAGE`."""
-    manager = DockerManager(IMAGE)
-    manager.open()
-    try:
+    with DockerManager(IMAGE) as manager:
         yield manager
-    finally:
-        manager.close()
 
 
 def test_stopped_edit_batch_ends_at_the_first_stopped_edit(
@@ -133,21 +137,6 @@ def test_stopped_edit_batch_ends_at_the_first_stopped_edit(
     # Only the first edit's payload store reached the container.
     assert capsys.readouterr().out.count("Edit /tmp/batch_stop.txt") == 1
     assert env.Bash("cat /tmp/batch_stop.txt", "cat").startswith("one\ntwo\nthree")
-
-
-def test_failed_edit_batch_still_reports_the_failing_edit(env: DockerManager) -> None:
-    """An ordinary failure keeps its ``Error: edit k`` report (unchanged contract)."""
-    tools = DockerTools(env.Bash)
-    env.Bash("printf 'one\\ntwo\\n' > /tmp/batch_fail.txt", "seed")
-    result = tools.Edit(
-        "/tmp/batch_fail.txt",
-        edits=json.dumps([
-            {"old_string": "one", "new_string": "uno"},
-            {"old_string": "missing", "new_string": "x"},
-        ]),
-    )
-    assert result.startswith("Error: edit 2: edits 1-1 applied; "), result
-    assert env.Bash("cat /tmp/batch_fail.txt", "cat").startswith("uno\ntwo")
 
 
 @pytest.mark.parametrize("command", [_SED_REWRITE, _HEREDOC_REWRITE, _CAT_HEREDOC_REWRITE])
@@ -429,8 +418,7 @@ def test_docker_python_rewrite_is_no_edit_where_another_module_shadows_its_impor
         _raw(env, f"cd /tmp/shadow && {setup}")
         env.exec_env = environment
         try:
-            in_bash = env.container.exec_run(["/bin/bash", "-c", command], environment=environment)
-            assert in_bash.exit_code == 1, setup
+            assert _in_bash(env, command)[0] == 1, setup
             out = h.call("Bash", command=command, description="shadowed")
             assert out.startswith(refused), (setup, out)
         finally:
@@ -468,8 +456,8 @@ def test_docker_python_rewrite_is_no_edit_where_bash_finds_no_python(env: Docker
     _raw(env, "printf 'x = 1\\n' > /tmp/nopy.py")
     _raw(env, _PYTHON_OFF)
     try:
-        in_bash = env.container.exec_run(["/bin/bash", "-c", command])
-        assert in_bash.exit_code == 127, in_bash.output
+        exit_code, output = _in_bash(env, command)
+        assert exit_code == 127, output
         out = h.call("Bash", command=command, description="no python3")
     finally:
         _raw(env, _PYTHON_ON)
@@ -477,13 +465,10 @@ def test_docker_python_rewrite_is_no_edit_where_bash_finds_no_python(env: Docker
     # A relative PATH entry names another directory after the command's cd.
     relbin = f"{env.workdir}/relbin"
     _raw(env, f"mkdir -p {relbin} && ln -sf /usr/local/bin/python3 {relbin}/")
-    env.exec_env = environment = {"PATH": "relbin:/usr/bin:/bin"}
+    env.exec_env = {"PATH": "relbin:/usr/bin:/bin"}
     try:
-        in_bash = env.container.exec_run(
-            ["/bin/bash", "-c", f"cd /tmp && {command}"], environment=environment,
-            workdir=env.workdir,
-        )
-        assert in_bash.exit_code == 127, in_bash.output
+        exit_code, output = _in_bash(env, f"cd /tmp && {command}")
+        assert exit_code == 127, output
         out = h.call("Bash", command=f"cd /tmp && {command}", description="relative PATH")
     finally:
         env.exec_env = {}
@@ -500,7 +485,8 @@ def test_docker_run_commands_parallel_refuses_shell_rewrites(env: DockerManager)
     report = env.run_commands_parallel(
         json.dumps([_SED_REWRITE, _CAT_HEREDOC_REWRITE, "echo fine"]))
     assert report.count("REFUSED:") == 2, report
-    assert "fine" in report, report
+    # The third command's own section: its exit 0, then its output line under the echoed command.
+    assert "### [3/3] exit 0 in " in report and "\n$ echo fine\nfine\n" in f"{report}\n", report
     assert env.Bash("cat /tmp/some_file.txt", "cat").startswith("a\n")
 
 

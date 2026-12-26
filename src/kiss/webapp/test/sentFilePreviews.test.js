@@ -67,19 +67,27 @@ function taskEvents(shot, anim) {
   ];
 }
 
-// The page's IntersectionObservers: a test says when a picture is shown.
-const observers = [];
-
-/** Before the page's scripts: an observer that sees nothing by itself. */
-function recordObservers(win) {
+/**
+ * Before the page's scripts: IntersectionObservers, put in *observers*,
+ * that record what they watch and see nothing by themselves (a test
+ * says when a picture is shown).
+ */
+function recordObservers(win, observers) {
   harness.stubRaf(win);
   win.IntersectionObserver = class {
     constructor(callback, options) {
-      Object.assign(this, {callback, options});
+      Object.assign(this, {callback, options, targets: new Set()});
       observers.push(this);
     }
-    observe() {}
-    unobserve() {}
+    observe(el) {
+      this.targets.add(el);
+    }
+    unobserve(el) {
+      this.targets.delete(el);
+    }
+    disconnect() {
+      this.targets.clear();
+    }
   };
 }
 
@@ -363,7 +371,8 @@ async function testA4MessageForARunningTaskShowsItsFiles() {
 // (b1) After a reload the pictures are handles: nothing is fetched
 // until a picture is shown, and the daemon's answer fills it.
 function testB1ReplayFetchesThePicturesWhenShown() {
-  const page = reloadedPage(recordObservers);
+  const observers = [];
+  const page = reloadedPage(win => recordObservers(win, observers));
   const {win, posted, tabId, O} = page;
   const shot = assertShotAndPdf(taskPanel(O), null);
   const typed = sentFiles(messages(O)[0]);
@@ -374,7 +383,11 @@ function testB1ReplayFetchesThePicturesWhenShown() {
 
   const shows = o => o.options && o.options.rootMargin === '400px';
   const seen = pictures.map(target => ({isIntersecting: true, target}));
-  observers.find(shows).callback(seen);
+  const observer = observers.find(shows);
+  const watched = () => pictures.map(img => observer.targets.has(img));
+  assert.deepStrictEqual(watched(), [true, true], 'both pictures are watched');
+  observer.callback(seen);
+  assert.deepStrictEqual(watched(), [false, false], 'a shown one is not');
   const asked = ofType(posted, 'getReplayImage');
   assert.deepStrictEqual(
     asked.map(m => [m.taskId, m.index, m.tabId]),

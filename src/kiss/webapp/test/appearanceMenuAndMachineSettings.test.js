@@ -42,9 +42,17 @@ function pressed(win, id) {
   return byId(win, id).getAttribute('aria-pressed');
 }
 
+/** The names of the custom-model rows the settings sheet lists. */
+function customModelNames(win) {
+  return Array.from(
+    win.document.querySelectorAll('#custom-models-list .custom-model-name'),
+    el => el.textContent,
+  );
+}
+
 /** A page whose chat header lists `laptop` (this daemon) and `gpu-box`. */
-function pageWithMachines(opts) {
-  const page = makePage(opts);
+function pageWithMachines() {
+  const page = makePage();
   send(page.win, {
     type: 'configData',
     config: {},
@@ -394,16 +402,14 @@ function testSettingsOpenForTheSelectedMachine() {
   // Custom models: only gpu-box's forwarded list is painted, and
   // the Add / Delete commands carry the machine.
   send(win, {type: 'myModelsData', models: [{name: 'laptop-model'}]});
+  assert.deepStrictEqual(customModelNames(win), [], "this daemon's list");
   send(win, {
     type: 'myModelsData',
     forwarded: true,
     machine: 'gpu-box',
     models: [{name: 'gpu-model', endpoint: '', api_key: '', headers: ''}],
   });
-  const rows = Array.from(
-    win.document.querySelectorAll('#custom-models-list .custom-model-name'),
-  ).map(el => el.textContent);
-  assert.deepStrictEqual(rows, ['gpu-model']);
+  assert.deepStrictEqual(customModelNames(win), ['gpu-model']);
   typeInto(win, 'cfg-custom-model-name', 'new-model');
   click(win, byId(win, 'custom-model-add-btn'));
   const save = lastMsg(posted, 'saveMyModel');
@@ -538,10 +544,9 @@ function testRemoteSheetKeepsThisDaemonsStateApart() {
   );
   // This daemon's model list is gone before gpu-box's arrives: no row
   // to edit, so nothing of this daemon's can be posted to gpu-box.
-  assert.strictEqual(
-    win.document.querySelectorAll('#custom-models-list .custom-model-name')
-      .length,
-    0,
+  assert.deepStrictEqual(
+    customModelNames(win),
+    [],
     "this daemon's custom models are not on offer for gpu-box",
   );
   send(win, {
@@ -551,6 +556,13 @@ function testRemoteSheetKeepsThisDaemonsStateApart() {
     config: {use_web_browser: true, use_memory: false, summaries: true},
     apiKeys: {},
   });
+  send(win, {
+    type: 'myModelsData',
+    forwarded: true,
+    machine: 'gpu-box',
+    models: [{name: 'gpu-model', endpoint: '', api_key: '', headers: ''}],
+  });
+  assert.deepStrictEqual(customModelNames(win), ['gpu-model']);
   assert.strictEqual(
     byId(win, 'cfg-use-web-tools').checked,
     true,
@@ -584,10 +596,9 @@ function testRemoteSheetKeepsThisDaemonsStateApart() {
     "this daemon's toggle is back",
   );
   assert.strictEqual(byId(win, 'cfg-summaries').checked, false, 'and this one');
-  assert.strictEqual(
-    win.document.querySelectorAll('#custom-models-list .custom-model-name')
-      .length,
-    0,
+  assert.deepStrictEqual(
+    customModelNames(win),
+    [],
     "gpu-box's models are not on offer for this daemon",
   );
   const closeSave = lastMsg(posted.slice(beforeClose), 'saveConfig');

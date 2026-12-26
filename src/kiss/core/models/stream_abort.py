@@ -9,7 +9,7 @@ Every provider SDK here streams over httpx, and a thread parked in
 ``recv()`` on a connection carrying no bytes cannot be rescued by the
 agent: the cooperative stop flag is only read when the agent emits
 something, and CPython delivers the ``KeyboardInterrupt`` that
-``AgentServer._stop_task`` injects only at a bytecode boundary.  Task
+``AgentServer._force_stop_thread`` injects only at a bytecode boundary.  Task
 ``709ebce3`` was unstoppable for 178 seconds for exactly this reason
 (``reports/stop_button_delay_2026-08-05.html``).
 
@@ -615,8 +615,8 @@ class AbortableNetworkBackend(httpcore.NetworkBackend):
     And a read whose socket is closed under it ends within a slice
     (:meth:`_AbortableStream.read`) instead of at the client timeout.
 
-    The wrapped backend is httpcore's or httpcore2's (the Anthropic SDK
-    sends through httpx2): the two packages have one API and share no
+    The wrapped backend is httpcore's or httpcore2's (Anthropic and OpenAI
+    use httpx2): the two packages have one API and share no
     class, and a pool maps only the exceptions of its own package to its
     client's.  So the backend and its streams raise and catch those of
     the package the wrapped backend is of (:attr:`errors`); the
@@ -739,8 +739,8 @@ def _wrap_before_handshake(
 ) -> ssl.SSLSocket:
     """Wrap *sock* for TLS without starting the handshake.
 
-    A ``truststore.SSLContext`` (the default context of httpx2, the
-    Anthropic SDK's HTTP stack) checks the peer's certificates against
+    A ``truststore.SSLContext`` (the default context of httpx2, used by
+    Anthropic and OpenAI) checks the peer's certificates against
     the OS trust store inside its ``wrap_socket``, before a handshake
     deferred by ``do_handshake_on_connect=False`` has received any:
     macOS and Windows then refuse the empty chain and no connection is

@@ -261,18 +261,30 @@ def _list_dir(abs_dir: str) -> tuple[list[str], list[str]] | None:
     gives ``None``, and one the OS refused (see :data:`_refused`) is
     answered so without asking again.  ``is_dir`` reads the type the kernel
     returned with the entry, so no per-entry ``stat`` system call happens.
+
+    Where several users work on the machine the folder is opened first,
+    where a door may show it (:func:`kiss.core.guest.open_listed`), and
+    listed through that descriptor, as the Explorer lists a guest's
+    folder: a symbolic link that a program of a guest put in its place
+    since the folder above was listed gives ``None``, not the names in
+    a folder of another user.
     """
     files: list[str] = []
     dirs: list[str] = []
     if abs_dir in _refused:
         return None
+    fd = None
     try:
-        with os.scandir(abs_dir) as it:
+        fd = guest.open_listed(abs_dir)
+        with os.scandir(abs_dir if fd is None else fd) as it:
             for entry in it:
                 if not entry.is_dir(follow_symlinks=False) or entry.is_junction():
                     files.append(entry.name)
                 elif not _is_hidden_dir(entry):
                     dirs.append(entry.name)
+    except guest.Refused:
+        logger.debug("%s is not listed: no door shows it to this user now", abs_dir)
+        return None
     except OSError as exc:
         if exc.errno in _REFUSED_ERRNOS:
             _refused.add(abs_dir)
@@ -283,6 +295,9 @@ def _list_dir(abs_dir: str) -> tuple[list[str], list[str]] | None:
         else:
             logger.debug("cannot list %s", abs_dir, exc_info=True)
         return None
+    finally:
+        if fd is not None:
+            os.close(fd)
     return sorted(files), sorted(dirs)
 
 
@@ -376,9 +391,15 @@ class _DerivedDir(NamedTuple):
 
 
 def _gitignore_mtime(abs_dir: str) -> int:
-    """mtime of ``abs_dir/.gitignore`` in ns, ``-2`` (no file's mtime) when it cannot be read."""
+    """mtime of ``abs_dir/.gitignore`` in ns, ``-2`` (no file's mtime) when it cannot be read.
+
+    Nor may be: the name can be a link, and one that leads to a file no
+    door shows whoever the scan runs for (:func:`kiss.core.guest.browsable`:
+    a file of another user of the machine) is not asked when it changed.
+    """
+    path = abs_dir + "/.gitignore"
     try:
-        return os.stat(abs_dir + "/.gitignore").st_mtime_ns
+        return os.stat(path).st_mtime_ns if guest.browsable(path) else -2
     except OSError:
         return -2
 
@@ -402,11 +423,14 @@ def _read_file_into(path: str, out: list[str]) -> None:
     Nor when it is no ignore file.  The name may be a link to anything,
     so only a regular file is read (a device's bytes never end, a pipe's
     may never come), and of that at most :data:`_GITIGNORE_MAX_BYTES`: a
-    longer one is left unread.
+    longer one is left unread.  A link to a file that no door shows
+    whoever the scan runs for is not opened
+    (:func:`kiss.core.guest.open_shown`): no rule comes of a file of
+    another user of the machine.
     """
     try:
-        fd = os.open(path, _READ_ONLY)
-    except OSError:
+        fd = guest.open_shown(path, _READ_ONLY)
+    except (OSError, guest.Refused):
         return
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -429,7 +453,9 @@ def _read_gitignore(abs_dir: str) -> str | None:
     opened by this process, and if the OS protects it (see
     :data:`_refused`) the ``open`` never returns; the deadline turns
     that into a refusal of the directory, and the helper thread is left
-    behind blocked (at most one per refused directory).
+    behind blocked (at most one per refused directory).  A helper thread
+    that cannot be started (thread exhaustion) leaves the file unread
+    for this scan and refuses nothing.
     """
     if abs_dir in _refused:
         return None
@@ -437,7 +463,11 @@ def _read_gitignore(abs_dir: str) -> str | None:
     reader = threading.Thread(
         target=_read_file_into, args=(abs_dir + "/.gitignore", text), daemon=True,
     )
-    reader.start()
+    try:
+        reader.start()
+    except RuntimeError:
+        logger.debug("no thread to read %s/.gitignore", abs_dir, exc_info=True)
+        return None
     reader.join(_READ_DEADLINE)
     if reader.is_alive():
         _refused.add(abs_dir)
@@ -888,8 +918,8 @@ class FileIndex:
                         continue
                     if merged is None:
                         # Not readable now (no permission, a link without a
-                        # target), and no mtime tells when it will be: the
-                        # next scan tries again.
+                        # target, no thread for the read), and no mtime tells
+                        # when it will be: the next scan tries again.
                         gitignore_mtime = -2
                     else:
                         child_rules = merged

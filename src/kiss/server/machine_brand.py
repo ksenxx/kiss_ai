@@ -26,6 +26,9 @@ from kiss.server.helpers import MEDIA_DIR
 LOGO_FILES: dict[str, str] = {"logo": "welcome-logo.png", "logoDark": "welcome-logo-dark.png"}
 """The welcome screen's pictures (light theme, dark theme), by their key in ``brandLogos``."""
 
+_LOGO_PATHS = [MEDIA_DIR / name for name in LOGO_FILES.values()]
+"""Where the two pictures are: made once, :func:`brand_info` looks at them for every ``pong``."""
+
 _logos_version: tuple[list[tuple[int, int]], str] | None = None
 """The stat of the two pictures when they were last hashed, and their digest."""
 
@@ -34,25 +37,35 @@ def brand_info() -> dict[str, str]:
     """Return the brand installed on this machine.
 
     Returns:
-        ``productName`` and ``tagline`` (the welcome screen's two
-        lines) and ``logos``, a digest of the two welcome pictures as
+        ``productName`` (the welcome logos' text), ``tagline`` and
+        ``logos``, a digest of the two welcome pictures as
         they are on disk now: an installer replaces them under a
         running daemon, so they are hashed again whenever a file's
         time or size changed.
     """
     global _logos_version
-    paths = [MEDIA_DIR / name for name in LOGO_FILES.values()]
-    stamp = [(st.st_mtime_ns, st.st_size) for st in (path.stat() for path in paths)]
+    stamp = [(st.st_mtime_ns, st.st_size) for st in (path.stat() for path in _LOGO_PATHS)]
     if _logos_version is None or _logos_version[0] != stamp:
-        digest = hashlib.sha256(b"".join(path.read_bytes() for path in paths))
-        _logos_version = (stamp, digest.hexdigest()[:16])
+        _logos_version = (stamp, _digest([path.read_bytes() for path in _LOGO_PATHS]))
     return {"productName": PRODUCT_NAME, "tagline": BRAND["tagline"], "logos": _logos_version[1]}
 
 
+def _digest(pictures: list[bytes]) -> str:
+    """Return the ``logos`` digest of the two welcome pictures' bytes, in ``LOGO_FILES`` order."""
+    return hashlib.sha256(b"".join(pictures)).hexdigest()[:16]
+
+
 def brand_logos() -> dict[str, str]:
-    """Return this machine's welcome pictures as ``data:`` URLs, by their ``brandLogos`` key."""
-    return {
-        key: "data:image/png;base64,"
-        + base64.b64encode((MEDIA_DIR / name).read_bytes()).decode("ascii")
-        for key, name in LOGO_FILES.items()
+    """Return this machine's welcome pictures as ``data:`` URLs, by their ``brandLogos`` key.
+
+    ``digest`` is the :func:`brand_info` ``logos`` of these very bytes:
+    the pictures may be replaced while the answer is on its way, and
+    a page keeps them only for the brand version they are of.
+    """
+    pictures = {key: (MEDIA_DIR / name).read_bytes() for key, name in LOGO_FILES.items()}
+    reply = {
+        key: "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+        for key, data in pictures.items()
     }
+    reply["digest"] = _digest(list(pictures.values()))
+    return reply

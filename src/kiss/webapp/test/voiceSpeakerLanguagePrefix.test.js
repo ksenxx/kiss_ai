@@ -14,10 +14,11 @@ const {
   speakRound,
   dictate,
 } = require('./voice_page_helpers');
-const {test, report} = makeRunner();
 
-// Every page built; closed after the run so node exits on its own.
+// Every page built; the runner closes them when each test has ended,
+// pass or fail, so no armed timer keeps node alive.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
 // A bare voice page with the pipeline live: voice.js types only the
 // transcript of a round it posted, so every test dictates a real one.
@@ -149,7 +150,6 @@ async function main() {
     assert.strictEqual(counters.submit, 0);
   });
 
-  windows.forEach(win => win.close());
   report('voiceSpeakerLanguagePrefix');
 }
 

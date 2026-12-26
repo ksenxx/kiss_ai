@@ -14,28 +14,13 @@
 // sandboxed content iframe.
 
 const assert = require('assert');
-const {
-  makePage: buildPage,
-  send,
-  settle,
-  stubMonaco,
-  waitFor,
-} = require('./simplify2_harness');
-
+const {send, settle, waitFor} = require('./simplify2_harness');
 // Monaco loads from a CDN, which jsdom never fetches (the loader would
 // only give up via its 10s timeout).  The harness's recording `monaco`
 // stands in for the unreachable CDN build: ensureMonaco() resolves with
 // it immediately, so the test can assert the exact text and language
 // handed to the editor.
-function makePage() {
-  let created;
-  const {win} = buildPage({
-    beforeScripts: w => {
-      created = stubMonaco(w);
-    },
-  });
-  return {win, created};
-}
+const {pageWithMonaco: makePage} = require('./file_link_helpers');
 
 const LISTING = '/ws/site.html:\n\n/ws/site.html/<img src=x>.txt\n';
 

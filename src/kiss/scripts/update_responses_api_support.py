@@ -42,10 +42,12 @@ entries get probed too.
 
 import argparse
 import concurrent.futures
+import functools
 import json
 import logging
 import os
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Iterator
@@ -64,6 +66,7 @@ from kiss.scripts.update_models import (
     _alias_base_name,
     _capabilities,
     _noop_token_callback,
+    _pause,
     _read_model_info_json,
     _stored_max_thinking_level,
     _write_entry_with_thinking_split,
@@ -92,7 +95,7 @@ _BATCH_WALL_CLOCK_SECONDS = 3600.0
 _RUNTIME_DEFAULT: Any = object()
 
 
-def _is_transient_error(exc: Exception) -> bool:
+def _is_transient_error(exc: BaseException) -> bool:
     """Return True for a failed Responses stream that says nothing about Responses support.
 
     Rate limits, 5xx server errors, connection drops and timeouts are
@@ -101,8 +104,9 @@ def _is_transient_error(exc: Exception) -> bool:
     during the probe.  Definitive 4xx rejections ("not supported with the
     Responses API", "model_not_found") are NOT transient.  An HTTP status,
     a gateway's numeric code, a dropped connection and a timeout are told
-    apart by ``update_models._is_inconclusive_probe_error``, which ends in
-    this test of what the failure itself reports:
+    apart by ``update_models._is_inconclusive_probe_error``, which puts the
+    error and each of its causes to this test of what the failure itself
+    reports before it reads a status:
 
     * a ``server_error`` or a rate limit, the HTTP 5xx / 429 of a request
       that had already been accepted, known by the provider's code on the
@@ -111,8 +115,8 @@ def _is_transient_error(exc: Exception) -> bool:
       ``APIError`` for a gateway's ``error`` object;
     * a failure of the provider OpenRouter asked, which it reports with the
       generic "Provider returned error", as a ``response.failed`` or as its
-      own 400: the scan asks this test first, because the status alone
-      would make that 400 a rejection of the model;
+      own 400: this test comes first, because the status alone would
+      make that 400 a rejection of the model;
     * a body that ended before the stream's terminal event (the adapter's
       "stream ended without a terminal response.completed event").
 
@@ -201,7 +205,7 @@ def _probe_generation(m: Any) -> str | None:
     return None
 
 
-def _probe_tool_round_trip(m: Any) -> str | None:
+def _probe_tool_round_trip(m: Any, abandoned: threading.Event) -> str | None:
     """Run the tool-calling round-trip probe via ``/v1/responses``.
 
     The model must (a) emit a ``function_call`` for the calculator tool and
@@ -211,11 +215,14 @@ def _probe_tool_round_trip(m: Any) -> str | None:
 
     Args:
         m: A fresh adapter for the model (:func:`_build_v2_model`).
+        abandoned: Set once nobody waits for the verdict: the next turn is
+            not sent then.
 
     Returns:
         None on success, otherwise a short failure description.
 
     Raises:
+        TimeoutError: When *abandoned* was set between two turns.
         Exception: Whatever the SDK raised; classified by the caller.
     """
     m.initialize(_TOOL_PROMPT)
@@ -232,6 +239,7 @@ def _probe_tool_round_trip(m: Any) -> str | None:
             expression = str(arguments.get("expression", "25*4"))
             results.append((call["name"], {"result": calculator(expression)}))
         m.add_function_results_to_conversation_and_return(results)
+        _pause(abandoned, 0)
         calls, content, _ = m.generate_and_process_with_tools(function_map)
         if not calls:
             break
@@ -243,16 +251,25 @@ def _probe_tool_round_trip(m: Any) -> str | None:
 
 
 def _run_probe_with_retries(
-    probe: Any, label: str, name: str, provider: OpenAICompatibleProvider, thinking: str | None
+    probe: Any,
+    label: str,
+    name: str,
+    provider: OpenAICompatibleProvider,
+    thinking: str | None,
+    abandoned: threading.Event,
 ) -> tuple[str | None, bool]:
     """Run one probe function, retrying transient endpoint failures.
 
     Args:
-        probe: ``_probe_generation`` or ``_probe_tool_round_trip``.
+        probe: ``_probe_generation`` or ``_probe_tool_round_trip``, called
+            with a fresh adapter.
         label: Failure-message prefix ("generation" / "tool probe").
         name: The catalog model name.
         provider: The vendor endpoint to probe.
         thinking: The reasoning effort to request (see :func:`_build_v2_model`).
+        abandoned: Set once nobody waits for the verdict: an attempt whose
+            adapter is ready sends no request then, a failed attempt is
+            not retried, and the wait before a retry ends at once.
 
     Returns:
         ``(failure, conclusive)``: ``failure`` is None on success,
@@ -260,29 +277,41 @@ def _run_probe_with_retries(
         attempt died on a transient endpoint error or the vendor rejected
         the API key or the account, so the verdict must not overwrite an
         existing catalog flag.
+
+    Raises:
+        TimeoutError: When *abandoned* was set while an attempt built its
+            adapter, failed or waited for its retry.
     """
     last: str | None = None
     for attempt in range(_PROBE_ATTEMPTS):
         try:
-            return probe(_build_v2_model(name, provider, thinking)), True
+            adapter = _build_v2_model(name, provider, thinking)
+            _pause(abandoned, 0)  # looked at right before the attempt's first request
+            return probe(adapter), True
         except Exception as e:
+            # Whatever ended the attempt (the vendor, or the probe's own
+            # check between two turns), an abandoned one has no verdict.
+            _pause(abandoned, 0)
             logger.debug("Exception caught", exc_info=True)
             last = f"{label} failed: {type(e).__name__}: {e}"
-            if (getattr(e, "status_code", None) or getattr(e, "code", None)) in (401, 402, 403):
+            if update_models_module._probe_error_status(e) in (401, 402, 403):
                 # A refused key (401 / 403) or an account out of credits (402), as the
                 # HTTP status or as a gateway's code inside the stream: the answer does
                 # not show whether the model would have been served, so the stored flag
                 # is kept and the request is not retried.
                 return last, False
-            if not (_is_transient_error(e) or update_models_module._is_inconclusive_probe_error(e)):
+            if not update_models_module._is_inconclusive_probe_error(e):
                 return last, True
             if attempt + 1 < _PROBE_ATTEMPTS:
-                time.sleep(_RETRY_DELAYS_SECONDS[attempt])
+                _pause(abandoned, _RETRY_DELAYS_SECONDS[attempt])
     return last, False
 
 
 def probe_responses_support(
-    name: str, fc: bool = True, thinking: str | None = _RUNTIME_DEFAULT
+    name: str,
+    fc: bool = True,
+    thinking: str | None = _RUNTIME_DEFAULT,
+    abandoned: threading.Event | None = None,
 ) -> ProbeResult:
     """Live-probe whether *name* works over its vendor's ``/v1/responses``.
 
@@ -300,11 +329,19 @@ def probe_responses_support(
             for exactly that.  Left out, the runtime catalog's default
             applies (``update_models.py`` leaves it out only where its run
             left the model's level unverified).
+        abandoned: The event ``update_models.test_model_capabilities`` sets
+            once it has stopped waiting for the model's probes.  The
+            request under way then is the probe's last: no retry, no next
+            turn and no tool round trip is sent for a verdict nobody reads.
 
     Returns:
         The probe outcome; ``supported`` is False when the model has no
         OpenAI-compatible endpoint or its vendor key is not configured.
+
+    Raises:
+        TimeoutError: When *abandoned* was set before the probe's last request.
     """
+    abandoned = abandoned or threading.Event()
     provider = _match_openai_compatible_provider(name)
     if provider is None:
         # Definitive: the framework has no OpenAI-compatible endpoint for
@@ -321,11 +358,17 @@ def probe_responses_support(
             conclusive=False,
         )
     failure, conclusive = _run_probe_with_retries(
-        _probe_generation, "generation", name, provider, thinking
+        _probe_generation, "generation", name, provider, thinking, abandoned
     )
     if failure is None and fc:
+        _pause(abandoned, 0)
         failure, conclusive = _run_probe_with_retries(
-            _probe_tool_round_trip, "tool probe", name, provider, thinking
+            functools.partial(_probe_tool_round_trip, abandoned=abandoned),
+            "tool probe",
+            name,
+            provider,
+            thinking,
+            abandoned,
         )
     if failure is not None:
         return ProbeResult(
@@ -429,8 +472,8 @@ def _current_verdict(
     must not flag the row that calls them at ``high``.  The effort is the
     family's highest, which above ``high`` only its aliases record: the
     verdict is applied to them all (:func:`_apply_results`).  The base
-    row's own level is the one the probe asked for, and an update that
-    splits a row stored at ``max`` leaves the highest as it was.
+    row's own level is the one the probe asked for, which
+    :func:`update_models._capabilities` compares as well.
 
     Args:
         result: The verdict of a probe.
@@ -441,7 +484,6 @@ def _current_verdict(
     if not result.conclusive or (
         row is not None
         and _alias_base_name(result.name, row) is None
-        and row.get("thinking") == probed[result.name].get("thinking")
         and _capabilities(data, result.name) == _capabilities(probed, result.name)
     ):
         return result
@@ -482,6 +524,9 @@ def main() -> None:
         help="Optional path to dump per-model probe results as JSON.",
     )
     args = parser.parse_args()
+    if args.workers < 1:
+        # Not parser.error: its status 2 is this script's status for a partial run.
+        sys.exit(f"--workers {args.workers} must be at least 1")
 
     # Read the (possibly retargeted) global at call time — a from-import
     # would freeze the repo default even after update_models.main()
@@ -494,9 +539,13 @@ def main() -> None:
     # Not parser.error: its status 2 is this script's status for a partial run.
     try:
         # One read, which waits out a catalog that is being replaced (Windows).
-        data: dict[str, dict[str, Any]] = json.loads(read_text_waiting_for_writer(catalog_path))
+        data: dict[str, dict[str, Any]] = json.loads(
+            read_text_waiting_for_writer(catalog_path, regular_only=True)
+        )
     except FileNotFoundError:
         sys.exit(f"--model-info {catalog_path} does not exist")
+    except OSError as exc:  # a FIFO, a directory, a device
+        sys.exit(f"--model-info {catalog_path}: {exc.strerror}")
     if args.results_json is not None:
         # The dump goes to the file the name stands for now: a link turned
         # towards the catalog while the probes run is not followed again.
@@ -568,20 +617,34 @@ def _is_same_file(path: Path, catalog_path: Path) -> bool:
         return False
 
 
+def _is_bundled_catalog(catalog_path: Path) -> bool:
+    """Return whether *catalog_path* is the bundled catalog the repository docs describe.
+
+    It must also be the catalog :func:`update_models.sync_catalog_docs`
+    reads, which an in-process updater may have pointed elsewhere.
+    """
+    return update_models_module._writes_default_catalog() and _is_same_file(
+        catalog_path.resolve(), update_models_module.DEFAULT_MODEL_INFO_PATH
+    )
+
+
 def _probe_before(deadline: float, name: str, fc: bool, thinking: str | None) -> ProbeResult | None:
     """Probe *name*, unless the batch *deadline* passed while the probe was queued.
 
     The worker asks, not only the loop that reports the results: that loop
     may be held (a slow reader of its output) while a worker goes on to the
     next queued probe, which was then sent to the vendor, and paid for,
-    after the deadline.
+    after the deadline.  For the same reason the worker, not that loop,
+    tells a verdict in time from a late one.
 
     Returns:
-        The verdict, or ``None`` for a probe that was not started.
+        The verdict, or ``None`` for a probe that was not started or that
+        finished after the deadline.
     """
     if time.monotonic() >= deadline:
         return None
-    return probe_responses_support(name, fc=fc, thinking=thinking)
+    result = probe_responses_support(name, fc=fc, thinking=thinking)
+    return result if time.monotonic() < deadline else None
 
 
 def _finished_in_time(
@@ -589,23 +652,32 @@ def _finished_in_time(
 ) -> Iterator[ProbeResult]:
     """Yield the verdict of each probe as it finishes; at *deadline*, cancel the ones still queued.
 
-    A running probe cannot be cancelled: its late result is dropped
-    unreported, and :func:`_shutdown_pool` deals with its worker.
+    A running probe cannot be cancelled: its late result (``None``, see
+    :func:`_probe_before`) is dropped unreported, and
+    :func:`_shutdown_pool` deals with its worker.  The wait may end while
+    verdicts that came in time are still unread (this generator's consumer
+    was slow to ask for the next one); those are yielded after the cut.
 
     Args:
         futures: The submitted probes, keyed to their catalog names.
         deadline: The ``time.monotonic()`` moment the batch ends at.
     """
+    unread = set(futures)
     try:
         for future in concurrent.futures.as_completed(
             futures, timeout=max(0.0, deadline - time.monotonic())
         ):
+            unread.discard(future)
             result = future.result()
             if result is not None:
                 yield result
     except TimeoutError:
         for future in futures:
             future.cancel()
+        for future in unread:
+            result = None if future.cancelled() or not future.done() else future.result()
+            if result is not None:
+                yield result
 
 
 def _publish_batch(
@@ -666,6 +738,11 @@ def _publish_batch(
             flagged, unflagged = _apply_results(data, results)
             if flagged or unflagged:
                 _write_model_info_json(catalog_path, data)
+        if (flagged or unflagged) and _is_bundled_catalog(catalog_path):
+            # A verdict may add or drop effort aliases, which the bundled
+            # catalog's model lists and counts name; the sync takes the
+            # catalog lock itself, so it runs once this one is released.
+            update_models_module.sync_catalog_docs()
 
     if args.results_json is not None:
         dump = {

@@ -27,12 +27,14 @@ from __future__ import annotations
 
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 from kiss.server import machine_reboot
+from kiss.tests.conftest import posix_only
 from kiss.tests.remote_daemon import (
     HARMLESS_REBOOTS,
     MARKING_REBOOT,
@@ -66,11 +68,35 @@ def test_the_session_names_a_command_that_restarts_nothing() -> None:
 def test_the_command_marks_the_home_of_the_daemon_that_ran_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A reboot in a process whose KISS home is *tmp_path* leaves one line there per run."""
+    """A reboot in a process whose KISS home is *tmp_path* leaves one line there per run.
+
+    The marker command is set here, not taken from the session: this test
+    calls the real reboot, which must never reach the platform's command.
+    """
+    monkeypatch.setenv("KISS_REBOOT_COMMAND", MARKING_REBOOT)
     monkeypatch.setenv("KISS_HOME", str(tmp_path))
     assert machine_reboot.reboot() == ""
     assert machine_reboot.reboot() == ""
     assert (tmp_path / MARKER).read_text(encoding="utf-8") == "rebooted\nrebooted\n"
+
+
+@posix_only("bash ulimit -f (RLIMIT_FSIZE)")
+def test_the_command_fails_when_its_line_cannot_be_written(tmp_path: Path) -> None:
+    """With no room to write (a file size limit of 0), the command exits non-zero.
+
+    A reboot it reported done would have the tests wait for a line that
+    was never written.
+    """
+    marker = tmp_path / MARKER
+    marker.write_text("", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", 'ulimit -f 0 && exec "$@"', "bash", *shlex.split(MARKING_REBOOT)],
+        env={**os.environ, "KISS_HOME": str(tmp_path)},
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert result.returncode != 0, result
+    assert "File too large" in result.stderr, result.stderr
+    assert marker.read_text(encoding="utf-8") == ""
 
 
 def test_the_harness_lets_only_the_commands_it_knows_through() -> None:

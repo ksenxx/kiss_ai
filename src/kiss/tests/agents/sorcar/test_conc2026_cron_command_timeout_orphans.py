@@ -37,14 +37,16 @@ forced.
 """
 
 import contextlib
+import functools
 import os
-import select
+import selectors
 import shlex
 import signal
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from types import FrameType
 from typing import IO, Any
@@ -52,10 +54,11 @@ from typing import IO, Any
 import pytest
 
 from kiss.agents.sorcar import cron_agent
-from kiss.core.processes import pid_alive, start_process_group
+from kiss.core.processes import kill_env_marked, pid_alive, start_process_group
 from kiss.core.tool_interrupt import inject_async_exception
-from kiss.tests.conftest import IS_WINDOWS, posix_only
+from kiss.tests.conftest import IS_WINDOWS, posix_only, source_pinned_env
 from kiss.tests.persistence_helpers import use_home
+from kiss.tests.server.conftest import run_recording
 from kiss.tests.server.pause import Pause
 
 # The pid the tests record and probe must be an OS pid.  Under Git bash on
@@ -112,58 +115,121 @@ def _is_zombie(pid: int) -> bool:
     try:
         with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
             fields = f.read().rpartition(")")[2].split()
-    except OSError:
+    except (FileNotFoundError, ProcessLookupError):  # gone, and reaped
         return True
     return bool(fields) and fields[0] == "Z"
 
 
-def test_timed_out_command_job_kills_descendants(tmp_path: Path) -> None:
-    """The background child of a timed-out command must be killed."""
-    pid_file = tmp_path / "child.pid"
-    marker = tmp_path / "still-alive"
-    # The command backgrounds a long sleep (recording its pid), then
-    # blocks in a foreground sleep so the job genuinely times out.
-    # The background child would prove it survived by touching the
-    # marker after the timeout window.
-    late_write_delay = int(_JOB_TIMEOUT) + 1
-    command = (
-        f"(sleep {late_write_delay}; touch {pid_file.with_name('late-write').as_posix()}) & "
-        f"echo {_BG_PID} > {pid_file.as_posix()}; sleep 300"
-    )
-    job = {"id": "t1", "command": command}
-    start = time.monotonic()
-    status, text = cron_agent._run_command_job(job, tmp_path, _JOB_TIMEOUT)
-    elapsed = time.monotonic() - start
-    assert status == "error"
-    assert text is not None and "timed out" in text
-    # The call itself must return promptly (no hang draining pipes).
-    assert elapsed < 30
-    # The recorded background child must be dead shortly after.
-    deadline = time.monotonic() + 5.0
-    while not pid_file.exists() and time.monotonic() < deadline:
+def _q(path: Path) -> str:
+    """Return *path* quoted for the shell that parses it."""
+    return shlex.quote(path.as_posix())
+
+
+def _test_mark() -> str:
+    """Return a fresh ``NAME=value`` environment entry private to one test.
+
+    A command that ``export``s it, and everything it starts without
+    scrubbing its environment, is found again by
+    :func:`~kiss.core.processes.kill_env_marked`, which signals through a
+    pidfd: the cleanup never reaches a stranger that got a dead pid.
+    """
+    return f"KISS_CRON_TEST={uuid.uuid4().hex}"
+
+
+def _recorded_pids(path: Path, count: int, timeout_s: float = 30.0) -> list[int]:
+    """Wait until *path* holds a whole line of *count* pids and return them."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        text = path.read_text() if path.exists() else ""
+        if text.endswith("\n"):
+            pids = [int(pid) for pid in text.split()]
+            assert len(pids) == count, text
+            return pids
+        assert time.monotonic() < deadline, f"{path.name} was never written: the command never ran"
         time.sleep(0.02)
-    assert pid_file.exists(), "the command never ran"
-    child_pid = int(pid_file.read_text().strip())
+
+
+def _pin(pid: int) -> int | None:
+    """Hold the live process *pid* by a pidfd, or return None where there is none."""
     try:
+        return os.pidfd_open(pid)
+    except (AttributeError, OSError):
+        return None
+
+
+def _kill_pin(pin: int | None) -> None:
+    """SIGKILL the process *pin* holds, if it still runs, and close *pin*."""
+    if pin is None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        signal.pidfd_send_signal(pin, signal.SIGKILL)
+    os.close(pin)
+
+
+def _readable(fd: int, timeout_s: float) -> bool:
+    """Whether *fd* turns readable within *timeout_s* (any descriptor number)."""
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        return bool(selector.select(timeout_s))
+
+
+def _record_pid(order: list[int], frame_locals: dict[str, Any]) -> bool:
+    """Append the pid ``_kill_pinned`` was entered for to *order*; never hold it."""
+    order.append(frame_locals["pid"])
+    return False
+
+
+def _run_job_into(command: str, cwd: Path, outcome: dict[str, Any]) -> None:
+    """Run *command* as a command job with a far timeout, recording its result or exception."""
+    try:
+        outcome["result"] = cron_agent._run_command_job(
+            {"id": "t-int", "command": command}, cwd, 300.0,
+        )
+    except BaseException as exc:  # noqa: BLE001 — capture for assert
+        outcome["exc"] = exc
+
+
+def test_timed_out_command_job_kills_descendants(tmp_path: Path) -> None:
+    """The background child of a timed-out command must be killed.
+
+    The paths sit in a folder whose name has a space, as a temp root may.
+    """
+    root = tmp_path / "with space"
+    root.mkdir()
+    pid_file, release, late = root / "child.pid", root / "release", root / "late-write"
+    mark = _test_mark()
+    # The command backgrounds a child (recording its pid) that writes once
+    # the test releases it (or gives up after 30 s), then blocks in a
+    # foreground sleep so the job genuinely times out.
+    command = (
+        f"export {mark}; (i=0; while [ ! -e {_q(release)} ] && [ $i -lt 600 ]; "
+        f"do sleep 0.05; i=$((i+1)); done; touch {_q(late)}) & "
+        f"echo {_BG_PID} > {_q(pid_file)}; sleep 300"
+    )
+    # The forked writer does not carry *mark* in its initial environment
+    # (only its children do), so cleanup releases it rather than relying on
+    # the mark; it then writes in tmp_path and exits.
+    try:
+        start = time.monotonic()
+        status, text = cron_agent._run_command_job(
+            {"id": "t1", "command": command}, root, _JOB_TIMEOUT,
+        )
+        # The call itself must return promptly (no hang draining pipes).
+        assert time.monotonic() - start < 30
+        assert status == "error"
+        assert text is not None and "timed out" in text
+        (child_pid,) = _recorded_pids(pid_file, 1)
         assert _wait_pid_dead(child_pid), (
             f"background child {child_pid} of the timed-out cron command "
             f"survived the timeout (orphaned process tree)"
         )
-        # And it must not have kept acting after the timeout.
-        time.sleep(late_write_delay + 0.2)
-        assert not pid_file.with_name("late-write").exists(), (
-            "the orphaned child kept running and wrote after the timeout"
-        )
-        assert not marker.exists()
+        # And it must not act once released after the run.
+        release.touch()
+        time.sleep(1.0)
+        assert not late.exists(), "the orphaned child kept running and wrote after the timeout"
     finally:
-        # Never leak a sleeping tree out of the test run -- but only
-        # signal a pid that is still alive: a dead pid may already have
-        # been reused by an unrelated process.
-        if pid_alive(child_pid):
-            try:
-                os.kill(child_pid, 9)
-            except OSError:  # gone between the probe and the kill
-                pass
+        release.touch()
+        kill_env_marked(mark)
 
 
 def test_command_job_success_and_failure_paths(tmp_path: Path) -> None:
@@ -218,14 +284,21 @@ def test_a_command_job_ends_in_a_host_that_ignores_sigchld(tmp_path: Path) -> No
     and then finds no child to ask about, which is an exit and not a
     shell that runs until the job's timeout.
     """
-    previous = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
-    try:
-        outcome = cron_agent._run_command_job(
-            {"id": "t-ign", "command": "echo hi"}, tmp_path, _JOB_TIMEOUT,
-        )
-    finally:
-        signal.signal(signal.SIGCHLD, previous)
-    assert outcome == ("ok", "hi")
+    # In a process of its own: the pytest worker's other children must keep their status.
+    code = (
+        "import signal\n"
+        "from pathlib import Path\n"
+        "from kiss.agents.sorcar import cron_agent\n"
+        "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+        "print(cron_agent._run_command_job("
+        f"{{'id': 't-ign', 'command': 'echo hi'}}, Path({str(tmp_path)!r}), {_JOB_TIMEOUT}))\n"
+    )
+    child = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+        env=source_pinned_env(),
+    )
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip().splitlines()[-1] == "('ok', 'hi')"
 
 
 def test_command_job_does_not_read_the_schedulers_stdin(tmp_path: Path) -> None:
@@ -246,6 +319,7 @@ def test_command_job_does_not_read_the_schedulers_stdin(tmp_path: Path) -> None:
     )
     child = subprocess.Popen(
         [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env=source_pinned_env(),
     )
     try:
         assert child.wait(timeout=120) == 0
@@ -280,23 +354,20 @@ def test_setsid_descendant_is_killed_on_timeout(tmp_path: Path, launch: str) -> 
     pid_file = tmp_path / "escaped.pid"
     go_on = tmp_path / "go-on"
     marker = tmp_path / "escaped-wrote"
+    mark = _test_mark()
     inner = (
-        f"echo $$ > {shlex.quote(str(pid_file))}; "
-        f"until [ -e {shlex.quote(str(go_on))} ]; do sleep 0.05; done; "
-        f"touch {shlex.quote(str(marker))}; sleep 300"
+        f"echo $$ > {_q(pid_file)}; "
+        f"i=0; until [ -e {_q(go_on)} ]; do [ $i -lt 600 ] || exit; sleep 0.05; i=$((i+1)); done; "
+        f"touch {_q(marker)}; sleep 300"
     )
-    command = launch.format(inner=shlex.quote(inner))
-    status, text = cron_agent._run_command_job(
-        {"id": "t-setsid", "command": command}, tmp_path, 0.5,
-    )
-    assert status == "error"
-    assert text is not None and "timed out" in text
-    deadline = time.monotonic() + 5.0
-    while not pid_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert pid_file.exists(), "the command never ran"
-    escaped_pid = int(pid_file.read_text().strip())
+    command = f"export {mark}; " + launch.format(inner=shlex.quote(inner))
     try:
+        status, text = cron_agent._run_command_job(
+            {"id": "t-setsid", "command": command}, tmp_path, 0.5,
+        )
+        assert status == "error"
+        assert text is not None and "timed out" in text
+        (escaped_pid,) = _recorded_pids(pid_file, 1)
         assert _wait_pid_dead(escaped_pid), (
             f"setsid descendant {escaped_pid} of the timed-out cron "
             f"command survived the process-tree kill"
@@ -308,11 +379,7 @@ def test_setsid_descendant_is_killed_on_timeout(tmp_path: Path, launch: str) -> 
         )
     finally:
         # Never leak a detached sleeping tree out of the test run.
-        for kill in (os.killpg, os.kill):
-            try:
-                kill(escaped_pid, 9)
-            except (ProcessLookupError, PermissionError):
-                pass
+        kill_env_marked(mark)
 
 
 def test_timed_out_command_reports_error_via_execute_job(
@@ -329,36 +396,32 @@ def test_timed_out_command_reports_error_via_execute_job(
     use_home(monkeypatch, tmp_path)
     monkeypatch.setattr(cron_agent, "COMMAND_TIMEOUT_SECONDS", _JOB_TIMEOUT)
     pid_file = tmp_path / "child.pid"
+    mark = _test_mark()
     job = {
         "id": "t-exec",
         "name": "timeout-job",
-        "command": f"(sleep 300) & echo {_BG_PID} > {pid_file.as_posix()}; sleep 300",
+        "command": f"export {mark}; (sleep 300) & echo {_BG_PID} > {_q(pid_file)}; sleep 300",
         "deliver": "local",
         "enabled": True,
         "schedule": "every 1h",
         "next_run_at": 0.0,
     }
     cron_agent.save_jobs([job])
-    start = time.monotonic()
-    cron_agent._execute_job(dict(job))
-    assert time.monotonic() - start < 30
-    stored = {j["id"]: j for j in cron_agent.load_jobs()}["t-exec"]
-    assert stored["last_status"] == "error"
-    assert f"timed out after {_JOB_TIMEOUT:g}s" in stored["last_summary"]
-    # The error was delivered to the job's local output log.
-    log = tmp_path / "cron" / "output" / "t-exec.md"
-    assert log.exists() and f"timed out after {_JOB_TIMEOUT:g}s" in log.read_text()
-    # And the command's background child died with the tree.
-    assert pid_file.exists(), "the command never ran"
-    child_pid = int(pid_file.read_text().strip())
     try:
+        start = time.monotonic()
+        cron_agent._execute_job(dict(job))
+        assert time.monotonic() - start < 30
+        stored = {j["id"]: j for j in cron_agent.load_jobs()}["t-exec"]
+        assert stored["last_status"] == "error"
+        assert f"timed out after {_JOB_TIMEOUT:g}s" in stored["last_summary"]
+        # The error was delivered to the job's local output log.
+        log = tmp_path / "cron" / "output" / "t-exec.md"
+        assert log.exists() and f"timed out after {_JOB_TIMEOUT:g}s" in log.read_text()
+        # And the command's background child died with the tree.
+        (child_pid,) = _recorded_pids(pid_file, 1, timeout_s=0)
         assert _wait_pid_dead(child_pid)
     finally:
-        if pid_alive(child_pid):
-            try:
-                os.kill(child_pid, 9)
-            except OSError:  # gone between the probe and the kill
-                pass
+        kill_env_marked(mark)
 
 
 @posix_only(
@@ -373,7 +436,7 @@ def test_proc_descendants_sees_multi_level_tree() -> None:
     """
     if not Path("/proc").exists():
         pytest.skip("/proc required")
-    mark = "KISS_CRON_RUN_multi_level_tree"
+    mark = f"KISS_CRON_RUN_{uuid.uuid4().hex}"
     proc = subprocess.Popen(
         "sh -c 'sh -c \"sleep 30\" & sleep 30' & sleep 30",
         shell=True,
@@ -408,52 +471,34 @@ def test_the_tree_kill_ends_a_parent_before_its_child(tmp_path: Path) -> None:
     ``build`` came first saw it end and started ``publish`` before its own
     signal arrived: one timed-out command in fifty on a loaded 80-core Linux
     (full suite of 2026-11-25, ``shell-waits`` above).  The tree is started
-    here until a set of its two pids yields the child first, and the kill is
-    held as it turns to the parent, which gets all the time to act on a child
-    that is dead by then.
+    here once, and the order in which the kill enters ``_kill_pinned`` for
+    the two is recorded and checked.
     """
     if not Path("/usr/bin/setsid").exists() or not Path("/proc").exists():
         pytest.skip("POSIX setsid and /proc required")
-    mark = "KISS_CRON_RUN_parent_first"
+    mark = f"KISS_CRON_RUN_{uuid.uuid4().hex}"
     pid_file = tmp_path / "pids"
     acted = tmp_path / "acted"
-    inner = (
-        f"sleep 300 & echo $$ $! > {shlex.quote(str(pid_file))}; wait; "
-        f"touch {shlex.quote(str(acted))}"
+    inner = f"sleep 300 & echo $$ $! > {_q(pid_file)}; wait; touch {_q(acted)}"
+    shell = subprocess.Popen(
+        f"setsid sh -c {shlex.quote(inner)} & wait",
+        shell=True, start_new_session=True, env={**os.environ, mark: "1"},
     )
-    command = f"setsid sh -c {shlex.quote(inner)} & wait"
-    for _ in range(400):
-        shell = subprocess.Popen(
-            command, shell=True, start_new_session=True, env={**os.environ, mark: "1"},
-        )
-        try:
-            pids: list[int] = []
-            deadline = time.monotonic() + 30.0
-            while len(pids) < 2 and time.monotonic() < deadline:
-                time.sleep(0.005)
-                if pid_file.exists():
-                    pids = [int(pid) for pid in pid_file.read_text().split()]
-            assert len(pids) == 2, "the command never ran"
-            parent, child = pids
-            if next(iter({parent, child})) == parent:
-                continue
-            held = Pause(cron_agent._kill_pinned.__code__, lambda args: args["pid"] == parent)
-            with held:
-                killer = threading.Thread(
-                    target=cron_agent._kill_command_tree, args=(shell, mark),
-                )
-                killer.start()
-                assert held.paused.wait(30), "the kill never turned to the parent"
-                time.sleep(0.5)
-                held.release()
-                killer.join(30)
-            assert not acted.exists(), "the parent outlived its child and ran its next command"
-            return
-        finally:
+    try:
+        parent, child = _recorded_pids(pid_file, 2)
+        order: list[int] = []
+        with Pause(cron_agent._kill_pinned.__code__, functools.partial(_record_pid, order)):
             cron_agent._kill_command_tree(shell, mark)
-            shell.wait(timeout=10)
-            pid_file.unlink(missing_ok=True)
-    pytest.fail("no tree whose child's pid a set yields first in 400 starts")
+        assert parent in order and child in order, order
+        assert order.index(parent) < order.index(child), "the child was killed before its parent"
+        for pid in (parent, child):
+            assert _wait_pid_dead(pid), f"process {pid} of the tree survived its kill"
+        assert not acted.exists(), "the parent outlived its child and ran its next command"
+    finally:
+        with contextlib.suppress(ProcessLookupError):  # the shell is not reaped yet
+            os.killpg(shell.pid, signal.SIGKILL)
+        kill_env_marked(f"{mark}=1")
+        shell.wait(timeout=10)
 
 
 # Runs a program as init of a pid namespace of its own, with a /proc of that namespace.
@@ -557,7 +602,7 @@ def test_the_tree_kill_spares_a_stranger_under_a_dead_descendants_pid(
         pytest.skip("no pid namespace of its own for this user (unshare, user namespaces)")
     driver = subprocess.run(
         [*_PID_NAMESPACE, sys.executable, "-c", _PID_REUSE_DRIVER, gate],
-        cwd=tmp_path, capture_output=True, text=True, timeout=180,
+        cwd=tmp_path, capture_output=True, text=True, timeout=180, env=source_pinned_env(),
     )
     assert driver.returncode == 0, driver.stderr
     assert driver.stdout.strip() == "reused=True escapees_dead=True alive=True"
@@ -599,28 +644,16 @@ def test_interrupted_command_job_kills_tree(
     scheduler's host looks nowhere else in any case.
     """
     pid_file = tmp_path / "pids"
-    command = f"env -i sleep 300 & echo $$ $! > {pid_file.as_posix()}; {tail}"
+    command = f"env -i sleep 300 & echo $$ $! > {_q(pid_file)}; {tail}"
     outcome: dict[str, Any] = {}
-
-    def run() -> None:
-        try:
-            outcome["result"] = cron_agent._run_command_job(
-                {"id": "t-int", "command": command}, tmp_path, 300.0,
-            )
-        except BaseException as exc:  # noqa: BLE001 — capture for assert
-            outcome["exc"] = exc
-
-    worker = threading.Thread(target=run, daemon=True)
-    worker.start()
-    deadline = time.monotonic() + 5.0
-    pids: list[int] = []
-    while len(pids) < 2 and time.monotonic() < deadline:
-        time.sleep(0.02)
-        if pid_file.exists():
-            pids = [int(p) for p in pid_file.read_text().split()]
-    assert len(pids) == 2, "the command never ran"
-    shell_pid, child_pid = pids
+    worker = threading.Thread(target=_run_job_into, args=(command, tmp_path, outcome), daemon=True)
+    pins: list[int | None] = []
     try:
+        worker.start()
+        shell_pid, child_pid = _recorded_pids(pid_file, 2)
+        # Nothing was killed yet: both pids are still the command's own.
+        pins = [_pin(shell_pid), _pin(child_pid)]
+        deadline = time.monotonic() + 30.0
         while tail == "exit" and not _is_zombie(shell_pid):
             assert time.monotonic() < deadline, "the shell never exited"
             time.sleep(0.02)
@@ -634,10 +667,11 @@ def test_interrupted_command_job_kills_tree(
                 f"process {pid} of the interrupted cron command survived (orphaned tree)"
             )
     finally:
-        for pid in (shell_pid, child_pid):
-            if pid_alive(pid):
-                with contextlib.suppress(OSError):
-                    os.kill(pid, 9)
+        if worker.is_alive() and worker.ident is not None:
+            inject_async_exception(worker.ident, KeyboardInterrupt)
+            worker.join(timeout=30)
+        for pin in pins:
+            _kill_pin(pin)
 
 
 # Hosts the scheduler as the kiss-web daemon does: starts it and, once its tick has the
@@ -716,36 +750,37 @@ def test_a_stopped_scheduler_ends_the_command_jobs_it_runs(
     """
     use_home(monkeypatch, tmp_path)
     group, called, session = tmp_path / "group", tmp_path / "called", tmp_path / "session"
-    inner = shlex.quote(f"echo $$ > {session.as_posix()}; exec sleep 300")
+    inner = shlex.quote(f"echo $$ > {_q(session)}; exec sleep 300")
+    mark = _test_mark()
     job = {"deliver": "local", "enabled": True, "schedule": "every 1h"}
     cron_agent.save_jobs([
         {
             **job, "id": "t-stop", "name": "outlives-its-daemon", "next_run_at": time.time(),
-            "command": command.format(group=group.as_posix(), inner=inner, setsid=_SETSID),
+            "command": command.format(group=_q(group), inner=inner, setsid=_SETSID),
         },
         {
             **job, "id": "t-called", "name": "run-now", "next_run_at": time.time() + 3600,
-            "command": f"echo $$ > {called.as_posix()}; exec sleep 300",
+            "command": f"echo $$ > {_q(called)}; exec sleep 300",
         },
     ])
     names = (group, called, session)
     try:
+        mark_name, mark_value = mark.split("=")
         host = subprocess.run(
             [sys.executable, "-c", _SCHEDULER_HOST, *map(str, names), shell],
             capture_output=True, text=True, timeout=120,
+            env=source_pinned_env(**{mark_name: mark_value}),
         )
         pids = [int(pid) for name in names for pid in name.read_text().split()]
         assert host.returncode == 0 and "Traceback" not in host.stderr, host.stderr
         assert host.stdout.strip() == "['t-called']", "only the scheduler's own run is stopped"
         for pid in pids[:-1]:
             assert _wait_pid_dead(pid), f"process {pid} of a command outlived its daemon"
-        assert pid_alive(pids[-1]), "what left the command's session was killed with it"
+        assert pid_alive(pids[-1]) and not _is_zombie(pids[-1]), (
+            "what left the command's session was killed with it"
+        )
     finally:
-        for name in names:
-            for pid in map(int, name.read_text().split() if name.exists() else ()):
-                if pid_alive(pid):
-                    with contextlib.suppress(OSError):
-                        os.kill(pid, 9)
+        kill_env_marked(mark)
 
 
 # Returns inside ``Popen.__init__`` once the child is forked.  What a handler does after a
@@ -793,37 +828,46 @@ def test_a_stop_at_the_edges_of_the_wait_kills_the_command(
     sibling, so whatever was not killed yet ran on.
     """
     spawned: list[int] = []
+    previous = sys.gettrace()
 
     def stop_there(frame: FrameType, event: str, arg: Any) -> Any:
         if frame.f_code is not where.__code__:
             return None
         if event == when:
-            sys.settrace(None)
+            sys.settrace(previous)
             spawned.append((frame.f_locals.get("proc") or frame.f_locals["self"]).pid)
             raise stop
         return stop_there
 
-    sys.settrace(stop_there)
+    mark = _test_mark()
     try:
-        with pytest.raises(stop):
-            cron_agent._run_command_job(
-                {"id": "t-spawn", "command": "sleep 300"}, tmp_path, timeout,
-            )
-    finally:
-        sys.settrace(None)
-    (pid,) = spawned
-    try:
+        sys.settrace(stop_there)
+        try:
+            with pytest.raises(stop):
+                cron_agent._run_command_job(
+                    {"id": "t-spawn", "command": f"export {mark}; sleep 300"}, tmp_path, timeout,
+                )
+        finally:
+            sys.settrace(previous)
+        (pid,) = spawned
         assert _wait_pid_dead(pid), "the command the Stop landed around ran on unattended"
     finally:
-        if pid_alive(pid):
-            with contextlib.suppress(OSError):
-                os.killpg(pid, 9)
+        kill_env_marked(mark)
 
 
 def _read_to_eof(pipe: IO[str], buffer: list[str]) -> None:
     """The body of ``subprocess.Popen._readerthread``, which only Windows has."""
     buffer.append(pipe.read())
     pipe.close()
+
+
+def _outliving(*workers: threading.Thread, timeout_s: float = 10.0) -> list[str]:
+    """Join every started worker under one deadline and name those still alive."""
+    deadline = time.monotonic() + timeout_s
+    for worker in workers:
+        if worker.ident is not None:
+            worker.join(max(0.0, deadline - time.monotonic()))
+    return [worker.name for worker in workers if worker.is_alive()]
 
 
 @posix_only("the reader threads Windows starts by itself are set up on a POSIX Popen")
@@ -840,36 +884,55 @@ def test_the_reap_leaves_a_pipe_to_the_thread_still_reading_it(tmp_path: Path) -
     are set up here the way ``Popen._communicate`` sets them up on
     Windows; the shell has exited and left a child holding stdout.
     Stderr's thread has not run yet, as when a Stop cut its start
-    short: such a thread is not alive, and reads all the same.
+    short: such a thread is not alive, and reads all the same.  The
+    reaper and both readers are joined under one deadline once the
+    straggler is released, and one that is still alive or that raised
+    fails the test.
     """
-    pid_file = tmp_path / "pid"
+    pid_file, release = tmp_path / "pid", tmp_path / "release"
+    mark = _test_mark()
+    mark_name, mark_value = mark.split("=")
+    # The straggler ends once *release* exists (or after 30 s): a mark in
+    # the environment of a system binary may be unreadable (macOS SIP).
+    holder = (
+        f"(i=0; while [ ! -e {_q(release)} ] && [ $i -lt 600 ]; "
+        "do sleep 0.05; i=$((i+1)); done)"
+    )
     proc = subprocess.Popen(
-        f"sleep 300 2>/dev/null & echo $! > {pid_file.as_posix()}; echo out",
+        f"{holder} 2>/dev/null & echo $! > {_q(pid_file)}; echo out",
         shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True,
+        text=True, env={**os.environ, mark_name: mark_value},
     )
     assert proc.stdout is not None and proc.stderr is not None
     stdout_fd, stderr_fd = proc.stdout.fileno(), proc.stderr.fileno()
     output: dict[str, list[str]] = {"stdout": [], "stderr": []}
+    failures: list[BaseException] = []
     readers = {
-        name: threading.Thread(target=_read_to_eof, args=(getattr(proc, name), buffer), daemon=True)
+        name: threading.Thread(
+            target=run_recording,
+            args=(functools.partial(_read_to_eof, getattr(proc, name), buffer), failures),
+            name=f"{name}-reader", daemon=True,
+        )
         for name, buffer in output.items()
     }
+    reap = threading.Thread(
+        target=run_recording,
+        args=(functools.partial(cron_agent._reap_killed_command, proc), failures),
+        name="reaper", daemon=True,
+    )
     for name, reader in readers.items():
         setattr(proc, f"{name}_thread", reader)
-    readers["stdout"].start()
-    straggler = 0
     try:
+        readers["stdout"].start()
         # Only the shell held stderr: it is at its end once the shell has exited.
-        assert select.select([stderr_fd], [], [], 10.0)[0], "the shell never exited"
-        straggler = int(pid_file.read_text())
+        assert _readable(stderr_fd, 10.0), "the shell never exited"
+        (straggler,) = _recorded_pids(pid_file, 1)
         # The shell's line no longer waits in the pipe: stdout's reader took
         # it, so it is inside the read that a close would wait for.
         deadline = time.monotonic() + 10.0
-        while select.select([stdout_fd], [], [], 0)[0]:
+        while _readable(stdout_fd, 0):
             assert time.monotonic() < deadline, "stdout was never read"
             time.sleep(0.01)
-        reap = threading.Thread(target=cron_agent._reap_killed_command, args=(proc,), daemon=True)
         reap.start()
         reap.join(cron_agent._REAP_SECONDS + 5.0)
         assert not reap.is_alive(), "the reap waits for the process that holds the pipe"
@@ -878,16 +941,20 @@ def test_the_reap_leaves_a_pipe_to_the_thread_still_reading_it(tmp_path: Path) -
         assert proc.returncode == 0, "the shell was not reaped"
         # Once that process is gone the readers end, and the reap waits for them.
         readers["stderr"].start()
-        os.kill(straggler, 9)
+        release.touch()
         cron_agent._reap_killed_command(proc)
         assert not any(reader.is_alive() for reader in readers.values())
         assert proc.stdout.closed and proc.stderr.closed
         assert output == {"stdout": ["out\n"], "stderr": [""]}
     finally:
-        if straggler and pid_alive(straggler):
-            with contextlib.suppress(OSError):
-                os.kill(straggler, 9)
+        # The straggler is released, and found by its mark where readable,
+        # whether or not its pid was read.
+        release.touch()
+        kill_env_marked(mark)
+        leaked = _outliving(reap, *readers.values())
         proc.wait(timeout=10)
+        assert not leaked, f"workers outlived the cleanup: {leaked}"
+        assert not failures, f"a worker raised: {failures!r}"
 
 
 @posix_only("the CLI is interrupted with SIGINT and the shell's $$/$! are OS pids")
@@ -908,23 +975,28 @@ def test_interrupted_cli_scheduler_kills_its_running_commands(
     use_home(monkeypatch, tmp_path)
     pid_pipe = tmp_path / "pids"
     os.mkfifo(pid_pipe)
-    # Read-write, so the pipe has a writer from the start: readable once the command wrote.
-    pid_reader = os.open(pid_pipe, os.O_RDWR | os.O_NONBLOCK)
+    mark = _test_mark()
+    mark_name, mark_value = mark.split("=")
     cron_agent.save_jobs([{
         "id": "t-cli", "name": "cli", "deliver": "none", "enabled": True,
         "schedule": "every 1h", "next_run_at": time.time(), "timeout": 300,
-        "command": f"sleep 300 & echo $$ $! > {pid_pipe.as_posix()}; wait",
+        "command": f"sleep 300 & echo $$ $! > {_q(pid_pipe)}; wait",
     }])
-    cli = subprocess.Popen(
-        [sys.executable, "-c", _CLI_WITH_INTERRUPT_HANDLER, *mode],
-        env={**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-    )
-    pids: list[int] = []
+    # Read-write, so the pipe has a writer from the start: readable once the command wrote.
+    pid_reader = os.open(pid_pipe, os.O_RDWR | os.O_NONBLOCK)
+    cli: subprocess.Popen[bytes] | None = None
     try:
-        if select.select([pid_reader], [], [], 60.0)[0]:
-            pids = [int(p) for p in os.read(pid_reader, 100).split()]
-        assert len(pids) == 2, "the command never ran"
+        cli = subprocess.Popen(
+            [sys.executable, "-c", _CLI_WITH_INTERRUPT_HANDLER, *mode],
+            env=source_pinned_env(
+                HOME=str(tmp_path), USERPROFILE=str(tmp_path), **{mark_name: mark_value},
+            ),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        record = os.read(pid_reader, 100) if _readable(pid_reader, 60.0) else b""
+        assert record.endswith(b"\n"), f"the command never ran: {record!r}"
+        pids = [int(p) for p in record.split()]
+        assert len(pids) == 2, record
         cli.send_signal(signal.SIGINT)
         assert cli.wait(timeout=60) == -signal.SIGINT
         for pid in pids:
@@ -933,9 +1005,7 @@ def test_interrupted_cli_scheduler_kills_its_running_commands(
             )
     finally:
         os.close(pid_reader)
-        cli.kill()
-        cli.wait(timeout=10)
-        for pid in pids:
-            if pid_alive(pid):
-                with contextlib.suppress(OSError):
-                    os.kill(pid, 9)
+        if cli is not None:
+            cli.kill()
+            cli.wait(timeout=10)
+        kill_env_marked(mark)

@@ -8,7 +8,7 @@ BUG-TR2-1 — a viewer tab subscribed earlier to a now-FINISHED task
 keeps that stale subscription (``JsonPrinter.cleanup_task``
 intentionally preserves subscriber sets so post-task broadcasts still
 fan out).  When the same viewer later subscribes to a RUNNING task
-launched from a *different* tab, ``_stop_task`` from the viewer tab
+launched from a *different* tab, a Stop from the viewer tab
 must skip the stale finished task's state and stop the running one —
 not silently no-op.
 
@@ -37,6 +37,7 @@ from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import stop_task
 
 
 class _AnsweringPrinter(JsonPrinter):
@@ -56,6 +57,22 @@ class _AnsweringPrinter(JsonPrinter):
         super().broadcast(event)
         if event.get("type") == "askUser":
             self.answers.put_nowait(self.answer)
+
+
+def _bounded_stop(test: unittest.TestCase) -> threading.Event:
+    """Return a stop event for a direct ask that a watchdog sets after 10 s.
+
+    An ask that waits on a queue nobody answers then ends with the
+    Stop's ``KeyboardInterrupt`` rather than hanging the test thread.
+    The watchdog is cancelled and joined when *test* ends.
+    """
+    stop = threading.Event()
+    watchdog = threading.Timer(10, stop.set)
+    watchdog.daemon = True
+    watchdog.start()
+    test.addCleanup(watchdog.join, 5)
+    test.addCleanup(watchdog.cancel)
+    return stop
 
 
 def _register_state(task_id: str, tab_id: str) -> AgentState:
@@ -101,7 +118,7 @@ class TestViewerStopWithStaleSubscription(unittest.TestCase):
         new_state.task_thread = worker
 
         try:
-            self.server._stop_task(viewer)
+            stop_task(self.server, viewer)
             self.assertTrue(
                 stop_event.wait(2.0),
                 "Stop from the viewer tab was silently dropped: the "
@@ -144,11 +161,13 @@ class TestAnswerQueueCrossTaskHijack(unittest.TestCase):
         self.server.printer.subscribe_tab("8999", viewer)
 
         self.server.printer._thread_local.task_id = "8301"
-        self.server.printer._thread_local.stop_event = threading.Event()
+        self.server.printer._thread_local.stop_event = _bounded_stop(self)
         viewer_queue.put_nowait("answer meant for 8999")
 
         # Task 8301's queue is gone: the wait must abort rather than
-        # consume the answer owned by the viewer tab's own task 8999.
+        # consume the answer owned by the viewer tab's own task 8999
+        # (a wait on the viewer's queue ends only by the watchdog's Stop,
+        # whose message differs).
         with self.assertRaisesRegex(KeyboardInterrupt, "queue is missing"):
             self.server._ask_user_question("which one?")
         self.assertEqual(viewer_queue.get_nowait(), "answer meant for 8999")
@@ -170,7 +189,7 @@ class TestAnswerQueueCrossTaskHijack(unittest.TestCase):
         printer.subscribe_tab("8302", owner)
 
         printer._thread_local.task_id = "8302"
-        printer._thread_local.stop_event = threading.Event()
+        printer._thread_local.stop_event = _bounded_stop(self)
         self.assertEqual(server._ask_user_question("ok?"), "yes")
 
 

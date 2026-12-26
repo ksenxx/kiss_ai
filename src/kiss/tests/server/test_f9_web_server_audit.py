@@ -34,12 +34,15 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from asyncio import sslproto
 from collections import Counter
 from concurrent.futures import Future as ConcurrentFuture
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
@@ -50,13 +53,22 @@ from websockets.asyncio.server import ServerConnection
 import kiss.server.web_server as ws
 from kiss.agents.sorcar import machine_channel, machines
 from kiss.core import pqc
+from kiss.core.config import machine_home
 from kiss.core.user_config import CONFIG_PATH, load_config, save_config
-from kiss.server import sorcar
+from kiss.server import machine_brand, sorcar
 from kiss.server.server import AgentServer
 from kiss.server.web_server import _SNIFF_TIMEOUT_SECONDS, RemoteAccessServer
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import find_free_port, no_verify_ssl, sign_in
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_plain_http_loopback_and_frame_password import AUTH_OK_LOCAL
+
+
+def _restore_config(text: str | None) -> None:
+    """Put back the ``config.json`` *text* the test found (None: there was none)."""
+    if text is not None:
+        CONFIG_PATH.write_text(text)
+    elif CONFIG_PATH.exists():
+        CONFIG_PATH.unlink()
 
 
 class _LoopbackServerCase(IsolatedAsyncioTestCase):
@@ -65,19 +77,27 @@ class _LoopbackServerCase(IsolatedAsyncioTestCase):
     password = ""
 
     async def asyncSetUp(self) -> None:
+        # Every cleanup is registered as soon as its state is taken, so
+        # a setup step that raises after the start still stops the
+        # daemon, removes the directory and restores the config.
         self.port = find_free_port()
-        self._orig_config = CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
+        self.addCleanup(setattr, ws, "_WS_PING_TIMEOUT", ws._WS_PING_TIMEOUT)
+        self.addCleanup(
+            _restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None,
+        )
         save_config({"remote_password": self.password})
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=self.port,
-            work_dir=tempfile.mkdtemp(),
+            work_dir=str(tmp),
             use_tunnel=False,
-            local_endpoint_file=Path(tempfile.mkdtemp()) / "sorcar-local.json",
+            local_endpoint_file=tmp / "sorcar-local.json",
         )
         self.server._printer._send_timeout = 5.0
-        await self.server.start_async()
         self.stopped = False
+        await self.server.start_async()
+        self.addAsyncCleanup(self._stop_unless_stopped)
         # The watchdog runs the very ping under test and the version
         # check broadcasts an ``update_available`` the frame-order
         # assertions below would trip over.
@@ -88,16 +108,11 @@ class _LoopbackServerCase(IsolatedAsyncioTestCase):
         # when its first rescan ends: after the test's client connected,
         # on a loaded machine.
         await asyncio.to_thread(self.server._stop_sea_command_watcher)
-        self._orig_ping_timeout = ws._WS_PING_TIMEOUT
 
-    async def asyncTearDown(self) -> None:
-        ws._WS_PING_TIMEOUT = self._orig_ping_timeout
+    async def _stop_unless_stopped(self) -> None:
+        """Stop the daemon unless the test already did."""
         if not self.stopped:
             await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
 
     async def _connect(self, **headers: str) -> tuple[Any, ServerConnection]:
         """Open one authenticated browser peer; return (client, server endpoint)."""
@@ -162,7 +177,12 @@ class TestReceiveQueue(_LoopbackServerCase):
             self.assertTrue(await asyncio.to_thread(pause.paused.wait, 10))
             for _ in range(64):
                 await client.send(json.dumps({"type": "ping"}))
-            await asyncio.sleep(0.5)  # the server has read them all
+            # The server has read them all into the receive queue.
+            queued = endpoint.recv_messages.frames
+            deadline = time.monotonic() + 10
+            while len(queued) < 64 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertGreaterEqual(len(queued), 64)
             ws._WS_PING_TIMEOUT = 1.0
             await asyncio.wait_for(self.server._watchdog_ping_clients(), 10)
             self.assertFalse(
@@ -170,11 +190,10 @@ class TestReceiveQueue(_LoopbackServerCase):
                 "a live client with queued frames was aborted for a missing pong",
             )
         # Released: the heartbeat (queued the moment the pong arrived)
-        # and then every reply reach the client.
-        types: list[str] = []
-        while types.count("pong") < 64:
-            types.append((await self._recv(client))["type"])
-        self.assertIn("heartbeat", types)
+        # and every reply reach the client.
+        types: Counter[str] = Counter()
+        while types["pong"] < 64 or not types["heartbeat"]:
+            types[(await self._recv(client))["type"]] += 1
 
     async def test_frames_past_the_queue_bound_stop_the_reading(self) -> None:
         client, endpoint = await self._connect()
@@ -234,8 +253,11 @@ class TestSniffingConnectionsCloseWithTheListeners(_LoopbackServerCase):
             if first_bytes:
                 raw.sendall(first_bytes)  # the server now waits for the ClientHello
             peers.append(raw)
-        await asyncio.sleep(0.3)  # both accepted: one sniffing, one in its handshake
-        self.assertEqual(len(self.server._sniffing), 2)
+        # Both accepted: one sniffing, one handed to the TLS layer.
+        deadline = time.monotonic() + 10
+        while not self._one_sniffing_one_handshaking() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        self.assertTrue(self._one_sniffing_one_handshaking(), self.server._sniffing)
 
         started = time.monotonic()
         await asyncio.wait_for(self.server.stop_async(), 10)
@@ -244,6 +266,11 @@ class TestSniffingConnectionsCloseWithTheListeners(_LoopbackServerCase):
             self.assertEqual(await asyncio.to_thread(raw.recv, 1), b"")
         self.assertLess(time.monotonic() - started, _SNIFF_TIMEOUT_SECONDS / 2)
         self.assertEqual(self.server._sniffing, set())
+
+    def _one_sniffing_one_handshaking(self) -> bool:
+        """Whether two raw transports are tracked, one of them in its TLS handshake."""
+        protocols = [type(t.get_protocol()) for t in self.server._sniffing]
+        return len(protocols) == 2 and protocols.count(sslproto.SSLProtocol) == 1
 
 
 class TestStoredPasswordCache(_LoopbackServerCase):
@@ -303,11 +330,17 @@ class TestStoredPasswordCache(_LoopbackServerCase):
         release_old = threading.Event()
         old_done = threading.Event()
         loop_loaded = False
+        # What the gates saw: the loop let the old refresh go, and the
+        # old refresh was let go rather than its wait running out.
+        seen = {"loop_released": False, "old_released": False}
 
         def old_refresh() -> None:
+            prior = sys.gettrace()
+            sys.settrace(trace)
             try:
                 self.server._stored_remote_password()
             finally:
+                sys.settrace(prior)
                 old_done.set()
 
         old = threading.Thread(target=old_refresh, name="old-password-refresh")
@@ -322,7 +355,7 @@ class TestStoredPasswordCache(_LoopbackServerCase):
             # own unregistering registers a dummy thread for it, for good.
             if threading.get_ident() == old.ident and in_refresh:
                 old_loaded.set()
-                release_old.wait(10)
+                seen["old_released"] = release_old.wait(10)
             elif threading.get_ident() == loop_tid:
                 if in_refresh:
                     loop_loaded = True
@@ -330,11 +363,14 @@ class TestStoredPasswordCache(_LoopbackServerCase):
                     # The first line after the loop's read: let the old
                     # refresh publish its stale read first.
                     loop_loaded = False
+                    seen["loop_released"] = True
                     release_old.set()
                     assert old_done.wait(10), "the old refresh did not finish"
             return trace
 
-        threading.settrace_all_threads(trace)
+        # Traced: the old refresh's thread (above) and this, the loop's.
+        prior = sys.gettrace()
+        sys.settrace(trace)
         try:
             old.start()
             self.assertTrue(await asyncio.to_thread(old_loaded.wait, 5))
@@ -342,9 +378,11 @@ class TestStoredPasswordCache(_LoopbackServerCase):
             await client.send(json.dumps({"type": "ping", "password": self.password}))
             self.assertEqual((await self._recv(client))["code"], "auth_failed")
         finally:
-            threading.settrace_all_threads(None)
+            sys.settrace(prior)
             release_old.set()
             await asyncio.to_thread(old.join, 5)
+        self.assertFalse(old.is_alive(), "the old refresh did not end")
+        self.assertEqual(seen, {"loop_released": True, "old_released": True})
         # The refused frame closed the connection; the cache stays
         # coherent for the next client: only the new password is in force.
         self.assertEqual(self.server._stored_remote_password(), "Correct-Horse-Battery-2")
@@ -387,10 +425,9 @@ class TestLinkHandshakeOffTheLoop(_LoopbackServerCase):
             self.assertTrue(
                 await asyncio.to_thread(held.paused.wait, 10), "the answer to the link's hello",
             )
-            started = time.monotonic()
             await browser.send(json.dumps({"type": "ping"}))
             self.assertEqual((await self._recv(browser))["type"], "pong")
-            self.assertLess(time.monotonic() - started, 2.0, "the browser waited for the answer")
+            self.assertFalse(held.expired, "the browser waited for the answer")
         # The held handshake goes on: the peer takes the answer of the
         # daemon's key, signs, and is admitted as a registered machine is.
         session, _key = machine_channel.accept(
@@ -400,7 +437,83 @@ class TestLinkHandshakeOffTheLoop(_LoopbackServerCase):
         finish = machine_channel.finish(session, self.peer_key, role={"link": True})
         await peer.send(channel.seal(json.dumps(finish)))
         reply = json.loads(channel.open(await asyncio.wait_for(peer.recv(), 10)))
-        self.assertEqual(reply, AUTH_OK_LOCAL)
+        self.assertEqual(reply, {**AUTH_OK_LOCAL, "zstd": True})
+
+
+def _second(kind: str, seen: list[str], frame_locals: dict[str, Any]) -> bool:
+    """Match the second command of type *kind*: a *matching* of :class:`Pause`."""
+    seen.append(str(frame_locals["cmd"].get("type")))
+    return seen.count(kind) == 2
+
+
+class TestCheapReplies(_LoopbackServerCase):
+    """I21: a ``pong`` and a ``configData`` cost fewer looks at the disk and are what they were."""
+
+    async def _labels(self, client: Any, frames: int) -> list[str]:
+        """The next *frames* frames of *client*: the text of a notice, the type of another."""
+        received = [await self._recv(client) for _ in range(frames)]
+        return [frame.get("text", frame["type"]) for frame in received]
+
+    async def test_a_pong_names_whoever_is_signed_in_by_then(self) -> None:
+        """A login saved, replaced or removed under an open connection is in its next ``pong``."""
+        client, _endpoint = await self._connect()
+        credentials = machine_home() / "relay" / "credentials.json"
+        self.addCleanup(credentials.unlink, missing_ok=True)
+        pong = {"type": "pong", "brand": machine_brand.brand_info()}
+        pong["machine"] = machines.local_machine_name()
+        for email in ("", "Owner@Example.com", "next@example.com", ""):
+            if email:
+                sign_in(machine_home(), email=email)
+            else:
+                credentials.unlink(missing_ok=True)
+            await client.send(json.dumps({"type": "ping"}))
+            self.assertEqual(await self._recv(client), {**pong, "user": email.lower()})
+
+    async def test_a_reply_keeps_its_place_among_the_events_of_its_connection(self) -> None:
+        """Neither reply overtakes what was queued for its connection before it.
+
+        A ``pong`` is written by its command's task, a ``configData`` is queued from a
+        thread.  A replay slot holds the send FIFO meanwhile, as in the heartbeat test.
+        """
+        client, endpoint = await self._connect()
+        other = await connect(f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl())
+        self.addCleanup(other.transport.abort)
+        await other.send(json.dumps({"type": "auth", "password": self.password}))
+        printer = self.server._printer
+
+        slot: ConcurrentFuture[str] = ConcurrentFuture()
+        printer._schedule_send(endpoint, slot)
+        printer.broadcast({"type": "notice", "text": "before the ping"})
+        await client.send(json.dumps({"type": "ping"}))
+        # The other page's later ping is answered: this one's pong is waiting for its turn.
+        await other.send(json.dumps({"type": "ping"}))
+        while (await self._recv(other))["type"] != "pong":
+            pass
+        slot.set_result(json.dumps({"type": "notice", "text": "replay"}))
+        self.assertEqual(await self._labels(client, 3), ["replay", "before the ping", "pong"])
+
+        slot = ConcurrentFuture()
+        printer._schedule_send(endpoint, slot)
+        printer.broadcast({"type": "notice", "text": "before"})
+        with Pause(AgentServer._handle_command.__code__, partial(_second, "getConfig", [])) as held:
+            for _ in range(2):
+                await client.send(json.dumps({"type": "getConfig"}))
+            # The second is entered once the first was answered: that reply is queued.
+            self.assertTrue(await asyncio.to_thread(held.paused.wait, 10))
+            printer.broadcast({"type": "notice", "text": "after"})
+        slot.set_result(json.dumps({"type": "notice", "text": "replay"}))
+        expected = ["replay", "before", "configData", "after", "configData"]
+        self.assertEqual(await self._labels(client, 5), expected)
+
+    async def test_a_command_that_fails_costs_neither_the_connection_nor_the_loop(self) -> None:
+        """A handler that raises on its thread is logged, and the next command is answered."""
+        client, _endpoint = await self._connect()
+        with self.assertLogs("kiss.server.web_server", level="WARNING") as logs:
+            # A lone surrogate is no text that the history can be asked for.
+            await client.send(json.dumps({"type": "getTaskTags", "taskId": "\ud800"}))
+            await client.send(json.dumps({"type": "ping"}))
+            self.assertEqual((await self._recv(client))["type"], "pong")
+        self.assertIn("command 'getTaskTags'; connection kept", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

@@ -16,30 +16,27 @@ and the never-a-single-process pid values ``None``, ``0``, and ``-1``.
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 
 from kiss.agents.sorcar.web_use_tool import _killable_live_pid
+from kiss.tests.agents.sorcar.test_audit0902_sorcar_xb_pid_alive import (
+    _reap,
+    _spawn,
+    assert_reaped_pid_is_refused,
+)
 
 
 def test_live_foreign_process_is_killable() -> None:
     """A live child process is a valid watchdog target."""
-    child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"],
-    )
+    child = _spawn("import time; time.sleep(30)")
     try:
         assert _killable_live_pid(child.pid)
     finally:
-        child.kill()
-        child.wait(timeout=10)
+        _reap(child)
 
 
 def test_exited_process_is_not_killable() -> None:
     """A dead pid must not arm a watchdog (PID could be recycled)."""
-    child = subprocess.Popen([sys.executable, "-c", "pass"])
-    child.wait(timeout=10)
-    # The zombie is reaped by wait(); the pid no longer exists.
-    assert not _killable_live_pid(child.pid)
+    assert_reaped_pid_is_refused(_killable_live_pid)
 
 
 def test_own_pid_and_sentinel_pids_are_refused() -> None:

@@ -85,7 +85,8 @@ class TestPrinterTaskStateLifetime(unittest.TestCase):
 
         def sub_agent() -> None:
             printer._thread_local.task_id = "T2"
-            cleaned.wait(10)
+            if not cleaned.wait(10):
+                return  # a write before the cleanup would test nothing: leave wrote unset
             printer.tokens_offset = 99
             printer.budget_offset = 9.5
             printer.steps_offset = 9
@@ -93,10 +94,13 @@ class TestPrinterTaskStateLifetime(unittest.TestCase):
 
         thread = threading.Thread(target=sub_agent, daemon=True)
         thread.start()
-        printer.cleanup_task("T2")
-        cleaned.set()
-        assert wrote.wait(10), "the sub-agent thread never wrote"
-        thread.join(10)
+        try:
+            printer.cleanup_task("T2")
+        finally:
+            cleaned.set()
+            thread.join(10)
+        assert not thread.is_alive(), "the sub-agent thread did not end"
+        assert wrote.is_set(), "the sub-agent thread never wrote after the cleanup"
 
         assert self._offset_keys(printer) == set(), (
             "a sub-agent that outlived its parent task leaked the "

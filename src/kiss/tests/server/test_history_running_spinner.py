@@ -17,7 +17,8 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
-import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -27,37 +28,60 @@ from kiss.server.server import AgentServer
 from kiss.tests.persistence_helpers import close_db
 
 
-def _history_event_from_real_backend(
-    *,
-    result: str = "",
-    fake_running_task_id: str | None = None,
-) -> dict[str, Any]:
-    """Persist one task and return the real ``getHistory`` broadcast.
+@contextmanager
+def _running_task(
+    title: str, result: str = "",
+) -> Iterator[tuple[AgentServer, str, threading.Event, threading.Thread]]:
+    """Persist one task whose registered worker thread is alive.
 
-    When *fake_running_task_id* is set, a synthetic
-    :class:`agent_state.AgentState` keyed by the persisted task's row
-    id and whose ``task_thread`` is an alive daemon thread
-    is registered before the ``getHistory`` call.  This drives the
-    real :meth:`AgentServer._get_running_task_ids` to flag the row as
-    running — proving the backend → ``is_running`` plumbing works
-    against a real DB row instead of fabricating ``is_running`` in
-    the browser-side test.
-
-    When *fake_running_task_id* equals ``-1``, the helper resolves the
-    sentinel to the just-persisted task's auto-assigned id so callers
-    don't have to predict it.
+    Yields ``(server, task_id, stop, worker)`` against a private history
+    database: an :class:`agent_state.AgentState` keyed by the persisted
+    row id, whose ``task_thread`` blocks on *stop*, is registered, so the
+    real :meth:`AgentServer._get_running_task_ids` flags the row as
+    running.  On exit the worker is released and joined, and the
+    registry, the database connection and ``_DB_PATH`` are restored.
     """
     tmp = tempfile.mkdtemp(prefix="kiss-history-running-test-")
     orig_db_path = th._DB_PATH  # type: ignore[attr-defined]
     close_db()
     th._DB_PATH = Path(tmp) / "history.db"  # type: ignore[attr-defined]
-
     stop = threading.Event()
-    worker: threading.Thread | None = None
-    fake_tab_id = "__test_running_tab__"
+    worker = threading.Thread(
+        target=stop.wait, name="kiss-test-fake-worker", daemon=True,
+    )
     try:
         server = AgentServer()
         server.work_dir = tmp
+        task_id, _ = th._add_task(title)
+        if result:
+            th._save_task_result(result=result, task_id=task_id)
+        state = agent_state.AgentState(
+            str(task_id), tab_id="__test_running_tab__", server_owned=True,
+        )
+        worker.start()
+        state.task_thread = worker
+        agent_state.register(state)
+        yield server, str(task_id), stop, worker
+    finally:
+        stop.set()
+        if worker.ident is not None:
+            worker.join(timeout=10.0)
+        agent_state.agent_states.clear()
+        close_db()
+        th._DB_PATH = orig_db_path  # type: ignore[attr-defined]
+        shutil.rmtree(tmp, ignore_errors=True)
+    assert not worker.is_alive(), "test worker must have stopped"
+
+
+def _history_event_from_real_backend(*, result: str = "") -> dict[str, Any]:
+    """Persist one running task and return the real ``getHistory`` broadcast.
+
+    The row is titled ``"running task from real backend"`` and is flagged
+    running by an alive registered worker (see :func:`_running_task`),
+    proving the backend → ``is_running`` plumbing against a real DB row
+    instead of fabricating ``is_running`` in the browser-side test.
+    """
+    with _running_task("running task from real backend", result) as (server, _, _, _):
         events: list[dict[str, Any]] = []
         lock = threading.Lock()
         orig_broadcast = server.printer.broadcast
@@ -68,95 +92,32 @@ def _history_event_from_real_backend(
             orig_broadcast(event)
 
         server.printer.broadcast = capture  # type: ignore[assignment]
-
-        task_id, _ = th._add_task("running task from real backend")
-        if result:
-            th._save_task_result(result=result, task_id=task_id)
-
-        if fake_running_task_id is not None:
-            resolved = (
-                task_id if fake_running_task_id == "-1"
-                else fake_running_task_id
-            )
-            state = agent_state.AgentState(
-                str(resolved), tab_id=fake_tab_id, server_owned=True,
-            )
-            worker = threading.Thread(
-                target=stop.wait, name="kiss-test-fake-worker", daemon=True,
-            )
-            worker.start()
-            for _ in range(50):
-                if worker.is_alive():
-                    break
-                time.sleep(0.01)
-            state.task_thread = worker
-            agent_state.register(state)
-
         server._handle_command({"type": "getHistory"})
-
         with lock:
-            for event in reversed(events):
-                if event.get("type") == "history":
-                    return dict(event)
-        raise AssertionError("getHistory did not broadcast a history event")
-    finally:
-        if worker is not None:
-            stop.set()
-            worker.join(timeout=2.0)
-        agent_state.agent_states.clear()
-        close_db()
-        th._DB_PATH = orig_db_path  # type: ignore[attr-defined]
-        shutil.rmtree(tmp, ignore_errors=True)
+            history = [e for e in events if e.get("type") == "history"]
+    assert history, "getHistory did not broadcast a history event"
+    return dict(history[-1])
 
 
 def test_backend_marks_alive_thread_as_running() -> None:
     """Backend ``_get_running_task_ids`` flags a task whose worker
     thread is alive, and ``_get_history`` surfaces ``is_running=True``
     on its row."""
-    tmp = tempfile.mkdtemp(prefix="kiss-history-running-test-")
-    orig_db_path = th._DB_PATH  # type: ignore[attr-defined]
-    close_db()
-    th._DB_PATH = Path(tmp) / "history.db"  # type: ignore[attr-defined]
-    stop = threading.Event()
-    worker: threading.Thread | None = None
-    fake_tab_id = "__alive_thread_test__"
-    try:
-        server = AgentServer()
-        server.work_dir = tmp
-        task_id, _ = th._add_task("alive thread task")
-
-        state = agent_state.AgentState(
-            str(task_id), tab_id=fake_tab_id, server_owned=True,
-        )
-        worker = threading.Thread(
-            target=stop.wait, name="kiss-test-fake-worker", daemon=True,
-        )
-        worker.start()
-        state.task_thread = worker
-        agent_state.register(state)
-
+    with _running_task("alive thread task") as (server, task_id, stop, worker):
         running = server._get_running_task_ids()
-        assert str(task_id) in running, (
+        assert task_id in running, (
             f"backend must flag alive-thread row {task_id} as running; "
             f"got: {running}"
         )
 
         stop.set()
-        worker.join(timeout=2.0)
+        worker.join(timeout=10.0)
         assert not worker.is_alive(), "test worker must have stopped"
         running_after = server._get_running_task_ids()
-        assert str(task_id) not in running_after, (
+        assert task_id not in running_after, (
             f"backend must drop row {task_id} once its thread dies; "
             f"got: {running_after}"
         )
-    finally:
-        if worker is not None:
-            stop.set()
-            worker.join(timeout=2.0)
-        agent_state.agent_states.clear()
-        close_db()
-        th._DB_PATH = orig_db_path  # type: ignore[attr-defined]
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_backend_overrides_failed_sentinel_for_running_task() -> None:
@@ -169,10 +130,7 @@ def test_backend_overrides_failed_sentinel_for_running_task() -> None:
     been reattached and is now actively running.  The History row
     must show the spinner, NOT the red cross.
     """
-    event = _history_event_from_real_backend(
-        result="Agent Failed Abruptly",
-        fake_running_task_id="-1",
-    )
+    event = _history_event_from_real_backend(result="Agent Failed Abruptly")
     sessions = event["sessions"]
     row = next(
         s for s in sessions

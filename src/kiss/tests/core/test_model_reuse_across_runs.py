@@ -38,24 +38,18 @@ run into a ``StringIO``.
 from __future__ import annotations
 
 import io
-import time
 
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.print_to_console import ConsolePrinter
 from kiss.tests.core.models.openai_sse_harness import (
     ScriptedOpenAIServer,
+    run_bounded,
 )
 from kiss.tests.core.models.test_model_reuse_across_runs import (  # noqa: F401
-    _DEADLINE,
     _MODEL,
     _MODEL_CONFIG,
-    _REASONING_THEN_CUT,
-    _STALL_TIMEOUT,
-    _TEXT_THEN_QUIET,
-    _delta_chunk,
     _make_model,
     _ReusePolicy,
-    _run_bounded,
     _stream_dies_mid_reasoning,
     reuse_server,
 )
@@ -88,8 +82,10 @@ class TestThinkingBracketIsForgottenOnReset:
 
         policy.mode = "quiet"
         model.initialize("Answer plainly.")
-        _run_bounded(model.generate)
+        [error] = run_bounded(model.generate)
 
+        assert isinstance(error, TimeoutError), f"expected the stall, got {error!r}"
+        assert "Hello there" in out.getvalue(), out.getvalue()
         assert "─" not in out.getvalue(), (
             f"a thinking rule was drawn for a block that never started:\n"
             f"{out.getvalue()!r}"
@@ -127,9 +123,8 @@ class TestRebindCallbacksReachesTheNewPrinter:
 
         policy.mode = "quiet"
         agent.model.initialize("Second run.")
-        started = time.monotonic()
-        _run_bounded(agent.model.generate)
+        [error] = run_bounded(agent.model.generate)
 
+        assert isinstance(error, TimeoutError), f"expected the stall, got {error!r}"
         assert "Hello there" in second.getvalue()
         assert first.getvalue() == "", "the first run's printer was still bound"
-        assert time.monotonic() - started < _DEADLINE

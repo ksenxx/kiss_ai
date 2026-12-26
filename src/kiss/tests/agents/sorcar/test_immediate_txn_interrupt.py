@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 from kiss.agents.sorcar.persistence import _immediate_txn
-from kiss.tests.lock_injection import INJECTIONS, Hammered, ignore_thread_interrupt, inject
+from kiss.tests.lock_injection import INJECTIONS, Hammered, inject
 
 
 def _connect(path: Path, busy_timeout_ms: int) -> sqlite3.Connection:
@@ -46,12 +46,14 @@ class _Peer(threading.Thread):
         super().__init__(daemon=True)
         self.conn = conn
         self.stop = threading.Event()
+        self.rounds = 0
 
     def run(self) -> None:
         while not self.stop.is_set():
             with _immediate_txn(self.conn):
                 self.conn.execute("INSERT INTO t VALUES (1)")
                 time.sleep(0.001)
+            self.rounds += 1
             time.sleep(0.001)
 
 
@@ -67,25 +69,42 @@ def test_interrupted_transaction_is_rolled_back(tmp_path: Path) -> None:
         with _immediate_txn(conn):
             conn.execute("INSERT INTO t VALUES (0)")
 
+    errors: list[BaseException | None] = []
     previous_hook = threading.excepthook
-    threading.excepthook = ignore_thread_interrupt
-    peer.start()
+
+    def record_errors(args: threading.ExceptHookArgs) -> None:
+        if not isinstance(args.thread, (Hammered, _Peer)):
+            previous_hook(args)  # not one of this test's threads
+        elif args.exc_type is not KeyboardInterrupt:
+            errors.append(args.exc_value)
+
+    delivered = attempts = 0
     worker = Hammered(transact)
-    worker.start()
+    threading.excepthook = record_errors  # before the starts: a first worker can fail at once
     try:
-        for _ in range(INJECTIONS):
+        peer.start()
+        worker.start()
+        # Like ``lock_injection.hammer``: inject only inside the call, never
+        # into a bootstrap holding ``threading._active_limbo_lock``.
+        while delivered < INJECTIONS and attempts < 10 * INJECTIONS:
+            attempts += 1
             time.sleep(0.0005)
             if not worker.is_alive():
                 assert not conn.in_transaction, "a dead worker left its transaction open"
                 worker = Hammered(transact)
                 worker.start()
-            inject(worker)
-        worker.stop.set()
-        worker.join(30.0)
+            if worker.in_call:
+                delivered += inject(worker)
     finally:
+        worker.stop.set()
         peer.stop.set()
-        peer.join(30.0)
+        for thread in (worker, peer):
+            if thread.ident is not None:  # a failed start leaves nothing to join
+                thread.join(30.0)
         threading.excepthook = previous_hook
+    assert not errors, errors
+    assert delivered > INJECTIONS // 2, "the interrupts did not reach the worker"
+    assert peer.rounds > 0, "the peer never held the write lock"
     assert not worker.is_alive(), "the worker hung"
     assert not peer.is_alive(), "the peer hung on the worker's open transaction"
     assert not conn.in_transaction, "the interrupted transaction was left open"

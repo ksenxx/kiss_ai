@@ -21,35 +21,22 @@ and ``SorcarAgent`` still wires them up.
 
 from __future__ import annotations
 
-import ast
+from pathlib import Path
 
-from kiss.tests.core.test_core_sorcar_layer_separation import (
-    CORE_DIR,
-    KISS_ROOT,
-    MOVED_MODULES,
-    _run_isolated,
-)
+import pytest
 
-SORCAR_DIR = KISS_ROOT / "agents" / "sorcar"
-
-
-def test_moved_modules_live_in_sorcar_only() -> None:
-    """The four modules exist under sorcar and no longer under core."""
-    missing = [m for m in MOVED_MODULES if not (SORCAR_DIR / f"{m}.py").is_file()]
-    assert not missing, (
-        "expected these modules in src/kiss/agents/sorcar/: " + ", ".join(missing)
-    )
-
-    left_behind = [m for m in MOVED_MODULES if (CORE_DIR / f"{m}.py").exists()]
-    assert not left_behind, (
-        "these modules must not remain in src/kiss/core/: " + ", ".join(left_behind)
-    )
+from kiss.agents.sorcar.exec_bridge import ExecBridge
+from kiss.agents.sorcar.relentless_agent import RelentlessAgent
+from kiss.core.kiss_error import KISSError
+from kiss.tests.core.test_core_sorcar_layer_separation import MOVED_MODULES, _run_isolated
 
 
 def test_sorcar_still_owns_the_moved_modules_at_runtime() -> None:
-    """The relocated classes are importable from their new home."""
+    """The relocated classes import from their new home and the old paths are gone."""
     result = _run_isolated(
         """
+        import importlib.util
+
         from kiss.agents.sorcar.docker_manager import DockerManager
         from kiss.agents.sorcar.docker_tools import DockerTools
         from kiss.agents.sorcar.relentless_agent import RelentlessAgent
@@ -57,62 +44,33 @@ def test_sorcar_still_owns_the_moved_modules_at_runtime() -> None:
 
         for cls in (RelentlessAgent, UsefulTools, DockerTools, DockerManager):
             print(cls.__module__)
-        """
+        """,
+        f"""
+        for module in {MOVED_MODULES!r}:
+            if importlib.util.find_spec("kiss.core." + module) is not None:
+                print("LEFT_BEHIND", module)
+        """,
     )
     assert result.returncode == 0, result.stderr
     for module in MOVED_MODULES:
         assert f"kiss.agents.sorcar.{module}" in result.stdout
+    assert "LEFT_BEHIND" not in result.stdout
 
 
-def test_sorcar_agent_wires_up_the_relocated_tools() -> None:
-    """``SorcarAgent`` still inherits and instantiates the moved code.
+def test_relentless_agent_lazy_imports_resolve(tmp_path: Path) -> None:
+    """A sandboxed run resolves the in-function imports of the sandbox managers.
 
-    Guards against a move that satisfies the layering rule but silently
-    breaks the wiring — e.g. an import rewritten to a module that no
-    longer defines the symbol.
+    ``RelentlessAgent.run`` imports ``DockerManager`` and ``ExecBridge``
+    only when a sandbox is asked for, so a stale path there passes every
+    local run.  An exec bridge nobody answers gets past both imports and
+    fails in the bridge's own connection probe, before any model call.
     """
-    result = _run_isolated(
-        """
-        from kiss.agents.sorcar.relentless_agent import RelentlessAgent
-        from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-        from kiss.agents.sorcar.useful_tools import UsefulTools
-
-        assert issubclass(SorcarAgent, RelentlessAgent), "broken inheritance"
-        tools = UsefulTools()
-        print("TOOLNAMES", tools.Read.__name__, tools.Bash.__name__)
-        print("MRO_OK")
-        """
-    )
-    assert result.returncode == 0, result.stderr
-    assert "MRO_OK" in result.stdout
-    assert "TOOLNAMES Read Bash" in result.stdout
-
-
-def test_relentless_agent_lazy_imports_resolve() -> None:
-    """The lazy imports inside ``relentless_agent`` point at real modules.
-
-    ``relentless_agent`` imports ``UsefulTools`` and ``DockerManager``
-    inside function bodies, so a stale path there survives every static
-    check and only fails in production.  Resolve them for real.
-    """
-    source = (SORCAR_DIR / "relentless_agent.py").read_text(encoding="utf-8")
-    tree = ast.parse(source, filename="relentless_agent.py")
-
-    lazy: list[tuple[str, tuple[str, ...]]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.col_offset > 0:
-            module = node.module or ""
-            if module.startswith("kiss."):
-                lazy.append((module, tuple(a.name for a in node.names)))
-
-    assert lazy, "expected relentless_agent to keep its lazy kiss imports"
-
-    checks = "\n".join(
-        f"from {module} import {', '.join(names)}" for module, names in lazy
-    )
-    result = _run_isolated(checks, "print('LAZY_OK')")
-    assert result.returncode == 0, result.stderr
-    assert "LAZY_OK" in result.stdout
+    with pytest.raises(KISSError, match="Exec bridge http://127.0.0.1:9 is not answering"):
+        RelentlessAgent("lazy-imports").run(
+            model_name="gpt-4o-mini", prompt_template="x", work_dir=str(tmp_path),
+            docker_image="exec:http://127.0.0.1:9", max_steps=1, max_budget=0.01,
+            verbose=False,
+        )
 
 
 def test_get_tools_serves_file_tools_from_sorcar() -> None:
@@ -128,6 +86,8 @@ def test_get_tools_serves_file_tools_from_sorcar() -> None:
     from kiss.agents.sorcar.docker_tools import DockerTools
     from kiss.agents.sorcar.sorcar_agent import SorcarAgent
     from kiss.agents.sorcar.useful_tools import UsefulTools
+
+    assert issubclass(SorcarAgent, RelentlessAgent)
 
     file_tools = ("Read", "Edit", "Write")
 
@@ -145,20 +105,9 @@ def test_get_tools_serves_file_tools_from_sorcar() -> None:
     # wrapped function's module, which must still be inside sorcar.
     assert local_tools["Bash"].__module__.startswith("kiss.agents.sorcar.")
 
-    # Any truthy docker_manager flips _get_tools onto the docker branch;
-    # DockerTools only stores the callables, so no daemon is needed.
-    class _DockerManagerStandIn:
-        """Truthy docker_manager with the three attributes _get_tools touches."""
-
-        stop_event = None
-
-        def run_commands_parallel(self, commands: str) -> str:
-            return ""
-
-        def read_bytes(self, path: str) -> bytes:
-            return b""
-
-    agent.docker_manager = _DockerManagerStandIn()
+    # A sandbox manager flips _get_tools onto the docker branch; DockerTools
+    # only stores its callables, so an unconnected exec bridge is enough.
+    agent.docker_manager = ExecBridge("exec:http://127.0.0.1:9")
     docker_tools = {t.__name__: t for t in agent._get_tools()}
     for name in file_tools:
         owner = getattr(docker_tools[name], "__self__", None)

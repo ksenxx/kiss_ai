@@ -256,7 +256,47 @@ function testEpochDateIsValid() {
   console.log('  ok - epoch-zero timestamps remain valid task dates');
 }
 
+/** The To day ends at the next local midnight, not at 23:59:59.999
+ *  (P263-2): a time in the day's last millisecond is of that day. */
+function testToDayIncludesItsLastMillisecond() {
+  const {win} = makePage();
+  const ts = new Date(2026, 0, 1, 23, 59, 59, 999).getTime() / 1000 + 0.0005;
+  const row = makeRow({task_id: 9, title: 'late', timestamp: ts, is_running: true,
+    startTs: null, endTs: null});
+  send(win, {type: 'history', sessions: [row], offset: 0, dateRange: {min: ts, max: ts}});
+  assert.strictEqual(win.document.getElementById('hf-to').value, localIso(ts));
+  assert.deepStrictEqual(visibleTitles(win), ['late']);
+  win.close();
+
+  // Nor does it reach into the next day where the clock skips the
+  // To day's midnight (Chile starts summer time at 00:00).
+  const tz = process.env.TZ;
+  process.env.TZ = 'America/Santiago';
+  try {
+    assert.strictEqual(new Date('2026-09-06T00:00:00').getHours(), 1, 'a skipped midnight');
+    const page = makePage();
+    const inDay = new Date(2026, 8, 6, 23, 30).getTime() / 1000;
+    const nextDay = new Date(2026, 8, 7, 0, 30).getTime() / 1000;
+    const rows = [
+      makeRow({task_id: 2, title: 'next day', timestamp: nextDay, is_running: true,
+        startTs: null, endTs: null}),
+      makeRow({task_id: 1, title: 'in day', timestamp: inDay, is_running: true,
+        startTs: null, endTs: null}),
+    ];
+    send(page.win, {type: 'history', sessions: rows, offset: 0,
+      dateRange: {min: inDay, max: inDay}});
+    assert.strictEqual(page.win.document.getElementById('hf-to').value, '2026-09-06');
+    assert.deepStrictEqual(visibleTitles(page.win), ['in day']);
+    page.win.close();
+  } finally {
+    if (tz === undefined) delete process.env.TZ;
+    else process.env.TZ = tz;
+  }
+  console.log('  ok - the To day includes its last millisecond');
+}
+
 function main() {
+  testToDayIncludesItsLastMillisecond();
   testAutofillFromDateRange();
   testAutofillUpdatesWhileUntouched();
   testUserValueWins();

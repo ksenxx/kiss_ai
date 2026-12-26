@@ -14,6 +14,7 @@ in progress, and read what the model is sent next.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from typing import Any
@@ -25,12 +26,20 @@ from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import STEP_INTERRUPTED_NOTE, KISSAgent
 from kiss.core.models.stream_abort import stop_error
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.frame_watch import back_off_deadline
+from kiss.tests.lock_injection import stop_as_it_takes_its_lock
 
 _FINISH = anthropic_server.tool_use_message("finish", {"result": "<p>done</p>"}, 21_000, "toolu_9")
 
 
 class _Run:
-    """An agent run on a thread of its own, with a queue of messages its steps read first."""
+    """An agent run on a thread of its own, with a queue of messages its steps read first.
+
+    A context manager, entered inside the server's: on the way out a run
+    still going is stopped and its thread joined, so a test that failed
+    midway leaves no agent calling a closed server; a run that raised
+    fails the test there.
+    """
 
     def __init__(
         self, monkeypatch: pytest.MonkeyPatch, url: str, stop: threading.Event | None = None,
@@ -41,10 +50,41 @@ class _Run:
         self.marks: list[str] = []
         self.waiting = threading.Event()
         self.result: Any = None
+        self.error: BaseException | None = None
+        self.stop = stop or threading.Event()
         self.agent = KISSAgent("step-interrupt-test")
         self.agent.pre_step_hook = self.read_messages
-        self.thread = threading.Thread(target=self.run, args=(stop,), daemon=True)
+        self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
+
+    def __enter__(self) -> _Run:
+        return self
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, failure: BaseException | None, tb: object,
+    ) -> None:
+        """Stop a run still going, end the tool call it may be in, and wait for its thread.
+
+        The interrupt names this run's thread: once that ended, its ident
+        may be another thread's.  A run that did not end, or that raised,
+        fails the test; when the test already failed, as a note on its
+        failure.
+        """
+        if self.thread.is_alive():
+            self.stop.set()
+            assert self.thread.ident is not None
+            tool_interrupt.interrupt_tool_call(self.thread.ident, thread=self.thread)
+            self.thread.join(20)
+        problem: BaseException | None = None
+        if self.thread.is_alive():
+            problem = AssertionError("the run did not end once stopped")
+        elif self.error is not None:
+            problem = self.error
+        if problem is None:
+            return
+        if failure is None:
+            raise problem
+        failure.add_note(f"and the run: {problem!r}")
 
     def read_messages(self, model: Any) -> None:
         """The pre-step hook: hand the model what the user typed meanwhile."""
@@ -54,7 +94,13 @@ class _Run:
     def wait_tool(self) -> str:
         """Wait for a minute, as a long command does."""
         self.waiting.set()
-        tool_interrupt.wait_interruptible(threading.Event(), 60)
+        try:
+            tool_interrupt.wait_interruptible(threading.Event(), 60)
+        finally:
+            # A Force interrupts this call before it asks the step to end:
+            # the call returns once both landed, so that the loop, which
+            # looks for the request as the call returns, cannot miss it.
+            _until(lambda: step_interrupt.requested() or self.stop.is_set())
         return "waited"
 
     def mark(self, note: str) -> str:
@@ -66,9 +112,9 @@ class _Run:
         self.marks.append(note)
         return "marked"
 
-    def run(self, stop: threading.Event | None) -> None:
-        """The thread's body: the run, under *stop* as the thread's stop event."""
-        stop_signal.set_thread_stop_event(stop)
+    def run(self) -> None:
+        """The thread's body: the run, under :attr:`stop` as the thread's stop event."""
+        stop_signal.set_thread_stop_event(self.stop)
         try:
             self.result = self.agent.run(
                 model_name=anthropic_server.MODEL,
@@ -80,6 +126,8 @@ class _Run:
             )
         except KeyboardInterrupt as stopped:
             self.result = stopped
+        except BaseException as exc:  # noqa: BLE001 — __exit__ reports it
+            self.error = exc
 
     def force(self) -> None:
         """What the Force button does: interrupt the running tool call, end the step.
@@ -103,11 +151,13 @@ def _streamed(requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [request for request in requests if request.get("stream")]
 
 
-def _until(condition: Any) -> None:
+def _until(condition: Any) -> Any:
+    """Wait for *condition* to return a true value, and return it."""
     deadline = time.monotonic() + 20
-    while not condition():
+    while not (value := condition()):
         assert time.monotonic() < deadline, "timed out"
         time.sleep(0.01)
+    return value
 
 
 def _call_stop() -> threading.Event:
@@ -115,6 +165,14 @@ def _call_stop() -> threading.Event:
     event = stop_signal.get_thread_stop_event()
     assert event is not None
     return event
+
+
+def _record_wait(event: threading.Event, outcome: list[object]) -> None:
+    """Thread body: wait for *event* with no timeout; record what the wait returned or raised."""
+    try:
+        outcome.append(event.wait())
+    except BaseException as exc:  # noqa: BLE001 — the test reports it
+        outcome.append(exc)
 
 
 def _results(request: dict[str, Any]) -> dict[str, str]:
@@ -132,15 +190,15 @@ def test_request_ends_the_model_call_in_flight(monkeypatch: pytest.MonkeyPatch) 
     hold = threading.Event()
     held = anthropic_server.tool_use_message("mark", {"note": "never made"}, 20_000, "toolu_1")
     with anthropic_server.serve([{**held, "hold": hold}, _FINISH]) as (url, requests):
-        run = _Run(monkeypatch, url)
-        try:
-            _until(lambda: len(_streamed(requests)) == 1)
-            run.messages.append("look at this first")
-            run.force()
-            run.thread.join(20)
-        finally:
-            hold.set()
-        assert not run.thread.is_alive()
+        with _Run(monkeypatch, url) as run:
+            try:
+                _until(lambda: len(_streamed(requests)) == 1)
+                run.messages.append("look at this first")
+                run.force()
+                run.thread.join(20)
+            finally:
+                hold.set()
+            assert not run.thread.is_alive()
         sent = _streamed(requests)
     # The call was dropped where it stood and the next step read the message.
     assert "done" in str(run.result)
@@ -157,12 +215,12 @@ def test_request_during_a_tool_call_answers_the_calls_after_it(
     waits = anthropic_server.tool_use_message("wait_tool", {}, 20_000, "toolu_1")
     marks = anthropic_server.tool_use_message("mark", {"note": "after the wait"}, 0, "toolu_2")
     with anthropic_server.serve([{**waits, "then": [marks]}, _FINISH]) as (url, requests):
-        run = _Run(monkeypatch, url)
-        _until(run.waiting.is_set)
-        run.messages.append("look at this first")
-        run.force()
-        run.thread.join(20)
-        assert not run.thread.is_alive()
+        with _Run(monkeypatch, url) as run:
+            _until(run.waiting.is_set)
+            run.messages.append("look at this first")
+            run.force()
+            run.thread.join(20)
+            assert not run.thread.is_alive()
         sent = _streamed(requests)
     assert "done" in str(run.result)
     # The wait was interrupted and the call after it was not made: the
@@ -184,11 +242,11 @@ def test_request_made_as_a_tool_call_begins_keeps_it_from_running(
     hold = threading.Event()
     waits = anthropic_server.tool_use_message("wait_tool", {}, 20_000, "toolu_1")
     with anthropic_server.serve([{**waits, "hold": hold}, _FINISH]) as (url, requests):
-        run = _Run(monkeypatch, url)
-        run.agent.tool_call_guard = run.force_as_the_wait_begins
-        hold.set()
-        run.thread.join(20)
-        assert not run.thread.is_alive(), "the wait ran although its step was asked to end"
+        with _Run(monkeypatch, url) as run:
+            run.agent.tool_call_guard = run.force_as_the_wait_begins
+            hold.set()
+            run.thread.join(20)
+            assert not run.thread.is_alive(), "the wait ran although its step was asked to end"
         sent = _streamed(requests)
     assert "done" in str(run.result)
     assert not run.waiting.is_set()
@@ -201,16 +259,32 @@ def test_stop_of_the_run_still_stops_a_model_call(monkeypatch: pytest.MonkeyPatc
     hold, stop = threading.Event(), threading.Event()
     held = anthropic_server.tool_use_message("mark", {"note": "never made"}, 20_000, "toolu_1")
     with anthropic_server.serve([{**held, "hold": hold}, _FINISH]) as (url, requests):
-        run = _Run(monkeypatch, url, stop)
-        try:
-            _until(lambda: len(_streamed(requests)) == 1)
-            stop.set()
-            run.thread.join(20)
-        finally:
-            hold.set()
-        assert not run.thread.is_alive()
+        with _Run(monkeypatch, url, stop) as run:
+            try:
+                _until(lambda: len(_streamed(requests)) == 1)
+                stop.set()
+                run.thread.join(20)
+            finally:
+                hold.set()
+            assert not run.thread.is_alive()
         assert len(_streamed(requests)) == 1
     assert isinstance(run.result, KeyboardInterrupt)
+
+
+def test_request_ends_the_wait_after_a_rate_limit_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each step is answered 429 (twice: the SDK's own retry), and the loop waits
+    1, 2 and 4 s before it sends the request again; a Force ends each wait at once."""
+    limited = {"error": "Rate-limited upstream, retry shortly", "status": 429}
+    with anthropic_server.serve([limited] * 6 + [_FINISH]) as (url, _requests):
+        with _Run(monkeypatch, url) as run:
+            seen: list[float] = []
+            for _ in range(3):
+                seen.append(_until(lambda: back_off_deadline(run.thread.ident, seen)))
+                run.force()
+                _until(lambda: back_off_deadline(run.thread.ident, []) != seen[-1])
+                assert time.monotonic() < seen[-1], "the Force did not end the wait"
+            run.thread.join(20)
+    assert "done" in str(run.result)
 
 
 def test_model_call_stop_event_reports_the_request_and_the_stop_of_the_run() -> None:
@@ -218,6 +292,7 @@ def test_model_call_stop_event_reports_the_request_and_the_stop_of_the_run() -> 
     # No agent loop runs here: nothing to ask, and a model call is an ordinary block.
     assert not step_interrupt.request(ident)
     assert not step_interrupt.requested()
+    assert not step_interrupt.stop_event().is_set()
     step_interrupt.withdraw()
     with step_interrupt.model_call():
         assert stop_signal.get_thread_stop_event() is None
@@ -238,8 +313,18 @@ def test_model_call_stop_event_reports_the_request_and_the_stop_of_the_run() -> 
                 assert step_interrupt.requested() and event.wait(5)
                 step_interrupt.withdraw()
                 assert not event.is_set()
-                threading.Timer(0.1, step_interrupt.request, [ident]).start()
-                assert event.wait()
+                # A wait with no timeout, on a thread of its own: it ends on the request.
+                waited: list[object] = []
+                waiter = threading.Thread(target=_record_wait, args=(event, waited), daemon=True)
+                waiter.start()
+                try:
+                    waiter.join(0.12)
+                    assert waiter.is_alive()
+                    assert step_interrupt.request(ident)
+                    waiter.join(5)
+                finally:
+                    event.set()  # set by the request already, unless the test failed first
+                assert not waiter.is_alive() and waited == [True]
             # The thread's own stop event is back once the call is over.
             assert stop_signal.get_thread_stop_event() is stop
             # A request that stands ends the next call before it is made.
@@ -268,3 +353,38 @@ def test_model_call_stop_event_reports_the_request_and_the_stop_of_the_run() -> 
         assert not step_interrupt.request(ident)
     finally:
         stop_signal.set_thread_stop_event(None)
+
+
+def _withdraw_as_a_stop_lands(outcome: list[object], over: list[bool]) -> None:
+    """An agent loop stopped as it withdraws a request, then in its cleanup, the scope open."""
+    with step_interrupt.scope():
+        sys.setprofile(stop_as_it_takes_its_lock(threading.Event.clear, step_interrupt.withdraw))
+        try:
+            step_interrupt.withdraw()
+            outcome.append(None)
+        except KeyboardInterrupt:
+            outcome.append(KeyboardInterrupt)
+        finally:
+            sys.setprofile(None)
+        while not over:
+            time.sleep(0.01)
+
+
+def test_a_stop_landing_as_a_request_is_withdrawn_leaves_the_next_request_free() -> None:
+    """The agent's thread withdraws a request as each step begins, and a Stop is injected into
+    that thread.  One raised where the bare ``clear()`` had taken the mark's lock left it held:
+    the next Force blocked in ``request`` for good, under the server's state lock."""
+    outcome: list[object] = []
+    over: list[bool] = []  # no Event: the injected thread must hold no lock
+    loop = threading.Thread(target=_withdraw_as_a_stop_lands, args=(outcome, over), daemon=True)
+    loop.start()
+    try:
+        _until(lambda: outcome)
+        assert outcome == [KeyboardInterrupt]
+        force = threading.Thread(target=step_interrupt.request, args=(loop.ident,), daemon=True)
+        force.start()
+        force.join(5)
+        assert not force.is_alive(), "the stopped withdrawal left the mark's lock held"
+    finally:
+        over.append(True)
+        loop.join(10)

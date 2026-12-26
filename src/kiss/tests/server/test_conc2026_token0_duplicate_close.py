@@ -38,11 +38,25 @@ local-tab interest-race tests.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.tests.server.test_review2_stale_run_undo import _Base
+from kiss.tests.server.test_review2_stale_run_undo import _ServerCase
+
+
+def _record_errors(
+    errors: list[BaseException], done: threading.Event, call: Callable[[], Any]
+) -> None:
+    """Thread body: run *call*, keep what it raised in *errors*, then set *done*."""
+    try:
+        call()
+    except BaseException as exc:  # pragma: no cover — fail loudly
+        errors.append(exc)
+    finally:
+        done.set()
 
 
 class _ReopenAfterAbsentClose:
@@ -61,8 +75,8 @@ class _ReopenAfterAbsentClose:
         self._tab_id = tab_id
         self.fired = False
 
-    def __call__(self, tab_id: str, save: bool = True) -> int:
-        result: int = self._real(tab_id, save)
+    def __call__(self, tab_id: str, save: bool = True, chat_id: str = "") -> int:
+        result: int = self._real(tab_id, save, chat_id)
         if tab_id == self._tab_id and result == 0 and not self.fired:
             self.fired = True
             self._reopen()
@@ -114,8 +128,46 @@ class _CloseInsidePublication:
         return result
 
 
-class TestToken0DuplicateClose(_Base):
+class TestToken0DuplicateClose(_ServerCase):
     """The duplicate-close cleanup tail must respect a reopen."""
+
+    def _race(
+        self, tab_id: str, close_held: threading.Event, close_done: threading.Event,
+        gate: threading.Event,
+    ) -> None:
+        """Close *tab_id* on thread ``close``; once *close_held*, replay it on ``replay``.
+
+        The test's seams hold the close on *gate* and the replay on
+        *close_done* (set once the close has returned).  Both threads
+        are joined, and checked, before this returns; they are daemon
+        threads of the test's cleanup, which on a failed schedule sets
+        both events and joins them before the registry and the DB go.
+        The seams tell them apart by name, so they are not ``_start``ed.
+        """
+        self._gates += [gate, close_done]
+        errors: list[BaseException] = []
+        close = threading.Thread(
+            target=_record_errors,
+            args=(errors, close_done, partial(self.server._close_tab, tab_id)),
+            name="close",
+            daemon=True,
+        )
+        replay = threading.Thread(
+            target=_record_errors,
+            args=(
+                errors, threading.Event(), partial(self.server._replay_session, "c1", tab_id),
+            ),
+            name="replay",
+            daemon=True,
+        )
+        close.start()
+        self._threads.append(close)
+        self.assertTrue(close_held.wait(10), "the close never reached its seam")
+        replay.start()
+        self._threads.append(replay)
+        self._join(close, "the close")
+        self._join(replay, "the replay")
+        self.assertEqual(errors, [])
 
     def _register_running_state(
         self,
@@ -290,51 +342,26 @@ class TestToken0DuplicateClose(_Base):
         close_at_registry = threading.Event()
         replay_published = threading.Event()
         close_finished = threading.Event()
-        errors: list[BaseException] = []
         real_close = self.server.tab_registry.close_tab
         real_update = self.server._registry_update_tab
 
-        def gated_close(tab_id: str, save: bool = True) -> int:
-            if tab_id == "t" and threading.current_thread().name == "f1-close":
+        def gated_close(tab_id: str, save: bool = True, chat_id: str = "") -> int:
+            if tab_id == "t" and threading.current_thread().name == "close":
                 close_at_registry.set()
                 assert replay_published.wait(10)
-            return real_close(tab_id, save)
+            return real_close(tab_id, save, chat_id)
 
         def gated_update(tab_id: str, **kwargs: Any) -> int:
             result = real_update(tab_id, **kwargs)
-            if tab_id == "t" and threading.current_thread().name == "f1-replay":
+            if tab_id == "t" and threading.current_thread().name == "replay":
                 replay_published.set()
                 assert close_finished.wait(10)
             return result
 
         self.server.tab_registry.close_tab = gated_close  # type: ignore[method-assign]
         self.server._registry_update_tab = gated_update  # type: ignore[method-assign]
-
-        def close() -> None:
-            try:
-                self.server._close_tab("t")
-            except BaseException as exc:  # pragma: no cover — fail loudly
-                errors.append(exc)
-            finally:
-                close_finished.set()
-
-        def replay() -> None:
-            try:
-                self.server._replay_session("c1", "t")
-            except BaseException as exc:  # pragma: no cover — fail loudly
-                errors.append(exc)
-
-        close_thread = threading.Thread(target=close, name="f1-close")
-        replay_thread = threading.Thread(target=replay, name="f1-replay")
         try:
-            close_thread.start()
-            self.assertTrue(close_at_registry.wait(10))
-            replay_thread.start()
-            close_thread.join(15)
-            replay_thread.join(15)
-            self.assertFalse(close_thread.is_alive())
-            self.assertFalse(replay_thread.is_alive())
-            self.assertEqual(errors, [])
+            self._race("t", close_at_registry, close_finished, replay_published)
             # The close owns the outcome (serial order replay → close):
             # registry closed AND backend closed.  The busy task defers
             # the teardown, exactly like a serial close of a busy tab —
@@ -376,18 +403,17 @@ class TestToken0DuplicateClose(_Base):
         close_at_drop = threading.Event()
         allow_close_drop = threading.Event()
         close_done = threading.Event()
-        errors: list[BaseException] = []
         real_drop = self.server._drop_tab_state
         real_update = self.server._registry_update_tab
 
         def gated_drop(tab_id: str, **kwargs: Any) -> None:
-            if tab_id == "viewer" and (threading.current_thread().name == "f2-close"):
+            if tab_id == "viewer" and threading.current_thread().name == "close":
                 close_at_drop.set()
                 assert allow_close_drop.wait(10)
             real_drop(tab_id, **kwargs)
 
         def gated_update(tab_id: str, **kwargs: Any) -> int:
-            if tab_id == "viewer" and (threading.current_thread().name == "f2-replay"):
+            if tab_id == "viewer" and threading.current_thread().name == "replay":
                 # The replay reached its publication: release the
                 # stale close's cleanup tail and let it finish FIRST.
                 allow_close_drop.set()
@@ -396,32 +422,8 @@ class TestToken0DuplicateClose(_Base):
 
         self.server._drop_tab_state = gated_drop  # type: ignore[assignment, method-assign]
         self.server._registry_update_tab = gated_update  # type: ignore[method-assign]
-
-        def close() -> None:
-            try:
-                self.server._close_tab("viewer")
-            except BaseException as exc:  # pragma: no cover — fail loudly
-                errors.append(exc)
-            finally:
-                close_done.set()
-
-        def replay() -> None:
-            try:
-                self.server._replay_session("c1", "viewer")
-            except BaseException as exc:  # pragma: no cover — fail loudly
-                errors.append(exc)
-
-        close_thread = threading.Thread(target=close, name="f2-close")
-        replay_thread = threading.Thread(target=replay, name="f2-replay")
         try:
-            close_thread.start()
-            self.assertTrue(close_at_drop.wait(10))
-            replay_thread.start()
-            close_thread.join(15)
-            replay_thread.join(15)
-            self.assertFalse(close_thread.is_alive())
-            self.assertFalse(replay_thread.is_alive())
-            self.assertEqual(errors, [])
+            self._race("viewer", close_at_drop, close_done, allow_close_drop)
             self.assertTrue(self.server.tab_registry.has_tab("viewer"))
             with self.server._state_lock:
                 self.assertEqual(

@@ -32,32 +32,132 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import ssl
 import threading
-from contextlib import closing
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
 from websockets.sync.client import connect as ws_connect
 
 from kiss.agents.sorcar import machines as mach
+from kiss.tests.conftest import wait_for
 from kiss.tests.link_stand_in import stand_in
-from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.remote_daemon import RemoteDaemon, forget_machines, start_remote_daemon
+from kiss.tests.server.conftest import no_verify_ssl
+
+OWNERS = {"user": "", "isOwner": True}
+"""What a command carries over a machine's link when the owner of the machine that sends it asks.
+
+The daemons of these tests are signed in nowhere, so their owner has no address.  A command
+that names no user is nobody's: the daemon refuses it.
+"""
 
 PASSWORD = "pw-remote"
 SAVES = 40
 """Saves over the link; each is a chance for a pushed list to pass for the answer."""
 
 
-def _client(url: str) -> Any:
-    """Return an authenticated websocket client of the daemon at *url* (a context manager)."""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ws = ws_connect(mach.ws_url(url), ssl=ctx, open_timeout=30)
-    ws.send(json.dumps({"type": "auth", "password": PASSWORD}))
-    assert json.loads(ws.recv(timeout=30))["type"] == "auth_ok"
-    return ws
+@contextmanager
+def _client(url: str) -> Iterator[Any]:
+    """Yield an authenticated websocket client of the daemon at *url*; closed on the way out."""
+    with ws_connect(mach.ws_url(url), ssl=no_verify_ssl(), open_timeout=30) as ws:
+        ws.send(json.dumps({"type": "auth", "password": PASSWORD}))
+        assert json.loads(ws.recv(timeout=30))["type"] == "auth_ok"
+        yield ws
+
+
+def _frames(ws: Any, timeout: float = 30.0) -> Iterator[dict[str, Any]]:
+    """Yield the frames *ws* receives, all within one *timeout* (``TimeoutError`` past it).
+
+    One deadline covers the whole wait: heartbeats and unrelated frames
+    do not restart it, and a backlog of queued frames does not outlast it.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"no awaited frame within {timeout} s")
+        yield json.loads(ws.recv(timeout=remaining))
+
+
+@contextmanager
+def _linked_daemon(tmp_path: Path, **kwargs: Any) -> Iterator[RemoteDaemon]:
+    """Yield a remote daemon; on the way out this machine forgets it and it is stopped.
+
+    ``forget_machines`` also removes the pinned certificate the link
+    left in the shared test home; the stop runs even when that fails.
+    """
+    remote = start_remote_daemon(tmp_path / "remote-home", password=PASSWORD, **kwargs)
+    try:
+        yield remote
+    finally:
+        try:
+            forget_machines()
+        finally:
+            remote.stop()
+
+
+def _run_reporting(body: Any, args: tuple[Any, ...], errors: list[BaseException]) -> None:
+    """Run ``body(*args)``, leaving its failure in *errors* (thread body)."""
+    try:
+        body(*args)
+    except BaseException as exc:  # noqa: BLE001 - reported by the test
+        errors.append(exc)
+
+
+@contextmanager
+def _other_client(body: Any, args: tuple[Any, ...]) -> Iterator[list[None]]:
+    """Run ``body(*args, stop, acked)`` as another client while the block runs.
+
+    The client appends to *acked* (yielded) once per acknowledged
+    request; the block starts after its first one.  On the way out the
+    client is stopped and joined (also when its start-up failed), and
+    its failure is raised.
+    """
+    stop = threading.Event()
+    acked: list[None] = []
+    errors: list[BaseException] = []
+    other = threading.Thread(
+        target=_run_reporting, args=(body, (*args, stop, acked), errors),
+        name="other-client", daemon=True,
+    )
+    other.start()
+    try:
+        assert wait_for(lambda: bool(acked) or not other.is_alive(), 60), "other client hung"
+        assert not errors, errors
+        assert acked, "the other client ended before its first acknowledgement"
+        yield acked
+    finally:
+        stop.set()
+        other.join(timeout=60)
+    assert not other.is_alive(), "the other client did not stop"
+    assert not errors, errors
+
+
+def _checked_rounds(minimum: int, competitor: list[None] | None) -> Iterator[int]:
+    """Yield the numbers of the checked requests to make, the next once the last one ended.
+
+    *minimum* rounds; with a *competitor* (another client's
+    acknowledgements) more, back to back, until it had two requests
+    acknowledged since the first round ended (so one it sent then was
+    answered while the rounds ran), and then one more round, during
+    which that request's push may still arrive.  60 s at most.
+    """
+    deadline = time.monotonic() + 60
+    yield 0
+    seen = len(competitor) if competitor is not None else 0
+    k = 1
+    while True:
+        last = k >= minimum - 1 and (competitor is None or len(competitor) >= seen + 2)
+        assert last or time.monotonic() < deadline, (
+            "the other client had no request acknowledged during the checked ones"
+        )
+        yield k
+        if last:
+            return
+        k += 1
 
 
 def _answer(
@@ -73,14 +173,14 @@ def _answer(
     ws.send(json.dumps({**cmd, "password": PASSWORD}))
     generation = cmd.get("generation")
     pushed: list[dict[str, Any]] = []
-    while True:
-        msg: dict[str, Any] = json.loads(ws.recv(timeout=30))
+    for msg in _frames(ws):
         if msg.get("type") != reply_type:
             continue
         if generation is None or msg.get("generation") == generation:
             return msg, pushed
         assert "generation" not in msg, f"a frame of another request's generation: {msg}"
         pushed.append(msg)
+    raise AssertionError("unreachable: _frames never ends")
 
 
 def _names(frame: dict[str, Any]) -> list[str]:
@@ -92,36 +192,54 @@ def _lists_pushed_to(ws: Any) -> list[dict[str, Any]]:
     """Return the ``myModelsData`` frames *ws* received before the ``pong`` of a ping sent now."""
     ws.send(json.dumps({"type": "ping", "password": PASSWORD}))
     frames: list[dict[str, Any]] = []
-    while True:
-        msg: dict[str, Any] = json.loads(ws.recv(timeout=30))
+    for msg in _frames(ws):
         if msg.get("type") == "pong":
             return frames
         if msg.get("type") == "myModelsData":
             frames.append(msg)
+    raise AssertionError("unreachable: _frames never ends")
 
 
-def _add_models_without_pause(url: str, stop: threading.Event) -> int:
-    """Add custom models on the daemon at *url* as another client until *stop*; the count."""
-    added = 0
+def _await_type(ws: Any, reply_type: str) -> None:
+    """Skip the frames *ws* receives up to the first of *reply_type* (one 30 s deadline)."""
+    next(msg for msg in _frames(ws) if msg.get("type") == reply_type)
+
+
+def _add_models_without_pause(url: str, stop: threading.Event, acked: list[None]) -> None:
+    """Add custom models on the daemon at *url* as another client until *stop*.
+
+    Each acknowledged save appends to *acked*.
+    """
     with _client(url) as ws:
         while not stop.is_set():
-            ws.send(json.dumps({
-                "type": "saveMyModel", "name": f"other-{added}", "password": PASSWORD,
-            }))
-            while json.loads(ws.recv(timeout=30)).get("type") != "myModelsData":
-                pass
-            added += 1
-    return added
+            name = f"other-{len(acked)}"
+            ws.send(json.dumps({"type": "saveMyModel", "name": name, "password": PASSWORD}))
+            # A list naming the new model: not another client's push from before the save.
+            next(
+                msg for msg in _frames(ws)
+                if msg.get("type") == "myModelsData" and name in _names(msg)
+            )
+            acked.append(None)
 
 
-def _save_over(link: mach.MachineLink, tag: str, outcome: dict[str, Any]) -> None:
+def _save_over(
+    link: mach.MachineLink, tag: str, outcome: dict[str, Any], start: threading.Barrier,
+    competitor: list[None] | None = None,
+) -> None:
     """Save :data:`SAVES` models ``<tag>-<k>`` over *link*, each answer checked for its own.
 
-    A failure is left in *outcome* under *tag* (thread body).
+    Each save starts together with the other lane's (the *start*
+    barrier), so the lanes' requests do overlap; with a *competitor*
+    (another client's acknowledgements) the saves go on until it made
+    progress while they ran (:func:`_checked_rounds`).  A failure is
+    left in *outcome* under *tag* (thread body).
     """
     try:
-        for k in range(SAVES):
-            reply = link.request({"type": "saveMyModel", "name": f"{tag}-{k}"}, "myModelsData")
+        for k in _checked_rounds(SAVES, competitor):
+            start.wait()
+            reply = link.request(
+                {"type": "saveMyModel", "name": f"{tag}-{k}", **OWNERS}, "myModelsData",
+            )
             assert not reply.get("error"), reply
             names = _names(reply)
             assert f"{tag}-{k}" in names, f"{tag}: save {k} answered without it: {names}"
@@ -130,35 +248,16 @@ def _save_over(link: mach.MachineLink, tag: str, outcome: dict[str, Any]) -> Non
 
 
 def test_a_save_over_the_link_is_answered_with_its_own_list(tmp_path: Path) -> None:
-    remote = start_remote_daemon(tmp_path / "remote-home", password=PASSWORD)
-    try:
+    with _linked_daemon(tmp_path) as remote:
         mach.save_machines([])
         link = mach.link_for(mach.add_and_introduce("box", remote.url, PASSWORD).machine)
         # The link's socket is up before the other client starts.
-        assert link.request({"type": "getMyModels"}, "myModelsData")["models"] == []
-        stop = threading.Event()
+        assert link.request({"type": "getMyModels", **OWNERS}, "myModelsData")["models"] == []
         outcome: dict[str, Any] = {}
-
-        def other_client() -> None:
-            try:
-                outcome["added"] = _add_models_without_pause(remote.url, stop)
-            except BaseException as exc:  # noqa: BLE001 - reported by the test below
-                outcome["error"] = exc
-
-        other = threading.Thread(target=other_client, name="other-client", daemon=True)
-        other.start()
-        try:
-            _save_over(link, "mine", outcome)
-        finally:
-            stop.set()
-            other.join(timeout=60)
-        assert "error" not in outcome, outcome["error"]
+        # The other client's pushes flow while the link asks (its progress is awaited).
+        with _other_client(_add_models_without_pause, (remote.url,)) as acked:
+            _save_over(link, "mine", outcome, threading.Barrier(1), acked)
         assert "mine" not in outcome, outcome["mine"]
-        # The other client's pushes did flow while the link was asking.
-        assert outcome["added"] > 0, outcome
-    finally:
-        mach.save_machines([])
-        remote.stop()
 
 
 def test_two_links_counting_alike_each_get_their_own_answer(tmp_path: Path) -> None:
@@ -169,17 +268,19 @@ def test_two_links_counting_alike_each_get_their_own_answer(tmp_path: Path) -> N
     list itself with the requester's generation (the first version of
     the echo) had one lane take the other's list for its answer.
     """
-    remote = start_remote_daemon(tmp_path / "remote-home", password=PASSWORD)
-    try:
+    with _linked_daemon(tmp_path) as remote:
         mach.save_machines([])
         machine = mach.add_and_introduce("box", remote.url, PASSWORD).machine
         links = [mach.link_for(machine), mach.link_for(machine, "panels")]
         assert links[0] is not links[1]
         for link in links:  # both sockets up, both counters at 1
-            assert link.request({"type": "getMyModels"}, "myModelsData")["models"] == []
+            assert link.request({"type": "getMyModels", **OWNERS}, "myModelsData")["models"] == []
         outcome: dict[str, Any] = {}
+        start = threading.Barrier(2, timeout=60)
         threads = [
-            threading.Thread(target=_save_over, args=(link, tag, outcome), name=tag, daemon=True)
+            threading.Thread(
+                target=_save_over, args=(link, tag, outcome, start), name=tag, daemon=True,
+            )
             for link, tag in zip(links, ("lane-a", "lane-b"), strict=True)
         ]
         for thread in threads:
@@ -188,24 +289,23 @@ def test_two_links_counting_alike_each_get_their_own_answer(tmp_path: Path) -> N
             thread.join(timeout=120)
         assert not any(thread.is_alive() for thread in threads), outcome
         assert outcome == {}, outcome
-    finally:
-        mach.save_machines([])
-        remote.stop()
 
 
-def _retag_without_pause(url: str, task_id: str, stop: threading.Event) -> int:
-    """Retag *task_id* on the daemon at *url*, as another client, until *stop*; the count."""
-    edits = 0
+def _retag_without_pause(
+    url: str, task_id: str, stop: threading.Event, acked: list[None],
+) -> None:
+    """Retag *task_id* on the daemon at *url*, as another client, until *stop*.
+
+    Each acknowledged edit appends to *acked*.
+    """
     with _client(url) as ws:
         while not stop.is_set():
-            tags = ["work", ("coding", "review")[edits % 2]]
+            tags = ["work", ("coding", "review")[len(acked) % 2]]
             ws.send(json.dumps({
                 "type": "setTaskTags", "taskId": task_id, "tags": tags, "password": PASSWORD,
             }))
-            while json.loads(ws.recv(timeout=30)).get("type") != "tasks_updated":
-                pass
-            edits += 1
-    return edits
+            _await_type(ws, "tasks_updated")
+            acked.append(None)
 
 
 def test_a_tags_read_over_the_link_is_answered_for_its_own_task(tmp_path: Path) -> None:
@@ -215,40 +315,20 @@ def test_a_tags_read_over_the_link_is_answered_for_its_own_task(tmp_path: Path) 
     reads another task's: no answer is the pushed one.
     """
     mine, theirs = "a" * 32, "b" * 32
-    remote = start_remote_daemon(
-        tmp_path / "remote-home", password=PASSWORD,
-        seed=[{"task": "mine", "task_id": mine}, {"task": "theirs", "task_id": theirs}],
-    )
-    try:
+    seed = [{"task": "mine", "task_id": mine}, {"task": "theirs", "task_id": theirs}]
+    with _linked_daemon(tmp_path, seed=seed) as remote:
         with closing(sqlite3.connect(remote.home / "history.db")) as db, db:
             # Tasks that ended: one the daemon still runs takes no edit of its tags.
             db.execute("UPDATE task_history SET tags = 'work', end_ts = 1000")
         mach.save_machines([])
         link = mach.link_for(mach.add_and_introduce("box", remote.url, PASSWORD).machine)
-        read = {"type": "getTaskTags", "taskId": mine}
+        read = {"type": "getTaskTags", "taskId": mine, **OWNERS}
         assert link.request(read, "taskTags")["tags"] == ["work"]  # the link's socket is up
-        stop = threading.Event()
-        outcome: dict[str, Any] = {}
-
-        def other_client() -> None:
-            try:
-                outcome["edits"] = _retag_without_pause(remote.url, theirs, stop)
-            except BaseException as exc:  # noqa: BLE001 - reported by the test below
-                outcome["error"] = exc
-
-        other = threading.Thread(target=other_client, name="other-client", daemon=True)
-        other.start()
-        try:
-            answers = [link.request(read, "taskTags") for _ in range(SAVES * 5)]
-        finally:
-            stop.set()
-            other.join(timeout=60)
-        assert "error" not in outcome, outcome["error"]
+        answers = []
+        with _other_client(_retag_without_pause, (remote.url, theirs)) as acked:
+            for _ in _checked_rounds(SAVES * 5, acked):  # the edits run while the link reads
+                answers.append(link.request(read, "taskTags"))
         assert {(a["taskId"], *a["tags"]) for a in answers} == {(mine, "work")}
-        assert outcome["edits"] > 0, outcome
-    finally:
-        mach.save_machines([])
-        remote.stop()
 
 
 def test_on_the_wire_only_the_requester_gets_the_echo(tmp_path: Path) -> None:

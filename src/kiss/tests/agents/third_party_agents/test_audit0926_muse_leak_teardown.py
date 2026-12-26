@@ -22,6 +22,7 @@ from kiss.agents.third_party_agents.muse_auth.client import ensure_daemon
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     _daemon_pid,
     _process_running,
+    _running_since,
     setup_muse_env,
     teardown_muse_env,
 )
@@ -36,10 +37,13 @@ def test_teardown_waits_for_daemon_exit(
         for _ in range(3):  # the exit lag is short: repeat to make a miss visible
             ensure_daemon()
             pid = _daemon_pid()
-            assert pid is not None and _process_running(pid)
+            assert pid is not None
+            started = _running_since(pid)
+            assert started is not None
             teardown_muse_env()
             assert not socket_path().exists()
-            assert not _process_running(pid)
+            # The daemon itself is gone: a process reusing its pid has another start time.
+            assert _running_since(pid) != started
         assert _daemon_pid() is None
     finally:
         teardown_muse_env()  # no daemon running: a clean no-op

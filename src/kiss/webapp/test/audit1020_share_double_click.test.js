@@ -20,11 +20,11 @@ const {
   byId,
   ofType,
   stubRaf,
-  readyTabId,
   recordTimers,
   fireTimers,
 } = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
+const {runSmallTask} = require('./share_helpers');
 
 const {test, report} = makeRunner();
 
@@ -53,38 +53,10 @@ function requests(wv, type) {
   return ofType(wv.posted, type);
 }
 
-/** Drive one small task through the page so the transcript has panels. */
-function runSmallTask(wv) {
-  const win = wv.win;
-  const TAB = readyTabId(wv.posted);
-  const now = Date.now();
-  send(win, {type: 'setTaskText', text: 'list the files', tabId: TAB});
-  send(win, {type: 'clear', chat_id: 'chat-1', tabId: TAB});
-  send(win, {type: 'status', running: true, tabId: TAB, startTs: now});
-  send(win, {
-    type: 'tool_call',
-    name: 'Bash',
-    command: 'ls -la',
-    description: 'List files',
-    tabId: TAB,
-    taskId: 'task-1',
-    ts: now,
-  });
-  send(win, {
-    type: 'tool_result',
-    content: 'file-one.txt',
-    tool_name: 'Bash',
-    tabId: TAB,
-    taskId: 'task-1',
-    ts: now,
-  });
-  return TAB;
-}
-
 async function run() {
   await test('a second click before the reply sends nothing', () => {
     const wv = makePage();
-    const TAB = runSmallTask(wv);
+    const TAB = runSmallTask(wv, 'chat-1', 'task-1');
     clickShare(wv);
     clickShare(wv);
     assert.strictEqual(requests(wv, 'shareChatTasks').length, 1);
@@ -180,7 +152,7 @@ async function run() {
   // Share shut for its whole failsafe once the page is back.
   await test('a lost connection re-arms the button for the reconnect', () => {
     const wv = makePage();
-    runSmallTask(wv);
+    runSmallTask(wv, 'chat-1', 'task-1');
     clickShare(wv);
     assert.strictEqual(requests(wv, 'shareChatTasks').length, 1);
     send(wv.win, {type: 'daemonStatus', connected: false, reconnecting: true});

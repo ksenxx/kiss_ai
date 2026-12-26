@@ -13,12 +13,11 @@ which reuses this file's ``_ScriptedServer`` harness.
 
 from __future__ import annotations
 
-import http.server
 import json
-import threading
 import unittest
 
 from kiss.core.kiss_agent import KISSAgent
+from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
 
 DEFAULT_MAX_STEPS = 10000
 
@@ -67,44 +66,36 @@ def ping() -> str:
 
 
 
-class _ScriptedServer:
-    """Fake OpenAI-compatible server replaying a fixed list of tool calls."""
+class _ScriptedServer(ScriptedOpenAIServer):
+    """OpenAI-compatible server replaying a fixed list of tool calls, the last one repeated.
+
+    Each connection is served on its own thread, and :meth:`stop` shuts
+    every open connection down and joins its handler, so a stalled client
+    can neither block it nor outlive it.
+    """
 
     def __init__(self, calls: list[tuple[str, dict]]) -> None:
-        bodies = [json.dumps(_tool_call_response(n, a)).encode() for n, a in calls]
-        self.request_bodies: list[dict] = []
-        captured = self
+        """Start serving *calls* (``(tool name, arguments)`` pairs), one per request."""
+        self._bodies = [_tool_call_response(n, a) for n, a in calls]
+        super().__init__(self._reply, joined=True)
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", 0))
-                raw = self.rfile.read(length)
-                try:
-                    captured.request_bodies.append(json.loads(raw))
-                except json.JSONDecodeError:
-                    pass
-                body = bodies[min(len(captured.request_bodies) - 1, len(bodies) - 1)]
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+    def _reply(self, request: Request) -> Reply:
+        """Answer *request* with the scripted tool call of its place in :attr:`requests`.
 
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                pass
+        The place is the one the request was recorded at, so the n-th
+        recorded request gets the n-th reply even when two arrive at once.
+        """
+        ordinal = next(i for i, seen in enumerate(self.requests) if seen is request)
+        return Reply(json_body=self._bodies[min(ordinal, len(self._bodies) - 1)])
 
-        self._server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self._server.server_address[1]
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+    @property
+    def request_bodies(self) -> list[dict]:
+        """Return the decoded JSON bodies of the requests received so far."""
+        return [request.body for request in self.requests]
 
     def model_config(self) -> dict[str, str]:
-        """Return the model_config pointing an agent at this fake server."""
-        return {"base_url": f"http://127.0.0.1:{self.port}/v1", "api_key": "sk-test"}
-
-    def stop(self) -> None:
-        """Shut down the HTTP server."""
-        self._server.shutdown()
+        """Return the model_config pointing an agent at this server."""
+        return {"base_url": self.base_url, "api_key": "sk-test"}
 
 
 

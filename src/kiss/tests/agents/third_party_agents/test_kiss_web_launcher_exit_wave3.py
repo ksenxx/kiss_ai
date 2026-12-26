@@ -16,10 +16,11 @@ is left once it has exited.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from pathlib import Path
+
+from kiss.tests.conftest import source_pinned_env
 
 _START_DAEMON = """
 import os
@@ -35,14 +36,11 @@ def _run_child(tmp_path: Path, script: str) -> tuple[subprocess.CompletedProcess
     Returns:
         The finished process and the child's ``TMPDIR``.
     """
-    tmpdir = tmp_path / "tmp"
+    tmpdir = tmp_path / "tmp dir"  # a space: the endpoint path the child prints holds one
     tmpdir.mkdir()
-    env = {
-        **os.environ,
-        "TMPDIR": str(tmpdir),
-        "KISS_HOME": str(tmp_path / "home"),
-        "HOME": str(tmp_path),
-    }
+    env = source_pinned_env(
+        TMPDIR=str(tmpdir), KISS_HOME=str(tmp_path / "home"), HOME=str(tmp_path)
+    )
     proc = subprocess.run(
         [sys.executable, "-c", script],
         env=env,
@@ -56,7 +54,7 @@ def _run_child(tmp_path: Path, script: str) -> tuple[subprocess.CompletedProcess
 def _assert_clean_exit(proc: subprocess.CompletedProcess[str], tmpdir: Path) -> None:
     """The child started the daemon, exited 0 quietly, and left no private directory."""
     assert proc.returncode == 0, proc.stderr
-    endpoint, existed = proc.stdout.split()
+    endpoint, existed = proc.stdout.rstrip().rsplit(maxsplit=1)
     assert existed == "True"
     assert Path(endpoint).parent.parent.resolve() == tmpdir.resolve()
     assert not Path(endpoint).parent.exists()

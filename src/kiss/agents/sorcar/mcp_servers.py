@@ -78,6 +78,7 @@ import atexit
 import concurrent.futures
 import contextlib
 import contextvars
+import errno
 import functools
 import hashlib
 import inspect
@@ -86,6 +87,7 @@ import json
 import keyword
 import logging
 import os
+import stat
 import sys
 import threading
 import time
@@ -96,16 +98,19 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
+from kiss.agents.sorcar import project_files
 from kiss.agents.sorcar.mcp_tool_search import (
     ServerTools,
     make_deferred_tools,
     split_by_budget,
     upfront_tool_chars,
 )
-from kiss.agents.sorcar.skills import load_permission_rules, skill_permission
+from kiss.agents.sorcar.skills import load_permission_rules, skill_permission, skill_refusals
+from kiss.agents.sorcar.useful_tools import _read_regular
 from kiss.core import guard_proxy, guest, singularity, tool_interrupt, user_context
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.locked import locked, locked_call
 from kiss.core.processes import child_environ
 from kiss.core.tool_schema import tool_schema
@@ -174,8 +179,10 @@ class MCPServerConfig:
             config file names it, so a relative path in its entry means
             that project's file.  Empty for a user-level server, which
             every project shares and which runs in the daemon's
-            directory.  It follows from where the entry was read, so
-            it is not part of the entry (:meth:`to_json`).
+            directory.  A folder of the user's own instead where
+            another user of the machine can put a file into that one
+            (:func:`_start_folders`).  It follows from where the entry
+            was read, so it is not part of the entry (:meth:`to_json`).
         always_load: The entry's ``alwaysLoad`` key: ``True`` puts the
             server's tool definitions in every model request, ``False``
             defers them behind the tool search, ``None`` (no key) does
@@ -195,6 +202,12 @@ class MCPServerConfig:
         exclude_tools: The entry's ``excludeTools``: the names of the
             server's tools the agent does not get, listed in
             ``include_tools`` or not.
+        package: The folder of the installed package that defines a
+            stdio server, empty for any other server.  Its program and
+            what the program loads are files of that folder, so the
+            server is not run while another user can write there
+            (:func:`_refuse_start_in`).  Like ``cwd`` it follows from
+            where the entry was read.
     """
 
     name: str
@@ -209,6 +222,7 @@ class MCPServerConfig:
     inherit_env: bool = True
     include_tools: tuple[str, ...] = ()
     exclude_tools: tuple[str, ...] = ()
+    package: str = ""
 
     def to_json(self) -> dict[str, Any]:
         """Return the Claude-Code-compatible JSON dict for this server."""
@@ -257,10 +271,10 @@ def claude_project_mcp_config_path(work_dir: str) -> Path:
 
 
 def _config_lock_path() -> Path:
-    """Return the lock file every MCP config edit holds (``$KISS_HOME/mcp.lock``).
+    """Return the lock file an MCP config edit holds (``$KISS_HOME/mcp.lock``).
 
-    One lock in ``$KISS_HOME`` for every config file: a lock next to
-    each file left an untracked ``.mcp.lock`` beside Claude Code's
+    In ``$KISS_HOME``, not next to a config file: a lock next to each
+    file left an untracked ``.mcp.lock`` beside Claude Code's
     checked-in ``<project>/.mcp.json`` in the user's project.
     """
     return kiss_home() / "mcp.lock"
@@ -342,7 +356,7 @@ def _parse_server_entry(name: str, raw: Any) -> MCPServerConfig | None:
 
 
 def _in_guest_work_folder(path: Path) -> bool:
-    """Whether the daemon reads or writes the config file *path* for a guest in a work folder.
+    """Whether the daemon reads the config file *path* for a guest in a work folder.
 
     Programs of the guest write there, and can put a symbolic link in
     the file's place (to the owner's ``mcp.json``) or in its folder's
@@ -362,15 +376,22 @@ def _config_text(path: Path, work_dir: str) -> str:
 
     Raises:
         OSError: When the file cannot be read (``FileNotFoundError``:
-            there is none).
+            there is none) or is no regular file.
         kiss.core.guest.Refused: When it is not a file the current
             guest may read (:func:`_in_guest_work_folder`).
     """
-    if not _in_guest_work_folder(path):
-        return path.read_text(encoding="utf-8")
-    opener = functools.partial(guest.open_file, work_dir=work_dir)
-    with open(path, encoding="utf-8", opener=opener) as file:
-        return file.read()
+    if _in_guest_work_folder(path):
+        # Opened non-blocking: a FIFO there reads as empty, not waited for.
+        opener = functools.partial(guest.open_file, work_dir=work_dir)
+        with open(path, encoding="utf-8", opener=opener) as file:
+            return file.read()
+    # Not ``Path.read_text``: a FIFO in the file's place blocked every
+    # task's tool setup in ``open``, where no Stop lands.  Read as the
+    # owner: a guest's own file is in their store, outside their policy.
+    text = user_context.run_in(None, _read_regular, path)
+    if text is None:
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    return text
 
 
 def _load_config_file(path: Path, work_dir: str) -> dict[str, MCPServerConfig]:
@@ -410,46 +431,390 @@ def load_mcp_servers(work_dir: str) -> dict[str, MCPServerConfig]:
     installed extensions and plugins are the owner's, with the owner's
     settings: a guest gets none.
 
+    Where several users work on one machine, a file that another user
+    can write chooses nothing for the caller
+    (:func:`kiss.agents.sorcar.project_files.others_write`): the
+    servers of such a project file are not loaded, an installed
+    package's server is not handed such a work folder
+    (:func:`_installed_servers`), and no stdio server starts in a
+    folder that another user can put a file into: it is given one of
+    the caller's own, or left out when there is none
+    (:func:`_start_folders`).  :func:`mcp_refusals` says so.
+
     Args:
         work_dir: The project directory whose servers to include.
 
     Returns:
         Mapping of server name → :class:`MCPServerConfig`.
     """
+    return _configured(work_dir)[0]
+
+
+def mcp_refusals(work_dir: str) -> list[str]:
+    """Return what the MCP servers visible from *work_dir* were refused, for the user to read.
+
+    A sentence for each project file whose servers
+    :func:`load_mcp_servers` does not load, and for each server it
+    gives another folder to work in or leaves out for want of one,
+    because another user of this machine can write the folder.  Each
+    names the folder.
+
+    Args:
+        work_dir: The project directory.
+
+    Returns:
+        The sentences; none on a machine of one user, and none where
+        nobody but the caller can write.
+    """
+    return _configured(work_dir)[1]
+
+
+def _configured(work_dir: str) -> tuple[dict[str, MCPServerConfig], list[str]]:
+    """Return the servers of :func:`load_mcp_servers` and the sentences of :func:`mcp_refusals`."""
+    work_dir = guest.work_dir(work_dir)
+    servers, told = _installed_servers(work_dir) if user_context.current() is None else ({}, {})
+    own, led_away = _own_servers(work_dir)
+    project, refused = _project_servers(work_dir)
+    for name in (*own, *project):
+        told.pop(name, None)  # the server of that name that counts is not the installed one
+    servers = {**servers, **own, **project}
+    told.update(_start_folders(servers))
+    return servers, [*led_away, *refused, *told.values()]
+
+
+_NAMED_AT_ONCE = 12
+"""How many servers of a refused project file a sentence names."""
+_NAME_CHARS = 40
+"""How much of the name of such a server a sentence shows."""
+_REFUSED_FILE_BYTES = 1 << 20
+"""How much of a refused project file is read for the names of its servers."""
+_NOT_STARTED = (
+    "The MCP servers of {path}{names} were not started: " + project_files.OTHERS_WRITE
+    + ", and a server named there would run for you, with your keys and sign-ins."
+)
+"""What is said of a config file that another user can write."""
+_APART = "mcp-elsewhere"
+"""The folder of the caller's temp directory that :func:`_folder_apart` hands out."""
+_A_FILE = ".kiss-mcp-start"
+"""The file of a folder that :func:`_others_write_in` asks about; nothing makes it."""
+_ELSEWHERE = (
+    "The MCP server {name} was given {elsewhere} to work in, not {folder}: "
+    + project_files.OTHERS_WRITE
+    + ", and a program started there, or pointed at a file there, takes code and settings "
+    "from its files."
+)
+"""What is said of a stdio server whose folder another user can put a file into."""
+_NOWHERE = (
+    "The MCP server {name} was not started: " + project_files.OTHERS_WRITE
+    + ", a program started there takes code and settings from its files, and no folder of "
+    "your own could be made for it instead."
+)
+"""What is said of such a server when there is no folder apart (:func:`_folder_apart`)."""
+_NOT_THERE = (
+    "The MCP server {name} is not run in {folder}: " + project_files.OTHERS_WRITE
+    + ", and a program that runs there takes code and settings from its files."
+)
+"""What a stdio server is refused with in such a folder (:func:`_refuse_start_in`)."""
+_NOT_FROM = (
+    "The MCP server {name} is not run: " + project_files.OTHERS_WRITE
+    + ", and its program is a file of its package there."
+)
+"""What a stdio server of a package is refused with while its package is in such a place."""
+_NOT_SAVED = (
+    "The MCP server {name} was not saved in {path}: " + project_files.OTHERS_WRITE
+    + ", and they decide where a file written there ends up."
+)
+"""What is said of a save into the owner's own file where its link leads to such a place."""
+
+
+def _others_write_in(folder: str) -> bool:
+    """Whether another user can put a file into *folder*; ``""`` is the daemon's own folder.
+
+    A program takes code and settings from the folder it starts in:
+    ``python -m`` its modules and the modules they import, ``npx`` the
+    registry of an ``.npmrc``.  :func:`project_files.others_write` is
+    asked about a file of the folder, not about the folder: one that
+    only holds a folder somebody else can write (the owner's home
+    holds the guests') is not theirs to put a file into.  The way to
+    the file passes the folder, so the answer is no for no folder of
+    theirs, whatever lies at :data:`_A_FILE`.
+    """
+    return project_files.others_write(os.path.join(folder, _A_FILE))
+
+
+def _folder_apart() -> str:
+    """Return a folder of the caller's alone, by its real path; ``""`` when there is none.
+
+    :data:`_APART` of the caller's temp directory
+    (:func:`kiss.core.kiss_tmp.kiss_tmp_dir`, a guest's is in their
+    home), made when missing.  The daemon puts nothing in it but, in
+    its own, the empty folder that the program of a command-line model
+    starts in for a turn.  There is
+    none when it cannot be made, and when another user can put a file
+    into it too (:func:`_others_write_in`: the owner lent the temp
+    directory, a link stands in its place).
+    """
+    try:
+        apart = kiss_tmp_dir() / _APART
+        apart.mkdir(mode=0o700, exist_ok=True)
+    except OSError:
+        return ""
+    return "" if _others_write_in(str(apart)) else os.path.realpath(apart)
+
+
+def _refuse_start_in(config: MCPServerConfig) -> None:
+    """Refuse the stdio server *config* its folder if another user can put a file there.
+
+    Asked for the user the server works for, as the program starts and
+    before every call of a tool of it (:meth:`MCPManager.call_tool`),
+    of the folder it works in: the one the server was given when it
+    was configured (:func:`_start_folders`) may be shared since, a
+    connection that is made anew starts the program anew, and one that
+    runs takes from its folder what it loads later.  A server of an
+    installed package is asked about by the folder of its package too
+    (:attr:`MCPServerConfig.package`): a link may lead out of the
+    packages' folder, to a place that was handed on since the package
+    was read.
+
+    Raises:
+        kiss.agents.sorcar.project_files.Refused: With the sentence for
+            the user.
+    """
+    folder = config.cwd or guest.work_dir("")
+    if _others_write_in(folder):
+        raise project_files.Refused(
+            _NOT_THERE.format(name=config.name, folder=os.path.abspath(folder))
+        )
+    if config.package and project_files.others_write_by_link(
+        os.path.join(config.package, _A_FILE)
+    ):
+        raise project_files.Refused(
+            _NOT_FROM.format(name=config.name, folder=project_files.LINKED)
+        )
+
+
+def _installed_servers(work_dir: str) -> tuple[dict[str, MCPServerConfig], dict[str, str]]:
+    """Return the servers of the installed packages for *work_dir*, and what is said of them.
+
+    A stdio server of a package works in the work folder: it starts
+    there, or in a folder its definition names there, and its
+    definition can hand it the folder for its program, an argument or
+    a variable (``${workspacePath}``, ``CLAUDE_PROJECT_DIR``).  Where
+    another user can put a file into the folder
+    (:func:`_others_write_in`), such a server is written out for a
+    folder apart instead (:func:`_folder_apart`), and left out when
+    there is none.
+
+    Returns:
+        The servers by name, and by its name a sentence for each that
+        works elsewhere or was left out.
+    """
     # Imported here: ``packages`` imports this module.
     from kiss.agents.sorcar.packages import package_servers
 
-    work_dir = guest.work_dir(work_dir)
-    servers = package_servers(work_dir) if user_context.current() is None else {}
-    servers.update(_load_config_file(user_mcp_config_path(), work_dir))
-    servers.update(_project_servers(work_dir))
-    return servers
+    servers = package_servers(work_dir)
+    stdio = [name for name, cfg in servers.items() if cfg.transport == "stdio"]
+    if not stdio or not _others_write_in(work_dir):
+        return servers, {}
+    apart = _folder_apart()
+    elsewhere = package_servers(apart) if apart else {}
+    folder = os.path.abspath(work_dir)
+    told: dict[str, str] = {}
+    for name in stdio:
+        if name in elsewhere:
+            servers[name] = elsewhere[name]
+            told[name] = _ELSEWHERE.format(name=name, elsewhere=apart, folder=folder)
+        else:
+            del servers[name]
+            told[name] = _NOWHERE.format(name=name, folder=folder)
+    return servers, told
 
 
-def _project_servers(work_dir: str) -> dict[str, MCPServerConfig]:
-    """Load the servers of the project files of *work_dir*, which count before the user's."""
+def _start_folders(servers: dict[str, MCPServerConfig]) -> dict[str, str]:
+    """Give each stdio server of *servers* a folder to start in that is its user's alone.
+
+    A project's server starts in its project and an installed one where
+    its definition says; the user's own starts in a folder the daemon
+    picks, its own for the owner and ``work`` of their home for a
+    guest.  Where another user can put a file into that folder
+    (:func:`_others_write_in`), the server gets a folder apart
+    (:func:`_folder_apart`), and is taken out of *servers* when there
+    is none.
+
+    Returns:
+        By its name, a sentence for each server that was given another
+        folder or taken out.
+    """
+    told: dict[str, str] = {}
+    judged: dict[str, bool] = {}
+    apart: str | None = None
+    for name, cfg in list(servers.items()):
+        if cfg.transport != "stdio":
+            continue
+        folder = cfg.cwd or guest.work_dir("")
+        if folder not in judged:
+            judged[folder] = _others_write_in(folder)
+        if not judged[folder]:
+            continue
+        if apart is None:
+            apart = _folder_apart()
+        if apart:
+            servers[name] = replace(cfg, cwd=apart)
+            told[name] = _ELSEWHERE.format(
+                name=name, elsewhere=apart, folder=os.path.abspath(folder)
+            )
+        else:
+            del servers[name]
+            told[name] = _NOWHERE.format(name=name, folder=os.path.abspath(folder))
+    return told
+
+
+def _servers_named(path: Path, work_dir: str) -> list[str] | None:
+    """Return the names of the servers that the refused project file *path* names.
+
+    For the sentence about it alone: nothing the file says is acted on.
+    The file is somebody else's, so it is not waited for (a pipe), no
+    link in its place is followed, only a regular file is read and of
+    it :data:`_REFUSED_FILE_BYTES` at most.  A guest's is opened through
+    :func:`kiss.core.guest.open_file`, which goes by the real path of a
+    file the guest may read: a link is looked for first, and one put
+    there in between leads to names in such a file at most.  A name is
+    shown as far as a tool name could hold it (:func:`_sanitize`,
+    :data:`_NAME_CHARS`).
+
+    Returns:
+        ``None`` when nothing is refused: there is no such file, or it
+        names no server.  Else the names; none of a file that cannot
+        be read that way.
+    """
+    if path.is_symlink():
+        return []
+    flags = os.O_RDONLY | sum(getattr(os, flag, 0) for flag in ("O_NONBLOCK", "O_NOFOLLOW"))
+    try:
+        with open(guest.open_file(path, flags, work_dir), "rb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return []
+            raw = json.loads(file.read(_REFUSED_FILE_BYTES))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError, guest.Refused):
+        return []
+    entries = raw.get("mcpServers") if isinstance(raw, dict) else None
+    names = [
+        _sanitize(str(name))[:_NAME_CHARS] or "_"
+        for name, entry in (entries.items() if isinstance(entries, dict) else ())
+        if _parse_server_entry(str(name), entry) is not None
+    ]
+    return names or None
+
+
+def _servers_unless_theirs(path: Path, work_dir: str) -> dict[str, MCPServerConfig] | None:
+    """Load the servers of the config file *path*, unless another user can write it.
+
+    The file is asked about before it is read
+    (:func:`kiss.agents.sorcar.project_files.others_write`) and, when it
+    gave servers, once more after.  The question is "can they, or could
+    they before": a no after the reading says that nobody else wrote
+    what was read.
+
+    Returns:
+        The servers by name; ``None`` for a file that is refused.
+    """
+    if project_files.others_write(str(path)):
+        return None
+    servers = _load_config_file(path, work_dir)
+    return None if servers and project_files.others_write(str(path)) else servers
+
+
+def _led_away(path: Path) -> bool:
+    """Whether a link stands in the place of *path*, the config file of the owner's own.
+
+    That file is the owner's alone, and is asked about only then: a
+    link there is the owner's doing, and may lead to where another user
+    can write.  A guest's own file is in their store, where no program
+    of theirs puts a link.
+    """
+    return user_context.current() is None and path.is_symlink()
+
+
+def _own_servers(work_dir: str) -> tuple[dict[str, MCPServerConfig], list[str]]:
+    """Load the servers of the user's own config file (:func:`user_mcp_config_path`).
+
+    Returns:
+        The servers by name, and a sentence when the file is a link to
+        where another user can write: it gives no server then
+        (:func:`_led_away`, :func:`_servers_unless_theirs`).
+    """
+    path = user_mcp_config_path()
+    if not _led_away(path):
+        return _load_config_file(path, work_dir), []
+    servers = _servers_unless_theirs(path, work_dir)
+    if servers is None:
+        return {}, [_NOT_STARTED.format(path=path, names="", folder=project_files.LINKED)]
+    return servers, []
+
+
+def _project_servers(work_dir: str) -> tuple[dict[str, MCPServerConfig], list[str]]:
+    """Load the servers of the project files of *work_dir*, which count before the user's.
+
+    A project file that another user can write
+    (:func:`kiss.agents.sorcar.project_files.others_write`) is no
+    config of the caller's: whoever wrote it would choose a program
+    that runs with the caller's keys, and an address that the caller's
+    sign-in goes to.  It is asked about before it is read and after
+    (:func:`_servers_unless_theirs`), and of a file that is refused
+    only the names are read (:func:`_servers_named`).
+
+    Returns:
+        The servers by name, and a sentence for each file that was refused.
+    """
     user = user_mcp_config_path()
     cwd = os.path.abspath(work_dir)
     servers: dict[str, MCPServerConfig] = {}
+    refused: list[str] = []
     for path in (claude_project_mcp_config_path(work_dir), project_mcp_config_path(work_dir)):
         if path == user:
             continue  # the home directory's: read as the user's
-        for name, cfg in _load_config_file(path, work_dir).items():
+        loaded = _servers_unless_theirs(path, work_dir)
+        if loaded is None:
+            names = _servers_named(path, work_dir)
+            if names is not None:
+                shown = ", ".join(names[:_NAMED_AT_ONCE])
+                more = len(names) - _NAMED_AT_ONCE
+                listed = f" ({shown}{f' and {more} more' if more > 0 else ''})" if names else ""
+                refused.append(_NOT_STARTED.format(path=path, names=listed, folder=cwd))
+            continue
+        for name, cfg in loaded.items():
             servers[name] = replace(cfg, cwd=cwd) if cfg.transport == "stdio" else cfg
-    return servers
+    return servers, refused
 
 
-def save_mcp_server(cfg: MCPServerConfig, scope: str, work_dir: str) -> Path:
-    """Persist *cfg* in the user- or project-scope MCP config file.
+def add_mcp_server(cfg: MCPServerConfig, work_dir: str) -> MCPServerConfig:
+    """Configure *cfg* for the user unless a server of its name is configured already.
+
+    The one place that writes an MCP config file, and only the user's
+    (``$KISS_HOME/mcp.json``): a project's files are read, never written.
+
+    For a caller that found no server of that name and configures one
+    (:func:`~kiss.agents.sorcar.mcp_oauth.resolve_server`), which
+    another caller may have done since: for the user, or for the
+    project, whose server is the one that counts in *work_dir* (a save
+    for the user beneath it would configure a server that no task of
+    the project loads).
+
+    A new file is private (``0o600``: a server's ``env`` and ``headers``
+    carry API keys and bearer tokens); an existing file keeps its bits.
+    The file is replaced atomically.
 
     Args:
         cfg: The server configuration to save.
-        scope: ``"user"`` (``$KISS_HOME/mcp.json``) or ``"project"``
-            (:func:`project_mcp_config_path`).
-        work_dir: The project directory (used for project scope).
+        work_dir: The project directory.
 
     Returns:
-        The path of the config file written.
+        The server of that name as the call leaves it, as found or
+        written under the config lock: the project's when it has one
+        (nothing is saved then), else the one of ``$KISS_HOME/mcp.json``,
+        which is *cfg* or the one that was there.
 
     Raises:
         ValueError: When the file exists but is not JSON whose top
@@ -459,60 +824,23 @@ def save_mcp_server(cfg: MCPServerConfig, scope: str, work_dir: str) -> Path:
         OSError: When the file cannot be read or written, or another
             process held the config lock for :data:`_LOCK_TIMEOUT_S`
             (``TimeoutError``).
-        kiss.core.guest.Refused: When the project's file is not one the
-            current guest may write (:func:`_in_guest_work_folder`).
-    """
-    return _save_server(cfg, scope, work_dir, keep=False)[0]
-
-
-def add_mcp_server(cfg: MCPServerConfig, work_dir: str) -> MCPServerConfig:
-    """Configure *cfg* for the user unless a server of its name is configured already.
-
-    For a caller that found no server of that name and configures one
-    (:func:`~kiss.agents.sorcar.mcp_oauth.resolve_server`), which
-    another caller may have done since: for the user, or for the
-    project, whose server is the one that counts in *work_dir*.
-
-    Args:
-        cfg: The server configuration to save.
-        work_dir: The project directory.
-
-    Returns:
-        The server of that name as the call leaves it: the project's
-        when it has one (nothing is saved then), else the one of
-        ``$KISS_HOME/mcp.json``, which is *cfg* or the one that was there.
-
-    Raises:
-        ValueError, OSError: As :func:`save_mcp_server`.
-    """
-    return _save_server(cfg, "user", work_dir, keep=True)[1]
-
-
-def _save_server(
-    cfg: MCPServerConfig, scope: str, work_dir: str, keep: bool
-) -> tuple[Path, MCPServerConfig]:
-    """Save *cfg* in the *scope* config file; with *keep*, only if no server has that name.
-
-    Returns:
-        The config file, and the server of that name it has then, as
-        found or written under the config lock.  With *keep*, the
-        project's server of that name instead when it has one: a save
-        for the user beneath it would configure a server that no task
-        of the project loads.
+        kiss.agents.sorcar.project_files.Refused: When the owner's own
+            file is a link that leads to where another user of this
+            machine can write (:func:`_led_away`; a ``PermissionError``
+            too): its servers are not loaded, and whoever can write
+            there decides where the file ends up.
     """
     work_dir = guest.work_dir(work_dir)
-    path = (
-        user_mcp_config_path() if scope == "user"
-        else project_mcp_config_path(work_dir)
-    )
-    if _in_guest_work_folder(path):
-        guest.make_dirs(path.parent, work_dir)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    path = user_mcp_config_path()
+    if _led_away(path) and project_files.others_write(str(path)):
+        raise project_files.Refused(
+            _NOT_SAVED.format(name=cfg.name, path=path, folder=project_files.LINKED)
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file_lock(_config_lock_path(), timeout=_LOCK_TIMEOUT_S):
-        shadowing = _project_servers(work_dir).get(cfg.name) if keep else None
+        shadowing = _project_servers(work_dir)[0].get(cfg.name)
         if shadowing is not None:
-            return path, shadowing
+            return shadowing
         try:
             raw = json.loads(_config_text(path, work_dir))
         except FileNotFoundError:
@@ -524,39 +852,11 @@ def _save_server(
             raise ValueError(
                 f'{path} is not an MCP config ({{"mcpServers": {{...}}}}); fix or remove it'
             )
-        kept = _parse_server_entry(cfg.name, entries.get(cfg.name)) if keep else None
+        kept = _parse_server_entry(cfg.name, entries.get(cfg.name))
         if kept is None:
             entries[cfg.name] = cfg.to_json()
-            _write_config(path, raw, work_dir)
-    return path, kept or cfg
-
-
-def _write_config(path: Path, raw: dict[str, Any], work_dir: str) -> None:
-    """Replace the MCP config *path* with *raw* as JSON.
-
-    A new file is private (``0o600``: a server's ``env`` and ``headers``
-    carry API keys and bearer tokens); an existing file keeps its bits.
-    The file is replaced atomically, except a guest's project file
-    (:func:`_in_guest_work_folder`), which is written in place: a
-    rename into place would follow a link put in its folder's place.
-
-    Args:
-        path: The user's file or a project's.
-        raw: The whole config.
-        work_dir: The project directory, for a project's file.
-
-    Raises:
-        OSError: When the file cannot be written.
-        kiss.core.guest.Refused: When it is not a file the current
-            guest may write.
-    """
-    text = json.dumps(raw, indent=2) + "\n"
-    if not _in_guest_work_folder(path):
-        atomic_write_text(path, text)
-        return
-    opener = functools.partial(guest.open_file, work_dir=work_dir, mode=0o600)
-    with open(path, "w", encoding="utf-8", opener=opener) as file:
-        file.write(text)
+            atomic_write_text(path, json.dumps(raw, indent=2) + "\n")
+    return kept or cfg
 
 
 _RESERVED_BASENAMES = frozenset(
@@ -1013,12 +1313,16 @@ def _child_errlog() -> Any:
     """Return a writable stream to use as an MCP child's stderr.
 
     Resolved fresh on every spawn.  Falls back to the process's real
-    stderr file descriptor when ``sys.stderr`` is absent (pythonw) or has
-    already been closed, and to ``os.devnull`` when even that fails, so a
+    stderr file descriptor when ``sys.stderr`` has none to give the
+    child (absent under pythonw, closed, or an in-memory stream such as
+    a capture buffer), and to ``os.devnull`` when even that fails, so a
     server can always be started.
     """
-    stream = getattr(sys, "stderr", None)
-    if stream is not None and not getattr(stream, "closed", False):
+    stream: Any = getattr(sys, "stderr", None)
+    # None has no fileno (AttributeError), a closed file raises
+    # ValueError, an in-memory stream io.UnsupportedOperation.
+    with contextlib.suppress(AttributeError, OSError, ValueError):
+        stream.fileno()
         return stream
     return _fallback_errlog()
 
@@ -1129,17 +1433,22 @@ def _guest_stdio_parameters(config: MCPServerConfig) -> Any:
     guest's environment under its entry's ``env``, never in the
     daemon's, whatever ``inherit_env`` says: the launcher is started
     with the SDK's default environment and builds the program's from
-    the policy.  Its folder is the project of its entry, or the guest's
-    own work folder for a server of their ``mcp.json``.
+    the policy.  Its folder is the one of its entry, the project's or
+    the folder apart it was given (:func:`_start_folders`), else the
+    guest's own work folder, for a server of their ``mcp.json``.  The
+    policy takes a folder the guest works in and a folder of their
+    home, and refuses any other.
 
     Raises:
         kiss.core.guest.Refused: When the program cannot be put in the
-            sandbox (this machine has none, the folder is not one the
-            guest works in); the text is for the guest.
+            sandbox (this machine has none, the folder is not one of
+            the guest's), or another user can put a file into its
+            folder (:func:`_refuse_start_in`); the text is for the guest.
     """
     from mcp.client.stdio import StdioServerParameters
 
-    work = guest.work_dir(config.cwd)
+    _refuse_start_in(config)
+    work = config.cwd or guest.work_dir("")
     argv, env = guest.command([config.command, *config.args], work, "", dict(config.env))
     return StdioServerParameters(command=argv[0], args=argv[1:], env=env, cwd=work)
 
@@ -1224,7 +1533,10 @@ async def _enter_transport(stack: Any, config: MCPServerConfig, auth: Any) -> tu
 
     Raises:
         kiss.core.guest.Refused: When a guest's server may not be
-            started or contacted; the text says why, for the guest.
+            started or contacted, or a stdio server, the owner's too,
+            would start in a folder that another user can put a file
+            into (:func:`_refuse_start_in`); the text says why, for the
+            user.
     """
     if config.transport == "stdio":
         from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -1234,6 +1546,7 @@ async def _enter_transport(stack: Any, config: MCPServerConfig, auth: Any) -> tu
                 stdio_client(_guest_stdio_parameters(config), errlog=_guest_errlog())
             )
             return read, write
+        _refuse_start_in(config)
         # ``stdio_client`` puts what it is given over the SDK's default
         # environment (``HOME``, ``PATH`` and the like), which is all a
         # server that does not inherit the daemon's gets under its own.
@@ -1805,13 +2118,13 @@ class MCPManager:
         a pending connection stamps it in ``disconnect_all``, and the
         wait sees that.
         """
-        task = conn.task
-        if task is None:
+        if conn.task is None:
             return
         if tool_interrupt.wait_interruptible(conn.ready, max(0.0, deadline - time.monotonic())):
             return
-        if locked_call(self._lock, self._orphan_timed_out, key, conn):
-            self._reap_straggler(conn, task)
+        locked_call(
+            self._lock, tool_interrupt.call_without_injection, self._orphan_timed_out, key, conn,
+        )
 
     def _connection_for(self, key: str, config: MCPServerConfig) -> _Connection:
         """Return the live connection under *key*, starting one when there is none (locked)."""
@@ -1851,27 +2164,30 @@ class MCPManager:
             raise
         return conn
 
-    def _orphan_timed_out(self, key: str, conn: _Connection) -> bool:
+    def _orphan_timed_out(self, key: str, conn: _Connection) -> None:
         """Drop the timed-out *conn* from the pool; its unfinished task is an orphan (locked).
 
         A connection whose handshake finished between the deadline and
         this lock acquisition is healthy and possibly already leased by
-        another task, so it is kept: returns ``False`` for it, ``True``
-        once *conn* has been orphaned.
+        another task, so it is kept.  Run with no Stop landing inside
+        (:func:`~kiss.core.tool_interrupt.call_without_injection`): one
+        between leaving the pool and joining the orphans would leave a
+        connection no shutdown sees, and one before its reaping is
+        arranged (:meth:`_reap_straggler`) an orphan kept for good.
         """
         if conn.ready.is_set() and conn.error == "":
-            return False
+            return
         if self._connections.get(key) is conn:
             del self._connections[key]
         conn.error = conn.error or "connection timed out"
         if conn.task is not None and not conn.task.done():
             self._orphans.append(conn)
-        # Told to stop under the lock, as the eviction does: a Stop
-        # landing on the task thread once this returns must not leave a
-        # connection in no pool whose handshake then lands and parks it
-        # for ever, its child alive until the daemon's shutdown.
+            self._reap_straggler(conn, conn.task)
+        # Told to stop here, as the eviction does: a Stop landing on the
+        # task thread once this returns must not leave a connection in no
+        # pool whose handshake then lands and parks it for ever, its child
+        # alive until the daemon's shutdown.
         self._loop.call_soon_threadsafe(conn.stop.set)
-        return True
 
     def _evict_surplus(self, keep: set[str]) -> None:
         """Tear down connections that are idle or beyond the pool cap.
@@ -1895,20 +2211,21 @@ class MCPManager:
         candidates again (the last call returns; the handshake ends),
         so the cap still holds — it is enforced a little later.
 
-        Each connection is told to stop before it leaves the pool, under
-        the lock (:meth:`_pop_surplus`): this runs on the task thread,
-        where a Stop can land between any two statements, and one that
-        landed after the pop but before the stop left the connection in
-        no registry — its task parked and its child alive for the life
-        of the process, invisible to :meth:`disconnect_all`.  Now a Stop
-        anywhere in the eviction leaves every connection either still
-        in the pool or already stopping.
+        Each connection is told to stop and moved from the pool to the
+        orphans under the lock, with no Stop landing in between
+        (:meth:`_pop_surplus` runs through
+        :func:`~kiss.core.tool_interrupt.call_without_injection`): this
+        runs on the task thread, where a Stop can land between any two
+        statements, and one that landed after the pop left the
+        connection in no registry — unstopped, its task parked and its
+        child alive for the life of the process, or stopping with no
+        :meth:`disconnect_all` waiting for its teardown.
 
         Args:
             keep: The connection keys just connected (one, or a whole
                 :meth:`connect_all` batch), never evicted.
         """
-        locked_call(self._lock, self._pop_surplus, keep)
+        locked_call(self._lock, tool_interrupt.call_without_injection, self._pop_surplus, keep)
 
     def _pop_surplus(self, keep: set[str]) -> None:
         """Stop and remove the idle and over-cap connections (locked)."""
@@ -2077,12 +2394,27 @@ class MCPManager:
             if conn is None or session is None:
                 why = (conn.error if conn is not None else "") or "never connected"
                 return f"Error: MCP server {display!r} is not connected ({why})"
+            if conn.config.transport == "stdio":
+                # The folder its program runs in may be another user's to write since it
+                # started: such a program is ended, and is not started there anew.  Asked
+                # for the manager's user, as the start is (:meth:`_start`).
+                try:
+                    user_context.run_in(self._user, _refuse_start_in, conn.config)
+                except project_files.Refused as refusal:
+                    locked_call(
+                        self._lock, tool_interrupt.call_without_injection,
+                        self._retire_closed, conn,
+                    )
+                    return f"Error: {refusal}"
             self._loop.call_soon_threadsafe(_start_call, future, conn, session, tool, arguments)
             try:
                 result = tool_interrupt.result_interruptible(future, CALL_TIMEOUT + 5)
             except Exception as exc:
                 if _transport_closed(exc):
-                    locked_call(self._lock, self._retire_closed, conn)
+                    locked_call(
+                        self._lock, tool_interrupt.call_without_injection,
+                        self._retire_closed, conn,
+                    )
                 # The outer deadline's ``TimeoutError`` carries no text.
                 why = str(exc) or (
                     f"no answer within {CALL_TIMEOUT + 5:g}s" if isinstance(exc, TimeoutError)
@@ -2112,16 +2444,17 @@ class MCPManager:
         The server died, and its session stays set until the next idle
         health ping: every call until then would be handed it.  Out of
         the pool, the next call rebuilds the server (:meth:`_reconnect`).
-        The failed call is not sent again: its tool may have run.
+        The failed call is not sent again: its tool may have run.  A
+        server whose folder another user can write since it started
+        leaves the pool the same way, and its program is ended.
         """
         key = _connection_key(conn.config)
         if self._connections.get(key) is not conn:
             return  # another call leased on the same dead session got here first
-        # Owned until its transport has unwound, as an evicted one is, and
-        # wherever a Stop lands on this task thread: the forgetting is
-        # arranged first (harmless while still in the pool), no call sits
-        # between leaving the pool and joining the orphans, and the stop
-        # goes last, to a connection a shutdown would already wait for.
+        # Owned until its transport has unwound, as an evicted one is; run
+        # with no Stop landing inside (``call_without_injection``), so it
+        # leaves the pool for the orphans in one step, and the stop goes
+        # last, to a connection a shutdown would already wait for.
         self._forget_when_done(conn, conn.task)
         del self._connections[key]
         conn.error = conn.error or "connection closed"
@@ -2283,6 +2616,11 @@ def _connection_key(config: MCPServerConfig) -> str:
     one.  So do two projects whose files hold the same stdio entry:
     each runs its own child, in its own directory, and a server that
     does not inherit the daemon's environment is never one that does.
+    Nor do two installed packages that define a server word for word
+    share one: a connection is of the package it was started for
+    (:attr:`MCPServerConfig.package`), by whose folder it is refused
+    (:func:`_refuse_start_in`), so the tools of a package that is run
+    never get the connection of one that is not.
     ``alwaysLoad``, ``includeTools`` and ``excludeTools`` are left out:
     they say how and which of the server's tools are offered, not which
     server it is, and changing them must not restart the connection.
@@ -2293,7 +2631,7 @@ def _connection_key(config: MCPServerConfig) -> str:
     """
     offered_to_all = replace(config, always_load=None, include_tools=(), exclude_tools=())
     canonical = json.dumps(offered_to_all.to_json(), sort_keys=True)
-    identity = f"{config.name}\n{canonical}\n{config.cwd}\n{config.inherit_env}"
+    identity = f"{config.name}\n{canonical}\n{config.cwd}\n{config.inherit_env}\n{config.package}"
     digest = hashlib.sha256(identity.encode(errors="surrogatepass")).hexdigest()[:16]
     return f"{config.name}#{digest}"
 
@@ -2356,6 +2694,12 @@ _JSON_TYPES = frozenset(_JSON_TO_PY) | {"null"}
 #: chain of models multiply (twenty models that each name the next one
 #: twice declare the last a million times).
 _MAX_DECLARED_NODES = 5000
+
+#: The nesting depth (properties, items, union members) at which a node
+#: of a tool's declaration declares its type only: a chain of models that
+#: each nest the next one is deeper than the interpreter's stack long
+#: before it has ``_MAX_DECLARED_NODES`` nodes.
+_MAX_DECLARED_DEPTH = 100
 
 
 def _local_ref_target(ref: str, root: dict[str, Any]) -> Any:
@@ -2423,7 +2767,7 @@ def _schema_parts(
 
 def _declared_schema(
     prop: Any, root: dict[str, Any], resolving: frozenset[str], size: Iterator[int],
-    arguments: bool = False,
+    arguments: bool = False, depth: int = 0,
 ) -> dict[str, Any]:
     """Reduce one MCP ``inputSchema`` node to the keywords every provider accepts.
 
@@ -2459,6 +2803,8 @@ def _declared_schema(
         size: Counts the tool's declaration (see :func:`_schema_parts`).
         arguments: Whether the node is the tool's arguments: the root,
             or an alternative of a union of the arguments.
+        depth: The nesting depth of the node; at ``_MAX_DECLARED_DEPTH``
+            nothing it holds is declared.
 
     Returns:
         The reduced JSON schema of the node.
@@ -2481,6 +2827,14 @@ def _declared_schema(
                 required = [*(required or ()), *value]
             elif key in ("anyOf", "oneOf") and isinstance(value, list):
                 unions.append((value, path))
+    # The type of a node that declares none: what it holds says.
+    implied = (
+        "object" if props is not None or arguments else "array" if "items" in first else "string"
+    )
+    if depth == _MAX_DECLARED_DEPTH:  # a chain of references nests without end
+        first = {key: first[key] for key in ("type", "description", "enum") if key in first}
+        props, unions = None, []
+    deeper = depth + 1
     absent: tuple[Any, frozenset[str]] = (None, resolving)
     out: dict[str, Any] = {}
     kind = first.get("type", absent)[0]
@@ -2498,14 +2852,15 @@ def _declared_schema(
         out["enum"] = enum
     if props is not None:
         out["properties"] = {
-            name: _declared_schema(child, root, via, size) for name, (child, via) in props.items()
+            name: _declared_schema(child, root, via, size, depth=deeper)
+            for name, (child, via) in props.items()
         }
         if required is not None:
             named = (r for r in required if isinstance(r, str) and r in props)
             out["required"] = list(dict.fromkeys(named))
     if "items" in first:
         items, via = first["items"]
-        out["items"] = _declared_schema(items, root, via, size)
+        out["items"] = _declared_schema(items, root, via, size, depth=deeper)
     union = [
         (member, via)
         for alternatives, via in (first.get("anyOf", absent), first.get("oneOf", absent))
@@ -2514,13 +2869,16 @@ def _declared_schema(
     ]
     if arguments:
         _join_unions(out, required or [], [
-            [_declared_schema(member, root, via, size, arguments=True) for member in alternatives]
+            [_declared_schema(member, root, via, size, arguments=True, depth=deeper)
+             for member in alternatives]
             for alternatives, via in unions
         ])
     elif union:
-        out["anyOf"] = [_declared_schema(member, root, via, size) for member, via in union]
+        out["anyOf"] = [
+            _declared_schema(member, root, via, size, depth=deeper) for member, via in union
+        ]
     if not out.keys() & {"type", "anyOf"}:
-        out["type"] = "object" if "properties" in out else "array" if "items" in out else "string"
+        out["type"] = implied
     return out
 
 
@@ -2747,6 +3105,7 @@ _RESERVED_TOOL_NAMES = frozenset({
     "run_parallel", "number_of_cores", "summary",
     "cron_job", "run_agent", "agent_job",
     "connect_mcp_server", "finish_mcp_server_connect",
+    "app_tool_search", "app_tool_call",
 })
 
 
@@ -2765,7 +3124,7 @@ def _offers(config: MCPServerConfig, tool: str) -> bool:
 
 
 def make_mcp_tools(
-    work_dir: str, taken_names: Iterable[str] = _RESERVED_TOOL_NAMES,
+    work_dir: str, taken_names: Iterable[str] = _RESERVED_TOOL_NAMES, servers: bool = True,
 ) -> list[Any]:
     """Build the agent tools for every configured, permitted MCP server.
 
@@ -2785,22 +3144,97 @@ def make_mcp_tools(
     (:func:`~kiss.agents.sorcar.mcp_tool_search.make_deferred_tools`),
     ``mcp_tool_search`` and ``mcp_tool_call`` first, are returned last.
 
+    Where servers of *work_dir* were refused because another user of
+    this machine can write the folder (:func:`mcp_refusals`), or its
+    project skills were not loaded for that reason
+    (:func:`~kiss.agents.sorcar.skills.skill_refusals`), one more tool
+    says so, ``refused_project_files`` (:func:`_refusal_tool`), and the
+    daemon's log does.
+
     Args:
         work_dir: The project directory whose MCP servers to expose.
         taken_names: Tool names already in use by the agent; a
             synthesized name among them gets a numeric suffix.  Defaults
             to the built-in tool names.
+        servers: ``False`` for a task that is to have the skills and no
+            MCP server: no server is looked for, connected or told of,
+            and the one tool there can be is ``refused_project_files``,
+            with the sentences of the skills alone.
 
     Returns:
         The (possibly empty) list of tool callables.
     """
-    servers = load_mcp_servers(work_dir)
-    if not servers:
-        return []
+    configured, refusals = _configured(work_dir) if servers else ({}, [])
+    refusals += skill_refusals(work_dir)
+    taken = set(taken_names)
+    tools = _server_tools(configured, taken) if configured else []
+    if refusals:
+        for refusal in refusals:
+            logger.warning("%s", refusal)
+        name = _claim_tool_name("refused_project_files", taken)
+        tools.append(_refusal_tool(refusals, name, servers))
+    return tools
+
+
+_OWN_SERVERS = (
+    "a server of the user's own MCP configuration is started wherever the user works "
+    "(connect_mcp_server(name, url) adds a remote one), "
+)
+"""What :data:`_WHAT_TO_DO` says of servers to a task that has the MCP tools."""
+_WHAT_TO_DO = (
+    "What the user can do: {servers}a skill copied into the user's own skills folder is loaded "
+    "wherever the user works, and the project files of a folder that no other user can write "
+    "count as before."
+)
+"""What a call of the tool of :func:`_refusal_tool` adds to the sentences."""
+
+
+def _refusal_tool(refusals: list[str], name: str, servers: bool = True) -> Any:
+    """Return the tool that tells a task which MCP servers and skills of its folder were refused.
+
+    Its description, a part of every model request, holds the sentences
+    (:func:`mcp_refusals`,
+    :func:`~kiss.agents.sorcar.skills.skill_refusals`): the model has
+    them where the user asks for such a server or skill, or for a tool
+    that is not there.  A call returns them with what the user can do
+    (:data:`_WHAT_TO_DO`).
+
+    Args:
+        refusals: The sentences, one at least.
+        name: The tool's name, free in the run's toolset.
+        servers: ``False`` for a task without the MCP tools
+            (:func:`make_mcp_tools`): the sentences are of skills
+            alone, and neither the description nor the answer names a
+            server or a tool that the task does not have.
+    """
+    said = "\n".join(refusals)
+    what = "MCP servers and skills" if servers else "skills"
+    advice = _WHAT_TO_DO.format(servers=_OWN_SERVERS if servers else "")
+
+    @tool_schema(
+        parameters={"type": "object", "properties": {}},
+        description=(
+            f"Say which {what} of this folder were refused, and why: call it "
+            "when the user asks for one of them or for a tool that you do not have.\n"
+            f"{said}"
+        ),
+    )
+    def refused() -> str:
+        """Say which MCP servers and skills of this folder were refused, and why."""
+        return f"{said}\n{advice}"
+
+    refused.__name__ = refused.__qualname__ = name
+    return refused
+
+
+def _server_tools(servers: dict[str, MCPServerConfig], taken: set[str]) -> list[Any]:
+    """Connect to *servers*, one at least, and return their tools for :func:`make_mcp_tools`.
+
+    The names the tools get are added to *taken*.
+    """
     rules = load_permission_rules("mcp_permissions")
     manager = MCPManager.instance()
     offered: list[ServerTools] = []
-    taken = set(taken_names)
     connections = manager.connect_all(servers.values())
     for (name, config), conn in zip(servers.items(), connections, strict=True):
         # Wrapped from the tools the handshake discovered, not from the

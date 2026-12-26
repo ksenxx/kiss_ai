@@ -32,10 +32,10 @@ _ROUNDS = 150
 
 
 def _hold_write_lock(lock: _RWLock, holding: threading.Event, release: threading.Event) -> None:
-    """Hold *lock* for writing until *release* is set."""
+    """Hold *lock* for writing until *release* is set (at most 30 s)."""
     with lock.write_lock():
         holding.set()
-        release.wait()
+        release.wait(30)
 
 
 def _wait_for_read_lock(lock: _RWLock, entered: threading.Event) -> None:
@@ -62,26 +62,33 @@ def test_a_stop_during_a_lock_wait_never_strands_the_mutex() -> None:
             target=_hold_write_lock, args=(lock, holding, release), daemon=True
         )
         writer.start()
-        assert holding.wait(5)
-        waiter = threading.Thread(
-            target=_wait_for_read_lock, args=(lock, entered), daemon=True
-        )
-        waiter.start()
-        time.sleep(random.uniform(0.0005, 0.003))
-        assert waiter.ident is not None
-        if inject_async_exception(waiter.ident, KeyboardInterrupt) != 1:
-            pytest.fail(f"round {n}: the waiter was gone before the stop")
-        waiter.join(2)
-        if waiter.is_alive():
-            # Dropped (it landed in a finalizer): the daemon's watchdog retries too.
-            inject_async_exception(waiter.ident, KeyboardInterrupt)
-            waiter.join(5)
-        assert not waiter.is_alive(), f"round {n}: the stopped waiter did not finish"
-        assert not entered.is_set(), f"round {n}: the stopped waiter took the lock"
-        # The waiter died: its mutex level must be released, not stranded.
-        if not lock._mutex.acquire(timeout=2):
-            pytest.fail(f"round {n}: the mutex stayed held by the stopped waiter")
-        lock._mutex.release()
-        release.set()
-        writer.join(5)
+        try:
+            _stop_one_waiter(n, lock, holding, entered)
+        finally:
+            release.set()
+            writer.join(5)
         assert not writer.is_alive(), f"round {n}: the writer could not leave its lock"
+
+
+def _stop_one_waiter(
+    n: int, lock: _RWLock, holding: threading.Event, entered: threading.Event
+) -> None:
+    """Stop a waiter queued behind the held write lock and check the mutex is free."""
+    assert holding.wait(5)
+    waiter = threading.Thread(target=_wait_for_read_lock, args=(lock, entered), daemon=True)
+    waiter.start()
+    time.sleep(random.uniform(0.0005, 0.003))
+    assert waiter.ident is not None
+    if inject_async_exception(waiter.ident, KeyboardInterrupt) != 1:
+        pytest.fail(f"round {n}: the waiter was gone before the stop")
+    waiter.join(2)
+    if waiter.is_alive():
+        # Dropped (it landed in a finalizer): the daemon's watchdog retries too.
+        inject_async_exception(waiter.ident, KeyboardInterrupt)
+        waiter.join(5)
+    assert not waiter.is_alive(), f"round {n}: the stopped waiter did not finish"
+    assert not entered.is_set(), f"round {n}: the stopped waiter took the lock"
+    # The waiter died: its mutex level must be released, not stranded.
+    if not lock._mutex.acquire(timeout=2):
+        pytest.fail(f"round {n}: the mutex stayed held by the stopped waiter")
+    lock._mutex.release()

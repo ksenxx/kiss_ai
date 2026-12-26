@@ -11,19 +11,38 @@ report anything while that happens, so the child's stderr is the
 observable: it must contain faulthandler's ``Timeout`` header and the
 stuck frame when the stall exceeds the timeout, and nothing when the
 heartbeat keeps running.
+
+The watch of an event loop (:class:`~kiss.server.stall_watchdog.LoopWatchdog`)
+is tested in this process, on real loops that run on threads of their
+own: a callback that waits for an event on the loop's thread is the
+stall, and the log is the observable.
 """
 
+import asyncio
+import contextlib
+import functools
+import gc
+import logging
+import re
 import subprocess
 import sys
+import threading
+import time
+import weakref
+from typing import Any
 
 import pytest
+
+from kiss.server import stall_watchdog
+from kiss.server.stall_watchdog import LoopWatchdog, start_loop_watchdog
+from kiss.tests.server.pause import Pause
 
 # Bare token of this length takes several seconds under the quadratic
 # pattern (measured 2.4 s for 20k chars on a 2026 server core).
 _HOG_TOKEN_CHARS = 20_000
 
-_HOG_SCRIPT = """
-import re, sys, time
+_HOG_PRELUDE = """
+import re, sys
 from kiss.server.stall_watchdog import start_stall_watchdog
 
 def hog_the_gil():
@@ -31,10 +50,19 @@ def hog_the_gil():
     # token, each backtracking to its end.  Never releases the GIL.
     quadratic = re.compile(r"[^\\s\\"'`<>|:;,()\\[\\]{{}}]+\\.(?:png|jpe?g)")
     quadratic.search("A" * {chars})
+"""
 
-watchdog = start_stall_watchdog(timeout={timeout}, interval=0.05)
-assert watchdog is not None and watchdog.thread.daemon
-time.sleep(0.2)  # the start armed the watchdog; a few heartbeats re-arm it
+# The stall begins once the heartbeat thread runs ``_heartbeat``, so the
+# dump must show that frame: a thread still in its bootstrap would not.
+_HOG_SCRIPT = _HOG_PRELUDE + """
+import functools, threading
+from kiss.server.stall_watchdog import StallWatchdog
+from kiss.tests.server.pause import Pause, noted
+beating = threading.Event()
+with Pause(StallWatchdog._heartbeat.__code__, functools.partial(noted, beating)):
+    watchdog = start_stall_watchdog(timeout={timeout}, interval=0.05)
+    assert watchdog is not None and watchdog.thread.daemon
+    assert beating.wait(30), "the heartbeat never started"
 hog_the_gil()
 print("done", flush=True)
 """
@@ -74,7 +102,7 @@ watchdog.stop()
 # its first step): a watch is armed by its start, not some time after
 # it.  Stopping that last watch disarms the timer.
 _HANDOFF_SCRIPT = (
-    _HOG_SCRIPT.partition("watchdog = ")[0]
+    _HOG_PRELUDE
     + """
 import tempfile
 from kiss.server.stall_watchdog import StallWatchdog
@@ -104,7 +132,7 @@ print(dumps, flush=True)
 # thread ({who}) is held where faulthandler asks the short watch's file
 # for its descriptor: that file is an object written in Python.
 _REARM_SCRIPT = (
-    _HOG_SCRIPT.partition("watchdog = ")[0]
+    _HOG_PRELUDE
     + """
 import _pyio, functools, tempfile, threading
 from kiss.tests.server.pause import Pause, on_thread
@@ -259,3 +287,228 @@ def test_output_without_file_descriptor_is_not_armed():
     assert proc.returncode == 0, proc.stderr
     assert "Stall watchdog not armed" in proc.stdout
     assert proc.stdout.rstrip().endswith("unarmed")
+
+
+class _Local:
+    """What the callback that waits on the loop holds in a local variable, and nothing else."""
+
+
+class _LoopOnAThread:
+    """An event loop that runs on a thread of its own until :meth:`end`.
+
+    Attributes:
+        release: Set to let the thread go on after :meth:`block`.
+        linger: With *close*, the thread closes the loop it has left
+            and lives on until this is set.
+        local: The :class:`_Local` of the last :meth:`block`: dead
+            once nothing holds the frame of that callback any more.
+    """
+
+    local: weakref.ref[_Local]
+
+    def __init__(self, close: bool = False) -> None:
+        self.loop = asyncio.new_event_loop()
+        self._close = close
+        self.release = threading.Event()
+        self.linger = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self) -> None:
+        with contextlib.suppress(SystemExit):
+            self.loop.run_forever()
+        if self._close:
+            self.loop.close()
+            self.linger.wait(60)
+
+    def watch(self, timeout: float, interval: float = 0.05) -> LoopWatchdog:
+        """Start a watch of the loop on the loop's thread, as the daemon does."""
+        return asyncio.run_coroutine_threadsafe(_watch(timeout, interval), self.loop).result(60)
+
+    def block(self, leave: bool = False) -> None:
+        """Make the loop's thread wait for ``release``: the loop runs nothing meanwhile.
+
+        With *leave* the thread then leaves the loop at once: what the
+        loop was asked while it waited is never answered.
+        """
+        self.loop.call_soon_threadsafe(self._wait_on_the_loop, leave)
+
+    def _wait_on_the_loop(self, leave: bool) -> None:
+        local = _Local()
+        self.local = weakref.ref(local)
+        self.release.wait(60)
+        if leave:
+            # Ends ``run_forever`` here: a ``loop.stop()`` would still run
+            # the callbacks that were queued together with this one.
+            raise SystemExit
+
+    def end(self) -> None:
+        """Let the thread go on, stop the loop and wait for the thread; the loop stays open."""
+        self.release.set()
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=60)
+
+
+async def _watch(timeout: float, interval: float) -> LoopWatchdog:
+    return start_loop_watchdog(timeout=timeout, interval=interval)
+
+
+def _warnings(caplog: pytest.LogCaptureFixture, at_least: int = 0) -> list[str]:
+    """Return the watch's warnings so far, once there are *at_least* of them (or 60 s passed)."""
+    deadline = time.monotonic() + 60
+    while True:
+        said = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == stall_watchdog.logger.name and record.levelname == "WARNING"
+        ]
+        if len(said) >= at_least or time.monotonic() > deadline:
+            return said
+        time.sleep(0.02)
+
+
+def _is(event: threading.Event, local: dict[str, Any]) -> bool:
+    """Match a call of a method of *event*: a *matching* of ``Pause``, bound with ``partial``."""
+    return local["self"] is event
+
+
+def _stand_in(done: threading.Event) -> None:
+    done.wait(60)
+
+
+def _stand_in_numbered(number: int | None) -> threading.Event | None:
+    """Start a thread that got *number* and waits for the event returned.
+
+    A thread that has ended leaves its number to a later one: to the
+    next one on Linux, to one of the next few on macOS as a rule.  None
+    when fifty threads in a row got other numbers.
+    """
+    for _ in range(50):
+        done = threading.Event()
+        thread = threading.Thread(target=_stand_in, args=(done,), daemon=True)
+        thread.start()
+        if thread.ident == number:
+            return done
+        done.set()
+        thread.join()
+    return None
+
+
+def test_a_loop_that_does_not_answer_is_logged_with_the_frame_it_is_in(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A loop that answers is not mentioned; a stall is logged with its frame, then its end."""
+    caplog.set_level(logging.WARNING, logger=stall_watchdog.logger.name)
+    running = _LoopOnAThread()
+    watchdog = running.watch(timeout=1.0)
+    try:
+        time.sleep(0.3)  # a few questions, each answered at once
+        assert _warnings(caplog) == []
+        running.block()
+        assert len(_warnings(caplog, at_least=1)) == 1
+        running.release.set()
+        said = _warnings(caplog, at_least=2)
+        gc.collect()
+        local = running.local()  # while the watch goes on
+    finally:
+        watchdog.stop()
+        running.end()
+        running.loop.close()
+    watchdog.thread.join(timeout=60)
+    assert not watchdog.thread.is_alive()
+    assert local is None, "the watch kept the frame it had looked at, and so its locals"
+    assert len(said) == 2
+    assert said[0].startswith("The event loop has not answered for 1.0s; its thread is at:\n")
+    assert "in _wait_on_the_loop" in said[0]
+    answered = re.fullmatch(r"The event loop answers again: it took (\d+\.\d)s", said[1])
+    assert answered is not None
+    # The stall is logged once the question is as old as the timeout; the answer came later.
+    assert float(answered[1]) >= 1.0
+
+
+def test_a_watch_stopped_during_a_stall_does_not_wait_for_its_end(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The frame is named, and the watch ends while the loop's thread still waits."""
+    caplog.set_level(logging.WARNING, logger=stall_watchdog.logger.name)
+    running = _LoopOnAThread()
+    watchdog = running.watch(timeout=0.2)
+    try:
+        running.block()
+        said = _warnings(caplog, at_least=1)
+        watchdog.stop()
+        watchdog.thread.join(timeout=60)
+        assert not watchdog.thread.is_alive()
+    finally:
+        running.end()
+        running.loop.close()
+    assert len(said) == 1
+    assert "in _wait_on_the_loop" in said[0]
+    assert _warnings(caplog) == said
+
+
+@pytest.mark.parametrize("close", [False, True], ids=["its thread ended", "it was closed"])
+def test_a_loop_that_is_gone_with_a_question_unanswered_ends_its_watch(
+    caplog: pytest.LogCaptureFixture, close: bool,
+) -> None:
+    """The loop's thread leaves the loop during a stall, then ends or closes the loop."""
+    caplog.set_level(logging.WARNING, logger=stall_watchdog.logger.name)
+    gone = _LoopOnAThread(close=close)
+    watchdog = gone.watch(timeout=0.2)
+    try:
+        gone.block(leave=True)
+        said = _warnings(caplog, at_least=1)
+        gone.release.set()
+        watchdog.thread.join(timeout=60)
+        assert not watchdog.thread.is_alive()
+        # With *close* the thread lives on until ``linger``: the closed loop ended the
+        # watch.  Without, the loop is still open: the end of its thread did.
+        assert gone.loop.is_closed() == close
+    finally:
+        gone.release.set()
+        gone.linger.set()
+        gone.thread.join(timeout=60)
+        gone.loop.close()
+    assert len(said) == 1
+    assert "in _wait_on_the_loop" in said[0]
+    assert _warnings(caplog) == said
+
+
+def test_a_loop_closed_before_the_first_question_ends_its_watch(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A closed loop takes no question: the watch ends when it comes to ask."""
+    caplog.set_level(logging.WARNING, logger=stall_watchdog.logger.name)
+    closed = _LoopOnAThread()
+    watchdog = closed.watch(timeout=0.2, interval=2.0)
+    closed.end()
+    closed.loop.close()
+    watchdog.thread.join(timeout=60)
+    assert not watchdog.thread.is_alive()
+    assert _warnings(caplog) == []
+
+
+def test_a_thread_that_got_the_number_of_the_loops_thread_is_not_taken_for_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The loop's thread has ended and a stand-in has its number: the watch ends, silent."""
+    caplog.set_level(logging.WARNING, logger=stall_watchdog.logger.name)
+    gone = _LoopOnAThread()
+    watchdog = gone.watch(timeout=0.01)
+    gone.block(leave=True)
+    # The watch is held at the start of a look at its unanswered question (older than
+    # the timeout by then); meanwhile the loop's thread ends and a stand-in gets its number.
+    its_look = functools.partial(_is, watchdog._stopped)
+    with Pause(threading.Event.is_set.__code__, its_look) as look:
+        assert look.paused.wait(60)
+        gone.release.set()
+        gone.thread.join(timeout=60)
+        done = _stand_in_numbered(gone.thread.ident)
+    watchdog.thread.join(timeout=60)
+    ended = not watchdog.thread.is_alive()
+    gone.loop.close()
+    if done is None:
+        pytest.skip("no later thread got the number of the loop's thread")
+    done.set()
+    assert ended
+    assert "in _stand_in" not in "\n".join(_warnings(caplog))

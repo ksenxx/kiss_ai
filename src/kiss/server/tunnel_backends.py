@@ -73,7 +73,7 @@ from urllib.parse import urlsplit
 
 from kiss.agents.sorcar import http_deadline
 from kiss.core import pqc
-from kiss.core.config import machine_home
+from kiss.core.config import machine_home, machine_path
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.processes import (
     exit_status_unreaped,
@@ -360,7 +360,9 @@ def _read_client_line(stream: IO[str]) -> str:
     return line[: _CLIENT_OUTPUT_LINE_MAX - len(marker)] + marker + "\n"
 
 
-def _spawn(provider: str, command: list[str], tie: bool = True) -> subprocess.Popen[str]:
+def _spawn(
+    provider: str, command: list[str], tie: bool = True, env: dict[str, str] | None = None
+) -> subprocess.Popen[str]:
     """Start *command* in its own process group, its life tied to this daemon's.
 
     Standard output and error are merged into one pipe.  The tie
@@ -372,10 +374,12 @@ def _spawn(provider: str, command: list[str], tie: bool = True) -> subprocess.Po
         command: The command line.
         tie: False for a command that ends by itself and whose output must
             end with it: the tie leaves a subshell that holds the pipe open.
+        env: Environment for this client only, or inherit the daemon's.
     """
     tied = tie and sys.platform != "win32" and os.getpid() != 1
     proc: subprocess.Popen[str] = popen_process_group(
         ["sh", "-c", TIED, provider, *command] if tied else command,
+        env=env,
         stdin=subprocess.PIPE if tied else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -741,19 +745,14 @@ def resolve_provider() -> str:
     return provider
 
 
-def login_provider() -> str:
-    """Return who the KISS relay logs this installation's user in with.
+def _login_provider(cfg: dict[str, Any]) -> str:
+    """Return who the KISS relay logs this installation's user in with, per the settings *cfg*.
 
     ``KISS_RELAY_LOGIN_PROVIDER`` first, else the ``kiss_relay_login_provider``
-    key of ``$KISS_HOME/config.json`` (a sign-in stores it there), else
+    key of *cfg* (``$KISS_HOME/config.json``; a sign-in stores it there), else
     ``google``.  A value that is none of :data:`LOGIN_PROVIDERS` is logged
     and replaced by ``google``.
     """
-    return _login_provider(load_config())
-
-
-def _login_provider(cfg: dict[str, Any]) -> str:
-    """Return :func:`login_provider` as the settings *cfg* have it."""
     configured = os.environ.get("KISS_RELAY_LOGIN_PROVIDER") or cfg.get("kiss_relay_login_provider")
     provider = str(configured or LOGIN_PROVIDERS[0]).strip().lower()
     if provider not in LOGIN_PROVIDERS:
@@ -777,7 +776,7 @@ def create(provider: str) -> ProcessTunnel | None:
     ``KISS_RELAY_NAME`` / ``kiss_relay_name`` (default: a name the relay
     makes from the account's e-mail address), ``KISS_RELAY_MODE`` /
     ``kiss_relay_mode`` (``yamux`` by default, or ``frp``) and the login
-    provider (:func:`login_provider`).
+    provider (:func:`_login_provider`).
 
     Raises:
         ValueError: *provider* is not one :func:`resolve_provider` returns.
@@ -834,14 +833,18 @@ def _fixed_mode() -> str:
 
 def saved_login_path() -> Path:
     """Return where the relay's client saves its login: ``$KISS_HOME/relay/credentials.json``."""
-    return machine_home() / "relay" / "credentials.json"
+    return machine_path("relay", "credentials.json")
 
 
 def _stored_login() -> dict[str, Any]:
-    """Return the JSON object of the file at :func:`saved_login_path`; empty without one."""
+    """Return the JSON object of the file at :func:`saved_login_path`; empty without one.
+
+    A file that cannot be read tells nothing either: one that is cut
+    short, and one nested deeper than JSON is decoded (``RecursionError``).
+    """
     try:
         stored = json.loads(saved_login_path().read_text("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return stored if isinstance(stored, dict) else {}
 
@@ -1115,6 +1118,51 @@ def _https_origin(url: str) -> str | None:
     return f"https://{parsed.netloc}"
 
 
+def browser_login_url(relay: str, address: object) -> str:
+    """Return a one-use browser link for this HTTPS relay, or an empty string.
+
+        Unlike a device prompt, this link opens automatically. Only the relay's
+        own launch route can supply it: the same origin as the relay's address
+        (however that is cased, and with or without the default port) and
+        nothing but a ticket. The relay redirects to the selected provider.
+
+    Args:
+        relay: The configured HTTPS origin, without a trailing slash.
+        address: The link the relay returned for this sign-in.
+    """
+    if not isinstance(address, str):
+        return ""
+    try:
+        relay_origin, link_origin = _origin(relay), _origin(address)
+    except ValueError:  # a host or port that is no address at all
+        return ""
+    if not relay_origin or relay_origin != link_origin or not _BROWSER_LINK.fullmatch(address):
+        return ""
+    return address
+
+
+def _origin(url: str) -> str:
+    """Return the canonical HTTPS origin of *url*; empty when it is none.
+
+    A browser makes no difference between a host name in capitals and in
+    lower case, or between an implicit and a written ``:443``.
+    """
+    parsed = urlsplit(url)
+    port = parsed.port
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or port == 0
+    ):
+        return ""
+    host = parsed.hostname if ":" not in parsed.hostname else f"[{parsed.hostname}]"
+    return f"https://{host}" + (f":{port}" if port is not None and port != 443 else "")
+
+
+_BROWSER_PROMPT = "kiss-relay: browser login: open "
+_BROWSER_LINK = re.compile(r"https://[^\s@/?#\\]+/v1/login/browser\?ticket=[A-Za-z0-9_-]+")
 _LOGIN_PROMPT = re.compile(
     r"kiss-relay: login required: open (\S+) and enter code (\S+)(?: \(or open (\S+)\))?"
 )
@@ -1128,10 +1176,10 @@ _LOGIN_CANCELLED = "The sign-in was cancelled."
 class RelayLogin:
     """One ``kiss-relay login`` that the Settings sheet started.
 
-    The client asks the relay for a login, prints the page and the one-time
-    code its user approves it with, waits for the approval for as long as the
-    relay keeps the login open (:data:`LOGIN_SECONDS`) and saves the
-    credentials in ``$KISS_HOME/relay``.  The page and the code go to the
+    The client asks the relay for a login, prints a link to open in the
+    browser (or a legacy device prompt), waits for the approval for as long
+    as the relay keeps the login open (:data:`LOGIN_SECONDS`) and saves the
+    credentials in ``$KISS_HOME/relay``. The instructions go to the
     sheet that asked and nowhere else, the log included: whoever reads them
     can approve the login with an account of their own and take the name
     (see :func:`login_notice`).  A login that :meth:`cancel` abandoned runs
@@ -1141,10 +1189,12 @@ class RelayLogin:
 
     Attributes:
         request: The provider, the relay's URL and the name the login asks for.
-        prompt: ``url``, ``code`` and ``completeUrl`` of the approval page;
-            empty until the client printed them.
+        prompt: The ``browserUrl`` or the older ``url``, ``code`` and
+            ``completeUrl``. Empty until the client printed the instructions.
         error: Why the login failed; empty while it waits and once it succeeded.
         pending: Whether the login still waits, for its client or for its user.
+        done: What the login calls once it succeeded; it tells the daemon that
+            began the login from another one (:func:`cancel_login`).
     """
 
     def __init__(self, provider: str, relay_url: str, name: str, done: Callable[[], None]) -> None:
@@ -1161,7 +1211,7 @@ class RelayLogin:
         self.prompt: dict[str, str] = {}
         self.error = ""
         self.pending = True
-        self._done = done
+        self.done = done
         self._proc: subprocess.Popen[str] | None = None
         # Held to run the client, to take its page, to stop it and to end the login,
         # which so ends once: abandoned (cancel()), or with what its client came to
@@ -1205,7 +1255,10 @@ class RelayLogin:
             with self._lock:
                 if not self.pending:
                     return _LOGIN_CANCELLED
-                self._proc = _spawn(KISS_RELAY, command, tie=False)
+                # An environment switch, not a new flag: older installed
+                # binaries ignore it and can still start a device login.
+                env = {**os.environ, "KISS_RELAY_BROWSER_LOGIN": "1"}
+                self._proc = _spawn(KISS_RELAY, command, tie=False, env=env)
             threading.Thread(
                 target=self._follow, args=(self._proc,), name="kiss-relay-login", daemon=True
             ).start()
@@ -1217,7 +1270,7 @@ class RelayLogin:
         return ""
 
     def told(self) -> dict[str, str]:
-        """Return the approval page and code, or the ``error``, once the client told either.
+        """Return the browser link, device prompt or ``error`` once the client told it.
 
         However long the client takes to download: its time to tell runs from its
         start (:meth:`_watch`), for a request that joined the login as well.  A
@@ -1284,15 +1337,22 @@ class RelayLogin:
         with proc.stdout:
             while line := _read_client_line(proc.stdout):
                 text = line.strip()
-                match = _LOGIN_PROMPT.fullmatch(text)
-                if match is not None:
+                if text.startswith(_BROWSER_PROMPT):
+                    address = browser_login_url(self.request[1], text.removeprefix(_BROWSER_PROMPT))
+                    if not address:
+                        self.cancel("The tunnel server returned an invalid sign-in link.")
+                        break
+                    prompt = {"browserUrl": address}
+                elif match := _LOGIN_PROMPT.fullmatch(text):
                     url, code, complete = match.groups()
-                    with self._lock:  # a page read after the login ended is nobody's
-                        if self.pending:
-                            self.prompt = {"url": url, "code": code, "completeUrl": complete or ""}
-                            self._told.set()
+                    prompt = {"url": url, "code": code, "completeUrl": complete or ""}
                 else:
                     last = text.removeprefix("kiss-relay: ") or last
+                    continue
+                with self._lock:  # a page read after the login ended is nobody's
+                    if self.pending:
+                        self.prompt = prompt
+                        self._told.set()
         # Outside the lock, which cancel() takes to stop a client that closed its output
         # and stays; unreaped, so that cancel() never signals a group that is gone.
         while not exited_unreaped(proc):
@@ -1306,7 +1366,7 @@ class RelayLogin:
             else:
                 error = _unproven_at_login() or self._save()
             if not error:
-                self._done()
+                self.done()
             self._end(error)
 
     def _save(self) -> str:
@@ -1349,11 +1409,11 @@ def start_login(
 
     Blocks until the client printed the approval page, at most
     :data:`LOGIN_PROMPT_SECONDS` after the download of a client that is not
-    installed yet (:meth:`RelayLogin.start`).  One login at a time: a request
-    for the provider, relay and name of the login that still waits is
-    answered with that login's page, any other one replaces it at once,
-    before its own client is fetched: no request waits for another one's
-    download, and :func:`cancel_login` ends every login that was begun
+    installed yet (:meth:`RelayLogin.start`). One login at a time: identical
+    requests can share a download or device prompt, but a browser link may
+    already have been used, so a new click gets a new one. A different
+    request replaces the login without waiting for its download, and
+    :func:`cancel_login` ends every login that was begun
     before it.  A request begins its login once it has read the settings,
     and begins none for a daemon that is ``stopping`` by then.
 
@@ -1376,8 +1436,8 @@ def start_login(
             outlive the daemon.
 
     Returns:
-        The ``url``, ``code`` and ``completeUrl`` of the approval page, or
-        the ``error`` that kept the login from starting.
+        A ``browserUrl`` to open, the older approval page's ``url``, ``code``
+        and ``completeUrl``, or the ``error`` that kept the login from starting.
     """
     global _login
     in_force, configured_name = _relay_address(load_config())
@@ -1402,6 +1462,7 @@ def start_login(
             replaced is not None
             and replaced.pending
             and replaced.request == (provider, relay_url, name)
+            and "browserUrl" not in replaced.prompt
         ):
             login = replaced
         else:
@@ -1443,7 +1504,7 @@ def _login_refusal(provider: str, relay_url: str, name: str) -> str:
     return ""
 
 
-def cancel_login() -> None:
+def cancel_login(done: Callable[[], None] | None = None) -> None:
     """Abandon and forget the login the Settings sheet started.
 
     For the Cancel of the card that shows its page and code (whichever
@@ -1453,12 +1514,19 @@ def cancel_login() -> None:
     for that download.  A login that :func:`start_login` begins after this
     (a daemon that stops has it begin none) ends by itself when the relay
     closes it.
+
+    Args:
+        done: For a daemon that stops, the ``done`` it gives
+            :func:`start_login`: a login that another daemon of the
+            process began stays, with that daemon.
     """
     global _login
     with _login_lock:
-        login, _login = _login, None
-        if login is not None:
-            login.cancel()
+        login = _login
+        if login is None or done not in (None, login.done):
+            return
+        _login = None
+        login.cancel()
 
 
 def logout() -> None:

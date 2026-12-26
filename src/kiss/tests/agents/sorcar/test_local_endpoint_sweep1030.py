@@ -42,6 +42,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import ServerConnection, serve
 
 from kiss.agents.sorcar import local_endpoint
+from kiss.agents.sorcar.chrome_bridge import _release_server
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.conftest import IS_WINDOWS
 
@@ -64,10 +65,15 @@ def _daemon(ws: ServerConnection) -> None:
 def _serving(
     daemon: Callable[[ServerConnection], None], tmp_path: Path, **options: Any,
 ) -> Iterator[Path]:
-    """Serve *daemon* on loopback; yield its endpoint file, in a directory not there yet."""
-    with serve(daemon, "127.0.0.1", 0, max_size=None, **options) as server:
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
+    """Serve *daemon* on loopback; yield its endpoint file, in a directory not there yet.
+
+    Released like the chrome bridge's servers: shut down, joined, and its
+    wake-up pipe (which websockets never closes) closed.
+    """
+    server = serve(daemon, "127.0.0.1", 0, max_size=None, **options)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    try:
         port = server.socket.getsockname()[1]
         path = tmp_path / "not" / "yet" / "sorcar-local.json"
         local_endpoint.write_endpoint(
@@ -77,7 +83,9 @@ def _serving(
             ),
         )
         yield path
-    server_thread.join(5)
+    finally:
+        _release_server(server, server_thread)
+    assert not server_thread.is_alive(), "the daemon's server thread never exited"
 
 
 @pytest.fixture
@@ -125,16 +133,17 @@ def test_connect_never_dials_the_environments_proxy(
     dialled instead and ``connect`` raised "Cannot connect to the
     sorcar daemon ... start it with `kiss-web`" at a running daemon.
     """
-    with socket.socket() as unused:
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    with socket.socket() as unused:  # bound, not listening: held so no one else takes the port
         unused.bind(("127.0.0.1", 0))
         monkeypatch.setenv(variable, f"http://127.0.0.1:{unused.getsockname()[1]}")
-    for no_proxy in ("no_proxy", "NO_PROXY"):
-        monkeypatch.delenv(no_proxy, raising=False)
-    ws = local_endpoint.connect(endpoint_file, open_timeout=5.0)
-    try:
-        assert ws.recv(timeout=5) == _BIG_FRAME
-    finally:
-        ws.close()
+        ws = local_endpoint.connect(endpoint_file, open_timeout=5.0)
+        try:
+            assert ws.recv(timeout=5) == _BIG_FRAME
+        finally:
+            ws.close()
 
 
 def test_a_stop_during_a_stalled_handshake_frees_the_caller_and_closes_the_late_connection(

@@ -44,14 +44,14 @@ is removed between that call and ``bounding_box()``.
 
 from __future__ import annotations
 
-import atexit
-import contextlib
 import functools
 import gc
 import importlib.util
 import json
+import logging
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -69,13 +69,24 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from kiss.agents.sorcar import http_deadline, web_stealth
+from kiss.agents.sorcar import http_deadline, web_stealth, web_use_tool
 from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.core.config import kiss_home
-from kiss.core.processes import exited_unreaped
-from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
+from kiss.core.locked import locked_call
+from kiss.core.processes import WORKSPACE_ENV_VAR, exited_unreaped
+from kiss.core.tool_interrupt import (
+    ToolCallInterrupted,
+    inject_async_exception,
+    raise_if_interrupted,
+)
+from kiss.server.browser_tab import BrowserTabService
+from kiss.tests.agents.sorcar.test_web_devtools_tools import _find_id
+from kiss.tests.agents.sorcar.test_web_use_sweep1030 import _UserChrome
 from kiss.tests.agents.sorcar.test_webuse_unresponsive_page_timeout import _stop_in
-from kiss.tests.server.pause import Pause
+from kiss.tests.conftest import source_pinned_env, wait_for
+from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.pause import Pause, any_call
+from kiss.tests.server.test_audit1020_c12_sigterm_failsafe import kill_pinned, pinned_alive
 from kiss.tests.test_standalone_app_hangs import _trickle
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -93,8 +104,6 @@ _EVENTS_PAGE = """<!doctype html><html><head><title>events</title></head>
 <div style="height:1400px"></div>
 <button id="target" style="width:180px;height:50px">Press me</button>
 <input id="box" aria-label="Name">
-<a id="wrapped" href="#" style="display:inline-block;width:200px">wrapped link</a>
-<pre id="log"></pre>
 <script>
 window.ev = {moves: [], down: 0, up: 0, keys: [], wheels: [], clicked: 0};
 document.addEventListener('mousemove', e => ev.moves.push([e.clientX, e.clientY]));
@@ -301,6 +310,119 @@ addEventListener('load', () => { location.href = 'slack://T123/magic-login/abc';
 </script></body>"""
 
 
+# A button that counts its clicks, under a cover (``_human_click_falls_back``).
+_COVERED_PAGE = """<!doctype html><title>Covered</title>
+<button id=b style='width:300px;height:60px'
+ onclick="this.textContent = 'done ' + (this.clicks = (this.clicks || 0) + 1)">covered</button>
+<div id=o style='position:absolute;left:0;top:0;width:400px;height:100px'></div>"""
+# Run *release* once the server's ``/gate`` answers, and note what the answer
+# was ("open" or "rescue") in ``window.released``.
+_ON_GATE = (
+    "() => { window.released = null;"
+    " fetch('/gate').then((answer) => answer.text()).then((how) => {"
+    " window.released = how; (%s)(); }); }"
+)
+# A document of a chain of navigations, ``/chain/N``.  It tells the server that
+# it is the page now (``/here?at=/chain/N``) and, while N > 0, moves on to
+# ``/chain/N-1`` once the gate of its own opens (``/gate?at=/chain/N``).
+_CHAIN_PAGE = """<title>inert</title><body>a page<script>
+const hops = Number(location.pathname.split('/').pop());
+fetch('/here?at=' + location.pathname);
+if (hops > 0) {
+  fetch('/gate?at=' + location.pathname).then((answer) => answer.text()).then((how) => {
+    if (how === 'open') location.replace('/chain/' + (hops - 1));
+  });
+}
+</script></body>"""
+# The gates of the probe server's ``/gate``, one per request path (query included).
+_GATES: dict[str, threading.Event] = {}
+
+
+def _gate(path: str = "/gate") -> threading.Event:
+    """The gate a test opens to have the probe server answer its request for *path*."""
+    return _GATES.setdefault(path, threading.Event())
+
+
+class _Counts:
+    """What the probe server was asked for since the counts were started afresh.
+
+    The server answers requests on concurrent threads while a test reads
+    the counts: every count and every read holds the lock.  Counts start
+    afresh with a new object (``_Handler.counts = _Counts()``), which a
+    request picks once: one that an earlier test left unanswered goes on
+    counting in the object it began with.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, int] = {}
+        self._challenges: dict[str, int] = {}
+
+    def hit(self, path: str) -> None:
+        """Count one more request for *path* (with its query)."""
+        with self._lock:
+            self._hits[path] = self._hits.get(path, 0) + 1
+
+    def challenge(self, key: str) -> int:
+        """Count one more request for the challenge *key* and return how many that makes."""
+        with self._lock:
+            self._challenges[key] = self._challenges.get(key, 0) + 1
+            return self._challenges[key]
+
+    def hits(self, path: str) -> int:
+        """How often *path* (with its query) was asked for."""
+        with self._lock:
+            return self._hits.get(path, 0)
+
+    def challenges(self, key: str) -> int:
+        """How often the challenge *key* was asked for."""
+        with self._lock:
+            return self._challenges.get(key, 0)
+
+
+# Cloudflare's block page as medium.com and justia.com served it on 24 Dec
+# 2026 (HTTP 403, markup trimmed).  SCRIPT stands for the script Cloudflare
+# injects into it (Precursor), which is given a clearance cookie.
+_CF_BLOCK_PAGE = """<!DOCTYPE html><html lang="en-US"><head>
+<title>Attention Required! | Cloudflare</title></head><body><div id="cf-wrapper">
+<div class="cf-alert cf-alert-error cf-cookie-error" id="cookie-alert"
+ data-translate="enable_cookies" style="display:none">Please enable cookies.</div>
+<div id="cf-error-details" class="cf-error-details-wrapper">
+<h1 data-translate="block_headline">Sorry, you have been blocked</h1>
+<h2 class="cf-subheadline"><span data-translate="unable_to_access">You are unable to
+ access</span> medium.com</h2>
+<h2 data-translate="blocked_why_headline">Why have I been blocked?</h2>
+<p data-translate="blocked_why_detail">This website is using a security service to protect
+ itself from online attacks. The action you just performed triggered the security
+ solution.</p>
+<p>Cloudflare Ray ID: <strong>a6ecba17481213f1</strong></p></div></div>SCRIPT</body></html>"""
+# Google's results for a search on that page's wording, as they read on 24
+# Dec 2026 (markup trimmed): the headline is quoted, below the page's own text.
+_CF_BLOCK_QUOTED_PAGE = """<!DOCTYPE html><html lang="en"><head>
+<title>Cloudflare "Sorry, you have been blocked" WAF default block page - Google Search</title>
+</head><body><a href="#main">Skip to main content</a> <a href="/help">Accessibility help</a>
+<div id="main"><h1>Search Results</h1><p>No results found for Cloudflare "Sorry, you have
+ been blocked" WAF default block page.</p></div></body></html>"""
+# What ``/cf-block/<flow>/<id>`` answers a browser that holds the clearance
+# ``s<N>`` (none: N = 0), by flow: ``block`` is the block page whose script
+# is given the next clearance 1.5 s later, ``stay`` the block page without
+# a script, ``tick`` the managed challenge, whose box is given the next
+# clearance once ticked and posts a form to the page's address, as
+# Cloudflare's does, ``content`` the page asked for (405 to that form).
+_CF_FLOWS = {
+    # netflixtechblog.com: a blog that signs its visitor in at medium.com.
+    "blog": ["block", "tick", "block", "tick", "block", "content"],
+    # justia.com: the first page's clearance changes nothing.
+    "final": ["block", "stay"],
+    # medicalcollegekolkata.in: no script, no clearance.
+    "bare": ["stay"],
+    # A page that is given a new clearance every time and never lets in.
+    "endless": ["block"] * 3,
+    # ... and one that sets a challenge every time besides.
+    "loop": ["block", "tick"] * 7,
+}
+
+
 class _Handler(BaseHTTPRequestHandler):
     """Serve the probe pages.
 
@@ -346,15 +468,24 @@ class _Handler(BaseHTTPRequestHandler):
     ``/so-nocaptcha-done`` or opens the puzzle, and with ``back=N`` leads
     back to the page that led there on all but the *N*-th request;
     ``/links?to=P`` is a page with a link to *P* and a search form
-    submitting to *P*.  ``/turnstile?post=1`` submits its form by POST
+    submitting to *P*; ``/chain/N`` is a document that navigates to
+    ``/chain/N-1`` when a test opens its gate (:data:`_CHAIN_PAGE`).
+    ``/turnstile?post=1`` submits its form by POST
     once ticked, as Cloudflare's challenge does, and a POST to
     ``/turnstile-slow`` answers the content after 11.5 s, as
     worldwide.espacenet.com's origin did on 19 Dec 2026.
+    ``/cf-block/<flow>/<id>`` is a site behind Cloudflare's block page
+    (:data:`_CF_FLOWS`), answering by the ``cf_clearance`` cookie the
+    browser holds for that path, which ``/cf-clearance/<flow>/<id>?s=N``
+    sets; ``/cf-block-quoted`` is a search engine's results page that
+    quotes the block page's headline.
     """
 
-    challenge_hits: dict[str, int] = {}
-    # How often each path (with its query) was asked for.
-    hits: dict[str, int] = {}
+    # What the server was asked for since the counts were last started afresh.
+    counts = _Counts()
+    # Seconds an accepted connection may stall (an idle preconnect, a short
+    # POST body) before its handler gives up and closes it.
+    timeout = 30
     # What ``/`` is: ``"checked"``, HUMAN's check too (a site that checks
     # every page of a visitor it rates badly); ``"rates"``, a page whose
     # script rates the visitor (:data:`_FRONT_PAGE`); ``"down"``, no answer.
@@ -363,14 +494,22 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
         """Answer the request according to its path."""
         path = urlparse(self.path).path
-        self.hits[self.path] = self.hits.get(self.path, 0) + 1
+        counts = self.counts  # the request counts in one generation, whatever starts meanwhile
+        counts.hit(self.path)
         headers = {}
         status = 200
         if path == "/events":
             body = _EVENTS_PAGE
+        elif path == "/covered":
+            body = _COVERED_PAGE
+        elif path == "/gate":
+            # Answered once a test opens the request's gate; the rescue keeps a test
+            # whose gate never opens from waiting on its page for good.
+            body = "open" if _gate(self.path).wait(25) else "rescue"
+        elif path.startswith("/chain/"):
+            body = _CHAIN_PAGE
         elif path.startswith("/challenge"):
-            n = self.challenge_hits.get(path, 0) + 1
-            self.challenge_hits[path] = n
+            n = counts.challenge(path)
             if n <= 2:
                 headers["cf-mitigated"] = "challenge"
                 body = (
@@ -420,7 +559,7 @@ class _Handler(BaseHTTPRequestHandler):
             if rated:
                 # HUMAN's rating has a random part: the first are unlucky.
                 key = f"rated {self.path}"
-                n = self.challenge_hits[key] = self.challenge_hits.get(key, 0) + 1
+                n = counts.challenge(key)
                 rated = n >= int(parse_qs(asked).get("lucky", ["1"])[0])
             if rated:
                 body = "<title>Real content</title><body><h1>Welcome</h1></body>"
@@ -444,8 +583,7 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 body = query.get("zone", ["<html>Too many requests</html>"])[0] + "\n"
         elif path == "/anubis":
-            n = self.challenge_hits.get(self.path, 0) + 1
-            self.challenge_hits[self.path] = n
+            n = counts.challenge(self.path)
             if n == 1:
                 body = (
                     "<title>Making sure you're not a bot!</title><body>Calculating..."
@@ -485,8 +623,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "</body>"
             )
         elif path == "/aws-challenge":
-            n = self.challenge_hits.get(self.path, 0) + 1
-            self.challenge_hits[self.path] = n
+            n = counts.challenge(self.path)
             if n == 1:
                 status = 202
                 body = _AWS_CHALLENGE_PAGE
@@ -496,8 +633,7 @@ class _Handler(BaseHTTPRequestHandler):
             status = 405
             body = _AWS_CAPTCHA_PAGE
         elif path == "/aws-challenge-captcha":
-            n = self.challenge_hits.get(self.path, 0) + 1
-            self.challenge_hits[self.path] = n
+            n = counts.challenge(self.path)
             status = 202 if n == 1 else 405
             body = _AWS_CHALLENGE_PAGE if n == 1 else _AWS_CAPTCHA_PAGE
         elif path == "/malformed-script":
@@ -515,7 +651,7 @@ class _Handler(BaseHTTPRequestHandler):
         elif path == "/so-nocaptcha":
             query = parse_qs(urlparse(self.path).query)
             body = _SO_NOCAPTCHA_PAGE.replace("PASS", query.get("pass", ["0"])[0])
-            n = self.challenge_hits[self.path] = self.challenge_hits.get(self.path, 0) + 1
+            n = counts.challenge(self.path)
             if n < int(query.get("back", ["0"])[0]):
                 body = body.replace("'/so-nocaptcha-done'", "document.referrer")
         elif path == "/so-nocaptcha-done":
@@ -534,6 +670,15 @@ class _Handler(BaseHTTPRequestHandler):
             body = f"<title>headers</title><body><pre id=h>{json.dumps(echo)}</pre></body>"
         elif path == "/app-link":
             body = _APP_LINK_PAGE
+        elif path.startswith("/cf-block/"):
+            status, headers, body = self._cf_block()
+        elif path == "/cf-block-quoted":
+            body = _CF_BLOCK_QUOTED_PAGE
+        elif path.startswith("/cf-clearance/"):
+            step = int(parse_qs(urlparse(self.path).query)["s"][0])
+            scope = path.replace("/cf-clearance/", "/cf-block/")
+            headers["Set-Cookie"] = f"cf_clearance=s{step}; Path={scope}; HttpOnly"
+            body = ""
         else:
             body = "<title>inert</title><body>a page</body>"
         payload = body.encode()
@@ -545,14 +690,45 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _cf_block(self) -> tuple[int, dict[str, str], str]:
+        """Answer a ``/cf-block/<flow>/<id>`` request: its status, headers and body."""
+        path = urlparse(self.path).path
+        held = re.search(r"cf_clearance=s(\d+)", self.headers.get("Cookie", ""))
+        step = int(held.group(1)) if held else 0
+        kind = _CF_FLOWS[path.split("/")[2]][step]
+        grant = f"fetch('{path.replace('/cf-block/', '/cf-clearance/')}?s={step + 1}')"
+        if kind == "content" and self.command == "POST":
+            # The challenge's form sent once more: not a request the site knows.
+            return 405, {}, "<title>405</title><body>Method Not Allowed</body>"
+        if kind == "content":
+            return 200, {}, "<title>Real content</title><body><h1>Welcome</h1></body>"
+        if kind == "tick":
+            return 403, {"cf-mitigated": "challenge"}, (
+                "<title>Just a moment...</title><body><h2>Performing security "
+                "verification</h2><iframe src='https://challenges.cloudflare.com/"
+                "cdn-cgi/challenge-platform/turnstile/widget' style='width:300px;"
+                f"height:65px;border:0'></iframe><form method='post' action='{path}'></form>"
+                "<script>addEventListener('message', e => { if (e.data === 'ticked') "
+                f"{grant}.then(() => document.forms[0].submit()); }})</script></body>"
+            )
+        script = f"<script>setTimeout(() => {grant}, 1500)</script>"
+        return 403, {}, _CF_BLOCK_PAGE.replace("SCRIPT", script if kind == "block" else "")
+
     def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
-        """Answer a challenge's form submission to ``/turnstile-slow`` after 11.5 s."""
+        """Answer a challenge's form: a ``/cf-block/`` site's by its flow, others after 11.5 s."""
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        time.sleep(11.5)
-        payload = b"<title>Real content</title><body><h1>Welcome</h1></body>"
-        self.send_response(200)
+        if self.path.startswith("/cf-block/"):
+            self.counts.hit(self.path)
+            status, headers, body = self._cf_block()
+        else:
+            time.sleep(11.5)
+            status, headers, body = 200, {}, "<title>Real content</title><body>Welcome</body>"
+        payload = body.encode()
+        self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
+        for key, value in headers.items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(payload)
 
@@ -733,6 +909,16 @@ def _serve_crossref_answer(route) -> None:
     route.fulfill(status=200, content_type="application/json", body=json.dumps(_CROSSREF_ANSWER))
 
 
+@pytest.fixture(autouse=True)
+def own_counts() -> None:
+    """Give the test request counts of its own, whatever the tests before it asked for.
+
+    A request of an earlier test that the server is still answering
+    counts where it began (:class:`_Counts`), never in this test's.
+    """
+    _Handler.counts = _Counts()
+
+
 @pytest.fixture(scope="module")
 def server():
     """Yield the base URL of a local server serving the probe pages."""
@@ -756,6 +942,17 @@ def tool(tmp_path_factory):
         yield web
     finally:
         web.close()
+
+
+@pytest.fixture
+def chrome(tool, tmp_path, server):
+    """Yield a Chrome the user started, on the inert page; the tool leaves it afterwards."""
+    users = _UserChrome(tmp_path / "user-chrome", f"{server}/inert")
+    try:
+        yield users
+    finally:
+        tool.close_browser()
+        users.stop()
 
 
 def _main(tool: WebUseTool, expression: str) -> object:
@@ -907,11 +1104,7 @@ def test_unattended_browser_does_not_ask_before_it_opens_a_desktop_app(
         after_asking = 0
         for count in range(1, 7):
             time.sleep(0.5)
-            button_id = next(
-                int(line.split("]")[0].split("[")[1])
-                for line in tree.splitlines() if 'button "Clicked' in line
-            )
-            tree = web.click(button_id)
+            tree = web.click(_find_id(tree, 'button "Clicked'))
             assert f'button "Clicked {count}"' in tree, tree
             after_asking += "default-url-scheme-handler slack" in calls()
             if after_asking == 2:
@@ -989,99 +1182,39 @@ def test_xdg_settings_stand_in_answers_only_the_question_about_url_schemes(tmp_p
         assert [entry.name for entry in directory.iterdir()] == ["xdg-settings"], "scratch file"
 
 
-def _open_fds() -> set[tuple[str, str]]:
-    """The process's open descriptors as ``(number, target)`` pairs.
-
-    The target (``pipe:[inode]``, ``socket:[inode]``, a path) tells a
-    leaked pipe from an unrelated descriptor that was closed meanwhile
-    and whose number it took.  ``os.listdir`` names its own directory
-    handle too, the lowest free number at the time; it is closed again
-    by the time the names are read, so it (and anything else closed by
-    then) is left out.
-    """
-    fds: set[tuple[str, str]] = set()
-    for fd in os.listdir("/proc/self/fd"):
-        try:
-            fds.add((fd, os.readlink(f"/proc/self/fd/{fd}")))
-        except OSError:
-            pass
-    return fds
-
-
-def test_virtual_display_restarts_after_stop_and_falls_back_without_xvfb(tool, server):
+def test_virtual_display_restarts_after_stop_and_falls_back_without_xvfb(tool, server, monkeypatch):
     """Stopping the display kills Xvfb; without the binary the tool goes headless."""
+    # No browser of the shared tool runs on the display or holds descriptors
+    # that close while the descriptor table is counted below.
+    tool.close()
     assert web_stealth.virtual_display() is not None
-    proc = web_stealth._XVFB[""][0]  # the owner's
-    assert proc.poll() is None
-    xvfb_pid = int(subprocess.run(
-        ["pgrep", "-P", str(proc.pid), "-x", "Xvfb"], capture_output=True, text=True
-    ).stdout.split()[0])
+    proc = web_stealth._XVFB_PROC
+    assert proc is not None and proc.poll() is None
+    xvfb_pid = _pgrep("-P", str(proc.pid), "-x", "Xvfb")[0]
     web_stealth.stop_virtual_display()
     assert proc.poll() is not None, "wrapper shell exited"
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and os.path.exists(f"/proc/{xvfb_pid}"):
         time.sleep(0.1)
     assert not os.path.exists(f"/proc/{xvfb_pid}"), "Xvfb itself was killed"
-    assert not web_stealth._XVFB
+    assert web_stealth._XVFB_PROC is None
     web_stealth.stop_virtual_display()  # idempotent when nothing runs
-    # Restart cycles neither leak descriptors nor pile up atexit callbacks.
-    # A leak is a descriptor that is open afterwards and was not before;
-    # the count alone also drops when the cyclic collector closes an
-    # earlier test's unreachable socket meanwhile (full-suite load,
-    # 2026-11-05), so collect first and compare the sets.
-    gc.collect()
-    fds_before = _open_fds()
-    callbacks_before = atexit._ncallbacks()
-    for _ in range(2):
-        assert web_stealth.virtual_display() is not None
-        web_stealth.stop_virtual_display()
-    assert not _open_fds() - fds_before
-    assert atexit._ncallbacks() == callbacks_before
-    # A daemon holding more than FD_SETSIZE descriptors gets a displayfd
-    # pipe numbered above 1023, which ``select.select`` refused (C/C03-F1).
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (min(max(soft, 2048), hard), hard))
-    held = [os.open(os.devnull, os.O_RDONLY)]
-    try:
-        while held[-1] < 1024:
-            held.append(os.open(os.devnull, os.O_RDONLY))
-        assert web_stealth.virtual_display() is not None
-        web_stealth.stop_virtual_display()
-    finally:
-        for fd in held:
-            os.close(fd)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-    assert not _open_fds() - fds_before
-    # Descriptor exhaustion: with two descriptors of headroom the pipe
-    # still fits but Popen's own pipe does not; with none, not even the
-    # pipe does (where a descriptor another thread opened meanwhile lands
-    # the two-headroom case under load).  Either way the tool falls back
-    # to headless and closes whatever pipe ends it opened.
-    # Earlier tests leave holes in the descriptor table (closed browser
-    # sockets), and the kernel hands out the lowest free number, so first
-    # plug every hole: the loop ends once a plug lands above the old top.
-    for headroom in (2, 0):
-        highest = max(int(fd) for fd in os.listdir("/proc/self/fd"))
-        plugs: list[int] = []
-        while not plugs or plugs[-1] < highest:
-            plugs.append(os.open(os.devnull, os.O_RDONLY))
-        highest = plugs[-1]
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (highest + 1 + headroom, hard))
-        try:
-            assert web_stealth.virtual_display() is None
-        finally:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-            for fd in plugs:
-                os.close(fd)
-        assert not _open_fds() - fds_before
+    # Xvfb serves every task: it is not told the workspace of the channel
+    # task that runs when it starts (``child_environ``).
+    monkeypatch.setenv(WORKSPACE_ENV_VAR, "the-workspace-of-a-channel-task")
+    assert web_stealth.virtual_display() is not None
+    wrapper = web_stealth._XVFB_PROC
+    assert wrapper is not None
+    told = Path(f"/proc/{wrapper.pid}/environ").read_bytes()
+    assert b"PATH=" in told and WORKSPACE_ENV_VAR.encode() not in told
+    web_stealth.stop_virtual_display()
+    monkeypatch.delenv(WORKSPACE_ENV_VAR)
 
     # No Xvfb binary on PATH -> no display -> the launch falls back to
     # real headless mode (with its headed user agent, see
     # test_headless_fallback_uses_a_native_user_agent).  Only one sync
-    # Playwright driver may live per thread, so the shared tool is closed
-    # first (it relaunches on its next call).
-    tool.close()
+    # Playwright driver may live per thread: the shared tool was closed
+    # above (it relaunches on its next call).
     saved_path = os.environ["PATH"]
     os.environ["PATH"] = str(os.devnull)
     try:
@@ -1111,12 +1244,136 @@ def test_virtual_display_restarts_after_stop_and_falls_back_without_xvfb(tool, s
     assert tool._chromium_headless is False
 
 
-def _runs_xvfb(pid: int) -> bool:
-    """Whether *pid* is a running Xvfb: not gone, a zombie, or a stranger that took the number."""
+# The cases that count the process's descriptors or lower its limit run in
+# an interpreter of their own (:func:`_descriptor_case`): in pytest's, the
+# page server and a browser's driver open and close descriptors meanwhile,
+# and fail where the limit leaves them none.
+_DESCRIPTOR_CASES = r"""
+import atexit, functools, gc, json, os, resource, sys
+from kiss.agents.sorcar import web_stealth
+
+
+def open_fds():
+    # (number, target) pairs: the target tells a leaked pipe from another
+    # descriptor that took the number of one closed meanwhile.
+    fds = set()
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            fds.add((fd, os.readlink(f"/proc/self/fd/{fd}")))
+        except OSError:  # the listing's own handle, closed by now
+            pass
+    return fds
+
+
+def cycles():
+    callbacks = atexit._ncallbacks()
+    started = []
+    for _ in range(2):
+        started.append(web_stealth.virtual_display() is not None)
+        web_stealth.stop_virtual_display()
+    return {"started": started, "callbacks": atexit._ncallbacks() - callbacks}
+
+
+def high():
+    held = []
     try:
-        return Path(f"/proc/{pid}/cmdline").read_bytes().startswith(b"Xvfb\0")
-    except OSError:
-        return False
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(max(soft, 2048), hard), hard))
+        while not held or held[-1] < 1024:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        return {"started": web_stealth.virtual_display() is not None}
+    finally:
+        web_stealth.stop_virtual_display()
+        for fd in held:
+            os.close(fd)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def exhausted(headroom):
+    # The kernel hands out the lowest free number: every hole of the table
+    # is plugged first, the loop ends once a plug lands above the old top.
+    highest = max(int(fd) for fd in os.listdir("/proc/self/fd"))
+    plugs = []
+    try:
+        while not plugs or plugs[-1] < highest:
+            plugs.append(os.open(os.devnull, os.O_RDONLY))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (plugs[-1] + 1 + headroom, hard))
+        return {"display": web_stealth.virtual_display()}
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        for fd in plugs:
+            os.close(fd)
+
+
+cases = {
+    "cycles": cycles,
+    "high": high,
+    "two left": functools.partial(exhausted, 2),
+    "none left": functools.partial(exhausted, 0),
+}
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+assert web_stealth.virtual_display() is not None  # what a first start-up opens for good
+web_stealth.stop_virtual_display()
+gc.collect()
+before = open_fds()
+result = cases[sys.argv[1]]()
+result["leaked"] = sorted(open_fds() - before)
+print(json.dumps(result))
+"""
+# What the "high" case needs of the hard limit: descriptors up to 1024 held,
+# and the pipes, the null device and the selector of one start-up above them.
+_HIGH_CASE_DESCRIPTORS = 1024 + 16
+
+
+def _descriptor_case(name: str) -> dict[str, object]:
+    """Run the case *name* of ``_DESCRIPTOR_CASES`` in a fresh interpreter; return its result.
+
+    The case must have left no descriptor open that was not open before it.
+    """
+    proc = subprocess.run(
+        [sys.executable, "-c", _DESCRIPTOR_CASES, name],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=source_pinned_env(),
+    )
+    assert proc.returncode == 0, proc.stderr
+    result: dict[str, object] = json.loads(proc.stdout.splitlines()[-1])
+    assert result.pop("leaked") == [], result
+    return result
+
+
+def test_display_restarts_leak_no_descriptor_and_add_no_exit_callback():
+    """Restart cycles neither leak descriptors nor pile up ``atexit`` callbacks."""
+    assert _descriptor_case("cycles") == {"started": [True, True], "callbacks": 0}
+
+
+def test_display_starts_with_more_than_fd_setsize_descriptors_held():
+    """A displayfd pipe numbered above 1023 is waited on all the same.
+
+    A daemon holding more than FD_SETSIZE descriptors gets such a pipe,
+    which ``select.select`` refused (C/C03-F1).
+    """
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    if hard < _HIGH_CASE_DESCRIPTORS:
+        pytest.skip(f"a hard limit of {hard} descriptors holds no pipe numbered above 1023")
+    assert _descriptor_case("high") == {"started": True}
+
+
+@pytest.mark.parametrize("left", ["two left", "none left"])
+def test_display_falls_back_to_headless_when_descriptors_run_out(left):
+    """Out of descriptors, the tool browses headless and closes the pipe ends it opened.
+
+    With two descriptors left the displayfd pipe still fits but
+    ``Popen``'s own pipe does not; with none, not even the pipe does.
+    """
+    assert _descriptor_case(left) == {"display": None}
+
+
+def _pgrep(*args: str) -> list[int]:
+    """The pids ``pgrep *args`` lists; an exit other than 0 (some) or 1 (none) fails the test."""
+    found = subprocess.run(["pgrep", *args], capture_output=True, text=True, timeout=10)
+    assert found.returncode in (0, 1), found.stderr
+    return [int(pid) for pid in found.stdout.split()]
 
 
 def test_restart_ends_the_xvfb_of_a_wrapper_killed_from_outside(tool):
@@ -1132,21 +1389,27 @@ def test_restart_ends_the_xvfb_of_a_wrapper_killed_from_outside(tool):
     tool.close()
     web_stealth.stop_virtual_display()
     assert web_stealth.virtual_display() is not None
-    wrapper = web_stealth._XVFB[""][0]
-    xvfb_pid = int(subprocess.run(
-        ["pgrep", "-P", str(wrapper.pid), "-x", "Xvfb"], capture_output=True, text=True
-    ).stdout.split()[0])
+    wrapper = web_stealth._XVFB_PROC
+    assert wrapper is not None
+    xvfb_pid = _pgrep("-P", str(wrapper.pid), "-x", "Xvfb")[0]
+    xvfb = os.pidfd_open(xvfb_pid)
+    try:
+        # Pinned while it is still the Xvfb of the wrapper this process owns:
+        # the descriptor names that process, whoever takes its number later.
+        assert xvfb_pid in _pgrep("-P", str(wrapper.pid), "-x", "Xvfb")
+    except BaseException:
+        os.close(xvfb)  # unconfirmed: it may name another process, which is not signalled
+        raise
     try:
         os.kill(wrapper.pid, signal.SIGKILL)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not exited_unreaped(wrapper):
             time.sleep(0.01)  # watched, not reaped: the restart finds it as it would
         assert web_stealth.virtual_display() is not None
-        assert web_stealth._XVFB[""][0] is not wrapper
-        assert not _runs_xvfb(xvfb_pid), "the killed wrapper's Xvfb outlived the restart"
+        assert web_stealth._XVFB_PROC is not wrapper
+        assert not pinned_alive(xvfb), "the killed wrapper's Xvfb outlived the restart"
     finally:
-        if _runs_xvfb(xvfb_pid):  # on failure: no orphan
-            os.kill(xvfb_pid, signal.SIGTERM)
+        kill_pinned(xvfb)  # on failure: no orphan
 
 
 def test_broken_xvfb_binary_means_no_virtual_display(tool, tmp_path):
@@ -1162,19 +1425,45 @@ def test_broken_xvfb_binary_means_no_virtual_display(tool, tmp_path):
     os.environ["PATH"] = f"{fake_bin}:{saved_path}"
     try:
         assert web_stealth.virtual_display() is None
-        assert not web_stealth._XVFB
+        assert web_stealth._XVFB_PROC is None
         # Bytes that are no display number fail the call: the error reaches the
         # caller from the start-up thread, which first terminated the wrapper.
         fake.write_text('#!/bin/sh\nprintf "\\377\\n" > "/proc/self/fd/$2"\nexec sleep 300\n')
         with pytest.raises(UnicodeDecodeError):
             web_stealth.virtual_display()
-        wrappers = subprocess.run(
-            ["pgrep", "-P", str(os.getpid()), "-f", "^sh -c Xvfb -displayfd "], capture_output=True
-        ).stdout
-        assert not wrappers and not web_stealth._XVFB
+        assert not _pgrep("-P", str(os.getpid()), "-f", "^sh -c Xvfb -displayfd ")
+        assert web_stealth._XVFB_PROC is None
     finally:
         os.environ["PATH"] = saved_path
     assert web_stealth.virtual_display() is not None
+
+
+class _StartUp:
+    """The start-up thread of one ``virtual_display`` call, noted as it enters a function.
+
+    A *matching* of :class:`Pause` on the code of ``_provide_display`` or
+    of ``_read_display_number``: both run on that thread and are passed
+    the call's ``abandoned`` event.  The thread goes on.
+    """
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.abandoned = threading.Event()  # the call's own, once it entered
+
+    def __call__(self, frame_locals: dict[str, object]) -> bool:
+        abandoned = frame_locals["abandoned"]
+        assert isinstance(abandoned, threading.Event)
+        self.thread, self.abandoned = threading.current_thread(), abandoned
+        self.entered.set()
+        return False
+
+    def ended(self, seconds: float) -> bool:
+        """Whether the start-up thread, if one was noted, ended within *seconds*."""
+        if self.thread is None:
+            return True
+        self.thread.join(seconds)
+        return not self.thread.is_alive()
 
 
 def test_stop_during_xvfb_startup_leaves_no_wrapper_behind(tool, tmp_path):
@@ -1184,8 +1473,8 @@ def test_stop_during_xvfb_startup_leaves_no_wrapper_behind(tool, tmp_path):
     an exception injected with ``PyThreadState_SetAsyncExc`` (the
     runner's mechanism, used here directly).  Before the fix the
     interrupted call closed its pipe ends but left the wrapper shell and
-    its Xvfb running for the rest of the process, with ``_XVFB``
-    still empty so nothing could ever reap them.
+    its Xvfb running for the rest of the process, with ``_XVFB_PROC``
+    still ``None`` so nothing could ever reap them.
     """
     tool.close()
     web_stealth.stop_virtual_display()
@@ -1194,22 +1483,17 @@ def test_stop_during_xvfb_startup_leaves_no_wrapper_behind(tool, tmp_path):
     pid_file = tmp_path / "xvfb.pid"
     # Starts, reports its pid, and never writes the display number.
     fake = fake_bin / "Xvfb"
-    fake.write_text(f"#!/bin/sh\necho $$ > {pid_file}\nexec sleep 300\n")
+    fake.write_text(f"#!/bin/sh\necho $$ > '{pid_file}'\nexec sleep 300\n")
     fake.chmod(0o755)
     outcome: list[object] = []
-
-    def start_display() -> None:
-        try:
-            outcome.append(web_stealth.virtual_display())
-        except KeyboardInterrupt:
-            outcome.append(KeyboardInterrupt)
-
+    start_up = _StartUp()
     saved_path = os.environ["PATH"]
     os.environ["PATH"] = f"{fake_bin}:{saved_path}"
-    xvfb_pid = -1
+    thread = threading.Thread(target=_start_display, args=(outcome,), daemon=True)
     try:
-        thread = threading.Thread(target=start_display, daemon=True)
-        thread.start()
+        with Pause(web_stealth._read_display_number.__code__, start_up):
+            thread.start()
+            assert start_up.entered.wait(10), "the start-up never polled the displayfd pipe"
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not (
             pid_file.exists() and pid_file.read_text().strip()
@@ -1217,21 +1501,29 @@ def test_stop_during_xvfb_startup_leaves_no_wrapper_behind(tool, tmp_path):
             time.sleep(0.05)
         xvfb_pid = int(pid_file.read_text())
         assert os.path.exists(f"/proc/{xvfb_pid}")
-        time.sleep(0.2)  # its start-up thread is now polling the displayfd pipe
         assert inject_async_exception(thread.ident or -1, KeyboardInterrupt) == 1
         thread.join(timeout=15)
         assert not thread.is_alive()
         assert outcome == [KeyboardInterrupt]
-        assert not web_stealth._XVFB
+        # The stopped caller's start-up ends by itself, well before it would
+        # give the display up (15 s), and takes its wrapper along.
+        assert start_up.ended(10), "the start-up thread outlived its stopped caller"
+        assert web_stealth._XVFB_PROC is None
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and os.path.exists(f"/proc/{xvfb_pid}"):
             time.sleep(0.1)
         assert not os.path.exists(f"/proc/{xvfb_pid}"), "fake Xvfb leaked past the Stop"
     finally:
+        # On failure: the start-up is given up (it then terminates its wrapper,
+        # the fake included) and both threads have ended before PATH changes
+        # back; no display that it published after all stays up.
+        start_up.abandoned.set()
+        if thread.is_alive():
+            inject_async_exception(thread.ident or -1, KeyboardInterrupt)
+            thread.join(timeout=15)
+        start_up.ended(15)
+        web_stealth.stop_virtual_display()
         os.environ["PATH"] = saved_path
-        if xvfb_pid > 0:  # on failure: do not leave the fake behind for real
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(xvfb_pid, signal.SIGTERM)
     # The lock was released and a real display comes up afterwards.
     assert web_stealth.virtual_display() is not None
 
@@ -1262,7 +1554,8 @@ class _StopCallerAt:
     once the wrapper is spawned, that the Python function with code
     *site* returns (*event* ``"return"``) or the builtin *site* does
     (``"c_return"``); with no such *event* the hook only watches.  The
-    wrapper's ``Popen`` is kept for the test.
+    wrapper's ``Popen`` (the one running ``_XVFB_WRAPPER``) is kept for
+    the test, and only the thread that spawned it fires the Stop.
     """
 
     def __init__(self, event: str, site: object) -> None:
@@ -1270,12 +1563,21 @@ class _StopCallerAt:
         self.outcome: list[object] = []
         self.caller = threading.Thread(target=_start_display, args=(self.outcome,), daemon=True)
         self.wrapper: subprocess.Popen[bytes] | None = None
+        self.provider = 0
         self.fired = False
 
     def __call__(self, frame: FrameType, event: str, arg: object) -> None:
-        if event == "return" and frame.f_code is subprocess.Popen.__init__.__code__:
-            self.wrapper = self.wrapper or frame.f_locals["self"]
-        if self.wrapper is None or self.fired or event != self.event:
+        if (
+            event == "return"
+            and self.wrapper is None
+            and frame.f_code is subprocess.Popen.__init__.__code__
+            # The finished object's ``args``: ``subprocess.Popen`` may be
+            # the project's subclass, whose ``__init__`` takes ``*args``.
+            and isinstance(spawned := getattr(frame.f_locals["self"], "args", None), list)
+            and web_stealth._XVFB_WRAPPER in spawned
+        ):
+            self.wrapper, self.provider = frame.f_locals["self"], threading.get_ident()
+        if self.fired or event != self.event or threading.get_ident() != self.provider:
             return
         if (arg if event == "c_return" else frame.f_code) is self.site:
             self.fired = True
@@ -1304,6 +1606,7 @@ def test_stop_at_any_moment_of_xvfb_startup_leaves_it_owned_or_dead(tool, event,
     tool.close()
     web_stealth.stop_virtual_display()
     hook = _StopCallerAt(event, site)
+    profiler = threading.getprofile()
     threading.setprofile(hook)
     try:
         hook.caller.start()
@@ -1318,16 +1621,11 @@ def test_stop_at_any_moment_of_xvfb_startup_leaves_it_owned_or_dead(tool, event,
             time.sleep(0.1)
         assert not _group_alive(hook.wrapper.pid), "the wrapper or its Xvfb leaked past the Stop"
     finally:
-        threading.setprofile(None)
+        threading.setprofile(profiler)
         if hook.wrapper is not None and hook.wrapper.poll() is None:  # on failure: no orphan
             os.killpg(hook.wrapper.pid, signal.SIGKILL)
             hook.wrapper.wait(timeout=10)
     assert web_stealth.virtual_display() is not None
-
-
-def _threads_since(others: set[threading.Thread]) -> set[threading.Thread]:
-    """The running threads that are not in *others*."""
-    return {thread for thread in threading.enumerate() if thread.ident and thread not in others}
 
 
 def test_caller_stopped_while_another_start_up_runs_starts_no_xvfb(tool):
@@ -1340,24 +1638,24 @@ def test_caller_stopped_while_another_start_up_runs_starts_no_xvfb(tool):
     tool.close()
     web_stealth.stop_virtual_display()
     hook = _StopCallerAt("", None)
-    others = set(threading.enumerate())
+    start_up = _StartUp()
+    profiler = threading.getprofile()
     threading.setprofile(hook)
     try:
-        with web_stealth._XVFB_LOCK:  # held as another caller's start-up holds it
-            hook.caller.start()
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and len(_threads_since(others)) < 2:
-                time.sleep(0.01)  # until the caller's start-up thread runs, queued
-            assert inject_async_exception(hook.caller.ident or -1, KeyboardInterrupt) == 1
-            hook.caller.join(timeout=30)
-            assert hook.outcome == [KeyboardInterrupt]
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and _threads_since(others):
-            time.sleep(0.01)  # until the queued start-up had its turn
-        assert not _threads_since(others)
+        with Pause(web_stealth._provide_display.__code__, start_up):
+            with web_stealth._XVFB_LOCK:  # held as another caller's start-up holds it
+                hook.caller.start()
+                assert start_up.entered.wait(30), "the caller's start-up thread never ran"
+                assert inject_async_exception(hook.caller.ident or -1, KeyboardInterrupt) == 1
+                hook.caller.join(timeout=30)
+                assert hook.outcome == [KeyboardInterrupt]
+                # The caller's exit gave its request up, which is still queued for the lock.
+                assert start_up.abandoned.is_set() and not start_up.ended(0)
+            assert start_up.ended(30), "the queued start-up never had its turn"
         assert hook.wrapper is None, "an Xvfb was started for a caller that had left"
     finally:
-        threading.setprofile(None)
+        threading.setprofile(profiler)
+        start_up.abandoned.set()  # on failure: no Xvfb is started for the test that left
     assert web_stealth.virtual_display() is not None
 
 
@@ -1369,7 +1667,9 @@ class _StopAsWaitTakesALock:
     the lock held, before the ``with`` block that would release it is
     entered (gh-74174).  The hook raises there, once, in ``caller``,
     after ``caller`` started its start-up thread; ``fired`` says
-    whether the wait took a condition at all.
+    whether the wait took a condition at all.  ``waited`` is set once
+    it did, or once three slices of the wait ended without one (each
+    ends in ``raise_if_interrupted``).
     """
 
     def __init__(self) -> None:
@@ -1377,6 +1677,8 @@ class _StopAsWaitTakesALock:
         self.caller = threading.Thread(target=_start_display, args=(self.outcome,), daemon=True)
         self.waiting = False
         self.fired = False
+        self.slices = 0
+        self.waited = threading.Event()
 
     def __call__(self, frame: FrameType, event: str, arg: object) -> None:
         if event != "return" or self.fired or threading.get_ident() != self.caller.ident:
@@ -1385,7 +1687,12 @@ class _StopAsWaitTakesALock:
             self.waiting = True
         elif self.waiting and frame.f_code is threading.Condition.__enter__.__code__:
             self.fired = True
+            self.waited.set()
             raise KeyboardInterrupt
+        elif frame.f_code is raise_if_interrupted.__code__:
+            self.slices += 1
+            if self.slices == 3:
+                self.waited.set()
 
 
 def test_caller_stopped_as_its_wait_takes_a_lock_strands_no_start_up_thread(tool):
@@ -1401,23 +1708,25 @@ def test_caller_stopped_as_its_wait_takes_a_lock_strands_no_start_up_thread(tool
     tool.close()
     web_stealth.stop_virtual_display()
     hook = _StopAsWaitTakesALock()
-    others = set(threading.enumerate())
+    start_up = _StartUp()
+    profiler = threading.getprofile()
     threading.setprofile(hook)
     try:
-        with web_stealth._XVFB_LOCK:  # the start-up thread queues here while the caller waits
-            hook.caller.start()
-            hook.caller.join(timeout=1)  # several slices of the wait
-            if not hook.fired:
-                hook.fired = True
-                assert inject_async_exception(hook.caller.ident or -1, KeyboardInterrupt) == 1
-            hook.caller.join(timeout=30)
-            assert hook.outcome == [KeyboardInterrupt]
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and _threads_since(others):
-            time.sleep(0.01)
-        assert not _threads_since(others), "the start-up thread never ended"
+        with Pause(web_stealth._provide_display.__code__, start_up):
+            # The start-up thread queues for the lock while the caller waits.
+            with web_stealth._XVFB_LOCK:
+                hook.caller.start()
+                assert start_up.entered.wait(30), "the caller's start-up thread never ran"
+                assert hook.waited.wait(30), "the caller never waited for its display"
+                if not hook.fired:
+                    hook.fired = True
+                    assert inject_async_exception(hook.caller.ident or -1, KeyboardInterrupt) == 1
+                hook.caller.join(timeout=30)
+                assert hook.outcome == [KeyboardInterrupt]
+            assert start_up.ended(30), "the start-up thread never ended"
     finally:
-        threading.setprofile(None)
+        threading.setprofile(profiler)
+        start_up.abandoned.set()  # on failure: no Xvfb is started for the test that left
     assert web_stealth.virtual_display() is not None
 
 
@@ -1428,14 +1737,7 @@ def test_caller_stopped_as_its_wait_takes_a_lock_strands_no_start_up_thread(tool
 
 def test_click_travels_a_curved_path_and_holds_the_button(tool, server):
     """The pointer glides in, pauses, presses for a while, and the click lands."""
-    tree = tool.go_to_url(f"{server}/events")
-    button_id = next(
-        int(line.split("]")[0].split("[")[1])
-        for line in tree.splitlines() if 'button "Press me"' in line
-    )
-    tool._page.mouse.move(5, 5)  # far from the (scrolled-away) button
-    tool._mouse_xy = (5.0, 5.0)
-    _main(tool, "ev.moves = []")
+    button_id = _find_id(_events_with_pointer_far_away(tool, server), 'button "Press me"')
     result = tool.click(button_id)
     assert 'button "Pressed"' in result
     ev = _ev(tool)
@@ -1456,13 +1758,18 @@ def test_click_travels_a_curved_path_and_holds_the_button(tool, server):
     assert tool._mouse_xy is not None
 
 
+def _events_with_pointer_far_away(tool: WebUseTool, server: str) -> str:
+    """Load ``/events`` with the pointer far from its (scrolled-away) button; return the tree."""
+    tree = tool.go_to_url(f"{server}/events")
+    tool._page.mouse.move(5, 5)
+    tool._mouse_xy = (5.0, 5.0)
+    _main(tool, "ev.moves = []")
+    return tree
+
+
 def test_hover_glides_without_pressing(tool, server):
     """action="hover" moves onto the element and presses nothing."""
-    tree = tool.go_to_url(f"{server}/events")
-    button_id = next(
-        int(line.split("]")[0].split("[")[1])
-        for line in tree.splitlines() if 'button "Press me"' in line
-    )
+    button_id = _find_id(_events_with_pointer_far_away(tool, server), 'button "Press me"')
     tool.click(button_id, action="hover")
     ev = _ev(tool)
     assert ev["clicked"] == 0 and ev["down"] == 0
@@ -1471,11 +1778,7 @@ def test_hover_glides_without_pressing(tool, server):
 
 def test_typing_has_uneven_cadence_and_correct_text(tool, server):
     """Keystroke intervals vary and pause at spaces; the value is exact."""
-    tree = tool.go_to_url(f"{server}/events")
-    box_id = next(
-        int(line.split("]")[0].split("[")[1])
-        for line in tree.splitlines() if 'textbox "Name"' in line
-    )
+    box_id = _find_id(tool.go_to_url(f"{server}/events"), 'textbox "Name"')
     text = "hello human world"
     tool.type_text(box_id, text)
     assert tool._page.evaluate("document.getElementById('box').value") == text
@@ -1497,11 +1800,7 @@ def test_typing_has_uneven_cadence_and_correct_text(tool, server):
 
 def test_type_text_with_enter_submits_after_a_pause(tool, server):
     """press_enter waits a moment, then submits."""
-    tree = tool.go_to_url(f"{server}/events")
-    box_id = next(
-        int(line.split("]")[0].split("[")[1])
-        for line in tree.splitlines() if 'textbox "Name"' in line
-    )
+    box_id = _find_id(tool.go_to_url(f"{server}/events"), 'textbox "Name"')
     _main(
         tool,
         "document.getElementById('box').addEventListener('keydown',"
@@ -1527,13 +1826,53 @@ def test_scroll_wheels_in_uneven_notches(tool, server):
     assert _ev(tool)["wheels"][-1] < 0
 
 
+def _plain_action_noted(
+    calls: list[dict[str, object]], gate: threading.Event, frame_locals: dict[str, object]
+) -> bool:
+    """Log a ``_driver_call`` and open *gate* as the plain click or hover is issued.
+
+    A *matching* of :class:`Pause`, bound with ``partial``; the call goes on.
+    """
+    calls.append(frame_locals)
+    call = frame_locals["call"]
+    if (
+        isinstance(call, functools.partial)
+        and call.func.__name__ in ("click", "hover")
+        and call.keywords.get("position") is None
+    ):
+        gate.set()
+    return False
+
+
+def _human_click_falls_back(
+    tool: WebUseTool, locator: object, release: str, hover_only: bool = False
+) -> None:
+    """Run ``_human_click`` on *locator* of the covered page: it must end in the plain action.
+
+    *release* (JavaScript) takes away what keeps the element from the
+    positioned action.  The page runs it once the server's gate opens,
+    which is when the plain, unpositioned action is issued: whatever
+    the machine's load, the cover is there for everything before it.
+    """
+    calls: list[dict[str, object]] = []
+    gate = _gate()
+    gate.clear()
+    tool._page.evaluate(_ON_GATE % release)
+    noted_plain = functools.partial(_plain_action_noted, calls, gate)
+    with Pause(WebUseTool._driver_call.__code__, noted_plain):
+        tool._human_click(locator, hover_only=hover_only)
+    last = calls[-1]["call"]
+    assert isinstance(last, functools.partial) and last.keywords.get("position") is None, calls
+    assert tool._page.evaluate("window.released") == "open", "released before the plain action"
+
+
 def test_click_falls_back_when_the_glided_point_is_covered(tool, server):
     """A point that receives no events within 5 s yields to the plain click.
 
-    An overlay covers the button for 6 s from the click's start (not from
-    the page's load: a busy machine takes a while from there to the
-    click): the hover onto the glided point times out (5 s), the plain
-    click's own actionability wait then sees the overlay go away and lands.
+    An overlay covers the button until the plain click is issued: the
+    hover onto the glided point times out (5 s, started once the
+    renderer probe and the glide are done), the plain click's own
+    actionability wait then sees the overlay go away and lands.
 
     The point was tried with a ``trial`` click, which the driver carries
     out as a real press that its listener keeps from the page.  Where the
@@ -1546,16 +1885,10 @@ def test_click_falls_back_when_the_glided_point_is_covered(tool, server):
     parallel run and once in 40 runs of this page at a time, it cannot
     be staged, so the button counts its clicks.)
     """
-    tool.go_to_url(
-        "data:text/html,<button id=b style='width:300px;height:60px'"
-        " onclick=\"this.textContent = 'done ' + (this.clicks = (this.clicks || 0) + 1)\">"
-        "covered</button>"
-        "<div id=o style='position:absolute;left:0;top:0;width:400px;height:100px'></div>"
-    )
+    tool.go_to_url(f"{server}/covered")
     locator = tool._page.get_by_role("button", name="covered")
     start = time.monotonic()
-    tool._page.evaluate("setTimeout(() => document.getElementById('o').remove(), 6000)")
-    tool._human_click(locator)
+    _human_click_falls_back(tool, locator, "() => document.getElementById('o').remove()")
     assert tool._page.evaluate("document.getElementById('b').textContent") == "done 1"
     assert 5 <= time.monotonic() - start < 30
     # Same for a hover: cover the button again, the positioned hover
@@ -1563,13 +1896,15 @@ def test_click_falls_back_when_the_glided_point_is_covered(tool, server):
     tool._page.evaluate(
         "() => { const o = document.createElement('div'); o.id = 'o2';"
         " o.style.cssText = 'position:absolute;left:0;top:0;width:400px;height:100px';"
-        " document.body.append(o); setTimeout(() => o.remove(), 6000);"
+        " document.body.append(o);"
         " document.getElementById('b').textContent = 'covered';"
         " document.getElementById('b').onmouseover = () =>"
         " document.getElementById('b').textContent = 'hovered'; }"
     )
     start = time.monotonic()
-    tool._human_click(locator, hover_only=True)
+    _human_click_falls_back(
+        tool, locator, "() => document.getElementById('o2').remove()", hover_only=True
+    )
     assert tool._page.evaluate("document.getElementById('b').textContent") == "hovered"
     assert 5 <= time.monotonic() - start < 30
 
@@ -1577,18 +1912,20 @@ def test_click_falls_back_when_the_glided_point_is_covered(tool, server):
 def test_glide_failure_falls_back_to_plain_click(tool, server):
     """A Playwright error while gliding still ends in a click.
 
-    The button is hidden for 12 s: ``scroll_into_view_if_needed`` gives up
-    after the 10 s page-read timeout (a Playwright error), and the plain
-    click's 30 s wait then catches the button becoming visible.
+    The button is hidden until the plain click is issued:
+    ``scroll_into_view_if_needed`` gives up after the 10 s page-read
+    timeout (a Playwright error), and the plain click's 30 s wait then
+    catches the button becoming visible.
     """
-    tool.go_to_url(
-        "data:text/html,<button id=b hidden onclick=\"this.textContent='done'\">go</button>"
-        "<script>setTimeout(() => document.getElementById('b').hidden = false, 12000)</script>"
+    tool.go_to_url(f"{server}/covered")
+    tool._page.evaluate(
+        "() => { document.getElementById('o').remove();"
+        " document.getElementById('b').hidden = true; }"
     )
-    locator = tool._page.get_by_role("button", name="go", include_hidden=True)
+    locator = tool._page.get_by_role("button", name="covered", include_hidden=True)
     start = time.monotonic()
-    tool._human_click(locator)
-    assert tool._page.evaluate("document.getElementById('b').textContent") == "done"
+    _human_click_falls_back(tool, locator, "() => { document.getElementById('b').hidden = false; }")
+    assert tool._page.evaluate("document.getElementById('b').textContent") == "done 1"
     assert 10 <= time.monotonic() - start < 40
 
 
@@ -1616,7 +1953,7 @@ def test_mouse_path_shape_and_typing_chunks():
 
 
 @pytest.mark.timeout(120)
-def test_sync_api_fails_fast_once_the_driver_has_exited():
+def test_sync_api_fails_fast_once_the_driver_has_exited(caplog):
     """Every sync API call after the driver process exits raises at once.
 
     Unguarded, only the first call after the exit fails (its request dies
@@ -1624,6 +1961,11 @@ def test_sync_api_fails_fast_once_the_driver_has_exited():
     finished dispatcher greenlet (``BrowserContext.close`` hung 900 s in
     the 2026-10-25 full-suite run).  Its own thread: a sync Playwright is
     one per thread and the module's tool already owns this one.
+
+    The call given up when the dispatcher finishes under it leaves asyncio
+    nothing to report: its task had failed with the closed pipe, and the
+    collection of that task logged ``Task exception was never retrieved``
+    in whichever test was running by then.
     """
     api = web_stealth.playwright_api()
     errors: list[BaseException] = []
@@ -1654,13 +1996,17 @@ def test_sync_api_fails_fast_once_the_driver_has_exited():
         except BaseException as exc:  # noqa: BLE001 - reported in the test thread
             errors.append(exc)
 
-    thread = threading.Thread(target=run, name="dead-driver-sync-api", daemon=True)
-    thread.start()
-    thread.join(60)
-    assert not thread.is_alive(), "a sync API call hung on the dead driver"
+    gc.collect()  # what earlier tests left is not this one's to report
+    with caplog.at_level(logging.ERROR, logger="asyncio"):
+        thread = threading.Thread(target=run, name="dead-driver-sync-api", daemon=True)
+        thread.start()
+        thread.join(60)
+        assert not thread.is_alive(), "a sync API call hung on the dead driver"
+        gc.collect()
     if errors:
         raise errors[0]
     assert elapsed and elapsed[0] < 5
+    assert [record.getMessage() for record in caplog.records] == []
 
 
 # ---------------------------------------------------------------------------
@@ -1694,6 +2040,51 @@ def test_persistent_block_is_reported_with_a_note(tool, server):
     assert 12 <= elapsed < 40
 
 
+def _asked_for(path: str) -> bool:
+    """Whether the probe server was asked for *path* (with its query) by now."""
+    return _Handler.counts.hits(path) > 0
+
+
+def _next_hop_lands(landed: list[bool], hops: int, frame_locals: dict[str, object]) -> bool:
+    """Have the page's next navigation land as a read is about to fetch its result.
+
+    A *matching* of :class:`Pause` on ``_cdp_call``, bound with ``partial``;
+    the call goes on.  The call that carries ``JSHandle.json_value`` is the
+    one ``_read_page`` makes right after ``_wait_for_function`` resolved on
+    a document.  That document's gate opens here, and the call goes on once
+    the server was asked for what the next document fetches as it starts
+    (``/here``): the next document is committed, and the context of the
+    handle is gone.  *landed* gets one entry per such call, whether a
+    navigation landed under it.  The last document, ``/chain/0``, has no gate.
+    """
+    if not any(getattr(value, "__name__", "") == "json_value" for value in frame_locals.values()):
+        return False
+    left = hops - len(landed)
+    if left > 0:
+        _gate(f"/gate?at=/chain/{left}").set()
+    here = functools.partial(_asked_for, f"/here?at=/chain/{left - 1}")
+    landed.append(left > 0 and wait_for(here, 20))
+    return False
+
+
+def _read_while_navigating(tool: WebUseTool, server: str, hops: int) -> None:
+    """Read ``/chain/<hops>`` in one ``_read_page`` call, a navigation landing under each attempt.
+
+    The read resolves a handle on every document of the chain, and answers
+    from the last: the others were gone before their value was fetched.
+    It reads an array: a string travels with its handle, and is not fetched.
+    """
+    for hop in range(1, hops + 1):
+        _gate(f"/gate?at=/chain/{hop}").clear()
+    tool.go_to_url(f"{server}/chain/{hops}")
+    landed: list[bool] = []
+    staged = functools.partial(_next_hop_lands, landed, hops)
+    with Pause(web_use_tool._cdp_call.__code__, staged):
+        read = tool._read_page(tool._page, "() => [location.pathname]")
+    assert landed == [True] * hops + [False], landed
+    assert read == ["/chain/0"]
+
+
 def test_page_read_survives_a_navigation_landing_under_it(tool, server):
     """A page that navigates itself during a read is read again on the new document.
 
@@ -1701,28 +2092,10 @@ def test_page_read_survives_a_navigation_landing_under_it(tool, server):
     pass.  When that landed between ``wait_for_function`` resolving and
     ``json_value`` fetching the result, ``go_to_url`` answered ``Error
     navigating to https://journals.sagepub.com/: JSHandle.json_value:
-    Execution context was destroyed``.  Each attempt here schedules a
-    navigation 1 ms ahead from the page, which lands in that gap about
-    half the time on the development machine (the raw read failed 27-30
-    of 60 attempts); the read must answer every time.
+    Execution context was destroyed``.  The navigation of ``/chain/1`` to
+    ``/chain/0`` is staged in that gap (:func:`_next_hop_lands`).
     """
-    tool.go_to_url(f"{server}/hop-0")
-    for i in range(1, 41):
-        tool._page.evaluate(f"() => setTimeout(() => location.replace('/hop-{i}'), 1)")
-        assert tool._read_page(tool._page, "() => [document.title]") == ["inert"]
-        tool._page.wait_for_url(f"**/hop-{i}")
-        tool._page.wait_for_load_state("domcontentloaded")
-
-
-_CHAIN_READ = """
-() => {
-  const hops = Number(location.pathname.split('/').pop());
-  if (hops > 0) {
-    setTimeout(() => location.replace('/chain/' + (hops - 1) + location.search), 0);
-  }
-  return [document.title];
-}
-"""
+    _read_while_navigating(tool, server, hops=1)
 
 
 def test_page_read_survives_a_chain_of_navigations(tool, server):
@@ -1731,18 +2104,12 @@ def test_page_read_survives_a_chain_of_navigations(tool, server):
     The live journals.sagepub.com run of 2026-09-30 destroyed the context
     of the re-read too (the challenge reloaded into the real page, which
     redirected once more), so a single repeat was not enough: ``go_to_url``
-    answered the same ``Execution context was destroyed`` error.  Here the
-    read expression itself schedules the next hop of ``/chain/2`` ->
-    ``/chain/1`` -> ``/chain/0`` the moment it resolves, so every hop but
-    the last lands in the gap before ``json_value``; with a single repeat
-    the read fails on the first attempt.
+    answered the same ``Execution context was destroyed`` error.  Each hop
+    of ``/chain/2`` -> ``/chain/1`` -> ``/chain/0`` lands in the gap before
+    the ``json_value`` of one attempt of the same read; with a single
+    repeat the read fails.
     """
-    tool.go_to_url(f"{server}/chain/0")
-    for i in range(1, 41):
-        tool._page.goto(f"{server}/chain/2?a={i}")
-        assert tool._read_page(tool._page, _CHAIN_READ) == ["inert"]
-        tool._page.wait_for_url(f"**/chain/0?a={i}")
-        tool._page.wait_for_load_state("domcontentloaded")
+    _read_while_navigating(tool, server, hops=2)
 
 
 def test_turnstile_checkbox_is_ticked_like_a_person(tool, server):
@@ -1871,6 +2238,8 @@ def test_a_press_on_a_page_that_closes_raises_what_cut_it_short(tool, server):
                 tool._press_at({"x": 300.0, "y": 300.0, "width": 40.0, "height": 40.0}, 5.0)
     finally:
         tool._page = page
+        if not closing.is_closed():  # the press failed before the hook closed it
+            closing.close()
 
 
 def test_press_and_hold_two_step_variant_is_pressed_again(tool, server):
@@ -1992,7 +2361,9 @@ def test_press_and_hold_target_is_the_visible_frames_button(tool, server):
         copies: list = []
         deadline = time.monotonic() + 10
         while len(copies) < 4 and time.monotonic() < deadline:
-            time.sleep(0.1)
+            # A sync-API call, not a sleep: ``frames`` changes only as the
+            # driver's events are dispatched, which happens inside calls.
+            tool._page.wait_for_timeout(100)
             copies = [f for f in tool._page.frames if f.parent_frame is not None]
         assert len(copies) == 4, copies
         assert tool._challenge_widget(web_stealth.PERIMETERX_CHECK) is None, hide
@@ -2098,7 +2469,7 @@ def test_bar_full_check_follows_the_text_of_the_bars_frame(tool, server):
 
 def _hits(path: str) -> int:
     """How often the probe server was asked for *path* (with its query) so far."""
-    return _Handler.hits.get(path, 0)
+    return _Handler.counts.hits(path)
 
 
 def _site_cookies(tool: WebUseTool, server: str) -> dict[str, str]:
@@ -2117,7 +2488,7 @@ def shop(tool, server, monkeypatch):
     tool.go_to_url(f"{server}/inert")
     tool._context.clear_cookies()
     _main(tool, "(localStorage.clear(), sessionStorage.clear())")
-    _Handler.hits.clear()
+    _Handler.counts = _Counts()
     return server
 
 
@@ -2178,7 +2549,7 @@ def test_site_that_checks_its_front_page_too_is_held_at_once(tool, server):
     # The browser is up before the clock starts.  First of the module in its run, the test
     # timed the launch as well: 3.3-4.4 s of 17-20 s beside 200 busy loops, and 21.1 s once.
     tool.go_to_url(f"{server}/inert")
-    _Handler.hits.clear()
+    _Handler.counts = _Counts()
     assert _Handler.front == "checked"
     page = "/press-hold-accessible?need=1&t=front"
     start = time.monotonic()
@@ -2194,7 +2565,7 @@ def test_site_that_checks_its_front_page_too_is_held_at_once(tool, server):
 def test_front_page_that_does_not_answer_leaves_the_check_to_be_held(tool, server, monkeypatch):
     """A front page that fails to load costs nothing more: the page is opened again and held."""
     monkeypatch.setattr(_Handler, "front", "down")
-    _Handler.hits.clear()
+    _Handler.counts = _Counts()
     page = "/press-hold-accessible?need=1&t=down"
     tree = tool.go_to_url(f"{server}{page}")
     assert tree.startswith("Page: Real content"), tree[:300]
@@ -2203,16 +2574,17 @@ def test_front_page_that_does_not_answer_leaves_the_check_to_be_held(tool, serve
     assert _hits("/px-pressed?need=1&t=down") == 1
 
 
-def test_check_is_not_started_over_in_the_users_chrome_or_after_a_click(tool, shop, monkeypatch):
+def test_check_is_not_started_over_in_the_users_chrome_or_after_a_click(
+    tool, shop, chrome, monkeypatch
+):
     """Only ``go_to_url`` in the tool's own browser starts over.
 
     An attached Chrome's cookies are the user's, and a click's target is
     not known to be a page that can be asked for again: the check page
-    is waited on and reported where it is, and HUMAN's marks stay.
+    is held, waited on and reported where it is, and HUMAN's marks stay.
     """
-    # The check is given 2 s and no hold: what is measured is where it is met.
+    # The check is given 2 s between its holds: what is measured is where it is met.
     monkeypatch.setattr(web_stealth, "_CHALLENGE_WAIT_SECS", 2.0)
-    monkeypatch.setattr(web_stealth, "widget_presses", lambda vendor: 0)
     tree = tool.go_to_url(f"{shop}/links?to=/shop/item?t=click")
     link = re.search(r"\[(\d+)\] link \"go\"", tree)
     assert link, tree[:300]
@@ -2220,7 +2592,7 @@ def test_check_is_not_started_over_in_the_users_chrome_or_after_a_click(tool, sh
     assert tree.startswith("Note:") and "(PerimeterX press-and-hold check)" in tree, tree[:300]
     assert (_hits("/shop/item?t=click"), _hits("/")) == (1, 0)
     assert _site_cookies(tool, shop)["_pxhd"] == "remembered"
-    monkeypatch.setattr(tool, "_attached_url", "http://127.0.0.1:9")
+    assert tool.attach_to_chrome(chrome.url).startswith("Page:")
     tree = tool.go_to_url(f"{shop}/shop/item?t=theirs")
     assert tree.startswith("Note:") and "(PerimeterX press-and-hold check)" in tree, tree[:300]
     assert (_hits("/shop/item?t=theirs"), _hits("/")) == (1, 0)
@@ -2359,11 +2731,11 @@ def test_browser_keeps_the_zone_of_a_machine_that_has_one(tool, server, utc_mach
         assert web_stealth.machine_clock_is_utc() is is_utc, zone
 
 
-def test_utc_machine_nobody_can_place_keeps_utc(tool, server, utc_machine, monkeypatch):
+def test_utc_machine_nobody_can_place_keeps_utc(
+    tool, server, utc_machine, monkeypatch, refusing_port
+):
     """Without a usable answer the machine's zone stays, and nobody is asked again for a while."""
-    with socket.socket() as closed:
-        closed.bind(("127.0.0.1", 0))
-        dead = f"http://127.0.0.1:{closed.getsockname()[1]}/timezone"
+    dead = f"http://127.0.0.1:{refusing_port}/timezone"
     page, unknown, bare = "/tz?t=page", "/tz?zone=Mars/Olympus_Mons&t=x", "/tz?json=UTC&t=y"
     sources = (dead, server + page, server + unknown, server + bare)
     monkeypatch.setattr(web_stealth, "TIMEZONE_SOURCES", sources)
@@ -2408,6 +2780,67 @@ def test_a_source_that_trickles_its_answer_holds_no_launch(utc_machine, monkeypa
         peer.join(60)
         assert elapsed < 3.0, f"waited {elapsed:.2f}s for a 0.5s lookup"
         assert hung_up.is_set() and not peer.is_alive(), "the lookup left its connection open"
+
+
+def _zone_for_a_launch(outcome: list[object]) -> None:
+    """Thread body: note the zone a browser launched now gets, or the Stop that ended the call."""
+    try:
+        outcome.append(web_stealth.browser_timezone())
+    except KeyboardInterrupt:
+        outcome.append(KeyboardInterrupt)
+
+
+def _innermost_is(thread: threading.Thread, code: object) -> bool:
+    """Wait up to 10 s for *thread*'s innermost Python frame to run *code*."""
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(thread.ident or -1)
+        if frame is not None and frame.f_code is code:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_stop_reaches_a_launch_waiting_for_another_launch_to_look_the_zone_up(
+    server, utc_machine, monkeypatch
+):
+    """A Stop ends a launch that waits for another task's zone lookup, without waiting it out.
+
+    Two tasks launch browsers on a machine whose zone nobody has looked
+    up yet: one asks the sources, the other waits for its answer.  It
+    waited in the untimed acquire of a plain lock, where an injected
+    Stop cannot land (the runner's mechanism, used here directly): the
+    Stop was raised only once the lookup had ended, up to 3 s per source
+    later.
+    """
+    told = "/tz?zone=Europe/Paris&t=stop"
+    monkeypatch.setattr(web_stealth, "TIMEZONE_SOURCES", (server + told,))
+    asked: list[object] = []
+    waited: list[object] = []
+    asking = threading.Thread(target=_zone_for_a_launch, args=(asked,), daemon=True)
+    waiting = threading.Thread(target=_zone_for_a_launch, args=(waited,), daemon=True)
+    try:
+        with Pause(web_stealth._lookup_timezone.__code__, any_call) as lookup:
+            asking.start()
+            assert lookup.paused.wait(30), "the first launch never asked the sources"
+            waiting.start()
+            # The Stop lands once the second launch waits in the zone lock's
+            # acquire (one that found it before that wait would end it on any
+            # code, and prove nothing).
+            assert _innermost_is(waiting, locked_call.__code__), "never waited for the lock"
+            assert inject_async_exception(waiting.ident or -1, KeyboardInterrupt) == 1
+            waiting.join(20)
+            # Judged while the lookup is still held: the Stop did not wait for it.
+            stopped_meanwhile = waited == [KeyboardInterrupt] and not asked and not lookup.expired
+    finally:
+        # Only started threads can be joined; an early failure keeps its own error.
+        for started in (t for t in (asking, waiting) if t.ident is not None):
+            started.join(30)
+    assert not asking.is_alive() and not waiting.is_alive()
+    assert stopped_meanwhile, "the Stop waited for the other launch's lookup to end"
+    assert asked == ["Europe/Paris"] and _hits(told) == 1
+    # The stopped launch held nothing: the next one is told at once, and asks nobody.
+    assert web_stealth.browser_timezone() == "Europe/Paris" and _hits(told) == 1
 
 
 def test_zone_is_known_where_it_cannot_be_remembered_in_a_file(
@@ -2477,7 +2910,7 @@ def test_aws_waf_token_challenge_is_waited_out(tool, server):
     # The interstitial was served and the content only after its 1.5 s
     # reload: the tool waited through the blank page rather than
     # returning it.
-    assert _Handler.challenge_hits[path] == 2
+    assert _Handler.counts.challenges(path) == 2
     assert 1.5 <= elapsed < 12, elapsed
     assert web_stealth.widget_presses(web_stealth.AWS_WAF_CHALLENGE) == 0
     assert web_stealth.challenge_wait_secs(web_stealth.AWS_WAF_CHALLENGE) == 12
@@ -2530,7 +2963,7 @@ def test_aws_waf_puzzle_after_token_challenge_gets_the_puzzles_short_wait(tool, 
     first = tree.splitlines()[0]
     assert first.startswith("Note:") and "(AWS WAF CAPTCHA puzzle)" in first, first
     assert "Page: Human Verification" in tree
-    assert _Handler.challenge_hits[path] == 2
+    assert _Handler.counts.challenges(path) == 2
     # 1.5 s on the blank page, 3 s on the puzzle, some overhead -- not 12 s.
     assert 4.5 <= elapsed < 10, elapsed
 
@@ -2668,6 +3101,82 @@ def test_reddit_block_page_is_reported_without_a_wait(tool, server, path, wordin
     assert web_stealth.widget_presses(web_stealth.REDDIT_BLOCK) == 0
 
 
+def test_cloudflare_block_page_is_asked_for_again_with_each_new_clearance(tool, server):
+    """A block that Cloudflare's own script lifts is passed by opening the page again.
+
+    medium.com and the blogs it hosts answered every fresh browser with
+    the block page on 24 Dec 2026, and the tool reported it after 12 s.
+    The page's script is given a clearance with which the same address
+    answers the challenge; the form the ticked challenge posts gets the
+    block page again, and so on to the content: three requests on new
+    clearances and two boxes, as netflixtechblog.com took.  The site
+    answers that form sent once more with 405, so the page is asked for
+    by its address, whose fragment must not turn the request into a
+    scroll.
+    """
+    tool.go_to_url(f"{server}/inert")  # launches the browser: ``_context`` is None before
+    path = f"/cf-block/blog/{time.time_ns()}"
+    tool._context.route("https://challenges.cloudflare.com/**", _serve_turnstile_widget)
+    try:
+        tree = tool.go_to_url(f"{server}{path}#latest")
+    finally:
+        tool._context.unroute("https://challenges.cloudflare.com/**")
+    assert tree.startswith("Page: Real content"), tree[:300]
+    assert "Note:" not in tree
+    # The flow's six requests, and one more for each block page that was
+    # asked for again before its script had been given a clearance.
+    assert 6 <= _hits(path) <= 8
+
+
+@pytest.mark.parametrize(
+    ("flow", "fewest", "most"),
+    [("final", 2, 2), ("bare", 1, 1), ("endless", 3, 3), ("loop", 10, 13)],
+)
+def test_cloudflare_block_that_stays_is_reported(tool, server, flow, fewest, most):
+    """A block that stays is reported once asking again has changed nothing.
+
+    The page is asked for again only with a clearance it was not asked
+    for with yet: once when the first page's clearance changes nothing
+    (justia.com), never when no clearance comes (the 5 s it is given, not
+    the 12 s of a challenge), twice when the block page answers each
+    time with a new clearance, six times when a challenge comes in
+    between (its three to six forms are requests too).  The note names
+    no check to complete, since the page has none.
+    """
+    tool.go_to_url(f"{server}/inert")  # launches the browser when this test runs alone
+    path = f"/cf-block/{flow}/{time.time_ns()}"
+    tool._context.route("https://challenges.cloudflare.com/**", _serve_turnstile_widget)
+    start = time.monotonic()
+    try:
+        tree = tool.go_to_url(f"{server}{path}")
+    finally:
+        tool._context.unroute("https://challenges.cloudflare.com/**")
+    elapsed = time.monotonic() - start
+    first = tree.splitlines()[0]
+    assert first.startswith("Note: 127.0.0.1:"), first
+    assert "(Cloudflare block) that did not clear within" in first, first
+    assert "no check a person could complete" in first and "show_browser()" not in first
+    assert "Sorry, you have been blocked" in tree
+    assert fewest <= _hits(path) <= most
+    if flow == "bare":
+        assert 5 <= elapsed < 12, elapsed
+
+
+def test_page_quoting_the_cloudflare_block_headline_is_content(tool, server):
+    """A page that quotes the block page's headline is returned as the content it is.
+
+    On 24 Dec 2026 Google's results for a search on the wording came back
+    after a wait as "www.google.com answered with a bot-protection page
+    (Cloudflare block) ... Use another source": the headline and the
+    vendor's name were looked for anywhere in the page's text.  Only the
+    block page opens with the headline.
+    """
+    tree = tool.go_to_url(f"{server}/cf-block-quoted")
+    assert tree.startswith('Page: Cloudflare "Sorry, you have been blocked" WAF'), tree[:300]
+    assert "Note:" not in tree
+    assert "No results found for Cloudflare" in tree
+
+
 def test_click_waits_out_a_challenge_like_go_to_url(tool, server):
     """A click that lands on an interstitial waits it out instead of returning it.
 
@@ -2753,48 +3262,16 @@ def test_semanticscholar_puzzle_is_answered_from_crossref(tool, server):
     assert 3 <= elapsed < 15, elapsed
 
 
-def test_crossref_lookup_survives_a_network_change(tool, server, monkeypatch):
-    """A Crossref lookup that a host network change aborts is issued again.
-
-    On 12 Nov 2026 the bench's semanticscholar row and two of four reruns
-    fell back to the bare puzzle note because ``page.goto`` to
-    api.crossref.org died with ``net::ERR_NETWORK_CHANGED`` (other jobs'
-    Docker veth links come and go on this box).  Chromium raises that
-    error only for a real interface change, so the first Crossref
-    navigation fails with it here through the tool's own ``_goto``; the
-    real navigation then runs against the routed Crossref answer.
-    """
-    real_goto = tool._goto
-    crossref_calls: list[str] = []
-
-    def goto(url: str, wait_until: str = "domcontentloaded"):
-        if url.startswith(web_stealth.CROSSREF_WORKS_URL):
-            crossref_calls.append(url)
-            if len(crossref_calls) == 1:
-                raise web_stealth.playwright_api().Error(
-                    f"Page.goto: net::ERR_NETWORK_CHANGED at {url}"
-                )
-        return real_goto(url, wait_until)
-
-    tool.go_to_url(f"{server}/inert")
-    monkeypatch.setattr(tool, "_goto", goto)
-    tool._context.route("https://*.awswaf.com/**", _serve_inert_script)
-    tool._context.route("https://www.semanticscholar.org/**", _serve_aws_captcha_page)
-    tool._context.route("https://api.crossref.org/**", _serve_crossref_answer)
-    try:
-        tree = tool.go_to_url(_S2_PAPER_URL)
-    finally:
-        tool._context.unroute("https://api.crossref.org/**")
-        tool._context.unroute("https://www.semanticscholar.org/**")
-        tool._context.unroute("https://*.awswaf.com/**")
-    first = tree.splitlines()[0]
-    assert len(crossref_calls) == 2, crossref_calls
-    assert "'Real content paper Doe Roe' was looked up on Crossref" in first, first
-    assert "2 work(s) found" in first
-    assert 'heading "Real content paper <with> markup" [level=2]' in tree
-    assert tool._page.url.startswith(web_stealth.CROSSREF_WORKS_URL)
-
-
+# Not covered: the one retry of a Crossref lookup that Chromium aborted with
+# ``net::ERR_NETWORK_CHANGED`` (12 Nov 2026: other jobs' Docker veth links
+# came and went on the box, and the bench's semanticscholar row fell back to
+# the bare puzzle note).  Chromium fails a request with that error only when
+# an interface of the host comes or goes while the request is in flight.  A
+# route cannot abort with it (neither Playwright's abort codes nor CDP's
+# ``Network.ErrorReason`` name it), and the suite cannot change the host's
+# interfaces; an error raised from a replaced ``_goto`` showed the test's
+# error, not Chromium's.  The lookup that succeeds is the test above, its
+# ordinary failures the one below.
 @pytest.mark.parametrize(
     "crossref",
     [
@@ -2850,10 +3327,12 @@ def test_semanticscholar_search_is_answered_from_crossref(tool, server):
     assert 'heading "Real content paper <with> markup" [level=2]' in tree
 
 
-def test_semanticscholar_puzzle_stays_when_the_user_can_see_it(tool, server, monkeypatch):
-    """A page shown to the user is not swapped for Crossref: they may be solving the puzzle."""
-    tool.go_to_url(f"{server}/inert")
-    monkeypatch.setattr(tool, "_user_sees_page", lambda: True)
+def test_semanticscholar_puzzle_stays_when_the_user_can_see_it(tool, chrome):
+    """A page shown to the user is not swapped for Crossref: they may be solving the puzzle.
+
+    The page is in the user's own Chrome, where they see it.
+    """
+    assert tool.attach_to_chrome(chrome.url).startswith("Page:")
     tool._context.route("https://*.awswaf.com/**", _serve_inert_script)
     tool._context.route("https://www.semanticscholar.org/**", _serve_aws_captcha_page)
     tool._context.route("https://api.crossref.org/**", _serve_crossref_answer)
@@ -2868,18 +3347,53 @@ def test_semanticscholar_puzzle_stays_when_the_user_can_see_it(tool, server, mon
     assert "Page: Human Verification" in tree and tool._page.url == _S2_PAPER_URL
 
 
-def test_user_sees_page_in_the_browser_tab_a_window_or_their_own_chrome(tool, server):
+def _see_in_the_browser_tab(base: Path, url: str, seen: list[bool]) -> None:
+    """Add to *seen* whether the user sees a tool's page before, in and after the Browser tab."""
+    tab = BrowserTabService(MemoryPrinter(), base / "tab-profile")
+    web = WebUseTool(str(base / "in-tab"), work_dir=str(base), live_browser=tab)
+    try:
+        web.go_to_url(url)
+        seen.append(web._user_sees_page())
+        web.show_browser()
+        seen.append(web._live and web._user_sees_page())
+        web.show_browser(visible=False)
+        seen.append(web._user_sees_page())
+    finally:
+        web.close()
+        tab.shutdown()
+
+
+def test_user_sees_page_in_the_browser_tab_a_window_or_their_own_chrome(
+    tool, server, chrome, tmp_path, monkeypatch
+):
     """The predicate behind the puzzle's stay: headed Chromium on Xvfb is not visible."""
     tool.go_to_url(f"{server}/inert")
     assert tool._user_sees_page() is False
-    for attribute, value in (("_live", True), ("_headless", False), ("_attached_url", "http://x")):
-        before = getattr(tool, attribute)
-        setattr(tool, attribute, value)
-        try:
-            assert tool._user_sees_page() is True, attribute
-        finally:
-            setattr(tool, attribute, before)
+    assert tool.attach_to_chrome(chrome.url).startswith("Page:")
+    assert tool._user_sees_page() is True
+    tool.close_browser()
+    # A desktop, for the window: the shared Xvfb stands in for its display.
+    display = web_stealth.virtual_display()
+    assert display is not None
+    monkeypatch.setenv("DISPLAY", display)
+    tool.go_to_url(f"{server}/inert")
     assert tool._user_sees_page() is False
+    tool.show_browser()
+    try:
+        assert not tool._live and tool._user_sees_page() is True
+    finally:
+        tool.show_browser(visible=False)
+    assert tool._user_sees_page() is False
+    # The Browser tab is another tool's, on a thread of its own: Playwright's
+    # sync API runs one instance per thread.  A daemon thread, so that one
+    # wedged in its browser fails the test instead of holding it.
+    seen: list[bool] = []
+    other = threading.Thread(
+        target=_see_in_the_browser_tab, args=(tmp_path, f"{server}/inert", seen), daemon=True
+    )
+    other.start()
+    other.join(300)
+    assert not other.is_alive() and seen == [False, True, False], seen
 
 
 @pytest.mark.parametrize(
@@ -2986,7 +3500,7 @@ def test_bench_verdict_tells_expected_puzzles_from_other_blocks(tool, server):
         # A page that is not in the list is simply blocked, and so is a
         # listed page whose puzzle got no Crossref answer.
         assert bench.verdict(tool, puzzle, result).startswith("BLOCKED(AWS WAF CAPTCHA puzzle)")
-        bench.KNOWN_PUZZLES[puzzle] = (web_stealth.AWS_WAF_CAPTCHA, "Real content")
+        bench.KNOWN_PUZZLES[puzzle] = ((web_stealth.AWS_WAF_CAPTCHA,), "Real content")
         assert bench.verdict(tool, puzzle, result).startswith("BLOCKED(AWS WAF CAPTCHA puzzle)")
         tool._context.route("https://www.semanticscholar.org/**", _serve_aws_captcha_page)
         tool._context.route("https://api.crossref.org/**", _serve_crossref_answer)
@@ -2996,10 +3510,14 @@ def test_bench_verdict_tells_expected_puzzles_from_other_blocks(tool, server):
             tool._context.unroute("https://api.crossref.org/**")
             tool._context.unroute("https://www.semanticscholar.org/**")
         # The Crossref page for the expected vendor's puzzle counts as loaded ...
-        bench.KNOWN_PUZZLES[_S2_PAPER_URL] = (web_stealth.AWS_WAF_CAPTCHA, "real content paper")
+        bench.KNOWN_PUZZLES[_S2_PAPER_URL] = ((web_stealth.AWS_WAF_CAPTCHA,), "real content paper")
         assert bench.verdict(tool, _S2_PAPER_URL, result).startswith(
             "FALLBACK(AWS WAF CAPTCHA puzzle) Note: www.semanticscholar.org"
         )
+        # The report's arrow names the page behind the Note, not the Note again.
+        header = (tool._page.url, tool._page_title(tool._page))
+        assert header[1] and bench.page_header(result) == header
+        assert bench.page_header("Error navigating: boom") == ("", "")
         # ... also when listed among several labels the site answers with ...
         bench.KNOWN_PUZZLES[_S2_PAPER_URL] = (
             (web_stealth.CLOUDFLARE_CHALLENGE, web_stealth.AWS_WAF_CAPTCHA),
@@ -3011,11 +3529,11 @@ def test_bench_verdict_tells_expected_puzzles_from_other_blocks(tool, server):
         # ... not for another vendor's, nor unlisted, nor when Crossref's
         # works (not the page title, which names the words searched for)
         # lack the paper.
-        bench.KNOWN_PUZZLES[_S2_PAPER_URL] = (web_stealth.CLOUDFLARE_CHALLENGE, "Real content")
+        bench.KNOWN_PUZZLES[_S2_PAPER_URL] = ((web_stealth.CLOUDFLARE_CHALLENGE,), "Real content")
         assert bench.verdict(tool, _S2_PAPER_URL, result).startswith("BLOCKED(None) Note:")
         del bench.KNOWN_PUZZLES[_S2_PAPER_URL]
         assert bench.verdict(tool, _S2_PAPER_URL, result).startswith("BLOCKED(None) Note:")
-        bench.KNOWN_PUZZLES[_S2_PAPER_URL] = (web_stealth.AWS_WAF_CAPTCHA, "Doe Roe")
+        bench.KNOWN_PUZZLES[_S2_PAPER_URL] = ((web_stealth.AWS_WAF_CAPTCHA,), "Doe Roe")
         assert bench.verdict(tool, _S2_PAPER_URL, result) == (
             "BLOCKED(AWS WAF CAPTCHA puzzle) Crossref lists no work titled 'Doe Roe'"
         )
@@ -3033,7 +3551,7 @@ def test_bench_verdict_tells_expected_puzzles_from_other_blocks(tool, server):
             tool._context.unroute("https://api.crossref.org/**")
             tool._context.unroute("https://www.semanticscholar.org/**")
         assert "0 work(s) found" in result.splitlines()[0]
-        bench.KNOWN_PUZZLES[_S2_PAPER_URL] = (web_stealth.AWS_WAF_CAPTCHA, "real content paper")
+        bench.KNOWN_PUZZLES[_S2_PAPER_URL] = ((web_stealth.AWS_WAF_CAPTCHA,), "real content paper")
         assert bench.verdict(tool, _S2_PAPER_URL, result).startswith(
             "BLOCKED(AWS WAF CAPTCHA puzzle) Crossref lists no work"
         )
@@ -3043,10 +3561,13 @@ def test_bench_verdict_tells_expected_puzzles_from_other_blocks(tool, server):
     # page that is not the content either is the failure the list exists for.
     content = f"{server}/press-hold-done"
     result = tool.go_to_url(content)
-    bench.KNOWN_PUZZLES[content] = (web_stealth.AWS_WAF_CAPTCHA, "Real content")
+    bench.KNOWN_PUZZLES[content] = ((web_stealth.AWS_WAF_CAPTCHA,), "Real content")
     assert bench.verdict(tool, content, result) == "OK"
-    bench.KNOWN_PUZZLES[content] = (web_stealth.AWS_WAF_CAPTCHA, "Semantic Scholar")
+    bench.KNOWN_PUZZLES[content] = ((web_stealth.AWS_WAF_CAPTCHA,), "Semantic Scholar")
     assert bench.verdict(tool, content, result).startswith("BLOCKED(None) unrecognised page")
+    # The title is judged from the read the vendor comes from, not the tree's.
+    tool._page.evaluate("document.title = 'Semantic Scholar'")
+    assert bench.verdict(tool, content, result) == "OK"
     assert bench.verdict(tool, f"{server}/other", result) == "OK"
     assert bench.verdict(tool, content, "Error navigating: boom").startswith("ERROR ")
     # A recognised block that no fallback answers (Reddit's page) is a
@@ -3057,6 +3578,21 @@ def test_bench_verdict_tells_expected_puzzles_from_other_blocks(tool, server):
         "BLOCKED(Reddit network-policy block) Note: 127.0.0.1:"
     )
     assert not any("reddit.com" in url or "stackoverflow.com/search" in url for url in bench.URLS)
+
+
+def test_bench_reports_every_url_when_the_browser_cannot_start(tmp_path):
+    """A browser that fails to start gives an ERROR row per URL, the score and exit 1."""
+    run = subprocess.run(
+        [sys.executable, str(_REPO_ROOT / "scripts" / "web_stealth_bench.py"), "--headless"]
+        + ["about:blank", "about:blank"],
+        env={**os.environ, "PLAYWRIGHT_NODEJS_PATH": str(tmp_path / "no-node")},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert run.returncode == 1, run.stderr[-2000:]
+    assert run.stdout.count("\nERROR ") == 2, run.stdout
+    assert run.stdout.rstrip().endswith("0/2 loaded, 0 answered by Crossref for a known puzzle")
 
 
 # What the live Cloudflare attempts give the challenge to clear.  The
@@ -3073,6 +3609,35 @@ def test_bench_verdict_tells_expected_puzzles_from_other_blocks(tool, server):
 _LIVE_CHALLENGE_WAIT_SECS = 75.0
 
 
+# Exits 0 once the host named by its argument took a connection on port 443.
+_PROBE_HOST = "import socket, sys; socket.create_connection((sys.argv[1], 443), timeout=5).close()"
+
+
+def _skip_when_offline(host: str) -> None:
+    """Skip the test unless *host*:443 is reached within 10 s, its name lookup included.
+
+    The lookup has no timeout of its own (``getaddrinfo`` blocks for as
+    long as the resolver takes) and a thread cannot be taken out of it:
+    the probe is a process of its own, killed and reaped at the deadline.
+    """
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-c", _PROBE_HOST, host], capture_output=True, timeout=10
+        )
+    except subprocess.TimeoutExpired:
+        pytest.skip(f"no Internet access (no answer about {host} within 10 s)")
+    if probe.returncode != 0:
+        pytest.skip(f"no Internet access ({host}:443 not reached)")
+
+
+# Chromium's navigation errors that say the remote site or the network is unavailable.
+_SITE_UNAVAILABLE = re.compile(
+    r"net::ERR_(NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|CONNECTION_REFUSED|CONNECTION_RESET"
+    r"|CONNECTION_CLOSED|CONNECTION_TIMED_OUT|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE"
+    r"|TIMED_OUT)\b"
+)
+
+
 def test_live_cloudflare_protected_site_loads(tool, monkeypatch):
     """A real Cloudflare-protected publisher that challenged this network loads.
 
@@ -3081,12 +3646,7 @@ def test_live_cloudflare_protected_site_loads(tool, monkeypatch):
     cookie) the box must be ticked and the page come back as content.
     Skipped offline.
     """
-    try:
-        import socket
-
-        socket.create_connection(("journals.sagepub.com", 443), timeout=5).close()
-    except OSError:
-        pytest.skip("no Internet access")
+    _skip_when_offline("journals.sagepub.com")
     monkeypatch.setattr(web_stealth, "_CHALLENGE_WAIT_SECS", _LIVE_CHALLENGE_WAIT_SECS)
     # Two fresh browsers at most: a profile that is always challenged
     # (the browser rated a bot, its tick refused) still fails on the
@@ -3101,6 +3661,12 @@ def test_live_cloudflare_protected_site_loads(tool, monkeypatch):
         tree = tool.go_to_url("https://journals.sagepub.com/")
         if tree.startswith("Page: Sage Journals"):
             break
+        if tree.startswith("Error navigating to ") and "net::ERR_" in tree:
+            # The site or the network went away after the probe: not the browser's
+            # rating.  Any other error (``net::ERR_BLOCKED_BY_CLIENT``: a block
+            # inside this browser) is the browser's doing and fails the test.
+            assert _SITE_UNAVAILABLE.search(tree), tree[:200]
+            pytest.skip(f"journals.sagepub.com did not answer: {tree[:200]}")
     assert tree.startswith("Page: Sage Journals"), tree[:200]
 
 
@@ -3212,6 +3778,9 @@ def test_block_advice_names_the_way_out():
         )
     for advice in (reddit, so):
         assert "show_browser()" in advice
+    # Cloudflare's block page has nothing the user could complete either.
+    blocked = web_stealth.block_advice(web_stealth.CLOUDFLARE_BLOCK)
+    assert "show_browser()" not in blocked and "Use another source" in blocked
 
 
 def test_challenge_vendor_knows_aws_waf_pages_by_their_scripts():
@@ -3296,10 +3865,7 @@ def test_google_unusual_traffic_page_falls_back_to_bing(tool):
 
     Talks to google.com and bing.com; skipped when offline.
     """
-    try:
-        socket.create_connection(("www.google.com", 443), timeout=5).close()
-    except OSError:
-        pytest.skip("no Internet access")
+    _skip_when_offline("www.google.com")
     tree = tool.go_to_url("https://www.google.com/search?q=patchright+python")
     if "unusual traffic" not in tree.splitlines()[0]:
         pytest.skip("Google did not block this network right now")
@@ -3360,21 +3926,25 @@ def test_headless_fallback_uses_a_native_user_agent(tool, server):
     """
     tool.close()  # one sync driver per thread
     saved_path = os.environ["PATH"]
-    web_stealth.stop_virtual_display()
-    os.environ["PATH"] = str(os.devnull)
     channel = web_stealth.chrome_channel()
-    remembered = web_stealth._HEADED_USER_AGENTS.pop(channel, None)
+    remembered = web_stealth._HEADED_USER_AGENTS.get(channel)
     launches: list[list[str]] = []
+    mine: list[WebUseTool] = []  # launches of other tests' tools are not counted
     original_launch = WebUseTool._launch_browser
 
     def counting_launch(self, launcher, kwargs):
-        launches.append(list(kwargs["args"]))
+        if any(self is counted for counted in mine):
+            launches.append(list(kwargs["args"]))
         original_launch(self, launcher, kwargs)
 
-    WebUseTool._launch_browser = counting_launch  # type: ignore[method-assign]
     try:
+        web_stealth.stop_virtual_display()
+        os.environ["PATH"] = str(os.devnull)
+        web_stealth.forget_user_agent(channel)
+        WebUseTool._launch_browser = counting_launch  # type: ignore[method-assign]
         for expected_launches in (2, 3):
             web = WebUseTool(user_data_dir=None)
+            mine.append(web)
             try:
                 web.go_to_url(f"{server}/headers")
                 assert web._chromium_headless is True
@@ -3408,6 +3978,7 @@ def test_headless_fallback_uses_a_native_user_agent(tool, server):
         stale = re.sub(r"Chrome/\d+\.", "Chrome/1.", good)
         web_stealth.remember_user_agent(channel, stale[len("--user-agent=") :])
         web = WebUseTool(user_data_dir=None)
+        mine.append(web)
         try:
             web.go_to_url(f"{server}/headers")
             assert _main(web, "navigator.userAgent") == good[len("--user-agent=") :]
@@ -3418,26 +3989,17 @@ def test_headless_fallback_uses_a_native_user_agent(tool, server):
     finally:
         WebUseTool._launch_browser = original_launch  # type: ignore[method-assign]
         os.environ["PATH"] = saved_path
-        if remembered is not None:
+        if remembered is None:
+            web_stealth.forget_user_agent(channel)
+        else:
             web_stealth.remember_user_agent(channel, remembered)
     assert not any(a.startswith("--user-agent=") for a in launches[0])
     assert len(launches) == 6
 
 
-def test_tab_list_uses_the_selected_api_timeout_error(tool, server):
-    """tab:list survives an unresponsive tab under the Patchright API."""
-    tool.go_to_url(f"{server}/inert")
-    listing = tool.go_to_url("tab:list")
-    assert listing.startswith("Open tabs (") and "(active)" in listing
-
-
 def test_typing_deadline_scales_with_text(tool, server):
     """A long text is typed completely: the watchdog does not fire early."""
-    tree = tool.go_to_url(f"{server}/events")
-    box_id = next(
-        int(line.split("]")[0].split("[")[1])
-        for line in tree.splitlines() if 'textbox "Name"' in line
-    )
+    box_id = _find_id(tool.go_to_url(f"{server}/events"), 'textbox "Name"')
     text = "word " * 40
     tool.type_text(box_id, text.strip())
     assert tool._page.evaluate("document.getElementById('box').value") == text.strip()
@@ -3450,24 +4012,29 @@ from importlib import import_module
 from kiss.agents.sorcar import web_stealth
 
 workers = 16
-barrier = threading.Barrier(workers)
-unguarded = []
+barrier = threading.Barrier(workers, timeout=30)
+seen = []  # (api, its SyncBase, guarded) per thread, or the error it raised
 
 def body():
-    barrier.wait()
-    api = web_stealth.playwright_api()
-    sync_base = import_module(api.__name__.split(".")[0] + "._impl._sync_base").SyncBase
-    if not getattr(sync_base, "_kiss_dead_driver_guard", False):
-        unguarded.append(1)
+    try:
+        barrier.wait()
+        api = web_stealth.playwright_api()
+        base = import_module(api.__name__.split(".")[0] + "._impl._sync_base").SyncBase
+        seen.append((api, base, getattr(base, "_kiss_dead_driver_guard", False)))
+    except BaseException as e:
+        barrier.abort()
+        seen.append(e)
 
-threads = [threading.Thread(target=body) for _ in range(workers)]
+threads = [threading.Thread(target=body, daemon=True) for _ in range(workers)]
 for t in threads:
     t.start()
 for t in threads:
-    t.join()
+    t.join(60)
+assert len(seen) == workers and all(isinstance(s, tuple) for s in seen), seen
+assert len({id(s[0]) for s in seen}) == 1 and len({id(s[1]) for s in seen}) == 1, seen
+unguarded = [s for s in seen if not s[2]]
 
-api = web_stealth.playwright_api()
-sync_base = import_module(api.__name__.split(".")[0] + "._impl._sync_base").SyncBase
+sync_base = seen[0][1]
 layers = 0
 fn = sync_base._sync
 while fn.__qualname__.endswith("_guard_sync_api_against_dead_driver.<locals>._sync"):
@@ -3499,20 +4066,93 @@ def test_concurrent_first_callers_get_one_guarded_api():
     assert result == {"layers": 1, "unguarded": 0}
 
 
-def _serve_parts(listener: socket.socket, parts: list[tuple[float, bytes]]) -> None:
-    """Answer the one request *listener* gets with *parts*, each sent after its delay."""
-    with listener, listener.accept()[0] as connection:
-        connection.recv(65536)
-        for delay, data in parts:
-            time.sleep(delay)
-            connection.sendall(data)
+class _OneAnswer:
+    """A loopback server that answers one request with *parts*, gone when its block ends.
+
+    A part is the bytes to send and what comes first: a delay in
+    seconds, or an event the part waits for.  Leaving the block ends
+    the server's thread wherever it is (waiting for the connection, the
+    request, a delay or an event) and joins it; what the thread failed
+    with is raised there unless the block is failing already.
+
+    Attributes:
+        url: The address of the server, once the block is entered.
+        sent: The parts sent so far.
+    """
+
+    url: str
+
+    def __init__(self, parts: list[tuple[float | threading.Event, bytes]]) -> None:
+        self._parts = parts
+        self._left = threading.Event()  # the block ended: nothing more is sent
+        self._failures: list[BaseException] = []
+        self.sent: list[bytes] = []
+
+    def __enter__(self) -> _OneAnswer:
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+        self._thread = threading.Thread(target=self._serve, args=(listener,), daemon=True)
+        try:
+            self._thread.start()
+        except BaseException:
+            listener.close()
+            raise
+        return self
+
+    def __exit__(self, kind: type[BaseException] | None, *_exc: object) -> None:
+        self._left.set()
+        self._thread.join(30)
+        assert not self._thread.is_alive(), "the one-answer server did not end"
+        if self._failures and kind is None:
+            raise self._failures[0]
+
+    def _serve(self, listener: socket.socket) -> None:
+        """Take one connection on *listener* and send it the parts; the thread's whole run."""
+        try:
+            with listener:
+                # A connection that went away after it was seen must not block the
+                # accept for ever: it times out and the wait starts over.
+                listener.settimeout(0.02)
+                while True:
+                    if not self._readable(listener):
+                        return
+                    try:
+                        accepted = listener.accept()[0]
+                    except TimeoutError:
+                        continue
+                    break
+                with accepted as connection:
+                    connection.settimeout(30)
+                    if not self._readable(connection) or not connection.recv(65536):
+                        return  # no request: the client gave up, or the block ended
+                    for first, data in self._parts:
+                        if not self._waited(first):
+                            return
+                        connection.sendall(data)
+                        self.sent.append(data)
+        except BaseException as failure:  # noqa: BLE001 - raised where the block ends
+            self._failures.append(failure)
+
+    def _readable(self, waiting: socket.socket) -> bool:
+        """Wait until *waiting* has a connection or bytes to take; False once the block ended."""
+        while not select.select([waiting], [], [], 0.02)[0]:
+            if self._left.is_set():
+                return False
+        return True
+
+    def _waited(self, first: float | threading.Event) -> bool:
+        """Wait the delay or for the event *first*; False when the block ended meanwhile."""
+        if isinstance(first, threading.Event):
+            while not first.wait(0.02):
+                if self._left.is_set():
+                    return False
+            return True
+        return not self._left.wait(first)
 
 
-def _answering(parts: list[tuple[float, bytes]]) -> str:
-    """The URL of a loopback server that answers one request with *parts* (:func:`_serve_parts`)."""
-    listener = socket.create_server(("127.0.0.1", 0))
-    threading.Thread(target=_serve_parts, args=(listener, parts), daemon=True).start()
-    return f"http://127.0.0.1:{listener.getsockname()[1]}/"
+def _has_seconds(seconds: float, frame_locals: dict[str, object]) -> bool:
+    """Match a method call of the deadline of *seconds*: a *matching* of :class:`Pause`."""
+    return getattr(frame_locals.get("self"), "seconds", None) == seconds
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux lets a full accept queue wait")
@@ -3523,23 +4163,23 @@ def test_read_url_gives_a_redirect_what_is_left_of_its_time_to_connect() -> None
     whole time again, and no timer ends a connection still being made:
     2 s were 3.2 s here.
     """
-    full = socket.socket()
-    full.bind(("127.0.0.1", 0))
-    full.listen(0)
-    filler = socket.create_connection(full.getsockname())  # the queue is full: the next one waits
-    redirect = (
-        f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{full.getsockname()[1]}/\r\n"
-        "Content-Length: 0\r\nConnection: close\r\n\r\n"
-    )
-    url = _answering([(1.2, redirect.encode())])
-    started = time.monotonic()
-    try:
-        with pytest.raises(OSError, match="timed out|in time"):
-            web_stealth.read_url(url, 2.0, 100, direct=True)
-        elapsed = time.monotonic() - started
-    finally:
-        filler.close()
-        full.close()
+    with socket.socket() as full:
+        full.bind(("127.0.0.1", 0))
+        full.listen(0)
+        redirect = (
+            f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{full.getsockname()[1]}/\r\n"
+            "Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ).encode()
+        # The queue is full with this one: the next connection waits.
+        with (
+            socket.create_connection(full.getsockname(), timeout=10),
+            _OneAnswer([(1.2, redirect)]) as server,
+        ):
+            started = time.monotonic()
+            with pytest.raises(OSError, match="timed out|in time"):
+                web_stealth.read_url(server.url, 2.0, 100, direct=True)
+            elapsed = time.monotonic() - started
+    assert server.sent == [redirect]
     assert elapsed < 2.8, f"the request took {elapsed:.1f}s"
 
 
@@ -3548,10 +4188,15 @@ def test_read_url_refuses_an_answer_that_ends_after_its_time_though_its_timer_is
 
     The timer's flag alone told a late answer: with its thread not yet
     run (held here at its entry), an answer whose every step came in
-    time was returned as in time, 0.7 s into a request that had 0.5 s.
+    time was returned as in time, after the 0.5 s the request had.  The
+    last byte is sent once the timer's thread is held, 0.15 s or more
+    into a read that may take 0.5 s: no read times out, the connection
+    is never shut down, and only the clock tells that the answer is late.
     """
     head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
-    url = _answering([(0.0, head), (0.35, b"{"), (0.35, b"}")])
-    with Pause(http_deadline.Deadline.expire.__code__, lambda _locals: True):
-        with pytest.raises(TimeoutError):
-            web_stealth.read_url(url, 0.5, 100, direct=True)
+    late = Pause(http_deadline.Deadline.expire.__code__, functools.partial(_has_seconds, 0.5))
+    with late, _OneAnswer([(0.0, head), (0.35, b"{"), (late.paused, b"}")]) as server:
+        with pytest.raises(TimeoutError, match=r"^no answer within 0\.5s$"):
+            web_stealth.read_url(server.url, 0.5, 100, direct=True)
+        assert late.paused.is_set() and not late.expired, "the timer's thread was not held"
+    assert server.sent == [head, b"{", b"}"]

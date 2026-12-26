@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -27,7 +27,6 @@ from kiss.core.models import model_families
 from kiss.tests.core.models.test_anthropic_stream_stall_timeout import (
     _FAST_FAIL_BUDGET,
     _MODEL,
-    _DaemonThreadingHTTPServer,
     _finish_tool_stream,
     _message_start,
     _run_bounded,
@@ -91,10 +90,15 @@ def refusal_server(monkeypatch: pytest.MonkeyPatch) -> Generator[str]:
     # under test instead of a real provider.
     monkeypatch.setattr(model_families, "SECOND_OPINION_MODELS", ())
     _STATE.reset()
-    server = _DaemonThreadingHTTPServer(("127.0.0.1", 0), _RefusalHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RefusalHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=30)
 
 
 def _run(agent: KISSAgent) -> object:

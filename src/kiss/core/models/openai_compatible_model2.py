@@ -35,7 +35,7 @@ from openai.resources.responses import Responses
 from openai.types.responses import response_create_params
 from pydantic import BaseModel
 
-from kiss.core import stop_signal
+from kiss.core import stop_signal, user_context
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.model import (
     Attachment,
@@ -152,7 +152,7 @@ def _hoist(value: Any, nested_key: str) -> Any:
 
 
 def _terminal_response_error(
-    status: str, reason: str, message: str, code: str | int | None, text: str = ""
+    status: str, reason: str, message: str, detail: str, code: str | int | None, text: str = ""
 ) -> KISSError:
     """Return the error for a terminal ``failed`` / ``incomplete`` response.
 
@@ -160,7 +160,10 @@ def _terminal_response_error(
         status: ``"failed"`` or ``"incomplete"``.
         reason: The ``incomplete_details.reason`` of an incomplete
             response (``""`` when absent).
-        message: The error message; it names *reason*.
+        message: What ended and how, in the adapter's words.
+        detail: What the provider reported of it, which the error's text
+            ends with: its error message, else *reason* (``""`` when it
+            gave neither).
         code: The provider's error code (``None`` when it gave none),
             attached to the error for ``getattr(error, "code", None)``: a
             ``server_error`` is endpoint trouble, not a refused request,
@@ -173,12 +176,20 @@ def _terminal_response_error(
         response, :class:`OutputCapError` when it hit ``max_output_tokens``
         (both make the agentic loop fail over to another model family
         instead of retrying the same one), else a plain :class:`KISSError`.
-        Only an ``incomplete`` response is typed by its reason.
+        Only an ``incomplete`` response is typed by its reason.  An error
+        that quotes the provider is marked
+        (:func:`kiss.core.user_context.quoting_provider`); a typed one
+        whose *detail* is the reason it is typed by is not, both reasons
+        being words of this adapter.
     """
     reason = reason if status == "incomplete" else ""
-    error = _terminal_error(reason, "max_output_tokens", message, text)
+    error = _terminal_error(
+        reason, "max_output_tokens", f"{message}: {detail}" if detail else message, text
+    )
     # ``KISSError`` declares no ``code``, hence ``setattr`` and the ``getattr`` of its readers.
     setattr(error, "code", code)
+    if detail and (type(error) is KISSError or detail != reason):
+        user_context.quoting_provider(error)
     return error
 
 
@@ -764,8 +775,11 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
             that pings, no request was sent yet, a ping found the cache
             cold, the client the request went through is no longer the
             adapter's (it was replaced, or a request given up took it
-            down), or the pings have no client (none is built while the
-            lever is off, and a ping given up took the last one down).
+            down), the pings have no client (none is built while the
+            lever is off, and a ping given up took the last one down), or
+            the model may no longer send a request
+            (:meth:`Model._access_refusal`): the next request of the task
+            says why.
 
         Raises:
             TimeoutError: No reply within :data:`_PING_TIMEOUT_SECONDS`, or
@@ -785,7 +799,7 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         if last_request is None or ping_client is None or not self._pings_prompt_cache():
             return None
         request, client, streamed = last_request
-        if client is not self.client:
+        if client is not self.client or self._access_refusal():
             return None
         # ``stream`` is the SDK's to set.  ``stream_options`` belong to a
         # stream: a streamed ping keeps the step's (they are no part of the
@@ -2128,7 +2142,8 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
                 raise _terminal_response_error(
                     status,
                     self._incomplete_reason(resp),
-                    f"Responses API stream ended {ending}" + (f": {detail}" if detail else ""),
+                    f"Responses API stream ended {ending}",
+                    detail,
                     self._failure_code(resp) or self._failure_code(event),
                     content,
                 )
@@ -2276,11 +2291,11 @@ class OpenAICompatibleModel2(OpenAICompatibleBase):
         status = _get_attr_or_key(response, "status")
         if status not in ("failed", "incomplete"):
             return
-        detail = self._failure_detail(response)
         raise _terminal_response_error(
             status,
             self._incomplete_reason(response),
-            f"Responses API returned {status} response" + (f": {detail}" if detail else ""),
+            f"Responses API returned {status} response",
+            self._failure_detail(response),
             self._failure_code(response),
             _get_attr_or_key(response, "output_text", "") or "",
         )

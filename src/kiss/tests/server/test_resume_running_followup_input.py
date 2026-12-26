@@ -37,112 +37,67 @@ Reproduces and pins two bugs in the multi-viewer routing layer:
 The test drives the real ``AgentServer`` end-to-end through
 ``_handle_command``, the real ``_replay_session`` /
 ``_attach_viewer_to_running_chat`` paths, and the real ``_TaskRunnerMixin``
-worker thread.  Only the innermost LLM-driven ``run`` (the
-grandparent of :class:`SorcarAgent`) is stubbed: it broadcasts a
-sentinel ``text_delta`` so the test can observe live fan-out, then
-blocks on a release event so we can perform follow-up actions WHILE
-the task is provably still running.
+worker thread with the agent's real run loop.  Only the model is a
+local stand-in endpoint: it holds the run's request until a release
+event so we can perform follow-up actions WHILE the task is provably
+still running, then ends the run with ``finish``.
 
-The captured ``broadcast`` mirrors :class:`WebPrinter` fan-out
-exactly: events with an explicit ``tabId`` pass verbatim and events
-that go through the per-task subscriber map are duplicated once per
-subscribed tab with the viewer's tab id stamped.
+The shared :class:`MemoryPrinter` mirrors :class:`WebPrinter` fan-out:
+events with an explicit ``tabId`` pass verbatim and events that go
+through the per-task subscriber map are duplicated once per subscribed
+tab with the viewer's tab id stamped.
+
+A run counts as ended only when its worker thread (found by its name,
+``join_run_workers``) has exited: the worker clears ``task_thread``
+before it broadcasts the viewers' ``running:false``, so the cleared
+slot is not a completion signal.
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import shutil
 import tempfile
 import threading
-import time
 import unittest
-from typing import Any, cast
+from typing import Any
 
-import yaml
-
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core.models.model_info import get_available_models
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.persistence_helpers import retire_when_drained
+from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.conftest import (
+    clear_agent_states,
     init_repo,
+    join_run_workers,
     redirect_persistence,
     restore_persistence,
-    restore_sorcar_parent_run,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+    tool_names,
 )
 
-_LIVE_TEXT = "live-delta-marker"
 
+def _hold_run(
+    release: threading.Event, started: threading.Event, request: dict[str, Any],
+) -> dict[str, Any]:
+    """The stand-in model's answer: hold a run in its model call, then end it.
 
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]], threading.Lock]:
-    """Create a ``AgentServer`` whose broadcasts mirror ``WebPrinter``."""
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-    printer = server.printer
-
-    def capture(event: dict[str, Any]) -> None:
-        if "tabId" in event:
-            with lock:
-                events.append(event)
-            return
-        ev = printer._inject_task_id(event)
-        if not ev.get("taskId"):
-            with lock:
-                events.append(ev)
-            return
-        with printer._lock:
-            printer._record_event(ev)
-        printer._persist_event(ev)
-        for tab_id in printer._fanout_targets(ev.get("taskId")):
-            with lock:
-                events.append({**ev, "tabId": tab_id})
-
-    printer.broadcast = capture  # type: ignore[assignment]
-    return server, events, lock
-
-
-def _patch_grandparent_run_blocking(
-    release: threading.Event, started: threading.Event,
-) -> Any:
-    """Replace the LLM ``run`` with one that streams a delta then waits.
-
-    Broadcasts a single sentinel ``text_delta`` so the test can
-    observe live fan-out, signals *started* so the test can proceed
-    knowing the worker thread is provably inside the run loop, then
-    blocks on *release* so follow-up actions occur WHILE the task is
-    still running.  Returns a minimal YAML result so the post-run
+    A run's request (one that offers ``finish``) signals *started* so
+    the test can proceed knowing the worker thread is provably inside
+    the run loop, then waits for *release* so follow-up actions occur
+    WHILE the task is still running.  The answer is ``finish``: the
+    run reads what was typed meanwhile, ends, and the post-run
     bookkeeping completes cleanly.
     """
-    parent = cast(Any, SorcarAgent.__mro__[1])
-    original = parent.run
-
-    def _run_proxy(self_agent: Any, **kwargs: Any) -> str:
-        printer = kwargs.get("printer") or getattr(self_agent, "printer", None)
-        if printer is not None:
-            printer.broadcast({"type": "text_delta", "text": _LIVE_TEXT})
-        drain = getattr(self_agent, "_drain_pending_user_messages", None)
+    if "finish" in tool_names(request):
         started.set()
         release.wait(timeout=30)
-        if drain is not None:
-            try:
-                drain()
-            except Exception:  # pragma: no cover — best-effort drain
-                pass
-        return str(yaml.dump({"success": True, "summary": "done"}))
-
-    parent.run = _run_proxy
-    return original
-
-
-def _wait_until(predicate: Any, timeout: float = 10.0) -> bool:
-    """Poll *predicate* every 10 ms up to *timeout* seconds."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.01)
-    return False
+    return finish_response()
 
 
 class TestResumeRunningFollowupInput(unittest.TestCase):
@@ -151,45 +106,53 @@ class TestResumeRunningFollowupInput(unittest.TestCase):
     the task finishes."""
 
     def setUp(self) -> None:
-        models = get_available_models()
-        if not models:
-            self.skipTest("no model API key configured")
-        self.model = models[0]
+        # Every worker ends before the model, the registry, the database
+        # and the directory are taken away, even when a later setUp step
+        # fails.  Those are retired as one unit (last-in first-out), and
+        # only once no worker the join gave up on is still running.
+        # Workers are found against this snapshot, so one that never
+        # reached the model is joined too.
+        self.earlier = set(threading.enumerate())
+        retire = contextlib.ExitStack()
+        self.addCleanup(retire_when_drained, retire.close)
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        retire.callback(shutil.rmtree, self.tmpdir, True)
+        retire.callback(restore_persistence, redirect_persistence(self.tmpdir))
         init_repo(self.tmpdir)
-        self.server, self.events, self.lock = _make_server()
+        self.printer = MemoryPrinter()
+        self.server = AgentServer(printer=self.printer)
         self.release = threading.Event()
         self.started = threading.Event()
-        self.original_run = _patch_grandparent_run_blocking(
-            self.release, self.started,
-        )
+        standin = StandInModelServer(functools.partial(_hold_run, self.release, self.started))
+        retire.callback(standin.stop)
+        self.model_config = standin.model_config
+        retire.callback(clear_agent_states)
+        self.addCleanup(self._end_run)
 
-    def tearDown(self) -> None:
+    def _end_run(self) -> None:
+        """Release the held run and wait until every worker the test started has exited."""
         self.release.set()
-        for state in agent_state.snapshot():
-            thread = state.task_thread
-            if thread is not None and thread.is_alive():
-                thread.join(timeout=30)
-        agent_state.agent_states.clear()
-        restore_sorcar_parent_run(self.original_run)
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        join_run_workers(self.earlier)
+
+    def _run(self, tab_id: str, prompt: str) -> None:
+        """Send a ``run`` of *prompt* in *tab_id*, on the stand-in model."""
+        self.server._handle_command({
+            "type": "run", "prompt": prompt,
+            "model": STANDIN_MODEL, "modelConfig": self.model_config,
+            "classifyTasks": False,
+            "workDir": self.tmpdir, "tabId": tab_id, "autoCommit": True,
+        })
 
     def _start_blocking_task(self, tab_id: str, prompt: str) -> None:
         """Launch a task in *tab_id* and wait until it is provably
-        inside the patched run loop."""
-        self.server._handle_command({
-            "type": "run", "prompt": prompt, "model": self.model,
-            "workDir": self.tmpdir, "tabId": tab_id, "autoCommit": True,
-        })
+        inside its run loop, held at the model call."""
+        self._run(tab_id, prompt)
         assert self.started.wait(timeout=30), (
-            "task worker thread never entered the patched run loop"
+            "task worker thread never reached the model call of its run loop"
         )
 
     def _events(self) -> list[dict[str, Any]]:
-        with self.lock:
-            return list(self.events)
+        return list(self.printer.emitted)
 
     def test_append_user_message_from_viewer_tab_reaches_live_agent(
         self,
@@ -265,14 +228,7 @@ class TestResumeRunningFollowupInput(unittest.TestCase):
         })
 
         mark = len(self._events())
-        self.release.set()
-        task_thread = launcher_state.task_thread
-        if task_thread is not None:
-            task_thread.join(timeout=30)
-        assert _wait_until(
-            lambda: launcher_state.task_thread is None,
-            timeout=30,
-        ), "task worker thread state was never cleaned up"
+        self._end_run()
 
         after_end = self._events()[mark:]
         running_false_viewer = [
@@ -307,30 +263,18 @@ class TestResumeRunningFollowupInput(unittest.TestCase):
             "type": "resumeSession", "chatId": chat_id, "tabId": tab_viewer,
         })
 
-        self.release.set()
-        assert _wait_until(
-            lambda: launcher_state.task_thread is None,
-            timeout=30,
-        ), "task worker thread state was never cleaned up"
-
+        self._end_run()
         self.started.clear()
+        self.release.clear()
 
-        self.server._handle_command({
-            "type": "run", "prompt": "second task from viewer",
-            "model": self.model, "workDir": self.tmpdir,
-            "tabId": tab_viewer, "autoCommit": True,
-        })
+        self._run(tab_viewer, "second task from viewer")
         assert self.started.wait(timeout=30), (
             "second task from the viewer tab never reached the agent "
             "run loop — the user's typed text was lost"
         )
 
-        viewer_state = agent_state.find_by_tab(tab_viewer)
-        assert viewer_state is not None
-        assert _wait_until(
-            lambda: viewer_state.task_thread is None,
-            timeout=30,
-        ), "second task did not complete"
+        assert agent_state.find_by_tab(tab_viewer) is not None
+        self._end_run()
 
 
 if __name__ == "__main__":

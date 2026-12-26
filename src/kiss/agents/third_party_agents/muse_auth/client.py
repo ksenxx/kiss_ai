@@ -30,6 +30,9 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +60,7 @@ __all__ = [
     "MuseAuthError",
     "MuseBoundarySession",
     "SurrogateCredentials",
+    "approving",
     "clear_credentials",
     "enrolled_services",
     "grant",
@@ -70,6 +74,10 @@ __all__ = [
 ]
 
 _DEFAULT_TIMEOUT = 120.0
+
+# The ID and action of the pinned grant the boundary requests of this
+# context carry (:func:`approving`).
+_APPROVAL: ContextVar[tuple[str, str]] = ContextVar("muse_auth_approval", default=("", ""))
 
 
 class MuseAuthError(RuntimeError):
@@ -591,36 +599,62 @@ def clear_credentials(service: str, generation: str | None = None) -> None:
     _checked({"op": "clear_credentials", "service": service, "generation": generation})
 
 
-def grant(service: str, action: str, scope: str, ttl: float = 0.0) -> str:
+def grant(
+    service: str, action: str, scope: str, ttl: float = 0.0, pinned: bool = False,
+) -> str:
     """Record a user approval for asked actions (Muse grant semantics).
 
     Args:
         service: Connector service name.
         action: ``"read"`` or ``"write"``.
         scope: ``"once"``, ``"session"``, ``"perpetual"``, or ``"ttl"``.
-        ttl: Lifetime in seconds for the ``ttl`` scope.
+        ttl: Lifetime in seconds for the ``ttl`` scope; for ``once``, the
+            most the grant waits for its request when positive.
+        pinned: Only the requests made under :func:`approving` with the
+            returned ID may use the grant.
 
     Returns:
         The new grant's ID.
     """
     service = channel_accounts.service(service)
     reply = _checked({"op": "grant", "service": service, "action": action,
-                      "scope": scope, "ttl": ttl})
+                      "scope": scope, "ttl": ttl, "pinned": pinned})
     return str(reply["grant_id"])
 
 
-def revoke(service: str, action: str = "") -> int:
-    """Revoke grants for a service (optionally one action class).
+@contextmanager
+def approving(grant_id: str, action: str) -> Iterator[None]:
+    """Have the boundary requests made in this context carry the pinned grant *grant_id*.
+
+    The Sentinel approves an asked *action* (the grant's: ``"read"`` or
+    ``"write"``) of such a request with that grant alone (see
+    :func:`grant`); a request of the other action is decided as one
+    without the grant.  The context is this thread's (a
+    :class:`~contextvars.ContextVar`): a request made by another thread
+    carries no grant and is asked about as any other.
+    """
+    token = _APPROVAL.set((grant_id, action))
+    try:
+        yield
+    finally:
+        _APPROVAL.reset(token)
+
+
+def revoke(service: str, action: str = "", grant_id: str = "") -> int:
+    """Revoke grants for a service (optionally one action class, or one grant).
 
     Args:
         service: Connector service name.
         action: Action class filter; empty revokes all.
+        grant_id: The ID :func:`grant` returned; empty revokes every
+            grant the other filters match.
 
     Returns:
         Number of grants removed.
     """
     service = channel_accounts.service(service)
-    return int(_checked({"op": "revoke", "service": service, "action": action})["removed"])
+    payload = {"op": "revoke", "service": service, "action": action, "grant_id": grant_id}
+    return int(_checked(payload)["removed"])
 
 
 def stop_daemon(timeout: float = 10.0) -> bool:
@@ -697,6 +731,8 @@ def _boundary_call(
             # When the caller's time is up, on the clock the daemon reads
             # too: a request that waited for a worker has that much less.
             "deadline": time.monotonic() + timeout,
+            "grant_id": _APPROVAL.get()[0],
+            "grant_action": _APPROVAL.get()[1],
         },
         timeout=timeout,
     )

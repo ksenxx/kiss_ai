@@ -39,7 +39,7 @@ def _git(repo: Path, *args: str) -> str:
     """Run git in *repo* and return stdout."""
     return subprocess.run(
         ["git", "-C", str(repo), *args],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=60,
     ).stdout
 
 

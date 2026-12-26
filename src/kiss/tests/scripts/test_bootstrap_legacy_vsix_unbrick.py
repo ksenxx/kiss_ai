@@ -25,17 +25,12 @@ mocks) at a vsix-tracking "v1" release, and publish a "v2" release that
 drops the vsix -- the transition every old clone goes through once.
 """
 
-import os
-import shutil
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
 from kiss.tests.conftest import posix_only
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
-SCRIPT = REPO_ROOT / "scripts" / "install.sh"
+from kiss.tests.scripts.bootstrap_sandbox import BootstrapSandbox, git
 
 pytestmark = posix_only("runs the real bash bootstrap scripts/install.sh")
 VSIX_REL = "src/kiss/agents/vscode/kiss-sorcar.vsix"
@@ -49,80 +44,31 @@ exit 0
 """
 
 
-def _git(repo: Path, *args: str, env: dict[str, str]) -> str:
-    """Run git in *repo* with the sandbox env, returning stripped stdout."""
-    result = subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
-         "-C", str(repo), *args],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-class BootstrapUnbricksVsixTest(unittest.TestCase):
+class BootstrapUnbricksVsixTest(BootstrapSandbox):
     """scripts/install.sh recovers clones an old installer left bricked."""
 
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="kiss-bootstrap-vsix-"))
-        self.home = self.tmp / "home"
-        self.home.mkdir()
-        self.env = {
-            **{
-                k: v
-                for k, v in os.environ.items()
-                if k not in ("KISS_HOME", "KISS_UPDATE_LOCK_HELD")
-            },
-            "HOME": str(self.home),
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
-        self.origin = self.tmp / "origin.git"
-        subprocess.run(
-            ["git", "init", "--bare", "-q", "-b", "main", str(self.origin)],
-            check=True, capture_output=True, env=self.env,
-        )
+        super().setUp()
         self.seed = self.tmp / "seed"
         (self.seed / Path(VSIX_REL).parent).mkdir(parents=True)
-        _git(self.seed, "init", "-q", "-b", "main", env=self.env)
+        git(self.seed, "init", "-q", "-b", "main", env=self.env)
         (self.seed / ".gitignore").write_text("*.vsix\n")
         (self.seed / "install.sh").write_text(STUB_INSTALL_SH.format(tag="v1"))
         (self.seed / "install.sh").chmod(0o755)
         (self.seed / VSIX_REL).write_bytes(RELEASE_V1)
-        _git(self.seed, "add", ".gitignore", "install.sh", env=self.env)
-        _git(self.seed, "add", "-f", VSIX_REL, env=self.env)
-        _git(self.seed, "commit", "-q", "-m", "Release v1", env=self.env)
-        _git(self.seed, "push", "-q", str(self.origin), "main", env=self.env)
-        (self.home / ".kiss").mkdir()
-        self.clone = self.home / ".kiss" / "kiss_ai"
-        subprocess.run(
-            ["git", "clone", "-q", str(self.origin), str(self.clone)],
-            check=True, capture_output=True, env=self.env,
-        )
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        git(self.seed, "add", ".gitignore", "install.sh", env=self.env)
+        git(self.seed, "add", "-f", VSIX_REL, env=self.env)
+        git(self.seed, "commit", "-q", "-m", "Release v1", env=self.env)
+        git(self.seed, "push", "-q", str(self.origin), "main", env=self.env)
+        self.clone = self._clone()
 
     def _push_release_v2(self) -> None:
         """Publish release v2: the vsix is gone, install.sh has a new stub tag."""
         (self.seed / "install.sh").write_text(STUB_INSTALL_SH.format(tag="v2"))
-        _git(self.seed, "add", "install.sh", env=self.env)
-        _git(self.seed, "rm", "-q", "--", VSIX_REL, env=self.env)
-        _git(self.seed, "commit", "-q", "-m", "Release v2", env=self.env)
-        _git(self.seed, "push", "-q", str(self.origin), "main", env=self.env)
-
-    def _run_bootstrap(self) -> subprocess.CompletedProcess[str]:
-        """Run the real scripts/install.sh in the sandbox HOME."""
-        return subprocess.run(
-            ["bash", str(SCRIPT)],
-            cwd=self.tmp,
-            env=self.env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        git(self.seed, "add", "install.sh", env=self.env)
+        git(self.seed, "rm", "-q", "--", VSIX_REL, env=self.env)
+        git(self.seed, "commit", "-q", "-m", "Release v2", env=self.env)
+        git(self.seed, "push", "-q", str(self.origin), "main", env=self.env)
 
     def _assert_updated_to_v2(
         self, result: subprocess.CompletedProcess[str]
@@ -131,18 +77,18 @@ class BootstrapUnbricksVsixTest(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(
-            _git(self.clone, "rev-parse", "HEAD", env=self.env),
-            _git(self.origin, "rev-parse", "main", env=self.env),
+            git(self.clone, "rev-parse", "HEAD", env=self.env),
+            git(self.origin, "rev-parse", "main", env=self.env),
             f"clone is not at origin's tip — the bootstrap did not "
             f"update:\n{output}",
         )
         # A copy may linger on disk as an ignored file (``*.vsix``); what
         # matters is that git no longer tracks it and the tree is clean.
         self.assertEqual(
-            _git(self.clone, "status", "--porcelain", env=self.env), "",
+            git(self.clone, "status", "--porcelain", env=self.env), "",
         )
         self.assertEqual(
-            _git(self.clone, "ls-files", "-v", "--", VSIX_REL, env=self.env), "",
+            git(self.clone, "ls-files", "-v", "--", VSIX_REL, env=self.env), "",
             "the vsix is still in the index after the release that removed it",
         )
         self.assertEqual(
@@ -162,8 +108,8 @@ class BootstrapUnbricksVsixTest(unittest.TestCase):
         stash and reset ALL fail and the old v1 install.sh runs.
         """
         (self.clone / VSIX_REL).write_bytes(STALE)
-        _git(self.clone, "update-index", "--skip-worktree", "--", VSIX_REL,
-             env=self.env)
+        git(self.clone, "update-index", "--skip-worktree", "--", VSIX_REL,
+            env=self.env)
         self._push_release_v2()
 
         self._assert_updated_to_v2(self._run_bootstrap())
@@ -180,24 +126,24 @@ class BootstrapUnbricksVsixTest(unittest.TestCase):
         v3 push must update again through the normal fast-forward path.
         """
         (self.clone / VSIX_REL).write_bytes(STALE)
-        _git(self.clone, "stash", "push", "-q", "--include-untracked",
-             "-m", "install.sh auto-stash", env=self.env)
+        git(self.clone, "stash", "push", "-q", "--include-untracked",
+            "-m", "install.sh auto-stash", env=self.env)
         self._push_release_v2()
-        _git(self.clone, "pull", "-q", "--ff-only", env=self.env)
+        git(self.clone, "pull", "-q", "--ff-only", env=self.env)
         pop = subprocess.run(
             ["git", "-C", str(self.clone), "stash", "pop"],
             env=self.env, capture_output=True, text=True,
         )
         self.assertNotEqual(pop.returncode, 0, "expected the pop to conflict")
         self.assertNotEqual(
-            _git(self.clone, "ls-files", "-u", env=self.env), "",
+            git(self.clone, "ls-files", "-u", env=self.env), "",
             "expected unmerged VSIX stages",
         )
 
         result = self._run_bootstrap()
         self._assert_updated_to_v2(result)
         self.assertEqual(
-            _git(self.clone, "ls-files", "-u", env=self.env), "",
+            git(self.clone, "ls-files", "-u", env=self.env), "",
             "unmerged stages survived the bootstrap",
         )
 

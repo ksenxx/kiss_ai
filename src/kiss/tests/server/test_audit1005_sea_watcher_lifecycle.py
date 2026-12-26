@@ -22,6 +22,7 @@ WebSocket client:
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
 import shutil
@@ -31,12 +32,13 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar import sea_commands
 from kiss.server import agent_state
 from kiss.server.web_server import RemoteAccessServer, WebPrinter
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
 from kiss.tests.local_ws import LocalReader, open_local_connection
+from kiss.tests.persistence_helpers import redirect_db, restore_db
+from kiss.tests.server.parallel_agent_harness import restore_env
 from kiss.tests.server.pause import Pause
 
 
@@ -46,9 +48,16 @@ def _watcher_threads() -> list[threading.Thread]:
     ]
 
 
-def _on_broadcast_thread(_locals: dict[str, Any]) -> bool:
-    """Pause predicate: the entering thread is the detached SEA-command broadcaster."""
-    return threading.current_thread().name == "kiss-sea-commands-broadcast"
+def _on_broadcast_thread(held: list[threading.Thread], _locals: dict[str, Any]) -> bool:
+    """Pause predicate: the entering thread is the detached SEA-command broadcaster.
+
+    Every such thread is appended to *held*, so the test can join it.
+    """
+    thread = threading.current_thread()
+    if thread.name != "kiss-sea-commands-broadcast":
+        return False
+    held.append(thread)
+    return True
 
 
 async def _serve(
@@ -68,33 +77,25 @@ class _PrivateHomeCase(IsolatedAsyncioTestCase):
     """A server that is not started yet, in a KISS home of the test's own."""
 
     async def asyncSetUp(self) -> None:
+        # Each change registers its undo at once: a later set-up step that
+        # raises skips asyncTearDown, never these cleanups (run in reverse).
         reset_sea_registry()
+        self.addCleanup(reset_sea_registry)
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
         kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True)
         # A private KISS home: the test writes its own ``SEAS.md`` there
         # and never touches the suite-wide one.
-        self.saved_home = os.environ.get("KISS_HOME")
+        self.addCleanup(restore_env, "KISS_HOME", os.environ.get("KISS_HOME"))
         os.environ["KISS_HOME"] = str(kiss_dir)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.addCleanup(restore_db, redirect_db(kiss_dir))
+        self.addCleanup(agent_state.agent_states.clear)
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
-
-    async def asyncTearDown(self) -> None:
-        reset_sea_registry()
-        if self.saved_home is None:
-            os.environ.pop("KISS_HOME", None)
-        else:
-            os.environ["KISS_HOME"] = self.saved_home
-        th._DB_PATH, th._KISS_DIR = self.saved
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
 class SeaWatcherStartTest(_PrivateHomeCase):
@@ -134,11 +135,9 @@ class SeaWatcherLifecycleTest(_PrivateHomeCase):
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
+        # Registered before the start, so a start that raises is stopped too.
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        await super().asyncTearDown()
 
     async def _recv_until(
         self,
@@ -220,8 +219,10 @@ class SeaWatcherLifecycleTest(_PrivateHomeCase):
         sea_commands.seas_md_path().write_text(f"{folder}\n", encoding="utf-8")
         await asyncio.to_thread(sea_commands.refresh_registry)
         reader, writer = await open_local_connection(self.server)
+        held: list[threading.Thread] = []
         try:
-            with Pause(WebPrinter.broadcast_to_user.__code__, _on_broadcast_thread) as pause:
+            matching = functools.partial(_on_broadcast_thread, held)
+            with Pause(WebPrinter.broadcast_to_user.__code__, matching) as pause:
                 # A notification on the loop (a rescan made there) starts
                 # the detached broadcaster; it is held at its send, after
                 # its last registry check.
@@ -234,15 +235,18 @@ class SeaWatcherLifecycleTest(_PrivateHomeCase):
                 newer = await self._recv_until(reader, "seaCommands")
                 self.assertIn("stalecmdtwo", newer["commands"])
                 pause.release()
-            for thread in threading.enumerate():
-                if thread.name == "kiss-sea-commands-broadcast":
-                    await asyncio.to_thread(thread.join, 30)
+            for thread in held:
+                await asyncio.to_thread(thread.join, 30)
+                self.assertFalse(thread.is_alive(), "the released broadcaster did not finish")
             # Everything the broadcaster sent precedes this probe's reply.
             writer.write(json.dumps({"type": "activeTasksQuery"}).encode() + b"\n")
             await writer.drain()
             last = newer
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 10
             while True:
-                line = await asyncio.wait_for(reader.readline(), 10)
+                line = await asyncio.wait_for(reader.readline(), max(0.0, deadline - loop.time()))
+                self.assertTrue(line, "connection closed before the probe's reply")
                 event = json.loads(line)
                 if event.get("type") == "activeTasksResponse":
                     break

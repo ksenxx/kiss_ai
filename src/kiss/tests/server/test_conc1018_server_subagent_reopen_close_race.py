@@ -28,16 +28,18 @@ subscribed or pinned for the tab, with no page closing it.
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import uuid
 from typing import Any
 
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar import persistence as _persistence
-from kiss.core.models.model_info import get_available_models
+from kiss.agents.sorcar.agent_dispatch import run_agents_parallel
+from kiss.core import config as config_module
 from kiss.server.server import AgentServer
 from kiss.tests.server.pause import Pause
-from kiss.tests.server.test_subagent_tabs_two_clients import _fan_out
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 PARENT_PROMPT = "fan out one sub-agent conc1018"
@@ -45,12 +47,45 @@ CHILD_MARK = "CONC1018CHILD"
 STEP_TOOL = "conc1018_step"
 
 
+def _fan_out(agent: Any, tasks: list[str]) -> None:
+    """Call ``run_parallel`` from *agent* as the model does, framed by its tool events.
+
+    The children are daemon sub-tasks of the calling task
+    (:func:`run_agents_parallel`, dispatched to the harness daemon).
+    """
+    tool_input = {"tasks": json.dumps(tasks)}
+    agent.printer.print(
+        "run_parallel", type="tool_call", tool_input=tool_input,
+        call_id=uuid.uuid4().hex,
+    )
+    results = run_agents_parallel(agent.work_dir, tasks, parent_agent=agent)
+    agent.printer.print(
+        results, type="tool_result", tool_name="run_parallel",
+        tool_input=tool_input, is_error=False, interrupted=False,
+    )
+
+
+def _put_env(name: str, value: str | None) -> None:
+    """Set environment variable *name* to *value*, or remove it for ``None``."""
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+
+
 class SubagentResumeCloseRaceTest(TwoClientHarness):
     """A resume racing a close: the resumed tab keeps the live fan-out."""
 
     def setUp(self) -> None:
-        if not get_available_models():
-            self.skipTest("no model credentials: the daemon refuses every run")
+        # The daemon admits a run only with a model it has a credential
+        # for; the stubbed loop below never calls one, so a stand-in key
+        # makes the test independent of the host's credentials.  Both the
+        # environment and the config get it: the daemon re-reads the keys
+        # from the environment into the config.
+        keys = config_module.DEFAULT_CONFIG
+        self.addCleanup(setattr, keys, "OPENAI_API_KEY", keys.OPENAI_API_KEY)
+        self.addCleanup(_put_env, "OPENAI_API_KEY", os.environ.get("OPENAI_API_KEY"))
+        os.environ["OPENAI_API_KEY"] = keys.OPENAI_API_KEY = "kiss-conc1018-standin-key"
         super().setUp()
         self._cron_stop = cron_agent.start_scheduler_thread(
             interval=3600,

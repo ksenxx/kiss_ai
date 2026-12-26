@@ -4,31 +4,17 @@
 # add your name here
 """End-to-end tests for the bundled ccxbestrouter SEA: the bestrouter on Claude Code and Codex.
 
-The agent run uses the scripted local chat-completions server configured
-the way the daemon configures the SEA; the models are checked against the
-real catalog.
+The models are checked against the real catalog.  The loader and agent-run
+tests shared by the provider variants are in ``test_orbestrouter_sea``.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
-
 from kiss.agents.seas.bestrouter import bestrouter_sea
 from kiss.agents.seas.ccxbestrouter import ccxbestrouter_sea
 from kiss.agents.seas.ccxbestrouter.ccxbestrouter_sea import CcxbestrouterSea
-from kiss.agents.sorcar import sea_commands
-from kiss.agents.sorcar.sea_apply import apply_sea
 from kiss.core.models.model_info import MODEL_INFO, _strip_thinking_alias, is_known_model
-from kiss.tests.agents.seas.conftest import run_sea
-from kiss.tests.agents.seas.sea_contract import (
-    assert_no_removed_getters,
-    system_message,
-    tool_names,
-)
-from kiss.tests.agents.sorcar.local_model_server import finish_body
-
-_SEA_PATH = Path(ccxbestrouter_sea.__file__).resolve()
+from kiss.tests.agents.seas.sea_contract import assert_no_removed_getters
 
 
 def test_models_are_the_claude_code_and_codex_catalog_entries() -> None:
@@ -101,27 +87,3 @@ def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None
     assert f", writes on {ccxbestrouter_sea.WRITER_MODEL}, " in description
     assert "/ccxbestrouter <task>" in description
     assert_no_removed_getters(ccxbestrouter_sea)
-
-
-def test_agent_file_loader_pins_the_claude_code_simple_model() -> None:
-    """The only setting is the model; the daemon-side loader pins it and stages the protocol."""
-    assert sea_commands.sea_settings(_SEA_PATH) == {"model": ccxbestrouter_sea.SIMPLE_MODEL}
-    cmd: dict[str, Any] = {"seaPath": str(_SEA_PATH), "toolProfile": "full", "model": "x"}
-    assert apply_sea(cmd) == {"model"}
-    assert cmd["model"] == ccxbestrouter_sea.SIMPLE_MODEL
-    assert cmd["systemPromptHook"]("BASE") == "BASE\n\n" + ccxbestrouter_sea.SYSTEM_PROMPT
-    assert cmd["toolsHook"]([finish_body]) == [finish_body]
-
-
-def test_agent_run_carries_the_protocol_in_its_system_prompt(tmp_path: Path) -> None:
-    """A scripted run sees the protocol once, after the default prompt; run_agent is offered."""
-    run = sea_commands.evaluate_sea([CcxbestrouterSea()], "say hello")
-    parsed, agentic = run_sea(run, [finish_body("<p>hello</p>")], tmp_path, max_steps=2)
-    assert parsed["success"] is True and "hello" in parsed["summary"]
-    (request,) = agentic
-    names = tool_names(request)
-    assert {"run_parallel", "run_agent", "Read", "Edit", "finish"} <= names, names
-    system = system_message(request)
-    assert system.count(ccxbestrouter_sea.SYSTEM_PROMPT) == 1
-    assert system.index(ccxbestrouter_sea.SYSTEM_PROMPT) > system.index("</identity>")
-    assert "## Model routing protocol (bestrouter)" not in system

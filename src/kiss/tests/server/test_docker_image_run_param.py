@@ -27,112 +27,46 @@ The tests skip when no Docker daemon is reachable.
 
 from __future__ import annotations
 
-import os
 import uuid
-from typing import Any, cast
+from typing import Any
 
-import docker
 import pytest
 
-from kiss.agents.sorcar import local_endpoint
-from kiss.core.kiss_agent import KISSAgent
 from kiss.server import sorcar
-from kiss.tests.server.conftest import docker_available
-from kiss.tests.server.test_append_basic_tools import DaemonRunApiHarness
-
-IMAGE = "python:3.11-slim"
-
+from kiss.tests.agents.sorcar.docker_test_containers import (
+    is_docker_available,
+    sleeping_container,
+)
+from kiss.tests.server.docker_run_harness import DockerRunHarness
 
 pytestmark = [
     pytest.mark.slow,
-    pytest.mark.skipif(not docker_available(), reason="Docker daemon is not running"),
+    pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not running"),
 ]
 
 
-class DockerImageRunParamTest(DaemonRunApiHarness):
+class DockerImageRunParamTest(DockerRunHarness):
     """``docker_image`` must put the executor's tools inside the named container."""
 
     def setUp(self) -> None:
         super().setUp()
-        # A ``run_parallel`` child is a daemon sub-task: the dispatch
-        # reaches the daemon through the endpoint file, so point it at
-        # this harness's daemon rather than the machine's.
-        self._saved_endpoint_env = os.environ.get(local_endpoint.LOCAL_ENDPOINT_ENV)
-        os.environ[local_endpoint.LOCAL_ENDPOINT_ENV] = self.endpoint_file
-        self.client = docker.from_env()
-        self.container = self.client.containers.run(
-            IMAGE, command="sleep infinity", detach=True, working_dir="/srv",
+        self.container = sleeping_container(
+            self.docker_stack, self.docker, working_dir="/srv",
             name=f"kiss-attach-test-{uuid.uuid4().hex[:8]}",
         )
         assert self.container.id is not None
         self.short_id: str = self.container.id[:12]
 
-    def tearDown(self) -> None:
-        try:
-            self.container.remove(force=True)
-        finally:
-            if self._saved_endpoint_env is None:
-                os.environ.pop(local_endpoint.LOCAL_ENDPOINT_ENV, None)
-            else:
-                os.environ[local_endpoint.LOCAL_ENDPOINT_ENV] = self._saved_endpoint_env
-            super().tearDown()
+    def inspect(self, tools: dict[str, Any], container_id: str | None) -> dict[str, Any]:
+        """Record ``cat /etc/hostname; pwd`` and the ``Read`` of a file written with ``Write``.
 
-    def _install_tool_running_stub(
-        self, calls: list[dict[str, Any]], run_parallel_task: str = "",
-    ) -> None:
-        """Swap the executor LLM loop for a stub that exercises the tools it gets.
-
-        Args:
-            calls: Receives, per task-executor session, the tool names,
-                the ``Bash`` output of ``cat /etc/hostname; pwd``, the
-                ``Read`` output of a file the stub wrote with ``Write``,
-                and the container id the ``run_commands_parallel`` tool is
-                bound to (``None`` on the host).
-            run_parallel_task: When non-empty, the top-level session calls
-                ``run_parallel`` with this one task, so a child session
-                (also served by this stub) is recorded too.
+        The file is ``/srv/note.txt`` in a container, ``note.txt`` of the
+        repo on the host.
         """
-
-        host_dir = self.repo
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                return ""
-            arguments = dict(kwargs.get("arguments") or {})
-            if "task_description" not in arguments:
-                self_agent.step_count = 1
-                return "result: prior progress\n"
-            tools = {getattr(t, "__name__", "?"): t for t in kwargs.get("tools") or []}
-            record: dict[str, Any] = {
-                "tool_names": list(tools), "task": arguments["task_description"],
-            }
-            manager = getattr(tools["run_commands_parallel"], "__self__", None)
-            record["container_id"] = getattr(getattr(manager, "container", None), "id", None)
-            record["bash"] = tools["Bash"]("cat /etc/hostname; pwd", "where am I")
-            note = "/srv/note.txt" if record["container_id"] else f"{host_dir}/note.txt"
-            tools["Write"](note, "written by the stub\n")
-            record["read"] = tools["Read"](note)
-            if run_parallel_task and run_parallel_task not in record["task"]:
-                record["run_parallel"] = tools["run_parallel"](f'["{run_parallel_task}"]')
-            calls.append(record)
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0001
-            self_agent.step_count = 1
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:  # pragma: no branch
-                printer.print(raw, type="result", step_count=1, total_tokens=1, cost="$0.0001")
-            return raw
-
-        cast(Any, KISSAgent).run = stub_run
-
-    @staticmethod
-    def _parent_and_child(calls: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
-        """The recorded parent session (the one that fanned out) and its child."""
-        parents = [c for c in calls if "run_parallel" in c]
-        children = [c for c in calls if "run_parallel" not in c]
-        assert len(parents) == 1 and len(children) == 1, calls
-        return parents[0], children[0]
+        bash = tools["Bash"]("cat /etc/hostname; pwd", "where am I")
+        note = "/srv/note.txt" if container_id else f"{self.repo}/note.txt"
+        tools["Write"](note, "written by the stub\n")
+        return {"bash": bash, "read": tools["Read"](note)}
 
     def test_attach_runs_tools_in_the_named_container(self) -> None:
         """``container:<id>`` attaches Bash/Read/Write to the running container.
@@ -145,7 +79,7 @@ class DockerImageRunParamTest(DaemonRunApiHarness):
         Docker run) and the container survives the task.
         """
         calls: list[dict[str, Any]] = []
-        self._install_tool_running_stub(calls)
+        self.install_tool_running_stub(calls)
         result = sorcar.run(
             "attach task",
             work_dir=self.repo,
@@ -176,7 +110,7 @@ class DockerImageRunParamTest(DaemonRunApiHarness):
         fan-out.
         """
         calls: list[dict[str, Any]] = []
-        self._install_tool_running_stub(calls, run_parallel_task="child task")
+        self.install_tool_running_stub(calls, run_parallel_task="child task")
         result = sorcar.run(
             "parent task; use a sub-agent",
             work_dir=self.repo,
@@ -186,7 +120,7 @@ class DockerImageRunParamTest(DaemonRunApiHarness):
             timeout=180,
         )
         assert result.success is True, result.text
-        parent, child = self._parent_and_child(calls)
+        parent, child = self.parent_and_child(calls)
         assert "child task" in child["task"], child
         assert "agent ok" in parent["run_parallel"], parent["run_parallel"]
         assert child["container_id"] == self.container.id
@@ -195,7 +129,7 @@ class DockerImageRunParamTest(DaemonRunApiHarness):
     def test_sea_docker_image_setting_attaches(self) -> None:
         """A SEA's ``settings()["docker_image"]`` selects the container."""
         calls: list[dict[str, Any]] = []
-        self._install_tool_running_stub(calls)
+        self.install_tool_running_stub(calls)
         script = self._write_py(
             "attach_sea.py",
             f'''
@@ -224,7 +158,7 @@ class DockerImageRunParamTest(DaemonRunApiHarness):
     def test_sea_docker_image_setting_must_be_a_string(self) -> None:
         """A non-string ``settings()["docker_image"]`` fails the task with the diagnostic."""
         calls: list[dict[str, Any]] = []
-        self._install_tool_running_stub(calls)
+        self.install_tool_running_stub(calls)
         script = self._write_py(
             "bad_attach_sea.py",
             '''
@@ -258,7 +192,7 @@ class DockerImageRunParamTest(DaemonRunApiHarness):
     def test_malformed_wire_value_runs_on_the_host(self) -> None:
         """A non-string ``dockerImage`` wire field means "host": no container, host Bash."""
         calls: list[dict[str, Any]] = []
-        self._install_tool_running_stub(calls)
+        self.install_tool_running_stub(calls)
         self._raw_daemon_run({"dockerImage": 123})
         assert len(calls) == 1, calls
         assert "bash_job" in calls[0]["tool_names"]

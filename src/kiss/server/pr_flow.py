@@ -203,7 +203,8 @@ def _gh(work_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _gh_pull_request(work_path: Path, repo: str, pr: _PullRequest) -> PrOutcome:
-    """Find the open pull request of ``pr.head`` in GitHub's *repo*, or create one, with ``gh``.
+    """Find the open pull request of ``pr.head`` into ``pr.base`` in GitHub's *repo*, or create
+    one, with ``gh``: an open one of that head into another base is not this press's.
 
     Each call names *repo*, the repository that was pushed to.  Left to
     choose, ``gh`` takes the one its own settings name (``GH_REPO``, a
@@ -214,8 +215,8 @@ def _gh_pull_request(work_path: Path, repo: str, pr: _PullRequest) -> PrOutcome:
         error line.
     """
     found = _gh(
-        work_path, "pr", "list", f"--repo={repo}", f"--head={pr.head}", "--state=open",
-        "--json=url", "--jq=.[].url",
+        work_path, "pr", "list", f"--repo={repo}", f"--base={pr.base}", f"--head={pr.head}",
+        "--state=open", "--json=url", "--jq=.[].url",
     )
     if found.returncode == 0:  # pragma: no cover — GitHub answers for its own repositories only
         return _reused_or_created(work_path, repo, pr, found.stdout.split())
@@ -225,7 +226,8 @@ def _gh_pull_request(work_path: Path, repo: str, pr: _PullRequest) -> PrOutcome:
 def _reused_or_created(  # pragma: no cover — runs on GitHub's answer (see _gh_pull_request)
     work_path: Path, repo: str, pr: _PullRequest, open_urls: list[str],
 ) -> PrOutcome:
-    """Return the first of *open_urls*, the head branch's open pull requests, or create one."""
+    """Return the first of *open_urls*, the head branch's open pull requests into the base, or
+    create one."""
     if open_urls:
         return PrOutcome(True, f"Pull request updated: {open_urls[0]}", url=open_urls[0])
     made = _gh(

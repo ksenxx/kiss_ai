@@ -33,6 +33,12 @@ the fold of a piece that megabytes of marks keep from ending) is one
 pass over it, well under a second for the largest file a skill may
 hold, 5 MiB.
 
+The calls of the pattern rules add up: each rule is tried at every
+position of every line, one to three seconds for each MiB of text, so
+up to a minute for the largest skill (20 MiB) and five for the largest
+extension or plugin (100 MiB).  They run on the thread of the install,
+which holds no lock while its files are checked.
+
 The same rules read the files of an extension or a plugin
 (:mod:`kiss.agents.sorcar.package_check`), which says what it is and
 which of its files have a frontmatter the agent parses.

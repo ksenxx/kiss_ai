@@ -28,7 +28,7 @@ from typing import Any
 from kiss.agents.sorcar.docker_manager import DockerManager
 from kiss.agents.sorcar.docker_tools import DockerTools
 from kiss.agents.sorcar.useful_tools import _CAPTURE_CHARS
-from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
+from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available, sha256_in
 
 ONE_MIB = 1024 * 1024
 
@@ -45,14 +45,14 @@ def _lines(total_bytes: int, tag: str) -> str:
 
 
 def _pools(env: DockerManager) -> int:
-    """Connection pools the SDK client holds to the daemon (0 once closed)."""
-    adapter: Any = env.client.api.get_adapter("http+docker://localhost")
-    return len(adapter.pools)
+    """Connection pools the SDK client holds to the daemon (0 once closed).
 
-
-def _sha256_in(env: DockerManager, path: str) -> str:
-    """The SHA-256 the container computes for *path*."""
-    return env.Bash(f"sha256sum {path}", "hash").split()[0]
+    The adapter is the one the client's transport mounted: docker-py's
+    own for a Unix socket or SSH (``pools``), requests' for TCP
+    (``poolmanager.pools``).
+    """
+    adapter: Any = env.client.api.get_adapter(env.client.api.base_url)
+    return len(adapter.pools if hasattr(adapter, "pools") else adapter.poolmanager.pools)
 
 
 @unittest.skipUnless(is_docker_available(), "Docker daemon is not running")
@@ -64,13 +64,8 @@ class TestLargePayloads(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.env = DockerManager("python:3.11-slim")
-        cls.env.open()
+        cls.env = cls.enterClassContext(DockerManager(IMAGE))
         cls.tools = DockerTools(cls.env.Bash)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.env.close()
 
     def test_read_bytes_returns_a_file_past_the_capture_cap_uncut(self) -> None:
         """``read_bytes`` keeps every byte of a fetch past the capture cap; ``Bash`` cuts it.
@@ -92,7 +87,7 @@ class TestLargePayloads(unittest.TestCase):
         result = self.tools.Write("/tmp/large/one_mib.txt", content)
         self.assertIn("Successfully wrote", result)
         self.assertEqual(
-            _sha256_in(self.env, "/tmp/large/one_mib.txt"),
+            sha256_in(self.env, "/tmp/large/one_mib.txt"),
             hashlib.sha256(content.encode()).hexdigest(),
         )
         last = content.splitlines()[-1]
@@ -102,9 +97,11 @@ class TestLargePayloads(unittest.TestCase):
 
     def test_overwrite_with_smaller_content_truncates(self) -> None:
         """A multi-piece write followed by a short one leaves only the short one."""
-        self.tools.Write("/tmp/large/shrink.txt", _lines(300_000, "first"))
-        self.tools.Write("/tmp/large/shrink.txt", "tiny\n")
-        self.assertEqual(self.env.Bash("cat /tmp/large/shrink.txt", "cat").split("\n")[0], "tiny")
+        first = _lines(300_000, "first")
+        self.assertIn("Successfully wrote", self.tools.Write("/tmp/large/shrink.txt", first))
+        self.assertEqual(self.env.read_bytes("/tmp/large/shrink.txt"), first.encode())
+        self.assertIn("Successfully wrote", self.tools.Write("/tmp/large/shrink.txt", "tiny\n"))
+        self.assertEqual(self.env.read_bytes("/tmp/large/shrink.txt"), b"tiny\n")
 
     def test_edit_with_large_strings(self) -> None:
         """Edit with a 150 KB old_string and a 200 KB new_string, replace_all."""
@@ -116,7 +113,7 @@ class TestLargePayloads(unittest.TestCase):
         self.assertIn("Successfully replaced 2 occurrence(s)", result)
         expected = head + new + "MIDDLE\n" + new + tail
         self.assertEqual(
-            _sha256_in(self.env, "/tmp/large/edit.txt"),
+            sha256_in(self.env, "/tmp/large/edit.txt"),
             hashlib.sha256(expected.encode()).hexdigest(),
         )
         # The payload file of the edit is gone, whatever the outcome.
@@ -131,7 +128,7 @@ class TestLargePayloads(unittest.TestCase):
         result = self.tools.Edit("/tmp/large/nul.txt", "\x00b\x00", "\x00B\x00")
         self.assertIn("Successfully replaced", result)
         self.assertEqual(
-            _sha256_in(self.env, "/tmp/large/nul.txt"),
+            sha256_in(self.env, "/tmp/large/nul.txt"),
             hashlib.sha256(b"a\x00B\x00c\n").hexdigest(),
         )
 
@@ -145,13 +142,8 @@ class TestLargePayloadsWithoutPython(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.env = DockerManager("debian:13")
-        cls.env.open()
+        cls.env = cls.enterClassContext(DockerManager("debian:13"))
         cls.tools = DockerTools(cls.env.Bash)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.env.close()
 
     def test_no_python(self) -> None:
         """The image really lacks Python, so Edit takes the Perl path."""
@@ -166,7 +158,7 @@ class TestLargePayloadsWithoutPython(unittest.TestCase):
         result = self.tools.Edit("/tmp/perl.txt", old, new)
         self.assertIn("Successfully replaced 1 occurrence(s)", result)
         self.assertEqual(
-            _sha256_in(self.env, "/tmp/perl.txt"),
+            sha256_in(self.env, "/tmp/perl.txt"),
             hashlib.sha256(("x\n" + new + "y\n").encode()).hexdigest(),
         )
         self.assertIn("none", self.env.Bash("ls /tmp/.kiss-edit-* 2>/dev/null || echo none", "ls"))

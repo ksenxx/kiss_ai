@@ -4,13 +4,6 @@
 # add your name here
 """Unicode git-path handling in the sorcar worktree helpers.
 
-Moved from ``kiss.tests.server.test_unicode_git_path_bugs``
-because these tests drive :class:`GitWorktreeOps` directly and depend
-only on ``kiss.core`` and ``kiss.agents.sorcar``.  The autocommit test
-that constructs a real ``AgentServer`` (and thus depends on
-``kiss.server``) remains in the original module, which imports the git
-helpers below back from here.
-
 These tests use real temporary git repositories with ``core.quotePath``
 enabled.  In that configuration git emits non-ASCII filenames as
 C-style quoted paths such as ``"caf\\303\\251.txt"``.  Several worktree
@@ -21,36 +14,17 @@ missed the files entirely or surfaced escaped pseudo-paths.
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
-
-
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run git in *repo* and assert that it succeeds."""
-    result = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    return result
+from kiss.tests.agents.sorcar.conftest import git as _git
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 
 def _make_repo(tmp_path: Path) -> Path:
     """Create a git repo configured to quote non-ASCII pathnames."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init")
-    _git(repo, "config", "user.email", "test@example.com")
-    _git(repo, "config", "user.name", "Test User")
+    repo = make_repo(tmp_path / "repo")
     _git(repo, "config", "core.quotePath", "true")
-    (repo / "README.md").write_text("# repo\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "initial")
     return repo
 
 

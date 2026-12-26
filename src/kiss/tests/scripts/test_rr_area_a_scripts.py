@@ -19,6 +19,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -29,25 +30,58 @@ import time
 import unittest
 from pathlib import Path
 from tempfile import mkdtemp
+from types import FrameType
+from typing import Any
 
 import pytest
 
 from kiss.core.file_lock import exclusive_file_lock, lock_exclusive, unlock
 from kiss.scripts import remote_config
 from kiss.scripts.check import PROJECT_ROOT
-from kiss.tests.conftest import IS_WINDOWS, posix_only
+from kiss.tests.conftest import IS_WINDOWS, posix_only, source_pinned_env
 
 _REMOTE_CONFIG = (
     Path(__file__).resolve().parents[4] / "src" / "kiss" / "scripts" / "remote_config.py"
 )
 
 
-def _configure_into(outcome: list[str | OSError], path: Path) -> None:
-    """Deploy to *path* and record the password in force, or the error (a thread's target)."""
+class _RefusalWatch:
+    """A thread's trace function that watches ``remote_config._try_lock`` and changes nothing.
+
+    :attr:`refused` is set once a probe of the lock file *lock_path* returns
+    False, the lock being held by another open file.
+    """
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = os.path.realpath(lock_path)
+        self.refused = threading.Event()
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> Any:
+        """Trace the calls of ``remote_config._try_lock`` only."""
+        return self.returned if frame.f_code is remote_config._try_lock.__code__ else None
+
+    def returned(self, frame: FrameType, event: str, arg: object) -> Any:
+        """Set :attr:`refused` when this probe of :attr:`lock_path` returns False."""
+        lock_file = frame.f_locals["lock_file"]
+        if event == "return" and arg is False and (
+            os.path.realpath(lock_file.name) == self.lock_path
+        ):
+            self.refused.set()
+        return self.returned
+
+
+def _configure_into(outcome: list[str | OSError], path: Path, watch: _RefusalWatch) -> None:
+    """Deploy to *path* under *watch*; record the password in force, or the error.
+
+    A thread's target.
+    """
+    sys.settrace(watch)
     try:
         outcome.append(remote_config.configure(str(path), "/home/ubuntu/kiss", "arrived"))
     except OSError as error:
         outcome.append(error)
+    finally:
+        sys.settrace(None)
 
 
 def _locked_elsewhere(lock_path: Path) -> bool:
@@ -63,29 +97,84 @@ def _relink(link: Path, target: Path) -> None:
     os.replace(staged, link)
 
 
-# Runs the script (argv[1]) on the arguments from argv[8] on and stops it once, where the
-# function named argv[2] returns for the argv[5]-th time with its local argv[3] equal to
-# argv[4]: it creates the file argv[6] there and goes on when the file argv[7] exists.  A
-# gate, nothing else: every call, path and lock is the script's own.
-_PAUSED_DEPLOY = """\
+# Runs the script argv[1] on the arguments from argv[9] on.  Each time a ``_try_lock`` (the
+# one probe of a lock, in remote_config.py and in kiss.core.file_lock alike) returns False,
+# the lock it asked for being held by another process, it creates the file argv[2].  It
+# stops the script once, where the function named argv[3] returns for the argv[6]-th time
+# with its local argv[4] equal to argv[5]: it creates the file argv[7] there and goes on
+# when the file argv[8] exists.  A gate, nothing else: every call, path and lock is the
+# script's own.
+_TRACED = """\
 import os, runpy, sys, time
-script, function, local, value, nth, ready, go = sys.argv[1:8]
+script, refused, function, local, value, nth, ready, go = sys.argv[1:9]
 returns = 0
-def pause(frame, event, arg):
+def gate(frame, event, arg):
     global returns
-    here = frame.f_code.co_name == function and frame.f_locals.get(local) == value
-    if event == "return" and here:
+    if event != "return":
+        return gate
+    if frame.f_code.co_name == "_try_lock" and arg is False:
+        open(refused, "w").close()
+    if frame.f_code.co_name == function and frame.f_locals.get(local) == value:
         returns += 1
         if returns == int(nth):
             open(ready, "w").close()
             deadline = time.monotonic() + 120
             while not os.path.exists(go) and time.monotonic() < deadline:
                 time.sleep(0.01)
-    return pause
-sys.settrace(pause)
-sys.argv[1:] = sys.argv[8:]
+    return gate
+def watch(frame, event, arg):
+    return gate if frame.f_code.co_name in ("_try_lock", function) else None
+sys.settrace(watch)
+sys.argv[1:] = sys.argv[9:]
 runpy.run_path(script, run_name="__main__")
 """
+# The function, local, value, count, ready and go of a _TRACED run that never stops.
+_NO_PAUSE = ("-",) * 6
+
+
+def _traced(script: Path, refused: Path, pause: tuple[object, ...], *args: object) -> list[str]:
+    """The command running *script* on *args* under the :data:`_TRACED` gate."""
+    return [sys.executable, "-c", _TRACED, str(script), str(refused), *map(str, (*pause, *args))]
+
+
+def _wait_for(marker: Path, process: subprocess.Popen[str]) -> None:
+    """Wait, 60 s at most, until the running *process* has created *marker*."""
+    deadline = time.monotonic() + 60
+    while not marker.exists():
+        assert process.poll() is None, f"exited {process.returncode} before {marker.name}"
+        assert time.monotonic() < deadline, f"pid {process.pid}: no {marker.name} in 60 s"
+        time.sleep(0.01)
+
+
+def _finish(process: subprocess.Popen[str]) -> tuple[str, str]:
+    """Wait for *process*, killing it after 120 s, and return its stdout and stderr."""
+    try:
+        return process.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        return process.communicate(timeout=30)
+
+
+def _run_together(commands: list[list[str]]) -> list[tuple[int, str]]:
+    """Start all *commands* at once; return the exit status and stderr of each.
+
+    Every process started is waited for.  When one fails to start, or collecting
+    one fails, every process is killed and waited for before the error propagates.
+    """
+    with contextlib.ExitStack() as stack:
+        processes: list[subprocess.Popen[str]] = []
+        for command in commands:
+            process = stack.enter_context(
+                subprocess.Popen(
+                    command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+                )
+            )
+            # Unwound before the Popen's own exit (which waits): none still runs then.
+            # A process already collected is not signalled.
+            stack.callback(process.kill)
+            processes.append(process)
+        errors = [_finish(process)[1] for process in processes]
+    return [(process.returncode, error) for process, error in zip(processes, errors, strict=True)]
 
 
 class RemoteConfigConcurrentWritersTest(unittest.TestCase):
@@ -114,23 +203,11 @@ class RemoteConfigConcurrentWritersTest(unittest.TestCase):
             self.config.write_text(
                 json.dumps({"last_model": "claude-opus-5", "round": round_no})
             )
-            procs = [
-                subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(_REMOTE_CONFIG),
-                        str(self.config),
-                        "/home/ubuntu/kiss",
-                        password,
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                for password in passwords
-            ]
-            for proc in procs:
-                _, stderr = proc.communicate(timeout=120)
-                self.assertEqual(proc.returncode, 0, stderr.decode())
+            outcomes = _run_together([
+                [sys.executable, str(_REMOTE_CONFIG), str(self.config), "/home/ubuntu/kiss", pw]
+                for pw in passwords
+            ])
+            self.assertEqual([code for code, _ in outcomes], [0] * len(passwords), outcomes)
 
             # The file parses -- no writer published a half-written temp.
             saved = json.loads(self.config.read_text())
@@ -218,7 +295,12 @@ class RemoteConfigSymlinkLockTest(unittest.TestCase):
         self.target = self.dotfiles / "config.json"
         self.target.write_text(json.dumps({"last_model": "claude-opus-5"}))
         self.link = self.kiss_dir / "config.json"
-        self.link.symlink_to(self.target)
+        try:
+            self.link.symlink_to(self.target)
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:  # Windows: no symlink privilege
+                raise
+            self.skipTest(f"creating a symbolic link needs a privilege: {error}")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -231,29 +313,28 @@ class RemoteConfigSymlinkLockTest(unittest.TestCase):
     def _assert_deploy_waits_for_the_lock_in(self, directory: Path) -> None:
         """Hold ``.config.lock`` in *directory*: the deploy through the link writes after it."""
         before = self._stored()
+        refused = self.tmp / "refused"
         with open(directory / ".config.lock", "w", encoding="utf-8") as held:
             lock_exclusive(held)
             proc = subprocess.Popen(
-                [sys.executable, str(_REMOTE_CONFIG), str(self.link),
-                 "/home/ubuntu/kiss", "locked-out-pass"],
+                _traced(_REMOTE_CONFIG, refused, _NO_PAUSE, self.link,
+                        "/home/ubuntu/kiss", "locked-out-pass"),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                text=True,
             )
             try:
-                time.sleep(1.5)
-                self.assertIsNone(
-                    proc.poll(),
-                    "the deploy finished while the web app's lock was held: "
-                    "it must have taken a different lock",
-                )
+                # It asked for the web app's lock: one that took a different lock
+                # finishes without being refused.
+                _wait_for(refused, proc)
                 # Blocked before reading: the target is untouched.
                 self.assertEqual(self._stored(), before)
             finally:
                 unlock(held)
-                stdout, stderr = proc.communicate(timeout=120)
+                stdout, stderr = _finish(proc)
 
-        self.assertEqual(proc.returncode, 0, stderr.decode())
-        self.assertIn("SORCAR_PASSWORD=locked-out-pass", stdout.decode())
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertIn("SORCAR_PASSWORD=locked-out-pass", stdout)
         saved = self._stored()
         deployed = {"remote_password": "locked-out-pass", "work_dir": "/home/ubuntu/kiss"}
         self.assertEqual(saved, {**before, **deployed})
@@ -309,6 +390,7 @@ class RemoteConfigSymlinkLockTest(unittest.TestCase):
                  "/home/ubuntu/kiss", "locked-out-pass"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                text=True,
             )
             try:
                 # Opening the lock file empties it, and is the last thing the
@@ -320,9 +402,9 @@ class RemoteConfigSymlinkLockTest(unittest.TestCase):
                 self.assertFalse(self.dotfiles.exists())
             finally:
                 unlock(held)
-                _, stderr = proc.communicate(timeout=120)
+                _, stderr = _finish(proc)
 
-        self.assertEqual(proc.returncode, 0, stderr.decode())
+        self.assertEqual(proc.returncode, 0, stderr)
         self.assertEqual(
             self._stored(), {"remote_password": "locked-out-pass", "work_dir": "/home/ubuntu/kiss"}
         )
@@ -331,18 +413,11 @@ class RemoteConfigSymlinkLockTest(unittest.TestCase):
     def test_concurrent_deploys_through_the_link_serialize(self) -> None:
         """Simultaneous deploys against the link never corrupt the target."""
         passwords = [f"ln-{i:02d}-abcdef" for i in range(6)]
-        procs = [
-            subprocess.Popen(
-                [sys.executable, str(_REMOTE_CONFIG), str(self.link),
-                 "/home/ubuntu/kiss", password],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            for password in passwords
-        ]
-        for proc in procs:
-            _, stderr = proc.communicate(timeout=120)
-            self.assertEqual(proc.returncode, 0, stderr.decode())
+        outcomes = _run_together([
+            [sys.executable, str(_REMOTE_CONFIG), str(self.link), "/home/ubuntu/kiss", pw]
+            for pw in passwords
+        ])
+        self.assertEqual([code for code, _ in outcomes], [0] * len(passwords), outcomes)
 
         saved = json.loads(self.target.read_text())
         self.assertEqual(saved["last_model"], "claude-opus-5")
@@ -386,26 +461,30 @@ def test_deploy_follows_a_link_pointed_elsewhere_during_its_wait_once(
     link.symlink_to(first)
     own, old, new = (path.with_name(".config.lock") for path in (link, first, second))
     outcome: list[str | OSError] = []
-    deploy = threading.Thread(target=_configure_into, args=(outcome, link), daemon=True)
+    watch = _RefusalWatch(new)
+    deploy = threading.Thread(target=_configure_into, args=(outcome, link, watch), daemon=True)
     deadline = time.monotonic() + 60
-    with exclusive_file_lock(new, timeout=30):
-        with exclusive_file_lock(own, timeout=30):
-            deploy.start()
-            while not _locked_elsewhere(old):  # the deploy has followed the link, and waits
-                assert deploy.is_alive() and time.monotonic() < deadline, outcome
-                time.sleep(0.01)
-            _relink(link, second)
-        if moves == 1:
-            deploy.join(1.0)  # one that does not wait for the new file's lock is done by now
-            assert deploy.is_alive(), outcome
-            assert [target.read_text() for target in targets] == ["{}"] * 3
-            second.write_text('{"last_model": "kept"}')  # what the holder of that lock stores
-        else:
-            while _locked_elsewhere(old) or not _locked_elsewhere(own):  # its second wait
-                assert deploy.is_alive() and time.monotonic() < deadline, outcome
-                time.sleep(0.01)
-            _relink(link, third)
-    deploy.join(60)
+    try:
+        with exclusive_file_lock(new, timeout=30):
+            with exclusive_file_lock(own, timeout=30):
+                deploy.start()
+                while not _locked_elsewhere(old):  # the deploy has followed the link, and waits
+                    assert deploy.is_alive() and time.monotonic() < deadline, outcome
+                    time.sleep(0.01)
+                _relink(link, second)
+            # Its second wait: refused the new file's lock, it holds the lock
+            # beside the link (taken first, in path order), not the old file's.
+            assert watch.refused.wait(60), outcome
+            assert not _locked_elsewhere(old) and _locked_elsewhere(own)
+            if moves == 1:
+                assert [target.read_text() for target in targets] == ["{}"] * 3
+                second.write_text('{"last_model": "kept"}')  # what the holder of that lock stores
+            else:
+                _relink(link, third)
+    finally:
+        if deploy.is_alive():
+            deploy.join(60)
+    assert not deploy.is_alive(), outcome
     if moves == 1:
         assert outcome == ["arrived"]
         assert json.loads(second.read_text()) == {
@@ -446,47 +525,49 @@ def test_deploy_holds_the_lock_in_the_directory_it_makes_for_a_linked_file(
     link = tmp_path / "kiss" / "config.json"
     link.parent.mkdir()
     link.symlink_to(target)
-    ready, go = tmp_path / "ready", tmp_path / "go"
+    ready, go, refused, waited = (tmp_path / name for name in ("ready", "go", "refused", "waited"))
     gate = {
         "read": ("load_config", "path", target, 1),
         "made": ("makedirs", "name", directory, 1),
         "checked": ("_target_and_locks", "path", link, 2),
     }[paused]
-    command = [sys.executable, "-c", _PAUSED_DEPLOY, str(_REMOTE_CONFIG), *map(str, gate)]
-    command += [str(ready), str(go), str(link), "/home/ubuntu/kiss", "arrived"]
-    save = "from kiss.core.user_config import save_config; save_config({'last_model': 'kept'})"
-    deploy = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deploy = subprocess.Popen(
+        _traced(_REMOTE_CONFIG, refused, (*gate, ready, go), link, "/home/ubuntu/kiss", "arrived"),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     writer: subprocess.Popen[str] | None = None
     try:
-        deadline = time.monotonic() + 60
-        while not ready.exists():
-            assert deploy.poll() is None and time.monotonic() < deadline, deploy.communicate()
-            time.sleep(0.01)
+        _wait_for(ready, deploy)
         if paused == "read":
             assert _locked_elsewhere(beside), "the deploy reads and replaces without that lock"
+            save = tmp_path / "save.py"
+            save.write_text(
+                "from kiss.core.user_config import save_config\n"
+                "save_config({'last_model': 'kept'})\n"
+            )
             writer = subprocess.Popen(
-                [sys.executable, "-c", save], env={**os.environ, "KISS_HOME": str(directory)},
+                _traced(save, waited, _NO_PAUSE),
+                env=source_pinned_env(KISS_HOME=str(directory)),
                 stderr=subprocess.PIPE, text=True,
             )
-            with pytest.raises(subprocess.TimeoutExpired):
-                writer.wait(1.0)  # one that does not wait for the deploy is done by now
+            _wait_for(waited, writer)  # it asked for the lock the paused deploy holds
             go.touch()
-            assert writer.wait(60) == 0, writer.communicate()
+            _, error = _finish(writer)
+            assert writer.returncode == 0, error
         else:
             directory.mkdir(exist_ok=True)
             with exclusive_file_lock(beside, timeout=30):
                 go.touch()
-                with pytest.raises(subprocess.TimeoutExpired):
-                    deploy.wait(1.0)  # one that does not wait for this lock is done by now
+                _wait_for(refused, deploy)  # it asked for this lock
                 assert not target.exists()
                 target.write_text('{"last_model": "kept"}')  # what the holder of that lock stores
-        stdout, stderr = deploy.communicate(timeout=120)
+        stdout, stderr = _finish(deploy)
     finally:
         go.touch()
         for process in (deploy, writer):
             if process is not None and process.poll() is None:
                 process.kill()
-                process.communicate()
+                _finish(process)
     assert (deploy.returncode, stdout) == (0, "SORCAR_PASSWORD=arrived\n"), stderr
     assert json.loads(target.read_text()) == {
         "last_model": "kept", "remote_password": "arrived", "work_dir": "/home/ubuntu/kiss",

@@ -17,222 +17,147 @@ optimistic ``early``-flagged panels the moment the task thread starts,
 scoped to the launching tab and excluded from recording/persistence so
 replayed sessions still contain exactly one authoritative pair.
 
-The agent stack is real (``_run_task`` → ``ChatSorcarAgent.run`` →
-``ChatSorcarAgent.run``); only the innermost LLM-driven ``run`` (the
-grandparent of ``SorcarAgent``) is replaced — it sleeps to simulate the
-slow model/tool setup that precedes the authoritative prompt events,
-then emits those authoritative events exactly like ``KISSAgent.run``
-does (``system_prompt`` first, then ``prompt``).
+The agent stack is real down to the model (``_run_task`` →
+``ChatSorcarAgent.run`` → ``SorcarAgent.run`` → the LLM-driven
+``RelentlessAgent.run``), and the model is a local stand-in that calls
+``finish`` at once: the authoritative events are the ones
+``KISSAgent.run`` emits (``system_prompt`` first, then ``prompt``).
+The test holds the task thread at the entry of the LLM-driven run
+(:class:`Pause`) to look at the panels while the slow setup would
+still be running.  Broadcasts go through :class:`MemoryPrinter`, which
+records and persists like the production ``WebPrinter``.
 """
 
 from __future__ import annotations
 
 import json
 import shutil
-import sqlite3
 import tempfile
 import threading
-import time
 import unittest
-from typing import Any, cast
-
-import yaml
+from functools import partial
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core.models.model_info import get_available_models
+from kiss.agents.sorcar import db_files
+from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.conftest import (
     init_repo,
     redirect_persistence,
     restore_persistence,
-    restore_sorcar_parent_run,
 )
-
-_SLOW_SETUP_S = 1.5
-_EARLY_DEADLINE_S = 1.0
-
-
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]], threading.Lock]:
-    """Create a ``AgentServer`` whose broadcasts mirror ``WebPrinter``.
-
-    Events with an explicit ``tabId`` are captured verbatim; events
-    with a (thread-local) task id are recorded, persisted, and fanned
-    out once per subscribed tab with the viewer's ``tabId`` stamped.
-    """
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-    printer = server.printer
-
-    def capture(event: dict[str, Any]) -> None:
-        if "tabId" in event:
-            with lock:
-                events.append(event)
-            return
-        ev = printer._inject_task_id(event)
-        if not ev.get("taskId"):
-            with lock:
-                events.append(ev)
-            return
-        with printer._lock:
-            printer._record_event(ev)
-        printer._persist_event(ev)
-        for tab_id in printer._fanout_targets(ev.get("taskId")):
-            with lock:
-                events.append({**ev, "tabId": tab_id})
-
-    printer.broadcast = capture  # type: ignore[assignment]
-    return server, events, lock
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
+from kiss.tests.server.pause import Pause
 
 
-def _patch_grandparent_run() -> Any:
-    """Replace the LLM-driven grandparent ``run`` with a slow stub.
+def _entered_by(threads: list[threading.Thread], _frame_locals: dict[str, Any]) -> bool:
+    """Note the entering thread and hold it: a *matching* of :class:`Pause`, with ``partial``."""
+    threads.append(threading.current_thread())
+    return True
 
-    ``_run_task_inner`` (which owns the early-prompt broadcast under
-    test), ``ChatSorcarAgent.run`` and ``ChatSorcarAgent.run`` stay
-    REAL.  The stub reproduces the REAL inner-agent timeline: a slow
-    setup phase (``_SLOW_SETUP_S``) followed by the authoritative
-    ``system_prompt`` / ``prompt`` events, exactly the emission order
-    of ``KISSAgent.run``.
-    """
-    parent = cast(Any, SorcarAgent.__mro__[1])
-    original = parent.run
 
-    def _run_proxy(self_agent: Any, **kwargs: Any) -> str:
-        printer = kwargs.get("printer") or getattr(self_agent, "printer", None)
-        time.sleep(_SLOW_SETUP_S)
-        if printer is not None:
-            printer.broadcast({
-                "type": "system_prompt",
-                "text": kwargs.get("system_prompt", "") or "authoritative-sys",
-            })
-            printer.broadcast({
-                "type": "prompt",
-                "text": kwargs.get("prompt_template", "") or "authoritative-prompt",
-            })
-        return str(yaml.dump({"success": True, "summary": "done"}))
+def _finish_at_once(_request: dict[str, Any]) -> dict[str, Any]:
+    """Answer every stand-in model request with a ``finish`` call."""
+    return finish_response("done")
 
-    parent.run = _run_proxy
-    return original
+
+def _prompt_panels(events: list[dict[str, Any]], tab_id: str, early: bool) -> dict[str, Any]:
+    """The ``prompt``/``system_prompt`` events of *tab_id*, by type, early or authoritative."""
+    return {
+        e["type"]: e for e in events
+        if e.get("type") in ("prompt", "system_prompt")
+        and bool(e.get("early")) is early and e.get("tabId") == tab_id
+    }
 
 
 class TestPromptPanelsEarly(unittest.TestCase):
     """Prompt / system-prompt panels must be broadcast at submit time."""
 
     def setUp(self) -> None:
-        models = get_available_models()
-        if not models:
-            self.skipTest("no model API key configured")
-        self.model = models[0]
+        self.standin = StandInModelServer(_finish_at_once)
+        self.addCleanup(self.standin.stop)
         self.tmpdir = tempfile.mkdtemp()
         self.saved = redirect_persistence(self.tmpdir)
         init_repo(self.tmpdir)
-        self.server, self.events, self.lock = _make_server()
-        self.original_run = _patch_grandparent_run()
+        self.printer = MemoryPrinter()
+        self.server = AgentServer(printer=self.printer)
 
     def tearDown(self) -> None:
         agent_state.agent_states.clear()
-        restore_sorcar_parent_run(self.original_run)
         restore_persistence(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _events_snapshot(self) -> list[dict[str, Any]]:
-        with self.lock:
-            return list(self.events)
-
     def _submit(self, tab_id: str, prompt: str) -> None:
         self.server._handle_command({
-            "type": "run", "prompt": prompt, "model": self.model,
+            "type": "run", "prompt": prompt,
+            "model": STANDIN_MODEL, "modelConfig": self.standin.model_config,
+            "classifyTasks": False,
             "workDir": self.tmpdir, "tabId": tab_id,
         })
 
-    def _join_task(self, tab_id: str) -> None:
-        state = agent_state.find_by_tab(tab_id)
-        assert state is not None
-        t = state.task_thread
-        assert t is not None
-        t.join(timeout=60)
-        assert not t.is_alive()
-
-    def _wait_for_early_pair(
-        self, tab_id: str, deadline_s: float,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """Poll until both early panels for *tab_id* arrive or timeout."""
-        deadline = time.monotonic() + deadline_s
-        early_prompt: dict[str, Any] | None = None
-        early_sys: dict[str, Any] | None = None
-        while time.monotonic() < deadline:
-            for ev in self._events_snapshot():
-                if not ev.get("early") or ev.get("tabId") != tab_id:
-                    continue
-                if ev.get("type") == "prompt":
-                    early_prompt = ev
-                elif ev.get("type") == "system_prompt":
-                    early_sys = ev
-            if early_prompt is not None and early_sys is not None:
-                break
-            time.sleep(0.02)
-        return early_prompt, early_sys
+    def _run_held(self, tab_id: str, prompt: str) -> list[dict[str, Any]]:
+        """Submit *prompt* and return the events broadcast while the task thread
+        is held at the entry of the inner run; the thread is joined after release."""
+        entered: list[threading.Thread] = []
+        with Pause(RelentlessAgent.run.__code__, partial(_entered_by, entered)) as setup:
+            self._submit(tab_id, prompt)
+            try:
+                assert setup.paused.wait(30), "the inner agent run never started"
+                held = list(self.printer.emitted)
+            finally:
+                setup.release()
+                for worker in entered:
+                    worker.join(60)
+                    assert not worker.is_alive()
+        assert not setup.expired
+        return held
 
     def test_prompt_panels_appear_before_slow_setup_finishes(self) -> None:
-        """Reproduction: with a slow pre-prompt setup, both panels must
-        still be broadcast to the launching tab within a fraction of
-        the setup time (pre-fix: NO prompt event exists until the inner
-        agent finishes its setup, seconds after submit)."""
+        """Reproduction: while the inner agent's setup still runs, both
+        panels are already on the launching tab (pre-fix: NO prompt event
+        exists until the inner agent finishes its setup, seconds after
+        submit)."""
         tab = "tab-early"
         user_prompt = "early-panel user prompt"
-        self._submit(tab, user_prompt)
-        try:
-            early_prompt, early_sys = self._wait_for_early_pair(
-                tab, _EARLY_DEADLINE_S,
-            )
-            snapshot = self._events_snapshot()
-            assert early_prompt is not None, (
-                "no early 'prompt' event within "
-                f"{_EARLY_DEADLINE_S}s of submit: {snapshot}"
-            )
-            assert early_sys is not None, (
-                "no early 'system_prompt' event within "
-                f"{_EARLY_DEADLINE_S}s of submit: {snapshot}"
-            )
-            assert early_prompt.get("text") == user_prompt
-            assert str(early_sys.get("text") or "").strip()
-            authoritative = [
-                e for e in snapshot
-                if e.get("type") in ("prompt", "system_prompt")
-                and not e.get("early")
-            ]
-            assert not authoritative, (
-                f"authoritative events arrived too soon: {authoritative}"
-            )
-        finally:
-            self._join_task(tab)
-        post = self._events_snapshot()
-        auth_types = {
-            e.get("type") for e in post
-            if e.get("type") in ("prompt", "system_prompt")
-            and not e.get("early") and e.get("tabId") == tab
-        }
-        assert auth_types == {"prompt", "system_prompt"}, f"got: {post}"
+        held = self._run_held(tab, user_prompt)
+        early = _prompt_panels(held, tab, early=True)
+        assert set(early) == {"prompt", "system_prompt"}, f"got: {held}"
+        assert early["prompt"].get("text") == user_prompt
+        assert str(early["system_prompt"].get("text") or "").strip()
+        assert all(not e.get("taskId") for e in early.values())
+        assert not _prompt_panels(held, tab, early=False), (
+            f"authoritative events arrived too soon: {held}"
+        )
+        post = list(self.printer.emitted)
+        assert set(_prompt_panels(post, tab, early=False)) == {"prompt", "system_prompt"}, (
+            f"got: {post}"
+        )
 
     def test_early_prompt_events_are_not_persisted(self) -> None:
         """Replay correctness: the persisted event stream must contain
         ONLY the authoritative prompt pair — never the early copies
         (which have no task row and would duplicate panels on replay)."""
         tab = "tab-persist"
-        self._submit(tab, "persistence prompt")
-        self._join_task(tab)
+        self._run_held(tab, "persistence prompt")
+        early = _prompt_panels(list(self.printer.emitted), tab, early=True)
+        assert set(early) == {"prompt", "system_prompt"}
+        assert all(not e.get("taskId") for e in early.values())
         th._flush_chat_events()
-        conn = sqlite3.connect(str(th._DB_PATH))
+        conn = db_files.connect(str(th._DB_PATH))
         try:
             rows = conn.execute("SELECT event_json FROM events").fetchall()
         finally:
             conn.close()
         persisted = [json.loads(r[0]) for r in rows]
-        early = [e for e in persisted if e.get("early")]
-        assert not early, f"early events must never be persisted: {early}"
+        early_rows = [e for e in persisted if e.get("early")]
+        assert not early_rows, f"early events must never be persisted: {early_rows}"
         prompt_types = [
             e.get("type") for e in persisted
             if e.get("type") in ("prompt", "system_prompt")

@@ -22,8 +22,8 @@
 # The virtual Mac gets what a new user's Mac has: no Homebrew, no git and
 # none of Apple's developer tools.  The package, marked as a download from
 # the web, is installed for the user admin from the command line, the key
-# is saved as the app's Settings save it, and the
-# scripts/check-macos-install.sh the package ships runs the tasks.
+# is saved as the app's Settings save it, and scripts/check-macos-install.sh,
+# copied to the virtual Mac, checks the install and runs the tasks.
 #
 # Needs an Apple silicon Mac with tart (https://tart.run).  The virtual Mac
 # is deleted at the end; KEEP_VM=1 keeps it running for a look inside.
@@ -70,6 +70,29 @@ remove_vm() {
     fi
 }
 
+wait_for_ssh() {
+    # Wait up to 5 minutes for the virtual Mac's SSH service; fail as soon as
+    # the tart run of pid $1, the virtual Mac itself, has ended.  Each probe
+    # runs in the background and is killed then too: an ssh that connected
+    # can hang in a login that never ends, and its keepalives get answers.
+    local probe
+    SECONDS=0
+    while :; do
+        ssh "${SSH_OPTIONS[@]}" "admin@$IP" true &  # $! is ssh's own pid
+        probe=$!
+        while kill -0 "$probe" 2> /dev/null; do
+            if ! kill -0 "$1" 2> /dev/null || [ "$SECONDS" -ge 300 ]; then
+                kill "$probe" 2> /dev/null || true
+            fi
+            sleep 1
+        done
+        wait "$probe" && return 0
+        kill -0 "$1" 2> /dev/null || die "the virtual Mac stopped before its SSH service came up"
+        [ "$SECONDS" -lt 300 ] || die "the virtual Mac's SSH service did not come up in 5 minutes"
+        sleep 5
+    done
+}
+
 wait_for_install() {
     # Wait until the install the package started has ended (it can outlive
     # the Installer by minutes on a slow connection) and fail unless
@@ -85,7 +108,7 @@ wait_for_install() {
 }
 
 main() {
-    local arch=arm64 installer=installer image key_name package python_arch
+    local arch=arm64 installer=installer image key_name package python_arch tart_pid
     if [ "${1:-}" = --intel ]; then
         arch=x86_64
         # The Installer's scripts run as it does: install.sh sees an Intel Mac.
@@ -110,8 +133,9 @@ main() {
     trap remove_vm EXIT
     tart clone "$image" "$VM"
     tart run --no-graphics "$VM" > /dev/null 2>&1 < /dev/null &
+    tart_pid=$!
     IP="$(tart ip --wait 300 "$VM")"
-    until vm_run true; do sleep 5; done
+    wait_for_ssh "$tart_pid"
     echo "The virtual Mac runs macOS $(vm_run 'sw_vers -productVersion') at $IP"
     if [ -n "${KISS_VM_DNS:-}" ]; then
         vm_run "echo admin | sudo -S networksetup -setdnsservers Ethernet $KISS_VM_DNS"
@@ -132,6 +156,8 @@ main() {
     fi
 
     scp "${SSH_OPTIONS[@]}" "$package" "admin@$IP:KISS-Sorcar.pkg"
+    # The package deletes the sources it unpacked, its copy of the check too.
+    scp "${SSH_OPTIONS[@]}" "$(dirname "$0")/check-macos-install.sh" "admin@$IP:check-macos-install.sh"
     # Marked as Safari marks a download, which is what Gatekeeper judges.
     vm_run 'xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;" KISS-Sorcar.pkg'
     vm_run "$installer -pkg KISS-Sorcar.pkg -target CurrentUserHomeDirectory"
@@ -152,7 +178,7 @@ save_api_key(*sys.stdin.read().strip().split(\"=\", 1))"' <<< "$key_name=${!key_
     vm_run 'launchctl kickstart -k "gui/$(id -u)/com.kiss.web-server"'
     vm_run 'curl -fs -o /dev/null --retry 30 --retry-delay 2 --retry-connrefused http://127.0.0.1:8787/' \
         || die "the kiss-web daemon did not come back after its restart"
-    vm_run "KISS_CHECK_MODEL='${KISS_CHECK_MODEL:-}' bash ~/.kiss/kiss_pkg/scripts/check-macos-install.sh"
+    vm_run "KISS_CHECK_MODEL='${KISS_CHECK_MODEL:-}' bash check-macos-install.sh"
 }
 
 main "$@"

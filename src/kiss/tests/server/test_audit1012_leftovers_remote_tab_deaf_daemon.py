@@ -34,16 +34,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import os
 import shutil
-import tempfile
+import threading
 import time
-from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import ServerConnection, serve
+
 from kiss.agents.sorcar import machine_channel
 from kiss.agents.sorcar import machines as mach
 from kiss.core import pqc
@@ -52,38 +54,99 @@ from kiss.tests.agents.sorcar.test_audit1012_sorcar_core_machine_link_send impor
     _PAD_BYTES,
     _auth_ok_then_deaf_server,
 )
-from kiss.tests.conftest import find_free_port
-from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.local_ws import LocalReader, _generate_self_signed_cert, open_local_connection
+from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
 from kiss.tests.server.remote_tabs_probe import machine_of
 
 _TAB = "tab-deaf"
 
 
-def _restore_db(saved: tuple[Path, Path]) -> None:
-    """Close the test's database and point persistence back at the shared one."""
+async def receive_until(reader: LocalReader, timeout: float, **fields: Any) -> dict[str, Any]:
+    """Return the first message of *reader* carrying *fields*, within *timeout* seconds in all.
+
+    ``asyncio.timeout`` alone does not bound the wait: a frame the
+    connection already buffered is read without suspending, so its
+    callback never runs while a backlog drains.  The deadline is
+    checked before every read, so nothing is consumed once it has
+    passed, and again before a match is returned, so a match whose
+    read or decoding ended late is refused.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     try:
-        close_db()
-    finally:
-        th._KISS_DIR, th._DB_PATH = saved
+        async with asyncio.timeout_at(deadline):
+            while loop.time() < deadline:
+                line = await reader.readline()
+                assert line, "local connection closed"
+                msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                if fields.items() <= msg.items() and loop.time() < deadline:
+                    return msg
+    except TimeoutError:
+        pass
+    raise AssertionError(f"no message with {fields} within {timeout:g} s")
+
+
+_WANTED = '{"type": "wanted"}'
+# About 600 kB: read from the buffer in well under 5 ms, decoded in more.
+_ZEROS = ",".join(["0"] * 300000)
+
+
+async def _send_then_wait(frames: list[str], ws: ServerConnection) -> None:
+    for frame in frames:
+        await ws.send(frame)
+    await ws.wait_closed()
+
+
+async def _receive_behind(frames: list[str]) -> None:
+    """A 5 ms wait over the buffered *frames* refuses and leaves the last ``wanted``."""
+    async with serve(functools.partial(_send_then_wait, frames), "127.0.0.1", 0) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        async with connect(f"ws://127.0.0.1:{port}", max_queue=None) as ws:
+            await asyncio.sleep(0.5)  # the frames arrive and are buffered
+            reader = LocalReader(ws)
+            try:
+                await receive_until(reader, 0.005, type="wanted")
+            except AssertionError:
+                # Nothing was consumed past the deadline: the last frame is still there.
+                assert await receive_until(reader, 10.0, type="wanted") == {"type": "wanted"}
+                return
+            raise AssertionError("a reply read past the deadline was accepted")
+
+
+def test_receive_until_keeps_its_deadline_behind_buffered_frames() -> None:
+    asyncio.run(_receive_behind(['{"type": "heartbeat"}'] * 5000 + [_WANTED]))
+    # One large match whose decoding crosses the deadline is refused.
+    asyncio.run(_receive_behind(['{"type": "wanted", "payload": [' + _ZEROS + "]}", _WANTED]))
+    # A large non-match decoded past the deadline does not let the next reply be consumed.
+    asyncio.run(_receive_behind(['{"type": "heartbeat", "payload": [' + _ZEROS + "]}", _WANTED]))
+
+
+def _stop_deaf_server(stop: threading.Event, thread: threading.Thread) -> None:
+    """Stop the deaf daemon stand-in and check that its thread ended."""
+    stop.set()
+    thread.join(30)
+    assert not thread.is_alive(), "the deaf daemon stand-in did not stop"
 
 
 class TestRemoteTabDeafDaemon(IsolatedAsyncioTestCase):
     """One local daemon, one deaf "remote daemon", one client."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-deaf-tab-")
-        # The daemon records the 16 MiB prompt in the composer history of
-        # its database; the process-wide one would replay it to every
-        # later test's ``ready`` (a 17 MB ``inputHistory`` frame).  A
-        # cleanup restores the shared one however setup or teardown end.
-        self.addCleanup(_restore_db, (th._KISS_DIR, th._DB_PATH))
-        th._KISS_DIR, th._DB_PATH = Path(self.tmpdir), Path(self.tmpdir) / "history.db"
-        close_db()
+        # A home of its own, and cleanups registered as each resource is
+        # acquired (unittest skips the tear-down when the set-up fails):
+        # the machine registry and its pins stay out of the session's
+        # KISS_HOME, and the daemon records the 16 MiB prompt in the
+        # composer history of a database of its own; the process-wide
+        # one would replay it to every later test's ``ready`` (a 17 MB
+        # ``inputHistory`` frame).
+        home = IsolatedKissHome(prefix="kiss-deaf-tab-")
+        self.addCleanup(home.cleanup)
+        self.tmpdir = str(home.tmpdir)
+        root = home.tmpdir
+        self.addCleanup(mach.close_links)
         sign_key = pqc.new_sign_key()
-        self.deaf_thread, port, ca_file, self.deaf_stop = _auth_ok_then_deaf_server(
-            Path(self.tmpdir) / "deaf", sign_key,
-        )
+        deaf_thread, port, ca_file, deaf_stop = _auth_ok_then_deaf_server(root / "deaf", sign_key)
+        self.addCleanup(_stop_deaf_server, deaf_stop, deaf_thread)
         deaf = mach.Machine(
             name="deaf", url=f"https://127.0.0.1:{port}",
             key=machine_channel.encoded(sign_key.public),
@@ -91,47 +154,26 @@ class TestRemoteTabDeafDaemon(IsolatedAsyncioTestCase):
         deaf.cert_file().parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ca_file, deaf.cert_file())
         mach.save_machines([deaf])
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
+        certfile = root / "cert.pem"
+        keyfile = root / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
         self.server = RemoteAccessServer(
             host="127.0.0.1",
-            port=find_free_port(),
+            port=0,
             certfile=str(certfile),
             keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
+            url_file=root / "remote-url.json",
+            local_endpoint_file=root / "sorcar-local.json",
         )
+        # Registered before the start: one that fails part-way is stopped too.
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
         self.reader, self.writer = await open_local_connection(self.server)
-
-    async def asyncTearDown(self) -> None:
-        self.writer.close()
-        await self.server.stop_async()
-        self.deaf_stop.set()
-        self.deaf_thread.join(5)
-        mach.close_links()
-        mach.save_machines([])
-        deaf_cert = mach.Machine(name="deaf").cert_file()
-        deaf_cert.unlink(missing_ok=True)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(self.writer.close)
 
     async def _send(self, cmd: dict[str, Any]) -> None:
         self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
         await self.writer.drain()
-
-    async def _until(self, reply_type: str, timeout: float) -> dict[str, Any]:
-        """Return the first *reply_type* message, waiting at most *timeout* seconds in all."""
-        deadline = time.monotonic() + timeout
-        while True:
-            line = await asyncio.wait_for(
-                self.reader.readline(),
-                timeout=max(deadline - time.monotonic(), 0.1),
-            )
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == reply_type:
-                return msg
 
     async def test_submit_to_a_deaf_machine_fails_in_time_and_keeps_the_daemon_responsive(
         self,
@@ -146,7 +188,7 @@ class TestRemoteTabDeafDaemon(IsolatedAsyncioTestCase):
                 "workDir": self.tmpdir,
             }
         )
-        error = await self._until("error", timeout=60.0)
+        error = await receive_until(self.reader, 60.0, type="error")
         self.assertEqual(error.get("tabId"), _TAB)
         # The stream was bound and its write is what failed: a machine
         # that cannot be reached at all is refused as "unreachable".
@@ -155,12 +197,12 @@ class TestRemoteTabDeafDaemon(IsolatedAsyncioTestCase):
         # The stream is gone and the tab is home again.
         deadline = time.monotonic() + 10.0
         while machine_of(self.server._server_api.remote_tabs, _TAB) and time.monotonic() < deadline:
-            time.sleep(0.05)
+            await asyncio.sleep(0.05)
         self.assertEqual(machine_of(self.server._server_api.remote_tabs, _TAB), "")
         # The client's command loop is free: the next command is answered at once.
         started = time.monotonic()
         await self._send({"type": "ping"})
-        await self._until("pong", timeout=10.0)
+        await receive_until(self.reader, 10.0, type="pong")
         self.assertLess(time.monotonic() - started, 5.0)
         # Daemon shutdown (``close_all``) does not wait behind the stream.
         started = time.monotonic()

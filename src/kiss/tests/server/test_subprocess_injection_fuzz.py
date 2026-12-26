@@ -14,8 +14,8 @@ Strategy
 Every command path that takes user-controlled data — paths,
 environment variables, RC values, file names, queries — is fuzzed
 *behaviourally*, by feeding many random shell-metacharacter payloads
-through the real code path and asserting no command-substitution fires
-(e.g. no marker file is created).
+through the real code path and asserting the call saw them verbatim
+(the exact repository path, the exact argv, the exact matches).
 
 Each test class corresponds to one subprocess/shell call site.  The
 fuzzers use a fixed RNG seed for reproducibility but cover enough of
@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import os
 import random
-import shutil
 import stat
 import subprocess
 import sys
@@ -37,6 +36,7 @@ import unittest
 from pathlib import Path
 
 from kiss.tests.core.test_subprocess_injection_fuzz import _rng_payload
+from kiss.tests.server.conftest import environ, file_names
 
 
 @unittest.skipIf(sys.platform == "win32",
@@ -52,27 +52,18 @@ class TestFuzzGitCwdNoInjection(unittest.TestCase):
         from kiss.agents.sorcar.git_worktree import _git
 
         rng = random.Random(0x617)
-        marker = Path(tempfile.gettempdir()) / f"git-pwned-{os.getpid()}"
-        if marker.exists():
-            marker.unlink()
-        try:
-            for _ in range(30):
-                tmpdir = Path(tempfile.mkdtemp(
-                    prefix="kiss-git-fuzz-", suffix=_rng_payload(
-                        rng, length_max=8, forbid="\n\r\0/")))
-                subprocess.run(["git", "init", "-q", str(tmpdir)],
-                               capture_output=True, timeout=20)
-                bad_name = f"$(touch '{marker}')"
-                cp = _git("status", "--porcelain", cwd=str(tmpdir))
-                self.assertEqual(cp.returncode, 0,
-                                 msg=cp.stderr)
-                self.assertFalse(marker.exists(),
-                                 f"_git executed shell for cwd {tmpdir}; "
-                                 f"bad_name {bad_name!r}")
-                shutil.rmtree(tmpdir, ignore_errors=True)
-        finally:
-            if marker.exists():
-                marker.unlink()
+        for _ in range(30):
+            suffix = _rng_payload(rng, length_max=8, forbid="\n\r\0/")
+            with tempfile.TemporaryDirectory(prefix="kiss-git-fuzz-", suffix=suffix) as td:
+                subprocess.run(
+                    ["git", "init", "-q", td], capture_output=True, timeout=20, check=True,
+                )
+                cp = _git("rev-parse", "--show-toplevel", cwd=td)
+                self.assertEqual(cp.returncode, 0, msg=cp.stderr)
+                self.assertEqual(
+                    Path(cp.stdout.rstrip("\n")).resolve(), Path(td).resolve(),
+                    f"_git did not run in the fuzzed cwd {td!r}",
+                )
 
     def test_fuzz_args_are_passed_verbatim(self) -> None:
         """A fuzzed ``*args`` value must arrive at git unmangled.
@@ -84,7 +75,9 @@ class TestFuzzGitCwdNoInjection(unittest.TestCase):
         """
         from kiss.agents.sorcar.git_worktree import _git
 
-        tmpdir = Path(tempfile.mkdtemp(prefix="kiss-git-argv-"))
+        td = tempfile.TemporaryDirectory(prefix="kiss-git-argv-")
+        self.addCleanup(td.cleanup)
+        tmpdir = Path(td.name)
         argv_file = tmpdir / "argv"
         bin_dir = tmpdir / "stub-bin"
         bin_dir.mkdir()
@@ -101,10 +94,9 @@ class TestFuzzGitCwdNoInjection(unittest.TestCase):
         )
 
         rng = random.Random(0x914)
-        saved_path = os.environ["PATH"]
-        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{saved_path}"
-        os.environ["KISS_ARGV_OUT"] = str(argv_file)
-        try:
+        with environ(
+            PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", KISS_ARGV_OUT=str(argv_file),
+        ):
             for _ in range(20):
                 arg = _rng_payload(rng, forbid="\0")
                 _git("log", arg, "--oneline", cwd=str(tmpdir))
@@ -114,10 +106,6 @@ class TestFuzzGitCwdNoInjection(unittest.TestCase):
                 self.assertIn(arg, argv,
                               f"arg {arg!r} not passed verbatim "
                               f"to git: {argv}")
-        finally:
-            os.environ["PATH"] = saved_path
-            os.environ.pop("KISS_ARGV_OUT", None)
-            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 class TestFuzzAutocompletePrefix(unittest.TestCase):
@@ -134,12 +122,15 @@ class TestFuzzAutocompletePrefix(unittest.TestCase):
             def broadcast(self, msg: dict) -> None:
                 broadcasts.append(msg)
 
-        tmpdir = Path(tempfile.mkdtemp(prefix="kiss-ac-fuzz-"))
+        td = tempfile.TemporaryDirectory(prefix="kiss-ac-fuzz-")
+        self.addCleanup(td.cleanup)
+        tmpdir = Path(td.name)
         work_dir = tmpdir / "work"
         for rel in ("a.py", "b.py", "x/y.txt"):
             (work_dir / rel).parent.mkdir(parents=True, exist_ok=True)
             (work_dir / rel).write_text("")
         registry = FileIndexRegistry(home=str(tmpdir / "home"), cache_dir=tmpdir / "cache")
+        self.addCleanup(registry.stop)
 
         class FakeServer(ac._AutocompleteMixin):
             def __init__(self) -> None:
@@ -158,25 +149,19 @@ class TestFuzzAutocompletePrefix(unittest.TestCase):
         indexed = threading.Event()
         registry.ensure(str(work_dir), indexed.set)
         self.assertTrue(indexed.wait(10.0), "file index was never built")
-        marker = Path(tempfile.gettempdir()) / f"ac-pwned-{os.getpid()}"
-        if marker.exists():
-            marker.unlink()
+        srv._get_files("")
+        indexed_names = set(file_names(broadcasts[-1]))
+        self.assertIn("./x/y.txt", indexed_names, "positive control")
         rng = random.Random(0xACAC)
-        try:
-            for _ in range(50):
-                prefix = _rng_payload(rng, length_max=20)
-                broadcasts.clear()
-                srv._get_files(prefix)
-                self.assertFalse(marker.exists(),
-                                 f"autocomplete fired shell for {prefix!r}")
-                self.assertEqual(len(broadcasts), 1)
-                self.assertEqual(broadcasts[0]["type"], "files")
-                self.assertNotIn("loading", broadcasts[0])
-        finally:
-            registry.stop()
-            if marker.exists():
-                marker.unlink()
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        for _ in range(50):
+            prefix = _rng_payload(rng, length_max=20)
+            broadcasts.clear()
+            srv._get_files(prefix)
+            self.assertEqual(len(broadcasts), 1)
+            self.assertEqual(broadcasts[0]["type"], "files")
+            self.assertNotIn("loading", broadcasts[0])
+            self.assertEqual(broadcasts[0]["prefix"], prefix)
+            self.assertLessEqual(set(file_names(broadcasts[0])), indexed_names, prefix)
 
 
 if __name__ == "__main__":

@@ -13,8 +13,28 @@ benchmark daemon with 60 streaming tasks wedged in ``deque.remove`` inside
 import asyncio
 import time
 import unittest
+from collections.abc import Coroutine
+from typing import Any
 
 from kiss.server.web_server import FifoSendLock, WebPrinter
+
+
+async def _bounded[T](scenario: Coroutine[Any, Any, T]) -> T:
+    """Await *scenario*, failing it after 30 s."""
+    try:
+        async with asyncio.timeout(30):
+            return await scenario
+    except TimeoutError:
+        raise AssertionError("a waiter never got the lock: the hand-off was lost") from None
+
+
+def _run[T](scenario: Coroutine[Any, Any, T]) -> T:
+    """Run *scenario* on a new loop, failing it after 30 s.
+
+    A lost hand-off leaves a waiter awaiting ``acquire`` for good: the
+    deadline turns that regression into a failure instead of a hang.
+    """
+    return asyncio.run(_bounded(scenario))
 
 
 class FifoSendLockTests(unittest.TestCase):
@@ -42,7 +62,7 @@ class FifoSendLockTests(unittest.TestCase):
             self.assertFalse(lock._locked)
             return order
 
-        self.assertEqual(asyncio.run(scenario()), list(range(50)))
+        self.assertEqual(_run(scenario()), list(range(50)))
 
     def test_cancelled_waiter_is_skipped_and_handed_over_lock_is_passed_on(self) -> None:
         """Cancelling a queued waiter, or one already handed the lock, never loses the lock."""
@@ -72,7 +92,7 @@ class FifoSendLockTests(unittest.TestCase):
             self.assertFalse(lock._locked)
             return log
 
-        self.assertEqual(asyncio.run(scenario()), ["survivor"])
+        self.assertEqual(_run(scenario()), ["survivor"])
 
     def test_large_backlog_drains_in_linear_time(self) -> None:
         """A backlog of 20k queued sends drains in well under a second of loop CPU time.
@@ -104,7 +124,7 @@ class FifoSendLockTests(unittest.TestCase):
             self.assertEqual(done, 20_000)
             return time.thread_time() - started
 
-        self.assertLess(asyncio.run(scenario()), 2.0)
+        self.assertLess(_run(scenario()), 2.0)
 
     def test_printer_send_lock_is_fifo_lock_per_tracked_endpoint(self) -> None:
         """``WebPrinter.send_lock`` returns one stored FifoSendLock per pending-send endpoint."""
@@ -123,7 +143,7 @@ class FifoSendLockTests(unittest.TestCase):
             lock.release()
             self.assertFalse(lock._locked)
 
-        asyncio.run(scenario())
+        _run(scenario())
 
 
 if __name__ == "__main__":

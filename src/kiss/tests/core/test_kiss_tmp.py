@@ -19,6 +19,7 @@ Branches no test here can reach:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
 import subprocess
@@ -27,15 +28,17 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 import kiss
 from kiss.agents.sorcar.useful_tools import _clean_env
-from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.file_lock import exclusive_file_lock, lock_exclusive
 from kiss.core.kiss_tmp import SUBAGENT_DIR_PREFIX, _boot_id, kiss_tmp_dir
 from kiss.tests.conftest import is_root
+from kiss.tests.server.pause import Pause, noted_on
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX ownership and modes")
 
@@ -202,7 +205,16 @@ def test_process_that_could_not_read_the_boot_id_deletes_the_marker_and_keeps_th
     assert (path / ".boot").read_text() == _boot_id()
 
 
-@pytest.mark.parametrize("unwritable", [".boot", ".boot.lock"])
+@pytest.mark.parametrize(
+    "unwritable",
+    [
+        ".boot",
+        pytest.param(
+            ".boot.lock",
+            marks=pytest.mark.skipif(is_root(), reason="root opens the lock whatever its mode"),
+        ),
+    ],
+)
 def test_marker_or_lock_that_cannot_be_written_keeps_the_directory_usable(
     temp_dir: Path, unwritable: str,
 ) -> None:
@@ -241,6 +253,34 @@ def test_marker_that_cannot_be_read_counts_as_an_earlier_boots(temp_dir: Path) -
 
     assert (path / "stray.log").read_text() == "old"
     assert (path / ".boot").read_text() == _boot_id()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe is made with os.mkfifo")
+def test_named_pipe_in_the_place_of_the_marker_is_deleted_not_waited_on(temp_dir: Path) -> None:
+    """A pipe nobody writes to held every call in ``open`` for good, the read of the marker
+    first and the write of it next, and with the call every task that asks for its scratch
+    dir.  It is a marker that can be neither read nor replaced: deleted, and nothing else is."""
+    path = kiss_tmp_dir()
+    (path / "task1").mkdir()
+    pipe = path / ".boot"
+    pipe.unlink()
+    os.mkfifo(pipe)
+    caller = threading.Thread(target=kiss_tmp_dir, daemon=True)
+    caller.start()
+    caller.join(30)
+    waited = caller.is_alive()
+    cleanup_ends = time.monotonic() + 10
+    # An end of file ends a wait to read the pipe, a reader a wait to write to it.
+    while caller.is_alive() and time.monotonic() < cleanup_ends:
+        for flags in (os.O_WRONLY, os.O_RDONLY):
+            with contextlib.suppress(OSError):  # ENXIO: nobody waits to read the pipe right now
+                os.close(os.open(pipe, flags | os.O_NONBLOCK))
+        caller.join(0.05)
+    assert not waited, f"waited on the pipe; still stuck after the cleanup: {caller.is_alive()}"
+    assert not pipe.exists()
+    assert kiss_tmp_dir() == path
+    assert (path / "task1").is_dir()
+    assert pipe.read_text() == _boot_id()
 
 
 def test_marker_of_an_earlier_boot_that_cannot_be_replaced_is_deleted(temp_dir: Path) -> None:
@@ -294,6 +334,8 @@ def test_marker_that_cannot_be_replaced_is_gone_when_the_lock_is_released(temp_d
 def test_lock_that_cannot_be_taken_after_a_reboot_is_an_error(temp_dir: Path) -> None:
     """Without the lock the directory is neither emptied nor handed out as it is: a process
     that holds the lock may be emptying it, and a marker deleted now may be its new one."""
+    if is_root():
+        pytest.skip("root opens the lock whatever its mode")
     path = kiss_tmp_dir()
     (path / "stray.log").write_text("old")
     (path / ".boot").write_text("the boot before this one")
@@ -364,20 +406,40 @@ def test_processes_that_start_together_after_a_reboot_keep_each_others_files(
     (path / "old-task" / "PROGRESS.md").write_text("old")
     (path / ".boot").write_text("the boot before this one")
     go = tmp_path / "go"
+    # Each child says it is ready once its imports are done, then waits for the go
+    # together with the others; a child that never sees it gives up with code 3.
     script = (
         "import sys, time\n"
         "from pathlib import Path\n"
         "from kiss.core.kiss_tmp import kiss_tmp_dir\n"
+        "Path(sys.argv[1] + '-ready-' + sys.argv[2]).write_text('')\n"
+        "deadline = time.monotonic() + 120\n"
         "while not Path(sys.argv[1]).exists():\n"
+        "    if time.monotonic() > deadline:\n"
+        "        sys.exit(3)\n"
         "    time.sleep(0.005)\n"
         "(kiss_tmp_dir() / sys.argv[2]).write_text('new')\n"
     )
-    children = [
-        subprocess.Popen([sys.executable, "-c", script, str(go), f"task-{index}"], env=env)
-        for index in range(6)
-    ]
-    go.write_text("")
-    assert [child.wait(timeout=120) for child in children] == [0] * 6
+    names = [f"task-{index}" for index in range(6)]
+    children: list[subprocess.Popen[bytes]] = []
+    deadline = time.monotonic() + 120
+    try:
+        for name in names:
+            children.append(
+                subprocess.Popen([sys.executable, "-c", script, str(go), name], env=env)
+            )
+        while not all(Path(f"{go}-ready-{name}").exists() for name in names):
+            assert time.monotonic() < deadline, "a child did not get ready"
+            assert all(child.poll() is None for child in children), "a child ended early"
+            time.sleep(0.005)
+        go.write_text("")
+        codes = [child.wait(timeout=max(1.0, deadline - time.monotonic())) for child in children]
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+    assert codes == [0] * 6
 
     assert not (path / "old-task").exists()
     assert sorted(entry.name for entry in path.iterdir() if not entry.name.startswith(".")) == [
@@ -385,13 +447,19 @@ def test_processes_that_start_together_after_a_reboot_keep_each_others_files(
     ]
 
 
-def _empty_first(path: Path, boot: str, locked: threading.Event) -> None:
-    """Play the process that got the marker's lock first: record *boot*, then make a file."""
+def _empty_first(
+    path: Path, boot: str, locked: threading.Event, waiting: threading.Event
+) -> None:
+    """Play the process that got the marker's lock first: record *boot*, then make a file.
+
+    Both are written once the other caller is *waiting* for the lock (bounded), or not at
+    all: the test then fails on the file that is missing.
+    """
     with exclusive_file_lock(path / ".boot.lock"):
         locked.set()
-        time.sleep(0.3)  # The test is waiting for the lock by now.
-        (path / ".boot").write_text(boot)
-        (path / "made-since").write_text("new")
+        if waiting.wait(timeout=60):
+            (path / ".boot").write_text(boot)
+            (path / "made-since").write_text("new")
 
 
 def test_marker_written_while_this_process_waited_for_the_lock_is_trusted(
@@ -400,15 +468,22 @@ def test_marker_written_while_this_process_waited_for_the_lock_is_trusted(
     """Whoever got the lock first has emptied the directory: the next one deletes nothing."""
     path = kiss_tmp_dir()
     (path / ".boot").write_text("the boot before this one")
-    locked = threading.Event()
-    first = threading.Thread(target=_empty_first, args=(path, _boot_id(), locked))
+    locked, waiting = threading.Event(), threading.Event()
+    first = threading.Thread(target=_empty_first, args=(path, _boot_id(), locked, waiting))
     first.start()
+    # This thread's call reads the old marker, then enters lock_exclusive: noted there.
+    this_thread = threading.current_thread()
+    at_lock = Pause(lock_exclusive.__code__, partial(noted_on, this_thread, waiting))
     try:
         assert locked.wait(timeout=60)
-        assert kiss_tmp_dir() == path
+        with at_lock:
+            assert kiss_tmp_dir() == path
     finally:
+        waiting.set()  # the first caller lets go of the lock whatever happened here
         first.join(timeout=60)
+    assert not first.is_alive()
     assert (path / "made-since").read_text() == "new"
+    assert (path / ".boot").read_text() == _boot_id()
 
 
 def test_link_planted_under_the_name_is_not_followed(temp_dir: Path) -> None:

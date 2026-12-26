@@ -66,7 +66,7 @@ import posixpath
 import re
 import sys
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -1165,7 +1165,8 @@ def descriptor(fd: str, operator: str) -> str:
     """
     if not fd:
         return "0" if operator.startswith("<") else "1"
-    return str(int(fd)) if fd.isdigit() else ""
+    # the zeros are removed as text: ``int`` refuses a number of more than 4300 digits
+    return (fd.lstrip("0") or "0") if fd.isdigit() else ""
 
 
 def duplicated(operator: str, operand: Word) -> str | None:
@@ -1185,7 +1186,7 @@ def duplicated(operator: str, operand: Word) -> str | None:
     if operand.text == "-":
         return "-"
     match = _DUPLICATED.fullmatch(operand.text)
-    return None if match is None else str(int(match[1]))
+    return None if match is None else (match[1].lstrip("0") or "0")
 
 
 def inherited_cdpath() -> str:
@@ -1587,9 +1588,13 @@ class _Assigned(dict[str, "str | None"]):
 #: A subshell's own state (:meth:`_Scanner.scope`): the directory, the variables, the exported
 #: names, the files of the shell's output, ``set -P``, whether a name reference may exist,
 #: whether bash still runs the text as written, whether a startup variable may be exported,
-#: and the text of each function's body.
+#: and the functions (a copy of :class:`_Functions`).
 _Scope = tuple[str | None, dict[str, str | None], set[str], tuple[Word, ...], bool, bool, bool,
-               bool, dict[str, str | None]]
+               bool, dict[str, "_Function"]]
+
+#: A function of :class:`_Functions`: the variables a call may set, the files it may make the
+#: shell's output, the text of its body (``None`` when only the shell knows it) and the body.
+_Function = tuple[frozenset[str], tuple[Word, ...], str | None, Group | None]
 
 
 def _followed(words: list[Word], letters: frozenset[str], names_only: bool) -> bool:
@@ -1632,7 +1637,14 @@ def _may_fail(redirection: tuple[str, str, Word]) -> bool:
         target.literal and target.text in ("/dev/null", "-", "0", "1", "2")))
 
 
-class _Functions(dict[str, tuple[frozenset[str], tuple[Word, ...], str | None, "Group | None"]]):
+def _unset_option(operands: list[Word]) -> str:
+    """Return the literal option an ``unset`` of *operands* starts with (``-f``), else ``""``."""
+    first = operands[0] if operands else None
+    return first.text if first is not None and first.literal and first.text.startswith(
+        "-") else ""
+
+
+class _Functions(dict[str, _Function]):
     """The functions a command defined (:attr:`_Scanner.functions`).
 
     For each the variables a call may set, the files it may make the
@@ -1694,20 +1706,50 @@ class _Functions(dict[str, tuple[frozenset[str], tuple[Word, ...], str | None, "
             self.cdpath = self.cdpath()
         return self.cdpath
 
-    def texts(self) -> dict[str, str | None]:
-        """Return the text of the body of each function: what :meth:`demote` compares."""
-        return {name: entry[2] for name, entry in self.items()}
+    def defined_since(self, before: dict[str, _Function]) -> list[str]:
+        """Return the functions whose known body is not the one of *before* (a copy of these)."""
+        return [name for name, (_, _, text, _) in self.items()
+                if text is not None and (name not in before or before[name][2] != text)]
 
-    def demote(self, before: dict[str, str | None]) -> None:
-        """Make the functions defined since *before* (:meth:`texts`) ones only the shell knows.
+    def forget(self, names: Iterable[str]) -> None:
+        """Make the functions *names* ones only the shell knows.
 
-        Their definitions may not have run (a branch's), or ended with
-        the subshell that ran them: a call runs the body, or the program
-        of that name.
+        A call then runs the body, or the builtin or the program of that name.
         """
-        for name, (sets, sinks, text, body) in list(self.items()):
-            if text is not None and before.get(name) != text:
+        for name in names:
+            if name in self:
+                sets, sinks, _, body = self[name]
                 self[name] = (sets, sinks, None, body)
+
+    def demote(self, before: dict[str, _Function]) -> None:
+        """Forget the functions defined since *before* (a copy of these): they may not have been."""
+        self.forget(self.defined_since(before))
+
+    def end(self, before: dict[str, _Function]) -> None:
+        """End the subshell begun when the functions were *before* (a copy of these).
+
+        What it defined or unset ends with it: the functions of *before*
+        are back, and one it defined first is one only the shell knows.
+        """
+        self.demote(before)
+        self.update(before)
+
+    def unset(self, operands: list[Word], variables: dict[str, str | None]) -> None:
+        """Forget the functions an ``unset`` of *operands* may remove, with the shell's *variables*.
+
+        Those it names, or any when the shell expands an operand; none
+        after ``-v``, which names variables.  Without ``-f`` bash unsets
+        a variable of the name when one is set (a value is known), and
+        the function only when none is: by a second ``unset f`` or ``f``.
+        """
+        option = _unset_option(operands)
+        if "v" in option:
+            return
+        if any(not word.literal for word in operands):
+            self.forget(list(self))
+            return
+        variables = {} if "f" in option else dict(variables)
+        self.forget([word.text for word in operands if variables.pop(word.text, None) is None])
 
 
 def _literal_end(text: str, start: int = 0) -> int | None:
@@ -1815,6 +1857,9 @@ class _Scanner:
         # Whether a ``cd`` after ``&&`` set the directory: known to the rest
         # of the and-list, unknown once the list ends any other way.
         self.and_cd = False
+        # The functions first defined after ``&&``: known to the rest of the
+        # and-list, only the shell knows them once the list ends any other way.
+        self.and_defined: set[str] = set()
         # Whether a ``!`` was read and no command has taken it yet.
         self.negate = False
         # Whether a name reference exists (``declare -n R=T``): assigning
@@ -1871,9 +1916,10 @@ class _Scanner:
         # The state where the current and-or list and pipeline started, and
         # whether the pipeline has several stages (each runs in a subshell of
         # its own, as does a backgrounded list, so its ``cd``, assignments and
-        # ``exec`` end with it: the state is restored after it).
+        # ``exec`` end with it: the state is restored after it, and with it what
+        # the and-list may not have done, :meth:`and_state`).
         list_scope = pipeline_scope = self.scope()
-        piped = False
+        pipeline_and, piped = self.and_state(), False
         # Whether the words being read are a ``case`` pattern: its ``|`` is no pipe.
         case = pattern = self.group is not None and self.group.kind == "case"
         # Whether they are the header of a loop (``x in a b``): no command either.
@@ -1954,23 +2000,28 @@ class _Scanner:
                             current.background = True
                         for node in listed:
                             node.asynchronous = True
-                    if operator not in ("&&", "|", "|&"):
-                        self.forget_and_assigned()
                     if operator in ("|", "|&"):
                         self.pipe_from, piped = current, True
                         self.restore(pipeline_scope)
+                        self.restore_and(pipeline_and)
                         self.line_breaks()
                     else:
                         if operator == "\n" and self.group is None:  # the next line runs
                             self.partial = False
                         if operator == "&":  # the list ran in the background
+                            self.forget_and_assigned()
                             self.restore(list_scope)
-                        elif piped:
-                            self.restore(pipeline_scope)
+                        else:  # what the and-list's end forgets is the state after its stage
+                            if piped:
+                                self.restore(pipeline_scope)
+                                self.restore_and(pipeline_and)
+                            if operator != "&&":
+                                self.forget_and_assigned()
                         for variable in coproc:
                             self.forget(variable)
                         coproc = ()
                         pipeline_scope, piped = self.scope(), False
+                        pipeline_and = self.and_state()
                         if operator in ("&&", "||"):
                             self.line_breaks()
                         else:
@@ -2006,20 +2057,22 @@ class _Scanner:
         # its last stage's subshell ends with it, and a coprocess's variables are set.
         if piped:
             self.restore(pipeline_scope)
+            self.restore_and(pipeline_and)
         for variable in coproc:
             self.forget(variable)
+        self.forget_and_assigned()
 
     def scope(self) -> _Scope:
         """Return a subshell's own state (:data:`_Scope`), the mutable parts copied."""
         return (self.cwd, dict(self.variables), set(self.exported), self.stdout, self.physical,
-                self.nameref, self.lost, self.startup, self.functions.texts())
+                self.nameref, self.lost, self.startup, dict(self.functions))
 
     def restore(self, scope: _Scope) -> None:
         """Restore the state :meth:`scope` returned: a pipeline stage or a ``&`` list ended."""
         (self.cwd, variables, exported, self.stdout, self.physical, self.nameref, self.lost,
          self.startup, functions) = scope
         self.variables, self.exported = dict(variables), set(exported)
-        self.functions.demote(functions)
+        self.functions.end(functions)
 
     def join(self, scope: _Scope | None) -> None:
         """Make unknown what differs from *scope*: the shell may be in either state.
@@ -2064,8 +2117,8 @@ class _Scanner:
         trial defined stay defined: a later iteration calls them.
         """
         start, commands, heredocs = self.pos, len(self.commands), list(self.heredocs)
-        saved = (self.group, self.after_or, self.after_and, set(self.and_assigned),
-                 set(self.and_exported), self.and_cd, self.current, self.entered)
+        saved = (self.group, self.after_or, self.after_and, self.current, self.entered)
+        and_state = self.and_state()
         partial = self.partial
         for _ in range(_TRIALS):
             entry = self.scope()
@@ -2075,9 +2128,8 @@ class _Scanner:
             left = self.scope()
             del self.commands[commands:]
             self.pos, self.heredocs = start, list(heredocs)
-            (self.group, self.after_or, self.after_and, and_assigned, and_exported, self.and_cd,
-             self.current, self.entered) = saved
-            self.and_assigned, self.and_exported = set(and_assigned), set(and_exported)
+            self.group, self.after_or, self.after_and, self.current, self.entered = saved
+            self.restore_and(and_state)
             self.restore(entry)
             self.join(left)
             if self.scope() == entry:
@@ -2373,7 +2425,7 @@ class _Scanner:
         self.line_breaks()
         after_or, self.after_or = self.after_or, True
         cwd, before, stdout, first = self.cwd, self.variables, self.stdout, len(self.commands)
-        start, lost, partial = self.pos, self.lost, self.partial
+        start, lost, partial, after_and = self.pos, self.lost, self.partial, self.after_and
         self.defining += 1
         self.variables = {key: value for key, value in before.items() if value is not None
                           or key.startswith("-") or key in ("PWD", "IFS", "CDPATH")}
@@ -2385,7 +2437,7 @@ class _Scanner:
         else:
             group = None
         self.defining -= 1
-        self.after_or, self.partial = after_or, partial
+        self.after_or, self.after_and, self.partial = after_or, after_and, partial
         sets = {key for key, value in self.variables.items()
                 if value is None and not key.startswith("-")}
         if self.lost and not lost:  # what a call does (:meth:`call`), not the definition
@@ -2406,11 +2458,14 @@ class _Scanner:
         first_definition = name not in self.functions
         earlier, sinks, defined, _ = self.functions.get(name, (frozenset(), (), body, None))
         # two definitions that differ, or a first one that may not run: only the shell knows
-        # what a call runs (one that repeats the text changes nothing, run or not)
+        # what a call runs (one that repeats the text changes nothing, run or not); a first
+        # one after ``&&`` is known to the rest of the and-list
         if defined != body or (first_definition and (
-                after_or or self.after_and or self.partial or (
+                after_or or self.partial or (
                     self.group is not None and self.group.conditional))):
             body = None
+        elif first_definition and self.after_and:
+            self.and_defined.add(name)
         self.functions[name] = (
             earlier | sets, (*sinks, *self.stdout[len(stdout):]), body, group)
         if name == "command_not_found_handle":  # bash calls it for a program it does not find
@@ -2500,15 +2555,20 @@ class _Scanner:
         self.after_or = self.after_and = False
         and_assigned, self.and_assigned = self.and_assigned, set()
         and_cd, self.and_cd = self.and_cd, False
+        and_defined, self.and_defined = self.and_defined, set()
         scope = self.scope()
         entered, self.entered = self.entered, scope
         self.nested_command_list()
         self.group, self.entered = outer, entered
         if word == "{" and _REDIRECTED.match(self.text, self.pos):
             self.join(scope)  # with a redirection that fails, the group does not run
-        self.and_assigned = and_assigned
+        self.and_assigned, self.and_defined = and_assigned, and_defined
         # a brace group after ``&&`` that changed directory: known to the rest of the and-list
         self.and_cd = and_cd or (may_not_run and not conditional and self.cwd != group.cwd)
+        if conditional:  # nor may the functions it defined be defined
+            self.functions.demote(scope[-1])
+        elif may_not_run:  # a brace group after ``&&``: known to the rest of the and-list
+            self.and_defined.update(self.functions.defined_since(scope[-1]))
         if may_not_run:
             for name in before.keys() | self.variables.keys():
                 value, earlier = self.variables.get(name), before.get(name)
@@ -2520,11 +2580,27 @@ class _Scanner:
                         self.and_assigned.add(name)
         return group
 
+    def and_state(self) -> tuple[set[str], set[str], bool, set[str]]:
+        """Return copies of what the and-list so far may not have done.
+
+        The variables assigned and the names exported after its ``&&``,
+        whether a ``cd`` there may have run, and the functions defined
+        there (:meth:`forget_and_assigned`).
+        """
+        return set(self.and_assigned), set(self.and_exported), self.and_cd, set(self.and_defined)
+
+    def restore_and(self, state: tuple[set[str], set[str], bool, set[str]]) -> None:
+        """Restore the :meth:`and_state` *state*: a pipeline stage's subshell ended."""
+        assigned, exported, self.and_cd, defined = state
+        self.and_assigned, self.and_exported = set(assigned), set(exported)
+        self.and_defined = set(defined)
+
     def forget_and_assigned(self) -> None:
         """End the and-list: the variables assigned after its ``&&`` may not have been.
 
-        Nor may a ``cd`` there have run: the directory is unknown then.
-        An optimistic scan keeps them: the list is assumed to have run through.
+        Nor may a ``cd`` there have run: the directory is unknown then;
+        nor a function defined there.  An optimistic scan keeps them: the
+        list is assumed to have run through.
         """
         if not self.optimistic:
             for name in self.and_assigned:
@@ -2532,9 +2608,11 @@ class _Scanner:
             self.exported -= self.and_exported
             if self.and_cd:
                 self.cwd = None
+            self.functions.forget(self.and_defined)
         self.and_assigned = set()
         self.and_exported = set()
         self.and_cd = False
+        self.and_defined = set()
 
     def subshell(self, kind: str) -> Group:
         """Scan the commands of a subshell or a substitution to its ``)``; return its group.
@@ -2542,10 +2620,10 @@ class _Scanner:
         A ``cd`` in it ends with it.
         """
         saved = (self.cwd, self.group, self.after_or, self.after_and, self.variables,
-                 self.exported, self.and_assigned, self.and_exported, self.and_cd, self.nameref,
-                 self.stdout, self.physical, self.lost, self.startup, self.current, self.entered,
-                 self.partial)
-        functions = self.functions.texts()  # those it defines end with it too
+                 self.exported, self.and_assigned, self.and_exported, self.and_cd,
+                 self.and_defined, self.nameref, self.stdout, self.physical, self.lost,
+                 self.startup, self.current, self.entered, self.partial)
+        functions = dict(self.functions)  # those it defines or unsets end with it too
         group = self.group = Group(kind, self.cwd, self.group)
         if kind in _SUBSTITUTIONS and self.current is not None:
             self.current.substitutions.append(group)
@@ -2555,14 +2633,15 @@ class _Scanner:
         self.and_assigned = set()
         self.and_exported = set()
         self.and_cd = False
+        self.and_defined = set()
         if kind in _SUBSTITUTIONS:  # its output is a word, not the shell's output
             self.stdout = ()
         self.nested_command_list()
         (self.cwd, self.group, self.after_or, self.after_and, self.variables,
-         self.exported, self.and_assigned, self.and_exported, self.and_cd, self.nameref,
-         self.stdout, self.physical, self.lost, self.startup, self.current, self.entered,
-         self.partial) = saved
-        self.functions.demote(functions)
+         self.exported, self.and_assigned, self.and_exported, self.and_cd,
+         self.and_defined, self.nameref, self.stdout, self.physical, self.lost,
+         self.startup, self.current, self.entered, self.partial) = saved
+        self.functions.end(functions)
         return group
 
     def nested_command_list(self) -> None:
@@ -2708,7 +2787,9 @@ class _Scanner:
                 nested := command_text(line := _nested_shell(argv))) is not None:
             # the text of a shell that a runner or an expansion names: read as that shell's
             scanner = self.shell(command, nested, False, line[1:])
+            functions = dict(self.functions)  # those the child defines or unsets end with it
             scanner.nested_command_list()
+            self.functions.end(functions)
             command.script = None  # no shell the scan knows: the guards judge it as before
             # (a text without a here-document adds nothing to what the guards judge)
             if command.heredoc or any(simple.heredoc for simple in scanner.commands):
@@ -2730,9 +2811,9 @@ class _Scanner:
                     sink = Word(operand.text, False) if path is None else Word(path, True)
                     may_not_run = conditional or (self.after_and and not self.optimistic)
                     self.stdout = (*self.stdout, sink) if may_not_run else (sink,)
-        if name in ("mapfile", "readarray") and any(
+        if not function and name in ("mapfile", "readarray") and any(
                 word.text.startswith("-") and "C" in word.text for word in argv[1:]):
-            name = "eval"  # its ``-C`` callback is evaluated, line by line
+            name = "eval"  # the builtin's ``-C`` callback is evaluated, line by line
         if function:  # a call runs a body, which may call any defined by now
             if not (self.optimistic or self.defining):
                 self.call(command, name)
@@ -2811,7 +2892,11 @@ class _Scanner:
                 self.startup |= self.exports_startup(argv[1:])
             integer = name in _DECLARING_BUILTINS and any(
                 word.text.startswith("-") and set(word.text) & set("i$`") for word in argv[1:])
-            for word in argv[1:]:
+            option = _unset_option(argv[1:]) if name == "unset" else ""
+            if name == "unset" and not self.defining:  # a body's runs where it is called
+                self.functions.unset(argv[1:], self.variables)
+            # ``unset -f`` names functions only: the variables of those names stay
+            for word in [] if "f" in option and "v" not in option else argv[1:]:
                 if not word.text.startswith("-"):
                     target = self.assigns(word.text, name in (
                         "read", "readarray", "mapfile", "getopts"))
@@ -3232,11 +3317,14 @@ class _Scanner:
         (:meth:`starts_otherwise`).
         """
         scanner = self.shell(command, text, evaluated)
+        functions = dict(self.functions)
         scanner.nested_command_list()
         if evaluated:  # what the text declared and set holds after it
             self.variables = scanner.variables  # its ``-NAME`` keys: the values end with ``eval``
             self.nameref, self.physical = scanner.nameref, scanner.physical
             self.lost, self.startup, self.partial = scanner.lost, scanner.startup, scanner.partial
+        else:  # the functions a child shell defines or unsets end with it
+            self.functions.end(functions)
         self.commands.extend(scanner.commands)
 
     def shell(self, command: SimpleCommand, text: str, evaluated: bool,
@@ -3293,7 +3381,9 @@ class _Scanner:
             scanner.pairs = _Pairs(command.heredoc_body,
                                    self.functions.kept.get(command.heredoc_body, ()))
             scanner.text = scanner.pairs.text
+            functions = dict(self.functions)  # those the shell defines or unsets end with it
             scanner.nested_command_list()
+            self.functions.end(functions)
             for simple in scanner.commands:
                 simple.derived = True
             self.commands.extend(scanner.commands)
@@ -3996,7 +4086,9 @@ class _Scanner:
         scanner.after_or = scanner.after_and = False
         scanner.variables, scanner.nameref = dict(self.variables), self.nameref
         scanner.physical = self.physical
+        functions = dict(self.functions)  # those it defines or unsets end with it
         scanner.nested_command_list()
+        self.functions.end(functions)
         self.commands.extend(scanner.commands)
 
     def closing(self, pos: int, char: str, ansi_c: bool = False,

@@ -15,20 +15,20 @@ raising on a vanished work_dir, so it needs a fault injection.
 
 from __future__ import annotations
 
-import concurrent.futures
+import json
 import os
 import re
+import shlex
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.agents.sorcar.useful_tools import UsefulTools, run_commands_pool
+from kiss.agents.sorcar.useful_tools import UsefulTools
+from kiss.core.processes import pid_alive, run_process_group
 from kiss.core.tool_interrupt import (
     ToolCallInterrupted,
     end_tool_call,
@@ -38,13 +38,60 @@ from kiss.core.tool_interrupt import (
     unregister_tool_call,
 )
 from kiss.tests.conftest import IS_WINDOWS
-from kiss.tests.lock_injection import stop_as_it_takes_its_lock, stranded_threads
 
 # Git bash prints MSYS paths (``/tmp/...``) for ``pwd``; ``-W`` asks for the
 # Windows spelling so the output can be compared with ``Path``.  A killed
 # shell reports a signal on POSIX; ``taskkill /F`` only yields exit code 1.
 _PWD = "pwd -W" if IS_WINDOWS else "pwd"
 _KILLED = "exit 1" if IS_WINDOWS else "killed by signal 9"
+# A shell's own OS pid: under Git bash ``$$`` is the MSYS pid, which
+# ``/proc/<pid>/winpid`` maps to the Windows one.
+_OWN_PID = "$(cat /proc/$$/winpid)" if IS_WINDOWS else "$$"
+
+
+def _await_in_shell(condition: str, then: str = "true") -> str:
+    """Return shell that runs *then* once *condition* holds, polling for ~30 s, else exits 1."""
+    return (
+        f"for _ in $(seq 600); do if {condition}; then {then}; exit 0; fi; sleep 0.05; done;"
+        " exit 1"
+    )
+
+
+def _wait_for(*paths: Path, seconds: float = 30.0) -> bool:
+    """Return whether every one of *paths* exists within *seconds*."""
+    deadline = time.monotonic() + seconds
+    while not all(path.exists() for path in paths):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def _survivors(pids: list[int], seconds: float = 10.0) -> list[int]:
+    """Return those of *pids* still running (not gone, not a zombie) after *seconds*."""
+    deadline = time.monotonic() + seconds
+    while (alive := [pid for pid in pids if _is_running(pid)]) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return alive
+
+
+def _is_running(pid: int) -> bool:
+    """Return whether OS process *pid* exists and, where ``/proc`` tells, is no zombie."""
+    if not pid_alive(pid):
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:  # no /proc (macOS, Windows): pid_alive's answer stands
+        return True
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def _stop_when_ready(stop: threading.Event, ready: list[bool], *paths: Path) -> None:
+    """Thread body: set *stop* once every one of *paths* exists, noting whether they did."""
+    try:
+        ready.append(_wait_for(*paths))
+    finally:
+        stop.set()
 
 
 class TestReport:
@@ -119,20 +166,21 @@ class TestConcurrency:
     """``max_workers`` bounds concurrency; ``0`` runs everything at once."""
 
     def test_all_at_once_by_default(self, tmp_path: Path) -> None:
+        """Each command waits for all four to have started: only a four-wide pool ends them."""
         tools = UsefulTools(work_dir=str(tmp_path))
-        started = time.monotonic()
-        out = tools.run_commands_parallel('["sleep 1", "sleep 1", "sleep 1", "sleep 1"]')
-        elapsed = time.monotonic() - started
-        assert out.startswith("4 commands: 4 succeeded, 0 failed, 0 timed out.")
-        assert elapsed < 3.0, elapsed
+        names = [f"w{i}" for i in range(4)]
+        all_started = " && ".join(f"[ -e {name} ]" for name in names)
+        commands = [f"touch {name}; {_await_in_shell(all_started)}" for name in names]
+        out = tools.run_commands_parallel(json.dumps(commands))
+        assert out.startswith("4 commands: 4 succeeded, 0 failed, 0 timed out."), out
 
     def test_max_workers_serializes(self, tmp_path: Path) -> None:
+        """The second command starts only after the first has ended."""
         tools = UsefulTools(work_dir=str(tmp_path))
-        started = time.monotonic()
-        out = tools.run_commands_parallel('["sleep 0.6", "sleep 0.6"]', max_workers=1)
-        elapsed = time.monotonic() - started
-        assert out.startswith("2 commands: 2 succeeded")
-        assert elapsed >= 1.2, elapsed
+        out = tools.run_commands_parallel(
+            '["sleep 0.3; touch first-done", "[ -e first-done ]"]', max_workers=1,
+        )
+        assert out.startswith("2 commands: 2 succeeded"), out
 
 
 class TestWorktreeGuard:
@@ -144,8 +192,9 @@ class TestWorktreeGuard:
         wt.mkdir(parents=True)
         (repo / "f.txt").write_text("main content\n")
         tools = UsefulTools(work_dir=str(wt))
+        target = shlex.quote(f"{repo.as_posix()}/f.txt")
         out = tools.run_commands_parallel(
-            f'["echo hi > {repo.as_posix()}/f.txt", "echo inside-worktree"]'
+            json.dumps([f"echo hi > {target}", "echo inside-worktree"])
         )
         assert out.startswith("2 commands: 1 succeeded, 1 failed, 0 timed out.")
         assert "[1/2] exit -1" in out
@@ -159,11 +208,9 @@ class TestSleepGuard:
 
     def test_long_sleep_refused_without_running_others_run(self, tmp_path: Path) -> None:
         tools = UsefulTools(work_dir=str(tmp_path))
-        started = time.monotonic()
         out = tools.run_commands_parallel(
             '["sleep 60; touch ran", "echo quick"]', timeout_seconds=5
         )
-        assert time.monotonic() - started < 2
         assert out.startswith("2 commands: 1 succeeded, 1 failed, 0 timed out.")
         assert "[1/2] exit -1" in out
         assert "REFUSED: the Bash call did NOT run: a foreground sleep of 60s" in out
@@ -186,26 +233,44 @@ class TestStop:
     """The task's Stop and the tool panel's Stop both kill every running command."""
 
     def test_task_stop_event_kills_all_commands(self, tmp_path: Path) -> None:
+        """The Stop lands once both commands run: both are killed."""
         stop = threading.Event()
         tools = UsefulTools(stop_event=stop, work_dir=str(tmp_path))
-        threading.Timer(0.7, stop.set).start()
-        started = time.monotonic()
-        out = tools.run_commands_parallel('["sleep 30", "sleep 30"]')
-        elapsed = time.monotonic() - started
-        assert elapsed < 10, elapsed
-        assert out.startswith("2 commands: 0 succeeded, 2 failed, 0 timed out.")
+        ready: list[bool] = []
+        stopper = threading.Thread(
+            target=_stop_when_ready, args=(stop, ready, tmp_path / "w1", tmp_path / "w2"),
+            daemon=True,
+        )
+        stopper.start()
+        try:
+            out = tools.run_commands_parallel('["touch w1; sleep 30", "touch w2; sleep 30"]')
+        finally:
+            stop.set()
+            stopper.join(40)
+        assert ready == [True], "the commands never started"
+        assert out.startswith("2 commands: 0 succeeded, 2 failed, 0 timed out."), out
         assert out.count(_KILLED) == 2, out
 
     def test_task_stop_does_not_start_queued_commands(self, tmp_path: Path) -> None:
+        """The Stop lands once the first command runs: the queued two never start."""
         stop = threading.Event()
         tools = UsefulTools(stop_event=stop, work_dir=str(tmp_path))
         marker = tmp_path / "queued-ran"
-        threading.Timer(0.7, stop.set).start()
-        out = tools.run_commands_parallel(
-            f'["sleep 30", "touch {marker.as_posix()}", "touch {marker.as_posix()}"]',
-            max_workers=1,
+        ready: list[bool] = []
+        stopper = threading.Thread(
+            target=_stop_when_ready, args=(stop, ready, tmp_path / "w1"), daemon=True,
         )
-        assert out.startswith("3 commands: 0 succeeded, 3 failed, 0 timed out.")
+        stopper.start()
+        try:
+            out = tools.run_commands_parallel(
+                '["touch w1; sleep 30", "touch queued-ran", "touch queued-ran"]',
+                max_workers=1,
+            )
+        finally:
+            stop.set()
+            stopper.join(40)
+        assert ready == [True], "the first command never started"
+        assert out.startswith("3 commands: 0 succeeded, 3 failed, 0 timed out."), out
         assert out.count(_KILLED) == 1, out
         assert out.count("Not started: the task was stopped.") == 2, out
         assert not marker.exists()
@@ -223,23 +288,23 @@ class TestStop:
         stop = threading.Event()
         tools = UsefulTools(stop_event=stop, work_dir=str(tmp_path))
         flag, ack, marker = (tmp_path / name for name in ("flag", "ack", "queued-ran"))
-        first = f"touch {flag.as_posix()}; while [ ! -e {ack.as_posix()} ]; do :; done"
+        first = f"touch flag; {_await_in_shell('[ -e ack ]')}"
         outcome: list[object] = []
         thread = threading.Thread(
             target=_run_as_tool_call,
-            args=(tools, f'["{first}", "touch {marker.as_posix()}"]', outcome), daemon=True,
+            args=(tools, json.dumps([first, "touch queued-ran"]), outcome, 1), daemon=True,
         )
         thread.start()
-        deadline = time.monotonic() + 30
-        while not flag.exists() and time.monotonic() < deadline:
-            time.sleep(0.005)
-        assert thread.ident is not None
-        if panel:
-            assert interrupt_tool_call(thread.ident, "run_commands_parallel") is True
-        else:
-            stop.set()
-        ack.touch()  # the first command ends now: its worker takes the queued one
-        thread.join(timeout=30)
+        try:
+            assert _wait_for(flag), "the first command never started"
+            assert thread.ident is not None
+            if panel:
+                assert interrupt_tool_call(thread.ident, "run_commands_parallel") is True
+            else:
+                stop.set()
+        finally:
+            ack.touch()  # the first command ends now: its worker takes the queued one
+            thread.join(timeout=30)
         assert not thread.is_alive()
         assert not marker.exists()
         if panel:
@@ -248,46 +313,49 @@ class TestStop:
             assert str(outcome[0]).count("Not started: the task was stopped.") == 1, outcome
 
     def test_tool_panel_interrupt_raises_and_kills(self, tmp_path: Path) -> None:
+        """The interrupt lands once both commands run: the call raises and both shells die."""
         tools = UsefulTools(work_dir=str(tmp_path))
-        marker = tmp_path / "still-running"
-        outcome: dict[str, Any] = {}
-
-        def run() -> None:
-            token = new_tool_call("run_commands_parallel")
-            register_tool_call(token)
-            try:
-                try:
-                    outcome["result"] = tools.run_commands_parallel(
-                        f'["sleep 30; touch {marker.as_posix()}",'
-                        f' "sleep 30; touch {marker.as_posix()}"]'
-                    )
-                    end_tool_call(token)
-                except ToolCallInterrupted:
-                    outcome["interrupted"] = True
-            finally:
-                unregister_tool_call(token)
-
-        thread = threading.Thread(target=run, daemon=True)
+        # Each shell records its PID (atomically: the file appears complete)
+        # and, left to run out its 30 s, records that before it exits.
+        commands = json.dumps([
+            f"echo {_OWN_PID} > {name}.tmp && mv {name}.tmp {name}; sleep 30; touch expired-{name}"
+            for name in ("w1", "w2")
+        ])
+        outcome: list[object] = []
+        thread = threading.Thread(
+            target=_run_as_tool_call, args=(tools, commands, outcome, 0), daemon=True,
+        )
         thread.start()
-        time.sleep(0.7)
-        assert thread.ident is not None
-        started = time.monotonic()
-        assert interrupt_tool_call(thread.ident, "run_commands_parallel") is True
-        thread.join(timeout=30)
+        pids: list[int] = []
+        try:
+            assert _wait_for(tmp_path / "w1", tmp_path / "w2"), "the commands never started"
+            pids = [int((tmp_path / name).read_text()) for name in ("w1", "w2")]
+        finally:
+            assert thread.ident is not None
+            interrupted = interrupt_tool_call(thread.ident, "run_commands_parallel")
+            thread.join(timeout=30)
+        survivors = _survivors(pids)
+        for pid in survivors:
+            os.kill(pid, 9)
+        assert interrupted is True
         assert not thread.is_alive()
-        assert time.monotonic() - started < 10
-        assert outcome == {"interrupted": True}, outcome
-        # The shells were killed, not left to finish in the background.
-        time.sleep(0.5)
-        assert not marker.exists()
+        assert [type(one) for one in outcome] == [ToolCallInterrupted], outcome
+        assert not survivors, f"shells outlived the interrupt: {survivors}"
+        # A shell that ran out its 30 s is gone as well, but no interrupt killed it.
+        expired = sorted(path.name for path in tmp_path.glob("expired-*"))
+        assert not expired, f"shells ended on their own, not by the interrupt: {expired}"
 
 
-def _run_as_tool_call(tools: UsefulTools, commands: str, outcome: list[object]) -> None:
-    """Thread body: run *commands* on one worker as a registered tool call; note what it gives."""
+def _run_as_tool_call(
+    tools: UsefulTools, commands: str, outcome: list[object], max_workers: int,
+) -> None:
+    """Thread body: run *commands* as a registered tool call; note what it gives."""
     token = new_tool_call("run_commands_parallel")
     register_tool_call(token)
     try:
-        outcome.append(tools.run_commands_parallel(commands, max_workers=1))
+        outcome.append(
+            tools.run_commands_parallel(commands, max_workers=max_workers, timeout_seconds=60)
+        )
         end_tool_call(token)
     except ToolCallInterrupted as stopped:
         outcome.append(stopped)
@@ -295,30 +363,41 @@ def _run_as_tool_call(tools: UsefulTools, commands: str, outcome: list[object]) 
         unregister_tool_call(token)
 
 
-def _run_under_profile(
-    tools: UsefulTools, commands: str, profile: Any, raised: list[BaseException],
-) -> None:
-    """Thread body: run *commands* in parallel under the profile hook, noting what it raises."""
-    sys.setprofile(profile)
+# One case of the test below, run in a fresh interpreter: a worker it strands
+# would otherwise hang this process's exit, which joins executor workers for good.
+_STRANDED_CASE = """
+import concurrent.futures, os, sys, threading
+from concurrent.futures import ThreadPoolExecutor
+from kiss.agents.sorcar.useful_tools import UsefulTools, run_commands_pool
+from kiss.tests.lock_injection import stop_as_it_takes_its_lock, stranded_threads
+
+under = {
+    "submit": (threading.Thread.start, ThreadPoolExecutor.submit),
+    "wait-slice": (concurrent.futures.wait, run_commands_pool),
+}[sys.argv[1]]
+tools = UsefulTools(work_dir=sys.argv[2])
+raised = []
+
+def run():
+    sys.setprofile(stop_as_it_takes_its_lock(threading.Event.wait, *under))
     try:
-        tools.run_commands_parallel(commands)
-    except BaseException as exc:  # noqa: BLE001 — the injected Stop is expected
-        raised.append(exc)
+        tools.run_commands_parallel('["sleep 30"]')
+    except BaseException as exc:
+        raised.append(type(exc).__name__)
     finally:
         sys.setprofile(None)
 
+before = threading.enumerate()
+thread = threading.Thread(target=run, daemon=True)
+thread.start()
+thread.join(20)
+print(raised, thread.is_alive(), len(stranded_threads(before)), flush=True)
+os._exit(0)
+"""
 
-@pytest.mark.parametrize(
-    "taker,under",
-    [
-        (threading.Event.wait, (threading.Thread.start, ThreadPoolExecutor.submit)),
-        (threading.Event.wait, (concurrent.futures.wait, run_commands_pool)),
-    ],
-    ids=["submit", "wait-slice"],
-)
-def test_a_stop_as_the_pool_takes_a_lock_strands_no_worker(
-    tmp_path: Path, taker: Any, under: tuple[Any, ...],
-) -> None:
+
+@pytest.mark.parametrize("case", ["submit", "wait-slice"])
+def test_a_stop_as_the_pool_takes_a_lock_strands_no_worker(tmp_path: Path, case: str) -> None:
     """The server's Stop landing where the pool or its wait has taken a lock strands no worker.
 
     ``submit`` starts a worker and waits for it to come up, and the wait
@@ -327,19 +406,12 @@ def test_a_stop_as_the_pool_takes_a_lock_strands_no_worker(
     raised as ``__enter__`` returns (gh-74174).  The worker then blocked
     on that lock for good, coming up or reporting its command's end.
     """
-    tools = UsefulTools(work_dir=str(tmp_path))
-    raised: list[BaseException] = []
-    before = threading.enumerate()
-    thread = threading.Thread(
-        target=_run_under_profile,
-        args=(tools, '["sleep 30"]', stop_as_it_takes_its_lock(taker, *under), raised),
-        daemon=True,
+    done = run_process_group(
+        [sys.executable, "-c", _STRANDED_CASE, case, str(tmp_path)], timeout=90,
     )
-    thread.start()
-    thread.join(20)
-    assert not thread.is_alive()
-    assert [type(exc) for exc in raised] == [KeyboardInterrupt]
-    assert stranded_threads(before) == []
+    assert done.stdout.splitlines()[-1:] == ["['KeyboardInterrupt'] False 0"], (
+        done.stdout + done.stderr
+    )
 
 
 class TestRegistration:

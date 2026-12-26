@@ -44,6 +44,7 @@ from websockets.typing import Data
 from kiss.agents.sorcar import local_endpoint, machine_channel
 from kiss.agents.sorcar.machines import Machine, MachineError, MachineLink
 from kiss.core import pqc
+from kiss.tests.conftest import wait_for
 from kiss.tests.local_ws import fake_daemon
 from kiss.tests.server.pause import Pause
 
@@ -151,10 +152,9 @@ def _link(daemon: _Daemon) -> MachineLink:
 
 def _wait_closed(link: MachineLink) -> None:
     """Wait until the link's kept socket has processed the daemon's close."""
-    deadline = time.monotonic() + 10
-    while link._ws is not None and link._ws.state is not State.CLOSED:
-        assert time.monotonic() < deadline, "the client never saw the close"
-        time.sleep(0.01)
+    assert wait_for(
+        lambda: (ws := link._ws) is None or ws.state is State.CLOSED, timeout=10,
+    ), "the client never saw the close"
 
 
 def test_a_close_while_waiting_for_the_answer_does_not_send_the_command_again(
@@ -228,14 +228,6 @@ def test_a_socket_found_closed_again_or_on_its_first_use_fails_the_request_unsen
     assert len(served) == 3
 
 
-def _wait_until(condition: Callable[[], bool], what: str) -> None:
-    """Poll *condition* for up to 10 s; fail naming *what* never happened."""
-    deadline = time.monotonic() + 10
-    while not condition():
-        assert time.monotonic() < deadline, what
-        time.sleep(0.01)
-
-
 def _request_collecting(link: MachineLink, outcome: list[object]) -> None:
     """Thread body: one ``probe`` request on *link*, its reply or error appended to *outcome*."""
     try:
@@ -272,13 +264,13 @@ def test_a_retirement_during_the_handshake_refuses_the_request_before_it_is_sent
     daemon = _Daemon(tmp_path, hold_auth_until_retired)
     link = _link(daemon)
     outcome: list[object] = []
-    requester = threading.Thread(target=_request_collecting, args=(link, outcome))
-    retirer = threading.Thread(target=link.retire)
+    requester = threading.Thread(target=_request_collecting, args=(link, outcome), daemon=True)
+    retirer = threading.Thread(target=link.retire, daemon=True)
     try:
         requester.start()
         assert auth_received.wait(10), "the request never sent its auth frame"
         retirer.start()
-        _wait_until(lambda: link._retired, "the retirement never started")
+        assert wait_for(lambda: link._retired, timeout=10), "the retirement never started"
         retire_started.set()
         requester.join(30)
         retirer.join(30)
@@ -286,6 +278,9 @@ def test_a_retirement_during_the_handshake_refuses_the_request_before_it_is_sent
     finally:
         retire_started.set()
         daemon.close()
+        for worker in (requester, retirer):
+            if worker.is_alive():
+                worker.join(10)
     assert received == [], "the command went out on a link retired during its handshake"
     assert isinstance(outcome[0], MachineError) and "registry changed" in str(outcome[0])
     assert link._ws is None
@@ -310,7 +305,7 @@ def test_a_request_woken_by_abandon_does_not_back_the_machine_off(tmp_path: Path
     daemon = _Daemon(tmp_path, never_answer)
     link = _link(daemon)
     outcome: list[object] = []
-    requester = threading.Thread(target=_request_collecting, args=(link, outcome))
+    requester = threading.Thread(target=_request_collecting, args=(link, outcome), daemon=True)
     try:
         requester.start()
         assert command_received.wait(10), "the command never reached the daemon"
@@ -333,8 +328,16 @@ def test_a_request_woken_by_abandon_does_not_back_the_machine_off(tmp_path: Path
         )
         link._check_available()
     finally:
-        link.close()
         daemon.close()
+        requester.join(10)
+        if not requester.is_alive():  # a request wedged in the link holds its lock
+            link.close()
+
+
+def _open_and_close(link: MachineLink, opened: threading.Event) -> None:
+    """Open a stream of *link*, note it opened and close it: no stream outlives this thread."""
+    link.open_connection(timeout=10).close()
+    opened.set()
 
 
 def test_a_handshake_that_succeeds_after_another_failed_clears_the_back_off(
@@ -364,8 +367,8 @@ def test_a_handshake_that_succeeds_after_another_failed_clears_the_back_off(
 
     daemon = _Daemon(tmp_path, answer_first_after_the_other_fails)
     link = _link(daemon)
-    streams: list[Any] = []
-    first = threading.Thread(target=lambda: streams.append(link.open_connection(timeout=10)))
+    opened = threading.Event()
+    first = threading.Thread(target=_open_and_close, args=(link, opened), daemon=True)
     try:
         first.start()
         assert first_auth_received.wait(10), "the first handshake never sent its auth frame"
@@ -374,14 +377,14 @@ def test_a_handshake_that_succeeds_after_another_failed_clears_the_back_off(
         assert link._health.retry_at > time.monotonic()
         other_failed.set()
         first.join(30)
-        assert streams, "the first handshake did not complete"
+        assert opened.is_set(), "the first handshake did not complete"
         link._check_available()
         assert link._health.retry_at == 0.0, "a successful handshake left the back-off"
     finally:
         other_failed.set()
-        for stream in streams:
-            stream.close()
+        first.join(30)
         daemon.close()
+    assert not first.is_alive(), "the first handshake never ended"
 
 
 def test_an_unexpected_answer_to_the_auth_frame_refuses_the_link_and_hangs_up(

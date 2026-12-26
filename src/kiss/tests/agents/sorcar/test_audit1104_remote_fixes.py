@@ -31,6 +31,7 @@ import asyncio
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -38,23 +39,27 @@ import textwrap
 import threading
 import time
 import uuid
-from types import SimpleNamespace
-from typing import Any, cast
-from unittest import mock
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+from typing import Any
+from unittest import IsolatedAsyncioTestCase
 
+from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import persistence as th
 from kiss.agents.sorcar import sorcar_agent
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.agents.sorcar.machine_channel import encoded
 from kiss.agents.sorcar.machines import LOCAL_MACHINE
 from kiss.agents.sorcar.relentless_agent import _OFFSET_PUBLISH_LOCK
 from kiss.server import agent_state, task_update
-from kiss.server import sorcar as server_api
 from kiss.server.agent_state import AgentState
 from kiss.server.task_update import (
     charge_remote_subtask_usage,
     charge_side_channel_usage,
     sync_remote_subtask_usage,
 )
+from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.agents.sorcar import test_audit1103_remote_costs as base
 from kiss.tests.agents.sorcar.test_audit1103_remote_costs import (
     ASTRA,
@@ -66,10 +71,24 @@ from kiss.tests.agents.sorcar.test_audit1103_remote_costs import (
 )
 from kiss.tests.agents.sorcar.test_audit1109_remote_final_bank import (
     _save_on_thread,
-    _wait_parked_in_bank,
+    _wait_parked_in_locked_call,
 )
-from kiss.tests.agents.sorcar.test_history_date_range import _redirect, _restore
-from kiss.tests.server.test_history_date_range import _make_server
+from kiss.tests.conftest import find_free_port
+from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
+from kiss.tests.lock_injection import lock_is_free
+from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.pause import Pause, logged
+
+
+def _usage_requests_of_a_sync(machine: mach.Machine) -> list[list[str]]:
+    """Sync the late spend of *machine*'s sub-agents; return the task ids of each
+    ``getTaskUsage`` request it sent, logged at the entry of ``MachineLink.request``."""
+    calls: list[dict[str, Any]] = []
+    with Pause(mach.MachineLink.request.__code__, partial(logged, calls)):
+        sync_remote_subtask_usage(None, machine)
+    return [list(call["cmd"]["taskIds"]) for call in calls
+            if call["cmd"].get("type") == "getTaskUsage"]
 
 
 def _charges(parent: str) -> list[tuple[float, int, int]]:
@@ -89,15 +108,22 @@ def _settled(parent: str) -> list[int]:
     return [int(r[0]) for r in rows]
 
 
-class TestRemoteFixes(base.TestRemoteSubagentCosts):
+class TestRemoteFixes(base.RemoteCostsCase):
     """Reuses the P ($3, opus) -> C ($2 on box: astra $1.5 + fable $0.5) set-up."""
 
     def test_a_failed_parent_charge_is_charged_by_the_next_sync(self) -> None:
         parent, child = self._dispatch()
         self._late_charge_on_the_machine(child, 0.25)
         report = self._report(child)
-        with mock.patch.object(th, "_add_usage_locked", side_effect=RuntimeError("db")):
+        # The parent's update fails in SQLite itself, after the record's advance.
+        db = th._get_db()
+        db.execute(
+            "CREATE TEMP TRIGGER fail_parent_charge BEFORE UPDATE OF cost ON task_history "
+            f"WHEN NEW.id = '{parent}' BEGIN SELECT RAISE(ABORT, 'db'); END")
+        try:
             charge_remote_subtask_usage(None, child, report)  # logged, not raised
+        finally:
+            db.execute("DROP TRIGGER temp.fail_parent_charge")
         self.assertEqual(_row(parent), (3.0, 300, 5))
         # the uncharged report's split is rolled back with its totals
         self.assertEqual(_costs_by_model(), {OPUS: 1.0, ASTRA: 2.0})
@@ -450,19 +476,6 @@ class TestRemoteFixes(base.TestRemoteSubagentCosts):
                 self.assertEqual(_charges(parent), [(0.5, 0, 0)])
                 self.assertEqual(_settled(parent), [1])
 
-    def _charge_from_another_process(self, child: str, report: dict[str, Any]) -> None:
-        """A process without the parent's live agent charges *report* for *child*."""
-        done = subprocess.run(
-            [sys.executable, "-c", textwrap.dedent(f"""
-                from kiss.server.task_update import charge_remote_subtask_usage
-                charge_remote_subtask_usage(None, {child!r}, {report!r})
-                """)],
-            capture_output=True, text=True, timeout=120,
-            env={**os.environ, "KISS_HOME": str(th._KISS_DIR),
-                 "PYTHONPATH": os.pathsep.join(sys.path)},
-        )
-        self.assertEqual(done.returncode, 0, done.stderr)
-
     def test_every_final_save_after_another_processs_charge_keeps_it(self) -> None:
         """A charge recorded by a process without the parent's agent is never on its ledger:
         the chat agent's final save and the server's final save of the same row (two
@@ -537,7 +550,8 @@ class TestRemoteFixes(base.TestRemoteSubagentCosts):
             target=_save_on_thread, args=(agent, parent, outcome), daemon=True)
         with _OFFSET_PUBLISH_LOCK:  # parks the save right after its read of the pending charges
             saver.start()
-            _wait_parked_in_bank(saver)
+            _wait_parked_in_locked_call(
+                saver, ChatSorcarAgent._bank_pending_remote_charges.__code__)
             self._charge_from_another_process("raced-child-b", report)
         saver.join(60)
         self.assertEqual(outcome, ["saved"])
@@ -600,18 +614,16 @@ class TestRemoteFixes(base.TestRemoteSubagentCosts):
         # Without a bridge the mirror waits for the final writers' lock: a writer that
         # snapshotted the ledger before the mirror would otherwise overwrite it, and a
         # banked mirror leaves no record to replay.
-        import threading
-
         sorcar_agent._attribute_sub_usage(own, 0.25, 25, 0)
-        mirror = threading.Thread(target=own._charge_last_task, args=(0.25, 25))
-        with th.TASK_USAGE_LOCK:  # a final writer between its snapshot and its row write
-            mirror.start()
-            deadline = time.monotonic() + 0.5
-            while mirror.is_alive() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertTrue(mirror.is_alive())
-            self.assertEqual(_row(task), (3.75, 375, 5))  # not yet
-        mirror.join(5)
+        mirror = threading.Thread(target=own._charge_last_task, args=(0.25, 25), daemon=True)
+        try:
+            with th.TASK_USAGE_LOCK:  # a final writer between its snapshot and its row write
+                mirror.start()
+                _wait_parked_in_locked_call(
+                    mirror, sorcar_agent.SorcarAgent._charge_last_task.__code__)
+                self.assertEqual(_row(task), (3.75, 375, 5))  # not yet
+        finally:
+            mirror.join(10)
         self.assertFalse(mirror.is_alive())
         self.assertEqual(_row(task), (4.0, 400, 5))
         with th.TASK_USAGE_LOCK:  # the writer's snapshot, taken after the mirror, agrees
@@ -672,38 +684,42 @@ class TestRemoteFixes(base.TestRemoteSubagentCosts):
         self.assertEqual(_costs_by_model(), {OPUS: 3.0, ASTRA: 7.0})
 
     def test_every_record_is_asked_for_in_batches(self) -> None:
+        """A daemon of its own process is ``box``; each of its 501 rows has $0.01 / 1 token
+        more than its record here.  The ``getTaskUsage`` requests the sync sends are read at
+        the entry of the real ``MachineLink.request``."""
         parent = _task(OPUS, 1.0, 100, 1)
-        ids = [f"remote-child-{n:04d}" for n in range(501)]
+        ids = [uuid.uuid4().hex for _ in range(501)]
+        box_home = Path(tempfile.mkdtemp(prefix="kiss_box_"))
+        self.addCleanup(shutil.rmtree, box_home, ignore_errors=True)
+        remote = start_remote_daemon(
+            box_home, password="pw-box", scheduler=False,
+            seed=[{"chat_id": "chat-box", "task": f"child {n}", "task_id": task_id}
+                  for n, task_id in enumerate(ids)],
+        )
+        self.addCleanup(remote.stop)
+        self.addCleanup(mach.save_machines, mach.load_machines())
+        self.addCleanup(mach.close_links)
+        mach.add_and_introduce("box", remote.url, "pw-box")
+        with sqlite3.connect(remote.home / "history.db") as remote_db:
+            remote_db.execute("UPDATE task_history SET cost = 0.01, tokens = 1, steps = 0")
+        box = next(m for m in mach.load_machines() if m.name == "box")
         for task_id in ids:
             th._record_remote_subtask(task_id, parent, "box", ASTRA, 0.0, 0, 0)
-        asked: list[list[str]] = []
-
-        class Link:
-            def request(self, cmd: dict[str, Any], reply_type: str, **_: Any) -> dict[str, Any]:
-                asked.append(list(cmd["taskIds"]))
-                return {"type": reply_type, "tasks": {
-                    i: {"cost": 0.01, "tokens": 1, "steps": 0} for i in cmd["taskIds"]}}
-
         task_update._last_full_sweep.clear()
         self.addCleanup(task_update._last_full_sweep.clear)
-        with mock.patch("kiss.agents.sorcar.machines.link_for", return_value=Link()):
-            sync_remote_subtask_usage(None, SimpleNamespace(name="box"))
+        asked = _usage_requests_of_a_sync(box)
         self.assertEqual([len(batch) for batch in asked], [500, 1])
         # an old record (dispatched 30 days ago) is asked for by the hourly full sweep
         th._get_db().execute("UPDATE remote_subtasks SET timestamp = ? WHERE task_id = ?",
                              (time.time() - 30 * 86400, ids[0]))
         th._get_db().commit()
-        asked.clear()
-        with mock.patch("kiss.agents.sorcar.machines.link_for", return_value=Link()):
-            sync_remote_subtask_usage(None, SimpleNamespace(name="box"))  # within the hour
+        asked = _usage_requests_of_a_sync(box)  # within the hour
         self.assertNotIn(ids[0], [i for batch in asked for i in batch])
-        asked.clear()
-        with mock.patch("kiss.agents.sorcar.machines.link_for", return_value=Link()), \
-                mock.patch.dict(task_update._last_full_sweep, {"box": 0.0}):
-            sync_remote_subtask_usage(None, SimpleNamespace(name="box"))  # sweep due
+        task_update._last_full_sweep["box"] = 0.0
+        asked = _usage_requests_of_a_sync(box)  # sweep due
         self.assertIn(ids[0], [i for batch in asked for i in batch])
         self.assertEqual(len(asked), 2)
-        self.assertEqual(sorted(i for batch in asked for i in batch), ids)
+        self.assertEqual(sorted(i for batch in asked for i in batch), sorted(ids))
         cost, tokens, _ = _row(parent)
         self.assertAlmostEqual(cost, 1.0 + 5.01)
         self.assertEqual(tokens, 100 + 501)
@@ -793,72 +809,112 @@ class TestRemoteFixes(base.TestRemoteSubagentCosts):
                          {OPUS: [1.0, 100.0], **free})
 
 
-class TestSyncTriggers:
-    def setup_method(self) -> None:
+def _wait_for_the_sync() -> None:
+    """Wait until no remote-usage sync runs (its thread released the sync lock)."""
+    if not lock_is_free(task_update._remote_sync_lock, within=30):
+        raise AssertionError("the remote-usage sync is still running after 30 s")
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    """Wait until *condition* holds, for 30 seconds at most."""
+    deadline = time.monotonic() + 30
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("the condition never held")
+        await asyncio.sleep(0.01)
+
+
+class TestSyncTriggers(IsolatedAsyncioTestCase):
+    """A daemon in this process with one registered machine, ``box``, which has no recorded
+    sub-agents: a sync that starts asks it nothing.  The real ``start_remote_usage_sync``
+    runs; its calls are logged at its entry."""
+
+    async def asyncSetUp(self) -> None:
+        # Cleanups, each registered as its resource starts: they run last-first.
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(mach.save_machines, mach.load_machines())
+        mach.save_machines([mach.Machine(name="box", key=encoded(b"the key of box"))])
+        self.addCleanup(setattr, task_update, "_last_sync_started",
+                        task_update._last_sync_started)
+        self.addCleanup(_wait_for_the_sync)
+        certfile = Path(self.tmpdir) / "cert.pem"
+        keyfile = Path(self.tmpdir) / "key.pem"
+        _generate_self_signed_cert(certfile, keyfile)
+        self.server = RemoteAccessServer(
+            host="127.0.0.1", port=find_free_port(), certfile=str(certfile),
+            keyfile=str(keyfile), url_file=Path(self.tmpdir) / "remote-url.json",
+            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
+        )
+        self.addAsyncCleanup(self.server.stop_async)
+        await self.server.start_async()
+        self.reader, self.writer = await open_local_connection(self.server)
+        self.addCleanup(self.writer.close)
+        self.starts: list[dict[str, Any]] = []
+        pause = Pause(task_update.start_remote_usage_sync.__code__,
+                      partial(logged, self.starts))
+        pause.__enter__()
+        self.addCleanup(pause.__exit__)
 
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    async def _ask(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
+        """Send *cmd* on the local connection; return its first *reply_type* event."""
+        self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
+        await self.writer.drain()
+        for _ in range(200):
+            line = await asyncio.wait_for(self.reader.readline(), timeout=20.0)
+            self.assertTrue(line, "local connection closed")
+            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+            if msg.get("type") == reply_type:
+                return msg
+        raise AssertionError(f"no {reply_type} reply")
 
-    def test_a_this_machine_history_refresh_starts_the_sync(self) -> None:
-        server, _events = _make_server()
-        with mock.patch("kiss.server.server.start_remote_usage_sync") as start:
-            server._get_history(query=None, offset=0, generation=0, machine=LOCAL_MACHINE)
-            server._get_history(query=None, offset=50, generation=0, machine=LOCAL_MACHINE)
-        assert start.call_count == 1
+    def _started(self) -> list[tuple[list[str], float]]:
+        """The machines and the min interval of each ``start_remote_usage_sync`` call."""
+        return [([m.name for m in s["machines"]], s["min_interval"]) for s in self.starts]
 
-    def test_a_spend_refresh_starts_the_sync(self) -> None:
-        replies: list[dict[str, Any]] = []
+    async def test_a_this_machine_history_refresh_starts_the_sync(self) -> None:
+        for offset, generation in ((0, 1), (50, 2)):
+            reply = await self._ask(
+                {"type": "getHistory", "query": "", "offset": offset,
+                 "generation": generation, "machine": LOCAL_MACHINE}, "history")
+            self.assertEqual(reply["generation"], generation)
+        self.assertEqual(self._started(), [(["box"], 0.0)])  # page one alone
 
-        async def reply(endpoint: Any, event: dict[str, Any], kind: str) -> None:
-            replies.append(event)
+    async def test_a_spend_refresh_starts_the_sync(self) -> None:
+        task, _chat = th._add_task("spent task", chat_id="chat-spend")
+        th._save_task_extra({"cost": 1.0, "tokens": 10, "steps": 1,
+                             "endTs": int(time.time() * 1000)}, task_id=task)
+        reply = await self._ask({"type": "getSpendReport"}, "spendReport")
+        self.assertEqual(reply["total"]["cost"], 1.0)
+        self.assertEqual(self._started(), [(["box"], 0.0)])
 
-        backend = mock.Mock(_printer="printer", _reply_direct=reply)
-        api = mock.Mock(_backend=backend)
-        machines = [mock.Mock(name="box")]
-        with mock.patch.object(task_update, "start_remote_usage_sync") as start, \
-                mock.patch("kiss.agents.sorcar.machines.load_machines", return_value=machines), \
-                mock.patch.object(server_api.sidebar_panels, "spend_report",
-                                  return_value={"total": 1.0}):
-            asyncio.run(server_api.ServerApi.get_spend_report(api, {}, mock.Mock()))
-        start.assert_called_once_with("printer", machines)
-        assert replies == [{"type": "spendReport", "total": 1.0}]
-
-    def test_a_usage_request_answers_then_starts_a_rate_limited_sync(self) -> None:
+    async def test_a_usage_request_answers_then_starts_a_rate_limited_sync(self) -> None:
         """A nested dispatch: the machine asked for usage syncs its own remote sub-agents."""
-        from kiss.server.commands import _CommandsMixin
+        reply = await self._ask({"type": "getTaskUsage", "taskIds": ["nope"]}, "taskUsage")
+        self.assertEqual(reply["tasks"], {})
+        await _until(lambda: bool(self.starts))  # started after the answer went out
+        self.assertEqual(
+            self._started(), [(["box"], task_update.REMOTE_USAGE_NESTED_INTERVAL_S)])
 
-        sent: list[dict[str, Any]] = []
-        handler = SimpleNamespace(printer="printer",
-                                  _broadcast_to_conn=lambda event, conn: sent.append(event))
-        machines = [SimpleNamespace(name="box")]
-        with mock.patch.object(task_update, "start_remote_usage_sync") as start, \
-                mock.patch("kiss.agents.sorcar.machines.load_machines", return_value=machines):
-            _CommandsMixin._cmd_get_task_usage(
-                cast(Any, handler), {"taskIds": ["nope"], "connId": "c"}
-            )
-        assert sent == [{"type": "taskUsage", "tasks": {}}]
-        start.assert_called_once_with(
-            "printer", machines, min_interval=task_update.REMOTE_USAGE_NESTED_INTERVAL_S)
 
-    def test_the_min_interval_keeps_daemons_from_asking_each_other_without_end(self) -> None:
-        runs: list[str] = []
-
-        def fake_sync(printer: Any, machines: list[Any]) -> None:
-            runs.append(printer)
-            task_update._remote_sync_lock.release()
-
-        machines = [SimpleNamespace(name="box")]
-        with mock.patch.object(task_update, "_sync_machines", fake_sync), \
-                mock.patch.object(task_update, "_last_sync_started", 0.0), \
-                mock.patch.object(task_update.threading, "Thread") as thread:
-            thread.side_effect = lambda target, args, **_: SimpleNamespace(
-                start=lambda: target(*args))
-            task_update.start_remote_usage_sync("first", machines, min_interval=60.0)
-            task_update.start_remote_usage_sync("nested", machines, min_interval=60.0)
-            task_update.start_remote_usage_sync("refresh", machines)
-        assert runs == ["first", "refresh"]
-        assert not task_update._remote_sync_lock.locked()
+def test_the_min_interval_keeps_daemons_from_asking_each_other_without_end(
+    tmp_path: Path,
+) -> None:
+    """Each sync that starts is logged at the entry of ``_sync_machines`` on its thread;
+    every call waits for the sync it started to end, so none is refused for a running one."""
+    saved = redirect_persistence(tmp_path)
+    last_started = task_update._last_sync_started
+    runs: list[dict[str, Any]] = []
+    machines = [mach.Machine(name="box", key=encoded(b"the key of box"))]  # no records
+    try:
+        _wait_for_the_sync()
+        task_update._last_sync_started = 0.0
+        with Pause(task_update._sync_machines.__code__, partial(logged, runs)):
+            for printer, min_interval in (("first", 60.0), ("nested", 60.0), ("refresh", 0.0)):
+                task_update.start_remote_usage_sync(printer, machines, min_interval=min_interval)
+                _wait_for_the_sync()
+    finally:
+        task_update._last_sync_started = last_started
+        restore_persistence(saved)
+    assert [run["printer"] for run in runs] == ["first", "refresh"]

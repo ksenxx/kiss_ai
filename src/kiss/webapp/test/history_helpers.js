@@ -10,7 +10,13 @@
 'use strict';
 
 const assert = require('assert');
-const {makePage, send, rowsByTitle} = require('./simplify2_harness');
+const {
+  makePage,
+  send,
+  rowsByTitle,
+  stubRaf,
+  ofType,
+} = require('./simplify2_harness');
 const {installTokenisedCss} = require('./designTokens');
 
 /** Every row of the history list, in list order. */
@@ -22,12 +28,16 @@ function historyRows(win) {
   );
 }
 
+/** The titles of the `rows` (history rows) that are not hidden, in order. */
+function shownTitles(rows) {
+  return Array.from(rows)
+    .filter(r => r.style.display !== 'none')
+    .map(r => r.querySelector('.sidebar-item-text').textContent);
+}
+
 /** The titles of the history rows on screen, sorted. */
 function visibleTitles(win) {
-  return historyRows(win)
-    .filter(r => r.style.display !== 'none')
-    .map(r => r.querySelector('.sidebar-item-text').textContent)
-    .sort();
+  return shownTitles(historyRows(win)).sort();
 }
 
 /** The history row titled `title`, or null. */
@@ -41,11 +51,15 @@ function lastGetHistory(posted) {
 }
 
 /**
- * Answer the page's last getHistory (its generation) with `sessions`;
- * `extra` adds further reply fields (`workDirs`, `machines`, ...).
+ * Answer the page's last getHistory for the list's own rows (its
+ * generation) with `sessions`; `extra` adds further reply fields
+ * (`workDirs`, `machines`, ...).  A project page's request names its
+ * project and is numbered apart: it is not the one answered.
  */
 function sendHistory(win, posted, sessions, extra) {
-  const req = lastGetHistory(posted);
+  const req = posted
+    .filter(m => m && m.type === 'getHistory' && !m.project)
+    .pop();
   send(
     win,
     Object.assign(
@@ -237,6 +251,80 @@ function openChatsPage(beforeScripts) {
   return {win, posted};
 }
 
+/**
+ * The time `openFrozenChatsPage` and `makeFrozenStyledPage` stop the
+ * page's clock at, in ms.
+ */
+const FROZEN_NOW_MS = 1_700_500_000_000;
+
+/**
+ * A page with its clock stopped at FROZEN_NOW_MS and main.css applied
+ * with its design tokens inlined (freezeClockAndStyle).
+ *
+ * @returns {{win: object, posted: Array<object>}}
+ */
+function makeFrozenStyledPage() {
+  return makePage({
+    beforeScripts: win => freezeClockAndStyle(win, FROZEN_NOW_MS),
+  });
+}
+
+/**
+ * openChatsPage with synchronous animation frames and the clock stopped
+ * at FROZEN_NOW_MS.  A star or pin press is shielded from stale
+ * refetches for 10 s of the page's clock, so a stalled run must not let
+ * the host's clock end the shield between a press and the reply that
+ * follows it (the bound scenarios move the clock themselves).
+ *
+ * @param {Function} [beforeScripts] Called with the window after the
+ *   clock is stopped, before main.js runs (a `captureTimers`, say).
+ * @returns {{win: object, posted: Array<object>}}
+ */
+function openFrozenChatsPage(beforeScripts) {
+  return openChatsPage(win => {
+    stubRaf(win);
+    freezeClock(win, FROZEN_NOW_MS);
+    if (beforeScripts) beforeScripts(win);
+  });
+}
+
+/** Answer a `tasks_updated` nudge's refetch with `sessions`. */
+function refreshHistory(win, posted, sessions) {
+  send(win, {type: 'tasks_updated'});
+  sendHistory(win, posted, sessions);
+}
+
+/** Run `fn` with the page's `Date.now` `ms` ahead, then put the clock back. */
+function withClockAhead(win, ms, fn) {
+  const realNow = win.Date.now;
+  win.Date.now = () => realNow() + ms;
+  try {
+    return fn();
+  } finally {
+    win.Date.now = realNow;
+  }
+}
+
+/**
+ * Pass the 10 s bound of the one optimistic star or pin a press planned
+ * among `timers` (captureTimers): with the clock past the bound its
+ * timer asks for the list anew, with no page in between, and the reply
+ * carries `sessions`.
+ */
+function passOptimisticBound(win, posted, timers, sessions) {
+  const refetch = timers.filter(t => t.ms > 9500 && t.ms < 10500);
+  assert.strictEqual(refetch.length, 1, 'the press planned the refetch');
+  withClockAhead(win, 10200, () => {
+    const asked = ofType(posted, 'getHistory').length;
+    refetch[0].cb();
+    assert.ok(
+      ofType(posted, 'getHistory').length > asked,
+      'the refetch went out with no page in between',
+    );
+    sendHistory(win, posted, sessions);
+  });
+}
+
 /** The header of chat `chatId`'s panel in the Chats list; fails when there is no panel. */
 function chatHeader(win, chatId) {
   const g = win.document.querySelector(
@@ -391,7 +479,13 @@ function makeConnectedRemotePage() {
 
 /** One history row per status chip: running, errored, succeeded. */
 const STATUS_CHIP_SESSIONS = [
-  makeRow({id: 'chatR', task_id: 1, title: 'running task', is_running: true, endTs: 0}),
+  makeRow({
+    id: 'chatR',
+    task_id: 1,
+    title: 'running task',
+    is_running: true,
+    endTs: 0,
+  }),
   makeRow({id: 'chatE', task_id: 2, title: 'errored task', failed: true}),
   makeRow({id: 'chatS', task_id: 3, title: 'succeeded task'}),
 ];
@@ -436,6 +530,7 @@ module.exports = {
   chatTabs,
   historyRow,
   historyRows,
+  shownTitles,
   visibleTitles,
   rowByTitle,
   lastGetHistory,
@@ -455,6 +550,12 @@ module.exports = {
   filterRowValue,
   openChatsPanel,
   openChatsPage,
+  FROZEN_NOW_MS,
+  makeFrozenStyledPage,
+  openFrozenChatsPage,
+  refreshHistory,
+  withClockAhead,
+  passOptimisticBound,
   chatHeader,
   answerHistory,
   localIsoDate,

@@ -16,10 +16,10 @@ If the block ends with only signature deltas, suppress both boundaries.
 """
 
 import json
-import os
+from typing import Any
 
 from kiss.core.models.claude_code_model import ClaudeCodeModel
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
+from kiss.tests.conftest import cli_printing
 
 
 class TestEmptyThinkingBlockSuppressed:
@@ -150,9 +150,6 @@ class TestToolModeWithEmptyThinking:
 
     def test_tool_mode_suppresses_empty_thinking(self) -> None:
         """Tool mode with signature-only thinking should NOT emit thinking events."""
-        import subprocess
-        from typing import Any
-
         thinking_events: list[bool] = []
         text_tokens: list[str] = []
         in_thinking = False
@@ -175,7 +172,7 @@ class TestToolModeWithEmptyThinking:
         )
         model.initialize("test")
 
-        events = [
+        events: list[dict[str, Any]] = [
             {"type": "content_block_start",
              "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
             {"type": "content_block_delta",
@@ -188,62 +185,10 @@ class TestToolModeWithEmptyThinking:
             {"type": "result", "result": "result text", "usage": {}},
         ]
 
-        stream_data = "\n".join(json.dumps(e) for e in events) + "\n"
-
-        original_popen = subprocess.Popen
-
-        class FakePopen:
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                self.returncode = 0
-                # No OS process backs this fake; pid 0 never names one, so
-                # _CLIProcess.close() on Windows gets ProcessLookupError from
-                # kill_process_group instead of taskkill-ing a stranger.
-                self.pid = 0
-                self.stdin = open(os.devnull, "wb")
-                self.stdout = _FakeStdout(stream_data)
-                self.stderr = _FakeStdout("")
-                self._terminated = False
-
-            def wait(self, timeout: float | None = None) -> int:
-                return 0
-
-            def poll(self) -> int | None:
-                return 0 if self._terminated else None
-
-            def terminate(self) -> None:
-                self._terminated = True
-
-            def kill(self) -> None:
-                self._terminated = True
-
-        class _FakeStdout:
-            def __init__(self, data: str) -> None:
-                self._lines = data.splitlines(keepends=True)
-                self._pos = 0
-
-            def __iter__(self) -> "_FakeStdout":
-                return self
-
-            def __next__(self) -> str:
-                if self._pos >= len(self._lines):
-                    raise StopIteration
-                line = self._lines[self._pos]
-                self._pos += 1
-                return line
-
-            def read(self) -> str:
-                return "".join(self._lines[self._pos:])
-
-            def close(self) -> None:
-                pass
-
-        subprocess.Popen = FakePopen  # type: ignore[assignment,misc]
-        try:
+        with cli_printing("claude", events):
             function_calls, content, _ = model.generate_and_process_with_tools(
                 {"dummy_tool": lambda: "ok"}
             )
-        finally:
-            subprocess.Popen = original_popen  # type: ignore[assignment,misc]
 
         assert thinking_events == [], (
             f"Expected no thinking events, got {thinking_events}"

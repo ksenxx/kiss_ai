@@ -22,17 +22,10 @@ not covered here: it clones the public GitHub repo and therefore cannot
 run without network access.
 """
 
-import os
-import shutil
-import subprocess
-import tempfile
 import unittest
-from pathlib import Path
 
 from kiss.tests.conftest import posix_only
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
-SCRIPT = REPO_ROOT / "scripts" / "install.sh"
+from kiss.tests.scripts.bootstrap_sandbox import BootstrapSandbox, git
 
 pytestmark = posix_only("runs the real bash bootstrap scripts/install.sh")
 
@@ -43,69 +36,24 @@ exit 0
 """
 
 
-def _git(repo: Path, *args: str, env: dict[str, str]) -> str:
-    """Run git in *repo* with the sandbox env, returning stripped stdout."""
-    result = subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
-         "-C", str(repo), *args],
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
-class BootstrapRestoresInstallShTest(unittest.TestCase):
+class BootstrapRestoresInstallShTest(BootstrapSandbox):
     """scripts/install.sh restores a missing/non-file root install.sh."""
 
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="kiss-bootstrap-missing-"))
-        self.home = self.tmp / "home"
-        self.home.mkdir()
-        self.env = {
-            **{
-                k: v
-                for k, v in os.environ.items()
-                if k not in ("KISS_HOME", "KISS_UPDATE_LOCK_HELD")
-            },
-            "HOME": str(self.home),
-            "GIT_CONFIG_NOSYSTEM": "1",
-        }
-        self.origin = self.tmp / "origin.git"
-        subprocess.run(
-            ["git", "init", "--bare", "-q", "-b", "main", str(self.origin)],
-            check=True, capture_output=True, env=self.env,
-        )
+        super().setUp()
         seed = self.tmp / "seed"
         seed.mkdir()
-        _git(seed, "init", "-q", "-b", "main", env=self.env)
+        git(seed, "init", "-q", "-b", "main", env=self.env)
         (seed / "install.sh").write_text(STUB_INSTALL_SH)
         (seed / "install.sh").chmod(0o755)
-        _git(seed, "add", "install.sh", env=self.env)
-        _git(seed, "commit", "-q", "-m", "Release v1", env=self.env)
-        _git(seed, "push", "-q", str(self.origin), "main", env=self.env)
-        (self.home / ".kiss").mkdir()
-        self.clone = self.home / ".kiss" / "kiss_ai"
-        subprocess.run(
-            ["git", "clone", "-q", str(self.origin), str(self.clone)],
-            check=True, capture_output=True, env=self.env,
-        )
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        git(seed, "add", "install.sh", env=self.env)
+        git(seed, "commit", "-q", "-m", "Release v1", env=self.env)
+        git(seed, "push", "-q", str(self.origin), "main", env=self.env)
+        self.clone = self._clone()
 
     def _run_bootstrap_and_assert_healed(self) -> None:
         """Run the real bootstrap; install.sh must be back and have run."""
-        result = subprocess.run(
-            ["bash", str(SCRIPT)],
-            cwd=self.tmp,
-            env=self.env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        result = self._run_bootstrap()
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertTrue(
@@ -134,6 +82,33 @@ class BootstrapRestoresInstallShTest(unittest.TestCase):
         (self.clone / "install.sh").mkdir()
         (self.clone / "install.sh" / "junk.txt").write_text("junk\n")
         self._run_bootstrap_and_assert_healed()
+
+    def test_a_checkout_git_cannot_heal_is_kept_beside_its_replacement(self) -> None:
+        """A local commit removed install.sh: the tree is recloned, never deleted.
+
+        The checkout went before the clone that replaces it had even started:
+        a clone that failed left no checkout, and a checkout's local edits,
+        commits and stashes were lost either way.
+        """
+        git(self.clone, "rm", "-q", "install.sh", env=self.env)
+        git(self.clone, "commit", "-q", "-m", "local", env=self.env)
+        (self.clone / "notes.txt").write_text("local notes\n")
+        kiss = self.home / ".kiss"
+        # No network: the clone of github.com fails, and nothing changes.
+        failed = self._run_bootstrap(env={**self.env, "GIT_ALLOW_PROTOCOL": "file"})
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertEqual((self.clone / "notes.txt").read_text(), "local notes\n")
+        self.assertEqual(sorted(p.name for p in kiss.iterdir()), [".update.lock", "kiss_ai"])
+        # The clone of github.com comes from the local origin.
+        self.env.update({
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{self.origin}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/ksenxx/kiss_ai.git",
+        })
+        self._run_bootstrap_and_assert_healed()
+        kept = [p for p in kiss.iterdir() if p.name.startswith("kiss_ai.replaced-")]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual((kept[0] / "notes.txt").read_text(), "local notes\n")
 
 
 if __name__ == "__main__":

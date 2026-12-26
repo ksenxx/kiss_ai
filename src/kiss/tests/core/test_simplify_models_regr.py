@@ -20,7 +20,6 @@ from kiss.core.models.model_info import (
     get_max_context_length,
     model,
 )
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 
 
 def test_model_unknown_name_raises() -> None:

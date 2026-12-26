@@ -34,7 +34,8 @@ const {
   byId,
   key,
   showSection,
-  showPane,
+  showApp,
+  scmBadge,
   pinWorkspace,
   all: rowsIn,
 } = require('./ui_antipattern_harness');
@@ -45,7 +46,7 @@ function makePage(opts) {
   const {collapsed = null} = opts || {};
   return makeHarnessPage({
     bodyClass: 'remote-chat',
-    extraScripts: ['marked.min.js'],
+    extraScripts: ['marked.min.js', 'panelExpand.js'],
     sourceUrl: 'activitybar-main.js',
     beforeScripts(win) {
       if (collapsed)
@@ -77,7 +78,7 @@ async function main() {
   test('Explorer: root listing, stale-token replies ignored, errors in place', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     const list = ofType(posted, 'listDir');
     assert.strictEqual(list.length, 1);
     assert.strictEqual(list[0].path, WD);
@@ -90,10 +91,11 @@ async function main() {
       /^\d+:\/ws\/repo\0\/ws\/repo$/.test(token),
       'token = generation:root\\0path',
     );
-    // A reply for an older tree generation is dropped.
+    // A reply for an older tree generation of the same folder is dropped.
+    const serial = Number(token.split(':')[0]);
     send(win, {
       type: 'dirListing',
-      token: '0:' + WD,
+      token: token.replace(/^\d+:/, serial - 1 + ':'),
       path: WD,
       root: WD,
       entries: [{name: 'ghost', path: WD + '/ghost', isDir: false}],
@@ -102,7 +104,7 @@ async function main() {
     // A reply for a folder the tree never asked about is dropped.
     send(win, {
       type: 'dirListing',
-      token: token.split(':')[0] + ':' + WD + '/nowhere',
+      token: token + '/nowhere',
       path: WD + '/nowhere',
       root: WD,
       entries: [{name: 'ghost', path: WD + '/nowhere/ghost', isDir: false}],
@@ -170,7 +172,7 @@ async function main() {
   test('Explorer: task news re-lists loaded folders only; empty folder note', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     const first = ofType(posted, 'listDir')[0];
     send(win, {
       type: 'dirListing',
@@ -231,8 +233,8 @@ async function main() {
     pinWorkspace(win);
     // The Explorer lists the root while its tab is picked; Source
     // Control, picked next, takes its place.
-    showPane(win, 'meta-explorer-tab');
-    showPane(win, 'meta-scm-tab');
+    showApp(win, 'explorer');
+    showApp(win, 'source-control');
     const st = ofType(posted, 'gitStatus');
     const lg = ofType(posted, 'gitLog');
     assert.strictEqual(st.length, 1);
@@ -264,8 +266,8 @@ async function main() {
     });
     assert.strictEqual(byId(win, 'scm-branch').textContent, 'main');
     assert.strictEqual(byId(win, 'scm-changes-count').textContent, '1');
-    // The section header repeats the count (readable while folded).
-    assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '1');
+    // The app icon repeats the count in the Apps grid.
+    assert.strictEqual(scmBadge(win).textContent, '1');
     // One group only: no group header.
     assert.strictEqual(rowsIn(win, '#scm-changes .scm-group-hdr').length, 0);
     // Diamond: M merges B (first parent) and C; both descend from R.
@@ -361,9 +363,12 @@ async function main() {
         ),
     );
     assert.ok(diffTab, 'a diff tab titled like VS Code');
-    // The diff opens in the content pane beside the task-info panel,
-    // which stays as it is: an unchanged workspace is not read again.
+    // The diff replaces Source Control on screen. Returning to the app
+    // does not reload an unchanged workspace.
     assert.ok(win.document.body.classList.contains('content-pane-open'));
+    assert.strictEqual(diffTab.getAttribute('aria-selected'), 'true');
+    assert.strictEqual(ofType(posted, 'gitStatus').length, 1);
+    showApp(win, 'source-control');
     assert.strictEqual(ofType(posted, 'gitStatus').length, 1);
     // Section headers collapse their lists.
     const graphToggle = win.document.querySelector(
@@ -412,7 +417,7 @@ async function main() {
   test('Source Control: error replies and empty repo', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showPane(win, 'meta-scm-tab');
+    showApp(win, 'source-control');
     const tok = ofType(posted, 'gitStatus')[0].token;
     send(win, {
       type: 'gitStatus',
@@ -436,7 +441,7 @@ async function main() {
     );
     assert.strictEqual(byId(win, 'scm-branch').textContent, '');
     assert.strictEqual(byId(win, 'scm-changes-count').textContent, '');
-    assert.strictEqual(byId(win, 'scm-hdr-count').textContent, '');
+    assert.strictEqual(scmBadge(win).textContent, '');
     // The refresh button asks again with a fresh token.
     click(win, byId(win, 'scm-refresh'));
     const st = ofType(posted, 'gitStatus');
@@ -466,48 +471,19 @@ async function main() {
     win.close();
   });
 
-  test('Apps, Explorer and Source Control are the tabs of a collapsible section of the task-info panel (remote only)', () => {
-    const {win, posted} = makePage({collapsed: 'meta-explorer'});
-    const section = byId(win, 'meta-explorer');
+  test('Explorer and Source Control load when their app tab is shown', () => {
+    const {win, posted} = makePage({collapsed: 'meta-launcher-section'});
+    const section = byId(win, 'meta-launcher-section');
     const toggle = section.querySelector('.meta-section-toggle');
-    const explorerTab = byId(win, 'meta-explorer-tab');
-    const scmTab = byId(win, 'meta-scm-tab');
-    // What is on show of each tab: its pane, and its own controls of
-    // the section's header (the Apps grid has none).
-    const shown = () => ({
-      apps: [!byId(win, 'meta-launcher-pane').hidden],
-      explorer: ['meta-explorer-pane', 'explorer-refresh'].map(
-        id => !byId(win, id).hidden,
-      ),
-      scm: ['meta-scm-pane', 'scm-refresh'].map(id => !byId(win, id).hidden),
-    });
-    const appsShown = {
-      apps: [true],
-      explorer: [false, false],
-      scm: [false, false],
-    };
-    const explorerShown = {
-      apps: [false],
-      explorer: [true, true],
-      scm: [false, false],
-    };
-    const scmShown = {
-      apps: [false],
-      explorer: [false, false],
-      scm: [true, true],
-    };
+    const grid = byId(win, 'meta-launcher');
+    const dock = byId(win, 'app-dock');
+    const explorer = byId(win, 'explorer-app');
+    const scm = byId(win, 'source-control-app');
     assert.ok(!section.hidden && section.closest('#meta-panel'));
-    assert.strictEqual(
-      toggle.textContent,
-      'Apps \u00b7 Explorer \u00b7 Source Control',
-    );
-    // The tabs come in the order of the title, and the first, Apps, is
-    // the picked one on a first visit.
-    assert.deepStrictEqual(
-      rowsIn(win, '#meta-explorer-tabs .meta-tab').map(tab => tab.textContent),
-      ['Apps', 'Explorer', 'Source Control'],
-    );
-    assert.deepStrictEqual(shown(), appsShown);
+    assert.strictEqual(toggle.textContent, 'Apps');
+    assert.ok(grid.contains(byId(win, 'explorer-app-btn')));
+    assert.ok(grid.contains(byId(win, 'source-control-app-btn')));
+    assert.ok(dock.contains(explorer) && dock.contains(scm));
     // The history panel holds the Chats view only.
     assert.ok(!byId(win, 'sidebar-tab-history-panel').hidden);
     // The section came back collapsed from the last visit.
@@ -519,22 +495,22 @@ async function main() {
       byId(win, 'explorer-tree').textContent.trim(),
       'No workspace folder',
     );
-    // The config reply pins the workspace: neither view of a collapsed
-    // section loads.
+    // The config reply pins the workspace but neither app has opened.
     pinWorkspace(win);
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
     assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
-    // Expanding the section shows the pane of the picked tab, the Apps
-    // grid, which has nothing to ask the daemon for.
-    showSection(win, 'meta-explorer');
+    // Unfolding the launcher alone does not load either view.
+    showSection(win, 'meta-launcher-section');
     assert.ok(!section.classList.contains('collapsed'));
-    assert.deepStrictEqual(shown(), appsShown);
+    assert.strictEqual(toggle.getAttribute('aria-expanded'), 'true');
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
     assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
-    // The Explorer tab shows its pane and its controls instead of the
-    // grid, and loads its view for the pinned workspace.
-    click(win, explorerTab);
-    assert.deepStrictEqual(shown(), explorerShown);
+    showApp(win, 'explorer');
+    const explorerView = explorer.closest('.kapp-tab-view');
+    assert.ok(explorer.contains(byId(win, 'meta-explorer-pane')));
+    assert.ok(explorer.contains(byId(win, 'explorer-refresh')));
+    assert.ok(dock.contains(scm));
+    assert.strictEqual(win.PanelExpand.expanded(), null);
     assert.strictEqual(ofType(posted, 'listDir').length, 1);
     assert.strictEqual(ofType(posted, 'listDir')[0].path, WD);
     assert.strictEqual(ofType(posted, 'gitStatus').length, 0);
@@ -545,10 +521,12 @@ async function main() {
       root: WD,
       entries: [{name: 'a.txt', type: 'file'}],
     });
-    // The Source Control tab shows its pane and its controls instead
-    // of the Explorer's, and loads its view.
-    click(win, scmTab);
-    assert.deepStrictEqual(shown(), scmShown);
+    showApp(win, 'source-control');
+    const scmView = scm.closest('.kapp-tab-view');
+    assert.ok(scm.contains(byId(win, 'meta-scm-pane')));
+    assert.ok(scm.contains(byId(win, 'scm-refresh')));
+    assert.strictEqual(explorerView.style.display, 'none');
+    assert.strictEqual(win.PanelExpand.expanded(), null);
     assert.strictEqual(ofType(posted, 'gitStatus').length, 1);
     assert.strictEqual(ofType(posted, 'gitLog').length, 1);
     assert.strictEqual(ofType(posted, 'listDir').length, 1);
@@ -556,24 +534,40 @@ async function main() {
     // catches up when its tab is picked -- here from the keyboard.
     send(win, {type: 'tasks_updated'});
     assert.strictEqual(ofType(posted, 'listDir').length, 1);
-    scmTab.focus();
-    key(win, scmTab, 'ArrowLeft');
-    assert.strictEqual(win.document.activeElement.id, 'meta-explorer-tab');
-    assert.deepStrictEqual(shown(), explorerShown);
+    const tabs = rowsIn(win, '.chat-tab.content-tab');
+    assert.deepStrictEqual(
+      tabs.map(tab => tab.querySelector('.chat-tab-label').textContent),
+      ['Explorer', 'Source Control'],
+    );
+    tabs[1].focus();
+    key(win, tabs[1], 'ArrowLeft');
+    assert.strictEqual(win.document.activeElement, tabs[0]);
+    key(win, tabs[0], 'Enter');
+    assert.notStrictEqual(explorerView.style.display, 'none');
+    assert.strictEqual(scmView.style.display, 'none');
     assert.strictEqual(ofType(posted, 'listDir').length, 2);
-    // Collapsing is remembered for the next visit.
+    // Clicking the tile again reuses the tab. Folding Apps leaves it open.
+    showApp(win, 'explorer');
+    assert.strictEqual(rowsIn(win, '.chat-tab.content-tab').length, 2);
     click(win, toggle);
     assert.strictEqual(
-      win.localStorage.getItem('kiss-meta-section-collapsed:meta-explorer'),
+      win.localStorage.getItem('kiss-meta-section-collapsed:' + section.id),
       '1',
     );
+    assert.notStrictEqual(explorerView.style.display, 'none');
+    const selected = win.document.querySelector(
+      '.chat-tab.content-tab[aria-selected="true"]',
+    );
+    assert.strictEqual(selected.dataset.tabId, explorerView.dataset.tabId);
+    click(win, selected.querySelector('.chat-tab-close'));
+    assert.ok(dock.contains(explorer), 'closing the tab docks the app');
     win.close();
   });
 
   test('Source Control: graph waits for the matching log during a refresh', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showPane(win, 'meta-scm-tab');
+    showApp(win, 'source-control');
     const tok = ofType(posted, 'gitStatus')[0].token;
     const H1 = '1'.repeat(40);
     const H2 = '2'.repeat(40);
@@ -641,7 +635,7 @@ async function main() {
   test('Explorer: an entry that turned from file into folder is a live folder', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     const first = ofType(posted, 'listDir')[0];
     send(win, {
       type: 'dirListing',
@@ -683,7 +677,7 @@ async function main() {
   test('Explorer: two folders resolving to one target stay separate nodes', () => {
     const {win, posted} = makePage();
     pinWorkspace(win);
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     const first = ofType(posted, 'listDir')[0];
     // The daemon canonicalizes symlinks: both aliases report the SAME
     // path for their children; the tree keys rows by the path it
@@ -733,7 +727,7 @@ async function main() {
     // folder it runs in.
     const {win, posted} = makePage();
     send(win, {type: 'configData', config: {work_dir: ''}});
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     assert.strictEqual(ofType(posted, 'listDir').length, 0);
     assert.strictEqual(
       byId(win, 'explorer-tree').textContent.trim(),

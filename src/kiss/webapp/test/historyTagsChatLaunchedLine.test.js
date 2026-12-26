@@ -13,6 +13,7 @@
 const assert = require('assert');
 const {loadHistory, makeSession: session} = require('./history_helpers');
 const {HOUR_MS, makePage, groups} = require('./historyTagsChatLaunched_helpers');
+const {TRAILING_STRIP_CLASSES} = require('./pageVariant_helpers');
 
 function testChatLastLaunchedLine() {
   const {win} = makePage();
@@ -63,7 +64,8 @@ function testChatLastLaunchedLine() {
   // chat's favourite star and its pin, the rename pencil, "Move to
   // project" and the delete control: the trash button and its hidden
   // Delete / Cancel strip), where a task panel shows its age label;
-  // then the chat's machine.
+  // then the chat's machine and what a build of the page adds after it
+  // (pageVariant_helpers.js), hidden for this chat.
   const lineA = byChat['chat-a'].querySelector(
     ':scope > .history-chat-header > .history-chat-actions > .history-chat-launched',
   );
@@ -80,9 +82,15 @@ function testChatLastLaunchedLine() {
       'sidebar-item-confirm',
       'history-chat-launched',
       'sidebar-item-machine sidebar-item-machine-local history-chat-machine',
+      ...TRAILING_STRIP_CLASSES,
     ],
     'star, pin, rename pencil, move to project, delete control, the label, then the machine',
   );
+  for (const trailing of Array.from(lineA.parentNode.children).slice(
+    strip.length - TRAILING_STRIP_CLASSES.length,
+  )) {
+    assert.strictEqual(trailing.hidden, true, trailing.className);
+  }
   assert.strictEqual(
     byChat['chat-a'].querySelector(':scope > .history-chat-header')
       .nextElementSibling,

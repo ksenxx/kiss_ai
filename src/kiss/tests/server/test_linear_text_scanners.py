@@ -20,11 +20,15 @@ start — on inputs a user or a tool can make large:
 Each test checks that the rewritten scanner keeps the former semantics
 on representative inputs and that a pathological input of a few hundred
 kilobytes finishes in well under a second (the old code needed tens of
-seconds to hours).
+seconds to hours).  The pathological scans run in a fresh interpreter
+that measures its own CPU time: a quadratic regression holds the GIL
+for minutes, which a child is killed for instead of hanging the test
+run, and time the test process spends descheduled is not counted.
 """
 
 import base64
-import time
+import subprocess
+import sys
 
 from kiss.agents.sorcar.cron_agent import _is_silent
 from kiss.core.models.model import (
@@ -37,9 +41,13 @@ from kiss.core.models.openai_compatible_model import _extract_deepseek_reasoning
 from kiss.server.autocomplete import trailing_identifier
 from kiss.server.task_runner import contains_task_tags, parse_task_tags
 
-# Every scan below must finish far under this; the old code took 3-50 s
-# on the same inputs (measured during the 2026-09-12 review).
+# Every scan below must finish far under this much CPU time; the old
+# code took 3-50 s on the same inputs (measured during the 2026-09-12
+# review).
 _MAX_SECONDS = 2.0
+# How long a child may run in all (start-up and imports included)
+# before it is killed as hung.
+_CHILD_TIMEOUT = 120.0
 
 _PNG_1PX = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg"
@@ -47,11 +55,21 @@ _PNG_1PX = base64.b64decode(
 )
 
 
-def _timed(fn, *args):
-    started = time.monotonic()
-    result = fn(*args)
-    assert time.monotonic() - started < _MAX_SECONDS
-    return result
+def _scans_linearly(setup: str, check: str) -> None:
+    """Run *setup*, then *check* (asserts on a scan), in a fresh interpreter.
+
+    The child prints the CPU time *check* took, which must stay under
+    :data:`_MAX_SECONDS`; it is killed after :data:`_CHILD_TIMEOUT`.
+    """
+    code = (
+        f"{setup}\nimport time\nstarted = time.process_time()\n{check}\n"
+        "print(time.process_time() - started)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=_CHILD_TIMEOUT,
+    )
+    assert done.returncode == 0, done.stderr
+    assert float(done.stdout.split()[-1]) < _MAX_SECONDS
 
 
 class TestParseBinaryAttachments:
@@ -82,22 +100,29 @@ class TestParseBinaryAttachments:
         assert plain.endswith(" tail")
 
     def test_many_unclosed_openers_scan_linearly(self):
-        opener = BINARY_ATTACHMENT_OPEN.format(mime_type="image/png")
-        text = opener * 20_000 + "A" * 100_000 + BINARY_ATTACHMENT_CLOSE
-        plain, atts = _timed(parse_binary_attachments, text)
         # One block spans the first opener through the single closer;
         # the 19,999 quoted openers inside it are never re-paired with
         # that closer.  Whether the garbage payload decodes to a single
         # attachment or is dropped depends on the interpreter's lenient
         # base64 decoder (3.13 raises on the padding, 3.14 stops at it),
         # so only the block accounting is asserted here.
-        assert len(atts) <= 1
-        assert plain.count("[attached") == len(atts)
-        assert opener not in plain
+        _scans_linearly(
+            "from kiss.core.models.model import (\n"
+            "    BINARY_ATTACHMENT_CLOSE, BINARY_ATTACHMENT_OPEN, parse_binary_attachments,\n"
+            ")\n"
+            "opener = BINARY_ATTACHMENT_OPEN.format(mime_type='image/png')\n"
+            "text = opener * 20_000 + 'A' * 100_000 + BINARY_ATTACHMENT_CLOSE",
+            "plain, atts = parse_binary_attachments(text)\n"
+            "assert len(atts) <= 1\n"
+            "assert plain.count('[attached') == len(atts)\n"
+            "assert opener not in plain",
+        )
 
     def test_no_sentinel_returns_input_unchanged(self):
-        text = "x" * 300_000
-        assert _timed(parse_binary_attachments, text) == (text, [])
+        _scans_linearly(
+            "from kiss.core.models.model import parse_binary_attachments\ntext = 'x' * 300_000",
+            "assert parse_binary_attachments(text) == (text, [])",
+        )
 
 
 class TestDeepseekReasoning:
@@ -113,8 +138,11 @@ class TestDeepseekReasoning:
         assert _extract_deepseek_reasoning("<think>never closed") == "<think>never closed"
 
     def test_repeated_unclosed_openers_scan_linearly(self):
-        text = "<think>" * 60_000 + "tail"
-        assert _timed(_extract_deepseek_reasoning, text) == text
+        _scans_linearly(
+            "from kiss.core.models.openai_compatible_model import _extract_deepseek_reasoning\n"
+            "text = '<think>' * 60_000 + 'tail'",
+            "assert _extract_deepseek_reasoning(text) == text",
+        )
 
 
 class TestTaskTags:
@@ -130,9 +158,11 @@ class TestTaskTags:
         assert parse_task_tags("<task>unclosed") == ["<task>unclosed"]
 
     def test_repeated_unclosed_openers_scan_linearly(self):
-        text = "<task>" * 60_000 + "tail"
-        assert _timed(parse_task_tags, text) == [text]
-        assert _timed(contains_task_tags, text) is False
+        _scans_linearly(
+            "from kiss.server.task_runner import contains_task_tags, parse_task_tags\n"
+            "text = '<task>' * 60_000 + 'tail'",
+            "assert parse_task_tags(text) == [text]\nassert contains_task_tags(text) is False",
+        )
 
 
 class TestTrailingIdentifier:
@@ -149,10 +179,13 @@ class TestTrailingIdentifier:
 
     def test_long_unbroken_run_scans_linearly(self):
         # A pasted blob that does NOT end in an identifier: the old regex
-        # tried every offset and backtracked to the end each time.
-        assert _timed(trailing_identifier, "A" * 300_000 + " ") == ""
-        # And one that does: the whole blob is the token.
-        assert _timed(trailing_identifier, "B" * 300_000) == "B" * 300_000
+        # tried every offset and backtracked to the end each time.  And
+        # one that does: the whole blob is the token.
+        _scans_linearly(
+            "from kiss.server.autocomplete import trailing_identifier",
+            "assert trailing_identifier('A' * 300_000 + ' ') == ''\n"
+            "assert trailing_identifier('B' * 300_000) == 'B' * 300_000",
+        )
 
 
 class TestSilenceTokenHtmlStrip:
@@ -162,4 +195,7 @@ class TestSilenceTokenHtmlStrip:
         assert _is_silent("<p>hello</p>") is False
 
     def test_many_lone_angle_brackets_scan_linearly(self):
-        assert _timed(_is_silent, "<" * 200_000 + "x") is False
+        _scans_linearly(
+            "from kiss.agents.sorcar.cron_agent import _is_silent",
+            "assert _is_silent('<' * 200_000 + 'x') is False",
+        )

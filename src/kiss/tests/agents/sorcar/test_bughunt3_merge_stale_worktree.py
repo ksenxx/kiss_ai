@@ -22,43 +22,13 @@ These integration tests use real on-disk git repos (no mocks).
 from __future__ import annotations
 
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps, _git
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import seed_worktree
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True,
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
 
 
 def _create_worktree(repo: Path, branch: str) -> Path:
@@ -82,7 +52,7 @@ class TestMergeWithStaleWorktreeRegistration:
     def test_merge_deletes_branch_after_wt_dir_removed(self) -> None:
         """Squash-merge path (no baseline): branch must be gone after merge."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-bh3-stale-1"
             wt_dir = _create_worktree(repo, branch)
 
@@ -118,7 +88,7 @@ class TestMergeWithStaleWorktreeRegistration:
     ) -> None:
         """Cherry-pick-from-baseline path: branch must be gone after merge."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-bh3-stale-2"
             wt_dir = _create_worktree(repo, branch)
             baseline = GitWorktreeOps.head_sha(wt_dir)

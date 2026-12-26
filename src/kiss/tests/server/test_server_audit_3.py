@@ -4,11 +4,10 @@
 # add your name here
 
 
-"""Server-only tests extracted from ``kiss.tests.webapp.test_webapp_audit_3``.
+"""The ``@``-mention file index's depth limit (audit round 3, N3).
 
-Moved here because their full dependency closure touches only
-kiss.core, kiss.agents.sorcar and kiss.server (task: relocate
-core+sorcar+server-only test methods to tests/server).
+The scan's depth check used to be an off-by-one; it now lives in
+``kiss.server.file_index`` as the explicit constant ``MAX_DEPTH``.
 """
 
 
@@ -20,16 +19,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kiss.server.file_index import MAX_DEPTH, FileIndex
+from kiss.server.file_index import FileIndex
+
+#: The picker's documented limit: it descends twelve levels below the root.
+MAX_DEPTH = 12
 
 
 class TestScanFilesDepthBoundary(unittest.TestCase):
-    """N3: the ``@``-mention scan must stop at exactly ``MAX_DEPTH``.
+    """N3: the ``@``-mention scan must stop at exactly twelve levels.
 
     The old ``_scan_files`` depth check had an off-by-one; the index
     scan now descends into directories at depth ``< MAX_DEPTH`` only,
     so a directory at depth ``MAX_DEPTH`` is listed (and its files are
-    listed) but its subdirectories are never entered.
+    listed) but neither its files nor its subdirectories are entered.
     """
 
     def test_files_at_max_depth_are_included_and_deeper_ones_are_not(self) -> None:
@@ -50,6 +52,7 @@ class TestScanFilesDepthBoundary(unittest.TestCase):
             Path(shallow, "shallow.txt").write_text("ok")
             Path(boundary, "boundary.txt").write_text("at the limit")
             Path(too_deep, "too_deep.txt").write_text("way too deep")
+            Path(too_deep, "sub").mkdir()
 
             index = FileIndex.scan(td)
             file_results = [p for p in index.paths if not p.endswith("/")]
@@ -65,6 +68,9 @@ class TestScanFilesDepthBoundary(unittest.TestCase):
             )
             assert "/".join(names) + "/too_deep.txt" not in file_results, (
                 f"depth-{MAX_DEPTH + 1} files should be excluded"
+            )
+            assert "/".join(names) + "/sub/" not in index.paths, (
+                f"depth-{MAX_DEPTH + 1} directories are not listed either"
             )
             assert "/".join(names[:MAX_DEPTH]) in index.dirs
             assert "/".join(names) not in index.dirs, "a listed-only directory is not descended"

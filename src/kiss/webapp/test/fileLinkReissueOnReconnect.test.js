@@ -24,22 +24,23 @@
 'use strict';
 
 const assert = require('assert');
-const {send, clickTab} = require('./simplify2_harness');
+const {send, clickTab, twoTabs} = require('./simplify2_harness');
+const links = require('./file_link_helpers');
 const {
   makeWorkDirPage,
   pendingCounts,
-  checkPathCommands: postedChecks,
-} = require('./file_link_helpers');
+  twoTabsWithPendingLinks,
+  sendToolResult,
+} = links;
 
 const WORK_DIR = '/tmp/kiss-link-reissue';
-
-function sendToolResult(win, tabId, content) {
-  send(win, {type: 'tool_result', content, tabId, workDir: WORK_DIR});
-}
+const OTHER_DIR = '/tmp/kiss-link-reissue-other';
 
 /** The checkPaths commands with their paths sorted (order is not under test). */
 function checkPathCommands(posted) {
-  return postedChecks(posted).map(c => ({...c, paths: c.paths.sort()}));
+  return links
+    .checkPathCommands(posted)
+    .map(c => ({...c, paths: c.paths.sort()}));
 }
 
 function outage(win) {
@@ -56,7 +57,7 @@ function testReconnectReissuesTheLostCheck() {
   const {win, posted} = makeWorkDirPage(WORK_DIR);
   const tabId = win._testApi.getActiveTabId();
 
-  sendToolResult(win, tabId, 'wrote ./src/foo.py and ./src/bar.py');
+  sendToolResult(win, tabId, 'wrote ./src/foo.py and ./src/bar.py', WORK_DIR);
   assert.deepStrictEqual(
     checkPathCommands(posted).map(c => c.paths),
     [['./src/bar.py', './src/foo.py']],
@@ -109,33 +110,27 @@ function testReconnectReissuesTheLostCheck() {
 // The reissue must keep both stamps or it resolves nothing.
 function testReissueIsGroupedByTabAndWorkDir() {
   const {win, posted} = makeWorkDirPage(WORK_DIR);
-  const tabA = win._testApi.getActiveTabId();
-  win._testApi.createNewTab();
-  const tabB = win._testApi.getActiveTabId();
-  clickTab(win, tabA);
-
-  sendToolResult(win, tabA, 'visible ./src/a.py');
-  sendToolResult(win, tabB, 'hidden ./src/b.py');
+  const {first: tabA, second: tabB} = twoTabsWithPendingLinks(win, WORK_DIR);
+  // The user switches the work directory; tab A's next span is checked
+  // (and stamped) under the new one, so tab A now waits under two.
+  send(win, {type: 'configData', config: {work_dir: OTHER_DIR}, apiKeys: {}});
+  sendToolResult(win, tabA, 'then ./src/c.py', WORK_DIR);
 
   outage(win);
   posted.length = 0;
   reconnect(win);
 
   const sent = checkPathCommands(posted);
-  assert.strictEqual(
-    sent.length,
-    2,
-    'two tabs waiting on two different paths must produce two requests, ' +
-      `got ${JSON.stringify(sent)}`,
-  );
   assert.deepStrictEqual(
     sent.slice().sort((x, y) => (x.paths[0] < y.paths[0] ? -1 : 1)),
     [
       {tabId: tabA, workDir: WORK_DIR, paths: ['./src/a.py']},
       {tabId: tabB, workDir: WORK_DIR, paths: ['./src/b.py']},
+      {tabId: tabA, workDir: OTHER_DIR, paths: ['./src/c.py']},
     ],
-    'each tab must be re-asked under its own id and the workDir its ' +
-      'spans were checked in, or the reply cannot match them',
+    'each tab must be re-asked under its own id and, separately, under ' +
+      'each workDir its spans were checked in, or the reply cannot ' +
+      `match them; got ${JSON.stringify(sent)}`,
   );
 
   // The reply carries the asking tab, and resolves only that tab.
@@ -147,8 +142,8 @@ function testReissueIsGroupedByTabAndWorkDir() {
   });
   assert.deepStrictEqual(
     pendingCounts(win),
-    {spans: 1, checks: 1},
-    "answering one tab must not clear the other tab's outstanding span",
+    {spans: 2, checks: 2},
+    "answering one tab must not clear the other tab's outstanding spans",
   );
   clickTab(win, tabB);
   assert.ok(
@@ -166,7 +161,7 @@ function testReconnectWithNothingOutstandingIsSilent() {
   const {win, posted} = makeWorkDirPage(WORK_DIR);
   const tabId = win._testApi.getActiveTabId();
 
-  sendToolResult(win, tabId, 'wrote ./src/answered.py');
+  sendToolResult(win, tabId, 'wrote ./src/answered.py', WORK_DIR);
   send(win, {
     type: 'pathsExist',
     tabId,
@@ -191,16 +186,14 @@ function testReconnectWithNothingOutstandingIsSilent() {
 // must not resurrect them.
 function testClosedTabIsNotReissued() {
   const {win, posted} = makeWorkDirPage(WORK_DIR);
-  const tabA = win._testApi.getActiveTabId();
-  win._testApi.createNewTab();
-  const tabB = win._testApi.getActiveTabId();
+  const {first: tabA, second: tabB} = twoTabs(win);
   clickTab(win, tabA);
 
   // The daemon's task-text echo makes B a used chat ("+" on a chat that
   // is still new only focuses the composer).
   send(win, {type: 'setTaskText', text: 'doomed task', tabId: tabB});
-  sendToolResult(win, tabA, 'kept ./src/kept.py');
-  sendToolResult(win, tabB, 'doomed ./src/doomed.py');
+  sendToolResult(win, tabA, 'kept ./src/kept.py', WORK_DIR);
+  sendToolResult(win, tabB, 'doomed ./src/doomed.py', WORK_DIR);
 
   outage(win);
   // An idle chat is closed by leaving it: bring B forward and press

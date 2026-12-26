@@ -22,12 +22,11 @@ import shutil
 import tempfile
 import threading
 import unittest
-from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar import persistence as th
 from kiss.server.server import HISTORY_TITLE_CHARS, AgentServer
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 _LONG_TASK = (
     "This is a deliberately very long task description that comfortably "
@@ -37,46 +36,51 @@ _LONG_TASK = (
 )
 
 
-class TestHistoryTitleFullText(unittest.TestCase):
-    """``getHistory`` returns the full task text in the ``title`` field."""
+class HistoryServerCase(unittest.TestCase):
+    """A real ``AgentServer`` over a private history database, its broadcasts kept.
+
+    Shared by the history suites that ask ``getHistory`` for the rows of
+    tasks they persisted (this one, the failed flag's and the cron
+    flag's).  The database is redirected with the task-owner state
+    (:func:`redirect_persistence`), and each cleanup is registered as its
+    resource is acquired.
+    """
 
     def setUp(self) -> None:
         self._tmp = tempfile.mkdtemp()
-        self._orig_db_path = th._DB_PATH  # type: ignore[attr-defined]
-        close_db()
-        th._DB_PATH = Path(self._tmp) / "history.db"  # type: ignore[attr-defined]
-
+        self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self._tmp))
         self.server = AgentServer()
         self.server.work_dir = self._tmp
-        self.events: list[dict[str, Any]] = []
+        self._events: list[dict[str, Any]] = []
         self._lock = threading.Lock()
-        orig = self.server.printer.broadcast
+        self._forward = self.server.printer.broadcast
+        self.server.printer.broadcast = self._capture  # type: ignore[assignment]
 
-        def capture(e: dict[str, Any]) -> None:
-            with self._lock:
-                self.events.append(dict(e))
-            orig(e)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        close_db()
-        th._DB_PATH = self._orig_db_path  # type: ignore[attr-defined]
-        shutil.rmtree(self._tmp, ignore_errors=True)
-
-    def _sessions(self) -> list[dict[str, Any]]:
+    def _capture(self, event: dict[str, Any]) -> None:
         with self._lock:
-            for e in reversed(self.events):
-                if e["type"] == "history":
-                    return list(e["sessions"])
-        return []
+            self._events.append(dict(event))
+        self._forward(event)
+
+    def _history(self) -> list[dict[str, Any]]:
+        """Send ``getHistory`` and return the sessions of the one frame it answers with."""
+        with self._lock:
+            cursor = len(self._events)
+        self.server._handle_command({"type": "getHistory"})
+        with self._lock:
+            pages = [e for e in self._events[cursor:] if e["type"] == "history"]
+        self.assertEqual(len(pages), 1, "getHistory sends exactly one history frame")
+        return list(pages[0]["sessions"])
+
+
+class TestHistoryTitleFullText(HistoryServerCase):
+    """``getHistory`` returns the full task text in the ``title`` field."""
 
     def test_long_task_title_is_not_truncated(self) -> None:
         task_id, _ = th._add_task(_LONG_TASK)
         th._save_task_result(result="done", task_id=task_id)
 
-        self.server._handle_command({"type": "getHistory"})
-        sessions = self._sessions()
+        sessions = self._history()
 
         self.assertEqual(len(sessions), 1)
         s = sessions[0]
@@ -91,8 +95,7 @@ class TestHistoryTitleFullText(unittest.TestCase):
         task_id, _ = th._add_task(short)
         th._save_task_result(result="done", task_id=task_id)
 
-        self.server._handle_command({"type": "getHistory"})
-        sessions = self._sessions()
+        sessions = self._history()
 
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]["title"], short)
@@ -105,8 +108,7 @@ class TestHistoryTitleFullText(unittest.TestCase):
         task_id, _ = th._add_task(huge, chat_id="chat-huge")
         th._save_task_result(result="done", task_id=task_id)
 
-        self.server._handle_command({"type": "getHistory"})
-        sessions = self._sessions()
+        sessions = self._history()
 
         self.assertEqual(len(sessions), 1)
         text = sessions[0]["title"]

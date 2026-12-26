@@ -9,12 +9,15 @@ before/after code simplification.
 No mocks, patches, fakes, or monkeypatching: every test calls real
 functions and constructs real objects (``types.SimpleNamespace`` instances
 are plain Python objects standing in for SDK response payloads; dict-shaped
-responses are natively supported by the code under test).  No network calls
-are made (``base_url="http://localhost:1"`` is never contacted).
+responses are natively supported by the code under test).  The streaming
+tests send real Responses SSE from a loopback server through the SDK; no
+other test contacts a network (``base_url="http://localhost:1"`` is never
+reached).
 """
 
 from __future__ import annotations
 
+import functools
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -29,6 +32,12 @@ from kiss.core.models.openai_compatible_model import (
     _tool_result_block_text,
 )
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2, _hoist
+from kiss.tests.core.models.openai_sse_harness import (
+    Reply,
+    Request,
+    ScriptedOpenAIServer,
+    responses_event,
+)
 
 BASE_URL = "http://localhost:1"
 
@@ -61,9 +70,42 @@ def _dict_response(output: list[dict[str, Any]], status: str = "completed") -> d
     return {"status": status, "output": output}
 
 
-def _completed(output: list[dict[str, Any]]) -> SimpleNamespace:
-    return SimpleNamespace(
-        type="response.completed", response=_dict_response(output)
+def _completed(output: list[dict[str, Any]]) -> bytes:
+    """Render the terminal ``response.completed`` SSE event for *output*."""
+    response = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 0,
+        "model": MODEL,
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        **_dict_response(output),
+    }
+    return responses_event("response.completed", {"response": response})
+
+
+def _sse_reply(sse_chunks: list[bytes], _request: Request) -> Reply:
+    """Answer every request with the Responses SSE stream *sse_chunks*."""
+    return Reply(sse_chunks=sse_chunks)
+
+
+def _serve(*sse_chunks: bytes) -> ScriptedOpenAIServer:
+    """Start a loopback Responses endpoint that streams *sse_chunks*."""
+    return ScriptedOpenAIServer(functools.partial(_sse_reply, list(sse_chunks)))
+
+
+def _text_delta(output_index: int, delta: str) -> bytes:
+    """Render one ``response.output_text.delta`` SSE event."""
+    return responses_event(
+        "response.output_text.delta",
+        {
+            "item_id": f"msg_{output_index}",
+            "output_index": output_index,
+            "content_index": 0,
+            "delta": delta,
+            "logprobs": [],
+        },
     )
 
 
@@ -425,113 +467,101 @@ def test_v2_extract_token_counts_dict_usage() -> None:
 
 def test_consume_stream_text_deltas() -> None:
     tokens: list[str] = []
-    m = make_v2(token_callback=tokens.append)
-    m.initialize("hi")
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta", output_index=0, content_index=0, delta="Hel"
-        ),
-        SimpleNamespace(
-            type="response.output_text.delta", output_index=0, content_index=0, delta="lo"
-        ),
-        _completed(
-            [{"type": "message", "content": [{"type": "output_text", "text": "Hello"}]}]
-        ),
-    ]
-    content, tool_calls, response, _order = m._consume_stream(events)
+    message = {"type": "message", "content": [{"type": "output_text", "text": "Hello"}]}
+    with _serve(_text_delta(0, "Hel"), _text_delta(0, "lo"), _completed([message])) as server:
+        m = OpenAICompatibleModel2(MODEL, server.base_url, API_KEY, token_callback=tokens.append)
+        m.initialize("hi")
+        content, response = m.generate()
     assert content == "Hello"
-    assert tool_calls == []
     assert tokens == ["Hel", "lo"]
-    assert response["status"] == "completed"
+    assert response.status == "completed"
 
 
 def test_consume_stream_done_only_text() -> None:
     tokens: list[str] = []
-    m = make_v2(token_callback=tokens.append)
-    m.initialize("hi")
-    events = [
-        SimpleNamespace(
-            type="response.output_text.done", output_index=0, content_index=0, text="Hi"
-        ),
-        _completed([]),
-    ]
-    content, tool_calls, _resp, _order = m._consume_stream(events)
+    done = responses_event(
+        "response.output_text.done",
+        {
+            "item_id": "msg_0",
+            "output_index": 0,
+            "content_index": 0,
+            "text": "Hi",
+            "logprobs": [],
+        },
+    )
+    with _serve(done, _completed([])) as server:
+        m = OpenAICompatibleModel2(MODEL, server.base_url, API_KEY, token_callback=tokens.append)
+        m.initialize("hi")
+        content, _response = m.generate()
     assert content == "Hi"
     assert tokens == ["Hi"]
-    assert tool_calls == []
 
 
 def test_consume_stream_reasoning_brackets() -> None:
     tokens: list[str] = []
     thinking: list[bool] = []
-    m = make_v2(token_callback=tokens.append, thinking_callback=thinking.append)
-    m.initialize("hi")
-    events = [
-        SimpleNamespace(
-            type="response.reasoning_summary_text.delta",
-            output_index=0,
-            summary_index=0,
-            delta="mull",
-        ),
-        SimpleNamespace(
-            type="response.output_text.delta", output_index=1, content_index=0, delta="ans"
-        ),
-        _completed(
-            [{"type": "message", "content": [{"type": "output_text", "text": "ans"}]}]
-        ),
-    ]
-    content, _tcs, _resp, _order = m._consume_stream(events)
+    summary_delta = responses_event(
+        "response.reasoning_summary_text.delta",
+        {"item_id": "rs_0", "output_index": 0, "summary_index": 0, "delta": "mull"},
+    )
+    message = {"type": "message", "content": [{"type": "output_text", "text": "ans"}]}
+    with _serve(summary_delta, _text_delta(1, "ans"), _completed([message])) as server:
+        m = OpenAICompatibleModel2(
+            MODEL,
+            server.base_url,
+            API_KEY,
+            token_callback=tokens.append,
+            thinking_callback=thinking.append,
+        )
+        m.initialize("hi")
+        content, _response = m.generate()
     assert content == "ans"
     assert tokens == ["mull", "ans"]
     assert thinking == [True, False]
 
 
+def _f(a: int) -> str:
+    """Tool of the function-call stream test.
+
+    Args:
+        a: A number.
+    """
+    return str(a)
+
+
 def test_consume_stream_function_call() -> None:
     tokens: list[str] = []
-    m = make_v2(token_callback=tokens.append)
-    m.initialize("hi")
     fc_final = {
         "type": "function_call",
         "call_id": "c1",
-        "name": "f",
+        "name": "_f",
         "arguments": '{"a": 1}',
         "id": "i1",
+        "status": "completed",
     }
+    added_item = {**fc_final, "arguments": "", "status": "in_progress"}
+    arguments = {"item_id": "i1", "output_index": 0}
     events = [
-        SimpleNamespace(
-            type="response.output_item.added",
-            output_index=0,
-            item=SimpleNamespace(
-                type="function_call", id="i1", call_id="c1", name="f", arguments=""
-            ),
+        responses_event("response.output_item.added", {"output_index": 0, "item": added_item}),
+        responses_event(
+            "response.function_call_arguments.delta", {**arguments, "delta": '{"a"'}
         ),
-        SimpleNamespace(
-            type="response.function_call_arguments.delta",
-            item_id="i1",
-            output_index=0,
-            delta='{"a"',
+        responses_event(
+            "response.function_call_arguments.delta", {**arguments, "delta": ": 1}"}
         ),
-        SimpleNamespace(
-            type="response.function_call_arguments.delta",
-            item_id="i1",
-            output_index=0,
-            delta=": 1}",
-        ),
-        SimpleNamespace(
-            type="response.function_call_arguments.done",
-            item_id="i1",
-            output_index=0,
-            arguments='{"a": 1}',
+        responses_event(
+            "response.function_call_arguments.done", {**arguments, "arguments": '{"a": 1}'}
         ),
         _completed([fc_final]),
     ]
-    content, tool_calls, _resp, _order = m._consume_stream(events)
+    with _serve(*events) as server:
+        m = OpenAICompatibleModel2(MODEL, server.base_url, API_KEY, token_callback=tokens.append)
+        m.initialize("hi")
+        function_calls, content, _response = m.generate_and_process_with_tools({"_f": _f})
     assert content == ""
-    assert len(tool_calls) == 1
-    slot = tool_calls[0]
-    assert slot["id"] == "c1"
-    assert slot["name"] == "f"
-    assert json.loads(slot["arguments"]) == {"a": 1}
+    assert [(c["id"], c["name"], c["arguments"]) for c in function_calls] == [
+        ("c1", "_f", {"a": 1})
+    ]
 
 
 def test_v1_initialize_with_system_instruction() -> None:

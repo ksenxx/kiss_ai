@@ -98,6 +98,11 @@ def _import_hosts(service: str, cfg: dict) -> tuple[tuple[str, ...], tuple[str, 
 
         base_url = str(cfg["base_url"])
         return ha._extra_hosts(base_url), ha._insecure_extra_hosts(base_url)
+    from kiss.agents.third_party_agents.muse_auth._common import (
+        insecure_origin_hosts,
+        origin_hosts,
+    )
+
     if service == "ntfy":
         from kiss.agents.third_party_agents.ntfy import ntfy_sea
 
@@ -105,13 +110,8 @@ def _import_hosts(service: str, cfg: dict) -> tuple[tuple[str, ...], tuple[str, 
         # token (no server configured) must still enroll ntfy.sh — the
         # same default the connector's loader substitutes.
         server = str(cfg.get("server") or ntfy_sea._DEFAULT_SERVER)
-        return ntfy_sea._extra_hosts(server), ntfy_sea._insecure_extra_hosts(server)
+        return origin_hosts(server), insecure_origin_hosts(server)
     if service in ("mattermost", "bluebubbles"):
-        from kiss.agents.third_party_agents.muse_auth._common import (
-            insecure_origin_hosts,
-            origin_hosts,
-        )
-
         base_url = _service_base_url(service, cfg)
         return origin_hosts(base_url), insecure_origin_hosts(base_url)
     return (), ()

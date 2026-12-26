@@ -100,10 +100,10 @@ def _run(
     return updates, new_models, json.loads(mod.MODEL_INFO_PATH.read_text())
 
 
-def _twin(inp: float, out: float, context: int = _OPENAI_CONTEXT, **extra: Any) -> dict[str, Any]:
+def _twin(inp: float, out: float, **extra: Any) -> dict[str, Any]:
     """Return one OpenRouter listing entry priced ``inp`` / ``out``."""
     return {
-        "context_length": context,
+        "context_length": _OPENAI_CONTEXT,
         "input_price_per_1M": inp,
         "output_price_per_1M": out,
         "source": "openrouter",
@@ -125,6 +125,14 @@ def test_healthcare_models_are_priced_as_their_base_models(
 ) -> None:
     """The four models added at $0 on 2026-11-25 take their bases' whole price sheets."""
     _use_catalog(monkeypatch, tmp_path / "MODEL_INFO.json", _HEALTHCARE_BASES)
+    # The copied tiers are the new entry's own: editing one does not edit the base's.
+    current = mod.get_current_model_info()
+    _, proposed = mod.compute_changes(current, {}, {}, {}, _HEALTHCARE_LISTING)
+    base_tiers = current["gpt-6.2-sol"]["prompt_tiers"]
+    copied = next(c for c in proposed if c["name"] == "gpt-6.2-sol-healthcare")["prompt_tiers"]
+    assert copied == base_tiers == _SOL_TIERS
+    assert copied is not base_tiers and copied[0] is not base_tiers[0]
+
     _, new_models, written = _run(openai=_HEALTHCARE_LISTING)
 
     for base, base_entry in _HEALTHCARE_BASES.items():
@@ -137,9 +145,7 @@ def test_healthcare_models_are_priced_as_their_base_models(
     candidate = by_name["gpt-6.2-sol-healthcare"]
     assert (candidate["needs_pricing"], candidate["priced_as"]) == (True, "gpt-6.2-sol")
     assert mod._candidate_pricing_note(candidate) == " $2.0/10.0 as gpt-6.2-sol, needs pricing"
-    # The copied tiers are the new entry's own: editing one does not edit the base's.
     assert candidate["prompt_tiers"] == _SOL_TIERS
-    assert candidate["prompt_tiers"][0] is not _SOL_TIERS[0]
 
 
 @pytest.mark.parametrize(

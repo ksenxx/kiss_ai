@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
+from functools import cache
 from typing import Any, NamedTuple
 
 from showcase import world
@@ -35,9 +36,7 @@ PROJECT_BUDGETS = {"p-storefront": 40.0, "p-finance": 10.0}
 MACHINE_URLS = {
     name: f"https://{address.split('@')[1]}:8787" for name, address, _what in world.MACHINES
 }
-STUDIO = world.MACHINES[0][0]
-# Where the store's repository is checked out on that Linux workstation.
-STUDIO_STOREFRONT = f"/home/{world.USER}/work/storefront"
+STUDIO = world.LINUX_MACHINES[0]
 
 # (id, description, default model, created days before world.NOW), oldest first.
 _PROJECTS = (
@@ -110,7 +109,7 @@ _CHATS = (
     ),
     _Chat(
         "reranker",
-        STUDIO_STOREFRONT,
+        world.LINUX_STOREFRONT,
         (
             _Task(
                 4190, 1, "09:15", 22, 37, 905_000, 2.94, "work,coding,data",
@@ -497,8 +496,13 @@ def _project(project_id: str, description: str, model: str, days_ago: int) -> di
     }
 
 
+@cache
 def build() -> dict[str, Any]:
-    """Return the area's data, read by ``daemon_history.js`` as ``window.__daemon.data.history``."""
+    """Return the area's data, read by ``daemon_history.js`` as ``window.__daemon.data.history``.
+
+    Built once per process (``app_page`` and ``data_run`` both read it);
+    callers must not change it.
+    """
     machines = [name for name, _address, _what in world.MACHINES]
     return {
         "rows": [_row(chat, task) for chat in _CHATS for task in chat.tasks],

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 
@@ -26,21 +25,7 @@ import pytest
 
 from kiss.agents.sorcar.channel_workspace import enter_workspace, exit_workspace
 from kiss.agents.sorcar.useful_tools import UsefulTools, _clean_env
-
-
-def _init_git_repo(path: Path) -> None:
-    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t"], check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "t"], check=True
-    )
-    (path / "seed.txt").write_text("seed")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-q", "-m", "seed"], check=True
-    )
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 
 
 def test_clean_env_overrides_kiss_workdir(monkeypatch):
@@ -146,22 +131,16 @@ def test_update_models_style_script_writes_into_worktree(tmp_path: Path):
     checkout, when the Bash tool is configured with the worktree as
     its ``work_dir``.
     """
-    repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    repo = make_repo(tmp_path / "repo", {"seed.txt": "seed"})
     target_rel = Path("src/kiss/core/models/model_info.py")
     main_target = repo / target_rel
     main_target.parent.mkdir(parents=True, exist_ok=True)
     main_target.write_text("# original main contents\n")
-    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "commit", "-q", "-m", "add target"], check=True
-    )
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "add target")
 
     wt = tmp_path / "wt"
-    subprocess.run(
-        ["git", "-C", str(repo), "worktree", "add", "-q", str(wt), "-b", "feature"],
-        check=True,
-    )
+    git(repo, "worktree", "add", "-q", str(wt), "-b", "feature")
     wt_target = wt / target_rel
 
     old_kiss_workdir = os.environ.get("KISS_WORKDIR")

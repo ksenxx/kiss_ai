@@ -67,6 +67,10 @@
   // counts: well above a mobile round trip, short enough for the
   // screen to turn as the swipe's effect.
   const TOUCH_ANSWER_MS = 600;
+  // "Connecting to the browser..." shows when the view has been on
+  // screen for this long with no picture of the page: on a shorter
+  // wait the line would only flash.
+  const PLACEHOLDER_DELAY_MS = 300;
 
   function modifiers(e) {
     return {
@@ -75,6 +79,14 @@
       meta: !!e.metaKey,
       shift: !!e.shiftKey,
     };
+  }
+
+  /**
+   * *node* was just shown: it fades in where the page has its
+   * presence helper (window.KissPresence of media/main.js).
+   */
+  function come(node) {
+    if (window.KissPresence) window.KissPresence.come(node);
   }
 
   function svgButton(title, path) {
@@ -108,7 +120,8 @@
     const urlInput = document.createElement('input');
     urlInput.type = 'text';
     urlInput.className = 'browser-url';
-    urlInput.placeholder = 'Search or enter address';
+    // Short, so that a phone's bar shows the hint whole.
+    urlInput.placeholder = 'Search or URL';
     urlInput.setAttribute('aria-label', 'Address');
     urlInput.spellcheck = false;
     const newTabBtn = svgButton(
@@ -143,7 +156,6 @@
     errorBar.className = 'browser-error';
     errorBar.style.display = 'none';
     screen.appendChild(img);
-    screen.appendChild(placeholder);
     el.appendChild(bar);
     el.appendChild(errorBar);
     el.appendChild(screen);
@@ -160,7 +172,70 @@
 
     let urlEditing = false;
     let resizeTimer = null;
+    let placeholderTimer = null;
+    // Whether the view has been on screen for PLACEHOLDER_DELAY_MS.
+    let waited = false;
     let lastSent = {width: 0, height: 0, visible: false};
+
+    /**
+     * "Connecting to the browser..." is on the screen exactly while
+     * the view has waited for a first picture of the page and no error
+     * says why none comes.  The line comes and leaves by the presence
+     * helper where the page has it, which marks one that is leaving
+     * `data-leaving`.
+     */
+    function updatePlaceholder() {
+      const due = waited && !img.src && errorBar.style.display === 'none';
+      const shown =
+        !!placeholder.parentNode && !('leaving' in placeholder.dataset);
+      if (due === shown) return;
+      if (due) {
+        screen.appendChild(placeholder);
+        come(placeholder);
+      } else if (window.KissPresence) {
+        window.KissPresence.remove(placeholder);
+      } else {
+        placeholder.remove();
+      }
+    }
+
+    /**
+     * The view has been on screen for PLACEHOLDER_DELAY_MS: unless a
+     * picture of the page has come, the screen says what it waits for.
+     */
+    function showPlaceholder() {
+      waited = true;
+      updatePlaceholder();
+    }
+
+    /** Hide the error bar. */
+    function hideErrorBar() {
+      errorBar.style.display = 'none';
+    }
+
+    /**
+     * Nothing of the reason the hidden error bar gave stays in the
+     * page once its picture has gone: when no fade runs on the bar any
+     * more (at once where none does, or none can), unless an error
+     * shows again by then.  A fade is over when it has run to its end
+     * and when it was cut short (the page was hidden, or its user
+     * asked for less motion); its promise tells either in the step
+     * that ends it, where an event of it would wait for the page's
+     * next frame, which a hidden page does not draw.
+     */
+    function dropErrorText() {
+      if (errorBar.style.display !== 'none') return;
+      const fades =
+        typeof errorBar.getAnimations === 'function'
+          ? errorBar.getAnimations()
+          : [];
+      for (const fade of fades) {
+        if (fade.playState !== 'running') continue;
+        fade.finished.then(dropErrorText, dropErrorText);
+        return;
+      }
+      errorBar.textContent = '';
+    }
 
     function navigate(action, url) {
       send({type: 'browserNavigate', tab_id: tabId, action, url: url || ''});
@@ -680,9 +755,13 @@
     view.setVisible = function (visible) {
       view.visible = !!visible;
       clearTimeout(resizeTimer);
+      clearTimeout(placeholderTimer);
       if (view.visible) {
         // Layout has to settle before the size is meaningful.
         resizeTimer = setTimeout(reportViewport, 0);
+        if (!waited && !img.src) {
+          placeholderTimer = setTimeout(showPlaceholder, PLACEHOLDER_DELAY_MS);
+        }
       } else {
         // The caller hid the screen: with no box left, neither the move
         // waiting for its frame nor what a pointer or finger that is
@@ -739,8 +818,8 @@
       view.pageWidth = ev.width || view.pageWidth;
       view.pageHeight = ev.height || view.pageHeight;
       img.src = 'data:image/jpeg;base64,' + ev.data;
-      if (placeholder.parentNode)
-        placeholder.parentNode.removeChild(placeholder);
+      clearTimeout(placeholderTimer);
+      updatePlaceholder();
     };
 
     view.state = function (ev) {
@@ -748,14 +827,29 @@
       if (!urlEditing) urlInput.value = view.url;
       backBtn.disabled = !ev.canGoBack;
       fwdBtn.disabled = !ev.canGoForward;
-      view.error('');
+      // The browser's own error page is what a navigation that failed
+      // leaves behind: the daemon's word on why it failed stays over it.
+      if (!view.url.startsWith('chrome-error:')) view.error('');
     };
 
     view.error = function (text) {
-      errorBar.textContent = text || '';
-      errorBar.style.display = text ? '' : 'none';
+      const shown = errorBar.style.display !== 'none';
+      if (text) {
+        errorBar.textContent = text;
+        errorBar.style.display = '';
+        if (!shown) come(errorBar);
+      } else if (shown) {
+        // Where the bar fades out, its picture keeps the text for as
+        // long as it does.
+        if (window.KissPresence) {
+          window.KissPresence.leave(errorBar, hideErrorBar);
+        } else {
+          hideErrorBar();
+        }
+        dropErrorText();
+      }
       // Never both: the text says why no picture of the page has come.
-      placeholder.style.display = text ? 'none' : '';
+      updatePlaceholder();
     };
 
     view.setBadge = function (browserName, isDefault, note) {
@@ -780,6 +874,7 @@
       document.removeEventListener('touchstart', fingerJoined, true);
       view.disposed = true;
       clearTimeout(resizeTimer);
+      clearTimeout(placeholderTimer);
       if (moveFrame !== null) cancelAnimationFrame(moveFrame);
       if (observer) observer.disconnect();
       if (scaleQuery) scaleQuery.removeEventListener('change', scaleChanged);

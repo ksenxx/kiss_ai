@@ -31,128 +31,20 @@ loop hop the stale watcher can win), and it is exactly the call the
 from __future__ import annotations
 
 import asyncio
-import json
-import subprocess
-import threading
-from pathlib import Path
-from typing import Any
 
 import kiss.server.agent_state as agent_state
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import LocalReader, LocalWriter
-from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
-
-TAB = "tab-a1017-barrier"
-_UNKNOWN_MODEL = "audit1017-barrier-no-such-model"
-
-# Blocks until the release file appears; gives up once the tmpdir is
-# gone because it runs detached.
-HELD_INSTALL_SH = """#!/bin/bash
-while [ ! -e "{release}" ]; do
-    [ -d "{tmpdir}" ] || exit 5
-    sleep 0.05
-done
-exit 0
-"""
+from kiss.tests.server.pause import Pause, any_call
+from kiss.tests.server.test_audit0924_runpath_update_barrier import _UpdateBarrierTestBase
 
 
-class TestStaleWatcherLeavesBarrierToNextInstaller(_UpdateCheckTestBase):
+class TestStaleWatcherLeavesBarrierToNextInstaller(_UpdateBarrierTestBase):
     """The barrier stays up for installer B although installer A's watcher wakes under it."""
 
-    async def asyncSetUp(self) -> None:
-        await super().asyncSetUp()
-        self.install_root = Path(self.tmpdir) / "kiss_ai"
-        self.install_root.mkdir()
-        self.server._install_root = self.install_root
-        self.server._update_log_path = Path(self.tmpdir) / "update.log"
-        self.release = Path(self.tmpdir) / "release"
-        script = self.install_root / "install.sh"
-        script.write_text(HELD_INSTALL_SH.format(release=self.release, tmpdir=self.tmpdir))
-        script.chmod(0o755)
-        self._writers: list[LocalWriter] = []
-        self._clear_tab()
-
-    async def asyncTearDown(self) -> None:
-        self.release.write_text("")
-        proc = self.server._update_proc
-        if proc is not None and proc.poll() is None:
-            try:
-                await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), 6)
-            except (TimeoutError, subprocess.TimeoutExpired):
-                proc.kill()
-                proc.wait()
-        await self._wait_until(self._tab_idle, "the tab to go idle")
-        self._clear_tab()
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await super().asyncTearDown()
-
-    # -- helpers --------------------------------------------------------
-
-    def _clear_tab(self) -> None:
-        with agent_state.STATE_LOCK:
-            stale = [st.task_id for st in agent_state.snapshot() if st.tab_id == TAB]
-        for task_id in stale:
-            agent_state.unregister(task_id)
-
-    def _tab_idle(self) -> bool:
-        with agent_state.STATE_LOCK:
-            st = agent_state.find_by_tab(TAB)
-            return st is None or (st.task_thread is None and not st.is_task_active)
-
-    def _barrier_up(self) -> bool:
-        with agent_state.STATE_LOCK:
-            return bool(self.server._agent_server._update_installing)
-
-    def _installer_running(self) -> bool:
-        proc = self.server._update_proc
-        return proc is not None and proc.poll() is None and not self.server._update_starting
-
-    async def _send(self, writer: LocalWriter, cmd: dict[str, object]) -> None:
-        writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await writer.drain()
-
-    async def _wait_until(self, predicate: Any, what: str, timeout: float = 5.0) -> None:
-        deadline = asyncio.get_running_loop().time() + timeout
-        while not predicate():
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AssertionError(f"timed out waiting for {what}")
-            await asyncio.sleep(0.02)
-
-    async def _run_and_expect(
-        self, reader: LocalReader, writer: LocalWriter, prompt: str, admitted: bool,
-    ) -> None:
-        """Submit a ``run`` on TAB and assert the barrier refused or admitted it."""
-        await self._send(writer, {
-            "type": "run", "tabId": TAB, "prompt": prompt, "workDir": self.tmpdir,
-            "model": _UNKNOWN_MODEL, "useWorktree": False, "autoCommit": False,
-            "classifyTasks": False,
-        })
-        if admitted:
-            # The admitted run reaches the runner's own model check.
-            result = await self._wait_for_event(reader, "result")
-            self.assertEqual(result.get("tabId"), TAB)
-            self.assertIn("No model available", str(result.get("text")))
-            await self._wait_until(self._tab_idle, "the tab to go idle")
-            return
-        status = await self._wait_for_event(reader, "status")
-        self.assertEqual(status.get("tabId"), TAB)
-        self.assertFalse(status.get("running"))
-        err = await self._wait_for_event(reader, "error")
-        self.assertIn("update is being installed", str(err.get("text")))
-        with agent_state.STATE_LOCK:
-            self.assertIsNone(agent_state.find_by_tab(TAB))
-
-    # -- test -----------------------------------------------------------
+    TAB = "tab-a1017-barrier"
 
     async def test_stale_watcher_keeps_the_barrier_of_the_next_installer(self) -> None:
-        reader, writer = await self._connect_local()
-        self._writers.append(writer)
-        await self._send_ready(writer, TAB)
+        reader, writer = await self._client()
         await self._wait_for_event(reader, "update_available")
 
         # Land in the gap: installer A has exited but its watcher, asleep
@@ -169,9 +61,13 @@ class TestStaleWatcherLeavesBarrierToNextInstaller(_UpdateCheckTestBase):
             self.release.write_text("")
             await asyncio.to_thread(proc_a.wait, 5)
             self.release.unlink()  # the next installer blocks again
-            if not watcher_a.done():
+            # Not done is not enough: a watcher past its exit check has
+            # already lowered the barrier (in the same loop step) and only
+            # awaits the problems notice.  Barrier still up = no verdict yet.
+            if not watcher_a.done() and self._barrier_up():
                 break
-            await self._wait_until(lambda: not self._barrier_up(), "the barrier to drop")
+            await asyncio.wait_for(watcher_a, 5)
+            self.assertFalse(self._barrier_up())
         else:
             self.fail("installer A's watcher noticed every exit before the test did")
 
@@ -194,7 +90,7 @@ class TestStaleWatcherLeavesBarrierToNextInstaller(_UpdateCheckTestBase):
         await self._run_and_expect(reader, writer, "started after update B", admitted=True)
 
 
-class TestSpawnLandingAfterShutdown(_UpdateCheckTestBase):
+class TestSpawnLandingAfterShutdown(_UpdateBarrierTestBase):
     """A22-3 (audit 2026-11-07): a spawn that completes after ``stop_async`` starts no watcher.
 
     ``stop_async`` cancels the exit watcher that exists when it runs;
@@ -203,46 +99,23 @@ class TestSpawnLandingAfterShutdown(_UpdateCheckTestBase):
     ``_watch_update_exit`` task on the stopped server's loop, which
     polled the detached installer and broadcast through the stopped
     printer.  The executor thread is held at the entry of the real
-    ``_spawn_update_script`` by a trace hook until ``stop_async`` has
+    ``_spawn_update_script`` by a :class:`Pause` until ``stop_async`` has
     returned; nothing is replaced.
     """
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
-        self.install_root = Path(self.tmpdir) / "kiss_ai"
-        self.install_root.mkdir()
-        self.server._install_root = self.install_root
-        self.server._update_log_path = Path(self.tmpdir) / "update.log"
-        script = self.install_root / "install.sh"
-        script.write_text("#!/bin/bash\nexit 0\n")
-        script.chmod(0o755)
-        self.held = threading.Event()
-        self.release = threading.Event()
-        spawn_code = RemoteAccessServer._spawn_update_script.__code__
-
-        def _hold_spawn(frame: Any, event: str, arg: Any) -> Any:
-            if event == "call" and frame.f_code is spawn_code:
-                self.held.set()
-                self.release.wait(10)
-            return None
-
-        threading.settrace_all_threads(_hold_spawn)
-
-    async def asyncTearDown(self) -> None:
-        threading.settrace_all_threads(None)  # type: ignore[arg-type]
-        self.release.set()
-        proc = self.server._update_proc
-        if proc is not None:
-            await asyncio.to_thread(proc.wait, 5)
-        await super().asyncTearDown()
+        self._install_stub("#!/bin/bash\nexit 0\n")
 
     async def test_spawn_completing_after_stop_starts_no_watcher(self) -> None:
-        handler = asyncio.ensure_future(self.server._handle_run_update(""))
-        await asyncio.wait_for(asyncio.to_thread(self.held.wait, 5), 6)
-        self.assertTrue(self.server._update_starting)
-        await self.server.stop_async()
-        self.assertTrue(self.server._update_starting, "the spawn completed before the stop")
-        self.release.set()
+        with Pause(RemoteAccessServer._spawn_update_script.__code__, any_call) as held:
+            handler = asyncio.ensure_future(self.server._handle_run_update(""))
+            self.assertTrue(await asyncio.to_thread(held.paused.wait, 5), "the spawn never ran")
+            self.assertTrue(self.server._update_starting)
+            await self.server.stop_async()
+            self.assertTrue(self.server._update_starting, "the spawn completed before the stop")
+            held.release()
+        self.assertFalse(held.expired, "the spawn's hold expired before the stop returned")
         try:
             await asyncio.wait_for(handler, 10)
             watcher = self.server._update_watch_task

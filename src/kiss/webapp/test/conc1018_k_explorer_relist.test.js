@@ -23,7 +23,7 @@ const {
   click,
   fakeMatchMedia,
 } = require('./simplify2_harness');
-const {showPane, explorerRow: row} = require('./ui_antipattern_harness');
+const {showApp, explorerRow: row} = require('./ui_antipattern_harness');
 
 const WD = '/ws/repo';
 
@@ -36,7 +36,7 @@ function makeExplorerPage() {
     },
   });
   send(win, {type: 'configData', config: {work_dir: WD}});
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   return {win, posted};
 }
 

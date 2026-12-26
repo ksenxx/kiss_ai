@@ -20,13 +20,13 @@ subscriber mechanism; nothing is mocked.
 
 from __future__ import annotations
 
-import inspect
+import dis
 import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -95,13 +95,21 @@ def test_a_stopped_publication_is_repeated_by_the_next_rescan(tmp_path: Path) ->
 
 
 def _swap_return_line() -> int:
-    """The line of ``_swap_registry`` that returns the callbacks, after the stamp advanced."""
-    source, start = inspect.getsourcelines(sea_commands._swap_registry)
-    offset = next(
-        index for index, text in enumerate(source)
-        if text.strip() == "return snapshot, list(_subscribers)"
-    )
-    return start + offset
+    """The line of ``_swap_registry`` that runs once the stamp advanced: the one returning the
+    callbacks, found in the bytecode as the line after the store of ``_last_broadcast``."""
+    code = list(dis.get_instructions(sea_commands._swap_registry))
+    stores = [
+        index for index, instruction in enumerate(code)
+        if instruction.opname == "STORE_GLOBAL" and instruction.argval == "_last_broadcast"
+    ]
+    assert stores, "_swap_registry no longer advances _last_broadcast"
+    stored_at = code[stores[-1]].positions.lineno  # type: ignore[union-attr]
+    later = [
+        instruction.positions.lineno for instruction in code[stores[-1] + 1:]
+        if instruction.positions and instruction.positions.lineno not in (None, stored_at)
+    ]
+    assert later, "_swap_registry runs no line after it advances _last_broadcast"
+    return cast(int, later[0])
 
 
 def test_a_stop_before_the_swap_returns_is_repeated_by_the_next_rescan(tmp_path: Path) -> None:

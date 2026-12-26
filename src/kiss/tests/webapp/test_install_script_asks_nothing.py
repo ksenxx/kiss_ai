@@ -28,6 +28,7 @@ controlling pty; what is typed into it must be ignored.
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
 import sys
@@ -55,6 +56,28 @@ def _write_stub(bin_dir: Path, name: str, body: str) -> None:
     path = bin_dir / name
     path.write_text("#!/bin/bash\n" + body, encoding="utf-8")
     path.chmod(0o755)
+
+
+def _log(root: Path, name: str) -> str:
+    """The shell-quoted path of the call log a stub named *name* appends to."""
+    return shlex.quote(str(root / f"{name}.log"))
+
+
+def seed_checkout(checkout: Path) -> Path:
+    """Lay out in *checkout* the smallest tree install.sh copies; return its install.sh.
+
+    The tree is this repository's ``install.sh``, the package and the
+    webapp frontend it serves, and a one-line ``pyproject.toml``.
+    """
+    media = checkout / "src" / "kiss" / "webapp" / "media"
+    media.mkdir(parents=True)
+    (checkout / "src" / "kiss" / "__init__.py").write_text("", encoding="utf-8")
+    (media / "chat.html").write_text("<html></html>\n", encoding="utf-8")
+    (checkout / "pyproject.toml").write_text('[project]\nname = "x"\n', encoding="utf-8")
+    script = checkout / "install.sh"
+    script.write_bytes(INSTALL_SCRIPT.read_bytes())
+    script.chmod(0o755)
+    return script
 
 
 def make_sandbox(root: Path, log_perl: bool = False, darwin: bool = False) -> dict:
@@ -85,18 +108,7 @@ def make_sandbox(root: Path, log_perl: bool = False, darwin: bool = False) -> di
     for d in (kiss_ai, home, stub_bin, clt / "usr" / "bin"):
         d.mkdir(parents=True)
     (clt / "usr" / "bin" / "git").touch()
-
-    script = kiss_ai / "install.sh"
-    script.write_bytes(INSTALL_SCRIPT.read_bytes())
-    script.chmod(0o755)
-
-    # The smallest checkout install.sh copies: the package and the
-    # webapp frontend it serves.
-    media = kiss_ai / "src" / "kiss" / "webapp" / "media"
-    media.mkdir(parents=True)
-    (kiss_ai / "src" / "kiss" / "__init__.py").write_text("", encoding="utf-8")
-    (media / "chat.html").write_text("<html></html>\n", encoding="utf-8")
-    (kiss_ai / "pyproject.toml").write_text('[project]\nname = "x"\n', encoding="utf-8")
+    script = seed_checkout(kiss_ai)
 
     _write_stub(
         stub_bin,
@@ -107,10 +119,10 @@ def make_sandbox(root: Path, log_perl: bool = False, darwin: bool = False) -> di
         "done\nexit 0\n",
     )
     if not darwin:
-        _write_stub(stub_bin, "brew", f'echo "brew $*" >> "{root}/brew.log"\nexit 1\n')
-    _write_stub(stub_bin, "sudo", f'echo "sudo $*" >> "{root}/sudo.log"\nexit 1\n')
-    _write_stub(stub_bin, "apt-get", f'echo "apt-get $*" >> "{root}/aptget.log"\nexit 0\n')
-    _write_stub(stub_bin, "curl", f'echo "curl $*" >> "{root}/curl.log"\nexit 0\n')
+        _write_stub(stub_bin, "brew", f'echo "brew $*" >> {_log(root, "brew")}\nexit 1\n')
+    _write_stub(stub_bin, "sudo", f'echo "sudo $*" >> {_log(root, "sudo")}\nexit 1\n')
+    _write_stub(stub_bin, "apt-get", f'echo "apt-get $*" >> {_log(root, "aptget")}\nexit 0\n')
+    _write_stub(stub_bin, "curl", f'echo "curl $*" >> {_log(root, "curl")}\nexit 0\n')
     _write_stub(
         stub_bin,
         "uv",
@@ -120,7 +132,9 @@ def make_sandbox(root: Path, log_perl: bool = False, darwin: bool = False) -> di
     # install.sh asks it for the developer directory on a Mac
     # (macos_developer_tools_missing); this one has the tools.
     _write_stub(
-        stub_bin, "xcode-select", f'[ "$1" = "-p" ] && {{ echo "{clt}"; exit 0; }}\nexit 1\n'
+        stub_bin,
+        "xcode-select",
+        f'[ "$1" = "-p" ] && {{ echo {shlex.quote(str(clt))}; exit 0; }}\nexit 1\n',
     )
     if log_perl:
         # Fail only the re-exec block's ``use POSIX qw(setsid)`` probe
@@ -132,8 +146,8 @@ def make_sandbox(root: Path, log_perl: bool = False, darwin: bool = False) -> di
             stub_bin,
             "perl",
             'case "$*" in\n'
-            f'  *POSIX*setsid*) echo "perl $*" >> "{root}/perl.log"; exit 1 ;;\n'
-            f'  *) exec "{real_perl}" "$@" ;;\n'
+            f'  *POSIX*setsid*) echo "perl $*" >> {_log(root, "perl")}; exit 1 ;;\n'
+            f'  *) exec {shlex.quote(real_perl)} "$@" ;;\n'
             "esac\n",
         )
     if darwin:
@@ -155,7 +169,7 @@ def make_sandbox(root: Path, log_perl: bool = False, darwin: bool = False) -> di
 
 def _pty_command(sandbox: dict, args: tuple[str, ...]) -> list[str]:
     """Return the ``script(1)`` command line that runs install.sh on a pty."""
-    inner = " ".join([f"bash '{sandbox['script']}'", *args])
+    inner = shlex.join(["bash", str(sandbox["script"]), *args])
     if sys.platform == "darwin":
         return ["script", "-q", "/dev/null", "bash", "-c", inner]
     return ["script", "-qec", inner, "/dev/null"]

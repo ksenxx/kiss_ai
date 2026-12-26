@@ -37,6 +37,7 @@ import threading
 from typing import Any
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.web_server import Payload, WebPrinter
@@ -59,24 +60,6 @@ class _WireCapturingWebPrinter(WebPrinter):
             self.wire.append(data)
 
 
-class _AgentStub:
-    """Minimal stand-in exposing the ``last_task_id`` persistence key.
-
-    Mirrors ``ChatSorcarAgent``'s public surface: the printer resolves
-    the task an event belongs to through the ``last_task_id``
-    property, which the real agent reads under the lock its publishing
-    assignment takes.
-    """
-
-    def __init__(self, task_id: str) -> None:
-        self._last_task_id = task_id
-
-    @property
-    def last_task_id(self) -> str:
-        """Return the ``task_history`` row id this stand-in published."""
-        return self._last_task_id or ""
-
-
 class _PersistenceHarness:
     """Shared temp-DB setup/teardown for both printer test classes.
 
@@ -94,22 +77,23 @@ class _PersistenceHarness:
         self.saved = redirect_persistence(self.tmpdir)
 
     def teardown_method(self):
-        th._flush_chat_events()
         for tid in self._registered_task_ids:
             agent_state.unregister(tid)
-        th._close_thread_db()
         restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        shutil.rmtree(self.tmpdir)
 
     def _register_task(self, task: str) -> str:
-        """Create a real task row and register its agent in the task registry."""
+        """Create a real task row and register the agent that published it.
+
+        The row id is published as ``ChatSorcarAgent.run`` does it,
+        under the agent's ``_task_id_lock``: the printer resolves an
+        event's task through ``last_task_id``, which reads under it.
+        """
         task_id, _ = th._add_task(task, chat_id="chat-1")
-        th._flush_chat_events()
-        st = agent_state.AgentState(
-            str(task_id),
-            agent=_AgentStub(task_id),  # type: ignore[arg-type]
-            chat_id="chat-1",
-        )
+        agent = ChatSorcarAgent("tabid-review")
+        with agent._task_id_lock:
+            agent._last_task_id = task_id
+        st = agent_state.AgentState(str(task_id), agent=agent, chat_id="chat-1")
         agent_state.register(st)
         self._registered_task_ids.append(str(task_id))
         return str(task_id)

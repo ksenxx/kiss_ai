@@ -23,13 +23,21 @@ real ``Printer.broadcast`` call would deliver to the chat page.
 
 from __future__ import annotations
 
-import os
-import tempfile
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from kiss.agents.sorcar import persistence as th
-from kiss.server.server import AgentServer
+from kiss.core import user_context
+from kiss.server.prompt_vocabulary import vocabulary_matches
+from kiss.tests.server.conftest import (
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
+)
 
 _TRICK_REPRO = (
     "Reproduce the issue by writing end-to-end test. Then fix the issue."
@@ -50,63 +58,50 @@ _FAKE_INJECTIONS = (
 class TestFastCompletePickerBackend:
     """Drive ``AgentServer._complete`` end-to-end and inspect events."""
 
-    def setup_method(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
-        kiss_dir = Path(self._tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        fake_path = kiss_dir / "fake_INJECTIONS.md"
-        fake_path.write_text(_FAKE_INJECTIONS)
-        (kiss_dir / "MY_INJECTION.md").write_text("")
-        self._saved_kiss_home = os.environ.get("KISS_HOME")
-        self._saved_kiss_injections = os.environ.get("KISS_INJECTIONS_PATH")
-        os.environ["KISS_HOME"] = str(kiss_dir)
-        os.environ["KISS_INJECTIONS_PATH"] = str(fake_path)
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        th._DB_PATH = kiss_dir / "history.db"
-        th._KISS_DIR = kiss_dir
-
-    def teardown_method(self) -> None:
-        if self._saved_kiss_home is None:
-            os.environ.pop("KISS_HOME", None)
-        else:
-            os.environ["KISS_HOME"] = self._saved_kiss_home
-        if self._saved_kiss_injections is None:
-            os.environ.pop("KISS_INJECTIONS_PATH", None)
-        else:
-            os.environ["KISS_INJECTIONS_PATH"] = self._saved_kiss_injections
-        th._DB_PATH, th._KISS_DIR = self._saved_persistence
-        th._close_thread_db()
+    @pytest.fixture(autouse=True)
+    def _home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        """Pin INJECTIONS.md and the history database to *tmp_path*; capture broadcasts."""
+        self._tmpdir = str(tmp_path)
+        saved = redirect_persistence(tmp_path)
+        try:
+            kiss_dir = tmp_path / ".kiss"
+            fake_path = kiss_dir / "fake_INJECTIONS.md"
+            fake_path.write_text(_FAKE_INJECTIONS)
+            (kiss_dir / "MY_INJECTION.md").write_text("")
+            monkeypatch.setenv("KISS_HOME", str(kiss_dir))
+            monkeypatch.setenv("KISS_INJECTIONS_PATH", str(fake_path))
+            self.server, self.events = make_capturing_server()
+            yield
+        finally:
+            restore_persistence(saved)
 
     def _run(
         self,
-        server: AgentServer,
         query: str,
         *,
+        snapshot_file: str = "",
         snapshot_content: str | None = "",
-        chat_id: str = "",
         conn_id: str = "",
         tab_id: str = "",
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Run ``_complete`` and return the (ghost_events, completions_events)."""
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-        server._complete_seq_latest[conn_id] = 1
-        server._complete(
+        """Run ``_complete`` as the latest request; return the (ghost, completions) events."""
+        self.events.clear()
+        self.server._complete_seq_latest[conn_id] = 1
+        self.server._complete(
             query,
             1,
+            snapshot_file=snapshot_file,
             snapshot_content=snapshot_content,
-            chat_id=chat_id,
             conn_id=conn_id,
             tab_id=tab_id,
         )
-        ghosts = [e for e in events if e.get("type") == "ghost"]
-        comps = [e for e in events if e.get("type") == "completions"]
+        ghosts = [e for e in self.events if e.get("type") == "ghost"]
+        comps = [e for e in self.events if e.get("type") == "completions"]
         return ghosts, comps
 
     def test_completions_event_emitted_with_query_echo(self) -> None:
         """Every ``_complete`` call broadcasts exactly one completions event."""
-        server = AgentServer()
-        _, comps = self._run(server, "Reproduce")
+        _, comps = self._run("Reproduce")
         assert len(comps) == 1
         ev = comps[0]
         assert ev["type"] == "completions"
@@ -115,48 +110,36 @@ class TestFastCompletePickerBackend:
 
     def test_completions_event_carries_conn_id_when_set(self) -> None:
         """``connId`` and ``tabId`` are stamped on both events when the request has them."""
-        server = AgentServer()
-        ghosts, comps = self._run(server, "Reproduce", conn_id="win-7", tab_id="tab-3")
+        ghosts, comps = self._run("Reproduce", conn_id="win-7", tab_id="tab-3")
+        assert len(ghosts) == len(comps) == 1
         for event in (ghosts[0], comps[0]):
             assert (event["connId"], event["tabId"]) == ("win-7", "tab-3")
 
     def test_completions_event_omits_conn_id_for_direct_callers(self) -> None:
         """An empty connId or tabId is NOT stamped, on either event."""
-        server = AgentServer()
-        ghosts, comps = self._run(server, "Reproduce")
+        ghosts, comps = self._run("Reproduce")
         for event in (ghosts[0], comps[0]):
             assert "connId" not in event and "tabId" not in event
 
-    def test_tricks_appear_in_completions(self) -> None:
-        """Tricks are returned as full sentence lines (head + trick)."""
-        server = AgentServer()
-        _, comps = self._run(server, "Reproduce")
-        texts = [c["text"] for c in comps[0]["completions"]]
-        assert _TRICK_REPRO in texts
-
-    def test_trick_completion_marked_trick(self) -> None:
-        """Trick items carry ``type == 'trick'``."""
-        server = AgentServer()
-        _, comps = self._run(server, "Reproduce")
+    def test_tricks_appear_in_completions_marked_trick(self) -> None:
+        """Tricks are returned as full sentence lines (head + trick) of ``type == 'trick'``."""
+        _, comps = self._run("Reproduce")
         items = comps[0]["completions"]
-        trick = next(c for c in items if c["text"] == _TRICK_REPRO)
-        assert trick["type"] == "trick"
+        assert {"type": "trick", "text": _TRICK_REPRO} in items
 
     def test_trick_emitted_as_raw_body_after_sentence_boundary(self) -> None:
         """A trick after a sentence boundary is emitted as the raw body — no head."""
-        server = AgentServer()
         query = "Some preamble. Reproduce"
-        _, comps = self._run(server, query)
+        _, comps = self._run(query)
         texts = [c["text"] for c in comps[0]["completions"]]
         assert _TRICK_REPRO in texts
         assert "Some preamble. " + _TRICK_REPRO not in texts
 
     def test_history_tasks_appear_in_completions(self) -> None:
         """Prior task history feeds the completions list."""
-        server = AgentServer()
         th._add_task("fix the parser bug now")
         th._add_task("fix the parser then commit")
-        _, comps = self._run(server, "fix the")
+        _, comps = self._run("fix the")
         items = comps[0]["completions"]
         texts = [c["text"] for c in items]
         assert "fix the parser bug now" in texts
@@ -165,27 +148,36 @@ class TestFastCompletePickerBackend:
             if c["text"].startswith("fix the parser"):
                 assert c["type"] == "task"
 
+    def test_a_guest_is_completed_from_what_is_the_guests(self) -> None:
+        """A guest context without an address has no rows; no chat, no read of the history."""
+        th._add_task("fix the parser bug now")
+        home = Path(self._tmpdir)
+        with user_context.use(user_context.UserContext("", home, home)):
+            _, comps = self._run("fix the")
+        assert comps[0]["completions"] == []
+        th._DB_PATH = home  # a folder: whoever reads the history now fails
+        with user_context.use(user_context.UserContext("ann@example.org", home, home)):
+            idents = self.server._active_file_identifier_matches(
+                "fix_the", "", "fix_the_parser = 1",
+            )
+        assert idents == ["fix_the_parser"]
+
     def test_completions_dedupe(self) -> None:
         """A duplicate task text appears at most once."""
-        server = AgentServer()
         th._add_task("fix the parser bug now")
         th._add_task("fix the parser bug now")
-        _, comps = self._run(server, "fix")
+        _, comps = self._run("fix")
         texts = [c["text"] for c in comps[0]["completions"]]
         assert texts.count("fix the parser bug now") == 1
 
     def test_identifier_completions_from_active_file(self) -> None:
         """Identifiers from the active editor are listed as completions."""
-        server = AgentServer()
         content = (
             "zebraq_marker_alpha = 1\n"
             "zebraq_marker_beta = 2\n"
             "zebraq_marker_gamma = 3\n"
         )
-        _, comps = self._run(
-            server, "x = zebraq_marker_",
-            snapshot_content=content,
-        )
+        _, comps = self._run("x = zebraq_marker_", snapshot_content=content)
         items = comps[0]["completions"]
         idents = [c for c in items if c["type"] == "identifier"]
         texts = {c["text"] for c in idents}
@@ -195,89 +187,66 @@ class TestFastCompletePickerBackend:
 
     def test_ghost_event_still_emitted(self) -> None:
         """The legacy ghost event is still broadcast alongside completions."""
-        server = AgentServer()
-        ghosts, _ = self._run(server, "Reproduce")
+        ghosts, _ = self._run("Reproduce")
         assert len(ghosts) == 1
         completed = "Reproduce" + ghosts[0]["suggestion"]
         assert _TRICK_REPRO in completed
 
     def test_short_query_emits_empty_completions(self) -> None:
         """A query under 2 chars yields empty completions (and empty ghost)."""
-        server = AgentServer()
-        ghosts, comps = self._run(server, "R")
+        ghosts, comps = self._run("R")
         assert comps[0]["completions"] == []
         assert ghosts[0]["suggestion"] == ""
 
     def test_empty_query_emits_empty_completions(self) -> None:
         """An empty query yields empty completions."""
-        server = AgentServer()
-        ghosts, comps = self._run(server, "")
+        ghosts, comps = self._run("")
         assert comps[0]["completions"] == []
         assert ghosts[0]["suggestion"] == ""
 
     def test_stale_request_emits_nothing(self) -> None:
         """A request whose seq is no longer latest emits no events."""
-        server = AgentServer()
-        server._complete_seq_latest["c"] = 5
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-        server._complete("Reproduce", seq=4, conn_id="c")
-        assert events == []
+        self.server._complete_seq_latest["c"] = 5
+        self.server._complete("Reproduce", seq=4, conn_id="c")
+        assert self.events == []
 
     def test_tasks_appear_before_tricks(self) -> None:
         """Task history wins the auto-selected first slot."""
-        server = AgentServer()
         th._add_task("Reproduce-history-only-task entry")
-        _, comps = self._run(server, "Reproduce")
+        _, comps = self._run("Reproduce")
         items = comps[0]["completions"]
         assert items[0]["type"] == "task"
 
     def test_completions_limit_respected(self) -> None:
         """No more than _COMPLETIONS_LIMIT items are emitted."""
         from kiss.server.autocomplete import _COMPLETIONS_LIMIT
-        server = AgentServer()
         for i in range(_COMPLETIONS_LIMIT + 10):
             th._add_task(f"fix the parser bug variant {i:03d}")
-        _, comps = self._run(server, "fix the parser bug")
+        _, comps = self._run("fix the parser bug")
         assert len(comps[0]["completions"]) <= _COMPLETIONS_LIMIT
-
-    def test_non_stale_request_broadcasts_events(self) -> None:
-        """The negative leg of the staleness guard still broadcasts."""
-        server = AgentServer()
-        server._complete_seq_latest["c"] = 7
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-        server._complete("Reproduce", seq=7, conn_id="c")
-        assert any(e.get("type") == "ghost" for e in events)
-        assert any(e.get("type") == "completions" for e in events)
 
     def test_trailing_whitespace_skips_identifier_branch(self) -> None:
         """A query ending in whitespace yields no ``identifier`` items."""
-        server = AgentServer()
         content = "zebraq_marker_alpha = 1\n"
-        _, comps = self._run(
-            server, "fix the ", snapshot_content=content,
-        )
+        _, comps = self._run("fix the ", snapshot_content=content)
         types = {c["type"] for c in comps[0]["completions"]}
         assert "identifier" not in types
 
     def test_identifier_branch_skipped_for_short_partial(self) -> None:
         """A single-char trailing partial skips the identifier branch."""
-        server = AgentServer()
         content = "alpha_one = 1\nalpha_two = 2\n"
-        _, comps = self._run(server, "x = a", snapshot_content=content)
+        _, comps = self._run("x = a", snapshot_content=content)
         types = {c["type"] for c in comps[0]["completions"]}
         assert "identifier" not in types
 
     def test_identifier_ordering_longest_first(self) -> None:
         """The longest matching identifier is offered first."""
-        server = AgentServer()
         content = (
             "alpha_short = 1\n"
             "alpha_much_longer_identifier = 2\n"
             "alpha_mid_len = 3\n"
         )
-        _, comps = self._run(server, "alpha_", snapshot_content=content)
+        _, comps = self._run("alpha_", snapshot_content=content)
         idents = [
             c["text"] for c in comps[0]["completions"]
             if c["type"] == "identifier"
@@ -291,56 +260,44 @@ class TestFastCompletePickerBackend:
         EMPTY snapshot (``""``, an open empty document) must NOT fall
         back to the stale on-disk content (fixer-5 F5-01).
         """
-        server = AgentServer()
         p = Path(self._tmpdir) / "src.py"
-        p.write_text(
-            "betaq_marker_one = 1\nbetaq_marker_two = 2\n",
-        )
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-        server._complete_seq_latest[""] = 1
-        server._complete(
-            "x = betaq_marker_",
-            1,
-            snapshot_file=str(p),
-            snapshot_content=None,
-        )
-        comps = [e for e in events if e.get("type") == "completions"]
+        p.write_text("betaq_marker_one = 1\nbetaq_marker_two = 2\n")
+        _, comps = self._run("x = betaq_marker_", snapshot_file=str(p), snapshot_content=None)
         texts = {c["text"] for c in comps[0]["completions"]}
         assert "betaq_marker_one" in texts
         assert "betaq_marker_two" in texts
 
     def test_active_file_oserror_yields_no_identifiers(self) -> None:
         """An unreadable snapshot_file path must not raise."""
-        server = AgentServer()
-        _, comps = self._run(
-            server,
-            "x = no_such_token_",
-            snapshot_content=None,
-        )
+        _, comps = self._run("x = no_such_token_", snapshot_content=None)
         types = {c["type"] for c in comps[0]["completions"]}
         assert "identifier" not in types
-        ms = server._active_file_identifier_matches(
+        ms = self.server._active_file_identifier_matches(
             "x = token_", snapshot_file="/no/such/file.py",
         )
         assert ms == []
 
     def test_active_file_no_content_no_chat_returns_empty(self) -> None:
         """No content + no chat text → empty identifier list."""
-        server = AgentServer()
-        ms = server._active_file_identifier_matches("x = token_")
+        ms = self.server._active_file_identifier_matches("x = token_")
         assert ms == []
 
     def test_active_file_no_regex_match_returns_empty(self) -> None:
         """No trailing word token → empty identifier list."""
-        server = AgentServer()
-        ms = server._active_file_identifier_matches(
+        ms = self.server._active_file_identifier_matches(
             "!!! ", snapshot_content="alpha = 1\n",
         )
         assert ms == []
 
     def test_self_match_text_equals_query_filtered(self) -> None:
-        """A candidate equal to the query is filtered out by ``_add``."""
-        server = AgentServer()
-        result = server._complete_many("nothing_matches_here_xx_zz_aa")
-        assert all(c["text"] != "nothing_matches_here_xx_zz_aa" for c in result)
+        """A vocabulary word equal to the query is dropped; a longer one is kept."""
+        th._add_task("mention zetaq.zetaq zetaq.zetaq_longer")
+        deadline = time.monotonic() + 10
+        words = vocabulary_matches("zetaq.zetaq", 20)
+        while "zetaq.zetaq" not in words and time.monotonic() < deadline:
+            time.sleep(0.05)
+            words = vocabulary_matches("zetaq.zetaq", 20)
+        assert {"zetaq.zetaq", "zetaq.zetaq_longer"} <= set(words), words
+        texts = [c["text"] for c in self.server._complete_many("zetaq.zetaq")]
+        assert "zetaq.zetaq_longer" in texts
+        assert "zetaq.zetaq" not in texts

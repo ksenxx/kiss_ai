@@ -41,10 +41,10 @@ def _touch_many(directory: Path, count: int, suffix: str) -> None:
         (directory / f"f{i:04d}{suffix}").write_text("x")
 
 
-def _search(root: Path, query: str, usage: dict[str, int], limit: int = 20) -> list[str]:
-    """Scan *root* and return the picker texts for *query*."""
+def _search(root: Path, query: str) -> list[str]:
+    """Scan *root* and return the picker texts for *query*, with no usage counts."""
     view = FileIndex.scan(str(root)).view("")
-    return [r["text"] for r in view.search(query, usage, limit=limit)]
+    return [r["text"] for r in view.search(query, {})]
 
 
 class TestBulkDataDirectoriesAreSkipped:
@@ -164,7 +164,7 @@ class TestShallowerPathsRankFirstAmongEqualMatches:
             "README.md",
             "src/README.md",
         )
-        assert _search(tmp_path, "README", {}) == [
+        assert _search(tmp_path, "README") == [
             "README.md",
             "src/README.md",
             "artifacts/run_0001/README.md",
@@ -174,13 +174,13 @@ class TestShallowerPathsRankFirstAmongEqualMatches:
     def test_match_position_still_beats_depth(self, tmp_path: Path) -> None:
         """A closer-to-the-end match wins even when it is deeper."""
         touch(tmp_path, "config_loader.py", "src/kiss/core/config.py")
-        ranked = _search(tmp_path, "config", {})
+        ranked = _search(tmp_path, "config")
         assert ranked == ["src/kiss/core/config.py", "config_loader.py"]
 
     def test_empty_query_lists_root_entries_before_nested_ones(self, tmp_path: Path) -> None:
         touch(tmp_path, "a/deep/x.py", "README.md", "a/y.py")
         (tmp_path / "b").mkdir()
-        ranked = _search(tmp_path, "", {})
+        ranked = _search(tmp_path, "")
         assert ranked == ["README.md", "a/", "b/", "a/y.py", "a/deep/", "a/deep/x.py"]
 
     def test_wide_container_contents_rank_last_but_stay_reachable(self, tmp_path: Path) -> None:

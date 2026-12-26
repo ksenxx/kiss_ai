@@ -24,19 +24,27 @@ through the agent's ``clicked_recommendations`` tool and suggests more
 of what the user picks.  The writers may be different processes (a
 scheduled run, the daemon), so every change is made under an
 inter-process lock.
+
+The home is that of whoever the calling code runs for: on a machine
+that serves several users a guest's record is in the guest's own store
+(:func:`kiss.core.config.kiss_home`), and it is changed only while that
+store is open (:func:`home_lock`).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
+from collections.abc import Iterator
 from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
+from kiss.core import singularity, user_context
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.utils import atomic_write_text
+from kiss.core.utils import atomic_write_text, read_bytes_waiting_for_writer
 
 MAX_LISTS = 12
 """Lists kept: three days of the 6-hourly runs."""
@@ -61,16 +69,28 @@ def load_feedback() -> dict[str, list[dict[str, Any]]]:
         describes them, the newest entry last; both empty when nothing
         is recorded yet or the file is unreadable.
     """
-    feedback = _read()
+    try:
+        feedback = _read()
+    except OSError:
+        return {"lists": [], "clicks": []}
     feedback["lists"] = feedback["lists"][-MAX_LISTS:]
     return feedback
 
 
 def _read() -> dict[str, list[dict[str, Any]]]:
     """The record as the file holds it: :func:`load_feedback` with the list kept in
-    reserve (see :func:`_save`), for a writer to change and save."""
+    reserve (see :func:`_save`), for a writer to change and save.
+
+    No file is the empty record, and so is a file that holds no record:
+    there is nothing in it to add to.
+
+    Raises:
+        OSError: The file is there and cannot be read.  A writer that took
+            it for the empty record saved its entry over the lists and
+            clicks.
+    """
     try:
-        data = json.loads(feedback_file().read_text(encoding="utf-8"))
+        data = json.loads(read_bytes_waiting_for_writer(feedback_file()))
         return {
             "lists": [
                 {"at": float(entry["at"]), "tasks": [str(task) for task in entry["tasks"]]}
@@ -86,7 +106,7 @@ def _read() -> dict[str, list[dict[str, Any]]]:
                 for entry in data["clicks"]
             ],
         }
-    except (OSError, ValueError, TypeError, KeyError):
+    except (FileNotFoundError, ValueError, TypeError, KeyError):
         return {"lists": [], "clicks": []}
 
 
@@ -104,9 +124,44 @@ def _save(feedback: dict[str, list[dict[str, Any]]]) -> None:
     atomic_write_text(feedback_file(), json.dumps(kept, indent=2))
 
 
-def _lock() -> Any:
+@contextlib.contextmanager
+def home_lock(lock_path: Path) -> Iterator[None]:
+    """Hold the lock file *lock_path* of the caller's KISS home for a change made there.
+
+    The owner's home is the machine's.  A guest's is their store, which
+    is sealed while nobody uses it: an open store is held open for the
+    block by the module that seals it (``multiuser.user_store``,
+    :mod:`kiss.core.singularity`), and a closed one is left closed.  A
+    writer that outlived the command or the task it served changes
+    nothing then, and makes none of the store's folders again.  An
+    installation without that module has no guest, and changes nothing
+    for one.
+
+    Args:
+        lock_path: The lock file, directly in the caller's home.
+
+    Raises:
+        OSError: When the caller is a guest whose store is closed (a
+            :class:`FileNotFoundError`) or cannot be held, and when
+            another writer keeps the lock for :data:`LOCK_TIMEOUT`
+            seconds (a :class:`TimeoutError`).
+    """
+    ctx = user_context.current()
+    store = None if ctx is None else ctx.store
+    stores = None if store is None else singularity.module("multiuser.user_store")
+    kept: contextlib.AbstractContextManager[bool] = (
+        contextlib.nullcontext(store is None) if stores is None else stores.keep_open(store)
+    )
+    with kept as is_open:
+        if not is_open:
+            raise FileNotFoundError(f"{store} is closed; nothing is changed in it")
+        with exclusive_file_lock(lock_path, timeout=LOCK_TIMEOUT, parents=store is None):
+            yield
+
+
+def _lock() -> contextlib.AbstractContextManager[None]:
     """The inter-process lock every change of the record is made under."""
-    return exclusive_file_lock(feedback_file().with_suffix(".lock"), timeout=LOCK_TIMEOUT)
+    return home_lock(feedback_file().with_suffix(".lock"))
 
 
 def record_list(tasks: list[str]) -> float:

@@ -21,7 +21,6 @@ These integration tests use real on-disk git repos (no mocks).
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -29,34 +28,13 @@ import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, _git
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 from kiss.tests.conftest import is_root, posix_only
 
 
 def _make_repo(path: Path) -> Path:
     """Create a git repo on branch ``main`` with two committed files."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    for key, val in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, val],
-            capture_output=True,
-            check=True,
-        )
-    (path / "f.txt").write_text("f0\n")
-    (path / "g.txt").write_text("g0\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
+    return make_repo(path, {"f.txt": "f0\n", "g.txt": "g0\n"})
 
 
 def _setup_pending_worktree(
@@ -85,6 +63,35 @@ def _dirty_main_with_unstashable_state(repo: Path) -> Path:
     unreadable.write_text("secret\n")
     unreadable.chmod(0o000)
     return unreadable
+
+
+class TestConflictedMergeKeepsStashedUserWork:
+    """A conflicting squash merge after a successful stash loses no user work."""
+
+    def test_conflict_resets_main_tree_and_keeps_user_work_in_stash(self) -> None:
+        """Agent and main branch both edited f.txt while the user staged an
+        edit too: the failed squash merge's ``reset --hard`` leaves a clean
+        main tree, and the user's staged edit survives in ``git stash``."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp) / "repo")
+            agent = ChatSorcarAgent("bh4-stash-ok-conflict")
+            _setup_pending_worktree(repo, agent, "f.txt")
+            branch = agent._wt.branch  # type: ignore[union-attr]
+            (repo / "f.txt").write_text("main change\n")
+            git(repo, "commit", "-q", "-am", "main edits f.txt")
+            head_before = GitWorktreeOps.head_sha(repo)
+            (repo / "f.txt").write_text("main change\nuser staged work\n")
+            git(repo, "add", "f.txt")
+
+            msg = agent.merge()
+
+            assert "git stash pop" in msg, msg
+            assert GitWorktreeOps.head_sha(repo) == head_before
+            assert git(repo, "status", "--porcelain") == ""
+            assert (repo / "f.txt").read_text() == "main change\n"
+            assert "user staged work" in git(repo, "show", "stash@{0}:f.txt")
+            assert GitWorktreeOps.branch_exists(repo, branch)
+            assert agent._wt is not None
 
 
 @posix_only("chmod 000 permission denial")
@@ -123,25 +130,5 @@ class TestStashFailureAbortsMerge:
                     "was not performed"
                 )
                 assert "stash" in msg.lower()
-            finally:
-                unreadable.chmod(0o644)
-
-    def test_merge_conflict_path_does_not_destroy_user_changes(self) -> None:
-        """Agent and user edited the same file: reset --hard after the
-        failed squash merge must never wipe the user's unstashed work."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
-            agent = ChatSorcarAgent("bh4-stash-fail-overlap")
-            _setup_pending_worktree(repo, agent, "f.txt")
-
-            unreadable = _dirty_main_with_unstashable_state(repo)
-            try:
-                msg = agent.merge()
-
-                show = _git("show", ":f.txt", cwd=repo)
-                assert "user staged work" in show.stdout, (
-                    "user's staged change to f.txt was DESTROYED by "
-                    f"the aborted merge; merge() said: {msg}"
-                )
             finally:
                 unreadable.chmod(0o644)

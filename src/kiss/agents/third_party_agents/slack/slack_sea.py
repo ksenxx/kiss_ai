@@ -24,16 +24,19 @@ Usage::
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from operator import itemgetter
 from pathlib import Path
@@ -57,6 +60,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     save_json_config,
     save_refreshed_tokens,
     state_changes,
+    write_private_file,
 )
 from kiss.agents.third_party_agents._device_auth import (
     FOLLOW_ITS_INSTRUCTIONS,
@@ -234,6 +238,27 @@ def _conversation_label(channel: dict[str, Any]) -> str:
     return f"#{channel.get('name', '')}"
 
 
+def _conversation_time(channel: dict[str, Any]) -> float:
+    """Use the latest message's timestamp, else Slack's millisecond update time, if given."""
+    return _slack_ts(channel.get("latest") or {}) or float(channel.get("updated") or 0) / 1000
+
+
+def _channel_event(message: dict[str, Any]) -> bool:
+    """Whether a Slack message describes a join, leave or other change to the conversation."""
+    return str(message.get("subtype", "")).startswith(("channel_", "group_"))
+
+
+def _chat_message(message: dict[str, Any], sender: str, mine: bool) -> dict[str, Any]:
+    """Keep Slack's exact timestamp as the message id as well as its time in seconds."""
+    return {
+        "id": message.get("ts", ""),
+        "time": _slack_ts(message),
+        "sender": sender,
+        "text": message.get("text") or "",
+        "mine": mine,
+    }
+
+
 def _searched_messages(
     client: WebClient, me: str, since: float, limit: int
 ) -> list[dict[str, Any]]:
@@ -341,7 +366,7 @@ def _history_messages(
                 raise
             continue
         for msg in history.get("messages", []):
-            if not str(msg.get("subtype", "")).startswith(("channel_", "group_")):
+            if not _channel_event(msg):
                 found.append((float(msg.get("ts") or 0.0), conversation, msg))
     found.sort(key=itemgetter(0), reverse=True)
     others = [entry for entry in found if entry[2].get("user", "") != me][:limit]
@@ -705,6 +730,68 @@ def _muse_web_client(workspace: str, base_url: str = "") -> WebClient | None:
                 return None
             _clear_token(workspace)
     return MuseWebClient(service, handle.token, base_url=base_url or _api_base())
+
+
+class _SignIn(LoopbackPkceSession):
+    """A browser sign-in and the generation of its workspace's sign-in that it started."""
+
+    generation = ""
+
+
+def _generation_path(workspace: str) -> Path:
+    """Return the file naming the latest change of *workspace*'s stored sign-in.
+
+    It sits beside the workspace's folder, not in it, so its lock file
+    outlives a removal of the workspace (:func:`_remove_workspace`).
+    The removal changes it and deletes it at its end, under that lock:
+    no file is no sign-in's generation either.
+
+    Args:
+        workspace: Workspace identifier (checked as :func:`_token_path` does).
+    """
+    folder = _token_path(workspace).parent
+    return folder.with_name(f"{folder.name}.sign_in")
+
+
+@contextlib.contextmanager
+def _workspace_change(workspace: str, started: str | None = None) -> Iterator[str]:
+    """Serialize one change of *workspace*'s stored sign-in, in any thread or process.
+
+    A browser sign-in that starts, one that is stored, a clear and a
+    removal of the workspace each run whole under the lock of the
+    workspace's generation file and write a new generation into it.  So
+    a sign-in that is past its handoff when a clear, a removal or a
+    newer sign-in comes finds another generation than the one it
+    started and is not stored: it would bring back what the user
+    cleared, or replace the sign-in the user started last.  No request
+    to Slack is made under the lock.
+
+    Args:
+        workspace: Workspace identifier.
+        started: The generation a browser sign-in started at; ``None``
+            for a change that needs no such check.
+
+    Yields:
+        The new generation.
+
+    Raises:
+        RuntimeError: When the generation is no longer *started*.
+    """
+    path = _generation_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with config_file_lock(path):
+        try:
+            current = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            current = ""
+        if started is not None and current != started:
+            raise RuntimeError(
+                "the Slack sign-in was cleared or replaced meanwhile; "
+                "run authenticate_slack again"
+            )
+        generation = secrets.token_hex(8)
+        write_private_file(path, generation)
+        yield generation
 
 
 def _clear_token(workspace: str = "default") -> None:
@@ -1081,6 +1168,117 @@ class SlackChannelBackend(ToolMethodBackend):
             return _history_messages(client, me, since, limit)
         return _searched_messages(client, me, since, limit)
 
+    @contextmanager
+    def _chat_client(self) -> Iterator[tuple[WebClient, str, str]]:
+        """Yield the client, Slack user id and team; report refusals without HTTP details."""
+        client = self._client
+        if client is None:
+            raise RuntimeError("no Slack credential is stored")
+        try:
+            auth = client.auth_test()
+            yield client, auth.get("user_id", ""), auth.get("team", "")
+        except SlackApiError as exc:
+            error = exc.response.get("error") or "request failed"
+            raise RuntimeError(f"Slack said: {error}") from exc
+
+    def chat_conversations(self, limit: int) -> list[dict[str, Any]]:
+        """List the signed-in user's channels, group chats and direct messages.
+
+        Args:
+            limit: Most conversations to return across all pages.
+
+        Returns:
+            Conversation ids, names, kinds, workspace and activity times, newest first.
+
+        Raises:
+            RuntimeError: No credential is stored or Slack refused the listing.
+        """
+        with self._chat_client() as (client, _, team):
+            pages = _pages(
+                client.users_conversations,
+                types="public_channel,private_channel,mpim,im",
+                exclude_archived=True,
+                limit=200,
+            )
+            channels = [ch for page in pages for ch in page.get("channels", [])]
+            channels.sort(key=_conversation_time, reverse=True)
+            names: dict[str, str] = {}
+            rows = []
+            for ch in channels[:limit]:
+                name = _conversation_label(ch)
+                if ch.get("is_im"):
+                    kind = "direct"
+                    name = _user_name(client, ch.get("user", ""), names) or name
+                elif ch.get("is_mpim"):
+                    kind = "group"
+                    name = ch.get("name") or name
+                else:
+                    kind = "channel"
+                rows.append(
+                    {
+                        "id": ch["id"],
+                        "name": name,
+                        "kind": kind,
+                        "where": team,
+                        "time": _conversation_time(ch),
+                    }
+                )
+            return rows
+
+    def chat_messages(self, conversation: str, limit: int) -> list[dict[str, Any]]:
+        """Read the newest messages without marking them read or advancing the poller.
+
+        Args:
+            conversation: Slack conversation id from :meth:`chat_conversations`.
+            limit: Most text messages to return.
+
+        Returns:
+            Messages with sender names and whether the signed-in user wrote them, oldest first.
+
+        Raises:
+            RuntimeError: No credential is stored or Slack refused the history.
+        """
+        with self._chat_client() as (client, me, _):
+            messages: list[dict[str, Any]] = []
+            for page in _pages(
+                partial(_history_page, client), channel=conversation, limit=min(limit, 999)
+            ):
+                messages.extend(
+                    msg
+                    for msg in page.get("messages", [])
+                    if msg.get("text") and not _channel_event(msg)
+                )
+                if len(messages) >= limit:
+                    break
+            names: dict[str, str] = {}
+            rows = []
+            for msg in sorted(messages[:limit], key=_slack_ts):
+                user = msg.get("user", "")
+                sender = _user_name(client, user, names) or msg.get("username", "")
+                rows.append(_chat_message(msg, sender, user == me))
+            return rows
+
+    def chat_send(self, conversation: str, text: str) -> dict[str, Any] | None:
+        """Post one message as the signed-in user, without retrying the write.
+
+        Args:
+            conversation: Slack conversation id from :meth:`chat_conversations`.
+            text: Message to send.
+
+        Returns:
+            The message as in :meth:`chat_messages`, or None if Slack gave no timestamp.
+
+        Raises:
+            RuntimeError: No credential is stored or Slack refused the post.
+        """
+        with self._chat_client() as (client, me, _):
+            sender = _user_name(client, me, {})
+            sent = client.chat_postMessage(channel=conversation, text=text)
+            message = {"ts": sent.get("ts"), "text": text, **(sent.get("message") or {})}
+            if not message.get("ts"):
+                return None
+            return _chat_message(message, sender, True)
+
     def list_channels(
         self, types: str = "public_channel", limit: int = 200, cursor: str = ""
     ) -> str:
@@ -1238,6 +1436,8 @@ class SlackChannelBackend(ToolMethodBackend):
             return json.dumps(
                 {"ok": True, "ts": resp.get("ts", ""), "channel": resp.get("channel", "")}
             )
+        except json.JSONDecodeError as e:
+            return json.dumps({"ok": False, "error": f"blocks is not valid JSON: {e}"})
         except SlackApiError as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -1260,6 +1460,8 @@ class SlackChannelBackend(ToolMethodBackend):
                 kwargs["blocks"] = json.loads(blocks)
             resp = self._client.chat_update(**kwargs)
             return json.dumps({"ok": True, "ts": resp.get("ts", "")})
+        except json.JSONDecodeError as e:
+            return json.dumps({"ok": False, "error": f"blocks is not valid JSON: {e}"})
         except SlackApiError as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -1639,7 +1841,7 @@ class SlackAgent(BaseChannelAgent):
                 )
             provider = PkceProvider(f"{_slack_base()}/oauth/v2/authorize", _token_url())
             try:
-                session = LoopbackPkceSession(
+                session = _SignIn(
                     "slack",
                     provider,
                     client_id,
@@ -1650,7 +1852,9 @@ class SlackAgent(BaseChannelAgent):
                 return json.dumps(
                     {"ok": False, "error": f"Could not start the Slack sign-in: {e}"}
                 )
-            session.register()
+            with _workspace_change(agent.workspace) as generation:
+                session.generation = generation
+                session.register()
             return json.dumps(consent_required("slack", "Slack", session))
 
         def finish_slack_auth() -> str:
@@ -1671,7 +1875,7 @@ class SlackAgent(BaseChannelAgent):
             session, status = ConsentSession.finish("slack")
             if status == "pending":
                 return json.dumps(consent_pending())
-            if not isinstance(session, LoopbackPkceSession):
+            if not isinstance(session, _SignIn):
                 return json.dumps({"ok": False, "error": f"Slack sign-in failed: {status}"})
             # Slack nests the user token under ``authed_user``.
             authed_user = (session.result or {}).get("authed_user") or {}
@@ -1681,7 +1885,7 @@ class SlackAgent(BaseChannelAgent):
                     {"ok": False, "error": "Slack returned no user token for this sign-in."}
                 )
             return _store_grant(
-                agent, grant, session.client_id, session.provider.token_url
+                agent, grant, session.client_id, session.provider.token_url, session.generation
             )
 
         def clear_slack_auth() -> str:
@@ -1691,30 +1895,38 @@ class SlackAgent(BaseChannelAgent):
                 Status message.
             """
             ConsentSession.cancel_active("slack")
-            _clear_token(workspace=agent.workspace)
-            agent._backend._client = None
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
-            if muse_auth_enabled():
-                from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
+            with _workspace_change(agent.workspace):
+                _clear_token(workspace=agent.workspace)
+                agent._backend._client = None
+                if muse_auth_enabled():
+                    from kiss.agents.third_party_agents.muse_auth.client import (
+                        clear_credentials,
+                    )
 
-                clear_credentials(_muse_service(agent.workspace))
+                    clear_credentials(_muse_service(agent.workspace))
             return "Slack authentication cleared."
 
         return [check_slack_auth, authenticate_slack, finish_slack_auth, clear_slack_auth]
 
 
-def _store_grant(agent: SlackAgent, grant: TokenGrant, client_id: str, token_url: str) -> str:
+def _store_grant(
+    agent: SlackAgent, grant: TokenGrant, client_id: str, token_url: str, started: str
+) -> str:
     """Validate a signed-in user token and store it for the agent's workspace.
 
     The token is checked with auth.test before anything is stored, so a
-    rejected sign-in leaves the credential in use untouched.
+    rejected sign-in leaves the credential in use untouched.  The store
+    and the client it publishes run under :func:`_workspace_change`, and
+    only while the generation the sign-in *started* is the current one.
 
     Args:
         agent: The Slack agent whose workspace receives the credential.
         grant: The user token (and refresh token) Slack issued.
         client_id: Public client ID the refresh grant is sent with.
         token_url: Slack's ``oauth.v2.access`` endpoint.
+        started: The generation the browser sign-in started at.
 
     Returns:
         JSON with the team and user on success, else the error.
@@ -1730,29 +1942,33 @@ def _store_grant(agent: SlackAgent, grant: TokenGrant, client_id: str, token_url
         return json.dumps({"ok": False, "error": f"Token validation failed: {e}"})
     info = grant.vault_credential(token_url, client_id)
     workspace = agent.workspace
-    if muse_auth_enabled():
-        from kiss.agents.third_party_agents.muse_auth.client import (
-            clear_credentials,
-            store_credentials,
-        )
+    try:
+        with _workspace_change(workspace, started):
+            if muse_auth_enabled():
+                from kiss.agents.third_party_agents.muse_auth.client import (
+                    clear_credentials,
+                    store_credentials,
+                )
 
-        service = _muse_service(workspace)
-        clear_credentials(service)
-        store_credentials(service, info, [])
-        # Non-secret marker so --list-workspaces can discover a
-        # workspace whose only credential lives in the vault.
-        _token_path(workspace).parent.mkdir(parents=True, exist_ok=True)
-        where = "the Muse vault"
-    else:
-        _save_token(
-            grant.access_token,
-            workspace,
-            refresh_token=grant.refresh_token,
-            expires_at=float(info.get("expires_at", 0.0)),
-            client_id=client_id,
-        )
-        where = str(_token_path(workspace))
-    agent._backend._client = _make_client(workspace, base_url)
+                service = _muse_service(workspace)
+                clear_credentials(service)
+                store_credentials(service, info, [])
+                # Non-secret marker so --list-workspaces can discover a
+                # workspace whose only credential lives in the vault.
+                _token_path(workspace).parent.mkdir(parents=True, exist_ok=True)
+                where = "the Muse vault"
+            else:
+                _save_token(
+                    grant.access_token,
+                    workspace,
+                    refresh_token=grant.refresh_token,
+                    expires_at=float(info.get("expires_at", 0.0)),
+                    client_id=client_id,
+                )
+                where = str(_token_path(workspace))
+            agent._backend._client = _make_client(workspace, base_url)
+    except RuntimeError as e:
+        return json.dumps({"ok": False, "error": str(e)})
     return json.dumps(
         {
             "ok": True,
@@ -1818,13 +2034,18 @@ def _remove_workspace(workspace: str) -> bool:
     vault_file = _workspace_vault_file(workspace)
     found = ws_dir.is_dir() or vault_file.exists()
     others = {entry.name for entry in _slack_dir().glob("*/")} | {"default"}
-    with state_changes(), forgetting_channel_state(_CHANNEL_NAME, workspace, others - {workspace}):
+    with (
+        state_changes(),
+        _workspace_change(workspace),  # a sign-in past its handoff then stores nothing
+        forgetting_channel_state(_CHANNEL_NAME, workspace, others - {workspace}),
+    ):
         if ws_dir.is_dir():
             shutil.rmtree(ws_dir)
         if vault_file.exists():
             from kiss.agents.third_party_agents.muse_auth.client import clear_credentials
 
             clear_credentials(_muse_service(workspace))
+        _generation_path(workspace).unlink(missing_ok=True)  # nothing of the workspace is left
     with use_workspace(workspace):  # the sign-in is the one of the account it was started for
         ConsentSession.cancel_active("slack")
     return found

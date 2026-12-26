@@ -33,6 +33,7 @@ pinned for every public SEA by ``test_bundled_seas.py``):
 from __future__ import annotations
 
 import dataclasses
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -336,22 +337,16 @@ def _parent_with_task_id(task_id: str) -> ChatSorcarAgent:
     return parent
 
 
-def _run_dispatch(
+def _dispatch_into(
+    outcome: dict[str, Any],
     sea_path: str,
     options: RunOptions,
     parent_task_id: str,
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-) -> dict[str, Any]:
-    """Drive :func:`dispatch_result` through the real ``daemon_client.run``.
-
-    The daemon is a local stand-in reached through ``KISS_SORCAR_LOCAL``;
-    the ``run`` command it received is returned.
-    """
-    daemon = RecordingDaemon()
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+) -> None:
+    """Call :func:`dispatch_result` for ``/ask``; leave its result or error in *outcome*."""
     try:
-        result = agent_dispatch.dispatch_result(
+        outcome["result"] = agent_dispatch.dispatch_result(
             name="ask",
             prompt="why did the last step fail?",
             sea_path=sea_path,
@@ -364,8 +359,46 @@ def _run_dispatch(
             options=options,
             settings=sea_commands.sea_settings(Path(sea_path)),
         )
+    except BaseException as exc:  # re-raised on the test thread
+        outcome["error"] = exc
+
+
+def _run_dispatch(
+    sea_path: str,
+    options: RunOptions,
+    parent_task_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> dict[str, Any]:
+    """Drive :func:`dispatch_result` through the real ``daemon_client.run``.
+
+    The daemon is a local stand-in reached through ``KISS_SORCAR_LOCAL``;
+    the ``run`` command it received is returned.  The call runs on a
+    worker joined with a bound: the client waits for the daemon's
+    terminal frames without a deadline of its own, so a client that missed
+    them would otherwise hold the test (and the daemon it waits on) for
+    ever.  Closing the daemon at the bound drops the connection, which ends
+    the client's wait.
+    """
+    daemon = RecordingDaemon()
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+    outcome: dict[str, Any] = {}
+    worker = threading.Thread(
+        target=_dispatch_into,
+        args=(outcome, sea_path, options, parent_task_id, tmp_path),
+        name="ask-dispatch",
+        daemon=True,
+    )
+    worker.start()
+    try:
+        worker.join(120)
     finally:
         daemon.close()
+    worker.join(30)
+    assert not worker.is_alive(), "dispatch_result did not return after the daemon closed"
+    if "error" in outcome:
+        raise outcome["error"]
+    result = outcome["result"]
     assert isinstance(result, daemon_client.TaskResult), result
     assert result.text == "ok"
     (command,) = daemon.run_commands

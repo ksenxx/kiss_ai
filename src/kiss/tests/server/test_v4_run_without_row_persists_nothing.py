@@ -22,14 +22,15 @@ endpoint.  No mocks, patches or test doubles.
 
 from __future__ import annotations
 
-import time
+import threading
 import unittest
+from functools import partial
 from typing import Any
 
 import kiss.agents.sorcar.persistence as persistence
-from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.server.task_runner import build_task_extra_payload
+from kiss.tests.server.conftest import join_run_workers, stop_task
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     CapturePrinter,
@@ -38,7 +39,7 @@ from kiss.tests.server.parallel_agent_harness import (
     finish_response,
     wait_for,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.test_autocommit_wire_toggle import _FakeCredentials
 
 _PROMPT = "v4-1 hello: finish at once"
@@ -54,6 +55,24 @@ def _row(task_id: str) -> tuple[Any, ...]:
     return tuple(row)
 
 
+def _is_task(task: str, frame_locals: dict[str, Any]) -> bool:
+    """Match the ``_add_task`` call of *task*: a *matching* of :class:`Pause`, with ``partial``."""
+    return frame_locals.get("task") == task
+
+
+def _injected(seen: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note the Stop watchdog's join of a task worker after its injection, holding nothing.
+
+    ``_force_stop_thread`` joins the worker with ``timeout=1`` before it
+    injects the ``KeyboardInterrupt`` and with ``timeout=5`` only after:
+    a *matching* of :class:`Pause` on ``Thread.join``, bound with ``partial``.
+    """
+    worker = frame_locals.get("self")
+    if getattr(worker, "name", "").endswith("(_run_task)") and frame_locals.get("timeout") == 5:
+        seen.set()
+    return False
+
+
 class TestRunWithoutRowPersistsNothing(unittest.TestCase):
     """The failed run leaves the earlier rows exactly as they were."""
 
@@ -65,20 +84,15 @@ class TestRunWithoutRowPersistsNothing(unittest.TestCase):
         self.addCleanup(self.credentials.restore)
         self.standin = StandInModelServer(self._respond)
         self.addCleanup(self.standin.stop)
+        self._earlier = set(threading.enumerate())
         self.addCleanup(self._join_workers)
         self.printer = CapturePrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.home.repo)
 
     def _join_workers(self) -> None:
-        with agent_state.STATE_LOCK:
-            threads = [
-                state.task_thread
-                for state in agent_state.agent_states.values()
-                if state.task_thread is not None
-            ]
-        for thread in threads:
-            thread.join(timeout=30)
+        """Join every task worker this test started; fail if one is still alive."""
+        join_run_workers(self._earlier)
 
     def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
         return finish_response("v4-1 done")
@@ -130,6 +144,7 @@ class TestRunWithoutRowPersistsNothing(unittest.TestCase):
         before_a = _row(row_a)
         before_b = _row(row_b)
         events_a = persistence._load_chat_events_by_task_id(row_a)
+        events_b = persistence._load_chat_events_by_task_id(row_b)
         self.assertIn("v4-1 done", str(before_a[1]))
         self.assertEqual(before_a[2], 1)
         self.assertEqual(before_b[1:4], ("fine", 1, "other-model"))
@@ -151,6 +166,7 @@ class TestRunWithoutRowPersistsNothing(unittest.TestCase):
         self.assertEqual(_row(row_a), before_a)
         self.assertEqual(_row(row_b), before_b)
         self.assertEqual(persistence._load_chat_events_by_task_id(row_a), events_a)
+        self.assertEqual(persistence._load_chat_events_by_task_id(row_b), events_b)
         rows = persistence._get_db().execute(
             "SELECT id FROM task_history WHERE task = ?", (_PROMPT,)
         ).fetchall()
@@ -168,9 +184,9 @@ class TestRunWithoutRowPersistsNothing(unittest.TestCase):
         """
         second = "v4-1 second subtask"
         prompt = f"<task>{_PROMPT}</task><task>{second}</task>"
-        with Pause(
-            persistence._add_task.__code__, lambda args: args.get("task") == second,
-        ) as hold:
+        injected = threading.Event()
+        hold = Pause(persistence._add_task.__code__, partial(_is_task, second))
+        with Pauses(hold, Pause(threading.Thread.join.__code__, partial(_injected, injected))):
             self.server._cmd_run(self._run_cmd(prompt=prompt))
             self.assertTrue(hold.paused.wait(30), "the second subtask never reached _add_task")
             persistence._flush_chat_events()
@@ -182,13 +198,14 @@ class TestRunWithoutRowPersistsNothing(unittest.TestCase):
             before_a = _row(row_a)
             events_a = persistence._load_chat_events_by_task_id(row_a)
             self.assertIn("v4-1 done", str(before_a[1]))
-            self.server._stop_task("v4-1-tab")
-            # The real Stop watchdog injects its KeyboardInterrupt one
-            # second after the stop event; the held worker takes it the
-            # moment it is released, still inside ``_add_task``.
-            time.sleep(3)
+            stop_task(self.server, "v4-1-tab")
+            # The real Stop watchdog injects its KeyboardInterrupt into
+            # the held worker, which takes it the moment it is released,
+            # still inside ``_add_task``.
+            self.assertTrue(injected.wait(30), "the Stop watchdog never injected")
+            self.assertFalse(hold.expired, "the allocation hold ended on its own")
             hold.release()
-            self._join_workers()
+        self._join_workers()
         persistence._flush_chat_events()
         stopped = [
             e for e in self._terminal_events("result")

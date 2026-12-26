@@ -23,12 +23,6 @@ The fix filters rows whose ``extra`` JSON contains a ``subagent`` key.
 
 from __future__ import annotations
 
-import json
-import shutil
-import tempfile
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 
 import kiss.agents.sorcar.persistence as th
@@ -38,80 +32,12 @@ from kiss.agents.sorcar.persistence import (
     _load_chat_context,
     _save_task_result,
 )
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
+from kiss.tests.agents.sorcar.local_model_server import finish_body, serve
 
 
-def _finish_body() -> bytes:
-    """Minimal OpenAI tool-call response invoking ``finish``."""
-    return json.dumps({
-        "id": "x",
-        "object": "chat.completion",
-        "model": "gpt-4o-mini",
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": "c",
-                    "type": "function",
-                    "function": {
-                        "name": "finish",
-                        "arguments": json.dumps(
-                            {"success": "true", "summary_in_html": "parent-done"},
-                        ),
-                    },
-                }],
-            },
-            "finish_reason": "tool_calls",
-        }],
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-    }).encode()
-
-
-class _Handler(BaseHTTPRequestHandler):
-    """HTTP handler that always returns a ``finish`` tool-call response."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        cl = int(self.headers.get("Content-Length", 0))
-        if cl:
-            self.rfile.read(cl)
-        body = _finish_body()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
-
-
-def _start_server() -> tuple[ThreadingHTTPServer, str]:
-    """Start a local HTTP server returning ``finish`` for every request."""
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, f"http://127.0.0.1:{srv.server_port}/v1"
-
-
-class TestSubagentRowsExcludedFromChatContext:
+class TestSubagentRowsExcludedFromChatContext(TempDbTestBase):
     """``_load_chat_context`` must filter out sub-agent rows."""
-
-    def setup_method(self) -> None:
-        """Redirect persistence at a fresh temp DB before each test."""
-        self.tmpdir = tempfile.mkdtemp()
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved = (th._DB_PATH, th._KISS_DIR)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        self.srv, self.url = _start_server()
-
-    def teardown_method(self) -> None:
-        """Restore persistence globals and tear down the temp DB / server."""
-        self.srv.shutdown()
-        th._close_thread_db()
-        (th._DB_PATH, th._KISS_DIR) = self._saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _insert_subagent_row(
         self, parent_task_id: str, chat_id: str, task: str, result: str,
@@ -194,10 +120,11 @@ class TestSubagentRowsExcludedFromChatContext:
         the parent's chat and set the same ``_subagent_info`` field the
         production sub-task sets.
         """
-        model_config: dict[str, Any] = {
-            "base_url": self.url, "api_key": "test-key",
-        }
+        with serve([finish_body("parent-done", prompt_tokens=1)]) as (url, _):
+            self._run_parent_and_subagents({"base_url": url, "api_key": "test-key"})
 
+    def _run_parent_and_subagents(self, model_config: dict[str, Any]) -> None:
+        """Run a parent task, then three sub-agents in its chat, and check the context."""
         parent = ChatSorcarAgent("parent")
         parent.run(
             prompt_template="kick off run_parallel",

@@ -11,13 +11,15 @@
 // select stays what the page works with: its options are the entries,
 // its selected option is the entry in use, and a pick sets it and
 // dispatches the `change` a native list would.  The button opens a
-// list over itself: a search box and, under it, an entry for every
+// list under itself: a search box and, under it, an entry for every
 // option.  Typing narrows the entries to those whose text contains
 // what is typed, whatever its case, and the first of them is marked;
 // Up and Down move the mark, Enter picks the marked entry and a press
 // picks the entry pressed.  Escape closes the list and gives the
-// keyboard back to the button; Tab and a press outside close it, and
-// so does a page that hides the drop-down.
+// keyboard back to the button; Tab and a press outside close it, a
+// press in an app's frame or in another window too (the window loses
+// the keyboard then, and no click of it reaches the page), and so
+// does a page that hides the drop-down.
 //
 // An option that is disabled is listed and cannot be picked.  An
 // option with a `data-action` is no entry to search for but something
@@ -29,11 +31,13 @@
 // the list.
 //
 // The list is a fixed box (main.css gives it its width) that this
-// file puts over the button, inside what of the window is in sight:
-// it opens upward, as tall as the room over the button allows, and
+// file hangs under the button, inside what of the window is in sight:
+// it opens downward, as tall as the room under the button allows, and
 // scrolls when it holds more.  On a phone the keyboard that the search
-// box brings up covers the bottom of the window: the list then stands
-// over the keyboard.
+// box brings up covers the bottom of the window: the list then ends
+// over the keyboard.  It keeps the room the page keeps under every
+// drop-down over the window's own lower edge (main.css
+// --dropdown-gap: a phone's home indicator lies there).
 (function () {
   'use strict';
 
@@ -88,7 +92,9 @@
 
     /**
      * The entry of an option: what the option shows, whether it is the
-     * one in use and whether it can be picked.
+     * one in use and whether it can be picked.  `key` names the option
+     * across a repaint (paint): its action and its value, as two
+     * options may show the same text (two projects of one name).
      *
      * @param {HTMLOptionElement} option The option.
      * @returns {HTMLElement} Its entry.
@@ -97,6 +103,7 @@
       const item = make('div', 'search-select-item');
       item.id = list.id + '-' + option.index;
       item.dataset.index = option.index;
+      item.dataset.key = (option.dataset.action || '') + '\n' + option.value;
       item.setAttribute('role', 'option');
       item.setAttribute('aria-selected', String(option.selected));
       if (option.disabled) item.setAttribute('aria-disabled', 'true');
@@ -156,7 +163,7 @@
      */
     function paint(keep) {
       const typed = search.value.trim().toLowerCase();
-      const was = keep && marked ? marked.textContent : null;
+      const was = keep && marked ? marked.dataset.key : null;
       const found = [];
       let matches = 0;
       list.textContent = '';
@@ -173,7 +180,7 @@
         ? undefined
         : found.find(item => item.getAttribute('aria-selected') === 'true');
       mark(
-        pickable().find(item => item.textContent === was) ||
+        pickable().find(item => item.dataset.key === was) ||
           inUse ||
           found[0] ||
           null,
@@ -193,11 +200,14 @@
     }
 
     /**
-     * Put the list over the button, inside what of the window is in
-     * sight (the visual viewport, where the browser has one): its
-     * bottom edge over the button, or over the keyboard that covers
-     * the button; as tall as the room over that edge at most; its left
-     * edge on the button's, or as far left as its width asks.
+     * Hang the list under the button, inside what of the window is in
+     * sight (the visual viewport, where the browser has one): its top
+     * edge under the button; as tall as the room from there down to
+     * the lower edge of what is in sight (a keyboard's top, where one
+     * is up) and to the page's room under a drop-down (--dropdown-gap,
+     * which the page registers as a length: 16px where it is not) at
+     * most; its left edge on the button's, or as far left as its width
+     * asks.
      */
     function place() {
       const box = button.getBoundingClientRect();
@@ -206,13 +216,17 @@
         offsetTop: 0,
         height: window.innerHeight,
       };
-      const edge = Math.min(
-        box.top - GAP,
+      const gap =
+        parseFloat(
+          window.getComputedStyle(popup).getPropertyValue('--dropdown-gap'),
+        ) || 16;
+      const top = box.bottom + GAP;
+      const floor = Math.min(
         view.offsetTop + view.height - MARGIN,
+        window.innerHeight - gap,
       );
-      popup.style.bottom = page.clientHeight - edge + 'px';
-      popup.style.maxHeight =
-        Math.max(0, edge - view.offsetTop - MARGIN) + 'px';
+      popup.style.top = top + 'px';
+      popup.style.maxHeight = Math.max(0, floor - top) + 'px';
       popup.style.left =
         Math.max(
           MARGIN,
@@ -222,7 +236,7 @@
 
     /**
      * What is in sight changed its size (the window, a phone's
-     * keyboard): the list is put over the button again, as tall as
+     * keyboard): the list is hung under the button again, as tall as
      * the room is now, and the marked entry is brought back into it.
      */
     function onSightResize() {
@@ -235,6 +249,7 @@
       popup.hidden = true;
       button.setAttribute('aria-expanded', 'false');
       document.removeEventListener('click', onOutsideClick, true);
+      window.removeEventListener('blur', close);
       sight.removeEventListener('resize', onSightResize);
       sight.removeEventListener('scroll', place);
       if (watch) watch.unobserve(popup);
@@ -252,6 +267,7 @@
       paint(false);
       search.focus();
       document.addEventListener('click', onOutsideClick, true);
+      window.addEventListener('blur', close);
       sight.addEventListener('resize', onSightResize);
       sight.addEventListener('scroll', place);
       if (watch) watch.observe(popup);

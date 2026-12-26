@@ -25,17 +25,23 @@ registry re-key the printer bridge performs mid-run.
 from __future__ import annotations
 
 import threading
-import time
 import unittest
 
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import join_run_workers
 
 
 class _Harness(unittest.TestCase):
     """Shared server harness with captured broadcasts."""
 
     def setUp(self) -> None:
+        # Cleanups run in reverse: a test's own gate cleanup (registered
+        # later) frees a parked run first, then every ``_run_task``
+        # worker started here is joined (a straggler fails the test),
+        # and the registry is cleared last.
+        self.addCleanup(agent_state.agent_states.clear)
+        self.addCleanup(join_run_workers, set(threading.enumerate()))
         self.server = AgentServer()
         self.events: list[dict] = []
         self._evt_lock = threading.Lock()
@@ -45,13 +51,6 @@ class _Harness(unittest.TestCase):
                 self.events.append(ev)
 
         self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        for state in agent_state.snapshot():
-            th = state.task_thread
-            if th is not None:
-                th.join(timeout=2)
-        agent_state.agent_states.clear()
 
     def _events_of(self, ev_type: str) -> list[dict]:
         with self._evt_lock:
@@ -66,7 +65,11 @@ class TestFinallyCleanupSurvivesRekey(_Harness):
         started = threading.Event()
         release = threading.Event()
         runs: list[dict] = []
+        workers: list[threading.Thread] = []
         persisted_ids = iter(["task-101", "task-202"])
+        # A failing step still lets the parked run end before the
+        # harness's cleanup joins it.
+        self.addCleanup(release.set)
 
         def fake_inner(cmd: dict) -> None:
             state = self.server._resolve_run_state(cmd)
@@ -75,6 +78,7 @@ class TestFinallyCleanupSurvivesRekey(_Harness):
             # moment the task_history row id is allocated mid-run.
             agent_state.rekey(state, next(persisted_ids))
             runs.append(cmd)
+            workers.append(threading.current_thread())
             started.set()
             release.wait(timeout=10)
 
@@ -92,12 +96,11 @@ class TestFinallyCleanupSurvivesRekey(_Harness):
         assert state is not None
         assert state.task_id == "task-101", "state must be re-keyed"
 
+        # The end-of-run cleanup runs on the task's own thread: once it
+        # has exited, every field and the idle status are final.
         release.set()
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if state.task_thread is None:
-                break
-            time.sleep(0.05)
+        workers[0].join(timeout=30)
+        assert not workers[0].is_alive(), "the first task's thread never exited"
         assert state.task_thread is None, (
             "BUG: _run_task's finally missed the re-keyed state and "
             "skipped cleanup — task_thread was never cleared"
@@ -125,6 +128,8 @@ class TestFinallyCleanupSurvivesRekey(_Harness):
         )
         assert len(runs) == 2
         release.set()
+        workers[1].join(timeout=30)
+        assert not workers[1].is_alive(), "the second task's thread never exited"
 
 
 class TestRunRefusedDuringMerge(_Harness):
@@ -168,9 +173,11 @@ class TestRunRefusedDuringMerge(_Harness):
             e.get("tabId") == tab_id and e.get("running") is False
             for e in self._events_of("status")
         ), "BUG: an idle tab's refusal must lower its optimistic running state"
-        assert not ran.wait(timeout=0.5), (
+        # The refusal is synchronous: no task thread was installed.
+        assert review.task_thread is None and not ran.is_set(), (
             "BUG: run during a merge must not start a task"
         )
+        assert [s.task_id for s in agent_state.snapshot()] == ["task-review"]
         assert agent_state.get("task-review") is review, (
             "BUG: _cmd_run unregistered the merging tab's state"
         )
@@ -194,15 +201,12 @@ class TestRunRefusedDuringMerge(_Harness):
             })
         finally:
             done.set()
+            worker.join(timeout=5)
         refused = [e for e in self._events_of("error") if e.get("code") == "prompt_refused"]
         assert refused, "the refused follow-up must come back to the composer"
         assert not [e for e in self._events_of("status") if e.get("tabId") == tab_id], (
             "BUG: the refusal marked the live task finished on every surface"
         )
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestFinishedBridgeLeavesServerOwnedActive(unittest.TestCase):

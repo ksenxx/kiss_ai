@@ -19,17 +19,72 @@
 
 'use strict';
 
+const assert = require('assert');
+const {spawnSync} = require('child_process');
 const {runUnderHostileClock} = require('./hostile_clock_suites');
+
+// A child process with every descriptor taken (EMFILE) cannot start a
+// suite: the runner must reject with the suite's name and the error,
+// not crash on the unhandled 'error' of a child that never started.
+// The descriptors are let go right after the spawn, so the rejection
+// can be reported.
+const NO_DESCRIPTORS = `
+  const fs = require('fs');
+  const {runUnderHostileClock} = require(${JSON.stringify(
+    require.resolve('./hostile_clock_suites'),
+  )});
+  const held = [];
+  try {
+    for (;;) held.push(fs.openSync('/dev/null', 'r'));
+  } catch (e) {}
+  const done = runUnderHostileClock(['historyGroups.test.js'], 'probe');
+  for (const fd of held) fs.closeSync(fd);
+  done.then(
+    () => process.exit(0),
+    err => {
+      console.log(String(err.message).split('\\n').slice(0, 2).join(' | '));
+      process.exit(3);
+    },
+  );
+`;
+
+/** The runner reports a suite it could not start as that suite's failure. */
+function testSpawnFailure() {
+  if (process.platform === 'win32') return; // no ulimit
+  const res = spawnSync(
+    '/bin/sh',
+    [
+      '-c',
+      'ulimit -n 64 && exec "$0" -e "$1"',
+      process.execPath,
+      NO_DESCRIPTORS,
+    ],
+    {encoding: 'utf8', timeout: 60 * 1000, killSignal: 'SIGKILL'},
+  );
+  const out = res.stdout + res.stderr;
+  assert.strictEqual(res.status, 3, out);
+  assert.match(out, /historyGroups\.test\.js depends on the host clock/);
+  assert.match(out, /EMFILE/);
+  console.log('ok - a suite that cannot start fails, the runner survives');
+}
+
+testSpawnFailure();
 
 const SUITES = [
   'historyGroups.test.js',
   'historyProjects.test.js',
   'historyProjectsMoreRows.test.js',
   'audit1012_media_mobile_swipe.test.js',
+  'remoteMobileClass.test.js',
+  'tabGroupsTwoRows.test.js',
+  'sidebarChatModeDrawerAndComposer.test.js',
+  'subagentReportNoTabSwitch.test.js',
   'historyTaskLaunchedAgo.test.js',
   'historyTagsChatLaunched.test.js',
   'historyTagsChatLaunchedLine.test.js',
   'launchTabSwitch.test.js',
+  'audit1020_launch_rearm.test.js',
+  'audit1101_W6_browser_pointer_order.test.js',
   'mainJsDaemonReconnectRaces.test.js',
   'historyRefreshSingleFlight.test.js',
   'historyRenameSurvivesRebuild.test.js',
@@ -38,6 +93,7 @@ const SUITES = [
   'historyFavoriteFastPath_sweep1026.test.js',
   'remotePasswordBypass.test.js',
   'subagentPanelElapsed.test.js',
+  'historyTaskActionsRow.test.js',
 ];
 
 runUnderHostileClock(SUITES, 'suitesUnderHostileClock').catch(err => {

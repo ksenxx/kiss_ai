@@ -32,6 +32,7 @@ path that binds a chat to a tab:
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import threading
 import unittest
@@ -39,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from kiss.server.tab_registry import TabRegistry
+from kiss.tests.server.conftest import run_workers
 from kiss.tests.server.test_web_server_tab_mirroring import (
     TabMirroringBase,
     _tab_entry,
@@ -347,19 +349,16 @@ class TestTabRegistryChatUniqueness(unittest.TestCase):
     def test_concurrent_binds_leave_exactly_one_bound_tab(self) -> None:
         """Racing binds of one chat to many tabs must end with ONE."""
         reg = TabRegistry(self.path)
-        start = threading.Barrier(8)
+        start = threading.Barrier(8, timeout=10)
 
         def _bind(i: int) -> None:
             start.wait()
             reg.update_tab(f"race-{i}", chat_id="hot", create=True)
 
-        threads = [
-            threading.Thread(target=_bind, args=(i,)) for i in range(8)
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        errors = run_workers(
+            [functools.partial(_bind, i) for i in range(8)], timeout=30,
+        )
+        self.assertEqual(errors, [])
         bound = self._bound_tabs(reg, "hot")
         self.assertEqual(
             len(bound), 1,

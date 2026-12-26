@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from shlex import quote
 
 import pytest
 
@@ -31,36 +32,46 @@ from kiss.agents.sorcar.useful_tools import UsefulTools
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Git Bash paths of a Windows host")
 
 
+def _work_dir(tmp_path: Path) -> Path:
+    """A work dir whose name holds a space, as a ``C:/Users/First Last`` temp root does."""
+    directory = tmp_path / "work dir"
+    directory.mkdir()
+    return directory
+
+
 def _spellings(directory: Path) -> tuple[str, str]:
     """Return *directory* as a drive path (``C:/x``) and as Git Bash spells it (``/c/x``)."""
     drive = directory.resolve().as_posix()
+    if drive[1:2] != ":":
+        pytest.skip(f"the temp dir {drive} has no drive letter (a UNC path)")
     return drive, f"/{drive[0].lower()}{drive[2:]}"
 
 
 def test_heredoc_guard_resolves_drive_and_git_bash_paths(tmp_path: Path) -> None:
     """An overwrite of an existing file is refused however its path is spelled."""
-    (tmp_path / "notes.md").write_text("old\n")
-    tools = UsefulTools(work_dir=str(tmp_path))
-    drive, git_bash = _spellings(tmp_path)
+    work = _work_dir(tmp_path)
+    (work / "notes.md").write_text("old\n")
+    tools = UsefulTools(work_dir=str(work))
+    drive, git_bash = _spellings(work)
     for command in [
-        f"cat > {drive}/notes.md <<EOF\nnew\nEOF",
-        f"cat > {git_bash}/notes.md <<EOF\nnew\nEOF",
-        f"cd .. && cat > {tmp_path.name}/notes.md <<EOF\nnew\nEOF",
-        f"cd {git_bash} && cat > notes.md <<EOF\nnew\nEOF",
+        f"cat > {quote(drive + '/notes.md')} <<EOF\nnew\nEOF",
+        f"cat > {quote(git_bash + '/notes.md')} <<EOF\nnew\nEOF",
+        f"cd .. && cat > {quote(work.name + '/notes.md')} <<EOF\nnew\nEOF",
+        f"cd {quote(git_bash)} && cat > notes.md <<EOF\nnew\nEOF",
     ]:
         assert tools.Bash(command, "overwrite").startswith("REFUSED"), command
-    assert (tmp_path / "notes.md").read_text() == "old\n"
-    assert not tools.Bash(f"cat > {git_bash}/new.md <<EOF\nnew\nEOF", "create").startswith(
-        "REFUSED"
-    )
-    assert (tmp_path / "new.md").read_text() == "new\n"
+    assert (work / "notes.md").read_text() == "old\n"
+    create = f"cat > {quote(git_bash + '/new.md')} <<EOF\nnew\nEOF"
+    assert not tools.Bash(create, "create").startswith("REFUSED")
+    assert (work / "new.md").read_text() == "new\n"
 
 
 def test_cat_of_a_git_bash_path_counts_as_a_read(tmp_path: Path) -> None:
     """``cat /c/.../a.py`` shows the file, so an Edit of it may follow."""
-    (tmp_path / "a.py").write_text("x = 1\n")
-    tools = UsefulTools(work_dir=str(tmp_path))
-    _, git_bash = _spellings(tmp_path)
-    out = tools.Bash(f"cat {git_bash}/a.py", "view")
+    work = _work_dir(tmp_path)
+    (work / "a.py").write_text("x = 1\n")
+    tools = UsefulTools(work_dir=str(work))
+    _, git_bash = _spellings(work)
+    out = tools.Bash(f"cat {quote(git_bash + '/a.py')}", "view")
     assert out.startswith("x = 1\n"), out  # (then the batching hint of a first short call)
-    assert tools.Edit(str(tmp_path / "a.py"), "x = 1", "x = 2").startswith("Successfully")
+    assert tools.Edit(str(work / "a.py"), "x = 1", "x = 2").startswith("Successfully")

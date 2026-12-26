@@ -17,140 +17,129 @@ chat page should receive two ``notification`` toasts:
 
 These tests drive the real
 :meth:`~kiss.agents.sorcar.sorcar_agent.SorcarAgent._commit_worktree`
-path against on-disk git repositories with a fake printer that
-records every :meth:`broadcast` call.  The LLM call inside the
-commit-message helper is forced through its ``except Exception``
-fallback by patching :class:`~kiss.core.kiss_agent.KISSAgent.run` to
-raise (the same trick used by ``test_autocommit_user_prompt.py``)
-so the tests stay hermetic.
+path against on-disk git repositories with the real web printer, observing
+notification broadcasts without replacing its methods.  The commit-message
+helper runs unmodified too: its model call goes to a loopback Anthropic
+endpoint that either answers a scripted message or refuses every
+connection, which sends the helper through its ``except Exception``
+fallback.
 
 The "generating" notification must arrive BEFORE the commit lands;
 the "committed" notification must arrive AFTER.  Both invariants
-are asserted via subprocess ``git log`` snapshots taken from inside
-the fake broadcast hook.
+are asserted via ``git rev-parse HEAD`` snapshots taken from inside
+the nonholding broadcast-entry observer.
 """
 
 from __future__ import annotations
 
-import subprocess
+import json
+import socket
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps
 from kiss.agents.sorcar.sorcar_agent import auto_commit_changes
+from kiss.core import config as config_module
+from kiss.core.print_to_console import ConsolePrinter
+from kiss.server.web_server import WebPrinter
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 from kiss.tests.conftest import seed_worktree
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        check=True,
-    )
-    return path
-
-
-def _git_config_user(repo: Path) -> None:
-    """Set git user.email/name on *repo* so commits can be created."""
-    subprocess.run(
-        ["git", "-C", str(repo), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(repo), "config", "user.name", "T"],
-        check=True,
-    )
+from kiss.tests.core.models.anthropic_sse_harness import (
+    ScriptedAnthropicServer,
+    text_message_stream,
+)
+from kiss.tests.server.pause import Pause
 
 
 def _head_sha(repo: Path) -> str:
-    """Return HEAD's SHA in *repo* (empty string if no HEAD)."""
-    result = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        capture_output=True, text=True, check=False,
-    )
-    return result.stdout.strip()
+    """Return HEAD's SHA in *repo*."""
+    return git(repo, "rev-parse", "HEAD").strip()
 
 
 def _head_message(repo: Path) -> str:
     """Return HEAD's full commit message in *repo*."""
-    result = subprocess.run(
-        ["git", "-C", str(repo), "log", "-1", "--format=%B", "HEAD"],
-        capture_output=True, text=True, check=True,
-    )
-    return result.stdout.rstrip()
+    return git(repo, "log", "-1", "--format=%B", "HEAD").rstrip()
+
+
+def _route_commit_model(patch: pytest.MonkeyPatch, base_url: str) -> None:
+    """Send the model call of the real commit-message generator to *base_url*.
+
+    An Anthropic key makes the generator's fast model Anthropic's, whose
+    client reads its endpoint from ``ANTHROPIC_BASE_URL``.
+
+    Args:
+        patch: The patcher that restores the key and the variable.
+        base_url: The root URL of the endpoint to call.
+    """
+    patch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "sk-test")
+    patch.setenv("ANTHROPIC_BASE_URL", base_url)
 
 
 class _LLMUnavailable:
-    """Force the LLM call inside ``generate_commit_message_from_diff``
-    through its ``except Exception`` fallback so tests don't need a
-    real model.
+    """Run the real commit-message generator against a model endpoint that is down.
 
-    Patches :class:`kiss.core.kiss_agent.KISSAgent` to a class whose
-    ``run`` raises.  Reverts on exit.
+    The endpoint is a loopback port that is bound but never listens, so
+    every connection is refused: the real ``KISSAgent.run`` raises and
+    ``generate_commit_message_from_diff`` returns its fallback subject.
+    The port and the routing are released on exit.
     """
 
     def __enter__(self) -> _LLMUnavailable:
-        import kiss.core.kiss_agent as kiss_agent_mod
-
-        self._orig = kiss_agent_mod.KISSAgent
-
-        class _RaisingAgent:
-            def __init__(self, *_a: Any, **_kw: Any) -> None:
-                pass
-
-            def run(self, *_a: Any, **_kw: Any) -> str:
-                raise RuntimeError("no LLM in test")
-
-        kiss_agent_mod.KISSAgent = _RaisingAgent  # type: ignore[misc, assignment]
+        """Hold the refusing port and route the generator to it."""
+        self._held = socket.socket()
+        self._held.bind(("127.0.0.1", 0))
+        self._patch = pytest.MonkeyPatch()
+        _route_commit_model(self._patch, f"http://127.0.0.1:{self._held.getsockname()[1]}")
         return self
 
-    def __exit__(self, *_exc: Any) -> None:
-        import kiss.core.kiss_agent as kiss_agent_mod
+    def __exit__(self, *_exc: object) -> None:
+        """Restore the routing and free the port."""
+        self._patch.undo()
+        self._held.close()
 
-        kiss_agent_mod.KISSAgent = self._orig  # type: ignore[misc]
 
+@contextmanager
+def _commit_model_replying(text: str) -> Iterator[ScriptedAnthropicServer]:
+    """Serve the real commit-message generator from a loopback Anthropic endpoint.
 
-class _RecordingPrinter:
-    """Minimal printer stub that records every ``broadcast`` event.
+    Args:
+        text: The commit message the endpoint answers every request with.
 
-    The chat page consumes ``broadcast`` events over the daemon's
-    WebSocket; for tests we only need a ``broadcast`` method
-    that captures the event payload alongside the HEAD SHA observed
-    at broadcast time (so we can prove ordering relative to the
-    commit).
+    Yields:
+        The server, whose ``requests`` hold what the generator sent.
     """
-
-    def __init__(self, repo: Path) -> None:
-        self._repo = repo
-        self.events: list[dict[str, Any]] = []
-        self.head_at_event: list[str] = []
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        self.events.append(event)
-        self.head_at_event.append(_head_sha(self._repo))
+    with (
+        ScriptedAnthropicServer(text_message_stream(text)) as server,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        _route_commit_model(patch, server.base_url)
+        yield server
 
 
-def _notification_events(printer: _RecordingPrinter) -> list[tuple[dict[str, Any], str]]:
-    """Return ``[(event, head_sha_at_event), ...]`` only for ``type=notification`` events."""
-    return [
-        (ev, head)
-        for ev, head in zip(printer.events, printer.head_at_event, strict=True)
-        if ev.get("type") == "notification"
-    ]
+@contextmanager
+def _notification_events(
+    agent: ChatSorcarAgent, repo: Path,
+) -> Iterator[list[tuple[dict[str, Any], str]]]:
+    """Observe the real printer, scoped to this agent, without replacing its methods."""
+    printer = WebPrinter()
+    agent.printer = printer
+    events: list[tuple[dict[str, Any], str]] = []
+
+    def observe(frame: dict[str, Any]) -> bool:
+        if frame["self"] is printer:
+            event = frame["event"]
+            if event.get("type") == "notification":
+                events.append((dict(event), _head_sha(repo)))
+        return False
+
+    with Pause(WebPrinter.broadcast.__code__, observe):
+        yield events
 
 
 def _setup_worktree_agent(tmp: Path, branch_slug: str) -> tuple[
@@ -161,12 +150,11 @@ def _setup_worktree_agent(tmp: Path, branch_slug: str) -> tuple[
     Returns ``(agent, repo, wt_dir)``.  The agent's ``_wt`` is
     populated so ``_commit_worktree`` can run end-to-end.
     """
-    repo = _make_repo(tmp / "repo")
+    repo = make_repo(tmp / "repo")
     branch = f"kiss/wt-test-{branch_slug}"
     slug = branch.replace("/", "_")
     wt_dir = repo / ".kiss-worktrees" / slug
     assert GitWorktreeOps.create(repo, branch, wt_dir)
-    _git_config_user(wt_dir)
 
     agent = ChatSorcarAgent("test")
     seed_worktree(agent, GitWorktree(
@@ -188,7 +176,7 @@ class TestAutoCommitChangesNotifyFn:
     def test_generating_fires_before_commit_and_committed_after(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            repo = _make_repo(tmp / "repo")
+            repo = make_repo(tmp / "repo")
             head_before = _head_sha(repo)
             (repo / "f.txt").write_text("hi\n")
 
@@ -197,13 +185,12 @@ class TestAutoCommitChangesNotifyFn:
             def notify(stage: str, subject: str) -> None:
                 calls.append((stage, subject, _head_sha(repo)))
 
-            with _LLMUnavailable():
-                created = auto_commit_changes(
-                    repo,
-                    user_prompt="add f.txt",
-                    message_fn=lambda d, p, r: "feat: add f.txt\n\ndetails",
-                    notify_fn=notify,
-                )
+            created = auto_commit_changes(
+                repo,
+                user_prompt="add f.txt",
+                message_fn=lambda d, p, r: "feat: add f.txt\n\ndetails",
+                notify_fn=notify,
+            )
 
             assert created is True
             assert [c[0] for c in calls] == ["generating", "committed"]
@@ -221,7 +208,7 @@ class TestAutoCommitChangesNotifyFn:
         """
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            repo = _make_repo(tmp / "repo")
+            repo = make_repo(tmp / "repo")
             head_before = _head_sha(repo)
 
             calls: list[tuple[str, str]] = []
@@ -237,13 +224,12 @@ class TestAutoCommitChangesNotifyFn:
                 msg_fn_called.append(True)
                 return "feat: noop"
 
-            with _LLMUnavailable():
-                created = auto_commit_changes(
-                    repo,
-                    user_prompt=None,
-                    message_fn=message_fn,
-                    notify_fn=notify,
-                )
+            created = auto_commit_changes(
+                repo,
+                user_prompt=None,
+                message_fn=message_fn,
+                notify_fn=notify,
+            )
 
             assert created is False
             assert calls == []
@@ -255,15 +241,14 @@ class TestAutoCommitChangesNotifyFn:
         — the commit must still happen."""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            repo = _make_repo(tmp / "repo")
+            repo = make_repo(tmp / "repo")
             (repo / "f.txt").write_text("hello\n")
 
-            with _LLMUnavailable():
-                created = auto_commit_changes(
-                    repo,
-                    user_prompt=None,
-                    message_fn=lambda d, p, r: "feat: hello",
-                )
+            created = auto_commit_changes(
+                repo,
+                user_prompt=None,
+                message_fn=lambda d, p, r: "feat: hello",
+            )
 
             assert created is True
             assert _head_message(repo) == "feat: hello"
@@ -272,19 +257,18 @@ class TestAutoCommitChangesNotifyFn:
         """A buggy UI hook must not block or rollback the commit."""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            repo = _make_repo(tmp / "repo")
+            repo = make_repo(tmp / "repo")
             (repo / "f.txt").write_text("hi\n")
 
             def notify(_stage: str, _subject: str) -> None:
                 raise RuntimeError("buggy UI hook")
 
-            with _LLMUnavailable():
-                created = auto_commit_changes(
-                    repo,
-                    user_prompt=None,
-                    message_fn=lambda d, p, r: "feat: ok",
-                    notify_fn=notify,
-                )
+            created = auto_commit_changes(
+                repo,
+                user_prompt=None,
+                message_fn=lambda d, p, r: "feat: ok",
+                notify_fn=notify,
+            )
 
             assert created is True
             assert _head_message(repo) == "feat: ok"
@@ -294,7 +278,7 @@ class TestAutoCommitChangesNotifyFn:
         multi-line commit message — not the body."""
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            repo = _make_repo(tmp / "repo")
+            repo = make_repo(tmp / "repo")
             (repo / "f.txt").write_text("hi\n")
 
             calls: list[tuple[str, str]] = []
@@ -303,13 +287,12 @@ class TestAutoCommitChangesNotifyFn:
                 calls.append((stage, subject))
 
             message = "\n\nfeat: real subject\n\nbody line 1\nbody line 2\n"
-            with _LLMUnavailable():
-                created = auto_commit_changes(
-                    repo,
-                    user_prompt=None,
-                    message_fn=lambda d, p, r: message,
-                    notify_fn=notify,
-                )
+            created = auto_commit_changes(
+                repo,
+                user_prompt=None,
+                message_fn=lambda d, p, r: message,
+                notify_fn=notify,
+            )
 
             assert created is True
             committed = [s for stage, s in calls if stage == "committed"]
@@ -323,7 +306,7 @@ class TestAutoCommitChangesNotifyFn:
         """
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
-            repo = _make_repo(tmp / "repo")
+            repo = make_repo(tmp / "repo")
 
             invocations: list[str] = []
 
@@ -333,12 +316,11 @@ class TestAutoCommitChangesNotifyFn:
                 invocations.append("called")
                 return "feat: should not happen"
 
-            with _LLMUnavailable():
-                created = auto_commit_changes(
-                    repo,
-                    user_prompt=None,
-                    message_fn=message_fn,
-                )
+            created = auto_commit_changes(
+                repo,
+                user_prompt=None,
+                message_fn=message_fn,
+            )
 
             assert created is False
             assert invocations == []
@@ -353,20 +335,26 @@ class TestWorktreeCommitBroadcasts:
     def test_worktree_emits_generating_then_committed_with_tab_id(
         self,
     ) -> None:
+        """The two toasts frame the commit and the second carries the model's subject.
+
+        The real generator asks its model once, about this worktree's
+        diff, and the subject the model answers is both the first line of
+        the commit and the text of the "Committed" toast.
+        """
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             agent, repo, wt_dir = _setup_worktree_agent(tmp, "notif-happy")
             head_before = _head_sha(wt_dir)
             (wt_dir / "new.txt").write_text("hello world\n")
 
-            printer = _RecordingPrinter(wt_dir)
-            agent.printer = printer  # type: ignore[assignment]
-
-            with _LLMUnavailable():
+            with (
+                _notification_events(agent, wt_dir) as notifs,
+                _commit_model_replying("feat: greet the world\n\n- add new.txt") as model,
+            ):
                 assert agent._commit_worktree(agent.worktrees[0]) is True
-
-            notifs = _notification_events(printer)
             assert len(notifs) == 2
+            assert len(model.requests) == 1
+            assert "new.txt" in json.dumps(model.requests[0]["messages"])
 
             gen_ev, gen_head = notifs[0]
             committed_ev, committed_head = notifs[1]
@@ -381,33 +369,15 @@ class TestWorktreeCommitBroadcasts:
             assert gen_ev["message"] == "Generating commit message"
             assert gen_head == head_before
             assert gen_ev.get("sticky") is True
-            assert "sticky" not in committed_ev or not committed_ev["sticky"]
+            assert "sticky" not in committed_ev
             assert committed_ev["message"].startswith("Committed ")
+            assert "new.txt" in git(wt_dir, "ls-files").split()
             head_after = _head_sha(wt_dir)
             assert committed_head == head_after
             assert head_after != head_before
             subject = _head_message(wt_dir).splitlines()[0].strip()
+            assert subject == "feat: greet the world"
             assert committed_ev["message"] == f"Committed {subject}"
-
-    def test_worktree_no_commit_emits_no_notifications(self) -> None:
-        """Bug 1 (gpt-5.5 review): worktree path must NOT emit the
-        misleading "Generating commit message" toast when there are no
-        staged changes to commit.  Otherwise the chat page shows a toast
-        that never resolves to a "Committed" message.
-        """
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            agent, _repo, wt_dir = _setup_worktree_agent(tmp, "notif-empty")
-            head_before = _head_sha(wt_dir)
-
-            printer = _RecordingPrinter(wt_dir)
-            agent.printer = printer  # type: ignore[assignment]
-
-            with _LLMUnavailable():
-                assert agent._commit_worktree(agent.worktrees[0]) is False
-
-            assert _notification_events(printer) == []
-            assert _head_sha(wt_dir) == head_before
 
     def test_worktree_no_printer_does_not_crash(self) -> None:
         """When no printer is attached (e.g. ``--no-printer`` CLI
@@ -434,10 +404,7 @@ class TestWorktreeCommitBroadcasts:
             agent, _repo, wt_dir = _setup_worktree_agent(tmp, "notif-nobcast")
             (wt_dir / "new.txt").write_text("hi\n")
 
-            class _NoBroadcast:
-                pass
-
-            agent.printer = _NoBroadcast()  # type: ignore[assignment]
+            agent.printer = ConsolePrinter()
 
             with _LLMUnavailable():
                 assert agent._commit_worktree(agent.worktrees[0]) is True
@@ -455,13 +422,8 @@ class TestWorktreeCommitBroadcasts:
             agent, _repo, wt_dir = _setup_worktree_agent(tmp, "notif-sameid")
             (wt_dir / "new.txt").write_text("hi\n")
 
-            printer = _RecordingPrinter(wt_dir)
-            agent.printer = printer  # type: ignore[assignment]
-
-            with _LLMUnavailable():
+            with _notification_events(agent, wt_dir) as notifs, _LLMUnavailable():
                 assert agent._commit_worktree(agent.worktrees[0]) is True
-
-            notifs = _notification_events(printer)
             assert len(notifs) == 2
             assert notifs[0][0]["id"] == notifs[1][0]["id"]
             assert notifs[0][0]["message"] == "Generating commit message"
@@ -471,31 +433,34 @@ class TestWorktreeCommitBroadcasts:
         """Bug 1 (gpt-5.5 review) — worktree integration check: when
         nothing is staged the worktree path must NOT invoke the
         LLM-backed commit-message generator (it costs tokens for
-        nothing) and must NOT broadcast the "Generating commit
-        message" toast.
+        nothing), must NOT broadcast the "Generating commit message"
+        toast (it would never resolve to a "Committed" one) and must
+        leave HEAD alone.  A dirty worktree is the positive control:
+        the observer sees entry to the unmodified production function there.
         """
         import kiss.agents.sorcar.sorcar_agent as sa
 
-        original = sa._generate_commit_message
-        calls: list[tuple[Path, str | None]] = []
-
-        def spy(commit_dir: Path, user_prompt: str | None, **_: object) -> str:
-            calls.append((commit_dir, user_prompt))
-            return original(commit_dir, user_prompt)
+        calls: list[Path] = []
 
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             agent, _repo, wt_dir = _setup_worktree_agent(tmp, "notif-llmskip")
+            head_before = _head_sha(wt_dir)
 
-            printer = _RecordingPrinter(wt_dir)
-            agent.printer = printer  # type: ignore[assignment]
+            with _notification_events(agent, wt_dir) as notifs:
+                assert agent._commit_worktree(agent.worktrees[0]) is False
+            assert notifs == []
 
-            sa._generate_commit_message = spy  # type: ignore[assignment]
-            try:
-                with _LLMUnavailable():
-                    assert agent._commit_worktree(agent.worktrees[0]) is False
-            finally:
-                sa._generate_commit_message = original  # type: ignore[assignment]
+            def observe(frame: dict[str, Any]) -> bool:
+                if frame.get("bill_to") is agent and frame["commit_dir"] == wt_dir:
+                    calls.append(frame["commit_dir"])
+                return False
 
-            assert calls == []
-            assert _notification_events(printer) == []
+            with Pause(sa._generate_commit_message.__code__, observe), _LLMUnavailable():
+                assert agent._commit_worktree(agent.worktrees[0]) is False
+                assert calls == []
+                assert _head_sha(wt_dir) == head_before
+
+                (wt_dir / "new.txt").write_text("hi\n")
+                assert agent._commit_worktree(agent.worktrees[0]) is True
+            assert calls == [wt_dir]

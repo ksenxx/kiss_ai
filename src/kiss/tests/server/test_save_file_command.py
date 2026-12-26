@@ -21,70 +21,80 @@ import concurrent.futures
 import json
 import os
 import stat
-from collections.abc import Coroutine
+import threading
+from functools import partial
+from pathlib import Path
 from types import CodeType
 from typing import Any
 
 import pytest
 from websockets.asyncio.client import connect
 
+from kiss.core.locked import locked_call
 from kiss.server import web_server
+from kiss.server.fs_actions import MUTATION_LOCK
 from kiss.server.sorcar import API, validate_command
 from kiss.server.web_server import _file_version
 from kiss.tests.conftest import is_root, posix_only
 from kiss.tests.server.conftest import no_verify_ssl
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses, noted
 from kiss.tests.server.test_content_tab_file_links import (
     _PY_SOURCE,
+    _authed,
+    _recv_type,
     _ServerHarness,
+    _ws_request,
+    _ws_requests,
     harness,  # noqa: F401  (module fixture used by param name)
 )
 
 
-async def _ws_request(
-    harness: _ServerHarness, payloads: list[dict], reply_type: str,
-) -> list[dict]:
-    """Authenticate over wss://, send every payload on ONE connection,
-    return the *reply_type* replies in order (one per payload)."""
-    async with connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
-        while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-            if msg.get("type") == "auth_ok":
-                break
-        replies: list[dict] = []
-        for payload in payloads:
-            await ws.send(json.dumps(payload))
-            while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-                if msg.get("type") == reply_type:
-                    replies.append(msg)
-                    break
-        return replies
-
-
-def _run_list(
-    harness: _ServerHarness, coro: Coroutine[Any, Any, list[dict]],
-) -> list[dict]:
-    """Run *coro* on the harness loop and return its list result."""
-    return asyncio.run_coroutine_threadsafe(coro, harness.loop).result(60)
-
-
-async def _first_reply(
-    harness: _ServerHarness, payload: dict, reply_type: str,
-) -> dict:
-    return (await _ws_request(harness, [payload], reply_type))[0]
+def _noted_mutation_lock(reached: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note a call of ``locked_call`` on the Explorer's lock: a *matching* of :class:`Pause`."""
+    if frame_locals["lock"] is MUTATION_LOCK:
+        reached.set()
+    return False
 
 
 def _save(harness: _ServerHarness, payload: dict) -> dict:
     payload = {"type": "saveFile", **payload}
-    return harness.run(_first_reply(harness, payload, "fileSaved"))
+    return harness.run(_ws_request(harness, payload, "fileSaved"))
 
 
 def _open(harness: _ServerHarness, path: str) -> dict:
     return harness.run(
-        _first_reply(harness, {"type": "openFile", "path": path}, "fileContent"),
+        _ws_request(harness, {"type": "openFile", "path": path}),
     )
+
+
+def assert_racing_saves_have_one_winner(
+    harness: _ServerHarness, target: Path, bodies: list[str],
+) -> None:
+    """Save every one of *bodies* to *target* at once, all with the stamp it was opened at.
+
+    Exactly one save wins: the file holds its body and its stamp, and
+    every other reply is a conflict.
+    """
+    opened = _open(harness, str(target))
+
+    async def _one(i: int) -> dict:
+        return await _ws_request(harness, {
+            "type": "saveFile", "path": str(target), "content": bodies[i],
+            "version": opened["version"], "token": f"w-{i}",
+        }, "fileSaved")
+
+    async def _all() -> list[dict]:
+        return list(await asyncio.gather(*(_one(i) for i in range(len(bodies)))))
+
+    replies = harness.run(_all())
+    winners = [r for r in replies if r["ok"]]
+    losers = [r for r in replies if not r["ok"]]
+    assert len(winners) == 1, replies
+    assert len(losers) == len(bodies) - 1
+    assert all(r.get("conflict") is True for r in losers), losers
+    winner_idx = int(winners[0]["token"].split("-")[1])
+    assert target.read_text() == bodies[winner_idx]
+    assert winners[0]["version"] == _file_version(target.read_bytes())
 
 
 def _reply_after_fifo_swap(
@@ -99,7 +109,7 @@ def _reply_after_fifo_swap(
     target = payload["path"]
     with Pause(held_at, lambda frame_locals: True) as pause:
         pending = asyncio.run_coroutine_threadsafe(
-            _first_reply(harness, payload, reply_type), harness.loop,
+            _ws_request(harness, payload, reply_type), harness.loop,
         )
         try:
             assert pause.paused.wait(10)
@@ -182,35 +192,7 @@ class TestSaveFile:
         assert "conflict" not in forced
         assert target.read_text() == "my edits\n"
 
-    def test_same_size_rewrite_with_new_mtime_is_a_conflict(
-        self, harness,
-    ) -> None:
-        """A rewrite that keeps the size still moves the mtime, and the
-        stamp catches it."""
-        target = harness.work_dir / "same_size.txt"
-        target.write_text("aaaa\n")
-        opened = _open(harness, str(target))
-        target.write_text("bbbb\n")
-        os.utime(target, ns=(target.stat().st_mtime_ns + 5_000_000,) * 2)
-        reply = _save(harness, {
-            "path": str(target), "content": "cccc\n",
-            "version": opened["version"],
-        })
-        assert reply["ok"] is False and reply["conflict"] is True
-        assert target.read_text() == "bbbb\n"
-
-    def test_matching_version_saves(self, harness) -> None:
-        """Only a DIFFERENT stamp is a conflict: an untouched file saves
-        with the stamp it was opened with."""
-        target = harness.work_dir / "calm.txt"
-        target.write_text("a\n")
-        opened = _open(harness, str(target))
-        reply = _save(harness, {
-            "path": str(target), "content": "b\n",
-            "version": opened["version"],
-        })
-        assert reply["ok"] is True
-        assert target.read_text() == "b\n"
+    # A same-size rewrite that keeps the mtime: test_audit1101_v2_same_tick_saves.py.
 
     def test_without_version_no_conflict_check(self, harness) -> None:
         target = harness.work_dir / "unchecked.txt"
@@ -295,23 +277,14 @@ class TestSaveFile:
 
         async def _probe() -> list[dict]:
             async with connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
-                await ws.send(json.dumps({"type": "auth", "password": ""}))
-                while True:
-                    msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-                    if msg.get("type") == "auth_ok":
-                        break
+                await _authed(ws)
                 await ws.send(json.dumps(
                     {"type": "saveFile", "path": "", "content": "ignored"},
                 ))
                 await ws.send(json.dumps(
                     {"type": "saveFile", "path": str(target), "content": "w\n"},
                 ))
-                got: list[dict] = []
-                while True:
-                    msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-                    if msg.get("type") == "fileSaved":
-                        got.append(msg)
-                        return got
+                return [await _recv_type(ws, "fileSaved")]
 
         got = harness.run(_probe())
         assert len(got) == 1
@@ -398,7 +371,7 @@ class TestSaveFile:
         save is refused with a reply instead of raising without one."""
         target = harness.work_dir / "surrogate.txt"
         target.write_text("safe\n")
-        replies = _run_list(harness, _ws_request(
+        replies = harness.run(_ws_requests(
             harness,
             [
                 {"type": "saveFile", "path": str(target), "content": "\ud800"},
@@ -419,35 +392,9 @@ class TestSaveFile:
         conflict, and the file holds exactly the winner's text."""
         target = harness.work_dir / "race.txt"
         target.write_text("start\n")
-        opened = _open(harness, str(target))
-        n = 16
-
-        async def _one(i: int) -> dict:
-            body = f"writer-{i}\n" + ("x" * 1_500_000)
-            return (await _ws_request(
-                harness,
-                [{
-                    "type": "saveFile",
-                    "path": str(target),
-                    "content": body,
-                    "version": opened["version"],
-                    "token": f"w-{i}",
-                }],
-                "fileSaved",
-            ))[0]
-
-        async def _all() -> list[dict]:
-            return list(await asyncio.gather(*(_one(i) for i in range(n))))
-
-        replies = _run_list(harness, _all())
-        winners = [r for r in replies if r["ok"]]
-        losers = [r for r in replies if not r["ok"]]
-        assert len(winners) == 1, replies
-        assert len(losers) == n - 1
-        assert all(r["conflict"] is True for r in losers)
-        winner_idx = int(winners[0]["token"].split("-")[1])
-        assert target.read_text().startswith(f"writer-{winner_idx}\n")
-        assert winners[0]["version"] == _file_version(target.read_bytes())
+        assert_racing_saves_have_one_winner(
+            harness, target, [f"writer-{i}\n" + ("x" * 1_500_000) for i in range(16)],
+        )
 
     def test_wrong_string_version_is_a_conflict(self, harness) -> None:
         """Any stamp that is not the file's current one is refused —
@@ -545,24 +492,41 @@ class TestSaveFile:
                 },
                 "share_done",
             )
-        with Pause(
+        pause = Pause(
             web_server.atomic_write_text.__code__,
             lambda frame_locals: frame_locals["target"] == target,
-        ) as pause:
+        )
+        # The other writer's last step before it takes the lock the save holds.
+        reached = threading.Event()
+        at_lock = (
+            Pause(locked_call.__code__, partial(_noted_mutation_lock, reached))
+            if writer == "rename"
+            else Pause(web_server._share_page_filename.__code__, partial(noted, reached))
+        )
+        with Pauses(pause, at_lock):
             saving = asyncio.run_coroutine_threadsafe(
-                _first_reply(harness, save, "fileSaved"),
+                _ws_request(harness, save, "fileSaved"),
                 harness.loop,
             )
-            assert pause.paused.wait(10)
-            writing = asyncio.run_coroutine_threadsafe(
-                _first_reply(harness, other, reply_type),
-                harness.loop,
-            )
-            done, _ = concurrent.futures.wait([writing], timeout=0.5)
-            assert not done, f"the {writer} ran inside the save"
-            pause.release()
-            assert saving.result(10)["ok"] is True
-            assert writing.result(10).get("ok") is True
+            writing = None
+            try:
+                assert pause.paused.wait(10)
+                reached.clear()  # only the other writer's call counts
+                writing = asyncio.run_coroutine_threadsafe(
+                    _ws_request(harness, other, reply_type),
+                    harness.loop,
+                )
+                assert reached.wait(10), f"the {writer} never got to the lock"
+                done, _ = concurrent.futures.wait([writing], timeout=0.5)
+                assert not done, f"the {writer} ran inside the save"
+                pause.release()
+                assert saving.result(10)["ok"] is True
+                assert writing.result(10).get("ok") is True
+            finally:
+                pause.release()
+                for pending in (saving, writing):
+                    if pending is not None:
+                        pending.cancel()  # a no-op once it finished
         assert "<p>replacement</p>" in target.read_text()
         assert replacement.exists() == (writer == "share")
         # The other order: the old text saved after the other writer is a conflict.
@@ -577,7 +541,7 @@ def _new_prompt_file(harness: _ServerHarness, folder: object, name: str, token: 
         "type": "fsAction", "action": "newFile", "path": str(folder), "name": name,
         "workDir": str(folder), "tabId": "chat-1", "token": token,
     }
-    return harness.run(_first_reply(harness, payload, "fsResult"))
+    return harness.run(_ws_request(harness, payload, "fsResult"))
 
 
 class TestSavePromptCommands:

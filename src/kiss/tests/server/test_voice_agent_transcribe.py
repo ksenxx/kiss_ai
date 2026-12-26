@@ -21,18 +21,15 @@ Real audio, real speech models, real GPT calls — no mocks:
   engine and calls :func:`transcribe_pcm` directly, asserting the
   returned text and detected language for English and French
   speech, that questions are transcribed rather than answered, and
-  that empty audio and a failing API degrade to empty results without
-  raising.
+  that empty audio degrades to an empty result without raising (a
+  failing API: ``test_voice_verbatim_transcribe``).
 
 """
 
 from __future__ import annotations
 
 import json
-import math
 import os
-import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -49,10 +46,10 @@ from kiss.server.speech import (
     transcribe_pcm,
     trim_trailing_silence,
 )
+from kiss.tests.conftest import source_pinned_env
+from kiss.tests.server.test_voice_dual_check import _tone_pcm
+from kiss.tests.server.voice_tts import HAVE_MAC_TTS, _say_wav
 
-PROJECT_ROOT = Path(__file__).resolve().parents[4]
-
-HAVE_MAC_TTS = bool(shutil.which("say")) and bool(shutil.which("afconvert"))
 HAVE_OPENAI_KEY = bool(os.environ.get("OPENAI_API_KEY"))
 
 
@@ -61,48 +58,16 @@ def _has_mac_voice(voice: str) -> bool:
     if not HAVE_MAC_TTS:
         return False
     listing = subprocess.run(
-        ["say", "-v", "?"], capture_output=True, text=True, check=True
+        ["say", "-v", "?"],
+        capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL, timeout=60,
     ).stdout
     return any(line.split()[:1] == [voice] for line in listing.splitlines())
 
 
-def _tts_wav(directory: Path, name: str, text: str, voice: str | None = None) -> Path:
-    """Synthesize *text* into a 16kHz mono 16-bit WAV via macOS TTS."""
-    aiff = directory / f"{name}.aiff"
-    wav = directory / f"{name}.wav"
-    cmd = ["say", text, "-o", str(aiff)]
-    if voice is not None:
-        cmd[1:1] = ["-v", voice]
-    subprocess.run(cmd, check=True)
-    subprocess.run(
-        ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1",
-         str(aiff), str(wav)],
-        check=True,
-    )
-    return wav
-
-
-def _wav_pcm(wav: Path) -> bytes:
-    """Return the raw PCM frames of a 16kHz mono 16-bit WAV file."""
-    with wave.open(str(wav), "rb") as wf:
-        return wf.readframes(wf.getnframes())
-
-
 def _tts_pcm(directory: Path, name: str, text: str, voice: str | None = None) -> bytes:
     """Synthesize *text* and return its raw 16kHz mono s16le PCM."""
-    return _wav_pcm(_tts_wav(directory, name, text, voice))
-
-
-def _sine_pcm(seconds: float, frequency: float = 440.0) -> bytes:
-    """Return loud synthetic sine-wave PCM (16kHz mono s16le)."""
-    frames = int(SAMPLE_RATE * seconds)
-    return b"".join(
-        struct.pack(
-            "<h",
-            int(20000 * math.sin(2 * math.pi * frequency * i / SAMPLE_RATE)),
-        )
-        for i in range(frames)
-    )
+    with wave.open(str(_say_wav(directory, name, text, voice)), "rb") as wf:
+        return wf.readframes(wf.getnframes())
 
 
 class TestParseTranscriptionReply(unittest.TestCase):
@@ -186,9 +151,13 @@ class TestParseTranscriptionReply(unittest.TestCase):
         script = (
             "from kiss.server.speech import parse_transcription_reply\n"
             "reply = '```' + ' ' * 8000 + 'x'\n"
-            "assert parse_transcription_reply(reply) == (reply, None)\n"
+            "if parse_transcription_reply(reply) != (reply, None):\n"
+            "    raise SystemExit('the unclosed fence was not parsed as plain text')\n"
         )
-        subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+        subprocess.run(
+            [sys.executable, "-c", script],
+            check=True, stdin=subprocess.DEVNULL, timeout=60, env=source_pinned_env(),
+        )
 
     def test_strict_json(self) -> None:
         text, language = parse_transcription_reply(
@@ -299,11 +268,11 @@ class TestTrimTrailingSilence(unittest.TestCase):
         )
 
     def test_loud_audio_is_unchanged(self) -> None:
-        pcm = _sine_pcm(1.0)
+        pcm = _tone_pcm(1.0, 20000)
         self.assertEqual(trim_trailing_silence(pcm), pcm)
 
     def test_trailing_silence_is_trimmed(self) -> None:
-        speech = _sine_pcm(1.0)
+        speech = _tone_pcm(1.0, 20000)
         padded = speech + b"\x00\x00" * (2 * SAMPLE_RATE)
         trimmed = trim_trailing_silence(padded)
         self.assertEqual(trimmed[: len(speech)], speech)
@@ -312,7 +281,7 @@ class TestTrimTrailingSilence(unittest.TestCase):
         self.assertLess(len(trimmed), len(padded))
 
     def test_leading_silence_is_preserved(self) -> None:
-        pcm = b"\x00\x00" * SAMPLE_RATE + _sine_pcm(0.5)
+        pcm = b"\x00\x00" * SAMPLE_RATE + _tone_pcm(0.5, 20000)
         self.assertEqual(trim_trailing_silence(pcm), pcm)
 
 
@@ -373,39 +342,6 @@ class TestTranscribeAgentDegraded(unittest.TestCase):
     def test_empty_pcm_skips_the_agent(self) -> None:
         self.assertEqual(
             transcribe_pcm(b""), {"text": "", "language": None}
-        )
-
-    def test_api_failure_returns_empty_result(self) -> None:
-        script = (
-            "import json, math, struct\n"
-            "from kiss.server.speech import ("
-            "SAMPLE_RATE, transcribe_pcm)\n"
-            "pcm = b''.join(struct.pack('<h', int(20000 * math.sin("
-            "2 * math.pi * 440 * i / SAMPLE_RATE)))"
-            " for i in range(SAMPLE_RATE))\n"
-            "print(json.dumps(transcribe_pcm(pcm)))\n"
-        )
-        env = dict(os.environ)
-        env["OPENAI_API_KEY"] = "sk-invalid-not-a-real-key"
-        env["KISS_VOICE_AUDIO_TIMEOUT"] = "20"
-        # This run's interpreter on this run's sources.  ``uv run python``
-        # synced the environment first, and in a task's worktree, which
-        # shares the main checkout's, it built a second one on whatever
-        # Python uv found, until the worktree's ``.venv`` became a file
-        # uv refuses (``GitWorktreeOps.block_own_environment``).
-        env["PYTHONPATH"] = os.pathsep.join(sys.path)
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            env=env,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(
-            json.loads(proc.stdout.strip().splitlines()[-1]),
-            {"text": "", "language": None},
         )
 
 

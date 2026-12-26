@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelRunner,
@@ -52,14 +53,14 @@ from kiss.agents.third_party_agents.phone.phone_sea import (
 from kiss.agents.third_party_agents.phone.phone_sea import _config as _phone_config
 from kiss.agents.third_party_agents.tlon.tlon_sea import TlonAgent, TlonChannelBackend, TlonSea
 from kiss.agents.third_party_agents.tlon.tlon_sea import _config as _tlon_config
-from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, wait_until
+from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
 from kiss.tests.agents.third_party_agents.recording_http import (
     EyreHandler,
     PhoneApiHandler,
     RecordingServer,
     recording_server,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import CallSeen, Pause
 
 
 class _PhoneHandler(PhoneApiHandler):
@@ -243,7 +244,7 @@ class _GuardedEyre(EyreHandler):
 
     def _eyre(self) -> bool:
         if self.path == "/~/login":
-            accepted = self.server.requests[-1]["body"] == f"password={self.code}"  # type: ignore[attr-defined]
+            accepted = self.recorded["body"] == f"password={self.code}"
             self.send_response(204 if accepted else 403)
             if accepted:
                 self.send_header("Set-Cookie", "urbauth-~sampel-palnet=0v1.token; Path=/")
@@ -267,9 +268,15 @@ def _logins(server: RecordingServer) -> int:
     return sum(r["path"] == "/~/login" for r in server.requests)
 
 
-def _logged_in(server: RecordingServer) -> bool:
-    """Whether a log-in has reached *server*."""
-    return _logins(server) > 0
+def _answers_a_login(frame_locals: dict[str, Any]) -> bool:
+    """Match the handler that is about to answer a login: a *matching* of :class:`Pause`."""
+    return bool(frame_locals["self"].path == "/~/login")
+
+
+def _log_in(base_url: str, statuses: list[int]) -> None:
+    """Thread body: log in to the ship at *base_url* with its code and keep the status."""
+    login = requests.post(f"{base_url}/~/login", data={"password": _CODE}, timeout=60)
+    statuses.append(login.status_code)
 
 
 def _stored_ship() -> str:
@@ -293,10 +300,36 @@ def _set_up(backend: TlonChannelBackend, cfg: dict[str, str], _locals: dict[str,
     return False
 
 
-def _poke_after(start: threading.Barrier, backend: TlonChannelBackend) -> None:
-    """Wait at *start* with the other threads, then send one poke."""
+def _answer(tool: Any, kwargs: dict[str, str], answers: list[dict[str, Any]]) -> None:
+    """Call *tool* with *kwargs* and keep its decoded JSON answer."""
+    answers.append(json.loads(tool(**kwargs)))
+
+
+def _poke_after(
+    start: threading.Barrier, backend: TlonChannelBackend, answers: list[dict[str, Any]]
+) -> None:
+    """Wait at *start* with the other threads, then send one poke and keep its answer."""
     start.wait(timeout=60)
-    backend.poke("channels", "channel-action", "{}")
+    answers.append(json.loads(backend.poke("channels", "channel-action", "{}")))
+
+
+def _run_together(threads: list[threading.Thread], start: threading.Barrier) -> None:
+    """Start *threads*, which meet at *start*, and wait a minute in all for them to end.
+
+    When one cannot be started the barrier is aborted: the threads
+    already waiting at it end at once instead of waiting it out.
+    """
+    try:
+        for thread in threads:
+            thread.start()
+    except BaseException:
+        start.abort()
+        raise
+    finally:
+        deadline = time.monotonic() + 60
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 class TestTlonSession:
@@ -308,6 +341,26 @@ class TestTlonSession:
             self.server = server
             self.cfg = {"ship_url": server.base_url, "code": _CODE, "ship": "~sampel-palnet"}
             yield
+
+    def test_a_login_is_judged_by_its_own_request(self) -> None:
+        """The ship answers a login from the request that carried it, whatever arrives meanwhile.
+
+        The stand-in read the newest recorded request instead: a scry
+        that arrived between a login's recording and its answer had the
+        right code refused.
+        """
+        statuses: list[int] = []
+        login = threading.Thread(target=_log_in, args=(self.server.base_url, statuses))
+        with Pause(_GuardedEyre._eyre.__code__, _answers_a_login) as answering:
+            login.start()
+            try:
+                assert answering.paused.wait(30)
+                scry = requests.get(f"{self.server.base_url}/~/scry/groups", timeout=30)
+            finally:
+                answering.release()
+                login.join(30)
+        assert scry.status_code == 403 and self.server.requests[-1]["method"] == "GET"
+        assert statuses == [204]
 
     def test_tools_of_a_stored_ship_log_in_before_their_first_request(self) -> None:
         """The tools built from the stored settings work, and building them asks the ship nothing.
@@ -368,22 +421,31 @@ class TestTlonSession:
         between the two, so the one that pointed the backend last won,
         whichever was stored last.  The first setup is held where it
         points the backend (the test holds the backend's lock): the
-        second one stores nothing until the first is through.
+        second one, seen asking for the lock of the setups, has stored
+        nothing by then and stores nothing until the first is through.
         """
         agent = TlonAgent()
         setup = auth_tools(agent)["authenticate_tlon"]
+        setup_lock = agent._setup_lock
         with recording_server(_OtherShip) as other:
             other_cfg = {"ship_url": other.base_url, "code": _OtherShip.code, "ship": "zod"}
-            first = threading.Thread(target=setup, kwargs=self.cfg)
-            second = threading.Thread(target=setup, kwargs=other_cfg)
-            with agent._backend._lock:
-                first.start()
-                assert _stored_within(self.server.base_url, 60)
-                second.start()
-                assert wait_until(partial(_logged_in, other), timeout=60)
-                overtaken = _stored_within(other.base_url, 0.5)
-            first.join(timeout=60)
-            second.join(timeout=60)
+            answers: list[dict[str, Any]] = []
+            first = threading.Thread(target=_answer, args=(setup, self.cfg, answers))
+            second = threading.Thread(target=_answer, args=(setup, other_cfg, answers))
+            try:
+                with agent._backend._lock:
+                    first.start()
+                    assert _stored_within(self.server.base_url, 60)
+                    with CallSeen(setup.__code__, type(setup_lock).__enter__, setup_lock) as asking:
+                        second.start()
+                        assert asking.seen.wait(60), "the second setup never asked for the lock"
+                    overtaken = _stored_ship() != self.server.base_url
+            finally:
+                for thread in (first, second):
+                    if thread.ident is not None:
+                        thread.join(timeout=60)
+            assert not first.is_alive() and not second.is_alive()
+            assert [answer["ok"] for answer in answers] == [True, True], answers
             assert not overtaken
             assert agent._backend._ship_url == _stored_ship() == other.base_url
 
@@ -430,13 +492,14 @@ class TestTlonSession:
                 if connect_first:
                     assert backend.connect() is True
                 start = threading.Barrier(8)
+                answers: list[dict[str, Any]] = []
                 threads = [
-                    threading.Thread(target=_poke_after, args=(start, backend)) for _ in range(8)
+                    threading.Thread(target=_poke_after, args=(start, backend, answers))
+                    for _ in range(8)
                 ]
-                for thread in threads:
-                    thread.start()
-                for thread in threads:
-                    thread.join(timeout=60)
+                _run_together(threads, start)
+                assert not any(thread.is_alive() for thread in threads)
+                assert answers == [{"ok": True}] * 8
                 pokes = _channel_requests(self.server)
                 assert len({r["path"] for r in pokes}) == 1
                 assert sorted(json.loads(r["body"])[0]["id"] for r in pokes) == list(range(1, 9))
@@ -517,7 +580,9 @@ def test_phone_reply_stays_pending_until_the_device_accepts_it(isolated_kiss_hom
         }
 
 
-def test_phone_refused_device_is_no_sign_in_and_no_data(isolated_kiss_home: Path) -> None:
+def test_phone_refused_device_is_no_sign_in_and_no_data(
+    isolated_kiss_home: Path, refusing_port: int
+) -> None:
     """A device that answers an error is not signed in to, and the agent keeps the one it has."""
     with recording_server(_PhoneHandler) as first:
         agent = PhoneControlAgent()
@@ -536,8 +601,8 @@ def test_phone_refused_device_is_no_sign_in_and_no_data(isolated_kiss_home: Path
             for read in (backend.get_device_info, backend.get_call_log):
                 assert json.loads(read()) == {"ok": False, "error": "Phone API error: HTTP 503"}
             assert backend.poll_messages("", "7") == ([], "7")
-        # The same device, gone: nothing listens on its port any more.
-        assert json.loads(tools["authenticate_phone"]("127.0.0.1", port)) == refused
+        # A device that is gone: nothing listens on its port (one no other test can take).
+        assert json.loads(tools["authenticate_phone"]("127.0.0.1", refusing_port)) == refused
 
         # A device that answers and cannot be saved (its lock file cannot be opened).
         lock = config_lock_path(_phone_config.path)

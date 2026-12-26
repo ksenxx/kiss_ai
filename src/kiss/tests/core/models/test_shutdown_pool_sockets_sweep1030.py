@@ -38,14 +38,11 @@ class _KeepAlive(BaseHTTPRequestHandler):
         pass
 
 
-class _DaemonServer(ThreadingHTTPServer):
-    daemon_threads = True
-
-
 def test_a_plain_pools_kept_alive_socket_is_shut_down() -> None:
     """The pooled connection is shut down, so the next request needs a new one."""
     ports: list[int] = []
-    server = _DaemonServer(("127.0.0.1", 0), type("_Handler", (_KeepAlive,), {"ports": ports}))
+    handler = type("_Handler", (_KeepAlive,), {"ports": ports})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     url = f"http://127.0.0.1:{server.server_port}/"

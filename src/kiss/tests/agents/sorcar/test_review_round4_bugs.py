@@ -13,24 +13,16 @@ assert the FIXED behavior; running them on the pre-fix source raises
 
 from __future__ import annotations
 
-from collections.abc import Generator
+import sys
+import threading
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar import persistence
-from kiss.tests.persistence_helpers import close_db
-
-
-@pytest.fixture
-def temp_db(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> Generator[Path]:
-    db_path = tmp_path / "history.db"
-    monkeypatch.setattr(persistence, "_DB_PATH", db_path)
-    close_db()
-    yield db_path
-    close_db()
+from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.tests.conftest import wait_for
 
 
 def test_add_task_accepts_flat_parent_task_id_shape(temp_db: Path) -> None:  # noqa: ARG001
@@ -86,18 +78,51 @@ def test_resolve_task_id_returns_real_id_on_valid_match(temp_db: Path) -> None: 
     assert resolved == real_id
 
 
-def test_chat_sorcar_agent_has_per_instance_task_id_lock() -> None:
-    import threading
-
-    from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-
-    agent = ChatSorcarAgent(name="t")
-    assert hasattr(agent, "_task_id_lock"), (
-        "ChatSorcarAgent must expose ``_task_id_lock`` per r4-sorcar-H3"
-    )
-    assert isinstance(agent._task_id_lock, type(threading.RLock())), (
-        "``_task_id_lock`` must be a re-entrant ``threading.RLock``"
-    )
+def _hold_lock(agent: ChatSorcarAgent, held: threading.Event, release: threading.Event) -> None:
+    """Hold *agent*'s task-id lock until *release* is set (at most 30 s)."""
     with agent._task_id_lock:
-        with agent._task_id_lock:
-            pass
+        held.set()
+        release.wait(30)
+
+
+def _read_last_task_id(agent: ChatSorcarAgent, out: list[str]) -> None:
+    """Append *agent*'s ``last_task_id`` to *out*."""
+    out.append(agent.last_task_id)
+
+
+def _waits_on(thread: threading.Thread, lock: object) -> bool:
+    """Return whether *thread* is inside ``locked_call`` acquiring *lock*."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    return (
+        frame is not None
+        and frame.f_code.co_name == "locked_call"
+        and frame.f_locals.get("lock") is lock
+    )
+
+
+def test_chat_sorcar_agent_has_per_instance_task_id_lock() -> None:
+    """One agent's held task-id lock blocks only that agent's ``last_task_id`` readers."""
+    first, second = ChatSorcarAgent(name="a"), ChatSorcarAgent(name="b")
+    with first._task_id_lock:
+        assert first.last_task_id == ""  # re-entrant for the holding thread
+    held, release = threading.Event(), threading.Event()
+    holder = threading.Thread(target=_hold_lock, args=(first, held, release), daemon=True)
+    holder.start()
+    reads: list[str] = []
+    try:
+        assert held.wait(10)
+        other = threading.Thread(target=_read_last_task_id, args=(second, reads), daemon=True)
+        other.start()
+        other.join(10)
+        assert reads == [""], "the second agent's reader waited on the first agent's lock"
+        blocked = threading.Thread(target=_read_last_task_id, args=(first, reads), daemon=True)
+        blocked.start()
+        assert wait_for(partial(_waits_on, blocked, first._task_id_lock), 10), (
+            "the first agent's reader never waited on its held lock"
+        )
+        assert reads == [""], "the first agent's reader ignored its held lock"
+    finally:
+        release.set()
+        holder.join(10)
+    blocked.join(10)
+    assert reads == ["", ""]

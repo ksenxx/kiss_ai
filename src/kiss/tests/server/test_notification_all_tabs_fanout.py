@@ -39,10 +39,9 @@ from typing import Any
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
-from kiss.tests.agents.sorcar.test_notification_all_tabs_fanout import (  # noqa: F401
-    _LLMUnavailable,
-    _make_repo,
+from kiss.tests.agents.sorcar.test_notification_all_tabs_fanout import (
     _setup_worktree_agent,
+    commit_without_llm,
 )
 
 
@@ -91,8 +90,7 @@ class TestAutoCommitToastReachesAllTabs:
             printer.subscribe_tab("4242", "tab-viewer-a")
             printer.subscribe_tab("4242", "tab-viewer-b")
 
-            with _LLMUnavailable():
-                assert agent._commit_worktree(agent.worktrees[0]) is True
+            assert commit_without_llm(agent) is True
 
             notifs = printer.of_type("notification")
             expected_tabs = {"tab-owner", "tab-viewer-a", "tab-viewer-b"}
@@ -122,8 +120,7 @@ class TestAutoCommitToastReachesAllTabs:
             agent._tab_id = "tab-owner"
             agent._last_task_id = "4343"
 
-            with _LLMUnavailable():
-                assert agent._commit_worktree(agent.worktrees[0]) is True
+            assert commit_without_llm(agent) is True
 
             notifs = printer.of_type("notification")
             assert len(notifs) == 2
@@ -142,8 +139,7 @@ class TestAutoCommitToastReachesAllTabs:
             agent._last_task_id = "4444"
             printer.subscribe_tab("4444", "tab-viewer")
 
-            with _LLMUnavailable():
-                assert agent._commit_worktree(agent.worktrees[0]) is True
+            assert commit_without_llm(agent) is True
 
             notifs = printer.of_type("notification")
             assert len(notifs) == 2
@@ -347,8 +343,7 @@ class TestTransientBroadcastNearTeardown:
             agent._tab_id = "tab-launch"
             agent._last_task_id = "6161"
 
-            with _LLMUnavailable():
-                assert agent._commit_worktree(agent.worktrees[0]) is True
+            assert commit_without_llm(agent) is True
 
             notifs = printer.of_type("notification")
             expected = {"tab-launch", "tab-viewer"}

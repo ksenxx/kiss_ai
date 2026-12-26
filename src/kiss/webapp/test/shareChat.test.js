@@ -33,7 +33,12 @@ const {
 } = require('./simplify2_harness');
 
 const {makeRunner} = require('./ui_antipattern_harness');
-const {click, shareWithTasks, makeSharePage} = require('./share_helpers');
+const {
+  click,
+  shareWithTasks,
+  makeSharePage,
+  runSmallTask,
+} = require('./share_helpers');
 const {trackWindow, closeWindows} = require('./workdir_helpers');
 
 const {test: runTest, report} = makeRunner();
@@ -57,52 +62,22 @@ function makePage(opts) {
 // the real limit with a 57-MiB panel (about two seconds, 350 MB).
 const SHARE_LIMIT = 56 * 1024 * 1024;
 
-/**
- * Drive one small task through the page so #task-panel and #output
- * hold real panels, then return the tab id.  Every event carries
- * *taskId* so the page adopts it as the on-screen task's id —
- * exactly what the daemon's taskId-stamped stream does.
- */
-function runSmallTask(wv, chatId, taskId) {
-  const win = wv.win;
-  const TAB = readyTabId(wv.posted);
-  const now = Date.now();
-  // The daemon's order: the prompt echo, then the 'clear' that opens
-  // the transcript with the task panel, then the live stream.
-  send(win, {type: 'setTaskText', text: 'list the files', tabId: TAB});
-  send(win, {type: 'clear', chat_id: chatId, tabId: TAB});
-  send(win, {type: 'status', running: true, tabId: TAB, startTs: now});
-  send(win, {
-    type: 'tool_call',
-    name: 'Bash',
-    command: 'ls -la',
-    description: 'List files',
-    tabId: TAB,
-    taskId: taskId,
-    ts: now,
-  });
-  send(win, {
-    type: 'tool_result',
-    content: 'file-one.txt\nfile-two.txt',
-    tool_name: 'Bash',
-    tabId: TAB,
-    taskId: taskId,
-    ts: now,
-  });
-  return TAB;
-}
-
 async function run() {
-  await test('share button sits immediately right of the mic button', () => {
+  await test('share button is the item right after the mic button', () => {
     const {win} = makePage();
     const voiceBtn = win.document.getElementById('voice-btn');
     const shareBtn = win.document.getElementById('share-btn');
     assert.ok(voiceBtn, 'mic button must exist');
     assert.ok(shareBtn, 'share button must exist');
+    // It opens the next group of the menu: only the group's separator
+    // stands between the two.
+    const items = Array.from(
+      win.document.querySelectorAll('#more-menu > .more-menu-item'),
+    );
     assert.strictEqual(
-      voiceBtn.nextElementSibling,
+      items[items.indexOf(voiceBtn) + 1],
       shareBtn,
-      'share button must be the element right after the mic button',
+      'share button must be the item right after the mic button',
     );
     assert.strictEqual(
       shareBtn.closest('#input-footer'),
@@ -615,6 +590,22 @@ async function run() {
         exported()[0].html.includes('PERSISTED_SINCE'),
         'with the tasks the retry was answered',
       );
+      // The retry's page is written; an answer to the click given up
+      // on that comes only now (P261-1) would write the older page
+      // over it.
+      send(win, {
+        type: 'share_done',
+        tabId: TAB,
+        token: exported()[0].token,
+        ok: true,
+        path: '/w/reports/retried.html',
+      });
+      send(win, answer(givenUp, {tasks: [old]}));
+      assert.strictEqual(
+        exported().length,
+        1,
+        'BUG - the late answer of the export given up on overwrote the retry',
+      );
     });
   }
 
@@ -1017,13 +1008,10 @@ async function run() {
       task: 'replayed task',
       task_id: 'task-hl2',
       chat_id: 'chat-hl',
-      // The code sits in the prompt: a replay folds that panel and
-      // defers its highlighting (a Thoughts panel is never folded).
+      // The code is a tool call's command: a replay folds that panel
+      // and defers its highlighting (a Thoughts panel is never folded).
       events: [
-        {
-          type: 'prompt',
-          text: 'show some code\n```js\nconst answer = 42;\n```',
-        },
+        {type: 'tool_call', name: 'Bash', command: 'echo "$HOME"'},
         {type: 'result', text: 'done', success: true},
       ],
     });
@@ -1043,8 +1031,9 @@ async function run() {
         task_id: 'task-hl1',
         events: [
           {
-            type: 'prompt',
-            text: 'more code\n```py\nopen("src/kiss/core/agent.py")\n```',
+            type: 'tool_call',
+            name: 'Bash',
+            command: 'cat src/kiss/core/agent.py',
           },
           {type: 'result', text: 'done', success: true},
         ],

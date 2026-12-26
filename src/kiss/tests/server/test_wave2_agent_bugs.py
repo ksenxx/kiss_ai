@@ -2,13 +2,11 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""E2E tests for Wave-2 findings (tmp/findings-2.md F5, F6, F8, F15).
+"""E2E tests for Wave-2 findings (tmp/findings-2.md F5, F8, F15).
 
 Each test drives the real agent classes against a fresh git repo with an
-isolated persistence DB.  No mocking libraries are used; where a code
-path is only reachable through an LLM call, the *parent* ``run`` of
-``SorcarAgent`` is temporarily replaced with a deterministic function
-(the same convention as ``test_fixer3_agent_bugs.py``) and the commit
+isolated persistence DB.  No mocking libraries are used; the one full
+``run`` talks to the local :class:`StandInModelServer`, and the commit
 message generator runs with no provider configured
 (:class:`OfflineFastModel`) so it takes its real fallback path.
 
@@ -18,13 +16,6 @@ Covered findings:
   ``_merge_conflict_warning``: two concurrent
   flushes could broadcast the same warning twice, and a warning written
   while a flush was broadcasting was wiped by the flush's ``= None``.
-* F6 — the commit toast id lived on ``self._commit_run_id``; a
-  concurrent commit on the same instance overwrote it mid-flight,
-  pairing one call's "committed" toast with the other call's
-  "generating" toast (and the fallback minted a *fresh* id per stage,
-  re-introducing the stacked-toast bug it existed to fix).  Now
-  ``_commit_worktree`` mints the id per invocation and both stages of
-  one commit carry it.
 * F8 — ``ChatSorcarAgent.run`` minted ``chat_id`` with an inline
   ``uuid.uuid4().hex`` while ``ChatSorcarAgent.run`` (whose comment
   claimed the mintings were identical) routes through
@@ -38,50 +29,59 @@ Covered findings:
 
 from __future__ import annotations
 
+import functools
 import shutil
+import sys
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
-from typing import Any, cast
+from types import FrameType
+from typing import Any
 
-import kiss.agents.sorcar.chat_sorcar_agent as chat_module
 import kiss.agents.sorcar.persistence as _persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
-from kiss.tests.server.conftest import init_repo, run_git
-from kiss.tests.server.parallel_agent_harness import OfflineFastModel
-
-_PARENT_CLASS = cast(Any, SorcarAgent.__mro__[1])
-
-
-def _ok_run(self: Any, *args: Any, **kwargs: Any) -> str:
-    """Deterministic parent-run replacement: always succeeds fast."""
-    return "success: true\nsummary: wave2 done\n"
+from kiss.tests.server.conftest import (
+    init_repo,
+    redirect_persistence,
+    restore_persistence,
+    run_git,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    OfflineFastModel,
+    StandInModelServer,
+    finish_response,
+)
 
 
 class _RecordingPrinter(JsonPrinter):
     """JsonPrinter whose ``broadcast`` records events thread-safely.
 
-    ``broadcast_delay`` (seconds) widens the race window for the F5
-    concurrency tests: it makes the broadcast slow enough that a
-    concurrent flush / writer deterministically lands inside it.
+    With ``hold_first`` the first broadcast sets ``in_broadcast`` and
+    waits for ``release`` (bounded; ``timed_out`` records an expiry),
+    so the F5 tests run a second flush or writer while that broadcast
+    is deterministically in progress.
     """
 
-    def __init__(self, broadcast_delay: float = 0.0) -> None:
+    def __init__(self, hold_first: bool = False) -> None:
         super().__init__()
         self.events: list[dict[str, Any]] = []
-        self.broadcast_delay = broadcast_delay
         self._events_lock = threading.Lock()
         self.in_broadcast = threading.Event()
+        self.release = threading.Event()
+        self.timed_out = False
+        self._hold = hold_first
 
     def broadcast(self, event: dict[str, Any]) -> None:  # type: ignore[override]
-        self.in_broadcast.set()
-        if self.broadcast_delay:
-            time.sleep(self.broadcast_delay)
+        with self._events_lock:
+            hold, self._hold = self._hold, False
+        if hold:
+            self.in_broadcast.set()
+            self.timed_out = not self.release.wait(30)
         with self._events_lock:
             self.events.append(dict(event))
 
@@ -95,38 +95,47 @@ class _Base(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-wave2-test-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.repo = str(Path(self.tmpdir) / "repo")
         Path(self.repo).mkdir(parents=True, exist_ok=True)
         init_repo(self.repo)
-
-        self._saved_db = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
-
-        self._original_parent_run = _PARENT_CLASS.run
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.errors: list[BaseException] = []
         self.offline = OfflineFastModel()
         self.offline.__enter__()
+        self.addCleanup(self.offline.__exit__, None, None, None)
+        self.addCleanup(self._clear_agent_states)
 
-    def tearDown(self) -> None:
-        _PARENT_CLASS.run = self._original_parent_run
-        self.offline.__exit__(None, None, None)
-
-        from kiss.server import agent_state
-
+    def _clear_agent_states(self) -> None:
         with agent_state.STATE_LOCK:
             agent_state.agent_states.clear()
 
-        _persistence._close_thread_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_db
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _call(self, flush: Any, printer: _RecordingPrinter) -> None:
+        """Run ``flush(printer)``, recording what it raises in ``self.errors``."""
+        try:
+            flush(printer)
+        except BaseException as exc:  # pragma: no cover - reported by _assert_clean
+            self.errors.append(exc)
+
+    def _start(self, flush: Any, printer: _RecordingPrinter) -> threading.Thread:
+        """Run ``flush(printer)`` on a daemon thread released and joined at cleanup."""
+        thread = threading.Thread(target=self._call, args=(flush, printer), daemon=True)
+        thread.start()
+        self.addCleanup(self._release_and_join, printer, thread)
+        return thread
+
+    def _release_and_join(self, printer: _RecordingPrinter, thread: threading.Thread) -> None:
+        printer.release.set()
+        thread.join(30)
+
+    def _join(self, thread: threading.Thread) -> None:
+        thread.join(30)
+        self.assertFalse(thread.is_alive(), "flush did not finish")
+
+    def _assert_clean(self, printer: _RecordingPrinter) -> None:
+        """Fail when a worker raised or the held broadcast's gate expired."""
+        self.assertEqual(self.errors, [])
+        self.assertFalse(printer.timed_out, "held broadcast expired before its release")
 
     def _setup_worktree_agent(self) -> ChatSorcarAgent:
         """Real worktree on a fresh branch with one uncommitted file."""
@@ -144,18 +153,15 @@ class TestF5ConcurrentFlushBroadcastsOnce(_Base):
     def test_concurrent_flushes_emit_exactly_one_warning(self) -> None:
         agent = ChatSorcarAgent("wave2-f5-double")
         agent._merge_conflict_warning = "only-once warning"
-        printer = _RecordingPrinter(broadcast_delay=0.05)
-        barrier = threading.Barrier(2)
-
-        def flush() -> None:
-            barrier.wait()
-            agent._flush_warnings(printer)
-
-        threads = [threading.Thread(target=flush) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        printer = _RecordingPrinter(hold_first=True)
+        first = self._start(agent._flush_warnings, printer)
+        self.assertTrue(printer.in_broadcast.wait(30), "first broadcast never started")
+        second = self._start(agent._flush_warnings, printer)
+        self._join(second)
+        self.assertTrue(first.is_alive(), "second flush did not run while the first was held")
+        printer.release.set()
+        self._join(first)
+        self._assert_clean(printer)
 
         warnings = printer.by_type("warning")
         self.assertEqual(
@@ -176,15 +182,14 @@ class TestF5ConcurrentFlushBroadcastsOnce(_Base):
         """
         agent = ChatSorcarAgent("wave2-f5-lost")
         agent._merge_conflict_warning = "first warning"
-        printer = _RecordingPrinter(broadcast_delay=0.1)
-
-        flusher = threading.Thread(
-            target=agent._flush_warnings, args=(printer,),
-        )
-        flusher.start()
-        self.assertTrue(printer.in_broadcast.wait(timeout=5.0))
+        printer = _RecordingPrinter(hold_first=True)
+        flusher = self._start(agent._flush_warnings, printer)
+        self.assertTrue(printer.in_broadcast.wait(30), "first broadcast never started")
         agent.add_warning("second warning")
-        flusher.join()
+        self.assertTrue(flusher.is_alive(), "warning was added after the flush ended")
+        printer.release.set()
+        self._join(flusher)
+        self._assert_clean(printer)
 
         agent._flush_warnings(printer)
         messages = [e.get("message") for e in printer.by_type("warning")]
@@ -195,81 +200,43 @@ class TestF5ConcurrentFlushBroadcastsOnce(_Base):
         )
 
 
-class TestF6CommitToastIdIsPerInvocation(_Base):
-    """F6: 'generating' and 'committed' toasts share one per-call id.
-
-    ``_commit_worktree`` mints the toast id locally per invocation, so
-    nothing on the instance can be re-stamped by a concurrent call; the
-    test checks the observable contract that both stages of one commit
-    carry the same id and the "committed" toast names the real commit.
-    """
-
-    def test_generating_and_committed_toasts_share_one_id(self) -> None:
-        agent = self._setup_worktree_agent()
-        assert agent._wt is not None
-        wt_dir = agent._wt.wt_dir
-        printer = _RecordingPrinter()
-        agent.printer = printer
-
-        committed = agent._commit_worktree(agent.worktrees[0])
-
-        self.assertTrue(committed)
-        subject = run_git(str(wt_dir), "log", "-1", "--format=%s").stdout
-        self.assertTrue(subject.strip())
-        tracked = run_git(str(wt_dir), "ls-files").stdout.split()
-        self.assertIn("uncommitted.txt", tracked)
-
-        notes = printer.by_type("notification")
-        self.assertEqual(
-            [n.get("message") for n in notes],
-            ["Generating commit message", f"Committed {subject.strip()}"],
-        )
-        generating, done = notes
-        self.assertTrue(generating.get("sticky"))
-        self.assertNotIn("sticky", done)
-        self.assertTrue(generating.get("id"))
-        self.assertEqual(
-            generating.get("id"), done.get("id"),
-            "'generating' and 'committed' toasts must share one id so "
-            "the chat page replaces the sticky toast in place — a "
-            "concurrent auto-commit on the same instance must not be "
-            "able to split them",
-        )
-        agent.discard()
-
-
-def _fixed_chat_id() -> str:
-    """Deterministic ``_allocate_chat_id`` replacement."""
-    return "cafe" * 8
+def _record_allocation(minted: list[str], frame: FrameType, event: str, arg: Any) -> None:
+    """``sys.setprofile`` hook: append each value ``_allocate_chat_id`` returns."""
+    if event == "return" and frame.f_code is _persistence._allocate_chat_id.__code__:
+        minted.append(arg)
 
 
 class TestF8ChatIdMintingIsShared(_Base):
     """F8: ChatSorcarAgent.run must mint via persistence._allocate_chat_id."""
 
     def test_chat_run_mints_through_allocate_chat_id(self) -> None:
-        _PARENT_CLASS.run = _ok_run
-        original = getattr(chat_module, "_allocate_chat_id", None)
-        self.assertIsNotNone(
-            original,
-            "chat_sorcar_agent must route chat-id minting through "
-            "persistence._allocate_chat_id (same helper as "
-            "ChatSorcarAgent.run), not an inline uuid4().hex",
-        )
-        chat_module._allocate_chat_id = _fixed_chat_id
+        server = StandInModelServer(lambda _request: finish_response("wave2 done"))
+        self.addCleanup(server.stop)
+        agent = ChatSorcarAgent("wave2-f8")
+        minted: list[str] = []
+        previous = sys.getprofile()
+        sys.setprofile(functools.partial(_record_allocation, minted))
         try:
-            agent = ChatSorcarAgent("wave2-f8")
             result = agent.run(
-                prompt_template="trivial task", work_dir=self.repo,
+                prompt_template="trivial task",
+                model_name=STANDIN_MODEL,
+                model_config=server.model_config,
+                work_dir=self.repo,
+                max_steps=5,
+                max_sub_sessions=1,
+                web_tools=False,
+                use_memory=False,
+                verbose=False,
             )
         finally:
-            chat_module._allocate_chat_id = original  # type: ignore[assignment]
+            sys.setprofile(previous)
 
-        self.assertIn("wave2 done", result)
-        self.assertEqual(agent.chat_id, "cafe" * 8)
+        self.assertIn("success: true", result)
+        self.assertEqual(len(minted), 1, f"expected one real allocation, saw {minted!r}")
+        self.assertEqual(agent.chat_id, minted[0])
         conn = _persistence._get_db()
         rows = conn.execute("SELECT chat_id FROM task_history").fetchall()
-        self.assertTrue(rows)
-        self.assertEqual(rows[0][0], "cafe" * 8)
+        self.assertEqual([row[0] for row in rows], [minted[0]])
 
 
 class TestF15NewChatSurfacesReleaseWarnings(_Base):

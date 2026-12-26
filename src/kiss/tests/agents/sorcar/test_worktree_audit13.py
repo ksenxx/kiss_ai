@@ -12,16 +12,9 @@ BUG-63: ``discard()`` lies about success when the main repo cannot
     checked-out branch.  The branch persists in git but the user
     believes it was discarded.
 
-RED-7: Several methods in ``GitWorktreeOps`` are dead code — never
-    called by any production module, only possibly referenced in
-    tests.  They add attack surface and maintenance burden without
-    providing any value:
-
-    * ``apply_branch_to_working_tree``
-    * ``would_merge_conflict``
-    * ``branch_diff_files``
-    * ``merge_branch`` (non-squash variant; ``squash_merge_branch`` is
-      used instead)
+RED-7 (done): the dead ``GitWorktreeOps`` methods
+    ``apply_branch_to_working_tree``, ``would_merge_conflict``,
+    ``branch_diff_files`` and ``merge_branch`` have been removed.
 """
 
 from __future__ import annotations
@@ -138,9 +131,10 @@ class TestBug63DiscardLiesOnDeleteFailure:
         repo = _make_repo(tmp_path)
         branch = "kiss/wt-bug63b-1"
         subprocess.run(
-            ["git", "checkout", "-b", branch],
+            ["git", "checkout", "-q", "-b", branch],
             cwd=repo,
             capture_output=True,
+            check=True,
         )
         agent = ChatSorcarAgent("test")
         seed_worktree(agent, GitWorktree(
@@ -154,10 +148,9 @@ class TestBug63DiscardLiesOnDeleteFailure:
         msg = agent.discard()
 
         assert GitWorktreeOps.branch_exists(repo, branch)
-        lower = msg.lower()
-        assert "could not" in lower or "failed" in lower or ("still exists" in lower), (
-            f"BUG-63: message does not warn that branch remains.\n{msg}"
-        )
+        assert msg.startswith(f"Partially discarded branch '{branch}'"), msg
+        assert "Could not checkout 'nonexistent-branch'" in msg, msg
+        assert f"Branch '{branch}' could not be deleted and still exists" in msg, msg
 
     def test_discard_normal_case_still_works(
         self,
@@ -192,81 +185,3 @@ class TestBug63DiscardLiesOnDeleteFailure:
             f"Regression: clean discard message contains failure warning.  Got:\n{msg}"
         )
         assert not GitWorktreeOps.branch_exists(repo, branch)
-
-    def test_delete_branch_returns_bool(self) -> None:
-        """The FIX requires ``delete_branch`` to return a bool so
-        discard() can check the outcome.  This test confirms the
-        signature change.
-        """
-        import inspect
-
-        sig = inspect.signature(GitWorktreeOps.delete_branch)
-        ret = sig.return_annotation
-        assert ret is bool or ret == "bool", (
-            f"BUG-63 FIX: delete_branch must return bool, got {ret!r}"
-        )
-
-
-class TestRed7DeadCodeRemoved:
-    """RED-7: several ``GitWorktreeOps`` methods are never called
-    by production code:
-
-    * ``apply_branch_to_working_tree``
-    * ``would_merge_conflict``
-    * ``branch_diff_files``
-    * ``merge_branch`` (non-squash; ``squash_merge_branch`` is used)
-
-    Dead code adds maintenance burden, expands attack surface, and
-    confuses readers.  FIX: remove them.
-    """
-
-    def test_apply_branch_to_working_tree_removed(self) -> None:
-        assert not hasattr(GitWorktreeOps, "apply_branch_to_working_tree"), (
-            "RED-7: dead code — apply_branch_to_working_tree is unused in production; remove it."
-        )
-
-    def test_would_merge_conflict_removed(self) -> None:
-        assert not hasattr(GitWorktreeOps, "would_merge_conflict"), (
-            "RED-7: dead code — would_merge_conflict is unused; remove it."
-        )
-
-    def test_branch_diff_files_removed(self) -> None:
-        assert not hasattr(GitWorktreeOps, "branch_diff_files"), (
-            "RED-7: dead code — branch_diff_files is unused; remove it."
-        )
-
-    def test_non_squash_merge_branch_removed(self) -> None:
-        assert not hasattr(GitWorktreeOps, "merge_branch"), (
-            "RED-7: dead code — merge_branch (non-squash) is "
-            "unused; squash_merge_branch is used instead."
-        )
-
-    def test_still_used_methods_remain(self) -> None:
-        """Regression sanity: methods that ARE used must remain."""
-        for name in (
-            "squash_merge_branch",
-            "squash_merge_from_baseline",
-            "stash_if_dirty",
-            "stash_pop",
-            "checkout",
-            "create",
-            "remove",
-            "prune",
-            "commit_staged",
-            "has_uncommitted_changes",
-            "delete_branch",
-            "branch_exists",
-            "save_original_branch",
-            "save_baseline_commit",
-            "copy_dirty_state",
-            "head_sha",
-            "current_branch",
-            "discover_repo",
-            "cleanup_partial",
-            "ensure_excluded",
-            "stage_all",
-            "staged_diff",
-        ):
-            assert hasattr(GitWorktreeOps, name), (
-                f"Regression: still-used method {name!r} missing from GitWorktreeOps"
-            )

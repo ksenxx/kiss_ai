@@ -13,11 +13,11 @@ inspect the actual system prompt the run installed on the live model
 (``model_config["system_instruction"]``, where KISSAgent.run puts it).
 """
 
+import functools
 import json
 import os
-import subprocess
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -32,6 +32,7 @@ from kiss.core import config as config_module
 from kiss.core.memoryfield.index import hashed_embedding
 from kiss.core.memoryfield.pages import MemoryDir
 from kiss.core.memoryfield.tools import MEMORY_PROTOCOL, MemoryTools
+from kiss.tests.agents.seas.conftest import git
 from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve, tool_call_body
 
 live_api = pytest.mark.live_api
@@ -257,14 +258,41 @@ class TestUseMemoryOverride:
 def _git_repo(path: Path) -> None:
     """Turn *path* into a git repository with one commit (worktrees need a HEAD)."""
     path.mkdir(parents=True, exist_ok=True)
-    env = {
-        **os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
-        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
-    }
-    subprocess.run(["git", "init", "-q", "."], cwd=path, check=True, env=env)
+    git(path, "init", "-q")
     (path / "README.md").write_text("hello\n")
-    subprocess.run(["git", "add", "README.md"], cwd=path, check=True, env=env)
-    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True, env=env)
+    git(path, "add", "README.md")
+    git(path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+
+
+def _record_memory(
+    agent: SorcarAgent, seen: list[tuple[Any, str]], messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """``llm_call_hook``: record the memory tools and the system prompt of *agent*'s live run.
+
+    The run's end clears its memory tools; its executor's model carries the
+    system prompt as ``model_config["system_instruction"]``.
+    """
+    executor = agent._current_executor
+    assert executor is not None
+    config = executor.model.model_config
+    seen.append((agent._memory_tools, str(config.get("system_instruction", ""))))
+    return messages
+
+
+def _memory_of_run(url: str, **run_kwargs: Any) -> tuple[Any, str]:
+    """Run a SorcarAgent against the scripted model at *url*.
+
+    Returns:
+        The run's ``MemoryTools`` and the system prompt of its model.
+    """
+    agent = SorcarAgent("repo-memory")
+    seen: list[tuple[Any, str]] = []
+    agent.run(
+        model_name=MODEL, prompt_template="x", web_tools=False, is_parallel=False,
+        verbose=False, model_config={"base_url": url, "api_key": "local"},
+        llm_call_hook=functools.partial(_record_memory, agent, seen), **run_kwargs,
+    )
+    return seen[0]
 
 
 class TestRepoMemoryDomains:
@@ -277,10 +305,7 @@ class TestRepoMemoryDomains:
         _git_repo(repo)
         (repo / "src").mkdir()
         worktree = tmp_path / "wt"
-        subprocess.run(
-            ["git", "worktree", "add", "-q", str(worktree), "-b", "feature"],
-            cwd=repo, check=True, capture_output=True,
-        )
+        git(repo, "worktree", "add", "-q", str(worktree), "-b", "feature")
         expected = {"my-project-v2": f"memory of the repository {repo.resolve()}"}
         assert _repo_memory_domains(str(repo)) == expected
         assert _repo_memory_domains(str(repo / "src")) == expected
@@ -294,23 +319,21 @@ class TestRepoMemoryDomains:
         assert _repo_memory_domains(str(plain)) == {}
         assert _repo_memory_domains(str(tmp_path / "missing" / "too")) == {}
         bare = tmp_path / "bare.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        git(tmp_path, "init", "-q", "--bare", str(bare))
         assert _repo_memory_domains(str(bare)) == {}
 
     def test_submodules_and_separate_git_dirs_are_named_after_their_checkout(
         self, tmp_path: Path
     ) -> None:
         """When the common dir is not ``<checkout>/.git``, ``--show-toplevel`` decides."""
-        env = {**os.environ, "GIT_ALLOW_PROTOCOL": "file"}
         upstream = tmp_path / "upstream"
         _git_repo(upstream)
         superproject = tmp_path / "superproject"
         _git_repo(superproject)
         for sub in ("sub-one", "sub-two"):
-            subprocess.run(
-                ["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q",
-                 str(upstream), sub],
-                cwd=superproject, check=True, capture_output=True, env=env,
+            git(
+                superproject, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+                str(upstream), sub, env={"GIT_ALLOW_PROTOCOL": "file"},
             )
         assert _repo_memory_domains(str(superproject / "sub-one")) == {
             "sub-one": f"memory of the repository {(superproject / 'sub-one').resolve()}"
@@ -320,10 +343,9 @@ class TestRepoMemoryDomains:
         }
         checkout = tmp_path / "project-one"
         (tmp_path / "meta").mkdir()
-        subprocess.run(
-            ["git", "init", "-q", "--separate-git-dir", str(tmp_path / "meta" / "one.git"),
-             str(checkout)],
-            check=True, capture_output=True,
+        git(
+            tmp_path, "init", "-q", "--separate-git-dir", str(tmp_path / "meta" / "one.git"),
+            str(checkout),
         )
         assert _repo_memory_domains(str(checkout)) == {
             "project-one": f"memory of the repository {checkout.resolve()}"
@@ -347,56 +369,33 @@ class TestRepoMemoryDomains:
         _write_config(home, {"use_memory": True, "classify_tasks": False})
         repo = tmp_path / "kissy"
         _git_repo(repo)
-        seen: dict[str, Any] = {}
-
-        def recorder_run(self_agent: Any, **kwargs: Any) -> str:
-            seen["tools"] = self_agent._memory_tools
-            seen["system"] = kwargs.get("system_prompt", "")
-            return "done"
-
-        # As in TestFanOutForwardsUseMemory, only the LLM boundary (the parent
-        # class's run) is replaced; SorcarAgent.run's memory wiring is real.
-        monkeypatch.setattr(cast(Any, SorcarAgent.__mro__[1]), "run", recorder_run)
-        agent = SorcarAgent("repo-memory")
-        agent.run(
-            model_name="claude-haiku-4-5", prompt_template="x", work_dir=str(repo),
-            web_tools=False, is_parallel=False, verbose=False,
-        )
-        tools = seen["tools"]
-        assert tools is not None
-        assert tools.memory.root == home / "memories"
-        assert tools.domains == {"kissy": f"memory of the repository {repo.resolve()}"}
-        assert tools.indexes["kissy"].memory.root == home / "memories" / "kissy"
-        assert MEMORY_PROTOCOL in seen["system"]
-        assert f"- `kissy/`: memory of the repository {repo.resolve()}" in seen["system"]
-
         plain = tmp_path / "plain"
         plain.mkdir()
-        SorcarAgent("no-repo-memory").run(
-            model_name="claude-haiku-4-5", prompt_template="x", work_dir=str(plain),
-            web_tools=False, is_parallel=False, verbose=False,
-        )
-        assert seen["tools"].domains == {}
-        assert MEMORY_PROTOCOL in seen["system"]
-        assert "Domain memories:" not in seen["system"]
+        with serve([finish_body("<p>done</p>")]) as (url, _):
+            tools, system = _memory_of_run(url, work_dir=str(repo))
+            assert tools is not None
+            assert tools.memory.root == home / "memories"
+            assert tools.domains == {"kissy": f"memory of the repository {repo.resolve()}"}
+            assert tools.indexes["kissy"].memory.root == home / "memories" / "kissy"
+            assert MEMORY_PROTOCOL in system
+            assert f"- `kissy/`: memory of the repository {repo.resolve()}" in system
 
-        # A work dir the run will create inside the repo, and the default work
-        # dir (the current directory, where the run executes) when it is the
-        # repo, both attach it.  artifact_dir/kiss_workdir is not the run's
-        # directory and must not decide the domain: it points outside the repo.
-        SorcarAgent("new-dir-memory").run(
-            model_name="claude-haiku-4-5", prompt_template="x",
-            work_dir=str(repo / "not" / "yet"), web_tools=False, is_parallel=False,
-            verbose=False,
-        )
-        assert list(seen["tools"].domains) == ["kissy"]
-        monkeypatch.setattr(config_module, "_artifact_dir", str(plain / "artifacts"))
-        monkeypatch.chdir(repo)
-        SorcarAgent("default-dir-memory").run(
-            model_name="claude-haiku-4-5", prompt_template="x", web_tools=False,
-            is_parallel=False, verbose=False,
-        )
-        assert list(seen["tools"].domains) == ["kissy"]
+            tools, system = _memory_of_run(url, work_dir=str(plain))
+            assert tools.domains == {}
+            assert MEMORY_PROTOCOL in system
+            assert "Domain memories:" not in system
+
+            # A work dir the run will create inside the repo, and the default
+            # work dir (the current directory, where the run executes) when it
+            # is the repo, both attach it.  artifact_dir/kiss_workdir is not the
+            # run's directory and must not decide the domain: it points outside
+            # the repo.
+            tools, _ = _memory_of_run(url, work_dir=str(repo / "not" / "yet"))
+            assert list(tools.domains) == ["kissy"]
+            monkeypatch.setattr(config_module, "_artifact_dir", str(plain / "artifacts"))
+            monkeypatch.chdir(repo)
+            tools, _ = _memory_of_run(url)
+            assert list(tools.domains) == ["kissy"]
 
 
 def test_a_page_written_during_a_task_names_the_task(

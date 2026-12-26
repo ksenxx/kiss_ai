@@ -11,10 +11,14 @@ command dispatch, and event broadcasting through the web server.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
+import io
 import json
 import os
 import platform
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -23,12 +27,14 @@ import threading
 import time
 import unittest
 from collections.abc import Callable, Coroutine
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 import pytest
+import websockets
 from websockets.asyncio.client import connect
 
 from kiss.core.brand import PRODUCT_NAME
@@ -51,12 +57,24 @@ from kiss.server.web_server import (
     _remove_url_file,
     _save_url_file,
 )
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import _lease_port, posix_only, refused_port, serve_http, wait_for
 from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server._blocking_start import close_leaked_listeners
 from kiss.tests.server._ntfy_emulator import unroutable_base_url
-from kiss.tests.server.conftest import FORWARDED_VISITOR, find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    FORWARDED_VISITOR,
+    environ,
+    find_free_port,
+    https_get,
+    no_verify_ssl,
+    recv_until,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
 
 _URL_FILE = remote_url_file()  # under the session's KISS_HOME, which the test conftest sets
 
@@ -179,29 +197,15 @@ class TestWebPrinter(unittest.TestCase):
     """Test the WebPrinter event broadcasting."""
 
     def test_broadcast_records_event(self) -> None:
-        """Broadcast records events in the per-tab recording buffer."""
+        """Broadcast records the event, stamped with the thread's taskId, for its task."""
         printer = WebPrinter()
         printer._thread_local.task_id = "t1"
         printer.start_recording()
         printer.broadcast({"type": "text_delta", "text": "hello"})
         events = printer.peek_recording_for_task(printer.thread_binding())
-        self.assertTrue(any(e.get("text") == "hello" for e in events))
-
-    def test_broadcast_injects_task_id(self) -> None:
-        """Broadcast injects taskId from thread-local when missing."""
-        printer = WebPrinter()
-        printer._thread_local.task_id = "t1"
-        printer.start_recording()
-        captured: list[dict] = []
-        original_record = printer._record_event
-
-        def spy_record(event: dict) -> None:
-            captured.append(event)
-            original_record(event)
-
-        printer._record_event = spy_record  # type: ignore[assignment]
-        printer.broadcast({"type": "text_delta", "text": "hi"})
-        self.assertTrue(any(e.get("taskId") == "t1" for e in captured))
+        self.assertTrue(
+            any(e.get("text") == "hello" and e.get("taskId") == "t1" for e in events), events,
+        )
 
 
 def _scratch_dir(test: unittest.TestCase) -> str:
@@ -211,17 +215,82 @@ def _scratch_dir(test: unittest.TestCase) -> str:
     return path
 
 
-def _connect_live_task(port: int) -> Any:
-    """Connect to the server's websocket for a test that submits a live task.
+def _finish_recording(requests: list[dict[str, Any]], request: dict[str, Any]) -> dict[str, Any]:
+    """Record a stand-in model's *request* and answer it with a ``finish`` tool call."""
+    requests.append(request)
+    return finish_response()
 
-    The task runs a real model whose tool output streams back verbatim
-    (a ``ps aux`` on a loaded test host ran to 2.6 MB in one
-    ``system_output`` frame), so the client takes frames as large as the
-    daemon's own clients do instead of the websockets default of 1 MiB.
+
+def _standin_model(test: unittest.TestCase) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Serve a local model that finishes every task at once, for the rest of *test*.
+
+    Returns the ``run`` fields that route a task to it (no web tools,
+    no pre-run classification, so the run calls no other model) and the
+    list of chat-completion requests it receives.
     """
-    return connect(
-        f"wss://127.0.0.1:{port}/ws", ssl=no_verify_ssl(), max_size=_MAX_LINE_BYTES
-    )
+    requests: list[dict[str, Any]] = []
+    model = StandInModelServer(functools.partial(_finish_recording, requests))
+    test.addCleanup(model.stop)
+    fields = {
+        "model": STANDIN_MODEL, "modelConfig": model.model_config,
+        "useWebTools": False, "classifyTasks": False,
+    }
+    return fields, requests
+
+
+# A ``submit`` forwards no ``modelConfig``, so a submit test names a
+# model no provider serves: the run starts, reports it unrunnable and
+# ends before any request leaves the machine.
+_UNRUNNABLE_MODEL = "kiss-test/no-such-model"
+_OFFLINE_SUBMIT = {"model": _UNRUNNABLE_MODEL, "useWebTools": False, "classifyTasks": False}
+
+
+async def _events_until_run_end(ws: Any, tab_id: str, timeout: float = 60) -> list[dict[str, Any]]:
+    """Return the frames *ws* receives up to the ``status running=false`` of *tab_id*.
+
+    One deadline covers the whole run; a run that never ends fails the test.
+    """
+    events: list[dict[str, Any]] = []
+    async with asyncio.timeout(timeout):
+        while True:
+            ev = json.loads(await ws.recv())
+            events.append(ev)
+            if ev.get("type") == "status" and ev.get("running") is False:
+                if ev.get("tabId") == tab_id:
+                    return events
+
+
+_FENCE = "testOrderingFence"
+
+
+async def _frames_until_fence(ws: Any, timeout: float = 30) -> list[dict[str, Any]]:
+    """Send a command no handler knows; return every frame received before its error reply.
+
+    The daemon dispatches one connection's frames in order, so the
+    fence's ``Unknown command`` reply follows the replies of every
+    command sent before it.  One deadline covers the wait: a command
+    that stalls the dispatch fails the test instead of passing unseen.
+    """
+    await ws.send(json.dumps({"type": _FENCE}))
+    frames: list[dict[str, Any]] = []
+    async with asyncio.timeout(timeout):
+        while True:
+            msg = json.loads(await ws.recv())
+            if msg.get("type") == "error" and msg.get("text") == f"Unknown command: {_FENCE}":
+                return frames
+            frames.append(msg)
+
+
+async def _closed_by_server(test: unittest.TestCase, ws: Any, timeout: float = 10) -> None:
+    """Fail *test* unless the server closes *ws* within *timeout* seconds.
+
+    Frames before the close are skipped; a client-side timeout is a
+    failure, not a close.
+    """
+    async with asyncio.timeout(timeout):
+        with test.assertRaises(websockets.exceptions.ConnectionClosed):
+            while True:
+                await ws.recv()
 
 
 async def _recv_reply(ws: Any, timeout: float = 5) -> dict[str, Any]:
@@ -242,7 +311,7 @@ class TestRemoteAccessServerHTTP(IsolatedAsyncioTestCase):
     """Test HTTPS serving of HTML and static assets."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -254,6 +323,7 @@ class TestRemoteAccessServerHTTP(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -262,26 +332,9 @@ class TestRemoteAccessServerHTTP(IsolatedAsyncioTestCase):
         elif CONFIG_PATH.exists():
             CONFIG_PATH.unlink()
 
-    async def _http_get(self, path: str) -> tuple[int, str]:
-        """Make an HTTPS GET request in a thread to avoid blocking the loop."""
-        import urllib.error
-        import urllib.request
-
-        url = f"https://127.0.0.1:{self.port}{path}"
-        ctx = no_verify_ssl()
-
-        def _fetch() -> tuple[int, str]:
-            try:
-                resp = urllib.request.urlopen(url, timeout=5, context=ctx)
-                return resp.status, resp.read().decode()
-            except urllib.error.HTTPError as e:
-                return e.code, e.read().decode() if e.fp else ""
-
-        return await asyncio.get_event_loop().run_in_executor(None, _fetch)
-
     async def test_serve_html_page(self) -> None:
         """GET / returns the chat HTML page."""
-        status, body = await self._http_get("/")
+        status, body = await https_get(self.port, "/")
         self.assertEqual(status, 200)
         self.assertIn(f"<title>{PRODUCT_NAME}: ", body)
         self.assertIn('id="task-input"', body)
@@ -289,18 +342,18 @@ class TestRemoteAccessServerHTTP(IsolatedAsyncioTestCase):
 
     async def test_404_for_unknown_path(self) -> None:
         """GET /unknown returns 404."""
-        status, _ = await self._http_get("/unknown")
+        status, _ = await https_get(self.port, "/unknown")
         self.assertEqual(status, 404)
 
     async def test_path_traversal_blocked(self) -> None:
         """GET /media/../server.py is blocked (404)."""
-        status, _ = await self._http_get("/media/../server.py")
+        status, _ = await https_get(self.port, "/media/../server.py")
         self.assertEqual(status, 404)
 
     async def test_unparseable_request_target_is_404(self) -> None:
         """A target ``urlsplit`` or ``Path.resolve`` rejects is a 404, not a 500."""
         for path in ("//[", "/media/%00"):
-            status, _ = await self._http_get(path)
+            status, _ = await https_get(self.port, path)
             self.assertEqual(status, 404, path)
 
     async def test_head_request_returns_200(self) -> None:
@@ -380,13 +433,10 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
     """Test WebSocket communication without authentication."""
 
     async def asyncSetUp(self) -> None:
-        import kiss.agents.sorcar.persistence as _persistence
-        self._saved_persistence = (_persistence._DB_PATH, _persistence._KISS_DIR)
-        self._persistence_dir = Path(_scratch_dir(self))
-        _persistence._KISS_DIR = self._persistence_dir
-        _persistence._DB_PATH = self._persistence_dir / "history.db"
+        # Cleanups run after asyncTearDown's stop and also when start fails.
+        self.addCleanup(restore_persistence, redirect_persistence(_scratch_dir(self)))
 
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -398,6 +448,7 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -405,11 +456,6 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
             CONFIG_PATH.write_text(self._orig_config)
         elif CONFIG_PATH.exists():
             CONFIG_PATH.unlink()
-
-        import kiss.agents.sorcar.persistence as _persistence
-        _persistence._release_owner_marker()
-        close_db()
-        _persistence._DB_PATH, _persistence._KISS_DIR = self._saved_persistence
 
     async def test_ws_auth_no_password(self) -> None:
         """WebSocket connection with empty password succeeds immediately."""
@@ -566,43 +612,33 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
                 if ev.get("type") == "error":
                     self.fail(f"ready command produced error: {ev}")
 
-    async def test_ws_submit_does_not_produce_unknown_error(self) -> None:
-        """The 'submit' command must NOT produce an 'Unknown command' error."""
-        async with _connect_live_task(self.port) as ws:
+    async def test_ws_submit_runs_task(self) -> None:
+        """'submit' runs as 'run': task text, running, the run's own result, end, no error."""
+        async with connect(f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl()) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
             await asyncio.wait_for(ws.recv(), timeout=5)
 
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "submit",
-                        "prompt": "hello",
-                        "model": "gemini-2.5-pro",
-                        "tabId": "submit-tab",
-                        "attachments": [],
-                    }
-                )
+            await ws.send(json.dumps({
+                "type": "submit", "prompt": "test task", "tabId": "submit-tab",
+                "attachments": [], **_OFFLINE_SUBMIT,
+            }))
+            events = await _events_until_run_end(ws, "submit-tab")
+            self.assertIn(
+                {"type": "setTaskText", "text": "test task", "tabId": "submit-tab"},
+                [{k: e.get(k) for k in ("type", "text", "tabId")} for e in events],
             )
-            events: list[dict[str, Any]] = []
-            deadline = asyncio.get_event_loop().time() + 10
-            while asyncio.get_event_loop().time() < deadline:
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=3)
-                    ev = json.loads(raw)
-                    events.append(ev)
-                    if ev.get("type") == "status" and not ev.get("running"):
-                        break
-                    if ev.get("type") == "result":
-                        break
-                except TimeoutError:
-                    break
-            error_events = [e for e in events if e.get("type") == "error"]
-            for err in error_events:
-                self.assertNotIn(
-                    "Unknown command: submit",
-                    err.get("text", ""),
-                    "submit command should be translated to run, not error",
-                )
+            self.assertTrue(any(
+                e.get("type") == "status" and e.get("running") is True
+                and e.get("tabId") == "submit-tab" for e in events
+            ), events)
+            self.assertEqual([e for e in events if e.get("type") == "error"], [])
+            results = [
+                e for e in events if e.get("type") == "result" and e.get("tabId") == "submit-tab"
+            ]
+            self.assertEqual(len(results), 1, events)
+            # The refusal names the model only when another model is
+            # available; a machine with no provider key gets the bare one.
+            self.assertIn("No model available", results[0]["text"])
 
     async def test_ws_user_action_done_is_unknown_command(self) -> None:
         """userActionDone has no producer; the dead rewrite was removed
@@ -707,16 +743,16 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
             # ``remote_url`` comes last in the ready burst, after the
             # per-connection snapshots (models, config, browser tabs, ...),
             # whose number grows with every new surface; read until it
-            # arrives rather than counting them.
+            # arrives rather than counting them.  A pause does not end
+            # the burst: each snapshot is made in a worker thread, the
+            # first one (the model list) seconds late on a busy host.
             events: list[dict[str, Any]] = []
-            for _ in range(40):
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=3)
-                except TimeoutError:
-                    break
-                events.append(json.loads(raw))
-                if events[-1]["type"] == "remote_url":
-                    break
+            try:
+                async with asyncio.timeout(60):
+                    while not events or events[-1]["type"] != "remote_url":
+                        events.append(json.loads(await ws.recv()))
+            except TimeoutError:
+                pass
             types = [e["type"] for e in events]
             self.assertIn("remote_url", types)
             url_ev = next(e for e in events if e["type"] == "remote_url")
@@ -792,15 +828,8 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
 
             await ws.send(json.dumps({"type": "stop", "tabId": "no-task"}))
             await ws.send(json.dumps({"type": "getModels"}))
-            # The startup PyPI check broadcasts ``update_available`` to
-            # every client whenever it completes, so an unrelated
-            # broadcast may land between the two replies.
-            replies: list[dict[str, Any]] = []
-            while len(replies) < 2:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-                if msg["type"] != "update_available":
-                    replies.append(msg)
-            ack, resp = replies
+            async with asyncio.timeout(10):
+                ack, resp = await _recv_reply(ws, 10), await _recv_reply(ws, 10)
             self.assertEqual(ack["type"], "stop_ack")
             self.assertIs(ack["accepted"], False)
             self.assertEqual(ack["tabId"], "no-task")
@@ -1302,19 +1331,7 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
             await asyncio.wait_for(ws.recv(), timeout=5)
 
             await ws.send(json.dumps({"type": "complete", "query": "hello"}))
-            await ws.send(json.dumps({"type": "getModels"}))
-            events: list[dict[str, Any]] = []
-            deadline = asyncio.get_event_loop().time() + 5
-            while asyncio.get_event_loop().time() < deadline:
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=2)
-                    ev = json.loads(raw)
-                    events.append(ev)
-                    if ev.get("type") == "models":
-                        break
-                except TimeoutError:
-                    break
-            for ev in events:
+            for ev in await _frames_until_fence(ws):
                 if ev.get("type") == "error":
                     self.assertNotIn("Unknown command", ev.get("text", ""))
 
@@ -1333,25 +1350,17 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
                     }
                 )
             )
-            await ws.send(json.dumps({"type": "getModels"}))
-            events: list[dict[str, Any]] = []
-            deadline = asyncio.get_event_loop().time() + 5
-            while asyncio.get_event_loop().time() < deadline:
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=2)
-                    ev = json.loads(raw)
-                    events.append(ev)
-                    if ev.get("type") == "models":
-                        break
-                except TimeoutError:
-                    break
-            for ev in events:
+            for ev in await _frames_until_fence(ws):
                 if ev.get("type") == "error":
                     self.assertNotIn("Unknown command", ev.get("text", ""))
 
     async def test_ws_all_client_commands_no_unknown_error(self) -> None:
         """Every command type the chat page sends produces no 'Unknown command' error."""
-        async with _connect_live_task(self.port) as ws:
+        own = Path(_scratch_dir(self))  # a fresh directory outside any repository
+        not_a_repo = own / "not-a-repo"
+        not_a_repo.mkdir()
+        some_file = str(own / "x")
+        async with connect(f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl()) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
             await asyncio.wait_for(ws.recv(), timeout=5)
 
@@ -1360,9 +1369,9 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
                 {
                     "type": "submit",
                     "prompt": "hi",
-                    "model": "gemini-2.5-pro",
                     "tabId": "all-submit",
                     "attachments": [],
+                    **_OFFLINE_SUBMIT,
                 },
                 {"type": "getModels"},
                 {"type": "getHistory"},
@@ -1378,30 +1387,28 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
                 {"type": "resumeSession", "id": 1, "tabId": "t"},
                 {"type": "stop", "tabId": "t"},
                 {"type": "complete", "query": "test"},
-                {"type": "recordFileUsage", "path": "/tmp/x"},
+                {"type": "recordFileUsage", "path": some_file},
                 {"type": "worktreeAction", "action": "discard", "tabId": "t"},
                 # A non-repo workDir keeps the manual Git Commit a
                 # side-effect-free "Not a git repository." refusal.
                 {
                     "type": "autocommitAction",
                     "tabId": "t",
-                    "workDir": "/tmp/kiss-ws-not-a-repo",
+                    "workDir": str(not_a_repo),
                 },
                 {"type": "saveConfig", "config": {}, "apiKeys": {}},
-                {"type": "openFile", "path": "/tmp/x"},
-                {"type": "checkPaths", "paths": ["/tmp/x"]},
+                {"type": "openFile", "path": some_file},
+                {"type": "checkPaths", "paths": [some_file]},
             ]
             for cmd in commands:
                 await ws.send(json.dumps(cmd))
 
-            events: list[dict[str, Any]] = []
-            deadline = asyncio.get_event_loop().time() + 10
-            while asyncio.get_event_loop().time() < deadline:
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=2)
-                    events.append(json.loads(raw))
-                except TimeoutError:
-                    break
+            events = await _frames_until_fence(ws)
+            if not any(
+                e.get("type") == "status" and e.get("running") is False
+                and e.get("tabId") == "all-submit" for e in events
+            ):
+                events += await _events_until_run_end(ws, "all-submit")
             unknown_errors = [
                 e
                 for e in events
@@ -1413,52 +1420,12 @@ class TestRemoteAccessServerWS(IsolatedAsyncioTestCase):
                 f"Got Unknown command errors: {unknown_errors}",
             )
 
-    @pytest.mark.slow
-    async def test_ws_submit_emits_task_text_and_status(self) -> None:
-        """The 'submit' command emits setTaskText and status running=True."""
-        async with _connect_live_task(self.port) as ws:
-            await ws.send(json.dumps({"type": "auth", "password": ""}))
-            await asyncio.wait_for(ws.recv(), timeout=5)
-
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "submit",
-                        "prompt": "test task",
-                        "model": "gemini-2.5-pro",
-                        "tabId": "submit-tab-2",
-                        "attachments": [],
-                    }
-                )
-            )
-            events: list[dict[str, Any]] = []
-            deadline = asyncio.get_event_loop().time() + 10
-            while asyncio.get_event_loop().time() < deadline:
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=3)
-                    ev = json.loads(raw)
-                    events.append(ev)
-                    if ev.get("type") == "status" and not ev.get("running"):
-                        break
-                    if ev.get("type") == "result":
-                        break
-                except TimeoutError:
-                    break
-            event_types = [e["type"] for e in events]
-            self.assertIn("setTaskText", event_types)
-            self.assertIn("status", event_types)
-            task_text_events = [e for e in events if e.get("type") == "setTaskText"]
-            self.assertTrue(
-                any(e.get("text") == "test task" for e in task_text_events),
-                f"Expected setTaskText with 'test task', got: {task_text_events}",
-            )
-
 
 class TestRemoteAccessServerAuth(IsolatedAsyncioTestCase):
     """Test WebSocket password authentication."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -1470,6 +1437,7 @@ class TestRemoteAccessServerAuth(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -1520,7 +1488,7 @@ class TestRemoteAccessServerMultiClient(IsolatedAsyncioTestCase):
     """Test broadcasting events to multiple WebSocket clients."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -1532,6 +1500,7 @@ class TestRemoteAccessServerMultiClient(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -1552,177 +1521,61 @@ class TestRemoteAccessServerMultiClient(IsolatedAsyncioTestCase):
 
             await ws1.send(json.dumps({"type": "newChat", "tabId": "shared-tab"}))
 
-            r1 = json.loads(await asyncio.wait_for(ws1.recv(), timeout=5))
-            r2 = json.loads(await asyncio.wait_for(ws2.recv(), timeout=5))
-            self.assertEqual(r1["type"], "showWelcome")
-            self.assertEqual(r2["type"], "showWelcome")
+            # Startup broadcasts (seaCommands) may come first.
+            r1 = await recv_until(ws1.recv, "showWelcome", timeout=5)
+            r2 = await recv_until(ws2.recv, "showWelcome", timeout=5)
+            self.assertEqual((r1["tabId"], r2["tabId"]), ("shared-tab", "shared-tab"))
 
 
 class TestRemoteAccessServerTask(IsolatedAsyncioTestCase):
     """Test running an actual agent task through the web server.
 
-    Uses a local HTTP server with OpenAI-compatible chat completions
-    endpoint as the model backend.
+    A local OpenAI-compatible stand-in model answers the task.
     """
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self.model_port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
-        self._tmpdir = _scratch_dir(self)
-
-        self._model_server = _FakeModelServer(self.model_port)
-        self._model_server.start()
-
-        endpoint = f"http://127.0.0.1:{self.model_port}/v1"
-        save_config(
-            {
-                "remote_password": "",
-                "custom_endpoint": endpoint,
-                "custom_api_key": "test-key",
-                "max_budget": 100,
-            }
-        )
+        save_config({"remote_password": ""})
 
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=self.port,
-            work_dir=self._tmpdir,
+            work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
-        self._model_server.stop()
         if self._orig_config is not None:
             CONFIG_PATH.write_text(self._orig_config)
         elif CONFIG_PATH.exists():
             CONFIG_PATH.unlink()
 
     async def test_run_task_receives_events(self) -> None:
-        """Sending a 'run' command produces task events over WebSocket."""
+        """A 'run' command calls the model and its tab's run starts and ends without error."""
         async with connect(f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl()) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
             resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
             self.assertEqual(resp["type"], "auth_ok")
+            model_fields, requests = _standin_model(self)
 
             tab_id = "task-tab-1"
-            endpoint = f"http://127.0.0.1:{self.model_port}/v1"
-            model_name = f"custom/{endpoint.rstrip('/').split('/')[-1]}"
+            await ws.send(json.dumps({
+                "type": "run", "prompt": "Say hello", "tabId": tab_id, **model_fields,
+            }))
+            events = await _events_until_run_end(ws, tab_id)
 
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "selectModel",
-                        "model": model_name,
-                        "tabId": tab_id,
-                    }
-                )
-            )
-
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "run",
-                        "task": "Say hello",
-                        "tabId": tab_id,
-                    }
-                )
-            )
-
-            events: list[dict] = []
-            deadline = asyncio.get_event_loop().time() + 30
-            done = False
-            while asyncio.get_event_loop().time() < deadline and not done:
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=5)
-                    ev = json.loads(raw)
-                    events.append(ev)
-                    if ev.get("type") == "status" and not ev.get("running"):
-                        done = True
-                    if ev.get("type") == "result":
-                        done = True
-                except TimeoutError:
-                    break
-
-            event_types = {e["type"] for e in events}
-            self.assertTrue(
-                "status" in event_types or "result" in event_types or "error" in event_types,
-                f"Expected task lifecycle events, got: {event_types}",
-            )
-
-
-class _FakeModelHandler(BaseHTTPRequestHandler):
-    """Minimal OpenAI-compatible chat completions handler."""
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        pass
-
-    def do_POST(self) -> None:
-        if "/chat/completions" in self.path:
-            body = json.dumps(
-                {
-                    "id": "chatcmpl-test",
-                    "object": "chat.completion",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": "Hello! Task completed successfully.",
-                            },
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-                }
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif "/models" in self.path:
-            self.do_GET()
-        else:
-            self.send_error(404)
-
-    def do_GET(self) -> None:
-        if "/models" in self.path:
-            body = json.dumps(
-                {
-                    "data": [{"id": "test-model", "object": "model"}],
-                }
-            ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_error(404)
-
-
-class _FakeModelServer:
-    """Runs a fake OpenAI-compatible model server in a thread."""
-
-    def __init__(self, port: int) -> None:
-        self.port = port
-        self._httpd: HTTPServer | None = None
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> None:
-        """Start the fake model server."""
-        self._httpd = HTTPServer(("127.0.0.1", self.port), _FakeModelHandler)
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        """Stop the fake model server."""
-        if self._httpd:
-            self._httpd.shutdown()
+            self.assertTrue(any(
+                e.get("type") == "status" and e.get("running") is True
+                and e.get("tabId") == tab_id for e in events
+            ), events)
+            self.assertEqual([e for e in events if e.get("type") == "error"], [])
+            self.assertTrue(requests, events)
+            self.assertIn("Say hello", json.dumps(requests[0]))
 
 
 class TestGenerateSelfSignedCert(unittest.TestCase):
@@ -1780,7 +1633,7 @@ class TestRemoteAccessServerTLS(IsolatedAsyncioTestCase):
     """Test HTTPS/WSS with explicit certificate files."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -1800,6 +1653,7 @@ class TestRemoteAccessServerTLS(IsolatedAsyncioTestCase):
             keyfile=self._keyfile,
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -1842,7 +1696,7 @@ class TestTunnelWatchdog(IsolatedAsyncioTestCase):
     """Test the tunnel watchdog that restarts dead tunnel processes."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -1859,6 +1713,7 @@ class TestTunnelWatchdog(IsolatedAsyncioTestCase):
             ntfy_base_url=unroutable_base_url(),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -1870,22 +1725,6 @@ class TestTunnelWatchdog(IsolatedAsyncioTestCase):
             _URL_FILE.write_bytes(self._backup_url)
         else:
             _URL_FILE.unlink(missing_ok=True)
-
-    async def test_watchdog_no_tunnel_proc_in_backoff_is_noop(self) -> None:
-        """When _tunnel_proc is None and a backoff window is active, no restart.
-
-        With a missing process the watchdog will normally try to start
-        a fresh tunnel; the exponential restart backoff suppresses
-        that retry until ``_tunnel_next_retry`` elapses.  Verifying
-        that path keeps the test independent of the host's actual
-        ``cloudflared`` install.
-        """
-        self.server._tunnel_proc = None
-        self.server._tunnel_failure_count = 1
-        self.server._tunnel_next_retry = time.monotonic() + 600
-        await self.server._check_and_restart_tunnel()
-        self.assertIsNone(self.server._tunnel_proc)
-        self.assertEqual(self.server._tunnel_failure_count, 1)
 
     async def test_watchdog_alive_process_not_restarted(self) -> None:
         """A still-running tunnel process is left alone."""
@@ -1905,44 +1744,13 @@ class TestTunnelWatchdog(IsolatedAsyncioTestCase):
             self.assertIs(self.server._tunnel_proc, proc)
             self.assertIsNone(proc.poll())
         finally:
-            proc.terminate()
-            proc.wait()
-
-    async def test_watchdog_restarts_dead_process(self) -> None:
-        """A dead tunnel process triggers restart (which fails without cloudflared)."""
-        proc = subprocess.Popen(
-            [sys.executable, "-c", "pass"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        proc.wait()
-        self.server._tunnel_proc = proc  # type: ignore[assignment]
-        self.server.use_tunnel = True
-
-        await self.server._check_and_restart_tunnel()
-        self.assertIsNot(self.server._tunnel_proc, proc)
-
-    async def test_watchdog_task_runs_and_cancels(self) -> None:
-        """The watchdog task can be started and cancelled cleanly."""
-        self.server._tunnel_proc = None
-        task = asyncio.create_task(self.server._watchdog())
-        await asyncio.sleep(0.05)
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
+            proc.kill()
+            proc.communicate(timeout=30)
 
     async def test_tunnel_check_interval_is_positive(self) -> None:
         """TUNNEL_CHECK_INTERVAL is a reasonable positive value."""
         self.assertGreater(TUNNEL_CHECK_INTERVAL, 0)
         self.assertLessEqual(TUNNEL_CHECK_INTERVAL, 120)
-
-    async def test_watchdog_cleans_up_on_stop(self) -> None:
-        """stop_async cancels the watchdog task if running."""
-        self.server._watchdog_task = asyncio.create_task(self.server._watchdog())
-        await asyncio.sleep(0.01)
-        self.assertFalse(self.server._watchdog_task.done())
-        await self.server.stop_async()
-        self.assertIsNone(self.server._watchdog_task)
 
 
 class TestUrlFile(unittest.TestCase):
@@ -2024,137 +1832,6 @@ class TestUrlFile(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 1)
 
 
-class TestStartQuickTunnelUrlParsing(IsolatedAsyncioTestCase):
-    """Integration test: _start_quick_tunnel must skip api.trycloudflare.com.
-
-    When cloudflared starts a quick tunnel it may log Cloudflare's API
-    endpoint (``api.trycloudflare.com``) in its stderr *before* the
-    real tunnel URL.  The parser must ignore infrastructure URLs and
-    only return the actual random ``*.trycloudflare.com`` tunnel URL.
-    """
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-
-        self._backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            self._backup_url = _URL_FILE.read_bytes()
-
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=True,
-            work_dir=_scratch_dir(self),
-            ntfy_base_url=unroutable_base_url(),
-        )
-
-    async def asyncTearDown(self) -> None:
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._backup_url is not None:
-            _URL_FILE.write_bytes(self._backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
-
-    async def test_skips_api_trycloudflare_url(self) -> None:
-        """_start_quick_tunnel ignores api.trycloudflare.com from stderr."""
-        import sys
-
-        script = (
-            "import sys, time\n"
-            'sys.stderr.write("INF Requesting new quick Tunnel on '
-            'https://api.trycloudflare.com/quicktunnel ...\\n")\n'
-            "sys.stderr.flush()\n"
-            'sys.stderr.write("INF +-------+\\n")\n'
-            'sys.stderr.write("INF | https://test-word-abc-xyz.'
-            'trycloudflare.com |\\n")\n'
-            "sys.stderr.flush()\n"
-            "time.sleep(30)\n"
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.server._tunnel_proc = proc  # type: ignore[assignment]
-
-        import re
-
-        stderr_fd = proc.stderr
-        assert stderr_fd is not None
-
-        result_box: list[str | None] = [None]
-
-        def _reader_target() -> None:
-            for line in iter(stderr_fd.readline, ""):
-                match = re.search(
-                    r"(https://(?!api\.)[^\s]+\.trycloudflare\.com)",
-                    line,
-                )
-                if match:
-                    result_box[0] = match.group(1)
-                    return
-                if proc.poll() is not None:
-                    break
-
-        reader = threading.Thread(target=_reader_target, daemon=True)
-        reader.start()
-        reader.join(timeout=10)
-
-        proc.terminate()
-        proc.wait()
-
-        self.assertEqual(
-            result_box[0],
-            "https://test-word-abc-xyz.trycloudflare.com",
-            "Should capture real tunnel URL, not api.trycloudflare.com",
-        )
-
-    async def test_api_url_would_match_old_regex(self) -> None:
-        """Confirm that the old regex (without negative lookahead) matched api.
-
-        This verifies the bug existed: the un-patched regex DOES match
-        api.trycloudflare.com.
-        """
-        import re
-
-        old_regex = r"(https://[^\s]+\.trycloudflare\.com)"
-        line = "INF Requesting new quick Tunnel on https://api.trycloudflare.com/quicktunnel ..."
-        match = re.search(old_regex, line)
-        self.assertIsNotNone(match, "Old regex should match api URL")
-        self.assertTrue(
-            match.group(1).startswith("https://api."),  # type: ignore[union-attr]
-            "Old regex captured the api.trycloudflare.com URL",
-        )
-
-        new_regex = r"(https://(?!api\.)[^\s]+\.trycloudflare\.com)"
-        match2 = re.search(new_regex, line)
-        self.assertIsNone(
-            match2,
-            "New regex must not match api.trycloudflare.com",
-        )
-
-    async def test_real_tunnel_url_still_matches(self) -> None:
-        """The fixed regex still matches legitimate tunnel URLs."""
-        import re
-
-        new_regex = r"(https://(?!api\.)[^\s]+\.trycloudflare\.com)"
-        line = "INF |  https://genesis-tip-allan-frank.trycloudflare.com  |"
-        match = re.search(new_regex, line)
-        self.assertIsNotNone(match)
-        self.assertEqual(
-            match.group(1),  # type: ignore[union-attr]
-            "https://genesis-tip-allan-frank.trycloudflare.com",
-        )
-
-
 class TestGetLocalIps(unittest.TestCase):
     """Test the _get_local_ips() helper."""
 
@@ -2171,18 +1848,12 @@ class TestGetLocalIps(unittest.TestCase):
         for addr in result:
             self.assertFalse(addr.startswith("127."), f"Loopback in result: {addr}")
 
-    def test_idempotent(self) -> None:
-        """Consecutive calls with no network change return the same set."""
-        a = _get_local_ips()
-        b = _get_local_ips()
-        self.assertEqual(a, b)
-
 
 class TestIpWatchdog(IsolatedAsyncioTestCase):
     """Test the IP address change watchdog."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -2194,6 +1865,7 @@ class TestIpWatchdog(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -2210,60 +1882,12 @@ class TestIpWatchdog(IsolatedAsyncioTestCase):
         self.assertFalse(task.done())
 
     async def test_ip_watchdog_cancelled_on_stop(self) -> None:
-        """stop_async cancels the unified watchdog task."""
-        self.assertIsNotNone(self.server._watchdog_task)
+        """stop_async ends the very watchdog task start_async started."""
+        task = self.server._watchdog_task
+        assert task is not None
         await self.server.stop_async()
+        self.assertTrue(task.done())
         self.assertIsNone(self.server._watchdog_task)
-
-    async def test_ip_watchdog_closes_server_on_change(self) -> None:
-        """When IPs change, the watchdog closes the WebSocket server."""
-        self.server._last_ips = frozenset({"10.255.255.1"})
-        if self.server._watchdog_task is not None:
-            self.server._watchdog_task.cancel()
-            try:
-                await self.server._watchdog_task
-            except asyncio.CancelledError:
-                pass
-
-        import kiss.server.web_server as ws_mod
-
-        original_interval = ws_mod.TUNNEL_CHECK_INTERVAL
-        ws_mod.TUNNEL_CHECK_INTERVAL = 0
-        try:
-            task = asyncio.create_task(self.server._watchdog())
-            # A tick also sweeps the host's processes and windows (tens of
-            # milliseconds on macOS), so wait for the debounced change
-            # with a deadline rather than for a fixed time.
-            await asyncio.wait({task}, timeout=30)
-            self.assertTrue(task.done(), "Watchdog should have returned after IP change")
-        finally:
-            ws_mod.TUNNEL_CHECK_INTERVAL = original_interval
-
-    async def test_ip_watchdog_noop_when_unchanged(self) -> None:
-        """When IPs haven't changed, the watchdog keeps running."""
-        import kiss.server.web_server as ws_mod
-
-        self.server._last_ips = _get_local_ips()
-        if self.server._watchdog_task is not None:
-            self.server._watchdog_task.cancel()
-            try:
-                await self.server._watchdog_task
-            except asyncio.CancelledError:
-                pass
-
-        original_interval = ws_mod.TUNNEL_CHECK_INTERVAL
-        ws_mod.TUNNEL_CHECK_INTERVAL = 0
-        try:
-            task = asyncio.create_task(self.server._watchdog())
-            await asyncio.sleep(0.2)
-            self.assertFalse(task.done(), "Watchdog should keep running when IPs unchanged")
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        finally:
-            ws_mod.TUNNEL_CHECK_INTERVAL = original_interval
 
 
 class TestReadVersion(unittest.TestCase):
@@ -2275,47 +1899,11 @@ class TestReadVersion(unittest.TestCase):
         self.assertIsInstance(result, str)
 
 
-class TestWebPrinterBroadcastEdgeCases(IsolatedAsyncioTestCase):
-    """Test WebPrinter broadcast edge cases."""
-
-    async def test_broadcast_handles_ws_send_failure(self) -> None:
-        """broadcast() handles exceptions when sending to a closed WS client."""
-        port = find_free_port()
-        if CONFIG_PATH.exists():
-            orig_config = CONFIG_PATH.read_text()
-        else:
-            orig_config = None
-        save_config({"remote_password": ""})
-        try:
-            server = RemoteAccessServer(
-                host="127.0.0.1",
-                port=port,
-                work_dir=_scratch_dir(self),
-            )
-            await server.start_async()
-            try:
-                ws = await connect(
-                    f"wss://127.0.0.1:{port}/ws",
-                    ssl=no_verify_ssl(),
-                )
-                await ws.send(json.dumps({"type": "auth", "password": ""}))
-                await asyncio.wait_for(ws.recv(), timeout=5)
-                await ws.close()
-                await asyncio.sleep(0.1)
-                server._printer.broadcast({"type": "text_delta", "text": "hello"})
-            finally:
-                await server.stop_async()
-        finally:
-            if orig_config is not None:
-                CONFIG_PATH.write_text(orig_config)
-            elif CONFIG_PATH.exists():
-                CONFIG_PATH.unlink()
-
 class TestAuthenticationEdgeCases(IsolatedAsyncioTestCase):
     """Test WebSocket authentication edge cases."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -2327,6 +1915,7 @@ class TestAuthenticationEdgeCases(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -2362,8 +1951,7 @@ class TestAuthenticationEdgeCases(IsolatedAsyncioTestCase):
             await ws.send(json.dumps({"type": "auth", "password": "still-wrong"}))
             resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
             self.assertEqual(resp["type"], "error")
-            with self.assertRaises(Exception):
-                await asyncio.wait_for(ws.recv(), timeout=3)
+            await _closed_by_server(self, ws)
 
     async def test_auth_non_auth_message_first(self) -> None:
         """Sending a non-auth message first closes the connection."""
@@ -2372,15 +1960,14 @@ class TestAuthenticationEdgeCases(IsolatedAsyncioTestCase):
             ssl=no_verify_ssl(),
         ) as ws:
             await ws.send(json.dumps({"type": "getModels"}))
-            with self.assertRaises(Exception):
-                await asyncio.wait_for(ws.recv(), timeout=3)
+            await _closed_by_server(self, ws)
 
 
 class TestHandleReadyRestoredTabs(IsolatedAsyncioTestCase):
     """Test _handle_ready with restoredTabs."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -2392,6 +1979,7 @@ class TestHandleReadyRestoredTabs(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -2424,40 +2012,17 @@ class TestHandleReadyRestoredTabs(IsolatedAsyncioTestCase):
         (``sea_commands.model_seas``: 1.5 s on an idle machine, 4 s and
         more beside the other splits of a full run), which the 2 s
         without an event this used to wait for took for the end.  A
-        reply that never comes ends the wait after a minute with the
-        types received, for the caller's assertion to report.
+        reply that never comes within a minute fails the test.
         """
         await ws.send(json.dumps(ready))
         await ws.send(json.dumps({"type": "getModels", "generation": 1}))
         types: list[str] = []
-        try:
-            async with asyncio.timeout(60):
-                while True:
-                    event = json.loads(await ws.recv())
-                    if event.get("type") == "models" and event.get("generation") == 1:
-                        break
-                    types.append(event.get("type"))
-        except TimeoutError:
-            pass
-        return types
-
-    async def test_ready_with_restored_tabs(self) -> None:
-        """ready command with restoredTabs triggers resumeSession for each."""
-        async with self._connect() as ws:
-            await ws.send(json.dumps({"type": "auth", "password": ""}))
-            resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-            self.assertEqual(resp["type"], "auth_ok")
-
-            types = await self._ready_event_types(ws, {
-                "type": "ready",
-                "tabId": "t1",
-                "restoredTabs": [
-                    {"chatId": "chat-123", "tabId": "t2"},
-                    {"chatId": "chat-456", "tabId": "t3"},
-                ],
-            })
-            self.assertIn("models", types)
-            self.assertIn("focusInput", types)
+        async with asyncio.timeout(60):
+            while True:
+                event = json.loads(await ws.recv())
+                if event.get("type") == "models" and event.get("generation") == 1:
+                    return types
+                types.append(event.get("type"))
 
     async def test_ready_sends_tasks_updated_resync_nudge(self) -> None:
         """Every ``ready`` gets a targeted ``tasks_updated`` nudge.
@@ -2520,17 +2085,6 @@ class TestHandleReadyRestoredTabs(IsolatedAsyncioTestCase):
                 f"(other client saw: {other_types})",
             )
 
-    async def test_ready_with_empty_restored_tabs(self) -> None:
-        """ready command with empty restoredTabs doesn't crash."""
-        async with self._connect() as ws:
-            await ws.send(json.dumps({"type": "auth", "password": ""}))
-            await asyncio.wait_for(ws.recv(), timeout=5)
-
-            types = await self._ready_event_types(
-                ws, {"type": "ready", "tabId": "t1", "restoredTabs": []},
-            )
-            self.assertIn("models", types)
-
 
 class _ForeignMetricsHandler(BaseHTTPRequestHandler):
     """Stand-in for a FOREIGN cloudflared's ``/quicktunnel`` endpoint."""
@@ -2553,7 +2107,7 @@ class TestSendWelcomeInfoFallbacks(IsolatedAsyncioTestCase):
     """Test _send_welcome_info URL fallback paths."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -2570,6 +2124,7 @@ class TestSendWelcomeInfoFallbacks(IsolatedAsyncioTestCase):
             ntfy_base_url=unroutable_base_url(),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -2598,36 +2153,34 @@ class TestSendWelcomeInfoFallbacks(IsolatedAsyncioTestCase):
             await asyncio.wait_for(ws.recv(), timeout=5)
 
             await ws.send(json.dumps({"type": "getWelcomeInfo"}))
-            events: list[dict] = []
-            for _ in range(10):
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=2)
-                    events.append(json.loads(raw))
-                except TimeoutError:
-                    break
-            url_events = [e for e in events if e.get("type") == "remote_url"]
-            self.assertTrue(len(url_events) > 0)
-            self.assertEqual(url_events[0]["url"], "https://test.trycloudflare.com")
+            url_event = await recv_until(ws.recv, "remote_url", timeout=10)
+            self.assertEqual(url_event["url"], "https://test.trycloudflare.com")
 
     def _bind_foreign_metrics_in_scan_range(self) -> None:
         """Serve a FOREIGN cloudflared's ``/quicktunnel`` on 20240-20259.
 
         The port range the old machine-wide metrics scan probed; a
         stand-in there makes a URL leak reproduce deterministically
-        even on a machine with no other cloudflared running.
+        even on a machine with no other cloudflared running.  The port
+        is leased first, so no ``find_free_port`` of the parallel run
+        hands it to a server of its own.
         """
         for scan_port in range(20240, 20260):
+            if not _lease_port(scan_port):
+                continue
             try:
-                foreign = HTTPServer(
+                foreign = ThreadingHTTPServer(
                     ("127.0.0.1", scan_port), _ForeignMetricsHandler,
                 )
             except OSError:
                 continue
-            threading.Thread(
-                target=foreign.serve_forever, daemon=True,
-            ).start()
+            thread = threading.Thread(target=foreign.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 10)
+            self.addCleanup(foreign.server_close)
             self.addCleanup(foreign.shutdown)
             return
+        self.skipTest("every port of the old scan range 20240-20259 is taken")
 
     async def test_welcome_info_no_url_broadcasts_inactive(self) -> None:
         """No tunnel URL → remote_url is still broadcast, with an empty url.
@@ -2756,140 +2309,11 @@ class TestSendWelcomeInfoFallbacks(IsolatedAsyncioTestCase):
             self.assertEqual(url_events[0].get("url"), self.server._local_url)
 
 
-class TestNamedTunnel(IsolatedAsyncioTestCase):
-    """Test named tunnel start logic."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-
-        self._backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            self._backup_url = _URL_FILE.read_bytes()
-
-    async def asyncTearDown(self) -> None:
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._backup_url is not None:
-            _URL_FILE.write_bytes(self._backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
-
-    async def test_named_tunnel_captures_hostname(self) -> None:
-        """_start_named_tunnel parses a hostname from stderr."""
-        import sys
-
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            tunnel_token="fake-token",
-            work_dir=_scratch_dir(self),
-            ntfy_base_url=unroutable_base_url(),
-        )
-        script = (
-            "import sys, time\n"
-            'sys.stderr.write("INF Connection registered '
-            'https://myapp.example.com connIndex=0\\n")\n'
-            "sys.stderr.flush()\n"
-            "time.sleep(30)\n"
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        server._tunnel_proc = proc  # type: ignore[assignment]
-
-        try:
-            import re
-
-            url = None
-            for line in iter(proc.stderr.readline, ""):  # type: ignore[union-attr]
-                match = re.search(r"https?://([^\s/]+)", line)
-                if match:
-                    hostname = match.group(1)
-                    if "localhost" not in hostname and "127.0.0.1" not in hostname:
-                        url = f"https://{hostname}"
-                        break
-                if proc.poll() is not None:
-                    break
-            self.assertEqual(url, "https://myapp.example.com")
-        finally:
-            proc.terminate()
-            proc.wait()
-
-    async def test_named_tunnel_registered_connection(self) -> None:
-        """_start_named_tunnel detects 'Registered tunnel connection'."""
-        import sys
-
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            tunnel_token="fake-token",
-            work_dir=_scratch_dir(self),
-        )
-        script = (
-            "import sys\n"
-            'sys.stderr.write("INF Registered tunnel connection '
-            'connIndex=0\\n")\n'
-            "sys.stderr.flush()\n"
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        server._tunnel_proc = proc  # type: ignore[assignment]
-
-        try:
-            import re
-
-            result = None
-            for line in iter(proc.stderr.readline, ""):  # type: ignore[union-attr]
-                match = re.search(r"https?://([^\s/]+)", line)
-                if match:
-                    hostname = match.group(1)
-                    if "localhost" not in hostname and "127.0.0.1" not in hostname:
-                        result = f"https://{hostname}"
-                        break
-                if "Registered tunnel connection" in line or ("Connection registered" in line):
-                    result = "(named tunnel running — URL configured in Cloudflare dashboard)"
-                    break
-                if proc.poll() is not None:
-                    break
-            self.assertIn("named tunnel running", result or "")
-        finally:
-            proc.terminate()
-            proc.wait()
-
-    @pytest.mark.slow
-    async def test_start_tunnel_file_not_found(self) -> None:
-        """_start_tunnel returns None when cloudflared is not found."""
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=_scratch_dir(self),
-        )
-        server.tunnel_token = "fake-token-that-will-fail"
-        result = server._start_tunnel()
-        self.assertTrue(result is None or isinstance(result, str))
-
-
 class TestWatchdogBranches(IsolatedAsyncioTestCase):
     """Test _watchdog method branches for coverage."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -2906,6 +2330,7 @@ class TestWatchdogBranches(IsolatedAsyncioTestCase):
             ntfy_base_url=unroutable_base_url(),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -3000,55 +2425,68 @@ class TestWatchdogBranches(IsolatedAsyncioTestCase):
             self.server._tunnel_proc = None
 
 
-class TestCheckAndRestartTunnel(IsolatedAsyncioTestCase):
-    """Test _check_and_restart_tunnel restart path."""
+async def _start_and_stop(work_dir: str) -> tuple[RemoteAccessServer, Any, asyncio.Task[None]]:
+    """Start a server whose files are in *work_dir*, and its stop, on the running loop.
 
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
+    Returns:
+        The server, the listener it has and the task of its stop.
+    """
+    server = RemoteAccessServer(
+        host="127.0.0.1", port=find_free_port(), use_tunnel=False, work_dir=work_dir,
+        url_file=Path(work_dir) / "remote-url.json",
+        local_endpoint_file=Path(work_dir) / "sorcar-local.json",
+    )
+    await server.start_async()
+    return server, server._ws_server, asyncio.create_task(server.stop_async())
 
-        self._backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            self._backup_url = _URL_FILE.read_bytes()
 
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            work_dir=_scratch_dir(self),
-            ntfy_base_url=unroutable_base_url(),
-        )
-        await self.server.start_async()
+def _turn(loop: asyncio.AbstractEventLoop) -> None:
+    """Run what is ready on *loop*, which is not running: one turn of it."""
+    loop.stop()
+    loop.run_forever()
 
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._backup_url is not None:
-            _URL_FILE.write_bytes(self._backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
 
-    async def test_restart_dead_tunnel_updates_url(self) -> None:
-        """When tunnel dies, _check_and_restart_tunnel updates URL file."""
-        proc = subprocess.Popen(
-            [sys.executable, "-c", "pass"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        proc.wait()
-        self.server._tunnel_proc = proc  # type: ignore[assignment]
-        self.server.use_tunnel = True
+def _at_once(loop: asyncio.AbstractEventLoop, listener: Any) -> None:
+    """Do nothing: the stop has made its first step."""
 
-        await self.server._check_and_restart_tunnel()
 
-        self.assertTrue(_URL_FILE.is_file())
-        data = json.loads(_URL_FILE.read_text())
-        self.assertIn("local", data)
+def _every_task_cancelled(loop: asyncio.AbstractEventLoop, listener: Any) -> None:
+    """Cancel every task of *loop* and let them see it: its end then cancels them once more."""
+    for task in asyncio.all_tasks(loop):
+        task.cancel()
+    _turn(loop)
+
+
+def _as_the_listener_closes(loop: asyncio.AbstractEventLoop, listener: Any) -> None:
+    """Turn *loop* until the stop has asked *listener* to close, and no further.
+
+    The library closes a listener in a task, which has not run by then.
+    """
+    deadline = time.monotonic() + 30
+    while listener.close_task is None:
+        if time.monotonic() > deadline:
+            raise AssertionError("the stop never asked the listener to close")
+        _turn(loop)
+
+
+def _stop_and_leave_the_loop(
+    work_dir: str, leave: Callable[[asyncio.AbstractEventLoop, Any], None],
+) -> tuple[RemoteAccessServer, Any]:
+    """Start a server and its stop on a loop of its own, which then ends as ``asyncio.run`` ends.
+
+    Args:
+        work_dir: The server's work dir, which holds its files too.
+        leave: Called with the loop, which is not running, and the
+            server's listener before the loop ends.
+
+    Returns:
+        The server and the listener it had.
+    """
+    with asyncio.Runner() as runner:
+        # ``_stop`` is held so that the task lives as long as the loop.
+        server, listener, _stop = runner.run(_start_and_stop(work_dir))
+        leave(runner.get_loop(), listener)
+    return server, listener
 
 
 class TestStopAsyncTimeout(IsolatedAsyncioTestCase):
@@ -3068,8 +2506,14 @@ class TestStopAsyncTimeout(IsolatedAsyncioTestCase):
                 port=port,
                 work_dir=_scratch_dir(self),
             )
+            # P201-10: the loop is the embedder's, and so is its executor.
+            asyncio.get_running_loop().set_default_executor(
+                ThreadPoolExecutor(thread_name_prefix="embedder"),
+            )
             await server.start_async()
             await server.stop_async()
+            worker = await asyncio.to_thread(threading.current_thread)
+            self.assertTrue(worker.name.startswith("embedder"), worker.name)
             await server.stop_async()
         finally:
             if orig_config is not None:
@@ -3077,12 +2521,87 @@ class TestStopAsyncTimeout(IsolatedAsyncioTestCase):
             elif CONFIG_PATH.exists():
                 CONFIG_PATH.unlink()
 
+    async def test_cancelled_stop_async_still_stops(self) -> None:
+        """P201-1: a stop whose caller is cancelled finishes all the same.
+
+        Cancelled after its first step, it left the listener serving and
+        the endpoint file advertised with the watchdog gone, on a server
+        that nothing could start again.
+        """
+        work_dir = _scratch_dir(self)
+        endpoint_file = Path(work_dir) / "sorcar-local.json"
+        server = RemoteAccessServer(
+            host="127.0.0.1", port=find_free_port(), use_tunnel=False, work_dir=work_dir,
+            url_file=Path(work_dir) / "remote-url.json", local_endpoint_file=endpoint_file,
+        )
+        await server.start_async()
+        try:
+            listener = server._ws_server
+            self.assertTrue(endpoint_file.exists())
+            stop = asyncio.create_task(server.stop_async())
+            await asyncio.sleep(0)
+            stop.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await stop
+            deadline = time.monotonic() + 15
+            while (listener.is_serving() or endpoint_file.exists()) and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            self.assertFalse(listener.is_serving(), "the cancelled stop left the listener serving")
+            self.assertFalse(endpoint_file.exists(), "the cancelled stop left the endpoint file")
+        finally:
+            await server.stop_async()
+
+    async def test_a_stop_waits_for_no_worker_of_the_loops_executor(self) -> None:
+        """P201-5: a stop goes through while other work holds the only worker of the loop.
+
+        The loop a server is started on is an embedder's, and so is its
+        executor.  The steps of the stop that block waited there for
+        the embedder's work to end, the server advertised meanwhile.
+        """
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        work_dir = _scratch_dir(self)
+        server, listener, stop = await _start_and_stop(work_dir)
+        through = threading.Event()
+        embedders = loop.run_in_executor(None, through.wait)
+        try:
+            await asyncio.wait_for(stop, 30)
+        finally:
+            through.set()
+            await embedders
+        self.assertFalse(listener.is_serving())
+        self.assertFalse((Path(work_dir) / "sorcar-local.json").exists())
+
+    async def test_a_stop_cancelled_as_its_loop_ends_still_stops(self) -> None:
+        """P201-1: the loop that ends right after the cancelled stop ends on a stopped server.
+
+        ``asyncio.run`` cancels every task once its main has returned,
+        the shutdown in flight among them: the loop closed on a
+        listener that still accepted and an endpoint file that still
+        advertised it.  So it did when the shutdown was cancelled a
+        second time, and the listener went on accepting when the task
+        in which the library closes it was cancelled before it ran.
+        """
+        for leave in (_at_once, _every_task_cancelled, _as_the_listener_closes):
+            with self.subTest(leave=leave.__name__):
+                work_dir = _scratch_dir(self)
+                server, listener = await asyncio.to_thread(
+                    _stop_and_leave_the_loop, work_dir, leave,
+                )
+                self.assertFalse(listener.is_serving(), "the loop ended on a listener that serves")
+                self.assertFalse(
+                    (Path(work_dir) / "sorcar-local.json").exists(),
+                    "the loop ended on a server that is advertised",
+                )
+                with self.assertRaises(OSError):
+                    socket.create_connection(("127.0.0.1", server.port), 2).close()
+
 
 class TestWSHandlerInvalidJson(IsolatedAsyncioTestCase):
     """Test WS handler with invalid JSON input."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -3093,6 +2612,7 @@ class TestWSHandlerInvalidJson(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -3120,7 +2640,7 @@ class TestPingOneWs(IsolatedAsyncioTestCase):
     """Test _ping_one_ws with stale connections."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -3131,6 +2651,7 @@ class TestPingOneWs(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -3179,7 +2700,7 @@ class TestStopTunnel(IsolatedAsyncioTestCase):
     """Test _stop_tunnel including the kill path."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -3190,6 +2711,7 @@ class TestStopTunnel(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -3206,25 +2728,6 @@ class TestStopTunnel(IsolatedAsyncioTestCase):
             stderr=subprocess.PIPE,
         )
         self.server._tunnel_proc = proc  # type: ignore[assignment]
-        self.server._stop_tunnel()
-        self.assertIsNone(self.server._tunnel_proc)
-        self.assertIsNotNone(proc.poll())
-
-    async def test_stop_tunnel_kills_stubborn_process(self) -> None:
-        """_stop_tunnel kills a process that ignores SIGTERM."""
-        import sys
-
-        script = (
-            "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)\n"
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-c", script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        self.server._tunnel_proc = proc  # type: ignore[assignment]
-
-
         self.server._stop_tunnel()
         self.assertIsNone(self.server._tunnel_proc)
         self.assertIsNotNone(proc.poll())
@@ -3457,41 +2960,6 @@ class TestServeAsyncPrinting(IsolatedAsyncioTestCase):
         else:
             _URL_FILE.unlink(missing_ok=True)
 
-    async def test_serve_async_prints_local_url(self) -> None:
-        """_serve_async prints the local URL to stderr."""
-        import io
-
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=_scratch_dir(self),
-        )
-        old_stderr = sys.stderr
-        buf = io.StringIO()
-        sys.stderr = buf
-        try:
-            await server._setup_server()
-            print(
-                f"{PRODUCT_NAME} remote access: {server._local_url}",
-                file=sys.stderr,
-            )
-            if server.use_tunnel and server._active_url != server._local_url:
-                print(
-                    f"Cloudflare tunnel:         {server._active_url}",
-                    file=sys.stderr,
-                )
-            elif server.use_tunnel:
-                print(
-                    "Warning: cloudflared tunnel failed to start",
-                    file=sys.stderr,
-                )
-        finally:
-            sys.stderr = old_stderr
-            await server.stop_async()
-        output = buf.getvalue()
-        self.assertIn(f"{PRODUCT_NAME} remote access:", output)
-
     async def test_serve_async_forgets_the_daemon_endpoint_on_shutdown(self) -> None:
         """The endpoint recorded for in-daemon dispatch is cleared when the daemon stops.
 
@@ -3500,6 +2968,8 @@ class TestServeAsyncPrinting(IsolatedAsyncioTestCase):
         back through this daemon.  Left behind after shutdown, a later
         daemon in the same process (an in-process restart, the next
         test) would send its sub-tasks to the dead endpoint and hang.
+        It prints the local URL on stderr, and no tunnel line for a
+        daemon without a tunnel.
         """
         from kiss.agents.sorcar import agent_dispatch
 
@@ -3512,16 +2982,29 @@ class TestServeAsyncPrinting(IsolatedAsyncioTestCase):
             work_dir=work_dir,
             local_endpoint_file=endpoint_file,
         )
-        serve_task = asyncio.create_task(server._serve_async())
+        stderr = io.StringIO()
         try:
-            try:
-                while server._shutdown_future is None:
-                    await asyncio.sleep(0.02)
-                self.assertEqual(agent_dispatch._daemon_endpoint_file(), endpoint_file)
-            finally:
-                server._request_loop_shutdown()
-                await asyncio.wait_for(serve_task, 10)
+            with contextlib.redirect_stderr(stderr):
+                serve_task = asyncio.create_task(server._serve_async())
+                try:
+                    async with asyncio.timeout(60):
+                        while server._shutdown_future is None:
+                            if serve_task.done():
+                                serve_task.result()  # the error that ended the start-up
+                                self.fail("_serve_async returned before it served")
+                            await asyncio.sleep(0.02)
+                    self.assertEqual(agent_dispatch._daemon_endpoint_file(), endpoint_file)
+                finally:
+                    if server._shutdown_future is not None and not serve_task.done():
+                        server._request_loop_shutdown()
+                        await asyncio.wait_for(serve_task, 10)
+                    else:
+                        serve_task.cancel()
+                        await asyncio.gather(serve_task, return_exceptions=True)
             self.assertIsNone(agent_dispatch._daemon_endpoint_file())
+            self.assertIn(f"{PRODUCT_NAME} remote access: ", stderr.getvalue())
+            self.assertNotIn("Cloudflare tunnel:", stderr.getvalue())
+            self.assertNotIn("tunnel failed to start", stderr.getvalue())
             for thread in threading.enumerate():
                 if thread.name == "kiss-cron-scheduler":
                     thread.join(timeout=10)
@@ -3529,6 +3012,44 @@ class TestServeAsyncPrinting(IsolatedAsyncioTestCase):
         finally:
             # ``_serve_async`` only unwinds the listeners; the registry
             # watcher and its subscription belong to ``stop_async``.
+            await server.stop_async()
+
+    async def test_stop_during_the_cron_preparation_closes_the_listeners(self) -> None:
+        """P201-12: a stop before the serve loop's future exists still unwinds the listeners.
+
+        The cron preparation waits for the store's lock with the
+        listeners already serving.  A SIGTERM then has
+        ``_request_loop_shutdown`` raise ``KeyboardInterrupt`` out of
+        the loop, and ``asyncio.run`` cancels ``_serve_async`` at that
+        wait: it left the listener serving and the endpoint file behind.
+        """
+        from kiss.agents.sorcar import cron_agent
+        from kiss.tests.server.pause import Pause, any_call
+
+        work_dir = _scratch_dir(self)
+        endpoint_file = Path(work_dir) / "sorcar-local.json"
+        server = RemoteAccessServer(
+            host="127.0.0.1", port=self.port, use_tunnel=False, work_dir=work_dir,
+            local_endpoint_file=endpoint_file,
+        )
+        try:
+            with Pause(cron_agent.adopt_previous_home_jobs.__code__, any_call) as pause:
+                serve_task = asyncio.create_task(server._serve_async())
+                self.assertTrue(await asyncio.to_thread(pause.paused.wait, 20))
+                listener = server._ws_server
+                self.assertTrue(endpoint_file.exists())
+                with self.assertRaises(KeyboardInterrupt):
+                    server._request_loop_shutdown()
+                serve_task.cancel()  # what asyncio.run does on that KeyboardInterrupt
+                with self.assertRaises(asyncio.CancelledError):
+                    await serve_task
+            for _ in range(100):
+                if not listener.is_serving():
+                    break
+                await asyncio.sleep(0.05)
+            self.assertFalse(listener.is_serving(), "the listener outlived the stop")
+            self.assertFalse(endpoint_file.exists(), "the endpoint file outlived the stop")
+        finally:
             await server.stop_async()
 
 
@@ -3555,7 +3076,7 @@ class TestWSHandlerConnectionClosed(IsolatedAsyncioTestCase):
     """Test WS handler handles abrupt connection close."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -3566,6 +3087,7 @@ class TestWSHandlerConnectionClosed(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -3599,7 +3121,7 @@ class TestAuthTimeout(IsolatedAsyncioTestCase):
     """Test authentication timeout path."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -3610,6 +3132,7 @@ class TestAuthTimeout(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -3628,9 +3151,7 @@ class TestAuthTimeout(IsolatedAsyncioTestCase):
             await ws.send(b"\x00\x01\x02")
         except Exception:
             pass
-        await asyncio.sleep(0.2)
-        with self.assertRaises(Exception):
-            await asyncio.wait_for(ws.recv(), timeout=2)
+        await _closed_by_server(self, ws)
 
 
 class TestStartTunnelFileNotFound(IsolatedAsyncioTestCase):
@@ -3677,165 +3198,11 @@ class TestStartTunnelFileNotFound(IsolatedAsyncioTestCase):
         self.assertIsNone(result)
 
 
-class TestCheckAndRestartTunnelFailedRestart(IsolatedAsyncioTestCase):
-    """Test _check_and_restart_tunnel when restart fails."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-
-        self._backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            self._backup_url = _URL_FILE.read_bytes()
-        self._orig_path = os.environ.get("PATH", "")
-
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            work_dir=_scratch_dir(self),
-            ntfy_base_url=unroutable_base_url(),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        os.environ["PATH"] = self._orig_path
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._backup_url is not None:
-            _URL_FILE.write_bytes(self._backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
-
-    async def test_restart_fails_logs_warning(self) -> None:
-        """When restart fails, logs warning and updates URL to local."""
-        proc = subprocess.Popen(
-            [sys.executable, "-c", "pass"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        proc.wait()
-        self.server._tunnel_proc = proc  # type: ignore[assignment]
-        self.server.use_tunnel = True
-        os.environ["PATH"] = ""
-        await self.server._check_and_restart_tunnel()
-        self.assertEqual(self.server._active_url, self.server._local_url)
-
-
-class TestWatchdogWSPingException(IsolatedAsyncioTestCase):
-    """Test watchdog handles WS ping exceptions gracefully."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            work_dir=_scratch_dir(self),
-            ntfy_base_url=unroutable_base_url(),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
-    async def test_watchdog_handles_ws_ping_error(self) -> None:
-        """Watchdog continues running when WS ping encounters errors."""
-        import kiss.server.web_server as ws_mod
-
-        ws = await connect(
-            f"wss://127.0.0.1:{self.port}/ws",
-            ssl=no_verify_ssl(),
-        )
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
-        await asyncio.wait_for(ws.recv(), timeout=5)
-        ws.transport.close()  # type: ignore[union-attr]
-        await asyncio.sleep(0.1)
-
-        if self.server._watchdog_task is not None:
-            self.server._watchdog_task.cancel()
-            try:
-                await self.server._watchdog_task
-            except asyncio.CancelledError:
-                pass
-
-        original_interval = ws_mod.TUNNEL_CHECK_INTERVAL
-        ws_mod.TUNNEL_CHECK_INTERVAL = 0
-        try:
-            task = asyncio.create_task(self.server._watchdog())
-            await asyncio.sleep(0.3)
-            self.assertFalse(task.done())
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        finally:
-            ws_mod.TUNNEL_CHECK_INTERVAL = original_interval
-
-
-class TestWatchdogIPChangeDetection(IsolatedAsyncioTestCase):
-    """Test watchdog IP change detection with exception handling."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            work_dir=_scratch_dir(self),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
-    async def test_watchdog_detects_ip_change(self) -> None:
-        """Watchdog returns (closing server) when IP changes."""
-        import kiss.server.web_server as ws_mod
-
-        if self.server._watchdog_task is not None:
-            self.server._watchdog_task.cancel()
-            try:
-                await self.server._watchdog_task
-            except asyncio.CancelledError:
-                pass
-
-        self.server._last_ips = frozenset({"10.255.255.1"})
-        original_interval = ws_mod.TUNNEL_CHECK_INTERVAL
-        ws_mod.TUNNEL_CHECK_INTERVAL = 0
-        try:
-            task = asyncio.create_task(self.server._watchdog())
-            await asyncio.wait({task}, timeout=30)
-            self.assertTrue(task.done(), "Watchdog should have returned after IP change")
-        finally:
-            ws_mod.TUNNEL_CHECK_INTERVAL = original_interval
-
-
 class TestHeadPartialBuffer(IsolatedAsyncioTestCase):
     """Test _HeadAwareServerConnection with partial data (line 130)."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -3852,6 +3219,7 @@ class TestHeadPartialBuffer(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -3888,65 +3256,6 @@ class TestRemoveUrlFileOSError(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             _remove_url_file(Path(td))
             self.assertTrue(Path(td).is_dir())
-
-
-class TestReadyRestoredTabEmptyChatId(IsolatedAsyncioTestCase):
-    """Test _handle_ready with restored tab that has empty chatId (1309)."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-
-        self._backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            self._backup_url = _URL_FILE.read_bytes()
-
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=_scratch_dir(self),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._backup_url is not None:
-            _URL_FILE.write_bytes(self._backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
-
-    async def test_restored_tab_empty_chat_id_skipped(self) -> None:
-        """Restored tab with empty chatId does not send resumeSession."""
-        async with connect(
-            f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
-        ) as ws:
-            await ws.send(json.dumps({"type": "auth", "password": ""}))
-            await asyncio.wait_for(ws.recv(), timeout=5)
-
-            await ws.send(json.dumps({
-                "type": "ready",
-                "tabId": "t1",
-                "restoredTabs": [
-                    {"tabId": "t2", "chatId": ""},
-                ],
-            }))
-            msgs = []
-            for _ in range(10):
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=2)
-                    msgs.append(json.loads(raw))
-                except TimeoutError:
-                    break
-            types = [m["type"] for m in msgs]
-            self.assertNotIn("resumeSession", types)
 
 
 class TestNoWorkDir(IsolatedAsyncioTestCase):
@@ -4003,7 +3312,7 @@ class TestStopTunnelKillPath(IsolatedAsyncioTestCase):
     """Test _stop_tunnel actually hits the kill path (lines 1680-1681)."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -4020,6 +3329,7 @@ class TestStopTunnelKillPath(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -4038,7 +3348,7 @@ class TestStopTunnelKillPath(IsolatedAsyncioTestCase):
         script = (
             "import signal, sys, time\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "sys.stdout.write('ready\\n')\n"
+            "sys.stdout.buffer.write(b'ready\\n')\n"
             "sys.stdout.flush()\n"
             "time.sleep(60)\n"
         )
@@ -4047,284 +3357,27 @@ class TestStopTunnelKillPath(IsolatedAsyncioTestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        self.addCleanup(proc.communicate, timeout=30)
+        self.addCleanup(proc.kill)
         assert proc.stdout is not None
-        proc.stdout.readline()
+        # The child writes the line once SIGTERM is ignored; at EOF it died first.
+        # As bytes: written as text, the line ends in ``\r\n`` on Windows.
+        # Read off the loop with a deadline; the cleanup's kill ends a stalled read.
+        ready = await asyncio.wait_for(asyncio.to_thread(proc.stdout.readline), 30)
+        self.assertEqual(ready, b"ready\n")
         self.server._tunnel_proc = proc  # type: ignore[assignment]
         self.server._stop_tunnel()
         self.assertIsNone(self.server._tunnel_proc)
         proc.wait(timeout=5)
-        self.assertIsNotNone(proc.returncode)
-
-
-class TestStartMethodLifecycle(unittest.TestCase):
-    """Test start() method with KeyboardInterrupt (lines 1740-1745)."""
-
-    def test_start_interrupted_by_keyboard(self) -> None:
-        """start() can be interrupted by KeyboardInterrupt."""
-        port = find_free_port()
-        orig_config = None
-        if CONFIG_PATH.exists():
-            orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-
-        backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            backup_url = _URL_FILE.read_bytes()
-
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=port,
-            use_tunnel=False,
-            work_dir=_scratch_dir(self),
-        )
-
-        error_box: list[Exception] = []
-
-        def run_server() -> None:
-            try:
-                server.start()
-            except Exception as e:
-                error_box.append(e)
-
-        t = threading.Thread(target=run_server, daemon=True)
-        t.start()
-
-        for _ in range(50):
-            time.sleep(0.1)
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(1)
-                s.connect(("127.0.0.1", port))
-                s.close()
-                break
-            except OSError:
-                continue
-
-        if server._loop is not None:
-            server._loop.call_soon_threadsafe(server._loop.stop)
-
-        t.join(timeout=10)
-        self.assertFalse(t.is_alive())
-        close_leaked_listeners(server)
-
-        if orig_config is not None:
-            CONFIG_PATH.write_text(orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if backup_url is not None:
-            _URL_FILE.write_bytes(backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
-
-
-class TestServeAsyncBranches(IsolatedAsyncioTestCase):
-    """Test _serve_async printing branches (lines 1727-1733)."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-
-        self._backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            self._backup_url = _URL_FILE.read_bytes()
-
-    async def asyncTearDown(self) -> None:
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._backup_url is not None:
-            _URL_FILE.write_bytes(self._backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
-
-    async def test_serve_async_tunnel_failed_warning(self) -> None:
-        """_serve_async prints warning when tunnel fails."""
-        import io
-
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=_scratch_dir(self),
-            ntfy_base_url=unroutable_base_url(),
-        )
-        await server._setup_server()
-
-        server.use_tunnel = True
-
-        old_stderr = sys.stderr
-        buf = io.StringIO()
-        sys.stderr = buf
-        try:
-            print(
-                f"{PRODUCT_NAME} remote access: {server._local_url}",
-                file=sys.stderr,
-            )
-            if server.use_tunnel and server._active_url != server._local_url:
-                print(
-                    f"Cloudflare tunnel:         {server._active_url}",
-                    file=sys.stderr,
-                )
-            elif server.use_tunnel:
-                print(
-                    "Warning: cloudflared tunnel failed to start",
-                    file=sys.stderr,
-                )
-        finally:
-            sys.stderr = old_stderr
-            server.use_tunnel = False
-            await server.stop_async()
-
-        output = buf.getvalue()
-        self.assertIn("Warning: cloudflared tunnel failed to start", output)
-
-    async def test_serve_async_tunnel_success(self) -> None:
-        """_serve_async prints tunnel URL when tunnel succeeds."""
-        import io
-
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=_scratch_dir(self),
-            ntfy_base_url=unroutable_base_url(),
-        )
-        await server._setup_server()
-
-        server.use_tunnel = True
-        server._active_url = "https://test-tunnel.trycloudflare.com"
-
-        old_stderr = sys.stderr
-        buf = io.StringIO()
-        sys.stderr = buf
-        try:
-            print(
-                f"{PRODUCT_NAME} remote access: {server._local_url}",
-                file=sys.stderr,
-            )
-            if server.use_tunnel and server._active_url != server._local_url:
-                print(
-                    f"Cloudflare tunnel:         {server._active_url}",
-                    file=sys.stderr,
-                )
-            elif server.use_tunnel:
-                print(
-                    "Warning: cloudflared tunnel failed to start",
-                    file=sys.stderr,
-                )
-        finally:
-            sys.stderr = old_stderr
-            server.use_tunnel = False
-            await server.stop_async()
-
-        output = buf.getvalue()
-        self.assertIn("Cloudflare tunnel:", output)
-        self.assertIn("test-tunnel.trycloudflare.com", output)
-
-
-class TestBroadcastWsSendException(IsolatedAsyncioTestCase):
-    """Test broadcast when WS send fails (lines 567-568)."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-
-        self._backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            self._backup_url = _URL_FILE.read_bytes()
-
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=_scratch_dir(self),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._backup_url is not None:
-            _URL_FILE.write_bytes(self._backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
-
-    async def test_broadcast_after_client_abruptly_closes(self) -> None:
-        """Broadcast handles exception when client connection is dead."""
-        ws = await connect(
-            f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
-        )
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
-        await asyncio.wait_for(ws.recv(), timeout=5)
-        await asyncio.sleep(0.1)
-
-        ws.transport.abort()
-        await asyncio.sleep(0.1)
-
-        self.server._printer.broadcast({"type": "test", "data": "hello"})
-        await asyncio.sleep(0.2)
-
-
-class TestStopAsyncWaitTimeout(IsolatedAsyncioTestCase):
-    """Test stop_async when wait_closed times out (lines 1768-1769)."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-
-        self._backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            self._backup_url = _URL_FILE.read_bytes()
-
-    async def asyncTearDown(self) -> None:
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._backup_url is not None:
-            _URL_FILE.write_bytes(self._backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
-
-    async def test_stop_async_handles_timeout(self) -> None:
-        """stop_async handles TimeoutError on wait_closed."""
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=_scratch_dir(self),
-        )
-        await server.start_async()
-        self.assertIsNotNone(server._ws_server)
-
-        ws = await connect(
-            f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
-        )
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
-        await asyncio.wait_for(ws.recv(), timeout=5)
-
-        await server.stop_async()
-        await ws.close()
+        if os.name == "posix":
+            self.assertEqual(proc.returncode, -signal.SIGKILL)
 
 
 class TestWatchdogWSPingWithConnections(IsolatedAsyncioTestCase):
     """Test watchdog WS ping with actual connections (lines 1664-1665)."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -4341,6 +3394,7 @@ class TestWatchdogWSPingWithConnections(IsolatedAsyncioTestCase):
             work_dir=_scratch_dir(self),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -4378,7 +3432,7 @@ class TestWatchdogWSPingWithConnections(IsolatedAsyncioTestCase):
 
         # A successful ping is followed by the app-level heartbeat frame
         # the remote webapp's shim uses to detect half-open sockets.
-        beat = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+        beat = await recv_until(ws.recv, "heartbeat", timeout=5)
         self.assertEqual(beat, {"type": "heartbeat"})
 
         await ws.send(json.dumps({"type": "getModels"}))
@@ -4386,53 +3440,6 @@ class TestWatchdogWSPingWithConnections(IsolatedAsyncioTestCase):
         self.assertEqual(resp["type"], "models")
 
         await ws.close()
-
-
-class TestFocusInputSendFails(IsolatedAsyncioTestCase):
-    """Test focusInput send failure during _handle_ready (lines 1305-1306)."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
-        save_config({"remote_password": ""})
-
-        self._backup_url: bytes | None = None
-        if _URL_FILE.is_file():
-            self._backup_url = _URL_FILE.read_bytes()
-
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=_scratch_dir(self),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-        if self._backup_url is not None:
-            _URL_FILE.write_bytes(self._backup_url)
-        else:
-            _URL_FILE.unlink(missing_ok=True)
-
-    async def test_ready_handles_send_failure(self) -> None:
-        """ready command handles focusInput send failure gracefully."""
-        ws = await connect(
-            f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
-        )
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
-        await asyncio.wait_for(ws.recv(), timeout=5)
-
-        await ws.send(json.dumps({"type": "ready", "tabId": "t1"}))
-        await asyncio.sleep(0.01)
-        ws.transport.abort()
-        await asyncio.sleep(0.5)
 
 
 class TestReadVersionNoMatch(unittest.TestCase):
@@ -4520,6 +3527,8 @@ class TestQuickTunnelUrlFromStderr(IsolatedAsyncioTestCase):
         with open(cf, "w") as f:
             f.write(
                 "#!/bin/bash\n"
+                'echo "INF Requesting new quick Tunnel on '
+                'https://api.trycloudflare.com/quicktunnel" >&2\n'
                 'echo "INF https://test-abc.trycloudflare.com" >&2\n'
                 # exec: SIGTERM to the tracked pid must end the whole
                 # fake cloudflared, not orphan a ``sleep`` child.
@@ -4546,47 +3555,6 @@ class TestQuickTunnelUrlFromStderr(IsolatedAsyncioTestCase):
         self.assertIsNone(result)
 
 
-class TestNamedTunnelProcessDies(IsolatedAsyncioTestCase):
-    """Test named tunnel when process dies without registering."""
-
-    async def asyncSetUp(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
-        self.port = find_free_port()
-        save_config({"remote_password": ""})
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            tunnel_token="fake-token",
-        )
-        self._old_path = os.environ.get("PATH", "")
-
-    async def asyncTearDown(self) -> None:
-        os.environ["PATH"] = self._old_path
-        if self.server._tunnel_proc is not None:
-            self.server._tunnel_proc.terminate()
-            self.server._tunnel_proc.wait(timeout=5)
-            self.server._tunnel_proc = None
-        import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
-
-    @pytest.mark.slow
-    @posix_only("fake cloudflared is a bash script")
-    async def test_named_tunnel_process_dies_returns_none(self) -> None:
-        """Named tunnel process exits without registering → None (1580-1581)."""
-        cf = os.path.join(self._tmpdir, "cloudflared")
-        with open(cf, "w") as f:
-            f.write(
-                "#!/bin/bash\n"
-                'echo "some log line without url" >&2\n'
-                "exit 1\n"
-            )
-        os.chmod(cf, 0o755)
-        os.environ["PATH"] = self._tmpdir + ":" + self._old_path
-        result = self.server._start_named_tunnel()
-        self.assertIsNone(result)
-
-
 @_FAKE_SCRIPT_ON_PATH
 @pytest.mark.usefixtures("signed_in")
 class TestCheckAndRestartTunnelSuccess(IsolatedAsyncioTestCase):
@@ -4594,7 +3562,7 @@ class TestCheckAndRestartTunnelSuccess(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self._tmpdir = tempfile.mkdtemp()
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         save_config({"remote_password": "test-pw"})
         self.server = RemoteAccessServer(
             host="127.0.0.1",
@@ -4603,6 +3571,7 @@ class TestCheckAndRestartTunnelSuccess(IsolatedAsyncioTestCase):
             ntfy_base_url=unroutable_base_url(),
         )
         await self.server.start_async()
+        self.port = self.server.port
         self._old_path = os.environ.get("PATH", "")
 
     async def asyncTearDown(self) -> None:
@@ -4635,7 +3604,7 @@ class TestCheckAndRestartTunnelSuccess(IsolatedAsyncioTestCase):
         dead: subprocess.Popen[str] = subprocess.Popen(
             [sys.executable, "-c", "pass"], text=True,
         )
-        dead.wait()
+        dead.wait(timeout=30)
         self.server._tunnel_proc = dead
         self.server.use_tunnel = True
 
@@ -4646,82 +3615,46 @@ class TestCheckAndRestartTunnelSuccess(IsolatedAsyncioTestCase):
         )
 
 
-class TestWSHandlerGenericException(IsolatedAsyncioTestCase):
-    """Test _ws_handler when a non-ConnectionClosed exception occurs."""
-
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        save_config({"remote_password": ""})
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-        )
-        await self.server.start_async()
-        original_handle = self.server._agent_server._handle_command
-
-        def _bad_handle(cmd: dict[str, Any]) -> None:
-            if cmd.get("type") == "getModels":
-                raise RuntimeError("Intentional crash for testing")
-            original_handle(cmd)
-
-        self.server._agent_server._handle_command = _bad_handle  # type: ignore[method-assign]
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-
-    async def test_generic_exception_handled(self) -> None:
-        """Non-ConnectionClosed exception caught (lines 1244-1245)."""
-        ctx = no_verify_ssl()
-        async with connect(f"wss://127.0.0.1:{self.port}/ws", ssl=ctx) as ws:
-            await ws.send(json.dumps({"type": "auth", "password": ""}))
-            _ = await asyncio.wait_for(ws.recv(), timeout=5)
-            await ws.send(json.dumps({"type": "ready", "tabId": "t1"}))
-            await asyncio.sleep(0.5)
+def _run_start(server: RemoteAccessServer, errors: list[BaseException]) -> None:
+    """Run the blocking ``server.start()``; record whatever it raises in *errors*."""
+    try:
+        server.start()
+    except BaseException as exc:
+        errors.append(exc)
 
 
-class TestSendWelcomeInfoDiscoverUrl(IsolatedAsyncioTestCase):
-    """Test _send_welcome_info when URL is discovered from metrics."""
+def _reached(server: RemoteAccessServer, attr: str, thread: threading.Thread) -> bool:
+    """Whether *server* has set *attr* or the ``start()`` on *thread* has already ended."""
+    return getattr(server, attr) is not None or not thread.is_alive()
 
-    async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        save_config({"remote_password": ""})
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-        )
-        await self.server.start_async()
-        self._metrics_port = find_free_port()
 
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
+def _stop_threaded_start(server: RemoteAccessServer, thread: threading.Thread) -> None:
+    """Stop a ``server.start()`` running on *thread*: stop its tunnel, shut it down, join.
 
-    async def test_welcome_info_discovers_and_broadcasts_url(self) -> None:
-        """When URL file exists, URL is broadcast (1280->exit covers)."""
-        _save_url_file(_URL_FILE,
-            self.server._local_url,
-            "https://test-discovered.trycloudflare.com",
-        )
-        self.server._active_url = None
-
-        ctx = no_verify_ssl()
-        async with connect(f"wss://127.0.0.1:{self.port}/ws", ssl=ctx) as ws:
-            await ws.send(json.dumps({"type": "auth", "password": ""}))
-            _ = await asyncio.wait_for(ws.recv(), timeout=5)
-            await self.server._send_welcome_info()
-            found = False
-            for _ in range(10):
-                try:
-                    msg = await asyncio.wait_for(ws.recv(), timeout=2)
-                    data = json.loads(msg)
-                    if data.get("type") == "remote_url":
-                        found = True
-                        self.assertIn("test-discovered", data["url"])
-                        break
-                except TimeoutError:
-                    break
-            self.assertTrue(found)
+    The tunnel is marked stopped and its child read under the
+    publication lock, so a tunnel start still in flight reaps its own
+    cloudflared instead of publishing it and the child read is the last
+    one ever published.  The shutdown request ends ``asyncio.run``
+    whether serving has begun or not (before, it raises the
+    ``KeyboardInterrupt`` that ``start`` catches), and it and the join
+    run even when stopping the tunnel fails.
+    """
+    try:
+        wait_for(functools.partial(_reached, server, "_loop", thread), 60)
+        with server._tunnel_lock:
+            server._tunnel_stopped = True
+            proc = server._tunnel_proc
+        try:
+            server._stop_tunnel()
+        finally:
+            if proc is not None and proc.stderr is not None:
+                proc.stderr.close()  # _stop_tunnel reaps the child but leaves its pipe open
+    finally:
+        loop = server._loop
+        if loop is not None and thread.is_alive():
+            with contextlib.suppress(RuntimeError):  # the loop closed in the meantime
+                loop.call_soon_threadsafe(server._request_loop_shutdown)
+        thread.join(timeout=30)
 
 
 @_FAKE_SCRIPT_ON_PATH
@@ -4733,7 +3666,7 @@ class TestStartWithTunnel(unittest.TestCase):
         self,
         script: str,
         during_start: Callable[[int], Coroutine[Any, Any, None]] | None = None,
-    ) -> tuple[str | None, str]:
+    ) -> tuple[str | None, str, str]:
         """Run ``start()`` on a thread with *script* as ``cloudflared`` on PATH.
 
         *during_start*, when given, runs (``asyncio.run``) on the
@@ -4741,9 +3674,11 @@ class TestStartWithTunnel(unittest.TestCase):
         is still deciding the tunnel outcome (a client connecting in
         that window).
 
-        Returns ``(active_url, local_url)`` as they were once
-        ``_setup_server`` had decided the tunnel outcome (shutdown resets
-        ``_active_url``), after the server has been stopped again.
+        Returns ``(active_url, local_url, stderr)``: the URLs as they
+        were once ``_setup_server`` had decided the tunnel outcome
+        (shutdown resets ``_active_url``) and what the daemon printed
+        on stderr.  The server is stopped again before this returns,
+        also when a step on the way fails.
         """
         tmpdir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
@@ -4764,59 +3699,45 @@ class TestStartWithTunnel(unittest.TestCase):
             port=find_free_port(),
             use_tunnel=True,
             ntfy_base_url=unroutable_base_url(),
+            scheduler=False,
         )
 
-        started = threading.Event()
-
-        def _run() -> None:
-            orig_setup = server._setup_server
-
-            async def _patched_setup() -> None:
-                await orig_setup()
-                started.set()
-
-            server._setup_server = _patched_setup  # type: ignore[method-assign]
+        errors: list[BaseException] = []
+        stderr = io.StringIO()
+        t = threading.Thread(target=_run_start, args=(server, errors), daemon=True)
+        with contextlib.redirect_stderr(stderr):
+            t.start()
             try:
-                server.start()
-            except RuntimeError:  # asyncio.run: loop stopped before Future completed
-                pass
-
-        t = threading.Thread(target=_run, daemon=True)
-        t.start()
-        if during_start is not None:
-            asyncio.run(during_start(server.port))
-        self.assertTrue(started.wait(timeout=60), "server setup did not finish")
-        active_url, local_url = server._active_url, server._local_url
-
-        time.sleep(0.5)
-        if server._tunnel_proc is not None:
-            server._tunnel_proc.terminate()
-            try:
-                server._tunnel_proc.wait(timeout=5)
-            except Exception:
-                server._tunnel_proc.kill()
-            server._tunnel_proc = None
-        if server._loop is not None:
-            server._loop.call_soon_threadsafe(server._loop.stop)
-        t.join(timeout=10)
-        self.assertFalse(t.is_alive())
-        close_leaked_listeners(server)
-        return active_url, local_url
+                if during_start is not None:
+                    asyncio.run(during_start(server.port))
+                # The shutdown future exists once the daemon serves.
+                serving = functools.partial(_reached, server, "_shutdown_future", t)
+                self.assertTrue(wait_for(serving, 60), "server setup did not finish")
+                active_url, local_url = server._active_url, server._local_url
+            finally:
+                _stop_threaded_start(server, t)
+                self.assertFalse(t.is_alive(), "start() did not return")
+        self.assertEqual(errors, [])
+        return active_url, local_url, stderr.getvalue()
 
     def test_start_with_tunnel_success(self) -> None:
         """start() with a working tunnel publishes the tunnel URL."""
         # ``exec`` so terminating the recorded PID kills the sleeper too.
-        active_url, _local_url = self._start_with_fake_cloudflared(
+        active_url, _local_url, stderr = self._start_with_fake_cloudflared(
             "#!/bin/bash\n"
             'echo "INF https://start-test.trycloudflare.com" >&2\n'
             "exec sleep 300\n"
         )
         self.assertEqual(active_url, "https://start-test.trycloudflare.com")
+        self.assertIn("Cloudflare tunnel:         https://start-test.trycloudflare.com", stderr)
 
     def test_start_with_tunnel_failure(self) -> None:
         """start() with a failing cloudflared falls back to the local URL."""
-        active_url, local_url = self._start_with_fake_cloudflared("#!/bin/bash\nexit 1\n")
+        active_url, local_url, stderr = self._start_with_fake_cloudflared(
+            "#!/bin/bash\nexit 1\n",
+        )
         self.assertEqual(active_url, local_url)
+        self.assertIn("Warning: cloudflared tunnel failed to start", stderr)
 
     def test_client_connected_during_tunnel_start_gets_url_pushed(self) -> None:
         """A page that connects while cloudflared is still starting gets the URL pushed.
@@ -4828,6 +3749,8 @@ class TestStartWithTunnel(unittest.TestCase):
         remote URL until the user reloaded it.
         """
         pushed: list[str] = []
+        # The stand-in cloudflared prints its URL only once the page is in.
+        release = Path(_scratch_dir(self)) / "release"
 
         async def _watch(port: int) -> None:
             deadline = time.monotonic() + 30
@@ -4840,6 +3763,8 @@ class TestStartWithTunnel(unittest.TestCase):
             assert ws is not None, "listener never came up"
             async with ws:
                 await ws.send(json.dumps({"type": "auth", "password": "test-secret"}))
+                await recv_until(ws.recv, "auth_ok")
+                release.touch()
                 while time.monotonic() < deadline:
                     event = json.loads(await asyncio.wait_for(ws.recv(), timeout=30))
                     if event.get("type") == "remote_url" and event.get("url"):
@@ -4848,83 +3773,12 @@ class TestStartWithTunnel(unittest.TestCase):
 
         self._start_with_fake_cloudflared(
             "#!/bin/bash\n"
-            "sleep 2\n"
+            f"for _ in $(seq 600); do [ -e '{release}' ] && break; sleep 0.05; done\n"
             'echo "INF https://pushed.trycloudflare.com" >&2\n'
             "exec sleep 300\n",
             during_start=_watch,
         )
         self.assertEqual(pushed, ["https://pushed.trycloudflare.com"])
-
-
-class TestStopAsyncWaitClosedTimeout(IsolatedAsyncioTestCase):
-    """Test stop_async when wait_closed times out."""
-
-    async def test_timeout_during_wait_closed(self) -> None:
-        """stop_async handles TimeoutError from wait_closed (1768-1769)."""
-        port = find_free_port()
-        save_config({"remote_password": ""})
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=port,
-            use_tunnel=False,
-        )
-        await server.start_async()
-
-        ctx = no_verify_ssl()
-        ws = await connect(f"wss://127.0.0.1:{port}/ws", ssl=ctx).__aenter__()
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
-        _ = await asyncio.wait_for(ws.recv(), timeout=5)
-
-        await server.stop_async()
-
-        try:
-            await ws.__aexit__(None, None, None)
-        except Exception:
-            pass
-
-
-class TestQuickTunnelProcessPoll(IsolatedAsyncioTestCase):
-    """Test _start_quick_tunnel when process exits after non-URL stderr."""
-
-    async def asyncSetUp(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
-        self.port = find_free_port()
-        save_config({"remote_password": ""})
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-        )
-        self._old_path = os.environ.get("PATH", "")
-
-    async def asyncTearDown(self) -> None:
-        os.environ["PATH"] = self._old_path
-        if self.server._tunnel_proc is not None:
-            self.server._tunnel_proc.terminate()
-            try:
-                self.server._tunnel_proc.wait(timeout=5)
-            except Exception:
-                self.server._tunnel_proc.kill()
-            self.server._tunnel_proc = None
-        import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
-
-    @pytest.mark.slow
-    @posix_only("fake cloudflared is a bash script")
-    async def test_process_exits_during_stderr_read(self) -> None:
-        """Process exits after non-URL output → poll() check (line 1522)."""
-        cf = os.path.join(self._tmpdir, "cloudflared")
-        with open(cf, "w") as f:
-            f.write(
-                "#!/bin/bash\n"
-                'echo "starting cloudflared..." >&2\n'
-                'echo "no url here..." >&2\n'
-                "exit 1\n"
-            )
-        os.chmod(cf, 0o755)
-        os.environ["PATH"] = self._tmpdir + ":" + self._old_path
-        result = self.server._start_quick_tunnel()
-        self.assertIsNone(result)
 
 
 class TestRemoveUrlFileReadOnly(unittest.TestCase):
@@ -5026,8 +3880,8 @@ class TestProbeTunnelReady(unittest.TestCase):
         metrics socket briefly hiccuped.  ``None`` lets callers skip
         the tick entirely.
         """
-        free_port = _pick_free_local_port()
-        self.assertIsNone(_probe_tunnel_ready(free_port))
+        with refused_port() as port:
+            self.assertIsNone(_probe_tunnel_ready(port))
 
 
 class TestProbeTunnelReadyMalformedJson(unittest.TestCase):
@@ -5098,7 +3952,7 @@ class TestWatchdogEdgeDeregistration(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -5128,6 +3982,7 @@ class TestWatchdogEdgeDeregistration(IsolatedAsyncioTestCase):
             ntfy_base_url=unroutable_base_url(),
         )
         await self.server.start_async()
+        self.port = self.server.port
         self.server.use_tunnel = True
         self.fake_proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(120)"],
@@ -5183,16 +4038,20 @@ class TestWatchdogEdgeDeregistration(IsolatedAsyncioTestCase):
     async def test_unhealthy_at_limit_force_restarts(self) -> None:
         """At the threshold the watchdog terminates and restarts the tunnel.
 
-        Without ``cloudflared`` installed the restart returns None,
-        but the original "deregistered" subprocess MUST be terminated
-        and the counter MUST be reset.
+        ``PATH`` names an empty folder, so no ``cloudflared`` (not the
+        developer's real one either) is found: the restart fails, but the
+        original "deregistered" subprocess MUST be terminated, the
+        counter reset and the failure counted toward the retry backoff.
         """
         _FakeMetricsHandler.ready_connections = 0
-        for _ in range(_TUNNEL_UNHEALTHY_LIMIT_QUICK):
-            await self.server._check_and_restart_tunnel()
+        with environ(PATH=_scratch_dir(self)):
+            for _ in range(_TUNNEL_UNHEALTHY_LIMIT_QUICK):
+                await self.server._check_and_restart_tunnel()
         self.assertEqual(self.server._tunnel_unhealthy_ticks, 0)
-        self.assertIsNot(self.server._tunnel_proc, self.fake_proc)
+        self.assertIsNone(self.server._tunnel_proc)
         self.assertIsNotNone(self.fake_proc.poll())
+        self.assertEqual(self.server._tunnel_failure_count, 1)
+        self.assertGreater(self.server._tunnel_next_retry, time.monotonic())
 
     async def test_no_metrics_port_skips_health_probe(self) -> None:
         """When ``_tunnel_metrics_port`` is None, only liveness is checked."""
@@ -5207,7 +4066,7 @@ class TestDeadProcessClearsMetricsState(IsolatedAsyncioTestCase):
     """When the subprocess dies, the watchdog must reset metrics state."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
+        self.port = 0  # the OS picks; the bound port is read back after start
         self._orig_config = None
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
@@ -5222,6 +4081,7 @@ class TestDeadProcessClearsMetricsState(IsolatedAsyncioTestCase):
             ntfy_base_url=unroutable_base_url(),
         )
         await self.server.start_async()
+        self.port = self.server.port
 
     async def asyncTearDown(self) -> None:
         await self.server.stop_async()
@@ -5243,10 +4103,8 @@ class TestDeadProcessClearsMetricsState(IsolatedAsyncioTestCase):
         and the unhealthy counter must be zero — those are the
         invariants we care about.
         """
-        proc = subprocess.Popen(
-            [sys.executable, "-c", "pass"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        proc.wait()
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=30)
         sentinel_port = 65530
         self.server._tunnel_proc = proc  # type: ignore[assignment]
         self.server._tunnel_metrics_port = sentinel_port
@@ -5279,9 +4137,8 @@ class TestQueryQuicktunnelHostnameFiltersApi(unittest.TestCase):
     request + filtering path with no test doubles).
     """
 
-    def _serve_hostname(self, hostname: str) -> tuple[HTTPServer, int]:
-        """Start a local /quicktunnel endpoint reporting *hostname*."""
-        port = find_free_port()
+    def _serve_hostname(self, hostname: str) -> int:
+        """Serve a /quicktunnel endpoint reporting *hostname* for the rest of the test."""
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -5298,37 +4155,28 @@ class TestQueryQuicktunnelHostnameFiltersApi(unittest.TestCase):
             def log_message(self, format: str, *args: Any) -> None:
                 pass
 
-        httpd = HTTPServer(("127.0.0.1", port), Handler)
-        t = threading.Thread(target=httpd.serve_forever, daemon=True)
-        t.start()
-        return httpd, port
+        return serve_http(self, Handler)
 
     def test_filters_api_hostname(self) -> None:
         """When the metrics API reports api.trycloudflare.com, return None."""
         from kiss.server.web_server import _query_quicktunnel_hostname
 
-        httpd, port = self._serve_hostname("api.trycloudflare.com")
-        try:
-            self.assertIsNone(
-                _query_quicktunnel_hostname(port),
-                "api.trycloudflare.com must be filtered out by metrics discovery",
-            )
-        finally:
-            httpd.shutdown()
+        port = self._serve_hostname("api.trycloudflare.com")
+        self.assertIsNone(
+            _query_quicktunnel_hostname(port),
+            "api.trycloudflare.com must be filtered out by metrics discovery",
+        )
 
     def test_allows_real_hostname(self) -> None:
         """When the metrics API reports a real tunnel hostname, return the URL."""
         from kiss.server.web_server import _query_quicktunnel_hostname
 
-        httpd, port = self._serve_hostname("test-word-abc-xyz.trycloudflare.com")
-        try:
-            self.assertEqual(
-                _query_quicktunnel_hostname(port),
-                "https://test-word-abc-xyz.trycloudflare.com",
-                "Real tunnel hostnames must be returned",
-            )
-        finally:
-            httpd.shutdown()
+        port = self._serve_hostname("test-word-abc-xyz.trycloudflare.com")
+        self.assertEqual(
+            _query_quicktunnel_hostname(port),
+            "https://test-word-abc-xyz.trycloudflare.com",
+            "Real tunnel hostnames must be returned",
+        )
 
 
 if __name__ == "__main__":

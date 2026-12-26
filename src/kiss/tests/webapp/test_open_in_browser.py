@@ -63,11 +63,22 @@ _DOCUMENT = (
 )
 _STORAGE_JS = "() => { try { return String(localStorage.length); } catch (e) { return e.name; } }"
 # The type of the daemon's answer to a sign-in as a local page makes it.
+# Settles once, on the first answer, a close or 10 s of silence, and
+# always closes its socket.
 _SIGN_IN_JS = """url => new Promise(resolve => {
   const ws = new WebSocket(url);
+  const done = answer => {
+    clearTimeout(timer);
+    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+    ws.close();
+    resolve(answer);
+  };
+  const timer = setTimeout(() => done('timeout'), 10000);
   ws.onopen = () => ws.send(JSON.stringify({type: 'auth', password: ''}));
-  ws.onmessage = ev => resolve(JSON.parse(ev.data).type);
-  ws.onclose = () => resolve('closed');
+  ws.onmessage = ev => {
+    try { done(JSON.parse(ev.data).type); } catch (e) { done('unparsable'); }
+  };
+  ws.onclose = () => done('closed');
 })"""
 
 

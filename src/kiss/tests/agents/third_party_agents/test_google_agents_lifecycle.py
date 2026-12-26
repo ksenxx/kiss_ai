@@ -35,7 +35,7 @@ import kiss.agents.third_party_agents.gdrive.gdrive_sea as gdrive_mod
 import kiss.agents.third_party_agents.gsheets.gsheets_sea as gsheets_mod
 from kiss.agents.third_party_agents._google_oauth import is_connected
 from kiss.tests.agents.third_party_agents.google_test_utils import GoogleServer, approve, sign_in
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
+from kiss.tests.agents.third_party_agents.muse_test_utils import finish_tool, tools_by_name
 
 
 @dataclass(frozen=True)
@@ -49,8 +49,6 @@ class _GoogleAgent:
     auth_tools: list[str]
     backend_tools: frozenset[str]
 
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 _AGENTS = [
     _GoogleAgent(
@@ -175,7 +173,7 @@ def test_sign_in_flow_authenticates_agent(spec: _GoogleAgent, google: GoogleServ
     started = json.loads(tools[f"authenticate_{spec.service}"]())
     assert started["status"] == "consent_required"
     approve(google, started)
-    assert json.loads(tools[f"finish_{spec.service}_auth"]())["ok"] is True
+    assert finish_tool(tools[f"finish_{spec.service}_auth"])["ok"] is True
     assert agent._is_authenticated() is True and is_connected(spec.service)
     assert agent._backend.connection_info == f"{spec.label} connected."
     names = set(tools_by_name(agent))

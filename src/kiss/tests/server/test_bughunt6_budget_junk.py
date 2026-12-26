@@ -26,12 +26,11 @@ when the stored value is not float-convertible.
 from __future__ import annotations
 
 import unittest
-from typing import Any
 
 from kiss.core import config as config_module
 from kiss.core.user_config import DEFAULTS, apply_config_to_env
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import make_capturing_server
 
 
 class TestJunkBudgetDoesNotRaise(unittest.TestCase):
@@ -64,9 +63,7 @@ class TestJunkBudgetDoesNotRaise(unittest.TestCase):
 
     def test_save_config_command_with_junk_budget_does_not_raise(self) -> None:
         """End-to-end: the ``saveConfig`` command path must survive junk."""
-        server = AgentServer()
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
+        server, _ = make_capturing_server()
         server._handle_command(
             {"type": "saveConfig", "config": {"max_budget": "abc"}},
         )

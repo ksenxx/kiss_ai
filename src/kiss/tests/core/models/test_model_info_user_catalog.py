@@ -34,6 +34,7 @@ from kiss.core.models.model_info import (
     _select_catalog_path,
     user_model_info_path,
 )
+from kiss.tests.conftest import source_pinned_env
 
 _REPO = Path(__file__).resolve().parents[5]
 
@@ -43,15 +44,15 @@ def _fresh_interpreter_model_names(
 ) -> set[str]:
     """Return ``set(MODEL_INFO)`` as loaded by a fresh interpreter.
 
-    ``HOME`` is pointed at *home* (a per-test temp dir) so the developer's
-    real ``~/.kiss/MY_MODELS.json`` — which the loader merges on top of
-    every catalog — can neither leak entries into the assertion nor be
-    auto-seeded by the test.
+    ``HOME`` and ``KISS_HOME`` are pointed into *home* (a per-test temp
+    dir) so neither the developer's nor the test session's
+    ``MY_MODELS.json`` — which the loader merges on top of every catalog —
+    can leak entries into the assertion or be auto-seeded by the test;
+    an inherited ``KISS_MODEL_INFO_PATH`` is dropped.  *env_overrides*
+    apply last.
     """
-    import os
-
-    env = dict(os.environ)
-    env["HOME"] = str(home)
+    env = source_pinned_env(HOME=str(home), USERPROFILE=str(home), KISS_HOME=str(home / ".kiss"))
+    env.pop("KISS_MODEL_INFO_PATH", None)
     env.update(env_overrides)
     proc = subprocess.run(
         [
@@ -237,25 +238,34 @@ class TestFreshInterpreterCatalogSelection:
     ) -> None:
         # A MY_MODELS.json entry replaces the selected catalog's entry of
         # the same name, so a broken catalog value under that name (here
-        # a list, not a table) must neither abort the import nor force
-        # the fallback: the rest of the selected catalog stays in use.
+        # a list, not a table, and a table whose ``alias_of`` is a list,
+        # not a name) must neither abort the import nor force the
+        # fallback: the rest of the selected catalog stays in use.
         fields = {"context_length": 1000, "input_price_per_1M": 1.0, "output_price_per_1M": 2.0}
+        on_endpoint = {**fields, "endpoint": "http://127.0.0.1:1/v1"}
         invalid = tmp_path / "schema-invalid.json"
         invalid.write_text(
-            json.dumps({"custom/only-model": fields, "gpt-5.6-sol-xhigh": [1]}),
+            json.dumps({
+                "custom/only-model": fields,
+                "gpt-5.6-sol-xhigh": [1],
+                "custom/only-model-high": {"alias_of": ["custom/only-model"]},
+            }),
             encoding="utf-8",
         )
         kiss_home = tmp_path / "kiss-home"
         kiss_home.mkdir()
         (kiss_home / "MY_MODELS.json").write_text(
-            json.dumps({"gpt-5.6-sol-xhigh": {**fields, "endpoint": "http://127.0.0.1:1/v1"}}),
+            json.dumps({
+                "gpt-5.6-sol-xhigh": on_endpoint,
+                "custom/only-model-high": {**on_endpoint, "alias_of": "custom/only-model"},
+            }),
             encoding="utf-8",
         )
         names = _fresh_interpreter_model_names(
             {"KISS_MODEL_INFO_PATH": str(invalid), "KISS_HOME": str(kiss_home)},
             home=tmp_path,
         )
-        assert {"custom/only-model", "gpt-5.6-sol-xhigh"} <= names
+        assert {"custom/only-model", "gpt-5.6-sol-xhigh", "custom/only-model-high"} <= names
         assert "claude-fable-5" not in names
 
     def test_dev_checkout_ignores_a_user_copy_in_kiss_home(

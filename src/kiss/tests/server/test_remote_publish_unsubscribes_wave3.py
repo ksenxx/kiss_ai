@@ -41,6 +41,7 @@ class BoundTabLeavesTheLocalStreamTest(_BindHarness):
         await super().asyncSetUp()
         self.entered = threading.Event()
         self.release = threading.Event()
+        self.hold_expired = False
         self.standin = StandInModelServer(self._hold_then_finish)
         self.addCleanup(self.standin.stop)
         config_path = vc._config_path()
@@ -58,46 +59,61 @@ class BoundTabLeavesTheLocalStreamTest(_BindHarness):
         await super().asyncTearDown()
 
     def _hold_then_finish(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Hold the local run's agent call until released, then finish it."""
+        """Hold the local run's agent call until released, then finish it.
+
+        The test or its tear-down releases it; the wait's own bound is a
+        fail-safe longer than the test's steps before the release, and
+        ``hold_expired`` tells the test it ran out.
+        """
         if not request.get("tools"):  # a task classifier's call, not the agent loop's
             return finish_response("classified")
         self.entered.set()
-        self.release.wait(60)
+        if not self.release.wait(300):
+            self.hold_expired = True
         return finish_response(LOCAL_SUMMARY)
 
     async def test_the_local_run_does_not_stream_into_the_bound_tab(self) -> None:
         runner, viewer = "tab-runs-locally", "tab-watches-then-binds"
         printer = self.server._printer
-        await self._submit(runner, "Work here", "")
-        self.assertTrue(await asyncio.to_thread(self.entered.wait, 60), "the local run started")
-        await self._poll("the runner's chat", lambda: (self._row(runner) or {}).get("chatId"))
-        chat_id = self._row(runner)["chatId"]  # type: ignore[index]
+        # All of it while the local run is held (its fail-safe is 300 s).
+        async with asyncio.timeout(200):
+            await self._submit(runner, "Work here", "")
+            self.assertTrue(
+                await asyncio.to_thread(self.entered.wait, 60), "the local run started",
+            )
+            await self._poll("the runner's chat", lambda: (self._row(runner) or {}).get("chatId"))
+            chat_id = self._row(runner)["chatId"]  # type: ignore[index]
 
-        # The viewer opens the running chat: it streams the local task.
-        await self._send({"type": "resumeSession", "chatId": chat_id, "tabId": viewer})
-        await self._poll("the viewer's subscription", lambda: printer.tasks_for_tab(viewer))
+            # The viewer opens the running chat: it streams the local task.
+            await self._send({"type": "resumeSession", "chatId": chat_id, "tabId": viewer})
+            await self._poll("the viewer's subscription", lambda: printer.tasks_for_tab(viewer))
 
-        await self._submit(viewer, "Say hello", "box")
-        await self._poll(
-            "the bind", lambda: machine_of(self.server._server_api.remote_tabs, viewer) == "box",
-        )
-        await self._bind_settled(viewer)
+            await self._submit(viewer, "Say hello", "box")
+            await self._poll(
+                "the bind",
+                lambda: machine_of(self.server._server_api.remote_tabs, viewer) == "box",
+            )
+            await self._bind_settled(viewer)
 
         # The local run goes on: none of its frames reach the bound tab.
         self.release.set()
         leaked: list[dict[str, Any]] = []
-        for _ in range(2000):
-            msg = await self._next()
-            if msg.get("tabId") == viewer and LOCAL_SUMMARY in json.dumps(msg):
-                leaked.append(msg)
-            if (
-                msg.get("tabId") == runner
-                and msg.get("type") == "status"
-                and not msg.get("running")
-                and not msg.get("replayId")
-            ):
-                break
-        else:
-            raise AssertionError("the local run never ended")
+        # One deadline for the whole collection: heartbeats alone keep each read short.
+        try:
+            async with asyncio.timeout(120):
+                while True:
+                    msg = await self._next()
+                    if msg.get("tabId") == viewer and LOCAL_SUMMARY in json.dumps(msg):
+                        leaked.append(msg)
+                    if (
+                        msg.get("tabId") == runner
+                        and msg.get("type") == "status"
+                        and not msg.get("running")
+                        and not msg.get("replayId")
+                    ):
+                        break
+        except TimeoutError:
+            raise AssertionError("the local run never ended within 120 s") from None
+        self.assertFalse(self.hold_expired, "the local run ended before the bind")
         self.assertEqual(leaked, [], "the local run's result reached the bound tab")
         self.assertEqual(printer.tasks_for_tab(viewer), [], "the bound tab watches no local task")

@@ -17,11 +17,11 @@ const path = require('path');
 const {JSDOM} = require('jsdom');
 const {MEDIA, settle, click, recordTimers} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {test, report} = makeRunner();
 
-// Every page built; closed at the end so nothing keeps node alive after
-// the last assertion.
+// Every page built; the runner closes them when each test has ended,
+// pass or fail, so nothing keeps node alive after the last assertion.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
 /**
  * Build a page running panelCopy.js over a clipboard whose writeText is
@@ -138,10 +138,7 @@ async function main() {
 }
 
 main()
-  .then(() => {
-    windows.forEach(win => win.close());
-    report('ui_antipattern_panel_copy_fallback');
-  })
+  .then(() => report('ui_antipattern_panel_copy_fallback'))
   .catch(err => {
     console.error(err);
     process.exit(1);

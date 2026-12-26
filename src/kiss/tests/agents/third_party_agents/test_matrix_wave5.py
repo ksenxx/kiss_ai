@@ -30,22 +30,27 @@ import json
 import linecache
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kiss.agents.third_party_agents.matrix.matrix_sea import _start_on_loop
-from kiss.tests.agents.third_party_agents.recording_http import serve_recording
+from kiss.agents.third_party_agents.matrix.matrix_sea import _refresh_grant, _start_on_loop
+from kiss.tests.agents.third_party_agents.recording_http import (
+    RecordingHandler,
+    recording_server,
+    serve_recording,
+)
 from kiss.tests.agents.third_party_agents.test_matrix_send_retry_wave2 import (
+    _backend_for,
     _Sleeper,
     _started_backend,
     _StopAtFutureResult,
 )
 from kiss.tests.agents.third_party_agents.test_matrix_wave4 import (
     _ROOM,
-    _backend_for,
     _Homeserver,
     _HomeserverHandler,
 )
@@ -69,41 +74,8 @@ def keepalive_homeserver(isolated_kiss_home: Path) -> Iterator[_Homeserver]:
     yield from serve_recording(_KeepAliveHandler, _Homeserver)
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        (408, "text/html", "<html><body><h1>408 Request Time-out</h1></body></html>"),
-        (
-            401,
-            "application/json",
-            json.dumps({"errcode": "M_UNKNOWN_TOKEN", "error": "Unrecognised access token"}),
-        ),
-        (403, "application/json", json.dumps({"errcode": "M_FORBIDDEN", "error": "Forbidden"})),
-    ],
-    ids=["proxy-408", "401", "403"],
-)
-def test_failure_that_is_not_about_the_token_keeps_the_cursor(
-    homeserver: _Homeserver, failure: tuple[int, str, str]
-) -> None:
-    """A 4xx other than 400 is no verdict on ``since``: the tick is a no-op, not a full sync.
-
-    The old classifier answered every such failure with ``since=None`` and
-    adopted the fresh cursor, skipping the backlog after ``cursor-1``.
-    """
-    homeserver.failure = failure
-    homeserver.fail_since_only = True
-    backend = _backend_for(homeserver)
-    try:
-        assert backend.poll_messages(_ROOM, "cursor-1") == ([], "cursor-1")
-        assert [r["query"].get("since") for r in homeserver.requests] == [["cursor-1"]]
-        assert backend._next_batch == ""
-        # Once the failure clears, the kept cursor picks up the backlog.
-        homeserver.failure = None
-        messages, cursor = backend.poll_messages(_ROOM, "cursor-1")
-    finally:
-        backend.disconnect()
-    assert [m["text"] for m in messages] == ["newest message"]
-    assert cursor == "cursor-full"
+# The 408/401/403 cases (no verdict on the token) are cases of
+# test_matrix_wave4.test_transient_sync_failure_keeps_the_cursor.
 
 
 @pytest.mark.parametrize(
@@ -117,15 +89,22 @@ def test_failure_that_is_not_about_the_token_keeps_the_cursor(
 def test_refused_token_still_falls_back_to_a_full_sync(
     homeserver: _Homeserver, refusal: dict[str, str]
 ) -> None:
-    """A 400 refusing the token is retried once without it, and the fresh cursor is adopted."""
-    homeserver.failure = (400, "application/json", json.dumps(refusal))
+    """A 400 refusing the token is retried once without it, and the fresh cursor is adopted.
+
+    The retry goes out without a token even after the client has synced:
+    nio's ``sync(since=None)`` sent its cached cursor again, so every tick
+    was refused until the process restarted.
+    """
     homeserver.fail_since_only = True
-    backend = _backend_for(homeserver)
+    backend = _backend_for(homeserver.base_url)
     try:
+        assert backend.poll_messages(_ROOM, "")[1] == "cursor-full"
+        homeserver.failure = (400, "application/json", json.dumps(refusal))
         messages, cursor = backend.poll_messages(_ROOM, "stale-cursor")
     finally:
         backend.disconnect()
-    assert [r["query"].get("since") for r in homeserver.requests] == [["stale-cursor"], None]
+    since_sent = [r["query"].get("since") for r in homeserver.requests]
+    assert since_sent == [None, ["stale-cursor"], None]
     assert [m["text"] for m in messages] == ["newest message"]
     assert cursor == "cursor-full"
 
@@ -244,7 +223,7 @@ def test_stop_before_the_first_step_sends_nothing(
     step would write the whole request at once (the old code delivered it).
     """
     homeserver = keepalive_homeserver
-    backend = _backend_for(homeserver)
+    backend = _backend_for(homeserver.base_url)
     try:
         backend.send_message(_ROOM, "warm-up")
         sent_before = len(homeserver.requests)
@@ -259,3 +238,43 @@ def test_stop_before_the_first_step_sends_nothing(
         backend.disconnect()
     bodies = [r["body"] for r in homeserver.requests[sent_before:] if "/send/" in r["path"]]
     assert bodies == [{"msgtype": "m.text", "body": "after the Stop"}]
+
+
+class _TricklingTokenHandler(RecordingHandler):
+    """Token endpoint whose grant comes a byte every 0.8 s: 36 s in all, no gap near 30 s."""
+
+    def do_POST(self) -> None:  # noqa: N802
+        """Send the grant's head, then its body a byte at a time until the client hangs up."""
+        self._read_raw()
+        body = json.dumps({"access_token": "fresh", "expires_in": 3600}).encode()
+        body += b" " * (45 - len(body))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            for at in range(len(body)):
+                self.wfile.write(body[at : at + 1])
+                self.wfile.flush()
+                time.sleep(0.8)
+        except OSError:  # the client hung up
+            return
+
+
+@pytest.mark.slow
+def test_token_refresh_ends_within_its_timeout_however_the_grant_trickles() -> None:
+    """A grant that trickles in under each read's timeout is cut at the request's 30 s.
+
+    The timeout bounded each read only: the refresh, and the account's
+    renewal lock its caller holds, waited for the whole trickle.  A cut
+    exchange says nothing of the session, so the refresh is retried later.
+    """
+    with recording_server(_TricklingTokenHandler) as server:
+        cfg = {
+            "token_url": f"{server.base_url}/token",
+            "oauth_client_id": "c",
+            "refresh_token": "r",
+        }
+        started = time.monotonic()
+        assert _refresh_grant(cfg) == {}
+        assert time.monotonic() - started < 33.0

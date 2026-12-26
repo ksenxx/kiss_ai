@@ -37,6 +37,7 @@ finished run's command would not reach it.
 
 from __future__ import annotations
 
+import functools
 import threading
 import time
 from pathlib import Path
@@ -52,6 +53,7 @@ from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.tests.server.pause import Pause
 
 _UNKNOWN_MODEL = "audit0924-runpath-no-such-model"
 _WAIT_S = 60.0
@@ -152,10 +154,16 @@ class _CapturePrinter(JsonPrinter):
         self.inject_on_done: str = ""
         self.stop_after_inject: bool = False
         self._injected = False
+        self.worker: threading.Thread | None = None  # the first run's, from its start status
+        self.started = threading.Event()  # set once ``worker`` is
 
     def broadcast(self, event: dict[str, Any]) -> None:
         """Record *event*, inject the late prompt on ``task_done``, then broadcast."""
         self.events.append(dict(event))
+        if event.get("type") == "status" and event.get("running") is True:
+            if not self.started.is_set():
+                self.worker = threading.current_thread()
+                self.started.set()
         if (
             event.get("type") == "task_done"
             and self.inject_on_done
@@ -173,30 +181,36 @@ class _CapturePrinter(JsonPrinter):
         super().broadcast(event)
 
 
-def _wait_idle(tab_id: str) -> None:
-    """Join every worker thread installed on *tab_id*'s state, in turn.
+def _wait_idle(printer: _CapturePrinter, tab_id: str) -> None:
+    """Join *tab_id*'s first worker (*printer*'s), then each run it re-dispatched, in turn.
 
-    A re-dispatched run installs its thread from the FIRST run's
-    worker (inside ``_run_task``'s finally, after that worker cleared
-    its own ``task_thread``), so after each join the tab is looked up
-    again; a short settle covers the instant in which the first worker
-    has cleared its thread but not yet submitted the follow-up.
+    A re-dispatched run is submitted from the FIRST run's worker
+    (inside ``_run_task``'s finally), and ``_cmd_run`` starts its
+    thread before it returns: once a worker has ended, the tab's
+    ``task_thread`` is its started successor or None.
     """
-    deadline = time.time() + _WAIT_S
-    while time.time() < deadline:
+    deadline = time.monotonic() + _WAIT_S
+    assert printer.started.wait(_WAIT_S), "the first run never started"
+    thread = printer.worker
+    while thread is not None:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        assert not thread.is_alive(), "worker thread did not finish"
         with agent_state.STATE_LOCK:
             st = agent_state.find_by_tab(tab_id)
-            thread = st.task_thread if st is not None else None
-        if thread is not None:
-            thread.join(timeout=max(0.0, deadline - time.time()))
-            assert not thread.is_alive(), "worker thread did not finish"
-            continue
-        time.sleep(0.3)
-        with agent_state.STATE_LOCK:
-            st = agent_state.find_by_tab(tab_id)
-            if st is None or st.task_thread is None:
-                return
-    raise AssertionError(f"tab {tab_id} never went idle")
+            successor = st.task_thread if st is not None else None
+        thread = None if successor is thread else successor
+
+
+def _log_entry(
+    entries: list[tuple[str, threading.Thread, bool]], frame_locals: dict[str, Any]
+) -> bool:
+    """Log a ``_cmd_run``'s prompt, thread and ``STATE_LOCK`` ownership: a *matching* of Pause."""
+    entries.append((
+        str(frame_locals["cmd"].get("prompt", "")),
+        threading.current_thread(),
+        agent_state.STATE_LOCK._is_owned(),  # type: ignore[attr-defined]
+    ))
+    return False
 
 
 def _start_run(
@@ -250,7 +264,7 @@ def _start_run(
     # No ``model`` on the command: both runs use the tab's picker.
     server._cmd_select_model({"tabId": tab_id, "model": models[0]})
     server._cmd_run(cmd)
-    _wait_idle(tab_id)
+    _wait_idle(printer, tab_id)
     return agent, printer, server
 
 
@@ -416,31 +430,19 @@ class TestTeardownPromptIsReDispatched:
         ]
         assert not [e for e in _events_of(printer, "error") if e.get("code") == "prompt_refused"]
 
-    def test_thread_is_never_started_under_state_lock(self, tmp_path: Path) -> None:
+    def test_redispatch_enters_cmd_run_without_state_lock(self, tmp_path: Path) -> None:
         # The re-dispatch happens from the first run's worker: it must
-        # not hold ``STATE_LOCK`` while ``_cmd_run`` runs (lock order),
-        # which a blocked lookup from another thread would reveal.
+        # have released ``STATE_LOCK`` when it enters the follow-up's
+        # ``_cmd_run`` (lock order).
         tab_id = f"{self.PREFIX}-lock"
         late = "lock-order probe"
-        seen_locked: list[bool] = []
-        stop = threading.Event()
-
-        def probe() -> None:
-            while not stop.is_set():
-                got = agent_state.STATE_LOCK.acquire(timeout=5.0)
-                if got:
-                    agent_state.STATE_LOCK.release()
-                seen_locked.append(not got)
-                time.sleep(0.005)
-
-        prober = threading.Thread(target=probe, daemon=True)
-        prober.start()
-        try:
+        entries: list[tuple[str, threading.Thread, bool]] = []
+        with Pause(AgentServer._cmd_run.__code__, functools.partial(_log_entry, entries)):
             _agent, printer, _server = _start_run(
                 tmp_path, tab_id, "first task", late_prompt=late,
             )
-        finally:
-            stop.set()
-            prober.join(timeout=10)
         self._assert_redispatched(printer, tab_id, late)
-        assert not any(seen_locked)
+        assert [(prompt, held) for prompt, _thread, held in entries] == [
+            ("first task", False), (late, False),
+        ]
+        assert entries[1][1] is printer.worker

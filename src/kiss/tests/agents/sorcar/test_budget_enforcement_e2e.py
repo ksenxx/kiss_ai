@@ -65,7 +65,6 @@ class TestParentAttributedSpendEnforcedMidSession:
         """A tool that attributes $5 of sub-agent spend to a parent with a
         $1 budget must stop the run within roughly one step."""
         _CheapSubSpendHandler.requests = 0
-        srv, url = _start_server(_CheapSubSpendHandler)
         agent = RelentlessAgent("attributed-spend")
 
         def sub_spend() -> str:
@@ -74,6 +73,7 @@ class TestParentAttributedSpendEnforcedMidSession:
             _attribute_sub_usage(agent, 5.0, 1_000, 3)
             return "sub-agents finished"
 
+        srv, url = _start_server(_CheapSubSpendHandler)
         try:
             with tempfile.TemporaryDirectory() as td:
                 with pytest.raises(KISSError, match="budget"):
@@ -102,6 +102,7 @@ class TestParentAttributedSpendEnforcedMidSession:
             assert agent.total_steps == 4
         finally:
             srv.shutdown()
+            srv.server_close()
 
     def test_check_total_budget_direct(self) -> None:
         """``_check_total_budget`` must work with and without a live

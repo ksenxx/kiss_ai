@@ -34,8 +34,7 @@ function makePage() {
 /** Start the live task shared by the two chevron-pass scenarios. */
 function liveTaskPage() {
   const {win, posted} = makePage();
-  const ready = posted.find(m => m.type === 'ready');
-  const parentId = ready.tabId;
+  const parentId = readyTabId(posted);
   win._testApi.hideWelcome();
   send(win, {type: 'status', running: true, tabId: parentId, startTs: 1});
   send(win, {type: 'setTaskText', text: 'live task', tabId: parentId});
@@ -50,13 +49,11 @@ function taskTextCs(win) {
 }
 
 function showTaskPanel(win, posted) {
-  const ready = posted.find(m => m.type === 'ready');
-  assert.ok(ready && ready.tabId, 'page must post ready with a tabId');
   send(win, {
     type: 'task_events',
     events: [],
     task: LONG_TASK,
-    tabId: ready.tabId,
+    tabId: readyTabId(posted),
     chat_id: 'chat-taskpanel',
   });
   const panel = win.document.querySelector('#output .task-panel');

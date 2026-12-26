@@ -35,7 +35,7 @@ from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.codex_model import API_KEY_LOGIN_ERROR
 from kiss.core.models.model_info import calculate_cost, get_model_prices, is_known_model
-from kiss.tests.conftest import install_cli_script, posix_only
+from kiss.tests.conftest import install_cli_script, posix_only, source_pinned_env
 
 pytestmark = posix_only("the fake CLIs are POSIX scripts")
 
@@ -326,13 +326,12 @@ def test_models_are_listed_when_the_claude_adapter_does_not_import(
     sdk = tmp_path / "broken-sdk" / "anthropic"
     sdk.mkdir(parents=True)
     (sdk / "__init__.py").write_text("raise ImportError('stand-in for an SDK that does not load')")
-    env = {
-        **os.environ,
+    env = source_pinned_env(
         **_KEYS,
-        "KISS_HOME": str(tmp_path / "kiss-home"),
-        "KISS_CLAUDE_CODE_USE_SUBSCRIPTION": "0",
-        "KISS_CODEX_USE_SUBSCRIPTION": "0",
-    }
+        KISS_HOME=str(tmp_path / "kiss-home"),
+        KISS_CLAUDE_CODE_USE_SUBSCRIPTION="0",
+        KISS_CODEX_USE_SUBSCRIPTION="0",
+    )
 
     listed = subprocess.run(
         [sys.executable, "-c", _LIST_WITH_BROKEN_SDK, str(sdk.parent), _CC_OPUS, _CODEX_ASTRA],
@@ -470,13 +469,12 @@ def test_models_are_listed_when_the_billing_of_one_cli_cannot_be_read(
     has no "missing" case: listing the catalog's models needs it to find
     the ``codex`` executable, whatever the picker does.
     """
-    env = {
-        **os.environ,
+    env = source_pinned_env(
         **_KEYS,
-        "KISS_HOME": str(tmp_path / "kiss-home"),
-        "KISS_CLAUDE_CODE_USE_SUBSCRIPTION": "0",
-        "KISS_CODEX_USE_SUBSCRIPTION": "0",
-    }
+        KISS_HOME=str(tmp_path / "kiss-home"),
+        KISS_CLAUDE_CODE_USE_SUBSCRIPTION="0",
+        KISS_CODEX_USE_SUBSCRIPTION="0",
+    )
 
     listed = subprocess.run(
         [sys.executable, "-c", _LIST_WITH_AN_UNREADABLE_CLI, adapter, how, unread, read],

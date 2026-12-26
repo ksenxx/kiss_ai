@@ -43,6 +43,7 @@ from kiss.core.user_config import (
     save_api_key,
     save_config,
 )
+from kiss.tests.conftest import source_pinned_env
 
 _PROBE_PROCESSES = 6
 _PROBE_WRITES = 15
@@ -54,8 +55,9 @@ def config_file(
 ) -> Iterator[Path]:
     """Point every config and shell-RC write at a temp dir.
 
-    Redirects ``HOME`` (so the real ``_shell_rc_path`` writes into the
-    temp tree instead of the developer's ``~/.zshrc``) and
+    Redirects ``HOME`` and ``USERPROFILE`` (so the real shell-RC writes go
+    into the temp tree instead of the developer's ``~/.zshrc``, on Windows
+    too, where ``Path.home()`` reads ``USERPROFILE``) and
     ``CONFIG_DIR`` / ``CONFIG_PATH``.  ``DEFAULT_CONFIG`` is restored
     field by field rather than by rebinding the name: the functions
     under test update the singleton in place, so a later test making a
@@ -65,6 +67,8 @@ def config_file(
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    assert Path.home() == fake_home
     monkeypatch.setitem(vars(user_config), "CONFIG_DIR", fake_home / ".kiss")
     monkeypatch.setitem(
         vars(user_config), "CONFIG_PATH", fake_home / ".kiss" / "config.json",
@@ -168,22 +172,15 @@ def test_a_client_cannot_reintroduce_a_retired_key(config_file: Path) -> None:
     assert "is_parallel" in RETIRED_KEYS
 
 
-def test_max_budget_default_agrees_across_the_two_config_layers(
-    config_file: Path,
-) -> None:
-    """F4: a fresh install must report one budget default, not two.
+def test_max_budget_default_has_a_single_source(config_file: Path) -> None:
+    """F4: a fresh install reports one budget default, from one named constant.
 
     ``Config.max_budget`` is what channel-agent CLI runs default to and
     ``load_config()['max_budget']`` is what the settings panel and the
-    daemon use.  With no ``config.json`` on disk these are the same
-    product decision and must produce the same number.
+    daemon use.  With no ``config.json`` on disk both must be
+    ``DEFAULT_MAX_BUDGET``.
     """
     assert not config_file.exists()
-    assert config_module.Config().max_budget == float(load_config()["max_budget"])
-
-
-def test_max_budget_default_has_a_single_source(config_file: Path) -> None:
-    """F4: both layers must derive the default from one named constant."""
     authoritative = config_module.DEFAULT_MAX_BUDGET
     assert config_module.Config().max_budget == authoritative
     assert float(DEFAULTS["max_budget"]) == authoritative
@@ -268,21 +265,27 @@ def test_concurrent_processes_never_lose_a_non_default_key(
     """
     kiss_home = tmp_path / "kiss"
     kiss_home.mkdir()
-    env = {**os.environ, "KISS_HOME": str(kiss_home)}
-
-    processes = [
-        subprocess.Popen(
-            [sys.executable, "-c", _WORKER, str(index), str(_PROBE_WRITES)],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for index in range(_PROBE_PROCESSES)
-    ]
-    for process in processes:
-        _, stderr = process.communicate(timeout=180)
-        assert process.returncode == 0, stderr
+    env = source_pinned_env(KISS_HOME=str(kiss_home))
+    logs = [tmp_path / f"worker{index}.err" for index in range(_PROBE_PROCESSES)]
+    processes: list[subprocess.Popen[bytes]] = []
+    try:
+        for index, log in enumerate(logs):
+            with log.open("w") as stderr:
+                processes.append(subprocess.Popen(
+                    [sys.executable, "-c", _WORKER, str(index), str(_PROBE_WRITES)],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr,
+                ))
+        for process in processes:
+            process.wait(timeout=180)
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=30)
+    for process, log in zip(processes, logs, strict=True):
+        assert process.returncode == 0, log.read_text()
 
     stored = json.loads((kiss_home / "config.json").read_text(encoding="utf-8"))
     for index in range(_PROBE_PROCESSES):

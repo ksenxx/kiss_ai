@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
-import threading
 from collections.abc import Generator
 from pathlib import Path
 
@@ -31,6 +29,7 @@ from kiss.core.models.model_info import get_default_model
 from kiss.core.user_config import load_config, save_config
 from kiss.server.server import AgentServer
 from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.conftest import make_capturing_server
 
 _OFFERED = (
     "fresh-model", "model-B", "picked-before-the-update", "the-default", "the-environments-model",
@@ -42,13 +41,13 @@ The daemon offers them whatever credentials the environment has.
 
 
 @pytest.fixture(autouse=True)
-def _isolate_db(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+def _isolate_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Generator[None]:
     """Point persistence at a temp dir so tests don't touch real data."""
     import kiss.agents.sorcar.persistence as pm
     import kiss.core.user_config as vc
 
     close_db()
-    tmpdir = tempfile.mkdtemp()
+    tmpdir = str(tmp_path)
     monkeypatch.setattr(pm, "_KISS_DIR", type(pm._KISS_DIR)(tmpdir))
     monkeypatch.setattr(pm, "_DB_PATH", type(pm._DB_PATH)(os.path.join(tmpdir, "history.db")))
     cfg_path = os.path.join(tmpdir, "config.json")
@@ -60,22 +59,6 @@ def _isolate_db(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", my_models)
     yield
     close_db()
-
-
-def _make_server() -> tuple[AgentServer, list[dict]]:
-    """Create a AgentServer with broadcast capture (no stdout)."""
-    server = AgentServer()
-    events: list[dict] = []
-    lock = threading.Lock()
-
-    def capture(event: dict) -> None:
-        with lock:
-            events.append(event)
-        with server.printer._lock:
-            server.printer._record_event(event)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    return server, events
 
 
 def _new_chat(server: AgentServer, events: list[dict], tab_id: str) -> str:
@@ -92,7 +75,7 @@ class TestNewChatModelPicker:
     def test_show_welcome_names_the_default_model_not_the_last_pick(self) -> None:
         """Picks in one chat change neither the default nor what a new chat shows."""
         save_config({"default_model": "the-default"})
-        server, events = _make_server()
+        server, events = make_capturing_server()
 
         for tab in ("tab-1", "tab-2"):
             server._handle_command({"type": "openTab", "tabId": tab})
@@ -121,7 +104,7 @@ class TestNewChatModelPicker:
         # With a credential the catalog's model is one the daemon offers.
         monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "sk-ant-a-test-key")
         monkeypatch.setenv("KISS_MODEL", "the-environments-model")
-        server, events = _make_server()
+        server, events = make_capturing_server()
         assert server._default_model == "the-environments-model"
 
         for stored, shown in (
@@ -145,7 +128,7 @@ class TestNewChatModelPicker:
     def test_new_chat_in_a_tab_drops_the_tabs_pick(self) -> None:
         """The chat a tab starts anew follows the defaults; the other tabs keep their picks."""
         save_config({"default_model": "model-B"})
-        server, events = _make_server()
+        server, events = make_capturing_server()
         for tab in ("tab-1", "tab-2"):
             server._handle_command({"type": "openTab", "tabId": tab})
             server._handle_command({"type": "selectModel", "model": "model-A", "tabId": tab})

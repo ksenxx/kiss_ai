@@ -29,6 +29,7 @@ const {
   recordTimers,
   fireTimers,
   queueRaf,
+  isDisplayed,
   waitFor,
   withTeardown,
 } = require('./simplify2_harness');
@@ -112,6 +113,26 @@ function testDrainingTheRecordedTimersTwiceRunsEachOnce() {
   fireTimers(timers);
   fireTimers(timers);
   assert.deepStrictEqual(runs, ['first'], 'each surviving timer ran once');
+  // A timer that arms its successor (a repeating refresh) runs once per
+  // drain: the successor waits for the next one.  It stops after three
+  // runs, so a drain that ran successors too fails the assertion below
+  // instead of re-arming forever.
+  win.setTimeout(function again() {
+    runs.push('repeat');
+    if (runs.length < 4) win.setTimeout(again, 500);
+  }, 500);
+  fireTimers(timers);
+  assert.deepStrictEqual(
+    runs,
+    ['first', 'repeat'],
+    'the successor is not drained',
+  );
+  fireTimers(timers);
+  assert.deepStrictEqual(
+    runs,
+    ['first', 'repeat', 'repeat'],
+    'it runs on the next drain',
+  );
   win.close();
   console.log('  ok - recordTimers: draining twice runs each timer once');
 }
@@ -131,8 +152,59 @@ function testFrameCancelledByAnEarlierFrameDoesNotRun() {
   win.requestAnimationFrame(() => ran.push('third'));
   raf.run();
   assert.deepStrictEqual(ran, ['first', 'third'], 'later frames still run');
+  // A frame that runs the queue itself (a nested run) and so cancels a
+  // frame of the outer batch: the cancelled frame still stays quiet.
+  let outer;
+  win.requestAnimationFrame(() => {
+    ran.push('nesting');
+    win.requestAnimationFrame(() => {
+      ran.push('nested');
+      win.cancelAnimationFrame(outer);
+    });
+    raf.run();
+  });
+  outer = win.requestAnimationFrame(() => ran.push('outer'));
+  raf.run();
+  assert.deepStrictEqual(
+    ran.slice(2),
+    ['nesting', 'nested'],
+    'a nested cancel is honoured',
+  );
   win.close();
-  console.log('  ok - queueRaf: a frame cancelled from its own batch stays quiet');
+  console.log(
+    '  ok - queueRaf: a frame cancelled from its own batch stays quiet',
+  );
+}
+
+function testOnlyAConnectedShownElementIsDisplayed() {
+  const win = newDom('outside-only');
+  const doc = win.document;
+  doc.body.innerHTML =
+    '<div id="output"><p id="shown"></p><div hidden-box></div></div>';
+  const box = doc.querySelector('[hidden-box]');
+  box.style.display = 'none';
+  box.appendChild(doc.createElement('span'));
+  assert.strictEqual(
+    isDisplayed(win, doc.getElementById('shown')),
+    true,
+    'connected',
+  );
+  assert.strictEqual(
+    isDisplayed(win, box.firstChild),
+    false,
+    'under a hidden ancestor',
+  );
+  const shown = doc.getElementById('shown');
+  shown.remove();
+  assert.strictEqual(isDisplayed(win, shown), false, 'detached');
+  assert.throws(
+    () => isDisplayed(win, doc.getElementById('shown')),
+    /an element/,
+  );
+  win.close();
+  console.log(
+    '  ok - isDisplayed: only a connected element out of display:none is shown',
+  );
 }
 
 async function testConditionMetBeforeALatePollIsNotATimeout() {
@@ -178,6 +250,7 @@ async function main() {
   testTimerCancelledByAnEarlierCallbackOfTheDrainStaysQuiet();
   testDrainingTheRecordedTimersTwiceRunsEachOnce();
   testFrameCancelledByAnEarlierFrameDoesNotRun();
+  testOnlyAConnectedShownElementIsDisplayed();
   await testConditionMetBeforeALatePollIsNotATimeout();
   await testTeardownFollowsEachSettledTest();
   console.log('simplify2_harness: all tests passed');

@@ -44,7 +44,11 @@
 
 const assert = require('assert');
 const harness = require('./simplify2_harness');
-const {bootParallelRun} = require('./subagent_tab_helpers');
+const {
+  bootParallelRun,
+  finishFanOut,
+  openSubTabIds,
+} = require('./subagent_tab_helpers');
 const FIXTURE = require('./fixtures/bgTabStreamParity.json');
 
 const {send, clickTab, makeLaunchedPage: makePage} = harness;
@@ -114,14 +118,11 @@ function snapshot(win) {
       ? el.querySelector('.tc-h').textContent
       : '',
   }));
-  const doc = win.document;
   return {
     panels,
     llmPanels: out.querySelectorAll('.llm-panel').length,
     toolPanels: out.querySelectorAll('.ev.tc').length,
-    steps: doc.getElementById('status-steps').textContent,
-    tokens: doc.getElementById('status-tokens').textContent,
-    budget: doc.getElementById('status-budget').textContent,
+    ...harness.statusMetrics(win),
   };
 }
 
@@ -448,21 +449,29 @@ function testMetricFreeReplayDoesNotStealTheVisibleTabsNumbers() {
   console.log('  ok - a metric-free replay does not steal the visible numbers');
 }
 
-// The replay's collapse pass can take the screen away mid-flight: a
-// finished run_parallel panel closes its sub-agent tabs, and if the tab
-// on screen is one of them, the switch that follows repaints the shared
-// status row. The numbers the replay painted must already be on the
-// parent tab by then -- captured after rendering, before collapsing.
+// A sub-agent tab on screen closes when the daemon reports the sub-agent
+// done (`subagentDone`), and the parent tab takes the screen; the switch
+// repaints the shared status row. The numbers a hidden replay of the
+// parent painted while the child was on screen must be the parent's
+// then, without a click.
 function testHiddenReplayThatClosesTheVisibleTabKeepsItsNumbers() {
   const {win, parentId: tabA, subTabIds: [subTab]} = bootParallelRun(1, makePage());
   clickTab(win, subTab);
   assert.strictEqual(win._testApi.getActiveTabId(), subTab);
 
   // The parent's finished transcript replays while the sub-agent tab
-  // is on screen; its collapse pass closes that tab.
+  // is on screen; the replay alone leaves that tab open and on screen.
   send(win, {type: 'task_events', tabId: tabA, events: recordAsDaemon(1)});
+  assert.strictEqual(win._testApi.getActiveTabId(), subTab);
+  assert.deepStrictEqual(openSubTabIds(win), [subTab]);
 
-  if (win._testApi.getActiveTabId() !== tabA) clickTab(win, tabA);
+  finishFanOut(win, [subTab]);
+  assert.deepStrictEqual(openSubTabIds(win), [], 'the finished child closes');
+  assert.strictEqual(
+    win._testApi.getActiveTabId(),
+    tabA,
+    'the parent takes the screen of its closed child',
+  );
   const shown = snapshot(win);
   assert.strictEqual(
     shown.tokens,

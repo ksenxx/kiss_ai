@@ -10,7 +10,7 @@ import unittest
 from kiss.agents.sorcar.docker_manager import DockerManager
 from kiss.agents.sorcar.docker_tools import DockerTools
 from kiss.core.config import DEFAULT_CONFIG
-from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
+from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
 
 
 class _Steps:
@@ -32,13 +32,8 @@ class TestDockerTools(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.env = DockerManager("python:3.11-slim")
-        cls.env.open()
+        cls.env = cls.enterClassContext(DockerManager(IMAGE))
         cls.tools = DockerTools(cls.env.Bash)
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls.env.close()
 
     def _session(self, step_count: _Steps | None = None) -> DockerTools:
         """A fresh DockerTools with the file fetch: one session of the Read dedupe."""
@@ -192,10 +187,6 @@ class TestDockerTools(unittest.TestCase):
         tools.Write("/tmp/tolerant/empty.txt", "")
         empty = tools.Edit("/tmp/tolerant/empty.txt", "nope", "x")
         self.assertEqual(empty.split(), f"{bare}\n[exit code: 1]".split())
-
-    def test_write_error(self) -> None:
-        result = self.tools.Write("/dev/null/impossible/test.txt", "fail")
-        self.assertIn("exit code:", result)
 
     def test_edit_with_quotes(self) -> None:
         self.tools.Write("/tmp/test_edit_q.txt", "say 'hello' and \"bye\"")

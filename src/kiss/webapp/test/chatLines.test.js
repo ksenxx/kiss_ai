@@ -40,6 +40,7 @@ const {
 } = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {lastPoll, replyToPoll, pollCount, POLL_MS} = require('./remote_drawer_helpers');
+const {historyRows, makeRow} = require('./history_helpers');
 const {
   openWindows,
   MIN,
@@ -725,6 +726,24 @@ async function main() {
     win._testApi.switchToTab(tabId);
     assert.deepStrictEqual(standing(page), OVER);
     assert.ok(isOpen(taskInfo(page)));
+  });
+
+  test("the lines of a chat opened from the Chats list wait for its transcript: none stands under its bare text", () => {
+    const page = makeLinePage();
+    const {win, posted} = page;
+    const row = makeRow({id: 'chat-old', task_id: 'old-1', title: 'My old task', has_events: true});
+    send(win, {type: 'history', offset: 0, generation: 0, sessions: [row]});
+    historyRows(win)[0].click();
+    const asked = ofType(posted, 'resumeSession').pop();
+    assert.strictEqual(asked.chatId, 'chat-old');
+    assert.ok(page.O.querySelector(':scope > .task-panel'));
+    assert.deepStrictEqual(standing(page), []);
+    // The daemon tells the tab's state before it sends the transcript.
+    send(win, {type: 'status', running: false, tabId: asked.tabId});
+    assert.deepStrictEqual(standing(page), []);
+    replayOldTask(Object.assign({}, page, {tabId: asked.tabId}));
+    assert.deepStrictEqual(standing(page), OVER);
+    assert.strictEqual(taskInfo(page).previousElementSibling, trajectory(page));
   });
 
   test('a file shown in the place of the chat takes the line off; the chat is back with the line as it was', () => {

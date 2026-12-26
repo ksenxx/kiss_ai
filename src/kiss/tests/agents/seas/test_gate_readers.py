@@ -44,10 +44,24 @@ from kiss.tests.conftest import IS_WINDOWS
 DEEP = "[" * 100_000
 
 
+#: The variables a bash takes shell state from (options, a start-up file): the launching
+#: shell's ``SHELLOPTS=pipefail`` would change the exit codes the readers are checked against.
+_SHELL_STATE = (
+    "SHELLOPTS", "BASHOPTS", "BASH_ENV", "ENV", "POSIXLY_CORRECT", "GLOBIGNORE", "CDPATH",
+)
+
+
 def _bash(command: str, work_dir: Path) -> tuple[int, str]:
-    """Run *command* with bash in *work_dir*: its exit code and its combined output."""
+    """Run *command* with a fresh bash in *work_dir*: its exit code and its combined output.
+
+    The bash inherits no shell state (:data:`_SHELL_STATE`, exported functions).
+    """
+    env = {
+        name: value for name, value in os.environ.items()
+        if name not in _SHELL_STATE and not name.startswith("BASH_FUNC_")
+    }
     done = subprocess.run(
-        [find_bash() or "bash", "-c", command], cwd=work_dir, stdin=subprocess.DEVNULL,
+        [find_bash() or "bash", "-c", command], cwd=work_dir, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60, check=False,
     )
     return done.returncode, done.stdout
@@ -59,16 +73,25 @@ def _bash(command: str, work_dir: Path) -> tuple[int, str]:
 _SINCE = (("BASH_CMDS[bash]=", (4, 0)), ("; ! !", (4, 2)))
 
 
+@functools.cache
+def _timeout_help_exits_0() -> bool:
+    """Whether ``timeout --help`` exits 0 as GNU's does: that of macOS (FreeBSD's) exits 1."""
+    return _bash("timeout --help", Path.cwd())[0] == 0
+
+
 def _bash_shows(command: str) -> bool:
     """Whether the bash of this machine runs *command* as the bash the readers read it for.
 
     Not a bash older than a construct of :data:`_SINCE`.  Nor any bash where a directory of
     ``PATH`` has a blank in its name (``Program Files`` on Windows), for the unquoted ``$PATH``
     in a word of ``env``: the blank ends the word.  Nor the one of Windows for ``env -i``:
-    the ``env`` of MSYS finds no ``bash`` once ``PATH`` is gone.  What the readers say of the
-    command is checked on every machine.
+    the ``env`` of MSYS finds no ``bash`` once ``PATH`` is gone.  Nor one whose ``timeout``
+    fails for ``--help`` (:func:`_timeout_help_exits_0`), for that option.  What the readers
+    say of the command is checked on every machine.
     """
     if "env PATH=tmp/fake:$PATH" in command and " " in os.environ.get("PATH", ""):
+        return False
+    if "timeout" in command and " --h" in command and not _timeout_help_exits_0():
         return False
     if "env -i " in command and IS_WINDOWS:
         return False
@@ -331,7 +354,7 @@ def test_exit_0_is_the_verifiers_pass_only_when_its_run_decides_the_commands_exi
     the verifier."""
     script = tmp_path / "tmp" / "verify.sh"
     script.parent.mkdir()
-    script.write_text("echo FAILURE; exit 7\n")
+    script.write_text("test $# = 0 || exit 0  # a quick mode\necho FAILURE; exit 7\n")
     (tmp_path / "-x").write_text("echo OTHER; exit 0\n")  # the script ``bash -- -x`` runs
     (tmp_path / "sub").mkdir()
     fake = tmp_path / "tmp" / "fake" / "bash"  # another program of the shell's name
@@ -350,6 +373,8 @@ def test_exit_0_is_the_verifiers_pass_only_when_its_run_decides_the_commands_exi
     not_run = ("bash -n tmp/verify.sh", "sh -xn ./tmp/verify.sh", "bash -s tmp/verify.sh",
                "bash -D tmp/verify.sh", "bash --rcfile tmp/verify.sh",
                "bash -- -x tmp/verify.sh", "sh - -x tmp/verify.sh", "bash -e -- -x tmp/verify.sh",
+               # not as the gate runs it: with an argument the script may take another path
+               "bash tmp/verify.sh --quick", "timeout 60 sh -e -- tmp/verify.sh ''",
                # the word runs a function, or what only the shell knows by then
                "bash() { :; }; bash tmp/verify.sh", "function bash { true; }; bash tmp/verify.sh",
                "timeout() { :; }; timeout 60 bash tmp/verify.sh", "tmp/fake/bash tmp/verify.sh",
@@ -428,6 +453,7 @@ def test_exit_0_is_the_verifiers_pass_only_when_its_run_decides_the_commands_exi
                 "bash - tmp/verify.sh", "sh -e -- tmp/verify.sh",
                 # what follows the verifier under && cannot hide its failure
                 "bash tmp/verify.sh && echo VERIFIED", "true; bash tmp/verify.sh && echo ok",
+                "bash tmp/verify.sh --quick && bash tmp/verify.sh",
                 "bash tmp/verify.sh && echo done | tee tmp/log && (echo a; echo b)",
                 "bash tmp/verify.sh && echo $(date) `true`",
                 # ``set`` arguments that leave noexec off: ``+o noexec`` turns it
@@ -469,6 +495,9 @@ def test_exit_0_is_the_verifiers_pass_only_when_its_run_decides_the_commands_exi
     outside = f"bash {shlex.quote(verifier)}"
     assert gr.verifier_decides(outside, str(tmp_path / "sub"), verifier)
     assert _bash(outside, tmp_path / "sub")[0] == 7
+    # the script as the command: without an argument only, as behind a shell
+    assert gr.verifier_decides(named, work, verifier)
+    assert not gr.verifier_decides(f"{named} --quick", work, verifier)
     # a shell is its word or in /bin or /usr/bin: ``/usrbash`` is neither (no such
     # program here, so bash is not asked)
     assert not gr.verifier_decides("/usrbash tmp/verify.sh", work, verifier)

@@ -21,9 +21,9 @@ failures are treated as non-recoverable.
 
 from __future__ import annotations
 
-import os
-import tempfile
+from pathlib import Path
 
+import pytest
 import yaml
 
 from kiss.core.models import codex_model as codex_module
@@ -32,41 +32,42 @@ from kiss.core.models import codex_model as codex_module
 class TestCodexModelStuckBug:
     """Codex model failure must not spin forever in the RelentlessAgent loop."""
 
-    def test_codex_model_returns_quickly_when_cli_missing(self) -> None:
+    def test_codex_model_returns_quickly_when_cli_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """When the codex CLI is not installed, the agent must fail promptly
         instead of retrying 10000 times in the RelentlessAgent loop."""
         from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 
-        saved_path = os.environ.get("PATH", "")
-        saved_candidates = codex_module._UI_CANDIDATE_PATHS
-        try:
-            os.environ["PATH"] = ""
-            codex_module._UI_CANDIDATE_PATHS = ()
+        monkeypatch.setenv("PATH", "")
+        monkeypatch.setattr(codex_module, "_UI_CANDIDATE_PATHS", ())
+        agent = RelentlessAgent("codex-stuck-test")
+        # One sub-session: a continuation would use the loop up, and
+        # perform_task then raises ("Task failed after 1 sub-sessions")
+        # instead of returning.  What it returns is the first attempt's own
+        # terminal result, never one merged after retries.
+        agent._reset(
+            model_name="codex/gpt-5.5",
+            max_sub_sessions=1,
+            max_steps=5,
+            max_budget=10.0,
+            work_dir=str(tmp_path),
+            docker_image=None,
+        )
+        agent.system_prompt = "You are a helpful assistant."
+        agent.task_description = "Say hello"
 
-            agent = RelentlessAgent("codex-stuck-test")
-            agent._reset(
-                model_name="codex/gpt-5.5",
-                max_sub_sessions=100,
-                max_steps=5,
-                max_budget=10.0,
-                work_dir=tempfile.mkdtemp(),
-                docker_image=None,
-            )
-            agent.system_prompt = "You are a helpful assistant."
-            agent.task_description = "Say hello"
+        def noop() -> str:
+            """A no-op tool."""
+            return "ok"
 
-            def noop() -> str:
-                """A no-op tool."""
-                return "ok"
-
-            result = agent.perform_task([noop])
-            parsed = yaml.safe_load(result)
-            assert isinstance(parsed, dict)
-            assert parsed["success"] is False
-            assert parsed.get("is_continue", False) is False, (
-                "Agent should NOT set is_continue=True when the model fails "
-                "on the very first call — that causes infinite retries."
-            )
-        finally:
-            os.environ["PATH"] = saved_path
-            codex_module._UI_CANDIDATE_PATHS = saved_candidates
+        result = agent.perform_task([noop])
+        parsed = yaml.safe_load(result)
+        assert isinstance(parsed, dict)
+        assert parsed["success"] is False
+        assert parsed.get("is_continue", False) is False, (
+            "Agent should NOT set is_continue=True when the model fails "
+            "on the very first call — that causes infinite retries."
+        )
+        # It failed for the reason staged here: codex_model's own diagnostic.
+        assert parsed["summary"].count("Codex binary not found on PATH") == 1, result

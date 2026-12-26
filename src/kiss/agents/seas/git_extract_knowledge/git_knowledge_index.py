@@ -4,7 +4,7 @@
 # add your name here
 """Deterministic indexing of a git repository into knowledge blocks.
 
-:func:`index_repo` walks every tracked file and every commit reachable
+:func:`index_locked` walks every tracked file and every commit reachable
 from any ref and writes one
 :class:`~kiss.agents.seas.git_extract_knowledge.git_knowledge_store.Block`
 per file, per chunk of a file, per symbol definition, per commit, per
@@ -65,7 +65,7 @@ POLL_SECONDS = 0.1
 """Longest single wait on a streaming git command's output (see :class:`_DeadlinePipe`)."""
 
 SNAPSHOT_ATTEMPTS = 3
-"""Times :func:`index_repo` reads the state of the repository until nothing of it moved
+"""Times :func:`index_locked` reads the state of the repository until nothing of it moved
 meanwhile."""
 
 CHUNK_LINES = 80
@@ -140,9 +140,11 @@ _PATTERNS: dict[str, list[tuple[re.Pattern[str], str]]] = {
             r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
             r"(?P<kind>function\*?|class|interface|type|enum|namespace)\s+(?P<name>\w+)"
         ), ""),
+        # The return type is ``:[^=]+``: with a ``\s*`` before it, which it matches as
+        # well, a run of spaces after the colon took quadratic time.
         (re.compile(
             r"^\s*(?:export\s+)?(?:const|let|var)\s+(?P<name>\w+)\s*(?::[^=]+)?=\s*"
-            r"(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::\s*[^=]+)?=>|\w+\s*=>)"
+            r"(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|\w+\s*=>)"
         ), "function"),
     ],
     "go": [
@@ -171,8 +173,10 @@ _PATTERNS: dict[str, list[tuple[re.Pattern[str], str]]] = {
         (re.compile(
             r"^(?:typedef\s+)?(?P<kind>struct|class|enum|union|namespace)\s+(?P<name>\w+)"
         ), ""),
+        # Every run of spaces after the ``)`` has one reading: ``\s*(?:const\s*)?\{?\s*$``
+        # split a run before a ``;`` between its ``\s*`` in quadratic time.
         (re.compile(
-            r"^[A-Za-z_][\w\s*&:<>,]*?\b(?P<name>\w+)\s*\([^;{]*\)\s*(?:const\s*)?\{?\s*$"
+            r"^[A-Za-z_][\w\s*&:<>,]*?\b(?P<name>\w+)\s*\([^;{]*\)\s*(?:const\s*)?(?:\{\s*)?$"
         ), "function"),
     ],
     "ruby": [(re.compile(r"^\s*(?P<kind>def|class|module)\s+(?P<name>[\w.?!]+)"), "")],
@@ -233,7 +237,7 @@ class _Author:
 
 @dataclass
 class IndexReport:
-    """What one :func:`index_repo` run did."""
+    """What one :func:`index_locked` run did."""
 
     repo: str
     slug: str
@@ -281,26 +285,25 @@ def run_git(repo: Path, *args: str, check: bool = True, stdin: str | None = None
     """Run one git command in *repo*, with *stdin* as its input if given, and return its stdout.
 
     Git is started as every git of the daemon is, guarded where another
-    user of the machine can write *repo* (:func:`_started_in`).
+    user of the machine can write *repo* (:func:`_started_in`), and run as
+    the streaming commands are (:func:`_git_stream`): in a process group of
+    its own, read in slices.  ``subprocess.run`` waited for it in one
+    blocking read, so a Stop reached a clone or a fetch whose remote never
+    answers when git gave up, up to :data:`GIT_TIMEOUT` seconds later and
+    with the locks of the checkout and the index held, and what git had
+    started outlived it.  The output is decoded byte for byte: read as
+    text, a carriage return in a file name became a newline, and two
+    tracked files one.
 
     Raises:
-        KnowledgeError: When git fails and *check* is true, times out, or is
-            not run where another user of the machine can write.
+        KnowledgeError: When git fails and *check* is true, is not done within
+            :data:`GIT_TIMEOUT` seconds, or is not run where another user of
+            the machine can write.
     """
-    try:
-        argv, env = _started_in(repo, args)
-        result = subprocess.run(
-            argv, env=env, capture_output=True, text=True, input=stdin,
-            errors="backslashreplace", timeout=GIT_TIMEOUT, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise KnowledgeError(f"git {' '.join(args)} failed in {repo}: {exc}") from exc
-    if check and result.returncode != 0:
-        raise KnowledgeError(
-            f"git {' '.join(args)} failed in {repo} (exit {result.returncode}): "
-            f"{result.stderr.strip()}"
-        )
-    return result.stdout
+    lines = stdin.splitlines() if stdin else []
+    with _git_stream(repo, " ".join(args), lines, GIT_TIMEOUT, *args, check=check) as stdout:
+        output = stdout.read()
+    return output.decode(errors="backslashreplace")
 
 
 def is_url(spec: str) -> bool:
@@ -572,8 +575,13 @@ def chunk_spans(lines: list[str]) -> list[tuple[int, int, int]]:
 def chunk_blocks(
     path: str, blob: str, lines: list[str], symbols: list[tuple[int, str, str]],
 ) -> list[Block]:
-    """Build the ``chunk`` blocks that together hold the whole file (:func:`chunk_spans`)."""
+    """Build the ``chunk`` blocks that together hold the whole file (:func:`chunk_spans`).
+
+    *symbols* are in line order, as the spans are: each chunk is named after the
+    symbols that follow those of the chunks before it, not after a scan of all of them.
+    """
     blocks = []
+    first = 0  # the first symbol below the lines of the chunks built so far
     for start, end, piece in chunk_spans(lines):
         if piece:
             offset = (piece - 1) * CHUNK_CHARS
@@ -583,7 +591,9 @@ def chunk_blocks(
                 f"{label}\n{lines[start][offset:offset + CHUNK_CHARS]}", path, blob,
             ))
             continue
-        names = [name for number, _, name in symbols if start < number <= end][:5]
+        while first < len(symbols) and symbols[first][0] <= start:
+            first += 1
+        names = [name for number, _, name in symbols[first:first + 5] if number <= end]
         label = f"{path} lines {start + 1}-{end}"
         title = label + (" · " + ", ".join(names) if names else "")
         body = "\n".join(lines[start:end])
@@ -691,7 +701,7 @@ class _DeadlinePipe(io.RawIOBase):
 
 @contextlib.contextmanager
 def _git_stream(
-    repo: Path, what: str, lines: list[str], timeout: float, *args: str,
+    repo: Path, what: str, lines: list[str], timeout: float, *args: str, check: bool = True,
 ) -> Iterator[IO[bytes]]:
     """Run ``git <args>`` with *lines* on its stdin and yield its output stream.
 
@@ -705,14 +715,15 @@ def _git_stream(
 
     Args:
         repo: The repository git runs in.
-        what: The git sub-command, for error messages.
+        what: The git command, for error messages.
         lines: The lines git reads from its stdin.
         timeout: Seconds until the deadline.
         *args: The git arguments.
+        check: Whether a non-zero exit status is an error.
 
     Raises:
         KnowledgeError: When git cannot be started, is not done by the deadline, or
-            exits non-zero (raised as the block ends).
+            exits non-zero while *check* is true (raised as the block ends).
     """
     deadline = time.monotonic() + timeout
     # Made before the spawn, which runs inside the ``try``: a Stop raised as the
@@ -751,10 +762,10 @@ def _git_stream(
                 proc.stdout.close()
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=60)
-        if status != 0:
+        if check and status != 0:
             stderr.seek(0)
             message = stderr.read().decode(errors="replace").strip()
-            raise KnowledgeError(f"git {what} failed: {message or f'exit {status}'}")
+            raise KnowledgeError(f"git {what} failed in {repo} (exit {status}): {message}")
 
 
 def read_blobs(
@@ -1262,44 +1273,38 @@ def last_touch_of(repo: Path, path: str, head: str = "HEAD") -> tuple[str, str] 
     return sha, date
 
 
-MAX_LAST_TOUCH_LOOKUPS = 200
-"""Per-path ``git log -1`` calls a run makes to settle files' "last commit" (see
-:func:`index_repo`); the paths beyond it wait for the next runs in the ``pending_touch`` meta."""
+def _resumed(all_shas: list[str], new: set[str], fresh: set[str]) -> list[str]:
+    """The stored commits among *fresh* that come before one of *new* in *all_shas*.
 
-
-def index_repo(repo: Path, store: KnowledgeStore) -> IndexReport:
-    """Index *repo* into *store*: everything on the first run, the differences after.
-
-    Files whose blob changed are re-indexed and removed files lose their
-    blocks; commits are the set difference between ``git rev-list --all``
-    and the stored commits, so new branches, an unshallowed history and a
-    rewritten history (its dropped commits are deleted) are all covered.
-    A store that held an unrelated repository (no commit in common; two
-    checkouts with the same directory name share one memory slug) is
-    emptied first.  Blocks are written children-first (chunks before the
-    ``file`` block, changes before the ``commit`` block), so an interrupted
-    run leaves no object that looks complete but is not.
-
-    One run at a time per store, across processes (the tool, the daily job and
-    every worktree of a repository share one store): two runs interleaved their
-    deletes and writes into a store that held blocks of both checkouts, which no
-    later run repaired.
+    A run stores the commits it reads newest first, so what a run that died left of
+    its stream is newer than the commits the next run reads: that run's stream names
+    an older commit as the last one of a file both have touched.
 
     Args:
-        repo: Root of a local checkout (:func:`resolve_repo`).
-        store: The repository's block store.
-
-    Raises:
-        KnowledgeError: When the repository has no commits, git fails, the repository
-            keeps moving, or another run holds the store, or a sync the checkout of a
-            URL, for :data:`GIT_TIMEOUT` seconds.
+        all_shas: Every commit, children first.
+        new: The commits this run reads.
+        fresh: The commits of HEAD's history that the last finished run did not know.
     """
-    with index_lock(store):
-        return index_locked(repo, store)
+    resumed: list[str] = []
+    stored: list[str] = []  # the stored commits no new one has followed yet
+    for sha in all_shas:
+        if sha not in fresh:
+            continue
+        if sha in new:
+            resumed += stored
+            stored = []
+        else:
+            stored.append(sha)
+    return resumed
+
+
+MAX_LAST_TOUCH_LOOKUPS = 200
+"""Per-path ``git log -1`` calls a run makes to settle files' "last commit" (see
+:func:`index_locked`); the paths beyond it wait for the next runs in the ``pending_touch`` meta."""
 
 
 def index_lock_path(store: KnowledgeStore) -> Path:
-    """The lock file an :func:`index_repo` run holds on *store*."""
+    """The lock file an :func:`index_locked` run holds on *store*."""
     return store.path.with_name(store.path.name + ".index.lock")
 
 
@@ -1398,7 +1403,33 @@ def _snapshot(repo: Path) -> tuple[_State, list[str], set[str], str]:
 
 
 def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
-    """:func:`index_repo` for a caller that holds :func:`index_lock` on *store* itself."""
+    """Index *repo* into *store*: everything on the first run, the differences after.
+
+    Files whose blob changed are re-indexed and removed files lose their
+    blocks; commits are the set difference between ``git rev-list --all``
+    and the stored commits, so new branches, an unshallowed history and a
+    rewritten history (its dropped commits are deleted) are all covered.
+    A store that held an unrelated repository (no commit in common; two
+    checkouts with the same directory name share one memory slug) is
+    emptied first.  Blocks are written children-first (chunks before the
+    ``file`` block, changes before the ``commit`` block), so an interrupted
+    run leaves no object that looks complete but is not.
+
+    One run at a time per store, across processes (the tool, the daily job and
+    every worktree of a repository share one store): the caller holds
+    :func:`index_lock` on *store*, from before the call until what it tells of the
+    index is written.  Two runs interleaved their deletes and writes into a store
+    that held blocks of both checkouts, which no later run repaired.
+
+    Args:
+        repo: Root of a local checkout (:func:`resolve_repo`).
+        store: The repository's block store.
+
+    Raises:
+        KnowledgeError: When the repository has no commits, git fails, the repository
+            keeps moving, or a sync holds the checkout of a URL for
+            :data:`GIT_TIMEOUT` seconds.
+    """
     started = time.monotonic()
     stamp = now_iso()
     state, all_shas, on_head, authors_log = _snapshot(repo)
@@ -1430,7 +1461,12 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     # indexed again.
     reshaped = set(store.get_meta("shallow").split()) ^ shallow
     stale = sorted(stored.difference(all_shas) | (reshaped & stored))
-    changed.update(path for path in store.paths_of_shas(stale) if path in files)
+    # The files those commits touched lose their blocks before the commits go: a run that
+    # died after deleting the commits left no record of the files, whose blob is still
+    # the stored one, and they kept a deleted commit as their last one for good.
+    orphaned = sorted(path for path in store.paths_of_shas(stale) if path in files)
+    changed.update(orphaned)
+    store.delete_paths(orphaned)
     store.delete_shas(stale)
 
     last_touch: dict[str, tuple[str, str]] = {}
@@ -1444,19 +1480,24 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     # changes files without any new commit); files it attributed to a commit
     # that is OLDER than the previous run's HEAD (history revealed by
     # ``fetch --unshallow`` or a re-indexed former boundary commit — the
-    # newest commit touching the file may be one indexed long ago); files a
+    # newest commit touching the file may be one indexed long ago) or than
+    # a commit that a run which died had stored (:func:`_resumed`); files a
     # new HEAD commit touched although their blob is what the store has
     # (edited and reverted between two runs, a mode-only change); files
     # touched by a commit that is in only one of the previous and the new
     # HEAD's histories (HEAD moved to another branch that holds the same
     # blob, last changed by another commit); and the files a previous run
     # had no budget left for.  The paths left over are kept in the
-    # ``pending_touch`` meta and drained by the next runs.
+    # ``pending_touch`` meta and drained by the next runs.  The meta holds
+    # every path of the queue until the run's last write: stored without
+    # the paths looked up before their blocks were written again, it lost
+    # them to a run that died in between.
     old_history = (
         set(run_git(repo, "rev-list", previous, check=False).split())
         if previous and mode == "incremental" else set()
     )
     doubtful = {path for path, (sha, _) in last_touch.items() if sha in old_history}
+    doubtful |= store.paths_of_shas(_resumed(all_shas, set(new), on_head - old_history))
     moved = store.paths_of_shas(old_history ^ on_head) if old_history else set()
     queue = list(dict.fromkeys(
         [path for path in sorted(changed) if path not in last_touch or path in doubtful]
@@ -1464,12 +1505,12 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
         + [path for path in sorted(moved) if path in files and path not in last_touch]
         + [path for path in pending_touches(store) if path in files],
     ))
+    store.set_meta(pending_touch=json.dumps(queue))
     for path in queue[:MAX_LAST_TOUCH_LOOKUPS]:
         touch = last_touch_of(repo, path, head)
         if touch:
             last_touch[path] = touch
             changed.add(path)  # a no-op for a path already changed
-    store.set_meta(pending_touch=json.dumps(queue[MAX_LAST_TOUCH_LOOKUPS:]))
     store.delete_paths(removed + sorted(changed))
     store.upsert(indexed_file_blocks(repo, sorted(changed), files, last_touch), stamp)
 
@@ -1493,6 +1534,7 @@ def index_locked(repo: Path, store: KnowledgeStore) -> IndexReport:
     store.set_meta(
         head=head, indexed_at=stamp, repo=str(repo), previous_head=previous, mode=mode,
         shallow=" ".join(sorted(shallow)), unfinished="",
+        pending_touch=json.dumps(queue[MAX_LAST_TOUCH_LOOKUPS:]),
     )
     slug, memory_dir = memory_location(repo)
     return IndexReport(

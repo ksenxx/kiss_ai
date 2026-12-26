@@ -36,9 +36,7 @@ from __future__ import annotations
 
 import json
 import sys
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -46,8 +44,10 @@ from typing import Any
 import pytest
 import yaml
 
+from kiss.core.base import collecting_trajectories
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import KISSError
+from kiss.tests.core.test_audit0902_fix_core_implicit_finish import _model_config, _serve
 
 _FINISH_RESPONSE: dict[str, Any] = {
     "id": "chatcmpl-test",
@@ -76,22 +76,10 @@ _FINISH_RESPONSE: dict[str, Any] = {
 }
 
 
-class _FinishHandler(BaseHTTPRequestHandler):
-    """Always answers with a ``finish`` tool call."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length:
-            self.rfile.read(content_length)
-        body = json.dumps(_FINISH_RESPONSE).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+def _always_finish(turn: int, request: dict[str, Any]) -> dict[str, Any]:
+    """Scripted reply: a ``finish`` tool call on every turn."""
+    del turn, request
+    return _FINISH_RESPONSE
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -111,10 +99,9 @@ class TestFailedRunKeepsPreviousTrajectory:
     """A ``run()`` that dies while building its model saves its own record only."""
 
     def test_unknown_model_rerun_does_not_overwrite_previous_trajectory(self) -> None:
-        server = HTTPServer(("127.0.0.1", 0), _FinishHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            agent = KISSAgent("audit-trajectory-reset")
+        with _serve(_always_finish) as server:
+            with collecting_trajectories():
+                agent = KISSAgent("audit-trajectory-reset")
             result = agent.run(
                 model_name="gpt-4o-mini",
                 prompt_template="Say hi to {who}.",
@@ -122,10 +109,7 @@ class TestFailedRunKeepsPreviousTrajectory:
                 max_steps=5,
                 max_budget=1.0,
                 verbose=False,
-                model_config={
-                    "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
-                    "api_key": "sk-test",
-                },
+                model_config=_model_config(server),
             )
             assert result == "FIRST_RUN_DONE"
             first_path = agent.get_trajectory_path()
@@ -169,18 +153,15 @@ class TestFailedRunKeepsPreviousTrajectory:
                 sys.setprofile(previous)
             assert agent.get_trajectory_path() == second_path
             assert second_path.read_bytes() == second_bytes
-        finally:
-            server.shutdown()
 
 
 class TestSameSecondRunsGetDistinctTrajectories:
     """Two immediate runs of one instance never share a trajectory path."""
 
     def test_two_immediate_runs_produce_two_files(self) -> None:
-        server = HTTPServer(("127.0.0.1", 0), _FinishHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            agent = KISSAgent("audit-trajectory-same-second")
+        with _serve(_always_finish) as server:
+            with collecting_trajectories():
+                agent = KISSAgent("audit-trajectory-same-second")
             paths: list[Path] = []
             for prompt in ("Say hi.", "Say hi again."):
                 assert (
@@ -190,10 +171,7 @@ class TestSameSecondRunsGetDistinctTrajectories:
                         max_steps=5,
                         max_budget=1.0,
                         verbose=False,
-                        model_config={
-                            "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
-                            "api_key": "sk-test",
-                        },
+                        model_config=_model_config(server),
                     )
                     == "FIRST_RUN_DONE"
                 )
@@ -209,8 +187,6 @@ class TestSameSecondRunsGetDistinctTrajectories:
                 assert path.name.rsplit("_", 1)[1].removesuffix(".yaml").isdigit()
             assert isinstance(_load(paths[1])["run_start_timestamp"], int)
             assert _load(paths[1])["run_start_timestamp"] >= _load(paths[0])["run_start_timestamp"]
-        finally:
-            server.shutdown()
 
     def test_immediate_runs_keep_real_chronology(self) -> None:
         """Every record has ``run_start <= run_end <= wall clock``.
@@ -220,10 +196,9 @@ class TestSameSecondRunsGetDistinctTrajectories:
         start + 1 per run) is forced past the real end time of at least
         the last run.
         """
-        server = HTTPServer(("127.0.0.1", 0), _FinishHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            agent = KISSAgent("audit-trajectory-chronology")
+        with _serve(_always_finish) as server:
+            with collecting_trajectories():
+                agent = KISSAgent("audit-trajectory-chronology")
             before = int(time.time())
             paths: list[Path] = []
             for _ in range(4):
@@ -233,10 +208,7 @@ class TestSameSecondRunsGetDistinctTrajectories:
                     max_steps=5,
                     max_budget=1.0,
                     verbose=False,
-                    model_config={
-                        "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
-                        "api_key": "sk-test",
-                    },
+                    model_config=_model_config(server),
                 )
                 paths.append(agent.get_trajectory_path())
             after = int(time.time())
@@ -252,5 +224,3 @@ class TestSameSecondRunsGetDistinctTrajectories:
                 )
             starts = [r["run_start_timestamp"] for r in records]
             assert starts == sorted(starts)
-        finally:
-            server.shutdown()

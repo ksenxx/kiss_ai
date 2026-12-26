@@ -19,6 +19,7 @@ through the same emit now.
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import threading
@@ -29,9 +30,9 @@ from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.agents.sorcar.sorcar_agent import _attribute_sub_usage
 from kiss.core.printer import Printer
 from kiss.core.utils import finish
+from kiss.tests.agents.sorcar.local_model_server import serve
 from kiss.tests.agents.sorcar.test_multi_session_final_result_event import (
-    OffsetAwarePrinter,
-    _start_openai_server,
+    ResultCapturingJsonPrinter,
 )
 
 _WAIT = 30.0
@@ -75,43 +76,53 @@ def test_merged_result_total_never_exceeds_ledger_under_concurrent_folds() -> No
     printer = _OffsetAddingPrinter(agent)
     agent.printer = printer  # type: ignore[assignment]
     stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def fold_storm() -> None:
+        try:
+            while not stop.is_set():
+                # Several banks, then ONE publish: the offsets lag the
+                # ledger by a few units, so a publish landing inside the
+                # emit shows up as a jump of several units.
+                for _ in range(4):
+                    agent._attribute_usage(*_UNIT)
+                _attribute_sub_usage(agent, *_UNIT)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    folders = [threading.Thread(target=fold_storm, daemon=True) for _ in range(3)]
     # The race window is a few microseconds wide; a short switch
     # interval makes the interpreter hand the GIL over inside it.
     old_interval = sys.getswitchinterval()
-    sys.setswitchinterval(1e-6)
-
-    def fold_storm() -> None:
-        while not stop.is_set():
-            # Several banks, then ONE publish: the offsets lag the
-            # ledger by a few units, so a publish landing inside the
-            # emit shows up as a jump of several units.
-            for _ in range(4):
-                agent._attribute_usage(*_UNIT)
-            _attribute_sub_usage(agent, *_UNIT)
-
-    folders = [threading.Thread(target=fold_storm) for _ in range(3)]
-    for folder in folders:
-        folder.start()
     try:
-        for _ in range(2000):
-            agent._emit_merged_result_event(
-                {"success": True, "is_continue": False, "summary": "done"}
-            )
+        sys.setswitchinterval(1e-6)
+        try:
+            for folder in folders:
+                folder.start()
+            steps_before = printer.steps_offset
+            for _ in range(2000):
+                agent._emit_merged_result_event(
+                    {"success": True, "is_continue": False, "summary": "done"}
+                )
+            assert printer.steps_offset > steps_before, "no fold published during the emits"
+        finally:
+            stop.set()
+            for folder in folders:
+                if folder.ident is not None:
+                    folder.join(timeout=_WAIT)
     finally:
-        stop.set()
-        for folder in folders:
-            folder.join(timeout=_WAIT)
-            assert not folder.is_alive()
         sys.setswitchinterval(old_interval)
+    assert not any(folder.is_alive() for folder in folders)
+    assert errors == []
 
     assert len(printer.records) == 2000
     for total, ceiling in printer.records:
         assert total[0] <= ceiling[0] + 1e-9, (total, ceiling)
         assert total[1] <= ceiling[1], (total, ceiling)
         assert total[2] <= ceiling[2], (total, ceiling)
-    # The final offsets are the last published snapshot, untouched by
-    # the emits themselves.
-    assert (printer.budget_offset, printer.tokens_offset, printer.steps_offset) <= (
+    # Every worker ended on a publish after its last bank, and the emits
+    # move no offsets: the final offsets are the final snapshot.
+    assert (printer.budget_offset, printer.tokens_offset, printer.steps_offset) == (
         agent.usage_snapshot()
     )
 
@@ -145,29 +156,30 @@ class _FoldAtErrorResult:
 def test_error_result_of_a_failed_first_session_counts_the_session_once() -> None:
     """A fold between the failed session's bank and its ``result`` adds nothing twice."""
     no_choices = {"id": "chatcmpl-test", "object": "chat.completion", "choices": []}
-    server, port = _start_openai_server([no_choices])
     agent = RelentlessAgent("error-result-offsets")
-    printer = OffsetAwarePrinter()
+    printer = ResultCapturingJsonPrinter()
     hook = _FoldAtErrorResult(agent)
-    sys.setprofile(hook)
-    try:
-        with tempfile.TemporaryDirectory() as work_dir:
-            agent.run(
-                model_name="gpt-4o-mini",
-                prompt_template="Fail at the first model call.",
-                max_budget=5.0,
-                work_dir=work_dir,
-                verbose=False,
-                printer=printer,
-                model_config={"base_url": f"http://127.0.0.1:{port}/v1", "api_key": "sk-test"},
-            )
-    finally:
-        sys.setprofile(None)
-        server.shutdown()
+    with serve([json.dumps(no_choices).encode()]) as (base_url, _requests):
+        previous = sys.getprofile()
+        sys.setprofile(hook)
+        try:
+            with tempfile.TemporaryDirectory() as work_dir:
+                agent.run(
+                    model_name="gpt-4o-mini",
+                    prompt_template="Fail at the first model call.",
+                    max_budget=5.0,
+                    work_dir=work_dir,
+                    verbose=False,
+                    printer=printer,
+                    model_config={"base_url": base_url, "api_key": "sk-test"},
+                )
+        finally:
+            sys.setprofile(previous)
     assert hook.fold.ident is not None and not hook.fold.is_alive()
 
-    ((content, shown),) = printer.result_events()
-    assert "returned no choices" in str(content)
+    (shown,) = printer.result_events()
+    # The real printer streams, so the empty reply fails as a stream without a finish_reason.
+    assert shown["success"] is False and "Session-0 failed" in shown["summary"]
     budget, tokens, steps = agent.usage_snapshot()
     assert steps > _UNIT[2], "the failed session's own step is banked"
     assert (shown["cost"], shown["total_tokens"], shown["step_count"]) == (

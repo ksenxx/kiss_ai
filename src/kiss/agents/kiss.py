@@ -47,7 +47,7 @@ the agent's trajectory and return it.
 
 ## Agent Trajectory ##
 <user_input>
-{agent_trajectory}
+{agent_trajectory_summary}
 </user_input>
 
 ## Your Task ##

@@ -6,15 +6,14 @@
 
 Gives every test its own ``KISS_HOME`` (so Slack tokens and channel
 configs never leak from one test into the next), and provides the
-refusing-port and service-emulator fixtures that several test modules
-used to define locally.
+service-emulator fixtures that several test modules used to define
+locally (``refusing_port`` lives in the root conftest).
 """
 
 from __future__ import annotations
 
 import os
 import shutil
-import socket
 import tempfile
 import unittest
 from collections.abc import Iterator
@@ -174,6 +173,13 @@ def no_real_browser(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KISS_HEADLESS", "1")
 
 
+@pytest.fixture(autouse=True)
+def no_google_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop a shell's Google endpoint overrides: a test points Google at its own servers."""
+    monkeypatch.delenv("GOOGLE_API_BASE", raising=False)
+    monkeypatch.delenv("GOOGLE_OAUTH_BASE", raising=False)
+
+
 @pytest.fixture
 def isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Point ``KISS_HOME`` at a per-test temp dir so ``~/.kiss`` is never touched.
@@ -226,34 +232,6 @@ def google(
         finally:
             for service in SCOPES:
                 ConsentSession.cancel_active(service)
-
-
-@pytest.fixture
-def refusing_port() -> Iterator[int]:
-    """A localhost TCP port on which every connect is refused for the whole test.
-
-    The port is the local end of an *established* loopback connection
-    (``holder`` connected to ``anchor``) that lives for the whole test.  A
-    SYN from any other peer matches neither that connection nor a listener,
-    so the kernel answers RST at once (``ECONNREFUSED``); and because the
-    port is in use, no other socket can bind it or be handed it by
-    ``bind(0)`` meanwhile -- unlike the bind/close/reuse-the-number pattern,
-    which races with concurrent tests.
-
-    A socket that is merely bound and never listening -- the earlier
-    version of this fixture -- is refused only on Linux: macOS silently
-    drops SYNs aimed at a CLOSED-state socket, so connects timed out
-    instead and every "unreachable server" test failed there.
-    """
-    with (
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as anchor,
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder,
-    ):
-        anchor.bind(("127.0.0.1", 0))
-        anchor.listen(1)
-        holder.bind(("127.0.0.1", 0))
-        holder.connect(anchor.getsockname())
-        yield int(holder.getsockname()[1])
 
 
 @pytest.fixture(autouse=True)

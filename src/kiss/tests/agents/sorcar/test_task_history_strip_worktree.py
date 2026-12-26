@@ -29,20 +29,7 @@ from pathlib import Path
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.git_worktree import strip_worktree_suffix
 from kiss.agents.sorcar.persistence import _add_task, _save_task_extra
-
-
-def _redirect(tmpdir: str) -> tuple:
-    """Redirect the persistence DB to a temp dir. Mirrors test_persistence.py."""
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved: tuple) -> None:
-    (th._DB_PATH, th._KISS_DIR) = saved
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 class TestStripWorktreeSuffix(unittest.TestCase):
@@ -130,11 +117,10 @@ class TestSaveTaskExtraEndToEnd(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
+        self.saved = redirect_db(Path(self.tmpdir) / ".kiss")
 
     def tearDown(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
+        restore_db(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _read_extra(self, task_id: str) -> dict:

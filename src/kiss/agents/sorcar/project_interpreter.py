@@ -18,9 +18,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from kiss.agents.sorcar import project_files
 from kiss.agents.sorcar.useful_tools import _worktree_index
+from kiss.core import user_context
 
-_VERSION_PROBE = "import platform; print(platform.python_version())"
+#: How an interpreter is asked its version: on its own (``-I``) and without ``site``
+#: (``-S``), so that it takes no module, at its start either, from the folder the daemon
+#: runs in or from where the daemon's environment points it (``PYTHONPATH``).
+_VERSION_PROBE = ("-I", "-S", "-c", "import sys; print(sys.version.split()[0])")
 
 #: The version each interpreter answered with, by its path, beside the
 #: revision its binary then had (:func:`_revision`).
@@ -42,12 +47,17 @@ def project_interpreter(work_dir: str) -> str:
     the project is a member of a uv workspace, whose root is not
     looked for.
 
+    A Python that another user of this machine can replace, the
+    environment's or the one found on ``PATH``, is named and not run
+    (:func:`_others_decide`): asking it for its version would start,
+    for the owner, a program of somebody else's choosing.
+
     Args:
         work_dir: The work directory of the task.
 
     Returns:
-        The interpreter's path and version, or ``""`` when no Python
-        that runs is found.
+        The interpreter's path and version, its path and why it was not
+        run for its version, or ``""`` when no Python that runs is found.
     """
     here = Path(work_dir)
     real = here.resolve()
@@ -58,13 +68,33 @@ def project_interpreter(work_dir: str) -> str:
         if (directory / "pyproject.toml").exists():
             break
     in_environment = "Scripts/python.exe" if os.name == "nt" else "bin/python"
-    pythons = [str(project / ".venv" / in_environment) for project in projects]
+    pythons = {str(project / ".venv" / in_environment): project for project in projects}
     on_path = shutil.which("python3") or shutil.which("python")
     for python in dict.fromkeys((*pythons, on_path or "")):  # the main checkout's once
+        if _others_decide(python):
+            folder = pythons.get(python) or Path(python).parent
+            why = project_files.OTHERS_WRITE.format(folder=folder)
+            return f"{python} (not run for its version: {why})"
         version = _python_version(python)
         if version:
             return f"{python} (Python {version})"
     return ""
+
+
+def _others_decide(python: str) -> bool:
+    """Whether the binary *python* is there and another user's to replace.
+
+    The daemon starts no program by itself that another user of this
+    machine can write (:func:`kiss.agents.sorcar.project_files.others_write`).
+    The question is the owner's: for a guest the daemon starts no
+    program outside the sandbox at all, and this one is asked there as
+    before, and refused.
+    """
+    return (
+        user_context.current() is None
+        and _revision(python) is not None
+        and project_files.others_write(python)
+    )
 
 
 def _revision(python: str) -> tuple[int, ...] | None:
@@ -87,22 +117,32 @@ def _python_version(python: str) -> str:
     failure is not kept, since the same binary may run the next time (a
     probe that timed out under load, a mode fixed since).  What the
     interpreter writes to stderr is not read, and an answer that is no
-    text is a failure.
+    text is a failure.  The interpreter is started in its own folder,
+    which was asked about with it (:func:`_others_decide`), not in the
+    daemon's: another user may be able to put a file into that one.
+    Both are named by the way that was asked about, made absolute and
+    otherwise as it is: a ``..`` taken out of it would lead elsewhere
+    where a link stands before it.  Only the owner's answers are kept
+    and read back: a guest is answered by its own call, which the
+    daemon starts nowhere but in the guest's sandbox, never by what the
+    owner's call learnt.
     """
     stamp = _revision(python)
     if stamp is None:
         return ""
-    kept = _versions.get(python)
+    owner = user_context.current() is None
+    kept = _versions.get(python) if owner else None
     if kept is not None and kept[0] == stamp:
         return kept[1]
     try:
+        program = os.fspath(Path(python).absolute())
         probe = subprocess.run(
-            [python, "-c", _VERSION_PROBE], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=10, stdin=subprocess.DEVNULL,
+            [program, *_VERSION_PROBE], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=10, stdin=subprocess.DEVNULL, cwd=os.path.dirname(program),
         )
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return ""
     version = probe.stdout.strip() if probe.returncode == 0 else ""
-    if version and _revision(python) == stamp:
+    if version and owner and _revision(python) == stamp:
         _versions[python] = (stamp, version)
     return version

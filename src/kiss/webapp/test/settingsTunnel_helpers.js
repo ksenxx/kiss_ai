@@ -9,6 +9,7 @@
 'use strict';
 
 const assert = require('assert');
+const {VirtualConsole} = require('jsdom');
 const {makePage, fakeIntervals, lastMsg, click, byId, plain} = require('./simplify2_harness');
 const {openSettings} = require('./settings_helpers');
 
@@ -37,11 +38,19 @@ function last(posted, type) {
 
 /**
  * A booted page whose main.js the coverage gate finds by its name,
- * with the script of the sign-in card.
+ * with the script of the sign-in card. jsdom cannot open a popup.
+ * Count its diagnostics so a test can tell when the page tried.
  */
 function newPage(opts) {
-  return makePage({...opts, extraScripts: ['signInCard.js'],
+  const blockedTabs = [];
+  const virtualConsole = new VirtualConsole().forwardTo(console, {jsdomErrors: 'none'});
+  virtualConsole.on('jsdomError', err => {
+    if (err.type === 'not-implemented' && /open\(\)/.test(err.message)) blockedTabs.push(err);
+    else throw err;
+  });
+  const page = makePage({virtualConsole, ...opts, extraScripts: ['signInCard.js'],
     sourceUrl: 'tunnelsettings-main.js'});
+  return {...page, blockedTabs};
 }
 
 /** Whether `id` is on show: neither it nor a box around it is hidden. */

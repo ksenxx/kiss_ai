@@ -42,9 +42,10 @@ from types import CodeType
 import pytest
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files
 from kiss.agents.sorcar.persistence import _add_task
 from kiss.tests.conftest import posix_only
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 _TOOL = 4  # a ``sys.monitoring`` tool id of this module's own (``kiss.tests.server.pause``: 3)
 
@@ -83,22 +84,28 @@ def park_new_connection_in_setup(opener: threading.Thread) -> sqlite3.Connection
     """Start *opener* and hold its first ``_get_db()`` between the open and the return.
 
     A claimed legacy journal snapshot makes the new connection's setup write its
-    marker, and the returned connection owns the database's write lock, so that
-    write waits in SQLite's busy handler until the returned connection rolls back.
+    marker, and the returned connection owns the write lock of both files of the
+    database (the marker is in the events file), so that write waits in SQLite's
+    busy handler until the returned connection rolls back.
     """
     legacy = th._failed_events_path(th._LEGACY_DB_NAME) + th._JOURNAL_CONSUMED_SUFFIX + "1"
     (th._DB_PATH.parent / legacy).write_text("")
-    blocker = sqlite3.connect(str(th._DB_PATH), isolation_level=None)
-    blocker.execute("BEGIN IMMEDIATE")
-    parked = threading.Event()
-    adoption = th._adopt_legacy_journal_snapshots.__code__
-    entered = functools.partial(_on_thread, opener, "start", [1], parked.set)
-    with _watching(adoption, sys.monitoring.events.PY_START, entered):
-        opener.start()
-        if parked.wait(30):
-            return blocker
-    blocker.close()
-    raise AssertionError("the new connection never reached its legacy-journal adoption")
+    blocker = db_files.connect(str(th._DB_PATH), isolation_level=None)
+    try:  # the caller owns the blocker only once this returns it
+        blocker.execute("BEGIN IMMEDIATE")
+        parked = threading.Event()
+        adoption = th._adopt_legacy_journal_snapshots.__code__
+        entered = functools.partial(_on_thread, opener, "start", [1], parked.set)
+        with _watching(adoption, sys.monitoring.events.PY_START, entered):
+            opener.start()
+            if parked.wait(30):
+                return blocker
+        raise AssertionError("the new connection never reached its legacy-journal adoption")
+    except BaseException:
+        blocker.close()
+        if opener.ident is not None:
+            opener.join(30)
+        raise
 
 
 def get_db_at(
@@ -126,15 +133,10 @@ class TestDbFileDeletedUnderCachedConnection:
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss_dbdel_")
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.saved = redirect_db(Path(self.tmpdir) / ".kiss")
 
     def teardown_method(self) -> None:
-        close_db()
-        th._DB_PATH, th._KISS_DIR = self.saved
+        restore_db(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _delete_db_files(self) -> None:
@@ -208,10 +210,11 @@ class TestDbFileDeletedUnderCachedConnection:
         opener = threading.Thread(
             target=_add_task_on_thread, args=("dbdel setup second",), daemon=True)
         blocker = park_new_connection_in_setup(opener)
-        self._replace_db_file()
-        blocker.rollback()
-        blocker.close()
-        opener.join(60)
+        try:
+            self._replace_db_file()
+        finally:
+            blocker.close()  # rolls its write back: the parked setup goes on
+            opener.join(60)
         assert not opener.is_alive()
         assert self._tasks_in(th._DB_PATH) == ["dbdel setup second"]
 

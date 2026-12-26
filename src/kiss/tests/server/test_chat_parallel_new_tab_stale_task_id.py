@@ -23,19 +23,20 @@ every ``new_tab`` payload matches that payload's own ``task_id`` field
 (i.e. the new sub-agent's own task), never a previously-completed
 sub-agent's task id.
 
-Uses the real ``_FinishHandler`` HTTP server pattern from
-``test_chat_parallel_integration.py`` (no mocks/patches).
+The model is the local :class:`StandInModelServer`, answering every
+call with ``finish`` (no mocks/patches).
 """
 
 from __future__ import annotations
 
-import json
-import shutil
-import tempfile
+import contextlib
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
@@ -43,64 +44,12 @@ from kiss.agents.sorcar.persistence import _add_task
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.parallel_agent_harness import StandInModelServer, finish_response
 
 
-def _finish_response(model: str = "gpt-4o-mini") -> dict:
-    """OpenAI chat-completion body that calls ``finish``."""
-    return {
-        "id": "chatcmpl-fin",
-        "object": "chat.completion",
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "call_fin",
-                            "type": "function",
-                            "function": {
-                                "name": "finish",
-                                "arguments": json.dumps(
-                                    {"success": "true", "summary_in_html": "done"}
-                                ),
-                            },
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-    }
-
-
-class _FinishHandler(BaseHTTPRequestHandler):
-    """Returns a ``finish`` tool call for every POST request."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        cl = int(self.headers.get("Content-Length", 0))
-        if cl:
-            self.rfile.read(cl)
-        body = json.dumps(_finish_response()).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
-
-
-def _start_server() -> tuple[ThreadingHTTPServer, str]:
-    """Start a local HTTP server and return ``(server, base_url)``."""
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FinishHandler)
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    return srv, f"http://127.0.0.1:{srv.server_port}/v1"
+def _always_finish(request: dict[str, Any]) -> dict[str, Any]:
+    """Answer every model call with a ``finish`` tool call."""
+    return finish_response()
 
 
 class _RecordingPrinter(JsonPrinter):
@@ -108,7 +57,8 @@ class _RecordingPrinter(JsonPrinter):
 
     Records each event in the order it was emitted so tests can
     inspect both the injected ``taskId`` and the payload's own
-    ``task_id`` (for ``new_tab`` events).
+    ``task_id`` (for ``new_tab`` events), then broadcasts it as
+    :class:`JsonPrinter` does.
     """
 
     def __init__(self) -> None:
@@ -117,12 +67,11 @@ class _RecordingPrinter(JsonPrinter):
         self._capture_lock = threading.Lock()
 
     def broadcast(self, event: dict[str, Any]) -> None:
+        """Capture *event* with its ``taskId`` injected, then record and persist it."""
         event = self._inject_task_id(event)
         with self._capture_lock:
-            self.events.append({**event, "_thread": threading.current_thread().name})
-        with self._lock:
-            self._record_event(event)
-        self._persist_event(event)
+            self.events.append(dict(event))
+        super().broadcast(event)
 
 
 class TestNewTabStaleTaskId:
@@ -134,18 +83,19 @@ class TestNewTabStaleTaskId:
     ``printer._thread_local.task_id`` and is mis-stamped.
     """
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-        self.srv, self.url = _start_server()
-        agent_state.agent_states.clear()
-
-    def teardown_method(self) -> None:
-        self.srv.shutdown()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        agent_state.agent_states.clear()
+    @pytest.fixture(autouse=True)
+    def _environment(self, tmp_path: Path) -> Iterator[None]:
+        # Each undo is registered as soon as its resource exists, so a
+        # failure part-way through still undoes what was set up.
+        with contextlib.ExitStack() as undo:
+            self.tmpdir = str(tmp_path)
+            undo.callback(restore_persistence, redirect_persistence(self.tmpdir))
+            undo.callback(th._close_thread_db)
+            undo.callback(agent_state.agent_states.clear)
+            agent_state.agent_states.clear()
+            self.standin = StandInModelServer(_always_finish)
+            undo.callback(self.standin.stop)
+            yield
 
     def test_new_tab_taskid_matches_subagent_not_previous(self) -> None:
         """Each ``new_tab`` event's injected ``taskId`` must be its own task id.
@@ -162,7 +112,7 @@ class TestNewTabStaleTaskId:
         )
 
         printer = _RecordingPrinter()
-        model_config = {"base_url": self.url, "api_key": "test-key"}
+        model_config = self.standin.model_config
 
         def _run_subagent(idx: int) -> str:
             sub = ChatSorcarAgent(f"sub-{idx}")

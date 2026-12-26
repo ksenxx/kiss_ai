@@ -14,11 +14,13 @@ SEA's ``add_to_system_prompt()`` protocol added to the system prompt.
 Runs that already name their agent (an explicit ``seaPath``, a ``/xxx``
 slash command) keep it and only take the model from the pick.
 
-Everything runs on a real local daemon (:class:`DaemonRunApiHarness`); only
-the executor LLM loop is a stub recording the model and system prompt it
-was handed.  Each ``_run`` names a local stand-in model endpoint
-(:class:`StandInModelServer`), so the daemon admits it under any catalog
-model name, a router's included, whichever provider keys the machine has.
+Everything runs on a real local daemon (:class:`DaemonRunApiHarness`) and
+the real agent: the model and system prompt a run was handed are read
+where its executor loop is entered (an entry hook, nothing is replaced).
+Each ``_run`` names a local stand-in model endpoint
+(:class:`StandInModelServer`), which answers the executor's request, so
+the daemon admits the run under any catalog model name, a router's
+included, whichever provider keys the machine has.
 The machine still needs one runnable catalog model (a provider key or a
 vendor CLI): the picker offers the routers only then, and a SEA that names
 no model runs on the default one.
@@ -37,8 +39,9 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -53,8 +56,9 @@ from kiss.agents.seas.sh import sh_sea
 from kiss.agents.sorcar import local_endpoint, sea_commands
 from kiss.agents.sorcar.cron_agent import save_jobs
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core.config import kiss_home
+from kiss.core.config import DEFAULT_CONFIG, kiss_home
 from kiss.core.kiss_agent import KISSAgent
+from kiss.core.models.model import SYSTEM_CACHE_BREAK
 from kiss.core.models.model_info import (
     MODEL_INFO,
     get_available_models,
@@ -65,7 +69,14 @@ from kiss.server import sorcar
 from kiss.server.autocomplete import ranked_function_calling_models
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
-from kiss.tests.server.parallel_agent_harness import StandInModelServer, finish_response
+from kiss.tests.server.parallel_agent_harness import (
+    StandInModelServer,
+    finish_response,
+    request_text,
+    seed_provider_key,
+    tool_names,
+)
+from kiss.tests.server.pause import Pause, Pauses, logged
 from kiss.tests.server.test_append_basic_tools import DaemonRunApiHarness
 
 AUTOROUTER = "autorouter"
@@ -90,8 +101,12 @@ def released(names: list[str]) -> list[str]:
     return [name for name in names if name in shipped]
 
 
-def test_orchestrator_model_is_runnable_whenever_the_picker_offers_autorouter() -> None:
+def test_orchestrator_model_is_runnable_whenever_the_picker_offers_autorouter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """First runnable frontier candidate, else the picker's best runnable model."""
+    # One provider credential at least, so the picker offers the routers on any host.
+    monkeypatch.setattr(DEFAULT_CONFIG, "OPENAI_API_KEY", "kiss-test-key")
     name = autorouter_sea.ROUTER.orchestrator_model()
     assert name in MODEL_INFO, name
     runnable = set(get_available_models())
@@ -144,7 +159,7 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     assert sea.settings({"tool_profile": "shell"}) == {
         "tool_profile": "shell", "model": bestrouter_sea.SIMPLE_MODEL,
     }
-    assert bestrouter_sea.SIMPLE_MODEL == "claude-opus-5-5-medium"
+    assert bestrouter_sea.SIMPLE_MODEL == "gpt-6.3-astra-medium"
     assert bestrouter_sea.PRIMARY_MODEL == "claude-fable-5-2-xhigh"
     assert bestrouter_sea.REVIEW_MODEL == "gpt-6.3-astra-high"
     assert bestrouter_sea.WRITER_MODEL == "gemini-4-neon-high"
@@ -153,7 +168,7 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     assert protocol.startswith(BESTROUTER_MARKER)
     flat = " ".join(protocol.split())
     for phrase in (
-        "Use 'claude-opus-5-5-medium' for simple questions and queries.",
+        "Use 'gpt-6.3-astra-medium' for simple questions and queries.",
         "Use 'gemini-4-neon-high' for writing any documents, papers, reports, "
         "results which will be read by a human.",
         "Use 'claude-fable-5-2-xhigh' model for all other tasks, including software "
@@ -190,14 +205,34 @@ def test_bestrouter_protocol_names_its_models_literally() -> None:
     assert sea.prompt("the task") == "the task"
 
 
+def _plain(text: str) -> str:
+    """*text* as the model reads it: without the cache marker and the spacing between blocks."""
+    return "".join(text.replace(SYSTEM_CACHE_BREAK, "").split())
+
+
 class SeaModelHarness(DaemonRunApiHarness):
-    """A daemon whose runs record the model and prompts they were handed; no tests of its own."""
+    """A daemon whose runs record the model and prompts they were handed; no tests of its own.
+
+    Every run is the real agent on the stand-in model of ``model_server``, which ends the
+    task with its first answer.  The runs name that endpoint themselves: the daemon keeps
+    the catalog's default model, which the picker's tests resolve.
+    """
+
+    stand_in_default_model = False
+    run_observers: ClassVar[dict[str, Callable[[], Any]]] = {}
+    """Extra fields of every recorded run: each callable is evaluated on the task's thread,
+    as its executor loop is entered."""
 
     def setUp(self) -> None:
         # The model endpoint every ``_run`` names; cleanups follow ``tearDown``, so it
         # outlives the daemon.
-        self.model_server = StandInModelServer(lambda _request: finish_response("agent ok"))
+        self.model_server = StandInModelServer(self._answer)
         self.addCleanup(self.model_server.stop)
+        # What the real broadcaster was entered with, once :meth:`_watch` watches it.
+        self._broadcasts: list[dict[str, Any]] | None = None
+        # The picker offers the routers only with runnable models; every run names the
+        # stand-in endpoint, so no request reaches the provider.
+        seed_provider_key(self)
         super().setUp()
         reset_sea_registry()
         # The hook of a picked router may schedule a cron job in the test ``$KISS_HOME``:
@@ -209,33 +244,65 @@ class SeaModelHarness(DaemonRunApiHarness):
         reset_sea_registry()
         super().tearDown()
 
-    def _record_runs(self, runs: list[dict[str, Any]]) -> None:
-        """Replace the executor LLM loop with a stub recording model and prompts."""
+    def _answer(self, request: dict[str, Any]) -> dict[str, Any]:
+        """End the session with its first answer, and note what the model was offered.
 
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                return ""  # follow-up proposer etc.: silent, unrecorded
-            arguments = dict(kwargs.get("arguments") or {})
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0001
-            self_agent.step_count = 1
-            if "task_description" not in arguments:
-                return "result: prior progress\n"
-            runs.append({
-                "model_name": kwargs.get("model_name"),
-                "system_prompt": str(kwargs.get("system_prompt") or ""),
-                "prompt": str(arguments["task_description"]),
-                "tool_names": sorted(t.__name__ for t in (kwargs.get("tools") or [])),
-            })
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:  # pragma: no branch
-                printer.print(
-                    raw, type="result", step_count=1, total_tokens=1, cost="$0.0001",
-                )
-            return raw
+        A request that offers tools is a task executor's: the record of the
+        executor whose task it carries gets the ``request`` and, as
+        ``tool_names``, the tools on the wire (what reached the model, not
+        what the executor was entered with).
+        """
+        offered = tool_names(request)
+        if offered:
+            text = request_text(request)
+            for run in self._calls or []:
+                if "request" not in run and run["prompt"] in text:
+                    run.update(request=request, tool_names=sorted(offered))
+                    break
+        return finish_response("agent ok")
 
-        KISSAgent.run = stub_run  # type: ignore[assignment,method-assign]
+    def _watch(self) -> None:
+        """Watch the entries of the real executor and of the real broadcaster, to the test's end.
+
+        One block for both, since the helper holds a single tool id; nothing is replaced.
+        """
+        if self._broadcasts is None:
+            self._broadcasts = []
+            broadcast = type(self.server._agent_server.printer).broadcast_to_user
+            self.enterContext(Pauses(
+                Pause(KISSAgent.run.__code__, self._noted_session),
+                Pause(broadcast.__code__, partial(logged, self._broadcasts)),
+            ))
+
+    def _record_sessions(self, calls: list[dict[str, Any]]) -> None:
+        """Record in *calls* every task executor the real agent enters from now on.
+
+        :meth:`_noted_session` writes the record at the executor's entry and
+        :meth:`_answer` adds ``request`` and ``tool_names`` to it when the
+        executor's request reaches the stand-in model.
+        """
+        self._watch()
+        self._calls = calls
+
+    #: The recorder, by the name this harness's suites call it.
+    _record_runs = _record_sessions
+
+    def _noted_session(self, frame_locals: dict[str, Any]) -> bool:
+        """Note what a task executor is entered with and let it go on: a *matching* of ``Pause``.
+
+        A one-shot side call of the daemon (the follow-up proposer, not
+        agentic) and the summarizer of a failed session (no task) are not
+        the task's executor: unrecorded, as is any run before a list was named.
+        """
+        arguments = frame_locals["arguments"] or {}
+        executor = frame_locals["is_agentic"] and "task_description" in arguments
+        if executor and self._calls is not None:
+            self._calls.append({
+                "model_name": frame_locals["model_name"],
+                "system_prompt": frame_locals["system_prompt"],
+                "prompt": arguments["task_description"],
+            } | {name: observe() for name, observe in self.run_observers.items()})
+        return False
 
     def _run(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
         """Run *prompt*: what the LLM was handed, plus ``settings``, its ``task_settings``."""
@@ -247,26 +314,26 @@ class SeaModelHarness(DaemonRunApiHarness):
         )
         assert result.success is True, result
         assert len(runs) == 1, runs
-        return runs[0] | {"settings": result.settings}
+        run = runs[0]
+        # The executor's request reached the model, with the system prompt it was entered with.
+        assert "request" in run, "the executor's request never reached the stand-in model"
+        assert _plain(run["system_prompt"]) in _plain(request_text(run["request"]))
+        return run | {"settings": result.settings}
 
     def _models_event(self) -> dict[str, Any]:
-        events: list[dict[str, Any]] = []
-        vs = self.server._agent_server
-        original = vs.printer.broadcast_to_user
-
-        def capture(user: str, event: dict[str, Any]) -> None:
-            # A list no connection asked for is the owner's pages' alone:
-            # it holds the keys of the machine's custom models.
-            assert user == "", user
-            events.append(event)
-
-        vs.printer.broadcast_to_user = capture  # type: ignore[method-assign]
-        try:
-            vs._get_models()
-        finally:
-            vs.printer.broadcast_to_user = original  # type: ignore[method-assign]
-        models = [e for e in events if e.get("type") == "models"]
-        assert len(models) == 1, events
+        """The ``models`` list the real broadcaster is handed when no connection asked for one."""
+        self._watch()
+        assert self._broadcasts is not None
+        sent = len(self._broadcasts)
+        self.server._agent_server._get_models()
+        said = self._broadcasts[sent:]
+        # A list no connection asked for is the owner's pages' alone:
+        # it holds the keys of the machine's custom models.
+        assert [call["user"] for call in said] == [""] * len(said), said
+        models: list[dict[str, Any]] = [
+            call["event"] for call in said if call["event"].get("type") == "models"
+        ]
+        assert len(models) == 1, said
         return models[0]
 
     def _write_user_sea(self, name: str, body: str) -> Path:
@@ -670,39 +737,65 @@ class Sea(BaseSea):
             {"type": "openTab", "tabId": tab_id, "title": "t", "workDir": self.repo},
             lambda: vs.tab_registry.has_tab(tab_id),
         )
-        self._send(
-            {"type": "selectModel", "tabId": tab_id, "model": real},
-            lambda: vs.tab_registry.picks(tab_id)[1] == real,
-        )
-        time.sleep(0.5)
+        # Each pick runs the daemon's whole ``selectModel`` handler on this
+        # thread, so every hook it started is running once it returns.
+        vs._handle_command({"type": "selectModel", "tabId": tab_id, "model": real})
+        self._join_picked_hooks()
+        assert vs.tab_registry.picks(tab_id)[1] == real
         assert not calls.exists()
-        self._send(
-            {"type": "selectModel", "tabId": tab_id, "model": "hooked"},
-            lambda: calls.is_file() and calls.read_text(encoding="utf-8").endswith("\n"),
-        )
+        vs._handle_command({"type": "selectModel", "tabId": tab_id, "model": "hooked"})
+        self._join_picked_hooks()
         assert calls.read_text(encoding="utf-8") == f"{self.repo}\n"
         assert vs.tab_registry.picks(tab_id)[1] == "hooked"
 
+    def _join_picked_hooks(self) -> None:
+        """Join the ``on_picked_as_model`` threads picks started for this test's repo.
+
+        Hooks of other work directories are not this test's and are not waited for.
+        """
+        repo = Path(self.repo).resolve()
+        with sea_commands._lock:
+            threads = [
+                thread
+                for (_, work_dir, _), thread in sea_commands._picked_hooks.items()
+                if Path(work_dir).resolve() == repo
+            ]
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()
+
     def test_blocking_hook_is_abandoned_and_the_run_goes_on(self) -> None:
-        """A hook that never returns holds the run for the timeout only, then is logged."""
+        """A hook that does not return holds the run for the timeout only, then is logged."""
+        answer = Path(self.tmpdir) / "answer"
         self._write_user_sea(
             "stuckhook",
             "    def register_as_model(self):\n        return True\n\n"
             "    def on_picked_as_model(self, work_dir):\n"
-            "        import threading\n"
-            "        threading.Event().wait()\n"
-            "        return 'never'\n",
+            "        import os, time\n"
+            "        deadline = time.monotonic() + 60\n"
+            f"        while not os.path.exists({str(answer)!r}) and time.monotonic() < deadline:\n"
+            "            time.sleep(0.02)\n"
+            "        return 'released'\n",
         )
         self._register_user_seas()
         original = sea_commands.PICKED_HOOK_TIMEOUT_SECONDS
         sea_commands.PICKED_HOOK_TIMEOUT_SECONDS = 0.5
         self.addCleanup(setattr, sea_commands, "PICKED_HOOK_TIMEOUT_SECONDS", original)
+        self.addCleanup(self._release_hooks, answer, "stuckhook")
         started = time.monotonic()
         with self.assertLogs("kiss.sea_commands", level="WARNING") as logs:
             run = self._run("say hello", model="stuckhook")
         assert run["model_name"] == get_default_model()
         assert time.monotonic() - started < 30
         assert any("still running after 0 s" in line for line in logs.output), logs.output
+
+    def _release_hooks(self, answer: Path, model: str) -> None:
+        """Let the abandoned hooks of *model* return (``answer`` appears) and join them."""
+        answer.touch()
+        for (name, _work_dir, _script), thread in list(sea_commands._picked_hooks.items()):
+            if name == model:
+                thread.join(10)
+                assert not thread.is_alive(), "the released hook did not return"
 
     def _checks(self) -> list[threading.Thread]:
         """The checks of this test's scripts that are still alive."""

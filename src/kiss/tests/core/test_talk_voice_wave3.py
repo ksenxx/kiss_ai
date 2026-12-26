@@ -12,16 +12,10 @@ the default voice.  That broke the public helper for every other caller:
 reads a script in a built-in voice and rejects a made-up one.
 """
 
-import os
-
 import pytest
 
 from kiss.core.speech_synthesis import synthesize_talk_audio
-
-requires_openai = pytest.mark.skipif(
-    not os.environ.get("OPENAI_API_KEY"),
-    reason="OPENAI_API_KEY not set",
-)
+from kiss.tests.conftest import requires_openai_api_key
 
 
 def test_voice_comes_between_model_and_usage_out() -> None:
@@ -37,7 +31,7 @@ def test_voice_comes_between_model_and_usage_out() -> None:
 
 
 @pytest.mark.live_api
-@requires_openai
+@requires_openai_api_key
 def test_the_voice_reaches_the_audio_model() -> None:
     assert synthesize_talk_audio("Hi.", voice="alloy") is not None
     assert synthesize_talk_audio("Hi.", voice="no-such-voice") is None

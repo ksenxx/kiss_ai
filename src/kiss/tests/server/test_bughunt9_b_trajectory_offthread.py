@@ -17,7 +17,6 @@ responses stay byte-for-byte correct.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import shutil
 import tempfile
@@ -26,10 +25,11 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server import web_server
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl, write_trajectory
+from kiss.tests.server.conftest import https_get, write_trajectory
+from kiss.tests.server.parallel_agent_harness import override_attribute
 from kiss.viz_trajectory import server as viz_server
 
 
@@ -47,10 +47,8 @@ class TestTrajectoryEndpointsOffThread(IsolatedAsyncioTestCase):
     """Assert trajectory disk work runs off the server event-loop thread."""
 
     async def asyncSetUp(self) -> None:
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        # The session-shared config.json is restored by the autouse
+        # ``_isolated_shared_config`` fixture.
         save_config({"remote_password": ""})
 
         tmp = Path(tempfile.mkdtemp(prefix="kiss_traj_thr_"))
@@ -58,14 +56,12 @@ class TestTrajectoryEndpointsOffThread(IsolatedAsyncioTestCase):
         self._jobs_root = tmp / "jobs"
         self._jobs_root.mkdir()
         write_trajectory(self._jobs_root, "job_2024_01_01_00_00_00_1", "Agent A")
-        self._orig_get_jobs_root = web_server.get_jobs_root
-        web_server.get_jobs_root = lambda *a, **k: self._jobs_root
+        jobs_root = self._jobs_root
+        override_attribute(self, web_server, "get_jobs_root", lambda *a, **k: jobs_root)
 
         self._list_threads: list[int] = []
         self._load_threads: list[int] = []
-        self._orig_list_jobs = web_server.list_jobs
-        self._orig_load = viz_server.load_job_trajectories
-        orig_list, orig_load = self._orig_list_jobs, self._orig_load
+        orig_list, orig_load = web_server.list_jobs, viz_server.load_job_trajectories
         list_threads, load_threads = self._list_threads, self._load_threads
 
         def recording_list_jobs(artifact_dir: Path) -> list[dict]:
@@ -78,51 +74,26 @@ class TestTrajectoryEndpointsOffThread(IsolatedAsyncioTestCase):
             load_threads.append(threading.get_ident())
             return orig_load(artifact_dir, job_name, job_dir=job_dir)
 
-        web_server.list_jobs = recording_list_jobs
-        viz_server.load_job_trajectories = recording_load
+        override_attribute(self, web_server, "list_jobs", recording_list_jobs)
+        override_attribute(self, viz_server, "load_job_trajectories", recording_load)
 
-        self._orig_template = web_server.TRAJECTORY_TEMPLATE
         _ThreadRecordingPath.recorded = []
-        web_server.TRAJECTORY_TEMPLATE = _ThreadRecordingPath(
-            str(self._orig_template)
+        override_attribute(
+            self, web_server, "TRAJECTORY_TEMPLATE",
+            _ThreadRecordingPath(str(web_server.TRAJECTORY_TEMPLATE)),
         )
 
         work_dir = tmp / "work"
         work_dir.mkdir()
         self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            work_dir=str(work_dir),
+            host="127.0.0.1", port=0, work_dir=str(work_dir),
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
         self._loop_thread = threading.get_ident()
 
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        web_server.get_jobs_root = self._orig_get_jobs_root
-        web_server.list_jobs = self._orig_list_jobs
-        viz_server.load_job_trajectories = self._orig_load
-        web_server.TRAJECTORY_TEMPLATE = self._orig_template
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
     async def _http_get(self, path: str) -> tuple[int, str]:
-        import urllib.error
-        import urllib.request
-
-        url = f"https://127.0.0.1:{self.port}{path}"
-        ctx = no_verify_ssl()
-
-        def _fetch() -> tuple[int, str]:
-            try:
-                resp = urllib.request.urlopen(url, timeout=5, context=ctx)
-                return resp.status, resp.read().decode()
-            except urllib.error.HTTPError as e:
-                return e.code, e.read().decode() if e.fp else ""
-
-        return await asyncio.get_event_loop().run_in_executor(None, _fetch)
+        return await https_get(self.server.port, path)
 
     async def test_api_jobs_runs_off_loop_thread(self) -> None:
         """``list_jobs`` for /api/jobs must not run on the event loop."""

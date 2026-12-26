@@ -32,8 +32,10 @@ exactly where each scenario requires.
 from __future__ import annotations
 
 from collections.abc import Generator
+from functools import partial
 from typing import Any
 
+import httpx2
 import pytest
 from openai import APIConnectionError
 
@@ -44,49 +46,15 @@ from kiss.tests.core.models.openai_sse_harness import (
     Request,
     ScriptedOpenAIServer,
     chat_chunk,
+    delta_chunk,
+    finish_tool_schema,
     responses_event,
 )
 
 _MODEL = "gpt-conn-error-under-test"
 
 
-def _tool_schema() -> list[dict[str, Any]]:
-    """Return a one-tool Chat-Completions schema."""
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": "finish",
-                "description": "Finish the task",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"result": {"type": "string"}},
-                },
-            },
-        }
-    ]
-
-
-def _delta_chunk(delta: dict[str, Any], finish_reason: str | None = None) -> bytes:
-    """Render one Chat Completions delta chunk.
-
-    Args:
-        delta: The ``choices[0].delta`` object.
-        finish_reason: The ``choices[0].finish_reason`` value.
-
-    Returns:
-        The SSE bytes for the chunk.
-    """
-    return chat_chunk(
-        {
-            "id": "chatcmpl-conn",
-            "object": "chat.completion.chunk",
-            "model": _MODEL,
-            "choices": [
-                {"index": 0, "delta": delta, "finish_reason": finish_reason}
-            ],
-        }
-    )
+_delta_chunk = partial(delta_chunk, "chatcmpl-conn", _MODEL)
 
 
 _USAGE_CHUNK = chat_chunk(
@@ -213,7 +181,7 @@ class TestSilentSdkRetriesAreBounded:
         for send_once, requests in ((True, 1), (False, 3)):
             model.send_once = send_once
             with pytest.raises(APIConnectionError):
-                model.generate_and_process_with_tools({}, tools_schema=_tool_schema())
+                model.generate_and_process_with_tools({}, tools_schema=finish_tool_schema())
             assert [r.path for r in always_drop_server.requests] == [path] * requests
 
     def test_dropped_connection_recovers_on_the_single_retry(
@@ -287,7 +255,7 @@ class TestCompleteStreamSurvivesTailDrop:
             model.initialize("Use the finish tool.")
             function_calls, _content, _response = (
                 model.generate_and_process_with_tools(
-                    {}, tools_schema=_tool_schema()
+                    {}, tools_schema=finish_tool_schema()
                 )
             )
             assert function_calls == [
@@ -375,9 +343,16 @@ class TestCompleteStreamSurvivesTailDrop:
         ]
         policy = _TruncatedStreamPolicy(chunks, truncate_after=2)
         with ScriptedOpenAIServer(policy) as server:
-            model = _model(server, streaming=True)
+            tokens: list[str] = []
+            model = OpenAICompatibleModel(
+                _MODEL, base_url=server.base_url, api_key="test-key", token_callback=tokens.append
+            )
             model.initialize("Say something.")
-            with pytest.raises(Exception):
+            # OpenAI 3 wraps transport errors, even after the stream has started.
+            with pytest.raises(APIConnectionError) as failure:
                 model.generate()
+            assert isinstance(failure.value.__cause__, httpx2.RemoteProtocolError)
+            assert tokens == ["Hello ", "world"]
+            assert len(server.requests) == 1
             # The partial text must not be recorded as a completed turn.
             assert model.conversation[-1]["role"] == "user"

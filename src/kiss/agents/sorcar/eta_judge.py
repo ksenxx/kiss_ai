@@ -65,6 +65,18 @@ one second counts as one second in all of them:
 ``spread``          the mean of ``|ln(most likely / real)|`` once the
                     bias is taken out: what a correction cannot remove,
                     so the measure of the agent's own estimates
+
+Those score an estimate at the instant it is made.  A user reads the
+time left on the Task Progress panel at any minute of the run, from an
+estimate that may be half an hour old by then, so ``backtest`` and
+``scorecard`` also report what the panel showed (:func:`panel`):
+
+``panel_error``     the mean of ``|ln(shown / real)|`` of the time left
+                    over the minutes of a task, averaged over the tasks
+``minute_error``    the same mean over all minutes: a long task counts
+                    for more
+``off_10x``         the share of minutes the panel was off by more than
+                    a factor of ten
 """
 
 from __future__ import annotations
@@ -80,12 +92,12 @@ import threading
 import time
 from bisect import bisect_right
 from collections.abc import Callable, Iterator
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
-from kiss.agents.sorcar import eta_observations, time_left
+from kiss.agents.sorcar import eta_aging, eta_observations, time_left
 from kiss.agents.sorcar.time_left import TimeLeft
 from kiss.core import stop_signal
 from kiss.core.utils import atomic_write_bytes, read_text_waiting_for_writer
@@ -101,6 +113,17 @@ HELDOUT_ONE_IN = 5
 
 REPLAY_BUDGET_USD = 1.0
 """The USD cap of one replayed run (the panel's cap of an update)."""
+
+PANEL_PACE = 28 / 30
+"""The panel's pace: the share of the time an estimate stayed fresh that the next one waits.
+
+The panel asks for the next estimate once the one it has is no longer
+fresh (:func:`~kiss.agents.sorcar.eta_aging.fresh_for`), which is at
+least that long after it was asked for.  :func:`panel` leaves out the
+ones that follow the one it kept more closely, with this much slack:
+they are refreshes a user asked for, or the history of an earlier,
+faster policy.
+"""
 
 SPLITS = ("dev", "heldout", "all")
 
@@ -255,12 +278,74 @@ def backtest(sea: str, made: list[dict[str, Any]], split: str) -> list[dict[str,
     return items
 
 
+def _minutes_off(paced: list[dict[str, Any]]) -> list[float]:
+    """Return ``|ln(shown / real)|`` of the time left at every minute the panel showed *paced*.
+
+    *paced* is the estimates of one task that were answered while it
+    ran, oldest first.  From the first answer to the task's end the
+    panel shows the latest answer, aged by the time the task has run
+    since it was asked for (:func:`~kiss.agents.sorcar.eta_aging.aged`).
+    Under a minute the panel says "less than a minute", so a shown and
+    a real time left count as a minute at least.
+    """
+    ended = paced[0]["asked_at"] + paced[0]["actual_s"]
+    off, at, index = [], paced[0]["answered_at"], 0
+    while at < ended:
+        while index + 1 < len(paced) and paced[index + 1]["answered_at"] <= at:
+            index += 1
+        one = paced[index]
+        left = eta_aging.aged(one["estimate"], at - one["asked_at"]).best
+        off.append(abs(math.log(max(left, 60.0) / max(ended - at, 60.0))))
+        at += 60.0
+    return off
+
+
+def panel(items: list[dict[str, Any]]) -> dict[str, float]:
+    """Return how far off the time left on the Task Progress panel was (see the module docstring).
+
+    Args:
+        items: Scored estimates, each with the ``estimate`` shown for
+            it (a :func:`backtest`'s items).  The ones answered after
+            their task ended were never shown, and the ones that follow
+            a kept one of their task before it stopped being fresh
+            (:data:`PANEL_PACE`) are left out.
+
+    Returns:
+        The number of ``tasks`` and ``minutes`` the panel showed an
+        estimate for and the three metrics; ``{"tasks": 0}`` when it
+        showed none.
+    """
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    for one in sorted(items, key=itemgetter("asked_at")):
+        if one["answered_at"] < one["asked_at"] + one["actual_s"]:
+            paced = by_task.setdefault(one["task_id"], [])
+            if not paced or one["asked_at"] - paced[-1]["asked_at"] >= PANEL_PACE * (
+                eta_aging.fresh_for(paced[-1]["elapsed_s"])
+            ):
+                paced.append(one)
+    tasks = [_minutes_off(paced) for paced in by_task.values()]
+    minutes = list(itertools.chain.from_iterable(tasks))
+    if not minutes:
+        return {"tasks": 0}
+    return _rounded({
+        "tasks": len(tasks),
+        "minutes": len(minutes),
+        "panel_error": statistics.fmean(statistics.fmean(task) for task in tasks),
+        "minute_error": statistics.fmean(minutes),
+        "off_10x": statistics.fmean(off > math.log(10.0) for off in minutes),
+    })
+
+
 def backtest_report(items: list[dict[str, Any]]) -> dict[str, Any]:
-    """Return the metrics of a :func:`backtest`: the agent's own estimates, then the SEA's."""
+    """Return the metrics of a :func:`backtest`.
+
+    The agent's own estimates, the SEA's, and what the panel showed by the SEA's.
+    """
     return {
         "tasks": len({one["task_id"] for one in items}),
         "agent": measure([(_agent(one), one["actual_s"]) for one in items]),
         "sea": measure(_shown_scored(items)),
+        "panel": panel(items),
     }
 
 
@@ -317,7 +402,7 @@ def ask_again(sea: Path, model: str, one: dict[str, Any]) -> dict[str, Any]:
     started = time.monotonic()
     outcome = run_sea(
         sea, eta_observations.target_text(one["task_id"], one["asked_at"]),
-        model=model or one["model"], budget_cap=REPLAY_BUDGET_USD, save_trajectories=False,
+        model=model or one["model"], budget_cap=REPLAY_BUDGET_USD,
     )
     answer = _extract_result_summary(outcome.result)
     read = time_left.split(answer)
@@ -342,18 +427,21 @@ def _ask_on_worker(
 ) -> dict[str, Any]:
     """Run :func:`ask_again` on a pool thread whose Stop is *halt*, the replay's.
 
+    A run that raises sets *halt* before its thread can take a queued run.
+
     Raises:
         CancelledError: The replay was over when the pool got to this
-            run, which calls nothing of the script then.  The pool's
-            ``map`` cancels the queued runs only once it has submitted
-            them all: a Ctrl-C during the submission leaves them to
-            the pool, which the replay waits for.
+            run, which calls nothing of the script then: the queued
+            runs stay with the pool, which the replay waits for.
     """
     if halt.is_set():
         raise CancelledError
     stop_signal.set_thread_stop_event(halt)
     try:
         return ask_again(sea, model, one)
+    except BaseException:
+        halt.set()
+        raise
     finally:
         stop_signal.set_thread_stop_event(None)
 
@@ -384,8 +472,13 @@ def replay(
     halt = threading.Event()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         try:
-            same = map(itertools.repeat, (halt, sea, model))
-            return list(pool.map(_ask_on_worker, *same, picked))
+            runs = [pool.submit(_ask_on_worker, halt, sea, model, one) for one in picked]
+            # The first run that raises ends the wait; a run the pool got to after it
+            # (its CancelledError) does not hide its error.
+            for run in as_completed(runs):
+                if not isinstance(run.exception(), CancelledError):
+                    run.result()
+            return [run.result() for run in runs]
         finally:
             halt.set()  # whatever ended the wait, no run goes on behind it
 
@@ -512,7 +605,8 @@ def scorecard(made: list[dict[str, Any]]) -> dict[str, Any]:
         The number of ``estimates``, how many are ``scored`` (their
         task finished successfully) over how many ``tasks``, the metrics
         of the scored ones as ``shown`` to the user and as the
-        answering ``agent`` made them, and :data:`BRIEF` metrics of both
+        answering ``agent`` made them, what the ``panel`` showed by the
+        shown ones (:func:`panel`), and :data:`BRIEF` metrics of both
         for each group of :data:`GROUPS`.
     """
     scored = eta_observations.history(made, math.inf)
@@ -522,6 +616,7 @@ def scorecard(made: list[dict[str, Any]]) -> dict[str, Any]:
         "tasks": len({one["task_id"] for one in scored}),
     }
     report |= _card(scored)
+    report["panel"] = panel([one | {"estimate": _shown(one)} for one in scored])
     for name, label in GROUPS:
         groups: dict[str, list[dict[str, Any]]] = {}
         for one in scored:

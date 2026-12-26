@@ -22,7 +22,6 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar.handoff_digest import (
-    ARG_CHARS,
     HANDOFF_ARG_CHARS,
     LAST_CALLS,
     STEP_ARG_CHARS,
@@ -288,7 +287,7 @@ def test_handoff_digest_keeps_every_summary_whole_and_a_command_that_can_be_run_
         "cd /repo/.kiss-worktrees/kiss_wt-1797143946-6bbe619d && L=/tmp/kiss-tmp/task/run1.log; "
         "timeout 900 pytest tests/server/test_guest_connector_secrets.py -q > $L 2>&1; tail -12 $L"
     )
-    assert ARG_CHARS < len(command) < HANDOFF_ARG_CHARS
+    assert 120 < len(command) < HANDOFF_ARG_CHARS
     ran = [
         {"role": "model", "content": _call("Bash", command=command, description="Run")},
         {"role": "user", "content": "[Bash]: 1 failed"},
@@ -327,7 +326,7 @@ def test_steps_digest_keeps_both_ends_of_a_result_and_what_an_edit_wrote() -> No
     """
     output = "collected 101 items\n" + "." * 3000 + "\n101 passed in 0.15s"
     added = "def resolve_style(style):\n" + "    seen = True\n" * 20 + "    return NAMES[style]"
-    assert ARG_CHARS < len(added) < STEP_ARG_CHARS
+    assert 120 < len(added) < STEP_ARG_CHARS
     fits = "x" * (STEP_RESULT_HEAD + STEP_RESULT_TAIL)
     ran = [
         {

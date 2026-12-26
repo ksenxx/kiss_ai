@@ -26,8 +26,8 @@ renders it into a ``StringIO``.
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Generator
+from functools import partial
 from typing import Any
 
 import pytest
@@ -38,6 +38,8 @@ from kiss.tests.core.models.openai_sse_harness import (
     Request,
     ScriptedOpenAIServer,
     chat_chunk,
+    delta_chunk,
+    run_bounded,
 )
 
 _MODEL = "gpt-bracket-under-test"
@@ -46,22 +48,10 @@ _MODEL = "gpt-bracket-under-test"
 _STALL_TIMEOUT = 5.0
 
 
-_DEADLINE = 30.0
-
-
 _ANSWER = "Two plus two is four"
 
 
-def _delta_chunk(delta: dict[str, Any]) -> bytes:
-    """Render one Chat Completions chunk carrying *delta*."""
-    return chat_chunk(
-        {
-            "id": "chatcmpl-bracket",
-            "object": "chat.completion.chunk",
-            "model": _MODEL,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-        }
-    )
+_delta_chunk = partial(delta_chunk, "chatcmpl-bracket", _MODEL)
 
 
 _REASONING_THEN_CUT = [
@@ -118,41 +108,6 @@ def cut_then_answer() -> Generator[tuple[ScriptedOpenAIServer, _CutThenAnswerPol
         yield server, policy
 
 
-def _run_bounded(*calls: Any) -> list[BaseException | None]:
-    """Run *calls* in order on ONE daemon thread, bounded by :data:`_DEADLINE`.
-
-    One thread, because that is what the agent is: consecutive turns of
-    a run share a thread, and ``ConsolePrinter`` keeps its block state
-    thread-local.  Splitting the turns across threads would hand the
-    second one a clean slate and hide the very leak under test.  The
-    thread is a daemon so a wedged turn fails the test instead of
-    wedging the session.
-
-    Args:
-        *calls: The zero-argument turns to run in sequence.
-
-    Returns:
-        One entry per call: the exception it raised, or ``None``.
-    """
-    outcome: list[BaseException | None] = []
-
-    def target() -> None:
-        for call in calls:
-            try:
-                call()
-            except BaseException as exc:  # noqa: BLE001 — reported to the test
-                outcome.append(exc)
-            else:
-                outcome.append(None)
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    worker.join(_DEADLINE)
-    if worker.is_alive():
-        pytest.fail(f"turn still running after {_DEADLINE}s")
-    return outcome
-
-
 def _make_model(
     base_url: str, token_callback: Any, thinking_callback: Any
 ) -> OpenAICompatibleModel:
@@ -176,7 +131,7 @@ def test_a_dropped_stream_closes_the_thinking_bracket_it_opened(
     model = _make_model(server.base_url, lambda _t: None, thinking.append)
     model.initialize("Think, then answer.")
 
-    [error] = _run_bounded(model.generate)
+    [error] = run_bounded(model.generate)
 
     assert error is not None, "the cut stream should have failed the turn"
     assert thinking == [True, False], (

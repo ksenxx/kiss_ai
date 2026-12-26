@@ -10,8 +10,9 @@ server asserts the ``Authorization: Bearer`` header on every call,
 returns canned JSON (or a raw diff for the diff media type), and
 records every request (method, path, headers, body) for verification.
 
-State is isolated per test: ``isolated_kiss_home`` points ``KISS_HOME`` at a
-fresh temporary directory and the config paths resolve ``$KISS_HOME`` lazily.
+State is isolated per test: the conftest's autouse ``isolated_kiss_home``
+points ``KISS_HOME`` at a fresh temporary directory and the config paths
+resolve ``$KISS_HOME`` lazily.
 
 Branch-coverage note: every branch of ``github_sea`` is reachable
 end-to-end with this emulator (validation, read-only gating, HTTP
@@ -23,11 +24,9 @@ from __future__ import annotations
 
 import base64
 import json
-import time
 from calendar import timegm
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
-from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -38,7 +37,11 @@ from kiss.agents.third_party_agents.github.github_sea import (
     GitHubChannelBackend,
     _config,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import loopback_policy, tools_by_name
+from kiss.tests.agents.third_party_agents.muse_test_utils import (
+    loopback_policy,
+    process_time_zone,
+    tools_by_name,
+)
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     serve_recording,
@@ -161,114 +164,92 @@ class _GHRequestHandler(RecordingHandler):
     """Emulates the GitHub REST API and records requests."""
 
     def _route(self, body: dict[str, Any] | None) -> None:
-        self.record_request(
+        entry = self.record_request(
             body,
             accept=self.headers.get("Accept", ""),
             api_version=self.headers.get("X-GitHub-Api-Version", ""),
         )
         if not self.bearer_ok(_TOKEN):
-            self._reply(401, json.dumps({"message": "Bad credentials"}))
+            self._json(401, {"message": "Bad credentials"})
             return
-        path = urlparse(self.path).path
-        key = (self.command, path)
+        key = (self.command, entry["path"])
         if key == ("GET", "/fail"):
-            self._reply(500, json.dumps({"message": "Internal Server Error"}))
+            self._json(500, {"message": "Internal Server Error"})
         elif key == ("GET", "/plain"):
             self._reply(200, "plain text", content_type="text/plain")
         elif key == ("GET", "/user"):
-            self._reply(
+            self._json(
                 200,
-                json.dumps(
-                    {
-                        "login": "octo",
-                        "name": None,
-                        "company": "ACME",
-                        "html_url": "https://github.com/octo",
-                        "public_repos": 3,
-                    }
-                ),
+                {
+                    "login": "octo",
+                    "name": None,
+                    "company": "ACME",
+                    "html_url": "https://github.com/octo",
+                    "public_repos": 3,
+                },
             )
         elif key == ("GET", "/notifications"):
-            self._reply(200, json.dumps(_NOTIFICATIONS))
+            self._json(200, _NOTIFICATIONS)
         elif key == ("GET", "/search/repositories"):
-            self._reply(200, json.dumps({"total_count": 1, "items": [_REPO]}))
+            self._json(200, {"total_count": 1, "items": [_REPO]})
         elif key == ("GET", "/search/issues"):
-            self._reply(200, json.dumps({"total_count": 2, "items": [_ISSUE_5]}))
+            self._json(200, {"total_count": 2, "items": [_ISSUE_5]})
         elif key == ("GET", "/search/code"):
-            self._reply(200, json.dumps({"total_count": 1, "items": [_CODE_MATCH]}))
+            self._json(200, {"total_count": 1, "items": [_CODE_MATCH]})
         elif key == ("GET", "/repos/octo/hello"):
-            self._reply(200, json.dumps(_REPO))
+            self._json(200, _REPO)
         elif key == ("GET", "/repos/octo/hello/issues"):
-            self._reply(200, json.dumps([_ISSUE_5]))
+            self._json(200, [_ISSUE_5])
         elif key == ("GET", "/repos/octo/hello/issues/5"):
-            self._reply(200, json.dumps(_ISSUE_5))
+            self._json(200, _ISSUE_5)
         elif key == ("GET", "/repos/octo/hello/issues/5/comments"):
-            self._reply(200, json.dumps([_COMMENT]))
+            self._json(200, [_COMMENT])
         elif key == ("GET", "/repos/octo/hello/pulls"):
-            self._reply(200, json.dumps([_PR_7]))
+            self._json(200, [_PR_7])
         elif key == ("GET", "/repos/octo/hello/pulls/7"):
             if self.headers.get("Accept") == _DIFF_ACCEPT:
                 self._reply(200, _DIFF_7, content_type="application/vnd.github.v3.diff")
             else:
-                self._reply(200, json.dumps(_PR_7))
+                self._json(200, _PR_7)
         elif key == ("GET", "/repos/octo/hello/pulls/99"):
             self._reply(200, _DIFF_99, content_type="application/vnd.github.v3.diff")
         elif key == ("GET", "/repos/octo/hello/contents/README.md"):
-            self._reply(200, json.dumps(_FILE_OBJ))
+            self._json(200, _FILE_OBJ)
         elif key == ("GET", "/repos/octo/hello/contents/long.txt"):
-            self._reply(200, json.dumps(_LONG_OBJ))
+            self._json(200, _LONG_OBJ)
         elif key == ("GET", "/repos/octo/hello/contents/src"):
-            self._reply(200, json.dumps(_DIR_LISTING))
+            self._json(200, _DIR_LISTING)
         elif key == ("GET", "/repos/octo/hello/contents/link.txt"):
-            self._reply(200, json.dumps(_SYMLINK_OBJ))
+            self._json(200, _SYMLINK_OBJ)
         elif key == ("GET", "/repos/octo/hello/contents/"):
-            self._reply(200, json.dumps(_ROOT_LISTING))
+            self._json(200, _ROOT_LISTING)
         elif key == ("GET", "/repos/octo/hello/contents/big.bin"):
             if self.headers.get("Accept") == _RAW_ACCEPT:
                 self._reply(200, _BIG_RAW, content_type=_RAW_ACCEPT)
             else:
-                self._reply(200, json.dumps(_BIG_OBJ))
+                self._json(200, _BIG_OBJ)
         elif key == ("GET", "/repos/octo/hello/contents/bigfail.bin"):
             if self.headers.get("Accept") == _RAW_ACCEPT:
-                self._reply(500, json.dumps({"message": "Internal Server Error"}))
+                self._json(500, {"message": "Internal Server Error"})
             else:
-                self._reply(200, json.dumps(_BIGFAIL_OBJ))
+                self._json(200, _BIGFAIL_OBJ)
         elif key == ("GET", "/repos/octo/hello/commits"):
-            self._reply(200, json.dumps([_COMMIT]))
+            self._json(200, [_COMMIT])
         elif key == ("GET", "/repos/octo/hello/branches"):
-            self._reply(200, json.dumps([_BRANCH]))
+            self._json(200, [_BRANCH])
         elif key == ("POST", "/repos/octo/hello/issues"):
-            self._reply(
-                201,
-                json.dumps({"number": 42, "html_url": "https://github.com/octo/hello/issues/42"}),
-            )
+            self._json(201, {"number": 42, "html_url": "https://github.com/octo/hello/issues/42"})
         elif key == ("POST", "/repos/octo/hello/issues/5/comments"):
-            self._reply(
-                201,
-                json.dumps({"html_url": "https://github.com/octo/hello/issues/5#issuecomment-1"}),
-            )
+            self._json(201, {"html_url": "https://github.com/octo/hello/issues/5#issuecomment-1"})
         elif key == ("PATCH", "/repos/octo/hello/issues/5"):
-            self._reply(
-                200,
-                json.dumps(
-                    {
-                        "number": 5,
-                        "state": "closed",
-                        "html_url": "https://github.com/octo/hello/issues/5",
-                    }
-                ),
-            )
+            issue = {"number": 5, "state": "closed", "html_url": _ISSUE_5["html_url"]}
+            self._json(200, issue)
         elif key == ("POST", "/repos/octo/hello/pulls"):
-            self._reply(
-                201,
-                json.dumps({"number": 8, "html_url": "https://github.com/octo/hello/pull/8"}),
-            )
+            self._json(201, {"number": 8, "html_url": "https://github.com/octo/hello/pull/8"})
         elif key == ("PUT", "/repos/octo/hello/pulls/7/merge"):
-            self._reply(
-                200, json.dumps({"merged": True, "message": "Pull Request successfully merged"})
-            )
+            self._json(200, {"merged": True, "message": "Pull Request successfully merged"})
         else:
-            self._reply(404, json.dumps({"message": "Not Found"}))
+            self._json(404, {"message": "Not Found"})
 
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         self._route(None)
@@ -276,11 +257,7 @@ class _GHRequestHandler(RecordingHandler):
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         self._route(self._read_body())
 
-    def do_PATCH(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
-        self._route(self._read_body())
-
-    def do_PUT(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
-        self._route(self._read_body())
+    do_PATCH = do_PUT = do_POST  # noqa: N815
 
 
 @pytest.fixture()
@@ -298,28 +275,9 @@ def backend(gh_server):
     return b, gh_server
 
 
-@pytest.fixture()
-def zone_ahead_of_utc():
-    """Put the process 5:30 ahead of UTC, where a conversion through local time would show.
-
-    Windows cannot (it has no ``time.tzset``): there the test runs in the machine's own zone.
-    """
-    if not hasattr(time, "tzset"):
-        yield
-        return
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("TZ", "IST-5:30")
-        time.tzset()
-        yield
-    time.tzset()
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
-
-def _call_every_tool(b: GitHubChannelBackend) -> list[str]:
-    """Invoke every backend tool once with valid arguments; return the results."""
-    return [
+def _call_every_tool(b: GitHubChannelBackend) -> list[dict[str, Any]]:
+    """Invoke every backend tool once with valid arguments; return the decoded results."""
+    reads = (
         b.gh_get_me(),
         b.gh_search_repositories("q"),
         b.gh_get_repository("octo", "hello"),
@@ -334,12 +292,8 @@ def _call_every_tool(b: GitHubChannelBackend) -> list[str]:
         b.gh_get_file_contents("octo", "hello", "README.md"),
         b.gh_list_commits("octo", "hello"),
         b.gh_list_branches("octo", "hello"),
-        b.gh_create_issue("octo", "hello", "t"),
-        b.gh_comment_on_issue("octo", "hello", 5, "hi"),
-        b.gh_update_issue("octo", "hello", 5, state="closed"),
-        b.gh_create_pull_request("octo", "hello", "t", "feature", "main"),
-        b.gh_merge_pull_request("octo", "hello", 7),
-    ]
+    )
+    return [json.loads(result) for result in reads] + _call_every_write_tool(b)
 
 
 # ----------------------------------------------------------------------
@@ -962,8 +916,7 @@ def test_unauthorized_token_returns_ok_false_for_every_tool(gh_server) -> None:
     b = GitHubChannelBackend()
     b._base_url = base_url
     b._token = "wrong-token"
-    for result_str in _call_every_tool(b):
-        result = json.loads(result_str)
+    for result in _call_every_tool(b):
         assert result["ok"] is False
         assert "401" in result["error"]
 
@@ -989,8 +942,7 @@ def test_connection_refused_returns_ok_false_for_every_tool(refusing_port: int) 
     b = GitHubChannelBackend()
     b._base_url = f"http://127.0.0.1:{refusing_port}"
     b._token = _TOKEN
-    for result_str in _call_every_tool(b):
-        result = json.loads(result_str)
+    for result in _call_every_tool(b):
         assert result["ok"] is False
         assert result["error"]
 
@@ -1000,11 +952,17 @@ def test_connection_refused_returns_ok_false_for_every_tool(refusing_port: int) 
 # ----------------------------------------------------------------------
 
 
-def test_recent_messages_reads_notifications(backend, zone_ahead_of_utc) -> None:
-    """recent_messages maps every thread (no text without a subject) and sends only its GET."""
+def test_recent_messages_reads_notifications(backend) -> None:
+    """recent_messages maps every thread (no text without a subject) and sends only its GET.
+
+    The process runs 5:30 ahead of UTC, where a conversion through local time would show.
+    """
     b, server = backend
     since = timegm((2026, 12, 5, 4, 43, 39)) + 0.5
-    assert b.recent_messages(since, 30) == [
+    with process_time_zone("IST-5:30"):
+        messages = b.recent_messages(since, 30)
+        b.recent_messages(since, 80)
+    assert messages == [
         {
             "time": timegm((2026, 12, 7, 10, 30, 0)),
             "sender": "",
@@ -1020,7 +978,6 @@ def test_recent_messages_reads_notifications(backend, zone_ahead_of_utc) -> None
             "mine": False,
         },
     ]
-    b.recent_messages(since, 80)
     assert [(r["method"], r["path"]) for r in server.requests] == [("GET", "/notifications")] * 2
     assert server.requests[0]["query"] == {
         "all": ["true"],

@@ -30,22 +30,17 @@ Reproduces the following bug:
 
 The end-to-end test drives the real :class:`AgentServer` through
 ``_handle_command`` exactly as the daemon's dispatcher would, from a cold
-start.  Only :meth:`SorcarAgent.__mro__[1].run` (the grandparent's
-plain ``run``) is stubbed so we can capture the augmented prompt that
-:meth:`ChatSorcarAgent.build_chat_prompt` produced and inspect the
-final ``chat_id`` recorded on the tab's agent state.
+start.  The run's model is a local stand-in endpoint, which captures
+the augmented prompt :meth:`ChatSorcarAgent.build_chat_prompt` produced
+as the model received it; the test also inspects the final ``chat_id``
+recorded on the tab's agent state.
 """
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 import threading
-import time
 import unittest
-from typing import Any, cast
-
-import yaml
+from typing import Any
 
 from kiss.agents.sorcar.persistence import (
     _add_task,
@@ -53,52 +48,18 @@ from kiss.agents.sorcar.persistence import (
     _load_chat_context,
     _save_task_result,
 )
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core.models.model_info import get_available_models
+from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import (
-    init_repo,
-    redirect_persistence,
-    restore_persistence,
-    restore_sorcar_parent_run,
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.conftest import join_run_workers
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    IsolatedKissHome,
+    StandInModelServer,
+    finish_response,
+    request_text,
 )
-
-
-def _patch_grandparent_run_capture(
-    captured_prompts: list[str], done: threading.Event,
-) -> Any:
-    """Replace the LLM ``run`` with a stub that records the prompt.
-
-    The grandparent of :class:`SorcarAgent` (the base agent) is what
-    :meth:`ChatSorcarAgent.run` ultimately delegates to via
-    ``super().run(prompt_template=agent_prompt, ...)`` — where
-    ``agent_prompt`` is exactly the chat-history-augmented prompt
-    produced by :meth:`ChatSorcarAgent.build_chat_prompt`.  Capturing
-    it here proves whether the previous conversation reached the LLM.
-    """
-    parent = cast(Any, SorcarAgent.__mro__[1])
-    original = parent.run
-
-    def _run_proxy(self_agent: Any, **kwargs: Any) -> str:
-        prompt = kwargs.get("prompt_template", "")
-        if isinstance(prompt, str):
-            captured_prompts.append(prompt)
-        try:
-            return str(yaml.dump({"success": True, "summary": "ok"}))
-        finally:
-            done.set()
-
-    parent.run = _run_proxy
-    return original
-
-
-def _wait_until(predicate: Any, timeout: float = 10.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.01)
-    return False
+from kiss.tests.server.test_autocommit_wire_toggle import _FakeCredentials
 
 
 class TestRelaunchPreservesChatHistory(unittest.TestCase):
@@ -107,17 +68,23 @@ class TestRelaunchPreservesChatHistory(unittest.TestCase):
     the previous conversation)."""
 
     def setUp(self) -> None:
-        models = get_available_models()
-        if not models:
-            self.skipTest("no model API key configured")
-        self.model = models[0]
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-        init_repo(self.tmpdir)
+        self.home = IsolatedKissHome(prefix="kiss-relaunch-history-")
+        self.addCleanup(self.home.cleanup)
+        self.home.write_config(max_budget=5.0, use_web_browser=False)
+        self.credentials = _FakeCredentials()
+        self.addCleanup(self.credentials.restore)
+        # The text of every request the run's model received.
+        self.requests: list[str] = []
+        self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
+        self.earlier = set(threading.enumerate())
+        # Runs first: the run ends before its model and home go.
+        self.addCleanup(join_run_workers, self.earlier)
+        self.tmpdir = str(self.home.repo)
 
-    def tearDown(self) -> None:
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        self.requests.append(request_text(request))
+        return finish_response("ok")
 
     def test_restored_tab_submit_preserves_prior_chat(self) -> None:
         prior_chat_id = "chat-relaunch-fixture-000000000001"
@@ -125,7 +92,7 @@ class TestRelaunchPreservesChatHistory(unittest.TestCase):
             "First user prompt from the prior session",
             chat_id=prior_chat_id,
             extra={
-                "model": self.model,
+                "model": STANDIN_MODEL,
                 "work_dir": self.tmpdir,
                 "version": "test",
             },
@@ -142,52 +109,34 @@ class TestRelaunchPreservesChatHistory(unittest.TestCase):
         assert "prior session" in str(ctx[0]["task"] or "")
         assert "Prior assistant answer" in str(ctx[0]["result"] or "")
 
-        from kiss.server import agent_state
-        agent_state.agent_states.clear()
-        self.addCleanup(agent_state.agent_states.clear)
-
         server = AgentServer()
-
-        captured_prompts: list[str] = []
-        done = threading.Event()
-        original_run = _patch_grandparent_run_capture(captured_prompts, done)
-        try:
-            tab_id = "tab-restored-after-relaunch"
-            server._handle_command(
-                {
-                    "type": "resumeSession",
-                    "chatId": prior_chat_id,
-                    "tabId": tab_id,
-                },
-            )
-
-            server._handle_command(
-                {
-                    "type": "run",
-                    "prompt": "Second user prompt after the relaunch",
-                    "model": self.model,
-                    "workDir": self.tmpdir,
-                    "tabId": tab_id,
-                    "autoCommit": True,
-                },
-            )
-
-            assert done.wait(timeout=30), (
-                "grandparent run never fired for the submitted task"
-            )
-
-            def _worker_done() -> bool:
-                state = agent_state.find_by_tab(tab_id)
-                if state is None:
-                    return True
-                thread = state.task_thread
-                return thread is None or not thread.is_alive()
-
-            assert _wait_until(_worker_done, timeout=30), (
-                "task worker thread never completed"
-            )
-        finally:
-            restore_sorcar_parent_run(original_run)
+        tab_id = "tab-restored-after-relaunch"
+        server._handle_command(
+            {
+                "type": "resumeSession",
+                "chatId": prior_chat_id,
+                "tabId": tab_id,
+            },
+        )
+        server._handle_command(
+            {
+                "type": "run",
+                "prompt": "Second user prompt after the relaunch",
+                "model": STANDIN_MODEL,
+                "modelConfig": self.standin.model_config,
+                "workDir": self.tmpdir,
+                "tabId": tab_id,
+                "autoCommit": True,
+                "isParallel": False,
+                "useWebTools": False,
+                "maxBudget": 5.0,
+            },
+        )
+        self.assertTrue(
+            wait_for(lambda: bool(self.requests), timeout=60),
+            "the submitted task never reached its model",
+        )
+        join_run_workers(self.earlier, timeout=60)
 
         tab_state = agent_state.find_by_tab(tab_id)
         assert tab_state is not None, (
@@ -199,11 +148,8 @@ class TestRelaunchPreservesChatHistory(unittest.TestCase):
             f"chat_id={tab_state.chat_id!r} expected={prior_chat_id!r}",
         )
 
-        self.assertTrue(
-            captured_prompts,
-            "grandparent run captured no prompt at all",
-        )
-        agent_prompt = captured_prompts[-1]
+        # The first request carries the prompt the run was given.
+        agent_prompt = self.requests[0]
         self.assertIn(
             "Previous tasks and results", agent_prompt,
             "The LLM prompt is missing the chat-history preamble — "

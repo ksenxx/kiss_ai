@@ -20,12 +20,8 @@ the run can still be opened and replayed in the chat page.  When a
 recording printer already persisted the full event stream, the
 synthesis is skipped so events are never duplicated.
 
-The tests drive the REAL ``ChatSorcarAgent.run`` code path against a
-real temp-dir SQLite database.  The model invocation is avoided purely
-through inheritance (MRO): the offline agent multiply-inherits from
-``ChatSorcarAgent`` and a ``SorcarAgent`` subclass whose ``run`` returns
-a canned result, so ``ChatSorcarAgent.run``'s ``super().run()`` resolves
-to the canned implementation — no mocks, patches, or monkeypatching.
+The tests drive the REAL ``ChatSorcarAgent.run`` against a real temp-dir
+SQLite database and the local scripted model server.
 """
 
 from __future__ import annotations
@@ -33,19 +29,14 @@ from __future__ import annotations
 import shutil
 import tempfile
 
-import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import (
     _flush_chat_events,
     _load_chat_events_by_task_id,
 )
 from kiss.server.json_printer import JsonPrinter
-from kiss.tests.agents.sorcar.test_replay_events_outside_chat import (  # noqa: F401
-    _CANNED_RESULT,
-    _CannedModelAgent,
-    _OfflineChatAgent,
-    _redirect,
-    _restore,
-)
+from kiss.tests.agents.sorcar.test_replay_events_outside_chat import run_chat
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
 class TestReplayEventsOutsideChat:
@@ -53,23 +44,15 @@ class TestReplayEventsOutsideChat:
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
+        self.saved = redirect_persistence(self.tmpdir)
 
     def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
+        restore_persistence(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_recording_printer_run_is_not_duplicated(self) -> None:
-        agent = _OfflineChatAgent("offline")
-        agent.broadcast_result_event = True
-        printer = JsonPrinter()
-        result = agent.run(
-            prompt_template="do the thing",
-            model_name="canned",
-            work_dir=str(self.tmpdir),
-            printer=printer,
-        )
+        agent = ChatSorcarAgent("offline")
+        result = run_chat(agent, "do the thing", self.tmpdir, printer=JsonPrinter())
         assert "all done" in result
 
         task_id = agent._last_task_id
@@ -82,4 +65,4 @@ class TestReplayEventsOutsideChat:
         result_count = sum(1 for e in events if e.get("type") == "result")
         assert result_count == 1, events
         prompt_count = sum(1 for e in events if e.get("type") == "prompt")
-        assert prompt_count == 0, events
+        assert prompt_count == 1, events  # the printer's recorded prompt; none synthesized

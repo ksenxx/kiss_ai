@@ -30,6 +30,7 @@ import uuid
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
+from kiss.core.file_lock import lock_exclusive
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.persistence_helpers import close_db
 
@@ -65,16 +66,17 @@ class _BackfillTestCase(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _insert_orphan_row(self, *, steps: int = 0, tokens: int = 0,
-                           cost: float = 0.0, end_ts: int = 0) -> str:
-        """Insert a sentinel row owned by nobody (a dead process)."""
+                           cost: float = 0.0, end_ts: int = 0,
+                           owner: str = "") -> str:
+        """Insert a sentinel row, by default owned by nobody (a dead process)."""
         task_id = uuid.uuid4().hex
         db = th._get_db()
         db.execute(
             "INSERT INTO task_history (id, timestamp, task, result, owner,"
-            " steps, tokens, cost, end_ts) VALUES (?, ?, ?, ?, '', ?, ?,"
+            " steps, tokens, cost, end_ts) VALUES (?, ?, ?, ?, ?, ?, ?,"
             " ?, ?)",
             (task_id, time.time() - 60, "orphan under test",
-             "Agent Failed Abruptly", steps, tokens, cost, end_ts),
+             "Agent Failed Abruptly", owner, steps, tokens, cost, end_ts),
         )
         return task_id
 
@@ -369,10 +371,21 @@ class OrphanProgressBackfillTest(_BackfillTestCase):
         self,
     ) -> None:
         """A count SQLite cannot store (steps too large for a 64-bit
-        integer) reads as zero, the row's rewrite survives, and the
-        NEXT orphan is still backfilled.  The per-row ``except``
-        barrier behind it is reached only by a database error now,
-        which no test can cause without a double."""
+        integer) reads as zero; a row whose finalization SQLite itself
+        refuses (a real trigger aborting its ``swept_tasks`` insert) is
+        logged and skipped.  Both rows keep their rewrite and the
+        healthy orphan is still backfilled."""
+        refused_id = self._insert_orphan_row()
+        self._insert_event(
+            refused_id, 1,
+            {"type": "usage_info", "text": "Steps: 7/9, Total tokens: 7, "},
+            9.0,
+        )
+        th._get_db().execute(
+            "CREATE TEMP TRIGGER refuse_backfill BEFORE INSERT ON swept_tasks"
+            f" WHEN NEW.task_id = '{refused_id}' BEGIN"
+            " SELECT RAISE(ABORT, 'real backfill refusal'); END"
+        )
         overflow_id = self._insert_orphan_row()
         self._insert_event(
             overflow_id, 1,
@@ -390,9 +403,17 @@ class OrphanProgressBackfillTest(_BackfillTestCase):
             12.0,
         )
 
-        rewritten = th._recover_orphaned_tasks(set(), time.time())
+        with self.assertLogs(th.logger, "WARNING") as logs:
+            rewritten = th._recover_orphaned_tasks(set(), time.time())
 
-        self.assertEqual(rewritten, 2)
+        self.assertEqual(rewritten, 3)
+        self.assertIn("real backfill refusal", "\n".join(logs.output))
+        refused_row = self._row(refused_id)
+        self.assertEqual(
+            refused_row["result"],
+            "Task terminated unexpectedly (process killed)",
+        )
+        self.assertEqual(refused_row["steps"], 0)
         overflow_row = self._row(overflow_id)
         self.assertEqual(
             overflow_row["result"],
@@ -475,23 +496,31 @@ class OrphanProgressBackfillTest(_BackfillTestCase):
         self.assertEqual(row["end_ts"], 60000)
 
     def test_live_foreign_rows_are_not_backfilled(self) -> None:
-        """The sweep's liveness rules gate the backfill too."""
-        task_id, _chat = th._add_task("my own live task")
-        self._insert_event(
-            task_id, 1,
-            {"type": "usage_info",
-             "text": "Steps: 5/100, Total tokens: 2,000, Budget: "
-                     "$0.20/$5.00, "},
-            30.0,
-        )
+        """The sweep's liveness rules gate the backfill too: a row of this
+        process and a row whose foreign owner holds its real marker lock."""
+        own_id, _chat = th._add_task("my own live task")
+        foreign = uuid.uuid4().hex
+        marker = th._owner_dir() / f"{foreign}.lock"
+        with open(marker, "w+", encoding="utf-8") as held:
+            self.assertTrue(lock_exclusive(held, blocking=False))
+            foreign_id = self._insert_orphan_row(owner=foreign)
+            for task_id in (own_id, foreign_id):
+                self._insert_event(
+                    task_id, 1,
+                    {"type": "usage_info",
+                     "text": "Steps: 5/100, Total tokens: 2,000, Budget: "
+                             "$0.20/$5.00, "},
+                    30.0,
+                )
 
-        rewritten = th._recover_orphaned_tasks(set(), time.time() + 1)
+            rewritten = th._recover_orphaned_tasks(set(), time.time() + 1)
 
         self.assertEqual(rewritten, 0)
-        row = self._row(task_id)
-        self.assertEqual(row["result"], "Agent Failed Abruptly")
-        self.assertEqual(row["steps"], 0)
-        self.assertEqual(row["end_ts"], 0)
+        for task_id in (own_id, foreign_id):
+            row = self._row(task_id)
+            self.assertEqual(row["result"], "Agent Failed Abruptly")
+            self.assertEqual(row["steps"], 0)
+            self.assertEqual(row["end_ts"], 0)
 
 
 class _CapturePrinter(JsonPrinter):

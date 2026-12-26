@@ -33,14 +33,6 @@ _OR_FABLE_5_1 = {
 }
 
 
-def test_lookup_bridges_hyphen_to_dot_version() -> None:
-    """``claude-fable-5-1`` resolves to the ``claude-fable-5.1`` OpenRouter slug."""
-    info = _lookup_openrouter_pricing("claude-fable-5-1", "anthropic", _OR_FABLE_5_1)
-    assert info is not None
-    assert info["input_price_per_1M"] == 10.0
-    assert info["output_price_per_1M"] == 50.0
-
-
 def test_lookup_bridges_dated_snapshot_with_hyphen_version() -> None:
     """A dated snapshot strips the date, then bridges hyphen to dot."""
     info = _lookup_openrouter_pricing("claude-fable-5-1-20260815", "anthropic", _OR_FABLE_5_1)
@@ -78,34 +70,16 @@ def test_new_anthropic_model_with_minor_version_gets_openrouter_pricing() -> Non
     assert entry["needs_pricing"] is False
 
 
-def test_existing_zero_priced_entry_is_backfilled_from_openrouter() -> None:
-    """An existing $0/$0 catalog entry gets an openrouter-xref pricing update."""
-    current = {
-        "claude-fable-5-1": {
-            "context_length": 200000,
-            "input_price_per_1M": 0.0,
-            "output_price_per_1M": 0.0,
-            "fc": True,
-            "emb": False,
-            "gen": True,
-        }
-    }
-    anthropic = {"claude-fable-5-1": {"source": "anthropic"}}
-    updates, _ = compute_changes(current, _OR_FABLE_5_1, {}, anthropic, {})
-    upd = next(u for u in updates if u["name"] == "claude-fable-5-1")
-    assert upd["changes"]["input_price_per_1M"] == 10.0
-    assert upd["changes"]["output_price_per_1M"] == 50.0
-
-
 def test_pricing_backfill_clears_stale_needs_pricing_comment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Writing a pricing backfill rewrites ``"NEW: needs pricing"`` to ``"NEW"``.
+    """A $0/$0 entry gets OpenRouter's price; ``"NEW: needs pricing"`` becomes ``"NEW"``.
 
     Runs the full compute → apply pipeline against a temp catalog file: the
-    stale $0/$0 entry gets OpenRouter pricing and its now-false comment is
-    downgraded so the catalog no longer claims the price is unknown.
+    stale $0/$0 entry gets an openrouter-xref pricing update and its
+    now-false comment is downgraded so the catalog no longer claims the
+    price is unknown.
     """
     import kiss.scripts.update_models as mod
 
@@ -126,6 +100,9 @@ def test_pricing_backfill_clears_stale_needs_pricing_comment(
 
     anthropic = {"claude-fable-5-1": {"source": "anthropic"}}
     updates, new_models = compute_changes(current, _OR_FABLE_5_1, {}, anthropic, {})
+    upd = next(u for u in updates if u["name"] == "claude-fable-5-1")
+    assert upd["changes"]["input_price_per_1M"] == 10.0
+    assert upd["changes"]["output_price_per_1M"] == 50.0
     mod.apply_updates_to_file(updates, new_models, [], current)
 
     written = json.loads(catalog.read_text())

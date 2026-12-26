@@ -6,7 +6,7 @@
 """Run a SEA in this process: no kiss-web daemon, no UI.
 
     uv run python scripts/run_sea.py <sea> "<task>" [--work-dir DIR] [-m MODEL] [-b USD]
-                                     [--no-trajectories] [--json]
+                                     [--trajectories] [--json]
 
 ``<sea>`` is a SEA name (``sh``, ``weather``: resolved through the same
 registry the daemon uses, i.e. the bundled ``seas/`` folder, the folders
@@ -16,8 +16,8 @@ of a SEA file (``<name>/<name>_sea.py``).  The command-line form of
 as the daemon does and runs it with the SEA's settings, prompt and hooks.
 Needs only an API key in the environment (``$KISS_HOME/api_keys.env`` is
 loaded).  Prints the agent's YAML result (with ``--json``, the whole
-outcome: result, error, counters and the trajectory files the run
-wrote); exits 0 on success, 1 otherwise.
+outcome: result, error, counters and, with ``--trajectories``, the
+trajectory files the run wrote); exits 0 on success, 1 otherwise.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ def main() -> int:
     parser.add_argument("-m", "--model", default="", help="model (SEA 'model' setting wins)")
     parser.add_argument("-b", "--max-budget", type=float, default=None, help="USD budget")
     parser.add_argument(
-        "--no-trajectories", action="store_true", help="write no trajectory files"
+        "--trajectories", action="store_true", help="write trajectory files"
     )
     parser.add_argument(
         "--json", action="store_true", help="print the whole outcome as JSON, not the result"
@@ -53,7 +53,7 @@ def main() -> int:
             model=args.model,
             work_dir=args.work_dir,
             max_budget=args.max_budget,
-            save_trajectories=not args.no_trajectories,
+            save_trajectories=args.trajectories,
             verbose=sys.stdout.isatty() and not args.json,
         )
     except SeaError as exc:

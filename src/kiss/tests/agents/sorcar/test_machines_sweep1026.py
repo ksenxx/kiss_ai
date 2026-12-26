@@ -33,15 +33,20 @@ from pathlib import Path
 import pytest
 
 from kiss.agents.sorcar import machines as mach
+from kiss.agents.sorcar.local_endpoint import call_off_thread
 from kiss.tests.conftest import posix_only
 
 
 def test_every_spelling_of_this_host_and_two_strangers() -> None:
     """Exact names, the FQDN, loopback and own addresses are local; strangers are not."""
     hostname = socket.gethostname()
+    try:  # the FQDN spellings only when the resolver answers within the product's deadline
+        fqdn = call_off_thread(socket.getfqdn, mach.DNS_TIMEOUT)
+        spellings: tuple[str, ...] = (fqdn, fqdn.upper())
+    except TimeoutError:
+        spellings = ()
     for text in (mach.LOCAL_MACHINE, "LOCALHOST", hostname, hostname.upper(),
-                 mach.local_machine_name(), socket.getfqdn(), socket.getfqdn().upper(),
-                 "127.0.0.1", "[::1]"):
+                 mach.local_machine_name(), *spellings, "127.0.0.1", "[::1]"):
         assert mach.is_local_machine(text), text
     for text in ("", "nowhere.example.org", "203.0.113.9", "2001:db8::9"):
         assert not mach.is_local_machine(text), text
@@ -111,7 +116,7 @@ def test_a_stalled_resolver_holds_no_call_past_its_deadline(tmp_path: Path) -> N
     in_namespace = ["unshare", "-Urnmu"]
     if (
         shutil.which("unshare") is None
-        or subprocess.run([*in_namespace, "true"], capture_output=True).returncode
+        or subprocess.run([*in_namespace, "true"], capture_output=True, timeout=30).returncode
     ):
         pytest.skip("no unprivileged namespaces here")
     child = subprocess.run(
@@ -122,9 +127,9 @@ def test_a_stalled_resolver_holds_no_call_past_its_deadline(tmp_path: Path) -> N
     if "does not stall" in child.stderr:
         pytest.skip(child.stderr.strip())
     where = "https://stalled.invalid:9787"
-    assert child.stdout.splitlines() == [
+    assert (child.returncode, child.stdout.splitlines()) == (0, [
         f"True box ({where}) is unreachable: timed out",
         f"True Cannot reach {where}: timed out",
         "True False",
         "True False",
-    ], child.stdout + child.stderr
+    ]), child.stdout + child.stderr

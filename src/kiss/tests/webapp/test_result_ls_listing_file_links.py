@@ -29,54 +29,21 @@ from __future__ import annotations
 import json
 
 import pytest
-from playwright.sync_api import sync_playwright
 
-from kiss.tests.conftest import compact_mode_off, goto_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
-
-
-@pytest.fixture(scope="module")
-def browser():
-    """One shared headless Chromium for every test in this module."""
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
-        yield b
-        b.close()
+from kiss.tests.webapp import test_content_tab_file_links as content_tab
+from kiss.tests.webapp.test_content_tab_file_links import (
+    browser,  # noqa: F401  (module fixture used by param name)
+)
 
 
 def _open_page(browser, harness):
-    """Open the desktop webapp (split layout), wait until the chat is
-    ready, and record every sent WS frame.
-
-    Returns ``(context, page, sent_frames)`` where *sent_frames* is a
-    live list of JSON-decoded frames the page sent over the WebSocket.
-    A lone chat has no visible tab strip, so readiness is the composer
-    being visible and ``_testApi`` reporting an active chat.
-    """
-    context = browser.new_context(ignore_https_errors=True)
-    compact_mode_off(context)
-    page = context.new_page()
-    sent_frames: list[dict] = []
-
-    def _on_ws(ws) -> None:
-        def _on_sent(payload) -> None:
-            try:
-                sent_frames.append(json.loads(payload))
-            except Exception:
-                pass
-
-        ws.on("framesent", _on_sent)
-
-    page.on("websocket", _on_ws)
-    goto_retrying_network_change(page, harness.base_url + "/")
-    page.wait_for_selector("#task-input", state="visible", timeout=30000)
-    page.wait_for_function(
-        "() => window._testApi && window._testApi.getActiveTabId()",
-        timeout=30000,
-    )
-    return context, page, sent_frames
+    """Open the desktop webapp (split layout) with Compact mode off, the
+    content-tab suite's opener: returns ``(context, page, sent_frames)``
+    once the chat is ready."""
+    return content_tab._open_page(browser, harness, compact_off=True)
 
 
 def _ls_listing(harness) -> str:
@@ -236,20 +203,40 @@ class TestPanelFileLinks:
         finally:
             context.close()
 
-    def test_copy_keeps_a_streamed_file_path_on_its_line(self, browser, harness) -> None:
+    @pytest.mark.parametrize("may_write", [True, False], ids=["clipboard-api", "fallback"])
+    def test_copy_keeps_a_streamed_file_path_on_its_line(
+        self, browser, harness, may_write: bool
+    ) -> None:
         """The Copy button of a Bash call's output puts the line the
         command streamed on the clipboard as it is shown: the path of a
         file, a link once the daemon has found the file, stays on the
-        line it is in."""
+        line it is in.  Where the page may not write the clipboard, the
+        copy goes through a selected helper field, which leaves none
+        behind."""
         context, page, _ = _open_page(browser, harness)
         try:
-            context.grant_permissions(["clipboard-read", "clipboard-write"])
+            context.grant_permissions(
+                ["clipboard-read", "clipboard-write"] if may_write else ["clipboard-read"]
+            )
+            write = page.evaluate(
+                "() => navigator.permissions.query({name: 'clipboard-write'}).then(p => p.state)"
+            )
+            assert (write == "granted") is may_write
+            fields = page.evaluate("() => document.querySelectorAll('body > textarea').length")
+            # The fallback copies by the browser's own copy command.
+            page.evaluate(
+                "() => { window.copies = 0;"
+                " document.addEventListener('copy', () => window.copies++); }"
+            )
             sample = str(harness.work_dir / "sample.py")
+            # A line of each case's own: the clipboard outlives the context,
+            # so a copy that took nothing would read the other case's line.
+            line = f"Log {'api' if may_write else 'fallback'}: {sample} done"
             _deliver(
                 page,
                 {"type": "status", "running": True},
                 {"type": "tool_call", "name": "Bash", "command": "make", "description": "build"},
-                {"type": "system_output", "text": f"Log: {sample} done\n"},
+                {"type": "system_output", "text": line + "\n"},
             )
             output = "#output .tc-bash > .bash-panel"
             page.wait_for_selector(
@@ -259,6 +246,11 @@ class TestPanelFileLinks:
             page.click("#output .tc-bash.collapsed > .collapse-header")
             page.click(f"{output} > .panel-copy-btn")
             page.wait_for_selector(f"{output} > .panel-copy-btn.copied", timeout=30000)
-            assert page.evaluate("() => navigator.clipboard.readText()") == f"Log: {sample} done"
+            assert page.evaluate("() => navigator.clipboard.readText()") == line
+            assert (
+                page.evaluate("() => document.querySelectorAll('body > textarea').length")
+                == fields
+            )
+            assert page.evaluate("() => window.copies") == (0 if may_write else 1)
         finally:
             context.close()

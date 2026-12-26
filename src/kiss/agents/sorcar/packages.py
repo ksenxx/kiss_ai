@@ -57,8 +57,10 @@ from functools import partial
 from pathlib import Path, PurePath
 from typing import Any, NamedTuple
 
+from kiss.agents.sorcar import project_files
 from kiss.agents.sorcar.mcp_servers import MCPServerConfig, _parse_server_entry
 from kiss.agents.sorcar.skills import (
+    _MAX_DESCRIPTION,
     _PARSED_CHARS_PER_STEP,
     ReadBudget,
     Skill,
@@ -88,7 +90,6 @@ _MAX_ENTRIES = 10_000  #: the folder entries read of one package: the files an i
 _MAX_FILE_BYTES = 1024 * 1024  #: a larger file defines nothing
 _MAX_DEPTH = 8  #: the folders, one inside the other, read for commands and sub-agents
 _MAX_SERVERS = 50  #: the MCP servers taken from one package
-_MAX_DESCRIPTION = 1024  #: the characters of a description, as the Agent Skills standard caps one
 #: The steps reading the definitions of one package's parts may take,
 #: as many its server files, and as many writing out the variables of
 #: its servers and following the paths they name
@@ -286,13 +287,28 @@ def _is_part_file(path: Path) -> bool:
 
 
 def _read_text(path: Path) -> str | None:
-    """Return the UTF-8 text of the file *path*; ``None`` when it is no part file or no text."""
-    if not _is_part_file(path):
-        return None
+    """Return the UTF-8 text of the file *path*; ``None`` when it is no part file or no text.
+
+    The bound of :data:`_MAX_FILE_BYTES` is kept by the read itself, so a
+    file replaced by a larger one after a look at its size is none too.
+
+    Nor is there a text where a symbolic link is on the way to the
+    file and another user can write where it leads
+    (:func:`project_files.others_write_by_link
+    <kiss.agents.sorcar.project_files.others_write_by_link>`): they
+    would name the programs and write the settings of the caller's
+    tasks.  Asked once the file was read, so the answer holds for what
+    the reading took: of a folder that is handed on meanwhile too.
+    """
     try:
-        return _read_regular_file(path)
+        text = _read_regular_file(path, limit=_MAX_FILE_BYTES)
     except (OSError, UnicodeDecodeError):
         return None
+    if project_files.others_write_by_link(path):
+        led = project_files.OTHERS_WRITE.format(folder=project_files.LINKED)
+        logger.debug("nothing is read from %s: %s", path, led)
+        return None
+    return text
 
 
 def _read_parsed(path: Path, budget: ReadBudget) -> str | None:
@@ -338,15 +354,16 @@ def _declared(root: Path, value: Any) -> list[Path]:
     """Return the paths inside *root* that a manifest key names (one path or a list).
 
     A manifest writes a path relative to its package (``./extra/a.md``).
-    One that is absolute, climbs out with ``..`` or is none the file
-    system takes (:func:`_is_path`) names nothing, and no key names
-    more than :data:`_MAX_PARTS`.
+    One that has a drive or a root (on Windows ``\\Users`` and ``D:x``
+    too, which are not absolute but lead out of *root*), climbs out
+    with ``..`` or is none the file system takes (:func:`_is_path`)
+    names nothing, and no key names more than :data:`_MAX_PARTS`.
     """
     return [
         root / item
         for item in _listed(value)[:_MAX_PARTS]
         if isinstance(item, str) and item and _is_path(item)
-        and not PurePath(item).is_absolute() and ".." not in PurePath(item).parts
+        and not PurePath(item).anchor and ".." not in PurePath(item).parts
     ]
 
 
@@ -521,11 +538,13 @@ def _read_definition(path: Path, budget: ReadBudget) -> tuple[Any, str] | None:
 
     Returns:
         The pair, the description as written (any type, ``None`` for
-        none); ``None`` when *path* is no part file or defines nothing.
+        none); ``None`` when *path* is no part file, defines nothing, or
+        is reached through a link into a place another user can write
+        (as :func:`_read_text` has it, asked once the file was read).
     """
     if path.suffix != ".toml":
-        parsed = parse_frontmatter(path, budget) if _is_part_file(path) else None
-        if parsed is None:
+        parsed = parse_frontmatter(path, budget, limit=_MAX_FILE_BYTES)
+        if parsed is None or project_files.others_write_by_link(path):
             return None
         budget.steps -= len(parsed[1]) // _TEXT_CHARS_PER_STEP
         return parsed[0].get("description"), parsed[1]
@@ -557,36 +576,57 @@ def _context_files(manifest: _Manifest) -> list[Path]:
     return [path for path in paths if _is_part_file(path)]
 
 
+def _chosen(manifest: _Manifest) -> Iterator[tuple[_Definition, str, str]]:
+    """Yield each part of *manifest*'s package: its definition, description and text.
+
+    Of two definitions with one name the first of :func:`_definitions`
+    that has a text and a description (as written, else the first
+    paragraph of the text) is the part.  Their files are read for
+    :data:`_MAX_STEPS` steps: the definition that needs more is none,
+    nor is any after it.
+    """
+    chosen: set[str] = set()
+    budget = ReadBudget(_MAX_STEPS)
+    for definition in itertools.islice(_definitions(manifest), _MAX_PARTS):
+        if definition.name in chosen:
+            continue
+        text = definition.text
+        read = _read_definition(definition.path, budget) if text is None else (None, text)
+        if budget.steps < 0:
+            logger.debug(
+                "the %s %s takes too long to read: no part from %s on",
+                manifest.kind, manifest.name, definition.path,
+            )
+            return
+        if read is None:
+            continue
+        description = _description(definition.description or read[0], read[1])
+        if description:
+            chosen.add(definition.name)
+            yield definition, description, read[1]
+
+
 def _parts(manifest: _Manifest) -> tuple[Skill, ...]:
     """Return what the ``skill`` tool gets from *manifest*'s package.
 
-    Its skills, commands and sub-agents, each ``<package>:<name>``: of
-    two with one name the first of :func:`_definitions` that has a
-    text and a description (as written, else the first paragraph of
-    the text) is the part.  Their files are read for :data:`_MAX_STEPS`
-    steps: the definition that needs more is none, nor is any after
-    it.  Then an extension's context, the skill ``<package>``,
-    described by the manifest.
+    Its skills, commands and sub-agents (:func:`_chosen`), each
+    ``<package>:<name>``.  Then an extension's context, the skill
+    ``<package>``, described by the manifest, where a context file of
+    it is loaded: one that a link leads to where another user can
+    write is not (:func:`_read_text`).
     """
     kind, name, root, _, data = manifest
-    parts: dict[str, Skill] = {}
-    budget = ReadBudget(_MAX_STEPS)
-    for part, own_name, path, described, text in itertools.islice(
-        _definitions(manifest), _MAX_PARTS,
-    ):
-        full_name = f"{name}:{own_name}"
-        if full_name in parts:
-            continue
-        read = _read_definition(path, budget) if text is None else (None, text)
-        if budget.steps < 0:
-            logger.debug("the %s %s takes too long to read: no part from %s on", kind, name, path)
-            break
-        if read is None:
-            continue
-        description = _description(described or read[0], read[1])[:_MAX_DESCRIPTION]
-        if description:
-            parts[full_name] = Skill(full_name, description, str(path), kind, part, str(root))
-    context = _context_files(manifest)
+    parts = {
+        f"{name}:{definition.name}": Skill(
+            f"{name}:{definition.name}", description, str(definition.path), kind,
+            definition.part, str(root),
+        )
+        for definition, description, _ in _chosen(manifest)
+    }
+    context = [
+        path for path in _context_files(manifest)
+        if not project_files.others_write_by_link(path)
+    ]
     if context:
         description = _one_line(data.get("description")) or f"Instructions of the {kind} {name}."
         parts[name] = Skill(name, description, str(context[0]), kind, "context", str(root))
@@ -738,9 +778,27 @@ def _installed(kind: str) -> Iterator[_Manifest]:
     name is how a package is found again (to delete it, to say where
     its settings file is).  So the staging folder of an install in
     progress is none: its name starts with ``.``, which no package's
-    does (:data:`NAME_RE`).
+    does (:data:`NAME_RE`), and so is a file, which holds nothing
+    (nor a link that leads nowhere, or around in a loop).
+
+    The installer makes folders, never links.  A folder that is a
+    symbolic link, or that a link of :func:`packages_dir` leads to, is
+    somebody's own doing, and where another user can write the place
+    (:func:`project_files.others_write
+    <kiss.agents.sorcar.project_files.others_write>`) it is none: they
+    would write the skills and name the programs of the caller's
+    tasks.  Its manifest is not read.  A package that is one is asked
+    about again as each of its files is read (:func:`_read_text`).
     """
-    for entry in _sorted_entries(packages_dir(kind)):
+    store = packages_dir(kind)
+    linked = store.is_symlink()
+    for entry in _sorted_entries(store):
+        if (linked or entry.is_symlink()) and project_files.others_write(entry.path):
+            led = project_files.OTHERS_WRITE.format(folder=project_files.LINKED)
+            logger.debug("no %s in %s: %s", kind, entry.path, led)
+            continue
+        if not os.path.isdir(entry.path):
+            continue
         try:
             manifest = _read_manifest(kind, Path(entry.path), entry.name)
         except PackageError as error:
@@ -956,7 +1014,8 @@ def _configs(manifest: _Manifest, work_dir: str) -> Iterator[MCPServerConfig]:
     none, nor is any after it.  A stdio server does not inherit the
     daemon's environment: it gets the values of the package's ``.env``
     under its own ``env``, and runs in its ``cwd`` (taken from
-    *work_dir* when relative), else in *work_dir*.  A plugin's also
+    *work_dir* when relative), else in *work_dir*; its ``package`` is
+    the package's folder, where its program is.  A plugin's also
     gets the plugin's variables, which Claude Code exports to it
     (``CLAUDE_PLUGIN_ROOT``, ``CLAUDE_PLUGIN_DATA``,
     ``CLAUDE_PROJECT_DIR``).
@@ -982,7 +1041,7 @@ def _configs(manifest: _Manifest, work_dir: str) -> Iterator[MCPServerConfig]:
             continue
         if config.transport == "stdio":
             config = replace(
-                config, inherit_env=False,
+                config, inherit_env=False, package=str(root),
                 cwd=os.path.abspath(os.path.join(work_dir, entry.get("cwd", ""))),
                 env=tuple({**exported, **settings, **dict(config.env)}.items()),
             )
@@ -993,35 +1052,20 @@ def _installed_configs(manifest: _Manifest, work_dir: str) -> list[MCPServerConf
     """Return the MCP servers of *manifest*'s installed package; a plugin's get their data folder.
 
     Claude Code creates the folder (``CLAUDE_PLUGIN_DATA``) when it is
-    first named.  A plugin is read again, servers and settings together,
-    under the lock a delete takes its package out under
-    (:func:`packages_lock`): the plugin *manifest* was read from may
-    have been deleted since, and another installed under its name, so
-    the servers returned are those of the plugin installed then, and
-    the folder is made in it.  That folder alone is made, so a plugin
-    that is gone is not made again (a folder that is no plugin, in the
-    way of the next install of the name).  A plugin that is gone, or a
-    lock that stays held for :data:`LOCK_SECONDS`, gives no server;
-    a folder that cannot be made leaves the servers without one.
+    first named.  The caller holds the lock a delete takes its package
+    out under (:func:`packages_lock`) from the read of *manifest* on,
+    so the folder is made in the plugin installed now, and that folder
+    alone: a plugin that is gone is not made again (a folder that is
+    no plugin, in the way of the next install of the name).  A folder
+    that cannot be made leaves the servers without one.
     """
-    kind, name, root, _, _ = manifest
-    if kind != "plugin":
-        return list(_configs(manifest, work_dir))
-    try:
-        with exclusive_file_lock(packages_lock(kind), timeout=LOCK_SECONDS):
-            manifest = _read_manifest(kind, root, name)
-            # As _installed has it: a package is in the folder of its name.
-            if manifest.name != name:
-                return []
-            configs = list(_configs(manifest, work_dir))
-            folder = root / ".data"
-            if not os.path.lexists(folder) and any(
-                config.transport == "stdio" for config in configs
-            ):
-                with contextlib.suppress(OSError):
-                    os.mkdir(folder)
-    except (PackageError, OSError):  # no plugin is there any more, or the lock stayed held
-        return []
+    configs = list(_configs(manifest, work_dir))
+    folder = manifest.root / ".data"
+    if manifest.kind == "plugin" and not os.path.lexists(folder) and any(
+        config.transport == "stdio" for config in configs
+    ):
+        with contextlib.suppress(OSError):
+            os.mkdir(folder)
     return configs
 
 
@@ -1037,7 +1081,11 @@ def package_servers(work_dir: str) -> dict[str, MCPServerConfig]:
     ``cwd``.  Writing the variables out is paid from the steps a
     package has (:data:`_MAX_STEPS`, one for every 8 characters a
     variable stands for): a server whose definition needs more is not
-    returned, nor is any after it of its package.
+    returned, nor is any after it of its package.  The packages of a
+    kind are read under one hold of the lock a delete takes its
+    package out under (:func:`packages_lock`), so each server is of
+    the package installed then, its settings too; a lock that stays
+    held for :data:`LOCK_SECONDS` gives no server of the kind.
 
     Args:
         work_dir: The directory the agent works in.
@@ -1049,9 +1097,13 @@ def package_servers(work_dir: str) -> dict[str, MCPServerConfig]:
     work_dir = os.path.abspath(work_dir)
     servers: dict[str, MCPServerConfig] = {}
     for kind in KINDS:
-        for manifest in _installed(kind):
-            for config in _installed_configs(manifest, work_dir):
-                servers.setdefault(config.name, config)
+        try:
+            with exclusive_file_lock(packages_lock(kind), timeout=LOCK_SECONDS):
+                for manifest in _installed(kind):
+                    for config in _installed_configs(manifest, work_dir):
+                        servers.setdefault(config.name, config)
+        except OSError as error:  # the lock stayed held, or cannot be made
+            logger.debug("no %s servers: %s", kind, error)
     return servers
 
 
@@ -1462,19 +1514,29 @@ def _texts(skill: Skill) -> list[str]:
     """Return the text of the part *skill* as its package holds it now; none when it is gone.
 
     One text, but for a context: an extension may name several files.
+    The manifest and the part's file are read under one hold of the
+    lock a delete takes the package out under (:func:`packages_lock`),
+    so both are of the package installed then; the part is gone unless
+    that package still has it (:func:`_chosen`), of its kind and at the
+    path it was found at, or when the lock stays held for
+    :data:`LOCK_SECONDS`.
     """
     name = skill.name.partition(":")[2]
-    manifest = _manifest_of(skill)
-    if manifest is None:
-        return []
-    if skill.part == "context":
-        return [text for text in map(_read_text, _context_files(manifest)) if text is not None]
-    path = Path(skill.path)
-    if path == manifest.path:  # a command the manifest writes out
-        written = (d.text for d in _mapped_commands(manifest) if d.name == name)
-        return [text for text in written if text is not None][:1]
-    read = _read_definition(path, ReadBudget(_MAX_STEPS))
-    return [] if read is None else [read[1]]
+    try:
+        with exclusive_file_lock(packages_lock(skill.source), timeout=LOCK_SECONDS):
+            manifest = _manifest_of(skill)
+            if manifest is None:
+                return []
+            if skill.part == "context":
+                files = _context_files(manifest)
+                return [text for text in map(_read_text, files) if text is not None]
+            for definition, _, text in _chosen(manifest):
+                if definition.name == name:
+                    found = (definition.part, str(definition.path)) == (skill.part, skill.path)
+                    return [text] if found else []
+    except OSError as error:  # the lock stayed held, or cannot be made
+        logger.debug("the %s %s is not read: %s", skill.source, skill.name, error)
+    return []
 
 
 def _preface(skill: Skill) -> str:

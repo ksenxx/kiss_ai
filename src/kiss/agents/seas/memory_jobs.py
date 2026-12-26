@@ -107,6 +107,21 @@ def json_objects(reply: str) -> list[dict[str, Any]] | None:
     return [item for item in items if isinstance(item, dict)] or None
 
 
+def numbered_verdicts(reply: str, count: int) -> list[set[str]]:
+    """Return every verdict *reply* gives on each of questions ``1`` to *count*.
+
+    *reply* is a JSON list of ``{"n": <number>, "verdict": <word>}``
+    objects (:func:`json_objects`).  Every verdict given on a question
+    counts: one judged twice is not judged by the last.  A question
+    without a verdict gets the empty set, as all of them do when the
+    reply could not be used.
+    """
+    given: dict[str, set[str]] = {}
+    for item in json_objects(reply) or []:
+        given.setdefault(str(item.get("n")), set()).add(str(item.get("verdict")))
+    return [given.get(str(n), set()) for n in range(1, count + 1)]
+
+
 class ModelCalls:
     """The model calls of one job run, made for the task that runs it and charged to it.
 

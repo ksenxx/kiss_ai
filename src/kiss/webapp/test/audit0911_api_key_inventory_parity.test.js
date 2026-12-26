@@ -84,6 +84,20 @@ function main() {
       `${k} reveal toggle presence`,
     );
   }
+  // One click on a secret's eye reveals it, a second masks it again.
+  for (const id of KEYS.filter(k => k !== 'AWS_REGION')
+    .map(k => 'cfg-key-' + k)
+    .concat(['cfg-custom-api-key'])) {
+    const box = win.document.getElementById(id);
+    const eye = win.document.getElementById(id + '-toggle');
+    assert.strictEqual(box.type, 'password', `${id} is masked`);
+    eye.click();
+    assert.strictEqual(box.type, 'text', `${id} is revealed`);
+    assert.strictEqual(eye.getAttribute('aria-pressed'), 'true');
+    eye.click();
+    assert.strictEqual(box.type, 'password', `${id} is masked again`);
+    assert.strictEqual(eye.getAttribute('aria-pressed'), 'false');
+  }
   for (const k of RETIRED_KEYS) {
     assert.strictEqual(
       win.document.getElementById('cfg-key-' + k),

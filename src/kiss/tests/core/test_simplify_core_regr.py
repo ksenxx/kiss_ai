@@ -20,7 +20,7 @@ from typing import Any, cast
 import yaml
 
 from kiss.core import config as config_module
-from kiss.core.base import Base
+from kiss.core.base import Base, collecting_trajectories
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.print_to_console import ConsolePrinter
 from kiss.core.printer import cost_fields, parse_result_yaml
@@ -78,7 +78,8 @@ class BaseSaveRegression(unittest.TestCase):
             original = config_module._artifact_dir
             config_module._artifact_dir = tmp
             try:
-                agent = Base("regr agent/save")
+                with collecting_trajectories():
+                    agent = Base("regr agent/save")
                 agent._add_message("user", "hello")
                 agent._save()
                 path = agent.get_trajectory_path()
@@ -158,26 +159,6 @@ class ConsolePrinterRegression(unittest.TestCase):
         p.print("final", type="tool_result", tool_name="finish", tool_input={})
         self.assertEqual(buf.getvalue(), "")
 
-    def test_read_tool_result_syntax_highlighted(self) -> None:
-        p, buf = _make_printer()
-        p.print(
-            "import os\n",
-            type="tool_result",
-            tool_name="Read",
-            tool_input={"file_path": "m.py", "start_line": 3},
-        )
-        self.assertIn("import", buf.getvalue())
-
-    def test_read_tool_result_empty_sentinel_plain(self) -> None:
-        p, buf = _make_printer()
-        p.print(
-            "(file is empty)",
-            type="tool_result",
-            tool_name="Read",
-            tool_input={"file_path": "m.py"},
-        )
-        self.assertIn("(file is empty)", buf.getvalue())
-
     def test_bash_stream_then_result_closes_panel(self) -> None:
         p, buf = _make_printer()
         p.print("streamed line\n", type="bash_stream")
@@ -186,12 +167,6 @@ class ConsolePrinterRegression(unittest.TestCase):
         self.assertIn("streamed line", out_mid)
         p.print("streamed line\n", type="tool_result", tool_name="Bash", tool_input={})
         self.assertEqual(buf.getvalue().count("RESULT"), 1)
-
-    def test_bash_stream_then_error_result(self) -> None:
-        p, buf = _make_printer()
-        p.print("oops", type="bash_stream")
-        p.print("oops", type="tool_result", tool_name="Bash", tool_input={}, is_error=True)
-        self.assertIn("FAILED", buf.getvalue())
 
     def test_usage_info(self) -> None:
         p, buf = _make_printer()
@@ -232,11 +207,6 @@ class ConsolePrinterRegression(unittest.TestCase):
         self.assertIn("Thinking", out)
         self.assertIn("pondering", out)
         self.assertIn("answer text", out)
-
-    def test_unknown_type_is_a_no_op(self) -> None:
-        p, buf = _make_printer()
-        p.print("x", type="does_not_exist")
-        self.assertEqual(buf.getvalue(), "")
 
 
 def _echo_tool(x: str = "") -> str:
@@ -286,14 +256,15 @@ class KISSAgentToolRegression(unittest.TestCase):
         solely in ``_run_agentic_loop`` (covered end to end by
         ``test_artifact_dir_and_step_limit.py``).
         """
-        from kiss.core.kiss_error import KISSError
+        from kiss.core.kiss_error import BudgetExceededError
 
         agent = self._agent()
-        agent.max_budget = 1.0
-        agent.max_steps = 5
-        agent.budget_used = 2.0
+        agent._reset("codex/gpt-5.5", True, 5, 1.0, None, verbose=False)
+        agent.budget_used = 0.5
         agent.step_count = 6
-        with self.assertRaises(KISSError):
+        agent._check_limits()
+        agent.budget_used = 2.0
+        with self.assertRaises(BudgetExceededError):
             agent._check_limits()
 
     def test_add_functions_duplicate_raises(self) -> None:

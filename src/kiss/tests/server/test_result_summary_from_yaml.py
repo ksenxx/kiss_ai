@@ -9,12 +9,11 @@ recording has already been torn down by the time control returns to
 
 Spec
 ----
-1. The user runs task T1 in a fresh chat tab.  The underlying agent
-   (mocked here to avoid LLM calls) returns the standard
-   ``finish()`` YAML payload — ``success: true`` plus a ``summary``
-   string — but does NOT broadcast a ``type=result`` printer event
-   itself.  In production that event IS broadcast (by
-   :meth:`KISSAgent.perform_task` / :meth:`RelentlessAgent`) but it
+1. The user runs task T1 in a fresh chat tab.  The agent's run (the
+   real one, its model a local stand-in that calls ``finish``)
+   returns the standard ``finish()`` YAML payload — ``success: true``
+   plus a ``summary`` string.  Its ``type=result`` event IS broadcast
+   (by :meth:`KISSAgent.perform_task` / :meth:`RelentlessAgent`) but
    reaches the printer BEFORE ``ChatSorcarAgent.run``'s ``finally``
    block calls ``stop_recording`` — by the time control returns to
    the task runner, the recording has already been popped and the
@@ -30,69 +29,47 @@ Spec
    the row contains the sentinel string ``"No summary available"``;
    with the fix it contains the real summary.
 
-The test reproduces the production ordering exactly: the patched
-``SorcarAgent.run`` returns the YAML *after* the recording has been
-stopped by ``ChatSorcarAgent.run``'s ``finally``, so the only path to
-recover the summary is to parse the YAML in the task runner.
+The second task's prompt is read where it arrives: in the request the
+stand-in model receives.
 """
 
 from __future__ import annotations
 
 import shutil
 import tempfile
+import threading
 import unittest
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
-from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.server.conftest import (
+    clear_agent_states,
     init_repo,
+    join_run_workers,
     make_recording_server,
-    patch_sorcar_parent_run,
     redirect_persistence,
     restore_persistence,
-    restore_sorcar_parent_run,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    PromptLog,
+    StandInModelServer,
 )
 
 
-class _PromptCapture:
-    """Captures ``prompt_template`` and returns a canned YAML result
-    WITHOUT broadcasting a ``type=result`` printer event.
-
-    This mirrors the real production ordering: the YAML reaches the
-    task runner via the return value, but the matching ``result`` event
-    is no longer accessible to ``peek_recording`` by the time the task
-    runner reads back — because ``ChatSorcarAgent.run``'s ``finally``
-    has already popped the recording buffer.
-    """
-
-    def __init__(self) -> None:
-        self.prompts: list[str] = []
-        self.summaries = [
-            "remembered banana as the magic word",
-            "second task done",
-        ]
-
-    def fake_run(self, agent_self: object, **kwargs: object) -> str:
-        import yaml as _yaml
-        self.prompts.append(str(kwargs.get("prompt_template", "")))
-        summary = self.summaries.pop(0) if self.summaries else "done"
-        return str(_yaml.dump({"success": True, "summary": summary}))
-
-
 def _run_and_wait(server: AgentServer, tab_id: str, prompt: str,
-                  work_dir: str) -> None:
+                  work_dir: str, model_config: dict[str, Any]) -> None:
+    """Run *prompt* in *tab_id* on the stand-in endpoint *model_config*; join its worker."""
+    earlier = set(threading.enumerate())
     server._handle_command({
         "type": "run", "prompt": prompt,
-        "model": "claude-opus-4-6", "workDir": work_dir,
+        "model": STANDIN_MODEL, "modelConfig": model_config,
+        "classifyTasks": False, "workDir": work_dir,
         "tabId": tab_id, "autoCommit": True,
     })
-    st = agent_state.find_by_tab(tab_id)
-    assert st is not None
-    t = st.task_thread
-    assert t is not None
-    t.join(timeout=60)
-    assert not t.is_alive()
+    # The worker may already have left its registry slot: join it by name.
+    join_run_workers(earlier, timeout=60)
 
 
 class TestResultSummaryFromYaml(unittest.TestCase):
@@ -106,23 +83,21 @@ class TestResultSummaryFromYaml(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(restore_persistence, self.saved)
         init_repo(self.tmpdir)
+        self.capture = PromptLog("remembered banana as the magic word", "second task done")
+        self.standin = StandInModelServer(self.capture)
+        self.addCleanup(self.standin.stop)
         self.server, self.events, self.lock = make_recording_server()
-        self.capture = _PromptCapture()
-        self.original_run = patch_sorcar_parent_run(self.capture.fake_run)
-
-    def tearDown(self) -> None:
-        restore_sorcar_parent_run(self.original_run)
-        agent_state.agent_states.clear()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(clear_agent_states)
 
     def test_second_task_prompt_includes_real_first_summary(self) -> None:
         tab_id = "tab-chat"
         _run_and_wait(self.server, tab_id,
                       "remember the magic word: banana",
-                      self.tmpdir)
+                      self.tmpdir, self.standin.model_config)
 
         rows = th._load_history(limit=10)
         assert rows, "expected first task to be persisted"
@@ -138,8 +113,8 @@ class TestResultSummaryFromYaml(unittest.TestCase):
         )
 
         _run_and_wait(self.server, tab_id, "what was the magic word?",
-                      self.tmpdir)
-        assert len(self.capture.prompts) >= 2
+                      self.tmpdir, self.standin.model_config)
+        assert len(self.capture.prompts) == 2
 
         second_prompt = self.capture.prompts[1]
         assert "Previous tasks and results" in second_prompt, (

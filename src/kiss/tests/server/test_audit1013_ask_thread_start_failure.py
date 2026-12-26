@@ -20,18 +20,18 @@ below, against the real delivery path: a real :class:`RemoteAccessServer`
 on a loopback endpoint, a real chat-page-like local client, a real
 ``run`` command that starts a real ``ChatSorcarAgent`` task, and the
 ``/ask`` line typed through the real ``appendUserMessage`` command.
-The only replaced piece is the model boundary (``SorcarAgent``'s base
-class ``run``, the LLM loop), which blocks until the test releases it
-so the task stays live while ``/ask`` is typed — the same stub the
-other daemon-level ``/ask`` suites use (``test_ask_subagent_tab_closes``);
-it is not part of the code under test.
+The task's real agent loop talks to a loopback chat-completions
+endpoint (:class:`StandInModelServer`), whose first agent call is held
+until the test releases it so the task stays live while ``/ask`` is
+typed, and then answered with a ``finish`` call.
 
-Thread exhaustion is reproduced for real: right before the ``/ask``
-the child lowers its own soft ``RLIMIT_NPROC`` to 1 (Linux counts
-threads against that limit, so every later ``clone`` fails with
-``EAGAIN``).  Threads that already exist keep running, so the daemon's
-loop thread, the task thread, the persistence writer and the
-executor threads warmed up beforehand all stay available; the only
+Thread exhaustion is reproduced for real: once the held model call
+has arrived and right before the ``/ask``, the child lowers its own
+soft ``RLIMIT_NPROC`` to 1 (Linux counts threads against that limit,
+so every later ``clone`` fails with ``EAGAIN``).  Threads that already
+exist keep running, so the daemon's loop thread, the task thread, the
+persistence writer, the model endpoint's handler of the held call and
+the executor threads warmed up beforehand all stay available; the only
 thread the ``/ask`` needs and cannot get is its own worker.  The limit
 is per-process and never touches the test runner, and it is restored
 once the failed answer has arrived.  Root bypasses ``RLIMIT_NPROC``,
@@ -41,25 +41,29 @@ so the test is skipped there.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar import persistence as _persistence
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core import user_config
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import is_root, posix_only
 from kiss.tests.local_ws import make_test_tls, open_local_connection
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import init_repo
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    IsolatedKissHome,
+    StandInModelServer,
+    finish_response,
+    shutdown_server,
+    stop_loop,
+)
+from kiss.tests.server.test_autocommit_wire_toggle import _FakeCredentials
 
 # ``resource`` is imported inside the child-process body: a module-level
 # import fails collection on Windows before the skip mark applies.  Only
@@ -83,23 +87,19 @@ _CHILD_ENTRY = (
     "import _child_main; _child_main()"
 )
 
-# Released by the child once the failed answer has been delivered.
+# Set when the parent's agent loop has made its first model call;
+# the call is held until the child sets ``_PARENT_RELEASE``, once the
+# failed answer has been delivered.
+_MODEL_ENTERED = threading.Event()
 _PARENT_RELEASE = threading.Event()
 
 
-def _blocking_model_boundary(self_agent: Any, **kwargs: Any) -> str:
-    """Stand in for the LLM loop: block until released, then report success."""
-    _PARENT_RELEASE.wait(timeout=60)
-    self_agent.total_tokens_used = 5
-    self_agent.budget_used = 0.001
-    self_agent.total_steps = 1
-    raw = "success: true\nis_continue: false\nsummary: done\n"
-    printer = kwargs.get("printer") or getattr(self_agent, "printer", None)
-    if printer is not None:
-        printer.print(
-            raw, type="result", step_count=1, total_tokens=5, cost="$0.0010",
-        )
-    return raw
+def _hold_then_finish(request: dict[str, Any]) -> dict[str, Any]:
+    """Hold the agent loop's model call until released, then finish the task."""
+    if request.get("tools"):  # the agent loop's call, not a task classifier's
+        _MODEL_ENTERED.set()
+        _PARENT_RELEASE.wait(timeout=60)
+    return finish_response("done")
 
 
 async def _drain(reader: Any, received: list[dict[str, Any]]) -> None:
@@ -156,30 +156,52 @@ def _find(received: list[dict[str, Any]], etype: str, start: int = 0) -> Any:
 
 
 def _child_main() -> None:
-    """Run the scenario and print one ``RESULT <json>`` line for the parent."""
-    tmpdir = tempfile.mkdtemp(prefix="audit1013_ask_")
-    repo = str(Path(tmpdir) / "repo")
-    init_repo(repo)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir()
-    _persistence._KISS_DIR = kiss_dir
-    _persistence._DB_PATH = kiss_dir / "history.db"
-    user_config.CONFIG_DIR = kiss_dir
-    user_config.CONFIG_PATH = kiss_dir / "config.json"
-    cast(Any, SorcarAgent.__mro__[1]).run = _blocking_model_boundary
+    """Run the scenario and print one ``RESULT <json>`` line for the parent.
 
-    loop = asyncio.new_event_loop()
-    threading.Thread(target=loop.run_forever, daemon=True).start()
-    certfile, keyfile, _ca = make_test_tls(Path(tmpdir))
-    server = RemoteAccessServer(
-        local_endpoint_file=Path(tmpdir) / "sorcar-local.json",
-        certfile=str(certfile), keyfile=str(keyfile), work_dir=repo,
-    )
+    Each undo is registered as soon as what it undoes exists, and every
+    one runs even when an earlier one fails: the held model call is
+    released, the server shut down (its loop's other tasks, the viewer's
+    reader among them, settled with it), the loop stopped and closed, the
+    model endpoint stopped and the private home removed.  The bogus
+    credentials of ``_FakeCredentials`` die with this child process.
+    """
+    with contextlib.ExitStack() as undo:
+        home = IsolatedKissHome(prefix="audit1013_ask_")
+        undo.callback(home.cleanup)
+        _FakeCredentials()
+        model = StandInModelServer(_hold_then_finish)
+        undo.callback(model.stop)
+        loop = asyncio.new_event_loop()
+        undo.callback(loop.close)  # a no-op once ``stop_loop`` closed it
+        loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+        loop_thread.start()
+        undo.callback(stop_loop, loop, loop_thread)
+        certfile, keyfile, _ca = make_test_tls(home.tmpdir)
+        server = RemoteAccessServer(
+            local_endpoint_file=home.tmpdir / "sorcar-local.json",
+            certfile=str(certfile), keyfile=str(keyfile), work_dir=str(home.repo),
+        )
+        undo.callback(shutdown_server, server, loop)
+        undo.callback(_PARENT_RELEASE.set)
+        _run_on(loop, server.start_private_async())
+        reader, writer = _run_on(
+            loop, open_local_connection(server, limit=16 * 1024 * 1024),
+        )
+        received: list[dict[str, Any]] = []
+        asyncio.run_coroutine_threadsafe(_drain(reader, received), loop)
+        result = _run_scenario(loop, server, str(home.repo), model, writer, received)
+    print(_RESULT_PREFIX + json.dumps(result, default=str))
 
-    _run_on(loop, server.start_private_async())
-    reader, writer = _run_on(loop, open_local_connection(server, limit=16 * 1024 * 1024))
-    received: list[dict[str, Any]] = []
-    asyncio.run_coroutine_threadsafe(_drain(reader, received), loop)
+
+def _run_scenario(
+    loop: asyncio.AbstractEventLoop, server: RemoteAccessServer, repo: str,
+    model: StandInModelServer, writer: Any, received: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Run the parent task, type the ``/ask`` under exhaustion; return what was seen.
+
+    *writer* sends the viewer's commands and *received* collects what
+    the viewer is sent.
+    """
     _wait_for(
         lambda: server._printer._local_clients, "the viewer's registration",
     )
@@ -187,6 +209,8 @@ def _child_main() -> None:
     _run_on(loop, _send(writer, {
         "type": "run", "tabId": TAB_ID, "prompt": PARENT_MARKER,
         "workDir": repo, "useWorktree": False, "autoCommit": False,
+        "model": STANDIN_MODEL, "modelConfig": model.model_config,
+        "useWebTools": False,
     }))
     settings = _wait_for(
         lambda: next(
@@ -200,6 +224,7 @@ def _child_main() -> None:
         "the parent's persisted task id",
     )
     task_id = str(settings["settings"]["task_id"])
+    assert _MODEL_ENTERED.wait(30), "the parent's agent loop never called the model"
     _run_on(loop, _warm_executor(loop))
 
     import resource
@@ -235,16 +260,14 @@ def _child_main() -> None:
 
     _PARENT_RELEASE.set()
     _wait_for(lambda: _find(received, "result"), "the parent's result")
-    _run_on(loop, server.stop_async())
-    close_db()
-    print(_RESULT_PREFIX + json.dumps({
+    return {
         "task_id": task_id,
         "echo_index": received.index(echo) if echo else -1,
         "live_index": live_index,
         "live": live,
         "replayed": replay.get("events"),
         "stored": stored.get("events"),
-    }, default=str))
+    }
 
 
 def _check_answer(answer: dict[str, Any], task_id: str, live: bool) -> None:
@@ -268,6 +291,7 @@ def test_ask_reports_failed_answer_when_worker_thread_cannot_start() -> None:
         [sys.executable, "-c", _CHILD_ENTRY], capture_output=True, text=True,
         timeout=120, check=False,
     )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr[-3000:]}"
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith(_RESULT_PREFIX)]
     assert lines, f"child produced no result\nstdout={proc.stdout}\nstderr={proc.stderr}"
     result = json.loads(lines[-1][len(_RESULT_PREFIX):])

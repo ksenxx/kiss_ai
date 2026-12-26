@@ -12,5 +12,6 @@ from kiss.server import sorcar
 
 def test_no_password_refusal_names_the_product() -> None:
     text = sorcar._NO_PASSWORD_REFUSAL["text"]
-    assert f"on the computer running {PRODUCT_NAME} (or run install.sh there)" in text
-    assert ("KISS Sorcar" in text) == (PRODUCT_NAME == "KISS Sorcar")
+    phrase = f"on the computer running {PRODUCT_NAME} (or run install.sh there)"
+    assert phrase in text
+    assert "KISS Sorcar" not in text.replace(phrase, "")

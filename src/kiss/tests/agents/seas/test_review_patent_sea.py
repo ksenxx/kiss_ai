@@ -12,6 +12,7 @@ test runs the SEA against the scripted model server (``conftest.run_sea``).
 
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from kiss.agents.seas.review_patent import review_patent_sea
 from kiss.agents.seas.write_patent import write_patent_sea
 from kiss.tests.agents.seas.conftest import gate
 from kiss.tests.agents.seas.sea_contract import assert_appending_sea_run, assert_no_removed_getters
+from kiss.tests.agents.seas.test_review_paper_sea import POPPLER
 from kiss.tests.agents.seas.test_write_patent_sea import _CLEAN_DRAFT, _write
 from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
 
@@ -98,13 +100,27 @@ Rewrite everything.
 """
 
 
+def _assert_draft_claim_gates(tmp_path: Path, claims: str, report: str) -> None:
+    """The public claim *report* equals the gates a Markdown draft of *claims* gets.
+
+    The comparison covers the whole public claim report, offending words and line
+    references included.
+    """
+    draft = tmp_path / "draft.md"
+    draft.write_text("## CLAIMS\nWhat is claimed is:\n" + claims, encoding="utf-8")
+    expected = write_patent_sea.check_patent(str(draft))
+    shared = expected.split("claims preamble missing:", 1)[1]
+    shared = shared.split("claim terms absent from the description:", 1)[0].rstrip()
+    assert report.split("claims preamble missing:", 1)[1].rsplit("\nsummary:", 1)[0] == shared
+
+
 def test_check_patent_review_passes_the_good_review(tmp_path: Path) -> None:
     """A nine-part review with cited art, claim citations and all scores gets zero FAIL lines."""
     path = tmp_path / "review.txt"
     path.write_text(_GOOD_REVIEW, encoding="utf-8")
     report = review_patent_sea.check_patent_review(str(path))
-    assert "FAIL" not in report, report
-    assert report.endswith("summary: 0 gate(s) failed")
+    # The summary, not a raw "FAIL" substring: the header prints the file's path.
+    assert report.endswith("summary: 0 gate(s) failed"), report
     assert report.startswith(f"gates for {path}\nwords: ")
     assert gate(report, "headings missing") == "headings missing: 0 (limit 0) PASS"
     assert gate(report, "summary sentences") == "summary sentences: 4 (3 to 5) PASS"
@@ -121,7 +137,9 @@ def test_check_patent_review_passes_the_good_review(tmp_path: Path) -> None:
     )
     assert gate(report, "dimensions unscored").startswith("dimensions unscored: 0 (limit 0) PASS")
     assert gate(report, "non-ASCII lines").startswith("non-ASCII lines: 0 (list only) PASS")
-    assert review_patent_sea.check_patent_review(str(path), word_limit=100).count("FAIL") == 1
+    limited = review_patent_sea.check_patent_review(str(path), word_limit=100)
+    assert gate(limited, "words").split(";")[0].endswith(" (under 100) FAIL"), limited
+    assert limited.endswith("summary: 1 gate(s) failed"), limited
     # A line the report quotes may itself say FAIL: it is no failed gate.
     path.write_text(_GOOD_REVIEW + "A na\u00efve rerun printed FAIL; twice.\n", encoding="utf-8")
     report = review_patent_sea.check_patent_review(str(path))
@@ -197,7 +215,7 @@ def test_check_patent_review_flags_the_sloppy_review(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("tex_bin")
-@pytest.mark.skipif(not shutil.which("pdftotext"), reason="poppler is needed to read the PDF")
+@pytest.mark.skipif(not POPPLER, reason="poppler is needed to read the PDF")
 def test_read_patent_returns_pages_of_a_built_pdf_and_a_draft(tmp_path: Path) -> None:
     """A draft is one page as is; the built PDF comes back as ``=== page N ===`` blocks."""
     path = _write(tmp_path, _CLEAN_DRAFT, figures=2)
@@ -308,18 +326,8 @@ def test_check_patent_claims_text_uses_shared_gates(tmp_path: Path, heading: str
         encoding="utf-8",
     )
     report = review_patent_sea.check_patent_claims(str(path))
-    draft = tmp_path / "draft.md"
-    draft.write_text("## CLAIMS\nWhat is claimed is:\n" + claims, encoding="utf-8")
-    expected = write_patent_sea.check_patent(str(draft))
     assert "claims extracted: 3" in report
-    # Compare the entire public claim report, including offending words and line references.
-    shared = (
-        expected.split("claims preamble missing:", 1)[1]
-        .split("claim terms absent from the description:", 1)[0]
-        .rstrip()
-    )
-    actual = report.split("claims preamble missing:", 1)[1].rsplit("\nsummary:", 1)[0]
-    assert actual == shared
+    _assert_draft_claim_gates(tmp_path, claims, report)
     assert "claim 3 depends from claim 9" in report
     assert "claim 2:" in report and "for example" in report
     assert "substantially" in report and "substan-" not in report
@@ -378,21 +386,27 @@ def test_check_patent_claims_european_layout_and_lost_claims(tmp_path: Path) -> 
     path = tmp_path / "ep.txt"
     path.write_text(text, encoding="utf-8")
     report = review_patent_sea.check_patent_claims(str(path))
-    draft = tmp_path / "draft.md"
-    draft.write_text(
-        "## CLAIMS\nWhat is claimed is:\n"
+    assert "claims extracted: 2\n" in report
+    _assert_draft_claim_gates(
+        tmp_path,
         "1. A computer-implemented method comprising computing a sum of two numbers.\n"
         "2. The computer-implemented method of claim 1, wherein the sum is stored.\n",
-        encoding="utf-8",
+        report,
     )
-    expected = write_patent_sea.check_patent(str(draft))
-    shared = expected.split("claims preamble missing:", 1)[1]
-    shared = shared.split("claim terms absent from the description:", 1)[0].rstrip()
-    assert "claims extracted: 2\n" in report
-    assert report.split("claims preamble missing:", 1)[1].rsplit("\nsummary:", 1)[0] == shared
+    # A page break (form feed, as pdftotext prints it) before a ``Claims`` heading is a
+    # line start.
+    claims_page = text.replace("Having described the invention, what is claimed:", "Claims")
+    path.write_text("Description.\f" + claims_page, encoding="utf-8")
+    assert "claims extracted: 2\n" in review_patent_sea.check_patent_claims(str(path))
     # Without the line that ends the claims, the French ones are read as claims 1 and 3.
-    path.write_text(text.replace("Revendications\n", ""), encoding="utf-8")
+    # A long run of numbers that is no page furniture and a long unhyphenated word are
+    # read in linear time (they used to backtrack exponentially and quadratically).  Thirty
+    # digits took the old pattern about a minute: a regression fails the bound, not hangs.
+    noise = "1 " * 28 + "x\n" + "9" * 30 + "x\n" + "a" * 100_000 + "\n"
+    path.write_text(text.replace("Revendications\n", "") + noise, encoding="utf-8")
+    started = time.thread_time()  # CPU time: a busy runner's stalls are not charged
     lost = review_patent_sea.check_patent_claims(str(path)).splitlines()[1]
+    assert time.thread_time() - started < 5
     assert lost.startswith("claims extracted: 4, numbered [1, 2, 1, 3]: not 1 to 4 in order")
     assert "write the claims to a text file" in lost
 
@@ -464,7 +478,8 @@ def test_review_word_count_explains_whitespace_and_matches_wc(tmp_path: Path) ->
     )
     count = len(path.read_text().split())
     if shutil.which("wc"):
-        assert int(subprocess.check_output(["wc", "-w", str(path)]).split()[0]) == count
+        words = subprocess.check_output(["wc", "-w", str(path)], timeout=60).split()[0]
+        assert int(words) == count
     for limit, verdict in ((count + 1, "PASS"), (count, "FAIL"), (count - 1, "FAIL")):
         line = gate(review_patent_sea.check_patent_review(str(path), limit), "words")
         assert line == (

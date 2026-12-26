@@ -22,6 +22,11 @@
 // contentContextMenu.js's (`menuKeyNav`, `clampMenu`), so that file must
 // be loaded first.
 //
+// A menu comes by the stylesheet's fade (main.css surface-in) and
+// leaves by one: the menu itself is hidden and emptied the moment it
+// closes, and a copy of it that nothing can reach fades out where it
+// stood (leavePicture).
+//
 // An item with `submenu` (a list of items, which open no submenu of
 // their own) ends with a chevron and opens that list as a second menu
 // (#sidebar-context-submenu) beside it: under the mouse pointer, and on
@@ -47,6 +52,31 @@
   let submenu = null;
   let submenuOwner = null;
 
+  /**
+   * The menu element *el* is about to be hidden and emptied: leave its
+   * picture where it stands, a copy of it that fades out and is gone
+   * (KissPresence.remove of main.js, which loads after this file and
+   * is therefore looked up here; the helper closes the copy off from
+   * the pointer, the keyboard and a screen reader).  The copy has no
+   * id, so the page finds one menu, does not fade in as a menu does
+   * but sets out from the opacity the menu is seen at, and shows the
+   * rows a long menu was scrolled to.  A menu closed before anybody
+   * saw it (its entrance is still at nothing) and a page without the
+   * helper show no copy.
+   */
+  function leavePicture(el) {
+    if (!root.KissPresence) return;
+    const seen = root.getComputedStyle(el).opacity;
+    if (seen === '0') return;
+    const picture = el.cloneNode(true);
+    picture.removeAttribute('id');
+    picture.style.animation = 'none';
+    picture.style.opacity = seen;
+    el.after(picture);
+    picture.scrollTop = el.scrollTop;
+    root.KissPresence.remove(picture);
+  }
+
   function menuElement(doc, id) {
     let el = doc.getElementById(id);
     if (el) return el;
@@ -67,6 +97,7 @@
   function closeSubmenu(refocus) {
     if (!submenu) return;
     const owner = submenuOwner;
+    leavePicture(submenu);
     submenu.hidden = true;
     submenu.textContent = '';
     submenu = null;
@@ -81,6 +112,7 @@
     closeSubmenu(false);
     const el = menu;
     menu = null;
+    leavePicture(el);
     el.hidden = true;
     el.textContent = '';
     const cb = onClosed;

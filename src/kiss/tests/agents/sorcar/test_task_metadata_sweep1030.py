@@ -18,6 +18,10 @@
   after the batch's first ``UPDATE`` had opened the write transaction,
   so a live daemon sharing the database could not write during the
   scans of the rest of the batch.
+* A ``run_agent`` dispatch stored malformed (a time that is no number,
+  ``extras`` that is no mapping, JSON nested too deep to decode) raised
+  out of ``infer_subagent_seas`` and ended the backfill before the
+  other parents' SEAs and every chat summary.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ import sqlite3
 from contextlib import closing
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -160,6 +165,45 @@ def test_backfill_of_blob_task_texts_tags_infers_and_summarises(tmp_path: Path) 
     assert rows["c1"][0] == "draft_sea" and rows["c2"][0] == ""
     assert "paper" in rows["p1"][1].split(",")
     assert summary == (summarize_chat(["write the paper on routing"]),)
+
+
+_SET_EVENT = "UPDATE events SET event_json = ? WHERE task_id = 'p1'"
+
+
+@pytest.mark.parametrize("damage", [
+    ("UPDATE task_history SET timestamp = 'oops' WHERE id = 'c1'",),
+    ("UPDATE events SET timestamp = 'oops' WHERE task_id = 'p1'",),
+    (_SET_EVENT, ('{"type": "tool_call", "name": "run_agent", "extras": "draft it"}',)),
+    (_SET_EVENT, ('{"name": "run_agent", "x": ' + "[" * 100_000 + "]" * 100_000 + "}",)),
+    # An escaped lone surrogate: JSON reads it, SQLite cannot store it.
+    (_SET_EVENT, (json.dumps({"type": "tool_call", "name": "run_agent", "extras": {
+        "agent": "/x/bad\ud800.py", "task": "draft section 2"}}),)),
+    # No error before the fix either: the rest of what the same lines pass over.
+    (_SET_EVENT, ('["run_agent"]',)),
+    (_SET_EVENT, ('{"name": "run_agent"',)),
+])
+def test_backfill_passes_over_a_dispatch_it_cannot_read(
+    tmp_path: Path, damage: tuple[Any, ...]
+) -> None:
+    """A dispatch or child stored malformed names no SEA and ends no other row's backfill."""
+    dispatch = {
+        "type": "tool_call",
+        "name": "run_agent",
+        "extras": {"agent": "/x/draft_sea.py", "task": "draft section 2"},
+    }
+    with closing(_new_db(tmp_path / "history.db")) as conn:
+        for n in "12":
+            _insert_task(conn, f"p{n}", 100.0, "write the paper on routing", f"chat{n}")
+            _insert_task(conn, f"c{n}", 101.0, "draft section 2", f"chat{n}", f"p{n}")
+            _insert_event(conn, f"p{n}", 0, dispatch)
+        conn.execute(*damage)
+        conn.commit()
+
+        counts = backfill_task_metadata(conn)
+
+        seas = dict(conn.execute("SELECT id, sea FROM task_history WHERE parent_task_id != ''"))
+    assert seas == {"c1": "", "c2": "draft_sea"}
+    assert counts == {"tags": 4, "sea": 1, "chats": 2}
 
 
 def _probe_other_writer(other: sqlite3.Connection, seen: list[str], statement: str) -> None:

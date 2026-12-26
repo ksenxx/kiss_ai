@@ -37,11 +37,9 @@ class TestKISSAgentErrors(TestCase):
 
 
 class TestOpenAICompatibleModelEmbedding:
-    def test_get_embedding_failure(self) -> None:
-        from kiss.core.kiss_error import KISSError
-
+    def test_get_embedding_failure(self, refusing_port: int) -> None:
         m = OpenAICompatibleModel(
-            "fake-model", base_url="http://localhost:1", api_key="test"
+            "fake-model", base_url=f"http://127.0.0.1:{refusing_port}", api_key="test"
         )
         m.initialize("test")
         with pytest.raises(KISSError, match="Embedding generation failed"):

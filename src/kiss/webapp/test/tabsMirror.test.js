@@ -27,8 +27,10 @@ const {
 const {trackWindow, runTests} = require('./workdir_helpers');
 const {activeTabId} = require('./subagent_tab_helpers');
 const {
-  paste,
+  pastePng,
+  chipNames,
   settle,
+  watchNextRead,
   chipPending,
   typeAndEnter,
 } = require('./attachment_helpers');
@@ -519,6 +521,20 @@ function testFirstSnapshotCarriesTheLiveBootDraft() {
   });
   assert.strictEqual(inp.value, '', 'a deleted draft stays deleted');
 
+  // The restored, unedited draft outlives an empty registry: the
+  // placeholder keeps it, and the chat opened elsewhere later takes it.
+  const late = makePage(persisted);
+  inp = late.win.document.getElementById('task-input');
+  send(late.win, {type: 'tabs_state', tabs: []});
+  send(late.win, {
+    type: 'tabs_state',
+    tabs: [snapshotEntry('t9', 'other chat', 'chat-9')],
+  });
+  assert.strictEqual(inp.value, 'old persisted words');
+  assert.deepStrictEqual(plain(persistedDrafts(late.win, late.getState)), {
+    t9: 'old persisted words',
+  });
+
   // An UNEDITED boot draft of a tab that is gone does not displace the
   // draft the surviving tab persisted for itself.
   const gone = makePage({chatId: 't1', inputDrafts: {t1: 'd1', t2: 'd2'}});
@@ -639,20 +655,6 @@ function testReloadBeforeTheFirstSnapshotKeepsEveryDraft() {
   }
 }
 
-/** Paste a small PNG named *name* into the composer. */
-function pastePng(win, name) {
-  const bytes = new Uint8Array([137, 80, 78, 71]);
-  paste(win, new win.File([bytes], name, {type: 'image/png'}));
-}
-
-/** The names on the composer's attachment chips. */
-function chipNames(win) {
-  return Array.from(
-    win.document.querySelectorAll('#file-chips .file-chip'),
-    c => c.textContent.replace(/\u00d7$/, '').trim(),
-  );
-}
-
 async function testFirstSnapshotCarriesTheBootDraftsFiles() {
   // The boot draft is its text and the files attached to it.  The
   // snapshot that retired the placeholder took the text along and left
@@ -715,12 +717,15 @@ async function testFirstSnapshotCarriesTheBootDraftsFiles() {
     const inp = page.win.document.getElementById('task-input');
     pastePng(page.win, 'ready.png');
     await settle(() => !chipPending(page.win, 'ready.png'));
+    const lateRead = watchNextRead(page.win);
     pastePng(page.win, 'late.png');
     if (edit !== null) typeInto(page.win, inp, edit);
     send(page.win, {type: 'tabs_state', tabs: [snapshotEntry(tabId, 'chat')]});
-    // A file left behind has no chip to wait on: the wait is the
-    // grace period alone, and its file is in no prompt read or unread.
-    await settle(() => !names.length || !chipPending(page.win, 'late.png'));
+    // A file left behind has no chip to wait on: the wait is its read,
+    // and its file is in no prompt read or unread.
+    await settle(
+      () => lateRead() && (!names.length || !chipPending(page.win, 'late.png')),
+    );
     assert.deepStrictEqual([inp.value, chipNames(page.win)], [text, names]);
     typeAndEnter(page.win, text);
     await settle(() => msgsOf(page.posted, 'submit').length > 0);

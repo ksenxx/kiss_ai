@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Iterator
+from functools import partial
 
 import pytest
 
@@ -22,7 +23,10 @@ from kiss.agents.third_party_agents.wecom.wecom_sea import (
     WeComAgent,
     WeComChannelBackend,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
+from kiss.tests.agents.third_party_agents.muse_test_utils import (
+    held_at_config_lock,
+    tools_by_name,
+)
 from kiss.tests.agents.third_party_agents.recording_http import (
     JsonWebhookServer,
     RecordingHandler,
@@ -76,6 +80,33 @@ def test_authenticate_persists_and_clear_removes() -> None:
     assert not path.exists()
     assert agent._is_authenticated() is False
     assert {t.__name__ for t in agent._get_tools()} == _AUTH_TRIO | {"use_my_chrome"}
+
+
+def test_sign_in_and_clear_wait_for_a_sign_in_change() -> None:
+    """A sign-in or clear changes file and backend only together, under ``sign_in_change``.
+
+    With the lock held by another step, neither tool touches the file or
+    the live backend; once it is released each lands file and backend as
+    one step, so a clear can never fall between a sign-in's publish and
+    its save.
+    """
+    agent = WeComAgent()
+    tools = tools_by_name(agent)
+    path = wecom_mod._config.path
+    lock = wecom_mod._config.account_path("sign_in")
+
+    sign_in = partial(tools["authenticate_wecom"], "https://x?key=1")
+    with held_at_config_lock(lock, sign_in) as signed_in:
+        assert not path.exists() and agent._backend._webhook_url == ""
+        assert not signed_in.done()
+    assert json.loads(signed_in.result(timeout=10))["ok"] is True
+    assert path.exists() and agent._backend._webhook_url == "https://x?key=1"
+
+    with held_at_config_lock(lock, tools["clear_wecom_auth"]) as cleared:
+        assert path.exists() and agent._backend._webhook_url == "https://x?key=1"
+        assert not cleared.done()
+    assert "cleared" in cleared.result(timeout=10).lower()
+    assert not path.exists() and agent._backend._webhook_url == ""
 
 
 def test_authenticate_rejects_empty_url() -> None:

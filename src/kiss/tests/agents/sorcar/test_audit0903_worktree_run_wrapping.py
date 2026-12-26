@@ -187,6 +187,7 @@ class TestDaemonReportsTheFailureAsHtml(LocalDaemonTestCase):
                         return frames
         finally:
             writer.close()
+            await asyncio.wait_for(writer.wait_closed(), timeout=10)
 
     def test_the_failure_is_stored_and_broadcast_as_html(self) -> None:
         """The row, the tab's ``result`` event and the transcript hold one HTML summary.

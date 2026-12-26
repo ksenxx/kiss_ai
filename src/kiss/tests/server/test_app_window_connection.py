@@ -52,6 +52,7 @@ import platform
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,7 @@ import unittest
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
@@ -83,8 +85,10 @@ from kiss.tests.server.conftest import (
     find_free_port,
     no_verify_ssl,
     redirect_persistence,
+    restore_config_attr,
     restore_persistence,
 )
+from kiss.tests.server.parallel_agent_harness import restore_env
 
 # The macOS quit of a windowless browser, stood in for with what Linux has as well:
 # a shebang script ``ps`` lists under the bundle's path, quit with SIGTERM.
@@ -95,14 +99,19 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
     """``/api/app-window`` follows the popup's WebSocket connections."""
 
     async def asyncSetUp(self) -> None:
+        # Each override is undone by a cleanup registered as it is made:
+        # unittest runs the cleanups when this setup fails part way, too.
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-app-window-")
-        self.saved = redirect_persistence(self.tmpdir)
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        for name in ("CONFIG_DIR", "CONFIG_PATH"):
+            self.addCleanup(restore_config_attr, name, vars(vc).get(name))
         vc.CONFIG_DIR = Path(self.tmpdir) / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
-        self._orig_home = os.environ.get("HOME")
+        self.addCleanup(restore_env, "HOME", os.environ.get("HOME"))
         os.environ["HOME"] = self.tmpdir
+        # After the daemon stopped, so its last connections' events are counted.
+        self.addCleanup(setattr, standalone_app, "_app_windows", 0)
 
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
@@ -117,36 +126,21 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-        self._sockets: list[ClientConnection] = []
-
-    async def asyncTearDown(self) -> None:
-        for ws in self._sockets:
-            await ws.close()
-        await self.server.stop_async()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        if self._orig_home is None:
-            del os.environ["HOME"]
-        else:
-            os.environ["HOME"] = self._orig_home
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect(self, query: str = "", path: str = "/ws") -> ClientConnection:
-        """Open and authenticate a WebSocket connection to *path* + *query*."""
+        """Open and authenticate a WebSocket connection to *path* + *query*.
+
+        The connection is closed at the test's end (before the daemon
+        stops), whatever the test did with it.
+        """
         ws = await connect(f"wss://127.0.0.1:{self.port}{path}{query}", ssl=self.ctx)
-        self._sockets.append(ws)
+        self.addAsyncCleanup(ws.close)
         await ws.send(json.dumps({"type": "auth", "password": ""}))
         resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
         self.assertEqual(resp["type"], "auth_ok")
         return ws
-
-    async def _close(self, ws: ClientConnection) -> None:
-        """Close *ws* and give the daemon a moment to notice."""
-        await ws.close()
-        self._sockets.remove(ws)
-        await asyncio.sleep(0.3)
 
     async def _open(self) -> bool | None:
         """What kiss-app learns: :func:`standalone_app.ask_app_window_open` on the daemon.
@@ -164,19 +158,22 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
         other = await self._connect()
         self.assertIs(await self._open(), False, "an ordinary client is not the popup")
         popup = await self._connect("?appWindow=1")
+        await self._popups(1)
         self.assertIs(await self._open(), True)
         # A reconnect whose new connection opens before the old closes.
         popup2 = await self._connect("?appWindow=1")
-        await self._close(popup)
+        await self._popups(2)
+        await popup.close()
+        await self._popups(1)
         self.assertIs(await self._open(), True, "the popup is still connected")
-        await self._close(popup2)
+        await popup2.close()
+        await self._popups(0)
         self.assertIs(await self._open(), False)
-        await self._close(other)
+        await other.close()
         self.assertIs(await self._open(), False)
 
     async def _popups(self, count: int) -> None:
         """Wait, at most ten seconds, for the daemon to count *count* popup connections."""
-        self.addCleanup(setattr, standalone_app, "_app_windows", 0)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 10
         while standalone_app._app_windows != count and loop.time() < deadline:
@@ -252,10 +249,15 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
         self.assertIsNone(browser.poll(), "a dropped connection quits nothing")
         self.assertIs(await self._open(), False)
         popup = await self._popup()
+        # The daemon arms its timer once it has the close, after this moment;
+        # the stand-in stamps when the SIGTERM reached it, however late this
+        # test sees it gone.
+        closing = time.monotonic()
         await popup.close(code=standalone_app.APP_WINDOW_GONE_CLOSE_CODE)
-        await asyncio.sleep(grace - 0.5)
-        self.assertIsNone(browser.poll(), "the page that went away got no grace period")
-        self.assertEqual(await self._quit(browser, 5), -signal.SIGTERM)
+        self.assertEqual(await self._quit(browser, grace + 10), -signal.SIGTERM)
+        self.assertGreaterEqual(
+            _quit_stamp(browser) - closing, grace, "the page that went away got no grace period",
+        )
 
     @unittest.skipUnless(platform.system() == "Darwin", "the daemon quits the browser on macOS")
     async def test_a_closed_window_quits_the_browser_however_its_connection_ended(self) -> None:
@@ -320,10 +322,15 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
         popup = await self._popup(query="&bounds=200,100,800,600")
         await self._found(browser.pid, 12, 13, 14)
         listing.write_text(json.dumps({"11": minimized["11"]}))
-        closed = time.monotonic()
+        aborted = time.monotonic()
         popup.transport.abort()
-        self.assertEqual(await self._quit(browser, grace), -signal.SIGTERM)
-        self.assertLess(time.monotonic() - closed, grace)
+        # A broken connection has no grace-period quit (that is for a page
+        # gone), and the sweeps need strikes many check intervals apart: a
+        # SIGTERM within the grace period is the closed window's.
+        self.assertEqual(await self._quit(browser, grace + 5), -signal.SIGTERM)
+        self.assertLess(
+            _quit_stamp(browser) - aborted, grace, "the closed window was not seen closed",
+        )
 
     @unittest.skipUnless(platform.system() == "Darwin", "the daemon quits the browser on macOS")
     async def test_a_browser_started_since_the_popup_connected_is_not_quit_for_its_close(
@@ -430,7 +437,6 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
         its window for not found until it has looked it up.
         """
         popup = await self._connect("?appWindow=1" + query, path)
-        self._sockets.remove(popup)
         await self._popups(count)
         return popup
 
@@ -463,14 +469,45 @@ class TestAppWindowConnection(IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         return browser.returncode
 
-    async def test_a_daemon_that_does_not_answer_gives_no_verdict(self) -> None:
-        """kiss-app gets None (not False) from a URL that serves no JSON state."""
-        self.assertIsNone(standalone_app.ask_app_window_open("http://127.0.0.1:9/", timeout=1))
-        self.assertIsNone(
-            standalone_app.ask_app_window_open(f"https://127.0.0.1:{self.port}/nothing/", timeout=5)
-            if False
-            else standalone_app.ask_app_window_open(f"http://127.0.0.1:{self.port}/", timeout=5)
-        )
+
+class _NotTheStateHandler(BaseHTTPRequestHandler):
+    """Answer every GET with a 200 whose body is not the app-window state."""
+
+    timeout = 10
+
+    def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
+        """Send a plain-text body."""
+        body = b"no state here"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        """Silence the default per-request stderr logging."""
+
+
+def test_a_peer_that_does_not_answer_gives_no_verdict() -> None:
+    """kiss-app gets None (not False) from a peer that answers nothing, or no JSON state."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as silent:
+        # Listening, never accepting: the connect completes, no answer comes.
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}/"
+        started = time.monotonic()
+        assert standalone_app.ask_app_window_open(url, timeout=1) is None
+        assert time.monotonic() - started < 30, "the probe's deadline did not hold"
+    with ThreadingHTTPServer(("127.0.0.1", 0), _NotTheStateHandler) as peer:
+        peer.socket.settimeout(0.5)
+        thread = threading.Thread(target=peer.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{peer.server_port}/"
+            assert standalone_app.ask_app_window_open(url, timeout=5) is None
+        finally:
+            peer.shutdown()
+            thread.join(timeout=5)
 
 
 def _json_answer(request: urllib.request.Request) -> tuple[int, Any]:
@@ -502,10 +539,45 @@ def _app_browser_command(exe: Path | str) -> str:
     return f"{exe} --user-data-dir={profile} --profile-directory=app"
 
 
+# The stand-in browser: it sleeps, and on SIGTERM writes ``time.monotonic()``
+# (one clock for every process of the machine) to the file $KISS_QUIT_STAMP
+# names, then dies of the signal.
+_STANDIN_BROWSER = """
+import os, signal, time
+def stamp_and_die(number, frame):
+    with open(os.environ["KISS_QUIT_STAMP"], "w") as stamp:
+        stamp.write(repr(time.monotonic()))
+    signal.signal(number, signal.SIG_DFL)
+    os.kill(os.getpid(), number)
+signal.signal(signal.SIGTERM, stamp_and_die)
+time.sleep(300)
+"""
+
+
 def _write_standin_browser(exe: Path) -> None:
-    """Write a script to *exe* that sleeps under the command line of the app's browser."""
-    exe.write_text(f'#!/bin/bash\nexec -a "{_app_browser_command("$0")}" sleep 300\n')
+    """Write a script to *exe* that runs under the command line of the app's browser.
+
+    It is this test's Python reading :data:`_STANDIN_BROWSER` from its
+    stdin, so ``ps`` lists the browser's command line and nothing
+    after it; ``PYTHONHOME`` finds the standard library, which the
+    browser's argv[0] does not lead to.  It stamps ``<exe>.quit``
+    (:func:`_quit_stamp`).
+    """
+    Path(f"{exe}.py").write_text(_STANDIN_BROWSER)
+    exe.write_text(
+        "#!/bin/bash\n"
+        f'export PYTHONHOME={shlex.quote(sys.base_prefix)} KISS_QUIT_STAMP="$0.quit"\n'
+        f'exec -a "{_app_browser_command("$0")}" {shlex.quote(os.path.realpath(sys.executable))}'
+        ' < "$0.py"\n'
+    )
     exe.chmod(0o755)
+
+
+def _quit_stamp(browser: subprocess.Popen[bytes]) -> float:
+    """Return the ``time.monotonic()`` at which the stand-in *browser* got its SIGTERM."""
+    args = browser.args
+    assert isinstance(args, list), args  # started as ``[exe]``
+    return float(Path(f"{args[0]}.quit").read_text())
 
 
 def _hold_profile(pid: int) -> Path:

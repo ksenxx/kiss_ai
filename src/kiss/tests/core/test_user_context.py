@@ -20,17 +20,22 @@ import asyncio
 import contextvars
 import dataclasses
 import json
+import logging
 import subprocess
 import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
+import httpx2
+import openai
 import pytest
+from google.genai import errors as gemini_errors
 
 from kiss.core import user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home, machine_home
+from kiss.core.kiss_error import KISSError
 from kiss.core.user_context import UserContext
 
 
@@ -251,3 +256,68 @@ def test_two_guests_at_once_see_their_own_stores(machine: Path, tmp_path: Path) 
     assert results == {ctx.user: ctx.store for ctx in guests}
     assert asyncio.run(serve(guests)) == [ctx.store for ctx in guests]
     assert seen() == (None, machine, machine)
+
+
+def test_the_log_says_what_kind_of_error_a_guests_work_met(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failure is logged with its text and traceback for the owner, by its kind for a guest."""
+    log = logging.getLogger("kiss.tests.user_context")
+    kind = "<ValueError of a guest's task>"
+    here = test_the_log_says_what_kind_of_error_a_guests_work_met.__name__
+    for ctx, told, tail in (
+        (None, "the words of the task", ""),
+        (guest(tmp_path, "alice"), kind, f": {kind}"),
+    ):
+        caplog.clear()
+        with user_context.use(ctx):
+            try:
+                raise ValueError("the words of the task")
+            except ValueError as error:
+                assert user_context.log_error(error) == told
+                # A field of a provider's answer: itself for the owner, its type for a guest.
+                value = user_context.log_value(None)
+                assert value == (None if ctx is None else "<NoneType of a guest's task>")
+                user_context.log_failure(log, "%s request failed", "model-x")
+                user_context.log_failure(
+                    log, "%(model)s request failed", {"model": "model-y"}, level=logging.ERROR
+                )
+        # Each line is the caller's, at the level it asked for.
+        lines = [(line.levelno, line.getMessage(), line.funcName) for line in caplog.records]
+        assert lines == [
+            (logging.WARNING, f"model-x request failed{tail}", here),
+            (logging.ERROR, f"model-y request failed{tail}", here),
+        ]
+        assert ("ValueError: the words of the task" in caplog.text) == (ctx is None)
+        assert ("Traceback (most recent call last)" in caplog.text) == (ctx is None)
+
+
+NOT_SHOWN = (
+    " on a key or an endpoint that the owner of this machine shared with you; the provider's "
+    "message is about the owner's account and is not shown"
+)
+"""How what a guest reads of an error on the owner's credentials goes on after its kind."""
+
+
+def test_a_guest_reads_the_kind_of_a_model_error_on_credentials_not_known_to_be_theirs(
+    tmp_path: Path,
+) -> None:
+    """The owner reads what a provider wrote, as the caller words it.  A guest whose call is
+    not known to be on credentials of their own reads the kind of the error and its HTTP
+    status: ``status_code`` to the SDKs of OpenAI and Anthropic, ``code`` to Gemini's.  So
+    it is with an error of the model's adapter that is marked as quoting the provider; any
+    other error of the adapter is in the daemon's words, and the guest's to read."""
+    answer = httpx2.Response(429, request=httpx2.Request("POST", "https://api.openai.com/v1"))
+    limited = openai.RateLimitError("org-owner is over its limit", response=answer, body=None)
+    suspended = gemini_errors.ClientError(403, {"error": {"message": "AIza-owner is suspended"}})
+    cut = KISSError("stream ended with response.failed: org-owner")
+    assert user_context.quoting_provider(cut) is cut
+    kinds = ("RateLimitError (HTTP 429)", "ClientError (HTTP 403)", "KISSError")
+    for error, kind in zip((limited, suspended, cut), kinds):
+        assert user_context.model_error(error, None) == str(error)
+        assert user_context.model_error(error, None, "as worded") == "as worded"
+        with user_context.use(guest(tmp_path, "alice")):
+            assert user_context.model_error(error, None, "as worded") == kind + NOT_SHOWN
+    refusal = KISSError("No API key for OpenAI: add one of your own in Settings.")
+    with user_context.use(guest(tmp_path, "alice")):
+        assert user_context.model_error(refusal, None) == str(refusal)

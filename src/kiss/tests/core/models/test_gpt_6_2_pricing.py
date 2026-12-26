@@ -16,8 +16,7 @@ promotional three.
 Every expected figure is a cell of
 https://developers.openai.com/api/docs/pricing as fetched on 2026-11-18
 (Standard, Fast and "Ultrafast promotion" tables).  The models are priced
-through the catalog's own entry once ``update_models.py`` has added it,
-and until then through an entry as the updater writes one.
+through the catalog's own entries.
 """
 
 from __future__ import annotations
@@ -26,7 +25,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from kiss.core.models import model_info
 from kiss.core.models.model_info import (
     MODEL_INFO,
     _long_context_uplift,
@@ -50,31 +48,9 @@ _KINDS = ("in", "out", "cr", "cw", "cw12h")
 _BEFORE_END = _OPENAI_ULTRAFAST_PROMO_END - timedelta(seconds=1)
 
 
-@pytest.fixture(autouse=True)
-def gpt_6_2(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make both models known: the catalog's entry, else one as the updater adds it.
-
-    ``update_models.py --dry-run`` of 2026-11-18 lists the entries to add as
-    ``gpt-6.2-astra (ctx=500000 $8.0/40.0) [openai]`` and ``gpt-6.2-sol
-    (ctx=500000 $2.0/10.0) [openai]``: no cache price, no ``prompt_tiers``.
-    """
-    for name, (short, _long) in _PAGE.items():
-        if name in MODEL_INFO:
-            continue
-        info = model_info._build_model_info_entry(
-            {
-                "context_length": 500_000,
-                "input_price_per_1M": short[0],
-                "output_price_per_1M": short[1],
-                "fc": True,
-                "emb": False,
-                "gen": True,
-                "thinking": "high",
-                "use_responses_api": True,
-            }
-        )
-        model_info._normalize_entry(name, info)
-        monkeypatch.setitem(MODEL_INFO, name, info)
+def _ultrafast_factors(started: datetime) -> set[float]:
+    """The Ultrafast factors of gpt-6.2-astra a call billed between *started* and now used."""
+    return {_openai_ultrafast_multiplier("gpt-6.2-astra", t) for t in (started, datetime.now(UTC))}
 
 
 def _rate(name: str, kind: str, prompt: int) -> float:
@@ -99,6 +75,7 @@ def _rate(name: str, kind: str, prompt: int) -> float:
 class TestStandardRatesMatchThePricingPage:
     @pytest.mark.parametrize("name", sorted(_PAGE))
     def test_short_context(self, name: str) -> None:
+        assert name in MODEL_INFO, f"{name} is missing from the shipped catalog"
         for kind, want in zip(_KINDS, _PAGE[name][0], strict=True):
             assert _rate(name, kind, 100_000) == pytest.approx(want), (name, kind)
 
@@ -227,14 +204,18 @@ class TestUltrafastPromotion:
         standard = (1_000 * 8.0 + 100 * 40.0) / 1e6
         assert _run_agent(None, "gpt-6.2-astra").budget_used == pytest.approx(standard)
         assert _run_agent("fast", "gpt-6.2-astra").budget_used == pytest.approx(2 * standard)
-        factor = _openai_ultrafast_multiplier("gpt-6.2-astra")
-        assert factor == (3.0 if datetime.now(UTC) < _OPENAI_ULTRAFAST_PROMO_END else 6.0)
+        # Each live-clock call may bill on either side of the promotion's end.
+        started = datetime.now(UTC)
         agent = _run_agent("ultrafast", "gpt-6.2-astra")
-        assert agent.budget_used == pytest.approx(factor * standard)
+        factors = _ultrafast_factors(started)
+        assert factors <= {3.0, 6.0}
+        assert any(agent.budget_used == pytest.approx(f * standard) for f in factors), factors
         model = OpenAICompatibleModel(
             "gpt-6.2-sol-xhigh", base_url="http://127.0.0.1:9", api_key="k"
         )
-        assert model.cost_multiplier_for_response({"service_tier": "ultrafast"}) == factor
+        started = datetime.now(UTC)
+        billed = model.cost_multiplier_for_response({"service_tier": "ultrafast"})
+        assert billed in _ultrafast_factors(started)
         # The page of 2026-11-18 has no Flex row for GPT-6.2 (its Batch row is half of
         # Standard): a response that reports ``flex`` bills the tier's general half rate.
         assert model.cost_multiplier_for_response({"service_tier": "flex"}) == 0.5

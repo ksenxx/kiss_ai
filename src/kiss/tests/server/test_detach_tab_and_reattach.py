@@ -42,154 +42,136 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    redirect_persistence,
+    restore_persistence,
+)
 
 
-def _make_server() -> tuple[AgentServer, list[dict]]:
-    """Create a AgentServer whose broadcasts go into an in-memory list."""
-    server = AgentServer()
-    events: list[dict] = []
-    lock = threading.Lock()
-
-    real_broadcast = JsonPrinter.broadcast
-
-    def capture(event: dict) -> None:
-        if "tabId" in event:
-            with lock:
-                events.append(event)
-            return
-        ev = server.printer._inject_task_id(event)
-        with server.printer._lock:
-            server.printer._record_event(ev)
-        for tab_id in server.printer._fanout_targets(ev.get("taskId")):
-            with lock:
-                events.append({**ev, "tabId": tab_id})
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    _ = real_broadcast
-    return server, events
+def _make_server() -> tuple[AgentServer, list[dict[str, Any]]]:
+    """Create an AgentServer whose events (one copy per subscribed tab) go to a list."""
+    printer = MemoryPrinter()
+    return AgentServer(printer=printer), printer.emitted
 
 
-def _start_fake_running_task(
-    server: AgentServer, tab_id: str, chat_id: str,
-    task_id: str | None = None,
-) -> tuple[threading.Event, threading.Event, threading.Thread]:
-    """Install a fake task thread on ``tab_id`` that emits one event,
-    then blocks on ``release_event`` until the test releases it.
+class _HeldRun:
+    """A fake task run on a tab: it emits "pre", holds until released, emits "post", ends.
 
-    The thread sets ``self.printer._thread_local.task_id`` to the
-    string form of the task_id exactly like the real ``_run_task``
-    does, so subsequent ``broadcast()`` calls pick up the task id
-    from thread-local storage and fan out to every subscribed tab.
-
-    Returns:
-        ``(started_event, release_event, thread)``
+    Its thread sets the printer's thread-local task id as the real
+    ``_run_task`` does, so its broadcasts fan out to every tab
+    subscribed to the task.  Used as a context manager: leaving the
+    block releases the run and joins it, so no run outlives its test.
+    A run never released within 10 s fails (in :attr:`errors`) and
+    stays active; one that was stopped meanwhile is noted in
+    :attr:`stopped`.
     """
-    task_key = str(task_id) if task_id is not None else tab_id
-    state = AgentState(
-        task_key,
-        agent=ChatSorcarAgent("Sorcar"),
-        chat_id=chat_id,
-        tab_id=tab_id,
-        server_owned=True,
-        stop_event=threading.Event(),
-        is_task_active=True,
-    )
-    assert state.agent is not None
-    state.agent._chat_id = chat_id
-    agent_state.register(state)
 
-    started_event = threading.Event()
-    release_event = threading.Event()
-    pre_release_emitted = threading.Event()
-    post_release_emitted = threading.Event()
+    def __init__(
+        self, server: AgentServer, tab_id: str, chat_id: str, task_id: str = "",
+    ) -> None:
+        self.task_key = task_id or tab_id
+        self.stop_event = threading.Event()
+        self.state = AgentState(
+            self.task_key,
+            agent=ChatSorcarAgent("Sorcar"),
+            chat_id=chat_id,
+            tab_id=tab_id,
+            server_owned=True,
+            stop_event=self.stop_event,
+            is_task_active=True,
+        )
+        assert self.state.agent is not None
+        self.state.agent._chat_id = chat_id
+        self.server = server
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.errors: list[BaseException] = []
+        self.stopped = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
 
-    server.printer.subscribe_tab(task_key, tab_id)
+    def __enter__(self) -> _HeldRun:
+        agent_state.register(self.state)
+        self.server.printer.subscribe_tab(self.task_key, self.state.tab_id)
+        self.state.task_thread = self.thread
+        self.thread.start()
+        try:
+            assert self.started.wait(5), "the run never emitted its first event"
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
 
-    def fake_run() -> None:
-        server.printer._thread_local.task_id = task_key
-        server.printer.broadcast({"type": "text_delta", "text": "pre"})
-        pre_release_emitted.set()
-        started_event.set()
-        release_event.wait(timeout=10)
-        server.printer.broadcast({"type": "text_delta", "text": "post"})
-        post_release_emitted.set()
-        with server._state_lock:
-            state.is_task_active = False
-            state.task_thread = None
+    def __exit__(self, *exc: object) -> None:
+        self.release.set()
+        self.thread.join(timeout=5)
+        assert not self.thread.is_alive(), "the run did not end once released"
 
-    thread = threading.Thread(target=fake_run, daemon=True)
-    state.task_thread = thread
-    thread.start()
-    started_event.wait(timeout=5)
-    setattr(server, "_pre_emitted", pre_release_emitted)
-    setattr(server, "_post_emitted", post_release_emitted)
-    return started_event, release_event, thread
+    def _run(self) -> None:
+        printer = self.server.printer
+        printer._thread_local.task_id = self.task_key
+        try:
+            printer.broadcast({"type": "text_delta", "text": "pre"})
+            self.started.set()
+            if not self.release.wait(timeout=10):
+                raise TimeoutError("the run was never released")
+            self.stopped = self.stop_event.is_set()
+            printer.broadcast({"type": "text_delta", "text": "post"})
+            with self.server._state_lock:
+                self.state.is_task_active = False
+                self.state.task_thread = None
+        except BaseException as e:  # noqa: BLE001 — reported by the test
+            self.errors.append(e)
+
+    def assert_finished_unstopped(self) -> None:
+        """Assert the run ended on its own after its release, never signalled to stop."""
+        assert not self.thread.is_alive(), "the run did not end once released"
+        assert self.errors == []
+        assert not self.stopped, "the run was signalled to stop"
+        assert not self.state.is_task_active
 
 
-class TestCloseTabDoesNotStopRunningTask:
+class _HistoryTest:
+    def setup_method(self) -> None:
+        self.tmpdir = tempfile.mkdtemp()
+        self.saved = redirect_persistence(self.tmpdir)
+
+    def teardown_method(self) -> None:
+        clear_agent_states()
+        restore_persistence(self.saved)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+
+class TestCloseTabDoesNotStopRunningTask(_HistoryTest):
     """``closeTab`` must NOT kill a running agent task."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_close_tab_keeps_thread_alive_and_finishes_task(self) -> None:
-        server, _events = _make_server()
-        chat_id = "chat-running-1"
+        server, events = _make_server()
         tab_id_a = "tab-A"
-        started, release, thread = _start_fake_running_task(
-            server, tab_id_a, chat_id,
-        )
-        assert started.is_set()
-        assert thread.is_alive()
+        with _HeldRun(server, tab_id_a, "chat-running-1") as run:
+            server._handle_command({"type": "closeTab", "tabId": tab_id_a})
 
-        server._handle_command({"type": "closeTab", "tabId": tab_id_a})
-
-        assert agent_state.find_by_tab(tab_id_a) is not None
-        assert thread.is_alive(), (
-            "Agent thread must continue to run after closeTab"
-        )
-
-        release.set()
-        thread.join(timeout=5)
-        assert not thread.is_alive(), (
-            "Task thread must complete on its own; closeTab must not "
-            "have signalled stop."
-        )
-        post_emitted: threading.Event = getattr(server, "_post_emitted")
-        assert post_emitted.is_set(), (
-            "Post-release broadcast was not emitted — the task did "
-            "not finish."
+            assert agent_state.find_by_tab(tab_id_a) is run.state
+            assert run.thread.is_alive(), "Agent thread must continue to run after closeTab"
+            assert run.state.stop_event is run.stop_event
+            assert not run.stop_event.is_set(), "closeTab must not signal stop"
+        run.assert_finished_unstopped()
+        assert [e["text"] for e in events if e.get("type") == "text_delta"] == ["pre"], (
+            "the closed tab was unsubscribed: the post-release delta reaches no tab"
         )
 
 
-class TestResumeRunningTaskReattachesLiveEvents:
+class TestResumeRunningTaskReattachesLiveEvents(_HistoryTest):
     """Resuming a still-running task in a new tab rebinds the live
     agent so its subsequent events show up in the new tab."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_resume_running_task_subscribes_and_fans_out_events(
         self,
@@ -204,58 +186,47 @@ class TestResumeRunningTaskReattachesLiveEvents:
         tab_id_a = "tab-A"
         tab_id_b = "tab-B"
 
-        started, release, thread = _start_fake_running_task(
-            server, tab_id_a, chat_id, task_id=task_id,
-        )
+        with _HeldRun(server, tab_id_a, chat_id, task_id=task_id) as run:
+            server._handle_command({"type": "closeTab", "tabId": tab_id_a})
+            assert agent_state.find_by_tab(tab_id_a) is run.state
 
-        server._handle_command({"type": "closeTab", "tabId": tab_id_a})
-        assert agent_state.find_by_tab(tab_id_a) is not None
+            server._handle_command({
+                "type": "resumeSession",
+                "chatId": chat_id,
+                "taskId": task_id,
+                "tabId": tab_id_b,
+            })
 
-        server._handle_command({
-            "type": "resumeSession",
-            "chatId": chat_id,
-            "taskId": task_id,
-            "tabId": tab_id_b,
-        })
+            assert agent_state.find_by_tab(tab_id_a) is run.state
+            assert agent_state.find_by_tab(tab_id_b) is None
+            assert run.state.task_thread is run.thread
 
-        state_a = agent_state.find_by_tab(tab_id_a)
-        assert state_a is not None
-        assert agent_state.find_by_tab(tab_id_b) is None
-        assert state_a.task_thread is thread
+            replays = [e for e in events if e.get("type") == "task_events"]
+            assert len(replays) == 1
+            assert replays[0]["tabId"] == tab_id_b
+            assert replays[0]["chat_id"] == chat_id
 
-        replays = [e for e in events if e.get("type") == "task_events"]
-        assert len(replays) == 1
-        assert replays[0]["tabId"] == tab_id_b
-        assert replays[0]["chat_id"] == chat_id
+            running_statuses = [
+                e for e in events
+                if e.get("type") == "status"
+                and e.get("running") is True
+                and e.get("tabId") == tab_id_b
+            ]
+            assert len(running_statuses) >= 1, (
+                f"expected status running=True for {tab_id_b}, got {events}"
+            )
 
-        running_statuses = [
-            e for e in events
-            if e.get("type") == "status"
-            and e.get("running") is True
-            and e.get("tabId") == tab_id_b
-        ]
-        assert len(running_statuses) >= 1, (
-            f"expected status running=True for {tab_id_b}, got {events}"
-        )
+            post_replay_idx = len(events)
+        run.assert_finished_unstopped()
 
-        post_replay_idx = len(events)
-
-        release.set()
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-
-        post_events = events[post_replay_idx:]
         post_deltas = [
-            e for e in post_events
+            e for e in events[post_replay_idx:]
             if e.get("type") == "text_delta" and e.get("text") == "post"
         ]
-        post_delta_tab_ids = sorted(
-            {str(e.get("tabId") or "") for e in post_deltas},
-        )
         # The closed tab-A was unsubscribed at its close (no surface
         # shows it any more); the reopened tab-B is the task's only
         # viewer.
-        assert post_delta_tab_ids == [tab_id_b], (
+        assert [e["tabId"] for e in post_deltas] == [tab_id_b], (
             "Fan-out 'post' delta must reach exactly the new viewer tab "
             f"— got: {post_deltas}"
         )
@@ -285,9 +256,3 @@ class TestResumeRunningTaskReattachesLiveEvents:
         replays = [e for e in events if e.get("type") == "task_events"]
         assert len(replays) == 1
         assert replays[0]["tabId"] == tab_id_b
-
-
-
-if __name__ == "__main__":
-    import unittest
-    unittest.main()

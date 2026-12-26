@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -63,9 +63,16 @@ from kiss.tests.agents.sorcar.test_audit0903_stop_timeout_lost_result import (
     _StopKillDaemon,
 )
 from kiss.tests.agents.sorcar.test_dispatch_stop_cascade import _RecordingDaemon
-from kiss.tests.conftest import nproc_limit_lowered_to_one, posix_only, thread_start_can_be_starved
+from kiss.tests.conftest import (
+    is_root,
+    nproc_limit_lowered_to_one,
+    posix_only,
+    source_pinned_env,
+    thread_start_can_be_starved,
+    wait_for,
+)
 from kiss.tests.persistence_helpers import use_home
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import Pause, Pauses, any_call
 
 
 @pytest.fixture(autouse=True)
@@ -78,6 +85,52 @@ def _isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     use_home(monkeypatch, tmp_path)
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
     return tmp_path
+
+
+class _AnsweringDaemon(_FakeDaemon):
+    """A daemon stand-in that keeps every ``run`` command and ends the run with :attr:`result`.
+
+    :attr:`runs` holds the ``run`` commands in the order they arrived;
+    :attr:`result` is the ``(text, success)`` the next run ends with.
+    """
+
+    def __init__(self) -> None:
+        self.runs: list[dict[str, Any]] = []
+        self.result: tuple[str, bool] = ("done", True)
+        super().__init__()
+
+    def _serve(self, ws: ServerConnection) -> None:
+        auth = self._recv(ws)
+        if auth is None or auth.get("type") != "auth":
+            return
+        self._send(ws, {"type": "auth_ok", "local": auth.get("token") == _TOKEN})
+        run_cmd = self._recv(ws)
+        if run_cmd is None:
+            return
+        self.runs.append(run_cmd)
+        self._handle(ws, run_cmd.get("tabId", ""))
+
+    def _handle(self, ws: ServerConnection, tab_id: str) -> None:
+        text, success = self.result
+        self._send(ws, {"type": "status", "running": True, "tabId": tab_id})
+        self._send(ws, {
+            "type": "result", "tabId": tab_id, "taskId": "task-answered", "success": success,
+            "text": text, "cost": "$0.0000", "total_tokens": 0, "step_count": 0,
+        })
+        self._send(ws, {"type": "status", "running": False, "tabId": tab_id})
+        while self._recv(ws) is not None:  # until the client hangs up
+            pass
+
+
+@pytest.fixture
+def prompt_daemon(monkeypatch: pytest.MonkeyPatch) -> Iterator[_AnsweringDaemon]:
+    """An :class:`_AnsweringDaemon` that the test's prompt jobs reach, closed after the test."""
+    daemon = _AnsweringDaemon()
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+    try:
+        yield daemon
+    finally:
+        daemon.close()
 
 
 def _stored_jobs(home: Path) -> list[dict[str, Any]]:
@@ -165,13 +218,10 @@ def _cron_thread() -> threading.Thread | None:
     return None
 
 
-def _stop_scheduler(stop_event: threading.Event) -> None:
-    """Stop the scheduler thread and wait for it to exit."""
-    stop_event.set()
-    thread = _cron_thread()
-    if thread is not None:
-        thread.join(timeout=10)
-        assert not thread.is_alive()
+def _stop_scheduler(stop_event: cron_agent.SchedulerStop) -> None:
+    """Stop the scheduler *stop_event* started, and its runs, and check that thread exited."""
+    cron_agent.stop_scheduler_thread(stop_event)
+    assert not stop_event.thread.is_alive()
 
 
 def test_interval_schedules() -> None:
@@ -228,7 +278,7 @@ def test_schedules_need_no_time_zone_database(tmp_path: Path) -> None:
     )
     result = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "PYTHONTZPATH": str(tmp_path)},
+        env=source_pinned_env(PYTHONTZPATH=str(tmp_path)),
         capture_output=True,
         text=True,
         timeout=120,
@@ -458,7 +508,8 @@ def test_default_jobs_are_seeded_once_per_home(
     assert store.read_text() == "{not a list" and _stored_jobs(tmp_path) == in_table
     user_store = json.dumps([{**in_table[0], "id": "theirs01", "name": "theirs"}])
     store.write_text(user_store)
-    if sys.platform != "win32":  # chmod cannot make a file unreadable on Windows
+    # chmod cannot make a file unreadable on Windows, nor to root.
+    if sys.platform != "win32" and not is_root():
         store.chmod(0o000)
         try:
             assert cron_agent.seed_default_jobs() == []
@@ -500,7 +551,8 @@ def test_default_jobs_are_seeded_once_per_home(
     # where the database can: nothing seeded either, or a default the user
     # then removed would be seeded again by every later start.
     cron_agent._seeded_defaults_path().unlink()
-    if sys.platform != "win32":  # chmod cannot make a directory unwritable on Windows
+    # chmod cannot make a directory unwritable on Windows, nor to root.
+    if sys.platform != "win32" and not is_root():
         cron_agent._cron_dir().chmod(0o500)
         try:
             assert cron_agent.seed_default_jobs() == []
@@ -530,13 +582,15 @@ def test_seed_keeps_user_job_created_while_seeding() -> None:
     worker = threading.Thread(target=lambda: outcome.append(cron_agent.seed_default_jobs()))
     with Pause(cron_agent._create_or_ensure.__code__, _seeding_a_default) as held:
         worker.start()
-        assert held.paused.wait(30), "seeding never reached the store transaction"
-        mine = _create(cron_job(
-            "create", name=names[0], command="printf mine", schedule="every 2h",
-        ))
-        assert yaml.safe_load(cron_job("pause", job_id=mine["id"])) == {"pause": mine["id"]}
-        held.release()
-        worker.join(30)
+        try:
+            assert held.paused.wait(30), "seeding never reached the store transaction"
+            mine = _create(cron_job(
+                "create", name=names[0], command="printf mine", schedule="every 2h",
+            ))
+            assert yaml.safe_load(cron_job("pause", job_id=mine["id"])) == {"pause": mine["id"]}
+        finally:
+            held.release()
+            worker.join(30)
     assert not worker.is_alive() and outcome == [names]
     same_name = [(j["id"], j["enabled"]) for j in load_jobs() if j["name"] == names[0]]
     assert same_name == [(mine["id"], False)]
@@ -619,9 +673,12 @@ def test_jobs_follow_the_daemon_between_brand_homes(
     ))
     cron_job("pause", job_id=tests["id"])
     _create(cron_job("create", name=former, prompt="/recommendations now", schedule="0 */6 * * *"))
-    once = _create(cron_job(
-        "create", name="once", prompt="say hi", schedule="2027-03-01T09:00:00",
-    ))
+    # A one-shot whose deadline is in the past by now cannot be created:
+    # it is made pending at a fixed time before the simulated start below.
+    once = _create(cron_job("create", name="once", prompt="say hi", schedule="30m"))
+    _set_job_fields(
+        once["id"], schedule="2027-03-01T09:00:00", next_run_at=_ts(2027, 3, 1, 9, 0),
+    )
     done = _create(cron_job("create", name="done", prompt="said hi", schedule="30m"))
     _set_job_fields(done["id"], enabled=False, next_run_at=None, last_status="ok")
     _set_job_fields(readme["id"], failure_streak=3, last_status="error")
@@ -685,29 +742,29 @@ def test_cli_daemon_adopts_previous_home_jobs(
     use_home(monkeypatch, s10s)
     _create(cron_job("create", name="Run the tests", command="pytest -q", schedule="every 2h"))
     (tmp_path / ".kiss-web-home").write_text(f"{s10s}\n")
-    env = {
-        **os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "KISS_HOME": str(kiss),
-    }
-    daemon = subprocess.Popen(
-        [sys.executable, "-m", "kiss.agents.sorcar.cron_agent", "--daemon", "--interval", "999"],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-    )
+    env = source_pinned_env(HOME=str(tmp_path), USERPROFILE=str(tmp_path), KISS_HOME=str(kiss))
+    log = tmp_path / "daemon.log"
+    adopted_line = f"adopted 1 job(s) from the previous home {s10s}: Run the tests"
+    with log.open("w") as stderr:
+        daemon = subprocess.Popen(
+            [sys.executable, "-m", "kiss.agents.sorcar.cron_agent", "--daemon",
+             "--interval", "999"],
+            env=env, stdout=subprocess.DEVNULL, stderr=stderr,
+        )
     try:
         use_home(monkeypatch, kiss)
-        deadline = time.monotonic() + 60
-        while not load_jobs() and time.monotonic() < deadline:
-            time.sleep(0.1)
+        # The hand-over logs after it committed the jobs: wait for the log.
+        assert wait_for(lambda: adopted_line in log.read_text(), 60)
         (adopted,) = load_jobs()
         assert adopted["name"] == "Run the tests" and adopted["command"] == "pytest -q"
         assert (tmp_path / ".kiss-web-home").read_text() == f"{kiss}\n"
     finally:
         daemon.terminate()
-        _, stderr = daemon.communicate(timeout=30)
-    assert f"adopted 1 job(s) from the previous home {s10s}: Run the tests" in stderr
+        daemon.wait(timeout=30)
 
 
 def test_in_chat_prompt_job_is_submitted_as_typed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prompt_daemon: _AnsweringDaemon,
 ) -> None:
     """An ``in_chat`` job's prompt reaches the daemon verbatim as a chat message.
 
@@ -720,60 +777,46 @@ def test_in_chat_prompt_job_is_submitted_as_typed(
     A job that names no model sends none: the run gets the default
     model of Settings.
     """
-    from kiss.agents.sorcar import daemon_client
-
-    captured: list[dict[str, object]] = []
-    outcome: dict[str, object] = {}
-
-    def capture_run(prompt: str, **kwargs: object) -> daemon_client.TaskResult:
-        captured.append({"prompt": prompt, **kwargs})
-        if isinstance(outcome.get("raise"), BaseException):
-            raise outcome["raise"]  # type: ignore[misc]
-        return daemon_client.TaskResult(
-            text=str(outcome.get("text", "")), success=bool(outcome.get("success", True)),
-            cost=0.0, tokens=0, steps=0,
-        )
-
-    monkeypatch.setattr(daemon_client, "run", capture_run)
     work_dir = tmp_path / "run"
     work_dir.mkdir()
     job = {
         "id": "abcd1234", "name": "morning", "prompt": "/good_morning now",
         "model_name": "some-model", "max_budget": 0.5, "timeout": 300.0, "in_chat": True,
     }
-    outcome.update(text="<p>Good morning!</p>", success=True)
+    prompt_daemon.result = ("<p>Good morning!</p>", True)
     assert cron_agent._run_prompt_job(job, work_dir, work_dir) == (
         "ok", "<p>Good morning!</p>",
     )
-    sent = captured[0]
+    sent = prompt_daemon.runs[0]
     assert sent["prompt"] == "/good_morning now"
-    assert "sea_path" not in sent and "parent_task_id" not in sent
-    assert sent["model"] == "some-model" and "max_budget" not in sent
-    assert sent["work_dir"] == str(work_dir)
-    assert sent["timeout"] is None and "stop_on_timeout" not in sent
+    assert sent["seaPath"] == "" and sent["parentTaskId"] == ""
+    assert sent["model"] == "some-model" and sent["maxBudget"] is None
+    assert sent["workDir"] == str(work_dir)
+    assert sent["timeout"] is None
     assert not list(work_dir.iterdir())
 
-    outcome.update(text="[SILENT]", success=True)
+    prompt_daemon.result = ("[SILENT]", True)
     assert cron_agent._run_prompt_job(job, work_dir, work_dir) == ("silent", None)
-    outcome.update(text="", success=False)
+    prompt_daemon.result = ("", False)
     assert cron_agent._run_prompt_job(job, work_dir, work_dir) == (
         "error", "Task failed",
     )
     # A failed run is an error however quiet its summary: a silent
     # status would advance the coverage watermark over an unchecked window.
-    outcome.update(text="[SILENT]", success=False)
+    prompt_daemon.result = ("[SILENT]", False)
     assert cron_agent._run_prompt_job(job, work_dir, work_dir) == (
         "error", "Task failed",
     )
-    outcome["raise"] = ConnectionError("daemon down")
-    assert cron_agent._run_prompt_job(job, work_dir, work_dir) == (
-        "error", "Error: daemon down",
-    )
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(tmp_path / "no-daemon.json"))
+    status, text = cron_agent._run_prompt_job(job, work_dir, work_dir)
+    assert status == "error" and text is not None
+    assert text.startswith("Error: ") and "Cannot connect to the sorcar daemon" in text
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(prompt_daemon.endpoint_file))
     job["model_name"] = ""
-    outcome.pop("raise")
-    outcome.update(text="hi", success=True)
-    cron_agent._run_prompt_job(job, work_dir, work_dir)
-    assert captured[-1]["model"] == "" and "max_budget" not in captured[-1]
+    prompt_daemon.result = ("hi", True)
+    assert cron_agent._run_prompt_job(job, work_dir, work_dir) == ("ok", "hi")
+    assert prompt_daemon.runs[-1]["model"] == "" and prompt_daemon.runs[-1]["maxBudget"] is None
+    assert len(prompt_daemon.runs) == 5
 
 
 def test_resume_completed_one_shot_is_rejected() -> None:
@@ -1263,7 +1306,7 @@ def test_a_tick_that_saves_a_failed_start_keeps_a_running_jobs_last_outcome_whol
     _set_job_fields(unstarted["id"], next_run_at=1.0)
     last = load_jobs()[0]
     assert (last["last_status"], last["last_task_id"]) == ("ok", "task-cascade-1")
-    held = Pause(cron_agent._deliver.__code__, _any_run)
+    held = Pause(cron_agent._deliver.__code__, any_call)
     with contextlib.ExitStack() as limit, Pauses(held, Pause(
         cron_agent._launch.__code__, partial(_starve_the_start_of, unstarted["id"], held, limit),
     )):
@@ -1315,7 +1358,7 @@ def test_tick_skips_when_lock_held() -> None:
 
 
 def test_prompt_job_runs_the_cron_prompt_sea(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, prompt_daemon: _AnsweringDaemon,
 ) -> None:
     """A prompt job is launched as the bundled ``cron_prompt_sea.py`` through ``run_agent``.
 
@@ -1324,23 +1367,14 @@ def test_prompt_job_runs_the_cron_prompt_sea(
     ``options`` — nothing is written to disk.  No budget and no time
     limit travel (a ``max_budget`` or ``timeout`` an older version
     stored on the job is not read): the run gets the default budget of
-    Settings and runs until it ends.  The real path is exercised up to
-    the daemon-client boundary; only that boundary call is captured,
-    and the SEA it names is then applied with the daemon's own loader
-    to read the effective run settings: the classifier stays on.
+    Settings and runs until it ends.  The run goes through the real
+    daemon client to a daemon stand-in, and the SEA its ``run`` command
+    names is then applied with the daemon's own loader to read the
+    effective run settings: the classifier stays on.
     """
-    from kiss.agents.sorcar import daemon_client
     from kiss.agents.sorcar.sea_apply import apply_sea
 
-    captured: list[dict[str, object]] = []
-
-    def capture_run(prompt: str, **kwargs: object) -> daemon_client.TaskResult:
-        captured.append({"prompt": prompt, **kwargs})
-        return daemon_client.TaskResult(
-            text="hello", success=True, cost=0.0, tokens=0, steps=0,
-        )
-
-    monkeypatch.setattr(daemon_client, "run", capture_run)
+    prompt_daemon.result = ("hello", True)
     work_dir = tmp_path / "run"
     work_dir.mkdir()
     job = {
@@ -1350,19 +1384,18 @@ def test_prompt_job_runs_the_cron_prompt_sea(
     status, text = cron_agent._run_prompt_job(job, work_dir, work_dir)
     assert (status, text) == ("ok", "hello")
     assert not list(work_dir.iterdir())
-    sent = captured[0]
-    assert sent["sea_path"] == str(cron_agent.PROMPT_SEA_PATH)
-    assert str(sent["prompt"]).startswith(cron_agent.PROMPT_PREAMBLE + "# Run context\n- Now: ")
-    assert str(sent["prompt"]).endswith("itself: do not write a log.\n\nsay 'hi'\n")
+    sent = prompt_daemon.runs[0]
+    assert sent["seaPath"] == str(cron_agent.PROMPT_SEA_PATH)
+    assert sent["prompt"].startswith(cron_agent.PROMPT_PREAMBLE + "# Run context\n- Now: ")
+    assert sent["prompt"].endswith("itself: do not write a log.\n\nsay 'hi'\n")
     assert sent["model"] == "some-model"
-    assert sent["max_budget"] is None
-    assert sent["work_dir"] == str(work_dir)
-    assert sent["record_timeout"] is None and sent["timeout"] is None
+    assert sent["maxBudget"] is None
+    assert sent["workDir"] == str(work_dir)
+    assert sent["timeout"] is None
     # Top-level task: no parent, so no reviewer sub-tree marking.
-    assert sent["parent_task_id"] == ""
+    assert sent["parentTaskId"] == ""
     cmd: dict[str, object] = {
-        "seaPath": str(cron_agent.PROMPT_SEA_PATH), "prompt": str(sent["prompt"]),
-        "classifyTasks": None,
+        "seaPath": sent["seaPath"], "prompt": sent["prompt"], "classifyTasks": None,
     }
     assert apply_sea(cmd) == set()
     assert str(cmd["prompt"]).endswith("\n\nsay 'hi'\n")
@@ -1370,7 +1403,7 @@ def test_prompt_job_runs_the_cron_prompt_sea(
 
 
 def test_slash_command_prompt_job_runs_that_sea(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, prompt_daemon: _AnsweringDaemon,
 ) -> None:
     """A prompt that is a slash command (``/recommendations now``) runs that SEA directly.
 
@@ -1381,86 +1414,60 @@ def test_slash_command_prompt_job_runs_that_sea(
     alone, since the SEA's ``prompt()`` ignores the task text.
     """
     from kiss.agents.seas.recommendations import recommendations_sea
-    from kiss.agents.sorcar import daemon_client
 
-    captured: list[dict[str, object]] = []
-
-    def capture_run(prompt: str, **kwargs: object) -> daemon_client.TaskResult:
-        captured.append({"prompt": prompt, **kwargs})
-        return daemon_client.TaskResult(
-            text="<ul><li>five</li></ul>", success=True, cost=0.0, tokens=0, steps=0,
-        )
-
-    monkeypatch.setattr(daemon_client, "run", capture_run)
+    prompt_daemon.result = ("<ul><li>five</li></ul>", True)
+    runs = prompt_daemon.runs
     work_dir = tmp_path / "run"
     work_dir.mkdir()
     job = {"id": "abcd1234", "name": "Recommendations", "prompt": "/recommendations now"}
     status, text = cron_agent._run_prompt_job(job, work_dir, work_dir)
     assert (status, text) == ("ok", "<ul><li>five</li></ul>")
-    sent = captured[0]
-    assert sent["sea_path"] == str(Path(recommendations_sea.__file__).resolve())
-    assert str(sent["prompt"]).startswith(cron_agent.PROMPT_PREAMBLE + "# Run context")
-    assert str(sent["prompt"]).endswith("\n\nnow")
-    assert sent["auto_classify"] is None
-    assert sent["work_dir"] == str(work_dir)
-    assert sent["parent_task_id"] == ""
+    sent = runs[0]
+    assert sent["seaPath"] == str(Path(recommendations_sea.__file__).resolve())
+    assert sent["prompt"].startswith(cron_agent.PROMPT_PREAMBLE + "# Run context")
+    assert sent["prompt"].endswith("\n\nnow")
+    assert sent["classifyTasks"] is None
+    assert sent["workDir"] == str(work_dir)
+    assert sent["parentTaskId"] == ""
 
     job["prompt"] = "/recommendations"
     cron_agent._run_prompt_job(job, work_dir, work_dir)
-    assert captured[1]["sea_path"] == str(Path(recommendations_sea.__file__).resolve())
-    assert str(captured[1]["prompt"]).endswith("do not write a log.\n\n")
-    assert captured[1]["auto_classify"] is None
+    assert runs[1]["seaPath"] == str(Path(recommendations_sea.__file__).resolve())
+    assert runs[1]["prompt"].endswith("do not write a log.\n\n")
+    assert runs[1]["classifyTasks"] is None
     # A prompt that names no command still runs the generic prompt SEA.
     job["prompt"] = "list my open pull requests"
     cron_agent._run_prompt_job(job, work_dir, work_dir)
-    assert captured[2]["sea_path"] == str(cron_agent.PROMPT_SEA_PATH)
-    assert str(captured[2]["prompt"]).endswith("\n\nlist my open pull requests")
-    assert captured[2]["auto_classify"] is None
+    assert runs[2]["seaPath"] == str(cron_agent.PROMPT_SEA_PATH)
+    assert runs[2]["prompt"].endswith("\n\nlist my open pull requests")
+    assert runs[2]["classifyTasks"] is None
 
 
 def test_prompt_job_defaults_and_silent_result(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, prompt_daemon: _AnsweringDaemon,
 ) -> None:
     """A job that names no model leaves the default of Settings in force; [SILENT] is silent."""
-    from kiss.agents.sorcar import daemon_client
-
-    captured: list[dict[str, object]] = []
-
-    def silent_run(prompt: str, **kwargs: object) -> daemon_client.TaskResult:
-        captured.append(kwargs)
-        return daemon_client.TaskResult(
-            text="[SILENT]", success=True, cost=0.0, tokens=0, steps=0,
-        )
-
-    monkeypatch.setattr(daemon_client, "run", silent_run)
+    prompt_daemon.result = ("[SILENT]", True)
     work_dir = tmp_path / "run"
     work_dir.mkdir()
     job = {"id": "abcd1234", "prompt": "say hi"}
     assert cron_agent._run_prompt_job(job, work_dir, work_dir) == ("silent", None)
-    assert captured[0]["max_budget"] is None
-    assert captured[0]["model"] == ""
+    assert prompt_daemon.runs[0]["maxBudget"] is None
+    assert prompt_daemon.runs[0]["model"] == ""
 
 
 def test_prompt_job_text_survives_adversarial_text(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, prompt_daemon: _AnsweringDaemon,
 ) -> None:
     """Quotes, triple quotes, backslashes and unicode in job fields round-trip."""
-    from kiss.agents.sorcar import daemon_client
-
-    captured: list[dict[str, object]] = []
-
-    def capture_run(prompt: str, **kwargs: object) -> daemon_client.TaskResult:
-        captured.append({"prompt": prompt, **kwargs})
-        return daemon_client.TaskResult(text="ok", success=True, cost=0.0, tokens=0, steps=0)
-
-    monkeypatch.setattr(daemon_client, "run", capture_run)
     name = 'bad """ name ' + "''' with \\ backslash"
     prompt = 'line1\n"""\n' + "'''\n\\n ünïcode \x00 {braces} #comment"
     job = {"id": "abcd1234", "name": name, "prompt": prompt, "model_name": name}
-    cron_agent._run_prompt_job(job, tmp_path, tmp_path)
-    assert str(captured[0]["prompt"]).startswith(cron_agent.PROMPT_PREAMBLE + "# Run context")
-    assert str(captured[0]["prompt"]).endswith("\n\n" + prompt)
-    assert captured[0]["model"] == name
+    assert cron_agent._run_prompt_job(job, tmp_path, tmp_path) == ("ok", "done")
+    sent = prompt_daemon.runs[0]
+    assert sent["prompt"].startswith(cron_agent.PROMPT_PREAMBLE + "# Run context")
+    assert sent["prompt"].endswith("\n\n" + prompt)
+    assert sent["model"] == name
 
 
 def test_prompt_job_marker_in_endpoint_path_is_not_a_timeout(
@@ -1528,6 +1535,29 @@ def test_cli_create_list_tick_manage(
     assert "resume" in _run_cli(monkeypatch, capsys, "--resume", job_id)
     assert "remove" in _run_cli(monkeypatch, capsys, "--remove", job_id)
     assert load_jobs() == []
+
+
+@pytest.mark.parametrize("interval", ["0", "-5", "nan", "inf", "1e300", "soon"])
+def test_an_interval_that_is_no_pause_is_refused(
+    interval: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    """An interval of 0 or less made the scheduler loop hot; nan, inf or one above
+    ``threading.TIMEOUT_MAX`` killed it at its first wait.
+
+    The CLI is run without ``--daemon``: a regression then prints "Nothing to
+    do" instead of running the scheduler forever.
+    """
+    monkeypatch.setattr(sys, "argv", ["kiss-cron", "--interval", interval])
+    with pytest.raises(SystemExit) as exited:
+        main()
+    assert exited.value.code == 2
+    assert "--interval" in capsys.readouterr().err
+    if interval != "soon":
+        with pytest.raises(ValueError, match="interval"):
+            cron_agent.run_scheduler(threading.Event(), float(interval))
+        with pytest.raises(ValueError, match="interval"):
+            cron_agent.start_scheduler_thread(float(interval))
+        assert _cron_thread() is None
 
 
 def test_cli_nothing_to_do(
@@ -1653,15 +1683,23 @@ def test_scheduler_thread_runs_due_jobs_and_stops() -> None:
     assert load_jobs()[0]["last_summary"] == "scheduled"
 
 
-def test_scheduler_thread_survives_tick_failure(tmp_path: Path) -> None:
+def _tick_failures(caplog: pytest.LogCaptureFixture) -> int:
+    """Return how many "Scheduler tick failed" records *caplog* holds."""
+    return sum(r.getMessage().startswith("Scheduler tick failed") for r in caplog.records)
+
+
+def test_scheduler_thread_survives_tick_failure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
     # A cron state path that cannot be a directory makes every tick
     # raise; the loop must log and keep going instead of dying.
     (tmp_path / "cron").write_text("not a directory", encoding="utf-8")
+    caplog.set_level("ERROR", logger=cron_agent.__name__)
     stop_event = start_scheduler_thread(interval=0.02)
     try:
-        time.sleep(0.3)  # several failing ticks
-        thread = _cron_thread()
-        assert thread is not None and thread.is_alive()
+        # it failed, and ticked again
+        assert wait_for(lambda: _tick_failures(caplog) >= 2)
+        assert stop_event.thread.is_alive()
     finally:
         _stop_scheduler(stop_event)
 
@@ -1701,7 +1739,7 @@ def test_repeating_job_without_until_delivered_keeps_running() -> None:
 
 
 def test_prompt_sea_carries_job_work_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, prompt_daemon: _AnsweringDaemon,
 ) -> None:
     """A job with a work_dir runs there, without a time limit.
 
@@ -1710,17 +1748,6 @@ def test_prompt_sea_carries_job_work_dir(
     directory, and no bound travels with the run: the scheduler waits
     until it ends.
     """
-    from kiss.agents.sorcar import daemon_client
-
-    captured: list[dict[str, object]] = []
-
-    def capture_run(prompt: str, **kwargs: object) -> daemon_client.TaskResult:
-        captured.append({"prompt": prompt, **kwargs})
-        return daemon_client.TaskResult(
-            text="done", success=True, cost=0.0, tokens=0, steps=0,
-        )
-
-    monkeypatch.setattr(daemon_client, "run", capture_run)
     project = tmp_path / "project"
     project.mkdir()
     job = _create(cron_job(
@@ -1734,11 +1761,11 @@ def test_prompt_sea_carries_job_work_dir(
     cron_agent._execute_job(load_jobs()[0])
     ran = load_jobs()[0]
     assert (ran["last_status"], ran["last_summary"]) == ("ok", "done")
-    sent = captured[0]
-    assert sent["sea_path"] == str(cron_agent.PROMPT_SEA_PATH)
-    assert sent["record_timeout"] is None and sent["timeout"] is None
-    assert sent["work_dir"] == str(project.resolve())
-    assert sent["auto_classify"] is None  # the daemon's classifier decides, as for a chat task
+    sent = prompt_daemon.runs[0]
+    assert sent["seaPath"] == str(cron_agent.PROMPT_SEA_PATH)
+    assert sent["timeout"] is None
+    assert sent["workDir"] == str(project.resolve())
+    assert sent["classifyTasks"] is None  # the daemon's classifier decides, as for a chat task
     assert sent["model"] == "some-model"
 
 
@@ -1868,6 +1895,20 @@ def test_a_commands_output_waits_outside_memory_until_it_is_used(tmp_path: Path)
     assert run(endless, 0.5) == ("error", "command timed out after 0.5s")
 
 
+def test_a_command_reaches_its_shell_as_it_was_written(tmp_path: Path) -> None:
+    """A command's backslashes and its length are the shell's to read.
+
+    As an argument of Git bash on Windows a command lost one backslash
+    of every two and all that followed its 8,186th character: a script's
+    ``'C:\\\\Users'`` became the ``\\U`` escape of a Python that then
+    failed, and the job with it.
+    """
+    command = "printf '%s\\n' 'C:\\\\Users\\\\x' " + "y" * 9000
+    assert cron_agent._run_command_job({"command": command}, tmp_path, 60.0) == (
+        "ok", "C:\\\\Users\\\\x\n" + "y" * 9000,
+    )
+
+
 def test_same_prompt_in_another_work_dir_is_not_a_duplicate(tmp_path: Path) -> None:
     """The same prompt scheduled for two projects is two jobs, not a duplicate."""
     def create(work_dir: Path) -> str:
@@ -1891,12 +1932,15 @@ class _IgnoresStopDaemon(_FakeDaemon):
     Each run gets ``status running=true`` and a ``task_settings`` event
     naming the next of *task_ids* (a real run's first events); every
     command after that is recorded and ignored, so a stop is never
-    confirmed and the task may still be running.
+    confirmed and the task may still be running.  :attr:`named` is set
+    once the task is named; a client still connected a minute after that
+    is dropped, so a test that never stops its run fails instead of hanging.
     """
 
     def __init__(self, task_ids: list[str]) -> None:
         self.task_ids = task_ids
         self.runs = 0
+        self.named = threading.Event()
         super().__init__()
 
     def _handle(self, ws: ServerConnection, tab_id: str) -> None:
@@ -1906,6 +1950,9 @@ class _IgnoresStopDaemon(_FakeDaemon):
         self._send(ws, {
             "type": "task_settings", "tabId": tab_id, "taskId": task_id, "settings": {},
         })
+        # Started through the close() fence, before the waiter can tear the daemon down.
+        self._start_timer(threading.Timer(60, ws.close))
+        self.named.set()
         while True:
             cmd = self._recv(ws)
             if cmd is None:
@@ -1948,6 +1995,7 @@ def test_an_interrupted_in_chat_run_keeps_its_task_as_the_jobs_claim(
             "create", name="morning", prompt="say good morning", schedule="every 1m",
             in_chat=True,
         ))
+        previous_trace = sys.gettrace()
         sys.settrace(_stop_once_the_task_is_named)
         try:
             if cli:
@@ -1957,7 +2005,7 @@ def test_an_interrupted_in_chat_run_keeps_its_task_as_the_jobs_claim(
         except KeyboardInterrupt:
             pytest.fail("the Stop passed through the run: no outcome and no claim recorded")
         finally:
-            sys.settrace(None)
+            sys.settrace(previous_trace)
         assert daemon.wait_for_command("stop")
         stored = load_jobs()[0]
         assert stored["last_status"] == "error"
@@ -1973,7 +2021,7 @@ def test_an_interrupted_in_chat_run_keeps_its_task_as_the_jobs_claim(
         assert daemon.runs == 1
         # the stop took effect after all: the row's end frees the job
         persistence._save_task_extra({"endTs": int(time.time() * 1000)}, first)
-        assert cron_agent._claimed_task_id(load_jobs()[0]) == ""
+        assert cron_agent._claimed_task_id(load_jobs()[0], cron_agent._live_claims()) == ""
     finally:
         daemon.close()
 
@@ -2068,14 +2116,20 @@ def test_a_lost_connection_claims_the_job_for_the_named_task(
         assert tick(4.0) == 1
         assert daemon.runs == 2
         assert load_jobs()[0]["running_task_id"] == second
+        # The ended task's kept directory is gone; the new run's stays while its task runs,
+        # and goes once that task ends even though its job was removed meanwhile.
+        now_kept = [p for p in (tmp_path / "cron" / "runs").iterdir() if p.is_dir()]
+        assert len(now_kept) == 1 and now_kept[0] != kept[0]
+        assert cron_agent.apply_job_action("remove", job["id"]) == ""
+        persistence._save_task_extra({"endTs": int(time.time() * 1000)}, second)
+        # A run's own file of the claim's suffix, naming an ended task, is no claim.
+        working = tmp_path / "cron" / "runs" / "other-job-a1b2c3"
+        working.mkdir()
+        (working / f"notes{cron_agent._CLAIM_SUFFIX}").write_text(task_id)
+        assert tick(5.0) == 0
+        assert list((tmp_path / "cron" / "runs").iterdir()) == [working]
     finally:
         daemon.close()
-
-
-def _any_run(frame_locals: dict[str, Any]) -> bool:
-    """Hold every ``_run_prompt_job`` call entered."""
-    del frame_locals
-    return True
 
 
 def test_an_edit_during_an_unresolved_run_keeps_the_claim_of_its_task(
@@ -2102,7 +2156,7 @@ def test_an_edit_during_an_unresolved_run_keeps_the_claim_of_its_task(
             "create", name="morning", prompt="say good morning", schedule="every 1m",
             in_chat=True,
         ))
-        with Pause(cron_agent._run_prompt_job.__code__, _any_run) as held:
+        with Pause(cron_agent._run_prompt_job.__code__, any_call) as held:
             assert cron_agent.apply_job_action("run_now", job["id"]) == ""
             assert held.paused.wait(30), "the run never reached its dispatch"
             assert cron_agent.apply_job_action(
@@ -2126,15 +2180,22 @@ def test_an_edit_during_an_unresolved_run_keeps_the_claim_of_its_task(
         daemon.close()
 
 
-#: ``kiss-cron``'s entry point, with the 20-s wait for a stop's confirmation and the
-#: 40-s wait for the stopped runs cut short.
+#: ``kiss-cron``'s entry point, with the 20-s wait for a stop's confirmation (to
+#: ``$STOP_GRACE`` seconds) and the 40-s wait for the stopped runs cut short.  Once the
+#: client has folded an event naming its task, the file ``$NAMED_MARKER`` exists.
 _CLI_WITH_SHORT_STOP_GRACE = (
-    "import signal\n"
+    "import os, signal\n"
     "from kiss.agents.sorcar import cron_agent, daemon_client\n"
+    "absorb = daemon_client._Observed.absorb\n"
+    "def traced_absorb(self, event, charged):\n"
+    "    absorb(self, event, charged)\n"
+    "    if self.task_id:\n"
+    "        open(os.environ['NAMED_MARKER'], 'a').close()\n"
+    "daemon_client._Observed.absorb = traced_absorb\n"
     # A pytest worker launched as an asynchronous shell job inherits SIG_IGN.
     # Establish the interactive CLI precondition this test exercises explicitly.
     "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
-    "daemon_client._STOP_CONFIRM_GRACE_SECONDS = 0.5\n"
+    "daemon_client._STOP_CONFIRM_GRACE_SECONDS = float(os.environ['STOP_GRACE'])\n"
     "cron_agent._STOP_RUNS_GRACE_SECONDS = 10.0\n"
     "cron_agent.main()\n"
 )
@@ -2178,15 +2239,27 @@ def test_interrupted_cli_scheduler_stops_the_task_of_its_running_prompt_job(
         "create", name="slow", prompt="think hard", schedule="every 1h", deliver="none",
     ))
     _set_job_fields(job["id"], next_run_at=time.time())
-    with Pause(type(daemon)._handle.__code__, _any_run) as run_arrived:
+    # A confirmed stop ends the wait at once: its grace only bounds a slow round trip.
+    grace = "10" if confirms else "0.5"
+    named = tmp_path / "named"
+    with Pause(type(daemon)._handle.__code__, any_call) as run_arrived:
         cli = subprocess.Popen(
             [sys.executable, "-c", _CLI_WITH_SHORT_STOP_GRACE, *mode],
-            env={**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+            env=source_pinned_env(
+                HOME=str(tmp_path), USERPROFILE=str(tmp_path), STOP_GRACE=grace,
+                NAMED_MARKER=str(named),
+            ),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
         try:
             assert run_arrived.paused.wait(60), "the prompt job never reached the daemon"
             run_arrived.release()
+            if not confirms:  # the CLI has read the task's id before it is interrupted
+                deadline = time.monotonic() + 30
+                while not named.exists():
+                    assert cli.poll() is None, "the CLI exited before it read its task's id"
+                    assert time.monotonic() < deadline, "the CLI never read its task's id"
+                    time.sleep(0.05)
             if not (confirms or store_locked):
                 next((tmp_path / "cron" / "runs").iterdir()).chmod(0o500)
             with cron_agent._jobs_lock(blocking=True) if store_locked else contextlib.nullcontext():
@@ -2286,21 +2359,35 @@ def test_ensure_creates_once_keeps_an_enabled_job_and_resumes_a_paused_one() -> 
     assert _ensure()["resumed"]["id"] == job_id
     assert len(load_jobs()) == 1
 
-    barrier = threading.Barrier(6)
-    replies: list[str] = []
-
-    def ensure(i: int) -> None:
-        barrier.wait()
-        replies.append(cron_job("ensure", name="raced", schedule="every 1h", prompt=f"p{i}"))
-
-    threads = [threading.Thread(target=ensure, args=(i,)) for i in range(6)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    barrier = threading.Barrier(6, timeout=30)
+    replies: list[dict[str, Any]] = []
+    threads = [
+        threading.Thread(target=_ensure_raced, args=(barrier, i, replies), daemon=True)
+        for i in range(6)
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+    finally:
+        if not all(thread.ident for thread in threads):
+            barrier.abort()  # the started ones leave the barrier
+        for thread in threads:
+            if thread.ident:
+                thread.join(60)
+    assert not any(thread.is_alive() for thread in threads)
     raced = [job for job in load_jobs() if job["name"] == "raced"]
     assert len(raced) == 1, raced
-    assert sum("created" in yaml.safe_load(reply) for reply in replies) == 1, replies
+    assert len(replies) == 6, replies
+    assert sorted(next(iter(reply)) for reply in replies) == ["created", *["exists"] * 5]
+    assert {next(iter(reply.values()))["id"] for reply in replies} == {raced[0]["id"]}
+
+
+def _ensure_raced(barrier: threading.Barrier, i: int, replies: list[dict[str, Any]]) -> None:
+    """Ensure the job "raced" with prompt ``p<i>`` once all *barrier*'s parties are here."""
+    barrier.wait()
+    replies.append(yaml.safe_load(
+        cron_job("ensure", name="raced", schedule="every 1h", prompt=f"p{i}")
+    ))
 
 
 def test_ensure_of_a_finished_one_shot_reports_the_resume_error() -> None:
@@ -2354,16 +2441,21 @@ def test_apply_job_action_pause_resume_update_remove(tmp_path: Path) -> None:
     # An update while the job runs: the run's outcome is the old task's,
     # so it does not retire, back off or stamp the edited job (audit
     # 2026-11-07, A07-2); the run's output is in the job's log all the same.
+    go = tmp_path / "go"
     assert cron_agent.apply_job_action(
-        "update", job_id, name="greeter", schedule="every 5m", what="sleep 1; echo old",
+        "update", job_id, name="greeter", schedule="every 5m", what=_gated(go, "echo old"),
     ) == ""
     _set_job_fields(job_id, until_delivered=True)
     covered = load_jobs()[0]["covered_until"]
-    assert cron_agent.apply_job_action("run_now", job_id) == ""
-    assert cron_agent.apply_job_action(
-        "update", job_id, name="greeter", schedule="every 2h", what="echo new",
-    ) == ""
-    edited = _wait_for_run(job_id)
+    try:
+        assert cron_agent.apply_job_action("run_now", job_id) == ""
+        assert cron_agent.apply_job_action(
+            "update", job_id, name="greeter", schedule="every 2h", what="echo new",
+        ) == ""
+    finally:
+        # A failed assertion too waits for the released run before KISS_HOME is restored.
+        go.touch()
+        edited = _wait_for_run(job_id)
     assert edited["command"] == "echo new" and edited["schedule"] == "every 2h"
     assert edited["enabled"] is True and edited["next_run_at"] is not None
     assert edited["last_status"] != "ok" and edited["covered_until"] == covered
@@ -2372,6 +2464,14 @@ def test_apply_job_action_pause_resume_update_remove(tmp_path: Path) -> None:
 
     assert cron_agent.apply_job_action("remove", job_id) == ""
     assert load_jobs() == []
+
+
+def _gated(gate: Path, then: str) -> str:
+    """Return an sh command that waits (up to a minute) for the file *gate*, then runs *then*."""
+    return (
+        f"for _ in $(seq 1200); do [ -e {shlex.quote(gate.as_posix())} ] && break; "
+        f"sleep 0.05; done; {then}"
+    )
 
 
 def test_apply_job_action_errors() -> None:
@@ -2439,15 +2539,22 @@ def test_apply_job_action_run_now_starts_a_thread_once(tmp_path: Path) -> None:
     start (a run in another process is covered in
     ``test_cron_concurrent_runs``).
     """
+    go = tmp_path / "go"
     job = _create(cron_job(
-        "create", name="slow", command="sleep 1; echo ran now", schedule="every 1d",
+        "create", name="slow", command=_gated(go, "echo ran now"), schedule="every 1d",
     ))
     job_id = job["id"]
     cron_job("pause", job_id=job_id)
-    assert cron_agent.apply_job_action("run_now", job_id) == ""
-    assert job_id in cron_agent.running_job_ids()
-    assert cron_agent.apply_job_action("run_now", job_id) == f"job {job_id!r} is already running"
-    stored = _wait_for_run(job_id)
+    try:
+        assert cron_agent.apply_job_action("run_now", job_id) == ""
+        assert job_id in cron_agent.running_job_ids()
+        assert cron_agent.apply_job_action("run_now", job_id) == (
+            f"job {job_id!r} is already running"
+        )
+    finally:
+        # A failed assertion too waits for the released run before KISS_HOME is restored.
+        go.touch()
+        stored = _wait_for_run(job_id)
     assert stored["last_status"] == "ok"
     assert stored["last_summary"] == "ran now"
     assert stored["enabled"] is False, "a run now does not resume a paused job"
@@ -2473,29 +2580,40 @@ def test_a_scheduler_stopped_outside_an_event_loop_refuses_a_run_only_while_it_s
     harness daemons that stop a scheduler in their teardown do: a run asked
     for then is started.  A daemon's stop is covered in ``tests/server``.
     """
+    up = tmp_path / "up"
     running = _create(cron_job(
         "create", name="running", schedule="every 1d",
-        command=f"touch {tmp_path / 'up'}; sleep 60",  # ends by itself if left behind
+        # ends by itself if left behind
+        command=f"touch {shlex.quote(up.as_posix())}; sleep 60",
     ))
     late = _create(cron_job("create", name="late", command="echo late", schedule="every 1d"))
     stop_event = start_scheduler_thread(interval=3600)
-    assert cron_agent.apply_job_action("run_now", running["id"]) == ""
-    deadline = time.monotonic() + 20
-    while not (tmp_path / "up").exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
     stopper = threading.Thread(
         target=cron_agent.stop_scheduler_thread, args=(stop_event,), daemon=True,
     )
-    with Pause(tool_interrupt.inject_async_exception.__code__, _stops_a_run) as stop:
-        stopper.start()
-        assert stop.paused.wait(30)
-        asked_meanwhile = cron_agent.apply_job_action("run_now", late["id"])
-    stopper.join(60)
+    try:
+        assert cron_agent.apply_job_action("run_now", running["id"]) == ""
+        assert wait_for(up.exists), "the job never started"
+        with Pause(tool_interrupt.inject_async_exception.__code__, _stops_a_run) as stop:
+            stopper.start()
+            assert stop.paused.wait(30)
+            asked_meanwhile = cron_agent.apply_job_action("run_now", late["id"])
+    finally:
+        _end_stop(stopper, stop_event)
     assert asked_meanwhile == (
         f"job {late['id']!r} is not started: the scheduler's host is shutting down"
     )
     assert cron_agent.apply_job_action("run_now", late["id"]) == ""
     assert _wait_for_run(late["id"])["last_summary"] == "late"
+
+
+def _end_stop(stopper: threading.Thread, stop_event: cron_agent.SchedulerStop) -> None:
+    """Wait for *stopper*, the stop of *stop_event*'s scheduler; stop it here if never started."""
+    if stopper.ident is None:
+        _stop_scheduler(stop_event)
+    else:
+        stopper.join(60)
+        assert not stopper.is_alive() and not stop_event.thread.is_alive()
 
 
 def _bystander(done: threading.Event, interrupted: list[BaseException]) -> None:
@@ -2522,14 +2640,9 @@ def test_a_stop_is_raised_in_the_run_it_found_and_in_no_thread_started_since(
     up, go = tmp_path / "up", tmp_path / "go"
     job = _create(cron_job(
         "create", name="ending", schedule="every 1d",
-        command=f"touch {up}; while [ ! -e {go} ]; do sleep 0.05; done; echo over",
+        command=f"touch {shlex.quote(up.as_posix())}; {_gated(go, 'echo over')}",
     ))
     stop_event = start_scheduler_thread(interval=3600)
-    assert cron_agent.apply_job_action("run_now", job["id"]) == ""
-    run = cron_agent._running[job["id"]]
-    deadline = time.monotonic() + 20
-    while not up.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
     stopper = threading.Thread(
         target=cron_agent.stop_scheduler_thread, args=(stop_event,), daemon=True,
     )
@@ -2539,19 +2652,28 @@ def test_a_stop_is_raised_in_the_run_it_found_and_in_no_thread_started_since(
         threading.Thread(target=_bystander, args=(done, interrupted), daemon=True)
         for _ in range(8)
     ]
-    with Pause(tool_interrupt.inject_async_exception.__code__, _stops_a_run) as stop:
-        stopper.start()
-        assert stop.paused.wait(30)
+    try:
+        assert cron_agent.apply_job_action("run_now", job["id"]) == ""
+        run = cron_agent._running[job["id"]]
+        assert wait_for(up.exists), "the job never started"
+        with Pause(tool_interrupt.inject_async_exception.__code__, _stops_a_run) as stop:
+            stopper.start()
+            assert stop.paused.wait(30)
+            go.touch()
+            assert wait_for(lambda: load_jobs()[0]["last_summary"] == "over")
+            run.join(0.5)  # ended, unless it waits for the stop that found it
+            for bystander in bystanders:
+                bystander.start()
+    finally:
         go.touch()
-        while load_jobs()[0]["last_summary"] != "over" and time.monotonic() < deadline:
-            time.sleep(0.05)
-        run.join(0.5)  # ended, unless it waits for the stop that found it
-        for bystander in bystanders:
-            bystander.start()
-    stopper.join(60)
-    done.set()
-    for bystander in bystanders:
-        bystander.join(10)
+        try:
+            _end_stop(stopper, stop_event)
+        finally:  # the bystanders end even when the stop fails
+            done.set()
+            for bystander in bystanders:
+                if bystander.ident is not None:
+                    bystander.join(10)
+    assert not any(bystander.is_alive() for bystander in bystanders)
     assert interrupted == []
     assert not run.is_alive() and load_jobs()[0]["last_summary"] == "over"
 
@@ -2574,16 +2696,18 @@ def test_a_stop_that_finds_a_run_thread_before_its_run_leaves_the_stop_to_the_th
     stopper = threading.Thread(
         target=cron_agent.stop_scheduler_thread, args=(stop_event,), daemon=True,
     )
-    entering = Pause(cron_agent._run_locked.__code__, _any_run)
+    entering = Pause(cron_agent._run_locked.__code__, any_call)
     waiting = Pause(threading.Thread.join.__code__, _joins_a_run)
     with caplog.at_level("INFO", logger=cron_agent.__name__):
-        with Pauses(entering, waiting):
-            assert cron_agent.apply_job_action("run_now", job["id"]) == ""
-            assert entering.paused.wait(30)
-            stopper.start()
-            assert waiting.paused.wait(30)  # the stop has looked, and found the thread
-            entering.release()
-        stopper.join(60)
+        try:
+            with Pauses(entering, waiting):
+                assert cron_agent.apply_job_action("run_now", job["id"]) == ""
+                assert entering.paused.wait(30)
+                stopper.start()
+                assert waiting.paused.wait(30)  # the stop has looked, and found the thread
+                entering.release()
+        finally:
+            _end_stop(stopper, stop_event)
     assert f"Cron job {job['id']} stopped: its host is exiting" in caplog.text
     assert "Traceback" not in capfd.readouterr().err
     assert load_jobs()[0]["last_status"] == ""
@@ -2601,11 +2725,16 @@ def test_a_scheduler_pass_that_outlives_its_schedulers_stop_starts_nothing() -> 
     _set_job_fields(job["id"], next_run_at=time.time() - 1)
     stop = threading.Event()
     scheduler = threading.Thread(target=cron_agent.run_scheduler, args=(stop, 3600), daemon=True)
-    with Pause(cron_agent.running_job_ids.__code__, _any_run) as selecting:
-        scheduler.start()
-        assert selecting.paused.wait(30)
-        stop.set()
-    scheduler.join(30)
+    try:
+        with Pause(cron_agent.running_job_ids.__code__, any_call) as selecting:
+            scheduler.start()
+            try:
+                assert selecting.paused.wait(30)
+            finally:
+                stop.set()
+    finally:  # a failed pause too waits for the stopped scheduler
+        if scheduler.ident is not None:
+            scheduler.join(30)
     assert not scheduler.is_alive() and cron_agent.running_job_ids() == set()
     stored = load_jobs()[0]
     assert (stored["enabled"], stored["last_status"]) == (True, "")
@@ -2754,16 +2883,13 @@ def test_repeated_identical_failure_is_delivered_once_and_keeps_its_schedule(
 
 
 def test_prompt_job_naming_an_unconnected_connector_does_not_dispatch(
-    monkeypatch: pytest.MonkeyPatch,
+    prompt_daemon: _AnsweringDaemon,
 ) -> None:
-    """A prompt that names Gmail with no Gmail connection fails before any daemon call."""
-    from kiss.agents.sorcar import daemon_client
+    """A prompt that names Gmail with no Gmail connection fails before any daemon call.
 
-    def never(prompt: str, **kwargs: object) -> daemon_client.TaskResult:
-        raise AssertionError("the run must not be dispatched")
-
-    monkeypatch.setattr(daemon_client, "run", never)
-    monkeypatch.delenv("KISS_SORCAR_LOCAL", raising=False)
+    A daemon stand-in is reachable, so a run that was dispatched all the
+    same would reach it and be kept in its ``runs``.
+    """
     job = _create(cron_job(
         "create", name="mail", prompt="Summarise my Gmail inbox", schedule="every 1h",
         deliver="none",
@@ -2772,6 +2898,7 @@ def test_prompt_job_naming_an_unconnected_connector_does_not_dispatch(
     assert tick(2.0) == 1
     stored = load_jobs()[0]
     assert stored["last_status"] == "error"
+    assert prompt_daemon.runs == []
     assert stored["last_summary"].startswith("Gmail is not connected: this scheduled job")
     assert "/gmail authenticate" in stored["last_summary"]
     # The job stays on its schedule, and the message says so (no back-off).

@@ -298,12 +298,16 @@ def _account_change(
             raise
 
 
-def _stored_webhook() -> dict[str, str] | None:
-    """Return the webhook of the account's stored user sign-in, or ``None`` when it has none.
+def _stored_webhook() -> tuple[dict[str, str] | None, str]:
+    """Return the webhook of the account's stored user sign-in and the sign-in its profile names.
 
     The two files are read under the account lock and must name one
     sign-in: the webhook of a sign-in that is being stored, was refused
     or was replaced (by a bot token too) is not the account's.
+
+    Returns:
+        The webhook (``None`` when the stored sign-in has none) and the
+        profile's ``sign_in`` (``""`` for a bot token).
 
     Raises:
         OSError: When the account's files cannot be locked.
@@ -312,9 +316,11 @@ def _stored_webhook() -> dict[str, str] | None:
     with config_file_lock(_webhook_config.path):
         webhook = _webhook_config.load()
         profile = _config.load_metadata() or {}
-    if profile.get("auth_mode") != "user" or not webhook:
-        return None
-    return webhook if webhook.get("sign_in") == profile.get("sign_in") else None
+    sign_in = profile.get("sign_in", "")
+    # A sign-in stored before sign-ins were tagged has neither tag: still one pair.
+    if profile.get("auth_mode") != "user" or not webhook or webhook.get("sign_in", "") != sign_in:
+        return None, sign_in
+    return webhook, sign_in
 
 
 def _write_webhook(text: str | None) -> None:
@@ -364,6 +370,13 @@ def _snowflake_time(snowflake: Any) -> float:
     return ((int(snowflake) >> 22) + 1420070400000) / 1000 if snowflake else 0.0
 
 
+def _refusal_reason(answer: Any) -> str:
+    """Show Discord's reason for a refusal, not the whole error object."""
+    if isinstance(answer, dict):
+        return str(answer.get("message") or "unknown error")
+    return str(answer)
+
+
 def _listing(answer: Any) -> list[dict[str, Any]]:
     """Return *answer*, the body of a GET that lists servers, channels or messages.
 
@@ -377,29 +390,33 @@ def _listing(answer: Any) -> list[dict[str, Any]]:
         RuntimeError: Discord answered with an error object instead.
     """
     if not isinstance(answer, list):
-        raise RuntimeError(f"Discord refused a listing: {answer}")
+        raise RuntimeError(f"Discord refused a listing: {_refusal_reason(answer)}")
     return answer
 
 
-def _recent_message(msg: dict[str, Any], where: str, me: str) -> dict[str, Any]:
-    """Map a Discord message object to an entry of ``recent_messages``.
+def _chat_path(conversation: str) -> str:
+    """Return the messages endpoint for a Discord channel ID supplied by the chat page."""
+    if not conversation.isdecimal():
+        raise ValueError("Discord needs a numeric channel ID.")
+    return f"/channels/{conversation}/messages"
 
-    Args:
-        msg: A message of ``GET /channels/{id}/messages``.
-        where: The name of its channel and server.
-        me: The user id of the signed-in bot.
 
-    Returns:
-        ``{"time", "sender", "where", "text", "mine"}``; the sender is
-        the author's display name, else the handle.
+def _written_message(msg: dict[str, Any]) -> bool:
+    """Whether somebody wrote this message and Discord let the bot see its text."""
+    return msg.get("type", 0) in _WRITTEN_MESSAGE_TYPES and bool((msg.get("content") or "").strip())
+
+
+def _message_fields(msg: dict[str, Any], me: str | None) -> dict[str, Any]:
+    """Map the fields shared by recent messages and chat, preferring display names to handles.
+
+    ``me`` is the bot's user ID, or ``None`` for a message it just posted itself.
     """
     author = msg.get("author", {})
     return {
         "time": _snowflake_time(msg["id"]),
         "sender": author.get("global_name") or author.get("username", ""),
-        "where": where,
         "text": msg["content"],
-        "mine": author.get("id") == me,
+        "mine": me is None or author.get("id") == me,
     }
 
 
@@ -443,6 +460,9 @@ class DiscordChannelBackend(ToolMethodBackend):
         # user OAuth token when ``_user_auth`` is set.
         self._token: str = ""
         self._user_auth: bool = False
+        # The ``sign_in`` of the profile the credential came from (``""``
+        # for a bot token), so a status check can tell a replaced one.
+        self._sign_in: str = ""
         self._bot_user_id: str = ""
         self._http_obj: Any = requests
         self._muse: bool = False
@@ -502,12 +522,13 @@ class DiscordChannelBackend(ToolMethodBackend):
         cfg = _config.load_metadata() or {}
         if cfg.get("bot_token"):
             self._token, self._user_auth = cfg["bot_token"], False
-            return True
-        if cfg.get("access_token"):
+        elif cfg.get("access_token"):
             cfg = _refresh_legacy_user_token(cfg)
             self._token, self._user_auth = cfg["access_token"], True
-            return True
-        return False
+        else:
+            return False
+        self._sign_in = cfg.get("sign_in", "")
+        return True
 
     def _wire_muse(self) -> bool:
         """Acquire a Discord surrogate and wire the boundary session.
@@ -562,6 +583,7 @@ class DiscordChannelBackend(ToolMethodBackend):
             # clear resets the backend afterwards: a cleared one never stays wired.
             self._token = handle.token
             self._user_auth = not cfg.get("bot_token") and cfg.get("auth_mode") == "user"
+            self._sign_in = cfg.get("sign_in", "")
             self._http = MuseBoundarySession("discord")
             self._muse = True
         return True
@@ -769,6 +791,30 @@ class DiscordChannelBackend(ToolMethodBackend):
         """
         return bool(self._bot_user_id) and msg.get("user") == self._bot_user_id
 
+    def _require_chat_bot(self) -> None:
+        """A user OAuth grant can post to a webhook but cannot take part in channel chat."""
+        if self._user_auth:
+            raise RuntimeError(
+                "a Discord user sign-in cannot read channel messages: that needs a bot "
+                "token (authenticate_discord(bot_token=...))"
+            )
+
+    def _read_bot_id(self) -> str:
+        """Read the bot's ID without changing connection or polling state."""
+        self._require_chat_bot()
+        me = self._get("/users/@me")
+        if not isinstance(me, dict) or "id" not in me:
+            raise RuntimeError(f"Discord rejected the credential: {_refusal_reason(me)}")
+        return str(me["id"])
+
+    def _message_channels(self, guild_limit: int) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Yield the server name and channel for each channel that holds messages."""
+        guilds = _listing(self._get("/users/@me/guilds", params={"limit": guild_limit}))
+        for guild in guilds:
+            for channel in _listing(self._get(f"/guilds/{guild['id']}/channels")):
+                if channel.get("type") in _MESSAGE_CHANNEL_TYPES:
+                    yield guild.get("name", ""), channel
+
     def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
         """List the newest messages of the server channels the bot can read.
 
@@ -801,22 +847,13 @@ class DiscordChannelBackend(ToolMethodBackend):
                 Discord rejected the credential or refused a listing.
             requests.RequestException: Discord could not be reached.
         """
-        if self._user_auth:
-            raise RuntimeError(
-                "a Discord user sign-in cannot read channel messages: that needs a bot "
-                "token (authenticate_discord(bot_token=...))"
-            )
-        me = self._get("/users/@me")
-        if "id" not in me:
-            raise RuntimeError(f"Discord rejected the credential: {me}")
+        me = self._read_bot_id()
         active: list[tuple[float, str, str]] = []
-        guilds = _listing(self._get("/users/@me/guilds", params={"limit": _MAX_RECENT_GUILDS}))
-        for guild in guilds:
-            for channel in _listing(self._get(f"/guilds/{guild['id']}/channels")):
-                last = _snowflake_time(channel.get("last_message_id"))
-                if channel.get("type") in _MESSAGE_CHANNEL_TYPES and last >= since:
-                    where = f"#{channel.get('name', '')} ({guild.get('name', '')})"
-                    active.append((last, channel["id"], where))
+        for server, channel in self._message_channels(_MAX_RECENT_GUILDS):
+            last = _snowflake_time(channel.get("last_message_id"))
+            if last >= since:
+                where = f"#{channel.get('name', '')} ({server})"
+                active.append((last, channel["id"], where))
         active.sort(reverse=True)
         found: list[dict[str, Any]] = []
         for _, channel_id, where in active[:_MAX_RECENT_CHANNELS]:
@@ -826,14 +863,83 @@ class DiscordChannelBackend(ToolMethodBackend):
             if isinstance(history, dict) and history.get("code") in _CHANNEL_REFUSAL_CODES:
                 continue
             for msg in _listing(history):
-                if (
-                    msg.get("type", 0) in _WRITTEN_MESSAGE_TYPES
-                    and (msg.get("content") or "").strip()
-                    and _snowflake_time(msg["id"]) >= since
-                ):
-                    found.append(_recent_message(msg, where, me["id"]))
+                if _written_message(msg) and _snowflake_time(msg["id"]) >= since:
+                    found.append({"where": where, **_message_fields(msg, me)})
         found.sort(key=itemgetter("time"), reverse=True)
         return found[:limit]
+
+    def chat_conversations(self, limit: int) -> list[dict[str, Any]]:
+        """List the bot's server channels, most recently active first.
+
+        Read one page of servers (up to 200) and their channel lists, not
+        message histories. Discord has no GET that lists a bot's direct
+        or group messages.
+
+        Args:
+            limit: Maximum number of conversations across all servers.
+
+        Returns:
+            Channel IDs and names, the server names and last activity in
+            epoch seconds (zero for channels with no last message).
+
+        Raises:
+            RuntimeError: The sign-in is not a bot or Discord refused a listing.
+        """
+        self._require_chat_bot()
+        channels = [
+            {
+                "id": channel["id"],
+                "name": f"#{channel.get('name', '')}",
+                "kind": "channel",
+                "where": server,
+                "time": _snowflake_time(channel.get("last_message_id")),
+            }
+            for server, channel in self._message_channels(200)
+        ]
+        channels.sort(key=itemgetter("time"), reverse=True)
+        return channels[:limit]
+
+    def chat_messages(self, conversation: str, limit: int) -> list[dict[str, Any]]:
+        """Read the newest written messages of a channel, oldest first.
+
+        Args:
+            conversation: Discord channel ID, including a known direct message channel.
+            limit: Maximum number to keep from the newest page of 100.
+
+        Returns:
+            Messages with ID, time, sender, text and whether the bot wrote
+            them. System notices and messages without visible text are omitted.
+
+        Raises:
+            ValueError: The channel ID is not numeric.
+            RuntimeError: Discord refused the bot's identity or message history.
+        """
+        path = _chat_path(conversation)
+        me = self._read_bot_id()
+        history = _listing(self._get(path, params={"limit": _RECENT_CHANNEL_PAGE}))
+        written = [msg for msg in history if _written_message(msg)]
+        written.sort(key=_snowflake_key, reverse=True)
+        return [{"id": msg["id"], **_message_fields(msg, me)} for msg in reversed(written[:limit])]
+
+    def chat_send(self, conversation: str, text: str) -> dict[str, Any] | None:
+        """Post one message as the signed-in bot, with no follow-up request.
+
+        Args:
+            conversation: Discord channel ID.
+            text: Message content.
+
+        Returns:
+            The message Discord created, in the shape of :meth:`chat_messages`.
+
+        Raises:
+            ValueError: The channel ID is not numeric.
+            RuntimeError: The sign-in is not a bot or Discord refused the message.
+        """
+        self._require_chat_bot()
+        sent = self._post(_chat_path(conversation), {"content": text})
+        if not isinstance(sent, dict) or "id" not in sent:
+            raise RuntimeError(f"Discord refused the message: {_refusal_reason(sent)}")
+        return {"id": sent["id"], **_message_fields(sent, None)}
 
     def list_guilds(self, limit: int = 100) -> str:
         """List guilds (servers) the bot or signed-in user is a member of.
@@ -1156,7 +1262,7 @@ def _post_webhook(channel_id: str, content: str, tts: bool, reply_to: str) -> st
         never contains the webhook URL.
     """
     try:
-        webhook = _stored_webhook()
+        webhook = _stored_webhook()[0]
     except (OSError, ValueError) as e:
         error = f"The Discord webhook cannot be read: {type(e).__name__}"
         return json.dumps({"ok": False, "error": error})
@@ -1243,6 +1349,7 @@ def _muse_authenticate(
             backend._http = MuseBoundarySession("discord")
             backend._muse = True
             backend._user_auth = False
+            backend._sign_in = ""
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)})
     return json.dumps(
@@ -1327,6 +1434,7 @@ def _store_user_grant(
             _config.save(cfg)
             backend._token = grant.access_token
         backend._user_auth = True
+        backend._sign_in = sign_in
     return webhook
 
 
@@ -1418,10 +1526,18 @@ class DiscordAgent(BaseChannelAgent):
                     "username": result.get("username", ""),
                     "id": result.get("id", ""),
                 }
-                webhook = _stored_webhook()
+                webhook, sign_in = _stored_webhook()
                 if _generation(locked=False) != generation:
                     # The account read is another sign-in's than the one looked up.
                     error = "The Discord sign-in changed during this check; check it again."
+                    return json.dumps({"ok": False, "error": error})
+                if sign_in != agent._backend._sign_in:
+                    # Replaced before the check: the account looked up is this
+                    # agent's, the stored webhook the newer sign-in's.
+                    error = (
+                        "The Discord sign-in was replaced after this agent loaded it; "
+                        "start a new task to use the new one."
+                    )
                     return json.dumps({"ok": False, "error": error})
                 if webhook:
                     answer["webhook_channel_id"] = webhook.get("channel_id", "")
@@ -1518,6 +1634,7 @@ class DiscordAgent(BaseChannelAgent):
                     )
                     agent._backend._token = bot_token
                     agent._backend._user_auth = False
+                    agent._backend._sign_in = ""
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
             return json.dumps(
@@ -1587,6 +1704,7 @@ class DiscordAgent(BaseChannelAgent):
                 clear_enrollment(_config.path, "discord")
                 agent._backend._token = ""
                 agent._backend._user_auth = False
+                agent._backend._sign_in = ""
                 agent._backend._http = requests
                 agent._backend._muse = False
             return "Discord authentication cleared."

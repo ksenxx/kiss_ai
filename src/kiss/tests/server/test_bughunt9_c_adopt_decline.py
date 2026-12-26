@@ -63,14 +63,25 @@ class _MetricsHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def _stop_metrics_server(httpd: http.server.HTTPServer, thread: threading.Thread) -> None:
+    """Stop *httpd*'s serving loop, close its socket and join *thread*."""
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "metrics server thread did not stop"
+
+
 def _start_metrics_server(
-    ready_replies: list[tuple[int, str]],
-) -> tuple[http.server.HTTPServer, int]:
-    """Start a real metrics HTTP server on a free port; return (srv, port)."""
+    test: unittest.TestCase, ready_replies: list[tuple[int, str]],
+) -> int:
+    """Start a real metrics HTTP server that *test*'s cleanup stops; return its port."""
     httpd = http.server.HTTPServer(("127.0.0.1", 0), _MetricsHandler)
+    test.addCleanup(httpd.server_close)
     httpd.ready_replies = ready_replies  # type: ignore[attr-defined]
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd, httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    test.addCleanup(_stop_metrics_server, httpd, thread)
+    return httpd.server_address[1]
 
 
 class TestAdoptDecline(unittest.TestCase):
@@ -81,7 +92,6 @@ class TestAdoptDecline(unittest.TestCase):
         self._old_pidfile = ws._CLOUDFLARED_PIDFILE
         ws._CLOUDFLARED_PIDFILE = Path(self._tmp.name) / "cloudflared.pid"
         self._procs: list[subprocess.Popen[bytes]] = []
-        self._httpds: list[http.server.HTTPServer] = []
 
     def tearDown(self) -> None:
         ws._CLOUDFLARED_PIDFILE = self._old_pidfile
@@ -89,8 +99,6 @@ class TestAdoptDecline(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
                 p.wait()
-        for h in self._httpds:
-            h.shutdown()
         self._tmp.cleanup()
 
     def _spawn_fake_cloudflared(self) -> subprocess.Popen[bytes]:
@@ -128,10 +136,9 @@ class TestAdoptDecline(unittest.TestCase):
         process tentatively (URL discovered via ``/quicktunnel`` here)
         instead of killing a recoverable tunnel.
         """
-        httpd, port = _start_metrics_server(
-            [(200, json.dumps({"readyConnections": 0}))],
+        port = _start_metrics_server(
+            self, [(200, json.dumps({"readyConnections": 0}))],
         )
-        self._httpds.append(httpd)
         proc = self._spawn_fake_cloudflared()
         self._write_pidfile(proc.pid, port)
 
@@ -184,12 +191,11 @@ class TestAdoptDecline(unittest.TestCase):
         *confirmed* not-ready signal (see
         ``test_probe_ready_http_503.py``), not a transient one.
         """
-        httpd, port = _start_metrics_server([
+        port = _start_metrics_server(self, [
             (500, "not json"),
             (500, "not json"),
             (200, json.dumps({"readyConnections": 4})),
         ])
-        self._httpds.append(httpd)
         proc = self._spawn_fake_cloudflared()
         self._write_pidfile(proc.pid, port)
 

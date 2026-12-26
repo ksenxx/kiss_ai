@@ -24,59 +24,91 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import json
 import os
-import shutil
-import socket
-import ssl
-import subprocess
 import tempfile
 import threading
-import time
 import unittest
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from playwright.sync_api import sync_playwright
-from websockets.asyncio.client import connect
+from websockets.asyncio.client import ClientConnection, connect
 
 import kiss.agents.sorcar.persistence as th
 from kiss import __version__
 from kiss.agents.sorcar import machines as mach
+from kiss.core import user_config
 from kiss.core.brand import PRODUCT_NAME
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server.web_server import (
     _MAX_LINE_BYTES,
     _SHARE_TASKS_MAX_REPLY_BYTES,
     RemoteAccessServer,
     _share_subagent_entries,
 )
-from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.persistence_helpers import close_db
 from kiss.tests.remote_daemon import start_remote_daemon
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    _stop_loop_thread,
+    _stop_threaded_daemon,
+    no_verify_ssl,
+    recv_until,
+    redirect_persistence,
+    restore_persistence,
+    run_git_checked,
+)
 from kiss.tests.server.pause import Pause
 
 _PASSWORD = "share-chat-test-password"
+
+# The shared page's theme as its toggle leaves it: the button's label,
+# the root's light class, the media of the dark and the light
+# highlight.js styles, and the editor background of the palette.
+_THEME_STATE_JS = """() => [
+  document.getElementById('share-theme-btn').getAttribute('aria-label'),
+  document.documentElement.classList.contains('light-theme'),
+  document.getElementById('hljs-style-dark').getAttribute('media') || 'all',
+  document.getElementById('hljs-style-light').getAttribute('media'),
+  getComputedStyle(document.documentElement)
+    .getPropertyValue('--theme-editor-background').trim(),
+]"""
+
+
+def _restore_text(path: Path, text: str | None) -> None:
+    """Put back the *text* of *path*, or remove it when it had none (``None``)."""
+    if text is not None:
+        path.write_text(text)
+    else:
+        path.unlink(missing_ok=True)
 
 
 class _LocalServerTestCase(unittest.TestCase):
     """Harness: a live local-channel dispatcher over the daemon's local endpoint."""
 
     def setUp(self) -> None:
+        # Each cleanup is registered as its resource is taken, so a
+        # failed step undoes the earlier ones, in reverse: the daemon
+        # stops, then its loop, then the database comes back
+        # (:meth:`_before_start`) and the directory goes.
         # ignore_cleanup_errors: the server's worker threads keep their
         # per-thread history.db connections open, and Windows refuses to
         # delete an open file (the OS reclaims the handle at exit).
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
         self.work_dir = os.path.join(self.tmp.name, "workspace")
         os.makedirs(self.work_dir)
+        self._before_start()
         self.loop = asyncio.new_event_loop()
         self.loop_thread = threading.Thread(
             target=self.loop.run_forever, daemon=True
         )
         self.loop_thread.start()
+        self.addCleanup(_stop_loop_thread, self.loop, self.loop_thread)
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
@@ -84,19 +116,13 @@ class _LocalServerTestCase(unittest.TestCase):
             url_file=os.path.join(self.tmp.name, "remote-url.json"),
             local_endpoint_file=os.path.join(self.tmp.name, "sorcar-local.json"),
         )
+        self.addCleanup(_stop_threaded_daemon, self.server, self.loop)
         asyncio.run_coroutine_threadsafe(
             self.server.start_private_async(), self.loop,
         ).result(timeout=15)
 
-    def tearDown(self) -> None:
-        concurrent.futures.wait(
-            [asyncio.run_coroutine_threadsafe(self.server.stop_async(), self.loop)],
-            timeout=10,
-        )
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-        self.tmp.cleanup()
+    def _before_start(self) -> None:
+        """Prepare what the daemon needs before it starts (nothing here)."""
 
     def _roundtrip(
         self, cmds: list[dict[str, Any]], want_type: str
@@ -117,9 +143,7 @@ class _LocalServerTestCase(unittest.TestCase):
                     writer.write(json.dumps(cmd).encode() + b"\n")
                 await writer.drain()
                 while True:
-                    line = await asyncio.wait_for(
-                        reader.readline(), timeout=10
-                    )
+                    line = await reader.readline()
                     if not line:
                         raise AssertionError(
                             f"connection closed before a {want_type!r} event"
@@ -131,9 +155,14 @@ class _LocalServerTestCase(unittest.TestCase):
                 writer.close()
                 await writer.wait_closed()
 
-        return asyncio.run_coroutine_threadsafe(_talk(), self.loop).result(
-            timeout=15
+        talk = asyncio.run_coroutine_threadsafe(
+            asyncio.wait_for(_talk(), timeout=15), self.loop,
         )
+        try:
+            return talk.result(timeout=20)
+        finally:
+            # A result that never came leaves no connection behind.
+            talk.cancel()
 
 
 class TestShareChatOverLocal(_LocalServerTestCase):
@@ -178,20 +207,10 @@ class TestShareChatOverLocal(_LocalServerTestCase):
         self.assertIn(".collapse-preview", page)  # main.css
         self.assertIn(".hljs", page)  # highlight theme
         self.assertIn("--theme-editor-background: #0b0f14", page)
-        self.assertIn("renderShareTabBar", page)  # share.js
-        # share.js's click delegation — a marker that appears in the
-        # script only, never in this test's transcript body.
-        self.assertIn(".closest('.collapse-header')", page)
         self.assertNotIn("{{", page.split("</title>")[0])
         # The page records the code that wrote it, after the chat: the
         # version and the commit of this checkout, as git names it.
-        commit = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=Path(__file__).parent,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
+        commit = run_git_checked(Path(__file__).parent, "rev-parse", "--short", "HEAD").strip()
         self.assertIn(
             '\n</div>\n<footer id="share-version">'
             f"Saved by {PRODUCT_NAME} version {__version__}, commit {commit}"
@@ -200,26 +219,55 @@ class TestShareChatOverLocal(_LocalServerTestCase):
         )
         self.assertIn("#share-version {", page)  # _SHARE_PAGE_CSS
 
-    def test_share_page_carries_a_working_light_dark_toggle(self) -> None:
-        """The written page ships the light/dark mode toggle: the
-        floating button, both inlined highlight.js themes (light one
-        parked behind ``media="not all"``), the ``html.light-theme``
-        palette overrides and share.js's theme wiring."""
-        event = self._share(chatId="chat-theme", html=self.BODY)
+    # A chat whose run_parallel panel fanned out one sub-agent, the
+    # sub-agent's transcript in its hidden section, as the chat page
+    # exports them.
+    FAN_OUT_BODY = (
+        '<div class="share-task" data-task-id="root"><div id="output">'
+        '<div class="ev tc collapsible tc-run-parallel" data-rp-subagents="sub-1">'
+        '<div class="tc-h collapse-header">run_parallel</div><pre>fan out</pre></div>'
+        '<div class="ev tc collapsible" id="bash-panel">'
+        '<div class="tc-h collapse-header">Bash</div><pre>ls -la</pre></div>'
+        "</div></div>"
+        '<div class="share-task share-subagent" data-task-id="sub-1"'
+        ' data-sub-title="Child" hidden><pre id="child-work">child work</pre></div>'
+    )
+
+    def test_the_pages_controls_work_in_a_browser(self) -> None:
+        """Opened from disk, the written page's own controls work: the
+        floating button switches the palette and the highlight.js theme
+        between dark and light, a panel header folds its panel, and the
+        fan-out's sub-agent tab swaps the transcript on screen."""
+        event = self._share(chatId="chat-controls", html=self.FAN_OUT_BODY, title="Fan")
         self.assertTrue(event["ok"], event)
-        page = Path(event["path"]).read_text(encoding="utf-8")
-        self.assertIn('id="share-theme-btn"', page)
-        self.assertIn('aria-label="Switch to light mode"', page)
-        self.assertIn('<style id="hljs-style-dark">', page)
-        self.assertIn('<style id="hljs-style-light" media="not all">', page)
-        # The light palette's overrides, keyed off the toggled class.
-        self.assertIn("html.light-theme,\n    body.remote-chat.light-theme {", page)
-        self.assertIn("--theme-editor-background: #f8fafc", page)
-        # share.js's toggle logic (markers that appear in the script
-        # only, never in this test's transcript body).
-        self.assertIn("kissShareTheme", page)
-        self.assertIn("Switch to dark mode", page)
-        self.assertIn("#share-theme-btn {", page)  # _SHARE_PAGE_CSS
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            try:
+                page = browser.new_page()
+                page.goto(Path(event["path"]).as_uri(), wait_until="load")
+                themes = []
+                for _ in range(2):
+                    themes.append(page.evaluate(_THEME_STATE_JS))
+                    page.click("#share-theme-btn")
+                themes.append(page.evaluate(_THEME_STATE_JS))
+                page.click("#bash-panel .collapse-header")
+                folded = page.eval_on_selector(
+                    "#bash-panel", "el => el.classList.contains('collapsed')",
+                )
+                tab = page.locator(".chat-tab.subagent-tab")
+                tab_label = tab.get_attribute("aria-label")
+                before = (page.is_visible("#output"), page.is_visible("#child-work"))
+                tab.click()
+                after = (page.is_visible("#output"), page.is_visible("#child-work"))
+            finally:
+                browser.close()
+        dark = ["Switch to light mode", False, "all", "not all", "#0b0f14"]
+        light = ["Switch to dark mode", True, "not all", "all", "#f8fafc"]
+        self.assertEqual(themes, [dark, light, dark])
+        self.assertTrue(folded)
+        self.assertEqual(tab_label, "Child")
+        self.assertEqual(before, (True, False))
+        self.assertEqual(after, (False, True))
 
     def test_transcript_starts_below_the_theme_toggle(self) -> None:
         """Rendered in a browser, the written page starts its transcript
@@ -242,17 +290,6 @@ class TestShareChatOverLocal(_LocalServerTestCase):
                 browser.close()
         self.assertGreater(bubble["right"], toggle["left"], (toggle, bubble))
         self.assertGreaterEqual(bubble["top"], toggle["bottom"], (toggle, bubble))
-
-    def test_share_page_carries_the_subagent_tab_strip(self) -> None:
-        # The page must ship everything the sub-agent tabs need with
-        # it: share.js's tab-strip code and the page CSS that pins the
-        # strip to the top and keeps unselected sections hidden.
-        event = self._share(chatId="tabs", html=self.BODY)
-        self.assertTrue(event["ok"], event)
-        page = Path(event["path"]).read_text()
-        self.assertIn("data-rp-subagents", page)
-        self.assertIn("#tab-bar", page)
-        self.assertIn(".share-task[hidden]", page)
 
     def test_chat_id_is_sanitized_into_the_filename(self) -> None:
         event = self._share(chatId="a/b c!*", html=self.BODY)
@@ -354,13 +391,9 @@ class TestShareChatOverLocal(_LocalServerTestCase):
 class TestShareChatTasksOverLocal(_LocalServerTestCase):
     """``shareChatTasks`` lists every task of a chat, oldest first."""
 
-    def setUp(self) -> None:
-        super().setUp()
-        self.saved_db = redirect_persistence(self.tmp.name)
-
-    def tearDown(self) -> None:
-        restore_persistence(self.saved_db)
-        super().tearDown()
+    def _before_start(self) -> None:
+        """Redirect the history database; it comes back after the daemon stopped."""
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmp.name))
 
     def _tasks(self, **fields: Any) -> dict[str, Any]:
         cmd: dict[str, Any] = {"type": "shareChatTasks"}
@@ -377,8 +410,6 @@ class TestShareChatTasksOverLocal(_LocalServerTestCase):
                 {"type": "tool_call", "name": "Bash", "command": content},
                 task_id=task_id,
             )
-        # timestamp is the ordering key; keep the rows distinct.
-        time.sleep(0.01)
         return task_id
 
     def _seed_half_budget(self, chat_id: str, task: str) -> str:
@@ -762,45 +793,41 @@ class TestShareChatOverWss(IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            self._port = int(sock.getsockname()[1])
-        self._orig_config: str | None = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        # Cleanups, each registered as its resource is taken (unittest
+        # skips asyncTearDown when the set-up fails); they run in
+        # reverse: the daemon stops, then the database and the config
+        # come back and the directory goes.
+        self._work_dir = self.enterContext(
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True),
+        )
+        config = user_config.CONFIG_PATH
+        self.addCleanup(
+            _restore_text, config, config.read_text() if config.exists() else None,
+        )
         save_config({"remote_password": _PASSWORD})
-        self._work_dir = tempfile.mkdtemp()
-        self._saved_db = redirect_persistence(self._work_dir)
+        self.addCleanup(restore_persistence, redirect_persistence(self._work_dir))
         self._server = RemoteAccessServer(
             host="127.0.0.1",
-            port=self._port,
+            port=0,
             work_dir=self._work_dir,
             use_tunnel=False,
         )
+        self.addAsyncCleanup(self._server.stop_async)
         await self._server.start_async()
 
-    async def asyncTearDown(self) -> None:
-        restore_persistence(self._saved_db)
-        await self._server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
-    async def test_share_over_wss_writes_page_and_replies(self) -> None:
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        async with await connect(
-            f"wss://127.0.0.1:{self._port}/ws", ssl=ctx,
+    @contextlib.asynccontextmanager
+    async def _authenticated(self) -> AsyncIterator[ClientConnection]:
+        """Connect to the daemon as the chat page does; yield the socket once ``auth_ok``."""
+        async with connect(
+            f"wss://127.0.0.1:{self._server.port}/ws", ssl=no_verify_ssl(),
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": _PASSWORD}))
-            while True:
-                msg = json.loads(
-                    await asyncio.wait_for(ws.recv(), timeout=10)
-                )
-                if msg.get("type") == "auth_ok":
-                    break
+            reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+            self.assertEqual(reply.get("type"), "auth_ok", reply)
+            yield ws
+
+    async def test_share_over_wss_writes_page_and_replies(self) -> None:
+        async with self._authenticated() as ws:
             await ws.send(json.dumps({
                 "type": "shareChat",
                 "chatId": "wss-chat",
@@ -809,12 +836,7 @@ class TestShareChatOverWss(IsolatedAsyncioTestCase):
                 "tabId": "tab-wss",
                 "password": _PASSWORD,
             }))
-            while True:
-                event = json.loads(
-                    await asyncio.wait_for(ws.recv(), timeout=10)
-                )
-                if event.get("type") == "share_done":
-                    break
+            event = await recv_until(ws.recv, "share_done", timeout=10)
         self.assertTrue(event["ok"], event)
         self.assertEqual(event["tabId"], "tab-wss")
         out = Path(self._work_dir) / "reports" / "chat-remote-chat-wss-chat.html"
@@ -829,37 +851,19 @@ class TestShareChatOverWss(IsolatedAsyncioTestCase):
             {"type": "tool_call", "name": "Bash", "command": "ls -la"},
             task_id=first,
         )
-        time.sleep(0.01)
         second, _ = th._add_task("second task", chat_id="wss-chat-2")
         th._append_chat_event(
             {"type": "tool_call", "name": "Bash", "command": "pwd"},
             task_id=second,
         )
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        async with await connect(
-            f"wss://127.0.0.1:{self._port}/ws", ssl=ctx,
-        ) as ws:
-            await ws.send(json.dumps({"type": "auth", "password": _PASSWORD}))
-            while True:
-                msg = json.loads(
-                    await asyncio.wait_for(ws.recv(), timeout=10)
-                )
-                if msg.get("type") == "auth_ok":
-                    break
+        async with self._authenticated() as ws:
             await ws.send(json.dumps({
                 "type": "shareChatTasks",
                 "chatId": "wss-chat-2",
                 "tabId": "tab-wss-2",
                 "password": _PASSWORD,
             }))
-            while True:
-                event = json.loads(
-                    await asyncio.wait_for(ws.recv(), timeout=10)
-                )
-                if event.get("type") == "share_tasks":
-                    break
+            event = await recv_until(ws.recv, "share_tasks", timeout=10)
         self.assertEqual(event["tabId"], "tab-wss-2")
         self.assertEqual(event["chatId"], "wss-chat-2")
         self.assertFalse(event["truncated"])
@@ -891,8 +895,9 @@ class TestShareChatTasksOfAMachine(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         # Cleanups, each registered as its resource starts, not asyncTearDown:
         # unittest skips the tear-down when the set-up fails.
-        self.tmpdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.tmpdir = self.enterContext(
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True),
+        )
         self.saved_db = redirect_persistence(self.tmpdir)
         self.addCleanup(restore_persistence, self.saved_db)
         mach.save_machines([])
@@ -913,7 +918,7 @@ class TestShareChatTasksOfAMachine(IsolatedAsyncioTestCase):
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(certfile),
+            host="127.0.0.1", port=0, certfile=str(certfile),
             keyfile=str(keyfile), url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
@@ -930,14 +935,14 @@ class TestShareChatTasksOfAMachine(IsolatedAsyncioTestCase):
         await self.writer.drain()
 
     async def _next(self, reply_type: str) -> dict[str, Any]:
-        """Return the next *reply_type* message of the local connection."""
-        for _ in range(300):
-            line = await asyncio.wait_for(self.reader.readline(), timeout=60.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == reply_type:
-                return msg
-        raise AssertionError(f"no {reply_type} reply")
+        """Return the next *reply_type* message of the local connection, within a minute."""
+        async with asyncio.timeout(60.0):
+            while True:
+                line = await self.reader.readline()
+                assert line, "local connection closed"
+                msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                if msg.get("type") == reply_type:
+                    return msg
 
     async def _share_tasks(self, **fields: Any) -> dict[str, Any]:
         """Ask ``shareChatTasks`` of ``chat-shared`` with *fields*; return the reply."""
@@ -995,15 +1000,17 @@ class TestShareChatTasksOfAMachine(IsolatedAsyncioTestCase):
                 "machine": "box",
             })
             await self._send({"type": "ping"})
-            while True:
-                line = await asyncio.wait_for(self.reader.readline(), timeout=10.0)
-                msg = json.loads(line.decode("utf-8"))
-                self.assertNotEqual(
-                    msg.get("type"), "share_tasks",
-                    "answered while the machine's link is held: not by the machine",
-                )
-                if msg.get("type") == "pong":
-                    break
+            async with asyncio.timeout(10.0):
+                while True:
+                    line = await self.reader.readline()
+                    assert line, "local connection closed"
+                    msg = json.loads(line.decode("utf-8"))
+                    self.assertNotEqual(
+                        msg.get("type"), "share_tasks",
+                        "answered while the machine's link is held: not by the machine",
+                    )
+                    if msg.get("type") == "pong":
+                        break
         reply = await self._next("share_tasks")
         self.assertEqual((reply["tabId"], reply["machine"]), ("tab-3", "box"))
         self.assertEqual(

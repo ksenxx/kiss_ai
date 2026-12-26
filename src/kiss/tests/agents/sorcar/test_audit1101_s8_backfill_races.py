@@ -31,6 +31,7 @@ from contextlib import closing
 from functools import partial
 from pathlib import Path
 
+from kiss.agents.sorcar import db_files
 from kiss.agents.sorcar.chat_summary import upsert_chat_summary
 from kiss.agents.sorcar.persistence import (
     _add_task,
@@ -152,7 +153,7 @@ def test_sea_backfill_keeps_the_sea_a_live_writer_supplied() -> None:
         child, _ = _add_task("do exact work", extra={"subagent": {"parent_task_id": parent}})
         _flush_chat_events()
         seen: list[str] = []
-        with closing(sqlite3.connect(home.kiss_home / "history.db")) as db:
+        with closing(db_files.connect(home.kiss_home / "history.db")) as db:
             db.set_trace_callback(partial(_live_writer_supplies_sea, child, seen))
             try:
                 counts = backfill_task_metadata(db)

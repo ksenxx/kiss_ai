@@ -179,6 +179,15 @@ function highlighted(win) {
   return rows(win).filter(r => r.classList.contains('history-active-task'));
 }
 
+/**
+ * `actual` holds exactly the elements of `expected`, in order.  Compared
+ * by identity: deepStrictEqual finds any two jsdom elements equal.
+ */
+function assertNodes(actual, expected, message) {
+  assert.strictEqual(actual.length, expected.length, message);
+  expected.forEach((node, i) => assert.strictEqual(actual[i], node, message));
+}
+
 function group(win, chatId) {
   const g = win.document.querySelector(
     `#history-list .history-chat-group[data-chat-id="${chatId}"]`,
@@ -221,18 +230,14 @@ function testVisibleTaskHighlightsAndScrolls() {
 
   showTask(win, 'chat-1', 2);
   const row = rowFor(win, 'chat-1', 2);
-  assert.deepStrictEqual(
-    highlighted(win),
-    [row],
-    'only the shown task is highlighted',
-  );
+  assertNodes(highlighted(win), [row], 'only the shown task is highlighted');
   assert.ok(activeChat(win, 'chat-1'), 'the shown chat is highlighted');
   assert.ok(!activeChat(win, 'chat-2'), 'the other chat is not');
   assert.ok(
     collapsed(win, 'chat-1') && collapsed(win, 'chat-2'),
     'the shown chat does not unfold on its own',
   );
-  assert.deepStrictEqual(
+  assertNodes(
     scrolled,
     [header(win, 'chat-1')],
     'the folded chat\u2019s header is scrolled into view once',
@@ -265,7 +270,7 @@ function testVisibleTaskHighlightsAndScrolls() {
   // A chat that names no task yet: its newest row stands in.
   showChatWithoutTask(win, 'chat-2');
   const newest = rowFor(win, 'chat-2', 3);
-  assert.deepStrictEqual(highlighted(win), [newest]);
+  assertNodes(highlighted(win), [newest]);
   assert.strictEqual(scrolled.length, 2);
   assert.strictEqual(scrolled[1], header(win, 'chat-2'));
 
@@ -288,10 +293,10 @@ function testTaskBeforeHistoryAppliesOnRender() {
   scrolled.length = 0;
   sendHistory(win, posted, threeSessions());
   const row = rowFor(win, 'chat-1', 1);
-  assert.deepStrictEqual(highlighted(win), [row]);
+  assertNodes(highlighted(win), [row]);
   assert.ok(activeChat(win, 'chat-1') && !activeChat(win, 'chat-2'));
   assert.ok(collapsed(win, 'chat-1'), 'the panel is still folded');
-  assert.deepStrictEqual(
+  assertNodes(
     scrolled,
     [header(win, 'chat-1')],
     'the pending scroll lands with the rows, on the folded chat\u2019s header',
@@ -319,7 +324,7 @@ function testRefreshAndRebuildKeepHighlight() {
     before,
     'fast path kept the row',
   );
-  assert.deepStrictEqual(highlighted(win), [before]);
+  assertNodes(highlighted(win), [before]);
   assert.ok(activeChat(win, 'chat-1'), 'the chat highlight is kept');
   assert.strictEqual(
     scrolled.length,
@@ -327,23 +332,19 @@ function testRefreshAndRebuildKeepHighlight() {
     'an identical refresh does not scroll',
   );
 
-  // Changed data: the list is rebuilt for the view it showed.  The
-  // fresh row is highlighted and nothing is scrolled into view: the
-  // list stays where the user left it.
+  // Changed data: the chat is rebuilt for the view the list showed.
+  // The fresh row is highlighted and nothing is scrolled into view:
+  // the list stays where the user left it.
   const changed = threeSessions();
-  changed[0].tokens = 4242;
+  changed[2].tokens = 4242;
   send(win, {type: 'tasks_updated'});
   sendHistory(win, posted, changed);
   const after = rowFor(win, 'chat-1', 1);
   assert.notStrictEqual(after, before, 'the row was rebuilt');
-  assert.deepStrictEqual(highlighted(win), [after]);
+  assertNodes(highlighted(win), [after]);
   assert.ok(activeChat(win, 'chat-1') && !activeChat(win, 'chat-2'));
   assert.ok(!collapsed(win, 'chat-1'), 'the user\u2019s unfold survives');
-  assert.deepStrictEqual(
-    scrolled,
-    [],
-    'a rebuild of the same view scrolls nothing',
-  );
+  assertNodes(scrolled, [], 'a rebuild of the same view scrolls nothing');
 
   // Rows asked with another search are another view of the list: it
   // starts at its top and goes to the row of the task on screen.
@@ -353,8 +354,8 @@ function testRefreshAndRebuildKeepHighlight() {
   sendHistory(win, posted, threeSessions().slice(1));
   const found = rowFor(win, 'chat-1', 1);
   assert.notStrictEqual(found, after, 'the search built its own rows');
-  assert.deepStrictEqual(highlighted(win), [found]);
-  assert.deepStrictEqual(scrolled, [found], 'a new view goes to the row');
+  assertNodes(highlighted(win), [found]);
+  assertNodes(scrolled, [found], 'a new view goes to the row');
   win.close();
   console.log('PASS refreshes and rebuilds keep the highlight');
 }
@@ -382,17 +383,17 @@ function testTheListIsTheUsersWhileTheyAreAtIt() {
     gesture(rowFor(win, 'chat-1', task), type);
     task = 3 - task;
     showTask(win, 'chat-1', task);
-    assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', task)]);
-    assert.deepStrictEqual(scrolled, [], type + ' in the list keeps it');
+    assertNodes(highlighted(win), [rowFor(win, 'chat-1', task)]);
+    assertNodes(scrolled, [], type + ' in the list keeps it');
     // A task that begins to run there asks for no scroll either.
     tabRuns(win, true);
     tabRuns(win, false);
-    assert.deepStrictEqual(scrolled, [], type + ': a run scrolls nothing');
+    assertNodes(scrolled, [], type + ': a run scrolls nothing');
     // Away from the list: the next task is scrolled to again.
     gesture(box, type);
     task = 3 - task;
     showTask(win, 'chat-1', task);
-    assert.deepStrictEqual(
+    assertNodes(
       scrolled,
       [rowFor(win, 'chat-1', task)],
       type + ' elsewhere gives the list back',
@@ -408,12 +409,12 @@ function testTheListIsTheUsersWhileTheyAreAtIt() {
   completedBox.dispatchEvent(new win.Event('change', {bubbles: true}));
   task = 3 - task;
   showTask(win, 'chat-1', task);
-  assert.deepStrictEqual(scrolled, [], 'the hidden row waits');
+  assertNodes(scrolled, [], 'the hidden row waits');
   gesture(group(win, 'chat-2'), 'wheel');
   completedBox.checked = true;
   completedBox.dispatchEvent(new win.Event('change', {bubbles: true}));
   assert.strictEqual(rowFor(win, 'chat-1', task).style.display, '');
-  assert.deepStrictEqual(scrolled, [], 'the wait ended with the user\u2019s wheel');
+  assertNodes(scrolled, [], 'the wait ended with the user\u2019s wheel');
   win.close();
   console.log('PASS the list is the user\u2019s to place while they are at it');
 }
@@ -446,7 +447,7 @@ function testAnotherViewStartsAtItsTop() {
   list.dispatchEvent(new win.WheelEvent('wheel', {bubbles: true}));
   sendHistory(win, posted, found);
   assert.strictEqual(list.scrollTop, 0, 'another view starts at its top');
-  assert.deepStrictEqual(scrolled, [], 'the list is the user\u2019s');
+  assertNodes(scrolled, [], 'the list is the user\u2019s');
 
   // A search that finds the very rows on screen keeps them, and is
   // another view all the same: the user elsewhere, it goes to the row.
@@ -457,13 +458,13 @@ function testAnotherViewStartsAtItsTop() {
   sendHistory(win, posted, found);
   assert.strictEqual(rowFor(win, 'chat-1', 1), kept, 'the rows are kept');
   assert.strictEqual(list.scrollTop, 0);
-  assert.deepStrictEqual(scrolled, [kept]);
+  assertNodes(scrolled, [kept]);
 
   // So is another grouping of the rows the list holds.
   leaveListAt(300);
   pressFilterOption(win, 'group', 'None');
   assert.strictEqual(list.scrollTop, 0);
-  assert.deepStrictEqual(scrolled, [rowByTitle(win, 'chat one, first')]);
+  assertNodes(scrolled, [rowByTitle(win, 'chat one, first')]);
 
   // The list built again while a search is on its way shows the rows
   // of the search before it: the answer, when it lands, is another
@@ -474,7 +475,7 @@ function testAnotherViewStartsAtItsTop() {
   found[0].tokens = 7;
   sendHistory(win, posted, found);
   assert.strictEqual(list.scrollTop, 0);
-  assert.deepStrictEqual(scrolled, [rowFor(win, 'chat-1', 1)]);
+  assertNodes(scrolled, [rowFor(win, 'chat-1', 1)]);
   win.close();
   console.log('PASS another view starts at the top of the list');
 }
@@ -499,7 +500,7 @@ function testFoldIsTheUsersAlone() {
   showTask(win, 'chat-1', 1);
   assert.ok(!collapsed(win, 'chat-1'), 'moving back keeps the unfold');
   const row = rowFor(win, 'chat-1', 1);
-  assert.deepStrictEqual(highlighted(win), [row]);
+  assertNodes(highlighted(win), [row]);
   assert.ok(activeChat(win, 'chat-1') && !activeChat(win, 'chat-2'));
   assert.strictEqual(scrolled.length, 1);
   assert.strictEqual(scrolled[0], row, 'the row itself is scrolled to');
@@ -514,9 +515,9 @@ function testFoldIsTheUsersAlone() {
   send(win, {type: 'tasks_updated'});
   sendHistory(win, posted, changed);
   assert.ok(collapsed(win, 'chat-1'), 'the fold survives a rebuild');
-  assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 1)]);
+  assertNodes(highlighted(win), [rowFor(win, 'chat-1', 1)]);
   assert.ok(activeChat(win, 'chat-1'));
-  assert.deepStrictEqual(scrolled, [], 'the same view built again scrolls nothing');
+  assertNodes(scrolled, [], 'the same view built again scrolls nothing');
 
   // Moving away and back no longer unfolds it either: the header is
   // scrolled to, the highlighted row being hidden inside.
@@ -524,8 +525,8 @@ function testFoldIsTheUsersAlone() {
   scrolled.length = 0;
   showTask(win, 'chat-1', 2);
   assert.ok(collapsed(win, 'chat-1'), 'moving back keeps the fold');
-  assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 2)]);
-  assert.deepStrictEqual(
+  assertNodes(highlighted(win), [rowFor(win, 'chat-1', 2)]);
+  assertNodes(
     scrolled,
     [header(win, 'chat-1')],
     'the header stands in for the hidden row',
@@ -551,7 +552,7 @@ function testRunningTaskDoesNotUnfold() {
     !group(win, 'chat-1').classList.contains('history-active-running'),
     'the tab on screen runs nothing: no running mark',
   );
-  assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 2)]);
+  assertNodes(highlighted(win), [rowFor(win, 'chat-1', 2)]);
 
   // The user unfolds it; the task finishing (a rebuild) keeps that.
   clickChevron(win, 'chat-1');
@@ -592,11 +593,11 @@ function testRunningTabUnfoldsItsChat() {
   assert.ok(!collapsed(win, 'chat-1'), 'the running task unfolds its chat');
   assert.ok(collapsed(win, 'chat-2'), 'no other chat unfolds');
   assert.deepStrictEqual(marks(), [true, true, false]);
-  assert.deepStrictEqual(scrolled, [rowFor(win, 'chat-1', 2)]);
+  assertNodes(scrolled, [rowFor(win, 'chat-1', 2)]);
   // Another task of the chat on screen, which does not run: the chat
   // keeps the mark, the row shown has none.
   showTask(win, 'chat-1', 1);
-  assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 1)]);
+  assertNodes(highlighted(win), [rowFor(win, 'chat-1', 1)]);
   assert.deepStrictEqual(marks(), [true, false, false]);
   showTask(win, 'chat-1', 2);
 
@@ -618,7 +619,7 @@ function testRunningTabUnfoldsItsChat() {
   scrolled.length = 0;
   tabRuns(win, false);
   assert.deepStrictEqual(marks(), [false, false, false]);
-  assert.deepStrictEqual(scrolled, [], 'the end of a task scrolls nothing');
+  assertNodes(scrolled, [], 'the end of a task scrolls nothing');
   assert.ok(activeChat(win, 'chat-1'), 'the chat is still the one on screen');
   win.close();
 
@@ -657,7 +658,7 @@ function testFilteredRowWaitsForTheFilter() {
 
   scrolled.length = 0;
   showTask(win, 'chat-1', 1);
-  assert.deepStrictEqual(highlighted(win), [row], 'the hidden row is marked');
+  assertNodes(highlighted(win), [row], 'the hidden row is marked');
   assert.strictEqual(scrolled.length, 0, 'a hidden row is not scrolled to');
 
   // Showing completed tasks again lands the pending scroll.
@@ -687,7 +688,7 @@ function testPagePaintsFromOwnTabs() {
   sendHistory(win, posted, threeSessions());
   // The visible tab is bound to chat-1 but names no task yet: the
   // chat's newest row stands in.
-  assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-1', 2)]);
+  assertNodes(highlighted(win), [rowFor(win, 'chat-1', 2)]);
 
   send(win, {
     type: 'task_settings',
@@ -696,11 +697,7 @@ function testPagePaintsFromOwnTabs() {
     settings: {model: 'm', chat_id: 'chat-1', task_id: 1, start_ts: 1},
   });
   const own = rowFor(win, 'chat-1', 1);
-  assert.deepStrictEqual(
-    highlighted(win),
-    [own],
-    'the tab\u2019s own task takes over',
-  );
+  assertNodes(highlighted(win), [own], 'the tab\u2019s own task takes over');
   assert.ok(
     scrolled.includes(header(win, 'chat-1')),
     'the folded chat\u2019s header is scrolled into view',
@@ -710,7 +707,7 @@ function testPagePaintsFromOwnTabs() {
 
   // Switching to the other chat (the Chats panel's pick) follows it.
   win._testApi.switchToTab('other-1');
-  assert.deepStrictEqual(highlighted(win), [rowFor(win, 'chat-2', 3)]);
+  assertNodes(highlighted(win), [rowFor(win, 'chat-2', 3)]);
   assert.ok(activeChat(win, 'chat-2') && !activeChat(win, 'chat-1'));
   assert.ok(collapsed(win, 'chat-1') && collapsed(win, 'chat-2'));
   win.close();

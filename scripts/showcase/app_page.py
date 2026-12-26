@@ -60,12 +60,14 @@ def showcase_data() -> dict[str, Any]:
     return data
 
 
-# What the page has that the tour leaves out, of the Apps grid: the Office tile, which opens
-# KISS Office, a private feature (singularity/office) that the public repository lacks, and
-# the tiles that a release has in the place of the enterprise version's apps (KISS Office,
-# KISS Connect, SDLC, Baby TV), which open nothing (``data-enterprise`` in ``chat.html``).
+# What the page has that the tour leaves out, of the Apps grid: the tiles that open the apps
+# of KISS Office (Documents, Presentations, Spreadsheets), a private feature
+# (singularity/office) that the public repository lacks, and the tiles that a release has
+# in the place of the enterprise version's apps (those three, KISS Meetings, KISS Connect,
+# SDLC, Baby TV), which open nothing (``data-enterprise`` in ``chat.html``).
 LEFT_OUT = (
-    "<style>#office-btn, .launcher-tile[data-enterprise] { display: none !important; }</style>"
+    "<style>.launcher-tile[data-office-app], .launcher-tile[data-enterprise] "
+    "{ display: none !important; }</style>"
 )
 
 

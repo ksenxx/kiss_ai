@@ -39,37 +39,66 @@ S3-14  (verification) ``JsonPrinter.cleanup_task`` prunes the task's
 
 The tests use real threads, a real ``AgentServer``, a real
 ``JsonPrinter``, and a real temporary SQLite database.  The only
-harness device is the repo-standard parent-run proxy (also used by
-``test_task_start_refreshes_history.py``) that lets the FULL production
-task lifecycle in ``_run_task``/``_run_task_inner`` execute without a
-live LLM call.
+harness device is a local stand-in model endpoint: the FULL production
+task lifecycle in ``_run_task``/``_run_task_inner`` executes, the
+agent's run loop included, without a live LLM call.
 """
 
 from __future__ import annotations
 
-import random
 import shutil
-import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer, _subagent_is_done
 from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import init_repo, redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    init_repo,
+    join_run_workers,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+    tool_names,
+)
+from kiss.tests.server.pause import Pause
+
+
+def _private_persistence(case: unittest.TestCase) -> str:
+    """Give *case* a private temp dir and history DB, both undone by its cleanups."""
+    tmpdir = tempfile.mkdtemp()
+    case.addCleanup(shutil.rmtree, tmpdir, True)
+    case.addCleanup(restore_persistence, redirect_persistence(tmpdir))
+    case.addCleanup(clear_agent_states)
+    return tmpdir
+
+
+def _start_held_worker(case: unittest.TestCase, release: threading.Event) -> threading.Thread:
+    """Start a worker that waits for *release* (60 s at most); the cleanups free and join it."""
+    worker = threading.Thread(target=release.wait, args=(60,), daemon=True)
+    worker.start()
+    case.addCleanup(worker.join, 10)
+    case.addCleanup(release.set)  # runs first: cleanups run last-in, first-out
+    return worker
 
 
 def _count_followup_rows(task_id: str) -> int:
     """Count persisted ``followup_suggestion`` event rows for *task_id*."""
     th._flush_chat_events()
-    conn = sqlite3.connect(th._DB_PATH)
+    conn = db_files.connect(th._DB_PATH)
     try:
         row = conn.execute(
             "SELECT COUNT(*) FROM events WHERE task_id = ? "
@@ -91,13 +120,10 @@ class TestStartupWindowInput(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        _private_persistence(self)
         self.server = AgentServer()
         self.tab_id = "s305-tab"
-        self.release = threading.Event()
-        worker = threading.Thread(target=self.release.wait, daemon=True)
-        worker.start()
+        worker = _start_held_worker(self, threading.Event())
         with self.server._state_lock:
             state = agent_state.AgentState(
                 "s305-run-key",
@@ -108,16 +134,6 @@ class TestStartupWindowInput(unittest.TestCase):
             state.task_thread = worker
             agent_state.register(state)
         self.state = state
-        # Race tests: jitter the window a little before acting.
-        time.sleep(random.uniform(0.001, 0.05))
-
-    def tearDown(self) -> None:
-        self.release.set()
-        if self.state.task_thread is not None:
-            self.state.task_thread.join(timeout=5)
-        agent_state.agent_states.clear()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_second_run_during_startup_window_is_queued(self) -> None:
         self.server._handle_command({
@@ -181,17 +197,9 @@ class TestSubagentDoneConsistency(unittest.TestCase):
     """S3-09: ``_subagent_is_done`` must agree with reattachment."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        _private_persistence(self)
         self.server = AgentServer()
         self.task_id = "s309-task-row-id"
-        self.release = threading.Event()
-
-    def tearDown(self) -> None:
-        self.release.set()
-        agent_state.agent_states.clear()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _install_state(self, *, active: bool, thread_alive: bool) -> None:
         with self.server._state_lock:
@@ -203,17 +211,12 @@ class TestSubagentDoneConsistency(unittest.TestCase):
                 is_task_active=active,
             )
             if thread_alive:
-                worker = threading.Thread(
-                    target=self.release.wait, daemon=True,
-                )
-                worker.start()
-                state.task_thread = worker
+                state.task_thread = _start_held_worker(self, threading.Event())
             agent_state.register(state)
 
     def test_active_state_is_not_done(self) -> None:
         """Startup gap: registry entry active, no thread installed yet."""
         self._install_state(active=True, thread_alive=False)
-        time.sleep(random.uniform(0.001, 0.05))
         self.assertFalse(
             _subagent_is_done(self.task_id),
             "a live registered state owning the task id means the "
@@ -258,29 +261,19 @@ class TestFollowupSinglePersistence(unittest.TestCase):
     synchronously — BEFORE ``cleanup_task`` — while the run's agent is
     still resolvable through the registry with a live
     ``_last_task_id`` (the very condition under which a plain
-    ``broadcast`` auto-persists).  Exercises the exact primitive pair
-    ``_run_task`` uses against a real ``JsonPrinter``, a real
-    ``ChatSorcarAgent`` in the task-keyed registry and a real SQLite DB:
-
-    * a plain ``broadcast`` + explicit append double-persists (the
-      defect mechanism);
-    * ``broadcast_transient`` + explicit append persists ONE row and
-      still delivers one ``tabId``-stamped copy to every watching tab.
+    ``broadcast`` auto-persists).  This control shows, against a real
+    ``JsonPrinter``, a real ``ChatSorcarAgent`` in the task-keyed
+    registry and a real SQLite DB, that a plain ``broadcast`` plus the
+    runner's explicit append double-persists (the defect mechanism).
+    The runner's own completion path (one persisted row, one
+    ``tabId``-stamped copy per watching tab) is driven end to end by
+    ``test_suggested_next_task_e2e.py``.
     """
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        _private_persistence(self)
         self.server = AgentServer()
         self.printer = self.server.printer
-        self.delivered: list[dict[str, object]] = []
-        original_broadcast = self.printer.broadcast
-
-        def _capturing_broadcast(event: dict[str, object]) -> None:
-            self.delivered.append(dict(event))
-            original_broadcast(event)
-
-        self.printer.broadcast = _capturing_broadcast  # type: ignore[method-assign]
         task_id, _chat_id = th._add_task("s308 follow-up persistence task")
         self.task_id = str(task_id)
         self.agent = ChatSorcarAgent("s308-agent")
@@ -292,18 +285,8 @@ class TestFollowupSinglePersistence(unittest.TestCase):
             is_task_active=True,
         )
         agent_state.register(state)
-        # The launching tab is subscribed like any viewer (the runner
-        # does it once the row is allocated); a transient reaches the
-        # task's current subscribers only, never an unsubscribed origin.
         self.printer.subscribe_tab(self.task_id, "s308-launch-tab")
-        self.printer.subscribe_tab(self.task_id, "s308-viewer-tab")
-
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
-        with self.printer._lock:
-            self.printer._subscribers.pop(self.task_id, None)
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(self.printer.cleanup_task, self.task_id, subscriber_linger_seconds=0)
 
     def _event(self, text: str) -> dict[str, object]:
         return {"type": "followup_suggestion", "text": text}
@@ -324,51 +307,35 @@ class TestFollowupSinglePersistence(unittest.TestCase):
             "defect mechanism the transient broadcast avoids",
         )
 
-    def test_transient_broadcast_persists_once_and_reaches_viewers(self) -> None:
-        event = self._event("transient follow-up")
-        self.printer.broadcast_transient(
-            dict(event), task_id=self.task_id, tab_id="s308-launch-tab",
-        )
-        th._append_chat_event(dict(event), task_id=self.task_id)
-        self.assertEqual(
-            _count_followup_rows(self.task_id),
-            1,
-            "the explicit append must be the single persistence path",
-        )
-        copies = [
-            e for e in self.delivered if e.get("type") == "followup_suggestion"
-        ]
-        self.assertEqual(
-            sorted(str(e.get("tabId")) for e in copies),
-            ["s308-launch-tab", "s308-viewer-tab"],
-            "one tabId-stamped copy per watching tab",
-        )
-        self.assertTrue(all(e["text"] == "transient follow-up" for e in copies))
 
+class _HeldModel:
+    """A stand-in model's responder: note a run's request, wait for :attr:`release`, end the run.
 
-class _CompletingParentRun:
-    """Repo-standard parent-run proxy: blocks, then returns success.
-
-    Lets the FULL production ``_run_task``/``_run_task_inner`` lifecycle
-    execute without a live LLM call (same harness as
-    ``test_task_start_refreshes_history.py``).
+    The run's real loop waits in its model call meanwhile, inside the
+    FULL production ``_run_task``/``_run_task_inner`` lifecycle;
+    ``expired`` is set when the wait ended after 60 s without a release.
     """
 
     def __init__(self) -> None:
-        self.entered_event = threading.Event()
-        self.release_event = threading.Event()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.expired = False
 
-    def install(self) -> Any:
-        parent = cast(Any, SorcarAgent.__mro__[1])
-        original = parent.run
+    def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Answer *request* with ``finish``: a run's own once released."""
+        if "finish" in tool_names(request):
+            self.entered.set()
+            self.expired = not self.release.wait(60)
+        return finish_response()
 
-        def _run_proxy(self_agent: object, **kwargs: object) -> str:
-            self.entered_event.set()
-            self.release_event.wait(timeout=15)
-            return "success: true\nsummary: done\n"
 
-        parent.run = _run_proxy
-        return original
+def _db_opened_at(
+    thread: threading.Thread, path: Path, seen: threading.Event, _frame_locals: dict[str, Any],
+) -> bool:
+    """Pause matcher at ``_get_db``: note *thread* opening the DB while it is *path*; never hold."""
+    if threading.current_thread() is thread and th._DB_PATH == path:
+        seen.set()
+    return False
 
 
 class TestCleanupExceptionSafety(unittest.TestCase):
@@ -382,41 +349,39 @@ class TestCleanupExceptionSafety(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        self.tmpdir = _private_persistence(self)
         init_repo(self.tmpdir)
         self.server = AgentServer()
-        self.blocker = _CompletingParentRun()
-        self.original_run = self.blocker.install()
+        self.blocker = _HeldModel()
+        self.standin = StandInModelServer(self.blocker)
+        self.addCleanup(self.standin.stop)
+        self.addCleanup(self.blocker.release.set)
         self.tab_id = "s307-tab"
 
-    def tearDown(self) -> None:
-        self.blocker.release_event.set()
-        with self.server._state_lock:
-            state = agent_state.find_by_tab(self.tab_id)
-        if state is not None and state.task_thread is not None:
-            state.task_thread.join(timeout=15)
-        cast(Any, SorcarAgent.__mro__[1]).run = self.original_run
-        agent_state.agent_states.clear()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_state_sheds_activity_when_persistence_crashes(self) -> None:
+        # Registered before the run starts, so they run before the set-up's
+        # cleanups stop the model and restore the DB: release the run, then
+        # join its worker (bounded, asserted) even when it never got admitted.
+        self.addCleanup(join_run_workers, set(threading.enumerate()))
+        self.addCleanup(self.blocker.release.set)
         self.server._handle_command({
             "type": "run",
             "prompt": "task whose cleanup persistence crashes",
-            "model": "claude-opus-4-6",
+            "model": STANDIN_MODEL,
+            "modelConfig": self.standin.model_config,
+            "classifyTasks": False,
             "workDir": self.tmpdir,
             "tabId": self.tab_id,
         })
         self.assertTrue(
-            self.blocker.entered_event.wait(timeout=15),
+            self.blocker.entered.wait(timeout=30),
             "the agent run never started",
         )
         with self.server._state_lock:
             state = agent_state.find_by_tab(self.tab_id)
-        self.assertIsNotNone(state)
         assert state is not None
+        worker = state.task_thread
+        assert worker is not None
 
         rows = th._load_history(limit=1)
         self.assertTrue(rows, "the task row must exist while running")
@@ -431,13 +396,16 @@ class TestCleanupExceptionSafety(unittest.TestCase):
         bad = Path(self.tmpdir) / "db-as-directory"
         bad.mkdir()
         th._DB_PATH = bad
-        time.sleep(random.uniform(0.001, 0.05))
 
-        self.blocker.release_event.set()
-        assert state.task_thread is not None
-        state.task_thread.join(timeout=15)
-        self.assertFalse(
-            state.task_thread is not None and state.task_thread.is_alive()
+        crashed = threading.Event()
+        with Pause(th._get_db.__code__, partial(_db_opened_at, worker, bad, crashed)):
+            self.blocker.release.set()
+            worker.join(timeout=30)
+        self.assertFalse(worker.is_alive(), "the task thread never finished")
+        self.assertFalse(self.blocker.expired, "the run was released by its fail-safe")
+        self.assertTrue(
+            crashed.is_set(),
+            "the task's cleanup never reached the database at the broken path",
         )
 
         self.assertFalse(

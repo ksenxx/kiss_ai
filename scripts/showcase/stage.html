@@ -167,15 +167,49 @@ window.stage = (function () {
     ring.style.opacity = String(1 - ripple.phase);
   }
 
-  // Put every endless animation (spinners, pulses) of `doc` at `ms` of
-  // the film's own time, so a photograph does not depend on the moment
-  // it is taken.  Animations that end (a menu fading in) run by themselves.
+  // How long each endless animation has played, in the film's own time,
+  // and the film's time at the last photograph.
+  const played = new WeakMap();
+  let filmMs = 0;
+
+  // Whether the page lets `animation`, one of `all` those of its document,
+  // run.  The film pauses every endless animation to set its time, so the
+  // animation's own state says nothing of that; the style of the element
+  // it plays on does.  A name the element lists twice plays twice, in the
+  // order of the list, which is the order of `all`: the animation's place
+  // among those of its name tells which of the listed states is its own.
+  function runs(animation, all) {
+    const target = animation.effect.target;
+    const name = animation.animationName;
+    if (!name || !target) return true;
+    const pseudo = animation.effect.pseudoElement || null;
+    const style = target.ownerDocument.defaultView.getComputedStyle(target, pseudo);
+    const twins = all.filter(function (other) {
+      return other.animationName === name && other.effect && other.effect.target === target &&
+        (other.effect.pseudoElement || null) === pseudo;
+    });
+    const names = style.animationName.split(', ');
+    let at = -1;
+    for (let twin = twins.indexOf(animation); twin >= 0; twin--) at = names.indexOf(name, at + 1);
+    const states = style.animationPlayState.split(', ');
+    return states[at % states.length] !== 'paused';
+  }
+
+  // Move every endless animation (spinners, pulses) of `doc` on by `ms`
+  // of the film's own time, so a photograph does not depend on the moment
+  // it is taken.  One that the page holds paused stays where it is, as it
+  // does in the product: the backdrop drifts only while a task runs
+  // (main.css: aurora-drift).  Animations that end (a menu fading in) run
+  // by themselves.
   function scrub(doc, ms) {
-    for (const animation of doc.getAnimations()) {
+    const all = doc.getAnimations();
+    for (const animation of all) {
       const timing = animation.effect && animation.effect.getComputedTiming();
       if (!timing || timing.iterations !== Infinity) continue;
+      const at = (played.get(animation) || 0) + (runs(animation, all) ? ms : 0);
+      played.set(animation, at);
       animation.pause();
-      animation.currentTime = ms;
+      animation.currentTime = at;
     }
   }
 
@@ -201,8 +235,10 @@ window.stage = (function () {
       'translate(' + shot.camera.x + 'px,' + shot.camera.y + 'px) scale(' + shot.camera.scale + ')';
     drawCursor(shot.cursor);
     drawRipple(shot.ripple);
-    scrub(document, shot.ms);
-    if (app) scrub(app, shot.ms);
+    const step = shot.ms - filmMs;
+    filmMs = shot.ms;
+    scrub(document, step);
+    if (app) scrub(app, step);
   }
 
   return {configure: configure, frame: frame};

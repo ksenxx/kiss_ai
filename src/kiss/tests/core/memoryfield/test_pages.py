@@ -6,13 +6,10 @@ if the directory tree is swapped underneath a live ``MemoryDir``; it stays as
 defence in depth.
 """
 
-import contextlib
 import errno
 import os
 import stat
-import sys
 import threading
-import time
 from collections.abc import Callable
 from datetime import datetime
 from functools import partial
@@ -31,6 +28,7 @@ from kiss.core.memoryfield.pages import (
     slugify,
     split_frontmatter,
 )
+from kiss.tests.core.memoryfield.support import CallCount, assert_not_waited_on, profiled
 
 # --- names ---------------------------------------------------------------
 
@@ -119,10 +117,13 @@ def test_provenance_follows_the_standard_keys_and_only_code_sets_who_wrote(
     (tmp_path / "old.md").write_text(
         "---\nupdated: '2020-01-01T00:00:00Z'\n---\nOld.\n", encoding="utf-8"
     )
+    before = now_iso()
     merged = memory.write(
-        "old", "---\nupdated: '2030-01-01T00:00:00Z'\n---\nMerged.", extra={"writer": "quiz"}
+        "old", "---\nupdated: '9999-01-01T00:00:00Z'\n---\nMerged.", extra={"writer": "quiz"}
     ).frontmatter
-    assert merged["verified"] == "2020-01-01T00:00:00Z" < merged["updated"] < "2030"
+    after = now_iso()
+    assert merged["verified"] == "2020-01-01T00:00:00Z"
+    assert before <= merged["updated"] <= after  # the time of the write, not the body's
     checked = memory.write("old", "Checked.", extra={"writer": "agent"}).frontmatter
     assert "2020-01-01T00:00:00Z" < checked["verified"] == checked["updated"]
 
@@ -264,25 +265,11 @@ def test_a_conditional_write_or_delete_acts_only_on_the_text_that_was_read(tmp_p
     assert (tmp_path / "empty.md").read_bytes() == b""
 
 
-class _PagePathCalls:
-    """Profile hook: counts the calls of ``MemoryDir.page_path`` made while it is installed."""
-
-    count = 0
-
-    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
-        if event == "call" and frame.f_code is MemoryDir.page_path.__code__:
-            self.count += 1
-
-
 def _page_path_calls(operation: Callable[..., object], *args: str) -> int:
     """Run ``operation(*args)`` and return how many times it validated a page path."""
-    calls = _PagePathCalls()
-    previous = sys.getprofile()
-    sys.setprofile(calls)
-    try:
+    calls = CallCount(MemoryDir.page_path.__code__)
+    with profiled(calls):
         operation(*args)
-    finally:
-        sys.setprofile(previous)
     return calls.count
 
 
@@ -375,12 +362,8 @@ def test_memory_writes_replace_a_link_instead_of_following_it(tmp_path: Path) ->
     memory.delete("lesson")
     assert not tombstone.is_symlink()
     assert datetime.strptime(tombstone.read_text().strip(), "%Y-%m-%dT%H:%M:%SZ")
-    previous = sys.getprofile()
-    sys.setprofile(_PlantsALink(root / "raced.md", outside))
-    try:
+    with profiled(_PlantsALink(root / "raced.md", outside)):
         memory.write("raced", "a raced page")
-    finally:
-        sys.setprofile(previous)
     assert not (root / "raced.md").is_symlink() and memory.read("raced").body == "a raced page\n"
     assert outside.read_text() == "unrelated file\n"
 
@@ -425,15 +408,7 @@ def test_a_named_pipe_at_a_page_name_is_refused_not_waited_on(tmp_path: Path) ->
     seen: list[object] = []
     caller = threading.Thread(target=_use_the_piped_page, args=(memory, seen), daemon=True)
     caller.start()
-    caller.join(30)
-    waited = caller.is_alive()
-    cleanup_ends = time.monotonic() + 10
-    # An end of file ends each wait on the pipe, and the hold of the lock.
-    while caller.is_alive() and time.monotonic() < cleanup_ends:
-        with contextlib.suppress(OSError):  # ENXIO: nobody waits on the pipe right now
-            os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
-        caller.join(0.05)
-    assert not waited, f"waited on the pipe; still stuck after the cleanup: {caller.is_alive()}"
+    assert_not_waited_on(caller, pipe)
     assert seen == [errno.EINVAL, errno.EINVAL, "body"]
     assert stat.S_ISFIFO(pipe.lstat().st_mode) and memory.page_names() == ["normal"]
 

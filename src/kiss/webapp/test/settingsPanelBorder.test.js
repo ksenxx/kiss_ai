@@ -11,8 +11,9 @@
 // (remote-codex.css) picks the hairline colour.  It floats over
 // nothing, so it casts no elevation shadow.
 // The hairline colour comes from a theme variable (never a hard-coded
-// colour) so each palette picks its own shade, and no later rule may
-// repaint it.
+// colour) so each palette picks its own shade.  Whether a later rule
+// repaints it is measured in Chromium, on the computed border, by
+// src/kiss/tests/webapp/test_remote_stylesheet_cascade_sweep1030.py.
 //
 // This suite is a deliberate cssRule exception to the rule that a test
 // checks what the user sees: it reads the stylesheet text.  Every value
@@ -80,41 +81,6 @@ function testRemoteSurfaceUsesHairline() {
   console.log('PASS remote-codex.css keeps the hairline on remote');
 }
 
-function testNoLaterRuleOverridesTheBorder() {
-  // No rule targeting the panel in either stylesheet may repaint any
-  // part of its border (border, border-color, or a per-side shorthand)
-  // away from the theme hairline.  Grouped selector lists are checked
-  // per-selector, so a rule shared with #settings-panel-close is still
-  // scanned when the list also names the panel itself.
-  for (const [name, css] of [
-    ['main.css', MAIN_CSS],
-    ['remote-codex.css', REMOTE_CSS],
-  ]) {
-    const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
-    const re = /([^{}]+)\{([^{}]*)\}/g;
-    let m;
-    while ((m = re.exec(stripped)) !== null) {
-      const targetsPanel = m[1]
-        .split(',')
-        .some((sel) => /#settings-panel(?![\w-])/.test(sel));
-      if (!targetsPanel) continue;
-      const sel = m[1].trim();
-      const borderRe = /(border(?:-(?:left|right|top|bottom))?(?:-color)?)\s*:\s*([^;]+)/g;
-      let d;
-      while ((d = borderRe.exec(m[2])) !== null) {
-        const value = d[2].trim();
-        assert.ok(
-          /var\(--settings-border/.test(value) || /^(none|0)$/.test(value),
-          `${name} rule "${sel}" must not repaint the settings-panel ` +
-            `border away from the theme hairline — got: ${d[1]}: ${value}`,
-        );
-      }
-    }
-  }
-  console.log('PASS no later CSS rule overrides the hairline');
-}
-
 testMainCssUsesHairlineAndNoElevation();
 testRemoteSurfaceUsesHairline();
-testNoLaterRuleOverridesTheBorder();
 console.log('All settingsPanelBorder tests passed');

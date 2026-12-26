@@ -30,6 +30,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 from kiss.server import agent_state
@@ -39,7 +40,7 @@ from kiss.server.server import AgentServer
 from kiss.server.tab_registry import _MAX_TABS, OpenTabOutcome, TabRegistry
 
 from ._memory_printer import MemoryPrinter
-from .conftest import local_view
+from .conftest import local_view, run_workers
 
 
 def _noop() -> None:
@@ -69,7 +70,8 @@ class TestDRC1TaskAcceptsInputStartupWindow:
         finished = AgentState("rr-d-rc1-b", tab_id="rr-d-rc1-b-tab")
         thread = threading.Thread(target=_noop, daemon=True)
         thread.start()
-        thread.join()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
         finished.task_thread = thread
         with agent_state.STATE_LOCK:
             assert finished.running() is False, (
@@ -153,12 +155,17 @@ class TestDRC2OpenTabTriState:
 
         for _ in range(30):
             printer.emitted.clear()
-            closer = threading.Thread(
-                target=server.tab_registry.close_tab, args=("racy-tab",),
+            # Both sides on checked daemon actors under one deadline: a
+            # wedged registry fails the test here, before it is touched
+            # again, and a side that raised cannot pass as EXISTS.
+            errors = run_workers(
+                [
+                    partial(server.tab_registry.close_tab, "racy-tab"),
+                    partial(server._cmd_open_tab, {"tabId": "racy-tab", "connId": "c1"}),
+                ],
+                timeout=30,
             )
-            closer.start()
-            server._cmd_open_tab({"tabId": "racy-tab", "connId": "c1"})
-            closer.join()
+            assert errors == []
             rejected = [
                 e for e in printer.emitted
                 if e.get("type") == "openTabRejected"

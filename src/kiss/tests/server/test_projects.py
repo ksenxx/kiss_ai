@@ -18,6 +18,7 @@ environment is needed.
 
 from __future__ import annotations
 
+import _thread
 import json
 import os
 import sqlite3
@@ -27,6 +28,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from types import CodeType, FrameType
@@ -41,27 +43,31 @@ from kiss.agents.sorcar.chrome_bridge import CONFIG_FILE_NAME, ChromeBridge, ext
 from kiss.agents.sorcar.machines import HISTORY_MAX_PAGE, HISTORY_PAGE
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core import config as config_module
+from kiss.core import user_context
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.model import environ_without
 from kiss.core.models.model_info import get_available_models
-from kiss.core.secret_redaction import redact_secrets
+from kiss.core.secret_redaction import StreamRedactor, redact_secrets
 from kiss.core.user_config import API_KEY_ENV_VARS, get_current_api_keys, load_config, save_config
 from kiss.core.utils import finish
-from kiss.server import agent_state
+from kiss.server import agent_state, commands
 from kiss.server.agent_state import AgentState
 from kiss.server.commands import _PROJECTS_PUBLISH_LOCK
-from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
 from kiss.server.task_runner import inject_keyboard_interrupt
 from kiss.server.web_server import WebPrinter
+from kiss.tests.conftest import source_pinned_env, wait_for
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer
+from kiss.tests.persistence_helpers import keep_leftover_worker, retire_when_drained
 from kiss.tests.server.conftest import (
+    join_run_workers,
     make_capturing_server,
     redirect_persistence,
     restore_persistence,
 )
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
+from kiss.tests.server.pause import Pause, Pauses, any_call, noted
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness
 
 _PAPER_KEY = "sk-ant-paper-0123456789abcdef"
@@ -70,15 +76,48 @@ _THESIS_KEY = "sk-ant-thesis-0123456789abcdef"
 # "thesi"): enough to tell the keys apart, and no secret to redact.
 _KEY_PROBE = "printenv ANTHROPIC_API_KEY | cut -c8-12"
 _WAIT_S = 60.0
+# The command threads the running test started, and what they raised:
+# joined, and failed on, before its history database is put back.
+_THREADS: list[threading.Thread] = []
+_ERRORS: list[BaseException] = []
+# The threads alive before the running test: a run's worker not among them
+# is the test's (``join_run_workers``).
+_EARLIER: set[threading.Thread] = set()
+
+
+def _join_threads() -> list[threading.Thread]:
+    """Join every started thread of :data:`_THREADS` within one deadline; return those alive."""
+    deadline = time.monotonic() + _WAIT_S
+    for thread in _THREADS:
+        if thread.ident is not None:
+            thread.join(max(0.0, deadline - time.monotonic()))
+    return [thread for thread in _THREADS if thread.is_alive()]
 
 
 @pytest.fixture(autouse=True)
 def _scratch_history(tmp_path: Path) -> Iterator[None]:
-    """Run each test on a history database of its own."""
+    """Run each test on a history database of its own; its threads end before it is put back.
+
+    A thread that outlives its join is kept as a leftover worker, and the
+    database is put back only once it has ended (``retire_when_drained``).
+    """
     saved = redirect_persistence(tmp_path)
+    _EARLIER.clear()
+    _EARLIER.update(threading.enumerate())
     yield
-    th._close_thread_db()
-    restore_persistence(saved)
+    try:
+        join_run_workers(_EARLIER, _WAIT_S)
+    finally:
+        alive = _join_threads()
+        for thread in alive:
+            keep_leftover_worker(thread)
+        errors = list(_ERRORS)
+        _THREADS.clear()
+        _ERRORS.clear()
+        th._close_thread_db()
+        retire_when_drained(partial(restore_persistence, saved))
+    assert not alive, f"threads of the test still running: {alive}"
+    assert not errors, f"commands of the test failed: {errors!r}"
 
 
 def _send(server: AgentServer, events: list[dict[str, Any]], cmd: dict[str, Any]) -> list[dict]:
@@ -104,6 +143,13 @@ def _stored(server: AgentServer, events: list[dict[str, Any]], settings: object)
     project = th._get_project(saved["id"])
     assert project is not None
     return dict(project["settings"])
+
+
+def _live(text: str) -> list[str]:
+    """Return what the tool panel shows of *text* while the command that printed it runs on."""
+    shown: list[str] = []
+    StreamRedactor(shown.append).feed(text)
+    return shown
 
 
 def test_a_project_is_saved_listed_pinned_and_deleted() -> None:
@@ -136,8 +182,10 @@ def test_a_project_is_saved_listed_pinned_and_deleted() -> None:
         project_id, "Paper", "The draft", True)
     assert project["settings"] == own
     assert project["createdAt"] == project["updatedAt"] > 0
-    # Its key is a secret of tool output from now on.
+    # Its key is a secret of tool output from now on, and of its saver's own:
+    # the end of live output that may begin it waits.
     assert redact_secrets(f"key={_PAPER_KEY}") == "key=ANTHROPIC_API_KEY"
+    assert _live(f"key={_PAPER_KEY[:9]}") == ["key="]
     # The database that holds the key is its owner's alone, like the key
     # store, sidecars included (Windows has no such modes).  The branch of
     # persistence._make_db_private for a file it cannot chmod (a sidecar
@@ -222,6 +270,31 @@ def test_a_projects_key_is_a_secret_of_tool_output_before_its_row_is_written() -
     assert at_write == ['{"api_keys": {"ANTHROPIC_API_KEY": "ANTHROPIC_API_KEY"}}']
 
 
+def test_live_output_waits_for_the_keys_of_the_runners_own_projects_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every project's key is replaced in anybody's tool output where it stands whole.  The
+    end of live output, held back while it may begin a secret, waits only for the keys of
+    the runner's own projects: held back for another user's, it would tell the runner how
+    that key begins, a guess at a time."""
+    # An owner for whom no other test of this process has added a key.
+    monkeypatch.setenv("KISS_HOME", str(tmp_path / "home"))
+    ann, bob = "ann@example.org", "bob@example.org"
+    keys = {"": "owners-key-0123456789", ann: "anns-key-0123456789", bob: "bobs-key-0123456789"}
+    for user, key in keys.items():
+        th._save_project("", "Paper", "", {"api_keys": {"ANTHROPIC_API_KEY": key}}, user=user)
+    guesses = [f"guess={key[:9]}" for key in keys.values()]
+    whole = " ".join(keys.values())
+    replaced = " ".join(["ANTHROPIC_API_KEY"] * 3)
+    with user_context.use(user_context.UserContext(ann, tmp_path / "ann", tmp_path / "ann-home")):
+        projects.register_secrets()  # the first thing a run does
+        assert [_live(guess) for guess in guesses] == [[guesses[0]], ["guess="], [guesses[2]]]
+        assert redact_secrets(whole) == replaced
+    projects.register_secrets()
+    assert [_live(guess) for guess in guesses] == [["guess="], [guesses[1]], [guesses[2]]]
+    assert redact_secrets(whole) == replaced
+
+
 def test_only_what_differs_from_the_products_settings_is_stored(tmp_path: Path) -> None:
     server, events = make_capturing_server()
     config = load_config()
@@ -287,11 +360,23 @@ def test_only_what_differs_from_the_products_settings_is_stored(tmp_path: Path) 
 
 
 def _handle(server: AgentServer, cmd: dict[str, Any]) -> None:
-    """Thread body: have *server* handle *cmd*, then close the thread's database connection."""
+    """Thread body: have *server* handle *cmd*, then close the thread's database connection.
+
+    What it raises is kept in :data:`_ERRORS`, for the test's fixture to fail on.
+    """
     try:
         server._handle_command(cmd)
+    except BaseException as exc:
+        _ERRORS.append(exc)
     finally:
         th._close_thread_db()
+
+
+def _command(server: AgentServer, cmd: dict[str, Any]) -> threading.Thread:
+    """A thread, not started, that has *server* handle *cmd*; the test's fixture joins it."""
+    thread = threading.Thread(target=_handle, args=(server, cmd), daemon=True)
+    _THREADS.append(thread)
+    return thread
 
 
 def send_past(
@@ -299,18 +384,56 @@ def send_past(
 ) -> None:
     """Send *second* while *first* is held where *held* pauses it, then let both finish.
 
-    *second* gets half a second to finish ahead of *first*: a command
-    that has to wait for the held one is still waiting then.
+    *first* is let go once *second* has finished or found the projects'
+    publication lock held.
     """
-    threads = [threading.Thread(target=_handle, args=(server, cmd)) for cmd in (first, second)]
-    with held:
-        threads[0].start()
-        assert held.paused.wait(_WAIT_S), "the first command never reached its pause"
-        threads[1].start()
-        threads[1].join(0.5)
-    for thread in threads:
-        thread.join(_WAIT_S)
-        assert not thread.is_alive()
+    threads = [_command(server, cmd) for cmd in (first, second)]
+    with _projects_lock_noting_waiters() as lock:
+        with held:
+            threads[0].start()
+            assert held.paused.wait(_WAIT_S), "the first command never reached its pause"
+            threads[1].start()
+            assert wait_for(partial(_waited_for, lock, threads[1]), _WAIT_S), (
+                "the second command never reached the projects' lock")
+        for thread in threads:
+            thread.join(_WAIT_S)
+    assert not any(thread.is_alive() for thread in threads)
+    assert not held.expired, "the first command's hold ended on its own"
+
+
+# typeshed marks ``RLock`` final; CPython's type is subclassable.
+class _LockNotingWaiters(_thread.RLock):  # type: ignore[misc]
+    """A reentrant lock that notes each thread that found it held by another one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiters: list[threading.Thread] = []
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        """Take the lock as ``RLock.acquire`` does, noting the caller when it is held."""
+        if super().acquire(blocking=False):
+            return True
+        self.waiters.append(threading.current_thread())
+        return blocking and super().acquire(True, timeout)
+
+    def __enter__(self, blocking: bool = True, timeout: float = -1) -> bool:
+        return self.acquire(blocking, timeout)
+
+
+@contextmanager
+def _projects_lock_noting_waiters() -> Iterator[_LockNotingWaiters]:
+    """Have the server take a :class:`_LockNotingWaiters` as the projects' publication lock."""
+    lock = _LockNotingWaiters()
+    commands._PROJECTS_PUBLISH_LOCK = lock
+    try:
+        yield lock
+    finally:
+        commands._PROJECTS_PUBLISH_LOCK = _PROJECTS_PUBLISH_LOCK
+
+
+def _waited_for(lock: _LockNotingWaiters, thread: threading.Thread) -> bool:
+    """Whether *thread* found *lock* held, or has ended."""
+    return thread in lock.waiters or not thread.is_alive()
 
 
 def _projects_shown(frames: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, str]]:
@@ -428,13 +551,13 @@ def test_a_rename_does_not_undo_settings_another_process_saved_meanwhile() -> No
     older, newer = {"max_budget": float(budget + 5)}, {"max_budget": float(budget + 7)}
     project_id = th._save_project("", "Paper", "", older)
     rename = {"type": "saveProject", "project": {"id": project_id, "name": "Renamed"}}
-    renamer = threading.Thread(target=_handle, args=(server, rename))
+    renamer = _command(server, rename)
     with Pause(th._save_project.__code__, _renames) as held:
         renamer.start()
         assert held.paused.wait(_WAIT_S), "the rename never reached its write"
         subprocess.run(
             [sys.executable, "-c", _SAVES_SETTINGS, project_id, json.dumps(newer)],
-            env={**os.environ, "KISS_HOME": str(th._KISS_DIR)}, check=True, timeout=_WAIT_S,
+            env=source_pinned_env(KISS_HOME=str(th._KISS_DIR)), check=True, timeout=_WAIT_S,
         )
         # The other process's save is in, and the rename still on its way.
         project = th._get_project(project_id)
@@ -457,7 +580,7 @@ def test_a_project_deleted_under_a_save_is_refused() -> None:
     project_id = th._save_project("", "Paper", "", {})
     rename = {"type": "saveProject", "requestId": "r1", "project": {
         "id": project_id, "name": "Renamed"}}
-    saver = threading.Thread(target=_handle, args=(server, rename))
+    saver = _command(server, rename)
     with Pause(th._save_project.__code__, _renames) as held:
         saver.start()
         assert held.paused.wait(_WAIT_S), "the save never reached its write"
@@ -545,13 +668,17 @@ def test_chats_are_put_in_projects_and_a_project_page_lists_only_its_chats() -> 
                                   "projectId": paper}) == [
         {"type": "chatProject", "chatId": chat, "projectId": paper}]
     # No task of this chat has finished, so it has no row yet: the project makes it.
-    _send(server, events, {"type": "setChatProject", "chatId": rowless, "projectId": other})
-    # A project that is gone is an error to the sender, which names the chat (the page
-    # that moved it lists it where it is again), and nothing is written.
+    # The move's ``moveId`` comes back with it: the page that asked tells its own
+    # answer from another page's move of the chat.
     assert _send(server, events, {"type": "setChatProject", "chatId": rowless,
-                                  "projectId": "gone", "connId": "c9"}) == [
+                                  "projectId": other, "moveId": "m1"}) == [
+        {"type": "chatProject", "chatId": rowless, "projectId": other, "moveId": "m1"}]
+    # A project that is gone is an error to the sender, which names the chat and the
+    # move (the page that moved it lists it where it is again), and nothing is written.
+    assert _send(server, events, {"type": "setChatProject", "chatId": rowless,
+                                  "projectId": "gone", "connId": "c9", "moveId": "m2"}) == [
         {"type": "error", "text": "This project no longer exists.",
-         "code": "chat_project_refused", "chatId": rowless,
+         "code": "chat_project_refused", "chatId": rowless, "moveId": "m2",
          "command": "setChatProject", "connId": "c9"}]
     assert th._chat_project(rowless) == other
     for malformed in ({"chatId": "", "projectId": paper}, {"chatId": chat, "projectId": None}):
@@ -650,29 +777,24 @@ class _RecordingAgent(ChatSorcarAgent):
         return finish(True, summary_in_html=f"<p>done {prompt}</p>")
 
 
-class _CapturePrinter(JsonPrinter):
-    """Real printer that records every broadcast."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, Any]] = []
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        """Record *event*, then broadcast it."""
-        self.events.append(dict(event))
-        super().broadcast(event)
-
-
 @pytest.fixture
-def daemon() -> Iterator[tuple[AgentServer, _CapturePrinter]]:
-    """A server for runs on tabs named ``proj-…``, cleaned up afterwards."""
-    printer = _CapturePrinter()
+def daemon() -> Iterator[tuple[AgentServer, CapturePrinter]]:
+    """A server for runs on tabs named ``proj-…``; its runs end before it is cleaned up."""
+    printer = CapturePrinter()
     yield AgentServer(printer=printer), printer
+    try:
+        join_run_workers(_EARLIER, _WAIT_S)
+    finally:
+        retire_when_drained(_unregister_runs)
+    ChromeBridge.shutdown()
+    (extension_dir() / CONFIG_FILE_NAME).unlink(missing_ok=True)
+
+
+def _unregister_runs() -> None:
+    """Unregister the states of the runs on tabs named ``proj-…``."""
     for state in agent_state.snapshot():
         if state.tab_id.startswith("proj-"):
             agent_state.unregister(state.task_id)
-    ChromeBridge.shutdown()
-    (extension_dir() / CONFIG_FILE_NAME).unlink(missing_ok=True)
 
 
 def _new_project(server: AgentServer, name: str, own: dict[str, Any]) -> str:
@@ -712,29 +834,21 @@ def _start(
     })
 
 
-def _wait_idle(tab_id: str) -> None:
-    """Wait until the run started on *tab_id* has ended."""
-    deadline = time.time() + _WAIT_S
-    while time.time() < deadline:
-        with agent_state.STATE_LOCK:
-            state = agent_state.find_by_tab(tab_id)
-            thread = state.task_thread if state is not None else None
-        if thread is None:
-            return
-        thread.join(timeout=max(0.0, deadline - time.time()))
-    raise AssertionError(f"tab {tab_id} never went idle")
+def _wait_idle() -> None:
+    """Wait until every run the test started has ended, its worker's last steps included."""
+    join_run_workers(_EARLIER, _WAIT_S)
 
 
 def _run_next(
-    daemon: tuple[AgentServer, _CapturePrinter], agent: _RecordingAgent, work_dir: Path,
+    daemon: tuple[AgentServer, CapturePrinter], agent: _RecordingAgent, work_dir: Path,
     **fields: Any,
 ) -> list[dict[str, Any]]:
     """Run the next task of tab ``proj-one``; return the chat moves it broadcast."""
     server, printer = daemon
-    printer.events.clear()
+    printer.clear()
     _start(server, agent, "proj-one", work_dir, **fields)
-    _wait_idle("proj-one")
-    return [e for e in printer.events if e["type"] == "chatProject"]
+    _wait_idle()
+    return printer.events_of_type("chatProject")
 
 
 def _set_stored_settings(project_id: str, text: str) -> None:
@@ -746,7 +860,7 @@ def _set_stored_settings(project_id: str, text: str) -> None:
 
 
 def test_two_tasks_of_two_projects_run_at_once_each_with_its_own_settings(
-    daemon: tuple[AgentServer, _CapturePrinter], tmp_path: Path,
+    daemon: tuple[AgentServer, CapturePrinter], tmp_path: Path,
 ) -> None:
     server, printer = daemon
     config = load_config()
@@ -769,10 +883,12 @@ def test_two_tasks_of_two_projects_run_at_once_each_with_its_own_settings(
     # Each run waits inside its agent for the other: they overlap.
     gate = threading.Barrier(2)
     paper_agent, thesis_agent = _RecordingAgent(gate), _RecordingAgent(gate)
-    _start(server, paper_agent, "proj-paper", tmp_path, projectId=paper)
-    _start(server, thesis_agent, "proj-thesis", tmp_path, projectId=thesis)
-    _wait_idle("proj-paper")
-    _wait_idle("proj-thesis")
+    try:
+        _start(server, paper_agent, "proj-paper", tmp_path, projectId=paper)
+        _start(server, thesis_agent, "proj-thesis", tmp_path, projectId=thesis)
+        _wait_idle()
+    finally:
+        gate.abort()  # a run whose partner never came stops waiting for it
 
     (paper_run,), (thesis_run,) = paper_agent.runs, thesis_agent.runs
     shell_output = {key: paper_run.pop(key) for key in ("shell", "parallel")}
@@ -795,7 +911,7 @@ def test_two_tasks_of_two_projects_run_at_once_each_with_its_own_settings(
     }
     assert all("thesi" in output for output in shell_output.values()), shell_output
     # Each run put its new chat in the project its command named.
-    moves = [(e["chatId"], e["projectId"]) for e in printer.events if e["type"] == "chatProject"]
+    moves = [(e["chatId"], e["projectId"]) for e in printer.events_of_type("chatProject")]
     assert sorted(moves) == sorted(
         [(paper_agent.chat_id, paper), (thesis_agent.chat_id, thesis)])
     assert th._chat_projects() == {paper_agent.chat_id: paper, thesis_agent.chat_id: thesis}
@@ -833,12 +949,12 @@ def test_an_agent_that_runs_again_sends_the_key_of_the_run_it_is_in(
         # the key it was built with, so each gets one built with its own.
         _say_ok(agent, _THESIS_KEY)
         _say_ok(agent, _PAPER_KEY)
-        sent = [headers["x-api-key"] for headers in api.request_headers]
-    assert sent == [_PAPER_KEY, _PAPER_KEY, _THESIS_KEY, _PAPER_KEY]
+        sent = [headers["authorization"] for headers in api.request_headers]
+    assert sent == [f"Bearer {key}" for key in (_PAPER_KEY, _PAPER_KEY, _THESIS_KEY, _PAPER_KEY)]
 
 
 def test_a_runs_settings_follow_its_command_and_its_chats_project(
-    daemon: tuple[AgentServer, _CapturePrinter], tmp_path: Path,
+    daemon: tuple[AgentServer, CapturePrinter], tmp_path: Path,
 ) -> None:
     server, printer = daemon
     config = load_config()
@@ -857,7 +973,7 @@ def test_a_runs_settings_follow_its_command_and_its_chats_project(
     assert (agent.runs[-1]["key"], th._chat_project(chat)) == (_PAPER_KEY, paper)
     # The run's end names its chat: a page that does not have the task's
     # tab still finds the project the task was in (its sound setting).
-    (ended,) = [e for e in printer.events if e["type"] == "task_done"]
+    (ended,) = printer.events_of_type("task_done")
     assert (ended["tabId"], ended["chatId"]) == ("proj-one", chat)
     # The command names another project: the chat moves there and every page is told.
     assert _run_next(daemon, agent, tmp_path, projectId=thesis) == [
@@ -901,7 +1017,7 @@ def test_a_runs_settings_follow_its_command_and_its_chats_project(
 
 
 def _run_unnamed(
-    daemon: tuple[AgentServer, _CapturePrinter], agent: _RecordingAgent, **fields: Any,
+    daemon: tuple[AgentServer, CapturePrinter], agent: _RecordingAgent, **fields: Any,
 ) -> tuple[str, str, str]:
     """Run the next task of tab ``proj-one`` by a command that names no folder and no model.
 
@@ -910,12 +1026,12 @@ def _run_unnamed(
         folder the run's ``clear`` event told the pages.
     """
     _run_next(daemon, agent, Path("unused"), **({"workDir": "", "model": ""} | fields))
-    (told,) = [e["workDir"] for e in daemon[1].events if e["type"] == "clear"]
+    (told,) = [e["workDir"] for e in daemon[1].events_of_type("clear")]
     return (*agent.started[-1], told)
 
 
 def test_a_runs_folder_is_its_projects_else_its_own_then_its_tabs_and_its_model_its_own_first(
-    daemon: tuple[AgentServer, _CapturePrinter], tmp_path: Path,
+    daemon: tuple[AgentServer, CapturePrinter], tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     server, printer = daemon
@@ -938,9 +1054,9 @@ def test_a_runs_folder_is_its_projects_else_its_own_then_its_tabs_and_its_model_
     agent = _RecordingAgent()
 
     # A new chat is shown the default model, and its task takes the defaults.
-    printer.events.clear()
+    printer.clear()
     server._handle_command({"type": "newChat", "tabId": "proj-one"})
-    assert [e["model"] for e in printer.events if e["type"] == "showWelcome"] == [usual_model]
+    assert [e["model"] for e in printer.events_of_type("showWelcome")] == [usual_model]
     assert _run_unnamed(daemon, agent) == (str(usual), usual_model, str(usual))
     # In no project the folder is the one the command names, else the one picked
     # in the tab, which changes no default.
@@ -973,7 +1089,7 @@ def test_a_runs_folder_is_its_projects_else_its_own_then_its_tabs_and_its_model_
     # on the project's model.
     _start(server, agent, "proj-sub", own, model="", chatId=chat,
            parentTaskId=str(agent._last_task_id))
-    _wait_idle("proj-sub")
+    _wait_idle()
     assert agent.started[-1] == (str(own), paper_model)
     # A script (SEA) that names its own folder runs there all the same: a
     # relative one is under the project's folder, not the command's.  In a
@@ -989,7 +1105,7 @@ def test_a_runs_folder_is_its_projects_else_its_own_then_its_tabs_and_its_model_
             encoding="utf-8",
         )
         _start(server, agent, "proj-sea", picked, model="", projectId=paper, seaPath=str(script))
-        _wait_idle("proj-sea")
+        _wait_idle()
         assert agent.started[-1] == (str(folder), paper_model)
     # A project folder that is gone, a root, or named from where the daemon was
     # started (a relative path) is passed over for the daemon's, not for the
@@ -1010,7 +1126,7 @@ def test_a_runs_folder_is_its_projects_else_its_own_then_its_tabs_and_its_model_
     # Out of its project the chat runs where its tab's picks say again, on this
     # daemon and on one started anew on this home.
     assert _run_unnamed(daemon, agent, projectId="") == (str(picked), own_model, str(picked))
-    printer_anew = _CapturePrinter()
+    printer_anew = CapturePrinter()
     restarted = (AgentServer(printer=printer_anew), printer_anew)
     assert _run_unnamed(restarted, agent) == (str(picked), own_model, str(picked))
     # A model picked for a registered machine is none of a task of this machine,
@@ -1037,17 +1153,6 @@ def _sends_projects(entered: dict[str, Any]) -> bool:
 def _sends_chat_project(entered: dict[str, Any]) -> bool:
     """Whether the ``broadcast_to_user`` just entered sends a ``chatProject``."""
     return bool(entered["event"].get("type") == "chatProject")
-
-
-def _note_entry(entered: threading.Event, _locals: dict[str, Any]) -> bool:
-    """Note that the watched function was entered; its thread is not held."""
-    entered.set()
-    return False
-
-
-def _hold_entry(_locals: dict[str, Any]) -> bool:
-    """Hold the thread that entered the watched function."""
-    return True
 
 
 def _in_call_of(code: CodeType, frame: FrameType | None) -> bool:
@@ -1131,19 +1236,28 @@ class TestARunsProjectOnTheWire(RunsProjectCase):
         reader, runner = self.open_client("reader"), self.open_client("runner")
         held = Pause(AgentServer._broadcast_to_conn.__code__, _sends_projects)
         moving = threading.Event()
-        with Pauses(held, Pause(AgentServer._enter_project.__code__, partial(_note_entry, moving))):
-            reader.send({"type": "getProjects"})
-            assert held.paused.wait(_WAIT_S), "the list never reached its send"
-            self._run_in_paper(runner)
-            assert moving.wait(_WAIT_S), "the run never reached its project"
-            # Half a second to move the chat ahead of the held list: a run
-            # that has to wait for it is still waiting then.
-            time.sleep(0.5)
-        self.wait_event(runner, "status", tabId=runner.tab_id, running=False)
-        self.wait_for(
-            lambda: reader.of_type("projects") and reader.of_type("chatProject"),
-            what="the list and the chat's move sent to the page that asked",
-        )
+        with _projects_lock_noting_waiters() as lock:
+            with Pauses(
+                held, Pause(AgentServer._enter_project.__code__, partial(noted, moving)),
+            ):
+                reader.send({"type": "getProjects"})
+                assert held.paused.wait(_WAIT_S), "the list never reached its send"
+                self._run_in_paper(runner)
+                assert moving.wait(_WAIT_S), "the run never reached its project"
+                state = agent_state.find_by_tab(runner.tab_id)
+                assert state is not None and state.task_thread is not None
+                run_thread = state.task_thread
+                self.wait_for(
+                    partial(_waited_for, lock, run_thread),
+                    what="the run at the projects' lock",
+                )
+            assert not held.expired, "the list's hold ended on its own"
+            self.wait_event(runner, "status", tabId=runner.tab_id, running=False)
+            self.wait_for(
+                lambda: reader.of_type("projects") and reader.of_type("chatProject"),
+                what="the list and the chat's move sent to the page that asked",
+            )
+            run_thread.join(_WAIT_S)
         frames = [frame for frame in reader.events if frame["type"] in ("projects", "chatProject")]
         assert list(th._chat_projects().values()) == [self.paper]
         assert _projects_shown(frames) == (_listed(), th._chat_projects())
@@ -1179,7 +1293,7 @@ class TestARunsProjectOnTheWire(RunsProjectCase):
         """
         page = self.open_client("page")
         moving = threading.Event()
-        entry = Pause(AgentServer._move_chat_to_project.__code__, partial(_note_entry, moving))
+        entry = Pause(AgentServer._move_chat_to_project.__code__, partial(noted, moving))
         with _PROJECTS_PUBLISH_LOCK, entry:
             self._run_in_paper(page)
             assert moving.wait(_WAIT_S), "the run never reached its chat's move"
@@ -1202,7 +1316,7 @@ class TestARunsProjectOnTheWire(RunsProjectCase):
         wrote nothing, so no page is told of one.
         """
         page = self.open_client("page")
-        with Pause(th._set_chat_project.__code__, _hold_entry) as storing:
+        with Pause(th._set_chat_project.__code__, any_call) as storing:
             self._run_in_paper(page)
             assert storing.paused.wait(_WAIT_S), "the run never reached its chat's move"
             state = agent_state.find_by_tab(page.tab_id)

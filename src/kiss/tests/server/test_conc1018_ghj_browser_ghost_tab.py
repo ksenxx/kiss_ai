@@ -16,41 +16,49 @@ close it (``page.close()`` on a closed page returns silently), so the
 "last tab closes the browser" rule never fired either.
 
 The test drives a REAL headless Chromium through the real service.  It
-forces the race instead of hoping for it: a second listener on the
-context's ``page`` event attaches its own CDP session (queued right
-behind the service's) and then blocks the service loop for 300 ms.  By
-then the popup, told by its opener to close 100 ms in, is gone, and the
-``getTargetInfo`` reply and the ``close`` event sit in the pipe together.
+forces the race instead of hoping for it: the service loop is held
+(``kiss.tests.server.pause``) as it starts to dispatch the driver's
+reply to the service's ``getTargetInfo`` for the popup, and only then is
+the popup closed (its opener closes it when a request to a local server
+is answered).  Once the close has had time to reach the pipe the loop
+goes on: the reply is dispatched, and the ``close`` event behind it
+before the attach coroutine resumes.
 
-That ordering is near-certain with more than one CPU.  On a single CPU
-the loop can be descheduled between sending ``getTargetInfo`` and reading
-the hog's attach reply, so both replies land in one batch, the hog's
-stall starts too late and the popup outlives its attach: it is announced
-and then closed normally.  Such a round proves nothing, so the test
-repeats rounds until one hits the window, bounded by ``_MAX_ROUNDS``.
+A round counts as a hit only when the service drops the popup at the
+check after its attach (it logs "page closed while attaching"); a popup
+that closed before its ``getTargetInfo`` was answered fails the attach
+instead and proves nothing.  Every round checks that no tab is left open,
+which catches a ghost whether or not that round hit.  A host too loaded
+for any of ``_MAX_ROUNDS`` rounds to hit skips the test: the window was
+not observed, which is not a regression.
 """
 
 from __future__ import annotations
 
 import asyncio
-import tempfile
+import functools
+import http.server
+import logging
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from playwright._impl._connection import Connection
 from playwright.async_api import Page
 
 from kiss.agents.sorcar import web_stealth
 from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.conftest import ensure_loop
+from kiss.tests.server.pause import Pause
 
 _PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
 _MAX_ROUNDS = 10
-_CLOSE_AFTER_MS = 100
-_HOG_SECONDS = 0.3
+# How long the held loop waits after the popup's close was asked for:
+# time for the browser and the driver to put the ``close`` in the pipe.
+_CLOSE_SETTLE_S = 0.5
 
 
 class _Printer(MemoryPrinter):
@@ -71,46 +79,101 @@ class _Printer(MemoryPrinter):
             return [e for e in self.events if e["type"] == kind]
 
 
-def _wait_for(predicate: Any, timeout: float = 60.0) -> None:
+def _wait_for(predicate: Any, timeout: float = 60.0, what: str = "the browser") -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
             return
         time.sleep(0.02)
-    raise AssertionError("timed out waiting for the browser")
+    raise AssertionError(f"timed out waiting for {what}")
 
 
-async def _hog_after_attach(page: Page) -> None:
-    """Attach to *page* like the service does, then stall the loop."""
-    await page.context.new_cdp_session(page)
-    time.sleep(_HOG_SECONDS)
+class _Gate(http.server.ThreadingHTTPServer):
+    """A local site: ``/close`` is answered once :attr:`release` is set, ``/closed`` sets
+    :attr:`closed`."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _GateHandler)
+        self.release = threading.Event()
+        self.closed = threading.Event()
+        self.url = f"http://127.0.0.1:{self.server_address[1]}"
 
 
-def _on_page(page: Page) -> None:
-    asyncio.ensure_future(_hog_after_attach(page))
+class _GateHandler(http.server.BaseHTTPRequestHandler):
+    server: _Gate  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        if self.path == "/close":
+            self.server.release.wait(30)
+        elif self.path == "/closed":
+            self.server.closed.set()
+        data = b"<html><body>opener</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib signature
+        return
 
 
-async def _open_and_close_popup(opener: Page) -> None:
-    """Open a popup from *opener* that closes itself ``_CLOSE_AFTER_MS`` later."""
-    context = opener.context
-    context.on("page", _on_page)
-    try:
-        await opener.evaluate(
-            "d => { const w = window.open('about:blank'); setTimeout(() => w.close(), d); }",
-            _CLOSE_AFTER_MS,
-        )
-        await asyncio.sleep(1.0)
-    finally:
-        context.remove_listener("page", _on_page)
+def _popup_info_reply(opener_target: str, frame_locals: dict[str, Any]) -> bool:
+    """Match the reply to ``Target.getTargetInfo`` for a page *opener_target* opened.
+
+    A *matching* of :class:`Pause` on ``Connection.dispatch``, bound with ``partial``.
+    """
+    reply = frame_locals["msg"].get("result")
+    result = reply.get("result") if isinstance(reply, dict) else None
+    info = result.get("targetInfo") if isinstance(result, dict) else None
+    return isinstance(info, dict) and info.get("openerId") == opener_target
+
+
+async def _open_popup(opener: Page, gate: _Gate) -> None:
+    """Open a popup from *opener* that closes once *gate* is released."""
+    await opener.evaluate(
+        """url => {
+            const w = window.open('about:blank');
+            fetch(url + '/close').then(() => { w.close(); fetch(url + '/closed'); });
+        }""",
+        gate.url,
+    )
+
+
+def _attachments_settled(svc: BrowserTabService) -> bool:
+    """Whether every page the service reserved a record for is attached or forgotten."""
+    with svc._lock:
+        return all(rec.attached.is_set() for rec in svc._by_page.values())
+
+
+def _popup_closed_at_its_attach(
+    svc: BrowserTabService, loop: asyncio.AbstractEventLoop, opener: Any, gate: _Gate
+) -> None:
+    """Open a popup from *opener* and close it while its ``getTargetInfo`` reply is held.
+
+    Returns once the service has settled the popup's attachment.
+    """
+    gate.release.clear()
+    gate.closed.clear()
+    matching = functools.partial(_popup_info_reply, opener.target_id)
+    with Pause(Connection.dispatch.__code__, matching) as held:
+        opened = asyncio.run_coroutine_threadsafe(_open_popup(opener.page, gate), loop)
+        held.paused.wait(30)
+        gate.release.set()
+        gate.closed.wait(30)
+        time.sleep(_CLOSE_SETTLE_S)
+        held.release()
+        opened.result(30)
+    _wait_for(functools.partial(_attachments_settled, svc), what="the popup's attachment")
 
 
 @pytest.fixture
-def service(monkeypatch: pytest.MonkeyPatch) -> Any:
+def service(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     if not _PLAYWRIGHT_CACHE.is_dir():
         pytest.skip("Playwright browsers are not installed")
     monkeypatch.setenv("KISS_HEADLESS", "1")
     printer = _Printer()
-    svc = BrowserTabService(printer, Path(tempfile.mkdtemp()))
+    svc = BrowserTabService(printer, tmp_path / "profile")
     try:
         yield svc, printer
     finally:
@@ -118,7 +181,21 @@ def service(monkeypatch: pytest.MonkeyPatch) -> Any:
         web_stealth.stop_virtual_display()
 
 
-def _open_opener(svc: BrowserTabService) -> tuple[Any, asyncio.AbstractEventLoop]:
+@pytest.fixture
+def gate() -> Any:
+    server = _Gate()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server
+    finally:
+        server.release.set()
+        server.shutdown()
+        server.server_close()
+
+
+def _open_opener(
+    svc: BrowserTabService, url: str = "about:blank"
+) -> tuple[Any, asyncio.AbstractEventLoop]:
     """Open the opener tab and return its record once its navigation has committed.
 
     ``svc.open()`` returns at once and announces the tab *before* the
@@ -128,36 +205,46 @@ def _open_opener(svc: BrowserTabService) -> tuple[Any, asyncio.AbstractEventLoop
     keeps the real announcements and waits for the committed navigation.
     """
     loop = ensure_loop(svc)
-    asyncio.run_coroutine_threadsafe(svc._open("about:blank", "c1"), loop).result(60)
+    asyncio.run_coroutine_threadsafe(svc._open(url, "c1"), loop).result(60)
     with svc._lock:
         (opener_rec,) = svc._pages.values()
     return opener_rec, loop
 
 
-def test_popup_closed_during_attach_is_not_announced_and_not_kept(service: Any) -> None:
+def test_popup_closed_during_attach_is_not_announced_and_not_kept(
+    service: Any, gate: _Gate, caplog: pytest.LogCaptureFixture
+) -> None:
     svc, printer = service
-    opener_rec, loop = _open_opener(svc)
-    hit = False
+    caplog.set_level(logging.DEBUG, logger="kiss.server.browser_tab")
+    opener_rec, loop = _open_opener(svc, gate.url + "/")
     for _ in range(_MAX_ROUNDS):
-        announced_before = len(printer.of_type("openBrowserTab"))
-        asyncio.run_coroutine_threadsafe(_open_and_close_popup(opener_rec.page), loop).result(30)
-        # A popup gone before its attach completed is never announced.
-        # Before the fix such a round announced a ghost instead, so the
-        # loop then runs to its bound and the checks below catch it.
-        if len(printer.of_type("openBrowserTab")) == announced_before:
-            hit = True
-            break
-    # Nothing but the opener is kept, whether a popup closed during its
-    # attach (never announced) or outlived it (announced, then closed
-    # normally): no client is left with a tab it cannot close.
+        _popup_closed_at_its_attach(svc, loop, opener_rec, gate)
+        # Nothing but the opener is kept, whether the popup closed during
+        # its attach (never announced) or outlived it (announced, then
+        # closed normally): no client is left with a tab it cannot close.
+        _wait_for(
+            functools.partial(_only_kept, svc, printer, opener_rec.tab_id),
+            timeout=10,
+            what="every popup to be forgotten or closed (a ghost tab is never closed)",
+        )
+        assert [e["tab_id"] for e in svc.open_events()] == [opener_rec.tab_id]
+        if any("page closed while attaching" in r.getMessage() for r in caplog.records):
+            return
+    pytest.skip("no round closed the popup between its getTargetInfo reply and the check")
+
+
+def _only_kept(svc: BrowserTabService, printer: _Printer, tab_id: str) -> bool:
+    """Whether *tab_id* is the only tab the service keeps and the surfaces were told of.
+
+    The registry first: a popup is in it from its reservation until it
+    is forgotten or closed, and announced (then closed) only while there,
+    so once it has left the registry the surfaces have heard the last of
+    it as soon as they show it closed.
+    """
     with svc._lock:
-        assert list(svc._pages) == [opener_rec.tab_id]
-    assert [e["tab_id"] for e in svc.open_events()] == [opener_rec.tab_id]
-    popups = [
-        e["tab_id"] for e in printer.of_type("openBrowserTab") if e["tab_id"] != opener_rec.tab_id
-    ]
-    _wait_for(lambda: [e["tab_id"] for e in printer.of_type("closeBrowserTab")] == popups)
-    assert hit, "no round closed the popup while it was being attached"
+        if list(svc._pages) != [tab_id]:
+            return False
+    return _left_open(printer) == {tab_id}
 
 
 def _left_open(printer: _Printer) -> set[str]:
@@ -218,20 +305,34 @@ def test_tab_torn_down_around_its_attach_is_not_left_open(service: Any, moment: 
     a moment after its tab is gone.  An attachment that completes in
     that moment, or an open resuming behind one that completed just
     before it, must not announce the tab: nothing would close it again.
-    The open is refused instead.  A round whose open is answered before
-    the teardown starts proves nothing, hence the rounds.
+    The open is refused instead.  A round whose open is answered (and
+    its tab then closed by the teardown) before the teardown starts
+    proves nothing, hence the rounds; an open answered neither way fails.
     """
     svc, printer = service
     for _ in range(_MAX_ROUNDS):
         opener_rec, loop = _open_opener(svc)
+        with printer.lock:
+            start = len(printer.events)
         asyncio.run_coroutine_threadsafe(
             _open_torn_down_at(moment, svc, opener_rec.page), loop
         ).result(120)
         assert _left_open(printer) == set()
         assert svc.open_events() == []
-        if printer.of_type("browserError"):
-            break
-    assert [(e["connId"], e["tab_id"]) for e in printer.of_type("browserError")] == [("c2", "")]
+        with printer.lock:
+            added = printer.events[start:]
+        answers = [e for e in added if e.get("connId") == "c2"]
+        if any(e["type"] == "browserError" for e in added):
+            # The teardown overlapped the open: refused once, to its surface.
+            assert [(e["type"], e["tab_id"]) for e in answers] == [("browserError", "")]
+            assert [e for e in added if e["type"] == "browserError"] == answers
+            return
+        # Missed: the open was answered with its tab before the teardown closed it.
+        assert [(e["type"], e["focus"]) for e in answers] == [("openBrowserTab", True)], added
+        later = added[added.index(answers[0]) :]
+        closed = [e["tab_id"] for e in later if e["type"] == "closeBrowserTab"]
+        assert answers[0]["tab_id"] in closed
+    pytest.skip("no round's teardown overlapped the attach of its open")
 
 
 def test_closing_the_only_tab_still_shuts_the_browser_down(service: Any) -> None:

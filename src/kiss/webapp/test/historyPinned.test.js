@@ -27,7 +27,6 @@ const {
   makePage,
   send,
   click,
-  stubRaf,
   ofType,
   plain,
   captureTimers,
@@ -36,7 +35,11 @@ const {
 const {
   sendHistory,
   makeRow,
-  openChatsPage,
+  FROZEN_NOW_MS,
+  openFrozenChatsPage: openPage,
+  refreshHistory: refresh,
+  withClockAhead,
+  passOptimisticBound,
   chatHeader,
   chatTabs,
   rowByTitle,
@@ -48,18 +51,6 @@ const {
 const CACHE_KEY = 'sorcar-history-page1';
 const T0 = 1_700_000_000;
 const DAY_MIN = 24 * 60;
-const FROZEN_NOW_MS = 1_700_500_000_000;
-
-// The page's clock stands still: a press's pin is shielded from stale
-// refetches for 10 s of it, so a stalled run must not let the host's
-// clock end the shield between a press and the reply that follows it
-// (the bound scenario moves the clock itself).
-function openPage() {
-  return openChatsPage(win => {
-    stubRaf(win);
-    freezeClock(win, FROZEN_NOW_MS);
-  });
-}
 
 /** A row of chat `chat` titled `title` that finished `age` minutes before T0; `extra` on top. */
 function row(chat, title, age, extra) {
@@ -128,12 +119,6 @@ function writes(posted) {
   );
 }
 
-/** Answer a `tasks_updated` nudge's refetch with `sessions`. */
-function refresh(win, posted, sessions) {
-  send(win, {type: 'tasks_updated'});
-  sendHistory(win, posted, sessions);
-}
-
 function testThePinsShowWhatTheDaemonSays() {
   const {win, posted} = openPage();
   // B's row comes from a daemon that does not send the fields yet; the
@@ -169,7 +154,11 @@ function testThePinsShowWhatTheDaemonSays() {
       name,
     );
   });
-  assert.strictEqual(chatPin(win, ''), null, 'a row of no chat has no chat to pin');
+  assert.strictEqual(
+    chatPin(win, ''),
+    null,
+    'a row of no chat has no chat to pin',
+  );
   assert.deepStrictEqual(flags(win, ['a2', 'a1', 'b1', 'loose']), [
     '1/1',
     '0/1',
@@ -251,7 +240,12 @@ function testPinnedItemsAreListedBetweenRunningAndTheDays() {
   ]);
   // Nothing pinned: no section.
   sendHistory(win, posted, [row('N', 'n1', 1), row('O', 'o1', 3 * DAY_MIN)]);
-  assert.deepStrictEqual(shape(win), ['sep:day', 'row:n1', 'sep:day', 'row:o1']);
+  assert.deepStrictEqual(shape(win), [
+    'sep:day',
+    'row:n1',
+    'sep:day',
+    'row:o1',
+  ]);
   win.close();
   console.log('  ok - pinned items are listed between Running and the days');
 }
@@ -267,7 +261,10 @@ function testAPressPinsTheChatAtOnce() {
     {type: 'setChatPinned', chatId: 'A', isPinned: true},
   ]);
   assert.deepStrictEqual(shape(win), A_PINNED, 'the chat moved at once');
-  assert.strictEqual(chatPin(win, 'A').getAttribute('aria-label'), 'Unpin chat');
+  assert.strictEqual(
+    chatPin(win, 'A').getAttribute('aria-label'),
+    'Unpin chat',
+  );
   assert.strictEqual(chatPin(win, 'A').getAttribute('aria-pressed'), 'true');
   assert.deepStrictEqual(
     flags(win, ['a2', 'a1', 'b1']),
@@ -279,8 +276,16 @@ function testAPressPinsTheChatAtOnce() {
 
   // A refetch from BEFORE the write landed: the daemon still says no.
   refresh(win, posted, page(false));
-  assert.strictEqual(chatHeader(win, 'A'), header, 'the same page kept the header');
-  assert.deepStrictEqual(shape(win), A_PINNED, 'the optimistic pin is still shown');
+  assert.strictEqual(
+    chatHeader(win, 'A'),
+    header,
+    'the same page kept the header',
+  );
+  assert.deepStrictEqual(
+    shape(win),
+    A_PINNED,
+    'the optimistic pin is still shown',
+  );
   // Another such refetch, whose changed rows rebuild the list.
   refresh(win, posted, page(false, {steps: 3}));
   assert.notStrictEqual(chatHeader(win, 'A'), header, 'the list was rebuilt');
@@ -315,11 +320,20 @@ function testAPressPinsATask() {
   assert.deepStrictEqual(writes(posted), [
     {type: 'setPinned', taskId: 'a1', isPinned: true},
   ]);
-  assert.strictEqual(taskPin(win, 'a1').getAttribute('aria-label'), 'Unpin task');
+  assert.strictEqual(
+    taskPin(win, 'a1').getAttribute('aria-label'),
+    'Unpin task',
+  );
   assert.deepStrictEqual(flags(win, ['a2', 'a1', 'b1']), ['0/0', '1/0', '0/0']);
   // The task is listed under Pinned on its own: its chat, which is
   // not pinned, keeps its other task under its day.
-  const a1Pinned = ['sep:Pinned', 'row:a1', 'sep:day', 'chat:B[b1]', 'chat:A[a2]'];
+  const a1Pinned = [
+    'sep:Pinned',
+    'row:a1',
+    'sep:day',
+    'chat:B[b1]',
+    'chat:A[a2]',
+  ];
   assert.deepStrictEqual(shape(win), a1Pinned);
   assert.strictEqual(chatPin(win, 'A').getAttribute('aria-pressed'), 'false');
   // A refetch from before the write, whose changed rows rebuild the
@@ -330,7 +344,10 @@ function testAPressPinsATask() {
   // and the task is on its own again once the chat's pin is lifted.
   click(win, chatPin(win, 'A'));
   assert.deepStrictEqual(shape(win), A_PINNED);
-  assert.strictEqual(taskPin(win, 'a1').getAttribute('aria-label'), 'Unpin task');
+  assert.strictEqual(
+    taskPin(win, 'a1').getAttribute('aria-label'),
+    'Unpin task',
+  );
   click(win, chatPin(win, 'A'));
   assert.deepStrictEqual(shape(win), a1Pinned);
   // The chat's other task pinned as well: nothing of the chat is left
@@ -366,15 +383,14 @@ function testAPressPinsATask() {
     'row:a2',
     'row:a1',
   ]);
-  assert.deepStrictEqual(
-    writes(posted).slice(-2),
-    [
-      {type: 'setPinned', taskId: 'b1', isPinned: true},
-      {type: 'setPinned', taskId: 'a1', isPinned: false},
-    ],
-  );
+  assert.deepStrictEqual(writes(posted).slice(-2), [
+    {type: 'setPinned', taskId: 'b1', isPinned: true},
+    {type: 'setPinned', taskId: 'a1', isPinned: false},
+  ]);
   win.close();
-  console.log('  ok - a press pins a task, in the grouped and in the flat list');
+  console.log(
+    '  ok - a press pins a task, in the grouped and in the flat list',
+  );
 }
 
 function testAPinTheDaemonNeverStoredGoesAtTheBound() {
@@ -384,34 +400,19 @@ function testAPinTheDaemonNeverStoredGoesAtTheBound() {
   click(win, chatPin(win, 'A'));
   // The write may fail and no refresh may ever arrive: the press itself
   // plans the refetch that brings the daemon's value back.
-  const refetch = timers.filter(t => t.ms > 9500 && t.ms < 10500);
-  assert.strictEqual(refetch.length, 1, 'the press planned the refetch');
-  const realNow = win.Date.now;
-  win.Date.now = () => realNow() + 10200;
-  try {
-    const asked = ofType(posted, 'getHistory').length;
-    refetch[0].cb();
-    assert.ok(
-      ofType(posted, 'getHistory').length > asked,
-      'the refetch went out with no page in between',
-    );
-    sendHistory(win, posted, page(false));
-  } finally {
-    win.Date.now = realNow;
-  }
-  assert.deepStrictEqual(shape(win), PLAIN, "past the bound the daemon's value rules");
+  passOptimisticBound(win, posted, timers, page(false));
+  assert.deepStrictEqual(
+    shape(win),
+    PLAIN,
+    "past the bound the daemon's value rules",
+  );
   assert.strictEqual(chatPin(win, 'A').getAttribute('aria-pressed'), 'false');
   // So it does in a list regrouped from its own rows past the bound:
   // a pin set and lifted again leaves the task as the daemon has it,
   // unpinned, not with the pin that was lifted.
   click(win, taskPin(win, 'a1'));
   click(win, taskPin(win, 'a1'));
-  win.Date.now = () => realNow() + 10200;
-  try {
-    pressFilterOption(win, 'group', 'None');
-  } finally {
-    win.Date.now = realNow;
-  }
+  withClockAhead(win, 10200, () => pressFilterOption(win, 'group', 'None'));
   assert.deepStrictEqual(shape(win), ['sep:day', 'row:b1', 'row:a2', 'row:a1']);
   assert.strictEqual(taskPin(win, 'a1').getAttribute('aria-pressed'), 'false');
   win.close();
@@ -420,7 +421,10 @@ function testAPinTheDaemonNeverStoredGoesAtTheBound() {
 
 function testAPinIsWrittenOnTheMachineThatHoldsTheRow() {
   const {win, posted} = openPage();
-  sendHistory(win, posted, [row('R', 'r1', 1, {machine: 'boxb'}), row('L', 'l1', 2)]);
+  sendHistory(win, posted, [
+    row('R', 'r1', 1, {machine: 'boxb'}),
+    row('L', 'l1', 2),
+  ]);
   click(win, chatPin(win, 'R'));
   click(win, taskPin(win, 'r1'));
   click(win, taskPin(win, 'l1'));
@@ -464,7 +468,11 @@ function testTheKeyboardStaysOnThePin() {
   pin.focus();
   click(win, pin);
   assert.deepStrictEqual(shape(win), A_PINNED);
-  assert.strictEqual(win.document.activeElement, pin, 'the moved chat keeps the keyboard');
+  assert.strictEqual(
+    win.document.activeElement,
+    pin,
+    'the moved chat keeps the keyboard',
+  );
   // So it does on the pin of a task whose row leaves its chat's panel.
   // Back in the panel the row is out of sight while the panel is
   // folded: the chat's header takes the keyboard.  In an unfolded
@@ -472,7 +480,10 @@ function testTheKeyboardStaysOnThePin() {
   const rowPin = taskPin(win, 'b1');
   const header = chatHeader(win, 'B');
   for (const back of [header, rowPin]) {
-    for (const [listed, holder] of [['row:b1', rowPin], ['chat:B[b1]', back]]) {
+    for (const [listed, holder] of [
+      ['row:b1', rowPin],
+      ['chat:B[b1]', back],
+    ]) {
       rowPin.focus();
       click(win, rowPin);
       assert.ok(shape(win).includes(listed), listed);
@@ -488,13 +499,15 @@ function testTheKeyboardStaysOnThePin() {
   assert.notStrictEqual(rebuilt, pin, 'the list was rebuilt');
   assert.strictEqual(win.document.activeElement, rebuilt);
   win.close();
-  console.log('  ok - the keyboard stays on the pin across a move and a rebuild');
+  console.log(
+    '  ok - the keyboard stays on the pin across a move and a rebuild',
+  );
 }
 
 function testTheCachedPageOneCarriesThePins() {
   // A desktop-width page opens its sidebar at boot and paints the page
-  // one the previous visit left, its Pinned section included, before
-  // the daemon answers.
+  // one the previous visit left, its Pinned section included, when
+  // the daemon has listed its projects, before its first page.
   const {win, posted} = makePage({
     beforeScripts: w => {
       freezeClock(w, FROZEN_NOW_MS);
@@ -505,6 +518,7 @@ function testTheCachedPageOneCarriesThePins() {
       );
     },
   });
+  send(win, {type: 'projects', projects: [], chatProjects: {}});
   assert.deepStrictEqual(shape(win), A_PINNED);
   // The chat is unpinned, and a reply from before the write lands: the
   // page kept for the next load is the one on screen.

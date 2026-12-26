@@ -31,6 +31,7 @@ from kiss.agents.sorcar.agent_dispatch import (
     make_agent_job_tool,
     make_run_agent_tool,
 )
+from kiss.core.locked import locked_call
 from kiss.tests.agents.sorcar.test_dispatch_timeout import _detached_job, _StopConfirmingDaemon
 from kiss.tests.server.pause import Pause
 
@@ -68,16 +69,32 @@ def _job(tmp_path: Path, owner: object = None) -> agent_dispatch.AgentJob:
     )
 
 
+def _job_thread_waking_waiters(frame_locals: dict[str, Any]) -> bool:
+    """``Pause`` matcher: a job thread in ``running.set`` after the flag is published."""
+    fn = frame_locals.get("fn")
+    return getattr(fn, "__name__", "") == "notify_all" and (
+        threading.current_thread().name.startswith("agent-job-")
+    )
+
+
 def test_a_recorded_result_is_never_reported_as_still_running(tmp_path: Path) -> None:
     job = _job(tmp_path)
-    agent_dispatch.launch_agent_job(job)
-    assert job.running.wait(10)
-    # Woken by the event, a caller sees the result at once, whether or
-    # not the job's thread has exited yet.
-    assert job.finished
-    assert job.result.startswith("Error: the sorcar agent task could not run: Cannot connect")
     tool = make_agent_job_tool()
-    assert tool(job.job_id, "tail") == job.result
+    # Hold the job's thread alive between publishing ``running`` and
+    # waking its waiters: the result is recorded, the thread not done.
+    with Pause(locked_call.__code__, _job_thread_waking_waiters) as hold:
+        agent_dispatch.launch_agent_job(job)
+        try:
+            assert hold.paused.wait(10)
+            assert job.running.wait(10) and job.thread.is_alive()
+            assert job.finished
+            assert job.result.startswith(
+                "Error: the sorcar agent task could not run: Cannot connect"
+            )
+            assert tool(job.job_id, "tail") == job.result
+        finally:
+            hold.release()
+            job.thread.join(10)
     assert tool(job.job_id, "kill") == job.result
 
 
@@ -135,6 +152,7 @@ def test_a_job_id_in_use_is_drawn_again_and_a_stale_forget_drops_nothing(tmp_pat
     first, second, third = _job(tmp_path, one), _job(tmp_path, other), _job(tmp_path, other)
     try:
         agent_dispatch.launch_agent_job(first)
+        assert first.running.wait(10)  # still registered: its result is not taken
         second.job_id = first.job_id  # the same draw, forced
         agent_dispatch.launch_agent_job(second)
         assert re.fullmatch(r"agent-[0-9a-f]{8}", second.job_id) and second.job_id != first.job_id
@@ -152,3 +170,7 @@ def test_a_job_id_in_use_is_drawn_again_and_a_stale_forget_drops_nothing(tmp_pat
     finally:
         agent_dispatch.kill_jobs_of(one)
         agent_dispatch.kill_jobs_of(other)
+        launched = [job.thread for job in (first, second, third) if job.thread.ident]
+        for thread in launched:  # a never-launched job's thread cannot be joined
+            thread.join(10)
+    assert not any(thread.is_alive() for thread in launched)

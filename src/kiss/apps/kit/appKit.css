@@ -1,0 +1,391 @@
+/* Author: Koushik Sen (ksen@berkeley.edu)
+   Contributors:
+   Koushik Sen (ksen@berkeley.edu)
+   add your name here */
+
+/* The look of the apps of the Apps panel (appKit.js): the home screen
+   of the right sidebar, where each app is a rounded square of its own
+   colour with a white drawing on it over its name, as on a phone, and
+   the window an app opens in a tab of the content pane: a bar of the
+   app's icon, its name and its tools over the app's own view, in the
+   tokens of main.css (the chat's colours, type, radii and motion), so
+   an app looks like the chat beside it in either theme. */
+
+/* The kit's tokens: the hues of the icons, which are the same in
+   either theme as an app's colour on a phone is, the white of the
+   drawings, the light along an icon's top and edge, the shadow under
+   it and the red of a count. */
+:root {
+  --kapp-blue: #3b82f6;
+  --kapp-indigo: #6366f1;
+  --kapp-purple: #8b5cf6;
+  --kapp-violet: #7c3aed;
+  --kapp-pink: #ec4899;
+  --kapp-magenta: #db2777;
+  --kapp-red: #ef4444;
+  --kapp-crimson: #dc2626;
+  --kapp-orange: #f97316;
+  --kapp-amber: #ea580c;
+  --kapp-yellow: #eab308;
+  --kapp-gold: #ca8a04;
+  --kapp-green: #22c55e;
+  --kapp-emerald: #10b981;
+  --kapp-forest: #16a34a;
+  --kapp-teal: #14b8a6;
+  --kapp-sky: #0ea5e9;
+  --kapp-royal: #2563eb;
+  --kapp-graphite: #64748b;
+  --kapp-slate: #334155;
+  --kapp-glyph: #fff;
+  --kapp-shine: #ffffff2e;
+  --kapp-shine-end: #fff0;
+  --kapp-edge: #ffffff38;
+  --kapp-drop: #0000002e;
+  --kapp-badge: #ff3b30;
+}
+
+/* The colour of an app's icon: a top-lit gradient of one hue.  An app
+   names its hue (appKit.js `tint`); the tiles that are not apps of
+   the kit (the Terminal, the Browser, the Office tiles) get theirs by
+   their ids below. */
+.kapp-tint-blue { --kapp-hue: var(--kapp-blue); }
+.kapp-tint-indigo { --kapp-hue: var(--kapp-indigo); }
+.kapp-tint-purple { --kapp-hue: var(--kapp-purple); }
+.kapp-tint-pink { --kapp-hue: var(--kapp-pink); }
+.kapp-tint-red { --kapp-hue: var(--kapp-red); }
+.kapp-tint-orange { --kapp-hue: var(--kapp-orange); }
+.kapp-tint-yellow { --kapp-hue: var(--kapp-yellow); }
+.kapp-tint-green { --kapp-hue: var(--kapp-green); }
+.kapp-tint-teal { --kapp-hue: var(--kapp-teal); }
+.kapp-tint-graphite { --kapp-hue: var(--kapp-graphite); }
+
+#terminal-btn { --kapp-hue: var(--kapp-slate); }
+#browser-btn { --kapp-hue: var(--kapp-sky); }
+#documents-btn { --kapp-hue: var(--kapp-royal); }
+#spreadsheets-btn { --kapp-hue: var(--kapp-forest); }
+#presentations-btn { --kapp-hue: var(--kapp-amber); }
+#drive-btn { --kapp-hue: var(--kapp-gold); }
+#calendar-btn { --kapp-hue: var(--kapp-crimson); }
+
+#chat-btn,
+#meetings-btn { --kapp-hue: var(--kapp-emerald); }
+#sdlc-btn { --kapp-hue: var(--kapp-violet); }
+#simpleapp-btn { --kapp-hue: var(--kapp-magenta); }
+
+/* ---- The home screen: the Apps section of the side panel ---------- */
+
+/* Four icons to a row of a docked panel, more in a wide one, each a
+   cell of one width that holds the icon and its name. */
+#meta-launcher {
+  grid-template-columns: repeat(auto-fill, minmax(min(4.5rem, 100%), 1fr));
+  gap: var(--space-2) var(--space-1);
+  padding-block: var(--space-1) var(--space-2);
+}
+
+#meta-launcher .launcher-tile {
+  position: relative;
+  gap: var(--space-1-5);
+  padding: var(--space-1) 0;
+  color: var(--fg);
+  background: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* The icon: the drawing in white on a squircle of the tile's hue,
+   lit from the top, with a hairline of light round its edge and a
+   soft shadow under it.  Its size follows the cell down to a narrow
+   panel. */
+#meta-launcher .launcher-tile > svg {
+  --kapp-icon: min(2.9rem, 72%);
+
+  box-sizing: border-box;
+  width: var(--kapp-icon);
+  padding: calc(var(--kapp-icon) * 0.2);
+  border-radius: 24%;
+  background:
+    linear-gradient(180deg, var(--kapp-shine), var(--kapp-shine-end) 55%),
+    var(--kapp-hue, var(--kapp-graphite));
+  box-shadow:
+    inset 0 0 0 0.5px var(--kapp-edge),
+    0 1px 2px var(--kapp-drop),
+    0 4px 10px -4px color-mix(in srgb, var(--kapp-hue, var(--kapp-graphite)) 70%, transparent);
+  color: var(--kapp-glyph);
+  stroke-width: 1.9;
+  transition:
+    transform var(--dur-base) var(--ease-spring),
+    box-shadow var(--dur-base) var(--ease),
+    filter var(--dur-fast);
+}
+
+.launcher-tile-name { font-weight: 500; }
+
+/* The name is the chat's text colour, a step softer than a title. */
+#meta-launcher .launcher-tile-name {
+  color: color-mix(in srgb, var(--fg) 86%, transparent);
+  font-size: var(--fs-sm);
+  letter-spacing: 0.01em;
+}
+
+/* Under a pointer that hovers the icon rises a little; a press sinks
+   it, at once, and lets it spring back: no fill behind the tile, as
+   on a phone's home screen. */
+@media (hover: hover) {
+  #meta-launcher .launcher-tile:hover { background: none; }
+
+  #meta-launcher .launcher-tile:hover > svg {
+    transform: translateY(-1px) scale(1.04);
+    filter: brightness(1.06);
+  }
+}
+
+#meta-launcher .launcher-tile:active > svg {
+  transform: scale(0.9);
+  filter: brightness(0.92);
+  transition-duration: var(--dur-fast);
+}
+
+/* The keyboard's focus rings the icon, not the cell. */
+#meta-launcher .launcher-tile:focus-visible { outline: none; }
+
+#meta-launcher .launcher-tile:focus-visible > svg {
+  box-shadow:
+    0 0 0 2px var(--bg2),
+    0 0 0 4px var(--ring-focus);
+}
+
+/* An app that is open in a tab has a dot under its name, as a dock
+   marks a running app. */
+#meta-launcher .kapp-tile.kapp-open::after {
+  content: '';
+  position: absolute;
+  bottom: -2px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: var(--dim);
+}
+
+/* A count on the icon's top right corner (KissApps.setBadge), red as
+   a phone draws the number of what is new. */
+.kapp-badge {
+  position: absolute;
+  top: 0;
+  left: calc(50% + 0.85rem);
+  box-sizing: border-box;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--kapp-badge);
+  box-shadow: 0 0 0 2px var(--bg2);
+  color: var(--kapp-glyph);
+  font: 600 var(--fs-sm) / 18px var(--font-ui, inherit);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  pointer-events: none;
+}
+
+.kapp-badge[hidden] { display: none; }
+
+/* ---- The window of an app, in its tab ------------------------------ */
+
+/* The view of an app's tab holds its window, which fills it. */
+#content-tab-area .kapp-tab-view { background: var(--bg); }
+
+.kapp {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: var(--fs-base);
+  animation: kapp-in var(--dur-base) var(--ease) both;
+}
+
+/* A window that comes into its tab slides up into place as it fades
+   in: quick, so the app is there by the time the finger lifts. */
+@keyframes kapp-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+#app-dock { display: none; }
+
+/* The bar: the app's icon and name at the start, its tools at the
+   end, on the side panels' colour under a hairline, as tall as the
+   bar of the chat's header. */
+.kapp-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2-5);
+  min-height: 48px;
+  padding: var(--space-1-5) var(--space-3) var(--space-1-5) var(--space-4);
+  border-bottom: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--bg2) 88%, transparent);
+  backdrop-filter: saturate(1.4) blur(12px);
+}
+
+.kapp-bar-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 24%;
+  background:
+    linear-gradient(180deg, var(--kapp-shine), var(--kapp-shine-end) 55%),
+    var(--kapp-hue);
+  box-shadow: inset 0 0 0 0.5px var(--kapp-edge);
+  color: var(--kapp-glyph);
+}
+
+.kapp-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.kapp-title {
+  margin: 0;
+  overflow: hidden;
+  color: var(--fg-strong);
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kapp-sub {
+  overflow: hidden;
+  color: var(--dim);
+  font-size: var(--fs-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kapp-sub:empty { display: none; }
+
+.kapp-tools {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+/* A tool: a round ghost button around a 16px drawing, filled under
+   the pointer; a refresh tool turns while its load is under way. */
+.kapp-tool {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--dim);
+  cursor: pointer;
+  transition:
+    color var(--dur-fast),
+    background var(--dur-fast),
+    transform var(--dur-fast) var(--ease);
+}
+
+@media (hover: hover) {
+  .kapp-tool:hover {
+    color: var(--fg);
+    background: var(--hover);
+  }
+}
+
+.kapp-tool:active { transform: scale(0.92); }
+
+.kapp-tool:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: -2px;
+}
+
+.kapp-tool:disabled { cursor: default; }
+
+.kapp-tool[hidden] { display: none; }
+
+.kapp-tool.spinning svg { animation: kapp-spin 0.9s linear infinite; }
+
+@keyframes kapp-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kapp,
+  .kapp-tool.spinning svg { animation: none; }
+}
+
+/* Under a finger a tool is as large as a target needs to be. */
+@media (pointer: coarse) {
+  .kapp-tool {
+    width: var(--touch-min, 44px);
+    height: var(--touch-min, 44px);
+  }
+}
+
+/* The app's own view under the bar, in the column the chat's text
+   keeps: its fixed rows (a search row, a status line) stay and its
+   scroller (.kapp-scroll) takes the rest. */
+.kapp-main {
+  --meta-pad-x: var(--space-4);
+  --meta-bleed: calc(var(--meta-pad-x) / 2);
+  --meta-gutter: 0px;
+
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-2) var(--meta-pad-x) 0;
+}
+
+.kapp-main > *,
+.kapp-pane > * { flex: none; }
+
+.kapp-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.kapp-main > .kapp-scroll,
+.kapp-pane > .kapp-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-inline: calc(-1 * var(--meta-pad-x));
+  padding: 0 var(--meta-pad-x) var(--space-4);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* The search row of an app (Skills, Extensions, Plugins, Connectors)
+   and the status line under it keep their distance from what
+   follows. */
+.kapp-search { margin-bottom: var(--space-2); }
+
+.kapp-main .meta-info-status:not(:empty) { margin-bottom: var(--space-1-5); }
+
+/* The tab of an app in a strip: its drawing on its colour, small. */
+.content-tab-icon.kapp-tab-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 24%;
+  background: var(--kapp-hue);
+  color: var(--kapp-glyph);
+}

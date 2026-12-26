@@ -115,11 +115,14 @@ def text_of_units(numbers: str) -> str:
 def command_words(line: str) -> list[str]:
     """Split the Windows command line *line* into its words, without their quotes.
 
-    Enough for the file names, options and module names a command line
-    starts with: a ``\\"`` (a quote inside a word) is not undone, and
-    no file name has one.
+    Words are separated by a space or a tab, the only two separators
+    Windows honours: any other whitespace (a no-break space) is part of
+    a file name, and a quote left open runs to the end of the line.
+    Enough for the file names, options and module names a
+    command line starts with: a ``\\"`` (a quote inside a word) is not
+    undone, and no file name has one.
     """
-    return [word.replace('"', "") for word in re.findall(r'(?:"[^"]*"|\S)+', line)]
+    return [word.replace('"', "") for word in re.findall(r'(?:"[^"]*"?|[^ \t"])+', line)]
 
 
 def state_directory(home: Path | None) -> Path:
@@ -622,10 +625,17 @@ def run(args: argparse.Namespace) -> None:  # pragma: no cover — Windows only
         # plist and the systemd unit: only when it was given one.
         env_home = os.environ.get("KISS_HOME")
         home = Path(env_home) if env_home else None
+        workdir = args.workdir.resolve()
+        if os.environ.get("KISS_SETUP_SCRIPT"):
+            # The Windows setup program (setup.ps1) chose the workdir from
+            # the record before install.sh took its update lock; read the
+            # record again under that lock, so another install's newer
+            # choice is kept, not overwritten with a stale one.
+            workdir = service_workdir(state_directory(home))
         # The daemon to replace is stopped once the new logon start is
         # known to be writable, and that start is written once the
         # daemon is stopped (registering).
-        with registering(args.workdir.resolve(), home):
+        with registering(workdir, home):
             for pid in stop_daemon(args.port):
                 print(f"   Stopped kiss-web (process {pid}).")
         print(f"   Started kiss-web (process {start_daemon(home)}).")

@@ -12,17 +12,19 @@ closes the toast in a second window, and a fresh page gets no toast.
 
 from __future__ import annotations
 
-import time
+from contextlib import ExitStack
 
 import pytest
 
 from kiss.core.config import kiss_home
 from kiss.server.vscode_retired import VSCODE_RETIRED_DISMISSED, VSCODE_RETIRED_FLAG
+from kiss.tests.conftest import reload_retrying_network_change, wait_for
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.webapp.test_workspace_sections import (
     _open_page,
+    _wait_for_tab_snapshot,
     browser,  # noqa: F401  (module fixture used by param name)
 )
 
@@ -43,9 +45,12 @@ def retired_flag():
 
 
 def test_do_not_show_this_retires_the_notice_everywhere(browser, harness, retired_flag):
-    first, page, _ = _open_page(browser, harness)
-    second, other, _ = _open_page(browser, harness)
-    try:
+    with ExitStack() as contexts:
+        # Each window is closed even when the next one fails to open.
+        first, page, _ = _open_page(browser, harness)
+        contexts.callback(first.close)
+        second, other, _ = _open_page(browser, harness)
+        contexts.callback(second.close)
         for p in (page, other):
             p.wait_for_selector(TOAST, timeout=15000)
             label = p.locator(TOAST + " label.kiss-notification-opt-out")
@@ -55,18 +60,13 @@ def test_do_not_show_this_retires_the_notice_everywhere(browser, harness, retire
         page.click(BOX)
         page.wait_for_selector(TOAST, state="detached", timeout=5000)
         # The daemon recorded the choice...
-        deadline = time.time() + 5
-        while not retired_flag.exists() and time.time() < deadline:
-            time.sleep(0.05)
-        assert retired_flag.is_file()
+        assert wait_for(retired_flag.is_file, timeout=5)
         # ...and closed the toast in the other window too.
         other.wait_for_selector(TOAST, state="detached", timeout=5000)
-        # A fresh page gets no toast while the other bootstrap toasts
-        # and the page itself still come up.
-        page.reload()
-        page.wait_for_selector("#task-input", state="visible", timeout=30000)
-        page.wait_for_timeout(1500)
+        # A fresh page gets no toast.  The daemon answers its ready with
+        # the notices first and the tab snapshot after them, so once the
+        # snapshot is in, a notice the daemon sent would be too.
+        reload_retrying_network_change(page)
+        _wait_for_tab_snapshot(page)
+        assert page.locator("#task-input").is_visible()
         assert page.locator(TOAST).count() == 0
-    finally:
-        first.close()
-        second.close()

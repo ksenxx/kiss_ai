@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -36,17 +37,21 @@ from kiss.agents.third_party_agents.nextcloud import nextcloud_sea as nc_mod
 from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import NextcloudTalkChannelBackend
 from kiss.agents.third_party_agents.synology import synology_sea as syno_mod
 from kiss.agents.third_party_agents.synology.synology_sea import SynologyChatChannelBackend
+from kiss.agents.third_party_agents.webhook.webhook_sea import WebhookChannelBackend
 from kiss.core.file_lock import unlock
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     HoldAt,
     auth_tools,
+    ended_or_stopped,
     traced_worker,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
     recording_server,
+    send_pieces,
 )
+from kiss.tests.server.pause import CallSeen
 
 Responder = Callable[[str, str, dict[str, list[str]], bytes], tuple[int, dict[str, Any]]]
 
@@ -139,6 +144,11 @@ def _fixed_responder(status: int, payload: dict[str, Any]) -> Responder:
         return status, payload
 
     return respond
+
+
+def _note_answer(answers: list[str], tool: Callable[[], str]) -> None:
+    """Thread body: append what *tool* answered to *answers*."""
+    answers.append(tool())
 
 
 # The BlueBubbles tools, ``connect()`` and ``authenticate_bluebubbles`` answer
@@ -256,6 +266,34 @@ class TestBlueBubbles(_EmulatorCase):
             assert delivered == [m["guid"] for m in burst], (len(stamps), limit)
             assert cursor == str(stamps[-1])
 
+    def _endless_group(
+        self, method: str, path: str, query: dict[str, list[str]], body: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        """Serve a full page of one millisecond's messages at any offset; refuse the 30th query."""
+        if len(self._server.requests) >= 30:
+            return 400, {"status": 400, "error": {"message": "too many queries"}}
+        ask = json.loads(body)
+        first = ask.get("offset", 0)
+        page = [
+            {**_BB_MSG_PENDING, "guid": f"g{first + i}", "dateCreated": 101}
+            for i in range(ask["limit"])
+        ]
+        return 200, {"status": 200, "data": page}
+
+    def test_poll_gives_up_on_a_millisecond_group_without_end(self) -> None:
+        """A server that serves a full page at any offset does not keep the poll reading.
+
+        The walk over the offsets of one millisecond's messages ended only
+        at a short page, so such a server kept the tick asking, each page
+        added to what it held: it read until the 30th query was refused.
+        Now the poll ends by itself, as a refused one does: nothing is
+        returned and the cursor stays.
+        """
+        self._server.responder = self._endless_group
+        backend = self._make_backend()
+        assert backend.poll_messages("iMessage;-;+15550001111", "100", limit=50) == ([], "100")
+        assert len(self._server.requests) < 30
+
     @_macos_only
     def test_refused_reads_are_errors_not_empty_results(self) -> None:
         """Only an HTTP 200 reply with a 200 envelope is a result, however empty."""
@@ -285,20 +323,33 @@ class TestBlueBubbles(_EmulatorCase):
         """A clear that arrives while a sign-in is being saved leaves the agent signed out.
 
         The sign-in is held where it releases the lock of ``config.json``,
-        its file written (the hold ends after a second).  It used to give
-        its backend the URL and password after the save, and the clear
-        reset the backend before it took that lock: the sign-in configured
-        the cleared agent again.
+        its file written, until the clear, on a thread of its own, is
+        seen asking for the backend's lock that the sign-in has.  It
+        used to give its backend the URL and password after the save,
+        and the clear reset the backend before it took that lock: the
+        sign-in configured the cleared agent again.
         """
         agent = BlueBubblesAgent()
         tools = auth_tools(agent)
+        clear, wire_lock = tools["clear_bluebubbles_auth"], agent._backend._wire_lock
         self._server.responder = _bb_responder([])
-        hold = HoldAt(unlock.__code__, timeout=1.0)
+        hold = HoldAt(unlock.__code__)
+        answers: list[str] = []
+        clearing = threading.Thread(target=_note_answer, args=(answers, clear), daemon=True)
         with traced_worker(hold) as pool:
             signing_in = pool.submit(tools["authenticate_bluebubbles"], self._url, "pw")
             assert hold.held.wait(10)
-            assert tools["clear_bluebubbles_auth"]() == "BlueBubbles configuration cleared."
-            assert json.loads(signing_in.result(timeout=20))["ok"] is True
+            with CallSeen(clear.__code__, type(wire_lock).__enter__, wire_lock) as asking:
+                clearing.start()
+                try:
+                    assert asking.seen.wait(10), "the clear never asked for the sign-in's lock"
+                    hold.release.set()
+                    assert json.loads(signing_in.result(timeout=20))["ok"] is True
+                finally:
+                    # The clear waits for the lock the held sign-in has: let that go first.
+                    hold.release.set()
+                    assert ended_or_stopped(clearing, 20), "the clear outlived the sign-in"
+        assert answers == ["BlueBubbles configuration cleared."]
         assert (agent._backend._server_url, agent._backend._password) == ("", "")
         assert not bb_config.path.exists()
 
@@ -632,24 +683,70 @@ class TestSynologyChat(_EmulatorCase):
         assert "channel_id" not in payload
 
     def test_send_message_raises_on_failure(self) -> None:
-        """send_message must raise RuntimeError when Synology reports failure."""
+        """A send Synology refuses raises, and the send tools answer ``ok: false``.
+
+        A removed or mistyped webhook is answered HTTP 200 with
+        ``success: false``: the tools used to report it as delivered.
+        """
         backend = SynologyChatChannelBackend()
         backend._webhook_url = self._url + "/webhook"
-        self._server.responder = lambda method, path, query, body: (
-            200,
-            {"success": False, "error": {"code": 404, "errors": "no such webhook"}},
-        )
-        with pytest.raises(RuntimeError):
-            backend.send_message("", "hi")
-        self._server.responder = lambda method, path, query, body: (500, {})
-        with pytest.raises(RuntimeError):
-            backend.send_message("", "hi")
+        for status, payload in ((200, {"success": False, "error": {"code": 404}}), (500, {})):
+            self._server.responder = _fixed_responder(status, payload)
+            with pytest.raises(RuntimeError, match="Synology Chat send failed"):
+                backend.send_message("", "hi")
+            for answer in (backend.post_message("hi"), backend.send_file_message("hi", "u")):
+                assert json.loads(answer)["ok"] is False
+                assert json.loads(answer)["error"].startswith("Synology Chat send failed")
+        self._server.responder = _fixed_responder(200, {"success": True})
+        assert json.loads(backend.post_message("hi", user_ids="u1")) == {"ok": True}
+        assert json.loads(backend.send_file_message("hi", "u")) == {"ok": True}
 
     def _listening(self) -> None:
         """Configure a webhook on a free port and start the backend's server."""
         syno_mod._config.save({"webhook_url": self._url + "/webhook", "webhook_port": "0"})
         self._backend = SynologyChatChannelBackend()
         assert self._backend.connect() is True
+
+    def test_sign_in_again_keeps_the_webhook_port(self) -> None:
+        """A new webhook URL keeps the receiver's ``webhook_port``, which no sign-in names."""
+        syno_mod._config.save({"webhook_url": self._url + "/old", "webhook_port": "18379"})
+        authenticate = auth_tools(syno_mod.SynologyChatAgent())["authenticate_synology"]
+        assert json.loads(authenticate(self._url + "/new"))["ok"] is True
+        assert syno_mod._config.load() == {
+            "webhook_url": self._url + "/new",
+            "token": "",
+            "webhook_port": "18379",
+        }
+
+    def test_a_trickling_webhook_call_is_dropped(self) -> None:
+        """A sender that trickles its request is dropped at the request deadline.
+
+        Every pause is shorter than the deadline, so a per-read timeout
+        never fires; the whole request takes longer than the deadline.
+        """
+        self._listening()
+        assert self._backend is not None and self._backend._webhook_server is not None
+        handler: Any = self._backend._webhook_server.RequestHandlerClass
+        handler.timeout = 0.2  # this server's own class: it is made per connect
+        port = self._backend._webhook_server.server_address[1]
+        body = b"text=slow&channel_id=c"
+        head = f"POST / HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        pieces = [head, *(body[i : i + 4] for i in range(0, len(body), 4))]
+        assert send_pieces(port, pieces, gap=0.1) == b""
+        assert self._backend.poll_messages("", "0") == ([], "0")
+
+    def test_delivery_beside_a_listening_gateway(self) -> None:
+        """A webhook route delivers through Synology while a gateway holds the receiver's port."""
+        self._listening()
+        assert self._backend is not None and self._backend._webhook_server is not None
+        port = str(self._backend._webhook_server.server_address[1])
+        syno_mod._config.save({"webhook_url": self._url + "/webhook", "webhook_port": port})
+        self._server.responder = _fixed_responder(200, {"success": True})
+        assert WebhookChannelBackend()._deliver(syno_mod.__name__, "", "hello") is True
+        payload = json.loads(parse_qs(self._server.requests[-1]["body"])["payload"][0])
+        assert payload == {"text": "hello"}
+        syno_mod._config.clear()
+        assert WebhookChannelBackend()._deliver(syno_mod.__name__, "", "lost") is False
 
     def test_messages_wait_in_the_inbox_for_a_later_tick(self) -> None:
         """What a tick's poll does not take is delivered by the next tick's backend.

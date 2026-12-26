@@ -46,6 +46,7 @@ threads and the real module state.  Nothing is mocked or patched.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import sqlite3
@@ -53,7 +54,9 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
 
@@ -66,16 +69,16 @@ from kiss.agents.sorcar.history_columns import (
     missing_columns,
 )
 from kiss.agents.sorcar.task_metadata import backfill_task_metadata
+from kiss.core import file_lock
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.sorcar import rwlock_probe
 from kiss.tests.conftest import is_root, made_unreadable
-from kiss.tests.persistence_helpers import close_db
 
 _HOLD_WRITE_SCRIPT = """
 import sqlite3, sys
 db = sqlite3.connect(sys.argv[1], isolation_level=None)
 db.execute("BEGIN IMMEDIATE")
-print("held", flush=True)
+open(sys.argv[2], "w").close()
 sys.stdin.readline()
 db.execute("ROLLBACK")
 """
@@ -90,17 +93,37 @@ time.sleep(float(sys.argv[3]))
 """
 
 
-@pytest.fixture
-def kiss_home(tmp_path: Path) -> Iterator[Path]:
-    """Point persistence at a throwaway KISS_HOME and restore it afterwards."""
-    saved = (persistence._KISS_DIR, persistence._DB_PATH)
-    persistence._KISS_DIR = tmp_path
-    persistence._DB_PATH = tmp_path / "history.db"
+def wait_until_ready(child: subprocess.Popen[str], ready: Path) -> None:
+    """Wait for *child* to create *ready*; kill and reap it if it exits or takes 20 s."""
+    deadline = time.monotonic() + 20.0
+    while not ready.exists():
+        if child.poll() is not None or time.monotonic() > deadline:
+            child.kill()
+            child.wait(10)
+            raise AssertionError(f"the child never created {ready.name}")
+        time.sleep(0.02)
+
+
+@contextmanager
+def child_running(
+    script: str, *args: str, ready: Path, stdin: int | None = None,
+) -> Iterator[subprocess.Popen[str]]:
+    """Run *script* in a child process until the block ends, from when it has created *ready*.
+
+    The child is killed and reaped when the block ends, however it ends.
+    """
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, *args], stdin=stdin, text=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
     try:
-        yield tmp_path
+        wait_until_ready(child, ready)
+        yield child
     finally:
-        close_db()
-        persistence._KISS_DIR, persistence._DB_PATH = saved
+        child.kill()
+        child.wait(10)
+        if child.stdin is not None:
+            child.stdin.close()
 
 
 def get_db_on_new_thread(done: threading.Event, errors: list[BaseException]) -> None:
@@ -119,18 +142,19 @@ def test_a_new_thread_connects_while_a_peer_holds_the_write_lock(kiss_home: Path
     persistence._get_db()  # creates the full schema on the main thread
     peer = sqlite3.connect(str(persistence._DB_PATH), isolation_level=None, timeout=1)
     peer.execute("BEGIN IMMEDIATE")
+    done = threading.Event()
+    errors: list[BaseException] = []
+    opener = threading.Thread(target=get_db_on_new_thread, args=(done, errors), daemon=True)
     try:
-        done = threading.Event()
-        errors: list[BaseException] = []
-        started = time.monotonic()
-        threading.Thread(target=get_db_on_new_thread, args=(done, errors), daemon=True).start()
-        finished = done.wait(5.0)
-        elapsed = time.monotonic() - started
+        opener.start()
+        # A connection that needed the write lock waits as long as the peer holds it.
+        finished = done.wait(20.0)
     finally:
         peer.execute("ROLLBACK")
         peer.close()
+        if opener.ident is not None:
+            opener.join(30)
     assert finished, "the new thread's _get_db() waited for the peer's transaction"
-    assert elapsed < 1.0, f"_get_db() took {elapsed:.2f}s behind a peer write transaction"
     assert errors == []
 
 
@@ -147,14 +171,26 @@ def test_a_missing_column_is_still_added_with_its_backfill(kiss_home: Path) -> N
     conn.close()
 
 
-def record_a_file_on_new_thread(outcome: list[object]) -> None:
-    """Thread body: one write; *outcome* gets how it ended, then whether a transaction is left."""
+def note_busy_attempt(busy: threading.Event, frame: FrameType, event: str, arg: object) -> None:
+    """Profile hook (*busy* bound): set *busy* once SQLite has refused an attempt as busy."""
+    sliced = persistence._LockedCursor._wait_out_busy.__code__
+    if event == "c_exception" and frame.f_code is sliced:
+        busy.set()
+
+
+def record_a_file_on_new_thread(outcome: list[object], busy: threading.Event) -> None:
+    """Thread body: one write; *outcome* gets how it ended, then whether a transaction is left.
+
+    *busy* is set once SQLite has made one whole wait of the write for a busy database.
+    """
+    sys.setprofile(functools.partial(note_busy_attempt, busy))
     try:
         persistence._record_file_usage("waited.py")
         outcome.append("written")
     except BaseException as exc:
         outcome.append(type(exc).__name__)
     finally:
+        sys.setprofile(None)
         outcome.append(persistence._get_db().in_transaction)
         persistence._close_thread_db()
 
@@ -167,38 +203,36 @@ def test_a_stop_reaches_a_write_that_waits_for_another_process(kiss_home: Path) 
     pending until the other process let go of the database.
     """
     persistence._get_db()  # the schema: the writers' connections open without a write
-    peer = subprocess.Popen(
-        [sys.executable, "-c", _HOLD_WRITE_SCRIPT, str(persistence._DB_PATH)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    )
     stopped: list[object] = []
     waited: list[object] = []
-    stoppee = threading.Thread(target=record_a_file_on_new_thread, args=(stopped,), daemon=True)
-    waiter = threading.Thread(target=record_a_file_on_new_thread, args=(waited,), daemon=True)
+    stoppee_busy, waiter_busy = threading.Event(), threading.Event()
+    stoppee = threading.Thread(
+        target=record_a_file_on_new_thread, args=(stopped, stoppee_busy), daemon=True)
+    waiter = threading.Thread(
+        target=record_a_file_on_new_thread, args=(waited, waiter_busy), daemon=True)
+    held = kiss_home / "write-held"
     try:
-        assert peer.stdout is not None and peer.stdout.readline().strip() == "held"
-        stoppee.start()
-        deadline = time.monotonic() + 10.0
-        while not rwlock_probe.writer(persistence._rw_lock):
-            assert time.monotonic() < deadline, "the write never took the history lock"
-            time.sleep(0.01)
-        time.sleep(0.3)  # its BEGIN IMMEDIATE waits for the peer by now
-        assert inject_async_exception(stoppee.ident or 0, KeyboardInterrupt) == 1
-        stoppee.join(persistence._BUSY_SLICE_MS / 1000 + 0.9)  # 1 s, unless SQLite is an old one
-        assert not stoppee.is_alive(), "the Stop waited for the other process's transaction"
-        assert stopped == ["KeyboardInterrupt", False]
-        assert not rwlock_probe.writer(persistence._rw_lock)
-        waiter.start()
-        waiter.join(2.0)
-        assert waiter.is_alive(), "the write gave up on a database that was busy for 2 s"
-        peer.communicate("release\n", timeout=10)
+        with child_running(
+            _HOLD_WRITE_SCRIPT, str(persistence._DB_PATH), str(held), ready=held,
+            stdin=subprocess.PIPE,
+        ) as peer:
+            stoppee.start()
+            assert stoppee_busy.wait(10.0), "the write never found the database busy"
+            assert inject_async_exception(stoppee.ident or 0, KeyboardInterrupt) == 1
+            stoppee.join(persistence._BUSY_SLICE_MS / 1000 + 0.9)  # 1 s, unless SQLite is old
+            assert not stoppee.is_alive(), "the Stop waited for the other process's transaction"
+            assert stopped == ["KeyboardInterrupt", False]
+            assert not rwlock_probe.writer(persistence._rw_lock)
+            waiter.start()
+            assert waiter_busy.wait(10.0), "the write never found the database busy"
+            waiter.join(2.0)
+            assert waiter.is_alive(), "the write gave up on a database that was busy for 2 s"
+            peer.communicate("release\n", timeout=10)
         waiter.join(10.0)
         assert waited == ["written", False]
     finally:
-        peer.kill()
-        peer.wait()
         for thread in (stoppee, waiter):
-            if thread.is_alive():
+            if thread.ident is not None:
                 thread.join(10.0)
     counts = persistence._get_db().execute("SELECT path, count FROM file_usage").fetchall()
     assert [tuple(row) for row in counts] == [("waited.py", 1)]
@@ -245,39 +279,67 @@ def test_a_busy_database_is_given_up_on_after_the_whole_wait_or_where_sqlite_ref
 
 
 def test_a_new_database_gets_its_tables_once_a_peer_lets_go_of_it(kiss_home: Path) -> None:
-    """The schema script waits for a peer's transaction as long as that lasts, not for one slice."""
+    """The schema script waits for a peer's transaction the whole wait, not for one slice.
+
+    The wait is shortened to three slices, so the first open gives up
+    in SQLite's own busy error from the script itself after all three;
+    with the peer gone, the next open creates the tables.
+    """
     peer = sqlite3.connect(str(persistence._DB_PATH), isolation_level=None, timeout=1)
     peer.execute("PRAGMA journal_mode=WAL")
     peer.execute("BEGIN IMMEDIATE")
-    done = threading.Event()
-    errors: list[BaseException] = []
+    saved = persistence._BUSY_TIMEOUT_MS
+    persistence._BUSY_TIMEOUT_MS = 3 * persistence._BUSY_SLICE_MS
     try:
-        threading.Thread(target=get_db_on_new_thread, args=(done, errors), daemon=True).start()
-        assert not done.wait(0.5), f"the schema did not wait for the peer: {errors}"
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="database is locked") as info:
+            persistence._get_db()
+        elapsed = time.monotonic() - started
     finally:
+        persistence._BUSY_TIMEOUT_MS = saved
         peer.execute("ROLLBACK")
         peer.close()
-    assert done.wait(10.0), "the schema was not created after the peer let go"
-    assert errors == []
+    assert info.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+    assert "_init_tables" in [frame.name for frame in traceback.extract_tb(info.tb)]
+    whole_s = 3 * persistence._BUSY_SLICE_MS / 1000
+    assert whole_s <= elapsed < whole_s + 5.0, f"gave up after {elapsed:.2f}s of {whole_s} s"
     assert persistence._get_db().execute("SELECT COUNT(*) FROM task_history").fetchone()[0] == 0
 
 
 class ReaderInTheWay:
-    """A second connection whose half-read SELECT keeps a commit waiting for half a second.
+    """A second connection whose half-read SELECT keeps a commit waiting for :attr:`HOLD_S`.
 
     The database is in rollback-journal mode, where a commit needs
-    every reader gone.
+    every reader gone.  The hold outlasts one busy slice, so a wait cut
+    to a slice gives up before the reader lets go.
     """
+
+    HOLD_S = max(0.5, 1.5 * persistence._BUSY_SLICE_MS / 1000)
 
     def __init__(self, path: Path) -> None:
         self.conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self.inserts = 0
+        self.timers: list[threading.Timer] = []
 
     def read(self) -> None:
-        """Start the SELECT; a timer thread ends it 0.5 s later."""
+        """Start the SELECT; a timer thread ends it :attr:`HOLD_S` later."""
         cursor = self.conn.execute("SELECT x FROM t")
         cursor.fetchone()
-        threading.Timer(0.5, cursor.close).start()
+        timer = threading.Timer(self.HOLD_S, cursor.close)
+        try:
+            timer.start()
+        except BaseException:
+            cursor.close()
+            raise
+        self.timers.append(timer)
+
+    def close(self) -> None:
+        """Let the pending reads end, then close the connection."""
+        try:
+            for timer in self.timers:
+                timer.join(10)
+        finally:
+            self.conn.close()
 
     def read_before_the_second_insert(self, sql: str) -> None:
         """Trace callback of the writer: the first INSERT commits freely, the second waits."""
@@ -311,7 +373,7 @@ def commit_stopped_there(conn: sqlite3.Connection, outcome: list[object]) -> Non
 
 
 def test_the_calls_that_run_their_statements_from_c_wait_as_long(tmp_path: Path) -> None:
-    """``commit()``, ``with conn:`` and a later set of an autocommit ``executemany`` wait 0.5 s.
+    """``commit()``, ``with conn:`` and a later set of an autocommit ``executemany`` wait it out.
 
     None can be repeated from the statement that found the database
     busy: SQLite makes their whole wait, which a slice of it would cut
@@ -330,15 +392,15 @@ def test_the_calls_that_run_their_statements_from_c_wait_as_long(tmp_path: Path)
     try:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("INSERT INTO t VALUES (3)")
+        started = time.monotonic()  # each wait is timed from before its reader starts
         reader.read()
-        started = time.monotonic()
         conn.commit()
         waits.append(time.monotonic() - started)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("INSERT INTO t VALUES (4)")
-            reader.read()
             started = time.monotonic()
+            reader.read()
         waits.append(time.monotonic() - started)
         conn.set_trace_callback(reader.read_before_the_second_insert)
         started = time.monotonic()
@@ -346,19 +408,19 @@ def test_the_calls_that_run_their_statements_from_c_wait_as_long(tmp_path: Path)
         waits.append(time.monotonic() - started)
         conn.set_trace_callback(None)
         returned = conn.execute("WITH v(x) AS (SELECT 7) INSERT INTO t SELECT x FROM v RETURNING x")
-        reader.read()
         started = time.monotonic()
+        reader.read()
         assert [tuple(row) for row in returned.fetchall()] == [(7,)]
         waits.append(time.monotonic() - started)
         conn.execute("CREATE TABLE log (x INTEGER)")
         conn.execute(
             "CREATE TRIGGER logged AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.x); END",
         )
-        reader.read()
         started = time.monotonic()
+        reader.read()
         conn.execute("INSERT INTO t VALUES (8)")
         waits.append(time.monotonic() - started)
-        assert [wait >= 0.4 for wait in waits] == [True] * 5, waits
+        assert [wait >= reader.HOLD_S for wait in waits] == [True] * 5, waits
         assert [row[0] for row in conn.execute("SELECT x FROM t")] == list(range(1, 9))
         assert [row[0] for row in conn.execute("SELECT x FROM log")] == [8]
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == persistence._BUSY_SLICE_MS
@@ -370,24 +432,19 @@ def test_the_calls_that_run_their_statements_from_c_wait_as_long(tmp_path: Path)
         conn._unsliced(conn.close)  # closed by the call itself: nothing is left to set back
     finally:
         conn.close()
-        reader.conn.close()
+        reader.close()
     with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
         conn.commit()
 
 
-def hold_journal_lock_in_subprocess(lock_file: Path, hold_s: float) -> subprocess.Popen[bytes]:
+def hold_journal_lock_in_subprocess(lock_file: Path, hold_s: float) -> subprocess.Popen[str]:
     """Start a child process that holds the kernel lock on *lock_file* for *hold_s* seconds."""
     locked = lock_file.with_suffix(".locked")
     child = subprocess.Popen(
         [sys.executable, "-c", _HOLD_LOCK_SCRIPT, str(lock_file), str(locked), str(hold_s)],
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}, text=True,
     )
-    deadline = time.monotonic() + 20.0
-    while not locked.exists():
-        if child.poll() is not None or time.monotonic() > deadline:
-            child.kill()
-            raise AssertionError("the lock-holding child never took the journal lock")
-        time.sleep(0.02)
+    wait_until_ready(child, locked)
     return child
 
 
@@ -445,7 +502,8 @@ prune = persistence._prune_final_results_journal.__code__
 def hook(frame, event, arg):
     if event == "c_call" and arg is os.replace and frame.f_code is prune:
         open(paused, "w").close()
-        while not os.path.exists(go):
+        deadline = time.monotonic() + 60  # a failsafe: the parent may be gone
+        while not os.path.exists(go) and time.monotonic() < deadline:
             time.sleep(0.02)
 sys.setprofile(hook)
 persistence._prune_final_results_journal(sidecar)
@@ -463,27 +521,13 @@ claim = persistence._claim_journal_snapshots.__code__
 def hook(frame, event, arg):
     if event == "call" and frame.f_code is claim:
         open(paused, "w").close()
-        while not os.path.exists(go):
+        deadline = time.monotonic() + 60  # a failsafe: the parent may be gone
+        while not os.path.exists(go) and time.monotonic() < deadline:
             time.sleep(0.02)
 sys.setprofile(hook)
 persistence._replay_failed_events()
 close_db()
 """
-
-
-def start_paused_child(script: str, *args: str, paused: Path) -> subprocess.Popen[bytes]:
-    """Run *script* in a child process and wait until it has created *paused*."""
-    child = subprocess.Popen(
-        [sys.executable, "-c", script, *args],
-        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-    )
-    deadline = time.monotonic() + 20.0
-    while not paused.exists():
-        if child.poll() is not None or time.monotonic() > deadline:
-            child.kill()
-            raise AssertionError("the child never reached its pause point")
-        time.sleep(0.02)
-    return child
 
 
 def test_a_timed_out_final_result_survives_a_concurrent_prune(kiss_home: Path) -> None:
@@ -495,17 +539,14 @@ def test_a_timed_out_final_result_survives_a_concurrent_prune(kiss_home: Path) -
         '{"task_id": "stale", "result": "x", "success": 1, "ts": 1.0}\n', encoding="utf-8",
     )
     paused, go = kiss_home / "prune-paused", kiss_home / "prune-go"
-    child = start_paused_child(
-        _PAUSED_PRUNE_SCRIPT, str(sidecar), str(paused), str(go), paused=paused,
-    )
-    try:
+    with child_running(
+        _PAUSED_PRUNE_SCRIPT, str(sidecar), str(paused), str(go), ready=paused,
+    ) as child:
         started = time.monotonic()
         persistence._journal_final_result("new", "new result", 1)
         assert time.monotonic() - started >= persistence._JOURNAL_LOCK_TIMEOUT_S
         go.touch()
         assert child.wait(timeout=20) == 0
-    finally:
-        child.kill()
     assert persistence._load_final_results(str(sidecar)) == {
         "new": {"result": "new result", "success": 1},
     }
@@ -537,6 +578,39 @@ def test_a_later_record_in_the_sidecar_beats_an_earlier_spill(kiss_home: Path) -
     }
 
 
+class AppendWatch:
+    """A failed-events append on a thread of its own, watched through a profile hook.
+
+    :attr:`refused` is set once the append has found the journal lock
+    held, :attr:`opened` once it has opened the sidecar, where it then
+    waits for :attr:`resume`; :attr:`outcome` gets what it returned.
+    """
+
+    def __init__(self) -> None:
+        self.refused = threading.Event()
+        self.opened = threading.Event()
+        self.resume = threading.Event()
+        self.outcome: list[object] = []
+
+    def append(self, batch: list[tuple[str, str, float, str]]) -> None:
+        """Thread body: journal *batch*; :attr:`outcome` gets the result or the exception."""
+        try:
+            self.outcome.append(persistence._journal_failed_events(batch, 4))
+        except BaseException as exc:
+            self.outcome.append(exc)
+
+    def profile(self, frame: FrameType, event: str, arg: object) -> None:
+        """Profile hook of the appender thread."""
+        if event == "return" and arg is False and frame.f_code is file_lock._try_lock.__code__:
+            self.refused.set()
+        elif (
+            event == "c_return" and arg is open
+            and frame.f_code is persistence._append_journal_lines.__code__
+        ):
+            self.opened.set()
+            self.resume.wait(60)
+
+
 def test_a_batch_journalled_during_a_slow_replay_is_still_replayed(kiss_home: Path) -> None:
     """The failed-events append waits out a replayer that lets go within
     the append timeout and lands in the live sidecar: a batch written
@@ -546,43 +620,35 @@ def test_a_batch_journalled_during_a_slow_replay_is_still_replayed(kiss_home: Pa
     sidecar = Path(persistence._failed_events_path(str(persistence._DB_PATH)))
     sidecar.write_text("", encoding="utf-8")  # makes the replay take the lock
     paused, go = kiss_home / "replay-paused", kiss_home / "replay-go"
-    child = start_paused_child(
-        _PAUSED_REPLAY_SCRIPT, str(kiss_home), str(paused), str(go), paused=paused,
-    )
-    opened, resume = threading.Event(), threading.Event()
-    append_code = persistence._append_journal_lines.__code__  # where the sidecar is opened
-
-    def pause_after_opening_the_sidecar(frame: object, event: str, arg: object) -> None:
-        if event == "c_return" and arg is open and getattr(frame, "f_code") is append_code:
-            opened.set()
-            resume.wait(60)
-
+    watch = AppendWatch()
     origin = str(persistence._DB_PATH)
     batch = [(task_id, json.dumps({"type": "text", "text": "late"}), 1.5, origin)]
-    threading.setprofile(pause_after_opening_the_sidecar)
-    appender = threading.Thread(target=persistence._journal_failed_events, args=(batch, 4))
-    appender.start()
-    try:
-        started = time.monotonic()
-        opened_before_release = opened.wait(persistence._JOURNAL_LOCK_TIMEOUT_S + 3)
-        go.touch()
-        assert child.wait(timeout=20) == 0
-        resume.set()
-        appender.join(30)
-        assert not appender.is_alive()
-    finally:
-        threading.setprofile(None)
-        resume.set()
-        child.kill()
-    elapsed = time.monotonic() - started
+    appender = threading.Thread(target=watch.append, args=(batch,), daemon=True)
+    with child_running(
+        _PAUSED_REPLAY_SCRIPT, str(kiss_home), str(paused), str(go), ready=paused,
+    ) as child:
+        previous = threading.getprofile()
+        threading.setprofile(watch.profile)
+        try:
+            appender.start()
+            assert watch.refused.wait(20), "the append never tried the replayer's lock"
+            assert not watch.opened.is_set(), "the sidecar was opened while the replayer held it"
+            go.touch()
+            assert child.wait(timeout=20) == 0
+            assert watch.opened.wait(persistence._JOURNAL_APPEND_TIMEOUT_S), "never appended"
+        finally:
+            threading.setprofile(previous)
+            watch.resume.set()
+            if appender.ident is not None:
+                appender.join(30)
+    assert not appender.is_alive()
+    assert watch.outcome == [[]], "the batch was not journalled"
     assert sidecar.exists()
     persistence._flush_chat_events()
     rows = persistence._get_db().execute(
         "SELECT event_json FROM events WHERE task_id = ?", (task_id,),
     ).fetchall()
     assert [json.loads(r[0])["text"] for r in rows] == ["late"]
-    assert not opened_before_release, "the sidecar was opened while the replayer held the lock"
-    assert elapsed >= persistence._JOURNAL_LOCK_TIMEOUT_S
 
 
 def failed_event_batch(
@@ -627,7 +693,9 @@ def test_a_journal_append_cut_short_leaves_no_line_behind(kiss_home: Path) -> No
     assert sidecar.stat().st_size == len(waiting)
 
 
-def test_a_failed_batch_spills_when_a_peer_keeps_the_journal_lock(kiss_home: Path) -> None:
+def test_a_failed_batch_spills_when_a_peer_keeps_the_journal_lock(
+    kiss_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A peer wedged under the journal lock costs the writer thread at most
     the append timeout; the batch lands in a spill file the next locked
     append or replay folds in AFTER the rows already in the live sidecar
@@ -638,8 +706,7 @@ def test_a_failed_batch_spills_when_a_peer_keeps_the_journal_lock(kiss_home: Pat
     sidecar = Path(persistence._failed_events_path(str(persistence._DB_PATH)))
     persistence._journal_failed_events(failed_event_batch(task_id, "first", 1.0), 4)
     live_before = sidecar.read_text(encoding="utf-8")
-    saved = persistence._JOURNAL_APPEND_TIMEOUT_S
-    persistence._JOURNAL_APPEND_TIMEOUT_S = 2.0
+    monkeypatch.setattr(persistence, "_JOURNAL_APPEND_TIMEOUT_S", 2.0)
     child = hold_journal_lock_in_subprocess(Path(str(sidecar) + ".lock"), 120.0)
     appender = threading.Thread(
         target=persistence._journal_failed_events,
@@ -654,8 +721,8 @@ def test_a_failed_batch_spills_when_a_peer_keeps_the_journal_lock(kiss_home: Pat
     finally:
         child.kill()
         child.wait()
-        appender.join(30)
-        persistence._JOURNAL_APPEND_TIMEOUT_S = saved
+        if appender.ident is not None:
+            appender.join(30)
     assert not stalled, "the append waited on the wedged peer past the append timeout"
     assert elapsed >= 2.0
     assert sidecar.read_text(encoding="utf-8") == live_before, "sidecar written without the lock"
@@ -673,20 +740,20 @@ def test_a_failed_batch_spills_when_a_peer_keeps_the_journal_lock(kiss_home: Pat
     assert not [p for p in kiss_home.iterdir() if ".spill-" in p.name or ".consumed-" in p.name]
 
 
-def test_a_spill_alone_is_found_and_replayed(kiss_home: Path) -> None:
+def test_a_spill_alone_is_found_and_replayed(
+    kiss_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A spill left with no live sidecar (the peer replayed it) is still pending and replayed."""
     persistence._get_db()
     task_id, _chat = persistence._add_task("lone spill task")
     sidecar = Path(persistence._failed_events_path(str(persistence._DB_PATH)))
-    saved = persistence._JOURNAL_APPEND_TIMEOUT_S
-    persistence._JOURNAL_APPEND_TIMEOUT_S = 0.2
+    monkeypatch.setattr(persistence, "_JOURNAL_APPEND_TIMEOUT_S", 0.2)
     child = hold_journal_lock_in_subprocess(Path(str(sidecar) + ".lock"), 120.0)
     try:
         persistence._journal_failed_events(failed_event_batch(task_id, "lone", 1.0), 4)
     finally:
         child.kill()
         child.wait()
-        persistence._JOURNAL_APPEND_TIMEOUT_S = saved
     assert not sidecar.exists()
     assert persistence._journal_has_pending_rows(str(sidecar))
     # A batch the writer gets while the directory cannot be listed waits
@@ -704,7 +771,9 @@ def test_a_spill_alone_is_found_and_replayed(kiss_home: Path) -> None:
 
 
 @pytest.mark.skipif(is_root(), reason="root lists a directory of any mode")
-def test_a_batch_goes_behind_the_spills_it_cannot_claim(kiss_home: Path) -> None:
+def test_a_batch_goes_behind_the_spills_it_cannot_claim(
+    kiss_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Rows journalled while the spills cannot be claimed go to a spill of their own.
 
     Appended to the live sidecar instead, they were replayed with its
@@ -719,15 +788,13 @@ def test_a_batch_goes_behind_the_spills_it_cannot_claim(kiss_home: Path) -> None
     task_id, _chat = persistence._add_task("unclaimed spill task")
     sidecar = Path(persistence._failed_events_path(str(persistence._DB_PATH)))
     persistence._journal_failed_events(failed_event_batch(task_id, "first", 1.0), 4)
-    saved = persistence._JOURNAL_APPEND_TIMEOUT_S
-    persistence._JOURNAL_APPEND_TIMEOUT_S = 0.2
+    monkeypatch.setattr(persistence, "_JOURNAL_APPEND_TIMEOUT_S", 0.2)
     child = hold_journal_lock_in_subprocess(Path(str(sidecar) + ".lock"), 120.0)
     try:
         persistence._journal_failed_events(failed_event_batch(task_id, "second", 2.0), 4)
     finally:
         child.kill()
         child.wait()
-        persistence._JOURNAL_APPEND_TIMEOUT_S = saved
     with made_unreadable(kiss_home):  # files open by name; the names cannot be read
         persistence._journal_failed_events(failed_event_batch(task_id, "third", 3.0), 4)
     assert len(persistence._journal_spills(str(sidecar))) == 2

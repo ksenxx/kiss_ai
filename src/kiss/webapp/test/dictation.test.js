@@ -709,6 +709,86 @@ async function main() {
       assert.ok(micBtn(win).classList.contains('voice-loading'), 'trigger back');
       await startMic(page);
       assert.strictEqual(page.mic.calls.length, 4);
+
+      // One recorder listens at a time: the other recorder takes the
+      // microphone from dictation too, live or still asking for it, and
+      // the trigger dictation paused waits until it is given back.
+      dictateBtn(win).click();
+      await settle();
+      lastMicCall(page).grant();
+      await settle();
+      assert.ok(dictateBtn(win).classList.contains('active'));
+      hold(true);
+      assert.strictEqual(dictateBtn(win).getAttribute('aria-pressed'), 'false');
+      assert.ok(micBtn(win).classList.contains('voice-off'), 'still paused');
+      await settle();
+      assert.strictEqual(page.mic.calls.length, 5, 'no microphone asked for');
+      // The mic cannot be turned on meanwhile, at the composer or at a
+      // text box of the page's own, and says why.
+      dictateBtn(win).click();
+      const box = ownBox(win);
+      win.KissDictation.toggle(box);
+      await settle();
+      assert.strictEqual(page.mic.calls.length, 5);
+      assert.strictEqual(classes(box.button), 'dictate-error');
+      assert.strictEqual(classes(dictateBtn(win)), 'toggle-btn');
+      assert.ok(errorToast(win), 'the reason is shown');
+      hold(false);
+      assert.ok(micBtn(win).classList.contains('voice-loading'), 'trigger back');
+      await startMic(page);
+      // A mic still asking for the microphone is turned off as well: the
+      // microphone granted late is let go.
+      dictateBtn(win).click();
+      await settle();
+      const asked = lastMicCall(page);
+      hold(true);
+      asked.grant();
+      await settle();
+      assert.strictEqual(classes(dictateBtn(win)), 'toggle-btn');
+      assert.strictEqual(page.mic.calls.length, 7);
+      hold(false);
+      assert.ok(micBtn(win).classList.contains('voice-loading'), 'trigger back');
+    },
+  );
+
+  await test(
+    'words made out late of an utterance do not take the place of those ' +
+      'of the next one',
+    async () => {
+      const page = makePage();
+      const {win} = page;
+      await micOn(page);
+      const first = say(page);
+      feed(lastProcessor(page), true, 2);
+      const second = streamed(page)[streamed(page).length - 1].round;
+      assert.ok(second > first);
+      partial(page, second, 'newer');
+      partial(page, first, 'older');
+      assert.deepStrictEqual(shownPreview(win), ['', 'newer']);
+      transcript(page, first, 'one');
+      assert.strictEqual(taskInput(win).value, 'one');
+      assert.strictEqual(shownPreview(win)[1], 'newer');
+    },
+  );
+
+  await test(
+    'what is said while the daemon is unreachable is not kept for later: ' +
+      'nothing is sent and no transcript is awaited',
+    async () => {
+      const page = makePage();
+      const {win} = page;
+      await micOn(page);
+      page.setLive(false);
+      const proc = lastProcessor(page);
+      feed(proc, true, 2);
+      feed(proc, false, 8);
+      assert.deepStrictEqual(sent(page), []);
+      assert.deepStrictEqual(streamed(page), []);
+      assert.strictEqual(classes(dictateBtn(win)), 'active toggle-btn');
+      assert.strictEqual(shownPreview(win), null);
+      page.setLive(true);
+      transcript(page, say(page), 'back');
+      assert.strictEqual(taskInput(win).value, 'back');
     },
   );
 

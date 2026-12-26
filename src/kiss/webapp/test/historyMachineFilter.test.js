@@ -401,9 +401,9 @@ function testStaleReplyLeavesTheSelectionAlone() {
     requestsBefore,
     'no refetch from a stale reply',
   );
-  // The current reply then renders and is filtered as asked.
-  send(win, historyReply(posted, SESSIONS, MACHINES));
-  assert.deepStrictEqual(visibleTitles(win), ['lab task']);
+  // The current reply then renders: its own row, not the old one.
+  send(win, historyReply(posted, [session(40, 'fresh lab', 'lab')], MACHINES));
+  assert.deepStrictEqual(visibleTitles(win), ['fresh lab']);
   win.close();
   console.log('  ok - a stale-generation reply leaves the selection alone');
 }
@@ -679,8 +679,12 @@ function testACopyOfATaskOnAnotherMachineIsItsOwnRow() {
   ]);
   // A tab marks the row of the copy it shows, whichever comes first.
   for (const machine of ['lab', '']) {
+    posted.length = 0;
     rowOf(machine).click();
-    const tabId = ofType(posted, 'resumeSession').pop().tabId;
+    const resumes = ofType(posted, 'resumeSession');
+    assert.strictEqual(resumes.length, 1, machine + ': one resume');
+    assert.strictEqual(resumes[0].machine, machine || undefined);
+    const tabId = resumes[0].tabId;
     replay(win, tabId, 'chat-m', 'task-2', 'copied task', machine);
     send(win, historyReply(posted, fixture({}, {steps: 9}), MACHINES));
     assert.deepStrictEqual(machinesOf('.history-active-task'), [machine]);

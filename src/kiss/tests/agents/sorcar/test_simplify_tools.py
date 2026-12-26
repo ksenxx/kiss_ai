@@ -11,20 +11,21 @@
   helper and therefore give the same refusal text.
 * ``load_skill_content`` goes through ``parse_frontmatter``: BOM, frontmatter
   and malformed frontmatter are handled identically to discovery.
-* The ``DockerTools.Edit`` Python fallback preserves CRLF line endings like
-  the Perl fallback and the host ``Edit`` tool.
+
+The ``DockerTools.Edit`` CRLF cases live in the two-editor matrix of
+``test_docker_script_generation.py``.
 """
 
 from __future__ import annotations
 
-import subprocess
+import json
+import re
 import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from kiss.agents.sorcar.docker_tools import DockerTools
 from kiss.agents.sorcar.skills import Skill, load_skill_content
 from kiss.agents.sorcar.useful_tools import (
     UsefulTools,
@@ -104,9 +105,10 @@ def test_bash_and_run_commands_parallel_share_the_guard(tmp_path: Path) -> None:
     cmd = f"rm {repo}/README.md"
     refused = tools.Bash(cmd, "p")
     assert refused.startswith("Error: command references the parent-repo path")
-    report = tools.run_commands_parallel(f'["{cmd}"]')
+    report = tools.run_commands_parallel(json.dumps([cmd]))
     assert refused in report
-    assert "exit=-1" in report or "exit code -1" in report or "-1" in report
+    assert report.startswith("1 commands: 0 succeeded, 1 failed, 0 timed out."), report
+    assert re.search(r"^### \[1/1\] exit -1 in \d+\.\ds$", report, re.MULTILINE), report
 
 
 def test_load_skill_content_matches_discovery_parsing(tmp_path: Path) -> None:
@@ -124,35 +126,3 @@ def test_load_skill_content_matches_discovery_parsing(tmp_path: Path) -> None:
     path.unlink()
     assert load_skill_content(skill) == f"Error: skill file is no longer readable: {path}"
 
-
-def _local_bash(command: str, description: str) -> str:
-    del description
-    proc = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=60)
-    return proc.stdout + proc.stderr
-
-
-# The Edit script stores its payload with the GNU/busybox ``mv -T`` and
-# ``stat -c`` of its Linux containers (Git bash on Windows has them too);
-# BSD ``mv`` (macOS) rejects ``-T``, so a host bash there cannot run it.
-gnu_coreutils_only = pytest.mark.skipif(
-    sys.platform == "darwin", reason="the store scripts need GNU/busybox mv -T and stat -c"
-)
-
-
-@gnu_coreutils_only
-def test_docker_edit_python_fallback_preserves_crlf(tmp_path: Path) -> None:
-    path = tmp_path / "crlf.txt"
-    path.write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
-    result = DockerTools(_local_bash).Edit(str(path), "beta", "BETA")
-    assert result.startswith(f"Successfully replaced 1 occurrence(s) in {path}\n")
-    assert path.read_bytes() == b"alpha\r\nBETA\r\ngamma\r\n"
-
-
-@gnu_coreutils_only
-def test_docker_edit_python_fallback_matches_lf_old_string_in_crlf_file(tmp_path: Path) -> None:
-    """A multi-line LF ``old_string`` edits a CRLF file like the host ``Edit`` does."""
-    path = tmp_path / "crlf.txt"
-    path.write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
-    result = DockerTools(_local_bash).Edit(str(path), "alpha\nbeta", "one\ntwo")
-    assert result.startswith(f"Successfully replaced 1 occurrence(s) in {path}\n")
-    assert path.read_bytes() == b"one\r\ntwo\r\ngamma\r\n"

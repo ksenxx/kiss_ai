@@ -25,8 +25,10 @@ it stays uncovered.
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 import textwrap
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,7 @@ from unittest import TestCase
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.conftest import clear_agent_states
 
 _PARKING_SCRIPT = textwrap.dedent(
     """
@@ -66,8 +69,10 @@ class TestNoModelRefusalReachesViewers(TestCase):
     """The refusal is delivered and recorded like a setup failure."""
 
     def setUp(self) -> None:
-        agent_state.agent_states.clear()
+        clear_agent_states()
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-sweep1030-refusal-"))
+        # Cleanups run after tearDown, so the run has ended before this.
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
         self.script = self.tmp / "agent.py"
@@ -75,16 +80,24 @@ class TestNoModelRefusalReachesViewers(TestCase):
         self.printer = MemoryPrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.work_dir)
+        # The test stores the run's worker here while it is parked.
+        self.worker: threading.Thread | None = None
 
     def tearDown(self) -> None:
+        # The worker the test took while the run was parked (it clears
+        # its ``task_thread`` slot before it has finished); a test that
+        # failed before that reads each slot once, still parked.
+        if self.worker is not None:
+            threads = [self.worker]
+        else:
+            slots = [s.task_thread for s in agent_state.snapshot()]
+            threads = [t for t in slots if t is not None]
         (self.tmp / "release").write_text("1", encoding="utf-8")
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        agent_state.agent_states.clear()
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=60)
+        clear_agent_states()
+        self.assertFalse([t for t in threads if t.is_alive()], "a run outlived its release")
 
     def _wait(self, predicate: Any, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
@@ -129,6 +142,8 @@ class TestNoModelRefusalReachesViewers(TestCase):
         state = agent_state.find_by_tab(launcher)
         assert state is not None
         provisional_id = state.task_id
+        self.worker = state.task_thread
+        self.assertIsNotNone(self.worker, "the parked run has no worker thread")
         self.server._replay_session(chat_id, viewer)
         self.assertIn(viewer, self.printer._fanout_targets(provisional_id))
 

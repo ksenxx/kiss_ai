@@ -20,23 +20,12 @@ from __future__ import annotations
 
 import yaml
 
-from kiss.server.json_printer import JsonPrinter
-
-
-class _CapturePrinter(JsonPrinter):
-    """Printer that captures every broadcast event in-memory."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, object]] = []
-
-    def broadcast(self, event: dict[str, object]) -> None:  # type: ignore[override]
-        self.events.append(event)
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
 
 
 def test_broadcast_result_marks_is_continue() -> None:
     """``_broadcast_result`` must propagate ``is_continue`` to the event."""
-    printer = _CapturePrinter()
+    printer = CapturePrinter()
     raw = yaml.dump(
         {
             "success": False,
@@ -48,7 +37,7 @@ def test_broadcast_result_marks_is_continue() -> None:
 
     printer.print(raw, type="result", total_tokens=10, cost="$0.10", step_count=3)
 
-    results = [e for e in printer.events if e.get("type") == "result"]
+    results = printer.events_of_type("result")
     assert len(results) == 1, results
     ev = results[0]
     assert ev.get("success") is False
@@ -61,7 +50,7 @@ def test_broadcast_result_marks_is_continue() -> None:
 
 def test_broadcast_result_failure_without_is_continue() -> None:
     """Hard failures (``is_continue=False``) keep the FAILED status path."""
-    printer = _CapturePrinter()
+    printer = CapturePrinter()
     raw = yaml.dump(
         {"success": False, "is_continue": False, "summary": "hard failure"},
         sort_keys=False,
@@ -69,7 +58,7 @@ def test_broadcast_result_failure_without_is_continue() -> None:
 
     printer.print(raw, type="result")
 
-    ev = next(e for e in printer.events if e.get("type") == "result")
+    ev = printer.events_of_type("result")[0]
     assert ev.get("success") is False
     assert ev.get("is_continue") is False
 

@@ -23,18 +23,18 @@ there are no mocks, no test doubles, and no paid LLM calls.
 
 from __future__ import annotations
 
-import json
 import threading
+import time
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from kiss.core.base import Base
+from kiss.core.base import Base, collecting_trajectories
 from kiss.core.config import get_artifact_dir, get_jobs_root
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import BudgetExceededError, KISSError
+from kiss.tests.agents.sorcar.local_model_server import serve, tool_call_body
 
 _MODEL = "gpt-4o-mini"
 
@@ -51,100 +51,11 @@ def note(text: str) -> str:
     return f"noted: {text}"
 
 
-class _NeverFinishesHandler(BaseHTTPRequestHandler):
-    """Serve a tool call to ``note`` forever, so the agent never finishes."""
-
-    def log_message(self, format: str, *args: object) -> None:
-        """Silence the default stderr access log."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        """Answer any chat-completions request with one ``note`` tool call."""
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length)) if length else {}
-        tool_call: dict[str, object] = {
-            "id": "call_note",
-            "type": "function",
-            "function": {"name": "note", "arguments": '{"text": "still working"}'},
-        }
-        if body.get("stream"):
-            self._send_stream(tool_call)
-        else:
-            self._send_json(tool_call)
-
-    def _send_json(self, tool_call: dict[str, object]) -> None:
-        payload = json.dumps({
-            "id": "chatcmpl-steps",
-            "object": "chat.completion",
-            "created": 0,
-            "model": _MODEL,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [tool_call],
-                },
-                "finish_reason": "tool_calls",
-            }],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-        }).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def _send_stream(self, tool_call: dict[str, object]) -> None:
-        deltas = [
-            {"role": "assistant", "content": ""},
-            {"tool_calls": [{"index": 0, **tool_call}]},
-        ]
-        chunks: list[dict[str, object]] = [
-            {
-                "id": "chatcmpl-steps",
-                "object": "chat.completion.chunk",
-                "model": _MODEL,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-            }
-            for delta in deltas
-        ]
-        chunks.append({
-            "id": "chatcmpl-steps",
-            "object": "chat.completion.chunk",
-            "model": _MODEL,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-        })
-        chunks.append({
-            "id": "chatcmpl-steps",
-            "object": "chat.completion.chunk",
-            "model": _MODEL,
-            "choices": [],
-            "usage": {
-                "prompt_tokens": 10,
-                "completion_tokens": 5,
-                "total_tokens": 15,
-            },
-        })
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        for chunk in chunks:
-            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-        self.wfile.write(b"data: [DONE]\n\n")
-
-
 @pytest.fixture
 def never_finishing_model() -> Iterator[str]:
-    """Run a real local OpenAI-compatible endpoint that never finishes."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _NeverFinishesHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=30)
+    """Run a real local OpenAI-compatible endpoint that calls ``note`` forever."""
+    with serve([tool_call_body("note", {"text": "still working"}, 10, 5)]) as (url, _):
+        yield url
 
 
 def _run_until_limit(base_url: str, max_steps: int) -> tuple[KISSAgent, KISSError]:
@@ -170,7 +81,8 @@ def test_a_trajectory_saved_late_lands_where_the_first_save_put_it() -> None:
     later save silently orphaning everything written before it, with no
     error anywhere.  Real agents, real saves, real files.
     """
-    agent = Base("f8 lifetime")
+    with collecting_trajectories():
+        agent = Base("f8 lifetime")
     agent._add_message("user", "written-before")
     agent._save()
     first_path = agent.get_trajectory_path()
@@ -200,25 +112,43 @@ def test_a_trajectory_saved_late_lands_where_the_first_save_put_it() -> None:
     assert Path(get_artifact_dir()).parent == get_jobs_root()
 
 
+_RESOLVERS = 8
+
+
+def _resolve_root(
+    barrier: threading.Barrier, resolved: list[str], errors: list[BaseException], index: int,
+) -> None:
+    """Wait for every resolver, then store this thread's job root at ``resolved[index]``."""
+    try:
+        barrier.wait()
+        resolved[index] = str(Base("f8 concurrent").get_trajectory_path().parent.parent)
+    except BaseException as exc:
+        errors.append(exc)
+
+
 def _resolve_roots_concurrently() -> list[str]:
-    """Resolve the artifact root from eight real threads at once.
+    """Resolve the artifact root from eight real threads released together.
 
     Returns:
-        Each thread's resolved job directory.
+        Each thread's resolved job directory, one per thread.
     """
-    resolved: list[str] = []
-    lock = threading.Lock()
-
-    def resolve() -> None:
-        agent = Base("f8 concurrent")
-        with lock:
-            resolved.append(str(agent.get_trajectory_path().parent.parent))
-
-    threads = [threading.Thread(target=resolve) for _ in range(8)]
+    barrier = threading.Barrier(_RESOLVERS, timeout=30)
+    resolved = [""] * _RESOLVERS
+    errors: list[BaseException] = []
+    threads = [
+        threading.Thread(
+            target=_resolve_root, args=(barrier, resolved, errors, index), daemon=True,
+        )
+        for index in range(_RESOLVERS)
+    ]
     for thread in threads:
         thread.start()
+    deadline = time.monotonic() + 30
     for thread in threads:
-        thread.join(timeout=30)
+        thread.join(max(0.0, deadline - time.monotonic()))
+    assert not any(thread.is_alive() for thread in threads), "a resolver is still blocked"
+    assert not errors, f"a resolver raised: {errors!r}"
+    assert all(resolved), f"a resolver stored nothing: {resolved!r}"
     return resolved
 
 

@@ -2,16 +2,15 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-# ruff: noqa: F811  (module fixtures imported from
-#   kiss.tests.server.test_explorer_scm_commands /
-#   kiss.tests.webapp.test_workspace_sections are re-exported
+# ruff: noqa: F811  (the module fixture imported from
+#   kiss.tests.webapp.test_workspace_sections is re-exported
 #   for pytest by name)
 """The Machines pane in a real browser, against a real daemon and a second one.
 
-The owner brings the Machines pane of the task-info panel on show, adds
-the second daemon by its URL and password, renames it,
-restarts it and deletes it with the pane's own inline controls, and
-puts an example of ``/machine`` into the chat's text box; the bottom strip's
+The owner opens the Machines app from the right sidebar, adds
+the second daemon by its URL and password, restarts it and deletes it
+with the pane's own inline controls, and
+puts an example of ``/machine`` into the chat's text box; the top strip's
 machine drop-down follows every step, also on a second page of the
 owner that nobody touches.  A machine is one line of the pane: its fold
 button unfolds the rest under it, with the graph of the machine's load,
@@ -19,23 +18,26 @@ which the page asks for as long as the pane shows it; the fold buttons
 stand in one column, also while a row asks.  Nothing is restarted: the
 session's ``KISS_REBOOT_COMMAND`` (the root ``conftest.py``), which the
 second daemon inherits, appends a line to ``kiss-reboot-marker`` in the
-home of the daemon that ran it.
+home of the daemon that ran it.  Each daemon has a ``KISS_HOME`` of its
+own, so the machine registry the test fills is the test's alone.
 """
 
 from __future__ import annotations
 
+import contextlib
 import re
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
 
+import pytest
 from playwright.sync_api import Locator, Page, WebSocket, expect
 
 from kiss.agents.sorcar import machines as mach
 from kiss.tests.conftest import goto_retrying_network_change, mark_version_seen
 from kiss.tests.remote_daemon import start_remote_daemon
-from kiss.tests.server.test_explorer_scm_commands import (
-    harness,  # noqa: F401  (module fixture used by param name)
-)
+from kiss.tests.server.test_explorer_scm_commands import ExplorerHarness
+from kiss.tests.webapp.test_history_filter_menu import _after_page_timers
 from kiss.tests.webapp.test_workspace_sections import (
     browser,  # noqa: F401  (module fixture used by param name)
 )
@@ -43,6 +45,19 @@ from kiss.tests.webapp.test_workspace_sections import (
 _OPTIONS_JS = "Array.from(document.getElementById('chat-machine').options, o => o.value)"
 # Where the left edges of the buttons of a locator are across the page: one, in a column.
 _LEFT_EDGES_JS = "buttons => [...new Set(buttons.map(b => b.getBoundingClientRect().left))]"
+# More than the pane's period between two asks (LOAD_POLL_MS in machinesPane.js).
+_PAST_ONE_POLL_MS = 3500
+
+
+@pytest.fixture
+def harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[ExplorerHarness]:
+    """A real daemon whose ``KISS_HOME``, and so its machine registry, is the test's own."""
+    monkeypatch.setenv("KISS_HOME", str(tmp_path / "local-home"))
+    daemon = ExplorerHarness()
+    try:
+        yield daemon
+    finally:
+        daemon.stop()
 
 
 def _row(name: str) -> str:
@@ -51,14 +66,9 @@ def _row(name: str) -> str:
 
 
 def _show_pane(page: Page) -> None:
-    """Bring the Machines pane on show: unfold its sub panel and, where
-    the sub panel holds the pane behind a tab, pick that tab."""
-    if page.locator("#meta-users.collapsed").count():
-        page.click("#meta-users .meta-section-toggle")
-    tab = page.locator('[role="tab"][aria-controls="meta-machines-pane"]')
-    if tab.count():
-        tab.click()
-    expect(page.locator("#meta-machines-pane")).to_be_visible()
+    """Open or return to the Machines app in the content pane."""
+    page.click("#machines-app-btn")
+    expect(page.locator(".kapp-tab-view #machines-app #meta-machines-pane")).to_be_visible()
 
 
 def _note_load_request(asked: list[str], frame: str | bytes) -> None:
@@ -73,11 +83,16 @@ def _watch_socket(asked: list[str], socket: WebSocket) -> None:
 
 
 def _expect_no_load_asked(page: Page, asked: list[str]) -> None:
-    """*page* asks for no load for longer than the pane's period, after what is on its way."""
-    page.wait_for_timeout(500)
+    """*page* asks for no load for longer than the pane's period, on the page's own clock.
+
+    The first wait is a barrier: a frame the page sent before it is
+    recorded by the time it returns.  The pane's timer is due within the
+    second wait, so its tick has run (and asked nothing) when that returns.
+    """
+    _after_page_timers(page, 0)
     before = len(asked)
-    page.wait_for_timeout(3500)
-    assert len(asked) == before
+    _after_page_timers(page, _PAST_ONE_POLL_MS)
+    assert asked[before:] == []
 
 
 def _expect_load_asked(page: Page, asked: list[str]) -> None:
@@ -110,27 +125,27 @@ def _expect_load(row: Locator) -> None:
     expect(row.locator(".machines-load-graph")).to_be_visible()
 
 
-def test_the_owner_adds_renames_reboots_and_deletes_a_machine(
+def test_the_owner_adds_reboots_and_deletes_a_machine(
     browser, harness, tmp_path: Path,
 ) -> None:
     """Every control of the pane does its work on the registry and on the other machine."""
-    mach.save_machines([])
-    remote = start_remote_daemon(tmp_path / "remote-home", password="pw-remote")
-    context = browser.new_context(ignore_https_errors=True)
-    mark_version_seen(context)
-    page = context.new_page()
-    other = context.new_page()
-    pane = page.locator("#meta-machines-pane")
-    asked: list[str] = []
-    page.on("websocket", partial(_watch_socket, asked))
-    try:
+    with contextlib.ExitStack() as cleanup:
+        remote = start_remote_daemon(tmp_path / "remote-home", password="pw-remote")
+        cleanup.callback(remote.stop)
+        context = browser.new_context(ignore_https_errors=True)
+        cleanup.callback(context.close)
+        mark_version_seen(context)
+        page = context.new_page()
+        other = context.new_page()
+        pane = page.locator("#meta-machines-pane")
+        asked: list[str] = []
+        page.on("websocket", partial(_watch_socket, asked))
         for opened in (other, page):
             goto_retrying_network_change(opened, harness.base_url + "/")
             opened.wait_for_selector("#task-input", state="visible", timeout=30000)
         _show_pane(page)
         # This machine alone, on one line that ends in its fold button.  Unfolded, the
-        # row shows the machine's load and its one button: this machine is neither
-        # renamed nor deleted here.
+        # row shows the machine's load and its one button: Reboot.
         here = pane.locator(".machines-row")
         expect(here).to_have_count(1)
         expect(here.locator(".machines-state")).to_have_text("this machine")
@@ -140,22 +155,20 @@ def test_the_owner_adds_renames_reboots_and_deletes_a_machine(
         expect(here.locator("button:visible")).to_have_text(["", "Reboot"])
         _expect_load(here)
 
-        # The load is asked for while the pane shows it: not once its section is folded,
-        # and again when the section is unfolded.
-        page.click("#meta-users .meta-section-toggle")
+        # Another app hides Machines. Requests stop until its tab is shown again.
+        page.click("#explorer-app-btn")
+        expect(page.locator(".kapp-tab-view #explorer-app")).to_be_visible()
         expect(pane).to_be_hidden()
         _expect_no_load_asked(page, asked)
         _show_pane(page)
         _expect_load_asked(page, asked)
-        # Nor while the panel is the closed drawer of a narrow page, which keeps its place
-        # off screen, and again once the page is wide and the panel docked.
-        desk = page.viewport_size
-        assert desk is not None
-        page.set_viewport_size({"width": 500, "height": 800})
-        expect(page.locator("#meta-panel")).to_have_attribute("inert", "")
+        # Closing its tab returns the window to the hidden dock. Opening it
+        # again restores the unfolded row and starts polling again.
+        page.click("#content-tab-list .chat-tab.active .chat-tab-close")
+        expect(page.locator("#app-dock #machines-app")).to_be_attached()
+        expect(pane).to_be_hidden()
         _expect_no_load_asked(page, asked)
-        page.set_viewport_size(desk)
-        expect(page.locator("#meta-panel")).not_to_have_attribute("inert", "")
+        _show_pane(page)
         _expect_load_asked(page, asked)
 
         # Add: the URL and the password of the other daemon, under a name.
@@ -181,34 +194,24 @@ def test_the_owner_adds_renames_reboots_and_deletes_a_machine(
         _expect_load(page.locator(_row("box")))
         assert any('"box"' in frame for frame in asked)
 
-        # Rename: the name becomes a box, Enter renames.
-        pane.get_by_role("button", name="Rename box").click()
-        box = pane.get_by_label("New name for box")
-        expect(box).to_be_focused()
-        expect(box).to_have_value("box")
-        box.fill("lab")
-        box.press("Enter")
-        expect(page.locator(_row("lab") + " .machines-note")).to_have_text(
-            "box is now called lab.", timeout=30000,
-        )
-        expect(page.locator(_row("box"))).to_have_count(0)
-        page.wait_for_function(f"{_OPTIONS_JS}.includes('lab')", timeout=5000)
-        assert "box" not in page.evaluate(_OPTIONS_JS)
-        other.wait_for_function(f"{_OPTIONS_JS}.includes('lab')", timeout=5000)
-        assert "box" not in other.evaluate(_OPTIONS_JS)
+        # Even the owner has no button, edit box or command example for a rename.
+        expect(pane.get_by_role("button", name=re.compile("^Rename"))).to_have_count(0)
+        expect(pane.locator(".machines-row input")).to_have_count(0)
+        expect(pane).not_to_contain_text("/machine rename")
 
         # Reboot: asked in the row, done by the other daemon in its own home.
-        pane.get_by_role("button", name="Reboot lab").click()
-        expect(page.locator(_row("lab") + " .machines-question-text")).to_have_text(
-            "Reboot lab? Tasks running there are interrupted.",
+        pane.get_by_role("button", name="Reboot box").click()
+        expect(page.locator(_row("box") + " .machines-question-text")).to_have_text(
+            "Reboot box? Tasks running there are interrupted.",
         )
-        page.locator(_row("lab")).get_by_role("button", name="Reboot", exact=True).click()
-        expect(page.locator(_row("lab") + " .machines-note")).to_have_text(
-            "lab is rebooting.", timeout=30000,
+        page.locator(_row("box")).get_by_role("button", name="Reboot", exact=True).click()
+        expect(page.locator(_row("box") + " .machines-note")).to_have_text(
+            "box is rebooting.", timeout=30000,
         )
         marker = remote.home / "kiss-reboot-marker"
+        # The command creates the file before it writes the line: wait for the line.
         for _ in range(100):
-            if marker.exists():
+            if marker.exists() and marker.read_text(encoding="utf-8"):
                 break
             page.wait_for_timeout(100)
         assert marker.read_text(encoding="utf-8") == "rebooted\n"
@@ -219,21 +222,17 @@ def test_the_owner_adds_renames_reboots_and_deletes_a_machine(
         folds = pane.locator('.machines-row [data-act="more"]')
         column = folds.evaluate_all(_LEFT_EDGES_JS)
         assert len(column) == 1
-        pane.get_by_role("button", name="Delete lab").click()
-        expect(page.locator(_row("lab") + ' [data-act="remove"]')).to_be_hidden()
+        pane.get_by_role("button", name="Delete box").click()
+        expect(page.locator(_row("box") + ' [data-act="remove"]')).to_be_hidden()
         assert folds.evaluate_all(_LEFT_EDGES_JS) == column
-        page.locator(_row("lab")).get_by_role("button", name="Delete", exact=True).click()
-        expect(page.locator(_row("lab"))).to_have_count(0, timeout=30000)
+        page.locator(_row("box")).get_by_role("button", name="Delete", exact=True).click()
+        expect(page.locator(_row("box"))).to_have_count(0, timeout=30000)
         expect(pane.locator(".machines-row")).to_have_count(1)
-        page.wait_for_function(f"!{_OPTIONS_JS}.includes('lab')", timeout=5000)
-        other.wait_for_function(f"!{_OPTIONS_JS}.includes('lab')", timeout=5000)
+        page.wait_for_function(f"!{_OPTIONS_JS}.includes('box')", timeout=5000)
+        other.wait_for_function(f"!{_OPTIONS_JS}.includes('box')", timeout=5000)
         assert mach.load_machines() == []
 
         # An example of /machine goes into the chat's text box.
         pane.get_by_role("button", name="Put /machine list into the chat box").click()
         expect(page.locator("#task-input")).to_have_value("/machine list")
         expect(page.locator("#task-input")).to_be_focused()
-    finally:
-        context.close()
-        remote.stop()
-        mach.save_machines([])

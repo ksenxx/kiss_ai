@@ -21,7 +21,7 @@ connection; nothing is mocked.
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import json
 import threading
 from collections.abc import Iterator
@@ -30,8 +30,6 @@ from typing import Any
 
 import pytest
 import yaml
-from websockets.asyncio.server import ServerConnection
-from websockets.exceptions import ConnectionClosed
 
 from kiss.agents.sorcar import agent_dispatch, cron_agent, sea_apply
 from kiss.agents.sorcar.agent_dispatch import (
@@ -41,50 +39,13 @@ from kiss.agents.sorcar.agent_dispatch import (
     make_run_parallel_tool,
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.tests.agents.third_party_agents.muse_test_utils import wait_until
+from kiss.core.tool_interrupt import ToolCallInterrupted
+from kiss.tests.agents.third_party_agents.muse_test_utils import ended_or_stopped, wait_until
 from kiss.tests.agents.third_party_agents.recording_daemon import (
-    RecordingDaemon,
+    HoldingDaemon,
     serve_recording_daemon,
 )
 from kiss.tests.server.pause import Pause
-
-
-class HoldingDaemon(RecordingDaemon):
-    """A :class:`RecordingDaemon` whose sub-tasks stay running until :meth:`release`."""
-
-    def __init__(self, **kwargs: object) -> None:
-        self.gate = threading.Event()
-        super().__init__(**kwargs)  # type: ignore[arg-type]
-
-    async def _handle(self, ws: ServerConnection) -> None:
-        try:
-            command = json.loads(await ws.recv())
-        except (ConnectionClosed, ValueError):
-            return
-        self.commands.append(command)
-        tab_id = command.get("tabId", "")
-        try:
-            await ws.send(json.dumps({"type": "status", "running": True, "tabId": tab_id}))
-            while not self.gate.is_set():
-                await asyncio.sleep(0.02)
-            await ws.send(json.dumps({**self.result, "tabId": tab_id}))
-            await ws.send(json.dumps({"type": "status", "running": False, "tabId": tab_id}))
-        except ConnectionClosed:
-            pass
-
-    def release(self) -> None:
-        """Let every held sub-task finish."""
-        self.gate.set()
-
-    def close(self) -> None:
-        """Release the held sub-tasks, then stop serving.
-
-        A handler parked on the gate keeps the server from shutting down,
-        so without the release the base ``close`` waits out its 30 s join
-        and leaves the loop thread running.
-        """
-        self.release()
-        super().close()
 
 
 @pytest.fixture(autouse=True)
@@ -110,12 +71,31 @@ def _parent(budget: float) -> SorcarAgent:
     return parent
 
 
-def _settle(parent: SorcarAgent, daemon: HoldingDaemon) -> None:
-    """Release the held sub-tasks and wait for every job of *parent* to finish."""
+def _settle(
+    parent: SorcarAgent, daemon: HoldingDaemon, *callers: threading.Thread, patience: float = 30.0
+) -> None:
+    """Release the held sub-tasks and wait for every job of *parent* to finish.
+
+    *callers* (threads that may still register a child) are joined
+    first, so no child registers after the jobs were drained.  One
+    still running after *patience* seconds gets the Stop of its tool
+    call, which launches nothing more, and fails the test; the jobs
+    are removed from the registry even then.
+    """
     daemon.release()
-    for job in live_agent_jobs(parent):
-        assert agent_dispatch.join_agent_job(job, 30.0), job.job_id
-    agent_dispatch.kill_jobs_of(parent)
+    try:
+        late = [
+            caller.name for caller in callers
+            if caller.ident is not None and not ended_or_stopped(caller, patience)
+        ]
+        assert not late, late
+        unfinished = [
+            job.job_id for job in live_agent_jobs(parent)
+            if not agent_dispatch.join_agent_job(job, 30.0)
+        ]
+        assert not unfinished, unfinished
+    finally:
+        agent_dispatch.kill_jobs_of(parent)
 
 
 def _budgets(daemon: HoldingDaemon) -> list[float]:
@@ -282,7 +262,7 @@ def test_concurrent_explicit_budget_calls_do_not_refuse_each_other(
             agent_dispatch.wait_until_started(job)
             assert not job.finished, job.result
         sent = sorted((c["maxBudget"], c["budgetCap"]) for c in daemon.run_commands[-2:])
-        assert sent == pytest.approx([(4.0, 4.0), (10.0, 6.0)]), daemon.run_commands
+        assert sent == [(4.0, 4.0), (10.0, 6.0)], daemon.run_commands
     finally:
         _settle(parent, daemon)
 
@@ -295,13 +275,13 @@ def test_concurrent_explicit_budget_calls_do_not_refuse_each_other(
     # parent).  The second job's thread is held before its dispatch by
     # an instrumentation of the real code path; nothing is replaced.
     daemon.gate.clear()
-    first = _start(_plan(parent, tmp_path, "first", max_budget="4"), parent)
-    agent_dispatch.wait_until_started(first)
-    assert not first.finished, first.result
-    second = agent_dispatch.new_agent_job(
-        "sorcar", _plan(parent, tmp_path, "second", max_budget="10"), parent,
-    )
     try:
+        first = _start(_plan(parent, tmp_path, "first", max_budget="4"), parent)
+        agent_dispatch.wait_until_started(first)
+        assert not first.finished, first.result
+        second = agent_dispatch.new_agent_job(
+            "sorcar", _plan(parent, tmp_path, "second", max_budget="10"), parent,
+        )
         with Pause(
             agent_dispatch._finish_agent_job.__code__, lambda loc: loc["job"] is second,
         ) as held:
@@ -319,7 +299,7 @@ def test_concurrent_explicit_budget_calls_do_not_refuse_each_other(
             agent_dispatch.wait_until_started(third)
             assert not third.finished, third.result
         sent = [(c["maxBudget"], c["budgetCap"]) for c in daemon.run_commands[-2:]]
-        assert sent == pytest.approx([(10.0, 6.0), (4.0, 4.0)]), daemon.run_commands
+        assert sent == [(10.0, 6.0), (4.0, 4.0)], daemon.run_commands
         assert [second.budget, third.budget] == pytest.approx([6.0, 4.0])
     finally:
         _settle(parent, daemon)
@@ -352,8 +332,8 @@ def test_a_child_that_finished_between_planning_and_dispatch_is_not_charged_twic
     assert parent._live_budget_used() == pytest.approx(5.0)
     assert all(job.finished for job in first)
     daemon.gate.clear()
-    job = _start(plan, parent)
     try:
+        job = _start(plan, parent)
         agent_dispatch.wait_until_started(job)
         assert not job.finished, job.result
         assert _budgets(daemon) == pytest.approx([5.0, 2.5])
@@ -452,10 +432,51 @@ def test_fan_out_siblings_split_the_unreserved_remainder_equally(
 
 
 def _fan_out(run_parallel: Any, tasks: list[str], max_budget: str, out: list[str]) -> None:
-    """Thread body: one ``run_parallel`` call whose children are still held when it returns."""
-    out.append(run_parallel(
-        json.dumps(tasks), DEFAULT_AGENT_PATH, max_budget=max_budget, timeout="0.5",
-    ))
+    """Thread body: one ``run_parallel`` call whose children are still held when it returns.
+
+    A call that :func:`_settle` stopped adds nothing to *out*.
+    """
+    with contextlib.suppress(ToolCallInterrupted):
+        out.append(run_parallel(
+            json.dumps(tasks), DEFAULT_AGENT_PATH, max_budget=max_budget, timeout="0.5",
+        ))
+
+
+def _builds_a2(frame_locals: dict[str, Any]) -> bool:
+    """Match the ``new_agent_job`` call of the task A2: a *matching* of :class:`Pause`."""
+    return "A2" in frame_locals["kwargs"]["prompt"]
+
+
+def test_settling_stops_a_fan_out_before_it_launches_another_child(
+    tmp_path: Path,
+    daemon: HoldingDaemon,
+) -> None:
+    """A fan-out still between two children when its test gives up launches none afterwards.
+
+    ``_settle`` only waited for the fan-out's thread: one that outlived
+    the wait registered and launched its next child after the parent's
+    jobs were purged, towards whatever daemon the next test served.
+    """
+    parent = _parent(9.0)
+    run_parallel = make_run_parallel_tool(str(tmp_path), parent)
+    out: list[str] = []
+    call = threading.Thread(
+        target=_fan_out, args=(run_parallel, ["A1", "A2"], "", out), name="fan-out"
+    )
+    try:
+        with Pause(agent_dispatch.new_agent_job.__code__, _builds_a2) as held:
+            call.start()
+            assert held.paused.wait(30.0)
+            assert wait_until(lambda: len(daemon.run_commands) == 1, 10.0), daemon.run_commands
+            # Held inside one blocking call, the thread cannot meet its Stop yet.
+            with pytest.raises(RuntimeError, match="fan-out is still running after its Stop"):
+                _settle(parent, daemon, call, patience=0.2)
+        # Let go only now, the fan-out meets its Stop before it builds A2.
+        call.join(30.0)
+        assert not call.is_alive() and out == []
+        assert len(daemon.run_commands) == 1 and not agent_dispatch.agent_jobs_of(parent)
+    finally:
+        _settle(parent, daemon, call)
 
 
 def test_the_children_of_one_fan_out_reserve_against_each_other(
@@ -498,7 +519,9 @@ def test_the_children_of_one_fan_out_reserve_against_each_other(
         assert _granted(daemon) == pytest.approx([3.0, 6.0])
         assert agent_dispatch.reserved_budget(live_agent_jobs(parent)) == pytest.approx(9.0)
     finally:
-        _settle(parent, daemon)
+        # The fan-out first: released by an early exit, it may still
+        # register its second child.
+        _settle(parent, daemon, call)
 
     # Two children that each ask for the whole remainder share it; a
     # request the remainder covers for both is granted as asked.
@@ -539,7 +562,7 @@ def test_the_children_of_one_fan_out_reserve_against_each_other(
         assert wait_until(lambda: len(daemon.run_commands) == sent + 2, 10.0), out
         assert _granted(daemon)[sent:] == pytest.approx([10.0, 30.0])
     finally:
-        _settle(parent, daemon)
+        _settle(parent, daemon, call)
 
 
 def test_child_whose_reservations_exhaust_the_caller_gets_the_error(

@@ -14,14 +14,11 @@
 
 const assert = require('assert');
 const h = require('./ui_antipattern_harness');
-const {captureTimers} = require('./simplify2_harness');
+const {captureTimers, fireCapturedTimers} = require('./simplify2_harness');
 
 const {test, report} = h.makeRunner();
 
-const FILE_ENTRIES = [
-  {name: 'foo.py', path: h.WD + '/foo.py', isDir: false},
-  {name: 'src', path: h.WD + '/src', isDir: true},
-];
+const {FILE_ENTRIES} = h;
 
 function messageOf(t) {
   return t.querySelector('.kiss-notification-message').textContent;
@@ -117,7 +114,7 @@ async function main() {
     });
     const dismiss = timers.filter(t => t.ms >= 5000);
     assert.strictEqual(dismiss.length, 1, 'one auto-dismiss timer, the info one');
-    dismiss[0].cb();
+    fireCapturedTimers(win, dismiss);
     assert.strictEqual(
       h.toast(win, 'info-2'),
       null,

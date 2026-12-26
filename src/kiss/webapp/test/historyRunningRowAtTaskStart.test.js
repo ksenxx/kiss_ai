@@ -12,20 +12,14 @@ const {
   lastGetHistory,
   makeRow,
   openChatsPanel: openSidebar,
+  historyRows,
+  shownTitles,
 } = require('./history_helpers');
 
 // The visible row titles in list order (history_helpers.visibleTitles
 // sorts them; the order matters here).
 function visibleRows(win) {
-  const list = win.document.getElementById('history-list');
-  const rows = list.querySelectorAll('.sidebar-item');
-  const out = [];
-  rows.forEach(r => {
-    if (r.style.display !== 'none') {
-      out.push(r.querySelector('.sidebar-item-text').textContent);
-    }
-  });
-  return out;
+  return shownTitles(historyRows(win));
 }
 
 // The CHATS list is not scoped to the working directory: every row of

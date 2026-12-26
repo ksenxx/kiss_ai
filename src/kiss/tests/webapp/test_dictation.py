@@ -32,8 +32,10 @@ from __future__ import annotations
 import base64
 import io
 import re
+import time
 import wave
 from pathlib import Path
+from typing import Any
 
 import pytest
 from playwright.sync_api import Error as PlaywrightError
@@ -47,7 +49,7 @@ from kiss.core.speech_synthesis import (
     audio_timeout_seconds,
 )
 from kiss.server.speech import SAMPLE_RATE, trim_trailing_silence
-from kiss.tests.conftest import requires_openai_api_key
+from kiss.tests.conftest import reload_retrying_network_change, requires_openai_api_key
 from kiss.tests.server.test_dictation import SpeechApi
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
@@ -97,6 +99,49 @@ _WATCH_MIC_JS = """() => {
 }"""
 
 
+# The wall-clock time (ms, as Date.now) the mic first stopped hearing.
+_WATCH_HEARING_ENDS_JS = """() => {
+  const mic = document.getElementById('dictate-btn');
+  let heard = false;
+  window.__hearingEndedAt = null;
+  new MutationObserver(() => {
+    const hearing = mic.classList.contains('dictate-hearing');
+    if (heard && !hearing && window.__hearingEndedAt === null) {
+      window.__hearingEndedAt = Date.now();
+    }
+    heard = heard || hearing;
+  }).observe(mic, {attributes: true, attributeFilter: ['class']});
+}"""
+
+
+class _TimedRequests(list[dict[str, Any]]):
+    """The stand-in's request list, with the wall-clock time each request came in."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.times_ms: list[float] = []
+
+    def append(self, request: dict[str, Any]) -> None:
+        """Keep *request* and the time (ms since the epoch, as Date.now) it came in."""
+        self.times_ms.append(time.time() * 1000)
+        super().append(request)
+
+
+def _wait_streamed(page, sent: list[dict], seconds: float) -> None:
+    """Pump Playwright until the page has streamed *seconds* of an utterance.
+
+    The page streams an utterance (``voiceStream``) only once it is longer
+    than the shortest speech it keeps, so one cut after this is transcribed.
+    """
+    needed = seconds * 2 * SAMPLE_RATE
+    deadline = time.monotonic() + 30
+    while sum(
+        len(base64.b64decode(f["audio"])) for f in sent if f.get("type") == "voiceStream"
+    ) < needed:
+        assert time.monotonic() < deadline, f"{seconds} s of speech not streamed in 30 s"
+        page.wait_for_timeout(20)
+
+
 # What the stand-in for the transcription API makes out while it is sent
 # the audio, a word a piece and more of them than a line of the box
 # holds, and in the audio it is sent whole.
@@ -126,6 +171,7 @@ _PREVIEW_JS = """() => {
   const composer = box.parentElement.getBoundingClientRect();
   const firstLine = frame.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop);
   return {
+    value: box.value,
     text: words.textContent,
     left: lines[0].left,
     typedLeft: frame.left + parseFloat(style.borderLeftWidth) +
@@ -264,6 +310,7 @@ def test_a_blocked_microphone_turns_the_mic_off_in_the_error_colour(chromium, ha
         browser.close()
 
 
+@pytest.mark.usefixtures("stand_in_microphone")
 def test_the_mic_turned_off_in_mid_sentence_types_what_it_heard(
     chromium, harness, tmp_path, speech_api,
 ):
@@ -282,7 +329,7 @@ def test_the_mic_turned_off_in_mid_sentence_types_what_it_heard(
         mic = page.locator("#dictate-btn")
         mic.click()
         expect(mic).to_have_class(re.compile(r"\bdictate-hearing\b"), timeout=30_000)
-        page.wait_for_timeout(1500)
+        _wait_streamed(page, sent, 1.0)
         mic.click()
         expect(mic).to_have_attribute("aria-pressed", "false")
         expect(page.locator("#task-input")).to_have_value(_HEARD, timeout=120_000)
@@ -306,6 +353,7 @@ def test_the_mic_turned_off_in_mid_sentence_types_what_it_heard(
         browser.close()
 
 
+@pytest.mark.usefixtures("stand_in_microphone")
 def test_a_chosen_microphone_that_is_gone_gives_way_to_the_default_one_of_a_mic_left_on(
     chromium, harness, tmp_path, speech_api,
 ):
@@ -318,10 +366,10 @@ def test_a_chosen_microphone_that_is_gone_gives_way_to_the_default_one_of_a_mic_
     _mic_wav(tmp_path / "tone.wav", _tone_pcm(20.0), SAMPLE_RATE)
     browser = _launch(chromium, str(tmp_path / "tone.wav"))
     try:
-        _context, page, _sent = _open_page(browser, harness)
+        _context, page, sent = _open_page(browser, harness)
         # The page reads the choice when it loads.
         page.evaluate("id => localStorage.setItem('kissAudioMic', id)", _GONE_MIC)
-        page.reload()
+        reload_retrying_network_change(page)
         page.wait_for_selector("#task-input", state="visible", timeout=30_000)
         mic = page.locator("#dictate-btn")
         # On and off in one task: off while the browser looks for the microphone.
@@ -334,6 +382,7 @@ def test_a_chosen_microphone_that_is_gone_gives_way_to_the_default_one_of_a_mic_
         expect(page.locator(".kiss-notification")).to_have_count(0)
         mic.click()
         expect(mic).to_have_class(re.compile(r"\bdictate-hearing\b"), timeout=30_000)
+        _wait_streamed(page, sent, 0.5)
         mic.click()
         expect(page.locator("#task-input")).to_have_value(_HEARD, timeout=120_000)
     finally:
@@ -388,7 +437,7 @@ def test_a_mic_turned_off_while_the_browser_looks_for_a_chosen_microphone_asks_f
         diagnostics = context.new_page()
         diagnostics.goto("chrome://webrtc-internals/")
         page.evaluate("id => localStorage.setItem('kissAudioMic', id)", _GONE_MIC)
-        page.reload()
+        reload_retrying_network_change(page)
         page.wait_for_selector("#task-input", state="visible", timeout=30_000)
         mic = page.locator("#dictate-btn")
         # On and off in one task: off while the browser looks for the microphone.
@@ -405,6 +454,7 @@ def test_a_mic_turned_off_while_the_browser_looks_for_a_chosen_microphone_asks_f
         browser.close()
 
 
+@pytest.mark.usefixtures("stand_in_microphone")
 def test_words_are_shown_while_they_are_spoken_and_typed_when_a_pause_ends_them(
     chromium, harness, tmp_path, speech_api,
 ):
@@ -419,9 +469,11 @@ def test_words_are_shown_while_they_are_spoken_and_typed_when_a_pause_ends_them(
     takes.
     """
     _mic_wav(tmp_path / "tone.wav", _tone_pcm(1.5), SAMPLE_RATE)
+    speech_api.transcriptions = asked_at = _TimedRequests()
     browser = _launch(chromium, str(tmp_path / "tone.wav"))
     try:
         _context, page, sent = _open_page(browser, harness, width=1100)
+        page.evaluate(_WATCH_HEARING_ENDS_JS)
         page.fill("#task-input", "Note:")
         box_height = page.locator("#task-input").bounding_box()["height"]
         _mic, faint = page.evaluate(_MIC_COLOUR_JS, "--faint")
@@ -435,14 +487,13 @@ def test_words_are_shown_while_they_are_spoken_and_typed_when_a_pause_ends_them(
         assert shown["boxHeight"] == box_height, "the text box keeps the height of its text"
         assert shown["colour"] == faint, shown
         assert shown["placeholder"] == "rgba(0, 0, 0, 0)", shown
-        assert page.input_value("#task-input") == "Note:", "the words are no text yet"
-
-        while not speech_api.transcriptions:
-            page.wait_for_timeout(20)
-        assert "dictate-hearing" in mic.get_attribute("class"), "asked for during the pause"
-        assert not [f for f in sent if f.get("type") == "voiceTranscribe"]
+        assert shown["value"] == "Note:", "the words are no text yet"
 
         expect(page.locator("#task-input")).to_have_value("Note: " + _HEARD, timeout=120_000)
+        # The page sends the utterance whole and stops hearing in one task.
+        ended_at = page.evaluate("window.__hearingEndedAt")
+        assert asked_at.times_ms and ended_at is not None
+        assert asked_at.times_ms[0] < ended_at, "asked for during the pause"
         expect(page.locator("#dictation-preview .dictation-words")).to_have_count(0)
         composer = page.locator("#input-text-wrap")
         expect(composer).not_to_have_class(re.compile(r"\bdictating\b"))
@@ -465,6 +516,7 @@ def test_words_are_shown_while_they_are_spoken_and_typed_when_a_pause_ends_them(
 
 @pytest.mark.live_api
 @requires_openai_api_key
+@pytest.mark.usefixtures("stand_in_microphone")
 def test_spoken_spanish_is_typed_in_spanish_at_the_cursor(chromium, harness, tmp_path):
     """Someone turns the mic on and says a Spanish sentence.
 

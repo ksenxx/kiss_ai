@@ -30,6 +30,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import (
@@ -39,19 +41,13 @@ from kiss.agents.sorcar.persistence import (
 )
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.conftest import clear_tab_states, join_run_workers
 
 DEADLINE_S = 20.0
 
 
-def _wait_until(predicate: Any, timeout: float) -> None:
-    """Block until *predicate* is true (polling), or fail after *timeout*."""
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not met in time")
-        time.sleep(0.01)
-
-
+@pytest.mark.usefixtures("history_db")
 def test_help_only_child_is_persisted_under_its_parent(tmp_path: Path) -> None:
     """The help child's row carries the parent's id; root readers leave it out."""
     server = AgentServer()
@@ -77,6 +73,7 @@ def test_help_only_child_is_persisted_under_its_parent(tmp_path: Path) -> None:
     )
     agent_state.register(parent_state)
     child_tab = "help-child-tab"
+    earlier = set(threading.enumerate())
     try:
         server._cmd_run({
             "type": "run", "tabId": child_tab, "taskId": "help-client-token",
@@ -93,7 +90,7 @@ def test_help_only_child_is_persisted_under_its_parent(tmp_path: Path) -> None:
                     for e in events
                 )
 
-        _wait_until(child_finished, DEADLINE_S)
+        assert wait_for(child_finished, DEADLINE_S), "the help child did not finish"
         with closing(sqlite3.connect(persistence._DB_PATH)) as db:
             rows = db.execute(
                 "SELECT id, parent_task_id, task, result FROM task_history "
@@ -126,6 +123,8 @@ def test_help_only_child_is_persisted_under_its_parent(tmp_path: Path) -> None:
         assert latest["task"] == "Parent for help child"
         assert help_id != parent_id
     finally:
+        join_run_workers(earlier)
+        clear_tab_states(child_tab)
         agent_state.unregister(parent_id, parent_state)
         sweep = server._orphan_sweep_thread
         if sweep is not None:

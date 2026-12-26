@@ -4,16 +4,75 @@
 // add your name here
 'use strict';
 
-// The card of a sign-in with Google or Okta that waits for its user
-// (window.SignInCard): the page to open and the one-time code to enter
-// there, each with a copy button, the notice that the approval is
-// waited for, how long the code is still good when the sign-in says
-// so, and Cancel.  Its page puts it where the sign-in button was
-// pressed and keeps the sign-in buttons disabled while it is on show
-// (Settings > "Access my machine from the Internet", main.js).  Loaded
-// after panelCopy.js, whose copy button the card's two are, and before
-// transport.js, for a password view that has sign-in buttons.
+// Google and Okta sign-ins in Settings and the visitor password dialog.
+// A browser sign-in opens automatically and the card offers a link if
+// the browser blocked it. Older relays provide a device page and code.
 (function () {
+  /**
+   * Reserve a tab during the click, before the asynchronous reply.
+   * `noopener` would hide the handle we need to navigate the tab, so
+   * detach its opener while it still holds only our blank document.
+   * @returns {Window|null} No tab when popups are blocked.
+   */
+  function reserveTab() {
+    try {
+      const tab = window.open('about:blank', '_blank');
+      return Object.assign(tab, {opener: null});
+    } catch (_e) {
+      // A popup blocker can throw or return null, which cannot be detached.
+      return null;
+    }
+  }
+
+  /**
+   * Send a reserved tab to the relay, or close it on failure, cancel
+   * or a device-code reply. A closed tab leaves the card's link.
+   * @param {Window|null} tab
+   * @param {string} [browserUrl] A checked browser sign-in URL.
+   */
+  function finishTab(tab, browserUrl) {
+    if (!tab || tab.closed) return;
+    try {
+      if (browserUrl) tab.location.replace(browserUrl);
+      else tab.close();
+    } catch (_e) {
+      // A tab that became inaccessible must not prevent the fallback link.
+    }
+  }
+
+  /**
+   * Only the relay's HTTPS launch endpoint can open automatically.
+   * A device reply instead needs both the page and the code.
+   * @param {{browserUrl?: string, url?: string, code?: string, error?: string}} reply
+   * @returns {boolean}
+   */
+  function validPrompt(reply) {
+    if (reply.error) return false;
+    const url = reply.browserUrl;
+    if (!url) return !!(reply.url && reply.code);
+    return (
+      typeof url === 'string' &&
+      /^https:\/\/[^@/?#\\\s]+\/v1\/login\/browser\?ticket=[A-Za-z0-9_-]+$/.test(
+        url,
+      ) &&
+      parsable(url)
+    );
+  }
+
+  /**
+   * Whether the browser's own URL parser accepts *url*.
+   * @param {string} url
+   * @returns {boolean}
+   */
+  function parsable(url) {
+    try {
+      new URL(url);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * `ms` as minutes and seconds (`9:05`); no time left is `0:00`.
    * @param {number} ms
@@ -26,23 +85,24 @@
   }
 
   /**
-   * How long the code is still good, for a card to say.
-   * @param {number} expiresAt When it stops being good (epoch ms).
+   * How long the sign-in or device code is still good.
+   * @param {{expiresAt: number, label: string}} countdown
    * @returns {string}
    */
-  function expiryText(expiresAt) {
-    return 'The code expires in ' + minutesAndSeconds(expiresAt - Date.now());
+  function expiryText(countdown) {
+    const left = minutesAndSeconds(countdown.expiresAt - Date.now());
+    return countdown.label + ' expires in ' + left;
   }
 
   /**
    * One second of a card's countdown.  The timer ends itself once its
    * card has left the page: whoever takes the card away has nothing
    * to stop.
-   * @param {{node: HTMLElement, expiresAt: number, timer: number}} countdown
+   * @param {{node: HTMLElement, expiresAt: number, label: string, timer: number}} countdown
    */
   function tickExpiry(countdown) {
     if (countdown.node.isConnected) {
-      countdown.node.textContent = expiryText(countdown.expiresAt);
+      countdown.node.textContent = expiryText(countdown);
     } else {
       clearInterval(countdown.timer);
     }
@@ -51,15 +111,16 @@
   /**
    * The line that counts down to `expiresAt`.  A timer, which a screen
    * reader does not read out every second.
-   * @param {number} expiresAt When the code stops being good (epoch ms).
+   * @param {number} expiresAt When the sign-in expires (epoch ms).
+   * @param {string} label What expires.
    * @returns {HTMLElement}
    */
-  function expiryLine(expiresAt) {
+  function expiryLine(expiresAt, label) {
     const node = document.createElement('span');
     node.className = 'sign-in-card-expiry';
     node.setAttribute('role', 'timer');
-    node.textContent = expiryText(expiresAt);
-    const countdown = {node, expiresAt, timer: 0};
+    const countdown = {node, expiresAt, label, timer: 0};
+    node.textContent = expiryText(countdown);
     countdown.timer = setInterval(tickExpiry, 1000, countdown);
     return node;
   }
@@ -148,24 +209,12 @@
   }
 
   /**
-   * Build the card of a sign-in that waits for its user.  What the
-   * daemon sent (`url`, `completeUrl`, `code`) is set as text; the
-   * page is a link only when its address is an https one, and the link
-   * opens the page that already carries the code when the sign-in
-   * names one (`completeUrl`).  A sign-in at Google's device page also
-   * links to Google's page that adds another account to the browser.
-   *
-   * @param {{url: string, completeUrl?: string, code: string,
-   *     expiresAt?: number}} prompt The page to open, the one-time code
-   *     to enter there and, when the sign-in says so, the time the code
-   *     stops being good (epoch ms), which the card then counts down
-   *     to.
-   * @param {function(): void} onCancel Called when Cancel is pressed:
-   *     its page ends the sign-in and takes the card away.
-   * @returns {HTMLElement} The card, for the page to put where the
-   *     sign-in button was pressed.
+   * Add the legacy device page and code. Link only an HTTPS page,
+   * preferring the one with the code already filled in.
+   * @param {HTMLElement} card
+   * @param {{url: string, completeUrl?: string, code: string}} prompt
    */
-  function build(prompt, onCancel) {
+  function addDeviceSteps(card, prompt) {
     const url = String(prompt.url);
     const href = prompt.completeUrl || url;
     const linked = /^https:\/\//i.test(href);
@@ -180,21 +229,6 @@
     const code = document.createElement('code');
     code.className = 'sign-in-card-code';
     code.textContent = prompt.code;
-    const wait = document.createElement('span');
-    wait.className = 'sign-in-card-wait';
-    wait.textContent = 'Waiting for your approval\u2026';
-    const cancel = document.createElement('button');
-    cancel.type = 'button';
-    cancel.className = 'sign-in-card-cancel';
-    cancel.textContent = 'Cancel';
-    cancel.addEventListener('click', onCancel);
-    const foot = document.createElement('div');
-    foot.className = 'sign-in-card-foot';
-    foot.append(wait);
-    if (prompt.expiresAt) foot.append(expiryLine(prompt.expiresAt));
-    foot.append(cancel);
-    const card = document.createElement('div');
-    card.className = 'sign-in-card';
     card.append(
       ...stepRows(
         '1. Open this page',
@@ -210,9 +244,51 @@
       ),
     );
     if (linked && isGoogleDevicePage(href)) card.append(googleAddAccountLine());
+  }
+
+  /**
+   * Check the reply before building a waiting card or opening a browser.
+   * The card fades in where its page puts it right away (the presence
+   * helper of main.js, which loads after this file; a page without
+   * the helper shows the card at once).
+   * @param {{browserUrl?: string, url?: string, completeUrl?: string,
+   *     code?: string, error?: string, expiresAt?: number}} prompt Expiry is in epoch ms.
+   * @param {function(): void} onCancel Ends the sign-in and removes the card.
+   * @returns {HTMLElement|null} No card for a failed or invalid start.
+   */
+  function build(prompt, onCancel) {
+    if (!validPrompt(prompt)) return null;
+    const card = document.createElement('div');
+    card.className = 'sign-in-card';
+    if (prompt.browserUrl) {
+      card.append(
+        newTabLink(prompt.browserUrl, 'sign-in-card-url', 'Open sign-in page'),
+      );
+    } else {
+      addDeviceSteps(card, prompt);
+    }
+    const wait = document.createElement('span');
+    wait.className = 'sign-in-card-wait';
+    wait.textContent = prompt.browserUrl
+      ? 'Waiting for sign-in\u2026'
+      : 'Waiting for your approval\u2026';
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'sign-in-card-cancel';
+    cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', onCancel);
+    const foot = document.createElement('div');
+    foot.className = 'sign-in-card-foot';
+    foot.append(wait);
+    if (prompt.expiresAt) {
+      const what = prompt.browserUrl ? 'Sign-in' : 'The code';
+      foot.append(expiryLine(prompt.expiresAt, what));
+    }
+    foot.append(cancel);
     card.append(foot);
+    if (window.KissPresence) window.KissPresence.come(card);
     return card;
   }
 
-  window.SignInCard = {build: build};
+  window.SignInCard = {reserveTab, finishTab, build};
 })();

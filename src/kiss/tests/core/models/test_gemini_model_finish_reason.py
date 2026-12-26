@@ -23,7 +23,6 @@ endpoint; the usage seen before a refused end stays billable through
 
 from __future__ import annotations
 
-from collections.abc import Generator
 from typing import Any
 
 import pytest
@@ -34,7 +33,6 @@ from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
     function_call_part,
-    serve,
     text_part,
 )
 
@@ -52,12 +50,6 @@ _WRITE_TOOL = {
     },
 }
 _CALL = function_call_part("write", {"path": "target.txt", "content": "FULL"})
-
-
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
 
 
 def _turn(

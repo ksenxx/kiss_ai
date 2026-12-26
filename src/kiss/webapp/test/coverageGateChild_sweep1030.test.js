@@ -40,7 +40,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {spawn} = require('child_process');
+const {spawn, spawnSync} = require('child_process');
 
 const GATE = path.join(__dirname, 'coverage_gate.js');
 const {killGroup} = require(GATE);
@@ -48,45 +48,56 @@ const WAIT_MS = 20000;
 // argv[2] of a run of this file that runs emptyPidFileScenario only.
 const EMPTY_PID_FILE = '--empty-pid-file';
 
-/** Resolves after `ms`, without holding the process open. */
-function delay(ms) {
-  return new Promise(settle => setTimeout(settle, ms).unref());
-}
-
 /**
  * Start node with `args` in a new process group and collect its stdout
  * and stderr until it has exited and its pipes have closed (`close`: a
  * process it left behind may still write), `until` matches the output,
  * or WAIT_MS pass; then kill the whole group.  Resolves with `{out,
- * code, timedOut, closed}`, `code` null unless it ended on `close`;
+ * code, timedOut, closed, error}`, `code` null unless it ended on `close`,
+ * `error` what failed to start it (EMFILE, ENOMEM), if anything;
  * `closed` resolves when the pipes have closed, which a process outside
  * the group that inherited them (the gate's guard leads its own group)
  * may delay past the kill.
  */
 function runGroup(args, env, until) {
   return new Promise(resolve => {
-    const child = spawn(process.execPath, args, {
-      detached: true,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    let child;
+    try {
+      child = spawn(process.execPath, args, {
+        detached: true,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      // Thrown, not emitted: an argument or environment too big (E2BIG).
+      const closed = Promise.resolve();
+      resolve({out: '', code: null, timedOut: false, closed, error});
+      return;
+    }
     let out = '';
     let done = false;
+    let error = null;
     const closed = new Promise(settle => child.on('close', () => settle()));
     const timer = setTimeout(() => finish(null, true), WAIT_MS);
     function finish(code, timedOut) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      killGroup(child.pid);
-      resolve({out, code, timedOut, closed});
+      killGroup(child.pid); // undefined, so refused, when it never started
+      resolve({out, code, timedOut, closed, error});
     }
     function collect(chunk) {
       out += chunk;
       if (until && until.test(out)) finish(null, false);
     }
-    child.stdout.on('data', collect);
-    child.stderr.on('data', collect);
+    // A failed spawn emits `error` (uncaught, it ended this process before
+    // any cleanup ran) and may leave no pipes.
+    child.on('error', err => {
+      error = err;
+      finish(null, false);
+    });
+    if (child.stdout) child.stdout.on('data', collect);
+    if (child.stderr) child.stderr.on('data', collect);
     child.on('close', code => finish(code, false));
   });
 }
@@ -94,8 +105,13 @@ function runGroup(args, env, until) {
 /** A scratch dir with `files` written into it, and an env using it as TMPDIR. */
 function scratch(files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-child-'));
-  for (const [name, text] of Object.entries(files)) {
-    fs.writeFileSync(path.join(dir, name), text);
+  try {
+    for (const [name, text] of Object.entries(files)) {
+      fs.writeFileSync(path.join(dir, name), text);
+    }
+  } catch (err) {
+    fs.rmSync(dir, {recursive: true, force: true});
+    throw err;
   }
   return {dir, env: Object.assign({}, process.env, {TMPDIR: dir})};
 }
@@ -124,7 +140,17 @@ function writeHungGate(dir) {
 function publishedPid(pidFile) {
   if (!fs.existsSync(pidFile)) return null;
   const pid = Number(fs.readFileSync(pidFile, 'utf8'));
-  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  return Number.isSafeInteger(pid) && pid > 1 ? pid : null;
+}
+
+/**
+ * Kill the group of the guard `pidFile` names, if it names one, and say
+ * whether it did.
+ */
+function killPublished(pidFile) {
+  const pid = publishedPid(pidFile);
+  if (pid !== null) killGroup(pid);
+  return pid !== null;
 }
 
 /**
@@ -138,16 +164,39 @@ function publishedPid(pidFile) {
  * pipes to close, which only the exit of their last holder does, and
  * then remove `dir`.  The pid file, not the captured output, names the
  * guard: a SIGKILL reaches a stopped process, so no SIGCONT is needed.
- * Resolves with whether the pipes closed within WAIT_MS.
+ * The file is watched until the pipes close: a suite timed out while it
+ * published it can still link it into place and stop the guard, which a
+ * single look before the wait missed.  When the pipes stay open, `dir`
+ * is renamed before it is removed: a suite linking the file later fails
+ * (its path is gone) before it stops anything, and one that linked it
+ * first is killed from the renamed copy.  `res` is null when the run
+ * never started.  Resolves with whether the pipes closed within `waitMs`.
  */
-async function retireGuard(res, pidFile, dir) {
-  const pid = publishedPid(pidFile);
-  if (pid !== null) killGroup(pid);
-  const closed = await Promise.race([
-    res.closed.then(() => true),
-    delay(WAIT_MS).then(() => false),
-  ]);
-  fs.rmSync(dir, {recursive: true, force: true});
+async function retireGuard(res, pidFile, dir, waitMs = WAIT_MS) {
+  let closed = !res;
+  if (res) {
+    res.closed.then(() => {
+      closed = true;
+    });
+  }
+  let killed = false;
+  const deadline = Date.now() + waitMs;
+  while (!closed && Date.now() < deadline) {
+    killed = killed || killPublished(pidFile);
+    // A held timer: the pipes alone do not keep this process up.
+    await new Promise(settle => setTimeout(settle, 50));
+  }
+  let gone = dir;
+  if (!closed && !killed) {
+    gone = `${dir}.gone`;
+    try {
+      fs.renameSync(dir, gone);
+      killPublished(path.join(gone, path.basename(pidFile)));
+    } catch {
+      gone = dir; // ENOENT: the run never made it.
+    }
+  }
+  fs.rmSync(gone, {recursive: true, force: true});
   return closed;
 }
 
@@ -193,7 +242,9 @@ async function testAReportCutShortLeavesNoCoverageDirectory() {
   } finally {
     fs.rmSync(dir, {recursive: true, force: true});
   }
-  console.log('ok - a gate failing on a report cut short removes its directory');
+  console.log(
+    'ok - a gate failing on a report cut short removes its directory',
+  );
 }
 
 /**
@@ -251,6 +302,32 @@ async function testATargetEditedWhileItsSuiteRanIsRefused() {
   console.log('ok - a target edited while its suite ran is refused by name');
 }
 
+// Names its guard (its parent, the leader of its process group) and hangs
+// well past WAIT_MS; exits on its own if nothing kills it.  It stops the
+// guard first: a guard that cannot react to the gate's death stands for
+// one too slow to do so before the test cleans up, so the cleanup has to
+// retire it itself.  The guard's pid goes to a file before the stop, so
+// the cleanup finds it even when the output never reached the test (the
+// failure it detects): a stopped guard that only the captured output
+// named leaked for ever.  A link publishes the file whole: a suite paused
+// between truncating and writing it (then timed out) left it empty, and
+// the cleanup's `killGroup(Number(''))` signalled the test's own group.
+// The parent named and stopped is the guard only while it leads the
+// suite's group (exit 4 otherwise): an orphan's parent is whoever adopted
+// it.
+const HUNG_SUITE =
+  "const fs = require('fs');\n" +
+  "const ps = require('child_process').execFileSync('ps', " +
+  "['-o', 'ppid=,pgid=', '-p', String(process.pid)], {encoding: 'utf8'});\n" +
+  'const [parent, group] = ps.trim().split(/\\s+/).map(Number);\n' +
+  'if (parent !== group) process.exit(4);\n' +
+  "const pidFile = require('path').join(__dirname, 'guard.pid');\n" +
+  "fs.writeFileSync(pidFile + '.tmp', String(parent));\n" +
+  "fs.linkSync(pidFile + '.tmp', pidFile);\n" +
+  "process.kill(parent, 'SIGSTOP');\n" +
+  "console.log('ok - first ' + parent);\n" +
+  'setTimeout(() => process.exit(3), 60000);\n';
+
 async function testHungSuiteOutputStreams() {
   if (process.platform === 'win32') {
     // runCovered runs the suite without a guard or process group there,
@@ -261,32 +338,13 @@ async function testHungSuiteOutputStreams() {
     );
     return;
   }
-  const {dir, env} = scratch({
-    // Names its guard (its parent, the leader of its process group) and
-    // hangs well past WAIT_MS; exits on its own if nothing kills it.  It
-    // stops the guard first: a guard that cannot react to the gate's
-    // death stands for one too slow to do so before this test cleans up,
-    // so the cleanup below has to retire it itself.  The guard's pid goes
-    // to a file before the stop, so the cleanup finds it even when the
-    // output never reached this process (the failure the test detects):
-    // a stopped guard that only the captured output named leaked for ever.
-    // A rename publishes the file whole: a suite paused between
-    // truncating and writing it (then timed out) left it empty, and the
-    // cleanup's `killGroup(Number(''))` signalled this process's group.
-    'hung.test.js':
-      "const fs = require('fs');\n" +
-      "const pidFile = require('path').join(__dirname, 'guard.pid');\n" +
-      "fs.writeFileSync(pidFile + '.tmp', String(process.ppid));\n" +
-      "fs.renameSync(pidFile + '.tmp', pidFile);\n" +
-      "process.kill(process.ppid, 'SIGSTOP');\n" +
-      "console.log('ok - first ' + process.ppid);\n" +
-      'setTimeout(() => process.exit(3), 60000);\n',
-  });
-  const res = await runGroup([writeHungGate(dir)], env, /ok - first \d+\n/);
-  const guard = /ok - first (\d+)\n/.exec(res.out);
+  const {dir, env} = scratch({'hung.test.js': HUNG_SUITE});
   const pidFile = path.join(dir, 'guard.pid');
+  let res = null;
   let closed;
   try {
+    res = await runGroup([writeHungGate(dir)], env, /ok - first \d+\n/);
+    const guard = /ok - first (\d+)\n/.exec(res.out);
     assert.ok(
       !res.timedOut,
       "the hung suite's output did not reach the gate's stdout while it ran",
@@ -296,10 +354,6 @@ async function testHungSuiteOutputStreams() {
       fs.readFileSync(pidFile, 'utf8'),
       guard[1],
       'the suite named its guard in the pid file before stopping it',
-    );
-    assert.ok(
-      !fs.existsSync(pidFile + '.tmp'),
-      'the rename took the temp file',
     );
   } finally {
     closed = await retireGuard(res, pidFile, dir);
@@ -325,10 +379,11 @@ async function emptyPidFileScenario() {
       "console.log('ok - empty');\n" +
       'setTimeout(() => process.exit(3), 60000);\n',
   });
-  const res = await runGroup([writeHungGate(dir)], env, /ok - empty\n/);
   const pidFile = path.join(dir, 'guard.pid');
+  let res = null;
   let closed;
   try {
+    res = await runGroup([writeHungGate(dir)], env, /ok - empty\n/);
     assert.ok(!res.timedOut, `the suite did not run:\n${res.out}`);
     assert.strictEqual(fs.readFileSync(pidFile, 'utf8'), '');
   } finally {
@@ -386,24 +441,146 @@ async function testKillGroupRefusesWhatIsNoPid() {
 
 async function testRunGroupKeepsOutputWrittenAfterTheExit() {
   // The process exits at once; the child it leaves behind holding its
-  // pipes writes 300 ms later.  Resolving on `exit` returned ''.
+  // pipes writes once the pid its parent passed it is gone, so only after
+  // that exit (`process.ppid` becoming 1 is no witness: a subreaper, such
+  // as a systemd user manager, adopts it instead).  Resolving on `exit`
+  // returned ''.
   if (process.platform === 'win32') {
     // On Windows the pipes end with the process itself (`close` follows
     // `exit` within a millisecond, the leftover's handle notwithstanding),
     // so no harness can collect what it writes afterwards.
-    console.log('ok - runGroup keeps the output written after the exit (skipped on Windows)');
+    console.log(
+      'ok - runGroup keeps the output written after the exit (skipped on Windows)',
+    );
     return;
   }
-  const late = "setTimeout(() => console.log('late line'), 300)";
+  const late =
+    'const parent = Number(process.argv[1]);' +
+    'const poll = setInterval(() => {' +
+    '  try { process.kill(parent, 0); return; } catch (err) {}' +
+    '  clearInterval(poll);' +
+    "  console.log('late line');" +
+    '}, 20);';
   const code =
     "require('child_process').spawn(process.execPath, " +
-    `['-e', ${JSON.stringify(late)}], ` +
+    `['-e', ${JSON.stringify(late)}, String(process.pid)], ` +
     "{stdio: ['ignore', 'inherit', 'inherit']}).unref();";
   const res = await runGroup(['-e', code], process.env);
   assert.ok(!res.timedOut, `the run did not finish:\n${res.out}`);
   assert.strictEqual(res.code, 0, res.out);
   assert.strictEqual(res.out, 'late line\n');
   console.log('ok - runGroup keeps the output written after the exit');
+}
+
+async function testAGateThatCannotStartLeavesNoScratchDirectory() {
+  if (process.platform === 'win32') {
+    // CreateProcess takes a 4 MiB environment block, so nothing fails to
+    // start there and the hung gate would be left to kill.
+    console.log('ok - a gate that cannot start leaves no scratch directory (skipped on Windows)');
+    return;
+  }
+  // A 4 MiB environment entry is over the limit of the POSIX platforms
+  // (128 KiB a string on Linux, 1 MiB in all on macOS): `spawn` throws
+  // E2BIG instead of emitting `error`, which rejected runGroup and skipped
+  // the hung fixtures' cleanup.
+  const {dir, env} = scratch({});
+  env.HUGE = 'x'.repeat(4 * 1024 * 1024);
+  const res = await runGroup([writeHungGate(dir)], env);
+  const closed = await retireGuard(res, path.join(dir, 'guard.pid'), dir);
+  assert.strictEqual(res.error && res.error.code, 'E2BIG', String(res.error));
+  assert.ok(!res.timedOut && closed, 'the failed start was told at once');
+  assert.ok(!fs.existsSync(dir), 'the scratch directory was removed');
+  console.log('ok - a gate that cannot start leaves no scratch directory');
+}
+
+async function testAPidFileLinkedAfterTheWaitIsRefused() {
+  if (process.platform === 'win32') {
+    console.log('ok - a pid file linked after the wait is refused (skipped)');
+    return;
+  }
+  // A process holding the pipes past the wait (its own group, so no kill
+  // of the run's reaches it) publishes a pid file the way the hung suite
+  // does, once the wait is over: renaming the directory made that fail.
+  const {dir, env} = scratch({});
+  const result = `${dir}.result`;
+  const late =
+    "const fs = require('fs');" +
+    'const [, dir, result] = process.argv;' +
+    'setTimeout(() => {' +
+    "  let fate = 'linked';" +
+    "  try { fs.writeFileSync(dir + '/guard.pid.tmp', '1234');" +
+    "    fs.linkSync(dir + '/guard.pid.tmp', dir + '/guard.pid'); }" +
+    "  catch (err) { fate = 'refused ' + err.code; }" +
+    '  fs.writeFileSync(result, fate);' +
+    '}, 1500);';
+  const code =
+    "require('child_process').spawn(process.execPath, " +
+    `['-e', ${JSON.stringify(late)}, ${JSON.stringify(dir)}, ` +
+    `${JSON.stringify(result)}], {detached: true, ` +
+    "stdio: ['ignore', 'inherit', 'inherit']}).unref();" +
+    "console.log('started');";
+  try {
+    const res = await runGroup(['-e', code], env, /started\n/);
+    const closed = await retireGuard(
+      res,
+      path.join(dir, 'guard.pid'),
+      dir,
+      500,
+    );
+    assert.ok(!closed, 'the late publisher still held the pipes');
+    assert.ok(!fs.existsSync(dir), 'the scratch directory was removed');
+    await res.closed;
+    assert.strictEqual(fs.readFileSync(result, 'utf8'), 'refused ENOENT');
+    assert.ok(!fs.existsSync(dir), 'nothing recreated the scratch directory');
+  } finally {
+    fs.rmSync(result, {force: true});
+  }
+  console.log('ok - a pid file linked after the wait is refused');
+}
+
+function testAScratchDirectoryThatFailedIsRemoved() {
+  // A file that cannot be written (its folder does not exist) threw out
+  // of `scratch` with the directory it had made left behind.
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-parent-'));
+  const saved = process.env.TMPDIR;
+  process.env.TMPDIR = parent;
+  try {
+    assert.throws(() => scratch({'no/such.js': ''}), {code: 'ENOENT'});
+    assert.deepStrictEqual(fs.readdirSync(parent), []);
+  } finally {
+    if (saved === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved;
+    fs.rmSync(parent, {recursive: true, force: true});
+  }
+  console.log('ok - a scratch directory that failed is removed');
+}
+
+async function testTheHungSuiteNamesOnlyTheLeaderOfItsGroup() {
+  if (process.platform === 'win32') {
+    console.log('ok - the hung suite names only its group leader (skipped)');
+    return;
+  }
+  // Run under a shell that does not lead the suite's group (it is in
+  // this process's), the suite must neither publish nor stop its parent;
+  // a pid file holding 1 (init) is no guard either.
+  const {dir, env} = scratch({'hung.test.js': HUNG_SUITE});
+  try {
+    const suite = JSON.stringify(path.join(dir, 'hung.test.js'));
+    // `; exit`: a shell runs a last lone command by exec, as its own pid.
+    const script = `"$0" ${suite}; exit $?`;
+    const res = spawnSync('sh', ['-c', script, process.execPath], {
+      env,
+      encoding: 'utf8',
+      timeout: WAIT_MS,
+    });
+    assert.strictEqual(res.status, 4, `${res.stdout}${res.stderr}`);
+    assert.ok(!fs.existsSync(path.join(dir, 'guard.pid')), 'nothing published');
+    fs.writeFileSync(path.join(dir, 'init.pid'), '1');
+    assert.strictEqual(publishedPid(path.join(dir, 'init.pid')), null);
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+  console.log('ok - the hung suite names only the leader of its group');
 }
 
 async function main() {
@@ -418,6 +595,10 @@ async function main() {
   await testEmptyPidFileRetiresNothing();
   await testKillGroupRefusesWhatIsNoPid();
   await testRunGroupKeepsOutputWrittenAfterTheExit();
+  await testAGateThatCannotStartLeavesNoScratchDirectory();
+  await testAPidFileLinkedAfterTheWaitIsRefused();
+  testAScratchDirectoryThatFailedIsRemoved();
+  await testTheHungSuiteNamesOnlyTheLeaderOfItsGroup();
   console.log('coverageGateChild_sweep1030: all tests passed');
 }
 

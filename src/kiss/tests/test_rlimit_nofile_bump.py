@@ -20,9 +20,19 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import tempfile
 import textwrap
 import unittest
+
+
+def _expected_floor(hard: int) -> int:
+    """The soft limit the root ``conftest.py`` raises to under the hard cap *hard*.
+
+    4096, or the hard cap itself where that is finite and lower: an
+    unprivileged process cannot go above it.
+    """
+    import resource
+
+    return 4096 if hard == resource.RLIM_INFINITY else min(4096, hard)
 
 
 class TestRLimitNoFileBump(unittest.TestCase):
@@ -33,20 +43,20 @@ class TestRLimitNoFileBump(unittest.TestCase):
     ) -> None:
         """The currently running pytest process must already have soft >= 4096.
 
-        This validates the in-process effect of the root ``conftest.py``: by
-        the time any test runs, the bump has already executed at module
-        import.
+        (Or soft at the hard cap, where that is lower.)  This validates the
+        in-process effect of the root ``conftest.py``: by the time any test
+        runs, the bump has already executed at module import.
         """
         if sys.platform == "win32":
             self.skipTest("RLIMIT_NOFILE bump is POSIX-only.")
         import resource
 
-        soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         self.assertGreaterEqual(
             soft,
-            4096,
+            _expected_floor(hard),
             f"Root conftest.py should have raised RLIMIT_NOFILE soft limit to "
-            f">= 4096 for this pytest session, but it is {soft}.",
+            f">= min(4096, hard={hard}) for this pytest session, but it is {soft}.",
         )
 
     def test_fresh_interpreter_loading_conftest_bumps_low_soft_limit(self) -> None:
@@ -64,10 +74,16 @@ class TestRLimitNoFileBump(unittest.TestCase):
         Note: ``ulimit -Sn`` is used (not bare ``ulimit -n``) because the
         latter also lowers the hard cap, which unprivileged processes cannot
         raise back — that simulates a stricter sandbox than the macOS default
-        and is not what we want to verify here.
+        and is not what we want to verify here.  Under a finite hard cap
+        below 4096 the child is expected at that cap.
         """
         if sys.platform == "win32":
             self.skipTest("RLIMIT_NOFILE bump is POSIX-only.")
+        import resource
+
+        hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        if hard != resource.RLIM_INFINITY and hard <= 256:
+            self.skipTest(f"the hard cap {hard} leaves no room above the soft limit of 256")
 
         repo_root = os.path.abspath(
             os.path.join(os.path.dirname(__file__), "..", "..", "..")
@@ -80,34 +96,23 @@ class TestRLimitNoFileBump(unittest.TestCase):
 
         child_program = textwrap.dedent(
             f"""
-            import resource, runpy, sys
+            import resource, runpy
             before, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
             # Execute the root conftest.py as a module the same way pytest
             # loads it: top-level statements run, raising RLIMIT_NOFILE.
             runpy.run_path({conftest_path!r}, run_name="conftest")
             after, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
             print(f"BEFORE={{before}} AFTER={{after}}")
-            sys.exit(0 if after >= 4096 else 1)
             """
-        ).lstrip()
-
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".py", delete=False, encoding="utf-8"
-        ) as tf:
-            tf.write(child_program)
-            child_script = tf.name
-        try:
-            cmd = f"ulimit -Sn 256 && exec {sys.executable} {child_script}"
-            result = subprocess.run(
-                ["bash", "-c", cmd],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-                cwd=repo_root,
-            )
-        finally:
-            os.unlink(child_script)
+        )
+        result = subprocess.run(
+            ["bash", "-c", 'ulimit -Sn 256 && exec "$0" -c "$1"', sys.executable, child_program],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            cwd=repo_root,
+        )
 
         combined = result.stdout + "\n" + result.stderr
         self.assertEqual(
@@ -126,10 +131,10 @@ class TestRLimitNoFileBump(unittest.TestCase):
         )
         self.assertGreaterEqual(
             after_value,
-            4096,
+            _expected_floor(hard),
             f"Child interpreter started with ulimit -n 256 but conftest.py "
-            f"bump left RLIMIT_NOFILE soft={after_value} (expected >= 4096). "
-            f"Full output:\n{combined}",
+            f"bump left RLIMIT_NOFILE soft={after_value} "
+            f"(expected >= min(4096, hard={hard})). Full output:\n{combined}",
         )
         before_value = int(
             combined.split("BEFORE=", 1)[1].split()[0].strip().rstrip(",;")

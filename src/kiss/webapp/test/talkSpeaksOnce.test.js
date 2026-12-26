@@ -6,7 +6,12 @@
 'use strict';
 
 const assert = require('assert');
-const {makePage: makeChatPage, send, stubRaf} = require('./simplify2_harness');
+const {
+  makePage: makeChatPage,
+  send,
+  stubRaf,
+  readyTabId,
+} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {installAudio} = require('./speech_helpers');
 // Every page a test built: the runner closes them when it has ended.
@@ -24,9 +29,22 @@ function makePage() {
     },
   });
   openWindows.push(win);
-  const ready = posted.find(m => m.type === 'ready');
-  assert.ok(ready && ready.tabId, 'page must post ready with its tab id');
-  return {win, posted, played, tabId: ready.tabId};
+  return {win, posted, played, tabId: readyTabId(posted)};
+}
+
+/**
+ * Assert that the talk calls sent so far started one clip, and that
+ * none is queued behind it: a second copy would only be built once the
+ * first clip has ended.
+ */
+function assertPlaysOnce(played) {
+  assert.strictEqual(played.length, 1, JSON.stringify(played));
+  played[0].fire('ended');
+  assert.strictEqual(
+    played.length,
+    1,
+    `played ${played.length} times: ${JSON.stringify(played)}`,
+  );
 }
 
 test('one stamped copy for an own tab plays exactly once', () => {
@@ -64,11 +82,10 @@ test('duplicate stamped copies of one talk() call play only once', () => {
     tabId,
     audioB64: B64,
   });
-  assert.strictEqual(
-    played.length,
-    1,
-    `played ${played.length} times: ${JSON.stringify(played)}`,
-  );
+  assertPlaysOnce(played);
+  // A different talk() call is not a copy: it plays.
+  sendNumberedTalk(win, tabId, 1);
+  assert.strictEqual(played.length, 2, 'a new talkId must play');
 });
 
 test('copies stamped for two DIFFERENT owned tabs play only once', () => {
@@ -95,21 +112,19 @@ test('copies stamped for two DIFFERENT owned tabs play only once', () => {
     tabId: newChat.tabId,
     audioB64: B64,
   });
-  assert.strictEqual(
-    played.length,
-    1,
-    `played ${played.length} times: ${JSON.stringify(played)}`,
-  );
+  assertPlaysOnce(played);
+  // A different talk() call for the other tab is not a copy: it plays.
+  sendNumberedTalk(win, newChat.tabId, 1);
+  assert.strictEqual(played.length, 2, 'a new talkId must play');
 });
 
 test('a copy for an own BACKGROUND tab still plays', () => {
-  const {win, posted, played} = makePage();
+  const {win, posted, played, tabId: firstTabId} = makePage();
   // Open a second chat without "+": "+" retires the idle chat it
   // leaves, and a closed tab's talk is rightly silent.
   win._testApi.createNewTab();
   const newChat = posted.filter(m => m.type === 'newChat').pop();
   assert.ok(newChat && newChat.tabId, 'new tab must post newChat');
-  const firstTabId = posted.find(m => m.type === 'ready').tabId;
   assert.notStrictEqual(newChat.tabId, firstTabId);
   send(win, {
     type: 'talk',

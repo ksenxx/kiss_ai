@@ -24,28 +24,27 @@ Usage::
 from __future__ import annotations
 
 import json
-import threading
 from typing import Any
 from urllib.parse import quote
 
 from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
-    ToolMethodBackend,
     channel_main,
     dump_bounded,
 )
-from kiss.agents.third_party_agents._google_oauth import GoogleSession, is_connected
 from kiss.agents.third_party_agents._google_oauth import (
     connection_status as google_connection_status,
 )
+from kiss.agents.third_party_agents._google_oauth import is_connected
 from kiss.agents.third_party_agents._google_workspace_utils import (
+    GoogleRestBackend,
+    bad_segment,
     google_auth_prompt,
     make_google_auth_tools,
 )
 
 _SERVICE = "google_sheets"
-_TIMEOUT = 30
 
 
 def connection_status() -> str:
@@ -85,42 +84,6 @@ class GsheetsSea(ChannelSea):
         return system_prompt + "\n\n" + GoogleSheetsAgent.channel_system_prompt
 
 
-def _bad_segment(value: str, name: str) -> str | None:
-    """Reject *value* if it cannot safely form a single URL path segment.
-
-    Values containing a path separator or a ``..`` sequence could
-    traverse out of the intended API endpoint, so they are refused up
-    front (defense in depth on top of ``quote(value, safe="")``).
-    A1 ranges legitimately contain ``!``, ``:``, and quotes — those are
-    allowed and percent-encoded.
-
-    Args:
-        value: Caller-supplied identifier destined for a URL path segment.
-        name: Parameter name used in the error message.
-
-    Returns:
-        An ``{"ok": false, "error": ...}`` JSON string if *value* is
-        unsafe, otherwise None.
-    """
-    if "/" in value or "\\" in value or ".." in value:
-        return json.dumps(
-            {"ok": False, "error": f"invalid {name}: must not contain path separators or '..'"}
-        )
-    return None
-
-
-def _escape_drive_query(query: str) -> str:
-    """Escape a value for embedding in a Drive ``q`` single-quoted string.
-
-    Args:
-        query: Raw user-supplied search text.
-
-    Returns:
-        The text with backslashes and single quotes backslash-escaped.
-    """
-    return query.replace("\\", "\\\\").replace("'", "\\'")
-
-
 def _parse_values_json(values_json: str) -> tuple[list[list[Any]] | None, str]:
     """Parse and validate a JSON 2D array of cell values.
 
@@ -140,66 +103,17 @@ def _parse_values_json(values_json: str) -> tuple[list[list[Any]] | None, str]:
     return values, ""
 
 
-class GoogleSheetsChannelBackend(ToolMethodBackend):
-    """Channel backend for the Google Sheets REST API.
+class GoogleSheetsChannelBackend(GoogleRestBackend):
+    """Channel backend for the Google Sheets REST API at ``sheets.googleapis.com``.
 
-    Talks to ``sheets.googleapis.com`` (and Drive v3 for listing) through
-    a :class:`GoogleSession`, which signs each request with the user's
-    Google token.  Outbound-only: there is no inbound message stream.
     A result of more than 8,000 characters is cut inside its values
-    and says ``"truncated": true`` (:func:`dump_bounded`).
+    and says ``"truncated": true`` (:func:`dump_bounded`).  A1 ranges
+    legitimately contain ``!``, ``:`` and quotes: :func:`bad_segment`
+    allows them and they are percent-encoded.
     """
 
     def __init__(self) -> None:
-        self._http: Any = GoogleSession(_SERVICE)
-        self._base_url: str = "https://sheets.googleapis.com/v4"
-        self._drive_base_url: str = "https://www.googleapis.com/drive/v3"
-        self._request_lock = threading.Lock()
-        self._connection_info: str = ""
-
-    def connect(self) -> bool:
-        """Check that Google Sheets has a stored Google sign-in.
-
-        Returns:
-            True if a sign-in is stored.
-        """
-        if not is_connected(_SERVICE):
-            self._connection_info = "Google Sheets is not connected. Please authenticate first."
-            return False
-        self._connection_info = "Google Sheets connected."
-        return True
-
-    def _request(
-        self,
-        method: str,
-        url: str,
-        params: dict[str, Any] | None = None,
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Issue an authenticated Google API request.
-
-        Args:
-            method: HTTP method (``"GET"``, ``"POST"``, or ``"PUT"``).
-            url: Full request URL.
-            params: Optional query parameters.
-            payload: Optional JSON body.
-
-        Returns:
-            ``{"ok": True, "result": <parsed JSON>}`` on success or
-            ``{"ok": False, "error": ...}`` on an HTTP error status.
-        """
-        with self._request_lock:
-            resp = self._http.request(
-                method, url, params=params, json=payload,
-                timeout=_TIMEOUT,
-            )
-        if resp.status_code >= 400:
-            return {"ok": False, "error": f"HTTP {resp.status_code}: {resp.text[:500]}"}
-        try:
-            result: Any = resp.json()
-        except ValueError:
-            result = resp.text
-        return {"ok": True, "result": result}
+        super().__init__(_SERVICE, "Google Sheets", "https://sheets.googleapis.com/v4")
 
     def _values_url(self, spreadsheet_id: str, range_a1: str, suffix: str = "") -> str:
         """Build a ``spreadsheets.values`` endpoint URL.
@@ -232,7 +146,7 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             JSON string with ok status, updated_range and updated_cells.
         """
         try:
-            err = _bad_segment(spreadsheet_id, "spreadsheet_id") or _bad_segment(
+            err = bad_segment(spreadsheet_id, "spreadsheet_id") or bad_segment(
                 range_a1, "range_a1"
             )
             if err:
@@ -305,7 +219,7 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             JSON string with ok status, title, and per-sheet properties.
         """
         try:
-            err = _bad_segment(spreadsheet_id, "spreadsheet_id")
+            err = bad_segment(spreadsheet_id, "spreadsheet_id")
             if err:
                 return err
             resp = self._request(
@@ -352,7 +266,7 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             array of values.
         """
         try:
-            err = _bad_segment(spreadsheet_id, "spreadsheet_id") or _bad_segment(
+            err = bad_segment(spreadsheet_id, "spreadsheet_id") or bad_segment(
                 range_a1, "range_a1"
             )
             if err:
@@ -432,7 +346,7 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             JSON string with ok status and the cleared range.
         """
         try:
-            err = _bad_segment(spreadsheet_id, "spreadsheet_id") or _bad_segment(
+            err = bad_segment(spreadsheet_id, "spreadsheet_id") or bad_segment(
                 range_a1, "range_a1"
             )
             if err:
@@ -459,7 +373,7 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             JSON string with ok status and the new sheet's ID and title.
         """
         try:
-            err = _bad_segment(spreadsheet_id, "spreadsheet_id")
+            err = bad_segment(spreadsheet_id, "spreadsheet_id")
             if err:
                 return err
             url = f"{self._base_url}/spreadsheets/{quote(spreadsheet_id, safe='')}:batchUpdate"
@@ -501,7 +415,7 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             JSON string with ok status and the batchUpdate replies.
         """
         try:
-            err = _bad_segment(spreadsheet_id, "spreadsheet_id")
+            err = bad_segment(spreadsheet_id, "spreadsheet_id")
             if err:
                 return err
             try:
@@ -531,26 +445,9 @@ class GoogleSheetsChannelBackend(ToolMethodBackend):
             JSON string with ok status and files (id, name,
             modifiedTime, webViewLink).
         """
-        try:
-            q = "mimeType='application/vnd.google-apps.spreadsheet'"
-            if query:
-                q += f" and name contains '{_escape_drive_query(query)}'"
-            resp = self._request(
-                "GET",
-                f"{self._drive_base_url}/files",
-                params={
-                    "q": q,
-                    "pageSize": max_results,
-                    "fields": "files(id,name,modifiedTime,webViewLink)",
-                },
-            )
-            if not resp["ok"]:
-                return json.dumps(resp)
-            return dump_bounded(
-                {"ok": True, "files": resp["result"].get("files", [])}, indent=None
-            )
-        except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
+        return self._list_drive_files(
+            "application/vnd.google-apps.spreadsheet", query, max_results
+        )
 
 
 class GoogleSheetsAgent(BaseChannelAgent):

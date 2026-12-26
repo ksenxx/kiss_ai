@@ -45,7 +45,6 @@ from kiss.core.locked import locked_call
 from kiss.core.processes import (
     IS_WINDOWS,
     PIPE_GIVE_UP_SECONDS,
-    SIGKILL,
     CappedOutput,
     _capped_timeout,
     _read_some,
@@ -63,7 +62,7 @@ from kiss.core.processes import (
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.conftest import posix_only
 from kiss.tests.lock_injection import inject
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, on_thread
 
 
 def _py(code: str) -> list[str]:
@@ -155,8 +154,17 @@ def test_without_last_full_line_the_capped_head_is_raw() -> None:
 
 
 def test_last_full_line_also_cuts_a_timed_out_head() -> None:
+    """The head read by the deadline is cut at its last newline.
+
+    The child writes its head in one flush; a run that timed out before
+    the interpreter got that far read nothing, and is played again with
+    a longer timeout.
+    """
     code = "import sys, time; sys.stdout.write('done\\npart'); sys.stdout.flush(); time.sleep(30)"
-    out = run_capped(_py(code), limit=1000, timeout=0.5, last_full_line=True)
+    for timeout in (0.5, 2.0, 8.0):
+        out = run_capped(_py(code), limit=1000, timeout=timeout, last_full_line=True)
+        if out.stdout:
+            break
     assert out.timed_out is True
     assert out.truncated is False
     assert out.stdout == b"done"
@@ -180,7 +188,131 @@ def test_a_command_that_cannot_start_raises() -> None:
         run_capped(["kiss-sweep1026-no-such-command"], limit=10, timeout=10)
 
 
-@posix_only("on Windows communicate's reader threads own the pipes and close them at EOF")
+def test_a_child_that_closed_its_pipes_still_times_out() -> None:
+    """A child past its timeout with both pipes closed raises, not reports success.
+
+    With no pipe left to read, the wait for the exit took fixed sleeps
+    that could run past the deadline, and the exit seen after the last
+    one was accepted as an in-time success.  The hook below holds the
+    first such sleep until the deadline has passed and the child has
+    exited, as a long sleep or a descheduled thread would.
+    """
+    hook = _ExitAfterTheDeadline()
+    # The base interpreter: a venv's launcher on Windows keeps open the pipes its child closed.
+    python = getattr(sys, "_base_executable", sys.executable)
+    closes_its_pipes = _py("import os, time; os.close(1); os.close(2); time.sleep(30)")[1:]
+    with _profiled(hook), pytest.raises(subprocess.TimeoutExpired):
+        run_process_group([python, *closes_its_pipes], timeout=2)
+    assert hook.fired, "the wait for the exit took no sleep"
+
+
+class _ExitAfterTheDeadline:
+    """Profile hook: at ``_read_until_exit``'s first sleep, outwait the deadline, kill the child."""
+
+    def __init__(self) -> None:
+        self.fired = False
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
+        if event != "c_return" or arg is not time.sleep:
+            return
+        if frame.f_code is not processes._read_until_exit.__code__ or self.fired:
+            return
+        self.fired = True
+        sys.setprofile(None)
+        proc = frame.f_locals["proc"]
+        time.sleep(max(0.0, frame.f_locals["deadline"] - time.monotonic()) + 0.05)
+        proc.kill()
+        assert processes._wait_exited(proc, time.monotonic() + 10), "the killed child lived on"
+
+
+@contextlib.contextmanager
+def _profiled(hook: Callable[[FrameType, str, Any], object]) -> Iterator[None]:
+    """*hook* profiles this thread for the block; the profiler in place before is put back."""
+    previous = sys.getprofile()
+    sys.setprofile(hook)
+    try:
+        yield
+    finally:
+        sys.setprofile(previous)
+
+
+# Waits until the file named by its argument exists (a minute at most), then exits.
+_WAITS_FOR_FILE = (
+    "import os, sys, time\n"
+    "end = time.monotonic() + 60\n"
+    "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
+    "    time.sleep(0.01)\n"
+)
+
+
+def test_between_slices_runs_only_while_the_child_is_pending(tmp_path: Path) -> None:
+    """*between_slices* is called once per poll slice while the child runs, never after.
+
+    It was called after every read and once more after the exit, so a
+    callback that raises on a Stop of the caller (a git sync's) failed a
+    command that had already succeeded.  The second child ends only
+    once the callback has run three times; the third run's callback
+    outlasts the deadline.
+    """
+    calls: list[float] = []
+    started = time.monotonic()
+    result = run_process_group(
+        _py("import sys; sys.stdout.write('x' * 300000)"),
+        timeout=10,
+        between_slices=partial(_append_now, calls),
+    )
+    assert len(result.stdout) == 300000
+    assert [t for t in calls if t - started < 0.1] == [], "called before a slice elapsed"
+    release = tmp_path / "release"
+    released = _ReleasesOnTheThirdCall(release)
+    run_process_group(
+        [*_py(_WAITS_FOR_FILE), str(release)], timeout=60, between_slices=released
+    )
+    assert released.calls >= 3
+    slow = _SlowCallbackThenWaits()
+    with _profiled(slow), pytest.raises(subprocess.TimeoutExpired):
+        run_process_group(_py("import time; time.sleep(30)"), timeout=2, between_slices=slow)
+    assert slow.called, "the callback never ran"
+    assert slow.waits_after == 0, "the pipes were waited on past the deadline the callback used up"
+
+
+def _append_now(calls: list[float]) -> None:
+    calls.append(time.monotonic())
+
+
+class _ReleasesOnTheThirdCall:
+    """A *between_slices* that creates *release* (the child's cue to exit) on its third call."""
+
+    def __init__(self, release: Path) -> None:
+        self.release = release
+        self.calls = 0
+
+    def __call__(self) -> None:
+        self.calls += 1
+        if self.calls == 3:
+            self.release.touch()
+
+
+class _SlowCallbackThenWaits:
+    """A *between_slices* that outlasts the timeout, also a profile hook counting later waits.
+
+    Called, it sleeps until just past the deadline of the wait calling
+    it (``_read_until_exit``'s ``deadline``).
+    """
+
+    def __init__(self) -> None:
+        self.called = False
+        self.waits_after = 0
+
+    def __call__(self, *hook_args: Any) -> None:
+        if not hook_args:
+            deadline = sys._getframe(1).f_locals["deadline"]
+            time.sleep(max(0.0, deadline - time.monotonic()) + 0.05)
+            self.called = True
+        elif self.called and hook_args[1] == "call":
+            self.waits_after += hook_args[0].f_code is processes._readable_pipes.__code__
+
+
 def test_a_timed_out_run_process_group_closes_the_pipes_it_opened() -> None:
     """The pipes of a killed child are closed with it, not left to the garbage collector.
 
@@ -201,6 +333,92 @@ def test_a_timed_out_run_process_group_closes_the_pipes_it_opened() -> None:
     proc = frame.tb_frame.f_locals["proc"]
     assert proc.returncode is not None, "the child was not reaped"
     assert proc.stdout.closed and proc.stderr.closed, "the child's pipes were left open"
+
+
+# The child of the test below: it tells its pid and the handle of its
+# stdout in the file that is its first argument, and sleeps.  The note is
+# written whole and then renamed, so it is never read half-written.
+_TELLS_ITS_STDOUT = """
+import msvcrt, os, sys, time
+with open(sys.argv[1] + ".part", "w") as told:
+    told.write(f"{os.getpid()} {msvcrt.get_osfhandle(1)}")
+os.replace(sys.argv[1] + ".part", sys.argv[1])
+time.sleep(60)
+"""
+
+
+def _take_the_stdout_told_at(told: Path, kept: list[int], over: threading.Event) -> None:
+    """Duplicate into this process the stdout handle a child names in *told*; keep it in *kept*.
+
+    The pipe then has a writer that no kill of the child's Job Object ends.
+    The test makes the duplicate itself, so it knows every handle it holds:
+    one that a child put here and then died before naming could not be
+    closed.  Nothing is kept when the child names nothing before *over* is
+    set, or is gone by then.
+    """
+    if sys.platform == "win32":
+        import _winapi
+
+        while not told.exists():
+            if over.wait(0.01):
+                return
+        pid, handle = map(int, told.read_text().split())
+        try:
+            child = _winapi.OpenProcess(_winapi.PROCESS_DUP_HANDLE, False, pid)
+            try:
+                kept.append(_winapi.DuplicateHandle(
+                    child, handle, _winapi.GetCurrentProcess(), 0, False,
+                    _winapi.DUPLICATE_SAME_ACCESS,
+                ))
+            finally:
+                _winapi.CloseHandle(child)
+        except OSError:
+            pass  # the child is gone: the test reports that nothing was taken
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="DuplicateHandle is Windows'")
+def test_a_timed_out_run_process_group_leaves_no_reader_on_a_pipe_held_elsewhere(
+    tmp_path: Path,
+) -> None:
+    """A pipe held open outside the killed group is closed at the timeout, and no reader is left.
+
+    ``run_process_group`` read a Windows child's pipes on the two threads
+    of ``Popen.communicate``, each blocked in ``pipe.read()`` until the
+    end of its pipe.  A write handle held outside the child's Job Object
+    (here: a duplicate in this process) kept that end from coming, so the
+    reader stayed parked, with the pipe open, long after the timeout had
+    killed the child.
+
+    Written on Linux, where it is skipped: Windows CI is its first run.
+    """
+    told = tmp_path / "told"
+    kept: list[int] = []
+    over = threading.Event()
+    before = set(threading.enumerate())
+    taker = threading.Thread(
+        target=_take_the_stdout_told_at, args=(told, kept, over), daemon=True
+    )
+    taker.start()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as raised:
+            run_process_group([*_py(_TELLS_ITS_STDOUT), str(told)], timeout=5)
+        over.set()
+        taker.join(30)
+        assert kept, "the child's stdout was not taken over within the timeout"
+        frame = raised.value.__traceback__
+        while frame is not None and frame.tb_frame.f_code.co_name != "run_process_group":
+            frame = frame.tb_next
+        assert frame is not None
+        proc = frame.tb_frame.f_locals["proc"]
+        assert proc.returncode is not None, "the child was not reaped"
+        assert proc.stdout.closed and proc.stderr.closed, "a held pipe was left open"
+        assert not set(threading.enumerate()) - before, "a reader of the held pipe was left"
+    finally:
+        over.set()
+        taker.join(30)
+        kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
+        for handle in kept:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
 # A child interpreter in which no thread can be started: a tebibyte of
@@ -346,32 +564,67 @@ def test_an_interrupted_wait_kills_and_reaps_the_child(
     replaced guaranteed in its ``finally``.
     """
     pid_file = tmp_path / "sleeper.pid"
-    main_thread = threading.main_thread().ident
-    assert main_thread is not None
-
-    def interrupt_once_the_child_is_up() -> None:
-        _wait_for_pid_file(pid_file)
-        signal.pthread_kill(main_thread, signal.SIGINT)
-
-    threading.Thread(target=interrupt_once_the_child_is_up, daemon=True).start()
+    sender = _SigintOnceTheChildIsUp(pid_file)
+    sending = threading.Thread(target=sender.run, daemon=True)
+    sending.start()
     started = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
-        run_capped(
-            [sys.executable, "-I", "-S", "-c", _PID_SLEEPER, str(pid_file)],
-            limit=1000,
-            timeout=60,
-            keep_stderr=1000,
-        )
+        try:
+            run_capped(
+                [sys.executable, "-I", "-S", "-c", _PID_SLEEPER, str(pid_file)],
+                limit=1000,
+                timeout=60,
+                keep_stderr=1000,
+            )
+        finally:
+            sender.disarm()  # a SIGINT sent up to here is raised inside the block
     elapsed = time.monotonic() - started
+    sending.join(30)
+    assert not sending.is_alive() and sender.error is None, sender.error
     pid = int(pid_file.read_text())
-    try:
-        assert elapsed < 20, "the interrupt must not wait out the timeout"
-        assert not pid_alive(pid), "the child outlived the interrupted wait"
-        with pytest.raises(ProcessLookupError):
-            os.killpg(pid, 0)
-    finally:
-        with contextlib.suppress(OSError):
-            os.killpg(pid, signal.SIGKILL)
+    assert elapsed < 20, "the interrupt must not wait out the timeout"
+    assert not pid_alive(pid), "the child outlived the interrupted wait"
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pid, 0)
+
+
+class _SigintOnceTheChildIsUp:
+    """Sends the main thread one ``SIGINT`` once *pid_file* exists, unless disarmed first.
+
+    The send and :meth:`disarm` exclude each other: no ``SIGINT`` is
+    sent once the test has left the call it is meant to interrupt, so
+    none can reach a later test (or end the pytest worker).  What the
+    sender raised is kept in ``error`` for the test thread.
+    """
+
+    def __init__(self, pid_file: Path) -> None:
+        self.pid_file = pid_file
+        self.main = threading.main_thread().ident or 0
+        self.lock = threading.Lock()
+        self.armed = True
+        self.disarmed = threading.Event()
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        """Wait (20 s at most) for the pid file, then send the ``SIGINT`` if still armed."""
+        try:
+            deadline = time.monotonic() + 20
+            while not self.pid_file.exists():
+                assert time.monotonic() < deadline, "the child never published its pid"
+                if self.disarmed.wait(0.02):
+                    return
+            with self.lock:
+                if self.armed:
+                    self.armed = False
+                    signal.pthread_kill(self.main, signal.SIGINT)
+        except BaseException as exc:  # reported by the test thread
+            self.error = exc
+
+    def disarm(self) -> None:
+        """Send nothing from now on."""
+        with self.lock:
+            self.armed = False
+        self.disarmed.set()
 
 
 class _InterruptsAsTheChildIsCreated:
@@ -419,12 +672,10 @@ def test_an_interrupt_while_the_child_is_created_is_raised_with_the_child_in_han
     """
     proc: subprocess.Popen[bytes] = object.__new__(subprocess.Popen)
     hook = _InterruptsAsTheChildIsCreated()
-    sys.setprofile(hook)
     try:
-        with pytest.raises(KeyboardInterrupt):
+        with _profiled(hook), pytest.raises(KeyboardInterrupt):
             start_process_group(proc, _py("pass"))
     finally:
-        sys.setprofile(None)
         lost = getattr(proc, "pid", None) is None
         if lost and hook.handles is not None:  # Windows: suspended for good unless ended here
             kernel32 = ctypes.WinDLL("kernel32")  # type: ignore[attr-defined]
@@ -506,33 +757,92 @@ def test_sigint_is_handled_again_whatever_interrupts_the_reinstallation_of_its_h
     assert proc.returncode is not None, "the child was not reaped"
 
 
-_ESCAPED_HOLDER = """
-import os, subprocess, sys
-child = subprocess.Popen(
-    [sys.executable, "-I", "-S", "-c", "import time; time.sleep(60)"], start_new_session=True,
+# Starts the escapee (argv[2], run with argv[3] and an ack file) in a session of its own,
+# which the group kill misses, and waits (a minute at most) for the escapee to create the
+# ack file, which it does once it holds what the test needs (the pipes, its first write).
+# The launcher then writes whatever the test needs and flushes it, touches argv[1], and
+# exits (:func:`_run_once_published` starts the deadline only then).  The escapee ends
+# itself once the file argv[3] names exists, or a minute has passed: the test owns its
+# end without signalling a pid that may have passed to a stranger.
+_LAUNCHES = """
+import os, subprocess, sys, time
+ack = sys.argv[1] + ".ack"
+subprocess.Popen(
+    [sys.executable, "-I", "-S", "-c", *sys.argv[2:], ack], start_new_session=True,
 )
-with open(sys.argv[1], "w") as f:
-    f.write(str(child.pid))
-sys.stdout.write("hi\\n")
-sys.stderr.write("err\\n")
+end = time.monotonic() + 60
+while not os.path.exists(ack) and time.monotonic() < end:
+    time.sleep(0.01)
 """
+_PUBLISHES = 'sys.stdout.flush()\nsys.stderr.flush()\nopen(sys.argv[1], "w").close()\n'
+_ESCAPES = _LAUNCHES + _PUBLISHES
+_ESCAPED_HOLDER = _LAUNCHES + 'sys.stdout.write("hi\\n")\nsys.stderr.write("err\\n")\n' + _PUBLISHES
 
-_ESCAPED_SPEWER = """
-import os, subprocess, sys
-code = (
-    "import sys, time\\n"
-    "while True:\\n"
-    "    sys.stdout.write('x' * 100 + '\\\\n'); sys.stdout.flush(); time.sleep(0.2)"
+# The escapee: acknowledges at once (it holds the pipes from its fork), then waits for the file.
+_HOLDS_UNTIL_THE_FILE = "import sys\nopen(sys.argv[2], 'w').close()\n" + _WAITS_FOR_FILE
+
+# The escapee: writes and flushes a line, acknowledges, then keeps writing until the file.
+_SPEWS_UNTIL_THE_FILE = (
+    "import os, sys, time\n"
+    "end = time.monotonic() + 60\n"
+    "acked = False\n"
+    "while not os.path.exists(sys.argv[1]) and time.monotonic() < end:\n"
+    "    sys.stdout.write('x' * 100 + '\\n'); sys.stdout.flush()\n"
+    "    if not acked:\n"
+    "        open(sys.argv[2], 'w').close(); acked = True\n"
+    "    time.sleep(0.2)\n"
 )
-child = subprocess.Popen([sys.executable, "-I", "-S", "-c", code], start_new_session=True)
-with open(sys.argv[1], "w") as f:
-    f.write(str(child.pid))
-"""
+
+# The timeout of a command whose launcher has published before its deadline starts.
+_ESCAPE_TIMEOUT = 1.0
 
 
-def _kill_pid_file(pid_file: Path) -> None:
-    with contextlib.suppress(OSError, ValueError):
-        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+def _release_once_published(pause: Pause, marker: Path, released: list[float]) -> None:
+    """Release *pause* once *marker* exists (a minute at most), noting the time in *released*."""
+    end = time.monotonic() + 60
+    while not marker.exists() and time.monotonic() < end:
+        time.sleep(0.01)
+    released.append(time.monotonic())
+    pause.release()
+
+
+def _run_once_published(
+    command: list[str], marker: Path, **kwargs: Any
+) -> tuple[CappedOutput, float]:
+    """``run_capped(command, **kwargs)`` with its deadline started once *marker* exists.
+
+    The spawn is held just after the fork (the parent closing its copies
+    of the child's pipe ends) until the launcher has published, so
+    however slowly two interpreters start, the deadline cannot kill the
+    launcher first.  Returns the result and the seconds the call took
+    from the release, when its deadline was armed.
+    """
+    spawn = subprocess.Popen._close_pipe_fds.__code__  # type: ignore[attr-defined]
+    released: list[float] = []
+    with Pause(spawn, partial(on_thread, threading.current_thread())) as pause:
+        releaser = threading.Thread(
+            target=_release_once_published, args=(pause, marker, released), daemon=True,
+        )
+        releaser.start()
+        out = run_capped(command, **kwargs)
+        ended = time.monotonic()
+    releaser.join(70)
+    assert pause.paused.is_set() and not pause.expired, "the spawn was not held to the end"
+    assert marker.exists(), "the launcher never published"
+    return out, ended - released[0]
+
+
+@contextlib.contextmanager
+def _escaping(tmp_path: Path, launcher: str, escapee: str) -> Iterator[tuple[list[str], Path]]:
+    """The command running *launcher* with *escapee*, and the file it touches once that runs.
+
+    The escapee is told to end on leaving the block.
+    """
+    started, end = tmp_path / "escaped", tmp_path / "end"
+    try:
+        yield [sys.executable, "-I", "-S", "-c", launcher, str(started), escapee, str(end)], started
+    finally:
+        end.touch()
 
 
 @pytest.mark.parametrize(("give_up_in", "stopped"), [(-1.0, False), (60.0, True)])
@@ -568,22 +878,17 @@ def test_pipes_held_by_an_escaped_descendant_are_given_up(
 
     The command itself exits at once, so the deadline is what sets
     ``timed_out``; the reads end when the shared give-up deadline
-    passes, not when the holder (asleep for 60 s) exits.
+    passes, not when the holder (waiting a minute for its end) exits.
     """
-    pid_file = tmp_path / "holder.pid"
-    started = time.monotonic()
-    try:
-        with caplog.at_level(logging.WARNING, logger="kiss.core.processes"):
-            out = run_capped(
-                [sys.executable, "-I", "-S", "-c", _ESCAPED_HOLDER, str(pid_file)],
-                limit=1000,
-                timeout=0.5,
-                keep_stderr=65536,
-            )
-    finally:
-        _kill_pid_file(pid_file)
-    elapsed = time.monotonic() - started
-    assert 0.5 + PIPE_GIVE_UP_SECONDS <= elapsed < 0.5 + PIPE_GIVE_UP_SECONDS + 4.0
+    with (
+        _escaping(tmp_path, _ESCAPED_HOLDER, _HOLDS_UNTIL_THE_FILE) as (command, escaped),
+        caplog.at_level(logging.WARNING, logger="kiss.core.processes"),
+    ):
+        out, elapsed = _run_once_published(
+            command, escaped, limit=1000, timeout=_ESCAPE_TIMEOUT, keep_stderr=65536
+        )
+    floor = _ESCAPE_TIMEOUT + PIPE_GIVE_UP_SECONDS
+    assert floor <= elapsed < floor + 4.0
     assert out.stdout == b"hi\n"
     assert out.stderr == "err\n"
     assert out.timed_out is True
@@ -591,18 +896,17 @@ def test_pipes_held_by_an_escaped_descendant_are_given_up(
     assert sum("giving up" in r.getMessage() for r in caplog.records) >= 2
 
 
-# Writes to stderr, hands only stderr to a descendant in its own session,
+# Writes to stderr, hands only stderr to its escapee (see ``_ESCAPES``),
 # and exits at once: the command is done while a stray still holds stderr.
 _ESCAPED_STDERR_HOLDER = """
-import os, subprocess, sys
+import subprocess, sys
 sys.stderr.write("err\\n")
 sys.stderr.flush()
-child = subprocess.Popen(
-    [sys.executable, "-I", "-S", "-c", "import time; time.sleep(60)"],
+subprocess.Popen(
+    [sys.executable, "-I", "-S", "-c", *sys.argv[2:]],
     start_new_session=True, stdout=subprocess.DEVNULL,
 )
-with open(sys.argv[1], "w") as f:
-    f.write(str(child.pid))
+open(sys.argv[1], "w").close()
 """
 
 
@@ -618,31 +922,38 @@ def test_stderr_read_before_a_stray_holder_stalls_the_drain_is_kept(tmp_path: Pa
     at that point: left to its own deadline (the command's timeout plus
     the give-up), it would keep the pipe and the returned result for
     another 25 s and overwrite ``stderr`` with whatever the stray wrote
-    meanwhile.
+    meanwhile.  The drain is checked while the stray still holds the
+    pipe: its end would let the drain finish at EOF.
     """
-    pid_file = tmp_path / "stderr-holder.pid"
-    threads_before = set(threading.enumerate())
-    started = time.monotonic()
-    try:
-        out = run_capped(
-            [sys.executable, "-I", "-S", "-c", _ESCAPED_STDERR_HOLDER, str(pid_file)],
-            limit=1000,
-            timeout=30,
-            keep_stderr=65536,
-        )
-    finally:
-        _kill_pid_file(pid_file)
-    elapsed = time.monotonic() - started
+    with _escaping(tmp_path, _ESCAPED_STDERR_HOLDER, _WAITS_FOR_FILE) as (command, escaped):
+        started = time.monotonic()
+        out = run_capped(command, limit=1000, timeout=30, keep_stderr=65536)
+        elapsed = time.monotonic() - started
+        assert escaped.exists(), "the escapee never ran"
+        drains = _drains_of(out)
+        for drain in drains:
+            drain.join(5)  # told to stop: on its way out, not reading on to its deadline
+        assert not any(drain.is_alive() for drain in drains), "the drain outlived the call"
     assert elapsed < 30, "the finished command must not wait out the timeout"
     assert out.stderr == "err\n"
     assert out.returncode == 0
     assert out.timed_out is False
     assert out.truncated is False
-    for thread in threading.enumerate():
-        if isinstance(thread, threading.Timer):
-            thread.join(5)  # the cancelled watchdog is on its way out
-    stray = [t for t in threading.enumerate() if t not in threads_before and t.is_alive()]
-    assert stray == [], "the stderr drain thread outlived the call"
+
+
+def _drains_of(out: CappedOutput) -> list[threading.Thread]:
+    """The stderr drain threads still running for the ``run_capped`` call that returned *out*.
+
+    The drain is handed the call's own result (its second argument),
+    so a drain of another call running meanwhile is not counted.
+    ``Thread.run`` drops its target and arguments once it returns: a
+    thread still holding :func:`processes._drain_stderr` is inside it.
+    """
+    return [
+        thread for thread in threading.enumerate()
+        if getattr(thread, "_target", None) is processes._drain_stderr
+        and getattr(thread, "_args", (None, None))[1] is out  # dropped as the drain returns
+    ]
 
 
 @posix_only("a descendant in its own session survives the group kill")
@@ -651,18 +962,12 @@ def test_an_escaped_descendant_that_keeps_writing_cannot_extend_the_read(
 ) -> None:
     """The give-up deadline is absolute: a read past it returns nothing even
     though output is ready, so a chatty escapee cannot hold the caller."""
-    pid_file = tmp_path / "spewer.pid"
-    started = time.monotonic()
-    try:
-        out = run_capped(
-            [sys.executable, "-I", "-S", "-c", _ESCAPED_SPEWER, str(pid_file)],
-            limit=10_000_000,
-            timeout=0.5,
+    with _escaping(tmp_path, _ESCAPES, _SPEWS_UNTIL_THE_FILE) as (command, escaped):
+        out, elapsed = _run_once_published(
+            command, escaped, limit=10_000_000, timeout=_ESCAPE_TIMEOUT
         )
-    finally:
-        _kill_pid_file(pid_file)
-    elapsed = time.monotonic() - started
-    assert 0.5 + PIPE_GIVE_UP_SECONDS <= elapsed < 0.5 + PIPE_GIVE_UP_SECONDS + 4.0
+    floor = _ESCAPE_TIMEOUT + PIPE_GIVE_UP_SECONDS
+    assert floor <= elapsed < floor + 4.0
     assert out.timed_out is True
     assert out.stdout.startswith(b"x" * 100 + b"\n")
     assert len(out.stdout) < 10_000_000
@@ -710,13 +1015,10 @@ def test_a_child_starts_no_descendant_before_it_is_in_its_job(tmp_path: Path) ->
     """
     pid_file = tmp_path / "grandchild.pid"
     hook = _RunsBeforeItsJob(pid_file)
-    sys.setprofile(hook)
-    try:
+    with _profiled(hook):
         proc = popen_process_group(
             [sys.executable, "-I", "-S", "-c", _SPAWNS_AT_ONCE, _PID_SLEEPER, str(pid_file)]
         )
-    finally:
-        sys.setprofile(None)
     try:
         assert hook.ran is False, "the child ran before it was in its Job Object"
         grandchild = _wait_for_pid_file(pid_file)
@@ -727,11 +1029,10 @@ def test_a_child_starts_no_descendant_before_it_is_in_its_job(tmp_path: Path) ->
             time.sleep(0.05)
         assert not pid_alive(grandchild), "a descendant outlived the kill of its group"
     finally:
-        with contextlib.suppress(OSError, ValueError):
-            os.kill(int(pid_file.read_text()), SIGKILL)
-        with contextlib.suppress(OSError):
-            proc.kill()
-        proc.wait(timeout=10)
+        # A grandchild the job missed sleeps out its minute: its bare pid is never signalled.
+        if proc.returncode is None:
+            kill_process_tree(proc)
+            proc.wait(timeout=10)
 
 
 class _Spawner(threading.Thread):

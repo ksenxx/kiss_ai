@@ -32,10 +32,10 @@ import json
 import os
 import shlex
 import shutil
-import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 
@@ -51,6 +51,7 @@ from kiss.agents.sorcar.edit_guards import (
 from kiss.agents.sorcar.shell_scan import simple_commands
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.config import DEFAULT_CONFIG
+from kiss.core.processes import run_process_group
 from kiss.core.tool_verdict import ToolRedirect
 from kiss.tests.conftest import host_sed_is_gnu, posix_only
 
@@ -65,16 +66,23 @@ def tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> UsefulTools:
     return UsefulTools(work_dir=str(tmp_path))
 
 
+def _run(args: list[str], cwd: Path, env: dict[str, str] | None = None) -> CompletedProcess[str]:
+    """Run the oracle *args* in *cwd*, stdin closed and its process group bounded."""
+    return run_process_group(args, 60, env=env, cwd=str(cwd))
+
+
 def _bash(command: str, cwd: Path, **env: str) -> None:
     """Run *command* with bash in *cwd*."""
-    subprocess.run(["bash", "-c", command], cwd=cwd, check=True, env={**os.environ, **env})
+    run = _run(["bash", "-c", command], cwd, {**os.environ, **env})
+    assert run.returncode == 0, run.stderr
 
 
 def _sed(work: Path, content: str, *args: str) -> str:
     """Return the text of ``f.txt`` holding *content* after ``sed -i *args f.txt``."""
     target = work / "f.txt"
     target.write_text(content)
-    subprocess.run(["sed", "-i", *args, "f.txt"], cwd=work, check=True)
+    run = _run(["sed", "-i", *args, "f.txt"], work)
+    assert run.returncode == 0, run.stderr
     return target.read_text()
 
 
@@ -239,7 +247,7 @@ def test_sed_command_sed_refuses_is_not_converted(tools: UsefulTools, tmp_path: 
         "sed -i 's§a§b§' f.txt",
         "sed -i -z 's→a→b→g' f.txt",
     ):
-        run = subprocess.run(["bash", "-c", command], cwd=tmp_path, check=False)
+        run = _run(["bash", "-c", command], tmp_path)
         assert run.returncode == 1 and target.read_text() == "a\n", command
         assert mechanical_edit(command, str(tmp_path)) is None, command
         out = tools.Bash(command, "refused by sed")
@@ -348,8 +356,7 @@ def test_python_import_rebinding_a_name_is_not_converted(
         out = tools.Bash(f"python3 - <<'EOF'\n{program}EOF", "rebound")
         assert out.startswith("REFUSED: the python heredoc did NOT run") and "a.py" in out, program
         assert source.read_text() == "x = 1\n", program
-        run = subprocess.run(["bash", "-c", f"python3 - <<'EOF'\n{program}EOF"], cwd=tmp_path,
-                             check=False, capture_output=True)
+        run = _run(["bash", "-c", f"python3 - <<'EOF'\n{program}EOF"], tmp_path)
         assert run.returncode != 0 and source.read_text() != "y = 1\n", program
         assert python_edit(program) == ("a.py", [], False), program
         assert mechanical_edit(f"python3 - <<'EOF'\n{program}EOF", str(tmp_path)) is None, program
@@ -370,6 +377,8 @@ def test_python_import_rebinding_a_name_is_not_converted(
     program = "import json\n" + _READ + "s = s.replace('x', 'y')\n" + _WRITE
     command = f"python3 - <<'EOF'\n{program}EOF"
     broken = "raise RuntimeError('shadowed import')\n"
+    # PYTHONSAFEPATH would drop the directory a stdin program searches first (T210-20).
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(("lib", "lib.zip")))
     for module in ("json.py", "json/__init__.py", "json/__init__.so", "lib/json.py", "lib.zip"):
         (tmp_path / module).parent.mkdir(exist_ok=True)
@@ -381,8 +390,7 @@ def test_python_import_rebinding_a_name_is_not_converted(
         source.write_text("x = 1\n")
         out = tools.Bash(command, "shadowed")
         assert out.startswith("REFUSED: the python heredoc did NOT run"), module
-        run = subprocess.run(
-            ["bash", "-c", command], cwd=tmp_path, check=False, capture_output=True)
+        run = _run(["bash", "-c", command], tmp_path)
         assert run.returncode != 0 and source.read_text() == "x = 1\n", module
         (tmp_path / module).unlink()
     # What only shares the name is no module: python runs the program, and so it is applied.
@@ -415,8 +423,7 @@ def test_python_import_rebinding_a_name_is_not_converted(
         source.write_text("x = 1\n")
         out = tools.Bash(command, "shadowed")
         assert out.startswith("REFUSED: the python heredoc did NOT run"), pythonpath
-        run = subprocess.run(
-            ["bash", "-c", command], cwd=tmp_path, check=False, capture_output=True)
+        run = _run(["bash", "-c", command], tmp_path)
         assert run.returncode != 0 and source.read_text() == "x = 1\n", pythonpath
 
 
@@ -434,7 +441,7 @@ def test_a_rewrite_whose_program_bash_does_not_find_is_not_converted(
     monkeypatch.setenv("PATH", str(tmp_path))
     for command in ("python3" + body, "./python3" + body, "sed -i 's/x/y/' a.py"):
         assert not tools.Bash(command, "no such program").startswith("Applied as"), command
-        run = subprocess.run([bash, "-c", command], cwd=tmp_path, check=False, capture_output=True)
+        run = _run([bash, "-c", command], tmp_path)
         assert run.returncode == 127 and source.read_text() == "x = 1\n", command
     # Found on PATH or by its path, the program runs: the rewrite is made as its Edit.
     (tmp_path / "python3").symlink_to(sys.executable)
@@ -454,7 +461,7 @@ def test_a_rewrite_whose_program_bash_does_not_find_is_not_converted(
     monkeypatch.setenv("PATH", "bin")
     command = "cd sub && python3" + body
     assert not tools.Bash(command, "relative PATH").startswith("Applied as")
-    run = subprocess.run([bash, "-c", command], cwd=tmp_path, check=False, capture_output=True)
+    run = _run([bash, "-c", command], tmp_path)
     assert run.returncode == 127 and inner.read_text() == "x = 2\n"
 
 
@@ -545,7 +552,7 @@ def test_python_name_python_refuses_is_neither_converted_nor_raised(
         ]
     for program, path, result in cases:
         command = f"python3 - <<'EOF'\n{program}EOF"
-        run = subprocess.run(["bash", "-c", command], cwd=tmp_path, check=False)
+        run = _run(["bash", "-c", command], tmp_path)
         assert run.returncode == 1 and source.read_text() == "x = 1\n", program
         assert python_edit(program) == (path, [], False), program
         assert mechanical_edit(command, str(tmp_path)) is None, program
@@ -627,10 +634,7 @@ def test_python_default_encoding_converts_only_ascii_text(
         (accented, b"old\n", b""),  # the write fails, the file already truncated
     ):
         source.write_bytes(content)
-        run = subprocess.run(
-            ["bash", "-c", command], cwd=tmp_path, check=False, capture_output=True, text=True,
-            env={**os.environ, **ascii_locale},
-        )
+        run = _run(["bash", "-c", command], tmp_path, {**os.environ, **ascii_locale})
         assert run.returncode == 1 and "UnicodeError" in run.stderr.replace("Decode", "").replace(
             "Encode", ""), run.stderr
         assert source.read_bytes() == left
@@ -890,7 +894,7 @@ def test_a_target_that_can_only_name_a_directory_is_not_converted(
             f"cat >> {name} <<'EOF'\nb\nEOF",
             f"tee {name} <<'EOF'\nb\nEOF",
         ):
-            run = subprocess.run(["bash", "-c", command], cwd=tmp_path, check=False)
+            run = _run(["bash", "-c", command], tmp_path)
             assert run.returncode != 0 and target.read_text() == "a\n", command
             assert mechanical_edit(command, str(tmp_path)) is None, command
             assert heredoc_copy(command, str(tmp_path)) is None, command

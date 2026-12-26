@@ -34,11 +34,11 @@ import os
 import sys
 import time
 from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.sync_api import sync_playwright
 
 from kiss.core.locked import locked_call
 from kiss.server import signin
@@ -48,15 +48,9 @@ from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.server.test_signin_window import HOOK, NOT_LOGGED_IN, forget_status
-
-
-@pytest.fixture(scope="module")
-def browser():
-    """One shared headless Chromium for every test in this module."""
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
-        yield b
-        b.close()
+from kiss.tests.webapp.test_workspace_sections import (
+    browser,  # noqa: F401  (module fixture used by param name)
+)
 
 
 @pytest.fixture
@@ -98,9 +92,14 @@ def _open_window(browser, harness):
     """
     before = _sockets(harness)
     context = browser.new_context(ignore_https_errors=True)
-    page = context.new_page()
-    goto_retrying_network_change(page, harness.base_url + "/")
-    page.wait_for_selector("#signin-modal-buttons button", state="visible", timeout=30000)
+    try:
+        page = context.new_page()
+        goto_retrying_network_change(page, harness.base_url + "/")
+        page.wait_for_selector("#signin-modal-buttons button", state="visible", timeout=30000)
+    except BaseException:
+        # The caller never gets the context to close.
+        context.close()
+        raise
     return context, page, _sockets(harness) - before
 
 
@@ -162,9 +161,12 @@ class TestSigninWindowsOfOneDaemon:
         it, the hook of the second window's sign-in has read nothing,
         and the second window finishes its sign-in with its own paste,
         which closes the sign-in window in both."""
-        first_context, first, first_sockets = _open_window(browser, harness)
-        second_context, second, _ = _open_window(browser, harness)
-        try:
+        with ExitStack() as contexts:
+            # Each window is closed even when the next one fails to open.
+            first_context, first, first_sockets = _open_window(browser, harness)
+            contexts.callback(first_context.close)
+            second_context, second, _ = _open_window(browser, harness)
+            contexts.callback(second_context.close)
             _click_provider(first, "google")
             _lose_connection(first_context, harness, first_sockets)
             _click_provider(second, "apple")
@@ -183,6 +185,3 @@ class TestSigninWindowsOfOneDaemon:
             for page in (second, first):
                 page.wait_for_selector("#signin-modal", state="hidden", timeout=30000)
             assert pasted.read_text() == "the-second-windows-code\n"
-        finally:
-            first_context.close()
-            second_context.close()

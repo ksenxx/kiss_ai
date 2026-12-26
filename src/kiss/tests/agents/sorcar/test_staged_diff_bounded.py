@@ -19,12 +19,11 @@ uses a real ``diff.external`` helper that hangs.
 
 from __future__ import annotations
 
-import contextlib
+import errno
 import logging
 import os
 import re
-import signal
-import subprocess
+import shlex
 import sys
 import threading
 import time
@@ -39,33 +38,33 @@ from kiss.agents.sorcar.git_worktree import (
     _git_stdout_head,
 )
 from kiss.agents.sorcar.sorcar_agent import auto_commit_changes
-from kiss.core.processes import IS_WINDOWS, PIPE_GIVE_UP_SECONDS
+from kiss.core.processes import IS_WINDOWS, PIPE_GIVE_UP_SECONDS, run_process_group
+from kiss.tests.agents.sorcar.conftest import make_repo
+
+# The git watchdog of the hang tests: seconds of margin for a busy machine
+# to fork git and its helper and let the helper print before it is due.
+_WATCHDOG_SECONDS = 3.0
 
 
 def _git(cwd: Path, *args: str) -> str:
-    """Run git in *cwd* and return its stdout, byte for byte.
+    """Run git in *cwd* (bounded at 60 s) and return its stdout, byte for byte.
 
     Decoded from bytes rather than read in text mode: the product
     returns git's output verbatim, and on Windows the files written
     here contain ``\\r\\n`` (text-mode writes), so a reference read
     with universal newlines would drop the ``\\r`` the patch contains.
+    The environment is the product's own, so the reference patch is
+    formatted by the same git config as the one under test.
     """
-    return subprocess.run(
-        ["git", *args], cwd=str(cwd), capture_output=True, check=True,
-    ).stdout.decode("utf-8")
+    result = run_process_group(["git", *args], 60, cwd=str(cwd), text=False)
+    result.check_returncode()
+    return result.stdout.decode("utf-8")
 
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """A repository with one commit."""
-    _git(tmp_path, "init", "-q", "-b", "main")
-    _git(tmp_path, "config", "user.email", "test@example.com")
-    _git(tmp_path, "config", "user.name", "Test User")
-    _git(tmp_path, "config", "commit.gpgsign", "false")
-    (tmp_path / "README.md").write_text("hello\n", encoding="utf-8")
-    _git(tmp_path, "add", "README.md")
-    _git(tmp_path, "commit", "-q", "-m", "initial")
-    return tmp_path
+    return make_repo(tmp_path, {"README.md": "hello\n"})
 
 
 def _stage_big_file(repo: Path, name: str, lines: int) -> None:
@@ -148,41 +147,47 @@ def test_stdout_head_watchdog_kills_a_hung_git_and_reports_truncation(
     )
     hang.chmod(0o755)
     # git hands diff.external to its POSIX shell (Git bash on Windows), where
-    # a native ``C:\...`` path loses its backslashes: use forward slashes.
-    external = f"diff.external={hang.as_posix()}"
+    # a native ``C:\...`` path loses its backslashes (use forward slashes)
+    # and a space splits the path into words (quote it).
+    external = f"diff.external={shlex.quote(hang.as_posix())}"
     # Run the helper once before timing: macOS assesses a freshly written
-    # executable on its first exec (0.1-0.7 s measured), which with the
-    # 0.5 s watchdog below used to kill git before the helper had printed
-    # anything, so the test saw "" instead of the partial output.
-    subprocess.run(
-        ["git", "-c", external, "diff", "--cached"],
-        cwd=str(repo), check=True, capture_output=True,
-        env={**os.environ, "HANG_WARM_UP": "1"},
-    )
-    monkeypatch.setattr(git_worktree, "_GIT_TIMEOUT_SECONDS", 0.5)
+    # executable on its first exec (0.1-0.7 s measured).  The watchdog
+    # still leaves a busy machine seconds to fork git and its shell.
+    run_process_group(
+        ["git", "-c", external, "diff", "--cached"], 60,
+        env={**os.environ, "HANG_WARM_UP": "1"}, cwd=str(repo), text=False,
+    ).check_returncode()
+    monkeypatch.setattr(git_worktree, "_GIT_TIMEOUT_SECONDS", _WATCHDOG_SECONDS)
     started = time.monotonic()
     with caplog.at_level(logging.WARNING, logger="kiss.agents.sorcar.git_worktree"):
         text, truncated = _git_stdout_head(
             "-c", external, "diff", "--cached", cwd=repo, max_bytes=10_000,
         )
-    assert time.monotonic() - started < 10
+    elapsed = time.monotonic() - started
+    assert _WATCHDOG_SECONDS <= elapsed < _WATCHDOG_SECONDS + PIPE_GIVE_UP_SECONDS + 5
     assert truncated is True
-    assert text == "PARTIAL-LINE\nmore"
+    assert text == "PARTIAL-LINE\nmore"  # the helper printed, then hung
     # The message names the bound in force for the call, read when it ran.
-    assert any("timed out after 0.5s" in r.getMessage() for r in caplog.records), [
+    message = f"timed out after {_WATCHDOG_SECONDS}s"
+    assert any(message in r.getMessage() for r in caplog.records), [
         r.getMessage() for r in caplog.records
     ]
 
 
+# Writes until the release file appears or its own deadline passes, so it
+# never needs a signal by PID (a PID that may have been reused by then).
 _SPEWING_CHILD = """
 import os, sys, time
 os.setsid()
-with open(sys.argv[1], "w") as f:
-    f.write(str(os.getpid()))
-while True:
-    sys.stdout.write("x" * 100 + "\\n")
-    sys.stdout.flush()
-    time.sleep(0.2)
+release, deadline = sys.argv[1], time.monotonic() + float(sys.argv[2])
+try:
+    while not os.path.exists(release) and time.monotonic() < deadline:
+        sys.stdout.write("x" * 100 + "\\n")
+        sys.stdout.flush()
+        time.sleep(0.2)
+except BrokenPipeError:  # the reader gave up and closed the pipe
+    pass
+os._exit(0)
 """
 
 
@@ -209,20 +214,22 @@ def test_stdout_head_gives_up_on_an_escaped_child_that_keeps_writing(
     deadline is absolute, not reset by every chunk."""
     spew = tmp_path / "spew.py"
     spew.write_text(_SPEWING_CHILD, encoding="utf-8")
-    pid_file = tmp_path / "spew.pid"
-    alias = f'alias.spew=!"{sys.executable}" "{spew}" "{pid_file}"'
-    monkeypatch.setattr(git_worktree, "_GIT_TIMEOUT_SECONDS", 1.0)
+    release = tmp_path / "release"
+    limit = _WATCHDOG_SECONDS + PIPE_GIVE_UP_SECONDS + 3.0
+    argv = [sys.executable, str(spew), str(release), str(limit + 10)]
+    monkeypatch.setattr(git_worktree, "_GIT_TIMEOUT_SECONDS", _WATCHDOG_SECONDS)
     started = time.monotonic()
-    thread, results = _read_head_in_thread(("-c", alias, "spew"), repo, max_bytes=1_000_000)
-    limit = 1.0 + PIPE_GIVE_UP_SECONDS + 3.0
+    thread, results = _read_head_in_thread(
+        ("-c", f"alias.spew=!{shlex.join(argv)}", "spew"), repo, max_bytes=1_000_000,
+    )
     thread.join(limit)
+    elapsed = time.monotonic() - started
     try:
         assert not thread.is_alive(), f"still reading the pipe after {limit}s"
     finally:
-        with contextlib.suppress(OSError, ValueError):
-            os.kill(int(pid_file.read_text()), signal.SIGKILL)
-    elapsed = time.monotonic() - started
-    assert 1.0 + PIPE_GIVE_UP_SECONDS <= elapsed < limit
+        release.touch()  # the writer stops, which also ends a reader still on its pipe
+        thread.join(10)
+    assert _WATCHDOG_SECONDS + PIPE_GIVE_UP_SECONDS <= elapsed < limit
     text, truncated = results[0]
     assert truncated is True
     assert text.startswith("x" * 100)
@@ -231,12 +238,26 @@ def test_stdout_head_gives_up_on_an_escaped_child_that_keeps_writing(
 @pytest.mark.skipif(IS_WINDOWS, reason="POSIX descriptor limit")
 def test_stdout_head_reads_a_pipe_above_the_select_limit(repo: Path) -> None:
     """A daemon with more than ``FD_SETSIZE`` descriptors open still reads git's stdout."""
-    held = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+    reserve = 16  # descriptors git's spawn needs (pipes, exec-error pipe), freed again below
+    held: list[int] = []
+    spare: list[int] = []
     try:
-        assert max(held) >= 1024
+        try:
+            # Descriptors are handed out lowest first, so once the newest is past
+            # FD_SETSIZE (1024), every lower number is taken and the spares are above it.
+            while not held or held[-1] < 1024:
+                held.append(os.open(os.devnull, os.O_RDONLY))
+            while len(spare) < reserve:
+                spare.append(os.open(os.devnull, os.O_RDONLY))
+        except OSError as exc:
+            if exc.errno != errno.EMFILE:
+                raise
+            pytest.skip(f"the descriptor limit stops at {len(held) + len(spare)} more open files")
+        while spare:  # git's pipes now get numbers above 1024
+            os.close(spare.pop())
         text, truncated = _git_stdout_head("--version", cwd=repo, max_bytes=1000)
     finally:
-        for fd in held:
+        for fd in held + spare:
             os.close(fd)
     assert text.startswith("git version")
     assert truncated is False

@@ -59,12 +59,7 @@ from kiss.agents.sorcar.sorcar_agent import (
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_agent import KISSAgent
 from kiss.tests.agents.sorcar.test_tool_profiles import _bare_agent
-
-
-def _write(path: Path, text: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return path
+from kiss.tests.server.test_sea_simplification_proposals import _write
 
 
 @pytest.fixture

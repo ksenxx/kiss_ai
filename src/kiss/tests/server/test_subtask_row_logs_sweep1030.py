@@ -26,6 +26,7 @@ import textwrap
 import threading
 from typing import Any
 
+from kiss.tests.server.conftest import stop_task
 from kiss.tests.server.parallel_agent_harness import finish_response
 from kiss.tests.server.test_chat_viewer_fanout_sweep1030 import _rows_of, _RunHarness
 
@@ -78,9 +79,11 @@ class TestSubtaskOutcomeLogs(_RunHarness):
         chat_id = "chat-sweep1030-logs"
         with self.assertLogs("kiss.server.task_runner", level="INFO") as logs:
             self._finish(self._start(_TAB, chat_id, _PROMPT))
+        rows = _rows_of(chat_id)
+        self.assertEqual(len(set(rows)), 2, f"two subtasks must have run: {rows}")
         self.assertEqual(
             self._logged_rows(logs.output, "Agent returned"),
-            _rows_of(chat_id),
+            rows,
             "BUG: a subtask's outcome log names another subtask's row",
         )
 
@@ -90,7 +93,7 @@ class TestSubtaskOutcomeLogs(_RunHarness):
         with self.assertLogs("kiss.server.task_runner", level="INFO") as logs:
             worker = self._start(_TAB, chat_id, _PROMPT)
             self.assertTrue(self.parked.wait(60), "the second subtask never called the model")
-            self.server._stop_task(_TAB)
+            stop_task(self.server, _TAB)
             self._finish(worker)
         self.release.set()
         rows = _rows_of(chat_id)

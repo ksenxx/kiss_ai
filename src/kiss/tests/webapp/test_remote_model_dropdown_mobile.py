@@ -21,86 +21,54 @@ the production ``RemoteAccessServer`` + a real headless Chromium:
   name keeps its END visible and the ellipsis sits at the START.  The
   name is all the button shows: no icon stands before it.
 
-Both tests inject the model list the way production does — a
-``models`` message through ``window.postMessage`` (the WebSocket shim
-delivers daemon events exactly like that) — and click the real button.
+The rows under test are real custom models saved in the session's
+isolated ``$KISS_HOME`` (``save_custom_model``): the live server lists
+them in its own ``models`` reply, and every test picks and filters them
+through the real button, search field and rows.
 """
 
 from __future__ import annotations
 
-import asyncio
-import threading
+from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import sync_playwright
 
+from kiss.core.models.model_info import delete_custom_model, save_custom_model
 from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
 
-# The served page boots with #app hidden until the daemon connection
-# reveals it, and — with no daemon behind this harness — pops the
-# remote-password modal, which intercepts pointer events. Neither is
-# this layout test's business: reveal the app the way
-# setServerLoading(false) does and keep the auth modal out of the way.
-_REVEAL_APP_JS = """
-() => {
-  const overlay = document.getElementById('kiss-server-loading');
-  if (overlay) overlay.style.display = 'none';
-  const app = document.getElementById('app');
-  if (app) app.style.display = '';
-  const auth = document.getElementById('auth-modal');
-  if (auth) {
-    auth.style.display = 'none';
-    new MutationObserver(() => {
-      if (auth.style.display !== 'none') auth.style.display = 'none';
-    }).observe(auth, {attributes: true});
-  }
-}
-"""
-
+# Every test row's name starts with this prefix, which no catalog model
+# name contains: searching for it lists exactly the test rows among the
+# catalog's hundreds, and searching for ``_PREFIX + "claude"`` a known
+# subset of them.
+_PREFIX = "zq-"
+_LONG_SELECTED = _PREFIX + "claude-opus-4-5-20260114-thinking"
+_SHORT_DIGIT_ENDING = _PREFIX + "claude-fable-5"
 _MODEL_NAMES = [
-    "claude-ultra-long-model-name-with-many-qualifiers-20261199-128k",
-    "claude-fable-5",
-    "claude-opus-4-5-20260114",
-    "gpt-5.6-sol",
-    "gemini-3.5-pro-preview-super-long-name",
-    "grok-4.5-fast",
-    "deepseek-reasoner-v4",
-    "o5-mini-high",
-    "llama-4.5-maverick",
-    "mistral-large-3",
-    "qwen3-max-instruct",
-    "kimi-k3-thinking",
-    "claude-sonnet-4-8",
-    "gpt-5.6-codex-sol",
-    "nova-premier-2",
+    _PREFIX + "claude-ultra-long-model-name-with-many-qualifiers-20261199-128k",
+    _SHORT_DIGIT_ENDING,
+    _LONG_SELECTED,
+    _PREFIX + "gpt-5.6-sol",
+    _PREFIX + "gemini-3.5-pro-preview-super-long-name",
+    _PREFIX + "grok-4.5-fast",
+    _PREFIX + "deepseek-reasoner-v4",
+    _PREFIX + "o5-mini-high",
+    _PREFIX + "llama-4.5-maverick",
+    _PREFIX + "mistral-large-3",
 ]
 
-_LONG_SELECTED = "claude-opus-4-5-20260114-thinking"
-
-_INJECT_MODELS_JS = f"""
-() => {{
-  const names = {_MODEL_NAMES!r};
-  window.postMessage({{type: 'models', kissTestInjected: true,
-    models: names.map(n => ({{name: n, vendor: 'Anthropic', inp: 1,
-                              out: 5, uses: 0}})),
-    selected: {_LONG_SELECTED!r}}}, '*');
-}}
+# A press on a row selects its model in the button's label, which is
+# wrapped in two U+200E marks.
+_LABEL_IS_JS = """
+(name) => document.getElementById('model-name').textContent
+  .replace(/\\u200e/g, '') === name
 """
 
-# The live server answers the page's ``ready`` with its own ``models``
-# event built from this machine's real ~/.kiss/MODEL_INFO.json (hundreds
-# of rows). Under load that reply lands AFTER the injected list above
-# and replaces it. Both reach main.js as window ``message`` events, so a
-# capture-phase listener installed before main.js loads drops every
-# ``models`` event the test did not send itself.
-_DROP_DAEMON_MODELS_JS = """
-window.addEventListener('message', (e) => {
-  const d = e.data;
-  if (d && d.type === 'models' && !d.kissTestInjected) {
-    e.stopImmediatePropagation();
-  }
-}, true);
+_ROW_COUNT_IS_JS = """
+(n) => document.querySelectorAll('#model-list .model-item').length === n
 """
 
 _DROPDOWN_GEOMETRY_JS = """
@@ -212,80 +180,56 @@ _LABEL_GEOMETRY_JS = """
 """
 
 
-def _start_live_server(
-    tmp_path: Path,
-    ready: threading.Event,
-    done: threading.Event,
-    state: dict[str, object],
-) -> None:
-    """Run the production RemoteAccessServer until *done* is set.
+@pytest.fixture
+def custom_models() -> Iterator[None]:
+    """Save the test rows as real custom models of the isolated test
+    home (an unroutable endpoint: no test sends them a request) and
+    delete them afterwards.  Each row's delete is registered right after
+    its save succeeds, so a failed save midway still removes the rows
+    saved before it, a row the fixture did not create is never deleted,
+    and ExitStack runs every delete even when an earlier one fails."""
+    with ExitStack() as cleanups:
+        for name in _MODEL_NAMES:
+            assert save_custom_model(name, endpoint="http://127.0.0.1:9/v1") is None
+            cleanups.callback(_delete_custom_model_checked, name)
+        yield
 
-    Stores the bound ephemeral port in ``state['port']`` (or the
-    startup exception in ``state['error']``) and sets *ready*.
-    """
-    from kiss.server.web_server import RemoteAccessServer
-    from kiss.tests.local_ws import _generate_self_signed_cert
 
-    certfile = tmp_path / "cert.pem"
-    keyfile = tmp_path / "key.pem"
-    _generate_self_signed_cert(certfile, keyfile)
-    endpoint_file = tmp_path / "sorcar-local.json"
-
-    async def scenario() -> None:
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=0,
-            work_dir=str(tmp_path),
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=tmp_path / "remote-url.json",
-            local_endpoint_file=endpoint_file,
-        )
-        started = False
-        try:
-            await server.start_async()
-            started = True
-            assert server._ws_server is not None
-            state["port"] = next(
-                iter(server._ws_server.sockets)
-            ).getsockname()[1]
-            ready.set()
-            while not done.is_set():
-                await asyncio.sleep(0.02)
-        except BaseException as exc:  # pragma: no cover - defensive
-            state["error"] = exc
-            ready.set()
-        finally:
-            if started:
-                await server.stop_async()
-
-    asyncio.run(scenario())
+def _delete_custom_model_checked(name: str) -> None:
+    """Delete the custom model *name*, failing on an error reply."""
+    assert delete_custom_model(name) is None, name
 
 
 def _open_page(browser, port: int, width: int, height: int):
-    """Open the served webapp in a fresh page that ignores the daemon's
-    own ``models`` push, so only the test-injected list ever renders."""
+    """Open the served webapp in a fresh page of the given viewport."""
     page = browser.new_page(
         ignore_https_errors=True,
         viewport={"width": width, "height": height},
     )
-    page.add_init_script(_DROP_DAEMON_MODELS_JS)
     goto_retrying_network_change(
         page, f"https://127.0.0.1:{port}/", wait_until="domcontentloaded"
     )
     return page
 
 
-def _open_dropdown(page) -> None:
-    """Deliver the model list and open the dropdown via the real button."""
-    page.wait_for_selector("#model-btn", state="attached")
-    page.evaluate(_REVEAL_APP_JS)
-    page.wait_for_timeout(200)
-    page.evaluate(_INJECT_MODELS_JS)
-    page.wait_for_timeout(200)
-    page.click("#model-btn")
-    page.wait_for_selector("#model-dropdown.open", state="visible")
-    page.wait_for_timeout(100)
+def _search(page, query: str, rows: int) -> None:
+    """Open the dropdown via the real button if it is closed, type
+    *query* into its search field and wait until the list shows *rows*
+    model rows (the daemon's ``models`` reply may land after the open:
+    it re-renders the list under the same search)."""
+    if not page.is_visible("#model-dropdown.open"):
+        page.click("#model-btn")
+        page.wait_for_selector("#model-dropdown.open", state="visible")
+    page.fill("#model-search", query)
+    page.wait_for_function(_ROW_COUNT_IS_JS, arg=rows)
+
+
+def _pick(page, name: str) -> None:
+    """Select *name* through the real dropdown and wait for the button
+    to show it."""
+    _search(page, name, 1)
+    page.click("#model-list .model-item")
+    page.wait_for_function(_LABEL_IS_JS, arg=name)
 
 
 def _assert_on_screen(
@@ -306,59 +250,39 @@ def _assert_on_screen(
 
 
 @pytest.mark.timeout(180)
-def test_mobile_model_dropdown_fully_visible(tmp_path: Path) -> None:
+def test_mobile_model_dropdown_fully_visible(
+    tmp_path: Path, custom_models: None
+) -> None:
     """Served page + real Chromium at phone widths: the opened model
     dropdown sits fully inside the viewport (no clipping), including
     after a search-driven re-render, at 390px and at a cramped 320px;
-    its rows and search field, like the "..." menu's rows, are 36px
-    touch targets."""
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server,
-        args=(tmp_path, ready, done, state),
-        daemon=True,
-    )
-    thread.start()
+    its rows and search field, like the "..." menu's rows, are 40px
+    touch targets (``--menu-row-h`` of main.css under a finger)."""
     geos: dict[str, dict] = {}
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError(
-                "RemoteAccessServer startup failed"
-            ) from startup_error
-        port = state["port"]
-        assert isinstance(port, int)
-
+    claude_rows = sum("claude" in n for n in _MODEL_NAMES)
+    with live_remote_server(tmp_path) as port:
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--ignore-certificate-errors"])
             try:
                 for width, height in [(390, 844), (320, 700)]:
                     page = _open_page(browser, port, width, height)
-                    _open_dropdown(page)
+                    _search(page, _PREFIX, len(_MODEL_NAMES))
                     geos[f"{width}px"] = page.evaluate(_DROPDOWN_GEOMETRY_JS)
-                    # A search re-renders (and re-fits) the open list.
-                    page.fill("#model-search", "claude")
-                    page.wait_for_timeout(100)
+                    # A narrower search re-renders (and re-fits) the
+                    # open list.
+                    _search(page, _PREFIX + "claude", claude_rows)
                     geos[f"{width}px filtered"] = page.evaluate(
                         _DROPDOWN_GEOMETRY_JS
                     )
                     page.close()
             finally:
                 browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
 
-    claude_rows = sum("claude" in n for n in _MODEL_NAMES)
     for label in ("390px", "320px"):
         _assert_on_screen(geos[label], label, items=len(_MODEL_NAMES))
-        assert geos[label]["rowHeight"] >= 36, f"{label}: {geos[label]!r}"
-        assert geos[label]["searchHeight"] >= 36, f"{label}: {geos[label]!r}"
-        assert geos[label]["menuRowFloor"] == "36px", f"{label}: {geos[label]!r}"
+        assert geos[label]["rowHeight"] >= 40, f"{label}: {geos[label]!r}"
+        assert geos[label]["searchHeight"] >= 40, f"{label}: {geos[label]!r}"
+        assert geos[label]["menuRowFloor"] == "40px", f"{label}: {geos[label]!r}"
         _assert_on_screen(
             geos[f"{label} filtered"],
             f"{label} after search re-render",
@@ -367,63 +291,33 @@ def test_mobile_model_dropdown_fully_visible(tmp_path: Path) -> None:
 
 
 @pytest.mark.timeout(180)
-def test_model_button_label_truncates_from_start(tmp_path: Path) -> None:
+def test_model_button_label_truncates_from_start(
+    tmp_path: Path, custom_models: None
+) -> None:
     """A label too long for the capped mobile model button keeps the END
     of the model name visible and hides the START (leading ellipsis);
     a digit-ending name keeps left-to-right character order."""
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server,
-        args=(tmp_path, ready, done, state),
-        daemon=True,
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError(
-                "RemoteAccessServer startup failed"
-            ) from startup_error
-        port = state["port"]
-        assert isinstance(port, int)
-
+    with live_remote_server(tmp_path) as port:
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--ignore-certificate-errors"])
             try:
                 page = _open_page(browser, port, 390, 844)
-                page.wait_for_selector("#model-btn", state="attached")
-                page.evaluate(_REVEAL_APP_JS)
-                page.wait_for_timeout(200)
-                page.evaluate(_INJECT_MODELS_JS)
-                page.wait_for_timeout(200)
+                _pick(page, _LONG_SELECTED)
                 overflowing = page.evaluate(_LABEL_GEOMETRY_JS)
 
-                # Pick a short, digit-ending name through the real
-                # dropdown: no truncation, and — the bidi trap of the
-                # RTL-line trick — the characters must stay in
-                # left-to-right order ("claude-fable-5", never
-                # "5-claude-fable").
-                page.click("#model-btn")
-                page.wait_for_selector(
-                    "#model-dropdown.open", state="visible"
-                )
-                page.click(".model-item:has-text('claude-fable-5')")
-                page.wait_for_timeout(100)
+                # Pick a short, digit-ending name: no truncation, and —
+                # the bidi trap of the RTL-line trick — the characters
+                # must stay in left-to-right order ("zq-claude-fable-5",
+                # never "5-zq-claude-fable").
+                _pick(page, _SHORT_DIGIT_ENDING)
                 # At 390px the button caps at ~34px of text, so even this
                 # short name truncates there; widen the window until
                 # the button fits it whole for the character-order check.
                 page.set_viewport_size({"width": 800, "height": 844})
-                page.wait_for_timeout(100)
+                page.wait_for_function("() => window.innerWidth === 800")
                 digits = page.evaluate(_LABEL_GEOMETRY_JS)
             finally:
                 browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
 
     assert overflowing["text"] == _LONG_SELECTED
     assert overflowing["scrollWidth"] > overflowing["clientWidth"], (
@@ -442,63 +336,42 @@ def test_model_button_label_truncates_from_start(tmp_path: Path) -> None:
             f"the model name must be all the button shows: {shot!r}"
         )
 
-    assert digits["text"] == "claude-fable-5"
+    assert digits["text"] == _SHORT_DIGIT_ENDING
     assert digits["scrollWidth"] <= digits["clientWidth"] + 1, (
-        f"'claude-fable-5' must fit the button untruncated: {digits!r}"
+        f"{_SHORT_DIGIT_ENDING!r} must fit the button untruncated: {digits!r}"
     )
     assert digits["firstLeft"] < digits["lastLeft"], (
-        f"bidi reorder: the trailing digit of 'claude-fable-5' must "
+        f"bidi reorder: the trailing digit of {_SHORT_DIGIT_ENDING!r} must "
         f"render at the RIGHT end of the button: {digits!r}"
     )
 
 
 @pytest.mark.timeout(180)
 def test_mobile_model_list_never_scrolls_horizontally(
-    tmp_path: Path,
+    tmp_path: Path, custom_models: None
 ) -> None:
     """At phone widths the open model list is never horizontally
     scrollable: rows shrink long names (start-ellipsis) instead of
     widening the scroller, and the price stays inside the dropdown; on
     the fill of the keyboard-selected row the price takes the icon text
     step, stronger than the faint step of a row at rest."""
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server,
-        args=(tmp_path, ready, done, state),
-        daemon=True,
-    )
-    thread.start()
     geos: dict[str, dict] = {}
     prices: dict[str, dict] = {}
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError(
-                "RemoteAccessServer startup failed"
-            ) from startup_error
-        port = state["port"]
-        assert isinstance(port, int)
-
+    with live_remote_server(tmp_path) as port:
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--ignore-certificate-errors"])
             try:
                 for width, height in [(390, 844), (320, 700)]:
                     page = _open_page(browser, port, width, height)
-                    _open_dropdown(page)
+                    _search(page, _PREFIX, len(_MODEL_NAMES))
                     geos[f"{width}px"] = page.evaluate(_LIST_GEOMETRY_JS)
                     page.focus("#model-search")
                     page.keyboard.press("ArrowDown")
+                    page.wait_for_selector("#model-list .model-item.sel")
                     prices[f"{width}px"] = page.evaluate(_PRICE_COLOURS_JS)
                     page.close()
             finally:
                 browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
 
     for label, price in prices.items():
         assert price["selected"] == price["icon"] != price["rest"], (

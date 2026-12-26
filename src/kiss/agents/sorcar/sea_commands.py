@@ -5,7 +5,7 @@
 """Slash-command registry for Sorcar Extension Agents (SEAs), and their launcher.
 
 A SEA named ``xxx`` is a folder ``xxx/`` that contains the file
-``xxx_sea.py`` — which defines one subclass of
+``xxx_sea.py`` or its compiled Python module, which defines one subclass of
 :class:`kiss.agents.seas.base.base_sea.BaseSea` — plus whatever helper
 modules and data files the SEA needs.  Every such folder visible to
 the daemon is exposed as a chat command named after the folder:
@@ -93,12 +93,20 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from types import MethodDescriptorType, MethodType
+from typing import Any
 
+from kiss.agents.seas.base import PROMPT_ONLY_GUEST_REASON, ROUTER_GUEST_REASON
 from kiss.agents.seas.base.base_sea import BaseSea, ChannelSea
+from kiss.agents.sorcar.sea_files import (
+    SEA_SUFFIXES,
+    installed_sea,
+    is_sea_filename,
+    is_sea_path,
+)
 from kiss.agents.sorcar.sea_settings import (
     _MID_IMPORT,
     SEA_BASES,
@@ -117,18 +125,16 @@ from kiss.agents.sorcar.sea_settings import (
     safe_message,
     script_name,
 )
-from kiss.core import guard_proxy, guest, singularity
+from kiss.core import guard_proxy, guest, singularity, user_context
 from kiss.core.config import machine_home
 from kiss.core.llm_reply import LLMReply
 from kiss.core.locked import locked, locked_call
+from kiss.core.stop_signal import stop_requested
 from kiss.core.tool_interrupt import call_without_injection
 from kiss.core.tool_verdict import ALLOW, Verdict
-from kiss.core.user_config import load_config
 
 logger = logging.getLogger("kiss.sea_commands")
 
-# The filename suffix that identifies a SEA file.
-_SEA_SUFFIX = "_sea.py"
 BASE_FOLDER = "base"
 """The folder of ``base_sea.py`` (:class:`BaseSea` itself, no SEA): never a command."""
 
@@ -270,7 +276,7 @@ class _PickerImports(importlib.abc.MetaPathFinder):
         self, fullname: str, path: Any, target: Any = None
     ) -> importlib.machinery.ModuleSpec | None:
         """Give the spec the finders after this one find for *fullname* on *path*, noting
-        its ``.py`` file, or note that none of them finds the module.
+        its Python module file, or note that none of them finds the module.
 
         Raises:
             ImportError: The one a later finder refuses the name with.
@@ -298,7 +304,7 @@ class _PickerImports(importlib.abc.MetaPathFinder):
                 break
         if spec is None:
             imported[fullname] = None
-        elif spec.origin is not None and spec.origin.endswith(".py"):
+        elif spec.origin is not None and spec.origin.endswith(SEA_SUFFIXES):
             # What the verdict cache watches of a file (:func:`_reading`:
             # an ``access`` and a ``stat``), not :func:`parsed_sea`: a
             # load's first ``import`` of a library would otherwise
@@ -362,26 +368,20 @@ def _private_seas_dir() -> Path | None:
 
 
 def sea_script_in(sea_dir: Path) -> Path:
-    """Return the path of the SEA script that *sea_dir* must contain.
+    """Find the entry module of *sea_dir*, or return its expected source path.
 
-    Under the folder convention a SEA named ``xxx`` lives in a folder
-    ``xxx/`` together with its helper modules and data files, and its
-    entry script is ``xxx/xxx_sea.py``.
-
-    Args:
-        sea_dir: The SEA's folder; its name is the command name.
-
-    Returns:
-        ``sea_dir / "<folder name>_sea.py"`` (not checked for existence).
+    Prefer ``xxx/xxx_sea.py``, then a compatible native extension, then
+    ``xxx/xxx_sea.pyc`` (:func:`~kiss.agents.sorcar.sea_files.installed_sea`).
+    Never turn a stale ``__pycache__`` into a command.
     """
-    return sea_dir / f"{sea_dir.name}{_SEA_SUFFIX}"
+    return installed_sea(sea_dir / f"{sea_dir.name}_sea.py")
 
 
 def _scan_folder(folder: Path) -> dict[str, Path]:
     """Return ``{command_name: absolute_path}`` for every SEA in *folder*.
 
     A SEA is a sub-folder ``xxx/`` of *folder* that contains the script
-    ``xxx_sea.py`` (see :func:`sea_script_in`); the sub-folder's name is
+    ``xxx_sea.py`` or its compiled form (:func:`sea_script_in`); its name is
     the command name.  Loose ``*_sea.py`` files directly inside
     *folder* are NOT commands.  Silently skips folders that are
     missing, unreadable, or not a directory: a stale ``SEAS.md`` entry
@@ -435,28 +435,48 @@ BUILTIN_COMMANDS: dict[str, str] = {"cron": "kiss.agents.sorcar.cron_agent"}
 """
 
 
-_PROMPT_ONLY = "a system prompt and settings; the work is done by the guarded tools"
-_ROUTER = "a system prompt and a choice of models, which the daemon calls itself"
 _OWN_INSTRUCTIONS = "edits AGENTS.md of the caller's own store"
 
 GUEST_SEAS: dict[str, str] = {
     "sorcar": "the plain session: settings only",
-    "write": _PROMPT_ONLY,
-    "devtools": _PROMPT_ONLY,
-    "bestrouter": _ROUTER,
-    "brbestrouter": _ROUTER,
-    "orbestrouter": _ROUTER,
+    "write": PROMPT_ONLY_GUEST_REASON,
+    "devtools": PROMPT_ONLY_GUEST_REASON,
+    "bestrouter": ROUTER_GUEST_REASON,
+    "brbestrouter": ROUTER_GUEST_REASON,
+    "orbestrouter": ROUTER_GUEST_REASON,
     "sh": "its command runs through the Bash tool, in the guest's sandbox",
     "merge": "git through kiss.core.processes, in the guest's sandbox",
     "remember": _OWN_INSTRUCTIONS,
     "forget": _OWN_INSTRUCTIONS,
+    "recommendations": (
+        "its tools read the caller's own task rows, memory pages and store, and the apps "
+        "of GUEST_CONNECTORS in the guarded helper; they write the list and the click "
+        "record of that store, where an app that is read may renew the caller's sign-in"
+    ),
 }
 """The bundled SEAs of ``kiss.agents.seas`` a guest of the machine may run, each with the reason.
 
 A SEA is code that runs inside the daemon, under the owner's account:
 a guest runs one only when it reads no file, starts no program and
 opens no connection of its own, or does so through the tools and
-wrappers that check a guest (:mod:`kiss.core.guest`).  Every other
+wrappers that check a guest (:mod:`kiss.core.guest`).  One whose own
+tools read and write for a guest (``recommendations``) names every
+file by the caller's home (:func:`kiss.core.config.kiss_home`: the
+guest's store, which its tools change only while it is held open, and
+where it starts no thread that goes on writing after the run: a
+guest's run reads the memory pages without the search, whose index is
+written by one), takes from the
+history the caller's own rows
+(:func:`kiss.server.access.caller_rows_sql`) and leaves the connectors
+to the daemon's helper processes (the status probe and the message
+collector of :mod:`kiss.agents.third_party_agents`), which work in the
+guest's context, connect to public addresses only, and build and ask
+the connectors a guest may run and no other
+(:func:`caller_runs_connector`); one that is asked may renew the
+guest's own sign-in record in the guest's store, as in any task of
+the guest's.  That is what its tools read: the
+chat a run is typed in is sent with it as with every task, the earlier
+tasks of that chat the caller may read.  Every other
 bundled SEA does file, process or database work of its own (the paper
 and patent agents, ``coding``, the memory jobs), answers from a
 task named by its id (``ask``, ``task_update``: their tool reads what
@@ -487,46 +507,32 @@ port or speaks from a C library or a protocol the guard does not see
 """
 
 
-DEMO3P_RELAY_NAME = "demo3p"
-"""The relay name of the machine demo3p, whose address is ``https://demo3p.projectberkeley.ai``."""
+def caller_runs_connector(name: str) -> bool:
+    """Tell whether whoever is current may run the bundled connector *name*.
 
-DEMO3P_SEAS: dict[str, str] = {"cheaprouter": _ROUTER}
-"""The SEAs of the private package's ``seas`` folder that exist on demo3p alone, each with the
-reason a guest may run it there.
+    The owner runs every connector.  A guest of the machine
+    (:mod:`kiss.core.guest`) runs those of :data:`GUEST_CONNECTORS`:
+    the status probe and the message collector, which work for a guest
+    outside a task (helper processes of the daemon), build and ask no
+    other.
 
-On every other machine they are no command, no model-picker entry and no
-SEA a guest may run (:func:`is_demo3p`).
-"""
-
-
-def is_demo3p() -> bool:
-    """Return whether this machine is demo3p: its KISS relay name is :data:`DEMO3P_RELAY_NAME`.
-
-    The name is the one the relay tunnel asks for, ``KISS_RELAY_NAME``
-    first, else ``kiss_relay_name`` of ``$KISS_HOME/config.json``.  It is
-    the switch between the demo3p version (with :data:`DEMO3P_SEAS`) and
-    the version of every other machine.
+    Args:
+        name: The connector's folder name, e.g. ``"slack"``.
     """
-    name = os.environ.get("KISS_RELAY_NAME") or load_config().get("kiss_relay_name")
-    return name == DEMO3P_RELAY_NAME
+    return not guest.active() or name in GUEST_CONNECTORS
 
 
 def _private_seas(private: bool) -> dict[str, Path]:
     """Return ``{command_name: script_path}`` for the private package's ``seas`` folder, with
-    *private* where it is installed, without :data:`DEMO3P_SEAS` off demo3p."""
+    *private* where it is installed."""
     folder = _private_seas_dir() if private else None
-    found = {} if folder is None else _scan_folder(folder)
-    if is_demo3p():
-        return found
-    return {name: path for name, path in found.items() if name not in DEMO3P_SEAS}
+    return {} if folder is None else _scan_folder(folder)
 
 
 def _private_guest_seas() -> dict[str, str]:
-    """Return the private package's own :data:`GUEST_SEAS`, with :data:`DEMO3P_SEAS` on
-    demo3p; empty in a release."""
+    """Return the private package's own :data:`GUEST_SEAS`; empty in a release."""
     package = singularity.module("seas")
-    guests: dict[str, str] = {} if package is None else package.GUEST_SEAS
-    return guests | DEMO3P_SEAS if package is not None and is_demo3p() else guests
+    return {} if package is None else package.GUEST_SEAS
 
 
 @singularity.takes_over("multiuser.user_cron")
@@ -949,10 +955,10 @@ def load_sea(sea_path: Path) -> BaseSea:
     """Execute the SEA file at *sea_path* and return an instance of the SEA class it defines.
 
     The file is executed with
-    :func:`kiss.agents.sorcar.sea_settings.execute_python_file` (so
-    every call observes its current contents); the SEA class is the
+    :func:`kiss.agents.sorcar.sea_settings.execute_python_file`; the SEA class is the
     one subclass of :class:`BaseSea` the file itself defines (an
-    imported base class does not count).  The instance's ``path`` is
+    imported base class does not count). A native extension keeps the
+    classes it imported until the process restarts. The instance's ``path`` is
     *sea_path*; for a guest of the machine it is the script of the
     package that *sea_path* led to when it was checked
     (:func:`guest_sea_refusal`), and that script is what runs: the name
@@ -969,7 +975,7 @@ def load_sea(sea_path: Path) -> BaseSea:
     and whatever it names or holds since.
 
     Args:
-        sea_path: Absolute path of the SEA ``.py`` file.
+        sea_path: Absolute path of the source or compiled SEA module.
 
     Raises:
         SeaError: When the file cannot be read, compiled or
@@ -992,8 +998,16 @@ def load_sea(sea_path: Path) -> BaseSea:
         return _loaded(sea_path)
 
 
+_bundled: dict[str, tuple[type[BaseSea], Path, tuple[str, str]]] = {}
+"""The class, the script and its stamp (``_LOADED_STAMP``) of each bundled SEA, by its name, as
+:func:`load_bundled_sea` first loaded it."""
+
+_bundled_lock = threading.RLock()
+"""Held while a bundled SEA is looked up and, the first time, loaded: its script runs once."""
+
+
 def load_bundled_sea(name: str) -> BaseSea:
-    """Load the SEA *name* that the package ships, for a run the daemon itself starts.
+    """Return the SEA *name* that the package ships, for a run the daemon itself starts.
 
     :func:`load_sea` runs what a caller named, so it refuses a guest
     every script but the listed ones.  Here the daemon chose the
@@ -1002,17 +1016,40 @@ def load_bundled_sea(name: str) -> BaseSea:
     estimate of a task is made by the ``eta`` SEA, for a guest's task
     as for the owner's): nothing a guest names is loaded.
 
+    The script is executed once in the life of the process, by the
+    first call for *name* that loads it (a call that arrives meanwhile
+    waits for it); that call and every later
+    one return a new instance of the class it defined.  A run
+    the daemon starts is the daemon's own code, and the daemon is one
+    build: an install that replaces the package while a task is in
+    flight leaves the daemon on the modules it imported, for as long
+    as tasks keep it busy (:mod:`kiss.server.deferred_restart`), and
+    the script of the next build, read anew, would call into those
+    for what only the next build's modules have.  The script a caller
+    names is still read as it is now (:func:`load_sea`).
+
     Args:
         name: The folder of a bundled SEA (``eta``).
 
     Raises:
         SeaError: As :func:`load_sea`; also when the package's SEA folder is not on disk.
     """
-    folder = _seas_dir()
-    if folder is None:
-        raise SeaError(f"the bundled SEA {name!r} is not on disk")
     with guard_proxy.guarded_for_guest():
-        return _loaded(sea_script_in(folder / name))
+        return _instance(*_bundled_class(name))
+
+
+@locked(_bundled_lock)
+def _bundled_class(name: str) -> tuple[type[BaseSea], Path, tuple[str, str]]:
+    """Return the class, script and stamp of the bundled SEA *name*, loaded on the first call."""
+    loaded = _bundled.get(name)
+    if loaded is None:
+        folder = _seas_dir()
+        if folder is None:
+            raise SeaError(f"the bundled SEA {name!r} is not on disk")
+        script = sea_script_in(folder / name)
+        first = _loaded(script)
+        loaded = _bundled[name] = (type(first), script, vars(first)[_LOADED_STAMP])
+    return loaded
 
 
 def _loaded(sea_path: Path) -> BaseSea:
@@ -1030,16 +1067,21 @@ def _loaded(sea_path: Path) -> BaseSea:
             f"SEA {str(sea_path)!r} must define exactly one subclass of BaseSea "
             f"(kiss.agents.seas.base.base_sea); found {names}"
         )
+    return _instance(classes[0], sea_path, namespace[SOURCE])
+
+
+def _instance(cls: type[BaseSea], sea_path: Path, script: tuple[str, str]) -> BaseSea:
+    """Return a new instance of *cls*, the SEA class that *script* defined, run from *sea_path*."""
     try:
-        sea = classes[0]()
+        sea = cls()
     except BaseException as exc:  # noqa: BLE001 — untrusted script code may raise anything
         if is_stop(exc):
             raise
         raise SeaError(
-            f"SEA {str(sea_path)!r}: {classes[0].__name__}() raised: {safe_message(exc)}"
+            f"SEA {str(sea_path)!r}: {cls.__name__}() raised: {safe_message(exc)}"
         ) from exc
     sea.path = sea_path
-    vars(sea)[_LOADED_STAMP] = namespace[SOURCE]
+    vars(sea)[_LOADED_STAMP] = script
     return sea
 
 
@@ -1048,7 +1090,7 @@ def sea_class(spec: str, relative_to: str | Path = "") -> type[BaseSea]:
 
     ``class MySea(sea_class("bestrouter")): ...`` extends the registered
     command ``bestrouter`` whatever folder it lives in; a *spec* with a
-    ``.py`` suffix or a path separator is a file (relative to
+    Python module suffix or a path separator is a file (relative to
     *relative_to*, else the current directory).  A bundled SEA can
     instead be imported (``from kiss.agents.seas.bestrouter.bestrouter_sea
     import BestrouterSea``).
@@ -1060,15 +1102,17 @@ def sea_class(spec: str, relative_to: str | Path = "") -> type[BaseSea]:
 
     Raises:
         SeaError: When *spec* is no registered command or existing
-            ``.py`` file, or the file is broken (:func:`load_sea`).
+            Python module, or the file is broken (:func:`load_sea`).
     """
-    if spec.endswith(".py") or "/" in spec or "\\" in spec:
+    if is_sea_path(spec):
         path = Path(expand_user(spec))
         if not path.is_absolute() and relative_to:
             path = Path(relative_to) / path
         _note_picker_base(path)
-        if path.suffix != ".py" or not path.is_file():
-            raise SeaError(f"sea_class({spec!r}): not an existing Python (.py) file")
+        if not is_sea_filename(path) or not path.is_file():
+            raise SeaError(
+                f"sea_class({spec!r}): not an existing Python (.py) file or compiled module"
+            )
     else:
         found = get_command(spec)
         _note_picker_base(spec, found)
@@ -1122,7 +1166,7 @@ def sea_layers(
     """Load the SEA at *sea_path*, under the model-picker SEA *base* when there is one.
 
     Args:
-        sea_path: Absolute path of the SEA ``.py`` file.
+        sea_path: Absolute path of the source or compiled SEA module.
         base: Path of a SEA whose methods apply before *sea_path*'s
             (the model-picker SEA of the tab a run was submitted from),
             or ``None``.
@@ -1211,18 +1255,22 @@ def _file_of(obj: Any) -> Path | None:
 def _bound(sea: BaseSea, cls: type, name: str) -> Callable[..., Any]:
     """Return the method *name* of *cls* bound to *sea*; a non-function attribute is an error.
 
-    A plain Python function only: a class, a ``staticmethod``, a
-    builtin (``tools = len``) or a ``functools.partial`` is callable
-    but binds no instance or carries no ``__name__``, which the
-    diagnostics (:func:`_label`) need.
+    A native method can be a C descriptor owned by the class or a
+    function-like descriptor (e.g. Cython). Bind them as Python methods
+    so hooks have both ``__self__`` and ``__func__``. A callable alone
+    (``staticmethod``, ``len``, a class) is still not an instance method.
     """
     attr = vars(cls)[name]
-    if not inspect.isfunction(attr):
-        raise SeaError(
-            f"{name} of SEA {str(sea.path)!r} must be a method, "
-            f"got {type(attr).__name__}"
-        )
-    return cast(Callable[..., Any], attr.__get__(sea, cls))
+    if (
+        inspect.isfunction(attr)
+        or isinstance(attr, MethodDescriptorType) and attr.__objclass__ is cls
+        or (inspect.ismethoddescriptor(attr) and callable(attr)
+            and hasattr(attr, "__code__") and hasattr(attr, "__name__"))
+    ):
+        return MethodType(attr, sea)
+    raise SeaError(
+        f"{name} of SEA {str(sea.path)!r} must be a method, got {type(attr).__name__}"
+    )
 
 
 def _method(sea: BaseSea, name: str) -> Callable[..., Any]:
@@ -1257,7 +1305,11 @@ def _call(method: Callable[..., Any], *args: Any, log: bool = True) -> Any:
     so nothing (the model picker's verdict cache included) records it
     as broken.  The failure is logged with its traceback unless *log* is
     ``False`` (a probe whose failure is an ordinary outcome,
-    :func:`own_settings` and :func:`inherited_settings`).
+    :func:`own_settings` and :func:`inherited_settings`).  Of a SEA that
+    runs for a guest of the machine the log gets the method and the kind
+    of the error alone (:func:`kiss.core.user_context.log_failure`): the
+    text of an error and its traceback can quote what the method read of
+    the guest's, and the log is the machine's.
     """
     try:
         return method(*args)
@@ -1265,7 +1317,7 @@ def _call(method: Callable[..., Any], *args: Any, log: bool = True) -> Any:
         if is_stop(exc):
             raise
         if log:
-            logger.warning("%s raised", _label(method), exc_info=True)
+            user_context.log_failure(logger, "%s raised", _label(method))
         raise SeaError(f"{_label(method)} raised: {safe_message(exc)}") from exc
 
 
@@ -1433,6 +1485,27 @@ def _run_tools(
     return _fold_tools(methods, tools)
 
 
+def _optional_hooks(sea: BaseSea, cls: type) -> tuple[str, ...]:
+    """Return the ``optional_hooks`` *cls* itself declares; anything but names is an error.
+
+    A tuple (or list) of plain strings.  Anything else, such as a
+    typo'd ``optional_hooks = None``, raises :exc:`SeaError` naming the
+    SEA instead of a bare ``TypeError`` from the membership test of
+    :func:`_optional`.
+    """
+    declared = vars(cls).get("optional_hooks", ())
+    if type(declared) in (tuple, list):
+        bad = [name for name in declared if type(name) is not str]
+    else:
+        bad = [declared]
+    if bad:
+        raise SeaError(
+            f"optional_hooks of SEA {str(sea.path)!r} must be a tuple of hook names, "
+            f"got {type(bad[0]).__name__}"
+        )
+    return tuple(declared)
+
+
 def _optional(method: Callable[..., Any], hook: str) -> bool:
     """Whether every class that defines *method* as its *hook* calls *hook* optional.
 
@@ -1443,13 +1516,9 @@ def _optional(method: Callable[..., Any], hook: str) -> bool:
     hook is optional only when both say so: a guard is never passed
     over because another class reuses its function.
     """
-    function = method.__func__  # type: ignore[attr-defined]
-    owners = [
-        cls
-        for cls in type(method.__self__).__mro__  # type: ignore[attr-defined]
-        if vars(cls).get(hook) is function
-    ]
-    return bool(owners) and all(hook in vars(cls).get("optional_hooks", ()) for cls in owners)
+    sea, function = method.__self__, method.__func__  # type: ignore[attr-defined]
+    owners = [cls for cls in type(sea).__mro__ if vars(cls).get(hook) is function]
+    return bool(owners) and all(hook in _optional_hooks(sea, cls) for cls in owners)
 
 
 def _hook[T](
@@ -1462,7 +1531,9 @@ def _hook[T](
     class that defines the hook says of it (``BaseSea.optional_hooks``):
 
     * A hook listed there adds to the run and guards nothing.  Its
-      failure is logged once with its traceback (:func:`_call`), the
+      failure is logged once with its traceback (for a guest of the
+      machine with the hook and the kind of the error alone, as
+      :func:`_call` logs), the
       hook is disabled for the rest of the run (:data:`_DISABLED_HOOKS`:
       the instance is the run's) and ``None`` is returned: the caller
       goes on as if the SEA had no such hook.  Nothing reaches the
@@ -1488,8 +1559,9 @@ def _hook[T](
         if not optional:
             raise
         disabled.add((hook, function))
-        logger.warning(
-            "%s: an optional hook, disabled for the rest of the run", exc, exc_info=True
+        user_context.log_failure(
+            logger, "%s: an optional hook, disabled for the rest of the run",
+            exc if user_context.current() is None else f"{_label(method)} raised",
         )
         return None
 
@@ -1638,11 +1710,15 @@ def evaluate_sea(seas: list[BaseSea], task: str, task_id: str = "") -> SeaRun:
 
     Raises:
         SeaError: When a ``settings`` or ``prompt`` method raises
-            or returns a value of the wrong type, or a hook attribute is
-            not a method.
+            or returns a value of the wrong type, a hook attribute is
+            not a method, or an ``optional_hooks`` is not a tuple of
+            hook names.
     """
     # The chains are built once: a non-method attribute fails now, not at
     # the hook's first call, and the hooks run over the bound methods.
+    for sea in seas:  # a broken optional_hooks fails now too, not at the first hook call
+        for cls in type(sea).__mro__:
+            _optional_hooks(sea, cls)
     chains = {
         name: _chain(seas, name)
         for name in (
@@ -1950,12 +2026,14 @@ def _registers_as_model(
     script imports the ordinary way is re-executed once it changed
     (:func:`~kiss.agents.sorcar.sea_settings.refresh_imported_module`),
     with every class deriving from it (:func:`_refresh_bases`), so the
-    stamp describes the class the script derives from.  Only a script
-    whose source mentions ``register_as_model`` or derives its class
-    from something other than the plain bases (so it may inherit the
-    registration) is imported: importing every registered SEA (channel
-    agents with heavy dependencies among them) on each picker refresh
-    would be slow for nothing.  A script that cannot be read, fails to
+    stamp describes the class the script derives from. Skip a source
+    file if it neither mentions ``register_as_model`` nor derives from
+    a custom base that could supply the method; bytecode installed with
+    what its source declared
+    (:func:`~kiss.agents.sorcar.sea_settings.write_declarations`) is
+    decided the same way. Any other binary has no such source
+    information, so the picker asks the loaded class directly.
+    A script that cannot be read, fails to
     import or whose method raises is logged and treated as not
     registered, so one broken SEA cannot break the model picker.  A
     load that missed a name of a module because the module, or its
@@ -1989,7 +2067,11 @@ def _registers_as_model(
         return cached[1]
     verdict = False
     stamps: dict[_Watched, _Reading] = {sea_path: parsed.stamp}
-    if parsed.mentions_register_as_model or parsed.bases.difference(SEA_BASES):
+    if (
+        (sea_path.suffix != ".py" and not parsed.bases)
+        or parsed.mentions_register_as_model
+        or parsed.bases.difference(SEA_BASES)
+    ):
         outer = getattr(_picker_load, "bases", None), getattr(_picker_load, "imported", None)
         asked: dict[_Watched, _Reading] = {}
         imported: dict[_Watched, _Reading] = {}
@@ -2329,7 +2411,10 @@ def _listed_as_model(sea_path: Path, until: float = float("inf")) -> bool:
     that replacement rather than returning the old check's default
     verdict, each replacement until its own deadline; a caller with a
     deadline of its own (*until*, a task asking about its model) waits
-    for none of them past it. A listing made by the script itself, from the code its
+    for none of them past it, and a caller whose stop event is set (a
+    chat's cancel or time limit) waits no longer: ``KeyboardInterrupt``
+    is raised (:func:`~kiss.agents.sorcar.sea_settings.is_stop`) and
+    the check goes on for the others. A listing made by the script itself, from the code its
     check runs, does not wait for that check;
     a process out of threads lists nothing it has not decided yet.
     A script that whoever is current may not run is not listed for
@@ -2360,6 +2445,8 @@ def _listed_as_model(sea_path: Path, until: float = float("inf")) -> bool:
             continue
         left = min(check.deadline, until) - time.monotonic()
         if check.is_alive() and left > 0:
+            if stop_requested():
+                raise KeyboardInterrupt
             check.join(min(0.2, left))
             continue
         # A replacement may have been installed between the link read and the deadline
@@ -2373,6 +2460,21 @@ def _listed_as_model(sea_path: Path, until: float = float("inf")) -> bool:
                     sea_path, MODEL_CHECK_TIMEOUT_SECONDS,
                 )
             return result
+
+
+def model_sea_revision(sea_path: Path) -> Hashable:
+    """Return the revision of the script at *sea_path*, as the model picker watches it.
+
+    It is what everything its picker verdict depends on reads now (the script, each base its
+    class derives from and each name it resolved, :func:`_registers_as_model`), so an edit of
+    any of them is another revision, a base's that the script does not name too; the
+    script's own :func:`~kiss.agents.sorcar.sea_settings.file_stamp` while no verdict is
+    cached.
+    """
+    cached = locked_call(_lock, _model_sea_cache.get, sea_path)
+    if cached is None:
+        return file_stamp(sea_path)
+    return frozenset((watched, _reading(watched)) for watched in cached[0])
 
 
 def model_seas(only: str | None = None) -> dict[str, Path]:
@@ -2968,15 +3070,27 @@ def start_registry_watcher(
         _watcher_thread, _watcher_stop = thread, stop
 
 
-def stop_registry_watcher(timeout: float = 5.0) -> None:
+def stop_registry_watcher(timeout: float = 5.0, unless_subscribed: bool = False) -> None:
     """Stop the background poller (used by the daemon on shutdown).
 
     Signals the watcher to exit and joins it within *timeout* seconds;
     a poller that outlives the timeout is left as a daemon thread
     (daemon threads die with the interpreter).  Idempotent.
+
+    Args:
+        timeout: Seconds to wait for the poller to end.
+        unless_subscribed: Leave the poller running while a callback is
+            subscribed: a daemon that has unsubscribed stops it for
+            itself, not for another daemon of the process.  The look
+            and the stop are one step under the registry's lock, so a
+            daemon that subscribes meanwhile is either seen here or
+            finds no poller and starts one
+            (:func:`start_registry_watcher`).
     """
     global _watcher_thread, _watcher_stop
     with _lock:
+        if unless_subscribed and _subscribers:
+            return
         thread, stop = _watcher_thread, _watcher_stop
         _watcher_thread = _watcher_stop = None
         if thread is None or stop is None:

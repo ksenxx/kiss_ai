@@ -55,12 +55,20 @@ holding it: a repeat of the run does not carry it again.  Nothing else
 is ever lowered or deleted, so running it twice changes nothing the
 second time.
 
+Every table carried over is in the history file, so either database may
+be one file or the two the web app splits it into (``history.db`` with
+its events in ``events.db``).  Only the deletions touch events: they are
+deleted where the new database keeps them (:func:`attach_events`).  The
+archive beside a database (``history.old.db``) is never opened: the web
+app carries out a deletion there when it next tidies its archive.
+
 Usage:
     python3 carry_over_tables.py OLD_DATABASE NEW_DATABASE
 
 The number of rows inserted and raised is printed.  An old database that
-cannot be opened is not an error -- that is exactly why it was replaced
--- and leaves the new one untouched.  It is stdlib-only and
+is no database, or a damaged one, is not an error -- that is exactly why
+it was replaced -- and leaves the new one untouched; one that cannot be
+opened or looked at is an error, for its counters are still in it.  It is stdlib-only and
 self-contained so that it can be piped straight into a remote
 ``python3`` over ssh.  ``sync_db.py`` runs :func:`spread_deletions`,
 :func:`end_follow_up_shares` and :func:`forget_deleted` of this file
@@ -73,6 +81,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -105,6 +114,8 @@ CARRIED_CHAT_COLUMNS = {
     "is_pinned": "0",
     "project_id": "''",
 }
+# The schema name the events file of a database split in two is attached under.
+EVENTS_SCHEMA = "evdb"
 # The deletion records, created in a new database from before they existed
 # (``persistence._init_tables`` declares them the same way).
 DELETED_DDL = (
@@ -777,7 +788,36 @@ def end_follow_up_shares(con: sqlite3.Connection, schema: str, gone: str) -> int
     ).rowcount
 
 
-def forget_deleted(con: sqlite3.Connection) -> None:
+def _held_nowhere(con: sqlite3.Connection, archive: str, column: str, value: str) -> str:
+    """Return the SQL condition that no history file has a task whose *column* is *value*.
+
+    Args:
+        con: Connection to the database, its history file as ``main``.
+        archive: The name on *con* of the history file of its archive,
+            ``""`` for none.  One whose task table lacks *column* (or
+            is not there yet) is not looked in.
+        column: ``id`` or ``chat_id``.
+        value: SQL of the task id or chat id looked for.
+
+    Returns:
+        The condition, to follow others: it begins with `` AND``.
+    """
+    histories = ["main"]
+    if archive and column in {name for name, _, _ in _columns(con, archive, "task_history")}:
+        histories.append(archive)
+    return "".join(
+        f' AND NOT EXISTS (SELECT 1 FROM {schema}."task_history" t'
+        f" WHERE t.{quote(column)} = {value})"
+        for schema in histories
+    )
+
+
+def forget_deleted(
+    con: sqlite3.Connection,
+    tasks: str = 'SELECT "id" FROM main."deleted_tasks"',
+    chats: str = 'SELECT "chat_id" FROM main."deleted_chats"',
+    archive: str = "",
+) -> None:
     """Drop the shares and the owner record of every task and chat a deletion removed.
 
     The web app deletes the shares of a task with the task, and the
@@ -786,12 +826,22 @@ def forget_deleted(con: sqlite3.Connection) -> None:
     task in ``deleted_tasks`` and a chat in ``deleted_chats`` once no
     row of it is left: a task the deletion spared (a reused id, a task
     still running) keeps its shares, and so does a chat that merely
-    lost a task or was started again after its deletion.  A database
-    from before the tables has nothing to drop.
+    lost a task or was started again after its deletion.  A row in the
+    database's archive is a row that is left: what is shared of a chat
+    its daemon moved there stays in the live history file, with the
+    record of whose the chat is.  A database from before the tables
+    has nothing to drop.
 
     Args:
         con: Connection whose ``main`` database holds the deletion
             records, the deletions already carried out.
+        tasks: SQL that selects the ids of the tasks that went; the
+            recorded deletions unless a sync names others (the copies
+            it gave up, ``sync_db._take_back``).
+        chats: SQL that selects the ids of the chats that went.
+        archive: The name on *con* of the history file of the
+            database's archive, where a sync attached it; ``""``
+            otherwise.
     """
     tables = {
         str(row[0])
@@ -800,9 +850,8 @@ def forget_deleted(con: sqlite3.Connection) -> None:
     if "shares" in tables:
         con.execute(
             'DELETE FROM main."shares" WHERE "kind" = \'task\''
-            ' AND "object_id" IN (SELECT "id" FROM main."deleted_tasks")'
-            ' AND NOT EXISTS (SELECT 1 FROM main."task_history" t'
-            ' WHERE t."id" = "shares"."object_id")'
+            f' AND "object_id" IN ({tasks})'
+            + _held_nowhere(con, archive, "id", '"shares"."object_id"')
         )
     if "chat_id" not in {name for name, _, _ in _columns(con, "main", "task_history")}:
         return
@@ -814,17 +863,89 @@ def forget_deleted(con: sqlite3.Connection) -> None:
     ):
         if table in tables:
             con.execute(
-                f'DELETE FROM main.{quote(table)} WHERE {quote(column)} IN'
-                f' (SELECT "chat_id" FROM main."deleted_chats"){of_a_chat}'
-                ' AND NOT EXISTS (SELECT 1 FROM main."task_history" t'
-                f' WHERE t."chat_id" = {quote(table)}.{quote(column)})'
+                f'DELETE FROM main.{quote(table)} WHERE {quote(column)} IN ({chats}){of_a_chat}'
+                + _held_nowhere(con, archive, "chat_id", f"{quote(table)}.{quote(column)}")
             )
+
+
+def events_file(history: str) -> str:
+    """Return the events file of the history file *history*, which need not exist.
+
+    Named as the web app names it (``kiss.agents.sorcar.db_files.events_db_path``):
+    ``events`` in place of a leading ``history`` (``history.db`` has
+    ``events.db``), ``.events`` after any other name (``sorcar.db.events``),
+    in the directory of the file itself when *history* is a symbolic link.
+    """
+    path = Path(os.path.realpath(history)) if os.path.islink(history) else Path(history)
+    if path.name.startswith("history"):
+        return str(path.with_name("events" + path.name[len("history") :]))
+    return str(path.with_name(path.name + ".events"))
+
+
+def _is_file(path: str) -> bool:
+    """Tell whether *path* is a regular file; a name that nothing has is none.
+
+    Raises:
+        sqlite3.OperationalError: Something has the name and it cannot be
+            looked at (a link that leads nowhere, a directory that may not
+            be entered), so that what it holds is not known.
+    """
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError as error:
+        if isinstance(error, (FileNotFoundError, NotADirectoryError)) and not os.path.islink(path):
+            return False
+        raise sqlite3.OperationalError(f"cannot read {path}: {error.strerror}") from error
+
+
+def attach_events(con: sqlite3.Connection, database: str) -> None:
+    """Attach the events file of the database *con* updates, when its events are in one.
+
+    Nothing is attached to a database in one file, which holds the
+    ``events`` table itself (an events file beside it belongs to another
+    database), and nothing where there is no events file: none is
+    created, and such a database has no events to delete.
+
+    Args:
+        con: Connection :func:`_open` made to the database, not in a
+            transaction.
+        database: Path of the database; ``~`` is expanded.
+
+    Raises:
+        sqlite3.Error: If the events file is there and is no database, or
+            cannot be looked at or opened; the message names it.
+    """
+    if _events_schema(con):
+        return
+    beside = events_file(os.path.expanduser(database))
+    if _is_file(beside):
+        uri = f"{Path(beside).absolute().as_uri()}?mode=rw"
+        try:
+            con.execute(f"ATTACH DATABASE ? AS {EVENTS_SCHEMA}", (uri,))
+        except sqlite3.Error as exc:
+            raise type(exc)(f"{beside}: {exc}") from exc
+
+
+def _events_schema(con: sqlite3.Connection) -> str:
+    """Return the schema of *con* that holds the ``events`` table of ``main``'s database.
+
+    ``main`` for a database in one file, the events file
+    :func:`attach_events` attached for one split in two, and nothing for
+    a database without events.
+    """
+    for _, schema, _ in con.execute("PRAGMA database_list").fetchall():
+        if schema in ("main", EVENTS_SCHEMA) and con.execute(
+            f"SELECT 1 FROM {schema}.sqlite_master WHERE type = 'table' AND name = 'events'"
+        ).fetchone():
+            return str(schema)
+    return ""
 
 
 def apply_deletions(con: sqlite3.Connection) -> int:
     """Carry out the deletions a database records on the rows it holds.
 
-    A task in ``deleted_tasks`` loses its events and its row unless the
+    A task in ``deleted_tasks`` loses its events (wherever the database
+    keeps them, :func:`attach_events`) and its row unless the
     row is younger than the deletion (a reused id is a new task), and
     so does every task the deletions take with them
     (:func:`spread_deletions`).  A chat that lost a task keeps its
@@ -840,7 +961,7 @@ def apply_deletions(con: sqlite3.Connection) -> int:
 
     Args:
         con: Connection to the new database, with its deletion records
-            carried over.
+            carried over and its events file attached if it has one.
 
     Returns:
         The number of task rows deleted.
@@ -881,8 +1002,9 @@ def apply_deletions(con: sqlite3.Connection) -> int:
                 f' WHERE "chat_id" IN (SELECT t."chat_id" {doomed}{listable})'
             )
     end_follow_up_shares(con, "main", f's."object_id" IN (SELECT t."id" {doomed})')
-    if "events" in tables:
-        con.execute(f'DELETE FROM main."events" WHERE "task_id" IN (SELECT t."id" {doomed})')
+    events = _events_schema(con)
+    if events:
+        con.execute(f'DELETE FROM {events}."events" WHERE "task_id" IN (SELECT t."id" {doomed})')
     deleted = con.execute(
         f'DELETE FROM main."task_history" WHERE "id" IN (SELECT t."id" {doomed})'
     ).rowcount
@@ -988,6 +1110,63 @@ def _open(database: str) -> sqlite3.Connection:
     return con
 
 
+def _lacks_its_wal(path: str) -> bool:
+    """Tell whether *path* is a WAL database with no ``-wal`` file and no journal to roll back."""
+    path = os.path.realpath(path)  # SQLite keeps both beside the file a link leads to
+    try:
+        with open(path, "rb") as file:
+            header = file.read(20)
+    except OSError:
+        return False
+    return header[18:] == b"\x02\x02" and not (
+        os.path.lexists(path + "-wal") or os.path.lexists(path + "-journal")
+    )
+
+
+def _attach_read_only(con: sqlite3.Connection, path: str, schema: str) -> None:
+    """Attach the database file *path* to *con* as *schema*, read-only.
+
+    SQLite reads a WAL database through its ``-wal`` file, and reading one
+    read-only creates an empty one where there is none: the last program
+    to close the database deleted it.  The SQLite of the ``python3`` a Mac
+    comes with does not, and cannot attach such a database ("unable to open
+    database file"), which says nothing about the database.  There a
+    connection that may write reads once (:func:`_open`), which has SQLite
+    create the file, and is closed once the database is attached beside
+    it.  It runs nothing else and is not the last to close, so it folds no
+    ``-wal`` in and deletes none; and it is opened only where there is no
+    ``-wal`` whose rows it could move and no journal it could roll back.
+    Same helper as in ``db_fingerprint.py``, ``running_tasks.py``,
+    ``legacy_task_db.py`` and ``scripts/sync-task-db.sh``: each is piped
+    alone into a remote ``python3 -`` and can import none of the others.
+
+    Args:
+        con: The connection to attach the file to.
+        path: The database file.
+        schema: The name *con* is to know it by.
+
+    Raises:
+        sqlite3.DatabaseError: The file is no database, or a damaged one.
+        sqlite3.OperationalError: It cannot be opened or read now (it is
+            locked, say).
+    """
+    attach = f"ATTACH DATABASE ? AS {schema}"
+    uri = f"{Path(path).absolute().as_uri()}?mode=ro"
+    try:
+        con.execute(attach, (uri,))
+        return
+    except sqlite3.OperationalError:
+        if not _lacks_its_wal(path):
+            raise
+    # Only with a SQLite whose read-only connection creates no ``-wal`` (a Mac's own
+    # python3); test_db_helper_scripts.py runs this file under it.
+    creator = _open(path)  # pragma: no cover
+    try:  # pragma: no cover
+        con.execute(attach, (uri,))
+    finally:  # pragma: no cover
+        creator.close()
+
+
 def _remove_sidecars(database: str) -> None:
     """Have SQLite remove the ``-wal`` and ``-shm`` files a read left beside a database.
 
@@ -998,7 +1177,9 @@ def _remove_sidecars(database: str) -> None:
     here cannot know that: a connection still open goes on using the index
     it has mapped, the next process to open the database makes a new one,
     and the two no longer see each other's locks -- nor is a log that was
-    empty when it was measured still empty when it is unlinked.
+    empty when it was measured still empty when it is unlinked.  An SQLite
+    built to keep both files (the one of the ``python3`` a Mac comes with)
+    keeps them here too, the log empty.
 
     Args:
         database: Path of a database that had neither file before it was
@@ -1020,16 +1201,17 @@ def carry_over(old_database: str, new_database: str) -> tuple[int, int, int]:
         The total number of rows inserted (or given their title or star
         back) and raised, and the number of task rows the carried-over
         deletions removed.  ``(0, 0, 0)`` when there is no old database,
-        or none that can be opened -- which is usually why it was
-        replaced.
+        or a file that is no database or a damaged one -- which is
+        usually why it was replaced.
 
     Raises:
-        sqlite3.Error: If the old database opened but the carry-over then
-            failed.  Reporting that as success would leave the counters
-            only in a backup file nobody looks at.
+        sqlite3.Error: If the old database could not be looked at or
+            opened though it may be one (it is locked, say), or opened but
+            the carry-over then failed.  Reporting that as success would
+            leave the counters only in a backup file nobody looks at.
     """
     old_path = os.path.expanduser(old_database)
-    if not os.path.isfile(old_path):
+    if not _is_file(old_path):
         return 0, 0, 0
     # Reading a database that was left in WAL mode makes SQLite create the
     # shared-memory index and an empty write-ahead log beside it, even
@@ -1042,12 +1224,17 @@ def carry_over(old_database: str, new_database: str) -> tuple[int, int, int]:
     con = _open(new_database)
     inserted = raised = deleted = 0
     try:
+        attach_events(con, new_database)
         try:
-            old_uri = f"{Path(old_path).absolute().as_uri()}?mode=ro"
-            con.execute("ATTACH DATABASE ? AS old", (old_uri,))
+            _attach_read_only(con, old_path, "old")
         except sqlite3.Error as exc:
-            # Not a database, or not one this SQLite can read: that is why it
-            # was replaced, and there is nothing in it to carry over.
+            # "file is not a database" and "database disk image is malformed"
+            # are raised as DatabaseError itself: that is why it was replaced,
+            # and there is nothing in it to carry over.  What could not be
+            # opened or was locked is raised as a subclass of it and says
+            # nothing of what the file holds: its counters are still in it.
+            if type(exc) is not sqlite3.DatabaseError:
+                raise sqlite3.OperationalError(f"cannot read {old_database}: {exc}") from exc
             print(f"carry_over_tables: {old_database}: {exc}", file=sys.stderr)
             return 0, 0, 0
         try:
@@ -1103,6 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             con = _open(args[1])
             try:
+                attach_events(con, args[1])
                 with con:
                     for ddl in DELETED_DDL:
                         con.execute(ddl)

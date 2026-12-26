@@ -51,22 +51,21 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import random
 import shutil
-import sqlite3
 import tempfile
 import threading
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import yaml
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server import web_server
 from kiss.server.server import _safe_start_ms
@@ -75,28 +74,18 @@ from kiss.server.sorcar import run as sorcar_run
 from kiss.server.task_runner import coerce_budget_override
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import fake_daemon
-from kiss.tests.server.conftest import FORWARDED_VISITOR, find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    FORWARDED_VISITOR,
+    find_free_port,
+    make_capturing_server,
+    no_verify_ssl,
+    run_workers,
+    write_trajectory,
+)
+from kiss.tests.server.pause import Pause, noted
 from kiss.tests.server.test_bughunt_web_server import _ServerTestBase
 
 _PASSWORD = "findings3-auth-test-password"
-
-
-def _write_trajectory(job_dir: Path, name: str) -> None:
-    """Create a minimal trajectory YAML under ``<job_dir>/trajectories``."""
-    traj_dir = job_dir / "trajectories"
-    traj_dir.mkdir(parents=True, exist_ok=True)
-    data = {
-        "name": name,
-        "id": 1,
-        "run_start_timestamp": 100,
-        "run_end_timestamp": 200,
-        "model": "test-model",
-        "command": "secret command",
-        "step_count": 1,
-        "max_steps": 10,
-        "messages": [{"role": "user", "content": "secret"}],
-    }
-    (traj_dir / "trajectory_0.yaml").write_text(yaml.safe_dump(data))
 
 
 class TestJobTrajectoriesAuthorization(unittest.TestCase):
@@ -108,16 +97,10 @@ class TestJobTrajectoriesAuthorization(unittest.TestCase):
         self.addCleanup(shutil.rmtree, jobs_tmp, True)
         self._root = jobs_tmp / "jobs"
         self._root.mkdir(parents=True)
-        _write_trajectory(
-            self._root / "job_2024_01_01_00_00_00_1", "Legit Agent",
-        )
+        self._jobs_tmp = jobs_tmp
+        write_trajectory(self._root, "job_2024_01_01_00_00_00_1", "Legit Agent")
         # An unlisted, non-``job_*`` directory that the listing hides.
-        _write_trajectory(self._root / "private", "Private Agent")
-        # A ``job_*``-named symlink escaping the jobs tree entirely.
-        self._outside = Path(tempfile.mkdtemp(prefix="kiss_f3_outside_"))
-        self.addCleanup(shutil.rmtree, self._outside, True)
-        _write_trajectory(self._outside / "leak", "Outside Agent")
-        os.symlink(self._outside / "leak", self._root / "job_evil")
+        write_trajectory(self._root, "private", "Private Agent")
         self._orig_get_jobs_root = web_server.get_jobs_root
         web_server.get_jobs_root = lambda *a, **k: self._root
 
@@ -150,6 +133,12 @@ class TestJobTrajectoriesAuthorization(unittest.TestCase):
 
     def test_symlink_escaping_jobs_tree_is_blocked(self) -> None:
         """A ``job_*`` symlink pointing outside the tree must be a 404."""
+        outside = self._jobs_tmp / "outside"
+        write_trajectory(outside, "leak", "Outside Agent")
+        try:
+            os.symlink(outside / "leak", self._root / "job_evil")
+        except OSError as e:  # a platform that refuses directory symlinks
+            self.skipTest(f"cannot create a directory symlink: {e}")
         status, _ctype, body = ServerApi.job_trajectories(
             "/api/jobs/job_evil/trajectories"
         )
@@ -223,7 +212,7 @@ class TestCorruptTimestampOnTheWire(_ServerTestBase):
         task_id, chat_id = th._add_task("corrupt clock", chat_id="chat-inf")
         th._append_chat_event({"type": "text_delta", "text": "hello"}, task_id=task_id)
         th._save_task_result("done", task_id, success=True)
-        db = sqlite3.connect(str(th._DB_PATH))
+        db = db_files.connect(str(th._DB_PATH))
         db.execute(f"UPDATE {corrupt_table} SET timestamp = ?", (corrupt,))
         db.commit()
         db.close()
@@ -410,13 +399,18 @@ class TestAuthRateLimitRace(IsolatedAsyncioTestCase):
         re-checked after every credential read, before comparison.
         """
         max_fail = web_server._AUTH_FAIL_MAX
-        # Admit a socket BEFORE the lock engages and keep it waiting.
-        admitted = await connect(
-            f"wss://127.0.0.1:{self._port}/ws", ssl=no_verify_ssl(),
-            additional_headers=FORWARDED_VISITOR,
-        )
+        # Admit a socket BEFORE the lock engages and keep it waiting: the
+        # daemon has passed the pre-loop lockout check once it starts
+        # reading the socket's credential frame.
+        reading = threading.Event()
+        with Pause(ServerApi._recv_auth_frame.__code__, partial(noted, reading)):
+            admitted = await connect(
+                f"wss://127.0.0.1:{self._port}/ws", ssl=no_verify_ssl(),
+                additional_headers=FORWARDED_VISITOR,
+            )
+            arrived = await asyncio.to_thread(reading.wait, 10)
         try:
-            await asyncio.sleep(random.uniform(0.001, 0.05))
+            self.assertTrue(arrived, "the admitted socket never reached its credential read")
             # Peers now trip the per-IP lockout with wrong guesses.
             for _ in range(max_fail):
                 await self._first_reply_to_wrong_guess()
@@ -441,63 +435,55 @@ class TestConcurrentApiKeySave(unittest.TestCase):
     """S3-10: concurrent API-key saves must not lose an update.
 
     Each ``save_api_key`` read-modify-atomic-replaces the same
-    canonical key store.  The fix serializes those writes under the shared
-    ``_CommandsMixin._save_config_lock`` (as ``saveConfig`` now does).
-    This test drives many real threads through that same lock and
-    asserts every distinct key survives — the unserialized version drops
-    keys whose read/replace interleaves another writer's replace.
+    canonical key store; ``saveConfig`` serializes those writes under
+    ``_CommandsMixin._save_config_lock``.  Twenty real ``saveConfig``
+    commands, each carrying one distinct key, run at once and every key
+    must survive with its value — an unserialized command drops keys
+    whose read/replace interleaves another writer's replace.
     """
 
     def setUp(self) -> None:
         """Redirect ``$HOME`` to a temp dir and force a bash RC."""
         self._home = tempfile.mkdtemp(prefix="kiss_f3_home_")
         self.addCleanup(shutil.rmtree, self._home, True)
-        self._saved_home = os.environ.get("HOME")
-        self._saved_shell = os.environ.get("SHELL")
+        self._saved_environ = dict(os.environ)
+        self.addCleanup(self._restore_environ)
         os.environ["HOME"] = self._home
         os.environ["SHELL"] = "/bin/bash"
         (Path(self._home) / ".bashrc").write_text("# base rc\n")
 
-    def tearDown(self) -> None:
-        """Restore the environment."""
-        for name, saved in (
-            ("HOME", self._saved_home),
-            ("SHELL", self._saved_shell),
-        ):
-            if saved is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = saved
+    def _restore_environ(self) -> None:
+        """Put back every environment entry the saves (and setUp) changed."""
+        for name in set(os.environ) - set(self._saved_environ):
+            os.environ.pop(name, None)
+        for name, value in self._saved_environ.items():
+            if os.environ.get(name) != value:
+                os.environ[name] = value
 
-    def test_all_keys_persist_under_the_lock(self) -> None:
-        """Twenty threads saving distinct keys must all persist."""
+    def test_all_keys_persist_through_concurrent_save_commands(self) -> None:
+        """Twenty concurrent ``saveConfig`` commands must each persist their key."""
         from kiss.core import key_store
-        from kiss.core.user_config import api_keys_env_path, save_api_key
-        from kiss.server.commands import _CommandsMixin
+        from kiss.core.user_config import api_keys_env_path
 
+        server, events = make_capturing_server()
         key_names = [f"KISS_TEST_KEY_{i}" for i in range(20)]
-        barrier = threading.Barrier(len(key_names))
+        # Bounded: a worker that could not start breaks it for the others.
+        barrier = threading.Barrier(len(key_names), timeout=20)
 
-        def worker(name: str) -> None:
+        def save(name: str) -> None:
             barrier.wait()
-            with _CommandsMixin._save_config_lock:
-                save_api_key(name, f"val-{name}")
+            server._handle_command(
+                {"type": "saveConfig", "config": {}, "apiKeys": {name: f"val-{name}"}},
+            )
 
-        threads = [
-            threading.Thread(target=worker, args=(n,)) for n in key_names
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(20)
-            self.assertFalse(t.is_alive())
-
+        errors = run_workers([partial(save, n) for n in key_names], timeout=60)
+        self.assertEqual(errors, [])
+        self.assertEqual([e for e in events if e.get("type") == "error"], [])
         store_text = key_store.read(api_keys_env_path().parent)
         for name in key_names:
             self.assertIn(
-                f"export {name}=", store_text,
-                f"{name} was lost — concurrent RC writes were not "
-                f"serialized",
+                f"export {name}=val-{name}", store_text,
+                f"{name} was lost — concurrent key-store writes were not serialized",
             )
 
 

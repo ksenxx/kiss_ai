@@ -22,12 +22,18 @@ pair as :mod:`kiss.tests.server.test_remote_tabs`.
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import json
+import sys
+import threading
 from pathlib import Path
 from types import CodeType
+from typing import Any
 
 from kiss.agents.sorcar.persistence import _record_steer_input
 from kiss.server.remote_tabs import RemoteTab, RemoteTabs
+from kiss.tests.conftest import wait_for
 from kiss.tests.local_ws import open_local_connection
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.remote_tabs_probe import machine_of
@@ -48,6 +54,32 @@ def _held_before_its_send(prompt: str) -> Pause:
     keep every other submit of the tab out of.
     """
     return Pause(_record_steer_input.__code__, lambda local: local["text"] == prompt)
+
+
+def _binds(
+    prompt: str, binders: list[threading.Thread], entered: threading.Event,
+    local: dict[str, Any],
+) -> bool:
+    """Pause matcher at ``RemoteTabs._bind``: note the thread of a submit of *prompt*
+    binding, hold nothing."""
+    if local["cmd"].get("prompt") == prompt:
+        binders.append(threading.current_thread())
+        entered.set()
+    return False
+
+
+def _bind_waits_or_is_sent(
+    thread: threading.Thread, tabs: RemoteTabs, sent: Pause,
+) -> bool:
+    """Whether *thread*'s bind waits at ``with self._lock:`` for *tabs*' lock, held by
+    another thread, or its submit got past every lock to *sent* (an unfenced publication)."""
+    lines, first = inspect.getsourcelines(RemoteTabs._bind)
+    at = first + next(i for i, line in enumerate(lines) if "with self._lock:" in line)
+    frame = sys._current_frames().get(thread.ident or 0)
+    parked = frame is not None and frame.f_code is RemoteTabs._bind.__code__ and (
+        frame.f_lineno == at
+    )
+    return sent.paused.is_set() or (parked and tabs._lock.locked())
 
 
 class TestRemoteTabPathOnlyPrompt(RemoteTabsHarness):
@@ -145,10 +177,15 @@ class TestRemoteTabPathOnlyPrompt(RemoteTabsHarness):
         target.write_text("draft\n", encoding="utf-8", newline="")
         _, other = await open_local_connection(self.server)
         self.addCleanup(other.close)
-        registry = self.server._agent_server.tab_registry
         title_read = Pause(_TITLE_SCAN, lambda local: True)
         task_sent = _held_before_its_send("Second task")
-        with Pauses(title_read, task_sent):
+        binders: list[threading.Thread] = []
+        entered = threading.Event()
+        binding = Pause(
+            RemoteTabs._bind.__code__,
+            functools.partial(_binds, "Second task", binders, entered),
+        )
+        with Pauses(title_read, task_sent, binding):
             await self._submit(tab, str(target), "box")
             self.assertTrue(await asyncio.to_thread(title_read.paused.wait, 30))
             other.write(json.dumps({
@@ -156,14 +193,21 @@ class TestRemoteTabPathOnlyPrompt(RemoteTabsHarness):
                 "model": self.model, "workDir": self.tmpdir,
             }).encode("utf-8") + b"\n")
             await other.drain()
-            # The task prompt is published in the window if anything lets it in.
-            for _ in range(40):
-                if any(e["title"] == "Second task" for e in registry.snapshot()):
-                    break
-                await asyncio.sleep(0.05)
+            # The overlap: the task prompt's bind, which publishes it, has
+            # begun while the file prompt's publication holds the title it read,
+            # and waits for the lock that publication holds (or, were the
+            # publication unfenced, is published and held before its send).
+            self.assertTrue(await asyncio.to_thread(entered.wait, 30))
+            self.assertTrue(await asyncio.to_thread(
+                wait_for, functools.partial(
+                    _bind_waits_or_is_sent, binders[0],
+                    self.server._server_api.remote_tabs, task_sent,
+                ), 30,
+            ))
             title_read.release()
             await self._until("promptOpened", tab)
             task_sent.release()
+        self.assertFalse(title_read.expired or task_sent.expired)
         await self._until("task_done", tab)
         self.assertEqual(await self._title_of(tab), "Second task")
 

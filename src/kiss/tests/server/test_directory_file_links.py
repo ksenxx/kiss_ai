@@ -19,74 +19,40 @@ error, with directories first (trailing ``/``), sorted names, an
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
-import shutil
-import tempfile
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase, skipIf
 
 from websockets.asyncio.client import connect
 
-import kiss.core.user_config as vc
-from kiss.server.web_server import (
-    _DIR_LISTING_MAX_CHARS,
-    _DIR_LISTING_MAX_ENTRIES,
-    RemoteAccessServer,
-)
+from kiss.server.web_server import _DIR_LISTING_MAX_CHARS, _DIR_LISTING_MAX_ENTRIES
 from kiss.tests.conftest import is_root, posix_only
-from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import no_verify_ssl, recv_until, start_tls_daemon
 
 
 class TestDirectoryFileLinks(IsolatedAsyncioTestCase):
     """openFile on a directory serves a listing the client can render."""
 
     async def asyncSetUp(self) -> None:
-        # resolve(): the server replies with resolved paths, and on macOS
-        # mkdtemp returns /var/... which is a symlink to /private/var/...
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-dirlink-")).resolve()
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
-        vc.CONFIG_DIR = self.tmpdir / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
-        self.work_dir = self.tmpdir / "repo"
-        self.work_dir.mkdir()
-        certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=self.tmpdir / "remote-url.json",
-            local_endpoint_file=self.tmpdir / "sorcar-local.json",
-            work_dir=str(self.work_dir),
-        )
-        await self.server.start_async()
+        # Each cleanup is registered as its resource is acquired.
+        server, root = await start_tls_daemon(self, "kiss-dirlink-")
+        self.port = server.port
+        self.work_dir = root / "repo"
 
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-        # Restore permissions dropped by the unreadable-dir tests so the
-        # temp tree can be deleted.
-        for root, dirs, _files in os.walk(self.tmpdir):
-            for d in dirs:
-                os.chmod(Path(root) / d, 0o755)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _chmod(self, path: Path, mode: int) -> None:
+        """Set *path*'s *mode*, restoring it at cleanup so the tree can be removed."""
+        os.chmod(path, mode)
+        self.addCleanup(os.chmod, path, 0o755)
 
     async def _open(self, path: str) -> dict[str, Any]:
         """Authenticate, send ``openFile`` for *path*, return the reply."""
         async with connect(
-            f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
+            f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(), proxy=None,
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
-            while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-                if msg.get("type") == "auth_ok":
-                    break
+            await recv_until(ws.recv, "auth_ok")
             await ws.send(
                 json.dumps(
                     {
@@ -97,10 +63,7 @@ class TestDirectoryFileLinks(IsolatedAsyncioTestCase):
                     }
                 )
             )
-            while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-                if msg.get("type") == "fileContent":
-                    return dict(msg)
+            return await recv_until(ws.recv, "fileContent")
 
     async def test_directory_click_returns_sorted_listing(self) -> None:
         """A clicked directory link serves dirs-first sorted listing text."""
@@ -222,7 +185,7 @@ class TestDirectoryFileLinks(IsolatedAsyncioTestCase):
         """A directory that cannot be listed produces an error reply."""
         locked = self.work_dir / "locked"
         locked.mkdir()
-        os.chmod(locked, 0o000)
+        self._chmod(locked, 0o000)
         reply = await self._open("locked")
         self.assertIn("error", reply)
         self.assertIn("Failed to read", reply["error"])
@@ -240,7 +203,7 @@ class TestDirectoryFileLinks(IsolatedAsyncioTestCase):
         noexec = self.work_dir / "noexec"
         child = noexec / "childdir"
         child.mkdir(parents=True)
-        os.chmod(noexec, 0o644)
+        self._chmod(noexec, 0o644)
         reply = await self._open("noexec")
         self.assertNotIn("error", reply)
         self.assertIn(f"\n{child}\n", reply["content"])

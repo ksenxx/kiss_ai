@@ -32,10 +32,7 @@ from kiss.core.memoryfield.index import (
 from kiss.core.memoryfield.pages import MemoryDir
 from kiss.core.memoryfield.statements import MAX_STATEMENT_BYTES
 from kiss.core.memoryfield.tools import MemoryTools
-
-requires_openai = pytest.mark.skipif(
-    not os.environ.get("OPENAI_API_KEY"), reason="OPENAI_API_KEY not set"
-)
+from kiss.tests.conftest import requires_openai_api_key
 
 
 class CountingEmbedder:
@@ -67,8 +64,11 @@ def stat_keys(index: VectorIndex) -> dict[str, str]:
         return dict(conn.execute("SELECT filename, stat_key FROM pages").fetchall())
 
 
-def wait_past_racy_window() -> None:
-    time.sleep(RACY_WINDOW_NS / 1e9 + 0.3)
+def wait_past_racy_window(*paths: Path) -> None:
+    """Wait until the last change of every path is older than the racy window."""
+    changed_ns = max(max(p.stat().st_mtime_ns, p.stat().st_ctime_ns) for p in paths)
+    while (remaining_ns := changed_ns + RACY_WINDOW_NS - time.time_ns()) >= 0:
+        time.sleep(remaining_ns / 1e9 + 0.01)
 
 
 def test_stat_key_is_empty_inside_racy_window(tmp_path: Path) -> None:
@@ -76,7 +76,7 @@ def test_stat_key_is_empty_inside_racy_window(tmp_path: Path) -> None:
     page.write_text("alpha", encoding="utf-8")
     st = page.stat()
     digest = bytes(range(32))
-    assert stat_key(st, time.time_ns(), digest) == ""
+    assert stat_key(st, max(st.st_mtime_ns, st.st_ctime_ns), digest) == ""
     later = max(st.st_mtime_ns, st.st_ctime_ns) + RACY_WINDOW_NS + 1
     key = stat_key(st, later, digest)
     if os.name == "nt":  # no ctime and no inode: scandir reports st_ino as 0 there
@@ -89,12 +89,20 @@ def test_sync_trusts_stat_keys_and_verify_rehashes(tmp_path: Path) -> None:
     memory = MemoryDir(tmp_path)
     memory.write("alpha", "Alpha page about carbon woks.")
     memory.write("beta", "Beta page about Finnish DVV.")
+    paths = [memory.page_path("alpha"), memory.page_path("beta")]
+    # Stamped an hour ahead: racy for every scan of this test, however
+    # slowly it runs, so no stat key yet and every sync hashes them.
+    future_ns = time.time_ns() + 3600 * 10**9
+    for path in paths:
+        os.utime(path, ns=(future_ns, future_ns))
     index = VectorIndex(memory, embed=hashed_embedding)
     assert index.sync().added == 2
-    # Just written: racy, so no stat key yet and every sync hashes them.
     assert set(stat_keys(index).values()) == {""}
     assert index.sync().unchanged == 2
-    wait_past_racy_window()
+    past_ns = future_ns - 7200 * 10**9
+    for path in paths:
+        os.utime(path, ns=(past_ns, past_ns))
+    wait_past_racy_window(*paths)
     # The next sync hashes once more and records the keys without re-embedding.
     report = index.sync()
     assert (report.added, report.updated, report.unchanged) == (0, 0, 2)
@@ -129,7 +137,6 @@ def test_sync_trusts_stat_keys_and_verify_rehashes(tmp_path: Path) -> None:
             " WHERE filename = 'alpha.md'",
             (stale_vector,),
         )
-    wait_past_racy_window()
     report = index.sync()
     assert (report.updated, report.unchanged) == (1, 1)
     assert index.search("carbon woks")[0].name == "alpha"
@@ -302,7 +309,7 @@ def test_page_stats_handles_missing_and_file_roots(tmp_path: Path) -> None:
     assert list(MemoryDir(root).page_stats()) == ["ok"]
 
 
-@requires_openai
+@requires_openai_api_key
 @pytest.mark.live_api
 def test_model_embedder_embed_many_matches_single_calls() -> None:
     embedder = ModelEmbedder()

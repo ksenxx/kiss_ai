@@ -773,8 +773,9 @@ def test_an_imported_parent_re_executed_is_registered_under_its_name_while_it_ru
     try:
         assert ready.wait(10), f"the edited parent did not get past its dataclass: {verdicts}"
         importer.start()
-        importer.join(0.3)
-        assert importer.is_alive(), "an import read the module while its source still ran"
+        # In the lock's wait, not merely alive: an importer not yet scheduled passed too.
+        _wait_for_import_lock(importer, module)
+        assert imported == [], "an import read the module while its source still ran"
     finally:
         resume.set()
         picker.join(10)
@@ -1655,7 +1656,7 @@ class _OwnFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             raise self.refusal
         if self.once:
             sys.meta_path.remove(self)
-        return importlib.util.spec_from_loader(fullname, self)
+        return importlib.machinery.ModuleSpec(fullname, self)
 
     def exec_module(self, module: types.ModuleType) -> None:
         module.__dict__["SERVED"] = True

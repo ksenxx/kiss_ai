@@ -24,6 +24,8 @@ both entry points through the real OpenAI SDK.
 
 from __future__ import annotations
 
+import copy
+from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from typing import Any
 
@@ -34,8 +36,11 @@ from kiss.tests.core.models.openai_sse_harness import (
     Reply,
     Request,
     ScriptedOpenAIServer,
+    StreamRecorder,
     chat_chunk,
+    delta_chunk,
 )
+from kiss.tests.server.pause import Pause
 
 _MODEL = "gpt-parity-under-test"
 
@@ -54,26 +59,7 @@ _TOOLS = [
 ]
 
 
-def _delta_chunk(delta: dict[str, Any], finish_reason: str | None = None) -> bytes:
-    """Render one Chat Completions chunk carrying *delta*.
-
-    Args:
-        delta: The choice delta object.
-        finish_reason: The terminal finish reason, when any.
-
-    Returns:
-        The SSE bytes.
-    """
-    return chat_chunk(
-        {
-            "id": "chatcmpl-parity",
-            "object": "chat.completion.chunk",
-            "model": _MODEL,
-            "choices": [
-                {"index": 0, "delta": delta, "finish_reason": finish_reason}
-            ],
-        }
-    )
+_delta_chunk = partial(delta_chunk, "chatcmpl-parity", _MODEL)
 
 
 def _reasoning_and_text_stream(request: Request) -> Reply:
@@ -103,24 +89,7 @@ def _reasoning_and_text_stream(request: Request) -> Reply:
     )
 
 
-class _Printer:
-    """Collects what a printer would have rendered for one turn."""
-
-    def __init__(self) -> None:
-        """Start with empty transcripts."""
-        self.tokens: list[str] = []
-        self.thinking: list[bool] = []
-
-    def token(self, text: str) -> None:
-        """Record a streamed token."""
-        self.tokens.append(text)
-
-    def bracket(self, is_start: bool) -> None:
-        """Record a thinking-bracket transition."""
-        self.thinking.append(is_start)
-
-
-def _make_model(base_url: str, printer: _Printer) -> OpenAICompatibleModel:
+def _make_model(base_url: str, printer: StreamRecorder) -> OpenAICompatibleModel:
     """Build a streaming model wired to *printer*.
 
     Args:
@@ -147,11 +116,11 @@ class TestStreamingEntryPointsAgree:
     def test_transcripts_and_usage_match(self) -> None:
         """Same bytes in, same callbacks and same usage out."""
         with ScriptedOpenAIServer(_reasoning_and_text_stream) as server:
-            toolless = _Printer()
+            toolless = StreamRecorder()
             model_a = _make_model(server.base_url, toolless)
             content_a, response_a = model_a.generate()
 
-            with_tools = _Printer()
+            with_tools = StreamRecorder()
             model_b = _make_model(server.base_url, with_tools)
             _calls, content_b, response_b = (
                 model_b.generate_and_process_with_tools(
@@ -170,7 +139,7 @@ class TestStreamingEntryPointsAgree:
     def test_both_entry_points_see_the_terminal_usage_chunk(self) -> None:
         """The usage chunk must win over the last content chunk."""
         with ScriptedOpenAIServer(_reasoning_and_text_stream) as server:
-            printer = _Printer()
+            printer = StreamRecorder()
             model = _make_model(server.base_url, printer)
             _content, response = model.generate()
             counts = model.extract_input_output_token_counts_from_response(
@@ -232,7 +201,7 @@ def _split_tool_call_stream(request: Request) -> Reply:
 def test_tool_call_deltas_are_accumulated_across_chunks() -> None:
     """Id, name and argument fragments arrive in separate chunks."""
     with ScriptedOpenAIServer(_split_tool_call_stream) as server:
-        printer = _Printer()
+        printer = StreamRecorder()
         model = _make_model(server.base_url, printer)
         function_calls, _content, _response = (
             model.generate_and_process_with_tools({}, tools_schema=_TOOLS)
@@ -296,7 +265,7 @@ def _tool_call_deltas_stream(deltas: list[dict[str, Any]], request: Request) -> 
 def test_tool_calls_streamed_without_an_index_stay_separate(deltas: list[dict[str, Any]]) -> None:
     """A delta without ``index`` reaches its own call: one was lost, or got another's arguments."""
     with ScriptedOpenAIServer(partial(_tool_call_deltas_stream, deltas)) as server:
-        model = _make_model(server.base_url, _Printer())
+        model = _make_model(server.base_url, StreamRecorder())
         function_calls, _content, _response = (
             model.generate_and_process_with_tools({}, tools_schema=_TOOLS)
         )
@@ -336,7 +305,7 @@ def _refusal_reply(request: Request) -> Reply:
 @pytest.mark.parametrize("streamed", [False, True], ids=["non-streamed", "streamed"])
 def test_refusal_is_the_text_of_the_turn(streamed: bool, with_tools: bool) -> None:
     """A refusal was dropped by all four paths: the turn read as an empty answer."""
-    printer = _Printer()
+    printer = StreamRecorder()
     with ScriptedOpenAIServer(_refusal_reply) as server:
         model = OpenAICompatibleModel(
             _MODEL,
@@ -358,6 +327,17 @@ def test_refusal_is_the_text_of_the_turn(streamed: bool, with_tools: bool) -> No
 
 
 _ALTERNATIVES_USAGE = {"prompt_tokens": 9, "completion_tokens": 12, "total_tokens": 21}
+_EDITED_IN_FLIGHT = {"extra_body": {"n": 2}}
+
+
+def _edit_as_it_is_sent(model: OpenAICompatibleModel, frame_locals: dict[str, Any]) -> bool:
+    """Set ``extra_body`` ``n`` to 1 as *model* sends: a *matching* of :class:`Pause`.
+
+    The hook sees every thread's sends, so another model's leaves *model* untouched.
+    """
+    if frame_locals.get("self") is model:
+        model.model_config["extra_body"]["n"] = 1
+    return False
 
 
 def _choices_chunk(*choices: tuple[int, dict[str, Any], str | None]) -> bytes:
@@ -375,12 +355,26 @@ def _choices_chunk(*choices: tuple[int, dict[str, Any], str | None]) -> bytes:
     )
 
 
+def _usage_chunk(usage: dict[str, int]) -> bytes:
+    """Render one chunk without choices carrying *usage*."""
+    return chat_chunk(
+        {
+            "id": "chatcmpl-parity",
+            "object": "chat.completion.chunk",
+            "model": _MODEL,
+            "choices": [],
+            "usage": usage,
+        }
+    )
+
+
 def _two_alternatives_reply(request: Request) -> Reply:
     """Answer a request for two alternatives: "blueberry" calling a, "lemon" calling b.
 
     Streamed, they come interleaved as a provider sends them: a choice
     per chunk, one chunk holding both in the order ``[1, 0]``, and the
-    second alternative cut short (``length``) after the first has ended.
+    second alternative cut short (``length``) after the first has ended,
+    with a running usage count in between that is not the bill.
     """
     if request.body.get("stream"):
         return Reply(
@@ -393,17 +387,10 @@ def _two_alternatives_reply(request: Request) -> Reply:
                 ),
                 _choices_chunk((0, _call_delta('{"text": "a"}', "call_a", 0), None)),
                 _choices_chunk((0, {}, "tool_calls")),
+                _usage_chunk({"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}),
                 _choices_chunk((1, {"content": "on"}, None)),
                 _choices_chunk((1, {}, "length")),
-                chat_chunk(
-                    {
-                        "id": "chatcmpl-parity",
-                        "object": "chat.completion.chunk",
-                        "model": _MODEL,
-                        "choices": [],
-                        "usage": _ALTERNATIVES_USAGE,
-                    }
-                ),
+                _usage_chunk(_ALTERNATIVES_USAGE),
                 b"data: [DONE]\n\n",
             ]
         )
@@ -431,27 +418,57 @@ def _two_alternatives_reply(request: Request) -> Reply:
     )
 
 
+@pytest.mark.parametrize(
+    "config",
+    [{"n": 2}, {"extra_body": {"n": 2}}, {"n": 1, "extra_body": {"n": 2}}, _EDITED_IN_FLIGHT],
+    ids=["n", "extra-body-n", "extra-body-overrides-n", "extra-body-edited-in-flight"],
+)
 @pytest.mark.parametrize("streamed", [False, True], ids=["non-streamed", "streamed"])
-def test_a_request_for_two_alternatives_takes_the_first(streamed: bool) -> None:
+def test_a_request_for_two_alternatives_takes_the_first(
+    streamed: bool, config: dict[str, Any]
+) -> None:
     """With ``n=2`` the turn is the first alternative, streamed or not.
+
+    The ``n`` sent counts, also when ``extra_body`` (which the SDK merges
+    last) names it: the stream read the top-level one only and took
+    the running usage before the second alternative ended for the bill.
 
     The stream took the first choice of every chunk whatever its index:
     the two texts ran into one ("bluelemberryon"), both calls landed in
     one accumulator and the finish reason was the last alternative's.
+
+    The caller's ``extra_body`` edited after the request was built (its
+    ``n`` set to 1 as the request is sent) is the next request's: the
+    request sent its live mapping while the stream had read ``n=2``.
     """
-    printer = _Printer()
+    printer = StreamRecorder()
     with ScriptedOpenAIServer(_two_alternatives_reply) as server:
         model = OpenAICompatibleModel(
             _MODEL,
             base_url=server.base_url,
             api_key="test-key",
-            model_config={"n": 2},
+            model_config=copy.deepcopy(config),
             token_callback=printer.token if streamed else None,
         )
         model.initialize("Say hello.")
-        function_calls, content, response = model.generate_and_process_with_tools(
-            {}, tools_schema=_TOOLS
+        in_flight = config is _EDITED_IN_FLIGHT
+        sending = (
+            OpenAICompatibleModel._stream_request
+            if streamed
+            else OpenAICompatibleModel._blocking_request
         )
+        editing: AbstractContextManager[object] = (
+            Pause(sending.__code__, partial(_edit_as_it_is_sent, model))
+            if in_flight
+            else nullcontext()
+        )
+        with editing:
+            function_calls, content, response = model.generate_and_process_with_tools(
+                {}, tools_schema=_TOOLS
+            )
+    assert model.model_config.get("extra_body") == (
+        {"n": 1} if in_flight else config.get("extra_body")
+    )
     assert server.requests[0].body["n"] == 2
     assert content == "blueberry"
     assert function_calls == [{"id": "call_a", "name": "echo", "arguments": {"text": "a"}}]

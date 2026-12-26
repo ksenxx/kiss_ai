@@ -45,6 +45,12 @@ const CLAUDE_CODE = {
       /Could not read the claude login: .*boom/,
       'warn',
     ],
+    // The probe never ran (its thread could not start): no `installed`.
+    [
+      {error: 'claude-code-status could not start: no threads'},
+      /^Could not read the claude login: claude-code-status could not start/,
+      'warn',
+    ],
     [BASE, /Not logged in: run `claude login`/, 'warn'],
     [
       {...BASE, useSubscription: false},

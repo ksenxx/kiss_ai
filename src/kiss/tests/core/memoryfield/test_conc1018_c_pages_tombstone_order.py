@@ -21,6 +21,8 @@ import stat
 import sys
 import threading
 import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -29,6 +31,7 @@ from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.memoryfield.pages import MemoryDir
 from kiss.scripts.merge_memory_pages import merge
 from kiss.tests.conftest import is_root, posix_only
+from kiss.tests.core.memoryfield.support import join_racers, race, start_racers
 
 _permission_bits = pytest.mark.skipif(is_root(), reason="root ignores directory permission bits")
 
@@ -120,22 +123,15 @@ def test_write_and_delete_of_one_page_are_serialised_under_the_memory_lock(tmp_p
     memory = MemoryDir(tmp_path / "memory")
     memory.write("p", "seed")
     page_path, tombstone = memory.page_path("p"), memory.root / ".tombstones" / "p"
-    barrier = threading.Barrier(3)
-    threads = [
-        threading.Thread(target=_write_after, args=(barrier, memory)),
-        threading.Thread(target=_delete_after, args=(barrier, memory)),
-    ]
+    barrier = threading.Barrier(3, timeout=30)
     with exclusive_file_lock(Path(f"{memory.root}.lock")):
-        for thread in threads:
-            thread.start()
+        threads, errors = start_racers(_write_and_delete(memory), barrier)
         barrier.wait()
         for thread in threads:
             thread.join(0.5)
         assert all(thread.is_alive() for thread in threads), "a mutation ran outside the lock"
         assert page_path.read_text().endswith("seed\n") and not tombstone.exists()
-    for thread in threads:
-        thread.join(10)
-    assert not any(thread.is_alive() for thread in threads)
+    join_racers(threads, errors)
     assert page_path.exists() != tombstone.exists()
 
 
@@ -147,15 +143,7 @@ def test_concurrent_write_and_delete_leave_page_xor_tombstone(tmp_path: Path) ->
     try:
         for _ in range(200):
             memory.write("p", "seed")
-            barrier = threading.Barrier(2)
-            threads = [
-                threading.Thread(target=_write_after, args=(barrier, memory)),
-                threading.Thread(target=_delete_after, args=(barrier, memory)),
-            ]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
+            race(*_write_and_delete(memory))
             assert page_path.exists() != tombstone.exists()
             page_path.unlink(missing_ok=True)
             tombstone.unlink(missing_ok=True)
@@ -163,11 +151,9 @@ def test_concurrent_write_and_delete_leave_page_xor_tombstone(tmp_path: Path) ->
         sys.setswitchinterval(previous)
 
 
-def _write_after(barrier: threading.Barrier, memory: MemoryDir) -> None:
-    barrier.wait()
-    memory.write("p", "new body")
+def _write_and_delete(memory: MemoryDir) -> list[Callable[[], object]]:
+    """A rewrite and a delete of the seeded page ``p``, to race.
 
-
-def _delete_after(barrier: threading.Barrier, memory: MemoryDir) -> None:
-    barrier.wait()
-    memory.delete("p")  # the seed page is always there: the writer never removes a page
+    The delete never finds the page missing: the writer never removes one.
+    """
+    return [partial(memory.write, "p", "new body"), partial(memory.delete, "p")]

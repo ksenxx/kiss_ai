@@ -2,12 +2,11 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests of ``MattermostChannelBackend.recent_messages``, no mocks.
+"""End-to-end tests of Mattermost recent messages and chat, no mocks.
 
-A local HTTP server answers the four REST routes the reader uses the way
-Mattermost documents them, for a user on two teams, and records every
-request.  The backend is the one of ``MattermostAgent()`` with a stored
-token, which is how the collector of recent messages gets it.  Every read
+A local HTTP server answers the REST routes for a user on two teams
+and records every request.  The backend is the one of ``MattermostAgent()``
+with a stored token, as used by the collector and chat.  Every request
 goes through the Muse-auth driver and a live daemon, the one driver that
 does not need ``mattermostdriver``: that package is not a dependency, so
 the same calls on the real driver are not run here.
@@ -28,6 +27,7 @@ from kiss.agents.third_party_agents.mattermost.mattermost_sea import (
     MattermostChannelBackend,
     _config,
 )
+from kiss.agents.third_party_agents.muse_auth.client import grant
 from kiss.tests.agents.third_party_agents.muse_test_utils import loopback_policy
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
@@ -92,6 +92,7 @@ class _Mattermost(RecordingServer):
         super().__init__(address, handler)
         self.channels = {team: list(channels) for team, channels in _CHANNELS.items()}
         self.posts = list(_POSTS)
+        self.return_post = True
 
     def posts_of(self, channel: str) -> list[dict[str, Any]]:
         """Return the posts of *channel* as the API serves them, the newest first."""
@@ -103,7 +104,7 @@ class _Mattermost(RecordingServer):
 
 
 class _MattermostHandler(RecordingHandler):
-    """Mattermost for ksen: the four routes ``recent_messages`` reads, as the API documents them.
+    """Mattermost for ksen: the routes for reading channels and reading and creating posts.
 
     A team lists its channels and, like every other team, the user's direct
     and group channels, each with the time of its last post.  A page of
@@ -118,12 +119,17 @@ class _MattermostHandler(RecordingHandler):
         answer: Any = None
         match entry["path"].removeprefix("/api/v4/").split("/"):
             case ["users", "me", "teams"]:
-                answer = [{"id": team} for team in server.channels if team]
-            case ["users", "me", "teams", team, "channels"] if team in server.channels:
+                labels = {"eng": "Engineering"}
                 answer = [
-                    {**channel, "last_post_at": server.posts_of(channel["id"])[0]["create_at"]}
-                    for channel in server.channels[team] + server.channels[""]
+                    {"id": team, "name": team, "display_name": labels.get(team, "")}
+                    for team in server.channels if team
                 ]
+            case ["users", "me", "teams", team, "channels"] if team in server.channels:
+                answer = []
+                for channel in server.channels[team] + server.channels[""]:
+                    posts = server.posts_of(channel["id"])
+                    last = {"last_post_at": posts[0]["create_at"]} if posts else {}
+                    answer.append({**channel, **last})
             case ["channels", channel, "posts"]:
                 per_page = min(int(entry["query"].get("per_page", ["60"])[0]), 200)
                 posts = server.posts_of(channel)[:per_page]
@@ -137,6 +143,20 @@ class _MattermostHandler(RecordingHandler):
             self._json(404, {"id": "api.context.404.app_error", "status_code": 404})
         else:
             self._json(200, answer)
+
+    def do_POST(self) -> None:  # noqa: N802
+        """Create a post for the signed-in user unless the channel is read-only."""
+        server = cast(_Mattermost, self.server)
+        entry = self.record_request(self._read_body())
+        body = entry["body"]
+        if entry["path"] != "/api/v4/posts" or not self.bearer_ok(_TOKEN):
+            self._json(401, {"message": "Not authorized"})
+        elif body["channel_id"] == "quiet":
+            self._json(403, {"message": "This channel is read-only."})
+        else:
+            channel = body["channel_id"]
+            server.posts.append((channel, 1000, {"user_id": "id-ksen", "message": body["message"]}))
+            self._json(201, server.posts_of(channel)[0] if server.return_post else {})
 
 
 @pytest.fixture()
@@ -259,3 +279,114 @@ class TestRecentMessages:
         """With no token stored there is no driver, and the read says so."""
         with pytest.raises(RuntimeError, match="no Mattermost credential is stored"):
             MattermostAgent()._backend.recent_messages(_SINCE, 30)
+
+
+class TestChat:
+    """The chats available to the same signed-in user through the Meetings app."""
+
+    def test_chat_conversations(self, mattermost: _Mattermost) -> None:
+        """Name both directions of a DM, deduplicate across teams and limit after sorting."""
+        mattermost.channels[""] += [
+            {"id": "other", "type": "D", "name": "id-ksen__id-raj"},
+            {"id": "unnamed", "type": "D", "name": ""},
+            {"id": "legacy", "type": "D", "name": "legacy", "display_name": "Support"},
+        ]
+        backend = _signed_in(mattermost)
+        cursor = backend._last_post_time
+        conversations = backend.chat_conversations(10)
+        assert conversations == [
+            {"id": key, "name": name, "kind": kind, "where": team, "time": at}
+            for key, name, kind, team, at in [
+                ("town", "Town Square", "channel", "Engineering", _SINCE + 900),
+                ("oncall", "on-call", "channel", "ops", _SINCE + 800),
+                ("dm", "Ann Lee", "direct", "", _SINCE + 600),
+                ("gm", "ann, raj", "group", "", _SINCE + 400),
+                ("quiet", "Off-Topic", "channel", "Engineering", _SINCE - 2 * 86400),
+                ("other", "raj", "direct", "", 0.0),
+                ("unnamed", "direct message", "direct", "", 0.0),
+                ("legacy", "Support", "direct", "", 0.0),
+            ]
+        ]
+        assert _asked(mattermost) == [
+            "GET users/me", "GET users/me/teams", "GET users/me/teams/eng/channels",
+            "GET users/me/teams/ops/channels", "GET users/id-ann", "GET users/id-raj",
+        ]
+        stored = _config.path.read_bytes()
+        assert backend.chat_conversations(2) == conversations[:2]
+        assert (backend._last_post_time, _config.path.read_bytes()) == (cursor, stored)
+
+    def test_chat_messages(self, mattermost: _Mattermost) -> None:
+        """Show the newest text posts oldest first, with names, without advancing the poller."""
+        backend = _signed_in(mattermost)
+        cursor = backend._last_post_time
+        assert backend.chat_messages("dm", 3) == [
+            {"id": "dm300", "time": _SINCE + 300, "sender": "Ann Lee", "mine": False,
+             "text": "Lunch at noon?"},
+            {"id": "dm600", "time": _SINCE + 600, "sender": "Koushik Sen", "mine": True,
+             "text": "On it"},
+        ]
+        stored = _config.path.read_bytes()
+        # Joins and file-only posts do not use up the limit. Ann is looked up once per read.
+        assert backend.chat_messages("town", 2) == [
+            {"id": "town100", "time": _SINCE + 100, "sender": "Ann Lee", "mine": False,
+             "text": "Can you review the parser fix?"},
+            {"id": "town900", "time": _SINCE + 900, "sender": "Ann Lee", "mine": False,
+             "text": "Who owns the deploy?"},
+        ]
+        assert _asked(mattermost) == [
+            "GET users/me", "GET channels/dm/posts per_page=200", "GET users/id-ann",
+            "GET users/me", "GET channels/town/posts per_page=200", "GET users/id-ann",
+        ]
+        assert (backend._last_post_time, _config.path.read_bytes()) == (cursor, stored)
+
+    def test_chat_invalid_channel_id(self, mattermost: _Mattermost) -> None:
+        """The posts route must take one channel id, not a team/channel path."""
+        with pytest.raises(ValueError, match="Invalid Mattermost channel ID"):
+            _signed_in(mattermost).chat_messages("eng/town", 2)
+        assert not mattermost.requests
+
+    def test_chat_message_times(self, mattermost: _Mattermost) -> None:
+        """Keep fractional seconds and report an unknown creation time as zero."""
+        mattermost.posts += [
+            ("new", 1, {"user_id": "id-raj", "message": "Hello", "create_at": None}),
+            ("new", 2, {"user_id": "id-raj", "message": "World", "create_at": 2250}),
+        ]
+        posts = _signed_in(mattermost).chat_messages("new", 3)
+        assert [post["time"] for post in posts] == [0.0, 2.25]
+
+    def test_chat_webhooks(self, mattermost: _Mattermost) -> None:
+        """A webhook is not my post even when it uses my name and user id."""
+        posts = _signed_in(mattermost).chat_messages("oncall", 2)
+        assert [(post["sender"], post["mine"]) for post in posts] == [
+            ("Jenkins", False), ("Koushik Sen", False),
+        ]
+
+    def test_chat_send(self, mattermost: _Mattermost) -> None:
+        """One approved write returns exactly the post a subsequent read sees."""
+        backend = _signed_in(mattermost)
+        text = "Confirmed.\nSee you at noon!"
+        grant("mattermost", "write", "once")
+        sent = backend.chat_send("dm", text)
+        assert _asked(mattermost) == ["GET users/me", "POST posts"]
+        assert mattermost.requests[-1]["body"] == {"channel_id": "dm", "message": text}
+        assert sent == {
+            "id": "dm1000", "time": _SINCE + 1000, "sender": "Koushik Sen", "mine": True,
+            "text": text,
+        }
+        assert backend.chat_messages("dm", 1) == [sent]
+
+    def test_chat_send_without_post(self, mattermost: _Mattermost) -> None:
+        """Do not retry when the server acknowledges the write without returning the post."""
+        mattermost.return_post = False
+        backend = _signed_in(mattermost)
+        grant("mattermost", "write", "once")
+        assert backend.chat_send("town", "Hello") is None
+        assert mattermost.paths("POST") == ["/api/v4/posts"]
+
+    def test_chat_refused(self, mattermost: _Mattermost) -> None:
+        """An HTTP refusal reaches the chat caller as an exception, not a message."""
+        backend = _signed_in(mattermost)
+        grant("mattermost", "write", "once")
+        with pytest.raises(RuntimeError, match="POST /posts failed: HTTP 403.*read-only"):
+            backend.chat_send("quiet", "Hello")
+        assert mattermost.paths("POST") == ["/api/v4/posts"]

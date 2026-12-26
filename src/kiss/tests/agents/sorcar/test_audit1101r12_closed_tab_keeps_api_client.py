@@ -10,7 +10,7 @@ an empty failed :class:`TaskResult` when the task's terminal status
 arrived, although the task had finished successfully (audit1101 S4 F2,
 the mechanism behind it).  Now the close keeps the running task's
 subscription of a tab a local client addressed, headless: its copies
-reach that client only, and the tab is no longer a viewer for later
+go to local clients only, and the tab is no longer a viewer for later
 sub-agent spawns.
 
 A reconnect of that client after the close (audit1101 S4 F2 proper)
@@ -71,7 +71,8 @@ class _Surface:
     The harness daemon is private (local clients only), so a web app
     cannot connect to it; what a browser would receive is observed on
     the daemon itself instead: every payload handed to its real
-    ``_send_to_remote_clients`` (the browsers' send) is recorded while
+    ``_send_to_ws_clients`` (the send to the browsers of a tab's user,
+    and to the local peers that can show the tab) is recorded while
     that send still runs.
     """
 
@@ -79,14 +80,14 @@ class _Surface:
         self.ws = local_endpoint.connect(Path(case.endpoint_file))
         self.remote_payloads: list[Any] = []
         printer: Any = case.server._agent_server.printer  # a WebPrinter
-        original = printer._send_to_remote_clients
+        original = printer._send_to_ws_clients
 
-        def recording_send(data: Any, tab_id: str = "") -> None:
+        def recording_send(data: Any, tab_id: str = "", about: str = "") -> None:
             self.remote_payloads.append(data)
-            original(data, tab_id)
+            original(data, tab_id, about)
 
-        printer._send_to_remote_clients = recording_send
-        case.addCleanup(setattr, printer, "_send_to_remote_clients", original)
+        printer._send_to_ws_clients = recording_send
+        case.addCleanup(setattr, printer, "_send_to_ws_clients", original)
 
     def send(self, frame: dict[str, Any]) -> None:
         local_endpoint.send(self.ws, json.dumps(frame))
@@ -222,8 +223,8 @@ class ClosedTabKeepsApiClient(ReconnectHarness):
 
         Every chat page shows a sub-agent under ``{parent}__sub_{task}``,
         opened from the spawn and from its own replays; the dispatch's
-        own ``api-…`` tab was never closed, so its recovered
-        subscription is what it was.
+        own ``api-…`` tab shows on no surface, so its subscription is
+        headless, at the dispatch and once recovered.
         """
         parent = daemon_client.run(
             PARENT_PROMPT,
@@ -251,13 +252,16 @@ class ClosedTabKeepsApiClient(ReconnectHarness):
         printer = self.server._agent_server.printer
         surface = _Surface(self)
         try:
+            self.assertEqual(printer.viewer_tab_ids(task_id), [])
             mark = len(surface.remote_payloads)
-            self.relay.cut()
-            self.assertTrue(
-                wait_for(lambda: self.relay.accepted >= 3, timeout=60),
-                "the client never reconnected through the relay",
-            )
-            self.assertTrue(wait_for(lambda: tab in printer.viewer_tab_ids(task_id), timeout=30))
+            with self._reattached():
+                self.relay.cut()
+                self.assertTrue(
+                    wait_for(lambda: self.relay.accepted >= 3, timeout=60),
+                    "the client never reconnected through the relay",
+                )
+            self.assertEqual(printer._fanout_targets(task_id), [tab])
+            self.assertEqual(printer.viewer_tab_ids(task_id), [])
             self.release.set()
             result = self._collect(worker, out)
             self.assertIsInstance(result, daemon_client.TaskResult, result)
@@ -265,9 +269,9 @@ class ClosedTabKeepsApiClient(ReconnectHarness):
             self.assertIn(SUMMARY, result.text)
             self.assertEqual(result.reconnects, 1)
             self.assertEqual(_announced(surface.remote_payloads[mark:]), [])
-            # The dispatch's own tab is the viewer it was at dispatch:
-            # its copies still take the browsers' send.
-            self.assertIn("result", surface.fanned_out_for(tab, mark))
+            # No browser has the dispatch's own tab: its copies reach
+            # the client (the result above), not the browsers' send.
+            self.assertEqual(surface.fanned_out_for(tab, mark), [])
         finally:
             surface.close()
             self.release.set()

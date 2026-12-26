@@ -32,10 +32,6 @@ No mocks, patches, fakes, or test doubles.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
-from pathlib import Path
-
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.persistence import (
     _add_task,
@@ -45,7 +41,7 @@ from kiss.agents.sorcar.persistence import (
     _save_task_extra,
     _save_task_result,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
 def _drop_task_row(task_id: str) -> None:
@@ -60,26 +56,7 @@ def _drop_task_row(task_id: str) -> None:
         db.commit()
 
 
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestDeletedTaskIdWritesAreDropped(_TempDbTestBase):
+class TestDeletedTaskIdWritesAreDropped(TempDbTestBase):
     """Writes with a valid id whose row is gone must be no-ops."""
 
     def test_save_task_result_does_not_clobber_unrelated_task(self) -> None:
@@ -156,7 +133,7 @@ class TestDeletedTaskIdWritesAreDropped(_TempDbTestBase):
             assert _resolve_task_id(db, "") is None
 
 
-class TestCorruptNumericColumnsDoNotCrashHistory(_TempDbTestBase):
+class TestCorruptNumericColumnsDoNotCrashHistory(TempDbTestBase):
     """One corrupt numeric column must not take down every history reader.
 
     ``_row_to_extra_json`` claims (in its own comments) to tolerate

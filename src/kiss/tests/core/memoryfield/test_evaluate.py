@@ -6,6 +6,7 @@ cannot be reached without a fake model and is a one-line skip-with-warning.
 """
 
 import argparse
+import errno
 import json
 import logging
 import os
@@ -14,7 +15,6 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from types import FrameType
@@ -46,16 +46,10 @@ from kiss.core.memoryfield.evaluate import (
 )
 from kiss.core.memoryfield.index import VectorIndex, hashed_embedding
 from kiss.core.memoryfield.pages import MAX_PAGE_BYTES, MemoryDir
+from kiss.tests.conftest import requires_anthropic_api_key, requires_openai_api_key
+from kiss.tests.core.memoryfield.support import Worker, assert_not_waited_on, profiled
 
 live_api = pytest.mark.live_api
-requires_anthropic = pytest.mark.skipif(
-    not os.environ.get("ANTHROPIC_API_KEY"),
-    reason="ANTHROPIC_API_KEY not set; probe generation needs it",
-)
-requires_openai = pytest.mark.skipif(
-    not os.environ.get("OPENAI_API_KEY"),
-    reason="OPENAI_API_KEY not set; real-embedding CLI test needs it",
-)
 
 TASKS = [
     # (id, task, result)
@@ -132,10 +126,10 @@ def test_load_past_tasks_filters_failed_and_child_rows(tmp_path: Path) -> None:
     assert load_past_tasks(db, limit=1, min_result_chars=20)[0].task == "null parent task"
 
     first = tasks[0]
-    assert first.page_name == "what-is-the-simplest-memory-system-for-an-ai-bf690e27"
+    assert first.page_name == "what-is-the-simplest-memory-system-for-an-ai-" + first.task_id
     assert first.title == "what is the simplest memory system for an AI agent?"
     blank = PastTask(task_id="deadbeef" + "0" * 24, timestamp=0.0, task="   \n", result="r")
-    assert blank.page_name == "task-deadbeef" and blank.title == blank.task_id
+    assert blank.page_name == "task-" + blank.task_id and blank.title == blank.task_id
 
 
 def test_load_past_tasks_handles_special_characters_in_path(tmp_path: Path) -> None:
@@ -213,9 +207,8 @@ def test_two_evaluations_prune_one_corpus_at_once(tmp_path: Path) -> None:
     for number in range(20):
         MemoryDir(root).write(f"stale-{number}", "left by an earlier, larger corpus")
     start = threading.Barrier(2)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        builds = [pool.submit(_build_when_released, start, root, tasks) for _ in range(2)]
-        assert [build.result(timeout=120) for build in builds] == [names, names]
+    builds = [Worker(_build_when_released, start, root, tasks) for _ in range(2)]
+    assert [build.result(120) for build in builds] == [names, names]
     assert MemoryDir(root).page_names() == sorted(names)
 
 
@@ -224,7 +217,7 @@ def test_probe_helpers_and_metrics() -> None:
     probes = hand_probes(tasks)
     known = {t.task_id[:8] for t in tasks}
     assert len(probes) == sum(1 for _, prefix in HAND_PROBES if prefix in known) == 3
-    assert probes[0].source == "hand" and probes[0].gold.endswith("bf690e27")
+    assert probes[0].source == "hand" and probes[0].gold == tasks[0].page_name
 
     assert rank_of("b", ["a", "b"]) == 2 and rank_of("z", ["a"]) is None
     families = task_families(tasks)
@@ -257,6 +250,28 @@ def test_probe_helpers_and_metrics() -> None:
         "| r | 0.25 | 0.75 | 0.75 | 0.46 | 0.25 | 0.75 | 0.75 | 0.46 |"
     )
     assert table.splitlines()[2].endswith("| 25 | 4 |")
+
+
+def test_tasks_whose_ids_start_alike_are_separate_pages(tmp_path: Path) -> None:
+    """Two tasks whose requests start with the same line and whose ids start with the same
+    eight digits had one page name: the corpus held one page for the two, one family, and a
+    hand probe of those digits scored whichever task came last."""
+    digits = "20a1fa03"
+    assert digits in {prefix for _, prefix in HAND_PROBES}
+    twins = [
+        PastTask(task_id=digits + end * 24, timestamp=0.0, task=f"Run all tests\n{then}", result="")
+        for end, then in (("1", "then fix what fails"), ("2", "and only report"))
+    ]
+    memory = MemoryDir(tmp_path / "memory")
+    names = build_memory_from_tasks(memory, twins)
+    assert sorted(names) == memory.page_names() and len(names) == 2
+    assert [memory.read(name).frontmatter["source"].split()[-1] for name in names] == [
+        twin.task_id for twin in twins
+    ]
+    assert len(task_families(twins)) == 2
+    # The digits name two tasks: neither is known to be the one the probe was written for.
+    assert hand_probes(twins) == []
+    assert [probe.gold for probe in hand_probes(twins[1:])] == [twins[1].page_name]
 
 
 def test_run_evaluation_offline(tmp_path: Path) -> None:
@@ -338,7 +353,8 @@ def test_main_cli_offline(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     # and two evaluations publishing to one --out cannot interleave into a mixed one.
     previous = tmp_path / "previous-results.json"
     os.link(out, previous)
-    smaller = [a if a != "10" else "2" for a in args]
+    smaller = list(args)
+    smaller[smaller.index("--limit") + 1] = "2"
     assert main(smaller) == 0
     assert json.loads(out.read_text())["corpus_pages"] == 2
     assert json.loads(previous.read_text())["corpus_pages"] == 5
@@ -390,13 +406,8 @@ def test_an_evaluation_waits_for_another_of_its_corpus(
     common = ["--db", str(db), "--memory-dir", str(tmp_path / "memory"), "--llm-probes", "0",
               "--embedding-model", HASHED_EMBEDDING_MODEL_CODE, "--min-result-chars", "10"]
     hook = _EvaluatesDuringEvaluation([*common, "--out", str(other_out), "--limit", "2"])
-    previous = sys.getprofile()
-    sys.setprofile(hook)
-    try:
-        with caplog.at_level(logging.INFO, logger="kiss.core.memoryfield.evaluate"):
-            assert main([*common, "--out", str(out), "--limit", "10"]) == 0
-    finally:
-        sys.setprofile(previous)
+    with profiled(hook), caplog.at_level(logging.INFO, logger="kiss.core.memoryfield.evaluate"):
+        assert main([*common, "--out", str(out), "--limit", "10"]) == 0
     hook.thread.join(120)
     assert not hook.thread.is_alive() and hook.code == 0
     assert "Waiting for another evaluation of the corpus" in caplog.text
@@ -428,7 +439,7 @@ def test_main_cli_keeps_its_default_outputs_in_the_agents_temp_directory(
 
 
 @live_api
-@requires_openai
+@requires_openai_api_key
 def test_main_cli_with_real_embedding_model(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -479,8 +490,44 @@ def test_a_truncated_probe_cache_is_a_cache_miss(tmp_path: Path) -> None:
     assert cached_llm_probes(memory, [], args) == []
 
 
+def _read_probe_cache(memory: MemoryDir, args: argparse.Namespace, seen: list[object]) -> None:
+    """Record what the probes of *args* raise."""
+    try:
+        cached_llm_probes(memory, [], args)
+    except OSError as error:
+        seen.append(error.errno)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="a named pipe is made with os.mkfifo")
+def test_a_named_pipe_in_the_place_of_the_probe_cache_is_refused_not_waited_on(
+    tmp_path: Path,
+) -> None:
+    """A pipe nobody writes to held the evaluation in ``open`` for good, with the lock of its
+    corpus taken: every later evaluation of that corpus waited behind it."""
+    memory = MemoryDir(tmp_path / "memory")
+    out = tmp_path / "eval" / "results.json"
+    out.parent.mkdir()
+    cache = out.with_name("llm_probes.json")
+    os.mkfifo(cache)
+    args = argparse.Namespace(out=out, llm_probes=0, probe_model="none", seed=0, rebuild=False)
+    seen: list[object] = []
+    caller = threading.Thread(target=_read_probe_cache, args=(memory, args, seen), daemon=True)
+    caller.start()
+    assert_not_waited_on(caller, cache)
+    assert seen == [errno.EINVAL]
+    # --rebuild reads no cache: the one it publishes takes the place of the pipe.
+    args.rebuild = True
+    assert cached_llm_probes(memory, [], args) == []
+    assert json.loads(cache.read_text())["probes"] == []
+    # A cache that is not there is a miss like one that does not parse.
+    args.rebuild = False
+    cache.unlink()
+    assert cached_llm_probes(memory, [], args) == []
+    assert json.loads(cache.read_text())["probes"] == []
+
+
 @live_api
-@requires_anthropic
+@requires_anthropic_api_key
 def test_llm_probes_and_probe_cache(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     db = make_db(tmp_path / "history.db")
     tasks = load_past_tasks(db, limit=10, min_result_chars=10)
@@ -520,9 +567,8 @@ def test_llm_probes_and_probe_cache(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert main(args) == 0
     assert json.loads(out.read_text())["probes"][-1]["query"] == "cached question?"
     # A different probe count invalidates the cache and regenerates.
-    two_probes = [
-        a if a != "1" else "2" for a in args
-    ]  # only "--llm-probes 1" carries the value "1"
+    two_probes = list(args)
+    two_probes[two_probes.index("--llm-probes") + 1] = "2"
     assert main(two_probes) == 0
     regenerated = json.loads(cache.read_text())
     assert regenerated["meta"]["count"] == 2 and len(regenerated["probes"]) == 2

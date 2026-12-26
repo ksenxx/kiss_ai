@@ -24,10 +24,10 @@ around the handler call.  The handler is invoked directly, exactly as
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import signal
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
@@ -56,27 +56,28 @@ class TestSigtermFallbackWithoutThreads(unittest.TestCase):
         )
         loop = asyncio.new_event_loop()
         loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+        self.addCleanup(self._stop_loop, loop, loop_thread)
         loop_thread.start()
-        self.addCleanup(loop_thread.join, 5)
-        self.addCleanup(loop.call_soon_threadsafe, loop.stop)
         server._loop = loop
-        server._shutdown_future = asyncio.run_coroutine_threadsafe(
+        shutdown_future = asyncio.run_coroutine_threadsafe(
             self._make_future(), loop,
         ).result(timeout=5)
+        server._shutdown_future = shutdown_future
 
         with nproc_limit_lowered_to_one():
             # Must not raise out of the signal handler.
             server._handle_shutdown_signal(signal.SIGTERM)
 
         self.assertTrue(server._shutdown_initiated)
-        deadline = time.monotonic() + 5
-        while not server._shutdown_future.done() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertTrue(
-            server._shutdown_future.done(),
-            "the serve loop was never asked to unwind after the thread "
-            "spawn failed",
-        )
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._await_future(shutdown_future), loop,
+            ).result(timeout=5)
+        except concurrent.futures.TimeoutError:
+            self.fail(
+                "the serve loop was never asked to unwind after the thread "
+                "spawn failed",
+            )
         self.assertFalse(
             any(t.name == "kiss-sigterm-shutdown" for t in threading.enumerate()),
         )
@@ -84,6 +85,19 @@ class TestSigtermFallbackWithoutThreads(unittest.TestCase):
     @staticmethod
     async def _make_future() -> asyncio.Future[None]:
         return asyncio.get_running_loop().create_future()
+
+    @staticmethod
+    async def _await_future(fut: asyncio.Future[None]) -> None:
+        await fut
+
+    def _stop_loop(
+        self, loop: asyncio.AbstractEventLoop, loop_thread: threading.Thread,
+    ) -> None:
+        if loop_thread.is_alive():
+            loop.call_soon_threadsafe(loop.stop)
+            loop_thread.join(5)
+        self.assertFalse(loop_thread.is_alive(), "event loop thread did not stop")
+        loop.close()
 
 
 if __name__ == "__main__":

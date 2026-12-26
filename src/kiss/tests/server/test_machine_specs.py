@@ -41,8 +41,10 @@ needs_tools = pytest.mark.skipif(
 
 
 def _tool(*command: str) -> str:
-    """The output of a system tool."""
-    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+    """The output of a system tool, which has 30 seconds to end."""
+    return subprocess.run(
+        command, capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.strip()
 
 
 def _on_a_device(path: str) -> bool | None:
@@ -58,8 +60,10 @@ def _on_a_device(path: str) -> bool | None:
 def test_cores_and_ram_are_the_ones_the_kernel_reports() -> None:
     specs = machine_specs.specs()
     assert list(specs) == ["cores", "ram", "disk"]
-    # A process told its CPU count (as the remote daemon of the /machine tests) counts that.
-    told = os.environ.get("PYTHON_CPU_COUNT", "default")
+    # A process told its CPU count (as the remote daemon of the /machine tests) counts that;
+    # ``-X cpu_count`` comes before ``PYTHON_CPU_COUNT``, which ``-E`` makes it ignore.
+    env = {} if sys.flags.ignore_environment else os.environ
+    told = str(sys._xoptions.get("cpu_count", env.get("PYTHON_CPU_COUNT", "default")))
     kernel = _tool("getconf", "_NPROCESSORS_ONLN")
     assert specs["cores"] == int(kernel if told == "default" else told)
     total = Path("/proc/meminfo").read_text(encoding="ascii").split()
@@ -89,7 +93,8 @@ def test_disk_size_is_the_one_lsblk_and_df_print(tmp_path: Path) -> None:
     for target in _tool("findmnt", "-rno", "TARGET", "-t", "tmpfs").splitlines():
         if _on_a_device(target) is False:
             printed = _tool("df", "-B1", "--output=size", target).split()[-1]
-            mounts.setdefault("memory", (target, int(printed)))
+            mounts["memory"] = (target, int(printed))
+            break
     assert "memory" in mounts, mounts
     for target, size in mounts.values():
         assert machine_specs.disk_bytes(target) == size > 0, mounts

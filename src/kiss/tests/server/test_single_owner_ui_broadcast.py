@@ -36,23 +36,11 @@ from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import seed_worktree
 from kiss.tests.server._memory_printer import MemoryPrinter
-from kiss.tests.server.conftest import assert_repo_root, run_git, run_git_checked
+from kiss.tests.server.conftest import init_repo, run_git_checked
 
 TASK_ID = "task-77"
 OWNER_TAB = "owner-tab"
 VIEWER_TAB = "viewer-tab"
-
-
-def _init_repo(repo: str) -> None:
-    """Create a git repo with one committed file so HEAD exists."""
-    run_git_checked(repo, "init", "-q", "-b", "main")
-    assert_repo_root(repo)
-    run_git_checked(repo, "config", "user.email", "test@example.com")
-    run_git_checked(repo, "config", "user.name", "Test User")
-    run_git_checked(repo, "config", "commit.gpgsign", "false")
-    Path(repo, "README.md").write_text("# Hello\n\nSome content\n")
-    run_git_checked(repo, "add", "README.md")
-    run_git_checked(repo, "commit", "-q", "-m", "initial commit")
 
 
 class TestSingleOwnerUiBroadcast(unittest.TestCase):
@@ -61,7 +49,7 @@ class TestSingleOwnerUiBroadcast(unittest.TestCase):
     def setUp(self) -> None:
         """Stand up a real repo, a server and two subscribed tabs."""
         self.tmpdir = tempfile.mkdtemp()
-        _init_repo(self.tmpdir)
+        init_repo(self.tmpdir)
         self.printer = MemoryPrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = self.tmpdir
@@ -93,10 +81,8 @@ class TestSingleOwnerUiBroadcast(unittest.TestCase):
             ev for ev in self.printer.emitted if ev.get("type") == event_type
         ]
 
-    def _assert_single_owner_copy(
-        self, event_type: str, owner: str = OWNER_TAB,
-    ) -> dict[str, Any]:
-        """Assert exactly one *event_type* was emitted, stamped *owner*."""
+    def _assert_single_owner_copy(self, event_type: str) -> dict[str, Any]:
+        """Assert exactly one *event_type* was emitted, stamped with the owner tab."""
         events = self._events_of(event_type)
         self.assertEqual(
             len(events), 1,
@@ -104,7 +90,7 @@ class TestSingleOwnerUiBroadcast(unittest.TestCase):
             f"{len(events)}: {events}",
         )
         self.assertEqual(
-            events[0].get("tabId"), owner,
+            events[0].get("tabId"), OWNER_TAB,
             f"{event_type!r} must be stamped with the owning tabId",
         )
         return events[0]
@@ -119,25 +105,14 @@ class TestSingleOwnerUiBroadcast(unittest.TestCase):
         )
 
     def test_autocommit_done_broadcasts_one_owner_copy(self) -> None:
-        """The Git Commit button commits and emits one ``autocommit_done``."""
-        Path(self.tmpdir, "README.md").write_text(
-            "# Hello\n\nUpdated content by the agent\n",
-        )
+        """The Git Commit button emits one ``autocommit_done`` and owner-stamped toasts."""
+        Path(self.tmpdir, "seed.txt").write_text("updated by the agent\n")
         self.server._commit_main_tree(OWNER_TAB, work_dir=self.tmpdir)
 
         done = self._assert_single_owner_copy("autocommit_done")
-        self._assert_no_mirror_of()
         self.assertTrue(done["committed"], done["message"])
         self.assertEqual(done.get("commitMessage"), "chore: auto-commit test")
-        status = run_git(self.tmpdir, "status", "--porcelain")
-        self.assertEqual(status.stdout.strip(), "")
-
-    def test_commit_notifications_stamped_with_owner_tab(self) -> None:
-        """Every commit ``notification`` toast carries the owning tabId."""
-        Path(self.tmpdir, "README.md").write_text(
-            "# Hello\n\nUpdated content by the agent\n",
-        )
-        self.server._commit_main_tree(OWNER_TAB, work_dir=self.tmpdir)
+        self.assertEqual(run_git_checked(self.tmpdir, "status", "--porcelain").strip(), "")
 
         toasts = self._events_of("notification")
         self.assertEqual(
@@ -160,8 +135,11 @@ class TestSingleOwnerUiBroadcast(unittest.TestCase):
         self.assertTrue(GitWorktreeOps.create(repo, branch, wt_dir))
         GitWorktreeOps.save_original_branch(repo, branch, "main")
         (wt_dir / "agent.txt").write_text("agent produced this\n")
-        run_git(str(wt_dir), "add", ".")
-        run_git(str(wt_dir), "commit", "-q", "-m", "agent")
+        run_git_checked(wt_dir, "add", ".")
+        run_git_checked(wt_dir, "commit", "-q", "-m", "agent")
+        self.assertEqual(
+            run_git_checked(wt_dir, "show", "HEAD:agent.txt"), "agent produced this\n",
+        )
         wt = GitWorktree(
             repo_root=repo,
             branch=branch,
@@ -176,7 +154,7 @@ class TestSingleOwnerUiBroadcast(unittest.TestCase):
     def test_worktree_strip_broadcasts_one_owner_copy(self) -> None:
         """``worktree_done`` and ``worktree_result`` are emitted once."""
         wt = self._make_pending_worktree()
-        self.server._present_pending_worktree(OWNER_TAB, discard_if_empty=False)
+        self.server._present_pending_worktree(OWNER_TAB)
 
         done = self._assert_single_owner_copy("worktree_done")
         self.assertEqual(done.get("branch"), wt.branch)

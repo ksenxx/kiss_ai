@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pytest
 
+from kiss.core.processes import run_process_group
 from kiss.tests.conftest import posix_only
 
 _PROBE_ENV = "KISS_HOME_CLEANUP_PROBE"
@@ -91,19 +92,18 @@ while True:
 
 
 def _private_env(tmpdir: Path, **extra: str) -> dict[str, str]:
-    """Return the environment for a child whose temp folder is *tmpdir*."""
-    return dict(os.environ, TMPDIR=str(tmpdir), TMP=str(tmpdir), TEMP=str(tmpdir), **extra)
+    """Return the environment for a child whose temp folder is *tmpdir*.
+
+    The parent run's ``PYTEST_ADDOPTS`` (a ``-k`` or ``-m`` that would
+    deselect a nested run's test) is not passed on.
+    """
+    env = {name: value for name, value in os.environ.items() if name != "PYTEST_ADDOPTS"}
+    return dict(env, TMPDIR=str(tmpdir), TMP=str(tmpdir), TEMP=str(tmpdir), **extra)
 
 
 def _run_python(code: str, tmpdir: Path) -> list[str]:
     """Run *code* in a fresh interpreter whose temp folder is *tmpdir*."""
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        env=_private_env(tmpdir),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = run_process_group([sys.executable, "-c", code], 120, env=_private_env(tmpdir))
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.splitlines()
 
@@ -111,15 +111,13 @@ def _run_python(code: str, tmpdir: Path) -> list[str]:
 def _run_nested_pytest(
     test_name: str, tmpdir: Path, **extra: str
 ) -> subprocess.CompletedProcess[str]:
-    """Run one test of this file in a pytest child whose temp folder is *tmpdir*."""
+    """Run one test of this file in a pytest child whose temp folder is *tmpdir*.
+
+    A child left running by the run (one the conftest failed to reap) holds
+    the pipes open: the run then times out and its process group is killed.
+    """
     args = ["-m", "pytest", "-q", "-s", "-p", "no:cacheprovider", f"{__file__}::{test_name}"]
-    return subprocess.run(
-        [sys.executable, *args],
-        env=_private_env(tmpdir, **extra),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return run_process_group([sys.executable, *args], 300, env=_private_env(tmpdir, **extra))
 
 
 def _check_home_location(home: Path, tmpdir: Path) -> None:
@@ -196,11 +194,11 @@ def test_queued_event_at_exit_does_not_recreate_home(tmp_path: Path) -> None:
     """An event still queued at exit is drained before the home is removed."""
     (home,) = _run_python(_QUEUE_EVENT_AT_EXIT, tmp_path)
     if sys.platform == "win32":
-        # The drain reopens history.db and the connection is deliberately
+        # The drain reopens the database and the connection is deliberately
         # left open (see ``_remove_test_kiss_home``); Windows cannot
-        # delete an open file, so only the database may survive.
+        # delete an open file, so only the database's two files may survive.
         leftovers = [p.name for p in Path(home).rglob("*")] if Path(home).exists() else []
-        assert all(name.startswith("history.db") for name in leftovers), leftovers
+        assert all(name.startswith(("history.db", "events.db")) for name in leftovers), leftovers
         return
     assert not Path(home).exists()
     _assert_nothing_left(tmp_path)
@@ -262,10 +260,15 @@ os._exit(0)
 """
 
 # A session that runs until its stdin is closed.
+# The root is published whole (written aside, then renamed) to the file
+# named by argv[1], so the parent never reads a part of it.
 _RUN_UNTIL_STDIN_CLOSES = """
+import os
 import sys
 import kiss.tests.conftest as conftest
-print(conftest._session_tmp_root, flush=True)
+with open(sys.argv[1] + ".new", "w") as out:
+    out.write(str(conftest._session_tmp_root))
+os.replace(sys.argv[1] + ".new", sys.argv[1])
 sys.stdin.read()
 """
 
@@ -302,23 +305,34 @@ def test_next_session_sweeps_the_root_of_a_dead_session(tmp_path: Path) -> None:
 
 
 @posix_only("flock on the root's lock")
-def test_sweep_keeps_the_root_of_a_live_session(tmp_path: Path) -> None:
+def test_sweep_keeps_the_root_of_a_live_session(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory,
+) -> None:
     """A starting session leaves the root of a running session alone."""
+    ready = tmp_path_factory.mktemp("ready") / "root"
     proc = subprocess.Popen(
-        [sys.executable, "-c", _RUN_UNTIL_STDIN_CLOSES],
+        [sys.executable, "-c", _RUN_UNTIL_STDIN_CLOSES, str(ready)],
         env=_private_env(tmp_path),
         stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
         text=True,
     )
     try:
-        assert proc.stdout is not None
-        root = Path(proc.stdout.readline().strip())
+        deadline = time.monotonic() + 120
+        while not ready.exists():
+            assert proc.poll() is None, "the session exited before publishing its root"
+            assert time.monotonic() < deadline, "the session published no root within 120 s"
+            time.sleep(0.02)
+        root = Path(ready.read_text())
         assert root.name.startswith("kiss-pt-"), root
         _run_python(_START_SESSION, tmp_path)
         assert (root / ".lock").is_file()
     finally:
-        proc.communicate(input="", timeout=120)
+        try:
+            proc.communicate(input="", timeout=120)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()  # bounded: the child is killed, and wait reads no pipe
+            raise
     assert proc.returncode == 0
     assert list(tmp_path.iterdir()) == []
 
@@ -331,12 +345,8 @@ def test_multiprocessing_temp_dir_is_left_to_its_finalizer() -> None:
     # dir is too long for a socket path, as ``tmp_path`` is.
     short = Path(tempfile.mkdtemp(prefix="mp", dir="/tmp"))
     try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _MULTIPROCESSING_TEMP_DIR],
-            env=_private_env(short),
-            capture_output=True,
-            text=True,
-            check=False,
+        proc = run_process_group(
+            [sys.executable, "-c", _MULTIPROCESSING_TEMP_DIR], 120, env=_private_env(short),
         )
         assert proc.returncode == 0, proc.stderr
         assert "Traceback" not in proc.stderr, proc.stderr

@@ -15,7 +15,7 @@ rewrites that dodge Edit are refused.
 from __future__ import annotations
 
 import json
-import subprocess
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -30,6 +30,7 @@ from kiss.agents.sorcar.edit_guards import (
     shell_view_target,
 )
 from kiss.agents.sorcar.useful_tools import UsefulTools
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 
 SOURCE = "".join(f"line {i}\n" for i in range(1, 31))
 
@@ -293,7 +294,7 @@ def test_bash_view_of_one_file_counts_as_read(work: Path) -> None:
     assert "line 3" in tools.Bash("sed -n 1,5p a.py", "view")
     assert tools.Edit(str(work / "a.py"), "line 3\n", "line three\n").startswith("Successfully")
     # Forward slashes: the Bash tool is bash on every OS (Git bash on Windows).
-    assert "b = 1" in tools.Bash(f"cd {work.as_posix()} && cat b.py", "view b")
+    assert "b = 1" in tools.Bash(f"cd {shlex.quote(work.as_posix())} && cat b.py", "view b")
     assert tools.Edit(str(work / "b.py"), "b = 1", "b = 2").startswith("Successfully")
     # Two operands, a failing command, or a grep over a directory are not reads.
     (work / "c.py").write_text("c = 1\n")
@@ -301,7 +302,8 @@ def test_bash_view_of_one_file_counts_as_read(work: Path) -> None:
     tools.Bash("cat c.py d.py", "two files")
     assert tools.Edit(str(work / "c.py"), "c = 1", "c = 2").startswith("Error:")
     tools.Bash("grep -n nothing-here d.py", "grep miss (exit 1)")
-    assert tools.Edit(str(work / "d.py"), "d = 1", "d = 2").startswith("Error:")
+    # Checked without an Edit: a refused Edit shows the region and so reads the file.
+    assert not tools._is_read((work / "d.py").resolve())
     assert "d = 1" in tools.Bash("grep -n 'd = ' d.py", "grep hit")
     assert tools.Edit(str(work / "d.py"), "d = 1", "d = 2").startswith("Successfully")
 
@@ -314,7 +316,7 @@ def test_shell_view_target_parsing(work: Path) -> None:
     assert shell_view_target("grep -n -e 'line 1' a.py", str(work)) == a
     assert shell_view_target("head -n 20 a.py", str(work)) == a
     assert shell_view_target("nl a.py | head", str(work)) == a
-    assert shell_view_target(f"cd {work.as_posix()} && sed -n 1,3p a.py", "/") == a
+    assert shell_view_target(f"cd {shlex.quote(work.as_posix())} && sed -n 1,3p a.py", "/") == a
     assert shell_view_target("cat a.py b.py", str(work)) is None
     assert shell_view_target("grep -rn x .", str(work)) is None
     assert shell_view_target("ls a.py", str(work)) is None
@@ -397,17 +399,10 @@ def test_a_shell_view_counts_as_read_only_when_it_showed_something(work: Path) -
 
 def test_read_key_is_shared_between_checkout_and_worktree(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
-    (repo / "src").mkdir()
-    (repo / "src" / "m.py").write_text("v = 1\n")
-    subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"],
-        cwd=repo, check=True,
-    )
+    (repo / "src").mkdir(parents=True)
+    make_repo(repo, {"src/m.py": "v = 1\n"})
     wt = tmp_path / "wt"
-    subprocess.run(["git", "worktree", "add", "-q", str(wt), "-b", "side"], cwd=repo, check=True)
+    git(repo, "worktree", "add", "-q", str(wt), "-b", "side")
     main_file = (repo / "src" / "m.py").resolve()
     wt_file = (wt / "src" / "m.py").resolve()
     assert repo_read_key(main_file) == repo_read_key(wt_file)

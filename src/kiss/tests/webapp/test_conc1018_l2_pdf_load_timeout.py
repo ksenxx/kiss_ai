@@ -33,6 +33,7 @@ from __future__ import annotations
 import time
 from functools import partial
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.tests.server.test_scm_worktrees_and_actions import (
@@ -44,6 +45,7 @@ from kiss.tests.webapp.test_sidebar_menus import (
     _PDFJS_BUILD_GLOB,
     _explorer_row,
     _inject_file_link,
+    _open_explorer,
     _open_page,
     _open_report_pdf,
     _pdf_note,
@@ -95,15 +97,30 @@ def _answer_stand_in(route) -> None:
     route.fulfill(body=_STAND_IN[_file_name(route)], content_type="text/javascript")
 
 
-def _stall_file(name: str):
+def _stall_file(name: str, held: list):
     """A ``_route_pdfjs`` decision that never answers requests for
-    *name* and answers the other pdf.js file from its stand-in."""
+    *name*, keeping their routes in *held* (see ``_abort_held``), and
+    answers the other pdf.js file from its stand-in."""
 
     def decide(route, n):
-        if _file_name(route) != name:
+        if _file_name(route) == name:
+            held.append(route)
+        else:
             _answer_stand_in(route)
 
     return decide
+
+
+def _abort_held(held: list) -> None:
+    """Abort the routes a test held unanswered: neither unrouting nor
+    closing the context settles them, and each would stay a pending
+    Playwright route-handler task of the module's browser.  A route the
+    test answered, or one whose page is gone, is left as it is."""
+    for route in held:
+        try:
+            route.abort()
+        except PlaywrightError:
+            pass
 
 
 def _note_or_report(page, requests: list[str]):
@@ -133,7 +150,8 @@ def _check_stall_reported_then_recovers(browser, harness, stalled: str) -> None:
     the CDN answers again the next viewer draws the page: a timed-out
     load is forgotten like any other failure."""
     context, page, frames = _open_page(browser, harness)
-    requests = _route_pdfjs(context, _stall_file(stalled))
+    held: list = []
+    requests = _route_pdfjs(context, _stall_file(stalled, held))
     try:
         t0 = time.monotonic()
         _open_report_pdf(page)
@@ -142,11 +160,13 @@ def _check_stall_reported_then_recovers(browser, harness, stalled: str) -> None:
         assert _pdf_note(page) == _TIMEOUT_NOTE
         assert requests.count(stalled) == 1
         context.unroute(_PDFJS_BUILD_GLOB)
+        _open_explorer(page)
         _explorer_row(page, "report.pdf").click()
         note.wait_for(state="detached", timeout=15000)
         _wait_pdf_rendered(page)
         assert page.locator(_PDF_VIEWER + " div.content-binary-note").count() == 0
     finally:
+        _abort_held(held)
         context.close()
 
 
@@ -200,18 +220,29 @@ def test_pdf_viewer_timed_out_import_that_later_succeeds_allocates_no_worker_url
         assert _pdf_note(page) == _TIMEOUT_NOTE
         assert len(held) == 1
         page.evaluate(_RECORD_OBJECT_URLS)
-        with page.expect_response(lambda r: "pdf.min.mjs" in r.url, timeout=30000):
-            _answer_stand_in(held[0])
-        # Let the late import settle and its continuation run.
-        page.wait_for_timeout(3000)
+        late = held[0]
+        late.fulfill(
+            body="globalThis.__lateImport = true;\n" + _STAND_IN["pdf.min.mjs"],
+            content_type="text/javascript",
+        )
+        # The released module has run; the viewer's import() of it
+        # settled before a second import() of the same URL does, so a
+        # task after that one its continuation has run too.
+        page.wait_for_function("() => globalThis.__lateImport === true", timeout=30000)
+        page.evaluate(
+            "url => import(url).then(() => new Promise(r => setTimeout(r, 0)))",
+            late.request.url,
+        )
         assert page.evaluate("window.__objectUrls") == []
         context.unroute(_PDFJS_BUILD_GLOB)
+        _open_explorer(page)
         _explorer_row(page, "report.pdf").click()
         note.wait_for(state="detached", timeout=15000)
         _wait_pdf_rendered(page)
         urls = page.evaluate("window.__objectUrls")
         assert urls.count("text/javascript") == 1, urls
     finally:
+        _abort_held(held)
         context.close()
 
 

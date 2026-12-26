@@ -32,7 +32,6 @@ signalable by a non-root test run). No mocks, patches, or fakes.
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from contextlib import ExitStack
 
@@ -69,8 +68,6 @@ def test_profile_locked_by_unsignalable_live_process_is_in_use(tmp_path) -> None
 
 
 @posix_only("Chromium's SingletonLock symlink is the POSIX profile lock")
-
-
 def test_profile_locked_by_own_live_process_is_in_use(tmp_path) -> None:
     """A lock held by our own live process (signalable) reads as in-use."""
     profile = tmp_path / "profile_alive"
@@ -80,11 +77,8 @@ def test_profile_locked_by_own_live_process_is_in_use(tmp_path) -> None:
 
 def test_profile_locked_by_dead_process_is_free(tmp_path) -> None:
     """A lock whose PID no longer exists reads as free (stale lock)."""
-    proc = subprocess.Popen(["true"])
-    proc.wait()
-    pid = proc.pid
     profile = tmp_path / "profile_dead"
-    _make_lock(profile, pid)
+    _make_lock(profile, 2**22 + 1)  # above every POSIX pid_max: never a live process
     assert _profile_lock_state(str(profile))[1] is False
 
 

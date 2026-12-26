@@ -59,8 +59,10 @@ from kiss.agents.sorcar.shell_scan import (
     _SUBSTITUTIONS,
     ELSEWHERE,
     SHELLS,
+    TOO_DEEP_VERDICT,
     Group,
     SimpleCommand,
+    TooDeepError,
     Word,
     _continued,
     bash_path,
@@ -2392,6 +2394,13 @@ def _heredoc_writes(
             (:func:`heredoc_guard`).
         cdpath: The ``CDPATH`` the command's shell inherits there
             (:func:`heredoc_guard`).
+
+    Raises:
+        TooDeepError: The command nests past what the scan reads.
+        RecursionError: It pipes the here-document through more groups
+            than the stack holds: the walk takes frames for each group
+            piped into the next (``cat <<EOF | { cat; } | { cat; }
+            ...``), which no nesting limit bounds.
     """
     writes: list[tuple[str | None, Word]] = []
     # the guard follows a function's body where a call runs it: its input is the call's
@@ -2597,8 +2606,16 @@ def heredoc_targets(command: str) -> list[str]:
 
     Args:
         command: The shell command as the model wrote it.
+
+    Raises:
+        TooDeepError: The command nests, or pipes its here-documents
+            through groups, past what the scan reads.
     """
-    return [word.text for _, word in _heredoc_writes(command, None, copies_only=False)]
+    try:
+        writes = _heredoc_writes(command, None, copies_only=False)
+    except RecursionError:  # groups piped into groups (:func:`_heredoc_writes`)
+        raise TooDeepError(TOO_DEEP_VERDICT) from None
+    return [word.text for _, word in writes]
 
 
 def heredoc_guard(
@@ -2645,12 +2662,19 @@ def heredoc_guard(
     Returns:
         :data:`HEREDOC_VERDICT` or :data:`HEREDOC_UNRESOLVED_VERDICT` for
         the first such file, else :data:`HEREDOC_UNKNOWN_VERDICT` when a
-        command only the shell knows reads a here-document, or ``None``
-        when the command may run.
+        command only the shell knows reads a here-document,
+        :data:`TOO_DEEP_VERDICT` when it pipes one through more groups
+        than the walk can follow, or ``None`` when the command may run.
+
+    Raises:
+        TooDeepError: The command nests past what the scan reads.
     """
+    try:
+        writes = _heredoc_writes(command, cwd, copies_only=True, isdir=isdir, cdpath=cdpath)
+    except RecursionError:  # groups piped into groups (:func:`_heredoc_writes`)
+        return TOO_DEEP_VERDICT
     unknown = None
-    for directory, target in _heredoc_writes(
-            command, cwd, copies_only=True, isdir=isdir, cdpath=cdpath):
+    for directory, target in writes:
         if directory == _UNKNOWN_READER:
             unknown = unknown or HEREDOC_UNKNOWN_VERDICT.format(command=target.text)
             continue

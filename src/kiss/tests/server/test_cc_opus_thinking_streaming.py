@@ -15,122 +15,12 @@ returns.  This defeats streaming for the text panel.
 """
 
 import json
-import subprocess
-from typing import Any
 
 from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
-from kiss.tests.core.models.test_cc_opus_thinking_streaming import (  # noqa: F401
-    _build_fake_popen_class,
-    _FakeStdout,
-    _make_stream_events_with_text_deltas,
-)
-
-
-def _make_stream_events_with_tool_call() -> list[dict[str, Any]]:
-    """Build cc/opus stream with text + tool call JSON."""
-    tool_call_json = json.dumps(
-        {"tool_calls": [{"name": "Bash", "arguments": {"command": "ls"}}]}
-    )
-    return [
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_start",
-                "content_block": {"type": "text", "text": ""},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "I'll list "},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "the files.\n\n"},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": tool_call_json},
-            },
-        },
-        {"type": "stream_event", "event": {"type": "content_block_stop"}},
-        {
-            "type": "result",
-            "result": "I'll list the files.\n\n" + tool_call_json,
-            "usage": {"input_tokens": 10, "output_tokens": 15},
-        },
-    ]
-
-
-def _make_stream_events_with_thinking_and_text() -> list[dict[str, Any]]:
-    """Build cc/sonnet-like stream: thinking_delta events + text_delta events."""
-    return [
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_start",
-                "content_block": {"type": "thinking", "thinking": ""},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "thinking_delta", "thinking": "I need to "},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "thinking_delta", "thinking": "think about this."},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "signature_delta", "signature": "sig"},
-            },
-        },
-        {"type": "stream_event", "event": {"type": "content_block_stop"}},
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_start",
-                "content_block": {"type": "text", "text": ""},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "The answer "},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "is 42."},
-            },
-        },
-        {"type": "stream_event", "event": {"type": "content_block_stop"}},
-        {
-            "type": "result",
-            "result": "The answer is 42.",
-            "usage": {"input_tokens": 10, "output_tokens": 8},
-        },
-    ]
+from kiss.tests.conftest import cli_printing
+from kiss.tests.core.models.cc_stream_events import cc_stream_events
 
 
 class TestCCOpusTextStreamingInToolMode:
@@ -162,15 +52,13 @@ class TestCCOpusTextStreamingInToolMode:
         )
         m.initialize("test")
 
-        events = _make_stream_events_with_text_deltas()
-        fake_popen = _build_fake_popen_class(events)
-
-        original_popen = subprocess.Popen
-        subprocess.Popen = fake_popen  # type: ignore[assignment,misc]
-        try:
+        # Opus: an empty thinking block (signature only), then text chunks.
+        events = cc_stream_events(
+            ["Let me ", "analyze ", "this problem."], thinking=[], signature="abc123",
+            usage={"input_tokens": 10, "output_tokens": 5},
+        )
+        with cli_printing("claude", events):
             m.generate_and_process_with_tools({"dummy": lambda: "ok"})
-        finally:
-            subprocess.Popen = original_popen  # type: ignore[assignment,misc]
 
         key = printer._task_key()
         with printer._lock:
@@ -201,15 +89,12 @@ class TestCCOpusTextStreamingInToolMode:
         )
         m.initialize("test")
 
-        events = _make_stream_events_with_thinking_and_text()
-        fake_popen = _build_fake_popen_class(events)
-
-        original_popen = subprocess.Popen
-        subprocess.Popen = fake_popen  # type: ignore[assignment,misc]
-        try:
+        events = cc_stream_events(
+            ["The answer ", "is 42."], thinking=["I need to ", "think about this."],
+            signature="sig", usage={"input_tokens": 10, "output_tokens": 8},
+        )
+        with cli_printing("claude", events):
             m.generate_and_process_with_tools({"dummy": lambda: "ok"})
-        finally:
-            subprocess.Popen = original_popen  # type: ignore[assignment,misc]
 
         key = printer._task_key()
         with printer._lock:
@@ -251,17 +136,17 @@ class TestCCOpusTextStreamingInToolMode:
         )
         m.initialize("test")
 
-        events = _make_stream_events_with_tool_call()
-        fake_popen = _build_fake_popen_class(events)
-
-        original_popen = subprocess.Popen
-        subprocess.Popen = fake_popen  # type: ignore[assignment,misc]
-        try:
+        tool_call_json = json.dumps(
+            {"tool_calls": [{"name": "Bash", "arguments": {"command": "ls"}}]}
+        )
+        events = cc_stream_events(
+            ["I'll list ", "the files.\n\n", tool_call_json],
+            usage={"input_tokens": 10, "output_tokens": 15},
+        )
+        with cli_printing("claude", events):
             function_calls, content, _ = m.generate_and_process_with_tools(
                 {"Bash": lambda command: "ok"}
             )
-        finally:
-            subprocess.Popen = original_popen  # type: ignore[assignment,misc]
 
         key = printer._task_key()
         with printer._lock:

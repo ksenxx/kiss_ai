@@ -8,9 +8,10 @@ Spin up a real :class:`kiss.server.web_server.RemoteAccessServer` with a
 temporary local endpoint file (the :class:`DaemonRunApiHarness` from
 ``test_append_basic_tools``) and drive ``kiss.server.sorcar.run``
 against it with an ``sea_path`` SEA.  The only
-replaced boundary is the LLM itself: the per-session executor's
-:meth:`kiss.core.kiss_agent.KISSAgent.run` is swapped for a stub that
-records the ``llm_call_hook`` / ``tool_call_hook`` it was handed, so
+stand-in is the LLM itself, the harness's loopback model server: the
+entry of the real per-session executor
+(:meth:`kiss.core.kiss_agent.KISSAgent.run`) is watched to record the
+``llm_call_hook`` / ``tool_call_hook`` it was handed, so
 the daemon's full run pipeline — ``run`` command dispatch → worker
 thread → ``apply_sea`` hook staging →
 ``ChatSorcarAgent.run`` → ``SorcarAgent.run`` →
@@ -47,7 +48,7 @@ class AgentScriptHooksApiTest(DaemonRunApiHarness):
         """Return the single task-executor ``KISSAgent.run`` record.
 
         Args:
-            calls: The record list filled by the executor stub.
+            calls: The record list ``_record_sessions`` fills.
 
         Returns:
             The one recorded call whose arguments carry
@@ -115,7 +116,7 @@ class AgentScriptHooksApiTest(DaemonRunApiHarness):
         veto) and stamps the script's marker files.
         """
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with SEA hooks",
             work_dir=self.repo,
@@ -164,7 +165,7 @@ class AgentScriptHooksApiTest(DaemonRunApiHarness):
         messages alone and allow every tool call.
         """
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task without hooks",
             work_dir=self.repo,
@@ -201,7 +202,7 @@ class AgentScriptHooksApiTest(DaemonRunApiHarness):
             ''',
         )
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with a default tool hook",
             work_dir=self.repo,
@@ -212,7 +213,8 @@ class AgentScriptHooksApiTest(DaemonRunApiHarness):
         assert result.success is True
         call = self._executor_call(calls)
         assert callable(call["llm_call_hook"]), call
-        assert call["llm_call_hook"]([1, 2, 3]) == [3, 2, 1]
+        first, second = {"role": "user", "content": "one"}, {"role": "user", "content": "two"}
+        assert call["llm_call_hook"]([first, second]) == [second, first]
         assert callable(call["tool_call_hook"]), call
         assert call["tool_call_hook"]("Bash", {"command": "ls"}) == ALLOW
 
@@ -237,7 +239,7 @@ class AgentScriptHooksApiTest(DaemonRunApiHarness):
             ''',
         )
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with a broken hook getter",
             work_dir=self.repo,
@@ -261,7 +263,7 @@ class AgentScriptHooksApiTest(DaemonRunApiHarness):
         normally with callable hooks instead of crashing the executor.
         """
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         events: list[dict[str, Any]] = []
         self._raw_daemon_run(
             {"llmCallHook": "evil-string", "toolCallHook": 123},

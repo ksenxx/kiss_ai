@@ -44,8 +44,9 @@ const {openSettings, typeInto} = require('./settings_helpers');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {typeAndSend} = require('./attachment_helpers');
 
-const {test, report} = makeRunner();
+// The runner closes the pages a test built when it has ended.
 const pages = [];
+const {test, report} = makeRunner({windows: pages});
 
 /**
  * A page whose file pickers are captured instead of opened natively and
@@ -870,8 +871,6 @@ async function main() {
   });
 
   report('audit1101_W4_picker_owner_model_draft');
-  await sleep(0);
-  for (const win of pages) win.close();
 }
 
 main().catch(err => {

@@ -6,17 +6,21 @@
 """Simple Flask server for visualizing agent trajectories."""
 
 import argparse
+import json
 import logging
 import os
+import stat
 import sys
 import threading
-import time
 import webbrowser
 from datetime import datetime
 from pathlib import Path
 
 import yaml
-from flask import Flask, jsonify, render_template
+from flask import Flask, Response, jsonify, render_template
+from werkzeug.serving import make_server
+
+from kiss.server.helpers import media_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +30,19 @@ _WALK_SKIP_DIRS = frozenset(
     {".git", "node_modules", "__pycache__", ".venv", "venv", "site-packages"}
 )
 
-template_dir = Path(__file__).parent / "templates"
-app = Flask(__name__, template_folder=str(template_dir))
+_WORKTREES_DIR_NAME = ".kiss-worktrees"
+
+_SCRATCH_DIR_NAME = "tmp"
+"""The scratch folder of the agents' tasks, in the checkout and in each of its worktrees.
+
+:func:`discover_job_dirs` does not enter it: it holds no jobs of the
+project, and on a machine that has run many tasks it holds millions of
+directories, minutes of walking per ``/api/jobs`` request.  A directory
+of this name anywhere else (a worktree, a folder of the project) is
+searched like any other.
+"""
+
+app = Flask(__name__)
 app.json.sort_keys = False  # type: ignore[attr-defined]  # Preserve key order in JSON
 ARTIFACT_DIR: Path | None = None
 
@@ -45,19 +60,34 @@ def _parse_trajectory_yaml(file_path: Path) -> dict:
         including name, id, timestamps, model, command, step counts, budget info,
         and the actual messages.
     """
-    with file_path.open("r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
+    # O_NONBLOCK: opening a FIFO named like a trajectory must not block
+    # until a writer appears; the fstat then rejects anything not regular.
+    fd = os.open(file_path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{file_path} is not a regular file")
+        with open(fd, encoding="utf-8", closefd=False) as f:
+            data = yaml.safe_load(f) or {}
+    finally:
+        os.close(fd)
 
-    messages = data.get("messages")
     agent_cfg = (data.get("config") or {}).get("agent") or {}
-    agent_max_budget = (
-        agent_cfg.get("max_agent_budget")
-        or data.get("max_agent_budget")
-        or data.get("total_budget")
-        or 0.0
+    # The effective budget of the run (``total_budget``) first, then the
+    # keys of older trajectory files; ``is not None`` keeps a zero cap.
+    agent_max_budget = next(
+        (
+            value
+            for value in (
+                data.get("total_budget"),
+                data.get("max_agent_budget"),
+                agent_cfg.get("max_agent_budget"),
+            )
+            if value is not None
+        ),
+        0.0,
     )
 
-    return {
+    record = {
         "name": data.get("name", "Unknown"),
         "id": data.get("id", 0),
         "run_start_timestamp": data.get("run_start_timestamp", 0),
@@ -70,8 +100,13 @@ def _parse_trajectory_yaml(file_path: Path) -> dict:
         "max_tokens": data.get("max_tokens", 0),
         "agent_budget_used": data.get("budget_used", 0.0),
         "agent_max_budget": agent_max_budget,
-        "messages": messages,
+        "messages": data.get("messages"),
     }
+    # Strict JSON for both endpoints: YAML dates and binary become strings,
+    # and a NaN or infinity (which browsers' JSON.parse rejects) raises here,
+    # inside the caller's per-file error boundary.
+    normalized: dict = json.loads(json.dumps(record, default=str, allow_nan=False))
+    return normalized
 
 
 def _parse_state_dir_timestamp(state_dir: str) -> datetime:
@@ -88,9 +123,8 @@ def _parse_state_dir_timestamp(state_dir: str) -> datetime:
         if len(parts) >= 7 and parts[0] == "job":
             yyyy, mo, dd, hh, mm, ss = map(int, parts[1:7])
             return datetime(yyyy, mo, dd, hh, mm, ss)
-    except (ValueError, IndexError):
+    except (ValueError, OverflowError):
         logger.debug("Exception caught", exc_info=True)
-        pass
     return datetime.min
 
 
@@ -98,16 +132,15 @@ def _project_root_for(artifact_dir: Path) -> Path | None:
     """Return the project root for a standard jobs directory layout.
 
     Args:
-        artifact_dir: Path to the jobs directory.
+        artifact_dir: Resolved path to the jobs directory.
 
     Returns:
         The project root (the parent of ``.kiss.artifacts``) when
         ``artifact_dir`` follows the standard ``<root>/.kiss.artifacts/jobs``
         layout, or ``None`` otherwise.
     """
-    resolved = artifact_dir.resolve()
-    if resolved.name == "jobs" and resolved.parent.name == _ARTIFACTS_DIR_NAME:
-        return resolved.parent.parent
+    if artifact_dir.name == "jobs" and artifact_dir.parent.name == _ARTIFACTS_DIR_NAME:
+        return artifact_dir.parent.parent
     return None
 
 
@@ -135,12 +168,12 @@ def _add_job_dirs(jobs_dir: Path, found: dict[str, Path]) -> None:
         # separately so the walk neither crashes nor keeps pointing at a
         # copy that no longer exists.
         try:
-            job_mtime = job_dir.stat().st_mtime
+            job_mtime = job_dir.stat().st_mtime_ns
         except OSError:
             # The candidate itself is gone; keep whatever was recorded.
             continue
         try:
-            existing_mtime = existing.stat().st_mtime
+            existing_mtime = existing.stat().st_mtime_ns
         except OSError:
             # The recorded copy was pruned but this same-named candidate
             # survives: adopt it instead of leaving a dead path mapped.
@@ -148,6 +181,11 @@ def _add_job_dirs(jobs_dir: Path, found: dict[str, Path]) -> None:
             continue
         if job_mtime > existing_mtime:
             found[job_dir.name] = job_dir
+
+
+def _is_checkout_root(directory: Path, project_root: Path) -> bool:
+    """Return whether *directory* is the checkout at *project_root* or one of its worktrees."""
+    return directory == project_root or directory.parent == project_root / _WORKTREES_DIR_NAME
 
 
 def discover_job_dirs(artifact_dir: Path) -> dict[str, Path]:
@@ -158,7 +196,9 @@ def discover_job_dirs(artifact_dir: Path) -> dict[str, Path]:
     layout, also discovers jobs stored in any other ``.kiss.artifacts/jobs``
     directory beneath the project root - including git worktrees under
     ``.kiss-worktrees/`` and nested artifact directories - so the viewer
-    aggregates jobs from every run.
+    aggregates jobs from every run.  The directories named in
+    :data:`_WALK_SKIP_DIRS` are not searched, nor is the scratch folder
+    of the checkout and of each worktree (:data:`_SCRATCH_DIR_NAME`).
 
     Args:
         artifact_dir: The primary jobs directory.
@@ -166,18 +206,22 @@ def discover_job_dirs(artifact_dir: Path) -> dict[str, Path]:
     Returns:
         Mapping of job directory name to its absolute path.
     """
+    primary = artifact_dir.resolve()
     found: dict[str, Path] = {}
-    _add_job_dirs(artifact_dir, found)
+    _add_job_dirs(primary, found)
 
-    project_root = _project_root_for(artifact_dir)
+    project_root = _project_root_for(primary)
     if project_root is not None:
         for dirpath, dirnames, _ in os.walk(project_root):
             current = Path(dirpath)
             if current.name == "jobs" and current.parent.name == _ARTIFACTS_DIR_NAME:
-                _add_job_dirs(current, found)
+                if current != primary:  # already scanned above
+                    _add_job_dirs(current, found)
                 dirnames[:] = [d for d in dirnames if d == _ARTIFACTS_DIR_NAME]
             else:
                 dirnames[:] = [d for d in dirnames if d not in _WALK_SKIP_DIRS]
+                if _SCRATCH_DIR_NAME in dirnames and _is_checkout_root(current, project_root):
+                    dirnames.remove(_SCRATCH_DIR_NAME)
     return found
 
 
@@ -189,12 +233,26 @@ def find_job_dir(artifact_dir: Path, job_name: str) -> Path | None:
         job_name: Name of the job directory to locate.
 
     Returns:
-        The absolute path to the job directory, or ``None`` if not found.
+        The absolute path to the job directory the listing shows for
+        ``job_name`` (the newest copy), or ``None`` if not listed.
     """
-    direct = artifact_dir / job_name
-    if direct.is_dir():
-        return direct
     return discover_job_dirs(artifact_dir).get(job_name)
+
+
+def _trajectory_files(job_dir: Path) -> list[Path]:
+    """Return the regular ``trajectories/trajectory_*.yaml`` files of a job, sorted.
+
+    Args:
+        job_dir: The job directory.
+
+    Returns:
+        The trajectory files (a directory or FIFO matching the pattern is skipped).
+    """
+    return sorted(
+        path
+        for path in (job_dir / "trajectories").glob("trajectory_*.yaml")
+        if path.is_file()
+    )
 
 
 def list_jobs(artifact_dir: Path) -> list[dict]:
@@ -210,20 +268,10 @@ def list_jobs(artifact_dir: Path) -> list[dict]:
         List of job info dictionaries sorted by creation time (newest first),
         each containing 'name' and 'trajectory_count' keys.
     """
-    jobs = []
-    for name, job_dir in discover_job_dirs(artifact_dir).items():
-        trajectories_dir = job_dir / "trajectories"
-        trajectory_count = (
-            len(list(trajectories_dir.glob("trajectory_*.yaml")))
-            if trajectories_dir.exists()
-            else 0
-        )
-        jobs.append(
-            {
-                "name": name,
-                "trajectory_count": trajectory_count,
-            }
-        )
+    jobs = [
+        {"name": name, "trajectory_count": len(_trajectory_files(job_dir))}
+        for name, job_dir in discover_job_dirs(artifact_dir).items()
+    ]
 
     jobs.sort(key=lambda x: _parse_state_dir_timestamp(str(x["name"])), reverse=True)
     return jobs
@@ -232,7 +280,10 @@ def list_jobs(artifact_dir: Path) -> list[dict]:
 def _trajectory_sort_key(trajectory: dict) -> float:
     """Sort key for trajectories: ascending run start timestamp (0 when missing or malformed)."""
     value = trajectory.get("run_start_timestamp", 0)
-    return float(value) if isinstance(value, (int, float)) else 0.0
+    try:
+        return float(value) if isinstance(value, (int, float)) else 0.0
+    except OverflowError:  # an integer beyond the float range
+        return 0.0
 
 
 def load_job_trajectories(
@@ -261,13 +312,19 @@ def load_job_trajectories(
         job_dir = find_job_dir(artifact_dir, job_name)
     if job_dir is None:
         return trajectories
-    for file_path in sorted((job_dir / "trajectories").glob("trajectory_*.yaml")):
+    for file_path in _trajectory_files(job_dir):
         try:
             trajectories.append(_parse_trajectory_yaml(file_path))
         except Exception:
             logger.debug("Error loading %s", file_path, exc_info=True)
     trajectories.sort(key=_trajectory_sort_key)
     return trajectories
+
+
+@app.get("/media/theme.js")
+def app_theme() -> Response:
+    """Use the daemon's appearance script when this viewer runs on its own."""
+    return Response(media_bytes("theme.js"), mimetype="text/javascript")
 
 
 @app.route("/")
@@ -303,15 +360,14 @@ def get_job_trajectories(job_name: str):
 
     Returns:
         JSON response containing a list of trajectory dictionaries, or an error
-        response with status 400 for invalid job names, 404 if job not found,
-        or 500 if the artifact directory is not set.
+        response with status 404 if the job is not listed, or 500 if the
+        artifact directory is not set.
     """
     if ARTIFACT_DIR is None:
         return jsonify({"error": "Artifact directory not set"}), 500
 
-    if "/" in job_name or "\\" in job_name or ".." in job_name:
-        return jsonify({"error": "Invalid job name"}), 400
-
+    # Exact membership in the listing's ``job_*`` names: no name with a
+    # path separator or a ``.``/``..`` segment can match one.
     job_dir = find_job_dir(ARTIFACT_DIR, job_name)
     if job_dir is None:
         return jsonify({"error": f"Job '{job_name}' not found"}), 404
@@ -322,11 +378,12 @@ def get_job_trajectories(job_name: str):
 def main():
     """Main entry point for the server.
 
-    Parses command-line arguments, validates the artifact directory, and starts
-    the Flask development server for trajectory visualization.
+    Parses command-line arguments, validates the artifact directory, binds
+    the server, opens the browser at the bound address and serves until
+    interrupted.
 
     Returns:
-        None. Exits with status 1 if the artifact directory does not exist.
+        None. Exits with status 1 if the artifact directory is not a directory.
     """
     global ARTIFACT_DIR
 
@@ -334,7 +391,7 @@ def main():
     parser.add_argument(
         "artifact_dir",
         type=str,
-        help="Path to the artifact directory containing trajectory files",
+        help="Path to the jobs directory containing the job_* directories",
     )
     parser.add_argument(
         "--host",
@@ -346,27 +403,30 @@ def main():
         "--port",
         type=int,
         default=5050,
-        help="Port to bind to (default: 5050)",
+        help="Port to bind to, 0 for any free port (default: 5050)",
     )
 
     args = parser.parse_args()
     ARTIFACT_DIR = Path(args.artifact_dir)
 
-    if not ARTIFACT_DIR.exists():
-        print(f"Error: Artifact directory '{ARTIFACT_DIR}' does not exist")
+    if not ARTIFACT_DIR.is_dir():
+        print(f"Error: Artifact directory '{ARTIFACT_DIR}' is not a directory")
         sys.exit(1)
 
-    url = f"http://{args.host}:{args.port}"
-    print("Starting trajectory visualizer server...")
+    server = make_server(args.host, args.port, app, threaded=True)
+    host = f"[{args.host}]" if ":" in args.host else args.host  # IPv6 literal
+    url = f"http://{host}:{server.server_port}"
     print(f"Artifact directory: {ARTIFACT_DIR}")
-    print(f"Server running at {url}")
-
-    def _open_browser() -> None:
-        time.sleep(2)
-        webbrowser.open(url)
-
-    threading.Thread(target=_open_browser, daemon=True).start()
-    app.run(host=args.host, port=args.port, debug=False)
+    print(f"Server running at {url}", flush=True)
+    # The socket is already listening, so the browser's request waits in
+    # its backlog; a thread, because a console browser blocks until it exits.
+    threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

@@ -8,6 +8,11 @@
 (function () {
   'use strict';
 
+  // The page this file was loaded into.  A watch is told of a change
+  // after the script that made it has ended: a window that was closed
+  // meanwhile has no global `document` any more, and still this one.
+  const doc = document;
+
   // Every colour, radius and duration is a design token that main.css
   // defines on :root (remote-codex.css re-derives the theme-dependent
   // ones on body.remote-chat, so the light theme of the remote page
@@ -300,6 +305,23 @@
     '@media (width <= 480px) {' +
     '  .tips-optout { flex: 1 1 100%; order: 1; justify-content: flex-start; }' +
     '}' +
+    // Under a finger each button keeps its drawn size and gets a box
+    // around it (::before) that takes its presses over 44px each way
+    // at least, as the page gives its own small buttons ("Touch
+    // targets" in main.css), and the row of the checkbox grows to
+    // that height. The 30px close and 28px expand buttons need a
+    // 15px gap for their press boxes to meet without overlapping.
+    // The header supplies 8px of it.
+    '@media (pointer: coarse) {' +
+    '  .tips-close, .tips-prev, .tips-next { position: relative; }' +
+    '  :is(.tips-close, .tips-copy, .tips-prev, .tips-next)::before {' +
+    '    content: "";' +
+    '    position: absolute;' +
+    '    inset: min(0px, (100% - var(--touch-min, 44px)) / 2);' +
+    '  }' +
+    '  .tips-close { margin-right: 7px; }' +
+    '  .tips-optout { min-height: var(--touch-min, 44px); }' +
+    '}' +
     '.tips-close:focus-visible, .tips-prev:focus-visible,' +
     '.tips-next:focus-visible, .tips-copy:focus-visible,' +
     '.tips-optout input:focus-visible {' +
@@ -423,14 +445,107 @@
   const TIPS_ID = 'tips-region';
 
   /**
+   * The tips that show, or null.  The ones that are leaving the page
+   * (KissTipsPanel.leave) are closed for it: only their picture is
+   * still there.
+   */
+  function shownTips() {
+    return doc.querySelector('kiss-tips-panel:not([data-leaving])');
+  }
+
+  /**
    * Tell the Tips button of the Settings whether the tips show: it
    * toggles them, wherever they are.
    */
   function syncTipsButton() {
-    const btn = document.getElementById('tips-btn');
+    const btn = doc.getElementById('tips-btn');
     if (!btn) return;
-    const open = document.querySelector('kiss-tips-panel') !== null;
-    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.setAttribute('aria-expanded', shownTips() ? 'true' : 'false');
+  }
+
+  // How the rows of the Settings glide to where the tips put them
+  // (glide): as long as the stylesheet's slow changes (--dur-slow).
+  // It fills backwards: a busy page draws a frame a hair before the
+  // start the browser gave the glide, and a row is where it sets out
+  // from in that frame, not where it ends.
+  const GLIDE = {duration: 200, easing: 'ease-out', fill: 'backwards'};
+  // The glides under way: they end before the next ones set out, and
+  // each is let go when it is over (onGlideOver): none keeps the row
+  // it moved, tips that have left since among them.
+  const glides = new Set();
+
+  /**
+   * A glide (the target of *event*) has run to its end or was
+   * cancelled: it is let go.
+   */
+  function onGlideOver(event) {
+    glides.delete(event.target);
+  }
+
+  /**
+   * The boxes that move when tips unfold or fold among the rows of
+   * *form* in the Settings *settings*: those rows, and what stands
+   * beside the form and beside every box around it up to the section
+   * that scrolls.  None of them is inside another.
+   */
+  function rowsOf(form, settings) {
+    const rows = Array.from(form.children);
+    for (
+      let box = form;
+      box.parentElement !== settings;
+      box = box.parentElement
+    )
+      for (const beside of box.parentElement.children)
+        if (beside !== box) rows.push(beside);
+    return rows;
+  }
+
+  /** How far down the window each of *rows* is drawn now. */
+  function topsOf(rows) {
+    return rows.map(row => row.getBoundingClientRect().top);
+  }
+
+  /**
+   * The *rows* were drawn at *tops* and have been laid out anew since
+   * (the tips came or left, the Settings scrolled to show them): each
+   * one that is seen in *settings* before or after glides from where
+   * it was to where it is, by a slide, which needs no layout.  They
+   * are there at once where motion is unwanted, and in a page that
+   * has no presence helper (main.js).
+   */
+  function glide(rows, tops, settings) {
+    for (const slide of glides) slide.cancel();
+    glides.clear();
+    const presence = window.KissPresence;
+    if (!presence || presence.atOnce(settings)) return;
+    const view = settings.getBoundingClientRect();
+    rows.forEach((row, at) => {
+      const box = row.getBoundingClientRect();
+      const by = tops[at] - box.top;
+      const seen =
+        Math.min(tops[at], box.top) < view.bottom &&
+        Math.max(tops[at], box.top) + box.height > view.top;
+      if (!seen || Math.abs(by) < 1) return;
+      const slide = row.animate({translate: [`0 ${by}px`, '0 0']}, GLIDE);
+      slide.onfinish = onGlideOver;
+      slide.oncancel = onGlideOver;
+      glides.add(slide);
+    });
+  }
+
+  /**
+   * Take *el* out of the flow of its rows, drawn where it stands: the
+   * rows close over its place while its picture fades there.
+   */
+  function liftOut(el) {
+    const box = el.getBoundingClientRect();
+    const frame = el.offsetParent;
+    const edge = frame.getBoundingClientRect();
+    el.style.cssText =
+      'position: absolute;' +
+      `left: ${box.left - edge.left - frame.clientLeft + frame.scrollLeft}px;` +
+      `top: ${box.top - edge.top - frame.clientTop + frame.scrollTop}px;` +
+      `width: ${box.width}px; height: ${box.height}px;`;
   }
 
   class KissTipsPanel extends HTMLElement {
@@ -444,26 +559,26 @@
       // to it.  Null for the tips the daemon opens.
       this.opener = null;
       const root = this.attachShadow({mode: 'open'});
-      const style = document.createElement('style');
+      const style = doc.createElement('style');
       style.textContent = PANEL_CSS;
       root.appendChild(style);
 
-      const panel = document.createElement('div');
+      const panel = doc.createElement('div');
       panel.className = 'tips-panel';
       panel.setAttribute('role', 'region');
       panel.setAttribute('aria-label', 'Tips');
 
-      const header = document.createElement('div');
+      const header = doc.createElement('div');
       header.className = 'tips-header';
-      const icon = document.createElement('span');
+      const icon = doc.createElement('span');
       icon.className = 'tips-icon';
       icon.innerHTML = TIP_ICON_SVG;
-      const title = document.createElement('span');
+      const title = doc.createElement('span');
       title.className = 'tips-title';
       title.textContent = 'Tips';
-      this._counter = document.createElement('span');
+      this._counter = doc.createElement('span');
       this._counter.className = 'tips-counter';
-      this._close = document.createElement('button');
+      this._close = doc.createElement('button');
       this._close.className = 'tips-close';
       this._close.type = 'button';
       this._close.setAttribute('aria-label', 'Close tips');
@@ -475,36 +590,36 @@
       // The button that makes the tips fill the window is a child of
       // this element (media/panelExpand.js): it shows here, the last
       // button of the header.
-      header.appendChild(document.createElement('slot'));
+      header.appendChild(doc.createElement('slot'));
 
-      const progress = document.createElement('div');
+      const progress = doc.createElement('div');
       progress.className = 'tips-progress';
-      this._progressBar = document.createElement('div');
+      this._progressBar = doc.createElement('div');
       this._progressBar.className = 'tips-progress-bar';
       progress.appendChild(this._progressBar);
 
-      this._body = document.createElement('div');
+      this._body = doc.createElement('div');
       this._body.className = 'tips-body';
 
-      const footer = document.createElement('div');
+      const footer = doc.createElement('div');
       footer.className = 'tips-footer';
-      this._prev = document.createElement('button');
+      this._prev = doc.createElement('button');
       this._prev.className = 'tips-prev';
       this._prev.type = 'button';
       this._prev.textContent = 'Previous';
-      this._next = document.createElement('button');
+      this._next = doc.createElement('button');
       this._next.className = 'tips-next';
       this._next.type = 'button';
       this._next.textContent = 'Next';
-      const optOutLabel = document.createElement('label');
+      const optOutLabel = doc.createElement('label');
       optOutLabel.className = 'tips-optout';
-      this._optOut = document.createElement('input');
+      this._optOut = doc.createElement('input');
       this._optOut.type = 'checkbox';
       this._optOut.className = 'tips-optout-input';
       this.showOptOut();
       optOutLabel.appendChild(this._optOut);
       optOutLabel.appendChild(
-        document.createTextNode("Don't show tips automatically"),
+        doc.createTextNode("Don't show tips automatically"),
       );
       footer.appendChild(this._prev);
       footer.appendChild(optOutLabel);
@@ -527,19 +642,26 @@
     }
 
     /**
-     * Move `delta` tips (-1 / +1), clamped to the list.  The paging
-     * button that reached its end is disabled; when it had the focus
-     * the other one takes it: a disabled control takes no key, so the
-     * arrows and Escape would stop answering there.
+     * Move `delta` tips (-1 / +1), clamped to the list, the new tip
+     * shown from its top.  The focus stays in the tips, so the arrows
+     * and Escape go on answering: on a control of the old tip (its
+     * Copy button, a link), which goes with it, or on a paging button
+     * that reached its end (a disabled control takes no key), it moves
+     * to the paging button of this direction, or the other one when
+     * that one is disabled.
      */
     _step(delta) {
       const target = this._index + delta;
       if (target < 0 || target >= this._tips.length) return;
+      const inTip = this._body.contains(this.shadowRoot.activeElement);
       this._index = target;
       this._update();
+      this._body.scrollTop = 0;
       const focused = this.shadowRoot.activeElement;
-      if (focused && focused.disabled) {
-        (delta < 0 ? this._next : this._prev).focus();
+      if (inTip || (focused && focused.disabled)) {
+        const ahead = delta < 0 ? this._prev : this._next;
+        const back = delta < 0 ? this._next : this._prev;
+        (ahead.disabled ? back : ahead).focus();
       }
     }
 
@@ -553,12 +675,19 @@
      * that closes the tips goes no further, so the Settings they are
      * unfolded in stay open.  While the tips fill the window (the
      * page marks them ``kiss-expanded``: panelExpand.js), Escape is
-     * left to the page, which gives the window back first.
+     * left to the page, which gives the window back first.  That is
+     * asked of panelExpand.js where the page has it: a press that
+     * makes them fill the window may still wait for its frame, and the
+     * asking makes it first.
      */
     _handleKeyDown(event) {
       if (!event.composedPath().includes(this)) return;
       if (event.key === 'Escape') {
-        if (this.classList.contains('kiss-expanded')) return;
+        const expand = window.PanelExpand;
+        const fills = expand
+          ? expand.expanded() === this
+          : this.classList.contains('kiss-expanded');
+        if (fills) return;
         event.preventDefault();
         event.stopPropagation();
         this.close();
@@ -572,24 +701,41 @@
      * Close the tips.  A focus the close would strand (inside them, or
      * already on <body>: Safari does not focus a clicked button) goes
      * back to what opened them; a focus that has moved on to the page
-     * stays where it is.
+     * stays where it is.  The focus goes back without scrolling the
+     * page to it: the reader of the transcript stays where they are.
      */
     close() {
-      const active = document.activeElement;
+      const active = doc.activeElement;
       // Inside them: in their shadow tree (the focus is on the host
       // then) or on a child the page shows through their slot (the
       // button that makes them fill the window: panelExpand.js).
-      const stranded = this.contains(active) || active === document.body;
+      const stranded = this.contains(active) || active === doc.body;
       const target = this._returnFocus;
-      this.remove();
-      if (
-        stranded &&
-        target &&
-        target !== document.body &&
-        document.contains(target)
-      ) {
-        target.focus();
+      this.leave();
+      if (stranded && target && target !== doc.body && doc.contains(target)) {
+        target.focus({preventScroll: true});
       }
+    }
+
+    /**
+     * Leave the page.  The tips are closed for it at once (shownTips):
+     * they give their id up, and nothing of them can be reached.  Their
+     * picture fades (KissPresence.remove of main.js) and they are
+     * removed then; at once in a page without that helper.  Unfolded
+     * in the Settings that are on screen, the picture fades out of the
+     * flow while the rows glide over its place.
+     */
+    leave() {
+      this.removeAttribute('id');
+      const presence = window.KissPresence;
+      const settings = this.offsetParent && this.closest('#settings-panel');
+      const rows = settings ? rowsOf(this.parentElement, settings) : [];
+      const tops = topsOf(rows);
+      if (settings) liftOut(this);
+      if (presence) presence.remove(this);
+      else this.remove();
+      if (settings) glide(rows, tops, settings);
+      syncTipsButton();
     }
 
     /**
@@ -618,7 +764,7 @@
       syncTipsButton();
       // Closing hands the focus back to the button that opened the
       // tips, else to what had it when the daemon's tips came up.
-      this._returnFocus = this.opener || document.activeElement;
+      this._returnFocus = this.opener || doc.activeElement;
       if (this.opener) {
         // The press asked for the tips: all of them come into view in
         // the Settings, which scroll, and the focus moves into them.
@@ -640,7 +786,7 @@
       if (md && typeof md.parse === 'function') {
         this._body.innerHTML = md.parse(text);
       } else {
-        const pre = document.createElement('pre');
+        const pre = doc.createElement('pre');
         pre.textContent = text;
         this._body.replaceChildren(pre);
       }
@@ -656,11 +802,11 @@
     _addCopyButtons() {
       for (const pre of this._body.querySelectorAll('pre')) {
         if (!pre.querySelector('code')) continue;
-        const wrapper = document.createElement('div');
+        const wrapper = doc.createElement('div');
         wrapper.className = 'tips-code';
         pre.parentNode.insertBefore(wrapper, pre);
         wrapper.appendChild(pre);
-        const btn = document.createElement('button');
+        const btn = doc.createElement('button');
         btn.className = 'tips-copy';
         btn.type = 'button';
         btn.textContent = 'Copy';
@@ -679,22 +825,70 @@
 
   customElements.define('kiss-tips-panel', KissTipsPanel);
 
+  // The watch of the Settings that tips unfold in (onSettingsChanged).
+  // It is made when tips first unfold there, not when the page loads:
+  // the watches of one change are told in the order they were made,
+  // and the page's own (main.js rowWatch), which decides whether the
+  // Settings stay drawn while they close, has to be told before it.
+  let settingsWatch = null;
+
+  /**
+   * The Settings (the target of *records*) changed their classes.  Tips
+   * unfolded in Settings that closed (main.js drops their `open` class)
+   * fold, like the question and the help unfolded there (main.js
+   * resetInlineConfirms): the Settings never reopen on tips left
+   * unfolded.  Settings that the page keeps drawn while they close
+   * are on screen for the tips (KissTipsPanel.leave): their picture
+   * fades out of the flow, and no row moves late in what is still seen.
+   */
+  function onSettingsChanged(records) {
+    const settings = records[0].target;
+    const unfolded = shownTips();
+    if (
+      unfolded &&
+      settings.contains(unfolded) &&
+      !settings.classList.contains('open')
+    ) {
+      unfolded.leave();
+    }
+  }
+
   /**
    * Mount the tips in the flow of the page: right after the row of the
    * Tips button when its press opens them (`opener`), else as a row of
    * the host at the top of the chat pane (chat.html #chat-panels;
-   * <body> on a page without it).
+   * <body> on a page without it).  Under the button they fade in
+   * (KissPresence.come of main.js) while the rows of the Settings
+   * glide to where the tips, and the scroll that shows all of them,
+   * put them; a row of the chat pane comes as the stylesheet has its
+   * panels come.
    */
   function showTipsPanel(tips, opener) {
-    const el = document.createElement('kiss-tips-panel');
+    const el = doc.createElement('kiss-tips-panel');
     el.id = TIPS_ID;
     el.tips = tips;
     if (opener) {
       el.opener = opener;
-      opener.closest('.config-update-row').after(el);
+      const row = opener.closest('.config-update-row');
+      const settings = opener.closest('#settings-panel');
+      const rows = rowsOf(row.parentElement, settings);
+      const tops = topsOf(rows);
+      row.after(el);
+      // The tips ride with the row they unfold under.
+      tops.push(tops[rows.indexOf(row)] + el.offsetTop - row.offsetTop);
+      rows.push(el);
+      if (window.KissPresence) window.KissPresence.come(el);
+      glide(rows, tops, settings);
+      if (!settingsWatch) {
+        settingsWatch = new MutationObserver(onSettingsChanged);
+        settingsWatch.observe(settings, {
+          attributes: true,
+          attributeFilter: ['class'],
+        });
+      }
     } else {
       el.className = 'tips-pane-row';
-      (document.getElementById('chat-panels') || document.body).appendChild(el);
+      (doc.getElementById('chat-panels') || doc.body).appendChild(el);
     }
     return el;
   }
@@ -707,27 +901,18 @@
   /**
    * Wire the Tips button of the Settings: a press unfolds the tips
    * under its row, or folds the open ones wherever they are; the button
-   * says which (aria-expanded) and names them (aria-controls).  The
-   * tips unfolded in the Settings fold when the Settings close (main.js
-   * drops their `open` class), like the question and the help unfolded
-   * there (main.js resetInlineConfirms): the Settings never reopen on
-   * tips left unfolded.
+   * says which (aria-expanded) and names them (aria-controls).
    */
   function wireTipsButton() {
-    const btn = document.getElementById('tips-btn');
+    const btn = doc.getElementById('tips-btn');
     if (!btn) return;
     btn.setAttribute('aria-controls', TIPS_ID);
     syncTipsButton();
     btn.addEventListener('click', () => {
-      const open = document.querySelector('kiss-tips-panel');
+      const open = shownTips();
       if (open) open.close();
       else showTipsPanel(configuredTips(), btn);
     });
-    const settings = btn.closest('#settings-panel');
-    new MutationObserver(() => {
-      const unfolded = settings.querySelector('kiss-tips-panel');
-      if (unfolded && !settings.classList.contains('open')) unfolded.remove();
-    }).observe(settings, {attributes: true, attributeFilter: ['class']});
   }
 
   wireTipsButton();
@@ -742,7 +927,7 @@
   function shouldAutoShow(cfg) {
     if (!cfg || !cfg.show || readOptOut()) return false;
     if (configuredTips().length === 0) return false;
-    if (document.body.querySelector('kiss-tips-panel')) return false;
+    if (shownTips()) return false;
     if (!cfg.version) return true;
     return cfg.version !== shownVersion && readSeenVersion() !== cfg.version;
   }
@@ -755,9 +940,27 @@
    */
   function applyTipsConfig(cfg) {
     window.__TIPS__ = cfg;
-    const open = document.querySelector('kiss-tips-panel');
+    const open = shownTips();
     if (open) open.showOptOut();
-    if (!shouldAutoShow(cfg)) return;
+    // Windows of the profile that load at the same moment check and
+    // claim a version one at a time: the first opens the tips, the
+    // others find the version seen.  Without locks (a page not served
+    // securely, or one whose site data is blocked, where the request is
+    // refused) each window checks on its own.
+    if (cfg && cfg.version && navigator.locks) {
+      navigator.locks
+        .request('kiss-tips-auto-open', () => autoShow(cfg))
+        .catch(e => {
+          if (e && e.name === 'SecurityError') autoShow(cfg);
+        });
+    } else {
+      autoShow(cfg);
+    }
+  }
+
+  /** Open the tips for *cfg* when due and it is still the page's config. */
+  function autoShow(cfg) {
+    if (window.__TIPS__ !== cfg || !shouldAutoShow(cfg)) return;
     showTipsPanel(cfg.tips);
     if (cfg.version) writeSeenVersion(cfg.version);
   }

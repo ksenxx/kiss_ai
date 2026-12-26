@@ -23,8 +23,8 @@ tool's stdout pipe:
 from __future__ import annotations
 
 import os
+import selectors
 import shlex
-import signal
 import sys
 import time
 from pathlib import Path
@@ -38,52 +38,69 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _assert_alive_and_kill(pid_file: Path) -> None:
-    """Assert the pid recorded in *pid_file* is alive, then SIGKILL it.
+def _readable(fd: int, timeout: float) -> bool:
+    """Whether *fd* turns readable within *timeout* seconds (no select() fd limit)."""
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        return bool(sel.select(timeout))
 
-    Used by the background-job survival tests: the recorded child must
-    have outlived the Bash call (the old deadline group-kill would have
-    SIGKILLed it before Bash returned), and is then reaped so no test
-    process leaks past the suite.
 
-    Bash returns at pipe-EOF, which the launching subshell delivers the
-    moment it forks the job — typically a few milliseconds BEFORE the
-    job's ``echo $$ > pid_file`` runs.  Checking existence immediately
-    would race that startup (observed: file appears ~5 ms after Bash
-    returns), so the pid file is polled briefly first.  The survival
-    property is still fully checked: a child SIGKILLed by the old
-    deadline group-kill either never writes the file or fails the
-    liveness probe below.
+def _at_eof(fd: int, timeout: float) -> bool:
+    """Whether the non-blocking FIFO *fd* reads as closed by its writers within *timeout* seconds.
+
+    Polled with reads: neither kqueue nor poll of macOS wakes for a FIFO
+    whose last writer closed before the wait began.
     """
-    # Poll for parseable *content*, not mere existence: the shell
-    # redirect creates the file empty before echo writes the PID, so an
-    # existence check can win the race and read ''.
-    deadline = time.monotonic() + 10
-    pid_text = ""
-    while time.monotonic() < deadline:
-        if pid_file.exists():
-            pid_text = pid_file.read_text().strip()
-            if pid_text.isdigit():
-                break
-        time.sleep(0.01)
-    assert pid_text.isdigit(), "background child never started"
-    pid = int(pid_text)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        pytest.fail(f"background child {pid} was killed by the Bash deadline")
-    finally:
+    deadline = time.monotonic() + timeout
+    while True:
         try:
-            os.kill(pid, signal.SIGKILL)
-        except (OSError, ValueError):
-            pass
+            return os.read(fd, 1) == b""
+        except BlockingIOError:  # a writer still holds the FIFO open
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
 
 
-def _background_job_command(pid_file: Path) -> str:
-    """Shell snippet: record the job's pid in *pid_file*, then sleep."""
+def _appears(path: Path, timeout: float) -> bool:
+    """Whether *path* exists within *timeout* seconds."""
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def _background_job_command(control: Path) -> str:
+    """Shell snippet of a job controlled through files in the folder *control*.
+
+    It answers a ``ping`` file with a ``pong`` file, exits once a
+    ``release`` file appears and touches ``gone`` on its way out.  It
+    gives up on its own after 60 s, so a test that failed before
+    releasing it leaks nothing for long.  No pid is ever signalled: a
+    pid read from a file may name a stranger once the job is reaped.
+    """
     return (
-        f"echo $$ > {shlex.quote(str(pid_file))}; exec sleep 30"
+        f"cd {shlex.quote(str(control))} || exit 1; n=0; "
+        "while [ ! -f release ] && [ $n -lt 1200 ]; do "
+        "if [ -f ping ]; then touch pong; fi; n=$((n+1)); sleep 0.05; done; touch gone"
     )
+
+
+def _assert_alive_then_release(control: Path) -> None:
+    """Assert the job of :func:`_background_job_command` still answers, then end it.
+
+    Used by the background-job survival tests: the ping is sent after
+    Bash returned, so the pong proves the job outlived the call (the old
+    deadline group-kill SIGKILLed it before Bash returned; a zombie does
+    not answer).
+    """
+    (control / "ping").touch()
+    try:
+        assert _appears(control / "pong", 10), "background child was killed by the Bash deadline"
+    finally:
+        (control / "release").touch()
+    assert _appears(control / "gone", 10), "background child did not exit on release"
 
 
 def test_background_child_in_group_does_not_block_past_timeout(
@@ -97,20 +114,22 @@ def test_background_child_in_group_does_not_block_past_timeout(
     shell exited on time, so nothing timed out and nothing may be
     killed.
     """
-    pid_file = tmp_path / "child.pid"
     lines: list[str] = []
     tools = UsefulTools(stream_callback=lines.append, work_dir=str(tmp_path))
     start = time.monotonic()
-    out = tools.Bash(
-        f"sh -c {shlex.quote(_background_job_command(pid_file))} & echo launched",
-        "background child holds pipe",
-        timeout_seconds=2,
-    )
-    elapsed = time.monotonic() - start
-    assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s on background child"
-    assert "launched" in out
-    assert "timeout" not in out.lower()
-    _assert_alive_and_kill(pid_file)
+    try:
+        out = tools.Bash(
+            f"sh -c {shlex.quote(_background_job_command(tmp_path))} & echo launched",
+            "background child holds pipe",
+            timeout_seconds=2,
+        )
+        elapsed = time.monotonic() - start
+        assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s on background child"
+        assert "launched" in out
+        assert "timeout" not in out.lower()
+        _assert_alive_then_release(tmp_path)
+    finally:
+        (tmp_path / "release").touch()
 
 
 def test_cd_prefixed_nohup_background_job_survives_deadline(
@@ -126,46 +145,50 @@ def test_cd_prefixed_nohup_background_job_survives_deadline(
     while returning this very success-looking output (observed killing
     whole background pytest runs ~300 s after launch).
     """
-    pid_file = tmp_path / "job.pid"
-    job = _background_job_command(pid_file)
+    job = _background_job_command(tmp_path)
     log = tmp_path / "job.log"
     lines: list[str] = []
     tools = UsefulTools(stream_callback=lines.append, work_dir=str(tmp_path))
     start = time.monotonic()
-    out = tools.Bash(
-        f"cd {shlex.quote(str(tmp_path))} && "
-        f"nohup sh -c {shlex.quote(job)} > {shlex.quote(str(log))} 2>&1 "
-        "< /dev/null & echo ok",
-        "cd && nohup launch",
-        timeout_seconds=2,
-    )
-    elapsed = time.monotonic() - start
-    assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s on nohup launch"
-    assert "ok" in out
-    assert "timeout" not in out.lower()
-    _assert_alive_and_kill(pid_file)
+    try:
+        out = tools.Bash(
+            f"cd {shlex.quote(str(tmp_path))} && "
+            f"nohup sh -c {shlex.quote(job)} > {shlex.quote(str(log))} 2>&1 "
+            "< /dev/null & echo ok",
+            "cd && nohup launch",
+            timeout_seconds=2,
+        )
+        elapsed = time.monotonic() - start
+        assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s on nohup launch"
+        assert "ok" in out
+        assert "timeout" not in out.lower()
+        _assert_alive_then_release(tmp_path)
+    finally:
+        (tmp_path / "release").touch()
 
 
 def test_non_streaming_cd_prefixed_nohup_job_survives_deadline(
     tmp_path: Path,
 ) -> None:
     """Non-streaming path of the same incident: the job must survive."""
-    pid_file = tmp_path / "job.pid"
-    job = _background_job_command(pid_file)
+    job = _background_job_command(tmp_path)
     tools = UsefulTools(work_dir=str(tmp_path))
     start = time.monotonic()
-    out = tools.Bash(
-        f"cd {shlex.quote(str(tmp_path))} && "
-        f"nohup sh -c {shlex.quote(job)} > /dev/null 2>&1 "
-        "< /dev/null & echo ok",
-        "non-streaming cd && nohup launch",
-        timeout_seconds=2,
-    )
-    elapsed = time.monotonic() - start
-    assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s on nohup launch"
-    assert "ok" in out
-    assert "timeout" not in out.lower()
-    _assert_alive_and_kill(pid_file)
+    try:
+        out = tools.Bash(
+            f"cd {shlex.quote(str(tmp_path))} && "
+            f"nohup sh -c {shlex.quote(job)} > /dev/null 2>&1 "
+            "< /dev/null & echo ok",
+            "non-streaming cd && nohup launch",
+            timeout_seconds=2,
+        )
+        elapsed = time.monotonic() - start
+        assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s on nohup launch"
+        assert "ok" in out
+        assert "timeout" not in out.lower()
+        _assert_alive_then_release(tmp_path)
+    finally:
+        (tmp_path / "release").touch()
 
 
 @pytest.mark.slow
@@ -178,12 +201,8 @@ def test_out_of_group_child_does_not_block_forever(tmp_path: Path) -> None:
     of blocking until the escaped child exits, and the output streamed
     before the deadline must be preserved.
     """
-    pid_file = tmp_path / "escaped.pid"
-    escaper = (
-        "import os,time; os.setsid(); "
-        f"open({str(pid_file)!r},'w').write(str(os.getpid())); "
-        "time.sleep(30)"
-    )
+    job = _background_job_command(tmp_path)
+    escaper = f"import os; os.setsid(); os.execvp('sh', ['sh', '-c', {job!r}])"
     escape = (
         f"{shlex.quote(sys.executable)} -c {shlex.quote(escaper)} & echo escaped"
     )
@@ -196,13 +215,9 @@ def test_out_of_group_child_does_not_block_forever(tmp_path: Path) -> None:
         assert elapsed < 20, f"Bash blocked for {elapsed:.1f}s on escaped child"
         assert "escaped" in out
         # Prove the scenario was real: the escaped child outlived the call.
-        assert pid_file.exists(), "escaped child never started"
+        _assert_alive_then_release(tmp_path)
     finally:
-        if pid_file.exists():
-            try:
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
-            except (OSError, ValueError):
-                pass
+        (tmp_path / "release").touch()
 
 
 def test_non_streaming_background_child_returns_real_output(
@@ -216,15 +231,19 @@ def test_non_streaming_background_child_returns_real_output(
     """
     tools = UsefulTools(work_dir=str(tmp_path))
     start = time.monotonic()
-    out = tools.Bash(
-        "(sleep 30) & echo launched",
-        "non-streaming background child",
-        timeout_seconds=2,
-    )
-    elapsed = time.monotonic() - start
-    assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s on background child"
-    assert "launched" in out
-    assert "timeout" not in out.lower()
+    try:
+        out = tools.Bash(
+            f"sh -c {shlex.quote(_background_job_command(tmp_path))} & echo launched",
+            "non-streaming background child",
+            timeout_seconds=2,
+        )
+        elapsed = time.monotonic() - start
+        assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s on background child"
+        assert "launched" in out
+        assert "timeout" not in out.lower()
+        _assert_alive_then_release(tmp_path)
+    finally:
+        (tmp_path / "release").touch()
 
 
 def test_non_streaming_genuine_timeout_still_reported(tmp_path: Path) -> None:
@@ -273,22 +292,35 @@ def test_raising_stream_callback_propagates_and_kills_command(
 
     Pre-existing semantics (callback ran on the tool's calling thread):
     the exception escapes ``Bash`` and the process group is killed.  The
-    reader-thread rewrite must preserve both.
+    reader-thread rewrite must preserve both.  Before its first line the
+    shell opens a separate FIFO and writes a marker; it holds the writer
+    until it exits.  EOF after the marker positively proves termination,
+    unlike a missing ping response from a live but descheduled shell.
     """
-    marker = tmp_path / "kept-running"
 
     def boom(_line: str) -> None:
         raise RuntimeError("callback exploded")
 
     tools = UsefulTools(stream_callback=boom, work_dir=str(tmp_path))
+    lifecycle = tmp_path / "lifecycle.fifo"
+    os.mkfifo(lifecycle)
+    reader = os.open(lifecycle, os.O_RDONLY | os.O_NONBLOCK)
     start = time.monotonic()
-    with pytest.raises(RuntimeError, match="callback exploded"):
-        tools.Bash(
-            f"echo first; sleep 30; touch {shlex.quote(str(marker))}",
-            "callback failure",
-            timeout_seconds=60,
-        )
-    elapsed = time.monotonic() - start
-    assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s after callback error"
-    time.sleep(0.5)
-    assert not marker.exists(), "command survived the callback failure"
+    try:
+        with pytest.raises(RuntimeError, match="callback exploded"):
+            tools.Bash(
+                f"exec 9>{shlex.quote(str(lifecycle))}; printf 'ready\\n' >&9; "
+                f"echo first; {_background_job_command(tmp_path)}",
+                "callback failure",
+                timeout_seconds=60,
+            )
+        elapsed = time.monotonic() - start
+        assert elapsed < 15, f"Bash blocked for {elapsed:.1f}s after callback error"
+        assert _readable(reader, 10), "command never opened its lifecycle pipe"
+        assert os.read(reader, 6) == b"ready\n", "command never published its lifecycle"
+        assert _at_eof(reader, 10), "command survived the callback failure"
+    finally:
+        try:
+            (tmp_path / "release").touch()
+        finally:
+            os.close(reader)

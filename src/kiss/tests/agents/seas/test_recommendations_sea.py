@@ -23,14 +23,18 @@ sidebar reads.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sqlite3
 import sys
 import threading
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
+from types import CodeType
 from typing import Any
 
 import pytest
@@ -42,7 +46,9 @@ from kiss.agents.sorcar import persistence as th
 from kiss.agents.sorcar import sea_commands
 from kiss.agents.sorcar.history_columns import CRON_TASK_MARKER
 from kiss.agents.third_party_agents.whatsapp.whatsapp_sea import _config as whatsapp_config
+from kiss.core import tool_interrupt
 from kiss.core.file_lock import exclusive_file_lock, lock_exclusive
+from kiss.core.utils import replace_waiting_for_readers
 from kiss.server import sidebar_panels
 from kiss.tests.agents.seas.conftest import persist_task, run_sea
 from kiss.tests.agents.seas.sea_contract import (
@@ -56,6 +62,9 @@ from kiss.tests.agents.sorcar.local_model_server import (
     tool_call_body,
 )
 from kiss.tests.agents.third_party_agents.whatsapp_bridge import make_messages_db
+from kiss.tests.conftest import posix_only
+from kiss.tests.core.test_guest_single_user import _one_user
+from kiss.tests.server.pause import LineStep
 
 FIFTY = [
     "Fix the failing parser test in parser.py",
@@ -95,6 +104,50 @@ TOOL_NAMES = {
 ON_SHOW = "tasks the user started while it was on show"
 """What the click report says of each list, before the number of those tasks."""
 
+ONE_USER = r"""
+import json, sys
+from functools import partial
+from pathlib import Path
+
+from kiss.agents.seas.recommendations import feedback
+from kiss.agents.seas.recommendations import recommendations_sea as sea
+from kiss.agents.sorcar import sea_commands
+from kiss.core import guest, user_context
+
+root, home = Path(sys.argv[1]), Path(sys.argv[2])
+fifty = [f"Tidy the notes of meeting {number}" for number in range(50)]
+out = {
+    "saved": sea.save_recommendations(fifty),
+    "clicked": feedback.record_click(fifty[3], 4, 50, fifty, 1.0),
+    "connectors": [sea_commands.caller_runs_connector(name) for name in ("email", "brave")],
+    "typed": sea.user_tasks(),
+}
+out["kept"] = sorted(path.name for path in home.glob("recommendation*"))
+store = root / "store"
+changes = [
+    partial(feedback.record_list, fifty), partial(feedback.forget_list, 1.0),
+    partial(feedback.record_click, fifty[3], 4, 50, fifty, 2.0),
+    partial(sea.save_recommendations, fifty),
+]
+out["closed"] = []
+with user_context.use(user_context.UserContext("ann@example.com", store, root / "home")):
+    for change in changes:
+        try:
+            change()
+        except FileNotFoundError as closed:
+            out["closed"].append(str(closed))
+    out["read"] = [sea.open_recommendations(), feedback.load_feedback()]
+    try:
+        sea_commands.caller_runs_connector("brave")
+    except guest.Refused as refusal:
+        out["connector"] = str(refusal)
+out["store"] = store.exists()
+out["shown"] = [len(sea.open_recommendations()["tasks"]), len(feedback.load_feedback()["lists"])]
+out["private"] = sorted(name for name in sys.modules if name.split(".")[0] == "singularity")
+print(json.dumps(out))
+"""
+"""A process of an installation with one user that stores a list, then works in a guest context."""
+
 
 def _persist(
     task: str,
@@ -127,8 +180,9 @@ def _tool_names(tools: list[Any]) -> list[str]:
     return [tool.__name__ for tool in tools]
 
 
-def test_sea_methods_and_prompt_follow_the_contract() -> None:
+def test_sea_methods_and_prompt_follow_the_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     """The SEA pins its run: its own tools, no built-in tools, no budget of its own."""
+    monkeypatch.setenv("KISS_USE_MEMORY", "1")  # the memory tools, whatever the shell set
     agent = RecommendationsSea()
     assert agent.system_prompt("ASSEMBLED") == sea.SYSTEM_PROMPT
     for name in sorted(TOOL_NAMES - {"memory_search", "memory_read"}):
@@ -155,9 +209,18 @@ def test_sea_methods_and_prompt_follow_the_contract() -> None:
     )
     assert (
         agent.prompt("now")
+        == agent.prompt("")
         == agent.prompt("anything else")
         == ("Suggest 50 tasks from my recent work and my connected apps.")
     )
+    # The procedure a guest of a machine with several users is given differs in the memory
+    # tools it names (step 2 and the lesson that refers to it), and in nothing else.
+    assert "`memory_list`" in sea.GUEST_MEMORY_STEP and "`memory_read`" in sea.GUEST_MEMORY_STEP
+    head, tail = sea.SYSTEM_PROMPT.split(sea.MEMORY_STEP)
+    assert sea.GUEST_SYSTEM_PROMPT.split(sea.GUEST_MEMORY_STEP) == [
+        head, tail.replace("memory_pull calls", "memory_read calls"),
+    ]
+    assert "memory_pull" not in sea.GUEST_SYSTEM_PROMPT
     assert _tool_names(agent.tools([])) == [
         "recent_tasks",
         "connected_apps",
@@ -360,6 +423,20 @@ def test_recent_tasks_leaves_out_an_attempt_the_user_made_again(empty_history: N
     ]
 
 
+def test_recent_tasks_lists_an_owners_scheduled_run_the_rules_do_not_know(
+    empty_history: None,
+) -> None:
+    """The owner's rows are told apart by the automation rules alone, not by their cron mark."""
+    # An ``in_chat`` job of an ordinary prompt that works in a folder of its own.
+    _persist(
+        "Water the plants", 3600, result="Watered", success=True,
+        work_dir="/home/me/garden", extra={"is_cron": True},
+    )
+    assert sea.Readers().recent_tasks().splitlines() == [
+        "- 1h ago | /home/me/garden | ok | Water the plants -> Watered",
+    ]
+
+
 def test_age_text_and_result_clipping() -> None:
     """Ages read to the minute in d, h and m; a long result is clipped with an ellipsis."""
     assert sea._age(0) == sea._age(119) == "1m"
@@ -375,6 +452,12 @@ def test_age_text_and_result_clipping() -> None:
     assert sea._plain("  a \n b  ", 10) == "a b"
     clipped = sea._plain("word " * 100, sea.MAX_RESULT_CHARS)
     assert len(clipped) == sea.MAX_RESULT_CHARS and clipped.endswith("…")
+    # A "<" that no ">" closes is no tag.  Text full of them is read once: looked for at
+    # each "<" in turn, the ">" that is not there cost a pass over the rest every time.
+    assert sea._plain("<b>a</b> < b", 10) == "a < b"
+    started = time.thread_time()  # the CPU of this thread: a stalled runner costs it nothing
+    assert sea._plain("a>" + "<" * 400_000, 10) == "a><<<<<<<…"
+    assert time.thread_time() - started < 10
 
 
 def test_connected_apps_names_the_signed_in_channels(no_connected_apps: Path) -> None:
@@ -397,6 +480,9 @@ def test_memory_read_tools_follow_the_memory_toggle(monkeypatch: pytest.MonkeyPa
         "clicked_recommendations",
         "save_recommendations",
     ]
+    # The procedure is the same one: its step 2 says what the error of a memory tool means.
+    assert RecommendationsSea().system_prompt("") == sea.SYSTEM_PROMPT
+    assert "a memory tool error or an empty memory just means" in sea.MEMORY_STEP
     monkeypatch.setenv("KISS_USE_MEMORY", "1")
     tools = sea.memory_read_tools()
     assert _tool_names(tools) == ["memory_search", "memory_pull", "memory_read"]
@@ -422,6 +508,12 @@ def test_save_and_load_recommendations(empty_history: None, recommendations_path
     )
     assert sea.save_recommendations([*FIFTY[:49], "  "]) == (
         "Error: pass exactly 50 non-empty tasks (got 50)."
+    )
+    # Fifty suggestions are fifty different ones, whatever their case and spacing.
+    twice = [*FIFTY[:48], FIFTY[3].upper(), FIFTY[0].replace(" ", "  ")]
+    assert sea.save_recommendations(twice) == (
+        "Error: these repeat an earlier sentence of the list (each is named with the one "
+        "it repeats); replace them and call again with all 50: #49 (#4), #50 (#1)."
     )
     assert not path.exists()
     before = time.time()
@@ -509,6 +601,37 @@ def test_a_task_the_user_ran_is_deleted_from_the_list_and_not_stored_again(
     ) == ["", "", "ok", "ok"]
 
 
+def test_a_suggestion_the_card_has_shown_leaves_the_list(
+    empty_history: None, recommendations_path: Path,
+) -> None:
+    """``recommendationSeen`` deletes its sentence from the stored list, and nothing else."""
+    assert sea.save_recommendations(FIFTY) == "Saved 50 recommendations."
+    assert sea.add_recommendations(["Reply to Ada's question"]) == 1
+    generated = sea.load_recommendations()["generatedAt"]
+    record = feedback.load_feedback()
+    # The sentence is found as requests are compared: whatever its case and spacing.
+    assert sea.drop_recommendation(f"  {FIFTY[3].upper()}\n") is True
+    left = ["Reply to Ada's question", *FIFTY[:3], *FIFTY[4:]]
+    assert json.loads(recommendations_path.read_text()) == {
+        "generatedAt": generated, "tasks": left, "added": left[:1],
+    }
+    # The command of the page does the same; an added suggestion leaves `added` too.
+    sidebar_panels.recommendation_seen({"type": "recommendationSeen", "task": left[0]})
+    assert json.loads(recommendations_path.read_text()) == {
+        "generatedAt": generated, "tasks": left[1:],
+    }
+    # A sentence the list does not hold, and a command that names none, write nothing.
+    written = recommendations_path.stat()
+    assert sea.drop_recommendation(FIFTY[3]) is False
+    assert sea.drop_recommendation("") is False
+    sidebar_panels.recommendation_seen({"type": "recommendationSeen", "task": 7})
+    sidebar_panels.recommendation_seen({"type": "recommendationSeen"})
+    untouched = recommendations_path.stat()
+    assert (untouched.st_ino, untouched.st_mtime_ns) == (written.st_ino, written.st_mtime_ns)
+    # The lists it was shown in stay recorded: the next run learns that it was left alone.
+    assert feedback.load_feedback() == record
+
+
 def _open_into(answers: list[dict[str, Any]]) -> None:
     """Append the recommendations on show now to *answers* (a thread's target)."""
     answers.append(sea.open_recommendations())
@@ -529,6 +652,24 @@ def _wait_until_asking_for(thread: threading.Thread, lock_path: Path) -> None:
         time.sleep(0.01)
 
 
+@contextlib.contextmanager
+def _joined(*threads: threading.Thread) -> Iterator[None]:
+    """Run the block, then join each started thread of *threads*, failing one still running.
+
+    Entered before the lock the threads wait for, it joins them after the lock is given
+    up, also when the block failed: no worker writes on into the next test.  The
+    threads are daemons, so one wedged past its join fails the test without keeping
+    the pytest process from exiting.
+    """
+    try:
+        yield
+    finally:
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(60)
+        assert not any(thread.is_alive() for thread in threads), "a worker never finished"
+
+
 def test_a_reader_that_waits_for_the_store_deletes_from_the_list_stored_meanwhile(
     empty_history: None, recommendations_path: Path,
 ) -> None:
@@ -536,13 +677,13 @@ def test_a_reader_that_waits_for_the_store_deletes_from_the_list_stored_meanwhil
     assert sea.save_recommendations(FIFTY) == "Saved 50 recommendations."
     _persist(FIFTY[0], 0, result="done", success=True)
     later = [f"Later: tidy module {index}" for index in range(50)]
-    saver = threading.Thread(target=sea.save_recommendations, args=(later,))
+    saver = threading.Thread(target=sea.save_recommendations, args=(later,), daemon=True)
     answers: list[dict[str, Any]] = []
-    reader = threading.Thread(target=_open_into, args=(answers,))
+    reader = threading.Thread(target=_open_into, args=(answers,), daemon=True)
     # A run has checked its list and holds the store's lock until it has recorded the
     # list (the record's lock is held here).  The reader has read the list on show, has
     # its first suggestion to delete and waits for the store.
-    with feedback._lock():
+    with _joined(saver, reader), feedback._lock():
         saver.start()
         _wait_until_asking_for(saver, feedback.feedback_file().with_suffix(".lock"))
         reader.start()
@@ -550,8 +691,6 @@ def test_a_reader_that_waits_for_the_store_deletes_from_the_list_stored_meanwhil
         # Meanwhile the user starts a task of the list that is about to go on show.
         _persist(later[0], 0)
         waiting = sea.load_recommendations()["tasks"]
-    saver.join()
-    reader.join()
     # Nothing was deleted while the run held the store.  The reader then deleted from
     # the list the run stored, not from the one it had read before its wait, and by
     # the tasks the user had started by then.
@@ -569,14 +708,13 @@ def test_a_reader_that_cannot_delete_writes_nothing_and_still_answers(
     _persist(FIFTY[0], 0, result="done", success=True)
     store = sea.recommendations_file().with_suffix(".lock")
     answers: list[dict[str, Any]] = []
-    reader = threading.Thread(target=_open_into, args=(answers,))
+    reader = threading.Thread(target=_open_into, args=(answers,), daemon=True)
     # The stored list is removed while the reader waits to delete from it: having read
     # again, the reader has nothing to delete and does not put a file back.
-    with exclusive_file_lock(store):
+    with _joined(reader), exclusive_file_lock(store):
         reader.start()
         _wait_until_asking_for(reader, store)
         recommendations_path.unlink()
-    reader.join()
     assert answers == [{"generatedAt": 0.0, "tasks": []}] and not recommendations_path.exists()
     # A store whose lock cannot be taken (its lock file is a directory here; a lock held
     # for LOCK_TIMEOUT seconds ends the same way, in an OSError) still answers without
@@ -672,11 +810,15 @@ def test_clicked_recommendations_reports_what_the_user_opened_and_left_alone(
     rounds = [
         [f"Round {number}: tidy module {index}" for index in range(50)] for number in (2, 3, 4)
     ]
-    rounds[2][0] = rounds[2][1] = FIFTY[0]
+    rounds[2][0] = FIFTY[0]
     for tasks in rounds:
         assert sea.save_recommendations(tasks) == "Saved 50 recommendations."
         if tasks is rounds[0]:
             _persist("Rename the parser module", 0, result="done", success=True)
+    # The record of a run made before a repeated sentence was refused holds one twice.
+    older = json.loads(record.read_text())
+    older["lists"][-1]["tasks"][1] = FIFTY[0]
+    record.write_text(json.dumps(older))
     # The page may still show the list before the latest run: its rows count too.
     _click(rounds[1][5], 6, 50)
     lines = sea.Readers().clicked_recommendations().splitlines()
@@ -729,17 +871,17 @@ def test_a_list_and_a_click_that_wait_for_the_record(
     """A list is not shown and a click keeps its time while another writer holds the record."""
     assert sea.save_recommendations(FIFTY) == "Saved 50 recommendations."
     later = [f"Later: tidy module {index}" for index in range(50)]
-    saver = threading.Thread(target=sea.save_recommendations, args=(later,))
-    clicker = threading.Thread(target=_click, args=(FIFTY[4], 5, 50))
-    with feedback._lock():
+    saver = threading.Thread(target=sea.save_recommendations, args=(later,), daemon=True)
+    clicker = threading.Thread(target=_click, args=(FIFTY[4], 5, 50), daemon=True)
+    record = feedback.feedback_file().with_suffix(".lock")
+    with _joined(saver, clicker), feedback._lock():
         saver.start()
         clicker.start()
-        time.sleep(0.5)
+        _wait_until_asking_for(saver, record)
+        _wait_until_asking_for(clicker, record)
         on_show = sea.load_recommendations()["tasks"]
         # The user sends the opened suggestion while its click still waits.
         _persist(FIFTY[4], 0, result="done", success=True)
-    saver.join()
-    clicker.join()
     # Recorded before it is published: a row on show is always in the record.
     assert on_show == FIFTY
     assert sea.load_recommendations()["tasks"] == later
@@ -759,12 +901,12 @@ def test_a_list_and_a_click_that_wait_for_the_record(
     # store's lock): this run waits its turn, so the newest recorded list is
     # the one on show.
     latest = [f"Latest: tidy module {index}" for index in range(50)]
-    saver = threading.Thread(target=sea.save_recommendations, args=(latest,))
-    with exclusive_file_lock(sea.recommendations_file().with_suffix(".lock")):
+    saver = threading.Thread(target=sea.save_recommendations, args=(latest,), daemon=True)
+    store = sea.recommendations_file().with_suffix(".lock")
+    with _joined(saver), exclusive_file_lock(store):
         saver.start()
-        time.sleep(0.5)
+        _wait_until_asking_for(saver, store)
         recorded = [entry["tasks"] for entry in feedback.load_feedback()["lists"]]
-    saver.join()
     assert recorded == [FIFTY, later]
     assert feedback.load_feedback()["lists"][-1]["tasks"] == latest
     assert sea.load_recommendations()["tasks"] == latest
@@ -782,15 +924,13 @@ def test_a_run_that_waited_for_the_store_refuses_what_the_user_started_meanwhile
     assert sea.save_recommendations(FIFTY) == "Saved 50 recommendations."
     later = [f"Later: tidy module {index}" for index in range(50)]
     results: list[str] = []
-    saver = threading.Thread(target=_save_into, args=(later, results))
+    saver = threading.Thread(target=_save_into, args=(later, results), daemon=True)
     store = sea.recommendations_file().with_suffix(".lock")
     # Another run holds the store; the user starts a task of the waiting run's list.
-    with exclusive_file_lock(store):
+    with _joined(saver), exclusive_file_lock(store):
         saver.start()
         _wait_until_asking_for(saver, store)
         _persist(later[0], 0)
-    saver.join(60)
-    assert not saver.is_alive()
     assert results == [
         "Error: the user already ran these (each is named with the state of the task "
         "that asked for it); replace them and call again with all 50: #1 (running)."
@@ -838,6 +978,67 @@ def test_a_list_that_cannot_be_published_is_not_recorded_as_shown(
         *([f"Earlier list {number}"] for number in range(1, feedback.MAX_LISTS - 1)), FIFTY, later
     ]
     assert [click["task"] for click in recorded["clicks"]] == [FIFTY[4], FIFTY[5]]
+
+
+def _save_noting(tasks: list[str], ended: threading.Event) -> None:
+    """Store the list *tasks*; set *ended* once the call is over, however it ends."""
+    try:
+        sea.save_recommendations(tasks)
+    finally:
+        ended.set()
+
+
+def _save_held(
+    held: LineStep, tasks: list[str], ended: threading.Event, stops: list[bool],
+) -> None:
+    """Store *tasks*, held before a line (a thread's target); note in *stops* a Stop ending it."""
+    try:
+        held.run(partial(_save_noting, tasks, ended))
+    except tool_interrupt.ToolCallInterrupted:
+        stops.append(True)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [feedback.record_list.__code__, replace_waiting_for_readers.__code__],
+    ids=["record_list", "replace"],
+)
+def test_a_stop_beside_either_file_swap_leaves_the_list_on_show_in_the_record(
+    code: CodeType, empty_history: None, recommendations_path: Path,
+) -> None:
+    """The user stops a run that records and publishes its list: the two files still agree.
+
+    The Stop lands before each line in turn of the code that records the list, and of the
+    code that swaps a written file in (the record first, then the list).  Thrown where it
+    landed, it left a recorded list that was never shown (after the first swap) or took
+    the list on show out of the record (after the second).
+    """
+    assert sea.save_recommendations(FIFTY) == "Saved 50 recommendations."
+    step = 0
+    while True:
+        tasks = [f"Step {step}: tidy module {index}" for index in range(50)]
+        held, ended, stops = LineStep(step, code), threading.Event(), list[bool]()
+        saver = threading.Thread(
+            target=_save_held, args=(held, tasks, ended, stops), daemon=True,
+        )
+        saver.start()
+        assert held.held.wait(30), "the run neither reached the line nor ended"
+        held_at_the_line = not ended.is_set()
+        if held_at_the_line:
+            tool_interrupt.inject_async_exception(
+                saver.ident or 0, tool_interrupt.ToolCallInterrupted,
+            )
+        held.release()
+        saver.join(30)
+        assert not saver.is_alive() and stops == [True] * held_at_the_line, step
+        stored = sea.load_recommendations()
+        latest = feedback.load_feedback()["lists"][-1]
+        assert (latest["at"], latest["tasks"]) == (stored["generatedAt"], stored["tasks"]), step
+        if not held_at_the_line:
+            break
+        step += 1
+    # Every line was tried, and the run that no Stop ended stored its list.
+    assert step > 4 and stored["tasks"] == tasks
 
 
 def test_added_suggestions_go_first_and_none_is_stored_twice(
@@ -973,6 +1174,64 @@ def test_an_addition_that_cannot_be_stored_raises_and_is_not_recorded(
     assert feedback.load_feedback() == {"lists": [], "clicks": []}
 
 
+def test_an_addition_that_could_not_be_recorded_is_recorded_when_it_is_made_again(
+    recommendations_path: Path,
+) -> None:
+    """Rows that went on show while the record could not be changed join it on the next call."""
+    record = feedback.feedback_file().with_suffix(".lock")
+    # The record's lock cannot be taken (its lock file is a directory here; a lock held for
+    # LOCK_TIMEOUT seconds ends the same way, in an OSError): the row is on show, unrecorded.
+    record.unlink(missing_ok=True)
+    record.mkdir()
+    try:
+        with pytest.raises(OSError):
+            sea.add_recommendations(["Book the room"])
+    finally:
+        record.rmdir()
+    assert sea.load_recommendations()["tasks"] == ["Book the room"]
+    assert feedback.load_feedback()["lists"] == []
+    # Made again, the call leaves the list as it is, unwritten, and records the row.
+    written = recommendations_path.stat()
+    assert sea.add_recommendations(["Book the room"]) == 0
+    assert [entry["tasks"] for entry in feedback.load_feedback()["lists"]] == [["Book the room"]]
+    # A record that has the row is not written again either.
+    recorded = feedback.feedback_file().stat()
+    assert sea.add_recommendations(["book the  ROOM"]) == 0
+    for path, before in ((recommendations_path, written), (feedback.feedback_file(), recorded)):
+        assert (path.stat().st_ino, path.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+@posix_only("the record is made unreadable with chmod")
+def test_a_writer_that_cannot_read_the_record_leaves_it(recommendations_path: Path) -> None:
+    """A record that cannot be read is no empty one: a writer that took it for one saved
+    its own entry over the lists and clicks."""
+    stored = ["Read the notes", "File the notes"]
+    at = feedback.record_list(stored)
+    assert feedback.record_click("Read the notes", 1, 2, stored, 5.0) is True
+    before = feedback.load_feedback()
+    record = feedback.feedback_file()
+    record.chmod(0)
+    try:
+        if os.access(record, os.R_OK):
+            pytest.skip("this user (root) reads the record whatever its mode")
+        assert feedback.load_feedback() == {"lists": [], "clicks": []}  # nothing to show
+        for write in (
+            partial(feedback.record_list, ["Next"]),
+            partial(feedback.record_click, "File the notes", 2, 2, stored, 6.0),
+            partial(feedback.extend_list, ["Next"], 50),
+            partial(feedback.forget_list, at),
+        ):
+            with pytest.raises(PermissionError):
+                write()
+    finally:
+        record.chmod(0o644)
+    assert feedback.load_feedback() == before
+    # A record that holds no JSON document cannot be added to: the writer starts it again.
+    record.write_text("{", encoding="utf-8")
+    feedback.record_list(["Next"])
+    assert [entry["tasks"] for entry in feedback.load_feedback()["lists"]] == [["Next"]]
+
+
 def test_clicks_are_kept_in_the_order_they_were_made_in(recommendations_path: Path) -> None:
     """A click recorded after later ones, having waited for the record, keeps its place in time."""
     stored = ["Read the notes", "File the notes", "Sort the notes"]
@@ -1089,6 +1348,7 @@ def test_agent_reads_the_history_and_apps_and_stores_fifty_suggestions(
     empty_history: None,
     recommendations_path: Path,
     no_connected_apps: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With the SEA's configuration the model gets its eight tools and finish.
 
@@ -1098,6 +1358,7 @@ def test_agent_reads_the_history_and_apps_and_stores_fifty_suggestions(
     probe, reader and click-record answers in the tool-result messages,
     and the file the sidebar reads.
     """
+    monkeypatch.setenv("KISS_USE_MEMORY", "1")  # the three memory tools are among the eight
     _persist("Fix the parser", 3 * 3600, result="Fixed parser.py", success=True)
     summary = "<ul>" + "".join(f"<li>{t}</li>" for t in FIFTY) + "</ul>"
     script = [
@@ -1127,3 +1388,38 @@ def test_agent_reads_the_history_and_apps_and_stores_fifty_suggestions(
     assert tool_results(agentic[3])[-1].startswith("No connected app has messages to read.")
     assert tool_results(agentic[4])[-1].startswith("No suggestion has been shown yet.")
     assert tool_results(agentic[5])[-1].startswith("Saved 50 recommendations.")
+
+
+def test_one_user_keeps_both_files_in_the_home_and_a_guest_context_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    """Where one user works the list and the click record are the home's, as they were.
+
+    A process started as a release is (``KISS_SINGULARITY=0``) has no store to hold open.
+    The owner's lock still makes the home it is in.  Code that runs in a guest context all
+    the same (what is left of an installation that lost its private modules) changes
+    nothing, makes no folder and is told of no connector, and the owner's files are as
+    they were after it.
+    """
+    home = tmp_path / "not-made-yet" / "home"
+    done = _one_user(["-c", ONE_USER, str(tmp_path), str(home)], tmp_path, KISS_HOME=str(home))
+    assert done.returncode == 0, done.stderr[-3000:]
+    assert json.loads(done.stdout.splitlines()[-1]) == {
+        "saved": "Saved 50 recommendations.",
+        "clicked": True,
+        "connectors": [True, True],
+        "typed": [],
+        "kept": [
+            "recommendation_feedback.json", "recommendation_feedback.lock",
+            "recommendations.json", "recommendations.lock",
+        ],
+        "closed": [f"{tmp_path / 'store'} is closed; nothing is changed in it"] * 4,
+        "read": [{"generatedAt": 0.0, "tasks": []}, {"lists": [], "clicks": []}],
+        "connector": (
+            "This installation is missing singularity.multiuser.guest: "
+            "without it nothing is done for a guest."
+        ),
+        "store": False,
+        "shown": [50, 1],
+        "private": [],
+    }

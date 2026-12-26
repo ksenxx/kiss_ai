@@ -30,6 +30,17 @@ of renames.  Every memory merge, here and on the
 peers, also holds the memory's own mutation lock so no agent's write is
 lost under it (``merge_memory_pages.memory_locks``).
 
+Only development installs take part (``install.sh --dev``, which writes
+the file :data:`~kiss.core.config.DEV_INSTALL_MARK` into the KISS home):
+the history and the memory of a development machine must never reach a
+customer's.  The probe that finds a peer's home says in the same answer
+whether that home holds the file, and a peer that answers anything else
+-- a customer's machine, one installed before the file existed, one the
+check could not be made on -- is reported as skipped after that one
+command: nothing is pulled from it, pushed to it or shipped to it.  This
+machine's own install is checked by the tool, before a run is made
+(``sync_history_and_memory_sea``).
+
 Page stamps come from the clock of whichever machine wrote them, and
 after the pull wave this machine holds pages from every peer's clock, so
 one tolerance serves every merge of a run: the spread of all the clocks
@@ -87,7 +98,7 @@ from kiss.agents.sorcar.local_endpoint import LOCAL_ENDPOINT_FILE
 from kiss.agents.sorcar.machines import Machine, note_host
 from kiss.core import stop_signal, tool_interrupt
 from kiss.core.brand import DEFAULT_BRAND, HOME_DIR
-from kiss.core.config import kiss_home
+from kiss.core.config import DEV_INSTALL_MARK, kiss_home
 from kiss.scripts import sync_db
 from kiss.scripts.sync_db import PHASE_MANIFEST, PHASE_MERGE, Location, Runner, SyncError
 
@@ -466,12 +477,32 @@ class PeerSync:
             report.seconds = round(report.seconds + time.monotonic() - started, 2)
 
     def connect(self, peer: SshPeer, report: PeerReport) -> None:
-        """Wave one for one peer: connect, find its KISS home, read its clock and memory prints."""
+        """Wave one for one peer: connect, find its KISS home, read its clock and memory prints.
+
+        Only a development install goes on from the home probe: a peer
+        whose answer does not say that its home holds
+        :data:`~kiss.core.config.DEV_INSTALL_MARK` is a customer's machine,
+        or one the check could not be made on, and no further command is
+        sent to it in this run.
+
+        Raises:
+            PeerError: When the peer cannot be reached, the probe's answer
+                is not the name of a directory under its ``$HOME`` (alone,
+                or followed by the mark), or the peer is not a development
+                install.
+        """
         peer.open()
         probe_home = home_probe(self.daemon_ports[peer.name], self.home_candidates)
-        name = peer.run(probe_home).decode("utf-8").strip()
-        if name in ("", ".", "..") or "/" in name:
-            raise PeerError(f"{peer.name} ({peer.ssh}): unexpected KISS home {name!r}")
+        answer = peer.run(probe_home).decode("utf-8").strip()
+        name, _, mark = answer.partition("\n")
+        if name in ("", ".", "..") or "/" in name or mark not in ("", DEV_INSTALL_MARK):
+            raise PeerError(f"{peer.name} ({peer.ssh}): unexpected KISS home {answer!r}")
+        if not mark:
+            raise PeerError(
+                f"{peer.name} ({peer.ssh}): skipped, not a development install (its KISS home "
+                f"~/{name} has no {DEV_INSTALL_MARK} file, which `./install.sh --dev` writes); "
+                "a customer install never syncs its history and memory"
+            )
         report.home = self.remote_homes[peer.name] = f"~/{name}"
         # The CHATS panel names the rows pulled from the peer by this host
         # name (machines.label_synced_rows), even before its daemon answers.
@@ -620,6 +651,11 @@ class PeerSync:
 def home_probe(port: int | None, candidates: tuple[str, ...]) -> str:
     """Return a remote command printing the name of the machine's KISS home under ``$HOME``.
 
+    A second line, :data:`~kiss.core.config.DEV_INSTALL_MARK`, follows
+    the name when that home holds the file of that name, which makes the
+    machine a development install; a home without the file, or one that
+    does not exist, gets the name alone.
+
     A stock install keeps its state in ``~/.kiss`` and a branded one in
     the directory its brand names (``home_dir`` of ``brand.json``), and
     one machine may run several daemons, each with its own home, so the
@@ -640,14 +676,17 @@ def home_probe(port: int | None, candidates: tuple[str, ...]) -> str:
     """
     names = " ".join(shlex.quote(name) for name in candidates)
     homes = " ".join(f'"$HOME"/{shlex.quote(name)}' for name in candidates)
+    mark = shlex.quote(DEV_INSTALL_MARK)
+    # found NAME: print the answer and end, for whichever rule finds the home first.
+    found = f'found() {{ echo "$1"; [ -f "$HOME/$1"/{mark} ] && echo {mark}; exit 0; }}; '
     script = (
         f'for d in {homes} "$HOME"/.*; do case "$d" in */.|*/..) continue;; esac; '
-        f'grep -qs ":{port}/" "$d/{LOCAL_ENDPOINT_FILE}" && {{ basename "$d"; exit 0; }}; done; '
+        f'grep -qs ":{port}/" "$d/{LOCAL_ENDPOINT_FILE}" && found "$(basename "$d")"; done; '
         if port
         else ""
     ) + (
-        f'for d in {names}; do [ -f "$HOME/$d/{HISTORY_DB}" ] && {{ echo "$d"; exit 0; }}; done; '
-        f'for d in {names}; do [ -d "$HOME/$d" ] && {{ echo "$d"; exit 0; }}; done; '
-        f"echo {shlex.quote(candidates[0])}"
+        f'for d in {names}; do [ -f "$HOME/$d/{HISTORY_DB}" ] && found "$d"; done; '
+        f'for d in {names}; do [ -d "$HOME/$d" ] && found "$d"; done; '
+        f"found {shlex.quote(candidates[0])}"
     )
-    return f"sh -c {shlex.quote(script)}"
+    return f"sh -c {shlex.quote(found + script)}"

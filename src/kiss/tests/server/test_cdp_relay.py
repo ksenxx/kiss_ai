@@ -35,7 +35,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import sys
 import threading
 import time
@@ -604,7 +603,12 @@ def test_a_screenshot_its_agent_left_behind_ends_with_the_tab_of_its_page(
         agent.post("Input.dispatchMouseEvent", press, session)
         agent.post("Page.captureScreenshot", {"format": "png"}, session)
         _wait(lambda: hung.target_id in relay._held, "the screenshot to hold the page")
-        time.sleep(2 * _ANSWER_TIMEOUT)  # it waits that long for the press, then asks the page
+        # The hold waits _ANSWER_TIMEOUT for the press, then lets the
+        # screenshot go on to ask the page.
+        _wait(
+            lambda: (held := relay._settling.get(hung.target_id)) is not None and held.done(),
+            "the hold to stop waiting for the press",
+        )
     _click(server, hung.tab_id, 400, 230)
     viewer.show(520, 600, scale=2)
     server._handle_command({"type": "browserClose", "tab_id": hung.tab_id})
@@ -1181,14 +1185,13 @@ def test_a_browser_that_could_not_create_its_first_page_is_not_kept(
     assert len({event["tab_id"] for event in _events(printer, "openBrowserTab")} - shown) == 1
 
 
-def test_an_agent_that_connects_once_the_browser_is_gone_is_dropped(page_server: str) -> None:
+def test_an_agent_that_connects_once_the_browser_is_gone_is_dropped(
+    page_server: str, refusing_port: int
+) -> None:
     """The agents' endpoint closes a connection it cannot carry to the browser.
 
     As the browser's own endpoint would refuse it: nothing listens
     where the browser was, or what listens there is no DevTools.
     """
-    with socket.socket() as nobody:
-        nobody.bind(("127.0.0.1", 0))
-        port = nobody.getsockname()[1]
-    asyncio.run(_agent_is_dropped(f"ws://127.0.0.1:{port}/devtools/browser/gone"))
+    asyncio.run(_agent_is_dropped(f"ws://127.0.0.1:{refusing_port}/devtools/browser/gone"))
     asyncio.run(_agent_is_dropped(page_server.replace("http", "ws", 1) + "sharp"))

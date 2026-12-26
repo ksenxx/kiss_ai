@@ -19,7 +19,7 @@ import secrets
 import shutil
 import sys
 import time as _time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -217,6 +217,10 @@ _NON_TOOL_METHODS = frozenset(
         "poll_saved",
         # The read-only reader of kiss.agents.third_party_agents.recent_messages.
         "recent_messages",
+        # The chat page's methods of kiss.agents.third_party_agents.chat_apps.
+        "chat_conversations",
+        "chat_messages",
+        "chat_send",
     }
 )
 
@@ -1080,6 +1084,9 @@ def _normalize_state(data: dict[str, Any]) -> dict[str, Any]:
     sign_in = data.get("sign_in")
     if isinstance(sign_in, str):  # the sign-in the parked envelopes were received for
         state["sign_in"] = sign_in
+    channel = data.get("channel")
+    if isinstance(channel, str):  # the gateway's channel, as its ticks record it
+        state["channel"] = channel
     rotation = data.get("thread_rotation")
     if isinstance(rotation, int) and not isinstance(rotation, bool) and rotation >= 0:
         state["thread_rotation"] = rotation
@@ -1105,15 +1112,58 @@ def load_channel_state(path: Path) -> dict[str, Any]:
         The channel state dict.
     """
     with state_changes():
-        if path.exists():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except _UNREADABLE_JSON:
-                logger.exception("Failed to read channel state %s", path)
-                data = None
-            if isinstance(data, dict):
-                return _normalize_state(data)
+        return _read_channel_state(path)
+
+
+def _read_channel_state(path: Path) -> dict[str, Any]:
+    """Return the state in *path* as :func:`load_channel_state` does, under the caller's lock."""
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except _UNREADABLE_JSON:
+            logger.exception("Failed to read channel state %s", path)
+            data = None
+        if isinstance(data, dict):
+            return _normalize_state(data)
     return default_channel_state()
+
+
+def _load_gateway_state(
+    path: Path, workspace: str, channel: str, lock: Any
+) -> dict[str, Any] | None:
+    """Load the state of a gateway's tick, which holds *lock*, with *channel* recorded in it.
+
+    A state that does not record the channel yet is saved with it in
+    the same hold of :func:`state_changes`.  So the state of every tick
+    under way names its exact channel, by which
+    :func:`forgetting_channel_state` tells the file to be its
+    workspace's where the file's name cannot.  A tick that reaches
+    here after its workspace was deleted gets nothing: its lock file
+    went with the workspace, or the deletion could not tell the file
+    to be the workspace's and gave the workspace a folder of its own
+    (:func:`_own_state_dir`), so the file is no state of the workspace
+    any more.
+
+    Args:
+        path: State file path.
+        workspace: The gateway's workspace.
+        channel: The channel of the gateway, as it was given to
+            :func:`derive_state_path`.
+        lock: The open lock file of *path* that the tick holds.
+
+    Returns:
+        The channel state dict, or ``None`` when the workspace was
+        deleted since the tick locked *lock*.
+    """
+    with state_changes():
+        lock_path = path.with_suffix(".lock")
+        if not _is_file_at(lock, lock_path) or _own_state_dir(path.parent, workspace).is_dir():
+            return None
+        state = _read_channel_state(path)
+        if state.get("channel") != channel:
+            state["channel"] = channel
+            write_private_file(path, json.dumps(state, indent=2))
+    return state
 
 
 def save_channel_state(path: Path, state: dict[str, Any], lock: Any = None) -> None:
@@ -1479,7 +1529,7 @@ def _check_removable(locks: Iterable[Path]) -> None:
 
 @contextlib.contextmanager
 def forgetting_channel_state(
-    agent_label: str, workspace: str, others: Iterable[str]
+    agent_label: str, workspace: str, others: Collection[str]
 ) -> Iterator[None]:
     """Delete the gateway state of a workspace once the block has removed its sign-in.
 
@@ -1490,8 +1540,14 @@ def forgetting_channel_state(
     which the name of another workspace's file may start with as well.
     Deleted are the files that are this workspace's for certain: those
     whose name starts like no file of *others*, and those whose digest
-    is the one of this workspace and the channel in the file's name.
-    When a file that may be this workspace's is left, the workspace
+    is the one of this workspace and the file's channel.  That is the
+    channel the state records (:func:`_load_gateway_state`, so every
+    tick under way has recorded it), or for a state written before
+    ticks recorded it the channel in the file's name, which is the
+    exact channel only where sanitizing changed nothing.  Kept are
+    those whose digest is the one of another workspace and the
+    recorded channel.  When a file that may be this workspace's is
+    left, the workspace
     gets a folder of its own for its state from now on: one added again
     under the same name never reads what the deleted one left (its
     pending replies, its approved senders, its cursor).  A workspace
@@ -1527,11 +1583,12 @@ def forgetting_channel_state(
     left = False
     doomed = list(own.glob("*"))
     for path in state_dir.glob(f"{prefix}*"):
-        channel, _, digest = path.stem.removeprefix(prefix).rpartition("_")
-        if path.name.startswith(kept) and digest != _state_digest(workspace, channel):
-            left = True
-        else:
+        named, _, digest = path.stem.removeprefix(prefix).rpartition("_")
+        channel = _read_channel_state(path.with_suffix(".json")).get("channel", named)
+        if not path.name.startswith(kept) or digest == _state_digest(workspace, channel):
             doomed.append(path)
+        elif all(digest != _state_digest(other, channel) for other in others):
+            left = True
     _check_removable(path for path in doomed if path.suffix == ".lock")
     yield
     for path in doomed:
@@ -1673,6 +1730,7 @@ LAUNCH_KWARG_NAMES = frozenset(
         "web_tools",
         "is_parallel",
         "cron_job",
+        "user_initiated",
     }
 )
 """The keyword parameters of ``run_agent_via_kiss_web``."""
@@ -1839,9 +1897,8 @@ class BaseChannelAgent:
     :attr:`sea_path` naming the module whose SEA ``tools()`` the
     daemon runs to build the channel tools, the :attr:`workspace`
     (the account) those tools authenticate under, the :attr:`channel_system_prompt`
-    guidance, and the run results the launcher writes back
-    (:attr:`last_run_result`, :attr:`budget_used`,
-    :attr:`total_tokens_used`, :attr:`total_steps`).
+    guidance, and the run totals the launcher writes back
+    (:attr:`budget_used`, :attr:`total_tokens_used`).
 
     Subclasses must set ``self._backend`` (a ``ToolMethodBackend``
     instance), override :meth:`_is_authenticated` and
@@ -1879,10 +1936,8 @@ class BaseChannelAgent:
         self.workspace = workspace or current_workspace()
         if self.one_account and self.workspace != channel_accounts.DEFAULT:
             raise ValueError(self.one_account)
-        self.last_run_result: str = ""
         self.budget_used: float = 0.0
         self.total_tokens_used: int = 0
-        self.total_steps: int = 0
 
     @property
     def sea_path(self) -> str:
@@ -1957,15 +2012,14 @@ class BaseChannelAgent:
         ``sea_path`` contract (:attr:`sea_path` — the agent
         module whose SEA ``tools()`` the daemon runs), appends
         :attr:`channel_system_prompt` to the prompt, and records the
-        YAML result in :attr:`last_run_result` along with the cost /
-        token / step totals.  Keyword arguments outside the launcher's
+        cost and token totals.  Keyword arguments outside the launcher's
         parameter surface are dropped (see :func:`filter_launch_kwargs`).
 
         Args:
             prompt_template: The task prompt.
             **kwargs: Launcher keyword arguments (``model_name``,
                 ``work_dir``, ``max_budget``, ``model_config``,
-                ``web_tools``, ``is_parallel``, ``cron_job``).
+                ``web_tools``, ``is_parallel``, ``cron_job``, ``user_initiated``).
 
         Returns:
             YAML string with 'success' and 'summary' keys.
@@ -2043,8 +2097,9 @@ class ChannelRunner:
 
         Returns:
             Number of messages processed (including thread
-            continuations).  ``0`` when the tick lock is held elsewhere
-            or the channel is paused.
+            continuations).  ``0`` when the tick lock is held elsewhere,
+            the account was deleted since the tick locked it, or the
+            channel is paused.
 
         Raises:
             RuntimeError: If connection or channel lookup fails.
@@ -2060,7 +2115,13 @@ class ChannelRunner:
             self._lock = lock_fp
             bound = _tick_lock.set((lock_fp, self._state_path.with_suffix(".lock")))
             try:
-                self._state = load_channel_state(self._state_path)
+                state = _load_gateway_state(
+                    self._state_path, self._workspace, self._channel_name, lock_fp
+                )
+                if state is None:
+                    logger.info("The account of %s was deleted; skipping", self._state_path)
+                    return 0
+                self._state = state
                 paused_until = float(self._state.get("paused_until", 0.0) or 0.0)
                 if paused_until > _time.time():
                     logger.warning(
@@ -2514,9 +2575,10 @@ class ChannelRunner:
         daemon chat), and after the run the resulting chat id and
         *last_reply_ts* are stored back into the state.  A best-effort
         typing indicator is sent right before the launch.  The task is
-        never a cron run, though the tick that starts it usually is a
-        cron command job: it answers a person's message and stays in
-        the CHATS list like a task typed there.
+        a reply to a person's message, not itself a scheduled job,
+        though the tick that starts it usually is one. The gateway
+        starts it automatically, so its history row still belongs
+        behind the Chats list's Cron filter.
 
         Args:
             channel_id: Channel the message arrived in.
@@ -2910,11 +2972,25 @@ class ChannelRunner:
         Each pending entry is resent with a ``(recovered reply)``
         prefix (Hermes-style honest at-least-once semantics) and
         removed from the ledger on success; entries that still fail
-        stay for the next tick.
+        stay for the next tick.  The entries written under another
+        sign-in than the backend's (``state["sign_in"]``, which the polls
+        of a sign-in-bound backend record) are dropped instead: they are
+        not resent through the sign-in that replaced it.
         """
         if self._state is None:
             return
-        for entry in list(self._state.get("ledger", [])):
+        sign_in = getattr(self._backend, "_sign_in", None)
+        ledger = self._state.get("ledger", [])
+        if ledger and isinstance(sign_in, str) and self._state.get("sign_in", sign_in) != sign_in:
+            logger.warning(
+                "Dropping %d undelivered reply(ies): they were written for a sign-in "
+                "that was replaced since",
+                len(ledger),
+            )
+            self._state["ledger"] = []
+            self._save_state()
+            return
+        for entry in list(ledger):
             text = "(recovered reply) " + str(entry.get("text", ""))
             channel_id = str(entry.get("channel_id", ""))
             thread_ts = str(entry.get("thread_ts", ""))
@@ -3293,7 +3369,7 @@ def _run_channel_cli(
     )
 
     start_time = _time.time()
-    run_agent_via_kiss_web(agent, prompt, **run_kwargs)
+    run_agent_via_kiss_web(agent, prompt, user_initiated=True, **run_kwargs)
     elapsed = _time.time() - start_time
 
     _print_run_stats(agent, elapsed)

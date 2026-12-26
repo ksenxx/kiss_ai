@@ -30,12 +30,13 @@ it at, only a patch of the product code would.
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 import pytest
+import requests
 
 from kiss.agents.third_party_agents.twitch import twitch_sea
 from kiss.agents.third_party_agents.twitch.twitch_sea import TwitchAgent, TwitchChannelBackend
@@ -52,8 +53,6 @@ class _HelixHandler(RecordingHandler):
     """Serves the Twitch Helix endpoints the backend uses."""
 
     canned: tuple[int, dict[str, Any]] | None = None  # the answer to every request, when set
-    # (bearer token, set once its /users read arrived, awaited before it is answered)
-    held: tuple[str, threading.Event, threading.Event] | None = None
 
     def do_GET(self) -> None:  # noqa: N802
         self.record_request(None)
@@ -61,9 +60,6 @@ class _HelixHandler(RecordingHandler):
         if self.canned:
             self._json(*self.canned)
         elif self.path.startswith("/users"):
-            if self.held and self.held[0] == token:
-                self.held[1].set()
-                self.held[2].wait(10)
             user_id = "botid123" if token.startswith("tok") else f"id-of-{token}"
             self._json(200, {"data": [{"id": user_id, "login": "kissbot"}]})
         elif self.path.startswith("/channels"):
@@ -282,28 +278,38 @@ def test_chat_message_is_posted_with_the_sign_in_of_its_sender(server: Recording
     assert posted["authorization"] == "Bearer a"
 
 
-def test_sender_of_a_replaced_sign_in_is_not_cached(
-    server: RecordingServer, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A sender lookup answered after another sign-in took the backend over is not that one's."""
+def _users_answer_of(token: str, frame_locals: dict[str, Any]) -> bool:
+    """Match the read of a ``/users`` answer to *token*: a *matching* of :class:`Pause`."""
+    request = frame_locals["self"].request
+    return (
+        request is not None
+        and request.path_url.startswith("/users")
+        and request.headers.get("Authorization") == f"Bearer {token}"
+    )
+
+
+def test_sender_of_a_replaced_sign_in_is_not_cached(server: RecordingServer) -> None:
+    """A sender lookup answered after another sign-in took the backend over is not that one's.
+
+    The lookup is held where its answer has arrived but is not read yet,
+    so the sign-in of "b" lands before the send compares the sign-ins.
+    """
     first = TwitchAgent()
     first._backend._helix_base = server.base_url
     assert json.loads(auth_tools(first)["authenticate_twitch"]("cid", access_token="a"))["ok"]
     agent = TwitchAgent()  # holds the stored sign-in; its first send looks the sender up
     backend = agent._backend
     backend._helix_base = server.base_url
-    arrived, release = threading.Event(), threading.Event()
-    monkeypatch.setattr(_HelixHandler, "held", ("a", arrived, release))
+    held = Pause(requests.Response.json.__code__, partial(_users_answer_of, "a"))
     with ThreadPoolExecutor(1) as pool:
-        try:
+        with held:  # leaving it releases the lookup, also when an assertion fails
             send = pool.submit(backend.send_message, "bcast1", "from a")
-            assert arrived.wait(10)
+            assert held.paused.wait(10)
             answer = auth_tools(agent)["authenticate_twitch"]("cid", access_token="b")
             assert json.loads(answer)["ok"] is True
-        finally:
-            release.set()
         with pytest.raises(RuntimeError, match="sign-in changed"):
             send.result(timeout=10)
+    assert not held.expired  # the lookup went on when released, after the sign-in of "b"
     assert backend._user_id == "id-of-b"
     assert server.paths("POST") == []
     backend.send_message("bcast1", "from b")

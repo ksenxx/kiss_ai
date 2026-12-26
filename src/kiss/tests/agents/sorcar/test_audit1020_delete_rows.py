@@ -18,19 +18,23 @@
 
 from __future__ import annotations
 
+import functools
 import shutil
 import sqlite3
 import tempfile
 import threading
 import time
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_summary import summarize_chat
+from kiss.tests.persistence_helpers import queued_events
 from kiss.tests.server.conftest import (
     clear_agent_states,
     redirect_persistence,
     restore_persistence,
 )
+from kiss.tests.server.pause import Pause
 
 
 def _count(sql: str, *params: object) -> int:
@@ -58,6 +62,12 @@ def _delete_task_signalling_begin(
         removed.append(th._delete_task(task_id))
     finally:
         db.set_trace_callback(None)
+        th._close_thread_db()
+
+
+def _batch_of(task_id: str, frame_locals: dict[str, Any]) -> bool:
+    """Whether the writer's ``batch`` holds an event of *task_id*: a *matching* of ``Pause``."""
+    return any(item[0] == task_id for item in frame_locals["batch"])
 
 
 class TestDeleteRows:
@@ -186,10 +196,16 @@ class TestDeleteRows:
             chat_id,
             extra={"subagent": {"parent_task_id": parent}},
         )
-        _queue_events(child, 3)  # still queued, not flushed
-
-        assert th._delete_task(parent) == 2
+        # The writer is held as it takes the child's batch: the events are
+        # still queued when the deletion runs, and written only after it.
+        persist = th._persist_batch_with_retry.__code__
+        with Pause(persist, functools.partial(_batch_of, child)) as held:
+            _queue_events(child, 3)
+            assert held.paused.wait(20), "the writer never took the child's events"
+            assert queued_events(child) == 3
+            assert th._delete_task(parent) == 2
         th._flush_chat_events()
+        assert not held.expired
 
         assert _count("SELECT COUNT(*) FROM task_history WHERE id IN (?, ?)", parent, child) == 0
         assert _count("SELECT COUNT(*) FROM events WHERE task_id IN (?, ?)", parent, child) == 0
@@ -271,10 +287,11 @@ class TestDeleteRows:
             deleter.start()
             assert begun.wait(20), "the deletion never issued its BEGIN"
             peer.commit()
-            deleter.join(40)
-            assert not deleter.is_alive()
         finally:
-            peer.close()  # rolls back whatever is still open
+            peer.close()  # rolls back whatever is still open, so the deleter goes on
+            if deleter.ident is not None:  # never left running into the teardown
+                deleter.join(40)
+        assert not deleter.is_alive()
 
         assert removed == [2]
         assert _count(

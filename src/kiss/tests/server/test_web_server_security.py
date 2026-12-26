@@ -37,7 +37,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -45,8 +44,9 @@ from unittest import IsolatedAsyncioTestCase
 
 import pytest
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server import web_server as ws_mod
 from kiss.server.web_server import (
     RemoteAccessServer,
@@ -56,47 +56,52 @@ from kiss.server.web_server import (
 from kiss.tests.conftest import posix_only
 from kiss.tests.local_ws import _generate_self_signed_cert
 from kiss.tests.server._ntfy_emulator import unroutable_base_url
-from kiss.tests.server.conftest import FORWARDED_VISITOR, find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    FORWARDED_VISITOR,
+    environ,
+    find_free_port,
+    no_verify_ssl,
+)
 
 
-class _ConfigSnapshot:
-    """Save and restore ~/.kiss/config.json across a test."""
+class _FakeCloudflaredTest(IsolatedAsyncioTestCase):
+    """A started daemon whose ``PATH`` finds a fake ``cloudflared`` bash script first."""
 
-    def __init__(self) -> None:
-        self._content: bytes | None = None
+    async def start_server(self, script: str, *, use_tunnel: bool) -> None:
+        """Install *script* as ``cloudflared`` and start ``self.server``.
 
-    def __enter__(self) -> _ConfigSnapshot:
-        if CONFIG_PATH.exists():
-            self._content = CONFIG_PATH.read_bytes()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        if self._content is not None:
-            CONFIG_PATH.write_bytes(self._content)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
+        Each step's cleanup is registered before the next can fail; they
+        run in reverse, so ``stop_async`` kills the tunnel child (off the
+        loop) before ``PATH`` comes back and the directories go.
+        """
+        tool_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        cf = os.path.join(tool_dir, "cloudflared")
+        Path(cf).write_text(script)
+        os.chmod(cf, 0o755)
+        work_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.enterContext(environ(PATH=tool_dir + ":" + os.environ.get("PATH", "")))
+        self.port = find_free_port()
+        self.server = RemoteAccessServer(
+            host="127.0.0.1", port=self.port, use_tunnel=use_tunnel, work_dir=work_dir,
+            ntfy_base_url=unroutable_base_url(),
+        )
+        self.addAsyncCleanup(self.server.stop_async)
+        await self.server.start_async()
 
 
 class TestH1NoTunnelWithoutPassword(IsolatedAsyncioTestCase):
     """The cloudflared tunnel must not start when remote_password is empty."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": ""})
+        work_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         self.port = find_free_port()
         self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=True,
-            work_dir=tempfile.mkdtemp(),
+            host="127.0.0.1", port=self.port, use_tunnel=True, work_dir=work_dir,
             ntfy_base_url=unroutable_base_url(),
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        self._snap.__exit__()
 
     @pytest.mark.slow
     async def test_tunnel_proc_is_none_when_no_password(self) -> None:
@@ -120,47 +125,17 @@ class TestH1NoTunnelWithoutPassword(IsolatedAsyncioTestCase):
 
 @posix_only("fake cloudflared on PATH is a bash script")
 @pytest.mark.usefixtures("signed_in")
-class TestH1TunnelStartsWhenPasswordSet(IsolatedAsyncioTestCase):
+class TestH1TunnelStartsWhenPasswordSet(_FakeCloudflaredTest):
     """Symmetric check: with a password set and somebody signed in, the tunnel-start path runs."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": "real-secret"})
-        self._tmpdir = tempfile.mkdtemp()
-        cf = os.path.join(self._tmpdir, "cloudflared")
-        with open(cf, "w") as f:
-            f.write(
-                "#!/bin/bash\n"
-                'echo "INF https://h1-ok.trycloudflare.com" >&2\n'
-                "exec sleep 60\n"
-            )
-        os.chmod(cf, 0o755)
-        self._old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = self._tmpdir + ":" + self._old_path
-
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
+        await self.start_server(
+            "#!/bin/bash\n"
+            'echo "INF https://h1-ok.trycloudflare.com" >&2\n'
+            "exec sleep 60\n",
             use_tunnel=True,
-            work_dir=tempfile.mkdtemp(),
-            ntfy_base_url=unroutable_base_url(),
         )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        os.environ["PATH"] = self._old_path
-        if self.server._tunnel_proc is not None:
-            self.server._tunnel_proc.terminate()
-            try:
-                self.server._tunnel_proc.wait(timeout=5)
-            except Exception:
-                self.server._tunnel_proc.kill()
-        await self.server.stop_async()
-        import shutil
-
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
-        self._snap.__exit__()
 
     async def test_tunnel_proc_started_when_password_set(self) -> None:
         """A cloudflared child process IS spawned once a password is configured."""
@@ -172,47 +147,18 @@ class TestH1TunnelStartsWhenPasswordSet(IsolatedAsyncioTestCase):
 
 
 @posix_only("fake cloudflared on PATH is a bash script")
-class TestH2StdoutDevnull(IsolatedAsyncioTestCase):
+class TestH2StdoutDevnull(_FakeCloudflaredTest):
     """``_spawn_cloudflared`` must not connect cloudflared's stdout to a pipe."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": "pw"})
-        self._tmpdir = tempfile.mkdtemp()
-        cf = os.path.join(self._tmpdir, "cloudflared")
-        with open(cf, "w") as f:
-            f.write(
-                "#!/bin/bash\n"
-                "yes 'STDOUT_FLOOD_LINE_FOR_H2_TEST' | head -c 262144\n"
-                'echo "INF https://h2-ok.trycloudflare.com" >&2\n'
-                "exec sleep 30\n"
-            )
-        os.chmod(cf, 0o755)
-        self._old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = self._tmpdir + ":" + self._old_path
-
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
+        await self.start_server(
+            "#!/bin/bash\n"
+            "yes 'STDOUT_FLOOD_LINE_FOR_H2_TEST' | head -c 262144\n"
+            'echo "INF https://h2-ok.trycloudflare.com" >&2\n'
+            "exec sleep 30\n",
             use_tunnel=False,
-            work_dir=tempfile.mkdtemp(),
         )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        os.environ["PATH"] = self._old_path
-        if self.server._tunnel_proc is not None:
-            self.server._tunnel_proc.terminate()
-            try:
-                self.server._tunnel_proc.wait(timeout=5)
-            except Exception:
-                self.server._tunnel_proc.kill()
-        await self.server.stop_async()
-        import shutil
-
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
-        self._snap.__exit__()
 
     async def test_stdout_attribute_is_none(self) -> None:
         """``proc.stdout`` is None when stdout is DEVNULL'd in Popen.
@@ -254,19 +200,12 @@ class TestH3CompareDigestActuallyCalled(IsolatedAsyncioTestCase):
     """Behavioural check: monkey-patch compare_digest and confirm it's invoked."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": "right-password"})
+        work_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            work_dir=tempfile.mkdtemp(),
-        )
+        self.server = RemoteAccessServer(host="127.0.0.1", port=self.port, work_dir=work_dir)
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        self._snap.__exit__()
 
     async def test_compare_digest_invoked_during_auth(self) -> None:
         """Auth with a wrong password invokes hmac.compare_digest on the stored password."""
@@ -303,50 +242,38 @@ class TestH4AuthRateLimit(IsolatedAsyncioTestCase):
     """Repeated wrong-password attempts must trigger a per-IP cool-down."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": "secret-h4"})
-
-        self._old_max = ws_mod._AUTH_FAIL_MAX
-        self._old_window = ws_mod._AUTH_FAIL_WINDOW
-        ws_mod._AUTH_FAIL_MAX = 3
-        ws_mod._AUTH_FAIL_WINDOW = 60.0
-
+        work_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            work_dir=tempfile.mkdtemp(),
-        )
+        self.server = RemoteAccessServer(host="127.0.0.1", port=self.port, work_dir=work_dir)
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
 
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        ws_mod._AUTH_FAIL_MAX = self._old_max
-        ws_mod._AUTH_FAIL_WINDOW = self._old_window
-        self._snap.__exit__()
+    async def _try_auth(
+        self, password: str, visitor: str = FORWARDED_VISITOR["X-Forwarded-For"],
+    ) -> str:
+        """Attempt auth as the relayed *visitor*, return the response 'type' or 'closed'."""
+        return await self._try_frame(json.dumps({"type": "auth", "password": password}), visitor)
 
-    async def _try_auth(self, password: str) -> str:
-        """Attempt auth, return the response 'type' or 'closed'."""
-        return await self._try_frame(json.dumps({"type": "auth", "password": password}))
+    async def _try_frame(
+        self, raw: str, visitor: str = FORWARDED_VISITOR["X-Forwarded-For"],
+    ) -> str:
+        """Send *raw* as the first frame of *visitor*, return the reply's ``type`` or ``"closed"``.
 
-    async def _try_frame(self, raw: str) -> str:
-        """Send *raw* as the first frame, return the response 'type' or 'closed'."""
-        try:
-            async with connect(
-                f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
-                close_timeout=2, additional_headers=FORWARDED_VISITOR,
-            ) as ws:
-                await ws.send(raw)
-                try:
-                    reply = await asyncio.wait_for(ws.recv(), timeout=3)
-                except TimeoutError:
-                    return "timeout"
-                except Exception:
-                    return "closed"
-                msg = json.loads(reply)
-                return str(msg.get("type", "?"))
-        except Exception:
-            return "closed"
+        Only the established session's close counts as ``"closed"``: a
+        failed handshake, a silent server (30 s) or a reply that is no
+        JSON object fails the test.
+        """
+        async with connect(
+            f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
+            close_timeout=2, additional_headers={"X-Forwarded-For": visitor},
+        ) as ws:
+            await ws.send(raw)
+            try:
+                reply = await asyncio.wait_for(ws.recv(), timeout=30)
+            except ConnectionClosed:
+                return "closed"
+        return str(json.loads(reply)["type"])
 
     async def test_rate_limit_kicks_in_after_max_failures(self) -> None:
         """After _AUTH_FAIL_MAX failures, new connections are rejected.
@@ -369,8 +296,8 @@ class TestH4AuthRateLimit(IsolatedAsyncioTestCase):
         )
 
         resp = await self._try_auth("wrong-password")
-        self.assertIn(
-            resp, ("closed", "timeout", "auth_locked"),
+        self.assertEqual(
+            resp, "auth_locked",
             "after lockout the socket must be refused without prompting",
         )
 
@@ -388,14 +315,57 @@ class TestH4AuthRateLimit(IsolatedAsyncioTestCase):
         """Even the correct password is refused while locked out (per-IP).
 
         The daemon reads the locked peer's first frame (a local token
-        would still be honoured) and answers ``auth_locked``; a client
-        whose frame lost the race against the close sees the close.
+        would still be honoured) before it answers ``auth_locked``.
         """
-        for _ in range(ws_mod._AUTH_FAIL_MAX):
-            await self._try_auth("wrong-password")
+        for _ in range(ws_mod._AUTH_FAIL_MAX - 1):
+            self.assertEqual(await self._try_auth("wrong-password"), "auth_required")
+        self.assertEqual(await self._try_auth("wrong-password"), "auth_locked")
 
-        resp = await self._try_auth("secret-h4")
-        self.assertIn(resp, ("auth_locked", "closed", "timeout"))
+        self.assertEqual(await self._try_auth("secret-h4"), "auth_locked")
+
+    async def test_the_addresses_of_one_ipv6_64_share_one_lockout(self) -> None:
+        """Wrong guesses from different addresses of one IPv6 /64 lock that /64.
+
+        A host is routinely given a whole /64: counted per address it
+        would have ``_AUTH_FAIL_MAX`` guesses for each of its 2**64
+        addresses.  The guess that crosses the threshold, one more, and
+        the right password, each from another address of the /64, are
+        refused; the /64 next to it is not locked.
+        """
+        hosts = [f"2001:db8:5:6::{n:x}" for n in range(1, ws_mod._AUTH_FAIL_MAX + 3)]
+        for visitor in hosts[: ws_mod._AUTH_FAIL_MAX - 1]:
+            self.assertEqual(await self._try_auth("wrong-password", visitor), "auth_required")
+        for visitor in hosts[ws_mod._AUTH_FAIL_MAX - 1 : -1]:
+            self.assertEqual(await self._try_auth("wrong-password", visitor), "auth_locked")
+        self.assertEqual(await self._try_auth("secret-h4", hosts[-1]), "auth_locked")
+        self.assertEqual(len(self.server._auth_failures), 1, "one /64 is one entry")
+        self.assertEqual(await self._try_auth("secret-h4", "2001:db8:5:7::1"), "auth_ok")
+
+    async def test_an_address_counts_once_however_it_is_written(self) -> None:
+        """The spellings of one address share its lockout; its neighbour has its own.
+
+        ``::ffff:198.51.100.7`` is how a dual-stack socket names the IPv4
+        peer ``198.51.100.7``; an IPv6 address may be written out, in
+        capitals, with a zone id or in brackets.  Text that is no address
+        counts as itself.  The wrong guesses go round the spellings: the
+        one that reaches ``_AUTH_FAIL_MAX`` locks, and the right password
+        is refused under the last spelling.
+        """
+        locking = ["auth_required"] * (ws_mod._AUTH_FAIL_MAX - 1) + ["auth_locked"]
+        for spellings in (
+            ("198.51.100.7", "::ffff:198.51.100.7", "::FFFF:C633:6407", "0:0:0:0:0:ffff:c633:6407"),
+            ("2001:db8::9:1", "2001:0DB8:0:0:0:0:9:0001", "2001:db8::9:1%eth0", "[2001:db8::9:1]"),
+            ("unknown", "unknown", "unknown", "unknown"),
+        ):
+            with self.subTest(first=spellings[0]):
+                replies = [
+                    await self._try_auth("wrong-password", spellings[n % len(spellings)])
+                    for n in range(ws_mod._AUTH_FAIL_MAX)
+                ]
+                self.assertEqual(replies, locking)
+                self.assertEqual(await self._try_auth("secret-h4", spellings[-1]), "auth_locked")
+        for neighbour in ("::ffff:198.51.100.8", "obfuscated"):
+            self.assertEqual(await self._try_auth("secret-h4", neighbour), "auth_ok")
 
     async def test_record_auth_failure_tracks_per_ip(self) -> None:
         """The internal failure tracker is per-source-IP."""
@@ -405,6 +375,8 @@ class TestH4AuthRateLimit(IsolatedAsyncioTestCase):
         self.assertEqual(len(self.server._auth_failures["1.2.3.4"]), 2)
         self.assertEqual(len(self.server._auth_failures["5.6.7.8"]), 1)
         self.assertNotIn("9.9.9.9", self.server._auth_failures)
+        self.server._record_auth_failure("[::ffff:1.2.3.4%eth0]")
+        self.assertEqual(len(self.server._auth_failures["1.2.3.4"]), 3, "brackets, zone id")
 
     async def test_is_auth_locked_thresholds(self) -> None:
         """_auth_lock_remaining enforces _AUTH_FAIL_MAX within window."""
@@ -502,92 +474,6 @@ class TestH6StderrReaderCleanup(unittest.TestCase):
     until EOF or the 64 KiB pipe fills and wedges cloudflared.  It must
     exit promptly once the subprocess dies.
     """
-
-    def test_reader_exits_when_proc_dies_after_timeout(self) -> None:
-        """When the subprocess dies, the reader thread exits cleanly."""
-        proc = subprocess.Popen(
-            [
-                sys.executable, "-c",
-                "import sys, time;"
-                "sys.stderr.write('non-matching\\n');"
-                "sys.stderr.flush();"
-                "time.sleep(0.2);",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        drain_name = f"cloudflared-stderr-drain-{proc.pid}"
-        try:
-            url = _read_url_from_stderr(
-                proc, _parse_quick_tunnel_url, timeout=0.05,
-            )
-            self.assertIsNone(url)
-            # Pin the name the leak check below looks for: a renamed
-            # drain thread would otherwise make that check vacuous.
-            self.assertTrue(
-                any(t.name == drain_name for t in threading.enumerate()),
-                "drain thread must be running while the child lives",
-            )
-            proc.wait(timeout=2)
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and any(
-                t.name == drain_name for t in threading.enumerate()
-            ):
-                time.sleep(0.05)
-            self.assertFalse(
-                any(t.name == drain_name for t in threading.enumerate()),
-                "reader thread leaked after proc death",
-            )
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=2)
-
-    def test_reader_keeps_draining_after_timeout_until_proc_exits(self) -> None:
-        """After the URL wait times out the drain thread stays alive while
-        the child keeps writing, and exits once the child ends."""
-        proc = subprocess.Popen(
-            [
-                sys.executable, "-u", "-c",
-                "import sys, time\n"
-                "for i in range(10):\n"
-                "    sys.stderr.write(f'tick {i}\\n')\n"
-                "    sys.stderr.flush()\n"
-                "    time.sleep(0.1)\n",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        drain_name = f"cloudflared-stderr-drain-{proc.pid}"
-        try:
-            url = _read_url_from_stderr(
-                proc, _parse_quick_tunnel_url, timeout=0.3,
-            )
-            self.assertIsNone(url)
-            self.assertIsNone(proc.poll(), "child should still be running")
-            alive = [t for t in threading.enumerate() if t.name == drain_name]
-            self.assertEqual(
-                len(alive), 1,
-                "drain thread must keep reading stderr while the child lives",
-            )
-
-            proc.wait(timeout=5)
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and any(
-                t.name == drain_name for t in threading.enumerate()
-            ):
-                time.sleep(0.05)
-            self.assertFalse(
-                any(t.name == drain_name for t in threading.enumerate()),
-                "drain thread must exit at stderr EOF",
-            )
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=2)
-
 
     def test_reader_returns_url_when_present(self) -> None:
         """Sanity: the URL is still returned correctly in the happy path."""

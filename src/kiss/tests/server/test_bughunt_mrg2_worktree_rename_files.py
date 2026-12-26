@@ -18,73 +18,24 @@ No mocks, patches, fakes, or test doubles. Real git repository, real
 
 from __future__ import annotations
 
-import shutil
-import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.server import agent_state
-from kiss.server.server import AgentServer
-from kiss.tests.server.worktree_helpers import worktree_changed_files
-
-
-def _git(cwd: str, *args: str) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    return result
+from kiss.tests.server.conftest import run_git_checked
+from kiss.tests.server.worktree_helpers import setup_tab_worktree, worktree_changed_files
 
 
 class TestWorktreeRenameChangedFiles(unittest.TestCase):
     """Renamed files must appear (old and new path) in the changed-file listing."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-wt-rename-")
-        self.repo = str(Path(self.tmpdir) / "repo")
-        Path(self.repo).mkdir(parents=True)
-        _git(self.repo, "init", "-q")
-        _git(self.repo, "config", "user.email", "test@example.com")
-        _git(self.repo, "config", "user.name", "Test User")
-        _git(self.repo, "config", "commit.gpgsign", "false")
-        content = "".join(f"line{i}\n" for i in range(1, 31))
-        Path(self.repo, "old.txt").write_text(content)
-        _git(self.repo, "add", "old.txt")
-        _git(self.repo, "commit", "-q", "-m", "initial")
-
-        self.server = AgentServer()
-        self.server.work_dir = self.repo
-        self.events: list[dict] = []
-        self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
-
         self.tab_id = "t-wt-rename"
-        self.agent = ChatSorcarAgent("wt-rename-test")
-        self.state = agent_state.AgentState(
-            "task-wt-rename",
-            agent=self.agent,
-            tab_id=self.tab_id,
-            server_owned=True,
-        )
-        agent_state.register(self.state)
-        self.agent.work_dir = self.repo
-        assert self.agent.create_worktree().startswith("Created worktree ")
-        assert self.agent._wt is not None
-        self.wt_dir = str(self.agent._wt.wt_dir)
-
-    def tearDown(self) -> None:
-        try:
-            if self.agent._wt is not None:
-                self.agent.discard()
-        except Exception:
-            pass
-        agent_state.unregister(self.state.task_id, self.state)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        content = "".join(f"line{i}\n" for i in range(1, 31))
+        self.server, self.wt_dir = setup_tab_worktree(self, self.tab_id, "old.txt", content)
 
     def test_renamed_file_lists_old_and_new_paths(self) -> None:
         """git mv + edit in the worktree must report BOTH paths as changed."""
-        _git(self.wt_dir, "mv", "old.txt", "new.txt")
+        run_git_checked(self.wt_dir, "mv", "old.txt", "new.txt")
         new_path = Path(self.wt_dir, "new.txt")
         new_path.write_text(
             new_path.read_text().replace("line5\n", "line5-agent\n"),

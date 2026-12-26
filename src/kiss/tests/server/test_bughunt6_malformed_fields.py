@@ -46,8 +46,6 @@ from __future__ import annotations
 
 import os
 import tempfile
-import threading
-import time
 import unittest
 from collections.abc import Generator
 from pathlib import Path
@@ -56,12 +54,15 @@ from typing import Any
 import pytest
 
 from kiss.server import agent_state
+from kiss.server.file_index import FileIndexRegistry
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import wait_for
 from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.conftest import clear_agent_states
 
 
 @pytest.fixture(autouse=True)
-def _isolate_db(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
+def _isolate_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Generator[None]:
     """Point persistence/config at a temp dir (pattern from
     test_model_usage_on_select_only.py) — ``selectModel``/``saveConfig``
     payloads in these tests must not persist ``last_model``/config
@@ -70,7 +71,7 @@ def _isolate_db(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     import kiss.core.user_config as vc
 
     close_db()
-    tmpdir = tempfile.mkdtemp()
+    tmpdir = str(tmp_path)
     monkeypatch.setattr(pm, "_KISS_DIR", type(pm._KISS_DIR)(tmpdir))
     monkeypatch.setattr(
         pm, "_DB_PATH", type(pm._DB_PATH)(os.path.join(tmpdir, "history.db")),
@@ -82,40 +83,17 @@ def _isolate_db(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     close_db()
 
 
-class _ThreadCrashRecorder:
-    """Record uncaught exceptions from background threads."""
-
-    def __init__(self) -> None:
-        self.crashes: list[str] = []
-        self._orig = threading.excepthook
-
-    def __enter__(self) -> _ThreadCrashRecorder:
-        def hook(args: Any) -> None:
-            self.crashes.append(
-                f"{args.thread.name}: {args.exc_type.__name__}: {args.exc_value}"
-            )
-
-        threading.excepthook = hook
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        threading.excepthook = self._orig
-
-
 class TestMalformedFields(unittest.TestCase):
     """Malformed payloads must never raise out of ``_handle_command``."""
 
     def setUp(self) -> None:
+        self.addCleanup(clear_agent_states)
         self.server = AgentServer()
+        # Stopped before the fixture above restores the database paths.
+        self.addCleanup(self.server._stop_complete_worker)
+        self.addCleanup(self.server._file_index.stop)
         self.events: list[dict[str, Any]] = []
-
-        def capture(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
+        self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
 
     def test_nonstring_tab_id_does_not_raise(self) -> None:
         payloads = [
@@ -191,39 +169,21 @@ class TestMalformedFields(unittest.TestCase):
         assert histories, "getHistory must still reply with a history event"
 
     def test_malformed_complete_query_does_not_kill_worker(self) -> None:
-        with _ThreadCrashRecorder() as rec:
-            self.server._handle_command(
-                {
-                    "type": "complete",
-                    "query": {"a": 1, "b": 2},
-                    "tabId": "",
-                    "connId": "win-A",
-                },
-            )
-            time.sleep(0.3)
-            deadline = time.time() + 5.0
-            ghosts: list[dict[str, Any]] = []
-            self.server._handle_command(
-                {
-                    "type": "complete",
-                    "query": "abcd",
-                    "tabId": "",
-                    "connId": "win-B",
-                },
-            )
-            while time.time() < deadline:
-                ghosts = [
-                    e
-                    for e in self.events
-                    if e.get("type") == "ghost" and e.get("query") == "abcd"
-                ]
-                if ghosts:
-                    break
-                time.sleep(0.05)
-        assert ghosts, (
-            "autocomplete worker died after a malformed query; "
-            f"no ghost reply for the valid follow-up (crashes={rec.crashes})"
+        # The worker drains its queue in order and never collapses the
+        # requests of different connections, so the valid one is
+        # answered after the malformed one, by the same worker.
+        self.server._handle_command(
+            {"type": "complete", "query": {"a": 1, "b": 2}, "tabId": "", "connId": "win-A"},
         )
+        self.server._handle_command(
+            {"type": "complete", "query": "abcd", "tabId": "", "connId": "win-B"},
+        )
+        assert wait_for(
+            lambda: any(
+                e.get("type") == "ghost" and e.get("query") == "abcd" for e in self.events
+            ),
+            timeout=10,
+        ), "autocomplete worker died after a malformed query: no ghost reply for the follow-up"
 
     def test_malformed_get_files_prefix_no_thread_crash(self) -> None:
         """A dict ``prefix`` is coerced to ``""`` and the picker still gets
@@ -235,9 +195,7 @@ class TestMalformedFields(unittest.TestCase):
         real home directory and lets the test wait for the populated
         reply instead of guessing how long a scan takes.
         """
-        from kiss.server.file_index import FileIndexRegistry
-
-        tmpdir = Path(tempfile.mkdtemp(prefix="kiss-bughunt6-"))
+        tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="kiss-bughunt6-")))
         work_dir = tmpdir / "work"
         work_dir.mkdir()
         (work_dir / "a.py").write_text("")
@@ -246,24 +204,14 @@ class TestMalformedFields(unittest.TestCase):
         self.server._file_index = FileIndexRegistry(
             home=str(tmpdir / "home"), cache_dir=tmpdir / "cache",
         )
-        try:
-            with _ThreadCrashRecorder() as rec:
-                self.server._handle_command(
-                    {"type": "getFiles", "prefix": {"a": 1}},
-                )
-                deadline = time.time() + 5.0
-                populated: list[dict[str, Any]] = []
-                while time.time() < deadline and not populated:
-                    populated = [
-                        e for e in self.events
-                        if e.get("type") == "files" and not e.get("loading")
-                    ]
-                    time.sleep(0.02)
-        finally:
-            self.server._file_index.stop()
-        assert not rec.crashes, (
-            f"getFiles with non-string prefix crashed a thread: {rec.crashes}"
+        self.addCleanup(self.server._file_index.stop)
+        self.server._handle_command({"type": "getFiles", "prefix": {"a": 1}})
+        # A crash of the registry's worker leaves the reply unsent.
+        wait_for(
+            lambda: any(e.get("type") == "files" and not e.get("loading") for e in self.events),
+            timeout=10,
         )
+        populated = [e for e in self.events if e.get("type") == "files" and not e.get("loading")]
         files_events = [e for e in self.events if e.get("type") == "files"]
         assert files_events and files_events[0].get("loading"), files_events
         assert populated, f"the picker never received its reply: {self.events}"

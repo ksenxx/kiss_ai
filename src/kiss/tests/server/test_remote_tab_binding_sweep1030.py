@@ -159,22 +159,24 @@ class TestBindRacesAnotherSurface(_BindHarness):
         _, writer = await self._surface()
         await self._send({"type": "openTab", "tabId": tab})
         await self._poll("the open", lambda: self._row(tab) is not None)
-        # Held right after the stream was registered, before the
-        # registry publication of the bind.
-        with Pause(RemoteTabs._registry_title.__code__, lambda a: a.get("tab_id") == tab) as hold:
+        # Held right after the stream was registered, at the entry of the
+        # registry publication of the bind: before it takes the lock that
+        # the close needs too.
+        with Pause(RemoteTabs._publish.__code__, lambda a: a.get("tab_id") == tab) as hold:
             await self._submit(tab, "Say hello", "box")
             self.assertTrue(await asyncio.to_thread(hold.paused.wait, 60))
             await self._send_on(writer, {"type": "closeTab", "tabId": tab})
             await self._poll("the close", lambda: self._row(tab) is None)
             hold.release()
             await self._bind_settled(tab)
+        self.assertFalse(hold.expired, "the close waited for the publication")
         self.assertIsNone(self._row(tab), "the closed tab stays closed")
         self.assertEqual(machine_of(self.server._server_api.remote_tabs, tab), "")
 
     async def test_a_local_resume_before_the_publication_keeps_its_chat(self) -> None:
         tab = "tab-resumed-while-publishing"
         _, writer = await self._surface()
-        with Pause(RemoteTabs._registry_title.__code__, lambda a: a.get("tab_id") == tab) as hold:
+        with Pause(RemoteTabs._publish.__code__, lambda a: a.get("tab_id") == tab) as hold:
             await self._submit(tab, "Say hello", "box")
             self.assertTrue(await asyncio.to_thread(hold.paused.wait, 60))
             await self._send_on(
@@ -185,6 +187,7 @@ class TestBindRacesAnotherSurface(_BindHarness):
             )
             hold.release()
             await self._bind_settled(tab)
+        self.assertFalse(hold.expired, "the resume waited for the publication")
         self.assertEqual(machine_of(self.server._server_api.remote_tabs, tab), "")
         self.assertEqual(self._row(tab)["chatId"], "chat-local")  # type: ignore[index]
 
@@ -280,7 +283,12 @@ class TestBoundTabWorktreeBar(_BindHarness):
     async def test_discard_acts_on_the_machine_that_owns_the_worktree(self) -> None:
         tab = "tab-bound-worktree"
         await self._submit(tab, "Edit the repository", "wt-box")
-        await asyncio.wait_for(self._until("worktree_done", tab), 120)
+        # The machine offers the bar (``worktree_done``) while the thread of
+        # its task still winds down, and the bar acts only once no task runs
+        # on the tab (``_check_worktree_busy``): the run's own
+        # ``status running:false`` says so, about a millisecond later.
+        frames = await asyncio.wait_for(self._run_until_idle(tab), 120)
+        self.assertIn("worktree_done", [frame["type"] for frame in frames])
         self.assertEqual(len(self._worktrees()), 1, "the machine's task left its worktree")
 
         await self._send({"type": "worktreeAction", "action": "discard", "tabId": tab})

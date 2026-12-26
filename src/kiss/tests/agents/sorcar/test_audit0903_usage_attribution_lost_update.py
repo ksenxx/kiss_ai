@@ -63,11 +63,12 @@ def test_concurrent_direct_attributions_never_lose_an_update(
         for _ in range(_DIRECT_CALLS):
             _attribute_sub_usage(parent, 0.0, 1, 1)
 
-    threads = [threading.Thread(target=attributor) for _ in range(4)]
+    threads = [threading.Thread(target=attributor, daemon=True) for _ in range(4)]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(120)
+        assert not thread.is_alive(), "an attributor is stuck (lock regression?)"
 
     expected = 4 * _DIRECT_CALLS
     assert parent.total_tokens_used == expected, (

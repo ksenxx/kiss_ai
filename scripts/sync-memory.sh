@@ -79,14 +79,23 @@ MERGE="$(dirname "$SCRIPT_DIR")/src/kiss/scripts/merge_memory_pages.py"
 
 KISS_DIR="${KISS_HOME:-$HOME/.kiss}"
 
+# Every ssh call, the cleanup's included, gives up on a host that stops
+# answering (about 100 s) instead of waiting for it forever, as
+# src/kiss/scripts/sync_db.py's SSH_DEADLINES do, and never asks for a
+# password or a host key: a sync runs unattended (rsorcar has checked the
+# login by then), and a question nobody answers would hold it forever.
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30
+     -o ServerAliveCountMax=3)
+
 # What one machine says about itself, one item per line: the reading of its
 # clock (seconds since the epoch), its kiss directory (where pass 2 makes its
 # scratch directory), and its memory -- the ``memory_dir`` of its config.json
 # when set, else ``memories`` in the kiss directory
 # (kiss.agents.sorcar.sorcar_agent decides the same way).  Every path is
 # canonical (symlinks and ``.`` components resolved).  A relative memory_dir
-# is printed as it is.  Run here with this machine's kiss directory, and on
-# the remote with its own.
+# is printed as it is.  A path holding a line break would read as another
+# path, one line short: it is refused (status 1).  Run here with this
+# machine's kiss directory, and on the remote with its own.
 MEMORY_DIRS_PY='import json, os, sys, time
 kiss_dir = os.path.realpath(sys.argv[1])
 memory_dir = ""
@@ -96,9 +105,14 @@ try:
 except Exception:
     pass
 memory_dir = os.path.expanduser(memory_dir) if memory_dir else os.path.join(kiss_dir, "memories")
+if os.path.isabs(memory_dir):
+    memory_dir = os.path.realpath(memory_dir)
+for path in (kiss_dir, memory_dir):
+    if "\n" in path or "\r" in path:
+        sys.exit(f"The path {path!r} holds a line break; set memory_dir to one without.")
 print(time.time())
 print(kiss_dir)
-print(os.path.realpath(memory_dir) if os.path.isabs(memory_dir) else memory_dir)'
+print(memory_dir)'
 
 # How far apart the two clocks are, in whole seconds, from the remote's
 # reading and the local time before and after the probe that fetched it.
@@ -117,13 +131,14 @@ after = time.time()
 offset, uncertainty = abs(remote - (before + after) / 2), (after - before) / 2
 print(0 if offset <= uncertainty + 1 else math.ceil(offset + uncertainty))'
 
-LOCAL_MEM="$(python3 -c "$MEMORY_DIRS_PY" "$KISS_DIR" | sed -n 3p)"
+LOCAL_MEM="$(python3 -c "$MEMORY_DIRS_PY" "$KISS_DIR" | sed -n 3p)" \
+    || die "Could not tell where this machine keeps its memory."
 # A relative memory_dir is relative to the working directory of whichever
 # process opens the memory, which nothing here can know.
 [[ "$LOCAL_MEM" == /* ]] \
     || die "This machine keeps its memory in '$LOCAL_MEM', which is not an absolute path; set memory_dir in $KISS_DIR/config.json to one."
 PROBE_STARTED="$(python3 -c 'import time; print(time.time())')"
-REMOTE_ANSWER="$(ssh "$TARGET" "python3 -c $(shquote "$MEMORY_DIRS_PY") \"\$HOME/.kiss\"")" \
+REMOTE_ANSWER="$("${SSH[@]}" "$TARGET" "python3 -c $(shquote "$MEMORY_DIRS_PY") \"\$HOME/.kiss\"")" \
     || die "Could not ask $TARGET where it keeps its memory."
 REMOTE_CLOCK="${REMOTE_ANSWER%%$'\n'*}"
 REMOTE_REST="${REMOTE_ANSWER#*$'\n'}"
@@ -150,9 +165,11 @@ REMOTE_STAGING=""
 # synced the two machines, and must not report that it has.
 INCOMPLETE=0
 # Pages that were changed (or deleted) at the same moment on both machines
-# with different outcomes; pass 1 names and counts them, for the closing
-# message.
+# with different outcomes, for the closing message: each pass names and
+# counts those the other did not (a page in conflict in pass 1 is again in
+# pass 2, unless it was changed in between).
 CONFLICTS=0
+CONFLICT_NAMES=$'\n'
 if (( TOLERANCE > 0 )); then
     SAME_MOMENT="within ${TOLERANCE}s of each other (the clocks differ by that much)"
 else
@@ -166,7 +183,7 @@ incomplete() {
 
 cleanup() {
     if [[ -n "$REMOTE_STAGING" ]]; then
-        ssh "$TARGET" "rm -rf $(shquote "$REMOTE_STAGING")" >/dev/null 2>&1 \
+        "${SSH[@]}" "$TARGET" "rm -rf $(shquote "$REMOTE_STAGING")" >/dev/null 2>&1 \
             || warn "Could not remove $TARGET:$REMOTE_STAGING — delete it by hand."
     fi
     rm -rf "$TMP_DIR"
@@ -177,7 +194,7 @@ trap cleanup EXIT
 # further line the name of a page each machine keeps its own copy of.  What
 # does not start with that summary is no report (status 1), whatever the
 # script's exit status was: an empty script merges nothing and fails nothing.
-# $1: the report (or only its first line), $2: which memory received the pages.
+# $1: the report, $2: which memory received the pages.
 report_merge() {
     local summary="${1%%$'\n'*}" conflicts="" name
     local counts='^added [0-9]+ updated [0-9]+ kept [0-9]+ conflicts [0-9]+ removed [0-9]+$'
@@ -185,7 +202,8 @@ report_merge() {
     [[ "$1" == *$'\n'* ]] && conflicts="${1#*$'\n'}"
     info "$2: $summary."
     while IFS= read -r name; do
-        [[ -n "$name" ]] || continue
+        [[ -n "$name" && "$CONFLICT_NAMES" != *$'\n'"$name"$'\n'* ]] || continue
+        CONFLICT_NAMES+="$name"$'\n'
         CONFLICTS=$((CONFLICTS + 1))
         printf '         both machines changed (or one deleted) %s %s; each keeps its own copy.\n' \
             "$name" "$SAME_MOMENT"
@@ -198,7 +216,7 @@ report_merge() {
 # ---------------------------------------------------------------------------
 pull_from_remote() {
     local rc=0 report
-    ssh "$TARGET" "test -d $(shquote "$REMOTE_MEM")" || rc=$?
+    "${SSH[@]}" "$TARGET" "test -d $(shquote "$REMOTE_MEM")" || rc=$?
     case $rc in
         0) ;;
         1) info "No memory on $TARGET yet ($REMOTE_MEM) — nothing to bring back."; return 0 ;;
@@ -207,7 +225,7 @@ pull_from_remote() {
     esac
     step "Bringing $TARGET's memory pages here ..."
     mkdir -p "$TMP_DIR/incoming"
-    if ! ssh "$TARGET" "tar -cf - --exclude='*.sqlite3*' -C $(shquote "$REMOTE_MEM") ." \
+    if ! "${SSH[@]}" "$TARGET" "tar -cf - --exclude='*.sqlite3*' -C $(shquote "$REMOTE_MEM") ." \
             | tar -xf - -C "$TMP_DIR/incoming"; then
         incomplete "Could not fetch the memory pages from $TARGET — nothing brought back."
         return 0
@@ -229,7 +247,7 @@ push_to_remote() {
         return 0
     fi
     step "Sending this machine's memory pages to $TARGET ..."
-    made="$(ssh "$TARGET" "mkdir -p \"\$HOME/.kiss\" && chmod 700 \"\$HOME/.kiss\" \
+    made="$("${SSH[@]}" "$TARGET" "mkdir -p \"\$HOME/.kiss\" && chmod 700 \"\$HOME/.kiss\" \
         && mktemp -d $(shquote "$REMOTE_KISS_DIR/memories.incoming.XXXXXX")")" || made=""
     # Only what the remote says it made for this run is ever removed there.
     if [[ "$made" == "$REMOTE_KISS_DIR"/memories.incoming.?????? ]]; then
@@ -242,19 +260,23 @@ push_to_remote() {
     script="$REMOTE_STAGING/$(basename "$MERGE")"
     pages="$REMOTE_STAGING/pages"
     if [[ -z "$REMOTE_STAGING" ]] \
-            || ! ssh "$TARGET" "mkdir $(shquote "$pages") && cat > $(shquote "$script")" < "$MERGE"; then
+            || ! "${SSH[@]}" "$TARGET" "mkdir $(shquote "$pages") && cat > $(shquote "$script")" < "$MERGE"; then
         incomplete "Could not copy $(basename "$MERGE") to $TARGET — nothing sent."
         return 0
     fi
     # COPYFILE_DISABLE keeps macOS's tar from adding a ._page of extended
     # attributes for every page, --no-xattrs from putting the attributes into
-    # headers GNU tar warns about on the remote.  Only the count line is
-    # reported: a page this pass finds in conflict was in conflict in pass 1
-    # as well (neither copy has changed since), and was named there.
-    if ! report="$(COPYFILE_DISABLE=1 tar -cf - --no-xattrs --exclude='*.sqlite3*' -C "$LOCAL_MEM" . \
-            | ssh "$TARGET" "tar -xf - -C $(shquote "$pages") \
-                && python3 $(shquote "$script") --tolerance $TOLERANCE $(shquote "$pages") $(shquote "$REMOTE_MEM")")" \
-            || ! report_merge "${report%%$'\n'*}" "$TARGET's memory"; then
+    # headers GNU tar warns about on the remote.  The merge runs only once both
+    # ends of the transfer succeeded: a tar here that could not read a page
+    # still ends its archive well, and the remote must not merge that part.
+    if ! COPYFILE_DISABLE=1 tar -cf - --no-xattrs --exclude='*.sqlite3*' -C "$LOCAL_MEM" . \
+            | "${SSH[@]}" "$TARGET" "tar -xf - -C $(shquote "$pages")"; then
+        incomplete "Could not send this machine's pages to $TARGET — nothing merged there."
+        return 0
+    fi
+    if ! report="$("${SSH[@]}" "$TARGET" \
+            "python3 $(shquote "$script") --tolerance $TOLERANCE $(shquote "$pages") $(shquote "$REMOTE_MEM")")" \
+            || ! report_merge "$report" "$TARGET's memory"; then
         incomplete "Could not merge this machine's pages into $TARGET:$REMOTE_MEM —" \
                    "no page there was lost; the next sync finishes the job."
     fi
@@ -267,7 +289,9 @@ if (( INCOMPLETE )); then
     die "The memories here and on $TARGET are not in sync yet (see the warnings above)."
 fi
 if (( CONFLICTS )); then
-    warn "$CONFLICTS page(s) differ between the two machines (named above); everything else is in sync."
+    warn "Both passes ran; $CONFLICTS page(s) conflicted (named above) and were left as they are."
 else
-    info "The memories here and on $TARGET hold the same pages."
+    # No claim that the machines now match: a page written on either one
+    # during the run is merged by the next sync.
+    info "Merged the memories here and on $TARGET both ways."
 fi

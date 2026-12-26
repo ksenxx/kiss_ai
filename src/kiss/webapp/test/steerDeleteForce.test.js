@@ -57,6 +57,19 @@ function button(panel, label) {
   return buttons(panel).find(b => b.textContent === label);
 }
 
+/** Assert *panel* still shows Edit, Force and Delete, each disabled. */
+function assertAllDisabled(panel, why) {
+  assert.deepStrictEqual(
+    buttons(panel).map(b => [b.textContent, b.disabled]),
+    [
+      ['Edit', true],
+      ['Force', true],
+      ['Delete', true],
+    ],
+    why,
+  );
+}
+
 function shownText(panel) {
   return panel.querySelector('.task-panel-text').textContent;
 }
@@ -164,7 +177,7 @@ function testDeletePostsAndTheDaemonRemovesThePanel() {
     [[tabId, ['p-1']]],
     'one command, for the clicked message',
   );
-  assert.ok(buttons(drop).every(b => b.disabled), 'no second click meanwhile');
+  assertAllDisabled(drop, 'no second click meanwhile');
   assert.ok(drop.isConnected, 'the panel stays until the daemon has deleted');
   send(win, {type: 'steer_settled', steer: true, promptIds: ['p-1'], deleted: true});
   assert.deepStrictEqual(messages(output(win)), [keep]);
@@ -182,7 +195,7 @@ function testForcePostsAndReadingRemovesTheButtons() {
     ofType(posted, 'forceSteerMessage').map(m => [m.tabId, m.promptIds]),
     [[tabId, ['p-1']]],
   );
-  assert.ok(buttons(msg).every(b => b.disabled));
+  assertAllDisabled(msg, 'no second click before the daemon answers');
   // The agent read it: the message stays, its buttons go.
   send(win, {type: 'steer_settled', steer: true, promptIds: ['p-1']});
   assert.ok(msg.isConnected);

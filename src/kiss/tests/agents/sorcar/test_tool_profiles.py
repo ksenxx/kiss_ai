@@ -14,12 +14,9 @@ daemon's history database.
 
 from __future__ import annotations
 
-import asyncio
-import os
 import re
 import subprocess
 import sys
-import threading
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -39,14 +36,27 @@ from kiss.agents.sorcar.sorcar_agent import (
     SorcarAgent,
     resolve_tool_profile,
 )
+from kiss.agents.third_party_agents.app_tools import make_app_tools
 from kiss.core.config import DEFAULT_CONFIG, Config
-from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.conftest import source_pinned_env
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     IsolatedKissHome,
     StandInModelServer,
     finish_response,
+    serve_local_daemon,
 )
+
+
+@pytest.fixture(autouse=True)
+def _profiles_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the documented default ``tool_profiles=True``, whatever KISS_TOOL_PROFILES says.
+
+    The reviewer-profile tests read the process-wide ``DEFAULT_CONFIG``
+    (the daemon fixture serves in this process too); a caller who
+    exports ``KISS_TOOL_PROFILES=0`` must not turn them into failures.
+    """
+    monkeypatch.setattr(DEFAULT_CONFIG, "tool_profiles", True)
 
 
 def _bare_agent(tmp_path: Path, **attrs: Any) -> ChatSorcarAgent:
@@ -83,6 +93,7 @@ class TestConfigToggles:
         monkeypatch.setenv("KISS_CONTEXT_LIMIT_FRACTION", "0.85")
         monkeypatch.setenv("KISS_READ_OUTLINE_LINES", "1500")
         monkeypatch.setenv("KISS_CHAT_HISTORY_DIGEST", "")
+        monkeypatch.delenv("KISS_DISPATCH_PATH_REWRITE", raising=False)
         cfg = Config()
         assert cfg.read_dedupe is False
         assert cfg.tool_output_compaction is False
@@ -100,7 +111,14 @@ class TestConfigToggles:
         assert cfg.tool_output_max_chars == 1234
         assert (cfg.compaction_start_tokens, cfg.compaction_step_tokens) == (40000, 20000)
 
-    def test_defaults_are_on(self) -> None:
+    def test_defaults_are_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for knob in (
+            "READ_DEDUPE", "TOOL_OUTPUT_COMPACTION", "TOOL_PROFILES", "CHAT_HISTORY_DIGEST",
+            "DISPATCH_PATH_REWRITE", "CONTEXT_LIMIT_FRACTION", "TOOL_OUTPUT_MAX_CHARS",
+            "TOOL_OUTPUT_DEFAULT_CHARS", "COMPACTION_START_TOKENS", "COMPACTION_STEP_TOKENS",
+        ):
+            monkeypatch.delenv(f"KISS_{knob}", raising=False)
+        cfg = Config()
         for name in (
             "read_dedupe",
             "tool_output_compaction",
@@ -108,12 +126,12 @@ class TestConfigToggles:
             "chat_history_digest",
             "dispatch_path_rewrite",
         ):
-            assert getattr(DEFAULT_CONFIG, name) is True, name
-        assert DEFAULT_CONFIG.context_limit_fraction == 0.7
-        assert DEFAULT_CONFIG.tool_output_max_chars == 50000
-        assert DEFAULT_CONFIG.tool_output_default_chars == 8000
-        assert DEFAULT_CONFIG.compaction_start_tokens == 100_000
-        assert DEFAULT_CONFIG.compaction_step_tokens == 100_000
+            assert getattr(cfg, name) is True, name
+        assert cfg.context_limit_fraction == 0.7
+        assert cfg.tool_output_max_chars == 50000
+        assert cfg.tool_output_default_chars == 8000
+        assert cfg.compaction_start_tokens == 100_000
+        assert cfg.compaction_step_tokens == 100_000
 
     def test_system_prompt_hands_off_before_the_harness_does(
         self, monkeypatch: pytest.MonkeyPatch
@@ -153,9 +171,9 @@ class TestConfigToggles:
                 "str(work)", repr(str(tmp_path))
             )
         )
-        env = {**os.environ, "KISS_TOOL_OUTPUT_DEFAULT_CHARS": "1200"}
         out = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True
+            [sys.executable, "-c", code], capture_output=True, text=True, check=True,
+            env=source_pinned_env(KISS_TOOL_OUTPUT_DEFAULT_CHARS="1200"), timeout=120,
         ).stdout
         first, rest = out.split("\n", 1)
         assert first == "1200 1200"
@@ -244,7 +262,7 @@ class TestComposableProfiles:
     def test_every_group_is_a_profile(self) -> None:
         assert set(TOOL_GROUPS) <= set(TOOL_PROFILES)
         assert set(TOOL_GROUPS) == {
-            "shell", "edit", "browser", "memory", "agents", "mcp", "skills",
+            "shell", "edit", "browser", "memory", "agents", "mcp", "apps", "skills",
             "user", "decide", "control",
         }
         # The groups partition the built-in tool names: no tool in two groups.
@@ -299,6 +317,19 @@ class TestComposableProfiles:
             "connect_mcp_server", "finish_mcp_server_connect",
         }
 
+    def test_apps_group_builds_the_two_app_tools_the_daemon_hands_in(self, tmp_path: Path) -> None:
+        """The apps reach a run through two tools, built by what the daemon hands it."""
+        pair = {"app_tool_search", "app_tool_call"}
+        # A run no daemon started (the ``sorcar`` command, a headless SEA run) has none.
+        assert _names(_bare_agent(tmp_path, _tool_profile_name="apps")._get_tools()) == set()
+        handed = {"_app_tools": make_app_tools}
+        agent = _bare_agent(tmp_path, _tool_profile_name="apps", **handed)
+        assert _names(agent._get_tools()) == pair
+        assert pair <= _names(_bare_agent(tmp_path, **handed)._get_tools())
+        for profile in ("review", "assistant", "shell+edit"):
+            agent = _bare_agent(tmp_path, _tool_profile_name=profile, **handed)
+            assert not pair & _names(agent._get_tools()), profile
+
     def test_skills_group_builds_the_skill_tool(self, tmp_path: Path) -> None:
         (tmp_path / ".kiss" / "skills" / "demo").mkdir(parents=True)
         (tmp_path / ".kiss" / "skills" / "demo" / "SKILL.md").write_text(
@@ -327,8 +358,8 @@ class TestComposableProfiles:
 @pytest.fixture
 def env() -> Iterator[IsolatedKissHome]:
     home = IsolatedKissHome(prefix="kiss-tool-profiles-")
-    home.write_config(is_worktree=False, auto_commit_mode=False, classify_tasks=False)
     try:
+        home.write_config(is_worktree=False, auto_commit_mode=False, classify_tasks=False)
         yield home
     finally:
         home.cleanup()
@@ -339,18 +370,8 @@ def daemon(env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch) -> Iterator[s
     """A real daemon on a loopback endpoint that ``run_parallel`` dispatches to."""
     endpoint_file = str(env.tmpdir / "sorcar-local.json")
     monkeypatch.setenv("KISS_SORCAR_LOCAL", endpoint_file)
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
-    server = RemoteAccessServer(local_endpoint_file=endpoint_file, work_dir=str(env.repo))
-    asyncio.run_coroutine_threadsafe(server.start_private_async(), loop).result(timeout=30)
-    try:
+    with serve_local_daemon(endpoint_file, str(env.repo)):
         yield endpoint_file
-    finally:
-        asyncio.run_coroutine_threadsafe(server.stop_async(), loop).result(timeout=15)
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=5)
-        loop.close()
 
 
 class _FinishingModel:

@@ -11,20 +11,23 @@
   ``screenshot`` land at the same parent-repo path when the worktree
   they were given has vanished.
 * ``_bash_streaming``'s stdout pipe is closed by the reader thread
-  alone: after a timed-out ``Bash`` the process's open-fd count returns
-  to its pre-call value.
+  alone: after a ``Bash`` that completes or times out, the very stream
+  the reader was given is closed.
 
 Real files, a real headless Chromium and a real shell; no mocks.
 """
 
-import os
-import time
+from functools import partial
 from pathlib import Path
+from typing import IO, Any
 
 import pytest
 
+from kiss.agents.sorcar import useful_tools
 from kiss.agents.sorcar.useful_tools import UsefulTools, resolve_tool_path
 from kiss.agents.sorcar.web_use_tool import WebUseTool
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.pause import Pause, logged
 
 
 @pytest.fixture()
@@ -108,30 +111,20 @@ def test_read_and_edit_under_vanished_worktree_use_parent_repo_copy(repo: Path) 
     assert "File not found" in tools.Edit(str(stale.with_name("nope.md")), "a", "b")
 
 
-def _open_fds() -> int:
-    return len(os.listdir("/proc/self/fd"))
+def _closed(stream: IO[str]) -> bool:
+    return stream.closed
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="needs /proc")
-def test_timed_out_bash_releases_its_stdout_pipe() -> None:
-    """After a timed-out Bash the stdout pipe fd is closed by the reader thread."""
-    tools = UsefulTools(work_dir=None)
-    before = _open_fds()
-    result = tools.Bash("sleep 30", "timeout", timeout_seconds=1)
-    assert "timeout" in result, result
-    deadline = time.monotonic() + 2
-    while _open_fds() > before and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert _open_fds() <= before, f"fd leak: {before} -> {_open_fds()}"
-
-
-@pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="needs /proc")
-def test_completed_bash_releases_its_stdout_pipe() -> None:
-    """The EOF path (shell exits normally) also leaves no pipe fd behind."""
-    tools = UsefulTools(work_dir=None)
-    before = _open_fds()
-    assert "done" in tools.Bash("echo done", "echo", timeout_seconds=10)
-    deadline = time.monotonic() + 2
-    while _open_fds() > before and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert _open_fds() <= before, f"fd leak: {before} -> {_open_fds()}"
+@pytest.mark.parametrize(
+    ("command", "timeout", "expected"),
+    [("sleep 30", 1, "timeout"), ("echo done", 10, "done")],
+    ids=["timed-out", "completed"],
+)
+def test_bash_reader_closes_its_stdout_pipe(command: str, timeout: int, expected: str) -> None:
+    """The stdout pipe handed to the reader thread is closed by it, on timeout and on EOF."""
+    calls: list[dict[str, Any]] = []
+    with Pause(useful_tools._drain_stdout.__code__, partial(logged, calls)):
+        result = UsefulTools(work_dir=None).Bash(command, "pipe", timeout_seconds=timeout)
+    assert expected in result, result
+    [call] = calls
+    assert wait_for(partial(_closed, call["stdout"]), timeout=5)

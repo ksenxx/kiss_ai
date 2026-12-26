@@ -45,6 +45,7 @@ function tabStrip(win, tabId) {
 function dotOf(win, tabId) {
   const strip = tabStrip(win, tabId);
   if (strip.querySelector('.chat-tab-fail')) return 'fail';
+  if (strip.querySelector('.chat-tab-stopped')) return 'stopped';
   if (strip.querySelector('.chat-tab-ok')) return 'ok';
   if (strip.querySelector('.chat-tab-spinner')) return 'running';
   return 'none';
@@ -103,10 +104,12 @@ function testLiveFailedTaskShowsRedDot() {
   const {win} = makePage();
   const tabId = win._testApi.getActiveTabId();
   runTask(win, tabId, 'task-1', false);
-  assert.ok(
-    win.document.querySelector('#output .rc-status-fail'),
-    'precondition: the Result panel says FAILED',
-  );
+  const status = win.document.querySelector('#output .rc-status-fail');
+  assert.ok(status, 'precondition: the Result panel says FAILED');
+  // The status line is styled by its classes alone: an inline style
+  // would beat every stylesheet.
+  assert.strictEqual(status.className, 'rc-status rc-status-fail');
+  assert.strictEqual(status.getAttribute('style'), null);
   assert.strictEqual(
     dotOf(win, tabId),
     'fail',
@@ -193,6 +196,25 @@ function testTerminalErrorStillWins() {
   console.log('  ok - task_error still flags the tab');
 }
 
+// The user's Stop ends a task with `task_stopped`: that task has not
+// failed (it wore the red dot until 2026-12-23), and its dot is its
+// own: the next task that fails wears the red one.
+function testStoppedTaskIsNotAFailure() {
+  const {win} = makePage();
+  const tabId = win._testApi.getActiveTabId();
+  send(win, {type: 'setTaskText', text: 'x', tabId});
+  send(win, {type: 'clear', chat_id: 'chat-x', tabId});
+  send(win, {type: 'status', running: true, tabId, startTs: Date.now()});
+  // An end that names no tab is the end of the chat on screen.
+  send(win, {type: 'task_stopped', startTs: Date.now(), endTs: Date.now()});
+  send(win, {type: 'status', running: false, tabId});
+  assert.strictEqual(dotOf(win, tabId), 'stopped');
+  runTask(win, tabId, 'task-after-stop', false);
+  assert.strictEqual(dotOf(win, tabId), 'fail');
+  win.close();
+  console.log('  ok - a stopped task is not flagged as failed');
+}
+
 function testReplayMirrorsTheReplayedTask() {
   const {win} = makePage();
   const tabId = win._testApi.getActiveTabId();
@@ -261,6 +283,7 @@ function main() {
   testLiveSuccessfulTaskShowsGreenDot();
   testBackgroundFailedTaskShowsRedDot();
   testTerminalErrorStillWins();
+  testStoppedTaskIsNotAFailure();
   testReplayMirrorsTheReplayedTask();
   console.log('all audit0902 tab-fail-dot tests passed');
 }

@@ -2,12 +2,12 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests of the MS Teams ``recent_messages`` reader.
+"""End-to-end tests of the MS Teams recent reader and the Meetings chat.
 
 The real ``MSTeamsChannelBackend`` reads a loopback stand-in for
 Microsoft Graph that answers each path with a canned body, paged as
-Graph pages a collection, and records every request.  The two Muse
-tests run the agent's own backend through a real Muse-auth daemon whose
+Graph pages a collection, and records every request.  The Muse tests
+run the agent's own backend through a real Muse-auth daemon whose
 policy allows reads and asks for writes.
 
 There is no sender-name cache to test: the reader looks no name up,
@@ -34,7 +34,7 @@ from kiss.agents.third_party_agents.msteams.msteams_sea import (
     _config,
 )
 from kiss.agents.third_party_agents.muse_auth._common import muse_auth_dir
-from kiss.agents.third_party_agents.muse_auth.client import store_credentials
+from kiss.agents.third_party_agents.muse_auth.client import grant, store_credentials
 from kiss.tests.agents.third_party_agents.muse_test_utils import loopback_policy
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
@@ -95,7 +95,7 @@ class _GraphHandler(RecordingHandler):
     """
 
     def do_GET(self) -> None:  # noqa: N802
-        request = self.record_request(None)
+        request = self.record_request(self._read_body())
         server = cast(_GraphServer, self.server)
         missing = {"error": {"code": "NotFound", "message": request["path"]}}
         status, body = server.routes.get(request["path"], (404, missing))
@@ -435,3 +435,150 @@ def test_every_request_passes_the_sentinel_as_a_read(muse_env: Path, graph: _Gra
     decisions = [(json.loads(line)["action"], json.loads(line)["verdict"]) for line in audit]
     assert decisions == [("read", "allow")] * 8
     assert [r["authorization"] for r in graph.requests] == ["Bearer graph-token"] * 8
+
+
+def test_chat_conversations_names_orders_and_limits(graph: _GraphServer) -> None:
+    """Prefer topics, omit the signed-in member, and show channels under their active team."""
+    members = [
+        {"userId": "u-me", "displayName": "Koushik Sen"},
+        {"userId": "u-ann", "displayName": "Ann Lee"},
+        {"userId": "u-pat", "displayName": "Pat Kim"},
+        {"userId": "u-left", "displayName": None},
+    ]
+    graph.routes = _workspace()
+    graph.routes["/me/chats"] = _values(
+        _chat("empty", None),
+        _chat("group", SINCE, "group") | {"members": members},
+        _chat("19:ann@thread.v2", SINCE + 0.5) | {"members": members[:2]},
+        _chat("call", None, "meeting", "Standup")
+        | {"members": members, "lastUpdatedDateTime": _iso(SINCE - 5)},
+    )
+    graph.routes["/teams/t-eng/channels"] = _values(
+        {"id": "old", "displayName": "Closed", "isArchived": True},
+        {"id": "19:gen@thread.tacv2", "displayName": "General"},
+        {"id": "other", "displayName": "Other"},
+    )
+
+    listed = _backend(graph).chat_conversations(5)
+
+    assert [(c["id"], c["name"], c["kind"], c["where"], c["time"]) for c in listed] == [
+        ("19:ann@thread.v2", "Ann Lee", "direct", "", SINCE + 0.5),
+        ("group", "Ann Lee, Pat Kim", "group", "", SINCE),
+        ("call", "Standup", "group", "", SINCE - 5),
+        ("empty", "direct message", "direct", "", 0.0),
+        ("t-eng/19:gen@thread.tacv2", "General", "channel", "Engineering", 0.0),
+    ]
+    assert graph.paths() == graph.paths("GET") == [
+        "/me",
+        "/me/chats",
+        "/me/joinedTeams",
+        "/teams/t-eng/channels",
+    ]
+    query = graph.requests[1]["query"]
+    assert set(query["$expand"][0].split(",")) == {"members", "lastMessagePreview"}
+    assert query["$orderby"] == ["lastMessagePreview/createdDateTime desc"]
+
+
+def test_chat_conversations_pages_without_overfetching_teams(graph: _GraphServer) -> None:
+    """Follow Graph's second page and stop as soon as the requested list is full."""
+    graph.routes = {
+        "/me": (200, ME["user"]),
+        "/me/chats": _values(*(_chat(str(i), SINCE - i, "group") for i in range(60))),
+    }
+    listed = _backend(graph).chat_conversations(51)
+    assert [c["id"] for c in listed] == [str(i) for i in range(51)]
+    assert listed[-1]["name"] == "group chat"
+    assert graph.paths() == ["/me", "/me/chats", "/me/chats"]
+    assert graph.requests[-1]["query"]["$skiptoken"] == ["50"]
+
+
+def test_chat_messages_and_channel_replies_oldest_first(graph: _GraphServer) -> None:
+    """Keep the newest written messages, not deleted posts or events, and map users and apps."""
+    graph.routes = {
+        "/me": (200, ME["user"]),
+        "/me/chats/19:ann@thread.v2/messages": _values(
+            _message(SINCE + 4, "joined", None, messageType="systemEventMessage"),
+            _message(SINCE + 3, "gone", deletedDateTime=_iso(SINCE + 4)),
+            _message(SINCE + 2, "One\ntwo", ME, id="2"),
+            _message(SINCE + 1, "<p>A &amp; B</p>", kind="html", id="1"),
+            _message(SINCE, "older", id="0"),
+        ),
+        "/teams/t-eng/channels/19:gen@thread.tacv2/messages": _values(
+            _message(
+                SINCE,
+                "Ready",
+                BOT,
+                id="p",
+                subject="Build",
+                createdDateTime=None,
+                replies=[_message(SINCE + 1, "Ship it", ME, id="r")],
+            )
+        ),
+    }
+    backend = _backend(graph)
+    assert backend.chat_messages("19:ann@thread.v2", 2) == [
+        {"id": "1", "time": SINCE + 1, "sender": "Ann Lee", "text": "A & B", "mine": False},
+        {"id": "2", "time": SINCE + 2, "sender": "Koushik Sen", "text": "One\ntwo", "mine": True},
+    ]
+    assert backend.chat_messages("t-eng/19:gen@thread.tacv2", 5) == [
+        {"id": "p", "time": 0.0, "sender": "GitHub", "text": "Build: Ready", "mine": False},
+        {"id": "r", "time": SINCE + 1, "sender": "Koushik Sen", "text": "Ship it", "mine": True},
+    ]
+    assert graph.paths() == graph.paths("GET")
+
+
+def test_chat_send_uses_one_muse_write(muse_env: Path, graph: _GraphServer) -> None:
+    """The agent uses its delegated identity and the one approved POST sends literal text."""
+    store_credentials("msteams", {"kind": "bearer", "token": "graph-token"}, [])
+    backend = MSTeamsAgent()._backend
+    backend._graph_base = graph.base_url
+    path = "/me/chats/19:ann@thread.v2/messages"
+    text = "a < b & c\nnext line"
+    graph.routes[path] = (201, _message(SINCE, text, ME, id="m"))
+    grant("msteams", "write", "once")
+
+    assert backend.chat_send("19:ann@thread.v2", text) == {
+        "id": "m",
+        "time": SINCE,
+        "sender": "Koushik Sen",
+        "text": text,
+        "mine": True,
+    }
+    assert graph.paths() == graph.paths("POST") == [path]
+    assert graph.requests[0]["body"] == {"body": {"content": text, "contentType": "text"}}
+    assert graph.requests[0]["authorization"] == "Bearer graph-token"
+
+
+def test_chat_send_channel_without_message(graph: _GraphServer) -> None:
+    """An accepted post with no message to display is not sent a second time."""
+    path = "/teams/t-eng/channels/19:gen@thread.tacv2/messages"
+    graph.routes[path] = (204, {})
+    assert _backend(graph).chat_send("t-eng/19:gen@thread.tacv2", "ok") is None
+    assert graph.paths() == graph.paths("POST") == [path]
+    assert graph.requests[0]["body"] == {"body": {"content": "ok", "contentType": "text"}}
+
+
+def test_chat_refusals_raise_without_a_retry(graph: _GraphServer) -> None:
+    """Neither a failed list or read nor a denied send is an empty success."""
+    refusal = (403, {"error": {"code": "Forbidden", "message": "Missing permission"}})
+    path = "/me/chats/c/messages"
+    graph.routes = {"/me": (200, ME["user"]), "/me/chats": refusal, path: refusal}
+    backend = _backend(graph)
+    with pytest.raises(RuntimeError, match="Missing permission"):
+        backend.chat_conversations(5)
+    with pytest.raises(RuntimeError, match="Missing permission"):
+        backend.chat_messages("c", 5)
+    with pytest.raises(RuntimeError, match="Missing permission"):
+        backend.chat_send("c", "hello")
+    assert graph.paths("POST") == [path]
+
+
+def test_chat_empty_limits_and_invalid_destinations(graph: _GraphServer) -> None:
+    """No request is needed for zero rows or a malformed conversation key."""
+    backend = _backend(graph)
+    assert backend.chat_conversations(0) == []
+    assert backend.chat_messages("c", 0) == []
+    for key in ("", "t/", "../c", "t/c/extra"):
+        with pytest.raises(ValueError, match="conversation"):
+            backend.chat_send(key, "hello")
+    assert not graph.requests

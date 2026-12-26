@@ -44,6 +44,7 @@ import errno
 import logging
 import os
 import re
+import selectors
 import shlex
 import shutil
 import stat
@@ -52,6 +53,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import pytest
@@ -60,7 +62,7 @@ from kiss.core import config as config_module
 from kiss.core import key_store, pqc, user_config, user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.machine_keys import MachineKeys, machine_keys, user_key
-from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only
+from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only, source_pinned_env
 
 SEALED, PLAIN = key_store.SEALED_FILE, key_store.PLAIN_FILE
 SECRET = "sk-marker-7f3a9c51e2d8"
@@ -142,7 +144,7 @@ def logged(caplog: pytest.LogCaptureFixture) -> list[str]:
 def export(*arguments: str) -> subprocess.CompletedProcess[bytes]:
     """Run ``python -m kiss.core.key_store export`` with *arguments*, in this environment."""
     command = [sys.executable, "-m", "kiss.core.key_store", "export", *arguments]
-    return subprocess.run(command, capture_output=True, timeout=120)
+    return subprocess.run(command, capture_output=True, timeout=120, env=source_pinned_env())
 
 
 def sourced(
@@ -164,15 +166,94 @@ def read_into(seen: list[str], home: Path) -> None:
     seen.append(key_store.read(home))
 
 
+def read_many_into(
+    seen: list[str | OSError], home: Path, times: int, changing: threading.Event
+) -> None:
+    """Read the key store of *home* *times* times into *seen*: each text, or the error.
+
+    After the first reading the reader waits (60 s at most) for *changing*, which the
+    caller sets once it has changed the store, so that the other readings overlap the
+    changes.  The caller checks the errors (a store that kept changing gives ``EBUSY``);
+    any other exception ends the thread early, which leaves *seen* short.
+    """
+    for index in range(times):
+        try:
+            seen.append(key_store.read(home))
+        except OSError as error:
+            seen.append(error)
+        if index == 0:
+            changing.wait(60)
+
+
+@contextmanager
+def reading(
+    target: Callable[..., None], seen: list, home: Path, *more: object
+) -> Iterator[threading.Thread]:
+    """Run ``target(seen, home, *more)`` in a started daemon reader for the ``with`` block.
+
+    However the block ends, a reader still waiting at a named pipe of *home* is let go:
+    each pipe there is made writable by its owner, opened for writing and closed again
+    (a writer that writes nothing) until the reader has ended, for at most 60 seconds.
+    Two descriptors are reserved for that before the reader starts and freed first, so
+    the rescue (listing *home*, opening a pipe) works even when the block ran out of
+    descriptors, and no error of the rescue replaces the one the block raised.
+    """
+    reserve = [os.open(os.devnull, os.O_RDONLY) for _ in range(2)]
+    reader = threading.Thread(target=target, args=(seen, home, *more), daemon=True)
+    try:
+        reader.start()
+        yield reader
+    finally:
+        for fd in reserve:
+            os.close(fd)
+        deadline = time.monotonic() + 60
+        while reader.is_alive() and time.monotonic() < deadline:
+            with suppress(OSError):
+                for path in list(home.iterdir()):
+                    with suppress(OSError):
+                        if stat.S_ISFIFO(path.lstat().st_mode):
+                            path.chmod(0o600)
+                            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            reader.join(0.01)
+
+
 def writing_end(pipe: Path, reader: threading.Thread) -> int:
-    """Return the named pipe *pipe* open for writing, once *reader* has it open for reading."""
+    """Return the named pipe *pipe* open for writing, once *reader* has it open for reading.
+
+    The end does not block. Only ``ENXIO`` (nobody reads it yet) is waited out, for at
+    most 60 seconds and while *reader* lives; any other error is raised at once.
+    """
     deadline = time.monotonic() + 60
-    while True:
+    while reader.is_alive() and time.monotonic() < deadline:
         try:
             return os.open(pipe, os.O_WRONLY | os.O_NONBLOCK)
-        except OSError:  # nobody reads it yet
-            assert reader.is_alive() and time.monotonic() < deadline, "the reader read no more"
-            time.sleep(0.001)
+        except OSError as error:
+            if error.errno != errno.ENXIO:
+                raise
+        time.sleep(0.001)
+    raise TimeoutError(f"the reader did not open {pipe} (alive: {reader.is_alive()})")
+
+
+@contextmanager
+def writer(pipe: Path, reader: threading.Thread) -> Iterator[int]:
+    """Hold :func:`writing_end` of *pipe* for the ``with`` block; closing it ends the read."""
+    end = writing_end(pipe, reader)
+    try:
+        yield end
+    finally:
+        os.close(end)
+
+
+def write_all(end: int, data: bytes) -> None:
+    """Write all of *data* to the nonblocking pipe end *end*, waiting at most 60 s for room."""
+    deadline = time.monotonic() + 60
+    rest = memoryview(data)
+    with selectors.DefaultSelector() as room:
+        room.register(end, selectors.EVENT_WRITE)
+        while rest:
+            if not room.select(max(0.0, deadline - time.monotonic())):
+                raise TimeoutError("the reader stopped reading the pipe")
+            rest = rest[os.write(end, rest) :]
 
 
 def state_into(seen: list[key_store.State], home: Path) -> None:
@@ -204,6 +285,7 @@ def test_a_home_keeps_its_keys_sealed_and_reads_them_back(home: Path) -> None:
         "bin": 0o700,
         "bin/kiss-keys": 0o700,
         "keys": 0o700,
+        ".keys.lock": 0o600,
         **dict.fromkeys((f"keys/{name}" for name in KEY_FILES), 0o600),
     }
     for path in home.rglob("*"):
@@ -630,6 +712,21 @@ def test_a_file_of_the_store_that_cannot_be_read_is_an_error_and_not_an_empty_st
     assert key_store.read(home) == TEXT
 
 
+@pytest.mark.skipif(IS_WINDOWS or is_root(), reason="needs a file that its owner cannot open")
+def test_a_save_that_cannot_take_the_lock_of_the_machines_keys_keeps_no_plain_copy(
+    home: Path,
+) -> None:
+    """A machine whose keys are sound can seal.  Where the lock of its keys cannot be opened,
+    a save fails as one that cannot write a file of the store, and the store is what it was:
+    the keys are not kept in the plain file instead, as on a machine that cannot seal."""
+    user_config.save_api_key("OPENAI_API_KEY", "sk-saved-first")
+    (home / ".keys.lock").chmod(0o400)
+    with pytest.raises(PermissionError):
+        user_config.save_api_key("OPENAI_API_KEY", "sk-saved-second")
+    assert user_config.stored_api_keys() == {"OPENAI_API_KEY": "sk-saved-first"}
+    assert "sk-saved-second" not in (home / PLAIN).read_text()
+
+
 @posix_only("two homes share their keys through a symbolic link")
 def test_a_home_linked_to_the_keys_of_a_sealed_home_keeps_its_keys_in_that_store(
     home: Path, tmp_path: Path
@@ -692,20 +789,17 @@ def test_a_reader_that_takes_no_lock_misses_no_key_while_saves_move_them(home: P
     os.mkfifo(staged)
     os.replace(staged, plain)
     seen: list[str] = []
-    reader = threading.Thread(target=read_into, args=(seen, home), daemon=True)
-    reader.start()
-    end = writing_end(plain, reader)
-    sealed.unlink()  # by hand: the keys are in the plain file, the next pipe
-    os.mkfifo(staged)
-    os.replace(staged, plain)
-    os.close(end)
-    end = writing_end(plain, reader)
-    sealed.write_bytes(sealed_keys)  # the save: sealed again, the loader is back
-    staged.write_bytes(loader)
-    os.replace(staged, plain)
-    os.close(end)
-    reader.join(60)
-    assert seen == [TEXT]
+    with reading(read_into, seen, home) as reader:
+        with writer(plain, reader):
+            sealed.unlink()  # by hand: the keys are in the plain file, the next pipe
+            os.mkfifo(staged)
+            os.replace(staged, plain)
+        with writer(plain, reader):
+            sealed.write_bytes(sealed_keys)  # the save: sealed again, the loader is back
+            staged.write_bytes(loader)
+            os.replace(staged, plain)
+        reader.join(60)
+        assert not reader.is_alive() and seen == [TEXT]
 
 
 @posix_only("the plain file is a named pipe")
@@ -727,16 +821,66 @@ def test_a_pipe_in_the_place_of_the_plain_file_is_read_once(home: Path) -> None:
         os.mkfifo(staged)
         os.replace(staged, plain)
         seen: list[str] = []
-        reader = threading.Thread(target=read_into, args=(seen, home), daemon=True)
-        reader.start()
-        end = writing_end(plain, reader)
-        if replaced:
-            staged.write_bytes(after)
-            os.replace(staged, sealed)
-        os.write(end, piped.encode())
-        os.close(end)
-        reader.join(30)
-        assert seen == [(TEXT if replaced else old) + piped]
+        with reading(read_into, seen, home) as reader:
+            with writer(plain, reader) as end:
+                if replaced:
+                    staged.write_bytes(after)
+                    os.replace(staged, sealed)
+                write_all(end, piped.encode())
+            reader.join(30)
+            assert not reader.is_alive() and seen == [(TEXT if replaced else old) + piped]
+    # The sealed keys alone are read without opening the pipe, which has no writer.
+    os.mkfifo(staged)
+    os.replace(staged, plain)
+    assert export("--sealed", "--home", str(home)).stdout == TEXT.encode()
+
+
+@posix_only("the link in the plain file's place names a named pipe")
+def test_a_link_that_takes_the_plain_files_place_while_it_is_read_is_not_followed(
+    home: Path,
+) -> None:
+    """The plain file's place holds the loader and a link to a pipe by turns, while a
+    reader reads the store again and again.  The opening itself refuses a link, so a
+    link put in place after the reader has looked is not followed to the pipe either:
+    each reading has the sealed keys, and none waits at the pipe for a writer."""
+    key_store.write(home, TEXT)
+    plain, staged, pipe = home / PLAIN, home / "staged", home / "pipe"
+    loader = plain.read_bytes()
+    os.mkfifo(pipe)
+    seen: list[str | OSError] = []
+    changing = threading.Event()
+    swaps = 0
+    with reading(read_many_into, seen, home, 2000, changing) as reader:
+        try:
+            deadline = time.monotonic() + 60
+            while reader.is_alive() and time.monotonic() < deadline:
+                staged.write_bytes(loader)
+                os.replace(staged, plain)
+                os.symlink(pipe, staged)
+                os.replace(staged, plain)
+                swaps += 1
+                changing.set()
+                time.sleep(0.0002)
+            reader.join(60)
+            hung = reader.is_alive()
+        finally:
+            # The loader back in place for good before a reader still waiting at the pipe
+            # is let go.
+            changing.set()
+            staged.unlink(missing_ok=True)
+            staged.write_bytes(loader)
+            os.replace(staged, plain)
+    assert not hung and not reader.is_alive() and swaps
+    texts = [result for result in seen if isinstance(result, str)]
+    errors = [result.errno for result in seen if isinstance(result, OSError)]
+    assert len(seen) == 2000 and texts and set(texts) == {TEXT}
+    assert set(errors) <= {errno.EBUSY}, seen
+    # A folder in that place cannot be read, and its readings leave nothing open.
+    plain.unlink()
+    plain.mkdir()
+    with pytest.raises(IsADirectoryError):
+        key_store.read(home)
+    assert open_files(home) == 0
 
 
 @posix_only("the files of the store are named pipes")
@@ -758,20 +902,14 @@ def test_a_pipe_that_took_the_place_of_a_file_that_could_not_be_read_is_read_onc
     os.mkfifo(staged)
     os.replace(staged, plain)
     seen: list[str] = []
-    reader = threading.Thread(target=read_into, args=(seen, home), daemon=True)
-    reader.start()
-    end = writing_end(plain, reader)
-    sealed.rmdir()
-    os.mkfifo(sealed)
-    os.close(end)
-    end = writing_end(sealed, reader)
-    os.write(end, sealed_keys)
-    os.close(end)
-    reader.join(10)
-    waits = reader.is_alive()
-    if waits:  # at the pipe again: a writer that writes nothing lets it go
-        os.close(writing_end(sealed, reader))
+    with reading(read_into, seen, home) as reader:
+        with writer(plain, reader):
+            sealed.rmdir()
+            os.mkfifo(sealed)
+        with writer(sealed, reader) as end:
+            write_all(end, sealed_keys)
         reader.join(10)
+        waits = reader.is_alive()  # at the pipe again: the end of the block lets it go
     assert not waits and seen == [TEXT]
 
 
@@ -795,19 +933,18 @@ def test_a_reader_closes_what_it_reads_again_and_gives_up_a_store_that_keeps_cha
         os.mkfifo(staged)
         os.replace(staged, plain)
         seen: list[key_store.State] = []
-        reader = threading.Thread(target=state_into, args=(seen, home), daemon=True)
-        reader.start()
         opened = []
-        for _ in range(saves):
-            end = writing_end(plain, reader)
-            opened.append(open_files(home))
-            staged.write_bytes(sealed_keys)
-            os.replace(staged, sealed)
-            os.mkfifo(staged)
-            os.replace(staged, plain)
-            os.close(end)
-        os.close(writing_end(plain, reader))
-        reader.join(60)
+        with reading(state_into, seen, home) as reader:
+            for _ in range(saves):
+                with writer(plain, reader):
+                    opened.append(open_files(home))
+                    staged.write_bytes(sealed_keys)
+                    os.replace(staged, sealed)
+                    os.mkfifo(staged)
+                    os.replace(staged, plain)
+            os.close(writing_end(plain, reader))
+            reader.join(60)
+            assert not reader.is_alive()
         assert max(opened) <= 3  # the sealed file, the pipe, and the pipe's writing end here
         if saves < key_store._LOOKS:
             assert key_store.readable(seen[0]) == (TEXT, True)
@@ -872,7 +1009,7 @@ def test_a_home_whose_path_holds_a_line_break_gets_no_loader(tmp_path: Path) -> 
     odd.mkdir()
     (odd / PLAIN).write_text(TEXT)
     key_store.write(odd, TEXT)
-    assert names(odd) == [SEALED, "keys"] and key_store.read(odd) == TEXT
+    assert names(odd) == [".keys.lock", SEALED, "keys"] and key_store.read(odd) == TEXT
 
 
 def test_a_daemon_start_seals_plain_keys_and_leaves_them_where_it_cannot(

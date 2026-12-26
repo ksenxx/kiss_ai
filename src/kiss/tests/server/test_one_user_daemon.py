@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -26,7 +27,8 @@ import pytest
 from websockets.sync.client import connect as ws_connect
 from websockets.sync.connection import Connection
 
-from kiss.agents.sorcar import local_endpoint
+from kiss.agents.sorcar import local_endpoint, machines
+from kiss.server import machine_brand
 from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
 
 PASSWORD = "0ne-user-passw0rd"
@@ -82,12 +84,21 @@ def owners_page(daemon: RemoteDaemon) -> Iterator[Connection]:
 
 
 def answer(page: Connection, command: dict[str, Any], *kinds: str) -> dict[str, Any]:
-    """Send *command* with the password and return the daemon's next frame of one of *kinds*."""
+    """Send *command* with the password and return the daemon's next frame of one of *kinds*.
+
+    The frames of other kinds (heartbeats among them) are skipped, for
+    30 seconds in all.
+    """
     page.send(json.dumps({**command, "password": PASSWORD}))
-    while True:
-        frame = dict(json.loads(page.recv(timeout=30.0)))
+    deadline = time.monotonic() + 30.0
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            frame = dict(json.loads(page.recv(timeout=left)))
+        except TimeoutError:
+            break
         if frame.get("type") in kinds:
             return frame
+    raise AssertionError(f"no frame of {kinds} answered {command['type']!r} in 30 s")
 
 
 def sign_in_status(port: int, path: str) -> tuple[int, str]:
@@ -108,10 +119,15 @@ def sign_in_status(port: int, path: str) -> tuple[int, str]:
 def test_the_owner_is_admitted_by_the_password_and_answered(daemon: RemoteDaemon) -> None:
     """A page that knows the remote password signs in and gets its commands answered.
 
-    The machines it is told of are the daemon's own and no other: nothing is registered.
+    The ``pong`` names the machine and its brand to the owner, and no user: the
+    machine is signed in nowhere.  The machines the page is told of are the
+    daemon's own and no other: nothing is registered.
     """
     with owners_page(daemon) as page:
-        assert answer(page, {"type": "ping"}, "pong")["type"] == "pong"
+        assert answer(page, {"type": "ping"}, "pong") == {
+            "type": "pong", "machine": machines.local_machine_name(),
+            "brand": machine_brand.brand_info(), "user": "",
+        }
         told = answer(page, {"type": "getMachines"}, "machines", "error")
         assert told["type"] == "machines"
         assert [machine["local"] for machine in told["machines"]] == [True]

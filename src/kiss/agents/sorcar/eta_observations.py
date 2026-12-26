@@ -35,9 +35,13 @@ An observation is a dict.  What was known when the estimate was made
                        the agent's ``best_s`` in the last of them and
                        when it was asked (both 0 without one)
 ``is_subagent``        whether the task is another task's sub-agent
-``is_cron``            whether a scheduled job started the task
+``is_cron``            whether the scheduler, an agent or another program
+                       started the task rather than a user, or the task
+                       is a sub-task of such a run
 ``sea``                the SEA the task runs (``""``: plain Sorcar)
 ``prompt_chars``       the length of the task's prompt
+``machine``            the short host name of the machine the task runs
+                       on (``""``: the machine of this history)
 ``children``           sub-agents the task had started by then
 ``children_running``   how many of them were still running
 
@@ -74,13 +78,17 @@ from typing import Any
 
 from kiss.agents.sorcar import persistence, time_left
 from kiss.agents.sorcar.chat_summary import end_ms, launch_ms
+from kiss.agents.sorcar.sea_files import installed_sea
 from kiss.agents.sorcar.time_left import TimeLeft
 
 PREDICTOR_SEA = "eta_sea"
 """The ``sea`` column of an estimate's history row: the stem of the SEA's script."""
 
-PREDICTOR_SCRIPT = Path(__file__).resolve().parent.parent / "seas" / "eta" / "eta_sea.py"
-"""The SEA's script: the file the panel runs and the judge measures."""
+PREDICTOR_SCRIPT = installed_sea(
+    Path(__file__).resolve().parent.parent / "seas" / "eta" / "eta_sea.py"
+)
+"""The SEA's script: the file the panel runs and the judge measures (the source, or its
+bytecode where the installation has no source)."""
 
 LEGACY_QUESTION = "What has this task done so far"
 """How the prompt of an estimate begins that the ``/ask`` agent answered, before the SEA existed."""
@@ -102,7 +110,7 @@ millisecond and :func:`millisecond` reads it.
 QUERY_KEYS = (
     "task_id", "asked_at", "elapsed_s", "low_s", "best_s", "high_s", "update_index",
     "prev_best_s", "prev_asked_at", "is_subagent", "is_cron", "sea", "prompt_chars",
-    "children", "children_running",
+    "children", "children_running", "machine",
 )
 """The keys of an observation that were known when its estimate was made (:func:`query`'s)."""
 
@@ -115,7 +123,7 @@ _PREDICTOR_SELECT = (
 )
 _TASK_SELECT = (
     "SELECT id, timestamp, start_ts, end_ts, success, sea, is_cron, parent_task_id, "
-    "length(task) AS prompt_chars FROM task_history WHERE id IN "
+    "machine, length(task) AS prompt_chars FROM task_history WHERE id IN "
 )
 _CHILD_SELECT = (
     "SELECT parent_task_id, timestamp, start_ts, end_ts FROM task_history "
@@ -273,6 +281,7 @@ def _features(
         "children_running": sum(
             1 for start, end in children if start <= asked_ms and not 0 < end <= asked_ms
         ),
+        "machine": task["machine"] or "",
     }
 
 

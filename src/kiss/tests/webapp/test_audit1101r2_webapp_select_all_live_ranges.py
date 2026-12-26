@@ -28,14 +28,12 @@ retries).
 
 from __future__ import annotations
 
-import http.server
-import threading
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import FrameLocator, Page, sync_playwright
+from playwright.sync_api import FrameLocator, Page
 
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.webapp.test_content_context_menu_paste_sweep1026 import inline_page
 
 MEDIA = Path(__file__).resolve().parents[2] / "webapp" / "media"
 
@@ -75,25 +73,14 @@ EDIT = """one => {
 }"""
 
 
-class _Handler(http.server.BaseHTTPRequestHandler):
-    """Serve the fixture page with the two production scripts inlined."""
-
-    def do_GET(self) -> None:  # noqa: N802  (http.server API)
-        """Answer every path with the page."""
-        body = PAGE.replace(b"/*PANEL_JS*/", (MEDIA / "panelCopy.js").read_bytes())
-        body = body.replace(b"/*MENU_JS*/", (MEDIA / "contentContextMenu.js").read_bytes())
-        # The iframe's own copy of the content, as a JS string literal
-        # (`<\/script>` keeps the HTML parser from ending the inline script).
-        literal = b"'" + CONTENT.replace(b"</script>", b"<\\/script>") + b"'"
-        body = body.replace(b"/*CONTENT*/", literal)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        """Keep the test output free of request logs."""
+def _body() -> bytes:
+    """The fixture page with the two production scripts and the iframe's content inlined."""
+    body = PAGE.replace(b"/*PANEL_JS*/", (MEDIA / "panelCopy.js").read_bytes())
+    body = body.replace(b"/*MENU_JS*/", (MEDIA / "contentContextMenu.js").read_bytes())
+    # The iframe's own copy of the content, as a JS string literal
+    # (`<\/script>` keeps the HTML parser from ending the inline script).
+    literal = b"'" + CONTENT.replace(b"</script>", b"<\\/script>") + b"'"
+    return body.replace(b"/*CONTENT*/", literal)
 
 
 def _menu(scope: Page | FrameLocator, selector: str, action: str) -> None:
@@ -128,40 +115,17 @@ def test_select_all_copy_reads_the_live_ranges() -> None:
     Select All puts on the clipboard what the live Range covers now, as the
     selection renders it: the insertions inside, not the addition past its
     end."""
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    origin = f"http://127.0.0.1:{server.server_address[1]}"
-    try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch()
-            try:
-                context = browser.new_context()
-                context.grant_permissions(["clipboard-read", "clipboard-write"], origin=origin)
-                page = context.new_page()
-                errors: list[str] = []
-                page.on("pageerror", lambda exc: errors.append(str(exc)))
-                goto_retrying_network_change(page, origin + "/", wait_until="load")
-                assert page.evaluate("() => !!window.__menu"), errors
+    with inline_page(_body()) as page:
+        # The parent document: its copy goes through PanelCopy.
+        # The copy is the selection's own text, as the native
+        # Copy (Ctrl+C) gives it: it ends with the line break of
+        # the block it ends after.
+        assert _select_edit_copy(page, page) == "One more\n\nSEL-in-ECTED\n"
+        assert _clipboard(page) == "One more\n\nSEL-in-ECTED\n"
 
-                # The parent document: its copy goes through PanelCopy.
-                # The copy is the selection's own text, as the native
-                # Copy (Ctrl+C) gives it: it ends with the line break of
-                # the block it ends after.
-                assert _select_edit_copy(page, page) == "One more\n\nSEL-in-ECTED\n"
-                assert _clipboard(page) == "One more\n\nSEL-in-ECTED\n"
-
-                # The preview iframe: the serialized bundle, its own
-                # execCommand copy (the async clipboard refuses there).
-                page.evaluate("() => navigator.clipboard.writeText('cleared')")
-                selected = _select_edit_copy(page, page.frame_locator("#preview"))
-                assert selected == "One more\n\nSEL-in-ECTED\n"
-                assert _clipboard(page) == "One more\n\nSEL-in-ECTED\n"
-                assert errors == []
-            finally:
-                browser.close()
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "fixture HTTP server failed to stop"
+        # The preview iframe: the serialized bundle, its own
+        # execCommand copy (the async clipboard refuses there).
+        page.evaluate("() => navigator.clipboard.writeText('cleared')")
+        selected = _select_edit_copy(page, page.frame_locator("#preview"))
+        assert selected == "One more\n\nSEL-in-ECTED\n"
+        assert _clipboard(page) == "One more\n\nSEL-in-ECTED\n"

@@ -17,11 +17,9 @@ changes), the peer is a stand-in that speaks the link's handshake
 
 from __future__ import annotations
 
-import dis
 import json
 import logging
 import os
-import random
 import socket
 import ssl
 import subprocess
@@ -29,8 +27,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -41,21 +38,24 @@ from urllib.parse import urlsplit
 import pytest
 from websockets.sync.client import ClientConnection
 
-from kiss.agents.sorcar import machine_channel, machine_inbox
+from kiss.agents.sorcar import local_endpoint, machine_channel, machine_inbox
 from kiss.agents.sorcar import machines as mach
 from kiss.core import file_lock
 from kiss.core.locked import locked_call
 from kiss.server import sidebar_panels
 from kiss.server.web_server import _get_local_ips
-from kiss.tests import link_stand_in
+from kiss.tests import link_stand_in, ssh_server
 from kiss.tests.conftest import (
+    find_free_port,
     is_root,
     nproc_limit_lowered_to_one,
     posix_only,
+    source_pinned_env,
     thread_start_can_be_starved,
+    wait_for,
 )
 from kiss.tests.local_ws import make_test_tls
-from kiss.tests.remote_daemon import RemoteDaemon, require_test_home, start_remote_daemon
+from kiss.tests.remote_daemon import RemoteDaemon, forget_machines, start_remote_daemon
 from kiss.tests.server.pause import Pause, on_thread
 from kiss.tests.ssh_server import SSHD, SshServer, start_sshd
 
@@ -83,28 +83,17 @@ _BARE_REPLIES = {
 WAIT_SLACK = 0.02
 
 
-def _clear_registry_and_pins() -> None:
-    """Empty the registry and drop every pinned certificate.
+@pytest.fixture(autouse=True)
+def _empty_registry() -> Iterator[None]:
+    """Every test starts and ends with no registered machine and no pin.
 
     Other test modules of this process register a ``box`` too and only
     reset the registry on teardown; their stale ``box.pem`` would fail
     the assertions here that a rejected enrolment leaves no pin.
-    Only the home of a test session is emptied (:func:`require_test_home`).
     """
-    certs_dir = require_test_home() / mach.MACHINE_CERTS_DIR
-    mach.save_machines([])
-    mach._last_pages.clear()
-    if certs_dir.is_dir():
-        for pin in certs_dir.iterdir():
-            pin.unlink(missing_ok=True)
-
-
-@pytest.fixture(autouse=True)
-def _empty_registry() -> Iterator[None]:
-    """Every test starts and ends with no registered machine and no pin."""
-    _clear_registry_and_pins()
+    forget_machines()
     yield
-    _clear_registry_and_pins()
+    forget_machines()
 
 
 @pytest.fixture(scope="module")
@@ -134,21 +123,6 @@ def remote_leaf(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RemoteDaem
     )
     yield daemon
     daemon.stop()
-
-
-def _closed_port() -> int:
-    """Return a loopback port nothing listens on.
-
-    Drawn below every OS ephemeral range (Linux 32768+, macOS and
-    Windows 49152+), so a listener another test process binds on port
-    0 meanwhile can never land on it; the daemon default port 8787 is
-    not used either, as sibling processes start daemons there.
-    """
-    while True:
-        port = random.randrange(21000, 32000)
-        with socket.socket() as sock:
-            if sock.connect_ex(("127.0.0.1", port)) != 0:
-                return port
 
 
 def _titles(page: mach.HistoryPage) -> list[str]:
@@ -288,7 +262,7 @@ def test_registry_round_trip_and_corrupt_file() -> None:
             assert mach.load_machines() == []
             assert mach.remove_and_tell("nobody") is None
             for edit in (
-                partial(mach.add_and_introduce, "x", f"https://127.0.0.1:{_closed_port()}", "pw"),
+                partial(mach.add_and_introduce, "x", f"https://127.0.0.1:{find_free_port()}", "pw"),
                 partial(mach._register, three, None, set()),
                 partial(mach._took, {three.key: [card]}),
                 partial(mach.save_machines, []),
@@ -314,14 +288,15 @@ def _two_machines_with_cards() -> tuple[mach.Machine, mach.Machine, dict[str, st
     return one, two, ghost, other
 
 
-@pytest.mark.parametrize("refused", ["registry", "hosts"])
+@pytest.mark.parametrize("refused", ["registry", "hosts", "hosts directory"])
 def test_a_refused_save_leaves_the_pin_of_a_renewed_machine_as_it_was(refused: str) -> None:
     """A machine whose card renews its pin keeps the pin it had when the save is refused.
 
     The machine's entry stays as it is, so the registry that still
     lists it told nothing of whether the write went through: the save
-    was refused (a registry or a hosts file of another shape), and the
-    pin stayed as the card had it.
+    was refused (a registry or a hosts file of another shape, or a
+    hosts file that cannot be read at all), and the pin stayed as the
+    card had it.
     """
     one, _two, _ghost, _other = _two_machines_with_cards()
     pin = one.cert_file()
@@ -329,19 +304,28 @@ def test_a_refused_save_leaves_the_pin_of_a_renewed_machine_as_it_was(refused: s
     pin.write_text("the pin it was registered with", encoding="utf-8")
     registry = mach.machines_file()
     listed = json.loads(registry.read_text(encoding="utf-8"))
+    hosts = mach.machine_home() / mach.HOSTS_FILE
     path, junk = {
         "registry": (registry, json.dumps({**listed, "introductions": []})),
-        "hosts": (mach.machine_home() / mach.HOSTS_FILE, "[]"),
+        "hosts": (hosts, "[]"),
+        "hosts directory": (hosts, ""),
     }[refused]
-    path.write_text(junk, encoding="utf-8")
+    if junk:
+        path.write_text(junk, encoding="utf-8")
+    else:
+        path.unlink(missing_ok=True)
+        path.mkdir()
     renewal = {"name": one.name, "url": one.url, "key": one.key, "cert": ""}  # no pin any more
     try:
-        with pytest.raises(mach.MachineError):
+        with pytest.raises(mach.MachineError if junk else OSError):
             mach.register_cards([], sender=renewal)
         assert pin.read_text(encoding="utf-8") == "the pin it was registered with"
-        assert path.read_text(encoding="utf-8") == junk
+        assert path.is_dir() or path.read_text(encoding="utf-8") == junk
     finally:
-        path.unlink()
+        if path.is_dir():
+            path.rmdir()
+        else:
+            path.unlink()
         pin.unlink(missing_ok=True)
 
 
@@ -368,10 +352,9 @@ def test_an_edit_that_cannot_read_the_registry_writes_nothing_over_it() -> None:
     try:
         assert mach.load_machines() == [] and mach.queued_introductions() == {}
         for edit in (
-            partial(mach.add_and_introduce, "three", f"https://127.0.0.1:{_closed_port()}", "pw"),
+            partial(mach.add_and_introduce, "three", f"https://127.0.0.1:{find_free_port()}", "pw"),
             partial(mach._register, three, None, set()),
             partial(mach.forget_key, one.key),
-            partial(mach.rename_machine, "one", "uno"),
             partial(mach.remove_and_tell, "two"),
             partial(mach.register_cards, []),
             partial(mach.save_machines, [three]),
@@ -442,16 +425,19 @@ def test_a_read_during_a_write_of_the_registry_finds_its_machines() -> None:
     mach.save_machines(registry)
     done = threading.Event()
     sizes: list[int] = []
-    readers = [threading.Thread(target=_keep_loading, args=(done, sizes)) for _ in range(2)]
-    for reader in readers:
-        reader.start()
+    readers = [
+        threading.Thread(target=_keep_loading, args=(done, sizes), daemon=True) for _ in range(2)
+    ]
     try:
+        for reader in readers:
+            reader.start()
         for _ in range(40):
             mach.save_machines(registry)
     finally:
         done.set()
         for reader in readers:
-            reader.join()
+            reader.join(30)
+    assert not any(reader.is_alive() for reader in readers), "a registry read never returned"
     assert sizes and set(sizes) == {2}
 
 
@@ -627,13 +613,14 @@ def test_a_host_name_whose_save_failed_is_saved_by_its_next_observation(
             assert letting_go.paused.wait(30), "the older name was never saved"
             mach.note_host(lab, "new-host")  # the file is busy: in memory only
             assert mach.machine_on_host("new-host", [lab]) is lab
-            letting_go.release()
-            older.join(30)
+        older.join(30)
         assert not older.is_alive()
         assert _saved_hosts() == {"lab": "old-host"}
         mach.note_host(lab, "new-host")
         assert _saved_hosts() == {"lab": "new-host"}
     finally:
+        if older.ident is not None:
+            older.join(30)
         _forget_hosts(lab)
 
 
@@ -641,10 +628,13 @@ _NOTE_HOST_IN_A_PROCESS = """
 import sys, time
 from pathlib import Path
 from kiss.agents.sorcar import machines as mach
-name, host, go = sys.argv[1], sys.argv[2], Path(sys.argv[3])
-print("ready", flush=True)
-while not go.exists():
+name, host, go, ready = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
+ready.touch()
+deadline = time.monotonic() + 60
+while not go.exists() and time.monotonic() < deadline:
     time.sleep(0.01)
+if not go.exists():
+    sys.exit("never told to note")
 mach.note_host(mach.Machine(name, "https://" + name + ".example.org:8787"), host)
 """
 
@@ -675,19 +665,24 @@ def test_host_names_noted_at_once_all_survive(tmp_path: Path) -> None:
     write_code = mach.atomic_write_text.__code__
     writing, noted = threading.Event(), threading.Event()
 
+    first = threading.Thread(target=mach.note_host, args=(machines[0], "host-first"))
+    second = threading.Thread(target=mach.note_host, args=(machines[1], "host-second"))
+
     def hold_the_first_write(frame: FrameType, event: str, arg: Any) -> None:
-        if event == "call" and frame.f_code is write_code and not writing.is_set():
+        if (
+            event == "call" and frame.f_code is write_code and not writing.is_set()
+            and threading.current_thread() is first
+        ):
             writing.set()
             noted.wait(2.0)
 
-    second = threading.Thread(target=mach.note_host, args=(machines[1], "host-second"))
+    previous_profile = threading.getprofile()
     try:
         threading.setprofile(hold_the_first_write)
         try:
-            first = threading.Thread(target=mach.note_host, args=(machines[0], "host-first"))
             first.start()
         finally:
-            threading.setprofile(None)
+            threading.setprofile(previous_profile)
         assert writing.wait(30), "the first writer never reached its write"
         second.start()
         second.join(30)
@@ -699,21 +694,22 @@ def test_host_names_noted_at_once_all_survive(tmp_path: Path) -> None:
 
         go = tmp_path / "go"
         script = [sys.executable, "-c", _NOTE_HOST_IN_A_PROCESS]
-        processes = [
-            subprocess.Popen(
-                [*script, name, "host-" + name, str(go)], stdout=subprocess.PIPE, text=True,
-            )
-            for name in ("p1", "p2")
-        ]
+        names = ("p1", "p2")
+        ready = [tmp_path / ("ready-" + name) for name in names]
+        processes: list[subprocess.Popen[bytes]] = []
         try:
-            for process in processes:
-                assert process.stdout is not None and process.stdout.readline() == "ready\n"
+            for name, flag in zip(names, ready, strict=True):
+                processes.append(
+                    subprocess.Popen([*script, name, "host-" + name, str(go), str(flag)]),
+                )
+            assert wait_for(partial(_all_exist, ready), 60), "a process never loaded machines"
             go.touch()
             for process in processes:
                 assert process.wait(60) == 0
         finally:
             for process in processes:
                 process.kill()
+                process.wait(30)
         saved = _saved_hosts()
         assert {
             "first": "host-first", "second": "host-second", "p1": "host-p1", "p2": "host-p2",
@@ -723,10 +719,14 @@ def test_host_names_noted_at_once_all_survive(tmp_path: Path) -> None:
         mach.label_synced_rows(rows, machines)
         assert [row["machine"] for row in rows] == ["first", "second", "p1", "p2"]
     finally:
-        threading.setprofile(None)
         noted.set()
         for machine in machines:
             mach._hosts.pop(machine.name, None)
+
+
+def _all_exist(paths: list[Path]) -> bool:
+    """Whether every one of *paths* exists."""
+    return all(path.exists() for path in paths)
 
 
 def _noting_the_late_host(frame_locals: dict[str, Any]) -> bool:
@@ -805,13 +805,16 @@ def test_a_host_name_that_waits_for_its_save_outlasts_the_save_of_another(
             retry = threading.Thread(target=_held_at_step, args=(again, boundary))
             other = threading.Thread(target=mach.note_host, args=(box, f"box-host-{step}"))
             retry.start()
-            assert boundary.held.wait(30), "the observation neither reached the step nor ended"
-            other.start()
-            other.join(0.05)  # it waits for the hosts file where the observation holds it
-            assert mach.machine_on_host("new-host", [lab, box]) is lab
-            boundary.route.set()
-            retry.join(30)
-            other.join(30)
+            try:
+                assert boundary.held.wait(30), "the observation neither reached the step nor ended"
+                other.start()
+                other.join(0.05)  # it waits for the hosts file where the observation holds it
+                assert mach.machine_on_host("new-host", [lab, box]) is lab
+            finally:
+                boundary.route.set()  # the held observation goes on before the home is reset
+                retry.join(30)
+                if other.ident is not None:
+                    other.join(30)
             assert not retry.is_alive() and not other.is_alive()
             assert _saved_hosts() == {"lab": "new-host", "box": f"box-host-{step}"}, step
             if boundary.seen <= step:
@@ -925,7 +928,10 @@ def test_a_name_registered_again_does_not_inherit_the_previous_daemons_host(
             assert rows == [{}], "the old daemon's row was sent to the new daemon"
             go = tmp_path / "go"
             go.touch()
-            script = [sys.executable, "-c", _NOTE_HOST_IN_A_PROCESS, "lab", "new-host", str(go)]
+            script = [
+                sys.executable, "-c", _NOTE_HOST_IN_A_PROCESS,
+                "lab", "new-host", str(go), str(tmp_path / "ready"),
+            ]
             subprocess.run(script, check=True, capture_output=True, timeout=60)
             rows = [{"origin": "new-host"}, {"origin": "old-host"}]
             mach.label_synced_rows(rows, [new])
@@ -1028,6 +1034,10 @@ def test_add_machine_rejects_bad_input_and_keeps_the_old_entry(
     for name in ("bad name!", "box\n"):  # the tool passes a model's name on unstripped
         with pytest.raises(mach.MachineError, match="not a valid machine name"):
             mach.add_and_introduce(name, remote.url, "secret-1")
+    # A name that means this machine: a task for the machine would run here.
+    for name in (mach.local_machine_name(), "localhost", mach.LOCAL_MACHINE):
+        with pytest.raises(mach.MachineError, match="is a name of this machine"):
+            mach.add_and_introduce(name, remote.url, "secret-1")
     # A malformed address is refused the same way, named or not, by the panel as by the tool.
     for name, address in (("box", "[abc"), ("", "[abc"), ("", "ksen@[abc"), ("", "[@[v1.x]")):
         with pytest.raises(mach.MachineError, match="is not a(n SSH| machine) address"):
@@ -1038,7 +1048,7 @@ def test_add_machine_rejects_bad_input_and_keeps_the_old_entry(
         mach.add_and_introduce("box", remote.url, "wrong")
     assert mach.load_machines() == []
     with pytest.raises(mach.MachineError, match="is unreachable"):
-        mach.add_and_introduce("box", f"https://127.0.0.1:{_closed_port()}", "")
+        mach.add_and_introduce("box", f"https://127.0.0.1:{find_free_port()}", "")
     assert mach.load_machines() == []
     assert not (mach.machine_home() / mach.MACHINE_CERTS_DIR / "box.pem").exists()
 
@@ -1061,6 +1071,7 @@ def _send_in_pieces(
     """
     try:
         conn, _ = listener.accept()
+        conn.settimeout(30)  # an accepted socket blocks whatever the listener's timeout
         with ctx.wrap_socket(conn, server_side=True) as tls:
             tls.recv(4096)
             for start in range(0, len(reply), piece):
@@ -1094,7 +1105,7 @@ def test_pin_certificate_gives_up_on_a_peer_that_is_no_daemon(
         (ok + b"Content-Length: 9000\r\n\r\n" + b"x" * 6000, 1, "Cannot reach .*timed out", True),
         (ok + b"\r\n" + b"x" * (mach.CERT_MAX_BYTES + 1), 1 << 21, "larger than", False),
         # Not followed: the leaf is asked for next, of a peer that takes one connection.
-        (moved + b"Location: http://127.0.0.1:%d/\r\n\r\n" % _closed_port(), 64,
+        (moved + b"Location: http://127.0.0.1:%d/\r\n\r\n" % find_free_port(), 64,
          "Cannot read the TLS certificate", False),
     ]
     with pytest.raises(mach.MachineError, match="Cannot reach"):
@@ -1128,27 +1139,31 @@ def test_concurrent_adds_keep_both_machines(
             errors.append(exc)
 
     threads = [
-        threading.Thread(target=add, args=("box", remote.url, "secret-1")),
-        threading.Thread(target=add, args=("leaf", remote_leaf.url, LEAF_PASSWORD)),
+        threading.Thread(target=add, args=("box", remote.url, "secret-1"), daemon=True),
+        threading.Thread(target=add, args=("leaf", remote_leaf.url, LEAF_PASSWORD), daemon=True),
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(60)
+    assert not any(thread.is_alive() for thread in threads), "a registration never ended"
     assert errors == []
     assert {m.name for m in mach.load_machines()} == {"box", "leaf"}
 
     # Two registrations of the SAME name at once: whichever lands last
     # publishes its own pin with its own entry, so the survivor works.
-    # A daemon has one entry: the name it had before goes as it lands.
+    mach.remove_and_tell("box")
+    mach.remove_and_tell("leaf")
+    assert mach.load_machines() == []
     threads = [
-        threading.Thread(target=add, args=("same", remote.url, "secret-1")),
-        threading.Thread(target=add, args=("same", remote_leaf.url, LEAF_PASSWORD)),
+        threading.Thread(target=add, args=("same", remote.url, "secret-1"), daemon=True),
+        threading.Thread(target=add, args=("same", remote_leaf.url, LEAF_PASSWORD), daemon=True),
     ]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(60)
+    assert not any(thread.is_alive() for thread in threads), "a registration never ended"
     assert errors == []
     same = [m for m in mach.load_machines() if m.name == "same"]
     assert len(same) == 1
@@ -1170,8 +1185,8 @@ def test_an_add_whose_name_another_add_took_reports_no_failed_dial(
     registered, not with that pin, and finds its name taken by another
     key: the add raises nothing and introduces its machine to no other
     machine (not even to the second daemon, which was registered as
-    ``leaf`` when the first add registered), and the registry holds the
-    add that landed last.
+    ``leaf`` when the first add registered and then removed), and the
+    registry holds the add that landed last.
     """
     mach.add_and_introduce("leaf", remote_leaf.url, LEAF_PASSWORD)
     outcome: dict[str, Any] = {}
@@ -1189,6 +1204,7 @@ def test_an_add_whose_name_another_add_took_reports_no_failed_dial(
         first = threading.Thread(target=first_add)
         first.start()
         assert held.paused.wait(30)
+        mach.remove_and_tell("leaf")
         second = mach.add_and_introduce("same", remote_leaf.url, LEAF_PASSWORD).machine
     first.join(60)
 
@@ -1262,17 +1278,18 @@ def test_link_survives_a_dropped_socket_and_reports_a_dead_machine(
     assert link._ws is not None
     link._ws.send(json.dumps({"type": "ping"}))
     time.sleep(0.3)
+    previous_profile = threading.getprofile()
     threading.setprofile(_hold_send_thread)
     try:
         with pytest.raises(mach.MachineError, match="no pong within 0s"):
             link.request({"type": "ping"}, "pong", timeout=0.0)
     finally:
-        threading.setprofile(None)
+        threading.setprofile(previous_profile)
     assert link._health.retry_at > time.monotonic()
     link._health.retry_at = 0.0
     assert link.request({"type": "ping"}, "pong")["type"] == "pong"
 
-    dead = mach.Machine("dead", f"https://127.0.0.1:{_closed_port()}", key=UNUSED_KEY)
+    dead = mach.Machine("dead", f"https://127.0.0.1:{find_free_port()}", key=UNUSED_KEY)
     dead.cert_file().write_text(machine.cert_file().read_text(), encoding="utf-8")
     mach.save_machines([machine, dead])
     with pytest.raises(mach.MachineError, match="unreachable"):
@@ -1283,11 +1300,12 @@ def test_link_survives_a_dropped_socket_and_reports_a_dead_machine(
     # answer instantly anyway, so the backoff deadline is what proves it).
     dead_link = mach.link_for(dead)
     assert dead_link._health.retry_at > time.monotonic()
-    dead_link._health.retry_at = time.monotonic() + 3600
-    started = time.monotonic()
+    retry_at = dead_link._health.retry_at = time.monotonic() + 3600
+    failures = dead_link._health.failures
     with pytest.raises(mach.MachineError, match="unreachable"):
         mach.fetch_history(dead, "", "", 50)
-    assert time.monotonic() - started < 0.5
+    # A dial would have failed again: one more failure, a new back-off.
+    assert (dead_link._health.retry_at, dead_link._health.failures) == (retry_at, failures)
     dead_link._health.retry_at = 0.0  # expired: the next attempt connects again
     with pytest.raises(mach.MachineError, match="unreachable"):
         dead_link.request({"type": "ping"}, "pong")
@@ -1307,10 +1325,18 @@ def test_link_survives_a_dropped_socket_and_reports_a_dead_machine(
     os.unlink(dead.cert_file())
 
 
-def _request_a_reply_that_never_comes(link: mach.MachineLink, timeout: float) -> None:
-    """Thread body: a request that holds the link's lock for its whole *timeout*."""
-    with pytest.raises(mach.MachineError, match="did not answer"):
-        link.request({"type": "ping"}, "never-sent", timeout=timeout)
+def _request_a_reply_that_never_comes(
+    link: mach.MachineLink, timeout: float, errors: list[BaseException],
+) -> None:
+    """Thread body: a request that holds the link's lock for its whole *timeout*.
+
+    A wrong outcome is put in *errors*, for the test's thread to assert on.
+    """
+    try:
+        with pytest.raises(mach.MachineError, match="did not answer"):
+            link.request({"type": "ping"}, "never-sent", timeout=timeout)
+    except BaseException as exc:  # noqa: BLE001 — reported by the test's assertion
+        errors.append(exc)
 
 
 def test_a_stream_handshake_does_not_wait_behind_a_request(remote: RemoteDaemon) -> None:
@@ -1325,17 +1351,22 @@ def test_a_stream_handshake_does_not_wait_behind_a_request(remote: RemoteDaemon)
     machine = mach.add_and_introduce("box", remote.url, "secret-1").machine
     link = mach.link_for(machine)
     assert link.request({"type": "ping"}, "pong")["type"] == "pong"
-    waiting = threading.Thread(target=_request_a_reply_that_never_comes, args=(link, 6.0))
-    waiting.start()
+    errors: list[BaseException] = []
+    waiting = threading.Thread(
+        target=_request_a_reply_that_never_comes, args=(link, 6.0, errors), daemon=True,
+    )
     try:
-        time.sleep(0.3)  # the request is in its exchange, holding the lock
-        assert waiting.is_alive()
-        stream = link.open_connection(timeout=5.0)
-        stream.close()
-        assert waiting.is_alive(), "the stream was opened only after the request had returned"
+        with Pause(mach.MachineLink._exchange.__code__, partial(on_thread, waiting)) as held:
+            waiting.start()
+            assert held.paused.wait(30), "the request never reached its exchange"
+            # Held in its exchange, the request has the link's lock.
+            link.open_connection(timeout=5.0).close()
+            assert not held.expired, "the stream only connected once the request was let go"
     finally:
         waiting.join(30)
         link._health.retry_at = 0.0
+    assert not waiting.is_alive()
+    assert errors == []
 
 
 def _opens_a_stream(
@@ -1432,11 +1463,13 @@ def test_a_lookup_out_of_threads_is_an_unanswered_one() -> None:
 def test_a_frame_writer_out_of_threads_is_a_machine_error(remote: RemoteDaemon) -> None:
     """Out of threads at the thread a frame is written on, a request fails as any other does.
 
-    ``send`` writes each frame on a helper thread; that thread's
-    ``RuntimeError`` escaped the handshake (its ``auth`` frame) and a
-    request on a kept socket (its command) alike.
+    ``send`` writes a frame too long for its caller to write itself
+    on a helper thread; that thread's ``RuntimeError`` escaped the
+    handshake (its ``auth`` frame) and a request on a kept socket (its
+    command, padded here to that length) alike.
     """
     link = mach.link_for(mach.add_and_introduce("box", remote.url, "secret-1").machine)
+    long_ping = {"type": "ping", "pad": "p" * local_endpoint._AT_ONCE_CHARS}
 
     def starve_the_writer(frame_locals: dict[str, Any]) -> bool:
         if frame_locals["name"] == "sorcar-local-send":
@@ -1447,7 +1480,7 @@ def test_a_frame_writer_out_of_threads_is_a_machine_error(remote: RemoteDaemon) 
         assert (link._ws is not None) is kept
         with ExitStack() as starved, Pause(threading.Thread.__init__.__code__, starve_the_writer):
             with pytest.raises(mach.MachineError, match="can't start new thread"):
-                link.request({"type": "ping"}, "pong")
+                link.request(long_ping, "pong")
         assert link._ws is None and link._health.retry_at > time.monotonic()
         link._health.retry_at = 0.0
         assert link.request({"type": "ping"}, "pong")["type"] == "pong"
@@ -1574,7 +1607,7 @@ def test_merged_history_dedups_orders_and_paginates(
     empty = mach.HistoryPage()
     assert _titles(mach.merged_history(empty, [box, leaf], "leaf", "", 0, 50)) == ["leaf task"]
     # An unreachable machine contributes nothing and breaks nothing.
-    dead = mach.Machine("dead", f"https://127.0.0.1:{_closed_port()}", key=UNUSED_KEY)
+    dead = mach.Machine("dead", f"https://127.0.0.1:{find_free_port()}", key=UNUSED_KEY)
     dead.cert_file().write_text(box.cert_file().read_text(), encoding="utf-8")
     assert _titles(mach.merged_history(empty, [dead, leaf], "", "", 0, 50)) == ["leaf task"]
     os.unlink(dead.cert_file())
@@ -1660,20 +1693,23 @@ def test_merged_history_keeps_a_machines_last_page_while_it_does_not_answer(
     ]
     # The name registered again for another daemon (another address)
     # is not shown the remembered page: those are not its chats.
-    other = mach.Machine("flaky", f"https://127.0.0.1:{_closed_port()}", key=UNUSED_KEY)
+    other = mach.Machine("flaky", f"https://127.0.0.1:{find_free_port()}", key=UNUSED_KEY)
     other.cert_file().write_text(machine.cert_file().read_text(), encoding="utf-8")
     assert mach.merged_history(empty, [other], "", "", 0, 50).rows == []
 
 
 class _HeldRelay:
-    """A TCP relay to *upstream* that holds each new connection *hold* seconds first.
+    """A TCP relay to *upstream* that holds each new connection until ``release`` is set.
 
     A machine behind a slow link: the connection goes through, late.
     """
 
-    def __init__(self, upstream: tuple[str, int], hold: float) -> None:
-        self.upstream, self.hold = upstream, hold
+    def __init__(self, upstream: tuple[str, int]) -> None:
+        self.upstream = upstream
+        self.release = threading.Event()
         self.accepted = 0
+        self._ends: list[socket.socket] = []  # every relayed connection's two sockets
+        self._ends_lock = threading.Lock()
         self._server = socket.create_server(("127.0.0.1", 0))
         self._server.settimeout(0.2)
         self.port = self._server.getsockname()[1]
@@ -1691,10 +1727,13 @@ class _HeldRelay:
             threading.Thread(target=self._relay, args=(client,), daemon=True).start()
 
     def _relay(self, client: socket.socket) -> None:
-        if self._stop.wait(self.hold):
-            client.close()
-            return
-        upstream = socket.create_connection(self.upstream, timeout=5)
+        self.release.wait(30)
+        with self._ends_lock:  # so stop() ends every connection relayed before it
+            if self._stop.is_set():
+                client.close()
+                return
+            upstream = socket.create_connection(self.upstream, timeout=5)
+            self._ends += (client, upstream)
         for src, dst in ((client, upstream), (upstream, client)):
             threading.Thread(target=self._pump, args=(src, dst), daemon=True).start()
 
@@ -1713,15 +1752,25 @@ class _HeldRelay:
         except OSError:
             pass
         finally:
-            for sock in (src, dst):
-                for end in (lambda: sock.shutdown(socket.SHUT_RDWR), sock.close):
-                    try:
-                        end()
-                    except OSError:
-                        pass
+            _HeldRelay._hang_up(src)
+            _HeldRelay._hang_up(dst)
+
+    @staticmethod
+    def _hang_up(sock: socket.socket) -> None:
+        """Shut *sock* down (which wakes a pump reading it) and close it."""
+        for end in (partial(sock.shutdown, socket.SHUT_RDWR), sock.close):
+            try:
+                end()
+            except OSError:
+                pass
 
     def stop(self) -> None:
+        """Stop accepting and end every connection relayed so far (their pumps then end)."""
         self._stop.set()
+        self.release.set()
+        with self._ends_lock:
+            for sock in self._ends:
+                self._hang_up(sock)
         self._thread.join(2)
         self._server.close()
 
@@ -1742,14 +1791,18 @@ def test_merged_history_does_not_wait_long_for_a_slow_machine(tmp_path: Path) ->
         for i in range(2)
     ]
     local = mach.HistoryPage([_local_row("b" * 32, "local newest", 1_800_000_000.0, False)])
-    daemon = start_remote_daemon(tmp_path / "slow-home", password="slow-pw", seed=seed)
-    # Held past the first reply's wait, and over early in the second's:
-    # what is left of that one is the time the machine has to answer,
-    # on a daemon that has just started and is still loading.
-    relay = _HeldRelay(("127.0.0.1", daemon.port), hold=mach.HISTORY_FANOUT_WAIT + 0.5)
-    hole = socket.create_server(("127.0.0.1", 0))  # accepts in the kernel, never answers
     nudges: list[float] = []
+    cleanup = ExitStack()  # each acquisition is undone even if a later one fails
     try:
+        daemon = start_remote_daemon(tmp_path / "slow-home", password="slow-pw", seed=seed)
+        cleanup.callback(daemon.stop)
+        # Held until the first reply has gone out without the machine's rows;
+        # the second reply's wait is then the time the machine has to answer,
+        # on a daemon that has just started and is still loading.
+        relay = _HeldRelay(("127.0.0.1", daemon.port))
+        cleanup.callback(relay.stop)
+        hole = socket.create_server(("127.0.0.1", 0))  # accepts in the kernel, never answers
+        cleanup.callback(hole.close)
         # Pins the daemon's certificate and takes its key.
         enrolled = mach.add_and_introduce("slow", daemon.url, "slow-pw").machine
         # Registered again at the relay's address (the pin is by name).
@@ -1765,18 +1818,17 @@ def test_merged_history_does_not_wait_long_for_a_slow_machine(tmp_path: Path) ->
             local, [slow], "", "", 0, 50, late=lambda: nudges.append(time.monotonic()),
         )
         waited = time.monotonic() - started
-        assert mach.HISTORY_FANOUT_WAIT - WAIT_SLACK <= waited < relay.hold, waited
+        assert mach.HISTORY_FANOUT_WAIT - WAIT_SLACK <= waited, waited
         assert _titles(first) == ["local newest"], "the local rows go out without the machine's"
         assert nudges == []
+        relay.release.set()
         # A reply asked for meanwhile waits for the same fetch (one
         # connection), which lands within its own wait.
         second = mach.merged_history(local, [slow], "", "", 0, 50)
         assert _titles(second) == ["local newest", "slow 1", "slow 0"]
         assert relay.accepted == 1
         # The first reply's page landed late: one nudge, once.
-        deadline = time.monotonic() + 5
-        while len(nudges) < 1 and time.monotonic() < deadline:
-            time.sleep(0.05)
+        wait_for(partial(_nudged, nudges, 1), 5.0)
         assert len(nudges) == 1
         # With the link up, a reply has the rows well within the wait.
         started = time.monotonic()
@@ -1790,15 +1842,12 @@ def test_merged_history_does_not_wait_long_for_a_slow_machine(tmp_path: Path) ->
         waited = time.monotonic() - started
         assert mach.HISTORY_FANOUT_WAIT - WAIT_SLACK <= waited < mach.REQUEST_TIMEOUT, waited
         assert _titles(page) == ["local newest"]
-        deadline = time.monotonic() + mach.REQUEST_TIMEOUT + 5
-        while mach._fetches and time.monotonic() < deadline:
-            time.sleep(0.1)
-        assert not mach._fetches, "the silent machine's fetch gave up"
+        assert _all_set(_fetches_under_way(), mach.REQUEST_TIMEOUT + 5), (
+            "the silent machine's fetch never gave up"
+        )
         assert len(nudges) == 1, "a fetch that brings nothing new asks for no refresh"
     finally:
-        hole.close()
-        relay.stop()
-        daemon.stop()
+        cleanup.close()
 
 
 class _StandIn:
@@ -1833,6 +1882,8 @@ class _StandIn:
 
     def close(self) -> None:
         """Stop the stand-in (a second call does nothing more)."""
+        if self._closed:
+            return
         self._closed = True
         self._server.shutdown()
 
@@ -1865,6 +1916,36 @@ def _wait_for_fetches_to_end() -> None:
     assert not mach._fetches, "a history fetch never ended"
 
 
+def _nudged(nudges: list[float], count: int) -> bool:
+    """Whether the ``late`` callbacks have noted *count* refreshes in *nudges*."""
+    return len(nudges) >= count
+
+
+def _signal(ran: threading.Event, _future: object) -> None:
+    """A done callback: set *ran*."""
+    ran.set()
+
+
+def _fetches_under_way() -> list[threading.Event]:
+    """An event for each history fetch under way, set once it ended and ran its callbacks.
+
+    A reply's ``late`` callback is a done callback of its fetch, run
+    after the fetch is forgotten; one added now runs after it.
+    """
+    with mach._fetches_lock:
+        pending = list(mach._fetches.values())
+    ran = [threading.Event() for _ in pending]
+    for future, event in zip(pending, ran, strict=True):
+        future.add_done_callback(partial(_signal, event))
+    return ran
+
+
+def _all_set(events: list[threading.Event], timeout: float) -> bool:
+    """Whether every one of *events* is set within *timeout* seconds in all."""
+    deadline = time.monotonic() + timeout
+    return all(event.wait(max(0.0, deadline - time.monotonic())) for event in events)
+
+
 def test_a_slow_filtered_page_reaches_the_refresh_its_late_callback_asked_for(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1874,7 +1955,8 @@ def test_a_slow_filtered_page_reaches_the_refresh_its_late_callback_asked_for(
     another: the filtered page was not remembered, so every refresh
     served the empty fallback and fetched afresh, without end (audit A09)."""
     monkeypatch.setattr(mach, "HISTORY_FANOUT_WAIT", 0.2)
-    daemon = _history_daemon(tmp_path, "remote hit", partial(time.sleep, 1.0))
+    answer = threading.Event()  # every page is held until the reply has gone out without it
+    daemon = _history_daemon(tmp_path, "remote hit", partial(answer.wait, 30))
     empty = mach.HistoryPage()
     nudges: list[float] = []
     try:
@@ -1883,22 +1965,29 @@ def test_a_slow_filtered_page_reaches_the_refresh_its_late_callback_asked_for(
             empty, [slow], "hit", "", 0, 50, late=lambda: nudges.append(time.monotonic()),
         )
         assert first.rows == [], "the slow page is not waited for"
-        deadline = time.monotonic() + 10
-        while not nudges and time.monotonic() < deadline:
-            time.sleep(0.05)
+        landing = _fetches_under_way()
+        assert len(landing) == 1
+        answer.set()
+        assert _all_set(landing, 10)
         assert len(nudges) == 1, "the page landed late: one refresh asked for"
         # The refresh the late callback asked for: the page it brought.
+        answer.clear()
         second = mach.merged_history(
             empty, [slow], "hit", "", 0, 50, late=lambda: nudges.append(time.monotonic()),
         )
         assert _titles(second) == ["remote hit"], "the late page never reached a reply"
-        _wait_for_fetches_to_end()
+        landing = _fetches_under_way()
+        answer.set()
+        assert _all_set(landing, mach.REQUEST_TIMEOUT + 5)
         assert len(nudges) == 1, "the refresh fetched the same page again and asked for another"
         # Another query is fetched afresh, not served the remembered one.
+        answer.clear()
         other = mach.merged_history(empty, [slow], "miss", "", 0, 50)
         assert other.rows == []
+        answer.set()
         _wait_for_fetches_to_end()
     finally:
+        answer.set()
         mach.close_links()
         daemon.close()
 
@@ -1975,9 +2064,11 @@ def test_a_fetch_that_fails_late_asks_for_no_refresh(
                 scope="mine", user=ann,
             )
             assert _titles(served) == ["kept", "gone"], "the view's last page stands in"
+            landing = _fetches_under_way()
+            assert len(landing) == 1
             if brings_a_page:
                 free.set()  # the link is free while the fetch still waits for its turn
-            _wait_for_fetches_to_end()
+            assert _all_set(landing, mach.REQUEST_TIMEOUT + 5), "a history fetch never ended"
             free.set()
             busy.join(5)
             assert len(nudges) == int(brings_a_page), brings_a_page
@@ -1999,25 +2090,35 @@ def test_a_stale_registrations_late_page_does_not_hide_the_replacements(
     key (the previous daemon's key in it) would stay for the daemon's life."""
     released = threading.Event()
     old_daemon = _history_daemon(tmp_path / "old", "old chat", partial(released.wait, 30))
-    new_daemon = _history_daemon(tmp_path / "new", "new chat")
+    try:
+        new_daemon = _history_daemon(tmp_path / "new", "new chat")
+    except BaseException:
+        old_daemon.close()
+        raise
     fetched = threading.Event()
     stored = threading.Event()
+    hold_expired: list[bool] = []
     fetch_code = mach.fetch_history.__code__
 
     def hold_before_the_store(frame: Any, event: str, arg: Any) -> None:
-        if event == "return" and frame.f_code is fetch_code and not fetched.is_set():
+        # A return with a page (arg is None when the fetch raised).
+        returned_a_page = event == "return" and arg is not None
+        if returned_a_page and frame.f_code is fetch_code and not fetched.is_set():
             fetched.set()
-            stored.wait(30)
+            if not stored.wait(30):
+                hold_expired.append(True)
 
     empty = mach.HistoryPage()
+    stale: threading.Thread | None = None
+    previous_profile = threading.getprofile()
     try:
         old = old_daemon.register("box")
+        stale = threading.Thread(target=mach._fetch_quietly, args=(old, "", "", 50))
         threading.setprofile(hold_before_the_store)
         try:
-            stale = threading.Thread(target=mach._fetch_quietly, args=(old, "", "", 50))
             stale.start()
         finally:
-            threading.setprofile(None)
+            threading.setprofile(previous_profile)
         released.set()
         assert fetched.wait(30), "the old registration's fetch never got its page"
         new = new_daemon.register("box")
@@ -2025,6 +2126,7 @@ def test_a_stale_registrations_late_page_does_not_hide_the_replacements(
         stored.set()
         stale.join(30)
         assert not stale.is_alive()
+        assert hold_expired == [], "the old store ran before the new registration was fetched"
         assert {key[:2] for key in mach._last_pages} == {("box", new.url)}, (
             "a registration that left the registry stored its page after the sweep"
         )
@@ -2033,7 +2135,10 @@ def test_a_stale_registrations_late_page_does_not_hide_the_replacements(
             "the stale registration's page replaced the new registration's"
         )
     finally:
+        released.set()
         stored.set()
+        if stale is not None and stale.ident is not None:
+            stale.join(30)
         mach.close_links()
         old_daemon.close()
         new_daemon.close()
@@ -2084,10 +2189,123 @@ def test_a_name_registered_again_does_not_join_the_previous_daemons_fetch(tmp_pa
     finally:
         for hole in holes:
             hole.close()
-        deadline = time.monotonic() + mach.REQUEST_TIMEOUT + 5
-        while mach._fetches and time.monotonic() < deadline:
-            time.sleep(0.1)
-        assert not mach._fetches, "the fetches ended once the holes closed"
+        _wait_for_fetches_to_end()
+
+
+# The pruning probe of the test below, run as a child process on a home of
+# its own: two stand-in daemons, their pins, the trace function that forces
+# the schedule, and what the probe saw printed as JSON.  A statement that
+# raises ends the process with its traceback and a non-zero status.
+_PRUNE_WHILE_ANOTHER_FETCH_STORES = """
+import dis
+import json
+import sys
+import threading
+import time
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+
+from kiss.agents.sorcar import machines as mach
+from kiss.tests import link_stand_in
+
+BARE_REPLIES = {
+    "ping": "pong", "machineIntroduce": "machineIntroduced", "machineForget": "machineForgotten",
+}
+tmp = Path(sys.argv[1])
+closed = threading.Event()
+paused, stored = threading.Event(), threading.Event()
+code = mach._fetch_quietly.__code__
+# The first FOR_ITER of the function: the comprehension's walk over the cache.
+comprehension = next(i.offset for i in dis.get_instructions(code) if i.opname == "FOR_ITER")
+page = {"steps": 0, "stored_b": []}
+
+
+def answer(title, cmd):
+    # Every getHistory gets one row; a closed stand-in ends a link at its next command.
+    if closed.is_set():
+        raise ConnectionAbortedError("the stand-in daemon is closed")
+    if cmd["type"] != "getHistory":
+        reply = BARE_REPLIES.get(cmd["type"])
+        return [{"type": reply, "generation": cmd.get("generation")}] if reply else []
+    return [{
+        "type": "history", "generation": cmd["generation"],
+        "sessions": [{"task_id": "c" * 32, "title": title, "timestamp": 1.7e9}],
+        "dateRange": {"min": 1.7e9, "max": 1.7e9},
+    }]
+
+
+def daemon(name):
+    # A stand-in daemon with one chat and its registry entry, its CA pinned.
+    (tmp / name).mkdir()
+    server, entry, ca_file = link_stand_in.stand_in(tmp / name, partial(answer, name + " chat"))
+    machine = replace(entry, name=name)
+    machine.cert_file().parent.mkdir(parents=True, exist_ok=True)
+    machine.cert_file().write_text(ca_file.read_text(encoding="utf-8"), encoding="utf-8")
+    return server, machine
+
+
+def titles(history):
+    return [str(row["title"]) for row in history.rows]
+
+
+def trace(frame, event, arg):
+    if frame.f_code is not code:
+        return None
+    frame.f_trace_opcodes = True
+    if event == "opcode" and frame.f_lasti == comprehension:
+        page["steps"] += 1
+        if page["steps"] == 2:
+            paused.set()
+            stored.wait(2.0)
+    return trace
+
+
+def store_b():
+    assert paused.wait(30), "the pruning fetch never walked the cache"
+    try:
+        page["stored_b"] = titles(mach._fetch_quietly(b, "", "", 50))
+    finally:
+        stored.set()
+
+
+a_server, a = daemon("a")
+b_server, b = daemon("b")
+mach.save_machines([a, b])
+# Two remembered pages give the comprehension a second step; both links are open.
+page["warm"] = [
+    titles(mach._fetch_quietly(a, "old", "", 50)), titles(mach._fetch_quietly(b, "warm", "", 50)),
+]
+storing = threading.Thread(target=store_b, daemon=True)
+storing.start()
+sys.settrace(trace)
+try:
+    pruning = mach._fetch_quietly(a, "new", "", 50)
+finally:
+    sys.settrace(None)
+    paused.set()
+storing.join(30)
+if storing.is_alive():  # a daemon thread: the deadlocked store ends with this process
+    sys.exit("the store never ended")
+page["pruning"] = titles(pruning)
+page["cache"] = sorted(key[:1] + key[4:6] for key in mach._last_pages)
+# Both daemons gone: the pages stored under the race stand in for them.
+closed.set()
+a_server.shutdown()
+b_server.shutdown()
+local = mach.HistoryPage([{
+    "id": "chat-local", "task_id": "d" * 32, "title": "local", "timestamp": 3.0,
+    "is_running": False,
+}])
+page["merged"] = sorted(titles(mach.merged_history(local, [a, b], "", "", 0, 50)))
+page["merged_new"] = sorted(titles(mach.merged_history(local, [a, b], "new", "", 0, 50)))
+deadline = time.monotonic() + mach.REQUEST_TIMEOUT + 5
+while mach._fetches and time.monotonic() < deadline:
+    time.sleep(0.05)
+page["fetches_under_way"] = len(mach._fetches)
+mach.close_links()
+print(json.dumps(page))
+"""
 
 
 def test_a_page_stored_while_another_fetch_prunes_breaks_neither(tmp_path: Path) -> None:
@@ -2099,76 +2317,40 @@ def test_a_page_stored_while_another_fetch_prunes_breaks_neither(tmp_path: Path)
     the store raised ``RuntimeError: dictionary changed size during
     iteration`` out of the pruning fetch, which ``merged_history``
     re-raised, losing the CHATS reply (audit S5/F1).  The schedule is
-    forced with a trace function: the pruning fetch, run in this
+    forced with a trace function: the pruning fetch, run in the main
     thread, pauses at the second step of its comprehension while a
     second thread fetches and stores the other machine's page (locked,
     that store waits for the pruning to end, so the pause times out).
+
+    The probe runs in a child process whose ``KISS_HOME`` is under
+    *tmp_path*, with its own stand-in daemons, pins and trace function.
+    A store that deadlocked is a thread, which cannot be killed: in
+    this process it would live on into the next tests with the cache
+    lock held.  In the child it ends with the child, at the store's
+    30 s join or, if the child hangs too, at the bound of the run.
     """
-    a_daemon = _history_daemon(tmp_path / "a", "a chat")
-    b_daemon = _history_daemon(tmp_path / "b", "b chat")
-    paused, stored = threading.Event(), threading.Event()
-    code = mach._fetch_quietly.__code__
-    # The first FOR_ITER of the function: the comprehension's walk over the cache.
-    comprehension = next(i.offset for i in dis.get_instructions(code) if i.opname == "FOR_ITER")
-    steps = [0]
-
-    def trace(frame: Any, event: str, arg: object) -> Any:
-        if frame.f_code is not code:
-            return None
-        frame.f_trace_opcodes = True
-        if event == "opcode" and frame.f_lasti == comprehension:
-            steps[0] += 1
-            if steps[0] == 2:
-                paused.set()
-                stored.wait(2.0)
-        return trace
-
-    def store_b() -> mach.HistoryPage:
-        assert paused.wait(30), "the pruning fetch never walked the cache"
-        try:
-            return mach._fetch_quietly(b, "", "", 50)
-        finally:
-            stored.set()
-
-    previous = sys.gettrace()
-    try:
-        a = a_daemon.register("a")
-        b = b_daemon.register("b")
-        mach.save_machines([a, b])
-        # Two remembered pages give the comprehension a second step; both links are open.
-        assert _titles(mach._fetch_quietly(a, "old", "", 50)) == ["a chat"]
-        assert _titles(mach._fetch_quietly(b, "warm", "", 50)) == ["b chat"]
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            storing = pool.submit(store_b)
-            sys.settrace(trace)
-            try:
-                pruning = mach._fetch_quietly(a, "new", "", 50)
-            finally:
-                sys.settrace(previous)
-                paused.set()
-            assert steps[0] >= 2, "the pruning fetch never reached its comprehension"
-            assert _titles(pruning) == ["a chat"]
-            assert _titles(storing.result(timeout=30)) == ["b chat"]
-        assert {k[:1] + k[4:6] for k in mach._last_pages} == {
-            ("a", "new", ""), ("b", "warm", ""), ("b", "", ""),
-        }, "the stale filtered view went, every other page stayed"
-        # Both daemons gone: the pages stored under the race stand in for them.
-        a_daemon.close()
-        b_daemon.close()
-        local = mach.HistoryPage([_local_row("d" * 32, "local", 3.0, False)])
-        assert sorted(_titles(mach.merged_history(local, [a, b], "", "", 0, 50))) == [
-            "b chat", "local",
-        ]
-        assert sorted(_titles(mach.merged_history(local, [a, b], "new", "", 0, 50))) == [
-            "a chat", "local",
-        ]
-        _wait_for_fetches_to_end()
-    finally:
-        sys.settrace(previous)
-        paused.set()
-        mach.close_links()
-        a_daemon.close()
-        b_daemon.close()
+    home = tmp_path / ".kiss"
+    home.mkdir()
+    probe = subprocess.run(
+        [sys.executable, "-c", _PRUNE_WHILE_ANOTHER_FETCH_STORES, str(tmp_path)],
+        env=source_pinned_env(KISS_HOME=str(home)),
+        capture_output=True, text=True, timeout=120,
+    )
+    assert probe.returncode == 0, probe.stderr  # "the store never ended" among them
+    page = json.loads(probe.stdout)
+    assert page["warm"] == [["a chat"], ["b chat"]]
+    assert page["steps"] >= 2, "the pruning fetch never reached its comprehension"
+    assert page["pruning"] == ["a chat"]
+    assert page["stored_b"] == ["b chat"], probe.stderr
+    assert {tuple(key) for key in page["cache"]} == {
+        ("a", "new", ""), ("b", "warm", ""), ("b", "", ""),
+    }, "the stale filtered view went, every other page stayed"
+    assert page["merged"] == ["b chat", "local"]
+    assert page["merged_new"] == ["a chat", "local"]
+    assert page["fetches_under_way"] == 0, "a history fetch never ended"
+    # The child's registry and pins were its own: this process's home got none.
+    assert json.loads((home / mach.MACHINES_FILE).read_text())  # both machines, in its home
+    assert mach.load_machines() == []
 
 
 def test_merged_pages_are_consistent_with_tied_timestamps(
@@ -2205,17 +2387,33 @@ def test_merged_pages_are_consistent_with_tied_timestamps(
         tied.stop()
 
 
+def test_start_sshd_keeps_its_deadline_behind_another_start(tmp_path: Path) -> None:
+    """A start waiting for another's key generation gives up at its own deadline."""
+    with ssh_server._FILES_LOCK:  # held as a start making its keys holds it
+        began = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            start_sshd(tmp_path, tmp_path, timeout=0.3)
+        assert time.monotonic() - began < 5
+    assert not (tmp_path / "host_key").exists()
+
+
 @pytest.fixture(scope="module")
-def sshd(remote: RemoteDaemon, tmp_path_factory: pytest.TempPathFactory) -> Iterator[SshServer]:
+def _sshd_server(
+    remote: RemoteDaemon, tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[SshServer]:
     """An sshd whose logins see the password-protected daemon's home as KISS_HOME."""
     if not SSHD:
         pytest.skip("no sshd on this host")
     server = start_sshd(tmp_path_factory.mktemp("sshd"), remote.home)
-    env = pytest.MonkeyPatch()
-    env.setenv(mach.SSH_CONFIG_ENV, str(server.config))
     yield server
-    env.undo()
     server.stop()
+
+
+@pytest.fixture
+def sshd(_sshd_server: SshServer, monkeypatch: pytest.MonkeyPatch) -> SshServer:
+    """The module's sshd, its client config the test's own (``lan_sshd`` has another)."""
+    monkeypatch.setenv(mach.SSH_CONFIG_ENV, str(_sshd_server.config))
+    return _sshd_server
 
 
 def _lan_ip() -> str:
@@ -2238,18 +2436,22 @@ def lan_remote(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RemoteDaemo
 
 
 @pytest.fixture(scope="module")
-def lan_sshd(
+def _lan_sshd_server(
     lan_remote: RemoteDaemon, tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[SshServer]:
     """An sshd on the LAN address whose logins see the LAN daemon's home as KISS_HOME."""
     if not SSHD:
         pytest.skip("no sshd on this host")
     server = start_sshd(tmp_path_factory.mktemp("lan-sshd"), lan_remote.home, host=_lan_ip())
-    env = pytest.MonkeyPatch()
-    env.setenv(mach.SSH_CONFIG_ENV, str(server.config))
     yield server
-    env.undo()
     server.stop()
+
+
+@pytest.fixture
+def lan_sshd(_lan_sshd_server: SshServer, monkeypatch: pytest.MonkeyPatch) -> SshServer:
+    """The module's LAN sshd, its client config the test's own."""
+    monkeypatch.setenv(mach.SSH_CONFIG_ENV, str(_lan_sshd_server.config))
+    return _lan_sshd_server
 
 
 def _pong(stream: ClientConnection) -> bool:
@@ -2298,10 +2500,9 @@ def test_a_machine_added_over_ssh_is_dialled_directly_and_admitted_by_its_key(
     link = mach.link_for(machine)
     assert link._ws is not None
     assert link._ws.socket.getpeername()[:2] == (lan, lan_remote.port)
-    stream = link.open_connection()
-    assert _pong(stream)
-    assert stream.socket.getpeername()[:2] == (lan, lan_remote.port)
-    stream.close()
+    with closing(link.open_connection()) as stream:
+        assert _pong(stream)
+        assert stream.socket.getpeername()[:2] == (lan, lan_remote.port)
 
     # The ssh login is the credential: no remote password is set on the
     # daemon, so the same daemon cannot be added by URL with one.
@@ -2309,22 +2510,23 @@ def test_a_machine_added_over_ssh_is_dialled_directly_and_admitted_by_its_key(
         mach.add_and_introduce("plain", machine.url, "a guess")
     assert mach.load_machines() == [machine]
 
-    # Enrolling again (an explicit name, the ssh:// spelling) renames
-    # the daemon's one entry; the merge works like for any other machine.
-    box = mach.add_and_introduce("box", "ssh://" + lan_sshd.login).machine
-    assert box == replace(machine, name="box")
-    assert mach.load_machines() == [box] and not machine.cert_file().exists()
+    # Enrolling again (the ssh:// spelling) refreshes the one entry.  Its name stays
+    # the default one, the host of the login: given as a name, this host's own
+    # address is refused as a name of this machine.
+    box = mach.add_and_introduce("", "ssh://" + lan_sshd.login).machine
+    assert box == machine
+    assert mach.load_machines() == [box] and box.cert_file().exists()
     leaf = mach.add_and_introduce("leaf", remote_leaf.url, LEAF_PASSWORD).machine
     merged = mach.merged_history(mach.HistoryPage(), [box, leaf], "", "", 0, 50)
     assert set(_titles(merged)) == {"lan alpha", "lan beta", "leaf task"}
 
-    assert mach.add_and_introduce("box", lan_sshd.login).machine == box  # enrolled again
+    assert mach.add_and_introduce("", lan_sshd.login).machine == box  # enrolled again
     assert mach.machine_status(box) == "reachable"
     # Removed, the machine is forgotten on both ends: the daemon no
     # longer admits this machine's key.
     kept_pin = tmp_path / "box.pem"
     kept_pin.write_text(pin, encoding="utf-8")
-    assert mach.remove_and_tell("box") is not None and not box.cert_file().exists()
+    assert mach.remove_and_tell(lan) is not None and not box.cert_file().exists()
     stale = mach.MachineLink(box, cert_file=kept_pin)
     with pytest.raises(mach.MachineError, match="refused the (link|connection)"):
         stale.request({"type": "ping"}, "pong")
@@ -2338,8 +2540,8 @@ def _answer_inbox(folder: Path, reply: dict[str, Any], stop: threading.Event) ->
     What a daemon does with its inbox, for a home no daemon runs in.
     """
     while not stop.wait(0.05):
-        for request_id, _request in machine_inbox.take_requests(folder):
-            machine_inbox.put_reply(folder, request_id, reply)
+        while (taken := machine_inbox.take_request(folder)) is not None:
+            machine_inbox.put_reply(folder, taken[0], reply)
 
 
 @contextmanager
@@ -2370,7 +2572,7 @@ def test_ssh_enrolment_failures_are_reported_and_store_nothing(
     with pytest.raises(mach.MachineError, match=r"ssh nobody-x@.* failed: .*Permission denied"):
         mach.add_and_introduce("", f"nobody-x@127.0.0.1:{sshd.port}")
     with pytest.raises(mach.MachineError, match=r"ssh .* failed: .*refused"):
-        mach.add_and_introduce("", f"{user}@127.0.0.1:{_closed_port()}")
+        mach.add_and_introduce("", f"{user}@127.0.0.1:{find_free_port()}")
     assert mach.load_machines() == []
     assert not list(pins.glob("127.0.0.1.*")) and not list(pins.glob(".127.0.0.1.*"))
 
@@ -2410,7 +2612,7 @@ def test_ssh_enrolment_failures_are_reported_and_store_nothing(
         # A daemon that answers and is not dialled where it says: the
         # machine is registered all the same (a tunnel turned on there is
         # all it takes), and the error tells that.
-        ghost_url = f"https://127.0.0.1:{_closed_port()}"
+        ghost_url = f"https://127.0.0.1:{find_free_port()}"
         ghost = {
             "card": {"name": "far", "url": "", "key": UNUSED_KEY},
             "port": urlsplit(ghost_url).port,
@@ -2457,10 +2659,12 @@ def test_ssh_enrolment_failures_are_reported_and_store_nothing(
     assert "could not be enrolled" in row["error"]
     link = mach.link_for(old)
     assert link._health.retry_at > time.monotonic()
-    started = time.monotonic()
+    retry_at = link._health.retry_at = time.monotonic() + 3600
+    failures = link._health.failures
     with pytest.raises(mach.MachineError, match="could not be enrolled"):
         mach.fetch_history(old, "", "", 50)
-    assert time.monotonic() - started < 0.5
+    # A dial would have failed again: one more failure, a new back-off.
+    assert (link._health.retry_at, link._health.failures) == (retry_at, failures)
     assert mach.load_machines() == [old]
     mach.save_machines([])
 
@@ -2515,13 +2719,12 @@ def test_ssh_enrolment_pins_an_explicit_certificate_and_resolves_aliases(
         assert _titles(mach.fetch_history(machine, "", "", 50)) == ["leaf task"]
         assert mach.find_machine("leaf-alias") == machine
         assert mach.find_machine("127.0.0.1") == machine
-        # Under another name the daemon keeps its one entry, which is
-        # found by the login's host and by the URL's as before.
-        custom = mach.add_and_introduce("custom", f"{user}@leaf-alias").machine
-        assert mach.load_machines() == [custom]
-        assert mach.find_machine("leaf-alias") == custom  # by the login's host
-        assert mach.find_machine("127.0.0.1") == custom  # by the URL's host
-        assert mach.machine_hosts(custom) == {"127.0.0.1", "leaf-alias"}
+        # A second login cannot change the name or the pinned certificate.
+        with pytest.raises(mach.MachineError, match="cannot be renamed"):
+            mach.add_and_introduce("custom", f"{user}@leaf-alias")
+        assert mach.load_machines() == [machine]
+        assert machine.cert_file().read_bytes() == Path(endpoint["ca"]).read_bytes()
+        assert mach.machine_hosts(machine) == {"127.0.0.1", "leaf-alias"}
         assert mach.find_machine("elsewhere") is None
     finally:
         mach.close_links()
@@ -2566,7 +2769,7 @@ def test_ssh_enrolment_finds_the_daemon_whatever_its_brand_home(
     # an inbox of its own.
     stale = home / machine_inbox.HOME_DIR
     stale_inbox = machine_inbox.inbox(stale)
-    stale_port = _closed_port()
+    stale_port = find_free_port()
     stale_reply = {"card": {"name": "stale", "url": "", "key": UNUSED_KEY}, "port": stale_port}
 
     # No KISS_HOME and no ~/<local brand> endpoint: the other brand's
@@ -2577,8 +2780,12 @@ def test_ssh_enrolment_finds_the_daemon_whatever_its_brand_home(
     # is gone (its pid exited), then one no daemon wrote (no pid): the
     # running daemon's home is found instead, and nothing is put into
     # the stale one's inbox.
-    exited = subprocess.Popen([sys.executable, "-c", "pass"])
-    exited.wait()
+    exited = subprocess.Popen([sys.executable, "-I", "-S", "-c", "pass"])
+    try:
+        exited.wait(60)
+    finally:
+        exited.kill()  # a no-op once it exited; else it is not left running
+        exited.wait()
     stale_endpoint = {"url": f"wss://127.0.0.1:{stale_port}/ws", "token": "stale"}
     for endpoint in ({**stale_endpoint, "pid": exited.pid}, stale_endpoint):
         (stale / "sorcar-local.json").write_text(json.dumps(endpoint, indent=2), "utf-8")
@@ -2650,7 +2857,7 @@ def test_an_enrolment_request_replaces_a_link_planted_at_its_name(tmp_path: Path
     assert victim.read_text(encoding="utf-8") == "precious\n"
     assert [p.name for p in inbox.iterdir()] == [f"{request_id}.request"]
     assert not (inbox / f"{request_id}.request").is_symlink()
-    assert machine_inbox.take_requests(inbox) == [(request_id, {})]
+    assert machine_inbox.take_request(inbox) == (request_id, {})
 
 
 @posix_only("the request command is a POSIX sh script")
@@ -2697,7 +2904,10 @@ def test_ssh_machine_survives_a_daemon_restart_on_the_same_port(
     new port, and leaves the daemon its one entry of this machine).
     """
     home = tmp_path / "remote-home"
-    daemon = start_remote_daemon(home, password="pw", seed=[{"chat_id": "c", "task": "one"}])
+    # A leased port below the ephemeral range: no other process takes it while it is down.
+    daemon = start_remote_daemon(
+        home, password="pw", seed=[{"chat_id": "c", "task": "one"}], port=find_free_port(),
+    )
     server = start_sshd(tmp_path / "sshd", home)
     monkeypatch.setenv(mach.SSH_CONFIG_ENV, str(server.config))
     try:
@@ -2755,20 +2965,26 @@ def test_removing_a_machine_waits_for_a_stream_handshake_in_flight(remote: Remot
     errors: list[Exception] = []
     dialling = threading.Thread(target=_opens_a_stream, args=(link, streams, errors))
     removing = threading.Thread(target=mach.remove_and_tell, args=("going",))
-    with Pause(mach.MachineLink._handshake.__code__, _is_a_streams) as held:
-        dialling.start()
-        assert held.paused.wait(30), "the handshake about to open its socket"
-        removing.start()
-        # The removal retires the link and waits for the handshake.
-        time.sleep(0.5)
-        assert link._retired and removing.is_alive()
-    dialling.join(30)
-    removing.join(30)
-    assert not dialling.is_alive() and not removing.is_alive()
-    assert mach.load_machines() == [] and not link._dialing
-    for stream in streams:
-        stream.close()
-    assert len(streams) + len(errors) == 1, "the handshake ended one way or the other"
+    try:
+        with Pause(mach.MachineLink._handshake.__code__, _is_a_streams) as held:
+            dialling.start()
+            assert held.paused.wait(30), "the handshake about to open its socket"
+            removing.start()
+            # The removal retires the link and waits for the handshake.
+            assert wait_for(partial(getattr, link, "_retired")), "the link was never retired"
+            removing.join(0.5)
+            assert removing.is_alive(), "the removal did not wait for the handshake"
+        dialling.join(30)
+        removing.join(30)
+        assert not dialling.is_alive() and not removing.is_alive()
+        assert mach.load_machines() == [] and not link._dialing
+        assert len(streams) + len(errors) == 1, "the handshake ended one way or the other"
+    finally:
+        for thread in (dialling, removing):
+            if thread.ident is not None:
+                thread.join(30)
+        for stream in streams:
+            stream.close()
 
 
 _FAKE_SSH = '''#!__PYTHON__
@@ -2824,9 +3040,9 @@ def test_slow_ssh_login_leaves_the_handshake_its_whole_budget(
     back off although the machine is enrolled and answers.
     """
     daemon = start_remote_daemon(tmp_path / "home", password="pw")
-    _install_fake_ssh(tmp_path, monkeypatch, daemon.home)
     slow = mach.Machine("slow", ssh="ksen@slow.example.org")
     try:
+        _install_fake_ssh(tmp_path, monkeypatch, daemon.home)
         mach.save_machines([slow])
         monkeypatch.setenv("FAKE_SSH_SLOW", "1.5")
         link = mach.link_for(slow)
@@ -2859,8 +3075,12 @@ def test_an_ssh_machine_is_dialled_past_the_proxy(
     here accepts into its backlog and never answers.
     """
     daemon = start_remote_daemon(tmp_path / "home", password="pw")
-    _install_fake_ssh(tmp_path, monkeypatch, daemon.home)
-    proxy = socket.create_server(("127.0.0.1", 0))
+    try:
+        _install_fake_ssh(tmp_path, monkeypatch, daemon.home)
+        proxy = socket.create_server(("127.0.0.1", 0))
+    except BaseException:
+        daemon.stop()
+        raise
     proxy.settimeout(0)
     monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{proxy.getsockname()[1]}")
     for name in ("no_proxy", "NO_PROXY"):
@@ -2887,14 +3107,17 @@ def test_failed_ssh_re_registration_keeps_the_link_and_its_streams(
     refuses the enrolment.  The stream still answers, the link and the
     registry entry are the ones of before, with their pin.
     """
-    daemon = start_remote_daemon(tmp_path / "home", password="pw")
-    _install_fake_ssh(tmp_path, monkeypatch, daemon.home)
-    login = "ksen@box.example.org"
-    try:
+    with ExitStack() as cleanup:
+        daemon = start_remote_daemon(tmp_path / "home", password="pw")
+        cleanup.callback(daemon.stop)
+        cleanup.callback(mach.close_links)
+        _install_fake_ssh(tmp_path, monkeypatch, daemon.home)
+        login = "ksen@box.example.org"
         machine = mach.add_and_introduce("box", login).machine
         pin = machine.cert_file().read_bytes()
         link = mach.link_for(machine)
         stream = link.open_connection()
+        cleanup.callback(stream.close)
         assert _pong(stream)
 
         refusing = tmp_path / "refusing"
@@ -2912,10 +3135,6 @@ def test_failed_ssh_re_registration_keeps_the_link_and_its_streams(
         assert machine.cert_file().read_bytes() == pin
         pins = mach.machine_home() / mach.MACHINE_CERTS_DIR
         assert not list(pins.glob(".box*"))  # no staged pin left
-        stream.close()
-    finally:
-        mach.close_links()
-        daemon.stop()
 
 
 @fake_ssh_only
@@ -2927,17 +3146,21 @@ def test_two_daemons_behind_one_login_are_two_machines(
     The dial of the second daemon leaves a stream of the first alone,
     and so does the removal of the second machine.
     """
-    one = start_remote_daemon(tmp_path / "one", password="pw")
-    two = start_remote_daemon(tmp_path / "two", password="pw")
-    _install_fake_ssh(tmp_path, monkeypatch, one.home)
-    login = "ksen@pair.example.org"
-    try:
+    with ExitStack() as cleanup:
+        one = start_remote_daemon(tmp_path / "one", password="pw")
+        cleanup.callback(one.stop)
+        two = start_remote_daemon(tmp_path / "two", password="pw")
+        cleanup.callback(two.stop)
+        cleanup.callback(mach.close_links)
+        _install_fake_ssh(tmp_path, monkeypatch, one.home)
+        login = "ksen@pair.example.org"
         first = mach.add_and_introduce("one", login).machine
         monkeypatch.setenv("FAKE_SSH_HOME", str(two.home))
         second = mach.add_and_introduce("two", login).machine
         assert (first.url, second.url) == (one.url, two.url) and first.key != second.key
         assert mach.load_machines() == [first, second]
         stream = mach.link_for(first).open_connection()
+        cleanup.callback(stream.close)
         assert _pong(stream)
         assert mach.machine_status(second) == "reachable"
         assert _pong(stream), "the second daemon's dial closed the first's stream"
@@ -2945,118 +3168,3 @@ def test_two_daemons_behind_one_login_are_two_machines(
         assert mach.load_machines() == [first]
         assert _pong(stream), "removing the second machine closed the first's stream"
         assert mach.machine_status(first) == "reachable"
-        stream.close()
-    finally:
-        mach.close_links()
-        one.stop()
-        two.stop()
-
-
-def _box_and_other(remote: RemoteDaemon) -> tuple[mach.Machine, mach.Machine]:
-    """Register the daemon *remote* as ``box`` before a machine nothing dials, ``other``."""
-    box = mach.add_and_introduce("box", remote.url, "secret-1").machine
-    other = mach.Machine("other", "wss://192.0.2.9:8787", key=UNUSED_KEY)
-    mach.save_machines([box, other])
-    return box, other
-
-
-def test_rename_moves_what_is_filed_under_the_name_of_a_machine(remote: RemoteDaemon) -> None:
-    """A renamed machine is the same registration under its new name.
-
-    Its place in the registry and its pinned certificate move with
-    the name, and the host name its daemon gave is known under the
-    new one; the link cached for the old name is retired and the new
-    name dials the daemon.
-    """
-    box, other = _box_and_other(remote)
-    assert _titles(mach.fetch_history(box, "alpha", "", 50)) == ["remote alpha"]
-    mach.note_host(box, "lab-host")
-    link, pin = mach.link_for(box), box.cert_file().read_bytes()
-
-    renamed = mach.rename_machine("box", "lab")
-
-    assert renamed == replace(box, name="lab")
-    assert mach.load_machines() == [renamed, other], "the entry keeps its place"
-    assert renamed.cert_file().read_bytes() == pin and not box.cert_file().exists()
-    assert mach.machine_on_host("lab-host", mach.load_machines()) == renamed
-    assert link._retired and mach.find_machine("box") is None
-    assert _titles(mach.fetch_history(renamed, "beta", "", 50)) == ["remote beta"]
-    assert mach.rename_machine("lab", "lab") == renamed, "its own name is no change"
-
-
-def test_rename_refuses_a_name_it_cannot_give_and_changes_nothing(remote: RemoteDaemon) -> None:
-    """A name that is not one, another machine's, or this machine's is refused."""
-    box, other = _box_and_other(remote)
-    pin = box.cert_file().read_bytes()
-    for name, new_name, why in (
-        ("box", "no spaces", "Invalid machine name"),
-        ("box", "", "Invalid machine name"),
-        ("box", "other", "already registered"),
-        ("box", mach.local_machine_name(), "this machine"),
-        ("ghost", "lab", "No machine named 'ghost'"),
-    ):
-        with pytest.raises(mach.MachineError, match=why):
-            mach.rename_machine(name, new_name)
-    assert mach.load_machines() == [box, other]
-    assert box.cert_file().read_bytes() == pin
-
-
-def test_rename_of_a_machine_without_a_pin_leaves_none_under_the_new_name() -> None:
-    """The system's trust store verifies it as before: an old file of the new name goes."""
-    plain = mach.Machine("plain", "wss://192.0.2.9:8787", key=UNUSED_KEY)
-    mach.save_machines([plain])
-    stale = replace(plain, name="lab").cert_file()
-    stale.parent.mkdir(parents=True, exist_ok=True)
-    stale.write_text("the pin of a machine that was called lab long ago")
-    renamed = mach.rename_machine("plain", "lab")
-    assert mach.load_machines() == [renamed] and not renamed.cert_file().exists()
-
-
-def test_rename_keeps_a_pin_that_both_names_file_as_one(remote: RemoteDaemon) -> None:
-    """Where ``box.pem`` and ``Box.pem`` are one file, the rename does not delete it.
-
-    That is so on a file system that ignores case (macOS and Windows
-    by default); on one that does not, a hard link makes the two names
-    one file.  There the link also survives a rename that deletes the
-    old name, so the test covers the arm without telling the two apart.
-    """
-    box = mach.add_and_introduce("box", remote.url, "secret-1").machine
-    pin = box.cert_file().read_bytes()
-    other_case = replace(box, name="Box").cert_file()
-    if not other_case.exists():
-        os.link(box.cert_file(), other_case)
-    renamed = mach.rename_machine("box", "Box")
-    assert renamed.cert_file().read_bytes() == pin
-    assert mach.machine_status(renamed) == "reachable"
-
-
-def test_rename_that_cannot_write_the_registry_changes_nothing(remote: RemoteDaemon) -> None:
-    """The write fails (the hosts file it starts with is a directory): no name, no pin moves.
-
-    Neither for a machine with a pin nor for one without, and the new
-    name keeps what it had: nothing (``den``), or the file a machine
-    that was called so long ago left there (``lab``).  An error after
-    the registry was written (the registry names the machine then,
-    and its new pin stays) takes a failing ``close_links``: it is not
-    reachable without a test double.
-    """
-    box, other = _box_and_other(remote)
-    pin = box.cert_file().read_bytes()
-    left = replace(box, name="lab").cert_file()
-    left.write_text("the pin of a machine that was called lab long ago")
-    hosts = require_test_home() / mach.HOSTS_FILE
-    saved = hosts.read_bytes()
-    hosts.unlink()
-    hosts.mkdir()
-    try:
-        for name in ("box", "other"):
-            for new_name in ("lab", "den"):
-                with pytest.raises(OSError):
-                    mach.rename_machine(name, new_name)
-                assert left.read_text() == "the pin of a machine that was called lab long ago"
-                assert not replace(box, name="den").cert_file().exists()
-    finally:
-        hosts.rmdir()
-        hosts.write_bytes(saved)
-    assert mach.load_machines() == [box, other]
-    assert box.cert_file().read_bytes() == pin

@@ -34,6 +34,7 @@ from kiss.agents.sorcar.git_worktree import GitWorktree
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import seed_worktree
+from kiss.tests.server.conftest import clear_agent_states
 
 
 class _BlockingMergeAgent(ChatSorcarAgent):
@@ -58,7 +59,10 @@ class _BlockingMergeAgent(ChatSorcarAgent):
         with self._calls_lock:
             self.merge_calls += 1
         self.merge_entered.set()
-        self.merge_release.wait(timeout=30)
+        # A failsafe beyond the caller's whole wait budget (60 s): the
+        # held merge never ends on its own before the second click.
+        if not self.merge_release.wait(timeout=120):
+            return "merge gate expired before its release"
         self._wts = {}
         return "Successfully merged worktree branch."
 
@@ -68,20 +72,13 @@ class TestDoubleMergeClick(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt5-dblmerge-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(clear_agent_states)
         self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
 
-        def capture(event: dict[str, Any]) -> None:
-            with self._events_lock:
-                self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _click(self, name: str, tab_id: str, results: dict[str, dict[str, Any]]) -> None:
+        """Press Merge on *tab_id*; the result is kept under *name*."""
+        results[name] = self.server._handle_worktree_action("merge", tab_id)
 
     def _register_tab_state(
         self, tab_id: str, agent: ChatSorcarAgent,
@@ -103,30 +100,23 @@ class TestDoubleMergeClick(unittest.TestCase):
         self._register_tab_state(tab_id, agent)
 
         results: dict[str, dict[str, Any]] = {}
-
-        def first_click() -> None:
-            results["first"] = self.server._handle_worktree_action(
-                "merge", tab_id,
-            )
-
-        t1 = threading.Thread(target=first_click, daemon=True)
+        t1 = threading.Thread(target=self._click, args=("first", tab_id, results), daemon=True)
+        t2 = threading.Thread(target=self._click, args=("second", tab_id, results), daemon=True)
         t1.start()
-        assert agent.merge_entered.wait(timeout=30), (
-            "first merge never started"
-        )
-
-        def second_click() -> None:
-            results["second"] = self.server._handle_worktree_action(
-                "merge", tab_id,
-            )
-
-        t2 = threading.Thread(target=second_click, daemon=True)
-        t2.start()
-        t2.join(timeout=5)
-        was_queued = t2.is_alive()
-        agent.merge_release.set()
-        t1.join(timeout=30)
-        t2.join(timeout=30)
+        try:
+            assert agent.merge_entered.wait(timeout=30), "first merge never started"
+            # A refusal returns at once; a click that queues behind the
+            # held merge is still waiting when this generous join ends.
+            t2.start()
+            t2.join(timeout=30)
+            was_queued = t2.is_alive()
+        finally:
+            agent.merge_release.set()
+            for click in (t1, t2):
+                if click.ident is not None:
+                    click.join(timeout=30)
+        assert not t1.is_alive() and not t2.is_alive(), "a merge click never returned"
+        assert results["first"]["success"] is True, results["first"]
 
         assert not was_queued, (
             "BUG: the second merge click passed _check_worktree_busy "
@@ -137,7 +127,6 @@ class TestDoubleMergeClick(unittest.TestCase):
             f"BUG: wt.merge() ran {agent.merge_calls} times — the second "
             "click re-merged the already-merged worktree"
         )
-        assert results["first"]["success"] is True
         assert results["second"]["success"] is False, (
             f"second click reported {results['second']!r} instead of a "
             "busy refusal"

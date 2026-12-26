@@ -57,11 +57,14 @@ class MachineStream:
             both the same frames, and the one that loses it relays none.
     """
 
-    def __init__(self, machine: Machine, owner: Any, name: str) -> None:
+    def __init__(self, machine: Machine, owner: Any, name: str, views: bool = False) -> None:
         """Connect to *machine* and start relaying its frames on the thread *name*.
 
         A subclass calls this last: the relay thread reads the
-        subclass's attributes as soon as it starts.
+        subclass's attributes as soon as it starts.  *views* says that
+        the stream shows no chat tab: the machine then sends it none of
+        a chat tab's frames
+        (:meth:`~kiss.agents.sorcar.machines.MachineLink.open_connection`).
 
         Raises:
             MachineError: When the machine is unreachable or refuses
@@ -76,7 +79,7 @@ class MachineStream:
         self._closed = False
         self._host = StreamHost(self.send)
         link = link_for(machine)
-        self._ws: ClientConnection = link.open_connection()
+        self._ws: ClientConnection = link.open_connection(bundle=True, views=views, slices=True)
         self.machine = link.machine
         self._thread = threading.Thread(target=self._relay, name=name, daemon=True)
         try:
@@ -139,24 +142,31 @@ class MachineStream:
         reported lost because a frame's delivery raised must not keep
         its socket (and the machine's resources for it) open.
         """
-        # A big frame of the machine's (a replayed transcript) comes as
-        # parts (``local_endpoint.frame_parts``), joined here; this
-        # daemon's send to its own clients splits it again.
+        # A big frame of the machine's comes as parts
+        # (``local_endpoint.frame_parts``) and a replayed transcript as
+        # slices (``local_endpoint.Transcript``), joined here, the
+        # events of the slices as text only
+        # (``local_endpoint.EventTexts``: no relay reads them); this
+        # daemon's send to its own clients cuts the frame again.  The
+        # frames of a burst come as one bundle
+        # (``local_endpoint.bundle_frame``), each relayed as the frame
+        # it is.
         joiner = local_endpoint.FrameJoiner()
         try:
             for raw in self._ws:
-                text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
-                try:
-                    whole = joiner.feed(json.loads(text), text)
-                except ValueError:
-                    continue
-                if (
-                    whole is not None
-                    and isinstance(whole[0], dict)
-                    and not self._host.handle(whole[0])
-                ):
-                    self.registered.wait()
-                    self._relay_frame(whole[0], whole[1])
+                for one in local_endpoint.bundle_frames(raw):
+                    text = one if isinstance(one, str) else one.decode("utf-8", errors="replace")
+                    try:
+                        whole = joiner.feed(json.loads(text), text)
+                    except ValueError:
+                        continue
+                    if (
+                        whole is not None
+                        and isinstance(whole[0], dict)
+                        and not self._host.handle(whole[0])
+                    ):
+                        self.registered.wait()
+                        self._relay_frame(whole[0], whole[1])
         except (ConnectionClosed, OSError) as exc:
             if not self._closed:
                 logger.warning(

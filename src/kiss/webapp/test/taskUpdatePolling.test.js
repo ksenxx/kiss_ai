@@ -36,6 +36,10 @@
 //   task is replayed into it, before the daemon answers; never the
 //   update of another task, of an earlier run, or one the daemon has
 //   said is gone;
+// * the daemon's `tasks_updated` (it sends one when a task update
+//   has ended) makes the open line ask for the update at once, not at
+//   its next poll up to 5 s later; a folded line and an idle tab ask
+//   nothing;
 // * the page tells the daemon, in a getTaskUpdate that carries
 //   `visible`, that the chat of a running task is on its screen (at
 //   once for a run it joins, a minute in for a task that starts, and
@@ -63,10 +67,10 @@ const {
   stubRaf,
   fakeIntervals,
   fakeMatchMedia,
-  click,
+  setPageVisibility,
 } = require('./simplify2_harness.js');
+const {POLL_MS, polls, clickTaskInfo} = require('./remote_drawer_helpers');
 
-const POLL_MS = 5000;
 // How often the page says again what is on its screen (TASK_SEEN_MS).
 const SEEN_MS = 60000;
 
@@ -131,22 +135,6 @@ function said(page) {
   return fresh;
 }
 
-/** The polls of the progress on screen: every other getTaskUpdate. */
-function polls(page) {
-  return page.posted.filter(
-    m => m.type === 'getTaskUpdate' && m.visible === undefined,
-  );
-}
-
-/** The page is hidden, or seen again (*state*), as the browser says it. */
-function setPageVisibility(win, state) {
-  Object.defineProperty(win.document, 'visibilityState', {
-    configurable: true,
-    get: () => state,
-  });
-  win.document.dispatchEvent(new win.Event('visibilitychange'));
-}
-
 /**
  * A task starts in the tab *tabId* as the daemon announces it: the
  * running status (which names the run's start *startTs*, where one
@@ -159,13 +147,6 @@ function startTask(win, tabId, startTs) {
   send(win, status);
   send(win, {type: 'setTaskText', text: 'do it', tabId});
   send(win, {type: 'clear', chat_id: 'chat-' + tabId, tabId});
-}
-
-/** Open the Task Info line of the task on screen, or fold it: a click. */
-function clickTaskInfo(win) {
-  const hdr = win.document.querySelector('#output > #task-info > .tc-h');
-  assert.ok(hdr, 'the Task Info line stands in the chat');
-  click(win, hdr);
 }
 
 /**
@@ -648,6 +629,38 @@ function testKeptUpdateShowsAtOnce() {
   console.log('  ok - the last update of a running task shows at once');
 }
 
+function testEndedUpdateIsAskedForAtOnce() {
+  const page = desktopPage();
+  const win = page.win;
+  const root = win._testApi.getActiveTabId();
+  // The folded line of a running task keeps no poll: news of the
+  // daemon's tasks asks for no update.
+  startTask(win, root, 1000);
+  send(win, {type: 'tasks_updated'});
+  assert.strictEqual(polls(page).length, 0, 'a folded line asks nothing');
+  // The open line shows "updating" while the daemon's run is on its
+  // way.  The daemon says when the run has ended: the page asks for
+  // the answer then, with the signature it holds, and shows it.
+  openTaskInfo(page);
+  report(page, root, 't-1', 'First report');
+  const before = polls(page).length;
+  send(win, {type: 'tasks_updated'});
+  assert.strictEqual(polls(page).length, before + 1, 'asked at once');
+  const asked = polls(page)[before];
+  assert.strictEqual(asked.tabId, root);
+  assert.strictEqual(asked.knownSig, 'sig First report');
+  assert.strictEqual(asked.refresh, false, 'the daemon is not made to run again');
+  report(page, root, 't-1', 'Second report');
+  assert.strictEqual(shown(page), 'Second report');
+  // The task has ended: its line stands open, and nothing is asked.
+  send(win, {type: 'status', running: false, tabId: root});
+  const after = polls(page).length;
+  send(win, {type: 'tasks_updated'});
+  assert.strictEqual(polls(page).length, after, 'an idle tab asks nothing');
+  win.close();
+  console.log('  ok - an ended update is asked for at once');
+}
+
 function testPageTellsTheDaemonWhatIsOnScreen() {
   const page = desktopPage();
   const win = page.win;
@@ -712,13 +725,23 @@ function testPageTellsTheDaemonWhatIsOnScreen() {
   page.tickSeen();
   assert.deepStrictEqual(said(page), [[a, true, false]]);
   assert.strictEqual(wordMsgs(page).pop().machine, 'gpu-box');
+  // Task news on a hidden page fetches nothing for the panels either
+  // (that code reads `document.hidden`, the code above
+  // `visibilityState`: the two agree).
+  const recommendations = () =>
+    page.posted.filter(m => m.type === 'getRecommendations').length;
   setPageVisibility(win, 'hidden');
   assert.deepStrictEqual(said(page), [[a, false, false]]);
   assert.strictEqual(wordMsgs(page).pop().machine, 'gpu-box');
   assert.strictEqual(page.seenTimers().length, 0, 'a hidden page is quiet');
+  const asked = recommendations();
+  send(win, {type: 'tasks_updated'});
+  assert.strictEqual(recommendations(), asked, 'a hidden page asks nothing');
   setPageVisibility(win, 'visible');
   assert.deepStrictEqual(said(page), [[a, true, false]]);
   assert.strictEqual(wordMsgs(page).pop().machine, 'gpu-box');
+  send(win, {type: 'tasks_updated'});
+  assert.strictEqual(recommendations(), asked + 1, 'seen again, it asks');
 
   // Nothing is said of a task that is over.
   send(win, {type: 'status', running: false, tabId: a});
@@ -835,6 +858,7 @@ function main() {
   testSwitchToIdleTabFiresNoPoll();
   testRemoteBoundTabPollsItsMachine();
   testKeptUpdateShowsAtOnce();
+  testEndedUpdateIsAskedForAtOnce();
   testPageTellsTheDaemonWhatIsOnScreen();
   testOnlyASwitchToARunningTaskRefreshes();
   console.log('taskUpdatePolling: all passed.');

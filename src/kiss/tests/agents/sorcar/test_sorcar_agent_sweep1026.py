@@ -21,7 +21,6 @@
 from __future__ import annotations
 
 import socket
-import subprocess
 import tempfile
 import threading
 from collections.abc import Iterator
@@ -34,6 +33,7 @@ from kiss.agents.sorcar.exec_bridge import ExecBridge, bridge_alive, bridge_exec
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent, auto_commit_changes
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.kiss_error import KISSError
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 
 
 def _serve_raw(payload: bytes, conn: socket.socket) -> None:
@@ -122,24 +122,13 @@ class _Hooks:
         self.stages.append(stage)
 
 
-def _git_repo(path: Path) -> Path:
-    path.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t.com"], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "T"], check=True)
-    (path / "README.md").write_text("# t\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "initial"], check=True)
-    return path
-
-
 def _stop_during_message(*_args: object) -> str:
     raise KeyboardInterrupt
 
 
 def test_stop_during_commit_message_sends_the_terminal_failed_notification() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        repo = _git_repo(Path(tmp) / "repo")
+        repo = make_repo(Path(tmp) / "repo")
         (repo / "f.txt").write_text("hi\n")
         hooks = _Hooks()
         with pytest.raises(KeyboardInterrupt):
@@ -147,10 +136,7 @@ def test_stop_during_commit_message_sends_the_terminal_failed_notification() -> 
                 repo, user_prompt="add f", message_fn=_stop_during_message, notify_fn=hooks,
             )
         assert hooks.stages == ["generating", "failed"]
-        log = subprocess.run(
-            ["git", "-C", str(repo), "log", "--oneline"], capture_output=True, text=True,
-            check=True,
-        ).stdout
+        log = git(repo, "log", "--oneline")
         assert log.count("\n") == 1  # only "initial"; the Stop made no commit
 
 

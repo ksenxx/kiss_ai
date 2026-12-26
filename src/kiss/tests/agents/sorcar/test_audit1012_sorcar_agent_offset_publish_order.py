@@ -32,6 +32,7 @@ on real threads; no code under test is replaced.
 from __future__ import annotations
 
 import threading
+import time
 
 from kiss.agents.sorcar.relentless_agent import _OFFSET_PUBLISH_LOCK
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent, _attribute_sub_usage
@@ -74,25 +75,25 @@ def test_session_rebase_never_regresses_a_concurrent_fold() -> None:
     seen = [0.0]
     regressions: list[float] = []
     folders = [
-        threading.Thread(target=_fold_until, args=(agent, stop, seen, regressions))
+        threading.Thread(
+            target=_fold_until, args=(agent, stop, seen, regressions), daemon=True
+        )
         for _ in range(4)
     ]
-    for thread in folders:
-        thread.start()
-    # The session-start rebase, as perform_task does it, as fast as it can.
-    deadline = threading.Event()
-    timer = threading.Timer(2.0, deadline.set)
-    timer.start()
     try:
-        while not deadline.is_set():
+        for thread in folders:
+            thread.start()
+        # The session-start rebase, as perform_task does it, as fast as it can.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
             agent._set_printer_offsets()
             _check_monotone(agent, seen, regressions)
     finally:
         stop.set()
-        timer.cancel()
-        for thread in folders:
+        started = [thread for thread in folders if thread.ident is not None]
+        for thread in started:  # an unstarted thread cannot be joined
             thread.join(timeout=10)
-    assert not any(thread.is_alive() for thread in folders)
+    assert not any(thread.is_alive() for thread in started)
     assert regressions == []
     # The last publish, whichever writer made it, equals the ledger.
     budget, tokens, steps = agent.usage_snapshot()

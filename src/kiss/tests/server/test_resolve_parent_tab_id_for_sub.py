@@ -24,10 +24,6 @@ from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
 
 
-def _clear_states() -> None:
-    agent_state.agent_states.clear()
-
-
 def _register(
     task_id: str,
     tab_id: str,
@@ -45,14 +41,9 @@ def _register(
     return st
 
 
+@pytest.mark.usefixtures("clean_registry")
 class TestResolveParentTabIdForSub:
     """Each tier of the lookup must work in isolation."""
-
-    def setup_method(self) -> None:
-        _clear_states()
-
-    def teardown_method(self) -> None:
-        _clear_states()
 
     def test_task_id_match_via_registry_key(self) -> None:
         """Tier 1: the parent state registered under the lookup id."""

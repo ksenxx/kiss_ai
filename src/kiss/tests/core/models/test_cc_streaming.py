@@ -13,11 +13,30 @@ Reproduces and verifies fixes for:
 """
 
 import json
-import os
-import subprocess
+from pathlib import Path
 from typing import Any
 
+import pytest
+
+from kiss.core.kiss_error import KISSError
 from kiss.core.models.claude_code_model import ClaudeCodeModel
+
+
+def _text_events(*deltas: str) -> list[dict[str, Any]]:
+    """The stream-json events of one text block streaming *deltas*, without a result."""
+    return [
+        {"type": "content_block_start", "content_block": {"type": "text"}},
+        *(
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": d}}
+            for d in deltas
+        ),
+        {"type": "content_block_stop"},
+    ]
+
+
+def _write_events(events_file: Path, events: list[dict[str, Any]]) -> None:
+    """Make the :func:`fake_claude` stand-in print *events* on its next turn."""
+    events_file.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
 
 
 class TestAlwaysStreaming:
@@ -37,12 +56,15 @@ class TestAlwaysStreaming:
         idx = args.index("--thinking-display")
         assert args[idx + 1] == "summarized"
 
-    def test_generate_without_callback_uses_streaming(self) -> None:
-        """generate() should use streaming even when token_callback is None."""
+    def test_generate_without_callback_uses_streaming(self, fake_claude: Path) -> None:
+        """generate() reads the streamed deltas even when token_callback is None."""
+        result = {"type": "result", "result": "stale", "usage": {}}
+        _write_events(fake_claude, [*_text_events("Hel", "lo"), result])
         m = ClaudeCodeModel("cc/haiku")
         m.initialize("test")
         assert m.token_callback is None
-        assert not hasattr(m, "_generate_blocking")
+        content, _ = m.generate()
+        assert content == "Hello"
 
 
 class TestMultipleAssistantMessages:
@@ -456,7 +478,9 @@ class TestThinkingInToolMode:
     thoughts panel is empty.
     """
 
-    def test_thinking_tokens_reach_printer_during_tool_generation(self) -> None:
+    def test_thinking_tokens_reach_printer_during_tool_generation(
+        self, fake_claude: Path
+    ) -> None:
         """Thinking tokens must reach the original callback, not just the buffer."""
         text_tokens: list[str] = []
         thinking_tokens: list[str] = []
@@ -482,7 +506,7 @@ class TestThinkingInToolMode:
         )
         m.initialize("test")
 
-        events = [
+        events: list[dict[str, Any]] = [
             {"type": "content_block_start", "content_block": {"type": "thinking"}},
             {"type": "content_block_delta", "delta": {
                 "type": "thinking_delta", "thinking": "Let me think..."}},
@@ -494,62 +518,8 @@ class TestThinkingInToolMode:
             {"type": "result", "result": "The answer is 42", "usage": {}},
         ]
 
-        stream_data = "\n".join(json.dumps(e) for e in events) + "\n"
-
-        original_popen = subprocess.Popen
-
-        class FakePopen:
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                self.returncode = 0
-                # No OS process backs this fake; pid 0 never names one, so
-                # _CLIProcess.close() on Windows gets ProcessLookupError from
-                # kill_process_group instead of taskkill-ing a stranger.
-                self.pid = 0
-                self.stdin = open(os.devnull, "wb")
-                self.stdout = _FakeStdout(stream_data)
-                self.stderr = _FakeStdout("")
-                self._terminated = False
-
-            def wait(self, timeout: float | None = None) -> int:
-                return 0
-
-            def poll(self) -> int | None:
-                return 0 if self._terminated else None
-
-            def terminate(self) -> None:
-                self._terminated = True
-
-            def kill(self) -> None:
-                self._terminated = True
-
-        class _FakeStdout:
-            def __init__(self, data: str) -> None:
-                self._lines = data.splitlines(keepends=True)
-                self._pos = 0
-
-            def __iter__(self) -> "_FakeStdout":
-                return self
-
-            def __next__(self) -> str:
-                if self._pos >= len(self._lines):
-                    raise StopIteration
-                line = self._lines[self._pos]
-                self._pos += 1
-                return line
-
-            def read(self) -> str:
-                return "".join(self._lines[self._pos:])
-
-            def close(self) -> None:
-                pass
-
-        subprocess.Popen = FakePopen  # type: ignore[assignment,misc]
-        try:
-            function_calls, content, _ = m.generate_and_process_with_tools(
-                {"dummy_tool": lambda: "ok"}
-            )
-        finally:
-            subprocess.Popen = original_popen  # type: ignore[assignment,misc]
+        _write_events(fake_claude, events)
+        m.generate_and_process_with_tools({"dummy_tool": lambda: "ok"})
 
         assert thinking_events == [True, False], (
             f"Expected [True, False], got {thinking_events}"
@@ -559,31 +529,22 @@ class TestThinkingInToolMode:
         )
         assert "42" in "".join(text_tokens)
 
-    def test_thinking_callback_restored_after_tool_generation(self) -> None:
-        """thinking_callback must be restored even if generate() raises."""
+    def test_thinking_callback_restored_after_tool_generation(self, fake_claude: Path) -> None:
+        """Both callbacks are the caller's again after a tool turn that raised."""
+        tokens: list[str] = []
         thinking_events: list[bool] = []
         m = ClaudeCodeModel(
             "cc/haiku",
-            token_callback=lambda t: None,
+            token_callback=tokens.append,
             thinking_callback=thinking_events.append,
         )
         m.initialize("test")
-        original_thinking_cb = m.thinking_callback
+        saved = (m.token_callback, m.thinking_callback)
+        # A stream cut off before its terminal result fails the turn.
+        _write_events(fake_claude, _text_events("partial"))
 
-        original_popen = subprocess.Popen
+        with pytest.raises(KISSError, match="without a result event"):
+            m.generate_and_process_with_tools({"dummy_tool": lambda: "ok"})
 
-        class FailPopen:
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                raise OSError("fake failure")
-
-        subprocess.Popen = FailPopen  # type: ignore[assignment,misc]
-        try:
-            try:
-                m.generate_and_process_with_tools({"dummy_tool": lambda: "ok"})
-            except Exception:
-                pass
-        finally:
-            subprocess.Popen = original_popen  # type: ignore[assignment,misc]
-
-        assert m.token_callback is not None
-        assert m.thinking_callback == original_thinking_cb
+        assert m.token_callback is saved[0]
+        assert m.thinking_callback is saved[1]

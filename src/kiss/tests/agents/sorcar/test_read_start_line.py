@@ -22,26 +22,29 @@ All tests use real files on disk — no mocks.
 
 from __future__ import annotations
 
-import os
-import shutil
-import tempfile
-import tracemalloc
+import json
+import subprocess
+import sys
 from pathlib import Path
-
-import pytest
 
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.config import DEFAULT_CONFIG
+from kiss.tests.conftest import source_pinned_env
 
-
-@pytest.fixture
-def temp_dir():
-    d = Path(tempfile.mkdtemp()).resolve()
-    cwd = Path.cwd()
-    os.chdir(d)
-    yield d
-    os.chdir(cwd)
-    shutil.rmtree(d, ignore_errors=True)
+# Prints ``[[shown, peak bytes], ...]`` for the ``[[path, start_line, max_lines], ...]`` of
+# argv[1]: each window is Read once unmeasured (the first call's lazy imports), then again.
+_MEASURE_READS = """
+import json, sys, tracemalloc
+from kiss.agents.sorcar.useful_tools import UsefulTools
+tools, out = UsefulTools(), []
+for path, start, count in json.loads(sys.argv[1]):
+    tools.Read(path, max_lines=count, start_line=start)
+    tracemalloc.start()
+    shown = tools.Read(path, max_lines=count, start_line=start, force=True)
+    out.append([shown, tracemalloc.get_traced_memory()[1]])
+    tracemalloc.stop()
+print(json.dumps(out))
+"""
 
 
 def _make_numbered(p: Path, n: int) -> None:
@@ -49,17 +52,17 @@ def _make_numbered(p: Path, n: int) -> None:
     p.write_text("".join(f"line-{i}\n" for i in range(1, n + 1)))
 
 
-def test_start_line_default_is_one(temp_dir: Path) -> None:
+def test_start_line_default_is_one(tmp_path: Path) -> None:
     """Omitting ``start_line`` is equivalent to ``start_line=1``."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     _make_numbered(p, 5)
 
     assert UsefulTools().Read(str(p)) == UsefulTools().Read(str(p), start_line=1)
 
 
-def test_start_line_skips_prefix(temp_dir: Path) -> None:
+def test_start_line_skips_prefix(tmp_path: Path) -> None:
     """``start_line=3`` returns the file starting at the third line."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     _make_numbered(p, 5)
 
     out = UsefulTools().Read(str(p), start_line=3)
@@ -67,9 +70,9 @@ def test_start_line_skips_prefix(temp_dir: Path) -> None:
     assert out == "line-3\nline-4\nline-5\n"
 
 
-def test_start_line_with_max_lines_window(temp_dir: Path) -> None:
+def test_start_line_with_max_lines_window(tmp_path: Path) -> None:
     """``start_line`` + ``max_lines`` return an interior window with a footer."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     _make_numbered(p, 10)
 
     out = UsefulTools().Read(str(p), start_line=4, max_lines=3)
@@ -79,9 +82,9 @@ def test_start_line_with_max_lines_window(temp_dir: Path) -> None:
     assert "line-7" not in out
 
 
-def test_start_line_at_last_line(temp_dir: Path) -> None:
+def test_start_line_at_last_line(tmp_path: Path) -> None:
     """``start_line`` equal to the line count returns just that line."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     _make_numbered(p, 5)
 
     out = UsefulTools().Read(str(p), start_line=5)
@@ -89,9 +92,9 @@ def test_start_line_at_last_line(temp_dir: Path) -> None:
     assert out == "line-5\n"
 
 
-def test_start_line_past_eof_returns_sentinel(temp_dir: Path) -> None:
+def test_start_line_past_eof_returns_sentinel(tmp_path: Path) -> None:
     """A ``start_line`` past EOF returns an explicit error sentinel."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     _make_numbered(p, 3)
 
     out = UsefulTools().Read(str(p), start_line=10)
@@ -101,9 +104,9 @@ def test_start_line_past_eof_returns_sentinel(temp_dir: Path) -> None:
     assert "line-1" not in out
 
 
-def test_start_line_zero_is_rejected(temp_dir: Path) -> None:
+def test_start_line_zero_is_rejected(tmp_path: Path) -> None:
     """``start_line=0`` is an error (1-indexed contract)."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     _make_numbered(p, 3)
 
     out = UsefulTools().Read(str(p), start_line=0)
@@ -112,9 +115,9 @@ def test_start_line_zero_is_rejected(temp_dir: Path) -> None:
     assert "start_line" in out
 
 
-def test_start_line_negative_is_rejected(temp_dir: Path) -> None:
+def test_start_line_negative_is_rejected(tmp_path: Path) -> None:
     """Negative ``start_line`` is rejected (no Python-style backward indexing)."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     _make_numbered(p, 3)
 
     out = UsefulTools().Read(str(p), start_line=-2)
@@ -123,17 +126,17 @@ def test_start_line_negative_is_rejected(temp_dir: Path) -> None:
     assert "start_line" in out
 
 
-def test_start_line_empty_file_still_sentinel(temp_dir: Path) -> None:
+def test_start_line_empty_file_still_sentinel(tmp_path: Path) -> None:
     """Empty file behaviour is unchanged regardless of ``start_line``."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     p.write_text("")
 
     assert UsefulTools().Read(str(p), start_line=5) == "(file is empty)"
 
 
-def test_start_line_does_not_double_truncate_footer(temp_dir: Path) -> None:
+def test_start_line_does_not_double_truncate_footer(tmp_path: Path) -> None:
     """The footer counts only lines after the returned window, not the prefix."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     _make_numbered(p, 100)
 
     out = UsefulTools().Read(str(p), start_line=50, max_lines=10)
@@ -144,13 +147,13 @@ def test_start_line_does_not_double_truncate_footer(temp_dir: Path) -> None:
     assert "[truncated: 41 more lines;" in out
 
 
-def test_start_line_counts_the_lines_grep_and_sed_count(temp_dir: Path) -> None:
+def test_start_line_counts_the_lines_grep_and_sed_count(tmp_path: Path) -> None:
     """Only ``\\n`` ends a line: ``start_line`` is the number ``grep -n`` and an Edit report give.
 
     ``str.splitlines`` also split at a form feed (a page break in a
     source file) and at U+2028, which moved every later line a number down.
     """
-    p = temp_dir / "f.py"
+    p = tmp_path / "f.py"
     p.write_text("a = 1\x0cb = 2\nc = '\u2028'\nd = 4\n", encoding="utf-8")
     tools = UsefulTools()
 
@@ -165,7 +168,7 @@ def test_start_line_counts_the_lines_grep_and_sed_count(temp_dir: Path) -> None:
     assert "past EOF (file has 3 lines)" in tools.Read(str(p), start_line=4)
 
 
-def test_a_window_of_a_big_file_costs_the_window_not_the_file(temp_dir: Path) -> None:
+def test_a_window_of_a_big_file_costs_the_window_not_the_file(tmp_path: Path) -> None:
     """Read keeps what it returns, not the file: its memory follows the window asked for.
 
     S16/F4: the file was read whole and split into a list of all its
@@ -181,10 +184,10 @@ def test_a_window_of_a_big_file_costs_the_window_not_the_file(temp_dir: Path) ->
     lines, budget = 1 << 18, DEFAULT_CONFIG.tool_output_default_chars
     line = "x" * 15 + "\n"
     fit = budget // len(line)
-    many, one, ends = (temp_dir / name for name in ("many.log", "one.json", "ends.txt"))
+    many, one, ends = (tmp_path / name for name in ("many.log", "one.json", "ends.txt"))
     many.write_bytes(line.replace("\n", "\r\n").encode() * lines)
     one.write_bytes(b"x" * (4 << 20))
-    long, defs = temp_dir / "long.log", temp_dir / "defs.py"
+    long, defs = tmp_path / "long.log", tmp_path / "defs.py"
     long.write_bytes(b"y" * (4 << 20) + b"\n" * 2001)
     defs.write_bytes(b"def big(): " + b"x" * (4 << 20) + b"\n" + b"def e(): pass\n" * 2001)
     outline = (
@@ -199,31 +202,38 @@ def test_a_window_of_a_big_file_costs_the_window_not_the_file(temp_dir: Path) ->
     ends.write_bytes(f"{a}\r\n{b}\rc\n\r".encode())
     more = "\n[truncated: {} more lines; Read(file_path, start_line={}, max_lines=N) continues]"
     clipped = f"\n[line clipped to {budget} chars; grep or cut for the rest]\n"
-    tools = UsefulTools()
-    for path, start, count, expected in (
+    cases = [
         (many, 1, 1, line + more.format(lines - 1, 2)),
         (many, lines - 1, 2, line * 2),
         (many, 1, 2000, line * fit + more.format(lines - fit, fit + 1)),
         (one, 1, 2000, "x" * budget + clipped),
         (long, 1, 2000, "y" * budget + clipped + more.format(2000, 2)),
         (defs, 1, 2000, outline),
+    ]
+    # Measured in a child interpreter of its own: no other thread's allocations are charged
+    # to Read and no tracer of this process (PYTHONTRACEMALLOC) is reset or stopped.
+    env = source_pinned_env()
+    env.pop("PYTHONTRACEMALLOC", None)
+    argument = json.dumps([[str(path), start, count] for path, start, count, _ in cases])
+    child = subprocess.run(
+        [sys.executable, "-c", _MEASURE_READS, argument],
+        capture_output=True, text=True, timeout=300, env=env, check=False,
+    )
+    assert child.returncode == 0, child.stderr[-2000:]
+    for (path, start, count, expected), (shown, peak) in zip(
+        cases, json.loads(child.stdout), strict=True
     ):
-        tracemalloc.start()
-        try:
-            shown = tools.Read(str(path), max_lines=count, start_line=start)
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
         assert shown == expected, (path.name, start, count, shown[:200])
         assert peak < 1 << 20, f"Read({path.name}, {start}, {count}) allocated {peak} bytes"
+    tools = UsefulTools()
     assert tools.Read(str(ends), max_lines=5) == f"{a}\n{b}\rc\n\r"
     ends.write_bytes(f"{a}\r".encode())
     assert tools.Read(str(ends), max_lines=5) == f"{a}\r"
 
 
-def test_start_line_preserves_trailing_newline_handling(temp_dir: Path) -> None:
+def test_start_line_preserves_trailing_newline_handling(tmp_path: Path) -> None:
     """A windowed read into a file without trailing newline keeps the last line."""
-    p = temp_dir / "f.txt"
+    p = tmp_path / "f.txt"
     p.write_text("a\nb\nc")
 
     out = UsefulTools().Read(str(p), start_line=2)

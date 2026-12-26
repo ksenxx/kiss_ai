@@ -19,6 +19,7 @@ thread back with the task binding it had before.
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -89,6 +90,8 @@ def test_agent_without_a_task_row_keeps_the_thread_keyed_offsets() -> None:
     printer._thread_local.task_id = "plain"
     _attribute_sub_usage(agent, 0.25, 10, 1)
     assert printer._budget_offsets == {"plain": pytest.approx(0.25)}
+    assert printer._tokens_offsets == {"plain": 10}
+    assert printer._steps_offsets == {"plain": 1}
 
 
 def test_chat_agent_run_restores_the_threads_previous_task_binding(tmp_path: Any) -> None:
@@ -124,23 +127,39 @@ def test_concurrent_attributions_leave_the_offsets_at_the_ledger_totals() -> Non
     at once and require the final offsets to equal the final ledger.
     """
     parent, printer, _seen = _parent_with_printer()
-    workers = 200
-    start = threading.Barrier(workers)
+    workers, rounds = 16, 25
+    # Bounded: a worker that failed to start breaks the barrier instead of stranding the rest.
+    start = threading.Barrier(workers, timeout=30)
+
+    errors: list[BaseException] = []
 
     def attribute() -> None:
-        start.wait()
-        _attribute_sub_usage(parent, 0.01, 7, 1)
+        try:
+            start.wait()
+            for _ in range(rounds):
+                _attribute_sub_usage(parent, 0.01, 7, 1)
+        except BaseException as error:  # surfaced by the test, not lost on this thread
+            errors.append(error)
 
-    threads = [threading.Thread(target=attribute) for _ in range(workers)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
-    assert not any(thread.is_alive() for thread in threads)
+    threads = [threading.Thread(target=attribute, daemon=True) for _ in range(workers)]
+    started: list[threading.Thread] = []
+    try:
+        for thread in threads:
+            thread.start()
+            started.append(thread)
+    finally:
+        if len(started) < workers:
+            start.abort()  # a launch failed: release the started workers at once
+        deadline = time.monotonic() + 60
+        for thread in started:
+            thread.join(max(0.0, deadline - time.monotonic()))
+    assert not any(thread.is_alive() for thread in started)
+    assert errors == []
 
+    calls = workers * rounds
     budget, tokens, steps = _agent_usage(parent)
-    assert budget == pytest.approx(workers * 0.01)
-    assert (tokens, steps) == (workers * 7, workers)
+    assert budget == pytest.approx(calls * 0.01)
+    assert (tokens, steps) == (calls * 7, calls)
     assert printer._budget_offsets[_PARENT_TASK] == pytest.approx(budget)
     assert printer._tokens_offsets[_PARENT_TASK] == tokens
     assert printer._steps_offsets[_PARENT_TASK] == steps

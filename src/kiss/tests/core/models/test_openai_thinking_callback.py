@@ -16,13 +16,13 @@ Uses a real ThreadingHTTPServer that returns SSE chunks with
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+from kiss.tests.core.models.openai_sse_harness import serve_loopback
 
 
 def _sse_chunks_with_reasoning() -> list[str]:
@@ -179,11 +179,8 @@ class _ReasoningHandler(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="module")
 def reasoning_server() -> Generator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _ReasoningHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}/v1"
-    server.shutdown()
+    with serve_loopback(_ReasoningHandler) as base_url:
+        yield base_url
 
 
 class TestOpenAIThinkingCallback:

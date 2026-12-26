@@ -17,33 +17,43 @@ import contextlib
 import hashlib
 import hmac
 import json
+import os
 import select
+import signal
 import socket
 import sys
+import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import pytest
 import requests
 
 import kiss.agents.third_party_agents.dingtalk.dingtalk_sea as dingtalk_mod
+from kiss.agents.third_party_agents import _kiss_web_launcher
 from kiss.agents.third_party_agents._account_inbox import account_inbox
-from kiss.agents.third_party_agents._channel_agent_utils import config_lock_path
+from kiss.agents.third_party_agents._channel_agent_utils import ChannelRunner, config_lock_path
 from kiss.agents.third_party_agents.dingtalk.dingtalk_sea import (
     DingTalkAgent,
     DingTalkChannelBackend,
+    _make_backend,
 )
 from kiss.tests.agents.third_party_agents.conftest import connect_on_ephemeral_port
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     HoldAt,
+    asking_for_config_lock,
     tools_by_name,
     traced_worker,
 )
 from kiss.tests.agents.third_party_agents.recording_http import (
+    JsonWebhookHandler,
     JsonWebhookServer,
     half_closed_post_status,
     raw_post_status,
+    recording_server,
     serve_json_webhook,
 )
 
@@ -88,7 +98,17 @@ def _webhook_url(receiver: JsonWebhookServer) -> str:
     return receiver.base_url + "/robot/send?access_token=testtoken"
 
 
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
+class _StoppedInFirstSend(JsonWebhookHandler):
+    """Stops the process as Ctrl-C does, a real SIGINT, while the robot's first send is open."""
+
+    def record(self) -> dict[str, Any]:
+        """Record the request, then interrupt its sender if it is the first one."""
+        entry = super().record()
+        marks = vars(self.server)
+        if not marks.get("interrupted"):
+            marks["interrupted"] = True
+            os.kill(os.getpid(), signal.SIGINT)
+        return entry
 
 
 def test_check_auth_unauthenticated_message() -> None:
@@ -361,6 +381,38 @@ def test_callback_acknowledged_after_the_last_poll_reaches_the_next_backend() ->
         assert _post_callback(port, payload, {}) == 503 and not inbox.exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the tick is stopped with SIGINT")
+def test_tick_stopped_in_its_reply_leaves_its_batch_to_the_next_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Callbacks answered 200 outlive a tick that is stopped: the next tick answers the rest.
+
+    The poll took its batch out of the inbox and held it in memory
+    alone, so a tick stopped at its first message lost the others.  No
+    daemon runs, so each task ends with the product's own connection
+    error, which is the reply.
+    """
+    if threading.current_thread() is not threading.main_thread():  # pragma: no cover
+        pytest.skip("a SIGINT interrupts the main thread only")
+    monkeypatch.setattr(_kiss_web_launcher, "_ENDPOINT_FILE_OVERRIDE", str(tmp_path / "none"))
+    state_path = tmp_path / "state.json"
+    with recording_server(_StoppedInFirstSend, JsonWebhookServer) as robot:
+        with _connected_backend({"webhook_url": _webhook_url(robot)}) as (_, port):
+            for text in ("first", "second"):
+                payload = {"senderId": "u1", "conversationId": "c1", "text": {"content": text}}
+                assert _post_callback(port, payload, {}) == 200
+        with pytest.raises(KeyboardInterrupt):  # the backend is the one a gateway polls with
+            ChannelRunner(_make_backend(), "c1", "DingTalk", state_path=state_path).run_once()
+        stopped = json.loads(state_path.read_text())
+        assert [m["text"] for m in stopped["pending_envelopes"]] == ["second"]
+        runner = ChannelRunner(_make_backend(), "c1", "DingTalk", state_path=state_path)
+        assert runner.run_once() == 1
+        # The reply of "first" that was stopped, that reply again, and the reply of "second".
+        assert len(robot.requests) == 3
+        settled = json.loads(state_path.read_text())
+        assert settled["ledger"] == [] and settled["pending_envelopes"] == []
+
+
 def test_listener_keeps_nothing_for_a_configuration_that_replaced_its_own() -> None:
     """A callback is kept only for the sign-in its listener was started with.
 
@@ -406,12 +458,13 @@ def test_callback_read_across_a_reconnect_is_kept_for_the_listener_that_accepted
             tools_by_name(DingTalkAgent())["authenticate_dingtalk"]("https://y?access_token=2")
             connect_on_ephemeral_port(dingtalk_mod._config, backend, "_webhook_server")
             peer.sendall(message[-1:])
-            assert peer.recv(1024).split()[1] == b"503"
+            with peer.makefile("rb") as response:
+                assert response.readline(65537).split()[1] == b"503"
         assert backend.poll_messages("", "0")[0] == []
 
 
 def test_poll_of_a_replaced_sign_in_leaves_the_inbox_of_the_new_one() -> None:
-    """A backend whose sign-in was replaced takes nothing and drops nothing.
+    """A backend whose sign-in was replaced takes nothing and drops nothing: its tick ends.
 
     Only the keeping of a callback looked at the sign-in: the poll of a tick
     that had connected before the replacement discarded the new sign-in's
@@ -426,9 +479,11 @@ def test_poll_of_a_replaced_sign_in_leaves_the_inbox_of_the_new_one() -> None:
             assert [_post_callback(port, payload, {}) for _ in range(2)] == [200, 200]
         finally:
             current.disconnect()
-        assert stale.poll_messages("cA", "0")[0] == []
+        with pytest.raises(FileNotFoundError):  # which ends the tick (ChannelRunner._run_tick)
+            stale.poll_messages("cA", "0")
         assert len(current.poll_messages("cB", "0", limit=1)[0]) == 1
-        assert stale.poll_messages("", "0")[0] == []
+        with pytest.raises(FileNotFoundError):
+            stale.poll_messages("", "0")
         # Another tick of the same sign-in takes what the first one left.
         assert [m["text"] for m in _next_tick_backend().poll_messages("cB", "0")[0]] == ["new"]
 
@@ -436,42 +491,55 @@ def test_poll_of_a_replaced_sign_in_leaves_the_inbox_of_the_new_one() -> None:
 def test_messages_left_by_a_stopped_sign_in_are_not_handed_to_the_next_one() -> None:
     """A kept message is taken only by the sign-in it was received for.
 
-    A sign-in saves the configuration and then removes the inbox of the one
-    it replaces.  Stopped in between, it left that inbox to the new sign-in,
-    whose first poll returned the old messages.
+    A sign-in over another webhook removes the stored configuration, then
+    its inbox, and then saves its own.  Stopped after the first step, it
+    leaves that inbox behind: the sign-in that follows removes it first.
     """
     payload = {"senderId": "u1", "conversationId": "c1", "text": {"content": "old"}}
     config = dingtalk_mod._config
     with _connected_backend({"webhook_url": "https://x?access_token=1"}) as (_, port):
         assert _post_callback(port, payload, {}) == 200
-    # What the stopped sign-in leaves: its configuration saved, the old inbox still there.
-    config.save({"webhook_url": "https://y?access_token=2", "port": "0", "sign_in": "next"})
+    config.clear()  # what the stopped sign-in leaves: the old inbox, and no configuration
     assert config.account_path("inbox.json").exists()
-    assert _next_tick_backend().poll_messages("", "0")[0] == []
+    tools_by_name(DingTalkAgent())["authenticate_dingtalk"]("https://y?access_token=2")
     assert not config.account_path("inbox.json").exists()
+    assert DingTalkChannelBackend().poll_messages("", "0")[0] == []
 
 
 def test_clear_takes_a_configuration_and_its_inbox_together() -> None:
     """A clear leaves no configuration without the message that was kept for it.
 
-    The clear is held where it asks for the lock of the inbox.  It had
+    The clear is held where it asks for the lock of the inbox.  It has
     removed the configuration by then, so a sign-in and its callback
     that came meanwhile were stored, and the clear went on to delete the
-    message kept for the new configuration.  It now takes that lock first.
+    message kept for the new configuration.  A sign-in now waits for the
+    clear to end: it asks for the sign-in lock while the clear is held,
+    stores nothing until the clear is let go, and its callback is kept.
     """
     payload = {"senderId": "u1", "conversationId": "c1", "text": {"content": "kept"}}
     config = dingtalk_mod._config
     config.save({"webhook_url": "https://x?access_token=1"})
+    tools = tools_by_name(DingTalkAgent())
     hold = HoldAt(config_lock_path.__code__, path=config.account_path("inbox.json"))
-    with traced_worker(hold) as pool:
-        clearing = pool.submit(tools_by_name(DingTalkAgent())["clear_dingtalk_auth"])
+    with ThreadPoolExecutor(max_workers=1) as other, traced_worker(hold) as pool:
+        clearing = pool.submit(tools["clear_dingtalk_auth"])
         assert hold.held.wait(10)
-        with _connected_backend({"webhook_url": "https://y?access_token=2"}) as (_, port):
-            assert _post_callback(port, payload, {}) == 200
+        with asking_for_config_lock(config.account_path("sign_in")) as asked:
+            signing = other.submit(tools["authenticate_dingtalk"], "https://y?access_token=2")
+            assert asked.wait(10)
+        assert not signing.done() and not config.path.exists()
         hold.release.set()
-        clearing.result(timeout=10)
+        assert clearing.result(timeout=10) == "DingTalk configuration cleared."
+        assert json.loads(signing.result(timeout=10))["ok"] is True
+    assert (config.load_metadata() or {}).get("webhook_url") == "https://y?access_token=2"
+    current = DingTalkChannelBackend()
+    try:
+        port = connect_on_ephemeral_port(config, current, "_webhook_server")
+        assert _post_callback(port, payload, {}) == 200
+    finally:
+        current.disconnect()
     kept = DingTalkChannelBackend().poll_messages("", "0")[0]
-    assert bool(kept) == config.path.exists()
+    assert [m["text"] for m in kept] == ["kept"]
 
 
 def _answer(peer: socket.socket) -> bytes:
@@ -514,7 +582,9 @@ def test_cut_short_or_malformed_callback_is_not_acknowledged() -> None:
 
 
 def test_connect_fails_without_config() -> None:
-    """connect() fails cleanly when no config is persisted."""
+    """connect() fails cleanly when no config is persisted, and no gateway backend is made."""
     backend = DingTalkChannelBackend()
     assert backend.connect() is False
     assert "No DingTalk config" in backend.connection_info
+    with pytest.raises(SystemExit):
+        _make_backend()

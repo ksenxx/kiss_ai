@@ -99,7 +99,11 @@ def _is_web_url(url: str) -> bool:
     """Return whether *url* is an ``http(s)`` address that names a host and, if any, a real port.
 
     A host is a name without white space: one of spaces only is no host.
+    No control character may appear anywhere: ``urlsplit`` silently drops
+    a tab or newline, which the profile would still carry.
     """
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in url):
+        return False
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""
@@ -271,6 +275,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _common_name(cert: x509.Certificate) -> str:
+    """Return the first common name of *cert*'s subject, or ``''`` when it has none."""
+    names = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    return str(names[0].value) if names else ""
+
+
 def main(argv: list[str] | None = None) -> int:
     """Build and write the profile per *argv* (default ``sys.argv[1:]``); print install steps."""
     parser = build_parser()
@@ -286,7 +296,10 @@ def main(argv: list[str] | None = None) -> int:
         icon = icon_png(args.icon, args.icon_background)
     except (OSError, ValueError) as exc:  # not an image Pillow reads, or not a colour
         parser.error(f"--icon {args.icon} on --icon-background {args.icon_background!r}: {exc}")
-    plist = profile_plist(url, args.label, icon, args.organization)
+    try:
+        plist = profile_plist(url, args.label, icon, args.organization)
+    except ValueError as exc:  # a character XML cannot carry, in --label or --organization
+        parser.error(f"--label {args.label!r} / --organization {args.organization!r}: {exc}")
     stem = re.sub(r"[^a-z0-9._-]+", "-", args.label.lower()).strip("-.") or "webclip"
     out = args.out or Path(f"{stem}.mobileconfig")
     # The profile replaces *out* in one step: written in place, two runs for the same
@@ -297,13 +310,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         cert, key, ca_cert = signer_identity(args.tls_dir or machine_home() / "tls")
         atomic_write_bytes(out, sign_profile(plist, cert, key, ca_cert), create_mode=0o666)
-        signer = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
         # The CA in the signature: the daemon may have replaced the one in the directory
         # since.  Named as ``tls_certs.ca_common_name`` names it.
-        names = ca_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-        issuer = str(names[0].value) if names else tls_certs._CA_COMMON_NAME_PREFIX
+        issuer = _common_name(ca_cert) or tls_certs._CA_COMMON_NAME_PREFIX
+        signer = _common_name(cert) or cert.subject.rfc4514_string()
         print(f"Wrote signed web clip profile for {url} to {out}")
-        print(f"Signed by {signer!s}, issued by {issuer}")
+        print(f"Signed by {signer}, issued by {issuer}")
         print("Shows as Verified on a phone that installed that CA (the webapp's /ca.crt).")
     print("Install: open the file on the iPhone, then Settings > Profile Downloaded > Install.")
     return 0

@@ -76,11 +76,35 @@ def grant_command(service: str, action: str) -> str:
         action: Action class (``"read"`` or ``"write"``).
 
     Returns:
-        The exact shell command string.
+        The exact shell command string of a single-use grant.
     """
     return (
         "uv run python -m kiss.agents.third_party_agents.muse_auth "
-        f"grant {service} {action} --scope once|session|perpetual [--ttl SECONDS]"
+        f"grant {service} {action} --scope once"
+    )
+
+
+def _valid_grant(grant: object) -> bool:
+    """Return whether *grant* is a persistent grant record Sentinel can use.
+
+    Args:
+        grant: One element of the grants file's ``grants`` list.
+
+    Returns:
+        True for a dict with string ``id``/``service``/``action``, a
+        persistent scope, and a numeric ``expires_at`` where it has one,
+        which a ``ttl`` grant must.
+    """
+    return (
+        isinstance(grant, dict)
+        and isinstance(grant.get("id"), str)
+        and isinstance(grant.get("service"), str)
+        and isinstance(grant.get("action"), str)
+        and grant.get("scope") in ("once", "perpetual", "ttl")
+        and (
+            isinstance(grant["expires_at"], (int, float)) if "expires_at" in grant
+            else grant["scope"] != "ttl"
+        )
     )
 
 
@@ -130,16 +154,26 @@ class Sentinel:
             return {}
 
     def _load_grants(self) -> list[dict[str, Any]]:
-        """Load persistent grants, tolerating absence and malformed JSON.
+        """Load persistent grants; a missing file holds none.
 
         Returns:
             List of grant dicts.
+
+        Raises:
+            ValueError: When the file cannot be read or does not hold a
+                list of valid grants, so no change overwrites approvals
+                it could not read.
         """
         try:
             data = json.loads(self._grants_path().read_text())
-            return list(data.get("grants", []))
-        except Exception:
+        except FileNotFoundError:
             return []
+        except (OSError, ValueError, RecursionError) as e:
+            raise ValueError(f"the grants file is unreadable: {e}") from e
+        grants = data.get("grants") if isinstance(data, dict) else None
+        if not isinstance(grants, list) or not all(_valid_grant(g) for g in grants):
+            raise ValueError(f"the grants file {self._grants_path()} holds no valid grants list")
+        return grants
 
     def _save_grants(self, grants: list[dict[str, Any]]) -> None:
         """Persist *grants* atomically with private permissions.
@@ -149,8 +183,8 @@ class Sentinel:
         """
         write_private_file(self._grants_path(), json.dumps({"grants": grants}, indent=2))
 
-    def allowed_hosts(self, service: str) -> tuple[str, ...]:
-        """Return the effective host allowlist for *service*.
+    def _allowed_hosts(self, service: str, policy: dict[str, Any]) -> tuple[str, ...]:
+        """Return the effective host allowlist for *service* under *policy*.
 
         Built-in hosts from :func:`builtin_hosts`, plus any
         ``extra_hosts`` configured for the service in the policy file,
@@ -159,11 +193,12 @@ class Sentinel:
 
         Args:
             service: Connector service name.
+            policy: The policy snapshot the caller decides on.
 
         Returns:
             Tuple of allowed hostnames (lowercase).
         """
-        services = self._load_policy().get("services", {})
+        services = policy.get("services", {})
         # A candidate-validation scratch name (``telegram-pending-<hex>``)
         # inherits the LIVE root service's host extensions; per-workspace
         # services keep their own isolated policy (policy_service is the
@@ -195,9 +230,22 @@ class Sentinel:
         Returns:
             True when the URL's host (or host:port origin) is allowed.
         """
+        return self._origin_allowed(service, url, self._load_policy())
+
+    def _origin_allowed(self, service: str, url: str, policy: dict[str, Any]) -> bool:
+        """Return whether *url*'s origin is on the service's allowlist under *policy*.
+
+        Args:
+            service: Connector service name.
+            url: The effective request URL.
+            policy: The policy snapshot the caller decides on.
+
+        Returns:
+            True when the URL's host (or host:port origin) is allowed.
+        """
         parsed = urlparse(url)
         host, port = url_origin(parsed.scheme, parsed.hostname, _safe_port(parsed))
-        entries = self.allowed_hosts(service)
+        entries = self._allowed_hosts(service, policy)
         return host in entries or host_port_entry(host, port) in entries
 
     def _insecure_origin(self, service: str, url: str) -> bool:
@@ -216,21 +264,29 @@ class Sentinel:
         entries = tuple(canonical_host_entry(h) for h in self._insecure_hosts_provider(service))
         return host in entries or host_port_entry(host, port) in entries
 
-    def add_grant(self, service: str, action: str, scope: str, ttl: float = 0.0) -> str:
+    def add_grant(
+        self, service: str, action: str, scope: str, ttl: float = 0.0, pinned: bool = False,
+    ) -> str:
         """Record a user approval as a strict capability.
 
         Args:
             service: Connector service name.
             action: Action class (``"read"`` or ``"write"``).
             scope: ``"once"``, ``"session"``, ``"perpetual"``, or ``"ttl"``.
-            ttl: Lifetime in seconds; required when *scope* is ``"ttl"``.
+            ttl: Lifetime in seconds; required when *scope* is ``"ttl"``,
+                and the most a ``once`` grant waits for its request when
+                positive.
+            pinned: Only a request that names the grant's ID (the
+                ``pinned_grant`` of :meth:`decide`) may use it: the approval
+                of one request the user made, which no other request of
+                the service takes.
 
         Returns:
             The new grant's ID.
 
         Raises:
-            ValueError: On an unknown scope or a ``ttl`` scope without
-                a positive ttl.
+            ValueError: On an unknown scope, a ``ttl`` scope without
+                a positive ttl, or an unreadable grants file.
         """
         if scope not in ("once", "session", "perpetual", "ttl"):
             raise ValueError(f"unknown grant scope '{scope}'")
@@ -243,8 +299,10 @@ class Sentinel:
             "scope": scope,
             "created_at": time.time(),
         }
-        if scope == "ttl":
+        if scope == "ttl" or (scope == "once" and math.isfinite(ttl) and ttl > 0):
             entry["expires_at"] = time.time() + ttl
+        if pinned:
+            entry["pinned"] = True
         with self._lock:
             if scope == "session":
                 self._session_grants.append(entry)
@@ -254,67 +312,86 @@ class Sentinel:
                 self._save_grants(grants)
         return str(entry["id"])
 
-    def revoke_grants(self, service: str, action: str = "") -> int:
-        """Remove grants for a service (optionally only one action class).
+    def revoke_grants(self, service: str, action: str = "", grant_id: str = "") -> int:
+        """Remove grants for a service (optionally only one action class, or one grant).
 
         Args:
             service: Connector service name.
             action: Action class filter; empty removes all actions.
+            grant_id: The ID :meth:`add_grant` returned; empty removes
+                every grant the other filters match.
 
         Returns:
             Number of grants removed.
+
+        Raises:
+            ValueError: When the grants file is unreadable.
         """
 
         def keeps(g: dict[str, Any]) -> bool:
-            return not (g["service"] == service and (not action or g["action"] == action))
+            return not (
+                g["service"] == service
+                and (not action or g["action"] == action)
+                and (not grant_id or g["id"] == grant_id)
+            )
 
         with self._lock:
-            persistent = self._load_grants()
-            kept = [g for g in persistent if keeps(g)]
-            removed = len(persistent) - len(kept)
-            if removed:
-                self._save_grants(kept)
+            # Session grants go first: an unreadable grants file must not
+            # keep them alive.
             before = len(self._session_grants)
             self._session_grants = [g for g in self._session_grants if keeps(g)]
-            removed += before - len(self._session_grants)
-        return removed
+            removed = before - len(self._session_grants)
+            persistent = self._load_grants()
+            kept = [g for g in persistent if keeps(g)]
+            if len(kept) < len(persistent):
+                self._save_grants(kept)
+        return removed + len(persistent) - len(kept)
 
-    def _consume_grant(self, service: str, action: str) -> dict[str, Any] | None:
+    def _consume_grant(
+        self, service: str, action: str, grant_id: str = "",
+    ) -> dict[str, Any] | None:
         """Find a live grant for (service, action), consuming ``once`` grants.
 
         Args:
             service: Connector service name.
             action: Action class.
+            grant_id: The pinned grant the request names: only that one
+                may approve it.  Empty: any grant that is not pinned.
 
         Returns:
-            The matching grant dict, or ``None``.
+            The matching grant dict, or ``None`` (also when the grants
+            file is unreadable, which is then left as it is).
         """
-        now = time.time()
 
         def matches(g: dict[str, Any]) -> bool:
             if g["service"] != service or g["action"] != action:
                 return False
-            return not (g["scope"] == "ttl" and float(g.get("expires_at", 0)) < now)
+            return g["id"] == grant_id if grant_id else not g.get("pinned")
 
         with self._lock:
             for g in self._session_grants:
                 if matches(g):
                     return g
-            grants = self._load_grants()
-            live = [g for g in grants if not (g["scope"] == "ttl" and
-                                              float(g.get("expires_at", 0)) < now)]
-            for g in live:
-                if matches(g):
-                    if g["scope"] == "once":
-                        live.remove(g)
-                    if live != grants:
-                        self._save_grants(live)
-                    return g
+            try:
+                grants = self._load_grants()
+            except ValueError:
+                return None
+            # The clock is read after the lock and the file, so a lifetime
+            # (of a ``ttl`` grant, or of a ``once`` grant that has one) that
+            # ran out while this request waited for them no longer counts.
+            now = time.time()
+            live = [g for g in grants if not ("expires_at" in g and g["expires_at"] <= now)]
+            used = next((g for g in live if matches(g)), None)
+            if used is not None and used["scope"] == "once":
+                live.remove(used)
             if live != grants:
                 self._save_grants(live)
-        return None
+        return used
 
-    def decide(self, service: str, method: str, url: str, effective_url: str = "") -> Decision:
+    def decide(
+        self, service: str, method: str, url: str, effective_url: str = "",
+        pinned_grant: tuple[str, str] = ("", ""),
+    ) -> Decision:
         """Evaluate one concrete outbound request.
 
         Args:
@@ -326,6 +403,10 @@ class Sentinel:
                 after normalization (checked for the destination host);
                 defaults to *url*.  Passing the post-normalization URL
                 closes urlparse-vs-transport parser differentials.
+            pinned_grant: The ID and action of the pinned grant the
+                request carries (see :meth:`add_grant`): an asked action
+                of that class is approved by that grant alone; one of
+                another class is decided as for a request without it.
 
         Returns:
             A :class:`Decision`; ``ask`` verdicts carry instructions
@@ -337,10 +418,12 @@ class Sentinel:
         # URL cannot masquerade a write API method as a read.
         action = request_action(service, method, effective.path)
         host = canonical_host(effective.hostname or "")
+        # One policy snapshot decides both the host and the action rule.
+        policy = self._load_policy()
         deny_reason = ""
         if parsed.username or parsed.password or effective.username or effective.password:
             deny_reason = "URLs with userinfo are not allowed at the boundary"
-        elif not self.origin_allowed(service, effective_url or url):
+        elif not self._origin_allowed(service, effective_url or url, policy):
             deny_reason = f"host '{host}' is not in the '{service}' connector's allowlist"
         elif effective.scheme != "https" and not (
             is_loopback_host(host)
@@ -358,7 +441,6 @@ class Sentinel:
             decision = Decision("deny", deny_reason)
             self._audit(service, action, method, effective_url or url, decision, grant_id="")
             return decision
-        policy = self._load_policy()
         services = policy.get("services", {})
         # Exact service rule wins; otherwise a candidate-validation
         # scratch name inherits its root service's rule (so validation
@@ -382,7 +464,10 @@ class Sentinel:
             # the user's ``telegram`` grant (the random scratch name
             # keeps the credential isolated but must not need its own,
             # un-grantable, grant).
-            used = self._consume_grant(policy_service(service), action)
+            pinned_id, pinned_action = pinned_grant
+            used = self._consume_grant(
+                policy_service(service), action, pinned_id if pinned_action == action else "",
+            )
             if used is not None:
                 grant_id = str(used["id"])
                 decision = Decision(
@@ -396,7 +481,8 @@ class Sentinel:
                 grantable = policy_service(service)
                 decision = Decision(
                     "ask",
-                    f"'{action}' on '{grantable}' requires user approval. "
+                    f"'{action}' on '{grantable}' requires user approval; a broader grant "
+                    "uses --scope session, --scope perpetual or --scope ttl --ttl SECONDS. "
                     "Ask the user to run: " + grant_command(grantable, action),
                 )
         # Audit the effective (post-normalization) URL so the record

@@ -11,11 +11,12 @@
 //
 // terminalTab.js
 //   * dispose while xterm.js is still downloading: no Terminal is
-//     built, no terminalOpen is sent, output that arrived meanwhile is
-//     dropped with the view;
-//   * a failed xterm.js download paints the load note; the next show
-//     retries, opens the shell exactly once and replays the output
-//     that queued up during the failure;
+//     built, no terminalOpen is sent, and nothing is written into the
+//     closed view;
+//   * a failed xterm.js download paints the load note (not into a tab
+//     closed meanwhile); the next show retries and opens the shell
+//     exactly once (output comes only for a shell the view asked for,
+//     so none can arrive before xterm.js has);
 //   * a view hidden again before xterm.js arrived still opens its
 //     shell but does not steal focus.
 //
@@ -96,6 +97,7 @@ async function failDownloads(page) {
 function createTerminalView(page, sent) {
   const view = page.win.TerminalTabView.create('tab-1', {
     send: msg => sent.push(JSON.parse(JSON.stringify(msg))),
+    sendLive: msg => sent.push(JSON.parse(JSON.stringify(msg))) > 0,
     workDir: '/work',
   });
   page.win.document.body.appendChild(view.el);
@@ -108,8 +110,11 @@ async function testDisposeWhileXtermLoads() {
   const view = createTerminalView(page, sent);
   view.setVisible(true);
   assert.strictEqual(page.fetches.length, 3, 'the three bundles download');
-  view.data('late output');
   view.dispose();
+  // The time of the line about the load comes with the downloads
+  // still under way: a closed tab is not told of it.
+  await sleep(350);
+  assert.strictEqual(view.el.textContent, '', 'no line about its load');
   await completeDownloads(page);
   assert.strictEqual(page.terminals.length, 0, 'no Terminal');
   assert.deepStrictEqual(sent, [], 'no shell asked for a disposed tab');
@@ -128,8 +133,12 @@ async function testFailedLoadThenRetry() {
   const sent = [];
   const view = createTerminalView(page, sent);
   view.setVisible(true);
-  view.data('queued while loading');
+  // A second tab waits for the same downloads and is closed first.
+  const closed = createTerminalView(page, sent);
+  closed.setVisible(true);
+  closed.dispose();
   await failDownloads(page);
+  assert.strictEqual(closed.el.textContent, '', 'a closed tab is left alone');
   const note = view.el.querySelector('.terminal-load-error');
   assert.ok(note, 'the failure is shown in the tab');
   assert.ok(note.textContent.includes('Failed to fetch'));
@@ -141,11 +150,18 @@ async function testFailedLoadThenRetry() {
   assert.strictEqual(page.fetches.length, 3, 'the retry downloads again');
   view.setVisible(true);
   assert.strictEqual(page.fetches.length, 3, 'one download per retry');
+  // The retry takes its time: the tab says that the terminal is
+  // loading, in place of the failed try's note, until it is there.
+  await sleep(350);
+  assert.strictEqual(
+    view.el.querySelector('.terminal-surface').textContent,
+    'Loading the terminal\u2026',
+  );
   await completeDownloads(page);
+  assert.strictEqual(view.el.querySelector('.terminal-loading'), null);
   assert.strictEqual(view.el.querySelector('.terminal-load-error'), null);
   assert.strictEqual(page.terminals.length, 1);
   const term = page.terminals[0];
-  assert.ok(term.written.startsWith('queued while loading'));
   assert.strictEqual(term.focused, 1);
   assert.deepStrictEqual(sent, [
     {type: 'terminalOpen', tab_id: 'tab-1', cols: 80, rows: 24, workDir: '/work'},

@@ -103,7 +103,9 @@ _RELATIVE_TERMS = re.compile(
     r"|serious|favou?rite|simple|sharp|unclear|clearly|(?<!to )clear(?! (?:an?|the|said)\b)|widely"
     r"|popular|(?:un)?desirable|normal(?:ly)?(?! distribution)"
     r"|(?<!most )(?<!least )recent(?:ly)?|timely|quick(?:ly)?|rapid(?:ly)?|immediately|promptly"
-    r"|about(?=\s+(?:\d|one|two|three|four|five|six|seven|eight|nine|ten|half|equal|the same)\b)"
+    r"|about(?=\s+(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven"
+    r"|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh"
+    r"|nine)ty|hundred|thousand|half|equal|the same)\b)"
     r")\b",
     re.IGNORECASE,
 )
@@ -1091,57 +1093,119 @@ def _no_second_element(problem: str, text: str, earlier: list[str]) -> bool:
     )
 
 
+def _alternatives(found: dict[int, list[str]]) -> list[str]:
+    """Return the findings of a claim whose parents (the keys) each gave the values.
+
+    Each parent of a multiple dependent claim is an alternative (37 CFR 1.75(c)): a
+    finding that only some of them give ends in ``via claim N``, one that every parent
+    gives is returned once (``any of the preceding claims`` would repeat it for each).
+    """
+    if len(found) == 1:
+        return next(iter(found.values()))
+    given = [set(words) for words in found.values()]
+    first = next(iter(found.values()))
+    shared = [words for words in first if all(words in each for each in given)]
+    common = set(shared)
+    return shared + [
+        f"{words} via claim {parent}"
+        for parent, found_words in found.items()
+        for words in found_words
+        if words not in common
+    ]
+
+
+def _union(lists: list[list[str]]) -> list[str]:
+    """Return the words of *lists* in order, each once."""
+    return list(dict.fromkeys(words for each in lists for words in each))
+
+
+_NO_PARENT = -1
+"""The one alternative of an independent claim (claim numbers are not negative)."""
+
+
+def _lineage(
+    i: int, alternatives: list[int], lineage: dict[int, frozenset[int]]
+) -> frozenset[int]:
+    """Return the positions of claim *i* (a position in the claim order) and its ancestors.
+
+    *alternatives* are the numbers of the claims it depends from and *lineage* the value
+    of each of them: every claim of every chain above it, each once.
+    """
+    return frozenset({i}).union(*(lineage.get(p, frozenset()) for p in alternatives))
+
+
+def _chains(
+    i: int, alternatives: list[int], chains: dict[int, list[frozenset[int]]]
+) -> list[frozenset[int]]:
+    """Return the chains of claim *i*: the positions of the claims on each path above it.
+
+    *alternatives* are the numbers of the claims it depends from and *chains* the value of
+    each of them.  A chain that holds another is dropped: a rule that a claim above
+    satisfies on the shorter chain is satisfied on the longer one too, so the shorter one
+    alone decides whether some chain lacks it (``any preceding claim`` stays one chain).
+    """
+    kept: list[frozenset[int]] = []
+    paths = {c | {i} for p in alternatives for c in chains.get(p, [frozenset()])}
+    for chain in sorted(sorted(paths, key=sorted), key=len):
+        if not any(shorter <= chain for shorter in kept):
+            kept.append(chain)
+    return kept
+
+
 def antecedent_findings(
     claims: list[tuple[int, int, str]], parents: dict[int, list[int]]
-) -> tuple[list[tuple[int, str]], int]:
-    """Return the antecedent gaps of *claims* and the claim the scan stopped at.
+) -> tuple[list[tuple[int, str]], int | None]:
+    """Return the antecedent gaps of *claims* and the position the scan stopped at.
 
     *claims* holds ``(number, line, text)`` in claim order and *parents* the earlier
     claims each one depends from.  A gap is ``(claim number, problem)`` with a problem
-    of :func:`antecedent_problems` or :func:`number_problems`; each parent of a multiple
-    dependent claim is a separate alternative (37 CFR 1.75(c)): a gap that only some of
-    them leave ends in ``via claim N``, one that every parent leaves is reported once
-    (``any of the preceding claims`` would repeat it for each).  The second value is 0, or
-    the number of the first claim not read because the claims and their parents' phrases
-    passed ``MAX_ANTECEDENT_WORK`` characters.
+    of :func:`antecedent_problems` or :func:`number_problems`, each parent of a multiple
+    dependent claim an alternative (:func:`_alternatives`); the words said above a claim
+    are read on each chain of its parent (:func:`_chains`) apart, and a problem stands
+    when one chain leaves it open.  The second value is ``None``, or the position in
+    *claims* of the first claim not read because the claims, their parents' phrases and
+    the characters of their parents' chains passed ``MAX_ANTECEDENT_WORK``.
     """
     known: dict[int, set[str]] = {}
-    said: dict[int, list[str]] = {}
+    chains: dict[int, list[frozenset[int]]] = {}
+    size: dict[frozenset[int], int] = {frozenset(): 0}
+    tokens: list[list[str]] = []
     gaps: list[tuple[int, str]] = []
     work = 0
-    for n, _, text in claims:
-        alternatives = parents[n] or [0]
-        # Each alternative reads the claim and copies the phrases its parent introduced.
-        work += sum(len(text) + len(known.get(p, ())) for p in alternatives)
+    for i, (n, _, text) in enumerate(claims):
+        alternatives = parents[n] or [_NO_PARENT]
+        through = {p: chains.get(p, [frozenset()]) for p in alternatives}
+        # Each chain through a parent reads the claim and the text of that chain, each
+        # parent copies the phrases it introduced, and the chains are compared pairwise.
+        count = sum(len(each) for each in through.values())
+        work += count * count + sum(len(text) + len(known.get(p, ())) for p in alternatives)
+        work += sum(size[chain] for each in through.values() for chain in each)
         if work > MAX_ANTECEDENT_WORK:
-            return gaps, n
+            return gaps, i
         results = {p: antecedent_problems(text, known.get(p, set())) for p in alternatives}
         known[n] = set.intersection(*(known_p for _, known_p in results.values()))
         here = [t.lower() for t in _TOKEN.findall(text)]
-        said[n] = said.get(alternatives[0], []) + here
-        found = {
-            parent: [
-                problem
-                for problem in problems
-                if not _recited_otherwise(problem, said.get(parent, []), here)
-                and not _no_second_element(problem, text, said.get(parent, []))
-            ]
-            + number_problems(text, said.get(parent, []))
-            for parent, (problems, _) in results.items()
-        }
-        shared = [
-            problem
-            for problem in found[alternatives[0]]
-            if all(problem in problems for problems in found.values())
-        ]
-        gaps += [(n, problem) for problem in shared]
-        gaps += [
-            (n, f"{problem} via claim {parent}")
-            for parent, problems in found.items()
-            for problem in problems
-            if problem not in shared
-        ]
-    return gaps, 0
+        tokens.append(here)
+        chains[n] = _chains(i, alternatives, chains)
+        for chain in chains[n]:
+            size[chain] = size[chain - {i}] + len(text) + 1
+        found: dict[int, list[str]] = {}
+        for p, (problems, _) in results.items():
+            saids = [[token for j in sorted(chain) for token in tokens[j]] for chain in through[p]]
+            found[p] = _union(
+                [
+                    [
+                        problem
+                        for problem in problems
+                        if not _recited_otherwise(problem, said, here)
+                        and not _no_second_element(problem, text, said)
+                    ]
+                    + number_problems(text, said)
+                    for said in saids
+                ]
+            )
+        gaps += [(n, problem) for problem in _alternatives(found)]
+    return gaps, None
 
 
 _UNINTRODUCED = re.compile(r"'(.+)' has no antecedent")
@@ -1677,25 +1741,176 @@ _NOT_A_STEP = _ING_NOUNS | frozenset(
 )
 
 
-def unrecited_steps(text: str, earlier: str) -> list[str]:
-    """Return each step that dependent claim *text* refers to and no earlier claim performs.
+_IRREGULAR_FORMS = {
+    "beginning": "began|begun",
+    "bending": "bent",
+    "binding": "bound",
+    "breaking": "broke|broken",
+    "bringing": "brought",
+    "building": "built",
+    "buying": "bought",
+    "catching": "caught",
+    "choosing": "chose|chosen",
+    "dealing": "dealt",
+    "digging": "dug",
+    "drawing": "drew|drawn",
+    "driving": "drove|driven",
+    "falling": "fell|fallen",
+    "feeding": "fed",
+    "feeling": "felt",
+    "finding": "found",
+    "flying": "flew|flown",
+    "forgetting": "forgot|forgotten",
+    "freezing": "froze|frozen",
+    "getting": "got|gotten",
+    "giving": "gave|given",
+    "growing": "grew|grown",
+    "hanging": "hung",
+    "hearing": "heard",
+    "hiding": "hid|hidden",
+    "holding": "held",
+    "keeping": "kept",
+    "knowing": "knew|known",
+    "laying": "laid",
+    "leading": "led",
+    "leaving": "left",
+    "lending": "lent",
+    "lighting": "lit",
+    "losing": "lost",
+    "making": "made",
+    "meaning": "meant",
+    "paying": "paid",
+    "riding": "rode|ridden",
+    "rising": "rose|risen",
+    "running": "ran",
+    "seeing": "saw|seen",
+    "seeking": "sought",
+    "selling": "sold",
+    "sending": "sent",
+    "shaking": "shook|shaken",
+    "shining": "shone",
+    "shooting": "shot",
+    "showing": "shown",
+    "shrinking": "shrank|shrunk",
+    "sinking": "sank|sunk",
+    "sitting": "sat",
+    "sleeping": "slept",
+    "speaking": "spoke|spoken",
+    "spending": "spent",
+    "spinning": "spun",
+    "standing": "stood",
+    "stealing": "stole|stolen",
+    "sticking": "stuck",
+    "striking": "struck",
+    "sweeping": "swept",
+    "swinging": "swung",
+    "taking": "took|taken",
+    "teaching": "taught",
+    "tearing": "tore|torn",
+    "telling": "told",
+    "thinking": "thought",
+    "throwing": "threw|thrown",
+    "wearing": "wore|worn",
+    "winding": "wound",
+    "writing": "wrote|written",
+}
+"""The past forms of the irregular verbs a step can be named by: ``a message is sent``
+performs the step of sending."""
+_VERB_PREFIXES = frozenset("co de dis fore mis out over pre re un under up with".split() + [""])
+"""What may stand before an irregular verb: ``resent`` performs the step of resending,
+``rebuilt`` that of rebuilding."""
+_SHORT_CLOSED = re.compile(r"[^aeiou]*[aeiou][^aeiouwxy]")
+"""A stem of one vowel closed by one consonant (``plan``, ``tap``): its verb doubles the
+consonant (``planning``), so ``planing`` and ``taping`` are of ``plane`` and ``tape``."""
 
-    *earlier* is the lower-case text of the claims that *text* depends from.  ``wherein
-    populating the table comprises ...`` narrows a step of populating: when no claim it
-    depends from uses the verb in any form, the step has no antecedent (MPEP 2173.05(e)).
+
+def _verb_forms(gerund: str) -> set[str]:
+    """Return the words that are a form of the verb of *gerund*.
+
+    ``storing``: store, stores, stored, storing; ``running``: run, runs, ran;
+    ``copying``: copy, copies, copied; ``planing``: plane, planes, planed, not plan;
+    ``resending``: resend, resent.  A shorter word of the stem (``bin`` for binding,
+    ``file`` for filling, ``storage``) is not one.
     """
+    stem = gerund[:-3]
+    forms = {stem + ending for ending in ("e", "es", "ed", "ing")}
+    if not _SHORT_CLOSED.fullmatch(stem):
+        forms |= {stem, stem + "s"}
+    if len(stem) > 3 and stem[-1] == stem[-2] and stem[-1] not in "aeiouy":
+        forms |= {stem[:-1], stem[:-1] + "s"}  # running: run, runs
+    if stem.endswith("y"):
+        forms |= {stem[:-1] + "ies", stem[:-1] + "ied"}  # copying: copies, copied
+    for verb, past in _IRREGULAR_FORMS.items():
+        prefix = gerund.removesuffix(verb)
+        if gerund.endswith(verb) and prefix in _VERB_PREFIXES:
+            forms |= {prefix + form for form in past.split("|")}
+    return forms
+
+
+def unrecited_steps(
+    text: str,
+    parents: dict[int, list[int]],
+    chain: list[tuple[int, str]],
+    alternatives: list[int],
+) -> dict[int, list[str]]:
+    """Return, for each of *alternatives*, the steps of *text* that a chain through it lacks.
+
+    *text* is a dependent claim and *alternatives* the claims it depends from; *chain*
+    holds ``(number, lower-case text)`` of every claim above it, in claim order, and
+    *parents* the claims each one depends from.  ``wherein populating the table comprises
+    ...`` narrows a step of populating: where a chain of claims it depends from uses no
+    form of the verb (:func:`_verb_forms`), the step has no antecedent (MPEP 2173.05(e)).
+    A claim performs the step when it recites the verb or every claim it depends from
+    performs it, so a claim below ``3. The method of claim 1 or 2`` lacks a step that only
+    claim 2 recites: the finding says that a chain does not recite it.
+    """
+    found: dict[int, list[str]] = {p: [] for p in alternatives}
+    reciting: dict[str, set[int]] = {}  # each word of the chain: the claims that use it
+    for number, above in chain:
+        for word in re.findall(r"\w+", above):
+            reciting.setdefault(word, set()).add(number)
+    why: dict[str, dict[int, str]] = {}
     lower = " ".join(text.split()).lower()
-    found = []
     for match in _STEP_REFERENCE.finditer(lower):
         gerund = next(group for group in match.groups() if group)
-        stem = gerund[:-3]
         if gerund in _NOT_A_STEP:
             continue
-        if not re.search(rf"\b{re.escape(stem[: max(3, len(stem) - 1)])}", earlier):
-            found.append(
-                f"'{match.group(0)}' has no antecedent: no earlier claim recites {gerund}"
-            )
+        if gerund not in why:
+            why[gerund] = _missing_step(gerund, reciting, parents, chain, alternatives)
+        for p, reason in why[gerund].items():
+            found[p].append(f"'{match.group(0)}' has no antecedent: {reason}")
     return found
+
+
+def _missing_step(
+    gerund: str,
+    reciting: dict[str, set[int]],
+    parents: dict[int, list[int]],
+    chain: list[tuple[int, str]],
+    alternatives: list[int],
+) -> dict[int, str]:
+    """Return why each of *alternatives* whose chains do not all perform *gerund* lacks it.
+
+    *reciting* maps each word of *chain* to the claims that use it (the rest as for
+    :func:`unrecited_steps`).
+    """
+    here = set().union(*(reciting.get(form, ()) for form in _verb_forms(gerund)))
+    performs: dict[int, bool] = {}  # on every chain down to the claim
+    somewhere: dict[int, bool] = {}  # on one chain at least
+    if here:
+        for number, _ in chain:
+            above_it = [p for p in parents[number] if p in performs]
+            performs[number] = number in here or (
+                bool(above_it) and all(performs[p] for p in above_it)
+            )
+            somewhere[number] = number in here or any(somewhere[p] for p in above_it)
+    return {
+        p: f"a chain of the claims above does not recite {gerund}"
+        if somewhere.get(p)
+        else f"no earlier claim recites {gerund}"
+        for p in alternatives
+        if not performs.get(p, False)
+    }
 
 
 def placeholder_acts(text: str, recited: str, kind: str) -> list[str]:
@@ -1774,13 +1989,36 @@ def _tied_to_one(words: str, text: str) -> bool:
     )
 
 
+def _undefined_on_chains(
+    text: str, defined: list[frozenset[str]], chains: list[str], lineage: str
+) -> list[str]:
+    """Return the undefined terms of claim *text* on any of the *chains* above it.
+
+    *chains* holds the lower-case text of each chain and *defined* what each chain
+    defines (:func:`undefined_terms`).  ``the same X`` stands unless it is the bare
+    idiom (:func:`same_is_idiom`) on every claim above (*lineage*) or names a group
+    (:func:`same_among_group`): one claim that introduces X makes it ask ``the same as
+    what``.
+    """
+    found = _union(
+        [undefined_terms(text, words, above) for words, above in zip(defined, chains, strict=True)]
+    )
+    if any(words.lower().startswith("'the same'") for words in found) and (
+        same_is_idiom(text, lineage) or same_among_group(text)
+    ):
+        return [words for words in found if not words.lower().startswith("'the same'")]
+    return found
+
+
 def findings(
     claims: list[tuple[int, int, str]], parents: dict[int, list[int]]
-) -> tuple[list[tuple[int, str, str]], int]:
+) -> tuple[list[tuple[int, str, str]], int | None]:
     """Return every ``(claim number, category, words)`` finding of *claims*.
 
-    The second value is what :func:`antecedent_findings` returns as its second: 0, or
-    the claim from which the antecedent scan did not read.  A term that dropped its
+    The second value is what :func:`antecedent_findings` returns as its second: ``None``,
+    or the position of the claim from which the antecedent scan did not read; that claim
+    and the claims after it get no findings.  The rules that read the claims above a
+    claim read each parent's chains apart (:func:`_alternatives`).  A term that dropped its
     ``first`` or ``second`` is an undefined term as well.  A claim of another class than
     the claim it depends from contradicts it only where the words it opens with (``The
     system of claim 1`` under a method claim) have no antecedent: where the claims above
@@ -1801,56 +2039,90 @@ def findings(
         for n, words in gaps
         if _DROPPED_ORDINAL in words and not _tied_to_one(words, openings[n])
     ]
-    defined: dict[int, frozenset[str]] = {}
+    defined: list[frozenset[str]] = []
     classes: dict[int, str] = {}
     kinds: dict[int, str] = {}
+    lowered: list[str] = []
+    lineage: dict[int, frozenset[int]] = {}
     recited: dict[int, str] = {}
-    for n, _, text in claims:
-        earlier = recited.get(parents[n][0], "") if parents[n] else ""
-        recited[n] = f"{earlier} {' '.join(text.split()).lower()}"
+    chains: dict[int, list[frozenset[int]]] = {}
+    for i, (n, _, text) in enumerate(claims[:unread]):
+        # The text of a claim's chains grows as the antecedent scan's work does.
+        lowered.append(" ".join(text.split()).lower())
+        alternatives = parents[n] or [_NO_PARENT]
+        through = {p: chains.get(p, [frozenset()]) for p in alternatives}
+        chains[n] = _chains(i, alternatives, chains)
+        lineage[n] = _lineage(i, parents[n], lineage)
+        recited[n] = " ".join(lowered[j] for j in sorted(lineage[n]))
+        # Each parent is an alternative, as in antecedent_findings.  A rule that a word
+        # above a claim sets off reads every claim of the parent's chains; a rule that a
+        # word above it settles reads each chain apart.
+        earlier = {p: recited.get(p, "") for p in alternatives}
         found += [
             (n, "contradicting limitations", words)
-            for words in excluded_but_recited(text, earlier)
-        ]
-        if parents[n]:
-            found += [(n, "antecedent basis", words) for words in unrecited_steps(text, earlier)]
-        found += [(n, "antecedent basis", words) for words in pronoun_problems(text)]
-        defined[n] = frozenset(_SYMBOL_DEFINITION.findall(text)).union(
-            spelled_out(text),
-            (word.lower() for word in _TIME_ANCHOR.findall(text)),
-            *(defined.get(p, frozenset()) for p in parents[n]),
-        )
-        found += [
-            (n, "undefined term", words)
-            for words in undefined_terms(text, defined[n], earlier)
-            if not (
-                words.lower().startswith("'the same'")
-                and (same_is_idiom(text, earlier) or same_among_group(text))
+            for words in _alternatives(
+                {p: excluded_but_recited(text, above) for p, above in earlier.items()}
             )
         ]
+        if parents[n]:
+            found += [
+                (n, "antecedent basis", words)
+                for words in _alternatives(
+                    unrecited_steps(
+                        text,
+                        parents,
+                        [(claims[j][0], lowered[j]) for j in sorted(lineage[n]) if j != i],
+                        parents[n],
+                    )
+                )
+            ]
+        found += [(n, "antecedent basis", words) for words in pronoun_problems(text)]
+        own = frozenset(_SYMBOL_DEFINITION.findall(text)).union(
+            spelled_out(text), (word.lower() for word in _TIME_ANCHOR.findall(text))
+        )
+        undefined = {
+            p: _undefined_on_chains(
+                text,
+                [own.union(*(defined[j] for j in chain)) for chain in each],
+                [" ".join(lowered[j] for j in sorted(chain)) for chain in each],
+                earlier[p],
+            )
+            for p, each in through.items()
+        }
+        found += [(n, "undefined term", words) for words in _alternatives(undefined)]
         # An acronym is reported in the claim that first uses it, not in each dependent claim.
-        defined[n] = defined[n].union(match.group(1) for match in _ACRONYM.finditer(text))
+        defined.append(own.union(match.group(1) for match in _ACRONYM.finditer(text)))
         classes[n] = claim_class(text, bool(parents[n]))
-        on_processor = bool(_ACTING_PROCESSOR.search(recited[n]))
-        programmed = bool(_PROGRAMMED.search(recited[n])) and not _IN_HARDWARE.search(recited[n])
+        # A processor or a program on one chain of the claim does not perform for another.
+        above = [" ".join(lowered[j] for j in sorted(chain)) for chain in chains[n]]
+        programmed = [
+            bool(_PROGRAMMED.search(on_chain)) and not _IN_HARDWARE.search(on_chain)
+            for on_chain in above
+        ]
+        performed = all(
+            is_programmed or _ACTING_PROCESSOR.search(on_chain)
+            for on_chain, is_programmed in zip(above, programmed, strict=True)
+        )
+        unprogrammed = [
+            on_chain
+            for on_chain, is_programmed in zip(above, programmed, strict=True)
+            if not is_programmed
+        ]
         found += [
             (n, category, words)
             for category, words in term_findings(text)
             if not (
                 category == "functional claiming"
-                and (
-                    on_processor
-                    or programmed
-                    or (classes[n] == "method" and _LINKED.search(words))
-                )
+                and (performed or (classes[n] == "method" and _LINKED.search(words)))
                 and not words.lower().startswith(("means for", "step for"))
             )
             and not (category == "relative term" and _preamble_only(words, text))
         ]
         found += [
             (n, "functional claiming", words)
-            for words in placeholder_acts(text, recited[n], classes[n])
-            if not programmed
+            for words in _union(
+                [placeholder_acts(text, on_chain, classes[n]) for on_chain in unprogrammed]
+            )
         ]
         if not parents[n]:
             found += [(n, CATEGORIES[-1], words) for words in detached_acts(text)]

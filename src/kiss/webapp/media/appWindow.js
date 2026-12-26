@@ -17,7 +17,8 @@
 // page is hidden the popup also takes back the note that it is being
 // opened (kissAppWindowOpening, which appWindow.html wrote and for
 // which the next start of the app would wait): a popup that is
-// closing will not connect.  Outside that popup (a browser tab, the
+// closing will not connect.  A popup that reloads notes it anew.
+// Outside that popup (a browser tab, the
 // Linux app window) nothing happens: the browser keeps the bounds
 // itself.  (Whether the popup is open the daemon learns from its
 // WebSocket connection, see transport.js.)
@@ -62,6 +63,10 @@
   'use strict';
 
   const KEY = 'kissAppWindowBounds';
+  // The note that a popup is being opened (appWindow.html's OPENING).
+  const OPENING = 'kissAppWindowOpening';
+  // The page reloads (see navigating()).
+  let leaving = false;
   const POSITION_API = '/api/app-window-position';
   const LOOK_MS = 250;
   // Looks without a change between two questions to the daemon (5 s).
@@ -118,10 +123,37 @@
     }
   }
 
-  /** Take back the note that this popup is being opened. */
-  function forgetOpening() {
+  /**
+   * The listener of `pageswap` and of the Navigation API's `navigate`
+   * and `navigateerror` (Chromium, the only browser kiss-app runs): a
+   * reload is the page leaving while the popup stays.  `navigate`
+   * tells of one the page makes (of a failed asset, of the offline
+   * shell) as it starts, until it is called off (a stop, a navigation
+   * that replaces it); `pageswap` of every one as the next page takes
+   * over, also of one the browser makes by itself (the user's), which
+   * raises no `navigate`.  A window that closes raises none.
+   */
+  function navigating(event) {
+    const navigation = event.activation || event;
+    leaving =
+      event.type !== 'navigateerror' && navigation.navigationType === 'reload';
+  }
+
+  /**
+   * As the page is hidden: take back the note that this popup is being
+   * opened when the window closes, for a start page that waits on it
+   * to open the next popup at once; note it anew when the page
+   * reloads, for no start page to open a second popup while the next
+   * page connects.  A window closed before the next page ran this
+   * script leaves the note to run out.
+   */
+  function hideOpening() {
     try {
-      window.localStorage.removeItem('kissAppWindowOpening');
+      if (leaving) {
+        window.localStorage.setItem(OPENING, String(Date.now()));
+      } else {
+        window.localStorage.removeItem(OPENING);
+      }
     } catch {
       // no storage: there is no note
     }
@@ -220,7 +252,10 @@
   save();
   window.addEventListener('resize', save);
   window.addEventListener('pagehide', save);
-  window.addEventListener('pagehide', forgetOpening);
+  window.addEventListener('pagehide', hideOpening);
+  window.addEventListener('pageswap', navigating);
+  window.navigation.addEventListener('navigate', navigating);
+  window.navigation.addEventListener('navigateerror', navigating);
   window.addEventListener('focus', recheck);
   document.addEventListener('visibilitychange', recheck);
   window.setInterval(look, LOOK_MS);

@@ -36,7 +36,7 @@ from typing import Any
 import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 _EXECUTEMANY_CODE = th._LockedConnection.executemany.__code__
 
@@ -44,17 +44,12 @@ _EXECUTEMANY_CODE = th._LockedConnection.executemany.__code__
 @pytest.fixture
 def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """Point the persistence module at a fresh database under *tmp_path*."""
-    home = tmp_path / ".kiss"
-    home.mkdir()
-    monkeypatch.setenv("KISS_HOME", str(home))
-    saved = (th._DB_PATH, th._KISS_DIR)
-    th._KISS_DIR = home
-    th._DB_PATH = home / "history.db"
+    saved = redirect_persistence(tmp_path)
+    monkeypatch.setenv("KISS_HOME", str(th._KISS_DIR))
     try:
         yield th._DB_PATH
     finally:
-        close_db()
-        (th._DB_PATH, th._KISS_DIR) = saved
+        restore_persistence(saved)
 
 
 def _interrupt_entering_executemany(frame: Any, event: str, arg: Any) -> None:
@@ -77,7 +72,7 @@ class _InterruptedReplayer(threading.Thread):
         self.task_id = task_id
         self.interrupted = False
         self.in_transaction: bool | None = None
-        self.result_saved = False
+        self.saved_returned = False
         self.replay_done = threading.Event()
         self.release = threading.Event()
 
@@ -93,12 +88,13 @@ class _InterruptedReplayer(threading.Thread):
         self.replay_done.set()
         # Stay alive like a real task thread (its connection stays cached
         # and registered) while the other writer is timed.
-        self.release.wait(60)
+        if not self.release.wait(60):
+            return  # the test never released it: no write into a later test's database
         # The runner's cleanup saves the stopped task's result on this
         # same connection; with a transaction left open it fails with
         # "cannot start a transaction within a transaction".
         th._save_task_result("stopped", self.task_id)
-        self.result_saved = True
+        self.saved_returned = True
 
 
 def test_stop_inside_journal_replay_leaves_no_open_transaction(db_path: Path) -> None:
@@ -110,23 +106,30 @@ def test_stop_inside_journal_replay_leaves_no_open_transaction(db_path: Path) ->
 
     replayer = _InterruptedReplayer(task_id)
     replayer.start()
-    assert replayer.replay_done.wait(30)
-    assert replayer.interrupted, "the trace function did not reach the replay's insert"
-    assert replayer.in_transaction is False, (
-        "the interrupted replay left its transaction open on the task thread"
-    )
+    try:
+        assert replayer.replay_done.wait(30)
+        assert replayer.interrupted, "the trace function did not reach the replay's insert"
+        assert replayer.in_transaction is False, (
+            "the interrupted replay left its transaction open on the task thread"
+        )
 
-    # Another writer (any thread, any process) must not wait on the
-    # task thread's leaked write lock: 30 s busy timeout, then failure.
-    started = time.monotonic()
-    assert th._set_chat_summary(chat_id, "title")
-    assert time.monotonic() - started < 5.0
-
-    # The task thread's own cleanup write succeeds on the same connection.
-    replayer.release.set()
-    replayer.join(30)
-    assert not replayer.is_alive()
-    assert replayer.result_saved
+        # Another writer (any thread, any process) must not wait on the
+        # task thread's leaked write lock: 30 s busy timeout, then failure.
+        started = time.monotonic()
+        assert th._set_chat_summary(chat_id, "title")
+        assert time.monotonic() - started < 5.0
+    finally:
+        # The task thread's own cleanup write runs on the same connection,
+        # and is over before the fixture restores the database.
+        replayer.release.set()
+        replayer.join(30)
+        assert not replayer.is_alive(), "the task thread's cleanup write did not finish"
+    assert replayer.saved_returned
+    # The save's return is no proof: it flushes first and can return before its UPDATE.
+    stored = th._get_db().execute(
+        "SELECT result FROM task_history WHERE id = ?", (task_id,),
+    ).fetchone()
+    assert stored is not None and stored[0] == "stopped", stored
 
     # The kept snapshot was replayed by the first flush after the stop
     # (the result save's), exactly once, and nothing of it is left behind.

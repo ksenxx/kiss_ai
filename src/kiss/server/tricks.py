@@ -41,10 +41,15 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import TypedDict
 
+from kiss.core import guest, user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import kiss_home
 from kiss.core.file_lock import exclusive_file_lock
-from kiss.core.utils import atomic_write_text, seed_file_atomically
+from kiss.core.utils import (
+    atomic_write_text,
+    read_text_waiting_for_writer,
+    seed_file_atomically,
+)
 
 _SENTENCE_BOUNDARY = re.compile(r"[.!?]\s+")
 
@@ -136,14 +141,22 @@ def _ensure_my_injection() -> Path | None:
     the file) never observes an empty or partially written file, and
     an existing file always wins.
 
+    A guest's file is in the guest's store, and is seeded only while
+    that store is held open (:func:`kiss.core.guest.store_open`): the
+    ``ready`` of a page reads the promptlets without a hold, also for
+    a guest whose files are sealed or wait for their user key, and
+    would make a folder with the default file beside the sealed store.
+
     Returns:
         The path when the file exists or was just created; ``None``
         when the brand home (``$KISS_HOME``) is not writable (read-only FS, missing
-        ``HOME``) so callers can skip silently.
+        ``HOME``, a guest's store that is closed) so callers can skip silently.
     """
     user_path = kiss_home() / "MY_INJECTION.md"
+    ctx = user_context.current()
     try:
-        seed_file_atomically(user_path, DEFAULT_MY_INJECTION)
+        with guest.store_open(None if ctx is None else ctx.store):
+            seed_file_atomically(user_path, DEFAULT_MY_INJECTION)
     except OSError:
         return None
     return user_path
@@ -243,7 +256,8 @@ def _read_my_injection(verb: str, held: ExitStack | None = None) -> tuple[Path, 
             exclusive_file_lock(user_path.with_suffix(".lock"), timeout=_LOCK_TIMEOUT_S)
         )
     try:
-        return user_path, user_path.read_text(encoding="utf-8")
+        # A pipe the user put there is refused unopened: it would never return.
+        return user_path, read_text_waiting_for_writer(user_path, regular_only=True)
     except OSError:
         raise _TrickError(f"Could not read ~/{HOME_DIR}/MY_INJECTION.md") from None
     except UnicodeDecodeError:

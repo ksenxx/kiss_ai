@@ -15,31 +15,37 @@ tool-call registration; no mocks.
 
 from __future__ import annotations
 
+import functools
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar.mcp_oauth import MCPLoginSession, make_mcp_auth_tools
-from kiss.agents.sorcar.mcp_servers import MCPServerConfig, save_mcp_server
-from kiss.core.tool_interrupt import (
-    ToolCallInterrupted,
-    end_tool_call,
-    interrupt_tool_call,
-    new_tool_call,
-    register_tool_call,
-    unregister_tool_call,
+from kiss.agents.sorcar.mcp_servers import MCPServerConfig, add_mcp_server
+from kiss.tests.agents.sorcar.test_audit1012_sorcar_tools_mcp_call_stop import (
+    run_interrupted,
+    waits_in,
 )
+
+# The ``ready`` of the Stop tests: the calling thread is inside the session's sliced wait.
+_IN_SESSION_WAIT = functools.partial(waits_in, MCPLoginSession.wait.__code__)
 
 
 @pytest.fixture
 def pending_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[MCPLoginSession]:
-    """A session whose sign-in never finishes, published as the active one."""
+    """A session whose sign-in never finishes, published as the active one.
+
+    The server is saved for an empty project under *tmp_path*
+    (:func:`_project`): a project file of the checkout, loaded last, could
+    name another ``slow`` and make finish refuse before it waits.
+    """
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "home"))
     cfg = MCPServerConfig(name="slow", transport="http", url="http://127.0.0.1:9/mcp")
-    save_mcp_server(cfg, "user", ".")  # as connect_mcp_server does: finish answers for it only
+    # As connect_mcp_server does: finish answers for it only.
+    add_mcp_server(cfg, _project(tmp_path))
     session = MCPLoginSession(cfg)
     previous = MCPLoginSession._active
     MCPLoginSession._active = session
@@ -47,31 +53,11 @@ def pending_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
     MCPLoginSession._active = previous
 
 
-def _run_interrupted(fn: Callable[[], object], tool_name: str) -> tuple[dict[str, object], float]:
-    """Run *fn* as a registered tool call, Stop it after 0.3 s, time the exit."""
-    outcome: dict[str, object] = {}
-
-    def run() -> None:
-        token = new_tool_call(tool_name)
-        register_tool_call(token)
-        try:
-            try:
-                outcome["result"] = fn()
-                end_tool_call(token)
-            except ToolCallInterrupted:
-                outcome["interrupted"] = True
-        finally:
-            unregister_tool_call(token)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    time.sleep(0.3)
-    assert thread.ident is not None
-    started = time.monotonic()
-    assert interrupt_tool_call(thread.ident, tool_name)
-    thread.join(timeout=10)
-    assert not thread.is_alive(), "the wait ignored the Stop"
-    return outcome, time.monotonic() - started
+def _project(tmp_path: Path) -> str:
+    """The test's own empty project directory."""
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    return str(project)
 
 
 def test_wait_times_out_and_returns_true_once_finished(pending_session: MCPLoginSession) -> None:
@@ -84,9 +70,17 @@ def test_wait_times_out_and_returns_true_once_finished(pending_session: MCPLogin
     assert time.monotonic() - started < 2.0
 
 
-def test_finish_tool_stops_within_a_slice(pending_session: MCPLoginSession) -> None:
-    finish = make_mcp_auth_tools(".")[1]
-    outcome, elapsed = _run_interrupted(lambda: finish("slow"), "finish_mcp_server_connect")
+def test_finish_tool_stops_within_a_slice(
+    pending_session: MCPLoginSession, tmp_path: Path,
+) -> None:
+    """The Stop ends the wait through its cooperative check, not the watchdog's injection."""
+    finish = make_mcp_auth_tools(_project(tmp_path))[1]
+    outcome, elapsed = run_interrupted(
+        "finish_mcp_server_connect",
+        functools.partial(finish, "slow"),
+        _IN_SESSION_WAIT,
+        pending_session._finished.set,
+    )
     assert outcome == {"interrupted": True}
     assert elapsed < 2.0, elapsed
 
@@ -96,8 +90,11 @@ def test_replacing_a_stuck_session_stops_within_a_slice(
 ) -> None:
     """``start`` waits for the session it replaces through the sliced wait."""
     cfg = MCPServerConfig(name="next", transport="http", url="http://127.0.0.1:9/mcp")
-    outcome, elapsed = _run_interrupted(
-        lambda: MCPLoginSession.start(cfg, wait_seconds=1.0), "connect_mcp_server",
+    outcome, elapsed = run_interrupted(
+        "connect_mcp_server",
+        functools.partial(MCPLoginSession.start, cfg, wait_seconds=1.0),
+        _IN_SESSION_WAIT,
+        pending_session._finished.set,
     )
     assert outcome == {"interrupted": True}
     assert elapsed < 2.0, elapsed

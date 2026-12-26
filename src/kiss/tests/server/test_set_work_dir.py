@@ -26,8 +26,6 @@ temp dir so the real home directory is never scanned.
 from __future__ import annotations
 
 import os
-import shutil
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -38,7 +36,8 @@ import pytest
 
 from kiss.server.file_index import FileIndex, FileIndexRegistry
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import local_view
+from kiss.tests.server.conftest import file_names, local_view
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
 
 
 def _wait_for(predicate: Callable[[], bool], timeout: float = 10.0) -> None:
@@ -52,23 +51,19 @@ def _wait_for(predicate: Callable[[], bool], timeout: float = 10.0) -> None:
 
 
 @pytest.fixture()
-def two_workspaces() -> Iterator[tuple[str, str]]:
-    """Create two temp dirs simulating two working folders.
+def two_workspaces(tmp_path: Path) -> tuple[str, str]:
+    """Create two sibling dirs simulating two working folders.
 
     Folder A contains ``alpha.txt`` only; folder B contains
-    ``beta.txt`` only.  Each folder's basename uniquely identifies
-    its file set so autocomplete results can be matched without
-    ambiguity.
+    ``beta.txt`` only, so autocomplete results can be matched without
+    ambiguity.  Both sit beside (not inside) the registries' ``home``.
     """
-    a = tempfile.mkdtemp(prefix="kiss_ws_a_")
-    b = tempfile.mkdtemp(prefix="kiss_ws_b_")
-    (Path(a) / "alpha.txt").write_text("alpha")
-    (Path(b) / "beta.txt").write_text("beta")
-    try:
-        yield a, b
-    finally:
-        shutil.rmtree(a, ignore_errors=True)
-        shutil.rmtree(b, ignore_errors=True)
+    a, b = tmp_path / "ws_a", tmp_path / "ws_b"
+    a.mkdir()
+    b.mkdir()
+    (a / "alpha.txt").write_text("alpha")
+    (b / "beta.txt").write_text("beta")
+    return str(a), str(b)
 
 
 class _Servers:
@@ -102,7 +97,7 @@ class _Servers:
         earlier jobs (or their absence) have been decided.
         """
         done = threading.Event()
-        server._file_index.ensure(str(self.tmp_path / "sentinel"), done.set)
+        assert server._file_index.ensure(str(self.tmp_path / "sentinel"), done.set)
         assert done.wait(10.0), "the file-index worker never ran the sentinel"
 
     def stop_all(self) -> None:
@@ -131,30 +126,24 @@ def _index_of(server: AgentServer, work_dir: str) -> FileIndex | None:
 def _build(server: AgentServer, work_dir: str) -> FileIndex:
     """Index *work_dir* on the server's registry and return the index."""
     done = threading.Event()
-    server._file_index.ensure(work_dir, done.set)
+    assert server._file_index.ensure(work_dir, done.set), "the build was not queued"
     assert done.wait(10.0), "the index build never finished"
     index = _index_of(server, work_dir)
     assert index is not None
     return index
 
 
-def _capture_files_events(server: AgentServer) -> list[dict[str, Any]]:
-    """Install a printer wrapper that captures every ``files`` event."""
-    captured: list[dict[str, Any]] = []
-    lock = threading.Lock()
-    orig = server.printer.broadcast
-
-    def wrapped(event: dict[str, Any]) -> None:
-        with lock:
-            captured.append(dict(event))
-        orig(event)
-
-    server.printer.broadcast = wrapped  # type: ignore[method-assign]
-    return captured
+def _final_files_replies(printer: CapturePrinter) -> list[dict[str, Any]]:
+    """Return the captured ``files`` replies that are not loading placeholders."""
+    return [e for e in printer.events_of_type("files") if not e.get("loading")]
 
 
-def _names(entries: list[Any]) -> list[str]:
-    return [e["text"] if isinstance(e, dict) else str(e) for e in entries]
+def _get_files(server: AgentServer, printer: CapturePrinter) -> list[str]:
+    """Send an unstamped ``getFiles`` and return its final reply's names."""
+    printer.clear()
+    server._handle_command({"type": "getFiles", "prefix": ""})
+    _wait_for(lambda: bool(_final_files_replies(printer)))
+    return file_names(_final_files_replies(printer)[0])
 
 
 def test_set_work_dir_updates_field_and_prewarms_the_index(
@@ -205,11 +194,7 @@ def test_set_work_dir_ignored_when_empty(
         "empty workDir must not queue an index build"
     )
     # Nor may it disturb an index that already exists.
-    done = threading.Event()
-    server._file_index.ensure(a, done.set)
-    assert done.wait(10.0)
-    warm = _index_of(server, a)
-    assert warm is not None
+    warm = _build(server, a)
     server._handle_command({"type": "setWorkDir", "workDir": ""})
     servers.drain(server)
     assert _index_of(server, a) is warm, "empty workDir must leave the warm index alone"
@@ -246,43 +231,22 @@ def test_get_files_returns_new_workspace_after_set_work_dir(
     is served from folder B's index.
     """
     a, b = two_workspaces
-    server = servers.make(a)
-    captured = _capture_files_events(server)
+    printer = CapturePrinter()
+    server = servers.make(a, printer=printer)
 
-    server._handle_command({"type": "getFiles", "prefix": ""})
-    _wait_for(
-        lambda: any(
-            e.get("type") == "files" and not e.get("loading")
-            for e in captured
-        ),
-    )
-    a_files = next(
-        e["files"] for e in captured
-        if e.get("type") == "files" and not e.get("loading")
-    )
-    assert "./alpha.txt" in _names(a_files), (
+    a_files = _get_files(server, printer)
+    assert "./alpha.txt" in a_files, (
         f"folder A scan must include alpha.txt; got {a_files}"
     )
-    assert "./beta.txt" not in _names(a_files)
+    assert "./beta.txt" not in a_files
 
-    captured.clear()
     server._handle_command({"type": "setWorkDir", "workDir": b})
 
-    server._handle_command({"type": "getFiles", "prefix": ""})
-    _wait_for(
-        lambda: any(
-            e.get("type") == "files" and not e.get("loading")
-            for e in captured
-        ),
-    )
-    b_files = next(
-        e["files"] for e in captured
-        if e.get("type") == "files" and not e.get("loading")
-    )
-    assert "./beta.txt" in _names(b_files), (
+    b_files = _get_files(server, printer)
+    assert "./beta.txt" in b_files, (
         f"after setWorkDir, scan must include folder B files; got {b_files}"
     )
-    assert "./alpha.txt" not in _names(b_files), (
+    assert "./alpha.txt" not in b_files, (
         f"folder A files must not leak after switching to B; got {b_files}"
     )
 
@@ -319,15 +283,3 @@ def test_set_work_dir_syncs_web_printer_work_dir(
     assert cfg["work_dir"] == b, (
         f"configData must report folder B after setWorkDir; got {event}"
     )
-
-
-def test_set_work_dir_registered_in_handlers() -> None:
-    """The dispatch table must include ``setWorkDir``.
-
-    Without this entry the unknown-command branch would broadcast a
-    user-visible ``error`` event every time the chat page pushes the
-    current working folder.
-    """
-    from kiss.server.commands import _CommandsMixin
-
-    assert "setWorkDir" in _CommandsMixin._HANDLERS

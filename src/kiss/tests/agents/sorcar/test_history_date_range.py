@@ -27,23 +27,12 @@ from __future__ import annotations
 
 import shutil
 import tempfile
-from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 
-
-def _redirect(tmpdir: str) -> tuple:
-    """Redirect the persistence DB to a temp dir; return saved state."""
-    saved = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return saved
-
-
-def _restore(saved: tuple) -> None:
-    th._DB_PATH, th._KISS_DIR = saved
+# The names other test modules import; the restore releases the owner marker too.
+from kiss.tests.server.conftest import redirect_persistence as _redirect
+from kiss.tests.server.conftest import restore_persistence as _restore
 
 
 def _set_timestamp(task_id: str, ts: float) -> None:
@@ -63,7 +52,6 @@ class TestHistoryDateRange:
         self.saved = _redirect(self.tmpdir)
 
     def teardown_method(self) -> None:
-        th._close_thread_db()
         _restore(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 

@@ -22,10 +22,7 @@ Result event with the merged summary and correct status flags.
 
 from __future__ import annotations
 
-import http.server
-import json
 import tempfile
-import threading
 from typing import Any
 
 import pytest
@@ -38,6 +35,8 @@ from kiss.agents.sorcar.relentless_agent import (
 )
 from kiss.core.kiss_error import KISSError
 from kiss.core.printer import Printer
+from kiss.server.json_printer import JsonPrinter
+from kiss.tests.agents.sorcar.local_model_server import StreamingHandler, serve, tool_call_body
 
 
 class RecordingPrinter(Printer):
@@ -62,63 +61,9 @@ class RecordingPrinter(Printer):
         return [(c, kw) for (t, c, kw) in self.events if t == "result"]
 
 
-def _make_tool_call_response(
-    name: str, arguments: dict[str, Any], call_id: str = "call_1"
-) -> dict[str, Any]:
-    return {
-        "id": "chatcmpl-test",
-        "object": "chat.completion",
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "id": call_id,
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": json.dumps(arguments),
-                            },
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": 10,
-            "completion_tokens": 10,
-            "total_tokens": 20,
-        },
-    }
-
-
-def _start_openai_server(responses: list[dict[str, Any]]) -> tuple[Any, int]:
-    """Start a fake OpenAI-compatible server that replays sequential responses."""
-    call_count = [0]
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            content_length = int(self.headers.get("Content-Length", 0))
-            self.rfile.read(content_length)
-            idx = min(call_count[0], len(responses) - 1)
-            call_count[0] += 1
-            body = json.dumps(responses[idx]).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            pass
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, port
+def _make_tool_call_response(name: str, arguments: dict[str, Any]) -> bytes:
+    """One scripted model turn calling *name* with *arguments* (10 + 10 tokens)."""
+    return tool_call_body(name, arguments, prompt_tokens=10, completion_tokens=10)
 
 
 def note(text: str) -> str:
@@ -131,17 +76,16 @@ def note(text: str) -> str:
     return f"noted: {text}"
 
 
-_NOTE = _make_tool_call_response("note", {"text": "working"}, call_id="call_note")
+_NOTE = _make_tool_call_response("note", {"text": "working"})
 
 
 def _run_agent(
-    responses: list[dict[str, Any]],
+    responses: list[bytes],
     *,
     max_sub_sessions: int,
     printer: Printer,
 ) -> str:
-    server, port = _start_openai_server(responses)
-    try:
+    with serve(responses, handler_base=StreamingHandler) as (url, _):
         agent = RelentlessAgent("FinalResultTest")
         with tempfile.TemporaryDirectory() as td:
             return agent.run(
@@ -154,13 +98,8 @@ def _run_agent(
                 verbose=False,
                 printer=printer,
                 tools=[note],
-                model_config={
-                    "base_url": f"http://127.0.0.1:{port}/v1",
-                    "api_key": "sk-test",
-                },
+                model_config={"base_url": url, "api_key": "sk-test"},
             )
-    finally:
-        server.shutdown()
 
 
 def _parse_result_payload(content: Any) -> dict[str, Any]:
@@ -270,13 +209,12 @@ class TestExhaustionEmitsMergedFinalResult:
         assert final_payload["success"] is False
         assert final_payload["is_continue"] is False
         summary = final_payload["summary"]
-        assert "<h3>Previous Session 1</h3>" in summary
-        assert "<h3>Previous Session 2</h3>" in summary
-        assert session1 in summary
-        assert session2 in summary
-        assert summary.index(session1) <= summary.index(session2)
+        # Each session keeps its own section, even when two summaries are equal.
+        first, second, last = summary.split("\n\n---\n\n")
+        assert first.startswith("<h3>Previous Session 1</h3>\n") and session1 in first
+        assert second.startswith("<h3>Previous Session 2</h3>\n") and session2 in second
         assert "<h3>Final Session</h3>" not in summary
-        assert summary.rstrip().endswith(banner)
+        assert last.rstrip().endswith(banner)
         assert "step_count" in kwargs
         assert "total_tokens" in kwargs
         assert "cost" in kwargs
@@ -324,45 +262,27 @@ class TestSingleSessionDoesNotEmitExtraFinalResult:
         assert inner_payload["is_continue"] is False
 
 
-class OffsetAwarePrinter(RecordingPrinter):
-    """RecordingPrinter that mimics ``JsonPrinter``'s offset semantics.
+class ResultCapturingJsonPrinter(JsonPrinter):
+    """The real browser printer, capturing the events it broadcasts.
 
-    ``perform_task`` sets ``tokens_offset`` / ``budget_offset`` /
-    ``steps_offset`` on the printer at the START of each sub-session to
-    the aggregate BEFORE that session.  When the printer renders a
-    ``type="result"`` event, it ADDS these offsets to the ``total_tokens``
-    /  ``step_count`` / ``cost`` values from ``kwargs``.  If
-    RelentlessAgent's merged emit passes CUMULATIVE totals (which already
-    include the prior sessions), the offsets would double-count them.
-
-    This printer captures the RESOLVED (offset-applied) values so tests
-    can assert no double-count.
+    ``perform_task`` publishes the aggregate BEFORE each sub-session as the
+    printer's usage offsets, and :meth:`JsonPrinter._broadcast_result` adds
+    them to every ``type="result"`` event's tokens, steps, ``cost`` and
+    exact ``cost_usd``.  If RelentlessAgent's merged emit passed CUMULATIVE
+    totals (which already include the prior sessions) the printer would
+    double-count them; the captured events carry the resolved values.
     """
 
-    tokens_offset: int = 0
-    budget_offset: float = 0.0
-    steps_offset: int = 0
+    def __init__(self) -> None:
+        super().__init__()
+        self.emitted: list[dict[str, Any]] = []
 
-    def print(self, content: Any, type: str = "text", **kwargs: Any) -> None:  # noqa: A002
-        if type == "result":
-            resolved = dict(kwargs)
-            resolved["total_tokens"] = (
-                int(kwargs.get("total_tokens", 0)) + self.tokens_offset
-            )
-            resolved["step_count"] = (
-                int(kwargs.get("step_count", 0)) + self.steps_offset
-            )
-            cost_str = str(kwargs.get("cost", "$0.0000"))
-            if cost_str.startswith("$"):
-                try:
-                    resolved["cost"] = (
-                        f"${float(cost_str[1:]) + self.budget_offset:.4f}"
-                    )
-                except ValueError:  # pragma: no cover
-                    resolved["cost"] = cost_str
-            self.events.append((type, content, resolved))
-            return
-        return super().print(content, type=type, **kwargs)
+    def broadcast(self, event: dict[str, Any]) -> None:
+        self.emitted.append(dict(event))
+
+    def result_events(self) -> list[dict[str, Any]]:
+        """Return every broadcast ``type="result"`` event."""
+        return [e for e in self.emitted if e.get("type") == "result"]
 
 
 class TestMergedResultMetricsAreNotDoubleCounted:
@@ -373,7 +293,7 @@ class TestMergedResultMetricsAreNotDoubleCounted:
     them to exactly the cumulative aggregate — not aggregate + prior."""
 
     def test_offsets_zeroed_during_merged_emit(self) -> None:
-        printer = OffsetAwarePrinter()
+        printer = ResultCapturingJsonPrinter()
         resp_continue = _make_tool_call_response(
             "finish",
             {"success": False, "is_continue": True, "summary_in_html": "did A"},
@@ -388,9 +308,12 @@ class TestMergedResultMetricsAreNotDoubleCounted:
 
         result_events = printer.result_events()
         assert len(result_events) == 3
-        _, inner_session2_kw = result_events[1]
+        inner_session2_kw = result_events[1]
         inner_session2_tokens = int(inner_session2_kw["total_tokens"])
-        _, merged_kw = result_events[2]
+        # Session 2's event carries session 1's usage through the offsets.
+        assert inner_session2_tokens > int(result_events[0]["total_tokens"])
+        merged_kw = result_events[2]
+        assert merged_kw["cost_usd"] == pytest.approx(inner_session2_kw["cost_usd"])
         merged_tokens = int(merged_kw["total_tokens"])
         assert merged_tokens == inner_session2_tokens, (
             f"merged Result total_tokens ({merged_tokens}) should equal the "
@@ -416,7 +339,7 @@ class TestMergedResultMetricsAreNotDoubleCounted:
         """After the merged emit completes, the printer's offsets MUST be
         restored to whatever they were before — the emit is a temporary
         adjustment, not a permanent reset."""
-        printer = OffsetAwarePrinter()
+        printer = ResultCapturingJsonPrinter()
         printer.tokens_offset = 999
         printer.budget_offset = 9.99
         printer.steps_offset = 7
@@ -428,6 +351,9 @@ class TestMergedResultMetricsAreNotDoubleCounted:
         agent._emit_merged_result_event(
             {"success": True, "is_continue": False, "summary_in_html": "ok"}
         )
+        merged = printer.result_events()[-1]
+        assert (merged["total_tokens"], merged["step_count"]) == (42, 3)
+        assert (merged["cost"], merged["cost_usd"]) == ("$0.5000", pytest.approx(0.5))
         assert printer.tokens_offset == 999
         assert printer.budget_offset == 9.99
         assert printer.steps_offset == 7

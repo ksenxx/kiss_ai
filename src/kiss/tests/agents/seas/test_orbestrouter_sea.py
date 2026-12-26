@@ -6,15 +6,23 @@
 
 The agent run uses the scripted local chat-completions server configured
 the way the daemon configures the SEA; the models are checked against the
-real catalog.
+real catalog.  The loader and agent-run tests cover the other two provider
+variants of the bestrouter as well (``brbestrouter`` on Bedrock,
+``ccxbestrouter`` on Claude Code and Codex): the three differ only in
+their names, which their own test modules check.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
+import pytest
+
 from kiss.agents.seas.bestrouter import bestrouter_sea
+from kiss.agents.seas.brbestrouter import brbestrouter_sea
+from kiss.agents.seas.ccxbestrouter import ccxbestrouter_sea
 from kiss.agents.seas.orbestrouter import orbestrouter_sea
 from kiss.agents.seas.orbestrouter.orbestrouter_sea import OrbestrouterSea
 from kiss.agents.sorcar import sea_commands
@@ -23,12 +31,17 @@ from kiss.core.models.model_info import MODEL_INFO
 from kiss.tests.agents.seas.conftest import run_sea
 from kiss.tests.agents.seas.sea_contract import (
     assert_no_removed_getters,
+    sea_class_of,
     system_message,
     tool_names,
 )
 from kiss.tests.agents.sorcar.local_model_server import finish_body
 
-_SEA_PATH = Path(orbestrouter_sea.__file__).resolve()
+#: The provider variants of the bestrouter: one module each, differing only in names.
+_VARIANTS = pytest.mark.parametrize(
+    "module", [orbestrouter_sea, brbestrouter_sea, ccxbestrouter_sea],
+    ids=["orbestrouter", "brbestrouter", "ccxbestrouter"],
+)
 
 
 def test_both_models_are_openrouter_twins_of_the_bestrouter_models() -> None:
@@ -105,22 +118,27 @@ def test_sea_methods_follow_the_contract_and_name_the_models_literally() -> None
     assert_no_removed_getters(orbestrouter_sea)
 
 
-def test_agent_file_loader_pins_the_openrouter_simple_model() -> None:
+@_VARIANTS
+def test_agent_file_loader_pins_the_simple_model(module: ModuleType) -> None:
     """The only setting is the model; the daemon-side loader pins it and stages the protocol.
 
     The tools pass through unchanged: the SEA has no tools hook of its own.
     """
-    assert sea_commands.sea_settings(_SEA_PATH) == {"model": orbestrouter_sea.SIMPLE_MODEL}
-    cmd: dict[str, Any] = {"seaPath": str(_SEA_PATH), "toolProfile": "full", "model": "x"}
+    path = Path(str(module.__file__)).resolve()
+    assert sea_commands.sea_settings(path) == {"model": module.SIMPLE_MODEL}
+    cmd: dict[str, Any] = {"seaPath": str(path), "toolProfile": "full", "model": "x"}
     assert apply_sea(cmd) == {"model"}
-    assert cmd["model"] == orbestrouter_sea.SIMPLE_MODEL
-    assert cmd["systemPromptHook"]("BASE") == "BASE\n\n" + orbestrouter_sea.SYSTEM_PROMPT
+    assert cmd["model"] == module.SIMPLE_MODEL
+    assert cmd["systemPromptHook"]("BASE") == "BASE\n\n" + module.SYSTEM_PROMPT
     assert cmd["toolsHook"]([finish_body]) == [finish_body]
 
 
-def test_agent_run_carries_the_openrouter_protocol_in_its_system_prompt(tmp_path: Path) -> None:
+@_VARIANTS
+def test_agent_run_carries_the_protocol_in_its_system_prompt(
+    module: ModuleType, tmp_path: Path
+) -> None:
     """A scripted run sees the protocol once, after the default prompt; run_parallel is offered."""
-    run = sea_commands.evaluate_sea([OrbestrouterSea()], "say hello")
+    run = sea_commands.evaluate_sea([sea_class_of(module)()], "say hello")
     parsed, agentic = run_sea(run, [finish_body("<p>hello</p>")], tmp_path, max_steps=2)
     assert parsed["success"] is True and "hello" in parsed["summary"]
     (request,) = agentic
@@ -128,9 +146,9 @@ def test_agent_run_carries_the_openrouter_protocol_in_its_system_prompt(tmp_path
     assert {"run_parallel", "run_agent", "Read", "Edit", "finish"} <= names, names
     system = system_message(request)
     assert system.startswith("<identity>")
-    assert system.count(orbestrouter_sea.SYSTEM_PROMPT) == 1
+    assert system.count(module.SYSTEM_PROMPT) == 1
     # The protocol follows the default prompt; only the run's settings blocks come after it.
-    assert system.index(orbestrouter_sea.SYSTEM_PROMPT) > system.index("</identity>")
-    after = system.split(orbestrouter_sea.SYSTEM_PROMPT, 1)[1]
+    assert system.index(module.SYSTEM_PROMPT) > system.index("</identity>")
+    after = system.split(module.SYSTEM_PROMPT, 1)[1]
     assert "# Task Settings" in after and "<identity>" not in after
     assert "## Model routing protocol (bestrouter)" not in system

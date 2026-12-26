@@ -17,6 +17,7 @@
 
 const assert = require('assert');
 const {makePage, send} = require('./simplify2_harness');
+const {key} = require('./ui_antipattern_harness');
 const {submits} = require('./attachment_helpers');
 
 const PHONE_UA =
@@ -49,18 +50,6 @@ function chatPage(ua) {
   return {win, posted, inp: win.document.getElementById('task-input')};
 }
 
-/** Press Enter in *inp*; returns the keydown event. */
-function pressEnter(win, inp, shiftKey) {
-  const ev = new win.KeyboardEvent('keydown', {
-    key: 'Enter',
-    shiftKey: shiftKey,
-    bubbles: true,
-    cancelable: true,
-  });
-  inp.dispatchEvent(ev);
-  return ev;
-}
-
 /** Deliver the line break an Enter key produces; returns the event. */
 function lineBreak(win, inp) {
   const ev = new win.InputEvent('beforeinput', {
@@ -77,7 +66,7 @@ function phoneEnterAddsALine() {
   assert.ok(win.document.body.classList.contains('remote-mobile'));
   assert.strictEqual(inp.getAttribute('enterkeyhint'), 'enter');
   inp.value = 'line one';
-  assert.ok(!pressEnter(win, inp, false).defaultPrevented, 'Enter is typed');
+  assert.ok(key(win, inp, 'Enter'), 'Enter is typed');
   assert.ok(!lineBreak(win, inp).defaultPrevented, 'the line break is kept');
   assert.strictEqual(submits(posted).length, 0, 'Enter sends nothing');
   inp.value = 'line one\nline two';
@@ -95,9 +84,9 @@ function desktopEnterSends() {
   assert.ok(!win.document.body.classList.contains('remote-mobile'));
   assert.notStrictEqual(inp.getAttribute('enterkeyhint'), 'enter');
   inp.value = 'first';
-  assert.ok(!pressEnter(win, inp, true).defaultPrevented, 'Shift+Enter types');
+  assert.ok(key(win, inp, 'Enter', {shiftKey: true}), 'Shift+Enter types');
   assert.strictEqual(submits(posted).length, 0, 'Shift+Enter sends nothing');
-  assert.ok(pressEnter(win, inp, false).defaultPrevented, 'Enter sends');
+  assert.ok(!key(win, inp, 'Enter'), 'Enter sends');
   assert.strictEqual(submits(posted).length, 1);
   assert.strictEqual(submits(posted)[0].prompt, 'first');
   send(win, {type: 'askUser', question: 'Which branch?', tabId: 't1'});

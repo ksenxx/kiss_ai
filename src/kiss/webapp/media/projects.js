@@ -72,6 +72,7 @@
 // a project stores a choice of its own, which then holds in every
 // browser that shows its chats.
 
+// projects-coverage:start
 (function (global) {
   'use strict';
 
@@ -408,7 +409,10 @@
     'A setting you leave as it is keeps following the settings of ' +
     PRODUCT +
     '.</p><div class="projects-new-slot"></div>' +
-    '<p class="projects-empty">No projects yet.</p><div class="projects-list"></div></div>';
+    // Hidden until a list is known to be empty (update): a page that
+    // has projects never draws it.
+    '<p class="projects-empty" hidden>No projects yet. Press New project to make one.</p>' +
+    '<div class="projects-list"></div></div>';
 
   // The buttons of a panel that open a list to pick from: the button,
   // the kind of its list (wirePickField of main.js) and its setting.
@@ -445,7 +449,9 @@
    * or the last save; `edited`: the fields the user edited since the
    * panel was last painted whole or saved; `requestId`: the save that
    * is out; `sent`: the edited fields that save carries; `submitted`:
-   * the project it sent.  Its masked key boxes get the eye toggle of
+   * the project it sent; `changed`: what the saves the daemon has not
+   * confirmed change in the project (changesOf), which the next save
+   * names too.  Its masked key boxes get the eye toggle of
    * the Settings sheet's (`dressSecretInput` of *deps*, what the page
    * has from main.js), named as there, and the lists of its "Sounds"
    * the sounds there are to choose from (`sounds`).
@@ -480,6 +486,7 @@
       requestId: '',
       sent: new Set(),
       submitted: null,
+      changed: new Set(),
     };
   }
 
@@ -545,17 +552,212 @@
     );
   }
 
-  /** Show *text* as *panel*'s error line; '' hides the line. */
+  /**
+   * Show *text* as *panel*'s error line; '' hides the line, which
+   * keeps its words for as long as its picture fades (setShown).
+   */
   function showError(panel, text) {
     const line = field(panel, '.project-error');
-    line.textContent = text;
-    line.hidden = !text;
+    if (text) line.textContent = text;
+    setShown(line, !!text);
+  }
+
+  /** Hide *el*: how KissPresence.leave is told to hide it (setShown). */
+  function hide(el) {
+    el.hidden = true;
+  }
+  // projects-coverage:end
+
+  // ---- How the page moves ----------------------------------------------
+  // What comes to the page or leaves it changes the layout at once.
+  // The blocks the change put elsewhere glide there from where they
+  // stood (seen, settle), and what leaves fades out of the flow, where
+  // it stood (park, leavePicture).  All of it takes a layout and Web
+  // Animations, and jsdom has neither: what stands between the two
+  // marks does not count for test/projects.coverage.js, and Chromium
+  // runs it in tests/webapp/test_projects_page.py
+  // (test_what_the_page_shows_and_hides_fades and
+  // test_a_project_deleted_elsewhere_leaves_its_picture_and_frees_the_model_list).
+  // Where nothing may move (KissPresence.atOnce of main.js, which
+  // makes this page) each of these functions does nothing, and the
+  // change is there at once.
+
+  // A glide: as long and as eased as the stylesheet's changes of place
+  // (--dur-base, --ease), and added to the glides under way, so that a
+  // change during a glide goes on from where its blocks are drawn.
+  // It fills backwards: a busy page draws a frame a hair before the
+  // start the browser gave the glide, and a block is where it sets out
+  // from in that frame, not where it ends.
+  const GLIDE = {
+    duration: 180,
+    easing: 'cubic-bezier(.22, 1, .36, 1)',
+    composite: 'add',
+    fill: 'backwards',
+  };
+
+  /**
+   * Note where the blocks stand that a change inside *block* can move:
+   * the children of *block* and of every element around it up to the
+   * page's column (.projects-page-inner), each by the top edge the
+   * screen shows it at.  A page that scrolls with the change moves all
+   * of them.
+   *
+   * @param {Element} block An element of the page's column.
+   * @returns {Map<Element, number>|null} The top of each block that has
+   *     a box; null where nothing may move.
+   */
+  function seen(block) {
+    if (global.KissPresence.atOnce(block)) return null;
+    const tops = new Map();
+    for (let around = block; ; around = around.parentElement) {
+      for (const child of around.children) {
+        const [box] = child.getClientRects();
+        if (box) tops.set(child, box.top);
+      }
+      if (around.classList.contains('projects-page-inner')) return tops;
+    }
+  }
+
+  /**
+   * Glide to its place every block that the page's change put
+   * elsewhere since *tops* were noted (seen).  The layout is final:
+   * the frame of the change draws a block where it stood, and from
+   * there it comes to rest.  A block inside one that moved is carried
+   * by it and glides by the rest of its own way.  A block that glides
+   * takes no press: it passes over what the press is meant for.  What
+   * a change within this one has glided already is counted once: such
+   * a block is found where it is drawn.
+   *
+   * @param {Map<Element, number>|null} tops What seen returned.
+   */
+  function settle(tops) {
+    if (!tops) return;
+    const moves = new Map();
+    for (const [block, top] of tops) {
+      const [box] = block.getClientRects();
+      if (box) moves.set(block, box.top - top);
+    }
+    for (const [block, move] of moves) {
+      const own = move - (moves.get(block.parentElement) || 0);
+      if (Math.abs(own) < 1) continue;
+      block.animate(
+        [
+          {transform: `translateY(${-own}px)`, pointerEvents: 'none'},
+          {transform: 'none', pointerEvents: 'none'},
+        ],
+        GLIDE,
+      );
+    }
+  }
+
+  /**
+   * Take *el*, which is about to be hidden, out of the flow and keep
+   * what it holds drawn where the screen shows it: its room closes at
+   * once, and its picture fades there (KissPresence.leave).  It hangs
+   * where the flow would have put it (no `top`, no `left`: no block
+   * that glides around it changes what it is placed against), shifted
+   * to where it stood; where the page came down with its room (a page
+   * at its end), settle holds it there against the blocks that glide.
+   * showOrHide takes these styles off again.
+   *
+   * @param {HTMLElement} el The element, shown and in the flow.
+   */
+  function park(el) {
+    if (global.KissPresence.atOnce(el)) return;
+    // What it holds, not its box: out of the flow, a box keeps the
+    // margins of its children inside.
+    const held = document.createRange();
+    held.selectNodeContents(el);
+    const stood = held.getBoundingClientRect();
+    Object.assign(el.style, {
+      position: 'absolute',
+      width: el.getBoundingClientRect().width + 'px',
+    });
+    const hangs = held.getBoundingClientRect();
+    el.style.translate = `${stood.left - hangs.left}px ${stood.top - hangs.top}px`;
+  }
+
+  /**
+   * The panel *el* of a deleted project has left *list*: leave its
+   * picture where it stood, a copy that fades out and is gone
+   * (KissPresence.remove, which closes it off from the pointer, the
+   * keyboard and a screen reader).  The copy shows what the fields
+   * held (a copied list alone would show its first choice); it is no
+   * panel of a project and has none of the ids, names and labels a
+   * script or a form goes by, and the list or the folder dialog of
+   * main.js that was open in the panel is not in it.  It hangs at the
+   * end of the list, out of the flow, so that the panels keep their
+   * places in the list, and is noted in *tops* where the panel stood:
+   * settle holds it there while the list glides.
+   *
+   * @param {HTMLElement} el The panel, taken out of the list.
+   * @param {HTMLElement} list The list it was in, as the change of the
+   *     page has left it.
+   * @param {Map<Element, number>|null} tops Where the panels stood
+   *     (seen); null where nothing may move.
+   */
+  function leavePicture(el, list, tops) {
+    if (!tops || !tops.has(el)) return;
+    const picture = el.cloneNode(true);
+    const lists = el.querySelectorAll('select');
+    const copies = picture.querySelectorAll('select');
+    for (let i = 0; i < lists.length; i++) copies[i].value = lists[i].value;
+    for (const picker of picture.querySelectorAll(
+      '#model-dropdown, #folder-picker',
+    ))
+      picker.remove();
+    for (const part of [picture, ...picture.querySelectorAll('*')]) {
+      for (const name of ['id', 'name', 'for', 'data-project-id'])
+        part.removeAttribute(name);
+    }
+    picture.setAttribute('aria-hidden', 'true');
+    Object.assign(picture.style, {
+      position: 'absolute',
+      width: list.getBoundingClientRect().width + 'px',
+    });
+    list.append(picture);
+    const stood = tops.get(el);
+    picture.style.translate = `0 ${stood - picture.getBoundingClientRect().top}px`;
+    tops.set(picture, stood);
+    global.KissPresence.remove(picture);
+  }
+
+  // projects-coverage:start
+  /**
+   * Show *el*, which is hidden, or hide it, which is shown: at once
+   * for the page, while its picture fades in or out (KissPresence of
+   * main.js, which makes this page).  One that leaves gives up its
+   * room at once (park).  The caller glides the blocks that this
+   * moves (seen, settle).
+   */
+  function showOrHide(el, shown) {
+    if (shown) {
+      Object.assign(el.style, {position: '', width: '', translate: ''});
+      el.hidden = false;
+      global.KissPresence.come(el);
+    } else {
+      park(el);
+      global.KissPresence.leave(el, hide);
+    }
+  }
+
+  /**
+   * Show or hide *el*, which comes and goes by its `hidden`; one that
+   * is as asked already is left alone.  Its picture fades in or out,
+   * and the blocks its coming or going moved glide to their places
+   * (showOrHide).
+   */
+  function setShown(el, shown) {
+    if (el.hidden !== shown) return;
+    const tops = seen(el.parentElement);
+    showOrHide(el, shown);
+    settle(tops);
   }
 
   /** Fold or unfold the key group headed by *button*. */
   function toggleSubpanel(button) {
     const body = button.nextElementSibling;
-    body.hidden = !body.hidden;
+    setShown(body, body.hidden);
     button.classList.toggle('expanded', !body.hidden);
     button.setAttribute('aria-expanded', String(!body.hidden));
   }
@@ -564,8 +766,8 @@
    * What *panel*'s project overrides: nothing, for a new project.  A
    * project saved when one box stood for both chat sounds stored that
    * box as `victory_sound`: it reads as the project's choice for each
-   * of the two sounds it does not name, and Save stores those two in
-   * its place (collectSettings).
+   * of the two sounds it does not name, and a save that changes one of
+   * the two has the daemon store both in its place (changesOf).
    */
   function ownSettings(panel) {
     const own = Object.assign({}, panel.project && panel.project.settings);
@@ -650,7 +852,7 @@
     paintSettings(panel, page);
     paintPin(panel, !!project && project.isPinned);
     field(panel, '.project-delete').hidden = !project;
-    field(panel, '.project-confirm').hidden = true;
+    setShown(field(panel, '.project-confirm'), false);
     showError(panel, '');
     panel.dirty = false;
   }
@@ -694,30 +896,30 @@
 
   /**
    * The settings *panel*'s project is to have: what it overrides
-   * already, with the fields the user edited as the form shows them.
-   * A field the user left alone is not read.  It shows this page's
-   * copy of the product's settings, which is older than the daemon's
-   * once another page has changed them (or blank, before the daemon
-   * has sent any), and the daemon keeps what differs from its own as
-   * the project's.
+   * already, with the fields in *edited*, the ones the user edited, as
+   * the form shows them.  A field the user left alone is not read.  It
+   * shows this page's copy of the product's settings, which is older
+   * than the daemon's once another page has changed them (or blank,
+   * before the daemon has sent any), and the daemon keeps what differs
+   * from its own as the project's.
    */
-  function collectSettings(panel, page) {
+  function collectSettings(panel, page, edited) {
     const own = ownSettings(panel);
     const settings = Object.assign({}, own, {
       api_keys: Object.assign({}, own.api_keys),
     });
     for (const [selector, , setting] of PICK_FIELDS) {
       const button = field(panel, selector);
-      if (panel.edited.has(button)) settings[setting] = button.dataset.value;
+      if (edited.has(button)) settings[setting] = button.dataset.value;
     }
     // A number box holds a number or nothing, which follows the product.
     const budget = field(panel, '.project-max-budget');
-    if (panel.edited.has(budget)) {
+    if (edited.has(budget)) {
       delete settings.max_budget;
       if (budget.value !== '') settings.max_budget = Number(budget.value);
     }
     for (const control of panel.el.querySelectorAll('[data-setting]')) {
-      if (panel.edited.has(control))
+      if (edited.has(control))
         settings[control.dataset.setting] = held(control);
     }
     // The chat sounds and the notices are preferences of this browser
@@ -727,10 +929,47 @@
       if (settings[choice] === page.config[choice]) delete settings[choice];
     }
     for (const input of panel.el.querySelectorAll('input[data-key]')) {
-      if (panel.edited.has(input))
+      if (edited.has(input))
         settings.api_keys[input.dataset.key] = input.value.trim();
     }
     return settings;
+  }
+
+  /**
+   * What the user's edits change in a panel's project: *sent* is the
+   * project its save sends, *untouched* the one it would send had the
+   * user edited nothing.  'name', 'description', 'settings.<key>' for
+   * a setting and 'api_keys.<NAME>' for an API key, each one set,
+   * replaced or dropped.  The daemon writes those and keeps the rest
+   * as it has the project stored: the fields the user left alone are
+   * sent as the panel's project has them, which is older than the
+   * daemon's once another page has saved the project and the list that
+   * says so is still on its way.  What the page does to the settings on
+   * its own is in both projects and so not named: a choice that is this
+   * browser's too is left out, and the one box there was for both chat
+   * sounds is sent as the two (ownSettings); the daemon stores the two
+   * in its place once a save names one of them.  A save names what the
+   * saves before it changed as well, until the daemon confirms one
+   * (ProjectsPage.save): a field set back since is as the panel's
+   * project has it, and not as the daemon does once it took the
+   * earlier save.
+   */
+  function changesOf(untouched, sent) {
+    const changed = ['name', 'description'].filter(
+      key => sent[key] !== untouched[key],
+    );
+    const was = untouched.settings;
+    const now = sent.settings;
+    for (const key of Object.keys(Object.assign({}, was, now))) {
+      if (key !== 'api_keys' && was[key] !== now[key])
+        changed.push('settings.' + key);
+    }
+    // A key box emptied is no key: as before, for a project without it.
+    for (const name of Object.keys(now.api_keys)) {
+      if (now.api_keys[name] !== (was.api_keys[name] || ''))
+        changed.push('api_keys.' + name);
+    }
+    return changed;
   }
 
   /** The Projects page built in one host element. */
@@ -746,6 +985,7 @@
       this.config = {};
       this.apiKeys = {};
       this.panels = new Map(); // project id -> its panel
+      this.painted = false; // whether update has painted the list once
       host.classList.add('projects-page');
       host.innerHTML = PAGE_MARKUP;
       this.newPanel = makePanel(null, deps);
@@ -769,10 +1009,11 @@
       this.config = data.config;
       this.apiKeys = data.apiKeys;
       const list = this.host.querySelector('.projects-list');
+      const tops = seen(list);
       const kept = new Map();
       for (const [index, project] of data.projects.entries()) {
-        const panel =
-          this.panels.get(project.id) || makePanel(project, this.deps);
+        const had = this.panels.get(project.id);
+        const panel = had || makePanel(project, this.deps);
         // A repaint for the settings lists the project the page had:
         // it is older than the one of a panel whose save the daemon
         // took since (onSaved).
@@ -784,27 +1025,50 @@
         // Moved only when out of place: a move takes the focus away.
         const at = list.children[index] || null;
         if (at !== panel.el) list.insertBefore(panel.el, at);
+        // A project made in another window arrives on a page the user
+        // looks at: its panel fades in.  The panels of the first paint
+        // are there with the page.
+        if (!had && this.painted) global.KissPresence.come(panel.el);
         if (panel.dirty || panel.requestId) paintPin(panel, project.isPinned);
         repaintPanel(panel, this);
         // @@singularity:paint-access-call@@
       }
+      // The panel of a project that is gone leaves the page at once,
+      // with all it holds; what fades is a picture of it, and the
+      // panels under it glide up (leavePicture, settle).  The pictures
+      // are hung once the list is where the repaint leaves it: every
+      // such panel out, and the line of an empty page over it or gone.
+      const gone = [];
       for (const [id, panel] of this.panels) {
-        if (!kept.has(id)) panel.el.remove();
+        if (kept.has(id)) continue;
+        panel.el.remove();
+        gone.push(panel.el);
       }
       this.panels = kept;
-      this.host.querySelector('.projects-empty').hidden = kept.size > 0;
+      const empty = this.host.querySelector('.projects-empty');
+      if (empty.hidden === !kept.size) showOrHide(empty, !kept.size);
+      for (const el of gone) leavePicture(el, list, tops);
+      settle(tops);
       repaintPanel(this.newPanel, this);
+      this.painted = true;
     }
 
     /**
      * Show the New project panel, filled with the product's settings,
      * in place of the New project button: the panel stays until the
-     * page closes, so the button has nothing left to open.
+     * page closes, so the button has nothing left to open.  A page
+     * that scrolls to bring the panel into view glides there as the
+     * blocks under the panel do (settle): one glide for all of it, so
+     * that the page scrolls to where the panel lies, not to where a
+     * glide under way draws it.
      */
     openNewProject() {
-      this.host.querySelector('.projects-new-btn').hidden = true;
-      this.newPanel.el.hidden = false;
+      const button = this.host.querySelector('.projects-new-btn');
+      const tops = seen(button.parentElement);
+      showOrHide(button, false);
+      showOrHide(this.newPanel.el, true);
       reveal(this.newPanel);
+      settle(tops);
     }
 
     /**
@@ -849,6 +1113,7 @@
       }
       panel.project = Object.assign({}, panel.project, panel.submitted);
       panel.sent.clear();
+      panel.changed.clear();
     }
 
     /**
@@ -962,9 +1227,9 @@
       else if (kind.contains('project-save')) this.save(panel);
       else if (kind.contains('project-cancel')) this.cancel(panel);
       else if (kind.contains('project-delete'))
-        field(panel, '.project-confirm').hidden = false;
+        setShown(field(panel, '.project-confirm'), true);
       else if (kind.contains('project-delete-no'))
-        field(panel, '.project-confirm').hidden = true;
+        setShown(field(panel, '.project-confirm'), false);
       else if (kind.contains('project-delete-yes')) {
         this.deps.api.deleteProject({projectId: panel.project.id});
       }
@@ -1007,18 +1272,34 @@
 
     /**
      * Send *panel*'s form to the daemon; a form without a name is not
-     * sent.  What is sent is no unsaved edit: only what is typed from
-     * now on is one.  The edits of a save still out go along: its
-     * answer is no longer the panel's.  The New project panel's form
-     * is locked until the daemon answers (lockForm).
+     * sent, and a page that scrolls to bring its name box into view
+     * glides there (settle).  What is sent is no unsaved edit: only
+     * what is typed from now on is one.  The edits of a save still out
+     * go along: its answer is no longer the panel's.  The save of a
+     * project the daemon has says what it changes (changesOf), and
+     * what the saves before it did that the daemon has not confirmed:
+     * one still out or let go of (cancel), one refused, one the
+     * connection dropped under.  The New project panel's form is
+     * locked until the daemon answers (lockForm).
      *
      * @param {object} panel The panel whose Save was pressed.
      */
     save(panel) {
       const name = textToSave(panel, '.project-name', 'name');
       if (!name) {
+        const tops = seen(panel.el);
         showError(panel, 'A project needs a name.');
         field(panel, '.project-name').focus();
+        settle(tops);
+        return;
+      }
+      // A folder selected in the folder dialog is checked first
+      // (main.js selectPickedFolder): the form waits for it.
+      if (panel.el.querySelector('.project-workdir[aria-busy="true"]')) {
+        showError(
+          panel,
+          'The folder is still being checked; save once it shows.',
+        );
         return;
       }
       showError(panel, '');
@@ -1029,11 +1310,19 @@
       const project = {
         name,
         description: textToSave(panel, '.project-description', 'description'),
-        settings: collectSettings(panel, this),
+        settings: collectSettings(panel, this, panel.edited),
       };
-      if (panel.project) project.id = panel.project.id;
-      else project.isPinned = pinShown(panel);
-      this.deps.api.saveProject({project, requestId: panel.requestId});
+      const request = {project, requestId: panel.requestId};
+      if (panel.project) {
+        project.id = panel.project.id;
+        const untouched = Object.assign({}, panel.project, {
+          settings: collectSettings(panel, this, new Set()),
+        });
+        for (const change of changesOf(untouched, project))
+          panel.changed.add(change);
+        request.changed = Array.from(panel.changed);
+      } else project.isPinned = pinShown(panel);
+      this.deps.api.saveProject(request);
       panel.sent = panel.edited;
       panel.edited = new Set();
       panel.submitted = project;
@@ -1069,3 +1358,4 @@
 
   global.ProjectsView = {create};
 })(window);
+// projects-coverage:end

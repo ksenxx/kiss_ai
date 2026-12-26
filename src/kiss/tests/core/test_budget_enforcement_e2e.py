@@ -101,12 +101,44 @@ def _read_body(handler: BaseHTTPRequestHandler) -> str:
 
 
 
+class _LocalServer(ThreadingHTTPServer):
+    """A local model server whose :meth:`shutdown` also closes its listener.
+
+    Every accepted connection reads and writes under a one-minute
+    timeout, so a client that stops mid-request costs its handler thread
+    a minute, never a thread blocked for good.
+    """
+
+    def __init__(self, handler_cls: type[BaseHTTPRequestHandler]) -> None:
+        super().__init__(("127.0.0.1", 0), handler_cls)
+        self.thread = threading.Thread(target=self.serve_forever, daemon=True)
+
+    def get_request(self) -> tuple[Any, Any]:
+        """Accept a connection and bound its reads and writes."""
+        request, address = super().get_request()
+        request.settimeout(60)
+        return request, address
+
+    def shutdown(self) -> None:
+        """Stop serving, close the listening socket and join the serving thread."""
+        super().shutdown()
+        self.server_close()
+        self.thread.join(timeout=30)
+
+
 def _start_server(
     handler_cls: type[BaseHTTPRequestHandler],
-) -> tuple[ThreadingHTTPServer, str]:
-    """Start a local HTTP server; return (server, base_url)."""
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+) -> tuple[_LocalServer, str]:
+    """Start a local HTTP server; return (server, base_url).
+
+    The caller's ``server.shutdown()`` stops it and releases its port.
+    """
+    srv = _LocalServer(handler_cls)
+    try:
+        srv.thread.start()
+    except BaseException:
+        srv.server_close()  # a thread that cannot start leaves no listener behind
+        raise
     return srv, f"http://127.0.0.1:{srv.server_port}/v1"
 
 

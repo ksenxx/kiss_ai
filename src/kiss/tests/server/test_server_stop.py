@@ -7,183 +7,155 @@
 The stop command must be processed while a task is running: ``_cmd_run``
 starts ``_run_task`` in a background thread, so the command dispatcher
 (``_handle_command``) stays free to process a subsequent ``stop``.  The
-old per-tab stdin/stdout subprocess transport has been replaced by the
-single ``kiss-web`` daemon, so this test drives :class:`AgentServer`
-in-process through ``_handle_command`` — the same entry point the
-daemon's transports call.
+tests drive :class:`AgentServer` in-process through ``_handle_command``,
+the entry point the daemon's transports call.
 
-Also tests the force-stop mechanism that uses
-``ctypes.pythonapi.PyThreadState_SetAsyncExc`` to interrupt a task
-thread that is blocked in I/O and never reaches a cooperative
-``_check_stop()`` call.
+Also tests the force-stop watchdog, which raises ``KeyboardInterrupt``
+in a task thread (``PyThreadState_SetAsyncExc``) that never checks its
+stop event.
 """
 
-import os
+from __future__ import annotations
+
 import threading
-import time
-import unittest
+from pathlib import Path
+from typing import Any
 
-import pytest
+from kiss.server import agent_state
+from kiss.tests.agents.sorcar.local_model_server import (
+    MODEL,
+    ScriptedHandler,
+    serve,
+    tool_call_body,
+)
+from kiss.tests.server.conftest import join_run_workers, make_capturing_server
 
-
-class TestAgentServerStop(unittest.TestCase):
-    """Integration test: stop command interrupts a running task."""
-
-    @pytest.mark.slow
-    def test_stop_command_interrupts_running_task(self) -> None:
-        """Dispatch a run command, then a stop command, and verify the task stops."""
-        from kiss.server import agent_state
-        from kiss.server.server import AgentServer
-
-        kiss_root = os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        )))
-
-        server = AgentServer()
-        events: list[dict] = []
-        lock = threading.Lock()
-
-        def capture(e: dict) -> None:
-            with lock:
-                events.append(e)
-
-        server.printer.broadcast = capture  # type: ignore[assignment]
-        tab_id = "daemon-stop-e2e"
-
-        def _saw(predicate, timeout: float) -> bool:
-            deadline = time.time() + timeout
-            while time.time() < deadline:
-                with lock:
-                    if any(predicate(e) for e in events):
-                        return True
-                time.sleep(0.1)
-            return False
-
-        try:
-            dispatched = threading.Event()
-            dispatch_errors: list[BaseException] = []
-
-            def _dispatch_run() -> None:
-                try:
-                    server._handle_command({
-                        "type": "run",
-                        "tabId": tab_id,
-                        "prompt": "Count to one trillion very slowly",
-                        "model": "claude-opus-4-6",
-                        "workDir": kiss_root,
-                        # Run in place: with a worktree the stop would land
-                        # during ``git worktree add`` on this very repo and
-                        # leave that git process (and a stale kiss/wt-*
-                        # branch) behind; stop handling is what is tested.
-                        "useWorktree": False,
-                    })
-                except BaseException as exc:  # pragma: no cover - fail
-                    dispatch_errors.append(exc)
-                finally:
-                    dispatched.set()
-
-            threading.Thread(target=_dispatch_run, daemon=True).start()
-            assert dispatched.wait(5), (
-                "run command blocked the dispatcher for >5s"
-            )
-            assert not dispatch_errors, (
-                f"run dispatch raised: {dispatch_errors}"
-            )
-
-            got_running = _saw(
-                lambda e: e.get("type") == "status" and e.get("running") is True,
-                30,
-            )
-            with lock:
-                snapshot = list(events)
-            assert got_running, f"Never saw status running=true. Events: {snapshot}"
-
-            server._handle_command({"type": "stop", "tabId": tab_id})
-
-            with agent_state.STATE_LOCK:
-                state = agent_state.find_by_tab(tab_id)
-                stop_event = state.stop_event if state is not None else None
-            assert stop_event is not None and stop_event.is_set(), (
-                "stop command did not set the tab's stop_event"
-            )
-
-            got_stopped = _saw(
-                lambda e: (
-                    e.get("type") in ("task_stopped", "task_done", "task_error")
-                    or (e.get("type") == "status" and e.get("running") is False)
-                ),
-                60,
-            )
-            with lock:
-                snapshot = list(events)
-            assert got_stopped, (
-                f"Stop command was not processed while task was running. Events: {snapshot}"
-            )
-        finally:
-            server._stop_task(tab_id)
-            with agent_state.STATE_LOCK:
-                state = agent_state.find_by_tab(tab_id)
-                task_thread = state.task_thread if state is not None else None
-            if task_thread is not None:
-                task_thread.join(timeout=60)
-            agent_state.agent_states.clear()
+STOPPED = "Task stopped by user"
 
 
-class TestForceStopMechanism(unittest.TestCase):
-    """Test the force-stop watchdog that interrupts blocked task threads."""
+class _GatedHandler(ScriptedHandler):
+    """Hold every model request until ``gate`` is set; ``entered`` says one arrived."""
 
-    def test_status_running_false_after_force_stop(self) -> None:
-        """After force-stop, the finally block still broadcasts status:running:false."""
-        from kiss.server import agent_state
-        from kiss.server.server import AgentServer
+    entered = threading.Event()
+    gate = threading.Event()
 
-        server = AgentServer()
-        events: list[dict] = []
-        lock = threading.Lock()
-        tab_id = "1"
+    def do_POST(self) -> None:  # noqa: N802
+        """Note the request, wait for the gate, then answer from the script."""
+        type(self).entered.set()
+        type(self).gate.wait(60)
+        super().do_POST()
 
-        def capture(e: dict) -> None:
-            with lock:
-                events.append(e)
 
-        server.printer.broadcast = capture  # type: ignore[assignment]
+def _gated_handler() -> type[_GatedHandler]:
+    """Return a :class:`_GatedHandler` with events of its own."""
+    return type(
+        "Gated", (_GatedHandler,), {"entered": threading.Event(), "gate": threading.Event()},
+    )
 
-        def blocking_task() -> None:
-            server.printer.broadcast({"type": "status", "running": True})
+
+def _tab_events(events: list[dict[str, Any]], tab_id: str, kind: str) -> list[dict[str, Any]]:
+    """Return the captured events of type *kind* stamped with *tab_id*."""
+    return [e for e in list(events) if e.get("type") == kind and e.get("tabId") == tab_id]
+
+
+def _run_state(tab_id: str) -> tuple[threading.Event | None, threading.Thread | None]:
+    """Return the stop event and worker of the run on *tab_id*, read under the state lock."""
+    with agent_state.STATE_LOCK:
+        state = agent_state.find_by_tab(tab_id)
+        if state is None:
+            return None, None
+        return state.stop_event, state.task_thread
+
+
+def test_stop_command_interrupts_running_task(tmp_path: Path) -> None:
+    """A Stop sent while the run waits on its model ends that run as stopped."""
+    earlier = set(threading.enumerate())
+    server, events = make_capturing_server()
+    tab_id = "daemon-stop-e2e"
+    handler = _gated_handler()
+    worker: threading.Thread | None = None
+    try:
+        with serve([tool_call_body("Bash", {"command": "sleep 30"}, 500)], handler) as (
+            url,
+            requests,
+        ):
             try:
-                while True:
-                    time.sleep(0.05)
-            except KeyboardInterrupt:
-                pass
+                server._handle_command({
+                    "type": "run",
+                    "tabId": tab_id,
+                    "prompt": "Count to one trillion very slowly",
+                    "model": MODEL,
+                    "modelConfig": {"base_url": url, "api_key": "local"},
+                    "classifyTasks": False,
+                    "workDir": str(tmp_path),
+                    "useWorktree": False,
+                })
+                assert handler.entered.wait(60), "the run never asked its model"
+                stop_event, worker = _run_state(tab_id)
+                assert stop_event is not None and worker is not None
+                assert not stop_event.is_set()
+
+                server._handle_command({"type": "stop", "tabId": tab_id})
+
+                assert stop_event.is_set(), "stop command did not set the run's stop_event"
             finally:
-                server.printer.broadcast({"type": "status", "running": False})
+                handler.gate.set()
+            if worker is not None:
+                worker.join(60)
+            assert worker is not None and not worker.is_alive(), "the stopped run never ended"
+        assert _tab_events(events, tab_id, "task_stopped")
+        state = agent_state.find_by_tab(tab_id)
+        assert state is not None
+        # The run's own result is attributed to its task, not to the tab.
+        results = [
+            e for e in list(events)
+            if e.get("type") == "result" and e.get("taskId") == state.task_id
+        ]
+        assert [r["text"] for r in results] == [STOPPED]
+        assert _tab_events(events, tab_id, "status")[-1]["running"] is False
+        assert len(requests) <= 2, "the stopped run went on asking its model"
+    finally:
+        join_run_workers(earlier)
+        agent_state.agent_states.clear()
 
-        stop_event = threading.Event()
-        thread = threading.Thread(target=blocking_task, daemon=True)
-        state = agent_state.AgentState(
-            "force-stop-task",
-            tab_id=tab_id,
-            server_owned=True,
-            stop_event=stop_event,
-            task_thread=thread,
-            is_task_active=True,
-        )
-        agent_state.register(state)
+
+def test_status_running_false_after_force_stop() -> None:
+    """A run that ignores its stop event is interrupted by the watchdog and ends stopped."""
+    earlier = set(threading.enumerate())
+    server, events = make_capturing_server()
+    tab_id = "force-stop-tab"
+    entered = threading.Event()
+    interrupted = threading.Event()
+    release = threading.Event()
+
+    def uncooperative(cmd: dict[str, Any]) -> None:
         try:
-            thread.start()
-            time.sleep(0.1)
+            entered.set()
+            while not release.wait(0.05):
+                pass  # never looks at the stop event
+        except KeyboardInterrupt:
+            interrupted.set()
+            raise
 
-            server._stop_task(tab_id)
-            thread.join(timeout=10)
-        finally:
-            agent_state.agent_states.clear()
+    server._run_task_inner = uncooperative  # type: ignore[method-assign]
+    try:
+        server._handle_command({"type": "run", "prompt": "x", "model": "m", "tabId": tab_id})
+        assert entered.wait(30), "the run never started"
+        stop_event, worker = _run_state(tab_id)
+        assert stop_event is not None and worker is not None
 
-        with lock:
-            status_events = [e for e in events if e.get("type") == "status"]
-        assert any(e.get("running") is False for e in status_events), (
-            f"Should have status:running:false after stop. Events: {status_events}"
-        )
+        server._handle_command({"type": "stop", "tabId": tab_id})
 
-
-if __name__ == "__main__":
-    unittest.main()
+        assert interrupted.wait(30), "the watchdog never interrupted the run"
+        worker.join(30)
+        assert not worker.is_alive()
+        assert not release.is_set()
+        results = _tab_events(events, tab_id, "result")
+        assert [r["text"] for r in results] == [STOPPED]
+        assert _tab_events(events, tab_id, "status")[-1]["running"] is False
+    finally:
+        release.set()
+        join_run_workers(earlier)
+        state = agent_state.find_by_tab(tab_id)
+        if state is not None:
+            agent_state.unregister(state.task_id, state)

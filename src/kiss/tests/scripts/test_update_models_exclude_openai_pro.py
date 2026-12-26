@@ -22,10 +22,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +37,7 @@ from kiss.scripts.update_models import (
     fetch_openrouter,
     find_deprecated_models,
 )
+from kiss.tests.scripts.test_update_models_decisions import _listing_server, _point_fetch_at
 
 _REPO = Path(__file__).resolve().parents[4]
 _SCRIPT = _REPO / "src" / "kiss" / "scripts" / "update_models.py"
@@ -111,10 +108,19 @@ def test_gpt_codex_predicate_is_scoped_to_gpt_codex_slugs() -> None:
 
 def test_pro_models_are_not_added_as_new_models() -> None:
     """Pro names from the OpenAI and OpenRouter listings are never proposed as new."""
-    openai = {n: {"source": "openai"} for n in ("o1-pro", "o3-pro-2025-06-10", "gpt-5-pro")}
+    pro_ids = (
+        "o1-pro",
+        "o3-pro-2025-06-10",
+        "gpt-5-pro",
+        "gpt-5-pro-2025-10-06",
+        "gpt-5.5-pro",
+        "gpt-5.5-pro-2026-04-23",
+    )
+    openai = {n: {"source": "openai"} for n in pro_ids}
     openrouter = {
         "openrouter/openai/o1-pro": _or_entry(150.0, 600.0),
         "openrouter/openai/o3-pro": _or_entry(),
+        "openrouter/openai/gpt-5-pro": _or_entry(15.0, 120.0),
         "openrouter/openai/gpt-5.5-pro": _or_entry(30.0, 180.0),
     }
     _, new_models = compute_changes({}, openrouter, {}, {}, openai)
@@ -125,7 +131,8 @@ def test_pro_models_are_not_added_as_new_models() -> None:
 def test_add_codex_candidates_skips_pro_slugs() -> None:
     """The Codex CLI ``models.json`` may list pro slugs; none become ``codex/...``."""
     new_models: list[dict] = []
-    _add_codex_candidates({"o1-pro", "o3-pro-2025-06-10", "gpt-5.5-pro"}, {}, {}, new_models)
+    slugs = {"o1-pro", "o3-pro-2025-06-10", "gpt-5.5-pro", "gpt-5.4-pro"}
+    _add_codex_candidates(slugs, {}, {}, new_models)
     assert new_models == []
 
 
@@ -146,18 +153,26 @@ def test_existing_pro_entries_are_flagged_deprecated() -> None:
     """Stale pro entries are removed even while the vendor still lists them."""
     current = {
         "openrouter/openai/o3-pro": {**_or_entry(), "fc": True, "emb": False, "gen": True},
+        "openrouter/openai/gpt-5-pro": {
+            **_or_entry(15.0, 120.0),
+            "fc": True,
+            "emb": False,
+            "gen": True,
+        },
         "o3-pro": _direct_entry(20.0, 80.0),
         "gpt-5-pro": _direct_entry(15.0, 120.0),
         "openrouter/openai/o3-mini": {**_or_entry(1.1, 4.4), "fc": True, "emb": False, "gen": True},
     }
     openrouter = {
         "openrouter/openai/o3-pro": _or_entry(),
+        "openrouter/openai/gpt-5-pro": _or_entry(16.0, 125.0),
         "openrouter/openai/o3-mini": _or_entry(1.1, 4.4),
     }
     openai = {"o3-pro": {"source": "openai"}, "gpt-5-pro": {"source": "openai"}}
     deprecated = find_deprecated_models(current, openrouter, {}, {}, openai)
     assert deprecated == [
         {"name": "openrouter/openai/o3-pro", "reason": "excluded model"},
+        {"name": "openrouter/openai/gpt-5-pro", "reason": "excluded model"},
         {"name": "o3-pro", "reason": "excluded model"},
         {"name": "gpt-5-pro", "reason": "excluded model"},
     ]
@@ -209,42 +224,10 @@ _LISTING: dict[str, Any] = {
 }
 
 
-class _ListingHandler(BaseHTTPRequestHandler):
-    """Serve the small text listing; the decisions listing is empty."""
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
-        return
-
-    def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
-        listing = {"data": []} if "output_modalities=decisions" in self.path else _LISTING
-        payload = json.dumps(listing).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-
-@contextmanager
-def _listing_server() -> Iterator[str]:
-    server = HTTPServer(("127.0.0.1", 0), _ListingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/api/v1/models"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
 def test_fetch_openrouter_drops_pro_models(monkeypatch: pytest.MonkeyPatch) -> None:
     """OpenAI pro entries never make it out of ``fetch_openrouter``."""
-    with _listing_server() as url:
-        monkeypatch.setattr(mod, "OPENROUTER_MODELS_URL", url)
-        monkeypatch.setattr(
-            mod, "OPENROUTER_DECISIONS_MODELS_URL", f"{url}?output_modalities=decisions"
-        )
+    with _listing_server(_LISTING, {"data": []}) as url:
+        _point_fetch_at(monkeypatch, url)
         fetched = fetch_openrouter(verbose=True)
     assert set(fetched) == {"openrouter/openai/o3-mini", "openrouter/google/gemini-2.5-pro"}
 

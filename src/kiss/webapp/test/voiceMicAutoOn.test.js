@@ -8,16 +8,17 @@
 const assert = require('assert');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {micBtn, makeBareVoiceWindow} = require('./voice_page_helpers');
-const {test, report} = makeRunner();
 
 const CFG = {
   voskSrc: '/media/vosk.js',
   modelUrl: 'https://models.example.com/model.tar.gz',
 };
 
-// Every window the tests open, closed after the last test: voice.js bounds
-// each engine load with a 30 s timer, which would keep node alive.
+// Every window a test opens; the runner closes them when the test has
+// ended: voice.js bounds each engine load with a 30 s timer, which would
+// keep node alive.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
 // The in-page pipeline's engine loads from a script tag the page injects;
 // it never arrives in jsdom, so the mic parks in "loading" and nothing is
@@ -83,5 +84,4 @@ test('turning the mic off is remembered for next launch', () => {
   assert.ok(micBtn(second.win).classList.contains('voice-off'));
 });
 
-for (const win of windows) win.close();
 report('voiceMicAutoOn');

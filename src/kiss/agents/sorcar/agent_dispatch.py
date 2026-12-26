@@ -6,7 +6,7 @@
 
 :func:`make_run_agent_tool` builds ``run_agent`` per task.  Its
 ``agent`` argument names what to run (:func:`resolve_agent`): empty
-for a plain sub-agent, a ``.py`` path, or the name of a registered
+for a plain sub-agent, a SEA file path, or the name of a registered
 slash command (:func:`kiss.agents.sorcar.sea_commands.list_commands`:
 the bundled SEAs such as ``write_paper``, the channel SEAs such as
 ``slack`` and ``gmail``, ``cron``, and the user's own ``SEAS.md``
@@ -79,6 +79,7 @@ from kiss.agents.sorcar.run_config import (
     run_config_line,
 )
 from kiss.agents.sorcar.sea_commands import _third_party_dir, sea_script_in
+from kiss.agents.sorcar.sea_files import is_sea_path as is_sea_path
 from kiss.agents.sorcar.sea_settings import (
     META_SETTINGS,
     PRECEDENCE_RULE,
@@ -89,6 +90,7 @@ from kiss.agents.sorcar.sea_settings import (
     anchored_work_dir,
     declares_channel,
     declares_hidden,
+    expand_user,
     locked_conflicts,
     safe_message,
     script_name,
@@ -108,9 +110,7 @@ from kiss.core.models.model_families import other_family_model, same_family, tas
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_AGENT_PATH = str(
-    Path(__file__).resolve().parents[1] / "seas" / "sorcar" / "sorcar_sea.py"
-)
+DEFAULT_AGENT_PATH = str(sea_script_in(Path(__file__).resolve().parents[1] / "seas" / "sorcar"))
 """SEA run when the ``run_agent`` tool's ``agent`` is empty.
 
 The bundled ``src/kiss/agents/seas/sorcar/sorcar_sea.py`` — a hidden SEA that
@@ -542,25 +542,6 @@ def _daemon_endpoint_file() -> str | None:
     return cron_agent._daemon_endpoint_file
 
 
-def _machine_identity(name: str) -> str:
-    """Return what a rename leaves of the registered machine *name*: its key, or its address.
-
-    The address is that of an entry an older version wrote, which has
-    no key until it is reached.  ``""`` for a name that is no
-    registered machine's (and for ``""``, this machine).
-    """
-    if not name:
-        return ""
-    return next((m.key or m.address() for m in load_machines() if m.name == name), "")
-
-
-def _machine_name(identity: str, name: str) -> str:
-    """Return the name the registry has now for the machine *identity*; *name* when it has none."""
-    if not identity:
-        return name
-    return next((m.name for m in load_machines() if identity in (m.key, m.address())), name)
-
-
 def _attribute_dispatch_usage(
     parent_agent: Any,
     result: Any,
@@ -569,7 +550,6 @@ def _attribute_dispatch_usage(
     job: AgentJob | None = None,
     machine: str = "",
     left_running: bool = False,
-    machine_id: str = "",
 ) -> None:
     """Fold a dispatched sub-task's spend into the calling task.
 
@@ -618,11 +598,7 @@ def _attribute_dispatch_usage(
     run of several tasks there (the ``<task>`` blocks of its prompt,
     ``TaskResult.tasks``) has one record for each, with that task's
     own spend and model: the machine reports a task's later spend by
-    its row, as growth over what is recorded for it here.  The records
-    go under the name the machine has once they are written: renamed
-    while the sub-task ran, it was followed
-    (``ServerApi._follow_rename``) before they existed, and under the
-    name the dispatch was sent with that spend was never asked of it.
+    its row, as growth over what is recorded for it here.
 
     The sub-task's ``task_id`` is recorded on *job* first, whatever the
     caller: a stopped or disconnected run's result names the task that
@@ -651,9 +627,6 @@ def _attribute_dispatch_usage(
             possibly still running (:func:`may_still_run`).  Nothing
             charges what it spends from here on, so *job* keeps what
             *result* had not spent of its budget reserved.
-        machine_id: Who *machine* was when the dispatch started
-            (:func:`_machine_identity`), ``""`` when not known: the
-            records stay under *machine* then.
     """
     if job is not None:
         job.task_id = str(getattr(result, "task_id", "") or "") or job.task_id
@@ -675,12 +648,8 @@ def _attribute_dispatch_usage(
             _attribute_sub_usage(parent_agent, cost, tokens, steps, epoch=epoch)
             return
         if machine:
-            from kiss.agents.sorcar.persistence import (
-                _file_remote_subtasks,
-                _record_remote_subtask,
-            )
+            from kiss.agents.sorcar.persistence import _record_remote_subtask
 
-            recorded: list[str] = []
             for task in getattr(result, "tasks", None) or (result,):
                 task_id = str(getattr(task, "task_id", "") or "")
                 if task_id:
@@ -689,16 +658,6 @@ def _attribute_dispatch_usage(
                         task_id, parent_task_id, machine, str(settings.get("model") or ""),
                         *_spend_of(task),
                     )
-                    recorded.append(task_id)
-            # Read again once the records are under the name read: a
-            # rename from then on finds them there, and one that landed
-            # before they were moved shows in the name read.  They are
-            # moved by their ids: the name they were written under may
-            # be another machine's by now, renamed with them since.
-            named = machine
-            while (named_now := _machine_name(machine_id, named)) != named:
-                _file_remote_subtasks(recorded, named_now)
-                named = named_now
     except Exception:  # pragma: no cover — attribution must never break dispatch
         logger.warning("dispatched sub-task usage attribution failed", exc_info=True)
     finally:
@@ -1459,6 +1418,7 @@ def dispatch_result(
     siblings: int = 1,
     machine: str = "",
     sea_command: str = "",
+    machine_id: str = "",
 ) -> TaskResult | str:
     """Submit a SEA task to the kiss-web daemon and wait.
 
@@ -1555,11 +1515,16 @@ def dispatch_result(
         sea_command: The registered command the machine runs its own
             copy of, instead of *sea_path* (see :func:`remote_sea`);
             empty sends *sea_path*.
+        machine_id: The key, or the address, of the machine *machine*
+            named when :func:`plan_run_agent` resolved it: the daemon
+            refuses the run when the name is another machine's by the
+            time it binds the tab.  Empty: not checked.
 
     Returns:
         The sub-task's :class:`TaskResult`, or an error message.
     """
     from kiss.agents.sorcar import daemon_client
+    from kiss.agents.sorcar.sorcar_agent import _existing_ancestor
 
     epoch = dispatch_epoch(parent_agent)
     if not machine:
@@ -1567,14 +1532,23 @@ def dispatch_result(
         # worktree task) hands over the removed directory; creating it
         # here would leave an unregistered husk under ``.kiss-worktrees/``.
         work_dir = str(remap_vanished_worktree(Path(work_dir)))
-        Path(work_dir).mkdir(parents=True, exist_ok=True)
+        try:
+            # A guest's folder is made as a program of the guest would make it: in the
+            # nearest folder that is there, when the guest may work in that one.  This
+            # thread may outlive the task of a guest whose store was sealed since, and
+            # a plain ``mkdir`` made the guest's home anew beside the sealed store.  So
+            # the store is held for the question and the ``mkdir``: one that is closed
+            # is refused, and one that is open is not sealed between the two.
+            with guest.store_held():
+                guest.make_dirs(work_dir, str(_existing_ancestor(Path(work_dir))))
+        except guest.Refused as refused:
+            return f"Error: the {name} agent task could not run: {refused}"
     kwargs = dispatch_command(
         prompt, sea_path, work_dir, model_name, budget, timeout, parent_agent,
         scope_work_dir, options, inherit, settings, workspace, siblings,
         machine, sea_command, job,
     )
     parent_task_id = kwargs["parent_task_id"]
-    machine_id = _machine_identity(kwargs["machine"])
     tab_id = daemon_client.new_tab_id()
     if job is not None:
         job.tab_id = tab_id
@@ -1602,7 +1576,7 @@ def dispatch_result(
         # counts towards the caller.
         _attribute_dispatch_usage(
             parent_agent, e.result, epoch, parent_task_id, job, kwargs["machine"],
-            left_running=not e.confirmed, machine_id=machine_id,
+            left_running=not e.confirmed,
         )
         if not e.confirmed:
             _keep_unsettled(job, e, e.result, epoch, parent_task_id, kwargs["machine"])
@@ -1619,7 +1593,7 @@ def dispatch_result(
         lost = isinstance(e, daemon_client.ConnectionLostError)
         _attribute_dispatch_usage(
             parent_agent, getattr(e, "task_result", None), epoch, parent_task_id, job,
-            kwargs["machine"], left_running=lost, machine_id=machine_id,
+            kwargs["machine"], left_running=lost,
         )
         logger.warning("agent dispatch failed", exc_info=True)
         if lost:
@@ -1633,7 +1607,6 @@ def dispatch_result(
         return f"Error: the {name} agent task could not run: {e}"
     _attribute_dispatch_usage(
         parent_agent, result, epoch, parent_task_id, job, kwargs["machine"],
-        machine_id=machine_id,
     )
     return result
 
@@ -2124,7 +2097,7 @@ def plan_run_agent(
             but runs as the machine's copy (:func:`remote_sea`): a
             registered command by its name (the run's
             ``sea_command``), the default agent as the machine's plain
-            run, a ``.py`` path at the same path there.  The
+            run, a SEA file at the same path there.  The
             ``work_dir`` option is a path on the machine,
             as given (empty: the machine's configured folder, or what
             its copy of the SEA sets); the SEA's ``work_dir`` setting
@@ -2153,12 +2126,13 @@ def plan_run_agent(
     conflict = guest_conflict(parent_agent, run_options, machine if remote else "")
     if conflict:
         return f"Error: {conflict}"
-    machine_name = ""
+    machine_name = machine_id = ""
     if remote:
         found = find_machine(machine)
         if found is None:
             return _unknown_machine_error(machine)
-        machine_name = found.name
+        # One read: the run is bound to the machine resolved here.
+        machine_name, machine_id = found.name, found.key or found.address()
     resolved = resolve_agent(agent, parent_work_dir)
     if isinstance(resolved, str):
         return resolved
@@ -2256,7 +2230,7 @@ def plan_run_agent(
         "options": run_options, "inherit": inherit, "settings": settings,
         "workspace": run_options.workspace,
         "siblings": siblings, "machine": machine_name, "sea_command": sea_command,
-        "alias": alias, "model_note": model_note,
+        "machine_id": machine_id, "alias": alias, "model_note": model_note,
     }
     return kwargs
 
@@ -3611,7 +3585,7 @@ def resolve_agent(agent: str, parent_work_dir: str) -> tuple[str, str] | str:
     1. empty, or a generic label such as ``"general"`` / ``"assistant"``
        (:data:`_GENERIC_AGENT_NAMES`): the plain sub-agent SEA
        :data:`DEFAULT_AGENT_PATH`;
-    2. a path (ends in ``.py`` or contains a separator): that agent
+    2. a path (Python module filename or contains a separator): that agent
        script, a relative path resolved against *parent_work_dir*;
     3. a registered slash-command name (case, spaces, hyphens and
        underscores ignored: "Home Assistant" is ``homeassistant``) —
@@ -3628,7 +3602,7 @@ def resolve_agent(agent: str, parent_work_dir: str) -> tuple[str, str] | str:
         sub-task is reported as (the command name, else the script's
         :func:`~kiss.agents.sorcar.sea_settings.script_name`); an error
         string naming the closest command when nothing matches or the
-        path is not a readable ``.py`` file.
+        path is not a supported Python module file.
     """
     from kiss.agents.sorcar import sea_commands
     from kiss.agents.sorcar.daemon_client import resolve_sea_path
@@ -3638,7 +3612,7 @@ def resolve_agent(agent: str, parent_work_dir: str) -> tuple[str, str] | str:
     if not requested or squashed in _GENERIC_AGENT_NAMES:
         requested = DEFAULT_AGENT_PATH
     if is_sea_path(requested):
-        candidate = Path(requested).expanduser()
+        candidate = Path(expand_user(requested))
         if not candidate.is_absolute() and parent_work_dir:
             candidate = Path(parent_work_dir) / candidate
         try:
@@ -3653,11 +3627,6 @@ def resolve_agent(agent: str, parent_work_dir: str) -> tuple[str, str] | str:
         if command_path is not None:
             return str(command_path), name
     return _unknown_agent_error(agent, squashed, commands)
-
-
-def is_sea_path(agent: str) -> bool:
-    """Return whether a ``run_agent`` ``agent`` argument is a path (rule 2 of ``resolve_agent``)."""
-    return agent.endswith(".py") or "/" in agent or "\\" in agent
 
 
 def command_alias(sea_path: str) -> str:
@@ -3721,7 +3690,7 @@ def _unknown_agent_error(agent: str, squashed: str, commands: list[str]) -> str:
     hint = f" Did you mean {by_squashed[close[0]]!r}?" if close else ""
     return (
         f"Error: unknown agent {agent!r} — not a registered slash command "
-        f"and not a path to a .py SEA file.{hint} Leave agent empty for "
+        f"and not a path to a .py SEA file or a compiled SEA.{hint} Leave agent empty for "
         f"a plain sub-agent. Commands: {', '.join(commands) or 'none registered'}."
     )
 
@@ -3805,7 +3774,7 @@ def make_run_agent_tool(
         machine: str = "",
         description: str = "",
     ) -> str:
-        """Run a SEA (a channel agent, a slash command, cron or a ``.py`` file) on a task now.
+        """Run a SEA (a channel agent, a slash command, cron or a SEA file) on a task now.
 
         Call it RIGHT AWAY, without exploring any source code, when the
         task is to act on an external messaging service, mailbox or
@@ -3835,8 +3804,8 @@ def make_run_agent_tool(
                 SEA's ``prompt(task)``, if defined, shapes it.
             agent: Empty = a plain Sorcar sub-agent; a slash-command
                 name (``"slack"``, ``"cron"``, ``"write_paper"``) = that
-                command; a path ending in ``.py`` (relative to this
-                task's work directory) = that SEA file.  A generic label
+                command; a ``.py``, ``.pyc`` or native Python extension path
+                (relative to this task's work directory) = that SEA file. A generic label
                 (``"general"``, ``"assistant"``) also means the plain
                 sub-agent; ``"reviewer"`` is not an agent (pass
                 ``tool_profile="review"`` instead).
@@ -3888,7 +3857,7 @@ def make_run_agent_tool(
                 on that machine's daemon, with its tools, files and
                 models: ``work_dir`` is a path there (empty = its
                 configured folder), a command runs its copy of the
-                SEA, a ``.py`` path must exist at the same path there,
+                SEA, a SEA file must exist at the same path there,
                 and the task's paths are not rewritten.  It still
                 inherits this task's model, budget share and prompt
                 suffixes, but not its chat, container or extra tools.
@@ -3994,8 +3963,8 @@ def make_run_parallel_tool(
                 ``run_agent``'s ``agent``: empty (default) = a plain
                 Sorcar sub-agent; a slash-command name
                 (``"write_paper"``, ``"slack"``) = that command; a
-                ``.py`` path (relative to this task's work directory)
-                = that SEA file; its ``prompt(task)`` shapes each
+                source or compiled SEA path (relative to this task's
+                work directory) = that SEA file; its ``prompt(task)`` shapes each
                 child's prompt.
             model: LLM model for the sub-agents (e.g. a cheaper or a
                 different reviewer model).  Empty (default) uses this
@@ -4011,7 +3980,7 @@ def make_run_parallel_tool(
                 plus ask_user_question, talk, decide, summary and
                 set_model.  Tool groups ``"edit"`` (Edit, Write),
                 ``"browser"``, ``"memory"``, ``"agents"``, ``"mcp"``,
-                ``"skills"``, ``"user"``, ``"decide"`` and
+                ``"apps"``, ``"skills"``, ``"user"``, ``"decide"`` and
                 ``"control"`` (summary, set_model) can be joined
                 with ``+`` for the union of their tools, e.g.
                 ``"shell+edit+memory"``; ``"readonly"`` is accepted

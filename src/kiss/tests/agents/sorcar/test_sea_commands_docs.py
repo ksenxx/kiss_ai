@@ -17,31 +17,21 @@ from __future__ import annotations
 
 import re
 import textwrap
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar import sea_commands
 from kiss.core.config import kiss_home
-from kiss.tests.agents.sorcar.conftest import isolated_sea_registry
 from kiss.tests.conftest import IS_WINDOWS
+
+# The ``home`` fixture below redirects ``HOME`` only; ``SEAS.md`` still lands in the
+# session-wide ``$KISS_HOME``, which the registry fixture cleans after each test.
+pytestmark = pytest.mark.usefixtures("sea_registry")
 
 _REPO = Path(__file__).resolve().parents[5]
 _SITE = _REPO / "website" / "kisssorcar.github.io"
 _DOC = _SITE / "docs" / "sea-commands.md"
-
-
-@pytest.fixture(autouse=True)
-def _reset_sea_commands() -> Iterator[None]:
-    """Drop the module's in-memory state before and after each test.
-
-    The ``home`` fixture below redirects ``HOME`` only; ``SEAS.md`` still
-    lands in the session-wide ``$KISS_HOME``, so remove it here or it
-    shadows bundled commands for later tests in the same process.
-    """
-    with isolated_sea_registry():
-        yield
 
 
 @pytest.fixture

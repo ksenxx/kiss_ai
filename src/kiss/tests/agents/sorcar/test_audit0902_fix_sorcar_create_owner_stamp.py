@@ -15,45 +15,22 @@ failure (``.git/config.lock`` held by another git process) handed the
 caller an unprotected worktree.
 
 Real git repositories, a real ``.git/config.lock``, and a real second
-Python process running the reclaim; nothing is mocked.
+Python process running the reclaim; nothing is mocked.  The happy path
+(stamp written, peer reclaims nothing) is
+``test_audit0902_sorcar_infra_reclaim_live_owner.py``'s
+``test_other_process_does_not_reclaim_fresh_worktree``.
 """
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import textwrap
-from collections.abc import Iterator
 from pathlib import Path
 
-import pytest
-
 from kiss.agents.sorcar.git_worktree import _WORKTREE_SUBDIR, GitWorktreeOps
-
-
-def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)], capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True, check=True,
-    )
-    (path / "README.md").write_text("# repo\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True, check=True,
-    )
-    return path
+from kiss.tests.agents.sorcar.conftest import make_repo
+from kiss.tests.conftest import source_pinned_env
 
 
 def _peer_reclaim(repo: Path) -> str:
@@ -65,21 +42,14 @@ def _peer_reclaim(repo: Path) -> str:
             print(GitWorktreeOps.reclaim_orphaned_worktrees(Path({str(repo)!r})))
         """)],
         capture_output=True, text=True, check=True, cwd=str(repo), timeout=120,
+        env=source_pinned_env(),
     )
     return proc.stdout.strip().splitlines()[-1]
 
 
-@pytest.fixture
-def repo() -> Iterator[Path]:
-    tmp = tempfile.mkdtemp(prefix="audit0902-fix-create-")
-    try:
-        yield _make_repo(Path(tmp) / "repo")
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def test_create_fails_closed_when_owner_stamp_cannot_be_written(repo: Path) -> None:
-    """A held ``.git/config.lock`` makes ``create`` return False and leave nothing."""
+def test_create_fails_closed_when_owner_stamp_cannot_be_written(tmp_path: Path) -> None:
+    """A held ``.git/config.lock``: ``create`` fails, leaves nothing, a peer reclaims nothing."""
+    repo = make_repo(tmp_path / "repo")
     branch = GitWorktreeOps.new_task_branch(repo)
     wt_dir = repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
     config_lock = repo / ".git" / "config.lock"
@@ -94,33 +64,6 @@ def test_create_fails_closed_when_owner_stamp_cannot_be_written(repo: Path) -> N
     assert not wt_dir.exists(), "the unprotected worktree was left on disk"
     assert not GitWorktreeOps.branch_exists(repo, branch)
     assert all(b != branch for _, b in GitWorktreeOps.registered_worktrees(repo))
-
-
-def test_peer_reclaim_finds_nothing_after_failed_owner_stamp(repo: Path) -> None:
-    """The peer's reclaim must have no owner-less live worktree to destroy."""
-    branch = GitWorktreeOps.new_task_branch(repo)
-    wt_dir = repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
-    config_lock = repo / ".git" / "config.lock"
-    config_lock.write_text("")
-    try:
-        created = GitWorktreeOps.create(repo, branch, wt_dir)
-    finally:
-        config_lock.unlink()
-    assert created is False
-
     # Before the fix this printed "1": the peer squash-merged (a no-op)
     # and deleted the worktree while its creator was still alive.
     assert _peer_reclaim(repo) == "0"
-    assert not wt_dir.exists()
-    assert not GitWorktreeOps.branch_exists(repo, branch)
-
-
-def test_create_succeeds_and_stamps_owner_when_config_is_writable(repo: Path) -> None:
-    """The happy path is unchanged: one stamp, owned by this process."""
-    branch = GitWorktreeOps.new_task_branch(repo)
-    wt_dir = repo / _WORKTREE_SUBDIR / branch.replace("/", "_")
-    assert GitWorktreeOps.create(repo, branch, wt_dir) is True
-    assert wt_dir.is_dir()
-    assert GitWorktreeOps.load_owner_pid(repo, branch) == os.getpid()
-    assert _peer_reclaim(repo) == "0"
-    assert wt_dir.is_dir()

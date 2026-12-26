@@ -13,18 +13,11 @@ checked out the task branch itself, which would block its deletion.
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
+from kiss.tests.agents.sorcar.conftest import git as _git
 from kiss.tests.agents.sorcar.test_autocommit_notifications import _setup_worktree_agent
-
-
-def _git(repo: Path, *args: str) -> str:
-    """Run ``git -C repo args`` and return its stdout; fail the test on error."""
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
-    ).stdout
 
 
 def test_discard_keeps_the_branch_the_user_switched_to(tmp_path: Path) -> None:

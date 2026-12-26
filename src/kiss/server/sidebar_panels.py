@@ -31,7 +31,9 @@ task is in the chat's Task Info line).  This module answers for:
   the user has not run, answered by
   :func:`recommendations_report` for the ``getRecommendations``
   command; a click on one sends ``recommendationClicked``, recorded by
-  :func:`recommendation_clicked` for the next run to learn from.
+  :func:`recommendation_clicked` for the next run to learn from, and
+  one the card has shown is deleted a turn of the card later
+  (``recommendationSeen``, :func:`recommendation_seen`).
 
 The Schedule subpanel's edit / run / pause / delete buttons send
 ``cronAction``, applied by :func:`kiss.agents.sorcar.cron_agent.apply_job_action`.
@@ -52,6 +54,7 @@ result is cached for :data:`MACHINES_STATUS_TTL_SECONDS` (for
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import itertools
 import logging
@@ -70,16 +73,19 @@ from urllib.parse import urlsplit
 from kiss.agents.seas.recommendations.feedback import record_click
 from kiss.agents.seas.recommendations.recommendations_sea import (
     MAX_RECOMMENDATIONS,
+    drop_recommendation,
     load_recommendations,
     open_recommendations,
 )
 from kiss.agents.sorcar import cron_agent, machines, package_registry
+from kiss.agents.sorcar.exec_bridge import _shared_lookup
 from kiss.agents.sorcar.persistence import (
     _EVERY_ROW,
     _RowFilter,
     _spend_by_day_and_model,
     task_chat_id,
 )
+from kiss.agents.sorcar.sea_settings import file_stamp
 from kiss.agents.third_party_agents import channel_accounts
 from kiss.agents.third_party_agents.auth_status import (
     PROBE_PROCESS_TIMEOUT_SECONDS,
@@ -87,7 +93,7 @@ from kiss.agents.third_party_agents.auth_status import (
     disconnect,
     probe_statuses,
 )
-from kiss.core import user_context
+from kiss.core import guest, user_context
 from kiss.server import users
 
 logger = logging.getLogger(__name__)
@@ -167,18 +173,28 @@ _apps_serials = itertools.count(1)
 _apps_cache: list[dict[str, Any]] = []
 # When the last probe (which may have failed) finished: a failed
 # probe also counts as fresh for the TTL, so callers queued behind it
-# share its outcome instead of each starting another probe.  A
-# ``time.monotonic()`` reading, as every time a cache here is aged by:
-# a wall clock that steps back (an NTP correction) would keep the
-# cache fresh for the length of the step, Refresh included.
+# share its outcome instead of each starting another probe, one that
+# took longer than the TTL too.  A ``time.monotonic()`` reading, as
+# every time a cache here is aged by: a wall clock that steps back (an
+# NTP correction) would keep the cache fresh for the length of the
+# step, Refresh included.
 _apps_attempted_at = -math.inf
+# When that probe started: a refresh asked for before then is answered by it.
+_apps_started_at = -math.inf
 # The lock and the two values above are the owner's.  A guest's Connectors
 # panel shows the guest's own sign-ins (the probe reads the store of whoever
 # asks), so each guest has their own, by store: a lock, and when their last
-# probe finished and what it found.  Nobody waits for another user's probe.
-_guest_apps: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+# probe started and finished and what it found.  Nobody waits for another
+# user's probe.  One entry per guest store of this machine (``users/<slug>``),
+# so as many as it has users; none is dropped: a dropped lock would let two
+# probes of one store run at once.
+_guest_apps: dict[str, tuple[float, float, list[dict[str, Any]]]] = {}
 _guest_apps_locks: dict[str, threading.RLock] = {}
 _NO_GUEST_CHANNEL = "A task channel is the owner's on this machine: a guest has none to stop."
+# Longest an app action waits for the cron store's lock (:func:`_apply_app_action`):
+# it holds the apps lock meanwhile, and with it every Connectors reply.
+STORE_LOCK_TIMEOUT_SECONDS = 10.0
+STORE_BUSY = "The schedule is being changed elsewhere and stayed busy; try again."
 
 
 def _epoch_ms(timestamp: Any) -> int:
@@ -196,11 +212,15 @@ def _epoch_ms(timestamp: Any) -> int:
         return 0
 
 
-def cron_jobs_report() -> list[dict[str, Any]]:
+def cron_jobs_report(visible: _RowFilter = _EVERY_ROW) -> list[dict[str, Any]]:
     """Return the scheduled cron jobs in display order.
 
     Enabled jobs come first, each group sorted by next run time (jobs
     with no next run last).
+
+    Args:
+        visible: The tasks the asker may see (``access.visible_tasks_sql``):
+            a row links to its last run only when that task is one of them.
 
     Returns:
         One dict per job: ``id``, ``name``, ``schedule``, ``kind``
@@ -216,7 +236,7 @@ def cron_jobs_report() -> list[dict[str, Any]]:
         last run, ``lastTaskId`` and ``lastChatId``: the daemon task
         of that run and the chat it is in, both ``""`` when the run
         had no task (a command job) or the task is no longer in the
-        history.
+        history, or is none *visible* keeps.
     """
     running = cron_agent.running_job_ids()
     rows = []
@@ -226,7 +246,7 @@ def cron_jobs_report() -> list[dict[str, Any]]:
         last_status = str(job.get("last_status") or "")
         last_ended_at = job.get("last_finished_at") or job.get("last_run_at")
         last_task_id = str(job.get("last_task_id") or "")
-        last_chat_id = task_chat_id(last_task_id) if last_task_id else ""
+        last_chat_id = task_chat_id(last_task_id, visible) if last_task_id else ""
         rows.append({
             "id": job_id,
             "name": str(job.get("name") or job_id),
@@ -376,33 +396,38 @@ def _gateway_words(command: str) -> list[str] | None:
     return words
 
 
-def _gateway_account(arguments: list[str]) -> str | None:
-    """Return the account that a gateway's launcher given *arguments* works on.
+# The options of a channel CLI that make it run no gateway tick but
+# exit after an account's or a pairing's chore (``channel_main``).
+_ADMIN_OPTIONS = ("--approve", "--list-pending", "--list-workspaces", "--delete-workspace")
 
-    The value of ``--workspace`` (``--workspace=work`` or
-    ``--workspace work``: the last one, as the channel CLI takes it),
-    ``default`` when there is none.
+
+def _gateway_options(arguments: list[str]) -> dict[str, str] | None:
+    """Return the long options that a gateway's launcher given *arguments* reads.
+
+    Each option with its value (``--workspace=work`` or ``--workspace
+    work``), the last one of a repeated option, as the channel CLI's
+    parser (no abbreviations) takes it.  A flag is mapped to the word
+    after it, which is never read.
 
     Args:
         arguments: The words after the program in the command of a
             gateway job, as written (see :func:`_gateway_words`).
 
     Returns:
-        The account as the words name it, which may be no account's
-        name (a ``--workspace`` that no word follows names ``""``), or
-        ``None`` when it cannot be read: one of the words is one the
-        shell may replace with others (:data:`_LITERAL_WORD`).
+        ``{"--workspace": "work", "--channel": "#eng"}``, a value
+        being ``""`` when no word follows its option; ``None`` when the
+        words cannot be read: one of them is one the shell may replace
+        with others (:data:`_LITERAL_WORD`).
     """
     if not all(_LITERAL_WORD.fullmatch(word) for word in arguments):
         return None
-    account = channel_accounts.DEFAULT
+    options: dict[str, str] = {}
     # Each word with the one after it; nothing follows the last word.
-    for word, value in itertools.pairwise([*shlex.split(" ".join(arguments)), ""]):
-        if word.startswith("--workspace="):
-            account = word.removeprefix("--workspace=")
-        elif word == "--workspace":
-            account = value
-    return account
+    for word, after in itertools.pairwise([*shlex.split(" ".join(arguments)), ""]):
+        name, equals, value = word.partition("=")
+        if name.startswith("--"):
+            options[name] = value if equals else after
+    return options
 
 
 def _gateway_of(job: dict[str, Any]) -> tuple[str, str | None, str] | None:
@@ -417,10 +442,14 @@ def _gateway_of(job: dict[str, Any]) -> tuple[str, str | None, str] | None:
     reader of the cron agent
     (:func:`kiss.agents.sorcar.cron_agent.gateway_target`) stops at a
     redirection, so it is given the command without them.  A job is
-    the channel of the account its command names (:func:`_gateway_account`)
-    and of no other: one whose command or account cannot be read, or
-    whose account is none of the app, is nobody's to show or to stop
-    here (the Schedule subpanel lists it).
+    the channel of the account its command names (``--workspace``,
+    :func:`_gateway_options`, ``default`` without one) and of no other:
+    one whose command or account cannot be read, or whose account is
+    none of the app, is nobody's to show or to stop here (the Schedule
+    subpanel lists it).  Its chat is that of its last ``--channel``, the
+    one the CLI polls.  A command with an admin option
+    (:data:`_ADMIN_OPTIONS`) ticks no gateway: the CLI does that chore
+    and exits.
 
     Returns:
         ``(app, account, chat)``, the account ``None`` when it cannot
@@ -430,7 +459,13 @@ def _gateway_of(job: dict[str, Any]) -> tuple[str, str | None, str] | None:
     target = cron_agent.gateway_target(" ".join(words))
     if not target:
         return None
-    return target[0], _gateway_account(words[1:]), target[1]
+    options = _gateway_options(words[1:])
+    if options is None:
+        return target[0], None, target[1]
+    if any(option in options for option in _ADMIN_OPTIONS):
+        return None
+    account = options.get("--workspace", channel_accounts.DEFAULT)
+    return target[0], account, options.get("--channel", target[1])
 
 
 def _channel_jobs() -> dict[str, list[dict[str, Any]]]:
@@ -521,7 +556,7 @@ def _app_view(app: dict[str, Any], jobs: list[dict[str, Any]]) -> dict[str, Any]
     }
 
 
-def apps_reply(refresh: bool = False) -> dict[str, Any]:
+def apps_reply(refresh: bool = False, can_end: bool = False) -> dict[str, Any]:
     """Return the ``appsStatus`` reply: the apps, and how new this reading of them is.
 
     Serves the cached probe result while the last probe (successful or
@@ -546,6 +581,10 @@ def apps_reply(refresh: bool = False) -> dict[str, Any]:
 
     Args:
         refresh: Probe again even when the cache is fresh.
+        can_end: Whether a guest who locks their files while this
+            call probes or waits for a probe ends it
+            (:func:`kiss.core.guest.store_held`): for a reply nobody
+            but the page asked for, which can be asked for again.
 
     Returns:
         ``{"type": "appsStatus", "apps": [...], "run": "...", "serial": n}``:
@@ -557,33 +596,67 @@ def apps_reply(refresh: bool = False) -> dict[str, Any]:
         guest's own sign-ins, probed and cached apart from everybody
         else's, and no account has a channel: the gateways are the
         owner's.
+
+    Raises:
+        kiss.core.guest.Refused: The files of the guest who asks are
+            closed (:func:`kiss.core.guest.store_held`): the sign-ins
+            are in them, and nothing is probed or served.  With
+            *can_end* also when the guest locked them meanwhile: the
+            probe is ended, and nothing of it is kept.
     """
-    global _apps_cache, _apps_attempted_at
+    global _apps_cache, _apps_attempted_at, _apps_started_at
     requested_at = time.monotonic()
     ctx = user_context.current()
-    with _apps_lock_of(ctx):
+    with guest.store_held(can_end) as ended, _apps_lock_of(ctx):
         if ctx is None:
-            attempted_at, cached = _apps_attempted_at, _apps_cache
+            started_at, attempted_at, cached = _apps_started_at, _apps_attempted_at, _apps_cache
         else:
-            attempted_at, cached = _guest_apps.get(str(ctx.store), (-math.inf, []))
-        age = time.monotonic() - attempted_at
-        # A probe that started while this caller waited for the lock
-        # already answers a refresh request.
-        if age >= APPS_STATUS_TTL_SECONDS or (refresh and attempted_at < requested_at):
+            started_at, attempted_at, cached = _guest_apps.get(
+                str(ctx.store), (-math.inf, -math.inf, []),
+            )
+        # Aged from when the last probe ended; a probe that started
+        # while this caller waited for the lock already answers a refresh.
+        if (
+            time.monotonic() - attempted_at >= APPS_STATUS_TTL_SECONDS
+            or (refresh and started_at < requested_at)
+        ):
+            ended()  # Who waited behind a probe that was told to end starts none.
+            started_at = time.monotonic()
+            apps = probe_statuses(ended)
             attempted_at = time.monotonic()
-            apps = probe_statuses()
             if apps:
                 cached = apps
             if ctx is None:
-                _apps_attempted_at, _apps_cache = attempted_at, cached
+                _apps_started_at, _apps_attempted_at, _apps_cache = started_at, attempted_at, cached
             else:
-                _guest_apps[str(ctx.store)] = (attempted_at, cached)
+                _guest_apps[str(ctx.store)] = (started_at, attempted_at, cached)
         channels = _channel_jobs() if ctx is None else {}
         return {
             "type": "appsStatus",
             "apps": [_app_view(app, channels.get(app["name"], [])) for app in cached],
             "run": _APPS_RUN, "serial": next(_apps_serials),
         }
+
+
+def apps_reply_to(cmd: dict[str, Any]) -> dict[str, Any]:
+    """Return the reply to the ``getAppsStatus`` command *cmd*.
+
+    The reply is built by a background task, after the hold of the
+    command on its sender's files was given back: a guest may have
+    locked them by then, or may lock them while the apps are probed,
+    which ends the probe.
+
+    Args:
+        cmd: The command (optional ``refresh``).
+
+    Returns:
+        :func:`apps_reply`; for a guest whose files are closed, what
+        the command is told at the door (:func:`refused_panel_reply`).
+    """
+    try:
+        return apps_reply(bool(cmd.get("refresh")), can_end=True)
+    except guest.Refused as refused:
+        return refused_panel_reply(cmd, str(refused))
 
 
 def _apps_lock_of(ctx: user_context.UserContext | None) -> threading.RLock:
@@ -677,14 +750,17 @@ def _apply_app_action(action: str, name: str, account: str) -> str:
     """
     if user_context.current() is not None:
         return disconnect(name, account) if action == "disconnect" else _NO_GUEST_CHANNEL
-    with cron_agent._jobs_lock(blocking=True):
-        try:
-            jobs = cron_agent.load_jobs(strict=True)
-        except ValueError as exc:
-            return str(exc)
-        kept = [job for job in jobs if (_gateway_of(job) or ())[:2] != (name, account)]
-        if len(kept) < len(jobs):
-            cron_agent.save_jobs(kept)
+    try:
+        with cron_agent._jobs_lock(blocking=True, timeout=STORE_LOCK_TIMEOUT_SECONDS):
+            try:
+                jobs = cron_agent.load_jobs(strict=True)
+            except ValueError as exc:
+                return str(exc)
+            kept = [job for job in jobs if (_gateway_of(job) or ())[:2] != (name, account)]
+            if len(kept) < len(jobs):
+                cron_agent.save_jobs(kept)
+    except TimeoutError:
+        return STORE_BUSY
     return disconnect(name, account) if action == "disconnect" else ""
 
 
@@ -725,14 +801,19 @@ def app_action(
         ``error`` ("" when the action went through).  After an action
         that raised: the ``type``, the ``action``, the ``app``, the
         ``account`` and what was raised as the ``error``, without
-        ``apps``, ``run`` and ``serial``, as nothing was read.
+        ``apps``, ``run`` and ``serial``, as nothing was read.  For a
+        guest whose files are closed nothing is done: the reply is
+        what the command is told at the door
+        (:func:`refused_panel_reply`).
     """
     echo = {"action": action, "app": name, "account": account}
     try:
-        with _apps_lock_of(user_context.current()):
+        with guest.store_held(), _apps_lock_of(user_context.current()):
             refusal = _action_refusal(action, name, account)
             error = refusal or _apply_app_action(action, name, account)
             reply = apps_reply(refresh=action == "disconnect" and not refusal)
+    except guest.Refused as refused:
+        return {"type": "appsStatus", "apps": [], **echo, "error": str(refused)}
     except Exception as exc:  # noqa: BLE001 - the page awaits the action's outcome
         logger.warning("app action %s on %s (%s) failed", action, name, account, exc_info=True)
         return {"type": "appsStatus", **echo, "error": f"{type(exc).__name__}: {exc}"}
@@ -752,8 +833,9 @@ _machines_lock = threading.Lock()
 # fetch may have taught the daemon the host name meanwhile).
 _machines_cache: list[tuple[machines.Machine, dict[str, Any]]] = []
 # When that ping finished, on the monotonic clock the cache is aged by
-# (see ``_apps_attempted_at``).
+# (see ``_apps_attempted_at``), and when it began.
 _machines_pinged_at = -math.inf
+_machines_ping_started_at = -math.inf
 
 
 def _resolve_ip(host: str) -> str:
@@ -763,25 +845,18 @@ def _resolve_ip(host: str) -> str:
     packets holds it for libc's retry schedule (tens of seconds), and
     :func:`_machine_row` runs under ``_machines_lock``, so every
     ``machines`` reply would wait on that one name.  The lookup runs on
-    a daemon thread this call waits for at most
-    :data:`DNS_TIMEOUT_SECONDS`; one that overruns is abandoned and the
-    host name shown instead.
+    the exec bridge's helper thread for the name
+    (:func:`~kiss.agents.sorcar.exec_bridge._shared_lookup`), waited for
+    at most :data:`DNS_TIMEOUT_SECONDS`; one that overruns is left to
+    end on its own and the host name shown instead, and every later
+    lookup of the name joins it until it does, so a resolver that hangs
+    holds one thread per name, not one per round of pings.
     """
-    found: list[str] = []
-    thread = threading.Thread(
-        target=_lookup_ip, args=(host, found), name="machine-dns", daemon=True,
-    )
-    thread.start()
-    thread.join(DNS_TIMEOUT_SECONDS)
-    return found[0] if found else host
-
-
-def _lookup_ip(host: str, found: list[str]) -> None:
-    """Append the IPv4 address of *host* to *found*; leave it empty when the lookup fails."""
     try:
-        found.append(socket.gethostbyname(host))
-    except OSError:
-        pass
+        found = _shared_lookup(host, 0).result(DNS_TIMEOUT_SECONDS)
+    except (OSError, RuntimeError):  # no such host, no answer in time; out of threads
+        return host
+    return next((info[4][0] for info in found if info[0] == socket.AF_INET), host)
 
 
 class NotLetIn(machines.MachineError):
@@ -926,6 +1001,31 @@ def machines_listing(local_ip: str, local_port: int) -> list[dict[str, Any]]:
     return [_local_row(local_ip, local_port), *rows]
 
 
+def _log_lost_and_found(
+    before: list[tuple[machines.Machine, dict[str, Any]]],
+    after: list[tuple[machines.Machine, dict[str, Any]]],
+) -> None:
+    """Log the machines that stopped answering since *before*, and those that answer again.
+
+    A ping that fails leaves nothing else behind: its row is shown
+    until the next ping replaces it, and who asks later why a machine
+    was shown as unreachable has the log alone.  One line per change,
+    so a machine that stays away is named once.
+
+    Args:
+        before: The machines of the ping before, each with its row.
+        after: The machines of this ping, each with its row.
+    """
+    was = {machine.name: row["status"] for machine, row in before}
+    for machine, row in after:
+        if row["status"] == was.get(machine.name):
+            continue
+        if row["status"] == "unreachable":
+            logger.warning("Machine %s does not answer its ping: %s", machine.name, row["error"])
+        elif was.get(machine.name) == "unreachable":
+            logger.info("Machine %s answers its ping again", machine.name)
+
+
 def machines_report(
     local_ip: str, local_port: int, refresh: bool = False
 ) -> list[dict[str, Any]]:
@@ -941,9 +1041,12 @@ def machines_report(
     when a machine was unreachable; *refresh* pings again, and
     so does a registry that changed since the cached ping (a machine
     a ``/machine add`` task or the CLI registered, which never goes
-    through :func:`machine_action`).  Blocks for the slowest ping, so
-    async callers run it in a thread.  What it returns is the registry
-    as it is once the pings have ended (:func:`machines_listing`): a
+    through :func:`machine_action`).  A machine that stopped answering
+    since the ping before is logged with its reason, and so is one
+    that answers again (:func:`_log_lost_and_found`).  Blocks for the
+    slowest ping, so async callers run it in a thread.  What it returns
+    is the registry as it is once the pings have ended
+    (:func:`machines_listing`): a
     machine registered meanwhile is listed (``checking``) and one
     removed meanwhile is not, so a report that began before a change
     never takes that change off a page again.
@@ -960,7 +1063,7 @@ def machines_report(
         the machine's own host name for a machine registered by its
         address).
     """
-    global _machines_cache, _machines_pinged_at
+    global _machines_cache, _machines_pinged_at, _machines_ping_started_at
     requested_at = time.monotonic()
     with _machines_lock:
         registered = machines.load_machines()
@@ -971,49 +1074,48 @@ def machines_report(
         )
         if (
             time.monotonic() - _machines_pinged_at >= ttl
-            or (refresh and _machines_pinged_at < requested_at)
+            or (refresh and _machines_ping_started_at < requested_at)
             or [machine for machine, _row in _machines_cache] != registered
         ):
-            pinging_since = time.monotonic()
+            # Aged from when the pings ended, so a report queued behind a
+            # round slower than the TTL is served it; a refresh is answered
+            # only by a round that began after it was asked for, not by one
+            # that heard the machines before (a machine stopped since, as
+            # reachable).
+            _machines_ping_started_at = time.monotonic()
             with ThreadPoolExecutor(max_workers=max(1, len(registered))) as pool:
-                _machines_cache = list(pool.map(_machine_row, registered))
-            # Dated when the pings began, not when the last one ended: a
-            # refresh asked for meanwhile is not answered with what they
-            # heard before it (a machine stopped since, as reachable).
-            _machines_pinged_at = pinging_since
+                pinged = list(pool.map(_machine_row, registered))
+            before, _machines_cache = _machines_cache, pinged
+            _machines_pinged_at = time.monotonic()
+            # Last: a log that cannot be written keeps no page from the new rows.
+            _log_lost_and_found(before, pinged)
         return machines_listing(local_ip, local_port)
 
 
 def machine_action(
-    action: str, name: str, address: str = "", password: str = "", new_name: str = "",
-    fingerprint: str = "",
+    action: str, name: str, address: str = "", password: str = "", fingerprint: str = "",
 ) -> tuple[str, str]:
-    """Apply a ``machineAction``: ``add``, ``remove`` or ``rename`` a registered machine.
+    """Apply a ``machineAction``: register a machine or remove one.
 
     Each action drops the cached report so the next
     :func:`machines_report` pings the new registry.  An ``add`` sends
     the users of this machine to the added one, which lets them sign
     in (:func:`kiss.server.users.machine_users`, each as the account of
     the provider that vouches for it here:
-    :func:`kiss.server.users.machine_user_providers`).  A ``rename``
-    changes the registry alone
-    (:func:`~kiss.agents.sorcar.machines.rename_machine`); what the
-    daemon files under the name follows in
-    :meth:`kiss.server.sorcar.ServerApi._follow_rename`.
+    :func:`kiss.server.users.machine_user_providers`).
 
     Args:
         action: ``"add"`` (register *name* at *address*, with the
             daemon *password* unless it is an SSH address),
-            ``"remove"`` or ``"rename"`` (call *name* *new_name*).
+            or ``"remove"``.
         name: The machine name (``add``: empty defaults to the host).
         address: The ``https://`` URL of the machine's daemon or
             ``user@host[:port]`` (``add``); the address the page
-            listed for *name* (``remove``, ``rename``).
+            listed for *name* (``remove``).
         password: The remote daemon's password (``add``), which is
             proved to the machine and neither sent nor stored.
-        new_name: The name the machine gets (``rename``).
         fingerprint: The fingerprint the page listed for *name*
-            (``remove``, ``rename``): a machine that has the name by
+            (``remove``): a machine that has the name by
             now and is not the one listed, by this and by *address*,
             is left as it is
             (:func:`~kiss.agents.sorcar.machines.not_the_machine`).
@@ -1024,11 +1126,10 @@ def machine_action(
         The error text for the user (``""`` on success), and what a
         successful action did that the user has to know, in plain
         words: what an ``add`` did
-        (:func:`~kiss.agents.sorcar.machines.added_summary`), that a
+        (:func:`~kiss.agents.sorcar.machines.added_summary`), or that a
         removed machine could not be told and still has this machine
         registered
-        (:func:`~kiss.agents.sorcar.machines.removed_summary`), and
-        the two names of a renamed machine; ``""`` otherwise.
+        (:func:`~kiss.agents.sorcar.machines.removed_summary`); ``""`` otherwise.
     """
     global _machines_pinged_at
     info = ""
@@ -1044,12 +1145,8 @@ def machine_action(
                 return f"no machine named {name.strip()!r}", ""
             if untold:
                 info = machines.removed_summary(name.strip(), untold)
-        elif action == "rename":
-            renamed = machines.rename_machine(
-                name.strip(), new_name.strip(), fingerprint, address,
-            )
-            if renamed.name != name.strip():
-                info = f"{name.strip()} is now called {renamed.name}."
+        elif action == "rename":  # an older page
+            return machines.RENAME_REFUSED, ""
         else:
             return f"unknown action {action!r}", ""
     except machines.MachineError as exc:
@@ -1248,10 +1345,12 @@ def machine_settings_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
         reply["command"] = cmd["type"]
         if generation := request_generation(cmd):
             reply["generation"] = generation
-    if reply_type == "tunnelStatus":
-        # As this daemon's own ``tunnelStatus`` does: the sheet tells the
-        # answers to its poll's questions by the number each repeats, and
-        # a status that repeats none from a daemon older than the echo.
+    if reply_type in ("tunnelStatus", "tunnelLogin", "claudeCodeStatus", "codexStatus"):
+        # As this daemon's own statuses do: the sheet tells the answers
+        # to its reads by the number each repeats (its own poll or click
+        # number, not the link's), and a status that repeats none from a
+        # daemon older than the echo.  The sheet must never open a
+        # browser for a superseded login.
         reply["generation"] = request_generation(cmd)
     if cmd["type"] == "saveConfig":
         notice = _refused_defaults(cmd.get("config"), reply.get("config"))
@@ -1384,9 +1483,17 @@ def _panel_echo(cmd: dict[str, Any]) -> dict[str, Any]:
     ``action``, ``app`` and ``account`` (``default`` when it names
     none, see :func:`action_account`), what
     :data:`_SKILL_PANEL_ECHOES` lists for a command of the Skills panel
-    (a ``deleteSkill``'s ``workDir`` as :func:`named_work_dir` has it)
-    and the ``generation`` of a save or a search.
+    (a ``deleteSkill``'s ``workDir`` as :func:`named_work_dir` has it),
+    a ``getAppsStatus``'s ``refresh`` (true or false: the reply to a
+    refresh ends the page's wait for the re-probe, a cached poll's does
+    not, and a reply without the field is an older daemon's), a list's
+    ``listGeneration`` (:func:`list_echo`) and the ``generation`` of a
+    save or a search.
     """
+    # Imported here, not at the top: ``commands`` imports this module
+    # (through ``pr_flow``).
+    from kiss.server.commands import request_generation
+
     echo: dict[str, Any] = {}
     if cmd["type"] == "cronAction":
         echo = {"action": str(cmd.get("action") or ""), "jobId": str(cmd.get("jobId") or "")}
@@ -1402,18 +1509,39 @@ def _panel_echo(cmd: dict[str, Any]) -> dict[str, Any]:
         echo = {field: value if isinstance(value, str) else "" for field, value in named}
         if cmd["type"] == "deleteSkill":
             echo.update(named_work_dir(cmd))
+    elif cmd["type"] == "getAppsStatus":
+        echo = {"refresh": bool(cmd.get("refresh"))}
+    if cmd["type"] in ("getSkills", "getPackages"):
+        echo.update(list_echo(cmd))
     if cmd["type"] in ("cronAction", "machineAction", "searchSkills", "searchPackages"):
         # The page is answered with the generation it stamped its save
         # or its search with, so it tells two of them apart whatever
         # the order of their replies (two searches may ask for the same
         # text), also when the reply is a failure built here.  0 for
         # none or a malformed one, as this daemon's own replies have
-        # it.  Imported here, not at the top: ``commands`` imports this
-        # module (through ``pr_flow``).
-        from kiss.server.commands import request_generation
-
+        # it.
         echo["generation"] = request_generation(cmd)
     return echo
+
+
+def list_echo(cmd: dict[str, Any]) -> dict[str, int]:
+    """Return what a Skills subpanel list repeats of the command *cmd* it answers.
+
+    The ``listGeneration`` the page stamps the lists it asks for while
+    its refresh button waits (that of the install whose list follows
+    it too): the button waits for the list of its own generation or a
+    later one, not for a list asked before it.  0 for a command that
+    carries none; a list without the field is an older daemon's.
+
+    Args:
+        cmd: The ``getSkills``, ``getPackages`` or ``installSkill`` command.
+
+    Returns:
+        ``{"listGeneration": n}``.
+    """
+    from kiss.server.commands import request_generation
+
+    return {"listGeneration": request_generation(cmd, "listGeneration")}
 
 
 def refused_panel_reply(cmd: dict[str, Any], error: str) -> dict[str, Any]:
@@ -1594,7 +1722,7 @@ def machine_task_update_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     refused: dict[str, Any] = {k: cmd[k] for k in ("tabId", "token") if k in cmd}
     refused.update({
         "taskId": "", "exists": False, "sig": "", "content": "",
-        "etaAt": 0, "etaLowAt": 0, "etaHighAt": 0,
+        "etaAt": 0, "etaLowAt": 0, "etaHighAt": 0, "etaAskedAt": 0,
     })
     cmd = {**cmd, "viewer": str(cmd.get("connId") or "")}
     return _machine_reply(name, cmd, "taskUpdate", refused, lane="panels")
@@ -1693,9 +1821,14 @@ def machine_load_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
     Returns:
         The machine's ``machineLoad`` stamped ``machine``, or one with
         ``error`` and no sample when the machine is not registered,
-        unreachable or does not know the command.
+        unreachable or does not know the command.  The reply of a
+        registered machine is stamped its ``fingerprint`` and
+        ``address`` too: a reply that comes after the machine was
+        replaced by another one of its name is not the new one's load.
     """
-    return _machine_reply(name, cmd, "machineLoad", {"samples": []}, errors=True, lane="panels")
+    return _machine_reply(
+        name, cmd, "machineLoad", {"samples": []}, errors=True, lane="panels", identify=True,
+    )
 
 
 def machine_task_events_reply(name: str, cmd: dict[str, Any]) -> dict[str, Any]:
@@ -1828,6 +1961,18 @@ def machine_recommendation_clicked(name: str, cmd: dict[str, Any]) -> None:
         logger.info("recommendation click not recorded on %s: %s", name, reply["error"])
 
 
+def machine_recommendation_seen(name: str, cmd: dict[str, Any]) -> None:
+    """Forward ``recommendationSeen`` to registered machine *name*.
+
+    The machine deletes the suggestion from its own list
+    (:func:`recommendation_seen`).  The command has no reply; the
+    suggestion stays when the machine is not registered or unreachable.
+    """
+    reply = _machine_reply(name, cmd, "", {})
+    if "error" in reply:
+        logger.info("shown recommendation not deleted on %s: %s", name, reply["error"])
+
+
 MACHINE_HISTORY_WRITES = (
     "setFavorite", "setChatSummary", "setChatFavorite", "setPinned", "setChatPinned",
     "deleteTask", "deleteChat",
@@ -1848,7 +1993,16 @@ def machine_history_write(name: str, cmd: dict[str, Any]) -> dict[str, Any] | No
     reads the history on, and the machine runs a connection's commands
     in order: the refetch that follows sees the write.  A delete waits
     for the machine's ``historyDeleted`` answer, whose ``refused``
-    names a refusal (a task it would remove is running).
+    names a refusal (a task it would remove is running).  The other
+    writes have no reply.  A write the machine does not carry out for
+    the user (it does not let them in, the row is not theirs) is
+    answered with an ``error`` frame, a delete's as well, and the
+    notice says it in the machine's words.  The link reads what the
+    machine says of this write, and of no command sent before it on
+    the lane (*taken* of
+    :meth:`~kiss.agents.sorcar.machines.MachineLink.request`): a
+    write that has no reply returns when the machine has taken it,
+    which lasts no longer than the machine takes.
 
     Returns:
         ``None`` once the write is done, or a ``notice`` for the
@@ -1856,7 +2010,9 @@ def machine_history_write(name: str, cmd: dict[str, Any]) -> dict[str, Any] | No
         could not be reached.
     """
     deletes = cmd["type"] in ("deleteTask", "deleteChat")
-    reply = _machine_reply(name, cmd, "historyDeleted" if deletes else "", {})
+    reply = _machine_reply(
+        name, cmd, "historyDeleted" if deletes else "", {}, errors=True, taken=True,
+    )
     if "error" in reply:
         text = f"Could not update the history on {name}: {reply['error']}"
     elif reply.get("refused"):
@@ -1925,6 +2081,7 @@ MACHINE_FORWARDERS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any] | N
     "getFiles": machine_files_reply,
     "recordFileUsage": machine_file_usage,
     "recommendationClicked": machine_recommendation_clicked,
+    "recommendationSeen": machine_recommendation_seen,
     "getModels": machine_models_reply,
     "selectModel": machine_models_reply,
     **dict.fromkeys(MACHINE_HISTORY_WRITES, machine_history_write),
@@ -1932,7 +2089,8 @@ MACHINE_FORWARDERS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any] | N
 """Every command a registered machine answers when it carries ``machine``, by its forwarder.
 
 A forwarder returning ``None`` (``recordFileUsage``,
-``recommendationClicked``, a delivered ``selectModel``) sends no reply."""
+``recommendationClicked``, ``recommendationSeen``, a delivered
+``selectModel``) sends no reply."""
 
 MACHINE_READ_QUEUES: dict[str, str] = {
     **dict.fromkeys(
@@ -2025,6 +2183,43 @@ def _machine_press(
     )
 
 
+_registered: tuple[object, dict[str, machines.Machine]] = (None, {})
+"""The revision of ``machines.json`` (its path and its
+:func:`~kiss.agents.sorcar.sea_settings.file_stamp`) and the machines
+that :func:`_registered_machine` found in it, by name."""
+
+
+def _registered_machine(name: str) -> machines.Machine | None:
+    """Return the registered machine called *name*, read once per revision of the registry.
+
+    :func:`~kiss.agents.sorcar.machines.find_machine` reads and parses
+    ``machines.json``, and every forwarded command (a subpanel's poll,
+    a model listing) asked it for the same machine again.  The machine
+    found under its name is kept while the file is the one that was
+    stamped before it was read and after (as
+    ``RemoteAccessServer._machine_keys`` keeps the keys), so a command
+    costs one ``stat`` and the first command after a change of the
+    registry reads it again.  A machine found by its host, and none,
+    are looked up each time: one entry is kept per registered machine
+    at most.
+    """
+    global _registered
+    path = machines.machines_file()
+    stamp = file_stamp(path)
+    seen, found = _registered
+    if stamp is None or seen != (path, stamp):
+        found = {}
+    machine = found.get(name)
+    if machine is None:
+        machine = machines.find_machine(name)
+        if (
+            machine is not None and machine.name == name
+            and stamp is not None and file_stamp(path) == stamp
+        ):
+            _registered = ((path, stamp), {**found, name: machine})
+    return machine
+
+
 def _machine_reply(
     name: str, cmd: dict[str, Any], reply_type: str, refused: dict[str, Any],
     *,
@@ -2032,13 +2227,15 @@ def _machine_reply(
     timeout: float = machines.REQUEST_TIMEOUT,
     lane: str = "",
     forwarded: bool = False,
+    taken: bool = False,
+    identify: bool = False,
 ) -> dict[str, Any]:
     """Forward *cmd* to registered machine *name* and return its *reply_type* reply.
 
     The command goes to the machine's daemon minus ``machine`` and this
     daemon's ``connId`` over the machine's *lane* link
-    (:func:`~kiss.agents.sorcar.machines.link_for`); *errors* and
-    *timeout* are passed to
+    (:func:`~kiss.agents.sorcar.machines.link_for`); *errors*,
+    *timeout* and *taken* are passed to
     :meth:`~kiss.agents.sorcar.machines.MachineLink.request`.  The
     link's socket is closed with a ``saveConfig`` reply: the machine
     lists its models
@@ -2055,11 +2252,15 @@ def _machine_reply(
         ``type`` and the ``error`` when the machine is not registered
         or unreachable; either stamped ``machine`` (and ``forwarded``
         when *forwarded*, for the panels that show where it came from).
+        With *identify*, the reply of a registered machine is stamped
+        the ``fingerprint`` and ``address`` of the machine it was asked
+        of, for a page to tell it from one of another machine that took
+        the name meanwhile.
     """
     payload = {k: v for k, v in cmd.items() if k not in ("machine", "connId")}
     if "user" not in payload:
         payload["user"] = users.owner_now()
-    machine = machines.find_machine(name)
+    machine = _registered_machine(name)
     try:
         if machine is None:
             raise machines.MachineError(f"no machine named {name!r}")
@@ -2071,7 +2272,7 @@ def _machine_reply(
         # for: the machine was reported as not answering and backed off.
         reply = machines.link_for(machine, lane).request(
             payload, reply_type, timeout, errors=errors,
-            close_after=cmd["type"] == "saveConfig",
+            close_after=cmd["type"] == "saveConfig", taken=taken,
         )
         # The link stamped the command with a generation of its own,
         # which the machine echoes on some replies (``myModelsData``,
@@ -2081,6 +2282,9 @@ def _machine_reply(
     except machines.MachineError as exc:
         reply = {**refused, "type": reply_type, "error": str(exc)}
     reply["machine"] = name
+    if identify and machine is not None:
+        reply["fingerprint"] = machine.fingerprint()
+        reply["address"] = machine.address()
     if forwarded:
         reply["forwarded"] = True
     return reply
@@ -2131,3 +2335,23 @@ def recommendation_clicked(cmd: dict[str, Any]) -> None:
         and 1 <= position <= shown <= MAX_RECOMMENDATIONS
     ):
         record_click(task, position, shown, load_recommendations()["tasks"], clicked_at)
+
+
+def recommendation_seen(cmd: dict[str, Any]) -> None:
+    """Delete the suggestion that a ``recommendationSeen`` command names from the stored list.
+
+    The page sends the command for a row the RECOMMENDATIONS
+    subpanel's card has shown for a whole turn, once the turn of the
+    row after it has ended too: ``task`` is the sentence.  The
+    suggestion leaves the list every reader is shown
+    (:func:`kiss.agents.seas.recommendations.recommendations_sea.drop_recommendation`).
+    A command whose ``task`` is no string deletes nothing, and so does
+    a store that cannot be written: the next reply lists the row again.
+
+    Args:
+        cmd: The command.
+    """
+    task = cmd.get("task")
+    if isinstance(task, str):
+        with contextlib.suppress(OSError):
+            drop_recommendation(task)

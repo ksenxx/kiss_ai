@@ -18,11 +18,9 @@ function makePage() {
   return harness.makePage({beforeScripts: harness.stubRaf}).win;
 }
 
-const {send, clickTab, answering} = harness;
-
-function tabRecord(win, tabId) {
-  return win._testApi.openTabs().find(t => t.id === tabId) || null;
-}
+// The Question panel in the transcript is the whole notice: neither a
+// question nor its retirement raises a toast (assertNoToast).
+const {send, clickTab, answering, tabRecord, assertNoToast} = harness;
 
 // The '?' attention mark a chat shows while it waits for an answer
 // off-screen (a tab on screen never shows it: its question is the composer).
@@ -41,16 +39,6 @@ function stripBadge(win, tabId) {
   const el = tabEl(win, tabId);
   assert.ok(el, `tab ${tabId} must be on the strip`);
   return el.querySelector('.chat-tab-attention');
-}
-
-// The Question panel in the transcript is the whole notice: neither a
-// question nor its retirement raises a toast.
-function assertNoToast(win, where) {
-  assert.strictEqual(
-    win.document.querySelectorAll('.kiss-notification').length,
-    0,
-    'no toast ' + where,
-  );
 }
 
 const TERMINAL_EVENTS = [

@@ -26,20 +26,23 @@ import functools
 import hashlib
 import shlex
 import threading
+import time
+import uuid
 from collections.abc import Iterator
 from typing import Any
 
 import docker
+import docker.errors
 import pytest
 
 from kiss.agents.sorcar.docker_manager import DockerManager
 from kiss.agents.sorcar.docker_tools import DockerTools
 from kiss.core.kiss_error import KISSError
+from kiss.core.locked import locked_call
 from kiss.core.tool_verdict import ToolRedirect
-from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
+from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available, sha256_in
+from kiss.tests.agents.sorcar.test_docker_script_generation import _wait_until_in
 from kiss.tests.server.pause import Pause
-
-IMAGE = "python:3.11-slim"
 
 pytestmark = [
     pytest.mark.slow,
@@ -50,28 +53,29 @@ pytestmark = [
 @pytest.fixture
 def env() -> Iterator[DockerManager]:
     """A manager on a fresh container of :data:`IMAGE`."""
-    manager = DockerManager(IMAGE)
-    manager.open()
-    try:
+    with DockerManager(IMAGE) as manager:
         yield manager
-    finally:
-        manager.close()
 
 
 def _attached(**options: Any) -> Iterator[DockerManager]:
-    """A manager attached to a container of :data:`IMAGE` started with *options*."""
+    """A manager attached to a container of :data:`IMAGE` started with *options*.
+
+    The container is named before it is created, so one Docker creates
+    but fails to start is removed too.
+    """
+    name = f"kiss-test-{uuid.uuid4().hex}"
     client = docker.from_env()
-    container = client.containers.run(IMAGE, command="sleep infinity", detach=True, **options)
     try:
-        manager = DockerManager(f"container:{container.id}")
-        manager.open()
-        try:
+        client.containers.run(IMAGE, command="sleep infinity", detach=True, name=name, **options)
+        with DockerManager(f"container:{name}") as manager:
             yield manager
-        finally:
-            manager.close()
     finally:
-        container.remove(force=True)
-        client.close()
+        try:
+            client.api.remove_container(name, force=True)
+        except docker.errors.NotFound:
+            pass
+        finally:
+            client.close()
 
 
 @pytest.fixture
@@ -103,6 +107,29 @@ def held_open_env() -> Iterator[DockerManager]:
         yield manager
 
 
+def _raw(env: DockerManager, command: str) -> str:
+    """The output of *command* run in *env*'s container by a bounded raw exec.
+
+    Unlike ``env.Bash`` it leaves the manager's pending append alone, so
+    it may run between a redirect and the Write that takes it.
+    """
+    container = env.container
+    assert container is not None
+    exit_code, output, _dropped = env._exec(container, command, 60)
+    assert exit_code == 0, (command, exit_code, output)
+    return output
+
+
+def _wait_for_file(env: DockerManager, path: str) -> bool:
+    """Whether *path* exists in *env*'s container within 60 s, polled by :func:`_raw`."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if _raw(env, f"[ -e {path} ] && echo yes || echo no") == "yes\n":
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def _without_python(env: DockerManager, command: str, description: str) -> str:
     """``env.Bash`` with a ``command -v`` that finds nothing: an Edit takes its Perl editor.
 
@@ -114,11 +141,6 @@ def _without_python(env: DockerManager, command: str, description: str) -> str:
 def _both_editors(env: DockerManager) -> list[DockerTools]:
     """Tools whose Edit runs the Python script, and tools whose Edit runs the Perl one."""
     return [DockerTools(env.Bash), DockerTools(functools.partial(_without_python, env))]
-
-
-def _sha256_in(env: DockerManager, path: str) -> str:
-    """The SHA-256 the container computes for *path*."""
-    return env.Bash(f"sha256sum {path}", "hash").split()[0]
 
 
 def _listing(env: DockerManager, directory: str) -> list[str]:
@@ -163,23 +185,26 @@ def test_concurrent_writes_never_mix_and_readers_never_see_a_partial_file(
     results: list[str] = []
     writer = threading.Thread(target=_write_through, args=(results, tools, path, big))
     second = threading.Thread(target=_write_through, args=(results, tools, path, "B" * 10))
-    with Pause(DockerManager.Bash.__code__, _is_append_piece) as pause:
-        writer.start()
-        assert pause.paused.wait(60), "the big write never reached its second piece"
-        # The first piece has landed somewhere, but a reader still sees
-        # the previous file whole.
-        assert env.Bash(f"cat {path}", "cat").split("\n")[0] == "previous"
-        # A second writer waits for the publication in flight.
-        second.start()
-        second.join(2)
-        assert second.is_alive(), "the second write did not wait for the first's publication"
-        assert env.Bash(f"cat {path}", "cat").split("\n")[0] == "previous"
-        pause.release()
-    writer.join(60)
-    second.join(60)
+    try:
+        with Pause(DockerManager.Bash.__code__, _is_append_piece) as pause:
+            writer.start()
+            assert pause.paused.wait(60), "the big write never reached its second piece"
+            # The first piece has landed somewhere, but a reader still sees
+            # the previous file whole.
+            assert env.Bash(f"cat {path}", "cat").split("\n")[0] == "previous"
+            # A second writer waits at the lock for the publication in flight.
+            second.start()
+            assert _wait_until_in(second, locked_call.__code__, 10), "no wait at the write lock"
+            assert second.is_alive(), "the second write did not wait for the first's publication"
+            assert env.Bash(f"cat {path}", "cat").split("\n")[0] == "previous"
+    finally:
+        # Leaving the Pause released the held writer: join every started thread.
+        for thread in (writer, second):
+            if thread.ident is not None:
+                thread.join(60)
     assert not writer.is_alive() and not second.is_alive()
-    assert all("Successfully wrote" in result for result in results), results
-    assert _sha256_in(env, path) == hashlib.sha256(b"B" * 10).hexdigest()
+    assert len(results) == 2 and all("Successfully wrote" in r for r in results), results
+    assert sha256_in(env, path) == hashlib.sha256(b"B" * 10).hexdigest()
     assert _listing(env, "/tmp/race") == ["target.txt"]
 
 
@@ -249,19 +274,20 @@ def test_an_append_refuses_a_fifo_that_took_the_targets_place_after_its_check(
         results: list[str] = []
         write = redirect.value.arguments
         writer = threading.Thread(
-            target=_write_through, args=(results, tools, write["file_path"], write["content"])
+            target=_write_through, args=(results, tools, write["file_path"], write["content"]),
+            daemon=True,
         )
         writer.start()
-        at = env.Bash("ls /hook", "at the open", 60, until="arrived", poll_seconds=0.1)
-        assert "arrived" in at.split(), "the append never reached its open of the target"
-        # The reader, when there is one, notes what it heard once the FIFO's writer is gone.
-        listen = f"({{ timeout 20 {reader} {name} > heard 2>/dev/null; : > finished; }} &) && "
-        env.Bash(
-            f"cd /tmp/app && rm {name} && mkfifo {name} && {listen if reader else ''}"
-            ": > /hook/release",
-            "swap",
-        )
-        writer.join(60)
+        try:
+            # Raw execs: an ``env.Bash`` here would drop the append the Write is taking.
+            arrived = _wait_for_file(env, "/hook/arrived")
+            assert arrived, "the append never reached its open of the target"
+            # The reader, when there is one, notes what it heard once the FIFO's writer is gone.
+            listen = f"({{ timeout 20 {reader} {name} > heard 2>/dev/null; : > finished; }} &) && "
+            _raw(env, f"cd /tmp/app && rm {name} && mkfifo {name} && {listen if reader else ''}:")
+        finally:
+            _raw(env, ": > /hook/release")
+            writer.join(90)
         assert not writer.is_alive() and "is not a regular file" in results[0], (name, results)
         if reader:
             env.Bash("ls /tmp/app", "the reader is done", timeout_seconds=60, until="finished")
@@ -404,14 +430,17 @@ def test_a_read_only_file_is_refused_to_a_plain_user(user_env: DockerManager) ->
     # that takes no such open by then is left to the shell's ``>>``, and to its one refusal.
     tools = DockerTools(user_env.Bash, user_env.read_bytes)
     for name, mode, outcome, denials in (("drop", 200, "Success", 0), ("kept", 444, "Error", 1)):
-        user_env.Bash(f": > /tmp/ro/{name}", "a file its user may read and write")
+        user_env.Bash(f"echo seed > /tmp/ro/{name}", "a file its user may read and write")
         with pytest.raises(ToolRedirect) as redirect:  # the Write the agent then makes
             user_env.Bash(f"cat >> /tmp/ro/{name} <<'EOF'\nmore\nEOF", "append")
-        user_env.Bash(f"chmod {mode} /tmp/ro/{name}", "its mode by the time of the Write")
+        # Out of band (``user_env.Bash`` would drop the append): another writer's line,
+        # which an overwrite by the stale snapshot would lose, and the mode of the Write.
+        _raw(user_env, f"echo late >> /tmp/ro/{name} && chmod {mode} /tmp/ro/{name}")
         append = redirect.value.arguments
         answer = tools.Write(append["file_path"], append["content"])
         assert answer.startswith(outcome) and answer.count("Permission denied") == denials, answer
-    assert user_env.Bash("cd /tmp/ro && chmod 600 drop && cat drop kept", "appended") == "more\n"
+    appended = user_env.Bash("cd /tmp/ro && chmod 600 drop && cat drop kept", "appended")
+    assert appended == "seed\nlate\nmore\nseed\nlate\n", appended
     sed = user_env.Bash(f"sed -i 's/old/new/' {path} && cat {path} && stat -c %a {path}", "sed")
     assert sed == "new\n444\n", sed
     assert _listing(user_env, "/tmp/ro") == ["drop", "kept", "locked.txt"]

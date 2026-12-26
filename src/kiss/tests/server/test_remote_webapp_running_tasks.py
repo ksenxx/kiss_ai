@@ -30,66 +30,54 @@ from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import connect
 
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server import agent_state
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    no_verify_ssl,
+    redirect_persistence,
+    restore_persistence,
+    scope_config_to,
+)
+
+
+def _restore_registry(saved: list[agent_state.AgentState]) -> None:
+    """Leave the agent-state registry holding the *saved* states alone."""
+    clear_agent_states()
+    for state in saved:
+        agent_state.register(state)
 
 
 class TestReadyOpensRunningTasks(IsolatedAsyncioTestCase):
     """``ready`` from a WSS client reconstructs the shared tab set."""
 
     async def asyncSetUp(self) -> None:
-        import kiss.agents.sorcar.persistence as _persistence
-
-        self._saved_persistence = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
+        # Every undo is registered as soon as its change is made, so a
+        # setup that fails half-way still restores what it changed.
         self._persistence_dir = Path(
             tempfile.mkdtemp(prefix="kiss_running_tasks_test_"),
         )
         self.addCleanup(shutil.rmtree, self._persistence_dir, True)
-        _persistence._KISS_DIR = self._persistence_dir
-        _persistence._DB_PATH = self._persistence_dir / "history.db"
+        self.addCleanup(restore_persistence, redirect_persistence(self._persistence_dir))
 
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        # A private config.json: the invoking user's is never read or written.
+        scope_config_to(self, self._persistence_dir / "config")
         save_config({"remote_password": ""})
 
-        with agent_state.STATE_LOCK:
-            self._saved_registry = dict(agent_state.agent_states)
-            agent_state.agent_states.clear()
+        self.addCleanup(_restore_registry, agent_state.snapshot())
+        clear_agent_states()
 
         work_dir = self._persistence_dir / "work"
         work_dir.mkdir()
         self.server = RemoteAccessServer(
             host="127.0.0.1",
-            port=self.port,
+            port=0,
             work_dir=str(work_dir),
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-            agent_state.agent_states.update(self._saved_registry)
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
-        import kiss.agents.sorcar.persistence as _persistence
-
-        close_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_persistence
+        self.port = self.server.port  # the port the OS picked
 
     def _register_running_task(
         self,
@@ -98,7 +86,6 @@ class TestReadyOpensRunningTasks(IsolatedAsyncioTestCase):
         start_ts: int,
         *,
         is_subagent: bool = False,
-        is_task_active: bool = True,
         chat_id: str = "",
     ) -> tuple[str, str]:
         """Persist a task row and register a matching live state.
@@ -123,7 +110,7 @@ class TestReadyOpensRunningTasks(IsolatedAsyncioTestCase):
             tab_id=tab_id,
             parent_task_id="parent-task" if is_subagent else None,
             server_owned=True,
-            is_task_active=is_task_active,
+            is_task_active=True,
         )
         state.last_user_prompt = prompt
         agent_state.register(state)
@@ -132,12 +119,13 @@ class TestReadyOpensRunningTasks(IsolatedAsyncioTestCase):
     async def _ready_replies(
         self, ready_cmd: dict[str, Any],
     ) -> list[dict[str, Any]]:
-        """Auth, send *ready_cmd*, and drain the server's replies.
+        """Auth, send *ready_cmd*, and return the server's replies up to its whole answer.
 
-        Every ``ready`` is answered with a ``tabs_state`` snapshot; on a
-        loaded machine the replies before it can be seconds apart, so
-        the server counts as silent (2 s without a reply) only once the
-        snapshot has arrived.
+        A connection's commands are handled one after another, so the
+        ``pong`` of a ``ping`` sent after the ``ready`` follows the
+        ready's whole answer; the ``models`` reply and the ``tabs_state``
+        snapshot (shipped by the registry's single sender thread) can come
+        later and are waited for too.  One 30 s deadline covers it all.
         """
         async with connect(
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
@@ -146,16 +134,13 @@ class TestReadyOpensRunningTasks(IsolatedAsyncioTestCase):
             resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
             self.assertEqual(resp["type"], "auth_ok")
             await ws.send(json.dumps(ready_cmd))
+            await ws.send(json.dumps({"type": "ping"}))
             events: list[dict[str, Any]] = []
-            silence = 30.0
-            for _ in range(30):
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=silence)
-                    events.append(json.loads(raw))
-                except TimeoutError:
-                    break
-                if events[-1].get("type") == "tabs_state":
-                    silence = 2.0
+            pending = {"pong", "models", "tabs_state"}
+            async with asyncio.timeout(30):
+                while pending:
+                    events.append(json.loads(await ws.recv()))
+                    pending.discard(str(events[-1].get("type")))
             return events
 
     def _register_tab(self, tab_id: str, chat_id: str, title: str) -> None:

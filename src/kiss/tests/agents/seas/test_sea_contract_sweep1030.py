@@ -18,6 +18,7 @@ from types import ModuleType
 
 import pytest
 
+from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.sorcar import sea_lint
 from kiss.tests.agents.seas.sea_contract import assert_no_removed_getters
 
@@ -46,3 +47,12 @@ def test_a_getter_the_lint_calls_removed_fails_the_contract(tmp_path: Path, name
     method = f"{_SEA}\n    def {name}(self):\n        return None\n"
     with pytest.raises(AssertionError, match=f"^Sea.{name} is a removed getter"):
         assert_no_removed_getters(_load(tmp_path / "class_getter.py", method))
+
+
+@pytest.mark.parametrize("name", ["description", "llm_response_hook", "on_picked_as_model"])
+def test_a_module_level_contract_method_fails_the_contract(tmp_path: Path, name: str) -> None:
+    """A module-level function named like a :class:`BaseSea` method is never called."""
+    assert callable(vars(BaseSea)[name])
+    function = f"{_SEA}\n\ndef {name}(*args):\n    return None\n"
+    with pytest.raises(AssertionError, match=f"^module_getter.{name} is a module-level getter"):
+        assert_no_removed_getters(_load(tmp_path / "module_getter.py", function))

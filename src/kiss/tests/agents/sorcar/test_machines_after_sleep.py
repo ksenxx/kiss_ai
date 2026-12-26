@@ -84,17 +84,24 @@ def _stage_sleep(seconds: float) -> None:
 def _assert_closed(ws: ClientConnection) -> None:
     """Fail unless *ws* is closed (frames the daemon pushed before the close are read past)."""
     deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
-            ws.recv(timeout=1.0)
+            ws.recv(timeout=remaining)
         except ConnectionClosed:
             return
+        except TimeoutError:
+            break
     raise AssertionError("the socket is still open")
 
 
 def _back_off(link: mach.MachineLink) -> float:
     """Seconds *link* waits before dialling again, as of now."""
     return link._health.retry_at - time.monotonic()
+
+
+def _backs_off(health: mach.LinkHealth, seconds: float, since: float) -> bool:
+    """Whether the back-off of *health* is one of *seconds* that started after *since*."""
+    return since + seconds <= health.retry_at <= time.monotonic() + seconds
 
 
 def _fail_once(link: mach.MachineLink) -> str:
@@ -112,20 +119,21 @@ def test_the_back_off_grows_with_the_failures_in_a_row(remote: RemoteDaemon) -> 
     gone.cert_file().write_bytes(machine.cert_file().read_bytes())
     mach.save_machines([machine, gone])
     link = mach.link_for(gone)
-    waits = []
-    for _ in range(5):
+    for seconds in (5, 10, 20, 30, 30):
+        since = time.monotonic()
         assert "unreachable" in _fail_once(link)
-        waits.append(round(_back_off(link)))
-    assert waits == [5, 10, 20, 30, 30]
+        assert _backs_off(link._health, seconds, since), (seconds, link._health)
     assert link._health.failures == 5
     # A machine down for days: the ladder stays at the top (the
     # doubling is capped, so the count never overflows the power).
+    since = time.monotonic()
     for _ in range(1030):
         link._fail("still down")
     assert link._health.failures == 1035
-    assert round(_back_off(link)) == 30
+    assert _backs_off(link._health, 30, since)
+    since = time.monotonic()
     assert "unreachable" in _fail_once(link)
-    assert round(_back_off(link)) == 30
+    assert _backs_off(link._health, 30, since)
     # The other lanes share the ladder: their failure counts here too.
     assert "unreachable" in _fail_once(mach.link_for(gone, "panels"))
     assert link._health.failures == 1037
@@ -134,9 +142,10 @@ def test_the_back_off_grows_with_the_failures_in_a_row(remote: RemoteDaemon) -> 
     box = mach.link_for(machine)
     # The request's timeout also bounds the connect: 0.3 s let a TLS
     # handshake on a loaded full-suite host time out ("unreachable").
+    since = time.monotonic()
     with pytest.raises(mach.MachineError, match="did not answer"):
         box.request({"type": "ping"}, "never-sent", timeout=2.0)
-    assert round(_back_off(box)) == 5 and box._health.failures == 1
+    assert _backs_off(box._health, 5, since) and box._health.failures == 1
     box._health.retry_at = 0.0
     assert box.request({"type": "ping"}, "pong")["type"] == "pong"
     assert box._health.failures == 0
@@ -149,15 +158,17 @@ def test_the_back_off_grows_with_the_failures_in_a_row(remote: RemoteDaemon) -> 
     assert mach.remove_and_tell("box") is not None
     machine.cert_file().write_bytes(pin)
     mach.save_machines([machine])
+    since = time.monotonic()
     assert "refused the link" in _fail_once(mach.link_for(machine))
-    assert round(_back_off(mach.link_for(machine))) == 30
+    assert _backs_off(mach.link_for(machine)._health, 30, since)
 
     # Nor is a rejected password: the one an older version stored for
     # the machine, which the link enrols with at its first dial.
     wrong = mach.Machine("box", remote.url, password="not-it")
     mach.save_machines([wrong])
+    since = time.monotonic()
     assert "rejected the password" in _fail_once(mach.link_for(wrong))
-    assert round(_back_off(mach.link_for(wrong))) == 30
+    assert _backs_off(mach.link_for(wrong)._health, 30, since)
 
 
 def _fails_beside(link: mach.MachineLink, other: Callable[[], object], step: int) -> bool:
@@ -182,11 +193,6 @@ def _fails_beside(link: mach.MachineLink, other: Callable[[], object], step: int
     beside.join(30)
     assert not failing.is_alive() and not beside.is_alive()
     return held.reached
-
-
-def _backs_off(health: mach.LinkHealth, seconds: float, since: float) -> bool:
-    """Whether the back-off of *health* is one of *seconds* that started after *since*."""
-    return since + seconds <= health.retry_at <= time.monotonic() + seconds
 
 
 def test_two_lanes_change_the_back_off_one_after_the_other() -> None:

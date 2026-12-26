@@ -140,23 +140,21 @@ def query_tokens(query: str) -> list[str]:
 
     Splits on every non-alphanumeric character (including ``_``, which the
     ``unicode61`` tokenizer also treats as a separator), lowercases, and
-    drops duplicates while keeping order.  A token ending in ``*`` in the
-    query keeps a trailing ``*`` for prefix matching.  :data:`STOP_WORDS`
-    are dropped unless the query consists of nothing else.
+    drops duplicates while keeping order.  A token followed by ``*`` in the
+    query keeps a trailing ``*`` for prefix matching: that token alone (the
+    ``*`` of ``id_grid*`` went to ``id`` as well, which ``grid`` ends in),
+    and wherever it stands (``dep*,`` lost its ``*`` to the comma).
+    :data:`STOP_WORDS` are dropped unless the query consists of nothing else.
 
     Args:
         query: Free text such as a question or an identifier.
     """
-    tokens: list[str] = []
-    for raw in query.split():
-        prefix = raw.endswith("*")
-        for token in _TOKEN_RE.findall(raw.lower()):
-            if prefix and raw.lower().endswith(token + "*"):
-                token += "*"
-            if token not in tokens:
-                tokens.append(token)
+    text = query.lower()
+    tokens: dict[str, None] = {}  # in order, each once
+    for match in _TOKEN_RE.finditer(text):
+        tokens[match.group() + ("*" if text.startswith("*", match.end()) else "")] = None
     content = [token for token in tokens if token not in STOP_WORDS]
-    return content or tokens
+    return content or list(tokens)
 
 
 def fts_expression(tokens: list[str], operator: str) -> str:

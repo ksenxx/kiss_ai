@@ -20,7 +20,6 @@ task sends it after the tab restore, and the hook's answer is cached
 from __future__ import annotations
 
 import asyncio
-import time
 import unittest
 
 from kiss.server import signin
@@ -43,26 +42,24 @@ class TestSigninReadyTail(SigninHookCase):
         self,
     ) -> None:
         """C1-F1 / C4-F2: the hook's process runs beside the ready, not inside it."""
-        # A reply that waited for the hook comes at least ``hook_sleep`` s after the
-        # ready, so that is the bound: a tighter wall-clock margin failed on a loaded
-        # box, where the ready alone took over 2 s (2026-11-08).
-        hook_sleep = 5.0
+        # The hook's ``status`` is held at a gate until the test releases it, so a
+        # reply that waited for the hook cannot come at all before the release.
         self._install_hook()
-        (self.home / "status-sleep").write_text(f"{hook_sleep}\n")
-        reader = await self._connect()
-        started = time.monotonic()
-        await self._send_ready(self._readers_writers[reader], "tab-1")
-        events = await self._read_until(reader, "tabs_state")
-        self.assertLess(time.monotonic() - started, hook_sleep, "tabs_state waited for the hook")
-        self.assertNotIn("signin", [ev.get("type") for ev in events])
-        # The page's next command is answered while the hook still runs...
-        await self._send(reader, {"type": "ping"})
-        await self._read_until(reader, "pong")
-        self.assertLess(time.monotonic() - started, hook_sleep, "the ping waited for the hook")
+        (self.home / "status-gate").touch()
+        try:
+            reader = await self._connect()
+            await self._send_ready(self._readers_writers[reader], "tab-1")
+            events = await self._read_until(reader, "tabs_state")
+            await self._wait_for_file(self.home / "status-held")
+            # The page's next command is answered while the hook still runs...
+            await self._send(reader, {"type": "ping"})
+            events += await self._read_until(reader, "pong")
+            self.assertNotIn("signin", [ev.get("type") for ev in events])
+        finally:
+            (self.home / "status-release").touch()
         # ...and the window still arrives, once the hook has answered.
-        event = await self._wait_for_event(reader, "signin", timeout=hook_sleep + 10)
+        event = await self._wait_for_event(reader, "signin", timeout=15)
         self.assertEqual(event["providers"], NOT_LOGGED_IN["providers"])
-        self.assertGreaterEqual(time.monotonic() - started, hook_sleep)
 
 
 class TestStatusCache(SigninHookCase):

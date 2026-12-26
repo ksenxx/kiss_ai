@@ -69,28 +69,52 @@ def test_is_long_running_call() -> None:
     assert not is_long_running_call("Read", {"file_path": "/x", "timeout": None})
 
 
-# How long ``slow_tool`` runs; a test that needs more pings than fit in a
-# second raises it through ``monkeypatch.setitem(globals(), ...)``.
-_SLOW_TOOL_SECONDS = 1.0
+# How long the tools below wait for what a test needs of the keep-alive.
+_DEADLINE_SECONDS = 30.0
+
+
+def _pings_received(requests: list[dict[str, Any]], count: int) -> None:
+    """Return once the scripted server has received *count* pings (30 s at most).
+
+    The keep-alive is left joining a ping in flight, so each of them is billed.
+    """
+    deadline = time.monotonic() + _DEADLINE_SECONDS
+    while sum(not r.get("stream") for r in requests) < count and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+def _keepalive_ended() -> None:
+    """Return once every keep-alive thread has ended by itself (30 s at most): at its cap,
+    a failed ping, a refused budget or a model that needs no keep-alive."""
+    for thread in threading.enumerate():
+        if thread.name == "prompt-cache-keepalive":
+            thread.join(_DEADLINE_SECONDS)
+
+
+# What ``slow_tool`` and ``failing_tool`` wait for, standing in for a long build:
+# one second by default, which is all a test that expects no ping needs; a test
+# sets ``_pings_received`` or ``_keepalive_ended`` through
+# ``monkeypatch.setitem(globals(), ...)``, so no count rests on the scheduler.
+_RELEASE: Any = functools.partial(time.sleep, 1.0)
 
 
 def slow_tool(timeout_seconds: int) -> str:
-    """Sleep for ``_SLOW_TOOL_SECONDS`` (standing in for a long build) and report it.
+    """Wait for ``_RELEASE`` (standing in for a long build) and report it.
 
     Args:
         timeout_seconds: Declared timeout; only its size matters to the keep-alive.
     """
-    time.sleep(_SLOW_TOOL_SECONDS)
+    _RELEASE()
     return f"slept with timeout {timeout_seconds}"
 
 
 def failing_tool(timeout_seconds: int) -> str:
-    """Sleep for one second, then fail the way a fan-out whose children overspent does.
+    """Wait for ``_RELEASE``, then fail the way a fan-out whose children overspent does.
 
     Args:
         timeout_seconds: Declared timeout; only its size matters to the keep-alive.
     """
-    time.sleep(1.0)
+    _RELEASE()
     raise BudgetExceededError("children spent the budget")
 
 
@@ -141,14 +165,14 @@ def test_long_tool_call_pings_the_cache_and_pays_for_it(monkeypatch: pytest.Monk
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.3)
     script = _script(600)
     with anthropic_server.serve(script) as (url, requests):
+        monkeypatch.setitem(globals(), "_RELEASE", functools.partial(_pings_received, requests, 3))
         agent = _run_anthropic_agent(monkeypatch, url, len(script))
     steps = [r for r in requests if r.get("stream")]
     pings = [r for r in requests if not r.get("stream")]
     assert len(steps) == 2
-    # A 1 s tool with a 0.3 s interval gets about 3 pings; the first one is
-    # timed from the step's request start, so the count moves with how long
-    # the scripted step itself took (never 0, never the cap of 10).
-    assert 1 <= len(pings) <= 4
+    # The tool returns once three pings arrived; a fourth may have been due
+    # by the time it is left, never more than the model's cap.
+    assert 3 <= len(pings) <= keepalive.keep_alive_max_pings(anthropic_server.MODEL)
     step_one = steps[0]
     for ping in pings:
         # The cached prefix is byte-identical: tools, system, thinking and the
@@ -195,6 +219,7 @@ def test_step_footer_reports_the_generation_cost_not_the_last_pings(
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.3)
     script = _script(600)
     with anthropic_server.serve(script) as (url, requests):
+        monkeypatch.setitem(globals(), "_RELEASE", functools.partial(_pings_received, requests, 1))
         _run_anthropic_agent(monkeypatch, url, len(script))
     assert [r for r in requests if not r.get("stream")], "the slow tool must be pinged"
     ping_cost = _ping_cost()
@@ -227,6 +252,7 @@ def test_failed_ping_stops_the_keepalive_and_the_tool_completes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.3)
+    monkeypatch.setitem(globals(), "_RELEASE", _keepalive_ended)
     script = _script(600)
     with anthropic_server.serve(script, ping_status=400) as (url, requests):
         agent = _run_anthropic_agent(monkeypatch, url, len(script))
@@ -241,6 +267,7 @@ def test_failed_ping_stops_the_keepalive_and_the_tool_completes(
 
 def test_no_ping_when_prompt_caching_is_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.2)
+    monkeypatch.setitem(globals(), "_RELEASE", _keepalive_ended)
     script = _script(600)
     with anthropic_server.serve(script) as (url, requests):
         _run_anthropic_agent(monkeypatch, url, len(script), model_config={"enable_cache": False})
@@ -265,6 +292,7 @@ def test_output_format_reaches_the_ping_as_the_same_output_config(
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.3)
     script = _script(600)
     with anthropic_server.serve(script) as (url, requests):
+        monkeypatch.setitem(globals(), "_RELEASE", functools.partial(_pings_received, requests, 1))
         _run_anthropic_agent(
             monkeypatch,
             url,
@@ -288,6 +316,7 @@ def test_pings_are_billed_when_the_tool_raises(monkeypatch: pytest.MonkeyPatch) 
         ),
     ]
     with anthropic_server.serve(script) as (url, requests):
+        monkeypatch.setitem(globals(), "_RELEASE", functools.partial(_pings_received, requests, 1))
         monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
         monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "local")
         agent = KISSAgent("keepalive-raise")
@@ -344,7 +373,7 @@ def test_no_ping_is_sent_once_the_budget_is_spent(
     meanwhile, one ping is left, also when only the check hook is installed (it cannot be
     shown an unbilled ping, so none follows one); of one they spent, none."""
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.05)
-    monkeypatch.setitem(globals(), "_SLOW_TOOL_SECONDS", 2.0)
+    monkeypatch.setitem(globals(), "_RELEASE", _keepalive_ended)
     script = _script(600)
     step_cost = calculate_cost(anthropic_server.MODEL, script[0]["prompt_tokens"], 30)
     cap = step_cost + 1.5 * _ping_cost()
@@ -373,6 +402,7 @@ def test_no_ping_is_sent_once_the_budget_is_spent(
 
 def test_openai_compatible_model_sends_no_ping(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.2)
+    monkeypatch.setitem(globals(), "_RELEASE", _keepalive_ended)
     script = [
         openai_server.tool_call_body("slow_tool", {"timeout_seconds": 600}, 5000),
         openai_server.finish_body("<p>done</p>"),
@@ -395,14 +425,12 @@ def test_openai_compatible_model_sends_no_ping(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_keepalive_stops_at_max_pings(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Each ping is a full request to the local server, ~0.1 s on a busy
-    # machine, so give the tool 4 s: with a 0.05 s interval that fits ~25
-    # pings and the cap is what limits the count.
-    # The cap is the model's price-derived one (39 pings on
-    # claude-fable-5-1); the wall-clock bound brings it down to 10 here.
+    # The tool runs until the keep-alive ends by itself, so the cap is what
+    # limits the count.  The cap is the model's price-derived one (39 pings
+    # on claude-fable-5-1); the wall-clock bound brings it down to 10 here.
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.05)
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_MAX_SECONDS", 0.5)
-    monkeypatch.setitem(globals(), "_SLOW_TOOL_SECONDS", 4.0)
+    monkeypatch.setitem(globals(), "_RELEASE", _keepalive_ended)
     assert keepalive.keep_alive_max_pings(anthropic_server.MODEL) == 10
     script = _script(600)
     with anthropic_server.serve(script) as (url, requests):
@@ -479,14 +507,18 @@ def _stop_inside_the_keepalives_start(
 def _run_stopped_agent(
     monkeypatch: pytest.MonkeyPatch, url: str, hook: Any, outcome: list[BaseException]
 ) -> None:
-    """Run the agent of ``_script`` with the profile *hook*; record what ended the run."""
+    """Run the agent of ``_script`` with the profile *hook*; record what ended the run.
+
+    The profiler in place before (a debugger's, a coverage tool's) is put back afterwards.
+    """
+    previous = sys.getprofile()
     sys.setprofile(hook)
     try:
         _run_anthropic_agent(monkeypatch, url, 2)
     except BaseException as e:  # the Stop is a KeyboardInterrupt
         outcome.append(e)
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
 
 
 @pytest.mark.parametrize(
@@ -507,7 +539,7 @@ def test_a_stop_as_the_keepalive_sets_its_stop_event_ends_the_run(
     event is set.  Raised there, it left the lock held by the unwinding agent thread, whose
     next ``stop()`` (the agent repeats it in a ``finally``) then blocked on it for good, as
     did the ping thread: the task never ended."""
-    monkeypatch.setitem(globals(), "_SLOW_TOOL_SECONDS", 0.0)
+    monkeypatch.setitem(globals(), "_RELEASE", functools.partial(time.sleep, 0.0))
     known = threading.enumerate()
     outcome: list[BaseException] = []
     with anthropic_server.serve(_script(600)) as (url, _requests):
@@ -547,7 +579,8 @@ def test_a_stop_as_a_ping_is_billed_leaves_the_steps_usage_and_context(
     agents: list[KISSAgent] = []
     outcome: list[BaseException] = []
     hook = functools.partial(_stop_as_a_ping_is_billed, agents)
-    with anthropic_server.serve(_script(600)) as (url, _requests):
+    with anthropic_server.serve(_script(600)) as (url, requests):
+        monkeypatch.setitem(globals(), "_RELEASE", functools.partial(_pings_received, requests, 1))
         _run_stopped_agent(monkeypatch, url, hook, outcome)
     assert [type(e) for e in outcome] == [KeyboardInterrupt]
     (agent,) = agents

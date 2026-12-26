@@ -38,6 +38,8 @@ URL_ENV = "COMPACTION_OPTION_SEA_URL"
 COMPACTION_ENV = "COMPACTION_OPTION_SEA_SETTING"
 # What ``big_output`` returns; a stub keeps only its first 200 characters.
 WHOLE_OUTPUT = "line\n" * 4000
+# The big_output calls that fill session 1 (the last one at the compaction threshold).
+BIG_CALLS = 31
 
 SEA_SOURCE = f'''\
 import os
@@ -48,7 +50,7 @@ from kiss.agents.seas.base.base_sea import WorkerSea
 
 def big_output() -> str:
     """Return a 20k-character tool output."""
-    return "line\\n" * 4000
+    return {WHOLE_OUTPUT!r}
 
 
 class ProbeSea(WorkerSea):
@@ -77,7 +79,14 @@ def big_output() -> str:
     return WHOLE_OUTPUT
 
 
-def _script(steps_per_session: int) -> list[bytes]:
+def _big_calls() -> list[bytes]:
+    """The :data:`BIG_CALLS` big_output calls; the last reports ``COMPACTION_START_TOKENS``."""
+    script = [tool_call_body("big_output", {}, 3000) for _ in range(BIG_CALLS - 1)]
+    script.append(tool_call_body("big_output", {}, COMPACTION_START_TOKENS))
+    return script
+
+
+def _script() -> list[bytes]:
     """Two sessions: the first exhausts its steps on big outputs, the second finishes.
 
     The last call of session 1 reports a context of
@@ -86,8 +95,7 @@ def _script(steps_per_session: int) -> list[bytes]:
     writes the continuation and session 2 calls ``probe`` once and
     finishes.
     """
-    script = [tool_call_body("big_output", {}, 3000) for _ in range(steps_per_session - 1)]
-    script.append(tool_call_body("big_output", {}, COMPACTION_START_TOKENS))
+    script = _big_calls()
     # One more call in session 1: the compaction, if any, happens before it.
     script.append(tool_call_body("probe", {}, COMPACTION_START_TOKENS))
     script.append(tool_call_body("finish", {"result": "<p>continue</p>"}, 500))
@@ -117,13 +125,13 @@ def _run(compaction: bool | None) -> tuple[list[bool], list[int], list[dict[str,
         return "probed"
 
     kwargs: dict[str, Any] = {} if compaction is None else {"compaction": compaction}
-    script = _script(31)
+    script = _script()
     with tempfile.TemporaryDirectory() as td, serve(script) as (url, requests):
         result = agent.run(
             model_name=MODEL,
             prompt_template="Call big_output repeatedly.",
             tools=[big_output, probe],
-            max_steps=32,
+            max_steps=BIG_CALLS + 1,
             max_sub_sessions=2,
             max_budget=50.0,
             work_dir=td,
@@ -147,7 +155,7 @@ def test_default_run_compacts_in_the_session_executor(compaction: bool | None) -
     assert seen == [True, True]
     assert stubs[0] > 0
     assert stubs[1] == 0
-    probe_request = requests[31]
+    probe_request = requests[BIG_CALLS]
     sent = [m for m in probe_request["messages"] if m.get("role") == "tool"]
     assert any(str(m["content"]).startswith(STUB_PREFIX) for m in sent)
 
@@ -158,9 +166,9 @@ def test_run_option_off_reaches_every_session_executor() -> None:
     assert seen == [False, False]
     assert stubs == [0, 0]
     # The whole first session went to the model uncompacted.
-    probe_request = requests[31]
+    probe_request = requests[BIG_CALLS]
     sent = [m for m in probe_request["messages"] if m.get("role") == "tool"]
-    assert len(sent) == 31
+    assert len(sent) == BIG_CALLS
     assert all(WHOLE_OUTPUT in str(m["content"]) for m in sent)
 
 
@@ -183,8 +191,7 @@ def _headless_tool_results(
     sea_path.write_text(SEA_SOURCE, encoding="utf-8")
     work = tmp_path / "work"
     work.mkdir()
-    script = [tool_call_body("big_output", {}, 3000) for _ in range(30)]
-    script.append(tool_call_body("big_output", {}, COMPACTION_START_TOKENS))
+    script = _big_calls()
     script.append(finish_body("<p>done</p>", prompt_tokens=60_000))
     with serve(script) as (url, requests):
         monkeypatch.setenv(URL_ENV, url)
@@ -196,7 +203,7 @@ def _headless_tool_results(
     assert outcome.error == "" and outcome.success, outcome
     assert len(requests) == len(script)
     sent = [m for m in requests[-1]["messages"] if m.get("role") == "tool"]
-    assert len(sent) == 31
+    assert len(sent) == BIG_CALLS
     return [str(m["content"]) for m in sent]
 
 

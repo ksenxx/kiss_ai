@@ -2,4 +2,4 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""The ``/kssync`` Sorcar Extension Agent (``kssync_sea.py``): sync, sync history, reinstall."""
+"""``/kssync``: sync code, share history only between dev installs, preserve install modes."""

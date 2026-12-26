@@ -5,23 +5,18 @@
 
 'use strict';
 
-// The welcome screen greets with the brand installed on the machine
-// the chat's tasks run on.  The page as served carries its own
-// daemon's brand; a registered machine names its brand (product name,
-// tagline, the version of its two logos) in its row of the daemon's
-// `machines` report, and the page fetches the machine's logos
-// (`getBrandLogos`, answered by `brandLogos` with two data: URLs) the
-// first time its welcome screen is on screen, unless the machine holds
-// the very pictures of this daemon.  What a real second daemon reports
-// is checked by src/kiss/tests/server/test_machine_brand.py.
+// The welcome screen uses the logos and product name of the machine
+// running the chat, and shows no tagline. The local brand comes in the
+// page; a remote machine reports its name, tagline and logo version in
+// `machines`. The page asks for different logos on first use.
+// test_machine_brand.py checks the data reported by a real second daemon.
 
 const assert = require('assert');
 const harness = require('./simplify2_harness');
 const {send, click, ofType, pickMachine} = harness;
 
 const OWN = {
-  title: 'Welcome to KISS Sorcar',
-  tagline: 'Your SI assistant. Ask me anything!',
+  productName: 'KISS Sorcar',
   logo: '/media/welcome-logo.png?v=1',
   logoDark: '/media/welcome-logo-dark.png?v=2',
 };
@@ -45,7 +40,7 @@ function makePage() {
     sourceUrl: 'welcomebrand-main.js',
     placeholders: {
       PRODUCT_NAME: 'KISS Sorcar',
-      TAGLINE: OWN.tagline,
+      TAGLINE: 'When simplicity becomes your superpower',
       WELCOME_LOGO_SRC: OWN.logo,
       WELCOME_LOGO_DARK_SRC: OWN.logoDark,
     },
@@ -83,15 +78,23 @@ function greeting(win) {
   const logo = doc.getElementById('welcome-logo');
   const logoDark = doc.getElementById('welcome-logo-dark');
   assert.strictEqual(hidden(logo), hidden(logoDark), 'both pictures or none');
+  assert.strictEqual(logo.alt, logoDark.alt, 'both pictures have one name');
+  assert.strictEqual(
+    welcome.querySelector('h2').textContent,
+    'What would you like to accomplish?',
+    'switching machines keeps the outcome heading',
+  );
+  for (const tagline of ['When simplicity', LOOP.tagline, 'Second.', 'Same art.']) {
+    assert.ok(!welcome.textContent.includes(tagline), `no tagline: ${tagline}`);
+  }
   return {
-    title: welcome.querySelector('h2').textContent,
-    tagline: welcome.querySelector('p').textContent,
+    productName: logo.alt,
     logo: hidden(logo) ? null : logo.getAttribute('src'),
     logoDark: hidden(logoDark) ? null : logoDark.getAttribute('src'),
   };
 }
 
-const LOOP_GREETING = {title: 'Welcome to Seamless Loop', tagline: LOOP.tagline};
+const LOOP_GREETING = {productName: 'Seamless Loop'};
 
 function testAChatOnAMachineGreetsWithItsBrand() {
   const {win, posted} = makePage();
@@ -100,7 +103,7 @@ function testAChatOnAMachineGreetsWithItsBrand() {
   assert.deepStrictEqual(greeting(win), OWN);
   assert.deepStrictEqual(asked(posted), []);
 
-  // Picked onto "box": its name and tagline at once, its pictures
+  // Picked onto "box": its name at once, its pictures
   // asked for, and none shown until they are here (not this daemon's
   // under another brand's name).
   pickMachine(win, 'box');
@@ -127,16 +130,87 @@ function testAChatOnAMachineGreetsWithItsBrand() {
   const next = {productName: 'Loop Two', tagline: 'Second.', logos: 'loop-pictures-2'};
   machines(win, {brand: next});
   assert.deepStrictEqual(greeting(win), {
-    title: 'Welcome to Loop Two', tagline: 'Second.', logo: null, logoDark: null,
+    productName: 'Loop Two', logo: null, logoDark: null,
   });
   assert.strictEqual(asked(posted).length, 2);
   const newer = {logo: 'data:image/png;base64,TkVX', logoDark: 'data:image/png;base64,TkVXRA=='};
   send(win, {type: 'brandLogos', machine: 'box', ...newer});
   assert.deepStrictEqual(greeting(win), {
-    title: 'Welcome to Loop Two', tagline: 'Second.', ...newer,
+    productName: 'Loop Two', ...newer,
   });
+  // An answer no fetch awaits (a repeat) changes nothing.
+  send(win, {type: 'brandLogos', machine: 'box', ...LOOP_LOGOS});
+  assert.deepStrictEqual(greeting(win), {
+    productName: 'Loop Two', ...newer,
+  });
+
+  // P258-6: the daemon now answering at "box" names no brand: its
+  // chats are greeted as this daemon's, the old pictures forgotten.
+  machines(win, {});
+  assert.deepStrictEqual(greeting(win), OWN);
+  machines(win, {brand: LOOP});
+  assert.strictEqual(asked(posted).length, 3, 'its pictures asked anew');
   win.close();
   console.log('  ok - a chat on a machine greets with the brand installed there');
+}
+
+function testPicturesOfAReplacedBrandAreNotKept() {
+  // P258-5: the pictures of a brand replaced while they were on their
+  // way are not the new brand's, and the new ones are asked for.
+  const {win, posted} = makePage();
+  machines(win, {brand: LOOP});
+  pickMachine(win, 'box');
+  assert.strictEqual(asked(posted).length, 1);
+  pickMachine(win, '');
+  const next = {productName: 'Loop Two', tagline: 'Second.', logos: 'loop-pictures-2'};
+  machines(win, {brand: next});
+  // The answer names its version, as this daemon's does (brand_logos).
+  send(win, {type: 'brandLogos', machine: 'box', digest: LOOP.logos, ...LOOP_LOGOS});
+  pickMachine(win, 'box');
+  assert.deepStrictEqual(greeting(win), {
+    productName: 'Loop Two', logo: null, logoDark: null,
+  });
+  assert.strictEqual(asked(posted).length, 2, 'the new pictures are asked for');
+  // A brand dropped while its pictures were on their way: nothing kept.
+  machines(win, {});
+  send(win, {type: 'brandLogos', machine: 'box', ...LOOP_LOGOS});
+  assert.deepStrictEqual(greeting(win), OWN);
+  assert.strictEqual(asked(posted).length, 2);
+  // P191-2: a brand replaced and put back while its pictures were on
+  // their way.  An answer that does not say its version is not kept.
+  machines(win, {brand: LOOP});
+  assert.strictEqual(asked(posted).length, 3);
+  machines(win, {brand: next});
+  machines(win, {brand: LOOP});
+  send(win, {type: 'brandLogos', machine: 'box', logo: 'data:image/png;base64,Ng==',
+    logoDark: 'data:image/png;base64,Nw=='});
+  assert.strictEqual(asked(posted).length, 4, 'the put-back pictures are asked anew');
+  // An answer of the replacement's bytes says so: not shown under the
+  // brand put back, whose pictures are asked for once more.
+  machines(win, {brand: next});
+  machines(win, {brand: LOOP});
+  const nextLogos = {logo: 'data:image/png;base64,Mg==', logoDark: 'data:image/png;base64,Mw=='};
+  send(win, {type: 'brandLogos', machine: 'box', digest: next.logos, ...nextLogos});
+  assert.deepStrictEqual(greeting(win), {
+    ...LOOP_GREETING, logo: null, logoDark: null,
+  });
+  assert.strictEqual(asked(posted).length, 5);
+  send(win, {type: 'brandLogos', machine: 'box', digest: LOOP.logos, ...LOOP_LOGOS});
+  assert.deepStrictEqual(greeting(win), {...LOOP_GREETING, ...LOOP_LOGOS});
+  // A machine that answers with another version than it names is
+  // asked once per report, not in a loop.
+  machines(win, {brand: next});
+  assert.strictEqual(asked(posted).length, 6);
+  send(win, {type: 'brandLogos', machine: 'box', digest: LOOP.logos, ...LOOP_LOGOS});
+  assert.deepStrictEqual(greeting(win), {
+    productName: 'Loop Two', logo: null, logoDark: null,
+  });
+  assert.strictEqual(asked(posted).length, 6);
+  machines(win, {brand: LOOP});
+  assert.deepStrictEqual(greeting(win), {...LOOP_GREETING, ...LOOP_LOGOS});
+  assert.strictEqual(asked(posted).length, 6);
+  win.close();
+  console.log('  ok - the pictures of a replaced brand are not kept for the new one');
 }
 
 function testAMachineWithTheSamePicturesOrNoBrand() {
@@ -145,7 +219,7 @@ function testAMachineWithTheSamePicturesOrNoBrand() {
   machines(win, {brand: {productName: 'Twin', tagline: 'Same art.', logos: 'own-pictures'}});
   pickMachine(win, 'box');
   assert.deepStrictEqual(greeting(win), {
-    title: 'Welcome to Twin', tagline: 'Same art.', logo: OWN.logo, logoDark: OWN.logoDark,
+    productName: 'Twin', logo: OWN.logo, logoDark: OWN.logoDark,
   });
   assert.deepStrictEqual(asked(posted), []);
   win.close();
@@ -259,6 +333,7 @@ function testAFetchLostWithItsConnectionIsAskedAgain() {
 
 function main() {
   testAChatOnAMachineGreetsWithItsBrand();
+  testPicturesOfAReplacedBrandAreNotKept();
   testAMachineWithTheSamePicturesOrNoBrand();
   testPicturesAreFetchedForAWelcomeScreenOnScreen();
   testARefusedFetchIsAskedAgain();

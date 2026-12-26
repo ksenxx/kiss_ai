@@ -24,6 +24,7 @@ dir is a folder like any other, its files guarded like tracked ones.
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -41,22 +42,28 @@ from kiss.agents.sorcar.edit_guards import (
 from kiss.agents.sorcar.shell_scan import SimpleCommand, resolve, simple_commands
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.kiss_tmp import kiss_tmp_dir
-from kiss.core.processes import bash_version
+from kiss.core.processes import bash_version, find_bash
 from kiss.tests.conftest import host_sed_is_gnu, posix_only
 
 pytestmark = posix_only("bash, GNU sed and python3 are the oracles")
 
 _BODY = "<<'EOF'\nbody\nEOF\n"
-_BASH_VERSION = bash_version()
+_BASH = find_bash() or "bash"
+_BASH_VERSION = bash_version(_BASH)
 _BASH_4 = pytest.mark.skipif(
     _BASH_VERSION < (4, 0), reason="this Bash feature was added after Bash 3.2",
 )
 
 
 def _created(tmp_path: Path, command: str) -> set[str]:
-    """The files *command* leaves under *tmp_path* when bash runs it there."""
-    subprocess.run(["bash", "-c", command], cwd=tmp_path, check=False, capture_output=True,
-                   env={"PATH": "/usr/bin:/bin"})
+    """The files *command* leaves under *tmp_path* when bash runs it there.
+
+    It runs on the Bash whose version the skips read, with the ``PATH`` the
+    ``sed`` probe saw, so a nested ``bash`` or ``sed`` is the probed one too.
+    The exit status is not checked: some cases fail after writing their file.
+    """
+    subprocess.run([_BASH, "-c", command], cwd=tmp_path, check=False, capture_output=True,
+                   env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, timeout=30)
     return {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file()}
 
 
@@ -113,13 +120,8 @@ def test_assigned_variables_resolve_to_the_file_bash_writes(
         )
     else:
         assert heredoc_targets(command) == [expected]
-        [target] = [c.outputs[0] for c in simple_commands(command, "/w") if c.outputs]
-        assert resolve(target_cwd(command), target) == f"/w/{expected}"
-
-
-def target_cwd(command: str) -> str | None:
-    """The directory the ``cat`` of *command* runs in, as the scanner sees it."""
-    return next(c.cwd for c in simple_commands(command, "/w") if c.program() == "cat")
+        [writer] = [c for c in simple_commands(command, "/w") if c.outputs]
+        assert resolve(writer.cwd, writer.outputs[0]) == f"/w/{expected}"
 
 
 @pytest.mark.parametrize("command", [
@@ -206,7 +208,7 @@ def test_values_only_the_shell_knows_stay_unresolved(command: str) -> None:
     ('TU=tmp/x; read "T$(printf U)" <<< notes.md; cat > $TU/f ' + _BODY, "notes.md/f"),
     ('T=tmp/x; read -a"$(printf T)" <<< notes.md; cat > $T/f ' + _BODY, "notes.md/f"),
     ('T=tmp/x; export "$(printf T)=notes.md"; cat > $T/f ' + _BODY, "notes.md/f"),
-    ('read "$(printf PWD)" <<< "$PWD/notes.md"; cat > $PWD/f ' + _BODY, "notes.md/f"),
+    ('read "$(printf PWD)" <<< "$PWD/notes.md"; cat > "$PWD"/f ' + _BODY, "notes.md/f"),
     ('read "$(printf IFS)" <<< /; T=tmp/x; cat > $T/f ' + _BODY, None),
     # S10-F3, review round 1: an attribute transforms what is assigned, so the assignment
     # after it sees another value than the one written (the review's three cases), whatever
@@ -286,12 +288,14 @@ def test_an_optimistic_scan_keeps_what_a_list_assigned() -> None:
     them, since the list may not have run through.  Builtins that assign a value
     only the shell knows, and a compound command's body, stay unknown to both."""
     command = "cd /w && T=tmp/x && tail $T/a; cp $T/a ../../$T/; false || cd /v; cp b $T/c"
-    conservative = [c.words[-1].text for c in simple_commands(command, "/r")]
-    optimistic = [c.words[-1].text for c in simple_commands(command, "/r", optimistic=True)]
-    assert conservative == ["/w", "T=tmp/x", "tmp/x/a", "../../$T/", "false", "/v", "$T/c"]
-    assert optimistic == ["/w", "T=tmp/x", "tmp/x/a", "../../tmp/x/", "false", "/v", "tmp/x/c"]
-    assert [c.cwd for c in simple_commands(command, "/r")][-1] is None
-    assert [c.cwd for c in simple_commands(command, "/r", optimistic=True)][-1] == "/v"
+    conservative = simple_commands(command, "/r")
+    optimistic = simple_commands(command, "/r", optimistic=True)
+    assert [c.words[-1].text for c in conservative] == [
+        "/w", "T=tmp/x", "tmp/x/a", "../../$T/", "false", "/v", "$T/c"]
+    assert [c.words[-1].text for c in optimistic] == [
+        "/w", "T=tmp/x", "tmp/x/a", "../../tmp/x/", "false", "/v", "tmp/x/c"]
+    assert conservative[-1].cwd is None
+    assert optimistic[-1].cwd == "/v"
     for unknown in ("T=tmp/x; read -r T <<< n; cp a $T/b", "if x; then T=tmp/x; fi; cp a $T/b",
                     "T=tmp/x; for T in n; do :; done; cp a $T/b"):
         assert simple_commands(unknown, "/r", optimistic=True)[-1].words[-1].text == "$T/b"
@@ -379,9 +383,11 @@ def scratch() -> Path:
 @pytest.mark.skipif(not host_sed_is_gnu(), reason="GNU sed is the oracle")
 def test_multiline_sed_runs_on_a_scratch_file_only(work: Path, scratch: Path) -> None:
     tools = UsefulTools(work_dir=str(work))
-    out = tools.Bash(f"sed -i 's/one/&\\ntwo/' {scratch}/notes.md", "scratch")
+    folder = shlex.quote(str(scratch))  # TMPDIR may hold a space
+    out = tools.Bash(f"sed -i 's/one/&\\ntwo/' {folder}/notes.md", "scratch")
     assert "REFUSED" not in out and (scratch / "notes.md").read_text() == "one\ntwo\n"
-    out = tools.Bash(f"T={scratch}; sed -i 's/two/&\\nthree/' $T/notes.md", "scratch, variable")
+    out = tools.Bash(f"T={folder}; sed -i 's/two/&\\nthree/' \"$T\"/notes.md",
+                     "scratch, variable")
     assert "REFUSED" not in out
     assert (scratch / "notes.md").read_text() == "one\ntwo\nthree\n"
     # a tracked file is refused, and so is one in tmp/ of the work dir
@@ -394,7 +400,7 @@ def test_multiline_sed_runs_on_a_scratch_file_only(work: Path, scratch: Path) ->
     # holds under both readings (review 2026-11-04 follow-up 2 F1).
     for brace in ("{fd}", "11"):
         (work / brace).write_text("one\n")
-        out = tools.Bash(f"sed -i 's/one/&\\ntwo/' {scratch}/notes.md {brace}>tmp/log", "operand")
+        out = tools.Bash(f"sed -i 's/one/&\\ntwo/' {folder}/notes.md {brace}>tmp/log", "operand")
         assert out.startswith("REFUSED: the `sed -i` call did NOT run"), out
         assert (work / brace).read_text() == "one\n"
     out = tools.Bash("{fd}>tmp/log sed -i 's/one/&\\ntwo/' notes.md", "before the command")
@@ -402,7 +408,7 @@ def test_multiline_sed_runs_on_a_scratch_file_only(work: Path, scratch: Path) ->
     assert (work / "notes.md").read_text() == "one\n"
     # The file need not have been shown: a one-substitution sed on a scratch
     # file is applied as the Edit it stands for, unread.
-    out = tools.Bash(f"sed -i 's/three/3/' {scratch}/notes.md", "mechanical")
+    out = tools.Bash(f"sed -i 's/three/3/' {folder}/notes.md", "mechanical")
     assert out.startswith("Applied as Edit(") and (
         (scratch / "notes.md").read_text() == "one\ntwo\n3\n")
     for tracked in ("notes.md", "tmp/notes.md"):
@@ -449,12 +455,14 @@ def test_python_heredoc_rewrites_a_scratch_file_only(work: Path, scratch: Path) 
     # the python command's own here-document, and its relative path resolves
     # from the directory the ``cd`` left it in.
     (scratch / "notes.md").write_text("one\n")
-    around = f"cd {scratch} && " + _REWRITE.format(path="notes.md") + "\ngrep -c uno notes.md"
+    around = (f"cd {shlex.quote(str(scratch))} && " + _REWRITE.format(path="notes.md")
+              + "\ngrep -c uno notes.md")
     out = tools.Bash(around, "cd before, grep after")
     assert out.strip() == "1" and (scratch / "notes.md").read_text() == "uno\n"
     assert (work / "notes.md").read_text() == "one\n"
     leaving = os.path.relpath(work / "notes.md", scratch)  # ../../<...>/notes.md
-    out = tools.Bash(f"cd {scratch} && " + _REWRITE.format(path=leaving), "cd, then tracked")
+    out = tools.Bash(f"cd {shlex.quote(str(scratch))} && " + _REWRITE.format(path=leaving),
+                     "cd, then tracked")
     assert out.startswith("REFUSED: the python heredoc did NOT run")
     assert (work / "notes.md").read_text() == "one\n"
     # an expanding here-document (unquoted delimiter) with a ``$`` is unknown text
@@ -479,7 +487,7 @@ def test_python_heredoc_rewrites_a_scratch_file_only(work: Path, scratch: Path) 
     (scratch / "notes.md").write_text("one\n")
     moved = _REWRITE.format(path="notes.md").replace(
         "import re\n", f"import re, os\nos.chdir({str(work)!r})\n")
-    out = tools.Bash(f"cd {scratch} && " + moved, "cd, then chdir back")
+    out = tools.Bash(f"cd {shlex.quote(str(scratch))} && " + moved, "cd, then chdir back")
     assert out.startswith("REFUSED: the python heredoc did NOT run")
     assert (work / "notes.md").read_text() == "one\n"
     assert (scratch / "notes.md").read_text() == "one\n"
@@ -541,7 +549,9 @@ def test_a_python_rewrite_too_deep_to_read_is_refused_not_raised() -> None:
         assert refusal is not None and refusal.startswith("REFUSED: the python heredoc did NOT run")
 
 
-def test_a_heredoc_copying_python_rewrite_text_is_data(work: Path) -> None:
+def test_a_heredoc_copying_python_rewrite_text_is_data(
+    work: Path, tmp_path_factory: pytest.TempPathFactory,
+) -> None:
     # The body a ``cat`` copies into a new script is data, not a python
     # heredoc the command runs (audit 2026-11-04 S5 F13): the copy runs...
     tools = UsefulTools(work_dir=str(work))
@@ -555,7 +565,11 @@ def test_a_heredoc_copying_python_rewrite_text_is_data(work: Path) -> None:
     assert (work / "notes.md").read_text() == "one\n"
     # ...while the same text outside a here-document body (a quoted string the
     # scanner does not read into) keeps the refusal.
-    quoted = "bash -c '" + script.replace("<<'EOF'", "<<EOF") + "'"
+    quoted = "bash -c " + shlex.quote(script)
+    oracle = tmp_path_factory.mktemp("oracle")  # unguarded, the command is the rewrite
+    (oracle / "notes.md").write_text("one\n")
+    _created(oracle, quoted)
+    assert (oracle / "notes.md").read_text() == "uno\n"
     assert rewrite_guard(quoted, str(work), lambda path: True) is not None
     assert tools.Bash(quoted, "quoted").startswith("REFUSED: the python heredoc did NOT run")
     assert (work / "notes.md").read_text() == "one\n"
@@ -616,10 +630,11 @@ def test_a_heredoc_copying_python_rewrite_text_is_data(work: Path) -> None:
 
 def test_heredoc_copies_through_a_variable_reach_scratch_files(work: Path, scratch: Path) -> None:
     tools = UsefulTools(work_dir=str(work))
-    create = f"T={scratch}/probe; mkdir -p $T; cat > $T/s.py <<'EOF'\nprint(1)\nEOF"
+    folder = shlex.quote(str(scratch))  # TMPDIR may hold a space
+    create = f'T={folder}/probe; mkdir -p "$T"; cat > "$T"/s.py <<\'EOF\'\nprint(1)\nEOF'
     out = tools.Bash(create, "create")
     assert "REFUSED" not in out and (scratch / "probe" / "s.py").read_text() == "print(1)\n"
-    out = tools.Bash(f"P={scratch}/notes.md; cat >> $P <<'EOF'\ntwo\nEOF", "append")
+    out = tools.Bash(f"P={folder}/notes.md; cat >> \"$P\" <<'EOF'\ntwo\nEOF", "append")
     assert "REFUSED" not in out and (scratch / "notes.md").read_text() == "one\ntwo\n"
     # a tracked file is refused, and so is one in tmp/ of the work dir
     for tracked in ("notes.md", "tmp/notes.md"):

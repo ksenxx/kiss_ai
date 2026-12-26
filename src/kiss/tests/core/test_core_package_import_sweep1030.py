@@ -14,12 +14,12 @@ first use, and ``from kiss.core import Config, KISSError`` still works.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 
 import kiss.core
 from kiss.core import config, kiss_error
+from kiss.tests.conftest import source_pinned_env
 
 _PROBE = """
 import os, sys
@@ -32,7 +32,8 @@ print(loaded, DEFAULT_CONFIG.OPENAI_API_KEY)
 
 
 def test_importing_the_packages_leaves_the_config_unbuilt() -> None:
-    env = {k: v for k, v in os.environ.items() if k != "OPENAI_API_KEY"}
+    env = source_pinned_env()
+    env.pop("OPENAI_API_KEY", None)
     out = subprocess.run(
         [sys.executable, "-c", _PROBE],
         capture_output=True,

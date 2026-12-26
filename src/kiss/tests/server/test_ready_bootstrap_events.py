@@ -65,11 +65,15 @@ class TestReadyBootstrapEvents(_ServerTestBase):
         self.assertEqual(tips[0]["connId"], "c1")
         self.assertEqual(tips[0]["tips"], ["Hello from the daemon."])
         self.assertIs(tips[0]["show"], True)
+        self.assertIs(tips[0]["optOut"], False)
         self.assertEqual(tips[0]["version"], expected_tips["version"])
 
     async def test_opt_out_marker_turns_show_off(self) -> None:
         """``$KISS_HOME/TIPS_DISABLED`` (written by the ``tipsOptOut``
-        API on either surface) keeps the tips closed on every surface."""
+        API on either surface) keeps the tips closed on every surface,
+        and reaches the page as ``optOut`` (``tips.js`` ``readOptOut``),
+        so a browser without its own stored copy still shows the
+        "don't show again" box ticked."""
         with tempfile.TemporaryDirectory() as tmp:
             tips_file = Path(tmp) / "TIPS.md"
             tips_file.write_text("# Tip\n\nHello.\n")
@@ -85,6 +89,7 @@ class TestReadyBootstrapEvents(_ServerTestBase):
         self.assertEqual(len(tips), 1)
         self.assertEqual(tips[0]["tips"], ["Hello."])
         self.assertIs(tips[0]["show"], False)
+        self.assertIs(tips[0]["optOut"], True)
 
 
 class TestSubmitForwardsEditorContext(_ServerTestBase):

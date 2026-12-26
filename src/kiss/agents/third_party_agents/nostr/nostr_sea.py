@@ -89,33 +89,29 @@ class NostrChannelBackend(ToolMethodBackend):
             self._connection_info = "No Nostr config found."
             return False
         # The relay list is the stored sign-in's, whether or not its key can be loaded.
-        self._stored_key = cfg["private_key"]
-        self._relays = _relay_list(cfg.get("relays", _DEFAULT_RELAYS))
+        relays = _relay_list(cfg.get("relays", _DEFAULT_RELAYS))
         try:
-            key = _parse_key(self._stored_key)
-            public_key = key.public_key.hex()
+            key = _parse_key(cfg["private_key"])
         except Exception as e:
-            self._private_key, self._public_key = None, ""
+            self._use(cfg["private_key"], relays, None)
             self._connection_info = f"Nostr key load failed: {e}"
             return False
-        self._private_key, self._public_key = key, public_key
+        self._use(cfg["private_key"], relays, key)
         self._connection_info = f"Nostr key loaded, pubkey: {self._public_key[:16]}..."
         return True
 
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Poll Nostr relays for new events (basic implementation)."""
-        return [], oldest
+    def _use(self, stored_key: str, relays: list[str], key: Any) -> None:
+        """Make the sign-in stored as *stored_key* with *relays* this backend's.
 
-    def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
-        """Publish a Nostr note."""
-        self.publish_note(text)
-
-    def is_from_bot(self, msg: dict[str, Any]) -> bool:
-        """Check if event is from this key."""
-        sender = msg.get("user") or msg.get("pubkey", "")
-        return bool(self._public_key and sender == self._public_key)
+        Args:
+            stored_key: The stored key text (``""`` once signed out).
+            relays: The sign-in's relay list.
+            key: The loaded pynostr private key, or ``None`` when it
+                cannot be loaded.
+        """
+        public_key = key.public_key.hex() if key is not None else ""
+        self._stored_key, self._relays = stored_key, relays
+        self._private_key, self._public_key = key, public_key
 
     def _publish_signed_event(self, event: Any) -> None:
         """Publish an already-signed event to all configured relays (pynostr flow)."""
@@ -277,7 +273,8 @@ class NostrChannelBackend(ToolMethodBackend):
         config's lock: the edits of two agents are both kept, and a
         sign-out is not undone.  Nothing is written for a key that was
         signed out or replaced meanwhile, and the backend's own list
-        changes only once the new one is stored.
+        changes only once the new one is stored, under the same lock, so
+        the list it keeps is the one stored last.
 
         Args:
             relay_url: The relay to add or remove.
@@ -306,9 +303,9 @@ class NostrChannelBackend(ToolMethodBackend):
                     write_private_file(
                         path, json.dumps({**cfg, "relays": ",".join(relays)}, indent=2)
                     )
+                    self._relays = relays
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
-        self._relays = relays
         return json.dumps({"ok": True, "relays": relays})
 
     def add_relay(self, relay_url: str) -> str:
@@ -392,10 +389,15 @@ class NostrAgent(BaseChannelAgent):
             try:
                 pk_str = private_key.strip()
                 pk = _parse_key(pk_str)
-                # Saved first, then loaded like any stored sign-in: a key that
-                # cannot be stored is not the agent's.
-                _config.save({"private_key": pk_str, "relays": relays.strip()})
-                agent._backend.connect()
+                # Stored and made the backend's under one lock: a key that cannot
+                # be stored is not the agent's, and a sign-in or sign-out of
+                # another agent lands before both or after both.
+                with config_file_lock(_config.path):
+                    write_private_file(
+                        _config.path,
+                        json.dumps({"private_key": pk_str, "relays": relays.strip()}, indent=2),
+                    )
+                    agent._backend._use(pk_str, _relay_list(relays), pk)
                 return json.dumps(
                     {
                         "ok": True,
@@ -412,10 +414,9 @@ class NostrAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._private_key = None
-            agent._backend._public_key = ""
-            agent._backend._stored_key = ""
+            with config_file_lock(_config.path):
+                _config.path.unlink(missing_ok=True)
+                agent._backend._use("", [], None)
             return "Nostr configuration cleared."
 
         return [check_nostr_auth, authenticate_nostr, clear_nostr_auth]

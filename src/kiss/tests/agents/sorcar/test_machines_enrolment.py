@@ -25,7 +25,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import random
 import socket
 import ssl
 import subprocess
@@ -47,15 +46,18 @@ from websockets.sync.server import Server, ServerConnection, serve
 
 from kiss.agents.sorcar import local_endpoint, machine_channel
 from kiss.agents.sorcar import machines as mach
+from kiss.agents.sorcar.chrome_bridge import _release_server
 from kiss.core import pqc
 from kiss.server import machine_enrolment, users
 from kiss.server.web_server import _AUTH_FAIL_MAX, RemoteAccessServer
 from kiss.tests import link_stand_in
+from kiss.tests.conftest import wait_for
 from kiss.tests.local_ws import make_test_tls
 from kiss.tests.remote_daemon import (
     _STDERR_FILE,
     RemoteDaemon,
-    require_test_home,
+    forget_machines,
+    held_by,
     start_remote_daemon,
 )
 from kiss.tests.server.pause import LineStep, Pause, Pauses, on_thread
@@ -75,11 +77,17 @@ LOCKED = "takes no sign-in for a while"
 GONE = "This machine is no longer registered here."
 """What a daemon tells a link of a machine it has forgotten before it closes the link."""
 
-ASK_MACHINES = {"type": "getMachines"}
-"""A command every admitted link may send; the daemon answers it with ``machines``."""
+OWNERS = {"user": "", "isOwner": True}
+"""What a link says of a command of its machine's owner, who is signed in nowhere: whose it is."""
+
+ASK_MACHINES = {"type": "getMachines", **OWNERS}
+"""What every admitted link may send for its owner; the daemon answers it with ``machines``."""
 
 PING = {"type": "ping"}
 """A command the daemon answers with ``pong``, a frame it never sends unasked."""
+
+OWNERS_PING = {**PING, **OWNERS}
+"""The owner's ``ping``: what is queued is told after the owner's first request on a new socket."""
 
 GUEST = "guest@example.com"
 """A user of a machine that asks to be enrolled, whom no daemon here lets sign in."""
@@ -154,7 +162,7 @@ class Relay:
         self.alter = ""
         self.drop = ""
         self.passages: list[Passage] = []
-        self._server, self.url, self.ca_file = _serve_tls(tmp, self._handle)
+        self._server, self._serving, self.url, self.ca_file = _serve_tls(tmp, self._handle)
 
     def _handle(self, machine: ServerConnection) -> None:
         """Dial the daemon for the connection *machine* and pass messages until an end goes."""
@@ -170,9 +178,10 @@ class Relay:
             down.start()
             try:
                 self._forward(passage, "up")
-                down.join()
             finally:
-                passage.over.set()
+                down.join(30.0)  # the daemon end is closed: its pump ends within a close timeout
+                if not down.is_alive():  # over only once nothing appends to passage.seen
+                    passage.over.set()
 
     def _forward(self, passage: Passage, direction: str) -> None:
         """Pass on what one end of *passage* sends until it goes, then hang up on the other."""
@@ -202,17 +211,24 @@ class Relay:
         (passage.daemon if direction == "up" else passage.machine).send(message)
 
     def close(self) -> None:
-        """Stop taking connections."""
-        self._server.shutdown()
+        """Stop taking connections; hang up on both ends of every connection, await its pumps."""
+        _release_server(self._server, self._serving)
+        for passage in self.passages:
+            passage.machine.close()
+            passage.daemon.close()
+        for passage in self.passages:
+            assert passage.over.wait(30.0), "a pump of the relay did not end"
 
 
-def _serve_tls(tmp: Path, handler: Callable[[ServerConnection], None]) -> tuple[Server, str, Path]:
+def _serve_tls(
+    tmp: Path, handler: Callable[[ServerConnection], None],
+) -> tuple[Server, threading.Thread, str, Path]:
     """Serve *handler* over ``wss://`` on a loopback port, with a certificate made in *tmp*.
 
     Returns:
-        The server (the caller shuts it down), the ``https://`` URL a
-        machine registers it at, and the file of the CA of its
-        certificate.
+        The server and the thread serving it (the caller releases both
+        with ``_release_server``), the ``https://`` URL a machine
+        registers it at, and the file of the CA of its certificate.
     """
     tmp.mkdir(exist_ok=True)
     certfile, keyfile, ca_file = make_test_tls(tmp)
@@ -220,8 +236,9 @@ def _serve_tls(tmp: Path, handler: Callable[[ServerConnection], None]) -> tuple[
     ctx.load_cert_chain(certfile, keyfile)
     ctx.num_tickets = 0  # as link_stand_in: a late ticket loses the sync client's upgrade
     server = serve(handler, "127.0.0.1", 0, ssl=ctx)
-    threading.Thread(target=server.serve_forever, name="wss-server", daemon=True).start()
-    return server, f"https://127.0.0.1:{server.socket.getsockname()[1]}", ca_file
+    serving = threading.Thread(target=server.serve_forever, name="wss-server", daemon=True)
+    serving.start()
+    return server, serving, f"https://127.0.0.1:{server.socket.getsockname()[1]}", ca_file
 
 
 def _play_daemon(ws: ServerConnection, key: str) -> None:
@@ -251,11 +268,11 @@ def _play_daemon(ws: ServerConnection, key: str) -> None:
 @contextmanager
 def _impostor(tmp: Path, key: str = "") -> Iterator[str]:
     """Serve :func:`_play_daemon`, which *key* is for, over ``wss://``; yield its URL."""
-    server, url, _ca = _serve_tls(tmp, partial(_play_daemon, key=key))
+    server, serving, url, _ca = _serve_tls(tmp, partial(_play_daemon, key=key))
     try:
         yield url
     finally:
-        server.shutdown()
+        _release_server(server, serving)
 
 
 def _altered(sealed: bytes) -> bytes:
@@ -264,25 +281,12 @@ def _altered(sealed: bytes) -> bytes:
     return sealed[:middle] + bytes((sealed[middle] ^ 1,)) + sealed[middle + 1:]
 
 
-def _forget_everything() -> None:
-    """Leave this machine with no registered machine, no pin and no open link.
-
-    Only the home of a test session is emptied: one that is not under
-    the temp directory is somebody's own, and the test fails instead.
-    """
-    home = require_test_home()
-    mach.save_machines([])
-    pins = home / mach.MACHINE_CERTS_DIR
-    for pin in pins.iterdir() if pins.is_dir() else ():
-        pin.unlink(missing_ok=True)
-
-
 @pytest.fixture(autouse=True)
 def _empty_registry() -> Iterator[None]:
     """Every test starts and ends with nothing registered on this machine."""
-    _forget_everything()
+    forget_machines()
     yield
-    _forget_everything()
+    forget_machines()
 
 
 @contextmanager
@@ -333,18 +337,21 @@ def local_only(tmp_path: Path) -> Iterator[Path]:
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, name="local-only-daemon", daemon=True)
     thread.start()
-    server = RemoteAccessServer(
-        host="127.0.0.1", port=0, work_dir=str(tmp_path),
-        local_endpoint_file=tmp_path / local_endpoint.LOCAL_ENDPOINT_FILE,
-    )
-    asyncio.run_coroutine_threadsafe(server.start_private_async(), loop).result(timeout=30)
     try:
-        yield tmp_path
+        server = RemoteAccessServer(
+            host="127.0.0.1", port=0, work_dir=str(tmp_path),
+            local_endpoint_file=tmp_path / local_endpoint.LOCAL_ENDPOINT_FILE,
+        )
+        started = asyncio.run_coroutine_threadsafe(server.start_private_async(), loop)
+        try:
+            started.result(timeout=30)
+            yield tmp_path
+        finally:  # also after a start that timed out: the stop waits for it under the lock
+            asyncio.run_coroutine_threadsafe(server.stop_async(), loop).result(timeout=30)
     finally:
-        asyncio.run_coroutine_threadsafe(server.stop_async(), loop).result(timeout=30)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=10)
-        loop.close()
+        loop.close()  # raises while the loop still runs: the thread did not end
 
 
 @pytest.fixture
@@ -369,18 +376,9 @@ def tunnelled(relay: Relay) -> mach.Machine:
     return mach.add_and_introduce("box", relay.url, PASSWORD).machine
 
 
-def _held_by(daemon: RemoteDaemon) -> list[dict[str, Any]]:
-    """Return the entries of the machines in the ``machines.json`` of *daemon*'s home."""
-    try:
-        text = (daemon.home / mach.MACHINES_FILE).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return []
-    return list(json.loads(text)["machines"])
-
-
 def _names_held_by(daemon: RemoteDaemon) -> list[str]:
     """Return the names of the machines registered on the machine of *daemon*."""
-    return [entry["name"] for entry in _held_by(daemon)]
+    return [entry["name"] for entry in held_by(daemon)]
 
 
 def _ghost_card() -> dict[str, str]:
@@ -393,10 +391,11 @@ def _ask(client: Connection, command: dict[str, Any], reply_type: str) -> dict[s
     """Send *command* on *client* and return the first frame of *reply_type* that follows."""
     client.send(json.dumps(command))
     deadline = time.monotonic() + 10.0
-    while True:
-        frame: dict[str, Any] = json.loads(client.recv(timeout=deadline - time.monotonic()))
+    while (remaining := deadline - time.monotonic()) > 0:
+        frame: dict[str, Any] = json.loads(client.recv(timeout=remaining))
         if frame.get("type") == reply_type:
             return frame
+    pytest.fail(f"no {reply_type!r} frame within 10 seconds")
 
 
 def _until_closed(client: Connection) -> list[dict[str, Any]]:
@@ -407,12 +406,13 @@ def _until_closed(client: Connection) -> list[dict[str, Any]]:
     frames: list[dict[str, Any]] = []
     deadline = time.monotonic() + 10.0
     try:
-        while True:
-            frames.append(json.loads(client.recv(timeout=deadline - time.monotonic())))
+        while (remaining := deadline - time.monotonic()) > 0:
+            frames.append(json.loads(client.recv(timeout=remaining)))
     except ConnectionClosed:
         return frames
     except TimeoutError:
-        pytest.fail(f"the connection stayed open; it gave {frames}")
+        pass
+    pytest.fail(f"the connection stayed open; it gave {frames}")
 
 
 def _refusal(machine: mach.Machine, pin: Path | None = None) -> str:
@@ -461,7 +461,7 @@ def _remove_there(daemon: RemoteDaemon) -> None:
     name this machine has there; the daemon is told nothing and finds
     its registry changed.
     """
-    [name] = [e["name"] for e in _held_by(daemon) if e["key"] == mach.own_card()["key"]]
+    [name] = [e["name"] for e in held_by(daemon) if e["key"] == mach.own_card()["key"]]
     code = (
         "import sys; from kiss.agents.sorcar import machines; "
         "machines.remove_and_tell(sys.argv[1])"
@@ -488,13 +488,12 @@ def _set_password_there(daemon: RemoteDaemon, password: str) -> None:
     )
 
 
-def _closed_port() -> int:
-    """Return a loopback port nothing listens on, below the ports an OS hands out by itself."""
-    while True:
-        port = random.randrange(21000, 32000)
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", port)) != 0:
-                return port
+@contextmanager
+def _closed_port() -> Iterator[int]:
+    """Yield a loopback port held bound and not listening: every dial to it is refused."""
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        yield held.getsockname()[1]
 
 
 def _legacy_entry(daemon: RemoteDaemon, password: str) -> dict[str, str]:
@@ -535,9 +534,13 @@ class Enroller:
         self.card = {"name": "raw", "url": "https://127.0.0.1:9", "key": key}
         hello, kem = machine_channel.new_hello("raw", self._key.public, True)
         self._client = _connection_to(daemon.home)
-        self._client.send(json.dumps({"type": "auth", "machine": hello.fields()}))
-        answer = json.loads(self._client.recv(timeout=10.0))
-        self._session, _ = machine_channel.accept(hello, kem, answer, None)
+        try:
+            self._client.send(json.dumps({"type": "auth", "machine": hello.fields()}))
+            answer = json.loads(self._client.recv(timeout=10.0))
+            self._session, _ = machine_channel.accept(hello, kem, answer, None)
+        except BaseException:
+            self._client.close()  # no caller holds the enroller yet to close it
+            raise
         self._channel = self._session.channel(client=True)
 
     def prove(self, password: str) -> dict[str, Any]:
@@ -618,7 +621,7 @@ def test_adding_by_url_and_password_links_the_two_machines(remote: RemoteDaemon)
     text = mach.machines_file().read_text(encoding="utf-8")
     assert json.loads(text)["machines"] == [{"name": "box", "url": remote.url, "key": box.key}]
     assert PASSWORD not in text
-    assert mach.own_card()["key"] in [entry["key"] for entry in _held_by(remote)]
+    assert mach.own_card()["key"] in [entry["key"] for entry in held_by(remote)]
     assert PASSWORD not in (remote.home / mach.MACHINES_FILE).read_text(encoding="utf-8")
     assert mach.added_summary(added).startswith(
         f"Added box: dialled at {remote.url}, key {box.fingerprint()}."
@@ -647,7 +650,7 @@ def test_a_wrong_password_registers_nothing_and_counts_toward_the_lockout(
         mach.add_and_introduce("box", private.url, "not the password")
     assert mach.load_machines() == []
     assert not mach.Machine("box").cert_file().exists()
-    assert _held_by(private) == []
+    assert held_by(private) == []
 
     box = mach.add_and_introduce("box", private.url, PASSWORD).machine
     for _ in range(_AUTH_FAIL_MAX - 1):
@@ -659,7 +662,7 @@ def test_a_wrong_password_registers_nothing_and_counts_toward_the_lockout(
         page.send(json.dumps({"type": "auth", "password": PASSWORD}))
         assert [frame["type"] for frame in _until_closed(page)] == ["auth_locked"]
     assert [machine.name for machine in mach.load_machines()] == ["box"]
-    assert [entry["key"] for entry in _held_by(private)] == [mach.own_card()["key"]]
+    assert [entry["key"] for entry in held_by(private)] == [mach.own_card()["key"]]
 
     mach.close_links()  # the next request dials: no socket from before the lockout answers it
     assert mach.link_for(box).request(ASK_MACHINES, "machines")["machines"]
@@ -682,7 +685,7 @@ def test_a_lockout_that_engages_during_an_enrolment_holds_the_right_password_off
         with pytest.raises(ConnectionClosed):
             waiting.recv()
     assert (refused["type"], refused["retry_after"] > 0) == ("auth_locked", True)
-    assert _held_by(private) == []
+    assert held_by(private) == []
 
 
 @pytest.mark.parametrize("says", [PING, None], ids=["another command", "nothing"])
@@ -700,7 +703,7 @@ def test_a_machine_that_proved_the_password_is_enrolled_only_when_it_asks(
             raw.send(says)
             with pytest.raises(ConnectionClosed):
                 raw.recv()
-    assert raw.card["key"] not in [entry["key"] for entry in _held_by(remote)]
+    assert raw.card["key"] not in [entry["key"] for entry in held_by(remote)]
 
 
 @pytest.mark.parametrize(("change", "error"), [
@@ -735,7 +738,7 @@ def test_a_malformed_enrolment_request_enrols_nobody(
         with pytest.raises(ConnectionClosed):
             raw.recv()
     assert reply == {"error": error}
-    held = [entry["key"] for entry in _held_by(remote)]
+    held = [entry["key"] for entry in held_by(remote)]
     assert raw.card["key"] not in held and ghost["key"] not in held
     config = json.loads((remote.home / "config.json").read_text(encoding="utf-8"))
     assert GUEST not in config.get("allowed_users", [])
@@ -750,7 +753,7 @@ def test_a_machine_cannot_enrol_under_another_machine_s_key(remote: RemoteDaemon
     the request and keeps the entry as it was.
     """
     mach.add_and_introduce("box", remote.url, PASSWORD)
-    held = _held_by(remote)
+    held = held_by(remote)
     renewed = {**mach.own_card(), "url": "https://127.0.0.1:9"}
     with closing(Enroller(remote)) as raw:
         assert raw.prove(PASSWORD)["type"] == "auth_ok"
@@ -759,7 +762,7 @@ def test_a_machine_cannot_enrol_under_another_machine_s_key(remote: RemoteDaemon
     assert reply == {
         "error": "the enrolment request is for another machine than the one that signed the link",
     }
-    assert _held_by(remote) == held
+    assert held_by(remote) == held
 
 
 def test_a_password_changed_before_the_request_enrols_nobody(private: RemoteDaemon) -> None:
@@ -775,7 +778,7 @@ def test_a_password_changed_before_the_request_enrols_nobody(private: RemoteDaem
         raw.send({"type": "machineEnrol", "request": {"card": raw.card}})
         reply = raw.recv()
     assert reply == {"error": "that is not the remote password of the machine"}
-    assert _held_by(private) == []
+    assert held_by(private) == []
 
 
 def _no_link(frame: dict[str, Any]) -> dict[str, Any]:
@@ -790,24 +793,27 @@ def test_a_tunnel_cannot_change_what_a_link_is_for(relay: Relay, tunnelled: mach
     that it is none.  A daemon that believed it would take the link
     for a program of its own machine and serve what the link forwards
     for a guest as its owner's.  The daemon answers the guest's
-    ``getRecommendations`` as it answers a guest: only the owner may.
-    The guest is one the daemon lets sign in (:data:`ALLOWED`).
+    ``getSkills`` as it answers a guest: only the owner may.  (The
+    installed skills are the owner's to read on every daemon; the
+    recommendations are each user's own where a daemon serves
+    several.)  The guest is one the daemon lets sign in
+    (:data:`ALLOWED`).
     """
     relay.rewrite = _no_link
     link = mach.MachineLink(tunnelled)
     try:
-        asked = {"type": "getRecommendations", "user": ALLOWED, "tabUser": ALLOWED}
-        reply = link.request(asked, "recommendations")
+        asked = {"type": "getSkills", "user": ALLOWED, "tabUser": ALLOWED}
+        reply = link.request(asked, "skills")
     finally:
         link.close()
-    assert reply.get("error") == users.OWNER_ONLY
+    assert (reply.get("error"), reply.get("skills")) == (users.OWNER_ONLY, [])
 
 
 def test_a_machine_that_names_no_role_still_speaks_for_its_users(remote: RemoteDaemon) -> None:
     """Whatever a machine's finish says its connection is for, the daemon keeps the users it names.
 
     This machine's finish names no role at all.  The daemon admits it
-    and answers the ``getRecommendations`` it forwards for a guest as it
+    and answers the ``getSkills`` it forwards for a guest as it
     answers a guest: a machine's connection is never the owner's own.
     The guest is one the daemon lets sign in (:data:`ALLOWED`).
     """
@@ -819,13 +825,16 @@ def test_a_machine_that_names_no_role_still_speaks_for_its_users(remote: RemoteD
         session, _ = machine_channel.accept(hello, kem, json.loads(client.recv(timeout=10.0)), None)
         channel = session.channel(client=True)
         client.send(channel.seal(json.dumps(machine_channel.finish(session, key))))
-        asked = {"type": "getRecommendations", "user": ALLOWED, "tabUser": ALLOWED}
+        asked = {"type": "getSkills", "user": ALLOWED, "tabUser": ALLOWED}
         client.send(channel.seal(json.dumps(asked)))
         channel.limit = machine_channel.MESSAGE_MAX_BYTES
         reply: dict[str, Any] = {}
-        while reply.get("type") != "recommendations":
-            reply = json.loads(channel.open(client.recv(timeout=10.0)))
-    assert reply.get("error") == users.OWNER_ONLY
+        deadline = time.monotonic() + 10.0
+        while reply.get("type") != "skills":
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, "no skills reply within 10 seconds"
+            reply = json.loads(channel.open(client.recv(timeout=remaining)))
+    assert (reply.get("error"), reply.get("skills")) == (users.OWNER_ONLY, [])
 
 
 def test_a_tunnel_sees_no_password_and_nothing_a_link_says(
@@ -835,6 +844,8 @@ def test_a_tunnel_sees_no_password_and_nothing_a_link_says(
     rows = mach.link_for(tunnelled).request(ASK_MACHINES, "machines")["machines"]
     [itself] = [row for row in rows if row["local"]]
     assert not tunnelled.cert_file().exists()  # verified as a tunnel is, not with a pin
+    mach.close_links()  # every passage ends: what each carried no longer grows
+    assert all(passage.over.wait(30.0) for passage in relay.passages)
 
     assert len(relay.passages) >= 2  # the enrolment, then the registered machine's link
     for passage in relay.passages:
@@ -875,7 +886,7 @@ def test_a_message_the_tunnel_meddles_with_ends_the_connection(
     connection once it refused a message of it: what it sends next
     fails for the same reason, whatever became of the socket.
     """
-    introduce = {"type": "machineIntroduce", "cards": [_ghost_card()]}
+    introduce = {"type": "machineIntroduce", "cards": [_ghost_card()], **OWNERS}
     stream = mach.MachineLink(tunnelled).open_connection()
     try:
         _ask(stream, PING, "pong")
@@ -905,10 +916,11 @@ def test_a_message_the_tunnel_meddles_with_ends_the_connection(
 
 def test_adding_a_daemon_that_does_not_run_says_so_and_registers_nothing() -> None:
     """An add by URL that reaches no daemon fails with the address and leaves no trace."""
-    url = f"https://127.0.0.1:{_closed_port()}"
-    with pytest.raises(mach.MachineError) as failed:
-        mach.add_and_introduce("box", url, PASSWORD)
-    assert str(failed.value).startswith(f"box ({url}) is unreachable: ")
+    with _closed_port() as port:
+        url = f"https://127.0.0.1:{port}"
+        with pytest.raises(mach.MachineError) as failed:
+            mach.add_and_introduce("box", url, PASSWORD)
+        assert str(failed.value).startswith(f"box ({url}) is unreachable: ")
     assert mach.load_machines() == []
     assert not mach.Machine("box").cert_file().exists()
 
@@ -1040,7 +1052,7 @@ def test_a_key_the_daemon_no_longer_holds_is_refused_and_counted(private: Remote
     """Once its user removed this machine there, the daemon refuses the key and counts each try."""
     box = mach.add_and_introduce("box", private.url, PASSWORD).machine
     _remove_there(private)
-    assert _held_by(private) == []
+    assert held_by(private) == []
 
     refusals = [_refusal(box) for _ in range(_AUTH_FAIL_MAX)]
     assert [UNREGISTERED in refusal for refusal in refusals] == [True] * _AUTH_FAIL_MAX
@@ -1061,7 +1073,7 @@ def test_removing_a_machine_unlinks_both_sides(remote: RemoteDaemon, tmp_path: P
         assert mach.load_machines() == []
         assert mach.queued_introductions() == {}
         assert not box.cert_file().exists()
-        assert mach.own_card()["key"] not in [entry["key"] for entry in _held_by(remote)]
+        assert mach.own_card()["key"] not in [entry["key"] for entry in held_by(remote)]
         last = _until_closed(stream)[-1]
     finally:
         stream.close()
@@ -1081,7 +1093,7 @@ def test_a_machine_that_asked_to_be_forgotten_is_shut_out_at_its_next_frame(
     the daemon was that fast, the command is not even sent.
     """
     box = mach.add_and_introduce("box", remote.url, PASSWORD).machine
-    [there] = [e["name"] for e in _held_by(remote) if e["key"] == mach.own_card()["key"]]
+    [there] = [e["name"] for e in held_by(remote) if e["key"] == mach.own_card()["key"]]
     stream = mach.link_for(box).open_connection()
     try:
         forgotten = _ask(stream, {"type": "machineForget"}, "machineForgotten")
@@ -1117,7 +1129,7 @@ def test_queued_cards_go_out_a_message_s_worth_at_a_time_and_a_lot_not_taken_wai
     no_card = {**_ghost_card(), "key": ""}
     mach.save_machines(mach.load_machines(), introductions={box.key: [first, second, no_card]})
 
-    assert mach.link_for(box).request(PING, "pong")["type"] == "pong"
+    assert mach.link_for(box).request(OWNERS_PING, "pong")["type"] == "pong"
 
     assert mach.queued_introductions() == {box.key: [no_card]}
     assert _names_held_by(private)[1:] == ["first", "second"]
@@ -1138,7 +1150,7 @@ class _Lots:
 
 def _ping(link: mach.MachineLink, answers: list[str]) -> None:
     """Ask the machine of *link* whether it is there; note what it answers."""
-    answers.append(link.request(PING, "pong")["type"])
+    answers.append(link.request(OWNERS_PING, "pong")["type"])
 
 
 def _lots_sent_to(box: mach.Machine, card: dict[str, str], step: int) -> int | None:
@@ -1164,15 +1176,22 @@ def _lots_sent_to(box: mach.Machine, card: dict[str, str], step: int) -> int | N
     taking = Pause(mach._took.__code__, partial(on_thread, second))
     with Pauses(taking, Pause(mach._send_cards.__code__, lots)):
         first.start()
-        assert held.held.wait(30), "the first request neither reached the line nor ended"
-        second.start()
-        deadline = time.monotonic() + 30
-        while second.is_alive() and not taking.paused.is_set() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        held.release()
-        first.join(30)
-        taking.release()
-        second.join(30)
+        try:
+            assert held.held.wait(30), "the first request neither reached the line nor ended"
+            second.start()
+            # request holds the link's lock inside locked_call only: the second has its turn
+            assert wait_for(lambda: not second.is_alive() or taking.paused.is_set(), 30), (
+                f"the second request had no turn before step {step} of the first"
+            )
+        finally:
+            held.release()
+            first.join(30)
+            first_ended = not first.is_alive()
+            taking.release()
+            if second.ident is not None:
+                second.join(30)
+    assert first_ended, "the first request did not end while the second was held"
+    assert not (second.is_alive() or taking.expired), "the second request was not released"
     assert answers == ["pong", "pong"]
     assert mach.queued_introductions() == {}
     return lots.sent if held.reached else None
@@ -1205,8 +1224,8 @@ def test_a_registry_that_is_full_takes_no_machine_more(
     Two machines fill the registry here.  Cards are registered all or
     none, and the card of a machine that is registered needs no room.
     The add is refused before the other machine is asked anything.
-    A machine that is registered is added under another name all the
-    same: it takes the place of its entry.
+    A machine already registered can be refreshed without taking a
+    new slot, but cannot be given another name.
     """
     monkeypatch.setattr(mach, "MAX_MACHINES", 2)
     first, second, third = (
@@ -1226,12 +1245,14 @@ def test_a_registry_that_is_full_takes_no_machine_more(
     full = "the machine registry is full (2 machines): remove a machine that is no longer used"
     assert [str(error.value) for error in (cards, add, enrolled)] == [full] * 3
     assert [machine.name for machine in mach.load_machines()] == ["first", "second"]
-    assert _held_by(private) == []
+    assert held_by(private) == []
 
     mach.remove_and_tell("second")
     mach.add_and_introduce("box", private.url, PASSWORD)
-    mach.add_and_introduce("box-again", private.url, PASSWORD)
-    assert [machine.name for machine in mach.load_machines()] == ["first", "box-again"]
+    mach.add_and_introduce("box", private.url, PASSWORD)
+    with pytest.raises(mach.MachineError, match="cannot be renamed"):
+        mach.add_and_introduce("box-again", private.url, PASSWORD)
+    assert [machine.name for machine in mach.load_machines()] == ["first", "box"]
 
 
 def test_a_card_gets_no_name_that_means_this_machine() -> None:
@@ -1262,7 +1283,7 @@ def test_an_introduction_that_is_no_list_of_cards_registers_nobody(
     box = mach.add_and_introduce("box", remote.url, PASSWORD).machine
     ghost = _ghost_card()
     cards: object = [ghost] + [{}] * mach.MAX_CARDS if too_many else {"ghost": ghost}
-    introduce = {"type": "machineIntroduce", "cards": cards}
+    introduce = {"type": "machineIntroduce", "cards": cards, **OWNERS}
     introduced = mach.link_for(box).request(introduce, "machineIntroduced")
     assert introduced["added"] == []
     assert introduced["error"] == "an introduction is a list of not too many cards"
@@ -1292,7 +1313,7 @@ def test_a_card_that_is_no_card_registers_none_of_its_introduction(
     """
     box = mach.add_and_introduce("box", remote.url, PASSWORD).machine
     second = {**_ghost_card(), "name": "second", **wrong} if isinstance(wrong, dict) else wrong
-    introduce = {"type": "machineIntroduce", "cards": [_ghost_card(), second]}
+    introduce = {"type": "machineIntroduce", "cards": [_ghost_card(), second], **OWNERS}
     introduced = mach.link_for(box).request(introduce, "machineIntroduced")
     assert (introduced["added"], introduced["error"].partition(":")[0]) == ([], error)
     assert not {"ghost", "second"}.intersection(_names_held_by(remote))
@@ -1309,7 +1330,7 @@ def test_an_entry_of_an_older_version_enrols_itself_at_its_first_use(private: Re
     assert json.loads(text)["machines"] == [{"name": "box", "url": private.url, "key": box.key}]
     assert PASSWORD not in text
     assert [row["fingerprint"] for row in rows if row["local"]] == [box.fingerprint()]
-    assert [entry["key"] for entry in _held_by(private)] == [mach.own_card()["key"]]
+    assert [entry["key"] for entry in held_by(private)] == [mach.own_card()["key"]]
 
 
 def test_an_older_entry_with_a_wrong_password_says_so_and_stays(remote: RemoteDaemon) -> None:
@@ -1322,6 +1343,64 @@ def test_an_older_entry_with_a_wrong_password_says_so_and_stays(remote: RemoteDa
     assert "rejected the password" in str(refused.value)
     registry = json.loads(mach.machines_file().read_text(encoding="utf-8"))
     assert registry["machines"] == [written]
+
+
+def test_an_older_entry_whose_enrolment_cannot_be_written_stays_as_it_was(
+    private: RemoteDaemon,
+) -> None:
+    """An enrolment the registry write fails for fails the link, which keeps the keyless entry.
+
+    The hosts file is a directory, so the write that would register
+    the enrolled entry fails with an ``OSError``: the request fails as
+    a failed enrolment, and the link answers for the entry the
+    registry still holds, not for the key it was never written with.
+    """
+    written = _legacy_entry(private, PASSWORD)
+    [older] = mach.load_machines()
+    hosts = mach.machine_home() / mach.HOSTS_FILE
+    hosts.unlink(missing_ok=True)
+    hosts.mkdir()
+    try:
+        link = mach.link_for(older)
+        with pytest.raises(mach.MachineError, match="could not be enrolled"):
+            link.request(ASK_MACHINES, "machines")
+        assert link.machine == older
+        assert mach.link_for(older) is link
+    finally:
+        hosts.rmdir()
+    registry = json.loads(mach.machines_file().read_text(encoding="utf-8"))
+    assert registry["machines"] == [written]
+
+
+def test_an_older_entry_enrols_when_the_stale_pin_of_its_other_name_cannot_go(
+    private: RemoteDaemon,
+) -> None:
+    """The pin of the daemon's other name is left behind; the enrolment that replaced it stands.
+
+    The daemon is registered keyed as ``alias`` and keyless as
+    ``box``.  Enrolling ``box`` writes the registry with ``box`` keyed
+    in place of ``alias``; ``alias.pem`` is a directory, so its removal
+    after that write fails.  The link answers for the published entry.
+    """
+    alias = mach.add_and_introduce("alias", private.url, PASSWORD).machine
+    keyless = {"name": "box", "url": private.url, "password": PASSWORD}
+    registry = json.loads(mach.machines_file().read_text(encoding="utf-8"))
+    registry["machines"].append(keyless)
+    mach.machines_file().write_text(json.dumps(registry), encoding="utf-8")
+    mach.Machine("box").cert_file().write_text(mach.pin_certificate(private.url), encoding="utf-8")
+    stale = alias.cert_file()
+    stale.unlink()
+    stale.mkdir()
+    try:
+        older = next(m for m in mach.load_machines() if m.name == "box")
+        link = mach.link_for(older)
+        link.request(ASK_MACHINES, "machines")
+        [box] = mach.load_machines()
+        assert (box.name, box.key) == ("box", alias.key)
+        assert link.machine == box
+        assert mach.link_for(box) is link
+    finally:
+        stale.rmdir()
 
 
 def test_an_entry_whose_key_is_no_key_is_not_dialled(relay: Relay) -> None:
@@ -1384,7 +1463,7 @@ def test_a_daemon_without_a_remote_password_takes_no_machine_by_url(tmp_path: Pa
     with _daemon(tmp_path / "home", password="") as daemon:
         with pytest.raises(mach.MachineError, match="no remote password is set there"):
             mach.add_and_introduce("box", daemon.url, PASSWORD)
-        assert _held_by(daemon) == []
+        assert held_by(daemon) == []
     assert mach.load_machines() == []
 
 

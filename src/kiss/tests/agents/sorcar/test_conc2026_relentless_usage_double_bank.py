@@ -46,18 +46,22 @@ No mocks, patches, fakes, or test doubles.
 from __future__ import annotations
 
 import json
-import sys
 import threading
+import time
 import types
-from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler
+from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from kiss.agents.sorcar import relentless_agent
-from kiss.agents.sorcar.relentless_agent import RelentlessAgent, _UsageEvent
+from kiss.agents.sorcar.relentless_agent import (
+    RelentlessAgent,
+    _SeenSources,
+    _UsageEvent,
+)
 from kiss.agents.sorcar.sorcar_agent import (
     SorcarAgent,
     _attribute_sub_usage,
@@ -65,27 +69,21 @@ from kiss.agents.sorcar.sorcar_agent import (
 )
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.printer import Printer
-from kiss.tests.core.test_budget_enforcement_e2e import (
-    _CHEAP,
-    _read_body,
-    _send_json,
-    _start_server,
-    _tool_call_response,
+from kiss.tests.agents.sorcar.test_conc2026_usage_ledger_round5 import (
+    _codes_with_nested,
+    _executor_with_spend,
+    _release,
+    _run_with_injection_at,
+    _start_paused,
+    _unvisited,
 )
+from kiss.tests.core.test_budget_enforcement_e2e import _CHEAP, _tool_call_response
+from kiss.tests.server.parallel_agent_harness import StandInModelServer
 
 #: Generous bound for operations that must terminate promptly; the
 #: pre-fix defects blocked forever or lost spend, so any completion
 #: within this bound distinguishes fixed from broken.
 _WAIT = 30.0
-
-
-def _executor_with_spend(name: str, budget: float, tokens: int, steps: int) -> KISSAgent:
-    """Return a real KISSAgent carrying the given accrued counters."""
-    executor = KISSAgent(name)
-    executor.budget_used = budget
-    executor.total_tokens_used = tokens
-    executor.step_count = steps
-    return executor
 
 
 def _session_records(agent: RelentlessAgent, executor: KISSAgent) -> list[_UsageEvent]:
@@ -98,42 +96,78 @@ def _session_records(agent: RelentlessAgent, executor: KISSAgent) -> list[_Usage
     ]
 
 
-def _banking_path_codes() -> frozenset[types.CodeType]:
-    """Code objects of the whole banking path, nested comprehensions included.
+#: The functions of the whole banking path: ``_accumulate_usage`` (key,
+#: dedup scan, source read), ``_session_key`` (retry-stable key
+#: assignment), ``_usage_ledger_object`` (lazy epoch access), the
+#: dedup scan ``_ledger_totals_and_banked`` -> ``_fold_suffix`` (and the
+#: folded-source lookup), ``_session_usage`` -> the executor's
+#: ``usage_snapshot`` (the atomic source read), ``_commit_usage_event``
+#: (the append) and the ``_UsageEvent`` record constructor.  A stop can
+#: land between any two bytecodes of ANY of them, so the sweep injects
+#: in all of them and asserts it reached each one.  The compaction a
+#: commit may trigger is swept by the round-7 interrupted-compaction
+#: test on a threshold-ready ledger; a fresh ledger never compacts.
+_BANKING_FUNCTIONS = [
+    RelentlessAgent._accumulate_usage,
+    RelentlessAgent._usage_ledger_object,
+    RelentlessAgent._commit_usage_event,
+    KISSAgent.usage_snapshot,
+    relentless_agent._session_key,
+    relentless_agent._session_usage,
+    relentless_agent._ledger_totals_and_banked,
+    relentless_agent._fold_suffix,
+    _SeenSources.__contains__,
+    _UsageEvent.__new__,
+]
+_BANKING_CODES = _codes_with_nested(_BANKING_FUNCTIONS)
 
-    The commit spans ``_accumulate_usage`` (key, dedup scan, source
-    read), ``_session_key`` (retry-stable key assignment),
-    ``_usage_ledger_object`` (lazy epoch access), the executor's
-    ``usage_snapshot`` (the atomic source read),
-    ``_commit_usage_event`` / ``_maybe_compact`` (the append and its
-    compaction-safe confirmation) and the ``_UsageEvent`` record
-    constructor: a stop can land between any two bytecodes of ANY of
-    them, so the injection sweep must cover them all.
+
+def _barrier_run(
+    barrier: threading.Barrier,
+    target: Callable[[], object],
+    errors: list[BaseException],
+) -> None:
+    """Wait for every worker, run *target*, and record any failure."""
+    try:
+        barrier.wait()
+        target()
+    except BaseException as exc:  # noqa: BLE001 — re-raised by the caller
+        errors.append(exc)
+        barrier.abort()
+
+
+def _run_concurrently(targets: Sequence[Callable[[], object]]) -> None:
+    """Run *targets* on daemon threads released together by one barrier.
+
+    The barrier carries a deadline and is aborted when a start or a
+    worker fails, every started worker is joined on every exit path,
+    and a worker's own exception is raised here rather than lost.
     """
-    stack: list[types.CodeType] = [
-        RelentlessAgent._accumulate_usage.__code__,
-        RelentlessAgent._usage_ledger_object.__code__,
-        RelentlessAgent._commit_usage_event.__code__,
-        RelentlessAgent._maybe_compact.__code__,
-        KISSAgent.usage_snapshot.__code__,
-        relentless_agent._session_key.__code__,
-        _UsageEvent.__new__.__code__,
+    barrier = threading.Barrier(len(targets), timeout=_WAIT)
+    errors: list[BaseException] = []
+    threads = [
+        threading.Thread(target=_barrier_run, args=(barrier, t, errors), daemon=True)
+        for t in targets
     ]
-    codes: set[types.CodeType] = set()
-    while stack:
-        code = stack.pop()
-        codes.add(code)
-        for const in code.co_consts:
-            if isinstance(const, types.CodeType):
-                stack.append(const)
-    return frozenset(codes)
-
-
-_BANKING_CODES = _banking_path_codes()
+    try:
+        for thread in threads:
+            thread.start()
+    except BaseException:
+        barrier.abort()
+        raise
+    finally:
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=_WAIT)
+    assert not any(t.is_alive() for t in threads), "a worker hung"
+    if errors:
+        raise errors[0]
 
 
 def _bank_with_injection_at(
-    boundary: int, make_agent: Callable[[], RelentlessAgent],
+    boundary: int,
+    make_agent: Callable[[], RelentlessAgent],
+    visited: set[types.CodeType],
 ) -> tuple[bool, bool, RelentlessAgent]:
     """Bank one executor, injecting one KeyboardInterrupt at an opcode boundary.
 
@@ -150,39 +184,25 @@ def _bank_with_injection_at(
         boundary: Ordinal of the opcode event at which to inject.
         make_agent: Factory for the agent under test (RelentlessAgent
             or SorcarAgent).
+        visited: Collects every banking-path code object the traced
+            bank entered.
 
     Returns:
         ``(injected, committed_before_recovery, agent)``.
     """
     agent = make_agent()
     executor = _executor_with_spend("s0", 1.25, 100, 3)
-    seen = 0
-    injected = False
-
-    def tracer(frame, event, arg):  # type: ignore[no-untyped-def]
-        nonlocal seen, injected
-        if frame.f_code in _BANKING_CODES:
-            frame.f_trace_opcodes = True
-            if event == "opcode" and not injected:
-                if seen == boundary:
-                    injected = True
-                    raise KeyboardInterrupt("injected stop")
-                seen += 1
-        return tracer
-
+    injected, interrupted = _run_with_injection_at(
+        partial(agent._accumulate_usage, executor), _BANKING_CODES, boundary, visited,
+    )
+    assert interrupted == injected, f"boundary {boundary}: injection was swallowed"
     committed_before_recovery = False
-    try:
-        sys.settrace(tracer)
-        agent._accumulate_usage(executor)
-    except KeyboardInterrupt:
-        sys.settrace(None)
+    if interrupted:
         committed_before_recovery = len(_session_records(agent, executor)) == 1
         # perform_task's except-BaseException recovery call.  It must
         # neither double-count nor lose the session's spend, whether
         # the injection landed before or after the atomic append.
         agent._accumulate_usage(executor)
-    finally:
-        sys.settrace(None)
     assert agent.usage_snapshot() == (1.25, 100, 3), (
         boundary, agent.usage_snapshot(),
     )
@@ -196,39 +216,9 @@ def _agent_after_one_interrupted_bank(
     make_agent: Callable[[], RelentlessAgent],
 ) -> RelentlessAgent:
     """Return an agent that survived one injected stop inside a real bank."""
-    injected, _committed, agent = _bank_with_injection_at(0, make_agent)
+    injected, _committed, agent = _bank_with_injection_at(0, make_agent, set())
     assert injected, "boundary 0 must inject before the commit"
     return agent
-
-
-def _run_paused_at(
-    operation: Callable[[], None],
-    code: types.CodeType,
-    event_kind: str,
-    paused: threading.Event,
-    resume: threading.Event,
-) -> None:
-    """Run *operation*, pausing once at *event_kind* of *code*.
-
-    The pause models any admitted scheduling delay (GIL preemption, a
-    debugger, an OS stall) at an exact execution point; ``sys.settrace``
-    is thread-local, so only the calling thread is delayed.
-    """
-    stopped = False
-
-    def trace(frame, event, arg):  # type: ignore[no-untyped-def]
-        nonlocal stopped
-        if frame.f_code is code and event == event_kind and not stopped:
-            stopped = True
-            paused.set()
-            assert resume.wait(timeout=_WAIT)
-        return trace
-
-    sys.settrace(trace)
-    try:
-        operation()
-    finally:
-        sys.settrace(None)
 
 
 def _attribute_and_signal(agent: RelentlessAgent, done: threading.Event) -> None:
@@ -254,9 +244,10 @@ def test_one_injection_at_every_opcode_boundary_banks_exactly_once() -> None:
     boundary = 0
     saw_pre_commit = False
     saw_post_commit = False
+    visited: set[types.CodeType] = set()
     while True:
         injected, committed, agent = _bank_with_injection_at(
-            boundary, lambda: RelentlessAgent("t"),
+            boundary, lambda: RelentlessAgent("t"), visited,
         )
         if not injected:
             break
@@ -278,6 +269,8 @@ def test_one_injection_at_every_opcode_boundary_banks_exactly_once() -> None:
     assert boundary > 0
     assert saw_pre_commit, "no injection landed before the commit"
     assert saw_post_commit, "no injection landed after the commit"
+    missing = _unvisited(_BANKING_FUNCTIONS, visited)
+    assert not missing, f"the sweep never entered {missing}"
 
 
 def test_banking_storm_with_delayed_publisher_loses_nothing() -> None:
@@ -293,42 +286,18 @@ def test_banking_storm_with_delayed_publisher_loses_nothing() -> None:
     """
     agent = RelentlessAgent("delayed-holder")
     delayed_executor = _executor_with_spend("delayed", 1.0, 100, 3)
-    paused = threading.Event()
-    resume = threading.Event()
-    delayed = threading.Thread(
-        target=_run_paused_at,
-        args=(
-            lambda: agent._accumulate_usage(delayed_executor),
-            RelentlessAgent._usage_ledger_object.__code__,
-            "return",
-            paused,
-            resume,
-        ),
+    delayed, resume, errors = _start_paused(
+        lambda: agent._accumulate_usage(delayed_executor),
+        RelentlessAgent._usage_ledger_object.__code__,
+        "return",
     )
-    delayed.start()
-    assert paused.wait(timeout=_WAIT), "delayed banker never reached the ledger"
-
     executors = [_executor_with_spend(f"s{i}", 1.0, 100, 3) for i in range(8)]
-    barrier = threading.Barrier(8)
-
-    def bank(executor: KISSAgent) -> None:
-        barrier.wait()
-        agent._accumulate_usage(executor)
-
-    bankers = [
-        threading.Thread(target=bank, args=(executor,)) for executor in executors
-    ]
-    for banker in bankers:
-        banker.start()
-    for banker in bankers:
-        banker.join(timeout=_WAIT)
-        assert not banker.is_alive()
-
-    before_delayed_resumes = agent.usage_snapshot()
-    assert before_delayed_resumes == (8.0, 800, 24), before_delayed_resumes
-    resume.set()
-    delayed.join(timeout=_WAIT)
-    assert not delayed.is_alive()
+    try:
+        _run_concurrently([partial(agent._accumulate_usage, e) for e in executors])
+        before_delayed_resumes = agent.usage_snapshot()
+        assert before_delayed_resumes == (8.0, 800, 24), before_delayed_resumes
+    finally:
+        _release(delayed, resume, errors)
     assert agent.usage_snapshot() == (9.0, 900, 27), (
         f"delayed publisher erased completed publications: "
         f"{agent.usage_snapshot()}"
@@ -355,32 +324,18 @@ def test_interrupted_bank_then_concurrent_banks_lose_nothing() -> None:
     first_executor = _executor_with_spend("first-later-session", 1.0, 10, 1)
     second_executor = _executor_with_spend("second-later-session", 2.0, 20, 2)
 
-    paused = threading.Event()
-    resume = threading.Event()
-    first = threading.Thread(
-        target=_run_paused_at,
-        args=(
-            lambda: agent._accumulate_usage(first_executor),
-            RelentlessAgent._usage_ledger_object.__code__,
-            "return",
-            paused,
-            resume,
-        ),
+    first, resume, errors = _start_paused(
+        lambda: agent._accumulate_usage(first_executor),
+        RelentlessAgent._usage_ledger_object.__code__,
+        "return",
     )
-    first.start()
-    assert paused.wait(timeout=_WAIT)
-
-    second = threading.Thread(target=lambda: agent._accumulate_usage(second_executor))
-    second.start()
-    second.join(timeout=_WAIT)
-    assert not second.is_alive()
-    after_second = agent.usage_snapshot()
-    assert after_second == (3.25, 120, 5), after_second
-    assert len(_session_records(agent, second_executor)) == 1
-
-    resume.set()
-    first.join(timeout=_WAIT)
-    assert not first.is_alive()
+    try:
+        _run_concurrently([lambda: agent._accumulate_usage(second_executor)])
+        after_second = agent.usage_snapshot()
+        assert after_second == (3.25, 120, 5), after_second
+        assert len(_session_records(agent, second_executor)) == 1
+    finally:
+        _release(first, resume, errors)
     assert agent.usage_snapshot() == (4.25, 130, 6), (
         f"a completed session bank was erased: {agent.usage_snapshot()}"
     )
@@ -388,28 +343,10 @@ def test_interrupted_bank_then_concurrent_banks_lose_nothing() -> None:
     assert len(_session_records(agent, second_executor)) == 1
 
 
-class _FinishHandler(BaseHTTPRequestHandler):
-    """Local chat-completions server whose model finishes immediately."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        _read_body(self)
-        _send_json(
-            self,
-            _tool_call_response(
-                "finish",
-                json.dumps(
-                    {
-                        "success": True,
-                        "is_continue": False,
-                        "summary_in_html": "<p>done</p>",
-                    }
-                ),
-                *_CHEAP,
-            ),
-        )
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+def _finish_response(request: dict[str, Any]) -> dict[str, Any]:
+    """Answer every model call with a ``finish`` costing 10 + 5 tokens."""
+    arguments = {"success": True, "is_continue": False, "summary_in_html": "<p>done</p>"}
+    return _tool_call_response("finish", json.dumps(arguments), *_CHEAP)
 
 
 def test_sorcar_run_finally_folds_classifier_after_interrupted_bank(
@@ -436,35 +373,40 @@ def test_sorcar_run_finally_folds_classifier_after_interrupted_bank(
     agent._classifier_spend = _ClassifierSpend(
         "classifier:preseeded-run", 0.25, 25, 2,
     )
-    srv, url = _start_server(_FinishHandler)
+    server = StandInModelServer(_finish_response)
     outcome: dict[str, object] = {}
 
     def drive() -> None:
-        outcome["result"] = agent.run(
-            model_name="gpt-4o-mini",
-            prompt_template="Finish immediately.",
-            max_steps=3,
-            max_budget=1.0,
-            max_sub_sessions=2,
-            work_dir=str(tmp_path / "wd"),
-            web_tools=False,
-            is_parallel=False,
-            append_basic_tools=False,
-            verbose=False,
-            model_config={"base_url": url, "api_key": "test-key"},
-        )
-        outcome["done"] = True
+        try:
+            outcome["result"] = agent.run(
+                model_name="gpt-4o-mini",
+                prompt_template="Finish immediately.",
+                max_steps=3,
+                max_budget=1.0,
+                max_sub_sessions=2,
+                work_dir=str(tmp_path / "wd"),
+                web_tools=False,
+                is_parallel=False,
+                append_basic_tools=False,
+                verbose=False,
+                model_config=server.model_config,
+            )
+        except BaseException as exc:  # noqa: BLE001 — re-raised below
+            outcome["error"] = exc
 
     runner = threading.Thread(target=drive, daemon=True)
     try:
         runner.start()
         runner.join(timeout=120)
-        assert outcome.get("done"), (
-            "SorcarAgent.run hung: its finally never finished folding "
-            "the classifier spend"
-        )
     finally:
-        srv.shutdown()
+        server.stop()
+    assert not runner.is_alive(), (
+        "SorcarAgent.run hung: its finally never finished folding "
+        "the classifier spend"
+    )
+    error = outcome.get("error")
+    if isinstance(error, BaseException):
+        raise error
     payload = yaml.safe_load(str(outcome["result"]))
     assert payload["success"] is True
     budget, tokens, steps = agent.usage_snapshot()
@@ -487,39 +429,26 @@ def test_reset_lands_wholly_before_or_after_attribution(tmp_path: Path) -> None:
     """
     agent = SorcarAgent("reused-parent")
     agent._attribute_usage(5.0, 500, 15)
-
-    paused = threading.Event()
-    resume = threading.Event()
-
-    worker = threading.Thread(
-        target=_run_paused_at,
-        args=(
-            lambda: _attribute_sub_usage(agent, 8.0, 800, 24),
-            RelentlessAgent._attribute_usage.__code__,
-            "call",
-            paused,
-            resume,
-        ),
+    worker, resume, errors = _start_paused(
+        lambda: _attribute_sub_usage(agent, 8.0, 800, 24),
+        RelentlessAgent._attribute_usage.__code__,
+        "call",
     )
-    worker.start()
-    assert paused.wait(timeout=_WAIT)
-
-    # The next run's real reset, racing the paused attribution.
-    agent._reset(
-        model_name="m",
-        max_sub_sessions=1,
-        max_steps=1,
-        max_budget=100.0,
-        work_dir=str(tmp_path / "work"),
-        docker_image=None,
-    )
-    assert agent.usage_snapshot() == (0.0, 0, 0), (
-        f"reset published a mixed state: {agent.usage_snapshot()}"
-    )
-
-    resume.set()
-    worker.join(timeout=_WAIT)
-    assert not worker.is_alive(), "attribution hung after the reset"
+    try:
+        # The next run's real reset, racing the paused attribution.
+        agent._reset(
+            model_name="m",
+            max_sub_sessions=1,
+            max_steps=1,
+            max_budget=100.0,
+            work_dir=str(tmp_path / "work"),
+            docker_image=None,
+        )
+        assert agent.usage_snapshot() == (0.0, 0, 0), (
+            f"reset published a mixed state: {agent.usage_snapshot()}"
+        )
+    finally:
+        _release(worker, resume, errors)
     assert agent.usage_snapshot() == (8.0, 800, 24), (
         f"attribution crossing the reset tore: {agent.usage_snapshot()}"
     )
@@ -537,28 +466,16 @@ def test_attribution_holding_old_epoch_is_discarded_by_reset() -> None:
     agent = RelentlessAgent("reset-epoch")
     agent._attribute_usage(5.0, 500, 15)
     old_ledger = agent._usage_ledger.records
-
-    paused = threading.Event()
-    resume = threading.Event()
-    worker = threading.Thread(
-        target=_run_paused_at,
-        args=(
-            lambda: agent._attribute_usage(8.0, 800, 24),
-            RelentlessAgent._usage_ledger_object.__code__,
-            "return",
-            paused,
-            resume,
-        ),
+    worker, resume, errors = _start_paused(
+        lambda: agent._attribute_usage(8.0, 800, 24),
+        RelentlessAgent._usage_ledger_object.__code__,
+        "return",
     )
-    worker.start()
-    assert paused.wait(timeout=_WAIT)
-
-    agent.reset_usage()
-    assert agent.usage_snapshot() == (0.0, 0, 0)
-
-    resume.set()
-    worker.join(timeout=_WAIT)
-    assert not worker.is_alive()
+    try:
+        agent.reset_usage()
+        assert agent.usage_snapshot() == (0.0, 0, 0)
+    finally:
+        _release(worker, resume, errors)
     assert agent.usage_snapshot() == (0.0, 0, 0), (
         f"a pre-reset attribution leaked into the new epoch: "
         f"{agent.usage_snapshot()}"
@@ -568,29 +485,6 @@ def test_attribution_holding_old_epoch_is_discarded_by_reset() -> None:
         (event.budget, event.tokens, event.steps) == (8.0, 800, 24)
         for event in old_ledger
     )
-
-
-def test_eight_threads_bank_eight_distinct_executors_exactly() -> None:
-    """Eight concurrent banks of eight distinct sessions all count once."""
-    agent = RelentlessAgent("t")
-    executors = [
-        _executor_with_spend(f"s{i}", 1.0, 100, 3) for i in range(8)
-    ]
-    barrier = threading.Barrier(8)
-
-    def bank(executor: KISSAgent) -> None:
-        barrier.wait()
-        agent._accumulate_usage(executor)
-
-    threads = [
-        threading.Thread(target=bank, args=(executor,)) for executor in executors
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=_WAIT)
-        assert not t.is_alive()
-    assert agent.usage_snapshot() == (8.0, 800, 24)
 
 
 def test_concurrent_banks_and_attributions_thrash_exactly() -> None:
@@ -603,24 +497,10 @@ def test_concurrent_banks_and_attributions_thrash_exactly() -> None:
     executors = [
         _executor_with_spend(f"s{i}", 1.0, 100, 3) for i in range(4)
     ]
-    barrier = threading.Barrier(8)
-
-    def bank(executor: KISSAgent) -> None:
-        barrier.wait()
-        agent._accumulate_usage(executor)
-
-    def attribute() -> None:
-        barrier.wait()
-        _attribute_sub_usage(agent, 0.5, 50, 1)
-
-    threads = [
-        threading.Thread(target=bank, args=(executor,)) for executor in executors
-    ] + [threading.Thread(target=attribute) for _ in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=_WAIT)
-        assert not t.is_alive()
+    _run_concurrently(
+        [partial(agent._accumulate_usage, e) for e in executors]
+        + [partial(_attribute_sub_usage, agent, 0.5, 50, 1) for _ in range(4)]
+    )
     assert agent.usage_snapshot() == (6.0, 600, 16)
 
 
@@ -654,18 +534,7 @@ def test_concurrent_double_bank_races_count_once() -> None:
     """
     agent = RelentlessAgent("t")
     executor = _executor_with_spend("s0", 0.5, 50, 5)
-    barrier = threading.Barrier(8)
-
-    def bank() -> None:
-        barrier.wait()
-        agent._accumulate_usage(executor)
-
-    threads = [threading.Thread(target=bank) for _ in range(8)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=_WAIT)
-        assert not t.is_alive()
+    _run_concurrently([lambda: agent._accumulate_usage(executor) for _ in range(8)])
     assert agent.usage_snapshot() == (0.5, 50, 5)
 
 
@@ -756,36 +625,51 @@ def test_emit_merged_result_event_coherent_under_banking_storm() -> None:
     impossible mix in the emitted Result event.  Every banked unit here
     is (1.0, 100, 3), so any coherent read satisfies
     ``tokens == 100*k``, ``cost == k`` and ``steps == 3*k`` for one k;
-    a torn read breaks the proportion.
+    a torn read breaks the proportion.  Before every emission the test
+    waits for at least one more bank, so each emission must report a
+    strictly larger coherent total than the one before.
     """
     agent = RelentlessAgent("emitter")
     printer = _RecordingPrinter()
     agent.printer = printer  # type: ignore[assignment]
     stop = threading.Event()
+    errors: list[BaseException] = []
 
-    def storm() -> None:
+    def storm(banker: int) -> None:
         i = 0
-        while not stop.is_set():
-            agent._accumulate_usage(
-                _executor_with_spend(f"storm-{i}", 1.0, 100, 3)
-            )
-            i += 1
+        try:
+            while not stop.is_set():
+                agent._accumulate_usage(
+                    _executor_with_spend(f"storm-{banker}-{i}", 1.0, 100, 3)
+                )
+                i += 1
+        except BaseException as exc:  # noqa: BLE001 — asserted below
+            errors.append(exc)
 
-    bankers = [threading.Thread(target=storm) for _ in range(4)]
-    for banker in bankers:
-        banker.start()
+    bankers = [
+        threading.Thread(target=storm, args=(b,), daemon=True) for b in range(4)
+    ]
     try:
+        for banker in bankers:
+            banker.start()
         for _ in range(50):
+            banked = len(agent._usage_ledger_object().records)
+            deadline = time.monotonic() + _WAIT
+            while len(agent._usage_ledger_object().records) <= banked:
+                assert time.monotonic() < deadline, "the banking storm stalled"
+                time.sleep(0.0005)
             agent._emit_merged_result_event(
                 {"success": True, "is_continue": False, "summary": "s"}
             )
     finally:
         stop.set()
         for banker in bankers:
-            banker.join(timeout=_WAIT)
-            assert not banker.is_alive()
+            if banker.ident is not None:
+                banker.join(timeout=_WAIT)
+    assert not any(b.is_alive() for b in bankers) and errors == [], errors
 
     assert len(printer.calls) == 50
+    previous_k = 0
     for type_, kwargs in printer.calls:
         assert type_ == "result"
         tokens = kwargs["total_tokens"]
@@ -795,3 +679,5 @@ def test_emit_merged_result_event_coherent_under_banking_storm() -> None:
         k = tokens // 100
         assert steps == 3 * k, (tokens, cost, steps)
         assert abs(cost - float(k)) < 1e-9, (tokens, cost, steps)
+        assert k > previous_k, ("an emission missed the bank before it", k, previous_k)
+        previous_k = k

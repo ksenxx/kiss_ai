@@ -49,6 +49,33 @@ _KEY_FIELDS = (
 )
 
 
+def _restore_env(name: str, value: str | None) -> None:
+    """Set environment variable *name* back to *value* (``None``: unset)."""
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+
+
+def _restore_keys(saved: dict[str, str]) -> None:
+    """Put the provider keys of :data:`_KEY_FIELDS` back."""
+    for name, value in saved.items():
+        setattr(config_module.DEFAULT_CONFIG, name, value)
+
+
+def _discard_worktrees() -> None:
+    """Discard the worktree of every registered agent that still has one."""
+    with agent_state.STATE_LOCK:
+        states = list(agent_state.agent_states.values())
+    for state in states:
+        agent = state.agent
+        if agent is not None and getattr(agent, "_wt", None) is not None:
+            try:
+                agent.discard()
+            except Exception:
+                pass
+
+
 def _always(_locals: dict[str, Any]) -> bool:
     """Hold whichever thread enters."""
     return True
@@ -79,18 +106,25 @@ class TestLaunchPhases(unittest.TestCase):
     """Server + agent + repo + endpoint, with the classifier ON."""
 
     def setUp(self) -> None:
-        self._saved_env = os.environ.get(_CLASSIFIER_DISABLE_ENV)
+        # Each undo is registered as soon as its change is made, so a
+        # setUp that fails part-way still undoes what it did (tearDown
+        # runs only after a setUp that succeeded).
+        saved_env = os.environ.get(_CLASSIFIER_DISABLE_ENV)
+        self.addCleanup(_restore_env, _CLASSIFIER_DISABLE_ENV, saved_env)
         os.environ[_CLASSIFIER_DISABLE_ENV] = "0"
         self.home = IsolatedKissHome(prefix="kiss-launch-phase-")
+        self.addCleanup(self.home.cleanup)
         self.repo = self.home.repo
         self.home.write_config(
             max_budget=5.0,
             use_web_browser=False,
             classify_tasks=True,
         )
+        self.addCleanup(clear_classification_cache)
         clear_classification_cache()
         keys = config_module.DEFAULT_CONFIG
-        self._saved_keys = {name: getattr(keys, name) for name in _KEY_FIELDS}
+        saved_keys = {name: getattr(keys, name) for name in _KEY_FIELDS}
+        self.addCleanup(_restore_keys, saved_keys)
         for name in _KEY_FIELDS:
             setattr(keys, name, "")
         keys.OPENAI_API_KEY = "kiss-launch-phase-standin-key"
@@ -106,30 +140,25 @@ class TestLaunchPhases(unittest.TestCase):
         self.agent_requests: list[str] = []
         self._lock = threading.Lock()
         self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
         self.printer = CapturePrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.repo)
+        self.addCleanup(_discard_worktrees)
+        # Last registered, so run first: no thread of the test is still
+        # running when the worktrees, the model and the home go.
+        self.addCleanup(self._join_threads)
 
-    def tearDown(self) -> None:
-        with agent_state.STATE_LOCK:
-            states = list(agent_state.agent_states.values())
-        for state in states:
-            agent = state.agent
-            if agent is not None and getattr(agent, "_wt", None) is not None:
-                try:
-                    agent.discard()
-                except Exception:
-                    pass
-        self.standin.stop()
-        keys = config_module.DEFAULT_CONFIG
-        for name, value in self._saved_keys.items():
-            setattr(keys, name, value)
-        clear_classification_cache()
-        self.home.cleanup()
-        if self._saved_env is None:
-            os.environ.pop(_CLASSIFIER_DISABLE_ENV, None)
-        else:
-            os.environ[_CLASSIFIER_DISABLE_ENV] = self._saved_env
+    def _join_threads(self) -> None:
+        """Release a held replay, then join it and the run's worker, failing if one hangs."""
+        if self.held is not None:
+            self.held.release()
+        state = agent_state.find_by_tab(_TAB)
+        worker = self.worker or (state.task_thread if state is not None else None)
+        for thread in (self.replay, worker):
+            if thread is not None and thread.ident is not None:
+                thread.join(60)
+                self.assertFalse(thread.is_alive(), f"{thread.name} never finished")
 
     def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
         if _CLASSIFIER_MARKER in request_text(request):
@@ -250,6 +279,8 @@ class TestLaunchPhases(unittest.TestCase):
             self.assertNotIn("an older conversation", self.agent_requests[0])
             self.held.release()
             self.replay.join(30)
+            self.assertFalse(self.replay.is_alive())
+        self.assertFalse(self.held.expired, "the replay was let go before the run ended")
         with self.server._state_lock:
             self.assertEqual(self.server._tab_view_locked(_TAB), (other_chat, str(other_task)))
 

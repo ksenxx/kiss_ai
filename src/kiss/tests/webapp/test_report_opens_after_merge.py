@@ -27,13 +27,14 @@ broadcasts.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
 import time
 from pathlib import Path
 
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.conftest import goto_retrying_network_change, reload_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
@@ -65,18 +66,17 @@ def _deliver(page, *events: dict) -> None:
 def _deliver_at(page, start_ms: int, events: list[dict]) -> None:
     """Have the page deliver *events* in one go once its clock reads *start_ms*.
 
-    ``window._delivered`` resolves when it has.
+    ``window._delivered`` is true when it has.
     """
     page.evaluate(
         """([start, events]) => {
-             window._delivered = new Promise(resolve => {
-               setTimeout(() => {
-                 for (const data of events) {
-                   window.dispatchEvent(new MessageEvent('message', {data}));
-                 }
-                 resolve(true);
-               }, Math.max(0, start - Date.now()));
-             });
+             window._delivered = false;
+             setTimeout(() => {
+               for (const data of events) {
+                 window.dispatchEvent(new MessageEvent('message', {data}));
+               }
+               window._delivered = true;
+             }, Math.max(0, start - Date.now()));
            }""",
         [start_ms, events],
     )
@@ -92,22 +92,23 @@ def _start_run(harness, page) -> str:
     """Have the daemon start a run in the chat tab on screen; return the tab's id.
 
     The run's ``clear`` is the daemon's own broadcast.  Returns once the
-    page has handled it: it empties the tab's transcript.
+    page has handled it (it empties the tab's transcript), and fails
+    within 30 s when the broadcast never arrives.
     """
     tab_id = _active_tab(page)
     page.evaluate(
-        """() => {
-             window._runStarted = new Promise(resolve => {
-               window.addEventListener('message', function started(e) {
-                 if (!e.data || e.data.type !== 'clear') return;
-                 window.removeEventListener('message', started);
-                 resolve(true);
-               });
+        """(tabId) => {
+             window._runStarted = false;
+             window.addEventListener('message', function started(e) {
+               if (!e.data || e.data.type !== 'clear' || e.data.tabId !== tabId) return;
+               window.removeEventListener('message', started);
+               window._runStarted = true;
              });
            }""",
+        tab_id,
     )
     harness.server._printer.broadcast({"type": "clear", "tabId": tab_id})
-    page.evaluate("() => window._runStarted")
+    page.wait_for_function("() => window._runStarted === true", timeout=30000)
     return tab_id
 
 
@@ -158,25 +159,111 @@ def _sub_agent_writes(page, tab_id: str, path: str, written: str) -> None:
     )
 
 
+def _report_frames(frames: list[dict]) -> list[dict]:
+    """The requests for a report among *frames* the page sent to the daemon."""
+    return [
+        frame for frame in frames
+        if frame.get("type") == "openFile" and str(frame.get("token", "")).startswith("report:")
+    ]
+
+
 def _report_requests(page, sent: list[dict], count: int) -> list[dict]:
     """Wait until the page has asked the daemon for *count* reports; return the requests."""
     requests: list[dict] = []
     for _ in range(100):
-        requests = [
-            frame for frame in sent
-            if frame.get("type") == "openFile"
-            and str(frame.get("token", "")).startswith("report:")
-        ]
+        requests = _report_frames(sent)
         if len(requests) >= count:
             return requests
         page.wait_for_timeout(100)
     raise AssertionError(f"the page asked for {len(requests)} report(s), expected {count}")
 
 
+# JavaScript, run in every document of a page: keep in ``window._reportReplies``, by token,
+# the path and error of each ``fileContent`` reply to a report request that reaches the page.
+# The transport hands each frame to every listener in one dispatch, so the page has handled a
+# noted reply by the time a later call reads it.
+_NOTE_REPORT_REPLIES = """
+window._reportReplies = {};
+window.addEventListener('message', e => {
+  const token = String((e.data && e.data.token) || '');
+  if (e.data && e.data.type === 'fileContent' && token.startsWith('report:'))
+    window._reportReplies[token] = {path: e.data.path, error: e.data.error || ''};
+});
+"""
+
+
+# The entry :func:`_note_report_replies` puts in a page's list of sent frames when a new
+# document of the page commits: the frames after it are that document's.
+_NEW_DOCUMENT = {"type": "e2e-new-document"}
+
+
+def _note_new_document(page, sent: list[dict], frame) -> None:
+    """Put :data:`_NEW_DOCUMENT` in *sent* when *frame*, newly navigated, is *page*'s own.
+
+    The page navigates only to load a document (it changes no history
+    entry of its own), and it commits before the new document's
+    scripts run, so before that document opens its connection.
+    """
+    if frame == page.main_frame:
+        sent.append(_NEW_DOCUMENT)
+
+
+def _note_report_replies(page, sent: list[dict]) -> None:
+    """Have *page* note the daemon's replies to its report requests, now and after a reload.
+
+    *sent*, the frames the page sends, gets :data:`_NEW_DOCUMENT`
+    where each later document of the page starts.
+    """
+    page.on("framenavigated", functools.partial(_note_new_document, page, sent))
+    page.add_init_script(_NOTE_REPORT_REPLIES)
+    page.evaluate(_NOTE_REPORT_REPLIES)
+
+
+def _answered_reports(
+    page, sent: list[dict], count: int, mark: int = 0,
+) -> list[tuple[dict, dict]]:
+    """Wait for the current requests for *count* reports and the replies to them.
+
+    Only the frames sent after ``sent[mark]`` by the page's current
+    document count: a reloaded page asks under the tokens of its new
+    document.  Of these, the last request for each report is its
+    current one: a page that reconnects asks again, under new tokens,
+    for each report it still waits for, and not for one it has shown.
+    Returns ``(request, reply)`` pairs in the order of those requests,
+    the reply's ``path`` and ``error`` (empty when it brought the
+    file) as the page's current document got it.  Needs
+    :func:`_note_report_replies`.
+    """
+    pairs: list[tuple[dict, dict]] = []
+    for _ in range(300):
+        frames = sent[mark:]
+        loads = [i for i, frame in enumerate(frames) if frame is _NEW_DOCUMENT]
+        latest: dict[tuple[str, str], dict] = {}
+        for request in _report_frames(frames[loads[-1] + 1:] if loads else frames):
+            report = (request["tabId"], request["path"])
+            latest.pop(report, None)
+            latest[report] = request
+        requests = list(latest.values())
+        replies = page.evaluate(
+            "(tokens) => tokens.map(token => window._reportReplies[token] || null)",
+            [request["token"] for request in requests],
+        )
+        pairs = list(zip(requests, replies))
+        if len(pairs) >= count and all(replies):
+            return pairs
+        page.wait_for_timeout(100)
+    raise AssertionError(f"answered report requests of the connection: {pairs}, expected {count}")
+
+
+def _not_found(pairs: list[tuple[dict, dict]]) -> list[str]:
+    """The error the daemon answers each request of *pairs* with when it has no file for it."""
+    return [f"File not found: {request['path']}" for request, _ in pairs]
+
+
 def _first_report_asked_after_reload(page, sent: list[dict]) -> str:
     """Reload *page*; return the path of the first report its new connection asks for."""
     mark = len(sent)
-    page.reload()
+    reload_retrying_network_change(page)
     for _ in range(100):
         frames = sent[mark:]
         starts = [i for i, frame in enumerate(frames) if frame.get("type") == "auth"]
@@ -398,8 +485,11 @@ class TestReportOpensAfterMerge:
         """A report of a run without a worktree opens when the task ends:
         the file on disk (the ``Write`` call held only its first chunk),
         with the Edit source toggle of an ordinary file."""
+        # A task of its own to run in, as for every test of the module (see the discard case).
+        _seed(harness, "write the final report", "final report written")
         context, page, sent = _open_page(browser, harness)
         try:
+            _open_task(page, "write the final report", "final report written")
             _start_run(harness, page)
             report = Path(harness.work_dir) / "reports" / "summary.md"
             report.parent.mkdir(exist_ok=True)
@@ -427,8 +517,11 @@ class TestReportOpensAfterMerge:
         is the task's as well: nothing opens when the sub-agent ends,
         it is asked for under the task's tab when the task ends, and
         the merge opens it too."""
+        _seed(harness, "write a report to merge", "written to merge")
         context, page, sent = _open_page(browser, harness)
         try:
+            _note_report_replies(page, sent)
+            _open_task(page, "write a report to merge", "written to merge")
             tab_id = _start_run(harness, page)
             merged = _older_checkout_copy(harness, "merged.md")
             sub = _older_checkout_copy(harness, "sub.md")
@@ -438,13 +531,13 @@ class TestReportOpensAfterMerge:
             # The page keeps what it has asked for; so far that is nothing.
             assert _stored_reports(page) == []
             _finish_task_writing(page, str(merged), "# Unmerged Draft\n")
-            asked = _report_requests(page, sent, 2)
-            assert [(request["tabId"], request["path"]) for request in asked] == [
+            asked = _answered_reports(page, sent, 2)
+            assert [(request["tabId"], request["path"]) for request, _ in asked] == [
                 (tab_id, "reports/sub.md"), (tab_id, str(merged)),
             ]
             assert len(_stored_reports(page)) == 2
-            # Time for the daemon's replies: the reports must stay closed.
-            page.wait_for_timeout(1000)
+            # The daemon has no file for them before the merge: the reports stay closed.
+            assert [reply["error"] for _, reply in asked] == _not_found(asked)
             assert page.locator(_CONTENT_TAB).count() == 0
 
             # The merge: the repository gets the files, the worktree goes.
@@ -452,6 +545,7 @@ class TestReportOpensAfterMerge:
             sub.write_text("# Sub Report\n", encoding="utf-8", newline="\n")
             hour_ago = time.time() - 3600
             os.utime(merged, (hour_ago, hour_ago))
+            before_merge = len(sent)
             _worktree_result(harness, tab_id, "merge", report.parents[1])
             page.wait_for_function(
                 "() => window._testApi.openTabs().filter(t => t.isContentTab).length === 2",
@@ -460,7 +554,12 @@ class TestReportOpensAfterMerge:
             # The one on screen (the last the daemon answered) shows what the merge brought.
             page.frame_locator(_FRAME).locator("h1", has_text="Report").wait_for(timeout=30000)
             assert sorted(_content_paths(page)) == sorted([str(merged), str(sub)])
-            assert len(_report_requests(page, sent, 4)) == 4
+            # Asked for again after the merge, and this time brought.
+            retried = _answered_reports(page, sent, 2, before_merge)
+            assert sorted(request["path"] for request, _ in retried) == sorted(
+                ["reports/sub.md", str(merged)],
+            )
+            assert [reply["error"] for _, reply in retried] == ["", ""]
             assert _stored_reports(page) == []
         finally:
             context.close()
@@ -479,18 +578,21 @@ class TestReportOpensAfterMerge:
         _seed(harness)
         context, page, sent = _open_page(browser, harness)
         try:
+            _note_report_replies(page, sent)
             _open_task(page)
             tab_id = _start_run(harness, page)
             merged = _older_checkout_copy(harness, "reloaded.md")
             report = _worktree_report(harness, tab_id, "reloaded.md", "# Unmerged Draft\n")
             _finish_task_writing(page, str(merged), "# Unmerged Draft\n")
-            _report_requests(page, sent, 1)
-            page.wait_for_timeout(1000)
+            first = _answered_reports(page, sent, 1)
+            assert [reply["error"] for _, reply in first] == _not_found(first)
 
-            page.reload()
-            again = _report_requests(page, sent, 2)[1]
+            mark = len(sent)
+            reload_retrying_network_change(page)
+            reloaded = _answered_reports(page, sent, 1, mark)
+            ((again, _),) = reloaded
             assert (again["tabId"], again["path"]) == (tab_id, str(merged))
-            page.wait_for_timeout(1000)
+            assert [reply["error"] for _, reply in reloaded] == _not_found(reloaded)
             assert page.locator(_CONTENT_TAB).count() == 0
 
             # The storage as the page of an earlier version left it, with a
@@ -507,19 +609,30 @@ class TestReportOpensAfterMerge:
                 ]},
             )
             _fill_storage(page)
-            page.reload()
-            upgraded = _report_requests(page, sent, 4)[2:]
-            assert [(request["path"], request["since"]) for request in upgraded] == [
+            mark = len(sent)
+            reload_retrying_network_change(page)
+            upgraded = _answered_reports(page, sent, 2, mark)
+            assert [(request["path"], request["since"]) for request, _ in upgraded] == [
                 (again["path"], again["since"]), (waiting["path"], again["since"]),
             ]
+            # Answered before the merge: neither is shown.
+            assert [reply["error"] for _, reply in upgraded] == _not_found(upgraded)
+            assert page.locator(_CONTENT_TAB).count() == 0
 
             merged.write_text("# Merged Report\n", encoding="utf-8", newline="\n")
+            before_merge = len(sent)
             _worktree_result(harness, tab_id, "merge", report.parents[1])
             page.wait_for_selector(_FRAME, timeout=30000)
             page.frame_locator(_FRAME).locator("h1", has_text="Merged Report").wait_for(
                 timeout=30000,
             )
             assert _content_paths(page) == [str(merged)]
+            # What is shown is the reply to the request the merge made; the other is still
+            # not there.
+            retried = _answered_reports(page, sent, 2, before_merge)
+            assert [
+                (request["path"], reply["error"]) for request, reply in retried
+            ] == [(str(merged), ""), (waiting["path"], _not_found(retried)[1])]
 
             # The next page asks for the one that is not shown; the shown
             # one would come before it.
@@ -545,6 +658,7 @@ class TestReportOpensAfterMerge:
         _seed(harness, "write a report again", "written again")
         context, page, sent = _open_page(browser, harness)
         try:
+            _note_report_replies(page, sent)
             _open_task(page, "write a report again", "written again")
             page.evaluate(
                 """([tab, workDir, since]) => {
@@ -563,8 +677,10 @@ class TestReportOpensAfterMerge:
             stalled, debugger, _, _ = _stall_at_report_item(
                 context, page, harness.base_url + "/",
             )
-            page.reload()
-            assert [request["path"] for request in _report_requests(page, sent, 2)] == [
+            mark = len(sent)
+            reload_retrying_network_change(page)
+            reloaded = _answered_reports(page, sent, 2, mark)
+            assert [request["path"] for request, _ in reloaded] == [
                 "reports/dropped.md", "reports/kept.md",
             ]
             _start_run(harness, page)
@@ -572,8 +688,10 @@ class TestReportOpensAfterMerge:
             debugger.send("Debugger.resume")
             stalled.close()
 
+            mark = len(sent)
             _finish_task_writing(page, "reports/waiting.md", "# Draft\n")
-            _report_requests(page, sent, 3)
+            ((waiting, _),) = _answered_reports(page, sent, 1, mark)
+            assert waiting["path"] == "reports/waiting.md"
             assert _first_report_asked_after_reload(page, sent) == "reports/waiting.md"
         finally:
             context.close()
@@ -701,6 +819,7 @@ class TestReportOpensAfterMerge:
         _seed(harness, "write many reports", "all written")
         context, page, sent = _open_page(browser, harness)
         try:
+            _note_report_replies(page, sent)
             _open_task(page, "write many reports", "all written")
             tab_id = _active_tab(page)
             other = context.new_page()
@@ -720,16 +839,15 @@ class TestReportOpensAfterMerge:
                     events.append({"type": "task_done", "success": True, "tabId": tab_id})
                 _deliver_at(window, start_ms, events)
             for window in (page, other):
-                window.evaluate("() => window._delivered")
+                window.wait_for_function("() => window._delivered === true", timeout=30000)
             # What the other window stored reaches this one.
             page.wait_for_function(
                 f"(count) => {_STORED_REPORTS}.length === count", arg=2 * count, timeout=30000,
             )
-            before = len(_report_requests(page, sent, count))
-
-            page.reload()
-            asked = _report_requests(page, sent, before + 2 * count)[before:]
-            assert sorted(request["path"] for request in asked) == sorted(paths)
+            mark = len(sent)
+            reload_retrying_network_change(page)
+            asked = _answered_reports(page, sent, 2 * count, mark)
+            assert sorted(request["path"] for request, _ in asked) == sorted(paths)
         finally:
             context.close()
 
@@ -742,13 +860,14 @@ class TestReportOpensAfterMerge:
         _seed(harness, "write a report to discard", "written to discard")
         context, page, sent = _open_page(browser, harness)
         try:
+            _note_report_replies(page, sent)
             _open_task(page, "write a report to discard", "written to discard")
             tab_id = _start_run(harness, page)
             older = _older_checkout_copy(harness, "dropped.md")
             report = _worktree_report(harness, tab_id, "dropped.md", "# Dropped Draft\n")
             _finish_task_writing(page, str(older), "# Dropped Draft\n")
-            _report_requests(page, sent, 1)
-            page.wait_for_timeout(1000)
+            asked = _answered_reports(page, sent, 1)
+            assert [reply["error"] for _, reply in asked] == _not_found(asked)
             assert len(_stored_reports(page)) == 1
 
             _worktree_result(harness, tab_id, "discard", report.parents[1])
@@ -761,6 +880,7 @@ class TestReportOpensAfterMerge:
                 "type": "worktree_result", "tabId": tab_id, "action": "merge",
                 "success": True, "message": "Merged.",
             })
+            # Nothing to wait for: a request it made would be in ``sent`` within the second.
             page.wait_for_timeout(1000)
             assert page.locator(_CONTENT_TAB).count() == 0
             assert len(_report_requests(page, sent, 1)) == 1

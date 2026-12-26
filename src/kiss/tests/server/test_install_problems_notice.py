@@ -31,26 +31,30 @@ import os
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 from kiss.core.brand import PRODUCT_NAME
-from kiss.server.install_problems import NOTICE_DAYS, NOTICE_ID, PROBLEMS_FILE
+from kiss.server.install_problems import (
+    NOTICE_DAYS,
+    NOTICE_ID,
+    PROBLEMS_FILE,
+    install_problems_notice,
+)
 from kiss.tests.local_ws import LocalReader, LocalWriter
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
 
 HOOK_LINE = "WARNING: post-install hook /home/u/.s10s/post-install.d/brand exited with status 3"
 RESTART_LINE = "WARNING: kiss-web was not restarted; start it with ~/.s10s/s10s/.venv/bin/kiss-web"
 SYNC_LINE = "ERROR: uv sync failed in /home/u/.s10s/s10s"
+_FENCE = {"type": "notice", "text": "watchers done"}
+"""Broadcast after the watchers end; :meth:`_drain` reads up to it."""
 
 
-def _unpark(held: int, fifo: Path, parked: Path) -> None:
-    """Let go of the reader parked on *fifo*; with none parked (*held* < 0),
-    move the FIFO out of a later reader's reach, then let go of one that got in."""
-    if held >= 0:
-        os.close(held)
-        return
-    with contextlib.suppress(OSError):
-        os.rename(fifo, parked)
-        os.close(os.open(parked, os.O_WRONLY | os.O_NONBLOCK))
+def _a_watchers_read(frame_locals: dict[str, Any]) -> bool:
+    """A *matching* of :class:`Pause`: an update watcher's read of the record
+    (the read of a page's ``ready`` passes no *since*)."""
+    return bool(frame_locals["since"])
 
 
 class TestInstallProblemsNotice(_UpdateCheckTestBase):
@@ -145,10 +149,11 @@ class TestInstallProblemsNotice(_UpdateCheckTestBase):
         _, events = await self._ready("tab-2")
         self.assertEqual(len(self._notices(events)), 1)
 
-    async def _run_update(self, script_body: str) -> tuple[LocalReader, LocalReader]:
-        """Run the daemon's update with a stub installer from a clicking
+    async def _start_update(self, script_body: str) -> tuple[LocalReader, LocalReader]:
+        """Start the daemon's update with a stub installer from a clicking
         window and a bystander window; return both readers once the
-        installer has exited and the watcher has reported."""
+        installer process exists (its watcher is ``_update_watch_task``,
+        set in the same step)."""
         install_root = Path(self.tmpdir) / "kiss_ai"
         install_root.mkdir(exist_ok=True)
         script = install_root / "install.sh"
@@ -167,26 +172,30 @@ class TestInstallProblemsNotice(_UpdateCheckTestBase):
         while self.server._update_proc is None:
             self.assertLess(asyncio.get_running_loop().time(), deadline, "installer never ran")
             await asyncio.sleep(0.05)
-        proc = self.server._update_proc
-        await asyncio.to_thread(proc.wait, 5)
-        # The watcher polls the installer every 0.2 s and reports then.
-        await asyncio.sleep(0.5)
+        return clicker, bystander
+
+    async def _run_update(self, script_body: str) -> tuple[LocalReader, LocalReader]:
+        """Run :meth:`_start_update` to the end of its watcher, then
+        broadcast :data:`_FENCE`: broadcasts reach every window in order,
+        so what the watcher reported precedes it on both readers."""
+        clicker, bystander = await self._start_update(script_body)
+        watch = self.server._update_watch_task
+        assert watch is not None
+        await asyncio.wait_for(watch, 30)
+        self.server._printer.broadcast(_FENCE)
         return clicker, bystander
 
     async def _drain(self, reader: LocalReader) -> list[dict[str, object]]:
-        """The events *reader* receives within two seconds (the test
+        """The events *reader* receives up to :data:`_FENCE` (the test
         base's fake PyPI makes the daemon broadcast ``update_available``
-        without pause, so the drain is bounded by time, not by silence)."""
+        without pause, so the drain ends at the fence, not at silence)."""
         events: list[dict[str, object]] = []
-        deadline = asyncio.get_running_loop().time() + 2.0
-        while asyncio.get_running_loop().time() < deadline:
-            try:
-                line = await asyncio.wait_for(reader.readline(), timeout=0.3)
-            except TimeoutError:
-                break
-            if not line:
-                break
-            events.append(json.loads(line.decode("utf-8")))
+        try:
+            async with asyncio.timeout(30):
+                while (event := json.loads(await reader.readline())) != _FENCE:
+                    events.append(event)
+        except TimeoutError:
+            self.fail(f"no fence within 30 s; got {events!r}")
         return events
 
     async def test_watcher_reports_a_warning_of_a_clean_exit_to_every_window(self) -> None:
@@ -239,50 +248,50 @@ class TestInstallProblemsNotice(_UpdateCheckTestBase):
             )
             self.assertEqual([ev for ev in events if ev.get("type") == "error"], [])
 
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "the first watcher is held on a FIFO")
-    async def test_superseded_watcher_leaves_the_newer_runs_notice_alone(self) -> None:
-        # The first installer exits cleanly and leaves a FIFO as its
-        # record, so its watcher parks reading it (a writer can open it
-        # only once that reader waits).  A second installer then records
-        # a failure; the first watcher, let go after that notice went
-        # out, must not close it.
-        parked = self.home / "parked"
-        _, bystander = await self._run_update(f"mkfifo {str(self.problems)!r}\nexit 0\n")
-        first_proc, first_watch = self.server._update_proc, self.server._update_watch_task
-        assert first_watch is not None
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 30
-        held = -1
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "the record is a named pipe")
+    async def test_record_that_is_a_named_pipe_is_refused_unread(self) -> None:
+        # Nobody writes to it: a plain open waited on a thread of the
+        # loop's executor for good, one more with every page load.
+        os.mkfifo(self.problems)
         try:
-            while held < 0:
-                self.assertLess(loop.time(), deadline, "the first watcher never read the record")
-                try:
-                    held = os.open(self.problems, os.O_WRONLY | os.O_NONBLOCK)
-                except OSError:
-                    await asyncio.sleep(0.02)
-            os.rename(self.problems, parked)
+            _, events = await self._ready("tab-1")
+        finally:
+            # A reader that did wait is let go, or the executor never shuts down.
+            with contextlib.suppress(OSError):
+                os.close(os.open(self.problems, os.O_WRONLY | os.O_NONBLOCK))
+        self.assertEqual(self._notices(events), [])
+
+    async def test_superseded_watcher_leaves_the_newer_runs_notice_alone(self) -> None:
+        # The first installer exits cleanly and records nothing; its
+        # watcher is held as it goes to read the record.  A second
+        # installer then records a failure, which its watcher reports.
+        # The first watcher, let go once that record is gone again (the
+        # next run removes it), finds none and must not close the notice.
+        loop = asyncio.get_running_loop()
+        with Pause(install_problems_notice.__code__, _a_watchers_read) as first_read:
+            _, bystander = await self._start_update("exit 0\n")
+            first_proc, first_watch = self.server._update_proc, self.server._update_watch_task
+            assert first_watch is not None
+            self.assertTrue(
+                await asyncio.to_thread(first_read.paused.wait, 30),
+                "the first watcher never read the record",
+            )
             (Path(self.tmpdir) / "kiss_ai" / "install.sh").write_text(
                 f"#!/bin/bash\nprintf '%s\\n' {SYNC_LINE!r} > {str(self.problems)!r}\nexit 1\n"
             )
             self._writers[-1].write(json.dumps({"type": "runUpdate"}).encode("utf-8") + b"\n")
             await self._writers[-1].drain()
+            deadline = loop.time() + 30
             while self.server._update_proc is first_proc:
                 self.assertLess(loop.time(), deadline, "the second installer never ran")
                 await asyncio.sleep(0.02)
             second_watch = self.server._update_watch_task
             assert second_watch is not None
             await asyncio.wait_for(second_watch, 30)
-        finally:
-            _unpark(held, self.problems, parked)
+            self.problems.unlink()
         await asyncio.wait_for(first_watch, 30)
         # Broadcasts arrive in order: what either watcher sent precedes this.
-        self.server._printer.broadcast({"type": "notice", "text": "watchers done"})
-        notices: list[dict[str, object]] = []
-        while True:
-            event = json.loads(await asyncio.wait_for(bystander.readline(), 30))
-            if event.get("text") == "watchers done":
-                break
-            if event.get("id") == NOTICE_ID:
-                notices.append(event)
+        self.server._printer.broadcast(_FENCE)
+        notices = [ev for ev in await self._drain(bystander) if ev.get("id") == NOTICE_ID]
         self.assertEqual([notice.get("close", False) for notice in notices], [False])
         self.assertIn(f"\u2022 {SYNC_LINE}", str(notices[0]["message"]))

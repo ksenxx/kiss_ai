@@ -44,7 +44,6 @@ import importlib.metadata
 import json
 import logging
 import os
-import queue
 import re
 import shutil
 import subprocess
@@ -72,9 +71,11 @@ from kiss.core.models.model import (
 )
 from kiss.core.models.stream_abort import stop_error
 from kiss.core.processes import (
+    _pipe_readable,
     kill_process_tree,
     popen_process_group,
     run_process_group,
+    start_process_group,
 )
 from kiss.core.tool_interrupt import call_without_injection
 
@@ -775,47 +776,46 @@ def _record_default_model(key: tuple[str, str], model: str | None) -> str | None
 def _query_default_model(path: str, env: dict[str, str], timeout: float) -> str | None:
     """Ask ``path app-server`` for its default model; see :func:`codex_default_model`.
 
-    The server runs until it is killed, which happens in every case.
+    The server runs until it is killed, which happens in every case: the
+    ``Popen`` is held from before the spawn, which runs inside the ``try``,
+    so a Stop raised as the spawning call returns finds the server in hand
+    (see :func:`~kiss.core.processes.start_process_group`).  Its output is
+    read on this thread (:func:`_rpc_lines`), so both pipes are closed
+    here too.
     """
     deadline = time.monotonic() + timeout
-    # Made before the spawn: no call (where a Stop is raised) may run
-    # between the spawn and the ``try`` whose ``finally`` kills the server.
-    lines: queue.Queue[str | None] = queue.Queue()
     initialize = {"clientInfo": {"name": "kiss", "title": "kiss", "version": "0"}}
+    proc: subprocess.Popen[bytes] = object.__new__(subprocess.Popen)
     try:
-        proc = popen_process_group(
+        start_process_group(
+            proc,
             [path, "app-server"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=env,
         )
-    except OSError:
-        return None
-    assert proc.stdin is not None and proc.stdout is not None
-    try:
-        # Started inside the try: a reader that cannot start (no thread
-        # left) must not leave the server running.
-        reader = threading.Thread(
-            target=_queue_lines, args=(proc.stdout, lines), name="codex-app-server", daemon=True
-        )
-        call_without_injection(reader.start)
+        assert proc.stdin is not None and proc.stdout is not None
+        lines = _rpc_lines(proc.stdout, deadline)
         _send_rpc(proc.stdin, {"id": 1, "method": "initialize", "params": initialize})
-        if _await_rpc_result(lines, 1, deadline) is None:
+        if _await_rpc_result(lines, 1) is None:
             return None
         _send_rpc(proc.stdin, {"method": "initialized", "params": {}})
         _send_rpc(proc.stdin, {"id": 2, "method": "model/list", "params": {}})
-        listing = _await_rpc_result(lines, 2, deadline)
-    except OSError:  # the server died: a broken pipe
+        listing = _await_rpc_result(lines, 2)
+    except OSError:  # the server could not be started, or died: a broken pipe
         return None
     finally:
-        kill_process_tree(proc)
-        proc.wait()
-        with contextlib.suppress(OSError):
-            proc.stdin.close()
+        # Without a pid nothing was started (a Stop or a refusal ahead of
+        # the spawn), and only an exception leaves the ``try`` that way.
+        if getattr(proc, "pid", None) is not None:  # pragma: no branch
+            if proc.returncode is None:  # else its exec failed: reaped by the spawn
+                kill_process_tree(proc)
+                proc.wait()
+            for pipe in (proc.stdin, proc.stdout):
+                assert pipe is not None  # both are subprocess.PIPE
+                with contextlib.suppress(OSError):
+                    pipe.close()
     data = listing.get("data") if isinstance(listing, dict) else None
     for entry in data if isinstance(data, list) else []:
         if isinstance(entry, dict) and entry.get("isDefault") is True:
@@ -824,53 +824,81 @@ def _query_default_model(path: str, env: dict[str, str], timeout: float) -> str 
     return None
 
 
-def _queue_lines(stream: IO[str], lines: "queue.Queue[str | None]") -> None:
-    """Put every line of *stream* on *lines*, then ``None`` at EOF, and close it."""
-    with stream:
-        for line in stream:
-            lines.put(line)
-    lines.put(None)
+def _rpc_lines(stdout: IO[bytes], deadline: float) -> Iterator[str]:
+    """Yield the lines the app server writes to *stdout* until EOF or *deadline*.
+
+    The pipe is read on the calling thread, each time once it has bytes
+    or is at EOF (:func:`~kiss.core.processes._pipe_readable`), so the
+    wait obeys the deadline and a Stop, and nothing reads the pipe once
+    the caller has given up.  A plain read on a thread of its own stayed
+    blocked, and kept the pipe, for as long as a process the server had
+    started outside its group held the other end.
+
+    Args:
+        stdout: The server's stdout pipe.
+        deadline: ``time.monotonic()`` time at which to give up.
+
+    Yields:
+        One line at a time, without its line break; the last one also
+        when EOF, not a line break, ends it.
+
+    Raises:
+        KeyboardInterrupt: The task was stopped while the server was silent.
+    """
+    pending: deque[bytes] = deque()  # complete lines read, not yet yielded
+    tail = b""
+    at_eof = False
+    while True:
+        if stop_signal.stop_requested():
+            raise stop_error()
+        # Checked before every line, so output without end cannot
+        # outlast the deadline, and a reply after it is not taken, even
+        # one read in the same chunk as the lines ahead of it.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        if pending:
+            yield pending.popleft().decode("utf-8", "replace")
+        elif at_eof:
+            return
+        # In slices: one wait to the deadline is deaf to a Stop.
+        elif _pipe_readable(stdout, min(remaining, _STOP_POLL_SECONDS)):
+            chunk = os.read(stdout.fileno(), 65536)
+            *lines, tail = (tail + chunk).split(b"\n")
+            pending.extend(lines)
+            if not chunk:
+                at_eof = True
+                if tail:
+                    pending.append(tail)
 
 
-def _send_rpc(stdin: IO[str], message: dict[str, Any]) -> None:
+def _send_rpc(stdin: IO[bytes], message: dict[str, Any]) -> None:
     """Write one JSON-RPC 2.0 *message* line to the app server."""
-    stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+    stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
     stdin.flush()
 
 
-def _await_rpc_result(lines: "queue.Queue[str | None]", rpc_id: int, deadline: float) -> Any:
-    """Return the ``result`` of the response to request *rpc_id*.
+def _await_rpc_result(lines: Iterator[str], rpc_id: int) -> Any:
+    """Return the ``result`` of the response to request *rpc_id* among *lines*.
 
     Lines that are not that response (notifications, log noise, other
     ids) are skipped.
 
     Returns:
-        The result, or ``None`` on an error response, EOF or the deadline.
+        The result, or ``None`` on an error response or when *lines* ends
+        first (EOF or the deadline, see :func:`_rpc_lines`).
 
     Raises:
         KeyboardInterrupt: The task was stopped while the server was silent.
     """
-    while True:
-        if stop_signal.stop_requested():
-            raise stop_error()
-        # Checked on every line, so a backlog of notifications cannot
-        # outlast the deadline, and a reply after it is ignored.
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        try:
-            # In slices: one wait to the deadline is deaf to a Stop.
-            line = call_without_injection(lines.get, timeout=min(remaining, _STOP_POLL_SECONDS))
-        except queue.Empty:
-            continue
-        if line is None:
-            return None
+    for line in lines:
         try:
             message = json.loads(line)
         except json.JSONDecodeError:
             continue
         if isinstance(message, dict) and message.get("id") == rpc_id:
             return message.get("result")
+    return None
 
 
 # GPT-5's tokenizer is tiktoken's ``o200k_base``.  ``tiktoken.get_encoding``
@@ -937,6 +965,24 @@ def _gpt5_token_count(text: str) -> int:
         len(encoding.encode_ordinary(text[start : start + _TOKENIZER_SLICE_CHARS]))
         for start in range(0, len(text), _TOKENIZER_SLICE_CHARS)
     )
+
+
+def _write_instructions_file(instructions: str, created: list[str]) -> None:
+    """Write *instructions* to a new private temp file, its path appended to *created* first.
+
+    Called with a Stop held back (:func:`call_without_injection`), so
+    *created* names the file whatever is raised as the call ends: a Stop
+    raised as ``mkstemp`` returned left a file, and its open descriptor,
+    that nothing knew of.
+
+    Args:
+        instructions: The text of Codex's ``model_instructions_file``.
+        created: Receives the path of the file.
+    """
+    fd, path = tempfile.mkstemp(prefix="kiss-codex-", suffix=".md")
+    created.append(path)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(instructions)
 
 
 @contextlib.contextmanager
@@ -1223,12 +1269,12 @@ class CodexModel(CLITextModel):
             The level for ``model_reasoning_effort``, or ``None`` when
             nothing selects one.
         """
-        from kiss.core.models.model_info import MODEL_INFO, _strip_thinking_alias
+        from kiss.core.models.model_info import _callers_entry, _strip_thinking_alias
 
         explicit = self.model_config.get("reasoning_effort")
         if explicit is not None:
             return str(explicit)
-        info = MODEL_INFO.get(self.model_name)
+        info = _callers_entry(self.model_name)
         if info is not None:
             return info.thinking
         if _strip_thinking_alias(self.model_name) != self.model_name:
@@ -1282,14 +1328,13 @@ class CodexModel(CLITextModel):
         if self._tool_bridge is not None:
             preamble += CODEX_MCP_TOOLS_NOTE
         instructions = preamble + (self.system_instruction_text() or "")
-        fd, instructions_file = tempfile.mkstemp(prefix="kiss-codex-", suffix=".md")
+        instructions_files: list[str] = []  # the one file, once it exists
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(instructions)
+            call_without_injection(_write_instructions_file, instructions, instructions_files)
             with (
                 _image_files(list(images.values())) as image_files,
                 self._cli_turn(
-                    self._build_cli_args(instructions_file, image_files), "Codex CLI"
+                    self._build_cli_args(instructions_files[0], image_files), "Codex CLI"
                 ) as proc,
             ):
                 proc.send_prompt(prompt)
@@ -1313,7 +1358,8 @@ class CodexModel(CLITextModel):
                         "answer may be incomplete."
                     )
         finally:
-            os.unlink(instructions_file)
+            for path in instructions_files:
+                os.unlink(path)
             if self._tool_bridge is not None:
                 self._replay_served_calls(self._tool_bridge)
 

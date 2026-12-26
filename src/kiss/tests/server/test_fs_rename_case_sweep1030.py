@@ -35,21 +35,18 @@ name between the two steps of the case-only rename.
 from __future__ import annotations
 
 import os
-import shutil
-import sys
-import tempfile
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from kiss.server import fs_actions
 from kiss.server.fs_actions import fs_action
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
-    _request,
     harness,  # noqa: F401  (module fixture used by param name)
 )
+from kiss.tests.server.test_fs_upload import _profiled, _send
 
 
 def _case_insensitive(folder: Path) -> bool:
@@ -62,14 +59,6 @@ def _case_insensitive(folder: Path) -> bool:
         probe.unlink()
 
 
-@pytest.fixture
-def folder() -> Iterator[Path]:
-    """A fresh, symlink-free temp folder (the daemon reports resolved paths)."""
-    path = Path(os.path.realpath(tempfile.mkdtemp(prefix="kiss-rename-case-")))
-    yield path
-    shutil.rmtree(path, ignore_errors=True)
-
-
 def _rename(harness: ExplorerHarness, folder: Path, name: str, new: str, **cmd: object) -> dict:
     """Rename *folder*/*name* to *folder*/*new* through the daemon; return its ``fsResult``."""
     payload = {
@@ -77,7 +66,7 @@ def _rename(harness: ExplorerHarness, folder: Path, name: str, new: str, **cmd: 
         "workDir": str(folder), "path": str(folder / name), "dest": str(folder / new),
         **cmd,
     }
-    return _request(harness, payload, "fsResult")
+    return _send(harness, payload)
 
 
 def test_rename_to_its_own_name_changes_nothing(harness, folder: Path) -> None:
@@ -160,10 +149,16 @@ def test_case_only_rename_keeps_what_an_editor_saves_meanwhile(
     if not insensitive:
         os.link(src, target)
     saved = False
+    removed = False
 
     def editor(frame: Any, event: str, arg: Any) -> None:
-        nonlocal saved
-        if not insensitive and event == "c_call" and arg is os.listdir:
+        nonlocal saved, removed
+        if (
+            not insensitive and not removed and event == "c_call" and arg is os.listdir
+            and frame.f_code is fs_actions._is_same_entry.__code__
+        ):
+            # Once, between the same-entry check's two looks at the new name.
+            removed = True
             target.unlink(missing_ok=True)
         elif not saved and not os.path.lexists(src):
             saved = True
@@ -171,11 +166,9 @@ def test_case_only_rename_keeps_what_an_editor_saves_meanwhile(
             if occupied:
                 src.write_text("EDITOR")
 
-    sys.setprofile(editor)
-    try:
+    with _profiled(editor):
         result = fs_action("rename", str(src), dest=str(target))
-    finally:
-        sys.setprofile(None)
+    assert removed or insensitive, "the same-entry check never listed the folder"
     assert saved and "error" in result, result
     assert target.read_text() == "EDITOR"
     aside = list(folder.glob(".a.txt.renaming-*"))

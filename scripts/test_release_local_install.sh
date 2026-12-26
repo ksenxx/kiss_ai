@@ -8,7 +8,8 @@
 # local bare repo instead of github.com).  install.sh
 # is a recorder at the fixture root, so the test observes exactly how and when
 # the release runs it:
-#   * with --non-interactive and KISS_SKIP_LAUNCH=1,
+#   * with --non-interactive, --dev (a developer's install: the checkout
+#     the release was made from stays) and KISS_SKIP_LAUNCH=1,
 #   * strictly after gh and PyPI publishing, while the pre-release stash is
 #     still stashed (the uncommitted wip.txt must be absent when install.sh
 #     runs),
@@ -91,11 +92,11 @@ make_fixture "$WORK/ok" 0
 OUT=$(bash "$WORK/driver.sh" "$WORK/ok" 2>&1) || fail "release main() failed:
 $OUT"
 [[ -f "$WORK/ok/install-marker.txt" ]] || fail "release never ran install.sh"
-grep -qx 'args=--non-interactive' "$WORK/ok/install-marker.txt" \
-    || fail "install.sh not run with --non-interactive: $(cat "$WORK/ok/install-marker.txt")"
+grep -qx 'args=--non-interactive --dev' "$WORK/ok/install-marker.txt" \
+    || fail "install.sh not run with --non-interactive --dev: $(cat "$WORK/ok/install-marker.txt")"
 grep -qx 'skip_launch=1' "$WORK/ok/install-marker.txt" \
     || fail "install.sh not run with KISS_SKIP_LAUNCH=1"
-pass "release runs install.sh non-interactively without opening the webapp"
+pass "release runs install.sh non-interactively, as a developer's install, without opening the webapp"
 
 grep -qx 'wip=absent' "$WORK/ok/install-marker.txt" \
     || fail "install.sh saw uncommitted work: it ran after the stash was restored"

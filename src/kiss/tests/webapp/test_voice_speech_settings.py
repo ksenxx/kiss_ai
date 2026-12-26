@@ -92,30 +92,22 @@ _REMEMBER_AUDIO_JS = """
   };
 }
 """
-# The page chooses the default microphone in the task in which it has
-# waited for another page to choose one, so what the browser tells it
-# of that page's choice (`window.__heard`: the value of each `storage`
-# event) comes after its own.  The other page says by a cookie that it
-# has chosen: a page reads the cookies afresh without ending its task.
-# `window.__waited` is whether the cookie came.
-_CHOOSE_AFTER_ANOTHER_PAGE_JS = """
-() => {
+# Another document of the page's origin (a frame of it) chooses the
+# microphone *mic*, and in the same task the page chooses the default:
+# what the browser tells the page of the other choice (`window.__heard`:
+# the value of each `storage` event) is queued for a later task, so it
+# comes after the page's own.
+_CHOOSE_AFTER_ANOTHER_DOCUMENT_JS = """
+mic => {
   window.__heard = [];
   window.addEventListener('storage', event => window.__heard.push(event.newValue));
-  setTimeout(() => {
-    const until = performance.now() + 20000;
-    while (!document.cookie.includes('micChosenElsewhere') && performance.now() < until);
-    window.__waited = document.cookie.includes('micChosenElsewhere');
-    const list = document.getElementById('cfg-audio-mic');
-    list.value = '';
-    list.dispatchEvent(new Event('change', {bubbles: true}));
-  }, 0);
+  const frame = document.body.appendChild(document.createElement('iframe'));
+  frame.contentWindow.localStorage.setItem('kissAudioMic', mic);
+  const list = document.getElementById('cfg-audio-mic');
+  list.value = '';
+  list.dispatchEvent(new Event('change', {bubbles: true}));
 }
 """
-_CHOOSE_ELSEWHERE_JS = """mic => {
-  localStorage.setItem('kissAudioMic', mic);
-  document.cookie = 'micChosenElsewhere=1';
-}"""
 # The daemon's `talk` event for a spoken reply, delivered the way
 # media/transport.js delivers every event of the daemon.
 _SPEAK_JS = """([audioB64, talkId]) => window.dispatchEvent(new MessageEvent('message', {
@@ -233,6 +225,7 @@ def _send_file_prompt(page, name: str) -> None:
     page.wait_for_function(_FILE_TAB_JS, arg=name, timeout=15000)
 
 
+@pytest.mark.usefixtures("stand_in_microphone")
 def test_voice_and_speech_lists_the_devices_and_the_page_uses_the_ones_chosen(browser, harness):
     """The subpanel, from a page not yet allowed the microphone to the choices a reload shows."""
     context, page = _open_page(browser, harness, viewport=_DESKTOP)
@@ -287,21 +280,19 @@ def test_voice_and_speech_lists_the_devices_and_the_page_uses_the_ones_chosen(br
         assert page.evaluate("window.__mics[2]") == "Fake Audio Input 1"
         expect(dictate).to_have_attribute("aria-pressed", "true")
 
-        # Another page of the profile chooses a microphone, and this page
-        # hears of it only after the user chose the default here: that choice
-        # stands, and the dictation, which moved for it, does not start over
-        # for the late news.  The next choice of that page is the newer one:
-        # the dictation moves to it.
+        # Another document of the profile chooses a microphone, and this
+        # page hears of it only after the user chose the default here: that
+        # choice stands, and the dictation, which moved for it, does not
+        # start over for the late news.  The next choice of another page is
+        # the newer one: the dictation moves to it.
         here = page.input_value("#cfg-audio-mic")
         elsewhere = page.locator("#cfg-audio-mic option", has_text="Fake Audio Input 2")
         late = elsewhere.get_attribute("value")
+        page.evaluate(_CHOOSE_AFTER_ANOTHER_DOCUMENT_JS, late)
+        page.wait_for_function("mic => window.__heard.includes(mic)", arg=late)
+        page.wait_for_function("() => window.__mics.length > 3")
         other = context.new_page()
         goto_retrying_network_change(other, harness.base_url + "/")
-        page.evaluate(_CHOOSE_AFTER_ANOTHER_PAGE_JS)
-        other.evaluate(_CHOOSE_ELSEWHERE_JS, late)
-        page.wait_for_function("mic => window.__heard.includes(mic)", arg=late)
-        assert page.evaluate("window.__waited"), "the other page never got to choose"
-        page.wait_for_function("() => window.__mics.length > 3")
         other.evaluate("mic => localStorage.setItem('kissAudioMic', mic)", here)
         page.wait_for_function(
             "() => window.__mics.length > 4 && window.__mics.at(-1) === 'Fake Audio Input 1'",
@@ -311,6 +302,13 @@ def test_voice_and_speech_lists_the_devices_and_the_page_uses_the_ones_chosen(br
         ]
         expect(page.locator("#cfg-audio-mic option:checked")).to_have_text("Fake Audio Input 1")
         expect(dictate).to_have_attribute("aria-pressed", "true")
+        # The wake sensitivity set on the other page's slider shows on this
+        # page's slider and its label.
+        _unfold_voice_and_speech(other)
+        for level in ("10", "80"):
+            other.locator("#cfg-voice-sensitivity").fill(level)
+            expect(page.locator("#cfg-voice-sensitivity")).to_have_value(level)
+            expect(page.locator("#cfg-voice-sensitivity-value")).to_have_text(level)
         other.close()
         page.click("#settings-panel-close")
         dictate.click()

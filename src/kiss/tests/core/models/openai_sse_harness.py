@@ -20,10 +20,12 @@ holding the connection open (used to reproduce a wedged provider).
 from __future__ import annotations
 
 import json
+import socket
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
@@ -163,6 +165,49 @@ def assert_left_during_the_retry_sleep(
     assert not sleeper.is_alive(), "the request given up never ended"
 
 
+TURN_DEADLINE = 30.0
+
+
+def run_bounded(
+    *calls: Callable[[], object], deadline: float = TURN_DEADLINE
+) -> list[BaseException | None]:
+    """Run *calls* in order on ONE daemon thread, bounded by *deadline* seconds.
+
+    One thread, because that is what the agent is: consecutive turns of
+    a run share a thread, and ``ConsolePrinter`` keeps its block state
+    thread-local.  Splitting the turns across threads would hand the
+    second one a clean slate and hide a leak between them.  The thread
+    is a daemon so a wedged turn fails the test instead of wedging the
+    session.
+
+    Args:
+        *calls: The zero-argument turns to run in sequence.
+        deadline: Seconds all of them may take together.
+
+    Returns:
+        One entry per call: the exception it raised, or ``None``.
+    """
+    outcome: list[BaseException | None] = []
+    worker = threading.Thread(target=_run_calls, args=(calls, outcome), daemon=True)
+    worker.start()
+    worker.join(deadline)
+    assert not worker.is_alive(), f"turn still running after {deadline}s"
+    return outcome
+
+
+def _run_calls(
+    calls: tuple[Callable[[], object], ...], outcome: list[BaseException | None]
+) -> None:
+    """Run each of *calls*, appending what it raised (or ``None``) to *outcome*."""
+    for call in calls:
+        try:
+            call()
+        except BaseException as exc:  # noqa: BLE001 — reported to the test
+            outcome.append(exc)
+        else:
+            outcome.append(None)
+
+
 def chat_chunk(payload: dict[str, Any]) -> bytes:
     """Render one Chat Completions SSE chunk.
 
@@ -173,6 +218,64 @@ def chat_chunk(payload: dict[str, Any]) -> bytes:
         The ``data: {...}\\n\\n`` bytes.
     """
     return f"data: {json.dumps(payload)}\n\n".encode()
+
+
+def delta_chunk(
+    chunk_id: str, model: str, delta: dict[str, Any], finish_reason: str | None = None
+) -> bytes:
+    """Render one Chat Completions chunk whose only choice carries *delta*.
+
+    Args:
+        chunk_id: The chunk's ``id`` (``chatcmpl-...``).
+        model: The chunk's ``model``.
+        delta: The ``choices[0].delta`` object.
+        finish_reason: The ``choices[0].finish_reason``, when the chunk ends the turn.
+
+    Returns:
+        The SSE bytes.
+    """
+    return chat_chunk(
+        {
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+    )
+
+
+def finish_tool_schema() -> list[dict[str, Any]]:
+    """Return a fresh one-tool Chat Completions schema: ``finish(result)``."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "finish",
+                "description": "Finish the task",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"result": {"type": "string"}},
+                },
+            },
+        }
+    ]
+
+
+class StreamRecorder:
+    """Collects what a printer would have rendered: streamed tokens and thinking brackets."""
+
+    def __init__(self) -> None:
+        """Start with empty transcripts."""
+        self.tokens: list[str] = []
+        self.thinking: list[bool] = []
+
+    def token(self, text: str) -> None:
+        """Record a streamed token (a model's ``token_callback``)."""
+        self.tokens.append(text)
+
+    def bracket(self, is_start: bool) -> None:
+        """Record a thinking-bracket transition (a model's ``thinking_callback``)."""
+        self.thinking.append(is_start)
 
 
 def responses_event(event_type: str, payload: dict[str, Any]) -> bytes:
@@ -200,6 +303,10 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
         server: Any = self.server
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b"{}"
+        if len(raw) < length:
+            # The connection ended mid-body (the server shut it down): no request.
+            self.close_connection = True
+            return
         peer = self.connection.getpeername()
         request = Request(
             path=self.path,
@@ -293,6 +400,13 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
         """Silence the default stderr access log."""
 
 
+def _scripted_server(joined: bool) -> ThreadingHTTPServer:
+    """Bind a :class:`_ScriptedHandler` server: joined at close, or with daemon handlers."""
+    if joined:
+        return _JoinedHTTPServer(_ScriptedHandler)
+    return _DaemonThreadingHTTPServer(("127.0.0.1", 0), _ScriptedHandler)
+
+
 class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
     """Threading server whose request threads never block interpreter exit."""
 
@@ -318,16 +432,21 @@ class ScriptedOpenAIServer:
     ``connection_keys`` reports the distinct TCP connections used.
     """
 
-    def __init__(self, responder: Callable[[Request], Reply]) -> None:
+    def __init__(
+        self, responder: Callable[[Request], Reply], *, joined: bool = False
+    ) -> None:
         """Start the server on an ephemeral loopback port.
 
         Args:
             responder: Called with each :class:`Request`; returns the
                 :class:`Reply` to send.
+            joined: Serve on a :class:`_JoinedHTTPServer`, so :meth:`stop`
+                shuts down every open connection and joins its handler (a
+                handler parked on an unfinished request ends there).  Only
+                for replies that are never held: a held handler would delay
+                the join.
         """
-        self._server = _DaemonThreadingHTTPServer(
-            ("127.0.0.1", 0), _ScriptedHandler
-        )
+        self._server = _scripted_server(joined)
         self._server.responder = responder  # type: ignore[attr-defined]
         self._server.requests = []  # type: ignore[attr-defined]
         self._server.lock = threading.Lock()  # type: ignore[attr-defined]
@@ -373,7 +492,7 @@ class ScriptedOpenAIServer:
         return seen
 
     def stop(self) -> None:
-        """Shut the server down and join its accept thread."""
+        """Shut the server down and join its accept thread (and, if joined, handlers)."""
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5.0)
@@ -390,3 +509,84 @@ class ScriptedOpenAIServer:
     ) -> None:
         """Shut the server down."""
         self.stop()
+
+
+# Bound on one blocked read or write of a :func:`serve_loopback` handler: the
+# wakeup where shutting the socket down does not end a blocked read.  The
+# loopback clients send each request whole, so a live one never waits this long.
+_HANDLER_IO_TIMEOUT = 2.0
+
+
+class _JoinedHTTPServer(ThreadingHTTPServer):
+    """Threading server whose close retires and joins every request handler.
+
+    The open connections are shut down first, so a handler parked reading
+    an unfinished request sees EOF at once instead of blocking the join.
+    """
+
+    daemon_threads = False
+
+    def __init__(self, handler: type[BaseHTTPRequestHandler]) -> None:
+        """Bind *handler* to an ephemeral loopback port."""
+        # Set before the base constructor, whose bind/listen failure path
+        # calls :meth:`server_close`.
+        self.open_connections: set[socket.socket] = set()
+        self.connections_lock = threading.Lock()
+        super().__init__(("127.0.0.1", 0), handler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """Remember the connection so :meth:`server_close` can shut it down.
+
+        Its I/O is bounded too, so a handler parked on an unfinished
+        request also ends where shutting the socket down does not wake a
+        blocked read (Winsock).
+        """
+        request.settimeout(_HANDLER_IO_TIMEOUT)
+        with self.connections_lock:
+            self.open_connections.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request: Any) -> None:
+        """Forget the connection once its handler is done with it."""
+        with self.connections_lock:
+            self.open_connections.discard(request)
+        super().shutdown_request(request)
+
+    def server_close(self) -> None:
+        """Shut down every open connection, then close and join the handlers."""
+        with self.connections_lock:
+            for connection in self.open_connections:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # the client already hung up
+        super().server_close()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Report a request's error, except a connection that was shut down."""
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handle_error(request, client_address)
+
+
+@contextmanager
+def serve_loopback(handler: type[BaseHTTPRequestHandler]) -> Iterator[str]:
+    """Serve *handler* on an ephemeral loopback port, yielding its ``/v1`` base URL.
+
+    On exit the accept loop stops, the listener closes and every request
+    handler is retired and joined, so no handler of one test can still
+    touch handler-class state that the next test resets and reads.
+
+    Args:
+        handler: The request handler class to serve.
+
+    Yields:
+        The ``http://127.0.0.1:<port>/v1`` base URL.
+    """
+    with _JoinedHTTPServer(handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1"
+        finally:
+            server.shutdown()
+            thread.join(timeout=5.0)

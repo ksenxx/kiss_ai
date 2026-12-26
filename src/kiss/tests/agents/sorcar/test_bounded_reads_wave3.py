@@ -48,11 +48,12 @@ class _GrowBeforeRead:
 
 def _call_while_growing(path: Path, nth: int, fn: Any, *args: Any) -> Any:
     hook = _GrowBeforeRead(path, nth)
+    previous = sys.getprofile()
     sys.setprofile(hook)
     try:
         return fn(*args)
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
         assert hook.reads >= nth, "the file was never read"
         assert path.stat().st_size > len(GROWTH), "the writer never appended"
 
@@ -81,3 +82,16 @@ def test_file_ends_reads_no_more_than_its_two_ends(tmp_path: Path) -> None:
     text = _call_while_growing(viewed, 2, edit_guards._file_ends, viewed)
     assert len(text) <= 2 * shown + 1
     assert text == "a" * shown + "tail\n"
+
+
+def test_growing_read_preserves_the_callers_profiler(tmp_path: Path) -> None:
+    def sentinel(_frame: FrameType, _event: str, _arg: Any) -> None:
+        pass
+
+    previous = sys.getprofile()
+    sys.setprofile(sentinel)
+    try:
+        test_read_end_reads_no_more_than_its_window(tmp_path)
+        assert sys.getprofile() is sentinel
+    finally:
+        sys.setprofile(previous)

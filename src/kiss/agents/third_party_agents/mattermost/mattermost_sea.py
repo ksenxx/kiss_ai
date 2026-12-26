@@ -18,6 +18,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import re
 import sys
 import threading
 import time
@@ -226,8 +227,10 @@ def _anchor(posts: list[dict[str, Any]]) -> dict[str, Any]:
     return next((post for post in reversed(posts) if _creation(post)[0] > last), posts[-1])
 
 
-def _active_channels(driver: Any, since_ms: int) -> list[dict[str, Any]]:
-    """List the signed-in user's channels that have a post since *since_ms*.
+def _active_channels(
+    driver: Any, since_ms: int, limit: int = _MAX_HISTORY_CHANNELS
+) -> list[dict[str, Any]]:
+    """List the user's channels active since *since_ms*, including empty ones for zero.
 
     The channel list of a team holds the team's public and private
     channels the user is a member of and, in every team again, the
@@ -237,18 +240,20 @@ def _active_channels(driver: Any, since_ms: int) -> list[dict[str, Any]]:
     Args:
         driver: The Mattermost driver.
         since_ms: Epoch milliseconds from which posts are wanted.
+        limit: Most channels to return. The default bounds the recent-post scan.
 
     Returns:
-        The channel objects, the most recently active first, at most
-        :data:`_MAX_HISTORY_CHANNELS`.
+        Channel objects with their team's name, the most recently active first.
     """
     channels: dict[str, dict[str, Any]] = {}
     for team in driver.teams.get_user_teams("me"):
+        team_name = team.get("display_name") or team.get("name") or team["id"]
         for channel in driver.channels.get_channels_for_user("me", team["id"]):
-            if channel["last_post_at"] >= since_ms:
-                channels[channel["id"]] = channel
+            last = channel.get("last_post_at") or 0
+            if last >= since_ms:
+                channels[channel["id"]] = {**channel, "last_post_at": last, "team_name": team_name}
     active = sorted(channels.values(), key=itemgetter("last_post_at"), reverse=True)
-    return active[:_MAX_HISTORY_CHANNELS]
+    return active[: max(0, limit)]
 
 
 def _channel_label(channel: dict[str, Any]) -> str:
@@ -281,6 +286,32 @@ def _user_name(driver: Any, user_id: str, names: dict[str, str]) -> str:
     if user_id not in names:
         names[user_id] = _display_name(driver.users.get_user(user_id))
     return names[user_id]
+
+
+def _text_posts(driver: Any, channel_id: str) -> list[dict[str, Any]]:
+    """Return the newest page of posts, newest first, excluding system and textless posts."""
+    page = driver.posts.get_posts_for_channel(channel_id, params={"per_page": _HISTORY_PAGE})
+    posts = []
+    for post_id in page["order"]:
+        post = page["posts"][post_id]
+        if (post.get("message") or "").strip() and not post.get("type", "").startswith("system_"):
+            posts.append(post)
+    return posts
+
+
+def _post_fields(
+    driver: Any, post: dict[str, Any], my_id: str, names: dict[str, str]
+) -> dict[str, Any]:
+    """Name the sender of a post for both readers, respecting a webhook's own identity."""
+    props = post.get("props") or {}
+    webhook = props.get("from_webhook") == "true"
+    sender = props.get("override_username") if webhook else ""
+    return {
+        "time": _creation(post)[0] / 1000,
+        "sender": sender or _user_name(driver, post["user_id"], names),
+        "text": post["message"],
+        "mine": post["user_id"] == my_id and not webhook,
+    }
 
 
 class _MuseMattermostDriver:
@@ -343,10 +374,6 @@ class _MuseMattermostDriver:
                 f"HTTP {resp.status_code} {resp.text[:300]}"
             )
         return resp.json() if resp.content else {}
-
-    def login(self) -> Any:
-        """Validate the credential by fetching the authenticated user."""
-        return self._call("GET", "/users/me")
 
     def get_user(self, user_id: str) -> Any:
         """Return one user by ID or username (``"me"`` for the bot)."""
@@ -674,6 +701,97 @@ class MattermostChannelBackend(ToolMethodBackend):
         except Exception:
             logger.debug("Mattermost typing indicator failed", exc_info=True)
 
+    def _chat_identity(self) -> tuple[Any, dict[str, Any]]:
+        """Use the agent's driver without starting or resetting the poll clock via connect."""
+        driver = self._driver
+        if driver is None:
+            raise RuntimeError("no Mattermost credential is stored")
+        return driver, driver.users.get_user("me")
+
+    def chat_conversations(self, limit: int) -> list[dict[str, Any]]:
+        """List joined conversations without marking any as viewed.
+
+        Direct and group channels belong to no team, though the API lists
+        them on every team. A direct channel's internal name encodes the two
+        user ids; show the other person's name instead.
+
+        Args:
+            limit: Most conversations to return, across all teams.
+
+        Returns:
+            One entry per channel with its id, name, kind, team and last
+            activity in epoch seconds, most recently active first.
+        """
+        driver, me = self._chat_identity()
+        names = {me["id"]: _display_name(me)}
+        conversations = []
+        for channel in _active_channels(driver, 0, limit):
+            kind = {"D": "direct", "G": "group"}.get(channel.get("type", ""), "channel")
+            name = channel.get("display_name") or _channel_label(channel)
+            if kind == "direct":
+                first, _, second = (channel.get("name") or "").partition("__")
+                peer = second if first == me["id"] else first
+                if peer and me["id"] in (first, second):
+                    name = _user_name(driver, peer, names)
+            conversations.append(
+                {
+                    "id": channel["id"],
+                    "name": name,
+                    "kind": kind,
+                    "where": channel["team_name"] if kind == "channel" else "",
+                    "time": channel["last_post_at"] / 1000,
+                }
+            )
+        return conversations
+
+    def chat_messages(self, conversation: str, limit: int) -> list[dict[str, Any]]:
+        """Read one page without updating read receipts or the gateway's poll cursor.
+
+        Args:
+            conversation: The Mattermost channel id from :meth:`chat_conversations`.
+            limit: Most posts to keep, after excluding joins and file-only posts.
+
+        Returns:
+            The newest text posts, oldest first, with sender names and ownership.
+
+        Raises:
+            ValueError: The channel id cannot be used as one URL path component.
+        """
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", conversation):
+            raise ValueError("Invalid Mattermost channel ID.")
+        driver, me = self._chat_identity()
+        names = {me["id"]: _display_name(me)}
+        posts = _text_posts(driver, conversation)[: max(0, limit)]
+        return [
+            {"id": post["id"], **_post_fields(driver, post, me["id"], names)}
+            for post in reversed(posts)
+        ]
+
+    def chat_send(self, conversation: str, text: str) -> dict[str, Any] | None:
+        """Send one post as the signed-in user, with exactly one write.
+
+        Resolve the sender before writing so a failed profile read cannot
+        make a successful send look lost.
+
+        Args:
+            conversation: The Mattermost channel id from :meth:`chat_conversations`.
+            text: The message to send.
+
+        Returns:
+            The post as in :meth:`chat_messages`, or ``None`` if none was returned.
+        """
+        driver, me = self._chat_identity()
+        post = driver.posts.create_post(options={"channel_id": conversation, "message": text})
+        if not post or not post.get("id"):
+            return None
+        return {
+            "id": post["id"],
+            "time": _creation(post)[0] / 1000,
+            "sender": _display_name(me),
+            "text": post.get("message", text),
+            "mine": True,
+        }
+
     def recent_messages(self, since: float, limit: int) -> list[dict[str, Any]]:
         """List the newest posts of the channels the signed-in user is a member of.
 
@@ -705,41 +823,19 @@ class MattermostChannelBackend(ToolMethodBackend):
             requests.RequestException: A request made through
                 ``mattermostdriver`` failed.
         """
-        driver = self._driver
-        if driver is None:
-            raise RuntimeError("no Mattermost credential is stored")
-        me = driver.users.get_user("me")
+        driver, me = self._chat_identity()
         since_ms = int(since * 1000)
         found: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
         for channel in _active_channels(driver, since_ms):
-            page = driver.posts.get_posts_for_channel(
-                channel["id"], params={"per_page": _HISTORY_PAGE}
-            )
-            for post_id in page["order"]:
-                post = page["posts"][post_id]
-                if (
-                    post["create_at"] >= since_ms
-                    and (post.get("message") or "").strip()
-                    and not post.get("type", "").startswith("system_")
-                ):
+            for post in _text_posts(driver, channel["id"]):
+                if post["create_at"] >= since_ms:
                     found.append((post["create_at"], channel, post))
         found.sort(key=itemgetter(0), reverse=True)
         names = {me["id"]: _display_name(me)}
-        messages: list[dict[str, Any]] = []
-        for created, channel, post in found[:limit]:
-            props = post.get("props") or {}
-            webhook = props.get("from_webhook") == "true"
-            sender = props.get("override_username") if webhook else ""
-            messages.append(
-                {
-                    "time": created / 1000,
-                    "sender": sender or _user_name(driver, post["user_id"], names),
-                    "where": _channel_label(channel),
-                    "text": post["message"],
-                    "mine": post["user_id"] == me["id"] and not webhook,
-                }
-            )
-        return messages
+        return [
+            {**_post_fields(driver, post, me["id"], names), "where": _channel_label(channel)}
+            for _, channel, post in found[:limit]
+        ]
 
     def list_teams(self) -> str:
         """List Mattermost teams.

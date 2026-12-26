@@ -42,10 +42,10 @@ from typing import Any
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
-from kiss.server.tab_registry import _MAX_TABS
+from kiss.server.tab_registry import _MAX_TABS, OpenTabOutcome
 from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.pause import Pause
-from kiss.tests.server.test_review2_stale_run_undo import _Base
+from kiss.tests.server.test_review2_stale_run_undo import _ServerCase
 
 
 def test_a_new_run_at_capacity_is_refused_before_starting(tmp_path: Path) -> None:
@@ -108,8 +108,8 @@ def test_messages_typed_into_a_run_refused_at_capacity_go_back_too(tmp_path: Pat
 
 
 
-class CapacityReplayOwnershipTest(_Base):
-    """Ownership of the ``publication == 0`` replay commit."""
+class _CapacityCase(_ServerCase):
+    """Real server with a private tab registry, plus the capacity setups."""
 
     def _fill_registry(self) -> None:
         """Publish ``_MAX_TABS`` tabs so the next create is refused."""
@@ -117,6 +117,27 @@ class CapacityReplayOwnershipTest(_Base):
             token = self.server._registry_update_tab(f"full-{i}", create=True)
             self.assertGreater(token, 0)
         self.assertFalse(self.server.tab_registry.has_tab("viewer"))
+
+    def _closed_idle_viewer_state(self) -> AgentState:
+        """Register tab ``viewer``, close it busy, then let it go idle."""
+        state = AgentState(
+            "viewer-task",
+            tab_id="viewer",
+            chat_id="capacity-chat",
+            server_owned=True,
+            is_task_active=True,
+        )
+        with self.server._state_lock:
+            agent_state.register(state)
+        self.server._close_tab("viewer")
+        self.assertTrue(state.frontend_closed)
+        with self.server._state_lock:
+            state.is_task_active = False
+        return state
+
+
+class CapacityReplayOwnershipTest(_CapacityCase):
+    """Ownership of the ``publication == 0`` replay commit."""
 
     def _register_live_source(self) -> AgentState:
         """Register a live task on chat ``capacity-chat``, tab ``source``."""
@@ -343,20 +364,7 @@ class CapacityReplayOwnershipTest(_Base):
         teardown stands down at its reopen guards and the replay wins.
         """
         self._fill_registry()
-        state = AgentState(
-            "viewer-task",
-            tab_id="viewer",
-            chat_id="capacity-chat",
-            server_owned=True,
-            is_task_active=True,
-        )
-        with self.server._state_lock:
-            agent_state.register(state)
-
-        self.server._close_tab("viewer")
-        self.assertTrue(state.frontend_closed)
-        with self.server._state_lock:
-            state.is_task_active = False
+        state = self._closed_idle_viewer_state()
 
         claimed = threading.Event()
         release = threading.Event()
@@ -438,18 +446,7 @@ class CapacityReplayOwnershipTest(_Base):
         fully closed.
         """
         self._fill_registry()
-        state = AgentState(
-            "viewer-task",
-            tab_id="viewer",
-            chat_id="capacity-chat",
-            server_owned=True,
-            is_task_active=True,
-        )
-        with self.server._state_lock:
-            agent_state.register(state)
-        self.server._close_tab("viewer")
-        with self.server._state_lock:
-            state.is_task_active = False
+        self._closed_idle_viewer_state()
 
         # The replay's first step lands before the disposal claims.
         fallback = self.server.tab_registry.stamp_unregistered("viewer")
@@ -481,18 +478,7 @@ class CapacityReplayOwnershipTest(_Base):
         deferred disposal must not claim or tear anything down; the
         reopen's commit then clears the flag.
         """
-        state = AgentState(
-            "viewer-task",
-            tab_id="viewer",
-            chat_id="capacity-chat",
-            server_owned=True,
-            is_task_active=True,
-        )
-        with self.server._state_lock:
-            agent_state.register(state)
-        self.server._close_tab("viewer")
-        with self.server._state_lock:
-            state.is_task_active = False
+        state = self._closed_idle_viewer_state()
 
         # A (non-capacity) reopen republishes the row, but its commit
         # has not run yet when the disposal fires.
@@ -533,7 +519,7 @@ class CapacityReplayOwnershipTest(_Base):
         self.assertNotIn("orphan-tab", self.server._tab_chat_views)
 
 
-class DeferredTeardownLinearizationTest(_Base):
+class DeferredTeardownLinearizationTest(_CapacityCase):
     """Round-6 finding 1: teardown vs rowless stamps is linearizable.
 
     The deferred disposal's claim
@@ -559,29 +545,6 @@ class DeferredTeardownLinearizationTest(_Base):
     reproduction seam); no mocks.
     """
 
-    def _fill_registry(self) -> None:
-        """Publish ``_MAX_TABS`` tabs so the next create is refused."""
-        for i in range(_MAX_TABS):
-            token = self.server._registry_update_tab(f"full-{i}", create=True)
-            self.assertGreater(token, 0)
-        self.assertFalse(self.server.tab_registry.has_tab("viewer"))
-
-    def _closed_idle_viewer_state(self) -> AgentState:
-        """Register tab ``viewer``, close it busy, then let it go idle."""
-        state = AgentState(
-            "viewer-task",
-            tab_id="viewer",
-            chat_id="capacity-chat",
-            server_owned=True,
-            is_task_active=True,
-        )
-        with self.server._state_lock:
-            agent_state.register(state)
-        self.server._close_tab("viewer")
-        with self.server._state_lock:
-            state.is_task_active = False
-        return state
-
     def _dispose_gated_at_finalize(
         self, *, park_before: bool,
     ) -> tuple[threading.Thread, threading.Event, threading.Event,
@@ -604,16 +567,16 @@ class DeferredTeardownLinearizationTest(_Base):
         release = threading.Event()
         latched = False
 
-        def gated_finalize(tab_id: str, token: int) -> bool:
+        def gated_finalize(tab_id: str, token: int, any_row: bool = False) -> bool:
             nonlocal latched
             if tab_id != "viewer" or latched:
-                return real_finalize(tab_id, token)
+                return real_finalize(tab_id, token, any_row)
             latched = True
             if park_before:
                 parked.set()
                 assert release.wait(15)
-                return real_finalize(tab_id, token)
-            result = real_finalize(tab_id, token)
+                return real_finalize(tab_id, token, any_row)
+            result = real_finalize(tab_id, token, any_row)
             parked.set()
             assert release.wait(15)
             return result
@@ -726,18 +689,24 @@ class DeferredTeardownLinearizationTest(_Base):
         """Functional contract of the two new atomic registry steps."""
         registry = self.server.tab_registry
 
-        # reopened_since: newer generation OR row presence, one call.
+        # reopened_since: a newer rowless stamp OR a row that names a chat, one call.
         self.assertFalse(registry.reopened_since("ghost", 0))
         stamp = registry.stamp_unregistered("ghost")
         self.assertGreater(stamp, 0)
         self.assertTrue(registry.reopened_since("ghost", stamp - 1))
         self.assertFalse(registry.reopened_since("ghost", stamp))
-        row = self.server._registry_update_tab("rowed", create=True)
+        row = self.server._registry_update_tab("rowed", chat_id="chat-rowed", create=True)
         self.assertGreater(row, 0)
         self.assertTrue(
             registry.reopened_since("rowed", row),
-            "row presence must count as reopened even at its own token",
+            "a row that names a chat must count as reopened even at its own token",
         )
+        # A page's open lists the tab with no chat and takes nothing over,
+        # unless the caller holds a run admitted since (``any_row``).
+        self.assertIs(registry.open_tab("opened"), OpenTabOutcome.OPENED)
+        opened = registry.generation("opened")
+        self.assertFalse(registry.reopened_since("opened", 0))
+        self.assertTrue(registry.reopened_since("opened", opened, any_row=True))
 
         # finalize_removal: owns and retires only when nothing is newer.
         self.assertFalse(
@@ -749,10 +718,20 @@ class DeferredTeardownLinearizationTest(_Base):
         self.assertEqual(registry.generation("ghost"), 0)
         self.assertFalse(
             registry.finalize_removal("rowed", row + 1),
-            "a registry row must park the teardown",
+            "a row that names a chat must park the teardown",
         )
         self.assertTrue(registry.has_tab("rowed"))
         self.assertEqual(registry.generation("rowed"), row)
+        self.assertFalse(
+            registry.finalize_removal("opened", opened, any_row=True),
+            "a run admitted since parks the teardown on any row",
+        )
+        self.assertTrue(
+            registry.finalize_removal("opened", opened),
+            "a row that names no chat parks no teardown",
+        )
+        self.assertTrue(registry.has_tab("opened"))
+        self.assertEqual(registry.generation("opened"), opened, "the row keeps its own token")
         # Blank ids never own anything but must not raise.
         self.assertTrue(registry.finalize_removal("", 0))
 

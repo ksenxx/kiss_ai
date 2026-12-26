@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests for ``GoogleChatChannelBackend.recent_messages``, the read-only reader.
+"""End-to-end tests for the Google Chat reader and the conversations in Meetings.
 
 The user signs in at the stand-in for Google of ``google_test_utils``; the backend's real
 googleapiclient service then reads from a local Chat API (``GOOGLE_API_BASE``) that checks
@@ -26,7 +26,7 @@ from kiss.agents.third_party_agents.googlechat.googlechat_sea import (
 )
 from kiss.agents.third_party_agents.recent_messages import channel_messages
 from kiss.tests.agents.third_party_agents.google_test_utils import GoogleServer, sign_in
-from kiss.tests.agents.third_party_agents.muse_test_utils import loopback_policy
+from kiss.tests.agents.third_party_agents.muse_test_utils import files_under, loopback_policy
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
@@ -84,12 +84,30 @@ class _ChatServer(RecordingServer):
         super().__init__(address, handler)
         self.spaces: list[dict[str, str]] = []  # the answer of spaces.list
         self.members: dict[str, list[str]] = {}  # space name -> its members' resource names
+        self.names: dict[str, str] = {}  # user resource name -> visible display name
+        self.return_created = True
         self.messages: dict[str, list[dict[str, Any]]] = {}  # space name -> its messages
         self.page_cap = 1000  # most entries of one answer, whatever ``pageSize`` asks for
 
 
 class _ChatHandler(RecordingHandler):
-    """Answers ``spaces.list``, ``spaces.members.list`` and ``spaces.messages.list``."""
+    """List spaces, members and messages and accept a new message from a signed-in user."""
+
+    def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        """Store a message only if the token grants write access, then return what was stored."""
+        chat = cast(_ChatServer, self.server)
+        entry = self.record_request(self._read_body())
+        token = entry["authorization"].removeprefix("Bearer ")
+        if _AUTH + "chat.messages" not in chat.google.access_tokens.get(token, set()):
+            self._json(403, {"error": {"code": 403, "message": "Cannot post messages."}})
+            return
+        space = entry["path"].removeprefix("/v1/").removesuffix("/messages")
+        history = chat.messages.setdefault(space, [])
+        msg = _message("2026-12-07T13:00:00Z", "users/1", "Ada", text=entry["body"]["text"])
+        msg["name"] = f"{space}/messages/{len(history) + 1}"
+        msg["clientAssignedMessageId"] = entry["query"]["messageId"][0]
+        history.append(msg)
+        self._json(200, msg if chat.return_created else {})
 
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         """Answer a token Google issued with one of the method's scopes, refuse any other."""
@@ -106,7 +124,10 @@ class _ChatHandler(RecordingHandler):
         elif method == "spaces":
             self._listed("spaces", chat.spaces, query)
         elif method == "members":
-            members = [{"member": {"name": name}} for name in chat.members[space]]
+            members = [
+                {"member": {"name": user, "displayName": chat.names.get(user, "")}}
+                for user in chat.members[space]
+            ]
             self._listed("memberships", members, query)
         else:
             # A listing without a filter is one of everything.
@@ -135,9 +156,6 @@ class _ChatHandler(RecordingHandler):
         self._json(200, body)
 
 
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
-
 @pytest.fixture()
 def chat(google: GoogleServer, monkeypatch: pytest.MonkeyPatch) -> Iterator[_ChatServer]:
     """Run a local Chat API in place of chat.googleapis.com and sign the user in to Google."""
@@ -146,11 +164,6 @@ def chat(google: GoogleServer, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Cha
         monkeypatch.setenv("GOOGLE_API_BASE", server.base_url)
         sign_in(google, "googlechat")
         yield server
-
-
-def _files(home: Path) -> dict[Path, bytes]:
-    """Return every file under *home* with its content."""
-    return {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
 
 
 def test_recent_messages_maps_the_active_spaces_newest_first(
@@ -182,7 +195,7 @@ def test_recent_messages_maps_the_active_spaces_newest_first(
             _message("2026-12-07T11:00:00Z", "users/1", "Ada", text="On it"),
         ],
     }
-    stored = _files(isolated_kiss_home)
+    stored = files_under(isolated_kiss_home)
 
     expected = [
         _entry(_at(7, 11, 0), "Ada", "direct message", "On it", mine=True),
@@ -212,7 +225,7 @@ def test_recent_messages_maps_the_active_spaces_newest_first(
     channel_messages("googlechat", _SINCE, 30, collected)
     assert [(app["messages"], app["error"]) for app in collected] == [(expected, "")]
     # Nothing changed under KISS_HOME, where the sign-in and the gateway's poll cursors live.
-    assert stored and _files(isolated_kiss_home) == stored
+    assert stored and files_under(isolated_kiss_home) == stored
 
 
 def test_recent_messages_reads_forty_spaces_and_returns_limit_messages(chat: _ChatServer) -> None:
@@ -316,3 +329,106 @@ def test_recent_messages_under_muse_auth(muse_env: Path, chat: _ChatServer) -> N
     with pytest.raises(HttpError, match="requires user approval"):
         backend.send_message("spaces/DM_BO", "hello")
     assert [r["method"] for r in chat.requests] == ["GET"] * 5
+
+
+def test_chat_conversations_names_and_limits_spaces(chat: _ChatServer) -> None:
+    """Sort before clipping; show the participants when Google leaves a conversation unnamed."""
+    chat.page_cap = 2
+    chat.spaces = [
+        _space("spaces/G", "GROUP_CHAT"),
+        _space("spaces/TEAM", "SPACE", "2026-12-07T10:30:00.250Z", "Launch"),
+        _space("spaces/DM", "DIRECT_MESSAGE", "2026-12-07T11:00:00Z"),
+        _space("spaces/OLD", "DIRECT_MESSAGE"),
+    ]
+    chat.members = {"spaces/DM": ["users/1", "users/2"], "spaces/G": []}
+    chat.names = {"users/2": "Bo"}
+    assert GoogleChatChannelBackend().chat_conversations(3) == [
+        {"id": "spaces/DM", "name": "users/1, Bo", "kind": "direct", "where": "",
+         "time": _at(7, 11, 0)},
+        {"id": "spaces/TEAM", "name": "Launch", "kind": "channel", "where": "",
+         "time": _at(7, 10, 30, 0.25)},
+        {"id": "spaces/G", "name": "spaces/G", "kind": "group", "where": "", "time": 0.0},
+    ]
+    assert chat.paths("GET") == [
+        "/v1/spaces", "/v1/spaces", "/v1/spaces/DM/members", "/v1/spaces/G/members"
+    ]
+    assert not chat.paths("POST")
+
+
+def test_chat_messages_reads_newest_text_oldest_first(
+    chat: _ChatServer, isolated_kiss_home: Path
+) -> None:
+    """Read past an image on a short page, keeping the newest texts without moving a cursor."""
+    chat.page_cap = 2
+    chat.spaces = [_space(name, "DIRECT_MESSAGE") for name in ("spaces/BO", "spaces/CY")]
+    chat.members = {"spaces/BO": ["users/1", "users/2"], "spaces/CY": ["users/3", "users/1"]}
+    chat.messages["spaces/BO"] = [
+        _message("2026-12-07T09:00:00Z", "users/2", text="Too old"),
+        _message("2026-12-07T10:00:00Z", "users/2", fallbackText="Ready?")
+        | {"name": "spaces/BO/messages/2"},
+        _message("2026-12-07T10:30:00Z", "users/2"),
+        _message("2026-12-07T11:00:00.500Z", "users/1", "Ada", text="Yes!")
+        | {"name": "spaces/BO/messages/4"},
+    ]
+    stored = files_under(isolated_kiss_home)
+    assert GoogleChatAgent()._backend.chat_messages("spaces/BO", 2) == [
+        {"id": "spaces/BO/messages/2", "time": _at(7, 10, 0), "sender": "users/2",
+         "text": "Ready?", "mine": False},
+        {"id": "spaces/BO/messages/4", "time": _at(7, 11, 0, 0.5), "sender": "Ada",
+         "text": "Yes!", "mine": True},
+    ]
+    assert all(r["method"] == "GET" for r in chat.requests)
+    assert chat.requests[-2]["query"] == {
+        "pageSize": ["2"], "orderBy": ["createTime desc"], "alt": ["json"]
+    }
+    assert chat.requests[-1]["query"]["pageToken"] == ["2"]
+    assert stored and files_under(isolated_kiss_home) == stored
+
+
+def test_chat_send_uses_one_approved_write(muse_env: Path, chat: _ChatServer) -> None:
+    """One approval sends one message through the Sentinel, not a second one."""
+    from kiss.agents.third_party_agents.muse_auth.client import grant
+
+    backend = GoogleChatAgent()._backend
+    grant("googlechat", "write", "once")
+    assert backend.chat_send("spaces/TEAM", "Ship it!") == {
+        "id": "spaces/TEAM/messages/1", "time": _at(7, 13, 0), "sender": "Ada",
+        "text": "Ship it!", "mine": True,
+    }
+    with pytest.raises(RuntimeError, match="requires user approval"):
+        backend.chat_send("spaces/TEAM", "Not approved")
+    assert chat.paths() == ["/v1/spaces/TEAM/messages"]
+    assert chat.requests[0]["method"] == "POST"
+    assert chat.requests[0]["body"] == {"text": "Ship it!"}
+    assert chat.requests[0]["query"]["messageId"][0].startswith("client-kiss-")
+
+
+def test_chat_send_does_not_retry_an_empty_answer(chat: _ChatServer) -> None:
+    """A successful write without a returned message is not a reason to post again."""
+    chat.return_created = False
+    assert GoogleChatChannelBackend().chat_send("spaces/TEAM", "Only once") is None
+    assert chat.paths() == ["/v1/spaces/TEAM/messages"]
+    assert [msg["text"] for msg in chat.messages["spaces/TEAM"]] == ["Only once"]
+
+
+def test_chat_refuses_an_invalid_space_or_a_revoked_sign_in(chat: _ChatServer) -> None:
+    """Only a space resource name may be used; a refusal should show Google's reason alone."""
+    backend = GoogleChatAgent()._backend
+    with pytest.raises(ValueError, match="Invalid Google Chat space"):
+        backend.chat_send("spaces/TEAM/messages/1", "Wrong target")
+    assert not chat.requests
+    chat.google.access_tokens.clear()
+    with pytest.raises(RuntimeError, match="^Google Chat: Invalid Credentials$"):
+        backend.chat_conversations(10)
+    with pytest.raises(RuntimeError, match="^Google Chat: Invalid Credentials$"):
+        backend.chat_messages("spaces/TEAM", 10)
+    with pytest.raises(RuntimeError, match=r"^Google Chat: Cannot post messages\.$"):
+        backend.chat_send("spaces/TEAM", "Refused")
+    assert not chat.messages
+
+
+@pytest.mark.usefixtures("isolated_kiss_home")
+def test_chat_without_a_sign_in() -> None:
+    """Trying a new backend without a stored sign-in explains what is missing."""
+    with pytest.raises(RuntimeError, match="Google Chat is not connected"):
+        GoogleChatChannelBackend().chat_conversations(5)

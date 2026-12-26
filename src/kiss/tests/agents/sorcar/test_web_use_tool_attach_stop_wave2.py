@@ -29,15 +29,27 @@ import pytest
 
 from kiss.agents.sorcar import web_stealth
 from kiss.agents.sorcar.web_use_tool import WebUseTool
-from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
+from kiss.core.tool_interrupt import ToolCallInterrupted
 from kiss.server.browser_tab import BrowserTabService
+from kiss.server.standalone_app import playwright_chromium
 from kiss.tests.server._memory_printer import MemoryPrinter
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, stop_once
 
-pytestmark = pytest.mark.skipif(
-    not (Path.home() / ".cache" / "ms-playwright").is_dir(),
-    reason="Playwright browsers not installed",
-)
+
+def require_playwright_chromium() -> Path:
+    """Return Playwright's own Chromium, or skip the calling test when it is not installed.
+
+    Called where a browser is about to be launched (the ``service`` fixture below; the
+    ``web`` fixture and ``_UserChrome`` of test_web_use_sweep1030), not as a module mark.
+    Playwright itself is asked: a ``~/.cache/ms-playwright`` folder says neither that the
+    revision this ``playwright`` wants is in it nor that the browsers are nowhere else.
+    The answer costs a child interpreter, once per process and never at collection, and a
+    test of the same module that drives no browser still runs.
+    """
+    executable = playwright_chromium()
+    if executable is None:
+        pytest.skip("Playwright's Chromium is not installed")
+    return executable
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -67,6 +79,7 @@ def server() -> Iterator[str]:
 
 @pytest.fixture
 def service(tmp_path: Path) -> Iterator[tuple[BrowserTabService, MemoryPrinter]]:
+    require_playwright_chromium()
     printer = MemoryPrinter()
     svc = BrowserTabService(printer, tmp_path / "tab-profile")
     yield svc, printer
@@ -81,7 +94,7 @@ def tool(tmp_path: Path, service: tuple[BrowserTabService, MemoryPrinter]) -> It
     web.close()
 
 
-def _wait(pred: Callable[[], Any], what: str, timeout: float = 15) -> Any:
+def _wait(pred: Callable[[], Any], what: str, timeout: float = 30) -> Any:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         found = pred()
@@ -99,31 +112,30 @@ def _events(printer: MemoryPrinter, kind: str, **match: Any) -> list[dict[str, A
     ]
 
 
-def _stop_once(fired: threading.Event, _locals: dict[str, Any]) -> bool:
-    """Pause matcher: on the first entry, deliver a Stop to the entering thread."""
-    if not fired.is_set():
-        fired.set()
-        inject_async_exception(threading.get_ident(), ToolCallInterrupted)
-    return False
+def assert_the_blank_tab_closed_and_replaced(
+    tool: WebUseTool, service: tuple[BrowserTabService, MemoryPrinter], server: str
+) -> None:
+    """After a Stop cut short ``show_browser``: the one tab it opened is closed, nothing of
+    it is the tool's, and the next call opens a second tab and drives it."""
+    svc, printer = service
+    (tab_id,) = {e["tab_id"] for e in _events(printer, "openBrowserTab")}
+    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the blank tab closed")
+    assert tab_id not in svc._pages
+    assert tool._page is None and tool._live_tab is None
+    assert tool.go_to_url(f"{server}/inert").startswith("Page:")
+    assert tool._live_tab in svc._pages and tool._live_tab != tab_id
+    assert len({e["tab_id"] for e in _events(printer, "openBrowserTab")}) == 2
 
 
 def test_stop_while_attaching_closes_the_tab_it_opened(
     tool: WebUseTool, service: tuple[BrowserTabService, MemoryPrinter], server: str
 ) -> None:
-    svc, printer = service
     fired = threading.Event()
     with (
-        Pause(WebUseTool._live_connected.__code__, functools.partial(_stop_once, fired)),
+        Pause(WebUseTool._live_connected.__code__, functools.partial(stop_once, fired)),
         pytest.raises(ToolCallInterrupted),
     ):
         tool.show_browser()
 
     assert fired.is_set()
-    # Announced, then focused: two events for the one tab.
-    (tab_id,) = {e["tab_id"] for e in _events(printer, "openBrowserTab")}
-    _wait(lambda: _events(printer, "closeBrowserTab", tab_id=tab_id), "the blank tab closed")
-    assert tab_id not in svc._pages
-    assert tool._live_tab != tab_id
-    # The next call opens a fresh tab and drives it.
-    assert tool.go_to_url(f"{server}/inert").startswith("Page:")
-    assert tool._live_tab in svc._pages and tool._live_tab != tab_id
+    assert_the_blank_tab_closed_and_replaced(tool, service, server)

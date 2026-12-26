@@ -2,10 +2,10 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Machine agent — registers, forgets, renames and lists remote Sorcar machines.
+"""Machine agent — registers, forgets and lists remote Sorcar machines.
 
-``/machine add [name] <address> [password]``, ``/machine remove <name>``,
-``/machine rename <name> <new name>`` and ``/machine list`` edit the
+``/machine add [name] <address> [password]``, ``/machine remove <name>``
+and ``/machine list`` manage the
 registry of :mod:`kiss.agents.sorcar.machines` (``$KISS_HOME/machines.json``).  The
 address is either ``user@host[:port]``, an SSH login (one ssh command
 hands this machine's key to the daemon running there and brings that
@@ -30,6 +30,7 @@ from typing import Any
 
 from kiss.agents.seas.base.base_sea import WorkerSea
 from kiss.agents.sorcar.machines import (
+    RENAME_REFUSED,
     AddedUnreachableError,
     Machine,
     MachineError,
@@ -41,21 +42,19 @@ from kiss.agents.sorcar.machines import (
     ping_machine,
     remove_and_tell,
     removed_summary,
-    rename_machine,
 )
 from kiss.server import machine_specs, users
 
 SYSTEM_PROMPT = """You maintain the registry of remote Sorcar machines.
 
 The prompt is one request, in command form or plain English: `add [name]
-<address> [password]`, `remove <name>`, `rename <name> <new name>` or `list`.
+<address> [password]`, `remove <name>` or `list`.
 Make one tool call:
 - add: `machine_add(name, address, password)`. The address is `user@host[:port]`
   (SSH login, no password) or the `https://` URL of the machine (its tunnel URL
   or `https://host:port`, with the machine's remote password).
   Pass "" for a missing name (`add ksen@10.0.0.5`) or password.
 - remove: `machine_remove(name)`.
-- rename: `machine_rename(name, new_name)`.
 - list: `machine_list()`.
 Then call `finish` with `success=true` and the tool's text as `summary_in_html`,
 wrapped in `<p>`/`<ul>` and nothing more. If the request is none of these, or a
@@ -70,13 +69,20 @@ class MachineSea(WorkerSea):
     def description(self) -> str:
         """Return the one-sentence help text shown by ``/machine help``."""
         return (
-            "Registers, forgets, renames or lists remote Sorcar machines whose tasks the CHATS "
+            "Registers, forgets or lists remote Sorcar machines whose tasks the CHATS "
             "panel shows next to the local ones: `/machine add user@host` (an SSH login, used "
             "once to exchange the machines' keys; no password), `/machine add <name> "
             "<https://url> <password>` (the machine's tunnel URL or `https://host:port`, and its "
-            "remote password), `/machine remove <name>`, `/machine rename <name> <new name>`, "
+            "remote password), `/machine remove <name>`, "
             "`/machine list`. An added machine and the machines added before learn each other."
         )
+
+    def prompt(self, task: str) -> str:
+        """Reject the former rename command before a model can try to carry it out."""
+        words = task.split(maxsplit=1)
+        if words and words[0].casefold() == "rename":
+            raise ValueError(RENAME_REFUSED)
+        return task
 
     def system_prompt(self, system_prompt: str) -> str:
         """Return the agent's base system prompt (:data:`SYSTEM_PROMPT`)."""
@@ -91,8 +97,8 @@ class MachineSea(WorkerSea):
         }
 
     def tools(self, tools: list[Any]) -> list[Any]:
-        """Return *tools* plus the registry tools (add, remove, rename, list)."""
-        return tools + [machine_add, machine_remove, machine_rename, machine_list]
+        """Return *tools* plus the registry tools (add, remove, list)."""
+        return tools + [machine_add, machine_remove, machine_list]
 
 
 def machine_add(name: str, address: str, password: str = "") -> str:
@@ -144,14 +150,23 @@ def _with_specs(line: str, specs: object) -> str:
 
 
 def _status(machine: Machine) -> str:
-    """Return ``reachable`` and the specs of *machine*, or the reason its daemon cannot be used."""
+    """Return ``reachable`` and the specs of *machine*, or the reason its daemon cannot be used.
+
+    The machine is asked for the owner of this one, whose registry
+    this is: it tells its specs to its own owner alone, and one that
+    does not let that owner in refuses the question.
+    """
     try:
-        pong = ping_machine(machine, specs=True)
+        pong = ping_machine(
+            machine, specs=True, asker={"user": users.owner_now(), "isOwner": True},
+        )
     except MachineError as exc:
         return str(exc)
-    if "specs" not in pong:
-        return "reachable  specs unknown (its daemon is older)"
-    return _with_specs("reachable", pong["specs"])
+    if "specs" in pong:
+        return _with_specs("reachable", pong["specs"])
+    if "user" in pong:
+        return "reachable  specs untold (they are its owner's)"
+    return "reachable  specs unknown (its daemon is older)"
 
 
 def machine_remove(name: str) -> str:
@@ -176,33 +191,6 @@ def machine_remove(name: str) -> str:
     return removed_summary(name, untold)
 
 
-def machine_rename(name: str, new_name: str) -> str:
-    """Call a registered machine by another name on this machine.
-
-    The name is this machine's label for the other one, which is not
-    told and keeps the names it has elsewhere.  The tabs headed to the
-    machine and what else the daemon here keeps under the name follow
-    as soon as the daemon sees the registry changed.
-
-    Args:
-        name: The machine's name as shown by :func:`machine_list`.
-        new_name: The name it gets (letters, digits, ``.``, ``_``,
-            ``-``), which no other machine has and which is not a
-            name of this machine.
-
-    Returns:
-        A confirmation line, or the line saying why the machine keeps
-        its name.
-    """
-    try:
-        renamed = rename_machine(name, new_name)
-    except MachineError as exc:
-        return f"Not renamed: {exc}"
-    if renamed.name == name:
-        return f"Machine '{name}' is called that already."
-    return f"Machine '{name}' is now called '{renamed.name}'."
-
-
 def machine_list() -> str:
     """List the registered machines with their address, key, reachability and specs.
 
@@ -215,7 +203,11 @@ def machine_list() -> str:
         is registered.  The specs read ``80 cores, 314 GiB RAM, 2 TiB
         disk`` (:func:`kiss.server.machine_specs.specs_text`); a
         machine whose daemon is older than the question is listed
-        with ``specs unknown (its daemon is older)``.
+        with ``specs unknown (its daemon is older)``.  Each machine
+        is asked for the owner of this one: a machine that lets that
+        owner in as somebody else is listed with ``specs untold (they
+        are its owner's)``, one that does not let them in with its
+        refusal.
     """
     own = _with_specs(
         f"This machine: {local_machine_name()}  key {own_fingerprint() or 'none'}",

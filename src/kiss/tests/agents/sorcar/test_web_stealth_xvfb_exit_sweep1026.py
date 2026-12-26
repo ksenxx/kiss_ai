@@ -24,9 +24,7 @@ test_stop_during_xvfb_startup_leaves_no_wrapper_behind``.
 
 from __future__ import annotations
 
-import contextlib
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -67,29 +65,26 @@ def test_an_xvfb_that_exits_at_once_yields_no_display_and_no_wrapper(
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     started = time.monotonic()
-    try:
-        assert web_stealth.virtual_display() is None
-        elapsed = time.monotonic() - started
-        assert elapsed < web_stealth._XVFB_START_TIMEOUT_SECS, f"waited {elapsed:.1f}s"
-        assert not web_stealth._XVFB
-        # The wrapper shell was reaped: no child of ours still runs the fake.
-        # The pattern is the wrapper's own ``sh -c`` text, anchored: a bare
-        # ``xvfb`` also matched any forked-but-not-exec'd child of this
-        # process (its command line is pytest's, which names this test
-        # file) and failed the assertion under a parallel full-suite run.
-        children = subprocess.run(
-            ["pgrep", "-P", str(os.getpid()), "-f", "^sh -c Xvfb -displayfd "],
-            capture_output=True,
-            text=True,
-        ).stdout.split()
-        assert children == [], f"wrapper shells left behind: {children}"
-        # The exited wrapper's group was ended while its leader, not yet
-        # reaped, still reserved the group id: the sleep it left behind is gone.
-        stray = int(pid_file.read_text())
-        assert not _runs_the_stray_sleep(stray), "the exited wrapper's group was left running"
-    finally:
-        # On failure: no stray left behind.
-        with contextlib.suppress(OSError, ValueError):
-            stray = int(pid_file.read_text())
-            if _runs_the_stray_sleep(stray):
-                os.kill(stray, signal.SIGKILL)
+    assert web_stealth.virtual_display() is None
+    elapsed = time.monotonic() - started
+    assert elapsed < web_stealth._XVFB_START_TIMEOUT_SECS, f"waited {elapsed:.1f}s"
+    assert web_stealth._XVFB_PROC is None and web_stealth._XVFB_DISPLAY is None
+    # The wrapper shell was reaped: no child of ours still runs the fake.
+    # The pattern is the wrapper's own ``sh -c`` text, anchored: a bare
+    # ``xvfb`` also matched any forked-but-not-exec'd child of this
+    # process (its command line is pytest's, which names this test
+    # file) and failed the assertion under a parallel full-suite run.
+    listing = subprocess.run(
+        ["pgrep", "-P", str(os.getpid()), "-f", "^sh -c Xvfb -displayfd "],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert listing.returncode in (0, 1), f"pgrep failed: {listing.stderr}"
+    assert listing.stdout.split() == [], f"wrapper shells left behind: {listing.stdout}"
+    # The exited wrapper's group was ended while its leader, not yet
+    # reaped, still reserved the group id: the sleep it left behind is gone.
+    # (On failure it is not killed by its bare pid, possibly a stranger's by
+    # then: it ends by itself within 30 s.)
+    stray = int(pid_file.read_text())
+    assert not _runs_the_stray_sleep(stray), "the exited wrapper's group was left running"

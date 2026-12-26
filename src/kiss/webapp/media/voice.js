@@ -169,7 +169,9 @@
 
   /** Record and return a round whose words are for `owner`. */
   function markSpeechStart(owner) {
-    const round = {owner: owner, id: null};
+    // `timer` gives the round up once its audio is posted (see
+    // finishCapture).
+    const round = {owner: owner, id: null, timer: null};
     rounds.push(round);
     return round;
   }
@@ -181,6 +183,7 @@
    * makes the late words fail closed (see retireRound).
    */
   function cancelSpeechRounds() {
+    for (const round of rounds) clearTimeout(round.timer);
     rounds.length = 0;
   }
 
@@ -197,7 +200,10 @@
    */
   function retireRound(id) {
     const at = typeof id === 'number' ? rounds.findIndex(r => r.id === id) : -1;
-    return at === -1 ? CANCELLED : rounds.splice(at, 1)[0].owner;
+    if (at === -1) return CANCELLED;
+    const round = rounds.splice(at, 1)[0];
+    clearTimeout(round.timer);
+    return round.owner;
   }
 
   /**
@@ -259,6 +265,17 @@
    */
   function dropRound(round) {
     rounds.splice(rounds.indexOf(round), 1);
+  }
+
+  // How long (ms) a posted round waits for its transcript.  Each round
+  // is given up on its own clock: a later wake does not extend it.
+  const WAKE_REPLY_TIMEOUT_MS = 60000;
+
+  /** Give the posted round `round` up: no transcript came in time. */
+  function expireWakeRound(round) {
+    dropRound(round);
+    // A capture under way keeps the flash of its wake.
+    if (capture === null) flashPendingRounds();
   }
 
   let model = null;
@@ -445,16 +462,22 @@
   }
 
   /**
-   * Show "transcribing" for up to 60 s while a posted round still
-   * awaits its transcript (that timer retires the round when none
-   * comes), else clear the flash; a wake's overlay comes down either
-   * way.
+   * Show "transcribing" while a posted round still awaits its
+   * transcript (each round's own timer retires it when none comes,
+   * see expireWakeRound), else clear the flash; a wake's overlay comes
+   * down either way.
    */
   function flashPendingRounds() {
-    if (rounds.length > 0) flash('voice-transcribing', 60000);
+    if (rounds.length > 0) flash('voice-transcribing');
     else flash(null);
   }
 
+  /**
+   * Show the class `cls` on the trigger's button (none when null).  A
+   * wake's flash (`timeoutMs`) gives up, when it runs out, the capture
+   * still open: it ends on the audio clock, which can fall behind this
+   * wall-clock timer.
+   */
   function flash(cls, timeoutMs) {
     if (flashTimer !== null) {
       clearTimeout(flashTimer);
@@ -463,14 +486,18 @@
     btn.classList.remove('voice-triggered', 'voice-transcribing');
     if (cls) btn.classList.add(cls);
     showListening(cls === 'voice-triggered');
-    if (!cls) return;
-    flashTimer = setTimeout(() => {
-      flash(null);
-      cancelSpeechRounds();
-      // A capture still open (it ends on the audio clock, which can fall
-      // behind this wall-clock timer) goes with its round.
+    if (!timeoutMs) return;
+    flashTimer = setTimeout(endWakeFlash, timeoutMs);
+  }
+
+  /** A wake's flash ran out: its capture, if still open, is given up. */
+  function endWakeFlash() {
+    flashTimer = null;
+    if (capture !== null) {
+      dropRound(capture.round);
       capture = null;
-    }, timeoutMs);
+    }
+    flashPendingRounds();
   }
 
   // How far apart (ms) the two recognizers' final results may land and
@@ -583,9 +610,13 @@
     const now = Date.now();
     if (now - lastWakeAt < COOLDOWN_MS) return false;
     lastWakeAt = now;
-    try {
-      inp.focus();
-    } catch (_e) {}
+    // A page whose focused composer means "the user is typing" (Baby TV)
+    // leaves the focus where it is (cfg.focusOnWake false).
+    if (cfg.focusOnWake !== false) {
+      try {
+        inp.focus();
+      } catch (_e) {}
+    }
     flash('voice-triggered', 45000);
     return true;
   }
@@ -634,8 +665,9 @@
   // owner is this round's conversation, already retired by the caller. It is
   // taken as a parameter rather than read here so that the round is closed
   // before anything can return early: an empty transcript still completes a
-  // round.
-  function insertSpeech(text, keepFlash, speaker, language, owner) {
+  // round.  A `draft` transcript (its page saw the user change the
+  // composer meanwhile) is typed in for the user and never submitted.
+  function insertSpeech(text, keepFlash, speaker, language, owner, draft) {
     if (!keepFlash) flash(null);
     const spoken = text.trim();
     if (!spoken) return;
@@ -660,9 +692,9 @@
     // Non-auto mode drafts into the input for the user to edit, so insert
     // the exact spoken words: the speaker/language prefix is only useful to
     // the agent, and would just be noise the user has to delete by hand.
-    // An answer to a pending question is always submitted: the agent is
-    // waiting on it.
-    if (!autoSubmit && !answeringQuestion()) {
+    // An answer to a pending question is submitted unless it is a draft:
+    // the agent is waiting on it.
+    if (draft || (!autoSubmit && !answeringQuestion())) {
       insertAtCursor(inp, spoken);
       return;
     }
@@ -833,7 +865,6 @@
       return;
     }
     done.round.id = ++lastRoundId;
-    flash('voice-transcribing', 60000);
     // The wake word's own audio goes first: the server-side transcript
     // check (wakePrefixed) re-confirms the wake word before accepting
     // the rest of the utterance as a command. wakeSamples tells the
@@ -843,7 +874,7 @@
     for (let i = 0; i < done.preamble.length; i++) {
       wakeSamples += done.preamble[i].length;
     }
-    postToDaemon({
+    const posted = postToDaemon({
       type: 'voiceTranscribe',
       audio: pcmBase64(done.preamble.concat(done.chunks)),
       wakePrefixed: true,
@@ -855,6 +886,17 @@
       // The daemon echoes the tag on the transcript (see retireRound).
       round: done.round.id,
     });
+    if (posted) {
+      done.round.timer = setTimeout(
+        expireWakeRound,
+        WAKE_REPLY_TIMEOUT_MS,
+        done.round,
+      );
+    } else {
+      // The daemon is unreachable: no transcript will come.
+      dropRound(done.round);
+    }
+    flashPendingRounds();
   }
 
   /**
@@ -900,38 +942,52 @@
   // prompt nobody answers, a context the browser keeps suspended) stays
   // pending for ever, so without a bound `busy` stays true for the page
   // lifetime and the mic is wedged on 'loading' with every re-enable
-  // deferring to `busy`.  The server never sets `cfg.modelLoadTimeoutMs`;
-  // it is a test override of the 30 s bound.
-  const MODEL_LOAD_TIMEOUT_MS =
-    typeof cfg.modelLoadTimeoutMs === 'number' && cfg.modelLoadTimeoutMs > 0
-      ? cfg.modelLoadTimeoutMs
-      : 30000;
+  // deferring to `busy`.
+  const MODEL_LOAD_TIMEOUT_MS = 30000;
+
+  /** Whether the speech engine's API is on the page. */
+  function voskReady() {
+    return Boolean(
+      window.Vosk && typeof window.Vosk.createModel === 'function',
+    );
+  }
 
   /**
-   * Load the speech engine bundle once.  A load that fails, or does not
-   * settle within MODEL_LOAD_TIMEOUT_MS, removes its tag and is
-   * forgotten, so the next attempt injects a fresh one.
+   * Load the speech engine bundle once.  A load that fails, that does
+   * not settle within MODEL_LOAD_TIMEOUT_MS, or whose script ran without
+   * giving the page the engine's API (a script fires `load` once it is
+   * fetched, whether it ran or threw) removes its tag and is forgotten,
+   * so the next attempt injects a fresh one.  A tag given up says
+   * nothing more: its late `error` cannot forget a newer attempt.
    */
   function loadVosk() {
-    if (window.Vosk) return Promise.resolve();
+    if (voskReady()) return Promise.resolve();
     if (voskLoadPromise) return voskLoadPromise;
-    voskLoadPromise = new Promise((resolve, reject) => {
+    const load = new Promise((resolve, reject) => {
       const s = document.createElement('script');
-      const timer = setTimeout(() => s.onerror(), MODEL_LOAD_TIMEOUT_MS);
-      s.src = cfg.voskSrc;
-      s.onload = () => {
+      const fail = () => {
         clearTimeout(timer);
-        resolve();
-      };
-      s.onerror = () => {
-        clearTimeout(timer);
+        s.onload = s.onerror = null;
         s.remove();
-        voskLoadPromise = null;
+        if (voskLoadPromise === load) voskLoadPromise = null;
         reject(new Error('failed to load speech engine'));
       };
+      const timer = setTimeout(fail, MODEL_LOAD_TIMEOUT_MS);
+      s.src = cfg.voskSrc;
+      s.onload = () => {
+        if (!voskReady()) {
+          fail();
+          return;
+        }
+        clearTimeout(timer);
+        s.onload = s.onerror = null;
+        resolve();
+      };
+      s.onerror = fail;
       document.head.appendChild(s);
     });
-    return voskLoadPromise;
+    voskLoadPromise = load;
+    return load;
   }
 
   // The one createModel in flight (or done) for the page: the model is a
@@ -1267,178 +1323,184 @@
     const gen = voiceGen;
     busy = true;
     setUi('loading');
-    return loadVosk()
-      .then(() => loadModel())
-      .then(() => {
-        if (gen !== voiceGen || !enabled) {
-          // Superseded while the engine/model loaded: never even ask for
-          // the microphone.
-          return null;
-        }
-        return requestMicrophone(() => gen === voiceGen && enabled);
-      })
-      .then(stream => {
-        if (!stream) return;
-        if (gen !== voiceGen || !enabled) {
-          // Superseded while getUserMedia was pending: release the just
-          // granted microphone immediately.
-          stopTracks(stream);
-          return;
-        }
-        mediaStream = stream;
-        const audioTracks = stream.getAudioTracks();
-        for (let i = 0; i < audioTracks.length; i++) {
-          audioTracks[i].addEventListener('ended', () => onMicEnded(gen));
-        }
-        if (debugEnabled()) {
-          const track = audioTracks[0];
-          if (track) {
-            debugLog(
-              'track',
-              track.label + ' ' + JSON.stringify(track.getSettings()),
-            );
+    return (
+      loadVosk()
+        // Turned off while the engine's script loaded: no model download
+        // starts (the steps below stand down on the same check).
+        .then(() => (gen === voiceGen && enabled ? loadModel() : null))
+        .then(() => {
+          if (gen !== voiceGen || !enabled) {
+            // Superseded while the engine/model loaded: never even ask for
+            // the microphone.
+            return null;
           }
-          navigator.mediaDevices
-            .enumerateDevices()
-            .then(devs => {
-              for (let i = 0; i < devs.length; i++) {
-                if (devs[i].kind === 'audioinput') {
-                  debugLog(
-                    'mic',
-                    devs[i].label + ' [' + devs[i].deviceId + ']',
-                  );
-                }
-              }
-            })
-            .catch(() => {});
-        }
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        audioContext = new Ctx();
-        return resumeAudio(audioContext);
-      })
-      .then(() => {
-        if (gen !== voiceGen || !enabled) {
-          // Superseded before the audio ran (an earlier step stood down,
-          // or a toggle or a failure came during the resume): what
-          // superseded this start has released what it held.
-          return;
-        }
-        const grammar = JSON.stringify(WAKE_ALIASES.concat(['[unk]']));
-        recognizer = new model.KaldiRecognizer(
-          audioContext.sampleRate,
-          grammar,
-        );
-        if (typeof recognizer.setWords === 'function') {
-          recognizer.setWords(true);
-        }
-        // Only a FINAL result can wake.  Partial hypotheses are not
-        // trustworthy with a tiny grammar: Kaldi must label every
-        // sound as a wake-phrase word or [unk], and mid-utterance it
-        // routinely guesses the wake phrase for ordinary speech
-        // (measured with the earlier "Abracadabra": "abstract
-        // algebra", "sorry, I could not hear you") before the final
-        // decode settles on plain "[unk]".  Waking on such a partial
-        // after a 100 ms pause, as this page once did, made the wake
-        // fire at random during conversation.  The final result lands
-        // about a second after the word ends, with a confidence per
-        // word.  Even a final only counts once the grammar-free
-        // recognizer below agrees (heardWake).
-        recognizer.on('result', message => {
-          if (message && message.result) {
-            debugLog('result', message.result.text);
-            if (capture) return;
-            if (
-              (matchesWake(message.result.text) ||
-                wakeWithLeadingNoise(message.result.result)) &&
-              wordsConfident(message.result.result) &&
-              heardWake(true)
-            ) {
-              beginCapture();
-            }
-          }
-        });
-        recognizer.on('partialresult', message => {
-          if (message && message.result && message.result.partial) {
-            debugLog('partial', message.result.partial);
-          }
-        });
-        recognizer.on('error', message => onRecognizerError(gen, message));
-        freeRecognizer = new model.KaldiRecognizer(audioContext.sampleRate);
-        freeRecognizer.on('result', message => {
-          if (message && message.result) {
-            debugLog('free-result', message.result.text);
-            if (capture) return;
-            if (freeTextHasWake(message.result.text) && heardWake(false)) {
-              beginCapture();
-            }
-          }
-        });
-        freeRecognizer.on('partialresult', message => {
-          if (message && message.result && message.result.partial) {
-            debugLog('free-partial', message.result.partial);
-          }
-        });
-        freeRecognizer.on('error', message => onRecognizerError(gen, message));
-        sourceNode = audioContext.createMediaStreamSource(mediaStream);
-        processorNode = audioContext.createScriptProcessor(4096, 1, 1);
-        let lastRmsAt = 0;
-        processorNode.onaudioprocess = event => {
-          const {samples, rms, rate, blockMs} = readBlock(event);
-          if (debugEnabled()) {
-            const now = Date.now();
-            if (now - lastRmsAt > 2000) {
-              lastRmsAt = now;
-              debugLog('rms', rms.toFixed(5));
-            }
-          }
-          if (capture) {
-            if (feedCapture(capture, samples, rms, blockMs, rate)) {
-              finishCapture();
-            }
+          return requestMicrophone(() => gen === voiceGen && enabled);
+        })
+        .then(stream => {
+          if (!stream) return;
+          if (gen !== voiceGen || !enabled) {
+            // Superseded while getUserMedia was pending: release the just
+            // granted microphone immediately.
+            stopTracks(stream);
             return;
           }
-          rememberAudio(preamble, samples, rate, blockMs);
-          if (candidate) feedCandidate(samples, rms, blockMs, rate);
-          try {
-            recognizer.acceptWaveform(event.inputBuffer);
-            freeRecognizer.acceptWaveform(event.inputBuffer);
-          } catch (_e) {}
-        };
-        sourceNode.connect(processorNode);
-        processorNode.connect(audioContext.destination);
-        setUi('listening');
-      })
-      .catch(err => {
-        stopBrowserPipeline();
-        if (gen === voiceGen && enabled) {
-          // The failure belongs to an attempt the user still wants: turn
-          // the mic off and show why. A superseded attempt's failure is
-          // nobody's news: what superseded it has painted the state that
-          // stands.
-          enabled = false;
-          persist();
-          setUi('error', err);
-        }
-      })
-      .then(() => {
-        // Settle handler: runs after success, supersession, or failure.
-        busy = false;
-        if (gen === voiceGen && enabled) {
-          // Still current and still wanted: the steps above ran to
-          // completion (every path that could stop them either bumps the
-          // generation or clears `enabled`), so the pipeline is live.
-          return;
-        }
-        stopBrowserPipeline();
-        if (enabled) {
-          // A newer toggle-on arrived while this start was in flight (it
-          // deferred to `busy`); run it now under its own generation.
-          startBrowserPipeline();
-        }
-        // Otherwise the button keeps what the path that turned the mic off
-        // painted: "off" (setEnabled) or its error (the catch above,
-        // failLivePipeline).
-      });
+          mediaStream = stream;
+          const audioTracks = stream.getAudioTracks();
+          for (let i = 0; i < audioTracks.length; i++) {
+            audioTracks[i].addEventListener('ended', () => onMicEnded(gen));
+          }
+          if (debugEnabled()) {
+            const track = audioTracks[0];
+            if (track) {
+              debugLog(
+                'track',
+                track.label + ' ' + JSON.stringify(track.getSettings()),
+              );
+            }
+            navigator.mediaDevices
+              .enumerateDevices()
+              .then(devs => {
+                for (let i = 0; i < devs.length; i++) {
+                  if (devs[i].kind === 'audioinput') {
+                    debugLog(
+                      'mic',
+                      devs[i].label + ' [' + devs[i].deviceId + ']',
+                    );
+                  }
+                }
+              })
+              .catch(() => {});
+          }
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          audioContext = new Ctx();
+          return resumeAudio(audioContext);
+        })
+        .then(() => {
+          if (gen !== voiceGen || !enabled) {
+            // Superseded before the audio ran (an earlier step stood down,
+            // or a toggle or a failure came during the resume): what
+            // superseded this start has released what it held.
+            return;
+          }
+          const grammar = JSON.stringify(WAKE_ALIASES.concat(['[unk]']));
+          recognizer = new model.KaldiRecognizer(
+            audioContext.sampleRate,
+            grammar,
+          );
+          if (typeof recognizer.setWords === 'function') {
+            recognizer.setWords(true);
+          }
+          // Only a FINAL result can wake.  Partial hypotheses are not
+          // trustworthy with a tiny grammar: Kaldi must label every
+          // sound as a wake-phrase word or [unk], and mid-utterance it
+          // routinely guesses the wake phrase for ordinary speech
+          // (measured with the earlier "Abracadabra": "abstract
+          // algebra", "sorry, I could not hear you") before the final
+          // decode settles on plain "[unk]".  Waking on such a partial
+          // after a 100 ms pause, as this page once did, made the wake
+          // fire at random during conversation.  The final result lands
+          // about a second after the word ends, with a confidence per
+          // word.  Even a final only counts once the grammar-free
+          // recognizer below agrees (heardWake).
+          recognizer.on('result', message => {
+            if (message && message.result) {
+              debugLog('result', message.result.text);
+              if (capture) return;
+              if (
+                (matchesWake(message.result.text) ||
+                  wakeWithLeadingNoise(message.result.result)) &&
+                wordsConfident(message.result.result) &&
+                heardWake(true)
+              ) {
+                beginCapture();
+              }
+            }
+          });
+          recognizer.on('partialresult', message => {
+            if (message && message.result && message.result.partial) {
+              debugLog('partial', message.result.partial);
+            }
+          });
+          recognizer.on('error', message => onRecognizerError(gen, message));
+          freeRecognizer = new model.KaldiRecognizer(audioContext.sampleRate);
+          freeRecognizer.on('result', message => {
+            if (message && message.result) {
+              debugLog('free-result', message.result.text);
+              if (capture) return;
+              if (freeTextHasWake(message.result.text) && heardWake(false)) {
+                beginCapture();
+              }
+            }
+          });
+          freeRecognizer.on('partialresult', message => {
+            if (message && message.result && message.result.partial) {
+              debugLog('free-partial', message.result.partial);
+            }
+          });
+          freeRecognizer.on('error', message =>
+            onRecognizerError(gen, message),
+          );
+          sourceNode = audioContext.createMediaStreamSource(mediaStream);
+          processorNode = audioContext.createScriptProcessor(4096, 1, 1);
+          let lastRmsAt = 0;
+          processorNode.onaudioprocess = event => {
+            const {samples, rms, rate, blockMs} = readBlock(event);
+            if (debugEnabled()) {
+              const now = Date.now();
+              if (now - lastRmsAt > 2000) {
+                lastRmsAt = now;
+                debugLog('rms', rms.toFixed(5));
+              }
+            }
+            if (capture) {
+              if (feedCapture(capture, samples, rms, blockMs, rate)) {
+                finishCapture();
+              }
+              return;
+            }
+            rememberAudio(preamble, samples, rate, blockMs);
+            if (candidate) feedCandidate(samples, rms, blockMs, rate);
+            try {
+              recognizer.acceptWaveform(event.inputBuffer);
+              freeRecognizer.acceptWaveform(event.inputBuffer);
+            } catch (_e) {}
+          };
+          sourceNode.connect(processorNode);
+          processorNode.connect(audioContext.destination);
+          setUi('listening');
+        })
+        .catch(err => {
+          stopBrowserPipeline();
+          if (gen === voiceGen && enabled) {
+            // The failure belongs to an attempt the user still wants: turn
+            // the mic off and show why. A superseded attempt's failure is
+            // nobody's news: what superseded it has painted the state that
+            // stands.
+            enabled = false;
+            persist();
+            setUi('error', err);
+          }
+        })
+        .then(() => {
+          // Settle handler: runs after success, supersession, or failure.
+          busy = false;
+          if (gen === voiceGen && enabled) {
+            // Still current and still wanted: the steps above ran to
+            // completion (every path that could stop them either bumps the
+            // generation or clears `enabled`), so the pipeline is live.
+            return;
+          }
+          stopBrowserPipeline();
+          if (enabled) {
+            // A newer toggle-on arrived while this start was in flight (it
+            // deferred to `busy`); run it now under its own generation.
+            startBrowserPipeline();
+          }
+          // Otherwise the button keeps what the path that turned the mic off
+          // painted: "off" (setEnabled) or its error (the catch above,
+          // failLivePipeline).
+        })
+    );
   }
 
   /**
@@ -1460,9 +1522,14 @@
   }
 
   // voice.js runs in its own closure: main.js forwards the event's detail
-  // to the daemon as a command.
+  // to the daemon as a command, on the connection that is up, and
+  // cancels the event when none is: audio is not kept for a later one
+  // (it would be transcribed long after its round was given up).
+  // Whether the message went out.
   function postToDaemon(message) {
-    window.dispatchEvent(new CustomEvent('kiss-voice-post', {detail: message}));
+    return window.dispatchEvent(
+      new CustomEvent('kiss-voice-post', {detail: message, cancelable: true}),
+    );
   }
 
   const sensSlider = document.getElementById('cfg-voice-sensitivity');
@@ -1724,7 +1791,12 @@
     const at = previews.findIndex(
       entry => entry.box === box && entry.place === place,
     );
-    if (at !== -1) previews.splice(at, 1);
+    if (at !== -1) {
+      // A late word of an earlier utterance does not take the place of
+      // a later one's (tags are given in order).
+      if (previews[at].round > id) return;
+      previews.splice(at, 1);
+    }
     previews.push({box, place, round: id, owner: said.owner, text});
     renderPreview(box);
   }
@@ -1862,8 +1934,20 @@
   function endUtterance(held) {
     const said = held.utterance;
     held.utterance = null;
-    if (said.loudMs >= DICTATION_MIN_SPEECH_MS) {
-      // The tag its audio was streamed under (see streamUtterance).
+    // The daemon echoes the tag on the transcript, the one its audio was
+    // streamed under (see streamUtterance).  An utterance the daemon is
+    // not reachable for awaits no transcript: its words are lost.
+    if (
+      said.loudMs >= DICTATION_MIN_SPEECH_MS &&
+      postToDaemon({
+        type: 'voiceTranscribe',
+        audio: pcmBase64(said.chunks),
+        // No wake word precedes these words: the daemon cuts none from
+        // their start and looks for no speaker.
+        dictation: true,
+        round: said.round,
+      })
+    ) {
       const round = {
         id: said.round,
         owner: said.owner,
@@ -1876,15 +1960,9 @@
         round,
       );
       dictationRounds.push(round);
-      postToDaemon({
-        type: 'voiceTranscribe',
-        audio: pcmBase64(said.chunks),
-        // No wake word precedes these words: the daemon cuts none from
-        // their start and looks for no speaker.
-        dictation: true,
-        // The daemon echoes the tag on the transcript.
-        round: round.id,
-      });
+    } else if (said.round !== null) {
+      // The words made out of it so far are not to be typed.
+      dropPreview(held.box, said.round);
     }
     renderDictation(held.box);
   }
@@ -1930,7 +2008,8 @@
   /**
    * Turn the mic that is on off.  What was being said is still sent for
    * its transcript, and a voice trigger that dictation paused is turned
-   * on again.
+   * on again, unless another recorder of the page has the microphone
+   * now (see 'kiss-voice-hold'): it is turned on when that one is done.
    */
   function stopDictation() {
     const held = dictation;
@@ -1938,7 +2017,7 @@
     if (held.utterance) endUtterance(held);
     releaseAudio(held.processor, held.source, held.stream, held.context);
     renderDictation(held.box);
-    if (wakePaused) {
+    if (wakePaused && !micHeld) {
       wakePaused = false;
       setEnabled(true);
     }
@@ -2029,8 +2108,23 @@
   function toggleDictation(box) {
     const on = dictatesInto(box);
     if (dictation) stopDictation();
-    if (!on) startDictation(box);
+    if (on) return;
+    if (micHeld) {
+      // Another recorder of the page has the microphone: one listens
+      // at a time.
+      const failed = dictationError;
+      dictationError = {box: box, text: MIC_HELD_TEXT};
+      notifyUser(DICTATION_NOTIFICATION_ID, 'error', MIC_HELD_TEXT);
+      if (failed !== null) renderDictation(failed.box);
+      renderDictation(box);
+      return;
+    }
+    startDictation(box);
   }
+
+  const MIC_HELD_TEXT =
+    'The microphone is recording something else on this page. ' +
+    'Turn dictation on again once that recording is done.';
 
   dictateBtn.addEventListener('click', () => toggleDictation(COMPOSER_BOX));
 
@@ -2092,10 +2186,12 @@
 
   // Another recorder of the page takes the microphone (the event's
   // `detail` is true) or gives it back (false): the red button of Baby
-  // TV, a page without dictation.  The trigger gives the microphone up
-  // meanwhile as it does for dictation: it stays on for the user.
+  // TV.  The trigger gives the microphone up meanwhile as it does for
+  // dictation: it stays on for the user.  A mic that is on, or starting,
+  // is turned off: one recorder listens at a time.
   window.addEventListener('kiss-voice-hold', event => {
     micHeld = event.detail;
+    if (micHeld && dictation) stopDictation();
     if (micHeld && enabled) {
       wakePaused = true;
       setEnabled(false);
@@ -2149,6 +2245,7 @@
         msg.speaker,
         msg.language,
         owner,
+        msg.draft === true,
       );
       // tableak-coverage:end
     }

@@ -19,23 +19,16 @@ with ``_cmd_get_adjacent_task``, which guards its parse.
 from __future__ import annotations
 
 import unittest
-from typing import Any
 
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import make_capturing_server
 
 
 class TestDispatchMalformed(unittest.TestCase):
     """Malformed payloads must never raise out of ``_handle_command``."""
 
     def setUp(self) -> None:
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-
-        def capture(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
+        self.server, self.events = make_capturing_server()
 
     def tearDown(self) -> None:
         agent_state.agent_states.clear()

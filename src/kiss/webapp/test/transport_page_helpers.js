@@ -25,6 +25,16 @@ function readShimJs() {
   return fs.readFileSync(path.join(MEDIA, 'transport.js'), 'utf8');
 }
 
+// The password dialog the server puts in the page (web_server.py's
+// AUTH_MODAL), as far as the transport uses it: chat.html's
+// `{{AUTH_MODAL}}` placeholder (`newDom({placeholders: {AUTH_MODAL}})`).
+const AUTH_MODAL =
+  '<div id="auth-modal" style="display:none;">' +
+  '<input id="auth-modal-input" type="password">' +
+  '<div id="auth-modal-error" role="alert"></div>' +
+  '<button id="auth-modal-cancel" type="button">Cancel</button>' +
+  '<button id="auth-modal-ok" type="button">Unlock</button></div>';
+
 /**
  * The minimal page the shim needs outside chat.html: the loading overlay
  * with its message node, a hidden `#app`, and the password dialog.
@@ -38,14 +48,7 @@ function newAuthDom(url, opts) {
   const html = `<!DOCTYPE html><html><head></head><body>
     <div id="kiss-server-loading" role="status">
       <div id="kiss-server-loading-msg" class="kiss-server-loading-msg">KISS Sorcar Server is starting ...</div></div>
-    <div id="app" style="display:none;">
-      <div id="auth-modal" style="display:none;">
-        <input id="auth-modal-input" type="password">
-        <div id="auth-modal-error" role="alert"></div>
-        <button id="auth-modal-ok"></button>
-        <button id="auth-modal-cancel"></button>
-      </div>
-    </div></body></html>`;
+    <div id="app" style="display:none;">${AUTH_MODAL}</div></body></html>`;
   return new JSDOM(html, {
     runScripts: 'outside-only',
     pretendToBeVisual: true,
@@ -116,8 +119,13 @@ function installFakeWebSocket(win, sockets, opts) {
   FakeWebSocket.OPEN = 1;
   FakeWebSocket.CLOSING = 2;
   FakeWebSocket.CLOSED = 3;
+  // As a browser's: a send before the socket opened throws, one after
+  // it began closing is dropped, so `sent` holds only what went out.
   FakeWebSocket.prototype.send = function (data) {
-    this.sent.push(data);
+    if (this.readyState === FakeWebSocket.CONNECTING) {
+      throw new win.DOMException('Still in CONNECTING state.', 'InvalidStateError');
+    }
+    if (this.readyState === FakeWebSocket.OPEN) this.sent.push(data);
   };
   FakeWebSocket.prototype.close = function () {
     this.closed = true;
@@ -146,6 +154,17 @@ function installFakeWebSocket(win, sockets, opts) {
 /** The frames sent on a fake socket, parsed. */
 function frames(sock) {
   return sock.sent.map(data => JSON.parse(data));
+}
+
+/**
+ * The daemon's side of a whole handshake on the fake socket *sock*:
+ * open, `auth_ok`, then the `pong` that confirms what the transport
+ * flushed on it and lets the frames held behind that go out.
+ */
+function authenticate(sock) {
+  sock.fireOpen();
+  sock.fireMessage({type: 'auth_ok'});
+  sock.fireMessage({type: 'pong'});
 }
 
 /**
@@ -203,7 +222,7 @@ function makeWebappClient() {
     }
     return posted;
   }
-  return {win, posted, drain, sock};
+  return {win, posted, drain};
 }
 
 /**
@@ -243,6 +262,19 @@ function installFakeTimers(win, opts) {
   }
   if (clock) win.Date.now = () => clock.now;
   return timers;
+}
+
+/**
+ * A page of the shim at *url* (https://example.test/ by default) whose
+ * sockets are born CONNECTING and whose timers are recorded; the caller
+ * seeds what it needs (storage, say) and boots it with bootShim.
+ */
+function connectingPage(url) {
+  const {window} = newAuthDom(url || 'https://example.test/');
+  const sockets = [];
+  installFakeWebSocket(window, sockets, {connecting: true});
+  const timers = installFakeTimers(window);
+  return {window, sockets, timers};
 }
 
 /** Run every live interval `installFakeTimers` recorded in *intervals*. */
@@ -301,6 +333,7 @@ function submitCount(sockets) {
 }
 
 module.exports = {
+  AUTH_MODAL,
   submitCount,
   unlock,
   newDom,
@@ -312,9 +345,11 @@ module.exports = {
   readShimJs,
   installFakeWebSocket,
   frames,
+  authenticate,
   waitForSocket,
   makeWebappClient,
   installFakeTimers,
+  connectingPage,
   runTicks,
   overlayText,
   retryButton,

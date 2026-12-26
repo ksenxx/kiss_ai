@@ -17,6 +17,8 @@ import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from kiss.core import step_interrupt, stop_signal, user_context
@@ -71,7 +73,7 @@ from kiss.core.models.model_families import (
     task_model_pinned,
 )
 from kiss.core.models.model_info import (
-    MODEL_INFO,
+    _callers_entry,
     calculate_cost,
     declared_fallback,
     get_cache_discount,
@@ -94,6 +96,7 @@ from kiss.core.tool_interrupt import (
     USER_INTERRUPTED_MESSAGE,
     ToolCallInterrupted,
     ToolCallToken,
+    call_without_injection,
     drain_pending_interrupt,
     end_tool_call,
     interrupt_tool_call,
@@ -101,6 +104,7 @@ from kiss.core.tool_interrupt import (
     raise_if_interrupted,
     register_tool_call,
     unregister_tool_call,
+    wait_interruptible,
 )
 from kiss.core.tool_verdict import (
     ALLOW,
@@ -123,7 +127,6 @@ _NON_RETRYABLE_PHRASES = (
     "api_key",
     "invalid key",
     "invalid x-api-key",
-    "incorrect api key",
     "unauthorized",
     "permission denied",
     "could not resolve authentication",
@@ -160,8 +163,13 @@ CONNECT_RETRY_MAX_SECONDS = 60.0
 # model, and the same request succeeds once those settle.  Three instant retries
 # ended twenty tasks of 2026-12-06..13 this way (594ace8f after 359 steps), so the
 # request is sent again after the same doubling wait as a failed connection, up to
-# MAX_IN_FLIGHT_WAITS times in a row, about seven minutes.
+# MAX_IN_FLIGHT_WAITS times in a row, about seven minutes.  A rate-limit answer
+# (HTTP 429, "temporarily rate-limited upstream, retry shortly") is the same kind
+# of refusal and shares those waits, each at least as long as its Retry-After
+# (at most RETRY_AFTER_MAX_SECONDS): three of them in a row, counted as errors,
+# ended 15 of 45 sub-agents of 2026-12-21.
 MAX_IN_FLIGHT_WAITS = 12
+RETRY_AFTER_MAX_SECONDS = 300.0
 _IN_FLIGHT_MARKERS = ("in_flight_budget_exhausted", "retry after in-flight requests settle")
 # Added to the final error when the connection failed on the host's certificate.
 _CERTIFICATE_HINT = (
@@ -601,6 +609,8 @@ def _argument_excerpts(args: dict[str, Any]) -> str:
 
 
 def _is_retryable_error(e: Exception) -> bool:
+    if _is_rate_limited(e):  # whatever it says ("... for this API key; retry shortly")
+        return True
     error_type = type(e).__name__
     if any(pattern in error_type for pattern in _NON_RETRYABLE_ERROR_TYPES):
         return False
@@ -674,14 +684,16 @@ def is_content_policy_error(e: BaseException) -> bool:
     return any(phrase in error_msg for phrase in _CONTENT_POLICY_PHRASES)
 
 
-def _content_policy_refusal(e: Exception) -> ContentFilterError:
-    """Return the content filter stop that *e*, a provider's refusal of the request, stands for.
+def _content_policy_refusal(shown: str) -> ContentFilterError:
+    """Return the content filter stop that a provider's refusal of the request stands for.
 
     Args:
-        e: An error :func:`is_content_policy_error` recognises.
+        shown: The refusal, an error :func:`is_content_policy_error`
+            recognises, as the user of the run may read it
+            (:meth:`KISSAgent._error_text`).
     """
     return ContentFilterError(
-        f"Content policy refusal from model: {e}", stop_reason=CONTENT_POLICY_STOP
+        f"Content policy refusal from model: {shown}", stop_reason=CONTENT_POLICY_STOP
     )
 
 
@@ -694,6 +706,46 @@ def _is_in_flight_refusal(e: Exception) -> bool:
     """
     error_msg = str(e).lower()
     return any(marker in error_msg for marker in _IN_FLIGHT_MARKERS)
+
+
+def _is_rate_limited(e: Exception) -> bool:
+    """Return whether *e* is a provider's rate-limit answer (HTTP 429) to retry later.
+
+    The Anthropic and OpenAI SDKs carry the status as ``status_code``,
+    Gemini's as ``code``.  OpenAI's ``insufficient_quota`` 429 is no
+    such answer: the account is out of credit, which no wait cures.
+    The answer names that code in its ``error`` object, the SDK's
+    ``body``; the text of the error held that object up to openai 2 and
+    is the answer's message alone from openai 3 on.
+
+    Args:
+        e: The error the model call raised.
+    """
+    status = getattr(e, "status_code", None) or getattr(e, "code", None)
+    return status == 429 and "insufficient_quota" not in f"{e} {getattr(e, 'body', '')}"
+
+
+def _retry_after(e: Exception) -> float:
+    """Return the seconds the ``Retry-After`` header of *e*'s response asks for, else 0.
+
+    The header names seconds or an HTTP date; a date names the seconds
+    left until it, in UTC when it names no zone (the asctime form, RFC
+    9110 5.6.7).  At most :data:`RETRY_AFTER_MAX_SECONDS`.
+
+    Args:
+        e: The error the model call raised.
+    """
+    headers = getattr(getattr(e, "response", None), "headers", None) or {}
+    value = headers.get("retry-after", "0")
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+        except (TypeError, ValueError):  # no date
+            date = datetime.now(UTC)
+        seconds = (date.replace(tzinfo=date.tzinfo or UTC) - datetime.now(UTC)).total_seconds()
+    return min(max(seconds, 0.0), RETRY_AFTER_MAX_SECONDS)
 
 
 def _is_cut_stream_error(e: KISSError) -> bool:
@@ -735,7 +787,15 @@ def _is_stale_reasoning_error(e: Exception) -> bool:
     Args:
         e: The exception the model call raised.
     """
-    return "bound to a different conversation" in str(e)
+    phrase = "bound to a different conversation"
+    if phrase in str(e):
+        return True
+    # OpenAI 3 shows only the gateway's message. Inspect OpenRouter's
+    # upstream rejection here without adding the raw body to the log.
+    match getattr(e, "body", None):
+        case {"metadata": {"raw": str(raw)}}:
+            return phrase in raw
+    return False
 
 
 def _with_usage_footer(text: str, usage_info: str) -> str:
@@ -1029,6 +1089,7 @@ class KISSAgent(Base):
         self._routine_next_turn = False
         self._routine_call = False
         self._routine_effort = ""
+        self._routine_lowered = False
         # The effort of the next call when it retries a request the
         # output-token cap cut short (``_retry_at_low_effort``), and
         # whether the current request already had that retry.
@@ -1403,7 +1464,7 @@ class KISSAgent(Base):
             if isinstance(e, ModelRefusalError):
                 refused = e
             elif not isinstance(e, KISSError) and is_content_policy_error(e):
-                refused = _content_policy_refusal(e)
+                refused = _content_policy_refusal(self._error_text(e))
             else:
                 raise
             if not self._try_switch_to_fallback(reason=_failure_reason(refused), refusal=True):
@@ -1595,9 +1656,10 @@ class KISSAgent(Base):
         The retry re-sends the same conversation (the adapter appended
         nothing for the cut-off turn) with :data:`RETRY_EFFORT` applied
         for that one call by :meth:`_turn_effort`.  No retry is arranged
-        when the model takes no effort parameter (no catalog ``thinking``
-        level), already runs at a low level (an explicit
-        ``reasoning_effort``, else Anthropic's native
+        when the model takes no effort parameter (no ``thinking`` level
+        in the entry it was built with), the cut-off request already ran
+        at a low level (the one :meth:`_turn_effort` applied, else an
+        explicit ``reasoning_effort``, else Anthropic's native
         ``output_config.effort``, else Gemini's ``thinking_config``
         level, else the catalog level), or this
         request had its retry already: the caller then fails over to
@@ -1609,7 +1671,8 @@ class KISSAgent(Base):
         Returns:
             Whether the next call retries the request at low effort.
         """
-        info = MODEL_INFO.get(self.model.model_name)
+        # The entry the model was built with: a Bedrock id is no catalog key.
+        info = getattr(self.model, "info", None) or _callers_entry(self.model.model_name)
         if self._low_effort_retried or info is None or not info.thinking:
             return False
         config = self.model.model_config
@@ -1622,7 +1685,8 @@ class KISSAgent(Base):
                 getattr(gemini_level, "thinking_level", None), "value", None
             )
         effort = str(
-            config.get("reasoning_effort")
+            self._routine_effort
+            or config.get("reasoning_effort")
             or (output_config.get("effort") if isinstance(output_config, dict) else None)
             or gemini_level
             or info.thinking
@@ -1680,8 +1744,7 @@ class KISSAgent(Base):
         """Wait before re-sending a request that could not connect, and say so.
 
         The wait doubles each time, from one second up to
-        :data:`CONNECT_RETRY_MAX_SECONDS`, and ends at once when the task
-        is stopped: the next model call then raises the stop.
+        :data:`CONNECT_RETRY_MAX_SECONDS` (see :meth:`_back_off`).
 
         Args:
             cause: What kept the request from connecting, for the notice.
@@ -1696,28 +1759,56 @@ class KISSAgent(Base):
                 f"(attempt {failures} of {limit})",
                 type="system_prompt",
             )
-        (stop_signal.get_thread_stop_event() or threading.Event()).wait(seconds)
+        self._back_off(seconds)
 
-    def _wait_for_in_flight(self, waits: int) -> None:
-        """Wait before re-sending a request refused for the key's in-flight requests.
+    def _wait_for_provider(self, waits: int, e: Exception) -> None:
+        """Wait before re-sending a request refused for in-flight requests or a rate limit.
+
+        The wait doubles as :meth:`_wait_to_reconnect`'s does, and lasts
+        at least what the refusal's ``Retry-After`` asks for (:func:`_retry_after`).
 
         Args:
             waits: Which wait in a row this is, from 1 (see :data:`MAX_IN_FLIGHT_WAITS`).
+            e: The refusal.
         """
-        seconds = min(2.0 ** (waits - 1), CONNECT_RETRY_MAX_SECONDS)
+        seconds = max(min(2.0 ** (waits - 1), CONNECT_RETRY_MAX_SECONDS), _retry_after(e))
+        why = (
+            "is waiting for in-flight requests to settle"
+            if _is_in_flight_refusal(e)
+            else "rate-limits the requests"
+        )
         if self.printer:
             self.printer.print(
-                f"{self.model_name}'s provider is waiting for in-flight requests to settle; "
+                f"{self.model_name}'s provider {why}; "
                 f"retrying in {seconds:.0f} s (attempt {waits} of {MAX_IN_FLIGHT_WAITS})",
                 type="system_prompt",
             )
-        (stop_signal.get_thread_stop_event() or threading.Event()).wait(seconds)
+        self._back_off(seconds)
+
+    def _back_off(self, seconds: float) -> None:
+        """Wait *seconds* before the loop sends a failed request again.
+
+        The request is sent again as it was: at the effort it was made at
+        (:meth:`_turn_effort` consumed the one-turn effort of a retry).
+
+        The wait ends at once when the task is stopped or the step is
+        asked to end (:func:`step_interrupt.stop_event`): the loop's next
+        step then raises the Stop or reads the user's message.  In an
+        agent that a tool runs inline, an interrupt of that tool's call
+        ends it too, raising :class:`ToolCallInterrupted`.
+
+        Args:
+            seconds: How long to wait at most.
+        """
+        self._retry_effort = self._routine_effort
+        self._routine_next_turn = self._routine_call
+        wait_interruptible(step_interrupt.stop_event(), seconds)
 
     def _run_agentic_loop(self) -> str:
         consecutive_errors = 0
         consecutive_stalls = 0
         connect_failures = 0
-        in_flight_waits = 0
+        provider_waits = 0
         answered = False  # whether a model has answered in this run
         # The step bound lives here and nowhere else: driving the loop
         # off ``step_count`` (rather than a fixed ``range``) keeps it
@@ -1728,7 +1819,7 @@ class KISSAgent(Base):
             self._check_limits()
             try:
                 result = self._execute_step()
-                consecutive_errors = consecutive_stalls = connect_failures = in_flight_waits = 0
+                consecutive_errors = consecutive_stalls = connect_failures = provider_waits = 0
                 answered = True
                 self.model.send_once = False
                 self._low_effort_retried = False
@@ -1766,15 +1857,15 @@ class KISSAgent(Base):
                     # its first step's (RelentlessAgent); the retry was a
                     # step too, so that one ends on the refusal and its
                     # cause, which ends a task at any step, as below.
-                    refused = _content_policy_refusal(e)
+                    refused = _content_policy_refusal(self._error_text(e))
                     if self._recover_from_family_failure(refused):
                         consecutive_errors = 0
                         continue
                     if answered:
-                        raise
+                        raise self._as_shown(e)
                     raise refused from e
                 if not _is_cut_stream_error(e):
-                    raise
+                    raise self._as_shown(e)
                 # A stream cut before its terminal event is trouble on the
                 # way, like the errors counted below: the request is sent
                 # again.  Raised on at once, each cut ended the session
@@ -1787,11 +1878,11 @@ class KISSAgent(Base):
                 if consecutive_errors < MAX_CONSECUTIVE_ERRORS:
                     self._ask_again(e)
                 elif answered:
-                    raise
+                    raise self._as_shown(e)
                 else:
                     raise KISSError(
                         f"Agent {self.name} failed with {consecutive_errors} "
-                        f"consecutive errors. Last error: {e}"
+                        f"consecutive errors. Last error: {self._error_text(e)}"
                     ) from e
             except Exception as e:
                 logger.debug("Exception caught", exc_info=True)
@@ -1811,7 +1902,8 @@ class KISSAgent(Base):
                         logger.warning(
                             "Removed %d reasoning blocks after %s rejected the request for stale "
                             "reasoning; the next step sends it again: agent=%s step=%d error=%s",
-                            blocks, self.model_name, self.name, self.step_count, e,
+                            blocks, self.model_name, self.name, self.step_count,
+                            user_context.log_error(e),
                         )
                         continue
                 if is_content_policy_error(e):
@@ -1819,7 +1911,7 @@ class KISSAgent(Base):
                     # "content was flagged ..."): the same request gets the
                     # same answer from the whole family, so it is a
                     # content filter, not an outage to retry three times.
-                    refused = _content_policy_refusal(e)
+                    refused = _content_policy_refusal(self._error_text(e))
                     if self._recover_from_family_failure(refused):
                         consecutive_errors = 0
                         continue
@@ -1827,7 +1919,9 @@ class KISSAgent(Base):
                 if not _is_retryable_error(e):
                     new_name = self._try_switch_to_fallback(reason="a non-retryable error")
                     if new_name is None:
-                        raise KISSError(f"Non-retryable error from model: {e}") from e
+                        raise KISSError(
+                            f"Non-retryable error from model: {self._error_text(e)}"
+                        ) from e
                     consecutive_errors = 0
                     self._reset_progress_trackers()
                     continue
@@ -1836,18 +1930,24 @@ class KISSAgent(Base):
                     if consecutive_stalls >= MAX_CONSECUTIVE_STALLS:
                         raise KISSError(
                             f"Agent {self.name} failed with {consecutive_stalls} "
-                            f"consecutive stalled streams. Last error: {e}"
+                            f"consecutive stalled streams. Last error: {self._error_text(e)}"
                         ) from e
-                elif _is_in_flight_refusal(e):
+                elif _is_in_flight_refusal(e) or _is_rate_limited(e):
                     # Refused before any model ran: the same request is sent
-                    # again once the key's in-flight requests have settled.
-                    in_flight_waits += 1
-                    if in_flight_waits > MAX_IN_FLIGHT_WAITS:
+                    # again once the key's in-flight requests have settled,
+                    # or the rate limit has passed.
+                    provider_waits += 1
+                    if provider_waits > MAX_IN_FLIGHT_WAITS:
+                        what = (
+                            "refusals for in-flight requests"
+                            if _is_in_flight_refusal(e)
+                            else "rate-limit answers"
+                        )
                         raise KISSError(
-                            f"Agent {self.name} failed with {in_flight_waits} consecutive "
-                            f"refusals for in-flight requests. Last error: {e}"
+                            f"Agent {self.name} failed with {provider_waits} consecutive "
+                            f"{what}. Last error: {self._error_text(e)}"
                         ) from e
-                    self._wait_for_in_flight(in_flight_waits)
+                    self._wait_for_provider(provider_waits, e)
                     continue
                 elif self.model.send_once and _could_not_connect(e):
                     # Sent once and not connected: nothing reached the provider.
@@ -1883,11 +1983,41 @@ class KISSAgent(Base):
                     if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                         raise KISSError(
                             f"Agent {self.name} failed with {consecutive_errors} "
-                            f"consecutive errors. Last error: {e}"
+                            f"consecutive errors. Last error: {self._error_text(e)}"
                         ) from e
                 self._ask_again(e)
 
         raise StepLimitExceededError(f"Agent {self.name} exceeded {self.max_steps} steps.")
+
+    def _error_text(self, e: BaseException) -> str:
+        """Return what the user of this run may read of *e*, the failure of a call of its model.
+
+        The error's text, except for a guest whose model runs on a key or
+        an endpoint the machine's owner shared: what the provider wrote
+        is about the owner's account (:func:`kiss.core.user_context.model_error`).
+
+        Args:
+            e: What the model call raised.
+        """
+        return user_context.model_error(e, self.model)
+
+    def _as_shown(self, e: KISSError) -> KISSError:
+        """Return *e*, an error a step of this run raised, as the run ends on it.
+
+        Args:
+            e: The error: an adapter's report of a provider's failure, or
+                one of the daemon's own.
+
+        Returns:
+            *e* itself.  Where the user of the run may not read its text
+            (:meth:`_error_text`), the text is replaced by what they may
+            read of it: the error keeps its type and what else it
+            carries, which the callers of a run tell errors apart by.
+        """
+        shown = self._error_text(e)
+        if shown != str(e):
+            e.args = (shown,)
+        return e
 
     def _ask_again(self, e: Exception) -> None:
         """Tell the model its last request got no answer; the next step sends it again.
@@ -1895,7 +2025,9 @@ class KISSAgent(Base):
         Args:
             e: What the model call raised.
         """
-        content = f"Failed to get response from Model: {e}.\nPlease try again.\n"
+        content = (
+            f"Failed to get response from Model: {self._error_text(e)}.\nPlease try again.\n"
+        )
         self.model.add_message_to_conversation("user", content)
         self._add_message("user", content)
 
@@ -1960,10 +2092,13 @@ class KISSAgent(Base):
                 # it is not — within the limits, as on a turn that
                 # returned: the failed turn's usage is billed above.
                 logger.warning(
-                    "Step %d: the turn failed after a hook ended the run: %s", self.step_count, e
+                    "Step %d: the turn failed after a hook ended the run: %s",
+                    self.step_count, user_context.log_error(e),
                 )
                 self._add_message(
-                    "model", f"[the turn failed after the run ended: {e}]", start_timestamp
+                    "model",
+                    f"[the turn failed after the run ended: {self._error_text(e)}]",
+                    start_timestamp,
                 )
                 self._check_limits()
                 return self._ended_run_result(turn.ended)
@@ -2404,13 +2539,15 @@ class KISSAgent(Base):
             # the bridge's _close holds its own: an open turn would let
             # that handler publish into the agent's next run.  The wait
             # is bounded by the publication, which is in-memory work
-            # (the hooks run outside the lock).  The tools still running
-            # for the turn are then interrupted (NativeTurn.running),
-            # outside the lock; both steps can be repeated.
+            # (the hooks run outside the lock).  ``closed.set`` enters
+            # the event's condition, so it is made without injection.
+            # The tools still running for the turn are then interrupted
+            # (NativeTurn.running), outside the lock; both steps can be
+            # repeated.
             forced_stop: BaseException | None = None
             while True:
                 try:
-                    locked_call(turn.lock, turn.closed.set)
+                    locked_call(turn.lock, call_without_injection, turn.closed.set)
                     for call in list(turn.running.values()):
                         interrupt_tool_call(call.thread_ident, call_id=call.call_id)
                     break
@@ -2892,10 +3029,13 @@ class KISSAgent(Base):
                 self.context_tokens_used = context_tokens
             if keep_alive.last_ping_at is not None:
                 self._prompt_cache_touched_at = keep_alive.last_ping_at
+                # The tool's name is a field of the provider's answer, and
+                # that of a server a guest added carries the name the guest
+                # gave the server: a guest's line tells its type.
                 logger.info(
                     "Prompt cache kept warm with %d billed ping(s) during %s: agent=%s step=%d",
                     len(keep_alive.responses),
-                    function_call["name"],
+                    user_context.log_value(function_call["name"]),
                     self.name,
                     self.step_count,
                 )
@@ -3622,7 +3762,10 @@ class KISSAgent(Base):
         served call described on the bridge's thread, once the executor
         has returned (``CodexModel._execute_for_codex``): there it is
         the check of that call's turn (:attr:`_served_turn`), taken in
-        steps of the turn like the check that follows the call.  A
+        steps of the turn like the check that follows the call, and a
+        limit it finds hit is kept on the turn like that check's
+        (:meth:`_execute_tool_on_helper_thread`): every further call
+        of the turn is refused instead of running its tool first.  A
         call the turn's end abandoned so asks no hook of the agent's
         next run, and gets no description: nobody reads it, and the
         next run would be billed for it.
@@ -3632,7 +3775,12 @@ class KISSAgent(Base):
                 exceeded, or the served call's turn has ended.
         """
         turn: NativeTurn | None = getattr(self._served_turn, "turn", None)
-        self._check_limits(turn)
+        try:
+            self._check_limits(turn)
+        except Exception as e:
+            if turn is not None:
+                turn.error = e
+            raise
         if turn is not None and turn.closed.is_set():
             raise KISSError("The turn has ended.")
 
@@ -3792,7 +3940,7 @@ class KISSAgent(Base):
             try:
                 hook(helper, cost, tokens, key)
             except Exception:
-                logger.warning("helper call %s on %s not filed", key, helper, exc_info=True)
+                user_context.log_failure(logger, "helper call %s on %s not filed", key, helper)
             finally:
                 if turn is not None:
                     turn.filing.discard(key)
@@ -3865,18 +4013,22 @@ class KISSAgent(Base):
         through the ``reasoning_effort`` key every adapter reads when it
         builds the request, and restored afterwards.  ``_routine_call``
         and ``_routine_effort`` record the decision for the ``llm_call``
-        event so ``cost_report`` can compare routine and other calls.
+        event so ``cost_report`` can compare routine and other calls, and
+        ``_routine_lowered`` whether a routine turn runs at
+        ``routine_turn_effort`` (the effort alone does not say so: a cap
+        retry or a ``run_effort`` sets one too; a resend after a
+        provider back-off keeps the routine level and stays lowered).
         """
         self._routine_call = self._routine_next_turn
         self._routine_next_turn = False
         # The entry the model was built with: a Bedrock id is no catalog key.
-        info = getattr(self.model, "info", None) or MODEL_INFO.get(self.model.model_name)
+        info = getattr(self.model, "info", None) or _callers_entry(self.model.model_name)
         config = self.model.model_config if info is not None and info.thinking else None
+        routine = DEFAULT_CONFIG.routine_turn_effort if self._routine_call else ""
         level = "" if config is None else (
-            self._retry_effort
-            or (DEFAULT_CONFIG.routine_turn_effort if self._routine_call else "")
-            or run_effort(info, config)
+            self._retry_effort or routine or run_effort(info, config)
         )
+        self._routine_lowered = bool(routine) and level == routine
         self._retry_effort = ""
         if config is None or not level:
             self._routine_effort = ""
@@ -3945,7 +4097,7 @@ class KISSAgent(Base):
             self._bill_failed_call(started, e)
             if _is_context_overflow_error(e):
                 raise ContextWindowExceededError(
-                    f"Agent {self.name} exceeded the model's context window: {e}"
+                    f"Agent {self.name} exceeded the model's context window: {self._error_text(e)}"
                 ) from e
             raise
         except BaseException as e:
@@ -3989,7 +4141,7 @@ class KISSAgent(Base):
                 usage["stop_reason"] = stop_reason
             self._print_llm_call(started)
         except Exception:
-            logger.warning("Billing a failed model call raised", exc_info=True)
+            user_context.log_failure(logger, "Billing a failed model call raised")
 
     def _update_tokens_and_budget_from_response(self, response: Any) -> None:
         """Updates token counter and budget from API response.
@@ -4045,9 +4197,12 @@ class KISSAgent(Base):
             )
         except KISSError:
             raise
-        except Exception as e:  # pragma: no cover
+        except Exception as e:
             logger.debug("Exception caught", exc_info=True)
-            logger.error("Error updating tokens and budget from response: %s", e, exc_info=True)
+            logger.error(
+                "Error updating tokens and budget from response: %s",
+                user_context.log_error(e), exc_info=user_context.current() is None,
+            )
 
     def _unbilled_transcription_fees(
         self, totals: _UsageTotals
@@ -4258,11 +4413,12 @@ class KISSAgent(Base):
                 duration_ms=int((time.time() - started) * 1000),
                 routine=self._routine_call,
                 effort=self._routine_effort,
+                lowered=self._routine_lowered,
                 ping=ping,
                 **usage,
             )
         except Exception:
-            logger.warning("Printing the llm_call event of a model call raised", exc_info=True)
+            user_context.log_failure(logger, "Printing the llm_call event of a model call raised")
 
     def _get_usage_info_string(self) -> str:
         """Returns a compact single-line usage information string."""

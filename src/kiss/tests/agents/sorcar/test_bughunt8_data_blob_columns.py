@@ -21,9 +21,6 @@ No mocks, patches, fakes, or test doubles.
 from __future__ import annotations
 
 import json
-import shutil
-import tempfile
-from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.persistence import (
@@ -32,45 +29,27 @@ from kiss.agents.sorcar.persistence import (
     _load_chat_events_by_task_id,
     _load_history,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _corrupt_column(self, task_id: str, column: str, value: object) -> None:
-        """Directly store *value* (e.g. a BLOB) into *column* of the row."""
-        db = th._get_db()
-        db.execute(
-            f"UPDATE task_history SET {column} = ? WHERE id = ?",
-            (value, task_id),
-        )
-        db.commit()
+def _corrupt_column(task_id: str, column: str, value: object) -> None:
+    """Directly store *value* (e.g. a BLOB) into *column* of the row."""
+    db = th._get_db()
+    db.execute(
+        f"UPDATE task_history SET {column} = ? WHERE id = ?",
+        (value, task_id),
+    )
+    db.commit()
 
 
-class TestBlobInTextColumns(_TempDbTestBase):
+class TestBlobInTextColumns(TempDbTestBase):
     """History readers must survive BLOBs in TEXT columns."""
 
     def test_load_history_survives_blob_model(self) -> None:
         """A BLOB ``model`` must not blank the whole history list."""
         tid, _ = _add_task("healthy task")
         bad_tid, _ = _add_task("corrupt task")
-        self._corrupt_column(bad_tid, "model", b"\x00\x01\xff")
+        _corrupt_column(bad_tid, "model", b"\x00\x01\xff")
 
         entries = _load_history()
 
@@ -85,7 +64,7 @@ class TestBlobInTextColumns(_TempDbTestBase):
     def test_search_history_survives_blob_work_dir(self) -> None:
         """A BLOB ``work_dir`` must not abort substring search."""
         tid, _ = _add_task("findme alpha")
-        self._corrupt_column(tid, "work_dir", b"\xde\xad\xbe\xef")
+        _corrupt_column(tid, "work_dir", b"\xde\xad\xbe\xef")
 
         entries = _load_history(query="findme")
 
@@ -98,7 +77,7 @@ class TestBlobInTextColumns(_TempDbTestBase):
     def test_load_by_task_id_survives_blob_parent_task_id(self) -> None:
         """A BLOB ``parent_task_id`` must not break task-id replay load."""
         tid, _ = _add_task("task with corrupt parent id")
-        self._corrupt_column(tid, "parent_task_id", b"\x99\x88")
+        _corrupt_column(tid, "parent_task_id", b"\x99\x88")
 
         session = _load_chat_events_by_task_id(tid)
 
@@ -112,7 +91,7 @@ class TestBlobInTextColumns(_TempDbTestBase):
     def test_load_history_survives_blob_version(self) -> None:
         """A BLOB ``version`` must not blank the whole history list."""
         tid, _ = _add_task("task with corrupt version")
-        self._corrupt_column(tid, "version", b"\x01")
+        _corrupt_column(tid, "version", b"\x01")
 
         entries = _load_history()
 
@@ -125,7 +104,7 @@ class TestBlobInTextColumns(_TempDbTestBase):
     def test_finalize_reads_a_failure_prefix_from_a_blob_result(self) -> None:
         """A BLOB ``result`` is decoded before the ``failed`` tag is decided."""
         tid, _ = _add_task("analyze task")
-        self._corrupt_column(tid, "result", b"Task failed: interrupted")
+        _corrupt_column(tid, "result", b"Task failed: interrupted")
         db = th._get_db()
 
         with db:
@@ -138,7 +117,7 @@ class TestBlobInTextColumns(_TempDbTestBase):
         """The recommendations task list and a chat's header show a BLOB text, not its repr."""
         tid, chat = _add_task("placeholder")
         for column in ("task", "work_dir", "model", "sea", "result"):
-            self._corrupt_column(tid, column, f"blob {column}".encode())
+            _corrupt_column(tid, column, f"blob {column}".encode())
 
         [row] = th.user_tasks_since(0.0)
 

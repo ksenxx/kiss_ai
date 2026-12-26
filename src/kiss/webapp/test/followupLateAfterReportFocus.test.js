@@ -159,8 +159,12 @@ test('a late bar for a closed tab is dropped without error', () => {
   );
   clickTab(win, survivor);
   const open = api.openTabs().map(t => t.id);
+  // jsdom reports a throwing message handler on the window, not to send().
+  const errors = [];
+  win.addEventListener('error', e => errors.push(e.message));
 
   lateFollowup(win, taskTab, 'orphan_QX04');
+  assert.deepStrictEqual(errors, [], 'the late bar is dropped without error');
   assert.strictEqual(outputBars(win).length, 0, 'no tab owns the bar');
   assert.deepStrictEqual(
     api.openTabs().map(t => t.id),
@@ -175,6 +179,7 @@ test('a late bar for a closed tab is dropped without error', () => {
 
   // An id no tab ever had is dropped the same way.
   lateFollowup(win, 'tab-that-never-was-QX04', 'unknown_QX04');
+  assert.deepStrictEqual(errors, [], 'the unknown bar is dropped quietly');
   assert.strictEqual(outputBars(win).length, 0, 'no tab owns the bar');
   win.close();
 });

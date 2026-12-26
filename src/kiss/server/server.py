@@ -21,20 +21,23 @@ per-tab subprocess model has been fully replaced by the single
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import math
 import os
 import queue
+import sqlite3
 import threading
 import time
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, cast
 
+from kiss.agents.sorcar import history_archive, sea_commands
 from kiss.agents.sorcar import persistence as _persistence
-from kiss.agents.sorcar import sea_commands
+from kiss.agents.sorcar.event_text import serialised
 from kiss.agents.sorcar.machines import (
     HISTORY_MAX_PAGE,
     HISTORY_PAGE,
@@ -77,13 +80,22 @@ from kiss.agents.sorcar.projects import HISTORY_PROJECT_PAGE
 from kiss.agents.sorcar.sorcar_agent import _subagent_done_event
 from kiss.core.locked import _race_delay, locked_call
 from kiss.core.models.model_info import (
+    _guests_registry,
     get_default_model,
     get_model_prices,
     is_known_model,
     list_custom_models,
 )
 from kiss.core.utils import is_root_dir
-from kiss.server import access, agent_state, lazy_replay, machine_load, office_ai, user_store
+from kiss.server import (
+    access,
+    agent_state,
+    heap_keeper,
+    lazy_replay,
+    machine_load,
+    office_ai,
+    user_store,
+)
 from kiss.server.agent_state import AgentState
 from kiss.server.autocomplete import (
     _AutocompleteMixin,
@@ -102,7 +114,7 @@ from kiss.server.json_printer import (
 )
 from kiss.server.merge_flow import _MergeFlowMixin
 from kiss.server.pr_flow import _PrFlowMixin
-from kiss.server.tab_registry import TabRegistry
+from kiss.server.tab_registry import TabRegistry, address_of
 from kiss.server.task_runner import (
     _rows_of_run,
     _run_goes_on,
@@ -328,8 +340,11 @@ def _lazy_replay_images(evs: list[dict[str, Any]], task_id: str) -> list[dict[st
     out: list[dict[str, Any]] = []
     index = 0
     for ev in evs:
-        out.append(_lazy_event_images(ev, task_id, index))
-        index += len(_event_images(ev))
+        if "images" in ev:  # one event in hundreds: the others are not looked into
+            out.append(_lazy_event_images(ev, task_id, index))
+            index += len(_event_images(ev))
+        else:
+            out.append(ev)
     return out
 
 
@@ -399,23 +414,28 @@ def _coalesced_replay_events(events: object, task_id: str = "") -> list[dict[str
     evs = cast("list[dict[str, Any]]", events)
     if task_id:
         evs = _lazy_replay_images(evs, task_id)
+    # Stamped once merged: of the deltas that one event replaces, it
+    # has the fields of the first alone, and a transcript streamed
+    # token by token has many times the events it replays as.
+    evs = _coalesce_events(evs)
     for ev in evs:
         _stamp_replay_event(ev)
-    return _bound_replay_events(_coalesce_events(evs))
+    return _bound_replay_events(evs)
 
 
 def _stamp_replay_event(ev: dict[str, Any]) -> None:
     """Give a stored event its ``ts`` from its row's ``_timestamp``, in place."""
     legacy = ev.get("_timestamp")
-    if "_timestamp" in ev and not (isinstance(legacy, (int, float)) and math.isfinite(legacy)):
+    if isinstance(legacy, (int, float)) and math.isfinite(legacy):
+        if "ts" not in ev and 0 < legacy <= 8.64e12:
+            ev["ts"] = int(legacy * 1000)
+    elif "_timestamp" in ev:
         # Junk from the dynamically typed SQLite column: bytes are
         # not JSON-serializable and a non-finite float is written as
         # ``Infinity``/``NaN``, which the page's ``JSON.parse``
         # rejects, so the key must not reach the frame sizing or
         # the transport.
         del ev["_timestamp"]
-    elif "ts" not in ev and isinstance(legacy, (int, float)) and 0 < legacy <= 8.64e12:
-        ev["ts"] = int(legacy * 1000)
 
 
 def _lazy_piece_events(
@@ -564,6 +584,68 @@ def _replay_events(
     return with_synthesized_events(shown, session)
 
 
+# The transcript loads that hold the cyclic collector off, and whether
+# it was on when the first of them began (:func:`_collector_paused`).
+# Both change under ``heap_keeper.collector_switch``.
+_collector_pauses = 0
+_collector_was_on = False
+
+
+@contextmanager
+def _collector_paused() -> Iterator[None]:
+    """Keep the cyclic garbage collector off while a stored transcript is read and prepared.
+
+    A long transcript is tens of thousands of rows, each decoded into
+    an event while the rows are still held.  The collector counted
+    them as survivors and walked them, generation after generation, up
+    to a full collection of everything the process holds: 100 ms and
+    more in a daemon, in the middle of about one replay in three.
+    None of it is garbage; the rows and the events are freed by their
+    reference counts.
+
+    The switch is the process's, so loads that overlap are counted:
+    the collector comes back when the last of them ends, if it was on
+    when the first began.  What other threads make meanwhile waits
+    that long for its next collection, which is why this holds for the
+    read of one transcript and not for anything open-ended (the scan
+    of a file index does without it).
+
+    When the collector comes back it would walk the transcript all the
+    same: everything made meanwhile is young, and the events live
+    until the replay is sent, through a young, a middle and a full
+    collection (8 to 40 ms each for a long chat).  In a daemon, whose
+    :class:`~kiss.server.heap_keeper.HeapKeeper` sweeps the frozen
+    heap, they are frozen first: their reference counts free them.
+    The freeze takes everything the process holds, so garbage that
+    waits for its collection when the read begins would be frozen with
+    the transcript and wait for a sweep (two thirds of what a daemon
+    froze dead in a measurement).  The daemon collects it before the
+    read: a full collection of the little its keeper leaves unfrozen,
+    1 to 2 ms.  The keeper sweeps under the lock the switch is turned
+    under, so a pause begins after a sweep, never in one.
+    """
+    global _collector_pauses, _collector_was_on
+    with heap_keeper.collector_switch:
+        if not _collector_pauses:
+            _collector_was_on = gc.isenabled()
+            if _collector_was_on and heap_keeper.installed() is not None:
+                gc.collect()
+            gc.disable()
+        _collector_pauses += 1
+    try:
+        yield
+    finally:
+        with heap_keeper.collector_switch:
+            _collector_pauses -= 1
+            if not _collector_pauses and _collector_was_on:
+                keeper = heap_keeper.installed()
+                try:
+                    if keeper is not None:
+                        keeper.freeze()
+                finally:
+                    gc.enable()
+
+
 def _stored_replay_events(
     session: dict[str, Any], lazy: bool, live: bool, no_row: bool = False,
 ) -> list[dict[str, Any]]:
@@ -576,6 +658,8 @@ def _stored_replay_events(
     it was queued, and a transcript read while the writer was behind
     replaced it with one that lacked it.  (A piece of a transcript
     loaded in pieces is read the same way, :mod:`kiss.server.lazy_replay`.)
+    The read and what is made of it run with the cyclic collector off
+    (:func:`_collector_paused`).
 
     Args:
         session: The row the replay names, read without its events.
@@ -584,11 +668,12 @@ def _stored_replay_events(
         no_row: *session* stands for a run without a row: nothing is stored.
     """
     task_id = str(session.get("task_id") or "")
-    stored = None
-    if not (lazy or no_row):
-        _flush_chat_events(task_id)
+    if lazy or no_row:
+        return _replay_events(session, [], task_id, lazy, live)
+    _flush_chat_events(task_id)
+    with _collector_paused():
         stored = _load_chat_events_by_task_id(task_id)
-    return _replay_events(session, stored["events"] if stored else [], task_id, lazy, live)
+        return _replay_events(session, stored["events"] if stored else [], task_id, lazy, live)
 
 
 def _task_row(task_id: str) -> dict[str, Any]:
@@ -681,17 +766,6 @@ def _clip_text(text: str, limit: int, where: str = "replay") -> str:
     return text[:half] + f"\n... [{omitted} characters omitted from {where}] ...\n" + text[-half:]
 
 
-def _event_bytes(ev: dict[str, Any]) -> int:
-    """Size of *ev* as the transport sends it (``json.dumps`` default).
-
-    Measured on the serialized form, not on character counts: the
-    default encoder escapes every non-ASCII character to ``\\uXXXX``,
-    so a transcript of CJK text or emoji is three to six times its
-    character count on the wire.
-    """
-    return len(json.dumps(ev))
-
-
 def _bound_replay_events(evs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Fit a coalesced replay under the per-event and per-frame caps.
 
@@ -704,9 +778,22 @@ def _bound_replay_events(evs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     larger than the whole budget still reaches the client rather than
     leaving the transcript empty).
 
+    An event is measured as the transport sends it, on the text
+    ``json.dumps`` writes for it, not on character counts: the default
+    encoder escapes every non-ASCII character to ``\\uXXXX``, so a
+    transcript of CJK text or emoji is three to six times its
+    character count on the wire.  The text is megabytes for a long
+    transcript, so it is written once: each event measured is
+    replaced by a copy that holds its text
+    (:func:`~kiss.agents.sorcar.event_text.serialised`), which the
+    frame is then put together from.  A long stored row holds the
+    text it was read from and is not written at all
+    (``persistence._decode_event_row``).
+
     Args:
-        evs: Coalesced events, oldest first (clipped entries are
-            replaced in this list).
+        evs: Coalesced events, oldest first (the entries measured are
+            replaced in this list, the events themselves are not
+            changed).
 
     Returns:
         The bounded event list.
@@ -717,14 +804,15 @@ def _bound_replay_events(evs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ev = evs[i]
         text = ev.get("text")
         if (
-            ev.get("type") in _REPLAY_DELTA_TYPES
-            and isinstance(text, str)
+            isinstance(text, str)
             and len(text) > MAX_REPLAY_EVENT_TEXT_CHARS
+            and ev.get("type") in _REPLAY_DELTA_TYPES
         ):
             # Copied, not edited in place: an un-merged event may be
             # the printer's live recording entry.
-            ev = evs[i] = {**ev, "text": _clip_text(text, MAX_REPLAY_EVENT_TEXT_CHARS)}
-        total += _event_bytes(ev)
+            ev = {**ev, "text": _clip_text(text, MAX_REPLAY_EVENT_TEXT_CHARS)}
+        measured = evs[i] = serialised(ev)
+        total += len(measured.text)
         if total > MAX_REPLAY_FRAME_BYTES and i < len(evs) - 1:
             kept_from = i + 1
             break
@@ -775,6 +863,29 @@ def _no_live_state_locked(task_id: str) -> bool:
     """Under ``STATE_LOCK``: no registered state for *task_id* is running."""
     state = agent_state.get(task_id)
     return state is None or not state.running()
+
+
+def _run_since_removal(state: AgentState | None, removal_token: int) -> bool:
+    """Under ``STATE_LOCK``: whether *state* is of a run admitted since its tab's row was removed.
+
+    Such a run lists the tab with its chat next, and its state is none
+    of the tab that was removed: no close marked it, and the registry
+    has not listed the tab for it yet or did after the removal.  A tab
+    that lost its chat to another is removed unmarked, its row listed
+    before.  The registry is asked through ``AgentState.published``,
+    which has the row's token from the row's change on: the state's
+    ``publication`` is set as the run is announced, after that, and a
+    tab that lost its chat in between was taken for one opened since.
+
+    Args:
+        state: The state the tab has now, if any.
+        removal_token: The removal's clock token.
+    """
+    return (
+        state is not None
+        and not state.frontend_closed
+        and (not state.published or state.published[0] > removal_token)
+    )
 
 
 def _claude_api_models(names: list[str]) -> dict[str, str]:
@@ -934,6 +1045,11 @@ class AgentServer(
 
     def __init__(self, printer: JsonPrinter | None = None) -> None:
         self.printer: JsonPrinter = printer or JsonPrinter()
+        # Told the connection of a CHATS page that has this machine's rows
+        # and is about to ask the registered machines for theirs
+        # (``_get_history``); the daemon's API sets it, to be called from
+        # the page's worker thread.
+        self.history_fanout_started: Callable[[str], None] | None = None
         self.task_updates = TaskUpdateRunner(on_update=self._notify_history_changed)
         boot_ts = time.time()
         still_running: set[str] = set()
@@ -1199,6 +1315,16 @@ class AgentServer(
         asked a model are stopped
         (:func:`kiss.server.office_ai.drop_connection`).
 
+        The tabs it addressed, as a local client or as another daemon's
+        stream, are no longer registered to it
+        (:meth:`WebPrinter.unregister_local_tabs`).  A busy tab closed
+        here keeps its task's subscription for the clients that
+        addressed it (:meth:`_drop_tab_state_locked`): when the
+        connection was the last of them, the subscription is dropped
+        as the close would have dropped it, instead of serving nobody
+        until the task ends.  Both happen in the lock section the
+        close decides in, so the two never disagree.
+
         Args:
             conn_id: The connection id that was stamped (as ``connId``)
                 on every command from the departed connection.  An
@@ -1216,6 +1342,16 @@ class AgentServer(
             # is still in flight when the window closes would leave
             # the departed connection's entry behind forever.
             self._files_latest_request.pop(conn_id, None)
+            unregister = getattr(self.printer, "unregister_local_tabs", None)
+            for tab_id in unregister(conn_id) if unregister is not None else ():
+                state = agent_state.find_by_tab(tab_id)
+                if (
+                    state is not None
+                    and state.frontend_closed
+                    and state.busy()
+                    and not self._headless_client_task(tab_id, state)
+                ):
+                    self._printer_cleanup_tab(tab_id)
         self.tab_registry.left(conn_id)
         office_ai.drop_connection(conn_id)
 
@@ -1594,7 +1730,7 @@ class AgentServer(
         acts here under that address: the commands that daemon forwards
         for them are stamped with it.
         """
-        return self.tab_user(tab_id).rpartition(" ")[2]
+        return address_of(self.tab_user(tab_id))
 
     def _tab_viewer(self, tab_id: str) -> access.Viewer:
         """Return who *tab_id* is shown to: what its user is to the access rules.
@@ -1709,13 +1845,17 @@ class AgentServer(
     def _tab_chat_id_locked(self, tab_id: str) -> str:
         """Under ``_state_lock``: the chat *tab_id* shows, or ``""``.
 
-        The running task's chat when the tab is bound to one, else the
-        chat a resumed (finished) session associated with the tab
-        (``_tab_chat_views``).
+        The chat the tab's view binds (``_tab_chat_views``: a run's
+        start, a resumed session), else the chat of the run launched
+        from the tab.  A run whose tab a replay bound to another chat
+        goes on unseen there (:meth:`_shown_own_state_locked`), and
+        what the tab navigates, completes or acts on is the chat it
+        shows.
         """
+        if chat_id := self._tab_chat_views.get(tab_id, ""):
+            return chat_id
         state = agent_state.find_by_tab(tab_id) if tab_id else None
-        chat_id = state.chat_id if state is not None else ""
-        return chat_id or self._tab_chat_views.get(tab_id, "")
+        return state.chat_id if state is not None else ""
 
     def _handle_command(self, cmd: dict[str, Any]) -> None:
         """Dispatch a client command to the appropriate handler."""
@@ -1726,6 +1866,7 @@ class AgentServer(
         cmd_type = cmd.get("type", "")
         handler = self._HANDLERS.get(cmd_type) if isinstance(cmd_type, str) else None
         if handler is not None:
+            self._bring_back_named(cmd)
             handler(self, cmd)
         else:
             event: dict[str, Any] = {"type": "error", "text": f"Unknown command: {cmd_type}"}
@@ -1733,6 +1874,31 @@ class AgentServer(
             if tab_id is not None:
                 event["tabId"] = tab_id
             self._broadcast_to_conn(event, cmd.get("connId", ""))
+
+    @staticmethod
+    def _bring_back_named(cmd: dict[str, Any]) -> None:
+        """Move the chat or the task that *cmd* names back from the archive, if it is there.
+
+        A chat that nobody used for a month lies in the archive of the
+        history (:mod:`kiss.agents.sorcar.history_archive`), where a
+        search of the prompts still finds it.  The command that opens,
+        continues, marks or deletes such a match finds its rows in the
+        live database like any other chat's: they are moved back before
+        its handler runs.  A chat that could not be moved back (logged)
+        is left to the handler, which answers as for one it does not find.
+
+        Args:
+            cmd: A client command; its ``chatId``, ``taskId`` and
+                ``continueTaskId`` are looked up when they are strings.
+        """
+        named = [(cmd.get("chatId"), cmd.get("taskId")), ("", cmd.get("continueTaskId"))]
+        for chat_id, task_id in named:
+            try:
+                _persistence._bring_back(chat_id if isinstance(chat_id, str) else "", task_id)
+            except Exception:
+                logger.warning(
+                    "could not look in the archive for %r", cmd.get("type"), exc_info=True,
+                )
 
     def _refresh_default_model(self) -> tuple[list[dict[str, Any]], str]:
         """List the models offered now and re-read their default model; adopt the machine's.
@@ -1818,7 +1984,7 @@ class AgentServer(
     def _printer_cleanup_tab(
         self, tab_id: str, keep_task_id: str = "", headless: bool = False,
     ) -> None:
-        """Drop the printer's per-tab subscriptions/state for *tab_id*.
+        """Under ``_state_lock``: drop the printer's per-tab subscriptions/state for *tab_id*.
 
         Resolved via ``getattr`` because some duck-typed test printers
         implement only the broadcast/subscribe subset of the printer
@@ -1831,9 +1997,19 @@ class AgentServer(
             headless: The kept subscription serves a local client only;
                 the tab shows on no surface.
         """
+        # The tab's own run, kept for its client while the tab shows
+        # another chat: noted before the cleanup makes the tab headless
+        # and until another cleanup of the tab is over
+        # (:meth:`WebPrinter.keep_unshown`).
+        unshown = headless and bool(keep_task_id) and self._shown_own_state_locked(tab_id) is None
+        keep_unshown = getattr(self.printer, "keep_unshown", None)
+        if unshown and keep_unshown is not None:
+            keep_unshown(tab_id, keep_task_id)
         cleanup_tab = getattr(self.printer, "cleanup_tab", None)
         if cleanup_tab is not None:
             cleanup_tab(tab_id, keep_task_id, headless)
+        if not unshown and keep_unshown is not None:
+            keep_unshown(tab_id, "")
 
     def _headless_client_task(self, tab_id: str, state: AgentState) -> str:
         """Return the task whose stream a local client still needs on the closed *tab_id*.
@@ -1859,6 +2035,33 @@ class AgentServer(
         if addressed is None or not addressed(tab_id):
             return ""
         return str(state.task_id or "")
+
+    def _launching_tab_headless(self, tab_id: str, state: AgentState) -> bool:
+        """Return whether *tab_id*, the tab *state*'s run was launched from, shows on no surface.
+
+        Its subscription is then headless (:meth:`JsonPrinter.cleanup_tab`):
+        the tab's copies of the run's stream go to local clients only,
+        the one that addressed the tab among them, and to no browser
+        of this machine (another daemon's stream that addressed the
+        tab still gets them, :meth:`WebPrinter.keep_unshown`).
+        That is a tab closed on every surface, and the tab a local
+        client dispatched a sub-agent in.  A sub-agent has no registry
+        tab (``_cmd_run``): every surface shows it in a tab of its own,
+        opened on the run's ``new_tab``, so a copy for the dispatcher's
+        tab sends each of its events once more for a tab no page has.
+        The tab of a sub-agent another daemon dispatched over its
+        stream (``machine=``) stays a viewer: that daemon relays the
+        tab's copies to its client
+        (:meth:`WebPrinter.only_local_clients_addressed`).
+
+        Args:
+            tab_id: The tab the run was launched from.
+            state: The run's state.
+        """
+        only_local = getattr(self.printer, "only_local_clients_addressed", None)
+        return state.frontend_closed or (
+            state.is_subagent and only_local is not None and only_local(tab_id)
+        )
 
     def _offered_models(self, sea: str | None = None) -> list[dict[str, Any]]:
         """Return the models this daemon offers, as the entries of the ``models`` reply.
@@ -1896,18 +2099,20 @@ class AgentServer(
         models_list: list[dict[str, Any]] = []
         catalog_names = ranked_function_calling_models()
         cli_prices = _api_billed_cli_prices(catalog_names)
+        registered = _guests_registry()
         for name in catalog_names:
             # What a run of whoever the list is built for pays for the name
             # (a guest kept from an endpoint of the machine's under it pays
-            # the catalog's prices).
-            input_price, output_price = get_model_prices(name)
+            # the catalog's prices), by the one reading of the registry.
+            input_price, output_price = get_model_prices(name, registered)
             entry: dict[str, Any] = {
                 "name": name,
                 "inp": input_price,
                 "out": output_price,
                 "vendor": model_vendor(name)[0],
             }
-            entry.update(cli_prices.get(name, {}))
+            if name in cli_prices:
+                entry.update(cli_prices[name])
             models_list.append(entry)
 
         from kiss.core import model_access, user_context
@@ -1949,7 +2154,7 @@ class AgentServer(
                 or not model_access.custom_model_usable(cm["name"])
             ):
                 continue
-            input_price, output_price = get_model_prices(cm["name"])
+            input_price, output_price = get_model_prices(cm["name"], registered)
             models_list.insert(
                 0,
                 {
@@ -2103,11 +2308,15 @@ class AgentServer(
         """
         from kiss.agents.sorcar.sorcar_agent import _live_agent_usage
 
-        # Read the same finish time as Task Progress, without triggering
-        # a run. Missing means pending; zero means the answer had no ETA.
+        # Read the same estimate as Task Progress, without triggering a
+        # run: the finish, its range and the instant they count from,
+        # by which the row ages it. Missing means pending; zero means
+        # the answer had no ETA.
         update = self.task_updates.kept(task_id)
         if update is not None and update.finished_at:
-            session["etaAt"] = update.payload()["etaAt"]
+            reply = update.payload()
+            for key in ("etaAt", "etaLowAt", "etaHighAt", "etaAskedAt"):
+                session[key] = reply[key]
         with self._state_lock:
             state = agent_state.get(task_id)
             if state is None:
@@ -2231,6 +2440,7 @@ class AgentServer(
                 own_only=own_only,
                 project_id=project,
                 visible=visible,
+                visible_names=access.visible_chat_names_sql(viewer) if viewer and query else None,
             )
         )
 
@@ -2266,8 +2476,9 @@ class AgentServer(
                 "work_dir": "",
                 "model": "",
                 "is_parallel": False,
-                # A cron-launched task (persistence ``is_cron``): the
-                # CHATS list hides it unless its Cron chip is on.
+                # Chats hides tasks started by the scheduler, an agent
+                # or another program rather than by a user, and their
+                # sub-tasks, unless its Cron chip is on.
                 "is_cron": False,
                 "startTs": _safe_start_ms(entry.get("timestamp", 0)),
                 "endTs": 0,
@@ -2279,6 +2490,11 @@ class AgentServer(
                 # address of that sign-in), "" when nobody was signed in.
                 "user": str(entry.get("user") or ""),
             }
+            if entry.get("archived"):
+                # A match of a search that lies in the archive of the history
+                # (``history_archive``): the row says so, and the command that
+                # opens it brings its chat back (``_bring_back_named``).
+                session["archived"] = True
             extra_obj = _extra_dict(entry.get("extra"))
             if extra_obj:
                 # ``OverflowError`` must be caught alongside the
@@ -2286,14 +2502,14 @@ class AgentServer(
                 # accepts ``Infinity``/huge numbers in hand-edited
                 # ``extra`` payloads and one corrupt row must not
                 # abort the entire history response (S3-13/R7).
-                for key, cast, default in (
+                for key, convert, default in (
                     ("tokens", int, 0),
                     ("cost", float, 0.0),
                     ("steps", int, 0),
                     ("max_budget", float, 0.0),
                 ):
                     try:
-                        session[key] = cast(extra_obj.get(key, default) or default)
+                        session[key] = convert(extra_obj.get(key, default) or default)
                     except (TypeError, ValueError, OverflowError):
                         session[key] = default
                 try:
@@ -2326,18 +2542,37 @@ class AgentServer(
         chat_ids = [str(s["id"]) for s in sessions]
         first_tasks = _chat_first_tasks(chat_ids, visible)
         summaries = _chat_summaries(chat_ids)
+        live_rows = [s for s in sessions if not s.get("archived")]
+        archived_rows = [s for s in sessions if s.get("archived")]
+        modes: dict[str, str] = {}
+        if viewer is not None:
+            access.row_marks(viewer, live_rows)
+            modes = access.chat_modes(viewer, {str(s["id"]) for s in live_rows})
+        if archived_rows:
+            # The same reads, on the archive, for the chats that lie there: what a
+            # row says of its chat and of who may do what with it is in their rows.
+            archived_chats = [str(s["id"]) for s in archived_rows]
+            try:
+                with history_archive.archive_view():
+                    first_tasks.update(_chat_first_tasks(archived_chats, visible))
+                    summaries.update(_chat_summaries(archived_chats))
+                    if viewer is not None:
+                        access.row_marks(viewer, archived_rows)
+                        modes.update(access.chat_modes(viewer, set(archived_chats)))
+            except sqlite3.Error:
+                # Not reached by a test: the archive was read a moment ago, to find these rows.
+                logger.warning("could not read the archived chats of a search", exc_info=True)
+                sessions = live_rows
         # A click on a finished task of a chat that is running opens the
         # chat on its running task; that task's row may not be on this
         # page (a search lists the tasks that match), so each row says
         # it for its chat.
         running_chat_ids = self._get_running_chat_ids()
         if viewer is not None:
-            access.row_marks(viewer, sessions)
             # Somebody shown single tasks of a chat is not shown what is
             # about the chat as a whole: its summary, its latest task,
             # that one of its tasks is running.
-            modes = access.chat_modes(viewer, set(chat_ids))
-            summaries = {c: s for c, s in summaries.items() if modes[c]}
+            summaries = {c: s for c, s in summaries.items() if modes.get(c)}
             running_chat_ids = {c for c in running_chat_ids if modes.get(c)}
         for session in sessions:
             chat_id = str(session["id"])
@@ -2349,8 +2584,17 @@ class AgentServer(
             session["chat_last_finished"] = summary.get("last_finished", 0)
             session["chat_is_favorite"] = summary.get("is_favorite", False)
             session["chat_is_pinned"] = summary.get("is_pinned", False)
-        min_ts, max_ts = (None, None) if remote_only else _history_date_range(visible)
+        # A search lists the matches in the archive too, older than every live task:
+        # the page hides a row dated outside the range it is sent.
+        min_ts, max_ts = (
+            (None, None) if remote_only else _history_date_range(visible, archived=bool(query))
+        )
         if machines or remote_only:
+            # From here the page waits for other machines: a ``ready`` that
+            # holds its replies back for this machine's rows goes on
+            # (``ServerApi.await_own_history``).
+            if self.history_fanout_started is not None:
+                self.history_fanout_started(conn_id)
             page = merged_history(
                 HistoryPage(sessions, min_ts, max_ts),
                 machines,
@@ -2595,11 +2839,11 @@ class AgentServer(
         # re-subscribed viewer.  A publication landing between the
         # ``close_tab`` above and this clock read can stamp a
         # generation at or below the reading; ``reopened_since``
-        # closes that gap by also treating registry PRESENCE as a
-        # reopen (presence after an absent-close is always a later
-        # republication).  A tab that was never published (sub-agent
-        # tabs) has generation 0 and is never present, so those are
-        # still dropped unconditionally.
+        # closes that gap by also treating a registry row that names
+        # a chat as a reopen (such a row after an absent-close is
+        # always a later republication).  A tab that was never
+        # published (sub-agent tabs) has generation 0 and is never
+        # present, so those are still dropped unconditionally.
         self._drop_tab_state(
             tab_id,
             removal_token=removal_token or self.tab_registry.clock(),
@@ -2645,34 +2889,49 @@ class AgentServer(
         source: AgentState | None,
         fallback_publication: int = 0,
         task_id: str | None = None,
+        admissions: int = 0,
     ) -> None:
-        """Commit a replay's backend state iff *publication* still owns the tab.
+        """Commit a replay's view of *tab_id* iff *publication* still owns the tab.
 
-        ``_replay_session`` publishes the reopened tab first and
-        commits the backend state (clearing ``frontend_closed``,
-        binding ``_tab_chat_views`` and the task pin
-        ``_tab_opened_task_ids``) afterwards, outside any single
-        lock.  Two stale-close races live in that window:
+        ``_replay_session`` reads the run to show, publishes the
+        reopened tab, and binds the tab here: its subscriptions,
+        ``frontend_closed``, the chat view ``_tab_chat_views`` and the
+        task pin ``_tab_opened_task_ids``.  The three steps share no
+        lock, and the tab can change hands between them: a close
+        removes the replay's publication (committing anyway left the
+        registry saying "closed" and the backend "open", review
+        finding 1), a newer replay publishes the tab, a run is started
+        in it, a page opens it.
 
-        * a concurrent ``_close_tab`` can REMOVE the replay's own
-          publication before this commit runs — committing anyway
-          leaves the registry saying "closed" while the backend says
-          "open", matching neither serial order (review finding 1);
-        * a token-0 duplicate close whose clock observation predates
-          the viewer attach can run its cleanup tail (which removes
-          the freshly installed printer subscription) between the
-          attach and the publication — the published tab then never
-          receives the running task's fan-out (review finding 2).
-
-        Both close under one ``_state_lock`` section: the commit
-        stands down unless the registry row still exists and nobody
-        republished since *publication* (a newer publication performs
-        its own commit; an absent row means a close owns the final
-        state), and while it does own the row it (re)installs the
-        viewer subscription for a still-live *source* —
-        ``subscribe_tab`` is idempotent, so an undisturbed attach is
-        unaffected.  Lock order: ``STATE_LOCK`` → registry leaf lock /
-        printer locks, the established edges.
+        One rule covers them all.  Until this commit the replay has
+        changed nothing of the tab
+        (:meth:`_attach_viewer_to_running_chat`, *publishing*), and the
+        commit is ONE ``_state_lock`` section that first asks the
+        registry whether the replay's publication still owns the tab:
+        the row exists and *publication* is its generation.  The
+        question is one observation of the registry
+        (:meth:`TabRegistry.owns_row`), as a page's close drops the
+        row without ``_state_lock`` and so inside this section: asked
+        in two steps, for the row and then for a newer publication of
+        it, a removal between them had the commit bind the closed tab,
+        even one a run had published since the replay
+        (gpt-6.3-astra-max round-4 review).  A removal after the
+        observation is the close of the tab as bound here: its cleanup
+        (:meth:`_drop_tab_state`) takes ``_state_lock`` after this
+        section.  When the publication no longer owns the tab, the
+        commit stands down and there is nothing to undo: the tab is as
+        its owner has it (a close left it closed, a newer replay
+        commits for itself, a run started in it binds it in
+        ``_announce_run_locked``).  When it does, the whole viewer
+        binding is made here (audit V5 F1): the tab's
+        subscriptions to anything else are dropped (those of the view
+        it had, of a replay this one supersedes), it is subscribed to
+        the winning *source* and told that run's worktree, and the
+        view and the pin are set.  Neither a live frame nor the
+        worktree reaches a surface before the binding they belong to
+        (A18-2), and no tab is left subscribed to a run of a chat its
+        view does not name.  Lock order: ``STATE_LOCK`` → registry
+        leaf lock / printer locks, the established edges.
 
         A tab the registry could not admit (``publication == 0``: the
         registry is at capacity) has no row, so the row-based checks
@@ -2690,18 +2949,15 @@ class AgentServer(
         after the stamp — a closed tab stays closed, with no chat-view
         or subscription recreation.
 
-        The commit owns the WHOLE viewer binding (audit V5 F1): a
-        replay this publication supersedes may have attached the tab
-        to ITS live task (and pinned ITS task) between this replay's
-        attach and this commit, so the tab keeps exactly one live
-        subscription — the winning *source*'s — and the pin names
-        *task_id*, in the same ``_state_lock`` section as the chat
-        view.  The attach subscribed the tab headless (``staged``,
-        :meth:`_attach_viewer_to_running_chat`): this commit makes it
-        a viewer and announces the source's worktree, so neither a
-        live frame nor the worktree reaches a surface before the
-        binding they belong to (A18-2).  An undisturbed attach has
-        nothing foreign to drop and is unaffected.
+        A run of the chat admitted since the attach
+        (:meth:`_admitted_since_locked`) and still on is the winning
+        source: the tab's subscription to it, which the run's worker
+        installed, is kept, and dropped here it cut the tab off its
+        own run.  The replay's tail then shows that run, or the row of
+        one already over (``_replay_session``).  A *source* its script
+        took off the chat since the attach is not bound either: the
+        tab was subscribed to a run of another chat than its view's,
+        and told that a chat which runs nothing was running.
 
         Args:
             tab_id: The reopened frontend tab.
@@ -2710,34 +2966,42 @@ class AgentServer(
                 ``_registry_update_tab`` returned.  ``0`` means nothing
                 was published (the registry is at capacity); the commit
                 is then qualified by *fallback_publication*.
-            source: The still-running state the tab was attached to as
-                a viewer, or ``None`` when the chat has no live task.
+            source: The still-running state the attach resolved for
+                the tab to view, or ``None`` when the chat has no live
+                task.
             fallback_publication: The rowless publication token stamped
                 before the row publication was attempted, or ``0`` when
                 none could be stamped (the commit then stands down on
                 the capacity path).
             task_id: The task the replay selected (``""``/``None``:
                 the chat's latest), pinned on the tab by this commit.
+            admissions: The runs of *chat_id* admitted when the replay
+                attached (``agent_state.chat_admissions``).
         """
         with self._state_lock:
             if publication > 0:
-                if not self.tab_registry.has_tab(tab_id):
-                    return
-                if self.tab_registry.republished_since(tab_id, publication):
-                    return
+                superseded = not self.tab_registry.owns_row(tab_id, publication)
             else:
                 if fallback_publication <= 0:
                     return
-                if self.tab_registry.generation(tab_id) != fallback_publication:
-                    # A token-0 close retired the stamp, or a newer
-                    # publication (which performs its own commit)
-                    # superseded it: this stale commit owns nothing.
-                    return
-            keep_task_id = source.task_id if source is not None else ""
-            foreign = any(key != keep_task_id for key in self.printer.tasks_for_tab(tab_id))
-            if foreign:
-                self._printer_cleanup_tab(tab_id, keep_task_id)
+                # A token-0 close retired the stamp, or a newer
+                # publication superseded it.
+                superseded = self.tab_registry.generation(tab_id) != fallback_publication
+            if superseded:
+                # This stale commit owns nothing, and the replay has
+                # changed nothing of the tab: it is its owner's.
+                return
+            if self._admitted_since_locked(chat_id, source, admissions):
+                # The tail does the replay again for the chat as it is
+                # (``_past_its_attach_locked``): until then the tab
+                # follows the run it would be attached to now, if any.
+                source = self._chat_run_for_tab_locked(chat_id, tab_id)
+            self._printer_cleanup_tab(tab_id, source.task_id if source is not None else "")
             if source is not None and source.running():
+                # What the run's watchers are sent by name is the tab's
+                # from this subscription on: it catches up the model
+                # picked before it, and one picked after it is sent
+                # once.
                 self.printer.subscribe_tab(source.task_id, tab_id)
                 locked_call(
                     self.printer.delivery_lock, self._emit_running_worktree, source, tab_id,
@@ -2937,6 +3201,7 @@ class AgentServer(
         chat_id: str,
         task_id: str | None,
         source: AgentState | None,
+        admissions: int,
         *,
         title: str | None = None,
     ) -> None:
@@ -2957,10 +3222,17 @@ class AgentServer(
             task_id: The task to record on the registry row (falsy
                 values publish an empty task id).
             source: The live state the viewer should subscribe to, if any.
+            admissions: The runs of *chat_id* admitted when the replay
+                attached (``agent_state.chat_admissions``).
             title: New row title, or ``None`` to keep the current one.
         """
         with self._state_lock:
             fallback = self.tab_registry.stamp_unregistered(tab_id)
+            if self._admitted_since_locked(chat_id, source, admissions):
+                # The tab shows that run, or its row once it is over,
+                # by now, and a run titles its tab (``_cmd_run``):
+                # *title* is the task before it.
+                title = None
         publication = self._registry_update_tab(
             tab_id,
             chat_id=chat_id,
@@ -2975,6 +3247,7 @@ class AgentServer(
             source,
             fallback_publication=fallback,
             task_id=task_id,
+            admissions=admissions,
         )
 
     def _drop_tab_state(
@@ -2997,9 +3270,12 @@ class AgentServer(
         again.  Retiring the backend state then would produce a
         registry/state combination matching neither serial order
         (gpt-5.6-sol review 3, missed wiring 1) — so the drop stands
-        down when :meth:`TabRegistry.republished_since` reports a
-        newer publication.  A token-0 duplicate close (the registry
-        did not list the tab) passes the clock OBSERVATION drawn by
+        down when :meth:`TabRegistry.reopened_since` reports that a
+        newer publication bound the tab again.  A page's ``openTab``
+        is none: its row names no chat, and the tab it lists starts
+        from that row, with nothing of the closed one.  A token-0
+        duplicate close (the registry did not list the tab) passes
+        the clock OBSERVATION drawn by
         :meth:`TabRegistry.clock` right after :meth:`TabRegistry.close_tab`
         instead, so a reopen republishing the tab after the close
         observed it absent makes this drop stand down exactly like a
@@ -3063,17 +3339,18 @@ class AgentServer(
             when the drop stood down, the tab is busy, or it was a
             sub-agent viewer's tab (torn down here).
         """
-        if removal_token is not None and self.tab_registry.reopened_since(
-            tab_id,
-            removal_token,
-        ):
-            # A later publication reopened the tab between the
-            # registry removal and this cleanup (a newer generation,
-            # or — for a token-0 duplicate close — a registry row
-            # published after the close found the tab absent); it owns
-            # the state now (its own rebind runs under this same lock).
-            return False, None
         state = agent_state.find_by_tab(tab_id)
+        if removal_token is not None and self.tab_registry.reopened_since(
+            tab_id, removal_token, _run_since_removal(state, removal_token),
+        ):
+            # A later publication bound the tab again between the
+            # registry removal and this cleanup (a row that names a
+            # chat, or a newer rowless stamp); it owns the state now
+            # (its own rebind runs under this same lock).  A row that
+            # names no chat owns nothing: a page opened the tab again,
+            # and this cleanup drops what the closed one had.  Not what
+            # a run admitted in the tab opened again has, though.
+            return False, None
         if run_token and state is not None and state.client_run_token != run_token:
             # Admitted since the close checked its run, not published
             # yet: the tab is this run's, as when it is published.
@@ -3131,6 +3408,7 @@ class AgentServer(
             # worktree so shutdown's ``_await_active_merges``
             # waits for it (see ``_handle_worktree_action``).
             state.merge_thread = threading.current_thread()
+            state.merge_server = (state.merge_thread, self._admission)
         elif "__sub_" in tab_id:
             # A sub-agent viewer's tab: nothing to retire outside the
             # lock, and a resume of it publishes nothing the unlocked
@@ -3157,11 +3435,12 @@ class AgentServer(
         reopen after the claim — an unqualified teardown would then
         unregister the reopened state and delete its fresh stamp and
         chat view (gpt-5.6-sol round-4 review, finding 1).  The claim
-        therefore stands down when the tab has a registry row (only a
-        later republication can have created one), retires any
-        pre-claim rowless replay stamp and draws a clock observation
-        in ONE registry-locked step
-        (:meth:`TabRegistry.retire_unregistered_and_observe`), and
+        therefore retires any pre-claim rowless replay stamp and draws
+        a clock observation in ONE registry-locked step
+        (:meth:`TabRegistry.retire_unregistered_and_observe`), stands
+        down when the tab was bound again (only a later republication
+        can have given it a row that names a chat;
+        :meth:`TabRegistry.reopened_since`), and
         hands the observation to the teardown as its removal token: a
         replay stamped before the claim stands down at its own commit
         (the stamp is gone), while one stamped after it makes the
@@ -3191,15 +3470,18 @@ class AgentServer(
             return None
         if state.busy():
             return None
-        if self.tab_registry.has_tab(tab_id):
-            # A row exists only through a publication AFTER the
+        token = self.tab_registry.retire_unregistered_and_observe(tab_id)
+        if self.tab_registry.reopened_since(tab_id, token):
+            # A row names a chat only through a publication AFTER the
             # close that set ``frontend_closed`` (the close removed
             # the row): the reopen owns the tab, and its commit
-            # clears the flag under this same lock.
+            # clears the flag under this same lock.  A row that names
+            # none owns nothing: a page opened the tab again.
             return None
         state.is_merging = True
         state.merge_thread = threading.current_thread()
-        return state, self.tab_registry.retire_unregistered_and_observe(tab_id)
+        state.merge_server = (state.merge_thread, self._admission)
+        return state, token
 
     def _teardown_tab_resources(
         self,
@@ -3334,10 +3616,13 @@ class AgentServer(
             if not self.tab_registry.finalize_removal(
                 tab_id,
                 removal_token,
+                _run_since_removal(agent_state.find_by_tab(tab_id), removal_token),
             ):
                 # Reopened since the claim (e.g. while the worktree
                 # was being retired): the new publication owns this
                 # state — and any fresh rowless stamp — from here on.
+                # So does a run admitted since in the tab a page opened
+                # again: the view is that run's by now.
                 return
         else:
             # Direct callers with no registry ordering keep the
@@ -3640,6 +3925,7 @@ class AgentServer(
         lazy: bool = False,
         marker: dict[str, Any] | None = None,
         compact: bool = False,
+        refresh: bool = False,
     ) -> None:
         """Replay recorded chat events for a previous chat session.
 
@@ -3732,6 +4018,14 @@ class AgentServer(
                 recovering client takes what its tab is sent meanwhile
                 for its run's only then: once its run is over, the
                 tab's events are those of a run started in it since.
+            refresh: The tab shows this chat view already: the replay
+                refreshes it as a connection-scoped one does, sent to
+                the connections *conn_id* names (every one for
+                ``""``), and publishes nothing.  A replay done again
+                because a run of the chat was admitted after its
+                attach (:meth:`_admitted_since_locked`) is one: its
+                first pass published the view, and published again it
+                reopened a tab closed since.
         """
         if not tab_id:
             logger.debug("_replay_session called without tab_id; ignoring")
@@ -3845,7 +4139,8 @@ class AgentServer(
         # The view is checked, mirrored, pinned and attached in ONE lock
         # section (as ``_defer_replay`` does): a rebind landing between
         # the check and the attach would leave the tab subscribed to
-        # the stale chat's run, with no commit to drop it.
+        # the stale chat's run, with no commit to drop it.  A publishing
+        # replay subscribes nothing here: its commit does.
         with self._state_lock:
             if no_row:
                 # A sub-agent view tab is not a viewer of the (parent)
@@ -3853,7 +4148,8 @@ class AgentServer(
                 # provides.
                 state = agent_state.find_by_tab(tab_id)
                 publish_tab = publish_tab and not (state is not None and state.is_subagent)
-            refresh = publish_tab and bool(conn_id) and not replay_id
+            refresh = publish_tab and (refresh or (bool(conn_id) and not replay_id))
+            admissions = agent_state.chat_admissions.get(chat_id, 0)
             publish_tab = publish_tab and not refresh
             shown = self._shown_view_locked(tab_id) if refresh else requested
             if refresh and not shown[0]:
@@ -3908,7 +4204,7 @@ class AgentServer(
                     replace_subscriptions=True,
                     live=live,
                     recovery=recovery,
-                    staged=publish_tab,
+                    publishing=publish_tab,
                 )
         if marker is not None:
             marker["attached"] = rebound_state is not None
@@ -3920,6 +4216,7 @@ class AgentServer(
             self._replay_session(
                 shown[0], tab_id, task_id=shown[1] or None, conn_id=conn_id,
                 replay_id=replay_id, lazy=lazy, marker=marker, compact=compact,
+                refresh=refresh,
             )
             return
         _race_delay()  # test hook: widens the attach-to-commit window
@@ -3931,7 +4228,9 @@ class AgentServer(
             # which a late charge or the end of a block since that
             # reading would be missing from.
             no_row = True
-            result = {"task": "", "task_id": None, "chat_id": chat_id, "extra": "", "events": []}
+            result = {
+                "task": "", "task_id": None, "chat_id": chat_id, "extra": "", "events": [],
+            }
             extra_raw = {}
         elif (
             not no_row
@@ -3983,7 +4282,9 @@ class AgentServer(
             # end up published yet marked closed.  The commit is
             # qualified by THIS publication's generation (see
             # ``_commit_replay_publication``): a close that removed
-            # the publication, or a newer publication, owns the tab.
+            # the publication, or a newer publication, owns the tab,
+            # which this replay has not touched: a replay that fails
+            # here leaves nothing behind either.
             # Published before the status and transcript broadcasts
             # below, so a mirroring client never receives events for
             # a tab it has not yet seen in ``tabs_state``.
@@ -3992,6 +4293,7 @@ class AgentServer(
                 chat_id,
                 task_id,
                 rebound_state,
+                admissions,
                 title=None if no_row else str(result.get("task", "") or ""),
             )
         elif subagent_info is None and not recovery and not refresh:
@@ -4018,9 +4320,31 @@ class AgentServer(
             # known, see ``statusKnown`` in main.js).  The tab's owner
             # decides under the lock, so a run the tab owns (one started
             # since the attach, or one of another chat) keeps its spinner.
-            self._broadcast_replay_status(
-                tab_id, replay_scope, chat_id=bound_chat, task_id=bound_task,
-            )
+            # A run another tab started in the chat since the attach,
+            # still on or over, is not the owner's to speak for: the
+            # tab follows it or shows its row, and is replayed that
+            # (:meth:`_admitted_since_locked`).
+            # A chat view whose latest task was looked up above (no run
+            # was named in its place) has no transcript, and is told so.
+            with self._state_lock:
+                run = self._chat_run_for_tab_locked(bound_chat, tab_id) if bound_chat else None
+                again = (
+                    bool(bound_chat)
+                    and self._tab_bound_to(tab_id, bound_chat, bound_task)
+                    and self._admitted_since_locked(bound_chat, None, admissions)
+                    and (run is None or run.tab_id != tab_id)
+                )
+                if not again:
+                    self._broadcast_replay_status(
+                        tab_id, replay_scope, chat_id=bound_chat, task_id=bound_task,
+                        no_transcript=bool(bound_chat) and live is None,
+                    )
+            if again:
+                self._replay_session(
+                    chat_id, tab_id, task_id, conn_id, replay_id, recovery, lazy, marker, compact,
+                    refresh=True,
+                )
+                return
             self._emit_pending_ask(tab_id)
             return
 
@@ -4055,6 +4379,7 @@ class AgentServer(
         elif subagent_info is None:
             self._broadcast_replay_status(
                 tab_id, replay_scope, chat_id=bound_chat, task_id=bound_task, recovery=recovery,
+                admissions=admissions,
             )
         # A recovering run's rows, oldest block first: the newest is the
         # last one the client folds, and the run's result and identity
@@ -4115,6 +4440,26 @@ class AgentServer(
             if (bound_chat or bound_task) and not locked_call(
                 self._state_lock, self._tab_bound_to, tab_id, bound_chat, bound_task,
             ):
+                return
+            if bound_chat and locked_call(
+                self._state_lock, self._past_its_attach_locked, bound_chat, rebound_state,
+                admissions, "" if no_row and recording is None else attached_task_id,
+            ):
+                # A run of the chat was admitted since the attach, or
+                # the run attached to started its next task, and its
+                # frames are ahead of this reservation (its row too
+                # once it is over): the transcript read for the task
+                # before it would replace them.  The tab is replayed
+                # the chat as it is now, as by a replay asked for now,
+                # without a second publication.  (A run admitted, or a
+                # task started, from here on sends its frames behind
+                # the reservation, where they replace this transcript
+                # or run on under it.)
+                snapshot.close()
+                self._replay_session(
+                    chat_id, tab_id, task_id, conn_id, replay_id, recovery, lazy, marker, compact,
+                    refresh=True,
+                )
                 return
             # Read behind the send reservation above, so that the frame
             # lists what waits where it is sent.  (Read before it, the
@@ -4516,7 +4861,6 @@ class AgentServer(
             self.printer.broadcast(
                 self._subagent_announcement(
                     result,
-                    None,
                     _coerce_id(subagent_info.get("parent_task_id")) or "",
                     tab_id,
                     replay_scope,
@@ -4732,20 +5076,20 @@ class AgentServer(
     def _subagent_announcement(
         self,
         row: dict[str, Any],
-        idx: int | None,
         parent_task_id: str,
         sub_tab_id: str,
         scope: dict[str, Any],
     ) -> dict[str, Any]:
         """Build the ``openSubagentTab`` event announcing a running sub-agent.
 
+        The same for a tab the walk below its parent announces and for
+        one a client asked for by name: a page titles the tab from
+        every announcement of it.
+
         Args:
             row: The sub-agent's row from
                 :func:`_load_subagent_rows_by_parent_task_id` (or the
                 one :meth:`_replay_session` loaded by task id).
-            idx: The row's position among its parent's children
-                (numbers the tab title), or ``None`` when the client
-                asked for this one tab by name and keeps its title.
             parent_task_id: ``task_history.id`` of the parent task.
             sub_tab_id: The deterministic sub-agent tab id.
             scope: ``{"connId": ...}`` to address one connection, else
@@ -4770,7 +5114,6 @@ class AgentServer(
             # by this which of its sub-agent tabs that replay names
             # (``askUnconfirmedSubagents`` in main.js).
             "parent_task_id": parent_task_id,
-            **({} if idx is None else {"taskIndex": idx}),
             "isSubagentTab": True,
             **scope,
         }
@@ -4846,8 +5189,7 @@ class AgentServer(
         if replay_id:
             scope["replayId"] = replay_id
         ancestors = ancestors | {parent_task_id}
-        sub_rows = _load_subagent_rows_by_parent_task_id(parent_task_id)
-        for idx, row in enumerate(sub_rows):
+        for row in _load_subagent_rows_by_parent_task_id(parent_task_id):
             sub_task_id = str(row["task_id"])
             if sub_task_id in ancestors:
                 continue
@@ -4877,7 +5219,6 @@ class AgentServer(
                     self.printer.broadcast(
                         self._subagent_announcement(
                             row,
-                            idx,
                             parent_task_id,
                             sub_tab_id,
                             scope,
@@ -4970,7 +5311,7 @@ class AgentServer(
         replace_subscriptions: bool = False,
         live: AgentState | None = None,
         recovery: bool = False,
-        staged: bool = False,
+        publishing: bool = False,
     ) -> tuple[AgentState | None, str, list[dict[str, Any]] | None]:
         """Subscribe *new_tab_id* to a still-running agent state
         so its live agent's events ALSO flow to the newly opened tab —
@@ -5038,12 +5379,13 @@ class AgentServer(
                 of the old key would miss the run.
             recovery: A ``daemon_client`` run re-attaching after a
                 dropped connection, not a user asking for the tab: the
-                subscription is kept headless (its copies reach that
-                client only, see :meth:`JsonPrinter.cleanup_tab`) when
-                *new_tab_id* is the run's own tab and it is closed on
-                every surface (``frontend_closed``), as the close left
-                it.  Decided in the same hold as the subscription, the
-                hold a close marks the tab closed under
+                subscription is kept headless (its copies go to local
+                clients only, see :meth:`JsonPrinter.cleanup_tab`) when
+                *new_tab_id* is the run's own tab and it shows on no
+                surface (:meth:`_launching_tab_headless`), as the row
+                allocation or a close left it.  Decided in the same
+                hold as the subscription, the hold a close marks the
+                tab closed under
                 (:meth:`_drop_tab_state_locked`) and a reopen commits
                 its publication under
                 (:meth:`_commit_replay_publication`): the recovery
@@ -5056,25 +5398,29 @@ class AgentServer(
                 tab's subscriptions alone: they are those of a run
                 started in the tab since, which *replace_subscriptions*
                 would cut off from every surface.
-            staged: The caller publishes and commits a new view of
-                *new_tab_id* after this attach (``_replay_session``):
-                the subscription is headless until the commit makes
-                the tab a viewer under the lock that binds it
-                (:meth:`_commit_replay_publication`), and the commit
-                announces the source's worktree.  Subscribed as a
-                viewer here, a token the source streamed before the
-                commit reached every surface stamped with a tab still
-                showing the previous chat (A18-2).
+            publishing: The caller publishes *new_tab_id* and commits a
+                new view of it after this call (``_replay_session``):
+                the run to show is resolved and its recording taken,
+                and nothing of the tab is changed.  The commit drops
+                the tab's other subscriptions and subscribes it, under
+                the lock that binds the view
+                (:meth:`_commit_replay_publication`), or stands down
+                for whoever took the tab since.  Subscribed here, the
+                tab was sent the run while it showed the previous chat
+                (A18-2), and stayed subscribed to it when the commit
+                did not come.
 
         Returns:
             ``(source, source_task_id, recording)``: the live source
-            state *new_tab_id* is now subscribed to (``None`` when no
-            matching live agent exists), the task id it was subscribed
+            state *new_tab_id* is now subscribed to, or with
+            *publishing* is to view (``None`` when no
+            matching live agent exists), the task id it was resolved
             under (``""`` when none; unlike ``source.task_id`` it does
             not change when a sequential run re-keys the state to its
-            next subtask), and that task's recording list as returned
-            by :meth:`JsonPrinter.subscribe_tab` in the same lock hold
-            (``None`` when there is none).  Callers that broadcast an
+            next subtask), and that task's recording list as read
+            in the same lock hold (:meth:`JsonPrinter.subscribe_tab`,
+            :meth:`JsonPrinter.recording_of`;
+            ``None`` when there is none).  Callers that broadcast an
             optimistic ``status running=true`` for the attach re-check
             THIS state object's liveness afterwards
             (:meth:`_broadcast_viewer_running`) — the object survives
@@ -5115,34 +5461,18 @@ class AgentServer(
                 ):
                     source = candidate
             if source is None and chat_id and not is_subagent and not recovery:
-                # The tab's own run first: two tasks of one chat can
-                # run at once (the chat opened in two tabs, a run
-                # started in each), and a tab attached to its
-                # sibling's run instead of its own was reported
-                # neither running nor idle on a reconnect, since the
-                # optimistic status of a source the tab does not own
-                # is suppressed (``_viewer_owns_other_busy_run``).
-                own = agent_state.find_by_tab(new_tab_id)
-                if (
-                    own is not None
-                    and own.chat_id == chat_id
-                    and not own.is_subagent
-                    and own.running()
-                ):
-                    source = own
-                else:
-                    for t in agent_state.agent_states.values():
-                        if t.chat_id != chat_id or t.is_subagent:
-                            continue
-                        if t.running() and self._may_follow(new_tab_id, t):
-                            source = t
-                            break
+                source = self._chat_run_for_tab_locked(chat_id, new_tab_id)
             source_task_id = source.task_id if source is not None else ""
-            headless = staged or (
+            if publishing:
+                # Read only: the caller's commit binds the tab.
+                if source is not None:
+                    recording = self.printer.recording_of(source_task_id)
+                return source, source_task_id, recording
+            headless = (
                 recovery
                 and source is not None
                 and source.tab_id == new_tab_id
-                and source.frontend_closed
+                and self._launching_tab_headless(new_tab_id, source)
             )
             if replace_subscriptions and not (recovery and source is None):
                 self._printer_cleanup_tab(new_tab_id, source_task_id, headless=headless)
@@ -5152,14 +5482,101 @@ class AgentServer(
                     new_tab_id,
                     headless=headless,
                 )
-                if not staged:
-                    locked_call(
-                        self.printer.delivery_lock,
-                        self._emit_running_worktree,
-                        source,
-                        new_tab_id,
-                    )
+                locked_call(
+                    self.printer.delivery_lock,
+                    self._emit_running_worktree,
+                    source,
+                    new_tab_id,
+                )
         return source, source_task_id, recording
+
+    def _chat_run_for_tab_locked(self, chat_id: str, tab_id: str) -> AgentState | None:
+        """Under ``_state_lock``: the run of *chat_id* a viewer *tab_id* follows, if one is on.
+
+        The tab's own run first: two tasks of one chat can run at once
+        (the chat opened in two tabs, a run started in each), and a tab
+        attached to its sibling's run instead of its own was reported
+        neither running nor idle on a reconnect, since the optimistic
+        status of a source the tab does not own is suppressed
+        (:meth:`_viewer_owns_other_busy_run`).  Else a run of the chat
+        the tab's user may read (:meth:`_may_follow`).  Never a
+        sub-agent's, whose stream is its own tab's.
+        """
+        own = agent_state.find_by_tab(tab_id)
+        if own is not None and own.chat_id == chat_id and not own.is_subagent and own.running():
+            return own
+        for state in agent_state.agent_states.values():
+            if (
+                state.chat_id == chat_id
+                and not state.is_subagent
+                and state.running()
+                and self._may_follow(tab_id, state)
+            ):
+                return state
+        return None
+
+    @staticmethod
+    def _admitted_since_locked(chat_id: str, source: AgentState | None, admissions: int) -> bool:
+        """Under ``_state_lock``: whether the runs of *chat_id* changed since a replay attached.
+
+        A replay reads the chat's run in one lock section
+        (:meth:`_attach_viewer_to_running_chat`), where it also reads
+        *admissions* (``agent_state.chat_admissions``), and acts on what
+        it found there afterwards: its publication, its commit, its
+        status and its transcript.  A run of the chat admitted in
+        between is the one the tab follows, as the attach of a replay
+        asked for now would find, or once it is over the chat's latest
+        row: what the replay holds is the chat as it was before that
+        run.  The count tells such a run also once it is over, which
+        its state no longer does (``running()`` is false, and the state
+        is unregistered when its tab starts another run).  It also
+        counts a run its script took off the chat
+        (``_put_run_on_chat_locked``): the run the replay read is then
+        another chat's.  ``False`` while *source* runs on the chat: the
+        tab follows it.
+
+        Args:
+            chat_id: The chat the replay bound the tab to.
+            source: The live run the replay attached the tab to, if any.
+            admissions: The runs of *chat_id* admitted at the attach.
+
+        Returns:
+            True when the replay must be done again to show the chat as it is.
+        """
+        if source is not None and source.running() and source.chat_id == chat_id:
+            return False
+        return agent_state.chat_admissions.get(chat_id, 0) != admissions
+
+    def _past_its_attach_locked(
+        self, chat_id: str, source: AgentState | None, admissions: int, attached_key: str,
+    ) -> bool:
+        """Under ``_state_lock``: whether *chat_id* is past the task a replay's transcript is of.
+
+        The transcript is that of the task the replay found at its
+        attach: its row, and the recording under *attached_key*.  The
+        chat is past it once its runs changed (a run admitted since, the
+        run attached to taken off the chat by its script:
+        :meth:`_admitted_since_locked`), and once the run attached to
+        has another key: its next ``<task>`` block has a row and a
+        recording of its own, so what that block said before the tab
+        was subscribed to it, or ahead of the transcript's place, is in
+        no transcript of the attach's task (the tab showed the block
+        without its beginning).
+
+        Args:
+            chat_id: The chat the replay bound the tab to.
+            source: The live run the replay attached the tab to, if any.
+            admissions: The runs of *chat_id* admitted at the attach.
+            attached_key: The key *source* had at the attach; ``""``
+                for a transcript read under the key the run has at its
+                place (:meth:`_enter_run_snapshot`).
+
+        Returns:
+            True when the replay must be done again to show the chat as it is.
+        """
+        if source is not None and attached_key and source.task_id != attached_key:
+            return True
+        return self._admitted_since_locked(chat_id, source, admissions)
 
     def _emit_running_worktree(self, source: AgentState, tab_id: str) -> None:
         """Under ``delivery_lock``: tell *tab_id* the worktree *source*'s task works in.
@@ -5289,6 +5706,8 @@ class AgentServer(
         chat_id: str = "",
         task_id: str = "",
         recovery: bool = False,
+        admissions: int | None = None,
+        no_transcript: bool = False,
     ) -> None:
         """Settle *tab_id*'s running flag when its replay attached to nothing live.
 
@@ -5340,9 +5759,31 @@ class AgentServer(
                 another client started in the tab since is not the
                 recovering client's, which took ``running:true`` for
                 its own run and waited for the other's end.
+            admissions: The runs of *chat_id* admitted when the replay
+                attached (``agent_state.chat_admissions``; ``None``:
+                not checked).  A run admitted since has the tab
+                replayed again (:meth:`_admitted_since_locked`), and
+                nothing is sent here: told idle, the page took the
+                frame for that run's end.
+            no_transcript: The replay read the tab's chat and found no
+                task to show (:meth:`_replay_session`, nothing to
+                replay): an idle status says so with
+                ``latestTaskId: ""``, as the ``replay_deferred`` offer
+                of such a chat does (:meth:`_defer_replay`).  The page
+                keeps a restored chat blank until it knows whether the
+                chat has a task, and shows its welcome block at that
+                word (``showTasklessChat`` in main.js) instead of
+                waiting for a transcript.  Not said of a tab whose
+                owner runs.
         """
         with self._state_lock:
             if (chat_id or task_id) and not self._tab_bound_to(tab_id, chat_id, task_id):
+                return
+            if (
+                admissions is not None
+                and chat_id
+                and self._admitted_since_locked(chat_id, None, admissions)
+            ):
                 return
             owner = None if recovery else agent_state.find_by_tab(tab_id)
             status: dict[str, Any] = {
@@ -5355,6 +5796,8 @@ class AgentServer(
                 status["running"] = True
                 status["startTs"] = owner.run_start_ms
                 status["attached"] = True
+            elif no_transcript:
+                status["latestTaskId"] = ""
             self.printer.broadcast(status)
 
     def _finalize_viewer_attach(

@@ -26,6 +26,7 @@ import re
 import sys
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import partial
 from itertools import islice
@@ -290,10 +291,21 @@ def _space_label(space: dict[str, Any]) -> str:
     return str(space.get("displayName") or "group chat")
 
 
-def _member_names(spaces: Any, space: str) -> set[str]:
-    """Return the resource names (``users/...``) of the members of the space named *space*."""
+def _listed_spaces(spaces: Any) -> list[dict[str, Any]]:
+    """Read the signed-in identity's spaces, following Chat's next-page tokens."""
+    return list(_listed(spaces, spaces.list(pageSize=1000), "spaces"))
+
+
+def _user_label(user: dict[str, Any]) -> str:
+    """Return the user's display name, or resource name when the profile is not visible."""
+    return str(user.get("displayName") or user.get("name", ""))
+
+
+def _member_names(spaces: Any, space: str) -> dict[str, str]:
+    """Map each member's resource name (``users/...``) to the name shown in a chat."""
     memberships = spaces.members().list(parent=space).execute().get("memberships", [])
-    return {membership.get("member", {}).get("name", "") for membership in memberships}
+    users = (membership.get("member", {}) for membership in memberships)
+    return {user["name"]: _user_label(user) for user in users if user.get("name")}
 
 
 def _own_user(spaces: Any, listed: list[dict[str, Any]]) -> str:
@@ -315,8 +327,19 @@ def _own_user(spaces: Any, listed: list[dict[str, Any]]) -> str:
     direct = [space["name"] for space in listed if space.get("spaceType") == "DIRECT_MESSAGE"]
     if len(direct) < 2:
         return ""
-    shared = _member_names(spaces, direct[0]) & _member_names(spaces, direct[1])
+    shared = _member_names(spaces, direct[0]).keys() & _member_names(spaces, direct[1]).keys()
     return shared.pop() if len(shared) == 1 else ""
+
+
+def _chat_message(msg: dict[str, Any], mine: bool) -> dict[str, Any]:
+    """Return a listed or newly created message in the Meetings chat format."""
+    return {
+        "id": msg.get("name", ""),
+        "time": _epoch(msg.get("createTime", "")),
+        "sender": _user_label(msg.get("sender", {})),
+        "text": _text(msg),
+        "mine": mine,
+    }
 
 
 class GoogleChatChannelBackend(ToolMethodBackend):
@@ -349,6 +372,9 @@ class GoogleChatChannelBackend(ToolMethodBackend):
             RuntimeError: When no space on the pages searched has the
                 name and Chat lists more: the space was not looked at,
                 which is not the same as there being none.
+            googleapiclient.errors.HttpError: When Chat refuses the
+                listing; a failed listing is a failed tick, not a missing
+                space.
         """
         if not self._service:  # pragma: no branch
             return None
@@ -356,14 +382,11 @@ class GoogleChatChannelBackend(ToolMethodBackend):
             return name
         spaces = self._service.spaces()
         more = False
-        try:
-            pages = _pages(spaces, spaces.list(pageSize=100), "spaces")
-            for page, more in islice(pages, _MAX_LIST_PAGES):
-                for space in page:
-                    if space.get("displayName") == name:
-                        return str(space["name"])
-        except Exception:
-            return None
+        pages = _pages(spaces, spaces.list(pageSize=100), "spaces")
+        for page, more in islice(pages, _MAX_LIST_PAGES):
+            for space in page:
+                if space.get("displayName") == name:
+                    return str(space["name"])
         if more:
             raise RuntimeError(
                 f"Google Chat lists more spaces than the {_MAX_LIST_PAGES} pages searched, "
@@ -507,7 +530,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
         if self._service is None:
             raise RuntimeError("Google Chat is not connected")
         spaces = self._service.spaces()
-        listed = list(_listed(spaces, spaces.list(pageSize=1000), "spaces"))
+        listed = _listed_spaces(spaces)
         me = _own_user(spaces, listed)
         active = [
             space
@@ -532,7 +555,7 @@ class GoogleChatChannelBackend(ToolMethodBackend):
                 messages.append(
                     {
                         "time": _epoch(msg.get("createTime", "")),
-                        "sender": sender.get("displayName") or sender.get("name", ""),
+                        "sender": _user_label(sender),
                         "where": where,
                         "text": _text(msg),
                         "mine": me != "" and sender.get("name") == me,
@@ -540,6 +563,86 @@ class GoogleChatChannelBackend(ToolMethodBackend):
                 )
         messages.sort(key=itemgetter("time"), reverse=True)
         return messages[:limit]
+
+    @contextmanager
+    def _chat_spaces(self, conversation: str | None = None) -> Iterator[Any]:
+        """Use the signed-in service and show the reason for a refusal, not the request URL."""
+        from googleapiclient.errors import HttpError
+
+        if conversation is not None and not _SPACE_NAME.fullmatch(conversation):
+            raise ValueError("Invalid Google Chat space name")
+        if self._service is None:
+            self.connect()
+        if self._service is None:
+            raise RuntimeError("Google Chat is not connected")
+        try:
+            yield self._service.spaces()
+        except HttpError as error:
+            raise RuntimeError(f"Google Chat: {error.reason}") from error
+
+    def chat_conversations(self, limit: int) -> list[dict[str, Any]]:
+        """List up to *limit* of the user's spaces, most recently active first.
+
+        Unnamed direct and group chats show their participants. Only
+        spaces in the result need a membership lookup. The space's
+        resource name is its conversation ID for reads and sends.
+
+        Raises:
+            RuntimeError: Google Chat is not connected or refused a read.
+        """
+        kinds = {"DIRECT_MESSAGE": "direct", "GROUP_CHAT": "group"}
+        with self._chat_spaces() as spaces:
+            listed = _listed_spaces(spaces)
+            listed.sort(key=_last_active, reverse=True)
+            conversations = []
+            for space in listed[:limit]:
+                name = space.get("displayName")
+                if not name:
+                    members = _member_names(spaces, space["name"])
+                    name = ", ".join(members.values()) or space["name"]
+                conversations.append({
+                    "id": space["name"],
+                    "name": name,
+                    "kind": kinds.get(space.get("spaceType", ""), "channel"),
+                    "where": "",
+                    "time": _last_active(space),
+                })
+            return conversations
+
+    def chat_messages(self, conversation: str, limit: int) -> list[dict[str, Any]]:
+        """Read the newest *limit* texts of *conversation*, oldest first, without marking read.
+
+        The conversation is a space resource name. As in :meth:`recent_messages`,
+        ``mine`` is false when the caller cannot be identified from two direct chats.
+
+        Raises:
+            ValueError: The conversation is not a space resource name.
+            RuntimeError: Google Chat is not connected or refused a read.
+        """
+        with self._chat_spaces(conversation) as spaces:
+            me = _own_user(spaces, _listed_spaces(spaces))
+            history = spaces.messages()
+            request = history.list(parent=conversation, pageSize=limit, orderBy="createTime desc")
+            messages = []
+            for msg in islice(filter(_text, _listed(history, request, "messages")), limit):
+                mine = me != "" and msg.get("sender", {}).get("name") == me
+                messages.append(_chat_message(msg, mine))
+            messages.reverse()
+            return messages
+
+    def chat_send(self, conversation: str, text: str) -> dict[str, Any] | None:
+        """Post *text* once to the space named *conversation* as the signed-in identity.
+
+        Return the created message as in :meth:`chat_messages`, marked as
+        the user's own, or ``None`` if Chat returned no message.
+
+        Raises:
+            ValueError: The conversation is not a space resource name.
+            RuntimeError: Google Chat is not connected or refused the write.
+        """
+        with self._chat_spaces(conversation):
+            created = self._create(conversation, text, "")
+            return _chat_message(created, mine=True) if created else None
 
     def list_spaces(self, page_size: int = 20, page_token: str = "") -> str:
         """List Google Chat spaces (rooms and DMs).

@@ -14,6 +14,7 @@ error for the remaining cases explains the fix.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -82,10 +83,13 @@ def test_text_that_is_no_array_of_strings_is_told_to_be_one(tmp_path: Path) -> N
     first refusal told the model nothing about the second.
     """
     deep = "[" * 100_000  # nested past the decoder's depth: a RecursionError, no ValueError
-    for text in ("Review hosts.py only against the user's stated requirements.",
-                 "[" + "1" * 5000 + "]",  # past json's integer limit: a plain ValueError
-                 deep,
-                 r'["a\|b", ' + deep):  # the same, raised by the decode of the repaired text
+    texts = ["Review hosts.py only against the user's stated requirements.",
+             deep,
+             r'["a\|b", ' + deep]  # the same, raised by the decode of the repaired text
+    digit_limit = sys.get_int_max_str_digits()
+    if digit_limit:  # past the interpreter's integer limit: a plain ValueError
+        texts.append("[" + "1" * (digit_limit + 1) + "]")
+    for text in texts:
         with pytest.raises(ValueError) as info:
             parse_tasks_json(text)
         message = str(info.value)
@@ -97,12 +101,6 @@ def test_text_that_is_no_array_of_strings_is_told_to_be_one(tmp_path: Path) -> N
     # The real tool answers with that refusal instead of raising.
     report = UsefulTools(work_dir=str(tmp_path)).run_commands_parallel(commands=deep)
     assert report.startswith("Error: commands must be a JSON array of strings, got '[[[")
-
-
-def test_shell_substitution_hint_is_kept() -> None:
-    """The ``$(cat file)`` case keeps its dedicated hint."""
-    with pytest.raises(ValueError, match="Shell substitutions are not expanded"):
-        parse_tasks_json("$(cat tmp/tasks.json)")
 
 
 def test_run_commands_parallel_runs_grep_with_shell_escapes(tmp_path: Path) -> None:

@@ -34,11 +34,12 @@ import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import partial
 from io import BufferedReader
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import _REPO_SCOPED_GIT_ENV, _for_whoever
-from kiss.core import tool_interrupt
+from kiss.core import guest, tool_interrupt
 from kiss.core.processes import child_environ, start_process_group, terminate_process_group
 
 CHECKPOINT_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
@@ -114,7 +115,10 @@ def _git(
     group at once, not after :data:`GIT_TIMEOUT_SECONDS`, and so does an
     exception injected into the wait.  A Stop pressed before the command
     starts keeps it from starting: a snapshot or restore made of fast
-    commands ends at its next one.
+    commands ends at its next one.  The files are made beside the
+    private *index* when there is one: on Windows a temporary file has
+    a name, and with the temp dir in the working tree a snapshot's
+    ``git add`` recorded these, so no rollback to it was confirmed.
 
     Args:
         root: The directory git runs in.
@@ -137,8 +141,9 @@ def _git(
     if is_git_dir:
         extra["GIT_DIR"] = str(root)
     env = {k: v for k, v in child_environ().items() if k not in _REPO_SCOPED_GIT_ENV} | extra
-    with (tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as out,
-          tempfile.TemporaryFile() as err):
+    scratch = None if index is None else index.parent
+    with (tempfile.TemporaryFile(dir=scratch) as given, tempfile.TemporaryFile(dir=scratch) as out,
+          tempfile.TemporaryFile(dir=scratch) as err):
         given.write(os.fsencode(stdin))
         given.seek(0)
         # The Popen is held from before the spawn, which runs inside the
@@ -211,13 +216,67 @@ def _raise_if_stopped(stop_event: threading.Event | None, step: str) -> None:
         raise CheckpointError(f"{step} was stopped")
 
 
+@contextlib.contextmanager
+def _private_index(root: Path, stop_event: threading.Event | None) -> Iterator[Path]:
+    """Yield the path of a private index for the repository at *root*, removed at the end.
+
+    Its directory is in the git directory, where no snapshot of the
+    working tree records it (a temp dir can be inside the tree), or in
+    the temp dir where the git directory takes no new directory.
+
+    Raises:
+        CheckpointError: For a guest of the machine (:mod:`kiss.core.guest`),
+            whose git directory the guest's programs write: the daemon
+            would copy the real index there, or what a link they put in
+            its place leads to.  And when the git directory takes no new
+            directory and the temp dir is inside the working tree.
+    """
+    if guest.active():
+        raise CheckpointError("a guest of this machine has no checkpoints")
+    git_dir = _git(root, "rev-parse", "--absolute-git-dir", stop_event=stop_event)
+    try:
+        scratch = tempfile.TemporaryDirectory(
+            prefix="kiss-index-", dir=git_dir.removesuffix("\n"), ignore_cleanup_errors=True)
+    except OSError:
+        # Resolved once: the directory checked is the one the index goes in.
+        temp = os.path.realpath(tempfile.gettempdir())
+        if Path(temp).is_relative_to(os.path.realpath(root)):
+            raise CheckpointError("the git directory takes no new directory and the temp dir "
+                                  "is in the working tree, where a snapshot would record "
+                                  "its own index") from None
+        scratch = tempfile.TemporaryDirectory(prefix="kiss-index-", dir=temp)
+    with scratch as directory:
+        yield Path(directory) / "index"
+
+
+def _copy_with_mtime(source: Path, copy: Path) -> None:
+    """Copy *source* to *copy*, stamped with the mtime of the file whose content it has.
+
+    Both come from one open: git replaces an index by renaming a new
+    one over it, so a second open can stat another file than was read.
+    """
+    with open(source, "rb") as file, open(copy, "wb") as out:
+        stamp = os.fstat(file.fileno())
+        shutil.copyfileobj(file, out)
+    os.utime(copy, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+
+def _open_to_read(path: str, flags: int, dir_fd: int | None) -> int:
+    """An ``open`` opener: open *path* with *flags* and :data:`_READ`, relative to *dir_fd*.
+
+    ``open`` closes the descriptor when what it names is no file (a
+    directory put there since its mode was read).
+    """
+    return os.open(path, flags | _READ, dir_fd=dir_fd)
+
+
 def snapshot(work_dir: str, stop_event: threading.Event | None = None) -> Snapshot:
     """Record the non-ignored files of the git working tree holding *work_dir*.
 
     The real index is copied first: its stat data spares ``git add``
     re-hashing the files that did not change, and its entries keep
     tracked files that match an ignore pattern in the snapshot.  The
-    copy keeps the real index's mtime (``copy2``): git re-reads a file
+    copy keeps the mtime of the index it was copied from: git re-reads a file
     whose recorded mtime is in the same second as the index's
     ("racy git"), which is how it catches a rewrite that kept the
     file's size and mtime second.  A copy stamped with the current time
@@ -231,18 +290,18 @@ def snapshot(work_dir: str, stop_event: threading.Event | None = None) -> Snapsh
 
     Raises:
         CheckpointError: When *work_dir* is not in a git working tree, git
-            fails or a Stop ends it.
+            fails, a Stop ends it or the caller runs for a guest of the
+            machine (:func:`_private_index`).
     """
     # Only git's record terminator goes: ``rstrip`` would also take the
     # newline a root named ``project\n`` ends in, naming ``project``.
     git = _git(Path(work_dir), "rev-parse", "--show-toplevel", stop_event=stop_event)
     root = Path(git.removesuffix("\n"))
-    with tempfile.TemporaryDirectory(prefix="kiss-checkpoint-") as scratch:
-        index = Path(scratch) / "index"
+    with _private_index(root, stop_event) as index:
         git_path = _git(root, "rev-parse", "--git-path", "index", stop_event=stop_event)
         real_index = root / git_path.removesuffix("\n")
         if real_index.is_file():
-            shutil.copy2(real_index, index)
+            _copy_with_mtime(real_index, index)
             _clear_skip_bits(root, index, stop_event)
         add = ("add", "--all", "--", ".")
         try:
@@ -406,7 +465,7 @@ def _version(name: str, dir_fd: int | None) -> _Version | None:
             target = os.fsencode(os.readlink(name, dir_fd=dir_fd))
             return mode, hashlib.sha256(target).digest()
         if stat.S_ISREG(mode):
-            with open(os.open(name, _READ, dir_fd=dir_fd), "rb") as file:
+            with open(name, "rb", opener=partial(_open_to_read, dir_fd=dir_fd)) as file:
                 return _content(file)
     except OSError:
         pass
@@ -454,8 +513,7 @@ def _converted_otherwise(
     alike = [path for meta, _, path in (entry.partition("\t") for entry in entries)
              if meta.startswith("100") and path not in changed and path.startswith(below)]
     attributes: list[list[str]] = []
-    with tempfile.TemporaryDirectory(prefix="kiss-rollback-") as scratch:
-        index = Path(scratch) / "index"
+    with _private_index(root, stop_event) as index:
         for tree in (target.tree, current.tree):
             _git(root, "read-tree", tree, index=index, stop_event=stop_event)
             # "--cached": by the attribute files of the index (the tree's), not the working ones.
@@ -478,7 +536,10 @@ def apply_restore(
 ) -> None:
     """Carry out a :func:`plan_restore`: delete *delete*, then write *rewrite* from *target*.
 
-    Directories left empty by a deletion are removed, except *keep*.
+    Directories left empty by a deletion are removed, except *keep* and
+    the temp dir: git's input and output go through files there
+    (:func:`_git`) and it can be in the working tree, where its removal
+    failed the next git command, the files to rewrite still as they were.
     Nothing but what the current snapshot holds is removed: the files
     of *delete*, the file at each path of *rewrite* not in *missing*
     (see :func:`_replace`), each only while it is the version *expected*
@@ -507,14 +568,13 @@ def apply_restore(
             since the plan, git cannot write the files or a Stop ends
             the restore.
     """
-    keep, root = keep.resolve(), target.root
+    root, stay = target.root, (keep.resolve(), Path(tempfile.gettempdir()).resolve())
     for path in delete:
         _raise_if_stopped(stop_event, f"deleting {path}")
-        tool_interrupt.call_without_injection(_delete, root, path, expected, keep)
+        tool_interrupt.call_without_injection(_delete, root, path, expected, stay)
     if rewrite:
         absent = set(missing)
-        with tempfile.TemporaryDirectory(prefix="kiss-rollback-") as scratch:
-            index = Path(scratch) / "index"
+        with _private_index(root, stop_event) as index:
             _git(root, "read-tree", target.tree, index=index, stop_event=stop_event)
             held = [path for path in rewrite if path not in absent]
             # The attribute files first, then every file as they have it, themselves
@@ -565,7 +625,7 @@ def _replace(
 
 def _swap(stage: Path | None, root: Path, path: str, expected: dict[str, _Version | None]) -> bool:
     """Delete the file *path* under *root*, then name the one staged for it so; say if it was."""
-    _delete(root, path, expected, (root / path).parent)  # its directories all stay
+    _delete(root, path, expected, ((root / path).parent,))  # its directories all stay
     return stage is not None and _link_in(stage / path, root, path, expected)
 
 
@@ -661,8 +721,10 @@ def _is_file(path: Path) -> bool:
     return path.is_symlink() or (path.exists() and not path.is_dir())
 
 
-def _delete(root: Path, path: str, expected: dict[str, _Version | None], keep: Path) -> None:
-    """Delete the file *path* under *root* and the directories it leaves empty, but not *keep*.
+def _delete(
+    root: Path, path: str, expected: dict[str, _Version | None], keep: tuple[Path, ...],
+) -> None:
+    """Delete the file *path* under *root* and the directories it leaves empty, but none of *keep*.
 
     Each directory on the way is opened from its parent's descriptor
     without following a link, and the file and the directories are
@@ -685,7 +747,7 @@ def _delete(root: Path, path: str, expected: dict[str, _Version | None], keep: P
                 _take(fds[-1], name, path, expected.get(path))
             with contextlib.suppress(OSError):
                 for depth in range(len(dirs), 0, -1):
-                    if root.joinpath(*dirs[:depth]) == keep:
+                    if root.joinpath(*dirs[:depth]) in keep:
                         break
                     os.rmdir(dirs[depth - 1], dir_fd=fds[depth - 1])
     except FileNotFoundError:
@@ -739,7 +801,7 @@ def _unlinked(held: str, fd: int, expected: _Version) -> bool:
     if not stat.S_ISREG(expected[0]):  # a link: nothing writes it in place
         os.unlink(held, dir_fd=fd)
         return True
-    with open(os.open(held, _READ, dir_fd=fd), "rb") as gone:
+    with open(held, "rb", opener=partial(_open_to_read, dir_fd=fd)) as gone:
         os.unlink(held, dir_fd=fd)
         mode, digest = _content(gone)
         if (mode, digest) == expected:
@@ -843,7 +905,7 @@ def _refuse_links(root: Path, directory: Path) -> None:  # pragma: no cover — 
 
 
 def _delete_by_name(  # pragma: no cover — Windows-only
-    root: Path, path: str, expected: _Version | None, keep: Path,
+    root: Path, path: str, expected: _Version | None, keep: tuple[Path, ...],
 ) -> None:
     """:func:`_delete` by pathname, for native Windows, where a directory cannot be opened.
 
@@ -860,7 +922,7 @@ def _delete_by_name(  # pragma: no cover — Windows-only
     except OSError as error:
         raise CheckpointError(f"cannot delete {path}: {error}") from error
     for parent in target.parents:
-        if parent in (root, keep):
+        if parent == root or parent in keep:
             break
         try:
             parent.rmdir()

@@ -121,6 +121,35 @@ def _hello() -> str:
     return "hello"
 '''
 
+# A SEA whose ``tools()`` adds ``_hello`` to the tools it is given.
+_ADD_HELLO_SEA = _HELLO_TOOL + """
+
+class Sea(BaseSea):
+    def tools(self, tools):
+        return tools + [_hello]
+"""
+
+
+def _settings_sea(tmp_path: Path, name: str, values: dict[str, Any]) -> str:
+    """Write ``<name>.py``, a SEA whose ``settings()`` returns ``settings | values``.
+
+    Args:
+        tmp_path: The directory to write the SEA into.
+        name: The file's stem.
+        values: The literal mapping merged over the settings.
+
+    Returns:
+        The path of the written SEA.
+    """
+    script = tmp_path / f"{name}.py"
+    script.write_text(
+        "from kiss.agents.seas.base.base_sea import BaseSea\n\n"
+        "class Sea(BaseSea):\n"
+        "    def settings(self, settings):\n"
+        f"        return settings | {values!r}\n"
+    )
+    return str(script)
+
 
 def test_tools_with_none_profile_stages_hook_without_basic_tools(
     tmp_path: Path,
@@ -161,12 +190,7 @@ def test_agent_script_tools_hook_extends_the_tools_it_is_given(
     # profile stands, and the hook keeps the tools the daemon hands it
     # ahead of the SEA's own.
     script = tmp_path / "add_tools_agent.py"
-    script.write_text(_HELLO_TOOL + """
-
-class Sea(BaseSea):
-    def tools(self, tools):
-        return tools + [_hello]
-""")
+    script.write_text(_ADD_HELLO_SEA)
     cmd: dict[str, Any] = {"seaPath": str(script), "toolProfile": "review"}
     assert apply_sea(cmd) == set()
     assert [t.__name__ for t in cmd["toolsHook"]([print])] == ["print", "_hello"]
@@ -184,12 +208,7 @@ def test_client_sent_tools_hook_field_is_replaced_by_the_method(
     # ``appendBasicTools`` is not a field the loader knows: it is left
     # exactly as sent (and ignored downstream) rather than rewritten.
     script = tmp_path / "add_tools_agent.py"
-    script.write_text(_HELLO_TOOL + """
-
-class Sea(BaseSea):
-    def tools(self, tools):
-        return tools + [_hello]
-""")
+    script.write_text(_ADD_HELLO_SEA)
     cmd: dict[str, Any] = {
         "seaPath": str(script), "toolsHook": "/client/tools.py", "appendBasicTools": False,
     }
@@ -365,67 +384,58 @@ def test_legacy_per_field_getters_and_tools_are_plain_functions(tmp_path: Path) 
     }
 
 
-def test_settings_keys_override_their_wire_fields(tmp_path: Path) -> None:
-    # ``use_web_tools`` and ``auto_classify`` are ``settings()`` keys:
-    # each is written over its wire field on the run command, whatever
-    # the caller sent there.
-    script = tmp_path / "settings_agent.py"
-    script.write_text(textwrap.dedent("""
-        from kiss.agents.seas.base.base_sea import BaseSea
-
-        class Sea(BaseSea):
-            def settings(self, settings):
-                return settings | {
-                    "use_web_tools": False,
-                    "auto_classify": True,
-                }
-
-
-    """))
-    cmd = {
-        "seaPath": str(script),
-        "useWebTools": None,
-        "classifyTasks": None,
+@pytest.mark.parametrize(
+    ("values", "wire"),
+    [
+        ({"use_web_tools": False, "auto_classify": True},
+         {"useWebTools": False, "classifyTasks": True}),
+        ({"use_memory": False}, {"useMemory": False}),
+    ],
+)
+def test_settings_keys_override_their_wire_fields(
+    tmp_path: Path, values: dict[str, Any], wire: dict[str, Any],
+) -> None:
+    # ``use_web_tools``, ``auto_classify`` and ``use_memory`` are
+    # ``settings()`` keys: each bool is written over its wire field on
+    # the run command, whatever the caller sent there.
+    cmd: dict[str, Any] = {
+        "seaPath": _settings_sea(tmp_path, "settings_agent", values),
+        **{field: not value for field, value in wire.items()},
     }
-    overridden = apply_sea(cmd)
-    assert overridden == {"useWebTools", "classifyTasks"}
-    assert cmd["useWebTools"] is False
-    assert cmd["classifyTasks"] is True
+    assert apply_sea(cmd) == set(wire)
+    assert {field: cmd[field] for field in wire} == wire
 
 
-def test_web_and_classify_settings_accept_none(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("values", "wire"),
+    [
+        ({"use_web_tools": None, "auto_classify": None},
+         {"useWebTools": True, "classifyTasks": False}),
+        ({"use_memory": None}, {"useMemory": True}),
+    ],
+)
+def test_settings_none_is_no_override(
+    tmp_path: Path, values: dict[str, Any], wire: dict[str, Any],
+) -> None:
     # ``None`` means "no override": the key is dropped from the
     # settings, so the caller's wire value stands untouched (the task
-    # runner then resolves it as it does for any client-sent value).
-    script = tmp_path / "none_settings_agent.py"
-    script.write_text(
-        """
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'use_web_tools': None, 'auto_classify': None}
-"""
-    )
-    cmd = {"seaPath": str(script), "useWebTools": True, "classifyTasks": False}
+    # runner then resolves it as it does for any client-sent value) and
+    # the field is not reported as overridden.
+    cmd: dict[str, Any] = {
+        "seaPath": _settings_sea(tmp_path, "none_settings_agent", values), **wire,
+    }
     assert apply_sea(cmd) == set()
-    assert cmd["useWebTools"] is True
-    assert cmd["classifyTasks"] is False
+    assert {field: cmd[field] for field in wire} == wire
 
 
 def test_allow_fan_out_setting_is_refused(tmp_path: Path) -> None:
     # ``run_parallel`` is N ``run_agent`` calls, so ``allow_fan_out`` is
     # a removed key: the script fails to load, whatever the value, and
     # the caller's wire fields stand.
-    script = tmp_path / "fan_out_agent.py"
-    script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'allow_fan_out': False}
-""")
-    cmd = {"seaPath": str(script), "useWebTools": True}
+    cmd = {
+        "seaPath": _settings_sea(tmp_path, "fan_out_agent", {"allow_fan_out": False}),
+        "useWebTools": True,
+    }
     with pytest.raises(
         SeaError,
         match=(
@@ -437,70 +447,24 @@ class Sea(BaseSea):
     assert cmd["useWebTools"] is True, "a refused script must not override"
 
 
-def test_use_web_tools_setting_rejects_non_bool(tmp_path: Path) -> None:
-    script = tmp_path / "bad_web_agent.py"
-    script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'use_web_tools': 'yes'}
-""")
-    cmd = {"seaPath": str(script), "useWebTools": None}
+@pytest.mark.parametrize(
+    ("key", "bad", "field", "type_name"),
+    [
+        ("use_web_tools", "yes", "useWebTools", "str"),
+        ("auto_classify", 1, "classifyTasks", "int"),
+        ("use_memory", 1, "useMemory", "int"),
+        ("compaction", "off", "compaction", "str"),
+    ],
+)
+def test_bool_setting_rejects_non_bool(
+    tmp_path: Path, key: str, bad: Any, field: str, type_name: str,
+) -> None:
+    cmd = {"seaPath": _settings_sea(tmp_path, "bad_setting_agent", {key: bad}), field: None}
     with pytest.raises(
-        SeaError, match=r"settings\(\)\['use_web_tools'\] must be bool, got str",
+        SeaError, match=rf"settings\(\)\['{key}'\] must be bool, got {type_name}",
     ):
         apply_sea(cmd)
-    assert cmd["useWebTools"] is None
-
-
-def test_classify_tasks_setting_rejects_non_bool(tmp_path: Path) -> None:
-    script = tmp_path / "bad_classify_agent.py"
-    script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'auto_classify': 1}
-""")
-    cmd = {"seaPath": str(script), "classifyTasks": None}
-    with pytest.raises(
-        SeaError, match=r"settings\(\)\['auto_classify'\] must be bool, got int",
-    ):
-        apply_sea(cmd)
-    assert cmd["classifyTasks"] is None
-
-
-def test_use_memory_setting_overrides_wire_field(tmp_path: Path) -> None:
-    # ``use_memory`` is a ``settings()`` key like ``use_web_tools``: a
-    # bool value overrides the run command's ``useMemory`` field.
-    script = tmp_path / "memory_agent.py"
-    script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'use_memory': False}
-""")
-    cmd = {"seaPath": str(script), "useMemory": True}
-    assert apply_sea(cmd) == {"useMemory"}
-    assert cmd["useMemory"] is False
-
-
-def test_use_memory_setting_accepts_none(tmp_path: Path) -> None:
-    # ``None`` means "no override": the caller's ``useMemory`` stands
-    # and the field is not reported as overridden.
-    script = tmp_path / "none_memory_agent.py"
-    script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'use_memory': None}
-""")
-    cmd = {"seaPath": str(script), "useMemory": True}
-    assert apply_sea(cmd) == set()
-    assert cmd["useMemory"] is True
+    assert cmd[field] is None, "a broken setting must not override"
 
 
 def test_compaction_setting_is_a_bool_key_with_its_own_wire_field(tmp_path: Path) -> None:
@@ -508,69 +472,27 @@ def test_compaction_setting_is_a_bool_key_with_its_own_wire_field(tmp_path: Path
 
     The wire field is the key itself (one word, so no camelCase), an
     explicit field of the caller beats the SEA's value, ``None`` is no
-    override and a non-bool is a broken SEA.
+    override (a non-bool is a broken SEA: see
+    ``test_bool_setting_rejects_non_bool``).
     """
     assert SETTING_FIELDS["compaction"] == "compaction"
-    script = tmp_path / "no_compaction_agent.py"
-    script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'compaction': False}
-""")
-    cmd: dict[str, Any] = {"seaPath": str(script), "compaction": None}
+    script = _settings_sea(tmp_path, "no_compaction_agent", {"compaction": False})
+    cmd: dict[str, Any] = {"seaPath": script, "compaction": None}
     assert apply_sea(cmd) == {"compaction"}
     assert cmd["compaction"] is False
     # An explicit caller value (``run_agent(options='{"compaction": true}')``)
     # ranks above the SEA's.
     cmd = {
-        "seaPath": str(script),
+        "seaPath": script,
         "compaction": True,
         "provenance": {"compaction": PROVENANCE_EXPLICIT},
     }
     assert apply_sea(cmd) == set()
     assert cmd["compaction"] is True
-    none_script = tmp_path / "none_compaction_agent.py"
-    none_script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'compaction': None}
-""")
-    cmd = {"seaPath": str(none_script), "compaction": None}
+    cmd = {
+        "seaPath": _settings_sea(tmp_path, "none_compaction_agent", {"compaction": None}),
+        "compaction": None,
+    }
     assert apply_sea(cmd) == set()
     assert cmd["compaction"] is None
     assert "compaction" in cmd["_runConfig"]["defaulted"]
-    bad_script = tmp_path / "bad_compaction_agent.py"
-    bad_script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'compaction': 'off'}
-""")
-    cmd = {"seaPath": str(bad_script), "compaction": None}
-    with pytest.raises(
-        SeaError, match=r"settings\(\)\['compaction'\] must be bool, got str",
-    ):
-        apply_sea(cmd)
-    assert cmd["compaction"] is None, "a broken setting must not override"
-
-
-def test_use_memory_setting_rejects_non_bool(tmp_path: Path) -> None:
-    script = tmp_path / "bad_memory_agent.py"
-    script.write_text("""
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def settings(self, settings):
-        return settings | {'use_memory': 1}
-""")
-    cmd = {"seaPath": str(script), "useMemory": None}
-    with pytest.raises(
-        SeaError, match=r"settings\(\)\['use_memory'\] must be bool, got int",
-    ):
-        apply_sea(cmd)
-    assert cmd["useMemory"] is None, "a broken setting must not override"

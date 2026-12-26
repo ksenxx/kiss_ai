@@ -115,8 +115,8 @@ class _RunStateCycle:
         self.runner._broadcast_status_end_to_viewers("audit1013-run", "tab-run", "")
 
 
-_DRIVERS: dict[str, type] = {
-    "registry": _Registry,
+# The paths that run over a :class:`_Runner`; ``registry`` needs none.
+_RUNNER_DRIVERS: dict[str, type] = {
     "cancel": _CancelVerdict,
     "run_state": _RunStateCycle,
 }
@@ -206,9 +206,12 @@ def run_hammer(name: str) -> None:
         contend = agent_state.STATE_LOCK if contended == "STATE_LOCK" else locks[contended]
         hammer(driver, locks, contend=contend)
         return
+    if name == "registry":
+        # Only ``agent_state`` is used, whose ``STATE_LOCK`` hammer always checks.
+        hammer(_Registry(), {})
+        return
     runner = _Runner()
-    call = _Registry() if name == "registry" else _DRIVERS[name](runner)
-    hammer(call, {
+    hammer(_RUNNER_DRIVERS[name](runner), {
         "printer._lock": runner.printer._lock,
         "tab_registry._lock": runner.tab_registry._lock,
     })
@@ -222,7 +225,7 @@ def _hammer_isolated(name: str) -> None:
     assert proc.returncode == 0, f"{name}: {proc.stderr[-3000:]}"
 
 
-@pytest.mark.parametrize("name", sorted(_DRIVERS))
+@pytest.mark.parametrize("name", ["registry", *sorted(_RUNNER_DRIVERS)])
 def test_state_lock_paths(name: str) -> None:
     """No ``STATE_LOCK`` site a task thread runs leaks the lock under injection."""
     _hammer_isolated(name)

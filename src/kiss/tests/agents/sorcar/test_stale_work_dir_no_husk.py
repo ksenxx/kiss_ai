@@ -25,15 +25,11 @@ end-to-end through the tool and a local daemon stand-in.
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
-from websockets.asyncio.server import ServerConnection
-from websockets.exceptions import ConnectionClosed
 
-from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.agent_dispatch import make_run_agent_tool
 from kiss.agents.sorcar.git_worktree import (
     _WORKTREE_SLUG_PREFIX,
@@ -42,23 +38,8 @@ from kiss.agents.sorcar.git_worktree import (
 from kiss.agents.sorcar.relentless_agent import RelentlessAgent, resolve_work_dir
 from kiss.agents.sorcar.useful_tools import remap_vanished_worktree
 from kiss.core.kiss_agent import KISSAgent
-from kiss.tests.agents.sorcar.test_dispatch_timeout import _LocalDaemon, _send_event
-
-# A minimal SEA for ``run_agent(agent=...)``: one ``BaseSea`` subclass per file.
-_HELPER_SEA = (
-    "from kiss.agents.seas.base.base_sea import BaseSea\n\n\n"
-    "class Sea(BaseSea):\n"
-    "    def settings(self, settings):\n"
-    "        return settings | {'model': 'm'}\n"
-)
-
-
-def _git(repo: Path, *args: str) -> None:
-    """Run git in *repo*, asserting success."""
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False,
-    )
-    assert proc.returncode == 0, f"git {args} failed: {proc.stderr}"
+from kiss.tests.agents.sorcar.conftest import git, make_repo
+from kiss.tests.agents.sorcar.test_dispatch_timeout import _HELPER_SEA, _SlowFinishDaemon
 
 
 @pytest.fixture
@@ -70,15 +51,10 @@ def torn_down_worktree(tmp_path: Path) -> tuple[Path, Path]:
     """
     repo = tmp_path / "repo"
     (repo / "sub").mkdir(parents=True)
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.email", "test@example.com")
-    _git(repo, "config", "user.name", "Test")
-    (repo / "sub" / "README.md").write_text("hello\n", encoding="utf-8")
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-m", "initial")
+    make_repo(repo, {"sub/README.md": "hello\n"})
     wt = repo / _WORKTREE_SUBDIR / f"{_WORKTREE_SLUG_PREFIX}1700000000-feedface"
-    _git(repo, "worktree", "add", "-b", "kiss/wt-1700000000-feedface", str(wt))
-    _git(repo, "worktree", "remove", "--force", str(wt))
+    git(repo, "worktree", "add", "-b", "kiss/wt-1700000000-feedface", str(wt))
+    git(repo, "worktree", "remove", "--force", str(wt))
     assert not wt.exists()
     return repo, wt
 
@@ -99,7 +75,7 @@ class TestRemapVanishedWorktree:
         """A worktree that still exists is authoritative, not stale."""
         repo, _wt = torn_down_worktree
         live = repo / _WORKTREE_SUBDIR / f"{_WORKTREE_SLUG_PREFIX}1700000001-cafebabe"
-        _git(repo, "worktree", "add", "-b", "kiss/wt-1700000001-cafebabe", str(live))
+        git(repo, "worktree", "add", "-b", "kiss/wt-1700000001-cafebabe", str(live))
         assert remap_vanished_worktree(live / "sub") == live / "sub"
         # A not-yet-existing file inside a live worktree stays there too.
         assert remap_vanished_worktree(live / "new.txt") == live / "new.txt"
@@ -159,14 +135,14 @@ class TestResetDoesNotResurrectWorktree:
         """
         repo, _wt = torn_down_worktree
         live = repo / _WORKTREE_SUBDIR / f"{_WORKTREE_SLUG_PREFIX}1700000003-deadc0de"
-        _git(repo, "worktree", "add", "-b", "kiss/wt-1700000003-deadc0de", str(live))
+        git(repo, "worktree", "add", "-b", "kiss/wt-1700000003-deadc0de", str(live))
         agent = RelentlessAgent("mid-run")
         agent._reset(
             model_name="no-such-model", max_sub_sessions=1, max_steps=1,
             max_budget=0.01, work_dir=str(live), docker_image=None,
         )
         assert agent.work_dir == str(live.resolve())
-        _git(repo, "worktree", "remove", "--force", str(live))
+        git(repo, "worktree", "remove", "--force", str(live))
         assert not live.exists()
 
         summary = agent._summarize_failed_session(KISSAgent("executor"), 0, RuntimeError("boom"))
@@ -176,28 +152,7 @@ class TestResetDoesNotResurrectWorktree:
         assert not (repo / "tmp").exists(), "the summarizer wrote scratch files"
 
 
-class _RecordingDaemon(_LocalDaemon):
-    """A daemon stand-in that answers the ``run`` at once and records it."""
-
-    def __init__(self) -> None:
-        super().__init__("kiss_no_husk_")
-
-    async def _handle(self, ws: ServerConnection) -> None:
-        tab_id = await self._read_run(ws)
-        if tab_id is None:
-            return
-        await _send_event(ws, {"type": "status", "running": True, "tabId": tab_id})
-        await _send_event(ws, {
-            "type": "result", "tabId": tab_id, "taskId": "task-1", "success": True,
-            "text": "done", "cost": "$0.0010", "total_tokens": 1, "step_count": 1,
-        })
-        await _send_event(ws, {"type": "status", "running": False, "tabId": tab_id})
-        try:
-            await ws.recv()
-        except ConnectionClosed:
-            pass
-
-
+@pytest.mark.usefixtures("standalone_daemon_endpoint")
 def test_run_agent_from_stale_worktree_creates_no_husk(
     torn_down_worktree, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -208,15 +163,14 @@ def test_run_agent_from_stale_worktree_creates_no_husk(
     ``workDir`` and the removed worktree directory stays absent.
     """
     repo, wt = torn_down_worktree
-    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
-    daemon = _RecordingDaemon()
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
     script = tmp_path / "helper.py"
     script.write_text(_HELPER_SEA)
+    daemon = _SlowFinishDaemon(delay=0)
     try:
+        monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
         out = make_run_agent_tool(str(wt / "sub"))("say hi", str(script))
         parsed = yaml.safe_load(out)
-        assert parsed["success"] is True and parsed["summary"] == "done"
+        assert parsed["success"] is True and parsed["summary"] == "slow but done"
         assert parsed["ran"].startswith("sub-agent model=")
         assert daemon.run_cmd is not None, "the daemon stand-in saw no run command"
         assert daemon.run_cmd["workDir"] == str(repo / "sub")

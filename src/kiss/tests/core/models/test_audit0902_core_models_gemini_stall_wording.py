@@ -15,30 +15,32 @@ log grep) saw for an identical stall depended on which clock happened
 to fire first.
 
 The test drives a REAL ``GeminiModel`` against a real local HTTP
-endpoint that goes silent after one chunk.  The stall timeout is chosen
-so the byte-level clock wins: with 4.5 s the watchdog polls once a
-second (``_poll_interval`` caps at 1.0 s) and can only notice the stall
-at the 5 s poll, while httpx raises at 4.5 s.  Which path fired is
-decided by a semantic marker, not by the clock: the byte-level branch
-raises ``stall_error(...) from e`` with the ``httpx.TimeoutException``
-as ``__cause__``, while the watchdog raises without a cause.  Only a
-generous hang deadline remains as a timing bound.
+endpoint that goes silent after one chunk.  The byte-level clock is
+made to win, not by timing: this test's watchdog is held at the entry
+of every stall check until the stream is disarmed, so only httpx's
+read timeout can end the stream.  Which path fired is checked by a
+semantic marker: the byte-level branch raises ``stall_error(...) from e``
+with the ``httpx.TimeoutException`` as ``__cause__``, while the watchdog
+raises without a cause.  Only a generous hang deadline remains as a
+timing bound.
 """
 
 import threading
 from collections.abc import Generator
+from typing import Any
 
 import httpx
 import pytest
 
 from kiss.core.models.gemini_model import GeminiModel
-from kiss.core.models.stream_abort import stall_error
+from kiss.core.models.stream_abort import StreamAbortWatchdog, stall_error
 from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
     serve,
     text_part,
 )
+from kiss.tests.server.pause import Pause
 
 _STALL = 4.5
 _DEADLINE = 20.0
@@ -48,6 +50,14 @@ _DEADLINE = 20.0
 def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
     """A real local Gemini endpoint for one test."""
     yield from serve()
+
+
+def _after_disarm(frame_locals: dict[str, Any]) -> bool:
+    """Hold this test's watchdog until it is disarmed: a *matching* of Pause that never pauses."""
+    watchdog = frame_locals["self"]
+    if watchdog._stall_timeout == _STALL:
+        watchdog._done.wait(_DEADLINE)
+    return False
 
 
 def test_byte_level_stall_uses_the_shared_stall_wording(
@@ -73,8 +83,9 @@ def test_byte_level_stall_uses_the_shared_stall_wording(
             outcome["error"] = exc
 
     worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    worker.join(_DEADLINE)
+    with Pause(StreamAbortWatchdog._claim_abort.__code__, _after_disarm):
+        worker.start()
+        worker.join(_DEADLINE)
 
     assert not worker.is_alive(), f"generate() ignored stream_stall_timeout={_STALL}s"
     error = outcome.get("error")

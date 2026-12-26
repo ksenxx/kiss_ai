@@ -183,6 +183,10 @@ _BUDGET = 200_000
 """What :func:`nearest_region` spends at most, on each: the characters of the windows it
 compares with the old string, and the places of shared words it counts to choose them."""
 
+_PAIRS = 200_000_000
+"""The character pairs :func:`nearest_region` compares at most: one comparison of a window
+with the old string costs up to their lengths' product (1.5 s for two 18 kB texts)."""
+
 
 def _closest(texts: Iterable[str], wanted: str) -> int:
     """Return the index of the one of *texts* most like *wanted*, the first of equally close ones.
@@ -235,17 +239,20 @@ def _likely_starts(normalized: list[str], wanted: list[str], last: int) -> list[
     return [start for _, start in sorted((-length, start) for start, length in shared.items())]
 
 
-def _within_budget(starts: Iterable[int], ends: list[int], count: int) -> list[int]:
-    """Return the first of *starts* whose windows of *count* lines hold :data:`_BUDGET` characters.
+def _within_budget(starts: Iterable[int], ends: list[int], count: int, size: int) -> list[int]:
+    """Return the first of *starts* whose windows of *count* lines fit the budgets.
 
-    ``ends[i]`` is the length of the lines before line ``i``.  The
-    first window is in whatever its size.
+    ``ends[i]`` is the length of the lines before line ``i``; the
+    windows hold :data:`_BUDGET` characters and, compared with an old
+    string of *size* characters, :data:`_PAIRS` pairs.  The first
+    window is in whatever its size.
     """
+    limit = min(_BUDGET, _PAIRS // max(size, 1))
     chosen: list[int] = []
     spent = 0
     for start in starts:
         spent += ends[start + count] - ends[start]
-        if chosen and spent > _BUDGET:
+        if chosen and spent > limit:
             break
         chosen.append(start)
     return chosen
@@ -257,10 +264,11 @@ def nearest_region(text: str, old: str) -> tuple[int, int, str] | None:
     The windows are those of as many lines as *old* has (the whole text
     when it is shorter), compared after :func:`normalize_line` with
     :class:`difflib.SequenceMatcher`: every window, while their text
-    fits :data:`_BUDGET`.  Comparing every window of a long file took
-    minutes (110 s for 50 lines against 20,000), so there only the
-    likely ones are compared (:func:`_likely_starts`; the likeliest
-    that fit the budget), or the first windows when none is likely.
+    fits :data:`_BUDGET` and the comparisons :data:`_PAIRS`.  Comparing
+    every window of a long file took minutes (110 s for 50 lines against
+    20,000), so there only the likely ones are compared
+    (:func:`_likely_starts`; the likeliest that fit the budget), or the
+    first windows when none is likely.
     The first of equally close windows wins, and a single window is the
     answer as it is.
 
@@ -281,12 +289,13 @@ def nearest_region(text: str, old: str) -> tuple[int, int, str] | None:
     count = min(len(wanted), len(normalized))
     last = len(normalized) - count
     ends = list(accumulate((len(line) + 1 for line in normalized), initial=0))
-    starts = _within_budget(range(last + 1), ends, count)
+    joined = "\n".join(wanted)
+    starts = _within_budget(range(last + 1), ends, count, len(joined))
     if len(starts) <= last:
         likely = _likely_starts(normalized, wanted, last)
-        starts = sorted(_within_budget(likely, ends, count)) or starts
+        starts = sorted(_within_budget(likely, ends, count, len(joined))) or starts
     best = starts[0]
     if len(starts) > 1:
         windows = ("\n".join(normalized[start : start + count]) for start in starts)
-        best = starts[_closest(windows, "\n".join(wanted))]
+        best = starts[_closest(windows, joined)]
     return best + 1, best + count, "".join(file_lines[best : best + count])

@@ -23,6 +23,7 @@ poppler half-reads, which no test double can produce faithfully.
 from __future__ import annotations
 
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,9 @@ from kiss.tests.agents.sorcar.local_model_server import (
     finish_body,
     tool_call_body,
 )
+
+# read_paper converts a PDF with both Poppler tools: pdfinfo counts the pages.
+POPPLER = bool(shutil.which("pdftotext") and shutil.which("pdfinfo"))
 
 # Page one imitates a conference template: 24 margin line numbers in runs of 8 around
 # the text, plus a short table column (500, 501, 502) that must survive.
@@ -212,7 +216,7 @@ def test_sea_methods_follow_the_user_contract() -> None:
     ]
 
 
-@pytest.mark.skipif(shutil.which("pdftotext") is None, reason="poppler not installed")
+@pytest.mark.skipif(not POPPLER, reason="poppler not installed")
 def test_read_paper_pages_a_pdf_and_drops_margin_numbers(tmp_path: Path) -> None:
     """Pages come back one at a time with the template's line numbers gone and tables kept."""
     pdf = tmp_path / "paper.pdf"
@@ -257,7 +261,7 @@ def test_read_paper_handles_text_files_missing_files_and_bad_pdfs(
     assert review_paper_sea.read_paper(str(missing)) == f"error: no such file: {missing}"
     fake = tmp_path / "fake.pdf"
     fake.write_text("not a pdf", encoding="utf-8")
-    if shutil.which("pdftotext"):
+    if POPPLER:
         report = review_paper_sea.read_paper(str(fake))
         assert report.startswith(f"error: pdfinfo could not read {fake}")
     monkeypatch.setenv("PATH", str(tmp_path))
@@ -374,6 +378,18 @@ def test_check_review_passes_a_clean_review_and_reports_structure_faults(tmp_pat
     assert gate(report, "strengths bullets") == "strengths bullets: 0 (at least 1) FAIL"
     assert gate(report, "detailed review words") == (
         "detailed review words: 101 (at least 100) PASS"
+    )
+    # A paragraph hard-wrapped at every word is unwrapped in linear time, not quadratic.
+    path.write_text(body.replace("w ", "w\n"), encoding="utf-8")
+    assert gate(review_paper_sea.check_review(str(path)), "detailed review words") == (
+        "detailed review words: 101 (at least 100) PASS"
+    )
+    path.write_text("Detailed review\n" + "w\n" * 50000, encoding="utf-8")
+    started = time.thread_time()  # CPU time: a busy runner's stalls are not charged
+    report = review_paper_sea.check_review(str(path))
+    assert time.thread_time() - started < 5
+    assert gate(report, "detailed review words") == (
+        "detailed review words: 50000 (at least 100) PASS"
     )
     # Text before the first heading is ignored; parts that are absent have no gate line.
     path.write_text("Reviewer 2\nSummary\nA. B.\nStrengths\n- x\n", encoding="utf-8")

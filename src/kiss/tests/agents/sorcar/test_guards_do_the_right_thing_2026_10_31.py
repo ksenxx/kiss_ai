@@ -27,14 +27,18 @@ itself writes.
 
 from __future__ import annotations
 
+import functools
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -70,22 +74,66 @@ from kiss.core.tool_interrupt import (
     register_tool_call,
     unregister_tool_call,
 )
+from kiss.tests.agents.sorcar.conftest import job_id as _job_id
 from kiss.tests.conftest import posix_only
+from kiss.tests.server.pause import Pause
 
 pytestmark = posix_only("the host Bash tool runs bash here-documents and sleeps")
 
+needs_timeout = pytest.mark.skipif(
+    shutil.which("timeout") is None, reason="no coreutils timeout (stock macOS)",
+)
+
+
+def _kill_jobs(tools: UsefulTools) -> None:
+    """Kill every background job *tools* started that still runs."""
+    for job in list(tools._jobs):
+        tools.bash_job(job, action="kill")
+
 
 @pytest.fixture
-def tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> UsefulTools:
+def tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[UsefulTools]:
     """A tool set on a work dir holding ``notes.md`` (``old``), with no detach grace."""
     monkeypatch.setattr(DEFAULT_CONFIG, "bash_detach_seconds", 0)
     (tmp_path / "notes.md").write_text("old\n")
-    return UsefulTools(work_dir=str(tmp_path))
+    tools = UsefulTools(work_dir=str(tmp_path))
+    yield tools
+    _kill_jobs(tools)
 
 
-def _job_id(started: str) -> str:
-    assert started.startswith("Started background job "), started
-    return started.split()[3]
+def _acts(action: Callable[[], object], _frame_locals: dict[str, Any]) -> bool:
+    """Run *action* at the entry and let the call go on: a *matching* of :class:`Pause`."""
+    action()
+    return False
+
+
+def _releases(gates: dict[str, Path], frame_locals: dict[str, Any]) -> bool:
+    """Release the gated job ``_wait_on_job`` was entered for: a *matching* of :class:`Pause`."""
+    gate = gates.get(frame_locals["job_id"])
+    if gate is not None:
+        gate.touch()
+    return False
+
+
+def _gated(flag: Path) -> str:
+    """A command that runs until *flag* exists, then exits 0."""
+    return f"until [ -e {shlex.quote(str(flag))} ]; do sleep 0.05; done"
+
+
+def _appears(path: Path) -> None:
+    """Wait up to 30 s for *path* to exist."""
+    deadline = time.monotonic() + 30
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
+def _bash(command: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run *command* in bash in *cwd*, bounded, with no startup file of the environment."""
+    env = {name: value for name, value in os.environ.items() if name not in ("BASH_ENV", "ENV")}
+    return subprocess.run(
+        ["bash", "-c", command], cwd=cwd, env=env, capture_output=True, text=True,
+        check=True, timeout=30,
+    )
 
 
 # --- proposal 5: here-document copies --------------------------------------
@@ -191,7 +239,7 @@ def test_home_target_resolves_and_new_files_still_run(
         command = f"cat > {target} <<'EOF'\nx\nEOF"
         copy = heredoc_copy(command, str(work))
         assert copy is not None and copy.path == f"{work}/~/x", target
-        subprocess.run(["bash", "-c", command], cwd=work, check=True)
+        _bash(command, work)
         assert (work / "~" / "x").read_text() == "x\n" and not (home / "x").exists(), target
         (work / "~" / "x").unlink()
     for target in ("~/$X", "~/*.md", "~user/x", "~/t{a,b}", "~/t{1..2}"):
@@ -254,7 +302,6 @@ def test_only_a_single_literal_copy_is_applied(tools: UsefulTools, tmp_path: Pat
 
 
 def test_heredoc_text_reads_bodies_as_bash_does(tmp_path: Path) -> None:
-    out = tmp_path / "out.txt"
     for command in (
         "cat <<'EOF' > OUT\nhello $x `date` \\\\ \\n\nEOF",
         "cat <<EOF > OUT\nhello \\\\ \\n tab\\t\nline2\\\ncontinued\\\\\nEOF",
@@ -265,8 +312,8 @@ def test_heredoc_text_reads_bodies_as_bash_does(tmp_path: Path) -> None:
         "tee OUT <<EOF > /dev/null\nvia tee\nEOF",
         "\n\n  cat <<EOF > OUT\nblank lines first\nEOF\n\n",
     ):
-        subprocess.run(command.replace("OUT", str(out)), shell=True, check=True, cwd=tmp_path)
-        assert heredoc_text(command) == out.read_text(), command
+        _bash(command.replace("OUT", "out.txt"), tmp_path)
+        assert heredoc_text(command) == (tmp_path / "out.txt").read_text(), command
     for command in (
         "cat <<< 'x' > y",
         "echo $((1 << 2))",
@@ -515,34 +562,50 @@ def test_rewrites_on_another_machine_are_refused_not_applied(
 
 
 def test_long_sleep_waits_on_the_running_job_and_runs_the_rest(
-    tools: UsefulTools, monkeypatch: pytest.MonkeyPatch,
+    tools: UsefulTools, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # under sshd too, in a shell that is not the top one (it reads no ~/.bashrc), and with
     # inherited shell options that expand no prompt
     for name, value in (("SSH_CLIENT", "sshd"), ("SHLVL", "1"), ("SHELLOPTS", "hashall")):
         monkeypatch.setenv(name, value)
-    job = _job_id(tools.Bash("sleep 1; echo done", "slow", background=True))
+    # Each job runs until the wait chosen for it begins: one that ended early, under
+    # load, made the sleep run as written or the wait pick an older job.
+    gates: dict[str, Path] = {}
+    with Pause(UsefulTools._wait_on_job.__code__, functools.partial(_releases, gates)):
+        _long_sleeps_wait(tools, tmp_path, gates)
+
+
+def _quick(tools: UsefulTools, tmp_path: Path, gates: dict[str, Path]) -> str:
+    """Start a job that ends once a wait on it begins, and return its id."""
+    gate = tmp_path / f"gate{len(gates)}"
+    job = _job_id(tools.Bash(_gated(gate), "quick", background=True))
+    gates[job] = gate
+    return job
+
+
+def _long_sleeps_wait(tools: UsefulTools, tmp_path: Path, gates: dict[str, Path]) -> None:
+    job = _quick(tools, tmp_path, gates)
     before = time.monotonic()
     out = tools.Bash("sleep 60; echo after", "poll", timeout_seconds=100)
     assert time.monotonic() - before < 10
     waited = f"\nWaited on job {job} for up to 60 s instead of sleeping (exited with code 0).\n"
     assert out == "after\n" + waited  # the note after the result, whose head readers parse
     # ...the last started running job, for the sleep by its path at the head of a list
-    first = _job_id(tools.Bash("sleep 30", "slow", background=True))
-    last = _job_id(tools.Bash("sleep 0.5", "quick", background=True))
+    first = _job_id(tools.Bash(_gated(tmp_path / "never"), "slow", background=True))
+    last = _quick(tools, tmp_path, gates)
     out = tools.Bash("/bin/sleep 61 && echo after 2>&1", "poll", timeout_seconds=100)
     waited = f"\nWaited on job {last} for up to 61 s instead of sleeping (exited with code 0).\n"
     assert out == "after\n" + waited
     # The note starts a line of its own (audit 2026-11-21 G1): it was glued to output that
     # ends no line, to the tool's own line of a failed command and to an ``until`` verdict.
-    last = _job_id(tools.Bash("sleep 0.5", "quick", background=True))
+    last = _quick(tools, tmp_path, gates)
     waited = f"\nWaited on job {last} for up to 40 s instead of sleeping (exited with code 0).\n"
     out = tools.Bash("sleep 40; printf out; exit 2", "poll", timeout_seconds=100)
     assert out == "Error (exit code 2):\nout" + waited
-    assert tools.Bash("sleep 0.5", "quick", background=True)
+    _quick(tools, tmp_path, gates)
     assert tools.Bash("sleep 40; exit 2", "poll", timeout_seconds=100).startswith(
         "Error (exit code 2):\nWaited on job ")
-    assert tools.Bash("sleep 0.5", "quick", background=True)
+    _quick(tools, tmp_path, gates)
     out = tools.Bash("sleep 40; printf out", "poll", timeout_seconds=100, until="out")
     assert out.startswith("out\n[until 'out' matched after 1 run(s) and "), out
     assert " s]\nWaited on job " in out and out.endswith(" (exited with code 0).\n"), out
@@ -550,12 +613,15 @@ def test_long_sleep_waits_on_the_running_job_and_runs_the_rest(
     report = tools.bash_job(first, action="wait", timeout_seconds=10)
     assert report.startswith(f"Job {first}: killed")
     # on_timeout="background" keeps the note
-    assert tools.Bash("sleep 1", "slow", background=True)
+    _quick(tools, tmp_path, gates)
     out = tools.Bash("sleep 40; echo x", "poll", timeout_seconds=50, on_timeout="background")
     assert out.startswith("x\n") and "Waited on job " in out
 
 
-def test_long_sleep_without_a_running_job_runs_as_written(tools: UsefulTools) -> None:
+@needs_timeout
+def test_long_sleep_without_a_running_job_runs_as_written(
+    tools: UsefulTools, tmp_path: Path,
+) -> None:
     job = _job_id(tools.Bash("true", "done", background=True))
     tools.bash_job(job, action="wait", timeout_seconds=10)
     before = time.monotonic()
@@ -570,7 +636,7 @@ def test_long_sleep_without_a_running_job_runs_as_written(tools: UsefulTools) ->
     command = "for i in 1; do timeout 1 sleep 31; done; echo ran"
     assert tools.Bash(command, "poll", timeout_seconds=100) == "ran\n" + sleep_alternative(31)
     # a sleep the command does not begin with runs as written under a job too, without the note
-    job = _job_id(tools.Bash("sleep 5", "slow", background=True))
+    job = _job_id(tools.Bash(_gated(tmp_path / "never"), "slow", background=True))
     out = tools.Bash("timeout 1 sleep 6'0'; echo ran", "poll", timeout_seconds=100)
     assert out == "ran\n"
     tools.bash_job(job, action="kill")
@@ -578,9 +644,7 @@ def test_long_sleep_without_a_running_job_runs_as_written(tools: UsefulTools) ->
 
 def _exported(functions: str) -> dict[str, str]:
     """Return the environment entries this host's bash exports the *functions* it defines as."""
-    shown = subprocess.run(
-        ["bash", "-c", f"{functions}; env -0"], capture_output=True, text=True, check=True,
-    ).stdout
+    shown = _bash(f"{functions}; env -0", Path.cwd()).stdout
     entries = (entry.partition("=") for entry in shown.split("\0"))
     return {name: value for name, _, value in entries if "BASH_FUNC" in name}
 
@@ -609,7 +673,7 @@ def test_only_a_plain_sleep_the_command_begins_with_is_spent_on_the_job(
         f'#!{sys.executable}\nimport sys\nsys.exit(7 if sys.argv[1:] == ["31"] else 0)\n')
     fake.chmod(0o755)
     # it outlives the sleeps below that a bash which runs no text of the environment sleeps
-    job = _job_id(tools.Bash("sleep 120", "slow", background=True))
+    job = _job_id(tools.Bash(_gated(tmp_path / "never"), "slow", background=True))
     for command in (
         "sleep 31 invalid && echo SHOULD-NOT-RUN",
         'X=invalid; sleep 31 "$X" && echo SHOULD-NOT-RUN',
@@ -628,8 +692,9 @@ def test_only_a_plain_sleep_the_command_begins_with_is_spent_on_the_job(
         "PATH=/definitely/missing; sleep 31 && echo SHOULD-NOT-RUN",
         f"PATH={fake.parent}; sleep 31 && echo SHOULD-NOT-RUN",
         "trap 'sleep() { return 7; }' DEBUG; sleep 31 && echo SHOULD-NOT-RUN",
-        "sleep 31 && echo SHOULD-NOT-RUN & sleep 0.3; pkill -P $!; wait; false",
-        "sleep 31 && echo SHOULD-NOT-RUN \\>& sleep 0.3; pkill -P $!; wait; false",
+        # pkill retried until it signals the list's sleep: once was too early under load
+        "sleep 31 && echo SHOULD-NOT-RUN & until pkill -P $!; do sleep 0.05; done; wait; false",
+        "sleep 31 && echo SHOULD-NOT-RUN \\>& until pkill -P $!; do sleep 0.05; done; wait; false",
     ):
         out = tools.Bash(command, "poll", timeout_seconds=35)
         assert out.startswith("Error (exit code "), (command, out)
@@ -674,9 +739,12 @@ def test_only_a_plain_sleep_the_command_begins_with_is_spent_on_the_job(
     assert tools.bash_job(job, action="kill").startswith(f"Job {job}: killed")
 
 
-def test_sleep_pacing_a_loop_runs_as_written_even_with_a_job(tools: UsefulTools) -> None:
+@needs_timeout
+def test_sleep_pacing_a_loop_runs_as_written_even_with_a_job(
+    tools: UsefulTools, tmp_path: Path,
+) -> None:
     """Swapping a loop's sleep for ``true`` would spin the loop; it paces the loop as written."""
-    job = _job_id(tools.Bash("sleep 30", "slow", background=True))
+    job = _job_id(tools.Bash(_gated(tmp_path / "never"), "slow", background=True))
     for command in (
         "for i in 1 2; do timeout 1 sleep 31; done; echo ran",
         "n=0; while [ $n -lt 2 ]; do timeout 1 sleep 31; n=$((n+1)); done; echo ran",
@@ -703,7 +771,7 @@ def test_sleep_longer_than_the_timeout_is_refused_naming_bash_job(
     assert call in out
     assert "Bash(<its command>, background=True)" in out
     assert not (tmp_path / "ran").exists()
-    job = _job_id(tools.Bash("sleep 5", "slow", background=True))
+    job = _job_id(tools.Bash(_gated(tmp_path / "never"), "slow", background=True))
     out = tools.Bash("sleep infinity", "poll", timeout_seconds=50)
     assert "a foreground sleep of infinity is a polling turn" in out
     call = f'bash_job({job!r}, action="wait", until="<regex in its log>", timeout_seconds=3600)'
@@ -727,35 +795,56 @@ def test_foreground_command_outliving_the_grace_becomes_a_job(
     tools = UsefulTools(
         stream_callback=pieces.append, work_dir=str(tmp_path), scratch_dir=str(scratch),
     )
-    before = time.monotonic()
-    out = tools.Bash("echo early; sleep 3; echo late", "long", timeout_seconds=10)
-    assert time.monotonic() - before < 2.5, out
+    try:
+        _outliving_the_grace(tools, tmp_path, scratch, pieces, monkeypatch)
+    finally:
+        _kill_jobs(tools)
+
+
+def _outliving_the_grace(
+    tools: UsefulTools, tmp_path: Path, scratch: Path, pieces: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # each command runs until its gate is opened: one that ended by itself as the
+    # grace or the timeout passed, under load, gave the other result; and the grace
+    # starts once the command has printed: a shell slow to start had shown nothing
+    gate = tmp_path / "scratch" / "gate"
+    printed = scratch / "printed"
+    command = f"echo early; touch {shlex.quote(str(printed))}; {_gated(gate)}; echo late"
+    with Pause(
+        UsefulTools._follow_job.__code__,
+        functools.partial(_acts, functools.partial(_appears, printed)),
+    ):
+        out = tools.Bash(command, "long", timeout_seconds=10)
     assert out.startswith("Still running after 1s; left running as background job j")
     job = out.split("background job ")[1].split()[0]
     assert f'bash_job({job!r}, action="wait", until=<regex>, timeout_seconds=9).' in out
     assert out.endswith("Output so far:\nearly\n") and pieces == ["early\n"]
-    report = tools.bash_job(job, action="wait", timeout_seconds=10)
+    gate.touch()
+    report = tools.bash_job(job, action="wait", timeout_seconds=30)
     assert "exited with code 0" in report and report.endswith("early\nlate\n")
     # a command finishing within the grace keeps the usual result, exit code and view
-    # bookkeeping, and leaves neither a job entry nor a log behind
-    assert tools.Bash("echo quick", "quick", timeout_seconds=10) == "quick\n"
-    out = tools.Bash("echo bad; exit 3", "bad", timeout_seconds=10)
+    # bookkeeping, and leaves neither a job entry nor a log behind (a grace a slow
+    # start under load cannot outlast)
+    monkeypatch.setattr(DEFAULT_CONFIG, "bash_detach_seconds", 30)
+    assert tools.Bash("echo quick", "quick", timeout_seconds=60) == "quick\n"
+    out = tools.Bash("echo bad; exit 3", "bad", timeout_seconds=60)
     assert out == "Error (exit code 3):\nbad\n"
     assert list(tools._jobs) == [job]
     assert [p.stem for p in (scratch / JOB_LOG_DIR).glob("*.log")] == [job]
     assert os.listdir(tmp_path) == ["scratch"]  # the work dir got no ``tmp`` folder
+    never = scratch / "never"
     notes = tmp_path / "notes.md"
     notes.write_text("old\n")
-    assert tools.Bash("cat notes.md", "view", timeout_seconds=10).startswith("old\n")
+    assert tools.Bash("cat notes.md", "view", timeout_seconds=60).startswith("old\n")
     assert tools.Edit(str(notes), "old", "new").startswith("Successfully")
     # a timeout within the grace, background=True and on_timeout="background" are unchanged
     before = time.monotonic()
-    out = tools.Bash("sleep 2; echo late", "short", timeout_seconds=1)
-    assert out.startswith("Error: Command execution timeout") and time.monotonic() - before < 2
-    out = tools.Bash("sleep 2; echo late", "bg", timeout_seconds=1.5, on_timeout="background")
+    out = tools.Bash(f"{_gated(never)}; echo late", "short", timeout_seconds=1)
+    assert out.startswith("Error: Command execution timeout") and time.monotonic() - before < 20
+    out = tools.Bash(f"{_gated(never)}; echo late", "bg", timeout_seconds=1.5,
+                     on_timeout="background")
     assert out.startswith("Still running after 1.5s") and "timeout_seconds=1.5)" in out
-    for job in list(tools._jobs):
-        tools.bash_job(job, action="kill")
 
 
 def test_grace_falls_back_to_the_foreground_when_no_job_can_start(
@@ -778,7 +867,8 @@ def test_tool_panel_stop_during_the_grace_kills_the_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A foreground command's Stop kills it (as a foreground shell), on the grace path too."""
-    monkeypatch.setattr(DEFAULT_CONFIG, "bash_detach_seconds", 5)
+    # a grace well past the 5 s the job is waited for: a Stop after it would find a job
+    monkeypatch.setattr(DEFAULT_CONFIG, "bash_detach_seconds", 20)
     tools = UsefulTools(work_dir=str(tmp_path))
     outcome: dict[str, object] = {}
 
@@ -787,7 +877,7 @@ def test_tool_panel_stop_during_the_grace_kills_the_command(
         register_tool_call(token)
         try:
             try:
-                outcome["result"] = tools.Bash("sleep 20; echo late", "long", timeout_seconds=30)
+                outcome["result"] = tools.Bash("sleep 40; echo late", "long", timeout_seconds=60)
                 end_tool_call(token)
             except ToolCallInterrupted:
                 outcome["interrupted"] = True
@@ -795,43 +885,63 @@ def test_tool_panel_stop_during_the_grace_kills_the_command(
             unregister_tool_call(token)
 
     thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 5
-    while not tools._jobs and time.monotonic() < deadline:
-        time.sleep(0.05)
-    (job,) = tools._jobs.values()
-    assert thread.ident is not None
-    assert interrupt_tool_call(thread.ident, "Bash") is True
-    thread.join(timeout=30)
-    assert not thread.is_alive() and outcome == {"interrupted": True}, outcome
-    deadline = time.monotonic() + 5
-    while job.returncode() is None and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert job.returncode() is not None and not tools._jobs
+    waiting = threading.Event()
+    try:
+        # the Stop comes once the grace wait has begun, however slow the start
+        with Pause(UsefulTools._follow_job.__code__, functools.partial(_acts, waiting.set)):
+            thread.start()
+            assert waiting.wait(30), "the command never reached the grace wait"
+        (job,) = tools._jobs.values()
+        assert thread.ident is not None
+        assert interrupt_tool_call(thread.ident, "Bash") is True
+        thread.join(timeout=30)
+        assert not thread.is_alive() and outcome == {"interrupted": True}, outcome
+        deadline = time.monotonic() + 5
+        while job.returncode() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert job.returncode() is not None and not tools._jobs
+    finally:
+        if thread.ident is not None and thread.is_alive():
+            interrupt_tool_call(thread.ident, "Bash")
+            thread.join(timeout=30)
+        _kill_jobs(tools)
 
 
 def test_stop_ends_the_grace_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(DEFAULT_CONFIG, "bash_detach_seconds", 5)
     stop = threading.Event()
     tools = UsefulTools(stop_event=stop, work_dir=str(tmp_path))
-    threading.Timer(0.5, stop.set).start()
-    before = time.monotonic()
-    out = tools.Bash("sleep 20; echo late", "long", timeout_seconds=30)
-    assert time.monotonic() - before < 4
-    assert "left running as background job" in out or "exited" in out or out.startswith("Error")
-    for job in list(tools._jobs):
-        tools.bash_job(job, action="kill")
+    # the Stop comes once the job runs and the grace wait has begun: a timer could
+    # fire before the command started, and nothing of the grace was then exercised
+    try:
+        with Pause(UsefulTools._follow_job.__code__, functools.partial(_acts, stop.set)):
+            before = time.monotonic()
+            out = tools.Bash("sleep 20; echo late", "long", timeout_seconds=30)
+        assert time.monotonic() - before < 4, out
+        assert out.startswith("Still running after 5s; left running as background job j"), out
+    finally:
+        _kill_jobs(tools)
 
 
 # --- proposal 7: the batching hint -----------------------------------------
 
 
-def test_batching_hint_once_per_twenty_read_only_calls(tools: UsefulTools) -> None:
+def test_batching_hint_once_per_twenty_read_only_calls(
+    tools: UsefulTools, tmp_path: Path,
+) -> None:
+    before = time.monotonic()
     first = tools.Bash("ls", "list")
-    assert first.endswith(BATCHING_HINT) and first.startswith("notes.md\n")
+    assert first.startswith("notes.md\n")
+    # a call that took 2 s or more under load is rightly given no hint
+    assert first.endswith(BATCHING_HINT) or time.monotonic() - before >= 2, first
+    # the cadence with the call's duration given: a real call that took 2 s under
+    # load got no hint and moved it
+    rated = UsefulTools(work_dir=str(tmp_path))
+    assert rated.batching_hint("Bash", {"command": "ls"}, "x", 0.0) == BATCHING_HINT
     for _ in range(20):
-        assert BATCHING_HINT not in tools.Bash("ls", "list")
-    assert tools.Bash("grep -n old notes.md", "grep").endswith(BATCHING_HINT)
+        assert rated.batching_hint("Bash", {"command": "ls"}, "x", 0.0) == ""
+    assert rated.batching_hint("Bash", {"command": "grep -n old notes.md"}, "x", 0.0) == (
+        BATCHING_HINT)
     # a hint is for Bash calls only, and not for a slow, long or writing one
     assert tools.batching_hint("Read", {}, "x", 0.0) == ""
     assert tools.batching_hint("Bash", {"command": "ls"}, "x", 2.0) == ""
@@ -916,8 +1026,9 @@ def test_uv_run_in_a_worktree_runs_as_the_shared_environments_binary(tmp_path: P
     ):
         assert uv_in_worktree(command, str(worktree)) == (
             None, UV_REWRITTEN_NOTE.format(command=expected), expected)
-    assert tools.Bash("timeout 2 uv run python -c 'print(23)'", "wrapped").startswith(
-        f"ran {repo}/.venv/bin/python -c print(23)\n")
+    if shutil.which("timeout"):  # coreutils: not on a stock macOS PATH
+        assert tools.Bash("timeout 2 uv run python -c 'print(23)'", "wrapped").startswith(
+            f"ran {repo}/.venv/bin/python -c print(23)\n")
     # F3: paths with spaces are quoted (the rewrite runs through the real shell)
     spaced = tmp_path / "repo with spaces"
     (spaced / ".kiss-worktrees" / "kiss_wt-2-def").mkdir(parents=True)

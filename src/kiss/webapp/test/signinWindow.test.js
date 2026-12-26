@@ -19,7 +19,13 @@
 'use strict';
 
 const assert = require('assert');
-const {makePage, send, captureTimers} = require('./simplify2_harness');
+const {
+  makePage,
+  send,
+  captureTimers,
+  ofType,
+  plain,
+} = require('./simplify2_harness');
 
 const SIGNIN = {
   type: 'signin',
@@ -79,7 +85,7 @@ function signinPage() {
  * objects come from another realm, which deepStrictEqual minds).
  */
 function sent(posted, type) {
-  return JSON.parse(JSON.stringify(posted.filter(m => m.type === type)));
+  return plain(ofType(posted, type));
 }
 
 function modal(win) {
@@ -641,6 +647,49 @@ function runTests() {
       send(win, {type: 'signinDone'});
       assert.strictEqual(panel.style.display, 'none');
       assert.strictEqual(doc.activeElement, search, 'the keyboard stays put');
+    } finally {
+      win.close();
+    }
+  }
+
+  // P256-3 audit 2026-12-21: a click whose page had not come when the
+  // connection dropped had its answers sent to the dead connection: the
+  // window said "Starting the sign-in…" for good, over a blank tab.  A
+  // click the transport still owes, and a page already shown, stay.
+  {
+    const {win, posted, tabs} = signinPage();
+    try {
+      const outage = unconfirmed => {
+        send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
+        send(win, {type: 'daemonStatus', connected: true, unconfirmed});
+      };
+      send(win, {type: 'daemonStatus', connected: true});
+      send(win, SIGNIN);
+      buttons(win)[0].click();
+      outage([]);
+      assert.strictEqual(
+        note(win).textContent,
+        'The connection was lost before the sign-in started. Try again.',
+        'BUG - the lost click still starts',
+      );
+      assert.ok(note(win).classList.contains('signin-modal-error'));
+      assert.ok(tabs[0].closed, 'the blank tab is closed');
+      // A late answer of the lost click is no answer of a click any more.
+      const lost = sent(posted, 'signinLogin')[0].attempt;
+      send(win, {type: 'signinUrl', provider: 'google', url: 'https://x/', attempt: lost});
+      assert.strictEqual(pasteRow(win).style.display, 'none');
+
+      // A click made during the outage goes out on the new connection.
+      buttons(win)[1].click();
+      const owed = sent(posted, 'signinLogin')[1];
+      outage([owed]);
+      assert.strictEqual(note(win).textContent, 'Starting the sign-in\u2026');
+      assert.ok(!tabs[1].closed);
+      // Its page came: the outage leaves the paste row to the user.
+      send(win, {type: 'signinUrl', provider: 'apple', url: 'https://a/', attempt: owed.attempt});
+      outage([]);
+      assert.strictEqual(pasteRow(win).style.display, '');
+      assert.ok(note(win).textContent.startsWith('Sign in on the page'));
     } finally {
       win.close();
     }

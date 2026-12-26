@@ -42,8 +42,8 @@ mocks of production code, no synthetic buffers:
 
 The suite skips itself when the acoustic loop is unavailable (no
 input device, not macOS, jsdom missing, the output muted or its
-volume at zero, or the calibration playback inaudible to the
-microphone — headphones, etc.).
+volume at zero, the microphone withheld by macOS, or the calibration
+playback inaudible to the microphone — headphones, etc.).
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ from __future__ import annotations
 import base64
 import json
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,8 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+
+from kiss.core.file_lock import lock_exclusive
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
 WEBAPP_DIR = PROJECT_ROOT / "src" / "kiss" / "webapp"
@@ -83,6 +86,7 @@ const {JSDOM} = require('jsdom');
 
 const MEDIA = process.argv[2];
 const scenario = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const {loadPageScripts} = require(path.join(MEDIA, '..', 'test', 'simplify2_harness'));
 
 let html = fs.readFileSync(path.join(MEDIA, 'chat.html'), 'utf8');
 html = html.replace(/\{\{MODEL_NAME\}\}/g, 'test-model');
@@ -165,9 +169,11 @@ function IOSAudio(src) {
 }
 win.Audio = IOSAudio;
 
-win.eval(fs.readFileSync(path.join(MEDIA, 'api.js'), 'utf8'));
-win.eval(fs.readFileSync(path.join(MEDIA, 'panelCopy.js'), 'utf8'));
-win.eval(fs.readFileSync(path.join(MEDIA, 'main.js'), 'utf8'));
+// The scripts every page gets, from the one list the JS suites keep:
+// main.js needs those before it (it wires the apps of the Apps panel,
+// window.KissApps, when it starts), and a list of this driver's own
+// went stale when the apps were added.
+loadPageScripts(win);
 
 // The user taps the mobile webapp (focusing the box / submitting
 // their question) — the stub then simulates the autoplay-allowed
@@ -278,8 +284,12 @@ def play_data_url_aloud(data_url: str) -> None:
 # It records from "recording" until its input ends, saves what it heard
 # to the file it was given and says "saved" before it stops its stream.
 # One that takes ``RECORDER_SECONDS`` over a step is killed (``_said``,
-# ``record_while``); nothing here makes CoreAudio wait like that when
-# asked to, so no test takes those branches.
+# ``record_while``).  The start waits like that while macOS has no answer
+# to whether the program that started the tests may use the microphone
+# (the suite run by the ``kiss-web`` daemon, 2026-12-25), and the class
+# skips itself for it (``MicrophoneWithheldError``); nothing here makes
+# CoreAudio wait over the other steps when asked to, so no test takes
+# those branches.
 _RECORDER = """
 import sys
 
@@ -302,6 +312,10 @@ with sd.InputStream(samplerate=int(sys.argv[2]), channels=1, callback=on_audio):
 # How long the recorder may take over each of its steps: to start
 # recording, to save what it heard, and to stop.
 RECORDER_SECONDS = 30.0
+
+
+class MicrophoneWithheldError(AssertionError):
+    """The recorder was killed for not having started in ``RECORDER_SECONDS``."""
 
 
 def _said(recorder: subprocess.Popen[str]) -> str:
@@ -336,7 +350,12 @@ def record_while(action) -> np.ndarray:
         ) as recorder:
             assert recorder.stdin is not None
             try:
-                assert _said(recorder) == "recording\n", "the microphone did not start"
+                started = _said(recorder)
+                if not started and recorder.wait() == -signal.SIGKILL:
+                    raise MicrophoneWithheldError(
+                        f"the microphone did not start in {RECORDER_SECONDS:.0f} s"
+                    )
+                assert started == "recording\n", "the microphone did not start"
                 time.sleep(0.4)
                 action()
                 time.sleep(0.4)
@@ -407,19 +426,31 @@ class TestTalkIosMobileSpeakerE2E(unittest.TestCase):
         # own calibration, which then skipped, and one that opened and
         # closed its stream while the first recorded left the first's
         # stop waiting (``_RECORDER``) in one pair of eight.  The lock
-        # goes with its process, however that ends.
-        import fcntl
-
+        # goes with its process, however that ends; a holder that is
+        # stopped or stuck fails the waiter after ten minutes, far
+        # longer than a class run takes.
         lock = AUDIO_LOCK.open("w")
         cls.addClassCleanup(lock.close)
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        recording = record_while(
-            lambda: subprocess.run(
-                ["say", "calibration check one two three"],
-                check=True,
-                timeout=60,
+        try:
+            lock_exclusive(lock, timeout=600)
+        except TimeoutError:
+            raise AssertionError(
+                f"another test process held the real-audio lock {AUDIO_LOCK} for 10 minutes"
+            ) from None
+        try:
+            recording = record_while(
+                lambda: subprocess.run(
+                    ["say", "calibration check one two three"],
+                    check=True,
+                    timeout=60,
+                )
             )
-        )
+        except MicrophoneWithheldError as withheld:
+            raise unittest.SkipTest(
+                f"{withheld}: macOS holds it until somebody at the screen answers whether"
+                " the program that started the tests may use the microphone"
+                " (System Settings > Privacy & Security > Microphone)"
+            ) from None
         lead_in = recording[: int(0.3 * SAMPLE_RATE)]
         cls.noise_floor = float(np.sqrt(np.mean(lead_in * lead_in)))
         speech_rms = float(np.percentile(frame_rms(recording), 95))

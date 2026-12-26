@@ -15,41 +15,27 @@ from __future__ import annotations
 
 import os
 import stat
-import tempfile
+import threading
 import unittest
-from pathlib import Path
+from functools import partial
+from typing import Any
 
 from kiss.server import tricks
 from kiss.tests.conftest import is_root, posix_only
+from kiss.tests.server.promptlet_harness import TricksHome
 
 
 @posix_only("file permission bits")
 @unittest.skipIf(is_root(), "root reads a permission-less file")
-class TestUnreadableMyInjection(unittest.TestCase):
+class TestUnreadableMyInjection(TricksHome):
     """Every editing helper refuses an unreadable file with the same message."""
 
     def setUp(self) -> None:
-        self._saved = {k: os.environ.get(k) for k in ("KISS_HOME", "KISS_INJECTIONS_PATH")}
-        # Cleanups run after ``tearDown`` restored the file's permission bits.
-        home = tempfile.TemporaryDirectory(prefix="kiss_unreadable_trick_")
-        self.addCleanup(home.cleanup)
-        self.kiss_dir = Path(home.name) / ".kiss"
-        self.kiss_dir.mkdir(parents=True)
-        bundled = self.kiss_dir / "bundled_INJECTIONS.md"
-        bundled.write_text("## Trick\n\nBundled.\n", encoding="utf-8")
-        os.environ["KISS_HOME"] = str(self.kiss_dir)
-        os.environ["KISS_INJECTIONS_PATH"] = str(bundled)
-        self.user_file = self.kiss_dir / "MY_INJECTION.md"
+        super().setUp()
         self.user_file.write_text("## Trick\n\nMine.\n", encoding="utf-8")
         self.user_file.chmod(0)
-
-    def tearDown(self) -> None:
-        self.user_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
-        for k, v in self._saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        # Runs before the home is removed.
+        self.addCleanup(self.user_file.chmod, stat.S_IRUSR | stat.S_IWUSR)
 
     def test_add_delete_edit_report_unreadable_file(self) -> None:
         """Each helper answers with the read refusal and leaves the file alone."""
@@ -59,6 +45,45 @@ class TestUnreadableMyInjection(unittest.TestCase):
         self.assertEqual(tricks.edit_my_injection_trick("Mine.", "Yours."), message)
         self.user_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
         self.assertEqual(self.user_file.read_text(encoding="utf-8"), "## Trick\n\nMine.\n")
+
+
+def _call_into(results: dict[str, Any], name: str, call: Any) -> None:
+    results[name] = call()
+
+
+@posix_only("named pipes")
+class TestPipeAsMyInjection(TricksHome):
+    """A named pipe at ``MY_INJECTION.md`` is refused, not waited on forever."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.pipe = self.user_file
+        os.mkfifo(self.pipe)
+
+    def _release_blocked_reader(self) -> None:
+        # An unfixed read waits in ``open`` for a writer: be that writer.
+        try:
+            os.close(os.open(self.pipe, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+
+    def test_reader_and_editor_refuse_a_pipe(self) -> None:
+        """The trick list skips the pipe and an add reports it unreadable, both at once."""
+        results: dict[str, Any] = {}
+        calls = {
+            "read": tricks.read_tricks_data,
+            "add": partial(tricks.append_my_injection_trick, "New."),
+        }
+        for name, call in calls.items():
+            worker = threading.Thread(target=_call_into, args=(results, name, call), daemon=True)
+            worker.start()
+            worker.join(5)
+            if worker.is_alive():
+                self._release_blocked_reader()
+                worker.join(5)
+                self.fail(f"{name} blocked on the pipe")
+        self.assertEqual(results["read"]["userCount"], 0)
+        self.assertEqual(results["add"], "Could not read ~/.kiss/MY_INJECTION.md")
 
 
 if __name__ == "__main__":

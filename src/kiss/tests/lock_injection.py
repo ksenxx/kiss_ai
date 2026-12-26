@@ -15,7 +15,8 @@ through :func:`~kiss.core.locked.locked_call`.
 hundreds of interrupts are injected, then asserts the worker exited
 and that every lock the path takes is free.  The server, sorcar and
 core injection tests all build on it; the per-path drivers stay in
-the test files.
+the test files.  A leaked lock would wedge the pytest process, so a
+suite runs its hammer in a child process: :func:`run_in_child`.
 
 The standard library's own waits (``Event.wait``, ``Queue.get``,
 ``Future.result``, ``Thread.start``) take their lock through
@@ -38,6 +39,7 @@ from types import CodeType, FrameType
 from typing import Any
 
 from kiss.core import tool_interrupt
+from kiss.core.processes import run_process_group
 from kiss.server import agent_state
 
 INJECTIONS = 300
@@ -169,6 +171,8 @@ class Hammered(threading.Thread):
     for good.  ``Thread.start`` returns once ``_started`` is set, before
     the bootstrap's ``with``, so a freshly started worker was in exactly
     that window when the first injection reached it under load.
+    Any other exception of *call* ends the thread and is kept in
+    ``error``, for the hammer to re-raise.
     """
 
     def __init__(self, call: Callable[[], object]) -> None:
@@ -176,6 +180,7 @@ class Hammered(threading.Thread):
         self.call = call
         self.stop = threading.Event()
         self.in_call = False
+        self.error: BaseException | None = None
 
     def run(self) -> None:
         while not self.stop.is_set():
@@ -184,6 +189,9 @@ class Hammered(threading.Thread):
                 self.call()
             except KeyboardInterrupt:
                 pass
+            except BaseException as exc:  # noqa: BLE001 -- re-raised by hammer()
+                self.error = exc
+                return
             finally:
                 self.in_call = False
 
@@ -224,6 +232,9 @@ def hammer(
 ) -> None:
     """Inject ``INJECTIONS`` interrupts into a thread looping *call*; *locks* stay free.
 
+    An exception of *call* other than the injected ``KeyboardInterrupt``
+    ends the run and is re-raised here.
+
     ``agent_state.STATE_LOCK`` is always checked too.  With *contend*,
     a :class:`Contender` holds that lock in 1 ms bursts for the whole
     run and is stopped before the locks are checked.  A lock is leaked
@@ -261,6 +272,8 @@ def hammer(
             attempts += 1
             time.sleep(0.0005)
             if not worker.is_alive():
+                if worker.error is not None:
+                    break
                 worker = Hammered(call)
                 worker.start()
             if worker.in_call:
@@ -273,9 +286,43 @@ def hammer(
     finally:
         gc.enable()
         threading.excepthook = previous_hook
+    if worker.error is not None:
+        raise worker.error
     assert not worker.is_alive(), "the worker hung on a lock"
     assert contender is None or not contender.is_alive(), "the contender hung on a leaked lock"
     assert delivered > INJECTIONS // 2, "the interrupts did not reach the worker"
     locks = {"STATE_LOCK": agent_state.STATE_LOCK, **locks}
     leaked = [name for name, lock in locks.items() if not lock_is_free(lock, within=5.0)]
     assert not leaked, f"an interrupt leaked {leaked}"
+
+
+def run_in_child(module: str, call: str, timeout: float, **env: str) -> str:
+    """Run ``<module>.<call>`` in a child Python process; it must exit 0 within *timeout*.
+
+    The child imports this checkout's ``kiss``, not another one's
+    editable install (``source_pinned_env``), and at the deadline its
+    whole process group is killed, the processes it started included
+    (:func:`~kiss.core.processes.run_process_group`).
+
+    Args:
+        module: The module holding the child's body: the calling suite's ``__name__``.
+        call: The call the child makes in *module*, as source: ``"run_hammer('prune')"``.
+        timeout: Seconds the child may run.
+        env: Variables to set in the child's environment (``KISS_HOME``).
+
+    Returns:
+        What the child wrote to its standard output.
+
+    Raises:
+        AssertionError: When the child exited with another status; the
+            message ends with the tail of its stderr.
+        subprocess.TimeoutExpired: When the child was still running at the deadline.
+    """
+    # Imported here: the child imports this module, and the conftest sets up a session
+    # home of its own on import.
+    from kiss.tests.conftest import source_pinned_env
+
+    args = [sys.executable, "-c", f"import {module} as m; m.{call}"]
+    proc = run_process_group(args, timeout, env=source_pinned_env(**env))
+    assert proc.returncode == 0, f"{call}: {proc.stderr[-3000:]}"
+    return proc.stdout

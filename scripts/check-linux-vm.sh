@@ -27,8 +27,8 @@
 # The user "tester" has no sudo.  Then:
 #
 #   1. the installer runs for tester at a terminal over ssh, from the home
-#      directory, and scripts/check-linux-install.sh, which the installer
-#      ships, checks the app in a new session;
+#      directory, and scripts/check-linux-install.sh, copied into the
+#      machine, checks the app in a new session;
 #   2. the machine restarts, and the daemon must serve the app again while
 #      tester is not logged in;
 #   3. the installer runs again on a display (Xvfb), as typed into a
@@ -47,8 +47,11 @@ set -euo pipefail
 
 VM="kiss-linux-check-$$"
 SETUP="$(cd "$(dirname "$0")" && pwd)/linux-run/desktop-setup.sh"
-# In tester's home directory, where an ssh command starts.
-CHECK=.kiss/kiss_pkg/scripts/check-linux-install.sh
+# The check of the installed app and where it goes, in tester's home
+# directory, where an ssh command starts: the installer deletes the
+# sources it unpacked, its copy of the check too.
+CHECK_SOURCE="$(cd "$(dirname "$0")" && pwd)/check-linux-install.sh"
+CHECK=check-linux-install.sh
 SSH_OPTIONS=()  # how ssh reaches the machine, once it runs
 
 die() {
@@ -97,8 +100,11 @@ start_machine() {
         || die "lima could not start a machine of the template $1"
     # ssh as lima set it up for the machine, without the connection lima
     # keeps open as the administrator: a login as tester must not reuse it.
+    # A machine that stops answering ends a connection within a minute, so
+    # the waits below keep to their deadlines.
     SSH_OPTIONS=(-F "$(limactl list "$VM" --format '{{.SSHConfigFile}}')"
-        -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR)
+        -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR
+        -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
     admin 'sudo sh -s display' < "$SETUP"
     # tester logs in with the key lima gave the administrator (restorecon:
     # the label SELinux wants on the file, where the machine has SELinux).
@@ -114,8 +120,9 @@ restart_machine() {
     old="$(admin 'cat /proc/sys/kernel/random/boot_id')"
     admin 'sudo systemctl reboot' || true  # ssh can end with the machine
     SECONDS=0
+    # timeout: wget's own --timeout bounds each read, not a page sent slowly.
     until [ -n "$new" ] && [ "$new" != "$old" ] \
-        && admin 'wget -qO- http://127.0.0.1:8787/ | grep -q "KISS Sorcar"'; do
+        && admin 'timeout 15 wget -q --tries=1 --timeout=10 -O- http://127.0.0.1:8787/ | grep -q "KISS Sorcar"'; do
         [ "$SECONDS" -lt 300 ] || die "the daemon does not serve the app after the restart of the machine"
         sleep 5
         new="$(admin 'cat /proc/sys/kernel/random/boot_id' 2> /dev/null || true)"
@@ -146,12 +153,17 @@ install_on_display() {
     # Run the installer again as typed into a terminal window of the
     # desktop, which has a display and nothing of ssh (by which install.sh
     # tells a remote machine), and check the app's window and launcher.
-    tester 'nohup Xvfb :99 -screen 0 1440x900x24 > /dev/null 2>&1 &'
+    tester 'nohup Xvfb :99 -screen 0 1440x900x24 < /dev/null > /dev/null 2>&1 &'
+    SECONDS=0
+    until tester 'DISPLAY=:99 timeout 5 xwininfo -root > /dev/null 2>&1'; do
+        [ "$SECONDS" -lt 30 ] || die "the display :99 did not come up"
+        sleep 1
+    done
     at_terminal 'env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY DISPLAY=:99 bash ~/Downloads/KISS-Sorcar-Linux.run' \
         || die "the installer failed on the display"
     # The window's class is the one the launcher names (--class).
     SECONDS=0
-    until tester 'DISPLAY=:99 xwininfo -root -tree | grep -q kiss-sorcar'; do
+    until tester 'DISPLAY=:99 timeout 5 xwininfo -root -tree | grep -q kiss-sorcar'; do
         [ "$SECONDS" -lt 30 ] || die "the app did not open its window on the display"
         sleep 2
     done
@@ -164,7 +176,7 @@ install_on_display() {
 }
 
 main() {
-    local template key_name installer
+    local template key_name installer version
     case "${1:-}" in
         -h|--help) usage; exit 0 ;;
         "") usage >&2; exit 2 ;;
@@ -176,23 +188,27 @@ main() {
     # ${!key_name}: the value of the variable that $key_name names.
     [ -z "$key_name" ] || [ -n "${!key_name:-}" ] || die "the environment variable $key_name holds no API key"
     [ -f "$installer" ] || die "no such installer: $installer"
+    # The installer names its version at its top (scripts/linux-run/header.sh).
+    version="$(head -n 10 "$installer" | sed -n 's/^# KISS Sorcar \([^ ]*\) for Linux:.*/\1/p')"
+    [ -n "$version" ] || die "$installer does not name the version it installs"
 
     # Before the start: one that fails halfway can leave the machine behind.
     trap remove_vm EXIT
     start_machine "$template"
     # tester's own file, in the folder a browser downloads into.
     tester 'cat > ~/Downloads/KISS-Sorcar-Linux.run' < "$installer"
+    tester "cat > $CHECK" < "$CHECK_SOURCE"
 
     echo "== the installer on a new machine, at a terminal over ssh"
     at_terminal 'bash ~/Downloads/KISS-Sorcar-Linux.run' || die "the installer failed"
-    tester "bash $CHECK" || die "the check of the installed app failed"
+    tester "KISS_CHECK_VERSION='$version' bash $CHECK" || die "the check of the installed app failed"
     echo "== the machine restarts"
     restart_machine
     echo "The daemon serves the app again, and tester is not logged in"
     [ -z "$key_name" ] || save_key "$key_name"
     echo "== the installer again, on a display"
     install_on_display "$template"
-    tester "KISS_CHECK_MODEL='${KISS_CHECK_MODEL:-}' bash $CHECK ${key_name:+--tasks}" \
+    tester "KISS_CHECK_VERSION='$version' KISS_CHECK_MODEL='${KISS_CHECK_MODEL:-}' bash $CHECK ${key_name:+--tasks}" \
         || die "the check of the installed app failed after the second install"
     echo "PASS: the installer works in a virtual machine of $template ($(admin 'uname -m'))"
 }

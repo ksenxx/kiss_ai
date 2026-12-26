@@ -28,6 +28,7 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.tests.persistence_helpers import keep_leftover_worker
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     CapturePrinter,
@@ -70,21 +71,23 @@ def test_stop_during_the_summarizer_call_ends_the_run(env: IsolatedKissHome) -> 
     summarizer_requests: list[dict[str, Any]] = []
     summarizer_started = threading.Event()
     release = threading.Event()
+    stop_event = threading.Event()
+    # Per summarizer reply: whether the test released it (not the
+    # gate's timeout) and whether the Stop was already set by then.
+    replies: list[tuple[bool, bool]] = []
 
     def responder(request: dict[str, Any]) -> dict[str, Any]:
         if "# Summarizer" in request_text(request):
             summarizer_requests.append(request)
             summarizer_started.set()
-            release.wait(timeout=30)
+            replies.append((release.wait(timeout=30), stop_event.is_set()))
             return _text_response("still thinking about the digest")
         return tool_call_response(
             "Bash", {"command": "echo working", "description": "executor step"},
         )
 
-    server = StandInModelServer(responder)
     printer = CapturePrinter()
     agent = SorcarAgent("f3-summarizer")
-    stop_event = threading.Event()
     outcome: dict[str, Any] = {}
 
     def run_agent() -> None:
@@ -103,20 +106,27 @@ def test_stop_during_the_summarizer_call_ends_the_run(env: IsolatedKissHome) -> 
         except BaseException as exc:  # noqa: BLE001 — recorded for assertions
             outcome["error"] = exc
 
-    thread = threading.Thread(target=run_agent, daemon=True)
-    thread.start()
+    server = StandInModelServer(responder)
     try:
-        assert wait_for(summarizer_started.is_set), "the summarizer never called the model"
-        stop_event.set()
-        release.set()
-        thread.join(timeout=10)
-        assert not thread.is_alive(), "the run survived a Stop set during the summarizer"
+        thread = threading.Thread(target=run_agent, daemon=True)
+        thread.start()
+        try:
+            assert wait_for(summarizer_started.is_set), "the summarizer never called the model"
+            stop_event.set()
+            release.set()
+            thread.join(timeout=10)
+            assert not thread.is_alive(), "the run survived a Stop set during the summarizer"
+        finally:
+            stop_event.set()
+            release.set()
+            thread.join(timeout=30)
+            if thread.is_alive():
+                # The isolated home is then retired only once the run has ended.
+                keep_leftover_worker(thread)
     finally:
-        stop_event.set()
-        release.set()
-        thread.join(timeout=30)
         server.stop()
 
+    assert replies == [(True, True)], "the summarizer's call was not held until the Stop"
     assert len(summarizer_requests) == 1, "the summarizer took a step after the Stop"
     tools = [t["function"]["name"] for t in summarizer_requests[0]["tools"]]
     assert tools == ["finish"], tools

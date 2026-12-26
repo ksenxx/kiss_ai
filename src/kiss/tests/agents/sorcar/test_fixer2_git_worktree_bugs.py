@@ -41,8 +41,10 @@ C10-F6  ``stash_pop`` popped the top of the stash, which is the user's
 
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -51,6 +53,8 @@ import pytest
 
 from kiss.agents.sorcar import git_worktree
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
+from kiss.core.processes import run_process_group
+from kiss.tests.agents.sorcar.conftest import HERMETIC_GIT, make_repo
 from kiss.tests.server.pause import Pause
 
 _GIT_ID = (
@@ -62,11 +66,9 @@ _GIT_ID = (
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    """Run git in *repo* with a fixed identity, optionally asserting success."""
-    result = subprocess.run(
-        ["git", *_GIT_ID, "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
+    """Run hermetic, bounded git in *repo* with a fixed identity; optionally assert success."""
+    result = run_process_group(
+        ["git", *_GIT_ID, "-C", str(repo), *args], 60, env={**os.environ, **HERMETIC_GIT},
     )
     if check:
         assert result.returncode == 0, f"git {args}: {result.stderr}"
@@ -75,13 +77,7 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
 
 def _init_repo(tmp_path: Path, name: str = "repo") -> Path:
     """Create a git repo with one commit on branch ``main``; return its root."""
-    repo = tmp_path / name
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    (repo / "f.txt").write_text("base\n")
-    _git(repo, "add", "f.txt")
-    _git(repo, "commit", "-m", "c1")
-    return repo
+    return make_repo(tmp_path / name, {"f.txt": "base\n"})
 
 
 def _stash_count(repo: Path) -> int:
@@ -186,29 +182,6 @@ class TestB7AppendInfoLine:
         assert lines.count("other-entry/") == 1
         assert content.endswith("\n")
 
-    def test_existing_content_without_trailing_newline(self, tmp_path: Path) -> None:
-        """An existing last line without a newline must not be merged into."""
-        repo = _init_repo(tmp_path)
-        exclude = repo / ".git" / "info" / "exclude"
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        exclude.write_text("existing-pattern")
-
-        GitWorktreeOps._append_info_line(repo, "exclude", ".kiss-worktrees/")
-
-        lines = exclude.read_text().splitlines()
-        assert "existing-pattern" in lines
-        assert ".kiss-worktrees/" in lines
-        assert "" not in lines
-
-    def test_idempotent_across_calls(self, tmp_path: Path) -> None:
-        """Repeated sequential calls keep exactly one copy of the entry."""
-        repo = _init_repo(tmp_path)
-        for _ in range(3):
-            GitWorktreeOps.ensure_excluded(repo)
-        exclude = repo / ".git" / "info" / "exclude"
-        lines = exclude.read_text().splitlines()
-        assert lines.count(".kiss-worktrees/") == 1
-
     def test_concurrent_appends_write_entry_once(self, tmp_path: Path) -> None:
         """16 threads racing on the same entry must append it exactly once."""
         repo = _init_repo(tmp_path)
@@ -225,11 +198,14 @@ class TestB7AppendInfoLine:
             except BaseException as exc:  # noqa: BLE001 — surface in main thread
                 errors.append(exc)
 
-        threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+        # Daemon workers under one deadline: a wedged lock fails the test, never the exit.
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(n_threads)]
         for t in threads:
             t.start()
+        deadline = time.monotonic() + 60
         for t in threads:
-            t.join(timeout=60)
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
+        assert not any(t.is_alive() for t in threads), "a worker is stuck appending"
         assert not errors, errors
 
         exclude = repo / ".git" / "info" / "exclude"

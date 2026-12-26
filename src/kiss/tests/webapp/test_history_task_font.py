@@ -11,7 +11,6 @@ import pytest
 from playwright.sync_api import expect, sync_playwright
 
 from kiss.agents.sorcar import persistence
-from kiss.agents.sorcar.machines import local_machine_name
 from kiss.tests.conftest import goto_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
 from kiss.tests.webapp.test_history_filter_menu import pick_filter_option
@@ -62,7 +61,13 @@ def test_history_task_text_matches_chat_header(theme: str, tmp_path: Path) -> No
                 expect(header).to_be_visible()
                 header_font = header.evaluate(_FONT)
                 assert header_font[2] == "400"
-                label = f"done 3 hours ago · {local_machine_name()}"
+                # Under the separator of its day: the hour and minute the
+                # task ended, and no machine for a task of this one.
+                label = "done · " + page.evaluate(
+                    "ms => new Intl.DateTimeFormat("
+                    "[], {hour: '2-digit', minute: '2-digit'}).format(ms)",
+                    finished,
+                )
                 expect(page.locator(".history-chat-header > .sidebar-item-sub")).to_have_text(label)
                 # The "Show details" chevron left of the chat's "…" button
                 # unfolds its task rows (a click on the header itself opens

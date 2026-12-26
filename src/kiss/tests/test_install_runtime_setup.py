@@ -47,20 +47,15 @@ from pathlib import Path
 import pytest
 from websockets.asyncio.server import ServerConnection
 
+from kiss.core.processes import run_process_group
 from kiss.tests.conftest import find_free_port, posix_only
 from kiss.tests.local_ws import fake_daemon
+from kiss.tests.test_install_open_webapp import install_sh_block
 
 pytestmark = posix_only("runs the runtime-setup block of install.sh under bash")
 
 REPO = Path(__file__).resolve().parents[3]
 INSTALL = REPO / "install.sh"
-_BEGIN = "# BEGIN: kiss-runtime-setup"
-_END = "# END: kiss-runtime-setup"
-_PROBLEMS_BEGIN = "# BEGIN: kiss-install-problems"
-_PROBLEMS_END = "# END: kiss-install-problems"
-# ``stop_running_app``, which follows the runtime block and calls its functions.
-_STOP_BEGIN = "# BEGIN: kiss-stop-running-app"
-_STOP_END = "# END: kiss-stop-running-app"
 # What ``uname -s`` prints in Git Bash on Windows.
 _GIT_BASH = "MINGW64_NT-10.0-26100"
 # ``cygpath -u -f -``: the Windows paths on stdin, as Git Bash spells them.
@@ -99,13 +94,22 @@ _TOOLS = (
     "find",
     "mktemp",
 )
+# Host settings that change what the block does; a run never inherits them
+# (nor any ``KISS_*`` / ``_KISS_*`` knob, nor a proxy setting: the downloads
+# the tests serve are on loopback): a test that wants one sets it.
+_HOST_SETTINGS = (
+    "WGETRC", "CURL_HOME", "XDG_CONFIG_HOME", "BASH_ENV", "ENV",
+    "VSCODE_IPC_HOOK_CLI", "VSCODE_GIT_IPC_HANDLE", "TERM_PROGRAM",
+)
 
 
-def _block(src: str, begin_marker: str, end_marker: str) -> str:
-    """Return the verbatim block of ``install.sh`` between the two markers."""
-    assert begin_marker in src, f"install.sh missing '{begin_marker}'"
-    begin = src.index("\n", src.index(begin_marker)) + 1
-    return src[begin : src.index(end_marker, begin)]
+def _inherited(name: str) -> bool:
+    """Whether a run of the block inherits the test's environment variable *name*."""
+    return not (
+        name.startswith(("KISS_", "_KISS_"))
+        or name in _HOST_SETTINGS
+        or name.lower().endswith("_proxy")
+    )
 
 
 def _runtime_block() -> str:
@@ -114,8 +118,7 @@ def _runtime_block() -> str:
     Preceded by the ``kiss-install-problems`` block (``warn``, ``fail``,
     ``record_problem``), which the runtime block's restart logic calls.
     """
-    src = INSTALL.read_text(encoding="utf-8")
-    return _block(src, _PROBLEMS_BEGIN, _PROBLEMS_END) + _block(src, _BEGIN, _END)
+    return install_sh_block("kiss-install-problems") + install_sh_block("kiss-runtime-setup")
 
 
 class Sandbox:
@@ -134,15 +137,40 @@ class Sandbox:
             if real:
                 (self.tools / tool).symlink_to(real)
         self.calls = tmp_path / "calls.log"
-        self.pids = tmp_path / "daemon.pids"
+        # A stand-in daemon runs only while this file exists (see project()).
+        self.keepalive = tmp_path / "daemon.keepalive"
+        self.keepalive.touch()
+        # Each stand-in daemon holds a shared lock on this file while it runs.
+        self.daemons_lock = tmp_path / "daemons.lock"
         self.port = find_free_port()
         self.workdir = tmp_path / "work"
         self.workdir.mkdir()
 
+    def stop_daemons(self, timeout: float = 10) -> None:
+        """Remove the keepalive file and wait until every stand-in daemon has exited.
+
+        A daemon exits within 0.1 s of the removal (2.5 s when it is
+        stopping slowly), also while it backs off from a busy port; the
+        exclusive lock on :attr:`daemons_lock` is granted once none holds
+        its shared one, which the kernel drops when the process ends.
+        """
+        import fcntl  # POSIX-only: a module-level import breaks collection on Windows
+
+        self.keepalive.unlink()
+        deadline = time.monotonic() + timeout
+        with open(self.daemons_lock, "a") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    assert time.monotonic() < deadline, "a stand-in daemon outlived its test"
+                    time.sleep(0.05)
+
     def stub(self, name: str, body: str, log: bool = True) -> Path:
         """Install an executable bash stub; with *log* it records its argv in ``calls``."""
         path = self.stubs / name
-        logline = f'echo "{name} $*" >> {str(self.calls)!r}\n' if log else ""
+        logline = f'echo "{name} $*" >> {shlex.quote(str(self.calls))}\n' if log else ""
         path.write_text("#!/bin/bash\n" + logline + textwrap.dedent(body), encoding="utf-8")
         path.chmod(0o755)
         return path
@@ -163,7 +191,9 @@ class Sandbox:
         (it imports ``kiss``) and ``.venv/bin/kiss-web`` is a stand-in
         daemon: it records its working directory, listens on
         ``$KISS_WEB_PORT`` and then writes the endpoint file (with its
-        pid) under its home.  Like the real daemon
+        pid) under its home, by rename as the real one does.  It runs
+        while the sandbox's keepalive file exists, which the fixture
+        removes at the end of the test (:meth:`stop_daemons`).  Like the real daemon
         (``RemoteAccessServer._bind_listeners``) it retries a bind the
         port is still held for: a daemon a second install has just sent
         SIGTERM may not have died yet; one started while
@@ -180,7 +210,9 @@ class Sandbox:
             bin_dir = project / ".venv" / "bin"
             bin_dir.mkdir(parents=True)
             python = bin_dir / "python"
-            python.write_text(f'#!/bin/bash\nexec {sys.executable!r} "$@"\n', encoding="utf-8")
+            python.write_text(
+                f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8",
+            )
             python.chmod(0o755)
             daemon = bin_dir / "kiss-web"
             daemon.write_text(
@@ -190,15 +222,25 @@ class Sandbox:
                     home="${{KISS_HOME:-$HOME/.kiss}}"
                     mkdir -p "$home"
                     echo "$PWD" > "$home/kiss-web.cwd"
-                    echo "$$" >> {str(self.pids)!r}
-                    exec "$(dirname "$0")/python" -c 'import errno, json, os, signal
+                    exec "$(dirname "$0")/python" -c 'import errno, fcntl, json, os, signal
                     import socket, sys, time
+                    lifetime = open(sys.argv[5], "a")
+                    fcntl.flock(lifetime, fcntl.LOCK_SH)
+                    def stay(seconds):
+                        end = time.monotonic() + seconds
+                        while os.path.exists(sys.argv[4]):
+                            if time.monotonic() >= end:
+                                return
+                            time.sleep(0.05)
+                        sys.exit(0)
                     def stop_slowly(signum, frame):
                         time.sleep(2.5)
                         os._exit(0)
                     signal.signal(signal.SIGHUP, signal.SIG_DFL)
                     if os.path.exists(sys.argv[3]):
                         signal.signal(signal.SIGTERM, stop_slowly)
+                    if not os.path.exists(sys.argv[4]):
+                        sys.exit(0)
                     s = socket.socket()
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     for delay in (0.5, 1.0, 2.0, 4.0, 8.0, 0):
@@ -208,12 +250,17 @@ class Sandbox:
                         except OSError as exc:
                             if exc.errno != errno.EADDRINUSE or not delay:
                                 raise
-                            time.sleep(delay)
+                            stay(delay)
                     s.listen()
+                    stay(0)
                     endpoint = {{"url": "wss://127.0.0.1:1/", "token": "t", "pid": os.getpid()}}
-                    with open(sys.argv[2], "w") as f:
+                    with open(sys.argv[2] + ".tmp", "w") as f:
                         json.dump(endpoint, f, indent=2)
-                    time.sleep(120)' "$0" "$home/sorcar-local.json" "$home/kiss-web.slow-stop"
+                    os.replace(sys.argv[2] + ".tmp", sys.argv[2])
+                    deadline = time.monotonic() + 120
+                    while os.path.exists(sys.argv[4]) and time.monotonic() < deadline:
+                        time.sleep(0.1)' "$0" "$home/sorcar-local.json" "$home/kiss-web.slow-stop" \
+                        {shlex.quote(str(self.keepalive))} {shlex.quote(str(self.daemons_lock))}
                     """
                 ),
                 encoding="utf-8",
@@ -238,47 +285,28 @@ class Sandbox:
         that daemon is a bash script that starts a Python interpreter,
         and on a machine running the whole suite it has missed a 20 s
         wait (tests that expect the wait to expire set a shorter one).
-        The subprocess *timeout* stays above it.
+        The subprocess *timeout* stays above it; at the timeout the
+        bash is killed with its whole process group.  The environment
+        is the test's own minus the host settings the block reads
+        (:func:`_inherited`), plus *env*.
         """
         script = (
             "set -eo pipefail\n"
-            f"export HOME={str(self.home)!r}\n"
-            f"export PATH={str(self.stubs)!r}:{str(self.tools)!r}\n"
-            f"PROJECT_DIR={str(REPO)!r}\n"
+            f"export HOME={shlex.quote(str(self.home))}\n"
+            f"export PATH={shlex.quote(f'{self.stubs}:{self.tools}')}\n"
+            f"PROJECT_DIR={shlex.quote(str(REPO))}\n"
             f"export KISS_WEB_PORT={self.port}\n"
-            'export KISS_WEB_START_TIMEOUT="${KISS_WEB_START_TIMEOUT:-60}"\n'
             + _runtime_block()
             + "\n"
             + textwrap.dedent(commands)
         )
-        full_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("KISS_HOME", "KISS_SORCAR_LOCAL", "KISS_WEB_PORT")
-        }
-        full_env["SHELL"] = "/bin/bash"
+        full_env = {k: v for k, v in os.environ.items() if _inherited(k)}
+        full_env.update(SHELL="/bin/bash", KISS_WEB_START_TIMEOUT="60")
         full_env.update(env or {})
         argv = ["bash", "-c", script]
         if terminal:
             argv = [sys.executable, "-c", "import pty, sys; pty.spawn(sys.argv[1:])", *argv]
-        return subprocess.run(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=full_env,
-            check=False,
-        )
-
-    def kill_daemons(self) -> None:
-        if not self.pids.exists():
-            return
-        for line in self.pids.read_text(encoding="utf-8").split():
-            try:
-                os.kill(int(line), 9)
-            except (OSError, ValueError):
-                pass
+        return run_process_group(argv, timeout, env=full_env)
 
 
 @pytest.fixture
@@ -287,16 +315,25 @@ def sandbox(tmp_path: Path):
     try:
         yield box
     finally:
-        box.kill_daemons()
+        box.stop_daemons()
 
 
 def _wait_port(port: int, timeout: float = 10) -> bool:
+    """Return whether a connect to *port* succeeds within *timeout* seconds.
+
+    Each connect is bounded too: a listener whose accept queue is full
+    leaves a connect hanging.
+    """
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         with socket.socket() as s:
-            if s.connect_ex(("127.0.0.1", port)) == 0:
+            s.settimeout(min(0.5, remaining))
+            try:
+                s.connect(("127.0.0.1", port))
                 return True
-        time.sleep(0.05)
+            except OSError:  # refused, or timed out
+                pass
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
     return False
 
 
@@ -319,15 +356,24 @@ def test_fetch_downloads_with_curl_or_with_wget(sandbox: Sandbox, tool: str) -> 
     served = sandbox.root / "served"
     served.mkdir()
     (served / "file.txt").write_text("payload\n")
-    handler = partial(SimpleHTTPRequestHandler, directory=str(served))
+    # A client that stalls mid-request is dropped after 10 s, and the accept
+    # has a deadline: a connection select announced may be gone by then.
+    bounded = type("Bounded", (SimpleHTTPRequestHandler,), {"timeout": 10})
+    handler = partial(bounded, directory=str(served))
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        server.socket.settimeout(0.5)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         url = f"http://127.0.0.1:{server.server_port}"
-        res = sandbox.run(
-            f'fetch {url}/file.txt; fetch {url}/file.txt "$HOME/saved"; cat "$HOME/saved"; '
-            f'fetch {url}/missing 2>/dev/null || echo "rc=$?"'
-        )
-        server.shutdown()
+        try:
+            res = sandbox.run(
+                f'fetch {url}/file.txt; fetch {url}/file.txt "$HOME/saved"; cat "$HOME/saved"; '
+                f'fetch {url}/missing 2>/dev/null || echo "rc=$?"'
+            )
+        finally:
+            server.shutdown()
+            thread.join(10)
+    assert not thread.is_alive(), "the fetch server's serving loop did not stop"
     failed = {"curl": "rc=22", "wget": "rc=8"}[tool]
     assert res.stdout == f"payload\npayload\n{failed}\n", res.stdout + res.stderr
 
@@ -409,13 +455,13 @@ def old_uv(tmp_path_factory: pytest.TempPathFactory) -> Path:
     curl) or takes more than ten minutes.
     """
     directory = tmp_path_factory.mktemp("old-uv")
-    download = "set -o pipefail; curl -LsSf https://astral.sh/uv/0.5.0/install.sh | sh"
+    download = (
+        "set -o pipefail; curl --connect-timeout 30 --max-time 300 -LsSf "
+        "https://astral.sh/uv/0.5.0/install.sh | sh"
+    )
     env = {**os.environ, "UV_UNMANAGED_INSTALL": str(directory)}
     try:
-        done = subprocess.run(
-            ["bash", "-c", download], capture_output=True, text=True, env=env, timeout=600,
-            check=False,
-        )
+        done = run_process_group(["bash", "-c", download], 600, env=env)
     except subprocess.TimeoutExpired:
         pytest.skip("uv 0.5.0 could not be downloaded in ten minutes")
     if done.returncode != 0:
@@ -836,38 +882,20 @@ exit 0
 """
 
 
-async def _busy_handler(ws: ServerConnection) -> None:
-    """Answer the active-tasks probe like a daemon with one task running.
+async def _tasks_handler(count: int, record: Path | None, ws: ServerConnection) -> None:
+    """Answer the active-tasks probe like a daemon with *count* tasks running.
 
-    It names no ``restartPendingFile``: a daemon from before deferred
-    restarts, which does not finish one by itself.
+    The daemon finishes a deferred restart recorded in *record*; with
+    ``None`` it names no ``restartPendingFile``: a daemon from before
+    deferred restarts, which does not finish one by itself.
     """
-    await ws.recv()
-    await ws.send(json.dumps({"type": "activeTasksResponse", "count": 1, "tabs": ["t"]}))
-
-
-async def _busy_handler_naming(record: Path, ws: ServerConnection) -> None:
-    """Answer like a busy daemon that finishes a deferred restart recorded in *record*."""
-    await ws.recv()
-    await ws.send(json.dumps({
-        "type": "activeTasksResponse", "count": 1, "tabs": ["t"],
-        "restartPendingFile": str(record),
-    }))
-
-
-async def _idle_handler_naming(record: Path, ws: ServerConnection) -> None:
-    """Answer like an idle daemon that finishes a deferred restart recorded in *record*."""
-    await ws.recv()
-    await ws.send(json.dumps({
-        "type": "activeTasksResponse", "count": 0, "tabs": [],
-        "restartPendingFile": str(record),
-    }))
-
-
-async def _idle_handler(ws: ServerConnection) -> None:
-    """Answer like an idle daemon from before deferred restarts: it names no file."""
-    await ws.recv()
-    await ws.send(json.dumps({"type": "activeTasksResponse", "count": 0, "tabs": []}))
+    assert json.loads(await ws.recv())["type"] == "activeTasksQuery"
+    reply: dict[str, object] = {
+        "type": "activeTasksResponse", "count": count, "tabs": ["t"] * count,
+    }
+    if record is not None:
+        reply["restartPendingFile"] = str(record)
+    await ws.send(json.dumps(reply))
 
 
 def as_process(endpoint: Path, pid: int | None) -> None:
@@ -891,13 +919,13 @@ async def _ask_who_takes_an_update(
     file; last a daemon whose endpoint file names no process.
     """
     daemons: tuple[tuple[str, Callable[[ServerConnection], Awaitable[None]]], ...] = (
-        ("idle", partial(_idle_handler_naming, record)),
-        ("busy", partial(_busy_handler_naming, record)),
-        ("old", _idle_handler),
-        ("old-busy", _busy_handler),
-        ("second", partial(_idle_handler_naming, record.with_name("second"))),
-        ("twin", partial(_idle_handler_naming, record)),
-        ("nameless", partial(_idle_handler_naming, record)),
+        ("idle", partial(_tasks_handler, 0, record)),
+        ("busy", partial(_tasks_handler, 1, record)),
+        ("old", partial(_tasks_handler, 0, None)),
+        ("old-busy", partial(_tasks_handler, 1, None)),
+        ("second", partial(_tasks_handler, 0, record.with_name("second"))),
+        ("twin", partial(_tasks_handler, 0, record)),
+        ("nameless", partial(_tasks_handler, 0, record)),
     )
     async with contextlib.AsyncExitStack() as stack:
         endpoints = {"absent": sandbox.root / "absent.json"}
@@ -925,13 +953,39 @@ async def _run_with_busy_daemon(
     endpoint: Path,
     commands: str,
     env: dict[str, str] | None = None,
-    handler: Callable[[ServerConnection], Awaitable[None]] = _busy_handler,
+    handler: Callable[[ServerConnection], Awaitable[None]] = partial(_tasks_handler, 1, None),
 ) -> subprocess.CompletedProcess[str]:
-    """Run *commands* while a busy fake daemon (*handler*) is reachable through *endpoint*."""
+    """Run *commands* while a busy fake daemon (*handler*) is reachable through *endpoint*.
+
+    Once the daemon has stopped, every connection it was asked on must
+    have run *handler* to its end: a handler that failed (a query of the
+    wrong type, no reply sent) fails the test, which the shell's output
+    alone would not show.
+    """
     daemon_dir = sandbox.root / "busy"
     daemon_dir.mkdir()
-    async with fake_daemon(daemon_dir, handler, endpoint_file=endpoint):
-        return await asyncio.to_thread(sandbox.run, commands, env)
+    outcomes: list[BaseException | None] = []
+    async with fake_daemon(
+        daemon_dir, partial(_recorded, handler, outcomes), endpoint_file=endpoint,
+    ):
+        res = await asyncio.to_thread(sandbox.run, commands, env)
+    assert outcomes, "the busy daemon was never asked"
+    assert outcomes == [None] * len(outcomes), f"the busy daemon's handler failed: {outcomes!r}"
+    return res
+
+
+async def _recorded(
+    handler: Callable[[ServerConnection], Awaitable[None]],
+    outcomes: list[BaseException | None],
+    ws: ServerConnection,
+) -> None:
+    """Run *handler* on *ws*; append ``None`` to *outcomes* when it ends, else its error."""
+    try:
+        await handler(ws)
+    except BaseException as exc:
+        outcomes.append(exc)
+        raise
+    outcomes.append(None)
 
 
 def test_start_skips_when_kiss_web_is_not_built(sandbox: Sandbox) -> None:
@@ -1004,7 +1058,7 @@ def test_start_records_the_deferred_restart_for_the_busy_daemon(sandbox: Sandbox
             sandbox,
             kiss_home / "sorcar-local.json",
             f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"; echo rc=$?',
-            handler=partial(_busy_handler_naming, record),
+            handler=partial(_tasks_handler, 1, record),
         )
     )
     assert (
@@ -1036,7 +1090,7 @@ def test_a_restart_only_run_records_no_deferred_restart(sandbox: Sandbox) -> Non
             kiss_home / "sorcar-local.json",
             f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"',
             env={"_KISS_RESTART_ONLY": "1"},
-            handler=partial(_busy_handler_naming, record),
+            handler=partial(_tasks_handler, 1, record),
         )
     )
     assert "restart deferred (re-run this script once they finish)." in res.stdout
@@ -1054,7 +1108,7 @@ def test_a_record_that_cannot_be_written_falls_back_to_a_re_run(sandbox: Sandbox
             sandbox,
             sandbox.home / ".kiss" / "sorcar-local.json",
             f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"; echo rc=$?',
-            handler=partial(_busy_handler_naming, record),
+            handler=partial(_tasks_handler, 1, record),
         )
     )
     assert "restart deferred (re-run this script once they finish)." in res.stdout
@@ -1197,7 +1251,7 @@ def test_start_defers_for_a_busy_daemon_of_the_stock_home_after_a_brand_switch(
             endpoint,
             f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"; echo rc=$?',
             env={"KISS_HOME": str(sandbox.home / ".brand")},
-            handler=partial(_busy_handler_naming, record),
+            handler=partial(_tasks_handler, 1, record),
         )
     )
     assert "restart deferred: kiss-web restarts itself" in res.stdout
@@ -1229,6 +1283,8 @@ def test_start_registers_and_starts_the_systemd_user_service(sandbox: Sandbox) -
     assert sandbox.logged_calls() == [
         "systemctl --user show-environment",
         "systemctl --user daemon-reload",
+        # Whose unit the manager runs kiss-web from is asked before the stop.
+        "systemctl --user show --value -p FragmentPath kiss-web.service",
         "systemctl --user enable kiss-web.service",
         "systemctl --user stop kiss-web.service",
         "systemctl --user start kiss-web.service",
@@ -1241,6 +1297,116 @@ def test_start_registers_and_starts_the_systemd_user_service(sandbox: Sandbox) -
     assert (kiss_home / ".kiss-web.fingerprint").read_text(encoding="utf-8") == fp
     assert not (kiss_home / ".kiss-web.restart-pending").exists()
     assert not (kiss_home / ".kiss-web.restart-stamp").exists()
+
+
+def _account_daemon(sandbox: Sandbox, project: Path) -> tuple[Path, subprocess.Popen[bytes]]:
+    """Start the account's kiss-web: a daemon whose home is not the sandbox's ``$HOME``.
+
+    It holds the port and publishes its endpoint under its own home, where
+    an install run with the sandbox's ``$HOME`` does not look for a daemon
+    to ask.  Returns that home and the daemon (killed with the sandbox).
+    """
+    account = sandbox.root / "account-home"
+    account.mkdir()
+    env = {k: v for k, v in os.environ.items() if k not in ("KISS_HOME", "KISS_SORCAR_LOCAL")}
+    env.update(HOME=str(account), KISS_WEB_PORT=str(sandbox.port))
+    daemon = subprocess.Popen(
+        [str(project / ".venv" / "bin" / "kiss-web")],
+        cwd=sandbox.workdir,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    assert _wait_port(sandbox.port), "the account's kiss-web did not start"
+    return account, daemon
+
+
+def test_start_leaves_the_systemd_service_of_another_home_alone(sandbox: Sandbox) -> None:
+    """An install run with another ``$HOME`` does not stop the account's kiss-web.
+
+    demo2, 2026-12-21: the script ran with ``HOME`` set to a scratch
+    directory.  No daemon publishes an endpoint there, so nothing was busy;
+    the unit it wrote there is one the user's systemd never reads; and its
+    ``systemctl --user stop kiss-web.service`` reached the manager of the
+    account, which stopped the real daemon with every task it ran.
+    Nothing started in its place, and the machine was unreachable (its
+    relay client went with the daemon).  The manager says which file it
+    runs kiss-web from: one that is not this ``$HOME``'s is left alone.
+    """
+    project = sandbox.project()
+    sandbox.uname("Linux")
+    account, daemon = _account_daemon(sandbox, project)
+    unit = account / ".config/systemd/user/kiss-web.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text("[Service]\nExecStart=/account/kiss-web\n", encoding="utf-8")
+    # The account's manager: it stops the account's daemon when asked to.
+    sandbox.stub(
+        "systemctl",
+        f"""
+        case "$*" in
+            "--user show --value -p FragmentPath kiss-web.service") echo {str(unit)!r} ;;
+            "--user stop kiss-web.service") kill {daemon.pid} ;;
+        esac
+        exit 0
+        """,
+    )
+    sandbox.stub("loginctl", "")
+    res = sandbox.run(
+        f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"; echo rc=$?',
+        env={"KISS_WEB_START_TIMEOUT": "5"},
+    )
+    assert res.returncode == 0, res.stderr
+    assert "rc=0" in res.stdout
+    assert (
+        "WARNING: kiss-web was not restarted: this account's kiss-web service is "
+        f"registered from {unit}, not from {sandbox.home}/.config/systemd/user/kiss-web.service"
+    ) in res.stdout
+    assert "Restarting the kiss-web systemd user service" not in res.stdout
+    assert "kiss-web is up" not in res.stdout
+    # Nothing was enabled, stopped or started in the account's manager.
+    assert sandbox.logged_calls() == [
+        "systemctl --user show-environment",
+        "systemctl --user daemon-reload",
+        "systemctl --user show --value -p FragmentPath kiss-web.service",
+    ]
+    assert daemon.poll() is None, "the account's kiss-web was stopped"
+    assert _wait_port(sandbox.port)
+    assert not (sandbox.home / ".kiss" / ".kiss-web.restart-stamp").exists()
+    assert not (sandbox.home / ".kiss" / ".kiss-web.fingerprint").exists()
+
+
+def test_start_restarts_this_homes_systemd_service_under_another_spelling(
+    sandbox: Sandbox,
+) -> None:
+    """The manager may name this ``$HOME``'s unit through a link: it is the same file."""
+    project = sandbox.project()
+    sandbox.uname("Linux")
+    link = sandbox.root / "home-link"
+    link.symlink_to(sandbox.home)
+    shown = link / ".config/systemd/user/kiss-web.service"
+    asked = "--user show --value -p FragmentPath kiss-web.service"
+    sandbox.stub("systemctl", f'[ "$*" = "{asked}" ] && echo {str(shown)!r}\n' + _SYSTEMD_STUB)
+    sandbox.stub("loginctl", "")
+    res = sandbox.run(f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"')
+    assert res.returncode == 0, res.stderr
+    assert "WARNING" not in res.stdout
+    assert "kiss-web is up" in res.stdout
+    calls = sandbox.logged_calls()
+    # The manager was asked, and its answer did not hold the restart back.
+    stop = calls.index("systemctl --user stop kiss-web.service")
+    assert f"systemctl {asked}" in calls[:stop]
+    assert "systemctl --user start kiss-web.service" in calls[stop:]
+
+
+def test_service_file_survives_a_long_launchctl_print(sandbox: Sandbox) -> None:
+    """``sed`` quits at the plist's line: a writer piping the rest of a long
+    ``launchctl print`` into it died of SIGPIPE, status 141 under pipefail."""
+    sandbox.uname("Darwin", "arm64")
+    sandbox.stub("launchctl", "printf '\\tpath = /account.plist\\n\\tother = %131072s\\n' x\n")
+    res = sandbox.run('kiss_web_service_file gui/501/com.kiss.web-server; echo "rc=$?"')
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "/account.plist\nrc=0\n"
 
 
 @pytest.mark.parametrize(
@@ -1349,13 +1515,15 @@ def test_detached_start_replaces_the_daemon_of_an_earlier_install(sandbox: Sandb
     slow_stop.write_text("", encoding="utf-8")
     assert "kiss-web is up" in sandbox.run(start).stdout
     slow_stop.unlink()
-    first = sandbox.pids.read_text(encoding="utf-8").split()[-1]
+    endpoint = sandbox.home / ".kiss" / "sorcar-local.json"
+    first = json.loads(endpoint.read_text(encoding="utf-8"))["pid"]
     # Another build of the app: the daemon no longer serves this runtime.
     (project / "src" / "kiss" / "a.py").write_text("x = 2\n", encoding="utf-8")
     res = sandbox.run(start)
     assert "kiss-web is up" in res.stdout, res.stdout + res.stderr
-    assert sandbox.pids.read_text(encoding="utf-8").split()[-1] != first
-    assert subprocess.run(["ps", "-p", first], capture_output=True, check=False).returncode != 0
+    # A daemon writes its endpoint only once it has bound the port: the
+    # new one did, so the first one, which held it, is gone.
+    assert json.loads(endpoint.read_text(encoding="utf-8"))["pid"] != first
     assert _wait_port(sandbox.port, timeout=1), "no daemon serves after the second install"
 
 
@@ -1489,7 +1657,7 @@ def test_an_update_on_windows_ends_when_the_running_app_does_not_stop(sandbox: S
     project, log = _app_on_windows(sandbox)
     kiss_home = sandbox.home / ".kiss"
     commands = (
-        _block(INSTALL.read_text(encoding="utf-8"), _STOP_BEGIN, _STOP_END)
+        install_sh_block("kiss-stop-running-app")
         + f'APP_DIR="{project}" KISS_HOME_DIR="{kiss_home}"\nstop_running_app\necho copying\n'
     )
     assert sandbox.run(commands).stdout == "copying\n"
@@ -1511,14 +1679,27 @@ def test_an_update_on_windows_ends_when_the_running_app_does_not_stop(sandbox: S
     ]
 
 
+def _launchd_print(service: str, plist: Path) -> str:
+    """The shell command that prints what ``launchctl print`` does of a service
+    registered from *plist* (the head of a real one: macOS 27, 2026-12)."""
+    head = f"{service} = {{\\n\\tactive count = 1\\n\\tpath = %s\\n\\ttype = LaunchAgent\\n"
+    tail = "\\tstate = running\\n\\n\\tstdout path = /dev/null\\n}\\n"
+    return f"printf '{head}{tail}' {str(plist)!r}"
+
+
 def _launchctl_stub(
-    sandbox: Sandbox, *, bootstrap_refusals: int = 0, drain_probes: int | None = 0
+    sandbox: Sandbox,
+    *,
+    bootstrap_refusals: int = 0,
+    drain_probes: int | None = 0,
+    plist: Path | None = None,
 ) -> Path:
     """A ``launchctl`` with launchd's bookkeeping: a registration file that
     ``bootstrap`` / ``load -w`` create and ``bootout`` removes — only after
     *drain_probes* further ``print`` calls, the way launchd keeps the label
     registered while the old process exits (``None``: it never goes) —
-    and that ``print`` reports.  The first *bootstrap_refusals* bootstraps
+    and that ``print`` reports (with *plist*, as registered from that
+    file).  The first *bootstrap_refusals* bootstraps
     fail the way launchd refuses one right after a removal; a successful
     one starts the stand-in daemon (``RunAtLoad``).  ``kickstart -k`` on a
     registration restarts it."""
@@ -1526,6 +1707,7 @@ def _launchctl_stub(
     refusals = sandbox.root / "launchd.refusals"
     refusals.write_text(str(bootstrap_refusals), encoding="utf-8")
     drain = "never" if drain_probes is None else str(drain_probes)
+    shown = _launchd_print(f"gui/{os.getuid()}/com.kiss.web-server", plist) + ";" if plist else ""
     start = (
         f"(cd {str(sandbox.workdir)!r} && exec nohup "
         f"{str(sandbox.home)!r}/.kiss/kiss"
@@ -1540,7 +1722,7 @@ def _launchctl_stub(
                 [ -f "$reg" ] || exit 113
                 state=$(cat "$reg")
                 case "$state" in
-                    registered|never) exit 0 ;;
+                    registered|never) {shown} exit 0 ;;
                     0) rm -f "$reg"; exit 113 ;;
                     *) echo $((state - 1)) > "$reg"; exit 0 ;;
                 esac ;;
@@ -1592,8 +1774,10 @@ def test_start_registers_the_launch_agent_on_macos(sandbox: Sandbox) -> None:
     )
     uid = os.getuid()
     service = f"gui/{uid}/com.kiss.web-server"
-    # No registration yet: bootout fails, nothing to drain, one bootstrap.
+    # No registration yet: none of another home's to leave alone (the first
+    # print), bootout fails, nothing to drain, one bootstrap.
     assert sandbox.logged_calls() == [
+        f"launchctl print {service}",
         f"launchctl bootout {service}",
         f"launchctl print {service}",
         f"launchctl enable {service}",
@@ -1603,6 +1787,69 @@ def test_start_registers_the_launch_agent_on_macos(sandbox: Sandbox) -> None:
         f"launchctl kickstart {service}",
     ]
     assert (custom / ".kiss-web.fingerprint").exists()
+
+
+def test_start_leaves_the_launch_agent_of_another_home_alone(sandbox: Sandbox) -> None:
+    """launchd is the account's too: an install run with another ``$HOME``
+    would boot the account's kiss-web out and register its own plist in its
+    place (see the systemd test).  Nothing is booted out, nor written."""
+    project = sandbox.project()
+    sandbox.uname("Darwin", "arm64")
+    account, daemon = _account_daemon(sandbox, project)
+    registered = account / "Library/LaunchAgents/com.kiss.web-server.plist"
+    service = f"gui/{os.getuid()}/com.kiss.web-server"
+    # The account's launchd: it ends the account's daemon when asked to.
+    sandbox.stub(
+        "launchctl",
+        f"""
+        case "$1" in
+            print) {_launchd_print(service, registered)} ;;
+            bootout) kill {daemon.pid} ;;
+        esac
+        exit 0
+        """,
+    )
+    res = sandbox.run(
+        f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"; echo rc=$?',
+        env={"KISS_WEB_START_TIMEOUT": "5"},
+    )
+    assert res.returncode == 0, res.stderr
+    assert "rc=0" in res.stdout
+    plist = sandbox.home / "Library/LaunchAgents/com.kiss.web-server.plist"
+    assert (
+        "WARNING: kiss-web was not restarted: this account's kiss-web service is "
+        f"registered from {registered}, not from {plist}"
+    ) in res.stdout
+    assert "Restarting the kiss-web LaunchAgent" not in res.stdout
+    assert "kiss-web is up" not in res.stdout
+    assert sandbox.logged_calls() == [f"launchctl print {service}"]
+    assert not plist.exists()
+    assert daemon.poll() is None, "the account's kiss-web was stopped"
+    assert _wait_port(sandbox.port)
+    assert not (sandbox.home / ".kiss" / ".kiss-web.restart-stamp").exists()
+
+
+def test_start_restarts_this_homes_launch_agent_under_another_spelling(sandbox: Sandbox) -> None:
+    """launchd may name this ``$HOME``'s plist through a link: it is the same file."""
+    project = sandbox.project()
+    sandbox.uname("Darwin", "arm64")
+    link = sandbox.root / "home-link"
+    link.symlink_to(sandbox.home)
+    # An earlier install wrote the plist and registered it.
+    plist = sandbox.home / "Library/LaunchAgents/com.kiss.web-server.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("<plist/>\n", encoding="utf-8")
+    _launchctl_stub(sandbox, plist=link / "Library/LaunchAgents/com.kiss.web-server.plist")
+    (sandbox.root / "launchd.registered").write_text("registered", encoding="utf-8")
+    res = sandbox.run(f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"')
+    assert res.returncode == 0, res.stderr
+    assert "WARNING" not in res.stdout
+    assert "kiss-web is up" in res.stdout
+    service = f"gui/{os.getuid()}/com.kiss.web-server"
+    calls = sandbox.logged_calls()
+    assert calls[:2] == [f"launchctl print {service}", f"launchctl bootout {service}"]
+    assert f"launchctl bootstrap gui/{os.getuid()} {plist}" in calls
+    assert f"<string>{project}/.venv/bin/kiss-web</string>" in plist.read_text(encoding="utf-8")
 
 
 def test_start_macos_waits_for_the_old_daemon_before_bootstrapping(sandbox: Sandbox) -> None:
@@ -1625,9 +1872,10 @@ def test_start_macos_waits_for_the_old_daemon_before_bootstrapping(sandbox: Sand
     uid = os.getuid()
     service = f"gui/{uid}/com.kiss.web-server"
     bootstrap = next(i for i, c in enumerate(calls) if c.startswith("launchctl bootstrap "))
-    # Polled the registration until it was gone (present, present, gone),
-    # then registered the new plist.
+    # Asked whose plist is registered, then polled the registration until it
+    # was gone (present, present, gone), then registered the new plist.
     assert calls[:bootstrap] == [
+        f"launchctl print {service}",
         f"launchctl bootout {service}",
         f"launchctl print {service}",
         f"launchctl print {service}",
@@ -1960,7 +2208,7 @@ def test_start_asks_the_daemon_of_the_previous_runtime_brand_home(sandbox: Sandb
 
 
 async def _old_daemon_handler(ws: ServerConnection) -> None:
-    await ws.recv()
+    assert json.loads(await ws.recv())["type"] == "activeTasksQuery"
     await ws.send(json.dumps({"type": "error", "text": "Unknown command: activeTasksQuery"}))
 
 
@@ -1968,17 +2216,10 @@ def test_start_defers_for_a_daemon_too_old_to_report_its_tasks(sandbox: Sandbox)
     project = sandbox.project()
     sandbox.uname("Linux")
     sandbox.stub("systemctl", _SYSTEMD_STUB)
-    endpoint = sandbox.home / ".kiss" / "sorcar-local.json"
-
-    async def go() -> subprocess.CompletedProcess[str]:
-        daemon_dir = sandbox.root / "old"
-        daemon_dir.mkdir()
-        async with fake_daemon(daemon_dir, _old_daemon_handler, endpoint_file=endpoint):
-            return await asyncio.to_thread(
-                sandbox.run, f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"'
-            )
-
-    res = asyncio.run(go())
+    res = asyncio.run(_run_with_busy_daemon(
+        sandbox, sandbox.home / ".kiss" / "sorcar-local.json",
+        f'start_kiss_web_daemon "{project}" "{sandbox.workdir}"', handler=_old_daemon_handler,
+    ))
     assert "restart deferred" in res.stdout
     assert sandbox.logged_calls() == []
 
@@ -1995,9 +2236,7 @@ def test_restart_lock_is_released_by_the_exit_trap_on_abort(sandbox: Sandbox) ->
     The abort is also recorded for the web app's notice, with the step
     it happened in.
     """
-    src = INSTALL.read_text(encoding="utf-8")
-    trap_block = _block(src, "# BEGIN: kiss-exit-trap", "# END: kiss-exit-trap")
-    assert "release_kiss_web_restart_lock" in trap_block
+    trap_block = install_sh_block("kiss-exit-trap")
     lock = sandbox.home / ".kiss-web.restart.lock"
     problems = sandbox.root / "problems"
     res = sandbox.run(

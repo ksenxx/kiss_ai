@@ -17,24 +17,38 @@ fix, that wording was the only signal in the kiss-web log — and
 because no pre-commit hook actually existed in the repo, the wrong
 hint sent debugging down a multi-hour rabbit hole.
 
-The test uses a real ``git init`` repo + real ``git worktree add`` so
-there are no mocks of git itself; only ``_generate_commit_message``
-is monkeypatched (it is the LLM-backed seam that does the slow work
-inside which the race fires in production).
+The test uses a real ``git init`` repo + real ``git worktree add`` and
+the real commit-message path: :class:`OfflineFastModel` leaves it no
+provider, so it takes its documented fallback message, and a
+:class:`Pause` observer at the entry of
+``generate_commit_message_from_diff`` (after ``stage_all`` and
+``staged_diff``, where the LLM call runs in production) drops the late
+file without replacing any product function.
 """
 
 from __future__ import annotations
 
 import logging
-import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
+from typing import Any
 
-from kiss.agents.sorcar import sorcar_agent as wta_mod
+from kiss.agents.sorcar import commit_message
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps
 from kiss.agents.sorcar.sorcar_agent import _WorktreeCleanupOutcome
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 from kiss.tests.conftest import seed_worktree
+from kiss.tests.server.parallel_agent_harness import OfflineFastModel
+from kiss.tests.server.pause import Pause
+
+
+def _write_late_file(late: Path, _frame_locals: dict[str, Any]) -> bool:
+    """Create *late* once, as the commit message is being written: a *matching* of Pause."""
+    if not late.exists():
+        late.write_text("race write\n")
+    return False
 
 
 def _make_repo_with_worktree(tmp: Path) -> tuple[Path, Path, str]:
@@ -42,36 +56,14 @@ def _make_repo_with_worktree(tmp: Path) -> tuple[Path, Path, str]:
 
     Returns ``(repo_root, wt_dir, branch_name)``.
     """
-    repo = tmp / "repo"
-    repo.mkdir(parents=True)
-    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(repo), "config", "user.name", "T"],
-        check=True,
-    )
-    (repo / "README.md").write_text("# test\n")
-    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "commit", "-m", "initial"],
-        check=True,
-    )
+    repo = make_repo(tmp / "repo")
     branch = "kiss/wt-test-finalize"
     wt_dir = tmp / "wt"
-    subprocess.run(
-        ["git", "-C", str(repo), "worktree", "add", "-b", branch, str(wt_dir)],
-        check=True,
-    )
+    git(repo, "worktree", "add", "-q", "-b", branch, str(wt_dir))
     return repo, wt_dir, branch
 
 
-def test_finalize_worktree_no_spurious_hook_warning(
-    caplog: object,
-    monkeypatch: object,
-) -> None:
+def test_finalize_worktree_no_spurious_hook_warning(caplog: object) -> None:
     """Race-during-LLM must finalize cleanly with no misleading warning.
 
     Reproduces the production scenario: an agent has just produced a
@@ -88,25 +80,6 @@ def test_finalize_worktree_no_spurious_hook_warning(
 
         (wt_dir / "agent_report.txt").write_text("agent's output\n")
 
-        def racing_message_fn(
-            commit_dir: Path,
-            user_prompt: str | None,
-            task_result: str | None = None,
-            bill_to: object = None,
-        ) -> str:
-            """Drop a new file while the (simulated) LLM is in flight.
-
-            Mirrors the production race: ``stage_all`` has already
-            run before this fn is called, so the new file is NOT in
-            the staged snapshot the old code would have committed.
-            """
-            (commit_dir / "late_arriver.txt").write_text("race write\n")
-            return "test: agent work"
-
-        monkeypatch.setattr(  # type: ignore[attr-defined]
-            wta_mod, "_generate_commit_message", racing_message_fn,
-        )
-
         agent = ChatSorcarAgent("test")
         seed_worktree(agent, GitWorktree(
             repo_root=repo,
@@ -116,7 +89,13 @@ def test_finalize_worktree_no_spurious_hook_warning(
             baseline_commit=None,
         ))
 
-        with caplog.at_level(  # type: ignore[attr-defined]
+        # ``stage_all`` has already run when the message is generated, so
+        # the late file is NOT in the staged snapshot the old code committed.
+        late = Pause(
+            commit_message.generate_commit_message_from_diff.__code__,
+            partial(_write_late_file, wt_dir / "late_arriver.txt"),
+        )
+        with OfflineFastModel(), late, caplog.at_level(  # type: ignore[attr-defined]
             logging.WARNING, logger="kiss.agents.sorcar.sorcar_agent",
         ):
             ok = agent._finalize_worktree(agent.worktrees[0])
@@ -138,19 +117,13 @@ def test_finalize_worktree_no_spurious_hook_warning(
 
         assert not wt_dir.exists()
 
-        ls = subprocess.run(
-            ["git", "-C", str(repo), "ls-tree", "--name-only",
-             "-r", branch],
-            capture_output=True, text=True, check=True,
-        )
-        tracked = set(ls.stdout.splitlines())
+        tracked = set(git(repo, "ls-tree", "--name-only", "-r", branch).splitlines())
         assert "agent_report.txt" in tracked
         assert "late_arriver.txt" in tracked
 
 
 def test_finalize_worktree_warning_includes_porcelain_when_truly_stuck(
     caplog: object,
-    monkeypatch: object,
 ) -> None:
     """When commit cannot succeed, warning must include the leftover files.
 
@@ -170,18 +143,6 @@ def test_finalize_worktree_warning_includes_porcelain_when_truly_stuck(
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
 
-        def msg_fn(
-            commit_dir: Path,
-            user_prompt: str | None,
-            task_result: str | None = None,
-            bill_to: object = None,
-        ) -> str:
-            return "test: agent work"
-
-        monkeypatch.setattr(  # type: ignore[attr-defined]
-            wta_mod, "_generate_commit_message", msg_fn,
-        )
-
         agent = ChatSorcarAgent("test")
         seed_worktree(agent, GitWorktree(
             repo_root=repo,
@@ -191,7 +152,7 @@ def test_finalize_worktree_warning_includes_porcelain_when_truly_stuck(
             baseline_commit=None,
         ))
 
-        with caplog.at_level(  # type: ignore[attr-defined]
+        with OfflineFastModel(), caplog.at_level(  # type: ignore[attr-defined]
             logging.WARNING, logger="kiss.agents.sorcar.sorcar_agent",
         ):
             ok = agent._finalize_worktree(agent.worktrees[0])

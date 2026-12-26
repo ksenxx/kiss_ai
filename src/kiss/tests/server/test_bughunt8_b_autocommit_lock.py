@@ -21,37 +21,23 @@ a real ``index.lock`` file, a real ``AgentServer``.
 from __future__ import annotations
 
 import shutil
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-
-
-def _git(cwd: str | Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", *args], cwd=str(cwd), capture_output=True, text=True,
-        check=False,
-    )
-    assert result.returncode == 0, f"git {args}: {result.stderr}"
-    return result.stdout
+from kiss.tests.server.conftest import init_repo
 
 
 class TestAutocommitStagingFailure(unittest.TestCase):
     """A failed ``git add -A`` must be reported as a failure."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt8-lock-")
-        self.repo = Path(self.tmpdir) / "repo"
-        self.repo.mkdir()
-        _git(self.repo, "init", "-q")
-        _git(self.repo, "config", "user.email", "t@t")
-        _git(self.repo, "config", "user.name", "t")
-        (self.repo / "f.txt").write_text("one\n")
-        _git(self.repo, "add", "-A")
-        _git(self.repo, "commit", "-qm", "init")
+        tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt8-lock-")
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        self.repo = Path(tmpdir) / "repo"
+        init_repo(self.repo)
 
         self.server = AgentServer()
         self.server.work_dir = str(self.repo)
@@ -61,12 +47,11 @@ class TestAutocommitStagingFailure(unittest.TestCase):
 
     def tearDown(self) -> None:
         agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_index_lock_reports_failure_not_nothing_to_commit(self) -> None:
         """index.lock held by another process: the reply must not claim
         success / a clean tree while dirty changes remain unstaged."""
-        (self.repo / "f.txt").write_text("one\ntwo\n")
+        (self.repo / "seed.txt").write_text("seed\ntwo\n")
         (self.repo / ".git" / "index.lock").write_text("")
         try:
             self.server._commit_main_tree(
@@ -88,7 +73,7 @@ class TestAutocommitStagingFailure(unittest.TestCase):
             "misleading clean-tree message despite dirty working tree: "
             f"{done[0]}",
         )
-        self.assertIn("two", (self.repo / "f.txt").read_text())
+        self.assertIn("two", (self.repo / "seed.txt").read_text())
 
 
 if __name__ == "__main__":

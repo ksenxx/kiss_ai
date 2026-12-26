@@ -21,6 +21,7 @@ connections that simulate two clients.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import json
 import os
@@ -33,7 +34,6 @@ from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import (
@@ -42,8 +42,28 @@ from kiss.tests.local_ws import (
     _generate_self_signed_cert,
     open_local_connection,
 )
-from kiss.tests.server.conftest import file_names, redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    file_names,
+    redirect_persistence,
+    restore_persistence,
+    run_workers,
+)
 from kiss.tests.server.pause import Pause
+
+
+def _after(barrier: threading.Barrier, work: Callable[[], object]) -> None:
+    """Run *work* once every party has reached *barrier*."""
+    barrier.wait()
+    work()
+
+
+def _restore_environ(saved: dict[str, str | None]) -> None:
+    """Give each variable of *saved* its saved value back (``None``: unset)."""
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 def _is_asked_of(folder: str, local: dict[str, Any]) -> bool:
@@ -55,8 +75,11 @@ class TestGlobalWorkDir(IsolatedAsyncioTestCase):
     """Two local connections (= two clients) sharing one work dir."""
 
     async def asyncSetUp(self) -> None:
+        # Each cleanup is registered as its resource is acquired: a failed
+        # start skips asyncTearDown, never the cleanups (run in reverse).
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
 
         self.dir_a = Path(self.tmpdir) / "ws_a"
         self.dir_b = Path(self.tmpdir) / "ws_b"
@@ -67,7 +90,6 @@ class TestGlobalWorkDir(IsolatedAsyncioTestCase):
 
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
-        from kiss.tests.local_ws import _generate_self_signed_cert
         _generate_self_signed_cert(certfile, keyfile)
 
         self.server = RemoteAccessServer(
@@ -79,19 +101,13 @@ class TestGlobalWorkDir(IsolatedAsyncioTestCase):
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
         await self.server.start_async()
-        self._writers: list[LocalWriter] = []
+        self.addAsyncCleanup(self.server.stop_async)
 
-    async def asyncTearDown(self) -> None:
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @staticmethod
+    async def _close(writer: LocalWriter) -> None:
+        writer.close()
+        with contextlib.suppress(Exception):
+            await writer.wait_closed()
 
     async def _connect(
         self,
@@ -100,7 +116,7 @@ class TestGlobalWorkDir(IsolatedAsyncioTestCase):
         reader, writer = await open_local_connection(
             self.server, limit=16 * 1024 * 1024,
         )
-        self._writers.append(writer)
+        self.addAsyncCleanup(self._close, writer)
         return reader, writer
 
     async def _send(
@@ -270,40 +286,44 @@ class TestGlobalWorkDir(IsolatedAsyncioTestCase):
         reader, _writer = await self._connect()
         backend = self.server._agent_server
         dirs = [str(self.dir_a), str(self.dir_b)]
-        barrier = threading.Barrier(16)
-
-        def adopt(i: int) -> None:
-            barrier.wait()
-            backend._apply_new_work_dir(dirs[i % 2])
-
-        threads = [threading.Thread(target=adopt, args=(i,)) for i in range(16)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=30)
+        # A worker that never starts breaks the barrier for the others.
+        barrier = threading.Barrier(16, timeout=30)
+        workers: list[Callable[[], object]] = [
+            functools.partial(
+                _after, barrier, functools.partial(backend._apply_new_work_dir, dirs[i % 2]),
+            )
+            for i in range(16)
+        ]
+        self.assertEqual(await asyncio.to_thread(run_workers, workers, 30), [])
         live = backend.work_dir
         self.assertIn(live, dirs)
         self.assertEqual(vc.load_config().get("work_dir"), live)
-        # The last broadcast the client saw names the live directory.  The
-        # threads were joined on the event loop, so no broadcast has been
-        # sent yet: a silence ends the reading only once the last one read
-        # names the live directory.  It used to end at the first 0.3 s
-        # without a line, and a loop busy for longer than that before the
-        # first send (0.448 s in a full run on a loaded machine) left the
-        # client with no broadcast at all.
+        # Every adoption broadcast under the work-dir lock before its
+        # worker returned, and broadcasts reach a client in order: the
+        # fence follows the last ``workDirChanged``.
+        self.server._printer.broadcast({"type": "notice", "text": "adoptions done"})
         last = ""
-        deadline = asyncio.get_running_loop().time() + 30
-        while asyncio.get_running_loop().time() < deadline:
-            try:
-                line = await asyncio.wait_for(reader.readline(), timeout=0.3)
-            except TimeoutError:
-                if last == live:
-                    break
-                continue
-            msg = json.loads(line.decode("utf-8"))
-            if msg.get("type") == "workDirChanged":
-                last = msg["workDir"]
+        async with asyncio.timeout(30):
+            while (msg := json.loads(await reader.readline())).get("text") != "adoptions done":
+                if msg.get("type") == "workDirChanged":
+                    last = msg["workDir"]
         self.assertEqual(last, live)
+
+    async def test_an_adoption_decided_on_an_earlier_look_keeps_a_later_choice(self) -> None:
+        """An adoption that names the folder it replaces (the owner's Drive home
+        decided on while the work folder was the home directory) does not undo
+        a folder chosen since."""
+        backend = self.server._agent_server
+        a, b = str(self.dir_a), str(self.dir_b)
+        self.assertTrue(backend._apply_new_work_dir(a))
+        self.assertFalse(backend._apply_new_work_dir(b, replacing=os.path.expanduser("~")))
+        self.assertEqual((backend.work_dir, vc.load_config().get("work_dir")), (a, a))
+        self.assertTrue(backend._apply_new_work_dir(b, replacing=a))
+        self.assertEqual((backend.work_dir, vc.load_config().get("work_dir")), (b, b))
+        # Another daemon on this KISS_HOME stores a folder of its own: it is kept too.
+        vc.save_config({"work_dir": a})
+        self.assertFalse(backend._apply_new_work_dir(str(self.tmpdir), replacing=b))
+        self.assertEqual((backend.work_dir, vc.load_config().get("work_dir")), (b, a))
 
 
 class TestStartupWorkDir(IsolatedAsyncioTestCase):
@@ -316,7 +336,8 @@ class TestStartupWorkDir(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.home = Path(self.tmpdir) / "home"
         self.kept = Path(self.tmpdir) / "kept"
         self.other = Path(self.tmpdir) / "other"
@@ -324,24 +345,15 @@ class TestStartupWorkDir(IsolatedAsyncioTestCase):
             folder.mkdir()
         self.config = Path(self.tmpdir) / "config" / "config.json"
         self.config.parent.mkdir()
-        self._config_paths = (vc.CONFIG_DIR, vc.CONFIG_PATH)
+        for name in ("CONFIG_DIR", "CONFIG_PATH"):
+            self.addCleanup(setattr, vc, name, getattr(vc, name))
         vc.CONFIG_DIR, vc.CONFIG_PATH = self.config.parent, self.config
-        self._environment = {
-            name: os.environ.get(name) for name in ("HOME", "USERPROFILE", "KISS_WORKDIR")
-        }
+        self.addCleanup(
+            _restore_environ,
+            {name: os.environ.get(name) for name in ("HOME", "USERPROFILE", "KISS_WORKDIR")},
+        )
         os.environ["HOME"] = os.environ["USERPROFILE"] = str(self.home)
         os.environ.pop("KISS_WORKDIR", None)
-
-    async def asyncTearDown(self) -> None:
-        for name, value in self._environment.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-        vc.CONFIG_DIR, vc.CONFIG_PATH = self._config_paths
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _daemon(self, work_dir: str | None = None) -> RemoteAccessServer:
         """A daemon started with *work_dir* (``None``: with no folder)."""

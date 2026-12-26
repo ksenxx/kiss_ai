@@ -15,45 +15,15 @@ state for a viewer tab.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
-import threading
 import unittest
-from pathlib import Path
-from typing import Any
 
 import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.tests.server.test_bughunt2_server import ReplayCaptureBase
 
 
-class TestReplayPhantomState(unittest.TestCase):
+class TestReplayPhantomState(ReplayCaptureBase):
     """History-click viewer tabs must not mint registry entries."""
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt5-phantom-")
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
-
-        def capture(event: dict[str, Any]) -> None:
-            ev = self.server.printer._inject_task_id(event)
-            with self._events_lock:
-                self.events.append(ev)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self.saved  # type: ignore[assignment]
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_history_click_creates_no_registry_entry(self) -> None:
         chat_id = "chat-bughunt5-phantom"

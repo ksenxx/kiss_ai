@@ -229,7 +229,9 @@ class TestSyncOnMachines(TwoDaemonsCase):
         # The box's second report: a fast-forward to what mine pushed, nothing to push.
         box_report = tool_results(requests[7])[0]
         self.assertTrue(box_report.startswith(found), box_report)
-        self.assertNotIn("Committed", box_report)
+        # (A line of its own: the report's first line names paths, which may hold any word.)
+        committed = [line for line in box_report.splitlines() if line.startswith("Committed ")]
+        self.assertEqual(committed, [], box_report)
         self.assertIn(f"Fast-forwarded to origin/main: now at {head[:12]}", box_report)
         self.assertIn("Pushed main to origin: Everything up-to-date", box_report)
         self.assertIn("Budget: $0.0000/$2.00", box_report)

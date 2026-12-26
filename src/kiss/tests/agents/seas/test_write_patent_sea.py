@@ -28,9 +28,10 @@ from PIL import Image
 from kiss.agents.seas.write_paper import write_paper_sea
 from kiss.agents.seas.write_patent import definiteness, write_patent_sea
 from kiss.core import file_lock
-from kiss.tests.agents.seas.conftest import gate, tex_program
+from kiss.tests.agents.seas.conftest import claim_findings, gate, tex_program
 from kiss.tests.agents.seas.sea_contract import assert_appending_sea_run, assert_no_removed_getters
 from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
+from kiss.tests.conftest import posix_only
 
 _CLEAN_DRAFT = """\
 # Log-Structured Key-Value Store With Tiered Compaction
@@ -166,6 +167,12 @@ def _write(tmp_path: Path, text: str, figures: int = 0) -> Path:
     for n in range(1, figures + 1):
         Image.new("1", (200, 100), 1).save(tmp_path / "figures" / f"fig{n}.png")
     return path
+
+
+def _names(folder: Path) -> list[str]:
+    """The sorted names in *folder*, less the lock file of a build on Windows or NFS."""
+    lock = write_paper_sea._FOLDER_LOCK_FILE
+    return sorted(p.name for p in folder.iterdir() if p.name != lock)
 
 
 def test_check_patent_passes_the_clean_draft(tmp_path: Path) -> None:
@@ -401,9 +408,7 @@ def test_antecedent_scan_resolves_quantifiers_modifiers_and_skips() -> None:
     )
     # "the nodes", "the run", "the same run" and "the sorted run" have their antecedents and
     # "the following step" names none; "the gadget" is reported once, where it is first said.
-    assert write_patent_sea.claim_findings(draft) == [
-        (1, "antecedent basis", "'the gadget' has no antecedent")
-    ]
+    assert claim_findings(draft) == [(1, "antecedent basis", "'the gadget' has no antecedent")]
 
 
 @pytest.mark.usefixtures("tex_bin")
@@ -432,7 +437,7 @@ def test_build_patent_writes_docx_and_pdfs(tmp_path: Path) -> None:
     # and the draft.log that was there is neither replaced nor deleted.
     suffixes = (".tex", ".pdf")
     built = [f"{stem}{suffix}" for stem in ("draft", "draft_drawings") for suffix in suffixes]
-    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+    assert _names(tmp_path) == sorted(
         ["draft.docx", "draft.log", "draft.md", "figures", "kept.txt", *built]
     )
     assert (tmp_path / "draft.log").samefile(kept)
@@ -472,7 +477,7 @@ def test_build_patent_writes_docx_and_pdfs(tmp_path: Path) -> None:
     # The error line of the failed run is reported from pdflatex's output; its log and the
     # PDF it made without the image are not left in the directory.
     assert "File `figures/missing.png'" in report
-    files = " ".join(sorted(p.name for p in (tmp_path / "broken").iterdir()))
+    files = " ".join(_names(tmp_path / "broken"))
     assert files == "draft.docx draft.md draft.pdf draft.tex draft_drawings.tex figures"
 
 
@@ -522,6 +527,25 @@ def test_build_patent_renders_markdown_tables(tmp_path: Path) -> None:
         ["-", "-"],
         ["1", ""],
     ]
+    # One ragged row would pad 200 rows with 99 empty cells each: past the cap the build
+    # refuses the draft and writes nothing.  A table as wide as it is dense is built.
+    ragged = "| A |\n|---|\n" + "| a |\n" * 199 + "|" * 101
+    with pytest.raises(ValueError, match="lacks 19800 cells of its widest row"):
+        write_patent_sea.table_rows(ragged)
+    dense = "| h " * 10 + "|\n" + "|---" * 10 + "|\n" + ("| c " * 10 + "|\n") * 1000
+    section = "# T\n\n## DETAILED DESCRIPTION\n\n"
+    big = _write(tmp_path / "big", f"{section}Table 1.\n\n{dense}\nEnd.\n")
+    assert write_patent_sea.build_patent(str(big), tex_bin=str(tmp_path)).endswith(
+        "paragraphs numbered: 2; claims: 0; abstract words: 0"
+    )
+    with zipfile.ZipFile(tmp_path / "big" / "draft.docx") as archive:
+        assert archive.read("word/document.xml").decode().count("<w:tr>") == 1001
+    bad = _write(tmp_path / "ragged", f"{section}{ragged}\n")
+    assert write_patent_sea.build_patent(str(bad), tex_bin=str(tmp_path)) == (
+        "not built: the table headed '| A |' lacks 19800 cells of its widest row (limit 10000); "
+        "give each row the same cells"
+    )
+    assert _names(tmp_path / "ragged") == ["draft.md", "figures"]
     # A paragraph whose every line is indented is a display block, whatever its pipes: a
     # table would drop its second line as the separator.
     indented = write_patent_sea.Draft("## SUMMARY\n\n    A | B\n    - | -\n\t5 | 3\n")
@@ -582,7 +606,9 @@ def test_build_patent_keeps_the_lines_of_an_indented_block(tmp_path: Path) -> No
         document = archive.read("word/document.xml").decode()
     docx = re.sub("<[^>]+>", "", document.replace("<w:br/>", "\n").replace("</w:p>", "\n"))
     pdftotext = ["pdftotext", str(tmp_path / "draft.pdf"), "-"]
-    pdf = subprocess.run(pdftotext, capture_output=True, text=True, check=True).stdout
+    pdf = subprocess.run(
+        pdftotext, capture_output=True, encoding="utf-8", check=True, timeout=120
+    ).stdout
     for line in ("S = 1 - w_i * c_i (support term)", "P = 1 - v_j * d_j", "FC = S * P"):
         assert f"    {line}" in docx.splitlines() and line in pdf.splitlines()
     assert "[0003]    Not a block: its second line is not indented." in docx.splitlines()
@@ -614,6 +640,18 @@ def test_build_patent_without_pdflatex_and_missing_draft(tmp_path: Path) -> None
     write_patent_sea.build_patent(str(path), tex_bin=str(tmp_path))
     tex = (tmp_path / "empty" / "draft.tex").read_text(encoding="utf-8")
     assert "What is claimed is:" in tex and "CLAIMS" in tex
+
+
+@posix_only("a 230-character name under a temp dir exceeds Windows' MAX_PATH")
+def test_build_patent_of_a_draft_with_a_230_character_stem(tmp_path: Path) -> None:
+    """Every output of such a draft has a valid name, the staged DOCX too."""
+    long = tmp_path / "long" / f"{'d' * 230}.md"
+    long.parent.mkdir()
+    long.write_text("# T\n", encoding="utf-8")
+    write_patent_sea.build_patent(str(long), tex_bin=str(tmp_path))
+    assert _names(long.parent) == [
+        f"{'d' * 230}.{suffix}" for suffix in ("docx", "md", "tex")
+    ]
 
 
 def test_sea_description_prompt_tools_and_settings() -> None:
@@ -717,6 +755,9 @@ def test_claim_gates_follow_chains_alternatives_and_fee_weights(tmp_path: Path) 
     # The EPO counts the claims as numbered (Rule 45): 17 claims, 15 in the basic fee.
     ep = write_patent_sea.check_patent(str(path), "EP")
     assert "    17 claims counted for fees (15 in the basic fee)" in ep
+    # /review_patent documents "EPO"; any case of either spelling is the same jurisdiction.
+    assert write_patent_sea.check_patent(str(path), "epo") == ep
+    assert write_patent_sea.check_patent(str(path), "us") == report
     # Each weight is computed once.  35 claims that each name every earlier one weigh 2**34
     # (walking each dependency path would take that many steps), and a chain of 1100 claims
     # is deeper than a recursive walk can go.
@@ -777,22 +818,21 @@ def test_claim_ranges_are_checked_against_the_claims_of_the_draft(tmp_path: Path
     assert write_patent_sea.build_patent(str(path), str(tmp_path / "bin")) == (
         "not built: claim number of more than 9 digits (L8); number the claims 1, 2, 3"
     )
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["draft.md", "figures"]
+    assert _names(tmp_path) == ["draft.md", "figures"]
 
 
 def test_claim_gates_stop_at_their_limits_and_say_so(tmp_path: Path) -> None:
     """More dependencies, or more claim text per dependency, than the gates follow fails a gate."""
     # 200 claims that each name every earlier one have 19,900 dependencies; one claim more
-    # passes ``_MAX_LINKS`` and the gates that would follow them all are not run, nor are
-    # the findings made.
+    # passes ``_MAX_LINKS`` and the gates that would follow them all are not run.
     limit = "claim dependencies beyond what the gates follow"
     for count in (200, 201):
         triangle = "1. A system comprising the gadget.\n" + "".join(
             f"{n}. The system of any one of claims 1 to {n - 1}.\n" for n in range(2, count + 1)
         )
         report = write_patent_sea.check_patent(str(_write(tmp_path, _CLAIMS_HEAD + triangle)))
-        found = write_patent_sea.claim_findings(write_patent_sea.Draft(_CLAIMS_HEAD + triangle))
         if count == 200:
+            found = claim_findings(write_patent_sea.Draft(_CLAIMS_HEAD + triangle))
             assert limit not in report
             assert f"    {2**199} claims counted for fees (20 in the basic fee)" in report
             assert f"multiple dependent claim depending from another: {200 - 3} " in report
@@ -801,7 +841,6 @@ def test_claim_gates_stop_at_their_limits_and_say_so(tmp_path: Path) -> None:
             assert gate(report, limit) == f"{limit}: 1 (limit 0) FAIL; the claim gates stop here"
             assert "    more than 20000 by claim 201: name fewer claims in each claim\n" in report
             assert "antecedent basis" not in report and "excess-claim fees" not in report
-            assert found == []
     # A long claim is read once for each of its 200 parents: past ``_MAX_ANTECEDENT_WORK``
     # characters the antecedent gate says from where it did not look, and fails: a scan
     # that did not run is no pass.
@@ -823,9 +862,25 @@ def test_claim_gates_stop_at_their_limits_and_say_so(tmp_path: Path) -> None:
         assert gate(report, problems).startswith(f"{problems}: {hits} (limit 0) FAIL")
         assert report.split(f"\n{problems}: ")[1].splitlines()[1] == (
             "    the scan did not run on claim 201 (L207) and the claims after it: more than "
-            "2000000 characters of claims and their parents' phrases"
+            "2000000 characters of claims and their parents' chains"
         )
         assert "claim 202 (" not in report
+    # The characters of a parent's chains count, not its words: digits are no word, and
+    # each claim under a claim of 700,000 of them reads them again.
+    digits = f"1. A method comprising transmitting code {'1' * 700_000}.\n" + "".join(
+        f"{n}. The method of claim 1, wherein a measurement is {n}.\n" for n in range(2, 6)
+    )
+    report = write_patent_sea.check_patent(str(_write(tmp_path, _CLAIMS_HEAD + digits)))
+    assert "    the scan did not run on claim 3 (L9) and the claims after it" in report
+    # Each claim of a chain carries the phrases of all the claims above it: 120 claims of
+    # 4,000 characters are far under the cap, but what the scan copies and reads is not.
+    phrase = " ".join(["the part is red and"] * 200)
+    chain = f"1. A system comprising a part, {phrase}.\n" + "".join(
+        f"{n}. The system of claim {n - 1}, wherein {phrase}.\n" for n in range(2, 121)
+    )
+    report = write_patent_sea.check_patent(str(_write(tmp_path, _CLAIMS_HEAD + chain)))
+    assert gate(report, problems).startswith(f"{problems}: 1 (limit 0) FAIL")
+    assert "    the scan did not run on claim " in report
 
 
 def test_claims_named_as_the_preceding_ones_are_parents(tmp_path: Path) -> None:
@@ -905,7 +960,7 @@ def test_antecedent_gap_through_several_parents_is_one_line(tmp_path: Path) -> N
     path = _write(tmp_path, _CLAIMS_HEAD + claims)
     # Claim 3 has the valve: the findings hold the gap once for each of the other parents.
     draft = write_patent_sea.Draft(path.read_text(encoding="utf-8"))
-    assert write_patent_sea.claim_findings(draft) == [
+    assert claim_findings(draft) == [
         (5, "antecedent basis", f"'the valve' has no antecedent via claim {parent}")
         for parent in (1, 2, 4)
     ]
@@ -1133,7 +1188,7 @@ def test_build_patent_refuses_its_own_draft_and_repeated_sections(tmp_path: Path
         f"not built: the build writes {tex}, which is the draft itself"
     )
     assert path.read_text(encoding="utf-8") == tex.read_text(encoding="utf-8") == _SHORT_DRAFT
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["draft.md", "figures", "spec.tex"]
+    assert _names(tmp_path) == ["draft.md", "figures", "spec.tex"]
     # A repeated section would be rendered twice, both times with its last text.
     path.write_text("# T\n\n## SUMMARY\n\nOriginal.\n\n## SUMMARY\n\nRevision.\n", encoding="utf-8")
     assert write_patent_sea.build_patent(str(path), no_tex) == (
@@ -1200,25 +1255,32 @@ def test_builds_in_one_directory_run_one_at_a_time(tmp_path: Path) -> None:
     paper.write_text("\\documentclass{article}\\begin{document}Hi.\\end{document}\n", "utf-8")
     slow = tex_program(
         tmp_path / "bin",
-        "import os, time\nopen('started', 'w').close()\n"
-        "while not os.path.exists('release'):\n    time.sleep(0.05)\n",
+        "import os, time\nopen('started', 'w').close()\nend = time.monotonic() + 60\n"
+        "while not os.path.exists('release') and time.monotonic() < end:\n"
+        "    time.sleep(0.05)\n",
     )
     reports: list[str] = []
     second = threading.Thread(target=_build_into, args=(reports, str(path), str(tmp_path)))
-    with ThreadPoolExecutor(1) as pool:
-        first = pool.submit(write_paper_sea.build_paper, str(paper), slow)
-        try:
-            deadline = time.monotonic() + 60
-            while not (docs / "started").exists():
-                assert time.monotonic() < deadline, "the first build never ran its pdflatex"
-                time.sleep(0.02)
-            second.start()
-            _wait_until_queued(second)
-            assert reports == [] and not (docs / "draft.docx").exists()
-        finally:
-            (docs / "release").touch()
-        assert first.result(60).startswith("pdflatex 1: exit 0\n")
-    second.join(60)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(write_paper_sea.build_paper, str(paper), slow)
+            try:
+                deadline = time.monotonic() + 60
+                while not (docs / "started").exists():
+                    assert time.monotonic() < deadline, "the first build never ran its pdflatex"
+                    time.sleep(0.02)
+                second.start()
+                _wait_until_queued(second)
+                assert reports == [] and not (docs / "draft.docx").exists()
+            finally:
+                (docs / "release").touch()  # if this fails, the stub ends on its own in 60 s
+            assert first.result(60).startswith("pdflatex 1: exit 0\n")
+    finally:
+        # The executor has ended, so the first build released the lock: the queued build
+        # can finish, and is joined and checked even when the release or a check failed.
+        if second.ident is not None:
+            second.join(60)
+            assert not second.is_alive(), "the queued patent build never ended"
     assert len(reports) == 1 and reports[0].startswith(f"docx: {docs / 'draft.docx'}\n")
 
 
@@ -1234,18 +1296,22 @@ def test_a_queued_build_refuses_a_draft_that_became_one_of_its_outputs(tmp_path:
     docx = (tmp_path / "draft.docx").read_bytes()
     reports: list[str] = []
     queued = threading.Thread(target=_build_into, args=(reports, str(path), no_tex))
-    with write_paper_sea._build_lock(tmp_path):
-        queued.start()
-        _wait_until_queued(queued)
-        (tmp_path / "draft.tex").unlink()
-        os.link(path, tmp_path / "draft.tex")
-    queued.join(60)
+    try:
+        with write_paper_sea._build_lock(tmp_path):
+            queued.start()
+            _wait_until_queued(queued)
+            (tmp_path / "draft.tex").unlink()
+            os.link(path, tmp_path / "draft.tex")
+    finally:
+        if queued.ident is not None:
+            queued.join(60)
+            assert not queued.is_alive(), "the queued patent build never ended"
     assert reports == [
         f"not built: the build writes {tmp_path / 'draft.tex'}, which is the draft itself"
     ]
     assert path.read_text(encoding="utf-8") == _SHORT_DRAFT
     assert (tmp_path / "draft.docx").read_bytes() == docx
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
+    assert _names(tmp_path) == [
         "draft.docx",
         "draft.md",
         "draft.tex",

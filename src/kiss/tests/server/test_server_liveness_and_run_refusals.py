@@ -66,7 +66,6 @@ from kiss.tests.local_ws import (
     open_local_connection,
 )
 from kiss.tests.server.conftest import (
-    find_free_port,
     no_verify_ssl,
     redirect_persistence,
     restore_persistence,
@@ -81,32 +80,60 @@ available." guard and return before contacting any provider.
 
 
 class _ServerHarness(IsolatedAsyncioTestCase):
-    """Real ``RemoteAccessServer`` on an ephemeral port with a local endpoint file."""
+    """Real ``RemoteAccessServer`` on an OS-picked port with a local endpoint file.
+
+    Every resource is released by a cleanup registered as soon as it
+    is acquired, so a setup that fails half way (certificate, bind,
+    ``start_async``) or a stop that raises still restores the global
+    persistence paths and removes the scratch directory.  Cleanups run
+    last-in first-out: connections, workers and the server go before
+    the database is restored and the directory is removed.
+
+    A subclass that must prepare something before the server starts
+    (a pending-reset flag, a broadcast recorder) overrides
+    :meth:`asyncSetUp` as ``self._set_up_files()``, its own steps,
+    then ``await self._start_server()``.
+    """
 
     async def asyncSetUp(self) -> None:
+        self._set_up_files()
+        await self._start_server()
+
+    def _set_up_files(self) -> None:
+        """Create the scratch directory, persistence, certificate and server object."""
         self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(self._restore_globals)
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
+        self.endpoint_file = Path(self.tmpdir) / "sorcar-local.json"
         self.work_dir = Path(self.tmpdir) / "repo"
         self.work_dir.mkdir()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
-            work_dir=str(self.work_dir),
-        )
-        await self.server.start_async()
         self._stopped = False
         self._writers: list[LocalWriter] = []
         self._workers: list[tuple[threading.Event, threading.Thread]] = []
+        # Port 0: the OS picks a free port at bind time, so no other
+        # process can take it between a probe and the bind.
+        self.server = RemoteAccessServer(
+            host="127.0.0.1",
+            port=0,
+            certfile=str(certfile),
+            keyfile=str(keyfile),
+            url_file=Path(self.tmpdir) / "remote-url.json",
+            local_endpoint_file=self.endpoint_file,
+            work_dir=str(self.work_dir),
+        )
+        self.addAsyncCleanup(self._close_connections_and_server)
 
-    async def asyncTearDown(self) -> None:
+    async def _start_server(self) -> None:
+        """Start the server; ``self.port`` is the port it bound."""
+        await self.server.start_async()
+        self.port = self.server.port
+
+    async def _close_connections_and_server(self) -> None:
+        """Close the test's connections, release its workers, stop the current server."""
         for writer in self._writers:
             writer.close()
             try:
@@ -117,12 +144,15 @@ class _ServerHarness(IsolatedAsyncioTestCase):
             release.set()
             thread.join(timeout=5)
         if not self._stopped:
+            self._stopped = True
             await self.server.stop_async()
+
+    def _restore_globals(self) -> None:
+        """Forget the test's agent states, close its database, restore persistence."""
         with agent_state.STATE_LOCK:
             agent_state.agent_states.clear()
         th._close_thread_db()
         restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect(
         self,
@@ -148,15 +178,42 @@ class _ServerHarness(IsolatedAsyncioTestCase):
         max_events: int = 200,
         timeout: float = 15.0,
     ) -> dict[str, Any]:
-        """Read frames until *predicate* matches, else fail the test."""
+        """Read frames until *predicate* matches, else fail the test.
+
+        *timeout* bounds the whole read (not each frame), and at most
+        *max_events* frames are read.
+        """
+        deadline = time.monotonic() + timeout
+        seen: list[Any] = []
         for _ in range(max_events):
-            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-            assert line, "local connection closed unexpectedly"
-            msg = json.loads(line.decode("utf-8"))
-            assert isinstance(msg, dict)
+            msg = await self._next_frame(reader, deadline)
+            if msg is None:
+                raise AssertionError(
+                    f"no matching frame: the connection closed or {timeout}s "
+                    f"passed; frame types read: {seen}",
+                )
             if predicate(msg):
                 return msg
-        raise AssertionError("predicate never matched")
+            seen.append(msg.get("type"))
+        raise AssertionError(f"no match in {max_events} frames: {seen}")
+
+    @staticmethod
+    async def _next_frame(
+        reader: LocalReader, deadline: float,
+    ) -> dict[str, Any] | None:
+        """The next frame, or ``None`` once *deadline* passes or the connection closes."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            line = await asyncio.wait_for(reader.readline(), timeout=remaining)
+        except TimeoutError:
+            return None
+        if not line:
+            return None
+        msg = json.loads(line.decode("utf-8"))
+        assert isinstance(msg, dict)
+        return msg
 
     async def _await_dispatch(
         self, reader: LocalReader, writer: LocalWriter,
@@ -184,22 +241,11 @@ class _ServerHarness(IsolatedAsyncioTestCase):
         """Read frames until *stop* matches or *timeout* elapses."""
         seen: list[dict[str, Any]] = []
         deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return seen
-            try:
-                line = await asyncio.wait_for(
-                    reader.readline(), timeout=remaining,
-                )
-            except TimeoutError:
-                return seen
-            if not line:
-                return seen
-            msg = json.loads(line.decode("utf-8"))
+        while (msg := await self._next_frame(reader, deadline)) is not None:
             seen.append(msg)
             if stop(msg):
-                return seen
+                break
+        return seen
 
     def _register_starting_task(
         self,
@@ -277,7 +323,16 @@ class TestRunRefusedDuringMergeClearsStatus(_ServerHarness):
         agent_state.register(state)
         with agent_state.STATE_LOCK:
             state.is_merging = True
+        # Released before the server stops (cleanups run last-in first-out),
+        # as the merge would: a claim still held makes the stop wait for it.
+        self.addCleanup(self._release_merge, state)
         return state
+
+    @staticmethod
+    def _release_merge(state: agent_state.AgentState) -> None:
+        """Drop the merge claim taken by :meth:`_claim_merge`."""
+        with agent_state.STATE_LOCK:
+            state.is_merging = False
 
     async def test_submit_during_merge_emits_status_false(self) -> None:
         """The browser ``submit`` dialect must un-disable the composer."""
@@ -469,24 +524,21 @@ class TestStartupWindowIsLive(_ServerHarness):
             # later direct reply may legitimately hit the wire before
             # the scheduled snapshot.  Read until the snapshot with the
             # running tab arrives instead of using another reply as an
-            # ordering barrier.
-            for _ in range(200):
-                try:
-                    ev = json.loads(
-                        await asyncio.wait_for(ws.recv(), timeout=15),
-                    )
-                except TimeoutError:
-                    break
-                if ev.get("type") != "tabs_state":
-                    continue
-                rows.extend(ev.get("tabs", []))
-                if any(
-                    r.get("tabId") == "tab-restore"
-                    and r.get("chatId") == "chat-restore"
-                    for r in rows
-                ):
-                    found = True
-                    break
+            # ordering barrier, within one 15 s budget for the whole read.
+            try:
+                async with asyncio.timeout(15):
+                    while not found:
+                        ev = json.loads(await ws.recv())
+                        if ev.get("type") != "tabs_state":
+                            continue
+                        rows.extend(ev.get("tabs", []))
+                        found = any(
+                            r.get("tabId") == "tab-restore"
+                            and r.get("chatId") == "chat-restore"
+                            for r in rows
+                        )
+            except TimeoutError:
+                pass
 
         self.assertTrue(
             found,
@@ -509,9 +561,9 @@ class TestSecondServerPreservesRegistry(_ServerHarness):
         )
         agent_state.register(dead)
 
-        RemoteAccessServer(
+        RemoteAccessServer(  # constructed only: never binds
             host="127.0.0.1",
-            port=find_free_port(),
+            port=0,
             url_file=Path(self.tmpdir) / "remote-url-2.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local-2.json",
             work_dir=str(self.work_dir),

@@ -32,15 +32,22 @@ from kiss.tests.agents.sorcar.test_dispatch_timeout import _HELPER_SEA, _StopCon
 
 
 def _linger_after_cancel(cancel: threading.Event, release: threading.Event) -> None:
-    """Thread body of a stand-in job: once cancelled, stay alive until *release*."""
+    """Thread body of a stand-in job: once cancelled, stay alive until *release* (or 30 s)."""
     cancel.wait(10)
-    release.wait(5)
+    release.wait(30)
 
 
-def _interrupt_later(thread_ident: int, delay: float) -> None:
-    """Press the tool call's Stop button on thread *thread_ident* after *delay* seconds."""
-    time.sleep(delay)
-    assert tool_interrupt.interrupt_tool_call(thread_ident)
+def _interrupt_on_cancel(
+    thread_ident: int, cancel: threading.Event, stopped_at: list[float],
+) -> None:
+    """Press the Stop of thread *thread_ident*'s tool call once *cancel* is set (10 s at most).
+
+    Appends the time of a Stop that was delivered to *stopped_at*.
+    """
+    if cancel.wait(10):
+        now = time.monotonic()
+        if tool_interrupt.interrupt_tool_call(thread_ident):
+            stopped_at.append(now)
 
 
 def test_kill_agent_job_honours_the_tool_call_stop_while_waiting() -> None:
@@ -62,16 +69,21 @@ def test_kill_agent_job_honours_the_tool_call_stop_while_waiting() -> None:
     job.thread.start()
     token = tool_interrupt.new_tool_call("agent_job")
     tool_interrupt.register_tool_call(token)
+    stopped_at: list[float] = []
     stopper = threading.Thread(
-        target=_interrupt_later, args=(threading.get_ident(), 0.3), daemon=True,
+        target=_interrupt_on_cancel,
+        args=(threading.get_ident(), job.cancel, stopped_at),
+        daemon=True,
     )
-    started = time.monotonic()
     try:
         stopper.start()
         with pytest.raises(tool_interrupt.ToolCallInterrupted):
             agent_dispatch.kill_agent_job(job)
-        elapsed = time.monotonic() - started
-        assert elapsed < 2.5, f"the kill ignored the Stop for {elapsed:.1f}s"
+        raised_at = time.monotonic()
+        stopper.join(5)
+        assert stopped_at, "the Stop was never delivered"
+        elapsed = raised_at - stopped_at[0]
+        assert elapsed < 2.0, f"the kill ignored the Stop for {elapsed:.1f}s"
         assert job.cancel.is_set()
         assert job.thread.is_alive()
     finally:
@@ -130,18 +142,18 @@ def test_interrupted_ownerless_run_agent_forgets_its_job(
     ever collect.
     """
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
-    daemon = _StopConfirmingDaemon()
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
     script = tmp_path / "helper.py"
     script.write_text(_HELPER_SEA)
     outcome: dict[str, Any] = {}
-    worker = threading.Thread(
-        target=_run_tool_recording,
-        args=(make_run_agent_tool(str(tmp_path)), ("never finishes", str(script)), outcome),
-        daemon=True,
-    )
-    worker.start()
+    daemon = _StopConfirmingDaemon()
     try:
+        monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+        worker = threading.Thread(
+            target=_run_tool_recording,
+            args=(make_run_agent_tool(str(tmp_path)), ("never finishes", str(script)), outcome),
+            daemon=True,
+        )
+        worker.start()
         job = _wait_for_ownerless_job(10)
         assert worker.is_alive()
         tid = worker.ident
@@ -159,5 +171,7 @@ def test_interrupted_ownerless_run_agent_forgets_its_job(
         assert not job.thread.is_alive()
         assert "was stopped before it finished" in job.result, job.result
     finally:
-        agent_dispatch.kill_jobs_of(None)
-        daemon.close()
+        try:
+            agent_dispatch.kill_jobs_of(None)
+        finally:
+            daemon.close()

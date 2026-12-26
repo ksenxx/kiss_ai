@@ -29,17 +29,21 @@ import json
 import ssl
 import tarfile
 import threading
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from kiss.core.models.model_info import delete_custom_model, save_custom_model
 from kiss.core.tls_certs import generate_local_ca, issue_server_cert, server_cert_names
-from kiss.tests.agents.sorcar.local_model_server import text_body
+from kiss.tests.agents.sorcar.local_model_server import (
+    RecordingHandler,
+    TrackingServer,
+    text_body,
+)
 
 JUDGE = "skill-judge"
 """The custom model :func:`register_judge` registers as the skill judge."""
@@ -101,13 +105,14 @@ def json_reply(value: object) -> Reply:
     return Reply(json.dumps(value).encode())
 
 
-class _RegistryHandler(BaseHTTPRequestHandler):
-    """Answer a GET as skills.sh or codeload.github.com would, a POST as the judge."""
+class _RegistryHandler(RecordingHandler):
+    """Answer a GET as skills.sh or codeload.github.com would, a POST as the judge.
+
+    The timeout it inherits bounds the TLS handshake too: a silent client
+    costs its handler thread a minute, never the server.
+    """
 
     registry = Registry()
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        """Silence the access log."""
 
     def _reply(self) -> Reply:
         registry = type(self).registry
@@ -129,9 +134,16 @@ class _RegistryHandler(BaseHTTPRequestHandler):
             return Reply(registry.archives[archive])
         return Reply(b'{"error":"not_found"}', 404)
 
+    def _held(self, hold: threading.Event) -> bool:
+        """Keep a reply back until *hold* is set or a minute passed; False if the server stopped."""
+        deadline = time.monotonic() + 60
+        while not (type(self).closed or hold.wait(0.05) or time.monotonic() >= deadline):
+            pass
+        return not type(self).closed
+
     def _send(self, reply: Reply) -> None:
-        if reply.hold is not None:
-            reply.hold.wait(60)
+        if reply.hold is not None and not self._held(reply.hold):
+            return  # the server stopped under the held reply: no answer
         try:
             self.send_response(reply.status)
             self.send_header("Content-Type", "application/json")
@@ -147,14 +159,27 @@ class _RegistryHandler(BaseHTTPRequestHandler):
             pass  # the client hung up on a body it refuses
 
     def do_GET(self) -> None:  # noqa: N802
-        type(self).registry.paths.append(self.path)
+        cls = type(self)
+        with cls.lock:
+            if cls.closed:
+                self.close_connection = True
+                return
+            cls.registry.paths.append(self.path)
         self._send(self._reply())
 
     def do_POST(self) -> None:  # noqa: N802
-        registry = type(self).registry
-        registry.judged.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-        script = registry.judge or [judge_reply()]
-        body = script[min(len(registry.judged), len(script)) - 1]
+        cls = type(self)
+        registry = cls.registry
+        length = int(self.headers["Content-Length"])
+        raw = self.rfile.read(length)
+        with cls.lock:  # two judge requests at once take one reply each
+            if cls.closed or len(raw) < length:
+                # Torn down, or the client hung up mid-body: no answer.
+                self.close_connection = True
+                return
+            registry.judged.append(json.loads(raw))
+            script = registry.judge or [judge_reply()]
+            body = script[min(len(registry.judged), len(script)) - 1]
         self._send(Reply(body, registry.judge_status))
 
 
@@ -168,26 +193,34 @@ def serve_registry(tls: Path | None = None) -> Iterator[Registry]:
             certificate it writes there as ``ca.pem``.
     """
     registry = Registry()
-    handler = type("Handler", (_RegistryHandler,), {"registry": registry})
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    handler: type[_RegistryHandler] = type(
+        "Handler", (_RegistryHandler,), {"registry": registry, "lock": threading.Lock()}
+    )
+    server = TrackingServer(("127.0.0.1", 0), handler)
     scheme = "http"
     if tls is not None:
-        authority = generate_local_ca(tls / "ca.pem", tls / "ca.key")
-        issue_server_cert(tls / "cert.pem", tls / "key.pem", *authority, *server_cert_names())
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(tls / "cert.pem", tls / "key.pem")
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        try:
+            authority = generate_local_ca(tls / "ca.pem", tls / "ca.key")
+            issue_server_cert(
+                tls / "cert.pem", tls / "key.pem", *authority, *server_cert_names()
+            )
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(tls / "cert.pem", tls / "key.pem")
+        except BaseException:
+            server.server_close()
+            raise
+        # The handshake runs on the handler's first read, under its timeout, not in
+        # accept() on the serving thread, where a silent client blocked shutdown().
+        server.socket = context.wrap_socket(
+            server.socket, server_side=True, do_handshake_on_connect=False
+        )
         scheme = "https"
-    # Polled often: the default half second per shutdown adds up over a module's tests.
-    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
-    thread.start()
+    server.start()
     registry.url = f"{scheme}://127.0.0.1:{server.server_port}"
     try:
         yield registry
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=30)
+        server.stop()
 
 
 @contextmanager

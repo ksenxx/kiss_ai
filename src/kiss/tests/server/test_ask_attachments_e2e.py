@@ -16,7 +16,6 @@ only the model endpoint is a scripted local stand-in server.
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import threading
@@ -29,12 +28,14 @@ import pytest
 from kiss.agents.sorcar.sorcar_agent import _persisted_task_id
 from kiss.server import agent_state, sorcar
 from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.persistence_helpers import keep_leftover_worker, retire_when_drained
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     IsolatedKissHome,
     StandInModelServer,
     finish_response,
     request_text,
+    serve_local_daemon,
     tool_call_response,
 )
 
@@ -45,8 +46,8 @@ PNG_B64 = base64.b64encode(PNG).decode("ascii")
 @pytest.fixture
 def env() -> Iterator[IsolatedKissHome]:
     home = IsolatedKissHome(prefix="kiss-ask-attachments-")
-    home.write_config(classify_tasks=False)
     try:
+        home.write_config(classify_tasks=False)
         yield home
     finally:
         home.cleanup()
@@ -59,18 +60,8 @@ def daemon(
     """A real local daemon; the side channel finds it through ``KISS_SORCAR_LOCAL``."""
     endpoint_file = str(env.tmpdir / "sorcar-local.json")
     monkeypatch.setenv("KISS_SORCAR_LOCAL", endpoint_file)
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
-    server = RemoteAccessServer(local_endpoint_file=endpoint_file, work_dir=str(env.repo))
-    asyncio.run_coroutine_threadsafe(server.start_private_async(), loop).result(timeout=30)
-    try:
+    with serve_local_daemon(endpoint_file, str(env.repo)) as server:
         yield server
-    finally:
-        asyncio.run_coroutine_threadsafe(server.stop_async(), loop).result(timeout=15)
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=5)
-        loop.close()
 
 
 def _running_owner(timeout: float = 30.0) -> agent_state.AgentState:
@@ -88,6 +79,7 @@ def test_ask_message_files_reach_the_answering_session(
     env: IsolatedKissHome, daemon: RemoteAccessServer,
 ) -> None:
     child_seen = threading.Event()
+    release_parent = threading.Event()
     child_requests: list[dict[str, Any]] = []
 
     def responder(request: dict[str, Any]) -> dict[str, Any]:
@@ -101,15 +93,9 @@ def test_ask_message_files_reach_the_answering_session(
         messages = request.get("messages", [])
         if not any(m.get("role") == "tool" for m in messages):
             return tool_call_response("Bash", {"command": "echo parent-step"})
-        child_seen.wait(timeout=90)
+        release_parent.wait(timeout=90)
         return finish_response("parent-done")
 
-    model = StandInModelServer(responder)
-    # The answering session is dispatched without a model: it runs the
-    # home's default model on the home's custom endpoint (the stand-in).
-    env.write_config(
-        last_model=STANDIN_MODEL, custom_endpoint=model.url, custom_api_key="kiss-test-key",
-    )
     outcome: dict[str, Any] = {}
 
     def run_parent() -> None:
@@ -124,8 +110,14 @@ def test_ask_message_files_reach_the_answering_session(
         )
 
     parent = threading.Thread(target=run_parent, daemon=True)
-    parent.start()
+    model = StandInModelServer(responder)
     try:
+        # The answering session is dispatched without a model: it runs the
+        # home's default model on the home's custom endpoint (the stand-in).
+        env.write_config(
+            last_model=STANDIN_MODEL, custom_endpoint=model.url, custom_api_key="kiss-test-key",
+        )
+        parent.start()
         owner = _running_owner()
         daemon._agent_server._cmd_append_user_message({
             "tabId": owner.tab_id,
@@ -133,10 +125,22 @@ def test_ask_message_files_reach_the_answering_session(
             "attachments": [{"name": "shot.png", "mimeType": "image/png", "data": PNG_B64}],
         })
         assert child_seen.wait(timeout=90), "the answering session never ran"
-        parent.join(timeout=120)
-        assert not parent.is_alive(), "the parent never finished"
     finally:
-        model.stop()
+        # Also on a failure: the parent stops waiting and finishes, and the
+        # answer worker (charge + panel) ends, before the model and home go.
+        # One that outlives its join keeps them until it has ended.
+        release_parent.set()
+        if parent.ident is not None:
+            parent.join(timeout=120)
+        workers = [t for t in threading.enumerate() if t.name == "kiss-ask-sidechannel"]
+        for worker in workers:
+            worker.join(timeout=60)
+        for thread in [parent, *workers]:
+            if thread.is_alive():
+                keep_leftover_worker(thread)
+        retire_when_drained(model.stop)
+    assert not parent.is_alive(), "the parent never finished"
+    assert not any(w.is_alive() for w in workers), "the /ask worker never finished"
 
     assert outcome["result"].success is True, outcome
     assert "parent-done" in outcome["result"].text

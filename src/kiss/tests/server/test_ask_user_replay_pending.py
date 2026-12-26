@@ -38,13 +38,33 @@ class _SlowAskPrinter(MemoryPrinter):
         super().__init__()
         self.ask_broadcast_entered = threading.Event()
         self.release_ask = threading.Event()
+        self.released_in_time = False
 
     def broadcast(self, event: dict[str, object]) -> None:
         """Delay the fanout ``askUser`` emit until released."""
         if event.get("type") == "askUser" and "tabId" not in event:
             self.ask_broadcast_entered.set()
-            self.release_ask.wait(timeout=2.0)
+            self.released_in_time = self.release_ask.wait(timeout=30.0)
         super().broadcast(event)
+
+
+def _clear_registry() -> None:
+    with agent_state.STATE_LOCK:
+        agent_state.agent_states.clear()
+
+
+def _stop_thread(
+    test: unittest.TestCase,
+    thread: threading.Thread,
+    stop: threading.Event,
+    gate: threading.Event | None,
+) -> None:
+    """Release *gate*, stop the asking *thread* and fail when it does not end."""
+    if gate is not None:
+        gate.set()
+    stop.set()
+    thread.join(timeout=30.0)
+    test.assertFalse(thread.is_alive(), "the asking thread never ended")
 
 
 class TestAskUserAnswerOrdering(unittest.TestCase):
@@ -59,9 +79,9 @@ class TestAskUserAnswerOrdering(unittest.TestCase):
     client after its answer had closed it, forever.
     """
 
-    def tearDown(self) -> None:
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
+    def setUp(self) -> None:
+        # Registered first, so it runs after every thread's cleanup.
+        self.addCleanup(_clear_registry)
 
     def test_slow_initial_broadcast_still_precedes_ask_user_done(self) -> None:
         """A concurrent answer must serialize behind the slow broadcast."""
@@ -86,14 +106,25 @@ class TestAskUserAnswerOrdering(unittest.TestCase):
             printer._thread_local.stop_event = stop
             try:
                 answer["value"] = server._ask_user_question("Race?")
+            except KeyboardInterrupt:
+                answer["value"] = "<interrupted>"
             finally:
                 done.set()
 
-        threading.Thread(target=ask_from_agent_thread, daemon=True).start()
+        asker = threading.Thread(target=ask_from_agent_thread, daemon=True)
+        asker.start()
+        # Also after a failed step: release the broadcast, stop the asker
+        # and join it before tearDown clears the registry.
+        self.addCleanup(_stop_thread, self, asker, stop, printer.release_ask)
         self.assertTrue(
-            printer.ask_broadcast_entered.wait(timeout=2.0),
+            printer.ask_broadcast_entered.wait(timeout=30.0),
             "agent thread never reached the askUser broadcast",
         )
+        # The parked broadcast holds the state lock: an answer cannot be
+        # consumed (and ``askUserDone`` sent) until the broadcast is out.
+        if agent_state.STATE_LOCK.acquire(blocking=False):
+            agent_state.STATE_LOCK.release()
+            self.fail("the initial askUser broadcast runs outside the state lock")
 
         def answer_from_client_thread() -> None:
             server._handle_command({
@@ -106,14 +137,12 @@ class TestAskUserAnswerOrdering(unittest.TestCase):
             target=answer_from_client_thread, daemon=True,
         )
         answerer.start()
-        # Give the answer thread a real chance to overtake the
-        # in-flight broadcast, then let the broadcast finish.
-        time.sleep(0.1)
         printer.release_ask.set()
-        answerer.join(timeout=2.0)
-        self.assertTrue(done.wait(timeout=2.0))
+        answerer.join(timeout=30.0)
+        self.assertFalse(answerer.is_alive(), "the userAnswer command never returned")
+        self.assertTrue(done.wait(timeout=30.0))
+        self.assertTrue(printer.released_in_time, "the broadcast gate timed out")
         self.assertEqual(answer.get("value"), "yes")
-        stop.set()
 
         types = [
             ev.get("type")
@@ -140,12 +169,8 @@ class TestAskUserReplayPending(unittest.TestCase):
         self.stop = threading.Event()
         self.done = threading.Event()
         self.answer: dict[str, str] = {}
-
-    def tearDown(self) -> None:
-        self.stop.set()
-        self.done.wait(timeout=2.0)
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
+        # Registered first, so it runs after the asking thread's cleanup.
+        self.addCleanup(_clear_registry)
 
     def _start_pending_question(
         self, *, task_id: str, chat_id: str, owner_tab: str, question: str,
@@ -174,8 +199,10 @@ class TestAskUserReplayPending(unittest.TestCase):
             finally:
                 self.done.set()
 
-        threading.Thread(target=ask_from_agent_thread, daemon=True).start()
-        self.assertTrue(started.wait(timeout=1.0))
+        asker = threading.Thread(target=ask_from_agent_thread, daemon=True)
+        asker.start()
+        self.addCleanup(_stop_thread, self, asker, self.stop, None)
+        self.assertTrue(started.wait(timeout=30.0))
         self._wait_for(
             lambda: any(
                 ev.get("type") == "askUser" for ev in self.printer.emitted
@@ -192,8 +219,8 @@ class TestAskUserReplayPending(unittest.TestCase):
         ]
 
     def _wait_for(self, cond, what: str) -> None:
-        """Poll *cond* until true or fail after one second."""
-        deadline = time.monotonic() + 1.0
+        """Poll *cond* until true or fail after ten seconds."""
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if cond():
                 return

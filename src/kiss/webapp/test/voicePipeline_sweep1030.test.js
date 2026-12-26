@@ -28,7 +28,7 @@
 //         and the mic wedged on "loading" with every re-enable deferred.
 
 const assert = require('assert');
-const {send, twoTabs, clickTab} = require('./simplify2_harness');
+const {send, twoTabs} = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {
   VOICE_CFG,
@@ -39,7 +39,7 @@ const {
   fireWake,
   wake,
   speak,
-  speakRound,
+  cancelRoundThenMoveTab,
   fireTimer,
 } = require('./voice_page_helpers');
 
@@ -67,21 +67,6 @@ function siblingSetsSensitivity(win, value) {
 /** Recognize a trailing-alias phrase, which wakes only at sensitivity >= 75. */
 function hearTrailingAlias(page) {
   fireWake(page, 'so hey sore car');
-}
-
-/**
- * Speak round A on tab `first`, turn the mic off (cancelling it while
- * its transcript is on its way), move to tab `second` and turn the mic
- * back on.  Returns round A's tag.
- */
-async function cancelRoundThenMoveTab(page, first, second) {
-  clickTab(page.win, first);
-  await startPipeline(page);
-  const roundA = speakRound(page);
-  micBtn(page.win).click(); // mic off: round A is cancelled
-  clickTab(page.win, second);
-  await startPipeline(page);
-  return roundA;
 }
 
 async function main() {
@@ -127,18 +112,15 @@ async function main() {
   );
 
   await test(
-    'SENS: a sensitivity change made in a sibling tab moves the slider ' +
-      'and the live wake threshold',
+    'SENS: a sensitivity change made in a sibling tab moves the live wake ' +
+      'threshold (test_voice_speech_settings.py checks the slider and label ' +
+      'in a real browser)',
     async () => {
       const page = makeVoicePage();
       const {win} = page;
       await startPipeline(page);
-      const slider = win.document.getElementById('cfg-voice-sensitivity');
-      const label = win.document.getElementById('cfg-voice-sensitivity-value');
 
       siblingSetsSensitivity(win, '10');
-      assert.strictEqual(slider.value, '10', 'the slider follows the change');
-      assert.strictEqual(label.textContent, '10', 'so does its label');
       hearTrailingAlias(page);
       assert.ok(
         !micBtn(win).classList.contains('voice-triggered'),
@@ -146,7 +128,6 @@ async function main() {
       );
 
       siblingSetsSensitivity(win, '80');
-      assert.strictEqual(slider.value, '80');
       hearTrailingAlias(page);
       assert.ok(
         micBtn(win).classList.contains('voice-triggered'),

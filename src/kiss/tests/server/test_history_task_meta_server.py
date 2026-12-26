@@ -24,36 +24,16 @@ as "render no meta line").
 
 from __future__ import annotations
 
-import shutil
-import tempfile
+import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.server.conftest import (
-    make_capturing_server,
-    redirect_persistence,
-    restore_persistence,
-)
+from kiss.tests.server.conftest import make_capturing_server
+from kiss.tests.server.test_history_chat_first_task import _history_sessions
 
 
-def _history_sessions(events: list[dict]) -> list[dict]:
-    hist = [e for e in events if e.get("type") == "history"]
-    assert len(hist) == 1, f"expected one history event, got {len(hist)}"
-    sessions = hist[0]["sessions"]
-    assert isinstance(sessions, list)
-    return sessions  # type: ignore[no-any-return]
-
-
+@pytest.mark.usefixtures("history_db")
 class TestHistoryMetaFieldsSurfaced:
     """``_get_history`` must populate the meta fields."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_defaults_for_task_without_extra(self) -> None:
         """A task with no persisted ``extra`` gets empty model and

@@ -23,23 +23,16 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.persistence import _add_task, _get_db
+from kiss.agents.sorcar.persistence import _add_task
 from kiss.agents.sorcar.sorcar_agent import _agent_usage
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.agents.sorcar.test_autocommit_notifications import _setup_worktree_agent
 from kiss.tests.agents.sorcar.test_cost_audit_20261020 import (
+    _row_cost,
     _skip_unless_fast_model_is_api_billed,
 )
-
-
-def _row_cost(task_id: str) -> float:
-    """The persisted cost of *task_id*."""
-    row = _get_db().execute(
-        "SELECT cost FROM task_history WHERE id = ?", (task_id,),
-    ).fetchone()
-    return float(row[0])
 
 
 def _task(cost: float, finished: bool, parent: str = "") -> str:
@@ -53,6 +46,7 @@ def _task(cost: float, finished: bool, parent: str = "") -> str:
     return task_id
 
 
+@pytest.mark.live_api
 def test_retired_sub_task_charges_its_running_parent(tmp_path: Path) -> None:
     _skip_unless_fast_model_is_api_billed()
     root = _task(3.0, finished=False)

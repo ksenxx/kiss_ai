@@ -29,17 +29,13 @@ import pytest
 
 from kiss.core import remote_password, user_config
 from kiss.core.remote_password import ensure_password, stored_password
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, any_call
 
 
 @pytest.fixture(autouse=True)
 def _own_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(vars(user_config), "CONFIG_DIR", tmp_path / "kiss")
     monkeypatch.setitem(vars(user_config), "CONFIG_PATH", tmp_path / "kiss" / "config.json")
-
-
-def _any_call(_frame_locals: dict[str, Any]) -> bool:
-    return True
 
 
 def _ensure_into(results: list[str]) -> None:
@@ -49,7 +45,7 @@ def _ensure_into(results: list[str]) -> None:
 def test_overlapping_first_runs_agree_with_the_store() -> None:
     results: list[str] = []
     held = threading.Thread(target=_ensure_into, args=(results,), daemon=True)
-    with Pause(remote_password.generate_password.__code__, _any_call) as pause:
+    with Pause(remote_password.generate_password.__code__, any_call) as pause:
         held.start()
         assert pause.paused.wait(10), "the held caller never reached generate_password"
         other = ensure_password()

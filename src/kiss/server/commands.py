@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from kiss.agents.sorcar import chrome_bridge, projects
+from kiss.agents.sorcar import chrome_bridge, history_archive, projects
 from kiss.agents.sorcar.agent_dispatch import set_reserved_budget
 from kiss.agents.sorcar.machines import local_machine_name
 from kiss.agents.sorcar.persistence import (
@@ -39,12 +39,10 @@ from kiss.agents.sorcar.persistence import (
     _delete_chat,
     _delete_project,
     _delete_task,
-    _get_adjacent_task_by_chat_id,
     _get_project,
     _list_projects,
     _load_slash_command_usage,
     _load_task_tags,
-    _next_task_parent,
     _next_task_parent_among,
     _record_file_usage,
     _record_model_usage,
@@ -73,12 +71,12 @@ from kiss.agents.sorcar.sea_commands import (
 )
 from kiss.agents.sorcar.sorcar_agent import _persisted_task_id
 from kiss.agents.sorcar.task_metadata import ALL_TAGS
-from kiss.core import guest, singularity, step_interrupt, user_context
+from kiss.core import guest, singularity, step_interrupt, tool_interrupt, user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.browser_handoff import is_headless_environment, open_in_default_browser
 from kiss.core.models.model import Attachment
 from kiss.core.utils import is_root_dir
-from kiss.server import access, agent_state, office_ai
+from kiss.server import access, agent_state, office_ai, users
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import (
     IdentifiedPrompt,
@@ -88,6 +86,7 @@ from kiss.server.json_printer import (
     epoch_of,
     heard_user,
     name_prompts,
+    origin_of,
     owed_files,
     prompt_ids_of,
     reaches_agent,
@@ -117,6 +116,23 @@ if TYPE_CHECKING:
     from kiss.server.tab_registry import TabRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _own_row_of(owner: AgentState) -> str:
+    """The task row *owner*'s agent writes to, ``""`` while it has none of its own.
+
+    The agent's id counts only when it is *owner*'s registry key (the
+    state is re-keyed to its row on allocation): an agent carried over
+    from the tab's previous task still names THAT task's row until the
+    new run allocates its own, and an event stamped with it would be
+    persisted as a turn of the old task.  ``""`` is the narrow window
+    between ``run()`` entry and ``_add_task``.
+
+    MUST be called while holding :data:`agent_state.STATE_LOCK`: task
+    teardown replaces and clears ``owner.agent`` under that lock.
+    """
+    task_id = _persisted_task_id(owner.agent)
+    return task_id if task_id == owner.task_id else ""
 
 
 def _reruns_after_teardown(owner: AgentState) -> bool:
@@ -161,6 +177,18 @@ _PROMPTS_TAKEN_KEPT = 512
 # How many ``officeOpen`` commands wait for KISS Office at a time, each on
 # a thread of its own (``_CommandsMixin._cmd_office_open``).
 _OFFICE_OPENS_MAX = 8
+
+
+def _link_echo(cmd: dict[str, Any]) -> dict[str, str]:
+    """Return the fields an ``officeLink`` / ``connectLink`` echoes of *cmd*.
+
+    The page names each click with a ``request`` token and opens the
+    link in the chat of that click; a busy refusal is answered at once
+    and so may come before an earlier click's link.  A command that
+    names no request (an older page's) gets no ``request`` back.
+    """
+    request = str_field(cmd, "request")
+    return {"request": request} if request else {}
 
 
 def sea_commands_event(
@@ -313,7 +341,7 @@ def _reworded(message: object, text: str) -> IdentifiedPrompt:
     """Return the queued *message* reading *text* instead.
 
     What the message was sent with stays: the ids its page names it by,
-    the task it continues, its sender and its budget.
+    the task it continues, its sender, its budget and its origin.
 
     Args:
         message: A message of ``pending_user_messages``.
@@ -321,7 +349,7 @@ def _reworded(message: object, text: str) -> IdentifiedPrompt:
     """
     return IdentifiedPrompt(
         text, tuple(prompt_ids_of(message)), continued_task_of(message), user_of(message),
-        epoch_of(message), budget_of(message),
+        epoch_of(message), budget_of(message), origin_of(message),
     )
 
 
@@ -448,21 +476,6 @@ def _stored_machine() -> str:
     return str(stored.get("last_machine", ""))
 
 
-def _renamed_pick(old: str, new: str, stored: dict[str, Any]) -> dict[str, Any]:
-    """Return the pick to store for a machine renamed from *old* to *new*: none unless it is picked.
-
-    A change for :func:`~kiss.core.user_config.update_config`.
-
-    Args:
-        old: The machine's name before the rename.
-        new: Its name now.
-        stored: The stored configuration.
-    """
-    from kiss.core.user_config import sanitize_config
-
-    return {"last_machine": new} if sanitize_config(stored).get("last_machine") == old else {}
-
-
 def _open_external_report(url: str) -> dict[str, Any]:
     """Open *url* in the user's default browser; the ``openExternalResult`` fields."""
     return {"opened": open_in_default_browser(url, once=False)}
@@ -492,7 +505,9 @@ def broadcast_to_conn(
     printer.broadcast(event)
 
 
-def request_generation(cmd: dict[str, Any]) -> int:
+def request_generation(
+    cmd: dict[str, Any], field: str = "generation", *, of_link: bool = False,
+) -> int:
     """Return the ``generation`` *cmd* carries, 0 when none (or malformed).
 
     A machine link stamps its requests with a generation of its own
@@ -508,8 +523,33 @@ def request_generation(cmd: dict[str, Any]) -> int:
     unstamped, as before.  Echoed to the requester only: links and
     pages count from 0 each, so another client's number may be the
     same.
+
+    What refuses a command repeats the number as well, to a machine
+    alone (*of_link*; :func:`refusal_event`, ``ServerApi.dispatch``).
+    A command that has no reply (``recordFileUsage``) is not waited
+    for: its refusal may still be on its way when the link sends its
+    next request.  Naming no request, it was taken for the answer to
+    that one, and the owner of the machine that asked was told what
+    this daemon had refused somebody else.  A page is sent a refusal
+    without the number, as before: it counts its requests kind by
+    kind, and reads the number of an ``error`` as that of a
+    custom-model save.
+
+    Args:
+        cmd: The command.
+        field: The field that holds the generation (a Skills list's
+            refresh stamps ``listGeneration``, apart from its searches).
+        of_link: Return 0 unless a registered machine sent *cmd*: one
+            the transport stamped ``peerMachine``, as it stamps every
+            command of a connection that the key of a registered
+            machine admitted, and no other.
+
+    Returns:
+        The generation, 0 for none.
     """
-    return _parse_int(cmd.get("generation", 0)) or 0
+    if of_link and "peerMachine" not in cmd:
+        return 0
+    return _parse_int(cmd.get(field, 0)) or 0
 
 
 _MACHINE_SECRETS = ("remote_password", "custom_api_key", "custom_headers", "tunnel_token")
@@ -545,6 +585,12 @@ def _my_models_event(models: list[dict[str, str]], generation: int) -> dict[str,
     if generation:
         event["generation"] = generation
     return event
+
+
+_NO_TAGS_TO_EDIT = "This task has no tags to edit: it is still running or was deleted."
+_TAGS_CHANGED_MEANWHILE = (
+    "This task's tags were changed meanwhile, in another window: its tags are shown as stored."
+)
 
 
 def _task_tags_refusal(tags: Any) -> str:
@@ -748,10 +794,16 @@ def refusal_event(cmd: dict[str, Any], text: str) -> dict[str, Any]:
     the text back when the refusal of that very answer comes.
 
     So is a refused move of a chat (``setChatProject``): ``code:
-    "chat_project_refused"`` and the ``chatId``.  A page lists the chat
+    "chat_project_refused"``, the ``chatId`` and the ``moveId`` its
+    sender gave the move, if any.  A page lists the chat
     under the project it was moved to before the daemon answers: when
     the refusal comes it asks for the projects again (``getProjects``)
     and lists the chat where it is.
+
+    A registered machine is told which of its requests the event
+    refuses: the ``generation`` its link stamped the command with
+    (:func:`request_generation`), so the link takes the event for the
+    answer to that request and to no later one.
 
     Args:
         cmd: The refused command; the event names its tab when it has one.
@@ -762,6 +814,8 @@ def refusal_event(cmd: dict[str, Any], text: str) -> dict[str, Any]:
     tab_id = str_field(cmd, "tabId")
     if tab_id:
         event["tabId"] = tab_id
+    if generation := request_generation(cmd, of_link=True):
+        event["generation"] = generation
     if cmd.get("type") == "userAnswer":
         event.update(
             code="answer_refused",
@@ -770,6 +824,8 @@ def refusal_event(cmd: dict[str, Any], text: str) -> dict[str, Any]:
         )
     if cmd.get("type") == "setChatProject":
         event.update(code="chat_project_refused", chatId=str_field(cmd, "chatId"))
+        if move_id := str_field(cmd, "moveId"):
+            event["moveId"] = move_id
     return event
 
 
@@ -791,6 +847,16 @@ def sender_of(cmd: dict[str, Any], tab_user: str | None = None) -> access.Viewer
     return access.viewer_of(cmd, tab_user)
 
 
+def _press_requester(cmd: dict[str, Any]) -> str:
+    """Return the connection a button press that does not run is answered on.
+
+    The daemon link the command came over (``replyTo``, see
+    ``ServerApi.autocommit_action``), else the sender's connection;
+    ``""`` when the command names neither.
+    """
+    return str_field(cmd, "replyTo") or str_field(cmd, "connId")
+
+
 def chat_reach(viewer: access.Viewer, chat_id: str) -> str:
     """Return what *viewer* may do in a tab that shows chat *chat_id*.
 
@@ -809,13 +875,7 @@ def chat_reach(viewer: access.Viewer, chat_id: str) -> str:
     mode = access.chat_mode(viewer, chat_id)
     if mode or not chat_id:
         return mode
-    task_id = _next_task_parent(chat_id)
-    if task_id and not access.task_mode(viewer, task_id):
-        earlier = _get_adjacent_task_by_chat_id(
-            chat_id, task_id, "prev", with_events=False,
-            visible=access.visible_tasks_sql(viewer),
-        )
-        task_id = str(earlier["task_id"]) if earlier else ""
+    task_id = _next_task_parent_among(chat_id, "", access.visible_tasks_sql(viewer))
     return access.task_mode(viewer, task_id) if task_id else ""
 
 
@@ -840,10 +900,36 @@ def mode_of(viewer: access.Viewer, kind: str, object_id: object) -> str:
     if not isinstance(object_id, str):
         return ""
     if kind == "task":
-        return access.task_mode(viewer, object_id)
+        return access.task_mode(viewer, object_id) or _archived_task_mode(viewer, object_id)
     if kind == "chat":
         return chat_reach(viewer, object_id)
     return access.project_mode(viewer, object_id)
+
+
+def _archived_task_mode(viewer: access.Viewer, task_id: str) -> str:
+    """Return what *viewer* may do with task *task_id* when it lies in the archive of the history.
+
+    A chat nobody used for a month is moved out of the live database
+    (:mod:`kiss.agents.sorcar.history_archive`) and comes back when a
+    command names it, which is after the command was checked: whoever
+    may use the task once it is back may ask for it.  The rows that say
+    whose a chat is and whom it is shared with stay in the live
+    database, so the answer is the one the task gets when it is back.
+
+    Args:
+        viewer: Who asks.
+        task_id: A task id that names no row of the live database.
+
+    Returns:
+        The mode; ``""`` for a task that is not in the archive either,
+        and when the archive cannot be read (logged).
+    """
+    try:
+        with history_archive.archive_view() as view:
+            return access.task_mode(viewer, task_id) if view is not None else ""
+    except sqlite3.Error:
+        logger.warning("could not look for task %s in the archive", task_id, exc_info=True)
+        return ""
 
 
 def projects_event(viewer: access.Viewer, with_chats: bool) -> dict[str, Any]:
@@ -921,7 +1007,8 @@ class _CommandsMixin:
     # The ``time.monotonic()`` until which no new task is admitted
     # either: an installer was told that none is in flight and stops
     # or restarts this daemon next (the web server's
-    # ``_active_tabs_holding_runs``).  Under ``_state_lock`` as well.
+    # ``_active_tabs_holding_runs``), or "Reset Server" was taken
+    # (``_handle_server_reset``).  Under ``_state_lock`` as well.
     _restart_hold_until: float = 0.0
 
     # History deletes in flight (``_delete_history``).  The delete's
@@ -963,11 +1050,15 @@ class _CommandsMixin:
     # ``_state_lock``.
     _office_opens: frozenset[str] = frozenset()
 
-    # The connections that KISS Connect is at work for (``_connect_start``),
-    # and those of them that asked for a sync meanwhile.  Replaced, never
-    # mutated, under ``_state_lock``.
-    _connect_jobs: frozenset[str] = frozenset()
-    _connect_again: frozenset[str] = frozenset()
+    # The connections that KISS Connect is at work for, each with the user
+    # it works for (``_connect_start``), and those of them that asked for a
+    # sync meanwhile.  Replaced, never mutated, under ``_state_lock``.
+    _connect_jobs: frozenset[tuple[str, str]] = frozenset()
+    _connect_again: frozenset[tuple[str, str]] = frozenset()
+
+    # The users for whom a sync with Google runs (``_cmd_google_sync``).
+    # Replaced, never mutated, under ``_state_lock``.
+    _google_syncs: frozenset[str] = frozenset()
 
     if TYPE_CHECKING:
         printer: JsonPrinter
@@ -1087,6 +1178,9 @@ class _CommandsMixin:
         ) -> None: ...
         def _new_chat(self, tab_id: str) -> None: ...
         def _close_tab(self, tab_id: str, ack: str = "", run_token: str = "") -> None: ...
+        def _drop_tab_state(
+            self, tab_id: str, removal_token: int | None = None, run_token: str = "",
+        ) -> None: ...
         def _dispose_if_closed(self, tab_id: str) -> None: ...
         def _registry_update_tab(
             self,
@@ -1099,6 +1193,7 @@ class _CommandsMixin:
             task_id: str | None = None,
             create: bool = False,
             by_run: bool = False,
+            published: list[int] | None = None,
         ) -> int: ...
         def _ensure_complete_worker(self) -> None: ...
         def _get_input_history(
@@ -1135,7 +1230,7 @@ class _CommandsMixin:
         """
         broadcast_to_conn(self.printer, event, conn_id)
 
-    def _apply_new_work_dir(self, new_dir: str) -> bool:
+    def _apply_new_work_dir(self, new_dir: str, replacing: str | None = None) -> bool:
         """Adopt *new_dir* as the one global working directory.
 
         The working directory is a single daemon-wide value: the
@@ -1174,6 +1269,11 @@ class _CommandsMixin:
 
         Args:
             new_dir: The non-empty directory to adopt.
+            replacing: When given, *new_dir* is adopted only while the
+                working directory is still this one: an adoption that
+                was decided on an earlier look (the owner's Drive home,
+                :func:`singularity.multiuser.drive_home.reply`) does not
+                undo a choice made meanwhile.
 
         Returns:
             ``True`` when *new_dir* is now the working directory (adopted
@@ -1189,13 +1289,15 @@ class _CommandsMixin:
                 new_dir, self.work_dir,
             )
             return False
-        from kiss.core.user_config import record_recent_work_dir
+        from kiss.core.user_config import record_recent_work_dir, replace_work_dir
 
         # One adoption at a time: two interleaved adoptions (a
         # ``setWorkDir`` racing a settings save) must end with the live
         # value, the disk and every client on the same directory — the
         # last one in.
         with _CommandsMixin._work_dir_lock:
+            if replacing is not None and self.work_dir != replacing:
+                return False
             # Every surface's bottom-strip work-dir drop-down lists the
             # directories selected so far (most recent first); this is the
             # one place every adopted directory passes through.  The
@@ -1205,7 +1307,10 @@ class _CommandsMixin:
             # it meanwhile) just gets no row.
             try:
                 with _CommandsMixin._save_config_lock:
-                    record_recent_work_dir(new_dir, {"work_dir": new_dir})
+                    if replacing is None:
+                        record_recent_work_dir(new_dir, {"work_dir": new_dir})
+                    elif not replace_work_dir(new_dir, replacing):
+                        return False  # another daemon stored a folder meanwhile
             except OSError:  # a ``TimeoutError`` on the config lock too
                 logger.warning(
                     "Could not record %r as the daemon work dir; keeping %r",
@@ -1238,7 +1343,8 @@ class _CommandsMixin:
         thread holds the merge claim while it retires a worktree, or
         the page had not learned yet that the tab is busy), so a
         ``running:false`` would show the task finished on every
-        surface; the task's own end lowers the tab.  The check and
+        surface; the task's own end lowers the tab
+        (:meth:`_shows_live_task_locked`).  The check and
         the status share one ``_state_lock`` hold, as in
         ``_end_viewer_status``: a run admitted in between would have
         its spinner killed.  The ``error`` is a prompt refusal
@@ -1256,13 +1362,28 @@ class _CommandsMixin:
                 was lost).
         """
         with self._state_lock:
-            owner = agent_state.find_by_tab(tab_id)
-            if owner is None or not owner.running():
+            if not self._shows_live_task_locked(tab_id):
                 status: dict[str, Any] = {"type": "status", "running": False, "tabId": tab_id}
                 if lost:
                     status["lost"] = lost
                 self.printer.broadcast(status)
         self._broadcast_prompt_refused(tab_id, text, _prompt_of(cmd or {}))
+
+    def _shows_live_task_locked(self, tab_id: str) -> bool:
+        """Under ``_state_lock``: whether a task *tab_id* shows runs, so a refusal keeps it busy.
+
+        The tab's own task while the tab shows its chat
+        (:meth:`_shown_own_state_locked`), else a task the tab views,
+        as a Stop resolves it.  A run whose tab a replay bound to an
+        idle chat does not count: that chat is shown idle again.
+
+        Args:
+            tab_id: The tab whose command is refused.
+        """
+        shown = self._shown_own_state_locked(tab_id)
+        if shown is not None and shown.running():
+            return True
+        return any(state.running() for state in self._find_viewer_task_states(tab_id))
 
     def _broadcast_prompt_refused(self, tab_id: str, text: str, prompt: object) -> None:
         """Tell *tab_id* that *prompt* will not run, for the reason *text*.
@@ -1312,8 +1433,7 @@ class _CommandsMixin:
         conn_id = str_field(cmd, "connId")
         if not steered:
             with self._state_lock:
-                owner = agent_state.find_by_tab(tab_id)
-                if owner is None or not owner.running():
+                if not self._shows_live_task_locked(tab_id):
                     status = {"type": "status", "running": False, "tabId": tab_id}
                     self._broadcast_to_conn(status, conn_id)
         self._broadcast_to_conn(
@@ -1889,7 +2009,8 @@ class _CommandsMixin:
                 # The self-update installer is (about to be) running
                 # and will restart this daemon, or an installer run
                 # from a terminal was just told that no task is in
-                # flight and does so next: a task started now
+                # flight and does so next, or "Reset Server" was
+                # taken: a task started now
                 # would be killed mid-flight.  Checked under the same
                 # lock the idle poller arms the flag under, so a
                 # submit can never slip between its "no active tasks"
@@ -1897,8 +2018,9 @@ class _CommandsMixin:
                 # tasks are untouched (steering above still works).
                 self._refuse_run(
                     tab_id,
-                    "An update is being installed; wait for the daemon"
-                    " to restart.",
+                    "An update is being installed; wait for the daemon to restart."
+                    if self._update_installing
+                    else "A restart is under way; wait for the daemon to restart.",
                     cmd=cmd,
                 )
                 return
@@ -1924,8 +2046,12 @@ class _CommandsMixin:
                 # The chat the tab showed, which a run refused for
                 # capacity gives back, and the task the tab is pinned
                 # on, which the run continues from (the runner consumes
-                # the pin at its start).
+                # the pin at its start).  The run keeps that task with
+                # its command: a page that connects during its setup
+                # resumes the tab as the registry lists it from the
+                # run's publication on, unpinned.
                 view, pin = self._tab_view_locked(tab_id)
+                cmd["_opened_task"] = pin
                 self._tab_chat_views[tab_id] = chat_id
                 state_key = uuid.uuid4().hex
                 cmd["_state_key"] = state_key
@@ -2020,6 +2146,10 @@ class _CommandsMixin:
                     task_id="",
                     create=True,
                     by_run=True,
+                    # Known to the state as the registry lists the tab: a
+                    # tab that loses the row before the run is announced
+                    # is not taken for one opened again since.
+                    published=state.published,
                 )
                 if not publish_generation:
                     with self._state_lock:
@@ -2087,7 +2217,7 @@ class _CommandsMixin:
             # into it (``_announce_run_locked``).  The decision to
             # start is taken
             # atomically under ``_state_lock`` — the same lock
-            # ``_stop_task`` and ``_stop_active_agent_tasks`` flag
+            # ``_signal_stop`` and ``_stop_active_agent_tasks`` flag
             # under — so a swept or stopped run can never call
             # ``thread.start()`` afterwards.  Before this handshake
             # the shutdown sweep crashed joining the unstarted thread
@@ -2104,6 +2234,9 @@ class _CommandsMixin:
                 )
                 if not pre_cancelled:
                     thread.start()
+                    # Under the lock every Stop injects under, held until the
+                    # worker's cleanup guarantee is in place (``_run_task``).
+                    tool_interrupt.hold_injection(thread.ident or 0)
         except BaseException as exc:
             with self._state_lock:
                 never_started = state.task_thread is thread
@@ -2169,11 +2302,12 @@ class _CommandsMixin:
         echoed here, after the ``clear`` that would wipe an earlier
         echo (:meth:`_admit_steer`).
 
-        A replay of another chat into the tab since admission pins its
-        task under this lock, publishes, then commits its chat view
-        (``_commit_replay_publication``).  One that published before
-        this run did lost the tab to this run's registry row, committed
-        or not: its subscriptions are dropped and the view and pin of
+        A replay of another chat into the tab since admission
+        publishes, then commits its chat view, its pin and its
+        subscription (``_commit_replay_publication``).  One that
+        published before this run did lost the tab to this run's
+        registry row, committed or not: what it subscribed the tab to
+        is dropped and the view and pin of
         admission are restored, so the runner continues from the task
         this tab was pinned on, not from the other chat's.  One that
         published after this run did and has committed owns the tab:
@@ -2346,8 +2480,10 @@ class _CommandsMixin:
         resolved once, in one hold of ``_state_lock``: its tool call is
         interrupted there unless the sender may only read the task,
         who is refused like for a ``stop``.  The button's
-        ``tool_interrupt_ack`` goes out after the hold, to every
-        client or, refused, to the sender alone.
+        ``tool_interrupt_ack`` goes out after the hold, echoing the
+        ``callId`` it names, to every client or, rejected, to the
+        sender alone: a rejection gives back the Stop of the panel
+        that asked, never one of another click still being honoured.
         """
         tab_id = str_field(cmd, "tabId")
         if not tab_id:
@@ -2369,12 +2505,15 @@ class _CommandsMixin:
             tab_id, state.task_id if state is not None else "", tool_name, call_id,
             refusal or ("accepted" if accepted else "no matching running tool call"),
         )
-        ack = {"type": "tool_interrupt_ack", "accepted": accepted, "tabId": tab_id}
-        if refusal:
-            self._broadcast_to_conn(ack, str_field(cmd, "connId"))
-            self._refuse_cmd(cmd, refusal)
-        else:
+        ack: dict[str, Any] = {"type": "tool_interrupt_ack", "accepted": accepted, "tabId": tab_id}
+        if call_id is not None:
+            ack["callId"] = call_id
+        if accepted:
             self.printer.broadcast(ack)
+            return
+        self._broadcast_to_conn(ack, str_field(cmd, "connId"))
+        if refusal:
+            self._refuse_cmd(cmd, refusal)
 
     def _cmd_get_models(self, cmd: dict[str, Any]) -> None:
         """Send available models list to the requesting connection only.
@@ -2680,7 +2819,13 @@ class _CommandsMixin:
         """
 
     def _publish_chat_project(
-        self, chat_id: str, project_id: str, *, left: str = "", global_events: bool = False,
+        self,
+        chat_id: str,
+        project_id: str,
+        *,
+        left: str = "",
+        global_events: bool = False,
+        move_id: str = "",
     ) -> None:
         """Tell every connected user who may read chat *chat_id* the project it is in now.
 
@@ -2699,14 +2844,19 @@ class _CommandsMixin:
             global_events: Stamp each event with the empty tab id, for a
                 run that moves its own chat: sent from the run's thread
                 without that stamp, they would be events of its task.
+            move_id: The ``moveId`` of the ``setChatProject`` that moved
+                it, echoed in each ``chatProject``: the page that sent
+                it tells its answer from another page's move.
         """
         stamp = {"tabId": ""} if global_events else {}
+        move = {"moveId": move_id} if move_id else {}
         for user, viewer in self.printer.connected_viewers().items():
             mode = mode_of(viewer, "chat", chat_id)
             if mode:
                 seen = project_id if mode_of(viewer, "project", project_id) else ""
                 self.printer.broadcast_to_user(
-                    user, {"type": "chatProject", "chatId": chat_id, "projectId": seen, **stamp},
+                    user,
+                    {"type": "chatProject", "chatId": chat_id, "projectId": seen, **stamp, **move},
                 )
             if mode != access.OWNER and (mode or (left and mode_of(viewer, "project", left))):
                 self.printer.broadcast_to_user(user, {"type": "tasks_updated", **stamp})
@@ -2742,8 +2892,20 @@ class _CommandsMixin:
         request that carries no ``settings`` writes none: a new project
         overrides nothing, and the stored ones of an existing project
         stay as they are (they are not read and written back), also
-        those another page or another process saves meanwhile.  The
-        sender gets ``projectSaved`` and every page the new ``projects``
+        those another page or another process saves meanwhile.
+
+        A page sends what its user left alone as it has the project
+        listed, which is older than the stored project once another
+        page has saved it and this one was not told yet.  So the save
+        of an existing project says in ``changed`` (a list beside
+        ``project``) what it changes: ``name``, ``description``,
+        ``settings.<key>`` for a setting and ``api_keys.<NAME>`` for an
+        API key.  Those alone are written, a setting or a key that is
+        named and not carried being dropped, and the rest stays as
+        stored (:func:`~kiss.agents.sorcar.persistence._save_project`).
+        A request without the list replaces the three as before.
+
+        The sender gets ``projectSaved`` and every page the new ``projects``
         list; a request without a name, or for a project that is gone,
         writes nothing and is answered with ``projectError``, as is one
         the database fails: the panel that sent it awaits an answer (the
@@ -2787,10 +2949,12 @@ class _CommandsMixin:
                 if "settings" in raw:
                     # The product's default folder is the one in use (what
                     # ``configData`` shows): a daemon started with a folder
-                    # of its own does not store it.
+                    # of its own does not store it.  A guest's is the work
+                    # folder of their home: the folder the owner works in
+                    # is to a guest's project a folder like any other.
                     settings = projects.settings_overrides(
                         raw["settings"],
-                        load_config() | {"work_dir": self.work_dir},
+                        load_config() | {"work_dir": guest.work_dir("") or self.work_dir},
                         get_current_api_keys(),
                     )
                     folder = settings.get("default_work_dir", "")
@@ -2802,6 +2966,7 @@ class _CommandsMixin:
                     # database must find it a secret of its output already.
                     projects.register_keys(settings)
                 pinned = raw.get("isPinned")
+                changed = cmd.get("changed")
                 saved_id = _save_project(
                     project_id,
                     name[: projects.NAME_MAX],
@@ -2810,6 +2975,7 @@ class _CommandsMixin:
                     pinned if isinstance(pinned, bool) else None,
                     # ``""`` is the owner of the machine, whatever address they have.
                     "" if viewer.owner else viewer.user,
+                    changed if isinstance(changed, list) else None,
                 )
             except (sqlite3.Error, OSError) as e:
                 logger.warning("Could not save project %r", project_id, exc_info=True)
@@ -2894,7 +3060,9 @@ class _CommandsMixin:
                     {**refusal, "command": "setChatProject"}, cmd.get("connId", ""),
                 )
                 return
-            self._publish_chat_project(chat_id, project_id, left=left)
+            self._publish_chat_project(
+                chat_id, project_id, left=left, move_id=str_field(cmd, "moveId"),
+            )
             void = access.drop_void_writes()
         for viewer, before in zip(viewers, reached):
             after = mode_of(viewer, "chat", chat_id)
@@ -2953,27 +3121,37 @@ class _CommandsMixin:
         alone: the row's ``taskTags`` as stored, the reason its
         ``error``.  Refused are an empty set, a name outside the
         vocabulary, a row that does not exist, has no tags yet or is
-        that of a task still running (its task's end derives them) and
-        a history that cannot be written.
+        that of a task still running (its task's end derives them), a
+        history that cannot be written, and an edit made on tags the
+        row no longer holds: ``expectedTags``, the set the page showed
+        (absent from an older page's command), names them, and another
+        window's edit stored since would otherwise be undone.
         """
         task_id = str(cmd.get("taskId") or "")
         tags = cmd.get("tags") or []
+        expected = cmd.get("expectedTags")
         running = self._get_running_task_ids()
         error = _task_tags_refusal(tags)
+        if not error and expected is not None and _task_tags_refusal(expected):
+            # A malformed base is refused: dropped, it would store the
+            # edit over whatever the row holds.
+            error = "The tags shown are not a task's tags."
         stored: list[str] = []
         with _TASK_TAGS_PUBLISH_LOCK:
             if not error:
                 stored = [tag for tag in ALL_TAGS if tag in tags]
                 try:
-                    if not _set_task_tags(task_id, stored, running):
-                        error = (
-                            "This task has no tags to edit: it is still running or was deleted."
-                        )
+                    if not _set_task_tags(task_id, stored, running, expected):
+                        error = _NO_TAGS_TO_EDIT
                 except (sqlite3.Error, OSError) as e:
                     logger.warning("Could not save the tags of task %s", task_id, exc_info=True)
                     error = f"Could not save the task's tags: {e}."
             if error:
                 kept, editable, _unreadable = _read_task_tags(task_id, running)
+                if error == _NO_TAGS_TO_EDIT and editable:
+                    # The row takes edits: it no longer holds the tags
+                    # this one was made on.
+                    error = _TAGS_CHANGED_MEANWHILE
                 self._answer_task_tags(cmd, _task_tags_event(task_id, kept, editable, error))
                 return
             event = _task_tags_event(task_id, stored, True)
@@ -3001,22 +3179,45 @@ class _CommandsMixin:
         follows (:func:`~kiss.agents.sorcar.agent_dispatch.set_reserved_budget`).
         Changes are taken one after the other (``_TASK_BUDGET_LOCK``).
 
+        A running task spends on the keys of the user it runs for, so
+        its budget is that user's to change, as the task is theirs
+        alone to answer and to steer (:meth:`_unheard`): in a chat of
+        their own, and in one that is shared with them in full.
+        Anybody else is refused (``access.OWNER_OF_ITEM_ONLY``) and
+        told no budget.  Of those the door lets through, that is
+        somebody who neither owns the task nor sent it, whether it
+        runs or not (:func:`access.budget_refusal
+        <kiss.server.access.budget_refusal>`), and the owner of the
+        chat it runs in once it runs for somebody else.
+
         The sender alone is answered, always, with a ``taskBudget``
         (:func:`task_budget_event`) of the budget the task runs under
         after the command.  A command that changed nothing says why in
         the answer's ``error``: a value that is no budget, a task that
-        does not run here, a history that cannot be written.
+        does not run here, a sender it does not run for, a history
+        that cannot be written.
         """
         task_id = str(cmd.get("taskId") or "")
+        sender = self._sender(cmd)
+        refusal = access.budget_refusal(sender.viewer, task_id, sender.mode("task", task_id))
+        if refusal:
+            self._broadcast_to_conn(task_budget_event(cmd, None, refusal), cmd.get("connId", ""))
+            return
         budget = valid_budget(cmd.get("maxBudget"))
         state = agent_state.get(task_id)
-        agent = state.agent if state is not None else None
+        # The command as a message of its sender, whom ``ServerApi.dispatch`` stamped on it.
+        message = sent_by("", str_field(cmd, "user"))
+        with self._state_lock:
+            agent = state.agent if state is not None else None
+            unheard = state is not None and self._unheard(state, message)
         error = ""
         with _TASK_BUDGET_LOCK:
             if budget is None:
                 error = BUDGET_NOT_A_BUDGET
-            elif state is None or agent is None:
+            elif state is None or agent is None or agent.running_budget(task_id) is None:
                 error = BUDGET_NOT_RUNNING
+            elif unheard:
+                error = access.OWNER_OF_ITEM_ONLY
             else:
                 try:
                     if agent.set_max_budget(budget, task_id):
@@ -3027,7 +3228,9 @@ class _CommandsMixin:
                     logger.warning("Could not save the budget of task %s", task_id, exc_info=True)
                     error = f"Could not save the task's budget: {e}."
             if error:
-                budget = agent.running_budget(task_id) if agent is not None else None
+                budget = (
+                    agent.running_budget(task_id) if agent is not None and not unheard else None
+                )
             self._broadcast_to_conn(task_budget_event(cmd, budget, error), cmd.get("connId", ""))
 
     def _cmd_open_external(self, cmd: dict[str, Any]) -> None:
@@ -3062,6 +3265,24 @@ class _CommandsMixin:
             cmd.get("connId", ""),
         )
         return text
+
+    def _close_tab_on_chat(self, tab_id: str, chat_id: str) -> None:
+        """Close *tab_id* as ``_close_tab`` does, if it still shows *chat_id*.
+
+        The close of a tab listed on a deleted chat: another chat
+        opened in the tab since the listing keeps it.  The removal and
+        the ``frontend_closed`` mark are one ``_state_lock`` section, as
+        in ``_close_tab_if_generation``.
+        """
+        with self._state_lock:
+            removal_token = self.tab_registry.close_tab(tab_id, save=False, chat_id=chat_id)
+            state = agent_state.find_by_tab(tab_id) if removal_token else None
+            if state is not None:
+                state.frontend_closed = True
+        if removal_token:
+            self.tab_registry.flush()  # with the lock free (``TabRegistry.pick``)
+            self._broadcast_tabs_state()
+            self._drop_tab_state(tab_id, removal_token=removal_token)
 
     def _cmd_delete_task(self, cmd: dict[str, Any]) -> None:
         """Delete one task (and its sub-tasks) from history.db at the CHATS panel's request.
@@ -3202,7 +3423,7 @@ class _CommandsMixin:
                 deleter = sender_of(cmd)
                 for tab_id, shown, _ in self.tab_registry.bound_tabs():
                     if shown in gone and not deleter.owns(self._tab_address(tab_id)):
-                        self._close_tab(tab_id)
+                        self._close_tab_on_chat(tab_id, shown)
             self._end_void_writes()
         if "generation" in cmd:
             self._broadcast_to_conn(
@@ -3500,7 +3721,7 @@ class _CommandsMixin:
             if continued_task_id:
                 blocks[0] = IdentifiedPrompt(
                     blocks[0], (), continued_task_id, user_of(prompt), epoch_of(prompt),
-                    budget_of(prompt),
+                    budget_of(prompt), origin_of(prompt),
                 )
             owner.queued_followup_tasks.extend(blocks)
             owner.queued_followup_files.extend(list(attachments or []) for _ in blocks)
@@ -3520,76 +3741,11 @@ class _CommandsMixin:
         if continued_task_id and contains_task_tags(prompt):
             prompt = IdentifiedPrompt(
                 prompt, tuple(prompt_ids_of(prompt)), continued_task_id, user_of(prompt),
-                epoch_of(prompt), budget_of(prompt),
+                epoch_of(prompt), budget_of(prompt), origin_of(prompt),
             )
         owner.pending_user_messages.append(prompt)
         owner.pending_user_attachments.append(list(attachments or []))
         return True
-
-    def _queue_prompt_on_owner(
-        self,
-        owner: AgentState,
-        prompt: str,
-        tab_id: str,
-        attachments: list[Attachment] | None = None,
-        continued_task_id: str = "",
-    ) -> tuple[bool, str] | None:
-        """Route *prompt* to *owner* and resolve how to echo it.
-
-        Wraps :meth:`_route_prompt_to_owner` with the echo bookkeeping
-        every mid-run message needs: when the prompt will instead be
-        re-run as the tab's next run (:func:`_reruns_after_teardown`),
-        that run echoes it itself and the caller must emit no steering
-        echo; when the owner has no task row yet
-        (``_persisted_task_id`` is ``""``), the prompt is remembered on
-        ``unattributed_prompt_echoes`` so the row can claim it later.
-
-        MUST be called while holding :data:`agent_state.STATE_LOCK`:
-        task teardown replaces/clears ``owner.agent`` under that lock,
-        so reading the id inside the critical section that queued the
-        prompt guarantees it belongs to the state the prompt was
-        queued on, not to a successor task that re-armed the tab.
-        ``""`` (no row yet — the narrow window between ``run()`` entry
-        and ``_add_task``) makes the caller emit a transient echo
-        rather than mis-attribute the prompt to a previous task.  The
-        agent's id counts only when it is *owner*'s own registry key
-        (the state is re-keyed to its row on allocation): an agent
-        carried over from the tab's previous task still names THAT
-        task's row until the new run allocates its own, and an echo
-        stamped with it would be persisted as a turn of the old task.
-
-        Args:
-            owner: The running-task state that accepted the prompt.
-            prompt: The user's message (non-empty).
-            tab_id: Frontend tab id the message was typed into.
-            attachments: The message's decoded attachments, if any.
-            continued_task_id: The task the sender had loaded, if any
-                (see :meth:`_route_prompt_to_owner`).
-
-        Returns:
-            ``(remember, owner_task)`` — the *remember* flag of
-            :meth:`_route_prompt_to_owner` and the task id to stamp the
-            echo with (``""`` when unknown) — or ``None`` when no echo
-            must be emitted (the next run echoes the prompt, or it was
-            refused).
-        """
-        remember = self._route_prompt_to_owner(
-            owner, prompt, tab_id, attachments, continued_task_id,
-        )
-        if remember is None:
-            return None
-        if _reruns_after_teardown(owner):
-            return None
-        owner_task = _persisted_task_id(owner.agent)
-        if owner_task != owner.task_id:
-            owner_task = ""
-        if not owner_task:
-            # The echo owed to the row shows the files the agent is given
-            # with the message: none of an answer's.
-            owner.unattributed_prompt_echoes.append(
-                OwedEcho(prompt, wire_entries(attachments) if remember else []),
-            )
-        return remember, owner_task
 
     def _voice_chat_run_locked(self, cmd: dict[str, Any]) -> AgentState | None:
         """Under ``_state_lock``: the running task a spoken task (*cmd*) is a message to.
@@ -3757,7 +3913,7 @@ class _CommandsMixin:
             prompt: The queued follow-up text.
             owner_task: The owning task id captured under
                 ``_state_lock`` at queueing time (see
-                :meth:`_queue_prompt_on_owner`), or ``""`` when the task row
+                :meth:`_admit_steer`), or ``""`` when the task row
                 is not allocated yet.
             publication: The tab publication captured at admission, for
                 fencing an echo no running task routes: one that has no
@@ -3861,13 +4017,10 @@ class _CommandsMixin:
             tab_id: The frontend tab whose ``/ask`` produced this
                 dispatch.  Threaded as ``parent_tab_id`` so the
                 nested sub-agent tab renders inside it.
-            owner_task_id: The persisted task id of the running task
-                the user is asking about.  Empty means the running
-                task has not allocated its row yet (rare — the
-                narrow window between ``run()`` entry and
-                ``_add_task``); the dispatch still fires but the
-                answering agent will see an empty task id and report
-                that no events exist.
+            owner_task_id: The persisted task id of the task the user
+                is asking about (never ``""``: before its row exists
+                the ``/ask`` line is queued as a steering message,
+                :meth:`_admit_steer`).
             owner_agent: The running task's live agent, which the
                 answering session's spend is charged to while the task
                 still runs.
@@ -3997,14 +4150,12 @@ class _CommandsMixin:
         tabs showing an owner that has finished are not the stream's
         subscribers alone (:meth:`_finished_task_tabs_locked`): each
         gets its own copy and the event is recorded once, unsent.
-        Without *owner_task_id* there is no row to file it under: the
-        event is stamped with the asking *tab_id* instead, a transient
-        targeted broadcast — shown once in that tab, not replayed.
 
         Args:
             tab_id: The frontend tab the ``/ask`` was typed into.
-            owner_task_id: The running task's persisted id, or ``""``
-                when its row was not allocated at dispatch time.
+            owner_task_id: The owner task's persisted id: a ``/ask``
+                is answered only under a task with a row
+                (:meth:`_admit_steer`).
             chat_id: The owner's chat.
             question: The user's question, ``/ask`` prefix stripped.
             text: The answering agent's final summary (HTML from
@@ -4017,12 +4168,8 @@ class _CommandsMixin:
             "question": question,
             "text": text,
             "success": success,
+            "taskId": owner_task_id,
         }
-        if not owner_task_id:
-            event["tabId"] = tab_id
-            self.printer.broadcast(event)
-            return
-        event["taskId"] = owner_task_id
         # One lock section: a replay binds a tab to the task, and a run
         # ends, under this lock.
         with self._state_lock:
@@ -4200,7 +4347,7 @@ class _CommandsMixin:
         ``steer_settled`` or the task's end has settled its panel.
 
         A task without a row yet has recorded no echo (see
-        :meth:`_queue_prompt_on_owner`): the durable copy it owes is
+        :meth:`_admit_steer`): the durable copy it owes is
         dropped with the message, and only the asking tab is told.
         """
         tab_id = cmd.get("tabId", "")
@@ -4229,7 +4376,7 @@ class _CommandsMixin:
             event: dict[str, Any] = {
                 "type": "steer_settled", "steer": True, "promptIds": deleted, "deleted": True,
             }
-            if _persisted_task_id(owner.agent) == owner.task_id:
+            if _own_row_of(owner):
                 event["taskId"] = owner.task_id
             else:
                 event["tabId"] = tab_id
@@ -4278,7 +4425,7 @@ class _CommandsMixin:
         a message of theirs.
 
         A task without a row yet has recorded no echo (see
-        :meth:`_queue_prompt_on_owner`): the durable copy it owes is
+        :meth:`_admit_steer`): the durable copy it owes is
         given the new text with the message, and only the asking tab
         is told.
         """
@@ -4319,7 +4466,7 @@ class _CommandsMixin:
                 "type": "steer_edited", "steer": True, "promptIds": edited, "text": text,
                 "editId": str_field(cmd, "editId"),
             }
-            if _persisted_task_id(owner.agent) == owner.task_id:
+            if _own_row_of(owner):
                 event["taskId"] = owner.task_id
             else:
                 event["tabId"] = tab_id
@@ -4503,15 +4650,10 @@ class _CommandsMixin:
         question = _ask_question_of(prompt)
         # Read under the lock: task teardown clears ``owner.agent``
         # under this same lock, so a read after it could hand the side
-        # channel ``None`` and drop its spend.  The agent's id counts
-        # only when it is the owner's own registry key (see
-        # ``_queue_prompt_on_owner``): an agent carried over from the
-        # tab's previous task still names THAT task's row until the
-        # new run allocates its own.
+        # channel ``None`` and drop its spend, or stamp the echo with
+        # a successor task's row.
         owner_agent = owner.agent
-        owner_task = _persisted_task_id(owner_agent)
-        if owner_task != owner.task_id:
-            owner_task = ""
+        owner_task = _own_row_of(owner)
         # An owner not active yet whose installed thread is unstarted
         # has not announced itself (``_announce_run_locked``, under this
         # lock): its ``clear`` would wipe an echo sent before it, so the
@@ -4525,12 +4667,19 @@ class _CommandsMixin:
             return _Steer(
                 owner_task, owner.chat_id, owner_agent, publication, ask_question=question,
             )
-        queued = self._queue_prompt_on_owner(
+        remember = self._route_prompt_to_owner(
             owner, prompt, tab_id, attachments, continued_task_id,
         )
-        if queued is None:
+        # A prompt re-run as the tab's next run is echoed by that run.
+        if remember is None or _reruns_after_teardown(owner):
             return None
-        remember, owner_task = queued
+        if not owner_task:
+            # Owed to the row, which claims it on allocation; it shows
+            # the files the agent is given with the message: none of an
+            # answer's.
+            owner.unattributed_prompt_echoes.append(
+                OwedEcho(prompt, wire_entries(attachments) if remember else []),
+            )
         return _Steer(owner_task, owner.chat_id, owner_agent, publication, remember=remember)
 
     def _deliver_steer(
@@ -4725,14 +4874,28 @@ class _CommandsMixin:
         snapshot that echoes the token: still registered, the tab is
         listed; closed meanwhile, it is omitted and the page drops its
         shielded copy.
+
+        A tab listed anew starts from its row, which names no chat: what
+        a closed tab of that id left (its chat view, its pin, its
+        subscriptions, its idle state) is dropped here, as that close's
+        cleanup drops it (:meth:`_drop_tab_state`).  The cleanup can
+        come after this open, and a run typed into the tab before it
+        continued the closed tab's chat, with the tab still sent the
+        run that chat's own tab was at.  What the tab is given from
+        the open on is not dropped: the registry's clock is read ahead
+        of the open, so a replay that binds the tab with no row, after
+        a close of the row listed here, is newer than this cleanup.
         """
         tab_id = cmd.get("tabId", "")
         if not isinstance(tab_id, str) or not tab_id:
             return
         ack = _opt_str(cmd.get("ack")) or ""
+        before = self.tab_registry.clock()
         outcome = self.tab_registry.open_tab(
             tab_id, str_field(cmd, "title"), str_field(cmd, "workDir"), ack,
         )
+        if outcome is OpenTabOutcome.OPENED:
+            self._drop_tab_state(tab_id, removal_token=before)
         if outcome in (OpenTabOutcome.OPENED, OpenTabOutcome.REPLAYED):
             self._publish_tabs_state(ack)
         elif outcome is OpenTabOutcome.FULL:
@@ -4766,13 +4929,23 @@ class _CommandsMixin:
     # chat tabs and is canonicalised by the API layer).
 
     def _cmd_office_open(self, cmd: dict[str, Any]) -> None:
-        """Answer with the link that shows KISS Office to the sender in a tab.
+        """Answer with the link that shows an app of KISS Office to the sender in a tab.
 
-        Replies with an ``officeLink`` event (the dict of
+        The command names the ``app`` (the kind of file the office opens
+        as the home of: ``kiss.server.office.HOMES``).  Replies with an
+        ``officeLink`` event (that ``app``, by which the page tells its
+        answers apart, and the dict of
         :func:`~kiss.server.office.office_reply`: the ``url``, or the
-        ``error``), stamped with the sender's ``connId``.  The link is for
+        ``error``), stamped with the sender's ``connId`` and echoing the
+        command's ``request`` (:func:`_link_echo`).  The link is for
         the user ``ServerApi.dispatch`` stamped the command with, never
         for one the page names.
+
+        The office opens on this machine's word for the machine's owner
+        alone.  Anyone else is answered with ``passAt`` beside the
+        ``error``, as for ``connectOpen`` (:meth:`_cmd_connect_open`),
+        and the page sends the command again with what it got as
+        ``pass``.
 
         The office is asked on a thread of its own, and a guest may send
         this command: one such thread runs per connection and
@@ -4781,6 +4954,8 @@ class _CommandsMixin:
         ``error`` that says so.
         """
         conn_id = str_field(cmd, "connId")
+        app = str_field(cmd, "app")
+        echo = {"app": app, **_link_echo(cmd)}
         with self._state_lock:
             if conn_id in self._office_opens:
                 busy = "KISS Office is already opening"
@@ -4790,24 +4965,30 @@ class _CommandsMixin:
                 busy = ""
                 self._office_opens |= {conn_id}
         if busy:
-            self._broadcast_to_conn({"type": "officeLink", "error": busy}, conn_id)
+            self._broadcast_to_conn({"type": "officeLink", **echo, "error": busy}, conn_id)
             return
+        proof = cmd.get("pass")
         report = functools.partial(
-            self._office_link, sender_of(cmd).user, str_field(cmd, "theme"), conn_id,
+            self._office_link, sender_of(cmd).user, str_field(cmd, "theme"), app, conn_id,
+            proof if isinstance(proof, str) else None,
         )
-        if not self._reply_from_thread("officeLink", report, conn_id, "office-link"):
+        if not self._reply_from_thread("officeLink", report, conn_id, "office-link", **echo):
             with self._state_lock:
                 self._office_opens -= {conn_id}
 
-    def _office_link(self, user: str, theme: str, conn_id: str) -> dict[str, str]:
+    def _office_link(
+        self, user: str, theme: str, home: str, conn_id: str, proof: str | None = None,
+    ) -> dict[str, str]:
         """Return the ``officeLink`` fields for *user*; *conn_id* may then open the office again.
 
-        The report of :meth:`_cmd_office_open`'s thread.
+        The report of :meth:`_cmd_office_open`'s thread; *home* is the
+        ``app`` of the command and *proof* its ``pass``, ``None`` when it
+        brought none.
         """
         from kiss.server.office import office_reply
 
         try:
-            return office_reply(user, theme)
+            return office_reply(user, theme, proof, home)
         finally:
             with self._state_lock:
                 self._office_opens -= {conn_id}
@@ -4818,18 +4999,33 @@ class _CommandsMixin:
         KISS Connect is where a user signs the connectors in; the office
         of this machine's relay serves it.  Replies with a ``connectLink``
         event (the dict of ``singularity.connect.hosted_client.link``:
-        the ``url``, or the ``error``), stamped with the sender's
-        ``connId``.  The link is for the user ``ServerApi.dispatch``
-        stamped the command with, and the machine token that comes with
-        it is kept in that user's KISS home.  After a link the sender's
-        connectors are brought in step with the accounts KISS Connect has
-        of the sender, and a ``connectSynced`` event follows as for
-        ``connectSync`` (:meth:`_cmd_connect_sync`).
+        the ``url``, the ``passAt`` or the ``error``), stamped with the
+        sender's ``connId`` and echoing the command's ``request``
+        (:func:`_link_echo`).  The link is for the user
+        ``ServerApi.dispatch`` stamped the command with, and the machine
+        token that comes with it is kept in that user's KISS home.
+
+        The office opens KISS Connect on this machine's word for the
+        machine's owner alone.  Anyone else is answered with ``passAt``,
+        the tunnel server at which the sender's page asks for a pass
+        with the browser's own sign-in there; the page sends the command
+        again with what it got as ``pass`` (empty when it got none), and
+        the office redeems it.  A command that carries ``pass`` is
+        answered with a link or an error, never with ``passAt`` again.
+
+        After a link the sender's connectors are brought in step with
+        the accounts KISS Connect has of the sender, and a
+        ``connectSynced`` event follows as for ``connectSync``
+        (:meth:`_cmd_connect_sync`).  Each of the events is for that
+        user alone (:meth:`_connect_tell`).
         """
+        user = sender_of(cmd).user
+        proof = cmd.get("pass")
         link = operator.methodcaller(
-            "link", sender_of(cmd).user, str_field(cmd, "theme"), str_field(cmd, "focus"),
+            "link", user, str_field(cmd, "theme"), str_field(cmd, "focus"),
+            proof if isinstance(proof, str) else None,
         )
-        self._connect_start(cmd, "connectLink", link)
+        self._connect_start(cmd, user, "connectLink", link)
 
     def _cmd_connect_sync(self, cmd: dict[str, Any]) -> None:
         """Bring the sender's connectors in step with the sender's accounts at KISS Connect.
@@ -4839,99 +5035,231 @@ class _CommandsMixin:
         (the dict of ``singularity.connect.hosted_client.sync``: ``ok``
         with what was ``provisioned`` and ``removed`` and the ``errors``,
         or the ``error``), stamped with the sender's ``connId``.  The
-        connectors are those of the sender's own KISS home.
+        connectors are those of the sender's own KISS home, and the
+        event is for the sender alone (:meth:`_connect_tell`).
         """
-        self._connect_start(cmd, "connectSynced", operator.methodcaller("sync_in_helper"))
+        report = operator.methodcaller("sync_in_helper")
+        self._connect_start(cmd, sender_of(cmd).user, "connectSynced", report)
 
     def _connect_start(
-        self, cmd: dict[str, Any], reply_type: str, report: Callable[[Any], dict[str, Any]],
+        self,
+        cmd: dict[str, Any],
+        user: str,
+        reply_type: str,
+        report: Callable[[Any], dict[str, Any]],
     ) -> None:
         """Have a thread answer *cmd* with a *reply_type* event built by *report*.
 
         KISS Connect is asked on a thread of its own, and a guest may
         send these commands: one such thread runs per connection and
-        ``_OFFICE_OPENS_MAX`` in all (``_connect_jobs``).  A command
-        beyond that starts none and is answered at once with an
+        user, and ``_OFFICE_OPENS_MAX`` in all (``_connect_jobs``).  A
+        command beyond that starts none and is answered at once with an
         ``error`` that says so; but a ``connectSync`` of a connection
-        whose thread is at work is not lost: that thread syncs once
-        more before it ends (``_connect_again``), and answers then.
+        whose thread is at work for the same user is not lost: that
+        thread syncs once more before it ends (``_connect_again``), and
+        answers then.
+
+        A thread works for *user* alone.  A connection may be another
+        user's by its next command (the owner's page, once this machine
+        is signed in as somebody else): that command joins no thread
+        that is at work for the user before, it starts its own.
 
         Args:
             cmd: The command, stamped with its sender.
+            user: Whom the command acts for (:func:`sender_of`).
             reply_type: The event type of the reply.
             report: Builds the reply's fields from the module
                 ``singularity.connect.hosted_client`` (never raises).
         """
-        conn_id = str_field(cmd, "connId")
+        job = (str_field(cmd, "connId"), user)
+        echo = _link_echo(cmd)
         with self._state_lock:
-            if conn_id in self._connect_jobs and reply_type == "connectSynced":
-                self._connect_again |= {conn_id}
+            if job in self._connect_jobs and reply_type == "connectSynced":
+                self._connect_again |= {job}
                 return
-            if conn_id in self._connect_jobs:
+            if job in self._connect_jobs:
                 busy = "KISS Connect is already opening"
             elif len(self._connect_jobs) >= _OFFICE_OPENS_MAX:
                 busy = "KISS Connect is at work for too many windows; try again in a moment"
             else:
                 busy = ""
-                self._connect_jobs |= {conn_id}
+                self._connect_jobs |= {job}
         if busy:
-            self._broadcast_to_conn({"type": reply_type, "error": busy}, conn_id)
+            self._connect_tell({"type": reply_type, **echo, "error": busy}, job)
             return
         try:
             threading.Thread(
-                target=self._connect_reply, args=(reply_type, report, conn_id),
+                target=self._connect_reply, args=(reply_type, report, job, echo),
                 name="connect", daemon=True,
             ).start()
         except RuntimeError as exc:
             logger.exception("connect thread could not start")
-            self._connect_asked_again(conn_id, end=True)
-            self._broadcast_to_conn(
-                {"type": reply_type, "error": f"connect could not start: {exc}"}, conn_id,
+            self._connect_asked_again(job, end=True)
+            self._connect_tell(
+                {"type": reply_type, **echo, "error": f"connect could not start: {exc}"}, job,
             )
 
-    def _connect_asked_again(self, conn_id: str, end: bool = False) -> bool:
-        """Return whether *conn_id* asked for a sync while its thread was at work.
+    def _connect_asked_again(self, job: tuple[str, str], end: bool = False) -> bool:
+        """Return whether *job* asked for a sync while its thread was at work.
 
         When it did not, or the thread is at its *end*, the connection
-        may start a thread again.
+        may start a thread for that user again.
+
+        Args:
+            job: The connection's id and the user the thread works for.
+            end: Whether the thread ends whatever was asked.
         """
         with self._state_lock:
-            again = conn_id in self._connect_again
-            self._connect_again -= {conn_id}
+            again = job in self._connect_again
+            self._connect_again -= {job}
             if end or not again:
-                self._connect_jobs -= {conn_id}
+                self._connect_jobs -= {job}
         return again
 
-    def _connect_reply(
-        self, reply_type: str, report: Callable[[Any], dict[str, Any]], conn_id: str,
-    ) -> None:
-        """Thread body of :meth:`_connect_start`; *conn_id* may then ask KISS Connect again.
+    def _connect_tell(self, event: dict[str, Any], job: tuple[str, str]) -> None:
+        """Send *event*, an answer of KISS Connect, to the connection of *job* for its user.
 
-        After a ``connectLink`` with a ``url``, and for every
-        ``connectSync`` that came meanwhile, a sync and its
-        ``connectSynced`` event follow from this same thread.
+        The answer names the user it is for (``connUser``): the printer
+        writes nothing of it once the connection is another user's,
+        which it may be by the time KISS Connect answered, or by the
+        time the answer's turn to be written comes.  The owner's
+        names the address this machine is signed in with.  While it is
+        signed in nowhere the owner has none, and an answer that
+        names nobody would be written whoever the connection's user
+        is: the answer for such an owner names
+        :data:`users.NOBODY <kiss.server.users.NOBODY>`, and the
+        printer writes it only while the machine still has no owner.
+
+        Args:
+            event: The ``connectLink`` or ``connectSynced`` event.
+            job: The connection's id and the user the answer is for.
         """
-        held = True  # the connection's place among ``_connect_jobs``
+        conn_id, user = job
+        self._broadcast_to_conn({**event, "connUser": user or users.NOBODY}, conn_id)
+
+    def _connect_reply(
+        self,
+        reply_type: str,
+        report: Callable[[Any], dict[str, Any]],
+        job: tuple[str, str],
+        echo: dict[str, str],
+    ) -> None:
+        """Thread body of :meth:`_connect_start`; *job* may then ask KISS Connect again.
+
+        The *reply_type* event carries *echo*.  After a ``connectLink``
+        with a ``url``, and for every ``connectSync`` that came
+        meanwhile, a sync and its ``connectSynced`` event follow from
+        this same thread.
+        """
+        held = True  # the job's place among ``_connect_jobs``
         try:
             hosted = singularity.module("connect.hosted_client")
             if hosted is None:
-                self._broadcast_to_conn(
-                    {"type": reply_type, "error": "This installation has no KISS Connect."},
-                    conn_id,
+                self._connect_tell(
+                    {
+                        "type": reply_type, **echo,
+                        "error": "This installation has no KISS Connect.",
+                    },
+                    job,
                 )
                 return
             answer = report(hosted)
-            self._broadcast_to_conn({"type": reply_type, **answer}, conn_id)
+            self._connect_tell({"type": reply_type, **answer, **echo}, job)
             sync = reply_type == "connectLink" and "url" in answer
             while held:
                 if sync:
-                    self._broadcast_to_conn(
-                        {"type": "connectSynced", **hosted.sync_in_helper()}, conn_id,
-                    )
-                held = sync = self._connect_asked_again(conn_id)
+                    self._connect_tell({"type": "connectSynced", **hosted.sync_in_helper()}, job)
+                held = sync = self._connect_asked_again(job)
         finally:
             if held:
-                self._connect_asked_again(conn_id, end=True)
+                self._connect_asked_again(job, end=True)
+
+    def _cmd_google_sync(self, cmd: dict[str, Any]) -> None:
+        """Copy what the sender has at Google for one app into the sender's KISS Drive.
+
+        ``app`` is ``drive``, ``doc``, ``sheet``, ``slides`` or ``chat``
+        (``singularity.connect.google_sync.sync``), and Google is read
+        with the sign-in the sender made at KISS Connect.  Replies with
+        a ``googleSynced`` event on the sender's connection, for the
+        sender alone (:meth:`_connect_tell`).  It has the ``app``, the
+        ``bridge`` and the ``id`` of the command when the command has
+        them (the page finds the frame of KISS Office that asked by
+        them), and what the sync says: ``ok`` with the counts, the
+        ``folder`` and the ``files`` that the page is to make documents
+        of KISS Office of; or ``need``, the sign-in to make at KISS
+        Connect first; or ``passAt``, the tunnel server at which the
+        page of anybody but the owner asks for a pass, to send the
+        command again with it as ``pass`` (as for ``connectOpen``,
+        :meth:`_cmd_connect_open`); or the ``error`` alone.
+
+        A sync runs on a thread of its own: one at a time for a user,
+        and ``_OFFICE_OPENS_MAX`` in all (``_google_syncs``).  A command
+        beyond that starts none and is answered at once with an
+        ``error`` that says so.
+        """
+        user = sender_of(cmd).user
+        job = (str_field(cmd, "connId"), user)
+        proof = cmd.get("pass")
+        reply = {"type": "googleSynced", "app": str_field(cmd, "app")}
+        reply |= {key: cmd[key] for key in ("bridge", "id") if isinstance(cmd.get(key), str)}
+        with self._state_lock:
+            if user in self._google_syncs:
+                busy = "A sync with Google is already running."
+            elif len(self._google_syncs) >= _OFFICE_OPENS_MAX:
+                busy = "Too many syncs with Google are running; try again in a moment."
+            else:
+                busy = ""
+                self._google_syncs |= {user}
+        if busy:
+            self._connect_tell({**reply, "ok": False, "error": busy}, job)
+            return
+        try:
+            threading.Thread(
+                target=self._google_sync_reply,
+                args=(reply, proof if isinstance(proof, str) else None, job),
+                name="google-sync", daemon=True,
+            ).start()
+        except RuntimeError as exc:
+            logger.exception("google sync thread could not start")
+            with self._state_lock:
+                self._google_syncs -= {user}
+            error = f"The sync with Google could not start: {exc}"
+            self._connect_tell({**reply, "ok": False, "error": error}, job)
+
+    def _google_sync_reply(
+        self, reply: dict[str, Any], proof: str | None, job: tuple[str, str],
+    ) -> None:
+        """Thread body of :meth:`_cmd_google_sync`: sync for the user of *job*, then answer.
+
+        The user may start the next sync by the time the answer is
+        written: a page that is told ``passAt`` asks again at once.
+        """
+        answer = {"ok": False, "error": "The sync with Google did not finish."}
+        try:
+            engine = singularity.module("connect.google_sync")
+            if engine is None:
+                answer["error"] = "This installation has no sync with Google."
+            else:
+                answer = engine.sync(job[1], reply["app"], proof)
+        finally:
+            with self._state_lock:
+                self._google_syncs -= {job[1]}
+            self._connect_tell({**reply, **answer}, job)
+
+    def _cmd_google_sync_note(self, cmd: dict[str, Any]) -> None:
+        """Keep which documents of KISS Office the sender's page made of the sender's Google files.
+
+        The page sends this after a ``googleSynced`` event whose
+        ``files`` it made documents of: ``natives`` has, by the id of
+        each Google file, the document made of it, and ``revisions``
+        the ``modified`` that the event said of the file.  The next
+        sync asks for none of them again until the file changes at
+        Google; a document without its revision it asks for again
+        (``singularity.connect.google_sync.note``).  Nothing is replied.
+        """
+        engine = singularity.module("connect.google_sync")
+        if engine is not None:
+            engine.note(str_field(cmd, "app"), cmd.get("natives"), cmd.get("revisions"))
 
     def _cmd_office_ai(self, cmd: dict[str, Any]) -> None:
         """Answer a request of the AI bridge of KISS Office: a chat with one of the sender's models.
@@ -4940,11 +5268,24 @@ class _CommandsMixin:
         ``models``, ``chat``, ``transcribe``, ``cancel``); the answers are
         ``officeAiReply`` events on the sender's connection alone
         (:func:`kiss.server.office_ai.handle`).  A chat is billed to the
-        user ``ServerApi.dispatch`` stamped the command with.
+        user ``ServerApi.dispatch`` stamped the command with, runs on
+        that user's models, and its answers are for that user
+        (:meth:`_office_ai_tell`).
         """
-        office_ai.handle(
-            cmd, sender_of(cmd).user, self._refresh_default_model, self._broadcast_to_conn,
-        )
+        user = sender_of(cmd).user
+        tell = functools.partial(self._office_ai_tell, user)
+        office_ai.handle(cmd, user, self._refresh_default_model, tell)
+
+    def _office_ai_tell(self, user: str, event: dict[str, Any], conn_id: str) -> None:
+        """Send *event*, the office AI bridge's answer for *user*, to the connection *conn_id*.
+
+        A chat answers from a thread of its own, up to minutes after it
+        was asked: the answer names the user it is for (``connUser``,
+        as an answer of KISS Connect does, :meth:`_connect_tell`), and
+        the printer writes nothing of it once the connection is
+        another user's.
+        """
+        self._broadcast_to_conn({**event, "connUser": user or users.NOBODY}, conn_id)
 
     def _cmd_browser_open(self, cmd: dict[str, Any]) -> None:
         """Open a page in the machine's browser and announce it on every surface.
@@ -5155,14 +5496,25 @@ class _CommandsMixin:
             lazy=cmd.get("lazy") is True,
         )
 
-    def _run_press_job(self, tab_id: str, claims: set[str], job: Callable[[], None]) -> None:
-        """Run *job*, then release *tab_id*'s claim in *claims*.
+    def _run_press_job(
+        self, tab_id: str, claims: set[str], job: Callable[[], None],
+        refused: Callable[[str], None],
+    ) -> None:
+        """Run *job* with its user's files held open, then release *tab_id*'s claim in *claims*.
 
         Thread body spawned by :meth:`_start_press`; the ``finally``
-        makes a failed press re-arm the tab.
+        makes a failed press re-arm the tab.  The hold of the command
+        on its sender's files was given back when the thread was
+        started.  Files that are open are not closed before the job
+        has ended (:func:`kiss.core.guest.store_held`).  For a guest
+        who closed theirs before the job got to them nothing is run:
+        *refused* is called with what the command is told at the door.
         """
         try:
-            job()
+            with guest.store_held():
+                job()
+        except guest.Refused as refusal:
+            refused(str(refusal))
         finally:
             with self._state_lock:
                 claims.discard(tab_id)
@@ -5173,12 +5525,26 @@ class _CommandsMixin:
         claims: set[str],
         on_machine: Callable[[str, str, str], None],
         here: Callable[[str, str, str], None],
+        refused: Callable[[str, str, str], None],
+        busy: str,
     ) -> str:
         """Run a tab's button press (Git Commit, Create PR) in the background.
 
+        A press that does not run is answered by its caller with the
+        reason returned, on the command's link (``replyTo``) else its
+        connection (:func:`_press_requester`): a link waiting for its
+        answer would otherwise wait out the whole request timeout, a
+        browser of this daemon whose click lost to a forwarded press
+        (whose outcome goes to its link alone) would never hear back,
+        and a button whose thread could not start would spin until its
+        failsafe.
+
         The command's ``workDir`` (the tab's own folder) is preferred
         over the daemon-wide ``self.work_dir``, which may point at a
-        different, possibly non-git, folder.  A command stamped
+        different, possibly non-git, folder.  A guest's command that
+        names no folder is about the work folder of the guest's home
+        (:func:`kiss.core.guest.work_dir`): the daemon-wide folder is
+        the owner's choice.  A command stamped
         ``machine`` (the tab's drop-down names a registered machine)
         runs on that machine's folder instead.
 
@@ -5193,15 +5559,16 @@ class _CommandsMixin:
                 the tab, the machine and the folder there.
             here: Runs it on this machine, given the tab, its folder
                 and the daemon link to answer (``""`` for none).
+            refused: Tells one connection alone that the press failed,
+                given the tab, the connection and the reason: for a
+                press that was not run (:meth:`_run_press_job`).
+            busy: The reason while an earlier press of the tab is in
+                flight.
 
         Returns:
-            ``""`` once the press runs.  While an earlier press of the
-            tab is in flight nothing is started, and the connection to
-            tell so is returned (``""`` when the command names none): a
-            link waiting for its answer would otherwise wait out the
-            whole request timeout, and a browser of this daemon whose
-            click lost to a forwarded press (whose outcome goes to its
-            link alone) would never hear back.
+            ``""`` once the press runs, else why nothing was started:
+            *busy*, or the failure to start the press's thread
+            (``RuntimeError`` under thread pressure).
         """
         tab_id = cmd.get("tabId", "")
         machine = str(cmd.get("machine") or "")
@@ -5210,28 +5577,35 @@ class _CommandsMixin:
         # ``ServerApi.autocommit_action``); the outcome goes to that
         # connection as the reply to its request.
         reply_to = str(cmd.get("replyTo") or "")
+        requester = _press_requester(cmd)
         if machine:
             job = functools.partial(on_machine, tab_id, machine, work_dir)
         else:
-            job = functools.partial(here, tab_id, work_dir or self.work_dir, reply_to)
+            folder = work_dir or guest.work_dir("") or self.work_dir
+            job = functools.partial(here, tab_id, folder, reply_to)
         with self._state_lock:
             in_flight = tab_id in claims
             if not in_flight:
                 claims.add(tab_id)
         if in_flight:
             logger.debug("A press is already in flight for tab %r; refusing the duplicate", tab_id)
-            return reply_to or str(cmd.get("connId") or "")
+            return busy
         # The claim is released when the job returns, or right here
         # when the thread cannot be started, so a failed spawn never
         # leaves the tab refusing every later click as a duplicate.
         try:
             threading.Thread(
-                target=self._run_press_job, args=(tab_id, claims, job), daemon=True,
+                target=self._run_press_job,
+                args=(tab_id, claims, job, functools.partial(refused, tab_id, requester)),
+                daemon=True,
             ).start()
-        except BaseException:
+        except BaseException as exc:
             with self._state_lock:
                 claims.discard(tab_id)
-            raise
+            if not isinstance(exc, RuntimeError):
+                raise
+            logger.exception("The press of tab %r could not start", tab_id)
+            return f"The press could not start: {exc}"
         return ""
 
     def _cmd_autocommit_action(self, cmd: dict[str, Any]) -> None:
@@ -5248,25 +5622,30 @@ class _CommandsMixin:
 
         One commit runs per tab at a time (:meth:`_start_press`); while
         it is in flight an extra click is answered, on its own
-        connection alone, with a failed ``autocommit_done`` saying so.
+        connection alone, with a failed ``autocommit_done`` saying so,
+        as is a click whose thread cannot start.
         So is the click of somebody who does not own the tab's chat
-        (:meth:`_repository_refusal`).
+        (:meth:`_repository_refusal`), and that of a guest who closed
+        their files before the commit got to them
+        (:meth:`_run_press_job`).
         """
         refusal = self._repository_refusal(cmd)
         if refusal:
-            self._broadcast_autocommit_done(
-                cmd.get("tabId", ""), success=False, committed=False,
-                message=refusal, reply_to=str_field(cmd, "connId"),
-            )
+            self._commit_refused(cmd.get("tabId", ""), str_field(cmd, "connId"), refusal)
             return
-        requester = self._start_press(
+        reason = self._start_press(
             cmd, self._autocommit_tabs, self._commit_on_machine, self._commit_main_tree,
+            self._commit_refused, "A Git Commit of this tab is already running.",
         )
-        if requester:
-            self._broadcast_autocommit_done(
-                cmd.get("tabId", ""), success=False, committed=False,
-                message="A Git Commit of this tab is already running.", reply_to=requester,
-            )
+        requester = _press_requester(cmd)
+        if reason and requester:
+            self._commit_refused(cmd.get("tabId", ""), requester, reason)
+
+    def _commit_refused(self, tab_id: str, requester: str, message: str) -> None:
+        """Tell the connection *requester* alone why *tab_id*'s Git Commit failed: *message*."""
+        self._broadcast_autocommit_done(
+            tab_id, success=False, committed=False, message=message, reply_to=requester,
+        )
 
     def _cmd_create_pr_action(self, cmd: dict[str, Any]) -> None:
         """Push the tab's branch and open its pull request in the background.
@@ -5279,23 +5658,28 @@ class _CommandsMixin:
 
         One press runs per tab at a time (:meth:`_start_press`); while
         it is in flight an extra click is answered, on its own
-        connection alone, with a failed ``pr_done`` saying so.  So is
+        connection alone, with a failed ``pr_done`` saying so, as is a
+        click whose thread cannot start.  So is
         the click of somebody who does not own the tab's chat
-        (:meth:`_repository_refusal`).
+        (:meth:`_repository_refusal`), and that of a guest who closed
+        their files before the press got to them
+        (:meth:`_run_press_job`).
         """
         not_theirs = self._repository_refusal(cmd)
         if not_theirs:
-            self._broadcast_pr_done(
-                cmd.get("tabId", ""), PrOutcome(False, not_theirs),
-                reply_to=str_field(cmd, "connId"),
-            )
+            self._pr_refused(cmd.get("tabId", ""), str_field(cmd, "connId"), not_theirs)
             return
-        requester = self._start_press(
-            cmd, self._pr_tabs, self._create_pr_on_machine, self._create_pr,
+        reason = self._start_press(
+            cmd, self._pr_tabs, self._create_pr_on_machine, self._create_pr, self._pr_refused,
+            "A pull request of this tab is already being created.",
         )
-        if requester:
-            refusal = PrOutcome(False, "A pull request of this tab is already being created.")
-            self._broadcast_pr_done(cmd.get("tabId", ""), refusal, reply_to=requester)
+        requester = _press_requester(cmd)
+        if reason and requester:
+            self._pr_refused(cmd.get("tabId", ""), requester, reason)
+
+    def _pr_refused(self, tab_id: str, requester: str, message: str) -> None:
+        """Tell the connection *requester* alone why *tab_id*'s Create PR failed: *message*."""
+        self._broadcast_pr_done(tab_id, PrOutcome(False, message), reply_to=requester)
 
     def _repository_refusal(self, cmd: dict[str, Any]) -> str:
         """Return why the sender of *cmd* may not commit, merge or publish the work of its tab.
@@ -5430,6 +5814,11 @@ class _CommandsMixin:
         # The token of the user's own Cloudflare tunnel is written by the
         # sheet and never read by it (``tunnelStatus`` says ``tokenSet``).
         cfg.pop("tunnel_token", None)
+        # Nor does a page read the servers of the calls, which hold the
+        # secret or the login of a TURN server: a page is told the ones
+        # of a call with that call, and a save, which then carries none,
+        # leaves the stored ones as they are (``save_config`` merges).
+        cfg.pop("call_ice_servers", None)
         asker = user_context.current()
         if asker is not None:
             # A guest's: the machine's settings without its credentials
@@ -5445,8 +5834,9 @@ class _CommandsMixin:
         else:
             # The chat every surface sends its spoken tasks to: drawn for
             # the first page that asks, so a page knows it before its
-            # first wake word (``media/voice.js``).
-            cfg["voice_chat_id"] = voice_chat_id()
+            # first wake word (``media/voice.js``).  The file is read
+            # again only to draw it: this reply is built on one read.
+            cfg["voice_chat_id"] = cfg["voice_chat_id"] or voice_chat_id()
             # ``remote_password`` travels along: the Settings panel edits
             # it (``saveConfig`` stores a new one, in force at once; see
             # ``_cmd_save_config``).  The reported ``work_dir`` is the
@@ -5458,7 +5848,7 @@ class _CommandsMixin:
             # first (the raw stored list may hold deleted or malformed
             # entries, and the bottom strip's drop-down shows whatever
             # this carries).
-            cfg["recent_work_dirs"] = recent_work_dirs()
+            cfg["recent_work_dirs"] = recent_work_dirs(cfg)
         # Not a setting either: the folder this daemon installs the Chrome
         # extension into, which the sheet's "Drive my Chrome" label tells
         # the user to load (``$KISS_HOME`` may be anywhere, and the sheet
@@ -5659,12 +6049,14 @@ class _CommandsMixin:
 
         Replies with a ``claudeCodeStatus`` event (the dict of
         :func:`~kiss.core.models.claude_code_model.claude_auth_status`),
-        stamped with the sender's ``connId``.
+        stamped with the sender's ``connId`` and repeating the read's
+        ``generation``: the sheet drops an older probe's late answer.
         """
         from kiss.core.models.claude_code_model import claude_auth_status
 
         self._reply_from_thread(
             "claudeCodeStatus", claude_auth_status, cmd.get("connId", ""), "claude-code-status",
+            generation=request_generation(cmd),
         )
 
     def _cmd_get_claude_code_usage(self, cmd: dict[str, Any]) -> None:
@@ -5686,12 +6078,14 @@ class _CommandsMixin:
 
         Replies with a ``codexStatus`` event (the dict of
         :func:`~kiss.core.models.codex_model.codex_auth_status`), stamped
-        with the sender's ``connId``.
+        with the sender's ``connId`` and repeating the read's
+        ``generation`` (as ``claudeCodeStatus`` does).
         """
         from kiss.core.models.codex_model import codex_auth_status
 
         self._reply_from_thread(
             "codexStatus", codex_auth_status, cmd.get("connId", ""), "codex-status",
+            generation=request_generation(cmd),
         )
 
     def _cmd_start_codex_login(self, cmd: dict[str, Any]) -> None:
@@ -5797,13 +6191,26 @@ class _CommandsMixin:
         Services the settings panel's Add and Save (edit) buttons.  The
         payload carries the model ``name`` plus optional ``endpoint`` /
         ``apiKey`` / ``headers`` strings and, for an edit that renamed
-        the model, ``originalName``.  A rejected name (empty, or
+        the model, ``originalName``; an edit also carries ``original``,
+        the ``endpoint`` / ``apiKey`` / ``headers`` it began from, and
+        is refused when the model holds other values by now.  A
+        rejected name (empty, or
         ``_``-prefixed — reserved for documentation keys) answers the
         sender with an ``error`` event; success rebroadcasts the list
         to every client.
         """
         from kiss.core.models.model_info import save_custom_model
 
+        loaded = cmd.get("original")
+        original = (
+            {
+                "endpoint": str_field(loaded, "endpoint"),
+                "api_key": str_field(loaded, "apiKey"),
+                "headers": str_field(loaded, "headers"),
+            }
+            if isinstance(loaded, dict)
+            else None
+        )
         try:
             # Counted under the lock of the settings: a model list being
             # built is of the custom models before this one
@@ -5816,6 +6223,7 @@ class _CommandsMixin:
                     api_key=str_field(cmd, "apiKey"),
                     headers=str_field(cmd, "headers"),
                     original_name=str_field(cmd, "originalName"),
+                    original=original,
                 )
         except OSError as e:
             # A failed write (permissions, disk full) must answer the
@@ -6117,7 +6525,7 @@ class _CommandsMixin:
                 return
             self.printer.broadcast({"type": "recentWorkDirs", "dirs": recent_work_dirs()})
 
-    def _cmd_set_machine(self, cmd: dict[str, Any], renamed_from: str | None = None) -> None:
+    def _cmd_set_machine(self, cmd: dict[str, Any]) -> None:
         """Make ``machine`` the global machine new chats run on.
 
         Sent when the user picks a machine in any surface's bottom-strip
@@ -6140,32 +6548,22 @@ class _CommandsMixin:
         the file last gave or took here (``_last_machine``), no pick
         passes for the machine already picked, and a sender this
         daemon has no machine to name for gets the ``error`` alone.
-
-        With *renamed_from* (no field of a client's command: the
-        daemon following the rename of a registered machine), the
-        pick is made only where the file names that machine, read
-        under the config lock and again in the step that writes the
-        file: a machine picked since the rename was noticed, here or
-        by another daemon on the same file, stays picked.
         """
         machine = cmd.get("machine", "")
         if not isinstance(machine, str):
             return
-        from kiss.core.user_config import save_config, update_config
+        from kiss.core.user_config import save_config
 
         with _CommandsMixin._save_config_lock:
             # A file that cannot be read leaves the remembered machine.
             stored = None
             with contextlib.suppress(OSError):
                 stored = self._last_machine = _stored_machine()
-            if stored == machine or renamed_from not in (None, stored):
+            if stored == machine:
                 return
             in_force = self._last_machine
             try:
-                if renamed_from is None:
-                    save_config({"last_machine": machine})
-                elif not update_config(functools.partial(_renamed_pick, renamed_from, machine)):
-                    return
+                save_config({"last_machine": machine})
             except OSError as e:  # a ``TimeoutError`` on the config lock too
                 logger.warning("setMachine failed", exc_info=True)
                 self._send_error_to_sender(
@@ -6240,6 +6638,8 @@ class _CommandsMixin:
         "officeOpen": _cmd_office_open,
         "connectOpen": _cmd_connect_open,
         "connectSync": _cmd_connect_sync,
+        "googleSync": _cmd_google_sync,
+        "googleSyncNote": _cmd_google_sync_note,
         "officeAi": _cmd_office_ai,
         "browserOpen": _cmd_browser_open,
         "browserClose": _cmd_browser_close,

@@ -31,9 +31,7 @@ const {send, stubRaf, clickTab} = harness;
 const TS = 1767225600000;
 
 function makePage() {
-  const {win} = harness.makePage({beforeScripts: stubRaf});
-  win._testApi.endLaunch();
-  win._testApi.hideWelcome();
+  const {win} = harness.makeLaunchedPage({beforeScripts: stubRaf});
   return {win};
 }
 

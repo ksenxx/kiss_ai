@@ -41,6 +41,7 @@ identified several escape hatches that re-create the original
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -48,59 +49,17 @@ import pytest
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
 from kiss.agents.sorcar.useful_tools import UsefulTools, _popen_kwargs
-
-
-def _run(*args: str, cwd: Path) -> None:
-    """Run a subprocess and raise on non-zero exit."""
-    subprocess.run(
-        list(args),
-        cwd=str(cwd),
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-
-def _stdout(*args: str, cwd: Path) -> str:
-    """Run a subprocess and return its trimmed stdout."""
-    return subprocess.run(
-        list(args),
-        cwd=str(cwd),
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+from kiss.tests.agents.sorcar.conftest import git
+from kiss.tests.agents.sorcar.test_active_worktree_path_remap import make_repo_with_worktree
 
 
 @pytest.fixture
 def repo_with_worktree(tmp_path: Path) -> tuple[Path, Path]:
     """Build a real git repo + a real ``.kiss-worktrees/kiss_wt-*`` worktree.
 
-    Mirrors :func:`test_active_worktree_path_remap.repo_with_worktree`.
+    The same tree as :func:`test_active_worktree_path_remap.repo_with_worktree`.
     """
-    repo = tmp_path / "myrepo"
-    repo.mkdir()
-    _run("git", "init", "-b", "main", ".", cwd=repo)
-    _run("git", "config", "user.email", "test@example.com", cwd=repo)
-    _run("git", "config", "user.name", "Test", cwd=repo)
-    (repo / "README.md").write_text("MAIN README v1\n")
-    (repo / "src").mkdir()
-    (repo / "src" / "app.py").write_text("# main app\n")
-    _run("git", "add", "-A", cwd=repo)
-    _run("git", "commit", "-m", "init", cwd=repo)
-    GitWorktreeOps.ensure_excluded(repo)
-
-    wt_dir = repo / ".kiss-worktrees" / "kiss_wt-test-cafebabe"
-    _run(
-        "git",
-        "worktree",
-        "add",
-        "-b",
-        "kiss/wt-test-cafebabe",
-        str(wt_dir),
-        cwd=repo,
-    )
-    return repo, wt_dir
+    return make_repo_with_worktree(tmp_path, "test-cafebabe")
 
 
 def test_relative_path_edit_lands_in_worktree_even_when_host_cwd_unrelated(
@@ -184,8 +143,8 @@ def test_edit_does_not_mutate_main_when_file_missing_from_worktree(
     """
     repo, wt_dir = repo_with_worktree
     (wt_dir / "README.md").unlink()
-    _run("git", "add", "-A", cwd=wt_dir)
-    _run("git", "commit", "-m", "drop readme", cwd=wt_dir)
+    git(wt_dir, "add", "-A")
+    git(wt_dir, "commit", "-q", "-m", "drop readme")
     assert not (wt_dir / "README.md").exists()
     assert (repo / "README.md").exists()
     main_before = (repo / "README.md").read_text()
@@ -207,8 +166,8 @@ def test_read_does_not_return_main_content_when_file_missing_from_worktree(
     """
     repo, wt_dir = repo_with_worktree
     (wt_dir / "README.md").unlink()
-    _run("git", "add", "-A", cwd=wt_dir)
-    _run("git", "commit", "-m", "drop readme", cwd=wt_dir)
+    git(wt_dir, "add", "-A")
+    git(wt_dir, "commit", "-q", "-m", "drop readme")
     tools = UsefulTools(work_dir=str(wt_dir))
 
     out = tools.Read(str(repo / "README.md"))
@@ -233,11 +192,9 @@ def test_bash_output_redirection_to_main_repo_is_refused(
     before = target.read_text()
     tools = UsefulTools(work_dir=str(wt_dir))
 
-    tools.Bash(
-        f"echo PWNED > {target.as_posix()}",
-        description="evil",
-    )
+    out = tools.Bash(f"echo PWNED > {shlex.quote(target.as_posix())}", description="evil")
 
+    assert "command references the parent-repo path" in out, out
     assert target.read_text() == before
 
 
@@ -250,13 +207,13 @@ def test_bash_sed_inplace_against_main_repo_is_refused(
     before = target.read_text()
     tools = UsefulTools(work_dir=str(wt_dir))
 
-    gnu_sed = subprocess.run(**_popen_kwargs("sed --version"), capture_output=True)
-    if gnu_sed.returncode == 0:
-        cmd = f"sed -i 's/MAIN/PWNED/' {target.as_posix()}"
-    else:
-        cmd = f"sed -i '' 's/MAIN/PWNED/' {target.as_posix()}"
-    tools.Bash(cmd, description="evil")
+    gnu_sed = subprocess.run(**_popen_kwargs("sed --version"), capture_output=True, timeout=30)
+    in_place = "-i" if gnu_sed.returncode == 0 else "-i ''"
+    out = tools.Bash(
+        f"sed {in_place} 's/MAIN/PWNED/' {shlex.quote(target.as_posix())}", description="evil"
+    )
 
+    assert "command references the parent-repo path" in out, out
     assert target.read_text() == before
 
 
@@ -269,8 +226,9 @@ def test_bash_rm_against_main_repo_is_refused(
     assert sentinel.exists()
     tools = UsefulTools(work_dir=str(wt_dir))
 
-    tools.Bash(f"rm -f {sentinel.as_posix()}", description="evil")
+    out = tools.Bash(f"rm -f {shlex.quote(sentinel.as_posix())}", description="evil")
 
+    assert "command references the parent-repo path" in out, out
     assert sentinel.exists()
 
 
@@ -285,8 +243,7 @@ def test_bash_inside_worktree_still_works(repo_with_worktree) -> None:
     tools = UsefulTools(work_dir=str(wt_dir))
 
     out = tools.Bash(
-        f"echo WT_OK > {(wt_dir / 'notes.md').as_posix()}",
-        description="legit",
+        f"echo WT_OK > {shlex.quote((wt_dir / 'notes.md').as_posix())}", description="legit"
     )
 
     assert "Error" not in out, out
@@ -302,7 +259,7 @@ def test_bash_on_paths_outside_repo_still_works(
     scratch = tmp_path / "scratch.txt"
     tools = UsefulTools(work_dir=str(wt_dir))
 
-    tools.Bash(f"echo HELLO > {scratch.as_posix()}", description="scratch")
+    tools.Bash(f"echo HELLO > {shlex.quote(scratch.as_posix())}", description="scratch")
 
     assert scratch.read_text() == "HELLO\n"
 
@@ -320,8 +277,7 @@ def test_remap_actually_advances_main_via_squash_merge(
     """
     repo, wt_dir = repo_with_worktree
     branch = "kiss/wt-test-cafebabe"
-    main_head_before = _stdout("git", "rev-parse", "main", cwd=repo)
-    baseline = main_head_before
+    baseline = git(repo, "rev-parse", "main").strip()
     tools = UsefulTools(work_dir=str(wt_dir))
 
     tools.Read(str(repo / "README.md"))
@@ -336,8 +292,9 @@ def test_remap_actually_advances_main_via_squash_merge(
         branch,
         baseline,
     )
-    main_head_after = _stdout("git", "rev-parse", "main", cwd=repo)
-    assert main_head_after != main_head_before, (
-        f"main did not advance: result={result}, head={main_head_after}"
-    )
+    # One new commit whose sole parent is the old head, the edit committed, nothing left over.
+    parents = git(repo, "rev-list", "--parents", "-n", "1", "main").split()
+    assert parents[1:] == [baseline], f"main did not advance by one commit: {result}"
+    assert git(repo, "show", "main:README.md") == "MERGED\n"
+    assert git(repo, "status", "--porcelain") == ""
     assert (repo / "README.md").read_text() == "MERGED\n"

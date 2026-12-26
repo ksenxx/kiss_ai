@@ -79,15 +79,15 @@ import json
 import logging
 import re
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import httpx
 import numpy as np
 import websockets
 
 from kiss.core import config as config_module
-from kiss.core import model_access
+from kiss.core import model_access, user_context
 from kiss.core.models.model import import_provider_module
 from kiss.server import language_id
 from kiss.server.speech import (
@@ -160,6 +160,34 @@ MAX_UTTERANCE_BYTES = 90 * 2 * SAMPLE_RATE
 #: Utterances of one connection that may be open at a time: the one
 #: being spoken and the ones whose transcript the page still waits for.
 MAX_OPEN_UTTERANCES = 4
+#: How long the transcript of a dictated utterance is waited for from
+#: its last audio, when the page starts its own wait of 60 s
+#: (``DICTATION_REPLY_TIMEOUT_MS`` in ``voice.js``).  The page's
+#: transcripts are answered one after the other, so one that comes too
+#: late for the page is given up as no words in time for the page to
+#: take the answers queued behind it.
+REPLY_DEADLINE_SECONDS = 50.0
+_NO_WORDS: dict[str, Any] = {"text": "", "language": None}
+
+
+async def by_deadline[T](work: asyncio.Future[T], deadline: float) -> T | None:
+    """Return the result of *work*, or ``None`` once *deadline* has passed.
+
+    Args:
+        work: An executor job's future; given up (cancelled) at
+            *deadline*, while its thread runs to its end unheard.
+        deadline: When to give up, on the event loop's clock.
+
+    Returns:
+        What *work* returned, or ``None`` when it was given up.
+    """
+    left = deadline - asyncio.get_running_loop().time()
+    done, _ = await asyncio.wait({work}, timeout=max(0.0, left))
+    if not done:
+        work.cancel()
+        return None
+    return work.result()
+
 
 _BLOCK_BYTES = 2 * BLOCK_SIZE
 _TAIL_BYTES = 2 * int(TRAILING_SILENCE_KEEP_SECONDS * SAMPLE_RATE)
@@ -223,6 +251,9 @@ def transcribe_english(pcm: bytes) -> dict[str, Any] | None:
         when *pcm* is empty or no words were made out in it; ``None``
         when the speech is in another language or the request failed.
     """
+    # Imported here: ``office_ai`` imports this module for the speech of the Office.
+    from kiss.server import office_ai
+
     if not pcm:
         return {"text": "", "language": None}
     if model_access.model_refusal(DICTATION_MODEL, None):
@@ -234,13 +265,11 @@ def transcribe_english(pcm: bytes) -> dict[str, Any] | None:
         openai = import_provider_module("openai")
         # ``client.audio`` imports this lazily; done here, under the lock.
         import_provider_module("openai.resources.audio")
-        # The SDK takes an ``httpx2`` that another thread is still
-        # importing for a whole one (see ``openai_compatible_model``).
-        import_provider_module("httpx2")
+        httpx2 = import_provider_module("httpx2")
         with openai.OpenAI(
             api_key=api_key,
             base_url=base_url,
-            timeout=httpx.Timeout(TRANSCRIBE_TIMEOUT_SECONDS, connect=5.0),
+            timeout=httpx2.Timeout(TRANSCRIBE_TIMEOUT_SECONDS, connect=5.0),
             max_retries=0,
         ) as client:
             reply = client.audio.transcriptions.create(
@@ -249,13 +278,22 @@ def transcribe_english(pcm: bytes) -> dict[str, Any] | None:
                 prompt=DICTATION_CONTEXT,
                 keywords=DICTATION_KEYWORDS,
             )
+            # A guest's request is the guest's spend: the tokens the reply counts, at
+            # no cost, as the catalog of the models has no price for this one.  A
+            # reply that counts none (one billed by the second) is no less a reply,
+            # and one that cannot be read was paid for as one that can.  They are
+            # booked as soon as the reply is there, before the client is closed:
+            # what was counted is not lost where the closing fails.
+            counted = getattr(getattr(reply, "usage", None), "total_tokens", 0)
+            tokens = counted if isinstance(counted, int) else 0
+            office_ai.account_guest_call(language_id.VOICE, DICTATION_MODEL, tokens, 0.0)
         # A reply that cannot be read is a request that failed.  No
         # words is an answer too (``"text": ""``), which a body
         # without the field, the reply of another endpoint, is not.
         text = reply.text.strip()
         languages = [language.code for language in reply.languages or []]
     except Exception:
-        logger.warning("%s request failed", DICTATION_MODEL, exc_info=True)
+        user_context.log_failure(logger, "%s request failed", DICTATION_MODEL)
         return None
     if not text:
         return {"text": "", "language": None}
@@ -273,7 +311,7 @@ def _same_words(heard: str, written: str) -> bool:
     return bool(words) and words == _WORD_RE.findall(written.casefold())
 
 
-def transcribe_said(pcm: bytes) -> dict[str, Any]:
+def transcribe_said(pcm: bytes, trimmed: bool = False) -> dict[str, Any]:
     """Write down the words of speech that follows no wake word, as they were said.
 
     The one transcription of every voice input without a wake word
@@ -289,7 +327,10 @@ def transcribe_said(pcm: bytes) -> dict[str, Any]:
     by then decides nothing, like a request of it that fails.
 
     Args:
-        pcm: Raw 16 kHz mono s16le PCM of the utterance.
+        pcm: 16 kHz mono s16le PCM of the utterance.
+        trimmed: Whether the trailing silence of *pcm* was trimmed
+            already (:func:`~kiss.server.speech.trim_trailing_silence`);
+            otherwise it is trimmed here.
 
     Returns:
         ``{"text": <the words as said>, "language": <tag str or
@@ -300,13 +341,13 @@ def transcribe_said(pcm: bytes) -> dict[str, Any]:
         Exception: The audio model's request failed: silence is not
             what was said then.
     """
-    speech = trim_trailing_silence(pcm)
+    speech = pcm if trimmed else trim_trailing_silence(pcm)
     if not speech:
         return {"text": "", "language": None}
     asked = time.monotonic()
     heard = _HEARD.submit(transcribe_english, speech)
     try:
-        result = transcribe_pcm(speech, keep_wake_word=True, raise_failure=True)
+        result = transcribe_pcm(speech, keep_wake_word=True, raise_failure=True, trimmed=True)
         concurrent.futures.wait(
             [heard], max(0.0, asked + TRANSCRIBE_TIMEOUT_SECONDS - time.monotonic()),
         )
@@ -318,7 +359,7 @@ def transcribe_said(pcm: bytes) -> dict[str, Any]:
     return result
 
 
-async def transcribe(pcm: bytes) -> dict[str, Any]:
+async def transcribe(pcm: bytes, trimmed: bool = False) -> dict[str, Any]:
     """Return the words of an utterance of the composer's mic, as they were said.
 
     :func:`transcribe_said` on one of the few threads the mic's
@@ -327,6 +368,7 @@ async def transcribe(pcm: bytes) -> dict[str, Any]:
 
     Args:
         pcm: The utterance as 16 kHz mono s16le PCM.
+        trimmed: Whether its trailing silence was trimmed already.
 
     Returns:
         What :func:`transcribe_said` returns; ``{"text": "",
@@ -334,7 +376,7 @@ async def transcribe(pcm: bytes) -> dict[str, Any]:
     """
     try:
         return await asyncio.get_running_loop().run_in_executor(
-            _REQUESTS, transcribe_said, pcm,
+            _REQUESTS, transcribe_said, pcm, trimmed,
         )
     except Exception as error:
         # Only the error's kind is logged: a provider's message may quote what was said.
@@ -383,16 +425,17 @@ def transcribe_command(
         the utterance, its ``language`` ``"en"`` when gpt-transcribe
         heard it as English by then.
     """
+    speech = trim_trailing_silence(pcm)
     command = functools.partial(
         transcribe_pcm,
-        pcm,
+        speech,
         expect_wake_prefix=expect_wake_prefix,
         wake_agreed=wake_agreed,
         wake_samples=wake_samples,
+        trimmed=True,
     )
     if "en" not in language_id.voice_languages():
         return command()
-    speech = trim_trailing_silence(pcm)
     heard = _HEARD.submit(transcribe_english, speech[2 * (wake_samples or 0) :] or speech)
     result = command()
     english = heard.result() if heard.done() else None
@@ -536,7 +579,9 @@ class LivePreview:
                             words += event.get("delta", "")
                             await on_text(words.strip())
                         elif kind == "error":
-                            logger.debug("%s: %s", PREVIEW_MODEL, event.get("error"))
+                            logger.debug(
+                                "%s: %s", PREVIEW_MODEL, user_context.log_error(event.get("error")),
+                            )
                 finally:
                     try:
                         if sender is not None:
@@ -548,7 +593,9 @@ class LivePreview:
                         # session would say the unbounded goodbye.
                         await _hang_up(session)
         except Exception:
-            logger.debug("%s session failed", PREVIEW_MODEL, exc_info=True)
+            user_context.log_failure(
+                logger, "%s session failed", PREVIEW_MODEL, level=logging.DEBUG,
+            )
 
     async def _send_audio(self, session: Any) -> None:
         """Send the audio fed in, as it comes, until the session closes."""
@@ -572,6 +619,9 @@ class Utterance:
             ``pcm``, started when they settled; ``None`` while the
             audio is not settled.
         early_len: How much of ``pcm`` ``early`` transcribes.
+        submitted: Whether its ``voiceTranscribe`` has arrived: the
+            utterance is over, and is never given up to make room for
+            another (:meth:`DictationStreams.feed`).
     """
 
     def __init__(self, preview: LivePreview) -> None:
@@ -579,6 +629,9 @@ class Utterance:
         self.preview = preview
         self.early: asyncio.Task[dict[str, Any]] | None = None
         self.early_len = 0
+        self.submitted = False
+        # When the last audio came (:meth:`add`): what the page's wait counts from.
+        self.heard_at = 0.0
         # ``pcm`` up to here is whole blocks whose loudness is known ...
         self._scanned = 0
         # ... the last loud one of which ends here (0: none was loud).
@@ -602,6 +655,7 @@ class Utterance:
             be in mid-sentence) or nothing was loud yet.
         """
         self.pcm += chunk
+        self.heard_at = asyncio.get_running_loop().time()
         while len(self.pcm) - self._scanned >= _BLOCK_BYTES:
             end = self._scanned + _BLOCK_BYTES
             if block_rms(bytes(self.pcm[self._scanned:end])) >= SPEECH_RMS_THRESHOLD:
@@ -630,6 +684,11 @@ class DictationStreams:
     ) -> None:
         self._send_partial = send_partial
         self._open: dict[tuple[Any, int], Utterance] = {}
+        # The answers :meth:`transcript` waits for, by their connection;
+        # and the connections that have gone, whose transcripts are
+        # no words (:meth:`gone`).
+        self._answers: dict[asyncio.Task[dict[str, Any]], Any] = {}
+        self._gone: weakref.WeakSet[Any] = weakref.WeakSet()
         # The sessions and transcriptions of the utterances, given up
         # or not, that have not ended: what :meth:`close` waits for.
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -647,8 +706,11 @@ class DictationStreams:
         The first audio of a round opens its utterance and its preview.
         Once the audio is settled (:meth:`Utterance.add`) its
         transcription starts; audio that unsettles it again (the
-        speaker went on) drops that transcription.  Audio that comes
-        after :meth:`close` is not taken.
+        speaker went on) drops that transcription.  A connection with
+        :data:`MAX_OPEN_UTTERANCES` utterances open gives up the oldest
+        that is not :meth:`submit`-ted to open another, and opens none
+        when all are: that round is transcribed when it arrives whole.
+        Audio that comes after :meth:`close` is not taken.
 
         Args:
             endpoint: The connection of the page that records.
@@ -663,7 +725,10 @@ class DictationStreams:
         if utterance is None:
             mine = [other for other in self._open if other[0] is endpoint]
             if len(mine) >= MAX_OPEN_UTTERANCES:
-                self._open.pop(mine[0]).close()
+                spoken = [other for other in mine if not self._open[other].submitted]
+                if not spoken:
+                    return
+                self._open.pop(spoken[0]).close()
             utterance = self._open[key] = Utterance(LivePreview(
                 functools.partial(self._send_partial, endpoint, round_id),
             ))
@@ -675,50 +740,112 @@ class DictationStreams:
                 utterance.early.cancel()
             utterance.early_len = settled
             utterance.early = (
-                self._track(asyncio.ensure_future(transcribe(bytes(utterance.pcm[:settled]))))
+                self._track(asyncio.ensure_future(
+                    transcribe(bytes(utterance.pcm[:settled]), trimmed=True),
+                ))
                 if settled else None
             )
 
+    def submit(self, endpoint: Any, round_id: int | None) -> float:
+        """Note that an utterance is over, as its ``voiceTranscribe`` arrives.
+
+        Its transcript may then wait its turn behind the connection's
+        earlier ones, meanwhile its utterance is kept (:meth:`feed`)
+        and its time to be answered runs.  Speech that is not dictated
+        (a wake command) is submitted with no round: it is given its
+        time alone.
+
+        Args:
+            endpoint: The connection of the page that recorded it.
+            round_id: The page's tag of the utterance, if it has one.
+
+        Returns:
+            When, on the event loop's clock, the transcript is due:
+            :data:`REPLY_DEADLINE_SECONDS` after the utterance's last
+            audio (after now, for one that streamed none).
+        """
+        heard_at = asyncio.get_running_loop().time()
+        utterance = None if round_id is None else self._open.get((endpoint, round_id))
+        if utterance is not None:
+            utterance.submitted = True
+            heard_at = utterance.heard_at
+        return heard_at + REPLY_DEADLINE_SECONDS
+
+    def gone(self, endpoint: Any) -> bool:
+        """Tell whether the connection *endpoint* has gone (:meth:`forget`)."""
+        return endpoint in self._gone
+
     async def transcript(
-        self, endpoint: Any, round_id: int | None, pcm: bytes,
+        self, endpoint: Any, round_id: int | None, pcm: bytes, deadline: float | None = None,
     ) -> dict[str, Any]:
         """Return the transcript of a finished utterance.
 
         The transcription that :meth:`feed` started is the answer when
         it was given the very audio that is transcribed now, the
         trimmed utterance; any difference (audio that never arrived, a
-        page that streams none) and the utterance is transcribed here.
+        page that streams none) and the utterance is transcribed here,
+        unless it is due already.  An answer is waited for until
+        *deadline*, and only while its connection is there
+        (:meth:`forget`); a connection that has gone is answered no
+        words at once.
 
         Args:
             endpoint: The connection of the page that recorded it.
             round_id: The page's tag of the utterance, if it has one.
             pcm: The whole utterance as 16 kHz mono s16le PCM.
+            deadline: When the transcript is due, as :meth:`submit`
+                told when the utterance arrived; ``None`` submits it
+                now.
 
         Returns:
-            What :func:`transcribe` returns for the trimmed utterance.
+            What :func:`transcribe` returns for the trimmed utterance;
+            ``{"text": "", "language": None}`` when it was given up.
         """
+        if deadline is None:
+            deadline = self.submit(endpoint, round_id)
+        if self.gone(endpoint):
+            return dict(_NO_WORDS)
+        loop = asyncio.get_running_loop()
+        # The utterance stays open during the trim, where :meth:`forget`
+        # and :meth:`close` give it up should its page or the daemon go.
+        trimmed = await by_deadline(
+            loop.run_in_executor(None, trim_trailing_silence, pcm), deadline,
+        )
         utterance = None if round_id is None else self._open.pop((endpoint, round_id), None)
+        answer = None
         try:
-            trimmed = await asyncio.get_running_loop().run_in_executor(
-                None, trim_trailing_silence, pcm,
-            )
+            left = deadline - loop.time()
+            if trimmed is None or self.gone(endpoint):
+                return dict(_NO_WORDS)
             if (
                 utterance is not None
                 and utterance.early is not None
                 and trimmed == utterance.pcm[:utterance.early_len]
             ):
-                return await utterance.early
-            return await transcribe(trimmed)
+                answer = utterance.early
+            elif left <= 0:
+                return dict(_NO_WORDS)
+            else:
+                answer = self._track(asyncio.ensure_future(transcribe(trimmed, trimmed=True)))
+            self._answers[answer] = endpoint
+            await asyncio.wait({answer}, timeout=max(0.0, left))
+            return answer.result() if answer.done() and not answer.cancelled() else dict(_NO_WORDS)
         finally:
-            # Answered or given up (the daemon is shutting down): either
-            # way nothing of the utterance is to run on.
+            # Answered or given up (the daemon is shutting down, the
+            # page has gone): either way nothing of it is to run on.
+            if answer is not None:
+                self._answers.pop(answer, None)
+                answer.cancel()
             if utterance is not None:
                 utterance.close()
 
     def forget(self, endpoint: Any) -> None:
-        """Give up the utterances of a connection that has gone."""
+        """Give up the utterances and the transcripts of a connection that has gone."""
+        self._gone.add(endpoint)
         for key in [key for key in self._open if key[0] is endpoint]:
             self._open.pop(key).close()
+        for answer in [answer for answer, of in self._answers.items() if of is endpoint]:
+            answer.cancel()
 
     async def close(self) -> None:
         """Give every utterance up and wait until nothing of them runs.

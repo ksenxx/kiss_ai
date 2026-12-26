@@ -1,9 +1,9 @@
 """Audit F7: ``mcp_servers`` writes go through ``atomic_write_text``; deny before suffixing.
 
-* ``save_mcp_server`` and ``FileTokenStorage`` used to re-implement the
-  atomic write of :func:`kiss.core.utils.atomic_write_text`; the shared
-  helper keeps an existing ``mcp.json``'s permission bits and forces
-  ``0o600`` on the token file.
+* The config write (``add_mcp_server``) and ``FileTokenStorage`` used to
+  re-implement the atomic write of :func:`kiss.core.utils.atomic_write_text`;
+  the shared helper keeps an existing ``mcp.json``'s permission bits and
+  forces ``0o600`` on the token file.
 * ``make_mcp_tools`` judged the ``mcp_permissions`` rules on the
   suffixed name AFTER reserving it, so a denied tool reserved a suffix
   and a deny rule on ``web_search`` let the same tool through as
@@ -28,10 +28,12 @@ from kiss.agents.sorcar.mcp_servers import (
     FileTokenStorage,
     MCPManager,
     MCPServerConfig,
+    add_mcp_server,
     make_mcp_tools,
-    save_mcp_server,
+    user_mcp_config_path,
 )
 from kiss.core.utils import default_route_ip
+from kiss.tests.agents.sorcar.mcp_config_seed import seed_mcp_server
 
 _WEB_SERVER = '''
 from mcp.server.fastmcp import FastMCP
@@ -60,24 +62,6 @@ def isolated_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def real_stdin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
-    """Give ``sys.stdin`` and the MCP errlog real file descriptors."""
-    from mcp.client.stdio import stdio_client
-
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-    wrapped = stdio_client.__wrapped__  # type: ignore[attr-defined]
-    monkeypatch.setattr(wrapped, "__defaults__", (errlog,))
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
-
-
-@pytest.fixture
 def mcp_permission_rules() -> Iterator[Callable[[dict[str, str]], None]]:
     """Write ``mcp_permissions`` rules to the real config and restore afterwards."""
     from kiss.core.user_config import CONFIG_PATH
@@ -99,7 +83,7 @@ def _save_web_server(tmp_path: Path, project: Path) -> None:
     """Register the FastMCP ``web`` stdio server in the user scope."""
     script = tmp_path / "websrv.py"
     script.write_text(_WEB_SERVER, encoding="utf-8")
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(
             name="web", transport="stdio", command=sys.executable, args=(str(script),),
         ),
@@ -139,16 +123,17 @@ def test_config_save_keeps_existing_bits_and_token_file_is_private(
     and ``headers`` carry API keys and bearer tokens.
     """
     project = isolated_homes / "project"
-    path = save_mcp_server(
+    add_mcp_server(
         MCPServerConfig(
             name="s", command="a", transport="http", url="https://x.example/mcp",
             headers=(("Authorization", "Bearer dummy-secret"),),
         ),
-        "user", str(project),
+        str(project),
     )
+    path = user_mcp_config_path()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     os.chmod(path, 0o640)
-    save_mcp_server(MCPServerConfig(name="t", command="b"), "user", str(project))
+    add_mcp_server(MCPServerConfig(name="t", command="b"), str(project))
     assert stat.S_IMODE(path.stat().st_mode) == 0o640
     assert set(json.loads(path.read_text())["mcpServers"]) == {"s", "t"}
 

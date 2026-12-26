@@ -29,13 +29,15 @@
 
 from __future__ import annotations
 
-import inspect
 import os
 import subprocess
 import sys
 import threading
+import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from types import FrameType
+from types import CodeType
 from typing import Any
 
 import pytest
@@ -74,7 +76,70 @@ def _git(
     """
     return subprocess.run(
         ["git", "-c", "core.autocrlf=false", "-C", str(repo), *args],
-        capture_output=True, text=True, env=env or _ENV,
+        capture_output=True, text=True, env=env or _ENV, timeout=60,
+    )
+
+
+# A ``sys.monitoring`` tool id of this module's own (``pause.py`` holds 3):
+# a debugger's tracer or a coverage run's hooks keep running meanwhile.
+_TOOL = 4
+_EVENTS = sys.monitoring.events
+
+
+def _any_event(*_args: Any) -> bool:
+    """Match every event: the default *matches* of :class:`_Once`."""
+    return True
+
+
+def _calls(
+    callee: Any, first_arg: Any, _code: CodeType, _offset: int, called: Any, arg0: Any,
+) -> bool:
+    """Match a ``CALL`` event of *callee* with *first_arg* first: a *matches* of :class:`_Once`."""
+    return called is callee and arg0 == first_arg
+
+
+class _Once:
+    """Run *action* once, at the first *event* of *code* that *matches*, on the thread running it.
+
+    *event* is a ``sys.monitoring`` local event (``PY_START``, ``PY_RETURN``,
+    ``CALL``); *matches* gets that event's callback arguments.  ``ran`` is
+    set once *action* has run.
+    """
+
+    def __init__(
+        self, code: CodeType, event: int, action: Callable[[], object],
+        matches: Callable[..., bool] = _any_event,
+    ) -> None:
+        self._code = code
+        self._event = event
+        self._action = action
+        self._matches = matches
+        self.ran = threading.Event()
+
+    def __enter__(self) -> _Once:
+        sys.monitoring.use_tool_id(_TOOL, "kiss.tests.server.test_explorer_sweep1030")
+        sys.monitoring.register_callback(_TOOL, self._event, self._fire)
+        sys.monitoring.set_local_events(_TOOL, self._code, self._event)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        sys.monitoring.set_local_events(_TOOL, self._code, 0)
+        sys.monitoring.register_callback(_TOOL, self._event, None)
+        sys.monitoring.free_tool_id(_TOOL)
+
+    def _fire(self, *args: Any) -> None:
+        if not self.ran.is_set() and self._matches(*args):
+            self.ran.set()
+            self._action()
+
+
+def _before_open(leaf: str, action: Callable[[], object]) -> _Once:
+    """Run *action* right before ``_worktree_file_text`` opens the file *leaf* it checked.
+
+    The folders on the way are opened by their own names, never *leaf*.
+    """
+    return _Once(
+        _worktree_file_text.__code__, _EVENTS.CALL, action, partial(_calls, os.open, leaf),
     )
 
 
@@ -148,38 +213,21 @@ def test_diff_never_follows_a_parent_symlink_outside_repo(
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.txt").write_text("outside private data")
-    swapped = False
-    open_line = _line_of_open()
+    swapped = threading.Event()
 
     def swap() -> None:
-        nonlocal swapped
         inside.rename(repo / "original-folder")
         inside.symlink_to(outside, target_is_directory=True)
-        swapped = True
-
-    def before_open(frame: FrameType, event: str, arg: Any) -> Any:
-        if frame.f_code is _worktree_file_text.__code__:
-            if event == "line" and frame.f_lineno == open_line and not swapped:
-                swap()
-            return before_open
-        return None
+        swapped.set()
 
     if swap_at_open:
-        sys.settrace(before_open)
+        with _before_open("secret.txt", swap):
+            text, _truncated, _error = _worktree_file_text(str(repo), "folder/secret.txt")
     else:
         swap()
-    try:
         text, _truncated, _error = _worktree_file_text(str(repo), "folder/secret.txt")
-    finally:
-        sys.settrace(None)
-    assert swapped
+    assert swapped.is_set()
     assert text in (None, "inside"), "the diff read through a symlinked parent"
-
-
-def _line_of_open() -> int:
-    """The line of ``_worktree_file_text`` that opens the file it has just checked."""
-    lines, start = inspect.getsourcelines(_worktree_file_text)
-    return start + next(i for i, line in enumerate(lines) if "open(full" in line)
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs")
@@ -192,43 +240,47 @@ def test_a_file_swapped_for_a_fifo_under_the_diff_does_not_block_it(tmp_path: Pa
     wait for a writer that never comes, with the executor thread that
     serves the diff.  The file is opened without blocking and checked
     by descriptor now, so such a path reads as missing (as a FIFO found
-    by the check does).  A trace hook on the worker thread performs the
-    swap at the open itself.
+    by the check does).  A hook at the call of that open (on the worker
+    thread) performs the swap.
     """
     repo, _second = _repo(tmp_path)
     target = repo / "a.txt"
-    open_line = _line_of_open()
-    swapped = threading.Event()
     result: list[Any] = []
 
-    def swap_before_open(frame: FrameType, event: str, arg: Any) -> Any:
-        if frame.f_code is not _worktree_file_text.__code__:
-            return None
-        if event == "line" and frame.f_lineno == open_line and not swapped.is_set():
-            target.unlink()
-            os.mkfifo(target)
-            swapped.set()
-        return swap_before_open
+    def swap() -> None:
+        target.unlink()
+        os.mkfifo(target)
 
     def diff_side() -> None:
-        sys.settrace(swap_before_open)
-        try:
-            result.append(_worktree_file_text(str(repo), "a.txt"))
-        finally:
-            sys.settrace(None)
+        result.append(_worktree_file_text(str(repo), "a.txt"))
 
     worker = threading.Thread(target=diff_side, daemon=True)
-    worker.start()
-    try:
-        assert swapped.wait(10), "the open was never reached"
-        worker.join(5)
-        assert not worker.is_alive(), "the diff blocked on the FIFO"
-    finally:
-        if worker.is_alive():
-            # Free the blocked reader so the thread does not outlive the test.
-            os.close(os.open(target, os.O_WRONLY))
-            worker.join(10)
+    with _before_open("a.txt", swap) as hook:
+        worker.start()
+        try:
+            assert hook.ran.wait(10), "the open was never reached"
+            worker.join(5)
+            assert not worker.is_alive(), "the diff blocked on the FIFO"
+        finally:
+            _unblock_fifo_reader(target, worker)
     assert result == [(None, False, "")]
+
+
+def _unblock_fifo_reader(fifo: Path, reader: threading.Thread) -> None:
+    """Free *reader* if it waits in a blocking open of *fifo*, and join it (bounded).
+
+    A writer opened without blocking: one fails with ``ENXIO`` while no
+    reader waits (the thread may finish meanwhile), where a blocking one
+    would wait for a reader for good.
+    """
+    deadline = time.monotonic() + 10
+    while reader.is_alive() and time.monotonic() < deadline:
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        reader.join(0.05)
+    assert not reader.is_alive(), "the diff's thread outlived the test"
 
 
 def _commit_all(repo: Path, message: str) -> str:
@@ -278,25 +330,13 @@ def test_a_folder_is_a_missing_side_of_a_file_diff(tmp_path: Path) -> None:
 def _run_as_worktrees_are_listed(when: str, action: Any, provider: Any, repo: Path) -> Any:
     """Return ``provider(repo)``, running *action* once as it enters or leaves ``git_worktrees``.
 
-    *when* is the trace event of that frame: ``"call"`` (before the
-    worktrees are listed) or ``"return"`` (after).
+    *when* is ``"call"`` (before the worktrees are listed) or
+    ``"return"`` (after).
     """
-    ran: list[bool] = []
-
-    def trace(frame: FrameType, event: str, arg: Any) -> Any:
-        if frame.f_code is not git_worktrees.__code__:
-            return None
-        if event == when and not ran:
-            ran.append(True)
-            action()
-        return trace
-
-    sys.settrace(trace)
-    try:
+    event = _EVENTS.PY_START if when == "call" else _EVENTS.PY_RETURN
+    with _Once(git_worktrees.__code__, event, action) as hook:
         reply = provider(str(repo))
-    finally:
-        sys.settrace(None)
-    assert ran, "the provider never listed the worktrees"
+    assert hook.ran.is_set(), "the provider never listed the worktrees"
     return reply
 
 

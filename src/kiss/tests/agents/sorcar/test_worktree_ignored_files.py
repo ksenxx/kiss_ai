@@ -30,6 +30,7 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
 from kiss.agents.sorcar.relentless_agent import resolve_work_dir
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 _IGNORED_REL = "data/out.csv"
 
@@ -60,16 +61,7 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def _make_repo(path: Path) -> Path:
     """Create a git repo with a seed commit and a committed .gitignore."""
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-q").check_returncode()
-    _git(path, "config", "user.email", "test@test.com").check_returncode()
-    _git(path, "config", "user.name", "Test").check_returncode()
-    _git(path, "config", "commit.gpgsign", "false").check_returncode()
-    (path / "README.md").write_text("# Test\n")
-    (path / ".gitignore").write_text("data/\n.env\n")
-    _git(path, "add", ".").check_returncode()
-    _git(path, "commit", "-q", "-m", "initial").check_returncode()
-    return path
+    return make_repo(path, {"README.md": "# Test\n", ".gitignore": "data/\n.env\n"})
 
 
 def _add_ignored_nested_repo(wt_dir: Path) -> None:
@@ -124,8 +116,10 @@ class TestIgnoredFilesAgent:
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-wt-ignored-")
-        self.db_saved = _redirect_db(self.tmpdir)
+        # The repo first: a setup that fails gets no teardown, so the history
+        # database is not redirected before it.
         self.repo = _make_repo(Path(self.tmpdir) / "repo")
+        self.db_saved = _redirect_db(self.tmpdir)
         self._original_run: Any = None
 
     def teardown_method(self) -> None:

@@ -33,6 +33,7 @@ child processes.  No mocks, patches or doubles, and no paid LLM calls.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import multiprocessing
 import os
@@ -44,30 +45,46 @@ import threading
 import time
 import unittest
 import uuid
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar.db_files import events_schema
 from kiss.tests.conftest import posix_only
-from kiss.tests.persistence_helpers import close_db, queued_events
+from kiss.tests.persistence_helpers import (
+    close_db,
+    event_count,
+    queued_events,
+    redirect_db,
+    restore_db,
+    task_result,
+)
 
 _RACE_DELAY_ENV = "KISS_RACE_DELAY"
 
 
-def _redirect(tmpdir: Path) -> tuple:
-    """Point the persistence module at a private KISS home."""
-    saved = (th._DB_PATH, th._KISS_DIR, th._owner_state)
-    kiss_dir = tmpdir / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    th._owner_state = None
-    return saved
+def _set_env(name: str, value: str | None) -> None:
+    """Set the environment variable *name* to *value*, or unset it for ``None``."""
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
 
 
-def _restore(saved: tuple) -> None:
-    """Undo :func:`_redirect`."""
-    close_db()
-    (th._DB_PATH, th._KISS_DIR, th._owner_state) = saved
+def _reap(proc: BaseProcess) -> None:
+    """Kill *proc* if it still runs and wait at most 30 s for it to go."""
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=30)
+
+
+class _SleepCalls(list):
+    """``sys.setprofile`` hook that records every ``time.sleep`` call."""
+
+    def __call__(self, frame: object, event: str, arg: object) -> None:
+        """Record *arg* when it is ``time.sleep`` being called."""
+        if event == "c_call" and arg is time.sleep:
+            self.append(arg)
 
 
 def _live_task_worker(kiss_dir: str, out_queue) -> None:
@@ -109,7 +126,7 @@ def _steer_input_worker(kiss_dir: str, text: str, barrier) -> None:
     child_th._KISS_DIR = Path(kiss_dir)
     child_th._DB_PATH = child_th._KISS_DIR / "history.db"
     child_th._owner_state = None
-    barrier.wait()
+    barrier.wait(timeout=60)
     child_th._record_steer_input(text)
 
 
@@ -118,25 +135,13 @@ class _PersistenceTestCase(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss_e_db_"))
-        self.saved = _redirect(self.tmp)
-        close_db()
-
-    def tearDown(self) -> None:
-        _restore(self.saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(restore_db, redirect_db(self.kiss_dir))
 
     @property
     def kiss_dir(self) -> Path:
         """The private KISS home for this test."""
         return self.tmp / ".kiss"
-
-    def _result_of(self, task_id: str) -> str:
-        """Return the ``result`` column of *task_id*."""
-        row = th._get_db().execute(
-            "SELECT result FROM task_history WHERE id = ?", (task_id,),
-        ).fetchone()
-        assert row is not None
-        return str(row["result"])
 
 
 class OrphanSweepLivenessTest(_PersistenceTestCase):
@@ -144,34 +149,29 @@ class OrphanSweepLivenessTest(_PersistenceTestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        self.ctx = multiprocessing.get_context("spawn")
-        self.queue = self.ctx.Queue()
-        self.proc = self.ctx.Process(
+        ctx = multiprocessing.get_context("spawn")
+        self.queue = ctx.Queue()
+        self.addCleanup(self.queue.cancel_join_thread)
+        self.addCleanup(self.queue.close)
+        self.proc = ctx.Process(
             target=_live_task_worker,
             args=(str(self.kiss_dir), self.queue),
         )
         self.proc.start()
+        self.addCleanup(_reap, self.proc)
         self.task_id = self.queue.get(timeout=120)
-
-    def tearDown(self) -> None:
-        if self.proc.is_alive():
-            self.proc.kill()
-        self.proc.join(timeout=30)
-        self.queue.close()
-        self.queue.cancel_join_thread()
-        super().tearDown()
 
     def test_live_task_of_another_process_is_not_mislabelled(self) -> None:
         """The sweep must leave a still-running foreign task alone."""
         rewritten = th._recover_orphaned_tasks(set(), created_before=time.time())
 
         self.assertEqual(rewritten, 0)
-        self.assertEqual(self._result_of(self.task_id), "Agent Failed Abruptly")
+        self.assertEqual(task_result(self.task_id), "Agent Failed Abruptly")
 
     def test_the_sentinel_survives_for_a_later_genuine_kill(self) -> None:
         """After a real kill the same row IS recovered — not sticky."""
         th._recover_orphaned_tasks(set(), created_before=time.time())
-        self.assertEqual(self._result_of(self.task_id), "Agent Failed Abruptly")
+        self.assertEqual(task_result(self.task_id), "Agent Failed Abruptly")
 
         self.proc.kill()
         self.proc.join(timeout=30)
@@ -179,7 +179,7 @@ class OrphanSweepLivenessTest(_PersistenceTestCase):
         rewritten = th._recover_orphaned_tasks(set(), created_before=time.time())
         self.assertEqual(rewritten, 1)
         self.assertEqual(
-            self._result_of(self.task_id),
+            task_result(self.task_id),
             "Task terminated unexpectedly (process killed)",
         )
 
@@ -220,7 +220,7 @@ class OrphanSweepLivenessTest(_PersistenceTestCase):
         self.proc.join(timeout=30)
         self.assertEqual(th._recover_orphaned_tasks(set(), created_before=time.time()), 1)
         self.assertEqual(
-            self._result_of(self.task_id), "Task terminated unexpectedly (process killed)",
+            task_result(self.task_id), "Task terminated unexpectedly (process killed)",
         )
 
     def test_owner_marker_is_removed_once_the_owner_dies(self) -> None:
@@ -241,7 +241,7 @@ class OrphanSweepLivenessTest(_PersistenceTestCase):
         """A row this process created is alive by definition."""
         mine, _chat = th._add_task("local live task")
         th._recover_orphaned_tasks(set(), created_before=time.time() + 1)
-        self.assertEqual(self._result_of(mine), "Agent Failed Abruptly")
+        self.assertEqual(task_result(mine), "Agent Failed Abruptly")
 
     def test_legacy_rows_without_an_owner_are_still_recovered(self) -> None:
         """Rows predating owner tracking keep the old behaviour."""
@@ -256,10 +256,10 @@ class OrphanSweepLivenessTest(_PersistenceTestCase):
         th._recover_orphaned_tasks(set(), created_before=time.time())
 
         self.assertEqual(
-            self._result_of(legacy),
+            task_result(legacy),
             "Task terminated unexpectedly (process killed)",
         )
-        self.assertEqual(self._result_of(self.task_id), "Agent Failed Abruptly")
+        self.assertEqual(task_result(self.task_id), "Agent Failed Abruptly")
 
 
 class SteerInputCapTest(_PersistenceTestCase):
@@ -285,28 +285,23 @@ class SteerInputCapTest(_PersistenceTestCase):
         """Concurrent inserts at the cap boundary stay within the cap."""
         self._seed(th._MAX_STEER_INPUTS - 1)
         close_db()
-        saved_delay = os.environ.get(_RACE_DELAY_ENV)
+        self.addCleanup(_set_env, _RACE_DELAY_ENV, os.environ.get(_RACE_DELAY_ENV))
         os.environ[_RACE_DELAY_ENV] = "0.05"
-        try:
-            ctx = multiprocessing.get_context("spawn")
-            barrier = ctx.Barrier(2)
-            procs = [
-                ctx.Process(
-                    target=_steer_input_worker,
-                    args=(str(self.kiss_dir), f"racer-{i}", barrier),
-                )
-                for i in range(2)
-            ]
-            for p in procs:
-                p.start()
-            for p in procs:
-                p.join(timeout=120)
-                self.assertEqual(p.exitcode, 0)
-        finally:
-            if saved_delay is None:
-                os.environ.pop(_RACE_DELAY_ENV, None)
-            else:
-                os.environ[_RACE_DELAY_ENV] = saved_delay
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(2)
+        procs = [
+            ctx.Process(
+                target=_steer_input_worker,
+                args=(str(self.kiss_dir), f"racer-{i}", barrier),
+            )
+            for i in range(2)
+        ]
+        for p in procs:
+            p.start()
+            self.addCleanup(_reap, p)
+        for p in procs:
+            p.join(timeout=120)
+        self.assertEqual([p.exitcode for p in procs], [0, 0])
 
         texts = self._texts()
         self.assertLessEqual(len(texts), th._MAX_STEER_INPUTS)
@@ -333,21 +328,15 @@ class FailedEventReplayTest(_PersistenceTestCase):
 
     def _block_event_writes(self) -> None:
         """Make every INSERT into ``events`` fail at the schema level."""
-        th._get_db().execute(
-            "CREATE TRIGGER reject_events BEFORE INSERT ON events "
+        db = th._get_db()
+        db.execute(  # a trigger lives in the file of its table
+            f"CREATE TRIGGER {events_schema(db)}.reject_events BEFORE INSERT ON events "
             "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
         )
 
     def _unblock_event_writes(self) -> None:
         """Allow event inserts again."""
         th._get_db().execute("DROP TRIGGER reject_events")
-
-    def _event_count(self, task_id: str) -> int:
-        """Return the number of persisted events for *task_id*."""
-        row = th._get_db().execute(
-            "SELECT COUNT(*) AS n FROM events WHERE task_id = ?", (task_id,),
-        ).fetchone()
-        return int(row["n"])
 
     def _journal_line_count(self) -> int:
         """Total pending journal rows: live sidecar plus claimed snapshots.
@@ -376,13 +365,13 @@ class FailedEventReplayTest(_PersistenceTestCase):
         path = th._failed_events_path(th._current_db_path())
         self.assertTrue(th._journal_has_pending_rows(path))
         self.assertEqual(self._journal_line_count(), 10)
-        self.assertEqual(self._event_count(task_id), 0)
+        self.assertEqual(event_count(task_id), 0)
 
         self._unblock_event_writes()
         th._flush_chat_events(task_id)
 
         self.assertTrue(th._task_has_transcript_events(task_id))
-        self.assertEqual(self._event_count(task_id), 10)
+        self.assertEqual(event_count(task_id), 10)
         self.assertEqual(self._journal_line_count(), 0)
 
     def test_journal_stays_when_the_database_is_still_unwritable(self) -> None:
@@ -401,7 +390,7 @@ class FailedEventReplayTest(_PersistenceTestCase):
         self._unblock_event_writes()
 
         th._replay_failed_events()
-        self.assertEqual(self._event_count(task_id), 1)
+        self.assertEqual(event_count(task_id), 1)
         self.assertEqual(self._journal_line_count(), 0)
 
     def test_journal_is_written_next_to_its_origin_database(self) -> None:
@@ -438,7 +427,7 @@ class FailedEventReplayTest(_PersistenceTestCase):
 
         th._flush_chat_events()
 
-        self.assertEqual(self._event_count(task_id), 1)
+        self.assertEqual(event_count(task_id), 1)
         self.assertFalse(sidecar.exists())
 
         # The event writer replays the journal ahead of its own batch.
@@ -446,7 +435,7 @@ class FailedEventReplayTest(_PersistenceTestCase):
         th._queue_chat_event({"type": "text"}, task_id)
         th._flush_chat_events(task_id)
 
-        self.assertEqual(self._event_count(task_id), 2)
+        self.assertEqual(event_count(task_id), 2)
         self.assertFalse(sidecar.exists())
 
     @posix_only("renaming a SQLite file another connection holds open")
@@ -487,28 +476,30 @@ class SchemaDefaultsTest(_PersistenceTestCase):
         extra = self._extra_of(th._load_history()[0])
         self.assertTrue(extra["is_parallel"])
 
-    def test_migration_keeps_unrecorded_toggles_enabled(self) -> None:
-        """A legacy row that never recorded the toggles is not inverted."""
+    def _write_legacy_row(self, task: str, extra: dict) -> None:
+        """Replace the database by one of the integer-id schema holding one row."""
         close_db()
         db_path = self.kiss_dir / "history.db"
-        conn = sqlite3.connect(str(db_path), isolation_level=None)
-        conn.executescript("""
-            CREATE TABLE task_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp REAL NOT NULL,
-                task TEXT NOT NULL,
-                has_events INTEGER DEFAULT 0,
-                result TEXT DEFAULT '',
-                chat_id CHAR(32) DEFAULT '',
-                extra TEXT DEFAULT ''
-            );
-        """)
-        conn.execute(
-            "INSERT INTO task_history (timestamp, task, extra) "
-            "VALUES (?, ?, ?)",
-            (time.time(), "legacy task", json.dumps({"model": "m"})),
-        )
-        conn.close()
+        with contextlib.closing(sqlite3.connect(str(db_path), isolation_level=None)) as conn:
+            conn.executescript("""
+                CREATE TABLE task_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp REAL NOT NULL,
+                    task TEXT NOT NULL,
+                    has_events INTEGER DEFAULT 0,
+                    result TEXT DEFAULT '',
+                    chat_id CHAR(32) DEFAULT '',
+                    extra TEXT DEFAULT ''
+                );
+            """)
+            conn.execute(
+                "INSERT INTO task_history (timestamp, task, extra) VALUES (?, ?, ?)",
+                (time.time(), task, json.dumps(extra)),
+            )
+
+    def test_migration_keeps_unrecorded_toggles_enabled(self) -> None:
+        """A legacy row that never recorded the toggles is not inverted."""
+        self._write_legacy_row("legacy task", {"model": "m"})
 
         entries = th._load_history()
 
@@ -519,26 +510,7 @@ class SchemaDefaultsTest(_PersistenceTestCase):
 
     def test_migration_preserves_explicitly_disabled_toggles(self) -> None:
         """An explicit ``false`` is still migrated as disabled."""
-        close_db()
-        db_path = self.kiss_dir / "history.db"
-        conn = sqlite3.connect(str(db_path), isolation_level=None)
-        conn.executescript("""
-            CREATE TABLE task_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp REAL NOT NULL,
-                task TEXT NOT NULL,
-                has_events INTEGER DEFAULT 0,
-                result TEXT DEFAULT '',
-                chat_id CHAR(32) DEFAULT '',
-                extra TEXT DEFAULT ''
-            );
-        """)
-        conn.execute(
-            "INSERT INTO task_history (timestamp, task, extra) "
-            "VALUES (?, ?, ?)",
-            (time.time(), "explicit off", json.dumps({"is_parallel": False})),
-        )
-        conn.close()
+        self._write_legacy_row("explicit off", {"is_parallel": False})
 
         extra = self._extra_of(th._load_history()[0])
 
@@ -561,7 +533,7 @@ class SaveTaskResultTest(_PersistenceTestCase):
         task_id, _chat = th._add_task("leave me")
         for no_row in (None, "", "not-an-id", uuid.uuid4().hex):
             th._save_task_result("lost", task_id=no_row, success=True)
-        self.assertEqual(self._result_of(task_id), "Agent Failed Abruptly")
+        self.assertEqual(task_result(task_id), "Agent Failed Abruptly")
         self.assertIsNone(self._success_of(task_id))
         self.assertFalse(os.path.exists(th._final_results_path(str(th._DB_PATH))))
 
@@ -569,10 +541,10 @@ class SaveTaskResultTest(_PersistenceTestCase):
         """A save without a verdict keeps the stored one, and every other column."""
         task_id, _chat = th._add_task("save me", chat_id="c" * 32, extra={"model": "m"})
         th._save_task_result("Task completed", task_id=task_id)
-        self.assertEqual(self._result_of(task_id), "Task completed")
+        self.assertEqual(task_result(task_id), "Task completed")
         self.assertIsNone(self._success_of(task_id))
         th._save_task_result("Could not do it", task_id=task_id, success=False)
-        self.assertEqual(self._result_of(task_id), "Could not do it")
+        self.assertEqual(task_result(task_id), "Could not do it")
         self.assertEqual(self._success_of(task_id), 0)
         before = self._row_of(task_id)
         th._save_task_result("Said again", task_id=task_id)
@@ -598,46 +570,46 @@ class ThreadConnectionCacheTest(_PersistenceTestCase):
 
     def test_workers_keep_one_connection_each(self) -> None:
         """No worker is forced to reopen when another thread closes."""
-        ready = threading.Barrier(5)
-        stop = threading.Event()
-        seen: dict[int, list[sqlite3.Connection]] = {}
-        lock = threading.Lock()
+        opened = threading.Barrier(5, timeout=30)
+        closed = threading.Event()
+        kept: dict[int, bool] = {}
 
         def worker(index: int) -> None:
-            conns: list[sqlite3.Connection] = [th._get_db()]
-            with lock:
-                seen[index] = conns
-            ready.wait(timeout=30)
-            while not stop.is_set():
-                conn = th._get_db()
-                if conn is not conns[-1]:
-                    conns.append(conn)
-                time.sleep(0.001)
-            th._close_thread_db()
+            try:
+                first = th._get_db()
+                opened.wait()
+                if closed.wait(timeout=30):
+                    kept[index] = th._get_db() is first
+            finally:
+                th._close_thread_db()
 
         workers = [
-            threading.Thread(target=worker, args=(i,), name=f"w{i}")
+            threading.Thread(target=worker, args=(i,), name=f"w{i}", daemon=True)
             for i in range(4)
         ]
-        for w in workers:
-            w.start()
+        started: list[threading.Thread] = []
+        try:
+            for w in workers:
+                w.start()
+                started.append(w)
+            # Connect LAST so this thread's handle is the process's newest
+            # one — that is the case ``_close_thread_db`` used to propagate
+            # to every other thread.
+            opened.wait()
+            th._get_db()
+            th._close_thread_db()
+        except BaseException:
+            # Only a failed startup or rendezvous breaks the barrier: once it
+            # released, woken workers may still be leaving ``wait``.
+            opened.abort()
+            raise
+        finally:
+            closed.set()
+            for w in started:
+                w.join(timeout=30)
 
-        # Connect LAST so this thread's handle is the process's newest
-        # one — that is the case ``_close_thread_db`` used to propagate
-        # to every other thread.
-        ready.wait(timeout=30)
-        th._get_db()
-        th._close_thread_db()
-        time.sleep(0.3)
-        stop.set()
-        for w in workers:
-            w.join(timeout=30)
-
-        for index, conns in seen.items():
-            self.assertEqual(
-                len(conns), 1,
-                f"worker {index} reopened its connection {len(conns)} times",
-            )
+        self.assertEqual([w.is_alive() for w in started], [False] * 4)
+        self.assertEqual(kept, dict.fromkeys(range(4), True))
 
 
 class FlushScopeTest(_PersistenceTestCase):
@@ -656,23 +628,22 @@ class FlushScopeTest(_PersistenceTestCase):
                 holding.set()
                 release.wait(timeout=30)
 
-        holder = threading.Thread(target=hold_writer, name="db-write-holder")
-        holder.start()
-        self.assertTrue(holding.wait(timeout=10))
-        for i in range(100):
-            th._queue_chat_event(
-                {"type": "text", "content": f"chunk {i}"}, busy_id,
-            )
-        time.sleep(0.2)
-        self.assertGreater(queued_events(busy_id), 0)
-
-        started = time.monotonic()
-        th._flush_chat_events(idle_id)
-        elapsed = time.monotonic() - started
-
-        release.set()
-        holder.join(timeout=30)
-        self.assertLess(elapsed, 0.3)
+        holder = threading.Thread(target=hold_writer, name="db-write-holder", daemon=True)
+        try:
+            holder.start()
+            self.assertTrue(holding.wait(timeout=10))
+            for i in range(100):
+                th._queue_chat_event(
+                    {"type": "text", "content": f"chunk {i}"}, busy_id,
+                )
+            # A flush that waited for the backlog would return only once
+            # the holder gives up (30 s), with the backlog written.
+            th._flush_chat_events(idle_id)
+            self.assertGreater(queued_events(busy_id), 0)
+        finally:
+            release.set()
+            holder.join(timeout=30)
+        self.assertFalse(holder.is_alive())
 
         th._flush_chat_events()
         self.assertEqual(queued_events(busy_id), 0)
@@ -691,10 +662,7 @@ class FlushScopeTest(_PersistenceTestCase):
         th._flush_chat_events(task_id)
 
         self.assertEqual(queued_events(task_id), 0)
-        row = th._get_db().execute(
-            "SELECT COUNT(*) AS n FROM events WHERE task_id = ?", (task_id,),
-        ).fetchone()
-        self.assertEqual(int(row["n"]), 1)
+        self.assertEqual(event_count(task_id), 1)
 
     def test_unscoped_flush_waits_for_everything(self) -> None:
         """The default flush still guarantees a full drain."""
@@ -703,35 +671,25 @@ class FlushScopeTest(_PersistenceTestCase):
             th._queue_chat_event({"type": "text", "content": str(i)}, task_id)
         th._flush_chat_events()
         self.assertEqual(th._pending_count(), 0)
-        row = th._get_db().execute(
-            "SELECT COUNT(*) AS n FROM events WHERE task_id = ?", (task_id,),
-        ).fetchone()
-        self.assertEqual(int(row["n"]), 500)
+        self.assertEqual(event_count(task_id), 500)
 
 
 class ModuleInternalsTest(_PersistenceTestCase):
     """Edge paths of the task-ownership and transaction helpers."""
 
-    def test_race_delay_is_a_no_op_without_the_variable(self) -> None:
-        """The test hook costs nothing in production."""
-        os.environ.pop(_RACE_DELAY_ENV, None)
-        started = time.monotonic()
-        th._race_delay()
-        self.assertLess(time.monotonic() - started, 0.01)
-
-    def test_race_delay_ignores_a_malformed_value(self) -> None:
-        """A bad value must not raise into a database write."""
-        saved = os.environ.get(_RACE_DELAY_ENV)
-        os.environ[_RACE_DELAY_ENV] = "soon"
-        try:
-            started = time.monotonic()
-            th._race_delay()
-            self.assertLess(time.monotonic() - started, 0.01)
-        finally:
-            if saved is None:
-                os.environ.pop(_RACE_DELAY_ENV, None)
-            else:
-                os.environ[_RACE_DELAY_ENV] = saved
+    def test_race_delay_sleeps_only_for_a_valid_value(self) -> None:
+        """The test hook costs nothing in production, and a bad value never raises."""
+        self.addCleanup(_set_env, _RACE_DELAY_ENV, os.environ.get(_RACE_DELAY_ENV))
+        for value, sleeps in ((None, 0), ("", 0), ("soon", 0), ("0.001", 1)):
+            _set_env(_RACE_DELAY_ENV, value)
+            calls = _SleepCalls()
+            previous = sys.getprofile()
+            sys.setprofile(calls)
+            try:
+                th._race_delay()
+            finally:
+                sys.setprofile(previous)
+            self.assertEqual(len(calls), sleeps, value)
 
     def test_immediate_txn_rolls_back_on_error(self) -> None:
         """A failure inside the block undoes every statement in it."""
@@ -806,10 +764,9 @@ class ModuleInternalsTest(_PersistenceTestCase):
             args=(str(self.kiss_dir), out_queue),
         )
         proc.start()
-        try:
-            token = out_queue.get(timeout=60)
-        finally:
-            proc.join(timeout=60)
+        self.addCleanup(_reap, proc)
+        token = out_queue.get(timeout=60)
+        proc.join(timeout=60)
         self.assertEqual(proc.exitcode, 0)
         self.assertTrue(token, "the child never published a marker")
 
@@ -821,20 +778,20 @@ class ModuleInternalsTest(_PersistenceTestCase):
         )
         self.assertFalse(th._owner_is_alive(token))
 
-    @posix_only("chmod 500 directory write denial")
     def test_owner_token_is_empty_when_the_marker_cannot_be_written(
         self,
     ) -> None:
-        """An unwritable home degrades gracefully instead of raising."""
+        """An unwritable home degrades gracefully instead of raising.
+
+        A regular file where the marker directory goes fails its
+        ``mkdir`` for every user, root included.
+        """
         locked = self.tmp / "locked"
         locked.mkdir()
+        (locked / th._OWNER_DIR_NAME).write_text("")
         th._KISS_DIR = locked
         th._owner_state = None
-        locked.chmod(0o500)
-        try:
-            self.assertEqual(th._process_owner_token(), "")
-        finally:
-            locked.chmod(0o700)
+        self.assertEqual(th._process_owner_token(), "")
 
     def test_owner_is_alive_is_false_for_a_missing_marker(self) -> None:
         """An unknown token belongs to a process that is long gone."""
@@ -883,7 +840,7 @@ class ModuleInternalsTest(_PersistenceTestCase):
         )
         self.assertEqual(th._recover_orphaned_tasks(set()), 1)
         self.assertEqual(
-            self._result_of(task_id),
+            task_result(task_id),
             "Task terminated unexpectedly (process killed)",
         )
 

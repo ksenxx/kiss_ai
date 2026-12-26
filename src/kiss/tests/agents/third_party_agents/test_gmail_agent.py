@@ -41,14 +41,12 @@ from kiss.tests.agents.third_party_agents.google_test_utils import (
     read_json,
     sign_in,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
+from kiss.tests.agents.third_party_agents.muse_test_utils import finish_tool, tools_by_name
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
     recording_server,
 )
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 class TestBodyExtraction:
@@ -528,7 +526,7 @@ class TestGmailAgent:
         agent = GmailAgent()
         tools = tools_by_name(agent)
         approve(google, json.loads(tools["authenticate_gmail"]()))
-        assert json.loads(tools["finish_gmail_auth"]())["ok"] is True
+        assert finish_tool(tools["finish_gmail_auth"])["ok"] is True
         assert agent._is_authenticated() is True
         assert agent._backend.connection_info == "Authenticated as me@example.com"
         assert json.loads(agent._backend.get_profile())["email"] == "me@example.com"

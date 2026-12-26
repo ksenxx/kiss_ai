@@ -42,7 +42,6 @@ from unittest import IsolatedAsyncioTestCase
 from kiss.agents.sorcar import machines as mach
 from kiss.server.remote_tabs import RemoteTab, RemoteTabs
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.server.remote_tabs_probe import machine_of
 
@@ -52,7 +51,9 @@ class BindDoesNotBlockConnectionTest(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.hole = socket.socket()
+        self.addCleanup(self.hole.close)
         self.hole.bind(("127.0.0.1", 0))
         self.hole.listen(4)  # never accepted: the TLS handshake waits for good
         certfile = Path(self.tmpdir) / "cert.pem"
@@ -63,35 +64,32 @@ class BindDoesNotBlockConnectionTest(IsolatedAsyncioTestCase):
         )
         machine.cert_file().parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(certfile, machine.cert_file())
+        self.addCleanup(machine.cert_file().unlink, missing_ok=True)
         mach.save_machines([machine])
+        self.addCleanup(mach.save_machines, [])
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(certfile),
+            host="127.0.0.1", port=0, certfile=str(certfile),
             keyfile=str(keyfile), url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
         await self.server.start_async()
+        self.addAsyncCleanup(self.server.stop_async)
         self.reader, self.writer = await open_local_connection(self.server)
-
-    async def asyncTearDown(self) -> None:
-        self.writer.close()
-        await self.server.stop_async()
-        mach.save_machines([])
-        self.hole.close()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(self.writer.close)
 
     async def _send(self, cmd: dict[str, Any]) -> None:
         self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
         await self.writer.drain()
 
     async def _until(self, reply_type: str, tab_id: str = "") -> dict[str, Any]:
-        """The first *reply_type* message (of *tab_id* when given)."""
-        for _ in range(300):
-            line = await asyncio.wait_for(self.reader.readline(), timeout=30.0)
-            assert line, "local connection closed"
-            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if msg.get("type") == reply_type and (not tab_id or msg.get("tabId") == tab_id):
-                return msg
-        raise AssertionError(f"no {reply_type} reply")
+        """The first *reply_type* message (of *tab_id* when given), within 30 s in all."""
+        async with asyncio.timeout(30):
+            while True:
+                line = await self.reader.readline()
+                assert line, "local connection closed"
+                msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                if msg.get("type") == reply_type and (not tab_id or msg.get("tabId") == tab_id):
+                    return msg
 
     @staticmethod
     def _pending(api: Any, tab: str) -> bool:
@@ -167,10 +165,10 @@ class BindDoesNotBlockConnectionTest(IsolatedAsyncioTestCase):
         tab = "tab-hole-stop"
         await self._send({"type": "submit", "tabId": tab, "prompt": "Say hello", "machine": "hole"})
         await self._send({"type": "stop", "tabId": tab})
-        api = self.server._server_api
-        self.assertTrue(self._pending(api, tab))
         await self._send({"type": "ping"})
         await self._until("pong")
+        api = self.server._server_api
+        self.assertTrue(self._pending(api, tab))
         error = await self._until("error", tab)
         self.assertEqual(error["code"], "prompt_refused")
         await self._wait_route_done(api, tab)
@@ -238,13 +236,12 @@ class BindDoesNotBlockConnectionTest(IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.to_thread(reached.wait, 30), "the bind never got there")
         writer.write(json.dumps({"type": "closeTab", "tabId": tab}).encode("utf-8") + b"\n")
         await writer.drain()
-        msg: dict[str, Any] = {}
-        for _ in range(300):
-            line = await asyncio.wait_for(reader.readline(), timeout=30.0)
-            msg = json.loads(line.decode("utf-8"))
-            if msg.get("type") == "tabs_state":
-                break
-        self.assertEqual(msg.get("type"), "tabs_state", "no tabs_state within 300 frames")
+        async with asyncio.timeout(30):
+            msg: dict[str, Any] = {}
+            while msg.get("type") != "tabs_state":
+                line = await reader.readline()
+                assert line, "the second connection closed"
+                msg = json.loads(line.decode("utf-8"))
         self.assertNotIn(tab, [t["tabId"] for t in msg["tabs"]])
         self.assertLess(
             time.monotonic() - started, mach.REQUEST_TIMEOUT / 2,
@@ -260,16 +257,15 @@ class BindDoesNotBlockConnectionTest(IsolatedAsyncioTestCase):
         # stood-down bind sent nothing for the closed tab.
         await self._send({"type": "ping"})
         for_tab: list[dict[str, Any]] = []
-        for _ in range(300):
-            line = await asyncio.wait_for(self.reader.readline(), timeout=30.0)
-            assert line, "local connection closed"
-            frame: dict[str, Any] = json.loads(line.decode("utf-8"))
-            if frame.get("type") == "pong":
-                break
-            if frame.get("tabId") == tab:
-                for_tab.append(frame)
-        else:
-            raise AssertionError("no pong within 300 frames")
+        async with asyncio.timeout(30):
+            while True:
+                line = await self.reader.readline()
+                assert line, "local connection closed"
+                frame: dict[str, Any] = json.loads(line.decode("utf-8"))
+                if frame.get("type") == "pong":
+                    break
+                if frame.get("tabId") == tab:
+                    for_tab.append(frame)
         self.assertEqual(for_tab, [], "the stood-down bind still answered on the closed tab")
         # Nothing is kept for the tab once no bind connects for it.
         kept = api.remote_tabs

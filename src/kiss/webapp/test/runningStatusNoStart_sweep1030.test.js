@@ -21,6 +21,7 @@ const {
   fakeIntervals,
   tabRecord,
 } = require('./simplify2_harness');
+const {freezeClock} = require('./history_helpers');
 const {makeRunner} = require('./ui_antipattern_harness');
 
 const {test, report} = makeRunner();
@@ -98,6 +99,9 @@ async function main() {
       const {win, clock} = makePage();
       const home = win._testApi.getActiveTabId();
       const now = Date.now();
+      // The interval clock only runs callbacks; the timer reads the page
+      // clock, so freeze it to make the label independent of host time.
+      freezeClock(win, now);
       const start = now - 300000;
       send(win, {type: 'status', running: true, tabId: home, startTs: start});
       send(win, {
@@ -122,7 +126,7 @@ async function main() {
       if (!visible) win._testApi.switchToTab(home);
       clock.tick(1000);
       const status = win.document.getElementById('status-text').textContent;
-      assert.ok(/^Running 1m/.test(status), status);
+      assert.strictEqual(status, 'Running 1m 40s');
       win.close();
     });
   }

@@ -14,12 +14,14 @@ transports — the subprocess supervision those two share:
 
 import ast
 import base64
+import codecs
 import contextlib
 import dataclasses
 import functools
 import hashlib
 import importlib
 import inspect
+import io
 import json
 import logging
 import math
@@ -40,9 +42,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from pathlib import Path
-from typing import Any, Union, get_args, get_origin
+from typing import IO, Any, Union, get_args, get_origin
 
-from kiss.core import model_access, stop_signal
+from kiss.core import model_access, singularity, stop_signal, user_context
 from kiss.core.context_compaction import ARGUMENT_STUB_PREFIX
 from kiss.core.kiss_error import KISSError
 from kiss.core.locked import locked_call
@@ -60,13 +62,16 @@ from kiss.core.models.stream_abort import (
 )
 from kiss.core.processes import (
     _REAP_GRACE_SECONDS,
+    IS_WINDOWS,
     SIGKILL,
+    _pipe_readable,
     child_environ,
     exit_status_unreaped,
     exited_unreaped,
     kill_process_group,
     pid_handed_on,
     popen_process_group,
+    signal_unreaped_child,
 )
 from kiss.core.tool_interrupt import call_without_injection, wait_interruptible
 from kiss.core.tool_schema import declared_schema, is_unlisted
@@ -165,7 +170,9 @@ def _responses_parts_to_chat_parts(parts: list[Any]) -> list[dict[str, Any]]:
     return out
 
 
-def responses_items_to_chat_messages(conversation: list[Any]) -> list[Any]:
+def responses_items_to_chat_messages(
+    conversation: list[Any], out: list[Any] | None = None
+) -> list[Any]:
     """Convert OpenAI Responses-API input items to Chat-Completions messages.
 
     :class:`~kiss.core.models.openai_compatible_model2.OpenAICompatibleModel2`
@@ -191,12 +198,19 @@ def responses_items_to_chat_messages(conversation: list[Any]) -> list[Any]:
 
     Args:
         conversation: The conversation, possibly containing Responses items.
+        out: The converted messages *conversation* continues, which are
+            extended in place (calls that open *conversation* join their
+            last assistant message); a new list when omitted.
 
     Returns:
         The conversation with all Responses-API items converted to
-        Chat-Completions format.
+        Chat-Completions format: *out*.
     """
-    out: list[Any] = []
+    if out is None:
+        out = []
+    # The assistant message made here to hold calls, once there is one: the
+    # next calls are appended to its own list while it is the last message.
+    holder: dict[str, Any] = {}
     for item in conversation:
         if not isinstance(item, dict):
             out.append(item)
@@ -211,12 +225,13 @@ def responses_items_to_chat_messages(conversation: list[Any]) -> list[Any]:
                 args if isinstance(args, str) else json.dumps(args or {}),
             )
             prev = out[-1] if out else None
-            if isinstance(prev, dict) and prev.get("role") == "assistant":
-                merged = dict(prev)
-                merged["tool_calls"] = list(prev.get("tool_calls") or []) + [tc]
-                out[-1] = merged
+            if prev is holder:
+                holder["tool_calls"].append(tc)
+            elif isinstance(prev, dict) and prev.get("role") == "assistant":
+                holder = out[-1] = {**prev, "tool_calls": [*(prev.get("tool_calls") or []), tc]}
             else:
-                out.append({"role": "assistant", "content": "", "tool_calls": [tc]})
+                holder = {"role": "assistant", "content": "", "tool_calls": [tc]}
+                out.append(holder)
             continue
         if itype == "function_call_output":
             output = item.get("output", "")
@@ -741,7 +756,7 @@ def _record_transcription_fee(transcript: Any) -> None:
     logger.warning(
         "The transcription reply reports no usable audio duration (usage.seconds=%r, "
         "duration=%r): its Whisper fee is not billed",
-        *reported,
+        *map(user_context.log_value, reported),
     )
 
 
@@ -778,8 +793,10 @@ def transcribe_audio(
         api_key: OpenAI API key.  Falls back to the ``OPENAI_API_KEY``
             environment variable when *None*.
         cancel: An event of the caller's: once it is set no request is
-            sent, and the one under way is cut (the prompt-cache
-            keep-alive's, whose tool call ended; the task goes on).
+            sent, and the one under way is cut unless its reply came
+            first (see Raises) (the prompt-cache keep-alive's, whose
+            tool call ended; the task goes on, and the ping is not
+            sent: ``ping_cancelled``).
 
     Returns:
         The transcribed text.
@@ -788,9 +805,17 @@ def transcribe_audio(
         ValueError: If no API key is available.
         RuntimeError: If the transcription API call fails, or *cancel*
             was set before or during it.
-        KeyboardInterrupt: The user pressed Stop during the call.
+        KeyboardInterrupt: The user pressed Stop before the request, which
+            is then not sent, or during it.  A reply that arrives before
+            the watchdog cuts the request (it looks every 100 ms) is
+            taken, under a Stop and a set *cancel* alike: its fee is
+            recorded and its text returned, for the caller to remember
+            (``anthropic_model._transcript``; raising would make the
+            next request pay for the clip again), which raises the Stop
+            once the text is remembered (a ping is dropped:
+            ``ping_cancelled``).
     """
-    import httpx
+    import httpx2
 
     openai = import_provider_module("openai")
     # ``client.audio`` imports this lazily; done here, under the lock.
@@ -805,7 +830,7 @@ def transcribe_audio(
     # for the machine's key: a guest's own key is sent to OpenAI's own host alone.
     base_url = None if model_access.machine_credentials_usable("openai") else OPENAI_HOST_URL
     client = openai.OpenAI(
-        api_key=key, base_url=base_url, timeout=httpx.Timeout(120.0, connect=10.0), max_retries=2,
+        api_key=key, base_url=base_url, timeout=httpx2.Timeout(120.0, connect=10.0), max_retries=2,
     )
     # Abortable pool: a Stop also reaches a request still setting up its
     # connection.  The private client is closed with the call.
@@ -821,8 +846,10 @@ def transcribe_audio(
             ),
         ):
             # Read with the watchdog armed: it first looks 100 ms from now, after a
-            # fast request has been answered and paid, so a *cancel* set by then
-            # (before the call, during the setup above) is found here.
+            # fast request has been answered and paid, so a Stop or a *cancel* set
+            # by then (before the call, during the setup above) is found here.
+            if stop_signal.stop_requested():
+                raise stop_error()
             if cancel is not None and cancel.is_set():
                 raise RuntimeError("cancelled before it was sent")
             transcript = client.audio.transcriptions.create(
@@ -1150,13 +1177,22 @@ def flatten_content_to_text(content: Any) -> str:
 
 
 _TEXT_CALL_ID = re.compile(r"call_[0-9a-f]{8}([0-9a-f]{12})")
-"""An id :func:`text_call_id` makes; the group is the digest of the call."""
+"""An id :func:`_new_call_id` makes; the group is the digest of the call."""
 
 
-def _call_digest(name: str, arguments: Any) -> str:
-    """Return the digest of a call as a turn's text holds it: of its name and arguments."""
-    written = json.dumps([name, arguments], sort_keys=True)
+def _written_call(name: str, arguments: Any) -> str:
+    """Return a call as a turn's text holds it, its name and arguments, in canonical JSON."""
+    return json.dumps([name, arguments], sort_keys=True)
+
+
+def _call_digest(written: str) -> str:
+    """Return the digest of a call from its :func:`_written_call` text."""
     return hashlib.sha256(written.encode()).hexdigest()[:12]
+
+
+def _new_call_id(written: str) -> str:
+    """Return a new id for the call of a :func:`_written_call` text, ending in its digest."""
+    return f"call_{uuid.uuid4().hex[:8]}{_call_digest(written)}"
 
 
 def text_call_id(name: str, arguments: Any) -> str:
@@ -1174,7 +1210,7 @@ def text_call_id(name: str, arguments: Any) -> str:
     Returns:
         ``call_`` and twenty hex digits: eight random, twelve of the digest.
     """
-    return f"call_{uuid.uuid4().hex[:8]}{_call_digest(name, arguments)}"
+    return _new_call_id(_written_call(name, arguments))
 
 
 def _id_digest(call_id: Any) -> str | None:
@@ -1269,7 +1305,7 @@ def _replayed_call_digest(content: str, name: str) -> str | None:
         call = ast.parse("f(" + content[len(opener) : -len(closer)], mode="eval").body
         keywords = call.keywords if isinstance(call, ast.Call) else []
         arguments = {keyword.arg: ast.literal_eval(keyword.value) for keyword in keywords}
-        return _call_digest(name, arguments)
+        return _call_digest(_written_call(name, arguments))
     except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
         return None
 
@@ -1886,11 +1922,48 @@ class Model(ABC):
     #: at most.
     send_once = False
 
-    #: The name and the configuration the factory was asked for
-    #: (:func:`~kiss.core.models.model_info.model`), by which
-    #: :meth:`_reuse_client` asks again whether the caller may make this
-    #: model's calls.  ``None`` for an adapter built without the factory.
-    access: tuple[str, dict[str, Any] | None] | None = None
+    #: What :attr:`access` holds.
+    _access: tuple[str, dict[str, Any] | None] | None = None
+
+    #: What :attr:`built_for` holds.
+    _built_for: Any = None
+
+    @property
+    def access(self) -> tuple[str, dict[str, Any] | None] | None:
+        """The name and the configuration the factory was asked for.
+
+        ``None`` for an adapter built without the factory
+        (:func:`~kiss.core.models.model_info.model`).  The factory sets
+        it as soon as the model is built, as the caller it read the
+        model's key for; :attr:`built_for` is noted with it.
+        """
+        return self._access
+
+    @access.setter
+    def access(self, asked: tuple[str, dict[str, Any] | None]) -> None:
+        self._access = asked
+        private = singularity.module("multiuser.model_access")
+        if private is not None:
+            self._built_for = private.built_for(*asked, getattr(self, "api_key", None))
+
+    @property
+    def built_for(self) -> Any:
+        """Whom the factory built this model for, and whose credentials its requests carry.
+
+        A ``multiuser.model_access.BuiltFor`` on a machine with guests;
+        ``None`` on a machine of one user and for an adapter built
+        without the factory.  A model keeps the key it was built with,
+        and on a machine with guests that key may be the owner's, lent
+        to a guest.  So it is noted where the key is taken (when the
+        model is built; for an adapter that holds no key, again for
+        each client it readies, :meth:`_reuse_client`), and both
+        questions asked of the model later go by the note and not by
+        what the guest holds by then: whether its next request may
+        leave (:meth:`_require_access`), and whose account a provider
+        answered a failed one for
+        (:func:`kiss.core.user_context.model_error`).
+        """
+        return self._built_for
 
     @contextlib.contextmanager
     def native_tools_exposed(
@@ -1983,10 +2056,10 @@ class Model(ABC):
         the replaced one closed so its pool is released at once.
 
         Whether the caller may still make this model's calls is asked
-        here again, as the factory asked it
-        (:func:`kiss.core.model_access.model_refusal`): on a machine
-        with guests, the key an adapter was built with may have been
-        the owner's to lend, and is the guest's only while it is shared.
+        here first (:meth:`_require_access`), so no client is built for
+        a caller who may not.  An adapter that holds no key has read
+        its credential again for *inputs*, so :attr:`built_for` is taken
+        again from them before that (:meth:`_note_reading`).
 
         Args:
             inputs: Everything *build* reads (API key, endpoint, headers…).
@@ -1995,9 +2068,8 @@ class Model(ABC):
         Raises:
             KISSError: The caller may no longer make this model's calls.
         """
-        refusal = model_access.model_refusal(*self.access) if self.access else ""
-        if refusal:
-            raise KISSError(refusal)
+        self._note_reading(inputs)
+        self._require_access()
         if self.client is not None and inputs == self._client_inputs:
             return
         replaced = self.client
@@ -2005,6 +2077,62 @@ class Model(ABC):
         self._client_inputs = inputs
         if replaced is not None:
             replaced.close()
+
+    def _note_reading(self, read: tuple[Any, ...]) -> None:
+        """Take :attr:`built_for` again from what the adapter read to ready a client.
+
+        An adapter that holds no key reads its credential again for
+        each client it readies, so its note is of what it last read
+        (``multiuser.model_access.read_again``).  A client that signs
+        as the other party is closed with the note it was of: what the
+        model is asked by is the note of the client it holds.
+
+        Args:
+            read: Everything the client is built from.  An adapter of
+                Amazon Bedrock that holds no key ends it with the AWS
+                settings it read (access key, secret key, session
+                token, region): the note goes by the pair in them.
+        """
+        if self._built_for is None:
+            return
+        private = singularity.module("multiuser.model_access")
+        built = private.read_again(self._built_for, read)
+        if built != self._built_for and self.client is not None:
+            self.client.close()
+            self.client = None
+        self._built_for = built
+
+    def _access_refusal(self) -> str:
+        """Return why this model may not send its next request, ``""`` when it may.
+
+        On a machine with guests, for a model the factory built
+        (:attr:`built_for`): whether whoever is current is the user it
+        was built for, and whether the owner still shares what of the
+        owner's it sends (``multiuser.model_access.lent_refusal``).
+        """
+        if self._built_for is None or self._access is None:
+            return ""
+        private = singularity.module("multiuser.model_access")
+        refusal: str = private.lent_refusal(self._built_for, *self._access)
+        return refusal
+
+    def _require_access(self) -> None:
+        """Raise unless this model may send its next request (:meth:`_access_refusal`).
+
+        Every adapter calls it before a request leaves the machine: a
+        turn of the conversation (and each attempt of one that the
+        adapter makes itself), an embedding, a decision.  A ping that
+        keeps a prompt cache warm asks :meth:`_access_refusal` and is
+        dropped instead.  A share that the owner withdraws thereby ends
+        a model that was built on it at its next request, in a running
+        task too.
+
+        Raises:
+            KISSError: The refusal, in the daemon's own words.
+        """
+        refusal = self._access_refusal()
+        if refusal:
+            raise KISSError(refusal)
 
     def system_instruction_text(self) -> str | None:
         """Return ``model_config["system_instruction"]`` as provider-neutral text.
@@ -2767,9 +2895,8 @@ class Model(ABC):
         try:
             late(cost, tokens, key, model)
         except Exception:
-            logger.warning(
-                "Helper call %s ($%.4f) ended after its run and was not charged",
-                key, cost, exc_info=True,
+            user_context.log_failure(
+                logger, "Helper call %s ($%.4f) ended after its run and was not charged", key, cost
             )
 
     def end_helper_usage(self, late: Callable[[float, int, str, str], None]) -> None:
@@ -2899,68 +3026,76 @@ class Model(ABC):
         ]
 
     def _function_to_openai_tool(self, func: Callable[..., Any]) -> dict[str, Any]:
-        """Converts a Python function to an OpenAI tool schema.
+        """Converts a Python function to an OpenAI tool schema (:func:`function_to_openai_tool`)."""
+        return function_to_openai_tool(func)
 
-        A schema the function declared with
-        :func:`~kiss.core.tool_schema.tool_schema` is used as declared;
-        otherwise the schema is derived from the signature and docstring.
 
-        Args:
-            func: The Python function to convert.
+def function_to_openai_tool(func: Callable[..., Any]) -> dict[str, Any]:
+    """Converts a Python function to an OpenAI tool schema.
 
-        Returns:
-            dict[str, Any]: The tool schema in OpenAI format.
-        """
-        description, doc, parameters = _tool_summary_and_params(func, func.__name__)
-        declared = declared_schema(func)
-        if declared is not None:
-            return {
-                "type": "function",
-                "function": {
-                    "name": func.__name__,
-                    "description": declared["description"] or description,
-                    "parameters": declared["parameters"],
-                },
-            }
-        param_descriptions = _parse_docstring_params(doc)
+    A schema the function declared with
+    :func:`~kiss.core.tool_schema.tool_schema` is used as declared;
+    otherwise the schema is derived from the signature and docstring.
+    What a model is told of a tool, for code that shows a tool's
+    definition without a model at hand (a catalog of tools the agent
+    looks up on demand).
 
-        # Under ``from __future__ import annotations`` (PEP 563) the
-        # signature's raw annotations are strings like ``"int"``, which
-        # would fall through the type mapping to ``{"type": "string"}``.
-        # Resolve them to real types so int/bool/float parameters keep
-        # their proper JSON-schema types.
-        try:
-            hints = typing.get_type_hints(func)
-        except Exception:
-            hints = {}
+    Args:
+        func: The Python function to convert.
 
-        properties: dict[str, Any] = {}
-        required: list[str] = []
-
-        for param_name, param in parameters.items():
-            param_type = hints.get(param_name, param.annotation)
-            param_schema = _python_type_to_json_schema(param_type)
-
-            if param_name in param_descriptions:
-                param_schema["description"] = param_descriptions[param_name]
-
-            properties[param_name] = param_schema
-
-            if param.default is inspect.Parameter.empty:
-                required.append(param_name)
-
+    Returns:
+        dict[str, Any]: The tool schema in OpenAI format.
+    """
+    description, doc, parameters = _tool_summary_and_params(func, func.__name__)
+    declared = declared_schema(func)
+    if declared is not None:
         return {
             "type": "function",
             "function": {
                 "name": func.__name__,
-                "description": description,
-                "parameters": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                },
+                "description": declared["description"] or description,
+                "parameters": declared["parameters"],
             },
         }
+    param_descriptions = _parse_docstring_params(doc)
+
+    # Under ``from __future__ import annotations`` (PEP 563) the
+    # signature's raw annotations are strings like ``"int"``, which
+    # would fall through the type mapping to ``{"type": "string"}``.
+    # Resolve them to real types so int/bool/float parameters keep
+    # their proper JSON-schema types.
+    try:
+        hints = typing.get_type_hints(func)
+    except Exception:
+        hints = {}
+
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+
+    for param_name, param in parameters.items():
+        param_type = hints.get(param_name, param.annotation)
+        param_schema = _python_type_to_json_schema(param_type)
+
+        if param_name in param_descriptions:
+            param_schema["description"] = param_descriptions[param_name]
+
+        properties[param_name] = param_schema
+
+        if param.default is inspect.Parameter.empty:
+            required.append(param_name)
+
+    return {
+        "type": "function",
+        "function": {
+            "name": func.__name__,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
 
 
 def hand_off_conversation(old: Model, new: Model, boundary: int = 0) -> int:
@@ -2997,8 +3132,9 @@ def hand_off_conversation(old: Model, new: Model, boundary: int = 0) -> int:
         new.conversation = list(old.conversation)
         landed = boundary
     else:
-        new.conversation = responses_items_to_chat_messages(old.conversation)
-        landed = len(responses_items_to_chat_messages(old.conversation[:boundary]))
+        new.conversation = responses_items_to_chat_messages(old.conversation[:boundary])
+        landed = len(new.conversation)
+        responses_items_to_chat_messages(old.conversation[boundary:], new.conversation)
     new.usage_info_for_messages = old.usage_info_for_messages
     new._helper_ledger = old._helper_ledger
     new.limit_check = old.limit_check
@@ -3419,27 +3555,48 @@ class CLITextModel(Model):
         block is closed, so the printer never renders the retry, the
         "stopped" notice or the next turn's answer as reasoning.
 
+        The child starts in ``model_config["work_dir"]``.  On a machine
+        with guests it starts in a new folder of the daemon's own where
+        another user can put a file into that one
+        (``multiuser.project_files.program_folder``): a program takes
+        code and settings from the folder it starts in.  There its
+        ``PWD`` names the new folder and it gets no ``OLDPWD``: the
+        daemon's own may name the folder the child is kept out of.  The
+        new folder is removed when the child has ended.  For a guest it
+        is not started.
+
         Args:
             args: The command line to run.
             label: Human-readable CLI name used in every error message.
 
         Yields:
             The running child.
+
+        Raises:
+            KISSError: When the child may not start in the work folder
+                and no folder could be made for it instead, and when
+                the turn is a guest's.
         """
         timeout = self.model_config.get("timeout", 300)
         work_dir = self.model_config.get("work_dir") or None
+        private = singularity.module("multiuser.project_files")
+        apart = private.program_folder(work_dir or "", label) if private is not None else ""
         # A Stop landing as the constructor or ``__enter__`` returns never
         # reaches the ``with`` block's exit: the supervisor registers
         # itself in ``started`` before its child exists, and is closed
         # from here in that case (a second close is a no-op).
         started: list[_CLIProcess] = []
         try:
+            env = self._cli_env()
+            if apart:
+                env = (child_environ() if env is None else env) | {"PWD": apart}
+                env.pop("OLDPWD", None)
             with _CLIProcess(
                 args,
                 label,
                 timeout,
-                cwd=work_dir,
-                env=self._cli_env(),
+                cwd=apart or work_dir,
+                env=env,
                 waiting_on_caller=self._tool_call_in_flight,
                 caller_error=self._tool_call_error,
                 started=started,
@@ -3453,6 +3610,8 @@ class CLITextModel(Model):
         finally:
             for cli in started:
                 cli.close()
+            if apart:
+                shutil.rmtree(apart, ignore_errors=True)
 
     def _tool_call_in_flight(self) -> bool:
         """Return whether the CLI is silent because it waits on a KISS tool.
@@ -3499,6 +3658,10 @@ _EXIT_GRACE_SECONDS = 10.0
 _EXIT_POLL_SECONDS = 0.01
 # How often a blocked reader re-checks the thread's stop signal.
 _STOP_POLL_SECONDS = 0.1
+# The most a pipe holds (the ``pipe-max-size`` Linux allows by default;
+# its default size and the pipes of macOS and Windows are smaller), and
+# so the most a child that has exited can have left in one.
+_PIPE_CAPACITY = 1 << 20
 
 
 def _cli_stall_error(label: str, timeout: float) -> TimeoutError:
@@ -3604,10 +3767,11 @@ class _CLIProcess:
       is released by :meth:`close` unconditionally: its writer is a
       cancellable non-blocking loop, so a grandchild that inherited the
       pipe and never reads it cannot keep the thread — or the descriptor
-      — alive.  An output pipe is released once its reader has seen EOF;
-      a grandchild that inherited stdout or stderr delays that until it
-      exits (a reader parked in ``read(2)`` cannot be cancelled without
-      closing the descriptor under it).
+      — alive.  An output pipe is released once its reader has ended,
+      which it does with the child: at EOF, or once the child has exited
+      and what it left in the pipe is read (:meth:`_read_output`), so a
+      grandchild that inherited stdout or stderr keeps neither the
+      turn, the thread nor the descriptor.
 
     The reader threads deliberately do nothing but move bytes: parsing
     (and therefore every token/thinking callback) happens on the calling
@@ -3697,7 +3861,7 @@ class _CLIProcess:
         self._readers: list[threading.Thread] = []
         # The readers that took their pipe (see _owns_pipe).
         self._reading: set[threading.Thread] = set()
-        self._spawned: list[subprocess.Popen[str]] = []
+        self._spawned: list[subprocess.Popen[bytes]] = []
         spawn_error: list[OSError | ValueError] = []
         self._spawn_done = threading.Event()
         self._handoff = threading.RLock()  # reentrant: locked_call needs its owner check
@@ -3764,7 +3928,7 @@ class _CLIProcess:
         args: list[str],
         cwd: str | None,
         env: dict[str, str] | None,
-        spawned: list[subprocess.Popen[str]],
+        spawned: list[subprocess.Popen[bytes]],
         spawn_error: list[OSError | ValueError],
         spawn_done: threading.Event,
         handoff: threading.RLock,
@@ -3782,13 +3946,6 @@ class _CLIProcess:
         *spawn_done* lets the constructor go on.
         """
         try:
-            # errors="replace": a hook, plugin or shell command the CLI
-            # runs can print bytes in any encoding.  With the strict
-            # default the first undecodable byte raises inside a drain
-            # thread, which then stops reading: on stderr the child
-            # blocks in write(2) once the pipe is full and the turn is
-            # killed as a stall; on stdout everything after the byte is
-            # silently dropped and a truncated answer reported as done.
             # Its own process group (job object on Windows), so that
             # _signal_tree can take down the tool commands the CLI runs
             # as grandchildren together with it.
@@ -3797,9 +3954,6 @@ class _CLIProcess:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 cwd=cwd,
                 env=env,
             )
@@ -3833,15 +3987,16 @@ class _CLIProcess:
         stay alive behind three open pipes; a child the spawn helper
         returned after the constructor gave the start up (see
         :meth:`_spawn`) has no readers and is ended the same way.  Once
-        the child is dead a reader that did start drains its pipe to EOF
-        and exits; as in :meth:`close`, an output pipe is closed only
-        after its reader is gone, stdin unconditionally.  A reader is
-        recorded before its ``start()`` (see :meth:`_start_reader`), so
-        the last one may never have started: only an alive reader is
-        joined.  The start is given up by now, so the readers that took
-        their pipe are final (:meth:`_owns_pipe`): a pipe is left to
-        one of those that is still alive, parked inside ``read(2)``
-        holding the buffer lock, and any other is closed, also that of a
+        the child is dead a reader that did start reads what it left in
+        its pipe and ends (:meth:`_read_output`); as in :meth:`close`,
+        an output pipe is closed only after its reader is gone, stdin
+        unconditionally.  A reader is recorded before its ``start()``
+        (see :meth:`_start_reader`), so the last one may never have
+        started: only an alive reader is joined.  The start is given up
+        by now, so the readers that took their pipe are final
+        (:meth:`_owns_pipe`): a pipe is left to one of those that is
+        still alive (its child outlived the kill), which reads the
+        descriptor, and any other is closed, also that of a
         reader a Stop inside ``start()`` left spawned and not alive yet.
         Run again after a Stop cut it short (:meth:`_end_failed_start`),
         it signals nothing once the child is reaped: its pid, and so its
@@ -3872,7 +4027,7 @@ class _CLIProcess:
         The thread is live from the spawn inside ``start()`` on, so it is
         recorded before that: a Stop landing in or right after ``start()``
         must reach :meth:`_abort_start` with the pipe's owner known, or
-        the pipe would be closed under a reader parked inside ``read(2)``.
+        the pipe would be closed under a reader that reads its descriptor.
         """
         thread = threading.Thread(target=target, daemon=True, name=f"cli-{suffix}-drain")
         readers.append(thread)
@@ -3883,8 +4038,8 @@ class _CLIProcess:
 
         A reader may come alive only after :meth:`_abort_start` found it
         not alive and went on to close its pipe; reading then, it would
-        park in ``read(2)`` holding the buffer lock that close waits for.
-        Taken under the lock the start is given up under, so the abort
+        read a closed descriptor, whose number may be another file's by
+        then.  Taken under the lock the start is given up under, so the abort
         knows every reader that reads, and a later one leaves its pipe to
         the abort.
 
@@ -3896,12 +4051,78 @@ class _CLIProcess:
                 self._reading.add(threading.current_thread())
             return not self._gave_up
 
+    def _read_output(self, pipe: IO[bytes] | None) -> Iterator[str]:
+        """Yield the text of *pipe* as it arrives, until the pipe or the child ends, then close it.
+
+        A pipe is at EOF only once every process holding it has let go,
+        and a server a tool command of the child left behind (in the
+        child's group or in a session of its own) may hold it, and write
+        on it, for as long as it lives.  Read to EOF, that output kept
+        the turn of a child that had exited in the caller's parser, each
+        line a new lease of the silence deadline, and this reader on its
+        pipe after :meth:`close`.  The output therefore also ends once
+        the child has exited and what it left in the pipe is read.  The
+        exit is looked up before the pipe is: everything the child wrote
+        is in the pipe by then, so a pipe found empty holds no more of
+        it, and neither does one that is never empty once a pipe's worth
+        is read.
+
+        The reader closes the pipe it took (:meth:`_owns_pipe`) when it
+        ends: a teardown that found it still alive left the pipe to it
+        (:meth:`close`, :meth:`_abort_start`) and does not come back.
+        One that found it ended closes the pipe again, which does nothing.
+
+        The wait for output is taken in slices and the bytes are read
+        from the descriptor: a buffered read stays in ``read(2)`` until
+        EOF.  The text is that of a text-mode pipe (UTF-8, every line
+        ending a ``\\n``) with ``errors="replace"``: a hook, plugin or
+        shell command the CLI runs can print bytes in any encoding, and
+        a reader that raised on one would stop reading.  On stderr the
+        child then blocks in ``write(2)`` once the pipe is full and the
+        turn is killed as a stall; on stdout everything after the byte
+        is dropped and a truncated answer reported as done.
+
+        Args:
+            pipe: The child's stdout or stderr.
+
+        Yields:
+            The text of each read.
+        """
+        assert pipe is not None  # every pipe is subprocess.PIPE
+        decoder = io.IncrementalNewlineDecoder(
+            codecs.getincrementaldecoder("utf-8")("replace"), translate=True
+        )
+        left = _PIPE_CAPACITY  # bytes still read once the child has exited
+        try:
+            while left > 0:
+                exited = exited_unreaped(self._proc)
+                if _pipe_readable(pipe, 0.0 if exited else _STOP_POLL_SECONDS):
+                    chunk = os.read(pipe.fileno(), 65536)
+                    if not chunk:
+                        break
+                    if exited:
+                        left -= len(chunk)
+                    yield decoder.decode(chunk)
+                elif exited:
+                    break
+            yield decoder.decode(b"", final=True)
+        finally:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
     def _drain_stdout(self) -> None:
-        """Move every stdout line into the queue, then post the EOF sentinel."""
+        """Move every stdout line into the queue, then post the end-of-output sentinel."""
         try:
             if self._owns_pipe():
-                for line in self._proc.stdout:  # type: ignore[union-attr]
-                    self._stdout_lines.put(line)
+                line: list[str] = []  # the pieces of the line still being received
+                for text in self._read_output(self._proc.stdout):
+                    head, *rest = text.split("\n")
+                    line.append(head)
+                    for piece in rest:  # each follows a line ending
+                        self._stdout_lines.put("".join(line) + "\n")
+                        line = [piece]
+                if any(line):
+                    self._stdout_lines.put("".join(line))
         except (OSError, ValueError):  # pragma: no cover – pipe closed under us
             logger.debug("%s stdout closed while being read", self._label)
         finally:
@@ -3911,8 +4132,8 @@ class _CLIProcess:
         """Keep the stderr pipe empty so the child never blocks writing to it."""
         try:
             if self._owns_pipe():
-                for line in self._proc.stderr:  # type: ignore[union-attr]
-                    self._stderr_chunks.append(line)
+                for text in self._read_output(self._proc.stderr):
+                    self._stderr_chunks.append(text)
         except (OSError, ValueError):  # pragma: no cover – pipe closed under us
             logger.debug("%s stderr closed while being read", self._label)
 
@@ -4073,7 +4294,7 @@ class _CLIProcess:
                     stdin.close()
 
     def lines(self) -> Iterator[str]:
-        """Yield the child's stdout lines until EOF.
+        """Yield the child's stdout lines until its output ends (see :meth:`_read_output`).
 
         Each received line pushes the inactivity deadline out by the full
         configured timeout: the timeout bounds *silence*, not total run
@@ -4128,7 +4349,16 @@ class _CLIProcess:
         the child alone would leave those running with no owner, holding
         the pipes: the whole process group (job object on Windows) is
         signalled instead, falling back to the child alone when the OS
-        could not deliver to the group.
+        could not deliver to the group.  The fallback signals a child
+        that still runs and leaves one that has exited unreaped
+        (:func:`signal_unreaped_child`): macOS refuses a group that has
+        only zombies left (``EPERM``), and ``Popen.send_signal`` polls
+        first, so it would collect an exited child here, even one seen
+        running a moment before, where a Stop can land between the
+        collect and the record (:meth:`_reap`).  The fallback is one
+        step, which a Stop is raised after
+        (:func:`call_without_injection`).  Windows never reaps: there
+        the signal goes through the ``Popen`` handle.
 
         Args:
             sig: The signal to send (ignored on Windows, which has no
@@ -4139,10 +4369,22 @@ class _CLIProcess:
         except ProcessLookupError:
             pass
         except OSError:
-            self._proc.send_signal(sig)
+            if IS_WINDOWS:  # pragma: no cover — Windows-only branch
+                self._proc.send_signal(sig)
+            else:
+                call_without_injection(signal_unreaped_child, self._proc.pid, sig)
 
     def _reap(self, grace: float) -> int | None:
-        """Wait up to *grace* seconds for the child to exit, never raising.
+        """Wait up to *grace* seconds for the child to exit; a child still running is left.
+
+        ``Popen.wait`` collects the child and records its status in two
+        steps, and waits again for a ``KeyboardInterrupt`` only.  A
+        forced tool Stop (``ToolCallInterrupted``) raised between the
+        two would leave ``returncode`` unset on a child whose pid is
+        free again, and the :meth:`close` that ``_cli_turn`` retries
+        would signal that id (see :func:`pid_handed_on`).  The wait is
+        therefore made in slices a Stop is raised after, not inside
+        (:func:`call_without_injection`).
 
         Args:
             grace: Seconds to wait.
@@ -4150,10 +4392,11 @@ class _CLIProcess:
         Returns:
             The exit status, or ``None`` when the child is still running.
         """
-        try:
-            return self._proc.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            return None
+        wait_until = time.monotonic() + grace
+        while self._proc.returncode is None and (left := wait_until - time.monotonic()) > 0:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                call_without_injection(self._proc.wait, min(left, _STOP_POLL_SECONDS))
+        return self._proc.returncode
 
     def wait_for_exit(self) -> int | None:
         """Return the child's exit status, or ``None`` if it is still running.
@@ -4240,12 +4483,12 @@ class _CLIProcess:
         afterwards (through :func:`locked_call`: this runs on the task
         thread, where a second Stop landing right after the acquire
         would leak a plain ``with``).  An output pipe is closed only once the
-        thread moving bytes through it has finished.  A grandchild that
-        inherited stdout or stderr keeps it open after the child is
-        gone, leaving that reader parked inside ``read(2)`` holding the
-        buffer's lock — closing the pipe from here would then block this
-        thread forever, so such a pipe is left to the abandoned daemon
-        thread until the grandchild exits.
+        thread moving bytes through it has finished, which it does with
+        the child, whoever else holds the pipe (:meth:`_read_output`).
+        Only the reader of a child that outlived the SIGKILL (or one
+        held up past the grace) is still there after it: it reads the
+        pipe's descriptor, so the pipe is left to it, and it closes the
+        pipe when it ends.
 
         The whole group is signalled whatever the child's own state: a
         grandchild may outlive a child that exited on its own or on the
@@ -4845,7 +5088,9 @@ def _annotation_name(annotation: Any) -> str:
     """
     if annotation is inspect.Parameter.empty:
         return "any"
-    return getattr(annotation, "__name__", str(annotation))
+    # Not ``getattr(annotation, "__name__", ...)``: an alias forwards the
+    # name of its origin (``list[str].__name__`` is ``"list"``).
+    return annotation.__name__ if inspect.isclass(annotation) else str(annotation)
 
 
 def _build_text_based_tools_prompt(function_map: dict[str, Callable[..., Any]]) -> str:
@@ -4906,6 +5151,49 @@ CRITICAL RULES:
 """
 
 
+# The first slice of a candidate :func:`_decode_candidate` decodes, and how
+# close to a slice's end a failure may be one of the cut (a literal such as
+# ``-Infinity`` is reported at its start).
+_FIRST_DECODE_WINDOW = 256
+_CUT_TOKEN_MARGIN = 16
+# What a cut number may end in.
+_NUMBER_CHARS = frozenset("0123456789.eE+-")
+# ``json.loads(..., strict=False)`` builds a decoder per call.
+_LENIENT_DECODER = json.JSONDecoder(strict=False)
+
+
+def _decode_candidate(content: str, start: int, end: int) -> Any:
+    """Return ``json.loads(content[start:end], strict=False)``, copying only what it reads.
+
+    The candidate is decoded from a slice that doubles while the decode
+    fails where a cut can make it fail: at the slice's end, in a string
+    the cut left open, or on the digit limit of a number the cut may
+    have ended early (``1111e-8999`` cut before its exponent).  The
+    decoder reads the same text up to a failure inside a slice as it
+    does in the whole candidate, so the result and the error position
+    are the whole decode's; a cut slice never parses, the candidate's
+    object closing only at *end*.
+
+    Raises:
+        json.JSONDecodeError: As the whole decode, with its position.
+        ValueError: An integer past the decoder's digit limit.
+        RecursionError: Nesting past the decoder's recursion limit.
+    """
+    size = _FIRST_DECODE_WINDOW
+    while True:
+        stop = min(end, start + size)
+        try:
+            return _LENIENT_DECODER.decode(content[start:stop])
+        except json.JSONDecodeError as exc:
+            cut = exc.pos >= stop - start - _CUT_TOKEN_MARGIN
+            if stop == end or not (cut or exc.msg.startswith("Unterminated string")):
+                raise
+        except ValueError:
+            if stop == end or content[stop - 1] not in _NUMBER_CHARS:
+                raise
+        size *= 2
+
+
 def _brace_matches(content: str) -> dict[int, tuple[int, bool]]:
     """Pair every ``{`` in *content* with the ``}`` a scan started at it would find.
 
@@ -4955,11 +5243,11 @@ def _iter_balanced_json_objects(
 
     Every ``{`` is a candidate whose span runs to the ``}`` a scan started
     at that brace pairs it with (see :func:`_brace_matches`), and the
-    candidates are tried in text order: one that parses is reported and
-    swallows the candidates inside it, one that does not is skipped, so a
-    stray ``{`` in prose, an unclosed quote or an object that is not JSON
-    never hides a later object.  Nested objects, arrays and braces inside
-    string values are handled by the pairing.
+    candidates are taken in text order: one that parses is reported and
+    swallows the candidates inside it, one that does not is left out, so
+    a stray ``{`` in prose, an unclosed quote or an object that is not
+    JSON never hides a later object.  Nested objects, arrays and braces
+    inside string values are handled by the pairing.
 
     A candidate that fails to decode has a valid prefix up to the error
     position: every object the decoder passed in that prefix is valid and
@@ -4970,6 +5258,11 @@ def _iter_balanced_json_objects(
     of one per nesting level.  The shortcut applies only to candidates
     that see the failed one's text with the same string parity; one that
     starts inside one of its strings is a different text and is tried.
+
+    Each candidate is decoded through :func:`_decode_candidate`, which
+    copies no more of its text than the decoder reads: a run of nested
+    candidates that each fail at once is then linear, not one copy of
+    the rest of the text per candidate.
 
     Args:
         content: The text to scan.
@@ -4987,7 +5280,7 @@ def _iter_balanced_json_objects(
         if start < skip_to or (start < failed_at[quoted] < end):
             continue
         try:
-            parsed = json.loads(content[start:end], strict=False)
+            parsed = _decode_candidate(content, start, end)
         except json.JSONDecodeError as exc:
             failed_at[quoted] = start + exc.pos
             continue
@@ -5090,23 +5383,24 @@ def _parse_text_based_tool_calls(content: str) -> list[dict[str, Any]]:
     function_calls = _parse_xml_tool_call(content)
     if function_calls:
         return function_calls
-    seen: set[tuple[str, str]] = set()
+    seen: set[str] = set()
 
     for _start, _end, parsed in _iter_balanced_json_objects(content):
         for tcs in _iter_tool_calls_lists(parsed):
             for tc in tcs:
                 arguments = tc.get("arguments", {})
                 try:
-                    key = (tc["name"], json.dumps(arguments, sort_keys=True))
-                    call_id = text_call_id(tc["name"], arguments)
+                    written = _written_call(tc["name"], arguments)
                 except RecursionError:
                     # Arguments nested deeper than json.dumps can follow
                     # could not be recorded in the conversation either.
                     continue
-                if key in seen:
+                if written in seen:
                     continue
-                seen.add(key)
-                function_calls.append({"id": call_id, "name": tc["name"], "arguments": arguments})
+                seen.add(written)
+                function_calls.append(
+                    {"id": _new_call_id(written), "name": tc["name"], "arguments": arguments}
+                )
 
     return function_calls
 

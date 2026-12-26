@@ -37,7 +37,7 @@ const {
   rightClick,
   key,
   byId,
-  showPane,
+  showApp,
   ofType,
   all,
   makeRunner,
@@ -105,6 +105,18 @@ function promptInput(win, id, row) {
   return questionInput(el);
 }
 
+/**
+ * Click the Explorer's refresh and return the token of the listDir it
+ * sends for *path*: a folder takes only the reply to its latest request.
+ */
+function relistToken(win, posted, path) {
+  const from = posted.length;
+  click(win, byId(win, 'explorer-refresh'));
+  const req = ofType(posted.slice(from), 'listDir').find(m => m.path === path);
+  assert.ok(req, 'the refresh lists ' + path);
+  return req.token;
+}
+
 /** Type *value* into the question *id* under *row* and press Enter. */
 function answerPrompt(win, id, row, value) {
   const input = promptInput(win, id, row);
@@ -131,7 +143,7 @@ async function main() {
     // A refresh of the same folder lands mid-edit (a task touched it).
     send(win, {
       type: 'dirListing',
-      token: req.token,
+      token: relistToken(win, posted, req.path),
       path: req.path,
       root: req.path,
       entries: [
@@ -167,7 +179,7 @@ async function main() {
     // An error listing keeps the box too.
     send(win, {
       type: 'dirListing',
-      token: req.token,
+      token: relistToken(win, posted, req.path),
       path: req.path,
       root: req.path,
       error: 'permission denied',
@@ -209,6 +221,66 @@ async function main() {
     const blurred = ofType(posted, 'fsAction');
     assert.strictEqual(blurred.length, 2, 'a blur that sticks commits');
     assert.strictEqual(blurred[1].dest, WD + '/y.txt');
+  });
+
+  await test('Explorer: an error listing of a folder above a Rename... box keeps the branch it is in (P258-9)', async () => {
+    const {win, posted} = makePage();
+    const SRC = WD + '/src';
+    openExplorer(win, posted, [
+      {name: 'docs', path: WD + '/docs', isDir: true},
+      {name: 'src', path: SRC, isDir: true},
+    ]);
+    click(win, explorerRow(win, SRC));
+    const sub = ofType(posted, 'listDir').pop();
+    assert.strictEqual(sub.path, SRC);
+    const srcEntries = [{name: 'a.py', path: SRC + '/a.py', isDir: false}];
+    send(win, {...sub, type: 'dirListing', root: WD, entries: srcEntries});
+    const row = explorerRow(win, SRC + '/a.py');
+    rightClick(win, row);
+    click(win, menuItem(win, 'Rename...'));
+    await sleep(0);
+    const input = row.querySelector('input.explorer-input');
+    input.value = 'important-name.py';
+    // A refresh: the working directory's listing fails, src's succeeds.
+    const from = posted.length;
+    const token = relistToken(win, posted, WD);
+    const again = ofType(posted.slice(from), 'listDir').find(m => m.path === SRC);
+    assert.ok(again, 'the refresh re-lists src');
+    send(win, {type: 'dirListing', token, path: WD, root: WD, error: 'EIO'});
+    assert.ok(input.isConnected, 'the box survives the error above it');
+    assert.strictEqual(win.document.activeElement, input);
+    assert.ok(!explorerRow(win, WD + '/docs'), 'the other rows are dropped');
+    send(win, {...again, type: 'dirListing', root: WD, entries: srcEntries});
+    assert.ok(input.isConnected, "src's own listing keeps it too");
+    // Another page of this browser adds a folder to the Explorer: its
+    // row comes in beside the others, which stay with the box (P258-7).
+    win.localStorage.setItem('kiss-explorer-roots', JSON.stringify(['/data/another']));
+    win.dispatchEvent(
+      new win.StorageEvent('storage', {
+        key: 'kiss-explorer-roots',
+        storageArea: win.localStorage,
+      }),
+    );
+    assert.ok(explorerRow(win, '/data/another'), "the other page's folder shows");
+    assert.ok(input.isConnected, 'the box survives the other page');
+    assert.strictEqual(input.value, 'important-name.py');
+    // Its removal leaves the box, and the keyboard, where they are.
+    win.localStorage.setItem('kiss-explorer-roots', '[]');
+    win.dispatchEvent(
+      new win.StorageEvent('storage', {
+        key: 'kiss-explorer-roots',
+        storageArea: win.localStorage,
+      }),
+    );
+    await sleep(0);
+    assert.ok(!explorerRow(win, '/data/another'), "the other page's folder goes");
+    assert.ok(input.isConnected, 'the box survives the removal');
+    assert.strictEqual(win.document.activeElement, input);
+    assert.deepStrictEqual(ofType(posted, 'fsAction'), []);
+    key(win, input, 'Enter');
+    const renames = ofType(posted, 'fsAction');
+    assert.strictEqual(renames.length, 1);
+    assert.strictEqual(renames[0].dest, SRC + '/important-name.py');
   });
 
   await test('Folder picker: Select only picks a folder the daemon listed', () => {
@@ -331,7 +403,7 @@ async function main() {
       events: [],
       extra: JSON.stringify({work_dir: WD + '/sub'}),
     });
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     let list = ofType(posted, 'listDir');
     assert.strictEqual(
       list[list.length - 1].path,
@@ -375,7 +447,7 @@ async function main() {
     );
     assert.strictEqual(list[list.length - 1].workDir, WD + '/sub');
     // The Source Control view follows too.
-    showPane(win, 'meta-scm-tab');
+    showApp(win, 'source-control');
     const st = ofType(posted, 'gitStatus');
     assert.strictEqual(st[st.length - 1].workDir, WD + '/sub');
     // The default folder changes on another surface (the daemon's
@@ -387,7 +459,7 @@ async function main() {
     win._testApi.createNewTab();
     const st3 = ofType(posted, 'gitStatus');
     assert.strictEqual(st3[st3.length - 1].workDir, '/elsewhere');
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     list = ofType(posted, 'listDir').filter(
       m => !String(m.token).startsWith('picker:'),
     );
@@ -595,8 +667,12 @@ async function main() {
       !picker.hidden,
       'BUG: a plain navigation was taken as the pending Select',
     );
-    // A pick is adopted through setWorkDir: none went out.
-    assert.strictEqual(ofType(posted, 'setWorkDir').length, 0);
+    // A local chat adopts a pick through pickWorkDir (a registered
+    // machine through setWorkDir): neither went out.
+    const picks = () =>
+      ofType(posted, 'pickWorkDir').length +
+      ofType(posted, 'setWorkDir').length;
+    assert.strictEqual(picks(), 0);
     // The late /a reply is stale and picks nothing either.
     send(win, {
       type: 'dirListing',
@@ -606,7 +682,7 @@ async function main() {
       entries: [],
     });
     assert.ok(!picker.hidden);
-    assert.strictEqual(ofType(posted, 'setWorkDir').length, 0);
+    assert.strictEqual(picks(), 0);
     // A file-system root is refused with a note.
     input.value = '/';
     click(win, picker.querySelector('.folder-picker-select'));
@@ -614,7 +690,7 @@ async function main() {
     assert.ok(
       picker.querySelector('.folder-picker-note').textContent.includes('root'),
     );
-    assert.strictEqual(ofType(posted, 'setWorkDir').length, 0);
+    assert.strictEqual(picks(), 0);
   });
 
   await test('Chat header drop-down: a folder picked there re-roots the views past a content tab', () => {
@@ -634,7 +710,7 @@ async function main() {
       path: WD + '/sub/a.txt',
       content: 'x',
     });
-    showPane(win, 'meta-explorer-tab');
+    showApp(win, 'explorer');
     let list = ofType(posted, 'listDir');
     // The chat's folder (the default: nobody picked one) is browsed
     // past the content tab and its owner chat alike (the folder of
@@ -679,9 +755,7 @@ async function main() {
 
   await test('Explorer: an error refresh while renaming an expanded folder keeps its contents', async () => {
     const {win, posted} = makePage();
-    const req = openExplorer(win, posted, [
-      {name: 'dir', path: WD + '/dir', isDir: true},
-    ]);
+    openExplorer(win, posted, [{name: 'dir', path: WD + '/dir', isDir: true}]);
     const dirRow = explorerRow(win, WD + '/dir');
     click(win, dirRow);
     const list = ofType(posted, 'listDir');
@@ -698,7 +772,7 @@ async function main() {
     await sleep(0);
     send(win, {
       type: 'dirListing',
-      token: req.token,
+      token: relistToken(win, posted, WD),
       path: WD,
       root: WD,
       error: 'boom',
@@ -717,24 +791,30 @@ async function main() {
 
   await test('Explorer: a refresh keeps the focused row focused and the single tab stop', () => {
     const {win, posted} = makePage();
-    const req = openExplorer(win, posted, [
+    openExplorer(win, posted, [
       {name: 'a.txt', path: WD + '/a.txt', isDir: false},
       {name: 'b.txt', path: WD + '/b.txt', isDir: false},
     ]);
     const row = explorerRow(win, WD + '/a.txt');
     row.focus();
     assert.strictEqual(win.document.activeElement, row);
-    const listing = {
+    const entries = [
+      {name: 'a.txt', path: WD + '/a.txt', isDir: false},
+      {name: 'b.txt', path: WD + '/b.txt', isDir: false},
+    ];
+    const listing = () => ({
       type: 'dirListing',
-      token: req.token,
+      token: relistToken(win, posted, WD),
       path: WD,
       root: WD,
-      entries: [
-        {name: 'a.txt', path: WD + '/a.txt', isDir: false},
-        {name: 'b.txt', path: WD + '/b.txt', isDir: false},
-      ],
-    };
-    send(win, listing);
+      entries,
+    });
+    const failed = () => ({
+      ...listing(),
+      entries: undefined,
+      error: 'Permission denied',
+    });
+    send(win, listing());
     assert.strictEqual(
       win.document.activeElement,
       row,
@@ -745,9 +825,8 @@ async function main() {
     assert.deepStrictEqual(tabStops(), [row], 'exactly one tab stop');
     // An error refresh removes the rows: the focus and the tab stop a
     // removed row held go to the folder's own row.
-    const failed = {...listing, entries: undefined, error: 'Permission denied'};
     const folder = explorerRow(win, WD);
-    send(win, failed);
+    send(win, failed());
     assert.ok(!row.isConnected, 'the error replaced the rows');
     assert.strictEqual(
       win.document.activeElement,
@@ -757,11 +836,11 @@ async function main() {
     assert.deepStrictEqual(tabStops(), [folder], 'BUG: no tab stop is left');
     // A control outside the tree keeps its focus; the stop its removed
     // row held is still repaired.
-    send(win, listing);
+    send(win, listing());
     explorerRow(win, WD + '/a.txt').focus();
     const input = byId(win, 'task-input');
     input.focus();
-    send(win, failed);
+    send(win, failed());
     assert.strictEqual(win.document.activeElement, input);
     assert.deepStrictEqual(tabStops(), [folder]);
   });

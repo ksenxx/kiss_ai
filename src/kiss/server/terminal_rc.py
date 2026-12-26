@@ -309,7 +309,9 @@ def _write_for_guest(path: Path, text: str) -> None:
         try:
             fd = _regular(guest.open_file(path, os.O_RDONLY, ""), path)
             with open(fd, encoding="utf-8") as file:
-                if file.read() == text:
+                # One character more than *text*, as in :func:`_write`: the
+                # guest's programs decide how long the file is.
+                if file.read(len(text) + 1) == text:
                     return
         except (OSError, UnicodeDecodeError):
             pass

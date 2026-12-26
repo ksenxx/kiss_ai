@@ -35,20 +35,67 @@ Branch-coverage notes for ``_repair_and_create_index``:
 
 from __future__ import annotations
 
+import functools
 import multiprocessing
 import shutil
 import sqlite3
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.agents.sorcar.test_rr_area_e_persistence import (
-    _redirect,
-    _restore,
-)
-from kiss.tests.persistence_helpers import close_db
+from kiss.agents.sorcar import db_files
+from kiss.tests.agents.sorcar.test_rr_area_e_persistence import _reap
+from kiss.tests.conftest import wait_for
+from kiss.tests.persistence_helpers import close_db, redirect_db, restore_db
+
+_CHILD_DEADLINE_SECONDS = 120.0
+"""How long a child writer runs at most when the parent never stops it."""
+
+
+def _calls_from(frame: Any, function_name: str) -> bool:
+    """Return whether *function_name* is on the stack of *frame*."""
+    while frame is not None:
+        if frame.f_code.co_name == function_name:
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _busy_tracer(busy: threading.Event, frame: Any, event: str, arg: Any) -> Any:
+    """Trace function: set *busy* once an index statement found the database busy.
+
+    A statement SQLite gave up on after one busy slice raises
+    ``OperationalError`` in ``_LockedCursor._wait_out_busy``, which then
+    repeats it: seen under ``_apply_index_ddl``, it is the migration's
+    index creation waiting for the peer's write lock.
+    """
+    if frame.f_code.co_name != "_wait_out_busy":
+        return None
+    if (
+        event == "exception"
+        and issubclass(arg[0], sqlite3.OperationalError)
+        and _calls_from(frame, "_apply_index_ddl")
+    ):
+        busy.set()
+    return functools.partial(_busy_tracer, busy)
+
+
+def _traced_migration(busy: threading.Event, outcome: list[BaseException | None]) -> None:
+    """Thread body: run the migration under :func:`_busy_tracer`; record how it ended."""
+    sys.settrace(functools.partial(_busy_tracer, busy))
+    try:
+        th._get_db()
+        outcome.append(None)
+    except BaseException as exc:
+        outcome.append(exc)
+    finally:
+        sys.settrace(None)
+        th._close_thread_db()
 
 
 def _plant_legacy_duplicates(db_path: Path, task_id: str, dups: int) -> None:
@@ -57,7 +104,7 @@ def _plant_legacy_duplicates(db_path: Path, task_id: str, dups: int) -> None:
     Reproduces the state a pre-index database is in: rows whose
     ``(task_id, seq)`` collide, and no ``idx_ev_task_seq``.
     """
-    raw = sqlite3.connect(db_path)
+    raw = db_files.connect(db_path)
     try:
         raw.execute("DROP INDEX idx_ev_task_seq")
         for i in range(dups):
@@ -78,17 +125,19 @@ def _duplicate_hammer(
 
     A real concurrent old-version writer: its own connection, own
     autocommit INSERTs, no knowledge of the migration.  Runs until the
-    parent creates *stop_file*.  Once ``idx_ev_task_seq`` exists the
+    parent creates *stop_file*, or for :data:`_CHILD_DEADLINE_SECONDS`
+    when the parent never does.  Once ``idx_ev_task_seq`` exists the
     inserts start failing with ``IntegrityError`` — counted, expected,
     and proof the index actually blocks duplicates cross-process; the
     first one creates *refused_file*, which the parent waits for.
     """
-    conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+    conn = db_files.connect(db_path, timeout=30, isolation_level=None)
     conn.execute("PRAGMA busy_timeout=30000")
     inserted = 0
     refused = 0
+    deadline = time.monotonic() + _CHILD_DEADLINE_SECONDS
     try:
-        while not Path(stop_file).exists():
+        while not Path(stop_file).exists() and time.monotonic() < deadline:
             try:
                 conn.execute(
                     "INSERT INTO events "
@@ -117,9 +166,10 @@ def _txn_holding_writer(
 
     Signals via *holding_file* once the write lock is held, commits
     when *release_file* appears.  The parent's migration must WAIT for
-    this commit and then still repair the row it just committed.
+    this commit and then still repair the row it just committed.  A
+    parent that never releases it makes the child roll back and fail.
     """
-    conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+    conn = db_files.connect(db_path, timeout=30, isolation_level=None)
     conn.execute("PRAGMA busy_timeout=30000")
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -129,10 +179,11 @@ def _txn_holding_writer(
             (task_id,),
         )
         Path(holding_file).write_text("holding")
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + _CHILD_DEADLINE_SECONDS
         while not Path(release_file).exists():
             if time.monotonic() >= deadline:  # pragma: no cover — hang guard
-                break
+                conn.execute("ROLLBACK")
+                raise SystemExit("never released")
             time.sleep(0.01)
         conn.execute("COMMIT")
     finally:
@@ -145,8 +196,7 @@ class _MigrationRaceBase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss_rr_review_mig_"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.saved = _redirect(self.tmp)
-        close_db()
+        self.addCleanup(restore_db, redirect_db(self.tmp / ".kiss"))
         self.task_id, _chat = th._add_task("legacy race task")
         for i in range(4):
             th._queue_chat_event({"type": "ev", "i": i}, self.task_id)
@@ -154,16 +204,32 @@ class _MigrationRaceBase(unittest.TestCase):
         close_db()
         _plant_legacy_duplicates(th._DB_PATH, self.task_id, dups=3)
 
-    def tearDown(self) -> None:
-        _restore(self.saved)
+    def _start(self, target: Any, *args: str) -> Any:
+        """Start child *target* with *args*; it is reaped (killed if need be) before cleanup."""
+        proc = multiprocessing.get_context().Process(target=target, args=args)
+        proc.start()
+        self.addCleanup(_reap, proc)
+        return proc
+
+    def _event_json(self) -> list[str]:
+        """Return the task's ``event_json`` values in ``(seq, id)`` order."""
+        db = db_files.connect(th._DB_PATH)
+        try:
+            rows = db.execute(
+                "SELECT event_json FROM events WHERE task_id = ? ORDER BY seq, id",
+                (self.task_id,),
+            ).fetchall()
+        finally:
+            db.close()
+        return [row[0] for row in rows]
 
     def _assert_repaired(self) -> None:
         """Index exists and every task's seqs are duplicate-free."""
-        db = sqlite3.connect(th._DB_PATH)
+        db = db_files.connect(th._DB_PATH)
         try:
             index_sql = db.execute(
-                "SELECT sql FROM sqlite_master WHERE type='index' "
-                "AND name='idx_ev_task_seq'"
+                f"SELECT sql FROM {db_files.events_schema(db)}.sqlite_master "
+                "WHERE type='index' AND name='idx_ev_task_seq'"
             ).fetchone()
             dup_pairs = db.execute(
                 "SELECT task_id, seq, COUNT(*) FROM events "
@@ -180,25 +246,20 @@ class TestMigrationVsConcurrentDuplicateWriter(_MigrationRaceBase):
     """Reviewer's repro: a peer keeps inserting dups mid-migration."""
 
     def test_index_and_uniqueness_survive_racing_inserts(self) -> None:
-        ctx = multiprocessing.get_context()
         stop_file = self.tmp / "stop"
         report_file = self.tmp / "report"
         refused_file = self.tmp / "refused"
-        proc = ctx.Process(
-            target=_duplicate_hammer,
-            args=(
-                str(th._DB_PATH), self.task_id,
-                str(stop_file), str(report_file), str(refused_file),
-            ),
+        proc = self._start(
+            _duplicate_hammer, str(th._DB_PATH), self.task_id,
+            str(stop_file), str(report_file), str(refused_file),
         )
-        proc.start()
         try:
             # Wait until the hammer has demonstrably landed at least one
             # pre-migration duplicate so the migration really races live
             # inserts.  (A fixed 0.3s sleep flaked under parallel-suite
             # load: the child process had not scheduled its first INSERT
             # yet and the test's `inserted > 0` assertion failed.)
-            raw = sqlite3.connect(th._DB_PATH, timeout=30)
+            raw = db_files.connect(th._DB_PATH, timeout=30)
             try:
                 deadline = time.monotonic() + 30
                 while True:
@@ -244,15 +305,7 @@ class TestMigrationVsConcurrentDuplicateWriter(_MigrationRaceBase):
         # Every row the hammer landed BEFORE the index went up was
         # preserved by the resequencing repair (dedupe deletes
         # nothing): original 4 + 3 planted dups + inserted.
-        db = sqlite3.connect(th._DB_PATH)
-        try:
-            (count,) = db.execute(
-                "SELECT COUNT(*) FROM events WHERE task_id = ?",
-                (self.task_id,),
-            ).fetchone()
-        finally:
-            db.close()
-        self.assertEqual(count, 7 + inserted)
+        self.assertEqual(len(self._event_json()), 7 + inserted)
 
     def test_repaired_database_replays_and_accepts_new_events(self) -> None:
         # End-to-end: after the racy repair the persistence layer is
@@ -266,8 +319,13 @@ class TestMigrationVsConcurrentDuplicateWriter(_MigrationRaceBase):
         assert session is not None
         events = session["events"]
         assert isinstance(events, list)
-        self.assertEqual(len(events), 8)
-        self.assertEqual(events[-1]["type"], "after")
+        # (seq, insertion id) order: the legacy duplicates of seq 0 follow
+        # the original seq 0 row in the order they were inserted.
+        self.assertEqual(
+            [(e["type"], e.get("i")) for e in events],
+            [("ev", 0), ("legacy-dup", 0), ("legacy-dup", 1), ("legacy-dup", 2),
+             ("ev", 1), ("ev", 2), ("ev", 3), ("after", None)],
+        )
 
 
 class TestMigrationWaitsForPeerWriteTransaction(_MigrationRaceBase):
@@ -276,35 +334,44 @@ class TestMigrationWaitsForPeerWriteTransaction(_MigrationRaceBase):
     def test_migration_repairs_duplicate_committed_under_peer_lock(
         self,
     ) -> None:
-        ctx = multiprocessing.get_context()
+        before = self._event_json()
         holding_file = self.tmp / "holding"
         release_file = self.tmp / "release"
-        proc = ctx.Process(
-            target=_txn_holding_writer,
-            args=(
-                str(th._DB_PATH), self.task_id,
-                str(holding_file), str(release_file),
-            ),
+        proc = self._start(
+            _txn_holding_writer, str(th._DB_PATH), self.task_id,
+            str(holding_file), str(release_file),
         )
-        proc.start()
+        busy = threading.Event()
+        outcome: list[BaseException | None] = []
+        migration = threading.Thread(
+            target=_traced_migration, args=(busy, outcome), daemon=True,
+        )
         try:
-            deadline = time.monotonic() + 60
-            while not holding_file.exists():
-                self.assertLess(
-                    time.monotonic(), deadline, "writer never took the lock",
-                )
-                time.sleep(0.01)
+            self.assertTrue(wait_for(holding_file.exists, 60), "writer never took the lock")
             # The peer holds BEGIN IMMEDIATE with an uncommitted
-            # duplicate.  Release it just before migrating: its commit
-            # lands a fresh duplicate the migration must both wait for
-            # and repair inside its own write transaction.
-            release_file.write_text("go")
-            th._get_db()
+            # duplicate.  The migration's index creation found the
+            # database busy at least once; only then is the peer
+            # released, so its commit lands a fresh duplicate the
+            # migration must both wait for and repair.
+            migration.start()
+            self.assertTrue(
+                busy.wait(60), "the index creation never waited for the peer's lock",
+            )
         finally:
             release_file.write_text("go")
-            proc.join(timeout=60)
+            if migration.ident is not None:
+                migration.join(timeout=60)
+        self.assertFalse(migration.is_alive())
+        self.assertEqual(len(outcome), 1)
+        if outcome[0] is not None:
+            raise outcome[0]
+        proc.join(timeout=60)
         self.assertEqual(proc.exitcode, 0)
         self._assert_repaired()
+        # The seven rows before, and the peer's late row, each kept once.
+        self.assertEqual(
+            sorted(self._event_json()), sorted([*before, '{"type": "late-dup"}']),
+        )
 
 
 class TestRepairJoinsCallersTransaction(_MigrationRaceBase):
@@ -315,7 +382,7 @@ class TestRepairJoinsCallersTransaction(_MigrationRaceBase):
         # its own BEGIN IMMEDIATE; the repair must join that
         # transaction instead of nesting a second BEGIN (which sqlite
         # would refuse).
-        conn = sqlite3.connect(
+        conn = db_files.connect(
             th._DB_PATH, timeout=30, isolation_level=None,
         )
         try:

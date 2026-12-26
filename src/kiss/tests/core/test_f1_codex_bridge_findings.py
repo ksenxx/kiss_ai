@@ -53,15 +53,18 @@ from kiss.server.json_printer import JsonPrinter
 from kiss.server.task_runner import _TaskRunnerMixin
 from kiss.tests.core.test_audit1018_codex_bridge_stop import (
     HOLD_STARTED,
+    LATE_CALLS,
     RELEASE_HOLD,
     _call,
     _reply,
     _schema,
     hold_until_released,
+    later,
 )
 from kiss.tests.core.test_audit1101_c2_vision_bridge import _vision_endpoint
 from kiss.tests.core.test_codex_mcp_bridge import snapshot
 from kiss.tests.core.test_vision_bridge_2026_10_31 import _vision_turn
+from kiss.tests.lock_injection import stop_as_it_takes_its_lock
 
 EXECUTED: list[str] = []
 
@@ -266,36 +269,12 @@ def _hold_then_raise(name: str, args: dict[str, Any]) -> Verdict:
     raise RuntimeError("late hook failure")
 
 
-def test_a_call_abandoned_by_the_stop_leaves_the_fatal_error_alone_when_it_raises() -> None:
+def test_an_abandoned_call_that_raises_records_its_error_on_its_own_turn_only() -> None:
     """The next turn replaces the turn record before its bridge opens; an abandoned
     call of the previous turn that raises after that must not touch the new record, or
-    the new turn ends with the old turn's error."""
-    HOLD_STARTED.clear()
-    RELEASE_HOLD.clear()
-    stop = threading.Event()
-    agent = KISSAgent("abandoned bridge call that raises")
-    agent._reset("codex/gpt-5.5", True, 10, 10.0, None, verbose=False)
-    agent.function_map = {"noop": noop}
-    agent._cached_tools_schema = _schema("noop")
-    agent.tool_call_hook = _hold_then_raise
-    stop_signal.set_thread_stop_event(stop)
-    try:
-        with agent._native_tools_exposed():
-            bridge = _bridge_of(agent)
-            client = _call(bridge, "noop")
-            assert HOLD_STARTED.wait(5)
-            stop.set()
-        agent._native_turn = NativeTurn()  # what the next turn's _execute_step does
-        RELEASE_HOLD.set()
-        assert "error" in _reply(client)
-    finally:
-        RELEASE_HOLD.set()
-        stop_signal.set_thread_stop_event(None)
-    assert agent._native_turn.error is None, "the abandoned call's error leaked into the next turn"
+    the new turn ends with the old turn's error.
 
-
-def test_an_abandoned_call_that_raises_records_its_error_on_its_own_turn_only() -> None:
-    """The race a "publish unless the bridge has closed" check cannot rule out: the
+    The race a "publish unless the bridge has closed" check cannot rule out: the
     handler passes the check, the Stop closes the bridge and the next turn resets the
     error, then the handler publishes.  With the error on the turn's own record there
     is no shared slot to race for: the abandoned turn keeps the error, the running
@@ -513,6 +492,41 @@ def test_a_served_calls_picture_is_described_under_the_limits_of_its_turn(
     assert HOOK_CALLS == [None], "the abandoned call's description asked the next run's hook"
     assert len(endpoint.requests) == 1, "a description was bought for a call nobody waits for"
     assert reply == {"error": "KISSError: KISS Error: The turn has ended."}
+
+
+class _SpentFromTheSecondAsk(_LimitHooks):
+    """A run's ``budget_check_hook`` that finds the budget spent from its second call on."""
+
+    def budget(self) -> None:
+        """Check the parent's budget: recorded; raises unless it is the first check."""
+        self.spent = bool(self.calls)
+        super().budget()
+
+
+def test_a_limit_hit_before_a_served_calls_description_refuses_the_turns_next_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The limit check before a served call's picture is described runs on the bridge's thread
+    once the executor has returned.  Its fatal error reached the bridge only, not the turn's
+    record, so the next call of the turn still ran its tool before its own limit check failed.
+    The error is the turn's, as the one of the check that follows a call: the next call is
+    refused and its tool not run."""
+    LATE_CALLS.clear()
+    agent = KISSAgent("limit hit before a description")
+    agent._reset("codex/gpt-5.5", True, 10, 10.0, None, verbose=False)
+    agent.function_map = {"snapshot": snapshot, "later": later}
+    agent._cached_tools_schema = _schema("snapshot", "later")
+    agent.budget_check_hook = _SpentFromTheSecondAsk().budget
+    with _vision_endpoint(monkeypatch, []) as endpoint, agent._native_tools_exposed():
+        bridge = _bridge_of(agent)
+        spent = {"error": "BudgetExceededError: KISS Error: the task's budget is spent"}
+        assert _reply(_call(bridge, "snapshot")) == spent
+        refused = _reply(_call(bridge, "later"))
+    error = agent._native_turn.error
+    assert isinstance(error, BudgetExceededError)
+    assert LATE_CALLS == [], "a tool ran after the turn's fatal limit error"
+    assert refused == {"error": f"KISSError: KISS Error: The run is ending: {error}"}
+    assert endpoint.requests == [], "a description was bought past the budget"
 
 
 def _hold_the_credit(frame: Any, event: str, arg: Any) -> None:
@@ -760,6 +774,41 @@ def test_a_per_panel_stop_landing_in_the_closing_wait_still_closes_the_turn() ->
     assert not owner.is_alive()
     assert outcome == ["ToolCallInterrupted"], "the injected Stop must still end the run"
     assert closed_at_exit == [True], "the owner left the turn open"
+
+
+def test_a_stop_landing_as_the_close_sets_the_event_still_closes_the_turn() -> None:
+    """The closing ``turn.closed.set()`` enters the event's condition, a Python
+    ``with`` a Stop can be raised after (gh-74174): a bare set left that lock held
+    and the event unset, and the loop's retry then blocked for good on the lock
+    its own thread held, ``turn.lock`` taken.  The set is made through
+    ``call_without_injection``: the Stop is raised once it has returned."""
+    agent = KISSAgent("stop as the turn closes")
+    agent._reset("codex/gpt-5.5", True, 10, 10.0, None, verbose=False)
+    agent.function_map = {"noop": noop}
+    agent._cached_tools_schema = _schema("noop")
+    turn = agent._native_turn
+    outcome: list[str] = []
+    hook = stop_as_it_takes_its_lock(
+        threading.Event.set, locked_call, inspect.unwrap(KISSAgent._native_tools_exposed),
+    )
+
+    def own_the_turn() -> None:
+        try:
+            with agent._native_tools_exposed():
+                sys.setprofile(hook)
+        except KeyboardInterrupt:
+            outcome.append("KeyboardInterrupt")
+        finally:
+            sys.setprofile(None)
+
+    owner = threading.Thread(target=own_the_turn, daemon=True)
+    owner.start()
+    owner.join(10)
+    assert not owner.is_alive(), "the close blocked on the event lock its own Stop left held"
+    assert outcome == ["KeyboardInterrupt"], "the Stop must still end the run"
+    assert turn.closed.is_set()
+    assert turn.lock.acquire(timeout=1), "the turn lock was left held"
+    turn.lock.release()
 
 
 def _probe(bridge: ToolBridge, payload: dict[str, Any]) -> dict[str, Any]:

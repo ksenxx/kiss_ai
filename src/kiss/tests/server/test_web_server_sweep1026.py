@@ -78,16 +78,19 @@ class TestUrlFileWritersOrdered(_LiveServerCase):
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
         gate = threading.Event()
-        blocker = loop.run_in_executor(None, gate.wait)
+        # Bounded, and set on every exit: the gate holds the pool's only worker.
+        blocker = loop.run_in_executor(None, gate.wait, 30)
         self.server._active_url = OLD
         publish = asyncio.create_task(self.server._publish_tunnel_url(NEW))
-        await asyncio.sleep(0)
-        self.assertFalse(publish.done())
-        self.server._republish_urls()
-        assert self.server._republish_task is not None
-        gate.set()
-        await blocker
-        await publish
+        try:
+            await asyncio.sleep(0)
+            self.assertFalse(publish.done())
+            self.server._republish_urls()
+            assert self.server._republish_task is not None
+        finally:
+            gate.set()
+            self.assertTrue(await blocker)
+            await publish
         await self.server._republish_task
         await loop.run_in_executor(None, _nothing)
         self.assertEqual(self._url_file()["tunnel"], NEW)
@@ -131,7 +134,13 @@ class TestUrlFileAtShutdown(_LiveServerCase):
             deadline = asyncio.get_running_loop().time() + 20
             while not self.server._tunnel_stopped and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.02)
+            self.assertTrue(
+                self.server._tunnel_stopped or stop.done(), "the shutdown never reached the removal"
+            )
+            # The removal follows ``_tunnel_stopped``: let a removal that
+            # ignores the held writer finish before the writer goes on.
             await asyncio.wait({stop}, timeout=1.0)
+            self.assertFalse(pause.expired, "the writer was released before the shutdown raced it")
             pause.release()
             await asyncio.wait_for(stop, 30)
         await asyncio.to_thread(self._join_url_writers)

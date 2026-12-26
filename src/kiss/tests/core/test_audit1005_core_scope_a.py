@@ -48,7 +48,7 @@ from kiss.core.user_config import (
     load_api_keys,
     load_api_keys_readonly,
 )
-from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only
+from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only, source_pinned_env
 
 _SYMLINK = posix_only("adopt_legacy_file leaves a symlink only off Windows")
 _PERMISSIONS = pytest.mark.skipif(
@@ -144,7 +144,7 @@ def test_processes_racing_to_adopt_the_same_file_agree(tmp_path: Path) -> None:
     (tmp_path / "sorcar.db-wal").write_text("wal")
     new = tmp_path / "history.db"
     go = tmp_path / "go"
-    env = {**os.environ, "KISS_HOME": str(tmp_path.parent / "home")}
+    env = source_pinned_env(KISS_HOME=str(tmp_path.parent / "home"))
     racers: list[subprocess.Popen[str]] = []
     try:
         for _ in range(4):

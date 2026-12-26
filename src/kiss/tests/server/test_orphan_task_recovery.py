@@ -40,7 +40,10 @@ the row helpers imported below.
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 import threading
+import time
 from typing import Any
 from unittest import TestCase
 
@@ -50,7 +53,12 @@ from kiss.tests.agents.sorcar.test_orphan_task_recovery import (
     _disown,
     _insert_sentinel_row,
     _row_result,
+    _set_timestamp,
 )
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.pause import Pause, any_call
+
+KILLED = "Task terminated unexpectedly (process killed)"
 
 
 def _row_usage(task_id: str) -> tuple[float, int, int]:
@@ -113,7 +121,19 @@ def _make_server() -> Any:
 
 
 class TestOrphanTaskRecovery(TestCase):
-    """Verify the startup sweep replaces stale sentinels."""
+    """Verify the startup sweep replaces stale sentinels.
+
+    Every test boots against a private database, so a row one test
+    leaves for a later sweep never reaches another test's counts.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="kiss_orphan_boot_")
+        self.saved = redirect_persistence(self.tmp)
+
+    def tearDown(self) -> None:
+        restore_persistence(self.saved)
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_sweep_idempotent_on_repeat_boot(self) -> None:
         """Booting the server twice must not corrupt the recovered
@@ -124,11 +144,11 @@ class TestOrphanTaskRecovery(TestCase):
             "double-boot orphan",
             chat_id="recovery-test-chat-2",
         )
+        _disown(orphan_id)  # a row of a prior, DEAD daemon (see :func:`_disown`)
         _make_server()
-        first_result = _row_result(orphan_id)
+        assert _row_result(orphan_id) == KILLED
         _make_server()
-        second_result = _row_result(orphan_id)
-        assert first_result == second_result, (
+        assert _row_result(orphan_id) == KILLED, (
             "second sweep must not modify already-recovered rows"
         )
 
@@ -174,26 +194,35 @@ class TestOrphanTaskRecovery(TestCase):
     ) -> None:
         """End-to-end variant of the sweep-vs-new-task race.
 
-        Construct the server (spawning the background sweep thread),
-        then IMMEDIATELY insert a fresh sentinel row — exactly what
-        ``ChatSorcarAgent.run`` does when a task starts right after
-        boot.  Whatever order the sweep's UPDATE lands in relative to
-        the insert, the fresh row must survive with its sentinel
-        intact so the worker's cleanup ``finally`` (or the shutdown
-        helper's pre-emptive persist) can write the truthful result.
+        The background sweep is held before its SQL read while a task
+        starts right after boot, exactly what ``ChatSorcarAgent.run``
+        does.  The fresh row is disowned, so only the boot-time cut-off
+        protects it: it must survive with its sentinel intact so the
+        worker's cleanup ``finally`` (or the shutdown helper's
+        pre-emptive persist) can write the truthful result, while an
+        older disowned control row is recovered by the same sweep.
         """
         os.environ.setdefault("KISS_WORKDIR", "/tmp")
         from kiss.server.server import AgentServer
 
-        server = AgentServer()
-        fresh_id = _insert_sentinel_row(
-            "task racing the boot sweep",
-            chat_id="recovery-test-chat-7",
-        )
+        stale_id = _insert_sentinel_row("task of a dead daemon", chat_id="recovery-test-chat-7")
+        _disown(stale_id)
+        _set_timestamp(stale_id, time.time() - 600)
+        with Pause(_persistence._recover_orphaned_tasks.__code__, any_call) as held:
+            server = AgentServer()
+            assert held.paused.wait(10), "the boot sweep never started"
+            fresh_id = _insert_sentinel_row(
+                "task racing the boot sweep",
+                chat_id="recovery-test-chat-7",
+            )
+            _disown(fresh_id)
+            _set_timestamp(fresh_id, time.time() + 600)  # strictly after boot
         thread = server._orphan_sweep_thread
         assert thread is not None
         thread.join(timeout=30)
         assert not thread.is_alive(), "orphan sweep did not finish"
+        assert not held.expired
+        assert _row_result(stale_id) == KILLED
         assert _row_result(fresh_id) == "Agent Failed Abruptly", (
             "regression: the background boot sweep rewrote a task row "
             "created after server construction"

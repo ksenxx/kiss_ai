@@ -30,8 +30,8 @@ No mocks, patches, fakes, or test doubles.
 from __future__ import annotations
 
 import os
-import shutil
-import tempfile
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -44,30 +44,25 @@ from kiss.agents.sorcar.persistence import (
     _load_chat_context_text,
     _save_task_result,
 )
-from kiss.tests.conftest import posix_only
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
+from kiss.tests.conftest import posix_only, source_pinned_env
 
+# Run by a child whose KISS_HOME is another directory: records a task and its result
+# under chat ``argv[1]`` and closes its connection, so the database file holds them.
+_NEW_DB_SCRIPT = """
+import sys
 
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
+from kiss.agents.sorcar import persistence
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._DB_PATH, th._KISS_DIR = self.saved
-        th._invalidate_chat_context_cache("")
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+task_id, _ = persistence._add_task("new-db task", sys.argv[1])
+persistence._save_task_result("new-db result", task_id=task_id)
+persistence._get_db().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+persistence._close_thread_db()
+"""
 
 
 @posix_only("unlinking a SQLite file another connection holds open")
-class TestChatContextCacheDbReplace(_TempDbTestBase):
+class TestChatContextCacheDbReplace(TempDbTestBase):
     """The stale-cache-after-external-DB-removal bug and its guard rails."""
 
     def _delete_db_files_externally(self) -> None:
@@ -100,9 +95,19 @@ class TestChatContextCacheDbReplace(_TempDbTestBase):
         _save_task_result("old-db result", task_id=task_id)
         assert "old-db task" in _load_chat_context_text(chat_id)
 
-        self._delete_db_files_externally()
-        replacement_id, _ = _add_task("new-db task", chat_id)
-        _save_task_result("new-db result", task_id=replacement_id)
+        # Another program writes the new database; this process makes no persistence
+        # call, so nothing here evicts the cached text before the read below.
+        new_home = Path(self.tmpdir) / "new-home"
+        child = subprocess.run(
+            [sys.executable, "-c", _NEW_DB_SCRIPT, chat_id],
+            env=source_pinned_env(KISS_HOME=str(new_home)),
+            capture_output=True, text=True, timeout=120,
+        )
+        assert child.returncode == 0, child.stderr
+        for suffix in ("-wal", "-shm"):
+            Path(str(th._DB_PATH) + suffix).unlink(missing_ok=True)
+        os.replace(new_home / "history.db", th._DB_PATH)
+        assert "old-db task" in th._chat_context_text_cache[chat_id][0]
 
         fresh = _load_chat_context_text(chat_id)
         assert "new-db task" in fresh

@@ -6,7 +6,7 @@
 
 The webapp served by a local ``RemoteAccessServer`` is opened in a
 real headless Chromium under its normal autoplay policy (no flag): the
-user picks the registered machine "box" in the bottom strip, types a
+user picks the registered machine "box" in the top strip, types a
 task and presses Enter, as they would.  The page plays
 ``media/chat-send.mp3`` for the message it just sent
 (``playSendSound`` in ``main.js``).  "box" is a second daemon with
@@ -96,7 +96,7 @@ SEND_CLIP = "/media/chat-send.mp3?v="
 
 # The peak and the RMS level of the clip at a URL, decoded by the browser.
 _CLIP_LEVEL_JS = """async (url) => {
-  const bytes = await (await fetch(url)).arrayBuffer();
+  const bytes = await (await fetch(url, {signal: AbortSignal.timeout(15000)})).arrayBuffer();
   const clip = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(bytes);
   const samples = clip.getChannelData(0);
   let peak = 0;
@@ -184,12 +184,15 @@ async def _until(page: Page, condition: str) -> None:
     """Wait until the JavaScript expression *condition* holds in *page*.
 
     Asked from here every time: a page in the background draws no frame,
-    and ``wait_for_function`` asks once per frame.
+    and ``wait_for_function`` asks once per frame.  The 30 s bound
+    covers each ``evaluate`` as well, which itself waits without one.
     """
-    deadline = time.monotonic() + 30
-    while not await page.evaluate(condition):
-        assert time.monotonic() < deadline, f"never held: {condition}"
-        await asyncio.sleep(0.05)
+    try:
+        async with asyncio.timeout(30):
+            while not await page.evaluate(condition):
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        raise AssertionError(f"never held: {condition}") from None
 
 
 async def _raised(page: Page, count: int) -> list[list[Any]]:
@@ -201,13 +204,16 @@ async def _raised(page: Page, count: int) -> list[list[Any]]:
 
 async def _raised_by(pages: list[Page], count: int) -> list[int]:
     """How many notifications each of *pages* raised, once they raised *count* in all."""
-    deadline = time.monotonic() + 30
-    while True:
-        raised = [len(await page.evaluate("window.__raised")) for page in pages]
-        if sum(raised) >= count:
-            return raised
-        assert time.monotonic() < deadline, f"raised {raised}, not {count} in all"
-        await asyncio.sleep(0.05)
+    raised: list[int] = []
+    try:
+        async with asyncio.timeout(30):
+            while True:
+                raised = [len(await page.evaluate("window.__raised")) for page in pages]
+                if sum(raised) >= count:
+                    return raised
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        raise AssertionError(f"raised {raised}, not {count} in all") from None
 
 
 async def _real_focus(page: Page) -> None:
@@ -241,7 +247,7 @@ _CONTEXT: dict[str, Any] = {
     "ignore_https_errors": True, "service_workers": "block",
     "viewport": {"width": 1280, "height": 900},
 }
-# Whether the bottom strip offers the registered machine "box": the page has
+# Whether the top strip offers the registered machine "box": the page has
 # heard from its daemon.
 _BOX_LISTED_JS = (
     "() => [...document.querySelectorAll('#chat-machine option')].some(o => o.value === 'box')"
@@ -516,7 +522,8 @@ class TestChatSoundsLive(RemoteTabsHarness):
                 # The clips are soft: a peak under a quarter of full scale,
                 # an RMS level under half of what the clip had at first.
                 for clip_url, name in ((send_url, "send"), (url, "receive")):
-                    peak, rms = await page.evaluate(_CLIP_LEVEL_JS, clip_url)
+                    async with asyncio.timeout(SETTLES_WITHIN):
+                        peak, rms = await page.evaluate(_CLIP_LEVEL_JS, clip_url)
                     self.assertLess(peak, 0.25, clip_url)
                     self.assertGreater(peak, 0.05, f"{clip_url}: no sound in it")
                     self.assertLess(rms, LOUD_RMS[name] / 2, clip_url)
@@ -598,40 +605,47 @@ class TestChatSoundsLive(RemoteTabsHarness):
                 # The clip's download is held back: play() stays pending.
                 held: list[Any] = []
                 await page.route(f"**{CLIP}*", lambda route: held.append(route))
-                await self._type_task_for_box(page, tab, "Say hello")
-                await page.wait_for_function(
-                    "() => window.__audioElements.length === 1"
-                    " && window.__audioElements[0].readyState === 0"
-                    " && !window.__audioElements[0].paused",
-                )
-                self.assertEqual(await page.evaluate("window.__audioElements[0].src"), clip_url)
-                await page.evaluate("() => window.__audioElements[0].pause()")
-                # The page's `pause` handler retires the player (its source
-                # emptied); the pending play() is then rejected.
-                await page.wait_for_function(
-                    "() => window.__audioElements[0].getAttribute('src') === ''",
-                )
-                await asyncio.sleep(0.5)
-                self.assertEqual(
-                    await page.evaluate("window.__audioElements.length"),
-                    1,
-                    "BUG - the rejection of the retired player's play() made another player",
-                )
-                loaded = [
-                    ev.get("url")
-                    for evs in log.events.values()
-                    for ev in evs
-                    if ev.get("event") == "kLoad"
-                ]
-                # (The "sent" player of the typed task is logged a second
-                # after it was made, which may be later than this.)
-                self.assertLessEqual(set(loaded), {clip_url, send_url}, log.events)
-                self.assertIn(clip_url, loaded, log.events)
-                # The clip reachable again, the next finish sounds, once.
-                await page.unroute(f"**{CLIP}*")
-                for route in held:
+                try:
+                    await self._type_task_for_box(page, tab, "Say hello")
+                    await page.wait_for_function(
+                        "() => window.__audioElements.length === 1"
+                        " && window.__audioElements[0].readyState === 0"
+                        " && !window.__audioElements[0].paused",
+                    )
+                    self.assertEqual(
+                        await page.evaluate("window.__audioElements[0].src"), clip_url,
+                    )
+                    await page.evaluate("() => window.__audioElements[0].pause()")
+                    # The page's `pause` handler retires the player (its source
+                    # emptied); the pending play() is then rejected.
+                    await page.wait_for_function(
+                        "() => window.__audioElements[0].getAttribute('src') === ''",
+                    )
+                    await asyncio.sleep(0.5)
+                    self.assertEqual(
+                        await page.evaluate("window.__audioElements.length"),
+                        1,
+                        "BUG - the rejection of the retired player's play() made another player",
+                    )
+                    loaded = [
+                        ev.get("url")
+                        for evs in log.events.values()
+                        for ev in evs
+                        if ev.get("event") == "kLoad"
+                    ]
+                    # (The "sent" player of the typed task is logged a second
+                    # after it was made, which may be later than this.)
+                    self.assertLessEqual(set(loaded), {clip_url, send_url}, log.events)
+                    self.assertIn(clip_url, loaded, log.events)
+                finally:
+                    # The clip reachable again; a held request left pending
+                    # would outlive the browser in Playwright's route handler.
                     with contextlib.suppress(PlaywrightError):
-                        await route.abort()
+                        await page.unroute(f"**{CLIP}*")
+                    for route in held:
+                        with contextlib.suppress(PlaywrightError):
+                            await route.abort()
+                # The next finish sounds, once.
                 await self._type_task_for_box(page, tab, "Say hello again")
                 await log.wait_played(1)
                 self._assert_sounded(log, 1, url)

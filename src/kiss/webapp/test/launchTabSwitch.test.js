@@ -30,12 +30,10 @@ const {
   stubRaf,
   tabIds,
 } = require('./simplify2_harness');
-const {freezeClock} = require('./history_helpers');
+// The pages' clock stays at FROZEN_NOW_MS: a launch lasts 15 s of it,
+// so a slow run cannot end one, and only testLaunchWindowExpires moves it.
+const {freezeClock, FROZEN_NOW_MS} = require('./history_helpers');
 const {activeTabId} = require('./subagent_tab_helpers');
-
-// The pages' clock stays at this instant: a launch lasts 15 s of it, so a
-// slow run cannot end one, and only testLaunchWindowExpires moves it.
-const FROZEN_NOW_MS = 1_700_500_000_000;
 
 // A launched window whose backend is live. `daemonStatus connected` is how
 // the socket shim announces that: it synthesises it the moment the password

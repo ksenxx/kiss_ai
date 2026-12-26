@@ -26,6 +26,7 @@ exactly as the install.sh tests stub ``git`` and ``curl``.
 """
 
 import asyncio
+import functools
 import json
 import os
 import platform
@@ -41,6 +42,7 @@ from pathlib import Path
 
 from websockets.asyncio.server import ServerConnection
 
+from kiss.core.processes import kill_env_marked
 from kiss.tests.conftest import posix_only
 from kiss.tests.local_ws import fake_daemon
 
@@ -86,10 +88,11 @@ TOOLS = ["bash", "date", "dirname", "basename", "sed", "id", "mkdir", "ls", "chm
          "sleep", "ps", "tr", "env", "head", "tail", "mv", "wc", "cat", "nohup"]
 
 
-async def _busy_daemon(ws: ServerConnection) -> None:
-    """Answer the probe's ``activeTasksQuery`` with one task in flight."""
-    await ws.recv()
+async def _busy_daemon(answered: list[dict], ws: ServerConnection) -> None:
+    """Answer the probe's query with one task in flight, appending it to *answered*."""
+    query = json.loads(await ws.recv())
     await ws.send(json.dumps({"type": "activeTasksResponse", "count": 1, "tabs": ["t"]}))
+    answered.append(query)
 
 
 class ReinstallWhenIdleTest(unittest.TestCase):
@@ -97,6 +100,8 @@ class ReinstallWhenIdleTest(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="kiss-reinstall-test-"))
+        # Cleanups run last-in first-out: the tree goes after every process that uses it.
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.checkout = self.root / "checkout"
         (self.checkout / "scripts").mkdir(parents=True)
         shutil.copy(SCRIPT, self.checkout / "scripts" / SCRIPT.name)
@@ -111,6 +116,9 @@ class ReinstallWhenIdleTest(unittest.TestCase):
         # state directory that holds one (the stand-in probe never reads it).
         self.kiss_endpoint = self.endpoint(self.home / ".kiss")
         self.label = f"kiss-reinstall-test-{os.getpid()}-{time.time_ns()}"
+        # Every worker of this test, and each command it started, carries the label in
+        # its environment, however it was detached: a failed test leaves none running.
+        self.addCleanup(kill_env_marked, f"KISS_REINSTALL_LABEL={self.label}")
         self.script = self.checkout / "scripts" / SCRIPT.name
         # The helper's temp directory: it logs in the agents' temp directory
         # there (kiss-tmp), never in the checkout.
@@ -124,18 +132,9 @@ class ReinstallWhenIdleTest(unittest.TestCase):
             "TMPDIR": str(self.tmp),
             "KISS_REINSTALL_LABEL": self.label,
             "KISS_REINSTALL_POLL_SECONDS": "0.1",
+            # A worker a failed test leaves behind gives up after five minutes.
+            "KISS_REINSTALL_DEADLINE_SECONDS": "300",
         }
-
-    def tearDown(self):
-        # A worker a failed test left behind would otherwise poll a deleted
-        # checkout until its 4 h deadline.
-        if platform.system() == "Darwin":
-            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{self.label}"],
-                           capture_output=True, check=False)
-        pidfile = self.checkout / "worker-pid"
-        if pidfile.exists():
-            subprocess.run(["kill", pidfile.read_text().strip()], capture_output=True, check=False)
-        shutil.rmtree(self.root, ignore_errors=True)
 
     def app_python(self, state_dir, app):
         """Make this interpreter the python of app *app* in state directory *state_dir*."""
@@ -163,13 +162,14 @@ class ReinstallWhenIdleTest(unittest.TestCase):
         (self.checkout / "install-outcomes").write_text("".join(o + "\n" for o in outcomes))
 
     def run_worker(self, **env):
+        """Run the worker in the foreground with the test environment and *env*."""
         return subprocess.run(["/bin/bash", str(self.script), "--worker"], env={**self.env, **env},
                               capture_output=True, text=True, timeout=60)
 
     def wait_for_log(self, needle, timeout=30):
         """Return the worker log once ``needle`` appears in it."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if self.log.exists() and needle in self.log.read_text():
                 return self.log.read_text()
             time.sleep(0.1)
@@ -203,7 +203,8 @@ class ReinstallWhenIdleTest(unittest.TestCase):
         # 6 probes before attempt 1 (see above), 3 idle probes before attempt 2.
         self.assertEqual(self.probes(), 9)
         transcript = (self.logdir / f"{self.label}.install-1.log").read_text()
-        self.assertIn("args: --non-interactive", transcript)
+        # A developer's install: one without --dev would delete the checkout.
+        self.assertIn("args: --non-interactive --dev", transcript)
         # The agents' temp directory is the user's alone, as kiss.core.kiss_tmp
         # makes it, and nothing was written into the checkout's tmp/.
         self.assertEqual(stat.S_IMODE((self.tmp / "kiss-tmp").stat().st_mode), 0o700)
@@ -273,6 +274,7 @@ class ReinstallWhenIdleTest(unittest.TestCase):
             return worker.wait(timeout=60)
         finally:
             worker.kill()
+            worker.wait(timeout=30)
 
     def test_worker_makes_its_log_directory_again_when_the_temp_directory_was_emptied(self):
         """The job waits for hours, and a temp directory can be emptied meanwhile.
@@ -298,6 +300,18 @@ class ReinstallWhenIdleTest(unittest.TestCase):
         result = self.run_worker()
         self.assertEqual(result.returncode, 0, self.log.read_text())
         self.assertIn("done.", self.log.read_text())
+        self.assertEqual(self.transcripts(), [f"{self.label}.install-1.log"])
+
+    def test_worker_accepts_an_update_the_running_daemon_took_over(self):
+        """install.sh exits 0 having left a move to another Python line to kiss-web."""
+        self.arrange(busy_probes=[], outcomes=[
+            "it installs the update itself once no task is in flight, and starts none meanwhile",
+            "kiss-web is up (1s): http://localhost:8787",
+        ])
+        result = self.run_worker()
+        log = self.log.read_text()
+        self.assertEqual(result.returncode, 0, log)
+        self.assertIn("kiss-web took the update over and installs it once idle; done.", log)
         self.assertEqual(self.transcripts(), [f"{self.label}.install-1.log"])
 
     def test_worker_asks_every_state_directory_through_its_own_app(self):
@@ -342,10 +356,12 @@ class ReinstallWhenIdleTest(unittest.TestCase):
         self.assertEqual(self.probes(), 0)
         self.assertEqual(self.transcripts(), [f"{self.label}.install-1.log"])
 
-    async def worker_beside_a_busy_daemon(self, endpoint_file):
-        """Run the worker, with a 2 s deadline, while a daemon at *endpoint_file* has a task."""
-        async with fake_daemon(self.root, _busy_daemon, endpoint_file=endpoint_file):
-            return await asyncio.to_thread(self.run_worker, KISS_REINSTALL_DEADLINE_SECONDS="2")
+    async def worker_beside_a_busy_daemon(self, endpoint_file, answered):
+        """Run the worker, with a 3 s deadline, while a daemon at *endpoint_file* has a task
+        (each query it answers is appended to *answered*)."""
+        handler = functools.partial(_busy_daemon, answered)
+        async with fake_daemon(self.root, handler, endpoint_file=endpoint_file):
+            return await asyncio.to_thread(self.run_worker, KISS_REINSTALL_DEADLINE_SECONDS="3")
 
     def test_worker_waits_for_a_busy_daemon_in_a_brand_home(self):
         """The real probe, a daemon with a task in ``~/.s10s``: ``install.sh`` must not run."""
@@ -358,11 +374,14 @@ class ReinstallWhenIdleTest(unittest.TestCase):
         python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
         python.chmod(0o755)
         self.arrange(busy_probes=[], outcomes=["kiss-web is up (1s): http://localhost:8787"])
+        answered: list[dict] = []
         result = asyncio.run(
-            self.worker_beside_a_busy_daemon(self.home / ".s10s" / "sorcar-local.json")
+            self.worker_beside_a_busy_daemon(self.home / ".s10s" / "sorcar-local.json", answered)
         )
         log = self.log.read_text()
         self.assertEqual(result.returncode, 2, log)
+        # The busy answer came from the daemon, not from a probe that could not reach it.
+        self.assertIn("activeTasksQuery", [query.get("type") for query in answered], log)
         self.assertIn("deadline reached without an idle window; giving up.", log)
         self.assertEqual(self.transcripts(), [])
 
@@ -390,10 +409,52 @@ class ReinstallWhenIdleTest(unittest.TestCase):
 
     def test_worker_gives_up_at_the_deadline_while_tasks_stay_in_flight(self):
         self.arrange(busy_probes="all", outcomes=["kiss-web is up (1s): http://localhost:8787"])
-        result = self.run_worker(KISS_REINSTALL_DEADLINE_SECONDS="1")
+        # A poll interval longer than the deadline is cut short at the deadline.
+        started = time.monotonic()
+        result = self.run_worker(KISS_REINSTALL_DEADLINE_SECONDS="1",
+                                 KISS_REINSTALL_POLL_SECONDS="30")
+        self.assertLess(time.monotonic() - started, 15)
         self.assertEqual(result.returncode, 2)
         self.assertIn("deadline reached without an idle window; giving up.", self.log.read_text())
         self.assertEqual(self.transcripts(), [])
+
+    def test_worker_refuses_an_interval_sleep_cannot_take(self):
+        """An interval of 0 or ``abc`` made every poll a busy loop, ``inf`` never returned."""
+        for poll, deadline in (("0", "5"), ("abc", "5"), ("inf", "5"), ("1", "1.5")):
+            result = self.run_worker(KISS_REINSTALL_POLL_SECONDS=poll,
+                                     KISS_REINSTALL_DEADLINE_SECONDS=deadline)
+            self.assertEqual(result.returncode, 2, (poll, deadline))
+            self.assertIn("must be a positive number", result.stderr)
+        self.assertEqual(self.probes(), 0)
+
+    def test_worker_reads_shorthand_numbers_and_stops_when_sleep_fails(self):
+        """``.1`` is sleep's 0.1 and ``08`` eight seconds (not octal); a sleep that fails ends
+        the worker instead of making each poll, or each retry after a deferral, a busy loop."""
+        self.arrange(busy_probes=[], outcomes=["kiss-web is up (1s): http://localhost:8787"])
+        result = self.run_worker(KISS_REINSTALL_POLL_SECONDS=".1",
+                                 KISS_REINSTALL_DEADLINE_SECONDS="08")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.probes(), 3)
+        bindir = self.root / "sleep-bin"
+        bindir.mkdir()
+        (bindir / "sleep").write_text(
+            '#!/bin/bash\nn=$(cat "$SLEEP_COUNT" 2>/dev/null || echo 0)\n'
+            'echo $((n + 1)) > "$SLEEP_COUNT"\n'
+            f'[ "$n" -lt "$SLEEP_WORKS" ] && exec {shutil.which("sleep")} "$@"\nexit 1\n')
+        (bindir / "sleep").chmod(0o755)
+        self.arrange(busy_probes=[], outcomes=[
+            "kiss-web has tasks in flight; restart deferred (re-run this script once they finish).",
+        ])
+        # Sleep fails at once (while sampling), then on its third call (after the deferral).
+        for works, probes in ((0, 4), (2, 7)):
+            result = self.run_worker(PATH=f"{bindir}:{os.environ['PATH']}", SLEEP_WORKS=str(works),
+                                     SLEEP_COUNT=str(self.root / f"sleeps-{works}"),
+                                     KISS_REINSTALL_DEADLINE_SECONDS="30")
+            self.assertEqual(result.returncode, 1, self.log.read_text())
+            self.assertEqual(self.probes(), probes)
+        transcript = (self.logdir / f"{self.label}.install-1.log").read_text()
+        self.assertIn("restart deferred", transcript)
+        self.assertEqual(self.log.read_text().count("sleep 0.1 failed; giving up."), 2)
 
     # ---- launcher branches -------------------------------------------------
 
@@ -446,7 +507,6 @@ class ReinstallWhenIdleTest(unittest.TestCase):
             "  shift\n"
             "done\n"
             "nohup env -i \"${exports[@]}\" \"$@\" </dev/null >/dev/null 2>&1 &\n"
-            f"echo $! > '{self.checkout}/worker-pid'\n"
         )
         result = self.run_launcher(
             self.stubs_for("Linux", **{"systemd-run": systemd_run}), KISS_HOME=str(elsewhere),
@@ -473,8 +533,7 @@ class ReinstallWhenIdleTest(unittest.TestCase):
         self.arrange(busy_probes=[], outcomes=["kiss-web is up (1s): http://localhost:8787"])
         setsid = ("#!/bin/bash\n[ \"$1\" = -f ] && shift\n"
                   f"printf '%s\\n' \"$@\" > '{self.checkout}/setsid-args'\n"
-                  "\"$@\" &\n"
-                  f"echo $! > '{self.checkout}/worker-pid'\n")
+                  "\"$@\" &\n")
         result = self.run_launcher(self.stubs_for("Linux", setsid=setsid))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"Detached job {self.label}", result.stdout)
@@ -516,9 +575,11 @@ class ReinstallWhenIdleTest(unittest.TestCase):
         in ``launchctl list``.
         """
         domain = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}"],
-                                capture_output=True, check=False)
+                                capture_output=True, check=False, timeout=30)
         if domain.returncode != 0:
             self.skipTest("no launchd GUI domain for this user (not a logged-in session)")
+        self.addCleanup(subprocess.run, ["launchctl", "bootout", f"gui/{os.getuid()}/{self.label}"],
+                        capture_output=True, check=False, timeout=30)
         self.arrange(busy_probes=[0], outcomes=["kiss-web is up (1s): http://localhost:8787"])
         result = self.run_launcher(os.environ["PATH"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -526,14 +587,17 @@ class ReinstallWhenIdleTest(unittest.TestCase):
         log = self.wait_for_log("done.")
         self.assertIn("worker started", log)
         probes_at_done = self.probes()
-        time.sleep(3)  # launchd restarted the submit-job within a second
+        # launchd restarted the submit-job within a second; a label that is gone
+        # cannot be restarted, so once it is gone the counts are final.
+        deadline = time.monotonic() + 30
+        while self.label in subprocess.run(["launchctl", "list"], capture_output=True, text=True,
+                                           check=True, timeout=30).stdout:
+            self.assertLess(time.monotonic(), deadline, "the one-shot job must unload its label")
+            time.sleep(0.2)
         log = self.log.read_text()
         self.assertEqual(log.count("worker started"), 1, log)
         self.assertEqual(self.probes(), probes_at_done, "a relaunched worker would keep probing")
         self.assertEqual(self.transcripts(), [f"{self.label}.install-1.log"])
-        listed = subprocess.run(["launchctl", "list"], capture_output=True, text=True,
-                                check=True).stdout
-        self.assertNotIn(self.label, listed, "the one-shot job must unload its own label")
 
 
 if __name__ == "__main__":

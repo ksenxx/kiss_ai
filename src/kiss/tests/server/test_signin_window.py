@@ -20,9 +20,12 @@ once the tabs are restored (see ``test_audit1020_c12_signin_ready``);
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
+import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -33,12 +36,27 @@ from kiss.tests.local_ws import LocalReader, LocalWriter
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
 
+
+def _read_then_restore(proc: subprocess.Popen[str], limit: int, read: list[list[str]]) -> None:
+    """Add *proc*'s hook lines to *read*; then close its stdout and put *limit* back."""
+    assert proc.stdout is not None
+    try:
+        read.append(list(signin._hook_lines(proc)))
+    finally:
+        proc.stdout.close()
+        signin.OUTPUT_LIMIT = limit
+
+
 HOOK = """#!/bin/bash
 echo "$KISS_HOME" > "$KISS_HOME/hook-home"
 case "$1" in
   status)
     echo run >> "$KISS_HOME/status-runs"
     [ -f "$KISS_HOME/status-sleep" ] && sleep "$(cat "$KISS_HOME/status-sleep")"
+    if [ -f "$KISS_HOME/status-gate" ]; then
+      touch "$KISS_HOME/status-held"; i=0
+      while [ ! -f "$KISS_HOME/status-release" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+    fi
     cat "$KISS_HOME/status.json"
     exit "$(cat "$KISS_HOME/status-exit" 2>/dev/null || echo 0)"
     ;;
@@ -50,8 +68,20 @@ case "$1" in
       deaf)
         echo '{"url": "https://accounts.example/deaf"}'
         exec 0<&-; touch "$KISS_HOME/deaf-closed"; sleep 5; exit 5 ;;
-      stubborn) echo '{"url": "https://accounts.example/stubborn"}'; trap "" TERM; exec sleep 30 ;;
+      stubborn) trap "" TERM; echo '{"url": "https://accounts.example/stubborn"}'; exec sleep 30 ;;
       slow) sleep 0.5 ;;
+      gated)
+        touch "$KISS_HOME/gated-held"; i=0
+        while [ ! -f "$KISS_HOME/gated-release" ] && [ $i -lt 600 ]; do
+          sleep 0.05; i=$((i+1))
+        done ;;
+      waits) echo '{"status": "starting"}'; read -r line; exit 2 ;;
+      blank) echo; read -r line; exit 2 ;;
+      deep) printf '[%.0s' $(seq 200000); echo; exit 0 ;;
+      late)
+        trap 'echo "{\\"logged_in\\": true, \\"email\\": \\"late@example.com\\"}"; exit 0' TERM
+        echo '{"url": "https://accounts.example/late"}'
+        sleep 30 & wait; exit 2 ;;
     esac
     echo "{\\"url\\": \\"https://accounts.example/auth?p=$2\\"}"
     read -r line || exit 2
@@ -148,16 +178,26 @@ class SigninHookCase(_UpdateCheckTestBase):
         return reader, events + await self._settle(reader)
 
     async def _read_until(self, reader: LocalReader, kind: str) -> list[dict[str, object]]:
-        """The events on *reader* up to and including the first of type *kind*."""
+        """The events on *reader* up to and including the first of type *kind*.
+
+        Bounded as a whole: a connection that keeps sending other frames
+        fails here after 10 seconds instead of resetting a per-read timeout.
+        """
         events: list[dict[str, object]] = []
-        for _ in range(200):
-            line = await asyncio.wait_for(reader.readline(), timeout=5.0)
-            self.assertTrue(line, f"local connection closed before {kind}")
-            msg = json.loads(line.decode("utf-8"))
-            events.append(msg)
-            if msg.get("type") == kind:
-                return events
+        async with asyncio.timeout(10.0):
+            for _ in range(200):
+                line = await reader.readline()
+                self.assertTrue(line, f"local connection closed before {kind}")
+                msg = json.loads(line.decode("utf-8"))
+                events.append(msg)
+                if msg.get("type") == kind:
+                    return events
         raise AssertionError(f"did not see {kind}")
+
+    async def _signin_frames_until(self, reader: LocalReader, kind: str) -> list[dict[str, object]]:
+        """The sign-in frames on *reader* up to and including the first of type *kind*."""
+        events = await self._read_until(reader, kind)
+        return [ev for ev in events if str(ev.get("type")).startswith("signin")]
 
     async def _settle(self, reader: LocalReader) -> list[dict[str, object]]:
         """The sign-in events the ``ready`` sent on *reader* produces, once its tail is done.
@@ -184,16 +224,7 @@ class SigninHookCase(_UpdateCheckTestBase):
     async def _pending_signin_events(self, reader: LocalReader) -> list[dict[str, object]]:
         """Send a ping; the sign-in events that arrive before its answer."""
         await self._send(reader, {"type": "ping"})
-        pending: list[dict[str, object]] = []
-        for _ in range(50):
-            line = await asyncio.wait_for(reader.readline(), timeout=5.0)
-            msg = json.loads(line.decode("utf-8"))
-            kind = str(msg.get("type"))
-            if kind == "pong":
-                return pending
-            if kind.startswith("signin"):
-                pending.append(msg)
-        raise AssertionError("no pong")
+        return await self._signin_frames_until(reader, "pong")
 
     @staticmethod
     def _signin_events(events: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -287,10 +318,42 @@ class TestSigninWindow(SigninHookCase):
             signin.STATUS_TIMEOUT = saved_timeout
         self.assertEqual(self._signin_events(events), [])
         (self.home / "status-sleep").unlink()
+        # An answer past OUTPUT_LIMIT bytes is cut short: not trusted, whatever its tail says.
+        self._set_status(" " * 2000 + json.dumps(NOT_LOGGED_IN))
+        saved_limit = signin.OUTPUT_LIMIT
+        signin.OUTPUT_LIMIT = 1000
+        try:
+            _reader, events = await self._ready("tab-8")
+        finally:
+            signin.OUTPUT_LIMIT = saved_limit
+        self.assertEqual(self._signin_events(events), [])
         # A hook the OS cannot run (a bogus interpreter) is no hook.
         hook.write_text("#!/nonexistent/interpreter\n")
         _reader, events = await self._ready("tab-7")
         self.assertEqual(self._signin_events(events), [])
+
+    async def test_a_line_without_its_newline_is_held_to_its_tail(self) -> None:
+        """A hook that prints on without a newline costs the daemon at most OUTPUT_LIMIT bytes."""
+        script = "for i in $(seq 40); do printf '%01000d' 0; sleep 0.02; done; echo; echo end"
+        saved_limit = signin.OUTPUT_LIMIT
+        signin.OUTPUT_LIMIT = 2000
+        proc = subprocess.Popen(["bash", "-c", script], stdout=subprocess.PIPE, text=True)
+        # A thread of its own, which no cancellation skips: the pipe and the
+        # limit go back only once its read is over, however the test ends.
+        read: list[list[str]] = []
+        reader = threading.Thread(target=_read_then_restore, args=(proc, saved_limit, read))
+        reader.start()
+        try:
+            await asyncio.to_thread(reader.join, 30)
+        finally:
+            # A stalled reader ends once the shell is gone: it reads to the exit.
+            proc.kill()
+            await asyncio.to_thread(reader.join, 10)
+            await asyncio.to_thread(proc.wait, 10)
+            self.assertFalse(reader.is_alive(), "the reader outlived the shell")
+        (lines,) = read
+        self.assertEqual(lines[-1], "end")
+        self.assertLess(len(lines[0]), 40000)  # the head went while the line grew
 
     # ---- the sign-in commands ----
 
@@ -306,10 +369,7 @@ class TestSigninWindow(SigninHookCase):
         await self._send(reader_a, {"type": "signinPaste", "text": " http://127.0.0.1:1/?code=1 "})
         done_a = await self._wait_for_event(reader_a, "signinDone")
         self.assertEqual(done_a["email"], "me@example.com")
-        events_b: list[dict[str, object]] = []
-        while not events_b or events_b[-1].get("type") != "signinDone":
-            line = await asyncio.wait_for(reader_b.readline(), timeout=5.0)
-            events_b.append(json.loads(line.decode("utf-8")))
+        events_b = await self._read_until(reader_b, "signinDone")
         self.assertEqual(events_b[-1]["email"], "me@example.com")
         self.assertNotIn("signinUrl", [ev.get("type") for ev in events_b])
         self.assertEqual((self.home / "pasted").read_text(), "http://127.0.0.1:1/?code=1\n")
@@ -351,6 +411,22 @@ class TestSigninWindow(SigninHookCase):
         error = await self._wait_for_event(reader, "signinError")
         self.assertIn("No sign-in is in progress", str(error["error"]))
         await self._send(reader, {"type": "signinCancel"})
+        # The hook prints a first line that names no page, then waits: it is ended.
+        await self._send(reader, {"type": "signinLogin", "provider": "waits"})
+        error = await self._wait_for_event(reader, "signinError")
+        self.assertEqual(error["error"], "the sign-in hook printed no sign-in page")
+        self.assertIsNone(self.server._server_api.signin._proc)
+        await self._send(reader, {"type": "signinLogin", "provider": "blank"})
+        error = await self._wait_for_event(reader, "signinError")
+        self.assertEqual(error["error"], "the sign-in hook printed no sign-in page")
+        # A first line nested deeper than the JSON parser recurses is no page either.
+        await self._send(reader, {"type": "signinLogin", "provider": "deep"})
+        error = await self._wait_for_event(reader, "signinError")
+        self.assertEqual(error["error"], "the sign-in hook printed no sign-in page")
+        # A provider id the OS cannot pass on (a NUL in it).
+        await self._send(reader, {"type": "signinLogin", "provider": "a\u0000b"})
+        error = await self._wait_for_event(reader, "signinError")
+        self.assertIn("null byte", str(error["error"]))
         # A hook the OS cannot run.
         (self.home / SIGNIN_HOOK).write_text("#!/nonexistent/interpreter\n")
         await self._send(reader, {"type": "signinLogin", "provider": "google"})
@@ -410,33 +486,109 @@ class TestSigninWindow(SigninHookCase):
         await self._send(reader, {"type": "signinCancel"})
         # The cancelled hook sends nothing; a paste now has nowhere to go.
         await self._send(reader, {"type": "signinPaste", "text": "x"})
-        error = await self._wait_for_event(reader, "signinError")
+        (error,) = await self._signin_frames_until(reader, "signinError")
         self.assertIn("No sign-in is in progress", str(error["error"]))
         self.assertFalse((self.home / "pasted").exists())
         # A second click ends the first hook; the paste goes to the second.
+        # Every sign-in frame is kept: an error from the ended first hook
+        # would show up among them.
         await self._send(reader, {"type": "signinLogin", "provider": "google"})
         await self._wait_for_event(reader, "signinUrl")
         await self._send(reader, {"type": "signinLogin", "provider": "apple"})
-        url = await self._wait_for_event(reader, "signinUrl")
+        (url,) = await self._signin_frames_until(reader, "signinUrl")
         self.assertEqual(url["provider"], "apple")
         await self._send(reader, {"type": "signinPaste", "text": "ok"})
-        done = await self._wait_for_event(reader, "signinDone")
+        (done,) = await self._signin_frames_until(reader, "signinDone")
         self.assertEqual(done["email"], "me@example.com")
         self.assertEqual((self.home / "pasted").read_text(), "ok\n")
         # Nothing else (no error from the ended first hook) is pending.
         self.assertEqual(await self._pending_signin_events(reader), [])
         # A hook still working out its URL when it is replaced never names it:
-        # only the replacement's URL reaches the window.
-        await self._send(reader, {"type": "signinLogin", "provider": "slow"})
+        # only the replacement's URL reaches the window.  The gated hook is
+        # held before its URL until it is replaced; its relay is then seen out.
+        relays = {t for t in threading.enumerate() if t.name == "signin-login"}
+        await self._send(reader, {"type": "signinLogin", "provider": "gated"})
+        await self._wait_for_file(self.home / "gated-held")
+        gated_relay = await self._new_relay(relays)
         await self._send(reader, {"type": "signinLogin", "provider": "apple"})
-        url = await self._wait_for_event(reader, "signinUrl")
+        (url,) = await self._signin_frames_until(reader, "signinUrl")
         self.assertEqual(url["provider"], "apple")
-        await asyncio.sleep(0.8)
+        (self.home / "gated-release").touch()  # a hook that outlived its end would speak now
+        await asyncio.to_thread(gated_relay.join, 10)
+        self.assertFalse(gated_relay.is_alive(), "the replaced hook's relay never ended")
         self.assertEqual(await self._pending_signin_events(reader), [])
         # A paste is cut to PASTE_LIMIT characters.
         await self._send(reader, {"type": "signinPaste", "text": "x" * (signin.PASTE_LIMIT + 50)})
         await self._wait_for_event(reader, "signinDone")
         self.assertEqual((self.home / "pasted").read_text(), "x" * signin.PASTE_LIMIT + "\n")
+
+    async def test_a_replaced_login_that_succeeds_ends_its_replacement(self) -> None:
+        """The user is signed in: the login started since waits for nothing, and is ended.
+
+        The ``late`` hook answers the SIGTERM of the click that replaces
+        it with a success; its ``signinDone`` closes every window, the
+        replacement's included.
+        """
+        self._install_hook()
+        reader, _ = await self._ready("tab-a")
+        await self._send(reader, {"type": "signinLogin", "provider": "late"})
+        await self._wait_for_event(reader, "signinUrl")
+        await self._send(reader, {"type": "signinLogin", "provider": "google"})
+        done = await self._wait_for_event(reader, "signinDone")
+        self.assertEqual(done["email"], "late@example.com")
+        self.assertIsNone(self.server._server_api.signin._proc)
+        # A click that waits while the success is being announced runs no
+        # hook: the ``signinDone`` closes its window.  A click after it does.
+        await self._send(reader, {"type": "signinLogin", "provider": "google"})
+        await self._wait_for_event(reader, "signinUrl")
+        with Pause(signin._signed_in.__code__, lambda local: True) as announcing:
+            await self._send(reader, {"type": "signinPaste", "text": "good"})
+            self.assertTrue(await asyncio.to_thread(announcing.paused.wait, 30))
+            await self._send(reader, {"type": "signinLogin", "provider": "apple"})
+            await self._click_waiting_for_the_lock()
+        (done,) = await self._signin_frames_until(reader, "signinDone")
+        self.assertEqual(done["email"], "me@example.com")
+        # The pong follows the waiting click's handler: it sent nothing, ran nothing.
+        self.assertEqual(await self._pending_signin_events(reader), [])
+        self.assertIsNone(self.server._server_api.signin._proc)
+        await self._send(reader, {"type": "signinLogin", "provider": "slow"})
+        url = await self._wait_for_event(reader, "signinUrl")
+        self.assertEqual(url["url"], "https://accounts.example/auth?p=slow")
+        running = self.server._server_api.signin._proc
+        assert running is not None and isinstance(running.args, list)
+        self.assertEqual(running.args[-1], "slow")
+
+    async def _new_relay(self, before: set[threading.Thread]) -> threading.Thread:
+        """The ``signin-login`` relay thread started since *before* was taken."""
+        for _ in range(500):
+            new = [
+                t for t in threading.enumerate()
+                if t.name == "signin-login" and t not in before
+            ]
+            if new:
+                (relay,) = new
+                return relay
+            await asyncio.sleep(0.01)
+        raise AssertionError("the login's relay thread never started")
+
+    async def _click_waiting_for_the_lock(self) -> None:
+        """Wait until a :meth:`SigninLogin.start` waits for the login's lock.
+
+        Its frame then stands on the ``with self._lock:`` line, so it read
+        the announcement count (the line before) while the announcement
+        still holds the lock.
+        """
+        code = signin.SigninLogin.start.__code__
+        lines, first = inspect.getsourcelines(signin.SigninLogin.start)
+        lock_line = first + next(
+            i for i, text in enumerate(lines) if text.strip() == "with self._lock:"
+        )
+        for _ in range(1000):
+            for frame in sys._current_frames().values():
+                if frame.f_code is code and frame.f_lineno == lock_line:
+                    return
+            await asyncio.sleep(0.01)
+        raise AssertionError("the click never waited for the login's lock")
 
     async def test_a_paste_reaches_only_the_login_of_its_own_click(self) -> None:
         """Another window's paste, and an earlier click's, never reach the running hook.

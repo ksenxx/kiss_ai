@@ -146,13 +146,13 @@ class WriterAnsweringHandler(anthropic_server.ScriptedHandler):
     arrivals: list[float] = []
     """When each request arrived (``time.monotonic()``), the writer's among the task's."""
     senders: list[str | None] = []
-    """The API key each request came with, the writer's among the task's."""
+    """The Authorization header of each request, the writer's among the task's."""
     arrived = threading.Event()
     released = threading.Event()
 
     def do_POST(self) -> None:  # noqa: N802
         self.arrivals.append(time.monotonic())
-        self.senders.append(self.headers.get("x-api-key"))
+        self.senders.append(self.headers.get("authorization"))
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         body = json.loads(raw)
         if body.get("tools") or not body.get("stream"):
@@ -234,10 +234,10 @@ def registered(name: str, script: list[bytes], **flags: Any) -> Iterator[list[di
             name, endpoint=url, api_key="gateway-key", headers="x-tenant: tenant-7"
         )
         assert saved is None
-        registry = json.loads(model_info.USER_MY_MODELS_PATH.read_text())
-        registry[name].update(flags)
-        model_info.USER_MY_MODELS_PATH.write_text(json.dumps(registry))
         try:
+            registry = json.loads(model_info.USER_MY_MODELS_PATH.read_text())
+            registry[name].update(flags)
+            model_info.USER_MY_MODELS_PATH.write_text(json.dumps(registry))
             yield requests
         finally:
             assert delete_custom_model(name) is None
@@ -338,6 +338,16 @@ def summaries_shown(printer: Events) -> list[str]:
     return [
         e["tool_input"]["description"] for e in printer.of("tool_call") if e["content"] == "summary"
     ]
+
+
+@pytest.fixture(autouse=True)
+def own_registry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """Give each test a ``MY_MODELS.json`` of its own: its edits, and the gateway task's
+    ``rm`` of the file, never reach the registry the session's other tests share."""
+    path = tmp_path_factory.mktemp("models") / "MY_MODELS.json"
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", path)
 
 
 @pytest.fixture
@@ -462,9 +472,11 @@ def test_a_silent_small_model_costs_the_task_one_timeout_and_is_not_asked_again(
         result, (executor,) = run_task(tmp_path)
     assert result["success"] is True and len(server.requests) == 12
     assert len(server.writer_requests) == 1 and notes_of(executor) == []
-    # From the writer's request to the task's next one: the timeout, and no second one.
+    # From the writer's request to the task's next one: at least the timeout.  The single
+    # writer request above is what shows no second one; the upper bound is a fail-safe only
+    # (the task's own step and a loaded scheduler also count here).
     waited = server.arrivals[11] - server.arrivals[10]
-    assert 2.0 <= waited < 4.0, waited
+    assert 2.0 <= waited < 30.0, waited
 
 
 def test_a_stop_during_the_small_models_call_stops_the_task(
@@ -640,7 +652,7 @@ def test_the_summary_is_requested_through_the_client_of_the_tasks_model(
             result, _ = run_task(tmp_path, llm_call_hook=AccountChange(monkeypatch, 11, other.url))
     assert result["success"] is True
     assert other.senders == [] and len(server.writer_requests) == 1
-    assert server.senders == ["local"] * 13
+    assert server.senders == ["Bearer local"] * 13
 
 
 def test_set_model_leaves_the_writing_to_the_harness_on_the_route_the_task_is_on(
@@ -664,7 +676,7 @@ def test_set_model_leaves_the_writing_to_the_harness_on_the_route_the_task_is_on
     """
     routing = {"extra_body": {"provider": PIN, "reasoning": {"effort": "high"}}}
     at_gateway = "claude-opus-4-6-xhigh"
-    forget = f"rm {model_info.USER_MY_MODELS_PATH.as_posix()}"
+    forget = f"rm -- {shlex.quote(model_info.USER_MY_MODELS_PATH.as_posix())}"
     chat_script = [
         chat_server.tool_call_body("Bash", {"command": forget, "description": "step 14"}, 500),
         *(chat_server.tool_call_body("Bash", {"command": f"echo {n}", "description": "echo"}, 500)

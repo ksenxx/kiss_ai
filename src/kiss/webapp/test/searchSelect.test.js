@@ -10,26 +10,27 @@
 // press on an entry) and as their page does (it changes the options
 // and locks the select).
 //
-// * the button opens the list over itself and closes it; the list has
-//   an entry for every option, the entry in use marked;
+// * the button opens the list under itself and closes it; the list
+//   has an entry for every option, the entry in use marked;
 // * typing narrows the entries whatever the case, the first match is
 //   marked, an action stays listed, "No match" says that nothing
 //   matches;
 // * Up and Down move the mark past what cannot be picked, Enter and a
 //   press pick: the select is set and says `change`, once;
 // * Escape closes and gives the keyboard back, Tab and a press outside
-//   close, a second list closes the first, and a drop-down that the
-//   page hides closes its list;
+//   close, a window that loses the keyboard (a press in an app's
+//   frame) closes, a second list closes the first, and a drop-down
+//   that the page hides closes its list;
 // * the list follows its select: new options are painted under the
 //   search that is typed, a pick the page makes moves the entry in
 //   use, a locked select locks the button;
-// * the list is put over the button, inside what of the window is in
+// * the list hangs under the button, inside what of the window is in
 //   sight.
 //
 // jsdom lays nothing out (every box is 0 by 0 at the window's corner)
 // and has no visualViewport: the places asserted here are what the
 // module's sums give for such a page, and
-// src/kiss/tests/webapp/test_bottom_strip.py measures the list in
+// src/kiss/tests/webapp/test_top_strip.py measures the list in
 // Chromium, where `window.visualViewport` is what the module reads.
 // Two things only a browser that lays out can show are asserted there
 // and not here: that the list scrolls until the marked entry is in
@@ -41,7 +42,7 @@
 // that keeps what the module hands it and says nothing by itself, so
 // that a test can see whether a list is watched and give the
 // browser's word on it (`watch`): those lines of the module cannot
-// run here without it.  test_bottom_strip.py hides a drop-down under
+// run here without it.  test_top_strip.py hides a drop-down under
 // Chromium's own, also in the instant its list opens.
 //
 // test/searchSelect.coverage.js requires that this suite runs every
@@ -229,9 +230,11 @@ function testTheButtonOpensAListOfEveryOption() {
   );
   assert.strictEqual(marked(fruit), 'Banana', 'the entry in use is marked');
   assert.strictEqual(fruit.none.hidden, true);
-  // Over the button, in a page that jsdom lays out as boxes of nothing.
-  assert.strictEqual(fruit.popup.style.bottom, '4px');
-  assert.strictEqual(fruit.popup.style.maxHeight, '0px');
+  // Under the button, in a page that jsdom lays out as boxes of
+  // nothing in a window 768px high: 4px under the button, down to
+  // 16px over the window's lower edge.
+  assert.strictEqual(fruit.popup.style.top, '4px');
+  assert.strictEqual(fruit.popup.style.maxHeight, '748px');
   assert.strictEqual(fruit.popup.style.left, '8px');
 
   fruit.button.click();
@@ -380,6 +383,21 @@ function testEscapeTabAndAPressOutsideClose() {
   win.document.getElementById('elsewhere').click();
   assert.strictEqual(isOpen(fruit), false);
 
+  // A press in the frame of an app is no click of this page: the
+  // window loses the keyboard to the frame, and says so.  The list
+  // closes on that word, and a closed one does not hear it (its
+  // button, pressed since, is not undone by a second word).
+  fruit.button.click();
+  win.dispatchEvent(new win.Event('blur'));
+  assert.strictEqual(isOpen(fruit), false, 'the window lost the keyboard');
+  fruit.button.click();
+  size.button.click();
+  win.dispatchEvent(new win.Event('blur'));
+  assert.strictEqual(isOpen(size), false);
+  size.button.click();
+  assert.strictEqual(isOpen(size), true);
+  size.button.click();
+
   fruit.button.click();
   size.button.click();
   assert.strictEqual(isOpen(fruit), false, 'one list at a time');
@@ -402,7 +420,8 @@ function testEscapeTabAndAPressOutsideClose() {
   assert.strictEqual(isOpen(size), false);
   assert.deepStrictEqual(page.changes, []);
   console.log(
-    '  ok - the keys, a press outside and a hidden drop-down close it',
+    '  ok - the keys, a press outside, a window that loses the keyboard ' +
+      'and a hidden drop-down close it',
   );
 }
 
@@ -454,14 +473,28 @@ async function testTheListFollowsItsSelect() {
   fruit.select.appendChild(option('Fig'));
   await settle();
   assert.strictEqual(marked(fruit), null);
+  // Two options of one text: the mark stays on its option, not on the
+  // first entry that reads the same.
+  const twin = option('Twin');
+  twin.value = 'second';
+  fruit.select.append(option('Twin'), twin);
+  type(page, fruit, 'twin');
+  press(page, fruit, 'ArrowDown');
+  fruit.select.appendChild(option('Twine'));
+  await settle();
+  const item = fruit.list.querySelector('.marked');
+  assert.strictEqual(fruit.select.options[item.dataset.index], twin);
+  twin.remove();
+  // Deliver the removal now, so only the button's change repaints below.
+  await settle();
 
   // The page picks under the open list: it sets the select, which
   // changes nothing of its markup, and paints the button, which shows
   // the pick.  The entry in use follows, the mark stays, and the list
-  // is put over the button again.
+  // is hung under the button again.
   type(page, fruit, '');
   assert.strictEqual(marked(fruit), 'Banana');
-  win.innerHeight = 2;
+  win.innerHeight = 100;
   fruit.select.selectedIndex = 0;
   fruit.button.textContent = 'Apple';
   await settle();
@@ -472,7 +505,7 @@ async function testTheListFollowsItsSelect() {
     ['Apple'],
   );
   assert.strictEqual(marked(fruit), 'Banana');
-  assert.strictEqual(fruit.popup.style.bottom, '6px');
+  assert.strictEqual(fruit.popup.style.maxHeight, '80px');
 
   // A locked select locks the button and closes the list.
   fruit.select.disabled = true;
@@ -517,30 +550,32 @@ function testTheListIsPutAgainWhenTheWindowChanges() {
   const page = makePage();
   const {fruit, win} = page;
   fruit.button.click();
-  assert.strictEqual(fruit.popup.style.bottom, '4px');
-  // A window so low that the button is out of sight: the list keeps
-  // to what is in sight.
-  win.innerHeight = 2;
+  assert.strictEqual(fruit.popup.style.maxHeight, '748px');
+  // A lower window: the list ends 16px over its lower edge.
+  win.innerHeight = 100;
   win.dispatchEvent(new win.Event('resize'));
-  assert.strictEqual(fruit.popup.style.bottom, '6px');
-  win.innerHeight = 1;
+  assert.strictEqual(fruit.popup.style.maxHeight, '80px');
+  win.innerHeight = 50;
   win.dispatchEvent(new win.Event('scroll'));
-  assert.strictEqual(fruit.popup.style.bottom, '7px');
+  assert.strictEqual(fruit.popup.style.maxHeight, '30px');
   // So is a list with no entry marked, which has none to bring back
   // into it.
   type(page, fruit, 'zz');
   assert.strictEqual(marked(fruit), null);
-  win.innerHeight = 3;
+  win.innerHeight = 70;
   win.dispatchEvent(new win.Event('resize'));
-  assert.strictEqual(fruit.popup.style.bottom, '5px');
-  win.innerHeight = 1;
+  assert.strictEqual(fruit.popup.style.maxHeight, '50px');
+  // A window too low for a list under the button leaves it no height.
+  win.innerHeight = 10;
   win.dispatchEvent(new win.Event('resize'));
+  assert.strictEqual(fruit.popup.style.maxHeight, '0px');
+  assert.strictEqual(fruit.popup.style.top, '4px');
   // Closed, it is left where it was.
   fruit.button.click();
-  win.innerHeight = 0;
+  win.innerHeight = 300;
   win.dispatchEvent(new win.Event('resize'));
   win.dispatchEvent(new win.Event('scroll'));
-  assert.strictEqual(fruit.popup.style.bottom, '7px');
+  assert.strictEqual(fruit.popup.style.maxHeight, '0px');
   console.log('  ok - the list is put again when the window changes');
 }
 

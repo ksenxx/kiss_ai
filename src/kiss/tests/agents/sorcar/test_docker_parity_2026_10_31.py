@@ -25,17 +25,19 @@ is mocked.
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import json
 import os
 import re
 import shlex
 import threading
-import time
+import uuid
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import docker
+import docker.errors
 import pytest
 
 from kiss.agents.sorcar.container_jobs import JOBS_DIR, ContainerJobs
@@ -59,6 +61,7 @@ from kiss.core.models.model import encode_binary_attachment, parse_binary_attach
 from kiss.core.printer import Printer
 from kiss.core.tool_verdict import ALLOW, ToolRedirect, Verdict, call_text, refuse
 from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
+from kiss.tests.server.pause import Pause, noted
 
 pytestmark = pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not running")
 
@@ -84,31 +87,34 @@ STARTUP_FILE = (
     "unset BASH_ENV SSH_CLIENT\n"
     'case $BASH_EXECUTION_STRING in "sleep 31"*) sleep() { return 7; } ;; esac\n'
 )
-#: A program that appends to the file it is given for a few seconds, a kilobyte at a time.
-GROWING_LOG = (
-    "import sys, time\n"
-    "log = open(sys.argv[1], 'ab', 0)\n"
-    "while log.tell() < 8 << 20:\n"
-    "    log.write(bytes(1024))\n"
-    "    time.sleep(0.0002)\n"
-)
 
 
-def fetch_while_it_grows(read_bytes: Callable[[str], bytes], path: str) -> None:
-    """Fetch *path* five times while :data:`GROWING_LOG` appends to it: never past its size.
+def growing_wc(wc: str, log: str) -> str:
+    """Return a ``wc`` script that runs *wc*, then appends three bytes to *log*.
+
+    Found first on a fetch's ``PATH``, it makes *log* grow between the
+    fetch's count of its size and its read of the bytes, every time.
+
+    Args:
+        wc: The absolute path of the real ``wc``.
+        log: The file to append to.
+    """
+    return f'#!/bin/sh\n{shlex.quote(wc)} "$@"\nprintf abc >> {shlex.quote(log)}\n'
+
+
+def assert_fetch_refuses_growth(read_bytes: Callable[[str], bytes], path: str) -> None:
+    """Assert that a fetch of *path*, grown by :func:`growing_wc` after its count, is refused.
 
     The fetch prints the file's size and opens it again for its bytes.
     It encoded all it found then, however much had been appended
-    meanwhile and whatever the limit (audit S3-4).  A fetch no append
-    falls into returns the file; any other is refused for the one byte
-    it took too many.
+    meanwhile and whatever the limit (audit S3-4).  It now reads one byte
+    past the size it counted and is refused for that one byte: an
+    uncapped read would take all three appended bytes.
     """
-    for _ in range(5):
-        try:
-            read_bytes(path)
-        except OSError as error:
-            refused = re.search(r"fetched (\d+) of its (\d+) bytes$", str(error))
-            assert refused is not None and int(refused[1]) == int(refused[2]) + 1, error
+    with pytest.raises(OSError) as refused:
+        read_bytes(path)
+    counts = re.search(r"fetched (\d+) of its (\d+) bytes$", str(refused.value))
+    assert counts is not None and int(counts[1]) == int(counts[2]) + 1, refused.value
 
 
 @pytest.fixture(scope="module")
@@ -289,44 +295,50 @@ def test_container_long_sleep_waits_on_the_running_job(
     """
     h = _Harness(env)
     bash = h.tools["Bash"]
-    assert h.jobs.last_running() is None
-    # No running job: a sleep within the deadline runs as written, one past it is refused.
-    assert bash("sleep 1; echo quick", "quick").strip() == "quick"
-    refused = bash("sleep 31; echo late", "late", timeout_seconds=10)
-    assert refused.startswith("REFUSED: the Bash call did NOT run: a foreground sleep of 31s")
-    assert "bash_job" in refused
-    started = bash("sleep 4; echo done", "job", background=True)
-    job_id = started.split()[3]
-    assert h.jobs.last_running() == job_id
-    # The long sleep is spent waiting on the job; the rest of the command runs after it.
-    began = time.monotonic()
-    out = bash("sleep 60; echo after", "wait", timeout_seconds=120)
-    assert time.monotonic() - began < 40, "the sleep was not replaced by the wait on the job"
-    waited = f"\nWaited on job {job_id} for up to 60 s instead of sleeping (exited 0).\n"
-    assert out == "after\n" + waited
-    assert "".join(panel) == "quick\nafter\n"
-    assert h.jobs.last_running() is None
-    assert h.jobs.wait("deadbeef", 1) == "status unknown"
-    # The note starts a line of its own (audit 2026-11-21 G1): it was glued to the exit
-    # code of a failed command, and to output that ends no line.
-    job_id = bash("sleep 2", "job", background=True).split()[3]
-    waited = f"\nWaited on job {job_id} for up to 40 s instead of sleeping (exited 0).\n"
-    assert bash("sleep 40; printf out; exit 2", "wait", timeout_seconds=120) == (
-        "out\n[exit code: 2]" + waited)
-    # on_timeout="background" after the wait: the rest starts as a job and is waited for.
-    started = bash("sleep 3; echo done", "job", background=True)
-    job_id = started.split()[3]
-    out = bash("sleep 50; echo late", "late", timeout_seconds=60, on_timeout="background")
-    assert out.endswith(
-        f"Waited on job {job_id} for up to 50 s instead of sleeping (exited 0).\n",
-    )
-    assert "status: exited 0" in out and "late" in out.splitlines()
-    # A sleep past the deadline is refused with the running job named.  The look for that
-    # job, like the reports above, is the tool's to read: none of it is shown.
-    job_id = bash("sleep 8", "job", background=True).split()[3]
-    refused = bash("sleep 600; echo never", "never", timeout_seconds=10)
-    assert refused.startswith("REFUSED: ") and f"bash_job('{job_id}'" in refused, refused
-    assert "".join(panel) == "quick\nafter\nout"
+    # Each job runs until its marker appears: it is running for as long as the test needs.
+    markers = [f"/tmp/held-{uuid.uuid4().hex}-{n}" for n in range(4)]
+    try:
+        assert h.jobs.last_running() is None
+        # No running job: a sleep within the deadline runs as written, one past it is refused.
+        assert bash("sleep 1; echo quick", "quick").strip() == "quick"
+        refused = bash("sleep 31; echo late", "late", timeout_seconds=10)
+        assert refused.startswith("REFUSED: the Bash call did NOT run: a foreground sleep of 31s")
+        assert "bash_job" in refused
+        job_id = bash(_held_job(markers[0]), "job", background=True).split()[3]
+        assert h.jobs.last_running() == job_id
+        # The long sleep is spent waiting on the job; the rest of the command runs after it.
+        with _released_on_wait(env, markers[0]):
+            out = bash("sleep 60; echo after", "wait", timeout_seconds=120)
+        waited = f"\nWaited on job {job_id} for up to 60 s instead of sleeping (exited 0).\n"
+        assert out == "after\n" + waited
+        assert "".join(panel) == "quick\nafter\n"
+        assert h.jobs.last_running() is None
+        assert h.jobs.wait("deadbeef", 1) == "status unknown"
+        # The note starts a line of its own (audit 2026-11-21 G1): it was glued to the exit
+        # code of a failed command, and to output that ends no line.
+        job_id = bash(_held_job(markers[1]), "job", background=True).split()[3]
+        with _released_on_wait(env, markers[1]):
+            out = bash("sleep 40; printf out; exit 2", "wait", timeout_seconds=120)
+        waited = f"\nWaited on job {job_id} for up to 40 s instead of sleeping (exited 0).\n"
+        assert out == "out\n[exit code: 2]" + waited
+        # on_timeout="background" after the wait: the rest starts as a job and is waited for.
+        job_id = bash(_held_job(markers[2]), "job", background=True).split()[3]
+        with _released_on_wait(env, markers[2]):
+            out = bash("sleep 50; echo late", "late", timeout_seconds=60, on_timeout="background")
+        assert out.endswith(
+            f"Waited on job {job_id} for up to 50 s instead of sleeping (exited 0).\n",
+        )
+        assert "status: exited 0" in out and "late" in out.splitlines()
+        # A sleep past the deadline is refused with the running job named.  The look for that
+        # job, like the reports above, is the tool's to read: none of it is shown.
+        job_id = bash(_held_job(markers[3]), "job", background=True).split()[3]
+        refused = bash("sleep 600; echo never", "never", timeout_seconds=10)
+        assert refused.startswith("REFUSED: ") and f"bash_job('{job_id}'" in refused, refused
+        assert "".join(panel) == "quick\nafter\nout"
+    finally:
+        env.Bash(f"touch {' '.join(markers)}", "release the held jobs", 30, 500)
+    # No job is left to write into the jobs dir while it is moved below.
+    assert h.jobs.wait(job_id, 30) == "exited 0"
     # A job that cannot start (a file sits where the jobs dir goes) is an error, not a job.
     try:
         env.Bash(f"mv {JOBS_DIR} {JOBS_DIR}.bak && touch {JOBS_DIR}", "block", 30, 500)
@@ -334,6 +346,42 @@ def test_container_long_sleep_waits_on_the_running_job(
         assert out.startswith("Error: could not start the background job"), out
     finally:
         env.Bash(f"rm -f {JOBS_DIR}; mv {JOBS_DIR}.bak {JOBS_DIR}", "unblock", 30, 500)
+
+
+def _held_job(marker: str) -> str:
+    """Return a job's command that runs until *marker* exists (two minutes at most).
+
+    It exits 0 when *marker* appeared and 1 when the two minutes ran out.
+    """
+    return (
+        f"i=0; while [ ! -e {marker} ] && [ $i -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done; "
+        f"[ -e {marker} ]"
+    )
+
+
+def _release_when_set(called: threading.Event, manager: DockerManager, marker: str) -> None:
+    """Create *marker* in *manager*'s container once *called* is set, or after a minute."""
+    called.wait(60)
+    manager.Bash(f"touch {marker}", "release the held job", 30, 500)
+
+
+@contextlib.contextmanager
+def _released_on_wait(manager: DockerManager, marker: str) -> Iterator[None]:
+    """Release the job :func:`_held_job` holds on *marker* as a call enters ``ContainerJobs.wait``.
+
+    The job is still running when the tool asks for a running job, and
+    exits during the wait on it.  Leaving the block releases the job
+    whatever happened and joins the releasing thread.
+    """
+    called = threading.Event()
+    releaser = threading.Thread(target=_release_when_set, args=(called, manager, marker))
+    releaser.start()
+    try:
+        with Pause(ContainerJobs.wait.__code__, functools.partial(noted, called)):
+            yield
+    finally:
+        called.set()
+        releaser.join(60)
 
 
 def _long_sleep(manager: DockerManager, bash: Any, extra: dict[str, str]) -> str:
@@ -361,12 +409,15 @@ def test_container_long_sleep_runs_as_written_unless_its_shell_runs_the_systems_
     file and it runs as ``nobody`` (root's bash takes no ``PS4`` from
     the environment).
     """
-    container = docker.from_env().containers.run(
-        IMAGE, "sleep infinity", detach=True, user="nobody", working_dir="/tmp",
-        environment={"BASH_ENV": "/tmp/fake/.bashrc"},
-    )
+    # Named before it is created: a container Docker creates but fails to start is removed too.
+    name = f"kiss-test-{uuid.uuid4().hex}"
+    client = docker.from_env()
     try:
-        with DockerManager(f"{ATTACH_PREFIX}{container.id}") as manager:
+        client.containers.run(
+            IMAGE, "sleep infinity", detach=True, user="nobody", working_dir="/tmp",
+            environment={"BASH_ENV": "/tmp/fake/.bashrc"}, name=name,
+        )
+        with DockerManager(f"{ATTACH_PREFIX}{name}") as manager:
             manager.Bash(
                 f"mkdir /tmp/fake && printf %s {shlex.quote(FAKE_SLEEP)} > /tmp/fake/sleep && "
                 f"chmod +x /tmp/fake/sleep && printf %s {shlex.quote(STARTUP_FILE)} > "
@@ -377,8 +428,9 @@ def test_container_long_sleep_runs_as_written_unless_its_shell_runs_the_systems_
             # The exec's own (empty) BASH_ENV counts, not the container's: no text runs
             # first, the shell finds the system's sleep and the sleep is spent on the job.
             # What that shell writes to stderr (it has no such locale) is not its answer.
-            short = bash("sleep 4", "job", background=True).split()[3]
-            out = _long_sleep(manager, bash, {"BASH_ENV": "", "LC_ALL": "no_SUCH.locale"})
+            short = bash(_held_job("/tmp/held"), "job", background=True).split()[3]
+            with _released_on_wait(manager, "/tmp/held"):
+                out = _long_sleep(manager, bash, {"BASH_ENV": "", "LC_ALL": "no_SUCH.locale"})
             assert out.startswith("RAN\n") and "setlocale" in out and out.endswith(
                 f"Waited on job {short} for up to 31 s instead of sleeping (exited 0).\n",
             ), out
@@ -400,7 +452,12 @@ def test_container_long_sleep_runs_as_written_unless_its_shell_runs_the_systems_
                 assert "RAN" not in out and out.endswith("[exit code: 7]"), (extra, out)
             assert h.jobs.last_running() == job, "a sleep above had no job to be spent on"
     finally:
-        container.remove(force=True)
+        try:
+            client.api.remove_container(name, force=True)
+        except docker.errors.NotFound:
+            pass
+        finally:
+            client.close()
 
 
 def test_container_read_attaches_images_and_pdfs(env: DockerManager) -> None:
@@ -442,11 +499,15 @@ def test_container_read_attaches_images_and_pdfs(env: DockerManager) -> None:
     )
     with pytest.raises(OSError, match="cannot read /tmp: "):
         env.read_bytes("/tmp")
+    wc = shlex.quote(growing_wc("/usr/bin/wc", "/tmp/growing.log"))
     env.Bash(
-        f"touch /tmp/growing.log; python3 -c {shlex.quote(GROWING_LOG)} /tmp/growing.log"
-        " > /dev/null 2>&1 &", "grow a log",
+        f"printf 'log\\n' > /tmp/growing.log && printf %s {wc} > /usr/local/bin/wc"
+        " && chmod +x /usr/local/bin/wc", "install a wc that grows the log",
     )
-    fetch_while_it_grows(env.read_bytes, "/tmp/growing.log")
+    try:
+        assert_fetch_refuses_growth(env.read_bytes, "/tmp/growing.log")
+    finally:
+        env.Bash("rm -f /usr/local/bin/wc /tmp/growing.log", "remove the growing wc")
 
 
 def test_fetched_bytes_reports_every_way_a_fetch_fails() -> None:

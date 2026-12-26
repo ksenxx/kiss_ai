@@ -14,6 +14,7 @@ const {
   clickTab,
 } = require('./simplify2_harness');
 const {typeAndSend} = require('./attachment_helpers');
+const {questionCall} = require('./questionAnswers_helpers');
 
 // The Question panel of the tab on screen while it is awaiting an answer.
 function visibleAskText(win) {
@@ -25,14 +26,7 @@ function visibleAskText(win) {
 }
 
 function askQuestionCall(win, question, tabId) {
-  send(win, {
-    type: 'tool_call',
-    name: 'ask_user_question',
-    extras: {question},
-    callId: 7,
-    tabId,
-    ts: Date.now(),
-  });
+  send(win, questionCall(question, tabId, 7));
 }
 
 function testAnswerClearsSiblingTabsWithSameBackendChatId() {

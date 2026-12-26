@@ -29,9 +29,17 @@ import kiss.core.user_config as vc
 from kiss.server import sidebar_panels
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.agents.seas.conftest import persist_task
-from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert
 from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.conftest import environ, redirect_persistence, restore_persistence
+from kiss.tests.server.parallel_agent_harness import run_on_loop, stop_loop
+
+OWNERS = {"user": "", "isOwner": True}
+"""What a command carries over a machine's link when the owner of the machine that sends it asks.
+
+The daemons of these tests are signed in nowhere, so their owner has no address.  A command
+that names no user is nobody's: the daemon refuses it.
+"""
 
 MINUTE = 60_000
 SVG_TEXT = "{http://www.w3.org/2000/svg}text"
@@ -41,32 +49,39 @@ class TestTaskTimelineCommand(TestCase):
     """``getTaskTimeline`` over a real daemon, directly and forwarded to a machine."""
 
     def setUp(self) -> None:
+        # Each cleanup is registered as what it undoes is set up, so a
+        # failing setUp still unwinds it, in reverse order.
         self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-task-timeline-"))
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = self.tmpdir / ".kiss"
-        kiss_dir.mkdir()
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        # The machine registry lives under ``$KISS_HOME``.
+        self.enterContext(environ(KISS_HOME=str(self.tmpdir / ".kiss")))
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(setattr, vc, "CONFIG_PATH", vc.CONFIG_PATH)
+        self.addCleanup(setattr, vc, "CONFIG_DIR", vc.CONFIG_DIR)
         vc.CONFIG_DIR = self.tmpdir / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
         # A daemon takes a machine that proves its remote password.
         vc.save_config({"remote_password": "pw-box"})
         certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
-        port = find_free_port()
+        self.loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        thread.start()
+        self.addCleanup(stop_loop, self.loop, thread)
+        # Port 0: the listener takes the port the kernel gives it, read back once bound.
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=port, certfile=str(certfile), keyfile=str(keyfile),
+            host="127.0.0.1", port=0, certfile=str(certfile), keyfile=str(keyfile),
             url_file=self.tmpdir / "remote-url.json",
             local_endpoint_file=self.tmpdir / "sorcar-local.json",
             work_dir=str(self.tmpdir),
         )
-        self.loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self._thread.start()
-        asyncio.run_coroutine_threadsafe(self.server.start_async(), self.loop).result(60)
-        mach.save_machines([])
-        self.machine = mach.add_and_introduce("box", f"https://127.0.0.1:{port}", "pw-box").machine
+        self.addCleanup(run_on_loop, self.loop, self.server.stop_async(), 60)
+        run_on_loop(self.loop, self.server.start_async(), 60)
+        # The links to "box" are cached daemon-wide: retire them before the server stops.
+        self.addCleanup(mach.close_links)
+        self.machine = mach.add_and_introduce(
+            "box", f"https://127.0.0.1:{self.server.port}", "pw-box",
+        ).machine
         # A task that still runs, with three sub-agents, and one that started none.
         start = int(time.time() * 1000) - 30 * MINUTE
         self.task_id = persist_task("Audit <the> parser", startTs=start, endTs=0)
@@ -78,24 +93,11 @@ class TestTaskTimelineCommand(TestCase):
             )
         self.plain = persist_task("No helpers", result="done")
 
-    def tearDown(self) -> None:
-        try:
-            mach.save_machines([])
-            asyncio.run_coroutine_threadsafe(self.server.stop_async(), self.loop).result(60)
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self._thread.join(timeout=30)
-            self.loop.close()
-            close_db()
-            th._DB_PATH, th._KISS_DIR = self._saved_persistence
-            vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def _ask(self, **fields: Any) -> dict[str, Any]:
         """The daemon's answer to a ``getTaskTimeline`` with *fields*."""
         link = mach.link_for(self.machine)
         return link.request(
-            {"type": "getTaskTimeline", "taskId": self.task_id, **fields}, "taskTimeline",
+            {"type": "getTaskTimeline", "taskId": self.task_id, **OWNERS, **fields}, "taskTimeline",
             timeout=30,
         )
 

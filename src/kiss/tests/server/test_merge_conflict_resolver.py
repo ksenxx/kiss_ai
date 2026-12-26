@@ -26,11 +26,10 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import os
-import shutil
-import subprocess
-import tempfile
+import shlex
 import threading
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -46,21 +45,21 @@ from kiss.agents.sorcar.persistence import _add_task
 from kiss.agents.sorcar.sea_commands import base_settings
 from kiss.agents.sorcar.sea_settings import resolve_settings
 from kiss.server import agent_state
-from kiss.server.merge_flow import _MergeFlowMixin
 from kiss.server.server import AgentServer
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
 from kiss.tests.conftest import posix_only
-from kiss.tests.server.conftest import run_git
+from kiss.tests.server.conftest import assert_repo_root, run_git, run_git_checked
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     CapturePrinter,
     IsolatedKissHome,
+    OfflineFastModel,
     StandInModelServer,
     finish_response,
     request_text,
     tool_call_response,
 )
-from kiss.tests.server.test_autocommit_wire_toggle import _FakeCredentials
+from kiss.tests.server.test_merge_usage_policy_wave2 import CapturingMergeFlow
 
 RESOLVED = "a\nB-both\nc\n"
 
@@ -80,14 +79,22 @@ def _usage_rows() -> list[dict[str, Any]]:
 
 def _make_repo(path: Path) -> Path:
     path.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
-    for key, value in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(["git", "-C", str(path), "config", key, value], check=True)
+    run_git_checked(path, "init", "-q", "-b", "main")
+    assert_repo_root(path)
+    for key, value in (
+        ("user.email", "t@t.com"), ("user.name", "T"), ("commit.gpgsign", "false"),
+    ):
+        run_git_checked(path, "config", key, value)
     (path / "f.txt").write_text("a\nb\nc\n")
     (path / "user.txt").write_text("a file no task touches\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-qm", "initial"], check=True)
+    run_git_checked(path, "add", ".")
+    run_git_checked(path, "commit", "-qm", "initial")
     return path
+
+
+def _reflog(repo: Path) -> list[str]:
+    """The subjects of *repo*'s ``HEAD`` reflog, newest first."""
+    return run_git_checked(repo, "reflog", "--format=%gs", "HEAD").splitlines()
 
 
 def _resolving_runner(parent_agent: Any, prompt: str, repo: Path) -> None:
@@ -127,8 +134,13 @@ def _rejected_runner_beside_an_editor(parent_agent: Any, prompt: str, repo: Path
     _resolving_runner(parent_agent, prompt, repo)
     hook = repo / ".git" / "hooks" / "pre-commit"
     hook.parent.mkdir(exist_ok=True)
-    hook.write_text("#!/bin/sh\nexit 1\n")
+    marker = shlex.quote(str(repo / ".git" / _HOOK_MARKER))
+    hook.write_text(f"#!/bin/sh\n: > {marker}\nexit 1\n")
     hook.chmod(0o755)
+
+
+#: The file the rejecting hook leaves in ``.git`` when it runs.
+_HOOK_MARKER = "pre-commit-rejected"
 
 
 def _committing_runner_beside_an_editor(parent_agent: Any, prompt: str, repo: Path) -> None:
@@ -160,29 +172,28 @@ def _rogue_committing_runner(parent_agent: Any, prompt: str, repo: Path) -> None
 class TestResolveMergeConflictThroughMerge:
     """``ChatSorcarAgent.merge(conflict_resolver=...)`` with real git."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
+    @pytest.fixture(autouse=True)
+    def _conflicting_worktree(self, tmp_path: Path) -> Iterator[None]:
+        """A task worktree whose edit of line b conflicts with the user's."""
+        self.repo = _make_repo(tmp_path / "repo")
         self.agent = ChatSorcarAgent("test")
         self.agent.work_dir = str(self.repo)
-        assert self.agent.create_worktree().startswith("Created worktree ")
-        wt = self.agent._wt
-        assert wt is not None
-        self.wt = wt
-        (wt.wt_dir / "f.txt").write_text("a\nB-agent\nc\n")
-        assert GitWorktreeOps.commit_all(wt.wt_dir, "agent work")
-        (self.repo / "f.txt").write_text("a\nB-user\nc\n")
-        _git("commit", "-qam", "user work", cwd=self.repo)
-        self.agent._last_user_prompt = "change line b"
-        self.agent._last_result_summary = "changed line b"
-
-    def teardown_method(self) -> None:
-        if self.agent._wt is not None:
-            try:
-                self.agent.discard()
-            except Exception:
-                pass
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        try:
+            assert self.agent.create_worktree().startswith("Created worktree ")
+            wt = self.agent._wt
+            assert wt is not None
+            self.wt = wt
+            (wt.wt_dir / "f.txt").write_text("a\nB-agent\nc\n")
+            assert GitWorktreeOps.commit_all(wt.wt_dir, "agent work")
+            (self.repo / "f.txt").write_text("a\nB-user\nc\n")
+            run_git_checked(self.repo, "commit", "-qam", "user work")
+            self.agent._last_user_prompt = "change line b"
+            self.agent._last_result_summary = "changed line b"
+            yield
+        finally:
+            if self.agent._wt is not None:
+                with contextlib.suppress(Exception):
+                    self.agent.discard()
 
     def _resolver(self, runner: Any) -> Any:
         def resolver(agent: Any, wt: Any, user_prompt: Any, task_result: Any) -> MergeResult:
@@ -278,6 +289,8 @@ class TestResolveMergeConflictThroughMerge:
         with ending:
             self.agent.merge(conflict_resolver=self._resolver(runner))
 
+        hook_ran = (self.repo / ".git" / _HOOK_MARKER).exists()
+        assert hook_ran == (runner is _rejected_runner_beside_an_editor)
         for name in ("new-user-notes.txt", "user.txt"):
             assert (self.repo / name).read_text() == "saved during the resolution\n"
         assert GitWorktreeOps.status_porcelain(self.repo) == "M user.txt\n?? new-user-notes.txt"
@@ -302,6 +315,7 @@ class TestResolveMergeConflictThroughMerge:
 
         msg = self.agent.merge(conflict_resolver=self._resolver(_rogue_committing_runner))
 
+        assert "commit: rogue commit" in _reflog(self.repo), "the rogue commit was never made"
         assert "Merge conflict detected" in msg
         assert self._branch_exists()
         assert _git("rev-parse", "HEAD", cwd=self.repo).stdout.strip() == head
@@ -345,6 +359,8 @@ class TestResolveMergeConflictThroughMerge:
         msg = self.agent.merge(conflict_resolver=self._resolver(runner))
 
         assert "Merge conflict detected" in msg
+        made_rogue_commit = "commit: rogue commit" in _reflog(self.repo)
+        assert made_rogue_commit == (runner is _committing_runner_beside_an_editor)
         assert self._branch_exists()
         assert _git("rev-parse", "HEAD", cwd=self.repo).stdout.strip() == head
         assert GitWorktreeOps.status_porcelain(self.repo) == status
@@ -362,14 +378,6 @@ class TestResolveMergeConflictThroughMerge:
 
         assert result == MergeResult.CONFLICT
         assert calls == []
-
-
-class _Flow(_MergeFlowMixin):
-    """The merge-flow mixin with the one attribute its usage method reads."""
-
-    def __init__(self) -> None:
-        self.capture = CapturePrinter()
-        self.printer = self.capture
 
 
 class TestPersistMergeAgentUsage:
@@ -391,11 +399,16 @@ class TestPersistMergeAgentUsage:
         )
         agent = ChatSorcarAgent("test")
         agent._last_task_id = task_id
-        flow = _Flow()
+        flow = CapturingMergeFlow()
         before = _agent_usage(agent)
         _attribute_sub_usage(agent, 0.25, 40, 2)
-
-        flow._persist_merge_agent_usage(agent, before, "tab-7")
+        # The tab that pressed Merge still shows the agent's task.
+        state = agent_state.AgentState(task_id, agent=agent, tab_id="tab-7", server_owned=True)
+        agent_state.register(state)
+        try:
+            flow._persist_merge_agent_usage(agent, before, "tab-7")
+        finally:
+            agent_state.unregister(state.task_id, state)
 
         (row,) = [r for r in _usage_rows() if r["id"] == task_id]
         assert (row["tokens"], row["cost"], row["steps"]) == (140, 0.75, 5)
@@ -407,12 +420,28 @@ class TestPersistMergeAgentUsage:
         assert flow.capture.events_of_type("tasks_updated")
 
     def test_no_spend_and_no_row_are_silent(self) -> None:
+        from kiss.agents.sorcar.persistence import _save_task_extra
         from kiss.agents.sorcar.sorcar_agent import _agent_usage, _attribute_sub_usage
 
+        # No spend on a finished row whose tab still shows it: nothing changes.
+        task_id, _ = _add_task("task merged without a resolver", "")
+        _save_task_extra(
+            {"tokens": 100, "cost": 0.5, "steps": 3, "endTs": 1}, task_id=task_id,
+        )
         agent = ChatSorcarAgent("test")
-        flow = _Flow()
-        flow._persist_merge_agent_usage(agent, _agent_usage(agent), "tab")
+        agent._last_task_id = task_id
+        flow = CapturingMergeFlow()
+        state = agent_state.AgentState(task_id, agent=agent, tab_id="tab", server_owned=True)
+        agent_state.register(state)
+        try:
+            flow._persist_merge_agent_usage(agent, _agent_usage(agent), "tab")
+        finally:
+            agent_state.unregister(state.task_id, state)
+        (row,) = [r for r in _usage_rows() if r["id"] == task_id]
+        assert (row["tokens"], row["cost"], row["steps"]) == (100, 0.5, 3)
+        assert flow.capture.events_of_type("tasks_updated") == []
         # Spend without a persisted row (an agent that never ran).
+        agent = ChatSorcarAgent("test")
         before = _agent_usage(agent)
         _attribute_sub_usage(agent, 0.1, 5, 1)
         flow._persist_merge_agent_usage(agent, before, "tab")
@@ -446,14 +475,17 @@ class _StoppedDuringMergeAgent(ChatSorcarAgent):
 class TestMergeUsagePersistsWhenTheMergeIsStopped:
     """``_handle_worktree_action`` charges the spend even when the merge unwinds."""
 
-    def setup_method(self) -> None:
+    @pytest.fixture(autouse=True)
+    def _server(self) -> Iterator[None]:
+        """An isolated home and a daemon on its repository."""
         self.home = IsolatedKissHome(prefix="kiss-merge-stop-")
-        self.printer = CapturePrinter()
-        self.server = AgentServer(printer=self.printer)
-        self.server.work_dir = str(self.home.repo)
-
-    def teardown_method(self) -> None:
-        self.home.cleanup()
+        try:
+            self.printer = CapturePrinter()
+            self.server = AgentServer(printer=self.printer)
+            self.server.work_dir = str(self.home.repo)
+            yield
+        finally:
+            self.home.cleanup()
 
     def test_delta_reaches_the_row_and_the_tab(self) -> None:
         from kiss.agents.sorcar.persistence import _save_task_extra
@@ -546,32 +578,35 @@ class TestCommitAndMergeConflictEndToEnd(unittest.TestCase):
 
     def setUp(self) -> None:
         self.home = IsolatedKissHome(prefix="kiss-merge-sea-e2e-")
+        self.addCleanup(self.home.cleanup)
         self.repo = self.home.repo
         (self.repo / "f.txt").write_text("a\nb\nc\n")
-        run_git(self.repo, "add", "f.txt")
-        run_git(self.repo, "commit", "-qm", "add f")
+        run_git_checked(self.repo, "add", "f.txt")
+        run_git_checked(self.repo, "commit", "-qm", "add f")
         self.home.write_config(max_budget=5.0, use_web_browser=False)
-        self.credentials = _FakeCredentials()
+        # The commit message and the follow-up suggestion are not routed
+        # through the run's ``modelConfig``: with no provider at all they
+        # take their fallbacks instead of trying a public endpoint.
+        self.enterContext(OfflineFastModel())
         self.calls: list[str] = []
         self._calls_lock = threading.Lock()
         self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
         self.printer = CapturePrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.repo)
+        self.addCleanup(self._discard_worktrees)
 
-    def tearDown(self) -> None:
-        with agent_state.STATE_LOCK:
-            states = list(agent_state.agent_states.values())
-        for state in states:
+    def _discard_worktrees(self) -> None:
+        """Discard a worktree the run of tab ``e2e-tab`` (or its merge tab) left."""
+        for state in agent_state.snapshot():
             agent = state.agent
-            if agent is not None and getattr(agent, "_wt", None) is not None:
-                try:
+            if (
+                (state.tab_id or "").startswith("e2e-tab")
+                and agent is not None and getattr(agent, "_wt", None) is not None
+            ):
+                with contextlib.suppress(Exception):
                     agent.discard()
-                except Exception:
-                    pass
-        self.standin.stop()
-        self.credentials.restore()
-        self.home.cleanup()
 
     def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
         """Script both agents from the one endpoint.
@@ -609,7 +644,7 @@ class TestCommitAndMergeConflictEndToEnd(unittest.TestCase):
             )
         if task_calls == 3:
             (self.repo / "f.txt").write_text("a\nB-user\nc\n")
-            run_git(self.repo, "commit", "-qam", "user edits line b meanwhile")
+            run_git_checked(self.repo, "commit", "-qam", "user edits line b meanwhile")
             return tool_call_response("commit_and_merge", {})
         return finish_response("task done")
 

@@ -45,19 +45,23 @@ def _reads(url_file: Path, held: dict[str, Any]) -> bool:
 class TestUrlPublishGeneration(_LiveServerCase):
     """A superseded ``remote_url`` never lands after its replacement."""
 
-    async def _remote_urls_within(self, ws: Any, seconds: float) -> list[str]:
-        """Collect the ``url`` of every ``remote_url`` event for *seconds*."""
-        urls: list[str] = []
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + seconds
-        while (remaining := deadline - loop.time()) > 0:
-            try:
-                ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=remaining))
-            except TimeoutError:
-                break
-            if ev.get("type") == "remote_url":
-                urls.append(ev["url"])
-        return urls
+    async def _events_until_pong(self, ws: Any) -> list[dict[str, Any]]:
+        """Every event *ws* receives before the ``pong`` to a ``ping`` sent now.
+
+        A connection's frames go out in order, so the ``pong`` fences
+        everything the daemon sent *ws* before the ``ping`` was handled.
+        """
+        await self._send(ws, {"type": "ping"})
+        events: list[dict[str, Any]] = []
+        async with asyncio.timeout(30):
+            while (ev := json.loads(await ws.recv())).get("type") != "pong":
+                events.append(ev)
+        return events
+
+    async def _remote_urls_until_pong(self, ws: Any) -> list[str]:
+        """The ``url`` of every ``remote_url`` event of :meth:`_events_until_pong`."""
+        events = await self._events_until_pong(ws)
+        return [ev["url"] for ev in events if ev.get("type") == "remote_url"]
 
     async def test_queued_republish_does_not_overtake_newer_publication(self) -> None:
         """A republish queued with URL A loses to a later publication of B.
@@ -77,7 +81,7 @@ class TestUrlPublishGeneration(_LiveServerCase):
             self.server._active_url = NEW
             await self.server._broadcast_remote_url(NEW)
             await self.server._republish_task
-            urls = await self._remote_urls_within(ws, 1.0)
+            urls = await self._remote_urls_until_pong(ws)
         self.assertEqual(urls, [NEW])
 
     async def test_welcome_revalidates_url_file_result_after_the_read(self) -> None:
@@ -105,7 +109,7 @@ class TestUrlPublishGeneration(_LiveServerCase):
                 self.assertFalse(welcome.done(), "the welcome did not wait for the read")
                 self.server._active_url = NEW
             await asyncio.wait_for(welcome, timeout=10)
-            urls = await self._remote_urls_within(ws, 1.0)
+            urls = await self._remote_urls_until_pong(ws)
         self.assertEqual(urls, [NEW])
         self.assertEqual(self.server._active_url, NEW)
 
@@ -133,23 +137,14 @@ class TestUrlPublishGeneration(_LiveServerCase):
             await self._auth_ws(asker)
             await self._auth_ws(other)
             await self._send(asker, {"type": "getWelcomeInfo"})
-            asker_types = await self._event_types_within(asker, 1.0)
-            other_types = await self._event_types_within(other, 0.5)
-        self.assertIn("remote_url", asker_types)
-        self.assertIn("update_available", asker_types)
+            # The welcome is complete once both its events reached the
+            # asker; whatever it sent the other client is then queued
+            # ahead of the other's pong.
+            asker_types: set[str] = set()
+            async with asyncio.timeout(30):
+                while not {"remote_url", "update_available"} <= asker_types:
+                    asker_types.add(json.loads(await asker.recv()).get("type", ""))
+            other_types = {ev.get("type") for ev in await self._events_until_pong(other)}
         self.assertNotIn("remote_url", other_types)
         self.assertNotIn("update_available", other_types)
         self.assertEqual(self.server._url_publish_gen, gen_before)
-
-    async def _event_types_within(self, ws: Any, seconds: float) -> list[str]:
-        """Collect the ``type`` of every event for *seconds*."""
-        types: list[str] = []
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + seconds
-        while (remaining := deadline - loop.time()) > 0:
-            try:
-                ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=remaining))
-            except TimeoutError:
-                break
-            types.append(ev.get("type", ""))
-        return types

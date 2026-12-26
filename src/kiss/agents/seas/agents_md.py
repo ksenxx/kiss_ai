@@ -32,7 +32,9 @@ from kiss.core.utils import atomic_write_bytes, atomic_write_text, read_bytes_if
 HEADER = ["# User instructions", ""]
 """The lines written above the first bullet when ``/remember`` creates the file."""
 
-_BULLET = re.compile(r"^\s*[-*+]\s+(.*\S)\s*$")
+# The run of spaces after the marker is possessive: a marker with nothing but
+# spaces behind it is then refused in one pass, not once from each space.
+_BULLET = re.compile(r"^\s*[-*+]\s++(.*\S)\s*$")
 _LEADING_MARKERS = re.compile(r"^(?:[-*+](?:\s+|$))+")
 
 

@@ -25,32 +25,27 @@ The tests skip when no Docker daemon is reachable.
 
 from __future__ import annotations
 
-import os
 import socket
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-import docker
 import pytest
 
-from kiss.agents.sorcar import local_endpoint
-from kiss.core.kiss_agent import KISSAgent
 from kiss.server import sorcar
-from kiss.tests.server.conftest import docker_available
-from kiss.tests.server.test_append_basic_tools import DaemonRunApiHarness
+from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
+from kiss.tests.server.docker_run_harness import DockerRunHarness
 
-IMAGE = "python:3.11-slim"
 NOTE = "index/notes/hello.md"
 NOTE_TEXT = "# hello from the host checkout\n"
 
 
 pytestmark = [
     pytest.mark.slow,
-    pytest.mark.skipif(not docker_available(), reason="Docker daemon is not running"),
+    pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not running"),
 ]
 
 
-class DockerWorkDirMountTest(DaemonRunApiHarness):
+class DockerWorkDirMountTest(DockerRunHarness):
     """An image run must see the host work dir inside its container."""
 
     def setUp(self) -> None:
@@ -59,56 +54,18 @@ class DockerWorkDirMountTest(DaemonRunApiHarness):
         (self.checkout / NOTE).parent.mkdir(parents=True)
         (self.checkout / NOTE).write_text(NOTE_TEXT)
 
-    def _install_tool_running_stub(
-        self, calls: list[dict[str, Any]], run_parallel_task: str = "",
-    ) -> None:
-        """Swap the executor LLM loop for a stub that inspects the checkout with the tools.
+    def inspect(self, tools: dict[str, Any], container_id: str | None) -> dict[str, Any]:
+        """Inspect the checkout with a relative ``Bash`` and ``Read``, then ``Write`` next to it.
 
-        Args:
-            calls: Receives, per task-executor session, the system prompt,
-                the container the ``run_commands_parallel`` tool is bound
-                to, the output of a relative ``Bash`` (``pwd``, hostname and
-                ``cat`` of the note), a relative ``Read`` of the note and
-                the container's bind mounts as the manager reports them.
-                The top-level session also writes ``from_container.txt``
-                next to the note through the container ``Write`` tool.
-            run_parallel_task: When non-empty, the top-level session calls
-                ``run_parallel`` with this one task so a child session
-                (also served by this stub) is recorded too.
+        The ``Bash`` prints ``pwd``, the hostname and the note; the
+        session writes ``from_container.txt`` next to the note.
         """
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                return ""
-            arguments = dict(kwargs.get("arguments") or {})
-            if "task_description" not in arguments:
-                self_agent.step_count = 1
-                return "result: prior progress\n"
-            tools = {getattr(t, "__name__", "?"): t for t in kwargs.get("tools") or []}
-            manager = getattr(tools["run_commands_parallel"], "__self__", None)
-            record: dict[str, Any] = {
-                "task": arguments["task_description"],
-                "system_prompt": kwargs.get("system_prompt") or "",
-                "container_id": getattr(getattr(manager, "container", None), "id", None),
-                "volumes": dict(getattr(manager, "volumes", {}) or {}),
-                "bash": tools["Bash"](f"pwd; cat /etc/hostname; cat {NOTE}", "inspect"),
-                "read": tools["Read"](NOTE),
-            }
-            if run_parallel_task and run_parallel_task not in record["task"]:
-                record["run_parallel"] = tools["run_parallel"](f'["{run_parallel_task}"]')
-            if "run_parallel" in record or not run_parallel_task:
-                tools["Write"]("index/notes/from_container.txt", "written in the container\n")
-            calls.append(record)
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0001
-            self_agent.step_count = 1
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:  # pragma: no branch
-                printer.print(raw, type="result", step_count=1, total_tokens=1, cost="$0.0001")
-            return raw
-
-        cast(Any, KISSAgent).run = stub_run
+        record = {
+            "bash": tools["Bash"](f"pwd; cat /etc/hostname; cat {NOTE}", "inspect"),
+            "read": tools["Read"](NOTE),
+        }
+        tools["Write"]("index/notes/from_container.txt", "written in the container\n")
+        return record
 
     def _run(self, task: str, timeout: int) -> Any:
         return sorcar.run(
@@ -140,7 +97,7 @@ class DockerWorkDirMountTest(DaemonRunApiHarness):
         The container is gone after the task but the checkout is intact.
         """
         calls: list[dict[str, Any]] = []
-        self._install_tool_running_stub(calls)
+        self.install_tool_running_stub(calls)
         result = self._run("inspect the checkout", timeout=180)
         assert result.success is True, result.text
         assert len(calls) == 1, calls
@@ -154,7 +111,7 @@ class DockerWorkDirMountTest(DaemonRunApiHarness):
         # daemon is shared, so a foreign ``--rm`` container exiting between
         # the list and its inspect raises ``NotFound`` here (see
         # ``kiss.tests.agents.sorcar.docker_test_containers``).
-        containers = docker.from_env().containers.list(all=True, sparse=True)
+        containers = self.docker.containers.list(all=True, sparse=True)
         assert call["container_id"] not in {c.id for c in containers}
 
     def test_run_parallel_child_sees_the_same_mount(self) -> None:
@@ -164,26 +121,19 @@ class DockerWorkDirMountTest(DaemonRunApiHarness):
         it inherits the container's working directory (so relative paths
         still resolve in the checkout) and reports the parent's bind mount
         in ``volumes``, which keeps the work dir named in its prompt.
+
+        Neither task reads as a review: ``fanout_guard`` gives a child
+        whose task does ("inspects") the read-only tools, which have no
+        ``Write``.  The parent's asks for a sub-agent in so many words,
+        without which the same guard refuses a single child of the
+        caller's own model as no fan-out.
         """
         calls: list[dict[str, Any]] = []
-        self._install_tool_running_stub(calls, run_parallel_task="child inspects")
-        # The child is a sub-task of this test's private daemon, which the
-        # parent's ``run_parallel`` reaches through the endpoint variable.
-        saved_endpoint = os.environ.get(local_endpoint.LOCAL_ENDPOINT_ENV)
-        os.environ[local_endpoint.LOCAL_ENDPOINT_ENV] = self.endpoint_file
-        try:
-            result = self._run("parent inspects", timeout=240)
-        finally:
-            if saved_endpoint is None:
-                os.environ.pop(local_endpoint.LOCAL_ENDPOINT_ENV, None)
-            else:
-                os.environ[local_endpoint.LOCAL_ENDPOINT_ENV] = saved_endpoint
+        self.install_tool_running_stub(calls, run_parallel_task="child task")
+        result = self._run("parent task; use a sub-agent", timeout=240)
         assert result.success is True, result.text
-        parents = [c for c in calls if "run_parallel" in c]
-        children = [c for c in calls if "run_parallel" not in c]
-        assert len(parents) == 1 and len(children) == 1, calls
-        parent, child = parents[0], children[0]
-        assert "child inspects" in child["task"], child
+        parent, child = self.parent_and_child(calls)
+        assert "child task" in child["task"], child
         assert "agent ok" in parent["run_parallel"], parent["run_parallel"]
         assert child["container_id"] == parent["container_id"]
         self._assert_inspects_the_checkout(child)

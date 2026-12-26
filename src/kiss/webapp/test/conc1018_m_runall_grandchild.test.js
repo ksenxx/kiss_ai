@@ -31,15 +31,13 @@
 // not do: it succeeds for a dead, unreaped zombie.  A suite pid the
 // helper cannot wait for was reaped by the runner, its parent.
 //
-// The runner is copied into a scratch directory holding one suite, with
-// its 10-minute SUITE_TIMEOUT_MS lowered to SHORT_TIMEOUT_MS, 1 s (the
-// constant is not configurable, by design: the copy is the only knob).
-// The runner arms that cap the moment it has spawned the suite; the copy
-// arms the short cap only once the suite has printed READY_MESSAGE, which
-// it does after writing its pid file, so that a suite slow to start on a
-// loaded host is not killed before it has written anything (that would
-// fail the checks below without any fault of the runner).  Until then a
-// generous watchdog, STARTUP_WATCHDOG_MS, caps a suite that never starts.
+// An unchanged copy of the runner runs in a scratch directory holding one
+// suite.  The hung-suite case lowers its 10-minute cap to
+// SUITE_TIMEOUT_MS through KISS_SUITE_TIMEOUT_MS; the exited-suite cases
+// keep the cap and wait DRAIN_MS for the pipes from the suite's exit
+// (KISS_SUITE_DRAIN_MS), so that a suite slow to exit on a loaded host
+// is not taken for a hung one; the SIGINT and stop cases keep the
+// default, so that the helper's signal, however late, cannot lose to it.
 
 'use strict';
 
@@ -50,13 +48,12 @@ const path = require('path');
 const {spawnSync} = require('child_process');
 
 const RUNNER = path.join(__dirname, 'run-all.js');
-// The scratch runner's cap on a suite that has printed READY_MESSAGE;
-// the runner's real cap is its own business (makeScratchRunner patches
-// only this value and when it is armed).
-const SHORT_TIMEOUT_MS = 1000;
-// Long enough for the scratch suite to start node, spawn its worker
-// (WORKER) and write the pid file on a loaded host.
-const STARTUP_WATCHDOG_MS = 15000;
+// The runner's cap on a suite in the timeout cases, armed when it spawns
+// the suite: long enough for the suite to start node, spawn its worker
+// (WORKER) and write its pid file on a loaded host.
+const SUITE_TIMEOUT_MS = 5000;
+// How long the runner waits for an exited suite's pipes, from its exit.
+const DRAIN_MS = 2000;
 const READY_MESSAGE = 'stalling suite started';
 // The environment variable in which a helper names its lifeline: a file
 // it keeps locked (flock) for as long as it lives.  The kernel unlocks it
@@ -166,57 +163,20 @@ with open(result_file, "w") as f:
     json.dump({"status": status, "fates": fates}, f)
 `;
 
-function makeScratchRunner() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conc1018-runall-'));
-  const src = fs.readFileSync(RUNNER, 'utf8');
-  // The cap's value is the runner's business; only the declaration matters.
-  const needle = /const SUITE_TIMEOUT_MS = [^;]+;/;
-  assert.ok(needle.test(src), 'run-all.js still declares the timeout');
-  const armed = 'const timer = setTimeout(onTimeout, SUITE_TIMEOUT_MS);';
-  assert.ok(
-    src.includes(armed),
-    'run-all.js still arms the timeout once the suite is spawned',
-  );
-  // Only when the cap is armed changes: `onTimeout`, `report` and the
-  // exit/close handlers stay the runner's own.
-  const armedOnceReady = [
-    `let timer = setTimeout(onTimeout, ${STARTUP_WATCHDOG_MS});`,
-    "let startup = '';",
-    "child.stdout.on('data', chunk => {",
-    '  if (startup === null) return;',
-    '  startup += chunk;',
-    `  if (!startup.includes(${JSON.stringify(READY_MESSAGE)})) return;`,
-    '  startup = null;',
-    '  clearTimeout(timer);',
-    '  timer = setTimeout(onTimeout, SUITE_TIMEOUT_MS);',
-    '});',
-  ].join('\n  ');
-  fs.writeFileSync(
-    path.join(dir, 'run-all.js'),
-    src
-      .replace(needle, `const SUITE_TIMEOUT_MS = ${SHORT_TIMEOUT_MS};`)
-      .replace(armed, () => armedOnceReady),
-  );
-  return dir;
-}
-
 /**
  * Write the one suite of the scratch runner: it hands its stdio to a
  * long-lived grandchild (WORKER) and records "<suite pid> <grandchild
  * pid>" in `pidFile`.  `detached` puts the grandchild in its own
  * process group; `exits` makes the suite exit right away instead of
- * hanging until its worker ends; `startDelayMs` makes it sit idle that
- * long before doing any of this, as a suite slow to start on a loaded
- * host would.
+ * hanging until its worker ends.
  */
-function writeSuite(dir, pidFile, {detached, exits, startDelayMs = 0}) {
+function writeSuite(dir, pidFile, {detached, exits}) {
   fs.writeFileSync(
     path.join(dir, 'zz_stall.test.js'),
     [
       "'use strict';",
       "const {spawn} = require('child_process');",
       "const fs = require('fs');",
-      `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${startDelayMs});`,
       `const child = spawn('python3', ['-c', ${JSON.stringify(WORKER)}], {stdio: 'inherit', detached: ${detached}});`,
       `fs.writeFileSync(${JSON.stringify(pidFile)}, process.pid + ' ' + child.pid);`,
       `console.log(${JSON.stringify(READY_MESSAGE)});`,
@@ -256,10 +216,16 @@ function helperArgs(dir, mode) {
   ];
 }
 
-/** Run the scratch runner in `dir` under the subreaper helper; returns
- * `{out, status, fates}`. */
-function runUnderSubreaper(dir, mode) {
+/** Run the scratch runner in `dir` under the subreaper helper, with the
+ * runner's limits *limits* (environment variables) and no others;
+ * returns `{out, status, fates}`. */
+function runUnderSubreaper(dir, mode, limits) {
+  const env = {...process.env, ...limits};
+  for (const name of ['KISS_SUITE_TIMEOUT_MS', 'KISS_SUITE_DRAIN_MS']) {
+    if (!(name in limits)) delete env[name];
+  }
   const res = spawnSync('python3', helperArgs(dir, mode), {
+    env,
     encoding: 'utf8',
     timeout: 60000,
     killSignal: 'SIGKILL',
@@ -271,11 +237,12 @@ function runUnderSubreaper(dir, mode) {
   return {out, ...result};
 }
 
-function withScratchRunner(suiteOptions, mode, check) {
-  const dir = makeScratchRunner();
+function withScratchRunner(suiteOptions, mode, check, limits = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'conc1018-runall-'));
   try {
+    fs.copyFileSync(RUNNER, path.join(dir, 'run-all.js'));
     writeSuite(dir, path.join(dir, 'pids'), suiteOptions);
-    check(runUnderSubreaper(dir, mode));
+    check(runUnderSubreaper(dir, mode, limits));
   } finally {
     fs.rmSync(dir, {recursive: true, force: true});
   }
@@ -296,14 +263,14 @@ function assertTimedOutRun(r, message) {
   assert.strictEqual(r.fates.suite, 'not-ours', 'the runner reaped the suite');
 }
 
-function checkHangingSuiteTimesOut(startDelayMs) {
+function checkHangingSuiteTimesOut() {
   withScratchRunner(
-    {detached: false, exits: false, startDelayMs},
+    {detached: false, exits: false},
     'none',
     r => {
       assertTimedOutRun(
         r,
-        `zz_stall.test.js: no exit after ${SHORT_TIMEOUT_MS / 1000}s, killed`,
+        `zz_stall.test.js: no exit after ${SUITE_TIMEOUT_MS / 1000}s, killed`,
       );
       assert.strictEqual(
         r.fates.grandchild,
@@ -311,23 +278,42 @@ function checkHangingSuiteTimesOut(startDelayMs) {
         'the grandchild holding the pipe was killed with the suite',
       );
     },
+    {KISS_SUITE_TIMEOUT_MS: String(SUITE_TIMEOUT_MS)},
   );
   console.log(
-    'ok - run-all.js reports and kills a hung suite whose grandchild holds its pipe' +
-      (startDelayMs ? ` (suite started ${startDelayMs} ms late)` : ''),
+    'ok - run-all.js reports and kills a hung suite whose grandchild holds its pipe',
   );
 }
 
 function checkExitedSuiteWithPipeHolderTimesOut() {
-  withScratchRunner({detached: true, exits: true}, 'none', r => {
-    assertTimedOutRun(
-      r,
-      'zz_stall.test.js: exited, but a process it started still held its ' +
-        `output ${SHORT_TIMEOUT_MS / 1000}s later, killed`,
+  // The grandchild in a group of its own, and in the suite's: the exit
+  // of the suite alone ends neither (it is waited for, as its output).
+  // The runner kills the one in the suite's group; the one out of it is
+  // out of the runner's reach (the helper kills it), but must not keep
+  // the runner from reporting.
+  for (const detached of [true, false]) {
+    withScratchRunner(
+      {detached, exits: true},
+      'none',
+      r => {
+        assertTimedOutRun(
+          r,
+          'zz_stall.test.js: exited, but a process it started still held ' +
+            `its output ${DRAIN_MS / 1000}s later, killed`,
+        );
+        if (!detached) {
+          assert.strictEqual(
+            r.fates.grandchild,
+            'signal 9',
+            `the runner killed the worker in the suite's group\n${r.out}`,
+          );
+        }
+      },
+      {KISS_SUITE_DRAIN_MS: String(DRAIN_MS)},
     );
-  });
+  }
   console.log(
-    'ok - run-all.js reports an exited suite whose detached grandchild holds its pipe',
+    'ok - run-all.js reports an exited suite whose grandchild holds its pipe',
   );
 }
 
@@ -355,13 +341,18 @@ function checkSigintKillsAndReaps() {
 }
 
 function checkStoppedTestLeavesNothingRunning() {
-  // The hanging suite ends when its worker has, and reaps it first.
+  // The hanging suite and its worker, in its group, end with the test:
+  // the leash kills the group once the runner is gone.  The worker may
+  // end first on its own (the lifeline's lock is free), then reaped by
+  // the suite ("not-ours") or, when the kill reached the suite before it
+  // reaped the worker, by the helper ("exit 0").
   withScratchRunner({detached: false, exits: false}, 'stop', r => {
     assert.strictEqual(r.status, -9, `the test was stopped mid-run\n${r.out}`);
-    assert.deepStrictEqual(
-      r.fates,
-      {suite: 'exit 0', grandchild: 'not-ours'},
-      `the hanging suite and its worker ended with the test\n${r.out}`,
+    assert.ok(
+      ['exit 0', 'signal 9'].includes(r.fates.suite) &&
+        ['not-ours', 'signal 9', 'exit 0'].includes(r.fates.grandchild),
+      `the hanging suite and its worker ended with the test: ` +
+        `${JSON.stringify(r.fates)}\n${r.out}`,
     );
   });
   // The suite that exited left its worker in a group of its own.
@@ -378,10 +369,7 @@ function checkStoppedTestLeavesNothingRunning() {
   );
 }
 
-checkHangingSuiteTimesOut(0);
-// A suite that starts later than the short cap is still reported with
-// its output: the cap is armed by the suite's readiness, not its spawn.
-checkHangingSuiteTimesOut(SHORT_TIMEOUT_MS + 500);
+checkHangingSuiteTimesOut();
 checkExitedSuiteWithPipeHolderTimesOut();
 checkSigintKillsAndReaps();
 checkStoppedTestLeavesNothingRunning();

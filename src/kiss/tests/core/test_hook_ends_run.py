@@ -20,9 +20,9 @@ speaking the OpenAI chat-completions protocol — no mocks or patches.
 from __future__ import annotations
 
 import json
-import threading
-from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from http.server import HTTPServer
 from typing import Any
 
 import yaml
@@ -31,6 +31,7 @@ from kiss.core.kiss_agent import KISSAgent
 from kiss.core.llm_reply import LLMReply
 from kiss.core.tool_verdict import ALLOW, REFUSED_PREFIX, Verdict, end_run, refuse
 from kiss.core.utils import finish as structured_finish
+from kiss.tests.core.test_audit0902_fix_core_implicit_finish import _serve as _scripted_serve
 
 _USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 _PROMPT = "Verify the build is green and report the status."
@@ -75,33 +76,35 @@ def _tool_calls_response(text: str, calls: list[tuple[str, dict[str, Any]]]) -> 
     }
 
 
+class _LoggedResponder:
+    """Records each request in *requests_log*, then lets *respond* build its reply."""
+
+    def __init__(
+        self,
+        respond: Callable[[int, dict[str, Any]], dict[str, Any]],
+        requests_log: list[dict[str, Any]],
+    ) -> None:
+        self.respond = respond
+        self.requests_log = requests_log
+
+    def __call__(self, turn: int, request: dict[str, Any]) -> dict[str, Any]:
+        """Log *request* and return the reply for *turn* (called under the server lock)."""
+        self.requests_log.append(request)
+        return self.respond(turn, request)
+
+
+@contextmanager
 def _serve(
     respond: Callable[[int, dict[str, Any]], dict[str, Any]],
     requests_log: list[dict[str, Any]],
-) -> HTTPServer:
-    """Start a local chat-completions server; ``respond(turn, request)`` builds each reply."""
-    turn_counter = [0]
+) -> Iterator[HTTPServer]:
+    """Run a local chat-completions server for the ``with`` block, logging each request.
 
-    class _Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
-            content_length = int(self.headers.get("Content-Length", 0))
-            request = json.loads(self.rfile.read(content_length)) if content_length else {}
-            requests_log.append(request)
-            reply = respond(turn_counter[0], request)
-            turn_counter[0] += 1
-            body = json.dumps(reply).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server
+    ``respond(turn, request)`` builds each reply; the server is shut down
+    and its listener closed when the block exits.
+    """
+    with _scripted_serve(_LoggedResponder(respond, requests_log)) as server:
+        yield server
 
 
 class _Counting:
@@ -129,18 +132,16 @@ def _run(
     tool_call_hook: Callable[[str, dict[str, Any]], Verdict] | None = None,
     llm_response_hook: Callable[[LLMReply], Verdict] | None = None,
     model_config: dict[str, Any] | None = None,
-    max_steps: int = 12,
 ) -> tuple[str, KISSAgent, list[dict[str, Any]]]:
     """Run a real KISSAgent against a local server; return (result, agent, requests)."""
     requests: list[dict[str, Any]] = []
-    server = _serve(respond, requests)
-    agent = KISSAgent("test-hook-ends-run")
-    try:
+    with _serve(respond, requests) as server:
+        agent = KISSAgent("test-hook-ends-run")
         result = agent.run(
             model_name="gpt-4o-mini",
             prompt_template=_PROMPT,
             tools=tools,
-            max_steps=max_steps,
+            max_steps=12,
             max_budget=5.0,
             verbose=False,
             model_config={
@@ -151,8 +152,6 @@ def _run(
             tool_call_hook=tool_call_hook,
             llm_response_hook=llm_response_hook,
         )
-    finally:
-        server.shutdown()
     return result, agent, requests
 
 

@@ -13,7 +13,13 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const {JSDOM} = require('jsdom');
-const {MEDIA, send, lastMsg, click: clickIn} = require('./simplify2_harness');
+const {
+  MEDIA,
+  send,
+  lastMsg,
+  click: clickIn,
+  readyTabId,
+} = require('./simplify2_harness');
 const {trackWindow} = require('./workdir_helpers');
 
 const SHARE_JS = fs.readFileSync(path.join(MEDIA, 'share.js'), 'utf8');
@@ -66,4 +72,45 @@ function makeSharePage(bodyHtml) {
   return win;
 }
 
-module.exports = {click, shareWithTasks, makeSharePage, SHARE_JS};
+/**
+ * Drive one small task through the chat page *wv* so #task-panel and
+ * #output hold real panels, then return the tab id.  Every event
+ * carries *taskId* so the page adopts it as the on-screen task's id,
+ * as the daemon's taskId-stamped stream does.
+ */
+function runSmallTask(wv, chatId, taskId) {
+  const win = wv.win;
+  const TAB = readyTabId(wv.posted);
+  const now = Date.now();
+  // The daemon's order: the prompt echo, then the 'clear' that opens
+  // the transcript with the task panel, then the live stream.
+  send(win, {type: 'setTaskText', text: 'list the files', tabId: TAB});
+  send(win, {type: 'clear', chat_id: chatId, tabId: TAB});
+  send(win, {type: 'status', running: true, tabId: TAB, startTs: now});
+  send(win, {
+    type: 'tool_call',
+    name: 'Bash',
+    command: 'ls -la',
+    description: 'List files',
+    tabId: TAB,
+    taskId,
+    ts: now,
+  });
+  send(win, {
+    type: 'tool_result',
+    content: 'file-one.txt\nfile-two.txt',
+    tool_name: 'Bash',
+    tabId: TAB,
+    taskId,
+    ts: now,
+  });
+  return TAB;
+}
+
+module.exports = {
+  click,
+  shareWithTasks,
+  makeSharePage,
+  runSmallTask,
+  SHARE_JS,
+};

@@ -120,7 +120,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
@@ -149,6 +149,9 @@ from kiss.tests.server.pause import Pause, Pauses
 
 #: A JSON reply nested deeper than the decoder recurses.
 _DEEP_JSON = b"[" * 100_000 + b"]" * 100_000
+#: How early a timed wait may end by the monotonic clock (one Windows timer tick; 0.8 ms
+#: measured): the lower bound of a deadline allows it.
+_TIMER_TICK_S = 0.016
 
 
 class _Bridge(ThreadingHTTPServer):
@@ -170,9 +173,14 @@ class _Bridge(ThreadingHTTPServer):
     accepted, whenever that is; *stop_on_ping* by the ``/ping`` handler,
     just before it replies.  *exec_reply* is what ``/exec`` answers
     instead of its ``RAN``, with the HTTP status *exec_status*.
+
+    Its handlers are joined when it closes: a delay or a trickle ends at
+    teardown, a request that does not arrive is dropped after
+    :attr:`_Handler.timeout`, and a reply to a client that has gone is
+    not reported.
     """
 
-    daemon_threads = True
+    daemon_threads = False
 
     def __init__(
         self,
@@ -202,8 +210,16 @@ class _Bridge(ThreadingHTTPServer):
         self.torn_down = threading.Event()
         self.peer_gone = threading.Event()
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Report a handler's error, except a write to a client that has gone."""
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
 
 class _Handler(BaseHTTPRequestHandler):
+    #: Seconds a read of the request waits: a client that sends nothing holds no join.
+    timeout = 10
+
     @property
     def bridge(self) -> _Bridge:
         """The owning ``_Bridge`` server."""
@@ -250,7 +266,8 @@ class _Handler(BaseHTTPRequestHandler):
             if self.bridge.exec_fault == "trickle":
                 self._trickle()
                 return
-            time.sleep(self.bridge.exec_delay)
+            if self.bridge.torn_down.wait(self.bridge.exec_delay):
+                return  # torn down: the client is gone
             if self.bridge.exec_fault == "bad-code":
                 self._reply({"exit_code": "bad", "output": "accepted"})
                 return
@@ -265,28 +282,28 @@ class _Handler(BaseHTTPRequestHandler):
                 self.bridge.exec_status)
         else:
             self.bridge.kills.append(body["token"])
-            time.sleep(self.bridge.kill_delay)
-            self._reply({"ok": True})
+            if not self.bridge.torn_down.wait(self.bridge.kill_delay):
+                self._reply({"ok": True})
 
     def _trickle(self, prefix: bytes = b"") -> None:
         """Send a reply that never completes: a byte every 50 ms until teardown.
 
         The bytes follow *prefix* (raw, unfinished HTTP) when given, else
         a complete status line and headers: the bytes are then a body.
+        A write that fails, the first one included, means the client has
+        gone (:attr:`_Bridge.peer_gone`).
         """
-        if prefix:
-            self.wfile.write(prefix)
-        else:
-            self.send_response(200)
-            self.end_headers()
-        while not self.bridge.torn_down.is_set():
-            try:
+        try:
+            if prefix:
+                self.wfile.write(prefix)
+            else:
+                self.send_response(200)
+                self.end_headers()
+            while not self.bridge.torn_down.wait(0.05):
                 self.wfile.write(b" ")
                 self.wfile.flush()
-            except OSError:
-                self.bridge.peer_gone.set()
-                return  # the client closed its side
-            time.sleep(0.05)
+        except OSError:
+            self.bridge.peer_gone.set()  # the client closed its side
 
 
 @contextmanager
@@ -417,7 +434,7 @@ def test_a_header_or_chunk_size_that_never_completes_ends_at_the_deadline(fault:
         requester.join(0.5 + 2.0)
         elapsed = time.monotonic() - started
         assert not requester.is_alive(), f"the request still blocked after {elapsed:.1f}s"
-        assert elapsed >= 0.5, f"gave up before the deadline: {elapsed:.2f}s"
+        assert elapsed >= 0.5 - _TIMER_TICK_S, f"gave up before the deadline: {elapsed:.2f}s"
         assert len(errors) == 1 and "did not complete within the deadline" in str(errors[0]), errors
         # The request's socket went with it: the bridge's next write fails.
         assert server.peer_gone.wait(2), "the request's socket outlived the deadline"
@@ -435,7 +452,8 @@ def test_a_reply_that_never_completes_ends_at_the_overall_deadline() -> None:
         runner.join(0.01 + _REPLY_MARGIN_S + _KILL_WAIT_S + 2.0)
         elapsed = time.monotonic() - started
         assert not runner.is_alive(), f"bridge_exec still blocked after {elapsed:.1f}s"
-        assert elapsed >= 0.01 + _REPLY_MARGIN_S, f"gave up before the margin: {elapsed:.1f}s"
+        assert elapsed >= 0.01 + _REPLY_MARGIN_S - _TIMER_TICK_S, (
+            f"gave up before the margin: {elapsed:.1f}s")
         assert results == [(None, "")], results
         assert server.kills == server.tokens == [server.tokens[0]]
         # The bridge keeps trickling (it ignores the kill): the request
@@ -708,8 +726,11 @@ def test_a_stop_during_the_start_asks_nothing_more_of_the_environment() -> None:
         assert bridge.workdir == "/work"
 
 
-def test_run_commands_parallel_reports_an_unreachable_bridge_as_not_run() -> None:
-    report = ExecBridge("exec:http://127.0.0.1:9").run_commands_parallel('["true"]')
+def test_run_commands_parallel_reports_an_unreachable_bridge_as_not_run(
+    refusing_port: int,
+) -> None:
+    report = ExecBridge(f"exec:http://127.0.0.1:{refusing_port}").run_commands_parallel(
+        '["true"]', timeout_seconds=10)
     assert report.startswith("1 commands: 0 succeeded, 1 failed, 0 timed out."), report
     assert "[1/1] exit -1 in" in report and "Error: " in report, report
 
@@ -749,20 +770,25 @@ def test_an_ipv6_bridge_url_dials_its_host_on_the_default_port_unless_it_names_o
 
 
 def test_a_stop_raised_at_the_back_edge_of_the_wait_loop_kills_the_command() -> None:
+    """The Stop is raised at a back edge of the wait once the bridge has the command: one
+    raised before it was sent is the stopped-before-send case, tested on its own."""
     code = bridge_exec.__code__
     raised: list[int] = []
+    arrived = threading.Event()
 
     def at_back_edge(frame: FrameType, event: str, arg: object) -> Any:
         if frame.f_code is not code:
             return None
         frame.f_trace_opcodes = True
         back_edge = code.co_code[frame.f_lasti] == dis.opmap["JUMP_BACKWARD"]
-        if event == "opcode" and back_edge and not raised:
+        if event == "opcode" and back_edge and arrived.is_set() and not raised:
             raised.append(frame.f_lineno)
             raise KeyboardInterrupt
         return at_back_edge
 
-    with _bridge(exec_delay=30.0) as (server, bridge):
+    # The wait goes round its loop for the 30 s of the reply's delay: the command arrives
+    # within them, or the call ends without the Stop and the test fails.
+    with _bridge(exec_delay=30.0, stop_on_exec=arrived) as (server, bridge):
         tracer = sys.gettrace()
         sys.settrace(at_back_edge)
         try:
@@ -955,7 +981,7 @@ class _HeldAsItsWaitTakesTheLookup:
         ):
             sys.setprofile(None)
             self.at_lock.put(None)
-            self.injected.get()
+            self.injected.get(timeout=30)
 
 
 def test_a_stop_as_a_request_begins_its_wait_for_the_lookup_leaves_the_lookup_usable() -> None:
@@ -971,11 +997,14 @@ def test_a_stop_as_a_request_begins_its_wait_for_the_lookup_leaves_the_lookup_us
             target=_call_until_stopped,
             args=(partial(bridge_alive, url), stopped, hook), daemon=True)
         with Pause(socket.getaddrinfo.__code__, _is_a_name_lookup) as resolver:
-            requester.start()
-            hook.at_lock.get(timeout=5)
-            assert inject_async_exception(cast(int, requester.ident), KeyboardInterrupt) == 1
-            hook.injected.put(None)
-            requester.join(5)
+            try:
+                requester.start()
+                hook.at_lock.get(timeout=5)
+                assert inject_async_exception(cast(int, requester.ident), KeyboardInterrupt) == 1
+            finally:
+                hook.injected.put(None)  # a failure above still releases the held condition
+                requester.join(5)
+            assert not requester.is_alive(), "the request did not end"
             assert stopped == [True], "the Stop did not end the request"
             assert resolver.paused.is_set()
         ended = time.monotonic() + 5
@@ -1025,20 +1054,22 @@ def _silent_listeners(
     """Listen on one port of each of *loopbacks* with full backlogs; yield the port.
 
     A connect to any of them gets no answer.  The test is skipped where
-    ``localhost`` does not name them all, or the kernel answers a
-    connect to a full backlog.
+    ``localhost`` does not name them all (or its lookup takes over 5 s:
+    the lookup is the request's to bound, not this helper's), where a
+    family is not supported, or where the kernel answers a connect to a
+    full backlog.
     """
     with ExitStack() as opened:
         port = 0
         for family, address in loopbacks:
-            listener = opened.enter_context(socket.socket(family))
             try:
+                listener = opened.enter_context(socket.socket(family))
                 listener.bind((address, port))
+                listener.listen(0)
+                port = listener.getsockname()[1]
+                opened.enter_context(socket.create_connection((address, port), 5))  # fills it
             except OSError:
                 pytest.skip(f"cannot listen on {address}")
-            listener.listen(0)
-            port = listener.getsockname()[1]
-            opened.enter_context(socket.create_connection((address, port), 5))  # fills it
             try:
                 socket.create_connection((address, port), 0.3).close()
             except TimeoutError:
@@ -1046,11 +1077,20 @@ def _silent_listeners(
             except OSError:
                 pass
             pytest.skip("a connect to a full backlog is answered here")
-        named = {info[4][0] for info in socket.getaddrinfo(
-            "localhost", port, type=socket.SOCK_STREAM)}
-        if not {address for _, address in loopbacks} <= named:
+        named: list[str] = []
+        lookup = threading.Thread(target=_look_up_localhost, args=(port, named), daemon=True)
+        lookup.start()
+        lookup.join(5)
+        if not {address for _, address in loopbacks} <= set(named):
             pytest.skip("localhost does not name every loopback address listened on")
         yield port
+
+
+def _look_up_localhost(port: int, named: list[str]) -> None:
+    """Add to *named* the addresses ``localhost`` names (none when the lookup fails)."""
+    with suppress(OSError):
+        named.extend(str(info[4][0]) for info in socket.getaddrinfo(
+            "localhost", port, type=socket.SOCK_STREAM))
 
 
 def test_the_addresses_of_a_name_share_the_requests_deadline() -> None:
@@ -1079,11 +1119,23 @@ def _link_local_listener() -> socket.socket:
 
 
 def _answer_a_ping(listener: socket.socket) -> None:
-    """Accept one connection on *listener* and answer its request as a bridge alive does."""
-    connection, _ = listener.accept()
-    with connection:
-        connection.recv(65536)
-        connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{"ok": true}')
+    """Accept one connection on *listener* and answer its request as a bridge alive does.
+
+    Each wait is 10 s at most (the listener's timeout, then the accepted
+    socket's): a client that does not come, or sends no whole header,
+    ends the thread, and the test fails on its call.
+    """
+    with suppress(OSError):
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(10)
+            request = b""
+            while b"\r\n\r\n" not in request:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    return
+                request += chunk
+            connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{"ok": true}')
 
 
 def test_a_bridge_on_a_link_local_address_is_dialled_on_its_interface() -> None:
@@ -1096,7 +1148,11 @@ def test_a_bridge_on_a_link_local_address_is_dialled_on_its_interface() -> None:
     with _link_local_listener() as listener:
         address, port, _, interface = listener.getsockname()
         zone = interface if sys.platform == "win32" else socket.if_indextoname(interface)
+        listener.settimeout(10)
         answering = threading.Thread(target=_answer_a_ping, args=(listener,), daemon=True)
         answering.start()
-        assert bridge_alive(f"http://[{address}%{zone}]:{port}") is True
-        answering.join(5)
+        try:
+            assert bridge_alive(f"http://[{address}%{zone}]:{port}") is True
+        finally:
+            answering.join(15)
+        assert not answering.is_alive(), "the ping's answer did not end"

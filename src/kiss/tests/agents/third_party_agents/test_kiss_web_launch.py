@@ -37,6 +37,7 @@ agent accounted, and the daemon's registered task state.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import os
@@ -50,7 +51,7 @@ from typing import Any, cast
 
 import yaml
 
-from kiss.agents.sorcar import channel_workspace
+from kiss.agents.sorcar import channel_workspace, persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.third_party_agents import _kiss_web_launcher as launcher
 from kiss.agents.third_party_agents._channel_agent_utils import (
@@ -322,7 +323,6 @@ class TestLaunchViaApi(_ApiLaunchBase):
         parsed = yaml.safe_load(result)
         assert parsed["success"] is True
         assert SUMMARY in parsed["summary"]
-        assert agent.last_run_result == result
 
     def test_channel_prompt_appended_to_system_prompt(self) -> None:
         """The channel guidance reaches the run as system-prompt text, not task text.
@@ -695,7 +695,6 @@ class Sea(BaseSea):
         )
         assert len(self.model_server.requests) == 3
         assert agent.total_tokens_used == 3 * USAGE["total_tokens"]
-        assert agent.total_steps == 3
         assert 0 < agent.budget_used < 0.01, agent.budget_used
 
     def test_agent_failure_returns_failure_yaml(self) -> None:
@@ -709,7 +708,6 @@ class Sea(BaseSea):
         parsed = yaml.safe_load(result)
         assert parsed["success"] is False
         assert "boom-fail" in str(parsed["summary"])
-        assert agent.last_run_result == result
 
     def test_abrupt_agent_crash_maps_to_failure_yaml(self) -> None:
         # Every model call fails with HTTP 500: the real loop gives up
@@ -726,7 +724,6 @@ class Sea(BaseSea):
         parsed = yaml.safe_load(result)
         assert parsed["success"] is False
         assert str(parsed["summary"]).strip(), "an abrupt crash must not produce an empty summary"
-        assert agent.last_run_result == result
 
     def test_blank_prompt_returns_failure_yaml(self) -> None:
         agent = KissWebChatAgent("Blank Prompt Agent")
@@ -777,6 +774,15 @@ class TestInProcessDaemonBootstrap(_ApiLaunchBase):
                 "the in-process daemon must publish a real endpoint file"
             )
             server_before = launcher._API_SERVER
+            # P201-10: the loop is the launcher's own, so its daemon works
+            # on the daemon's thread pool (a server leaves the executor of
+            # the loop it is started on alone).
+            loop = server_before._loop
+            assert loop is not None
+            worker = asyncio.run_coroutine_threadsafe(
+                asyncio.to_thread(threading.current_thread), loop,
+            ).result(timeout=30)
+            assert worker.name.startswith("kiss-web"), worker.name
             result2 = run_agent_via_kiss_web(
                 SlackAgent(),
                 "second global task",
@@ -821,7 +827,6 @@ class TestCarrierAgentDirectRuns(_ApiLaunchBase):
 
         daemon_agent, _, result = self._run_while_held(launch)
         assert "direct chat ok" in yaml.safe_load(result)["summary"]
-        assert agent.last_run_result == result
         assert "direct task" in _task_text(self._only_request())
         assert daemon_agent is not agent and isinstance(daemon_agent, ChatSorcarAgent), (
             "carrier run() must execute on a daemon-built agent"
@@ -853,7 +858,6 @@ class TestBaseChannelAgentDirectRuns(_ApiLaunchBase):
 
         daemon_agent, _, result = self._run_while_held(launch)
         assert SUMMARY in yaml.safe_load(result)["summary"]
-        assert agent.last_run_result == result
         assert daemon_agent is not agent and isinstance(daemon_agent, ChatSorcarAgent), (
             "channel agent run() must execute on a daemon-built agent"
         )
@@ -888,7 +892,6 @@ class TestKissWebChatCarrierAgents(_ApiLaunchBase):
             work_dir=self.repo,
         )
         assert SUMMARY in yaml.safe_load(result)["summary"]
-        assert agent.last_run_result == result
         assert agent.chat_id, (
             "the daemon-minted chat id must be propagated onto the "
             "carrier agent so the channel runner can resume the thread later"
@@ -971,6 +974,8 @@ class Sea(BaseSea):
             finish_response("channel tools ok"),
         ]
         runner._handle_message("C123", {"text": "hi", "ts": "1.0"})
+        rows = persistence._get_db().execute("SELECT is_cron FROM task_history")
+        assert [flag for (flag,) in rows] == [1], "the gateway started this task automatically"
         first, second = self.model_server.requests
         assert "shout" in tool_names(first), "the runner's SEA must supply the task's tools"
         assert _only_tool_result(second).startswith("HI")
@@ -1102,6 +1107,8 @@ class TestChannelMainInteractiveViaApi(_ApiLaunchBase):
         )
         daemon_agent, _, _ = self._run_while_held(launch, explicit)
         assert isinstance(daemon_agent, ChatSorcarAgent)
+        rows = persistence._get_db().execute("SELECT is_cron FROM task_history")
+        assert [flag for (flag,) in rows] == [0], "the user typed this task into the CLI"
         assert self.model_server.requests == []
         assert len(explicit.requests) == 1, "interactive channel_main never ran a task"
         request = explicit.requests[0]

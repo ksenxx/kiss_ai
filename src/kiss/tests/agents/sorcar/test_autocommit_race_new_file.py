@@ -38,33 +38,12 @@ with no uncommitted leftover.
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
 from kiss.agents.sorcar.sorcar_agent import auto_commit_changes
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        check=True,
-    )
-    (path / "README.md").write_text("# test\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        check=True,
-    )
-    return path
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 
 
 def test_auto_commit_picks_up_file_appearing_during_message_generation(
@@ -78,7 +57,7 @@ def test_auto_commit_picks_up_file_appearing_during_message_generation(
     warning in ``_finalize_worktree``.
     """
     with tempfile.TemporaryDirectory() as tmp:
-        repo = _make_repo(Path(tmp) / "repo")
+        repo = make_repo(Path(tmp) / "repo")
         (repo / "agent_report.txt").write_text("agent's output\n")
 
         def racing_message_fn(
@@ -108,12 +87,7 @@ def test_auto_commit_picks_up_file_appearing_during_message_generation(
             "the spurious 'pre-commit hook may have rejected' warning "
             "and abort the auto-merge."
         )
-        ls = subprocess.run(
-            ["git", "-C", str(repo), "ls-tree", "--name-only",
-             "-r", "HEAD"],
-            capture_output=True, text=True, check=True,
-        )
-        tracked = set(ls.stdout.splitlines())
+        tracked = set(git(repo, "ls-tree", "--name-only", "-r", "HEAD").splitlines())
         assert "agent_report.txt" in tracked
         assert "late_arriver.txt" in tracked
 
@@ -128,7 +102,7 @@ def test_auto_commit_picks_up_file_appearing_when_message_fn_raises(
     likely to be slow / fail and thereby widen the race window.
     """
     with tempfile.TemporaryDirectory() as tmp:
-        repo = _make_repo(Path(tmp) / "repo")
+        repo = make_repo(Path(tmp) / "repo")
         (repo / "agent_report.txt").write_text("agent's output\n")
 
         def raising_message_fn(
@@ -149,16 +123,8 @@ def test_auto_commit_picks_up_file_appearing_when_message_fn_raises(
 
         assert committed is True
         assert not GitWorktreeOps.has_uncommitted_changes(repo)
-        ls = subprocess.run(
-            ["git", "-C", str(repo), "ls-tree", "--name-only",
-             "-r", "HEAD"],
-            capture_output=True, text=True, check=True,
-        )
-        tracked = set(ls.stdout.splitlines())
+        tracked = set(git(repo, "ls-tree", "--name-only", "-r", "HEAD").splitlines())
         assert "agent_report.txt" in tracked
         assert "late_arriver.txt" in tracked
-        head_msg = subprocess.run(
-            ["git", "-C", str(repo), "log", "-1", "--format=%B", "HEAD"],
-            capture_output=True, text=True, check=True,
-        ).stdout
+        head_msg = git(repo, "log", "-1", "--format=%B", "HEAD")
         assert "User prompt:\nreproduce REFLEX bug" in head_msg

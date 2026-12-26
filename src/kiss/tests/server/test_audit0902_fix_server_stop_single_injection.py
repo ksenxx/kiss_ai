@@ -23,14 +23,16 @@ acknowledged stop as "nothing left to interrupt".
 The test drives the REAL ``_run_task`` worker, the REAL stop watchdog,
 the REAL SQLite persistence and a REAL second SQLite connection that
 holds the write lock (``BEGIN IMMEDIATE``) from before the first
-injection until well after the point of the buggy second one.  The
-only substitution is the agent's LLM loop (``agent.run``), which is
-external to the code under test and must block like an agent wedged in
-a model call until interrupted.
+injection until the watchdog has returned, i.e. past its retry's
+ownership check.  The only substitution is the agent's LLM loop
+(``agent.run``), which is external to the code under test and must
+block like an agent wedged in a model call until interrupted (or until
+the test's own abort event ends it on a failed test).
 """
 
 from __future__ import annotations
 
+import functools
 import os
 import queue
 import shutil
@@ -47,10 +49,8 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.task_runner import _state_owns_thread
-
-# Watchdog schedule: first injection after 1 s, retry after 5 more.
-_SECOND_INJECTION_AT = 6.0
-_LOCK_HELD_FOR = 8.5
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.conftest import StopWatchdogProbe, stop_task
 
 
 def _make_remote_server(tmp: Path) -> Any:
@@ -64,70 +64,9 @@ def _make_remote_server(tmp: Path) -> Any:
     )
 
 
-def _start_blocked_worker(
-    agent_server: Any, tab_id: str, work_dir: str,
-) -> tuple[threading.Thread, AgentState, str]:
-    """Start a real ``_run_task`` worker blocked inside ``agent.run``."""
-    agent = ChatSorcarAgent("Sorcar")
-    state = AgentState(
-        f"pre-{tab_id}",
-        agent=agent,
-        tab_id=tab_id,
-        server_owned=True,
-        stop_event=threading.Event(),
-    )
-    state.user_answer_queue = queue.Queue()
-    agent_state.register(state)
-    captured: dict[str, str] = {}
-    entered = threading.Event()
-
-    def blocked_run(**kwargs: Any) -> None:
-        agent.total_tokens_used = 123
-        agent.budget_used = 0.01
-        agent.step_count = 3
-        agent._chat_id = agent._chat_id or f"stop-once-chat-{tab_id}"
-        task_id, _ = _persistence._add_task(
-            kwargs.get("prompt_template", ""),
-            chat_id=agent._chat_id,
-            extra={
-                "model": kwargs.get("model_name", ""),
-                "work_dir": kwargs.get("work_dir", ""),
-                "version": "test",
-                "is_parallel": False,
-                "is_worktree": False,
-            },
-        )
-        agent._last_task_id = task_id
-        captured["id"] = task_id
-        entered.set()
-        deadline = time.monotonic() + 60.0
-        while time.monotonic() < deadline:  # non-cooperative: ignores stop_event
-            time.sleep(0.05)
-
-    agent.run = blocked_run  # type: ignore[method-assign, assignment]
-    worker = threading.Thread(
-        target=agent_server._run_task,
-        args=({
-            "type": "run",
-            "prompt": f"stop-once-{tab_id}",
-            "tabId": tab_id,
-            "workDir": work_dir,
-            "isParallel": False,
-            "useWorktree": False,
-            "autoCommit": False,
-            "_state_key": state.task_id,
-        },),
-        daemon=True,
-    )
-    state.task_thread = worker
-    worker.start()
-    assert entered.wait(timeout=10), "worker never entered agent.run"
-    for _ in range(200):
-        if state.is_task_active:
-            break
-        time.sleep(0.02)
-    assert state.is_task_active
-    return worker, state, captured["id"]
+def _acknowledged(state: AgentState) -> bool:
+    with agent_state.STATE_LOCK:
+        return state.stop_acknowledged
 
 
 def _persisted(task_id: str) -> tuple[dict[str, Any], list[str]]:
@@ -148,20 +87,96 @@ class TestStopInjectsOnce(TestCase):
 
     def setUp(self) -> None:
         agent_state.agent_states.clear()
+        self.addCleanup(agent_state.agent_states.clear)
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-stop-once-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.work_dir = str(self.tmp / "wd")
         os.mkdir(self.work_dir)
+        # Ends the workers' blocking loops when a test fails before the
+        # watchdog stopped them; independent of the production stop_event.
+        self.abort = threading.Event()
 
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
+    def _end_worker(self, worker: threading.Thread) -> None:
+        self.abort.set()
+        worker.join(timeout=30)
+        if worker.is_alive():
+            raise AssertionError(f"worker {worker.name} still alive after 30s")
+
+    def _start_worker(
+        self, agent_server: Any, agent: ChatSorcarAgent, tab_id: str,
+    ) -> tuple[threading.Thread, AgentState]:
+        """Start a real ``_run_task`` worker for *agent*; the cleanup ends and joins it."""
+        state = AgentState(
+            f"pre-{tab_id}",
+            agent=agent,
+            tab_id=tab_id,
+            server_owned=True,
+            stop_event=threading.Event(),
+        )
+        state.user_answer_queue = queue.Queue()
+        agent_state.register(state)
+        worker = threading.Thread(
+            target=agent_server._run_task,
+            args=({
+                "type": "run",
+                "prompt": tab_id,
+                "tabId": tab_id,
+                "workDir": self.work_dir,
+                "isParallel": False,
+                "useWorktree": False,
+                "autoCommit": False,
+                "_state_key": state.task_id,
+            },),
+            daemon=True,
+        )
+        state.task_thread = worker
+        worker.start()
+        self.addCleanup(self._end_worker, worker)
+        return worker, state
+
+    def _start_blocked_worker(
+        self, agent_server: Any, tab_id: str,
+    ) -> tuple[threading.Thread, AgentState, str]:
+        """Start a real ``_run_task`` worker blocked inside ``agent.run``."""
+        agent = ChatSorcarAgent("Sorcar")
+        captured: dict[str, str] = {}
+        entered = threading.Event()
+        abort = self.abort
+
+        def blocked_run(**kwargs: Any) -> None:
+            agent.total_tokens_used = 123
+            agent.budget_used = 0.01
+            agent.step_count = 3
+            agent._chat_id = agent._chat_id or f"stop-once-chat-{tab_id}"
+            task_id, _ = _persistence._add_task(
+                kwargs.get("prompt_template", ""),
+                chat_id=agent._chat_id,
+                extra={
+                    "model": kwargs.get("model_name", ""),
+                    "work_dir": kwargs.get("work_dir", ""),
+                    "version": "test",
+                    "is_parallel": False,
+                    "is_worktree": False,
+                },
+            )
+            agent._last_task_id = task_id
+            captured["id"] = task_id
+            entered.set()
+            deadline = time.monotonic() + 60.0
+            # Non-cooperative: ignores stop_event, ends on an interrupt.
+            while not abort.wait(0.05) and time.monotonic() < deadline:
+                pass
+
+        agent.run = blocked_run  # type: ignore[method-assign, assignment]
+        worker, state = self._start_worker(agent_server, agent, tab_id)
+        assert entered.wait(timeout=10), "worker never entered agent.run"
+        assert wait_for(lambda: state.is_task_active, timeout=10)
+        return worker, state, captured["id"]
 
     def test_slow_cleanup_is_not_reinterrupted(self) -> None:
         remote = _make_remote_server(self.tmp)
         agent_server = remote._agent_server
-        worker, state, task_id = _start_blocked_worker(
-            agent_server, "stop-once-1", self.work_dir,
-        )
+        worker, state, task_id = self._start_blocked_worker(agent_server, "stop-once-1")
         # Make sure the runner's connection exists before the lock is
         # taken, so the row update below waits on the busy handler
         # instead of failing to open the database.
@@ -170,21 +185,24 @@ class TestStopInjectsOnce(TestCase):
         locker = sqlite3.connect(str(_persistence._DB_PATH), timeout=30)
         locker.execute("BEGIN IMMEDIATE")
         try:
-            with self.assertLogs("kiss.server.task_runner", level="DEBUG") as logs:
-                t0 = time.monotonic()
-                agent_server._stop_task("stop-once-1")
-                # Just before the watchdog's retry moment the worker must
-                # be in its (lock-blocked) cleanup: the first interrupt
-                # was handled and the stop acknowledged.
-                time.sleep(_SECOND_INJECTION_AT - 0.5 - (time.monotonic() - t0))
-                self.assertTrue(worker.is_alive(), "cleanup finished too early")
+            with (
+                self.assertLogs("kiss.server.task_runner", level="DEBUG") as logs,
+                StopWatchdogProbe(worker) as watchdog,
+            ):
+                stop_task(agent_server, "stop-once-1")
+                # The first interrupt is handled and the stop acknowledged
+                # while the worker's cleanup waits on the held lock.
                 self.assertTrue(
-                    state.stop_acknowledged,
+                    wait_for(functools.partial(_acknowledged, state), timeout=15),
                     "the runner must record that the stop was acknowledged",
                 )
+                self.assertTrue(worker.is_alive(), "cleanup finished too early")
                 with agent_state.STATE_LOCK:
                     watchdog_would_inject = _state_owns_thread(state, worker)
-                time.sleep(max(0.0, _LOCK_HELD_FOR - (time.monotonic() - t0)))
+                # Hold the cleanup until the watchdog has made its retry's
+                # ownership check and returned.
+                self.assertTrue(watchdog.join(30), "the watchdog never returned")
+                self.assertTrue(worker.is_alive(), "cleanup finished with the lock held")
                 locker.execute("ROLLBACK")
                 worker.join(timeout=30)
                 self.assertFalse(worker.is_alive(), "worker never finished")
@@ -219,14 +237,10 @@ class TestStopInjectsOnce(TestCase):
         remote = _make_remote_server(self.tmp)
         agent_server = remote._agent_server
         agent = ChatSorcarAgent("Sorcar")
-        state = AgentState(
-            "pre-stop-swallow", agent=agent, tab_id="stop-swallow",
-            server_owned=True, stop_event=threading.Event(),
-        )
-        state.user_answer_queue = queue.Queue()
-        agent_state.register(state)
         entered = threading.Event()
         swallowed = threading.Event()
+        observed: dict[str, bool] = {}
+        abort = self.abort
 
         def swallowing_run(**kwargs: Any) -> None:
             agent._chat_id = agent._chat_id or "stop-swallow-chat"
@@ -238,33 +252,24 @@ class TestStopInjectsOnce(TestCase):
             agent._last_task_id = task_id
             entered.set()
             try:
-                while True:
-                    time.sleep(0.05)
+                while not abort.wait(0.05):
+                    pass
             except BaseException:
+                # Sampled before signalling: the retry may land any time after.
+                with agent_state.STATE_LOCK:
+                    observed["acknowledged"] = state.stop_acknowledged
+                    observed["owns"] = _state_owns_thread(state, threading.current_thread())
                 swallowed.set()
             deadline = time.monotonic() + 60.0
-            while time.monotonic() < deadline:
-                time.sleep(0.05)
+            while not abort.wait(0.05) and time.monotonic() < deadline:
+                pass
 
         agent.run = swallowing_run  # type: ignore[method-assign, assignment]
-        worker = threading.Thread(
-            target=agent_server._run_task,
-            args=({
-                "type": "run", "prompt": "stop-swallow", "tabId": "stop-swallow",
-                "workDir": self.work_dir, "isParallel": False,
-                "useWorktree": False, "autoCommit": False,
-                "_state_key": state.task_id,
-            },),
-            daemon=True,
-        )
-        state.task_thread = worker
-        worker.start()
+        worker, state = self._start_worker(agent_server, agent, "stop-swallow")
         self.assertTrue(entered.wait(timeout=10))
-        agent_server._stop_task("stop-swallow")
+        stop_task(agent_server, "stop-swallow")
         self.assertTrue(swallowed.wait(timeout=10), "first injection not delivered")
-        self.assertFalse(state.stop_acknowledged)
-        with agent_state.STATE_LOCK:
-            self.assertTrue(_state_owns_thread(state, worker))
+        self.assertEqual(observed, {"acknowledged": False, "owns": True})
         worker.join(timeout=30)
         self.assertFalse(worker.is_alive(), "second injection never came")
         self.assertIsNotNone(agent._last_task_id)

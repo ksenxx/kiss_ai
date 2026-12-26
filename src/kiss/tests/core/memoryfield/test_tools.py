@@ -1,8 +1,6 @@
 """End-to-end tests for the agent-facing memory tools (offline + one live agent run)."""
 
-import os
 import re
-import sys
 import threading
 import time
 from pathlib import Path
@@ -14,17 +12,16 @@ from kiss.core.kiss_agent import KISSAgent
 from kiss.core.memoryfield import tools as tools_module
 from kiss.core.memoryfield.index import VectorIndex, hashed_embedding
 from kiss.core.memoryfield.pages import MemoryDir
-from kiss.core.memoryfield.tools import MEMORY_PROTOCOL, PULL_CHAR_LIMIT, MemoryTools
+from kiss.core.memoryfield.tools import (
+    DOMAINS_PROTOCOL,
+    MEMORY_PROTOCOL,
+    PULL_CHAR_LIMIT,
+    MemoryTools,
+)
+from kiss.tests.conftest import requires_anthropic_api_key, requires_openai_api_key
+from kiss.tests.core.memoryfield.support import make_tools, profiled
 
 live_api = pytest.mark.live_api
-requires_keys = pytest.mark.skipif(
-    not (os.environ.get("ANTHROPIC_API_KEY") and os.environ.get("OPENAI_API_KEY")),
-    reason="ANTHROPIC_API_KEY and OPENAI_API_KEY needed for the live agent memory test",
-)
-
-
-def make_tools(root: Path) -> MemoryTools:
-    return MemoryTools(root, embed=hashed_embedding)
 
 
 def test_tools_default_embedder_is_offline_without_key(
@@ -161,15 +158,12 @@ def test_pull_truncates_an_oversized_first_hit(tmp_path: Path) -> None:
     assert "[page truncated" in alone and "omitted" not in alone
 
 
-def test_protocol_mentions_every_tool() -> None:
-    for name in (
-        "memory_search",
-        "memory_pull",
-        "memory_write",
-        "memory_delete",
-        "memory_refresh",
-    ):
-        assert name in MEMORY_PROTOCOL
+def test_protocol_mentions_every_tool(tmp_path: Path) -> None:
+    """The protocol names every tool an agent gets but ``memory_list``: listing a whole
+    memory is advice for domain memories only, and their protocol gives it."""
+    names = [tool.__name__ for tool in make_tools(tmp_path).tools()]
+    assert [name for name in names if name not in MEMORY_PROTOCOL] == ["memory_list"]
+    assert "memory_list" in DOMAINS_PROTOCOL
 
 
 def make_domain_tools(root: Path) -> MemoryTools:
@@ -404,10 +398,12 @@ class HeldEmbedding:
 
     def __init__(self) -> None:
         self.release = threading.Event()
+        self.entered = threading.Event()  # set once ``worker`` is the thread that called
         self.worker: threading.Thread | None = None
 
     def __call__(self, text: str) -> list[float]:
         self.worker = threading.current_thread()
+        self.entered.set()
         self.release.wait(60)
         return hashed_embedding(text)
 
@@ -427,14 +423,23 @@ def test_a_failed_or_slow_embedding_costs_the_notice_never_the_write(
     slow = MemoryTools(tmp_path, embed=held)
     monkeypatch.setattr(tools_module, "WRITE_INDEX_SECONDS", 0.05)
     started = time.monotonic()
-    reply = slow.memory_write("daemon-ports-b", PORTS, title="Ports")
-    assert time.monotonic() - started < 30
-    assert re.fullmatch(r"Wrote daemon-ports-b\.md \(\d+ bytes\)\.", reply)
-    assert slow.index.count() == 2
-    # The request left behind is the page's one: it stores the row when it is answered.
-    held.release.set()
+    try:
+        reply = slow.memory_write("daemon-ports-b", PORTS, title="Ports")
+        elapsed = time.monotonic() - started
+        # The request left behind (it may start after the write returned) is the page's
+        # one: it stores the row when it is answered.
+        assert held.entered.wait(30), "the page's index request never reached the embedder"
+        assert elapsed < 30
+        assert re.fullmatch(r"Wrote daemon-ports-b\.md \(\d+ bytes\)\.", reply)
+        assert slow.index.count() == 2
+    finally:
+        # Whatever failed above, the left-behind request is answered and joined
+        # here, so it never writes a row into a later test's directory.
+        held.entered.wait(30)
+        held.release.set()
+        if held.worker is not None:
+            held.worker.join(60)
     assert held.worker is not None
-    held.worker.join(60)
     assert not held.worker.is_alive() and slow.index.count() == 3
 
 
@@ -494,12 +499,8 @@ def test_search_does_not_quote_a_page_rewritten_since_it_was_indexed(tmp_path: P
         "spices", "- saffron threads are expensive\n- cumin is cheap", title="Spices")
     tools.memory_write("paella", "- paella takes saffron threads and rice", title="Paella")
     rewritten = "- hammers are kept in the garage\n- saffron threads are expensive"
-    previous = sys.getprofile()
-    sys.setprofile(RewritesPageOnceFound(MemoryDir(tmp_path), "spices", rewritten))
-    try:
+    with profiled(RewritesPageOnceFound(MemoryDir(tmp_path), "spices", rewritten)):
         lines = tools.memory_search("saffron threads").splitlines()
-    finally:
-        sys.setprofile(previous)
     assert tools.memory.read("spices").body == rewritten + "\n"
     spices = next(i for i, line in enumerate(lines) if "  spices  —  Spices" in line)
     assert not any(line.startswith("       > ") for line in lines[spices + 1 : spices + 2])
@@ -516,19 +517,16 @@ def test_pull_does_not_show_a_page_rewritten_since_it_was_indexed(tmp_path: Path
     tools.memory_write("cooking/spices", "- saffron threads are expensive", title="Spices")
     tools.memory_write("paella", "- paella takes saffron threads and rice", title="Paella")
     hook = RewritesPageOnceFound(MemoryDir(tmp_path / "cooking"), "cooking/spices", "bananas")
-    previous = sys.getprofile()
-    sys.setprofile(hook)
-    try:
+    with profiled(hook):
         pulled = tools.memory_pull("saffron threads")
-    finally:
-        sys.setprofile(previous)
     assert tools.memory_read("cooking/spices").endswith("\nbananas\n")
     assert pulled.startswith("### paella.md  (score ") and pulled.count("### ") == 1
     assert "bananas" not in pulled
 
 
 @live_api
-@requires_keys
+@requires_anthropic_api_key
+@requires_openai_api_key
 def test_agent_remembers_across_sessions(tmp_path: Path) -> None:
     """A KISSAgent stores a fact through the tools; a fresh agent recalls it by semantic search."""
     tools = MemoryTools(tmp_path / "memory")

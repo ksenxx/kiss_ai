@@ -173,11 +173,12 @@ function testMessagePanelNeverAutoFolded() {
       'Message',
     );
   }
-  assert.ok(
-    Array.from(output(win2).querySelectorAll('.tc-bash')).every(p =>
+  assert.deepStrictEqual(
+    Array.from(output(win2).querySelectorAll('.tc-bash'), p =>
       p.classList.contains('collapsed'),
     ),
-    'the replay folds the tool panels',
+    [true, true],
+    'the replay folds both tool panels',
   );
   win2.close();
   console.log('  ok - no automatic pass folds or hides a Message panel');

@@ -22,10 +22,19 @@ WSS endpoint, and lets the real ``SIGTERM`` → graceful loop-shutdown →
 shutdown-``finally`` machinery run to completion.
 
 Assertions:
-  1. the daemon process actually exits (the restart half of the reset);
-  2. the agent worker STOPS running (heartbeat file goes quiet);
+  1. the daemon process actually exits, with status 0 (the restart half
+     of the reset);
+  2. the agent worker was STOPPED: its loop recorded the interrupt that
+     ended it (a worker that no stop reaches leaves the sweep's
+     timeout and the forced exit in the log instead);
   3. the task row is persisted as interrupted-by-restart, not left
      running or at the "Agent Failed Abruptly" sentinel.
+
+The child imports this checkout's ``kiss`` (``source_pinned_env``),
+keeps its home and work directory in the test's directory
+(``KISS_HOME``, ``KISS_WORKDIR``), binds an OS-picked port, and runs on
+a catalog model routed at a loopback endpoint the replaced ``run``
+never calls, so no API key is needed.
 
 A worker that no stop reaches (it waits outside Python) must not keep
 the daemon from exiting either: the interpreter's exit joins the pool
@@ -38,7 +47,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -51,11 +59,10 @@ import pytest
 from websockets.exceptions import ConnectionClosed
 
 from kiss.agents.sorcar import local_endpoint
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.conftest import source_pinned_env
 
 _CHILD_SCRIPT = r"""
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -64,28 +71,22 @@ from functools import partial
 from pathlib import Path
 
 tmp = Path(sys.argv[1])
-os.environ.setdefault("KISS_WORKDIR", "/tmp")
+MODE = sys.argv[2] if len(sys.argv) > 2 else ""
 # "busy": also run an event-loop task that swallows every exception —
 # the production failure mode (see kiss-web-stderr.log pid=71720): with
 # many agents active the main thread spends its time inside coroutine /
 # callback code, and the KeyboardInterrupt raised by the SIGTERM signal
 # handler lands inside frames whose broad except/finally clauses swallow
 # it, so the shutdown never begins and later SIGTERMs are ignored.
-BUSY_LOOP = len(sys.argv) > 3 and sys.argv[3] == "busy"
-# "wedged": the agent's worker waits for a pool thread that waits for a
-# child process (2026-11-22: a sync whose ssh never returned).  Neither
-# wait runs Python, so neither the stop event nor an injected interrupt
-# ends the worker, and the interpreter's exit joins the pool thread for
-# as long as the child lives.
-WEDGED = len(sys.argv) > 3 and sys.argv[3] == "wedged"
+BUSY_LOOP = MODE == "busy"
+# "wedged": the agent's worker waits for a pool thread that waits outside
+# Python (2026-11-22: a sync whose ssh never returned; here a read of the
+# test's pipe).  Neither wait runs Python, so neither the stop event nor
+# an injected interrupt ends the worker, and the interpreter's exit joins
+# the pool thread for as long as the read blocks.
+WEDGED = MODE == "wedged"
 
 import kiss.agents.sorcar.persistence as th
-
-kiss_dir = tmp / ".kiss"
-kiss_dir.mkdir(parents=True, exist_ok=True)
-th._KISS_DIR = kiss_dir
-th._DB_PATH = kiss_dir / "history.db"
-
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import _generate_self_signed_cert
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
@@ -96,7 +97,7 @@ _generate_self_signed_cert(certfile, keyfile)
 
 server = RemoteAccessServer(
     host="127.0.0.1",
-    port=int(sys.argv[2]),
+    port=0,
     certfile=str(certfile),
     keyfile=str(keyfile),
     use_tunnel=False,
@@ -121,6 +122,18 @@ agent_state.register(
 heartbeat = tmp / "heartbeat.txt"
 marker = tmp / "agent_exit.txt"
 task_id_file = tmp / "task_id.txt"
+
+
+def wedge(waited: list) -> None:
+    # Tell the test the wedge is in place only once the worker waits in
+    # ``result()`` (a waiter is queued on the future's condition), then
+    # block in a read no stop reaches.
+    while not (waited and waited[0]._condition._waiters):
+        time.sleep(0.01)
+    (tmp / "wedge_ready.txt").write_text("ready", encoding="utf-8")
+    # Standard input is a pipe the test holds the write end of: EOF once
+    # the test ends, whatever happened to this process.
+    os.read(sys.stdin.fileno(), 1)
 
 
 def fake_run(**kwargs):
@@ -150,10 +163,9 @@ def fake_run(**kwargs):
         agent_state.rekey(st, str(task_id))
     task_id_file.write_text(str(task_id), encoding="utf-8")
     if WEDGED:
-        heartbeat.write_text(repr(time.time()), encoding="utf-8")
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
-        (tmp / "wedge_pid.txt").write_text(str(child.pid), encoding="utf-8")
-        ThreadPoolExecutor(max_workers=1).submit(child.wait).result()
+        waited = []
+        waited.append(ThreadPoolExecutor(max_workers=1).submit(wedge, waited))
+        waited[0].result()
     try:
         deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
@@ -178,7 +190,13 @@ worker = threading.Thread(
         "type": "run",
         "prompt": "reset-server-e2e",
         "tabId": tab_id,
-        "workDir": "/tmp",
+        "workDir": os.environ["KISS_WORKDIR"],
+        # A catalog model routed at a loopback endpoint passes the
+        # no-model guard on a machine with no API key; the replaced
+        # ``run`` never calls it.
+        "model": "gpt-4o-mini",
+        "modelConfig": {"base_url": "http://127.0.0.1:9/v1", "api_key": "kiss-test-key"},
+        "classifyTasks": False,
         "isParallel": False,
         "useWorktree": False,
         "autoCommit": False,
@@ -202,6 +220,7 @@ if BUSY_LOOP:
         # signal handler's KeyboardInterrupt in production; also
         # swallows CancelledError so asyncio.run's task-cancellation
         # phase can never finish.
+        (tmp / "busy_ready.txt").write_text("ready", encoding="utf-8")
         while True:
             try:
                 await asyncio.sleep(0)
@@ -228,34 +247,38 @@ class TestServerResetStopsRunningAgents(TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-reset-e2e-"))
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.child_script = self.tmpdir / "child_daemon.py"
         self.child_script.write_text(_CHILD_SCRIPT, encoding="utf-8")
         self.child_log = self.tmpdir / "child.log"
         self.proc: subprocess.Popen[bytes] | None = None
 
-    def tearDown(self) -> None:
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.kill()
-            self.proc.wait(timeout=10)
-        wedge_pid = self.tmpdir / "wedge_pid.txt"
-        if wedge_pid.exists():
-            # The child a wedged worker waited for outlives the daemon.
-            try:
-                os.kill(int(wedge_pid.read_text(encoding="utf-8")), signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _log(self) -> str:
+        """The child's output so far."""
+        if not self.child_log.exists():
+            return ""
+        return self.child_log.read_text(encoding="utf-8", errors="replace")
 
-    def _wait_for(self, cond, timeout: float, what: str) -> None:
+    def _wait_for(self, path: Path, timeout: float, what: str) -> None:
+        """Wait until the child creates *path*; fail at once if it exits first."""
+        assert self.proc is not None
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if cond():
-                return
+        while not path.exists():
+            if self.proc.poll() is not None:
+                raise AssertionError(
+                    f"the child exited ({self.proc.returncode}) before {what}\n"
+                    f"child log:\n{self._log()}",
+                )
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"timed out waiting for {what}\nchild log:\n{self._log()}")
             time.sleep(0.1)
-        log = ""
-        if self.child_log.exists():
-            log = self.child_log.read_text(encoding="utf-8", errors="replace")
-        raise AssertionError(f"timed out waiting for {what}\nchild log:\n{log}")
+
+    def _kill_child(self) -> None:
+        """Kill the child daemon if it is still running and reap it."""
+        assert self.proc is not None
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait(timeout=10)
 
     def _launch_child(self, mode: str = "") -> None:
         """Start the child daemon and wait for the agent to be in flight.
@@ -269,28 +292,45 @@ class TestServerResetStopsRunningAgents(TestCase):
                 reaches it, for a pool thread that waits for a child
                 process.
         """
-        port = find_free_port()
-        argv = [
-            sys.executable, str(self.child_script), str(self.tmpdir), str(port),
-        ]
+        # The wedged worker's pool thread reads this pipe: it returns at
+        # EOF, when the write end closes (at the latest when this test
+        # process ends), so nothing outlives the test and no pid is kept.
+        # The child gets it as its standard input: Windows hands a child
+        # no descriptor of another number.
+        wedge_read, wedge_write = os.pipe()
+        self.addCleanup(os.close, wedge_write)
+        work_dir = self.tmpdir / "work"
+        work_dir.mkdir()
+        argv = [sys.executable, str(self.child_script), str(self.tmpdir)]
         if mode:
             argv.append(mode)
-        with self.child_log.open("wb") as log:
-            self.proc = subprocess.Popen(
-                argv,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                cwd=str(self.tmpdir),
-                env={**os.environ, "PYTHONUNBUFFERED": "1"},
-            )
+        try:
+            with self.child_log.open("wb") as log:
+                self.proc = subprocess.Popen(
+                    argv,
+                    stdin=wedge_read,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    cwd=str(self.tmpdir),
+                    env=source_pinned_env(
+                        PYTHONUNBUFFERED="1",
+                        KISS_HOME=str(self.tmpdir / ".kiss"),
+                        KISS_WORKDIR=str(work_dir),
+                    ),
+                )
+        finally:
+            os.close(wedge_read)
+        self.addCleanup(self._kill_child)
 
-        endpoint_file = self.tmpdir / "sorcar-local.json"
-        heartbeat = self.tmpdir / "heartbeat.txt"
-        task_id_file = self.tmpdir / "task_id.txt"
-
-        self._wait_for(endpoint_file.exists, 30.0, "local endpoint file to appear")
-        self._wait_for(heartbeat.exists, 30.0, "agent heartbeat to start")
-        self._wait_for(task_id_file.exists, 30.0, "task row to be registered")
+        self._wait_for(self.tmpdir / "sorcar-local.json", 30.0, "the local endpoint file")
+        self._wait_for(self.tmpdir / "task_id.txt", 30.0, "the task row")
+        # Mode-specific: the condition under test is in place.
+        if mode == "wedged":
+            self._wait_for(self.tmpdir / "wedge_ready.txt", 30.0, "the worker to wait in the wedge")
+            return
+        self._wait_for(self.tmpdir / "heartbeat.txt", 30.0, "the agent loop to run")
+        if mode == "busy":
+            self._wait_for(self.tmpdir / "busy_ready.txt", 30.0, "the swallowing coroutine to run")
 
     def _send_server_reset(self) -> None:
         """Drive EXACTLY what the chat page's OK button produces.
@@ -317,32 +357,38 @@ class TestServerResetStopsRunningAgents(TestCase):
         finally:
             client.close()
 
-    def _assert_agent_stopped_and_daemon_exited(self) -> None:
-        """Assert the reset stopped the agent and exited the daemon."""
-        heartbeat = self.tmpdir / "heartbeat.txt"
-        task_id_file = self.tmpdir / "task_id.txt"
+    def _assert_agent_stopped_and_daemon_exited(self, *, stoppable: bool = True) -> None:
+        """Assert the reset exited the daemon and persisted the task as interrupted.
 
+        Args:
+            stoppable: Whether the worker can be stopped: then its loop
+                must have recorded the interrupt that ended it.  One
+                that cannot never reaches the loop; the caller checks
+                the log for the sweep's timeout and the forced exit.
+        """
         assert self.proc is not None
         try:
             self.proc.wait(timeout=30.0)
         except subprocess.TimeoutExpired:
-            log = self.child_log.read_text(encoding="utf-8", errors="replace")
             self.fail(
                 "regression: daemon process did not exit after serverReset; "
                 "the reset never actually restarts the server\n"
-                f"child log:\n{log}"
+                f"child log:\n{self._log()}"
             )
+        self.assertEqual(self.proc.returncode, 0, self._log())
 
-        mtime_after_exit = heartbeat.stat().st_mtime
-        time.sleep(1.0)
-        self.assertEqual(
-            heartbeat.stat().st_mtime,
-            mtime_after_exit,
-            "regression: agent heartbeat still ticking after server reset — "
-            "the running agent was not stopped",
-        )
+        marker = self.tmpdir / "agent_exit.txt"
+        if stoppable:
+            self.assertTrue(
+                marker.exists()
+                and marker.read_text(encoding="utf-8").startswith("INTERRUPTED:"),
+                "regression: the running agent was not stopped before the daemon "
+                f"exited\nchild log:\n{self._log()}",
+            )
+        else:
+            self.assertFalse(marker.exists(), "the wedged worker reached its loop")
 
-        task_id = task_id_file.read_text(encoding="utf-8").strip()
+        task_id = (self.tmpdir / "task_id.txt").read_text(encoding="utf-8").strip()
         db = sqlite3.connect(str(self.tmpdir / ".kiss" / "history.db"))
         db.row_factory = sqlite3.Row
         row = db.execute(
@@ -350,14 +396,11 @@ class TestServerResetStopsRunningAgents(TestCase):
         ).fetchone()
         db.close()
         self.assertIsNotNone(row, "task row vanished")
-        log = ""
-        if self.child_log.exists():
-            log = self.child_log.read_text(encoding="utf-8", errors="replace")
         self.assertEqual(
             row["result"],
             "Task interrupted by server restart/shutdown",
             "regression: serverReset did not stop the running agent "
-            f"gracefully; persisted result={row['result']!r}\nchild log:\n{log}",
+            f"gracefully; persisted result={row['result']!r}\nchild log:\n{self._log()}",
         )
 
     def test_server_reset_stops_running_agent(self) -> None:
@@ -380,8 +423,8 @@ class TestServerResetStopsRunningAgents(TestCase):
         """
         self._launch_child("wedged")
         self._send_server_reset()
-        self._assert_agent_stopped_and_daemon_exited()
-        log = self.child_log.read_text(encoding="utf-8", errors="replace")
+        self._assert_agent_stopped_and_daemon_exited(stoppable=False)
+        log = self._log()
         self.assertIn("did not stop within timeout", log)
         self.assertIn("is still running; forcing exit", log)
 

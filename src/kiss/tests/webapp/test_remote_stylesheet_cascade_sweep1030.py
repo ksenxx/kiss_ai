@@ -2,6 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (module fixtures imported from
+#   kiss.tests.webapp.remote_static_page are used by param name)
 """End-to-end cascade tests of the remote page's stylesheets.
 
 These tests render the REAL page returned by
@@ -45,18 +47,14 @@ or fakes: a real HTTP server serves the real assets to a real browser.
 
 from __future__ import annotations
 
-import functools
-import http.server
-import threading
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Browser, Page
 
-from kiss.server.web_server import _build_html
-from kiss.tests.conftest import PageServer, goto_retrying_network_change, write_media
+from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.webapp.remote_static_page import browser, remote_url  # noqa: F401
 
 # main.js reveals #app only after the websocket handshake, which never
 # happens against a static server: every attempt fails, the shim says
@@ -175,43 +173,6 @@ _SETTINGS_FRAME_JS = """
 """
 
 
-def _serve(directory: Path) -> Iterator[str]:
-    """Serve ``directory`` over HTTP on an ephemeral port; yield its URL."""
-    handler = functools.partial(
-        http.server.SimpleHTTPRequestHandler,
-        directory=str(directory),
-    )
-    httpd = PageServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{httpd.server_address[1]}/index.html"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
-
-
-@pytest.fixture(scope="module")
-def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Serve the real remote HTML page plus the real media assets."""
-    root = tmp_path_factory.mktemp("remote-stylesheets")
-    (root / "index.html").write_text(_build_html(), encoding="utf-8")
-    write_media(root)
-    yield from _serve(root)
-
-
-@pytest.fixture(scope="module")
-def browser() -> Iterator[Browser]:
-    """Launch one headless Chromium for the whole module."""
-    with sync_playwright() as pw:
-        chromium = pw.chromium.launch()
-        try:
-            yield chromium
-        finally:
-            chromium.close()
-
-
 @pytest.fixture
 def page(browser: Browser, remote_url: str) -> Iterator[Page]:
     """The remote page at a desktop width, #app shown."""
@@ -271,8 +232,8 @@ def test_sign_in_box_wears_the_password_box_frame_without_its_shadow(
     page: Page, theme: str
 ) -> None:
     """The sign-in panel reuses the password view's box, so on the
-    remote page it gets the same frame: its background, the widget
-    hairline and its corner.  One thing differs on purpose: the
+    remote page it gets the same frame: its background, the hairline
+    of glass and its corner.  One thing differs on purpose: the
     password view's box, alone on the page, is a raised card, and the
     sign-in box lies in a row of the chat pane, where nothing is raised.
     The restart question is a box of the settings' form: it wears the
@@ -284,7 +245,7 @@ def test_sign_in_box_wears_the_password_box_frame_without_its_shadow(
     shadows = signin.pop("shadow"), password.pop("shadow")
     assert signin == password, (signin, password)
     assert shadows[0] == "none" != shadows[1], shadows
-    assert password["border"] == f"1px solid {_colour(page, 'var(--border-widget)')}", password
+    assert password["border"] == f"1px solid {_colour(page, 'var(--glass-border)')}", password
     assert password["radius"] != "0px", password
     question = page.evaluate(_FRAME_JS, "#server-reset-confirm-modal")
     assert question == page.evaluate(_FRAME_JS, "#cfg-chrome-bridge-help"), question
@@ -295,6 +256,11 @@ def test_sign_in_box_wears_the_password_box_frame_without_its_shadow(
 
 # A frame of the daemon, handed to main.js the way transport.js does.
 _DAEMON_SAYS_JS = "(ev) => window.dispatchEvent(new MessageEvent('message', {data: ev}))"
+
+# A panel of the chat pane takes and gives its room in steps (main.js
+# moveRow animates the row it stands in): the row `id` names is at
+# rest when it is not animated.
+_ROW_AT_REST_JS = "(id) => !document.getElementById(id).getAnimations().length"
 
 # Of the controls `sels` name, those that scrolling cannot bring inside
 # the window and under the pointer.
@@ -310,8 +276,9 @@ _UNREACHABLE_JS = """
 
 
 # Where the sign-in panel lies in the window: the panel's row, its box,
-# the transcript, the composer and the strip under it, each as
-# [top, bottom], and how much of the panel's content its row scrolls.
+# the strip over it, the transcript, composer and switcher under it,
+# each as [top, bottom], and how much of the panel's content its row
+# scrolls.
 _SIGNIN_PANEL_JS = """
 () => {
   const span = (sel) => {
@@ -322,7 +289,8 @@ _SIGNIN_PANEL_JS = """
   return {
     window: innerHeight, panel: span('#signin-modal'),
     box: span('#signin-modal .auth-modal-content'),
-    transcript: span('#output'), composer: span('#input-area'), strip: span('#bottom-strip'),
+    transcript: span('#output'), composer: span('#input-area'), strip: span('#top-strip'),
+    nav: span('#phone-nav'),
     scrolls: panel.scrollHeight - panel.clientHeight,
   };
 }
@@ -335,8 +303,8 @@ def test_sign_in_panel_in_a_short_window_stays_inside_it_and_scrolls_to_its_butt
     """With its paste row open the sign-in panel's box is taller than a
     phone held sideways (568x320, the text three steps up at 16px).
     The panel is the first row of the chat pane, in the flow of the page:
-    it stays inside the window, over the transcript, the composer and
-    the strip, which stay there too, and scrolls its box: the provider
+    it stays inside the window, under the strip and over the transcript
+    and the composer, which stay there too, and scrolls its box: the provider
     button at its top and "Not now" at its bottom can both be brought
     under the pointer.  "Not now" closes it, and the transcript has its
     room back."""
@@ -355,21 +323,23 @@ def test_sign_in_panel_in_a_short_window_stays_inside_it_and_scrolls_to_its_butt
         "url": remote_url.replace("index.html", "media/brand.css"),
     })
     page.wait_for_selector("#signin-modal-paste", state="visible")
+    page.wait_for_function(_ROW_AT_REST_JS, arg="chat-panels")
     got = page.evaluate(_SIGNIN_PANEL_JS)
     panel, transcript, composer, strip = (
         got[key] for key in ("panel", "transcript", "composer", "strip")
     )
     assert got["box"][1] - got["box"][0] > got["window"] == 320, got
     assert got["scrolls"] > 0, got
-    assert 0 <= panel[0] < panel[1] <= transcript[0], got
-    assert transcript[0] < transcript[1] <= composer[0] < composer[1] <= strip[0], got
-    assert strip[0] < strip[1] == 320, got
+    assert 0 == strip[0] < strip[1] <= panel[0] < panel[1] <= transcript[0], got
+    assert transcript[0] < transcript[1] <= composer[0] < composer[1] == got["nav"][0], got
+    assert got["nav"] == [320 - 44, 320], got
     assert page.evaluate(_UNREACHABLE_JS, [
         "#signin-modal-buttons button", "#signin-modal-paste-input",
         "#signin-modal-paste-btn", "#signin-modal-later",
     ]) == []
     page.click("#signin-modal-later")
     page.wait_for_selector("#signin-modal", state="hidden")
+    page.wait_for_function(_ROW_AT_REST_JS, arg="chat-panels")
     # The transcript moved back up by the row's height.
     back = page.evaluate(_SIGNIN_PANEL_JS)["transcript"]
     assert abs(transcript[0] - (panel[1] - panel[0]) - back[0]) <= 1, (got, back)
@@ -554,7 +524,7 @@ def test_met_classes_render_as_the_winning_rules_say(page: Page) -> None:
     got = page.evaluate(_MET_CLASSES_JS)
     frame = page.evaluate(_PALETTE_JS, "var(--border-input)")
     assert got["trick"] == {
-        "padding": "6px 10px 3.5px", "cursor": "pointer", "borderRadius": "6px",
+        "padding": "6px 10px 3.5px", "cursor": "pointer", "borderRadius": "8px",
         "whiteSpace": "nowrap", "gap": "6px",
     }, got
     assert got["trickEditing"] == "default", got
@@ -631,6 +601,10 @@ def test_restart_question_scrolls_with_the_settings_and_covers_nothing(page: Pag
     page.evaluate(_UNFOLD_VOICE_AND_SPEECH_JS)
     page.click("#settings-row")
     page.wait_for_selector("#settings-panel.open")
+    # The settings take their room in steps, and until they have it the
+    # transcript still covers their foot: a press there is the
+    # transcript's.
+    page.wait_for_function(_ROW_AT_REST_JS, arg="settings-panel")
     page.evaluate(_TASK_RUNS_JS)
     folded = page.evaluate(_RESTART_QUESTION_JS, _SETTINGS_SCROLLER)
     gap = folded["next"][1] - folded["row"][3]
@@ -735,7 +709,11 @@ def test_settings_close_button_stays_reachable_over_the_scrolled_settings(
     beside Close, and in a wide pane the settings' column stops short
     of both.  Either way each button takes its press: the one makes
     the settings fill the window and brings them back, Close closes
-    them, with the password still masked."""
+    them, with the password still masked.  The panel changes its form
+    in the browser's next frame, as a blend of the window's two
+    pictures (panelExpand.js), and a press made during the blend goes
+    to the root element: each step waits for the form it asked for,
+    and the last press for the blend's end."""
     page.set_viewport_size({"width": size[0], "height": size[1]})
     page.wait_for_function(_LEFT_PANEL_AWAY_JS)
     page.evaluate(_UNFOLD_VOICE_AND_SPEECH_JS)
@@ -744,10 +722,14 @@ def test_settings_close_button_stays_reachable_over_the_scrolled_settings(
     assert close["level"] and expand["level"], got
     assert expand["overlap"] is under_corner and not close["overlap"], got
     assert close["hit"] and expand["hit"], got
+    page.wait_for_function(_ROW_AT_REST_JS, arg="settings-panel")
     page.mouse.click(expand["x"], expand["y"])
+    page.wait_for_selector("#settings-panel.kiss-expanded", state="attached")
     assert page.evaluate(_SETTINGS_STATE_JS) == {"open": True, "fills": True, "type": "password"}
     page.click("#settings-panel > .kiss-expand-btn")
+    page.wait_for_selector("#settings-panel:not(.kiss-expanded)", state="attached")
     assert page.evaluate(_SETTINGS_STATE_JS) == {"open": True, "fills": False, "type": "password"}
+    page.wait_for_function("() => !document.documentElement.matches(':active-view-transition')")
     page.mouse.click(close["x"], close["y"])
     assert page.evaluate(_SETTINGS_STATE_JS) == {"open": False, "fills": False, "type": "password"}
 
@@ -878,30 +860,37 @@ def test_filter_button_fills_on_hover_and_while_open_and_wears_a_dot(
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
-def test_stop_button_takes_the_send_hover_fill(page: Page, theme: str) -> None:
-    """The Stop button (shown while a task runs) is the Send button's
-    filled circle, and under the pointer it takes Send's hover fill."""
+def test_stop_button_takes_a_red_wash_under_the_pointer(page: Page, theme: str) -> None:
+    """The Stop button (shown while a task runs) is Send's circle in
+    neutral glass around a red square, and under the pointer its fill
+    turns to a wash of that red."""
     _themed(page, theme)
     page.evaluate("() => { document.getElementById('stop-btn').style.display = 'flex'; }")
     rest = page.evaluate(_BUTTON_JS, "#stop-btn")
+    assert rest["background"] == _colour(page, "var(--hover-strong)"), rest
+    assert rest["color"] == _colour(page, "var(--red)"), rest
     page.hover("#stop-btn")
+    page.wait_for_timeout(300)  # the fill's transition
     hover = page.evaluate(_BUTTON_JS, "#stop-btn")
-    assert hover["background"] == _colour(page, "var(--send-hover-bg)") != rest["background"]
+    wash = _colour(page, "color-mix(in srgb, var(--red) 18%, transparent)")
+    assert hover["background"] == wash != rest["background"], (rest, hover)
     assert hover["color"] == rest["color"], (rest, hover)
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_focused_settings_field_takes_the_accent_border(page: Page, theme: str) -> None:
-    """A settings field is framed by the theme's input border; focused,
-    the frame turns the accent like its outline."""
+    """A settings field is framed by the field border (the theme's input
+    border with the share of the ink that shows it at 3:1); focused, the
+    frame turns the accent like its outline."""
     _themed(page, theme)
     page.evaluate(_SET_CLASS_JS, ["#settings-panel", "open", True])
     # The sections of the select and of the textarea start folded.
     page.click("#voice-speech-toggle")
     page.click("#custom-models-toggle")
     for field in ("#cfg-max-budget", "#cfg-voice-auto-submit", "#cfg-custom-headers"):
-        frame = _colour(page, "var(--border-input)")
+        frame = _colour(page, "var(--border-field)")
         assert page.evaluate(_BUTTON_JS, field)["border"] == frame, field
+        assert frame != _colour(page, "var(--border-input)"), field
         page.focus(field)
         assert page.evaluate(_BUTTON_JS, field)["border"] == _colour(page, "var(--accent)"), field
 

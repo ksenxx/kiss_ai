@@ -19,7 +19,7 @@ server and stops the tool call from another thread, as the server does.
 
 from __future__ import annotations
 
-import subprocess
+import shlex
 import threading
 import time
 from pathlib import Path
@@ -27,44 +27,40 @@ from typing import Any
 
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core.tool_interrupt import USER_INTERRUPTED_MESSAGE, interrupt_tool_call
+from kiss.tests.agents.sorcar.conftest import git as _git
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.agents.sorcar.local_model_server import (
     MODEL,
     finish_body,
     serve,
     tool_call_body,
 )
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, wait_for
 
-# Sleeps (then rejects the commit) only in the main checkout: the squash
-# merge commit, not a commit inside the task's linked worktree.
+# Only in the main checkout (the squash merge commit, not a commit inside
+# the task's linked worktree): say it started, wait until the test releases
+# it (60 s at most), then reject the commit.
 _HOOK = """#!/bin/sh
 case "$(git rev-parse --git-dir)" in
   *worktrees*) exit 0 ;;
 esac
-touch '{marker}'
-sleep 3
+touch {entered}
+i=0
+while [ ! -e {release} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
 exit 1
 """
 
 
-def _git(repo: Path, *args: str) -> str:
-    """Run ``git -C repo args`` and return its stdout; fail the test on error."""
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
-    ).stdout
+def _repo_with_hook(path: Path, entered: Path, release: Path) -> Path:
+    """A repository with one commit on ``main`` and the gated pre-commit hook.
 
-
-def _repo_with_hook(path: Path, marker: Path) -> Path:
-    """A repository with one commit on ``main`` and the slow pre-commit hook."""
-    path.mkdir()
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.email", "t@t.com")
-    _git(path, "config", "user.name", "T")
-    (path / "README.md").write_text("# test\n")
-    _git(path, "add", ".")
-    _git(path, "commit", "-m", "initial")
+    ``make_repo`` points ``core.hooksPath`` at ``.git/hooks``, so an
+    ambient ``core.hooksPath`` cannot bypass the hook in the product's merge.
+    """
+    make_repo(path, {"README.md": "# test\n"})
     hook = path / ".git" / "hooks" / "pre-commit"
-    hook.write_text(_HOOK.format(marker=marker))
+    hook.write_text(_HOOK.format(entered=shlex.quote(str(entered)),
+                                 release=shlex.quote(str(release))))
     hook.chmod(0o755)
     return path
 
@@ -92,7 +88,8 @@ def _run(repo: Path, script: list[bytes], url: str) -> None:
 @posix_only("the pre-commit hook is a POSIX shell script")
 def test_stopped_merge_gives_the_task_its_worktree_back(tmp_path: Path) -> None:
     marker = tmp_path / "merge-commit-started"
-    repo = _repo_with_hook(tmp_path / "repo", marker)
+    release = tmp_path / "merge-commit-released"
+    repo = _repo_with_hook(tmp_path / "repo", marker, release)
     # The task commits its own change, so commit_and_merge makes no
     # model call for a commit message.
     script = [
@@ -109,16 +106,23 @@ def test_stopped_merge_gives_the_task_its_worktree_back(tmp_path: Path) -> None:
     with serve(script) as (url, requests):
         runner = threading.Thread(target=_run, args=(repo, script, url), daemon=True)
         runner.start()
-        deadline = time.monotonic() + 60
-        while not marker.exists():
-            # A run that ended, or one still short of the merge, says where it is (F2 of 12-14).
-            reached = f"the merge commit never started after {len(requests)} model calls"
-            assert runner.is_alive(), f"the run ended: {reached}"
-            assert time.monotonic() < deadline, reached
-            time.sleep(0.01)
-        assert runner.ident is not None
-        assert interrupt_tool_call(runner.ident, "commit_and_merge")
-        runner.join(timeout=60)
+        try:
+            deadline = time.monotonic() + 60
+            while not marker.exists():
+                # A run that ended, or one still short of the merge, says where it is.
+                reached = f"the merge commit never started after {len(requests)} model calls"
+                assert runner.is_alive(), f"the run ended: {reached}"
+                assert time.monotonic() < deadline, reached
+                time.sleep(0.01)
+            assert runner.ident is not None
+            # The hook stays gated until the Stop has ended the tool call (the
+            # run sends its result to the model), so the Stop lands inside the merge.
+            calls = len(requests)
+            assert interrupt_tool_call(runner.ident, "commit_and_merge", thread=runner)
+            assert wait_for(lambda: len(requests) > calls, 60), "the Stop never ended the merge"
+        finally:
+            release.touch()
+            runner.join(timeout=60)
         assert not runner.is_alive()
     tool_results = [
         str(m.get("content")) for m in requests[-1]["messages"] if m.get("role") == "tool"

@@ -12,34 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from kiss.core.printer import Printer
-
-
-class _RecordingPrinter(Printer):
-    """Real Printer that records every emitted event for assertions."""
-
-    def __init__(self) -> None:
-        self.events: list[tuple[str, Any, dict[str, Any]]] = []
-
-    def print(self, content: Any, type: str = "text", **kwargs: Any) -> None:
-        """Record the event.
-
-        Args:
-            content: The content to display.
-            type: Content type (e.g. "tool_call", "tool_result").
-            **kwargs: Type-specific options (e.g. ``tool_input``).
-        """
-        self.events.append((type, content, kwargs))
-
-    def token_callback(self, token: str) -> None:
-        """Ignore streamed tokens.
-
-        Args:
-            token: The text token (unused).
-        """
-
-    def reset(self) -> None:
-        """Nothing to reset between messages."""
+from kiss.tests.core.test_failover_other_family_2026_10_31 import CapturePrinter
 
 
 def test_blocked_tool_is_not_executed_and_prints_error() -> None:
@@ -56,7 +29,7 @@ def test_blocked_tool_is_not_executed_and_prints_error() -> None:
     """
     from kiss.core.kiss_agent import KISSAgent
 
-    printer = _RecordingPrinter()
+    printer = CapturePrinter()
     executor: Any = KISSAgent("guard-dispatch-executor")
     executor.printer = printer
     calls: list[str] = []
@@ -86,14 +59,10 @@ def test_blocked_tool_is_not_executed_and_prints_error() -> None:
         "Error: a queued user message is pending."
     )
     assert calls == [], "a blocked tool must not execute"
-    results = [
-        (content, kwargs)
-        for etype, content, kwargs in printer.events
-        if etype == "tool_result"
-    ]
+    results = [e for e in printer.events if e["type"] == "tool_result"]
     assert len(results) == 1
-    assert results[0][0] == response
-    assert results[0][1].get("is_error") is True
+    assert results[0]["content"] == response
+    assert results[0].get("is_error") is True
 
     name, response = executor._execute_tool(
         {"name": "finish", "arguments": {"result": "done"}}

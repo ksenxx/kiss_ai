@@ -19,7 +19,11 @@ shared directory).
 
 from __future__ import annotations
 
+import _thread
+import functools
 import json
+import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -28,7 +32,9 @@ import pytest
 
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import HOT_READER_PAUSE
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.server.conftest import find_free_port, run_workers
+
+_WRITERS = 6
 
 
 def _server(root: Path) -> RemoteAccessServer:
@@ -77,9 +83,22 @@ def test_concurrent_writers_never_expose_a_torn_flag(tmp_path: Path) -> None:
     servers = [_server(tmp_path), _server(tmp_path)]
     url_dir = tmp_path / "url"
     flag = servers[0]._server_reset_flag_path()
+    # A long conn id makes a torn (partially written) file more likely to
+    # be caught by the reader if writes are not atomic; a spliced one is
+    # none of the ids submitted.
+    conn_ids = {str(i) * 4000 for i in range(_WRITERS)}
+    first_read = threading.Event()
     stop = threading.Event()
     torn: list[str] = []
-    seen_any = threading.Event()
+    left = [_WRITERS]
+    left_lock = threading.Lock()
+
+    def _whole(raw: str) -> bool:
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        return set(doc) == {"requested_at", "conn_id"} and doc["conn_id"] in conn_ids
 
     def _reader() -> None:
         while not stop.is_set():
@@ -87,44 +106,90 @@ def test_concurrent_writers_never_expose_a_torn_flag(tmp_path: Path) -> None:
             time.sleep(HOT_READER_PAUSE)
             try:
                 raw = flag.read_text(encoding="utf-8")
-            except FileNotFoundError:
+            except OSError:  # not published yet, or (Windows) mid-replace
                 continue
-            except OSError:
-                continue
-            seen_any.set()
-            try:
-                doc = json.loads(raw)
-            except json.JSONDecodeError:
+            if not _whole(raw):
                 torn.append(raw)
-                return
-            if set(doc) != {"requested_at", "conn_id"}:
-                torn.append(raw)
+            first_read.set()
+            if torn:
                 return
 
-    def _writer(server: RemoteAccessServer, tag: str) -> None:
-        # A long conn id makes a torn (partially written) file more
-        # likely to be caught by the reader if writes are not atomic.
-        conn_id = tag * 4000
-        for _ in range(150):
-            server._write_server_reset_flag(conn_id)
+    def _writer(i: int) -> None:
+        try:
+            for n in range(150):
+                servers[i % 2]._write_server_reset_flag(str(i) * 4000)
+                if not n:
+                    # The reader is reading by the time the writers publish the rest.
+                    assert first_read.wait(30), "the reader never read the flag"
+        finally:
+            with left_lock:
+                left[0] -= 1
+                if not left[0]:
+                    stop.set()
 
-    reader = threading.Thread(target=_reader, daemon=True)
-    reader.start()
-    writers = [
-        threading.Thread(target=_writer, args=(servers[i % 2], str(i)))
-        for i in range(6)
-    ]
-    for t in writers:
-        t.start()
-    for t in writers:
-        t.join()
-    time.sleep(0.05)
-    stop.set()
-    reader.join(timeout=10)
-    assert seen_any.is_set(), "reader never observed the flag"
+    try:
+        errors = run_workers(
+            [_reader, *(functools.partial(_writer, i) for i in range(_WRITERS))], 50,
+        )
+    finally:
+        stop.set()  # a writer wedged past the deadline leaves the reader reading
     assert torn == [], f"torn flag observed: {torn[0][:80]!r}..."
-    data = json.loads(flag.read_text(encoding="utf-8"))
-    assert set(data) == {"requested_at", "conn_id"}
+    assert errors == []
+    assert _whole(flag.read_text(encoding="utf-8"))
     assert sorted(p.name for p in url_dir.iterdir()) == [flag.name], (
         "temp files left behind after concurrent publishes"
     )
+
+
+class _LaunchInterruptedError(Exception):
+    """What the test's SIGINT handler raises in the launching thread."""
+
+
+def _raise_launch_interrupted(signum: int, frame: object) -> None:
+    raise _LaunchInterruptedError
+
+
+class _InterruptSecondWorker:
+    """A ``threading.setprofile`` hook: the second worker thread interrupts the launch.
+
+    It interrupts the main thread and then holds that thread until
+    :attr:`resume` is set, so the launch cannot complete first.
+    """
+
+    def __init__(self) -> None:
+        self.threads: list[threading.Thread] = []
+        self.resume = threading.Event()
+        self._lock = threading.Lock()
+
+    def __call__(self, frame: object, event: str, arg: object) -> None:
+        sys.setprofile(None)
+        thread = threading.current_thread()
+        if not thread.name.endswith("(_run_when_launched)"):
+            return
+        with self._lock:
+            self.threads.append(thread)
+            second = len(self.threads) == 2
+        if second:
+            _thread.interrupt_main(signal.SIGINT)
+            self.resume.wait(30)
+
+
+def test_a_failed_launch_runs_no_worker() -> None:
+    """An exception while the workers start runs none of them and names the survivors."""
+    ran: list[int] = []
+    hook = _InterruptSecondWorker()
+    previous_handler = signal.signal(signal.SIGINT, _raise_launch_interrupted)
+    previous_profile = threading.getprofile()
+    threading.setprofile(hook)
+    try:
+        with pytest.raises(_LaunchInterruptedError) as caught:
+            run_workers([functools.partial(ran.append, i) for i in range(4)], 1)
+    finally:
+        threading.setprofile(previous_profile)
+        signal.signal(signal.SIGINT, previous_handler)
+        hook.resume.set()
+    assert "workers still running after the failed launch" in str(caught.value.__notes__)
+    for thread in hook.threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert ran == []

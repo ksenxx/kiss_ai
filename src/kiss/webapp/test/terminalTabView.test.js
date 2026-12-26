@@ -27,9 +27,11 @@ const {
   plain,
 } = require('./simplify2_harness');
 const {
+  AUTH_MODAL,
   readShimJs,
   installFakeWebSocket,
   frames,
+  unlock,
 } = require('./transport_page_helpers');
 
 const MEDIA = path.join(__dirname, '..', 'media');
@@ -146,8 +148,7 @@ async function testOpenFitAndResize() {
     {type: 'terminalInput', tab_id: 'tab-1', data: 'l'},
     {type: 'terminalInput', tab_id: 'tab-1', data: 's\r'},
   ]);
-  // Output arriving before xterm existed is replayed, later output
-  // written directly.
+  // Output is written into the terminal.
   view.data('$ ');
   assert.ok(term.written.endsWith('$ '));
 }
@@ -183,7 +184,7 @@ async function testExitRestartAndReconnectNote() {
 
   // A reconnect re-sends the open; the shell that answers with
   // attached:false replaced one that ended meanwhile.
-  view.reconnect();
+  view.reconnect(true);
   assert.strictEqual(sent.length, 3);
   view.opened({attached: true});
   assert.ok(!term.written.includes('while this page was disconnected'));
@@ -210,7 +211,7 @@ async function testExitRestartAndReconnectNote() {
   view.error('The shell could not be started: boom');
   assert.ok(view.exited);
   assert.ok(term.written.includes('could not be started'));
-  view.reconnect();
+  view.reconnect(true);
   assert.strictEqual(sent.length, 3);
 
   view.retheme();
@@ -263,7 +264,7 @@ async function testExplicitRestartAfterAnOutageKeepsTheTypedCommand() {
   view.opened({attached: false});
   view.exit(0);
   view.disconnected();
-  view.reconnect();
+  view.reconnect(true);
   assert.strictEqual(sent.length, 1, 'a reconnect leaves an ended shell alone');
   assert.strictEqual(term.keyHandler({type: 'keydown', key: 'Enter'}), false);
   assert.strictEqual(sent[1].type, 'terminalOpen');
@@ -288,7 +289,7 @@ async function testExplicitRestartAfterAnOutageKeepsTheTypedCommand() {
   // old shell's input does not run in it.
   view.disconnected();
   term.dataCb('echo stale\r');
-  view.reconnect();
+  view.reconnect(true);
   assert.strictEqual(sent.length, 4);
   assert.strictEqual(sent[3].type, 'terminalOpen');
   view.error('The shell could not be started: the machine is unreachable.');
@@ -330,23 +331,38 @@ async function testDispose() {
   assert.strictEqual(page.terminals.length, 1, 'no terminal after dispose');
 }
 
-async function testOutputBeforeXterm() {
-  const page = makePage();
-  const view = page.win.TerminalTabView.create('tab-2', {send: () => {}});
-  view.data('early');
-  view.exit();
-  view.setVisible(true);
-  await xtermLoaded(page);
-  assert.ok(page.terminals[0].written.startsWith('early'));
-  assert.ok(page.terminals[0].written.includes('The shell exited.'));
-}
-
 /** The daemon's side of a fake socket's handshake: auth_ok, then the pong. */
 function handshake(sock) {
   sock.onopen();
   sock.fireMessage({type: 'auth_ok'});
   const last = frames(sock)[sock.sent.length - 1];
   if (last.type === 'ping') sock.fireMessage({type: 'pong'});
+}
+
+/**
+ * Type the password 'pw' on the prompt *sock* raised, let the daemon
+ * accept the frame that carries it and answer every ping after it.
+ */
+async function unlockOver(win, sock) {
+  const before = sock.sent.length;
+  await unlock(win.document, 'pw');
+  assert.deepStrictEqual(
+    frames(sock).slice(before),
+    [{type: 'auth', password: 'pw', parts: true, bundle: true, slices: true}],
+    'the typed password goes out, alone, before the daemon accepts it',
+  );
+  sock.fireMessage({type: 'auth_ok'});
+  await settle();
+  const pings = frames(sock).slice(before).filter(f => f.type === 'ping');
+  assert.ok(pings.length > 0, 'the accepted connection confirms its batch');
+  for (let i = 0; i < pings.length; i++) sock.fireMessage({type: 'pong'});
+  await settle();
+  assert.strictEqual(
+    win.localStorage.getItem('sorcar-remote-pwd'),
+    'pw',
+    'the accepted password is kept',
+  );
+  assert.deepStrictEqual(inputs(sock), [], 'no input before the shell is confirmed');
 }
 
 /** The terminalInput texts a fake socket carried. */
@@ -361,7 +377,7 @@ function inputs(sock) {
  * over a fake WebSocket, its first socket past the handshake.
  */
 function makeTransportPage() {
-  const win = newDom();
+  const win = newDom({placeholders: {AUTH_MODAL}});
   const sockets = [];
   installFakeWebSocket(win, sockets);
   const {terminals} = installXtermStub(win);
@@ -451,6 +467,24 @@ async function testInputTypedWhileDisconnectedWaitsForTheReattach() {
   term.dataCb('echo fresh\r');
   assert.deepStrictEqual(inputs(sockets[2]), ['echo fresh\r']);
   assert.ok(term.written.includes('while this page was disconnected'));
+
+  // A third outage after which the daemon asks for the password: the
+  // shell is asked for once the typed password is accepted, not on the
+  // prompt (where nothing can go out), and the held input follows it.
+  sockets[2].fireClose();
+  term.dataCb('echo locked\r');
+  win.dispatchEvent(new win.Event('online'));
+  const locked = sockets[3];
+  locked.onopen();
+  locked.fireMessage({type: 'auth_required'});
+  await unlockOver(win, locked);
+  assert.strictEqual(
+    frames(locked).filter(f => f.type === 'terminalOpen').length,
+    1,
+    'the unlocked connection asks for the shell once',
+  );
+  locked.fireMessage(opened(true));
+  assert.deepStrictEqual(inputs(locked), ['echo locked\r']);
   win.close();
 }
 
@@ -479,8 +513,9 @@ async function testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach(
   sock.onopen();
   sock.fireMessage({type: 'auth_ok'});
   await settle();
-  const open = frames(sock).find(f => f.type === 'terminalOpen');
-  assert.ok(open, 'the reconnect batch carries the terminalOpen');
+  const opens = s => frames(s).filter(f => f.type === 'terminalOpen');
+  assert.strictEqual(opens(sock).length, 1, 'the reconnect asks for the shell once');
+  const open = opens(sock)[0];
   assert.deepStrictEqual(
     inputs(sock),
     [],
@@ -510,6 +545,9 @@ async function testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach(
   await settle();
   next.fireMessage(opened(reattached));
   next.fireMessage({type: 'pong'});
+  // Asked once on this connection: not also from the re-sent batch,
+  // after its pong.
+  assert.strictEqual(opens(next).length, 1, 'and asks once again on the next one');
   assert.deepStrictEqual(
     inputs(next),
     reattached ? ['echo offline\r'] : [],
@@ -559,6 +597,31 @@ async function testOpenTerminalsCarryDistinctTitles() {
   win.close();
 }
 
+// A terminal opened during an outage whose xterm is ready only once the
+// reconnect asks for the password: its open cannot go out then, nor
+// was it there to be asked for again; it goes once the password is
+// accepted, and the input typed meanwhile after the daemon's answer.
+async function testTerminalLoadedDuringThePasswordPromptOpensAfterUnlock() {
+  const {win, sockets, terminals} = makeTransportPage();
+  sockets[0].fireClose();
+  win.document.getElementById('terminal-btn').click();
+  // xterm starts the shell on a later tick: the reconnect and its
+  // password prompt come first.
+  win.dispatchEvent(new win.Event('online'));
+  const sock = sockets[1];
+  sock.onopen();
+  sock.fireMessage({type: 'auth_required'});
+  await xtermLoaded({terminals});
+  terminals[0].dataCb('echo unlocked\r');
+  await unlockOver(win, sock);
+  const opens = frames(sock).filter(f => f.type === 'terminalOpen');
+  assert.strictEqual(opens.length, 1, 'the unlocked connection asks for the shell once');
+  assert.deepStrictEqual(inputs(sock), []);
+  sock.fireMessage({type: 'terminalOpened', tab_id: opens[0].tab_id, attached: false});
+  assert.deepStrictEqual(inputs(sock), ['echo unlocked\r']);
+  win.close();
+}
+
 (async () => {
   await testOpenTerminalsCarryDistinctTitles();
   await testOpenFitAndResize();
@@ -566,10 +629,10 @@ async function testOpenTerminalsCarryDistinctTitles() {
   await testErrorOnFirstOpenCanBeRetried();
   await testExplicitRestartAfterAnOutageKeepsTheTypedCommand();
   await testDispose();
-  await testOutputBeforeXterm();
   await testInputTypedWhileDisconnectedWaitsForTheReattach();
   await testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach(true);
   await testTerminalOpenedDuringAnOutageHoldsInputUntilTheReattach(false);
+  await testTerminalLoadedDuringThePasswordPromptOpensAfterUnlock();
   console.log('terminalTabView.test.js passed');
 })().catch(err => {
   console.error(err);

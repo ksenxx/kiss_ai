@@ -38,6 +38,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import kiss.agents.sorcar.persistence as persistence
@@ -46,41 +47,12 @@ from kiss.agents.sorcar.git_worktree import (
     _held_reclaim_locks,
     _reclaim_process_lock,
 )
+from kiss.tests.agents.sorcar.conftest import make_repo, reclaim_lock_path, wait_for_frame
 
 
-def _make_repo(path: Path) -> Path:
-    """Create a git repo on branch ``main`` with one committed file."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True, check=True,
-    )
-    for key, val in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, val],
-            capture_output=True, check=True,
-        )
-    (path / "f.txt").write_text("f0\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True, check=True,
-    )
-    return path
-
-
-def _reclaim_lock_path(repo: Path) -> Path:
-    """Return the repo's ``kiss-reclaim.lock`` path."""
-    common = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--git-common-dir"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    common_dir = Path(common)
-    if not common_dir.is_absolute():
-        common_dir = (repo / common_dir).resolve()
-    return common_dir / "kiss-reclaim.lock"
+def _waiting_on_condition(frame: FrameType) -> bool:
+    """Whether *frame* is a ``threading.Condition.wait`` (a blocked lock user)."""
+    return frame.f_code is threading.Condition.wait.__code__
 
 
 def _finally_line(func: Any, needle: str) -> int:
@@ -98,32 +70,33 @@ def _finally_line(func: Any, needle: str) -> int:
 
 
 def _run_with_finally_skipped(
-    code_name: str, target_line: int, body: Any
+    func: Any, target_line: int, body: Any
 ) -> BaseException:
-    """Run *body* with a trace that raises at *target_line* of *code_name*.
+    """Run *body* with a trace that raises at *target_line* of *func*'s own code.
+
+    The tracer the thread had before (a coverage collector) is put
+    back afterwards.
 
     Returns:
         The escaped exception, WITH its traceback still attached — the
         retention scenario from the review.
     """
+    code = inspect.unwrap(func).__code__
     escaped: list[BaseException] = []
 
     def tracer(frame: Any, event: str, arg: Any) -> Any:
-        if (
-            event == "line"
-            and frame.f_lineno == target_line
-            and frame.f_code.co_name == code_name
-        ):
+        if event == "line" and frame.f_code is code and frame.f_lineno == target_line:
             raise KeyboardInterrupt("injected at finally entry")
         return tracer
 
+    previous = sys.gettrace()
     sys.settrace(tracer)
     try:
         body()
     except BaseException as exc:  # noqa: BLE001 — the injected stop
         escaped.append(exc)
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
     assert escaped, "the injected exception never escaped"
     assert isinstance(escaped[0], KeyboardInterrupt)
     return escaped[0]
@@ -147,7 +120,9 @@ class TestRWLockTracebackRetention:
             with lock.read_lock():
                 pass
 
-        exc = _run_with_finally_skipped("_read_lock_gen", target, acquire_and_die)
+        exc = _run_with_finally_skipped(
+            persistence._RWLock._read_lock_gen, target, acquire_and_die
+        )
         # The stranded registration is present and its token is
         # traceback-retained — the exact pre-fix wedge.
         assert lock._reader_refs, "injection did not strand the registration"
@@ -181,7 +156,9 @@ class TestRWLockTracebackRetention:
             with lock.write_lock():
                 pass
 
-        exc = _run_with_finally_skipped("_write_lock_gen", target, acquire_and_die)
+        exc = _run_with_finally_skipped(
+            persistence._RWLock._write_lock_gen, target, acquire_and_die
+        )
         assert lock._writer_ref is not None, (
             "injection did not strand the writer publication"
         )
@@ -220,17 +197,22 @@ class TestRWLockTracebackRetention:
                 read_done.set()
 
         wt = threading.Thread(target=writer, daemon=True)
-        wt.start()
-        assert in_write.wait(timeout=10)
         rt = threading.Thread(target=reader, daemon=True)
-        rt.start()
-        assert not read_done.wait(timeout=1.5), (
-            "reader entered while a live writer held the lock"
-        )
-        release.set()
-        assert read_done.wait(timeout=10)
-        wt.join(timeout=10)
-        rt.join(timeout=10)
+        try:
+            wt.start()
+            assert in_write.wait(timeout=10)
+            rt.start()
+            # Observed contention: the reader is parked in the condition wait.
+            assert wait_for_frame(rt, _waiting_on_condition), (
+                "reader entered while a live writer held the lock"
+            )
+        finally:
+            release.set()
+            for thread in (wt, rt):
+                if thread.ident is not None:  # started
+                    thread.join(timeout=10)
+        assert not wt.is_alive() and not rt.is_alive(), "a lock user never finished"
+        assert read_done.is_set()
 
 
 class TestReclaimMarkerFlockConsistency:
@@ -251,8 +233,10 @@ class TestReclaimMarkerFlockConsistency:
                 str(lock_path),
             ],
             capture_output=True,
+            text=True,
             timeout=60,
         )
+        assert probe.returncode in (0, 3), f"the flock probe crashed: {probe.stderr}"
         return probe.returncode == 3
 
     def test_skipped_cleanup_stays_fail_closed_then_heals(self) -> None:
@@ -263,8 +247,8 @@ class TestReclaimMarkerFlockConsistency:
         already released, silently bypassing cross-process locking on
         every later call of this thread."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
-            lock_path = _reclaim_lock_path(repo)
+            repo = make_repo(Path(tmp) / "repo", {"f.txt": "f0\n"})
+            lock_path = reclaim_lock_path(repo)
             target = _finally_line(
                 git_worktree._reclaim_process_lock, "held.pop(lock_path, None)"
             )
@@ -274,7 +258,7 @@ class TestReclaimMarkerFlockConsistency:
                     pass
 
             exc = _run_with_finally_skipped(
-                "_reclaim_process_lock", target, enter_and_die
+                git_worktree._reclaim_process_lock, target, enter_and_die
             )
             try:
                 held = _held_reclaim_locks()
@@ -309,7 +293,7 @@ class TestReclaimMarkerFlockConsistency:
         """Normal nesting still yields immediately without a second
         descriptor (which would self-deadlock)."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo", {"f.txt": "f0\n"})
             done = threading.Event()
 
             def nested() -> None:

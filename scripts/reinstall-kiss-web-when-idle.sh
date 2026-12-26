@@ -4,8 +4,10 @@
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
 #
-# Re-run ./install.sh once the kiss-web daemon has no in-flight task, so the
-# daemon restarts on the freshly installed code without killing anything.
+# Re-run ./install.sh --dev once the kiss-web daemon has no in-flight task, so
+# the daemon restarts on the freshly installed code without killing anything.
+# (A developer's install: this script is run from a checkout, which a
+# customer's install would delete.)
 #
 #   scripts/reinstall-kiss-web-when-idle.sh           # launch the detached job and return
 #   scripts/reinstall-kiss-web-when-idle.sh --worker  # the job body (started by the above)
@@ -36,8 +38,10 @@
 # The worker logs to <OS temp dir>/kiss-tmp/reinstall-kiss-web/<label>.log (the
 # agents' temp directory, never the checkout) and keeps each install.sh
 # transcript next to it.  It exits 0 once install.sh reports
-# "kiss-web is up" or "already serves this runtime", retries after "restart
-# deferred", and gives up (non-zero) on any other outcome or at the deadline.
+# "kiss-web is up" or "already serves this runtime", or that the running
+# kiss-web took the update over ("it installs the update itself"), retries
+# after "restart deferred", and gives up (non-zero) on any other outcome or at
+# the deadline.
 set -u
 
 # Make $1 a directory of the user's own, mode 700, when it is missing, and say
@@ -81,6 +85,19 @@ SCRIPT="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 POLL_SECONDS="${KISS_REINSTALL_POLL_SECONDS:-5}"
 DEADLINE_SECONDS="${KISS_REINSTALL_DEADLINE_SECONDS:-14400}"
+# A positive number of seconds (fractions too) below a billion, and a whole
+# number of seconds: anything else would make sleep fail at once (a busy
+# loop of probes) or never return ("inf").  ".5" is sleep's "0.5", and the
+# deadline is decimal also with leading zeros ("08").
+[[ "$POLL_SECONDS" == .* ]] && POLL_SECONDS="0$POLL_SECONDS"
+if ! [[ "$POLL_SECONDS" =~ ^[0-9]{1,9}(\.[0-9]+)?$ && "$POLL_SECONDS" =~ [1-9] ]] \
+        || ! [[ "$DEADLINE_SECONDS" =~ ^[0-9]{1,9}$ ]]; then
+    echo "reinstall-kiss-web-when-idle: KISS_REINSTALL_POLL_SECONDS must be a positive number and" \
+        "KISS_REINSTALL_DEADLINE_SECONDS a whole number of seconds" \
+        "(got '$POLL_SECONDS' and '$DEADLINE_SECONDS')" >&2
+    exit 2
+fi
+DEADLINE_SECONDS=$((10#$DEADLINE_SECONDS))
 LABEL="${KISS_REINSTALL_LABEL:-kiss-reinstall-$(date +%s)-$$}"
 LOGDIR="${KISS_REINSTALL_LOGDIR:-}"
 # The agents' temp directory that holds the default log directory, checked
@@ -218,6 +235,17 @@ open_log() {
     mkdir -p "$LOGDIR" && exec >>"$LOG" 2>&1
 }
 
+# Wait $POLL_SECONDS, but not past the deadline $1 (in epoch seconds); fail,
+# saying so, when sleep does (a poll that did not wait would be a busy loop).
+pause_until() {
+    local left=$(( $1 - $(date +%s) )) seconds="$POLL_SECONDS"
+    [ "$left" -gt 0 ] || return 0
+    [ "$((10#${POLL_SECONDS%%.*}))" -lt "$left" ] || seconds="$left"
+    sleep "$seconds" && return 0
+    echo "=== $(ts) sleep $seconds failed; giving up."
+    return 1
+}
+
 worker() {
     local deadline=$(( $(date +%s) + DEADLINE_SECONDS )) idle_streak=0 attempt=0 runlog rc
     export KISS_NONINTERACTIVE=1
@@ -231,24 +259,30 @@ worker() {
             idle_streak=0
         fi
         if [ "$idle_streak" -lt 3 ]; then
-            sleep "$POLL_SECONDS"
+            pause_until "$deadline" || return 1
             continue
         fi
         attempt=$((attempt + 1))
         open_log || return 1
         runlog="$LOGDIR/$LABEL.install-$attempt.log"
         echo "=== $(ts) kiss-web idle for 3 polls; running install.sh (attempt $attempt)"
-        ( cd "$REPO" && /bin/bash ./install.sh --non-interactive </dev/null ) >"$runlog" 2>&1
+        ( cd "$REPO" && /bin/bash ./install.sh --non-interactive --dev </dev/null ) >"$runlog" 2>&1
         rc=$?
         echo "=== $(ts) install.sh exit=$rc, transcript: $runlog"
         if grep -aq "kiss-web is up" "$runlog" || grep -aq "already serves this runtime" "$runlog"; then
             echo "=== $(ts) kiss-web restarted on the new code; done."
             return 0
         fi
+        # A move to another Python line that a running kiss-web takes over:
+        # it installs the update itself once no task is in flight.
+        if [ "$rc" -eq 0 ] && grep -aq "it installs the update itself" "$runlog"; then
+            echo "=== $(ts) kiss-web took the update over and installs it once idle; done."
+            return 0
+        fi
         if grep -aq "restart deferred" "$runlog"; then
             echo "=== $(ts) tasks became active again; waiting for an idle window and retrying."
             idle_streak=0
-            sleep "$POLL_SECONDS"
+            pause_until "$deadline" || return 1
             continue
         fi
         echo "=== $(ts) install.sh ended without a restart status (exit=$rc); giving up."

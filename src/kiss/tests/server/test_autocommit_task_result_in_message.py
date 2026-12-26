@@ -10,14 +10,13 @@ commit is created, so the commit is fully traceable: what was asked,
 and what the agent reported it did.
 
 These tests exercise the real
-:func:`~kiss.agents.sorcar.commit_message.generate_commit_message_from_diff`,
-:func:`~kiss.agents.sorcar.sorcar_agent.auto_commit_changes`, and
-:meth:`~kiss.agents.sorcar.sorcar_agent.SorcarAgent._auto_commit_worktree`
-paths against on-disk git repositories.  The LLM call inside the
-helper is forced through its ``except Exception`` fallback by
-patching :class:`~kiss.core.kiss_agent.KISSAgent` to raise — so the
-tests assert the *appending* behaviour without needing any external
-model.
+:func:`~kiss.agents.sorcar.commit_message.fallback_commit_message` and
+:func:`~kiss.agents.sorcar.commit_message.generate_commit_message_from_diff`
+on message text; the commits themselves are covered by the agent-level
+suite.  With every provider hidden (:class:`OfflineFastModel`) the
+generator has no model to ask and takes its documented fallback, so the
+tests assert the *appending* behaviour without any external model and
+without replacing any class.
 """
 
 from __future__ import annotations
@@ -27,9 +26,9 @@ from kiss.agents.sorcar.commit_message import (
     fallback_commit_message,
     generate_commit_message_from_diff,
 )
-from kiss.tests.agents.sorcar.test_autocommit_task_result_in_message import (  # noqa: F401
-    _LLMUnavailable,
-)
+from kiss.tests.server.parallel_agent_harness import OfflineFastModel
+
+_DIFF = "diff --git a/f b/f\n@@\n+x\n"
 
 
 class TestTaskResultTrailer:
@@ -81,21 +80,17 @@ class TestGenerateCommitMessageIncludesTaskResult:
             "Result:\nAdded CLI flag --foo"
         )
 
-    def test_llm_failure_with_prompt_and_result_appends_both(self) -> None:
-        with _LLMUnavailable():
-            msg = generate_commit_message_from_diff(
-                "diff --git a/f b/f\n@@\n+x\n",
-                user_prompt="refactor module Y",
-                task_result="Refactored Y into Z",
+    def test_no_model_fallback_appends_the_result_only_when_given(self) -> None:
+        with OfflineFastModel():
+            with_result = generate_commit_message_from_diff(
+                _DIFF, user_prompt="refactor module Y", task_result="Refactored Y into Z",
             )
-        assert msg.startswith("kiss: auto-commit agent work")
-        assert "User prompt:\nrefactor module Y" in msg
-        assert msg.endswith("Result:\nRefactored Y into Z")
-
-    def test_llm_failure_without_result_has_no_result_block(self) -> None:
-        with _LLMUnavailable():
-            msg = generate_commit_message_from_diff(
-                "diff --git a/f b/f\n@@\n+x\n",
-                user_prompt="refactor module Y",
+            without_result = generate_commit_message_from_diff(
+                _DIFF, user_prompt="refactor module Y",
             )
-        assert "Result:" not in msg
+        assert with_result == (
+            f"{FALLBACK_SUBJECT}\n\n"
+            "User prompt:\nrefactor module Y\n\n"
+            "Result:\nRefactored Y into Z"
+        )
+        assert without_result == f"{FALLBACK_SUBJECT}\n\nUser prompt:\nrefactor module Y"

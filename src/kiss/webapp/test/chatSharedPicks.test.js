@@ -35,7 +35,6 @@ const {
   byId,
   ofType,
   lastMsg,
-  typeInto,
   pickMachine,
   stubRaf,
 } = require('./simplify2_harness');
@@ -47,6 +46,8 @@ const {
   errorNotifications,
   answerWorkDirCheck,
   assertJsonEqual,
+  pickProject,
+  submitPrompt,
 } = require('./workdir_helpers');
 const {MACHINES} = require('./settings_helpers');
 
@@ -87,7 +88,10 @@ function openPage(initialState) {
     config: {work_dir: '/home/u', recent_work_dirs: RECENT},
     apiKeys: {},
   });
-  send(page.win, {type: 'models', models: MODELS, selected: 'base'});
+  // A copy, as the wire delivers it: a pick counts its use in the
+  // entry, which must not reach the next page.
+  const models = MODELS.map(m => ({...m}));
+  send(page.win, {type: 'models', models, selected: 'base'});
   return page;
 }
 
@@ -130,22 +134,11 @@ function pickModel(win, posted, name) {
   return lastMsg(posted, 'selectModel');
 }
 
-/** Pick project `id` ('' for none) in the chat header's project drop-down. */
-function pickProject(win, id) {
-  const select = byId(win, 'chat-project');
-  select.value = id;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
-}
-
 /** Send `text` and return the folder and the model its `submit` names. */
 function submitted(win, posted, text) {
-  const before = ofType(posted, 'submit').length;
-  typeInto(win, byId(win, 'task-input'), text);
-  click(win, byId(win, 'send-btn'));
-  const sent = ofType(posted, 'submit');
-  assert.strictEqual(sent.length, before + 1, 'one submit is posted');
-  send(win, {type: 'task_done', tabId: sent[before].tabId});
-  return [sent[before].workDir, sent[before].model];
+  const sent = submitPrompt(win, posted, text);
+  send(win, {type: 'task_done', tabId: sent.tabId});
+  return [sent.workDir, sent.model];
 }
 
 test('the picks the daemon lists for a tab are shown and run with, wherever they were made, but for the folder of a chat in a project; a reloaded page has them from the daemon alone', () => {

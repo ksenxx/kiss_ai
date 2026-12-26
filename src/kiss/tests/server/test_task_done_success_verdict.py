@@ -11,115 +11,98 @@ reads ``ev.success === false`` from that event, so nothing on the
 terminal event said the task had failed.  Now the parsed verdict rides
 on the event; an unparsable result adds nothing.
 
-Runs the real ``AgentServer._run_task`` with a scripted agent and a
-real ``JsonPrinter`` subclass; no mocks.
+The verdict cases are real ``ChatSorcarAgent`` runs of a real
+:class:`AgentServer` against the loopback stand-in model, whose
+``finish`` call carries the verdict the prompt names.  A real agent
+always returns a ``finish`` YAML, so the unparsable-result case alone
+runs an agent whose ``run`` returns raw text.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
-
-import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _add_task
-from kiss.core.models.model_info import get_available_models
-from kiss.core.utils import finish
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.json_printer import JsonPrinter
-from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import allocate_row, clear_tab_states
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    request_text,
+    tool_call_response,
+)
+from kiss.tests.server.test_suggested_next_task_e2e import _GatedRunHarness
+
+_FAIL = "TDV-GAVE-UP"
 
 
-class _CapturePrinter(JsonPrinter):
-    """Real printer subclass that records every broadcast event."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, Any]] = []
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        """Record *event*, then run the real record/persist path."""
-        self.events.append(dict(event))
-        super().broadcast(event)
-
-
-class _ScriptedAgent(ChatSorcarAgent):
-    """Agent whose ``run`` returns the ``finish`` result named in the prompt.
-
-    ``[fail]`` → ``finish(success=False)``; ``[unparsable]`` → non-YAML
-    text; anything else → ``finish(success=True)``.
-    """
+class _RawResultAgent(ChatSorcarAgent):
+    """An agent whose ``run`` allocates its row and returns non-YAML text."""
 
     def run(self, *args: Any, **kwargs: Any) -> str:
-        """Allocate a task row and return the scripted result."""
-        prompt_template = kwargs.get("prompt_template", "")
-        printer = kwargs.get("printer")
-        task_id, self._chat_id = _add_task(prompt_template, chat_id=self._chat_id or "")
-        with self._task_id_lock:
-            self._last_task_id = task_id
-        if printer is not None:
-            printer._thread_local.task_id = str(task_id)
-            printer._thread_local.task_id = ""
-        if "[unparsable]" in prompt_template:
-            return "not yaml at all: [unbalanced"
-        return finish(
-            "[fail]" not in prompt_template,
-            summary_in_html=f"<p>partial or done: {prompt_template}</p>",
+        """Allocate the run's row and return a result no YAML parser accepts."""
+        allocate_row(self, kwargs.get("prompt_template", ""))
+        return "not yaml at all: [unbalanced"
+
+
+class TestTaskDoneVerdict(_GatedRunHarness):
+    """``task_done`` says whether the agent's ``finish`` succeeded."""
+
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        self.started.wait(30)
+        success = _FAIL not in request_text(request)
+        return tool_call_response(
+            "finish",
+            {"success": str(success).lower(), "summary_in_html": "<p>tdv</p>"},
         )
 
+    def _task_done(self, tab_id: str, prompt: str, **extra: Any) -> dict[str, Any]:
+        """Run *prompt* on *tab_id*; return its one ``task_done`` event."""
+        self._finish(self._start(tab_id, f"chat-{tab_id}", prompt, **extra))
+        done = self.printer.events_of_type("task_done")
+        self.assertEqual(len(done), 1, [e.get("type") for e in self.printer.captured])
+        return done[0]
 
-def _task_done_event(
-    tmp_path: Path, tab_id: str, prompt: str, parent_task_id: str = "",
-) -> dict[str, Any]:
-    models = get_available_models()
-    if not models:
-        pytest.skip("no models configured in this environment")
-    printer = _CapturePrinter()
-    server = AgentServer(printer=printer)
-    agent = _ScriptedAgent("Sorcar")
-    state = AgentState(f"pre-{tab_id}", agent=agent, tab_id=tab_id, server_owned=True)
-    agent_state.register(state)
-    try:
-        server._run_task({
-            "tabId": tab_id,
-            "prompt": prompt,
-            "workDir": str(tmp_path),
-            "model": models[0],
-            "_state_key": state.task_id,
-            "parentTaskId": parent_task_id,
-        })
-    finally:
-        with agent_state.STATE_LOCK:
-            stale = [st.task_id for st in agent_state.snapshot() if st.tab_id == tab_id]
-        for task_id in stale:
-            agent_state.unregister(task_id)
-    done = [e for e in printer.events if e.get("type") == "task_done"]
-    assert len(done) == 1, [e.get("type") for e in printer.events]
-    return done[0]
+    def test_failed_finish_marks_task_done_unsuccessful(self) -> None:
+        ev = self._task_done("tdv-fail-tab", f"tdv {_FAIL}")
+        self.assertIs(ev["success"], False)
+        self.assertEqual(ev["tabId"], "tdv-fail-tab")
 
+    def test_successful_finish_marks_task_done_successful(self) -> None:
+        ev = self._task_done("tdv-ok-tab", "tdv all good")
+        self.assertIs(ev["success"], True)
+        self.assertIs(ev["subagent"], False)
 
-def test_failed_finish_marks_task_done_unsuccessful(tmp_path: Path) -> None:
-    ev = _task_done_event(tmp_path, "tdv-fail-tab", "tdv gave up [fail]")
-    assert ev["success"] is False
-    assert ev["tabId"] == "tdv-fail-tab"
+    def test_dispatched_subagent_task_done_is_marked(self) -> None:
+        """A ``run_agent`` child's end says so: its synthetic ``api-…`` tab
+        reaches every remote page, which must not play the "received" sound."""
+        parent_id, _ = _add_task("tdv parent", chat_id="")
+        ev = self._task_done("api-tdv-child", "tdv child", parentTaskId=str(parent_id))
+        self.assertIs(ev["subagent"], True)
 
-
-def test_successful_finish_marks_task_done_successful(tmp_path: Path) -> None:
-    ev = _task_done_event(tmp_path, "tdv-ok-tab", "tdv all good")
-    assert ev["success"] is True
-    assert ev["subagent"] is False
-
-
-def test_dispatched_subagent_task_done_is_marked(tmp_path: Path) -> None:
-    """A ``run_agent`` child's end says so: its synthetic ``api-…`` tab
-    reaches every remote page, which must not play the "received" sound."""
-    parent_id, _ = _add_task("tdv parent", chat_id="")
-    ev = _task_done_event(tmp_path, "api-tdv-child", "tdv child", str(parent_id))
-    assert ev["subagent"] is True
-
-
-def test_unparsable_result_carries_no_verdict(tmp_path: Path) -> None:
-    ev = _task_done_event(tmp_path, "tdv-raw-tab", "tdv raw [unparsable]")
-    assert "success" not in ev
+    def test_unparsable_result_carries_no_verdict_and_no_suggestion(self) -> None:
+        tab_id = "tdv-raw-tab"
+        state = AgentState(
+            f"pre-{tab_id}",
+            agent=_RawResultAgent("Sorcar"),
+            tab_id=tab_id,
+            server_owned=True,
+        )
+        agent_state.register(state)
+        try:
+            self.server._run_task(
+                {
+                    "tabId": tab_id,
+                    "prompt": "tdv raw",
+                    "workDir": str(self.home.repo),
+                    "model": STANDIN_MODEL,
+                    "modelConfig": self.standin.model_config,
+                    "_state_key": state.task_id,
+                }
+            )
+        finally:
+            clear_tab_states(tab_id)
+        (ev,) = self.printer.events_of_type("task_done")
+        self.assertNotIn("success", ev)
+        self.assertEqual(self.printer.events_of_type("followup_suggestion"), [])

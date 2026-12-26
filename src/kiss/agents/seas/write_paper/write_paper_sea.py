@@ -42,20 +42,24 @@ the SEA contract in :mod:`kiss.agents.seas.base.base_sea`.
 
 from __future__ import annotations
 
+import errno
 import glob
-import hashlib
+import math
 import os
 import re
 import shutil
-from bisect import bisect_right
-from contextlib import AbstractContextManager
+import stat
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
-from kiss.core.config import machine_home
-from kiss.core.file_lock import exclusive_file_lock
+from kiss.core.file_lock import exclusive_file_lock, lock_exclusive
 from kiss.core.processes import run_capped
+from kiss.core.utils import read_bytes_if_file, read_waiting_for_writer
 
 SYSTEM_PROMPT = """\
 # Paper-writing agent
@@ -336,10 +340,11 @@ when the task caps the reviewer's share, sum the costs the reviewers' results re
 - Pass absolute paths inside the current worktree (`pwd` first) to `build_paper`,
   `check_paper` and every script; never `cd ../..` out of it. A relative path resolves
   against the daemon's working directory and can hit another checkout.
-- Fit a page limit in at most two rounds: build, measure the overflow once
+- Fit a page limit in at most two build/measure cycles: build, measure the overflow once
   (`pdftotext -f <last main page> -l <last main page + 1> ... | wc -l`), cut about 1.3
-  times that in one edit (whole paragraphs to the appendix before trimming sentences),
-  rebuild, re-measure.
+  times that in one `Edit` batch (whole paragraphs or a subsection to the appendix before
+  trimming sentences), rebuild, re-measure; never a trim-build-measure loop (cf5db742 ran
+  `build_paper` 16 times and the page probe 5 times, [522]-[567]).
 - When revising a paper that already ends on its last allowed page (zero slack, per
   `<scratch dir>/PROGRESS.md` or memory), pair each added sentence, citation or caption with a cut
   of at least the same length in the same section and edit pass, before the first
@@ -376,13 +381,7 @@ when the task caps the reviewer's share, sum the costs the reviewers' results re
   `uv run <cmd>` (it times out after 600 s).
 - Your progress file is `<scratch dir>/PROGRESS.md`, the file you
   created; never `Edit` one in the worktree (it does not exist: two refused Edits
-  in one round, cf5db742 [711], [1123]).
-- To fit a page limit, measure the overflow once after a build (`pdftotext -f N -l N+1`
-  line counts past the limit), cut about 1.2x that amount in one `Edit` batch (whole
-  paragraphs, a subsection moved to an appendix), then rebuild: at most two
-  build/measure cycles per round, never a trim-build-measure loop (cf5db742 ran
-  `build_paper` 16 times and the page probe 5 times, [522]-[567]; 6ff2fd766 three
-  cycles, [561]-[631])."""
+  in one round, cf5db742 [711], [1123])."""
 """The template's rules, appended to the default system prompt."""
 
 # LaTeX environments whose bodies are not prose: verbatim prompts, listings, table
@@ -390,7 +389,9 @@ when the task caps the reviewer's share, sum the costs the reviewers' results re
 _NON_PROSE_ENVIRONMENTS = (
     "lstlisting",
     "verbatim",
+    "verbatim*",
     "Verbatim",
+    "Verbatim*",
     "minted",
     "prompt",
     "promptbox",
@@ -526,8 +527,10 @@ _BIB_SUSPECTS = (
 )
 """Signatures of fabricated references (GPTZero's NeurIPS 2025 and ICLR 2026 scans)."""
 
-_NUMBER_OR_MACRO = r"(?:\d[\d,]*|\\[A-Za-z]+(?:\{\})?)"
-"""A number written out or as the macro the rules require (``4,449`` or ``\\LocFive{}``)."""
+_NUMBER_OR_MACRO = r"(?:(?<!\d,)\d[\d,]*|\\[A-Za-z]+(?:\{\})?)"
+"""A number written out or as the macro the rules require (``4,449`` or ``\\LocFive{}``).
+It starts where the number does, not after one of its commas: ``1,1,...,1`` is read once,
+not once per comma."""
 
 _ENGINEERING_TRIVIA = (
     rf"(?<![\w\\]){_NUMBER_OR_MACRO}\s+(?:(?:significant|source|non-blank)\s+lines"
@@ -579,6 +582,46 @@ _SENTENCE_END = r"(?<=[.!?])(?<!\bet al\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\bcf\.)\
 _MAX_ITEMS = 25
 """Hits listed per gate before the report says ``... N more``."""
 
+_NON_PROSE_TOKEN = re.compile(
+    r"\\(begin|end)\{(" + "|".join(re.escape(n) for n in _NON_PROSE_ENVIRONMENTS) + r")\}"
+)
+"""The opening or the closing of a non-prose environment, with its name."""
+
+_END_DOCUMENT = re.compile(r"\\end\{document\}")
+
+_VERB = re.compile(
+    r"\\verb(?:\*(?P<star>\S)[^\n]*?(?P=star)|(?P<plain>[^\sA-Za-z*])[^\n]*?(?P=plain))"
+)
+"""An inline ``\\verb|...|``: its text, up to the delimiter repeated on its line, is
+literal, a ``%`` too.  After ``\\verb*`` any character but a space delimits it
+(``\\verb*X...X``); after ``\\verb`` a letter would make another command's name."""
+
+_COMMENT_OR_LITERAL = re.compile(rf"{_VERB.pattern}|\\.|%[^\n]*")
+"""What :func:`_uncommented` reads from left to right: an inline verbatim and an escaped
+character (``\\%``, ``\\\\``) are kept, a ``%`` comment goes."""
+
+_ABSTRACT = re.compile(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", flags=re.DOTALL)
+
+_WHOLE_NUMBER = re.compile(r"(?<![\w.])(?<!\d,)\d++(?:[.,]\d++)*+%?+(?![\w]|[.,]\d)")
+"""A number as a whole token: ``10,000`` and ``10.5`` are one number each, and the period
+that ends a sentence (``10.``) is no part of it.  A number glued to a unit (``10,000ms``,
+``2.5x``) is no number token, nor is any part of it.  A match starts only where a number
+does and never gives back what it took, so ``1,1,...,1s`` is read once, not once per
+comma."""
+
+_CITE_COMMAND = re.compile(
+    r"\\((?:[Tt]ext|[Pp]aren|[Aa]uto|[Ff]oot(?:full)?|[Ss]mart|[Ss]uper|full)?[Cc]ite[A-Za-z]*)\*?"
+)
+"""A citation command: natbib's ``\\cite``, ``\\citet``, ``\\citep`` and biblatex's
+``\\textcite``, ``\\parencite``, ``\\autocite``, ``\\fullcite``, ``\\footfullcite``, the
+multicite ``\\cites``, ``\\parencites`` and kin."""
+
+_GROUPING = re.compile(r"\\.|[{}\[\]()]", flags=re.DOTALL)
+"""The characters that open or close a group, and the escaped characters that do not."""
+
+_NOT_SPACE = re.compile(r"\S")
+"""What ends the spaces (and the line break) TeX skips between the arguments of a command."""
+
 
 class WritePaperSea(BaseSea):
     """The ``/write_paper`` SEA."""
@@ -613,9 +656,80 @@ class WritePaperSea(BaseSea):
         }
 
 
-def _blank(match: re.Match[str]) -> str:
-    """Replace a match by newlines only, so later line numbers still point into the source."""
-    return "\n" * match.group(0).count("\n")
+def _read_text(path: Path) -> str | None:
+    """Return the text of the regular file *path*, ``None`` when there is none to read.
+
+    The read never waits on a pipe or a device put at the path, a byte that is not
+    UTF-8 is replaced (the line numbers stay right), and line ends read as ``\\n``.
+    """
+    try:
+        data = read_bytes_if_file(path)
+    except OSError:
+        return None
+    return None if data is None else _decoded(data)
+
+
+def _decoded(data: bytes) -> str:
+    """Return *data* as text: a byte that is not UTF-8 is replaced, line ends read as ``\\n``."""
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+class _Descriptor:
+    """One open descriptor, closed by :meth:`close` or, at the latest, with this object.
+
+    The descriptor is opened and stored by one C call, so a Stop raised as ``os.open``
+    returns finds it here; one raised before :meth:`close` ran leaves it to the
+    garbage collection of this object, which closes it.
+    """
+
+    def __init__(self, path: Path, flags: int) -> None:
+        self.fds: list[int] = []
+        self.fds.extend(map(os.open, (path,), (flags,)))
+
+    def close(self) -> None:
+        """Close the descriptor, once."""
+        while self.fds:
+            os.close(self.fds.pop())
+
+    __del__ = close
+
+
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+"""How a bibliography is opened: a named pipe nobody writes to opens at once."""
+
+
+def _known_as(info: os.stat_result, path: Path) -> tuple[int, int] | str:
+    """Return what tells the file of *info* apart: its device and inode, else its *path*.
+
+    A file system without inode numbers (0 for every file) knows a file by its path.
+    """
+    return (info.st_dev, info.st_ino) if info.st_ino else str(path)
+
+
+def _read_new_file(path: Path, seen: set[tuple[int, int] | str]) -> bytes | None:
+    """Return the bytes of the regular file *path*, ``None`` when it is one of *seen*.
+
+    The file is known (:func:`_known_as`) by the descriptor it is read from, and is
+    added to *seen* once it has been read.
+
+    Raises:
+        OSError: *path* cannot be opened or read, or (``EINVAL``) names a pipe, a
+            device or a socket, which is not read.
+    """
+    descriptor = _Descriptor(path, _READ_FLAGS)
+    try:
+        info = os.fstat(descriptor.fds[0])
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        identity = _known_as(info, path)
+        if identity in seen:
+            return None
+        with open(descriptor.fds[0], "rb", closefd=False) as file:
+            data = file.read()
+        seen.add(identity)
+        return data
+    finally:
+        descriptor.close()
 
 
 def _uncommented(source: str) -> str:
@@ -623,18 +737,142 @@ def _uncommented(source: str) -> str:
 
     A ``%`` after an odd number of backslashes is an escaped percent sign and is kept;
     after an even number (``\\\\%``: a line break, then a comment) it starts a comment.
+    One inside an inline ``\\verb`` is text too.
     """
-    return re.sub(r"(?<!\\)((?:\\\\)*)%.*", r"\1", source)
+    return _COMMENT_OR_LITERAL.sub(_kept, source)
 
 
-def _prose(source: str) -> str:
-    """Return *source* with the preamble, comments and non-prose environments blanked."""
+def _kept(token: re.Match[str]) -> str:
+    """Return what :func:`_uncommented` keeps of *token*: nothing of a comment, all else."""
+    return "" if token[0].startswith("%") else token[0]
+
+
+def _non_prose_spans(text: str, pos: int) -> list[tuple[int, int]]:
+    """Return the ``(start, end)`` of every non-prose environment of *text* from *pos* on.
+
+    An opening is closed by the first closing of its name after it; an opening never
+    closed is no environment, and the openings after it are looked at as usual.  The
+    tokens are found once, so a paper with thousands of unclosed openings is read in
+    time proportional to its length.
+    """
+    tokens = list(_NON_PROSE_TOKEN.finditer(text, pos))
+    closings: dict[str, list[tuple[int, int]]] = {}
+    for token in tokens:
+        if token[1] == "end":
+            closings.setdefault(token[2], []).append(token.span())
+    spans: list[tuple[int, int]] = []
+    for token in tokens:
+        if token[1] == "end" or (spans and token.start() < spans[-1][1]):
+            continue
+        found = closings.get(token[2], [])
+        i = bisect_left(found, (token.end(), 0))
+        if i < len(found):
+            spans.append((token.start(), found[i][1]))
+    return spans
+
+
+def _live_and_prose(source: str) -> tuple[str, str]:
+    """Return the live text of *source* and its prose; both keep the line numbers of *source*.
+
+    The live text is *source* without ``%`` comments, up to the ``\\end{document}`` that
+    ends it: TeX reads nothing after it, and one inside a verbatim or another non-prose
+    environment ends nothing.  The prose is the live text with the preamble and the
+    bodies of the non-prose environments blanked.
+    """
     text = _uncommented(source)
-    begin = text.find(r"\begin{document}")
-    if begin >= 0:
-        text = "\n" * text[:begin].count("\n") + text[begin:]
-    names = "|".join(re.escape(n) for n in _NON_PROSE_ENVIRONMENTS)
-    return re.sub(rf"\\begin\{{({names})\}}.*?\\end\{{\1\}}", _blank, text, flags=re.DOTALL)
+    begin = max(text.find(r"\begin{document}"), 0)
+    spans = _non_prose_spans(text, begin)
+    verbs = [m.span() for m in _VERB.finditer(text, begin)]
+    end = len(text)
+    for m in _END_DOCUMENT.finditer(text, begin):
+        if not (_inside(spans, m.start()) or _inside(verbs, m.start())):
+            end = m.end()
+            break
+    pieces, done = ["\n" * text.count("\n", 0, begin)], begin
+    for start, stop in spans:
+        if start >= end:
+            break
+        pieces += [text[done:start], "\n" * text.count("\n", start, stop)]
+        done = stop
+    pieces.append(text[done:end])
+    return text[:end], "".join(pieces)
+
+
+def _inside(spans: list[tuple[int, int]], pos: int) -> bool:
+    """Return whether *pos* lies in one of *spans*, sorted ``(start, end)`` pairs that do
+    not overlap."""
+    i = bisect_right(spans, (pos, math.inf))
+    return bool(i) and pos < spans[i - 1][1]
+
+
+def _group_ends(text: str) -> dict[int, int]:
+    """Map the offset of each ``{``, ``[`` and ``(`` of *text* to the offset after its closing.
+
+    A ``}`` closes the last open ``{``; a ``]`` (a ``)``) closes every ``[`` (``(``) opened
+    since the last ``{`` still open, as TeX ends an optional argument at the first ``]``
+    outside braces: ``[see {chapter [1]}]`` is one note.  A group never closed is not in
+    the map, and an escaped character (``\\{``) groups nothing.  One pass over *text*.
+    """
+    ends: dict[int, int] = {}
+    braces: list[int] = []
+    open_notes: list[dict[str, list[int]]] = [{"[": [], "(": []}]
+    for token in _GROUPING.finditer(text):
+        char, at = token[0], token.start()
+        if char == "{":
+            braces.append(at)
+            open_notes.append({"[": [], "(": []})
+        elif char == "}" and braces:
+            ends[braces.pop()] = at + 1
+            open_notes.pop()
+        elif char in "[(":
+            open_notes[-1][char].append(at)
+        elif char in "])":
+            closed = open_notes[-1]["[" if char == "]" else "("]
+            ends.update(dict.fromkeys(closed, at + 1))
+            closed.clear()
+    return ends
+
+
+def _citations(text: str) -> list[tuple[int, int, list[str]]]:
+    """Return ``(start, end, keys)`` of every citation command of *text* with its arguments.
+
+    A multicite command (its name ends in ``s``: ``\\cites``, ``\\textcites``) takes its
+    ``(pre)(post)`` notes, then one ``[pre][post]{keys}`` group per source; any other
+    takes one.  TeX skips the spaces and the line break between the arguments, and a note
+    may hold braces with a ``]`` or a ``)`` in them.  A citation in the note of another
+    is listed too, inside the span of the outer one.
+    """
+    ends = _group_ends(text)
+    found = []
+    for command in _CITE_COMMAND.finditer(text):
+        many = command[1].endswith("s")
+        end = command.end()
+        while many and _opens(text, ends, at := _after_spaces(text, end), "("):
+            end = ends[at]
+        keys: list[str] = []
+        while True:
+            at = _after_spaces(text, end)
+            while _opens(text, ends, at, "["):
+                at = _after_spaces(text, ends[at])
+            if not _opens(text, ends, at, "{"):
+                break
+            keys += [key.strip() for key in text[at + 1 : ends[at] - 1].split(",") if key.strip()]
+            end = ends[at]
+            if not many:
+                break
+        found.append((command.start(), end, keys))
+    return found
+
+
+def _after_spaces(text: str, at: int) -> int:
+    """Return the offset of the first character of *text* from *at* on that is no space."""
+    found = _NOT_SPACE.search(text, at)
+    return found.start() if found else len(text)
+
+
+def _opens(text: str, ends: dict[int, int], at: int, char: str) -> bool:
+    """Return whether a group that *char* opens, and that closes, starts at offset *at*."""
+    return text.startswith(char, at) and at in ends
 
 
 def _hits(text: str, pattern: str) -> list[str]:
@@ -644,12 +882,15 @@ def _hits(text: str, pattern: str) -> list[str]:
     so a paragraph written as one long source line still shows where the hit is.
     """
     hits = []
+    line, counted = 1, 0
     for m in re.finditer(pattern, text, flags=re.IGNORECASE):
-        line = text.count("\n", 0, m.start()) + 1
-        start = max(text.rfind("\n", 0, m.start()) + 1, m.start() - 50)
-        end = text.find("\n", m.end())
-        end = min(end if end >= 0 else len(text), m.end() + 50)
-        hits.append(f"L{line}: ...{text[start:end].strip()}...")
+        # The matches come in text order, so the lines are counted on from the last match,
+        # and the context is looked for within its 50 characters only.
+        line, counted = line + text.count("\n", counted, m.start()), m.start()
+        low, high = max(m.start() - 50, 0), m.end() + 50
+        start = max(text.rfind("\n", low, m.start()) + 1, low)
+        end = text.find("\n", m.end(), high)
+        hits.append(f"L{line}: ...{text[start : end if end >= 0 else high].strip()}...")
     return hits
 
 
@@ -701,8 +942,13 @@ def _duplicated_sentences(prose: str) -> list[str]:
 
 
 def _abstract(prose: str) -> re.Match[str] | None:
-    """Return the match of the abstract environment in *prose*, or ``None``."""
-    return re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", prose, flags=re.DOTALL)
+    """Return the match of the abstract environment in *prose*, or ``None``.
+
+    It runs from the first opening to the first closing after it: when that opening is
+    never closed, no later one is either.
+    """
+    begin = prose.find(r"\begin{abstract}")
+    return _ABSTRACT.match(prose, begin) if begin >= 0 else None
 
 
 def _abstract_words(abstract: str) -> int:
@@ -713,8 +959,14 @@ def _abstract_words(abstract: str) -> int:
     but keep their text, as the reader sees it.  What is left without a
     letter or digit (the period after a dropped ``\\cite{key}``) is not a word.
     """
-    keyed = r"\\(?:cite[A-Za-z]*|[a-zA-Z]*ref|label)\*?(?:\[[^\]]*\])*\{[^}]*\}"
-    text = re.sub(keyed, " ", abstract)
+    pieces, done = [], 0
+    for start, end, _ in _citations(abstract):
+        if start < done:
+            continue  # a citation in the note of one already dropped
+        pieces += [abstract[done:start], " "]
+        done = end
+    text = "".join(pieces) + abstract[done:]
+    text = re.sub(r"\\(?:[a-zA-Z]*ref|label)\*?(?:\[[^\]]*\])*\{[^}]*\}", " ", text)
     text = re.sub(r"\\[A-Za-z]+\*?", " ", text)
     words = re.sub(r"[{}\[\]~]", " ", text).split()
     return sum(any(c.isalnum() for c in word) for word in words)
@@ -749,11 +1001,13 @@ def _is_hedged(title: str) -> bool:
 
 def _hedged_headings(prose: str) -> list[str]:
     """Return ``L<line>: <title>`` for every heading that :func:`_is_hedged` flags."""
-    return [
-        f"L{prose.count(chr(10), 0, m.start()) + 1}: {m.group(1).strip()}"
-        for m in _HEADING.finditer(prose)
-        if _is_hedged(m.group(1))
-    ]
+    found = []
+    line, counted = 1, 0
+    for m in _HEADING.finditer(prose):
+        if _is_hedged(m.group(1)):
+            line, counted = line + prose.count("\n", counted, m.start()), m.start()
+            found.append(f"L{line}: {m.group(1).strip()}")
+    return found
 
 
 def _concessions(text: str) -> list[str]:
@@ -782,21 +1036,20 @@ def _concessions(text: str) -> list[str]:
     return list(found.values())
 
 
-def _abstract_orphans(source: str, prose: str, abstract: re.Match[str]) -> list[str]:
+def _abstract_orphans(live: str, prose: str, abstract: re.Match[str]) -> list[str]:
     """Return the numbers and number macros of the abstract that the body never uses again.
 
-    A macro counts when the preamble defines it with ``\\newcommand`` (the
-    template's rule: every reported number is a macro defined once).  A
-    number is reused only as a whole token (``10`` is not reused by ``100``
-    or ``10.5``, but it is by the ``10.`` that ends a sentence).
+    A macro counts when the *live* source (no comments, nothing after the end of the
+    document) defines it with ``\\newcommand`` (the template's rule: every reported
+    number is a macro defined once).  A number is reused only as a whole token
+    (``10`` is not reused by ``100``, ``10.5``, ``10,000`` or ``10,000ms``, but it is by
+    the ``10.`` that ends a sentence).
     """
     body = prose[: abstract.start()] + prose[abstract.end() :]
-    defined = set(re.findall(r"\\(?:re)?newcommand\*?\s*\{?(\\[A-Za-z]+)", source))
-    numbers = set(re.findall(r"(?<![\w.])\d+(?:[.,]\d+)*%?(?!\w)", abstract.group(1)))
+    defined = set(re.findall(r"\\(?:re)?newcommand\*?\s*\{?(\\[A-Za-z]+)", live))
+    numbers = set(_WHOLE_NUMBER.findall(abstract.group(1))) - set(_WHOLE_NUMBER.findall(body))
     macros = set(re.findall(r"\\[A-Za-z]+", abstract.group(1))) & defined
-    orphans = [n for n in numbers if not re.search(rf"(?<![\w.]){re.escape(n)}(?!\w|\.\d)", body)]
-    orphans += [m for m in macros if not re.search(rf"{re.escape(m)}(?![A-Za-z])", body)]
-    return sorted(orphans)
+    return sorted(numbers | (macros - set(re.findall(r"\\[A-Za-z]+", body))))
 
 
 def _keys(source: str, pattern: str) -> set[str]:
@@ -823,17 +1076,29 @@ def _bib_entries(
     keys: set[str] = set()
     read: list[str] = []
     suspects: list[str] = []
+    seen: set[tuple[int, int] | str] = set()
     for name in names:
         path = Path(name).expanduser()
         if not path.is_absolute():
             path = tex_path.parent / path
         if path.suffix != ".bib":
             path = path.with_name(path.name + ".bib")
-        if path.is_file() and not any(path.samefile(seen) for seen in read):
-            text = path.read_text(encoding="utf-8")
-            keys |= set(re.findall(r"@\w+\s*\{\s*([^,\s]+)\s*,", text))
-            read.append(str(path))
-            suspects += [f"{path.name} {hit}" for hit in _hits(text, _BIB_SUSPECTS)]
+        # The identities kept are those of the files read, each taken from the descriptor
+        # its bytes came from: a name moved to another file between a look and the read
+        # marks only the file read.  A look first (a stat opens nothing) skips a repeat
+        # without opening it; a file read before and gone since makes no other a repeat.
+        try:
+            if _known_as(path.stat(), path) in seen:
+                continue
+            data = read_waiting_for_writer(path, partial(_read_new_file, seen=seen))
+        except OSError:
+            continue
+        if data is None:
+            continue
+        text = _decoded(data)
+        keys |= set(re.findall(r"@\w+\s*\{\s*([^,\s]+)\s*,", text))
+        read.append(str(path))
+        suspects += [f"{path.name} {hit}" for hit in _hits(text, _BIB_SUSPECTS)]
     return keys, read, suspects
 
 
@@ -860,10 +1125,10 @@ def check_paper(tex_path: str, bib_path: str = "") -> str:
         with fabricated-reference signatures; then the number of failed gates.
     """
     path = Path(tex_path).expanduser()
-    if not path.is_file():
+    source = _read_text(path)
+    if source is None:
         return f"no such file: {path}"
-    source = path.read_text(encoding="utf-8")
-    prose = _prose(source)
+    live, prose = _live_and_prose(source)
     lines = [f"gates for {path} (prose only)"]
     for name, pattern, limit, note in _GATES:
         lines += _section(name, _hits(prose, pattern), limit, note)
@@ -877,7 +1142,7 @@ def check_paper(tex_path: str, bib_path: str = "") -> str:
         lines.append(f"abstract words: {words} (150 to 250) {verdict}")
         lines += _section(
             "abstract numbers or macros unused elsewhere in the body",
-            _abstract_orphans(source, prose, abstract),
+            _abstract_orphans(live, prose, abstract),
             0,
         )
         lines += _section(
@@ -917,13 +1182,12 @@ def check_paper(tex_path: str, bib_path: str = "") -> str:
         if any(ord(c) > 127 for c in line)
     ]
     lines += _section("non-ASCII lines", non_ascii, -1, "none unless intended")
-    # Keys are read from the comment-free source (tables and listings included);
+    # Keys are read from the live source (tables and listings included);
     # ``label={...}`` covers the listings package's caption labels.
-    live = _uncommented(source)
     refs = _keys(live, r"\\(?:auto|eq|page|c|C)?ref\{([^}]*)\}")
     labels = _keys(live, r"\\label\{([^}]*)\}") | _keys(live, r"\blabel=\{?([^\s,\]}]+)")
     lines += _section("\\ref without \\label", sorted(refs - labels), 0)
-    cites = _keys(live, r"\\cite[A-Za-z]*\*?(?:\[[^\]]*\])*\{([^}]*)\}")
+    cites = {key for _, _, keys in _citations(live) for key in keys}
     entries, read, suspects = _bib_entries(path, live, bib_path)
     failed = _failed_gates(lines[1:])
     if read:
@@ -1005,8 +1269,7 @@ def _status(program: str, code: int) -> str:
 
 def _bibliography_pass(cwd: Path, stem: str, source: str, tex_bin: str) -> list[str]:
     """Run bibtex (or biber for a biblatex paper) when the first pass asked for a bibliography."""
-    aux = cwd / f"{stem}.aux"
-    if aux.is_file() and r"\bibdata" in aux.read_text(encoding="utf-8", errors="replace"):
+    if r"\bibdata" in (_read_text(cwd / f"{stem}.aux") or ""):
         program, marks = "bibtex", ("Warning--", "error")
     elif (cwd / f"{stem}.bcf").is_file() and "biblatex" in _uncommented(source):
         program, marks = "biber", ("WARN", "ERROR")
@@ -1023,11 +1286,13 @@ def _summarize_log(
     """Return errors, undefined references and citations, overfull boxes over 10 pt, pages.
 
     The pages are those of the PDF the run said it wrote: ``"?"`` when it wrote none (no
-    pages, a fatal error) or wrote another kind of file (a DVI under ``\\pdfoutput=0``).
-    With *pdf* given they are ``"?"`` as well unless that file has the size the run said
-    it wrote: an earlier build's PDF is not the one of a record that names another file
-    or that the document itself printed.
+    pages, a fatal error), wrote another kind of file (a DVI under ``\\pdfoutput=0``) or
+    the record is malformed (an empty name).  With *pdf* given they are ``"?"`` as well
+    unless the record names that path (relative to its folder, where TeX ran) and the
+    file has the size the run said it wrote: an earlier build's PDF is not the one of a
+    record that names another file or that the document itself printed.
     """
+    log = log.replace("\r\n", "\n").replace("\r", "\n")
     errors = [
         line.strip()
         for line in log.splitlines()
@@ -1051,20 +1316,27 @@ def _summarize_log(
         if float(m.group(1)) > 10.0:
             overfull.append(f"{m.group(1)}pt at lines {where.group(1) if where else '?'}")
     # TeX names the file it wrote last of all, so the record is the last of its kind; it
-    # is read from there alone, with the line breaks of a long file name removed, and to
-    # its end: a file name may itself hold ``.pdf (2 pages)``.
+    # is read from there alone, with the line breaks of a long file name removed.  A name
+    # with a space is quoted and may itself hold ``.pdf (2 pages)``: it ends at its quote.
     start = log.rfind("Output written on ")
     record = log[start : start + 512].replace("\n", "") if start >= 0 else ""
-    written = re.match(r'Output written on .*?\.pdf"? \((\d+) pages?, (\d+) bytes\)\.', record)
-    try:
-        ours = pdf is None or (written and pdf.stat().st_size == int(written.group(2)))
-    except OSError:
-        ours = False
-    return errors, undefined, overfull, written.group(1) if written and ours else "?"
+    written = re.match(
+        r'Output written on (?:"([^"]+)"|([^\s"]\S*)) \((\d+) pages?, (\d+) bytes\)\.', record
+    )
+    name = (written[1] or written[2]) if written else ""
+    ours = name.endswith(".pdf")
+    if written and ours and pdf is not None:
+        try:
+            ours = os.path.normpath(pdf.parent / name) == os.path.normpath(pdf) and (
+                pdf.stat().st_size == int(written[4])
+            )
+        except OSError:
+            ours = False
+    return errors, undefined, overfull, written[3] if written and ours else "?"
 
 
 _FLOAT_LABEL = re.compile(
-    r"\\newlabel\{((?:fig|tab|figure|table|alg|lst)[^}]*)\}\{\{([^{}]*)\}\{(\d+)\}"
+    r"\\newlabel\{((?:fig|tab|figure|table|alg|lst)[^}]*)\}\{\{([^{}]*)\}\{([^{}]+)\}"
 )
 """A ``\\newlabel{fig:x}{{1}{3}...}`` line of the ``.aux``: label, number, page."""
 
@@ -1075,20 +1347,17 @@ def float_pages(aux_path: Path) -> list[str]:
     Args:
         aux_path: The ``.aux`` file of the built paper.
     """
-    try:
-        aux = aux_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
     return [
         f"{label}: number {number} on page {page}"
-        for label, number, page in _FLOAT_LABEL.findall(aux)
+        for label, number, page in _FLOAT_LABEL.findall(_read_text(aux_path) or "")
     ]
 
 
 def last_page_fill(pdf_path: Path) -> str:
     """Return how full the last page is, as ``N%`` of the fullest page's text lines.
 
-    ``"?"`` when pdftotext is not installed, cannot be run or does not finish.
+    ``"?"`` when pdftotext is not installed, cannot be run, fails or does not finish, and
+    when no page has text; a last page without text after one with text is ``0%``.
 
     Args:
         pdf_path: The built PDF.
@@ -1102,33 +1371,82 @@ def last_page_fill(pdf_path: Path) -> str:
         )
     except OSError:
         return "?"
-    pages = [p for p in out.stdout.decode(errors="replace").split("\f") if p.strip()]
-    if not pages or out.timed_out or out.truncated:
+    if out.returncode or out.timed_out or out.truncated:
         return "?"
+    # pdftotext ends every page with a form feed: only the field after the last is no page.
+    pages = out.stdout.decode(errors="replace").removesuffix("\f").split("\f")
     counts = [sum(1 for line in page.splitlines() if line.strip()) for page in pages]
-    return f"{100 * counts[-1] // max(counts)}%"
+    return f"{100 * counts[-1] // max(counts)}%" if max(counts) else "?"
 
 
 _BUILD_LOCK_SECONDS = 600
 """Seconds a build waits for another build in the same directory before it gives up."""
 
 
-def _build_lock(directory: Path) -> AbstractContextManager[bool]:
-    """Return the lock that one build at a time holds on output *directory*.
+_FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+"""How :func:`_build_lock` opens the output folder it locks."""
+
+_FOLDER_LOCK_FILE = ".kiss-build.lock"
+"""The file in the output folder that :func:`_build_lock` locks where the folder cannot be."""
+
+
+@contextmanager
+def _build_lock(directory: Path) -> Iterator[bool]:
+    """Hold the lock that one build at a time holds on output *directory*.
 
     A build writes its files in place and its passes read each other's ``.aux``, ``.log``
-    and ``.pdf``: two tasks (or two kiss processes) building the same document at once
-    would mix them.  The lock file is kept under the KISS home, named after the
-    directory, so the document's own folder gets no extra file.
+    and ``.pdf``: two tasks, two kiss processes or two installations with different
+    KISS homes building the same document at once would mix them.  The lock is on the
+    folder itself, so every process on the machine sees the same one and the folder
+    gets no extra file.  Where folders cannot be locked, which holds for every process
+    on the machine alike (Windows opens no folder, NFS locks none opened read-only),
+    the lock is the file :data:`_FOLDER_LOCK_FILE` in the folder, whatever the KISS
+    home.  A folder this process cannot open (no read permission) is no such case:
+    another process may lock it, so the build fails instead of running unlocked.  The
+    descriptor of the folder is a :class:`_Descriptor`: a Stop that cuts its release
+    short leaves it to the object's collection, which closes it and so frees the folder.
+
+    Yields:
+        ``True`` while the lock is held.
 
     Raises:
         TimeoutError: On entry, when another build still held the lock after
             ``_BUILD_LOCK_SECONDS`` (:func:`_busy` is the report of that).
+        OSError: On entry, when the folder cannot be opened, or its lock file
+            created where folders cannot be locked.
     """
-    name = hashlib.sha256(os.fsencode(directory)).hexdigest()[:16]
-    return exclusive_file_lock(
-        machine_home() / "build-locks" / f"{name}.lock", timeout=_BUILD_LOCK_SECONDS
-    )
+    folder: _Descriptor | None = None
+    try:
+        if os.name != "nt":
+            folder = _Descriptor(directory, _FOLDER_FLAGS)
+            try:
+                locked = lock_exclusive(folder.fds[0], timeout=_BUILD_LOCK_SECONDS)
+            except TimeoutError:
+                raise
+            except OSError:  # the file system locks no folder
+                locked = False
+            if locked:
+                yield True
+                return
+        lock_file = directory / _FOLDER_LOCK_FILE
+        with exclusive_file_lock(lock_file, timeout=_BUILD_LOCK_SECONDS, parents=False) as held:
+            yield held
+    finally:
+        if folder is not None:
+            folder.close()
+
+
+_BUILD_PRODUCTS = (".aux", ".bcf", ".log", ".pdf", ".bbl", ".blg", ".dvi")
+"""Suffixes of the files a build removes or its programs write beside the source."""
+
+
+def _identity(path: Path) -> tuple[int, int, int, int] | None:
+    """Return the inode, size, modification and change times of *path*; ``None`` without one."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _busy(directory: Path) -> str:
@@ -1159,26 +1477,52 @@ def build_paper(tex_path: str, tex_bin: str = "") -> str:
     path = Path(tex_path).expanduser().resolve()
     if not path.is_file():
         return f"no such file: {path}"
+    cwd, stem = path.parent, path.stem
+    if path.suffix.lower() in _BUILD_PRODUCTS:
+        return (
+            f"not built: {path} has the name of a file the build removes or writes "
+            f"({stem}{path.suffix}); rename the source to {stem}.tex"
+        )
     pdflatex = _find_tex_binary("pdflatex", tex_bin)
     if not pdflatex or not Path(pdflatex).is_file():
         return "pdflatex not found: install TeX Live or pass tex_bin"
-    cwd, stem = path.parent, path.stem
     latex = [pdflatex, "-interaction=nonstopmode", "-file-line-error", path.name]
+    pdf = cwd / f"{stem}.pdf"
     try:
         with _build_lock(cwd):
+            # The source is looked at again once the lock is held: while the build waited
+            # it may have gone, or its name come to lead to another file (one the
+            # cleanup below would remove).  The .aux and .bcf an earlier build left go,
+            # so its labels and its bibliography are never reported as this one's; one
+            # that cannot go fails the build.  The PDF stays: a build that writes none
+            # reports it as not written.
+            if Path(tex_path).expanduser().resolve() != path:
+                return f"not built: {tex_path} no longer leads to {path}; build again"
+            source = _read_text(path)
+            if source is None:
+                return f"no such file: {path}"
+            for suffix in (".aux", ".bcf"):
+                try:
+                    (cwd / f"{stem}{suffix}").unlink(missing_ok=True)
+                except OSError as e:
+                    return f"not built: the {stem}{suffix} of an earlier build stays: {e}"
+            before = _identity(pdf)
             code, log = _run(latex, cwd)
             report = [_status("pdflatex 1", code)]
-            report += _bibliography_pass(cwd, stem, path.read_text(encoding="utf-8"), tex_bin)
+            report += _bibliography_pass(cwd, stem, source, tex_bin)
             for i in (2, 3):
                 if code == _KILLED:
                     break  # a pass that hung or flooded the terminal would do so again
+                before = _identity(pdf)
                 code, log = _run(latex, cwd)
                 report.append(_status(f"pdflatex {i}", code))
             # The PDF is this build's only when the last pass said it wrote one of that
-            # size: after a pass without pages, with a fatal error or to another file an
-            # earlier build's PDF is still there.
-            pdf = cwd / f"{stem}.pdf"
+            # name and size and the file changed during that pass: after a pass without
+            # pages, with a fatal error or to another file an earlier build's PDF is
+            # still there, and the record may be a line the document printed.
             errors, undefined, overfull, pages = _summarize_log(log, pdf)
+            if _identity(pdf) == before:
+                pages = "?"
             report += _section("errors", errors, 0)
             report += _section("undefined references or citations", undefined, 0)
             report += _section("overfull boxes over 10pt", overfull, 0)
@@ -1193,6 +1537,8 @@ def build_paper(tex_path: str, tex_bin: str = "") -> str:
             return "\n".join(report)
     except TimeoutError:
         return _busy(cwd)
+    except OSError as e:  # the lock file of a folder gone or not writable, a failed pass
+        return f"not built: {e}"
 
 
 DISPATCH_TIMEOUT_SECONDS = 21600

@@ -14,11 +14,13 @@
 const assert = require('assert');
 const {sleep} = require('./simplify2_harness');
 const {
+  AUTH_MODAL,
   newDom,
   loadPageScripts,
   readShimJs,
   installFakeWebSocket,
   waitForSocket,
+  unlock,
 } = require('./transport_page_helpers');
 
 // How many frames of each subpanel command one connection carries:
@@ -44,10 +46,9 @@ function panelCounts(socket) {
 }
 
 async function main() {
-  const win = newDom();
+  const win = newDom({placeholders: {AUTH_MODAL}});
   const sockets = [];
   installFakeWebSocket(win, sockets);
-  win.prompt = () => 'test-password';
   win.eval(readShimJs());
   loadPageScripts(win);
   await waitForSocket(sockets, 1);
@@ -58,6 +59,17 @@ async function main() {
   // one macrotask turn is the exact wait.
   first.onmessage({data: JSON.stringify({type: 'auth_required'})});
   await sleep(0);
+  const modal = win.document.getElementById('auth-modal');
+  assert.strictEqual(modal.style.display, 'flex', 'the password view opens');
+  await unlock(win.document, 'test-password');
+  const auths = first.sent
+    .map(s => JSON.parse(s))
+    .filter(m => m.type === 'auth');
+  assert.strictEqual(
+    auths[auths.length - 1].password,
+    'test-password',
+    'the typed password goes out as the auth frame',
+  );
   first.onmessage({data: JSON.stringify({type: 'auth_ok'})});
   await sleep(0);
   assert.deepStrictEqual(

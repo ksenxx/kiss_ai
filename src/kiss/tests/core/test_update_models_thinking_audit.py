@@ -29,8 +29,10 @@ from kiss.tests.core.models.openai_sse_harness import (
     ScriptedOpenAIServer,
 )
 
+_REPLY = "hello"
 
-def _v1_completion(model_id: str, text: str = "hello") -> dict:
+
+def _v1_completion(model_id: str) -> dict:
     """Build a minimal successful Chat Completions body echoing ``model_id``."""
     return {
         "id": "cmpl-wire",
@@ -40,7 +42,7 @@ def _v1_completion(model_id: str, text: str = "hello") -> dict:
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
+                "message": {"role": "assistant", "content": _REPLY},
                 "finish_reason": "stop",
             }
         ],
@@ -52,7 +54,7 @@ def _v1_completion(model_id: str, text: str = "hello") -> dict:
     }
 
 
-def _v2_response(model_id: str, text: str = "hello") -> dict:
+def _v2_response(model_id: str) -> dict:
     """Build a minimal successful non-streaming ``/v1/responses`` body."""
     return {
         "id": "resp_wire",
@@ -69,7 +71,7 @@ def _v2_response(model_id: str, text: str = "hello") -> dict:
                 "role": "assistant",
                 "status": "completed",
                 "content": [
-                    {"type": "output_text", "text": text, "annotations": []}
+                    {"type": "output_text", "text": _REPLY, "annotations": []}
                 ],
             }
         ],
@@ -101,21 +103,18 @@ def effort_wire(
     from kiss.core import config as config_module
     from kiss.core.models import model_info
 
-    server = ScriptedOpenAIServer(_responder)
-    providers = tuple(
-        dataclasses.replace(p, base_url=server.base_url)
-        if p.name == "openrouter"
-        else p
-        for p in model_info.OPENAI_COMPATIBLE_PROVIDERS
-    )
-    monkeypatch.setattr(model_info, "OPENAI_COMPATIBLE_PROVIDERS", providers)
-    monkeypatch.setattr(
-        config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "test-key", raising=False
-    )
-    try:
+    with ScriptedOpenAIServer(_responder) as server:
+        providers = tuple(
+            dataclasses.replace(p, base_url=server.base_url)
+            if p.name == "openrouter"
+            else p
+            for p in model_info.OPENAI_COMPATIBLE_PROVIDERS
+        )
+        monkeypatch.setattr(model_info, "OPENAI_COMPATIBLE_PROVIDERS", providers)
+        monkeypatch.setattr(
+            config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "test-key", raising=False
+        )
         yield server
-    finally:
-        server.stop()
 
 
 def _generate_and_capture(server: ScriptedOpenAIServer, alias: str) -> Request:
@@ -125,7 +124,7 @@ def _generate_and_capture(server: ScriptedOpenAIServer, alias: str) -> Request:
     m = create_model(alias)
     m.initialize("Say hello in one word.")
     text, _ = m.generate()
-    assert text.strip() == "hello"
+    assert text.strip() == _REPLY
     requests = server.requests
     assert len(requests) == 1, (
         f"Exactly one request expected for {alias}; got {len(requests)}"
@@ -145,31 +144,20 @@ def _wire_effort(request: Request) -> str:
     return str(request.body.get("reasoning_effort", ""))
 
 
-class TestWireShapePerVendorRoute:
-    """Each new family's alias must put its reasoning effort on the wire."""
-
-    def test_grok_4_5_high_via_openrouter(
-        self, effort_wire: ScriptedOpenAIServer
-    ) -> None:
-        """openrouter/x-ai/grok-4.5-high → model=x-ai/grok-4.5, effort=high."""
-        req = _generate_and_capture(effort_wire, "openrouter/x-ai/grok-4.5-high")
-        assert req.body["model"] == "x-ai/grok-4.5", "Wire id must be the base model"
-        assert _wire_effort(req) == "high"
-
-    def test_glm_5_2_max_via_openrouter(
-        self, effort_wire: ScriptedOpenAIServer
-    ) -> None:
-        """openrouter/z-ai/glm-5.2-max → model=z-ai/glm-5.2, effort=max."""
-        req = _generate_and_capture(effort_wire, "openrouter/z-ai/glm-5.2-max")
-        assert req.body["model"] == "z-ai/glm-5.2", "Wire id must be the base model"
-        assert _wire_effort(req) == "max"
-
-    def test_gpt_oss_20b_low_via_openrouter(
-        self, effort_wire: ScriptedOpenAIServer
-    ) -> None:
-        """openrouter/openai/gpt-oss-20b-low → model=openai/gpt-oss-20b, effort=low."""
-        req = _generate_and_capture(effort_wire, "openrouter/openai/gpt-oss-20b-low")
-        assert req.body["model"] == "openai/gpt-oss-20b", (
-            "Wire id must be the base model"
-        )
-        assert _wire_effort(req) == "low"
+@pytest.mark.parametrize(
+    ("alias", "api_model", "effort"),
+    [
+        pytest.param("openrouter/x-ai/grok-4.5-high", "x-ai/grok-4.5", "high", id="grok-4.5-high"),
+        pytest.param("openrouter/z-ai/glm-5.2-max", "z-ai/glm-5.2", "max", id="glm-5.2-max"),
+        pytest.param(
+            "openrouter/openai/gpt-oss-20b-low", "openai/gpt-oss-20b", "low", id="gpt-oss-20b-low"
+        ),
+    ],
+)
+def test_alias_puts_base_model_and_effort_on_the_wire(
+    effort_wire: ScriptedOpenAIServer, alias: str, api_model: str, effort: str
+) -> None:
+    """Each new family's alias sends its base model and its reasoning effort."""
+    req = _generate_and_capture(effort_wire, alias)
+    assert req.body["model"] == api_model, "Wire id must be the base model"
+    assert _wire_effort(req) == effort

@@ -28,36 +28,29 @@ REAL child processes.  No mocks, patches or doubles, no LLM calls.
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import shutil
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.persistence_helpers import close_db
+from kiss.agents.sorcar import db_files
+from kiss.tests.persistence_helpers import close_db, redirect_db, restore_db
 
 _PARENT_ID = "a" * 32
 _OTHER_ID = "b" * 32
 
 
-def _redirect(tmpdir: Path) -> tuple:
-    """Point the persistence module at a private KISS home."""
-    saved = (th._DB_PATH, th._KISS_DIR, th._owner_state)
-    kiss_dir = tmpdir / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    th._owner_state = None
-    return saved
-
-
-def _restore(saved: tuple) -> None:
-    """Undo :func:`_redirect`, closing the liveness marker minted in the private home."""
-    th._release_owner_marker()
-    close_db()
-    (th._DB_PATH, th._KISS_DIR, th._owner_state) = saved
+def _reap(proc: Any) -> None:
+    """Reap child *proc* within a bound, killing it when a failed test left it running."""
+    proc.join(timeout=10)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=10)
 
 
 def _event_seq_writer(kiss_dir: str, task_id: str, count: int) -> None:
@@ -83,15 +76,11 @@ class _PersistenceTestCase(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss_rr_e_db_"))
-        self.saved = _redirect(self.tmp)
-        close_db()
-
-    def tearDown(self) -> None:
-        _restore(self.saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(restore_db, redirect_db(self.tmp / ".kiss"))
 
     def _all_event_seqs(self, task_id: str) -> list[int]:
-        db = sqlite3.connect(th._DB_PATH)
+        db = db_files.connect(th._DB_PATH)
         try:
             rows = db.execute(
                 "SELECT seq FROM events WHERE task_id = ? ORDER BY seq",
@@ -134,17 +123,6 @@ class TestExtractParentTaskId(_PersistenceTestCase):
                 "parent_task_id": _OTHER_ID,
             })
 
-    def test_save_task_extra_rejects_both_keys(self) -> None:
-        task_id, _chat = th._add_task("t")
-        with self.assertRaises(ValueError):
-            th._save_task_extra(
-                {
-                    "subagent": {"parent_task_id": _PARENT_ID},
-                    "parent_task_id": _OTHER_ID,
-                },
-                task_id=task_id,
-            )
-
     def test_add_task_accepts_every_single_key_shape(self) -> None:
         nested, _ = th._add_task(
             "nested", extra={"subagent": {"parent_task_id": _PARENT_ID}},
@@ -168,14 +146,6 @@ class TestExtractParentTaskId(_PersistenceTestCase):
             {"subagent": {"parent_task_id": _PARENT_ID}}, task_id=b,
         )
         self.assertEqual(self._parent_column(b), _PARENT_ID)
-        # A malformed value never clobbers an existing parent link.
-        th._save_task_extra({"parent_task_id": "junk"}, task_id=b)
-        self.assertEqual(self._parent_column(b), _PARENT_ID)
-
-    def test_save_task_extra_still_rejects_is_favorite(self) -> None:
-        task_id, _chat = th._add_task("t")
-        with self.assertRaises(ValueError):
-            th._save_task_extra({"is_favorite": True}, task_id=task_id)
 
 
 class TestSessionDictShapes(_PersistenceTestCase):
@@ -237,11 +207,11 @@ class TestUniqueEventSeq(_PersistenceTestCase):
 
     def test_unique_index_exists_on_fresh_database(self) -> None:
         th._get_db()
-        db = sqlite3.connect(th._DB_PATH)
+        db = db_files.connect(th._DB_PATH)
         try:
             row = db.execute(
-                "SELECT sql FROM sqlite_master WHERE type='index' "
-                "AND name='idx_ev_task_seq'"
+                f"SELECT sql FROM {db_files.events_schema(db)}.sqlite_master "
+                "WHERE type='index' AND name='idx_ev_task_seq'"
             ).fetchone()
         finally:
             db.close()
@@ -262,6 +232,7 @@ class TestUniqueEventSeq(_PersistenceTestCase):
             args=(str(th._KISS_DIR), task_id, 3),
         )
         proc.start()
+        self.addCleanup(_reap, proc)  # runs before the home is restored and removed
         proc.join(timeout=60)
         self.assertEqual(proc.exitcode, 0)
         self.assertEqual(self._all_event_seqs(task_id), list(range(6)))
@@ -298,7 +269,7 @@ class TestUniqueEventSeq(_PersistenceTestCase):
         th._flush_chat_events(task_id)
         close_db()
 
-        raw = sqlite3.connect(th._DB_PATH)
+        raw = db_files.connect(th._DB_PATH)
         try:
             raw.execute("DROP INDEX idx_ev_task_seq")
             # A duplicate of seq 1 (a second process's stale-cache
@@ -326,11 +297,11 @@ class TestUniqueEventSeq(_PersistenceTestCase):
         # dedupe THEN build the unique index — without losing a row.
         th._get_db()
         self.assertEqual(self._all_event_seqs(task_id), list(range(5)))
-        db = sqlite3.connect(th._DB_PATH)
+        db = db_files.connect(th._DB_PATH)
         try:
             index_row = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' "
-                "AND name='idx_ev_task_seq'"
+                f"SELECT 1 FROM {db_files.events_schema(db)}.sqlite_master "
+                "WHERE type='index' AND name='idx_ev_task_seq'"
             ).fetchone()
             ordered = db.execute(
                 "SELECT event_json FROM events WHERE task_id = ? "
@@ -340,10 +311,13 @@ class TestUniqueEventSeq(_PersistenceTestCase):
         finally:
             db.close()
         self.assertIsNotNone(index_row)
-        # First occurrence (by insertion id) keeps its position; every
-        # original row survives.
-        self.assertEqual(len(ordered), 5)
-        self.assertIn("dup", ordered[2][0])
+        # Every original row survives once, in (seq, insertion id) order:
+        # the first occurrence of a duplicated seq keeps its position.
+        events = [json.loads(row[0]) for row in ordered]
+        self.assertEqual(
+            [(e["type"], e["i"]) for e in events],
+            [("ev", 0), ("ev", 1), ("dup", 2), ("dup", 3), ("dup", 4)],
+        )
 
     def test_dedupe_is_a_noop_on_a_clean_database(self) -> None:
         # Covers _dedupe_event_seqs's no-duplicates branch, which the

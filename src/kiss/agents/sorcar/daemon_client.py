@@ -47,6 +47,8 @@ from websockets.sync.client import ClientConnection
 
 from kiss.agents.sorcar import local_endpoint
 from kiss.agents.sorcar.sea_apply import SETTING_FIELDS
+from kiss.agents.sorcar.sea_files import installed_sea, is_sea_filename, sea_stem
+from kiss.agents.sorcar.sea_settings import expand_user
 from kiss.core import tool_interrupt
 from kiss.core.printer import event_cost
 
@@ -543,11 +545,14 @@ def resolve_sea_path(sea_path: str | None) -> str:
 
     Returns:
         The absolute path as a string, or ``""`` when *sea_path* is
-        ``None`` or empty.
+        ``None`` or empty.  Of a path that names no file, the file the
+        SEA is installed as
+        (:func:`~kiss.agents.sorcar.sea_files.installed_sea`): a path
+        saved while the SEA's source was installed finds its bytecode.
 
     Raises:
         ValueError: When *sea_path* is neither ``None`` nor a string,
-            is not a ``.py`` file, or does not exist.
+            is not a supported Python module, or does not exist.
     """
     if sea_path is None or sea_path == "":
         return ""
@@ -556,14 +561,17 @@ def resolve_sea_path(sea_path: str | None) -> str:
             "sea_path must be a string path to a Python file, got "
             f"{type(sea_path).__name__}: {sea_path!r}"
         )
-    path = Path(sea_path).expanduser().resolve()
+    path = Path(expand_user(sea_path)).resolve()
     # Quote the path literally rather than via repr(): repr doubles every
     # backslash of a Windows path, which misleads the reader.
-    if path.suffix != ".py":
-        raise ValueError(f"SEA '{path}' is not a Python (.py) file")
-    if not path.is_file():
+    if not is_sea_filename(path):
+        raise ValueError(
+            f"SEA '{path}' is not a Python (.py) file, bytecode (.pyc) or compatible extension"
+        )
+    installed = path if path.is_file() else installed_sea(path.with_name(sea_stem(path) + ".py"))
+    if not installed.is_file():
         raise ValueError(f"SEA '{path}' does not exist")
-    return str(path)
+    return str(installed)
 
 
 def _oversize_error_text(exc: ConnectionClosed) -> str:
@@ -668,14 +676,19 @@ def _read_frames(ws: ClientConnection) -> queue.SimpleQueue[str | bytes | BaseEx
 def _pump_frames(
     ws: ClientConnection, frames: queue.SimpleQueue[str | bytes | BaseException],
 ) -> None:
-    """Queue every frame of *ws* into *frames*, then the error that ended the reading."""
+    """Queue every frame of *ws* into *frames*, then the error that ended the reading.
+
+    The frames of a burst that the daemon sent as one
+    (:func:`local_endpoint.bundle_frame`) are queued one by one.
+    """
     while True:
         try:
             frame = ws.recv()
         except BaseException as exc:  # re-raised on the task thread
             frames.put(exc)
             return
-        frames.put(frame)
+        for one in local_endpoint.bundle_frames(frame):
+            frames.put(one)
 
 
 class _Inbox:
@@ -743,7 +756,8 @@ class _Inbox:
         self._endpoint_file = endpoint_file
         self._tab_id = tab_id
         self._frames = _read_frames(ws)
-        # A big frame of the daemon's comes as parts (``local_endpoint.frame_parts``).
+        # A big frame of the daemon's comes as parts (``local_endpoint.frame_parts``),
+        # a transcript as slices (``local_endpoint.Transcript``).
         self._joiner = local_endpoint.FrameJoiner()
         # The open reconnect window (see :meth:`reconnect`): its deadline
         # (``None`` when none is open), its length, and the pause before
@@ -757,8 +771,9 @@ class _Inbox:
         """Return the next whole event, or ``None`` when the frame completed no event.
 
         A ``part`` frame (joined by :class:`local_endpoint.FrameJoiner`
-        until its last part) and an undecodable frame both yield
-        ``None``; the caller just reads on.
+        until its last part), a ``slice`` of a transcript (gathered
+        there until the frame it belongs to) and an undecodable frame
+        all yield ``None``; the caller just reads on.
 
         Args:
             timeout: Seconds to wait for a frame (positive).
@@ -934,6 +949,7 @@ class _Inbox:
         """
         ws = local_endpoint.connect(
             self._endpoint_file, open_timeout=open_timeout, max_size=_MAX_LINE_BYTES, parts=True,
+            bundle=True, slices=True,
         )
         try:
             local_endpoint.send(ws, json.dumps(resume))
@@ -1092,6 +1108,28 @@ class _Inbox:
             self._keep_own(seen, charged)
         seen.absorb(event, charged)
 
+    def restore_own(self, seen: _Observed, charged: dict[str, dict[str, Any]]) -> None:
+        """Put the run's own report (:meth:`absorb_live`) back into *seen* and *charged*.
+
+        Called when the daemon found the run over (:meth:`replay_done`)
+        and when the wait ends while a replay is due (the window spent,
+        a timeout, a stop): the tab's live events since the reconnect
+        may be those of a run another client started in the tab, whose
+        result, spend and task id must not pass for this run's.  A no-op
+        when no live event came while a replay was due.
+
+        Args:
+            seen: What the run reported so far; updated in place.
+            charged: The :func:`_net_totals` sums of each task (see
+                :meth:`_Observed.absorb`); updated in place.
+        """
+        own, self._own = self._own, None
+        if own is not None:
+            own[0].reconnects = seen.reconnects
+            vars(seen).update(vars(own[0]))
+            charged.clear()
+            charged.update(own[1])
+
     def replay_done(
         self,
         seen: _Observed,
@@ -1139,14 +1177,10 @@ class _Inbox:
         self.replay_id = ""
         self._give_up_at = None  # the daemon is back: a later drop opens a new window
         ended, self.pending_end = self.pending_end, None
-        own, self._own = self._own, None
         if attached is False:
             ended, self.alive = None, False
-            if own is not None:
-                own[0].reconnects = seen.reconnects
-                vars(seen).update(vars(own[0]))
-                charged.clear()
-                charged.update(own[1])
+            self.restore_own(seen, charged)
+        self._own = None
         if ended is None and self.alive:
             return None
         if seen.result is None and not stopping:
@@ -1199,19 +1233,31 @@ def outcome_of(lost: LostRun, timeout: float = _OUTCOME_SECONDS) -> TaskResult |
     try:
         ws = local_endpoint.connect(
             lost.endpoint_file, open_timeout=timeout, max_size=_MAX_LINE_BYTES, parts=True,
+            bundle=True, slices=True,
         )
         local_endpoint.send(ws, json.dumps(resume))
         inbox = _Inbox(ws, lost.endpoint_file, lost.tab_id)
         inbox.replay_id = replay_id
-        while True:
-            event = inbox.recv_event(max(deadline - time.monotonic(), 0.001))
-            if not isinstance(event, dict) or event.get("replayId") != replay_id:
+        # Checked around every receive: a tab that keeps streaming (a
+        # newer run in it) would otherwise hold the answer past *timeout*,
+        # and a frame taken after it is no answer within it.
+        while (remaining := deadline - time.monotonic()) > 0:
+            event = inbox.recv_event(remaining)
+            if (
+                time.monotonic() >= deadline
+                or not isinstance(event, dict)
+                or event.get("replayId") != replay_id
+            ):
                 continue
             if event.get("type") == "task_events":
                 inbox.absorb_replay(event, seen, charged)
             elif event.get("type") == "replayDone":
                 over = event.get("attached") is False and not event.get("error")
                 return seen.task_result() if over and seen.result is not None else None
+        logger.info(
+            "the sorcar daemon did not say in %gs how run %s ended", timeout, seen.run_token
+        )
+        return None
     except (ConnectionError, ConnectionClosed, OSError, RuntimeError, TimeoutError) as exc:
         logger.info("the sorcar daemon did not say how run %s ended: %s", seen.run_token, exc)
         return None
@@ -1244,7 +1290,7 @@ def _send_stop(ws: ClientConnection, tab_id: str, run_token: str) -> None:
 
     Shared by :func:`run`'s stop-on-timeout path and the abort-cascade
     in its ``finally`` block: both stops MUST carry the run token (so
-    the daemon's ``_stop_task`` guard rejects the stop when the tab
+    the daemon's ``_signal_stop`` guard rejects the stop when the tab
     was reused by a newer run), and a drifted duplicate would desync
     that guarantee.
 
@@ -1351,6 +1397,7 @@ def run_command(
     parent_reviewer: bool = False,
     side_channel: bool = False,
     cron_job: bool = False,
+    user_initiated: bool = False,
     model: str = "",
     chat_id: str = "",
     system_prompt: str = "",
@@ -1478,6 +1525,8 @@ def run_command(
         cmd["modelOwnsEndpoint"] = model_owns_endpoint
     if no_user:
         cmd["noUser"] = True
+    if user_initiated:
+        cmd["userInitiated"] = True
     return cmd
 
 
@@ -1496,6 +1545,7 @@ def run(
     parent_reviewer: bool = False,
     side_channel: bool = False,
     cron_job: bool | None = None,
+    user_initiated: bool = False,
     model: str = "",
     chat_id: str = "",
     system_prompt: str = "",
@@ -1583,6 +1633,11 @@ def run(
             never re-opened by a replay.  Persisted on the child's
             history row; only meaningful with *parent_task_id*; no
             SEA setting.
+        user_initiated: True only for a frontend passing through a task
+            the user explicitly started, e.g. a prompt typed on a CLI.
+            By default a top-level API run is automatic: its history row
+            is hidden until the Chats list's Cron chip is turned on,
+            even when *cron_job* is false. Does not affect permissions.
         cron_job: Whether the run is a cron run: one the scheduler
             launched (an in-chat job; prompt jobs are recognised by
             their preamble) or one that a cron command job's script
@@ -1800,7 +1855,8 @@ def run(
             (the composites ``"full"``, ``"review"``, ``"assistant"``,
             ``"bash"`` or the groups ``"shell"``, ``"edit"``,
             ``"browser"``, ``"memory"``, ``"agents"``, ``"mcp"``,
-            ``"skills"``, ``"user"``, ``"decide"``, ``"control"``), or
+            ``"apps"``, ``"skills"``, ``"user"``, ``"decide"``,
+            ``"control"``), or
             several keys joined with ``+`` for the union of their
             tools (``"shell+edit+memory"``); ``bash`` is the
             single-command runner of the bundled ``/sh`` agent:
@@ -1978,7 +2034,7 @@ def run(
     Raises:
         ValueError: When *prompt* is empty or blank, or when
             *sea_path* is neither empty nor the path string
-            of an existing Python (``.py``) file (see
+            of an existing Python source, bytecode or extension module (see
             :func:`resolve_sea_path`).
         ConnectionError: When no daemon is reachable at the endpoint
             or the ``run`` cannot be sent: no task was started.
@@ -2062,6 +2118,8 @@ def run(
             open_timeout=10.0 if timeout is None else min(timeout, 10.0),
             max_size=_MAX_LINE_BYTES,
             parts=True,
+            bundle=True,
+            slices=True,
             wait=True,  # read once: a file the daemon is replacing is not "no daemon"
         )
         inbox = _Inbox(ws, endpoint_path, tab_id)
@@ -2076,6 +2134,7 @@ def run(
             parent_reviewer=parent_reviewer,
             side_channel=side_channel,
             cron_job=cron_job,
+            user_initiated=user_initiated,
             model=model,
             chat_id=chat_id,
             system_prompt=system_prompt,
@@ -2185,7 +2244,9 @@ def run(
                         # ``finally`` of ``task_runner._run_task`` —
                         # proves the task thread exited (see the
                         # terminal-status branch below, the one place
-                        # a stored result may be returned).
+                        # a stored result may be returned).  Nor is
+                        # what the tab showed while a replay is due.
+                        inbox.restore_own(seen, charged)
                         if cancelled:
                             raise CancelledError(
                                 "the stop was sent but not confirmed",
@@ -2343,7 +2404,9 @@ def run(
     except BaseException as exc:
         aborted = exc
         if inbox is not None:
-            # The run may go on without this wait: what names it later.
+            # The run may go on without this wait: what names it later,
+            # its own report alone while a replay is still due.
+            inbox.restore_own(seen, charged)
             exc.lost_run = LostRun(tab_id, seen, charged, endpoint_path)  # type: ignore[attr-defined]
             if not isinstance(exc, _NO_STOP_CASCADE):
                 # The dispatched task is stopped below, but whatever it
@@ -2368,7 +2431,7 @@ def run(
                     # closeTab below.
                     # ``taskId`` carries this run's token so the daemon
                     # rejects the stop if the tab was already reused by a
-                    # newer run (see ``_stop_task``'s run_token guard).
+                    # newer run (see ``_signal_stop``'s run_token guard).
                     try:
                         _send_stop(ws, tab_id, run_token)
                     except OSError:

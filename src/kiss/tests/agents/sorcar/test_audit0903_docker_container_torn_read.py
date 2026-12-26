@@ -39,7 +39,7 @@ Reproduction notes:
   removed after confirmation.  The remaining ``_race_delay()`` hook in
   the fixed methods (a production no-op) lets
   ``test_bash_racing_close_never_tears`` hold every worker inside the
-  historical window while ``close()`` runs, proving the snapshot makes
+  historical window (held there by ``Pause``) while ``close()`` runs, proving the snapshot makes
   the interleaving harmless.
 
 All tests run against the real Docker daemon (skipped when none is
@@ -53,21 +53,24 @@ container mid-call.
 
 from __future__ import annotations
 
-import os
 import threading
 from collections.abc import Iterator
+from functools import partial
 
 import docker
+import docker.errors
 import pytest
 
 from kiss.agents.sorcar.docker_manager import DockerManager
 from kiss.core.kiss_error import KISSError
+from kiss.core.locked import _race_delay
 from kiss.tests.agents.sorcar.docker_test_containers import (
     IMAGE,
     image_container_ids,
     is_docker_available,
     remove_new_image_containers,
 )
+from kiss.tests.server.pause import Pause, Pauses, on_thread
 
 pytestmark = [
     pytest.mark.slow,
@@ -109,17 +112,15 @@ def test_kill_exec_after_concurrent_close_is_a_noop(cleanup: None) -> None:
 def test_bash_racing_close_never_tears(cleanup: None) -> None:
     """Concurrent Bash vs close(): orderly outcomes only.
 
-    Every worker enters ``Bash``, passes the container check, and —
-    thanks to ``KISS_RACE_DELAY`` — parks inside the historical
-    check-to-use window while the main thread runs ``close()`` to
-    completion.  Acceptable outcomes are a successful result, the
-    documented ``KISSError``, or a docker-daemon error for the removed
-    container; an ``AttributeError``/``AssertionError`` means a torn
-    read of ``self.container``.
+    Every worker enters ``Bash``, passes the container check, and is
+    held at the ``_race_delay`` hook inside the historical check-to-use
+    window while the main thread runs ``close()`` to completion.  The
+    only acceptable outcomes are a successful result, the documented
+    ``KISSError``, or a docker-daemon error for the removed container;
+    anything else (an ``AttributeError`` is a torn read of
+    ``self.container``) fails the test.
     """
     mgr = DockerManager(IMAGE)
-    mgr.open()
-    barrier = threading.Barrier(4)
     outcomes: list[BaseException | str] = []
     outcomes_lock = threading.Lock()
 
@@ -128,30 +129,37 @@ def test_bash_racing_close_never_tears(cleanup: None) -> None:
             outcomes.append(value)
 
     def run_bash() -> None:
-        barrier.wait(30)
         try:
             record(mgr.Bash("echo hi", "say hi", timeout_seconds=30))
         except BaseException as exc:  # noqa: BLE001 — recorded for assertions
             record(exc)
 
     threads = [threading.Thread(target=run_bash, daemon=True) for _ in range(3)]
-    os.environ["KISS_RACE_DELAY"] = "0.1"
+    holds = [Pause(_race_delay.__code__, partial(on_thread, t)) for t in threads]
     try:
-        for t in threads:
-            t.start()
-        barrier.wait(30)
-        mgr.close()
-        for t in threads:
-            t.join(timeout=120)
-            assert not t.is_alive()
+        mgr.open()
+        with Pauses(*holds):  # leaving the block releases every held worker
+            for t in threads:
+                t.start()
+            for hold in holds:
+                assert hold.paused.wait(30), "a worker never reached the window"
+            mgr.close()
     finally:
-        os.environ.pop("KISS_RACE_DELAY", None)
+        try:
+            mgr.close()  # idempotent: a setup or hold failure must not leave the container
+        finally:  # a failing close must not skip the joins
+            started = [t for t in threads if t.ident is not None]
+            for t in started:
+                t.join(timeout=120)
+    assert not any(t.is_alive() for t in started)
+    # A hold that ended on its own 60 s limit let its worker go before close() ran.
+    assert not any(hold.expired for hold in holds), "a worker left the window before close()"
 
-    torn = [
+    unexpected = [
         o for o in outcomes
-        if isinstance(o, (AttributeError, AssertionError))
+        if not isinstance(o, (str, KISSError, docker.errors.DockerException))
     ]
-    assert not torn, f"torn container read under concurrent close(): {torn!r}"
+    assert not unexpected, f"torn container read under concurrent close(): {unexpected!r}"
     assert len(outcomes) == 3
     assert mgr.container is None
 

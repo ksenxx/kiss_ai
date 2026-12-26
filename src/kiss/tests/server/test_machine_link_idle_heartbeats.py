@@ -32,23 +32,15 @@ link is the encrypted, signed channel a registered machine gets.
 from __future__ import annotations
 
 import asyncio
-import shutil
-import tempfile
-import threading
 import time
-from pathlib import Path
 from unittest import TestCase
 
-from websockets.asyncio.server import ServerConnection
-
 import kiss.agents.sorcar.machines as mach
-import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
 import kiss.server.web_server as web_server
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
-from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.remote_daemon import forget_machines
+from kiss.tests.server.conftest import start_threaded_tls_daemon
 
 WATCHDOG_INTERVAL = 0.05
 KEEPALIVE = 0.3
@@ -62,66 +54,46 @@ PONG_TIMEOUT = 10.0
 UNREAD_FRAMES = 32
 
 
+async def _close_peer(server: RemoteAccessServer, address: tuple[str, int]) -> int:
+    """Close the daemon's sockets whose peer is *address*; return how many there were.
+
+    Run on the daemon's loop: the servers' connection sets change there.
+    """
+    servers = (server._ws_server, server._ws_loopback_server)
+    peers = [
+        ws for srv in servers if srv is not None for ws in srv.connections
+        if ws.remote_address[:2] == address
+    ]
+    await asyncio.gather(*(ws.close() for ws in peers))
+    return len(peers)
+
+
 class TestMachineLinkIdleHeartbeats(TestCase):
     """One real daemon with a fast watchdog, one ``MachineLink`` to it."""
 
     def setUp(self) -> None:
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-link-idle-"))
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = self.tmpdir / ".kiss"
-        kiss_dir.mkdir()
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
-        vc.CONFIG_DIR = self.tmpdir / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
-        self._saved_timing = (
-            web_server.TUNNEL_CHECK_INTERVAL, mach.LINK_PING_INTERVAL, mach.LINK_PING_TIMEOUT,
-        )
+        # Each cleanup is registered as its resource starts (unittest
+        # skips ``tearDown`` when the set-up fails); the timing comes
+        # back once the daemon has stopped.
+        for module, name in (
+            (web_server, "TUNNEL_CHECK_INTERVAL"), (mach, "LINK_PING_INTERVAL"),
+            (mach, "LINK_PING_TIMEOUT"),
+        ):
+            self.addCleanup(setattr, module, name, getattr(module, name))
         # The watchdog reads the module constant on every tick.
         web_server.TUNNEL_CHECK_INTERVAL = WATCHDOG_INTERVAL  # type: ignore[assignment]
         mach.LINK_PING_INTERVAL = KEEPALIVE
         mach.LINK_PING_TIMEOUT = PONG_TIMEOUT
-        certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, certfile=str(certfile), keyfile=str(keyfile),
-            url_file=self.tmpdir / "remote-url.json",
-            local_endpoint_file=self.tmpdir / "sorcar-local.json",
-            work_dir=str(self.tmpdir),
-        )
-        self.loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self._thread.start()
-        asyncio.run_coroutine_threadsafe(self.server.start_async(), self.loop).result(60)
-        mach.save_machines([])
+        self.server, self.loop, _root = start_threaded_tls_daemon(self, "kiss-link-idle-")
+        forget_machines()
+        self.addCleanup(forget_machines)
+        self.addCleanup(mach.close_links)
         vc.save_config({"remote_password": "pw-box"})
         self.machine = mach.add_and_introduce(
-            "box", f"https://127.0.0.1:{self.port}", "pw-box",
+            "box", f"https://127.0.0.1:{self.server.port}", "pw-box",
         ).machine
         self.link = mach.link_for(self.machine)
 
-    def tearDown(self) -> None:
-        try:
-            mach.save_machines([])
-            asyncio.run_coroutine_threadsafe(self.server.stop_async(), self.loop).result(60)
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self._thread.join(timeout=30)
-            self.loop.close()
-            (
-                web_server.TUNNEL_CHECK_INTERVAL, mach.LINK_PING_INTERVAL, mach.LINK_PING_TIMEOUT,
-            ) = self._saved_timing
-            close_db()
-            th._DB_PATH, th._KISS_DIR = self._saved_persistence
-            vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _link_sockets_on_daemon(self) -> list[ServerConnection]:
-        """The daemon's server-side connections (the link's request socket among them)."""
-        servers = (self.server._ws_server, self.server._ws_loopback_server)
-        return [ws for srv in servers if srv is not None for ws in srv.connections]
 
     def test_idle_link_survives_many_heartbeats(self) -> None:
         """More unread heartbeats than the library's queue limit do not kill the request socket."""
@@ -148,14 +120,22 @@ class TestMachineLinkIdleHeartbeats(TestCase):
         """A kept socket the daemon closed is replaced, with no back-off."""
         self.assertEqual(self.link.request({"type": "ping"}, "pong")["type"], "pong")
         socket_before = self.link._ws
-        # The daemon restarts (or drops the idle peer): every server-side
-        # socket is closed for real.
-        for ws in self._link_sockets_on_daemon():
-            asyncio.run_coroutine_threadsafe(ws.close(), self.loop).result(10)
-        deadline = time.monotonic() + 5
-        while socket_before is not None and socket_before.protocol.state.name != "CLOSED":
-            self.assertLess(time.monotonic(), deadline, "the link's socket never saw the close")
-            time.sleep(0.05)
+        assert socket_before is not None
+        # The daemon drops the idle peer: its side of the link's socket
+        # is closed for real.  The link is idle meanwhile, held under its
+        # lock: the daemon pings the machines of a registry that changed,
+        # "box" through this very link, and a request the close cut short
+        # after its command went out backs the machine off, as it must
+        # (the machine may have run it).
+        with self.link._lock:
+            closing = _close_peer(self.server, socket_before.local_address[:2])
+            self.assertEqual(asyncio.run_coroutine_threadsafe(closing, self.loop).result(10), 1)
+            deadline = time.monotonic() + 5
+            while socket_before.protocol.state.name != "CLOSED":
+                self.assertLess(
+                    time.monotonic(), deadline, "the link's socket never saw the close",
+                )
+                time.sleep(0.05)
         # The same request succeeds over a fresh socket; the machine is
         # not written off (no back-off).
         self.assertEqual(self.link.request({"type": "ping"}, "pong")["type"], "pong")

@@ -79,7 +79,7 @@ from pathlib import Path
 from kiss.agents.sorcar import machine_channel, machines
 from kiss.core import key_store, pqc, singularity
 from kiss.core.config import machine_home
-from kiss.core.machine_keys import machine_keys, sync_folder, write_durably
+from kiss.core.machine_keys import holding_keys, machine_keys, sync_folder, write_durably
 
 HOST_FILE = "keys.host"
 """Basename, in a machine home, of the file that names the host the keys of the home belong to."""
@@ -222,6 +222,17 @@ def _report(home: Path, why: str, kept: Path | None, left: list[str]) -> list[st
 def settle(home: Path, order: str = "", running: bool = False) -> list[str]:
     """Renew the keys of *home* if they are to be renewed; record that they are this host's.
 
+    One run at a time on a home (the lock of its keys,
+    :func:`kiss.core.machine_keys.holding_keys`): two deploys of one host
+    at once take their turns, so that neither renews the keys the other
+    is renewing, nor writes ``keys.host`` while the other does
+    (:func:`kiss.core.machine_keys.stage_durably` is for one writer); a
+    process that wants the keys while none are in place waits for the
+    new ones instead of making a pair of its own; and one that saves a
+    key store (:func:`kiss.core.key_store.write`) puts it in place
+    before the renewal, which carries it over, or after it, sealed to
+    the new keys.
+
     Args:
         home: The machine home.
         order: As for :func:`due`.
@@ -237,22 +248,24 @@ def settle(home: Path, order: str = "", running: bool = False) -> list[str]:
             :func:`renew`; a home whose keys are still the ones it had
             still names the host it named.
     """
-    why = due(home, order)
-    if why and running:
-        return [
-            "WARNING: the machine keys of this host are not replaced while kiss-web is running"
-            f" ({why}): deploy again, the same way, when it can be restarted."
-        ]
-    if not why and order != "keep" and (other := owner(home)):
-        return [
-            f"WARNING: the machine keys of this host are those of the host {other} ({HOST_FILE}"
-            f" in {home} says so) and stay as they are. Deploy with SORCAR_RENEW_KEYS=1 if this"
-            " host was made from a copy of that host's disk (it gets keys of its own), or with"
-            " SORCAR_RENEW_KEYS=0 if it is that host under a new name (it keeps them)."
-        ]
-    renewed = renew(home) if why else None
-    write_durably(home / HOST_FILE, [short(socket.gethostname()).encode() + b"\n"])
-    return _report(home, why, *renewed) if renewed else []
+    with holding_keys(home / "keys"):
+        why = due(home, order)
+        if why and running:
+            return [
+                "WARNING: the machine keys of this host are not replaced while kiss-web is running"
+                f" ({why}): deploy again, the same way, when it can be restarted."
+            ]
+        if not why and order != "keep" and (other := owner(home)):
+            return [
+                f"WARNING: the machine keys of this host are those of the host {other}"
+                f" ({HOST_FILE} in {home} says so) and stay as they are. Deploy with"
+                " SORCAR_RENEW_KEYS=1 if this host was made from a copy of that host's disk (it"
+                " gets keys of its own), or with SORCAR_RENEW_KEYS=0 if it is that host under a"
+                " new name (it keeps them)."
+            ]
+        renewed = renew(home) if why else None
+        write_durably(home / HOST_FILE, [short(socket.gethostname()).encode() + b"\n"])
+        return _report(home, why, *renewed) if renewed else []
 
 
 def main(argv: list[str] | None = None) -> int:

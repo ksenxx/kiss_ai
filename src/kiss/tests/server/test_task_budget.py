@@ -44,7 +44,6 @@ import asyncio
 import json
 import os
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -57,10 +56,9 @@ from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.task_runner import _pending_message_reruns, _prompt_of, _queue_message
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.agents.sorcar.conftest import reset_sea_registry
-from kiss.tests.conftest import find_free_port, pick_in_strip
+from kiss.tests.agents.sorcar.conftest import reset_sea_registry, seed_seas_md
+from kiss.tests.conftest import in_call, pick_in_strip
 from kiss.tests.server.parallel_agent_harness import restore_env, tool_call_response
-from kiss.tests.server.test_sea_command_dispatch import _seed_seas_md
 from kiss.tests.server.test_sent_file_previews import _Daemon
 from kiss.tests.server.test_task_tags import _APPS_ANSWERED_JS
 from kiss.tests.server.two_client_harness import Client
@@ -88,6 +86,11 @@ def _row_budget(task_id: str) -> float:
         "SELECT max_budget FROM task_history WHERE id = ?", (task_id,),
     ).fetchone()
     return float(row[0])
+
+
+def _budget_handlers() -> int:
+    """How many threads are inside a ``setTaskBudget`` command right now."""
+    return sum(in_call(thread, "_cmd_set_task_budget") for thread in threading.enumerate())
 
 
 def _settings_budgets(events: list[dict[str, Any]]) -> list[float]:
@@ -242,7 +245,7 @@ class TestBudgetOfATaskStartedFromThePage(_BudgetDaemon):
     def test_it_beats_the_budget_a_sea_names_and_locks(self) -> None:
         reset_sea_registry()
         self.addCleanup(reset_sea_registry)
-        _seed_seas_md(Path(self.tmpdir) / "user-seas", "frugal", _FRUGAL_SEA)
+        seed_seas_md(Path(self.tmpdir) / "user-seas", "frugal", _FRUGAL_SEA)
         a = self.page("a")
         task = self.start(a, "/frugal count the files", maxBudget=4.25)
         settings = self.settings_of(a, task)
@@ -311,7 +314,7 @@ class TestBudgetOfATaskStartedFromThePage(_BudgetDaemon):
     def test_messages_no_agent_read_are_the_next_task_under_their_own(self) -> None:
         reset_sea_registry()
         self.addCleanup(reset_sea_registry)
-        _seed_seas_md(Path(self.tmpdir) / "user-seas", "frugal", _FRUGAL_SEA)
+        seed_seas_md(Path(self.tmpdir) / "user-seas", "frugal", _FRUGAL_SEA)
         self.model.release()
         a, b, c = self.page("a"), self.page("b"), self.page("c")
         # Messages of one sender are one task, under the budget of the last one sent with one.
@@ -354,7 +357,9 @@ class TestBudgetOfASubAgentsTask(_BudgetDaemon):
             a.send({"type": "setTaskBudget", "taskId": sub, "maxBudget": 9.0})
             self.until(lambda: _row_budget(sub) == 9.0, "the first change")
             b.send({"type": "setTaskBudget", "taskId": sub, "maxBudget": 4.0})
-            time.sleep(0.3)
+            # Both changes are inside the command now: the first parked on
+            # the caller's jobs, the second on its turn behind it.
+            self.until(lambda: _budget_handlers() == 2, "the second change to compete")
             self.assertEqual(_row_budget(sub), 9.0)
         self.assertEqual(self.wait(a, "taskBudget")["maxBudget"], 9.0)
         self.assertEqual(self.wait(b, "taskBudget")["maxBudget"], 4.0)
@@ -399,13 +404,13 @@ class TestBudgetInTheBrowser(_BudgetDaemon):
         self.loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.loop_thread.start()
         self.addCleanup(self._stop_loop)
-        port = find_free_port()
-        self.base_url = f"https://127.0.0.1:{port}"
+        # Port 0: the listener takes the port the kernel gives it, read back once bound.
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=port, local_endpoint_file=self.endpoint_file, work_dir=self.repo,
+            host="127.0.0.1", port=0, local_endpoint_file=self.endpoint_file, work_dir=self.repo,
         )
         self.addCleanup(self._shutdown_server)
         self.run_on_loop(self.server.start_async(), timeout=60)
+        self.base_url = f"https://127.0.0.1:{self.server.port}"
         self.addCleanup(self.join_tasks)
         # The updates a page has the daemon run for the tasks it shows are threads whose
         # agents write to the history, and nothing else waits for them.  Registered here,

@@ -50,6 +50,7 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
     config_file_lock,
     enroll_credential,
 )
+from kiss.agents.third_party_agents._google_workspace_utils import bad_segment
 from kiss.core.config import kiss_home
 
 logger = logging.getLogger(__name__)
@@ -82,28 +83,6 @@ class HomeassistantSea(ChannelSea):
     def system_prompt(self, system_prompt: str) -> str:
         """Return the channel guidance appended to the run's system prompt."""
         return system_prompt + "\n\n" + HomeAssistantAgent.channel_system_prompt
-
-
-def _bad_segment(value: str, name: str) -> str | None:
-    """Reject *value* if it cannot safely form a single URL path segment.
-
-    Values containing a path separator or a ``..`` sequence could
-    traverse out of the intended API endpoint, so they are refused up
-    front (defense in depth on top of ``quote(value, safe="")``).
-
-    Args:
-        value: Caller-supplied identifier destined for a URL path segment.
-        name: Parameter name used in the error message.
-
-    Returns:
-        An ``{"ok": false, "error": ...}`` JSON string if *value* is
-        unsafe, otherwise None.
-    """
-    if "/" in value or "\\" in value or ".." in value:
-        return json.dumps(
-            {"ok": False, "error": f"invalid {name}: must not contain path separators or '..'"}
-        )
-    return None
 
 
 _HOMEASSISTANT_DIR = kiss_home() / "third_party_agents" / "homeassistant"
@@ -340,7 +319,7 @@ class HomeAssistantChannelBackend(ToolMethodBackend):
         """
         try:
             if entity_id:
-                err = _bad_segment(entity_id, "entity_id")
+                err = bad_segment(entity_id, "entity_id")
                 if err:
                     return err
             path = f"/api/states/{quote(entity_id, safe='')}" if entity_id else "/api/states"
@@ -365,7 +344,7 @@ class HomeAssistantChannelBackend(ToolMethodBackend):
             JSON string with ok status and the states changed by the call.
         """
         try:
-            err = _bad_segment(domain, "domain") or _bad_segment(service, "service")
+            err = bad_segment(domain, "domain") or bad_segment(service, "service")
             if err:
                 return err
             data: Any = json.loads(data_json) if data_json else {}
@@ -401,7 +380,7 @@ class HomeAssistantChannelBackend(ToolMethodBackend):
             JSON string with ok status and the state history.
         """
         try:
-            err = _bad_segment(entity_id, "entity_id")
+            err = bad_segment(entity_id, "entity_id")
             if err:
                 return err
             start = datetime.now(UTC) - timedelta(hours=hours)
@@ -440,7 +419,7 @@ class HomeAssistantChannelBackend(ToolMethodBackend):
             JSON string with ok status and the API response message.
         """
         try:
-            err = _bad_segment(event_type, "event_type")
+            err = bad_segment(event_type, "event_type")
             if err:
                 return err
             data: Any = json.loads(data_json) if data_json else {}

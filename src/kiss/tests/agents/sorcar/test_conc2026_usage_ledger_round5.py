@@ -37,6 +37,7 @@ import threading
 import time
 import types
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from kiss.agents.sorcar.relentless_agent import (
@@ -51,6 +52,7 @@ from kiss.agents.sorcar.sorcar_agent import (
 )
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.printer import Printer
+from kiss.tests.agents.sorcar.test_conc2026_usage_ledger_round7 import _line_of
 
 _WAIT = 30.0
 
@@ -83,12 +85,15 @@ def _run_with_injection_at(
     operation: Callable[[], object],
     codes: frozenset[types.CodeType],
     boundary: int,
+    visited: set[types.CodeType] | None = None,
 ) -> tuple[bool, bool]:
     """Run *operation*, raising one KeyboardInterrupt at an opcode boundary.
 
     ``sys.settrace`` with opcode events is the exact delivery model of
     ``PyThreadState_SetAsyncExc`` (the server's stop watchdog): the
     exception is raised between two bytecodes of the traced path.
+    When given, *visited* collects every code object of *codes* the
+    run entered, so a sweep can prove it reached its targets.
 
     Returns:
         ``(injected, interrupted)`` — ``injected`` is False when the
@@ -100,6 +105,8 @@ def _run_with_injection_at(
     def tracer(frame: Any, event: str, arg: Any) -> Any:
         nonlocal seen, injected
         if frame.f_code in codes:
+            if visited is not None:
+                visited.add(frame.f_code)
             frame.f_trace_opcodes = True
             if event == "opcode" and not injected:
                 if seen == boundary:
@@ -109,28 +116,119 @@ def _run_with_injection_at(
         return tracer
 
     interrupted = False
+    previous = sys.gettrace()
     try:
         sys.settrace(tracer)
         operation()
     except KeyboardInterrupt:
         interrupted = True
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
     return injected, interrupted
+
+
+def _run_paused_at(
+    operation: Callable[[], object],
+    code: types.CodeType,
+    event_kind: str,
+    line: int | None,
+    paused: threading.Event,
+    resume: threading.Event,
+    errors: list[BaseException],
+) -> None:
+    """Run *operation*, pausing once at *event_kind* of *code*.
+
+    The pause models any admitted scheduling delay (GIL preemption, a
+    debugger, an OS stall) at an exact execution point; ``sys.settrace``
+    is thread-local, so only the calling thread is delayed.  A *line*
+    narrows a ``"line"`` pause to that source line.  The thread's
+    previous trace hook is restored afterwards, and the operation's
+    exception (or an expired resume) is recorded in *errors*.
+    """
+    stopped = False
+    previous = sys.gettrace()
+
+    def trace(frame: Any, event: str, arg: Any) -> Any:
+        nonlocal stopped
+        if (
+            frame.f_code is code
+            and event == event_kind
+            and (line is None or frame.f_lineno == line)
+            and not stopped
+        ):
+            stopped = True
+            paused.set()
+            assert resume.wait(timeout=_WAIT), "the paused worker was never resumed"
+        return trace
+
+    sys.settrace(trace)
+    try:
+        operation()
+    except BaseException as exc:  # noqa: BLE001 — asserted by _release
+        errors.append(exc)
+    finally:
+        sys.settrace(previous)
+
+
+def _start_paused(
+    operation: Callable[[], object],
+    code: types.CodeType,
+    event_kind: str,
+    line: int | None = None,
+) -> tuple[threading.Thread, threading.Event, list[BaseException]]:
+    """Start *operation* on a daemon thread and wait until it is paused.
+
+    Returns:
+        ``(worker, resume, errors)``: call :func:`_release` with them
+        in a ``finally`` so a failing test never strands the worker.
+    """
+    paused = threading.Event()
+    resume = threading.Event()
+    errors: list[BaseException] = []
+    worker = threading.Thread(
+        target=_run_paused_at,
+        args=(operation, code, event_kind, line, paused, resume, errors),
+        daemon=True,
+    )
+    worker.start()
+    if not paused.wait(timeout=_WAIT):
+        _release(worker, resume, errors)
+        raise AssertionError("the worker never reached its pause point")
+    return worker, resume, errors
+
+
+def _release(
+    worker: threading.Thread,
+    resume: threading.Event,
+    errors: list[BaseException],
+) -> None:
+    """Resume a worker of :func:`_start_paused` and require a clean finish."""
+    resume.set()
+    worker.join(timeout=_WAIT)
+    assert not worker.is_alive(), "the resumed worker hung"
+    assert errors == [], f"the paused operation failed: {errors}"
 
 
 # ---------------------------------------------------------------------------
 # Finding 2b — the classifier fold is keyed and retry-safe.
 # ---------------------------------------------------------------------------
 
-_FOLD_CODES = _codes_with_nested(
-    [
-        SorcarAgent._fold_classifier_usage,
-        RelentlessAgent._attribute_usage,
-        RelentlessAgent._commit_usage_event,
-        _UsageEvent.__new__,
-    ]
-)
+#: The in-memory fold path.  ``_file_classifier_charges`` is left out:
+#: with no persisted task row (as here) it returns before filing, so
+#: sweeping it would claim coverage of filing that never runs.
+_FOLD_FUNCTIONS = [
+    SorcarAgent._fold_classifier_usage,
+    SorcarAgent._bank_classifier_spend,
+    RelentlessAgent._attribute_usage,
+    RelentlessAgent._commit_usage_event,
+    _UsageEvent.__new__,
+]
+_FOLD_CODES = _codes_with_nested(_FOLD_FUNCTIONS)
+
+
+def _unvisited(functions: list[Any], visited: set[types.CodeType]) -> list[str]:
+    """Names of *functions* whose code a sweep never entered."""
+    return [fn.__qualname__ for fn in functions if fn.__code__ not in visited]
 
 
 def test_classifier_fold_interrupted_at_every_boundary_folds_exactly_once() -> None:
@@ -147,13 +245,14 @@ def test_classifier_fold_interrupted_at_every_boundary_folds_exactly_once() -> N
     """
     spend = (0.25, 25, 2)
     boundary = 0
+    visited: set[types.CodeType] = set()
     while True:
         agent = SorcarAgent("classifier-fold")
         agent._classifier_spend = _ClassifierSpend(
             "classifier:test-invocation", *spend,
         )
         injected, interrupted = _run_with_injection_at(
-            agent._fold_classifier_usage, _FOLD_CODES, boundary,
+            agent._fold_classifier_usage, _FOLD_CODES, boundary, visited,
         )
         if not injected:
             break
@@ -167,6 +266,7 @@ def test_classifier_fold_interrupted_at_every_boundary_folds_exactly_once() -> N
         assert agent._classifier_spend is None
         boundary += 1
     assert boundary > 0
+    assert _unvisited(_FOLD_FUNCTIONS, visited) == []
 
 
 def test_classifier_fold_is_idempotent() -> None:
@@ -204,19 +304,6 @@ class _OffsetPrinter(Printer):
         """Unused by these paths."""
 
 
-def test_compaction_bounds_the_ledger_and_preserves_exact_totals() -> None:
-    """Many adjustments stay exact while the live record list stays bounded."""
-    agent = RelentlessAgent("compact")
-    writes = _COMPACTION_THRESHOLD * 10
-    for _ in range(writes):
-        agent._attribute_usage(0.5, 100, 1)
-    assert agent.usage_snapshot() == (writes * 0.5, writes * 100, writes)
-    ledger = agent._usage_ledger_object()
-    assert (
-        len(ledger.records) - ledger.view.fold_index < _COMPACTION_THRESHOLD
-    ), "compaction never folded the ledger"
-
-
 def test_compaction_preserves_session_and_transaction_dedup() -> None:
     """Keys folded into the base stay counted: no re-bank ever double-counts."""
     agent = RelentlessAgent("compact-dedup")
@@ -249,29 +336,37 @@ def test_repeated_attributions_are_not_quadratic() -> None:
     ``_attribute_sub_usage`` calls (each appends one record and re-sums
     the WHOLE ledger to refresh the printer offsets): 1 + 2 + ... + n
     record visits.  With compaction every read is O(threshold), so the
-    same workload is linear; the generous wall-clock bound (well under
-    half the measured quadratic time even on a loaded machine) plus the
-    bounded live-record assertion pin the complexity class without
-    flaking on scheduler noise.
+    same workload is linear: eight times the writes must cost well
+    under 24 times this thread's CPU time (quadratic reads cost 64
+    times).  A ratio, not an absolute ceiling, so a tracer, a slow host
+    or other threads' load slows both runs alike; the bounded
+    live-record assertion pins the read size directly.
     """
+    small = _attribution_cpu_seconds(2_500)
+    large = _attribution_cpu_seconds(20_000)
+    assert large < 24 * small, (
+        f"8x the attributions took {large / small:.1f}x the CPU time "
+        "— quadratic ledger reads"
+    )
+
+
+def _attribution_cpu_seconds(writes: int) -> float:
+    """Return this thread's CPU time for *writes* exact attributions."""
     agent = SorcarAgent("linear-attributions")
     agent.printer = _OffsetPrinter()  # type: ignore[assignment]
-    writes = 20_000
-    started = time.monotonic()
+    started = time.thread_time()
     for _ in range(writes):
         _attribute_sub_usage(agent, 0.5, 100, 1)
-    elapsed = time.monotonic() - started
+    elapsed = time.thread_time() - started
     assert agent.usage_snapshot() == (writes * 0.5, writes * 100, writes)
     ledger = agent._usage_ledger_object()
     assert len(ledger.records) - ledger.view.fold_index < _COMPACTION_THRESHOLD
-    assert elapsed < 10.0, (
-        f"20,000 attributions took {elapsed:.1f}s — quadratic ledger reads"
-    )
     printer = agent.printer
     assert isinstance(printer, _OffsetPrinter)
     assert printer.budget_offset == writes * 0.5
     assert printer.tokens_offset == writes * 100
     assert printer.steps_offset == writes
+    return elapsed
 
 
 def test_concurrent_writers_and_readers_stay_exact_across_compaction() -> None:
@@ -279,70 +374,95 @@ def test_concurrent_writers_and_readers_stay_exact_across_compaction() -> None:
     agent = RelentlessAgent("compact-storm")
     writers = 4
     per_writer = _COMPACTION_THRESHOLD * 4
-    barrier = threading.Barrier(writers + 2)
+    total = writers * per_writer
+    barrier = threading.Barrier(writers + 2, timeout=_WAIT)
     stop_reading = threading.Event()
-    torn: list[tuple[float, int, int]] = []
+    # Every writer parks halfway (several compactions in) until a reader
+    # has read that half-written ledger, so the readers provably check
+    # compacted, nonzero states and not just the empty or final ledger.
+    midway_read = threading.Event()
+    errors: list[object] = []
 
     def write() -> None:
-        barrier.wait()
-        for _ in range(per_writer):
-            agent._attribute_usage(0.5, 100, 1)
+        try:
+            barrier.wait()
+            for i in range(per_writer):
+                if i == per_writer // 2:
+                    assert midway_read.wait(_WAIT), "no reader saw the midway ledger"
+                agent._attribute_usage(0.5, 100, 1)
+        except BaseException as exc:  # noqa: BLE001 — asserted below
+            errors.append(exc)
 
     def read() -> None:
-        barrier.wait()
-        while not stop_reading.is_set():
-            budget, tokens, steps = agent.usage_snapshot()
-            if tokens != steps * 100 or budget != steps * 0.5:
-                torn.append((budget, tokens, steps))
-                return
+        try:
+            barrier.wait()
+            while not stop_reading.is_set():
+                budget, tokens, steps = agent.usage_snapshot()
+                if tokens != steps * 100 or budget != steps * 0.5:
+                    errors.append((budget, tokens, steps))
+                    return
+                if total // 2 <= steps < total:
+                    midway_read.set()
+        except BaseException as exc:  # noqa: BLE001 — asserted below
+            errors.append(exc)
 
-    threads = [threading.Thread(target=write) for _ in range(writers)] + [
-        threading.Thread(target=read) for _ in range(2)
+    threads = [threading.Thread(target=write, daemon=True) for _ in range(writers)] + [
+        threading.Thread(target=read, daemon=True) for _ in range(2)
     ]
-    for t in threads:
-        t.start()
     try:
+        for t in threads:
+            t.start()
         for t in threads[:writers]:
             t.join(timeout=_WAIT)
             assert not t.is_alive()
     finally:
+        barrier.abort()
         stop_reading.set()
-    for t in threads[writers:]:
-        t.join(timeout=_WAIT)
-        assert not t.is_alive()
-    assert torn == [], f"a reader saw a torn/incoherent snapshot: {torn}"
-    total = writers * per_writer
+        for t in threads:
+            if t.ident is not None:
+                t.join(timeout=_WAIT)
+    assert not any(t.is_alive() for t in threads)
+    assert errors == [], f"a worker failed or a reader saw a torn snapshot: {errors}"
+    assert midway_read.is_set()
     assert agent.usage_snapshot() == (total * 0.5, total * 100, total), (
         "compaction lost or double-counted records under concurrency"
     )
 
 
 def test_reset_during_storm_lands_wholly_before_or_after() -> None:
-    """A reset racing compacting writers yields only all-old or all-new states."""
-    agent = RelentlessAgent("compact-reset")
-    per_writer = _COMPACTION_THRESHOLD * 2
-    barrier = threading.Barrier(3)
+    """A reset during an old-epoch compaction leaves only the new epoch.
 
-    def write() -> None:
-        barrier.wait()
-        for _ in range(per_writer):
+    An old-epoch writer is parked inside ``_maybe_compact`` just before
+    it publishes its folded view; the reset swaps epochs while it is
+    parked and new-epoch records commit.  Once the old compaction
+    finishes, the new epoch must hold exactly its own records with no
+    old residue, and the old fold must land in the discarded epoch.
+    """
+    agent = RelentlessAgent("compact-reset")
+    agent._attribute_usage(3.0, 7, 1)
+    old_ledger = agent._usage_ledger_object()
+    publish = _line_of(RelentlessAgent._maybe_compact, "ledger.view = _LedgerView(")
+
+    def fill_old_epoch() -> None:
+        for _ in range(_COMPACTION_THRESHOLD - 1):
             agent._attribute_usage(0.5, 100, 1)
 
-    threads = [threading.Thread(target=write) for _ in range(2)]
-    for t in threads:
-        t.start()
-    barrier.wait()
-    agent.reset_usage()
-    for t in threads:
-        t.join(timeout=_WAIT)
-        assert not t.is_alive()
-    budget, tokens, steps = agent.usage_snapshot()
-    # Whatever landed after the swap is a coherent prefix of the new
-    # epoch; pre-swap records died with the old epoch.
-    assert tokens == steps * 100 and budget == steps * 0.5, (
-        f"mixed epochs after reset: {(budget, tokens, steps)}"
+    worker, resume, errors = _start_paused(
+        fill_old_epoch, RelentlessAgent._maybe_compact.__code__, "line", publish,
     )
-    assert steps <= 2 * per_writer
+    try:
+        assert old_ledger.view.fold_index == 0
+        agent.reset_usage()
+        for _ in range(3):
+            agent._attribute_usage(0.25, 10, 1)
+    finally:
+        _release(worker, resume, errors)
+    assert agent._usage_ledger_object() is not old_ledger
+    assert agent.usage_snapshot() == (0.75, 30, 3), (
+        f"old epoch leaked into the reset ledger: {agent.usage_snapshot()}"
+    )
+    assert old_ledger.view.fold_index == _COMPACTION_THRESHOLD
+    assert len(old_ledger.records) == _COMPACTION_THRESHOLD
 
 
 def test_commit_racing_a_compaction_counts_exactly_once_at_every_boundary() -> None:
@@ -359,6 +479,10 @@ def test_commit_racing_a_compaction_counts_exactly_once_at_every_boundary() -> N
     test only samples interleavings).
     """
     prefill = 10
+    expected = (prefill * 0.5 + 1.0, prefill * 100 + 10, prefill + 1)
+    codes = _codes_with_nested(
+        [RelentlessAgent._commit_usage_event, _UsageEvent.__new__]
+    )
     boundary = 0
     while True:
         agent = RelentlessAgent("commit-vs-compaction")
@@ -368,11 +492,13 @@ def test_commit_racing_a_compaction_counts_exactly_once_at_every_boundary() -> N
         paused = threading.Event()
         resume = threading.Event()
         state = {"seen": 0, "paused_here": False}
-        codes = _codes_with_nested(
-            [RelentlessAgent._commit_usage_event, _UsageEvent.__new__]
-        )
+        errors: list[BaseException] = []
 
-        def writer(b: int = boundary, state: dict[str, Any] = state) -> None:
+        def writer(
+            b: int = boundary,
+            state: dict[str, Any] = state,
+            errors: list[BaseException] = errors,
+        ) -> None:
             def tracer(frame: Any, event: str, arg: Any) -> Any:
                 if frame.f_code in codes:
                     frame.f_trace_opcodes = True
@@ -388,26 +514,30 @@ def test_commit_racing_a_compaction_counts_exactly_once_at_every_boundary() -> N
             sys.settrace(tracer)
             try:
                 agent._attribute_usage(1.0, 10, 1, key="racing-txn")
+            except BaseException as exc:  # noqa: BLE001 — asserted below
+                errors.append(exc)
             finally:
                 sys.settrace(None)
 
         thread = threading.Thread(target=writer, daemon=True)
         thread.start()
-        while not paused.wait(timeout=0.01):
-            if not thread.is_alive():
-                break
-        if paused.is_set():
-            agent._maybe_compact(ledger)
+        try:
+            deadline = time.monotonic() + _WAIT
+            while not paused.wait(timeout=0.01) and thread.is_alive():
+                assert time.monotonic() < deadline, "writer neither paused nor ended"
+            if paused.is_set():
+                agent._maybe_compact(ledger)
+        finally:
             resume.set()
-        thread.join(timeout=_WAIT)
-        assert not thread.is_alive()
-        if not state["paused_here"]:
-            break
-        expected = (prefill * 0.5 + 1.0, prefill * 100 + 10, prefill + 1)
+            thread.join(timeout=_WAIT)
+        assert not thread.is_alive() and errors == [], (boundary, errors)
+        # The terminal (unpaused) iteration must be exact too.
         assert agent.usage_snapshot() == expected, (
             f"boundary {boundary}: compaction racing the commit lost or "
             f"doubled the record: {agent.usage_snapshot()}"
         )
+        if not state["paused_here"]:
+            break
         boundary += 1
     assert boundary > 0
 
@@ -418,16 +548,20 @@ def test_compaction_skips_when_another_compaction_is_running() -> None:
     for _ in range(5):
         agent._attribute_usage(0.5, 100, 1)
     ledger = agent._usage_ledger_object()
-    assert ledger.compaction_lock.acquire(blocking=False)
-    try:
-        before = len(ledger.records)
-        agent._maybe_compact(ledger)
-        # No fold happened: the records are untouched and the view is
-        # still the empty one.
-        assert len(ledger.records) == before
-        assert ledger.view.fold_index == 0
-    finally:
-        ledger.compaction_lock.release()
+    before = len(ledger.records)
+    # The loser runs on a worker so that a blocking claim (the regression)
+    # fails on the deadline instead of deadlocking this thread on its
+    # own lock; releasing the lock frees the worker either way.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert ledger.compaction_lock.acquire(blocking=False)
+        try:
+            pool.submit(agent._maybe_compact, ledger).result(timeout=_WAIT)
+            # No fold happened: the records are untouched and the view is
+            # still the empty one.
+            assert len(ledger.records) == before
+            assert ledger.view.fold_index == 0
+        finally:
+            ledger.compaction_lock.release()
     assert agent.usage_snapshot() == (2.5, 500, 5)
 
 
@@ -451,7 +585,12 @@ def test_keyless_records_fold_exactly_once() -> None:
 # Finding 5 — merged-result offsets survive a stop at every boundary.
 # ---------------------------------------------------------------------------
 
-_EMIT_CODES = _codes_with_nested([RelentlessAgent._emit_merged_result_event])
+_EMIT_FUNCTIONS = [
+    RelentlessAgent._emit_merged_result_event,
+    RelentlessAgent._print_merged_result,
+    RelentlessAgent._usage_net_of_printer_offsets,
+]
+_EMIT_CODES = _codes_with_nested(_EMIT_FUNCTIONS)
 
 
 def test_emit_merged_result_never_mutates_offsets_at_any_boundary() -> None:
@@ -470,6 +609,7 @@ def test_emit_merged_result_never_mutates_offsets_at_any_boundary() -> None:
     offsets = (200, 2.0, 6)
     cumulative = (2.5, 450, 8)
     boundary = 0
+    visited: set[types.CodeType] = set()
     while True:
         agent = RelentlessAgent("emit-interrupt")
         printer = _OffsetPrinter()
@@ -484,6 +624,7 @@ def test_emit_merged_result_never_mutates_offsets_at_any_boundary() -> None:
             ),
             _EMIT_CODES,
             boundary,
+            visited,
         )
         current = (
             printer.tokens_offset,
@@ -503,3 +644,4 @@ def test_emit_merged_result_never_mutates_offsets_at_any_boundary() -> None:
             break
         boundary += 1
     assert boundary > 0
+    assert _unvisited(_EMIT_FUNCTIONS, visited) == []

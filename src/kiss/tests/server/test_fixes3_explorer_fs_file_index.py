@@ -28,7 +28,6 @@ from __future__ import annotations
 import errno
 import os
 import stat
-import subprocess
 import sys
 import threading
 import time
@@ -41,22 +40,43 @@ from kiss.core.processes import run_capped
 from kiss.server import fs_actions
 from kiss.server.explorer import git_action
 from kiss.server.file_index import FileIndexRegistry, _save_listings
+from kiss.tests.agents.sorcar.test_git_worktree_timeout import _running_in_group
 from kiss.tests.conftest import posix_only
+from kiss.tests.server.conftest import init_repo, run_git, run_git_checked
+from kiss.tests.server.test_explorer_sweep1026 import _parked_at_the_lock
+
+#: Shell source of a descendant that writes its process group to the file
+#: ``$1`` (whole, by a rename) and then stays, holding the pipes it inherited.
+_DESCENDANT = 'ps -o pgid= -p $$ > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60'
 
 
-def _init_repo(path: Path) -> str:
-    """Create a repository with one commit at *path*; return its HEAD sha."""
-    path.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
-           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=path, check=True)
-    (path / "a.txt").write_text("a\n")
-    subprocess.run(["git", "add", "a.txt"], cwd=path, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True, env=env)
-    head = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=path, check=True, capture_output=True, text=True,
+def _spawning(pgid_file: Path, then: str, descendant_redirect: str = "") -> list[str]:
+    """A ``sh`` command that starts :data:`_DESCENDANT`, waits until it started, then runs *then*.
+
+    *pgid_file* is passed as ``$1``, never spliced into the source, so
+    no character of the temp path can change the script.
+    """
+    script = (
+        f"sh -c '{_DESCENDANT}' sh \"$1\" {descendant_redirect}& "
+        f'until [ -e "$1" ]; do sleep 0.01; done; {then}'
     )
-    return head.stdout.strip()
+    return ["sh", "-c", script, "sh", str(pgid_file)]
+
+
+def _survivors(pgid_file: Path) -> list[str]:
+    """The running members of the descendant's group, once given up to 10 s to die."""
+    assert pgid_file.exists(), "the descendant never started"
+    pgid = int(pgid_file.read_text())
+    deadline = time.monotonic() + 10
+    while (survivors := _running_in_group(pgid)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return survivors
+
+
+def _repo(path: Path) -> str:
+    """Create a repository with one commit at *path*; return its HEAD sha."""
+    init_repo(path)
+    return run_git_checked(path, "rev-parse", "HEAD").strip()
 
 
 class TestGitActionTakesRepoLock:
@@ -65,59 +85,36 @@ class TestGitActionTakesRepoLock:
     def test_git_action_blocks_while_repo_lock_is_held(self, tmp_path: Path) -> None:
         """A ``createTag`` waits for ``repo_lock`` and runs once it is released."""
         repo = tmp_path / "repo"
-        sha = _init_repo(repo)
-        lock = repo_lock(repo)
-        holding = threading.Event()
-        release = threading.Event()
-
-        def hold_lock() -> None:
-            with lock:
-                holding.set()
-                release.wait(timeout=30)
-
-        holder = threading.Thread(target=hold_lock, daemon=True)
-        holder.start()
-        assert holding.wait(timeout=10)
-
+        sha = _repo(repo)
         results: list[dict[str, object]] = []
-        actor = threading.Thread(
-            target=lambda: results.append(
-                git_action(str(repo), "createTag", sha, name="locked-tag"),
-            ),
-            daemon=True,
-        )
-        actor.start()
-        actor.join(timeout=1.0)
+
+        def create_tag() -> None:
+            results.append(git_action(str(repo), "createTag", sha, name="locked-tag"))
+
+        # The test thread holds the lock: leaving the ``with`` always
+        # releases it, so no holder thread can outlive a failed check.
+        actor = threading.Thread(target=create_tag, daemon=True)
         try:
-            assert actor.is_alive(), (
-                f"git_action completed while repo_lock was held: {results}"
-            )
-            assert not results
-            tags = subprocess.run(
-                ["git", "tag", "--list"], cwd=repo, capture_output=True, text=True,
-            ).stdout
-            assert "locked-tag" not in tags, "the tag was created under another holder's lock"
+            with repo_lock(repo):
+                actor.start()
+                assert _parked_at_the_lock(actor), "git_action is not waiting for repo_lock"
+                assert not results
+                assert "locked-tag" not in run_git_checked(repo, "tag", "--list").split()
         finally:
-            release.set()
-        actor.join(timeout=30)
-        holder.join(timeout=5)
+            if actor.ident is not None:
+                actor.join(timeout=30)
         assert not actor.is_alive(), "git_action never ran after repo_lock was released"
         assert results and results[0].get("ok") is True, results
-        tags = subprocess.run(
-            ["git", "tag", "--list"], cwd=repo, capture_output=True, text=True,
-        ).stdout
-        assert "locked-tag" in tags
+        assert "locked-tag" in run_git_checked(repo, "tag", "--list").split()
 
     def test_git_action_without_contention_still_works(self, tmp_path: Path) -> None:
         """The lock is uncontended in the common case: the action just runs."""
         repo = tmp_path / "repo"
-        sha = _init_repo(repo)
+        sha = _repo(repo)
         result = git_action(str(repo), "checkoutDetached", sha)
         assert result.get("ok") is True, result
-        head = subprocess.run(
-            ["git", "symbolic-ref", "-q", "HEAD"], cwd=repo, capture_output=True, text=True,
-        )
-        assert head.returncode != 0, "HEAD should be detached"
+        # ``symbolic-ref -q`` exits 1 for a detached HEAD alone (128 is an error).
+        assert run_git(repo, "symbolic-ref", "-q", "HEAD").returncode == 1
 
 
 class TestRunCappedKillsProcessGroup:
@@ -126,52 +123,45 @@ class TestRunCappedKillsProcessGroup:
     @posix_only("the grandchild-spawning command is a /bin/sh script")
     def test_timeout_kills_grandchild_holding_the_pipe(self, tmp_path: Path) -> None:
         """A grandchild that inherited stdout dies with the timed-out command."""
-        marker = tmp_path / "grandchild-survived"
-        cmd = [
-            "sh", "-c",
-            f"sh -c 'sleep 2; touch \"{marker}\"' & sleep 30",
-        ]
+        pgid_file = tmp_path / "pgid"
         start = time.monotonic()
-        out = run_capped(cmd, limit=1 << 20, timeout=0.5, keep_stderr=65536)
+        out = run_capped(
+            _spawning(pgid_file, "sleep 60"), limit=1 << 20, timeout=3, keep_stderr=65536,
+        )
         elapsed = time.monotonic() - start
-        time.sleep(3)
         assert out.timed_out is True
-        assert elapsed < 2.0, (
-            f"run_capped blocked for {elapsed:.1f}s past a 0.5s cap: the grandchild "
+        assert elapsed < 20, (
+            f"run_capped blocked for {elapsed:.1f}s past a 3s cap: the grandchild "
             "kept the stdout pipe open"
         )
-        assert not marker.exists(), "the grandchild outlived the timeout"
+        assert _survivors(pgid_file) == [], "the grandchild outlived the timeout"
 
     @posix_only("the grandchild-spawning command is a /bin/sh script")
     def test_timeout_applies_after_the_leader_exited(self, tmp_path: Path) -> None:
         """A descendant holding stdout after ``exit 0`` is still killed at the cap."""
-        marker = tmp_path / "orphan-survived"
-        cmd = ["sh", "-c", f"sh -c 'sleep 2; touch \"{marker}\"' & exit 0"]
+        pgid_file = tmp_path / "pgid"
         start = time.monotonic()
-        out = run_capped(cmd, limit=1 << 20, timeout=0.3, keep_stderr=65536)
+        out = run_capped(
+            _spawning(pgid_file, "exit 0"), limit=1 << 20, timeout=3, keep_stderr=65536,
+        )
         elapsed = time.monotonic() - start
-        time.sleep(3)
         assert out.timed_out is True
-        assert elapsed < 1.5, f"run_capped waited {elapsed:.1f}s for an orphan to exit"
-        assert not marker.exists(), "the orphan outlived the timeout"
+        assert elapsed < 20, f"run_capped waited {elapsed:.1f}s for an orphan to exit"
+        assert _survivors(pgid_file) == [], "the orphan outlived the timeout"
 
     @posix_only("the grandchild-spawning command is a /bin/sh script")
     def test_stray_stderr_holder_is_reaped_after_completion(self, tmp_path: Path) -> None:
         """A finished command whose orphan only holds stderr returns promptly."""
-        marker = tmp_path / "stderr-holder-survived"
-        cmd = [
-            "sh", "-c",
-            f"sh -c 'sleep 4; touch \"{marker}\"' >/dev/null & echo hi; exit 0",
-        ]
+        pgid_file = tmp_path / "pgid"
+        cmd = _spawning(pgid_file, "echo hi; exit 0", descendant_redirect=">/dev/null ")
         start = time.monotonic()
         out = run_capped(cmd, limit=1 << 20, timeout=30, keep_stderr=65536)
         elapsed = time.monotonic() - start
-        time.sleep(5)
         assert out.timed_out is False
         assert out.returncode == 0
         assert out.stdout == b"hi\n"
-        assert elapsed < 3.5, f"run_capped waited {elapsed:.1f}s on a stray stderr holder"
-        assert not marker.exists(), "the stray stderr holder was not reaped"
+        assert elapsed < 20, f"run_capped waited {elapsed:.1f}s on a stray stderr holder"
+        assert _survivors(pgid_file) == [], "the stray stderr holder was not reaped"
 
     def test_fast_command_is_not_stamped_timed_out(self) -> None:
         """A command that finishes within the cap reports ``timed_out=False``."""

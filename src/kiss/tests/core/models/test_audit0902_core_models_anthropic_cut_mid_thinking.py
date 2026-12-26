@@ -24,7 +24,6 @@ which is the "any other transport failure" route under test.
 
 import json
 import threading
-import time
 from collections.abc import Generator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -98,12 +97,14 @@ class _Script:
     ``"cut"`` hangs up at once; ``"ping"`` keeps writing SSE ``ping``
     events (bytes that reset httpx's read clock while the SDK filters
     them out, so only the event-level watchdog can notice the stall);
-    ``"headers_never"`` never even answers.
+    ``"headers_never"`` never even answers, and sets ``received`` once
+    it has read the request.
     """
 
     def __init__(self) -> None:
         self.mode = "cut"
         self.release = threading.Event()
+        self.received = threading.Event()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -115,6 +116,7 @@ class _Handler(BaseHTTPRequestHandler):
         if length:
             self.rfile.read(length)
         if self.script.mode == "headers_never":
+            self.script.received.set()
             self.script.release.wait(timeout=60.0)
             self.close_connection = True
             self.connection.close()
@@ -140,15 +142,11 @@ class _Handler(BaseHTTPRequestHandler):
         """Silence the default stderr access log."""
 
 
-class _DaemonServer(ThreadingHTTPServer):
-    daemon_threads = True
-
-
 @pytest.fixture
 def endpoint() -> Generator[tuple[str, _Script]]:
     script = _Script()
     handler = type("_ScriptedHandler", (_Handler,), {"script": script})
-    server = _DaemonServer(("127.0.0.1", 0), handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         yield f"http://127.0.0.1:{server.server_port}", script
@@ -159,43 +157,51 @@ def endpoint() -> Generator[tuple[str, _Script]]:
 
 
 class _Run:
-    """One ``generate()`` on a worker thread, with its callbacks recorded."""
+    """One ``generate()`` on a worker thread, with its callbacks recorded.
+
+    ``stop`` is the worker's Stop event, initially clear; with
+    *stop_on_token* the first non-empty token presses it, before the
+    adapter reads on.
+    """
 
     def __init__(
-        self, monkeypatch: pytest.MonkeyPatch, base_url: str, stop: bool
+        self, monkeypatch: pytest.MonkeyPatch, base_url: str, stop_on_token: bool = False
     ) -> None:
         monkeypatch.setenv("ANTHROPIC_BASE_URL", base_url)
         self.thinking_events: list[bool] = []
         self.tokens: list[str] = []
+        self.stop = threading.Event()
+        self.stop_on_token = stop_on_token
         self.model = AnthropicModel(
             _MODEL,
             api_key="test-key",
             model_config={"stream_stall_timeout": _STALL},
-            token_callback=self.tokens.append,
+            token_callback=self._on_token,
             thinking_callback=self.thinking_events.append,
         )
         self.model.initialize("Think about it.")
-        self.stop = stop
         self.error: BaseException | None = None
-        self.result: Any = None
+
+    def _on_token(self, token: str) -> None:
+        self.tokens.append(token)
+        if token and self.stop_on_token:
+            self.stop.set()
 
     def _target(self) -> None:
-        if self.stop:
-            event = threading.Event()
-            event.set()
-            stop_signal.set_thread_stop_event(event)
+        stop_signal.set_thread_stop_event(self.stop)
         try:
-            self.result = self.model.generate()
+            self.model.generate()
         except BaseException as exc:  # noqa: BLE001 — reported to the test
             self.error = exc
 
     def __call__(self) -> BaseException | None:
         worker = threading.Thread(target=self._target, daemon=True)
-        started = time.monotonic()
         worker.start()
-        worker.join(_DEADLINE)
-        assert not worker.is_alive(), f"generate() still running after {_DEADLINE}s"
-        self.elapsed = time.monotonic() - started
+        try:
+            worker.join(_DEADLINE)
+            assert not worker.is_alive(), f"generate() still running after {_DEADLINE}s"
+        finally:
+            self.model.client.close()
         return self.error
 
 
@@ -213,7 +219,7 @@ class TestEveryExitClosesTheThinkingBracket:
     ) -> None:
         base_url, script = endpoint
         script.mode = "cut"
-        run = _Run(monkeypatch, base_url, stop=False)
+        run = _Run(monkeypatch, base_url)
         error = run()
         # The failure is the provider's, not a stall and not a stop.
         assert error is not None
@@ -225,7 +231,7 @@ class TestEveryExitClosesTheThinkingBracket:
     ) -> None:
         base_url, script = endpoint
         script.mode = "cut"
-        run = _Run(monkeypatch, base_url, stop=True)
+        run = _Run(monkeypatch, base_url, stop_on_token=True)
         assert isinstance(run(), KeyboardInterrupt)
         _assert_bracket_closed(run)
 
@@ -234,7 +240,7 @@ class TestEveryExitClosesTheThinkingBracket:
     ) -> None:
         base_url, script = endpoint
         script.mode = "ping"
-        run = _Run(monkeypatch, base_url, stop=False)
+        run = _Run(monkeypatch, base_url)
         error = run()
         assert isinstance(error, TimeoutError), repr(error)
         assert "stalled" in str(error) and _MODEL in str(error)
@@ -245,7 +251,9 @@ class TestEveryExitClosesTheThinkingBracket:
     ) -> None:
         base_url, script = endpoint
         script.mode = "headers_never"
-        run = _Run(monkeypatch, base_url, stop=True)
+        run = _Run(monkeypatch, base_url)
+        # The endpoint presses Stop once it holds the request.
+        script.received = run.stop
         assert isinstance(run(), KeyboardInterrupt)
         assert run.thinking_events == []
         assert run.model._thinking_open is False

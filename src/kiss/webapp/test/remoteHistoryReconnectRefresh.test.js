@@ -37,10 +37,6 @@ function makePage({desktopMatches}) {
   });
 }
 
-function getHistoryMsgs(posted) {
-  return ofType(posted, 'getHistory');
-}
-
 // The reconnect refetch of an open sidebar and the idle tasks_updated
 // refetch are pinned by historyRefreshSingleFlight.test.js; docking on
 // load by remoteDesktopSidebar.test.js.
@@ -50,7 +46,7 @@ function testDisconnectDoesNotFetch() {
   posted.length = 0;
   send(win, {type: 'daemonStatus', connected: false});
   assert.strictEqual(
-    getHistoryMsgs(posted).length,
+    ofType(posted, 'getHistory').length,
     0,
     'daemonStatus connected:false must not post getHistory',
   );
@@ -68,7 +64,7 @@ function testClosedSidebarReconnectNoFetch() {
   send(win, {type: 'daemonStatus', connected: false});
   send(win, {type: 'daemonStatus', connected: true});
   assert.strictEqual(
-    getHistoryMsgs(posted).length,
+    ofType(posted, 'getHistory').length,
     0,
     'reconnect with a closed sidebar must not post getHistory',
   );

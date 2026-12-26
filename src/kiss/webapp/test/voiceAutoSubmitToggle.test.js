@@ -12,15 +12,22 @@
 
 const assert = require('assert');
 const {send, recordTimers, fireTimers, byId} = require('./simplify2_harness');
-const {makeVoicePage, startPipeline, dictate} = require('./voice_page_helpers');
+const {
+  makeVoicePage,
+  startPipeline,
+  dictate,
+  wake,
+  speak,
+} = require('./voice_page_helpers');
 const {installAudio} = require('./speech_helpers');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {test, report} = makeRunner();
 
 const AUTO_SUBMIT_KEY = 'kissVoiceAutoSubmit';
 
-// Every page built; closed after the run so node exits on its own.
+// Every page built; the runner closes them when each test has ended,
+// pass or fail, so no armed timer keeps node alive.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
 function makePage(options) {
   const opts = options || {};
@@ -30,6 +37,9 @@ function makePage(options) {
     beforeScripts(win) {
       if (opts.stored !== undefined) {
         win.localStorage.setItem(AUTO_SUBMIT_KEY, opts.stored);
+      }
+      if (opts.focusOnWake !== undefined) {
+        win.__VOICE__.focusOnWake = opts.focusOnWake;
       }
       players = installAudio(win);
     },
@@ -205,6 +215,36 @@ async function main() {
     assert.strictEqual(inp.selectionStart, 8);
   });
 
+  await test('a draft transcript is typed at the caret and not sent, with auto submit on', async () => {
+    // Baby TV's page: the wake leaves the focus where it is, and a reply to
+    // a draft the user changed meanwhile comes as a draft.
+    const page = await makeLivePage({focusOnWake: false});
+    const {win, posted} = page;
+    const inp = input(win);
+    inp.value = 'Draw a cat';
+    caret(win, 7);
+    inp.blur();
+    wake(page);
+    assert.notStrictEqual(
+      win.document.activeElement,
+      inp,
+      'the wake took the focus',
+    );
+    speak(page);
+    const sent = posted.filter(m => m.type === 'voiceTranscribe');
+    const round = sent[sent.length - 1].round;
+    posted.length = 0;
+    send(win, {type: 'voiceSpeech', text: 'blue', round, draft: true});
+    assert.strictEqual(inp.value, 'Draw a blue cat');
+    assert.deepStrictEqual(
+      posted.filter(m => m.type === 'submit'),
+      [],
+    );
+    // A draft of a round the page gave up (or never had) is typed nowhere.
+    send(win, {type: 'voiceSpeech', text: 'late', round, draft: true});
+    assert.strictEqual(inp.value, 'Draw a blue cat');
+  });
+
   await test('caret insertion pads only where whitespace is missing', async () => {
     const cases = [
       {value: '', pos: 0, text: 'hi', want: 'hi', caret: 2},
@@ -355,7 +395,6 @@ async function main() {
     assert.strictEqual(posted.filter(m => m.type === 'submit').length, 0);
   });
 
-  windows.forEach(win => win.close());
   report('voiceAutoSubmitToggle');
 }
 

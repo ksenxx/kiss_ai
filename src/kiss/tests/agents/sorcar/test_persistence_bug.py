@@ -7,10 +7,11 @@
 import shutil
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 
 from kiss.agents.sorcar import persistence
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 class TestPersistence(unittest.TestCase):
@@ -24,23 +25,18 @@ class TestPersistence(unittest.TestCase):
         process's working directory, so an in-memory name littered the
         checkout with journal artifacts.
         """
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-persistence-bug-"))
-        self._orig_db_path = persistence._DB_PATH
-        self.addCleanup(self._restore_db_path)
-        persistence._DB_PATH = self.tmpdir / "history.db"
-        close_db()
-
-    def _restore_db_path(self):
-        """Restore the module's database path and drop the temp dir."""
-        persistence._DB_PATH = self._orig_db_path
-        close_db()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        tmpdir = Path(tempfile.mkdtemp(prefix="kiss-persistence-bug-"))
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        self.addCleanup(restore_db, redirect_db(tmpdir))
 
     def test_append_chat_event_no_task(self):
         """An event naming a task that was never persisted is a no-op."""
-        persistence._append_chat_event(event={}, task_id="999")
-        persistence._flush_chat_events("999")
-        self.assertFalse(persistence._task_has_transcript_events("999"))
+        existing, _ = persistence._add_task("an existing task")
+        missing = uuid.uuid4().hex  # a well-formed id that no row has
+        persistence._append_chat_event(event={"type": "text"}, task_id=missing)
+        persistence._append_chat_event(event={}, task_id="999")  # not a task id at all
+        self.assertFalse(persistence._task_has_transcript_events(missing))
+        self.assertFalse(persistence._task_has_transcript_events(existing))
 
 
 if __name__ == "__main__":

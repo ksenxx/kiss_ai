@@ -2,294 +2,225 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Render the transport benchmark results as a self-contained HTML report.
+"""Summarise and compare results of the transport benchmark (:mod:`run_bench`).
 
-Reads the JSON written by :mod:`run_bench`, aggregates the rounds
-(median across rounds of every per-round statistic; peak RSS is the
-max), and writes one HTML file with inline SVG bar charts and tables.
+Every run is reduced to a few *path metrics*, one set for the direct
+path (a page or a local client and its daemon) and one for the path
+across a machine link (a page of one daemon watching a tab of another)::
+
+    rr_p50_ms, rr_p95_ms        request / reply round trips
+    paced_p50_ms, paced_p95_ms  one-way delivery latency of a paced stream
+    flood_events_per_s          events per second of a flood, delivered completely
+    replay_ms                   opening a long chat, the whole transcript
+    lazy_ms                     opening a long chat, its first piece
+    cpu_us_per_event            the daemons' CPU time per streamed event
+    wire_bytes_per_event        bytes per streamed event on a hop that crosses a network
+    replay_wire_mb              megabytes of a whole transcript on such a hop
+    connect_p50_ms              connection set-up to the first reply
+
+Each is the geometric mean over the workloads of its kind, so one
+workload cannot hide another.  Bytes are counted on the hops that cross
+a network in production (a page behind TLS, the link between two
+daemons); what a daemon sends over loopback is listed per workload but
+is no cost.
 
 Usage::
 
-    uv run python scripts/transport_bench/report.py \
-        <kiss-tmp>/transport_bench/results.json reports/transport_bench_uds_vs_wss.html \
-        --findings <kiss-tmp>/transport_bench/findings.html
+    uv run python scripts/transport_bench/report.py base1.json base2.json base3.json
+    uv run python scripts/transport_bench/report.py base*.json --candidate new*.json
 
-``<kiss-tmp>`` is the agents' temp directory, ``<OS temp dir>/kiss-tmp``:
-:mod:`run_bench` prints the path of the results it wrote there.
+The first form prints the path metrics of the runs and their spread (the
+noise floor: the spread of the runs divided by their median).  The second
+compares the median of the candidate's runs with the median of the
+baseline's, says which path metrics are better or worse beyond the noise
+floor, checks the goal (twice the flood and replay throughput, 30% lower
+p95 latency, nothing worse) and, with ``--markdown FILE``, writes one
+table per pair of parties with every metric of every workload.
 """
 
 from __future__ import annotations
 
 import argparse
-import html
 import json
+import math
 import statistics
-import string
 from pathlib import Path
 from typing import Any
 
-HERE = Path(__file__).resolve().parent
-COLORS = {"uds": "#1f6f8b", "wss": "#c9622b", "wss-nocomp": "#8a8a3a"}
-LABELS = {"uds": "UDS", "wss": "WSS (deflate)", "wss-nocomp": "WSS (no compression)"}
+PATH_OF = {
+    "page-ws": "direct", "page-wss": "direct", "local": "direct", "browser": "direct",
+    "link": "link", "browser-link": "link",
+}
+"""The path a pair of parties measures."""
+
+NETWORK_BYTES = {"page-wss": "wire_bytes_per_event", "link": "link_bytes_per_event",
+                 "browser-link": "link_bytes_per_event"}
+"""The pairs with a hop that crosses a network, and the stream metric that counts its bytes."""
+
+NETWORK_REPLAY = {"page-wss": "wire_mb", "link": "link_mb", "browser-link": "link_mb"}
+"""The same for a replayed transcript."""
+
+HIGHER_IS_BETTER = frozenset({"flood_events_per_s", "events_per_s", "mb_per_s"})
+"""Metrics where more is better; every other metric is a cost."""
+
+GOAL = {"flood_events_per_s": 2.0, "replay_ms": 0.5, "rr_p95_ms": 0.7, "paced_p95_ms": 0.7}
+"""The goal: the candidate's path metric over the baseline's, at least (throughput) or at most."""
+
+SHOWN = {
+    "connect": ["p50_ms", "p95_ms"],
+    "rr": ["p50_ms", "p95_ms", "cpu_us"],
+    "stream": ["lat_p50_ms", "lat_p95_ms", "events_per_s", "mb_per_s", "cpu_us_per_event",
+               "wire_bytes_per_event", "link_bytes_per_event"],
+    "replay": ["ms", "mb_per_s", "cpu_ms", "wire_mb", "link_mb"],
+}
+"""The metrics of a workload that the per-pair tables list, by the workload's kind."""
 
 
-def _latency_key(workload: str) -> str:
-    if workload in ("ping", "models"):
-        return "rtt"
-    if workload == "connect":
-        return "first_pong"
-    if workload.startswith("burst"):
-        return "latency"
-    return "text_delta_latency"
+def geomean(values: list[float]) -> float:
+    """Return the geometric mean of *values* (``nan`` for none)."""
+    if not values:
+        return math.nan
+    return math.exp(statistics.fmean(math.log(value) for value in values))
 
 
-def _ops(workload: str, r: dict[str, Any]) -> int:
-    """Measured operations in the phase: replies, or delivered stream events.
+def path_metrics(run: dict[str, Any]) -> dict[str, float]:
+    """Reduce one run's workloads to its path metrics, named ``<path>/<metric>``."""
+    found: dict[str, list[float]] = {}
 
-    Lifecycle events (status, result, ...) are not counted, so "CPU per
-    op" is CPU per round trip / per delivered ``bench_event`` or
-    ``text_delta`` copy.
-    """
-    if workload.startswith(("ping", "models", "connect")):
-        return int(r[_latency_key(workload)]["n"])
-    if workload.startswith("burst"):
-        return int(r["latency"]["n"])
-    delta = int(r["text_delta_latency"]["n"])
-    viewer = int(r["viewer_text_delta_latency"].get("n", 0))
-    return delta + viewer
+    def add(path: str, name: str, value: float) -> None:
+        found.setdefault(f"{path}/{name}", []).append(value)
 
-
-def aggregate(results: dict[str, Any]) -> dict[str, dict[str, dict[str, float]]]:
-    """Return ``{workload: {transport: {metric: value}}}`` medians over rounds."""
-    per: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for rnd in results["rounds"]:
-        for tr, wls in rnd.items():
-            for wl, r in wls.items():
-                per.setdefault(wl, {}).setdefault(tr, []).append(r)
-    agg: dict[str, dict[str, dict[str, float]]] = {}
-    for wl, by_tr in per.items():
-        for tr, rounds in by_tr.items():
-            m: dict[str, float] = {}
-            procs = [r["proc"] for r in rounds]
-            m["wall_s"] = statistics.median(p["wall_s"] for p in procs)
-            m["daemon_cpu_s"] = statistics.median(p["daemon_cpu_s"] for p in procs)
-            m["daemon_cpu_pct"] = statistics.median(p["daemon_cpu_pct"] for p in procs)
-            m["client_cpu_pct"] = statistics.median(p["client_cpu_pct"] for p in procs)
-            m["rss_peak_mb"] = max(p["daemon_rss_peak_kb"] for p in procs) / 1024
-            m["rss_after_mb"] = statistics.median(p["daemon_rss_after_kb"] for p in procs) / 1024
-            m["rss_growth_mb"] = statistics.median(
-                (p["daemon_rss_after_kb"] - p["daemon_rss_before_kb"]) for p in procs) / 1024
-            if wl != "idle":
-                key = _latency_key(wl)
-                for stat in ("p50_ms", "p95_ms", "p99_ms", "mean_ms", "max_ms"):
-                    m[stat] = statistics.median(r[key][stat] for r in rounds)
-                ops = statistics.median(_ops(wl, r) for r in rounds)
-                m["daemon_us_per_msg"] = 1e6 * m["daemon_cpu_s"] / ops if ops else 0
-                m["client_us_per_msg"] = 1e6 * statistics.median(
-                    p["client_cpu_s"] for p in procs) / ops if ops else 0
-            if wl.startswith("burst"):
-                m["events_per_s"] = statistics.median(r["events_per_s"] for r in rounds)
-                m["bytes_in_mb"] = statistics.median(r["bytes_in_total"] for r in rounds) / 1e6
-            if wl.startswith("task"):
-                m["task_wall_s"] = statistics.median(r["task_wall_s"] for r in rounds)
-                m["stream_wall_s"] = statistics.median(r["stream_wall_s"] for r in rounds)
-                m["events"] = statistics.median(sum(r["events"].values()) for r in rounds)
-                m["runner_bytes_mb"] = statistics.median(r["runner_bytes_in"] for r in rounds) / 1e6
-                if all(r["viewer_text_delta_latency"].get("n") for r in rounds):
-                    m["viewer_p95_ms"] = statistics.median(
-                        r["viewer_text_delta_latency"]["p95_ms"] for r in rounds)
-            agg.setdefault(wl, {})[tr] = m
-    return agg
+    for key, got in run["workloads"].items():
+        kind, pair, *rest = key.split("/")
+        path = PATH_OF[pair]
+        if kind == "connect":
+            add(path, "connect_p50_ms", got["p50_ms"])
+        elif kind == "rr":
+            add(path, "rr_p50_ms", got["p50_ms"])
+            add(path, "rr_p95_ms", got["p95_ms"])
+        elif kind == "stream":
+            add(path, "cpu_us_per_event", got["cpu_us_per_event"])
+            if pair in NETWORK_BYTES:
+                add(path, "wire_bytes_per_event", got[NETWORK_BYTES[pair]])
+            if rest[0].startswith("paced"):
+                add(path, "paced_p50_ms", got["lat_p50_ms"])
+                add(path, "paced_p95_ms", got["lat_p95_ms"])
+            else:
+                add(path, "flood_events_per_s", got["events_per_s"])
+        elif rest[0].endswith("lazy"):
+            add(path, "lazy_ms", got["ms"])
+        else:
+            add(path, "replay_ms", got["ms"])
+            if pair in NETWORK_REPLAY:
+                add(path, "replay_wire_mb", got[NETWORK_REPLAY[pair]])
+    return {name: geomean(values) for name, values in sorted(found.items())}
 
 
-# ----------------------------------------------------------------- SVG
+def medians(runs: list[dict[str, float]]) -> dict[str, float]:
+    """Return the per-metric median of several runs' metrics."""
+    return {name: statistics.median(run[name] for run in runs) for name in runs[0]}
 
 
-def bar_chart(
-    title: str, groups: list[str], series: dict[str, list[float]], unit: str,
-    width: int = 900, log: bool = False,
-) -> str:
-    """Grouped bar chart: one group per workload, one bar per transport."""
-    import math
+def noise_floor(runs: list[dict[str, float]]) -> dict[str, float]:
+    """Return every metric's noise floor: the spread of *runs* over their median."""
+    return {
+        name: (max(run[name] for run in runs) - min(run[name] for run in runs))
+        / statistics.median(run[name] for run in runs)
+        for name in runs[0]
+    }
 
-    n_groups, n_series = len(groups), len(series)
-    left, right, top, bottom = 70, 20, 40, 110
-    height = 340
-    plot_w, plot_h = width - left - right, height - top - bottom
-    vals = [v for vs in series.values() for v in vs if v > 0]
-    if not vals:
-        return ""
-    vmax = max(vals)
-    vmin = min(vals) if log else 0.0
 
-    def y_of(v: float) -> float:
-        if log:
-            lo, hi = math.log10(vmin / 2), math.log10(vmax * 1.15)
-            return top + plot_h - (math.log10(max(v, vmin / 2)) - lo) / (hi - lo) * plot_h
-        return top + plot_h - v / (vmax * 1.15) * plot_h
+def verdict(name: str, base: float, cand: float, noise: float) -> str:
+    """Say whether *cand* is ``better``, ``worse`` or ``equal`` to *base* beyond *noise*."""
+    change = (cand - base) / base
+    if abs(change) <= noise:
+        return "equal"
+    more_is_better = name.rsplit("/", 1)[-1] in HIGHER_IS_BETTER
+    return "better" if (change > 0) == more_is_better else "worse"
 
-    group_w = plot_w / n_groups
-    bar_w = group_w * 0.8 / n_series
-    esc_title = html.escape(title)
-    out = [f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" '
-           f'aria-label="{esc_title}" style="font-family:system-ui,sans-serif;font-size:12px">',
-           f'<text x="{left}" y="22" font-size="15" font-weight="600">{esc_title}</text>']
-    # axis + gridlines
-    if log:
-        lo_dec, hi_dec = math.floor(math.log10(vmin / 2)), math.ceil(math.log10(vmax * 1.15))
-        ticks = [10.0 ** k for k in range(lo_dec, hi_dec + 1)]
-    else:
-        ticks = [vmax * 1.15 * k / 5 for k in range(6)]
-    for t in ticks:
-        if t > vmax * 1.2:
-            continue
-        y = y_of(t)
-        out.append(f'<line x1="{left}" x2="{width - right}" y1="{y:.1f}" y2="{y:.1f}" '
-                   'stroke="#ddd"/>')
-        out.append(f'<text x="{left - 6}" y="{y + 4:.1f}" text-anchor="end" fill="#555">'
-                   f'{_fmt(t)}</text>')
-    mid_y = f"{top + plot_h / 2:.0f}"
-    out.append(f'<text x="14" y="{mid_y}" transform="rotate(-90 14 {mid_y})" '
-               f'text-anchor="middle" fill="#555">{html.escape(unit)}</text>')
-    for gi, g in enumerate(groups):
-        gx = left + gi * group_w + group_w * 0.1
-        for si, (tr, vs) in enumerate(series.items()):
-            v = vs[gi]
-            if v <= 0:
+
+def goal_lines(base: dict[str, float], cand: dict[str, float]) -> list[str]:
+    """Check the goal on both paths; one line per target, ``PASS`` or ``FAIL``."""
+    lines = []
+    for path in ("direct", "link"):
+        for name, target in GOAL.items():
+            ratio = cand[f"{path}/{name}"] / base[f"{path}/{name}"]
+            met = ratio >= target if name in HIGHER_IS_BETTER else ratio <= target
+            bound = f">= {target}" if name in HIGHER_IS_BETTER else f"<= {target}"
+            lines.append(f"{'PASS' if met else 'FAIL'} {path}/{name}: x{ratio:.2f} (goal {bound})")
+    return lines
+
+
+def workload_medians(runs: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    """Return every workload's per-metric median over the runs that have it."""
+    keys = [key for key in runs[0]["workloads"] if all(key in run["workloads"] for run in runs)]
+    return {key: medians([run["workloads"][key] for run in runs]) for key in keys}
+
+
+def pair_tables(base: list[dict[str, Any]], cand: list[dict[str, Any]]) -> str:
+    """Render one Markdown table per pair of parties: every workload metric of both."""
+    before, after = workload_medians(base), workload_medians(cand)
+    out = []
+    for pair in PATH_OF:
+        rows = []
+        for key, got in before.items():
+            kind, its_pair, *rest = key.split("/")
+            if its_pair != pair or key not in after:
                 continue
-            x = gx + si * bar_w
-            y = y_of(v)
-            tip = (f"{html.escape(LABELS.get(tr, tr))} {html.escape(g)}: "
-                   f"{_fmt(v)} {html.escape(unit)}")
-            out.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w - 2:.1f}" '
-                       f'height="{top + plot_h - y:.1f}" fill="{COLORS.get(tr, "#999")}">'
-                       f'<title>{tip}</title></rect>')
-            out.append(f'<text x="{x + bar_w / 2 - 1:.1f}" y="{y - 3:.1f}" text-anchor="middle" '
-                       f'font-size="10" fill="#333">{_fmt(v)}</text>')
-        label_x, label_y = f"{gx + group_w * 0.4:.1f}", top + plot_h + 14
-        out.append(f'<text x="{label_x}" y="{label_y}" text-anchor="end" '
-                   f'transform="rotate(-30 {label_x} {label_y})" fill="#333">'
-                   f'{html.escape(g)}</text>')
-    lx = left
-    for tr in series:
-        out.append(f'<rect x="{lx}" y="{height - 16}" width="12" height="12" '
-                   f'fill="{COLORS.get(tr, "#999")}"/>')
-        out.append(f'<text x="{lx + 16}" y="{height - 6}" fill="#333">'
-                   f'{html.escape(LABELS.get(tr, tr))}</text>')
-        lx += 170
-    out.append("</svg>")
+            for metric in SHOWN[kind]:
+                if metric not in got:
+                    continue
+                old, new = got[metric], after[key][metric]
+                change = f"{(new - old) / old * 100:+.0f}%" if old else "n/a"
+                name = f"{kind} {'/'.join(rest)}"
+                rows.append(f"| {name} | {metric} | {old:.4g} | {new:.4g} | {change} |")
+        if rows:
+            out += [f"### {pair} ({PATH_OF[pair]} path)", "",
+                    "| workload | metric | baseline | candidate | change |",
+                    "|---|---|---:|---:|---:|", *rows, ""]
     return "\n".join(out)
 
 
-def _fmt(v: float) -> str:
-    if v == 0:
-        return "0"
-    if v >= 100:
-        return f"{v:.0f}"
-    if v >= 10:
-        return f"{v:.1f}"
-    if v >= 1:
-        return f"{v:.2f}"
-    return f"{v:.3f}"
-
-
-# ---------------------------------------------------------------- HTML
-
-
-def _table(agg: dict[str, dict[str, dict[str, float]]], workloads: list[str],
-           cols: list[tuple[str, str]], transports: list[str]) -> str:
-    head = "".join(f"<th>{html.escape(c)}</th>" for _, c in cols)
-    rows = [f"<table><thead><tr><th>workload</th><th>transport</th>{head}</tr></thead><tbody>"]
-    for wl in workloads:
-        for i, tr in enumerate(transports):
-            m = agg.get(wl, {}).get(tr)
-            if not m:
-                continue
-            cells = "".join(f"<td>{_fmt(m[k]) if k in m else '–'}</td>" for k, _ in cols)
-            first = ""
-            if i == 0:
-                first = f'<td rowspan="{len(transports)}"><code>{html.escape(wl)}</code></td>'
-            rows.append(f"<tr>{first}<td>{html.escape(LABELS.get(tr, tr))}</td>{cells}</tr>")
-    rows.append("</tbody></table>")
-    return "\n".join(rows)
-
-
-def render(results: dict[str, Any], findings_html: str, results_path: str) -> str:
-    """Build the whole HTML document."""
-    agg = aggregate(results)
-    transports = list(results["config"]["transports"])
-    cfg = results["config"]
-    order = [wl for wl in agg if wl != "idle"]
-    rr = [w for w in order if w in ("connect", "ping", "models")]
-    bursts_flood = [w for w in order if w.startswith("burst") and w.endswith("_g0")]
-    bursts_paced = [w for w in order if w.startswith("burst") and not w.endswith("_g0")]
-    tasks = [w for w in order if w.startswith("task")]
-
-    def chart(title: str, wls: list[str], metric: str, unit: str, log: bool = False) -> str:
-        series = {tr: [agg[w].get(tr, {}).get(metric, 0.0) for w in wls] for tr in transports}
-        return bar_chart(title, wls, series, unit, log=log)
-
-    charts = [
-        chart("Command round trips: p50 latency", rr, "p50_ms", "ms", log=True),
-        chart("Command round trips: p95 latency", rr, "p95_ms", "ms", log=True),
-        chart("Command round trips: daemon CPU per round trip", rr, "daemon_us_per_msg",
-              "µs CPU / round trip", log=True),
-        chart("Paced broadcast (500 events/s): one-way p95 latency", bursts_paced, "p95_ms", "ms"),
-        chart("Paced broadcast: daemon CPU per delivered event", bursts_paced, "daemon_us_per_msg",
-              "µs CPU / event"),
-        chart("Flood broadcast: delivered events per second (all clients)", bursts_flood,
-              "events_per_s", "events / s"),
-        chart("Flood broadcast: daemon CPU per delivered event", bursts_flood, "daemon_us_per_msg",
-              "µs CPU / event"),
-        chart("Real agent task: text_delta one-way p95 latency", tasks, "p95_ms", "ms", log=True),
-        chart("Real agent task: daemon CPU during the task", tasks, "daemon_cpu_s", "CPU seconds"),
-        chart("Real agent task: wall time", tasks, "task_wall_s", "s"),
-        chart("Daemon peak RSS during each workload", order, "rss_peak_mb", "MB"),
-    ]
-    idle = agg.get("idle", {})
-    idle_rows = "".join(
-        f"<tr><td>{html.escape(LABELS.get(tr, tr))}</td><td>{_fmt(m['daemon_cpu_pct'])} %</td>"
-        f"<td>{_fmt(m['rss_after_mb'])} MB</td></tr>" for tr, m in idle.items())
-    lat_cols = [("p50_ms", "p50 ms"), ("p95_ms", "p95 ms"), ("p99_ms", "p99 ms"),
-                ("max_ms", "max ms"), ("daemon_cpu_pct", "daemon CPU %"),
-                ("daemon_us_per_msg", "daemon µs/round trip"), ("client_cpu_pct", "client CPU %"),
-                ("rss_peak_mb", "daemon peak RSS MB")]
-    burst_cols = lat_cols[:4] + [
-        ("events_per_s", "events/s"), ("daemon_cpu_pct", "daemon CPU %"),
-        ("daemon_us_per_msg", "daemon µs/event"), ("client_cpu_pct", "client CPU %"),
-        ("bytes_in_mb", "MB received"), ("rss_peak_mb", "peak RSS MB")]
-    task_cols = lat_cols[:3] + [
-        ("viewer_p95_ms", "viewers p95 ms"), ("task_wall_s", "task wall s"),
-        ("stream_wall_s", "stream wall s"), ("events", "events to runner"),
-        ("daemon_cpu_s", "daemon CPU s"), ("daemon_cpu_pct", "daemon CPU %"),
-        ("client_cpu_pct", "client CPU %"), ("runner_bytes_mb", "MB to runner"),
-        ("rss_peak_mb", "peak RSS MB")]
-    figs = "\n".join(f"<figure>{c}</figure>" for c in charts if c)
-    template = string.Template((HERE / "report_template.html").read_text())
-    return template.substitute(
-        rounds=cfg["rounds"], python=html.escape(results["python"].split()[0]),
-        findings=findings_html, connects=cfg["connects"], pings=cfg["pings"],
-        models_reqs=cfg["models_reqs"], burst_events=cfg["burst_events"],
-        chunk_chars=cfg["chunk_chars"], idle_rows=idle_rows, figs=figs,
-        rr_table=_table(agg, rr, lat_cols, transports),
-        burst_table=_table(agg, bursts_paced + bursts_flood, burst_cols, transports),
-        task_table=_table(agg, tasks, task_cols, transports),
-        results_path=html.escape(results_path),
-    )
-
-
 def main() -> None:
-    """CLI entry point."""
-    ap = argparse.ArgumentParser()
-    ap.add_argument("results")
-    ap.add_argument("out")
-    ap.add_argument("--findings", default="", help="HTML fragment inserted after the intro")
+    """Print the path metrics of the baseline runs, or compare a candidate's with them."""
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0])
+    ap.add_argument("baseline", nargs="+", help="results of the baseline's runs")
+    ap.add_argument("--candidate", nargs="*", default=[], help="results of the candidate's runs")
+    ap.add_argument("--noise", default="",
+                    help="JSON file of noise floors (default: the baseline's)")
+    ap.add_argument("--markdown", default="", help="write the per-pair tables to this file")
+    ap.add_argument("--json", default="", help="write the path metrics to this file")
     ns = ap.parse_args()
-    results = json.loads(Path(ns.results).read_text())
-    findings = Path(ns.findings).read_text() if ns.findings else ""
-    Path(ns.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(ns.out).write_text(render(results, findings, ns.results))
-    print(ns.out)
+    base_runs = [json.loads(Path(path).read_text(encoding="utf-8")) for path in ns.baseline]
+    cand_runs = [json.loads(Path(path).read_text(encoding="utf-8")) for path in ns.candidate]
+    base_metrics = [path_metrics(run) for run in base_runs]
+    base = medians(base_metrics)
+    noise = (json.loads(Path(ns.noise).read_text(encoding="utf-8")) if ns.noise
+             else noise_floor(base_metrics))
+    if not cand_runs:
+        for name, value in base.items():
+            print(f"{name:32s} {value:12.4g}   noise {noise[name] * 100:5.1f}%")
+        if ns.json:
+            Path(ns.json).write_text(json.dumps({"metrics": base, "noise": noise}, indent=1),
+                                     encoding="utf-8")
+        return
+    cand = medians([path_metrics(run) for run in cand_runs])
+    worse = []
+    for name, value in base.items():
+        if name not in cand:
+            continue
+        how = verdict(name, value, cand[name], noise[name])
+        worse += [name] if how == "worse" else []
+        print(f"{name:32s} {value:12.4g} -> {cand[name]:12.4g}  x{cand[name] / value:5.2f}  "
+              f"noise {noise[name] * 100:5.1f}%  {how}")
+    print("\n".join(goal_lines(base, cand)))
+    print(f"{'PASS' if not worse else 'FAIL'} nothing worse beyond noise"
+          + (f": {', '.join(worse)}" if worse else ""))
+    if ns.json:
+        Path(ns.json).write_text(json.dumps({"metrics": cand, "noise": noise}, indent=1),
+                                 encoding="utf-8")
+    if ns.markdown:
+        Path(ns.markdown).write_text(pair_tables(base_runs, cand_runs), encoding="utf-8")
 
 
 if __name__ == "__main__":

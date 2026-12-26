@@ -135,6 +135,10 @@ _HEADERS_LOCK = threading.Lock()
 class _CapturingAnthropicHandler(BaseHTTPRequestHandler):
     """Captures inbound ``anthropic-beta`` header and replies with two-block SSE."""
 
+    # Bounds every read and write on the connection, so a client that
+    # announces a body it never sends cannot hold the handler thread.
+    timeout = 10
+
     def do_POST(self) -> None:  # noqa: N802 — required HTTP handler name
         length = int(self.headers.get("Content-Length", 0))
         self.rfile.read(length)
@@ -156,11 +160,18 @@ class _CapturingAnthropicHandler(BaseHTTPRequestHandler):
 @pytest.fixture(scope="module")
 def anthropic_server() -> Generator[str]:
     """Start a real HTTP server returning the two-block SSE stream."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _CapturingAnthropicHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    with ThreadingHTTPServer(("127.0.0.1", 0), _CapturingAnthropicHandler) as server:
+        # The connection ``select`` announced may be gone when the serving
+        # loop accepts it; an accept with no deadline then blocks for good,
+        # and ``shutdown``, which waits for the loop, with it.
+        server.socket.settimeout(0.5)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
 
 
 def _build_model(

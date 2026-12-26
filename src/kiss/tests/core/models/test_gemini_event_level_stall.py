@@ -39,9 +39,9 @@ SDK over a real socket, and simply keeps writing blank lines.
 from __future__ import annotations
 
 import socket
+import sys
 import threading
 import time
-from collections.abc import Generator
 from typing import Any
 
 import httpx
@@ -51,10 +51,11 @@ from google.genai import errors
 from kiss.core import stop_signal
 from kiss.core.kiss_error import ContentFilterError
 from kiss.core.models.gemini_model import GeminiModel
+from kiss.core.tool_interrupt import wait_interruptible
+from kiss.tests.conftest import wait_for
 from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
-    serve,
     text_part,
 )
 
@@ -71,12 +72,6 @@ _ANSWER = [chunk([text_part("Done.")], usage=_USAGE, finish_reason="STOP")]
 _OVERLOADED = [{"error": {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}}]
 # Retry delays a test does not notice.
 _QUICK = {"initial_delay": 0.01, "max_delay": 0.01, "jitter": 0.001}
-
-
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
 
 
 def _make_model(
@@ -122,6 +117,21 @@ def _run_bounded(model: GeminiModel) -> tuple[BaseException | None, float]:
             f"not enforced at the event level, only at the byte level"
         )
     return outcome.get("error"), time.monotonic() - started
+
+
+def _asleep_in_backoff(worker: threading.Thread, stop: threading.Event) -> bool:
+    """Whether *worker* is blocked in an ``Event.wait`` slice of a retry wait on *stop*."""
+    frame = sys._current_frames().get(worker.ident or 0)
+    in_slice = False
+    while frame is not None:
+        if frame.f_code is threading.Event.wait.__code__:
+            in_slice = True
+        elif frame.f_code is wait_interruptible.__code__:
+            timeout = frame.f_locals.get("timeout")
+            waiting = isinstance(timeout, float | int) and timeout > 0
+            return in_slice and waiting and frame.f_locals.get("event") is stop
+        frame = frame.f_back
+    return False
 
 
 def _generate_under(
@@ -411,11 +421,10 @@ class TestKeepAliveOnlyStreamStallsOut:
         assert isinstance(error, errors.ServerError) and error.code == 503, f"got {error!r}"
 
     def test_a_failed_connect_is_tried_again_as_a_refusal_is(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, refusing_port: int
     ) -> None:
         """A connect error is retried like a refusal: three attempts wait two backoffs."""
-        with socket.create_server(("127.0.0.1", 0)) as listener:
-            down = f"http://127.0.0.1:{listener.getsockname()[1]}"  # refuses, once closed
+        down = f"http://127.0.0.1:{refusing_port}"
         retry_options = {"attempts": 3, "initial_delay": 0.2, "max_delay": 0.2, "jitter": 0.001}
         model = _make_model(monkeypatch, down, http_options={"retry_options": retry_options})
 
@@ -434,12 +443,14 @@ class TestKeepAliveOnlyStreamStallsOut:
         """A turn waiting to retry leaves at the Stop, and when its headers are overdue.
 
         The SDK slept the backoff in ``time.sleep``, 30 s here, which
-        neither of them ends (audit C5/F2).
+        neither of them ends (audit C5/F2).  Both cases first see the worker
+        asleep in that backoff; then the Stop is pressed, or the header
+        deadline (1 s) ends the 30 s backoff on its own.
         """
         base_url, script = gemini_endpoint
         script.refusals = 1
         script.play(_ANSWER)
-        stall_timeout = _STALL_TIMEOUT if cut == "stop" else 0.2
+        stall_timeout = _STALL_TIMEOUT if cut == "stop" else 1.0
         model = _make_model(
             monkeypatch,
             base_url,
@@ -452,14 +463,17 @@ class TestKeepAliveOnlyStreamStallsOut:
         outcome: dict[str, BaseException] = {}
         worker = threading.Thread(target=_generate_under, args=(stop, model, outcome), daemon=True)
         worker.start()
-        refused_by = time.monotonic() + 10
-        while not script.requests and time.monotonic() < refused_by:
-            time.sleep(0.01)
-        time.sleep(0.3)  # the refusal has been read: the turn is in its backoff
-        if cut == "stop":
+        try:
+            assert wait_for(lambda: _asleep_in_backoff(worker, stop), timeout=10), (
+                "the refused request never reached its retry backoff"
+            )
+            if cut == "stop":
+                stop.set()
+            worker.join(_DEADLINE)  # shorter than the backoff, longer than the header budget
+            assert not worker.is_alive(), "the turn sleeps on in its backoff"
+        finally:
             stop.set()
-        worker.join(_DEADLINE)  # shorter than the backoff, longer than the header budget
-        assert not worker.is_alive(), "the turn sleeps on in its backoff"
+            worker.join(_DEADLINE)
         expected = KeyboardInterrupt if cut == "stop" else TimeoutError
         assert isinstance(outcome.get("error"), expected), f"got {outcome!r}"
         assert len(script.requests) == 1, "the request was sent again after the cut"

@@ -24,8 +24,9 @@ is mocked.
 
 from __future__ import annotations
 
+import shlex
 import threading
-import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -46,9 +47,10 @@ from kiss.core.tool_verdict import (
     call_text,
     refuse,
 )
-from kiss.tests.conftest import host_sed_is_gnu, posix_only
+from kiss.tests.conftest import host_sed_is_gnu, posix_only, wait_for
 from kiss.tests.core import local_anthropic_server as anthropic_server
 from kiss.tests.server.conftest import init_repo
+from kiss.tests.server.pause import Pause, logged
 
 pytestmark = posix_only("the host Bash tool runs bash here-documents")
 
@@ -301,7 +303,7 @@ def test_the_rest_of_a_compound_command_runs_after_the_applied_write(tmp_path: P
     h.call("Read", file_path=str(notes))
     command = "cd app && cat > notes.md <<'EOF' && cat notes.md && pwd\nnew text\nEOF"
     out = h.call("Bash", command=command, description="rewrite, show", timeout_seconds=30)
-    rest = _rest(f"cd {app} && cat notes.md && pwd", "rewrite, show", 30)
+    rest = _rest(f"cd {shlex.quote(str(app))} && cat notes.md && pwd", "rewrite, show", 30)
     assert out == (
         f'Applied as Write(file_path="{notes}", content="new text\\n"), whose result follows:\n'
         f"Successfully wrote 9 characters to {notes}\n"
@@ -553,7 +555,7 @@ def test_without_an_agent_the_tool_runs_the_rest_itself(tmp_path: Path) -> None:
     tools.Read(str(notes))
     command = "cd app && cat > notes.md <<'EOF' && cat notes.md\nnew text\nEOF"
     out = tools.Bash(command, "rewrite, show", timeout_seconds=30)
-    rest = _rest(f"cd {app} && cat notes.md", "rewrite, show", 30)
+    rest = _rest(f"cd {shlex.quote(str(app))} && cat notes.md", "rewrite, show", 30)
     assert out == (
         f'Applied as Write(file_path="{notes}", content="new text\\n"): Successfully wrote 9 '
         f"characters to {notes}\nThen made {call_text('Bash', rest)}, whose result follows:\n"
@@ -580,86 +582,71 @@ def test_without_an_agent_the_tool_runs_the_rest_itself(tmp_path: Path) -> None:
 
 # --- the rest of a long call runs under the call's own prompt-cache keep-alive -----
 
-_PING_THREADS_SEEN: list[int] = []
-"""The prompt-cache ping threads alive while each rest of :func:`Bash` ran."""
+# The rest waits until the gate file holds a verdict: "pinged" once the model
+# server has seen a keep-alive ping (a non-streaming request), "no ping" after 30 s.
+WAIT_FOR_GATE = "while [ ! -s gate ]; do sleep 0.1; done\ncat gate\n"
+GATED_REST = "sh wait_for_gate.sh"
 
 
-def Bash(  # noqa: N802 - registered under the tool's name
-    command: str, description: str, timeout_seconds: float = 300, max_output_chars: int = 8000,
-) -> str:
-    """A ``Bash`` standing in for the host tool: a here-document is redirected, its rest sleeps.
-
-    Args:
-        command: The command; one with a here-document is the rewrite ``sleep 1`` follows.
-        description: The call's description.
-        timeout_seconds: The call's deadline, handed on to the rest.
-        max_output_chars: The call's output budget, handed on to the rest.
-    """
-    if "<<" in command:
-        rest = {
-            "command": "sleep 1", "description": description,
-            "timeout_seconds": timeout_seconds, "max_output_chars": max_output_chars,
-        }
-        raise ToolRedirect(
-            "Write", {"file_path": "notes.md", "content": "new\n"},
-            'Applied as Write(file_path="notes.md", content="new\\n"), whose result follows:',
-            ("Bash", rest),
-        )
-    time.sleep(1.0)
-    _PING_THREADS_SEEN.append(
-        sum(thread.name == "prompt-cache-keepalive" for thread in threading.enumerate())
-    )
-    return "slept"
+def _has_ping(requests: list[dict[str, Any]]) -> bool:
+    return any(not request.get("stream") for request in requests)
 
 
-def Write(file_path: str, content: str) -> str:  # noqa: N802 - registered under the tool's name
-    """A ``Write`` that writes nothing: the redirected call the rest follows.
-
-    Args:
-        file_path: The file.
-        content: Its new text.
-    """
-    return f"Successfully wrote {len(content)} characters to {file_path}"
+def _open_gate(requests: list[dict[str, Any]], gate: Path) -> None:
+    """Write the gate's verdict once the server saw a ping, or after 30 s without one."""
+    gate.write_text("pinged\n" if wait_for(partial(_has_ping, requests)) else "no ping\n")
 
 
 def test_the_rest_of_a_kept_warm_call_starts_no_second_ping_thread(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A long ``Bash`` call pings the prompt cache while it runs; the rest it hands on with the
     same deadline runs inside that call and must not start a second pinger on the model.
     """
     monkeypatch.setattr(keepalive, "KEEP_ALIVE_INTERVAL_SECONDS", 0.3)
     monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "local")
-    _PING_THREADS_SEEN.clear()
+    (tmp_path / "wait_for_gate.sh").write_text(WAIT_FOR_GATE)
+    notes = tmp_path / "notes.md"
+    notes.write_text("old\n")
+    tools = UsefulTools(work_dir=str(tmp_path))
+    tools.Read(str(notes))  # a shown file's rewrite is redirected (a new one is just made)
+    tools.redirect = True
     script = [
         anthropic_server.tool_use_message("Bash", {
-            "command": "cat > notes.md <<'EOF' && sleep 1\nnew\nEOF",
+            "command": f"cat > notes.md <<'EOF' && {GATED_REST}\nnew\nEOF",
             "description": "rewrite, wait", "timeout_seconds": 600,
         }, 20_000, "toolu_1"),
         anthropic_server.tool_use_message("finish", {"result": "<p>done</p>"}, 21_000, "toolu_2"),
     ]
-    with anthropic_server.serve(script) as (url, requests):
+    starts: list[dict[str, Any]] = []
+    with (
+        anthropic_server.serve(script) as (url, requests),
+        Pause(keepalive.PromptCacheKeepAlive._run.__code__, partial(logged, starts)),
+    ):
+        gate = threading.Thread(target=_open_gate, args=(requests, tmp_path / "gate"))
+        gate.start()
         monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
         agent = KISSAgent("redirect-keepalive")
-        agent.run(
-            model_name=anthropic_server.MODEL,
-            prompt_template="Rewrite notes.md and wait, then finish.",
-            tools=[Bash, Write],
-            max_steps=4,
-            max_budget=50.0,
-            verbose=False,
-        )
-    assert _PING_THREADS_SEEN == [1], "the rest ran under the outer call's one ping thread"
-    assert [r for r in requests if not r.get("stream")], "the outer call was kept warm"
-    rest = {
-        "command": "sleep 1", "description": "rewrite, wait",
-        "timeout_seconds": 600, "max_output_chars": 8000,
-    }
+        try:
+            agent.run(
+                model_name=anthropic_server.MODEL,
+                prompt_template="Rewrite notes.md and wait, then finish.",
+                tools=[tools.Bash, tools.Write],
+                max_steps=4,
+                max_budget=50.0,
+                verbose=False,
+            )
+        finally:
+            gate.join(timeout=60)
+    pingers = [frame for frame in starts if frame["self"]._model is agent.model]
+    assert len(pingers) == 1, "the rest ran under the outer call's one ping thread"
+    assert notes.read_text() == "new\n"
     step_two = [r for r in requests if r.get("stream")][1]
     result = step_two["messages"][-1]["content"][0]["content"]
     assert result.startswith(
-        'Applied as Write(file_path="notes.md", content="new\\n"), whose result follows:\n'
-        "Successfully wrote 4 characters to notes.md\n"
-        f"Then made {call_text('Bash', rest)}, whose result follows:\nslept"
+        f'Applied as Write(file_path="{notes}", content="new\\n"), whose result follows:\n'
+        f"Successfully wrote 4 characters to {notes}\n"
+        f"Then made {call_text('Bash', _rest(GATED_REST, 'rewrite, wait', 600))}, "
+        "whose result follows:\npinged\n"
     ), result
     assert agent.tool_calls_made == 1

@@ -14,14 +14,13 @@ after it, its string arguments are typed by the tool's signature, and the
 panel does not show it.
 
 The tests run ``ClaudeCodeModel.generate_and_process_with_tools`` against
-a fake ``claude`` on PATH (marked ``live_cli`` only to opt out of this
-directory's CLI-locator stub; the real CLI is never spawned).
+the ``fake_claude`` stand-in of this directory's conftest (the real CLI is
+never spawned).
 """
 
 from __future__ import annotations
 
 import json
-import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -32,13 +31,6 @@ import pytest
 from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.model import _parse_text_based_tool_calls
 from kiss.core.tool_schema import tool_schema
-from kiss.tests.conftest import install_cli_script
-
-_FAKE_CLAUDE = """#!/usr/bin/env python3
-import sys
-sys.stdin.read()
-sys.stdout.write(open({events!r}, encoding="utf-8").read())
-"""
 
 # The opening of the recorded turn, followed by the kind of imagined
 # continuation that came after it.
@@ -119,17 +111,6 @@ def _delta_lines(text: str, chunk: int) -> list[str]:
     return lines + [json.dumps({"type": "result", "result": text})]
 
 
-@pytest.fixture
-def fake_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Put a ``claude`` on PATH that answers with the events in the returned file."""
-    events = tmp_path / "events.jsonl"
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    install_cli_script(bin_dir / "claude", _FAKE_CLAUDE.format(events=str(events)))
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-    return events
-
-
 def _turn(events: Path, lines: list[str]) -> tuple[list[dict[str, Any]], str, str, ClaudeCodeModel]:
     """Run one tool-bearing turn; return the calls, the content, the panel text and the model."""
     events.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -140,7 +121,6 @@ def _turn(events: Path, lines: list[str]) -> tuple[list[dict[str, Any]], str, st
     return calls, content, "".join(shown), m
 
 
-@pytest.mark.live_cli
 class TestInvokeTurns:
     """End-to-end turns whose answer uses the ``<invoke>`` syntax."""
 

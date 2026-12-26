@@ -23,13 +23,11 @@ import asyncio
 import json
 import shutil
 import tempfile
-import threading
-import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from kiss.agents.sorcar import persistence as th
 from kiss.server.web_server import (
     _MAX_LINE_BYTES,
     _MAX_PROMPT_BYTES,
@@ -38,126 +36,80 @@ from kiss.server.web_server import (
     _version_tuple,
 )
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
-class _LocalHarness(unittest.TestCase):
+async def _close(writer: LocalWriter) -> None:
+    """Close a local connection and wait for its closing handshake."""
+    writer.close()
+    await writer.wait_closed()
+
+
+def _refusal_of(tab_id: str) -> Callable[[dict[str, Any]], bool]:
+    """A frame predicate: the ``error`` frame addressed to *tab_id*."""
+    return lambda frame: frame.get("type") == "error" and frame.get("tabId") == tab_id
+
+
+class _LocalHarness(unittest.IsolatedAsyncioTestCase):
     """Shared local-client harness: a private ``RemoteAccessServer``.
 
-    A background event loop serves the server's loopback-only WSS
+    The test's own event loop serves the server's loopback-only WSS
     listener (``start_private_async``) and persistence is pointed at a
     temp sqlite DB so nothing pollutes the user's real ``~/.kiss``.
+    Each cleanup is registered as its resource is acquired (unittest
+    skips the tear-down when the set-up fails) and runs in reverse:
+    the connections close, the server stops, the database comes back,
+    the directory goes.
     """
 
-    def setUp(self) -> None:
+    async def asyncSetUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-fixer-webserver-")
-
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True,
-        )
-        self.loop_thread.start()
-
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         self.server = RemoteAccessServer(
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_private_async(), self.loop,
-        ).result(timeout=30)
+        await self.server.start_private_async()
+        self.addAsyncCleanup(self.server.stop_async)
 
-        self._writers: list[LocalWriter] = []
-
-    def tearDown(self) -> None:
-        async def _shutdown() -> None:
-            for writer in self._writers:
-                try:
-                    writer.close()
-                    await writer.wait_closed()
-                except Exception:
-                    pass
-            await self.server.stop_async()
-
-        try:
-            asyncio.run_coroutine_threadsafe(
-                _shutdown(), self.loop,
-            ).result(timeout=5)
-        except Exception:
-            pass
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-        th._DB_PATH, th._KISS_DIR = self._saved_persistence
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _open_conn(
-        self,
-    ) -> tuple[LocalWriter, list[str], threading.Event]:
-        """Open a local client; return (writer, received-lines, got-event)."""
-
-        async def _open() -> tuple[LocalReader, LocalWriter]:
-            return await open_local_connection(
-                self.server, limit=_MAX_LINE_BYTES,
-            )
-
-        reader, writer = asyncio.run_coroutine_threadsafe(
-            _open(), self.loop,
-        ).result(timeout=5)
-        self._writers.append(writer)
-
-        received: list[str] = []
-        got = threading.Event()
-
-        async def _drain() -> None:
-            while True:
-                line = await reader.readline()
-                if not line:
-                    return
-                received.append(line.decode("utf-8"))
-                got.set()
-
-        asyncio.run_coroutine_threadsafe(_drain(), self.loop)
-        return writer, received, got
-
-    def _send_line(self, writer: LocalWriter,
-                   cmd: dict[str, Any]) -> None:
-        """Write one JSON command line on *writer* from the test thread."""
-
-        async def _send() -> None:
-            writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-            await writer.drain()
-
-        asyncio.run_coroutine_threadsafe(_send(), self.loop).result(timeout=10)
+    async def _open_conn(self) -> tuple[LocalReader, LocalWriter]:
+        """Open a local client, closed when the test ends."""
+        reader, writer = await open_local_connection(self.server, limit=_MAX_LINE_BYTES)
+        self.addAsyncCleanup(_close, writer)
+        return reader, writer
 
     @staticmethod
-    def _decoded(received: list[str]) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for line in list(received):
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-        return out
+    async def _send_line(writer: LocalWriter, cmd: dict[str, Any]) -> None:
+        """Write one JSON command line on *writer*."""
+        writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
+        await writer.drain()
 
-    def _wait_for(self, predicate: Any, message: str,
-                  timeout: float = 3.0) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if predicate():
-                return
-            time.sleep(0.02)
-        raise AssertionError(message)
+    @staticmethod
+    async def _frames_until(
+        reader: LocalReader,
+        found: Callable[[dict[str, Any]], bool],
+        timeout: float = 10.0,
+    ) -> list[dict[str, Any]]:
+        """Every frame read, each decoded once, through the first that *found* accepts.
+
+        Raises:
+            TimeoutError: No such frame came within *timeout* seconds.
+            AssertionError: The connection closed first.
+        """
+        frames: list[dict[str, Any]] = []
+        async with asyncio.timeout(timeout):
+            while not frames or not found(frames[-1]):
+                line = await reader.readline()
+                assert line, f"the connection closed after {frames}"
+                frames.append(json.loads(line))
+        return frames
 
 
 class TestPromptTruncationIsByteBased(_LocalHarness):
     """``submit`` prompts are capped at ``_MAX_PROMPT_BYTES`` UTF-8
     bytes; an over-cap prompt is refused, not started."""
 
-    def test_multibyte_prompt_truncated_to_byte_cap(self) -> None:
+    async def test_multibyte_prompt_truncated_to_byte_cap(self) -> None:
         """A 400k-char (1.2 MB) '€' prompt is refused by the byte cap."""
         n_chars = 400_000
         prompt = "\u20ac" * n_chars
@@ -171,8 +123,8 @@ class TestPromptTruncationIsByteBased(_LocalHarness):
             "old char-based check would not have refused it",
         )
 
-        writer, received, got = self._open_conn()
-        self._send_line(writer, {
+        reader, writer = await self._open_conn()
+        await self._send_line(writer, {
             "type": "submit",
             "prompt": prompt,
             "promptId": "big-prompt-id",
@@ -181,19 +133,8 @@ class TestPromptTruncationIsByteBased(_LocalHarness):
             "attachments": [],
         })
 
-        def _refusal() -> dict[str, Any] | None:
-            for d in self._decoded(received):
-                if d.get("type") == "error" and d.get("tabId") == "tab-big":
-                    return d
-            return None
-
-        self._wait_for(
-            lambda: _refusal() is not None,
-            "never received the prompt_refused error",
-            timeout=10.0,
-        )
-        refusal = _refusal()
-        assert refusal is not None
+        frames = await self._frames_until(reader, _refusal_of("tab-big"))
+        refusal = frames[-1]
         self.assertEqual(refusal["code"], "prompt_refused")
         # The refusal names the prompt, so the page puts back that one.
         self.assertEqual(refusal["promptIds"], ["big-prompt-id"])
@@ -202,18 +143,15 @@ class TestPromptTruncationIsByteBased(_LocalHarness):
         self.assertIn("limit is 1 MB", refusal["text"])
         # The refusal lowers the tab's optimistic running state first,
         # and nothing was started: no setTaskText echo, no run.
-        types = [
-            d["type"] for d in self._decoded(received)
-            if d.get("tabId") == "tab-big"
-        ]
+        types = [d["type"] for d in frames if d.get("tabId") == "tab-big"]
         self.assertEqual(types[-2:], ["status", "error"], types)
         self.assertNotIn("setTaskText", types)
         self.assertNotIn("clear", types)
 
-    def test_a_prompt_that_is_not_text_is_refused(self) -> None:
+    async def test_a_prompt_that_is_not_text_is_refused(self) -> None:
         """A ``submit`` whose prompt is no string starts no task."""
-        writer, received, _got = self._open_conn()
-        self._send_line(writer, {
+        reader, writer = await self._open_conn()
+        await self._send_line(writer, {
             "type": "submit",
             "prompt": ["not", "text"],
             "promptId": "odd-prompt-id",
@@ -222,27 +160,15 @@ class TestPromptTruncationIsByteBased(_LocalHarness):
             "attachments": [],
         })
 
-        def _refusal() -> dict[str, Any] | None:
-            for d in self._decoded(received):
-                if d.get("type") == "error" and d.get("tabId") == "tab-odd":
-                    return d
-            return None
-
-        self._wait_for(
-            lambda: _refusal() is not None, "never refused", timeout=10.0,
-        )
-        refusal = _refusal()
-        assert refusal is not None
+        frames = await self._frames_until(reader, _refusal_of("tab-odd"))
+        refusal = frames[-1]
         self.assertEqual(refusal["code"], "prompt_refused")
         self.assertIn("must be text", refusal["text"])
-        types = [
-            d["type"] for d in self._decoded(received)
-            if d.get("tabId") == "tab-odd"
-        ]
+        types = [d["type"] for d in frames if d.get("tabId") == "tab-odd"]
         self.assertNotIn("setTaskText", types)
         self.assertNotIn("clear", types)
 
-    def test_lone_surrogate_prompt_does_not_kill_transport(self) -> None:
+    async def test_lone_surrogate_prompt_does_not_kill_transport(self) -> None:
         """JSON permits escaped lone surrogates; prompt sizing must too.
 
         A strict ``prompt.encode('utf-8')`` raises UnicodeEncodeError on
@@ -251,8 +177,8 @@ class TestPromptTruncationIsByteBased(_LocalHarness):
         transports may close their receive loop).
         """
         prompt = "before-\ud800-after"
-        writer, received, _got = self._open_conn()
-        self._send_line(writer, {
+        reader, writer = await self._open_conn()
+        await self._send_line(writer, {
             "type": "submit",
             "prompt": prompt,
             "tabId": "",
@@ -260,18 +186,8 @@ class TestPromptTruncationIsByteBased(_LocalHarness):
             "attachments": [],
         })
 
-        def _echo() -> dict[str, Any] | None:
-            return next(
-                (d for d in self._decoded(received)
-                 if d.get("type") == "setTaskText"),
-                None,
-            )
-
-        self._wait_for(
-            lambda: _echo() is not None,
-            f"lone-surrogate prompt killed the transport; got {received}",
-        )
-        self.assertEqual(_echo().get("text"), prompt)  # type: ignore[union-attr]
+        frames = await self._frames_until(reader, lambda d: d.get("type") == "setTaskText")
+        self.assertEqual(frames[-1].get("text"), prompt)
 
 
 class TestVersionHelpersStrict(unittest.TestCase):

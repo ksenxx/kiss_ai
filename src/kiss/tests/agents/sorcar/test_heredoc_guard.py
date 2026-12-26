@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from shlex import quote
 
 import pytest
 
@@ -31,14 +32,21 @@ from kiss.agents.sorcar.edit_guards import (
 )
 from kiss.agents.sorcar.shell_scan import TooDeepError, simple_commands
 from kiss.agents.sorcar.useful_tools import UsefulTools
+from kiss.core.processes import run_process_group
 from kiss.tests.conftest import host_sed_is_gnu, posix_only
 
 pytestmark = posix_only("the host Bash tool runs bash here-documents")
 
 
 @pytest.fixture
-def work(tmp_path: Path) -> Path:
-    """A work dir holding ``notes.md``, ``my notes.md``, ``sub/log.txt`` and ``sub dir/x.md``."""
+def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A work dir holding ``notes.md``, ``my notes.md``, ``sub/log.txt`` and ``sub dir/x.md``.
+
+    ``Y`` and ``NOPE`` are unset: the commands of these tests ``eval "$Y"`` and test
+    ``$NOPE`` in the tool's shell, which inherits this process's environment.
+    """
+    monkeypatch.delenv("Y", raising=False)
+    monkeypatch.delenv("NOPE", raising=False)
     (tmp_path / "notes.md").write_text("old\n")
     (tmp_path / "my notes.md").write_text("old\n")
     (tmp_path / "sub").mkdir()
@@ -215,9 +223,10 @@ def test_unread_script_fragments_fail_closed(work: Path, command: str) -> None:
 def test_long_quoted_data_does_not_trigger_quadratic_hidden_text_search(work: Path) -> None:
     """A run of '<' without a newline is data, not 60,000 failed regex suffix searches."""
     command = "printf %s '" + "<" * 60_000 + "' > long-data"
-    start = time.monotonic()
+    # CPU time of this thread: a preempted worker does not count (linear: ~6 ms).
+    start = time.thread_time()
     assert heredoc_guard(command, str(work), os.path.lexists) is None
-    assert time.monotonic() - start < 0.1
+    assert time.thread_time() - start < 1.0
     assert "REFUSED" not in UsefulTools(work_dir=str(work)).Bash(command, "long literal data")
     assert (work / "long-data").read_text() == "<" * 60_000
 
@@ -312,7 +321,8 @@ def test_cd_moves_where_relative_targets_resolve(work: Path) -> None:
     assert tools.Bash("{ cd sub; cat >> log.txt <<'EOF'\ntwo\nEOF\n}", "group") == (
         _refusal(log))
     # the ``..`` is the filesystem's to resolve (audit 2026-11-10 S10-F6): the path keeps it
-    assert tools.Bash(f"cd {work}/sub; cat > ../notes.md <<'EOF'\nx\nEOF", "rewrite") == (
+    sub = quote(f"{work}/sub")
+    assert tools.Bash(f"cd {sub}; cat > ../notes.md <<'EOF'\nx\nEOF", "rewrite") == (
         _refusal(f"{work}/sub/../notes.md"))
     assert tools.Bash('cd "sub dir" && cat > x.md <<EOF\nnew\nEOF', "quoted").startswith(
         _refusal(work / "sub dir" / "x.md"))
@@ -348,7 +358,7 @@ def test_cd_moves_where_relative_targets_resolve(work: Path) -> None:
                     "if true; then cd sub; fi; cat >> log.txt <<'EOF'\ntwo\nEOF"):
         assert tools.Bash(command, "unknown dir") == _unresolved("log.txt"), command
     # ...but an absolute one still can.
-    out = tools.Bash(f'cd "$HOME"; cat >> {log} <<EOF\ntwo\nEOF', "absolute")
+    out = tools.Bash(f'cd "$HOME"; cat >> {quote(str(log))} <<EOF\ntwo\nEOF', "absolute")
     assert out == _refusal(log)
     assert log.read_text() == "one\n"
 
@@ -446,7 +456,7 @@ def test_an_exec_sink_is_the_file_its_shell_opened_where_it_opened_it(work: Path
         ("cd sub; exec > ../notes.md; cd ..; cat <<'EOF'\nnew\nEOF",
          _refusal(f"{work}/sub/../notes.md")),
         # a sink opened in a directory only the shell knows stays unknown after a known cd
-        (f'cd "$D"; exec > notes.md; cd {work}/sub; cat <<\'EOF\'\nnew\nEOF',
+        (f'cd "$D"; exec > notes.md; cd {quote(f"{work}/sub")}; cat <<\'EOF\'\nnew\nEOF',
          _unresolved("notes.md")),
         # an exec in a pipeline stage or in the background is a subshell's
         ("exec > notes.md; exec > sub/log2 | cat; cat <<'EOF'\nnew\nEOF", _refusal(notes)),
@@ -705,10 +715,12 @@ def test_a_bare_cd_is_pinned_whatever_cdpath_the_developer_exports(tmp_path: Pat
     that pin where such a ``cd`` leads.  ``conftest.py`` drops it for the session: the test
     of ``cd`` above passes in a nested run started with ``..`` exported."""
     tmp = str(tmp_path)
-    proc = subprocess.run(
+    env = dict(os.environ, TMPDIR=tmp, TMP=tmp, TEMP=tmp, CDPATH="..")
+    env.pop("PYTEST_ADDOPTS", None)  # a parent's --basetemp would be wiped by the child
+    proc = run_process_group(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         f"--basetemp={tmp_path / 'base'}",
          f"{__file__}::test_cd_moves_where_relative_targets_resolve"],
-        env=dict(os.environ, TMPDIR=tmp, TMP=tmp, TEMP=tmp, CDPATH=".."),
-        capture_output=True, text=True, check=False,
+        300, env=env,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr

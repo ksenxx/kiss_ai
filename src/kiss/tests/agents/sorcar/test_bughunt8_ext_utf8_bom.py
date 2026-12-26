@@ -2,6 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (the `isolated_homes` fixture is imported from test_sorcar_skills)
 """Bughunt 8 (SORCAR-EXT): UTF-8 BOM breaks frontmatter parsing.
 
 Windows editors (Notepad, some VS Code configs, PowerShell
@@ -17,20 +18,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from kiss.agents.sorcar.skills import discover_skills
-
-
-@pytest.fixture
-def isolated_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Redirect every user-level config location into *tmp_path*."""
-    monkeypatch.setenv("KISS_HOME", str(tmp_path / ".kisshome"))
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # Path.home() on Windows
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
-    (tmp_path / "project").mkdir()
-    return tmp_path
+from kiss.tests.agents.sorcar.test_sorcar_skills import (  # noqa: F401
+    isolated_homes,
+)
 
 
 def test_bom_skill_file_frontmatter_is_parsed(isolated_homes: Path) -> None:

@@ -2,1460 +2,789 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Regression tests: switching tabs during a running task.
+"""Regression tests, in Chromium, for switching chats while a task runs.
 
-Verifies that backend messages are correctly routed to the executing tab
-(not the active tab) when the user switches tabs mid-task, and that state
-is properly replayed when switching back.
+The daemon tags every event with the chat tab it belongs to.  While the
+user looks at another chat, the events of the running one must be
+routed to that tab (not to the transcript on screen), and the running
+tab must show all of them once the user switches back.
 
-Each test creates a minimal JS environment matching main.js globals, sets up
-two tabs with a task running on tab 1, switches to tab 2, then sends backend
-messages and verifies state isolation.
+The tests run on the page a real daemon serves (``daemon_window`` of
+``test_history_failed_red_cross.py``), at a phone's width: the user
+starts a task in one chat, opens a second chat with the page's "New
+chat" button and goes back through the CHATS list, while the task runs
+on a stand-in model server that follows a script (:class:`ScriptedModel`)
+and holds the task wherever the test wants to look.  A test looks at
+the page once the browser has received the daemon's frames its step
+is about (``await_frame``).  What is on screen is read from the DOM and
+the page's tab list (``window._testApi.openTabs()``).
+
+The cases at the end of the module stay on the static copy of the page
+(``_open_history_page``), fed hand-made events, because no daemon of
+``daemon_window`` brings their situation about in a bounded run; each
+says why in its docstring.
+
+The helpers of the scripted model and of the two-chat page are shared
+with ``test_task_done_switches_to_tab.py``.
 """
 
-import subprocess
-import unittest
-from pathlib import Path
+from __future__ import annotations
 
-_MAIN_JS = (
-    Path(__file__).resolve().parents[3]
-    / "kiss"
-    / "webapp"
-    / "media"
-    / "main.js"
+import contextlib
+import json
+import math
+import re
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from playwright.sync_api import Browser, Page, expect
+
+from kiss.tests.server.parallel_agent_harness import (
+    StandInModelServer,
+    _StandInHandler,
+    finish_response,
+    request_text,
+    tool_call_response,
+    tool_names,
+)
+from kiss.tests.webapp.test_history_failed_red_cross import (
+    DAEMON_S,
+    PAGE_MS,
+    _open_history_page,
+    await_frame,
+    daemon_browser,  # noqa: F401
+    daemon_window,
+    received_so_far,
+    start_task,
 )
 
-_JS_PREAMBLE = r"""
-// --- Minimal DOM stubs ---
-var _elements = {};
-var _doc_html = '';
+Step = tuple[str, str]
+"""One step of a scripted task, as ``(kind, argument)``: ``("bash", command)`` runs a shell
+command, ``("say", text)`` streams *text* as the model's answer, ``("hold", gate)`` keeps the
+task waiting until the test releases *gate*, ``("finish", summary)`` ends the task well,
+``("fail", summary)`` ends it with ``success: false`` and ``("refuse", "")`` has the model
+endpoint answer HTTP 401, which the daemon ends the task on as failed."""
 
-function _makeEl(tag) {
-    var el = {
-        tagName: tag,
-        id: '',
-        className: '',
-        textContent: '',
-        innerHTML: '',
-        style: {},
-        dataset: {},
-        disabled: false,
-        children: [],
-        _listeners: {},
-        classList: {
-            _c: [],
-            add: function(c) { if (this._c.indexOf(c) < 0) this._c.push(c); },
-            remove: function(c) { var i = this._c.indexOf(c); if (i >= 0) this._c.splice(i,1); },
-            contains: function(c) { return this._c.indexOf(c) >= 0; },
-            toggle: function(c) { if (this.contains(c)) this.remove(c); else this.add(c); },
-        },
-        querySelector: function() { return _makeEl('div'); },
-        querySelectorAll: function() { return []; },
-        contains: function() { return false; },
-        appendChild: function(c) { this.children.push(c); },
-        removeChild: function() {},
-        addEventListener: function(t, fn) { this._listeners[t] = fn; },
-        dispatchEvent: function() {},
-        focus: function() {},
-        setSelectionRange: function() {},
-        getBoundingClientRect: function() { return {top:0,left:0,width:100,height:20}; },
-        scrollHeight: 100,
-        scrollTop: 0,
-    };
-    return el;
+_REFUSAL = {"error": {"message": "Incorrect API key provided", "type": "invalid_request_error",
+                      "code": "invalid_api_key"}}
+"""The body of the HTTP 401 a refused request is answered with."""
+
+
+class ModelRefusalError(Exception):
+    """Raised by a ``refuse`` step: the model endpoint answers this request with HTTP 401."""
+
+
+def _bash(command: str) -> dict[str, Any]:
+    """The model's call of the shell *command*."""
+    return tool_call_response("Bash", {"command": command, "description": "scripted step"})
+
+
+def _say(text: str) -> dict[str, Any]:
+    """The model's answer *text*, streamed before a shell command that prints nothing."""
+    answer = _bash("true")
+    answer["choices"][0]["message"]["content"] = text
+    return answer
+
+
+def _fail(summary: str) -> dict[str, Any]:
+    """The model's ``finish`` call that says the task failed."""
+    return tool_call_response("finish", {"success": "false", "summary_in_html": summary})
+
+
+def _refuse(_argument: str) -> dict[str, Any]:
+    """No answer: the endpoint refuses the request."""
+    raise ModelRefusalError
+
+
+_ANSWERS: dict[str, Callable[[str], dict[str, Any]]] = {
+    "bash": _bash, "say": _say, "finish": finish_response, "fail": _fail, "refuse": _refuse,
 }
-
-var document = {
-    getElementById: function(id) {
-        if (!_elements[id]) _elements[id] = _makeEl('div');
-        return _elements[id];
-    },
-    createElement: function(tag) { return _makeEl(tag); },
-    createDocumentFragment: function() {
-        var frag = _makeEl('fragment');
-        frag.appendChild = function(c) { this.children.push(c); return c; };
-        return frag;
-    },
-    body: _makeEl('body'),
-    addEventListener: function() {},
-};
-
-// Pre-create needed elements
-var _outputEl = _makeEl('div'); _outputEl.id = 'output';
-_elements['output'] = _outputEl;
-_elements['welcome'] = _makeEl('div');
-_elements['task-input'] = _makeEl('textarea');
-_elements['send-btn'] = _makeEl('button');
-_elements['stop-btn'] = _makeEl('button');
-_elements['upload-btn'] = _makeEl('button');
-_elements['model-btn'] = _makeEl('button');
-_elements['model-dropdown'] = _makeEl('div');
-_elements['model-search'] = _makeEl('input');
-_elements['model-list'] = _makeEl('div');
-_elements['model-name'] = _makeEl('span');
-_elements['file-chips'] = _makeEl('div');
-_elements['status-text'] = _makeEl('span');
-_elements['status-tokens'] = _makeEl('span');
-_elements['status-budget'] = _makeEl('span');
-_elements['sidebar'] = _makeEl('div');
-_elements['history-search'] = _makeEl('input');
-_elements['task-panel'] = _makeEl('div');
-_elements['tab-bar'] = _makeEl('div');
-_elements['tab-list'] = _makeEl('div');
-_elements['merge-toolbar'] = _makeEl('div');
-_elements['worktree-bar'] = _makeEl('div');
-_elements['cfg-use-worktree'] = _makeEl('input');
-_elements['cfg-use-parallel'] = _makeEl('input');
-_elements['clear-btn'] = _makeEl('span');
-_elements['ghost-text'] = _makeEl('div');
-var _savedState = null;
-var _postedMessages = [];
-
-function acquireTransport() {
-    return {
-        setState: function(s) { _savedState = s; },
-        getState: function() { return _savedState; },
-        postMessage: function(m) { _postedMessages.push(m); },
-    };
-}
-
-var window = { addEventListener: function() {} };
-var requestAnimationFrame = function(fn) { fn(); return 1; };
-var cancelAnimationFrame = function() {};
-var setTimeout = function(fn) { fn(); return 1; };
-var setInterval = function() { return 1; };
-var clearInterval = function() {};
-var clearTimeout = function() {};
-var MutationObserver = function() {
-    return { observe: function() {}, disconnect: function() {} };
-};
-var navigator = { platform: 'test' };
-var DOMParser = function() {
-    return { parseFromString: function() { return { body: { childNodes: [] } }; } };
-};
-var Event = function() {};
-var KeyboardEvent = function() {};
-var Blob = function() {};
-var URL = { createObjectURL: function() { return ''; }, revokeObjectURL: function() {} };
-var hljs = { highlightElement: function() {} };
-var console = {
-    log: function() {},
-    error: function() {},
-    warn: function() {},
-};
-var CSS = { supports: function() { return false; } };
-"""
+"""What the model answers for each kind of step but ``hold``."""
 
 
-def _run_node(script: str) -> subprocess.CompletedProcess[str]:
-    """Run a JS script in Node.js and return the result."""
-    return subprocess.run(
-        ["node", "-e", script],
-        capture_output=True,
-        text=True,
-        timeout=15,
+class ScriptedModel:
+    """The answers of a stand-in model server: every task follows the script its text names.
+
+    A script is found by its name, which the task's text holds: the name
+    that stands last in a request wins, because a chat's earlier tasks
+    are quoted before the task at hand.  Each request of a task is
+    answered with the task's next step; a ``hold`` step answers nothing
+    and keeps the request waiting for the test instead, so the task
+    runs until then.  A task whose script is used up finishes, and so
+    does the daemon's own task updater at once.
+    """
+
+    def __init__(self, scripts: dict[str, list[Step]]) -> None:
+        """Take the scripts, by the name a task's text holds."""
+        self._scripts = scripts
+        self._next = dict.fromkeys(scripts, 0)
+        gates = [gate for script in scripts.values() for kind, gate in script if kind == "hold"]
+        self._reached = {gate: threading.Event() for gate in gates}
+        self._released = {gate: threading.Event() for gate in gates}
+        self._lock = threading.Lock()
+
+    def _take_step(self, name: str) -> Step:
+        """Return the next step of the script *name*, ``finish`` once it is used up."""
+        script = self._scripts[name]
+        with self._lock:
+            position = self._next[name]
+            self._next[name] = position + 1
+        return script[position] if position < len(script) else ("finish", "done")
+
+    def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Answer one chat-completions *request* of the daemon.
+
+        Raises:
+            ModelRefusalError: For a ``refuse`` step.
+        """
+        text = request_text(request)
+        if "task_context" in tool_names(request):
+            return finish_response("an update")
+        name = max(self._scripts, key=text.rfind)
+        if text.rfind(name) < 0:
+            return finish_response("done")
+        kind, argument = self._take_step(name)
+        while kind == "hold":
+            self._reached[argument].set()
+            # A minute at most, so that a test that never releases the
+            # gate keeps no request open for longer.
+            self._released[argument].wait(60)
+            kind, argument = self._take_step(name)
+        return _ANSWERS[kind](argument)
+
+    def wait_held(self, gate: str) -> None:
+        """Wait until a task is held at *gate*: its steps before ran.
+
+        Running a started task up to its gate is the daemon's part alone, so
+        the wait has ``DAEMON_S``.
+        """
+        assert self._reached[gate].wait(DAEMON_S), f"no task reached the gate {gate!r}"
+
+    def release(self, gate: str) -> None:
+        """Let the task held at *gate* go on."""
+        self._released[gate].set()
+
+    def release_all(self) -> None:
+        """Let every held task go on (the end of a test)."""
+        for released in self._released.values():
+            released.set()
+
+
+class _RefusingHandler(_StandInHandler):
+    """The stand-in's handler, which answers a request its responder refuses with HTTP 401."""
+
+    def do_POST(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler API
+        """Answer a request as the stand-in does, or with HTTP 401 when it is refused."""
+        try:
+            super().do_POST()
+        except ModelRefusalError:
+            body = json.dumps(_REFUSAL).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # The daemon stopped the task whose request was held: nobody reads the answer.
+            pass
+
+
+class _RefusingModelServer(StandInModelServer):
+    """A stand-in model server whose responder may refuse a request (:class:`ModelRefusalError`)."""
+
+    handler_class = _RefusingHandler
+
+
+@contextlib.contextmanager
+def scripted_model(scripts: dict[str, list[Step]]) -> Iterator[tuple[str, ScriptedModel]]:
+    """Run a stand-in model server whose tasks follow *scripts* (:class:`ScriptedModel`).
+
+    Yields:
+        Its address, for ``daemon_page``, and the model, whose gates
+        the test releases.  Every held task is let go and the server
+        stopped when the block ends.
+    """
+    model = ScriptedModel(scripts)
+    server = _RefusingModelServer(model)
+    try:
+        yield server.url, model
+    finally:
+        model.release_all()
+        server.stop()
+
+
+def active_tab(page: Page) -> str:
+    """The id of the tab on screen."""
+    return str(page.evaluate("() => window._testApi.getActiveTabId()"))
+
+
+def tab_record(page: Page, tab_id: str) -> dict[str, Any]:
+    """The page's record of *tab_id* in its open-tab list."""
+    record = page.evaluate("id => window._testApi.openTabs().find(tab => tab.id === id)", tab_id)
+    assert record, f"the page has no tab {tab_id}"
+    return dict(record)
+
+
+def wait_for_tab(page: Page, tab_id: str, running: bool) -> None:
+    """Wait until the page's record of *tab_id* says *running*.
+
+    This is the page's part of the step (``PAGE_MS``, the bound the
+    static page gave the same predicate): the caller has first waited
+    for the daemon's ``status`` of the tab (``await_frame``).
+    """
+    page.wait_for_function(
+        """([id, running]) => {
+          const tab = window._testApi.openTabs().find(tab => tab.id === id);
+          return !!tab && tab.isRunning === running;
+        }""",
+        arg=[tab_id, running], timeout=PAGE_MS,
     )
 
 
-def _make_test_script(test_body: str) -> str:
-    """Build a full Node.js script: preamble + test body."""
-    return _JS_PREAMBLE + "\n" + test_body
+def open_new_chat(page: Page) -> str:
+    """Open a second chat with the page's "New chat" button; return its tab id.
 
-
-def _extract_function(js: str, name: str) -> str:
-    """Extract a top-level (IIFE-scope) function's full source from main.js.
-
-    Slices from ``function <name>(`` up to the next sibling function
-    declaration so the real implementation can be evaluated in Node.js
-    behavior tests instead of asserting on source-code substrings.
+    The click is the user's own move: a task that ends in the chat left
+    behind leaves them where they went.
     """
-    idx = js.index("function " + name + "(")
-    end = js.index("\n  function ", idx + 1)
-    return js[idx:end]
-
-
-class TestStatusRunningTabIdGuard(unittest.TestCase):
-    """status handler: per-tab isRunning via findTabByEvt + ev.tabId routing."""
-
-    def test_guard_via_node(self) -> None:
-        """Simulate per-tab isRunning in Node.js — second status message
-        for the same tabId doesn't affect other tabs."""
-        result = _run_node(_make_test_script(r"""
-            var tabs = [
-                { id: 1, isRunning: false },
-                { id: 2, isRunning: false },
-            ];
-            var activeTabId = 1;
-
-            function findTabByEvt(ev) {
-                if (ev && ev.tabId !== undefined) {
-                    return tabs.find(function(t) { return t.id === ev.tabId; }) || null;
-                }
-                return null;
-            }
-
-            // First status:running:true for tab 1
-            var ev1 = { type: 'status', running: true, tabId: 1 };
-            var evTab = findTabByEvt(ev1);
-            if (evTab) evTab.isRunning = !!ev1.running;
-
-            // User switches to tab 2
-            activeTabId = 2;
-
-            // Second status:running:true for tab 1 (from Python backend, delayed)
-            var ev2 = { type: 'status', running: true, tabId: 1 };
-            evTab = findTabByEvt(ev2);
-            if (evTab) evTab.isRunning = !!ev2.running;
-
-            // Tab 1 is still running, tab 2 is NOT running
-            if (!tabs[0].isRunning) {
-                process.stdout.write('FAIL: tab1 should be running');
-                process.exit(1);
-            }
-            if (tabs[1].isRunning) {
-                process.stdout.write('FAIL: tab2 should not be running');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-
-class TestClearGuard(unittest.TestCase):
-    """clear handler: only clears output when on running tab."""
-
-    def test_clear_skipped_on_wrong_tab(self) -> None:
-        result = _run_node(_make_test_script(r"""
-            var runningTabId = 1;
-            var activeTabId = 2;
-            var cleared = false;
-
-            // Simulate clear handler guard
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                cleared = true;
-            }
-
-            if (cleared) {
-                process.stdout.write('FAIL: clear ran on wrong tab');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-    def test_clear_runs_on_correct_tab(self) -> None:
-        result = _run_node(_make_test_script(r"""
-            var runningTabId = 1;
-            var activeTabId = 1;
-            var cleared = false;
-
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                cleared = true;
-            }
-
-            if (!cleared) {
-                process.stdout.write('FAIL: clear did not run on correct tab');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-    def test_clear_runs_when_no_task(self) -> None:
-        """When runningTabId is -1 (no task), clear should still work."""
-        result = _run_node(_make_test_script(r"""
-            var runningTabId = -1;
-            var activeTabId = 1;
-            var cleared = false;
-
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                cleared = true;
-            }
-
-            if (!cleared) {
-                process.stdout.write('FAIL: clear should run when no task');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-
-class TestSetTaskTextGuard(unittest.TestCase):
-    """setTaskText handler: updates running tab's saved state on wrong tab."""
-
-    def test_task_text_updates_running_tab_not_active(self) -> None:
-        result = _run_node(_make_test_script(r"""
-            var t1 = { id: 1, title: 'new chat', chatId: '' };
-            t1.taskPanelHTML = ''; t1.taskPanelVisible = false;
-            var t2 = { id: 2, title: 'idle', chatId: '' };
-            t2.taskPanelHTML = ''; t2.taskPanelVisible = false;
-            var tabs = [t1, t2];
-            var activeTabId = 2;
-            var runningTabId = 1;
-            var currentTaskName = 'idle task';
-
-            var stt = 'Fix the bug in auth.py';
-
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                currentTaskName = stt;
-            } else if (stt && runningTabId > 0) {
-                var runTab = tabs.find(function(t) { return t.id === runningTabId; });
-                if (runTab) {
-                    runTab.title = stt.length > 30 ? stt.substring(0, 30) + '\u2026' : stt;
-                    runTab.taskPanelHTML = stt;
-                    runTab.taskPanelVisible = true;
-                }
-            }
-
-            // Active tab state should be unchanged
-            if (currentTaskName !== 'idle task') {
-                process.stdout.write('FAIL: active tab currentTaskName corrupted');
-                process.exit(1);
-            }
-            // Running tab saved state updated
-            if (tabs[0].title !== 'Fix the bug in auth.py') {
-                process.stdout.write('FAIL: running tab title not set: ' + tabs[0].title);
-                process.exit(1);
-            }
-            if (tabs[0].taskPanelHTML !== 'Fix the bug in auth.py') {
-                process.stdout.write('FAIL: running tab taskPanelHTML not set');
-                process.exit(1);
-            }
-            if (!tabs[0].taskPanelVisible) {
-                process.stdout.write('FAIL: running tab taskPanelVisible not set');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-    def test_long_task_text_truncated_for_running_tab(self) -> None:
-        result = _run_node(_make_test_script(r"""
-            var t1 = { id: 1, title: 'new chat', chatId: '' };
-            t1.taskPanelHTML = ''; t1.taskPanelVisible = false;
-            var tabs = [t1];
-            var activeTabId = 2;
-            var runningTabId = 1;
-
-            var stt = 'This is a very long task description that exceeds thirty characters';
-
-            if (!(runningTabId < 0 || activeTabId === runningTabId)) {
-                if (stt && runningTabId > 0) {
-                    var runTab = tabs.find(function(t) { return t.id === runningTabId; });
-                    if (runTab) {
-                        runTab.title = stt.length > 30 ? stt.substring(0, 30) + '\u2026' : stt;
-                    }
-                }
-            }
-
-            if (tabs[0].title.length !== 31) {
-                var m = 'FAIL: not truncated: ';
-                process.stdout.write(m + tabs[0].title.length);
-                process.exit(1);
-            }
-            if (!tabs[0].title.endsWith('\u2026')) {
-                process.stdout.write('FAIL: title missing ellipsis');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-
-class TestTaskErrorStoppedGuard(unittest.TestCase):
-    """task_error/task_stopped: banner only on running tab, setReady always runs."""
-
-    def test_error_banner_skipped_on_wrong_tab(self) -> None:
-        result = _run_node(_make_test_script(r"""
-            var runningTabId = 1;
-            var activeTabId = 2;
-            var bannerAdded = false;
-            var readyCalled = false;
-
-            // Simulate the guard
-            var isErr = true;
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                bannerAdded = true;
-            }
-            // setReady always runs
-            readyCalled = true;
-            runningTabId = -1;
-
-            if (bannerAdded) {
-                process.stdout.write('FAIL: banner should not be added on wrong tab');
-                process.exit(1);
-            }
-            if (!readyCalled) {
-                process.stdout.write('FAIL: setReady should always run');
-                process.exit(1);
-            }
-            if (runningTabId !== -1) {
-                process.stdout.write('FAIL: runningTabId should be reset');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-
-class TestFullTabSwitchScenario(unittest.TestCase):
-    """End-to-end scenario: start task on tab 1, switch to tab 2, receive
-    multiple backend messages, switch back to tab 1 — verify state isolation."""
-
-    def test_full_scenario_via_node(self) -> None:
-        result = _run_node(_make_test_script(r"""
-            // --- Tab state setup (matching main.js) ---
-            var tabIdCounter = 0;
-            var tabs = [];
-            var activeTabId = -1;
-            var runningTabId = -1;
-            var currentChatId = '';
-            var currentTaskName = '';
-            var outputLog = [];  // tracks what was "appended" to output
-
-            function makeTab(title) {
-                var id = ++tabIdCounter;
-                return {
-                    id: id,
-                    title: title || 'new chat',
-                    outputHTML: '',
-                    taskPanelHTML: '',
-                    taskPanelVisible: false,
-                    chatId: '',
-                    statusTokensText: '',
-                    statusBudgetText: '',
-                    welcomeVisible: true,
-                };
-            }
-
-            function persistTabState() {}
-
-            function saveCurrentTab() {
-                var tab = tabs.find(function(t) { return t.id === activeTabId; });
-                if (!tab) return;
-                tab.outputHTML = outputLog.join('|');
-                tab.chatId = currentChatId;
-                tab.taskPanelHTML = currentTaskName;
-            }
-
-            function restoreTab(tab) {
-                activeTabId = tab.id;
-                outputLog = tab.outputHTML ? tab.outputHTML.split('|') : [];
-                currentChatId = tab.chatId || '';
-                currentTaskName = tab.taskPanelHTML || '';
-            }
-
-            // ===== Step 1: Create two tabs =====
-            var tab1 = makeTab('new chat');
-            tabs.push(tab1);
-            var tab2 = makeTab('new chat');
-            tabs.push(tab2);
-            activeTabId = tab1.id;
-
-            // ===== Step 2: Start a task on tab 1 =====
-            // First status:running:true from TS
-            runningTabId = -1;
-            if (runningTabId < 0) runningTabId = activeTabId;
-            // runningTabId == 1
-
-            // Backend sends clear
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                outputLog = [];  // cleared
-            }
-
-            // Backend sends setTaskText
-            var stt = 'Fix auth bug';
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                currentTaskName = stt;
-                tab1.title = stt;
-            }
-
-            // Backend sends chatId
-            var newChatId = 'chat-abc';
-            if (runningTabId > 0 && activeTabId !== runningTabId) {
-                var runTab = tabs.find(function(t) { return t.id === runningTabId; });
-                if (runTab) runTab.chatId = newChatId;
-            } else {
-                currentChatId = newChatId;
-            }
-
-            // Some streaming output
-            if (!(runningTabId > 0 && activeTabId !== runningTabId)) {
-                outputLog.push('thinking:analyzing...');
-                outputLog.push('text:Here is the fix');
-            }
-
-            // ===== Step 3: Switch to tab 2 =====
-            saveCurrentTab();
-            restoreTab(tab2);
-            // Now activeTabId == 2, runningTabId == 1
-
-            // ===== Step 4: Backend messages arrive while on tab 2 =====
-            // Second status:running:true (from Python, delayed)
-            if (runningTabId < 0) runningTabId = activeTabId;  // GUARD: no-op
-
-            // clear arrives — should be skipped
-            var clearRan = false;
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                clearRan = true;
-            }
-
-            // setTaskText — should update running tab saved state
-            stt = 'Fix auth bug (updated)';
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                currentTaskName = stt;
-            } else if (stt && runningTabId > 0) {
-                var runTab2 = tabs.find(function(t) { return t.id === runningTabId; });
-                if (runTab2) {
-                    runTab2.title = stt.length > 30 ? stt.substring(0, 30) + '\u2026' : stt;
-                    runTab2.taskPanelHTML = stt;
-                    runTab2.taskPanelVisible = true;
-                }
-            }
-
-            // chatId — should update running tab
-            newChatId = 'chat-def';
-            if (runningTabId > 0 && activeTabId !== runningTabId) {
-                var runTab3 = tabs.find(function(t) { return t.id === runningTabId; });
-                if (runTab3) runTab3.chatId = newChatId;
-            } else {
-                currentChatId = newChatId;
-            }
-
-            // Streaming text — should be skipped
-            if (!(runningTabId > 0 && activeTabId !== runningTabId)) {
-                outputLog.push('text:should not appear');
-            }
-
-            // followup — should be skipped
-            var followupAdded = false;
-            if (!(runningTabId > 0 && activeTabId !== runningTabId)) {
-                followupAdded = true;
-            }
-
-            // merge_data — should be skipped
-            var mergeAdded = false;
-            if (!(runningTabId > 0 && activeTabId !== runningTabId)) {
-                mergeAdded = true;
-            }
-
-            // ===== Step 5: Task completes =====
-            var bannerAdded = false;
-            if (runningTabId < 0 || activeTabId === runningTabId) {
-                bannerAdded = true;
-            }
-            // setReady always runs
-            runningTabId = -1;
-
-            // ===== Verify tab 2 state is clean =====
-            var errors = [];
-
-            if (clearRan) errors.push('clear on wrong tab');
-            if (currentTaskName !== '')
-              errors.push('tab2 taskName: ' + currentTaskName);
-            if (currentChatId !== '')
-              errors.push('tab2 chatId: ' + currentChatId);
-            if (outputLog.length !== 0)
-              errors.push('tab2 output: ' + outputLog.join(','));
-            if (followupAdded) errors.push('followup wrong tab');
-            if (mergeAdded) errors.push('merge wrong tab');
-            if (bannerAdded) errors.push('banner wrong tab');
-
-            // ===== Verify tab 1 saved state =====
-            if (tab1.chatId !== 'chat-def')
-              errors.push('tab1 chatId: ' + tab1.chatId);
-            var expTask = 'Fix auth bug (updated)';
-            if (tab1.taskPanelHTML !== expTask)
-              errors.push('tab1 task: ' + tab1.taskPanelHTML);
-            if (!tab1.taskPanelVisible)
-              errors.push('tab1 visible not set');
-            var expOut = 'thinking:analyzing...|text:Here is the fix';
-            if (tab1.outputHTML !== expOut)
-              errors.push('tab1 output: ' + tab1.outputHTML);
-
-            // ===== Step 6: Switch back to tab 1 =====
-            saveCurrentTab();
-            restoreTab(tab1);
-
-            if (currentChatId !== 'chat-def')
-              errors.push('restored chatId: ' + currentChatId);
-            if (currentTaskName !== expTask)
-              errors.push('restored task: ' + currentTaskName);
-            if (outputLog.length !== 2)
-              errors.push('restored len: ' + outputLog.length);
-            if (runningTabId !== -1)
-              errors.push('runningTabId not -1');
-
-            if (errors.length > 0) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, f"Node test failed:\n{result.stdout}\n{result.stderr}"
-        assert "PASS" in result.stdout
-
-
-class TestCreateNewTabDuringRunningTask(unittest.TestCase):
-    """Creating a new tab (Cmd+T / +) while a task runs on another tab
-    should not affect runningTabId or the running tab's state."""
-
-    def test_new_tab_scenario_via_node(self) -> None:
-        result = _run_node(_make_test_script(r"""
-            var tabIdCounter = 0;
-            var tabs = [];
-            var activeTabId = -1;
-            var runningTabId = -1;
-
-            function makeTab(title) {
-                var id = ++tabIdCounter;
-                return { id: id, title: title || 'new chat', chatId: '' };
-            }
-
-            // Tab 1 running
-            var tab1 = makeTab('running task');
-            tabs.push(tab1);
-            activeTabId = tab1.id;
-            runningTabId = tab1.id;
-
-            // Create new tab (simulating createNewTab)
-            var tab2 = makeTab('new chat');
-            tabs.push(tab2);
-            activeTabId = tab2.id;
-            // setRunningState(false) called but does NOT touch runningTabId
-
-            if (runningTabId !== tab1.id) {
-                var m = 'FAIL: changed to ' + runningTabId;
-                process.stdout.write(m);
-                process.exit(1);
-            }
-            if (activeTabId !== tab2.id) {
-                process.stdout.write('FAIL: activeTabId should be new tab');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-
-class TestMultipleTabsMultipleMessages(unittest.TestCase):
-    """Stress test: rapid message sequence with tab switches."""
-
-    def test_interleaved_messages_and_switches(self) -> None:
-        result = _run_node(_make_test_script(r"""
-            var tabIdCounter = 0;
-            var tabs = [];
-            var activeTabId = -1;
-            var runningTabId = -1;
-            var currentChatId = '';
-            var currentTaskName = '';
-            var outputCounts = {};  // tabId -> count of output events
-
-            function makeTab(title) {
-                var id = ++tabIdCounter;
-                return { id: id, title: title || 'new chat', chatId: '' };
-            }
-
-            // Create 3 tabs
-            for (var i = 0; i < 3; i++) {
-                tabs.push(makeTab('tab ' + (i+1)));
-                outputCounts[i+1] = 0;
-            }
-            activeTabId = 1;
-
-            // Start task on tab 1
-            runningTabId = -1;
-            if (runningTabId < 0) runningTabId = activeTabId;
-
-            // Send 10 streaming events while staying on tab 1
-            for (var j = 0; j < 10; j++) {
-                if (!(runningTabId > 0 && activeTabId !== runningTabId)) {
-                    outputCounts[activeTabId]++;
-                }
-            }
-
-            // Switch to tab 2
-            activeTabId = 2;
-
-            // Send 10 more events — should be skipped
-            for (var j = 0; j < 10; j++) {
-                if (!(runningTabId > 0 && activeTabId !== runningTabId)) {
-                    outputCounts[activeTabId]++;
-                }
-            }
-
-            // Switch to tab 3
-            activeTabId = 3;
-
-            // Send 5 more events — should be skipped
-            for (var j = 0; j < 5; j++) {
-                if (!(runningTabId > 0 && activeTabId !== runningTabId)) {
-                    outputCounts[activeTabId]++;
-                }
-            }
-
-            // Switch back to tab 1
-            activeTabId = 1;
-
-            // Send 5 more events — should go to tab 1
-            for (var j = 0; j < 5; j++) {
-                if (!(runningTabId > 0 && activeTabId !== runningTabId)) {
-                    outputCounts[activeTabId]++;
-                }
-            }
-
-            var errors = [];
-            if (outputCounts[1] !== 15)
-              errors.push('tab1: ' + outputCounts[1]);
-            if (outputCounts[2] !== 0)
-              errors.push('tab2: ' + outputCounts[2]);
-            if (outputCounts[3] !== 0)
-              errors.push('tab3: ' + outputCounts[3]);
-
-            if (errors.length > 0) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, f"Failed:\n{result.stdout}\n{result.stderr}"
-        assert "PASS" in result.stdout
-
-
-class TestSetReadyResetsRunningTabId(unittest.TestCase):
-    """setReady() clears the target tab's running state regardless of
-    which tab is active."""
-
-    js: str
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.js = _MAIN_JS.read_text()
-
-    def test_set_ready_resets_tab_running_state(self) -> None:
-        """Behavior (real ``setReady`` evaluated in Node): completing a
-        BACKGROUND tab flips that tab's ``isRunning`` to false and
-        anchors its ``t0``/``endTs`` to the agent-supplied wall-clock
-        timestamps, without touching the active tab's UI state."""
-        set_ready_src = _extract_function(self.js, "setReady")
-        # setReady delegates the per-tab running flag to the real
-        # setTabRunning helper, so evaluate that too.  Its UI
-        # side-effects fire for the ACTIVE tab (renderStopButton) and
-        # for the chat behind a file on screen (renderContentTabStop,
-        # which the real chatTargetTabId decides), so routing both into
-        # uiCalls keeps the "background completion must not touch
-        # active-tab UI" check honest.
-        set_tab_running_src = _extract_function(self.js, "setTabRunning")
-        chat_target_src = _extract_function(self.js, "chatTargetTabId")
-        result = _run_node(_make_test_script(
-            r"""
-            var tabs = [
-                { id: 1, isRunning: false },
-                { id: 7, isRunning: true, t0: 111, endTs: 0 },
-            ];
-            var activeTabId = 1;
-            var t0 = null;
-            var endTs = 0;
-            function getTab(id) {
-                return tabs.find(function(t) { return t.id === id; }) || null;
-            }
-            var uiCalls = [];
-            function setRunningState(r) { uiCalls.push('setRunningState:' + r); }
-            function stopTimer() { uiCalls.push('stopTimer'); }
-            function removeSpinner() { uiCalls.push('removeSpinner'); }
-            function renderTabBar() {}
-            function renderStopButton() { uiCalls.push('renderStopButton'); }
-            function renderContentTabStop() {
-                uiCalls.push('renderContentTabStop');
-            }
-            var statusText = { textContent: '' };
-            var inp = { focus: function() {} };
-            // setReady() only refocuses the composer on desktop clients
-            // (main.js: `if (!isMobileRemote) inp.focus();`).
-            var isMobileRemote = false;
-            // The Max budget amounts kept for tasks that are starting:
-            // the end of a tab's run gives that tab's up (setTabRunning).
-            var tabBudgetAsks = new Map([[1, 4], [7, 2.5]]);
-            """
-            + chat_target_src
-            + set_tab_running_src
-            + set_ready_src
-            + r"""
-            setReady('4s', 7, 1000, 5000);
-            var bg = getTab(7);
-            if (bg.isRunning !== false) {
-                process.stdout.write('FAIL: background tab still running');
-                process.exit(1);
-            }
-            if (tabBudgetAsks.has(7) || tabBudgetAsks.get(1) !== 4) {
-                process.stdout.write('FAIL: kept amounts after the run');
-                process.exit(1);
-            }
-            if (bg.t0 !== 1000 || bg.endTs !== 5000) {
-                process.stdout.write(
-                    'FAIL: t0/endTs not anchored: ' + bg.t0 + '/' + bg.endTs);
-                process.exit(1);
-            }
-            if (bg.statusTextContent !== '4s') {
-                process.stdout.write('FAIL: done label not persisted on tab');
-                process.exit(1);
-            }
-            // Event targeted a background tab: active-tab UI untouched.
-            if (uiCalls.length !== 0 || statusText.textContent !== '') {
-                process.stdout.write('FAIL: active tab UI touched: ' + uiCalls);
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-            """,
-        ))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-class TestSaveRestorePreservesTabState(unittest.TestCase):
-    """saveCurrentTab/restoreTab cycle preserves all tab-specific state."""
-
-    def test_save_restore_round_trip(self) -> None:
-        result = _run_node(_make_test_script(r"""
-            var tabIdCounter = 0;
-            var tabs = [];
-            var activeTabId = -1;
-            var currentChatId = '';
-            var outputHTML = '';
-
-            function makeTab(title) {
-                var id = ++tabIdCounter;
-                return {
-                    id: id, title: title || 'new chat',
-                    outputHTML: '', chatId: '',
-                    statusTokensText: '', statusBudgetText: '',
-                    welcomeVisible: true,
-                };
-            }
-
-            // Tab 1 with accumulated state
-            var tab1 = makeTab('task A');
-            tabs.push(tab1);
-            activeTabId = tab1.id;
-            currentChatId = 'chat-001';
-            outputHTML = '<div>Result A</div>';
-
-            // Save tab 1
-            var tab = tabs.find(function(t) { return t.id === activeTabId; });
-            tab.outputHTML = outputHTML;
-            tab.chatId = currentChatId;
-
-            // Create tab 2 and switch
-            var tab2 = makeTab('task B');
-            tabs.push(tab2);
-            activeTabId = tab2.id;
-            currentChatId = 'chat-002';
-            outputHTML = '<div>Result B</div>';
-
-            // Switch back to tab 1 (restore)
-            activeTabId = tab1.id;
-            outputHTML = tab1.outputHTML;
-            currentChatId = tab1.chatId || '';
-
-            var errors = [];
-            if (currentChatId !== 'chat-001') errors.push('chatId not restored: ' + currentChatId);
-            if (outputHTML !== '<div>Result A</div>') errors.push('output not restored');
-
-            if (errors.length > 0) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-
-class TestPerTabIsMerging(unittest.TestCase):
-    """isMerging is saved/restored per tab with guards on merge events."""
-
-    def test_merge_started_auto_switches_via_node(self) -> None:
-        """Behavioral test: merge_started for a bg tab auto-switches to it.
-
-        Simulates the merge_started handler logic: when merge_started fires
-        for a background tab, it sets isMerging on the tab then calls
-        switchToTab to bring it to the foreground.
-        """
-        result = _run_node(_make_test_script(r"""
-            var tabs = [
-                { id: 'tab-A', isMerging: false, mergeToolbarEl: null,
-                  isRunning: true, outputFragment: null },
-                { id: 'tab-B', isMerging: false, mergeToolbarEl: null,
-                  isRunning: false, outputFragment: null },
-            ];
-            var activeTabId = 'tab-B';
-            var switchedTo = null;
-
-            // Stub switchToTab to record what it was called with
-            function switchToTab(tabId) { switchedTo = tabId; activeTabId = tabId; }
-
-            // Simulate merge_started handler for background tab-A
-            var ev = { type: 'merge_started', tabId: 'tab-A' };
-            if (ev.tabId !== undefined && ev.tabId !== activeTabId) {
-                var bgMergeTab = tabs.find(function(t) { return t.id === ev.tabId; });
-                if (bgMergeTab) {
-                    bgMergeTab.isMerging = true;
-                    switchToTab(ev.tabId);
-                }
-            }
-
-            var errors = [];
-            if (tabs[0].isMerging !== true)
-                errors.push('tab-A isMerging should be true');
-            if (switchedTo !== 'tab-A')
-                errors.push('should have switched to tab-A, got ' + switchedTo);
-            if (activeTabId !== 'tab-A')
-                errors.push('activeTabId should be tab-A, got ' + activeTabId);
-            if (tabs[1].isMerging !== false)
-                errors.push('tab-B should be unaffected');
-
-            if (errors.length > 0) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-class TestPerTabT0(unittest.TestCase):
-    """t0 (timer start) is saved/restored per tab."""
-
-    js: str
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.js = _MAIN_JS.read_text()
-
-    def test_switch_to_non_running_tab_clears_t0(self) -> None:
-        """Behavior (real ``switchToTab`` evaluated in Node): switching
-        to a non-running tab stops the live timer and flips the running
-        state to false, while the restored ``t0``/``endTs`` anchors are
-        KEPT so the tab can render the time taken ("Xm Ys") from agent
-        wall-clock."""
-        switch_src = _extract_function(self.js, "switchToTab")
-        # switchToTab delegates its activation tail (restore, running
-        # state, timers, chevron, focus) to activateAdjacentTab, so the
-        # real delegate is evaluated too: the asserted behavior stays
-        # the same.
-        activate_src = _extract_function(self.js, "activateAdjacentTab")
-        result = _run_node(_make_test_script(
-            r"""
-            var tabs = [
-                { id: 1, isRunning: true, panelsExpandedMap: {} },
-                { id: 2, isRunning: false, t0: 1000, endTs: 5000,
-                  panelsExpandedMap: {} },
-            ];
-            var activeTabId = 1;
-            var isRunning = true;
-            var timerRunning = true;
-            var t0 = 999;
-            var endTs = 0;
-            var currentTaskName = 'task';
-            function getTab(id) {
-                return tabs.find(function(t) { return t.id === id; }) || null;
-            }
-            function saveCurrentTab() {}
-            function restoreTab(tab) {
-                // Mirrors the real restoreTab contract (covered by
-                // test_restore_restores_t0): per-tab anchors restored.
-                activeTabId = tab.id;
-                t0 = tab.t0;
-                endTs = tab.endTs;
-            }
-            function showContentTab() {}
-            function renderTabBar() {}
-            function persistTabState() {}
-            function setRunningState(r) {
-                isRunning = r;
-                if (r) timerRunning = true;
-                else { stopTimer(); removeSpinner(); }
-            }
-            function stopTimer() { timerRunning = false; }
-            function removeSpinner() {}
-            function applyChevronState() {}
-            function focusInputWithRetry() {}
-            // activateAdjacentTab folds the restored tab's older
-            // transcript panels (a DOM pass over the output container
-            // O); irrelevant to the timer/anchor contract under test.
-            var O = null;
-            function collapseOlderPanels() {}
-            // Both tabs belong to the current workspace, so neither is
-            // hidden (isTabHidden only hides other-workspace tabs).
-            function isTabHidden() { return false; }
-            // activateAdjacentTab asks the daemon for a transcript it
-            // withheld on reconnect; neither tab here has one pending.
-            function requestDeferredReplay() {}
-            // switchToTab ends by folding or unfolding a phone's
-            // composer for the chat now on screen; this page is not a
-            // phone's, where the real function returns at once.
-            function syncMobileInputDrawer() {}
-            """
-            + switch_src
-            + "\n"
-            + activate_src
-            + r"""
-            switchToTab(2);
-            if (isRunning !== false) {
-                process.stdout.write('FAIL: running state not cleared');
-                process.exit(1);
-            }
-            if (timerRunning) {
-                process.stdout.write('FAIL: timer still ticking');
-                process.exit(1);
-            }
-            // Restored anchors must be preserved (not nulled) so the
-            // idle tab renders its done duration.
-            if (t0 !== 1000 || endTs !== 5000) {
-                process.stdout.write(
-                    'FAIL: restored anchors clobbered: ' + t0 + '/' + endTs);
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-            """,
-        ))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-    def test_set_ready_clears_running_tab_t0(self) -> None:
-        """Behavior (real ``setReady`` evaluated in Node): completing
-        the ACTIVE tab stops the timer and re-anchors the global
-        ``t0``/``endTs`` to the agent-supplied timestamps; without
-        timestamps the existing ``t0`` is preserved and ``endTs``
-        falls back to the local clock."""
-        set_ready_src = _extract_function(self.js, "setReady")
-        # setReady clears the tab's running flag through the real
-        # setTabRunning helper; renderStopButton (its active-tab UI
-        # side-effect) is stubbed out.
-        set_tab_running_src = _extract_function(self.js, "setTabRunning")
-        # Completing the ACTIVE tab refocuses the composer unless the
-        # real composerFocusWouldSteal (and its isTextEntry,
-        # signinWindowOpen and openPopoverIn helpers) says another field,
-        # an open sheet or an open menu owns the keyboard.
-        focus_steal_src = _extract_function(self.js, "composerFocusWouldSteal")
-        is_text_entry_src = _extract_function(self.js, "isTextEntry")
-        # No menu is open here: the page's query for one finds nothing.
-        open_popover_src = _extract_function(self.js, "openPopoverIn")
-        # An open sign-in window counts too; the page has none here
-        # (signinModal is null).
-        signin_open_src = _extract_function(self.js, "signinWindowOpen")
-        # ...nor when the keyboard is in the content pane (the editor, a
-        # terminal or browser screen); there is no content area here.
-        content_focus_src = _extract_function(self.js, "contentViewHasFocus")
-        result = _run_node(_make_test_script(
-            r"""
-            var signinModal = null;
-            var contentArea = null;
-            var tabs = [{ id: 1, isRunning: true, t0: 111, endTs: 0 }];
-            var activeTabId = 1;
-            var t0 = 111;
-            var endTs = 0;
-            function getTab(id) {
-                return tabs.find(function(t) { return t.id === id; }) || null;
-            }
-            var timerRunning = true;
-            var isRunning = true;
-            // Mirrors main.js: setRunningState(false) is what stops the
-            // timer and removes the spinner; setReady relies on it.
-            function setRunningState(r) {
-                isRunning = r;
-                if (!r) { stopTimer(); removeSpinner(); }
-            }
-            function stopTimer() { timerRunning = false; }
-            function removeSpinner() {}
-            function renderTabBar() {}
-            function renderStopButton() {}
-            var statusText = { textContent: '' };
-            var focusCalls = 0;
-            var inp = { focus: function() { focusCalls++; } };
-            // setReady() only refocuses the composer on desktop clients
-            // and only when nothing else owns the keyboard (main.js:
-            // `if (!isMobileRemote && !composerFocusWouldSteal() &&
-            //      !contentViewHasFocus()) inp.focus();`).
-            var isMobileRemote = false;
-            // No Max budget amount is kept for a task that is starting.
-            var tabBudgetAsks = new Map();
-            var openSheets = [];
-            var POPOVERS = true;
-            // Neither menu script is loaded here: the page's own
-            // bindings for a tree menu and a content menu it lacks.
-            var treeMenu = null;
-            var parentContentContextMenu = null;
-            document.activeElement = document.body;
-            document.querySelector = function() { return null; };
-            """
-            + set_tab_running_src
-            + is_text_entry_src
-            + signin_open_src
-            + open_popover_src
-            + focus_steal_src
-            + content_focus_src
-            + set_ready_src
-            + r"""
-            setReady('4s', 1, 1000, 5000);
-            if (tabs[0].isRunning !== false || isRunning !== false) {
-                process.stdout.write('FAIL: running state not cleared');
-                process.exit(1);
-            }
-            if (timerRunning) {
-                process.stdout.write('FAIL: timer still ticking');
-                process.exit(1);
-            }
-            if (t0 !== 1000 || endTs !== 5000) {
-                process.stdout.write(
-                    'FAIL: anchors not re-anchored: ' + t0 + '/' + endTs);
-                process.exit(1);
-            }
-            if (statusText.textContent !== '4s') {
-                process.stdout.write('FAIL: status label not rendered');
-                process.exit(1);
-            }
-            if (focusCalls !== 1) {
-                process.stdout.write('FAIL: composer not refocused: ' + focusCalls);
-                process.exit(1);
-            }
-            // Legacy fallback: no agent timestamps — keep t0, anchor
-            // endTs to the local clock.  The user is typing in another
-            // field now, so the composer must not steal focus.
-            tabs[0].isRunning = true;
-            timerRunning = true;
-            endTs = 0;
-            document.activeElement = _makeEl('INPUT');
-            setReady('2s', 1);
-            if (focusCalls !== 1) {
-                process.stdout.write('FAIL: composer stole focus: ' + focusCalls);
-                process.exit(1);
-            }
-            if (t0 !== 1000) {
-                process.stdout.write('FAIL: t0 not preserved: ' + t0);
-                process.exit(1);
-            }
-            if (!(endTs > 0)) {
-                process.stdout.write('FAIL: endTs fallback missing');
-                process.exit(1);
-            }
-            if (tabs[0].isRunning !== false || timerRunning) {
-                process.stdout.write('FAIL: second completion not applied');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-            """,
-        ))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-class TestBgTabPanelCreation(unittest.TestCase):
-    """Background tabs must get panels created for streaming events via
-    processOutputEventForBgTab instead of silently dropping them."""
-
-    def test_bg_tab_panel_creation_via_node(self) -> None:
-        """Simulate the processOutputEventForBgTab logic in Node.js:
-        streaming events for a bg tab create panels in outputFragment."""
-        result = _run_node(
-            _make_test_script(
-                r"""
-            // Minimal replica of processOutputEventForBgTab logic from main.js
-            function mkS() {
-                return { thinkEl: null, txtEl: null, txtBuf: '', bashPanel: null,
-                         bashBuf: '', bashRaf: 0, lastToolCallEl: null };
-            }
-            function mkEl(tag, cls) {
-                var el = _makeEl(tag);
-                el.className = cls || '';
-                return el;
-            }
-            function addCollapse(p, h) {
-                p.classList.add('collapsible');
-            }
-
-            function processOutputEventForBgTab(ev, tab) {
-                var t = ev.type;
-                if (!tab.outputFragment)
-                    tab.outputFragment = document.createDocumentFragment();
-                var bgLastToolName = tab.streamLastToolName || '';
-                var bgLlmPanel = tab.streamLlmPanel || null;
-                var bgLlmPanelState = tab.streamLlmPanelState || mkS();
-                var bgPendingPanel = tab.streamPendingPanel || false;
-                var bgStepCount = tab.streamStepCount || 0;
-                var bgState = tab.streamState || mkS();
-
-                if (t === 'tool_call') {
-                    bgLastToolName = ev.name || '';
-                    bgLlmPanel = null; bgLlmPanelState = mkS();
-                    bgPendingPanel = false;
-                }
-                if (t === 'tool_result' && bgLastToolName !== 'finish') {
-                    bgPendingPanel = true;
-                }
-                if ((bgPendingPanel || bgStepCount === 0) &&
-                    (t === 'thinking_start' || t === 'text_delta')) {
-                    bgStepCount++;
-                    bgLlmPanel = mkEl('div', 'llm-panel');
-                    var lHdr = mkEl('div', 'llm-panel-hdr');
-                    lHdr.textContent = 'Thoughts';
-                    addCollapse(bgLlmPanel, lHdr);
-                    bgLlmPanel.appendChild(lHdr);
-                    tab.outputFragment.appendChild(bgLlmPanel);
-                    bgLlmPanelState = mkS();
-                    bgPendingPanel = false;
-                }
-                if (t === 'usage_info') {
-                    if (ev.total_tokens != null && ev.cost != null) {
-                        tab.statusTokensText = 'Tokens: ' + ev.total_tokens;
-                        if (ev.cost !== 'N/A') tab.statusBudgetText = 'Cost: ' + ev.cost;
-                    }
-                }
-                if (t === 'result') {
-                    if (ev.step_count) {
-                        bgStepCount = ev.step_count;
-                        tab.statusStepsText = 'Steps: ' + ev.step_count;
-                    }
-                    if (ev.total_tokens)
-                        tab.statusTokensText = 'Tokens: ' + ev.total_tokens;
-                    if (ev.cost && ev.cost !== 'N/A')
-                        tab.statusBudgetText = 'Cost: ' + ev.cost;
-                    if (ev.success === false) tab.lastTaskFailed = true;
-                    // Create result card in fragment
-                    var rc = mkEl('div', 'ev rc');
-                    rc.textContent = ev.text || '';
-                    tab.outputFragment.appendChild(rc);
-                }
-                tab.streamState = bgState;
-                tab.streamLlmPanel = bgLlmPanel;
-                tab.streamLlmPanelState = bgLlmPanelState;
-                tab.streamLastToolName = bgLastToolName;
-                tab.streamPendingPanel = bgPendingPanel;
-                tab.streamStepCount = bgStepCount;
-                tab.welcomeVisible = false;
-            }
-
-            // --- Test scenario ---
-            var tab1 = {
-                id: 'tab-1', isRunning: true, outputFragment: null,
-                streamState: null, streamLlmPanel: null,
-                streamLlmPanelState: null, streamLastToolName: '',
-                streamPendingPanel: false, streamStepCount: 0,
-                statusTokensText: '', statusBudgetText: '',
-                statusStepsText: '', lastTaskFailed: false,
-                welcomeVisible: true,
-            };
-
-            var errors = [];
-
-            // 1. Send tool_result then thinking_start → should create panel
-            processOutputEventForBgTab({type: 'tool_result', content: 'ok'}, tab1);
-            processOutputEventForBgTab({type: 'thinking_start'}, tab1);
-            processOutputEventForBgTab({type: 'thinking_end'}, tab1);
-
-            var frag = tab1.outputFragment;
-            if (!frag || frag.children.length === 0)
-                errors.push('no panel after thinking_start');
-            else if (frag.children[0].className.indexOf('llm-panel') < 0)
-                errors.push('first child not llm-panel: ' + frag.children[0].className);
-            if (tab1.streamStepCount !== 1)
-                errors.push('stepCount not 1: ' + tab1.streamStepCount);
-
-            // 2. Send usage_info → saved on tab, not DOM
-            processOutputEventForBgTab(
-                {type: 'usage_info', total_tokens: 5000, cost: '$1.23'}, tab1);
-            if (tab1.statusTokensText.indexOf('5000') < 0)
-                errors.push('usage tokens not saved: ' + tab1.statusTokensText);
-
-            // 3. Send result → creates rc, saves step_count
-            processOutputEventForBgTab(
-                {type: 'result', text: 'Done', success: true,
-                 total_tokens: 9000, cost: '$2.50', step_count: 5}, tab1);
-            if (tab1.streamStepCount !== 5)
-                errors.push('stepCount not 5: ' + tab1.streamStepCount);
-            var hasRc = false;
-            (tab1.outputFragment.children || []).forEach(function(c) {
-                if (c.className && c.className.indexOf('rc') >= 0) hasRc = true;
-            });
-            if (!hasRc) errors.push('no rc element after result');
-            if (tab1.statusTokensText.indexOf('9000') < 0)
-                errors.push('result tokens not saved: ' + tab1.statusTokensText);
-
-            // 4. welcomeVisible should be false
-            if (tab1.welcomeVisible !== false)
-                errors.push('welcomeVisible not false');
-
-            if (errors.length > 0) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """
-            )
-        )
-        assert result.returncode == 0, f"Node test failed:\n{result.stdout}\n{result.stderr}"
-        assert "PASS" in result.stdout, result.stdout
-
-    def test_bg_tab_first_thought_gets_panel(self) -> None:
-        """stepCount === 0 should trigger a panel even without tool_result."""
-        result = _run_node(
-            _make_test_script(
-                r"""
-            function mkS() {
-                return { thinkEl: null, txtEl: null, txtBuf: '', bashPanel: null,
-                         bashBuf: '', bashRaf: 0, lastToolCallEl: null };
-            }
-            function mkEl(tag, cls) {
-                var el = _makeEl(tag); el.className = cls || ''; return el;
-            }
-            function addCollapse(p, h) { p.classList.add('collapsible'); }
-
-            function processOutputEventForBgTab(ev, tab) {
-                var t = ev.type;
-                if (!tab.outputFragment)
-                    tab.outputFragment = document.createDocumentFragment();
-                var bgStepCount = tab.streamStepCount || 0;
-                var bgPendingPanel = tab.streamPendingPanel || false;
-                var bgLlmPanel = tab.streamLlmPanel || null;
-                var bgLlmPanelState = tab.streamLlmPanelState || mkS();
-                var bgLastToolName = tab.streamLastToolName || '';
-                var bgState = tab.streamState || mkS();
-
-                if (t === 'tool_call') {
-                    bgLastToolName = ev.name || '';
-                    bgLlmPanel = null; bgLlmPanelState = mkS();
-                    bgPendingPanel = false;
-                }
-                if (t === 'tool_result' && bgLastToolName !== 'finish')
-                    bgPendingPanel = true;
-                if ((bgPendingPanel || bgStepCount === 0) &&
-                    (t === 'thinking_start' || t === 'text_delta')) {
-                    bgStepCount++;
-                    bgLlmPanel = mkEl('div', 'llm-panel');
-                    tab.outputFragment.appendChild(bgLlmPanel);
-                    bgPendingPanel = false;
-                }
-                tab.streamStepCount = bgStepCount;
-                tab.streamPendingPanel = bgPendingPanel;
-                tab.streamLlmPanel = bgLlmPanel;
-                tab.streamLastToolName = bgLastToolName;
-            }
-
-            var tab = {
-                id: 't1', outputFragment: null, streamStepCount: 0,
-                streamPendingPanel: false, streamLlmPanel: null,
-                streamLlmPanelState: null, streamLastToolName: '',
-                streamState: null,
-            };
-
-            // First thinking_start with stepCount=0 should create a panel
-            processOutputEventForBgTab({type: 'thinking_start'}, tab);
-            if (!tab.outputFragment || tab.outputFragment.children.length === 0) {
-                process.stdout.write('FAIL: no panel for first thought');
-                process.exit(1);
-            }
-            if (tab.streamStepCount !== 1) {
-                process.stdout.write('FAIL: stepCount not 1');
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """
-            )
-        )
-        assert result.returncode == 0, f"Node test failed:\n{result.stdout}\n{result.stderr}"
-        assert "PASS" in result.stdout, result.stdout
-
-
-class TestMergeEndedBgClearsMergeToolbarEl(unittest.TestCase):
-    """Bug fix: merge_ended for background tab must clear mergeToolbarEl.
-
-    Previously, merge_ended only set isMerging=false but left mergeToolbarEl
-    intact.  When the user switched to that tab, restoreTab re-attached the
-    stale merge toolbar even though the merge had ended.
+    left = active_tab(page)
+    page.click("#new-chat-btn")
+    # The page opens the chat by itself, before it tells its daemon.
+    page.wait_for_function(
+        "id => window._testApi.getActiveTabId() !== id", arg=left, timeout=PAGE_MS,
+    )
+    return active_tab(page)
+
+
+def show_chat(page: Page, title: str, tab_id: str) -> None:
+    """Go back to the chat titled *title* through the CHATS list; its tab *tab_id* is on screen.
+
+    A window narrower than 900 px keeps the list in a drawer, which the
+    "Show or hide chats" button opens; the pick is made once it rests.
     """
-
-    def test_merge_ended_bg_clears_merge_toolbar_el_via_node(self) -> None:
-        """Behavioral test: merge_ended for bg tab clears mergeToolbarEl."""
-        result = _run_node(_make_test_script(r"""
-            var tabs = [
-                { id: 'tab-A', isMerging: true, mergeToolbarEl: { id: 'merge-toolbar' } },
-                { id: 'tab-B', isMerging: false, mergeToolbarEl: null },
-            ];
-            var activeTabId = 'tab-B';
-
-            // Simulate merge_ended handler for background tab-A
-            var ev = { type: 'merge_ended', tabId: 'tab-A' };
-            if (ev.tabId !== undefined && ev.tabId !== activeTabId) {
-                var mrt2 = tabs.find(function(t) { return t.id === ev.tabId; });
-                if (mrt2) {
-                    mrt2.isMerging = false;
-                    mrt2.mergeToolbarEl = null;
-                }
-            }
-
-            var errors = [];
-            if (tabs[0].isMerging !== false)
-                errors.push('tab-A isMerging should be false');
-            if (tabs[0].mergeToolbarEl !== null)
-                errors.push('tab-A mergeToolbarEl should be null');
-            if (tabs[1].isMerging !== false)
-                errors.push('tab-B should be unaffected');
-
-            if (errors.length > 0) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
-
-    def test_restore_does_not_show_stale_merge_toolbar(self) -> None:
-        """After merge_ended clears mergeToolbarEl, restoreTab must NOT
-        re-attach a stale merge toolbar."""
-        result = _run_node(_make_test_script(r"""
-            // Tab A had a merge running, toolbar was saved when switching away
-            var tabA = {
-                id: 'tab-A', isMerging: true,
-                mergeToolbarEl: { id: 'merge-toolbar', tagName: 'div' },
-            };
-
-            // merge_ended arrives for bg tab A (the fix)
-            tabA.isMerging = false;
-            tabA.mergeToolbarEl = null;
-
-            // Now simulate restoreTab logic
-            var mergeToolbarRestored = false;
-            var showMergeToolbarCalled = false;
-
-            if (tabA.mergeToolbarEl) {
-                mergeToolbarRestored = true;
-            } else if (tabA.isMerging) {
-                showMergeToolbarCalled = true;
-            }
-
-            var errors = [];
-            if (mergeToolbarRestored)
-                errors.push('stale merge toolbar was restored');
-            if (showMergeToolbarCalled)
-                errors.push('showMergeToolbar called after merge ended');
-
-            if (errors.length > 0) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-        """))
-        assert result.returncode == 0, result.stderr
-        assert "PASS" in result.stdout
+    if not page.evaluate("matchMedia('(min-width: 900px)').matches"):
+        page.click("#menu-btn")
+        page.wait_for_function(
+            "() => document.getElementById('sidebar').getAnimations().length === 0",
+            timeout=PAGE_MS,
+        )
+    page.locator("#history-list .history-chat-header", has_text=title).click()
+    # The chat's tab is open in this page: the click puts it on screen without the daemon.
+    page.wait_for_function(
+        "id => window._testApi.getActiveTabId() === id", arg=tab_id, timeout=PAGE_MS,
+    )
 
 
-if __name__ == "__main__":
-    unittest.main()
+_LONG_TASK = "Rewrite the billing exporter so that it streams rows to S3"
+_DURATION = re.compile(r"(?:(\d+)m )?(\d+)s")
+"""The time an ended task took, as the status line words it: ``4s``, ``1m 4s``."""
+_WORKER_LINES = ["worker first line", "worker bg line", "worker answer", "worker last line"]
+"""What the long task prints and answers, in order."""
+_SHOWS_ALL_JS = """lines => {
+  const shown = document.getElementById('output').textContent;
+  return lines.every(line => shown.includes(line));
+}"""
+"""Whether the transcript on screen holds every one of the lines handed in."""
+_NOTE_HANDED_JS = """tabId => {
+  window.__handed = [];
+  window.addEventListener('message', event => {
+    if (event.data && event.data.tabId === tabId) window.__handed.push(event.data);
+  });
+}"""
+"""Keep, from now on, the daemon's events for the tab handed in that the page's code is handed:
+``transport.js`` hands ``main.js`` every frame as a ``message`` event of the window.  This
+listener stands behind the page's own, so the page has dealt with an event that it holds.  A
+chat off screen keeps its transcript out of the document (``tab.outputFragment``), where no
+test reads it: this is how a test knows that the page was handed that chat's events."""
+_HANDED_JS = """events => events.every(([kind, text]) => window.__handed.some(
+  event => event.type === kind && event.text === text))"""
+"""Whether the page's code was handed every one of the events ``[type, text]`` handed in."""
+_HELD_S = 2.1
+"""Seconds a held task waits before its release: its run then took two whole seconds at
+least, and a status line that says ``0s`` or ``1s`` whatever a run took is not its time."""
+_WATCH_MS = 500
+"""Milliseconds a test watches the page after frames that must change nothing on it."""
+
+
+def _screen(page: Page) -> dict[str, str]:
+    """The transcript and status line on screen."""
+    return dict(page.evaluate(
+        """() => ({
+          output: document.getElementById('output').innerHTML,
+          status: document.getElementById('status-text').textContent,
+        })"""
+    ))
+
+
+def _rested_screen(page: Page) -> dict[str, str]:
+    """The screen once it rests: read twice, 300 ms apart, with one result (``PAGE_MS`` at most).
+
+    A chat just opened fills in what the daemon answers its first queries with: the
+    caller has waited for those answers (:func:`_open_viewer`).
+    """
+    deadline = time.monotonic() + PAGE_MS / 1000
+    last = _screen(page)
+    while True:
+        page.wait_for_timeout(300)
+        screen = _screen(page)
+        if screen == last:
+            return screen
+        assert time.monotonic() < deadline, "the screen never came to rest"
+        last = screen
+
+
+def _output_text(page: Page) -> str:
+    return str(page.evaluate("() => document.getElementById('output').textContent"))
+
+
+def _shown_seconds(page: Page) -> int:
+    """The time the status line shows for the ended task on screen, in seconds."""
+    status = _screen(page)["status"]
+    match = _DURATION.fullmatch(status)
+    assert match, f"the status line shows no duration: {status!r}"
+    return int(match.group(1) or 0) * 60 + int(match.group(2))
+
+
+def _time_label(done: dict[str, Any]) -> str:
+    """The time of the run that the daemon's event *done* ends, as the page words it
+    (``doneLabelFor`` of ``main.js``): the whole seconds from ``startTs`` to ``endTs``."""
+    seconds = (done["endTs"] - done["startTs"]) // 1000
+    return f"{seconds // 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
+
+
+def _start_worker(
+    page: Page, received: list[str], model: ScriptedModel, task: str, gate: str,
+) -> str:
+    """Start *task* in the chat on screen and wait until it is held at *gate*, its first
+    line of output on screen; return the chat's tab id."""
+    worker = active_tab(page)
+    seen = received_so_far(page, received)
+    start_task(page, task)
+    # The daemon starts the run, has its first command run and sends the page what it printed.
+    await_frame(page, received, "system_output", seen, tabId=worker, text="worker first line\n")
+    expect(page.locator("#output")).to_contain_text("worker first line", timeout=PAGE_MS)
+    model.wait_held(gate)
+    return worker
+
+
+def _open_viewer(page: Page, received: list[str]) -> str:
+    """Open a second chat (:func:`open_new_chat`) and return its tab id, once the daemon has
+    answered what the page asks about it: ``showWelcome`` for the tab, which names its
+    model, then ``remote_url`` for its welcome screen."""
+    seen = received_so_far(page, received)
+    viewer = open_new_chat(page)
+    await_frame(page, received, "showWelcome", seen, tabId=viewer)
+    await_frame(page, received, "remote_url", seen)
+    return viewer
+
+
+def _keep_held(page: Page, since: float) -> None:
+    """Keep the task held since *since* (``time.monotonic()``) waiting until ``_HELD_S`` passed."""
+    page.wait_for_timeout(max(0.0, _HELD_S - (time.monotonic() - since)) * 1000)
+
+
+# A point of the transcript's box that none of its rows is drawn at, from
+# its lower left corner on, measured from the box's corner.  Where the
+# rows stand depends on the fonts of the machine, and the header of a
+# step's panel takes the keyboard when it is pressed.
+_EMPTY_SPOT_JS = """() => {
+  const output = document.getElementById('output'), box = output.getBoundingClientRect();
+  for (let y = box.bottom - 2; y > box.top; y -= 4) {
+    for (let x = box.left + 2; x < box.right; x += 4) {
+      if (document.elementFromPoint(x, y) === output) return {x: x - box.left, y: y - box.top};
+    }
+  }
+  return null;
+}"""
+
+
+def test_background_events_reach_their_tab_only(
+    daemon_browser: Browser, tmp_path: Path,  # noqa: F811
+) -> None:
+    """Output and an answer of the running chat change nothing on the chat on screen;
+    the running chat shows all of its output once the user switches back to it."""
+    script = [("bash", "echo worker first line"), ("hold", "output"),
+              ("bash", "echo worker bg line"), ("say", "worker answer"),
+              ("bash", "echo worker last line"), ("hold", "end"), ("finish", "worker done")]
+    with scripted_model({_LONG_TASK: script}) as (url, model), daemon_window(
+        daemon_browser, tmp_path / "home", [], model_url=url, width=480, height=900,
+    ) as (page, sent, received):
+        worker = _start_worker(page, received, model, _LONG_TASK, "output")
+        viewer = _open_viewer(page, received)
+        before = _rested_screen(page)
+
+        page.evaluate(_NOTE_HANDED_JS, worker)
+        seen = received_so_far(page, received)
+        model.release("output")
+        # The daemon has the task's next steps run and sends the page, in order, what they
+        # print and answer: the ``text_end`` of the answer lies before the last line.
+        events = [["system_output", "worker bg line\n"], ["text_delta", "worker answer"],
+                  ["system_output", "worker last line\n"]]
+        for kind, text in events:
+            await_frame(page, received, kind, seen, tabId=worker, text=text)
+        # The browser's socket has them; the page's code is handed them and deals with them.
+        page.wait_for_function(_HANDED_JS, arg=events, timeout=PAGE_MS)
+        page.wait_for_timeout(_WATCH_MS)
+
+        assert _screen(page) == before
+        assert active_tab(page) == viewer
+        assert tab_record(page, worker)["isRunning"] is True
+        assert tab_record(page, viewer)["isRunning"] is False
+        assert tab_record(page, worker)["title"] == _LONG_TASK[:30] + "\u2026"
+        assert tab_record(page, viewer)["title"] != tab_record(page, worker)["title"]
+
+        show_chat(page, _LONG_TASK[:30], worker)
+        # The transcript is the one the tab kept while it was off screen, where a running
+        # task shows its latest step: the page has asked its daemon for no replay of it.
+        shown = _output_text(page)
+        assert _WORKER_LINES[-1] in shown, shown
+        assert [command for command in sent
+                if command.get("type") == "resumeSession" and command.get("tabId") == worker] == []
+        # The header of the Trajectory panel unfolds the earlier steps, which the page asks
+        # its daemon for: the daemon reads the task's events and sends them (``task_events``).
+        seen = received_so_far(page, received)
+        page.click("#output .trajectory.collapsed > .trajectory-h")
+        await_frame(page, received, "task_events", seen, tabId=worker)
+        page.wait_for_function(_SHOWS_ALL_JS, arg=_WORKER_LINES, timeout=PAGE_MS)
+        shown = _output_text(page)
+        for line in _WORKER_LINES:
+            assert line in shown, (line, shown)
+
+
+@pytest.mark.parametrize(
+    "ending", [("finish", "worker done"), ("refuse", "")], ids=["finished", "failed"],
+)
+def test_background_task_end_leaves_viewer_alone(
+    daemon_browser: Browser, tmp_path: Path, ending: Step,  # noqa: F811
+) -> None:
+    """A task that ends in the chat the user moved away from stops that
+    chat's run and records the time it took on it; the chat on screen, its
+    status line and its run state are untouched.
+
+    The task ends well (the daemon's ``task_done``) or fails on a model
+    endpoint that answers HTTP 401 (``task_done`` with ``success: false``,
+    the event a daemon ends a failed task with).
+    """
+    script = [("bash", "echo worker first line"), ("hold", "end"), ending]
+    with scripted_model({"worker task": script}) as (url, model), daemon_window(
+        daemon_browser, tmp_path / "home", [], model_url=url, width=480, height=900,
+    ) as (page, _sent, received):
+        submitted = time.monotonic()
+        worker = _start_worker(page, received, model, "worker task", "end")
+        held = time.monotonic()
+        viewer = _open_viewer(page, received)
+        before = _rested_screen(page)
+        _keep_held(page, held)
+
+        seen = received_so_far(page, received)
+        released = time.monotonic()
+        model.release("end")
+        # The daemon ends the run: ``task_done`` with the run's stamps, then ``status``.
+        done = await_frame(page, received, "task_done", seen, tabId=worker)
+        await_frame(page, received, "status", seen, tabId=worker, running=False)
+        ended = time.monotonic()
+        wait_for_tab(page, worker, running=False)
+        page.wait_for_timeout(_WATCH_MS)
+
+        assert done["success"] is (ending[0] == "finish")
+        assert active_tab(page) == viewer
+        assert _screen(page) == before
+        assert tab_record(page, worker)["isRunning"] is False
+        assert tab_record(page, viewer)["isRunning"] is False
+
+        show_chat(page, "worker task", worker)
+        # The status line says the time between the stamps of the daemon's event.  The
+        # daemon measured the run: no shorter than the test saw it held, no longer than
+        # from the submit to its end.
+        assert _screen(page)["status"] == _time_label(done)
+        assert int(released - held) <= _shown_seconds(page) <= math.ceil(ended - submitted)
+        assert "worker first line" in _output_text(page)
+
+
+def test_active_task_end_shows_time_and_refocuses_composer(
+    daemon_browser: Browser, tmp_path: Path,  # noqa: F811
+) -> None:
+    """A task that ends in the chat on screen shows the time the daemon
+    measured and gives the keyboard back to the composer, unless the user
+    is typing in another field."""
+    scripts = {
+        "first worker task": [("bash", "echo worker first line"), ("hold", "first"),
+                              ("finish", "first done")],
+        "second worker task": [("hold", "second"), ("finish", "second done")],
+    }
+    with scripted_model(scripts) as (url, model), daemon_window(
+        daemon_browser, tmp_path / "home", [], model_url=url, width=480, height=900,
+    ) as (page, _sent, received):
+        submitted = time.monotonic()
+        worker = _start_worker(page, received, model, "first worker task", "first")
+        held = time.monotonic()
+        # A click on the transcript, where it shows nothing, takes the keyboard from the composer.
+        page.click("#output", position=page.evaluate(_EMPTY_SPOT_JS))
+        assert page.evaluate("() => document.activeElement === document.body")
+        _keep_held(page, held)
+        seen = received_so_far(page, received)
+        released = time.monotonic()
+        model.release("first")
+        # The daemon ends the run: ``task_done`` with the run's stamps, then ``status``.
+        done = await_frame(page, received, "task_done", seen, tabId=worker)
+        ended = time.monotonic()
+        # The page handles a frame as it receives it: the time and the keyboard are there.
+        assert _screen(page)["status"] == _time_label(done)
+        assert int(released - held) <= _shown_seconds(page) <= math.ceil(ended - submitted)
+        assert page.evaluate("() => document.activeElement.id") == "task-input"
+        await_frame(page, received, "status", seen, tabId=worker, running=False)
+        wait_for_tab(page, worker, running=False)
+
+        seen = received_so_far(page, received)
+        start_task(page, "second worker task")
+        # The daemon starts the run (``status``) and asks the model, which holds the task.
+        await_frame(page, received, "status", seen, tabId=worker, running=True)
+        model.wait_held("second")
+        wait_for_tab(page, worker, running=True)
+        # The user types in another field: the search box of the CHATS drawer.
+        page.click("#menu-btn")
+        page.click("#history-search")
+        assert page.evaluate("() => document.activeElement.id") == "history-search"
+        seen = received_so_far(page, received)
+        model.release("second")
+        done = await_frame(page, received, "task_done", seen, tabId=worker)
+        await_frame(page, received, "status", seen, tabId=worker, running=False)
+        wait_for_tab(page, worker, running=False)
+        page.wait_for_timeout(_WATCH_MS)
+        assert page.evaluate("() => document.activeElement.id") == "history-search"
+        assert _screen(page)["status"] == _time_label(done)
+
+
+# --- The static copy of the page ----------------------------------------
+
+
+def _post(page, event: dict) -> None:
+    page.evaluate("(ev) => window.__post(ev)", event)
+
+
+def _static_worker(page) -> str:
+    """Start a task in the chat on screen of the static page, as the
+    daemon reports one, and return the chat's tab id."""
+    worker = active_tab(page)
+    _post(page, {"type": "status", "running": True, "tabId": worker})
+    _post(page, {"type": "system_output", "text": "worker first line\n", "tabId": worker})
+    assert "worker first line" in _output_text(page)
+    return worker
+
+
+def _static_viewer(page, worker: str) -> str:
+    """Open a second chat on the static page the way the user does (a key
+    press first, so a task end leaves them there) and return its tab id."""
+    page.keyboard.press("Shift")
+    page.evaluate("() => window._testApi.createNewTab()")
+    viewer = active_tab(page)
+    assert viewer != worker
+    return viewer
+
+
+def _static_switch(page, tab_id: str) -> None:
+    page.evaluate("(id) => window._testApi.switchToTab(id)", tab_id)
+    assert active_tab(page) == tab_id
+
+
+def test_background_title_and_clear_reach_their_tab_only(_browser) -> None:
+    """Output, a task title and a ``clear`` for the running chat change
+    nothing on the chat on screen; the running chat shows its output once
+    the user switches back to it, and starts over after the ``clear``.
+
+    On the static page, for the title and the ``clear`` that reach a chat
+    off screen (``test_background_events_reach_their_tab_only`` has a
+    daemon send the output and the answer): a daemon sends a tab
+    ``setTaskText`` and
+    ``clear`` when a run starts in it (``_cmd_run`` of ``commands.py``,
+    ``_announce_chat_override_locked`` of ``task_runner.py``), which is
+    when its user has just submitted there.  The page keeps a chat in
+    the background only while its task runs, and the next run of such
+    a tab is a queued ``/command`` follow-up
+    (``_drain_followup_subtasks`` of ``task_runner.py``: a ``<task>``
+    follow-up runs as a block of the same run, which sends neither
+    event), for which the daemon of ``daemon_page`` has no command
+    registered.
+    """
+    context, page = _open_history_page(_browser)
+    try:
+        worker = _static_worker(page)
+        viewer = _static_viewer(page, worker)
+        before = _screen(page)
+
+        _post(page, {"type": "setTaskText", "text": _LONG_TASK, "tabId": worker})
+        _post(page, {"type": "system_output", "text": "worker bg line\n", "tabId": worker})
+        _post(page, {"type": "text_delta", "text": "worker answer", "tabId": worker})
+        _post(page, {"type": "text_end", "tabId": worker})
+        _post(page, {"type": "status", "running": True, "tabId": worker})
+
+        assert _screen(page) == before
+        assert active_tab(page) == viewer
+        assert tab_record(page, worker)["isRunning"] is True
+        assert tab_record(page, viewer)["isRunning"] is False
+        assert tab_record(page, worker)["title"] == _LONG_TASK[:30] + "\u2026"
+        assert tab_record(page, viewer)["title"] != tab_record(page, worker)["title"]
+
+        _static_switch(page, worker)
+        shown = _output_text(page)
+        for line in ("worker first line", "worker bg line", "worker answer"):
+            assert line in shown, (line, shown)
+
+        _static_switch(page, viewer)
+        before = _screen(page)
+        _post(page, {"type": "clear", "tabId": worker})
+        assert _screen(page) == before
+        _static_switch(page, worker)
+        assert "worker bg line" not in _output_text(page)
+    finally:
+        context.close()
+
+
+def _static_background_end(browser: Browser, end: str) -> None:
+    """Have the event *end*, of a run of 4 s, end the task of the chat the user moved away
+    from on the static page: that chat's run stops and it shows ``4s`` once it is back on
+    screen; the chat on screen, its status line and its run state are untouched."""
+    context, page = _open_history_page(browser)
+    try:
+        worker = _static_worker(page)
+        viewer = _static_viewer(page, worker)
+        before = _screen(page)
+
+        _post(page, {"type": end, "tabId": worker, "success": True,
+                     "startTs": 1000, "endTs": 5000})
+
+        assert active_tab(page) == viewer
+        assert _screen(page) == before
+        assert tab_record(page, worker)["isRunning"] is False
+        assert tab_record(page, viewer)["isRunning"] is False
+
+        _static_switch(page, worker)
+        assert _screen(page)["status"] == "4s"
+        assert "worker first line" in _output_text(page)
+    finally:
+        context.close()
+
+
+def test_background_task_done_of_four_seconds_leaves_viewer_alone(_browser) -> None:
+    """A ``task_done`` whose stamps are 4 s apart, for the chat the user moved away from,
+    records exactly ``4s`` on that chat and leaves the chat on screen alone.
+
+    On the static page: a daemon's run takes the time it takes, so
+    ``test_background_task_end_leaves_viewer_alone`` holds the status line to the stamps
+    of the daemon's own event, whatever they are; a time of exactly 4 s needs stamps that
+    are given.
+    """
+    _static_background_end(_browser, "task_done")
+
+
+def test_background_task_error_leaves_viewer_alone(_browser) -> None:
+    """A task that ends in ``task_error`` in the chat the user moved away
+    from stops that chat's run and records the time it took on it; the
+    chat on screen, its status line and its run state are untouched.
+
+    On the static page: the daemon of ``daemon_page`` ends a failed task
+    with ``task_done`` (``test_background_task_end_leaves_viewer_alone``).
+    ``task_error`` is what a run ends with when an exception leaves the
+    agent (``_run_task_inner`` of ``task_runner.py``), and the agent
+    turns an exception of the model or a tool into a failed result of
+    its own (``perform_task`` of ``relentless_agent.py``); what does
+    leave it is a spent budget, and the stand-in model costs nothing
+    (``_CUSTOM_MODEL_DEFAULTS`` of ``model_info.py``), or a ``/command``
+    that fails to load, and that daemon has none.  A daemon whose home
+    holds a command that raises does send it (``/boom`` of
+    ``test_tab_header_spinner_lifecycle.py``): this case can move onto
+    such a daemon.
+    """
+    _static_background_end(_browser, "task_error")
+
+
+def test_active_task_end_of_over_a_minute_shows_minutes_and_refocuses_composer(_browser) -> None:
+    """A task that ends after 1 min 4 s in the chat on screen shows ``1m 4s`` and gives the
+    keyboard back to the composer, unless the user is typing in another field; the end of
+    a task whose event has no stamps shows the time the page measured.
+
+    On the static page: a run of over a minute is no bounded run of a daemon, and a daemon
+    stamps every end event it sends (``_run_task_inner`` of ``task_runner.py``).
+    ``test_active_task_end_shows_time_and_refocuses_composer`` holds a daemon's page to
+    the stamps of its daemon's runs, of a few seconds each.
+    """
+    context, page = _open_history_page(_browser)
+    try:
+        worker = _static_worker(page)
+        page.evaluate("() => document.body.focus()")
+        _post(page, {"type": "task_done", "tabId": worker, "startTs": 1000,
+                     "endTs": 65000})
+        assert _screen(page)["status"] == "1m 4s"
+        assert page.evaluate("() => document.activeElement.id") == "task-input"
+        assert tab_record(page, worker)["isRunning"] is False
+
+        _post(page, {"type": "status", "running": True, "tabId": worker})
+        page.evaluate(
+            """() => {
+              const field = document.createElement('input');
+              field.id = 'other-field';
+              document.body.appendChild(field);
+              field.focus();
+            }"""
+        )
+        _post(page, {"type": "task_done", "tabId": worker})
+        assert page.evaluate("() => document.activeElement.id") == "other-field"
+        assert tab_record(page, worker)["isRunning"] is False
+        assert _screen(page)["status"].endswith("s")
+    finally:
+        context.close()
+
+
+def test_background_completion_discards_only_its_pending_budget(_browser) -> None:
+    """An unnamed run's completion drops its budget request, not another tab's.
+
+    On the static page: a run is unnamed from its ``status`` until the
+    daemon names it with ``task_settings``, and a budget typed meanwhile
+    waits for the name.  The only step of a daemon in between that a
+    test could hold is the task's classification by a model
+    (``_run_task_inner`` of ``task_runner.py``, the launch phase
+    "Classifying task…"), which
+    the daemon of ``daemon_page`` does not run (``classify_tasks`` is
+    off in its config, and the suite's ``KISS_DISABLE_TASK_CLASSIFIER``):
+    its runs are named within milliseconds, before their first model
+    call, so no budget can be typed into one.
+    """
+    context, page = _open_history_page(_browser, width=1200)
+    try:
+        page.click("#sidebar-close")
+        worker = _static_worker(page)
+        viewer = _static_viewer(page, worker)
+        _post(page, {"type": "status", "running": True, "tabId": viewer})
+        _post(page, {"type": "system_output", "text": "viewer first line\n", "tabId": viewer})
+        for tab_id, amount in ((worker, "7"), (viewer, "8")):
+            _static_switch(page, tab_id)
+            _post(page, {"type": "setTaskText", "text": "Starting a task", "tabId": tab_id})
+            if not page.locator("#meta-max-budget .meta-budget-value").is_visible():
+                page.click("#task-info > .collapse-header")
+            page.click("#meta-max-budget .meta-budget-value")
+            box = page.get_by_role("textbox", name="Max budget in dollars")
+            box.fill(amount)
+            box.press("Enter")
+        assert page.evaluate(
+            "() => window.__postedMessages.filter(m => m.type === 'setTaskBudget')"
+        ) == []
+
+        _post(page, {"type": "task_done", "tabId": worker, "success": True})
+        assert active_tab(page) == viewer
+        assert tab_record(page, worker)["isRunning"] is False
+        assert tab_record(page, viewer)["isRunning"] is True
+        # Naming the viewer must flush its request; the worker's next run
+        # must not inherit the completed run's pending change.
+        _post(page, {"type": "status", "running": True, "tabId": worker})
+        for tab_id, task_id in ((viewer, "viewer-task"), (worker, "worker-next")):
+            _post(page, {"type": "task_settings", "tabId": tab_id, "taskId": task_id,
+                         "settings": {"task_id": task_id, "max_budget": 5}})
+        assert page.evaluate(
+            "() => window.__postedMessages.filter(m => m.type === 'setTaskBudget')"
+        ) == [{"type": "setTaskBudget", "taskId": "viewer-task", "maxBudget": 8}]
+    finally:
+        context.close()

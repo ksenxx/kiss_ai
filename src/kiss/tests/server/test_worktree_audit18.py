@@ -51,372 +51,141 @@ RACE-3 (post-task vs user-action on ``_wt``)
     worktree-presentation block completes.  The flag remains True for
     the entire post-task cleanup, so ``_check_worktree_busy`` refuses
     concurrent merge / discard clicks until the task thread is done
-    reading ``tab.agent._wt``.
+    reading ``tab.agent._wt``.  The refusal is tested in
+    ``test_worktree_audit17.py``.
 
-Each test uses ``repo_lock(repo)`` as a deterministic interleaving
-primitive: the test thread pre-acquires the per-repo lock, drives the
-server handler in a background thread (which then blocks inside the
-lock), mutates state to simulate the concurrent actor, and releases
-the lock.  No mocks, no monkey-patches.
+Each race test holds ``repo_lock(repo)`` in the test thread as the
+interleaving point: the server code runs in a worker thread, the test
+waits until that thread's innermost frame is the real lock acquisition
+(:func:`wait_for_frame`), checks what must already or must not yet
+have happened, and leaves the ``with`` block to let the worker go.
+No mocks, no monkey-patches.
 """
 
 from __future__ import annotations
 
-import subprocess
 import threading
-import time
+from collections.abc import Callable
 from pathlib import Path
+from types import FrameType
 from typing import Any, cast
 
 import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.git_worktree import (
-    GitWorktree,
-    GitWorktreeOps,
-    repo_lock,
-)
+from kiss.agents.sorcar.git_worktree import repo_lock
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.server import AgentServer
-from kiss.tests.conftest import seed_worktree
+from kiss.tests.agents.sorcar.conftest import git, make_repo, wait_for_frame
+from kiss.tests.server.conftest import make_capturing_server
+from kiss.tests.server.worktree_helpers import seed_pending_worktree
+
+pytestmark = pytest.mark.usefixtures("clean_registry")
 
 
-@pytest.fixture(autouse=True)
-def _clean_registry():
-    """Keep the process-global agent-state registry clean per test."""
-    agent_state.agent_states.clear()
-    yield
-    agent_state.agent_states.clear()
+def _append_result(results: list[Any], fn: Callable[..., Any], *args: Any) -> None:
+    """Thread target: append ``fn(*args)`` to *results*."""
+    results.append(fn(*args))
 
 
-def _register_wt_state(
-    tab_id: str, *, is_task_active: bool = False,
-) -> AgentState:
-    """Register a server-owned worktree AgentState for *tab_id*."""
+def _merge_waits_on_repo_lock(frame: FrameType) -> bool:
+    """The merge handler is entering a repository lock (``locks.enter_context(lock)``)."""
+    caller = frame.f_back
+    return (
+        frame.f_code.co_name == "enter_context"
+        and caller is not None
+        and caller.f_code.co_name == "_handle_worktree_action"
+    )
+
+
+def _setup_waits_on_repo_lock(frame: FrameType) -> bool:
+    """The worktree setup is in ``locked_call``'s sliced acquire of ``repo_lock``."""
+    caller = frame.f_back
+    return (
+        frame.f_code.co_name == "locked_call"
+        and caller is not None
+        and caller.f_code.co_name == "_try_setup_worktree"
+    )
+
+
+def test_merge_claims_the_tab_then_waits_for_repo_lock(tmp_path: Path) -> None:
+    """RACE-1: the merge claims ``is_merging`` first, and its body waits for ``repo_lock``.
+
+    While another owner holds the repository's lock the merge handler
+    must already have set ``is_merging`` (so a task admission on the
+    tab refuses) and must not have touched the worktree; once the lock
+    is released it merges.
+    """
+    repo = make_repo(tmp_path / "repo", {"init.txt": "init\n"})
+    server, _events = make_capturing_server()
+    server.work_dir = str(repo)
     state = AgentState(
-        f"task-{tab_id}",
-        agent=ChatSorcarAgent("Sorcar"),
-        tab_id=tab_id,
-        server_owned=True,
-        is_task_active=is_task_active,
+        "task-a", agent=ChatSorcarAgent("Sorcar"), tab_id="a", server_owned=True,
     )
     agent_state.register(state)
-    return state
-
-
-def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", str(path)], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True, check=True,
+    wt = seed_pending_worktree(
+        repo, "kiss/wt-race1-1", cast(ChatSorcarAgent, state.agent), commit=True,
     )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True, check=True,
+    results: list[dict[str, Any]] = []
+    merger = threading.Thread(
+        target=_append_result,
+        args=(results, server._handle_worktree_action, "merge", "a"),
+        daemon=True,
     )
-    subprocess.run(
-        ["git", "-C", str(path), "checkout", "-b", "main"],
-        capture_output=True, check=True,
-    )
-    (path / "init.txt").write_text("init\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "init"],
-        capture_output=True, check=True,
-    )
-    return path
-
-
-def _make_wt_with_commit(
-    repo: Path, branch: str, agent: ChatSorcarAgent,
-) -> GitWorktree:
-    """Create a real worktree, record an agent commit, assign to agent."""
-    slug = branch.replace("/", "_")
-    wt_dir = repo / ".kiss-worktrees" / slug
-    assert GitWorktreeOps.create(repo, branch, wt_dir)
-    GitWorktreeOps.save_original_branch(repo, branch, "main")
-    (wt_dir / "agent.txt").write_text("agent produced this\n")
-    subprocess.run(
-        ["git", "-C", str(wt_dir), "add", "."],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(wt_dir), "commit", "-m", "agent"],
-        capture_output=True, check=True,
-    )
-    wt = GitWorktree(
-        repo_root=repo,
-        branch=branch,
-        original_branch="main",
-        wt_dir=wt_dir,
-    )
-    seed_worktree(agent, wt)
-    return wt
-
-
-class _RecordingPrinter:
-    """Real printer that records every broadcast call."""
-
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-        self._thread_local = threading.local()
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        self.events.append(event)
-
-
-def _server(repo: Path) -> AgentServer:
-    """Construct a AgentServer pointed at *repo* with a recording printer."""
-    server = AgentServer()
-    server.work_dir = str(repo)
-    server.printer = cast(Any, _RecordingPrinter())
-    return server
-
-
-class TestRaceMergeGuardTOCTOU:
-    """RACE-1: ``_handle_worktree_action("merge")`` must serialize
-    against concurrent repository operations on another tab.
-
-    The fix uses (a) the per-repo re-entrant ``repo_lock`` to block
-    the slow body of the merge from running while another caller
-    holds the same lock, and (b) the ``tab.is_merging`` flag set
-    atomically with the guard check so that any task admission that
-    runs after the guard sees the tab busy.
-    """
-
-    def test_repo_lock_serializes_merge_with_concurrent_setup(
-        self, tmp_path: Path,
-    ) -> None:
-        """When another tab is in the middle of a ``repo_lock``-
-        protected operation, ``_handle_worktree_action("merge")``
-        must not start its slow body until the lock is released.
-
-        Before the fix the merge skipped ``repo_lock`` and could
-        ``stash_if_dirty`` / ``checkout`` mid-operation.  After the
-        fix the merge blocks on ``repo_lock`` and only proceeds once
-        the other caller releases it.
-        """
-        repo = _make_repo(tmp_path / "repo")
-        server = _server(repo)
-
-        state_a = _register_wt_state("a")
-        agent_a = cast(ChatSorcarAgent, state_a.agent)
-        wt = _make_wt_with_commit(repo, "kiss/wt-race1-1", agent_a)
-
-        lock = repo_lock(repo)
-        acquired_in_other_thread: list[bool] = []
-        release_event = threading.Event()
-        acquired_event = threading.Event()
-
-        def hold_lock() -> None:
-            lock.acquire()
-            acquired_in_other_thread.append(True)
-            acquired_event.set()
-            release_event.wait(timeout=10.0)
-            lock.release()
-
-        holder = threading.Thread(target=hold_lock, daemon=True)
-        holder.start()
-        assert acquired_event.wait(2.0)
-
-        result_holder: list[dict[str, Any]] = []
-
-        def run_merge() -> None:
-            result_holder.append(
-                server._handle_worktree_action("merge", "a"),
-            )
-
-        merge_thread = threading.Thread(target=run_merge, daemon=True)
-        merge_thread.start()
-
-        time.sleep(0.5)
-        assert wt.wt_dir.exists(), (
-            "RACE-1: merge thread reached _do_merge while another "
-            "owner held repo_lock.  The fix must block the slow "
-            "body behind repo_lock."
-        )
-        assert not result_holder, "merge thread returned before lock released"
-
-        release_event.set()
-        holder.join(timeout=5)
-        merge_thread.join(timeout=15)
-        assert not merge_thread.is_alive(), "merge thread hung after release"
-        assert result_holder, "merge handler returned nothing"
-        result = result_holder[0]
-        assert result.get("success") is True, (
-            f"merge should have succeeded after lock release: {result}"
-        )
-        log = subprocess.run(
-            ["git", "-C", str(repo), "log", "--format=%H", "main"],
-            capture_output=True, text=True, check=True,
-        )
-        assert len(log.stdout.strip().splitlines()) >= 2, (
-            f"main missing squash commit:\n{log.stdout!r}"
-        )
-
-    def test_merge_handler_sets_is_merging_under_state_lock(
-        self, tmp_path: Path,
-    ) -> None:
-        """The merge handler must claim ``tab.is_merging = True``
-        before releasing ``_state_lock`` so concurrent task admission
-        on the tab sees the flag and refuses to start.
-
-        We probe the flag by injecting an observer in the
-        ``_state_lock`` window: while the merge thread runs and
-        ``repo_lock`` is held by the test (forcing the merge to
-        block in its critical section), the merge handler should
-        have already set ``is_merging = True`` (it sets it under
-        ``_state_lock`` then releases ``_state_lock`` and acquires
-        ``repo_lock`` for the body).
-
-        Implementation: hold ``repo_lock``, run the merge body in a
-        thread, then assert ``tab.is_merging`` is True.  Before the
-        fix the flag stayed False through the entire merge.
-        """
-        repo = _make_repo(tmp_path / "repo")
-        server = _server(repo)
-
-        state = _register_wt_state("a")
-        agent = cast(ChatSorcarAgent, state.agent)
-        _make_wt_with_commit(repo, "kiss/wt-race1-2", agent)
-
-        lock = repo_lock(repo)
-        holder_acquired = threading.Event()
-        holder_release = threading.Event()
-
-        def holder() -> None:
-            lock.acquire()
-            holder_acquired.set()
-            holder_release.wait(timeout=10.0)
-            lock.release()
-
-        holder_t = threading.Thread(target=holder, daemon=True)
-        holder_t.start()
-        assert holder_acquired.wait(2.0)
-
-        result_holder: list[dict[str, Any]] = []
-
-        def run_merge() -> None:
-            result_holder.append(
-                server._handle_worktree_action("merge", "a"),
-            )
-
-        merge_thread = threading.Thread(target=run_merge, daemon=True)
-        merge_thread.start()
-
-        deadline = time.time() + 3.0
-        while time.time() < deadline:
+    try:
+        with repo_lock(repo):
+            merger.start()
+            assert wait_for_frame(merger, _merge_waits_on_repo_lock), "the merge ended early"
             with server._state_lock:
-                if state.is_merging:
-                    break
-            time.sleep(0.02)
-        assert state.is_merging, (
-            "RACE-1: merge handler did not set ``state.is_merging`` "
-            "before blocking on repo_lock.  The flag is the signal "
-            "for task admission on the tab to refuse."
-        )
-
-        holder_release.set()
-        holder_t.join(timeout=5)
-        merge_thread.join(timeout=15)
-        assert not state.is_merging, "is_merging must be cleared post-merge"
-        assert result_holder and result_holder[0].get("success") is True
-
-
-class TestRacePostTaskVsUserAction:
-    """RACE-3: ``is_task_active`` is now cleared AFTER
-    ``_present_pending_worktree`` runs in ``_run_task_inner``'s
-    finally block, so a concurrent ``_handle_worktree_action`` click
-    is refused (with ``success: False``) while the task thread is
-    still touching ``tab.agent._wt``.
-    """
-
-    def test_handle_worktree_action_refuses_while_task_active(
-        self, tmp_path: Path,
-    ) -> None:
-        """A concurrent merge/discard click during an active task
-        is refused by ``_check_worktree_busy``.
-
-        Simulates the RACE-3 window: the task thread has set
-        ``is_task_active = True`` (the flag is now cleared only at
-        the very end of the cleanup block).  A click on the discard
-        button arrives — the handler must return
-        ``success: False`` instead of mutating ``agent._wt``.
-        """
-        repo = _make_repo(tmp_path / "repo")
-        server = _server(repo)
-
-        state = _register_wt_state("a", is_task_active=True)
-        agent = cast(ChatSorcarAgent, state.agent)
-        wt = _make_wt_with_commit(repo, "kiss/wt-race3-active", agent)
-
-        result = server._handle_worktree_action("discard", "a")
-        assert result.get("success") is False, (
-            f"RACE-3: discard must be refused while task is active. "
-            f"Got: {result}"
-        )
-        assert "still running" in (result.get("message") or "").lower(), (
-            f"Expected 'still running' message; got: {result}"
-        )
-        assert agent._wt is wt, "agent._wt was mutated despite refusal"
-        assert wt.wt_dir.exists(), (
-            "Worktree directory was removed despite refusal"
-        )
-
-
-class TestRaceSetupRespectsRepoLock:
-    """RACE-2: ``_try_setup_worktree`` now wraps its full body in
-    ``repo_lock`` (re-entrant) so the release + create + dirty-state
-    + baseline phases cannot interleave with another tab's
-    ``_do_merge`` or ``copy_dirty_state``.
-    """
-
-    def test_setup_holds_repo_lock_across_dirty_state_copy(
-        self, tmp_path: Path,
-    ) -> None:
-        """``_try_setup_worktree`` cannot start while another thread holds
-        ``repo_lock``; once the lock is released the setup completes and
-        registers the worktree.
-        """
-        repo = _make_repo(tmp_path / "repo")
-        agent = ChatSorcarAgent("Sorcar")
-        agent.work_dir = str(repo)
-        lock = repo_lock(repo)
-        lock.acquire()
-        done = threading.Event()
-        result: list[Path | None] = []
-
-        def setup() -> None:
-            result.append(agent._try_setup_worktree(repo, str(repo)))
-            done.set()
-
-        threading.Thread(target=setup, daemon=True).start()
-        assert not done.wait(1.5), "setup ran while another thread held repo_lock"
-        lock.release()
-        assert done.wait(30)
-        assert result and result[0] is not None and agent._wts
-
-    def test_repo_lock_is_reentrant(self) -> None:
-        """``repo_lock`` returns an RLock so a nested ``_do_merge``
-        re-acquisition does not deadlock on the same thread.
-        """
-        from tempfile import TemporaryDirectory
-
-        with TemporaryDirectory() as td:
-            repo = Path(td)
-            lock = repo_lock(repo)
-            lock.acquire()
-            try:
-                acquired_again = lock.acquire(blocking=False)
-                assert acquired_again, (
-                    "RACE-2 regression: repo_lock must be re-entrant "
-                    "(threading.RLock) — got a non-re-entrant Lock."
+                assert state.is_merging, (
+                    "RACE-1: the merge handler did not claim is_merging before "
+                    "waiting for repo_lock"
                 )
-                lock.release()
-            finally:
-                lock.release()
+            assert wt.wt_dir.is_dir(), "RACE-1: the merge body ran while repo_lock was held"
+            assert not results, "the merge returned while repo_lock was held"
+    finally:
+        merger.join(timeout=30)
+    assert not merger.is_alive(), "the merge hung after repo_lock was released"
+    assert results and results[0].get("success") is True, results
+    with server._state_lock:
+        assert not state.is_merging, "is_merging must be cleared post-merge"
+    assert git(repo, "show", "main:agent.txt") == "agent work\n", "main missing the squash commit"
 
+
+def test_setup_waits_for_repo_lock(tmp_path: Path) -> None:
+    """RACE-2: ``_try_setup_worktree`` cannot start while another thread holds ``repo_lock``.
+
+    Once the lock is released the setup completes and registers the
+    worktree.
+    """
+    repo = make_repo(tmp_path / "repo", {"init.txt": "init\n"})
+    agent = ChatSorcarAgent("Sorcar")
+    agent.work_dir = str(repo)
+    results: list[Path | None] = []
+    setup = threading.Thread(
+        target=_append_result,
+        args=(results, agent._try_setup_worktree, repo, str(repo)),
+        daemon=True,
+    )
+    try:
+        with repo_lock(repo):
+            setup.start()
+            assert wait_for_frame(setup, _setup_waits_on_repo_lock), "the setup ended early"
+            assert not results and not agent._wts, "setup ran while another thread held repo_lock"
+    finally:
+        setup.join(timeout=30)
+    assert not setup.is_alive(), "the setup hung after repo_lock was released"
+    assert results and results[0] is not None and agent._wts
+
+
+def test_repo_lock_is_reentrant(tmp_path: Path) -> None:
+    """``repo_lock`` returns an RLock so a nested ``_do_merge``
+    re-acquisition does not deadlock on the same thread.
+    """
+    lock = repo_lock(tmp_path)
+    with lock:
+        assert lock.acquire(blocking=False), (
+            "RACE-2 regression: repo_lock must be re-entrant "
+            "(threading.RLock) — got a non-re-entrant Lock."
+        )
+        lock.release()

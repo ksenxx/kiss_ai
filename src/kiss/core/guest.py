@@ -31,7 +31,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from kiss.core import singularity
-from kiss.core.processes import child_environ
+from kiss.core.processes import child_environ, pid_alive
 from kiss.core.sandbox import Policy
 from kiss.core.utils import atomic_write_bytes, atomic_write_text
 
@@ -317,6 +317,59 @@ def open_file(path: str | os.PathLike[str], flags: int, work_dir: str, mode: int
 
 
 @singularity.takes_over("multiuser.guest")
+def open_shown(path: str | os.PathLike[str], flags: int) -> int:
+    """``os.open(path, flags)`` of a file that a door reads by itself, for whoever is current.
+
+    The file picker reads the ``.gitignore`` of every folder it lists,
+    whatever that name leads to, and nobody asked it for that file.
+    Where several users work on one machine, the file is opened only
+    where a door may show it to whoever is current (:func:`browsable`):
+    its real path decides, and then what was really opened, so that a
+    symbolic link, also one put into the path meanwhile, reaches no
+    file of another user.  An installation with one user has no other
+    user's file to keep shut: here it is ``os.open``.
+
+    Args:
+        path: The file to read.
+        flags: As for ``os.open``; none that writes, creates or empties.
+
+    Returns:
+        The descriptor; the caller closes it.
+
+    Raises:
+        Refused: No door may show the file to whoever is current.
+        OSError: As ``os.open``.
+    """
+    return os.open(path, flags)
+
+
+@singularity.takes_over("multiuser.guest")
+def open_listed(path: str | os.PathLike[str]) -> int | None:
+    """Open the folder *path* for the file picker to list through its descriptor; ``None``: by name.
+
+    Where several users work on one machine, the picker lists a folder
+    through what was really opened, where a door may show it to whoever
+    is current (:func:`open_shown`): a symbolic link that a program of
+    a guest puts in the place of a folder while its tree is walked
+    brings no name out of a folder of another user into the list.  An
+    installation with one user has no such folder: here it is ``None``,
+    and the folder is listed by its name.
+
+    Args:
+        path: The folder to list.
+
+    Returns:
+        The descriptor, which the caller closes, or ``None`` for a
+        folder to list by its name.
+
+    Raises:
+        Refused: No door may show the folder to whoever is current.
+        OSError: As ``os.open``.
+    """
+    return None
+
+
+@singularity.takes_over("multiuser.guest")
 def make_dirs(path: str | os.PathLike[str], work_dir: str, mode: int = 0o777) -> None:
     """``os.makedirs(path, mode, exist_ok=True)`` for whoever is current.
 
@@ -426,6 +479,84 @@ def work_dir(requested: str, shared: Iterable[str] = ()) -> str:
 
 @singularity.takes_over("multiuser.guest")
 @contextmanager
+def store_open(store: Path | None) -> Iterator[None]:
+    """Run the block with the store *store* of a guest held open, or not at all.
+
+    For code that reads, makes or changes a file of a user on a thread
+    that may go on after the task it was started for: the index of a
+    memory, which is brought up to date from the user's pages, with
+    the user's key of the embedding model, on a worker thread that a
+    task leaves behind when it is stopped or stops waiting for it.
+    The owner's files (*store* is ``None``) are in the machine home,
+    which is never closed: the block runs.  A guest's are in the
+    guest's store, which is sealed while nobody uses it.  One that is
+    open is not sealed before the block is left, so what the block
+    writes is sealed with it.  One that is closed stays closed, and
+    the block does not run: it has nothing to read there, and would
+    make folders and files beside the sealed store.  An installation
+    with one user has no store to seal: here the block runs.
+
+    Args:
+        store: The store the files are in
+            (:attr:`kiss.core.user_context.UserContext.store`), ``None``
+            for the owner's files.
+
+    Raises:
+        FileNotFoundError: The store is closed: sealed, deleted, locked
+            with its user's key, or open in another daemon.
+        OSError: Nobody could tell whether the store is open; a
+            ``TimeoutError`` when it was being opened or sealed for
+            as long as its module waits.
+    """
+    yield
+
+
+@singularity.takes_over("multiuser.guest")
+@contextmanager
+def store_held(can_end: bool = False) -> Iterator[Callable[[], None]]:
+    """Run the block with the files of whoever is current held open, or refuse it.
+
+    For the worker of a page's command that goes on after the command
+    was answered for: a commit, the probe of the connectors.  The
+    command was let in while its user's files were open, and the
+    worker may start when they are not any more.  The owner's files
+    are in the machine home, which is never closed: the block runs.  A
+    guest's are in the guest's store, which is sealed while nobody
+    uses it and locked when the guest says so.  One that is open is
+    not sealed before the block is left, and a guest who locks it
+    meanwhile is told that it is in use.  One that is closed stays
+    closed and the block does not run: the worker tells its page what
+    the command would have been told at the door.
+
+    Args:
+        can_end: Whether the block is work that can be done again and
+            that its user did not start: the probe of the connectors,
+            which a page asks for whenever it loads.  A guest who
+            locks their files while it runs is not told that they are
+            in use: the block is told to end, and the lock waits a
+            few seconds for it.
+
+    Yields:
+        What a block that *can_end* calls before and after a step
+        that takes long, and has called every moment while it waits
+        for one (:func:`kiss.core.processes.run_process_group`, after
+        each of the short waits it takes): it raises
+        :class:`Refused` once the block is to end, and does nothing
+        before, or for the owner.
+
+    Raises:
+        Refused: The files of the guest are closed.  The text is for
+            the guest, and names no path.
+    """
+
+    def goes_on() -> None:
+        """Do nothing: nobody tells a block of the owner to end."""
+
+    yield goes_on
+
+
+@singularity.takes_over("multiuser.guest")
+@contextmanager
 def helper() -> Iterator[None]:
     """Let the block start a trusted helper program of the daemon outside the sandbox.
 
@@ -455,6 +586,100 @@ def helper_env() -> dict[str, str]:
         A new dict the caller may add to.
     """
     return child_environ()
+
+
+@singularity.takes_over("multiuser.guest")
+def browser_command(
+    argv: list[str], env: Mapping[str, str], write: Iterable[str], read: Iterable[str] = ()
+) -> tuple[list[str], dict[str, str], str | None]:
+    """Return how the driver of a browser is started for whoever is current.
+
+    For the owner it is ``(argv, env, None)``: the driver starts as it
+    always did.  A guest's browser opens the pages the guest picks, so
+    its driver, and with it the Chromium the driver starts, runs in
+    the guest's sandbox: the command is the sandbox launcher's, good
+    for one start, with the environment to start it with and the
+    folder to start it in.
+
+    Args:
+        argv: The driver and its arguments.
+        env: What the driver's package adds to its environment.
+        write: The folders of the guest's store the browser writes:
+            first the temporary folder, then the profile folder of the
+            launch when that is no folder of the first.
+        read: More folders of the store the browser reads.
+
+    Returns:
+        The command, the environment to start it with and the folder
+        to start it in (``None``: the caller's).  ``(argv, env, None)``
+        for the owner: always, in an installation with one user.
+
+    Raises:
+        Refused: This machine cannot sandbox, or a folder is not one
+            of the guest's store.
+    """
+    return argv, dict(env), None
+
+
+@singularity.takes_over("multiuser.guest")
+def browser_env(temp: str) -> dict[str, str]:
+    """Return the environment of the Chromium that a driver of :func:`browser_command` starts.
+
+    For the owner it is empty: the caller keeps the environment it
+    builds.  A guest's is the one of the browser's sandbox, built from
+    nothing.
+
+    Args:
+        temp: The temporary folder of the browser, a folder of the
+            guest's store.
+
+    Returns:
+        A new dict the caller may add to; empty for the owner: always,
+        in an installation with one user.
+
+    Raises:
+        Refused: *temp* is not a folder of the guest's store.
+    """
+    return {}
+
+
+@singularity.takes_over("multiuser.guest")
+def browser_pid(launcher: int, number: int) -> int | None:
+    """Return the number this machine knows a process of a browser by.
+
+    A guest's Chromium may tell the number a process has inside its
+    sandbox, which is another process's on the machine.
+
+    Args:
+        launcher: The process the driver was started as
+            (:func:`browser_command`).
+        number: What the browser calls a process of its own.
+
+    Returns:
+        The machine's number of that process, ``None`` when it is not
+        found.  *number* itself for the owner: always, in an
+        installation with one user.
+    """
+    return number
+
+
+@singularity.takes_over("multiuser.guest")
+def profile_in_use(folder: str, pid: int, temp: str | None) -> bool:
+    """Whether the browser that left its number *pid* in the profile *folder* still runs.
+
+    Args:
+        folder: The profile folder.
+        pid: The process number in its lock.
+        temp: The temp folder of a guest's browsers, where the socket
+            of the one that has the profile open lies; ``None`` when
+            the owner asks.
+
+    Returns:
+        True while a browser has the profile open.  For the owner
+        (always, in an installation with one user) that is while the
+        process *pid* lives.
+    """
+    return pid_alive(pid)
 
 
 @singularity.takes_over("multiuser.guest")

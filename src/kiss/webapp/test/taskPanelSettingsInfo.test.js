@@ -39,7 +39,7 @@
 
 const assert = require('assert');
 const {JSDOM} = require('jsdom');
-const {makeRunner, key} = require('./ui_antipattern_harness');
+const {makeRunner, key, showApp} = require('./ui_antipattern_harness');
 const {
   makePage: makeHarnessPage,
   send,
@@ -49,7 +49,11 @@ const {
   fakeMatchMedia,
   loadMainCss,
   readyTabId,
+  // The page's getTaskTags / setTaskTags commands so far, without `type`.
+  commandsOf: tagCommands,
+  lastMsg,
 } = require('./simplify2_harness');
+const {shareWithTasks} = require('./share_helpers');
 // Every page a test built: the runner closes them when it has ended.
 const openWindows = [];
 const {test, report} = makeRunner({windows: openWindows});
@@ -601,11 +605,12 @@ test('a double-click on an id selects it and leaves the message box as it was: t
   assert.strictEqual(inp.value, 'task-1');
   selection.removeAllRanges();
 
-  // An example command (the Schedule tab's) is a line to run, not a
-  // text to copy: a double-click leaves it in the box.
-  doc.getElementById('meta-schedule-tab').click();
-  const example = doc.querySelector('#meta-schedule-pane .meta-example-cmd');
+  // The Schedule app's example is a command to run, not text to copy:
+  // a double-click leaves it in the box, which is the chat's: the chat
+  // comes back on screen with its draft (cleared before the app opens).
   inp.value = '';
+  showApp(win, 'schedule');
+  const example = doc.querySelector('#meta-schedule-pane .meta-example-cmd');
   pointerClick(win, example);
   secondClick(example);
   assert.strictEqual(
@@ -1143,45 +1148,31 @@ test('share export gives every task panel its own settings info', () => {
     taskId: 'task-b',
     ts: now,
   });
-  click(win, win.document.getElementById('share-btn'));
-  const req = wv.posted.filter(m => m.type === 'shareChatTasks').pop();
-  assert.ok(req, 'share click must request the chat tasks');
-  send(win, {
-    type: 'share_tasks',
-    tabId: req.tabId,
-    chatId: req.chatId,
-    truncated: false,
-    tasks: [
-      {
-        task: 'old task',
-        task_id: 'task-a',
-        events: [
-          {
-            type: 'task_settings',
-            settings: Object.assign({}, SETTINGS, {
-              task_id: 'task-a',
-              model: 'old-model',
-            }),
-          },
-          {type: 'system_output', text: 'old output\n'},
-        ],
-      },
-      // The live task, listed WITHOUT its settings event: the export
-      // must fall back to the settings the live panel holds.
-      {task: 'live task', task_id: 'task-b', events: []},
-    ],
-  });
-  const msg = wv.posted.filter(m => m.type === 'shareChat').pop();
-  assert.ok(msg, 'the share_tasks reply must produce a shareChat command');
-  const dom = new JSDOM('<div id="app">' + msg.html + '</div>');
-  openWindows.push(dom.window);
+  const msg = shareWithTasks(wv, [
+    {
+      task: 'old task',
+      task_id: 'task-a',
+      events: [
+        {
+          type: 'task_settings',
+          settings: Object.assign({}, SETTINGS, {
+            task_id: 'task-a',
+            model: 'old-model',
+          }),
+        },
+        {type: 'system_output', text: 'old output\n'},
+      ],
+    },
+    // The live task, listed WITHOUT its settings event: the export
+    // must fall back to the settings the live panel holds.
+    {task: 'live task', task_id: 'task-b', events: []},
+  ]);
   const infos = Array.from(
-    dom.window.document.querySelectorAll('.task-panel-info'),
+    savedDoc(msg).querySelectorAll('.task-panel-info'),
   ).map(el => el.textContent);
   assert.strictEqual(infos.length, 2, 'one info block per task panel');
   assert.ok(
-    infos[0].includes('Model:old-model') &&
-      infos[0].includes('Task id:task-a'),
+    infos[0].includes('Model:old-model') && infos[0].includes('Task id:task-a'),
     'first section shows the OLD task settings: ' + infos[0],
   );
   assert.ok(
@@ -1248,7 +1239,8 @@ test('a saved page lists every Task Info row but Tags and User for every task', 
   assert.strictEqual(statusText('status-steps'), 'Steps: 7');
   assert.strictEqual(statusText('meta-machine'), 'box-a');
   click(win, doc.getElementById('share-btn'));
-  const req = wv.posted.filter(m => m.type === 'shareChatTasks').pop();
+  const req = lastMsg(wv.posted, 'shareChatTasks');
+  assert.ok(req, 'share click must request the chat tasks');
   // An earlier task of the thread, with figures of its own, is spliced
   // in above and is the one the reader is on when the daemon answers:
   // the saved page must report the tab's OWN figures.
@@ -1334,12 +1326,8 @@ test('a saved page lists every Task Info row but Tags and User for every task', 
       },
     ],
   });
-  const msg = wv.posted.filter(m => m.type === 'shareChat').pop();
-  const dom = new JSDOM('<div id="app">' + msg.html + '</div>');
-  openWindows.push(dom.window);
-  const infos = Array.from(
-    dom.window.document.querySelectorAll('.task-panel-info'),
-  );
+  const msg = lastMsg(wv.posted, 'shareChat');
+  const infos = Array.from(savedDoc(msg).querySelectorAll('.task-panel-info'));
   assert.strictEqual(infos.length, 4, 'chat tasks, then the sub-agent');
   const done = savedRows(infos[0]);
   assert.deepStrictEqual(
@@ -1467,12 +1455,12 @@ function tagsRow(win) {
   };
 }
 
-/** The page's getTaskTags / setTaskTags commands so far, without `type`. */
-function tagCommands(posted, type) {
-  return posted
-    .filter(m => m.type === type)
-    .map(m => Object.assign({}, m, {type: undefined}))
-    .map(m => JSON.parse(JSON.stringify(m)));
+/** The page a shareChat command writes; the runner closes it with the test. */
+function savedDoc(msg) {
+  assert.ok(msg, 'the share_tasks reply must produce a shareChat command');
+  const dom = new JSDOM('<div id="app">' + msg.html + '</div>');
+  openWindows.push(dom.window);
+  return dom.window.document;
 }
 
 /** Deliver the daemon's taskTags of task-1: `tags`, editable when it has any. */
@@ -1611,8 +1599,14 @@ test('removing and adding a tag send the new set and lock the row until the answ
   click(win, remove);
   assert.deepStrictEqual(
     tagCommands(wv.posted, 'setTaskTags'),
-    [{taskId: 'task-1', tags: ['work', 'testing']}],
-    'the remove button sends the set without its tag',
+    [
+      {
+        taskId: 'task-1',
+        tags: ['work', 'testing'],
+        expectedTags: ['work', 'coding', 'testing'],
+      },
+    ],
+    'the remove button sends the set without its tag, made on the one shown',
   );
   assert.deepStrictEqual(
     [tagsRow(win).chips, tagsRow(win).locked],
@@ -1655,7 +1649,11 @@ test('removing and adding a tag send the new set and lock the row until the answ
   add.dispatchEvent(new win.Event('change', {bubbles: true}));
   assert.deepStrictEqual(
     tagCommands(wv.posted, 'setTaskTags')[1],
-    {taskId: 'task-1', tags: ['work', 'testing', 'review']},
+    {
+      taskId: 'task-1',
+      tags: ['work', 'testing', 'review'],
+      expectedTags: ['work', 'testing'],
+    },
     'a pick sends the set with the name picked',
   );
   doc.getElementById('task-input').focus();
@@ -1747,7 +1745,14 @@ test('the Tags row follows the task, its machine and the daemon connection', () 
   click(win, doc.querySelector('.meta-tag-remove[data-tag="work"]'));
   assert.deepStrictEqual(
     tagCommands(wv.posted, 'setTaskTags'),
-    [{taskId: 'task-1', tags: ['coding'], machine: 'remote-1'}],
+    [
+      {
+        taskId: 'task-1',
+        tags: ['coding'],
+        expectedTags: ['work', 'coding'],
+        machine: 'remote-1',
+      },
+    ],
     'and stores the edit there',
   );
   // The answer to an edit sent on a dropped connection never comes.
@@ -1821,21 +1826,12 @@ test('share markup: the info block follows the task text', () => {
   const TAB = readyTabId(wv.posted);
   send(win, {type: 'clear', chat_id: 'chat-1', tabId: TAB});
   send(win, {type: 'setTaskText', text: 'a task', tabId: TAB});
-  click(win, win.document.getElementById('share-btn'));
-  const req = wv.posted.filter(m => m.type === 'shareChatTasks').pop();
-  send(win, {
-    type: 'share_tasks',
-    tabId: req.tabId,
-    chatId: req.chatId,
-    truncated: false,
-    // A task with no settings anywhere: the block is present but empty
-    // (main.css hides an empty one), so every page has the same shape.
-    tasks: [{task: 'a task', task_id: 'task-z', events: []}],
-  });
-  const msg = wv.posted.filter(m => m.type === 'shareChat').pop();
-  const dom = new JSDOM('<div id="app">' + msg.html + '</div>');
-  openWindows.push(dom.window);
-  const doc = dom.window.document;
+  // A task with no settings anywhere: the block is present but empty
+  // (main.css hides an empty one), so every page has the same shape.
+  const doc = savedDoc(
+    shareWithTasks(wv, [{task: 'a task', task_id: 'task-z', events: []}]),
+  );
+  const saved = doc.defaultView;
   const info = doc.querySelector('.task-panel .task-panel-info');
   assert.ok(info, 'the exported panel carries an info block');
   assert.strictEqual(info.textContent, '', 'no settings, empty block');
@@ -1850,15 +1846,15 @@ test('share markup: the info block follows the task text', () => {
     !win.document.querySelector('#output .task-panel-info'),
     'no info block on the live task panel',
   );
-  loadMainCss(dom.window);
+  loadMainCss(saved);
   assert.strictEqual(
-    dom.window.getComputedStyle(info).display,
+    saved.getComputedStyle(info).display,
     'none',
     'the info block hides when empty',
   );
   info.textContent = 'model: m';
   assert.notStrictEqual(
-    dom.window.getComputedStyle(info).display,
+    saved.getComputedStyle(info).display,
     'none',
     'a filled info block shows',
   );

@@ -34,25 +34,35 @@ Nothing is mocked or patched.
 
 from __future__ import annotations
 
+import dis
+import functools
+import inspect
 import json
 import os
 import random
-import shutil
-import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import CodeType, FrameType
 
 import pytest
 
 import kiss.agents.sorcar.persistence as persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.core.file_lock import lock_exclusive
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.sorcar import rwlock_probe
+from kiss.tests.agents.sorcar.conftest import (
+    event_texts,
+    flock_held_by_peer,
+    make_repo,
+    reclaim_lock_path,
+    wait_for_frame,
+)
 from kiss.tests.conftest import posix_only
 
 # ---------------------------------------------------------------------------
@@ -62,31 +72,19 @@ from kiss.tests.conftest import posix_only
 _ACQUIRE_TIMEOUT_S = 5.0
 
 
-def _lock_usable(lock: persistence._RWLock) -> bool:
-    """Return True when a fresh writer AND reader can still get the lock."""
-    results: list[bool] = []
-
-    def writer() -> None:
-        with lock.write_lock():
-            results.append(True)
-
-    def reader() -> None:
-        with lock.read_lock():
-            results.append(True)
-
-    for target in (writer, reader):
-        thread = threading.Thread(target=target, daemon=True)
-        thread.start()
-        thread.join(timeout=_ACQUIRE_TIMEOUT_S)
-        if thread.is_alive():
-            return False
-    return len(results) == 2
+def _blocked_in_acquire(code: CodeType, line: int | None, frame: FrameType) -> bool:
+    """Whether *frame* runs *code* inside the mutex-acquire call on *line*."""
+    return (
+        frame.f_code is code
+        and frame.f_lineno == line
+        and dis.opname[code.co_code[frame.f_lasti]].startswith("CALL")
+    )
 
 
 def _inject_between_c_acquire_and_next_bytecode(
     lock: persistence._RWLock,
     acquire_name: str,
-) -> threading.Thread:
+) -> tuple[threading.Thread, threading.Event]:
     """Deliver a real injected stop in the exact call/store window.
 
     Reproduction from the round-2 review, on the real lock with the
@@ -102,41 +100,47 @@ def _inject_between_c_acquire_and_next_bytecode(
        same-line boundary no ``sys.settrace`` line event can reach.
 
     Returns:
-        The victim thread, already asked to stop (caller joins it).
+        The victim thread, already asked to stop (caller joins it), and
+        the event it sets when the injected stop reached it.
     """
     mutex = lock._cond._lock  # type: ignore[attr-defined] # the condition's underlying mutex
-    started = threading.Event()
+    gen_code = inspect.unwrap(getattr(persistence._RWLock, f"_{acquire_name}_gen")).__code__
+    acquire_line = next(
+        ins.positions.lineno
+        for ins in dis.get_instructions(gen_code)
+        if ins.argval == "acquire" and ins.positions is not None
+    )
+    interrupted = threading.Event()
 
     def victim() -> None:
-        started.set()
         try:
             with getattr(lock, acquire_name)():
                 pass
         except KeyboardInterrupt:
-            pass
+            interrupted.set()
 
     mutex.acquire()
     try:
         thread = threading.Thread(target=victim, daemon=True)
         thread.start()
-        assert started.wait(timeout=_ACQUIRE_TIMEOUT_S)
-        # Wait until the victim's top Python frame is the acquisition
-        # generator itself — from there its only blocking point is the
-        # C-level mutex acquire we are holding.  (The generator body is
-        # named `_<acquire_name>_gen` since the round-3 traceback-
-        # retention fix moved it out of the public wrapper.)
-        gen_names = {acquire_name, f"_{acquire_name}_gen"}
-        deadline = time.monotonic() + 10.0
-        while True:
-            frame = sys._current_frames().get(thread.ident or -1)
-            if frame is not None and frame.f_code.co_name in gen_names:
-                break
-            assert time.monotonic() < deadline, "victim never reached acquire"
-            time.sleep(0.005)
-        time.sleep(0.2)  # let it enter the blocking C acquire
+        # The victim's innermost frame is the generator, inside the CALL
+        # of the mutex acquire we hold: it is blocked in C right there.
+        assert wait_for_frame(
+            thread, functools.partial(_blocked_in_acquire, gen_code, acquire_line)
+        ), "the victim ended before blocking in the mutex acquire"
         assert inject_async_exception(thread.ident or -1, KeyboardInterrupt) == 1
     finally:
         mutex.release()
+    return thread, interrupted
+
+
+def _started_worker(
+    worker: Callable[[int], None], idx: int, started: list[threading.Thread]
+) -> threading.Thread:
+    """Start *worker(idx)* on a daemon thread; record it in *started* once it runs."""
+    thread = threading.Thread(target=worker, args=(idx,), daemon=True)
+    thread.start()
+    started.append(thread)
     return thread
 
 
@@ -147,10 +151,11 @@ class TestRWLockRealAsyncInjection:
         """A reader stopped between ``Condition.acquire`` returning and
         the next bytecode must not exit with the raw mutex locked."""
         lock = persistence._RWLock()
-        thread = _inject_between_c_acquire_and_next_bytecode(lock, "read_lock")
+        thread, interrupted = _inject_between_c_acquire_and_next_bytecode(lock, "read_lock")
         thread.join(timeout=_ACQUIRE_TIMEOUT_S)
         assert not thread.is_alive(), "read victim wedged in its own teardown"
-        assert _lock_usable(lock), (
+        assert interrupted.is_set(), "the injected stop never reached the victim"
+        assert rwlock_probe.usable(lock), (
             "the injected stop stranded the condition's underlying mutex: "
             "every subsequent persistence operation would deadlock"
         )
@@ -161,13 +166,14 @@ class TestRWLockRealAsyncInjection:
         """A writer stopped in the same window must neither strand the
         mutex nor self-deadlock reacquiring it in its ``finally``."""
         lock = persistence._RWLock()
-        thread = _inject_between_c_acquire_and_next_bytecode(lock, "write_lock")
+        thread, interrupted = _inject_between_c_acquire_and_next_bytecode(lock, "write_lock")
         thread.join(timeout=_ACQUIRE_TIMEOUT_S)
         assert not thread.is_alive(), (
             "write victim self-deadlocked reacquiring the non-reentrant "
             "condition mutex in its own finally"
         )
-        assert _lock_usable(lock), "injected stop wedged the write path"
+        assert interrupted.is_set(), "the injected stop never reached the victim"
+        assert rwlock_probe.usable(lock), "injected stop wedged the write path"
         assert rwlock_probe.readers(lock) == 0 and not rwlock_probe.writer(lock)
         assert rwlock_probe.pending_writers(lock) == 0
 
@@ -233,34 +239,41 @@ class TestRWLockRealAsyncInjection:
                     errors.append(exc)
                     return
 
-        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in (0, 1)]
+        workers: list[threading.Thread] = []
+        started: list[threading.Thread] = []
         sys.unraisablehook = tolerant_hook
         threading.excepthook = tolerant_thread_hook
         try:
-            for thread in threads:
-                thread.start()
+            for idx in (0, 1):
+                workers.append(_started_worker(worker, idx, started))
             rng = random.Random(20260911)
             injections = 0
             deadline = time.monotonic() + 10.0
             while injections < 400 and time.monotonic() < deadline:
                 time.sleep(rng.uniform(0.0, 0.003))
-                target = threads[injections % 2]
-                if target.is_alive() and target.ident is not None:
-                    inject_async_exception(target.ident, KeyboardInterrupt)
-                    injections += 1
-            stop.set()
-            for thread in threads:
-                thread.join(timeout=15.0)
-                assert not thread.is_alive(), (
-                    f"worker wedged after {injections} injections and {sum(counts)} acquisitions"
-                )
+                idx = rng.randrange(2)
+                if not workers[idx].is_alive():
+                    # Killed at its unguarded loop edge: keep two workers
+                    # contending on the lock that worker left behind.
+                    workers[idx] = _started_worker(worker, idx, started)
+                # Counts only deliveries: 0 when the worker ended meanwhile.
+                injections += inject_async_exception(workers[idx].ident or -1, KeyboardInterrupt)
         finally:
-            sys.unraisablehook = saved_hook
-            threading.excepthook = saved_thread_hook
+            stop.set()
+            try:
+                for thread in started:
+                    thread.join(timeout=15.0)
+            finally:
+                sys.unraisablehook = saved_hook
+                threading.excepthook = saved_thread_hook
+        assert not any(thread.is_alive() for thread in started), (
+            f"worker wedged after {injections} injections and {sum(counts)} acquisitions"
+        )
+        assert injections == 400, f"only {injections} injections were delivered"
         assert not errors, f"lock raised under injection: {errors!r}"
         assert not unraisable, f"unexpected unraisable errors: {unraisable!r}"
         assert not thread_errors, f"unexpected thread errors: {thread_errors!r}"
-        assert _lock_usable(lock), "lock unusable after random injections"
+        assert rwlock_probe.usable(lock), "lock unusable after random injections"
         assert rwlock_probe.readers(lock) == 0 and not rwlock_probe.writer(lock)
         assert rwlock_probe.pending_writers(lock) == 0
         assert sum(counts) > 1000, "stress made too little progress"
@@ -269,30 +282,6 @@ class TestRWLockRealAsyncInjection:
 # ---------------------------------------------------------------------------
 # Finding 2: journal replay order after a failed replay + later appends
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def journal_home() -> Iterator[Path]:
-    """Point persistence at a throwaway KISS_HOME for this test."""
-    home = Path(tempfile.mkdtemp(prefix="kiss-review0911r2-"))
-    saved_env = os.environ.get("KISS_HOME")
-    saved = (persistence._DB_PATH, persistence._KISS_DIR)
-    os.environ["KISS_HOME"] = str(home)
-    persistence._KISS_DIR = home
-    persistence._DB_PATH = home / "history.db"
-    try:
-        yield home
-    finally:
-        persistence._close_thread_db()
-        (
-            persistence._DB_PATH,
-            persistence._KISS_DIR,
-        ) = saved
-        if saved_env is None:
-            os.environ.pop("KISS_HOME", None)
-        else:
-            os.environ["KISS_HOME"] = saved_env
-        shutil.rmtree(home, ignore_errors=True)
 
 
 def _journal(task_id: str, text: str, timestamp: float) -> None:
@@ -315,16 +304,6 @@ def _claim_all() -> list[str]:
     live = persistence._failed_events_path(str(persistence._DB_PATH))
     with persistence._journal_lock, persistence._journal_file_lock(live):
         return persistence._claim_journal_snapshots(live)
-
-
-def _event_texts(task_id: str) -> list[str]:
-    """Return the ``text`` of every persisted event of *task_id*, by seq."""
-    db = persistence._get_db()
-    rows = db.execute(
-        "SELECT event_json FROM events WHERE task_id = ? ORDER BY seq",
-        (task_id,),
-    ).fetchall()
-    return [json.loads(row[0]).get("text", "") for row in rows]
 
 
 @contextmanager
@@ -354,7 +333,7 @@ class TestJournalOrderAcrossFailedReplays:
     @posix_only("replacing a SQLite file another connection holds open")
     def test_failed_replay_then_later_appends_keep_chronology(
         self,
-        journal_home: Path,
+        redirected_kiss_dir: Path,
     ) -> None:
         """The review's reproduction: snapshot A (oldest rows) fails
         replay while snapshot B (middle rows) stays claimed; later rows
@@ -384,7 +363,7 @@ class TestJournalOrderAcrossFailedReplays:
 
         persistence._replay_failed_events()
 
-        assert _event_texts(task_id) == ["old", "middle", "new"], (
+        assert event_texts(task_id) == ["old", "middle", "new"], (
             "journal snapshots replayed out of order after a failed "
             "replay followed by later appends: newer events got lower "
             "seqs than older ones"
@@ -392,7 +371,7 @@ class TestJournalOrderAcrossFailedReplays:
 
     def test_equal_mtime_snapshots_replay_in_claim_order(
         self,
-        journal_home: Path,
+        redirected_kiss_dir: Path,
     ) -> None:
         """Eight snapshots whose mtimes all TIE (coarse-resolution or
         network filesystems) must still replay in the order they were
@@ -412,13 +391,13 @@ class TestJournalOrderAcrossFailedReplays:
 
         persistence._replay_failed_events()
 
-        assert _event_texts(task_id) == texts, (
+        assert event_texts(task_id) == texts, (
             "equal-mtime snapshots replayed in random pathname order instead of claim order"
         )
 
     def test_claim_keys_stay_monotonic_past_a_clock_step(
         self,
-        journal_home: Path,
+        redirected_kiss_dir: Path,
     ) -> None:
         """A snapshot claimed under a wall clock that then stepped
         BACKWARDS carries a claim key in the future; later claims must
@@ -448,7 +427,7 @@ class TestJournalOrderAcrossFailedReplays:
 
         persistence._replay_failed_events()
 
-        assert _event_texts(task_id) == ["first", "second"], (
+        assert event_texts(task_id) == ["first", "second"], (
             "a claim key taken from the stepped-back wall clock sorted "
             "the newer snapshot before the older one"
         )
@@ -459,67 +438,30 @@ class TestJournalOrderAcrossFailedReplays:
 # ---------------------------------------------------------------------------
 
 
-def _make_repo(path: Path) -> Path:
-    """Create a git repo on branch ``main`` with one committed file."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    for key, val in (("user.email", "t@t.com"), ("user.name", "T")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, val],
-            capture_output=True,
-            check=True,
-        )
-    (path / "f.txt").write_text("f0\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
+_RECLAIM_LOCK_PLUMBING = {"_lock_across_processes", "_reclaim_process_lock", "__enter__"}
 
 
-def _reclaim_lock_path(repo: Path) -> Path:
-    """Return the repo's ``kiss-reclaim.lock`` path."""
-    common = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--git-common-dir"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    common_dir = Path(common)
-    if not common_dir.is_absolute():
-        common_dir = (repo / common_dir).resolve()
-    return common_dir / "kiss-reclaim.lock"
+def _setup_waiting_on_flock(frame: FrameType) -> bool:
+    """Whether *frame* is the flock wait of the setup's OWN outer reclaim lock.
+
+    Only lock plumbing may stand between ``lock_exclusive`` and
+    ``_setup_worktree_locked``: a nested take (reclaim, sweep, create)
+    after an unlocked baseline read has its own frame in between.
+    """
+    if frame.f_code is not lock_exclusive.__code__:
+        return False
+    caller = frame.f_back
+    while caller is not None and caller.f_code.co_name in _RECLAIM_LOCK_PLUMBING:
+        caller = caller.f_back
+    return caller is not None and caller.f_code is ChatSorcarAgent._setup_worktree_locked.__code__
 
 
-_FLOCK_HOLDER_SCRIPT = """
-import os
-import sys
-import time
-
-from kiss.core.file_lock import lock_exclusive, unlock
-
-lock_path, held_marker, release_marker = sys.argv[1], sys.argv[2], sys.argv[3]
-handle = open(lock_path, "a+")
-lock_exclusive(handle)
-open(held_marker, "w").close()
-deadline = time.monotonic() + 120
-while time.monotonic() < deadline:
-    if os.path.exists(release_marker):
-        break
-    time.sleep(0.02)
-unlock(handle)
-handle.close()
-"""
+def _setup_worktree(agent: ChatSorcarAgent, repo: Path, outcome: list[object]) -> None:
+    """Run the real worktree setup; append its result or the exception it raised."""
+    try:
+        outcome.append(agent._try_setup_worktree(repo, str(repo)))
+    except BaseException as exc:  # reported by the asserting test
+        outcome.append(exc)
 
 
 class TestSetupWorktreeHoldsCrossProcessLock:
@@ -531,55 +473,31 @@ class TestSetupWorktreeHoldsCrossProcessLock:
         stash/checkout/merge on the shared main tree, and capturing the
         branch tip and dirty state meanwhile reads a torn snapshot."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo", {"f.txt": "f0\n"})
             agent = ChatSorcarAgent("review0911r2-setup-lock")
             try:
                 (repo / "dirty.txt").write_text("uncommitted user edit\n")
-                held = Path(tmp) / "held"
-                release = Path(tmp) / "release"
-                holder = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-c",
-                        _FLOCK_HOLDER_SCRIPT,
-                        str(_reclaim_lock_path(repo)),
-                        str(held),
-                        str(release),
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
+                outcome: list[object] = []
+                runner = threading.Thread(
+                    target=_setup_worktree, args=(agent, repo, outcome), daemon=True
                 )
                 try:
-                    deadline = time.monotonic() + 30
-                    while not held.exists():
-                        assert time.monotonic() < deadline, "holder never locked"
-                        time.sleep(0.02)
-
-                    done = threading.Event()
-                    result: list[Path | None] = []
-
-                    def setup() -> None:
-                        result.append(agent._try_setup_worktree(repo, str(repo)))
-                        done.set()
-
-                    runner = threading.Thread(target=setup, daemon=True)
-                    runner.start()
-                    assert not done.wait(timeout=2.0), (
-                        "_try_setup_worktree captured the main tree's "
-                        "branch and dirty state while another process "
-                        "held the cross-process kiss-reclaim.lock"
-                    )
-
-                    release.write_text("go")
-                    assert done.wait(timeout=120), "setup never finished"
-                    runner.join(timeout=10)
+                    with flock_held_by_peer(reclaim_lock_path(repo)):
+                        runner.start()
+                        # Observed, not guessed: the setup waits for the flock
+                        # before its baseline read, and has captured nothing yet.
+                        assert wait_for_frame(runner, _setup_waiting_on_flock, timeout=60), (
+                            f"setup ended without waiting for the held flock: {outcome!r}"
+                        )
+                        assert not outcome, (
+                            "_try_setup_worktree finished while another process "
+                            "held the cross-process kiss-reclaim.lock"
+                        )
                 finally:
-                    release.write_text("go")
-                    out, err = holder.communicate(timeout=120)
-                    assert holder.returncode == 0, f"holder failed: {out}\n{err}"
-
-                assert result and result[0] is not None
+                    if runner.ident is not None:  # started
+                        runner.join(timeout=120)
+                assert not runner.is_alive(), "setup never finished after the release"
+                assert len(outcome) == 1 and isinstance(outcome[0], Path), outcome
                 assert agent._wt is not None
                 assert (agent._wt.wt_dir / "dirty.txt").exists(), (
                     "dirty state was not captured into the worktree"
@@ -593,25 +511,21 @@ class TestSetupWorktreeHoldsCrossProcessLock:
         same flock, the nested takes must re-enter, not deadlock on a
         second file descriptor."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo", {"f.txt": "f0\n"})
             agent = ChatSorcarAgent("review0911r2-setup-reentry")
             try:
                 (repo / "dirty.txt").write_text("uncommitted user edit\n")
-                done = threading.Event()
-                result: list[Path | None] = []
-
-                def setup() -> None:
-                    result.append(agent._try_setup_worktree(repo, str(repo)))
-                    done.set()
-
-                runner = threading.Thread(target=setup, daemon=True)
+                outcome: list[object] = []
+                runner = threading.Thread(
+                    target=_setup_worktree, args=(agent, repo, outcome), daemon=True
+                )
                 runner.start()
-                assert done.wait(timeout=120), (
+                runner.join(timeout=120)
+                assert not runner.is_alive(), (
                     "_try_setup_worktree deadlocked taking the "
                     "kiss-reclaim.lock flock it already holds"
                 )
-                runner.join(timeout=10)
-                assert result and result[0] is not None
+                assert len(outcome) == 1 and isinstance(outcome[0], Path), outcome
                 assert agent._wt is not None
                 assert (agent._wt.wt_dir / "dirty.txt").exists()
             finally:

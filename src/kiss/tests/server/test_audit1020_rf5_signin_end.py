@@ -35,7 +35,6 @@ import json
 import os
 import select
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -48,7 +47,13 @@ from kiss.core.locked import locked_call
 from kiss.server import signin
 from kiss.server.signin import SIGNIN_HOOK
 from kiss.tests.conftest import posix_only
-from kiss.tests.server.test_audit1020_c12_sigterm_failsafe import _alive
+from kiss.tests.server.test_audit1020_c12_sigterm_failsafe import (
+    confirm_pinned,
+    kill_pinned,
+    needs_pidfd,
+    pin_process,
+    pinned_alive,
+)
 from kiss.tests.server.test_signin_window import HOOK, NOT_LOGGED_IN, SigninHookCase
 
 if sys.platform != "win32":
@@ -63,7 +68,10 @@ case "$1" in
   status)
     status=$(cat "$KISS_HOME/status.json")
     touch "$KISS_HOME/status-started"
-    [ -f "$KISS_HOME/status-sleep" ] && sleep "$(cat "$KISS_HOME/status-sleep")"
+    if [ -f "$KISS_HOME/status-hold" ]; then  # answer only after a sign-in (or 30 s)
+      i=0
+      while [ ! -f "$KISS_HOME/pasted" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+    fi
     echo "$status"
     ;;
   login)
@@ -78,8 +86,17 @@ esac
 
 
 def _writable(fd: int) -> bool:
-    """Whether the pipe of *fd* has room; False once it is full and a write blocks."""
-    return bool(select.select([], [fd], [], 0)[1])
+    """Whether the pipe of *fd* has room; False once it is full and a write blocks.
+
+    ``poll`` rather than ``select``: a long test run can hand the pipe a
+    descriptor above ``select``'s limit of 1024.
+    """
+    poller = select.poll()
+    poller.register(fd, select.POLLOUT)
+    events = poller.poll(0)
+    if events and events[0][1] & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+        raise AssertionError("the hook's end of the pipe is closed")
+    return bool(events)
 
 
 def _pending_send_count(pending: dict[object, set[object]]) -> int:
@@ -228,20 +245,31 @@ class TestLateStatusAnswer(SigninHookCase):
         self.assertEqual(len(self._signin_events(events)), 1)
         await self._send(reader_a, {"type": "signinLogin", "provider": "google"})
         await self._wait_for_event(reader_a, "signinUrl")
-        # B's ready starts a status query that has read "logged out" and now sleeps.
-        (self.home / "status-sleep").write_text("1\n")
-        reader_b = await self._connect()
-        await self._send_ready(self._readers_writers[reader_b], "tab-b")
-        await self._read_until(reader_b, "tabs_state")
-        await self._wait_for_file(self.home / "status-started")
-        # A's paste completes the sign-in while that query is in flight...
-        await self._send(reader_a, {"type": "signinPaste", "text": "code"})
-        await self._wait_for_file(self.home / "pasted")
-        relay = next(t for t in threading.enumerate() if t.name == "signin-login")
+        # The hook now waits for the paste: its relay thread is surely alive.
+        proc = self.server._server_api.signin._proc
+        relays = [
+            t for t in threading.enumerate()
+            if t.name == "signin-login" and getattr(t, "_args", ())[:1] == (proc,)
+        ]
+        self.assertEqual(len(relays), 1, "no relay thread reads this login's hook")
+        # B's ready starts a status query that reads "logged out" and then holds
+        # its answer until A's sign-in has rewritten the status (or 30 s).
+        (self.home / "status-started").unlink(missing_ok=True)  # A's ready's query made it
+        (self.home / "status-hold").touch()
+        try:
+            reader_b = await self._connect()
+            await self._send_ready(self._readers_writers[reader_b], "tab-b")
+            await self._read_until(reader_b, "tabs_state")
+            await self._wait_for_file(self.home / "status-started")
+            # A's paste completes the sign-in while that query is in flight...
+            await self._send(reader_a, {"type": "signinPaste", "text": "code"})
+            await self._wait_for_file(self.home / "pasted")
+        finally:
+            (self.home / "pasted").touch()  # releases B's query on a failure too
         # ...and the loop is busy (here: until the hook's relay has announced the
         # sign-in) when the query's answer comes back to it.
-        relay.join(10.0)
-        self.assertFalse(relay.is_alive(), "the login never ended")
+        relays[0].join(10.0)
+        self.assertFalse(relays[0].is_alive(), "the login never ended")
         done = await self._wait_for_event(reader_a, "signinDone")
         self.assertEqual(done["email"], "me@example.com")
         await self._wait_for_event(reader_b, "signinDone")
@@ -312,7 +340,20 @@ async def main():
     # The hook ignores SIGTERM once it has become ``sleep``.
     while command_name(proc.pid) != "sleep":
         await asyncio.sleep(0.02)
-    (tmp / "hook_pid.txt").write_text(str(proc.pid))
+    # Published, then held until the test has pinned the hook (a pidfd)
+    # or aborts.  A hook the sign-in still holds after the pinning was
+    # never reaped (its relay drops it before reaping it), so the pinned
+    # pid was the hook's: that is confirmed.
+    (tmp / "hook_pid.partial").write_text(str(proc.pid))
+    os.replace(tmp / "hook_pid.partial", tmp / "hook_pid.txt")
+    for _ in range(400):
+        if (tmp / "abort").exists():
+            break
+        if (tmp / "hook_pinned").exists():
+            if server._server_api.signin._proc is proc:
+                (tmp / "hook_confirmed").touch()
+            break
+        await asyncio.sleep(0.05)
     writer.close()
     await server.stop_async()
     print("stopped", flush=True)
@@ -323,6 +364,7 @@ asyncio.run(main())
 
 
 @posix_only("the stub hook is a bash script")
+@needs_pidfd
 class TestShutdownLeavesNoHookBehind(unittest.TestCase):
     """Issue 3: a daemon's normal exit does not abandon the kill of a hook that ignores SIGTERM."""
 
@@ -336,29 +378,52 @@ class TestShutdownLeavesNoHookBehind(unittest.TestCase):
         (self.home / "status.json").write_text(json.dumps(NOT_LOGGED_IN) + "\n")
         self.child_script = self.tmpdir / "child_daemon.py"
         self.child_script.write_text(_CHILD_SCRIPT, encoding="utf-8")
-        self.hook_pid = 0
+        self.child: subprocess.Popen[bytes] | None = None
+        self.hook: int | None = None  # the hook's pidfd
 
     def tearDown(self) -> None:
-        if self.hook_pid and _alive(self.hook_pid):
-            os.kill(self.hook_pid, signal.SIGKILL)
+        # Also after a failed run, pinning or assertion: the abort lets the
+        # daemon past its gate to a shutdown that kills a hook not pinned.
+        # A daemon that does not exit in time is killed; its hook's
+        # ``sleep 30`` then ends by itself.
+        (self.tmpdir / "abort").touch()
+        if self.child is not None:
+            try:
+                self.child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait(timeout=10)
+        if self.hook is not None:
+            kill_pinned(self.hook)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_the_hook_is_dead_when_the_daemon_has_exited(self) -> None:
         end_timeout = 3.0
+        log_path = self.tmpdir / "child.log"
+        pid_file = self.tmpdir / "hook_pid.txt"
         started = time.monotonic()
-        run = subprocess.run(
-            [sys.executable, str(self.child_script), str(self.tmpdir), str(end_timeout)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-            cwd=str(self.tmpdir),
-            env={**os.environ, "KISS_HOME": str(self.home)},
-        )
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("stopped", run.stdout)
-        self.hook_pid = int((self.tmpdir / "hook_pid.txt").read_text())
-        self.assertFalse(_alive(self.hook_pid), "the hook outlived the daemon")
+        with log_path.open("wb") as log:
+            self.child = subprocess.Popen(
+                [sys.executable, str(self.child_script), str(self.tmpdir), str(end_timeout)],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                cwd=str(self.tmpdir),
+                env={**os.environ, "KISS_HOME": str(self.home)},
+            )
+        deadline = time.monotonic() + 60
+        while not pid_file.exists() and self.child.poll() is None:
+            self.assertLess(time.monotonic(), deadline, "the daemon never recorded its hook")
+            time.sleep(0.05)
+        self.assertTrue(pid_file.exists(), log_path.read_text(errors="replace"))
+        hook = pin_process(int(pid_file.read_text()))
+        (self.tmpdir / "hook_pinned").touch()
+        confirm_pinned(hook, self.tmpdir / "hook_confirmed", self.child)
+        self.hook = hook
+        returncode = self.child.wait(timeout=120)
+        output = log_path.read_text(errors="replace")
+        self.assertEqual(returncode, 0, output)
+        self.assertIn("stopped", output)
+        self.assertFalse(pinned_alive(self.hook), "the hook outlived the daemon")
         # The shutdown waited for the kill, and not much longer.
         self.assertGreaterEqual(time.monotonic() - started, end_timeout)
 

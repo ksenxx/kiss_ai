@@ -14,61 +14,50 @@ untimed C-level ``RLock.acquire()`` reaches none until A releases.
 Stop lands within one slice.
 
 The test is the same shape with real threads: the holder thread keeps
-the repository's lock for ``_HOLD_SECONDS``; the blocked thread runs
-``SorcarAgent._try_setup_worktree``; the interrupt is injected after
-one second and the blocked thread must end well before the holder
-releases.  Before the fix it ends only after ``_HOLD_SECONDS``.
+the repository's lock until the test releases it; the blocked thread runs
+``SorcarAgent._try_setup_worktree``; the interrupt is injected once that
+thread was seen asking ``locked_call`` for the lock a second time (its
+first slice ended with the lock still held) and it must end while the
+holder still holds the lock.  Before the fix there is no second ask, and
+the thread ends only after the release.
 """
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 import threading
-import time
+from functools import partial
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import repo_lock
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core.locked import locked_call
 from kiss.server.task_runner import inject_keyboard_interrupt
-
-_HOLD_SECONDS = 8.0
+from kiss.tests.agents.sorcar.conftest import make_repo
+from kiss.tests.agents.sorcar.stop_target import StopTarget
+from kiss.tests.server.pause import CallSeen
 
 
 def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", str(path)], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t"], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "t"], check=True)
-    (path / "README.md").write_text("x\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "init"], check=True)
-    return path
+    return make_repo(path, {"README.md": "x\n"})
 
 
-def _hold_lock(repo: Path, held: threading.Event, release: threading.Event) -> None:
-    """Tab A: the merge's conflict resolver, running under ``repo_lock``."""
-    lock = repo_lock(repo)
-    lock.acquire()
+def _hold_lock(
+    lock: threading.RLock, held: threading.Event, release: threading.Event,
+    expired: threading.Event,
+) -> None:
+    """Tab A: the merge's conflict resolver, running under ``repo_lock``.
+
+    *expired* is set when the hold ended on its 60 s cap instead of the test's release.
+    """
+    if not lock.acquire(timeout=5):
+        return  # the test then fails on ``held.wait``
     try:
         held.set()
-        release.wait(_HOLD_SECONDS)
+        if not release.wait(60):
+            expired.set()
     finally:
         lock.release()
-
-
-def _blocked_create(
-    agent: SorcarAgent,
-    repo: Path,
-    started: threading.Event,
-    outcome: dict[str, object],
-) -> None:
-    """Tab B: ``create_worktree`` on the same repository."""
-    started.set()
-    try:
-        outcome["result"] = agent._try_setup_worktree(repo, str(repo))
-    except KeyboardInterrupt:
-        outcome["stopped_at"] = time.monotonic()
 
 
 def test_stop_lands_while_blocked_on_another_tabs_repo_lock() -> None:
@@ -76,33 +65,36 @@ def test_stop_lands_while_blocked_on_another_tabs_repo_lock() -> None:
         repo = _make_repo(Path(tmp) / "repo").resolve()
         agent = SorcarAgent("conc1018-f-tab-b")
         agent.work_dir = str(repo)
-        held, release, started = threading.Event(), threading.Event(), threading.Event()
-        outcome: dict[str, object] = {}
-        holder = threading.Thread(target=_hold_lock, args=(repo, held, release), daemon=True)
-        blocked = threading.Thread(
-            target=_blocked_create,
-            args=(agent, repo, started, outcome),
-            daemon=True,
+        lock = repo_lock(repo)
+        held, release, expired = threading.Event(), threading.Event(), threading.Event()
+        holder = threading.Thread(
+            target=_hold_lock, args=(lock, held, release, expired), daemon=True
         )
+        # Tab B: ``create_worktree`` on the same repository.
+        blocked = StopTarget(partial(agent._try_setup_worktree, repo, str(repo)))
         holder.start()
-        assert held.wait(5)
-        blocked.start()
-        assert started.wait(5)
-        time.sleep(1.0)
-        assert blocked.is_alive()
-        t_inject = time.monotonic()
-        assert blocked.ident is not None
-        assert inject_keyboard_interrupt(blocked.ident) == 1
-        blocked.join(timeout=_HOLD_SECONDS + 5)
-        release.set()
-        holder.join(timeout=5)
-        assert not blocked.is_alive()
-        assert "result" not in outcome, outcome
-        stopped_at = outcome["stopped_at"]
-        assert isinstance(stopped_at, float)
-        assert stopped_at - t_inject < 2.0, f"Stop took {stopped_at - t_inject:.1f}s"
+        try:
+            assert held.wait(5)
+            # Only B takes this repository's lock through ``locked_call``.
+            with CallSeen(locked_call.__code__, type(lock).acquire, lock) as asks:
+                blocked.start()
+                assert asks.seen.wait(30)
+                asks.seen.clear()
+                # A second ask: a whole slice went by with the lock A's, B is in the wait.
+                assert asks.seen.wait(30)
+            assert blocked.deliver(inject_keyboard_interrupt) == 1
+            blocked.join(timeout=10)
+            assert not blocked.is_alive()
+        finally:
+            release.set()
+            holder.join(timeout=5)
+            if blocked.ident is not None:
+                blocked.join(timeout=5)
+        # B had ended before A was released: the Stop landed in the wait.
+        assert not holder.is_alive()
+        assert not expired.is_set(), "the holder let go on its 60 s cap, not on release"
+        assert isinstance(blocked.raised, KeyboardInterrupt), (blocked.result, blocked.raised)
         assert not agent._wts
         # The interrupted taker left the lock free (no leaked hold).
-        lock = repo_lock(repo)
         assert lock.acquire(blocking=False)
         lock.release()

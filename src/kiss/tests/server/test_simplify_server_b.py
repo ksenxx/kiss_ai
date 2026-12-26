@@ -18,18 +18,21 @@ LLM), the real replay.
 ``ServerApi.terminal_open`` now forks the terminal's shell in a worker
 thread instead of on the event loop; the end-to-end check drives it
 through a real ``RemoteAccessServer`` over WSS from a remote
-(password-authenticated) connection while a second connection keeps
-being served.
+(password-authenticated) connection, holds the real
+``TerminalService.open`` at its entry, and has a second connection
+served while it is held.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import shutil
 import tempfile
-import textwrap
-import time
+import threading
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase, TestCase
@@ -39,73 +42,43 @@ from websockets.asyncio.client import connect
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.server.terminal_tab import TerminalService
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, wait_for
 from kiss.tests.server._memory_printer import MemoryPrinter
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
-
-_BLOCKING_SCRIPT = textwrap.dedent(
-    """
-    import pathlib
-    import time
-
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def settings(self, settings):
-            \"\"\"Block until released, then raise (the task ends in setup).\"\"\"
-            (_DIR / "entered").write_text("1", encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release").exists():
-                    raise RuntimeError("released")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the release")
-    """
-)
+from kiss.tests.server.conftest import clear_tab_states, no_verify_ssl
+from kiss.tests.server.parallel_agent_harness import blocking_sea_script, restore_env
+from kiss.tests.server.pause import Pause
+from kiss.tests.server.test_terminal_tab_service import hermetic_shell
 
 _PASSWORD = "simplify-server-b-password"
-
-
-def _wait(predicate: Any, timeout: float) -> bool:
-    """Poll *predicate* every 20 ms until it holds or *timeout* passes."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.02)
-    return False
+_OUTPUT_TAIL = 4096
 
 
 class TestReplayPublishesTabBeforeEvents(TestCase):
     """A pre-row running chat's replay publishes the tab first."""
 
     def setUp(self) -> None:
-        os.environ.setdefault("KISS_WORKDIR", "/tmp")
         agent_state.agent_states.clear()
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-simplify-server-b-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
         self.script = self.tmp / "agent.py"
-        self.script.write_text(_BLOCKING_SCRIPT, encoding="utf-8")
+        self.script.write_text(blocking_sea_script(), encoding="utf-8")
         self.printer = MemoryPrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.work_dir)
 
-    def tearDown(self) -> None:
+    def _release_and_join(self, worker: threading.Thread) -> None:
+        """Release the parked SEA getter and join its worker within 90 s."""
         (self.tmp / "release").write_text("1", encoding="utf-8")
-        deadline = time.monotonic() + 90
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        agent_state.agent_states.clear()
+        worker.join(timeout=90)
+        self.assertFalse(worker.is_alive(), "the parked run never ended")
 
     def _start_parked_run(self, tab_id: str, chat_id: str) -> None:
+        """Run *tab_id* until it is parked in the SEA getter; its teardown is registered."""
+        self.addCleanup(clear_tab_states, tab_id)
         self.server._cmd_run(
             {
                 "type": "run",
@@ -120,13 +93,22 @@ class TestReplayPublishesTabBeforeEvents(TestCase):
                 "seaPath": str(self.script),
             }
         )
+        # ``_cmd_run`` registers and starts the worker before it returns:
+        # own it now, so a run that parks late (or never) is still
+        # released and joined before the tab state and the folder go.
+        with agent_state.STATE_LOCK:
+            state = agent_state.find_by_tab(tab_id)
+            worker = state.task_thread if state is not None else None
+        assert worker is not None, "the run has no worker"
+        self.addCleanup(self._release_and_join, worker)
         self.assertTrue(
-            _wait((self.tmp / "entered").exists, 30.0),
+            wait_for((self.tmp / "entered").exists, 30.0),
             "the run never reached the SEA getter",
         )
 
     def test_tabs_state_precedes_status_and_transcript(self) -> None:
         launcher, viewer, chat_id = "launcher-tab", "viewer-tab", "chat-prerow"
+        self.addCleanup(clear_tab_states, viewer)
         self._start_parked_run(launcher, chat_id)
         first = len(self.printer.emitted)
 
@@ -160,6 +142,7 @@ class TestReplayPublishesTabBeforeEvents(TestCase):
 
     def test_nothing_live_and_no_row_reports_not_running(self) -> None:
         viewer, chat_id = "idle-viewer", "chat-without-rows"
+        self.addCleanup(clear_tab_states, viewer)
         first = len(self.printer.emitted)
 
         self.server._replay_session(chat_id, viewer)
@@ -182,43 +165,54 @@ class TestReplayPublishesTabBeforeEvents(TestCase):
         self.assertLess(publish_idx, emitted.index(statuses[0]))
 
 
+def _held_on(threads: list[threading.Thread], _frame_locals: dict[str, Any]) -> bool:
+    """Record the entering thread and hold it: a *matching* of :class:`Pause`."""
+    threads.append(threading.current_thread())
+    return True
+
+
+def _restore_config(original: str | None) -> None:
+    """Put the shared ``config.json`` back to *original* (``None``: it did not exist)."""
+    if original is not None:
+        CONFIG_PATH.write_text(original)
+    elif CONFIG_PATH.exists():
+        CONFIG_PATH.unlink()
+
+
 @posix_only("terminal tabs need a pty")
 class TestTerminalOpenOverWss(IsolatedAsyncioTestCase):
     """``terminalOpen`` from a remote connection opens a real shell."""
 
     async def asyncSetUp(self) -> None:
-        self._port = find_free_port()
-        self._orig_config: str | None = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        tmp = Path(tempfile.mkdtemp(prefix="kiss-simplify-terminal-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(restore_env, "SHELL", os.environ.get("SHELL"))
+        os.environ["SHELL"] = str(hermetic_shell(tmp))
+        self.addCleanup(_restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None)
         save_config({"remote_password": _PASSWORD})
+        work_dir = tmp / "wd"
+        work_dir.mkdir()
+        # Port 0: the OS picks a free port at bind time, read back below.
         self._server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self._port,
-            work_dir=tempfile.mkdtemp(),
-            use_tunnel=False,
+            host="127.0.0.1", port=0, work_dir=str(work_dir), use_tunnel=False,
         )
+        self.addAsyncCleanup(self._server.stop_async)
         await self._server.start_async()
 
-    async def asyncTearDown(self) -> None:
-        await self._server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
-    async def _remote_connection(self) -> Any:
-        ws = await connect(
-            f"wss://127.0.0.1:{self._port}/ws",
-            ssl=no_verify_ssl(),
+    async def _remote_connection(self, stack: contextlib.AsyncExitStack) -> Any:
+        """Open an authenticated connection whose close *stack* owns."""
+        ws = await stack.enter_async_context(
+            connect(f"wss://127.0.0.1:{self._server.port}/ws", ssl=no_verify_ssl()),
         )
         await ws.send(json.dumps({"type": "auth", "password": _PASSWORD}))
         await self._recv_type(ws, "auth_ok")
         return ws
 
-    async def _recv_type(self, ws: Any, expected: str) -> dict[str, Any]:
+    @staticmethod
+    async def _recv_type(ws: Any, expected: str) -> dict[str, Any]:
+        """Return the next frame of type *expected*, skipping the others."""
         while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=20))
+            msg = json.loads(await ws.recv())
             if isinstance(msg, dict) and msg.get("type") == expected:
                 return msg
 
@@ -229,16 +223,25 @@ class TestTerminalOpenOverWss(IsolatedAsyncioTestCase):
 
     async def test_terminal_opens_while_another_connection_is_served(self) -> None:
         tab_id = "term-tab-1"
-        opener = await self._remote_connection()
-        other = await self._remote_connection()
-        try:
-            await self._send(opener, {
-                "type": "terminalOpen", "tab_id": tab_id, "cols": 80, "rows": 24,
-            })
-            # The other connection's command is dispatched and answered
-            # while the opener's shell is being forked.
-            await self._send(other, {"type": "ping"})
-            await self._recv_type(other, "pong")
+        held: list[threading.Thread] = []
+        loop_thread = threading.current_thread()
+        async with asyncio.timeout(90), contextlib.AsyncExitStack() as stack:
+            opener = await self._remote_connection(stack)
+            other = await self._remote_connection(stack)
+            with Pause(TerminalService.open.__code__, partial(_held_on, held)) as pause:
+                await self._send(opener, {
+                    "type": "terminalOpen", "tab_id": tab_id, "cols": 80, "rows": 24,
+                })
+                self.assertTrue(
+                    await asyncio.to_thread(pause.paused.wait, 30),
+                    "TerminalService.open was never entered",
+                )
+                self.assertIsNot(held[0], loop_thread, "the shell is opened on the event loop")
+                # The other connection's command is dispatched and
+                # answered while the opener's shell open is held.
+                await self._send(other, {"type": "ping"})
+                await self._recv_type(other, "pong")
+                self.assertFalse(pause.expired)
 
             opened = await self._recv_type(opener, "terminalOpened")
             self.assertEqual(opened["tab_id"], tab_id)
@@ -250,9 +253,6 @@ class TestTerminalOpenOverWss(IsolatedAsyncioTestCase):
             output = ""
             while "kiss-42" not in output:
                 data = await self._recv_type(opener, "terminalData")
-                output += data["data"]
+                output = (output + data["data"])[-_OUTPUT_TAIL:]
             await self._send(opener, {"type": "terminalClose", "tab_id": tab_id})
             await self._recv_type(opener, "terminalExit")
-        finally:
-            await opener.close()
-            await other.close()

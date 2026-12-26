@@ -34,6 +34,7 @@ import json
 import os
 import sys
 import threading
+import time
 import types
 from collections.abc import Iterator
 from pathlib import Path
@@ -210,17 +211,24 @@ class _StopAsConfigWritten:
         return self.local
 
 
-class _StopAsStoreReturns:
-    """Tracer: raise a Stop as ``store_credentials`` returns, its store already committed."""
+class _StoreTracer:
+    """Tracer base: run the subclass's ``local`` tracer in ``store_credentials`` frames."""
 
-    def __init__(self) -> None:
-        self.fired = False
+    fired = False
 
     def __call__(self, frame: Any, event: str, arg: Any) -> Any:
         """Global tracer: trace ``store_credentials`` frames only, until fired."""
         if self.fired or frame.f_code is not store_credentials.__code__:
             return None
         return self.local
+
+    def local(self, frame: Any, event: str, arg: Any) -> Any:
+        """Local tracer of a ``store_credentials`` frame: the subclass's action."""
+        raise NotImplementedError
+
+
+class _StopAsStoreReturns(_StoreTracer):
+    """Tracer: raise a Stop as ``store_credentials`` returns, its store already committed."""
 
     def local(self, frame: Any, event: str, arg: Any) -> Any:
         """Local tracer: raise ``KeyboardInterrupt`` on a successful return."""
@@ -268,7 +276,7 @@ def test_stop_after_the_store_landed_keeps_the_new_metadata(
     _assert_fresh_backend_reaches(other_server)
 
 
-class _HideMuseDirOnStoreFailure:
+class _HideMuseDirOnStoreFailure(_StoreTracer):
     """Tracer: as a failing ``store_credentials`` returns, put a file where the Muse dir is.
 
     The daemon then cannot be reached or respawned, so the enrollment
@@ -278,13 +286,6 @@ class _HideMuseDirOnStoreFailure:
     def __init__(self) -> None:
         self.muse_dir = muse_auth_dir()
         self.backup = self.muse_dir.with_name("muse_auth.hidden")
-        self.fired = False
-
-    def __call__(self, frame: Any, event: str, arg: Any) -> Any:
-        """Global tracer: trace ``store_credentials`` frames only, until fired."""
-        if self.fired or frame.f_code is not store_credentials.__code__:
-            return None
-        return self.local
 
     def local(self, frame: Any, event: str, arg: Any) -> Any:
         """Local tracer: hide the directory once the store has raised."""
@@ -324,26 +325,24 @@ def test_vault_that_cannot_be_asked_counts_as_unchanged(
     _assert_fresh_backend_reaches(api_server)
 
 
-class _HoldAfterStore:
-    """Thread tracer: hold the thread once, as its ``store_credentials`` call returns."""
+class _HoldAfterStore(_StoreTracer):
+    """Thread tracer: hold the thread once, as its ``store_credentials`` call returns.
+
+    ``expired`` is set when the hold ended after 60 seconds without a
+    release: the window closed on its own, so the interleaving was not tested.
+    """
 
     def __init__(self) -> None:
         self.held = threading.Event()
         self.release = threading.Event()
-        self.fired = False
-
-    def __call__(self, frame: Any, event: str, arg: Any) -> Any:
-        """Global tracer: trace ``store_credentials`` frames only, until fired."""
-        if self.fired or frame.f_code is not store_credentials.__code__:
-            return None
-        return self.local
+        self.expired = False
 
     def local(self, frame: Any, event: str, arg: Any) -> Any:
         """Local tracer: hold the thread on the store's return."""
         if event == "return" and not self.fired:
             self.fired = True
             self.held.set()
-            self.release.wait(30)
+            self.expired = not self.release.wait(60)
         return self.local
 
 
@@ -372,8 +371,7 @@ def _enroll_traced(
     done: threading.Event,
 ) -> None:
     """Thread body: enroll the working token for *server* under *tracer*."""
-    previous = sys.gettrace()  # coverage's, when measured
-    sys.settrace(tracer)
+    previous = _swap_tracer(tracer)
     try:
         port = server.server_address[1]
         backend = MattermostChannelBackend()
@@ -411,10 +409,12 @@ def test_concurrent_enrollments_never_mix_server_and_credential(
         daemon=True,
     )
     first.start()
+    # One deadline for both waits, well inside A's 60-second hold.
+    deadline = time.monotonic() + 30
     try:
-        assert hold_a.held.wait(30)
+        assert hold_a.held.wait(deadline - time.monotonic())
         second.start()
-        assert b_progress.wait(30)
+        assert b_progress.wait(max(0.0, deadline - time.monotonic()))
     finally:
         # A failed wait must not leave a worker running behind the test:
         # release A and join every worker that was started.
@@ -422,6 +422,7 @@ def test_concurrent_enrollments_never_mix_server_and_credential(
         for worker in (first, second):
             if worker.is_alive():
                 worker.join(30)
+    assert not hold_a.expired, "A's hold ran out before B made progress"
     assert a_done.is_set() and not second.is_alive()
     assert results["a"]["ok"] is True and results["b"]["ok"] is True, results
     assert json.loads(mm_config.path.read_text())["port"] == str(other_server.server_address[1])

@@ -32,13 +32,13 @@ from kiss.agents.sorcar.mcp_servers import (
     MCPServerConfig,
     make_mcp_tool_wrapper,
     make_mcp_tools,
-    save_mcp_server,
 )
 from kiss.agents.sorcar.skills import (
     _MAX_RESOURCE_LISTING,
     Skill,
     load_skill_content,
 )
+from kiss.tests.agents.sorcar.mcp_config_seed import seed_mcp_server
 from kiss.tests.agents.sorcar.test_sorcar_mcp import (  # noqa: F401
     isolated_homes,
 )
@@ -135,7 +135,7 @@ def test_non_identifier_and_keyword_properties_live_call(
     script = tmp_path / "weirdsrv.py"
     script.write_text(_WEIRD_SERVER_SCRIPT, encoding="utf-8")
     project = isolated_homes / "project"
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(
             name="weirdsrv",
             transport="stdio",

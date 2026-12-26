@@ -12,6 +12,7 @@ import contextlib
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from functools import partial
@@ -33,22 +34,25 @@ from kiss.agents.sorcar.checkpoints import (
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.utils import rmtree_force
+from kiss.tests.agents.sorcar.conftest import git
 from kiss.tests.conftest import is_root, posix_only
 from kiss.tests.server.pause import Pause, Pauses
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
-    ).stdout
+    """Run git bounded (60 s) with the developer's global and system config hidden."""
+    return git(repo, *args)
 
 
 def _repo(path: Path) -> Path:
     """A repository with one commit: ``a.py``, ``run.sh`` (executable), ``d/b.txt``."""
     path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-q")
+    _git(path, "init", "-q", "--template=")
+    (path / ".git" / "hooks").mkdir()
     _git(path, "config", "user.email", "t@example.com")
     _git(path, "config", "user.name", "t")
+    _git(path, "config", "commit.gpgsign", "false")
+    _git(path, "config", "core.hooksPath", str(path / ".git" / "hooks"))
     (path / ".gitignore").write_text("ignored/\n")
     (path / "a.py").write_text("print('v1')\n")
     (path / "run.sh").write_text("echo hi\n")
@@ -584,7 +588,8 @@ def test_git_gc_keeps_a_checkpoint_until_it_is_replaced_or_closed(tmp_path: Path
     assert refs().split() == [other.saved["theirs"].tree]
     assert saved.roll_back("draft", str(main)) == "Error: unknown checkpoint 'draft'. Known: none."
     collect()
-    gone = subprocess.run(["git", "-C", str(main), "cat-file", "-e", later], capture_output=True)
+    gone = subprocess.run(
+        ["git", "-C", str(main), "cat-file", "-e", later], capture_output=True, timeout=60)
     assert gone.returncode != 0
 
 
@@ -676,7 +681,7 @@ def test_a_directory_swapped_for_a_link_is_not_followed(tmp_path: Path) -> None:
     # Native Windows cannot open a directory and deletes by pathname (``_delete`` hands over to
     # ``_delete_by_name`` only there, a line no POSIX run reaches): the link is refused as well.
     with pytest.raises(CheckpointError, match="cannot delete sub/new.txt: .* is a link"):
-        checkpoints._delete_by_name(repo, "sub/new.txt", None, repo)
+        checkpoints._delete_by_name(repo, "sub/new.txt", None, (repo,))
     assert stray.read_text() == "outside\n"
     # Its removal of empty directories looks into no link either, takes nothing from a
     # directory that holds a file, and ends at a Stop.
@@ -758,7 +763,7 @@ def test_a_file_gone_since_the_plan_is_no_error(tmp_path: Path) -> None:
     _save(late, "late\n")
     for version in (planned, None):
         with pytest.raises(CheckpointError, match=f"cannot delete w/deep/z.txt: {_WRITTEN};"):
-            checkpoints._delete_by_name(repo, "w/deep/z.txt", version, repo / "w")
+            checkpoints._delete_by_name(repo, "w/deep/z.txt", version, (repo / "w",))
         assert late.read_text() == "late\n"
     # Review 2 (S1-RR2): a file saved between that check and the deletion was deleted by
     # name.  The planned file is checked and deleted under a name of its own, and what was
@@ -766,12 +771,12 @@ def test_a_file_gone_since_the_plan_is_no_error(tmp_path: Path) -> None:
     # is kept beside it: only Windows renames over nothing, so no POSIX run gets there.)
     saved = checkpoints._version(str(late), None)
     with _traced(_AsItIsChecked(partial(_save, late, "third\n"), "")):
-        checkpoints._delete_by_name(repo, "w/deep/z.txt", saved, repo / "w")
+        checkpoints._delete_by_name(repo, "w/deep/z.txt", saved, (repo / "w",))
     assert [path.name for path in late.parent.iterdir()] == ["z.txt"]
     assert late.read_text() == "third\n"
     saved = checkpoints._version(str(late), None)
     for _gone in range(2):  # the file, then nothing: neither is an error
-        checkpoints._delete_by_name(repo, "w/deep/z.txt", saved, repo / "w")
+        checkpoints._delete_by_name(repo, "w/deep/z.txt", saved, (repo / "w",))
         assert (repo / "w").is_dir() and not (repo / "w" / "deep").exists()
 
 
@@ -827,6 +832,126 @@ def test_a_link_where_the_checkpoint_has_a_directory_is_replaced(tmp_path: Path)
     assert (outside / "b.txt").read_text() == "outside\n"
 
 
+def test_a_temp_dir_in_the_working_tree_stays_out_of_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit P152-2: with the temp dir in the working tree a snapshot recorded its own index.
+
+    Every rollback to it was then refused, its confirming snapshot holding another
+    private index than the one planned.
+    """
+    repo = _repo(tmp_path / "repo")
+    (repo / "temp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(repo / "temp"))
+    tools = UsefulTools(work_dir=str(repo))
+    assert tools.checkpoint("v1").startswith("Saved")
+    (repo / "a.py").write_text("print('v2')\n")
+    out = tools.rollback("v1")
+    assert out.startswith("Rolled "), out
+    assert (repo / "a.py").read_text() == "print('v1')\n"
+    assert not list((repo / "temp").iterdir()) and not list((repo / ".git").glob("kiss-*"))
+
+
+def test_a_rollback_that_empties_the_temp_dir_leaves_it_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A temp dir in the working tree outlives the rollback that deletes its last file.
+
+    Git's input and output go through files in the temp dir.  Removed as a directory
+    the deletions left empty, it failed the next git command of the restore, the files
+    to rewrite still as they were, and every checkpoint after it.
+    """
+    repo = _repo(tmp_path / "repo")
+    (repo / "temp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(repo / "temp"))
+    tools = UsefulTools(work_dir=str(repo))
+    assert tools.checkpoint("v1").startswith("Saved")
+    (repo / "a.py").write_text("print('v2')\n")
+    (repo / "temp" / "job").mkdir()
+    (repo / "temp" / "job" / "scratch.txt").write_text("another program's file\n")
+    out = tools.rollback("v1")
+    assert "rewrote 1 file (a.py); deleted 1 file (temp/job/scratch.txt)" in out, out
+    assert (repo / "a.py").read_text() == "print('v1')\n"
+    assert (repo / "temp").is_dir() and not list((repo / "temp").iterdir())
+    assert tools.checkpoint("v2").startswith("Saved")
+
+
+@pytest.mark.skipif(is_root(), reason="root makes a directory in a read-only one")
+@posix_only("a read-only directory still takes new files on Windows")
+def test_no_checkpoint_is_saved_with_its_own_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read-only git directory and a temp dir in the tree leave nowhere for the index."""
+    repo = _repo(tmp_path / "repo")
+    (repo / "temp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(repo / "temp"))
+    tools = UsefulTools(work_dir=str(repo))
+    (repo / ".git").chmod(0o555)
+    try:
+        out = tools.checkpoint("v1")
+    finally:
+        (repo / ".git").chmod(0o755)
+    assert out == ("Error: checkpoint 'v1' not saved: the git directory takes no new "
+                   "directory and the temp dir is in the working tree, where a snapshot "
+                   "would record its own index"), out
+    assert not list((repo / "temp").iterdir())
+
+
+class _AsTheFallbackTempDirIsMade:
+    """Trace function: run *step* once, as a temp dir is made in the temp dir's default place."""
+
+    def __init__(self, git_dir: Path, step: Callable[[], object]) -> None:
+        self.git_dir = str(git_dir)
+        self.step: Callable[[], object] | None = step
+
+    def __call__(self, frame: FrameType, event: str, arg: object) -> Any:
+        code = tempfile.TemporaryDirectory.__init__.__code__
+        if self.step is not None and frame.f_code is code and frame.f_locals["dir"] != self.git_dir:
+            step, self.step = self.step, None
+            step()
+        return None
+
+
+@pytest.mark.skipif(is_root(), reason="root makes a directory in a read-only one")
+@posix_only("a read-only directory still takes new files on Windows")
+def test_a_temp_dir_link_repointed_into_the_tree_does_not_take_the_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fallback temp dir checked to be out of the tree is the one the index goes in.
+
+    A link named as the temp dir, repointed into the tree after the check, was followed.
+    """
+    repo = _repo(tmp_path / "repo")
+    (repo / "temp").mkdir()
+    (tmp_path / "outside").mkdir()
+    link = tmp_path / "temp-link"
+    link.symlink_to(tmp_path / "outside")
+    monkeypatch.setattr(tempfile, "tempdir", str(link))
+    tools = UsefulTools(work_dir=str(repo))
+    (repo / ".git").chmod(0o555)
+    hook = _AsTheFallbackTempDirIsMade(
+        repo / ".git", partial(os.replace, _new_link(tmp_path, repo / "temp"), link))
+    try:
+        with _traced(hook):
+            out = tools.checkpoint("v1")
+    finally:
+        (repo / ".git").chmod(0o755)
+    assert hook.step is None
+    assert link.resolve() == (repo / "temp").resolve()  # repointed into the tree
+    assert out.startswith("Saved"), out
+    (repo / "a.py").write_text("print('v2')\n")
+    out = tools.rollback("v1")
+    assert out.startswith("Rolled "), out
+    assert not list((repo / "temp").iterdir())  # no index of the snapshot written back
+
+
+def _new_link(directory: Path, target: Path) -> Path:
+    """Return a new symbolic link in *directory* to *target*."""
+    link = directory / "new-link"
+    link.symlink_to(target)
+    return link
+
+
 def _save(path: Path, text: str) -> None:
     """Another program's save of *text* at *path*: a new file moved over the old one."""
     new = path.with_name("saving")
@@ -851,7 +976,11 @@ _WRITTEN = "it was written after the rollback was planned and no checkpoint hold
 
 
 @posix_only("a directory made read-only takes no new file")
-@pytest.mark.parametrize("staged", [True, False], ids=["staged", "written-by-git"])
+@pytest.mark.parametrize("staged", [
+    pytest.param(True, id="staged"),
+    pytest.param(False, id="written-by-git", marks=pytest.mark.skipif(
+        is_root(), reason="root makes the staging directory in a read-only .git")),
+])
 @pytest.mark.parametrize("late", ["a.py", "new.txt"], ids=["rewritten", "deleted"])
 def test_a_file_saved_while_a_rollback_runs_is_not_lost(
     tmp_path: Path, late: str, staged: bool,
@@ -939,26 +1068,68 @@ def _swap_for_fifo(directory: Path, name: str) -> None:
     os.mkfifo(directory / name)
 
 
+def _swap_for_directory(directory: Path, name: str) -> None:
+    """What another program does to the file *name* of *directory*: put a directory there."""
+    (directory / name).unlink()
+    (directory / name).mkdir()
+
+
+def _descriptors_on(path: Path) -> list[int]:
+    """Return the descriptors of this process that are open on the file at *path*."""
+    target = path.stat()
+    found = []
+    for fd in os.listdir("/dev/fd"):
+        try:
+            opened = os.stat(f"/dev/fd/{fd}")
+        except OSError:  # the descriptor the listing itself used, closed by now
+            continue
+        if (opened.st_dev, opened.st_ino) == (target.st_dev, target.st_ino):
+            found.append(int(fd))
+    return found
+
+
+def _traced_rollback(tools: UsefulTools, trace: Callable[..., Any], out: list[str]) -> None:
+    """Roll *tools* back to ``v1`` with *trace* following the calls, and append the answer."""
+    with _traced(trace):
+        out.append(tools.rollback("v1"))
+
+
 @posix_only("a FIFO")
-def test_a_fifo_put_where_a_file_is_checked_does_not_hold_the_rollback(tmp_path: Path) -> None:
+@pytest.mark.parametrize("swap", [_swap_for_fifo, _swap_for_directory], ids=["fifo", "dir"])
+def test_a_fifo_put_where_a_file_is_checked_does_not_hold_the_rollback(
+    tmp_path: Path, swap: Callable[[Path, str], None],
+) -> None:
     """A file swapped for a FIFO between the read of its mode and its opening is not waited on.
 
     Opening a FIFO to read waits for a writer, here for ever and where a Stop is held back:
-    the file is opened without waiting, and the version is of what was opened.
+    the file is opened without waiting, and the version is of what was opened.  A
+    directory put there is opened too and is no file: audit P152-3, its descriptor was
+    left open.
     """
     repo = _repo(tmp_path / "repo")
     tools = UsefulTools(work_dir=str(repo))
     tools.checkpoint("v1")
     (repo / "new.txt").write_text("new\n")
-    previous = sys.gettrace()
-    sys.settrace(_AsItsModeIsRead(partial(_swap_for_fifo, repo)))
-    try:
-        out = tools.rollback("v1")
-    finally:
-        sys.settrace(previous)
+    answers: list[str] = []
+    worker = threading.Thread(
+        target=_traced_rollback,
+        args=(tools, _AsItsModeIsRead(partial(swap, repo)), answers),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(60)
+    if worker.is_alive():
+        # The rollback waits for a writer of the FIFO: be one, so that it ends, then fail.
+        for path in repo.iterdir():
+            if path.is_fifo():
+                os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(60)
+        pytest.fail("the rollback waited for a writer of the FIFO")
+    [out] = answers
+    assert _descriptors_on(repo / "new.txt") == []
     assert out == (f"Error: rollback to 'v1' failed: cannot delete new.txt: {_WRITTEN}; "
                    "run the rollback again."), out
-    assert (repo / "new.txt").is_fifo()
+    assert (repo / "new.txt").is_fifo() or (repo / "new.txt").is_dir()
     assert not [path.name for path in repo.iterdir() if path.name.startswith(".kiss-rollback-")]
 
 

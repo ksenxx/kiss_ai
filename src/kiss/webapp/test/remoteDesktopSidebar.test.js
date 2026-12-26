@@ -6,7 +6,11 @@
 'use strict';
 
 const assert = require('assert');
-const {makePage: makeChatPage, fakeMatchMedia} = require('./simplify2_harness');
+const {
+  makePage: makeChatPage,
+  fakeMatchMedia,
+  ofType,
+} = require('./simplify2_harness');
 const {makeRow, sendHistory} = require('./history_helpers');
 
 const OLD_TASK = makeRow({task_id: '7', title: 'Old task', has_events: true});
@@ -25,10 +29,6 @@ function makePage({desktopMatches}) {
   return {win, posted, fireChange};
 }
 
-function getHistoryMsgs(posted) {
-  return posted.filter(m => m.type === 'getHistory');
-}
-
 function testDesktopDocksSidebarOnLoad() {
   const {win, posted} = makePage({desktopMatches: true});
   const body = win.document.body;
@@ -42,7 +42,7 @@ function testDesktopDocksSidebarOnLoad() {
     'history sidebar must be docked open on desktop load',
   );
   assert.ok(
-    getHistoryMsgs(posted).length >= 1,
+    ofType(posted, 'getHistory').length >= 1,
     'docking on load must post getHistory so the panel is populated',
   );
   win.close();
@@ -62,7 +62,7 @@ function testMobileKeepsDrawerClosed() {
     'sidebar must stay closed on narrow remote page load',
   );
   assert.strictEqual(
-    getHistoryMsgs(posted).length,
+    ofType(posted, 'getHistory').length,
     0,
     'no auto getHistory on narrow load',
   );
@@ -81,7 +81,7 @@ function testResizeAcrossBreakpoint() {
   assert.ok(body.classList.contains('remote-desktop'), 'resize wide → dock');
   assert.ok(sidebar.classList.contains('open'), 'resize wide → sidebar open');
   assert.ok(
-    getHistoryMsgs(posted).length >= 1,
+    ofType(posted, 'getHistory').length >= 1,
     'docking after resize must post getHistory',
   );
   fireChange(false);
@@ -173,11 +173,11 @@ function testMenuAndCloseButtonsStillToggle() {
     !sidebar.classList.contains('open'),
     'burger click must hide the docked sidebar (explicit intent)',
   );
-  const before = getHistoryMsgs(posted).length;
+  const before = ofType(posted, 'getHistory').length;
   menuBtn.dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
   assert.ok(sidebar.classList.contains('open'), 'burger re-opens');
   assert.ok(
-    getHistoryMsgs(posted).length > before,
+    ofType(posted, 'getHistory').length > before,
     're-opening must post a fresh getHistory',
   );
   closeBtn.dispatchEvent(new win.MouseEvent('click', {bubbles: true}));

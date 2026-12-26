@@ -32,111 +32,60 @@ passes on the fixed ones.
 
 from __future__ import annotations
 
-import shutil
-import subprocess
-import sys
-import tempfile
+import functools
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar import git_worktree
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, repo_lock
-from kiss.tests.lock_injection import hammer, inject_stop
+from kiss.tests.agents.sorcar.conftest import make_repo
+from kiss.tests.lock_injection import hammer, inject_stop, run_in_child
 
-
-def _make_repo() -> Path:
-    """Create a throw-away git repository with one commit and return its root."""
-    repo = Path(tempfile.mkdtemp(prefix="audit1015-wt-lock-"))
-    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.email=a@b", "-c", "user.name=a",
-         "commit", "-q", "--allow-empty", "-m", "init"],
-        check=True,
-    )
-    return repo
-
-
-class _Prune:
-    """``GitWorktreeOps.prune`` on the worker: the shortest ``with repo_lock(repo)`` body."""
-
-    def __init__(self, repo: Path) -> None:
-        self.repo = repo
-
-    def __call__(self) -> None:
-        GitWorktreeOps.prune(self.repo)
-
-
-class _EnsureExcluded:
-    """``GitWorktreeOps.ensure_excluded``: ``repo_lock`` around the ``info/exclude`` flock."""
-
-    def __init__(self, repo: Path) -> None:
-        self.repo = repo
-
-    def __call__(self) -> None:
-        GitWorktreeOps.ensure_excluded(self.repo)
-
-
-class _Sweep:
-    """``GitWorktreeOps.sweep_orphaned_state``: ``repo_lock`` then the reclaim flock."""
-
-    def __init__(self, repo: Path) -> None:
-        self.repo = repo
-
-    def __call__(self) -> None:
-        GitWorktreeOps.sweep_orphaned_state(self.repo)
-
-
-class _Lookup:
-    """``repo_lock(repo)`` itself: the registry guard is the contended lock."""
-
-    def __init__(self, repo: Path) -> None:
-        self.repo = repo
-
-    def __call__(self) -> None:
-        repo_lock(self.repo)
-
-
-_DRIVERS: dict[str, type[_Prune | _EnsureExcluded | _Sweep | _Lookup]] = {
-    "prune": _Prune, "ensure_excluded": _EnsureExcluded, "sweep": _Sweep, "lookup": _Lookup,
+# Each path takes the repository as its only argument.  ``prune`` is the shortest
+# ``with repo_lock(repo)`` body, ``ensure_excluded`` takes ``repo_lock`` around the
+# ``info/exclude`` flock, ``sweep`` takes ``repo_lock`` then the reclaim flock, and
+# ``lookup`` is ``repo_lock(repo)`` itself, whose registry guard is the contended lock.
+_DRIVERS: dict[str, Callable[[Path], object]] = {
+    "prune": GitWorktreeOps.prune, "ensure_excluded": GitWorktreeOps.ensure_excluded,
+    "sweep": GitWorktreeOps.sweep_orphaned_state, "lookup": repo_lock,
 }
 
 
-def run_hammer(name: str) -> None:
-    """Child-process body: hammer the path *name* and check the repo locks stay free."""
-    repo = _make_repo()
-    try:
-        driver = _DRIVERS[name](repo)
-        lock = repo_lock(repo)
-        locks: dict[str, object] = {
-            "repo_lock": lock, "_repo_locks_guard": git_worktree._repo_locks_guard,
-        }
-        contended = git_worktree._repo_locks_guard if name == "lookup" else lock
-        # The path runs once before the hammer: a process's first git imports the private
-        # module that answers for it (``kiss.core.singularity.module``), and an import that
-        # every interrupt cuts never ends.  The interrupts then land in CPython's import
-        # system, call after call, and one raised as its ``_imp.acquire_lock()`` returns
-        # leaves the import lock held for good: the ``prune`` below blocks on it.
-        driver()
-        # The locks are checked once the contender is gone: it holds them most of the time.
-        # The interrupts are the runner's Stop itself: these paths start git, and a bare
-        # interrupt raised while git starts loses the child (on Windows, suspended for good).
-        hammer(driver, locks, contend=contended, deliver=inject_stop)
-        # The repository still works afterwards: the next task's worktree setup gets the lock.
-        GitWorktreeOps.prune(repo)
-        assert repo_lock(repo) is lock
-    finally:
-        shutil.rmtree(repo, ignore_errors=True)
+def run_hammer(name: str, repo_dir: str) -> None:
+    """Child-process body: hammer the path *name* on a new repository at *repo_dir*.
+
+    The repository lives in the parent test's temporary directory, which
+    the parent removes whatever becomes of this child.
+    """
+    repo = make_repo(Path(repo_dir))
+    driver = functools.partial(_DRIVERS[name], repo)
+    lock = repo_lock(repo)
+    locks: dict[str, object] = {
+        "repo_lock": lock, "_repo_locks_guard": git_worktree._repo_locks_guard,
+    }
+    contended = git_worktree._repo_locks_guard if name == "lookup" else lock
+    # The path runs once before the hammer: a process's first git imports the private
+    # module that answers for it (``kiss.core.singularity.module``), and an import that
+    # every interrupt cuts never ends.  The interrupts then land in CPython's import
+    # system, call after call, and one raised as its ``_imp.acquire_lock()`` returns
+    # leaves the import lock held for good: the ``prune`` below blocks on it.
+    driver()
+    # The locks are checked once the contender is gone: it holds them most of the time.
+    # The interrupts are the runner's Stop itself: these paths start git, and a bare
+    # interrupt raised while git starts loses the child (on Windows, suspended for good).
+    hammer(driver, locks, contend=contended, deliver=inject_stop)
+    # The repository still works afterwards: the next task's worktree setup gets the lock.
+    GitWorktreeOps.prune(repo)
+    assert repo_lock(repo) is lock
 
 
 @pytest.mark.parametrize("name", sorted(_DRIVERS))
-def test_git_worktree_lock_survives_injection(name: str) -> None:
+def test_git_worktree_lock_survives_injection(name: str, tmp_path: Path) -> None:
     """No ``repo_lock`` site a task thread reaches in ``git_worktree`` leaks under injection."""
-    proc = subprocess.run(
-        [sys.executable, "-c", f"import {__name__} as m; m.run_hammer({name!r})"],
-        capture_output=True, text=True, timeout=180, check=False,
-    )
-    assert proc.returncode == 0, f"{name}: {proc.stderr[-3000:]}"
+    # At the deadline the child's whole process group goes, its git children included.
+    run_in_child(__name__, f"run_hammer({name!r}, {str(tmp_path / 'repo')!r})", 180)
 
 
 if __name__ == "__main__":

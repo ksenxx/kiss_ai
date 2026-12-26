@@ -198,25 +198,25 @@ class FirecrawlChannelBackend(ToolMethodBackend):
         self._request_lock = threading.Lock()
         self._connection_info: str = ""
 
-    def _wire_deferred(self) -> bool:
-        """Run the Muse wiring :class:`FirecrawlAgent` deferred, once, before the first request.
+    def _wire_deferred(self) -> tuple[Any, str, str] | None:
+        """Run the Muse wiring :class:`FirecrawlAgent` deferred, once, and return the wiring.
 
         The agent sets ``_lazy_muse`` instead of calling :meth:`connect`
         at construction, so building it for its tool list (``sea lint``,
         ``sea docs``, run start) touches no daemon.  Concurrent first
-        requests wait on the lock and share the one surrogate;
-        :meth:`connect` publishes ``_muse`` last, so a request that sees
-        it set sees the whole wired state.
+        requests wait on the lock and share the one surrogate.  The
+        wiring is read under the same lock a clear resets it under, so
+        a request never pairs the surrogate with the plain transport.
 
         Returns:
-            True once the backend is wired (or Muse is off); False when
+            The transport, API key and base URL to send with; None when
             no Firecrawl credential could be wired, with the reason in
             ``_connection_info``.
         """
-        if not self._lazy_muse or self._muse:
-            return True
         with self._wire_lock:
-            return self._muse or self.connect()
+            if self._lazy_muse and not self._muse and not self.connect():
+                return None
+            return self._http, self._api_key, self._base_url
 
     def connect(self) -> bool:
         """Load the Firecrawl config from disk.
@@ -309,15 +309,17 @@ class FirecrawlChannelBackend(ToolMethodBackend):
                 ``{"success": false}`` reply, or when Muse-auth is on
                 and no Firecrawl credential can be wired.
         """
-        if not self._wire_deferred():
+        wiring = self._wire_deferred()
+        if wiring is None:
             raise RuntimeError(self._connection_info)
-        url = self._base_url.rstrip("/") + path
+        http, api_key, base_url = wiring
+        url = base_url.rstrip("/") + path
         headers = {
-            "Authorization": f"Bearer {self._api_key}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
         with self._request_lock:
-            resp = self._http.request(method, url, headers=headers, json=payload, timeout=_TIMEOUT)
+            resp = http.request(method, url, headers=headers, json=payload, timeout=_TIMEOUT)
         if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:500]}")
         try:
@@ -679,9 +681,16 @@ class FirecrawlAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            agent._backend._api_key = ""
-            agent._backend._base_url = _DEFAULT_BASE_URL
-            clear_enrollment(_config.path, "firecrawl")
+            backend = agent._backend
+            # Under the wiring lock, and unwired: the next request wires
+            # again and finds no credential instead of sending a dead
+            # surrogate to the boundary.
+            with backend._wire_lock:
+                clear_enrollment(_config.path, "firecrawl")
+                backend._api_key = ""
+                backend._base_url = _DEFAULT_BASE_URL
+                backend._http = requests
+                backend._muse = False
             return "Firecrawl configuration cleared."
 
         return [check_firecrawl_auth, authenticate_firecrawl, clear_firecrawl_auth]

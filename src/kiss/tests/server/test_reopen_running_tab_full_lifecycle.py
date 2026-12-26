@@ -33,18 +33,19 @@ state machinery.  Then verify EVERY layer the bug touches:
 from __future__ import annotations
 
 import threading
-import time
 import unittest
 
 from kiss.server import access, agent_state
 from kiss.server.json_printer import _take_pending_messages
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import clear_agent_states, join_run_workers
 
 
 class TestReopenRunningTabFullLifecycle(unittest.TestCase):
     """End-to-end lifecycle: start → close+reopen → input → end → run again."""
 
     def setUp(self) -> None:
+        self.earlier = set(threading.enumerate())
         self.server = AgentServer()
         self.events: list[dict] = []
         self._evt_lock = threading.Lock()
@@ -57,6 +58,7 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
 
         self.started = threading.Event()
         self.release = threading.Event()
+        self.expired = threading.Event()  # a run let go by its own bound, not the test
         self.runs: list[dict] = []
 
         def fake_inner(cmd: dict) -> None:
@@ -65,7 +67,8 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
             state.is_task_active = True
             self.runs.append(cmd)
             self.started.set()
-            self.release.wait(timeout=10)
+            if not self.release.wait(timeout=60):
+                self.expired.set()
             # A real agent consumes the queued follow-ups during the run
             # (``JsonPrinter.drain_pending_user_messages``); prompts still
             # queued when the run ends are re-submitted by ``_run_task``
@@ -79,11 +82,10 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.release.set()
-        for state in agent_state.snapshot():
-            th = state.task_thread
-            if th is not None:
-                th.join(timeout=2)
-        agent_state.agent_states.clear()
+        try:
+            join_run_workers(self.earlier)
+        finally:
+            clear_agent_states()
 
     def _events_of(self, ev_type: str, tab_id: str | None = None) -> list[dict]:
         with self._evt_lock:
@@ -108,6 +110,16 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
         assert chat_id, "chat_id must be allocated"
 
         assert self._events_of("clear", tab_id)
+        worker = tab.task_thread
+        assert worker is not None
+
+        # The user closes the tab while its task runs: the busy state
+        # stays, marked closed, and the tab leaves the registry.
+        assert tab_id in [e["tabId"] for e in self.server.tab_registry.snapshot()]
+        self.server._handle_command({"type": "closeTab", "tabId": tab_id})
+        assert tab.frontend_closed, "a busy tab's close marks its state closed"
+        assert agent_state.find_by_tab(tab_id) is tab, "the running task's state stays"
+        assert tab_id not in [e["tabId"] for e in self.server.tab_registry.snapshot()]
 
         with self._evt_lock:
             self.events.clear()
@@ -128,6 +140,8 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
             f"re-learns the task state.  Got events: "
             f"{[e.get('type') for e in self.events]}"
         )
+        assert agent_state.find_by_tab(tab_id) is tab
+        assert not tab.frontend_closed, "the reopened tab's state is open again"
 
         with self._evt_lock:
             self.events.clear()
@@ -159,12 +173,11 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
             "BUG: run-while-busy must inject the prompt rather than drop it"
         )
 
+        assert not self.expired.is_set(), "the run ended before the test released it"
         self.release.set()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if tab.task_thread is None:
-                break
-            time.sleep(0.05)
+        # The worker broadcasts the run's end before it exits.
+        worker.join(timeout=30)
+        assert not worker.is_alive(), "the first run's worker never ended"
         assert tab.task_thread is None, (
             "BUG: task_thread must be cleared by _run_task's finally"
         )
@@ -185,7 +198,7 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
             "model": "test-model",
             "tabId": tab_id,
         })
-        assert self.started.wait(timeout=3), (
+        assert self.started.wait(timeout=30), (
             "BUG: 'I cannot run any other task when the task ends' — a "
             "fresh run after the prior task finished must start a new "
             "task thread in the same (re-opened) tab.  No new task "
@@ -195,6 +208,9 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
         assert self._events_of("clear", tab_id), (
             "new task must broadcast a fresh ``clear`` event"
         )
+        assert [
+            e for e in self._events_of("status", tab_id) if e.get("running") is True
+        ], "the follow-up run must broadcast status running:true"
 
         # The fresh run registers a NEW state for the tab (the idle
         # previous state is unregistered), so re-fetch it.
@@ -210,9 +226,4 @@ class TestReopenRunningTabFullLifecycle(unittest.TestCase):
             "BUG: appendUserMessage during the second task must be queued; "
             f"got pending={tab2.pending_user_messages}"
         )
-
-        self.release.set()
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert not self.expired.is_set(), "the second run ended before the test released it"

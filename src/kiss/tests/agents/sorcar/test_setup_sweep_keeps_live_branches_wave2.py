@@ -18,7 +18,6 @@ task deleted the branch under the merge.
 from __future__ import annotations
 
 import gc
-import subprocess
 from pathlib import Path
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
@@ -26,27 +25,11 @@ from kiss.agents.sorcar.git_worktree import GitWorktreeOps, _WorktreeCleanupOutc
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repository at *path* with one commit on ``main``."""
-    path.mkdir()
-    for args in (
-        ["init", "-b", "main"],
-        ["config", "user.email", "test@test.com"],
-        ["config", "user.name", "Test"],
-    ):
-        subprocess.run(["git", "-C", str(path), *args], capture_output=True, check=True)
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"], capture_output=True, check=True
-    )
-    return path
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 
 def test_sibling_setup_keeps_the_branch_of_a_merge_in_flight(tmp_path: Path) -> None:
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     merging = ChatSorcarAgent("merging")
     assert merging._try_setup_worktree(repo, str(repo)) is not None
     wt = merging.worktrees[0]
@@ -84,7 +67,7 @@ def test_setup_of_a_second_agent_without_a_server_keeps_the_first_agents_worktre
     unfinished file on ``main`` and deleted the worktree under it.  The
     worktree of an agent that is gone is still an orphan.
     """
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     first = SorcarAgent("first")
     assert first._try_setup_worktree(repo, str(repo)) is not None
     wt = first.worktrees[0]

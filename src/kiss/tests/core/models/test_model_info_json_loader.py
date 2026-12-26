@@ -24,7 +24,6 @@ New contract (after dropping ``~/.kiss/MODEL_INFO.json``):
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -41,6 +40,7 @@ from kiss.core.models.model_info import (
     _load_model_info,
     _read_my_models,
 )
+from kiss.tests.conftest import source_pinned_env
 
 
 def test_package_model_info_json_is_present_and_well_formed() -> None:
@@ -71,14 +71,17 @@ def test_user_my_models_path_follows_kiss_home(tmp_path: Path) -> None:
     Without ``KISS_HOME`` that is ``~/<brand home_dir>`` (``~/.kiss`` for
     the stock brand); with it, the directory it names.  Checked in fresh
     interpreters because the path is bound at import and this process's
-    ``KISS_HOME`` was already rewritten by the test conftest.
+    ``KISS_HOME`` was already rewritten by the test conftest.  ``HOME`` is
+    a private directory too: the import seeds the file it resolves.
     """
-    base = {k: v for k, v in os.environ.items() if k != "KISS_HOME"}
-    assert _user_my_models_path_in_fresh_process(base) == (
-        Path.home() / HOME_DIR / "MY_MODELS.json"
-    )
-    assert _user_my_models_path_in_fresh_process({**base, "KISS_HOME": str(tmp_path)}) == (
-        tmp_path / "MY_MODELS.json"
+    home = tmp_path / "home"
+    home.mkdir()
+    base = source_pinned_env(HOME=str(home), USERPROFILE=str(home))
+    base.pop("KISS_HOME", None)
+    assert _user_my_models_path_in_fresh_process(base) == home / HOME_DIR / "MY_MODELS.json"
+    override = tmp_path / "override"
+    assert _user_my_models_path_in_fresh_process({**base, "KISS_HOME": str(override)}) == (
+        override / "MY_MODELS.json"
     )
 
 

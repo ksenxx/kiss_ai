@@ -21,10 +21,13 @@ developer's own ``~/.kiss`` daemon.  The client side is a config file
 from __future__ import annotations
 
 import getpass
+import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -39,6 +42,9 @@ an SSH machine's daemon is asked with a POSIX shell command (see
 """
 if sys.platform == "win32":
     SSHD = ""
+
+_FILES_LOCK = threading.Lock()
+"""Held while a start makes or writes the files of a *workdir* that servers share."""
 
 
 class SshServer:
@@ -86,6 +92,56 @@ def _file(path: Path) -> str:
     return _quoted(str(path).replace("%", "%%"))
 
 
+def _publish(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Make *path* hold *data*, replaced whole (never truncated in place) when it differs.
+
+    A server already started from the same *workdir* reads the file
+    while it runs: it sees the old content or the new, never a part.
+    """
+    if path.exists() and path.read_bytes() == data:
+        return
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "wb") as out:
+        out.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _remaining(deadline: float, step: str) -> float:
+    """Return the seconds left before *deadline* for *step*.
+
+    Raises:
+        subprocess.TimeoutExpired: *deadline* has passed.
+    """
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise subprocess.TimeoutExpired(step, 0)
+    return left
+
+
+def _make_key(key: Path, deadline: float) -> None:
+    """Generate the ed25519 key pair *key* (and ``.pub``) unless it exists, by *deadline*.
+
+    The pair is made under a temporary name and moved into place, the
+    private key last: a key that exists is a whole pair.
+
+    Raises:
+        subprocess.TimeoutExpired: ``ssh-keygen`` is not done by *deadline*.
+    """
+    if key.exists():
+        return
+    tmp = key.with_name(f".{key.name}.new")
+    tmp_pub = key.with_name(f".{key.name}.new.pub")  # where ssh-keygen puts the public half
+    for stale in (tmp, tmp_pub):
+        stale.unlink(missing_ok=True)
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(tmp)],
+        check=True, stdin=subprocess.DEVNULL, timeout=_remaining(deadline, "ssh-keygen"),
+    )
+    os.replace(tmp_pub, key.with_suffix(".pub"))
+    os.replace(tmp, key)
+
+
 def start_sshd(
     workdir: Path, remote_home: Path | None, home: Path | None = None, timeout: float = 30.0,
     host: str = "127.0.0.1",
@@ -102,30 +158,34 @@ def start_sshd(
         remote_home: The sessions' ``KISS_HOME``; ``None`` leaves it empty.
         home: The sessions' ``HOME``; default *remote_home* (one of the
             two must be given).
-        timeout: Seconds to wait for the port to open.
+        timeout: Seconds the whole start may take: key generation and
+            the wait for the port to open.
         host: The address to listen on and to log in at (a LAN address
             makes the machine a non-loopback peer of a daemon).
 
     Raises:
         RuntimeError: When ``sshd`` exits or the port stays closed.
+        subprocess.TimeoutExpired: When *timeout* passes before ``sshd`` is
+            launched (the wait for another start's key generation included).
     """
+    deadline = time.monotonic() + timeout
     workdir.mkdir(parents=True, exist_ok=True)
     host_key, client_key = workdir / "host_key", workdir / "client_key"
-    for key in (host_key, client_key):
-        if not key.exists():
-            subprocess.run(
-                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True,
-            )
-    authorized = workdir / "authorized_keys"
-    authorized.write_bytes(client_key.with_suffix(".pub").read_bytes())
-    authorized.chmod(0o600)
-    config = workdir / "ssh_config"
-    config.write_text(
-        f"Host *\n  IdentityFile {_file(client_key)}\n  IdentitiesOnly yes\n"
-        f"  UserKnownHostsFile {_file(workdir / 'known_hosts')}\n",
-        encoding="utf-8",
-    )
+    authorized, config = workdir / "authorized_keys", workdir / "ssh_config"
+    if not _FILES_LOCK.acquire(timeout=_remaining(deadline, "start_sshd")):
+        raise subprocess.TimeoutExpired("start_sshd", timeout)
+    try:
+        for key in (host_key, client_key):
+            _make_key(key, deadline)
+        _publish(authorized, client_key.with_suffix(".pub").read_bytes())
+        _publish(config, (
+            f"Host *\n  IdentityFile {_file(client_key)}\n  IdentitiesOnly yes\n"
+            f"  UserKnownHostsFile {_file(workdir / 'known_hosts')}\n"
+        ).encode(), mode=0o644)
+    finally:
+        _FILES_LOCK.release()
     port = find_free_port()
+    _remaining(deadline, SSHD)
     process = subprocess.Popen([
         SSHD, "-D", "-e", "-f", "/dev/null", "-p", str(port), "-h", str(host_key),
         "-o", f"ListenAddress={host}", "-o", "PidFile=none",
@@ -134,14 +194,27 @@ def start_sshd(
         "-o", f"SetEnv=KISS_HOME={_quoted(remote_home or '')} HOME={_quoted(home or remote_home)}",
         "-o", "LogLevel=ERROR",
     ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"sshd exited with {process.returncode}")
+    server = SshServer(process, port, config, host)
+    try:
+        _wait_for_port(server, deadline, timeout)
+    except BaseException:
+        server.stop()
+        raise
+    return server
+
+
+def _wait_for_port(server: SshServer, deadline: float, timeout: float) -> None:
+    """Return once *server* accepts a connection.
+
+    Raises:
+        RuntimeError: ``sshd`` ends, or *deadline* passes first.
+    """
+    while (left := deadline - time.monotonic()) > 0:
+        if server.process.poll() is not None:
+            raise RuntimeError(f"sshd exited with {server.process.returncode}")
         try:
-            with socket.create_connection((host, port), timeout=1.0):
-                return SshServer(process, port, config, host)
+            with socket.create_connection((server.host, server.port), timeout=min(1.0, left)):
+                return
         except OSError:
-            time.sleep(0.2)
-    process.kill()
-    raise RuntimeError(f"sshd did not open port {port} within {timeout}s")
+            time.sleep(min(0.2, max(deadline - time.monotonic(), 0)))
+    raise RuntimeError(f"sshd did not open port {server.port} within {timeout}s")

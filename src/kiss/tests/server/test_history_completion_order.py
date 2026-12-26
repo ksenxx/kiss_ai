@@ -14,30 +14,21 @@ chat).  The same key orders the union of several machines' histories
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 from typing import Any
+
+import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar import machines as mach
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
 def _ids(rows: list[th._HistoryEntry]) -> list[str]:
     return [str(r["id"]) for r in rows]
 
 
+@pytest.mark.usefixtures("history_db")
 class TestLoadHistoryCompletionOrder:
     """``_load_history`` orders rows by completion time."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _task(self, name: str, launched: float, end_ms: int) -> str:
         task_id, _ = th._add_task(name)

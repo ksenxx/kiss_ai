@@ -7,26 +7,22 @@
 
 const assert = require('assert');
 const {send} = require('./simplify2_harness');
-const {makeVoicePage, startPipeline, dictate} = require('./voice_page_helpers');
+const {makeLiveVoicePage, dictate} = require('./voice_page_helpers');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {test, report} = makeRunner();
 
-// Every page built; closed after the run so node exits on its own.
+// Every page built; the runner closes them when each test has ended,
+// pass or fail, so no armed timer keeps node alive.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
-// A chat page with the voice pipeline live: voice.js types only the
-// transcript of a round it posted, so every test dictates a real one.
+// Each test builds a chat page with the voice pipeline live
+// (makeLiveVoicePage): voice.js types only the transcript of a round it
+// posted, so every test dictates a real one.
 // No config has named a voice chat to this page, so the words go to the
 // chat on screen; which chat takes them once one is named is
 // crossTabTextLeak's ("Leak 7c").  Pinned here is what the words become
 // in the chat that takes them: a task, a message to its running task,
 // the speaker prefix, the draft they join.
-async function makePage() {
-  const page = makeVoicePage();
-  windows.push(page.win);
-  await startPipeline(page);
-  return page;
-}
 
 function input(win) {
   return win.document.getElementById('task-input');
@@ -34,7 +30,7 @@ function input(win) {
 
 async function main() {
   await test('spoken task is submitted to the idle highlighted tab', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     posted.length = 0;
     dictate(page, 'Fix the parser bug', {speaker: 1});
@@ -52,7 +48,7 @@ async function main() {
   });
 
   await test('spoken task steers a running agent as a user message', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     send(win, {type: 'status', running: true});
     posted.length = 0;
@@ -72,7 +68,7 @@ async function main() {
   // on the language.
 
   await test('speech without a speaker still submits unprefixed', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     posted.length = 0;
     dictate(page, 'Run all tests');
@@ -83,7 +79,7 @@ async function main() {
   });
 
   await test('empty translation submits nothing and keeps a draft intact', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     input(win).value = 'precious draft';
     posted.length = 0;
@@ -98,7 +94,7 @@ async function main() {
   });
 
   await test('a spoken task merges with an existing draft on submit', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {win, posted} = page;
     input(win).value = 'Context: parser module.';
     posted.length = 0;
@@ -113,7 +109,7 @@ async function main() {
   });
 
   await test('two speakers submit two distinct prefixed tasks', async () => {
-    const page = await makePage();
+    const page = await makeLiveVoicePage(windows);
     const {posted} = page;
     posted.length = 0;
     dictate(page, 'first task', {speaker: 1});
@@ -125,7 +121,6 @@ async function main() {
     ]);
   });
 
-  windows.forEach(win => win.close());
   report('voiceSubmitToAgent');
 }
 

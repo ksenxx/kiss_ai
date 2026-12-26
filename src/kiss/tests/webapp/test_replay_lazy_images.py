@@ -2,6 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (the `browser` module fixture is imported from a
+#   sibling test module and shadowed by test parameters of the same name)
 """A replayed transcript's pictures arrive only when they come into view.
 
 A click on a CHATS row replays the task's transcript with each
@@ -35,11 +37,15 @@ import base64
 from typing import Any
 
 import pytest
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import expect
 
 from kiss.agents.sorcar import persistence
+from kiss.tests.conftest import reload_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
-from kiss.tests.webapp.test_content_tab_file_links import _open_page
+from kiss.tests.webapp.test_content_tab_file_links import (
+    _open_page,
+    browser,  # noqa: F401  (module fixture used by param name)
+)
 
 _PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA"
@@ -82,15 +88,6 @@ def harness():
     h = _ServerHarness()
     yield h
     h.stop()
-
-
-@pytest.fixture(scope="module")
-def browser():
-    """One shared headless Chromium."""
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
-        yield b
-        b.close()
 
 
 def _replay_image_requests(sent: list[dict]) -> list[dict]:
@@ -180,7 +177,7 @@ class TestReplayLazyImages:
             # daemon send the panel's events and shows their picture,
             # while the panel stays folded.
             sent.clear()
-            page.reload()
+            reload_retrying_network_change(page)
             line = page.locator(
                 "#output > .trajectory.lazy-unloaded + #task-info"
                 " + .compact-timeline + .compact-artifacts"

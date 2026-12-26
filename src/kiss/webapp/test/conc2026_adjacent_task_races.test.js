@@ -415,9 +415,19 @@ function testNeighbourOfAnotherEdgeIsNotSpliced() {
       "another surface's reply must leave this page's request in flight",
     );
 
-    // The answers to this page's own edges are spliced.
-    reply('prev', '42', '41');
+    // The answers to this page's own edges are spliced.  The one at the
+    // other edge (another surface's) leaves this page's request in
+    // flight: no second request for the task above goes out meanwhile.
     reply('next', '42', '43');
+    assert.ok(
+      O.querySelector('.adjacent-loader'),
+      'a reply at the other edge must leave the loader up',
+    );
+    O.scrollTop = 0;
+    wheel(win, O, -50, 10);
+    assert.strictEqual(getAdjacent(posted).length, 1, 'prev of 42 is asked once');
+    reply('prev', '42', '41');
+    assert.ok(!O.querySelector('.adjacent-loader'), 'its own answer ends it');
     assert.deepStrictEqual(spliced(), ['41', '43']);
     O.scrollTop = 0;
     wheel(win, O, -50, 10);

@@ -23,11 +23,13 @@ No mocks, patches, fakes, or test doubles.
 
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import logging
 import re
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -43,8 +45,12 @@ from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.core.kiss_error import KISSError
+from kiss.core.print_to_console import ConsolePrinter
+from kiss.core.printer import Printer
 from kiss.core.tool_interrupt import inject_async_exception
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
+from kiss.tests.server.pause import Pause, Pauses, noted_on, on_thread
 
 
 def note(text: str) -> str:
@@ -136,6 +142,8 @@ def continue_server() -> Generator[str]:
     thread.start()
     yield f"http://127.0.0.1:{server.server_port}/v1"
     server.shutdown()
+    server.server_close()
+    thread.join(timeout=10)
 
 
 class TestRelentlessAgentBudgetAcrossSubSessions:
@@ -215,7 +223,30 @@ def _change_on_another_thread(agent: RelentlessAgent, budget: float) -> None:
     """Change *agent*'s budget from a thread of its own, and wait for that thread."""
     thread = threading.Thread(target=agent.set_max_budget, args=(budget,))
     thread.start()
-    thread.join()
+    thread.join(timeout=60)
+    assert not thread.is_alive(), "the budget change never ended"
+
+
+def _in_call(thread: threading.Thread, function: str) -> bool:
+    """Whether the live *thread* has a call of *function* on its stack right now."""
+    frame = sys._current_frames().get(cast(int, thread.ident)) if thread.is_alive() else None
+    while frame is not None:
+        if frame.f_code.co_name == function:
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _logged(caplog: pytest.LogCaptureFixture, message: str) -> bool:
+    """Whether a record captured by *caplog* says *message*."""
+    return message in [record.getMessage() for record in caplog.records]
+
+
+def _wait_until(condition: Callable[[], bool], deadline: float, what: str) -> None:
+    """Poll *condition* until it holds; fail when the monotonic *deadline* passes first."""
+    while not condition():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.01)
 
 
 class _GivenADollarAsItsRunBegins(ChatSorcarAgent):
@@ -231,9 +262,12 @@ class _GivenADollarAsItsRunBegins(ChatSorcarAgent):
         super()._reset(*args, **kwargs)
 
 
-def _run_chat_task(agent: ChatSorcarAgent, server: _ScriptedServer, work_dir: str) -> None:
-    """Run *agent* without a printer on a chat task of its own, under $0.10, against *server*."""
+def _run_chat_task(
+    agent: ChatSorcarAgent, server: _ScriptedServer, work_dir: str, printer: Printer | None = None,
+) -> None:
+    """Run *agent* with *printer* on a chat task of its own, under $0.10, against *server*."""
     agent.run(
+        printer=printer,
         model_name="gpt-4o-mini",
         prompt_template="Keep working.",
         max_budget=0.10,
@@ -252,12 +286,15 @@ def _run_chat_task(agent: ChatSorcarAgent, server: _ScriptedServer, work_dir: st
 
 def _run_until_stopped(
     agent: ChatSorcarAgent, server: _ScriptedServer, work_dir: str, stops: list[BaseException],
+    errors: list[BaseException],
 ) -> None:
     """Run *agent*'s chat task on this thread; the Stop that ends it is kept in *stops*."""
     try:
         _run_chat_task(agent, server, work_dir)
     except KeyboardInterrupt as stop:
         stops.append(stop)
+    except BaseException as error:
+        errors.append(error)
 
 
 class _Script:
@@ -447,13 +484,17 @@ class TestBudgetChangedWhileTheTaskRuns:
         assert result["success"] is True, result
         assert "<p>two notes were taken</p>" in result["summary"]
 
+    @pytest.mark.parametrize("printer", [None, ConsolePrinter(io.StringIO())],
+                             ids=["headless", "console"])
     def test_a_chat_task_without_a_printer_keeps_its_record(
-        self, scripted_server: _ScriptedServer,
+        self, scripted_server: _ScriptedServer, printer: Printer | None,
     ) -> None:
         """The row and the stored transcript of a headless chat task follow its budget.
 
         The agent takes a budget for the task it is running only: not
         before its run, not under another task's id, not after its run.
+        A printer that records nothing (a channel agent's console) is no
+        recording either: audit P152-5, its task's settings were lost.
         """
         home = IsolatedKissHome("kiss-budget-headless-")
         try:
@@ -465,7 +506,7 @@ class TestBudgetChangedWhileTheTaskRuns:
                 changed.append(agent.set_max_budget(1.0, agent.last_task_id))
 
             scripted_server.script = _Script(["finish"], {1: change})
-            _run_chat_task(agent, scripted_server, str(home.repo))
+            _run_chat_task(agent, scripted_server, str(home.repo), printer)
             changed.append(agent.set_max_budget(2.0))
             assert changed == [False, False, True, False]
             task_id = agent.last_task_id
@@ -507,39 +548,86 @@ class TestBudgetChangedWhileTheTaskRuns:
         runner's Stop land, one in each of its two attempts.
         """
         home = IsolatedKissHome("kiss-budget-stop-")
+        saved = redirect_db(home.kiss_home)
         busy: list[sqlite3.Connection] = []
+        threads: list[threading.Thread] = []
+        errors: list[BaseException] = []
         try:
             agent = ChatSorcarAgent("budget-stop")
-            change = threading.Thread(target=agent.set_max_budget, args=(1.0,))
+
+            def change_budget() -> None:
+                try:
+                    assert agent.set_max_budget(1.0), "the task ended before its budget changed"
+                except BaseException as error:
+                    errors.append(error)
+
+            change = threading.Thread(target=change_budget)
+            threads.append(change)
             changing = threading.Event()
+            reply_threads: list[threading.Thread] = []
 
             def change_behind_a_busy_history() -> None:
+                reply_threads.append(threading.current_thread())
                 history = str(persistence._DB_PATH)
                 busy.append(sqlite3.connect(history, isolation_level=None, check_same_thread=False))
                 busy[0].execute("BEGIN IMMEDIATE")
                 change.start()
-                changing.set()
+                # The HTTP reply must not finish the run before the change owns
+                # _budget_lock. The monitoring hook observes the real save call.
+                if not changing.wait(20):
+                    errors.append(AssertionError("the budget change never entered its save"))
 
             scripted_server.script = _Script(["finish"], {1: change_behind_a_busy_history})
             stops: list[BaseException] = []
             run = threading.Thread(
-                target=_run_until_stopped, args=(agent, scripted_server, str(home.repo), stops),
+                target=_run_until_stopped,
+                args=(agent, scripted_server, str(home.repo), stops, errors),
             )
+            threads.append(run)
             caplog.set_level(logging.WARNING, logger="kiss.agents.sorcar.sorcar_agent")
-            run.start()
-            assert changing.wait(60)
-            for attempt in ("end of budget changes", "end of budget changes (retry)"):
-                failed = f"run cleanup step {attempt} raised"
-                while failed not in [record.getMessage() for record in caplog.records]:
+            before_change = Pause(ChatSorcarAgent.set_max_budget.__code__,
+                                  partial(on_thread, change))
+            with Pauses(before_change, Pause(persistence._save_task_extra.__code__,
+                                             partial(noted_on, change, changing))):
+                run.start()
+                # Deliberately delay the worker: the HTTP handler must wait too,
+                # rather than letting finish race ahead and clear _budget_task.
+                assert before_change.paused.wait(60)
+                _wait_until(partial(_in_call, reply_threads[0], "wait"),
+                            time.monotonic() + 10, "the HTTP reply to wait for the change")
+                assert not changing.is_set()
+                before_change.release()
+                _wait_until(lambda: changing.is_set() or bool(errors), time.monotonic() + 60,
+                            "the change to acquire the budget lock")
+                assert not errors, errors
+                # Within SQLite's 30 s busy wait, after which the change gives up.
+                deadline = time.monotonic() + 25
+                _wait_until(partial(_in_call, change, "_save_task_extra"), deadline,
+                            "the change to wait for the history with the budget lock")
+                for attempt in ("end of budget changes", "end of budget changes (retry)"):
+                    # The Stop lands in the run's wait for the lock the change holds.
+                    _wait_until(partial(_in_call, run, "_end_budget_changes"), deadline,
+                                f"the run to wait in its {attempt}")
                     assert inject_async_exception(cast(int, run.ident), KeyboardInterrupt) == 1
-                    time.sleep(1.0)
-            busy[0].execute("ROLLBACK")
-            change.join()
-            run.join()
-            assert len(stops) == 1
-            assert agent.running_budget(agent.last_task_id) is None
-            assert agent.set_max_budget(2.0) is False
+                    failed = f"run cleanup step {attempt} raised"
+                    _wait_until(partial(_logged, caplog, failed), deadline, failed)
         finally:
+            # The write lock goes first: both threads wait for it.
             for connection in busy:
-                connection.close()
-            home.cleanup()
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join(timeout=60)
+            stuck = [thread.name for thread in threads if thread.is_alive()]
+            try:
+                assert not stuck, stuck
+                assert not errors, errors
+            finally:
+                for connection in busy:
+                    connection.close()
+                restore_db(saved)
+                home.cleanup()
+        assert len(stops) == 1
+        assert agent.running_budget(agent.last_task_id) is None
+        assert agent.set_max_budget(2.0) is False

@@ -19,18 +19,13 @@
 
 const assert = require('assert');
 const {makePage, send, readyTabId} = require('./simplify2_harness');
+const {key} = require('./ui_antipattern_harness');
 
 // Every open tab's title, rendered or not: chat tabs have no row of
 // their own any more, so a background chat's title is only in the
 // tab records.
 function allTabTitles(win) {
   return win._testApi.openTabs().map(t => t.title);
-}
-
-function key(win, el, k) {
-  el.dispatchEvent(
-    new win.KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true}),
-  );
 }
 
 const LONG = 'x'.repeat(45);

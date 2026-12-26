@@ -22,163 +22,123 @@ handler then persists ``"Task interrupted by server restart/shutdown"``
 genuine "Stop" button path at ``"Task stopped by user"`` (event
 ``task_stopped``).
 
-Both tests stand up a *real* worker thread running :meth:`_run_task` with
-a stub agent blocked in a non-cooperative ``sleep`` loop (mimicking an
-agent wedged in an LLM API call), then drive the two cancellation paths
-and assert the persisted ``task_history.result`` AND the persisted
-lifecycle event type.
+Both tests run a real ``ChatSorcarAgent`` task of the remote server's
+:class:`AgentServer` against the loopback stand-in model.  The model
+asks for a tool call, and the run's SEA guard of that call parks in a
+non-cooperative ``sleep`` loop (an agent wedged in a slow call: it never
+polls the stop event), so only the injected ``KeyboardInterrupt`` ends
+it.  The tests then drive the two cancellation paths and assert the
+persisted ``task_history.result`` AND the lifecycle event type of the
+run's own row.
 """
 
 from __future__ import annotations
 
-import os
-import queue
-import tempfile
+import textwrap
 import threading
-import time
+from pathlib import Path
 from typing import Any, cast
-from unittest import TestCase
 
 from kiss.agents.sorcar import persistence as _persistence
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
-from kiss.server.agent_state import AgentState
+from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.server.conftest import join_run_workers, stop_task
+from kiss.tests.server.parallel_agent_harness import (
+    finish_response,
+    tool_call_response,
+    wait_for,
+)
+from kiss.tests.server.test_chat_viewer_fanout_sweep1030 import _rows_of, _RunHarness
 
-
-def _make_remote_server() -> Any:
-    """Build a :class:`RemoteAccessServer` with no tunnel / sockets bound.
-
-    Tests must build the remote server FIRST and then run their task
-    through ``remote._agent_server`` so the worker registers into the
-    same process-global ``agent_state`` registry the shutdown helper
-    later scans — exactly as in production where a single server owns
-    both.
+_PARKING_SEA = textwrap.dedent(
     """
-    os.environ.setdefault("KISS_WORKDIR", "/tmp")
-    from kiss.server.web_server import RemoteAccessServer
+    import time
+    from pathlib import Path
 
-    tmp = tempfile.mkdtemp(prefix="kiss-interrupt-test-")
-    return RemoteAccessServer(
-        use_tunnel=False,
-        url_file=os.path.join(tmp, "url.json"),
-        local_endpoint_file=os.path.join(tmp, "sorcar-local.json"),
-    )
+    from kiss.agents.seas.base.base_sea import ALLOW, BaseSea
 
 
-def _start_blocked_worker(agent_server: Any, tab_id: str) -> tuple[Any, str]:
-    """Start a worker whose stub agent blocks in a non-cooperative sleep.
-
-    Mirrors a real agent wedged inside an LLM API call: it registers a
-    ``task_history`` row, signals readiness, then sleeps without polling
-    the cooperative stop event, so only an injected ``KeyboardInterrupt``
-    can break it.
-
-    Args:
-        agent_server: The :class:`AgentServer` that owns the worker.
-        tab_id: The tab id to run under.
-
-    Returns:
-        ``(worker_thread, task_id)`` once the worker is inside the agent
-        run and ``is_task_active`` has been set.
+    class Sea(BaseSea):
+        def tool_call_hook(self, name, args):
+            Path({entered!r}).touch()
+            deadline = time.monotonic() + 30.0
+            while not Path({release!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            return ALLOW
     """
-    agent = ChatSorcarAgent("Sorcar")
-    state = AgentState(
-        f"pre-{tab_id}",
-        agent=agent,
-        tab_id=tab_id,
-        server_owned=True,
-        stop_event=threading.Event(),
-    )
-    state.user_answer_queue = queue.Queue()
-    agent_state.register(state)
-
-    captured: dict[str, str] = {}
-    entered = threading.Event()
-
-    def fake_run(**kwargs: Any) -> None:
-        agent.total_tokens_used = 123
-        agent.budget_used = 0.01
-        agent.step_count = 3
-        agent._chat_id = agent._chat_id or f"interrupt-chat-{tab_id}"
-        task_id, _ = _persistence._add_task(
-            kwargs.get("prompt_template", ""),
-            chat_id=agent._chat_id,
-            extra={
-                "model": kwargs.get("model_name", ""),
-                "work_dir": kwargs.get("work_dir", ""),
-                "version": "test",
-                "is_parallel": False,
-                "is_worktree": False,
-            },
-        )
-        agent._last_task_id = task_id
-        captured["id"] = task_id
-        entered.set()
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            time.sleep(0.05)
-
-    agent.run = fake_run  # type: ignore[method-assign, assignment]
-
-    worker = threading.Thread(
-        target=agent_server._run_task,
-        args=({
-            "type": "run",
-            "prompt": f"cancel-while-running-{tab_id}",
-            "tabId": tab_id,
-            "workDir": "/tmp",
-            "isParallel": False,
-            "useWorktree": False,
-            "autoCommit": False,
-            "_state_key": state.task_id,
-        },),
-        daemon=True,
-    )
-    state.task_thread = worker
-    worker.start()
-
-    assert entered.wait(timeout=10), "worker never entered agent.run"
-    for _ in range(100):
-        if state.is_task_active:
-            break
-        time.sleep(0.02)
-    assert state.is_task_active, "is_task_active was never set on the state"
-    return worker, captured["id"]
+)
 
 
-def _persisted_result_and_event(task_id: str) -> tuple[str, list[str]]:
-    """Return ``(result, event_types)`` persisted for *task_id*.
-
-    Flushes any buffered chat events first so the lifecycle end event is
-    queryable.
-
-    Args:
-        task_id: The ``task_history`` primary key to read.
-
-    Returns:
-        The persisted ``result`` string and the ordered list of event
-        ``type`` strings recorded for the task.
-    """
-    _persistence._flush_chat_events()
-    db = _persistence._get_db()
-    row = db.execute(
-        "SELECT result FROM task_history WHERE id = ?",
-        (task_id,),
-    ).fetchone()
-    assert row is not None
-    loaded = _persistence._load_chat_events_by_task_id(task_id)
-    events = (
-        cast(list[dict[str, Any]], loaded["events"]) if loaded else []
-    )
-    types = [str(e.get("type")) for e in events]
-    return row["result"], types
-
-
-class TestTaskInterruptedVsStopped(TestCase):
+class TestTaskInterruptedVsStopped(_RunHarness):
     """SIGTERM-shutdown cancellation and a user "Stop" must be distinct."""
 
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
+    def setUp(self) -> None:
+        super().setUp()
+        self.remote = RemoteAccessServer(
+            use_tunnel=False,
+            work_dir=str(self.home.repo),
+            url_file=self.home.tmpdir / "url.json",
+            local_endpoint_file=self.home.tmpdir / "sorcar-local.json",
+        )
+        # The run belongs to the remote server, as in production, so its
+        # shutdown sweep finds the worker in the registry.
+        self.server = self.remote._agent_server
+        self.server.work_dir = str(self.home.repo)
+        self.winding_down = threading.Event()
+
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        if self.winding_down.is_set():
+            return finish_response("unparked")
+        return tool_call_response("Bash", {"command": "true", "description": "park"})
+
+    def _unpark(self, earlier: set[threading.Thread], release: Path) -> None:
+        """End a run a failed test left parked, before its model and home go.
+
+        The model's next answer finishes the run, the guard is released,
+        and every worker started since *earlier* is joined; a survivor is
+        kept as a leftover so the home outlives it (``join_run_workers``).
+        """
+        self.winding_down.set()
+        release.touch()
+        join_run_workers(earlier, timeout=30)
+
+    def _start_parked(self, tab_id: str) -> tuple[Any, str]:
+        """Start a run on *tab_id* and wait until its SEA guard has parked it.
+
+        Returns:
+            ``(worker_thread, task_id)`` of the run's own row, once the
+            worker is in the guard and ``is_task_active`` is set.
+        """
+        entered = self.home.tmpdir / f"{tab_id}.entered"
+        release = self.home.tmpdir / f"{tab_id}.release"
+        sea = self.home.tmpdir / f"{tab_id}_sea.py"
+        sea.write_text(
+            _PARKING_SEA.format(entered=str(entered), release=str(release)),
+            encoding="utf-8",
+        )
+        # Runs before the harness stops the model and removes the home.
+        self.addCleanup(self._unpark, set(threading.enumerate()), release)
+        chat_id = f"chat-{tab_id}"
+        worker = self._start(tab_id, chat_id, f"cancel-while-running-{tab_id}", seaPath=str(sea))
+        self.assertTrue(wait_for(entered.exists, 30), "the run never reached its tool call")
+        state = agent_state.find_by_tab(tab_id)
+        assert state is not None
+        self.assertTrue(state.is_task_active, "is_task_active was never set on the state")
+        (task_id,) = _rows_of(chat_id)
+        return worker, task_id
+
+    def _persisted(self, task_id: str) -> tuple[str, list[str]]:
+        """Return ``(result, event_types)`` persisted for the row *task_id*."""
+        _persistence._flush_chat_events()
+        row = (
+            _persistence._get_db()
+            .execute("SELECT result FROM task_history WHERE id = ?", (task_id,))
+            .fetchone()
+        )
+        assert row is not None
+        loaded = _persistence._load_chat_events_by_task_id(task_id)
+        events = cast(list[dict[str, Any]], loaded["events"]) if loaded else []
+        return str(row["result"]), [str(e.get("type")) for e in events]
 
     def test_shutdown_persists_task_interrupted_label(self) -> None:
         """The shutdown path persists the restart/shutdown-specific outcome.
@@ -188,50 +148,31 @@ class TestTaskInterruptedVsStopped(TestCase):
         restart/shutdown"`` and emit a ``task_interrupted`` lifecycle
         event — NOT the user-stop label.
         """
-        tab_id = "interrupt-shutdown-1"
-        remote = _make_remote_server()
-        agent_server = remote._agent_server
-        worker, task_id = _start_blocked_worker(agent_server, tab_id)
+        worker, task_id = self._start_parked("interrupt-shutdown-1")
 
-        remote._stop_active_agent_tasks(timeout=12.0)
+        self.remote._stop_active_agent_tasks(timeout=12.0)
         worker.join(timeout=5)
-        assert not worker.is_alive(), "shutdown left the worker running"
+        self.assertFalse(worker.is_alive(), "shutdown left the worker running")
 
-        result, types = _persisted_result_and_event(task_id)
-        assert result == "Task interrupted by server restart/shutdown", (
-            "shutdown cancellation must not be mislabelled as a user stop; "
-            f"got result {result!r}"
-        )
-        assert "task_interrupted" in types, (
-            f"expected a task_interrupted event; got {types!r}"
-        )
-        assert "task_stopped" not in types, (
-            f"shutdown must not emit a task_stopped event; got {types!r}"
-        )
+        result, types = self._persisted(task_id)
+        self.assertEqual(result, "Task interrupted by server restart/shutdown")
+        self.assertIn("task_interrupted", types)
+        self.assertNotIn("task_stopped", types)
 
     def test_manual_stop_persists_task_stopped_label(self) -> None:
         """The user "Stop" button keeps the original stopped outcome.
 
-        ``_stop_task`` must persist ``"Task stopped by user"`` and emit a
+        A Stop must persist ``"Task stopped by user"`` and emit a
         ``task_stopped`` event — unchanged by the shutdown-labelling fix.
         """
         tab_id = "interrupt-userstop-1"
-        remote = _make_remote_server()
-        agent_server = remote._agent_server
-        worker, task_id = _start_blocked_worker(agent_server, tab_id)
+        worker, task_id = self._start_parked(tab_id)
 
-        agent_server._stop_task(tab_id)
+        stop_task(self.server, tab_id)
         worker.join(timeout=10)
-        assert not worker.is_alive(), "manual stop left the worker running"
+        self.assertFalse(worker.is_alive(), "manual stop left the worker running")
 
-        result, types = _persisted_result_and_event(task_id)
-        assert result == "Task stopped by user", (
-            "a user Stop click must persist the user-stop label; "
-            f"got result {result!r}"
-        )
-        assert "task_stopped" in types, (
-            f"expected a task_stopped event; got {types!r}"
-        )
-        assert "task_interrupted" not in types, (
-            f"a user stop must not emit task_interrupted; got {types!r}"
-        )
+        result, types = self._persisted(task_id)
+        self.assertEqual(result, "Task stopped by user")
+        self.assertIn("task_stopped", types)
+        self.assertNotIn("task_interrupted", types)

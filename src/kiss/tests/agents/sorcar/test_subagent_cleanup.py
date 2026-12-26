@@ -45,12 +45,13 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import FrameType
+from types import CodeType, FrameType
 from typing import Any
 
 import docker
 import pytest
 import yaml
+from docker.errors import NotFound
 
 from kiss.agents.sorcar.chrome_bridge import CONFIG_FILE_NAME, ChromeBridge, extension_dir
 from kiss.agents.sorcar.container_jobs import GONE_STATUS, JOBS_DIR, ContainerJobs
@@ -70,8 +71,10 @@ from kiss.core.processes import (
     _env_marked_pids,
     _env_marked_pids_ps,
     kill_env_marked,
+    waitid_exited,
 )
 from kiss.core.tool_interrupt import inject_async_exception
+from kiss.core.utils import rmtree_force
 from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
 from kiss.tests.agents.sorcar.local_model_server import (
     MODEL,
@@ -83,6 +86,7 @@ from kiss.tests.agents.sorcar.local_model_server import (
 from kiss.tests.agents.sorcar.test_chrome_bridge import _TINY_PNG_B64, ExtensionPeer
 from kiss.tests.conftest import posix_only
 from kiss.tests.core.test_signal_unreaped_child import pidfds_left_by_a_stop
+from kiss.tests.lock_injection import stop_as_it_takes_its_lock
 
 pytestmark = posix_only("process groups, bash and /proc or ps")
 
@@ -116,9 +120,6 @@ ESCAPE = (
 )
 #: The Linux test container has ``setsid(1)`` but not the host interpreter path.
 CONTAINER_ESCAPE = f"setsid nohup {FOREVER} > /dev/null 2>&1 & echo $! > escaped.pid"
-#: An environment of about 1 MB: the sweep takes about a millisecond to read a process
-#: that has it, so 150 of them make one reading of the process table last.
-PADDED = {f"PAD{i}": "x" * 120_000 for i in range(8)}
 #: Run as pid 1 of a pid namespace of its own, where the next pid can be chosen
 #: (``ns_last_pid``): a marked process ends and a stranger takes its pid while the sweep
 #: is still reading the process table.  With ``no-pidfd`` as its argument a seccomp filter
@@ -144,7 +145,7 @@ except OSError:
     pidfd = False
 forever = ["tail", "-f", "/dev/null"]
 marked = subprocess.Popen(forever, env={"KISS_SUBAGENT_DIR": "/kiss-sub-a"})
-pad = {f"PAD{i}": "x" * 120_000 for i in range(8)}  # as PADDED: the reading lasts
+pad = {f"PAD{i}": "x" * 120_000 for i in range(8)}  # 1 MB each: the reading lasts
 slow = [subprocess.Popen(forever, env=pad) for _ in range(150)]
 sweep = threading.Thread(target=kill_env_marked, args=("KISS_SUBAGENT_DIR=/kiss-sub-a",))
 sweep.start()
@@ -281,13 +282,55 @@ def container() -> Iterator[Any]:
     try:
         yield made
     finally:
-        made.remove(force=True)
+        with contextlib.suppress(NotFound):  # a timed-out _exec removed it
+            made.remove(force=True)
+
+
+#: Seconds the host waits for a command of :func:`_exec`: its waits for a process to get
+#: going are bounded by it.
+_SH_TIMEOUT_S = 60
+
+
+def _exec_into(container: Any, command: str, answers: list[Any]) -> None:
+    """Append to *answers* the ``exec_run`` result of *command* in *container*, or its error."""
+    try:
+        answers.append(container.exec_run(["/bin/sh", "-c", command]))
+    except Exception as error:  # re-raised by the waiting test
+        answers.append(error)
+
+
+def _exec(container: Any, command: str) -> tuple[int, str]:
+    """Run *command* by ``sh`` in *container*, outside any sub-agent's name.
+
+    docker-py reads an exec's stream with no deadline, and a frozen container cannot end
+    its own commands, so the host waits :data:`_SH_TIMEOUT_S` seconds for the answer; then
+    it removes the container, which ends the stream, and fails the test.
+
+    Returns:
+        The exit status and the output, stripped.
+    """
+    answers: list[Any] = []
+    # A daemon thread, abandoned at the timeout: an executor's worker is joined at
+    # interpreter exit, and a stream that removing the container does not end would hang it.
+    reader = threading.Thread(
+        target=_exec_into, args=(container, command, answers), daemon=True,
+    )
+    reader.start()
+    reader.join(_SH_TIMEOUT_S)
+    if not answers:
+        with contextlib.suppress(Exception):
+            container.remove(force=True)
+        pytest.fail(f"no answer from the container in {_SH_TIMEOUT_S} s: {command}")
+    result = answers[0]
+    if isinstance(result, BaseException):
+        raise result
+    output: bytes = result.output
+    return result.exit_code, output.decode().strip()
 
 
 def _sh(container: Any, command: str) -> str:
-    """The output of *command* run by ``sh`` in *container*, outside any sub-agent's name."""
-    output: bytes = container.exec_run(["/bin/sh", "-c", command]).output
-    return output.decode().strip()
+    """The output of :func:`_exec` of *command* (an ``ls`` or ``grep`` of nothing exits 1)."""
+    return _exec(container, command)[1]
 
 
 def _alive_in(container: Any, pids: list[str]) -> list[str]:
@@ -415,48 +458,137 @@ def test_a_stopped_sub_agent_is_cleaned_up_too(tmp_path: Path) -> None:
             worker.join(timeout=60)
 
 
+class _StopsInTheCleanUp:
+    """Stop *thread* as its sweep starts, and again as its deletion unlinks its first file.
+
+    A ``sys.monitoring`` tool of its own: a profile function is removed by
+    the first exception raised in it, and the run's first Stop can land
+    there.  Each Stop is the product's injection into the thread itself,
+    raised as the callback returns; ``stops`` counts them.
+    """
+
+    _TOOL = 3
+
+    def __init__(self, thread: int) -> None:
+        self.thread = thread
+        self.stops = 0
+
+    def __enter__(self) -> _StopsInTheCleanUp:
+        events = sys.monitoring.events
+        sys.monitoring.use_tool_id(self._TOOL, __name__)
+        sys.monitoring.register_callback(self._TOOL, events.PY_START, self._on_start)
+        sys.monitoring.register_callback(self._TOOL, events.CALL, self._on_call)
+        sys.monitoring.set_local_events(self._TOOL, kill_env_marked.__code__, events.PY_START)
+        sys.monitoring.set_events(self._TOOL, events.CALL)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        events = sys.monitoring.events
+        sys.monitoring.set_events(self._TOOL, 0)
+        sys.monitoring.set_local_events(self._TOOL, kill_env_marked.__code__, 0)
+        sys.monitoring.register_callback(self._TOOL, events.PY_START, None)
+        sys.monitoring.register_callback(self._TOOL, events.CALL, None)
+        sys.monitoring.free_tool_id(self._TOOL)
+
+    def _on_start(self, code: CodeType, offset: int) -> None:
+        if self.stops == 0 and threading.get_ident() == self.thread:
+            self.stops += 1
+            inject_async_exception(self.thread, KeyboardInterrupt)
+
+    def _on_call(self, code: CodeType, offset: int, called: object, arg0: object) -> object:
+        if called is not os.unlink:
+            # A call site of the deletion's own module stays watched: its helpers take
+            # their step as an argument, so the site that opens a folder unlinks a file later.
+            own = code.co_filename == rmtree_force.__code__.co_filename
+            return None if own else sys.monitoring.DISABLE
+        if self.stops != 1 or threading.get_ident() != self.thread:
+            return None
+        frame: FrameType | None = sys._getframe()
+        while frame is not None and frame.f_code is not rmtree_force.__code__:
+            frame = frame.f_back
+        if frame is not None:
+            self.stops += 1
+            inject_async_exception(self.thread, KeyboardInterrupt)
+        return None
+
+
 def test_a_stop_repeated_during_the_clean_up_does_not_cut_it_short(tmp_path: Path) -> None:
     """The sweep and the deletion complete although a Stop lands in each of them.
 
     A task's Stop is injected again while its thread lives.  The first ends
-    a running command; the second lands while the sweep reads the process
-    table (the padded environments make that last), the third while the
-    folder, 30 000 files, is being deleted.
+    a running command; the second lands as the sweep starts, the third as
+    the deletion of the folder unlinks its first file.
     """
     script = [
         _bash('echo "$KISS_SUBAGENT_DIR" > folder.txt; mkdir "$TMPDIR/big" && '
-              f'(cd "$TMPDIR/big" && seq 1 30000 | xargs touch); {ESCAPE}'),
+              f'(cd "$TMPDIR/big" && seq 1 100 | xargs touch); {ESCAPE}'),
         _bash(f"echo $$ > job.pid; exec {FOREVER}", background=True),
         _bash(f"echo $$ > foreground.pid; exec {FOREVER}"),
     ]
     agent = _sub_agent("sub-stopped-thrice")
     raised: list[BaseException] = []
-    worker = threading.Thread(target=_run_recording, args=(agent, tmp_path, script, raised))
-    slow = [subprocess.Popen(FOREVER.split(), env=PADDED) for _ in range(150)]
+    worker = threading.Thread(target=_run_recording, args=(agent, tmp_path, script, raised),
+                              daemon=True)
+    worker.start()
+    assert worker.ident is not None
     try:
-        worker.start()
         foreground = _pid_from(tmp_path / "foreground.pid", within=60)  # the third command runs
         escaped, job_pid = _pid_from(tmp_path / "escaped.pid"), _pid_from(tmp_path / "job.pid")
         folder = Path((tmp_path / "folder.txt").read_text().strip())
-        job = next(iter(agent._background_jobs.values()))
-        assert worker.ident is not None
-        assert inject_async_exception(worker.ident, KeyboardInterrupt) == 1
-        job.ended.result(timeout=30)  # the clean-up has killed the job: the sweep comes next
-        time.sleep(0.02)
-        assert inject_async_exception(worker.ident, KeyboardInterrupt) == 1
-        deadline = time.monotonic() + 30
-        while len(os.listdir(folder / "big")) == 30000 and time.monotonic() < deadline:
-            time.sleep(0.002)
-        assert inject_async_exception(worker.ident, KeyboardInterrupt) == 1
-        worker.join(timeout=60)
+        with _StopsInTheCleanUp(worker.ident) as stops:
+            assert inject_async_exception(worker.ident, KeyboardInterrupt) == 1
+            worker.join(timeout=60)
         assert not worker.is_alive()
+        assert stops.stops == 2
         assert len(raised) == 1 and isinstance(raised[0], KeyboardInterrupt)
         assert _gone(foreground) and _gone(job_pid) and _gone(escaped)
         assert not folder.exists()
     finally:
-        for process in slow:
-            process.kill()
-            process.wait(timeout=10)
+        if worker.is_alive() and worker.ident is not None:
+            inject_async_exception(worker.ident, KeyboardInterrupt)
+            worker.join(timeout=60)
+        for job in agent._background_jobs.values():
+            job.process.kill()
+
+
+def test_a_stop_raised_as_the_clean_up_asks_a_job_to_end_leaves_no_job_running(
+    tmp_path: Path,
+) -> None:
+    """Every job's watcher is asked to end it, whatever Stop lands in the asking.
+
+    A Stop raised where the first job's ``kill.set()`` had taken the event's
+    lock left that lock held: the watcher, which polls the event, blocked on
+    it for good, and the jobs after it were never asked.  The sweep that
+    follows ends what carries the folder in its environment; these jobs
+    scrubbed theirs (``env -i``), so only their watchers end them.  Each job
+    writes its pid from inside the scrubbed environment, and the run
+    finishes only once both have.
+    """
+    scrubbed = f"exec env -i sh -c {shlex.quote(f'echo $$ > {{}}.pid; exec {FOREVER}')}"
+    script = [
+        _bash(scrubbed.format("first"), background=True),
+        _bash(scrubbed.format("second"), background=True),
+        _bash("i=0; until [ -s first.pid ] && [ -s second.pid ]; do "
+              "[ $i -lt 600 ] || exit 1; sleep 0.05; i=$((i+1)); done"),
+        finish_body("<p>done</p>", prompt_tokens=1000),
+    ]
+    agent = _sub_agent("sub-stopped-at-kill")
+    raised: list[BaseException] = []
+    previous = sys.getprofile()
+    sys.setprofile(stop_as_it_takes_its_lock(threading.Event.set, SorcarAgent._remove_private_dir))
+    try:
+        _run_recording(agent, tmp_path, script, raised)
+    finally:
+        sys.setprofile(previous)
+    jobs = list(agent._background_jobs.values())
+    try:
+        pids = [_pid_from(tmp_path / name) for name in ("first.pid", "second.pid")]
+        assert pids == [job.process.pid for job in jobs]
+        assert [type(exc) for exc in raised] == [KeyboardInterrupt]
+        assert all(map(_gone, pids)), "a job outlived the sub-agent"
+    finally:
+        for job in jobs:
+            job.process.kill()
 
 
 class _TakesTheName:
@@ -522,11 +654,12 @@ def test_a_stop_as_the_folder_is_made_leaves_no_folder_and_a_taken_name_is_left_
     for stop in stops:
         hook = _TakesTheName(agent, stop)
         raised: list[BaseException] = []
+        previous = sys.getprofile()
         sys.setprofile(hook)
         try:
             _run_recording(agent, tmp_path, [], raised)
         finally:
-            sys.setprofile(None)
+            sys.setprofile(previous)
             os.chmod(hook.root, 0o700)
         try:
             stopped = [] if stop == "unsearchable" else [KeyboardInterrupt]
@@ -677,7 +810,7 @@ def test_container_sweep_kills_the_marked_processes_and_no_other(
                + " ".join(f"{environment} setsid {FOREVER} > /dev/null 2>&1 & echo $!;"
                           for environment in environments)).split()
     assert len(pids) == 5 and _alive_in(container, pids) == pids
-    container.exec_run(["/bin/sh", "-c", script(value)])
+    assert _exec(container, script(value))[0] == 0
     of_folder = script is remove_private_dir_script
     assert _alive_in(container, pids) == pids[2 if of_folder else 1:]
     assert _sh(container, f"ls -d {folder} {folder}b 2>/dev/null").split() == (
@@ -711,7 +844,7 @@ def test_container_sweep_ends_a_tree_that_runs_on_while_it_is_read(
     assert all(child < pid < parent for pid in idle), (child, parent, idle)
     spawning = f"while :; do {FOREVER} & sleep 0.02; done"
     _sh(container, f"{mark} setsid bash -c {shlex.quote(spawning)} > /dev/null 2>&1 &")
-    container.exec_run(["/bin/sh", "-c", script(value)])
+    assert _exec(container, script(value))[0] == 0
     assert _sh(container, "ls /w") == "waiting"
     marked = ("for d in /proc/[0-9]*; do tr '\\0' '\\n' 2>/dev/null < $d/environ "
               f"| grep -qxF {shlex.quote(mark)} && echo ${{d#/proc/}}; done; true")
@@ -743,10 +876,11 @@ def long_sweep() -> Iterator[tuple[Any, DockerManager, str]]:
         yield container, manager, folder
     finally:
         manager.close()
-        container.reload()
-        if container.status == "paused":
-            container.unpause()
-        container.remove(force=True)
+        with contextlib.suppress(NotFound):  # a timed-out _exec removed it
+            container.reload()
+            if container.status == "paused":
+                container.unpause()
+            container.remove(force=True)
 
 
 def _await_sweep(container: Any) -> None:
@@ -923,11 +1057,12 @@ while not select.select([0], [], [], 0.01)[0]:
         alone = [_env_marked_pids_ps(mark, os.getpid(), renaming.pid) for _ in range(20)]
         assert alone == [[]] * 20
         # ... and a process that the second reading no longer holds is not listed
+        previous = sys.getprofile()
         sys.setprofile(_EndsBeforeTheSecondListing(victim))
         try:
             listed = _env_marked_pids_ps(mark, os.getpid())
         finally:
-            sys.setprofile(None)
+            sys.setprofile(previous)
         assert victim.poll() == -9 and victim.pid not in listed
         assert {exact.pid, nested.pid, forking.pid} <= set(listed)
         kill_env_marked(mark)
@@ -949,15 +1084,18 @@ while not select.select([0], [], [], 0.01)[0]:
         assert left() == []
         assert lookalike.poll() is None and naming.poll() is None and renaming.poll() is None
     finally:
-        for process in (exact, nested, victim, forking, lookalike, naming, renaming):
-            # The group is signalled by the kernel, not through ``pkill -g``: on macOS that
-            # found nobody in the group of the script that replaces itself in 5 of 300 runs.
-            # A group already reaped is gone; macOS refuses one that holds only zombies.
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=10)
         assert forking.stdin is not None
-        forking.stdin.close()
+        forking.stdin.close()  # what the loop forked ends with its input
+        for process in (exact, nested, victim, forking, lookalike, naming, renaming):
+            # Only a leader not yet reaped keeps its pid, and so its group's id, from being
+            # given to another process: the group of one reaped is not signalled.  The group
+            # is signalled by the kernel, not through ``pkill -g``: on macOS that found
+            # nobody in the group of the script that replaces itself in 5 of 300 runs.
+            # macOS refuses a group that holds only zombies.
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=10)
 
 
 class _OutlastsTheBudget:
@@ -989,18 +1127,103 @@ def test_sweep_goes_on_after_a_pass_that_outlasted_its_budget(tmp_path: Path) ->
 
     early = start()
     slow_pass = _OutlastsTheBudget(start)
+    previous = sys.getprofile()
     sys.setprofile(slow_pass)
     try:
         kill_env_marked(f"KISS_SUBAGENT_DIR={folder}")
-        sys.setprofile(None)
+        sys.setprofile(previous)
         assert slow_pass.late is not None
         assert [p.wait(timeout=10) for p in (early, slow_pass.late)] == [-9, -9]
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
         for process in (early, slow_pass.late):
             if process is not None:
                 process.kill()
                 process.wait(timeout=10)
+
+
+_FORKS_AND_EXITS = """import os, sys, time
+sys.stdin.buffer.read(1)
+if os.fork() == 0:
+    with open(sys.argv[1] + ".tmp", "w") as f:
+        f.write(str(os.getpid()))
+    os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+    time.sleep(600)
+"""
+"""Waits for a byte on stdin, forks a sleeper that writes its pid to ``argv[1]``, exits."""
+
+
+class _ForksAndExitsWhileRead:
+    """Profile hook: as the sweep opens *parent*'s environment, *parent* forks and exits.
+
+    The sweep listed the processes before the fork, so the child is in
+    no listing, and the parent is a zombie by the read: its environment
+    is empty.
+    """
+
+    def __init__(self, parent: subprocess.Popen, marker: Path) -> None:
+        self.parent = parent
+        self.marker = marker
+        self.child: int | None = None
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
+        if event != "c_call" or arg is not open or frame.f_code is not _env_marked_pids.__code__:
+            return
+        if frame.f_locals.get("pid") != self.parent.pid:
+            return
+        sys.setprofile(None)
+        assert self.parent.stdin is not None
+        self.parent.stdin.write(b"x")
+        self.parent.stdin.flush()
+        deadline = time.monotonic() + 30
+        while not (self.marker.exists() and waitid_exited(self.parent.pid)):
+            assert time.monotonic() < deadline, "the marked process never forked and exited"
+            time.sleep(0.01)
+        self.child = int(self.marker.read_text())
+
+
+def _live(pid: int) -> bool:
+    """Whether *pid* is listed and neither a zombie nor dead."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+
+
+@pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="reads /proc")
+def test_sweep_kills_what_a_marked_process_forked_as_it_exited(tmp_path: Path) -> None:
+    """A child forked while the sweep read the processes, its parent gone by then, dies.
+
+    The sweep found nothing (the parent a zombie, the child not yet
+    listed) and ended at that first empty pass: the child lived on with
+    the mark of a sub-agent that had ended.  A second empty pass is now
+    needed.
+    """
+    marker = tmp_path / "child.pid"
+    parent = subprocess.Popen(
+        [sys.executable, "-c", _FORKS_AND_EXITS, str(marker)], stdin=subprocess.PIPE,
+        start_new_session=True, env={**os.environ, "KISS_SUBAGENT_DIR": f"{tmp_path}/kiss-sub-a"},
+    )
+    hook = _ForksAndExitsWhileRead(parent, marker)
+    try:
+        previous = sys.getprofile()
+        sys.setprofile(hook)
+        try:
+            kill_env_marked(f"KISS_SUBAGENT_DIR={tmp_path}/kiss-sub-a")
+        finally:
+            sys.setprofile(previous)
+        assert hook.child is not None
+        deadline = time.monotonic() + 10
+        while _live(hook.child) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not _live(hook.child), "the child forked during the sweep outlived it"
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=10)
+        assert parent.stdin is not None
+        parent.stdin.close()
 
 
 @pytest.mark.parametrize("pidfd", [True, False])
@@ -1034,4 +1257,5 @@ def test_a_stop_raised_as_the_sweep_opens_a_process_leaves_no_pidfd_open(tmp_pat
     left a descriptor open in the daemon.
     """
     mark = f"KISS_SUBAGENT_DIR={tmp_path}/kiss-sub-a"
-    assert pidfds_left_by_a_stop(kill_env_marked, mark) == set()
+    setup = "from kiss.core.processes import kill_env_marked"
+    assert pidfds_left_by_a_stop(setup, f"kill_env_marked({mark!r})") == set()

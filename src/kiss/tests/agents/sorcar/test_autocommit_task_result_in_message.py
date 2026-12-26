@@ -22,72 +22,24 @@ model.
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any
+
+import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps
 from kiss.agents.sorcar.sorcar_agent import auto_commit_changes
+from kiss.core.kiss_error import KISSError
+from kiss.tests.agents.sorcar.conftest import git, make_repo
+from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve
+from kiss.tests.agents.sorcar.test_autocommit_notifications import _LLMUnavailable
 from kiss.tests.conftest import seed_worktree
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        check=True,
-    )
-    return path
 
 
 def _head_message(repo: Path) -> str:
     """Return HEAD's full commit message (subject + body)."""
-    result = subprocess.run(
-        ["git", "-C", str(repo), "log", "-1", "--format=%B", "HEAD"],
-        capture_output=True, text=True, check=True,
-    )
-    return result.stdout.rstrip()
-
-
-class _LLMUnavailable:
-    """Force the LLM call inside ``generate_commit_message_from_diff``
-    through its ``except Exception`` fallback so tests don't need a
-    real model.
-    """
-
-    def __enter__(self) -> _LLMUnavailable:
-        import kiss.core.kiss_agent as kiss_agent_mod
-
-        self._orig = kiss_agent_mod.KISSAgent
-
-        class _RaisingAgent:
-            def __init__(self, *_a: Any, **_kw: Any) -> None:
-                pass
-
-            def run(self, *_a: Any, **_kw: Any) -> str:
-                raise RuntimeError("no LLM in test")
-
-        kiss_agent_mod.KISSAgent = _RaisingAgent  # type: ignore[misc, assignment]
-        return self
-
-    def __exit__(self, *_exc: Any) -> None:
-        import kiss.core.kiss_agent as kiss_agent_mod
-
-        kiss_agent_mod.KISSAgent = self._orig  # type: ignore[misc]
+    return git(repo, "log", "-1", "--format=%B", "HEAD").rstrip()
 
 
 class TestAutoCommitChangesFallbackIncludesResult:
@@ -97,7 +49,7 @@ class TestAutoCommitChangesFallbackIncludesResult:
 
     def test_fallback_message_includes_prompt_and_result(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "work.txt").write_text("agent output\n")
 
             def raising_message_fn(
@@ -120,7 +72,7 @@ class TestAutoCommitChangesFallbackIncludesResult:
 
     def test_message_fn_receives_task_result(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "work.txt").write_text("agent output\n")
             seen: dict[str, str | None] = {}
 
@@ -156,18 +108,10 @@ class TestWorktreeAutoCommitIncludesTaskResult:
     def _make_worktree(
         self, tmp: str, branch: str,
     ) -> tuple[Path, Path]:
-        repo = _make_repo(Path(tmp) / "repo")
+        repo = make_repo(Path(tmp) / "repo")
         slug = branch.replace("/", "_")
         wt_dir = repo / ".kiss-worktrees" / slug
         assert GitWorktreeOps.create(repo, branch, wt_dir)
-        subprocess.run(
-            ["git", "-C", str(wt_dir), "config", "user.email", "t@t.com"],
-            check=True,
-        )
-        subprocess.run(
-            ["git", "-C", str(wt_dir), "config", "user.name", "T"],
-            check=True,
-        )
         return repo, wt_dir
 
     def test_task_description_and_result_in_commit_message(self) -> None:
@@ -220,45 +164,41 @@ class TestChatRunRecordsResultSummary:
     commit message.
     """
 
-    def test_run_sets_last_result_summary(self) -> None:
-        from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-        from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+    def test_run_sets_last_result_summary(self, tmp_path: Path, kiss_home: Path) -> None:
+        agent = ChatSorcarAgent("t")
+        with serve([finish_body("implemented the feature")]) as (url, requests):
+            agent.run(
+                prompt_template="do thing X", model_name=MODEL,
+                model_config={"base_url": url, "api_key": "test"},
+                work_dir=str(tmp_path), max_steps=2, max_sub_sessions=1,
+                web_tools=False, use_memory=False, verbose=False,
+                _skip_persistence=True,
+            )
+        assert requests
+        assert agent._last_result_summary == "<p>implemented the feature</p>"
 
-        orig_run = SorcarAgent.run
-
-        def _fake_run(self: SorcarAgent, *_a: Any, **_kw: Any) -> str:
-            return "success: true\nsummary: implemented the feature\n"
-
-        SorcarAgent.run = _fake_run  # type: ignore[method-assign, assignment]
-        try:
-            agent = ChatSorcarAgent("t")
-            agent.run(prompt_template="do thing X", _skip_persistence=True)
-        finally:
-            SorcarAgent.run = orig_run  # type: ignore[method-assign]
-        assert agent._last_result_summary == "implemented the feature"
-
-    def test_run_resets_result_summary_between_runs(self) -> None:
-        from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-        from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-
-        orig_run = SorcarAgent.run
-        calls: list[int] = []
-
-        def _fake_run(self: SorcarAgent, *_a: Any, **_kw: Any) -> str:
-            calls.append(1)
-            if len(calls) == 1:
-                return "success: true\nsummary: first result\n"
-            raise RuntimeError("second run fails")
-
-        SorcarAgent.run = _fake_run  # type: ignore[method-assign, assignment]
-        try:
-            agent = ChatSorcarAgent("t")
-            agent.run(prompt_template="task 1", _skip_persistence=True)
-            assert agent._last_result_summary == "first result"
-            try:
-                agent.run(prompt_template="task 2", _skip_persistence=True)
-            except RuntimeError:
-                pass
+    def test_run_resets_result_summary_between_runs(
+        self, tmp_path: Path, kiss_home: Path,
+    ) -> None:
+        agent = ChatSorcarAgent("t")
+        with serve([finish_body("first result")]) as (url, requests):
+            agent.run(
+                prompt_template="task 1", model_name=MODEL,
+                model_config={"base_url": url, "api_key": "test"},
+                work_dir=str(tmp_path), max_steps=2, max_sub_sessions=1,
+                web_tools=False, use_memory=False, verbose=False,
+                _skip_persistence=True,
+            )
+            assert requests
+            assert agent._last_result_summary == "<p>first result</p>"
+            # Exhausting the allowed sessions fails in the real parent run before any
+            # external request, rather than manufacturing an exception in a stub.
+            with pytest.raises(KISSError, match="Task failed after 0 sub-sessions"):
+                agent.run(
+                    prompt_template="task 2", model_name=MODEL,
+                    model_config={"base_url": url, "api_key": "test"},
+                    work_dir=str(tmp_path), max_steps=1, max_sub_sessions=0,
+                    web_tools=False, use_memory=False, verbose=False,
+                    _skip_persistence=True,
+                )
             assert agent._last_result_summary == "Task failed"
-        finally:
-            SorcarAgent.run = orig_run  # type: ignore[method-assign]

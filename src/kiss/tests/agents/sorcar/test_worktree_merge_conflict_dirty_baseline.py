@@ -35,7 +35,6 @@ fix in ``squash_merge_from_baseline`` must let them pass.
 from __future__ import annotations
 
 import shutil
-import subprocess
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -49,6 +48,7 @@ from kiss.agents.sorcar.git_worktree import (
     _git,
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.agents.sorcar.test_git_worktree_locking_and_paths import SaveBeforeGitWrites
 from kiss.tests.server.pause import Pause
 
@@ -106,36 +106,8 @@ def _branch_tip_content() -> str:
 
 def _make_repo(path: Path) -> Path:
     """Create a git repo with the unedited ORIGINAL file committed on main."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True,
-        check=True,
-    )
-    target = path / "papers" / "kisssorcar" / "social"
-    target.mkdir(parents=True, exist_ok=True)
-    (target / "twitter_mimic.md").write_text(ORIGINAL, encoding="utf-8")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
+    (path / DIRTY_FILE).parent.mkdir(parents=True, exist_ok=True)
+    return make_repo(path, {DIRTY_FILE: ORIGINAL})
 
 
 def _setup_worktree_with_dirty_baseline(
@@ -531,6 +503,7 @@ class TestTaskChangesAFileThatWasUntracked:
         (task.wt_dir / "z.txt").write_text("the task adds z\n")
         _finish(task)
         _git("config", "filter.late.smudge", "sh -c 'cat; echo saved since > notes.txt'", cwd=repo)
+        (repo / ".git" / "info").mkdir(exist_ok=True)  # ``make_repo`` copies no template
         (repo / ".git" / "info" / "attributes").write_text("z.txt filter=late\n")
 
         result, resolved, stash_warning, _ = SorcarAgent("merge")._do_merge(task)

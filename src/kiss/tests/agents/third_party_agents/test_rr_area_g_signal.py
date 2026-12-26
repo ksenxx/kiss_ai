@@ -102,13 +102,30 @@ sys.exit(0)
 """
 
 _PNG = bytes([137, 80, 78, 71, 13, 10, 26, 10]) + b"pasted-image"
-_SAVED = re.compile(r"files are saved at: ([^ ,]+?)(?:[ ,]|\. )")
+# Every saved file is ``attachments/attachment-<8 characters><suffix>`` in
+# the task's temp folder (sorcar_agent's _new_attachment); the temp
+# directory above it may hold spaces, commas, dots or any other character,
+# so the path ends at that tail.
+_SAVED = re.compile(
+    r"files are saved at: (.+?/attachments/attachment-\w{8}\.\w+)"
+    r"(?: \(a copy of |, |\. Pass these paths)"
+)
 
 
-def _chat_reply(request: str) -> dict[str, Any]:
+def _prompt_text(body: dict[str, Any]) -> str:
+    """Return the text of every message of a chat-completions request body."""
+    texts = []
+    for message in body["messages"]:
+        content = message.get("content") or ""
+        parts = [{"text": content}] if isinstance(content, str) else content
+        texts += [part.get("text", "") for part in parts]
+    return "\n".join(texts)
+
+
+def _chat_reply(body: dict[str, Any]) -> dict[str, Any]:
     """Send the saved attachment over Signal, then finish once the tool has answered."""
-    if '"role": "tool"' not in request:
-        match = _SAVED.search(request)
+    if all(message["role"] != "tool" for message in body["messages"]):
+        match = _SAVED.search(_prompt_text(body))
         name, args = "send_attachment", {
             "recipient": "+1AAA",
             "message": "here it is",
@@ -138,9 +155,9 @@ class _ChatHandler(RecordingHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         """Answer one chat-completions request."""
-        request = json.dumps(self._read_body())
-        self.record_request(request)
-        self._json(200, _chat_reply(request))
+        body = self._read_body()
+        self.record_request(_prompt_text(body))
+        self._json(200, _chat_reply(body))
 
 
 class TestSendPastedImage(unittest.TestCase):
@@ -172,11 +189,10 @@ class TestSendPastedImage(unittest.TestCase):
         ])
         assert attachments is not None
         prompt = self._assert_sent(attachments[0], ".png", attachments)
-        # The prompt is read in the JSON of the request, which doubles a backslash.
-        named = re.escape(json.dumps(original)[1:-1])
+        named = re.escape(original)
         self.assertRegex(
             prompt,
-            rf"saved at: \S+\.png \(a copy of {named}\), \S+\.png\. Pass these "
+            rf"saved at: .+?\.png \(a copy of {named}\), .+?\.png\. Pass these "
             r"paths .* A request about a file marked as a copy is about the original file "
             r"at the path it names, not about the copy\.",
         )

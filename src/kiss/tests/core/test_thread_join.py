@@ -46,7 +46,7 @@ def test_a_timed_join_of_a_live_thread_ends_at_its_deadline() -> None:
         thread.join()
 
 
-@pytest.mark.parametrize("timeout", [0, -5])
+@pytest.mark.parametrize("timeout", [0, -5, -1e10, -float("inf")])
 def test_a_join_with_no_time_left_only_looks(timeout: float) -> None:
     thread, release = _parked()
     try:
@@ -117,6 +117,27 @@ def test_a_timeout_the_interpreter_cannot_use_is_refused(
 
 def test_windows_runs_the_bounded_join_and_other_platforms_keep_theirs() -> None:
     assert (threading.Thread.join is bounded_join) is (sys.platform == "win32")
+
+
+def test_the_windows_install_starts_no_thread_a_new_thread_hook_can_block() -> None:
+    """Importing kiss takes the Windows side without a hook-run thread under the import lock.
+
+    The subprocess claims to be Windows so the install runs; a profile hook
+    run by every new ``threading`` thread imports kiss, which waits for the
+    importer's module lock.
+    """
+    code = (
+        "import sys, threading\n"
+        "threading.setprofile(lambda *_: __import__('kiss'))\n"
+        "sys.platform = 'win32'\n"
+        "import kiss\n"
+        "print(threading.Thread.join.__name__)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "bounded_join"
 
 
 def test_a_command_with_captured_output_ends_at_its_timeout() -> None:

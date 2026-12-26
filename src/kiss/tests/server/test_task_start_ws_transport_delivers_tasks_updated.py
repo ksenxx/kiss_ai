@@ -7,187 +7,69 @@
 Why this test exists alongside ``test_task_start_refreshes_history``
 -------------------------------------------------------------------
 
-The sibling test ``test_task_start_refreshes_history`` wraps the
-printer's ``broadcast`` method in-process and asserts a
-``tasks_updated`` event is observed.  That proves the agent CALLS
-``broadcast`` correctly, but it does NOT prove the broadcast
-actually reaches the WS / UDS transport layer that every connected
-chat client subscribes to.
+The sibling test proves the agent CALLS ``broadcast`` with
+``tasks_updated``; it does not prove the event reaches the WS / UDS
+transport every connected chat client subscribes to.
 
-This test closes that gap: it patches the printer's
-``_send_to_ws_clients`` (the SINGLE chokepoint through which every
-frame leaves the daemon for any connected client) and asserts a
-``tasks_updated`` JSON frame is queued for transmission to clients
-BEFORE the agent body finishes.  If this assertion fails, the
-History sidebar in a real browser window would NOT receive
-the refresh trigger — which is the user-visible bug.
-
-Test flow
----------
-1. Real ``AgentServer`` with its real ``WebPrinter``.
-2. Patch ``WebPrinter._send_to_ws_clients`` to capture every frame
-   it is asked to send to WS / UDS clients.
-3. Patch the underlying ``SorcarAgent.run`` (one level above
-   ``ChatSorcarAgent.run``) with a blocking fake so the test can
-   observe the in-flight state precisely.
-4. Drive ``AgentServer._handle_command({"type": "run", ...})``
-   exactly as the production chat-page submit path does.
-5. Wait until the patched parent ``run`` is entered, then assert a
-   ``tasks_updated`` frame is present in the captured set with
-   ``taskId == ""`` (the global-broadcast convention).
-6. Release the block and clean up.
+This test records every frame the real ``WebPrinter`` hands to
+``_send_to_ws_clients`` (the one chokepoint through which every frame
+leaves the daemon for any connected client) and asserts a global
+``tasks_updated`` frame is among them while the run's model call is
+still held, i.e. before the task finishes.
 """
 
 from __future__ import annotations
 
 import json
-import shutil
-import tempfile
 import threading
-import time
 import unittest
-from typing import Any, cast
+from typing import Any
 
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.server.web_server import Payload, WebPrinter
-from kiss.tests.server.conftest import (
-    init_repo,
-    redirect_persistence,
-    restore_persistence,
-    restore_sorcar_parent_run,
-)
+from kiss.tests.server.test_task_start_refreshes_history import HeldRunCase
 
 
-class _BlockingFakeAgentRun:
-    """Blocking replacement for the parent ``SorcarAgent.run``.
-
-    Lets the test pause execution while the agent is "running" so
-    captured WS frames can be inspected for evidence of the
-    task-start ``tasks_updated`` broadcast.
-    """
+class _FrameRecordingPrinter(WebPrinter):
+    """Real :class:`WebPrinter` that keeps every frame sent to clients."""
 
     def __init__(self) -> None:
-        self.entered_event = threading.Event()
-        self.release_event = threading.Event()
+        super().__init__()
+        self.frames: list[str] = []
+        self.frames_lock = threading.Lock()
 
-    def install(self) -> Any:
-        parent = cast(Any, SorcarAgent.__mro__[1])
-        original = parent.run
+    def _send_to_ws_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
+        if isinstance(data, str):  # not a replay slot
+            with self.frames_lock:
+                self.frames.append(data)
+        super()._send_to_ws_clients(data, tab_id, about)
 
-        def _run_proxy(self_agent: object, **kwargs: object) -> str:
-            self.entered_event.set()
-            self.release_event.wait(timeout=10)
-            return "success: true\nsummary: done\n"
-
-        parent.run = _run_proxy
-        return original
+    def tasks_updated(self) -> list[dict[str, Any]]:
+        """Return the ``tasks_updated`` frames sent so far, decoded."""
+        with self.frames_lock:
+            events = [json.loads(raw) for raw in self.frames]
+        return [e for e in events if e.get("type") == "tasks_updated"]
 
 
-class TestTaskStartWsTransportDeliversTasksUpdated(unittest.TestCase):
+class TestTaskStartWsTransportDeliversTasksUpdated(HeldRunCase):
     """Starting a task MUST queue a ``tasks_updated`` WS frame for delivery."""
 
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-        init_repo(self.tmpdir)
+    def test_tasks_updated_frame_sent_to_ws_clients_at_task_start(self) -> None:
+        """While the agent is RUNNING, a global ``tasks_updated`` JSON
+        frame must already have been queued for WS / UDS delivery."""
+        printer = _FrameRecordingPrinter()
+        self.start_held_run(AgentServer(printer=printer), "tab-tx", "transport-level start refresh")
 
-        self.printer = WebPrinter()
-        self.server = AgentServer(printer=self.printer)
-        self.captured_frames: list[str] = []
-        self.captured_lock = threading.Lock()
-
-        printer = self.printer
-        original_send = printer._send_to_ws_clients
-
-        def _capture(data: Payload, tab_id: str = "", about: str = "") -> None:
-            if isinstance(data, str):  # not a replay slot
-                with self.captured_lock:
-                    self.captured_frames.append(data)
-            original_send(data, tab_id, about)
-
-        printer._send_to_ws_clients = _capture  # type: ignore[method-assign]
-
-        self.blocker = _BlockingFakeAgentRun()
-        self.original_run = self.blocker.install()
-
-    def tearDown(self) -> None:
-        self.blocker.release_event.set()
-        state = agent_state.find_by_tab("tab-tx")
-        if state is not None and state.task_thread is not None:
-            state.task_thread.join(timeout=10)
-        restore_sorcar_parent_run(self.original_run)
-        agent_state.agent_states.clear()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _captured_events(self) -> list[dict[str, Any]]:
-        with self.captured_lock:
-            frames = list(self.captured_frames)
-        decoded: list[dict[str, Any]] = []
-        for raw in frames:
-            try:
-                obj = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                continue
-            if isinstance(obj, dict):
-                decoded.append(obj)
-        return decoded
-
-    def test_tasks_updated_frame_sent_to_ws_clients_at_task_start(
-        self,
-    ) -> None:
-        """While the agent is RUNNING, a ``tasks_updated`` JSON frame
-        must have already been queued for WS / UDS delivery."""
-        tab_id = "tab-tx"
-        self.server._handle_command({
-            "type": "run",
-            "prompt": "transport-level start refresh",
-            "model": "claude-opus-4-6",
-            "workDir": self.tmpdir,
-            "tabId": tab_id,
-        })
-
-        assert self.blocker.entered_event.wait(timeout=10), (
-            "patched parent SorcarAgent.run was never invoked"
-        )
-
-        deadline = time.monotonic() + 1.0
-        events: list[dict[str, Any]] = []
-        while time.monotonic() < deadline:
-            events = self._captured_events()
-            if any(e.get("type") == "tasks_updated" for e in events):
-                break
-            time.sleep(0.02)
-
-        tasks_updated = [
-            e for e in events if e.get("type") == "tasks_updated"
-        ]
+        tasks_updated = printer.tasks_updated()
         assert tasks_updated, (
-            "No ``tasks_updated`` frame was queued for WS/UDS delivery "
-            "while the task was running.  The History sidebar in real "
-            "browser windows would not refresh until the task "
-            "ENDS, which is the user-visible bug.  Captured frame types "
-            f"so far: {[e.get('type') for e in events]}"
+            "No ``tasks_updated`` frame was queued for WS/UDS delivery while "
+            "the task was running, so real browser windows would not refresh "
+            "the History sidebar until the task ENDS."
         )
-        assert any(
-            (not e.get("taskId")) for e in tasks_updated
-        ), (
-            "tasks_updated frame must be a GLOBAL broadcast "
-            "(taskId='' or absent) so every connected client refreshes. "
-            f"Got: {tasks_updated}"
+        assert any(not e.get("taskId") for e in tasks_updated), (
+            "tasks_updated frame must be a GLOBAL broadcast (taskId='' or "
+            f"absent) so every connected client refreshes. Got: {tasks_updated}"
         )
-
-        self.blocker.release_event.set()
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            state = agent_state.find_by_tab(tab_id)
-            if state is None or state.task_thread is None:
-                break
-            if not state.task_thread.is_alive():
-                break
-            time.sleep(0.05)
 
 
 if __name__ == "__main__":

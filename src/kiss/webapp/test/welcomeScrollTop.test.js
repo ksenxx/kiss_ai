@@ -18,7 +18,8 @@ const {
   makePage: makeChatPage,
   send,
   fakeGeometry,
-  readyTabId,
+  bottom,
+  startRunningTask,
 } = require('./simplify2_harness');
 
 function makePage() {
@@ -32,14 +33,7 @@ function makePage() {
 // bottom of the chat, which is the state a real finished conversation
 // leaves behind.  Returns the tab id.
 function runScrolledConversation(win, posted, geo) {
-  const tabId = readyTabId(posted);
-  win._testApi.hideWelcome();
-  send(win, {
-    type: 'status',
-    running: true,
-    tabId,
-    startTs: Date.now() - 2000,
-  });
+  const tabId = startRunningTask(win, posted);
   send(win, {type: 'tool_call', name: 'Bash', command: 'make -j'});
   send(win, {type: 'system_output', text: 'x'.repeat(200) + '\n'});
   send(win, {type: 'result', summary: 'all done', success: true});
@@ -47,7 +41,7 @@ function runScrolledConversation(win, posted, geo) {
   const O = win.document.getElementById('output');
   assert.strictEqual(
     O.scrollTop,
-    Math.max(0, geo.sh - geo.ch),
+    bottom(geo),
     'setup: the finished conversation must be parked at the chat bottom',
   );
   return tabId;
@@ -87,7 +81,7 @@ function testShowWelcomeScrollsToTop() {
       'conversation was',
   );
   assert.ok(
-    O.textContent.includes('Welcome to KISS Sorcar'),
+    O.textContent.includes('What would you like to accomplish?'),
     'the welcome greeting must be back in the chat',
   );
   win.close();

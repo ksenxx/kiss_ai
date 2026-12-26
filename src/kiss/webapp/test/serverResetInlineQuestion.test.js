@@ -11,7 +11,10 @@
 // click while the question is open neither closes nor re-stacks it,
 // closing Settings takes the question back, and with no running task
 // (or a task that has since stopped) the reset goes out at once without
-// a question and without an in-page confirmation toast.
+// a question and without an in-page confirmation toast.  That reset
+// says that nobody was asked (`confirmed: false`): a daemon that runs
+// a task of another window answers `server_reset_confirm`, and the
+// page asks then, where the button still is.
 
 'use strict';
 
@@ -38,8 +41,10 @@ function focused(win) {
   return win.document.activeElement && win.document.activeElement.id;
 }
 
+/** The resets the page posted, as objects of this realm (the page's
+ *  own are of its window's). */
 function resets(posted) {
-  return posted.filter(m => m.type === 'serverReset');
+  return posted.filter(m => m.type === 'serverReset').map(m => ({...m}));
 }
 
 function pageWithRunningTask() {
@@ -100,7 +105,11 @@ async function testOkPostsOneReset() {
   );
   clickInWindow(win, 'server-reset-confirm-ok');
   await waitFor(() => !isQuestionOpen(win), 'OK must close the question');
-  assert.strictEqual(resets(posted).length, 1, 'OK posts exactly one reset');
+  assert.deepStrictEqual(
+    resets(posted),
+    [{type: 'serverReset', confirmed: true}],
+    'OK posts exactly one reset, which says that the user agreed',
+  );
   assert.strictEqual(focused(win), 'cfg-server-reset-btn');
   win.close();
 }
@@ -129,6 +138,73 @@ async function testStoppedTaskResetsAtOnce() {
     0,
     'the page must NOT render any in-page confirmation toast',
   );
+  assert.deepStrictEqual(
+    resets(posted),
+    [{type: 'serverReset', confirmed: false}],
+    'the reset says that nobody was asked',
+  );
+  win.close();
+}
+
+// A task that another window runs is none of this page's to know: the
+// daemon answers the unasked reset with `server_reset_confirm`, and the
+// page asks then as it does for a task of its own.
+async function testDaemonAsksForATaskOfAnotherWindow() {
+  const {win, posted} = makePage();
+  clickInWindow(win, 'settings-row');
+  clickInWindow(win, 'cfg-server-reset-btn');
+  assert.strictEqual(isQuestionOpen(win), false, 'no task here: no question');
+  send(win, {type: 'server_reset_confirm'});
+  assert.strictEqual(isQuestionOpen(win), true, 'the daemon has it asked');
+  assert.strictEqual(focused(win), 'server-reset-confirm-cancel');
+  assert.strictEqual(resets(posted).length, 1, 'nothing more was posted');
+  clickInWindow(win, 'server-reset-confirm-ok');
+  assert.strictEqual(isQuestionOpen(win), false, 'OK closes the question');
+  assert.deepStrictEqual(resets(posted), [
+    {type: 'serverReset', confirmed: false},
+    {type: 'serverReset', confirmed: true},
+  ]);
+  win.close();
+}
+
+// The daemon's answer finds the button gone: Settings were closed, or
+// turned to another machine (whose settings have no "Reset Server"),
+// since the click.  No question opens where it has no button.
+async function testDaemonAnswerWithoutTheButtonAsksNothing() {
+  const {win, posted} = makePage();
+  send(win, {type: 'machines', machines: MACHINES});
+  clickInWindow(win, 'settings-row');
+  clickInWindow(win, 'cfg-server-reset-btn');
+  clickInWindow(win, 'settings-panel-close');
+  send(win, {type: 'server_reset_confirm'});
+  assert.strictEqual(isQuestionOpen(win), false, 'closed Settings ask nothing');
+  clickInWindow(win, 'settings-row');
+  assert.strictEqual(isQuestionOpen(win), false, 'nor do they once reopened');
+  clickInWindow(win, 'cfg-server-reset-btn');
+  pickMachine(win, 'gpu-box');
+  send(win, {type: 'server_reset_confirm'});
+  assert.strictEqual(isQuestionOpen(win), false, 'nor those of gpu-box');
+  assert.deepStrictEqual(resets(posted), [
+    {type: 'serverReset', confirmed: false},
+    {type: 'serverReset', confirmed: false},
+  ]);
+  win.close();
+}
+
+// A task submitted whose run the daemon has not announced yet is about
+// to run: Reset Server still asks (P261-3).
+async function testSubmittedTaskAsks() {
+  const {win, posted} = makePage();
+  win.document.getElementById('task-input').value = 'a task';
+  win.document.getElementById('send-btn').click();
+  assert.ok(posted.some(m => m.type === 'submit'), 'the task was submitted');
+  clickInWindow(win, 'cfg-server-reset-btn');
+  assert.strictEqual(
+    isQuestionOpen(win),
+    true,
+    'a submitted task not yet announced must still be asked about',
+  );
+  assert.strictEqual(resets(posted).length, 0, 'nothing reset yet');
   win.close();
 }
 
@@ -260,6 +336,9 @@ async function main() {
   testMarkup();
   await testOkPostsOneReset();
   await testStoppedTaskResetsAtOnce();
+  await testDaemonAsksForATaskOfAnotherWindow();
+  await testDaemonAnswerWithoutTheButtonAsksNothing();
+  await testSubmittedTaskAsks();
   await testDoubleClickThenOk();
   await testCancelThenOkPostsOneReset();
   await testEscapeTakesTheQuestionBack();

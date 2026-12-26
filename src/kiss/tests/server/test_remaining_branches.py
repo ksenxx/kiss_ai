@@ -11,11 +11,9 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 import tempfile
 import threading
 import time
-from pathlib import Path
 
 from kiss.agents.sorcar import persistence as th
 from kiss.server.helpers import (
@@ -23,11 +21,14 @@ from kiss.server.helpers import (
 )
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
+from kiss.tests.conftest import wait_for
+from kiss.tests.server.conftest import make_capturing_server
 
 
-def _git(tmpdir: str, *args: str) -> None:
-    """Run a git command in tmpdir, suppressing output."""
-    subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, check=True)
+def _no_vocabulary_build() -> bool:
+    """Whether no prompt vocabulary is being read from the history in the background."""
+    return all(thread.name != "prompt-vocabulary" for thread in threading.enumerate())
 
 
 def _file_suffix(
@@ -69,46 +70,18 @@ class TestHelpersBranches:
         assert result == "hello world"
 
 
-class TestAgentServerBranches:
+class TestAgentServerBranches(TempDbTestBase):
     """Cover remaining branches in server.py."""
-
-    def setup_method(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
-        kiss_dir = Path(self._tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved = (th._DB_PATH, th._KISS_DIR)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache()
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        (th._DB_PATH, th._KISS_DIR) = self._saved
-        th._invalidate_chat_context_cache()
-        import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def test_handle_command_unknown(self) -> None:
         """Unknown command type broadcasts error."""
-        server = AgentServer()
-        events: list[dict] = []
-        orig = server.printer.broadcast
-        def cap(ev: dict) -> None:
-            events.append(ev)
-            orig(ev)
-        server.printer.broadcast = cap  # type: ignore[assignment]
+        server, events = make_capturing_server()
         server._handle_command({"type": "unknownCommand123"})
         assert any("Unknown command" in str(e.get("text", "")) for e in events)
 
     def test_complete_short_query(self) -> None:
         """_complete with short query broadcasts empty suggestion."""
-        server = AgentServer()
-        events: list[dict] = []
-        orig = server.printer.broadcast
-        def cap(ev: dict) -> None:
-            events.append(ev)
-            orig(ev)
-        server.printer.broadcast = cap  # type: ignore[assignment]
+        server, events = make_capturing_server()
         server._complete_seq_latest[""] = 1
         server._complete("a", 1)
         ghost = [e for e in events if e.get("type") == "ghost"]
@@ -147,10 +120,11 @@ class TestAgentServerBranches:
             os.unlink(path)
 
     def test_file_suffix_file_not_found(self) -> None:
-        """_file_suffix returns empty for nonexistent file."""
+        """_file_suffix reads nothing from a file that is not on disk."""
         server = AgentServer()
-        result = _file_suffix(server, "test", "/nonexistent/file.py", "")
-        assert result == ""
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "absent.py")
+            assert _file_suffix(server, "test", missing, None) == ""
 
     def test_file_suffix_uses_chat_history(self) -> None:
         """_file_suffix harvests identifiers from prior chat tasks."""
@@ -221,17 +195,17 @@ class TestAgentServerBranches:
 
     def test_fast_complete_history_match(self) -> None:
         """_complete returns history match via broadcast."""
-        server = AgentServer()
-        events: list[dict] = []  # type: ignore[type-arg]
-        def cap(ev: dict) -> None:  # type: ignore[type-arg]
-            events.append(ev)
-        server.printer.broadcast = cap  # type: ignore[assignment]
+        server, events = make_capturing_server()
         th._add_task("integrate all the modules together")
         server._complete_seq_latest[""] = 1
         server._complete("integrate all the module", 1)
         ghost = [e for e in events if e.get("type") == "ghost"]
         assert len(ghost) == 1
         assert "s together" in ghost[0]["suggestion"]
+        # The completion woke the prompt vocabulary's thread, which reads
+        # this home's database: it is over before the home is removed
+        # (Windows deletes no file that is open).
+        assert wait_for(_no_vocabulary_build)
 
     def test_record_file_usage_command(self) -> None:
         """recordFileUsage command records the path."""
@@ -242,13 +216,7 @@ class TestAgentServerBranches:
 
     def test_get_input_history(self) -> None:
         """getInputHistory command returns deduplicated tasks."""
-        server = AgentServer()
-        events: list[dict] = []
-        orig = server.printer.broadcast
-        def cap(ev: dict) -> None:
-            events.append(ev)
-            orig(ev)
-        server.printer.broadcast = cap  # type: ignore[assignment]
+        server, events = make_capturing_server()
         server._handle_command({"type": "getInputHistory"})
         hist_events = [e for e in events if e.get("type") == "inputHistory"]
         assert len(hist_events) == 1
@@ -256,13 +224,7 @@ class TestAgentServerBranches:
 
     def test_get_input_history_deduplicates_across_full_history(self) -> None:
         """Deduplication should keep the newest copy even when duplicates span >100 rows."""
-        server = AgentServer()
-        events: list[dict] = []
-
-        def cap(ev: dict) -> None:
-            events.append(ev)
-
-        server.printer.broadcast = cap  # type: ignore[assignment]
+        server, events = make_capturing_server()
         th._add_task("repeated-task")
         for i in range(100):
             th._add_task(f"middle-task-{i:03d}")

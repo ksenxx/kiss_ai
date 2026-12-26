@@ -27,30 +27,40 @@ from __future__ import annotations
 
 import dataclasses
 import subprocess
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.git_worktree import GitWorktree
+from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps, _late_files
+from kiss.agents.sorcar.git_worktree import _git as _worktree_git
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import seed_worktree
+from kiss.tests.server.conftest import run_git
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.worktree_helpers import worktree_changed_files
+
+# The states :func:`_server_with_pending` registered, unregistered by identity after each test.
+_REGISTERED: list[agent_state.AgentState] = []
 
 
 @pytest.fixture(autouse=True)
 def _clean_agent_registry() -> Any:
-    """Drop any agent states a test registered, pass or fail."""
+    """Unregister the agent states the test's helper registered, pass or fail; keep the others."""
     yield
-    agent_state.agent_states.clear()
+    while _REGISTERED:
+        state = _REGISTERED.pop()
+        agent_state.unregister(state.task_id, state)
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args], cwd=repo, text=True, capture_output=True, check=check,
-    )
+    result = run_git(repo, *args)
+    if check:
+        result.check_returncode()
+    return result
 
 
 def _repo_with_worktree(root: Path) -> GitWorktree:
@@ -82,6 +92,7 @@ def _server_with_pending(wt: GitWorktree, tab_id: str) -> tuple[AgentServer, lis
     agent.work_dir = str(wt.work_dir)
     state = agent_state.AgentState(f"task-{tab_id}", agent=agent, tab_id=tab_id, server_owned=True)
     agent_state.register(state)
+    _REGISTERED.append(state)
     return server, events
 
 
@@ -144,9 +155,8 @@ def test_unreadable_history_keeps_the_worktree_and_its_modified_file(tmp_path: P
     assert presented is True
     done = [e for e in events if e["type"] == "worktree_done"]
     assert len(done) == 1 and done[0]["tabId"] == "missing-object-tab"
-    # The post-task path (the runner discards itself when nothing was
-    # presented) is told the worktree was presented too.
-    assert server._present_pending_worktree("missing-object-tab", discard_if_empty=False) is True
+    # After a task (a discard would be announced) it is presented too.
+    assert server._present_pending_worktree("missing-object-tab", announce_discard=True) is True
     assert wt.wt_dir.exists()
 
 
@@ -164,9 +174,8 @@ def test_index_only_work_is_listed_and_kept(tmp_path: Path) -> None:
     assert agent is not None
 
     assert worktree_changed_files(server, "staged-tab") == ["tracked.txt"]
-    # Post-task path (the runner discards when nothing was presented),
-    # then the session-resume path (which discards itself).
-    assert server._present_pending_worktree("staged-tab", discard_if_empty=False) is True
+    # After a task (a discard would be announced), then on a resume.
+    assert server._present_pending_worktree("staged-tab", announce_discard=True) is True
     presented = server._present_pending_worktree("staged-tab")
 
     assert presented is True
@@ -223,6 +232,198 @@ def test_commit_left_by_the_checkout_survives_a_renamed_base_branch(tmp_path: Pa
     assert agent.worktrees == [wt], "the worktree is no longer pending"
     assert presented is True
     assert worktree_changed_files(server, "left-branch-tab") == ["only-task-copy.txt"]
+
+
+def _assert_kept(server: AgentServer, wt: GitWorktree, tab_id: str) -> None:
+    """Present *tab_id*'s pending *wt*: it must be kept, branch and pending state alike."""
+    agent = agent_state.find_by_tab(tab_id).agent  # type: ignore[union-attr]
+    assert agent is not None
+    assert server._present_pending_worktree(tab_id, announce_discard=True) is True
+    assert _branch_exists(wt.repo_root, "task-work"), "the task branch was deleted"
+    assert agent.worktrees == [wt], "the worktree is no longer pending"
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_an_edit_of_a_file_git_was_told_not_to_compare_is_kept(tmp_path: Path, flag: str) -> None:
+    """A tracked file marked assume-unchanged or skip-worktree is compared by no diff: kept."""
+    wt = _repo_with_worktree(tmp_path)
+    _git(wt.wt_dir, "update-index", flag, "tracked.txt")
+    (wt.wt_dir / "tracked.txt").write_text("UNIQUE EDIT\n")
+    assert _git(wt.wt_dir, "diff", "--name-only", "main").stdout == ""
+    server, _events = _server_with_pending(wt, "marked-tab")
+
+    _assert_kept(server, wt, "marked-tab")
+
+    assert (wt.wt_dir / "tracked.txt").read_text() == "UNIQUE EDIT\n"
+
+
+def test_a_tag_named_as_a_branch_hides_no_committed_work(tmp_path: Path) -> None:
+    """A tag ``main`` (or ``task-work``) is read before the branch: the branches are compared."""
+    wt = _repo_with_worktree(tmp_path)
+    (wt.wt_dir / "tracked.txt").write_text("COMMITTED TASK WORK\n")
+    _git(wt.wt_dir, "commit", "-am", "task work")
+    _git(wt.repo_root, "tag", "main", "task-work")
+    server, _events = _server_with_pending(wt, "tag-tab")
+    assert worktree_changed_files(server, "tag-tab") == ["tracked.txt"]
+    _assert_kept(server, wt, "tag-tab")
+    # Without its checkout, a tag of the task branch's name at the base.
+    _git(wt.repo_root, "tag", "-d", "main")
+    _git(wt.repo_root, "worktree", "remove", str(wt.wt_dir))
+    _git(wt.repo_root, "tag", "task-work", "main")
+
+    _assert_kept(server, wt, "tag-tab")
+
+    assert _git(wt.repo_root, "show", "refs/heads/task-work:tracked.txt").stdout == (
+        "COMMITTED TASK WORK\n"
+    )
+
+
+def _worktree_with_submodule(tmp_path: Path, ignore: str) -> GitWorktree:
+    """A pending worktree with the checked-out submodule ``lib``, its ``ignore`` set to *ignore*."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    _git(sub, "init", "-b", "main")
+    (sub / "lib.txt").write_text("lib\n")
+    _git(sub, "add", "lib.txt")
+    _git(sub, "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "lib")
+    wt = _repo_with_worktree(tmp_path)
+    _git(wt.repo_root, "-c", "protocol.file.allow=always", "submodule", "add", str(sub), "lib")
+    _git(wt.repo_root, "config", "-f", ".gitmodules", "submodule.lib.ignore", ignore)
+    _git(wt.repo_root, "add", ".gitmodules")
+    _git(wt.repo_root, "commit", "-m", "lib")
+    _git(wt.wt_dir, "merge", "-q", "main")
+    _git(wt.wt_dir, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+    return wt
+
+
+@pytest.mark.parametrize("ignore", ["dirty", "all"])
+def test_a_submodule_edit_its_display_policy_hides_is_kept(tmp_path: Path, ignore: str) -> None:
+    """``submodule.<name>.ignore`` hides the edit from ``git diff``; the listing still sees it."""
+    wt = _worktree_with_submodule(tmp_path, ignore)
+    (wt.wt_dir / "lib" / "lib.txt").write_text("ONLY COPY\n")
+    assert _git(wt.wt_dir, "diff", "--name-only", "main").stdout == ""
+    server, _events = _server_with_pending(wt, "submodule-tab")
+
+    _assert_kept(server, wt, "submodule-tab")
+
+    assert (wt.wt_dir / "lib" / "lib.txt").read_text() == "ONLY COPY\n"
+
+
+@pytest.mark.parametrize("active", ["true", "false"])
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_an_edit_of_a_marked_file_in_a_submodule_is_kept(
+    tmp_path: Path, flag: str, active: str,
+) -> None:
+    """P191-4: the marks are looked for in the submodules on disk too, active or not."""
+    wt = _worktree_with_submodule(tmp_path, "none")
+    _git(wt.repo_root, "config", "submodule.lib.active", active)
+    _git(wt.wt_dir / "lib", "update-index", flag, "lib.txt")
+    (wt.wt_dir / "lib" / "lib.txt").write_text("ONLY COPY\n")
+    assert _git(wt.wt_dir, "status", "--porcelain", "--ignore-submodules=none").stdout == ""
+    server, _events = _server_with_pending(wt, "marked-submodule-tab")
+
+    _assert_kept(server, wt, "marked-submodule-tab")
+
+    assert (wt.wt_dir / "lib" / "lib.txt").read_text() == "ONLY COPY\n"
+
+
+def _save_in_the_moved_submodule(wt_dir: Path, frame_locals: dict[str, Any]) -> bool:
+    """Save ``lib/lib.txt`` of the moved-aside worktree as its last look begins."""
+    if frame_locals["ignore_submodules"] == "--ignore-submodules=all":
+        moved = wt_dir.with_name(f"{wt_dir.name}.removing")
+        (moved / "lib" / "lib.txt").write_text("SAVED AFTER THE CLEAN PROBE\n")
+    return False
+
+
+def _commit_in_the_moved_submodule(wt_dir: Path, frame_locals: dict[str, Any]) -> bool:
+    """Commit the save of ``lib/lib.txt`` in the moved-aside worktree as its last look begins."""
+    moved = wt_dir.with_name(f"{wt_dir.name}.removing")
+    if frame_locals["checkout"] == moved:
+        _save_in_the_moved_submodule(wt_dir, frame_locals)
+        _git(
+            moved / "lib", "--work-tree=.", "-c", "user.name=T", "-c", "user.email=t@e.invalid",
+            "commit", "-qam", "late",
+        )
+    return False
+
+
+@pytest.mark.parametrize(
+    "when", ["before the removal", "once moved aside", "committed once moved aside"],
+)
+def test_a_submodule_save_during_the_removal_is_kept(tmp_path: Path, when: str) -> None:
+    """P191-13: the removal's own looks see a submodule's late save, whatever its ignore setting."""
+    wt = _worktree_with_submodule(tmp_path, "all")
+    server, _events = _server_with_pending(wt, "late-submodule-tab")
+    saved = wt.wt_dir / "lib" / "lib.txt"
+    if when == "before the removal":
+        pause = Pause(GitWorktreeOps.remove_clean.__code__, partial(_save_in, saved))
+    elif when == "once moved aside":
+        pause = Pause(_late_files.__code__, partial(_save_in_the_moved_submodule, wt.wt_dir))
+    else:  # a commit shows in no status of the submodule's, nor of its parent's that leaves it out
+        pause = Pause(_late_files.__code__, partial(_commit_in_the_moved_submodule, wt.wt_dir))
+
+    with pause:
+        _assert_kept(server, wt, "late-submodule-tab")
+
+    assert saved.read_text() == "SAVED AFTER THE CLEAN PROBE\n"
+    if when.startswith("committed"):
+        assert _git(saved.parent, "log", "-1", "--format=%s").stdout == "late\n"
+
+
+def _save_in(path: Path, _frame_locals: dict[str, Any]) -> bool:
+    """An editor's save, landing as the discard of a worktree found clean begins."""
+    path.write_text("SAVED AFTER THE CLEAN PROBE\n")
+    return False
+
+
+def test_a_save_after_the_clean_probe_is_not_discarded(tmp_path: Path) -> None:
+    """A file saved between the listing and the discard: the worktree is listed again and kept."""
+    wt = _repo_with_worktree(tmp_path)
+    server, _events = _server_with_pending(wt, "late-save-tab")
+    saved = wt.wt_dir / "tracked.txt"
+
+    with Pause(AgentServer._discard_if_clean.__code__, partial(_save_in, saved)):
+        _assert_kept(server, wt, "late-save-tab")
+
+    assert saved.read_text() == "SAVED AFTER THE CLEAN PROBE\n"
+
+
+def _move_the_branch(repo: Path, how: str, _frame_locals: dict[str, Any]) -> bool:
+    """Another git user's step as the branch of a worktree found clean is about to go."""
+    if how == "commit":
+        tree = _git(repo, "rev-parse", "task-work^{tree}").stdout.strip()
+        late = _git(repo, "commit-tree", tree, "-p", "task-work", "-m", "late").stdout.strip()
+        _git(repo, "update-ref", "refs/heads/task-work", late)
+    elif how.startswith("checkout"):
+        # "as it goes": between the deleter's look at the checkouts and its deletion.
+        goes = tuple(_frame_locals.get("args", ())[:2]) == ("update-ref", "-d")
+        if how == "checkout" or (goes and not (repo.parent / "again").exists()):
+            _git(repo, "worktree", "add", str(repo.parent / "again"), "task-work")
+    else:  # its ref is locked by a git process of the user's
+        (repo / ".git" / "refs" / "heads" / "task-work.lock").write_text("")
+    return False
+
+
+@pytest.mark.parametrize("how", ["commit", "checkout", "checkout as it goes", "locked"])
+def test_a_branch_that_moves_as_it_is_deleted_is_kept(tmp_path: Path, how: str) -> None:
+    """P191-3: the branch is deleted only at the commit found clean, and only if nobody has it.
+
+    The force-discard that followed the clean removal deleted a commit
+    made meanwhile and a checkout made again, and on a branch it could
+    not delete still retired the worktree, announcing success.
+    """
+    wt = _repo_with_worktree(tmp_path)
+    server, events = _server_with_pending(wt, "moved-tab")
+    before = _git(wt.repo_root, "rev-parse", "task-work").stdout
+
+    code = _worktree_git if how == "checkout as it goes" else GitWorktreeOps.delete_branch
+    with Pause(code.__code__, partial(_move_the_branch, wt.repo_root, how)):
+        _assert_kept(server, wt, "moved-tab")
+    if how.startswith("checkout"):
+        _git(wt.repo_root.parent / "again", "rev-parse", "--verify", "HEAD")
+
+    assert (_git(wt.repo_root, "rev-parse", "task-work").stdout != before) is (how == "commit")
+    assert [e for e in events if e["type"] == "worktree_result"] == []
 
 
 def test_a_verified_clean_worktree_is_still_auto_discarded(tmp_path: Path) -> None:

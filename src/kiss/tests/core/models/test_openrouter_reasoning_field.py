@@ -35,14 +35,14 @@ fakes, or test doubles.
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import pytest
 
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+from kiss.tests.core.models.openai_sse_harness import serve_loopback
 
 _MODEL = "openrouter/moonshotai/kimi-k2-thinking"
 
@@ -192,11 +192,8 @@ class _OpenRouterHandler(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="module")
 def openrouter_server() -> Generator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _OpenRouterHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}/v1"
-    server.shutdown()
+    with serve_loopback(_OpenRouterHandler) as base_url:
+        yield base_url
 
 
 def _make_model(

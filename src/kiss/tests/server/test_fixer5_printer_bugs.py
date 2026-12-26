@@ -15,18 +15,39 @@ resurrect the freed state under a dead task id.
 F5-06 — completed-task cleanup never pruned ``_subscribers[task_id]``,
 so a long-lived tab running many sequential tasks accumulated one
 stale subscriber entry per completed task forever.
+
+Every interleaving below is arranged with locks the test holds and
+events the printer signals, never with sleeps.
 """
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 import unittest
+from functools import partial
 from typing import Any
 
-from kiss.server.json_printer import JsonPrinter
+from kiss.server.json_printer import JsonPrinter, _BashState
 
 from ._memory_printer import MemoryPrinter
+
+_JOIN_SECONDS = 10.0
+
+
+class _TimerProbePrinter(MemoryPrinter):
+    """Printer that signals when its bash flush timer enters ``flush_bash_output``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.timer_entered = threading.Event()
+
+    def flush_bash_output(self, task_id: Any) -> None:
+        """Signal entry from a thread other than the main one, then flush."""
+        if threading.current_thread() is not threading.main_thread():
+            self.timer_entered.set()
+        super().flush_bash_output(task_id)
 
 
 class _GatedPrinter(JsonPrinter):
@@ -34,173 +55,171 @@ class _GatedPrinter(JsonPrinter):
 
     Models a slow transport (e.g. ``WebPrinter``'s socket sends) so a
     ``cleanup_task`` can run while a broadcast is still in flight.
+    ``entered`` is set once that broadcast has started; ``expired`` is
+    set when the gate was never opened within the bound.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self.gate = threading.Event()
-        self.emitted: list[dict[str, Any]] = []
+        self.entered = threading.Event()
+        self.expired = threading.Event()
 
     def broadcast(self, event: dict[str, Any]) -> None:
         super().broadcast(event)
-        self.emitted.append(event)
         if event.get("type") == "system_output":
-            self.gate.wait(timeout=10)
+            self.entered.set()
+            if not self.gate.wait(timeout=_JOIN_SECONDS):
+                self.expired.set()
+
+
+def _buffer_late_fragment(p: JsonPrinter, task_id: str) -> tuple[_BashState, threading.Timer]:
+    """Bind *task_id*, stream two fragments, and return its state and armed flush timer.
+
+    The first fragment flushes at once and creates the state; its
+    ``last_flush`` is then pushed into the future so the second
+    fragment is buffered behind the 0.1 s timer however long the
+    thread is descheduled between the prints.  The state's
+    ``flush_lock`` is taken before the second print and is still held
+    on return: the timer's flush parks on it with the text buffered,
+    however late the caller runs.  The caller releases it.
+    """
+    p._thread_local.task_id = task_id
+    p.print("early output", type="bash_stream")
+    with p._bash_lock:
+        bs = p._bash_states[task_id]
+        bs.last_flush = time.monotonic() + 3600
+    bs.flush_lock.acquire()
+    p.print("late output", type="bash_stream")
+    with p._bash_lock:
+        timer = bs.timer
+    if timer is None:
+        bs.flush_lock.release()
+        raise AssertionError("the buffered fragment must arm a flush timer")
+    return bs, timer
+
+
+def _wait_state_popped(p: JsonPrinter, task_id: str) -> bool:
+    """Wait until ``cleanup_task`` has removed *task_id*'s bash state."""
+    deadline = time.monotonic() + _JOIN_SECONDS
+    while time.monotonic() < deadline:
+        with p._bash_lock:
+            if task_id not in p._bash_states:
+                return True
+        time.sleep(0.005)
+    return False
+
+
+def _late_outputs(p: MemoryPrinter) -> list[dict[str, Any]]:
+    return [
+        e for e in p.emitted
+        if e.get("type") == "system_output" and "late output" in e.get("text", "")
+    ]
 
 
 class TestStaleFlushAfterCleanup(unittest.TestCase):
     """F5-05a: a copied-but-unbroadcast flush dies with the task."""
 
     def test_timer_flush_after_cleanup_is_dropped(self) -> None:
-        p = MemoryPrinter()
+        p = _TimerProbePrinter()
         # Keep the subscriber alive across cleanup (long linger) so a
         # stale post-cleanup broadcast WOULD be visible in ``emitted``.
         p.subscribe_tab("task-55", "tab-X")
-        p._thread_local.task_id = "task-55"
-        # First fragment flushes immediately (last_flush == 0.0) and
-        # stamps last_flush; the second buffers and arms the 0.1s timer.
-        p.print("early output", type="bash_stream")
-        p.print("late output", type="bash_stream")
-        with p._bash_lock:
-            bs = p._bash_states["task-55"]
-        # Park the timer before its copy step: the flush copies and
-        # broadcasts under flush_lock (held here), so the fired timer
-        # blocks with the text still in the buffer.
-        bs.flush_lock.acquire()
+        # The timer's flush captures and broadcasts under flush_lock:
+        # with the lock held since before the print it parks with the
+        # text still buffered.
+        bs, timer = _buffer_late_fragment(p, "task-55")
+        # cleanup_task waits on flush_lock too, so it runs on its own
+        # thread; it clears the buffer and pops the state BEFORE that wait.
         cleaner = threading.Thread(
-            # cleanup_task itself waits on flush_lock (to let an
-            # authorized in-flight broadcast finish), so it must run on
-            # its own thread while this test thread holds the lock.  It
-            # clears the buffer BEFORE that wait, so the parked timer
-            # finds nothing to send regardless of who gets the lock
-            # first once it is released.
             target=p.cleanup_task,
             args=("task-55",),
             kwargs={"subscriber_linger_seconds": 30},
             daemon=True,
         )
         try:
-            time.sleep(0.35)
+            self.assertTrue(
+                p.timer_entered.wait(_JOIN_SECONDS), "the flush timer never fired",
+            )
             self.assertEqual(
                 bs.buffer, ["late output"],
                 "parked timer must not have touched the buffer",
             )
             cleaner.start()
-            time.sleep(0.1)
+            self.assertTrue(_wait_state_popped(p, "task-55"))
             self.assertEqual(bs.buffer, [], "cleanup_task must clear the buffer")
+            self.assertTrue(
+                cleaner.is_alive(), "cleanup_task must wait out the held flush_lock",
+            )
         finally:
             bs.flush_lock.release()
-        cleaner.join(timeout=10)
+            timer.join(_JOIN_SECONDS)
+            if cleaner.ident is not None:
+                cleaner.join(_JOIN_SECONDS)
+        self.assertFalse(timer.is_alive())
         self.assertFalse(cleaner.is_alive())
-        time.sleep(0.3)
-        late = [
-            e for e in p.emitted
-            if e.get("type") == "system_output"
-            and "late output" in e.get("text", "")
-        ]
         self.assertEqual(
-            late, [],
-            "stale bash output was broadcast after cleanup_task",
+            _late_outputs(p), [], "stale bash output was broadcast after cleanup_task",
         )
 
     def test_flush_before_cleanup_still_emits(self) -> None:
         """Regression guard: normal timer flushes are unaffected."""
         p = MemoryPrinter()
         p.subscribe_tab("task-56", "tab-Y")
-        p._thread_local.task_id = "task-56"
-        p.print("early output", type="bash_stream")
-        p.print("late output", type="bash_stream")
-        time.sleep(0.35)
-        texts = [
-            e.get("text", "") for e in p.emitted
-            if e.get("type") == "system_output"
-        ]
+        bs, timer = _buffer_late_fragment(p, "task-56")
+        bs.flush_lock.release()
+        timer.join(_JOIN_SECONDS)
+        self.assertFalse(timer.is_alive())
         self.assertTrue(
-            any("late output" in t for t in texts),
-            f"buffered bash output never flushed: {p.emitted!r}",
+            _late_outputs(p), f"buffered bash output never flushed: {p.emitted!r}",
         )
 
 
 class TestNoBashStateResurrection(unittest.TestCase):
-    """F5-05b: cleanup during a slow broadcast must stay permanent."""
+    """F5-05b: cleanup during a slow broadcast waits for it and stays permanent."""
 
-    def test_print_tail_does_not_recreate_freed_state(self) -> None:
+    def test_cleanup_waits_for_inflight_broadcast_without_resurrection(self) -> None:
+        """R5-01: cleanup_task returns only after an authorized in-flight
+        bash broadcast (holding ``flush_lock``) has finished, and the
+        print's post-broadcast tail does not re-create the freed state."""
         p = _GatedPrinter()
-        done = threading.Event()
 
         def _bash_print() -> None:
             p._thread_local.task_id = "task-77"
             p.print("streamed text", type="bash_stream")
-            done.set()
 
         worker = threading.Thread(target=_bash_print, daemon=True)
-        worker.start()
-        # Wait until the broadcast is in flight (blocked on the gate).
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not any(
-            e.get("type") == "system_output" for e in p.emitted
-        ):
-            time.sleep(0.01)
-        self.assertTrue(
-            any(e.get("type") == "system_output" for e in p.emitted),
-            "bash broadcast never started",
-        )
-        # cleanup_task waits for the in-flight broadcast (R5-01), so it
-        # runs on its own thread; the gate is released while it waits.
         cleaner = threading.Thread(
             target=p.cleanup_task,
             args=("task-77",),
             kwargs={"subscriber_linger_seconds": 0},
             daemon=True,
         )
-        cleaner.start()
-        time.sleep(0.1)
-        p.gate.set()
-        cleaner.join(timeout=10)
+        worker.start()
+        try:
+            self.assertTrue(
+                p.entered.wait(_JOIN_SECONDS), "bash broadcast never started",
+            )
+            cleaner.start()
+            self.assertTrue(_wait_state_popped(p, "task-77"))
+            self.assertTrue(
+                cleaner.is_alive(),
+                "cleanup_task must wait for the in-flight broadcast",
+            )
+        finally:
+            p.gate.set()
+            worker.join(_JOIN_SECONDS)
+            if cleaner.ident is not None:
+                cleaner.join(_JOIN_SECONDS)
+        self.assertFalse(p.expired.is_set(), "the gate expired before the release")
+        self.assertFalse(worker.is_alive())
         self.assertFalse(cleaner.is_alive())
-        self.assertTrue(done.wait(timeout=10))
         with p._bash_lock:
             self.assertNotIn(
                 "task-77", p._bash_states,
                 "print()'s post-broadcast tail resurrected the freed "
                 "bash state under a dead task id",
             )
-
-    def test_cleanup_waits_for_inflight_broadcast(self) -> None:
-        """R5-01: cleanup_task returns only after an authorized
-        in-flight bash broadcast (already past its generation check,
-        holding ``flush_lock``) has finished."""
-        p = _GatedPrinter()
-        done = threading.Event()
-
-        def _bash_print() -> None:
-            p._thread_local.task_id = "task-79"
-            p.print("streamed text", type="bash_stream")
-            done.set()
-
-        worker = threading.Thread(target=_bash_print, daemon=True)
-        worker.start()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not any(
-            e.get("type") == "system_output" for e in p.emitted
-        ):
-            time.sleep(0.01)
-        cleaner = threading.Thread(
-            target=p.cleanup_task,
-            args=("task-79",),
-            kwargs={"subscriber_linger_seconds": 0},
-            daemon=True,
-        )
-        cleaner.start()
-        time.sleep(0.2)
-        self.assertTrue(
-            cleaner.is_alive(),
-            "cleanup_task must wait for the in-flight broadcast",
-        )
-        p.gate.set()
-        cleaner.join(timeout=10)
-        self.assertFalse(cleaner.is_alive())
-        self.assertTrue(done.wait(timeout=10))
 
     def test_tool_result_after_cleanup_does_not_recreate_state(self) -> None:
         p = MemoryPrinter()
@@ -213,18 +232,29 @@ class TestNoBashStateResurrection(unittest.TestCase):
             self.assertNotIn("task-78", p._bash_states)
 
 
+def _note_timer_init(timers: list[object], frame: Any, event: str, _arg: object) -> None:
+    """Profile hook: append every ``threading.Timer`` this thread constructs to *timers*."""
+    if event == "call" and frame.f_code is threading.Timer.__init__.__code__:
+        timers.append(frame.f_locals.get("self"))
+
+
+def _expire_lingers(p: JsonPrinter) -> None:
+    """Move every recorded subscriber-linger deadline into the past."""
+    with p._lock:
+        for key in p._subscriber_expiry:
+            p._subscriber_expiry[key] = time.monotonic() - 1
+
+
 class TestSubscriberPruning(unittest.TestCase):
     """F5-06: subscriber sets are pruned after the post-task linger."""
 
     def test_subscribers_survive_linger_then_prune(self) -> None:
         p = MemoryPrinter()
         p.subscribe_tab("task-91", "tab-A")
-        p.cleanup_task("task-91", subscriber_linger_seconds=0.1)
+        p.cleanup_task("task-91", subscriber_linger_seconds=300)
         # Within the linger window post-task broadcasts still fan out.
         self.assertEqual(p._fanout_targets("task-91"), ["tab-A"])
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and p._fanout_targets("task-91"):
-            time.sleep(0.02)
+        _expire_lingers(p)
         self.assertEqual(
             p._fanout_targets("task-91"), [],
             "subscriber entry was never pruned after the linger window",
@@ -232,27 +262,27 @@ class TestSubscriberPruning(unittest.TestCase):
 
     def test_many_sequential_tasks_do_not_accumulate(self) -> None:
         p = MemoryPrinter()
-        threads_before = threading.active_count()
-        for i in range(200):
-            p.subscribe_tab(f"task-{i}", "tab-B")
-            p.cleanup_task(f"task-{i}", subscriber_linger_seconds=0.05)
-        # Pruning is opportunistic (no timer thread per task): any
-        # subscriber-map operation after the linger sweeps them out.
-        self.assertLess(
-            threading.active_count(), threads_before + 5,
-            "cleanup_task must not spawn one thread per completed task",
+        timers: list[object] = []
+        # Only this thread's calls are watched (sys.setprofile is
+        # per-thread): a Timer any other thread builds is not counted.
+        previous = sys.getprofile()
+        sys.setprofile(partial(_note_timer_init, timers))
+        try:
+            for i in range(200):
+                p.subscribe_tab(f"task-{i}", "tab-B")
+                p.cleanup_task(f"task-{i}", subscriber_linger_seconds=3600)
+        finally:
+            sys.setprofile(previous)
+        self.assertEqual(
+            timers, [], "cleanup_task must not spawn one timer per completed task",
         )
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            p._fanout_targets("task-0")  # sweeps expired entries
-            with p._lock:
-                if not p._subscribers:
-                    break
-            time.sleep(0.05)
+        # Pruning is opportunistic: any subscriber-map operation after
+        # the linger sweeps every expired entry out.
+        _expire_lingers(p)
+        p._fanout_targets("task-0")
         with p._lock:
             self.assertEqual(
-                dict(p._subscribers), {},
-                "completed-task subscriber entries leaked",
+                dict(p._subscribers), {}, "completed-task subscriber entries leaked",
             )
             self.assertEqual(dict(p._subscriber_expiry), {})
 

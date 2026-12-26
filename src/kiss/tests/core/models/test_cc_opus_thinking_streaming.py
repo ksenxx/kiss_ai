@@ -14,130 +14,9 @@ then re-sends the entire buffer as one callback after ``generate()``
 returns.  This defeats streaming for the text panel.
 """
 
-import json
-import os
-import subprocess
-from typing import Any
-
 from kiss.core.models.claude_code_model import ClaudeCodeModel
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
-
-
-class _FakeStdout:
-    def __init__(self, data: str) -> None:
-        self._lines = data.splitlines(keepends=True)
-        self._pos = 0
-
-    def __iter__(self) -> "_FakeStdout":
-        return self
-
-    def __next__(self) -> str:
-        if self._pos >= len(self._lines):
-            raise StopIteration
-        line = self._lines[self._pos]
-        self._pos += 1
-        return line
-
-    def readline(self) -> str:
-        if self._pos >= len(self._lines):
-            return ""
-        line = self._lines[self._pos]
-        self._pos += 1
-        return line
-
-    def read(self) -> str:
-        rest = "".join(self._lines[self._pos :])
-        self._pos = len(self._lines)
-        return rest
-
-    def close(self) -> None:
-        pass
-
-
-def _make_stream_events_with_text_deltas() -> list[dict[str, Any]]:
-    """Build a realistic cc/opus stream: no thinking_delta, multiple text_delta chunks."""
-    return [
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_start",
-                "content_block": {"type": "thinking", "thinking": ""},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "signature_delta", "signature": "abc123"},
-            },
-        },
-        {"type": "stream_event", "event": {"type": "content_block_stop"}},
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_start",
-                "content_block": {"type": "text", "text": ""},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "Let me "},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "analyze "},
-            },
-        },
-        {
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": "this problem."},
-            },
-        },
-        {"type": "stream_event", "event": {"type": "content_block_stop"}},
-        {
-            "type": "result",
-            "result": "Let me analyze this problem.",
-            "usage": {"input_tokens": 10, "output_tokens": 5},
-        },
-    ]
-
-
-def _build_fake_popen_class(events: list[dict[str, Any]]) -> type:
-    """Build a FakePopen class that returns the given events as stdout."""
-    stream_data = "\n".join(json.dumps(e) for e in events) + "\n"
-
-    class FakePopen:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self.returncode = 0
-            # No OS process backs this fake; pid 0 never names one, so
-            # _CLIProcess.close() on Windows gets ProcessLookupError from
-            # kill_process_group instead of taskkill-ing a stranger.
-            self.pid = 0
-            self.stdin = open(os.devnull, "wb")
-            self.stdout = _FakeStdout(stream_data)
-            self.stderr = _FakeStdout("")
-            self._terminated = False
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-        def poll(self) -> int | None:
-            return 0 if self._terminated else None
-
-        def terminate(self) -> None:
-            self._terminated = True
-
-        def kill(self) -> None:
-            self._terminated = True
-
-    return FakePopen
+from kiss.tests.conftest import cli_printing
+from kiss.tests.core.models.cc_stream_events import cc_stream_events
 
 
 class TestCCOpusTextStreamingInToolMode:
@@ -160,15 +39,13 @@ class TestCCOpusTextStreamingInToolMode:
         )
         m.initialize("test")
 
-        events = _make_stream_events_with_text_deltas()
-        fake_popen = _build_fake_popen_class(events)
-
-        original_popen = subprocess.Popen
-        subprocess.Popen = fake_popen  # type: ignore[assignment,misc]
-        try:
+        # Opus: an empty thinking block (signature only), then text chunks.
+        events = cc_stream_events(
+            ["Let me ", "analyze ", "this problem."], thinking=[], signature="abc123",
+            usage={"input_tokens": 10, "output_tokens": 5},
+        )
+        with cli_printing("claude", events):
             m.generate_and_process_with_tools({"dummy": lambda: "ok"})
-        finally:
-            subprocess.Popen = original_popen  # type: ignore[assignment,misc]
 
         assert m.token_callback is original_token_cb
         assert m.thinking_callback is original_thinking_cb

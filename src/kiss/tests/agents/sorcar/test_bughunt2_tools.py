@@ -118,42 +118,27 @@ class TestVanishedWorktreeFallback:
 class TestAriaSnapshotNameExtraction:
     """An element whose name Playwright has to escape is numbered and clickable."""
 
-    def test_end_to_end_click_element_with_quoted_name(self):
+    def test_end_to_end_click_element_with_quoted_name(self, tmp_path):
         """Full-stack check: on a real Chromium page, elements whose names
         hold double quotes, a backslash or ``": "`` (which makes Playwright
-        single-quote the whole line) must be numbered and resolvable
-        (clickable) via WebUseTool's own locator logic."""
-        from playwright.sync_api import sync_playwright
-
+        single-quote the whole line) must be numbered and clickable."""
         from kiss.agents.sorcar.web_use_tool import WebUseTool
 
+        page = tmp_path / "quoted.html"
+        page.write_text(
+            '<button onclick="this.textContent=\'done\'">Say "hi" now</button>'
+            "<button onclick=\"this.textContent='done'\">back\\slash x</button>"
+            '<a href="#" onclick="this.textContent=\'done\'">colon: "q"</a>'
+        )
         tool = WebUseTool(headless=True, user_data_dir=None)
         try:
-            with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
-                page = browser.new_page()
-                page.set_content(
-                    '<button onclick="this.textContent=\'done\'">Say "hi" now</button>'
-                    '<button onclick="this.textContent=\'done\'">back\\slash x</button>'
-                    '<a href="#" onclick="this.textContent=\'done\'">colon: "q"</a>'
-                )
-                tool._playwright = p
-                tool._browser = browser
-                tool._context = page.context
-                tool._page = page
-                tree = tool._get_ax_tree()
-                assert '- [1] button "Say \\"hi\\" now"\n' in tree, tree
-                assert '- [2] button "back\\\\slash x"\n' in tree, tree
-                assert "- [3] 'link \"colon: \\\"q\\\"\"':\n" in tree, tree
-                for element_id in (1, 2, 3):
-                    locator = tool._resolve_locator(element_id)
-                    assert locator.count() == 1
-                    locator.click()
-                assert page.locator("button, a").all_inner_texts() == ["done"] * 3
-                browser.close()
+            tree = tool.go_to_url(page.as_uri())
+            assert '- [1] button "Say \\"hi\\" now"\n' in tree, tree
+            assert '- [2] button "back\\\\slash x"\n' in tree, tree
+            assert '- [3] \'link "colon: \\"q\\""\':\n' in tree, tree
+            for element_id in (1, 2, 3):
+                tree = tool.click(element_id)
+                assert not tree.startswith("Error"), tree
+            assert tree.count('button "done"') == 2 and 'link "done"' in tree, tree
         finally:
-            tool._playwright = None
-            tool._browser = None
-            tool._context = None
-            tool._page = None
             tool.close()

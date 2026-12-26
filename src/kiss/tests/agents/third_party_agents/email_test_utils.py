@@ -11,11 +11,13 @@ import re
 import socket
 import ssl
 import threading
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from kiss.agents.third_party_agents.email.email_sea import EmailChannelBackend, _config
 from kiss.core import tls_certs
 
 
@@ -85,7 +87,11 @@ class _TlsLiteServer:
         self._handlers: list[tuple[ssl.SSLSocket, threading.Thread]] = []
         self._handlers_lock = threading.Lock()
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self._sock.close()
+            raise
 
     def close(self) -> None:
         """Stop accepting, shut down every connection and join all threads."""
@@ -129,9 +135,14 @@ class _TlsLiteServer:
                 conn.close()
                 continue
             thread = threading.Thread(target=self._handle, args=(tls,), daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                tls.close()  # no thread to serve it: refuse this peer, keep accepting
+                continue
+            # Tracked once started (``close`` joins this loop before it reads the list).
             with self._handlers_lock:
                 self._handlers.append((tls, thread))
-            thread.start()
 
     def _handle(self, tls: ssl.SSLSocket) -> None:
         """Handshake, serve the protocol, and always close the socket."""
@@ -176,6 +187,10 @@ class _ImapLiteServer(_TlsLiteServer):
         self.refuse_fetch = False
         self.uidvalidity = 1
         self._uids = itertools.count(1)
+        # Held while ``messages`` is changed or a UID is resolved to its message, so
+        # an ``expunge`` from the test thread cannot shift a FETCH or STORE in
+        # flight onto another message.
+        self._mailbox_lock = threading.Lock()
         super().__init__(ssl_context)
 
     def add_message(
@@ -189,25 +204,31 @@ class _ImapLiteServer(_TlsLiteServer):
         A *raw* of ``None`` is a message another session expunged: SEARCH
         still lists it and its FETCH returns ``NIL`` for the body, as Dovecot does.
         """
-        self.messages.append(
-            {
-                "raw": raw,
-                "id": message_id,
-                "seen": False,
-                "received": received or datetime.max,
-                "uid": next(self._uids),
-            }
-        )
+        with self._mailbox_lock:
+            self.messages.append(
+                {
+                    "raw": raw,
+                    "id": message_id,
+                    "seen": False,
+                    "received": received or datetime.max,
+                    "uid": next(self._uids),
+                }
+            )
 
     def expunge(self, uid: int) -> None:
         """Remove the message *uid*, as another client's EXPUNGE does."""
-        self.messages = [m for m in self.messages if m["uid"] != uid]
+        with self._mailbox_lock:
+            self.messages = [m for m in self.messages if m["uid"] != uid]
 
-    def _sequence(self, num: str, by_uid: bool) -> int | None:
-        """Return the 1-based sequence number *num* names; ``None`` for a UID that is gone."""
-        if not by_uid:
-            return int(num)
-        return next((i + 1 for i, m in enumerate(self.messages) if m["uid"] == int(num)), None)
+    def _message(self, num: str, by_uid: bool) -> tuple[int, dict[str, Any]] | None:
+        """Return the sequence number and message *num* names; ``None`` for one that is gone.
+
+        Call it holding ``_mailbox_lock``.
+        """
+        for seq, message in enumerate(self.messages, 1):
+            if (message["uid"] if by_uid else seq) == int(num):
+                return seq, message
+        return None
 
     def unseen(self) -> list[int]:
         """Return 1-based sequence numbers of unread messages."""
@@ -248,18 +269,23 @@ class _ImapLiteServer(_TlsLiteServer):
             elif cmd == "SEARCH" and self.refuse_search:
                 fp.write(f"{tag} NO [SERVERBUG] SEARCH Server error\r\n".encode())
             elif cmd == "SEARCH":
-                fp.write(self._search(args, by_uid))
+                with self._mailbox_lock:
+                    listing = self._search(args, by_uid)
+                fp.write(listing)
                 fp.write(f"{tag} OK SEARCH completed\r\n".encode())
             elif cmd == "FETCH" and self.refuse_fetch:
                 fp.write(f"{tag} NO [UNAVAILABLE] FETCH Server error\r\n".encode())
             elif cmd == "FETCH":
                 num, items = args.split(" ", 1)
-                seq = self._sequence(num, by_uid)
-                if seq is None:
+                with self._mailbox_lock:
+                    found = self._message(num, by_uid)
+                    if found and found[1]["raw"] is not None:
+                        found[1]["seen"] |= not read_only and ".PEEK" not in items.upper()
+                if found is None:
                     fp.write(f"{tag} OK FETCH completed\r\n".encode())
                     fp.flush()
                     continue
-                message = self.messages[seq - 1]
+                seq, message = found
                 partial = re.search(r"<0\.(\d+)>", items)
                 origin = "<0>" if partial else ""
                 arrival = f"UID {num} " if by_uid else ""
@@ -270,17 +296,17 @@ class _ImapLiteServer(_TlsLiteServer):
                     fp.write(f"* {num} FETCH ({arrival}BODY[]{origin} NIL)\r\n".encode())
                 else:
                     raw = message["raw"][: int(partial[1])] if partial else message["raw"]
-                    message["seen"] |= not read_only and ".PEEK" not in items.upper()
                     fp.write(f"* {num} FETCH ({arrival}BODY[]{origin} {{{len(raw)}}}\r\n".encode())
                     fp.write(raw)
                     fp.write(b")\r\n")
                 fp.write(f"{tag} OK FETCH completed\r\n".encode())
             elif cmd == "STORE":
                 num_str, rest = args.split(" ", 1)
-                seq = self._sequence(num_str, by_uid)
-                if seq is not None:
-                    self.stored_flags.append(rest)
-                    self.messages[seq - 1]["seen"] |= "\\Seen" in rest
+                with self._mailbox_lock:
+                    found = self._message(num_str, by_uid)
+                    if found is not None:
+                        self.stored_flags.append(rest)
+                        found[1]["seen"] |= "\\Seen" in rest
                 fp.write(f"{tag} OK STORE completed\r\n".encode())
             elif cmd == "LOGOUT":
                 fp.write(b"* BYE\r\n")
@@ -312,3 +338,27 @@ class _ImapLiteServer(_TlsLiteServer):
             hits = [self.messages[n - 1]["uid"] for n in hits]
         listing = (" " + " ".join(str(n) for n in hits)) if hits else ""
         return f"* SEARCH{listing}\r\n".encode()
+
+
+@contextmanager
+def connected_inbox(tmp_path: Path) -> Iterator[tuple[EmailChannelBackend, _ImapLiteServer]]:
+    """Yield the connected backend of ``bot@example.com`` and the IMAP stand-in of its INBOX.
+
+    The config is saved in the current ``KISS_HOME``; the server is closed on exit.
+    """
+    imap = _ImapLiteServer(_make_ssl_context(tmp_path))
+    try:
+        _config.save(
+            {
+                "imap_host": "127.0.0.1",
+                "imap_port": str(imap.port),
+                "smtp_host": "127.0.0.1",
+                "email_address": "bot@example.com",
+                "password": "app-password",
+            }
+        )
+        backend = EmailChannelBackend()
+        assert backend.connect() is True
+        yield backend, imap
+    finally:
+        imap.close()

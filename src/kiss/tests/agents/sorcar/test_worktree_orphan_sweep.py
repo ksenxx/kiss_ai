@@ -35,38 +35,28 @@ tests rather than hiding behind a stub.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
+from kiss.core.processes import run_process_group
+from kiss.tests.agents.sorcar.conftest import HERMETIC_GIT, git, make_repo
 
 
 def _git(*args: str, cwd: Path) -> str:
-    """Run git in *cwd*, asserting success, and return its stdout."""
-    proc = subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, f"git {args} failed: {proc.stderr}"
-    return proc.stdout
+    """Run git in *cwd* with the suite's bounded, hermetic runner and return its stdout.
+
+    Raises :exc:`subprocess.CalledProcessError` when git fails.
+    """
+    return git(cwd, *args)
 
 
 def _make_repo(tmp_path: Path) -> Path:
-    """Create a real git repo with one commit on ``main``."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git("init", "-b", "main", cwd=repo)
-    _git("config", "user.email", "test@example.com", cwd=repo)
-    _git("config", "user.name", "Test", cwd=repo)
-    (repo / "README.md").write_text("hello\n", encoding="utf-8")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "initial", cwd=repo)
-    return repo
+    """Create a real git repo with one commit on ``main`` (no hook or signing of the user's)."""
+    return make_repo(tmp_path / "repo", {"README.md": "hello\n"})
 
 
 def _branches(repo: Path) -> set[str]:
@@ -82,11 +72,11 @@ def _checked_out(repo: Path) -> set[str]:
 
 def _config_sections(repo: Path) -> set[str]:
     """Return branch names owning a ``branch.kiss/wt-*.*`` config section."""
-    proc = subprocess.run(
+    # Bounded like :func:`_git`; git exits 1 when no section matches, so no check.
+    proc = run_process_group(
         ["git", "-C", str(repo), "config", "--get-regexp", r"^branch\.kiss/wt-"],
-        capture_output=True,
-        text=True,
-        check=False,
+        60,
+        env={**os.environ, **HERMETIC_GIT},
     )
     names: set[str] = set()
     for line in proc.stdout.splitlines():
@@ -180,12 +170,10 @@ class TestSweepRemovesDeadState:
         assert deleted == 0, "no branch existed, so none should be reported"
         assert _config_sections(repo) == set()
 
-    def test_squash_merged_branch_is_deleted(self, tmp_path: Path) -> None:
-        """A branch whose commits landed on main via merge is reaped.
+    def test_merged_branch_is_deleted(self, tmp_path: Path) -> None:
+        """A branch whose commits landed on main via a merge commit is reaped.
 
-        ``git branch -d`` alone would refuse here after a *squash*
-        merge; the sweep asks whether any commit is unreachable from
-        every other ref, which is the question that actually matters.
+        Its tip is reachable from main, so no commit is lost with it.
         """
         repo = _make_repo(tmp_path)
         branch = "kiss/wt-1700000001-feedface"
@@ -196,6 +184,23 @@ class TestSweepRemovesDeadState:
 
         assert deleted == 1
         assert _branches(repo) == {"main"}
+
+    def test_squash_merged_branch_is_kept(self, tmp_path: Path) -> None:
+        """A squash leaves the branch tip reachable from no other ref: it is not reaped.
+
+        The sweep asks whether any commit is unreachable from every other
+        ref; after ``merge --squash`` the branch's own commit still is.
+        """
+        repo = _make_repo(tmp_path)
+        branch = "kiss/wt-1700000001-feedface"
+        _add_unmerged_branch(repo, branch)
+        _git("merge", "--squash", branch, cwd=repo)
+        _git("commit", "-m", "squash agent work", cwd=repo)
+
+        deleted = GitWorktreeOps.sweep_orphaned_state(repo)
+
+        assert deleted == 0
+        assert _branches(repo) == {"main", branch}
 
     def test_many_orphans_are_all_reaped(self, tmp_path: Path) -> None:
         """The sweep scales to a large accumulated backlog."""
@@ -537,13 +542,16 @@ class TestSweepRemovesHuskDirectories:
         log.chmod(0o444)
         locked.chmod(0o555)
         try:
+            if os.name == "posix" and os.access(locked, os.W_OK):
+                pytest.skip("this process may write a 0555 directory (root): no unlink fails")
             with caplog.at_level(logging.ERROR, logger="kiss.agents.sorcar.git_worktree"):
                 GitWorktreeOps.sweep_orphaned_state(repo)
             assert log.exists(), "test precondition: unlink must fail"
             messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
             assert any(str(husk) in m and "sudo rm -rf" in m for m in messages), messages
         finally:
-            locked.chmod(0o755)
+            if locked.exists():
+                locked.chmod(0o755)
             if log.exists():
                 log.chmod(0o644)
             shutil.rmtree(husk, ignore_errors=True)

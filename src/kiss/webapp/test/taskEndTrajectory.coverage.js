@@ -6,8 +6,9 @@
 // Coverage gate for the task-end Trajectory fold in media/main.js: runs
 // taskEndTrajectory.test.js under V8 coverage and requires every line
 // of the `trajectory-coverage` regions (foldTrajectory, foldTabTrajectory
-// and their call sites in the terminal-event, status and replay paths)
-// to have executed.
+// and their call sites in the terminal-event, status and replay paths,
+// and the choice of whether the end of a task measures the transcript
+// on screen) to have executed.
 
 'use strict';
 
@@ -18,6 +19,6 @@ gateRegions({
   mark: 'trajectory',
   label: 'trajectory fold',
   targets: [
-    {file: 'main.js', sourceUrl: 'trajectory-main.js', regions: 4},
+    {file: 'main.js', sourceUrl: 'trajectory-main.js', regions: 7},
   ],
 });

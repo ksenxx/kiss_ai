@@ -5,7 +5,7 @@
 
 // End-to-end (JSDOM) tests, driving the real chat.html + api.js +
 // terminalTab.js + main.js, for the strip under the sections of the
-// task-info panel (#meta-footer), the tiles of that panel's Apps tab,
+// task-info panel (#meta-footer), the tiles of that panel's Apps section,
 // the repository lines of the composer's "..." menu and the rows over
 // the Chats list:
 // * the strip holds the button that reloads the app (the reload
@@ -15,8 +15,9 @@
 //   contrast and auto buttons are pressed while on;
 // * the strip ends the task-info panel and the Chats list ends the
 //   Chats panel, which has no strip (Git commit and Create pull
-//   request are lines of the "..." menu); Terminal, Browser and Office
-//   are tiles of the Apps tab, an icon over its name each;
+//   request are lines of the "..." menu); Terminal, Browser, Documents,
+//   Presentations, Spreadsheets and Meetings
+//   are tiles of the Apps section, an icon over its name each;
 // * "+ New", Projects and Settings are the rows over the Chats list;
 //   "+ New" opens a new chat as the composer's New chat button does,
 //   Settings opens the settings sheet and closes it again;
@@ -26,8 +27,8 @@
 //   panel stays and the theme button, which opens nothing, leaves its
 //   drawer open; closing the Settings sheet hands the focus to the row
 //   that opened it, or to the drawer's toggle when the row went off
-//   screen with its drawer, as the Explorer's folder dialog does when
-//   it closes after the task-info drawer;
+//   screen with its drawer; the Explorer's folder picker returns focus
+//   to its row in the app after the drawer closes;
 // * the two font buttons move the size of all text 1px at a time from
 //   10px to 20px, remembered in localStorage, and the Monaco editors
 //   and the terminals take it;
@@ -184,16 +185,26 @@ async function main() {
     const {win, posted, xterm} = makeStripPage();
     const info = byId(win, 'meta-panel');
     const sheet = byId(win, 'settings-panel');
-    // The apps are tiles of the Apps tab, the first of its section and
-    // the one on show: an icon over the app's name, named for a screen
-    // reader and on hover.  These are the first three; what a press
-    // of Office and of the tiles after it does is in
+    // The Apps section shows tiles, each an icon over the app's
+    // name and named for a screen
+    // reader and on hover.  These are the first nine; what a press
+    // of Documents and of the tiles after it does is in
     // sidebarFooterStripViewButtons.test.js.
-    const tiles = stripButtons(win, 'meta-launcher').slice(0, 3);
+    const tiles = stripButtons(win, 'meta-launcher').slice(0, APP_TILES.length);
     assert.deepStrictEqual(tiles.map(buttonName), APP_TILES);
     assert.deepStrictEqual(
       tiles.map(tile => tile.querySelector('.launcher-tile-name').textContent),
-      ['Terminal', 'Browser', 'Office'],
+      [
+        'Terminal',
+        'Browser',
+        'Documents',
+        'Presentations',
+        'Spreadsheets',
+        'Meetings',
+        'Drive',
+        'Calendar',
+        'Chat',
+      ],
     );
     for (const tile of tiles) {
       assert.ok(tile.classList.contains('launcher-tile'), tile.id);
@@ -201,7 +212,9 @@ async function main() {
       assert.ok(tile.getAttribute('aria-label'), tile.id + ' has a name');
       assert.ok(tile.dataset.tooltip, tile.id + ' has a tooltip');
     }
-    assert.ok(!byId(win, 'meta-launcher-pane').hidden, 'the Apps tab shows');
+    const launcher = byId(win, 'meta-launcher-section');
+    assert.ok(launcher.contains(byId(win, 'meta-launcher')));
+    assert.ok(!launcher.hidden && !launcher.classList.contains('collapsed'));
     assert.strictEqual(win.document.getElementById('settings-btn'), null);
     // The strip ends the task-info panel.  The Chats panel has none:
     // under its list is only the bar a dragged chat is dropped on to
@@ -272,15 +285,17 @@ async function main() {
     assert.strictEqual(settings.getAttribute('aria-expanded'), 'false');
     assert.strictEqual(win.document.activeElement, byId(win, 'menu-btn'));
     // The drawer open again while the sheet shows: the row closes the
-    // sheet, and the focus, which is on the row, stays there.
+    // sheet and leaves the drawer, whose toggle gets the focus that
+    // was on the row.
     press(win, settings);
     click(win, byId(win, 'menu-btn'));
     press(win, settings);
     assert.ok(!sheet.classList.contains('open'), 'the row toggles the sheet');
-    assert.strictEqual(win.document.activeElement, settings);
+    assert.ok(!chats.classList.contains('open'), 'and leaves the drawer');
+    assert.strictEqual(win.document.activeElement, byId(win, 'menu-btn'));
   });
 
-  await test('a phone has no drawer toggle: the closed sheet focuses New chat', async () => {
+  await test('a phone has no drawer toggle: the closed sheet focuses the bubble', async () => {
     const {win} = makeStripPage({userAgent: PHONE_UA});
     assert.ok(win.document.body.classList.contains('remote-mobile'));
     // A phone shows the chats by a swipe; the toggle stands in for it
@@ -290,35 +305,29 @@ async function main() {
     press(win, byId(win, 'settings-row'));
     assert.ok(!byId(win, 'sidebar').classList.contains('open'));
     press(win, byId(win, 'settings-panel-close'));
-    assert.strictEqual(win.document.activeElement, byId(win, 'new-chat-btn'));
+    assert.strictEqual(win.document.activeElement, byId(win, 'input-drawer-btn'));
   });
 
-  await test("the Explorer's folder dialog closes after its drawer: the focus goes to the drawer's toggle, on a phone to New chat", async () => {
-    // "Add Folder to Explorer..." opens the folder dialog in the
-    // task-info drawer, for the Explorer row it was picked on, and adds
-    // a folder typed into it once the daemon has listed it.  Git commit
-    // closed the drawer meanwhile and, pressed with a pointer, left the
-    // focus on the page.  The row is out of reach then: the focus goes
-    // to the drawer's toggle or, on a phone, which shows none (the
-    // toggle stands in for its swipe here), to New chat.
-    for (const [userAgent, standIn] of [
-      [undefined, 'meta-drawer-btn'],
-      [PHONE_UA, 'new-chat-btn'],
-    ]) {
+  await test("the Explorer's folder picker returns focus to its row outside the closed drawer", async () => {
+    // The tile closes the drawer. The picker and the row that opened
+    // it are both in the content pane, on a phone as on a narrow page.
+    for (const userAgent of [undefined, PHONE_UA]) {
       const {win, posted} = makeStripPage({userAgent});
       const info = byId(win, 'meta-panel');
       click(win, byId(win, 'meta-drawer-btn'));
       openExplorer(win, posted, []);
-      runMenuItem(win, rootRows(win)[0], 'Add Folder to Explorer...');
+      assert.ok(info.hasAttribute('inert'), 'the app closed the drawer');
+      const row = rootRows(win)[0];
+      runMenuItem(win, row, 'Add Folder to Explorer...');
       const dialog = byId(win, 'folder-picker');
-      assert.ok(info.contains(dialog) && !dialog.hidden, 'open in the drawer');
+      const app = byId(win, 'explorer-app');
+      assert.ok(byId(win, 'content-pane').contains(app));
+      assert.ok(app.contains(dialog) && !dialog.hidden, 'open in Explorer');
       dialog.querySelector('.folder-picker-input').value = '/data/other';
       click(win, dialog.querySelector('.folder-picker-select'));
       const asked = ofType(posted, 'listDir').pop();
       assert.strictEqual(asked.path, '/data/other', 'the daemon lists it');
-      press(win, byId(win, 'autocommit-btn'));
-      assert.ok(info.hasAttribute('inert'), 'the drawer is out of reach');
-      assert.strictEqual(win.document.activeElement, win.document.body);
+      assert.ok(info.hasAttribute('inert'), 'the drawer stays closed');
       send(win, {
         type: 'dirListing',
         token: asked.token,
@@ -328,7 +337,7 @@ async function main() {
       });
       assert.ok(dialog.hidden, 'the dialog closed');
       assert.strictEqual(rootRows(win).length, 2, 'the folder is added');
-      assert.strictEqual(win.document.activeElement, byId(win, standIn));
+      assert.strictEqual(win.document.activeElement, row);
     }
   });
 
@@ -391,7 +400,6 @@ async function main() {
     // On a phone the new chat's textbox unfolds and takes the focus.
     const {win} = makeStripPage({userAgent: PHONE_UA});
     const fold = byId(win, 'input-drawer-btn');
-    click(win, fold);
     assert.strictEqual(fold.getAttribute('aria-expanded'), 'false');
     click(win, byId(win, 'menu-btn'));
     click(win, byId(win, 'new-chat-row'));
@@ -491,7 +499,7 @@ async function main() {
     await settle();
     assert.strictEqual(again.xterm.terminals[0].options.fontSize, 16);
     // A terminal view made without a size has xterm's 13px.
-    const view = again.win.TerminalTabView.create('plain', {send: () => {}});
+    const view = again.win.TerminalTabView.create('plain', {send: () => {}, sendLive: () => true});
     view.setVisible(true);
     await settle();
     assert.strictEqual(again.xterm.terminals[1].options.fontSize, 13);

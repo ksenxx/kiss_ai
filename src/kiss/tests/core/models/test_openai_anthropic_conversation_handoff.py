@@ -23,10 +23,7 @@ conversations to OpenAI format before every API call.
 
 import base64
 import copy
-import json
-import threading
 from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
@@ -38,6 +35,7 @@ from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.tests.conftest import requires_openai_api_key
 from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
+from kiss.tests.core.models.test_model_config_forwarding_parity import chat_reply
 
 _ANTHROPIC_STYLE_CONVERSATION: list[dict[str, Any]] = [
     {"role": "user", "content": "Use the add tool to compute 2 + 3, then report the sum."},
@@ -188,25 +186,29 @@ class TestHandoffNormalization:
 
 
 @requires_openai_api_key
+@pytest.mark.parametrize("model_name", ["gpt-4.1-mini", "gpt-5.5-xhigh"])
 class TestHandoffLive:
-    """Live reproduction of the gpt-5.5 400 'Invalid value: thinking' bug."""
+    """Live reproduction of the gpt-5.5 400 'Invalid value: thinking' bug.
 
-    def test_generate_with_tools_after_anthropic_handoff(self) -> None:
+    Run on a plain model and on the KISS-internal ``-xhigh`` alias of gpt-5.5.
+    """
+
+    def test_generate_with_tools_after_anthropic_handoff(self, model_name: str) -> None:
         """The exact failing scenario: tools call replaying an Anthropic history."""
         # This class pins the V1 (Chat Completions) handoff path, so the
         # catalog's v2 default is overridden explicitly.
-        m = model("gpt-4.1-mini", model_config={"use_responses_api": False})
+        m = model(model_name, model_config={"use_responses_api": False})
         assert isinstance(m, OpenAICompatibleModel)
         m.initialize("placeholder")
         m.conversation = [dict(msg) for msg in _ANTHROPIC_STYLE_CONVERSATION]
         function_calls, content, _ = m.generate_and_process_with_tools({"add": _add})
         assert "5" in content or function_calls
 
-    def test_generate_without_tools_after_anthropic_handoff(self) -> None:
+    def test_generate_without_tools_after_anthropic_handoff(self, model_name: str) -> None:
         """generate() must also survive thinking blocks in the history."""
         # This class pins the V1 (Chat Completions) handoff path, so the
         # catalog's v2 default is overridden explicitly.
-        m = model("gpt-4.1-mini", model_config={"use_responses_api": False})
+        m = model(model_name, model_config={"use_responses_api": False})
         assert isinstance(m, OpenAICompatibleModel)
         m.initialize("placeholder")
         m.conversation = [
@@ -224,57 +226,11 @@ class TestHandoffLive:
         assert "done" in content.lower()
 
 
-class _CapturingHandler(BaseHTTPRequestHandler):
-    """Captures the JSON body of every POST and returns a minimal response."""
-
-    captured_bodies: list[dict[str, Any]] = []
-
-    def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length).decode("utf-8")
-        try:
-            self.__class__.captured_bodies.append(json.loads(raw))
-        except json.JSONDecodeError:
-            self.__class__.captured_bodies.append({})
-        body = json.dumps(
-            {
-                "id": "chatcmpl-test",
-                "object": "chat.completion",
-                "model": "gpt-5.5",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "ok"},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 5,
-                    "completion_tokens": 2,
-                    "total_tokens": 7,
-                },
-            }
-        ).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
-
-
 @pytest.fixture
-def capture_server() -> Generator[str]:
-    _CapturingHandler.captured_bodies = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _CapturingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
+def capture_server() -> Generator[ScriptedOpenAIServer]:
+    """A local Chat Completions endpoint that records every request body."""
+    with ScriptedOpenAIServer(chat_reply) as server:
+        yield server
 
 
 def _assert_no_anthropic_blocks_on_wire(body: dict[str, Any]) -> None:
@@ -301,17 +257,20 @@ class TestXhighAliasHandoffWire:
     HTTP server captures the body — no mocks.
     """
 
-    def test_tools_request_is_normalized_and_alias_resolved(self, capture_server: str) -> None:
+    def test_tools_request_is_normalized_and_alias_resolved(
+        self, capture_server: ScriptedOpenAIServer
+    ) -> None:
         """Tools path: alias → base id, Anthropic history → OpenAI messages."""
         m = model(
             "gpt-5.5-xhigh",
-            model_config={"base_url": capture_server, "api_key": "test-key"},
+            model_config={"base_url": capture_server.base_url, "api_key": "test-key"},
         )
         assert isinstance(m, OpenAICompatibleModel)
         m.initialize("placeholder")
         m.conversation = [dict(msg) for msg in _ANTHROPIC_STYLE_CONVERSATION]
         m.generate_and_process_with_tools({"add": _add})
-        body = _CapturingHandler.captured_bodies[-1]
+        m.client.close()
+        body = capture_server.requests[-1].body
         assert body["model"] == "gpt-5.5"
         _assert_no_anthropic_blocks_on_wire(body)
         assistant = body["messages"][1]
@@ -323,11 +282,13 @@ class TestXhighAliasHandoffWire:
         assert tool_msg["content"] == "5"
         assert body["reasoning_effort"] == "xhigh"
 
-    def test_generate_request_is_normalized_with_xhigh_effort(self, capture_server: str) -> None:
+    def test_generate_request_is_normalized_with_xhigh_effort(
+        self, capture_server: ScriptedOpenAIServer
+    ) -> None:
         """No-tools path: thinking blocks dropped, xhigh effort still sent."""
         m = model(
             "gpt-5.5-xhigh",
-            model_config={"base_url": capture_server, "api_key": "test-key"},
+            model_config={"base_url": capture_server.base_url, "api_key": "test-key"},
         )
         assert isinstance(m, OpenAICompatibleModel)
         m.initialize("placeholder")
@@ -343,50 +304,14 @@ class TestXhighAliasHandoffWire:
             {"role": "user", "content": "Now reply with exactly the word: done"},
         ]
         m.generate()
-        body = _CapturingHandler.captured_bodies[-1]
+        m.client.close()
+        body = capture_server.requests[-1].body
         assert body["model"] == "gpt-5.5"
         assert body["reasoning_effort"] == "xhigh"
         _assert_no_anthropic_blocks_on_wire(body)
         assistant_msg = body["messages"][1]
         assert assistant_msg["role"] == "assistant"
         assert assistant_msg["content"] == [{"type": "text", "text": "ready"}]
-
-
-@requires_openai_api_key
-class TestXhighHandoffLive:
-    """Live replay of an Anthropic-format history through gpt-5.5-xhigh."""
-
-    def test_generate_with_tools_after_anthropic_handoff(self) -> None:
-        """The exact reported scenario, on the xhigh alias of gpt-5.5."""
-        # This class pins the V1 (Chat Completions) handoff path, so the
-        # catalog's v2 default is overridden explicitly.
-        m = model("gpt-5.5-xhigh", model_config={"use_responses_api": False})
-        assert isinstance(m, OpenAICompatibleModel)
-        m.initialize("placeholder")
-        m.conversation = [dict(msg) for msg in _ANTHROPIC_STYLE_CONVERSATION]
-        function_calls, content, _ = m.generate_and_process_with_tools({"add": _add})
-        assert "5" in content or function_calls
-
-    def test_generate_without_tools_after_anthropic_handoff(self) -> None:
-        """generate() on gpt-5.5-xhigh must survive thinking blocks too."""
-        # This class pins the V1 (Chat Completions) handoff path, so the
-        # catalog's v2 default is overridden explicitly.
-        m = model("gpt-5.5-xhigh", model_config={"use_responses_api": False})
-        assert isinstance(m, OpenAICompatibleModel)
-        m.initialize("placeholder")
-        m.conversation = [
-            {"role": "user", "content": "Reply with exactly the word: ready"},
-            {
-                "role": "assistant",
-                "content": [
-                    {"type": "thinking", "thinking": "simple echo", "signature": "s"},
-                    {"type": "text", "text": "ready"},
-                ],
-            },
-            {"role": "user", "content": "Now reply with exactly the word: done"},
-        ]
-        content, _ = m.generate()
-        assert "done" in content.lower()
 
 
 _PNG = base64.b64decode(

@@ -22,43 +22,17 @@ All tests use real git repos — no mocks.
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 _LATIN1_EXCLUDE = b"# caf\xe9 latin-1 comment\nb\xfcild/\n"
 
 
-def _make_repo(path: Path) -> Path:
-    """Create a real git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", str(path)], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True,
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
-
-
 def test_ensure_excluded_survives_non_utf8_exclude_file(tmp_path: Path) -> None:
     """ensure_excluded must not crash on legal non-UTF-8 exclude bytes."""
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     exclude = repo / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     exclude.write_bytes(_LATIN1_EXCLUDE)
@@ -79,7 +53,7 @@ def test_worktree_stays_invisible_with_non_utf8_exclude(tmp_path: Path) -> None:
     pollutes the user's git status (and triggers junk auto-stash
     cycles on every merge).
     """
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     exclude = repo / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     exclude.write_bytes(_LATIN1_EXCLUDE)
@@ -101,7 +75,7 @@ def test_worktree_stays_invisible_with_non_utf8_exclude(tmp_path: Path) -> None:
 
 def test_ensure_excluded_idempotent_on_non_utf8_file(tmp_path: Path) -> None:
     """Entry already present alongside non-UTF-8 bytes: no dup, no crash."""
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     exclude = repo / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     exclude.write_bytes(_LATIN1_EXCLUDE + b".kiss-worktrees/\n")

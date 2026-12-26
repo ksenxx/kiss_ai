@@ -11,11 +11,12 @@ Core-only tests (depending only on ``kiss.core``) moved here from
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
+
+from kiss.tests.core.models.openai_sse_harness import serve_loopback
 
 
 class _MoonshotHandler(BaseHTTPRequestHandler):
@@ -114,6 +115,11 @@ def moonshot_wire(monkeypatch: pytest.MonkeyPatch) -> Generator[str]:
     The emulator speaks Chat Completions only, and the catalog flags the
     OpenRouter K3 entries for the Responses API: a test that sends a
     request pins the transport (``use_responses_api: False``).
+
+    The handler state lives on the class, so the server's lifetime covers
+    the whole fixture: ``serve_loopback`` shuts down every open connection
+    and joins every handler on exit, and no handler of an earlier test can
+    still append to the lists this fixture resets.
     """
     import dataclasses
 
@@ -123,22 +129,16 @@ def moonshot_wire(monkeypatch: pytest.MonkeyPatch) -> Generator[str]:
     _MoonshotHandler.captured_efforts = []
     _MoonshotHandler.captured_bodies = []
     _MoonshotHandler.accepted_efforts = ("low", "high", "max")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _MoonshotHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base_url = f"http://127.0.0.1:{server.server_port}/v1"
-    providers = tuple(
-        dataclasses.replace(p, base_url=base_url) if p.name == "openrouter" else p
-        for p in model_info.OPENAI_COMPATIBLE_PROVIDERS
-    )
-    monkeypatch.setattr(model_info, "OPENAI_COMPATIBLE_PROVIDERS", providers)
-    monkeypatch.setattr(
-        config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "test-key", raising=False
-    )
-    try:
+    with serve_loopback(_MoonshotHandler) as base_url:
+        providers = tuple(
+            dataclasses.replace(p, base_url=base_url) if p.name == "openrouter" else p
+            for p in model_info.OPENAI_COMPATIBLE_PROVIDERS
+        )
+        monkeypatch.setattr(model_info, "OPENAI_COMPATIBLE_PROVIDERS", providers)
+        monkeypatch.setattr(
+            config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "test-key", raising=False
+        )
         yield base_url
-    finally:
-        server.shutdown()
 
 
 class TestRuntimeAliasResolution:

@@ -13,15 +13,14 @@ rest.  No test doubles.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.core import config as config_module
 from kiss.core.config import DEFAULT_CONFIG, Config
+from kiss.tests.agents.sorcar.conftest import AGENTS_MD
 from kiss.tests.core import local_anthropic_server as anthropic_server
 from kiss.tests.core.local_anthropic_provider import PromptCache, prompt_tokens
 
@@ -34,7 +33,6 @@ LEVERS = {
     "summary": "cache_small_model_summaries",
     "payback": "cache_capped_payback_floor",
 }
-AGENTS_MD = "Standing instruction from the user's AGENTS.md: answer in haiku."
 CACHED = {"type": "ephemeral"}
 
 
@@ -60,16 +58,6 @@ def test_one_variable_lists_the_levers_that_are_on(
         monkeypatch.setenv("KISS_CACHE_LEVERS", value)
     config = Config()
     assert {name for name, field in LEVERS.items() if getattr(config, field)} == on
-
-
-@pytest.fixture
-def agents_md() -> Iterator[Path]:
-    """The user's ``AGENTS.md`` under the test ``KISS_HOME``, present for the test only."""
-    path = config_module.agents_md_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(AGENTS_MD + "\n", encoding="utf-8")
-    yield path
-    path.unlink(missing_ok=True)
 
 
 def _task_request(

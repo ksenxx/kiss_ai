@@ -28,7 +28,7 @@ import pytest
 
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.gemini_model import GeminiModel
-from kiss.core.models.model import hand_off_conversation
+from kiss.core.models.model import hand_off_conversation, responses_items_to_chat_messages
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 
 _OPENAI = "https://api.openai.com/v1"
@@ -93,6 +93,14 @@ def test_the_boundary_lands_after_the_converted_prefix() -> None:
     assert new.conversation[landed:] == _TOOL_RESULTS
     assert new.conversation[landed - 1]["role"] == "assistant"
     assert [tc["id"] for tc in new.conversation[landed - 1]["tool_calls"]] == ["call_1", "call_2"]
+
+    # Wherever the boundary falls, between the assistant's calls too, the
+    # messages are the ones of the whole conversation.
+    whole = responses_items_to_chat_messages(old.conversation)
+    for boundary in range(len(old.conversation) + 1):
+        landed = hand_off_conversation(old, new, boundary)
+        assert new.conversation == whole
+        assert landed == len(responses_items_to_chat_messages(old.conversation[:boundary]))
 
 
 def test_a_verbatim_hand_off_keeps_the_boundary() -> None:

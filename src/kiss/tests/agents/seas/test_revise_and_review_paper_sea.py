@@ -300,8 +300,16 @@ def test_loop_status_stops_at_the_round_cap(tmp_path: Path) -> None:
 
 
 def test_loop_status_asks_for_an_override_when_a_verdict_is_unreadable(tmp_path: Path) -> None:
-    """No recommendation, a negated one and a look-alike word give CHECK lines and no decision."""
-    _review(tmp_path, "p-round1-review.txt", "Rating: 8\nConfidence: 3\n")
+    """An empty last recommendation, a negated one and a look-alike word give CHECK lines.
+
+    The verdict of an empty ``Recommendation:`` line is not read from the next line, nor
+    from an earlier Recommendation line, and the CHECK line asks for every round at once.
+    """
+    _review(
+        tmp_path,
+        "p-round1-review.txt",
+        "Recommendation: reject\nRating: 8\nConfidence: 3\nRecommendation: \naccept\n",
+    )
     _review(
         tmp_path, "p-round2-review.txt", "Recommendation: not strong accept; reject\nRating: 7\n"
     )
@@ -314,7 +322,10 @@ def test_loop_status_asks_for_an_override_when_a_verdict_is_unreadable(tmp_path:
     assert lines[2] == "round 3: no readable Recommendation line; scores: none found"
     assert lines[3] == "round 4: strong accept (rank 6/6); scores: none found"
     assert lines[4].startswith("CHECK: round 1, 2, 3 has no readable Recommendation line.")
-    assert lines[4].endswith('call loop_status again with overrides="1=<verdict>".')
+    assert lines[4].endswith(
+        "call loop_status again with all of them: "
+        'overrides="1=<verdict>, 2=<verdict>, 3=<verdict>".'
+    )
     # With the coordinator's readings the rounds count and the target is reached.
     forced = sea.loop_status(pattern, overrides="1=accept, 2 = Reject,3=weak reject")
     assert forced.splitlines()[0] == (

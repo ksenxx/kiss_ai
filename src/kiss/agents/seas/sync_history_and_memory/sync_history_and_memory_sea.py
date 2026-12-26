@@ -11,6 +11,16 @@ Typing ``/sync_history_and_memory`` in the chat (or
 machine registered with ``/machine add`` to the same state, in one run,
 while tasks keep running everywhere: a task in flight is left for the
 next run (:mod:`kiss.agents.seas.sync_history_and_memory.peer_sync`).
+The history that travels is that of the owner of each machine: what
+somebody else ran on a machine that several people use stays there, and
+a copy an earlier release made of it is taken back (``sync_db``).
+
+Only development installs sync (``install.sh --dev``;
+:func:`kiss.core.config.dev_install`), so that the history and the memory
+of a development machine never reach a customer's: on any other install
+the tool does nothing and answers :data:`NOT_A_DEV_INSTALL`, and a
+registered machine that is not a development install is skipped
+(``PeerSync.connect``).
 
 The agent is a thin worker around one deterministic tool,
 :func:`sync_history_and_memory`, the way ``/sync`` wraps ``git_sync``:
@@ -28,6 +38,15 @@ from typing import Any
 from kiss.agents.seas.base.base_sea import WorkerSea
 from kiss.agents.seas.sync_history_and_memory.peer_sync import PeerReport, PeerSync
 from kiss.agents.sorcar.machines import load_machines
+from kiss.core.brand import PRODUCT_NAME
+from kiss.core.config import dev_install
+
+NOT_A_DEV_INSTALL = (
+    f"Sync skipped: this {PRODUCT_NAME} is not a development install, and a customer install "
+    "never syncs its history and memory. Running the installer with --dev "
+    "(`./install.sh --dev`) makes a development install."
+)
+"""The tool's whole answer on a machine that is not a development install."""
 
 MAX_BUDGET_USD = 1.0
 """Spending cap: a sync is one tool call and one short report."""
@@ -51,6 +70,8 @@ and the agent memory (memories/) of this machine and of the machines registered 
    because they are still running, the pages in conflict (the same page edited at the
    same moment on both sides, kept as it was on each), and any machine that failed with
    the reason given. Do not retry a failed machine and do not work around a failure.
+   When the tool answers that the sync was skipped because this is not a development
+   install, the summary is that answer and nothing else.
 """
 """The whole base system prompt of the agent (replaces ``SYSTEM.md``)."""
 
@@ -64,6 +85,10 @@ def sync_history_and_memory(machines: str = "", dry_run: bool = False) -> str:
     for the next call.  Machines are worked on concurrently, each over one
     multiplexed ssh connection; only rows and pages a side lacks travel.
 
+    Only development installs sync: on any other install the call does
+    nothing and says so, and a registered machine that is not a
+    development install is skipped.
+
     Args:
         machines: Comma-separated registered machine names to sync with;
             empty for every registered machine.
@@ -74,6 +99,8 @@ def sync_history_and_memory(machines: str = "", dry_run: bool = False) -> str:
         pushed, memory pages pulled and pushed, tasks held back, page
         conflicts, time taken, or the reason the machine was skipped.
     """
+    if not dev_install():
+        return NOT_A_DEV_INSTALL
     registered = load_machines()
     if machines.strip():
         # Each name once: a machine named twice would be synced twice at once.
@@ -136,14 +163,20 @@ def format_reports(reports: list[PeerReport], dry_run: bool) -> str:
 
 
 def _history(stats: dict[str, Any]) -> str:
-    """One phrase for a ``sync_db`` statistics dict."""
+    """One phrase for a ``sync_db`` statistics dict.
+
+    The copies of other users' tasks that the side merged into gave up
+    are named when there are any (``sync_db._take_back``).
+    """
     if not stats:
         return "nothing (not reached)"
     if "skipped" in stats:
         return f"nothing ({stats['skipped']})"
+    taken_back = stats.get("tasks_taken_back", 0)
     return (
         f"{stats.get('tasks_inserted', 0)} task(s), {stats.get('events_inserted', 0)} event(s), "
         f"{stats.get('deletions_recorded', 0)} deletion(s), {stats.get('tasks_deleted', 0)} removed"
+        + (f", {taken_back} task(s) of other users taken back" if taken_back else "")
     )
 
 
@@ -169,7 +202,9 @@ class SyncHistoryAndMemorySea(WorkerSea):
         return (
             "Brings the task/chat history (history.db) and the agent memory (memories/) of this "
             "machine and of every registered machine (`/machine list`) to the same state in one "
-            "run, while tasks keep running (a task in flight waits for the next run); use "
+            "run, while tasks keep running (a task in flight waits for the next run); "
+            "development installs only (`./install.sh --dev`): a customer install syncs nothing, "
+            "and a registered machine that is one is skipped; use "
             "`/sync_history_and_memory` in the chat (`/sync_history_and_memory dry run` to "
             "preview, `/sync_history_and_memory <machine>` for one machine) or "
             'run_agent(agent="sync_history_and_memory", task="").'

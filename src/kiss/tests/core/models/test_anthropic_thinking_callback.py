@@ -25,6 +25,7 @@ import threading
 from collections.abc import Generator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import anthropic
 import pytest
 
 from kiss.core.models.anthropic_model import AnthropicModel
@@ -141,11 +142,10 @@ class _AnthropicHandler(BaseHTTPRequestHandler):
 @pytest.fixture(scope="module")
 def anthropic_server() -> Generator[str]:
     """Start a fake Anthropic server and yield its base URL."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    with ThreadingHTTPServer(("127.0.0.1", 0), _AnthropicHandler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
 
 
 class TestAnthropicThinkingCallback:
@@ -159,16 +159,13 @@ class TestAnthropicThinkingCallback:
         m = AnthropicModel(
             "claude-sonnet-4-20250514",
             api_key="test-key",
-            token_callback=lambda t: tokens.append(t),
-            thinking_callback=lambda s: thinking_events.append(s),
-        )
-        m.client = m.client = __import__("anthropic").Anthropic(
-            api_key="test-key", base_url=anthropic_server
+            token_callback=tokens.append,
+            thinking_callback=thinking_events.append,
         )
         m.conversation = [{"role": "user", "content": "Think about this."}]
-
-        kwargs = m._build_create_kwargs()
-        m._create_message(kwargs)
+        with anthropic.Anthropic(api_key="test-key", base_url=anthropic_server) as client:
+            m.client = client
+            m._create_message(m._build_create_kwargs())
 
         assert True in thinking_events, (
             "thinking_callback(True) was never called — "

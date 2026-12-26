@@ -11,49 +11,53 @@ server relies on is exercised end to end through the cloudflared
 pidfile adoption path (:func:`_try_adopt_existing_cloudflared`),
 which must decline a pidfile that names a dead or non-positive pid
 without probing any metrics port.  A real ``KISS_HOME`` temp dir holds
-the pidfile; ``KISS_HOME`` is restored afterwards.
+the pidfile; ``KISS_HOME`` is restored afterwards.  The pidfile names a
+loopback port this test listens on, so a metrics probe would show up as
+a connection in its backlog; the probe's own live/dead/invalid guards
+are covered in ``test_audit0902_sorcar_xb_pid_alive.py``.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
+import logging
+import socket
 from pathlib import Path
 
-from kiss.core.processes import pid_alive
+import pytest
+
 from kiss.server import web_server as ws
+from kiss.tests.agents.sorcar.test_audit0902_sorcar_xb_pid_alive import reaped_pid
 
 
-def _write_pidfile(home: Path, pid: int) -> None:
-    (home / "cloudflared.pid").write_text(
-        json.dumps({"pid": pid, "metrics_port": 1}) + "\n", encoding="utf-8",
-    )
+def _declines_without_probing(
+    home: Path, pid: int, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Assert a pidfile naming *pid* is declined as dead, with no metrics connection."""
+    with socket.create_server(("127.0.0.1", 0)) as metrics:
+        (home / "cloudflared.pid").write_text(
+            json.dumps({"pid": pid, "metrics_port": metrics.getsockname()[1]}) + "\n",
+            encoding="utf-8",
+        )
+        assert ws._cloudflared_pidfile() == home / "cloudflared.pid"
+        with caplog.at_level(logging.INFO, logger=ws.logger.name):
+            assert ws._try_adopt_existing_cloudflared() is None
+        # A connect would have completed into the backlog by now (the call is synchronous).
+        metrics.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            metrics.accept()
+    assert f"cloudflared pidfile points to dead pid {pid}; ignoring" in caplog.messages
 
 
-def test_is_pid_alive_matches_shared_helper_on_real_processes() -> None:
-    """Live child, reaped child, and the non-positive guards agree."""
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    try:
-        assert ws._is_pid_alive(proc.pid) is pid_alive(proc.pid) is True
-    finally:
-        proc.kill()
-        proc.wait()
-    assert ws._is_pid_alive(proc.pid) is pid_alive(proc.pid) is False
-    assert ws._is_pid_alive(0) is False
-    assert ws._is_pid_alive(-1) is False
-
-
-def test_adoption_declines_pidfile_of_reaped_process(kiss_home: Path) -> None:
+def test_adoption_declines_pidfile_of_reaped_process(
+    kiss_home: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
     """A stale pidfile naming a dead pid is not adopted."""
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    _write_pidfile(kiss_home, proc.pid)
-    assert ws._cloudflared_pidfile() == kiss_home / "cloudflared.pid"
-    assert ws._try_adopt_existing_cloudflared() is None
+    _declines_without_probing(kiss_home, reaped_pid(), caplog)
 
 
-def test_adoption_declines_pidfile_with_non_positive_pid(kiss_home: Path) -> None:
+def test_adoption_declines_pidfile_with_non_positive_pid(
+    kiss_home: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
     """``pid: 0`` must never be treated as a live cloudflared."""
-    _write_pidfile(kiss_home, 0)
-    assert ws._try_adopt_existing_cloudflared() is None
+    _declines_without_probing(kiss_home, 0, caplog)

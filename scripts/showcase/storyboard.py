@@ -13,12 +13,14 @@ with their captions.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 
 from playwright.sync_api import Locator
-from showcase import data_content, stage, world
+from showcase import data_build, data_content, stage, world
+from showcase.remote_browser import VIEWPORT, RemotePage
 from showcase.stage import Film
 
 # The tour: 1280x800, the size a README shows without scaling it up.
@@ -43,8 +45,9 @@ class Scene:
 
 
 def pose(film: Film) -> None:
-    """Bring the page to what the still picture shows: the welcome page, the connectors open."""
-    film.app.locator("#meta-apps .meta-section-toggle").click()
+    """Show the welcome page with the Connectors app beside it for the still picture."""
+    film.app.locator("#connectors-app-btn").click()
+    film.app.locator(".kapp-tab-view #meta-apps-pane").wait_for(state="visible")
     film.hold(500)
 
 
@@ -100,7 +103,8 @@ def story(film: Film, last: int, pause_cap: int = 300) -> None:
 
     The time a step takes in the story passes off the film, so the
     page's clocks stay believable; the step is then on show for its
-    pause, cut to ``pause_cap`` ms.
+    pause, cut to ``pause_cap`` ms.  With a ``pause_cap`` of 0 the film
+    cuts to step ``last``: nothing of the steps before it is on film.
     """
     app = film.app
     steps = app.evaluate(
@@ -111,7 +115,7 @@ def story(film: Film, last: int, pause_cap: int = 300) -> None:
         story_ms, pause_ms = steps[index]
         film.skip(story_ms)
         app.evaluate(f"index => {{ {RUN}.play(index); return window.__daemon.settled(); }}", index)
-        if pause_ms:
+        if pause_ms and pause_cap:
             film.hold(min(pause_ms, pause_cap))
 
 
@@ -143,10 +147,12 @@ def check_in(film: Film) -> None:
     its Max budget row and folded again, so the next scene finds the chat as it was.
     """
     app = film.app
-    report = "document.querySelector('.compact-live-report').textContent"
+    # The card of the chat on screen (``#output``): the chat that left the screen just
+    # before fades out beside it for a moment, in a picture that holds its card too.
+    report = "document.querySelector('#output .compact-live-report').textContent"
     # Until a report is written the card says when the first one is due.
     placeholder = app.evaluate(f"() => {report}")
-    film.click(app.locator(".compact-live-refresh"))
+    film.click(app.locator("#output .compact-live-refresh"))
     film.settle(f"{report} !== {json.dumps(placeholder)}")
     film.hold(2200)
     film.zoom(RIGHT_SIDE, 300)
@@ -170,9 +176,8 @@ def check_in(film: Film) -> None:
 def unfold(film: Film, header: Locator) -> None:
     """Press the header of a folded section of the right sidebar, which opens the section.
 
-    Under an open section the folded ones line up at the sidebar's foot, which a
-    close-up of the window's top (``RIGHT_SIDE``) leaves under the picture: the
-    camera then goes down to the foot (``RIGHT_FOOT``) for the press, and back.
+    If the close-up leaves the header below the picture, move the camera
+    down to the foot (``RIGHT_FOOT``) for the press, and back.
 
     Args:
         film: The film.
@@ -191,29 +196,25 @@ def unfold(film: Film, header: Locator) -> None:
 
 
 def show_view(film: Film, name: str) -> Locator:
-    """Bring the view ``name`` of the right sidebar on show and return it.
-
-    A view is a section of its own (``recommendations``: ``#meta-recommendations``),
-    a tab of a section (``schedule``: the tab ``#meta-schedule-tab`` of
-    Connectors · Schedule · Spend, with the pane ``#meta-schedule-pane``), or the
-    pane of a section that has no tabs (``machines``: ``#meta-machines-pane``, a
-    tab of its section only where the private features add tabs beside it).  The
-    section is opened if it is folded, and the tab picked if another one is.
+    """Show the Apps grid, Recommendations or an app's pane in its content tab.
 
     Args:
         film: The film.
-        name: The view, as its ids name it.
+        name: ``launcher``, ``recommendations`` or the pane name (``apps`` for
+            Connectors, ``scm`` for Source Control).
     """
     app = film.app
-    tab = app.locator(f"#meta-{name}-tab")
-    pane = app.locator(f"#meta-{name}-pane")
-    owner = app.locator(f".meta-section:has(#meta-{name}-pane), #meta-{name}").first
-    header = owner.locator(".meta-section-toggle")
+    section = "#meta-recommendations" if name == "recommendations" else "#meta-launcher-section"
+    header = app.locator(f"{section} .meta-section-toggle")
     if header.get_attribute("aria-expanded") == "false":
         unfold(film, header)
-    if tab.count() and tab.get_attribute("aria-selected") == "false":
-        film.click(tab)
-    return pane if pane.count() else owner
+    if name in ("launcher", "recommendations"):
+        return app.locator(f"#meta-{name}")
+    app_id = {"apps": "connectors", "scm": "source-control"}.get(name, name)
+    film.click(app.locator(f"#meta-launcher #{app_id}-app-btn"))
+    pane = app.locator(f".kapp-tab-view #meta-{name}-pane")
+    pane.wait_for(state="visible")
+    return pane
 
 
 def close_tabs(film: Film) -> None:
@@ -224,8 +225,6 @@ def close_tabs(film: Film) -> None:
         film.hold(100)
 
 
-# The Browser tab's screen as its last ``browserViewport`` command reported it.
-VIEWPORT = "window.__daemon.content.viewport"
 # True once the Browser tab's picture is as wide as the tab's screen (in device pixels).
 BROWSER_FITS = (
     "(i => !!i && i.naturalWidth === Math.round("
@@ -376,7 +375,7 @@ def code(film: Film) -> None:
     film.click(explorer_row(film, world.CHECKOUT_FILE))
     settle_painted(film, EDITOR_PAINTED)
     film.hold(1000)
-    film.click(app.locator("#meta-scm-tab"))
+    show_view(film, "scm")
     film.settle("!!document.querySelector('#scm-graph .scm-commit')")
     film.hold(600)
     film.click(app.locator("#scm-graph .scm-commit").first)
@@ -401,7 +400,7 @@ def code(film: Film) -> None:
 
 
 YESTERDAY = (world.NOW - timedelta(days=1)).date().isoformat()
-# The views of the right sidebar the tour shows: the view, what the pointer
+# The apps the tour shows: the pane, what the pointer
 # then goes to (its tooltip tells more), and the film time it rests there.
 PANELS = (
     ("schedule", "#meta-schedule-list li:nth-child(2) .sched-last", 1000),
@@ -412,18 +411,14 @@ PANELS = (
 # The close-up they are shown in: the Chats panel leaves the picture, and the
 # chat and the right sidebar fill its width.
 RIGHT_SIDE = stage.close_up(FILM, (FILM.width - FILM.side) / (FILM.window_w - FILM.sidebar_w))
-# The same close-up moved down to the window's bottom edge: the foot of the right
-# sidebar, where the folded sections line up over the pinned Recommendations card.
+# The same close-up moved down to the foot of the right sidebar.
 RIGHT_FOOT = stage.Camera(RIGHT_SIDE.x, FILM.window_h * (1 - RIGHT_SIDE.scale), RIGHT_SIDE.scale)
-# The same close-up on the window's bottom left corner, where the strip along the
-# window's bottom edge begins.
-LEFT_FOOT = stage.Camera(FILM.side, RIGHT_FOOT.y, RIGHT_SIDE.scale)
 # The strip's drop-down of machines, once it offers a registered one after the laptop.
 MACHINES = "#chat-machine-wrap:has(option:nth-child(2)) .strip-select-btn"
 
 
 def view(film: Film, name: str, detail: str, ms: int) -> None:
-    """Bring the view ``name`` of the right sidebar on show and rest the pointer on its ``detail``.
+    """Show the view ``name`` and rest the pointer on its ``detail``.
 
     Args:
         film: The film.
@@ -439,14 +434,13 @@ def view(film: Film, name: str, detail: str, ms: int) -> None:
 
 
 def machines(film: Film) -> None:
-    """Rest the pointer on the bottom strip's drop-down of machines, which stays shut.
+    """Rest the pointer on the top strip's drop-down of machines, which stays shut.
 
-    The strip begins at the window's bottom left corner, which the close-up of
-    the right sidebar leaves out of the picture: the camera goes there
-    (``LEFT_FOOT``) for the rest, and back.
+    The strip's line stands in the middle of the window's top edge: the camera
+    goes to the close-up of that middle (``MIDDLE``) for the rest, and back.
     """
     close = film.camera
-    film.zoom(LEFT_FOOT, 200)
+    film.zoom(MIDDLE, 200)
     film.point(film.app.locator(MACHINES))
     film.hold(1000)
     film.zoom(close, 200)
@@ -466,7 +460,7 @@ def connector(film: Film) -> None:
 
 
 def panels(film: Film) -> None:
-    """Jobs and Slack in one section of the right sidebar, then machines, skills, spend."""
+    """Show jobs, Slack accounts, machines, skills and spend in their apps."""
     # Without its tabs their pane goes, and the chat has the room again.
     close_tabs(film)
     film.hold(200)
@@ -479,6 +473,175 @@ def panels(film: Film) -> None:
     film.zoom(stage.home(FILM), 200)
 
 
+# The enlargement of ``RIGHT_SIDE`` on the window's middle: the column of a chat that
+# fills the window is as wide as the picture.
+MIDDLE = stage.Camera(FILM.side - FILM.window_w * (RIGHT_SIDE.scale - 1) / 2, 0, RIGHT_SIDE.scale)
+# Pixels of the chat page left under what the wheel brings to the picture's foot.
+FOOT_ROOM = 12
+# Stage pixels between an element and the pointer that rests beside it (``beside``).
+BESIDE = 10
+
+
+def rows_shown(camera: stage.Camera) -> float:
+    """Return how many pixel rows of the chat page ``camera`` shows, counted from its top."""
+    return (FILM.height - FILM.caption_h - camera.y) / camera.scale - FILM.titlebar_h
+
+
+def beside(film: Film, target: Locator) -> None:
+    """Rest the pointer right after an element of the chat page, whose text stays readable."""
+    box = target.bounding_box()
+    assert box is not None, f"not on the page: {target}"
+    x, y = box["x"] + box["width"] + BESIDE, box["y"] + box["height"] / 2
+    film.glide(x, y, stage.glide_ms(math.hypot(x - film.cursor_x, y - film.cursor_y)))
+
+
+def pick_machine(film: Film, name: str) -> None:
+    """Pick ``name`` in the top strip's drop-down of machines: the chat's tasks run there."""
+    app = film.app
+    film.click(app.locator(MACHINES))
+    film.hold(300)
+    film.click(app.locator(".search-select-item", has_text=name))
+    film.hold(400)
+
+
+def listed(names: list[str]) -> str:
+    """Return ``names`` as a phrase: "a", "a and b", "a, b and c"."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def day_line(day: int) -> str:
+    """Return the caption's second line ``day`` days into the long build: what the day brought."""
+    hour = 24 * day
+    before = data_build.built(hour - 24)
+    new = [area for area in data_build.built(hour) if area not in before]
+    verb = "is" if len(new) == 1 else "are"
+    return f"Day {day}: {listed(new)} {verb} built, {data_build.passing(hour):,} tests pass"
+
+
+def look(film: Film, hour: int) -> None:
+    """Cut to ``hour`` hours into the long build, one of ``data_build.LOOKS``."""
+    story(film, last_step(film, f"look-{hour}"), 0)
+
+
+def cut(film: Film, admin: RemotePage, day: int) -> None:
+    """Cut to ``day`` days into the long build: the task is that far, and so is what it serves."""
+    hour = 24 * day
+    look(film, hour)
+    admin.page.evaluate("areas => window.admin.show(areas)", data_build.built(hour))
+    film.sub = day_line(day)
+
+
+# Characters of the long build's prompt typed in one frame: its typing is a time lapse.
+PROMPT_KEYS = 8
+# The film's first look at the long build, at the chat alone (the later ones, one a
+# day, are at what the task serves), and the caption's line then.
+FIRST_LOOK = data_build.LOOKS[0]
+FIRST_LOOK_LINE = f"{FIRST_LOOK} hours in: sub-agents are building the shell"
+# The days the film cuts to once the admin fills the window, each with the area
+# opened then: one that the day brought.
+BUILD_DAYS = ((2, "orders"), (3, "inventory"), (4, "sales reports"))
+# The caption's line when the build is done.
+BUILT_LINE = (
+    f"{data_build.DAYS} days {data_build.HOURS} hours later: a pull request, "
+    f"{data_build.FILES} files and {data_build.TESTS:,} tests"
+)
+
+
+def build(film: Film) -> None:
+    """One prompt, sent to a cloud machine, and the days it works there, as a time lapse.
+
+    The task plans and hands the work to sub-agents; half a day in, its
+    Live card tells how far it is.  Once the shell is built it serves
+    its branch and shows the page in a Browser tab, which Maya gives the
+    window: with every day the film cuts to, the admin has more areas,
+    and she opens one of them.  At the end the task puts its page away,
+    the pane goes with its only tab, and the chat shows the result: Maya
+    gives the chat the window, and a close-up of its column (``MIDDLE``)
+    shows the result large enough to read.  The scene ends there, for
+    ``shipped`` to go on from.
+
+    The film cuts through the days (``story`` with no pause), so the
+    time between sending and the result stays far under a minute of
+    film: Task Info then tells the build's own time to the minute.
+    """
+    app = film.app
+    # Without the tabs of the apps their pane goes: the chat has the room, and
+    # the build's page will be the only tab beside it.
+    close_tabs(film)
+    film.click(app.locator("#new-chat-btn"))
+    film.hold(300)
+    pick_machine(film, world.BUILD_MACHINE)
+    film.click(app.locator("#task-input"))
+    film.type(world.ADMIN_TASK, PROMPT_KEYS)
+    film.hold(1200)
+    film.click(app.locator("#send-btn"))
+    # Away from the button, whose tooltip would stay on show.
+    film.point(app.locator("#output"), 300)
+    story(film, last_step(film, "plan"), 50)
+    film.hold(500)
+    look(film, FIRST_LOOK)
+    film.sub = FIRST_LOOK_LINE
+    film.hold(2200)
+    # The call is played, the tab opens, the result is played: as with the real tool.
+    story(film, last_step(film, "show"), 0)
+    admin = RemotePage(film, "admin", 1, world.BUILD_MACHINE)
+    cut(film, admin, 1)
+    film.hold(1200)
+    width = app.evaluate(f"() => {VIEWPORT}.width")
+    film.click(app.locator("#content-tab-bar .kiss-expand-btn"))
+    film.settle(f"{VIEWPORT}.width !== {width}")
+    film.hold(1400)
+    for day, area in BUILD_DAYS:
+        cut(film, admin, day)
+        film.hold(900)
+        admin.click(f'nav [data-area="{area}"]')
+        film.hold(1500)
+    story(film, last_step(film, "hide"), 0)
+    admin.hide()
+    story(film, last_step(film, "done"), 0)
+    film.sub = BUILT_LINE
+    film.click(app.locator("#app > .kiss-expand-btn"))
+    film.hold(400)
+    film.zoom(MIDDLE, 300)
+    film.hold(2600)
+
+
+# The chart of the chat's Timeline line, and true once the page has loaded it.
+CHART = "#output .compact-timeline-img"
+CHART_SHOWN = f"(chart => !!chart && chart.naturalWidth > 0)(document.querySelector('{CHART}'))"
+
+
+def shipped(film: Film) -> None:
+    """The finished build's chat: its time, machine and cost, and the chart of its sub-agents.
+
+    The chat fills the window, in the close-up ``build`` ended in, for Task
+    Info and for the chart of the Timeline line, which is as wide as the
+    column and taller than the window: the wheel turns it through to its foot.
+    Escape puts the chat back beside its panels, and the wheel turns it back
+    to its top, the prompt over the chart, for the next scene.
+    """
+    app = film.app
+    task_info = app.locator("#task-info > .tc-h")
+    film.click(task_info)
+    film.hold(300)
+    beside(film, app.locator("#meta-time"))
+    film.hold(1800)
+    film.click(task_info)
+    film.hold(200)
+    film.click(app.locator("#output .compact-timeline > .tc-h"))
+    film.settle(CHART_SHOWN)
+    film.hold(1000)
+    foot: float = app.locator(CHART).evaluate("chart => chart.getBoundingClientRect().bottom")
+    film.scroll(app.locator("#output"), round(foot - rows_shown(MIDDLE)) + FOOT_ROOM, 1500)
+    film.hold(1800)
+    film.zoom(stage.home(FILM), 300)
+    film.press("Escape")
+    film.hold(400)
+    pane = app.locator("#output")
+    film.scroll(pane, -round(pane.evaluate("pane => pane.scrollTop")), 500)
+    film.hold(300)
+
+
 def themes(film: Film) -> None:
     """The same work in the light theme."""
     film.click(film.app.locator("#theme-btn"))
@@ -486,13 +649,12 @@ def themes(film: Film) -> None:
 
 
 def outro(film: Film) -> None:
-    """A new chat: the welcome page in the light theme, then dark as the tour began."""
+    """A new chat on the laptop: the welcome page in light, then dark as the tour began."""
     app = film.app
     film.click(app.locator("#new-chat-btn"))
-    film.hold(800)
-    # Folded, the right sidebar is as the first frame shows it: the loop has no jump.
-    film.click(app.locator(".meta-section:has(#meta-spend-tab) .meta-section-toggle"))
     film.hold(500)
+    # A new chat is for the machine picked last: the laptop again, as in the first frame.
+    pick_machine(film, world.MACHINE)
     film.click(app.locator("#theme-btn"))
     film.hold(1200)
 
@@ -544,6 +706,16 @@ TOUR = (
         panels,
     ),
     Scene(
+        "A whole product from one prompt",
+        "Sent to a cloud machine, which works on it for days",
+        build,
+    ),
+    Scene(
+        "Days of work, all on record",
+        f"The time, the machine, the cost and a chart of all {len(data_build.AGENTS)} sub-agents",
+        shipped,
+    ),
+    Scene(
         "Light or dark",
         "The same work in the theme you like",
         themes,
@@ -556,8 +728,15 @@ TOUR = (
 )
 
 
+# The backdrop stays put in the tour.  The product lets it drift while a task runs
+# (main.css: aurora-drift), which moves about one pixel in a hundred of every frame
+# by a shade: a third of the GIF's bytes for a motion that its 256 colours do not show.
+NO_DRIFT = "#app::before { animation-play-state: paused !important; }"
+
+
 def play(film: Film, scenes: int) -> None:
-    """Play the tour's first ``scenes`` scenes on ``film``."""
+    """Play the tour's first ``scenes`` scenes on ``film``, its backdrop held (``NO_DRIFT``)."""
+    film.app.add_style_tag(content=NO_DRIFT)
     for index, scene in enumerate(TOUR[:scenes]):
         film.caption(index, scene.title, scene.sub)
         scene.play(film)

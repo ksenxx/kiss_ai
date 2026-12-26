@@ -18,10 +18,11 @@ const {
   startPipeline,
   dictate,
 } = require('./voice_page_helpers');
-const {test, report} = makeRunner();
 
-// Every page built; closed after the run so node exits on its own.
+// Every page built; the runner closes them when each test has ended,
+// pass or fail, so no armed timer keeps node alive.
 const windows = [];
+const {test, report} = makeRunner({windows});
 
 /** What a browser's autoplay policy answers a play() it refuses. */
 function refusedPlay() {
@@ -83,7 +84,6 @@ async function main() {
     );
   });
 
-  windows.forEach(win => win.close());
   report('voiceAckNoRoboticFallback');
 }
 

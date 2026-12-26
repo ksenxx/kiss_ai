@@ -18,23 +18,17 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 from urllib.parse import urlparse
 
-import httpx
-
-# The OpenAI SDK takes ``sys.modules["httpx2"]`` as ready whenever it is
-# there (``openai._httpx2``, on every client construction and request).
-# Its first import running on another thread (the Anthropic SDK's, on the
-# daemon's prewarm thread) failed an OpenAI task with "partially
-# initialized module 'httpx2'"; imported with the SDK, it is whole before
-# any client exists.
-import httpx2  # noqa: F401
+import httpx  # The SDK still accepts legacy httpx.Timeout values in model_config.
+import httpx2
 from openai import APIConnectionError, APITimeoutError, BadRequestError, OpenAI
 from openai.resources.chat.completions import Completions
 from openai.types.chat import ChatCompletionMessage
 
 if TYPE_CHECKING:  # pragma: no cover – import cycle avoided at runtime
+    from kiss.core.models.model_info import ModelInfo
     from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 
-from kiss.core import stop_signal
+from kiss.core import stop_signal, user_context
 from kiss.core.kiss_error import ContentFilterError, KISSError, OutputCapError
 from kiss.core.locked import locked
 from kiss.core.models.model import (
@@ -173,17 +167,27 @@ def _well_formed(value: Any) -> Any:
     return value
 
 
-def _call_into(outcome: dict[str, Any], create: Callable[..., Any], kwargs: dict[str, Any]) -> None:
+def _call_into(
+    outcome: dict[str, Any],
+    create: Callable[..., Any],
+    kwargs: dict[str, Any],
+    stop_event: threading.Event,
+) -> None:
     """Worker-thread body of ``_await_call``: store ``create``'s result or error in *outcome*.
 
     A result whose caller stored :data:`_ABANDONED` meanwhile is a stream
-    nobody will read: it is closed here.
+    nobody will read: it is closed here.  The worker is bound to the
+    task's Stop, so that what the SDK runs on it (a ``credential_process``
+    command asked for new credentials while the request is signed) ends
+    at that Stop rather than outliving the call given up.
 
     Args:
         outcome: Receives ``"response"`` on success, else ``"error"``.
         create: The SDK call to run.
         kwargs: Its keyword arguments.
+        stop_event: The Stop of the task that asked for the call.
     """
+    stop_signal.set_thread_stop_event(stop_event)
     try:
         try:
             response = create(**kwargs)
@@ -241,7 +245,7 @@ def _await_call(
             "'timeout' and 'stream_stall_timeout' must be finite numbers of seconds."
         )
     worker = threading.Thread(
-        target=_call_into, args=(outcome, create, kwargs), name=name, daemon=True
+        target=_call_into, args=(outcome, create, kwargs, stop_event), name=name, daemon=True
     )
     try:
         call_without_injection(worker.start)
@@ -336,11 +340,15 @@ _OPENAI_FIRST_UPLIFTED_GPT = (5, 4)
 _OPENAI_GPT_VERSION = re.compile(r"gpt-(\d+)(?:\.(\d+))?")
 
 
-def _openai_tier_bare_name(model_name: str) -> str:
+def _openai_tier_bare_name(model_name: str, info: "ModelInfo | None" = None) -> str:
     """Return the OpenAI model id whose processing-tier rates *model_name* bills.
 
     Args:
         model_name: The catalog model name.
+        info: The entry the model was built with, when the caller holds
+            it: an effort alias is then the model that entry records
+            (``model_info._entry_base_name``), whatever the registry says of
+            the name by now.
 
     Returns:
         The name without thinking alias and provider prefix:
@@ -348,35 +356,38 @@ def _openai_tier_bare_name(model_name: str) -> str:
         ``gpt-5.5``.
     """
     from kiss.core.models.model_info import (
+        _entry_base_name,
         _openai_bare_name,
         _strip_provider_prefix,
-        _strip_thinking_alias,
     )
 
-    return _openai_bare_name(model_name) or _strip_thinking_alias(
-        _strip_provider_prefix(model_name)
+    return _openai_bare_name(model_name, info) or _entry_base_name(
+        _strip_provider_prefix(model_name), info
     )
 
 
-def _openai_fast_multiplier(model_name: str) -> float:
+def _openai_fast_multiplier(model_name: str, info: "ModelInfo | None" = None) -> float:
     """Return the Fast-tier factor over Standard for *model_name*.
 
     Args:
         model_name: The catalog model name (thinking aliases and
             provider prefixes are ignored).
+        info: As for :func:`_openai_tier_bare_name`.
 
     Returns:
         The published Fast/Standard ratio from
         :data:`_OPENAI_FAST_EXCEPTIONS`, else :data:`_OPENAI_FAST_MULTIPLIER`.
     """
-    bare = _openai_tier_bare_name(model_name)
+    bare = _openai_tier_bare_name(model_name, info)
     for prefix, factor in _OPENAI_FAST_EXCEPTIONS:
         if bare.startswith(prefix):
             return factor
     return _OPENAI_FAST_MULTIPLIER
 
 
-def _openai_ultrafast_multiplier(model_name: str, now: datetime | None = None) -> float:
+def _openai_ultrafast_multiplier(
+    model_name: str, now: datetime | None = None, info: "ModelInfo | None" = None
+) -> float:
     """Return the Ultrafast-tier factor over Standard for *model_name* at *now*.
 
     Args:
@@ -384,6 +395,7 @@ def _openai_ultrafast_multiplier(model_name: str, now: datetime | None = None) -
             provider prefixes are ignored).
         now: The moment the request is billed, timezone-aware; the
             current time when omitted.
+        info: As for :func:`_openai_tier_bare_name`.
 
     Returns:
         :data:`_OPENAI_ULTRAFAST_PROMO_MULTIPLIER` for a GPT-6.2 model
@@ -391,20 +403,23 @@ def _openai_ultrafast_multiplier(model_name: str, now: datetime | None = None) -
         :data:`_OPENAI_ULTRAFAST_MULTIPLIER`.
     """
     if (
-        _openai_tier_bare_name(model_name).startswith(_OPENAI_ULTRAFAST_PROMO_PREFIX)
+        _openai_tier_bare_name(model_name, info).startswith(_OPENAI_ULTRAFAST_PROMO_PREFIX)
         and (now or datetime.now(UTC)) < _OPENAI_ULTRAFAST_PROMO_END
     ):
         return _OPENAI_ULTRAFAST_PROMO_MULTIPLIER
     return _OPENAI_ULTRAFAST_MULTIPLIER
 
 
-def _openai_endpoint_uplift(host: str, model_name: str) -> float:
+def _openai_endpoint_uplift(
+    host: str, model_name: str, info: "ModelInfo | None" = None
+) -> float:
     """Return OpenAI's endpoint factor over the global rate for *model_name* at *host*.
 
     Args:
         host: The endpoint's host name, lower case.
         model_name: The catalog model name (thinking aliases and
             provider prefixes are ignored).
+        info: As for :func:`_openai_tier_bare_name`.
 
     Returns:
         :data:`_OPENAI_ENDPOINT_UPLIFT` on the FedRAMP host for every
@@ -413,7 +428,7 @@ def _openai_endpoint_uplift(host: str, model_name: str) -> float:
     if host == _OPENAI_FEDRAMP_HOST:
         return _OPENAI_ENDPOINT_UPLIFT
     if host in _OPENAI_REGIONAL_HOSTS:
-        version = _OPENAI_GPT_VERSION.match(_openai_tier_bare_name(model_name))
+        version = _OPENAI_GPT_VERSION.match(_openai_tier_bare_name(model_name, info))
         if version and (int(version[1]), int(version[2] or 0)) >= _OPENAI_FIRST_UPLIFTED_GPT:
             return _OPENAI_ENDPOINT_UPLIFT
     return 1.0
@@ -466,7 +481,12 @@ def _model_thinking_level(model_name: str, registered: dict[str, Any] | None = N
     registered, edited or deleted since the catalog was loaded.  Models
     in neither (e.g. custom endpoints with arbitrary model names) return
     ``None`` so we never send an unsupported ``reasoning_effort`` to such
-    providers.
+    providers; a Claude effort alias in neither
+    (``openrouter/anthropic/claude-opus-5.7-high``) returns the level its
+    suffix names (``model_info.claude_alias_level``).  The entry is the caller's
+    (``model_info._callers_entry``): a guest of the machine who is kept
+    from an endpoint under the name runs the provider's model at the
+    catalog's level, not at the one the registry states for the endpoint.
 
     Args:
         model_name: The full model name as passed to
@@ -480,14 +500,22 @@ def _model_thinking_level(model_name: str, registered: dict[str, Any] | None = N
         ``MODEL_INFO`` or ``MY_MODELS.json`` entry sets one, otherwise
         ``None``.
     """
-    from kiss.core.models.model_info import MODEL_INFO, _read_my_models
+    from kiss.core.models.model_info import (
+        _callers_entry,
+        _read_my_models,
+        _usable_entry,
+        claude_alias_level,
+    )
 
-    info = MODEL_INFO.get(model_name)
+    info = _callers_entry(model_name, registered)
     if info is not None and info.registry_entry is None:
         return info.thinking
     if registered is None:
         registered = _read_my_models()
-    thinking = (registered.get(model_name) or {}).get("thinking")
+    entry = _usable_entry(registered, model_name)
+    if entry is None:
+        return claude_alias_level(model_name) or None
+    thinking = entry.get("thinking")
     return thinking if isinstance(thinking, str) else None
 
 
@@ -509,6 +537,25 @@ DEEPSEEK_REASONING_MODELS = {
     "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
     "deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
 }
+
+
+def effort_verdict_model(api_model: str, model_config: Mapping[str, Any]) -> str:
+    """Return the model a Chat request of *api_model* under *model_config* names on the wire.
+
+    The ``model`` of the configuration's ``extra_body``, which the SDK
+    merges into the request last, when it names one, else *api_model*:
+    what the ``tools`` + ``reasoning_effort`` verdict of the request is
+    a verdict on (:data:`_ADAPTIVE_TOOL_EFFORT_VERDICTS`).
+
+    Args:
+        api_model: The adapter's model id.
+        model_config: The adapter's configuration, or the built request:
+            either holds the ``extra_body``.
+    """
+    extra_body = model_config.get("extra_body")
+    model = extra_body.get("model") if isinstance(extra_body, Mapping) else None
+    return model if isinstance(model, str) else api_model
+
 
 _ADAPTIVE_TOOL_EFFORT_VERDICTS: dict[tuple[str, str], bool] = {}
 # Reentrant for ``locked``: both takers run on task threads, where a
@@ -543,7 +590,7 @@ def _rejects_effort_value(error: BadRequestError) -> bool:
     from the pair's later requests.
 
     Args:
-        error: The rejection whose message mentions ``reasoning_effort``.
+        error: The rejection of the request carrying ``reasoning_effort``.
 
     Returns:
         True for a value rejection.
@@ -644,6 +691,45 @@ def _first_alternative(choices: list[Any] | None) -> Any:
         if not getattr(choice, "index", None):
             return choice
     return None
+
+
+def _delta_carries_output(delta: Any) -> bool:
+    """Return whether a streamed choice's *delta* moves its alternative on.
+
+    Text, a refusal, a tool-call fragment with an id, a name or argument
+    text, or reasoning (its text, or a ``reasoning_details`` entry with
+    text, a summary or encrypted data) do; an empty or role-only delta,
+    or one of empty fragments, is a heartbeat, which must not keep a
+    stream that has stopped producing alive past ``stream_stall_timeout``.
+
+    Args:
+        delta: The ``delta`` of a streamed choice, or ``None``.
+    """
+    if any(
+        getattr(delta, field, None)
+        for field in ("content", "refusal", "reasoning_content", "reasoning")
+    ):
+        return True
+    for call in getattr(delta, "tool_calls", None) or ():
+        function = _fragment_field(call, "function")
+        if (
+            _fragment_field(call, "id")
+            or _fragment_field(function, "name")
+            or _fragment_field(function, "arguments")
+        ):
+            return True
+    return any(
+        _fragment_field(entry, field)
+        for entry in getattr(delta, "reasoning_details", None) or ()
+        for field in ("text", "summary", "data", "signature")
+    )
+
+
+def _fragment_field(fragment: Any, name: str) -> Any:
+    """Return the field *name* of a streamed *fragment*, a dict or an SDK object (else ``None``)."""
+    if isinstance(fragment, dict):
+        return fragment.get(name)
+    return getattr(fragment, name, None)
 
 
 def _delta_reasoning_text(delta: Any) -> str | None:
@@ -1223,10 +1309,10 @@ class OpenAICompatibleBase(Model):
             Whatever *consume* returns.
         """
         kwargs["stream"] = True
-        kwargs["timeout"] = httpx.Timeout(self._stream_stall_timeout, connect=CONNECT_TIMEOUT)
+        kwargs["timeout"] = httpx2.Timeout(self._stream_stall_timeout, connect=CONNECT_TIMEOUT)
         try:
             result = consume(self._open_stream(create, kwargs))
-        except (httpx.TimeoutException, APITimeoutError) as err:
+        except (httpx2.TimeoutException, APITimeoutError) as err:
             raise stop_or_stall_error(self._stream_stall_timeout) from err
         if stop_signal.stop_requested():
             raise stop_error()
@@ -1385,7 +1471,7 @@ class OpenAICompatibleBase(Model):
             kwargs: The request kwargs.
         """
         timeout = kwargs.get("timeout", _CLIENT_TIMEOUT)
-        read = timeout.read if isinstance(timeout, httpx.Timeout) else timeout
+        read = timeout.read if isinstance(timeout, httpx.Timeout | httpx2.Timeout) else timeout
         if read is None:
             read = _CLIENT_TIMEOUT
         retries = self._sdk_retries()
@@ -1444,7 +1530,15 @@ class OpenAICompatibleBase(Model):
             for k, v in self.model_config.items()
             if k not in FRAMEWORK_ONLY_CONFIG_KEYS and k != "extra_headers"
         }
-        wire_model = self._extra_body().get("model", self._api_model_name)
+        extra_body = params.get("extra_body")
+        if isinstance(extra_body, Mapping):
+            # A copy, sent and read by the request (its ``n``, the model
+            # of its effort verdict): an edit of the caller's mapping
+            # while the request is in flight reaches the next one.
+            params["extra_body"] = extra_body = {**extra_body}
+        else:
+            extra_body = {}
+        wire_model = extra_body.get("model", self._api_model_name)
         if (
             self.model_config.get("run_speed") == "fast"
             and self._base_url_is_openrouter()
@@ -1536,14 +1630,17 @@ class OpenAICompatibleBase(Model):
             The embedding vectors in input order.
 
         Raises:
-            KISSError: If the request fails, times out, or returns a
-                malformed response (a ``null`` embedding, a missing index,
-                a vector count that does not match the input).
+            KISSError: If the caller may no longer make this model's
+                calls (:meth:`_require_access`), or the request fails,
+                times out, or returns a malformed response (a ``null``
+                embedding, a missing index, a vector count that does
+                not match the input).
         """
+        self._require_access()
         timeout = self.model_config.get("timeout", EMBEDDINGS_TIMEOUT)
         if isinstance(timeout, int | float):
-            timeout = httpx.Timeout(timeout, connect=min(timeout, CONNECT_TIMEOUT))
-        read = timeout.read if isinstance(timeout, httpx.Timeout) else None
+            timeout = httpx2.Timeout(timeout, connect=min(timeout, CONNECT_TIMEOUT))
+        read = timeout.read if isinstance(timeout, httpx.Timeout | httpx2.Timeout) else None
         deadline = read if read is not None else EMBEDDINGS_TIMEOUT
         client = self._build_client()
         outcome: dict[str, Any] = {}
@@ -1581,7 +1678,10 @@ class OpenAICompatibleBase(Model):
             return [list(item.embedding) for item in ordered]
         except Exception as e:
             logger.debug("Exception caught", exc_info=True)
-            raise KISSError(f"Embedding generation failed for model {model_to_use}: {e}") from e
+            # The callers hand this text to whoever embeds (the memory tools return it):
+            # it says of the provider's answer what that user may read.
+            shown = user_context.model_error(e, self)
+            raise KISSError(f"Embedding generation failed for model {model_to_use}: {shown}") from e
         finally:
             client.close()
 
@@ -1731,6 +1831,17 @@ class OpenAICompatibleBase(Model):
         """Whether this adapter's endpoint host is OpenRouter (any ``openrouter.ai`` host)."""
         host = urlparse(self.base_url or "").hostname or ""
         return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+    def _client_and_endpoint(self) -> tuple[Any, str]:
+        """Return the SDK client a request was built with and the endpoint it was built for.
+
+        The endpoint is the one :meth:`_ensure_client` built the client
+        from, not ``base_url`` as it is now: a caller may change that
+        field after the request was built, and an effort verdict filed
+        under it would be the other endpoint's.
+        """
+        inputs = self._client_inputs
+        return self.client, inputs[0] if inputs else self.base_url
 
     def _extra_body(self) -> dict[str, Any]:
         """Return the caller's ``extra_body`` as the dict the SDK merges into a request last."""
@@ -1884,13 +1995,13 @@ class OpenAICompatibleBase(Model):
         if tier == "flex":
             factor = _OPENAI_FLEX_MULTIPLIER
         elif tier in ("fast", "priority"):
-            factor = _openai_fast_multiplier(self.model_name)
+            factor = _openai_fast_multiplier(self.model_name, self.info)
         elif tier == "ultrafast":
-            factor = _openai_ultrafast_multiplier(self.model_name)
+            factor = _openai_ultrafast_multiplier(self.model_name, info=self.info)
         else:
             factor = 1.0
         host = urlparse(self.base_url or "").hostname or ""
-        return factor * _openai_endpoint_uplift(host, self.model_name)
+        return factor * _openai_endpoint_uplift(host, self.model_name, self.info)
 
     def extract_cost_from_response(self, response: Any) -> float | None:
         """Return the USD amount OpenRouter reports it charged for *response*.
@@ -2045,10 +2156,12 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
                     "type": "input_audio",
                     "input_audio": {"data": att.to_base64(), "format": fmt},
                 }
+        # The type is the string the sender's page gave with the file: a
+        # guest's is logged as the type of a string.
         logger.warning(
             "OpenAI does not accept %s attachments (images: %s; audio: %s; "
             "application/pdf); skipping.",
-            att.mime_type,
+            user_context.log_value(att.mime_type),
             ", ".join(sorted(OPENAI_INPUT_IMAGE_MIME_TYPES)),
             ", ".join(sorted(OPENAI_INPUT_AUDIO_FORMATS)),
         )
@@ -2326,7 +2439,9 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             KISSError: When the provider cut the completion short:
                 :class:`OutputCapError` for ``length``,
                 :class:`ContentFilterError` for ``content_filter``, a
-                plain :class:`KISSError` for a gateway's ``error``.
+                plain :class:`KISSError` for a gateway's ``error``.  One
+                that quotes the gateway's error is marked
+                (:func:`kiss.core.user_context.quoting_provider`).
         """
         finish_reason: str = getattr(choice, "finish_reason", None) or ""
         cause = _CUT_SHORT_FINISH_REASONS.get(finish_reason)
@@ -2340,7 +2455,8 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             f"arguments are incomplete.{advice}"
         )
         text = text or getattr(getattr(choice, "message", None), "content", None) or ""
-        raise _terminal_error(finish_reason, "length", message, text)
+        cut_short = _terminal_error(finish_reason, "length", message, text)
+        raise user_context.quoting_provider(cut_short) if error else cut_short
 
     def _raise_for_failed_completion(self, response: Any) -> None:
         """Reject a non-streamed response that carries no usable choice.
@@ -2357,14 +2473,18 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
 
         Raises:
             KISSError: When ``choices`` is empty (surfacing the gateway's
-                own error message) or the single choice was cut short.
+                own error message, and marked as quoting it:
+                :func:`kiss.core.user_context.quoting_provider`) or the
+                single choice was cut short.
         """
         choices = getattr(response, "choices", None) or []
         if not choices:
             message = self._response_error_message(response)
-            raise KISSError(
-                "Chat Completions returned no choices" + (f": {message}" if message else "")
-            )
+            if message:
+                raise user_context.quoting_provider(
+                    KISSError(f"Chat Completions returned no choices: {message}")
+                )
+            raise KISSError("Chat Completions returned no choices")
         self._raise_for_finish_reason(choices[0], response)
 
     def _stream_chat_completion(
@@ -2379,7 +2499,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         ``reasoning_effort`` probe.
 
         The request is opened by the base :meth:`_stream_request`, whose
-        per-request ``httpx.Timeout`` covers the wait for the headers;
+        per-request ``httpx2.Timeout`` covers the wait for the headers;
         after they arrive :meth:`_consume_chat_stream` reads the chunks
         under the abort watchdog.
 
@@ -2404,13 +2524,25 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             "include_usage": True,
         }
         if adaptive:
-            create: Callable[..., Any] = partial(self._create_chat_completion_adaptive, self.client)
+            create: Callable[..., Any] = partial(
+                self._create_chat_completion_adaptive, *self._client_and_endpoint()
+            )
             watchdog_name = "openai-tools-stream-abort-watchdog"
         else:
             create = self.client.chat.completions.create
             watchdog_name = "openai-stream-abort-watchdog"
+        # The SDK merges ``extra_body`` into the request last, so an ``n``
+        # there is the one the endpoint gets.
+        extra_body = kwargs.get("extra_body")
+        sent = {**kwargs, **extra_body} if isinstance(extra_body, Mapping) else kwargs
         content, tool_calls_accum, response, finish_choice = self._stream_request(
-            create, kwargs, partial(self._consume_chat_stream, watchdog_name=watchdog_name)
+            create,
+            kwargs,
+            partial(
+                self._consume_chat_stream,
+                watchdog_name=watchdog_name,
+                alternatives=sent.get("n") or 1,
+            ),
         )
         # Billed: kept for ``take_partial_usage_response`` until the public
         # generation method hands the response to its caller.
@@ -2418,7 +2550,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         return content, tool_calls_accum, response, finish_choice
 
     def _consume_chat_stream(
-        self, stream: Any, watchdog_name: str
+        self, stream: Any, watchdog_name: str, alternatives: int
     ) -> tuple[str, dict[int, dict[str, str]], Any, Any]:
         """Read one open chat-completion stream, driving the token/thinking callbacks.
 
@@ -2433,6 +2565,8 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         Args:
             stream: The SDK's chunk iterator.
             watchdog_name: Thread name of the abort watchdog.
+            alternatives: How many alternatives were asked for (``n``):
+                the turn is the first, the bill comes once all have ended.
 
         Returns:
             ``(content, tool_call_accumulator, response, finish_choice)``;
@@ -2443,85 +2577,121 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         Raises:
             KISSError: When the stream ended before any choice carried a
                 ``finish_reason``.
+            TimeoutError: When only chunks that moved no alternative on
+                (:func:`_delta_carries_output`), ended none and carried no
+                new usage came for ``stream_stall_timeout`` seconds (the
+                stall error).
         """
         content = ""
         tool_calls_accum: dict[int, dict[str, str]] = {}
         response = None
         last_chunk = None
         finish_choice = None
+        # The alternatives that have ended: with ``n`` of them requested,
+        # usage is the bill only once every one has.
+        finished: set[int] = set()
+        # The watchdog's clock restarts on every chunk, so heartbeats
+        # (chunks without output, a newly ended alternative or new usage)
+        # are timed here.
+        progress_at = time.monotonic()
         # The transport handler sits inside the watched block so that
         # the generator and the thinking bracket are closed only after
         # it ran: an error raised by that cleanup is not a transport
         # failure.
         with self._watched_events(stream, watchdog_name) as events:
-            try:
-                for chunk in events:
-                    last_chunk = chunk
-                    if chunk.usage is not None:
-                        # Billed already: kept for
-                        # take_partial_usage_response if the stream
-                        # fails before it ends.  Recorded before the
-                        # callbacks below run, since a provider may put
-                        # the usage on a chunk that also carries content
-                        # and a callback may raise (Stop) on it.
-                        response = self._rejected_response = chunk
-                    delta = None
-                    choice = _first_alternative(chunk.choices)
-                    if choice is not None:
-                        if getattr(choice, "finish_reason", None):
-                            finish_choice = choice
-                        delta = choice.delta
-                    if delta:
-                        reasoning = _delta_reasoning_text(delta)
-                        if reasoning:
-                            self._open_thinking_if_closed()
-                            self._invoke_token_callback(reasoning)
-                        # A refusal streams in its own field, ``content`` null.
-                        for text in (delta.content, delta.refusal):
-                            if text:
-                                self._close_thinking_if_open()
-                                content += text
-                                self._invoke_token_callback(text)
-                        if delta.tool_calls:
-                            self._close_thinking_if_open()
-                            _accumulate_tool_call_deltas(tool_calls_accum, delta.tool_calls)
-                    if finish_choice is not None and chunk.usage is not None:
-                        # The answer and its billing are both complete;
-                        # only ``[DONE]`` can follow.  Waiting for it let
-                        # a connection that went silent here trip the
-                        # stall watchdog, and the retry billed the
-                        # finished turn again.  Leaving the loop closes
-                        # the stream (the watched generator's cleanup),
-                        # as v2 does on ``response.completed``.  The
-                        # usage must be on this chunk: usage sent before
-                        # the finish reason is a running count, and the
-                        # final one may still follow.
-                        break
-            except (httpx.HTTPError, APIConnectionError) as err:
-                # A transport failure AFTER ``finish_reason`` arrived
-                # lost only the stream's tail (the usage chunk /
-                # ``[DONE]``); the answer itself — text and tool-call
-                # arguments — is complete.  Raising here would make the
-                # agent loop re-send the whole conversation and the
-                # provider regenerate (and bill) the same answer, which
-                # the user sees as a repeated request and response.  A
-                # failure BEFORE ``finish_reason`` means real content
-                # was lost, so it still propagates for the agent-level
-                # retry.  Timeouts are subclasses of these and belong to
-                # ``_stream_request``.  Stops (``KeyboardInterrupt``) and
-                # stalls (``TimeoutError``) raised by
-                # ``stop_aware_events`` are not transport errors and are
-                # never swallowed.
-                if finish_choice is None or isinstance(
-                    err, httpx.TimeoutException | APITimeoutError
-                ):
-                    raise
-                logger.warning(
-                    "Stream connection lost after finish_reason=%r; keeping "
-                    "the complete response instead of retrying: %s",
-                    finish_choice.finish_reason,
-                    err,
+            while True:
+                try:
+                    chunk = next(events)
+                except StopIteration:
+                    break
+                except (httpx2.HTTPError, APIConnectionError) as err:
+                    # A transport failure AFTER ``finish_reason`` arrived
+                    # lost only the stream's tail (the usage chunk /
+                    # ``[DONE]``); the answer itself — text and tool-call
+                    # arguments, processed with the chunk that ended it —
+                    # is complete.  Raising here would make the agent
+                    # loop re-send the whole conversation and the
+                    # provider regenerate (and bill) the same answer,
+                    # which the user sees as a repeated request and
+                    # response.  A failure BEFORE ``finish_reason`` means
+                    # real content was lost, so it still propagates for
+                    # the agent-level retry.  Timeouts are subclasses of
+                    # these and belong to ``_stream_request``.  Only the
+                    # read of the next chunk is guarded: an error the
+                    # callbacks below raise is theirs, not the
+                    # connection's.  Stops (``KeyboardInterrupt``) and
+                    # stalls (``TimeoutError``) raised by
+                    # ``stop_aware_events`` are never swallowed.
+                    if finish_choice is None or isinstance(
+                        err, httpx2.TimeoutException | APITimeoutError
+                    ):
+                        raise
+                    logger.warning(
+                        "Stream connection lost after finish_reason=%r; keeping "
+                        "the complete response instead of retrying: %s",
+                        user_context.log_value(finish_choice.finish_reason),
+                        user_context.log_error(err),
+                    )
+                    break
+                last_chunk = chunk
+                progressed = chunk.usage is not None and (
+                    response is None or chunk.usage != response.usage
                 )
+                for alternative in chunk.choices or ():
+                    index = getattr(alternative, "index", None) or 0
+                    if getattr(alternative, "finish_reason", None) and index not in finished:
+                        finished.add(index)
+                        progressed = True
+                    if _delta_carries_output(getattr(alternative, "delta", None)):
+                        progressed = True
+                if progressed:
+                    progress_at = time.monotonic()
+                elif time.monotonic() - progress_at > self._stream_stall_timeout:
+                    raise stop_or_stall_error(self._stream_stall_timeout)
+                if chunk.usage is not None:
+                    # Billed already: kept for
+                    # take_partial_usage_response if the stream
+                    # fails before it ends.  Recorded before the
+                    # callbacks below run, since a provider may put
+                    # the usage on a chunk that also carries content
+                    # and a callback may raise (Stop) on it.
+                    response = self._rejected_response = chunk
+                delta = None
+                choice = _first_alternative(chunk.choices)
+                if choice is not None:
+                    if getattr(choice, "finish_reason", None):
+                        finish_choice = choice
+                    delta = choice.delta
+                if delta:
+                    reasoning = _delta_reasoning_text(delta)
+                    if reasoning:
+                        self._open_thinking_if_closed()
+                        self._invoke_token_callback(reasoning)
+                    # A refusal streams in its own field, ``content`` null.
+                    for text in (delta.content, delta.refusal):
+                        if text:
+                            self._close_thinking_if_open()
+                            content += text
+                            self._invoke_token_callback(text)
+                    if delta.tool_calls:
+                        self._close_thinking_if_open()
+                        _accumulate_tool_call_deltas(tool_calls_accum, delta.tool_calls)
+                if (
+                    finish_choice is not None
+                    and len(finished) >= alternatives
+                    and chunk.usage is not None
+                ):
+                    # The answer and its billing are both complete;
+                    # only ``[DONE]`` can follow.  Waiting for it let
+                    # a connection that went silent here trip the
+                    # stall watchdog, and the retry billed the
+                    # finished turn again.  Leaving the loop closes
+                    # the stream (the watched generator's cleanup),
+                    # as v2 does on ``response.completed``.  The
+                    # usage must be on this chunk: usage sent before
+                    # every alternative's finish reason is a running
+                    # count, and the final one may still follow.
+                    break
         if finish_choice is None:
             # The body ended (EOF or ``[DONE]``) before any choice carried
             # a ``finish_reason``: a gateway can close the stream cleanly
@@ -2681,7 +2851,8 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             function_calls, raw_tool_calls = self._parse_tool_call_accum(tool_calls_accum)
         else:
             response = self._blocking_request(
-                partial(self._create_chat_completion_adaptive, self.client), kwargs
+                partial(self._create_chat_completion_adaptive, *self._client_and_endpoint()),
+                kwargs,
             )
             self._raise_for_failed_completion(response)
             message = response.choices[0].message
@@ -2727,23 +2898,6 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         provider = openai_compatible_provider_for_base_url(self.base_url)
         return provider is not None and provider.delegate_tools_to_responses
 
-    @property
-    def _effort_verdict_key(self) -> tuple[str, str]:
-        """Key for the adaptive ``tools`` + ``reasoning_effort`` verdict cache.
-
-        Computed from the *current* ``base_url``: the endpoint can be
-        reconfigured after construction (the same change that makes
-        ``_ensure_client`` rebuild the SDK client), and a key captured at
-        construction time would make the new endpoint inherit the old
-        endpoint's cached verdict — or record its own probe result under
-        the old endpoint's key.
-
-        Returns:
-            The ``(base_url, api_model_name)`` pair verdicts are cached
-            under.
-        """
-        return (self.base_url, self._api_model_name)
-
     @staticmethod
     def _tools_reasoning_effort_capability(key: tuple[str, str]) -> bool | None:
         """Return whether the endpoint of *key* accepts ``tools`` + ``reasoning_effort``.
@@ -2755,8 +2909,8 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         learned from the endpoint's actual responses, if any.
 
         Args:
-            key: The ``(base_url, api_model_name)`` pair of the request
-                (see :attr:`_effort_verdict_key`).
+            key: The ``(base_url, model)`` pair of the request (see
+                :meth:`_create_chat_completion_adaptive`).
 
         Returns:
             True when the combination is known to be accepted, False when
@@ -2771,7 +2925,9 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             return declared
         return _tool_effort_verdict(key)
 
-    def _create_chat_completion_adaptive(self, client: OpenAI, **kwargs: Any) -> Any:
+    def _create_chat_completion_adaptive(
+        self, client: OpenAI, base_url: str, **kwargs: Any
+    ) -> Any:
         """Create a chat completion, learning the effort capability if unknown.
 
         For endpoints whose ``tools`` + ``reasoning_effort`` capability is
@@ -2792,13 +2948,15 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         began: a Stop meanwhile drops ``self.client`` (and a later turn
         rebuilds it), and the retry of a stopped turn must neither
         re-send its messages through the next turn's client nor at all.
-        The verdict key is bound the same way, before the request: the
-        reply of a stopped turn may be handled after the next turn moved
-        the model to another endpoint, and it is a verdict on the
-        endpoint it was sent to.
+        The verdict is keyed by what the request itself was sent to:
+        *base_url*, bound with *client*, and the model the built request
+        names (:func:`effort_verdict_model` of *kwargs*), never by the
+        adapter's fields, which the next turn or a caller may change
+        while this request is in flight.
 
         Args:
             client: The SDK client the turn started with.
+            base_url: The endpoint *client* was built for.
             kwargs: Fully-built Chat Completions request arguments
                 (``reasoning_effort`` is left out of the request when the
                 endpoint rejects it).
@@ -2806,7 +2964,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
         Returns:
             The API response (or stream iterator when ``stream=True``).
         """
-        key = self._effort_verdict_key
+        key = (base_url, effort_verdict_model(kwargs["model"], kwargs))
         capability = (
             self._tools_reasoning_effort_capability(key)
             if kwargs.get("tools") and "reasoning_effort" in kwargs
@@ -2818,7 +2976,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
                 "Dropping reasoning_effort=%r because tools are attached and "
                 "endpoint %s is known to reject the combination.",
                 dropped,
-                self.base_url,
+                key[0],
             )
         unverified = capability is None
         try:
@@ -2827,7 +2985,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             refused_level = _rejects_effort_value(e)
             if (
                 "reasoning_effort" in kwargs
-                and "reasoning_effort" in str(e)
+                and (e.param == "reasoning_effort" or "reasoning_effort" in str(e))
                 and (unverified or refused_level)
             ):
                 dropped = kwargs.pop("reasoning_effort")
@@ -2838,7 +2996,7 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
                         "Endpoint %s rejected reasoning_effort=%r (%s); retrying without it.",
                         key[0],
                         dropped,
-                        e,
+                        user_context.log_error(e),
                     )
                 else:
                     _record_tool_effort_verdict(key, False)
@@ -3113,7 +3271,9 @@ class OpenAICompatibleModel(OpenAICompatibleBase):
             _chat_tool_call_entry(
                 fc["id"],
                 fc["name"],
-                args_json_by_call_id.get(fc["id"], json.dumps(fc["arguments"])),
+                args_json_by_call_id[fc["id"]]
+                if fc["id"] in args_json_by_call_id
+                else json.dumps(fc["arguments"]),
             )
             for fc in function_calls
         ]

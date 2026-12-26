@@ -35,12 +35,12 @@ Contract verified here:
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import pytest
+from openai import BadRequestError
 
 from kiss.core.models.model_info import (
     OPENAI_COMPATIBLE_PROVIDERS,
@@ -52,6 +52,7 @@ from kiss.core.models.openai_compatible_model import (
     _ADAPTIVE_TOOL_EFFORT_VERDICTS,
     OpenAICompatibleModel,
 )
+from kiss.tests.core.models.openai_sse_harness import serve_loopback
 
 _KNOWN_VENDORS = {"openai", "openrouter"}
 
@@ -158,21 +159,35 @@ def _chat_ok_json() -> bytes:
 
 
 class _CapabilityHandler(BaseHTTPRequestHandler):
-    """Captures chat.completions bodies; optionally rejects reasoning_effort.
+    """Captures chat.completions bodies; optionally rejects them.
 
     When ``reject_reasoning_effort`` is True, any payload containing a
     ``reasoning_effort`` key gets a 400 whose message mentions the
-    parameter — mimicking vendors that reject ``tools`` + effort.
+    parameter — mimicking vendors that reject ``tools`` + effort.  When
+    ``reject_every_request`` is True, every payload gets a 400 that has
+    nothing to do with the effort.
     """
 
     captured_bodies: list[dict[str, Any]] = []
     reject_reasoning_effort = False
+    reject_every_request = False
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         self.__class__.captured_bodies.append(body)
-        if self.__class__.reject_reasoning_effort and "reasoning_effort" in body:
+        if self.__class__.reject_every_request:
+            payload = json.dumps(
+                {
+                    "error": {
+                        "message": "The conversation is too long for this model.",
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                    }
+                }
+            ).encode()
+            self.send_response(400)
+        elif self.__class__.reject_reasoning_effort and "reasoning_effort" in body:
             payload = json.dumps(
                 {
                     "error": {
@@ -199,23 +214,13 @@ class _CapabilityHandler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def wire_server() -> Generator[str]:
-    """Spawn an in-process capture server; yields its /v1 base URL."""
+def wire_server(clean_verdicts: None) -> Generator[str]:
+    """Serve a capture server on an empty verdict cache; yields its /v1 base URL."""
     _CapabilityHandler.captured_bodies = []
     _CapabilityHandler.reject_reasoning_effort = False
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _CapabilityHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
-        port = str(server.server_port)
-        # The verdict cache is keyed by (base_url, api_model_name): the
-        # capability belongs to the endpoint AND the model, not to the
-        # endpoint alone.
-        for key in [k for k in _ADAPTIVE_TOOL_EFFORT_VERDICTS if port in k[0]]:
-            _ADAPTIVE_TOOL_EFFORT_VERDICTS.pop(key, None)
+    _CapabilityHandler.reject_every_request = False
+    with serve_loopback(_CapabilityHandler) as base_url:
+        yield base_url
 
 
 def echo(text: str) -> str:
@@ -230,13 +235,13 @@ def echo(text: str) -> str:
     return text
 
 
-def _make_model(base_url: str, effort: str = "high") -> OpenAICompatibleModel:
-    """Build a v1 model pointed at *base_url* with an explicit effort."""
+def _make_model(base_url: str) -> OpenAICompatibleModel:
+    """Build a v1 model pointed at *base_url* with ``reasoning_effort=high``."""
     return OpenAICompatibleModel(
         "gpt-4o",
         base_url=base_url,
         api_key="test-key",
-        model_config={"reasoning_effort": effort},
+        model_config={"reasoning_effort": "high"},
     )
 
 
@@ -341,18 +346,32 @@ class TestAdaptiveProbeOnUnknownEndpoints:
         assert len(_CapabilityHandler.captured_bodies) == 3
         assert "reasoning_effort" not in _CapabilityHandler.captured_bodies[2]
 
-    def test_unrelated_400_is_not_swallowed(self, wire_server: str) -> None:
-        """A 400 for a request without effort propagates unchanged."""
+    def test_effort_400_on_an_accepting_pair_is_not_swallowed(
+        self, wire_server: str
+    ) -> None:
+        """A pair already known to accept the effort gets no retry on a 400."""
         _CapabilityHandler.reject_reasoning_effort = True
         m = _make_model(wire_server)
         _ADAPTIVE_TOOL_EFFORT_VERDICTS[(wire_server, _WIRE_MODEL)] = True
         m.initialize("hi")
-        from openai import BadRequestError
-
         with pytest.raises(BadRequestError):
             m.generate_and_process_with_tools({"echo": echo})
         assert len(_CapabilityHandler.captured_bodies) == 1
-        _ADAPTIVE_TOOL_EFFORT_VERDICTS.pop((wire_server, _WIRE_MODEL), None)
+        assert _ADAPTIVE_TOOL_EFFORT_VERDICTS[(wire_server, _WIRE_MODEL)] is True
+
+    def test_unrelated_400_is_not_swallowed(self, wire_server: str) -> None:
+        """A 400 that is not about the effort propagates unchanged and teaches nothing."""
+        _CapabilityHandler.reject_every_request = True
+        m = _make_model(wire_server)
+        m.initialize("hi")
+        with pytest.raises(BadRequestError, match="too long") as raised:
+            m.generate_and_process_with_tools({"echo": echo})
+        assert raised.value.code == "context_length_exceeded"
+        assert len(_CapabilityHandler.captured_bodies) == 1
+        body = _CapabilityHandler.captured_bodies[0]
+        assert body["reasoning_effort"] == "high"
+        assert body["tools"]
+        assert (wire_server, _WIRE_MODEL) not in _ADAPTIVE_TOOL_EFFORT_VERDICTS
 
     def test_no_effort_request_does_not_cache_a_verdict(
         self, wire_server: str

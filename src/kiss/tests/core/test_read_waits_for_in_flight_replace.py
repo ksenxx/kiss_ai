@@ -23,7 +23,6 @@ from __future__ import annotations
 import functools
 import json
 import os
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -43,11 +42,6 @@ from kiss.tests.conftest import posix_only
 from kiss.tests.server.pause import Pause
 
 
-def _publish_after(stage: Path, target: Path, delay: float) -> None:
-    time.sleep(delay)
-    os.replace(stage, target)
-
-
 def test_missing_target_with_staged_sibling_waits_for_the_publish(tmp_path: Path) -> None:
     """The gap inside a replace: target gone, its staged sibling present."""
     # Brackets in the name: the sibling check must not treat it as a glob.
@@ -62,18 +56,35 @@ def test_missing_target_with_staged_sibling_waits_for_the_publish(tmp_path: Path
             read_bytes_waiting_for_writer(target)
         os.replace(stage, target)
     else:
-        publisher = threading.Thread(target=_publish_after, args=(stage, target, 0.15))
-        publisher.start()
-        try:
-            assert read_bytes_waiting_for_writer(target) == b"[1]"
-        finally:
-            publisher.join()
+        # Held at its second look for the staged file, the read has met the
+        # missing target, found the staged file and read again (missing
+        # again); the publish ends the gap while it is held.  The pool's exit
+        # is bounded: the release at the latest, then the read's own budget.
+        looks: list[None] = []
+        looking = Pause(
+            _publish_in_flight.__code__, functools.partial(_second_look_for, target, looks)
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool, looking:
+            read = pool.submit(read_bytes_waiting_for_writer, target)
+            assert looking.paused.wait(30), "the read never looked again for a staged file"
+            os.replace(stage, target)
+            looking.release()
+            assert read.result(timeout=30) == b"[1]"
+        assert not looking.expired and len(looks) == 2
     assert target.read_bytes() == b"[1]"
 
 
 def _looks_for(path: Path, frame_locals: dict[str, Any]) -> bool:
     """Whether the function just entered looks for a staged file of *path*."""
     return bool(frame_locals["path"] == path)
+
+
+def _second_look_for(path: Path, looks: list[None], frame_locals: dict[str, Any]) -> bool:
+    """Whether the function just entered is the second look for a staged file of *path*."""
+    if frame_locals["path"] != path:
+        return False
+    looks.append(None)
+    return len(looks) == 2
 
 
 @pytest.mark.skipif(os.name != "nt", reason="a missing file is read again on Windows only")

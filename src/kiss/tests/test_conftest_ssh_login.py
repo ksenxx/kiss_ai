@@ -19,11 +19,11 @@ from __future__ import annotations
 
 import functools
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 from kiss.agents.sorcar.useful_tools import UsefulTools
+from kiss.core.processes import run_process_group
 
 
 def _let_the_job_end(marker: Path) -> str:
@@ -50,15 +50,16 @@ def test_long_sleep_is_spent_on_the_running_job(tmp_path: Path) -> None:
 
 
 def test_a_suite_started_from_an_ssh_login_spends_it_too() -> None:
-    """The same test in a pytest started as sshd starts a command with no shell above it."""
-    env = {name: value for name, value in os.environ.items() if name != "SHLVL"}
+    """The same test in a pytest started as sshd starts a command with no shell above it.
+
+    The parent run's ``PYTEST_ADDOPTS`` (a ``-k`` that would deselect the
+    test) is not passed on.
+    """
+    dropped = {"SHLVL", "PYTEST_ADDOPTS"}
+    env = {name: value for name, value in os.environ.items() if name not in dropped}
     env.update(SSH_CLIENT="203.0.113.7 50000 22", SSH2_CLIENT="203.0.113.7 50000 22")
     test = f"{__file__}::test_long_sleep_is_spent_on_the_running_job"
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = run_process_group(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test], 300, env=env,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr

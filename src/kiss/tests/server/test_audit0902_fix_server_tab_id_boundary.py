@@ -23,23 +23,34 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import tempfile
 import time
-from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import connect
 
-import kiss.core.user_config as vc
 from kiss.server import agent_state
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.local_ws import open_local_connection
+from kiss.tests.server.conftest import no_verify_ssl, recv_until, start_tls_daemon
 
 RAW_TAB = "  tab-1 "
 CANON_TAB = "tab-1"
+
+
+async def _heartbeat_forever() -> str:
+    """Yield an unrelated frame every 10 ms, like a chatty daemon that never replies."""
+    await asyncio.sleep(0.01)
+    return json.dumps({"type": "heartbeat"})
+
+
+class TestRecvUntilSingleDeadline(IsolatedAsyncioTestCase):
+    """Unrelated frames do not extend the wait for a reply that never comes."""
+
+    async def test_missing_reply_times_out_despite_continuous_frames(self) -> None:
+        start = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(recv_until(_heartbeat_forever, "auth_ok", timeout=0.3), 10)
+        self.assertLess(time.monotonic() - start, 5)
 
 
 class TestTabIdNormalisedAtBoundary(IsolatedAsyncioTestCase):
@@ -47,38 +58,11 @@ class TestTabIdNormalisedAtBoundary(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         agent_state.agent_states.clear()
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-tabid-boundary-"))
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
-        vc.CONFIG_DIR = self.tmpdir / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
-        self.work_dir = self.tmpdir / "repo"
-        self.work_dir.mkdir()
-        certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=self.tmpdir / "remote-url.json",
-            local_endpoint_file=self.tmpdir / "sorcar-local.json",
-            work_dir=str(self.work_dir),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        agent_state.agent_states.clear()
-        vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    @staticmethod
-    async def _recv_until(recv: Any, reply_type: str) -> dict[str, Any]:
-        while True:
-            msg = json.loads(await asyncio.wait_for(recv(), 30))
-            if msg.get("type") == reply_type:
-                return dict(msg)
+        # Registered first, so it runs last: after the daemon has stopped.
+        self.addCleanup(agent_state.agent_states.clear)
+        self.server, root = await start_tls_daemon(self, "kiss-tabid-boundary-")
+        self.port = self.server.port
+        self.work_dir = root / "repo"
 
     async def _wait_task_threads_dead(self) -> None:
         deadline = time.monotonic() + 60
@@ -140,18 +124,18 @@ class TestTabIdNormalisedAtBoundary(IsolatedAsyncioTestCase):
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
-            await self._recv_until(ws.recv, "auth_ok")
+            await recv_until(ws.recv, "auth_ok")
 
             await ws.send(json.dumps(
                 {"type": "openTab", "tabId": RAW_TAB, "title": "padded"},
             ))
-            tabs = await self._recv_until(ws.recv, "tabs_state")
+            tabs = await recv_until(ws.recv, "tabs_state")
             self.assertEqual(
                 [t["tabId"] for t in tabs["tabs"]], [CANON_TAB],
             )
 
             await ws.send(json.dumps(self._run_cmd(RAW_TAB)))
-            clear = await self._recv_until(ws.recv, "clear")
+            clear = await recv_until(ws.recv, "clear")
             # The run's own events must already speak the canonical id.
             self.assertEqual(clear["tabId"], CANON_TAB)
             await self._wait_task_threads_dead()
@@ -161,7 +145,7 @@ class TestTabIdNormalisedAtBoundary(IsolatedAsyncioTestCase):
 
             # Close with the canonical id every client actually shows.
             await ws.send(json.dumps({"type": "closeTab", "tabId": CANON_TAB}))
-            tabs = await self._recv_until(ws.recv, "tabs_state")
+            tabs = await recv_until(ws.recv, "tabs_state")
             self.assertEqual(tabs["tabs"], [])
         await self._assert_no_backend_trace()
 
@@ -170,13 +154,13 @@ class TestTabIdNormalisedAtBoundary(IsolatedAsyncioTestCase):
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
-            await self._recv_until(ws.recv, "auth_ok")
+            await recv_until(ws.recv, "auth_ok")
             await ws.send(json.dumps(self._run_cmd(CANON_TAB)))
-            await self._recv_until(ws.recv, "clear")
+            await recv_until(ws.recv, "clear")
             await self._wait_task_threads_dead()
             self.assertEqual(self._tab_ids_with_state(), {CANON_TAB})
             await ws.send(json.dumps({"type": "closeTab", "tabId": RAW_TAB}))
-            tabs = await self._recv_until(ws.recv, "tabs_state")
+            tabs = await recv_until(ws.recv, "tabs_state")
             self.assertEqual(tabs["tabs"], [])
         await self._assert_no_backend_trace()
 
@@ -185,17 +169,17 @@ class TestTabIdNormalisedAtBoundary(IsolatedAsyncioTestCase):
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
-            await self._recv_until(ws.recv, "auth_ok")
+            await recv_until(ws.recv, "auth_ok")
             # ``run`` without its required ``prompt`` is rejected; the
             # error must address the tab by the id every client shows.
             await ws.send(json.dumps({"type": "run", "tabId": RAW_TAB}))
-            error = await self._recv_until(ws.recv, "error")
+            error = await recv_until(ws.recv, "error")
             self.assertEqual(error["tabId"], CANON_TAB)
             self.assertIn("missing prompt", error["text"])
             # A padded id that is ONLY whitespace canonicalises to no
             # tab at all: the error is sent without a ``tabId``.
             await ws.send(json.dumps({"type": "run", "tabId": "   "}))
-            error = await self._recv_until(ws.recv, "error")
+            error = await recv_until(ws.recv, "error")
             self.assertNotIn("tabId", error)
         await self._assert_no_backend_trace()
 
@@ -204,11 +188,11 @@ class TestTabIdNormalisedAtBoundary(IsolatedAsyncioTestCase):
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
-            await self._recv_until(ws.recv, "auth_ok")
+            await recv_until(ws.recv, "auth_ok")
             await ws.send(json.dumps(
                 {"type": "checkPaths", "paths": ["x"], "tabId": 7},
             ))
-            reply = await self._recv_until(ws.recv, "pathsExist")
+            reply = await recv_until(ws.recv, "pathsExist")
             self.assertEqual(reply["tabId"], "")
         await self._assert_no_backend_trace()
 
@@ -228,13 +212,13 @@ class TestTabIdNormalisedAtBoundary(IsolatedAsyncioTestCase):
                 .encode("utf-8"),
             )
             await writer.drain()
-            await self._recv_until(recv, "tabs_state")
+            await recv_until(recv, "tabs_state")
             writer.write(
                 (json.dumps({"type": "openTab", "tabId": RAW_TAB}) + "\n")
                 .encode("utf-8"),
             )
             await writer.drain()
-            tabs = await self._recv_until(recv, "tabs_state")
+            tabs = await recv_until(recv, "tabs_state")
             self.assertEqual([t["tabId"] for t in tabs["tabs"]], [CANON_TAB])
             printer = self.server._printer
             with printer._ws_lock:
@@ -254,9 +238,9 @@ class TestTabIdNormalisedAtBoundary(IsolatedAsyncioTestCase):
                 .encode("utf-8"),
             )
             await writer.drain()
-            tabs = await self._recv_until(recv, "tabs_state")
+            tabs = await recv_until(recv, "tabs_state")
             self.assertEqual(tabs["tabs"], [])
         finally:
             writer.close()
-            await writer.wait_closed()
+            await asyncio.wait_for(writer.wait_closed(), 10)
         await self._assert_no_backend_trace()

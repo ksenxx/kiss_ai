@@ -4,9 +4,9 @@
 # add your name here
 """An accepted Stop must be enforced even when its watchdog thread cannot start.
 
-``_TaskRunnerMixin._stop_task`` (task_runner.py) acknowledges the Stop
-to the UI (``stop_ack accepted=True``), sets the cooperative stop
-event, and then starts the watchdog thread that injects
+``_TaskRunnerMixin._signal_stop`` (task_runner.py) acknowledges the Stop
+to the UI (``stop_ack accepted=True``) and sets the cooperative stop
+event; ``_enforce_stop`` then starts the watchdog thread that injects
 ``KeyboardInterrupt`` into a task thread which does not honour the
 event.  That ``Thread.start()`` was unguarded: under thread exhaustion
 it raised ``RuntimeError: can't start new thread`` out of the command
@@ -15,7 +15,7 @@ exactly the case the watchdog exists for — was never interrupted,
 although the user had already been told the click landed.
 
 Reproduced for real: a registered task whose worker thread ignores the
-stop event, and ``RLIMIT_NPROC`` lowered to 1 around the ``_stop_task``
+stop event, and ``RLIMIT_NPROC`` lowered to 1 around the ``stop_task``
 call so the watchdog's ``Thread.start`` genuinely fails (threads count
 against the limit for a non-root uid).  With the fix the stop is
 enforced inline: the worker receives the interrupt and exits.
@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import threading
 import time
+from functools import partial
+from typing import Any
 
 import pytest
 
@@ -32,34 +34,23 @@ from kiss.core.locked import locked_call
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
+from kiss.server.task_runner import _TaskRunnerMixin
 from kiss.tests.conftest import (
     nproc_limit_lowered_to_one,
     thread_start_can_be_starved,
 )
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.conftest import stop_task
+from kiss.tests.server.pause import Pause
+from kiss.tests.server.test_conc2026_shutdown_sweep_injection import _StubbornWorker
+
+_WATCHDOG = _TaskRunnerMixin._force_stop_thread.__code__
 
 
-class _StubbornWorker:
-    """A real thread that ignores the cooperative stop event.
-
-    It spins in Python (so an injected ``KeyboardInterrupt`` lands at
-    the next bytecode) and records whether it was interrupted.
-    """
-
-    def __init__(self) -> None:
-        self.interrupted = threading.Event()
-        self.finished = threading.Event()
-        self.thread = threading.Thread(target=self._spin, daemon=True)
-
-    def _spin(self) -> None:
-        try:
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline:
-                time.sleep(0.005)
-        except KeyboardInterrupt:
-            self.interrupted.set()
-        finally:
-            self.finished.set()
+def _note_thread(threads: list[threading.Thread], _frame_locals: dict[str, Any]) -> bool:
+    """Record the thread entering the watchdog and let it go on: a *matching* of Pause."""
+    threads.append(threading.current_thread())
+    return False
 
 
 def test_stop_is_enforced_inline_when_watchdog_thread_cannot_start(
@@ -80,19 +71,20 @@ def test_stop_is_enforced_inline_when_watchdog_thread_cannot_start(
         task_thread=worker.thread,
     )
     agent_state.register(state)
-    worker.thread.start()
+    watchdog_threads: list[threading.Thread] = []
+    try:
+        worker.thread.start()
+        with Pause(_WATCHDOG, partial(_note_thread, watchdog_threads)):
+            with nproc_limit_lowered_to_one():
+                stop_task(server, tab_id)
 
-    with nproc_limit_lowered_to_one():
-        t0 = time.monotonic()
-        server._stop_task(tab_id)
-        elapsed = time.monotonic() - t0
-
-    assert state.stop_event is not None and state.stop_event.is_set()
-    assert worker.finished.wait(15), "the worker was never interrupted"
+            assert state.stop_event is not None and state.stop_event.is_set()
+            assert worker.finished.wait(15), "the worker was never interrupted"
+    finally:
+        worker.stop()
     assert worker.interrupted.is_set(), "the worker exited without an interrupt"
-    # The inline watchdog waits 1 s for the cooperative stop, then
-    # injects once; it must not sit through its 5 s retry either.
-    assert elapsed < 10, elapsed
+    # The watchdog ran once, inline on the commanding thread.
+    assert watchdog_threads == [threading.current_thread()], watchdog_threads
     acks = [e for e in printer.emitted if e.get("type") == "stop_ack"]
     assert acks and acks[-1].get("accepted") is True, printer.emitted
 
@@ -186,10 +178,15 @@ def test_stop_uses_the_watchdog_thread_when_it_can_start(
         task_thread=worker.thread,
     )
     agent_state.register(state)
-    worker.thread.start()
-    t0 = time.monotonic()
-    server._stop_task(tab_id)
-    # The command handler returns at once; the watchdog does the waiting.
-    assert time.monotonic() - t0 < 0.5
-    assert worker.finished.wait(15), "the worker was never interrupted"
+    watchdog_threads: list[threading.Thread] = []
+    try:
+        worker.thread.start()
+        with Pause(_WATCHDOG, partial(_note_thread, watchdog_threads)):
+            stop_task(server, tab_id)
+            assert worker.finished.wait(15), "the worker was never interrupted"
+    finally:
+        worker.stop()
     assert worker.interrupted.is_set()
+    # The command handler did not wait: a thread of its own ran the watchdog.
+    assert len(watchdog_threads) == 1, watchdog_threads
+    assert watchdog_threads[0] is not threading.current_thread()

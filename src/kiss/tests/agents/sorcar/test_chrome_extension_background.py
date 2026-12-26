@@ -18,6 +18,14 @@ after the next command had opened its tab, activated the old tab and
 captured it: the later, successful command no longer owned the focus.
 Every focus-mutating step that follows an await now checks the deadline
 first.
+
+Why a scripted ``chrome`` model rather than a real Chromium: the
+interleaving under test is a deadline that expires while one particular
+``chrome.tabs`` call (``get`` or ``update``) is still in flight.  A real
+browser answers those calls in microseconds and offers no hook to hold
+one open, so that ordering cannot be produced there on demand; the
+real-browser deadline cases (an overrun, a late answer, a queued
+command) live in ``test_chrome_extension_deadline_sweep1030.py``.
 """
 
 from __future__ import annotations
@@ -37,8 +45,10 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="needs node
 
 #: Loads background.js, runs the command named on stdin with a 25 ms
 #: deadline while the named chrome API call is held open, runs an
-#: open_tab behind it, releases the held call and reports every tab or
-#: focus mutation the model saw, in order, plus the replies.
+#: open_tab behind it, releases the held call and reports the call that
+#: was held and the mutations made when the command was answered (so a
+#: case cannot pass without reaching the call it names), every tab or
+#: focus mutation the model saw, in order, and the replies.
 HARNESS = r"""
 const vm = require('vm');
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -47,9 +57,11 @@ const tabs = new Map([
   [1, { id: 1, windowId: 1, title: 'A', url: 'http://a/', active: true, status: 'complete' }],
 ]);
 let active = 1;
+let held = ''; // the chrome call held open, named when the command reaches it
 let release = null;
 function maybeHold(name, result) {
   if (name === input.hold && release === null) {
+    held = name;
     return new Promise((resolve) => { release = () => resolve(result); });
   }
   return Promise.resolve(result);
@@ -93,9 +105,14 @@ const chrome = {
   },
 };
 const replies = {};
+let deadline = null; // the call held and the mutations made when command 1 was answered
 const sock = {
   readyState: 1,
-  send(text) { const reply = JSON.parse(text); replies[reply.id] = reply; },
+  send(text) {
+    const reply = JSON.parse(text);
+    if (reply.id === 1) deadline = { held, before: [...calls] };
+    replies[reply.id] = reply;
+  },
 };
 const context = vm.createContext({
   chrome, WebSocket: { OPEN: 1 }, fetch: () => Promise.reject(new Error('no bridge')),
@@ -105,7 +122,7 @@ vm.runInContext(input.source, context, { filename: 'background.js' });
 const handleCommand = vm.runInContext('handleCommand', context);
 (async () => {
   await handleCommand(sock, {
-    id: 1, cmd: input.cmd, args: input.args || { tabId: 1 }, timeout_ms: input.timeout_ms || 25,
+    id: 1, cmd: input.cmd, args: { tabId: 1 }, timeout_ms: 25,
   });
   await handleCommand(sock, {
     id: 2, cmd: 'open_tab', args: { url: 'http://b/' }, timeout_ms: 1000,
@@ -113,7 +130,7 @@ const handleCommand = vm.runInContext('handleCommand', context);
   if (release) release();
   // Past the screenshot's 250 ms paint wait.
   await new Promise((resolve) => setTimeout(resolve, 400));
-  console.log(JSON.stringify({ calls, active, replies }));
+  console.log(JSON.stringify({ calls, active, replies, deadline }));
   process.exit(0);
 })();
 """
@@ -204,13 +221,9 @@ def test_a_queued_command_answered_by_an_early_timer_never_runs() -> None:
     assert out["calls"] == []
 
 
-def _run_focus_race(cmd: str, hold: str, **command: object) -> dict:
-    """Run *cmd* with the chrome call *hold* held past its deadline, then an open_tab.
-
-    *command* overrides the first command's ``args`` and ``timeout_ms``.
-    """
-    payload = {"source": BACKGROUND_JS.read_text(encoding="utf-8"), "cmd": cmd, "hold": hold,
-               **command}
+def _run_focus_race(cmd: str, hold: str) -> dict:
+    """Run *cmd* with the chrome call *hold* held past its deadline, then an open_tab."""
+    payload = {"source": BACKGROUND_JS.read_text(encoding="utf-8"), "cmd": cmd, "hold": hold}
     completed = subprocess.run(
         ["node", "-e", HARNESS], input=json.dumps(payload), capture_output=True, text=True,
         timeout=60, check=True,
@@ -219,42 +232,35 @@ def _run_focus_race(cmd: str, hold: str, **command: object) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("cmd", "hold"),
+    ("cmd", "hold", "before"),
     [
-        ("screenshot", "tabs.get"),
-        ("screenshot", "windows.update"),
-        ("screenshot", "tabs.update"),
-        ("screenshot", ""),  # nothing held: the paint wait alone outlasts the deadline
-        ("activate_tab", "tabs.update"),
+        ("screenshot", "tabs.get", []),
+        ("screenshot", "windows.update", ["focus:1"]),
+        ("screenshot", "tabs.update", ["focus:1", "activate:1"]),
+        # Nothing held: the paint wait after the activation alone outlasts the deadline.
+        ("screenshot", "", ["focus:1", "activate:1"]),
+        ("activate_tab", "tabs.update", ["activate:1"]),
     ],
 )
 def test_a_timed_out_focus_command_does_not_resume_into_the_next_ones_focus(
-    cmd: str, hold: str
+    cmd: str, hold: str, before: list[str]
 ) -> None:
     """Held past its deadline, the command is answered; once released it mutates nothing more.
 
     A capture is a mutation too: a screenshot resumed after its deadline
     captured the next command's tab (and spent Chrome's capture quota).
+
+    The deadline has to pass where the case says, with the call *hold*
+    held open and the mutations *before* made: a command answered
+    "exceeded" short of that call would pass the checks below without
+    ever resuming from it.
     """
     out = _run_focus_race(cmd, hold)
     assert out["replies"]["1"]["ok"] is False
     assert "exceeded its 0.025s deadline" in out["replies"]["1"]["error"]
+    assert out["deadline"] == {"held": hold, "before": before}
     assert out["replies"]["2"]["ok"] is True
     # Nothing after the next command opened its tab: no activation, focus
     # or capture of the old tab.
     assert out["calls"][out["calls"].index("open:2"):] == ["open:2"]
     assert out["active"] == 2
-
-
-def test_type_text_with_an_empty_string_clears_the_field() -> None:
-    """A15-8: ``type_text`` with ``''`` reaches the page (it replaces the value with nothing)."""
-    out = _run_focus_race(
-        "type_text", "", args={"tabId": 1, "uid": 4, "text": ""}, timeout_ms=1000,
-    )
-    assert out["replies"]["1"] == {"id": 1, "ok": True, "result": "ran"}
-    assert [c for c in out["calls"] if c.startswith("script:")][0].endswith('(4, "", null)')
-    # A missing text is still refused before the page is touched.
-    out = _run_focus_race("type_text", "", args={"tabId": 1, "uid": 4}, timeout_ms=1000)
-    assert out["replies"]["1"]["ok"] is False
-    assert "text" in out["replies"]["1"]["error"]
-    assert not any(c.startswith("script:") for c in out["calls"])

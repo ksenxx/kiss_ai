@@ -26,9 +26,8 @@ const {
   rowTitles,
   lastGetHistory: lastRequest,
   freezeClock,
+  FROZEN_NOW_MS,
 } = require('./history_helpers');
-
-const FROZEN_NOW_MS = 1_700_500_000_000;
 
 const SESSIONS = [
   session(1, 'local one', ''),

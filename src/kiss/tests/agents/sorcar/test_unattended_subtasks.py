@@ -11,8 +11,8 @@ prompt job ``5937905c`` dispatched the Slack channel agent with
 full 600 s ``run_agent`` timeout and the cron job reported nothing.  The
 same 10-minute stall repeated on every one of ~18 runs that night.
 
-Two fixes, both exercised here against a real ``SorcarAgent`` driven by a
-local OpenAI-compatible HTTP server:
+Two fixes, both exercised here against a real ``SorcarAgent`` (run directly
+and by a real daemon) driven by a local OpenAI-compatible HTTP server:
 
 * ``ask_user_question`` returns an error at once when the running task is
   unattended (its prompt carries ``UNATTENDED_MARKER``) instead of
@@ -36,14 +36,14 @@ import json
 import tempfile
 import uuid
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar import cron_agent, local_endpoint
 from kiss.agents.sorcar.agent_dispatch import make_run_parallel_tool
+from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.cron_agent import (
     PROMPT_PREAMBLE,
     UNATTENDED_CHILD_PREAMBLE,
@@ -53,40 +53,30 @@ from kiss.agents.sorcar.cron_agent import (
     unattended_child_suffix,
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core.kiss_agent import KISSAgent
 from kiss.tests.agents.third_party_agents.recording_daemon import RecordingDaemon
-from kiss.tests.core.test_budget_enforcement_e2e import (
-    _CHEAP,
-    _read_body,
-    _send_json,
-    _start_server,
-    _tool_call_response,
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+    tool_call_response,
 )
 from kiss.tests.server.test_append_basic_tools import DaemonRunApiHarness
 
 
-def _finish_args(message: dict) -> str:
-    """``finish`` arguments echoing *message*'s content as the summary."""
-    return json.dumps({"success": True, "summary_in_html": str(message.get("content"))})
+class _AskThenFinish:
+    """A local model's turns: ``ask_user_question``, then ``finish`` echoing the
+    tool result the model saw, which is also recorded in :attr:`seen`."""
 
+    def __init__(self) -> None:
+        self.seen: list[str] = []
 
-class _AskThenFinishHandler(BaseHTTPRequestHandler):
-    """First turn: ``ask_user_question``; second turn: ``finish`` echoing the
-    tool result the model saw, so the test can assert on it."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        messages = json.loads(_read_body(self)).get("messages", [])
-        tool_results = [m for m in messages if m.get("role") == "tool"]
-        if tool_results:
-            resp = _tool_call_response("finish", _finish_args(tool_results[-1]), *_CHEAP)
-        else:
-            resp = _tool_call_response(
-                "ask_user_question", json.dumps({"question": "May I post?"}), *_CHEAP
-            )
-        _send_json(self, resp)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+    def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Answer *request*: ask while no tool result came back, then finish with it."""
+        results = [m for m in request.get("messages", []) if m.get("role") == "tool"]
+        if not results:
+            return tool_call_response("ask_user_question", {"question": "May I post?"})
+        self.seen.append(str(results[-1].get("content")))
+        return finish_response(self.seen[-1])
 
 
 def _run_asking_agent(prompt: str) -> tuple[str, list[str]]:
@@ -98,22 +88,22 @@ def _run_asking_agent(prompt: str) -> tuple[str, list[str]]:
         answered.append(question)
         return "yes"
 
-    srv, url = _start_server(_AskThenFinishHandler)
+    model = StandInModelServer(_AskThenFinish())
     try:
         with tempfile.TemporaryDirectory() as td:
             agent = SorcarAgent("unattended-ask")
             result = agent.run(
-                model_name="gpt-4o-mini",
+                model_name=STANDIN_MODEL,
                 prompt_template=prompt,
                 max_steps=4,
                 max_budget=1.0,
                 work_dir=td,
                 verbose=False,
-                model_config={"base_url": url, "api_key": "test-key"},
+                model_config=model.model_config,
                 ask_user_question_callback=answer,
             )
     finally:
-        srv.shutdown()
+        model.stop()
     return result, answered
 
 
@@ -182,10 +172,12 @@ def test_run_parallel_children_of_attended_run_are_untouched(
         assert UNATTENDED_MARKER not in str(call["prompt"])
 
 
-class _Agent:
-    def __init__(self, text: str, is_unattended: bool | None = None) -> None:
-        self.task_description = text
-        self.is_unattended = is_unattended
+def _agent(text: str, is_unattended: bool | None = None) -> ChatSorcarAgent:
+    """A real chat agent working on *text*, stamped *is_unattended* as the daemon does."""
+    agent = ChatSorcarAgent("unattended-predicate")
+    agent.task_description = text
+    agent.is_unattended = is_unattended
+    return agent
 
 
 def test_unattended_helpers() -> None:
@@ -205,12 +197,12 @@ def test_unattended_helpers() -> None:
 def test_is_unattended_positions() -> None:
     """Cron job prompt, appended child suffix, and the chat wrapper around
     each are all recognised; a preamble that only leads the text is not."""
-    assert is_unattended(_Agent(PROMPT_PREAMBLE + "job"))
-    assert is_unattended(_Agent("# Task\n" + PROMPT_PREAMBLE + "job"))
-    assert not is_unattended(_Agent(UNATTENDED_CHILD_PREAMBLE + "\n\nchild"))
-    assert is_unattended(_Agent("child" + unattended_child_suffix("")))
+    assert is_unattended(_agent(PROMPT_PREAMBLE + "job"))
+    assert is_unattended(_agent("# Task\n" + PROMPT_PREAMBLE + "job"))
+    assert not is_unattended(_agent(UNATTENDED_CHILD_PREAMBLE + "\n\nchild"))
+    assert is_unattended(_agent("child" + unattended_child_suffix("")))
     assert is_unattended(
-        _Agent("## Previous tasks\n\nold\n\n---\n\n# Task (work on it now)\n\n"
+        _agent("## Previous tasks\n\nold\n\n---\n\n# Task (work on it now)\n\n"
                + "child" + unattended_child_suffix(""))
     )
 
@@ -218,14 +210,14 @@ def test_is_unattended_positions() -> None:
 def test_is_unattended_rejects_quotes_and_history() -> None:
     """A task that quotes the sentence, or chat history holding a whole cron
     prompt, does not make the current task unattended."""
-    assert not is_unattended(_Agent(f'Explain this sentence: "{UNATTENDED_MARKER}"'))
-    assert not is_unattended(_Agent("Analyse the preamble: " + UNATTENDED_CHILD_PREAMBLE + " ok?"))
+    assert not is_unattended(_agent(f'Explain this sentence: "{UNATTENDED_MARKER}"'))
+    assert not is_unattended(_agent("Analyse the preamble: " + UNATTENDED_CHILD_PREAMBLE + " ok?"))
     history = (
         "## Previous tasks and results from the chat session for reference\n\n"
         + PROMPT_PREAMBLE + "old job\n\nresult: " + UNATTENDED_CHILD_PREAMBLE
         + "\n\n---\n\n# Task (work on it now)\n\nnew interactive task"
     )
-    assert not is_unattended(_Agent(history))
+    assert not is_unattended(_agent(history))
     assert not is_unattended(object())
     assert not is_unattended(None)
 
@@ -234,8 +226,8 @@ def test_is_unattended_prefers_the_daemons_verdict() -> None:
     """A stamped ``is_unattended`` wins over the current text: a cron prompt job
     whose SEA ``prompt()`` replaced the preamble by a constant stays unattended,
     and an attended task that happens to carry the text does not become one."""
-    assert is_unattended(_Agent("Produce the recommendations report.", is_unattended=True))
-    assert not is_unattended(_Agent(PROMPT_PREAMBLE + "job", is_unattended=False))
+    assert is_unattended(_agent("Produce the recommendations report.", is_unattended=True))
+    assert not is_unattended(_agent(PROMPT_PREAMBLE + "job", is_unattended=False))
 
 
 class DaemonStampsTheVerdict(DaemonRunApiHarness):
@@ -257,25 +249,17 @@ class DaemonStampsTheVerdict(DaemonRunApiHarness):
         '''
 
     def _run_asking(self, prompt: str, sea_path: str) -> tuple[list[str], list[str]]:
-        """Run *prompt* with an executor stub that calls ``ask_user_question``.
+        """Run *prompt* on a local model that calls ``ask_user_question``, then ``finish``.
 
         Every ``askUser`` event the connection sees is answered ``yes``.
 
         Returns:
-            ``(tool results the stub saw, questions the connection saw)``.
+            ``(tool results the model saw, questions the connection saw)``.
         """
-        results: list[str] = []
         questions: list[str] = []
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                return ""
-            tools = {getattr(t, "__name__", ""): t for t in kwargs.get("tools") or []}
-            results.append(str(tools["ask_user_question"]("May I post?")))
-            self_agent.step_count = 1
-            return "success: true\nis_continue: false\nsummary: agent ok\n"
-
-        cast(Any, KISSAgent).run = stub_run
+        responder = _AskThenFinish()
+        model = StandInModelServer(responder)
+        self.addCleanup(model.stop)
         tab_id = f"ask-{uuid.uuid4().hex}"
         ws = local_endpoint.connect(Path(self.endpoint_file), open_timeout=60)
         try:
@@ -286,7 +270,8 @@ class DaemonStampsTheVerdict(DaemonRunApiHarness):
                 "tabId": tab_id,
                 "taskId": uuid.uuid4().hex,
                 "workDir": self.repo,
-                "model": "",
+                "model": STANDIN_MODEL,
+                "modelConfig": model.model_config,
                 "useWebTools": False,
                 "classifyTasks": False,
             }))
@@ -303,7 +288,7 @@ class DaemonStampsTheVerdict(DaemonRunApiHarness):
                 if event.get("running"):
                     started = True
                 elif started:
-                    return results, questions
+                    return responder.seen, questions
         finally:
             ws.close()
 
@@ -317,4 +302,5 @@ class DaemonStampsTheVerdict(DaemonRunApiHarness):
         self.assertIn("runs unattended", results[0])
         results, questions = self._run_asking("/replaces_prompt_sea typed", sea_path)
         self.assertEqual(questions, ["May I post?"])
-        self.assertEqual(results, ["yes"])
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].startswith("yes"), results[0])

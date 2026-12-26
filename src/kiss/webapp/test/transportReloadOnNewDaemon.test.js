@@ -263,14 +263,14 @@ async function main() {
   // A command posted during an outage is flushed on the reconnect and
   // awaits the server's pong; a new daemon seen meanwhile waits for it.
   sockets[10].fireClose();
-  window.acquireTransport().postMessage({type: 'setWorkDir', workDir: '/w'});
+  window.acquireTransport().postMessage({type: 'getFiles', prefix: 'a'});
   openNext(sockets, timers, 10);
   answers.push({instance: 'daemon-C', version: '2026.10.23'});
   authOk(sockets[11]);
   await settle();
   let sent = frames(sockets[11]);
   assert.ok(
-    sent.some(f => f.type === 'setWorkDir'),
+    sent.some(f => f.type === 'getFiles'),
     'the batch was flushed',
   );
   assert.ok(
@@ -291,7 +291,7 @@ async function main() {
   await settle();
   sent = frames(sockets[12]);
   assert.ok(
-    sent.some(f => f.type === 'setWorkDir'),
+    sent.some(f => f.type === 'getFiles'),
     'the batch is re-sent',
   );
   assert.strictEqual(reloads.length, 1, 'still waiting for the pong');
@@ -348,6 +348,37 @@ async function main() {
   );
   sockets[14].fireMessage({type: 'pong'});
   assert.strictEqual(reloads.length, 3, 'the new daemon reloads the page');
+
+  // A new daemon's answer that lands while the socket is CLOSING (its
+  // onclose has not fired) reloads nothing: a command posted meanwhile
+  // waits for the next connection, which asks again and reloads once
+  // that command is confirmed.
+  reconnect(sockets, timers, 14);
+  let answerClosing = null;
+  answers.push(() => new Promise(r => (answerClosing = r)));
+  authOk(sockets[15]);
+  await settle();
+  sockets[15].readyState = window.WebSocket.CLOSING;
+  window.acquireTransport().postMessage({type: 'getHistory'});
+  answerClosing({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({instance: 'daemon-E'}),
+  });
+  await settle();
+  assert.strictEqual(reloads.length, 3, 'a CLOSING socket reloads nothing');
+  sockets[15].fireClose();
+  openNext(sockets, timers, 15);
+  answers.push({instance: 'daemon-E'});
+  authOk(sockets[16]);
+  await settle();
+  assert.ok(
+    frames(sockets[16]).some(f => f.type === 'getHistory'),
+    'the command posted while CLOSING is flushed',
+  );
+  assert.strictEqual(reloads.length, 3, 'the reload waits for its pong');
+  sockets[16].fireMessage({type: 'pong'});
+  assert.strictEqual(reloads.length, 4, 'the pong releases the reload');
   window.close();
   console.log('transportReloadOnNewDaemon.test.js: all tests passed');
 }

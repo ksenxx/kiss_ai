@@ -31,30 +31,54 @@ from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
 
 
+def _wait_for(marker: Path) -> None:
+    """Wait up to 30 s for *marker* to exist; fail if it never does."""
+    deadline = time.monotonic() + 30
+    while not marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert marker.exists(), f"the slow SEA never got to {marker.name}"
+
+
 @pytest.fixture
 def slow_picker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """Register a user SEA whose ``on_picked_as_model`` blocks for 30 s; yield its name."""
+    """Register a user SEA whose ``on_picked_as_model`` blocks until released; yield its name.
+
+    The hook touches ``tmp_path/picked`` when it starts and returns once
+    ``tmp_path/release`` exists (at most 30 s); teardown releases it and
+    joins the hook thread, so no hook outlives the test.
+    """
+    picked, release = tmp_path / "picked", tmp_path / "release"
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("KISS_HOME", str(home))
     sea_dir = tmp_path / "user_seas" / "slowpicker"
     sea_dir.mkdir(parents=True)
     (sea_dir / "slowpicker_sea.py").write_text(
-        "import time\n"
+        "import time\nfrom pathlib import Path\n"
         "from kiss.agents.seas.base.base_sea import BaseSea\n\n\n"
         "class Sea(BaseSea):\n"
         "    def description(self):\n        return 'slow picker'\n"
         "    def register_as_model(self):\n        return True\n"
         "    def on_picked_as_model(self, work_dir):\n"
-        "        time.sleep(30)\n        return 'done'\n",
+        f"        Path({str(picked)!r}).touch()\n"
+        "        deadline = time.monotonic() + 30\n"
+        f"        while not Path({str(release)!r}).exists() and time.monotonic() < deadline:\n"
+        "            time.sleep(0.02)\n"
+        "        return 'done'\n",
         encoding="utf-8",
     )
     (home / "SEAS.md").write_text(f"{tmp_path / 'user_seas'}\n", encoding="utf-8")
     reset_sea_registry()
     sea_commands.refresh_registry()
     assert sea_commands.model_sea("slowpicker") == (sea_dir / "slowpicker_sea.py").resolve()
-    yield "slowpicker"
-    reset_sea_registry()
+    try:
+        yield "slowpicker"
+    finally:
+        release.touch()
+        for thread in threading.enumerate():
+            if thread.name == "sea-picked-hook":
+                thread.join(10)
+        reset_sea_registry()
 
 
 def test_forced_stop_lands_while_the_hook_is_still_running(
@@ -72,15 +96,19 @@ def test_forced_stop_lands_while_the_hook_is_still_running(
 
     thread = threading.Thread(target=task_thread, daemon=True)
     thread.start()
-    time.sleep(0.5)
-    assert thread.ident is not None
-    injected = time.monotonic()
-    assert inject_async_exception(thread.ident, KeyboardInterrupt) == 1
-    thread.join(timeout=20)
-    assert not thread.is_alive(), "the join never let the Stop land"
-    assert "interrupted" in outcome, outcome
-    landed = float(outcome["interrupted"]) - injected  # type: ignore[arg-type]
-    assert landed < 1.5, f"Stop deferred by the unsliced join: landed after {landed:.1f} s"
+    try:
+        _wait_for(tmp_path / "picked")  # the hook runs: the task thread waits for it
+        assert thread.ident is not None
+        injected = time.monotonic()
+        assert inject_async_exception(thread.ident, KeyboardInterrupt) == 1
+        thread.join(timeout=20)
+        assert not thread.is_alive(), "the join never let the Stop land"
+        assert "interrupted" in outcome, outcome
+        landed = float(outcome["interrupted"]) - injected  # type: ignore[arg-type]
+        assert landed < 1.5, f"Stop deferred by the unsliced join: landed after {landed:.1f} s"
+    finally:
+        (tmp_path / "release").touch()  # a task thread a failure left waiting returns
+        thread.join(10)
 
 
 def _list_models(outcome: dict[str, object]) -> None:
@@ -117,10 +145,7 @@ def test_forced_stop_lands_while_a_listing_waits_for_a_registration(
     thread = threading.Thread(target=_list_models, args=(outcome,), daemon=True)
     thread.start()
     try:
-        deadline = time.monotonic() + 30
-        while not started.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert started.exists(), "the listing never got to the slow script"
+        _wait_for(started)
         assert thread.ident is not None
         injected = time.monotonic()
         assert inject_async_exception(thread.ident, KeyboardInterrupt) == 1

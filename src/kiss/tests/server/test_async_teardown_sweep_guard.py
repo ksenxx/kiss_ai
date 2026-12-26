@@ -16,15 +16,18 @@ process with SIGSEGV (observed order-dependently in large
 tearing down while ``_recover_orphaned_tasks`` was mid-SQL).
 
 These tests drive the real race in a pytest subprocess.  The scenario
-seeds enough genuine orphan sentinel rows that the real sweep spawned
-by ``AgentServer.__init__`` demonstrably outlives the test body, then
-tears down exactly like the production fixtures do:
+holds the real sweep spawned by ``AgentServer.__init__`` at the entry
+of its thread body (a :class:`~kiss.tests.server.pause.Pause`), so it
+provably outlives the test body, and lets it go only when the guard's
+``join_orphan_sweeps`` starts:
 
-* run WITH the root conftest guard loaded — the sweep must already be
-  finished when the ``asyncTearDown`` body runs, so the run passes;
-* run WITHOUT the guard — the scenario's teardown observes the sweep
-  still alive (or the interpreter dies outright), proving the scenario
-  reproduces the pre-fix crash window and the guard is what closes it.
+* run WITH the root conftest guard loaded — the guard releases and
+  joins the sweep, which has ended when the ``asyncTearDown`` body
+  runs, so the run passes;
+* run WITHOUT the guard — the scenario's teardown observes the held
+  sweep still alive and fails with the race marker, proving the
+  scenario opens the pre-fix crash window and the guard is what
+  closes it.
 
 No mocks: the subprocess uses the real ``AgentServer``, the real
 sweep thread, and the real SQLite database.
@@ -43,22 +46,33 @@ _RACE_MARKER = "orphan-task-sweep still running when asyncTearDown body started"
 
 _SCENARIO_SOURCE = f'''
 """Race scenario: async fixture teardown vs. the real orphan sweep."""
+import sys
 import tempfile
 import threading
-import time
 import unittest
-import uuid
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 from kiss.server.server import AgentServer
+from kiss.tests.server.pause import Pause, Pauses, any_call
 
-# Enough sentinel rows that the sweep (per-row liveness probe, per-row
-# forensic queries and log lines, then one bulk UPDATE) runs for around
-# a second — the gap between an instant test body and its teardown is
-# a few milliseconds, so without the conftest guard the sweep is still
-# mid-SQL when asyncTearDown runs.
-N_SENTINEL_ROWS = 60_000
+# The sweep thread is held at the entry of its body until the guard
+# starts joining it (or the teardown lets it go).
+SWEEP = Pause(AgentServer._run_orphan_sweep.__code__, any_call)
+
+
+def release_sweep(_frame_locals: dict) -> bool:
+    """At the guard's entry: let the held sweep go on, never hold the guard."""
+    SWEEP.release()
+    return False
+
+
+def pauses() -> Pauses:
+    """The sweep hold, plus the guard's release when the guard is loaded."""
+    guard = sys.modules.get("kiss.tests.conftest")
+    if guard is None:
+        return Pauses(SWEEP)
+    return Pauses(SWEEP, Pause(guard.join_orphan_sweeps.__code__, release_sweep))
 
 
 class SweepTeardownRace(unittest.IsolatedAsyncioTestCase):
@@ -69,42 +83,30 @@ class SweepTeardownRace(unittest.IsolatedAsyncioTestCase):
         kiss_dir = Path(tempfile.mkdtemp(prefix="kiss_sweep_race_"))
         th._KISS_DIR = kiss_dir
         th._DB_PATH = kiss_dir / "history.db"
-        db = th._get_db()
-        old_ts = time.time() - 3600.0
-        rows = [
-            (
-                uuid.uuid4().hex,
-                old_ts,
-                "orphaned task %d" % i,
-                "Agent Failed Abruptly",
-                "dead-owner-%d" % i,
-            )
-            for i in range(N_SENTINEL_ROWS)
-        ]
-        with th._rw_lock.write_lock(), th._immediate_txn(db):
-            db.executemany(
-                "INSERT INTO task_history "
-                "(id, timestamp, task, result, owner) VALUES (?, ?, ?, ?, ?)",
-                rows,
-            )
+        self._pauses = pauses().__enter__()
         # Spawns the real "orphan-task-sweep" daemon thread.
         self.server = AgentServer()
+        assert SWEEP.paused.wait(30), "the sweep thread never started"
 
     async def test_teardown_races_the_sweep(self) -> None:
-        """Finish immediately, while the sweep is still walking rows."""
+        """Finish at once, while the sweep is held at its entry."""
 
     async def asyncTearDown(self) -> None:
-        alive = [
-            t
-            for t in threading.enumerate()
-            if t.name == "orphan-task-sweep" and t.is_alive()
-        ]
-        assert not alive, "{_RACE_MARKER}"
-        # The exact pattern the production async fixtures use — closing
-        # the module-global connection, which may belong to the sweep
-        # thread.  Safe only because the guard joined the sweep above.
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self._saved
+        try:
+            alive = [
+                t
+                for t in threading.enumerate()
+                if t.name == "orphan-task-sweep" and t.is_alive()
+            ]
+            assert not alive, "{_RACE_MARKER}"
+            assert not SWEEP.expired, "the guard never released the sweep"
+        finally:
+            self._pauses.__exit__(None, None, None)
+            self.server._orphan_sweep_thread.join(timeout=30)
+            # The production async fixtures' close of this thread's
+            # connection, then the paths restored.
+            th._close_thread_db()
+            th._DB_PATH, th._KISS_DIR = self._saved
 '''
 
 
@@ -154,23 +156,19 @@ class TestAsyncTeardownSweepGuard(unittest.TestCase):
     def test_unguarded_scenario_detects_the_race(self) -> None:
         """Without the guard the sweep outlives the test body.
 
-        The scenario either fails its liveness assertion (the sweep is
-        provably still running when ``asyncTearDown`` starts — the
-        pre-fix crash window) or, if the close wins the race at the C
-        level, kills the interpreter outright.  Either way the exit
-        status is non-zero, proving the scenario genuinely exercises
-        the race the guard exists to close.
+        The scenario fails its liveness assertion with the race marker:
+        the held sweep is still running when ``asyncTearDown`` starts,
+        the pre-fix crash window the guard exists to close.
         """
         result = _run_scenario(guarded=False)
-        self.assertNotEqual(
+        self.assertEqual(
             result.returncode,
-            0,
-            "scenario passed without the guard — the race window "
-            f"was not reproduced:\n{result.stdout}\n{result.stderr}",
+            1,
+            "the unguarded scenario did not fail its test:\n"
+            f"rc={result.returncode}\n{result.stdout}\n{result.stderr}",
         )
-        crashed = result.returncode < 0
         self.assertTrue(
-            crashed or _RACE_MARKER in result.stdout + result.stderr,
+            _RACE_MARKER in result.stdout + result.stderr,
             "scenario failed for an unrelated reason:\n"
             f"rc={result.returncode}\n{result.stdout}\n{result.stderr}",
         )

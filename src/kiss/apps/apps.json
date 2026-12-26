@@ -1,0 +1,16 @@
+{
+  "styles": ["kit/appKit.css"],
+  "scripts": [
+    "kit/appKit.js",
+    "explorer/explorerApp.js",
+    "source_control/sourceControlApp.js",
+    "machines/machinesPane.js",
+    "machines/machinesApp.js",
+    "skills/skillsApp.js",
+    "extensions/extensionsApp.js",
+    "plugins/pluginsApp.js",
+    "connectors/connectorsApp.js",
+    "schedule/scheduleApp.js",
+    "spend/spendApp.js"
+  ]
+}

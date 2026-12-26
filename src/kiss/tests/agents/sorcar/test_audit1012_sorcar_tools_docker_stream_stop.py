@@ -16,7 +16,9 @@ container-side process, so ``bash -c "sleep 20; touch marker"`` went on to
 create the marker after the tool had reported itself interrupted.
 
 Every test drives a real container through the real daemon; the Stop is
-delivered through the real :mod:`kiss.core.tool_interrupt` machinery.
+delivered through the real :mod:`kiss.core.tool_interrupt` machinery, and
+only once the command is seen running in the container: a Stop that
+lands before the exec has started interrupts nothing.
 """
 
 from __future__ import annotations
@@ -24,8 +26,6 @@ from __future__ import annotations
 import threading
 import time
 import unittest
-
-import docker
 
 from kiss.agents.sorcar.docker_manager import DockerManager
 from kiss.core.tool_interrupt import (
@@ -36,28 +36,28 @@ from kiss.core.tool_interrupt import (
     register_tool_call,
     unregister_tool_call,
 )
-
-#: Counts container processes whose command line mentions ``sleep 20``,
-#: reading /proc directly because the slim image ships no ``ps``.
-_COUNT_SLEEP_20 = (
-    "count=0\n"
-    "for d in /proc/[0-9]*; do\n"
-    '  args=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null)\n'
-    # The needle is spelled in two pieces so this script's own command
-    # line (which is itself a container process) never matches.
-    '  case "$args" in *"sle""ep 20"*) count=$((count + 1));; esac\n'
-    "done\n"
-    "echo $count"
+from kiss.tests.agents.sorcar.docker_test_containers import (
+    IMAGE,
+    count_processes_script,
+    is_docker_available,
 )
 
 
-def is_docker_available() -> bool:
-    """Return whether a Docker daemon answers."""
-    try:
-        docker.from_env().ping()
-        return True
-    except Exception:
-        return False
+def _count_sleeps_script(seconds: int) -> str:
+    """Return a shell script printing how many processes have the whole argv ``sleep <seconds>``.
+
+    Unlike :func:`count_processes_script` it does not count a shell
+    whose command line merely contains the text.
+    """
+    return (
+        "count=0\n"
+        "for d in /proc/[0-9]*; do\n"
+        # ``2>`` before ``<``: a process gone since the glob listed it prints no error line.
+        '  args=$(tr "\\0" " " 2>/dev/null < "$d/cmdline")\n'
+        f'  if [ "$args" = "sleep {seconds} " ]; then count=$((count + 1)); fi\n'
+        "done\n"
+        "echo $count"
+    )
 
 
 @unittest.skipUnless(is_docker_available(), "Docker daemon is not running")
@@ -68,7 +68,7 @@ class TestDockerBashStop(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.env = DockerManager("python:3.11-slim")
+        cls.env = DockerManager(IMAGE)
         cls.env.open()
 
     @classmethod
@@ -79,93 +79,123 @@ class TestDockerBashStop(unittest.TestCase):
         self.env.stream_callback = None
         self.env.stop_event = None
 
-    def _interrupted_bash(self, marker: str) -> tuple[dict[str, object], float]:
-        """Run ``sleep 20; touch marker`` as a tool call and Stop it after 1 s.
+    def _run_slow_bash(self, seconds: int, marker: str, outcome: dict[str, object]) -> None:
+        """Worker body: run ``sleep <seconds>; touch <marker>`` as a tool call; note how it ends."""
+        token = new_tool_call("Bash")
+        register_tool_call(token)
+        try:
+            try:
+                outcome["result"] = self.env.Bash(
+                    f"sleep {seconds}; touch {marker}",
+                    "slow",
+                    timeout_seconds=60,
+                )
+                end_tool_call(token)
+            except ToolCallInterrupted:
+                outcome["interrupted"] = True
+        finally:
+            unregister_tool_call(token)
+
+    def _wait_for_processes(self, seconds: int, running: bool) -> None:
+        """Poll the container until ``sleep <seconds>`` runs in it, or nothing of the command does.
+
+        Running is the ``sleep`` process itself, counted by its whole
+        argv: the shell that is about to start it has the text in its
+        command line too.  Gone is that shell as well, so there every
+        command line with the text counts.  Only a number is a count:
+        an error text of the counting call is polled past and reported
+        at the deadline.  Each test sleeps for a number of seconds of
+        its own, so a command a previous test left behind is not taken
+        for this one's.
+        """
+        if running:
+            script = _count_sleeps_script(seconds)
+        else:
+            script = count_processes_script("sle", f"ep {seconds}")
+        deadline = time.monotonic() + 30
+        output = ""
+        while time.monotonic() < deadline:
+            output = self.env.Bash(script, "count processes").strip()
+            count = output.rpartition("\n")[2]
+            if count.isdigit() and (int(count) > 0) == running:
+                return
+            time.sleep(0.2)
+        self.fail(f"{output!r} counting sleep {seconds}, running expected: {running}")
+
+    def _stopped_bash(
+        self, seconds: int, marker: str, stop: threading.Event | None = None,
+    ) -> tuple[dict[str, object], float]:
+        """Run ``sleep <seconds>; touch <marker>`` and Stop it once it runs in the container.
+
+        The Stop is *stop*, the task's stop event, when given, and an
+        interrupt of the worker's tool call otherwise.  The worker is
+        joined whatever happens, for longer than the command takes by
+        itself, so it never shares the class container with the next
+        test.
 
         Returns:
-            The outcome dict (``{"interrupted": True}`` on success) and
-            the seconds the tool call took to return after the Stop.
+            The outcome dict (``{"interrupted": True}`` for an
+            interrupted tool call, the result text of a stopped task)
+            and the seconds ``Bash`` took to return after the Stop.
         """
         outcome: dict[str, object] = {}
-
-        def run() -> None:
-            token = new_tool_call("Bash")
-            register_tool_call(token)
-            try:
-                try:
-                    outcome["result"] = self.env.Bash(
-                        f"sleep 20; touch {marker}",
-                        "slow",
-                        timeout_seconds=60,
-                    )
-                    end_tool_call(token)
-                except ToolCallInterrupted:
-                    outcome["interrupted"] = True
-            finally:
-                unregister_tool_call(token)
-
-        thread = threading.Thread(target=run, daemon=True)
-        thread.start()
-        time.sleep(1.0)
-        assert thread.ident is not None
-        started = time.monotonic()
-        self.assertTrue(interrupt_tool_call(thread.ident, "Bash"))
-        thread.join(timeout=30)
-        elapsed = time.monotonic() - started
-        self.assertFalse(thread.is_alive(), "Bash ignored the Stop for 30 s")
+        self.env.stop_event = stop
+        worker = threading.Thread(
+            target=self._run_slow_bash, args=(seconds, marker, outcome), daemon=True,
+        )
+        worker.start()
+        try:
+            self._wait_for_processes(seconds, running=True)
+            stopped_at = time.monotonic()
+            if stop is not None:
+                stop.set()
+            else:
+                assert worker.ident is not None
+                self.assertTrue(interrupt_tool_call(worker.ident, "Bash"))
+        finally:
+            worker.join(timeout=30)
+            self.env.stop_event = None  # the checks that follow run in the same container
+        elapsed = time.monotonic() - stopped_at
+        self.assertFalse(worker.is_alive(), "Bash ignored the Stop for 30 s")
         return outcome, elapsed
 
-    def _assert_marker_never_appears(self, marker: str) -> None:
-        # The Stop must have killed ``bash -c "sleep 20; touch ..."``
-        # inside the container, not just abandoned it.
-        time.sleep(1)
-        alive = self.env.Bash(_COUNT_SLEEP_20, "count leftover processes")
-        self.assertEqual(alive.strip().splitlines()[-1], "0", alive)
+    def _assert_killed(self, seconds: int, marker: str) -> None:
+        """The Stop killed ``bash -c "sleep <seconds>; touch ..."`` in the container.
+
+        Not just abandoned: a shell that outlived its ``sleep`` goes on
+        to ``touch`` before it ends, so the marker is looked for once
+        nothing of the command runs any more.
+        """
+        self._wait_for_processes(seconds, running=False)
         self.assertIn("No such file", self.env.Bash(f"ls {marker}", "check"))
 
     def test_streaming_bash_stops_promptly_and_kills_exec(self) -> None:
         streamed: list[str] = []
         self.env.stream_callback = streamed.append
-        outcome, elapsed = self._interrupted_bash("/tmp/stream-stop-marker")
+        outcome, elapsed = self._stopped_bash(20, "/tmp/stream-stop-marker")
         self.assertEqual(outcome, {"interrupted": True})
         self.assertLess(elapsed, 10, elapsed)
-        self._assert_marker_never_appears("/tmp/stream-stop-marker")
+        self._assert_killed(20, "/tmp/stream-stop-marker")
 
     def test_non_streaming_bash_stops_promptly_and_kills_exec(self) -> None:
-        outcome, elapsed = self._interrupted_bash("/tmp/plain-stop-marker")
+        outcome, elapsed = self._stopped_bash(21, "/tmp/plain-stop-marker")
         self.assertEqual(outcome, {"interrupted": True})
         self.assertLess(elapsed, 10, elapsed)
-        self._assert_marker_never_appears("/tmp/plain-stop-marker")
+        self._assert_killed(21, "/tmp/plain-stop-marker")
 
     def test_streaming_bash_honours_task_stop_event(self) -> None:
         streamed: list[str] = []
         self.env.stream_callback = streamed.append
-        stop = threading.Event()
-        self.env.stop_event = stop
-        threading.Timer(1.0, stop.set).start()
-        started = time.monotonic()
-        result = self.env.Bash("sleep 20; touch /tmp/event-stop-marker", "slow", timeout_seconds=60)
-        elapsed = time.monotonic() - started
-        self.env.stop_event = None
+        outcome, elapsed = self._stopped_bash(22, "/tmp/event-stop-marker", threading.Event())
         self.assertLess(elapsed, 10, elapsed)
-        self.assertIn("Killed: the task was stopped.", result)
-        self._assert_marker_never_appears("/tmp/event-stop-marker")
+        self.assertIn("Killed: the task was stopped.", str(outcome.get("result")))
+        self._assert_killed(22, "/tmp/event-stop-marker")
 
     def test_non_streaming_bash_honours_task_stop_event(self) -> None:
-        stop = threading.Event()
-        self.env.stop_event = stop
-        threading.Timer(1.0, stop.set).start()
-        started = time.monotonic()
-        result = self.env.Bash(
-            "sleep 20; touch /tmp/event-stop-marker2",
-            "slow",
-            timeout_seconds=60,
-        )
-        elapsed = time.monotonic() - started
-        self.env.stop_event = None
+        outcome, elapsed = self._stopped_bash(23, "/tmp/event-stop-marker2", threading.Event())
         self.assertLess(elapsed, 10, elapsed)
-        self.assertIn("Killed: the task was stopped.", result)
-        self._assert_marker_never_appears("/tmp/event-stop-marker2")
+        self.assertIn("Killed: the task was stopped.", str(outcome.get("result")))
+        self._assert_killed(23, "/tmp/event-stop-marker2")
 
 
 if __name__ == "__main__":

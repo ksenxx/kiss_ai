@@ -26,7 +26,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from kiss.core import config as config_module
-from kiss.core import model_access
+from kiss.core import model_access, user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_error import KISSError
@@ -110,6 +110,22 @@ class ModelInfo:
         # billed and sized by; ``None`` for every other model (set by
         # _load_catalog_file; see _loaded_model_info).
         self.catalog_own: ModelInfo | None = None
+        # True for a catalog name whose catalog value is no usable entry,
+        # so that the entry of ``MY_MODELS.json`` under the name stands in
+        # for it: without that entry the name is no model (set by
+        # _load_catalog_file; see _callers_entry).
+        self.rescued = False
+        # Set on an entry that a custom model of ``MY_MODELS.json`` (an
+        # entry with an endpoint) shaped when the table was loaded, as an
+        # entry of its own or as the base mirrored onto a generated alias:
+        # the registry key of that custom model and what its entry stated
+        # apart from the endpoint (see _statement and _endpoint_withheld).
+        self.loaded_endpoint: tuple[str, dict[str, Any]] | None = None
+        # Set on a Bedrock profile whose ``claude-*`` entry the registry
+        # overrides: this entry with its prices measured against the
+        # catalog's own ``claude-*`` entry instead (see
+        # _keep_catalog_measured and _callers_entry).
+        self.catalog_measured: ModelInfo | None = None
 
 
 PACKAGE_MODEL_INFO_PATH = Path(__file__).parent / "MODEL_INFO.json"
@@ -259,6 +275,27 @@ def _seed_my_models_file() -> None:
         logger.debug("Exception caught", exc_info=True)
 
 
+class _Registry(dict[str, dict[str, Any]]):
+    """The model entries of ``MY_MODELS.json`` by one reading, and the shares asked beside it.
+
+    What a guest of the machine reads of a name is decided by the
+    registry and by what the owner shared with them
+    (:func:`kiss.core.model_access.custom_model_usable`), and one lookup
+    asks about a share more than once.  The owner may change it
+    meanwhile, so each answer is kept with the reading it was first
+    asked beside (:func:`_may_use`): what is decided by one reading of
+    the registry is decided by one state of each share.
+
+    Attributes:
+        shared: Whether a custom model is a guest's to use, by guest and
+            by the name it is listed under.
+    """
+
+    def __init__(self, entries: dict[str, dict[str, Any]]) -> None:
+        super().__init__(entries)
+        self.shared: dict[tuple[str, str], bool] = {}
+
+
 def _read_my_models() -> dict[str, dict[str, Any]]:
     """Return parsed model entries from ``~/.kiss/MY_MODELS.json``.
 
@@ -271,18 +308,23 @@ def _read_my_models() -> dict[str, dict[str, Any]]:
       ``ValueError`` subclasses).
     * The top-level value is not a JSON object.
 
+    The entries are those of :func:`_model_entries`.
+    """
+    return _model_entries(_read_my_models_file() or {})
+
+
+def _model_entries(raw: dict[str, Any]) -> _Registry:
+    """Return the model entries of *raw*, the parsed ``MY_MODELS.json`` object.
+
     Filters out any key starting with ``_`` (documentation / inert
     example entries) and any value that is not a JSON object, so
     documentation lists and stray scalars never reach the model table.
     """
-    raw = _read_my_models_file()
-    if raw is None:
-        return {}
-    return {
+    return _Registry({
         name: entry
         for name, entry in raw.items()
         if not name.startswith("_") and isinstance(entry, dict)
-    }
+    })
 
 
 MY_MODELS_LOCK_TIMEOUT = 30.0
@@ -311,6 +353,21 @@ must never flock the sidecar through two descriptors at once.
 """
 
 
+def _registry_file() -> Path:
+    """Return the file an edit of ``MY_MODELS.json`` reads and replaces.
+
+    The registry, or the file it names when it is a symlink to one (a
+    registry kept in a dotfiles checkout): the link stays, the file
+    takes the edit.
+    """
+    path = USER_MY_MODELS_PATH
+    if path.is_symlink():
+        real = Path(os.path.realpath(path))
+        if real.is_file():
+            return real
+    return path
+
+
 @contextlib.contextmanager
 def _my_models_flock() -> Iterator[Path]:
     """Hold the cross-process flock guarding ``MY_MODELS.json`` edits.
@@ -323,26 +380,23 @@ def _my_models_flock() -> Iterator[Path]:
     old inode would not exclude a writer that opens the new one.  Same
     technique as ``user_config._api_keys_store_flock``.
 
-    A registry that is a symlink to a file is rewritten through the link
-    (:func:`atomic_write_text`), so the sidecar stands next to that file:
-    two homes linking one registry take one lock, not one each.
+    A registry that is a symlink to a file is edited in that file
+    (:func:`_registry_file`), so the sidecar stands next to it: two
+    homes linking one registry take one lock, not one each.
 
     Callers must already hold :data:`_MY_MODELS_EDIT_LOCK`.
 
     Yields:
-        The file the edit reads and rewrites: the registry, or the file
-        its symlink names.  Resolved once, so an edit never reads one
-        file and rewrites another under the first one's lock.
+        The file the edit reads and replaces.  Resolved once, so an edit
+        never reads one file and replaces another under the first one's
+        lock (:func:`_write_my_models_file` refuses a registry that is
+        another file by then).
 
     Raises:
         TimeoutError: another process held the sidecar for longer than
             :data:`MY_MODELS_LOCK_TIMEOUT`.
     """
-    path = USER_MY_MODELS_PATH
-    if path.is_symlink():
-        real = Path(os.path.realpath(path))
-        if real.is_file():
-            path = real
+    path = _registry_file()
     lock_path = path.with_name("." + path.name + ".kiss.lock")
     with exclusive_file_lock(lock_path, timeout=MY_MODELS_LOCK_TIMEOUT):
         yield path
@@ -361,54 +415,125 @@ every entry the settings panel creates carries them.
 """
 
 
-def _read_my_models_file(path: Path | None = None) -> dict[str, Any] | None:
-    """Return the full parsed ``MY_MODELS.json`` object (auto-seeded).
+def _read_my_models_bytes(path: Path) -> bytes:
+    """Return what the registry file *path* holds (auto-seeded), ``b""`` when it cannot be read.
 
-    An edit reads *path*, the file its lock guards (:func:`_my_models_flock`).
+    An edit reads the file its lock guards (:func:`_my_models_flock`).
+    A replace in flight (:func:`_write_my_models_file` in another thread
+    or process) is waited out: on Windows the open fails for its
+    duration, and a reader that took that for a corrupt file ran a
+    custom model against the default provider.  A named pipe there is
+    unreadable too: opened plainly, it held the import (and an edit,
+    under its locks) for good.
+    """
+    _seed_my_models_file()
+    try:
+        return read_bytes_waiting_for_writer(path, regular_only=True)
+    except OSError:
+        logger.debug("Unreadable %s", path, exc_info=True)
+        return b""
+
+
+def _parse_my_models(data: bytes) -> dict[str, Any] | None:
+    """Return the JSON object the registry bytes *data* hold, ``None`` when they hold none.
 
     Unlike :func:`_read_my_models`, keeps ``_``-prefixed documentation
     keys and non-dict values so a rewrite preserves them byte-for-value.
-    Returns ``None`` when the file is unreadable, corrupt, or not a
+    ``None`` for a file that is unreadable (no bytes), corrupt, or not a
     JSON object — the CRUD writers refuse to touch such a file, because
     "recovering" it by rewriting would silently destroy whatever the
-    user's hand-edited registry still holds.  A replace in flight
-    (:func:`_write_my_models_file` in another thread or process) is
-    waited out: on Windows the open fails for its duration, and a
-    reader that took that for a corrupt file ran a custom model against
-    the default provider.
+    user's hand-edited registry still holds.  A registry nested deeper
+    than JSON is decoded is corrupt.
     """
-    _seed_my_models_file()
-    path = path or USER_MY_MODELS_PATH
     try:
-        raw = json.loads(read_bytes_waiting_for_writer(path).decode("utf-8"))
-    except (OSError, ValueError):
-        logger.debug("Unreadable or corrupt %s", path, exc_info=True)
+        raw = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        logger.debug("Unreadable or corrupt MY_MODELS.json", exc_info=True)
         return None
     return raw if isinstance(raw, dict) else None
 
 
-def _write_my_models_file(path: Path, raw: dict[str, Any]) -> None:
-    """Atomically rewrite the registry file *path* with *raw*.
+def _read_my_models_file() -> dict[str, Any] | None:
+    """Return the full parsed ``MY_MODELS.json`` object: see :func:`_parse_my_models`."""
+    return _parse_my_models(_read_my_models_bytes(USER_MY_MODELS_PATH))
+
+
+class _RegistryChangedError(Exception):
+    """``MY_MODELS.json`` is no longer the file an edit read (:func:`_refuse_changed_registry`)."""
+
+
+_MY_MODELS_CHANGED_ERROR = (
+    f"~/{HOME_DIR}/MY_MODELS.json was changed by another program during this edit, "
+    "which was not applied; reopen the settings and try again"
+)
+
+
+def _refuse_changed_registry(path: Path, read: bytes) -> None:
+    """Raise unless *path* is still the registry's file and holds *read*, what its edit read.
+
+    The guard of an edit's write (:func:`atomic_write_text`): called with
+    the new registry staged, right before it replaces *path*.  A registry
+    that became a link since, or whose link names another file by now (a
+    dotfile manager's switch), is edited under another sidecar than the
+    one this edit holds; one saved by hand since holds what the edit
+    never read.  One deleted since, or unreadable now, is changed too:
+    it is not seeded again (:func:`_read_my_models_bytes`), which would
+    take the deletion for the default file the edit read.
+    """
+    if _registry_file() != path:
+        raise _RegistryChangedError
+    try:
+        now = read_bytes_waiting_for_writer(path, regular_only=True)
+    except OSError as err:
+        raise _RegistryChangedError from err
+    if now != read:
+        raise _RegistryChangedError
+
+
+def _write_my_models_file(path: Path, raw: dict[str, Any], read: bytes) -> str | None:
+    """Atomically replace the registry file *path* with *raw*, unless it changed since it was read.
 
     Staged in a sibling temp file and ``os.replace``-d into position so
     a concurrent reader (catalog load, another settings panel) never
     observes a truncated file.  *path* is the file the edit's lock
-    guards (:func:`_my_models_flock`).
+    guards (:func:`_my_models_flock`) and *read* the bytes the edit read
+    there.  The name *path* is what is replaced: a link put there since
+    is not followed to a registry whose lock the edit does not hold.
+
+    Returns:
+        ``None`` once *raw* is published, else why it was not
+        (:func:`_refuse_changed_registry`): *path* is left as it is.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(path, json.dumps(raw, indent=2) + "\n")
+    try:
+        atomic_write_text(
+            path,
+            json.dumps(raw, indent=2) + "\n",
+            follow_symlink=False,
+            guard=functools.partial(_refuse_changed_registry, path, read),
+        )
+    except _RegistryChangedError:
+        return _MY_MODELS_CHANGED_ERROR
+    return None
 
 
-def list_custom_models() -> list[dict[str, str]]:
+def list_custom_models(
+    registered: dict[str, dict[str, Any]] | None = None
+) -> list[dict[str, str]]:
     """Return the user's custom models for the settings panel.
 
     One row per non-``_`` model entry in ``~/.kiss/MY_MODELS.json``,
     each with the four fields the settings panel edits — ``name``,
     ``endpoint``, ``api_key`` and ``headers`` (missing or non-string
     values read as ``""``) — sorted by name for a stable UI order.
+
+    Args:
+        registered: The registry as the caller read it; read here when
+            omitted.
     """
+    if registered is None:
+        registered = _read_my_models()
     rows: list[dict[str, str]] = []
-    for name, entry in sorted(_read_my_models().items()):
+    for name, entry in sorted(registered.items()):
         rows.append(
             {
                 "name": name,
@@ -424,6 +549,18 @@ def _entry_str(entry: dict[str, Any], key: str) -> str:
     """Return ``entry[key]`` when it is a string, else ``""``."""
     value = entry.get(key, "")
     return value if isinstance(value, str) else ""
+
+
+def _edited_fields(entry: Any) -> dict[str, str]:
+    """Return the fields of *entry* the settings panel edits, as its boxes show them.
+
+    Trimmed, with line breaks as a textarea reports them (``\\n``).
+    """
+    entry = entry if isinstance(entry, dict) else {}
+    return {
+        key: _entry_str(entry, key).replace("\r\n", "\n").replace("\r", "\n").strip()
+        for key in ("endpoint", "api_key", "headers")
+    }
 
 
 _MY_MODELS_CORRUPT_ERROR = (
@@ -485,6 +622,7 @@ def save_custom_model(
     api_key: str = "",
     headers: str = "",
     original_name: str = "",
+    original: dict[str, str] | None = None,
 ) -> str | None:
     """Add or update a custom model entry in ``~/.kiss/MY_MODELS.json``.
 
@@ -509,11 +647,18 @@ def save_custom_model(
             adds).  Not trimmed: a hand-authored key with surrounding
             whitespace must keep matching itself, or a Save would
             duplicate it under the trimmed name.
+        original: For an edit, the ``endpoint`` / ``api_key`` /
+            ``headers`` the edit began from (trimmed).  When the entry
+            holds other values by now (another window saved it
+            meanwhile), or is gone (deleted or renamed), the edit is
+            refused instead of putting the older values back.
+            ``None``: not checked, and an entry gone is added again.
 
     Returns:
         An error message when the request is unusable (including a
         sidecar lock another process still held after
-        :data:`MY_MODELS_LOCK_TIMEOUT`), else ``None``.
+        :data:`MY_MODELS_LOCK_TIMEOUT`, and a registry that changed
+        while it was edited), else ``None``.
 
     Raises:
         OSError: When the registry file cannot be written.
@@ -530,9 +675,18 @@ def save_custom_model(
         return "Original model name must not start with '_'"
     try:
         with _MY_MODELS_EDIT_LOCK, _my_models_flock() as path:
-            raw = _read_my_models_file(path)
+            read = _read_my_models_bytes(path)
+            raw = _parse_my_models(read)
             if raw is None:
                 return _MY_MODELS_CORRUPT_ERROR
+            if original is not None and (
+                original_name not in raw
+                or _edited_fields(original) != _edited_fields(raw[original_name])
+            ):
+                return (
+                    f"The custom model '{original_name}' was changed or removed elsewhere "
+                    "while it was edited; cancel this edit and edit it again"
+                )
             if original_name not in raw:
                 # The edited entry vanished (deleted by another window):
                 # fall through to plain add semantics.
@@ -561,10 +715,9 @@ def save_custom_model(
                 else:
                     entry.pop(key, None)
             raw[name] = entry
-            _write_my_models_file(path, raw)
+            return _write_my_models_file(path, raw, read)
     except TimeoutError as e:
         return str(e)
-    return None
 
 
 def delete_custom_model(name: str) -> str | None:
@@ -581,7 +734,8 @@ def delete_custom_model(name: str) -> str | None:
     Returns:
         An error message when the request is unusable (including a
         sidecar lock another process still held after
-        :data:`MY_MODELS_LOCK_TIMEOUT`), else ``None``.
+        :data:`MY_MODELS_LOCK_TIMEOUT`, and a registry that changed
+        while it was edited), else ``None``.
 
     Raises:
         OSError: When the registry file cannot be written.
@@ -590,16 +744,16 @@ def delete_custom_model(name: str) -> str | None:
         return "Custom model name must not start with '_'"
     try:
         with _MY_MODELS_EDIT_LOCK, _my_models_flock() as path:
-            raw = _read_my_models_file(path)
+            read = _read_my_models_bytes(path)
+            raw = _parse_my_models(read)
             if raw is None:
                 return _MY_MODELS_CORRUPT_ERROR
             if name not in raw:
                 return None
             del raw[name]
-            _write_my_models_file(path, raw)
+            return _write_my_models_file(path, raw, read)
     except TimeoutError as e:
         return str(e)
-    return None
 
 
 def _trimmed_name(model_name: str, my_models: dict[str, Any]) -> str:
@@ -617,6 +771,12 @@ def _trimmed_name(model_name: str, my_models: dict[str, Any]) -> str:
     only one of them trimmed went to the default provider at the prices
     of the registered endpoint.
 
+    The registry is the caller's reading of it (:func:`_usable_entry`):
+    a key on an endpoint that a guest of the machine is kept from is not
+    there for them, so the name is trimmed as on the machine without
+    that entry, and neither the spelling that comes back nor the model
+    it names tells them that the owner wrote such a key.
+
     Args:
         model_name: A model name as a caller gave it.
         my_models: The registry as the caller read it.
@@ -624,7 +784,7 @@ def _trimmed_name(model_name: str, my_models: dict[str, Any]) -> str:
     Returns:
         The name both look the model up under.
     """
-    return model_name if model_name in my_models else model_name.strip()
+    return model_name if _usable_entry(my_models, model_name) is not None else model_name.strip()
 
 
 def _registered_endpoint(
@@ -648,7 +808,9 @@ def _registered_endpoint(
     listed = model_name
     entry = my_models.get(model_name)
     if entry is None:
-        listed = _strip_thinking_alias(model_name, my_models)
+        # By the marker the table was loaded with: whether the caller is kept
+        # from the endpoint found here is what decides the marker they read.
+        listed = _strip_thinking_alias(model_name, my_models, loaded=True)
         entry = my_models.get(listed) if listed != model_name else None
     if entry is None or not _entry_str(entry, "endpoint"):
         return None
@@ -687,17 +849,19 @@ def custom_model_config(
     Returns:
         The ``model_config`` dict, or ``None`` when the name has no
         entry, the entry has no endpoint, or the caller is a guest of
-        the machine the entry is not shared with
-        (:func:`kiss.core.model_access.custom_model_usable`).
+        the machine who is kept from the model
+        (:func:`_endpoint_withheld`) and for whom the name is no alias
+        of a custom model they may use (:func:`_alias_base_endpoint`).
+        What a guest is returned is the owner's, lent from here on
+        (:func:`kiss.core.user_context.handed_out`).
     """
     from kiss.core.user_config import _parse_custom_headers
 
     if registered is None:
         registered = _read_my_models()
-    found = _registered_endpoint(_trimmed_name(model_name, registered), registered)
-    if found is None or not model_access.custom_model_usable(found[0]):
+    entry = _callers_endpoint(_trimmed_name(model_name, registered), registered)
+    if entry is None:
         return None
-    entry = found[1]
     result: dict[str, Any] = {"base_url": _entry_str(entry, "endpoint")}
     api_key = _entry_str(entry, "api_key")
     if api_key:
@@ -705,7 +869,235 @@ def custom_model_config(
     parsed = _parse_custom_headers(_entry_str(entry, "headers"))
     if parsed:
         result["extra_headers"] = parsed
-    return result
+    return user_context.handed_out(result)
+
+
+def _callers_endpoint(model_name: str, registered: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the registry entry whose endpoint the caller's request for *model_name* goes to.
+
+    The entry the registry runs the name on (:func:`_registered_endpoint`)
+    or, for a guest of the machine who is kept from it
+    (:func:`_endpoint_withheld`), the one the name runs on without that
+    entry (:func:`_alias_base_endpoint`).  What routes a request
+    (:func:`custom_model_config`) and what tells whether two names run
+    as one model
+    (:func:`kiss.core.models.model_families._model_and_effort`) read
+    this, so both go by the caller's reading of the name.
+
+    Args:
+        model_name: A model name.
+        registered: The registry as the caller read it.
+
+    Returns:
+        The entry, or ``None`` where the request goes to the provider.
+    """
+    if _endpoint_withheld(model_name, registered):
+        return _alias_base_endpoint(model_name, registered)
+    found = _registered_endpoint(model_name, registered)
+    return None if found is None else found[1]
+
+
+def _alias_base_endpoint(model_name: str, registered: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the entry whose endpoint *model_name* runs on for a caller kept from what it was.
+
+    A name that only an entry the caller is kept from makes a model (it
+    is on an endpoint under that very name, or the registry alone held
+    it when the table was loaded and has dropped it since: the two read
+    alike) is, for them, what it is on the machine without that entry: the
+    ``-xhigh`` alias its suffix says (:func:`_strip_thinking_alias`),
+    which runs where its base does when the base is a custom model they
+    may use.  That is the rule of :func:`_registered_endpoint`, by the
+    caller's own reading of the registry: the entry under the very name
+    decides first, and one the caller reads there is what the owner has
+    stated of the name since, without an endpoint, which makes it the
+    provider's model for everybody, whatever it marks it an alias of.
+
+    Args:
+        model_name: A model name the caller is kept from an endpoint of
+            (:func:`_endpoint_withheld`).
+        registered: The registry as the caller read it.
+
+    Returns:
+        The base's entry, or ``None`` where the request goes to the
+        provider: the registry states the name itself by now, the
+        caller reads the catalog's own model under it
+        (:func:`_callers_entry`), the name is no alias for them, or its
+        base runs on no endpoint they may use.
+    """
+    if (
+        _usable_entry(registered, model_name) is not None
+        or _callers_entry(model_name, registered) is not None
+    ):
+        return None
+    base = _strip_thinking_alias(model_name, registered)
+    entry = _usable_entry(registered, base) if base != model_name else None
+    return entry if entry is not None and _entry_str(entry, "endpoint") else None
+
+
+_ENDPOINT_FIELDS = ("endpoint", "api_key", "headers")
+"""The keys of a registry entry that say where its model is run (:func:`save_custom_model`)."""
+
+
+def _statement(entry: dict[str, Any]) -> dict[str, Any]:
+    """Return what a registry *entry* states of its model apart from where it is run.
+
+    The entry without :data:`_ENDPOINT_FIELDS`: the prices, the context
+    length and the capabilities.  They are the endpoint's while the entry
+    has one, and the owner's statement about the provider's model once
+    the settings panel has taken the endpoint away, which removes those
+    keys and nothing else.
+
+    Args:
+        entry: A registry entry.
+    """
+    return {key: value for key, value in entry.items() if key not in _ENDPOINT_FIELDS}
+
+
+def _may_use(registered: dict[str, Any] | None, name: str) -> bool:
+    """Report whether whoever is current may use the custom model listed under *name*.
+
+    What :func:`kiss.core.model_access.custom_model_usable` answers,
+    asked once per guest and name beside one reading of the registry
+    (:class:`_Registry`) and remembered there; asked each time where
+    there is no such reading, and for the owner and the one user, whom
+    it answers without reading anything.
+
+    Args:
+        registered: The registry as the caller read it, if it did.
+        name: The name the custom model is listed under.
+    """
+    ctx = user_context.current()
+    if ctx is None or not isinstance(registered, _Registry):
+        return model_access.custom_model_usable(name)
+    key = (ctx.user, name)
+    if key not in registered.shared:
+        registered.shared[key] = model_access.custom_model_usable(name)
+    return registered.shared[key]
+
+
+def _usable_entry(registered: dict[str, Any], name: str) -> dict[str, Any] | None:
+    """Return the registry's entry under *name*, unless it is a custom model kept from the caller.
+
+    An entry with an ``endpoint`` is a custom model of the machine's
+    owner.  To a guest of the machine it is not shared with
+    (:func:`_may_use`) it reads as absent: the name is priced, sized and
+    routed as if the registry did not hold it.
+
+    Args:
+        registered: The registry as the caller read it.
+        name: The exact key.
+    """
+    entry = registered.get(name)
+    if (
+        entry is not None
+        and _entry_str(entry, "endpoint")
+        and not _may_use(registered, name)
+    ):
+        return None
+    return entry
+
+
+def _loaded_entry_withheld(model_name: str, registered: dict[str, Any]) -> bool:
+    """Report whether the entry *model_name* was loaded with is one the caller may not read.
+
+    The endpoint the loaded entry was built from
+    (:attr:`ModelInfo.loaded_endpoint`) counts once the registry has
+    dropped that model or states something else of it: the loaded entry
+    holds the endpoint's prices and sizes until the next start.  While
+    the registry states what it stated then (:func:`_statement`), the
+    loaded entry is what the registry says of the name now: an entry
+    whose endpoint the settings panel took away is no custom model any
+    more, it is the owner's statement about the provider's model, for
+    everybody at once, as it is after a restart.  An alias that was
+    loaded as its base's is the base's no longer once the registry
+    holds an entry of the alias itself, with an endpoint or without:
+    the base's endpoint is not where a request for it goes, so that
+    endpoint's prices are not what it costs.
+
+    An entry that only the registry gave the name
+    (:func:`_registry_alone`), with an endpoint or without, counts once
+    the registry has dropped the name, for whoever is not given it:
+    deleted, the name is to them what it is on an endpoint they are kept
+    from, in its route as in its price, so the two cannot be told apart.
+
+    Args:
+        model_name: A model name.
+        registered: The registry as the caller read it.
+    """
+    info = MODEL_INFO.get(model_name)
+    if info is None:
+        return False
+    if _registry_alone(info) and model_name not in registered:
+        return not _may_use(registered, model_name)
+    if info.loaded_endpoint is None:
+        return False
+    key, stated = info.loaded_endpoint
+    entry = registered.get(key)
+    own = registered.get(model_name) if key != model_name else None
+    return not _may_use(registered, key) and (
+        entry is None
+        or _statement(entry) != stated
+        or own is not None
+    )
+
+
+def _endpoint_withheld(model_name: str, registered: dict[str, Any]) -> bool:
+    """Report whether the caller is kept from an endpoint of the owner's that *model_name* is of.
+
+    Asked each time the name is routed (:func:`custom_model_config`) or
+    looked up (:func:`_callers_entry`), so the answer follows the
+    registry and the shares as they are now, and the route and the
+    prices of a name are decided alike.  Two endpoints count.  The one
+    the registry runs the name on NOW (:func:`_registered_endpoint`):
+    it alone decides while it stands under the very name, so an endpoint
+    the owner shares under a name is that caller's, whatever the name
+    was loaded as.  And the one its loaded entry was built from
+    (:func:`_loaded_entry_withheld`): to a caller kept from the base's
+    endpoint, an alias that was loaded as its base's is the provider's
+    model until the next start once the registry states it without an
+    endpoint.  A name the registry alone held and has dropped reads as
+    on an endpoint to whoever is not given it (the same function).  On
+    a machine of one user nobody is kept from anything.
+
+    Args:
+        model_name: A model name.
+        registered: The registry as the caller read it.
+
+    Returns:
+        True when the caller may not use one of the two: the name is the
+        model the catalog holds (:func:`_callers_entry`) and their
+        request for it goes to the provider, or, where the catalog holds
+        none, the name is what it is without the entry
+        (:func:`_alias_base_endpoint`).
+    """
+    found = _registered_endpoint(model_name, registered)
+    if found is not None:
+        usable = _may_use(registered, found[0])
+        if not usable or found[0] == model_name:
+            return not usable
+    return _loaded_entry_withheld(model_name, registered)
+
+
+def _claude_entry_withheld(model_name: str, registered: dict[str, Any]) -> bool:
+    """Report whether the caller reads another entry than the loaded one for a Bedrock name's model.
+
+    The prices of a Bedrock profile are measured against the entry of
+    the ``claude-*`` model behind it (:func:`_apply_bedrock_premium`),
+    the one the table was loaded with.  A guest who does not read that
+    entry (:func:`_callers_entry`: they are kept from an endpoint under
+    the ``claude-*`` name, or the registry alone held the name and has
+    dropped it) reads the profile as measured against the catalog's own.
+
+    Args:
+        model_name: A model name.
+        registered: The registry as the caller read it.
+
+    Returns:
+        True for a ``bedrock/`` name of a Claude model whose loaded
+        ``claude-*`` entry is not what the caller reads under that name.
+    """
+    claude = bedrock_claude_name(model_name, loaded=True)
+    return claude is not None and _callers_entry(claude, registered) is not MODEL_INFO.get(claude)
 
 
 _PER_1M_PRICE_FIELDS = (
@@ -937,7 +1329,8 @@ def _read_model_info_json(path: Path) -> dict[str, Any]:
     catalog atomically, but an external tool (a checkout, an editor, an
     older kiss) can still truncate it — or leave behind syntactically
     valid JSON that is not a table at all — so the read retries briefly
-    and then fails with a message that names the file.
+    and then fails with a message that names the file.  So does a named
+    pipe at *path*, which a plain ``open`` would wait on for good.
 
     Args:
         path: The catalog file to read.
@@ -953,7 +1346,9 @@ def _read_model_info_json(path: Path) -> dict[str, Any]:
     last: Exception | None = None
     for attempt in range(_CATALOG_READ_ATTEMPTS):
         try:
-            decoded = json.loads(path.read_text(encoding="utf-8"))
+            decoded = json.loads(
+                read_bytes_waiting_for_writer(path, regular_only=True).decode("utf-8")
+            )
             if not isinstance(decoded, dict):
                 # `dict(None)` / `dict(42)` raise TypeError, which would
                 # escape this handler and reach the importer unclassified.
@@ -1053,6 +1448,76 @@ def _catalog_under_registry(raw: dict[str, Any], user_keys: set[str]) -> dict[st
     return found
 
 
+def _catalog_with_stated_aliases(
+    raw: dict[str, Any], user_entries: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Return the catalog that a caller kept from the registry's endpoints is billed by.
+
+    The catalog as read, but for a generated alias that the registry
+    gives an endpoint of its own while it states the alias's base without
+    one.  What the registry states of a provider's model without an
+    endpoint is the machine's, for everybody, and on a machine without
+    that endpoint it is mirrored onto the alias
+    (:func:`_sync_alias_transport_flags`).  So it is here: a caller kept
+    from the alias's endpoint reads the alias as that machine does, not
+    at the catalog's prices beside a base at the stated ones.
+
+    Args:
+        raw: The catalog as read, before the registry is merged into it.
+        user_entries: The registry entries the merge applies.
+
+    Returns:
+        What :func:`_catalog_under_registry` reads the catalog's own
+        entries from.  The entries of *raw* are not changed.
+    """
+    stated = {
+        key: entry for key, entry in user_entries.items() if not _entry_str(entry, "endpoint")
+    }
+    # Only an alias is mirrored onto.  A catalog value under such a name that
+    # is no alias entry (no table, a marker that is no name) is not read here:
+    # the registry entry rescues the name (see _catalog_under_registry).
+    on_endpoints = {
+        name: dict(entry)
+        for name, entry in raw.items()
+        if name in user_entries
+        and name not in stated
+        and isinstance(entry, dict)
+        and isinstance(entry.get("alias_of"), str)
+    }
+    mirrored = {**on_endpoints, **stated}
+    _sync_alias_transport_flags(mirrored, set(stated))
+    return {**raw, **{name: mirrored[name] for name in on_endpoints}}
+
+
+def _loaded_endpoints(
+    raw: dict[str, Any], registered: dict[str, dict[str, Any]]
+) -> dict[str, tuple[str, dict[str, Any]]]:
+    """Return the custom model of the registry that shapes each entry the table loads.
+
+    A registry entry with an ``endpoint`` (a custom model) is the loaded
+    entry of its own name and, mirrored by
+    :func:`_sync_alias_transport_flags`, of each generated alias of it
+    that the registry has no entry for.  The loaded entry keeps that
+    model's prices and sizes until the next start, whatever the registry
+    holds by then: :func:`_endpoint_withheld` tells by what is returned
+    here whether they are still what the registry states.
+
+    Args:
+        raw: The catalog with the registry merged into it.
+        registered: The registry entries the merge applied, as read.
+
+    Returns:
+        Name to its :attr:`ModelInfo.loaded_endpoint`, for the names a
+        custom model shapes.
+    """
+    shaped: dict[str, tuple[str, dict[str, Any]]] = {}
+    for name, entry in raw.items():
+        key = name if name in registered else entry.get("alias_of")
+        if isinstance(key, str) and key in registered and _entry_str(registered[key], "endpoint"):
+            shaped[name] = (key, _statement(registered[key]))
+    return shaped
+
+
 def _load_model_info() -> dict[str, ModelInfo]:
     """Load ``MODEL_INFO`` from JSON, applying cache-pricing defaults.
 
@@ -1089,6 +1554,28 @@ def _load_model_info() -> dict[str, ModelInfo]:
         return _load_catalog_file(PACKAGE_MODEL_INFO_PATH)
 
 
+def _alias_override(
+    entry: dict[str, Any], alias_of: object, thinking: object
+) -> dict[str, Any]:
+    """Return the registry *entry* of a name the catalog lists as an alias, as the table loads it.
+
+    An override of a generated thinking alias (``gpt-5.6-sol-xhigh``
+    with its own endpoint) stays an alias at the alias's level: its
+    endpoint knows the base model id only (see
+    :func:`_strip_thinking_alias`), and the settings panel writes the
+    override without the marker (older panels also without the
+    ``thinking`` level).
+
+    Args:
+        entry: The registry's entry under the name.
+        alias_of: The base the catalog lists the name as an alias of, if any.
+        thinking: The level the catalog lists the alias at.
+    """
+    if alias_of and not entry.get("alias_of"):
+        return {"thinking": thinking, **entry, "alias_of": alias_of}
+    return entry
+
+
 def _load_catalog_file(catalog_path: Path) -> dict[str, ModelInfo]:
     """Read *catalog_path*, merge ``MY_MODELS.json``, and build the table.
 
@@ -1115,6 +1602,7 @@ def _load_catalog_file(catalog_path: Path) -> dict[str, ModelInfo]:
     """
     raw = _read_model_info_json(catalog_path)
     user_entries = _read_my_models()
+    as_read = dict(user_entries)  # the loop below completes the entry of an alias
     built: dict[str, ModelInfo] = {}
     for name in list(user_entries):
         # The catalog value is validated only when built below: a user
@@ -1123,19 +1611,9 @@ def _load_catalog_file(catalog_path: Path) -> dict[str, ModelInfo]:
         catalog_entry = raw.get(name)
         if not isinstance(catalog_entry, dict):
             catalog_entry = {}
-        alias_of = catalog_entry.get("alias_of")
-        if alias_of and not user_entries[name].get("alias_of"):
-            # An override of a generated thinking alias (``gpt-5.6-sol-xhigh``
-            # with its own endpoint) stays an alias at the alias's level: its
-            # endpoint knows the base model id only (see
-            # :func:`_strip_thinking_alias`), and the settings panel writes
-            # the override without the marker (older panels also without the
-            # ``thinking`` level).
-            user_entries[name] = {
-                "thinking": catalog_entry.get("thinking"),
-                **user_entries[name],
-                "alias_of": alias_of,
-            }
+        user_entries[name] = _alias_override(
+            user_entries[name], catalog_entry.get("alias_of"), catalog_entry.get("thinking")
+        )
         try:
             built[name] = _build_model_info_entry(user_entries[name])
         except (KeyError, TypeError, ValueError):
@@ -1144,7 +1622,11 @@ def _load_catalog_file(catalog_path: Path) -> dict[str, ModelInfo]:
         else:
             if name not in raw:
                 built[name].registry_entry = user_entries[name]
-    catalog_own = _catalog_under_registry(raw, set(user_entries))
+    catalog_own = _catalog_under_registry(
+        _catalog_with_stated_aliases(raw, user_entries), set(user_entries)
+    )
+    for name, info in built.items():
+        info.rescued = name in raw and name not in catalog_own
     raw.update(user_entries)
     # Mutates only non-user aliases, so the user entries built above stay current.
     _sync_alias_transport_flags(raw, set(user_entries))
@@ -1154,6 +1636,9 @@ def _load_catalog_file(catalog_path: Path) -> dict[str, ModelInfo]:
     }
     for name, own in catalog_own.items():
         table[name].catalog_own = own
+    endpoints = _loaded_endpoints(raw, {key: as_read[key] for key in user_entries})
+    for name, shaped_by in endpoints.items():
+        table[name].loaded_endpoint = shaped_by
     return table
 
 
@@ -1428,15 +1913,159 @@ def _aws_provider_outcome(provider: Any, profile: dict[str, Any]) -> bool | None
     return True if any(key in profile for key in keys) else None
 
 
-def _ambient_aws_credentials_configured() -> bool:
-    """Whether boto3's default credential chain has a usable source.
+_AWS_RACY_WINDOW_NS = 3_000_000_000
+"""A credential chain is kept for reuse only when the files it was built
+from were last changed at least this long before they were read.  A file
+changed again within one tick of its timestamps (2 seconds on FAT, a
+timer tick on an older Linux) may keep its size and times; a younger
+file is read again by every call until it has settled."""
+
+_AwsFileReading = tuple[int, int, int, int, int, int] | None
+
+
+@dataclass(frozen=True)
+class _AwsChain:
+    """What botocore built for the default credential chain, with all it built it from.
+
+    Attributes:
+        mapping: ``os.environ`` itself: the providers read the mapping
+            they were built with.
+        environ: The variables of that mapping then.
+        files: The readings (:func:`_aws_file_reading`) of the shared
+            config and credentials files then, by the path botocore's
+            configuration names each by.
+        built: The selected profile and the providers, in chain order;
+            ``None`` for a configuration botocore refuses.
+    """
+
+    mapping: Any
+    environ: dict[str, str]
+    files: dict[str, _AwsFileReading]
+    built: tuple[dict[str, Any], list[Any]] | None
+
+
+_aws_chain: _AwsChain | None = None
+"""The credential chain :func:`_aws_credential_chain` built last, if its
+files had settled (:data:`_AWS_RACY_WINDOW_NS`)."""
+
+
+def _aws_file_reading(path: str) -> _AwsFileReading:
+    """Return what tells the content of the AWS file *path* from any other, without reading it.
+
+    The path is expanded as botocore expands the path of an INI file
+    (variables, then ``~``).  An edit changes the size or the times (the
+    change time cannot be set by a program; Windows keeps none, so an
+    edit there that leaves the size and puts the modification time back
+    is not told), a replacement the inode.
+    The file is opened for the reading, as botocore opens it to read
+    it: a network file system answers for an open file with what the
+    server has now, and for a path with what it remembers of it.
+
+    Args:
+        path: The path as botocore's configuration names it.
+
+    Returns:
+        The file's type and permissions, device, inode, size,
+        modification time and change time; ``None`` when nothing can be
+        opened there, where botocore reads no setting either.
+    """
+    try:
+        # A pipe put there must not hold the model list until it is written to.
+        fd = os.open(
+            os.path.expanduser(os.path.expandvars(path)),
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0),
+        )
+    except OSError:
+        return None
+    try:
+        status = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return (
+        status.st_mode,
+        status.st_dev,
+        status.st_ino,
+        status.st_size,
+        status.st_mtime_ns,
+        status.st_ctime_ns,
+    )
+
+
+def _aws_credential_chain() -> tuple[dict[str, Any], list[Any]] | None:
+    """Return the selected profile and the providers of boto3's default credential chain.
 
     botocore builds the chain exactly as the ``AnthropicBedrock`` client
     will see it (profile selection through ``AWS_PROFILE``, the
     ``AWS_SHARED_CREDENTIALS_FILE``/``AWS_CONFIG_FILE`` overrides, its
-    own INI parsing) and the providers are walked in that order, stopping
-    where the chain would: the ones that only read files or the
-    environment are asked to load; the network ones are judged by their
+    own INI parsing).  The session is built without botocore's handlers
+    for API calls (over a hundred registrations, most of what a session
+    costs to build): none of them runs unless a client makes a request,
+    and none is made here.
+
+    Building the chain is most of what a Bedrock check costs, and every
+    model list asks for one.  What botocore builds depends on the
+    process environment and on the shared config and credentials files
+    alone, so the chain built last is returned while the environment is
+    the same, variable by variable, and both files read the same
+    (:func:`_aws_file_reading`).  It is built again once either
+    differs, and by every call while one of the files is too young for
+    its reading to tell a second change (:data:`_AWS_RACY_WINDOW_NS`).
+    The environment and the readings are taken before botocore reads
+    either, so what changes while the chain is built differs from them
+    at the next call; a chain built while the environment changed is
+    not kept, so a variable set back later does not meet it again.
+
+    Returns:
+        ``(profile, providers)``, the providers in chain order; ``None``
+        when the configuration is unusable (a missing ``AWS_PROFILE``
+        profile, an unparsable file).
+    """
+    global _aws_chain
+    import botocore.credentials
+    import botocore.exceptions
+    import botocore.session
+
+    environ = dict(os.environ)
+    kept = _aws_chain
+    if (
+        kept is not None
+        and kept.mapping is os.environ
+        and kept.environ == environ
+        and all(_aws_file_reading(path) == reading for path, reading in kept.files.items())
+    ):
+        return kept.built
+    session = botocore.session.Session(include_builtin_handlers=False)
+    settled = time.time_ns() - _AWS_RACY_WINDOW_NS
+    # Each of the two names has a default, so each is a path (botocore's types do not say).
+    files = {
+        path: _aws_file_reading(path)
+        for path in (
+            str(session.get_config_variable("config_file")),
+            str(session.get_config_variable("credentials_file")),
+        )
+    }
+    built: tuple[dict[str, Any], list[Any]] | None
+    try:
+        built = (
+            session.get_scoped_config(),
+            botocore.credentials.create_credential_resolver(session).providers,
+        )
+    except botocore.exceptions.BotoCoreError:  # ProfileNotFound, ConfigParseError
+        built = None
+    if dict(os.environ) == environ and all(
+        reading is None or max(reading[4:]) < settled for reading in files.values()
+    ):
+        _aws_chain = _AwsChain(os.environ, environ, files, built)
+    return built
+
+
+def _ambient_aws_credentials_configured() -> bool:
+    """Whether boto3's default credential chain has a usable source.
+
+    The providers of the chain (:func:`_aws_credential_chain`) are
+    walked in its order, stopping where the chain would: the ones that
+    only read files or the environment are asked to load, which they do
+    from the files as they are now; the network ones are judged by their
     configuration alone (see :func:`_aws_provider_outcome`).  The EC2
     instance-metadata provider is skipped: it costs a network round-trip
     per picker render.
@@ -1446,16 +2075,10 @@ def _ambient_aws_credentials_configured() -> bool:
         none is, or when the configuration is unusable (a missing
         ``AWS_PROFILE`` profile, a half-set key pair, an unparsable file).
     """
-    import botocore.credentials
-    import botocore.exceptions
-    import botocore.session
-
-    session = botocore.session.Session()
-    try:
-        profile = session.get_scoped_config()
-        providers = botocore.credentials.create_credential_resolver(session).providers
-    except botocore.exceptions.BotoCoreError:  # ProfileNotFound, ConfigParseError
+    chain = _aws_credential_chain()
+    if chain is None:
         return False
+    profile, providers = chain
     for provider in providers:
         outcome = _aws_provider_outcome(provider, profile)
         if outcome is not None:
@@ -1608,7 +2231,7 @@ _ANTHROPIC_CACHE_PREFIXES = ("claude-", "bedrock/") + _ANTHROPIC_OPENROUTER_PREF
 # Anthropic bills cache hits at 0.1x the base input price, except on the
 # families below: Fable 5.2 / Mythos 5.2 read at 0.025x ($0.20/MTok on an
 # $8 base), Fable 5.1 / Mythos 5.1 at 0.025x ($0.25/MTok on a $10 base),
-# Opus 5.5 at 0.05x ($0.20/MTok on a $4 base) and Sonnet 5.5
+# Opus 5.5 / 5.6 at 0.05x ($0.20/MTok on a $4 base) and Sonnet 5.5 / 5.6
 # at 0.05x ($0.10/MTok on a $2 base).  Fable 5 / Opus 5 / Sonnet 5
 # (without the .5 or .1) are plain 0.1x models, so the prefixes carry the
 # minor version: https://platform.claude.com/docs/en/about-claude/pricing
@@ -1626,7 +2249,19 @@ _ANTHROPIC_CACHE_READ_MULTIPLIERS = (
         ),
         0.025,
     ),
-    (("claude-opus-5-5", "claude-opus-5.5", "claude-sonnet-5-5", "claude-sonnet-5.5"), 0.05),
+    (
+        (
+            "claude-opus-5-5",
+            "claude-opus-5.5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5.5",
+            "claude-opus-5-6",
+            "claude-opus-5.6",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5.6",
+        ),
+        0.05,
+    ),
 )
 # Claude Haiku 5.5 is priced by prompt length: prompts over 100K tokens
 # (input + cache read + cache write) bill the whole request at 5x every rate
@@ -1652,8 +2287,82 @@ _XHIGH_SUFFIX = "-xhigh"
 
 _LEVEL_ALIAS_SUFFIXES = ("-max", "-high", "-medium", "-low")
 
+_CLAUDE_ROUTE_PREFIXES = ("cc/",) + _ANTHROPIC_OPENROUTER_PREFIXES
 
-def _strip_thinking_alias(bare: str, registered: dict[str, Any] | None = None) -> str:
+
+def _claude_suffix_level(model_name: str) -> str:
+    """Return the effort level the Claude 5+ model name *model_name* ends in, ``""`` for none.
+
+    Read off the name alone (a direct ``claude-*`` id, its ``cc/`` or
+    ``openrouter/anthropic/`` route, or a ``bedrock/`` Claude id);
+    whether an entry makes the name a model id of its own is
+    :func:`claude_alias_level`'s to say.
+    """
+    from kiss.core.models.anthropic_model import _parse_claude_version
+
+    split = _split_bedrock_name(model_name)
+    if split is not None:
+        base, level = split[1], split[2][1:]
+    else:
+        bare = model_name
+        for prefix in _CLAUDE_ROUTE_PREFIXES:
+            bare = bare.removeprefix(prefix)
+        level = next(
+            (s[1:] for s in (_XHIGH_SUFFIX, *_LEVEL_ALIAS_SUFFIXES) if bare.endswith(s)), ""
+        )
+        base = bare[: -len(level) - 1] if level else bare
+    version = _parse_claude_version(base.replace(".", "-"))
+    return level if version is not None and version[1] >= 5 else ""
+
+
+def claude_alias_level(
+    model_name: str, registered: dict[str, Any] | None = None, loaded: bool = False
+) -> str:
+    """Return the effort level the ``-{level}`` suffix of a Claude 5+ model name names.
+
+    No Claude model id ends in an effort level, and every Claude model
+    from generation 5 on accepts all five levels, so on such a name (a
+    direct ``claude-*`` id, its ``cc/`` or ``openrouter/anthropic/``
+    route, or a ``bedrock/`` Claude id) the suffix is a KISS effort
+    alias, listed in the catalog or not: a new Claude model, or a
+    machine whose catalog predates the model's aliases, still runs
+    ``claude-opus-5-7-high`` as ``claude-opus-5-7`` at effort ``high``.
+    Older models have partial ladders and are all in the catalog, which
+    lists exactly the aliases they accept; a name registered as a model
+    id of its own (one :func:`_strip_thinking_alias` leaves as it is)
+    is no alias either.
+
+    Args:
+        model_name: A model name, with or without a route prefix.
+        registered: The ``MY_MODELS.json`` content; read when ``None``.
+        loaded: As for :func:`_strip_thinking_alias`.
+
+    Returns:
+        The level (``"low"`` ... ``"max"``), or ``""`` when the name is
+        no Claude 5+ name, carries no level suffix, or is registered.
+    """
+    level = _claude_suffix_level(model_name)
+    if level and _strip_thinking_alias(model_name, registered, loaded) == model_name:
+        return ""
+    return level
+
+
+def _sent_without_entry(name: str) -> str:
+    """Return what the level-suffixed model name *name* is sent as when no entry stands under it.
+
+    No vendor model id ends in ``-xhigh``, and no Claude model id from
+    generation 5 on ends in any effort level
+    (:func:`_claude_suffix_level`): such a suffix comes off.  Any other
+    suffixed name may be a model id of its own
+    (``openrouter/openai/o3-mini-high``) and stays as it is.
+    """
+    level = _claude_suffix_level(name)
+    return name.removesuffix(f"-{level}" if level else _XHIGH_SUFFIX)
+
+
+def _strip_thinking_alias(
+    bare: str, registered: dict[str, Any] | None = None, loaded: bool = False
+) -> str:
     """Strip a synthetic ``-{thinking_level}`` alias suffix from a model name.
 
     ``-xhigh`` / ``-max`` / ``-high`` / ``-medium`` / ``-low`` are
@@ -1664,16 +2373,16 @@ def _strip_thinking_alias(bare: str, registered: dict[str, Any] | None = None) -
     Provider pricing tables and endpoints only know the base names, so
     every pricing lookup and outbound request must consult the base name.
 
-    ``-xhigh`` is stripped unless ``bare`` is itself a registered model id
-    (see :func:`_is_registered_model_id`): no vendor model ends in it, but
-    a ``MY_MODELS.json`` endpoint model may be registered under such a
-    name (a router that reads the effort off the name, e.g.
-    ``s10s-scout-xhigh``), and that name is what its endpoint expects.
-    The other level suffixes collide with real upstream model names
-    (e.g. ``openrouter/openai/o3-mini-high``), so they are stripped only
+    The suffixes collide with real upstream model names (e.g.
+    ``openrouter/openai/o3-mini-high``) and with ``MY_MODELS.json``
+    endpoint models registered under such a name (a router that reads
+    the effort off the name, e.g. ``s10s-scout-xhigh``, which is the
+    name its endpoint expects), so one is stripped only
     when ``bare`` is EXACTLY a catalog key carrying the ``alias_of``
     marker that ``update_models.py`` writes on every generated alias; in
-    that case the marker's recorded base key is returned verbatim. Callers
+    that case the marker's recorded base key is returned verbatim (a
+    custom alias the settings panel renamed still names the base it was
+    made for, whatever its suffix). Callers
     must therefore pass the full catalog key (including any
     ``openrouter/`` prefix) BEFORE removing routing prefixes — fuzzy
     suffix-tail matching is deliberately avoided so an unrelated catalog
@@ -1684,33 +2393,54 @@ def _strip_thinking_alias(bare: str, registered: dict[str, Any] | None = None) -
     alias while the registry, as it is now, holds the marker under it
     (a custom alias may have been added or deleted since the start, or
     its name given to another model, or a literal's name to an alias).
+    ``-xhigh`` needs no entry: no vendor model ends in it, so it comes
+    off a name that has none (``codex/gpt-6-astra-xhigh``).  Nor does
+    any level on a Claude name from generation 5 on
+    (:func:`_sent_without_entry`): ``claude-opus-5-7-high`` is
+    ``claude-opus-5-7``, listed in the catalog or not.
+
+    The marker is the caller's.  Where the registry gives a catalog alias
+    an endpoint and another base, a guest of the machine who is kept
+    from that endpoint (:func:`_endpoint_withheld`) sends the catalog's
+    own base to the provider, which is the model they are billed for
+    (:attr:`ModelInfo.catalog_own`); a custom alias of the registry alone
+    is no alias for a guest kept from it (:func:`_usable_entry`), and a
+    name the catalog holds nothing usable for (:attr:`ModelInfo.rescued`)
+    is one of the registry alone for a guest kept from the entry it was
+    loaded with (:func:`_marked_entry`).
 
     Args:
         bare: A model name, possibly ending in a thinking-level suffix.
         registered: The registry as read by a caller that takes several
             answers from one reading (:func:`model`); read here, when a
             custom model's name needs it, if omitted.
+        loaded: Answer by the marker the table was loaded with, whoever
+            asks: what :func:`_registered_endpoint` finds the endpoint
+            of an alias by, before it is known whether the caller is
+            kept from it.
 
     Returns:
         The alias's recorded base catalog key when ``bare`` is a generated
-        alias, otherwise ``bare`` unchanged (modulo ``-xhigh`` stripping
-        of a name that is not a registered model id).
+        alias, ``bare`` without the suffix when it has no entry and the
+        suffix is ``-xhigh`` or any level of a Claude 5+ name, otherwise
+        ``bare`` unchanged.
     """
-    if bare.endswith(_XHIGH_SUFFIX):
-        if _is_registered_model_id(bare, registered):
-            return bare
-        return bare[: -len(_XHIGH_SUFFIX)]
-    for suffix in _LEVEL_ALIAS_SUFFIXES:
-        if not bare.endswith(suffix):
-            continue
-        info = MODEL_INFO.get(bare)
-        if info is not None and info.registry_entry is None:
-            return info.alias_of or bare
-        if registered is None:
-            registered = _read_my_models()
-        alias_of = (registered.get(bare) or {}).get("alias_of")
-        return alias_of if alias_of and isinstance(alias_of, str) else bare
-    return bare
+    if not bare.endswith((_XHIGH_SUFFIX, *_LEVEL_ALIAS_SUFFIXES)):
+        return bare
+    info = MODEL_INFO.get(bare)
+    if info is not None and info.registry_entry is None:
+        seen = info if loaded else _marked_entry(bare, info, registered)
+        if seen is not None:
+            return seen.alias_of or bare
+        if not info.rescued:
+            return _sent_without_entry(bare)
+    if registered is None:
+        registered = _read_my_models()
+    entry = _usable_entry(registered, bare)
+    if entry is None:
+        return _sent_without_entry(bare)
+    alias_of = entry.get("alias_of")
+    return alias_of if alias_of and isinstance(alias_of, str) else bare
 
 
 def gemini_top_thinking_level(model_name: str, registered: dict[str, Any] | None = None) -> str:
@@ -1758,33 +2488,57 @@ def run_effort(info: ModelInfo | None, model_config: dict[str, Any] | None) -> s
     return str(model_config.get("run_effort") or "")
 
 
-def _is_registered_model_id(name: str, registered: dict[str, Any] | None = None) -> bool:
-    """Return whether *name* is registered as a model id of its own, not as an alias.
+def _marked_entry(
+    name: str, info: ModelInfo, registered: dict[str, Any] | None
+) -> ModelInfo | None:
+    """Return the entry whose ``alias_of`` marker the caller reads under the catalog name *name*.
 
-    True for a loaded catalog entry without the ``alias_of`` marker and
-    for a ``MY_MODELS.json`` entry registered under *name* itself (read
-    live, as :func:`_lookup_model_info` does, so a model added after the
-    daemon started is seen before the next restart, and one deleted or
-    replaced since is no longer answered for by the entry loaded for the
-    name).  Only the raw entry is consulted, never built: the catalog
-    normalization that runs at import and on a hot-added entry reaches
-    this through :func:`_strip_thinking_alias`.
+    The loaded entry *info*, unless the registry made the marker it
+    holds, or may hold another by now: it overrides the catalog's entry
+    with another base, stands in where the catalog holds nothing
+    usable, or was loaded from an endpoint.  That marker is the
+    caller's (:func:`_callers_entry`): a guest of the machine who is
+    kept from the entry's endpoint reads the catalog's own, or none,
+    and one whose request goes to an endpoint the name has been given
+    since reads the one its entry there states
+    (:func:`_entry_stated_now`).
 
     Args:
-        name: The full catalog key.
-        registered: The registry as the caller read it; read here, for a
-            name the catalog does not list, when omitted.
-
-    Returns:
-        ``True`` when the name itself is what the model's endpoint expects.
+        name: A model name the catalog lists.
+        info: The entry the table was loaded with under it.
+        registered: The registry as the caller read it; read when the
+            caller's entry needs it, if omitted.
     """
-    info = MODEL_INFO.get(name)
-    if info is not None and info.registry_entry is None:
-        return not info.alias_of
-    if registered is None:
-        registered = _read_my_models()
-    entry = registered.get(name)
-    return entry is not None and not entry.get("alias_of")
+    own = info.catalog_own
+    if (
+        info.rescued
+        or info.loaded_endpoint is not None
+        or (own is not None and own.alias_of != info.alias_of)
+    ):
+        return _callers_entry(name, registered)
+    return info
+
+
+def _entry_base_name(name: str, info: ModelInfo | None) -> str:
+    """Return *name* without its effort alias suffix, as the entry *info* under it marks it.
+
+    :func:`_strip_thinking_alias` for an entry at hand: an entry is
+    priced by its own ``alias_of`` marker, whatever the table holds
+    under the name for whoever asks.  The catalog's own entry of an
+    alias that the registry gives another base
+    (:attr:`ModelInfo.catalog_own`) is the catalog's base.  Without an
+    entry, the one whoever asks reads under the name
+    (:func:`_strip_thinking_alias`).
+
+    Args:
+        name: The name the entry stands under.
+        info: The entry, or ``None`` when the caller holds none.
+    """
+    if info is None:
+        return _strip_thinking_alias(name)
+    if info.alias_of and name.endswith((_XHIGH_SUFFIX, *_LEVEL_ALIAS_SUFFIXES)):
+        return info.alias_of
+    return name
 
 
 # GPT-6 point releases (``gpt-6.1-sol``, ``gpt-6.2-astra``): every one
@@ -1901,7 +2655,7 @@ def _openai_cache_read_multiplier(bare: str) -> float:
     return 0.50
 
 
-def _openai_bare_name(name: str) -> str | None:
+def _openai_bare_name(name: str, info: ModelInfo | None = None) -> str | None:
     """Return the bare OpenAI model name for cache pricing, or ``None``.
 
     Recognizes directly-routed OpenAI models (``gpt-*``, ``o1``/``o3``/
@@ -1918,22 +2672,23 @@ def _openai_bare_name(name: str) -> str | None:
 
     Args:
         name: The MODEL_INFO key.
+        info: The entry that is priced under *name*, when the caller
+            holds it: the effort alias is the one that entry marks
+            (:func:`_entry_base_name`).  Without it, the one whoever
+            asks reads under the name (:func:`_strip_thinking_alias`).
 
     Returns:
         The OpenAI model name without provider prefix, or ``None`` if ``name``
         is not an OpenAI cache-eligible model.
     """
-    name = _strip_thinking_alias(name)
+    name = _entry_base_name(name, info)
     if name.startswith(BEDROCK_PREFIX):
         return bedrock_openai_name(name)
     if name.startswith(_OPENAI_OPENROUTER_PREFIXES):
-        bare = name.split("/", 2)[2]
-        if bare.startswith("gpt-oss"):
-            return None
-        return bare
-    if name.startswith(_OPENAI_PREFIXES) and not name.startswith(("text-embedding", "codex/")):
-        return name
-    return None
+        name = name.split("/", 2)[2]
+    elif not name.startswith(_OPENAI_PREFIXES) or name.startswith(("text-embedding", "codex/")):
+        return None
+    return None if name.startswith("gpt-oss") else name
 
 
 BEDROCK_PREFIX = "bedrock/"
@@ -2029,16 +2784,39 @@ def _split_bedrock_openai_name(model_name: str) -> tuple[str, str, str] | None:
     return bedrock_id, gpt, level
 
 
-def _claude_catalog_key(claude: str, level: str) -> str | None:
-    """Return the ``claude-*`` catalog key for *claude* + *level*: dated, else undated."""
+def _claude_catalog_key(
+    claude: str, level: str, registered: dict[str, Any] | None = None, loaded: bool = False
+) -> str | None:
+    """Return the ``claude-*`` catalog key for *claude* + *level*: dated, else undated.
+
+    The first of the two that the caller has an entry under
+    (:func:`_callers_entry`): a custom model of the registry alone that
+    a guest of the machine is kept from is no key for that guest, who is
+    answered by the next one, as on the machine without it.
+
+    Args:
+        claude: The ``claude-*`` name of a Bedrock id, without its level.
+        level: The effort alias suffix of the id, or ``""``.
+        registered: The registry as the caller read it; read once, when
+            a candidate needs it, if omitted.
+        loaded: Answer by the table as it was loaded, whoever asks: what
+            the entries are measured by while the table is built.
+    """
     undated = _CLAUDE_DATE_SUFFIX_RE.sub("", claude)
     for candidate in (claude + level, undated + level):
-        if candidate in MODEL_INFO:
+        info = MODEL_INFO.get(candidate)
+        if info is None:
+            continue
+        if loaded or not _read_per_caller(info):
+            return candidate
+        if registered is None:
+            registered = _read_my_models()
+        if _callers_entry(candidate, registered) is not None:
             return candidate
     return None
 
 
-def bedrock_claude_name(model_name: str) -> str | None:
+def bedrock_claude_name(model_name: str, loaded: bool = False) -> str | None:
     """Return the ``claude-*`` name behind a ``bedrock/`` name.
 
     Bedrock ids carry a cross-region prefix, the ``anthropic.`` vendor
@@ -2050,10 +2828,14 @@ def bedrock_claude_name(model_name: str) -> str | None:
     undated resolves to that entry and its effort aliases); an id the
     catalog does not know keeps its dated name, which the Anthropic
     adapter's version heuristics (thinking, effort, output cap) and the
-    pricing rules still understand.
+    pricing rules still understand.  The key is one the caller has an
+    entry under (:func:`_claude_catalog_key`): a guest of the machine
+    who is kept from a custom model of the registry alone is answered as
+    on the machine without it.
 
     Args:
         model_name: Any model name.
+        loaded: Answer by the table as it was loaded, whoever asks.
 
     Returns:
         The ``claude-*`` name, or None when *model_name* is not a
@@ -2063,7 +2845,7 @@ def bedrock_claude_name(model_name: str) -> str | None:
     if split is None:
         return None
     _, claude, level = split
-    return _claude_catalog_key(claude, level) or claude + level
+    return _claude_catalog_key(claude, level, loaded=loaded) or claude + level
 
 
 def bedrock_openai_name(model_name: str) -> str | None:
@@ -2086,7 +2868,7 @@ def bedrock_openai_name(model_name: str) -> str | None:
     return None if split is None else split[1] + split[2]
 
 
-def bedrock_catalog_name(model_name: str) -> str | None:
+def bedrock_catalog_name(model_name: str, registered: dict[str, Any] | None = None) -> str | None:
     """Return the catalog key a ``bedrock/`` name is priced as.
 
     For an OpenAI GPT id, the ``gpt-*`` key (see
@@ -2100,9 +2882,17 @@ def bedrock_catalog_name(model_name: str) -> str | None:
     so ``bedrock/anthropic.claude-opus-4-1-20250805-v1:0`` is priced by
     that entry); otherwise a ``bedrock/`` entry of another profile of the
     same model that holds the base rate (see :func:`_bedrock_sibling_key`).
+    The key is one the caller has an entry under (:func:`_callers_entry`,
+    :func:`_claude_catalog_key`): a custom model of the registry alone
+    that a guest of the machine is kept from is no key for that guest,
+    nor is a ``gpt-*`` model an alias because an entry they are kept
+    from says so.  Their Bedrock id is priced as on the machine without
+    such entries.
 
     Args:
         model_name: Any model name.
+        registered: The registry as the caller read it; read when the
+            key needs it when omitted.
 
     Returns:
         The catalog key, or None when *model_name* is not a ``bedrock/``
@@ -2111,7 +2901,7 @@ def bedrock_catalog_name(model_name: str) -> str | None:
     openai = _split_bedrock_openai_name(model_name)
     if openai is not None:
         gpt = openai[1] + openai[2]
-        info = MODEL_INFO.get(gpt)
+        info = _callers_entry(gpt, registered)
         # ``-max`` is no level suffix here (_BEDROCK_OPENAI_LEVEL_SUFFIXES), so
         # an id that ends in it would reach the ``gpt-*`` alias by its name.
         return None if info is None or (info.alias_of and not openai[2]) else gpt
@@ -2119,19 +2909,19 @@ def bedrock_catalog_name(model_name: str) -> str | None:
     if split is None:
         return None
     _, claude, level = split
-    key = _claude_catalog_key(claude, level)
+    key = _claude_catalog_key(claude, level, registered)
     if key is not None:
         return key
     undated = _CLAUDE_DATE_SUFFIX_RE.sub("", claude) + level
-    twin = openrouter_twin(undated)
+    twin = openrouter_twin(undated, registered)
     # An effort suffix resolves only to an entry that carries it (as for
     # ``claude-*`` keys): a bare twin would silently drop the level.
     if twin is not None and twin.endswith(level):
         return twin
-    return _bedrock_sibling_key(undated)
+    return _bedrock_sibling_key(undated, registered)
 
 
-def _bedrock_sibling_key(undated: str) -> str | None:
+def _bedrock_sibling_key(undated: str, registered: dict[str, Any] | None = None) -> str | None:
     """Return a ``bedrock/`` catalog key holding the base prices of *undated*.
 
     The catalog may list a Claude model only under a Bedrock profile
@@ -2142,10 +2932,14 @@ def _bedrock_sibling_key(undated: str) -> str | None:
     premium factor is 1.0 (a ``global.`` profile, or any commercial-region
     profile of a model older than Claude 4.5; no AWS GovCloud profile,
     which costs 1.2x in every generation): the caller then applies the
-    premium of the profile actually used exactly once.
+    premium of the profile actually used exactly once.  The profile is
+    one the caller has an entry under (:func:`_callers_entry`), as every
+    key of :func:`bedrock_catalog_name` is.
 
     Args:
         undated: The undated ``claude-*`` name plus effort suffix.
+        registered: The registry as the caller read it; read when a
+            profile needs it, if omitted.
 
     Returns:
         The sibling's catalog key, or None when there is none.
@@ -2156,6 +2950,7 @@ def _bedrock_sibling_key(undated: str) -> str | None:
             split is not None
             and _CLAUDE_DATE_SUFFIX_RE.sub("", split[1]) + split[2] == undated
             and bedrock_price_factor(key) == 1.0
+            and _callers_entry(key, registered) is not None
         ):
             return key
     return None
@@ -2351,7 +3146,7 @@ def _derived_price(inp: float, multiplier: float) -> float:
 
 
 def _provider_cache_defaults(
-    name: str, inp: float
+    name: str, inp: float, info: ModelInfo | None = None
 ) -> tuple[float, float | None, float | None] | None:
     """Return the published ``(read, write_5m, write_1h)`` cache prices for *name*.
 
@@ -2371,15 +3166,17 @@ def _provider_cache_defaults(
     Args:
         name: The MODEL_INFO key.
         inp: The model's input price per 1M tokens.
+        info: The entry the prices are derived for, if the caller holds
+            it (see :func:`_openai_bare_name`).
     """
     if name.startswith(_ANTHROPIC_CACHE_PREFIXES) and bedrock_openai_name(name) is None:
-        claude = bedrock_claude_name(name) or name.rsplit("/", 1)[-1]
+        claude = bedrock_claude_name(name, loaded=True) or name.rsplit("/", 1)[-1]
         read_mult = 0.1
         for families, multiplier in _ANTHROPIC_CACHE_READ_MULTIPLIERS:
             if claude.startswith(families):
                 read_mult = multiplier
         return _derived_price(inp, read_mult), _derived_price(inp, 1.25), _derived_price(inp, 2.0)
-    bare = _openai_bare_name(name)
+    bare = _openai_bare_name(name, info)
     if bare is not None:
         read = _derived_price(inp, _openai_cache_read_multiplier(bare))
         if not _openai_charges_cache_writes(bare):
@@ -2443,7 +3240,7 @@ def _apply_cache_pricing(name: str, info: ModelInfo) -> None:
     """
     if not info.is_generation_supported:
         return
-    defaults = _provider_cache_defaults(name, info.input_price_per_1M)
+    defaults = _provider_cache_defaults(name, info.input_price_per_1M, info)
     if defaults is None:
         return
     read, write, write_1h = defaults
@@ -2463,7 +3260,7 @@ def _apply_cache_pricing(name: str, info: ModelInfo) -> None:
         info.cache_write_1h_price_per_1M = write_1h
         derived.append(2)
     if derived and info.prompt_tiers:
-        info.prompt_tiers = _with_derived_tier_prices(name, info.prompt_tiers, derived)
+        info.prompt_tiers = _with_derived_tier_prices(name, info, derived)
 
 
 _CACHE_PRICE_FIELDS = (
@@ -2474,13 +3271,13 @@ _CACHE_PRICE_FIELDS = (
 
 
 def _with_derived_tier_prices(
-    name: str, tiers: tuple[PromptTier, ...], derived: list[int]
+    name: str, info: ModelInfo, derived: list[int]
 ) -> tuple[PromptTier, ...]:
     """Add the rule-derived cache prices to each tier that sets an input price.
 
     Args:
         name: The MODEL_INFO key.
-        tiers: The entry's prompt tiers.
+        info: The entry of *name*, whose prompt tiers are completed.
         derived: Indexes into :data:`_CACHE_PRICE_FIELDS` (and into
             :func:`_provider_cache_defaults`'s result) of the prices
             :func:`_apply_cache_pricing` derived for the base entry.
@@ -2490,9 +3287,9 @@ def _with_derived_tier_prices(
         with the derived prices it does not set itself.
     """
     completed: list[PromptTier] = []
-    for threshold, prices in tiers:
+    for threshold, prices in info.prompt_tiers:
         tier_input = prices.get("input_price_per_1M")
-        rule = _provider_cache_defaults(name, tier_input) if tier_input is not None else None
+        rule = _provider_cache_defaults(name, tier_input, info) if tier_input is not None else None
         if rule is not None:
             prices = dict(prices)
             for index in derived:
@@ -2501,6 +3298,60 @@ def _with_derived_tier_prices(
                     prices[field] = price
         completed.append((threshold, prices))
     return tuple(completed)
+
+
+def _registry_alone(info: ModelInfo) -> bool:
+    """Report whether nothing but the registry's entry stands under the name *info* is loaded for.
+
+    The catalog does not list the name (:attr:`ModelInfo.registry_entry`)
+    or holds nothing usable for it (:attr:`ModelInfo.rescued`).
+    """
+    return info.registry_entry is not None or info.rescued
+
+
+def _shaped_by_registry(info: ModelInfo) -> bool:
+    """Report whether the registry made the loaded entry *info* what it is.
+
+    True for a catalog name the registry overrides
+    (:attr:`ModelInfo.catalog_own`), for an alias loaded as a custom
+    model's (:attr:`ModelInfo.loaded_endpoint`) and for a name that only
+    the registry gives an entry (:func:`_registry_alone`), with an
+    endpoint or without: what the owner states of a provider's model
+    today may be on an endpoint tomorrow.  A caller kept from an
+    endpoint under the name reads ``catalog_own`` instead of *info*: the
+    catalog's own entry of the first two, nothing of the last.
+    """
+    return (
+        info.catalog_own is not None or info.loaded_endpoint is not None or _registry_alone(info)
+    )
+
+
+def _catalogs_claude_entry(model_name: str) -> ModelInfo | None:
+    """Return the catalog's own entry of the ``claude-*`` model behind a ``bedrock/`` name.
+
+    Under the dated key, else the undated one (as
+    :func:`_claude_catalog_key`): the first that the catalog itself
+    holds an entry under, which is what the name is measured by on the
+    machine without the registry.  A key that only the registry gives an
+    entry (:func:`_registry_alone`) is passed over.
+
+    Args:
+        model_name: Any model name.
+
+    Returns:
+        The entry, or None when *model_name* is no ``bedrock/`` name of a
+        Claude model or the catalog holds no entry of that model.
+    """
+    split = _split_bedrock_name(model_name)
+    if split is None:
+        return None
+    _, claude, level = split
+    for candidate in (claude + level, _CLAUDE_DATE_SUFFIX_RE.sub("", claude) + level):
+        info = MODEL_INFO.get(candidate)
+        own = info.catalog_own if info is not None and _shaped_by_registry(info) else info
+        if own is not None:
+            return own
+    return None
 
 
 def _apply_bedrock_premium(name: str, info: ModelInfo, shipped: bool = False) -> None:
@@ -2521,7 +3372,14 @@ def _apply_bedrock_premium(name: str, info: ModelInfo, shipped: bool = False) ->
         shipped: *info* is the catalog's own entry of a name the registry
             overrides (:attr:`ModelInfo.catalog_own`), measured against
             the catalog's own ``claude-*`` entry: the registry's prices
-            for that name say nothing about what the catalog ships.
+            for that name say nothing about what the catalog ships.  So
+            is every entry that a caller kept from an endpoint under the
+            ``claude-*`` name reads (:attr:`ModelInfo.catalog_measured`,
+            :func:`_lookup_model_info`): that endpoint may be priced like
+            this profile, which would then be taken for a seed and scaled
+            a second time.  A ``claude-*`` name that only the registry
+            gives an entry is no measure for them
+            (:func:`_catalogs_claude_entry`).
     """
     factor = bedrock_price_factor(name)
     if factor == 1.0:
@@ -2529,9 +3387,10 @@ def _apply_bedrock_premium(name: str, info: ModelInfo, shipped: bool = False) ->
     # The direct ``claude-*`` entry only (not :func:`bedrock_catalog_name`,
     # whose OpenRouter-twin fallback uses a helper defined further down
     # this module while the loop below runs at import).
-    catalog = MODEL_INFO.get(bedrock_claude_name(name) or "")
-    if shipped and catalog is not None and catalog.catalog_own is not None:
-        catalog = catalog.catalog_own
+    if shipped:
+        catalog = _catalogs_claude_entry(name)
+    else:
+        catalog = MODEL_INFO.get(bedrock_claude_name(name, loaded=True) or "")
     if catalog is None or catalog is info:
         return
     if (info.input_price_per_1M, info.output_price_per_1M) != (
@@ -2551,17 +3410,41 @@ def _normalize_entry(name: str, info: ModelInfo, shipped: bool = False) -> None:
     Provider cache prices (:func:`_apply_cache_pricing`), then the
     Bedrock geographic premium (:func:`_apply_bedrock_premium`, which
     *shipped* is for): run for every entry at import, for the catalog's
-    own entry of a name the registry overrides, and for a registry entry
-    looked up after start.
+    own entry of a name the registry overrides, for the copy of a
+    Bedrock profile kept beside it (:func:`_keep_catalog_measured`), and
+    for a registry entry looked up after start.
     """
     _apply_cache_pricing(name, info)
     _apply_bedrock_premium(name, info, shipped)
 
 
+def _keep_catalog_measured(name: str, info: ModelInfo) -> None:
+    """Keep a copy of a Bedrock profile's entry to measure against the catalog's own model.
+
+    :func:`_apply_bedrock_premium` measures a profile against its
+    ``claude-*`` entry.  Where the registry shaped that entry
+    (:func:`_shaped_by_registry`), the profile's loaded prices depend on
+    an entry that a guest of the machine does not read while they are
+    kept from an endpoint under the ``claude-*`` name.  Such a guest
+    reads the copy kept here (:func:`_callers_entry`), which is measured
+    against the catalog's own ``claude-*`` entry.
+
+    Args:
+        name: The MODEL_INFO key.
+        info: Its loaded entry, not normalized yet.
+    """
+    if bedrock_price_factor(name) != 1.0:
+        direct = MODEL_INFO.get(bedrock_claude_name(name, loaded=True) or "")
+        if direct is not None and _shaped_by_registry(direct):
+            info.catalog_measured = copy.copy(info)
+
+
 for _name, _info in MODEL_INFO.items():
+    _keep_catalog_measured(_name, _info)
     _normalize_entry(_name, _info)
-    if _info.catalog_own is not None:
-        _normalize_entry(_name, _info.catalog_own, shipped=True)
+    for _kept in (_info.catalog_own, _info.catalog_measured):
+        if _kept is not None:
+            _normalize_entry(_name, _kept, shipped=True)
 
 
 def _strip_provider_prefix(model_name: str) -> str:
@@ -2595,6 +3478,125 @@ def _strip_provider_prefix(model_name: str) -> str:
     return model_name
 
 
+def _guests_registry() -> dict[str, Any] | None:
+    """Return the registry by one reading of it, for what lists many models for a guest.
+
+    :func:`_callers_entry` reads the registry for each name a custom
+    model shaped when a guest of the machine asks.  What asks it about
+    many names at once (a list, a ranking) reads the registry here
+    once and hands it on with each name.  ``None`` when nobody is
+    current (:func:`kiss.core.user_context.current`): the machine's
+    owner, the one user, whom :func:`_callers_entry` answers without
+    the registry.
+    """
+    return _read_my_models() if user_context.current() is not None else None
+
+
+def _entry_stated_now(name: str, info: ModelInfo, registered: dict[str, Any]) -> ModelInfo | None:
+    """Return the entry the next start loads for the registry's model under the catalog name *name*.
+
+    For a caller whose request for *name* goes to the endpoint the
+    registry holds under that very name, while the table was loaded with
+    another endpoint's entry under it (an alias mirrors its base's,
+    :func:`_sync_alias_transport_flags`) that the caller may not read.
+    The prices and sizes are those the registry states for the endpoint
+    the request is sent to, and the name stays the alias the catalog
+    lists it as (:func:`_alias_override`; the marker and the level of
+    the loaded entry are the catalog's).
+
+    Args:
+        name: The model name.
+        info: The entry the table was loaded with under it.
+        registered: The registry as the caller read it, which holds *name*.
+
+    Returns:
+        The entry, or ``None`` for a malformed one: no model is known
+        under the name, as when such an entry is looked up after the
+        start (:func:`_lookup_model_info`).
+    """
+    entry = _alias_override(registered[name], info.alias_of, info.thinking)
+    try:
+        built = _build_model_info_entry(entry)
+    except (KeyError, TypeError, ValueError):
+        return None
+    _normalize_entry(name, built, _claude_entry_withheld(name, registered))
+    return built
+
+
+def _read_per_caller(info: ModelInfo) -> bool:
+    """Report whether whoever is current may read another entry than the loaded *info*.
+
+    A guest of the machine, of a name the registry shaped
+    (:func:`_shaped_by_registry`) or of a Bedrock profile measured
+    against such a name (:attr:`ModelInfo.catalog_measured`): what
+    :func:`_callers_entry` reads the registry for.
+    """
+    return user_context.current() is not None and (
+        _shaped_by_registry(info) or info.catalog_measured is not None
+    )
+
+
+def _callers_entry(name: str, registered: dict[str, Any] | None = None) -> ModelInfo | None:
+    """Return the entry the table was loaded with under *name*, as whoever is current reads it.
+
+    The loaded entry, for everybody, while the name is on no endpoint of
+    ``MY_MODELS.json`` that the caller is kept from: the catalog's, what
+    the registry states of a provider's model, or a custom model the
+    caller may use.  A guest of the machine who is kept from an endpoint
+    under the name (:func:`_endpoint_withheld`) reads the catalog's own
+    entry instead (:attr:`ModelInfo.catalog_own`), which is what their
+    request, sent to the provider, is charged; a custom model of the
+    registry alone is not there for them.  A Bedrock profile's prices are
+    measured against its ``claude-*`` entry: a guest kept from an
+    endpoint under that name reads the profile as measured against the
+    catalog's own ``claude-*`` entry
+    (:attr:`ModelInfo.catalog_measured`).  So a guest who is kept from
+    every custom model the table was loaded with reads it as the same
+    machine loads it without them; one who may use some of them is
+    answered name by name.  Nobody is kept from anything on a machine of
+    one user, nor is the owner of one that has guests: with nobody
+    current (:func:`kiss.core.user_context.current`) the loaded entry is
+    the answer and the registry is not read.
+
+    What lists, ranks and estimates by the table (the model picker, the
+    routers) reads this, and with it a custom model the registry has
+    dropped since the table was loaded, as ever;
+    :func:`_loaded_model_info` is what a model is looked up and built by.
+
+    Args:
+        name: A model name.
+        registered: The registry as the caller read it
+            (:func:`_read_my_models`, :func:`_guests_registry`); read
+            here when omitted and needed.
+
+    Returns:
+        The :class:`ModelInfo`, or ``None``: the table has no such name,
+        or the caller is kept from the custom model it is.
+    """
+    info = MODEL_INFO.get(name)
+    # Nobody current is asked first, here: a model list asks of each of its
+    # several hundred names three times, and nothing more of them for the owner.
+    if info is None or user_context.current() is None or not _read_per_caller(info):
+        # Also a catalog name the registry gave an endpoint after the table
+        # was loaded: its loaded entry is the catalog's own.
+        return info
+    by_registry = _shaped_by_registry(info)
+    if registered is None:
+        registered = _read_my_models()
+    if _endpoint_withheld(name, registered):
+        # Nothing, for a name of the registry alone.  A profile the registry did
+        # not shape is the loaded one, as measured against the catalog's own
+        # ``claude-*`` entry.
+        return info.catalog_own if by_registry else info.catalog_measured
+    if _loaded_entry_withheld(name, registered):
+        # On an endpoint of its own that the caller may use: the entry the name
+        # was loaded with is another endpoint's, which they may not read.
+        return _entry_stated_now(name, info, registered)
+    if info.catalog_measured is not None and _claude_entry_withheld(name, registered):
+        return info.catalog_measured
+    return info
+
+
 def _loaded_model_info(
     name: str, registered: dict[str, Any] | None = None, unchanged: bool = False
 ) -> ModelInfo | None:
@@ -2614,6 +3616,12 @@ def _loaded_model_info(
     provider the name routes to, which does not charge the prices the
     registry states for the endpoint.
 
+    The answer is the one for whoever is current (:func:`_callers_entry`,
+    which decides by :func:`_endpoint_withheld`): the catalog's own entry
+    is also what a guest of the machine reads who was kept from the
+    endpoint the entry was loaded from, once the registry has dropped
+    that model or states something else of it.
+
     The panel can also edit the model, or give its name to another one (a
     delete, then a rename onto it).  What the name is registered as is
     then the new entry, so a caller that answers by the entry (its
@@ -2621,6 +3629,13 @@ def _loaded_model_info(
     reads a changed one from the registry, as it does a model added
     after start (:func:`_lookup_model_info`): the loaded entry paired
     the new model's endpoint with the old one's prices.
+
+    A guest of the machine reads the registry without the custom models
+    they are kept from (:func:`_usable_entry`).  So a name the registry
+    stated without an endpoint when the table was loaded, and has put on
+    such an endpoint since, is gone for that guest as it is for everybody
+    once the statement is deleted: whether the owner made it a custom
+    model or deleted it does not show.
 
     Args:
         name: A model name.
@@ -2630,22 +3645,16 @@ def _loaded_model_info(
             the very entry it was loaded from.
 
     Returns:
-        The loaded :class:`ModelInfo`, or ``None``.
+        The :class:`ModelInfo` the caller is priced and sized by, or ``None``.
     """
     info = MODEL_INFO.get(name)
-    if info is None or (info.registry_entry is None and info.catalog_own is None):
-        return info
-    if registered is None:
-        registered = _read_my_models()
-    if info.catalog_own is not None:
-        found = _registered_endpoint(name, registered)
-        if found is not None and not model_access.custom_model_usable(found[0]):
-            return info.catalog_own
-        return info
-    entry = registered.get(name)
-    if entry is None or (unchanged and entry != info.registry_entry):
-        return None
-    return info
+    if info is not None and info.registry_entry is not None:
+        if registered is None:
+            registered = _read_my_models()
+        entry = _usable_entry(registered, name)
+        if entry is None or (unchanged and entry != info.registry_entry):
+            return None
+    return _callers_entry(name, registered)
 
 
 def is_known_model(model_name: str) -> bool:
@@ -2663,21 +3672,29 @@ def is_known_model(model_name: str) -> bool:
     return _lookup_model_info(model_name) is not None
 
 
-def get_model_prices(model_name: str) -> tuple[float, float]:
+def get_model_prices(
+    model_name: str, registered: dict[str, Any] | None = None
+) -> tuple[float, float]:
     """Return the input and output price of *model_name*, in USD per 1M tokens.
 
     The base rates of the entry :func:`calculate_cost` bills the name by
     (the one rule of :func:`_lookup_model_info`: the loaded catalog, else
     ``MY_MODELS.json`` as it is now), so a price shown for a model is the
-    price a run on it pays.
+    price a run on it pays.  They are the caller's: a guest of the machine
+    who is kept from an endpoint its owner registered under the name gets
+    the prices of the provider's model, which their request is charged.
 
     Args:
         model_name: Name of the model (with or without provider prefix).
+        registered: The registry (``MY_MODELS.json``) as read by a caller
+            that prices many models by one reading of it
+            (:func:`_guests_registry`); read when the name needs it when
+            omitted.
 
     Returns:
         ``(input, output)``; ``(0.0, 0.0)`` for a model without pricing.
     """
-    info = _lookup_model_info(model_name)
+    info = _lookup_model_info(model_name, registered)
     if info is None:
         return 0.0, 0.0
     return info.input_price_per_1M or 0.0, info.output_price_per_1M or 0.0
@@ -2709,6 +3726,94 @@ def _unlisted_alias_base(model_name: str, registered: dict[str, Any] | None = No
     if split is not None and split[2]:
         return BEDROCK_PREFIX + split[0]
     return model_name
+
+
+def _registered_profile(model_name: str, registered: dict[str, Any]) -> str | None:
+    """Return the Bedrock profile of the registry that the effort alias *model_name* runs as.
+
+    A ``bedrock/<id>-<level>`` alias with no entry of its own is sent as
+    ``<id>`` (:func:`_unlisted_alias_base`).  Where the registry holds
+    that profile, its entry states what a request to it costs and how
+    long it may be.  The ``claude-*`` or ``gpt-*`` alias that a Bedrock
+    name is otherwise priced as (:func:`bedrock_catalog_name`) holds the
+    provider's list rate: by it the alias cost another price than the
+    profile it was sent as.
+
+    A profile on an endpoint of its own is the alias's only when the
+    alias is sent there too, which is by :func:`_strip_thinking_alias`
+    (:func:`_registered_endpoint`): any other level suffix goes to
+    Bedrock itself, which does not charge the endpoint's prices.
+
+    Args:
+        model_name: A name the table was not loaded with.
+        registered: The registry as the caller read it.
+
+    Returns:
+        The profile's name, or ``None``: the name is no ``bedrock/`` one,
+        the registry holds it itself (explicit wins), it is no alias, the
+        registry holds no entry of its base that the caller may use
+        (:func:`_usable_entry`), or that entry's endpoint is not where
+        the alias is sent.
+    """
+    if (
+        not model_name.startswith(BEDROCK_PREFIX)
+        or _usable_entry(registered, model_name) is not None
+    ):
+        return None
+    profile = _unlisted_alias_base(model_name, registered)
+    entry = _usable_entry(registered, profile) if profile != model_name else None
+    if entry is None:
+        return None
+    routed = _strip_thinking_alias(model_name, registered) == profile
+    return profile if routed or not _entry_str(entry, "endpoint") else None
+
+
+def _priced_alias_target(
+    model_name: str, entry: dict[str, Any], registered: dict[str, Any]
+) -> ModelInfo | None:
+    """Return the registry entry of the model that the unpriced alias *model_name* is sent as.
+
+    An effort alias the registry holds with an endpoint and an
+    ``alias_of`` marker goes out to that endpoint as the model the
+    marker names (:func:`_strip_thinking_alias`).  Where its entry
+    states no price and the registry prices that model on the same
+    endpoint, the request costs what that entry says.  Any other rule
+    prices the alias's name, not what was sent: the list rate of the
+    ``claude-*`` key a ``bedrock/`` name is priced as, or of a
+    harbor-stripped name.
+
+    The entry is built from the registry as it is now, as a model added
+    since the start is (:func:`_lookup_model_info`), so a marked model
+    that the catalog lists too is priced as registered, not as shipped.
+    It is marked as the model sent, whose long-prompt tier is the
+    alias's (:func:`_long_context_uplift`), and states no ``thinking``
+    level or ``openrouter_fallback``, which are the marked model's own.
+
+    Args:
+        model_name: A name whose own registry entry cannot be built.
+        entry: That entry.
+        registered: The registry as the caller read it.
+
+    Returns:
+        The entry, or ``None``: the alias's entry names no endpoint
+        (Bedrock or the provider itself is sent the name's own model),
+        it is no alias, or the registry holds no entry of the marked
+        model on that endpoint that states its prices.
+    """
+    endpoint = _entry_str(entry, "endpoint")
+    sent = _strip_thinking_alias(model_name, registered) if endpoint else model_name
+    target = _usable_entry(registered, sent) if sent != model_name else None
+    if target is None or _entry_str(target, "endpoint") != endpoint:
+        return None
+    try:
+        info = _build_model_info_entry(target)
+    except (KeyError, TypeError, ValueError):
+        return None
+    _normalize_entry(sent, info, _claude_entry_withheld(sent, registered))
+    info.alias_of = sent
+    info.thinking = None
+    info.openrouter_fallback = None
+    return info
 
 
 def _lookup_model_info(
@@ -2749,7 +3854,11 @@ def _lookup_model_info(
     level for the alias (a custom entry seeded from it must not ask
     for the base's), and so is its ``openrouter_fallback``: the alias's
     twin keeps the level where OpenRouter lists it (see
-    :func:`openrouter_twin`).
+    :func:`openrouter_twin`).  So is an alias of a Bedrock profile the
+    registry holds (:func:`_registered_profile`), although the catalog
+    lists the ``claude-*`` alias it would otherwise be priced as, and an
+    alias whose own entry states no price but sends its endpoint a model
+    the registry prices there (:func:`_priced_alias_target`).
 
     Args:
         model_name: Name of the model (with or without provider prefix).
@@ -2766,11 +3875,13 @@ def _lookup_model_info(
     info = _loaded_model_info(model_name, registered, unchanged=True)
     if info is not None:
         return info
-    bare = bedrock_catalog_name(model_name) or _strip_provider_prefix(model_name)
-    info = _loaded_model_info(bare, registered, unchanged=True)
+    # One reading for what follows: the key a Bedrock id is priced as included.
     my_models = _read_my_models() if registered is None else registered
-    key = model_name if model_name in my_models else bare
-    entry = my_models.get(key) if info is None or key == model_name else None
+    bare = bedrock_catalog_name(model_name, my_models) or _strip_provider_prefix(model_name)
+    info = _loaded_model_info(bare, my_models, unchanged=True)
+    # A custom model the caller is kept from is not in the registry for them.
+    key = model_name if _usable_entry(my_models, model_name) is not None else bare
+    entry = _usable_entry(my_models, key) if info is None or key == model_name else None
     if entry is not None:
         try:
             built: ModelInfo | None = _build_model_info_entry(entry)
@@ -2781,16 +3892,24 @@ def _lookup_model_info(
             # hot-added custom model bills cache hits at the
             # provider's discount instead of the full input price
             # until the next restart.
-            _normalize_entry(key, built)
+            _normalize_entry(key, built, _claude_entry_withheld(key, my_models))
             if key == model_name:
                 # An entry registered under the name itself holds the
                 # prices that name pays (a seeded ``bedrock/`` entry is
                 # scaled already).
                 return built
             info = built
-    if info is None:
+    if entry is not None and key == model_name:
+        # The name's own entry states no price: one that does was returned above.
+        target = _priced_alias_target(model_name, entry, my_models)
+        if target is not None:
+            return target
+    profile = _registered_profile(model_name, my_models)
+    if info is None or profile is not None:
         # A registered entry that cannot be built stays unknown.
-        base = model_name if entry is not None else _unlisted_alias_base(model_name, my_models)
+        base = profile or (
+            model_name if entry is not None else _unlisted_alias_base(model_name, my_models)
+        )
         if base == model_name:
             return None
         info = _lookup_model_info(base, my_models, aws_region)
@@ -2882,11 +4001,12 @@ def _is_registered_endpoint_model(
         registered: The registry as the caller read it; read here when omitted.
 
     Returns:
-        ``True`` when the registry holds that key with an ``endpoint``.
+        ``True`` when the registry holds that key with an ``endpoint``
+        the caller may use (:func:`_usable_entry`).
     """
     if registered is None:
         registered = _read_my_models()
-    entry = registered.get(model_name)
+    entry = _usable_entry(registered, model_name)
     return entry is not None and bool(_entry_str(entry, "endpoint"))
 
 
@@ -3027,6 +4147,7 @@ def model(
     model_config: dict[str, Any] | None = None,
     token_callback: TokenCallback | None = None,
     thinking_callback: ThinkingCallback | None = None,
+    registered: dict[str, Any] | None = None,
 ) -> Model:
     """Get a model instance based on model name prefix.
 
@@ -3063,6 +4184,11 @@ def model(
         token_callback: Optional callback invoked with each streamed text token.
         thinking_callback: Optional callback invoked with ``True`` when a
             thinking block starts and ``False`` when it ends.
+        registered: The registry as read by a caller that took the
+            "base_url" of *model_config* from it
+            (:func:`custom_model_config`): the model is then built by
+            the entry that endpoint is of, whatever the registry says
+            of the name by now.  Read here when omitted.
 
     Returns:
         Model: An appropriate Model instance for the specified model.
@@ -3073,7 +4199,8 @@ def model(
     # One reading of the registry decides the name, the route and the
     # entry of the model: an edit that lands meanwhile cannot leave a
     # gateway's id billed at the prices of its bundled twin.
-    registered = _read_my_models()
+    if registered is None:
+        registered = _read_my_models()
     model_name = _trimmed_name(model_name, registered)
     bare = _strip_provider_prefix(model_name)
     if (
@@ -3100,7 +4227,7 @@ def model(
     aws_region = config_module.DEFAULT_CONFIG.AWS_REGION
     info = _lookup_model_info(model_name, registered, aws_region)
     # What _build_model asks model_access about, as it is before an adapter
-    # takes its own fields out of the configuration (see Model._reuse_client).
+    # takes its own fields out of the configuration (see Model.built_for).
     access = (model_name, None if model_config is None else dict(model_config))
     built = _build_model(
         model_name, info, registered, model_config, token_callback, thinking_callback
@@ -3114,8 +4241,9 @@ def model(
 
 _BINDING_FIELDS = ("base_url", "api_key", "bedrock")
 """The adapters' constructor parameters that say where a model's requests go, and as whom."""
-_CLIENT_FIELDS = ("client", "_client_inputs", "_http_client")
-"""What holds an adapter's SDK client: the client, what it was built from, Gemini's pool."""
+_CLIENT_FIELDS = ("client", "_client_inputs", "_http_client", "_built_for")
+"""What goes with an adapter's SDK client: the client, what it was built from, Gemini's pool,
+and the note of whose credential it sends (``Model.built_for``)."""
 _NAME_FIELDS = ("info", "info_aws_region", "_api_model_name", "_catalog_model_name")
 """What an adapter made of its model's name when it was built: the catalog entry, the id sent."""
 
@@ -3136,10 +4264,17 @@ def _keep_client(
     billed by the entry it was bound with (*info*, *aws_region*), not
     by the prices of the region the adapter just read.  A model whose
     adapter dropped the client (to abort a request) builds one as any
-    model does.
+    model does.  So does one whose adapter has read the other party's
+    credential by now (``Model._note_reading``): the client it was
+    handed is closed, and the one it builds goes back in its place
+    (:func:`share_client`).  Either way it asks first whether its
+    request may leave (``Model._require_access``), as the model it is
+    bound like does.
     """
+    model._note_reading(inputs)
+    model._require_access()
     if model.client is None:
-        Model._reuse_client(model, inputs, build)
+        model.client, model._client_inputs = build(), inputs
     else:
         model.info, model.info_aws_region = info, aws_region
 
@@ -3153,6 +4288,11 @@ def share_client(source: Model, target: Model) -> None:
     that aborted a request has closed its client, and the model handed
     that state builds a new one from its own fields, as after an abort
     of its own.
+
+    The note of whose credential the client sends goes with it
+    (``Model.built_for``): a model that readied a client of its own
+    may have taken the note again from what its adapter read for that
+    client, and *target* is asked by the note of the client it holds.
 
     Args:
         source: The model whose client is used from now on.
@@ -3180,6 +4320,11 @@ def bound_like(live: Model, model_name: str, model_config: dict[str, Any]) -> Mo
     name by now; another name is resolved as its adapter resolves any
     name, and looked up when it is billed (:func:`_name_and_info`).
 
+    The new model sends *live*'s credential, so it is *live*'s to send
+    for: it carries what the factory noted on *live*
+    (``Model.built_for``, which goes with the client) and asks before
+    each request what *live* asks, under *live*'s name.
+
     Args:
         live: The model that makes the task's calls.
         model_name: The name the new model sends, of the same provider.
@@ -3190,6 +4335,7 @@ def bound_like(live: Model, model_name: str, model_config: dict[str, Any]) -> Mo
     binding = {field: getattr(live, field) for field in _BINDING_FIELDS if field in accepted}
     twin = type(live)(model_name=model_name, model_config=model_config, **binding)
     twin.send_once = live.send_once
+    twin._access = live._access
     share_client(live, twin)
     if model_name == live.model_name:
         for field in _NAME_FIELDS:
@@ -3326,8 +4472,9 @@ def _build_model(
 def get_available_models() -> list[str]:
     """Return model names for which an API key is configured and generation is supported.
 
-    A custom model the registry has dropped since start is left out
-    (:func:`_loaded_model_info`).
+    A custom model the registry has dropped since start is left out, and
+    each name is judged by the entry the caller is answered with as the
+    registry states it now (:func:`_current_model_info`).
 
     Returns:
         list[str]: Sorted list of model name strings that have a configured API key
@@ -3337,11 +4484,32 @@ def get_available_models() -> list[str]:
     registered = _read_my_models()
     return sorted(
         name
-        for name, info in MODEL_INFO.items()
-        if info.is_generation_supported
-        and configured.get(get_model_provider(name), False)
-        and _loaded_model_info(name, registered) is not None
+        for name in MODEL_INFO
+        if configured.get(get_model_provider(name), False)
+        and (info := _current_model_info(name, registered)) is not None
+        and info.is_generation_supported
     )
+
+
+def _current_model_info(name: str, registered: dict[str, Any] | None) -> ModelInfo | None:
+    """Return the entry the loaded name *name* stands for in the registry *registered*.
+
+    ``None`` for a custom model the registry has dropped since start
+    (:func:`_loaded_model_info`); the registry's entry for one it has
+    edited, or whose name it gave to another model: a selection by the
+    loaded entry's flags or prices offered a reused name as the model it
+    no longer is (:func:`_lookup_model_info`).  Without a registry
+    (the one user, :func:`_guests_registry`) a catalog model is the
+    loaded entry, and no registry is read for it.
+    """
+    info = _loaded_model_info(name, registered)
+    loaded = MODEL_INFO.get(name)
+    one_users_catalog_model = (
+        registered is None and loaded is not None and loaded.registry_entry is None
+    )
+    if info is None or one_users_catalog_model:
+        return info
+    return _lookup_model_info(name, registered)
 
 
 def _configured_providers() -> dict[str, bool]:
@@ -3361,8 +4529,7 @@ def _configured_providers() -> dict[str, bool]:
 
     from kiss.core.models.codex_model import find_codex_executable
 
-    keys = config_module.DEFAULT_CONFIG
-    configured = {
+    return {
         "Claude Code CLI": (
             model_access.machine_credentials_usable("claude code cli")
             and shutil.which("claude") is not None
@@ -3372,13 +4539,35 @@ def _configured_providers() -> dict[str, bool]:
             and find_codex_executable() is not None
         ),
         "Bedrock": bedrock_credentials_configured(),
+        **_api_key_providers(),
     }
+
+
+def _api_key_providers() -> dict[str, bool]:
+    """Return, per label of a provider that takes an API key, whether the key is present.
+
+    What :func:`_configured_providers` says of every label but the ones
+    without a key of their own (Bedrock, the subscription CLIs), for the
+    cost of reading the configuration: no file, no ``PATH``, no AWS
+    credential chain.
+    """
+    keys = config_module.DEFAULT_CONFIG
+    configured: dict[str, bool] = {}
     for provider in OPENAI_COMPATIBLE_PROVIDERS:
         configured[provider.label] = bool(getattr(keys, provider.api_key_name, ""))
     for _prefix, label, api_key_name in _NATIVE_PROVIDERS:
         if api_key_name is not None:
             configured[label] = bool(getattr(keys, api_key_name, ""))
     return configured
+
+
+_PROVIDER_LABELS_KEPT = 4096
+"""How many names :func:`get_model_provider` keeps the label of: several
+times the catalog, so a daemon asked about made-up names keeps no more."""
+
+_provider_labels: tuple[object, object, dict[str, str]] = (None, None, {})
+"""The labels :func:`get_model_provider` has found, by model name, after
+the two routing tables it found them in."""
 
 
 def get_model_provider(model_name: str) -> str:
@@ -3393,6 +4582,11 @@ def get_model_provider(model_name: str) -> str:
     ``excludes`` are what keep ``codex/`` out), then the native SDK/CLI
     providers.
 
+    A model list asks this of every name of the catalog.  Both tables
+    are tuples of immutable rows, so tables that route a name elsewhere
+    are other objects: a label is kept, by name, while both tables are
+    the objects it was found in.
+
     Args:
         model_name: A ``MODEL_INFO`` key.
 
@@ -3400,28 +4594,57 @@ def get_model_provider(model_name: str) -> str:
         str: The provider label (e.g. ``"OpenAI"``, ``"Anthropic"``,
             ``"OpenRouter"``), or ``"Unknown"`` if no route matches.
     """
-    provider = _match_openai_compatible_provider(model_name)
-    if provider is not None:
-        return provider.label
-    return _native_provider(model_name) or "Unknown"
+    global _provider_labels
+    kept = _provider_labels
+    if kept[0] is not OPENAI_COMPATIBLE_PROVIDERS or kept[1] is not _NATIVE_PROVIDERS:
+        kept = _provider_labels = (OPENAI_COMPATIBLE_PROVIDERS, _NATIVE_PROVIDERS, {})
+    label = kept[2].get(model_name)
+    if label is None:
+        provider = _match_openai_compatible_provider(model_name)
+        label = (
+            provider.label if provider is not None else _native_provider(model_name) or "Unknown"
+        )
+        if len(kept[2]) < _PROVIDER_LABELS_KEPT:
+            kept[2][model_name] = label
+    return label
 
 
-def _output_price(model_name: str) -> float:
-    """Return the catalog output price of *model_name* (a sort key)."""
-    return MODEL_INFO[model_name].output_price_per_1M
+def _output_price(model_name: str, registered: dict[str, Any] | None = None) -> float:
+    """Return the output price the caller is charged for *model_name* (a sort key).
+
+    A custom model the caller is kept from (:func:`_callers_entry`)
+    ranks at nothing, and so does a name the table lacks for a caller
+    who could be kept from it: the two do not differ for them.
+
+    Args:
+        model_name: A model name.
+        registered: The registry as read by a caller that ranks many
+            names by one reading of it (:func:`_guests_registry`); read
+            when the name needs it, if omitted.
+
+    Raises:
+        KeyError: The loaded table has no such name and the caller could
+            use a custom model of that name (the owner, as ever).
+    """
+    info = _callers_entry(model_name, registered)
+    if info is None and _may_use(registered, model_name):
+        raise KeyError(model_name)
+    return info.output_price_per_1M if info is not None else 0.0
 
 
 _ANTHROPIC_DEFAULT_MODEL = "claude-opus-5-5-medium"
 _ANTHROPIC_FAST_MODEL = "claude-haiku-5-5"
 
 
-def registered_bedrock_model(cheapest: bool) -> str | None:
+def registered_bedrock_model(
+    cheapest: bool, registered: dict[str, Any] | None = None
+) -> str | None:
     """Return the ``bedrock/`` model to use by default, if any.
 
     The candidates are the catalog's ``bedrock/<id>`` entries: the ids
     the model updater listed in its AWS region plus any the user added
     under Settings → Custom Models (and has not removed since, see
-    :func:`_loaded_model_info`).  Preferred is a Bedrock id of the
+    :func:`_current_model_info`).  Preferred is a Bedrock id of the
     Anthropic default model (:data:`_ANTHROPIC_DEFAULT_MODEL`) or, for
     the fast model, of :data:`_ANTHROPIC_FAST_MODEL`, the cheapest of its
     ids first (the ``global.`` profile, billed at the first-party rate; a
@@ -3432,24 +4655,33 @@ def registered_bedrock_model(cheapest: bool) -> str | None:
 
     Args:
         cheapest: Pick the fast model instead of the default model.
+        registered: The registry as the caller read it; when omitted,
+            read here for a guest of the machine only (the one user is
+            answered by the table, :func:`_guests_registry`).
 
     Returns:
         The model name, or None when no ``bedrock/`` model is registered.
     """
-    names = sorted(
-        name
-        for name, info in MODEL_INFO.items()
-        if name.startswith(BEDROCK_PREFIX)
-        and info.is_generation_supported
-        and _loaded_model_info(name) is not None
-    )
-    if not names:
+    if registered is None:
+        registered = _guests_registry()
+    prices = {}
+    for name, loaded in MODEL_INFO.items():
+        # The loaded entry is the answer when nobody is current: what cannot
+        # generate is left out before the registry is asked about it.
+        if name.startswith(BEDROCK_PREFIX) and (
+            registered is not None or loaded.is_generation_supported
+        ):
+            info = _current_model_info(name, registered)
+            if info is not None and info.is_generation_supported:
+                prices[name] = info.output_price_per_1M
+    if not prices:
         return None
+    names = sorted(prices)
     twin = _ANTHROPIC_FAST_MODEL if cheapest else _ANTHROPIC_DEFAULT_MODEL
-    twins = [name for name in names if bedrock_catalog_name(name) == twin]
+    twins = [name for name in names if bedrock_catalog_name(name, registered) == twin]
     if twins:
-        return min(twins, key=_output_price)
-    return min(names, key=_output_price) if cheapest else max(names, key=_output_price)
+        return min(twins, key=prices.__getitem__)
+    return min(names, key=prices.__getitem__) if cheapest else max(names, key=prices.__getitem__)
 
 
 _DEFAULT_PROVIDER_PRIORITY = (
@@ -3468,38 +4700,72 @@ for one provider never gets ``"No model"`` while that provider's models
 are offered."""
 
 
-def _model_for_first_configured_provider(choices: dict[str, str]) -> str:
-    """Return the choice for the first provider with a configured credential.
+_DEFAULT_MODELS = {
+    "Anthropic": _ANTHROPIC_DEFAULT_MODEL,
+    "OpenAI": "gpt-6.2-sol-medium",
+    "Gemini": "gemini-4-neon-medium",
+    "OpenRouter": "openrouter/anthropic/claude-opus-5.5-medium",
+    "Claude Code CLI": "cc/opus",
+    "Codex CLI": "codex/default",
+}
+_FAST_MODELS = {
+    "Anthropic": _ANTHROPIC_FAST_MODEL,
+    "OpenAI": "gpt-6-luna-medium",
+    "Gemini": "gemini-4-hydrogen-medium",
+    "OpenRouter": "openrouter/anthropic/claude-haiku-5.5-medium",
+    "Claude Code CLI": "cc/haiku",
+    "Codex CLI": "codex/gpt-6-luna",
+}
+"""The default model and the cheap/fast model of each provider label but
+Bedrock, whose models are the registered ones (:func:`_provider_model`)."""
 
-    Providers are checked in :data:`_DEFAULT_PROVIDER_PRIORITY` order
-    against :func:`_configured_providers`.
+
+def _provider_model(label: str, cheapest: bool) -> str:
+    """Return the default model of the provider *label*, or its cheap/fast one.
+
+    Bedrock's is chosen among the registered ``bedrock/`` models
+    (:func:`registered_bedrock_model`).  That walks the whole table, so
+    it is asked only of the provider a caller has come to.
 
     Args:
-        choices: Mapping from provider label to the model name to return
-            for that provider; an empty choice (no ``bedrock/`` model
-            registered) skips the provider.
+        label: A provider label, as :func:`get_model_provider` returns it.
+        cheapest: Return the fast model instead of the default model.
+
+    Returns:
+        The model name; ``""`` when the provider has none here (no
+        ``bedrock/`` model registered, another OpenAI-compatible vendor,
+        a name no provider routes).
+    """
+    if label == "Bedrock":
+        return registered_bedrock_model(cheapest) or ""
+    return (_FAST_MODELS if cheapest else _DEFAULT_MODELS).get(label, "")
+
+
+def _model_for_first_configured_provider(cheapest: bool) -> str:
+    """Return the model of the first provider with a configured credential.
+
+    Providers are checked in :data:`_DEFAULT_PROVIDER_PRIORITY` order
+    against :func:`_configured_providers`; one without a model
+    (:func:`_provider_model`: no ``bedrock/`` model registered) is
+    skipped.  The ones that take an API key are told by the
+    configuration (:func:`_api_key_providers`); what it costs to tell
+    the others (the AWS credential chain, a search of ``PATH``) is
+    spent once the order comes to one of them.
+
+    Args:
+        cheapest: Return the provider's fast model instead of its
+            default model.
 
     Returns:
         The chosen model name, or ``"No model"`` when nothing is configured.
     """
-    configured = _configured_providers()
+    configured = _api_key_providers()
     for label in _DEFAULT_PROVIDER_PRIORITY:
-        if configured.get(label) and choices[label]:
-            return choices[label]
+        if label not in configured:
+            configured = _configured_providers()
+        if configured.get(label) and (choice := _provider_model(label, cheapest)):
+            return choice
     return "No model"
-
-
-def _fast_models() -> dict[str, str]:
-    """Return the cheap/fast model of each provider label (``""``: no ``bedrock/`` model)."""
-    return {
-        "Anthropic": _ANTHROPIC_FAST_MODEL,
-        "OpenAI": "gpt-6-luna-medium",
-        "Gemini": "gemini-4-hydrogen-medium",
-        "OpenRouter": "openrouter/anthropic/claude-haiku-5.5-medium",
-        "Bedrock": registered_bedrock_model(cheapest=True) or "",
-        "Claude Code CLI": "cc/haiku",
-        "Codex CLI": "codex/gpt-6-luna",
-    }
 
 
 def get_fast_model() -> str:
@@ -3512,7 +4778,7 @@ def get_fast_model() -> str:
     Returns:
         A fast model name for the first available provider.
     """
-    return _model_for_first_configured_provider(_fast_models())
+    return _model_for_first_configured_provider(cheapest=True)
 
 
 def get_fast_model_for(model_name: str) -> str:
@@ -3537,7 +4803,7 @@ def get_fast_model_for(model_name: str) -> str:
         routes) or no configured credential.
     """
     label = get_model_provider(_strip_provider_prefix(model_name))
-    return _fast_models().get(label, "") if _configured_providers().get(label) else ""
+    return _provider_model(label, cheapest=True) if _configured_providers().get(label) else ""
 
 
 def get_default_model() -> str:
@@ -3548,20 +4814,30 @@ def get_default_model() -> str:
     :func:`registered_bedrock_model`) > Claude Code CLI > Codex CLI.
     Falls back to ``"No model"`` if no keys are set.
     """
-    return _model_for_first_configured_provider(
-        {
-            "Anthropic": _ANTHROPIC_DEFAULT_MODEL,
-            "OpenAI": "gpt-6.2-sol-medium",
-            "Gemini": "gemini-4-neon-medium",
-            "OpenRouter": "openrouter/anthropic/claude-opus-5.5-medium",
-            "Bedrock": registered_bedrock_model(cheapest=False) or "",
-            "Claude Code CLI": "cc/opus",
-            "Codex CLI": "codex/default",
-        }
-    )
+    return _model_for_first_configured_provider(cheapest=False)
 
 
-def _long_context_uplift(model_name: str) -> tuple[int, float, float] | None:
+def _sent_to_bedrock(model: str | Model) -> bool:
+    """Return whether the ``bedrock/`` model *model* goes to Bedrock itself.
+
+    Bedrock is sent the profile the name spells (:func:`bedrock_model_id`),
+    whatever marker an entry of ``MY_MODELS.json`` under the name carries;
+    an endpoint is sent the marked model (:func:`_strip_thinking_alias`).
+    A model that was built says what it sends, for as long as it lives; a
+    name goes where the registry as it is now routes it
+    (:func:`_registered_endpoint`).
+
+    Args:
+        model: A ``bedrock/`` model name, or a model built on one.
+    """
+    if isinstance(model, str):
+        return _registered_endpoint(model, _read_my_models()) is None
+    return getattr(model, "_api_model_name", None) == bedrock_model_id(model.model_name)
+
+
+def _long_context_uplift(
+    model_name: str, info: ModelInfo | None = None, model: str | Model | None = None
+) -> tuple[int, float, float] | None:
     """Return ``(threshold, input_multiplier, output_multiplier)`` for long prompts.
 
     OpenAI and Google both price long-context requests as a uniform
@@ -3618,17 +4894,29 @@ def _long_context_uplift(model_name: str) -> tuple[int, float, float] | None:
 
     Args:
         model_name: The MODEL_INFO key (with or without provider prefix).
+        info: The entry *model_name* is billed by, when the caller holds
+            it: an effort alias is then the model its entry records
+            (:func:`_entry_base_name`), which is what an endpoint is
+            sent.  Bedrock itself is sent the profile the name spells,
+            whatever the marker of a ``MY_MODELS.json`` entry names: a
+            model that goes there is tiered by its own name
+            (:func:`_sent_to_bedrock`).
+        model: The model the call was made on, when the caller holds
+            it; *model_name* is asked otherwise.
 
     Returns:
         ``(prompt-token threshold, input/cache multiplier, output
         multiplier)``, or ``None`` when the model has no long-context
         tier.
     """
-    bare = _strip_thinking_alias(
-        bedrock_claude_name(model_name)
-        or bedrock_openai_name(model_name)
-        or _strip_provider_prefix(model_name)
-    )
+    base = _entry_base_name(model_name, info)
+    if (
+        model_name.startswith(BEDROCK_PREFIX)
+        and base != BEDROCK_PREFIX + bedrock_model_id(model_name)
+        and _sent_to_bedrock(model_name if model is None else model)
+    ):
+        base = model_name
+    bare = bedrock_claude_name(base) or bedrock_openai_name(base) or _strip_provider_prefix(base)
     if bare.startswith(
         _OPENAI_OPENROUTER_PREFIXES + _GOOGLE_OPENROUTER_PREFIXES + _ANTHROPIC_OPENROUTER_PREFIXES
     ):
@@ -3723,7 +5011,8 @@ def calculate_cost(
     Raises:
         KISSError: If positive usage is reported for a model without pricing.
     """
-    model_name, info = _name_and_info(model_name)
+    model = model_name
+    model_name, info = _name_and_info(model)
     total_tokens = (
         num_input_tokens
         + num_output_tokens
@@ -3770,7 +5059,7 @@ def calculate_cost(
     explicit_audio_out = prices["audio_output_price_per_1M"]
     decisions_only = info.is_decisions_supported and not info.is_generation_supported
     uplift = (
-        _long_context_uplift(model_name)
+        _long_context_uplift(model_name, info, model)
         if single_request and not info.prompt_tiers and not decisions_only
         else None
     )
@@ -3832,7 +5121,9 @@ def get_fallback_model(model_name: str) -> str | None:
         the twin :func:`openrouter_twin` finds; ``None`` when none of
         them exists or the model is unknown.
     """
-    info = _lookup_model_info(model_name)
+    # A guest's answer takes one reading of the registry, not one for each entry asked about.
+    registered = _guests_registry()
+    info = _lookup_model_info(model_name, registered)
     if info is None:
         return None
     if info.fallback:
@@ -3840,9 +5131,9 @@ def get_fallback_model(model_name: str) -> str | None:
     if not getattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", ""):
         return None
     twin = info.openrouter_fallback
-    if twin and _loaded_model_info(twin) is not None:
+    if twin and _loaded_model_info(twin, registered) is not None:
         return twin
-    return openrouter_twin(model_name)
+    return openrouter_twin(model_name, registered)
 
 
 def declared_fallback(model_name: str) -> str | None:
@@ -3869,7 +5160,7 @@ def _twin_key(name: str) -> str:
     return name.lower().replace(".", "-")
 
 
-def openrouter_twin(model_name: str) -> str | None:
+def openrouter_twin(model_name: str, registered: dict[str, Any] | None = None) -> str | None:
     """Return the ``openrouter/<vendor>/<model>`` catalog entry serving the same model.
 
     A direct-provider name (no ``/``, e.g. ``claude-fable-5-1``) is matched
@@ -3884,10 +5175,15 @@ def openrouter_twin(model_name: str) -> str | None:
     same level when OpenRouter's side has a matching generated alias
     (``openrouter/openai/gpt-6.1-sol-medium``,
     ``openrouter/anthropic/claude-opus-5.5-max``) and falls back to the
-    bare twin when OpenRouter's side has none at that level.
+    bare twin when OpenRouter's side has none at that level.  The twin
+    and its alias are entries the caller reads (:func:`_callers_entry`):
+    a custom alias of the registry that a guest of the machine is kept
+    from is no twin for that guest.
 
     Args:
         model_name: A model name from the catalog.
+        registered: The registry as the caller read it; read here when
+            omitted.
 
     Returns:
         The OpenRouter catalog key, or ``None`` when *model_name* already
@@ -3901,21 +5197,24 @@ def openrouter_twin(model_name: str) -> str | None:
     # is gone.  A ``bedrock/`` name has the twin of its ``claude-*``
     # catalog key, or is priced by an OpenRouter entry already (which is
     # then its twin).
-    catalog = bedrock_catalog_name(model_name)
+    catalog = bedrock_catalog_name(model_name, registered)
     if catalog is not None and catalog.startswith("openrouter/"):
         return catalog
     bare_alias = catalog or _strip_provider_prefix(model_name)
     if "/" in bare_alias:
         return None
-    bare = _strip_thinking_alias(bare_alias)
+    bare = _strip_thinking_alias(bare_alias, registered)
     level_suffix = bare_alias[len(bare) :] if bare != bare_alias else ""
     wanted = _twin_key(bare)
     for key in MODEL_INFO:
         if not key.startswith("openrouter/") or "/~" in key:
             continue
-        if _twin_key(key.rsplit("/", 1)[-1]) == wanted and _loaded_model_info(key) is not None:
+        twin = _twin_key(key.rsplit("/", 1)[-1]) == wanted
+        if twin and _loaded_model_info(key, registered) is not None:
             if level_suffix:
-                leveled = MODEL_INFO.get(key + level_suffix)
+                # The alias as the registry has it now: a custom one
+                # deleted or given to another model since is no twin.
+                leveled = _current_model_info(key + level_suffix, registered)
                 if leveled is not None and leveled.alias_of == key:
                     return key + level_suffix
             return key

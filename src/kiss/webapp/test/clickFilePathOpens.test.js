@@ -16,9 +16,13 @@ const {findLinks} = require('./file_link_helpers');
 // Confirm every checkPaths existence query, like the server does for
 // files that exist: these tests exercise the linkifier itself
 // (clickFilePathExistsOnly.test.js covers the exists / does-not-exist
-// split against the real filesystem).
-function makePage() {
-  return makeChatPage({beforeScripts: answerCheckPaths});
+// split against the real filesystem).  The page is closed when its test
+// ends, however it ends (runTests).
+const openWindows = [];
+function makePage(extraScripts = []) {
+  const page = makeChatPage({beforeScripts: answerCheckPaths, extraScripts});
+  openWindows.push(page.win);
+  return page;
 }
 
 // Every path shape (absolute, dot-relative, workspace-relative,
@@ -26,7 +30,11 @@ function makePage() {
 const PROMPT_PATHS = [
   ['absolute', 'See /tmp/foo.py for details.', '/tmp/foo.py'],
   ['dot-relative', 'open ./src/main.js', './src/main.js'],
-  ['workspace-relative', 'open src/kiss/INJECTIONS.md', 'src/kiss/INJECTIONS.md'],
+  [
+    'workspace-relative',
+    'open src/kiss/INJECTIONS.md',
+    'src/kiss/INJECTIONS.md',
+  ],
   ['home-relative', 'open ~/work/foo/bar.txt now', '~/work/foo/bar.txt'],
   ['parent-relative', 'see ../README.md please', '../README.md'],
 ];
@@ -40,7 +48,6 @@ function testFilePathShapesInPromptAreLinkified() {
       1,
       `${shape} path ${p} in prompt must be linkified`,
     );
-    win.close();
     console.log(`  ok - ${shape} path in prompt is linkified`);
   }
 }
@@ -58,7 +65,6 @@ function testFilePathInResultSummaryLinkified() {
     1,
     'path in result summary must be linkified',
   );
-  win.close();
   console.log('  ok - path in result summary is linkified');
 }
 
@@ -71,7 +77,6 @@ function testFilePathInResultTextLinkified() {
   });
   const links = findLinks(win, '/var/log/y.log');
   assert.strictEqual(links.length, 1, 'path in result text must be linkified');
-  win.close();
   console.log('  ok - path in result text is linkified');
 }
 
@@ -86,7 +91,6 @@ function testFilePathInBashOutputLinkified() {
     1,
     'path in bash system_output stream must be linkified',
   );
-  win.close();
   console.log('  ok - path in bash system_output is linkified');
 }
 
@@ -103,7 +107,6 @@ function testFilePathInNonBashToolOutputLinkified() {
     1,
     'path in non-Bash tool_result content must be linkified',
   );
-  win.close();
   console.log('  ok - path in non-Bash tool_result content is linkified');
 }
 
@@ -121,7 +124,6 @@ function testFilePathInToolErrorContentLinkified() {
     1,
     'path in tool_result error content must be linkified',
   );
-  win.close();
   console.log('  ok - path in tool_result error content is linkified');
 }
 
@@ -137,24 +139,18 @@ function testFilePathInStreamedTextLinkifiedOnFlush() {
     1,
     'streamed text path must be linkified on text_end flush',
   );
-  win.close();
   console.log('  ok - streamed text path is linkified on flush');
 }
 
 function testFilePathInsideCodeBlockLinkified() {
-  // The prompt renders through the real Markdown renderer, so the fence
-  // becomes an actual <pre><code> block (without marked.min.js the page
-  // falls back to escaped plain text and no code block exists).
-  const {win} = makeChatPage({
-    beforeScripts: answerCheckPaths,
-    extraScripts: ['marked.min.js'],
-  });
-  send(win, {
-    type: 'prompt',
-    text: '```\nmv /tmp/a.txt /tmp/b.txt\n```',
-  });
-  const code = win.document.querySelector('#output .prompt-body pre code');
-  assert.ok(code, 'the fenced prompt renders as a code block');
+  // The model's text renders through the real Markdown renderer, so
+  // the fence becomes an actual <pre><code> block (without
+  // marked.min.js the page shows plain text and no code block exists).
+  const {win} = makePage(['marked.min.js']);
+  send(win, {type: 'text_delta', text: '```\nmv /tmp/a.txt /tmp/b.txt\n```'});
+  send(win, {type: 'text_end'});
+  const code = win.document.querySelector('#output .txt pre code');
+  assert.ok(code, 'the fenced text renders as a code block');
   const links = findLinks(win, '/tmp/a.txt');
   assert.strictEqual(
     links.length,
@@ -162,7 +158,6 @@ function testFilePathInsideCodeBlockLinkified() {
     'path inside code block must be linkified (code paths are exact)',
   );
   assert.ok(code.contains(links[0]), 'the link sits inside the code block');
-  win.close();
   console.log('  ok - path in code block is linkified');
 }
 
@@ -176,7 +171,6 @@ function testHttpUrlNotLinkifiedAsFilePath() {
     0,
     'no part of the URL may be linkified as a filepath',
   );
-  win.close();
   console.log('  ok - URL path slice is not linkified');
 }
 
@@ -189,7 +183,6 @@ function testBareFilenameNotLinkified() {
     0,
     'bare filename "package.json" must NOT be linkified (no slash)',
   );
-  win.close();
   console.log('  ok - bare filename is not linkified');
 }
 
@@ -215,7 +208,6 @@ function testSentenceTrailingPunctuationNotIncluded() {
     0,
     'trailing period must not be included in path',
   );
-  win.close();
   console.log('  ok - trailing punctuation is stripped from paths');
 }
 
@@ -244,7 +236,6 @@ function testFilePathInsideExistingAnchorNotDoubleLinkified() {
     0,
     'no data-path span inside an existing anchor',
   );
-  win.close();
   console.log('  ok - anchor contents are not double-linkified');
 }
 
@@ -255,25 +246,27 @@ function testFilePathInsideExistingAnchorNotDoubleLinkified() {
 // the real filesystem by clickFilePathExistsOnly.testLinkifierIdempotentOnCandidatesAndMissing.
 
 function runTests() {
-  testFilePathShapesInPromptAreLinkified();
-  testFilePathInResultSummaryLinkified();
-  testFilePathInResultTextLinkified();
-  testFilePathInBashOutputLinkified();
-  testFilePathInNonBashToolOutputLinkified();
-  testFilePathInToolErrorContentLinkified();
-  testFilePathInStreamedTextLinkifiedOnFlush();
-  testFilePathInsideCodeBlockLinkified();
-  testHttpUrlNotLinkifiedAsFilePath();
-  testBareFilenameNotLinkified();
-  testSentenceTrailingPunctuationNotIncluded();
-  testFilePathInsideExistingAnchorNotDoubleLinkified();
+  for (const test of [
+    testFilePathShapesInPromptAreLinkified,
+    testFilePathInResultSummaryLinkified,
+    testFilePathInResultTextLinkified,
+    testFilePathInBashOutputLinkified,
+    testFilePathInNonBashToolOutputLinkified,
+    testFilePathInToolErrorContentLinkified,
+    testFilePathInStreamedTextLinkifiedOnFlush,
+    testFilePathInsideCodeBlockLinkified,
+    testHttpUrlNotLinkifiedAsFilePath,
+    testBareFilenameNotLinkified,
+    testSentenceTrailingPunctuationNotIncluded,
+    testFilePathInsideExistingAnchorNotDoubleLinkified,
+  ]) {
+    try {
+      test();
+    } finally {
+      for (const win of openWindows.splice(0)) win.close();
+    }
+  }
 }
 
-try {
-  runTests();
-  console.log('\nclickFilePathOpens.test.js: all tests passed');
-  process.exit(0);
-} catch (err) {
-  console.error('FAIL:', err && err.stack ? err.stack : err);
-  process.exit(1);
-}
+runTests();
+console.log('\nclickFilePathOpens.test.js: all tests passed');

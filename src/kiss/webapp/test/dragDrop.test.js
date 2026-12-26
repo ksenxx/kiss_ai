@@ -37,8 +37,9 @@ const http = require('http');
 const harness = require('./simplify2_harness');
 const ui = require('./ui_antipattern_harness');
 
-const {send, click, byId, sleep, ofType, typeInto, waitFor, PNG_B64} = harness;
-const {WD, all, showPane, pinWorkspace, explorerRow, runMenuItem, toast} = ui;
+const {send, click, byId, sleep, ofType, typeInto, waitFor, PNG_B64, plain} =
+  harness;
+const {WD, all, showApp, pinWorkspace, explorerRow, runMenuItem, toast} = ui;
 const {question, questionButton, overwriteId} = ui;
 const {answerListing} = require('./workdir_helpers');
 
@@ -292,11 +293,6 @@ function answerFile(win, posted, reply) {
   return req;
 }
 
-/** *value* as plain data of this realm (the page's objects are jsdom's). */
-function plain(value) {
-  return JSON.parse(JSON.stringify(value));
-}
-
 /** The item of a file or a folder of this machine at *path*. */
 function pathItem(path, dir, more) {
   const name = path.slice(path.lastIndexOf('/') + 1);
@@ -320,11 +316,21 @@ function explorerPage(before) {
   return page;
 }
 
+/** A drop in the chat leaves Explorer open without opening a file tab. */
+function assertOnlyExplorerTab(win) {
+  const view = byId(win, 'explorer-app').closest('.kapp-tab-view');
+  assert.deepStrictEqual(
+    all(win, '.chat-tab.content-tab').map(tab => tab.dataset.tabId),
+    [view.dataset.tabId],
+    'Explorer is the only content tab',
+  );
+}
+
 /** A page whose Source Control lists a changed and a deleted file. */
 function scmPage() {
   const page = makePage();
   pinWorkspace(page.win);
-  showPane(page.win, 'meta-scm-tab');
+  showApp(page.win, 'source-control');
   send(page.win, {
     type: 'gitStatus',
     token: ofType(page.posted, 'gitStatus').pop().token,
@@ -723,11 +729,7 @@ async function main() {
     assert.deepStrictEqual(chips(win), [
       {name: 'b.png', title: WD + '/b.png', pending: false, error: false},
     ]);
-    assert.strictEqual(
-      all(win, '.chat-tab.content-tab').length,
-      0,
-      'no tab opens',
-    );
+    assertOnlyExplorerTab(win);
     typeInto(win, inp, 'crop this picture');
     click(win, byId(win, 'send-btn'));
     await waitFor(() => ofType(posted, 'submit').length, 'the message is sent');
@@ -813,11 +815,7 @@ async function main() {
       pending: false,
       error: false,
     });
-    assert.strictEqual(
-      all(win, '.chat-tab.content-tab').length,
-      0,
-      'no tab opens',
-    );
+    assertOnlyExplorerTab(win);
     assert.deepStrictEqual(errors, []);
   });
 
@@ -903,7 +901,8 @@ async function main() {
   });
 
   await test('what arrives late lands in the chat it was dropped on', async () => {
-    const page = explorerPage();
+    const timers = [];
+    const page = explorerPage(w => harness.captureTimers(w, timers));
     const {win, posted, inp, tabId, errors} = page;
     win._testApi.createNewTab();
     const other = win._testApi.getActiveTabId();
@@ -914,6 +913,7 @@ async function main() {
     const [first, second] = fileRequests(posted).slice(-2);
     harness.clickTab(win, other);
     assert.deepStrictEqual(chips(win), [], 'another chat is on screen');
+    const replied = timers.length; // the requests' own timers are older
     send(win, {
       type: 'fileContent',
       token: first.token,
@@ -927,33 +927,127 @@ async function main() {
       path: WD + '/b.png',
       error: 'File too large to display: 30.0 MB',
     });
-    await sleep(20);
+    // a.txt is read while this chat is on screen: its reading deadline
+    // ends before the switch back.
+    const reading = () => timers.slice(replied).filter(t => t.ms === 60 * 1000);
+    await waitFor(
+      () => reading().length && reading().every(t => t.cleared),
+      'a.txt read in the background',
+    );
     assert.deepStrictEqual(chips(win), [], 'not for this chat');
     assert.strictEqual(inp.value, '');
     harness.clickTab(win, tabId);
     await chipsSettle(win, 1);
     assert.deepStrictEqual(chipNames(win), ['a.txt']);
     assert.strictEqual(inp.value, 'see ' + WD + '/b.png');
+    const tooLarge = req =>
+      send(win, {
+        type: 'fileContent',
+        token: req.token,
+        path: WD + '/b.png',
+        error: 'File too large to display: 30.0 MB',
+      });
+    // A file whose chip was removed while it was on its way leaves
+    // nothing in the message.
+    typeInto(win, inp, '');
+    dropRow(page, WD + '/b.png');
+    const removed = fileRequests(posted).pop();
+    click(win, all(win, '#file-chips .fc-rm').pop());
+    typeInto(win, inp, 'unrelated');
+    tooLarge(removed);
+    await sleep(20);
+    assert.strictEqual(inp.value, 'unrelated');
+    assert.deepStrictEqual(chipNames(win), ['a.txt']);
+    // A question that came meanwhile parked the message the file was
+    // dropped on: the path joins that message, not the answer.
+    typeInto(win, inp, 'see');
+    dropRow(page, WD + '/b.png');
+    const parked = fileRequests(posted).pop();
+    send(win, {type: 'askUser', question: 'Which one?', tabId});
+    assert.strictEqual(inp.value, '', 'the message is parked');
+    typeInto(win, inp, 'yes');
+    tooLarge(parked);
+    await sleep(20);
+    assert.strictEqual(inp.value, 'yes');
+    send(win, {type: 'askUserDone', tabId});
+    assert.strictEqual(inp.value, 'yes\nsee ' + WD + '/b.png');
+    // Dropped on the answer to one question, it arrives during
+    // another that asks the same words: that answer is not its.
+    typeInto(win, inp, '');
+    const ask = questionId =>
+      send(win, {type: 'askUser', question: 'Which one?', questionId, tabId});
+    ask('one');
+    dropRow(page, WD + '/b.png');
+    const onFirst = fileRequests(posted).pop();
+    send(win, {type: 'askUserDone', tabId});
+    ask('two');
+    typeInto(win, inp, 'second answer');
+    tooLarge(onFirst);
+    await sleep(20);
+    assert.strictEqual(inp.value, 'second answer');
+    send(win, {type: 'askUserDone', tabId});
+    assert.strictEqual(inp.value, 'second answer\n' + WD + '/b.png');
+    // "+" carries the draft, and the file on its way, to a new chat:
+    // the path follows them there.
+    typeInto(win, inp, 'my prompt');
+    send(win, {type: 'setTaskText', text: 'a task', tabId});
+    dropRow(page, WD + '/b.png');
+    const carried = fileRequests(posted).pop();
+    click(win, byId(win, 'new-chat-btn'));
+    assert.notStrictEqual(win._testApi.getActiveTabId(), tabId);
+    tooLarge(carried);
+    await sleep(20);
+    assert.strictEqual(inp.value, 'my prompt ' + WD + '/b.png');
+    assert.deepStrictEqual(chipNames(win), ['a.txt']);
+    // A file view on screen when it arrives (stacked, it is the tab on
+    // screen): the path is the chat's, there when the user is back.
+    win.document.body.classList.remove('remote-desktop');
+    const chatId = win._testApi.getActiveTabId();
+    typeInto(win, inp, 'viewed');
+    dropRow(page, WD + '/b.png');
+    const behindView = fileRequests(posted).pop();
+    send(win, {
+      type: 'fileContent',
+      tabId: chatId,
+      path: WD + '/notes.md',
+      name: 'notes.md',
+      content: '# Notes',
+      version: 'v1',
+    });
+    assert.notStrictEqual(win._testApi.getActiveTabId(), chatId);
+    tooLarge(behindView);
+    await sleep(20);
+    harness.clickTab(win, chatId);
+    assert.strictEqual(inp.value, 'viewed ' + WD + '/b.png');
     assert.deepStrictEqual(errors, []);
   });
 
   await test('pictures and links are attached, or go in as their address', async () => {
+    const stalled = [];
     const server = http.createServer((req, res) => {
+      if (req.url === '/stall.png') return stalled.push(res);
       const found = req.url === '/pic.png';
       res.writeHead(found ? 200 : 404, {'content-type': 'image/png'});
       res.end(found ? Buffer.from(PNG_B64, 'base64') : '');
     });
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    const site = 'http://127.0.0.1:' + server.address().port;
-    const page = makePage();
-    const {win, inp, out, errors} = page;
-    /** Drop on the composer what the drag of another page carries. */
-    function dropFromPage(data) {
-      const dt = transfer();
-      Object.entries(data).forEach(([type, value]) => dt.setData(type, value));
-      return dropOn(win, inp, dt);
-    }
+    // Closed in the `finally` whatever fails first, the listen included.
     try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      const site = 'http://127.0.0.1:' + server.address().port;
+      let timers;
+      const page = makePage(w => {
+        timers = harness.recordTimers(w, 60000);
+      });
+      const {win, inp, out, errors} = page;
+      /** Drop on the composer what the drag of another page carries. */
+      function dropFromPage(data) {
+        const dt = transfer();
+        Object.entries(data).forEach(([type, v]) => dt.setData(type, v));
+        return dropOn(win, inp, dt);
+      }
       // A picture of the transcript is attached by a drop on the
       // composer; let go where it was picked up, it is not.
       const shot = showPicture(page, '/w/shot.png');
@@ -1047,9 +1141,21 @@ async function main() {
         'image.png: it could not be read',
       ]);
       await chipsSettle(win, 6);
+      // A site that never sends the picture is given up on in time.
+      typeInto(win, inp, '');
+      dropFromPage({
+        'text/html': '<img src="' + site + '/stall.png">',
+        'text/uri-list': site + '/stall.png',
+      });
+      await waitFor(() => stalled.length, 'the site is asked');
+      harness.fireTimers(timers);
+      await waitFor(() => inp.value, 'the address is in the message');
+      assert.strictEqual(inp.value, site + '/stall.png');
+      await chipsSettle(win, 6);
       assert.deepStrictEqual(errors, []);
     } finally {
-      server.close();
+      server.close(); // no new connection, then none left open
+      server.closeAllConnections();
     }
   });
 
@@ -1265,6 +1371,15 @@ async function main() {
     fire(win, row, 'dragend', own);
     await chipsSettle(win, 3);
     assert.strictEqual(inp.value, '');
+    // A dragged row taken out of the page ends its drag untold; the
+    // first drag of another window (a frame) is not that drag.
+    const fresh = explorerPage();
+    const gone = explorerRow(fresh.win, WD + '/a.txt');
+    dragFrom(fresh.win, gone);
+    gone.remove();
+    const frame = explorerPage();
+    const other = dragFrom(frame.win, explorerRow(frame.win, WD + '/b.png'));
+    assert.strictEqual(fresh.win.KissDrag.read(other).items.length, 0);
     assert.deepStrictEqual(errors, []);
   });
 
@@ -1311,6 +1426,15 @@ async function main() {
     answerAction(win, sent, {ok: true, path: WD + '/y.txt'});
     assert.strictEqual(said(win), 'Uploaded 1 file to repo.');
     assert.strictEqual(top.getAttribute('aria-expanded'), 'true');
+    // The connection drops while a file is on its way: that one is
+    // given up and the batch goes on with the next.
+    dropOn(win, tree, fromComputer(win, [{name: 'p.txt'}, {name: 'q.txt'}]));
+    await upload(posted, 4);
+    send(win, {type: 'daemonStatus', connected: false});
+    sent = await upload(posted, 5);
+    assert.strictEqual(sent.name, 'q.txt');
+    answerAction(win, sent, {ok: true, path: WD + '/q.txt'});
+    assert.strictEqual(said(win), 'Uploaded 1 of 2 files to repo.');
     assert.deepStrictEqual(errors, []);
   });
 
@@ -1339,7 +1463,10 @@ async function main() {
       "Could not upload 'gone.txt'.",
     );
     answerAction(win, sent, {error: 'Permission denied'});
-    assert.strictEqual(notice(win, 'sidebar-action-error'), 'Permission denied');
+    assert.strictEqual(
+      notice(win, 'sidebar-action-error'),
+      'Permission denied',
+    );
     assert.strictEqual(
       said(win),
       'Uploaded 0 of 4 files to repo. Too large (over 24 MB): big.bin.',
@@ -1422,7 +1549,10 @@ async function main() {
       file: hugeFile('g' + i),
     }));
     dropOn(win, docs, fromComputer(win, flat));
-    await waitFor(() => /g0, g1, g2 and 197 more/.test(said(win)), 'the summary');
+    await waitFor(
+      () => /g0, g1, g2 and 197 more/.test(said(win)),
+      'the summary',
+    );
     assert.match(said(win), /Only the first 200 files were taken\.$/);
     // Asked for itself, a folder says whether it holds more than asked.
     const some = await win.KissDrag.filesIn(photos, 2);
@@ -1501,9 +1631,11 @@ async function main() {
       assert.ok(!view.classList.contains('drop-target'));
       return {effect: dt.dropEffect, lit};
     }
+    // Opening the terminal focused it already: the drop must focus it again.
+    const focused = term.focused;
     assert.deepStrictEqual(onto(row('/a.txt')), {effect: 'copy', lit: true});
     assert.deepStrictEqual(term.pasted, [WD + '/a.txt ']);
-    assert.ok(term.focused > 0, 'the shell is ready to be typed into');
+    assert.ok(term.focused > focused, 'the shell is ready to be typed into');
     // The selected rows together, each a word of the command line.
     click(win, row('/my notes'));
     const ctrl = {bubbles: true, ctrlKey: true};
@@ -1519,8 +1651,8 @@ async function main() {
     const os = fromComputer(win, [{name: 'x.txt', text: 'x'}]);
     assert.strictEqual(dropOn(win, view, os).effect, 'none');
     // A shell that has ended takes nothing.
-    const tab = win._testApi.openTabs().find(t => t.isContentTab);
-    send(win, {type: 'terminalExit', tab_id: tab.id, code: 0});
+    const tabId = view.closest('.terminal-tab-view').dataset.tabId;
+    send(win, {type: 'terminalExit', tab_id: tabId, code: 0});
     onto(row('/a.txt'));
     assert.strictEqual(term.pasted.length, 2);
     assert.deepStrictEqual(errors, []);

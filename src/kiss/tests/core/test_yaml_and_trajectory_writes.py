@@ -22,6 +22,7 @@ mocks, patches, fakes or test doubles, and no LLM calls.
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import itertools
 import json
@@ -39,7 +40,7 @@ import pytest
 import yaml
 
 import kiss.core.config as config_module
-from kiss.core.base import Base
+from kiss.core.base import Base, collecting_trajectories
 from kiss.core.utils import (
     SHARING_RETRY_SECONDS,
     _try_chmod,
@@ -78,8 +79,9 @@ def artifact_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
 
 
 def _large_agent(messages: int) -> Base:
-    """Return a real agent carrying a trajectory big enough to tear."""
-    agent = Base("trajectory writer")
+    """Return a real agent, asked to save, carrying a trajectory big enough to tear."""
+    with collecting_trajectories():
+        agent = Base("trajectory writer")
     agent.model_name = "unknown-test-model"
     for index in range(messages):
         agent._add_message("user", f"message {index}: " + "x" * 400)
@@ -108,7 +110,8 @@ def test_trajectory_yaml_still_uses_literal_blocks_for_multiline(
     saved trajectory is diffable and human-readable; single-line values
     and keys are plain scalars again instead of being wrapped in ``|-``.
     """
-    agent = Base("literal blocks")
+    with collecting_trajectories():
+        agent = Base("literal blocks")
     agent._add_message("user", "first line\nsecond line\n")
     agent._save()
 
@@ -360,8 +363,8 @@ def test_a_stop_raised_by_an_audit_hook_inside_the_removal_leaves_no_staging_fil
     ``os.unlink`` raises the audit event ``os.remove`` before it removes
     anything, and the entry of a Python audit hook is a check point: a
     Stop pending there came out of the call with the staging file still
-    in place.  ``filelock`` registers such a hook when it is imported,
-    which ``harbor`` does: in a process that had run a harbor test the
+    in place.  ``filelock`` registers such a hook when its first lock is
+    created, which ``harbor`` does: in a process that had run a harbor test the
     hammer above left staging files on a loaded machine (50 of 400 runs
     at five processes per core, none of 400 without the hook).  The
     monitoring events of the test above are off inside an audit hook, so
@@ -656,7 +659,70 @@ def test_concurrent_saves_leave_one_complete_trajectory(artifact_dir: Path) -> N
         assert len(loaded["messages"]) == 300
 
 
-def test_rmtree_force_removes_read_only_trees_and_tolerates_absence(tmp_path: Path) -> None:
+_UNSCOPED_RUN_SCRIPT = """
+import json
+import os
+import sys
+from pathlib import Path
+
+import yaml
+
+import kiss.core.config as config_module
+from kiss.agents.sorcar.relentless_agent import RelentlessAgent
+from kiss.core.kiss_tmp import kiss_tmp_dir
+from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve
+
+# A project root of this run's own: the checkout's jobs directory is that of
+# every test process running beside this one, and their job directories
+# appear in it at any moment.
+config_module._PROJECT_DIR = Path(sys.argv[1])
+with serve([finish_body("<p>ok</p>", prompt_tokens=500)]) as (url, requests):
+    agent = RelentlessAgent("unscoped run")
+    result = agent.run(
+        prompt_template="Say ok.", model_name=MODEL, max_steps=2, max_budget=1.0,
+        model_config={"base_url": url, "api_key": "local"}, verbose=False,
+    )
+print(json.dumps({
+    "success": yaml.safe_load(result)["success"],
+    "requests": len(requests),
+    "artifact_dir": config_module._artifact_dir,
+    "work_dir": agent.work_dir,
+    "kiss_tmp": str(kiss_tmp_dir()),
+    "pid": os.getpid(),
+}))
+"""
+
+
+def test_a_run_outside_every_scope_writes_nothing_under_the_artifacts_dir(tmp_path: Path) -> None:
+    """A run nobody asked trajectories of writes no file and makes no job directory.
+
+    A real :class:`RelentlessAgent` run with no ``work_dir`` against a
+    local model, in a fresh interpreter so the process-wide artifact
+    directory starts unset, under a project root of its own (*tmp_path*):
+    the run finishes, the artifact directory is never chosen (choosing it
+    creates ``.kiss.artifacts/jobs/job_*``), no artifacts directory
+    appears, and the run worked in the per-process default work dir of
+    the agents' temp directory.
+    """
+    completed = subprocess.run(
+        [sys.executable, "-c", _UNSCOPED_RUN_SCRIPT, str(tmp_path)],
+        capture_output=True, text=True, timeout=300,
+    )
+    assert completed.returncode == 0, completed.stderr[-3000:]
+    report = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert report["success"] is True and report["requests"] >= 1
+    assert report["artifact_dir"] is None
+    assert not (tmp_path / config_module._ARTIFACTS_DIR_NAME).exists()
+    work_dir = Path(report["work_dir"])
+    assert work_dir.name == "kiss_workdir" and work_dir.is_dir()
+    assert work_dir.parent.parent == Path(report["kiss_tmp"]).resolve()
+    assert work_dir.parent.name.startswith(f"workdir-{report['pid']}-")
+    assert config_module._ARTIFACTS_DIR_NAME not in work_dir.parts
+
+
+def test_rmtree_force_removes_read_only_trees_and_tolerates_absence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A git-style tree (read-only objects, and on POSIX a read-only directory) goes away.
 
     Plain ``shutil.rmtree`` stops at a read-only file on Windows and at a
@@ -672,25 +738,56 @@ def test_rmtree_force_removes_read_only_trees_and_tolerates_absence(tmp_path: Pa
     locked = tree / "locked"
     locked.mkdir()
     (locked / "inner").write_text("y")
+    for name in ("kept", "sealed"):
+        (tree / name / "inner").mkdir(parents=True)
     if not IS_WINDOWS and not is_root():
         objects.chmod(stat.S_IREAD | stat.S_IEXEC)  # no write bit: unlink of ``ab`` is denied
         locked.chmod(0)  # cannot even be opened: removed as a tree of its own after chmod
+        (tree / "kept").chmod(stat.S_IREAD | stat.S_IEXEC)  # the rmdir of its folder is denied
+        (tree / "sealed").chmod(stat.S_IREAD)  # listed, not entered: its folder does not open
         with pytest.raises(PermissionError):
             shutil.rmtree(tree)
+        tree.chmod(0)  # nor can the tree's own folder be opened
     rmtree_force(tree)
     assert not tree.exists()
     rmtree_force(tree)  # already gone
-    # The "one retry per path" guard needs a directory that stays unopenable
-    # after ``chmod u+rwx`` (an immutable flag, another owner): not
-    # reproducible as this user without a test double, so it is not covered.
+    rmtree_force(tree / "inner")  # and so is the folder it would lie in
+    (tmp_path / "bare" / "inner").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    rmtree_force("bare")  # a name alone is one of the folder the process is in
+    assert not (tmp_path / "bare").exists()
+    # A path that ends in ``.`` or ``..`` is refused on every system before anything
+    # is removed, in that system's separators and with one after it too.
+    (tmp_path / "dotted" / "inner").mkdir(parents=True)
+    inner = f"dotted{os.sep}inner"
+    for spelling in (f"dotted{os.sep}.", f"{inner}{os.sep}..", f"{inner}{os.sep}.{os.sep}", "."):
+        with pytest.raises(OSError) as refused:
+            rmtree_force(spelling)
+        assert refused.value.errno == errno.EINVAL, spelling
+        assert (tmp_path / "dotted" / "inner").is_dir(), spelling
+    # Not covered, as not reproducible as this user without a test double: on
+    # Windows the "one retry per path" guard of the hook, a file system whose
+    # listing does not tell a folder from a file and whose entry cannot be asked
+    # either, and a Linux without ``/proc``.  Nor, on Linux, the bits given to a
+    # folder by its name (``_open_up``, for a ``chmod`` that can leave a link
+    # alone: ``os.chmod in os.supports_follow_symlinks``, which Linux does not
+    # have): a Mac takes that branch where Linux takes the one through ``/proc``,
+    # for ``locked`` and the tree above and for the folder that cannot be opened of
+    # ``test_rmtree_force_does_nothing_through_a_link_put_on_its_way``.
 
 
 @posix_only("directory write bits deny the unlink of a link only on POSIX")
 @pytest.mark.skipif(is_root(), reason="root is never denied the unlink")
-def test_rmtree_force_unlinks_links_without_following_them(tmp_path: Path) -> None:
+def test_rmtree_force_unlinks_links_without_following_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A symlink in a read-only directory is unlinked, not followed: its
     target outside the tree keeps its mode, and a dangling link (whose
-    referent cannot be chmod'ed at all) is removed too, so the tree goes."""
+    referent cannot be chmod'ed at all) is removed too, so the tree goes.
+
+    A link is not followed to the tree either, however the path is spelled:
+    ``link/.`` emptied the directory behind the link, and ``link/..`` the
+    one that directory lies in."""
     outside = tmp_path / "outside.txt"
     outside.write_text("keep")
     outside.chmod(0o640)
@@ -708,12 +805,240 @@ def test_rmtree_force_unlinks_links_without_following_them(tmp_path: Path) -> No
     assert not tree.exists()
     assert outside.read_text() == "keep"
     assert stat.S_IMODE(outside.stat().st_mode) == 0o640
+    # A link where the tree itself should be is no tree, with a slash after its name
+    # too (``link/`` is, to every system call, the directory behind the link).
+    behind = tmp_path / "behind"
+    behind.mkdir()
+    (behind / "file").write_text("keep")
+    (tmp_path / "link").symlink_to(behind)
+    before = _snapshot(tmp_path)
+    for spelling in (f"{tmp_path}/link", f"{tmp_path}/link/", f"{tmp_path}/link//"):
+        with pytest.raises(OSError):
+            rmtree_force(spelling)
+        assert _snapshot(tmp_path) == before, spelling
+    # A path that ends in ``.`` or ``..`` is refused as it is, whatever stands before
+    # that: the name is looked up inside it, which is the directory behind a link.
+    monkeypatch.chdir(tmp_path)
+    dotted = (f"{tmp_path}/link/.", f"{tmp_path}/link/./", f"{tmp_path}/link/..", "./link/.")
+    for spelling in dotted:
+        with pytest.raises(OSError) as refused:
+            rmtree_force(spelling)
+        assert _snapshot(tmp_path) == before, spelling
+        assert refused.value.errno == errno.EINVAL, spelling
+    assert (tmp_path / "link").is_symlink()
+    rmtree_force("")  # names nothing, and never the file system's root
+
+
+_SWAPPED_REMOVAL_SCRIPT = """
+import os
+import shutil
+import sys
+
+from kiss.core.utils import rmtree_force
+
+tree, event, name, folder, aside, elsewhere = sys.argv[1:]
+swapped = []
+retaken = []
+
+
+def swap(heard, args):
+    if swapped and not retaken and heard == "os.rmdir" and not os.path.lexists(tree):
+        if os.path.basename(args[0]) == os.path.basename(tree):
+            retaken.append(heard)
+            os.mkdir(tree)
+    if swapped or heard != event or not isinstance(args[0], str):
+        return
+    if os.path.basename(os.path.realpath(args[0])) == name:
+        swapped.append(heard)
+        if elsewhere:
+            os.rename(folder, aside)
+            os.symlink(elsewhere, folder)
+        else:
+            shutil.rmtree(folder)
+
+
+sys.addaudithook(swap)
+try:
+    rmtree_force(tree)
+    print("removed")
+except OSError as error:
+    print("refused", type(error).__name__)
+print("swapped" if swapped else "not swapped")
+if retaken:
+    print("the folder that took the name was", "left" if os.path.isdir(tree) else "removed")
+"""
+"""A program that removes *tree* and says how it went, with a swap made meanwhile.
+
+The first time the removal is about to do *event* (an audit event of
+the interpreter, raised before the call it announces) to what *name*
+names, *folder* is moved to *aside* and a link to *elsewhere* is put in
+its place: what a second program that writes the tree can do, at the
+one moment that counts.  Without an *elsewhere*, *folder* is removed
+then, as by a second remover.
+
+After that, the first time the removal is about to remove a directory
+under the name of *tree* while nothing has that name, a folder is made
+there: a third program's, which the removal never opened.  A last line
+then says what became of that folder.
+"""
+
+
+def _snapshot(folder: Path) -> list[tuple[str, str, str]]:
+    """What is in *folder*, itself included: each path, its mode bits and a file's text."""
+    return [
+        (
+            str(path.relative_to(folder)),
+            oct(stat.S_IMODE(path.stat().st_mode)),
+            path.read_text() if path.is_file() else "",
+        )
+        for path in sorted((folder, *folder.rglob("*")))
+    ]
+
+
+@posix_only("the bits of a folder refuse a removal only on POSIX, and Windows has no links to make")
+@pytest.mark.skipif(is_root(), reason="root is never refused a removal")
+@pytest.mark.parametrize(
+    ("mode", "event", "name", "swapped", "ends"),
+    [
+        (0o555, "os.remove", "secret.key", "tree/outer", "refused"),
+        (0, "os.chmod", "held", "tree/outer", "refused"),
+        (0o755, "os.remove", "secret.key", "tree", "refused"),
+        (0o755, "os.remove", "secret.key", "", "removed"),
+    ],
+    ids=[
+        "a file of a read-only folder", "a folder that cannot be opened",
+        "the tree's own name", "the folder the tree lies in",
+    ],
+)
+def test_rmtree_force_does_nothing_through_a_link_put_on_its_way(
+    tmp_path: Path, mode: int, event: str, name: str, swapped: str, ends: str
+) -> None:
+    """A folder swapped for a link while its tree is removed leads the removal nowhere else.
+
+    The tree is one that a second program can write, a guest's scratch
+    folder that the daemon removes.  That program makes a folder
+    read-only, or takes every bit off it, so that the removal has to
+    give the bits back, and puts a link to a folder elsewhere on the way
+    once the removal is inside.  Whatever gave the bits back or deleted
+    by the path then did it elsewhere: that folder got ``u+rwx`` and
+    lost the files that have the names of the tree's, and a tree behind
+    such a link was deleted whole.  With the link in the place of the
+    folder the tree itself lies in, the folder of that name elsewhere
+    was removed in the end.
+
+    Now nothing elsewhere changes and the removal goes on in the folders
+    it had opened, wherever they were moved to: what was moved aside is
+    left empty.  It ends with an error where the link stands in the
+    tree or in its place (the link is what is left), and with the whole
+    tree removed where the link stands for the folder the tree lies in.
+    """
+    home, elsewhere, aside = tmp_path / "home", tmp_path / "elsewhere", tmp_path / "aside"
+    held = home / "tree" / "outer" / "held"
+    held.mkdir(parents=True)
+    (held / "secret.key").write_text("of the tree")
+    for folder in (elsewhere / "held", elsewhere / "tree"):
+        folder.mkdir(parents=True)
+        folder.chmod(0o750)
+    (elsewhere / "held" / "secret.key").write_text("keep")
+    before = _snapshot(elsewhere)
+    kept = os.open(held, os.O_RDONLY)  # gives the folder its bits back wherever it is by then
+    os.fchmod(kept, mode)
+    try:
+        done = subprocess.run(
+            [
+                sys.executable, "-c", _SWAPPED_REMOVAL_SCRIPT, str(home / "tree"), event, name,
+                str(home / swapped), str(aside), str(elsewhere),
+            ],
+            capture_output=True, text=True, check=True, timeout=180,
+        )
+    finally:
+        os.fchmod(kept, 0o755)
+        os.close(kept)
+    assert _snapshot(elsewhere) == before
+    said, hook = done.stdout.splitlines()
+    assert (said.split()[0], hook) == (ends, "swapped")
+    assert (home / swapped).is_symlink()
+    assert list(aside.iterdir()) == []
+
+
+@posix_only("Windows removes by paths: what is gone there is shutil.rmtree's to pass over")
+def test_rmtree_force_passes_over_what_another_remover_took_first(tmp_path: Path) -> None:
+    """What is gone when its turn comes is no error: a file, a folder not yet opened, the tree.
+
+    A tree that is gone at the last look is asked nothing more: the removal
+    of its name was still asked for then, and took the empty folder that
+    another program had made under that name meanwhile.
+    """
+    tree = tmp_path / "tree"
+    (tree / "folder").mkdir(parents=True)
+    for name in ("first.txt", "folder/inner.txt"):
+        (tree / name).write_text("x")
+    done = subprocess.run(
+        [
+            sys.executable, "-c", _SWAPPED_REMOVAL_SCRIPT,
+            str(tree), "os.remove", "first.txt", str(tree), "", "",
+        ],
+        capture_output=True, text=True, check=True, timeout=180,
+    )
+    # No third line: no removal was asked of the tree's name once nothing had it.
+    assert done.stdout.splitlines() == ["removed", "swapped"]
+    assert not tree.exists()
+
+
+_DEEP_REMOVAL_SCRIPT = """
+import errno
+import os
+import resource
+import sys
+
+from kiss.core.utils import rmtree_force
+
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+before = len(os.listdir("/dev/fd"))
+resource.setrlimit(resource.RLIMIT_NOFILE, (before + 8, hard))
+try:
+    rmtree_force(sys.argv[1])
+    print("removed")
+except OSError as error:
+    print("refused", errno.errorcode[error.errno])
+print(len(os.listdir("/dev/fd")) - before, "left open")
+resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+rmtree_force(sys.argv[1])
+print("there" if os.path.exists(sys.argv[1]) else "gone")
+"""
+"""Removes a tree with eight descriptors to spare, then with the ones the process had."""
+
+
+@posix_only("a directory has a descriptor only on POSIX")
+def test_rmtree_force_that_ends_with_an_error_leaves_no_directory_open(tmp_path: Path) -> None:
+    """A removal that cannot go on closes the directories it had opened.
+
+    One directory per level of the tree is open at a time.  Both halves
+    of this tree are deeper than the descriptors the process may have:
+    the removal ends inside the half it took first, with that half's
+    directories open and the other half still to come.
+    """
+    tree = tmp_path / "tree"
+    for half in ("p", "q"):
+        (tree / half).joinpath(*["d"] * 12).mkdir(parents=True)
+    done = subprocess.run(
+        [sys.executable, "-c", _DEEP_REMOVAL_SCRIPT, str(tree)],
+        capture_output=True, text=True, check=True, timeout=180,
+    )
+    assert done.stdout.splitlines() == ["refused EMFILE", "0 left open", "gone"]
 
 
 def test_rmtree_force_reports_other_failures(tmp_path: Path) -> None:
     """A path that is a plain file is not a tree: the error propagates unchanged."""
     plain = tmp_path / "plain.txt"
     plain.write_text("x")
-    with pytest.raises(NotADirectoryError):
+    with pytest.raises(NotADirectoryError) as refused:
         rmtree_force(plain)
     assert plain.exists()
+    if os.path.isdir("/proc/self/fdinfo"):  # Linux: each entry is reached by its name there
+        assert refused.value.filename == str(plain)  # and the error still gives its path
+        # A tree that nobody can change, the kernel's list of this process's open files:
+        # its bits cannot be given, and the refusal comes back with the entry's path.
+        with pytest.raises(PermissionError) as denied:
+            rmtree_force("/proc/self/fdinfo")
+        assert os.path.dirname(denied.value.filename) == "/proc/self/fdinfo"

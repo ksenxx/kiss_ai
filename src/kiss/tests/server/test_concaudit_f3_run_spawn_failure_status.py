@@ -42,7 +42,7 @@ from kiss.tests.conftest import (
 )
 from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, any_call
 
 
 class TestRunSpawnFailureEndsRun(unittest.TestCase):
@@ -69,11 +69,13 @@ class TestRunSpawnFailureEndsRun(unittest.TestCase):
         disposing = threading.Event()
         probed = threading.Event()
         disposal_probed = threading.Event()
+        aborted = threading.Event()
         admission_open: list[bool] = []
 
         def try_admission() -> None:
             for entering, checked in ((reporting, probed), (disposing, disposal_probed)):
-                if entering.wait(10):
+                entered = entering.wait(10)
+                if entered and not aborted.is_set():
                     acquired = server._state_lock.acquire(blocking=False)
                     admission_open.append(acquired)
                     if acquired:
@@ -90,15 +92,20 @@ class TestRunSpawnFailureEndsRun(unittest.TestCase):
 
         probe = threading.Thread(target=try_admission)
         probe.start()
+        prior_profile = sys.getprofile()
         sys.setprofile(at_failure_report)
         try:
             with nproc_limit_lowered_to_one(), self.assertRaises(RuntimeError):
                 server._cmd_run(cmd)
         finally:
-            sys.setprofile(None)
+            sys.setprofile(prior_profile)
+            # Wake a probe still waiting for an entry that never came,
+            # without letting it record a lock observation from cleanup.
+            aborted.set()
             reporting.set()
             disposing.set()
             probe.join(10)
+        self.assertFalse(probe.is_alive())
         # Publish before admitting a successor, but release STATE_LOCK
         # before disposal can acquire the worktree's repo_lock.
         assert admission_open == [False, True], admission_open
@@ -123,10 +130,6 @@ class TestRunSpawnFailureEndsRun(unittest.TestCase):
         assert state is not None
         self.assertIsNone(state.task_thread)
         self.assertFalse(state.busy())
-
-
-def _every_call(frame_locals: dict[str, Any]) -> bool:
-    return True
 
 
 @contextlib.contextmanager
@@ -184,7 +187,7 @@ class TestMessageTypedIntoARunThatFailsToStart(unittest.TestCase):
     ) -> None:
         """Type a message into the run held at *held_at*, whose start fails under *failing*."""
         starter = threading.Thread(target=self._start, daemon=True)
-        with Pause(held_at, _every_call) as pause:
+        with Pause(held_at, any_call) as pause:
             starter.start()
             self.assertTrue(pause.paused.wait(10))
             self.server._cmd_run(

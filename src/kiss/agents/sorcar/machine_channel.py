@@ -37,7 +37,7 @@ A machine is its signing key (``keys/machine.sig`` of its home,
    clear does not open, and whoever finds one ends the connection.  One
    key seals :data:`MESSAGE_LIMIT` messages, then the connection ends.
    An end opens no message of more bytes than its :attr:`Channel.limit`,
-   deflated or not: :data:`HANDSHAKE_MAX_BYTES` until the handshake is
+   compressed or not: :data:`HANDSHAKE_MAX_BYTES` until the handshake is
    over, :data:`MESSAGE_MAX_BYTES` once it admitted the other end.
    The WebSocket's own control frames (ping, pong, close) are not
    sealed: they carry nothing, and whoever can alter them can cut the
@@ -48,6 +48,13 @@ A machine is its signing key (``keys/machine.sig`` of its home,
    daemon admits nothing before it verified the signature
    (:meth:`Session.finished`), and takes the role from this message
    alone.  The daemon's usual ``auth_ok`` follows, sealed.
+
+A channel shrinks a long text before it seals it.  Each end says in its
+first sealed message (the finish, the ``auth_ok``) whether it opens
+Zstandard (:data:`ZSTD`), and an end seals with it only for one that
+said so (:func:`opens_zstd`): it costs a sixth of deflate's time for
+about the same bytes.  Every other text is deflated, which every
+version opens.
 
 A machine that is not registered yet enrols with the daemon's remote
 password, which neither end ever sends: each proves that it knows it
@@ -84,7 +91,15 @@ from websockets.typing import Data
 
 from kiss.core import pqc
 
+try:
+    from compression import zstd
+except ImportError:  # a Python built without libzstd: the channel deflates, as it always could
+    zstd = None  # type: ignore[assignment]
+
 logger = logging.getLogger(__name__)
+
+ZSTD = zstd is not None
+"""Whether this end opens Zstandard: what its first sealed message says under ``"zstd"``."""
 
 VERSION = 1
 """The version of the handshake; a hello or an answer of any other is refused."""
@@ -136,8 +151,19 @@ _TEXT = 1
 _DEFLATED = 2
 """The bit of that byte that says the message was deflated before it was sealed."""
 
+_ZSTD = 4
+"""The bit of that byte that says the message was compressed with Zstandard instead."""
+
 _DEFLATE_FROM = 1024
-"""Bytes of text from which a message is deflated: the JSON of a link shrinks to a fifth."""
+"""Bytes of text from which a message is compressed: the JSON of a link shrinks to a fifth."""
+
+_ZSTD_LEVEL = 3
+"""The Zstandard level: sealing a transcript takes a sixth of deflate's time, for bytes within
+6% of deflate's either way (fewer for long messages of prose, more for short ones)."""
+
+_ZSTD_WINDOW_LOG = 21
+"""The widest window of a Zstandard frame an end opens, as a power of two: 2 MiB, the widest
+:data:`_ZSTD_LEVEL` makes.  A frame that asks its opener to set aside more is refused."""
 
 
 class ChannelError(Exception):
@@ -417,9 +443,15 @@ def finish(
             whoever ends the TLS of the URL could take ``link`` off a
             request link, and the daemon would serve what the link
             forwards for a guest as its own owner's.
+
+    Returns:
+        The message's fields; ``zstd`` says whether this end opens
+        Zstandard (:data:`ZSTD`).
     """
     signature = pqc.sign(key, session._finished_bytes(), _LABEL + _CLIENT)
-    fields: dict[str, Any] = {**(role or {}), "type": FINISH_TYPE, "signature": encoded(signature)}
+    fields: dict[str, Any] = {
+        **(role or {}), "type": FINISH_TYPE, "signature": encoded(signature), "zstd": ZSTD,
+    }
     if password is not None:
         fields["proof"] = session.proof(password, client=True)
     return fields
@@ -441,14 +473,55 @@ def _inflated(data: bytes, limit: int) -> bytes:
     return body
 
 
+def _unzstd(data: bytes, limit: int) -> bytes:
+    """Return the first ``limit + 1`` bytes at most of what the Zstandard frame *data* holds.
+
+    As :func:`_inflated`: one byte more than *limit* says that the
+    frame holds too much, and nothing beyond it is decompressed.
+
+    Raises:
+        ValueError: *data* is no Zstandard frame, or one cut short, or
+            one of a wider window than :data:`_ZSTD_WINDOW_LOG`, or
+            this Python opens none.
+    """
+    if zstd is None:
+        raise ValueError("this Python opens no Zstandard")
+    opener = zstd.ZstdDecompressor(
+        options={zstd.DecompressionParameter.window_log_max: _ZSTD_WINDOW_LOG},
+    )
+    try:
+        body = opener.decompress(data, limit + 1)
+    except zstd.ZstdError as error:
+        raise ValueError(str(error)) from error
+    if len(body) <= limit and not opener.eof:
+        raise ValueError("incomplete or truncated frame")
+    return body
+
+
+def opens_zstd(fields: object) -> bool:
+    """Whether this end may seal with Zstandard for the end whose first sealed message is *fields*.
+
+    Args:
+        fields: The dialling machine's finish as the daemon read it, or
+            the daemon's ``auth_ok`` as the dialling machine did.
+
+    Returns:
+        ``True`` when that message says ``"zstd": true`` and this end
+        makes Zstandard (:data:`ZSTD`); the value for
+        :attr:`Channel.zstd`.
+    """
+    return ZSTD and isinstance(fields, dict) and fields.get("zstd") is True
+
+
 class Channel:
     """One end of a sealed link: seals what it sends and opens what it receives, in order.
 
     A sealed message is the WebSocket message behind one byte that says
-    whether it is text (:data:`_TEXT`) and whether it was deflated
-    (:data:`_DEFLATED`: a text of :data:`_DEFLATE_FROM` bytes or more
-    that deflating made shorter; the link asks for no compression of the
-    WebSocket itself, which would see sealed bytes only).
+    whether it is text (:data:`_TEXT`) and whether it was compressed
+    (:data:`_DEFLATED` or :data:`_ZSTD`: a text of :data:`_DEFLATE_FROM`
+    bytes or more that compressing made shorter; the link asks for no
+    compression of the WebSocket itself, which would see sealed bytes
+    only).
 
     The first message this end cannot seal or open ends the channel: it
     refuses every message after it, in both directions.
@@ -466,6 +539,10 @@ class Channel:
             proved nothing yet.  The connection's owner sets
             :data:`MESSAGE_MAX_BYTES` once the handshake admitted the
             other end.
+        zstd: Whether this end compresses with Zstandard instead of
+            deflate.  ``False`` at first; the connection's owner sets
+            it to :func:`opens_zstd` of the other end's first sealed
+            message.  What this end opens does not depend on it.
     """
 
     def __init__(self, send_key: bytes, receive_key: bytes, client: bool) -> None:
@@ -477,8 +554,11 @@ class Channel:
             client: Whether this end is the dialling machine.
         """
         self.limit = HANDSHAKE_MAX_BYTES
-        self._send_key = send_key
-        self._receive_key = receive_key
+        self.zstd = False
+        # Keyed once: a cipher keyed for every message was a third of
+        # what a short one cost to seal or open.
+        self._sealer = pqc.Cipher(send_key)
+        self._opener = pqc.Cipher(receive_key)
         to_server, to_client = _LABEL + b"to-" + _SERVER + b"|", _LABEL + b"to-" + _CLIENT + b"|"
         self._send_context = to_server if client else to_client
         self._receive_context = to_client if client else to_server
@@ -511,11 +591,14 @@ class Channel:
         if self._ended or self._sent >= MESSAGE_LIMIT:
             raise self._end("the link sealed as many messages as one key may")
         if kind == _TEXT and len(body) >= _DEFLATE_FROM:
-            deflated = zlib.compress(body)
-            if len(deflated) < len(body):
-                kind, body = kind | _DEFLATED, deflated
+            if self.zstd:
+                how, packed = _ZSTD, zstd.compress(body, _ZSTD_LEVEL)  # pyright: ignore[reportOptionalMemberAccess]
+            else:
+                how, packed = _DEFLATED, zlib.compress(body)
+            if len(packed) < len(body):
+                kind, body = kind | how, packed
         context = self._send_context + self._sent.to_bytes(8, "big")
-        sealed = pqc.encrypt(self._send_key, bytes((kind,)) + body, context)
+        sealed = self._sealer.encrypt(bytes((kind,)) + body, context)
         self._sent += 1
         return sealed
 
@@ -544,7 +627,7 @@ class Channel:
             raise self._end(f"a message holds more than the {self.limit} bytes this end takes")
         context = self._receive_context + self._received.to_bytes(8, "big")
         try:
-            plain = pqc.decrypt(self._receive_key, bytes(sealed), context)
+            plain = self._opener.decrypt(bytes(sealed), context)
         except pqc.Tampered as error:
             raise self._end("a message is not the next one the other end sealed") from error
         self._received += 1
@@ -552,9 +635,11 @@ class Channel:
             kind, body = plain[0], plain[1:]
             if kind & _DEFLATED:
                 body = _inflated(body, self.limit)
+            elif kind & _ZSTD:
+                body = _unzstd(body, self.limit)
             if len(body) <= self.limit:
                 return body.decode("utf-8") if kind & _TEXT else body
-        except (IndexError, zlib.error, UnicodeDecodeError) as error:
+        except (IndexError, zlib.error, ValueError) as error:
             raise self._end("a message does not hold what its first byte says") from error
         raise self._end(f"a message holds more than the {self.limit} bytes this end takes")
 

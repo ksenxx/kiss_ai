@@ -29,7 +29,6 @@ visualizer:
 from __future__ import annotations
 
 import re
-import threading
 from pathlib import Path
 
 from playwright.sync_api import Route, sync_playwright
@@ -37,9 +36,7 @@ from playwright.sync_api import Route, sync_playwright
 import kiss.viz_trajectory as viz_pkg
 from kiss.server.web_server import _LIGHT_THEME_CSS
 from kiss.tests.conftest import goto_retrying_network_change
-from kiss.tests.webapp.test_codex_task_panel_style import (
-    _start_live_server,
-)
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
 
 VIZ_TEMPLATE = Path(viz_pkg.__file__).parent / "templates" / "index.html"
 MEDIA = Path(__file__).resolve().parents[2] / "webapp" / "media"
@@ -47,8 +44,8 @@ MEDIA = Path(__file__).resolve().parents[2] / "webapp" / "media"
 # The files the visualizer links, as the jsDelivr CDN serves them: the
 # highlight.js npm package ships its style sheets but no browser bundle
 # (that one is in @highlightjs/cdn-assets).  The scripts are answered
-# from the copies the chat UI ships (the same highlight.js, marked one
-# patch on), the theme with rules of the real github-dark sheet.
+# from the same bundles shipped by the chat UI, the theme with rules
+# from the real github-dark sheet.
 _CDN = "https://cdn.jsdelivr.net/npm/"
 _GITHUB_DARK_CSS = (
     "pre code.hljs{display:block;overflow-x:auto;padding:1em}"
@@ -61,9 +58,9 @@ _GITHUB_DARK_CSS = (
     ".hljs-code,.hljs-comment,.hljs-formula{color:#8b949e}"
 )
 _CDN_FILES: dict[str, Path | str] = {
-    _CDN + "marked@12.0.0/marked.min.js": MEDIA / "marked.min.js",
-    _CDN + "@highlightjs/cdn-assets@11.9.0/highlight.min.js": MEDIA / "highlight.min.js",
-    _CDN + "highlight.js@11.9.0/styles/github-dark.min.css": _GITHUB_DARK_CSS,
+    _CDN + "marked@18.4.4/lib/marked.umd.js": MEDIA / "marked.min.js",
+    _CDN + "@highlightjs/cdn-assets@11.13.0/highlight.min.js": MEDIA / "highlight.min.js",
+    _CDN + "highlight.js@11.13.0/styles/github-dark.min.css": _GITHUB_DARK_CSS,
 }
 
 
@@ -109,10 +106,34 @@ _PROBE_JS = """
 }
 """
 
+# The colour a CSS value computes to on the page's body.
+_COLOUR_JS = """
+(value) => {
+  const probe = document.body.appendChild(document.createElement('i'));
+  probe.style.color = value;
+  const colour = getComputedStyle(probe).color;
+  probe.remove();
+  return colour;
+}
+"""
+
+
+# How many fields of the page have a hint, and which of them draw it in
+# another colour than the one given.
+_HINTS_JS = """
+(colour) => {
+  const fields = [...document.querySelectorAll('input[placeholder], textarea[placeholder]')];
+  return [fields.length, fields
+    .filter(field => getComputedStyle(field, '::placeholder').color !== colour)
+    .map(field => field.id || field.className)];
+}
+"""
+
 
 # The keyboard-focus ring of a native button (no focus rule of its own),
-# of a control that has one (the model button) and of a full-width list
-# row (the chat header _PROBE_JS adds to the history panel); and the
+# of a control that has one (the model button), of the search box of the
+# model list that button opens, and of a full-width list row (the chat
+# header _PROBE_JS adds to the history panel); and the
 # fill of the three resize handles under keyboard focus (the handle
 # between the chat and the content pane shows only while the pane is
 # open; its fill is read without its transition).
@@ -134,9 +155,15 @@ _RING_JS = """
   document.body.classList.add('content-pane-open');
   const handles = ['sidebar-resizer', 'meta-resizer', 'pane-resizer'].map(fill);
   document.body.classList.remove('content-pane-open');
+  const modelBtn = document.getElementById('model-btn');
+  const styled = ring(modelBtn);
+  modelBtn.click();
+  const search = ring(document.getElementById('model-search'));
+  modelBtn.click();
   return {
     native: ring(document.getElementById('new-chat-btn')),
-    styled: ring(document.getElementById('model-btn')),
+    styled,
+    search,
     row: ring(document.querySelector('#sidebar > .history-chat-header')),
     handles,
   };
@@ -191,66 +218,68 @@ def test_remote_page_controls_share_typeface_scale_and_scheme(tmp_path: Path) ->
     """Served remote page: inherited typeface, body-sized settings
     fields, section toggles set like a section header of the right
     panel, non-bold chat headers, accent checkboxes, dark/light colour
-    scheme, one keyboard-focus ring, and no send-button glow."""
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server, args=(tmp_path, ready, done, state), daemon=True
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError("RemoteAccessServer startup failed") from startup_error
-        port = state["port"]
-        with sync_playwright() as p:
-            browser = p.chromium.launch(args=["--ignore-certificate-errors"])
-            try:
-                page = browser.new_page(
-                    ignore_https_errors=True, viewport={"width": 1400, "height": 900}
-                )
-                goto_retrying_network_change(
-                    page, f"https://127.0.0.1:{port}/", wait_until="load"
-                )
-                page.wait_for_selector("#output", state="attached")
-                # The light palette is the default; the toggle switches to
-                # the dark palette.
-                page.wait_for_function(
-                    "() => document.body.classList.contains('light-theme')", timeout=10000
-                )
-                light = page.evaluate(_PROBE_JS)
-                # A real key press leaves the page in keyboard modality, so
-                # the controls focused next match :focus-visible.
-                page.keyboard.press("Tab")
-                rings = page.evaluate(_RING_JS)
-                cut_rings = page.evaluate(_CUT_RINGS_JS)
+    scheme, one keyboard-focus ring, one colour for the hint of every
+    field, and no send-button glow."""
+    link = re.search(r"--theme-textLink-foreground: (#[0-9a-f]{6});", _LIGHT_THEME_CSS)
+    assert link, "the light palette declares its accent"
+    with live_remote_server(tmp_path) as port, sync_playwright() as p:
+        browser = p.chromium.launch(args=["--ignore-certificate-errors"])
+        try:
+            page = browser.new_page(
+                ignore_https_errors=True, viewport={"width": 1400, "height": 900}
+            )
+            goto_retrying_network_change(page, f"https://127.0.0.1:{port}/", wait_until="load")
+            # The app is on screen once the daemon answered the page's
+            # ``ready`` with ``focusInput``: before that ``#app`` may still
+            # be hidden, and a hidden control can take no focus.
+            page.wait_for_selector("#new-chat-btn", state="visible", timeout=60000)
+            page.wait_for_function(
+                "() => document.activeElement && document.activeElement.id === 'task-input'",
+                timeout=60000,
+            )
+            # The light palette is the default; the toggle switches to
+            # the dark palette.
+            assert page.evaluate("() => document.body.classList.contains('light-theme')")
+            light = page.evaluate(_PROBE_JS)
+            light_hints = page.evaluate(_HINTS_JS, page.evaluate(_COLOUR_JS, "var(--faint)"))
+            inked_link = page.evaluate(
+                _COLOUR_JS, f"color-mix(in srgb, var(--fg) 20%, {link.group(1)})"
+            )
+            # The model button is drawn once the page knows the model
+            # of the chat on screen (main.js revealModelBtn; this
+            # server lists no models, so two seconds after its list
+            # of tabs): what is not drawn takes no focus and wears
+            # no ring.
+            page.wait_for_function(
+                "() => document.body.classList.contains('model-known')", timeout=10000
+            )
+            # A real key press leaves the page in keyboard modality, so
+            # the controls focused next match :focus-visible.
+            page.keyboard.press("Tab")
+            rings = page.evaluate(_RING_JS)
+            cut_rings = page.evaluate(_CUT_RINGS_JS)
 
-                page.evaluate("() => document.getElementById('theme-btn').click()")
-                page.wait_for_function(
-                    "() => !document.body.classList.contains('light-theme')", timeout=10000
-                )
-                dark_scheme = page.evaluate("() => getComputedStyle(document.body).colorScheme")
-                page.evaluate("() => document.getElementById('theme-btn').click()")
-                page.wait_for_function(
-                    "() => document.body.classList.contains('light-theme')", timeout=10000
-                )
+            page.evaluate("() => document.getElementById('theme-btn').click()")
+            page.wait_for_function(
+                "() => !document.body.classList.contains('light-theme')", timeout=10000
+            )
+            dark_scheme = page.evaluate("() => getComputedStyle(document.body).colorScheme")
+            dark_hints = page.evaluate(_HINTS_JS, page.evaluate(_COLOUR_JS, "var(--faint)"))
+            page.evaluate("() => document.getElementById('theme-btn').click()")
+            page.wait_for_function(
+                "() => document.body.classList.contains('light-theme')", timeout=10000
+            )
 
-                # main.css's own send button (the remote sheet restyles it):
-                # drop the remote class, hover, and read the shadow.
-                page.evaluate("() => document.body.classList.remove('remote-chat')")
-                page.hover("#send-btn")
-                page.wait_for_timeout(400)
-                send_shadow = page.evaluate(
-                    "() => getComputedStyle(document.getElementById('send-btn')).boxShadow"
-                )
-            finally:
-                browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
+            # main.css's own send button (the remote sheet restyles it):
+            # drop the remote class, hover, and read the shadow.
+            page.evaluate("() => document.body.classList.remove('remote-chat')")
+            page.hover("#send-btn")
+            page.wait_for_timeout(400)
+            send_shadow = page.evaluate(
+                "() => getComputedStyle(document.getElementById('send-btn')).boxShadow"
+            )
+        finally:
+            browser.close()
 
     assert light["searchFont"] == light["bodyFont"], light
     assert light["closeFont"] == light["bodyFont"], light
@@ -260,11 +289,10 @@ def test_remote_page_controls_share_typeface_scale_and_scheme(tmp_path: Path) ->
     assert light["headerWeight"] == "400", light
     assert light["panelHeader"][0] == "none", light
     assert light["panelHeader"] == light["subpanel"], light
-    # The light palette's textLink.foreground drives the accent.
-    accent = re.search(r"--theme-textLink-foreground: #([0-9a-f]{6});", _LIGHT_THEME_CSS)
-    assert accent, "the light palette declares its accent"
-    red, green, blue = (int(accent.group(1)[i : i + 2], 16) for i in (0, 2, 4))
-    assert light["checkboxAccent"] == f"rgb({red}, {green}, {blue})", light
+    # The light palette's textLink.foreground drives the accent, with the
+    # fifth of the ink that makes a colour for text of it (main.css
+    # .light-theme).
+    assert light["checkboxAccent"] == inked_link, light
     assert light["scheme"] == "light", light
     # A native button wears the ring of a control with a focus rule of its
     # own, not the browser's `auto` ring; a row wears it inside its box.
@@ -272,11 +300,16 @@ def test_remote_page_controls_share_typeface_scale_and_scheme(tmp_path: Path) ->
     assert rings["native"][:3] == [True, "solid", "1px"], rings
     assert rings["native"][4] == "1px", rings
     assert rings["row"] == [*rings["native"][:4], "-1px"], rings
+    assert rings["search"] == rings["row"], rings
     # A resize handle is as tall as its panel, where a ring would be cut:
     # it shows keyboard focus by a fill in the ring's colour instead.
     assert rings["handles"] == [[True, "none", rings["native"][3]]] * 3, rings
     assert cut_rings == [], f"side-panel controls with a cut focus ring: {cut_rings}"
     assert dark_scheme == "dark"
+    # No field keeps the browser's grey for its hint (3.5:1 on the dark
+    # ground): each draws it in the tertiary text step of its theme.
+    assert light_hints[0] > 0 and light_hints[1] == [], light_hints
+    assert dark_hints[0] > 0 and dark_hints[1] == [], dark_hints
     assert send_shadow == "none"
 
 
@@ -357,13 +390,14 @@ def test_visualizer_highlights_code_in_the_chat_ui_hues() -> None:
                 """
                 () => {
                   renderMessages([{role: 'model', content:
-                    '```python\\ndef f():\\n    return "x"  # note\\n```'}]);
+                    '<em>literal</em>\\n\\n```python\\ndef f():\\n    return "x"  # note\\n```'}]);
                   const colour = sel => {
                     const el = document.querySelector('.message-content pre ' + sel);
                     return el ? getComputedStyle(el).color : null;
                   };
                   const code = getComputedStyle(document.querySelector('pre code'));
                   return {
+                    literal: document.querySelector('.message-content p').textContent,
                     keyword: colour('.hljs-keyword'),
                     name: colour('.hljs-title.function_'),
                     string: colour('.hljs-string'),
@@ -377,6 +411,7 @@ def test_visualizer_highlights_code_in_the_chat_ui_hues() -> None:
         finally:
             browser.close()
     assert probe == {
+        "literal": "<em>literal</em>",
         "keyword": "rgb(108, 182, 255)",
         "name": "rgb(169, 184, 255)",
         "string": "rgb(95, 212, 230)",

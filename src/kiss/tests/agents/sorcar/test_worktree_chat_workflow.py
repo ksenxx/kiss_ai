@@ -9,7 +9,8 @@ the chat page: task execution (the agent calls its ``create_worktree``
 tool) → user action (merge or discard) → git state cleanup.
 
 Every test uses real git repos; only the agent loop is replaced by a
-canned run that calls ``create_worktree`` the way the model would.
+canned run that calls ``create_worktree`` the way the model would (the
+conftest's ``task_creates_worktree`` fixture).
 """
 
 from __future__ import annotations
@@ -18,15 +19,13 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps, _git
-from kiss.agents.sorcar.relentless_agent import resolve_work_dir
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 
 def _redirect_db(tmpdir: str) -> tuple:
@@ -41,58 +40,6 @@ def _redirect_db(tmpdir: str) -> tuple:
 def _restore_db(saved: tuple) -> None:
     th._close_thread_db()
     (th._DB_PATH, th._KISS_DIR) = saved
-
-
-def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", str(path)], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "test@test.com"],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "Test"],
-        capture_output=True, check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True, check=True,
-    )
-    return path
-
-
-def _patch_super_run(
-    return_value: str = "success: true\nsummary: test done\n",
-) -> Any:
-    """Patch SorcarAgent's parent ``run()`` to return a canned value.
-
-    The fake run does what the real agent loop does before the model's
-    first edit: it binds the work dir and calls the ``create_worktree``
-    tool, so the task's worktree is pending when ``run()`` returns.
-
-    Args:
-        return_value: String to return from the fake run.
-    """
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    original = parent_class.run
-
-    def fake_run(self_agent: ChatSorcarAgent, **kwargs: Any) -> str:
-        self_agent.work_dir = resolve_work_dir(cast(str | None, kwargs.get("work_dir")))
-        created = self_agent.create_worktree()
-        assert created.startswith("Created worktree "), created
-        return return_value
-
-    parent_class.run = fake_run
-    return original
-
-
-def _unpatch_super_run(original: Any) -> None:
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    parent_class.run = original
 
 
 def _current_branch(repo: Path) -> str:
@@ -116,17 +63,18 @@ def _file_in_repo(repo: Path, filename: str) -> bool:
     return (repo / filename).exists()
 
 
+@pytest.mark.usefixtures("task_creates_worktree")
 class TestWorktreeWorkflow:
     """Agent-level tests for commit-and-merge / discard workflow."""
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
+        # The repo first: a setup that fails gets no teardown, so the
+        # history database is not redirected before it.
+        self.repo = make_repo(Path(self.tmpdir) / "repo")
         self.db_saved = _redirect_db(self.tmpdir)
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-        self.original_run = _patch_super_run()
 
     def teardown_method(self) -> None:
-        _unpatch_super_run(self.original_run)
         _restore_db(self.db_saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 

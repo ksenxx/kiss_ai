@@ -21,7 +21,7 @@ import pytest
 
 from kiss.core.processes import find_bash
 from kiss.scripts import impacted_tests as script
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, source_pinned_env
 
 
 def _tree(tmp_path: Path) -> Path:
@@ -168,11 +168,19 @@ def test_split_commands_spread_what_weighs_nothing_and_leave_out_what_is_gone(
     assert sorted(_paths(command) for command in commands) == [[name] for name in names[1:]]
 
 
-def _empty_and_refill(path: Path, stop: threading.Event) -> None:
-    """Until *stop*: a sibling's editor, which empties the file *path* and writes it again."""
+def _empty_and_refill(
+    path: Path, stop: threading.Event, edited: threading.Event, finished: threading.Event,
+) -> None:
+    """Until *stop*: a sibling's editor, which empties the file *path* and writes it again.
+
+    *edited* is set after the first finished edit; *finished* only when the editor stops
+    without an error, so a failed write anywhere fails the test.
+    """
     while not stop.is_set():
         path.write_text("")
         path.write_text("import kiss.top\n")
+        edited.set()
+    finished.set()
 
 
 def test_split_commands_look_at_a_file_once_while_a_sibling_edits_it(tmp_path: Path) -> None:
@@ -183,16 +191,20 @@ def test_split_commands_look_at_a_file_once_while_a_sibling_edits_it(tmp_path: P
     src = _tree(tmp_path)
     tests = script.impacted_tests([src / "kiss" / "core" / "core.py"], src, depth=0)
     names = [test.relative_to(tmp_path).as_posix() for test in tests]
-    stop = threading.Event()
-    editor = threading.Thread(target=_empty_and_refill, args=(tests[0], stop))
+    stop, edited, finished = threading.Event(), threading.Event(), threading.Event()
+    editor = threading.Thread(
+        target=_empty_and_refill, args=(tests[0], stop, edited, finished), daemon=True,
+    )
     editor.start()
     try:
+        assert edited.wait(timeout=30), "the editor never finished an edit"
         for _ in range(4000):
             commands = script.split_commands(tests, 2, root=tmp_path, durations={names[0]: 2.0})
             assert sorted(path for command in commands for path in _paths(command)) == names
     finally:
         stop.set()
-        editor.join()
+        editor.join(timeout=30)
+    assert finished.is_set(), "the editor failed or did not stop"
 
 
 def test_split_commands_quote_their_paths_for_the_shell(tmp_path: Path) -> None:
@@ -455,7 +467,7 @@ def _cli(env: dict[str, str], *command: str) -> subprocess.CompletedProcess[str]
     file's name does here.
     """
     return subprocess.run(
-        [sys.executable, *command], env={**os.environ, **env}, capture_output=True, timeout=300,
+        [sys.executable, *command], env=source_pinned_env(**env), capture_output=True, timeout=300,
         check=False, encoding=sys.getfilesystemencoding(), errors=sys.getfilesystemencodeerrors(),
     )
 
@@ -487,6 +499,8 @@ def test_git_stalling_is_an_error_too(tmp_path: Path) -> None:
 
 def test_outside_a_repository_nothing_changed(tmp_path: Path) -> None:
     """A copy of the script with no ``.git`` above it finds no changed files, as documented."""
+    if any((d / ".git").exists() for d in tmp_path.parents):
+        pytest.skip("the temporary directory is inside a git checkout")
     copy = tmp_path / "src" / "kiss" / "scripts" / "impacted_tests.py"
     copy.parent.mkdir(parents=True)
     shutil.copy(script.__file__, copy)

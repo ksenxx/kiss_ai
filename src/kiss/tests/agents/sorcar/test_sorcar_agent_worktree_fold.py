@@ -29,7 +29,6 @@ SEA's ``tools()`` uses).
 from __future__ import annotations
 
 import json
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -38,6 +37,7 @@ import yaml
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.persistence import _add_task, _save_task_result
+from kiss.tests.agents.sorcar.conftest import git
 from kiss.tests.agents.sorcar.test_task_classifier import (
     _DEV_TASK,
     _CountingClassifierEndpoint,
@@ -107,10 +107,7 @@ def test_retired_worktree_is_committed_with_the_previous_task_prompt(
     # own branch, kept for review, never merged.
     assert agent.worktrees == []
     assert not (env.repo / "greeting.txt").exists()
-    message = subprocess.run(
-        ["git", "log", "-1", "--format=%B", branch],
-        cwd=env.repo, capture_output=True, text=True, check=True,
-    ).stdout
+    message = git(env.repo, "log", "-1", "--format=%B", branch)
     assert "first task: add the greeting file" in message
     assert "second task" not in message
 

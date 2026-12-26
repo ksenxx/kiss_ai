@@ -53,6 +53,7 @@ from kiss.agents.seas.memory_jobs import (
     ModelCalls,
     count_option,
     json_objects,
+    numbered_verdicts,
     option,
 )
 from kiss.agents.sorcar import persistence
@@ -83,8 +84,10 @@ REPORT_CHARS = 10_000
 MIN_SOURCE_LETTERS = 20
 """Letters and digits a quoted report sentence needs to count as the source of a fact."""
 
-MAX_FACT_CHARS = 600
-"""Longest fact, and longest quoted passage, of a question: a task's facts then fit in a page."""
+MAX_FACT_BYTES = 600
+"""Longest fact, and longest quoted passage, of a question in UTF-8 bytes: the
+:data:`QUESTIONS_PER_TASK` facts of a task then fit in the 8192 bytes of a page that
+are embedded, in any script (600 characters of CJK text are 1800 bytes)."""
 
 REVIEW_DAYS = 21
 """Days until ``memory_refresh`` brings a page of unverified facts up for review."""
@@ -221,6 +224,14 @@ def append_log(root: Path, entries: list[dict[str, Any]]) -> None:
         file.write(text.encode())
 
 
+def _fits(text: str) -> bool:
+    """Whether *text* is UTF-8 of at most :data:`MAX_FACT_BYTES` bytes (a lone surrogate is not)."""
+    try:
+        return len(text.encode()) <= MAX_FACT_BYTES
+    except UnicodeEncodeError:
+        return False
+
+
 def _letters(text: str) -> str:
     """Return *text* as its letters and digits alone: what a quote and its source must share."""
     return re.sub(r"[\W_]+", "", text.casefold())
@@ -252,10 +263,7 @@ def grounded(items: list[dict[str, Any]], report: str) -> list[dict[str, str]]:
         if start < 0:
             continue
         question["source"] = report[marks[start][1] : marks[start + len(quote) - 1][1] + 1]
-        if (
-            all(question.values())
-            and max(len(question["fact"]), len(question["source"])) <= MAX_FACT_CHARS
-        ):
+        if all(question.values()) and _fits(question["fact"]) and _fits(question["source"]):
             kept.append(question)
     return kept[:QUESTIONS_PER_TASK]
 
@@ -283,11 +291,7 @@ def confirmed(
         for n, q in enumerate(questions, 1)
     )
     prompt = CONFIRM_PROMPT.format(report=report, questions=listed)
-    # Every verdict given on a question counts: one judged twice is not judged by the last.
-    given: dict[str, set[str]] = {}
-    for item in json_objects(calls.ask(calls.judge, prompt)) or []:
-        given.setdefault(str(item.get("n")), set()).add(str(item.get("verdict")))
-    verdicts = [given.get(str(n), set()) for n in range(1, len(questions) + 1)]
+    verdicts = numbered_verdicts(calls.ask(calls.judge, prompt), len(questions))
     # A verdict against is final.  A question left without a verdict is not one found
     # unstated: the task, which is logged as a whole, is left for another run.
     if any("NOT_STATED" not in said and said != {"STATED"} for said in verdicts):

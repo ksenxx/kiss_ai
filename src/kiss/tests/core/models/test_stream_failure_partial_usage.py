@@ -23,8 +23,9 @@ from __future__ import annotations
 import io
 import threading
 import time
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import Any
 
 import pytest
@@ -42,7 +43,6 @@ from kiss.tests.core.models.anthropic_sse_harness import sse, text_message_strea
 from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
-    serve,
     text_part,
 )
 from kiss.tests.core.models.openai_sse_harness import (
@@ -154,12 +154,6 @@ _GEMINI_CHUNKS = [
 ]
 
 
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
-
-
 def _gemini_model(monkeypatch: pytest.MonkeyPatch, base_url: str) -> GeminiModel:
     monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
     model = GeminiModel(
@@ -260,12 +254,30 @@ def test_anthropic_success_leaves_no_partial_usage(
 _PRICED_MODEL = "gpt-4o-mini"
 
 
-def _stop_once_usage_seen(model: Model, stop: threading.Event) -> None:
-    """Press Stop as soon as the adapter has observed the usage chunk."""
+def _usage_seen(model: Model) -> bool:
+    """Whether the adapter has consumed the current call's usage chunk."""
+    return model._rejected_response is not None
+
+
+def _press_stop_when(
+    ready: Callable[[], bool], stop: threading.Event, reached: threading.Event
+) -> None:
+    """Press Stop once *ready()* holds; after 10 s press it anyway, leaving *reached* unset."""
     deadline = time.monotonic() + 10.0
-    while model._rejected_response is None and time.monotonic() < deadline:
+    while not ready():
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.01)
+    else:
+        reached.set()
     stop.set()
+
+
+def _join_stop_watcher(watcher: threading.Thread, reached: threading.Event) -> None:
+    """Join the Stop watcher (bounded) and fail if it pressed Stop too early."""
+    watcher.join(15)
+    assert not watcher.is_alive(), "the Stop watcher did not finish"
+    assert reached.is_set(), "Stop was pressed before the stream reached its rendezvous"
 
 
 def _run_agent_until_stop(model_name: str, is_agentic: bool) -> tuple[KISSAgent, Model]:
@@ -284,7 +296,10 @@ def _run_agent_until_stop(model_name: str, is_agentic: bool) -> tuple[KISSAgent,
         agent = KISSAgent("stop-bills-partial-usage")
         agent.model = model
         stop = threading.Event()
-        watcher = threading.Thread(target=_stop_once_usage_seen, args=(model, stop))
+        reached = threading.Event()
+        watcher = threading.Thread(
+            target=_press_stop_when, args=(partial(_usage_seen, model), stop, reached)
+        )
         stop_signal.set_thread_stop_event(stop)
         watcher.start()
         try:
@@ -299,7 +314,7 @@ def _run_agent_until_stop(model_name: str, is_agentic: bool) -> tuple[KISSAgent,
                 )
         finally:
             stop_signal.set_thread_stop_event(None)
-            watcher.join()
+            _join_stop_watcher(watcher, reached)
     assert agent.model is model, "the pre-built adapter was not reused"
     return agent, model
 
@@ -324,12 +339,21 @@ def test_agent_stop_on_unpriced_model_still_raises_the_stop(is_agentic: bool) ->
 # ------------------------------------------- Stop emits the call's llm_call event
 
 
+_TASK_ID = "t-stop-llm-call"
+
+
 def _recording_printer() -> JsonPrinter:
     """A real JsonPrinter recording the events of one task."""
     printer = JsonPrinter()
-    printer._thread_local.task_id = "t-stop-llm-call"
+    printer._thread_local.task_id = _TASK_ID
     printer.start_recording()
     return printer
+
+
+def _text_streamed(printer: JsonPrinter) -> bool:
+    """Whether the printer has recorded a streamed text token."""
+    events = printer.peek_recording_for_task(_TASK_ID)
+    return any(e["type"] == "text_delta" for e in events)
 
 
 def _tool_call_chunks(usage: dict[str, int]) -> list[bytes]:
@@ -376,17 +400,14 @@ class _StepsPolicy:
         return Reply(sse_chunks=chunks, hold=self.release if held else None)
 
 
-def _stop_after_requests(policy: _StepsPolicy, n: int, stop: threading.Event) -> None:
-    """Press Stop shortly after the *n*-th request reached the server."""
-    deadline = time.monotonic() + 10.0
-    while policy.count < n and time.monotonic() < deadline:
-        time.sleep(0.01)
-    time.sleep(0.3)
-    stop.set()
-
-
-def _run_stopped(replies: list[list[bytes]], is_agentic: bool) -> tuple[KISSAgent, list[dict]]:
+def _run_stopped(
+    replies: list[list[bytes]], is_agentic: bool, after_usage: bool
+) -> tuple[KISSAgent, list[dict]]:
     """Run a real agent whose last streamed call is stopped mid-stream.
+
+    Stop is pressed once the held last call's usage was consumed
+    (*after_usage*) or, when that call carries no usage, once its text
+    token was streamed (no earlier call streams text).
 
     Returns:
         The agent and the events its printer recorded.
@@ -404,9 +425,9 @@ def _run_stopped(replies: list[list[bytes]], is_agentic: bool) -> tuple[KISSAgen
         agent = KISSAgent("stop-emits-llm-call")
         agent.model = model
         stop = threading.Event()
-        watcher = threading.Thread(
-            target=_stop_after_requests, args=(policy, len(replies), stop)
-        )
+        reached = threading.Event()
+        ready = partial(_usage_seen, model) if after_usage else partial(_text_streamed, printer)
+        watcher = threading.Thread(target=_press_stop_when, args=(ready, stop, reached))
         stop_signal.set_thread_stop_event(stop)
         watcher.start()
         try:
@@ -422,7 +443,7 @@ def _run_stopped(replies: list[list[bytes]], is_agentic: bool) -> tuple[KISSAgen
         finally:
             stop_signal.set_thread_stop_event(None)
             policy.release.set()
-            watcher.join()
+            _join_stop_watcher(watcher, reached)
     return agent, printer.stop_recording()
 
 
@@ -433,7 +454,7 @@ def _llm_calls(events: list[dict]) -> list[dict]:
 @pytest.mark.parametrize("is_agentic", [False, True])
 def test_stopped_call_with_usage_emits_its_llm_call(is_agentic: bool) -> None:
     """The spend billed for a stopped call has its own ``llm_call`` record."""
-    agent, events = _run_stopped([_CHAT_CHUNKS], is_agentic)
+    agent, events = _run_stopped([_CHAT_CHUNKS], is_agentic, after_usage=True)
     (call,) = _llm_calls(events)
     assert (call["input_tokens"], call["output_tokens"]) == (11, 7)
     assert call["cost"] == pytest.approx(calculate_cost(_PRICED_MODEL, 11, 7))
@@ -444,7 +465,7 @@ def test_stop_before_usage_emits_no_stale_llm_call() -> None:
     """A call stopped before any usage repeats no earlier call's record."""
     usage = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
     agent, events = _run_stopped(
-        [_tool_call_chunks(usage), _CHAT_CHUNKS[:1]], is_agentic=True
+        [_tool_call_chunks(usage), _CHAT_CHUNKS[:1]], is_agentic=True, after_usage=False
     )
     (call,) = _llm_calls(events)
     assert (call["input_tokens"], call["output_tokens"]) == (20, 5)

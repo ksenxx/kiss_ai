@@ -538,17 +538,14 @@
    * elapsed-time ticker uses), so it disappears by itself when the
    * tool result arrives or the task ends.  A click calls *onStop* and
    * puts the button in the `stopping` state; the state clears after
-   * *resetMs* (default 5 s) so a tool that ignores the interrupt can
-   * be asked again.
+   * 5 s so a tool that ignores the interrupt can be asked again.
    *
    * @param {Element} panelEl The `.tc` tool-call panel.
    * @param {function(): void} onStop Sends the interrupt request.
-   * @param {number} [resetMs] How long a click stays in the
-   *     `stopping` state.
    * @returns {HTMLButtonElement|null} The button, or null when the
    *     panel already has one.
    */
-  function addStopButton(panelEl, onStop, resetMs) {
+  function addStopButton(panelEl, onStop) {
     if (!panelEl || panelEl.querySelector(':scope > .panel-stop-btn'))
       return null;
     const doc = panelEl.ownerDocument || document;
@@ -570,11 +567,9 @@
       if (btn.classList.contains('stopping')) return;
       btn.classList.add('stopping');
       btn.disabled = true;
-      if (resetTimer) clearTimeout(resetTimer);
-      resetTimer = setTimeout(
-        clearStopping,
-        typeof resetMs === 'number' ? resetMs : 5000,
-      );
+      // No timer is pending here: both paths that clear `stopping`
+      // (the timer and _kissClearStopping) drop it first.
+      resetTimer = setTimeout(clearStopping, 5000);
       onStop();
     });
     btn._kissClearStopping = function () {

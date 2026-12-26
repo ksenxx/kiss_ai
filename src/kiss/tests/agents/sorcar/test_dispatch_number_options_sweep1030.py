@@ -17,8 +17,12 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar import cron_agent
-from kiss.agents.sorcar.agent_dispatch import DEFAULT_AGENT_PATH, make_run_agent_tool
+from kiss.agents.sorcar.agent_dispatch import (
+    DEFAULT_AGENT_PATH,
+    DEFAULT_DISPATCH_TIMEOUT_SECONDS,
+    make_run_agent_tool,
+    plan_run_agent,
+)
 
 
 @pytest.mark.parametrize(
@@ -43,10 +47,18 @@ def test_a_good_number_and_a_blank_one_pass_the_parse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("KISS_HOME", str(tmp_path))
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(tmp_path / "no-daemon.json"))
-    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
-    run_agent = make_run_agent_tool(str(tmp_path))
-    # Past the parse the call is dispatched, and there is no daemon.
-    for value in (" 2.5 ", 3, 0.25, "", "   ", None):
-        out = run_agent("task", DEFAULT_AGENT_PATH, max_budget=value, timeout=value)
-        assert out.startswith("Error: the sorcar agent task could not run: Cannot connect"), out
+    # The plan the tool dispatches: nothing is started, so no daemon and no detached
+    # job can make the outcome depend on timing.  A blank is no value: the budget is
+    # left to the daemon and the call blocks for the default time.  A model's tool
+    # call can pass any JSON value, so the value is typed as such.
+    value: Any
+    for value, budget, timeout in (
+        (" 2.5 ", 2.5, 2.5), (3, 3.0, 3.0), (0.25, 0.25, 0.25),
+        ("", None, DEFAULT_DISPATCH_TIMEOUT_SECONDS),
+        ("   ", None, DEFAULT_DISPATCH_TIMEOUT_SECONDS),
+        (None, None, DEFAULT_DISPATCH_TIMEOUT_SECONDS),
+    ):
+        plan = plan_run_agent(str(tmp_path), "task", DEFAULT_AGENT_PATH,
+                              max_budget=value, timeout=value)
+        assert isinstance(plan, dict), plan
+        assert (plan["budget"], plan["timeout"]) == (budget, timeout), value

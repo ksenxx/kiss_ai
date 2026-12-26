@@ -13,13 +13,16 @@
 'use strict';
 
 const assert = require('assert');
-const {
-  makePage,
-  send,
-  snapshotEntry,
-  tabIds: tabBarIds,
-} = require('./simplify2_harness');
-const {runTests} = require('./workdir_helpers');
+const harness = require('./simplify2_harness');
+const {send, snapshotEntry, tabIds: tabBarIds} = harness;
+const {runTests, trackWindow} = require('./workdir_helpers');
+
+/** A chat page that runTests closes once the test has ended. */
+function makePage() {
+  const page = harness.makePage();
+  trackWindow(page.win);
+  return page;
+}
 
 function testDuplicateChatBindingsRenderOneTab() {
   // A snapshot binding one chat to two tabs must render exactly ONE

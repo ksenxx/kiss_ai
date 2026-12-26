@@ -16,7 +16,10 @@ remote daemon (untrusted certificate) instead of the local one.
 The fix (:meth:`RemoteAccessServer._bind_loopback_alias`) binds
 ``127.0.0.1:port`` explicitly beside the wildcard listener, warns
 with the holder's name when another process already has it, and
-retries from the watchdog until the address is reclaimed.
+retries from the watchdog until the address is reclaimed.  Until then
+it publishes no local endpoint at ``127.0.0.1``: that address of the
+port answers for the holder, which would be sent this machine's
+clients and their token.
 
 These tests drive ``_setup_server`` on a free port and use real
 sockets and a real child process as the "VS Code" holder.  The
@@ -30,19 +33,23 @@ macOS-only tests are skipped elsewhere.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import os
+import select
 import shutil
 import socket
-import ssl
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 
 import kiss.server.web_server as ws_mod
+from kiss.agents.sorcar import local_endpoint
 from kiss.server.web_server import RemoteAccessServer, _describe_port_listeners
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.server.conftest import find_free_port, https_get
 
 _HOLDER_SCRIPT = """
 import socket, sys, time
@@ -55,16 +62,27 @@ time.sleep(60)
 """
 
 
-def _hold_loopback(port: int) -> subprocess.Popen[str]:
-    """Start a child process that listens on ``127.0.0.1:port`` like VS Code does."""
+@contextlib.contextmanager
+def _holding_loopback(port: int) -> Iterator[subprocess.Popen[str]]:
+    """Run a child process that listens on ``127.0.0.1:port`` like VS Code does.
+
+    Its readiness is awaited for at most 30 seconds, and the child is
+    killed and reaped when the block ends, however it ends.
+    """
     proc = subprocess.Popen(
         [sys.executable, "-c", _HOLDER_SCRIPT, str(port)],
         stdout=subprocess.PIPE,
         text=True,
     )
     assert proc.stdout is not None
-    assert proc.stdout.readline().strip() == "ready"
-    return proc
+    try:
+        readable, _, _ = select.select([proc.stdout], [], [], 30)
+        assert readable and proc.stdout.readline().strip() == "ready", "holder never bound"
+        yield proc
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+        proc.stdout.close()
 
 
 def _try_bind_loopback(port: int) -> int | None:
@@ -78,29 +96,18 @@ def _try_bind_loopback(port: int) -> int | None:
     return None
 
 
-def _https_status(port: int) -> int:
-    """Return the HTTP status of ``GET /`` over TLS at ``127.0.0.1:port``."""
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw, \
-            ctx.wrap_socket(raw, server_hostname="localhost") as tls:
-        tls.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        status_line = tls.recv(64).split(b"\r\n", 1)[0]
-    return int(status_line.split()[1])
-
-
 class _LoopbackAliasTestBase(IsolatedAsyncioTestCase):
     """Create a wildcard server on a free port and always stop it."""
 
     async def asyncSetUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.port = find_free_port()
+        self.endpoint_file = Path(self._tmpdir.name) / "sorcar-local.json"
         self.server = RemoteAccessServer(
             host="0.0.0.0",
             port=self.port,
             work_dir=self._tmpdir.name,
-            local_endpoint_file=f"{self._tmpdir.name}/sorcar-local.json",
+            local_endpoint_file=self.endpoint_file,
         )
 
     async def asyncTearDown(self) -> None:
@@ -118,7 +125,7 @@ class TestLoopbackOwnedAtStartup(_LoopbackAliasTestBase):
         self.assertIsNotNone(self.server._ws_server)
         self.assertIsNotNone(self.server._ws_loopback_server)
         self.assertEqual(_try_bind_loopback(self.port), errno.EADDRINUSE)
-        self.assertEqual(await asyncio.to_thread(_https_status, self.port), 200)
+        self.assertEqual((await https_get(self.port, "/"))[0], 200)
         # A second call is a no-op once the alias is held.
         self.assertTrue(await self.server._bind_loopback_alias())
         await self.server._watchdog_reclaim_loopback()
@@ -137,12 +144,21 @@ class TestLoopbackOwnedAtStartup(_LoopbackAliasTestBase):
         SIGTERM path); its cleanup must close the loopback listener too.
         """
         serve_task = asyncio.create_task(self.server._serve_async())
-        while self.server._shutdown_future is None:
-            await asyncio.sleep(0.02)
-        self.assertIsNotNone(self.server._ws_loopback_server)
-        self.assertEqual(await asyncio.to_thread(_https_status, self.port), 200)
-        self.server._request_loop_shutdown()
-        await asyncio.wait_for(serve_task, 10)
+        try:
+            async with asyncio.timeout(30):
+                while self.server._shutdown_future is None:
+                    if serve_task.done():
+                        await serve_task  # raises the start-up failure
+                        self.fail("_serve_async returned before serving")
+                    await asyncio.sleep(0.02)
+            self.assertIsNotNone(self.server._ws_loopback_server)
+            self.assertEqual((await https_get(self.port, "/"))[0], 200)
+            self.server._request_loop_shutdown()
+            await asyncio.wait_for(serve_task, 10)
+        finally:
+            if not serve_task.done():
+                serve_task.cancel()
+                await asyncio.gather(serve_task, return_exceptions=True)
         await asyncio.wait_for(self.server._ws_loopback_server.wait_closed(), 5)
         self.assertIsNone(_try_bind_loopback(self.port))
 
@@ -169,8 +185,7 @@ class TestLoopbackHeldByAnotherProcess(_LoopbackAliasTestBase):
 
     async def test_warns_then_reclaims_when_holder_exits(self) -> None:
         """The wildcard listener starts, the holder is named, and the watchdog reclaims."""
-        holder = _hold_loopback(self.port)
-        try:
+        with _holding_loopback(self.port) as holder:
             with self.assertLogs("kiss.server.web_server", level="WARNING") as logs:
                 await self.server._setup_server()
             self.assertIsNotNone(self.server._ws_server)
@@ -183,15 +198,18 @@ class TestLoopbackHeldByAnotherProcess(_LoopbackAliasTestBase):
             # is asserted; the bind simply stays unavailable).
             self.assertFalse(await self.server._bind_loopback_alias())
             self.assertIsNone(self.server._ws_loopback_server)
-        finally:
-            holder.kill()
-            holder.wait()
+            # P201-3: ``127.0.0.1`` of the port answers for the holder, so no
+            # endpoint sends this machine's clients, and their token, there.
+            self.assertIsNone(local_endpoint.read_endpoint(self.endpoint_file))
         with self.assertLogs("kiss.server.web_server", level="INFO") as logs:
             await self.server._watchdog_reclaim_loopback()
         self.assertIsNotNone(self.server._ws_loopback_server)
         self.assertIn(f"Reclaimed 127.0.0.1:{self.port}", "\n".join(logs.output))
         self.assertEqual(_try_bind_loopback(self.port), errno.EADDRINUSE)
-        self.assertEqual(await asyncio.to_thread(_https_status, self.port), 200)
+        self.assertEqual((await https_get(self.port, "/"))[0], 200)
+        endpoint = local_endpoint.read_endpoint(self.endpoint_file)
+        assert endpoint is not None
+        self.assertEqual(endpoint.url, f"ws://127.0.0.1:{self.port}/ws")
 
 
 class TestSpecificHostNeedsNoAlias(IsolatedAsyncioTestCase):
@@ -224,12 +242,8 @@ class TestDescribePortListeners(TestCase):
     def test_names_foreign_holder_and_skips_own_process(self) -> None:
         """A child holding the port is reported as ``name[pid]``; a free port gives ``""``."""
         port = find_free_port()
-        holder = _hold_loopback(port)
-        try:
+        with _holding_loopback(port) as holder:
             described = _describe_port_listeners(port)
-        finally:
-            holder.kill()
-            holder.wait()
         self.assertIn(f"[{holder.pid}]", described)
         self.assertNotIn(f"[{os.getpid()}]", described)
         with socket.socket() as own:

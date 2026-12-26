@@ -38,12 +38,17 @@ from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar import persistence as th
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.core.models.model_info import get_available_models
 from kiss.server import agent_state
 from kiss.server.file_index import FileIndex
 from kiss.server.server import AgentServer
 from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+    tool_call_response,
+    tool_names,
+)
 
 
 class TestGitignoreRootAnchoredEntry(unittest.TestCase):
@@ -109,39 +114,36 @@ class _TempDbTestCase(unittest.TestCase):
         th._DB_PATH = self._orig_db_path  # type: ignore[attr-defined]
         shutil.rmtree(self._tmp, ignore_errors=True)
 
+    def history_by_title(self) -> dict[str, dict[str, Any]]:
+        """Return the sessions of the latest ``history`` broadcast, keyed by title."""
+        with self._lock:
+            history = next(e for e in reversed(self.events) if e["type"] == "history")
+        return {s["title"]: s for s in history["sessions"]}
+
+    def get_history_while_running(self, task_id: str, chat_id: str = "") -> None:
+        """Issue ``getHistory`` while *task_id* is a live, active task of its tab."""
+        release = threading.Event()
+        worker = threading.Thread(target=release.wait, daemon=True)
+        worker.start()
+        try:
+            agent_state.register(agent_state.AgentState(
+                task_id, chat_id=chat_id, tab_id="tab", server_owned=True,
+                task_thread=worker, is_task_active=True,
+            ))
+            self.server._handle_command({"type": "getHistory"})
+        finally:
+            release.set()
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+
 
 class TestRunningTaskNotMarkedFailed(_TempDbTestCase):
     """C3: a running task must not be reported ``failed`` in history."""
 
     def test_running_task_has_failed_false(self) -> None:
         task_id, _ = th._add_task("running task")
-
-        release = threading.Event()
-        worker = threading.Thread(target=release.wait, daemon=True)
-        worker.start()
-        try:
-            state = agent_state.AgentState(
-                str(task_id),
-                tab_id="c3-tab",
-                server_owned=True,
-                task_thread=worker,
-                is_task_active=True,
-            )
-            agent_state.register(state)
-
-            self.server._handle_command({"type": "getHistory"})
-        finally:
-            release.set()
-            worker.join(timeout=5)
-
-        sessions: list[dict[str, Any]] = []
-        with self._lock:
-            for e in reversed(self.events):
-                if e["type"] == "history":
-                    sessions = list(e["sessions"])
-                    break
-        by_task = {s["title"]: s for s in sessions}
-        session = by_task["running task"]
+        self.get_history_while_running(task_id)
+        session = self.history_by_title()["running task"]
 
         self.assertTrue(session["is_running"])
         self.assertFalse(
@@ -155,13 +157,7 @@ class TestRunningTaskNotMarkedFailed(_TempDbTestCase):
 
         self.server._handle_command({"type": "getHistory"})
 
-        sessions: list[dict[str, Any]] = []
-        with self._lock:
-            for e in reversed(self.events):
-                if e["type"] == "history":
-                    sessions = list(e["sessions"])
-                    break
-        by_task = {s["title"]: s for s in sessions}
+        by_task = self.history_by_title()
         self.assertTrue(by_task["crashed task"]["failed"])
         self.assertFalse(by_task["crashed task"]["is_running"])
 
@@ -174,13 +170,7 @@ class TestRunningTaskNotMarkedFailed(_TempDbTestCase):
 
         self.server._handle_command({"type": "getHistory"})
 
-        sessions: list[dict[str, Any]] = []
-        with self._lock:
-            for e in reversed(self.events):
-                if e["type"] == "history":
-                    sessions = list(e["sessions"])
-                    break
-        by_task = {s["title"]: s for s in sessions}
+        by_task = self.history_by_title()
         self.assertTrue(by_task["codex task"]["failed"], "an in-process error reads as a success")
         self.assertFalse(by_task["codex task"]["is_running"])
 
@@ -196,23 +186,10 @@ class TestRunningTaskNotMarkedFailed(_TempDbTestCase):
         running, _ = th._add_task("running task", chat_id=chat_id)
         th._add_task("another chat")
 
-        release = threading.Event()
-        worker = threading.Thread(target=release.wait, daemon=True)
-        worker.start()
-        try:
-            agent_state.register(agent_state.AgentState(
-                str(running), chat_id=chat_id, tab_id="tab", server_owned=True,
-                task_thread=worker, is_task_active=True,
-            ))
-            self.server._handle_command({"type": "getHistory"})
-        finally:
-            release.set()
-            worker.join(timeout=5)
+        self.get_history_while_running(running, chat_id)
 
-        with self._lock:
-            sessions = next(e for e in reversed(self.events) if e["type"] == "history")["sessions"]
         self.assertEqual(
-            {s["title"]: s["chat_running"] for s in sessions},
+            {title: s["chat_running"] for title, s in self.history_by_title().items()},
             {"older task": True, "running task": True, "another chat": False},
         )
 
@@ -221,33 +198,27 @@ class TestSubtaskFailureStepCount(_TempDbTestCase):
     """C4: the failure broadcast must report the agent's total_steps."""
 
     def test_failure_broadcast_uses_total_steps(self) -> None:
-        if not get_available_models():
-            self.skipTest("no model API key configured")
+        """A real run on the loopback model: two Bash steps, then ``finish(success=false)``."""
+        agent_calls: list[int] = []
 
-        tab_id = "c4-tab"
-        agent = ChatSorcarAgent("Sorcar")
-        state = agent_state.AgentState(
-            "task-c4",
-            agent=agent,
-            tab_id=tab_id,
-            server_owned=True,
-            stop_event=threading.Event(),
-        )
-        agent_state.register(state)
+        def respond(request: dict[str, Any]) -> dict[str, Any]:
+            if "finish" not in tool_names(request):  # a side call, not the agent loop
+                return finish_response()
+            agent_calls.append(1)
+            if len(agent_calls) <= 2:
+                return tool_call_response("Bash", {"command": "true", "description": "step"})
+            return tool_call_response("finish", {"success": "false", "summary_in_html": "no"})
 
-        def fake_run(**kwargs: Any) -> str:
-            agent.total_tokens_used = 11
-            agent.budget_used = 0.02
-            agent.total_steps = 7
-            raise RuntimeError("boom")
-
-        agent.run = fake_run  # type: ignore[method-assign, assignment]
-
+        model = StandInModelServer(respond)
+        self.addCleanup(model.stop)
         self.server._run_task_inner({
             "type": "run",
             "prompt": "c4 failing task",
-            "tabId": tab_id,
+            "tabId": "c4-tab",
             "workDir": self._tmp,
+            "model": STANDIN_MODEL,
+            "modelConfig": model.model_config,
+            "classifyTasks": False,
             "isParallel": False,
             "useWorktree": False,
             "autoCommit": False,
@@ -259,8 +230,9 @@ class TestSubtaskFailureStepCount(_TempDbTestCase):
                 if e["type"] == "result" and e.get("success") is False
             ]
         self.assertTrue(results, "expected a failure result broadcast")
+        self.assertEqual(len(agent_calls), 3)
         self.assertEqual(
-            results[-1]["step_count"], 7,
+            results[-1]["step_count"], 3,
             "failure broadcast must report total_steps, not the "
             "always-zero step_count",
         )

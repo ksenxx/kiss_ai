@@ -6,23 +6,20 @@
 // The Machines pane (media/machinesPane.js, window.MachinesPane): the
 // real module in a jsdom page, driven as its host drives it (the
 // `machines` events of the daemon, `disconnected`) and as its user
-// does (the buttons, the rename box, the add form, the keyboard).
+// does (the buttons, the add form, the keyboard).
 //
 // * the list: this machine first, then every registered machine, each
 //   on one line (its name, its state, the fold button, its Delete
 //   button); the fold button unfolds its address, its key behind a
-//   disclosure and its Rename and Reboot buttons under the line; a row
-//   stays the same element for as long as its machine is listed, so a
-//   list that comes while a name is typed takes nothing away;
+//   disclosure and its Reboot button under the line; a row stays the
+//   same element for as long as its machine is listed, so a list that
+//   comes while a question is open takes nothing away;
 // * the load of an unfolded machine: asked at once and every three
 //   seconds while the pane is on screen, drawn as three lines with
 //   the latest figures under them;
-// * Rename (an edit box in place of the name; Enter renames, Escape
-//   takes it back), Reboot and Delete (an inline question each), the
-//   row busy until the answer, whose error or note it then shows; a
-//   machine renamed meanwhile keeps its row, and another machine
-//   registered under the name gets one of its own, which asks nothing;
-//   a key of the input method that composes a name is no key of the row;
+// * Reboot and Delete (an inline question each), the row busy until
+//   the answer, whose error or note it then shows; another machine
+//   registered under the name gets a row of its own, which asks nothing;
 // * "Add a machine": an SSH login, or a URL with the password;
 // * nothing is sent while the daemon is away, and the row says so;
 // * a guest sees the list and the examples and no button that
@@ -32,7 +29,7 @@
 // test/machinesPane.coverage.js requires that this suite runs every
 // byte of the module.
 
-/* global require, console, process, __dirname, setTimeout */
+/* global require, console, __dirname */
 
 'use strict';
 
@@ -40,10 +37,13 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const {JSDOM} = require('jsdom');
+const {fakeIntervals, plain} = require('./simplify2_harness');
+// Press a key on an element; whether the page let the key through.
+const {key: press} = require('./ui_antipattern_harness');
 
 const SOURCE =
   fs.readFileSync(
-    path.join(__dirname, '..', 'media', 'machinesPane.js'),
+    path.join(__dirname, '..', '..', 'apps', 'machines', 'machinesPane.js'),
     'utf8',
   ) + '\n//# sourceURL=machines-pane.js';
 
@@ -105,8 +105,10 @@ function makePane(manage = true) {
     pretendToBeVisual: true,
   });
   const win = dom.window;
+  // The load poll's period runs on a clock the test moves (`clock`).
+  const clock = fakeIntervals(win);
   win.eval(SOURCE);
-  const page = {win, sent: [], loads: [], prompts: [], manage};
+  const page = {win, clock, sent: [], loads: [], prompts: [], manage};
   page.el = win.document.getElementById('pane');
   // jsdom lays nothing out and shows no page: the test says whether
   // the pane has a box and whether the page is in the background, as
@@ -127,9 +129,7 @@ function makePane(manage = true) {
     el: page.el,
     // A copy of this realm: what the page makes is of the window's.
     send: msg =>
-      (msg.type === 'getMachineLoad' ? page.loads : page.sent).push(
-        JSON.parse(JSON.stringify(msg)),
-      ),
+      (msg.type === 'getMachineLoad' ? page.loads : page.sent).push(plain(msg)),
     canManage: () => page.manage,
     insertPrompt: text => page.prompts.push(text),
   });
@@ -141,7 +141,7 @@ function row(page, key) {
   return page.el.querySelector('.machines-row[data-machine="' + key + '"]');
 }
 
-/** The button `act` (more, rename, reboot, remove, yes, no) of a row. */
+/** The button `act` (more, reboot, remove, yes, no) of a row. */
 function act(page, key, name) {
   return row(page, key).querySelector('[data-act="' + name + '"]');
 }
@@ -158,30 +158,6 @@ function fold(page, key) {
 function shown(page, key, cls) {
   const part = row(page, key).querySelector('.' + cls);
   return part.closest('[hidden]') ? '' : part.textContent;
-}
-
-/** Wait until `done()` holds, for ten seconds at most. */
-async function until(done) {
-  const deadline = Date.now() + 10000;
-  while (!done()) {
-    assert.ok(Date.now() < deadline, 'waited ten seconds for ' + done);
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-}
-
-/**
- * Press `key` on `target`; whether the page let the key through.
- * `more` is what else the event says (a key of the input method).
- */
-function press(page, target, key, more) {
-  return target.dispatchEvent(
-    new page.win.KeyboardEvent('keydown', {
-      key,
-      bubbles: true,
-      cancelable: true,
-      ...more,
-    }),
-  );
 }
 
 /** The names the list shows, in order. */
@@ -256,40 +232,41 @@ function testTheListShowsEveryMachineThisOneFirst() {
   assert.ok(!key.hidden && !key.open);
   assert.strictEqual(key.querySelector('code').textContent, 'cccc-dddd');
   assert.ok(row(page, 'dead').querySelector('.machines-key').hidden);
-  // This machine is not renamed here; its buttons name it.
-  assert.ok(act(page, '', 'rename').hidden && !act(page, '', 'reboot').hidden);
-  assert.strictEqual(
-    act(page, 'box', 'rename').getAttribute('aria-label'),
-    'Rename box',
-  );
+  // Even the owner has no rename button or editable name in any row.
+  assert.strictEqual(page.el.querySelector('[data-act="rename"]'), null);
+  assert.strictEqual(page.el.querySelector('.machines-row input'), null);
+  assert.ok(!act(page, '', 'reboot').hidden);
   assert.strictEqual(
     act(page, '', 'reboot').getAttribute('aria-label'),
     'Reboot here',
   );
 
-  // A list that comes while a name is typed takes neither the row,
-  // nor the name, nor the keyboard.
+  // A new list keeps the row, its open question and the keyboard.
   const kept = row(page, 'box');
-  act(page, 'box', 'rename').click();
-  const input = kept.querySelector('.machines-rename-input');
-  input.value = 'la';
+  assert.ok(press(page.win, act(page, 'box', 'reboot'), 'Escape'));
+  act(page, 'box', 'reboot').click();
+  const cancel = act(page, 'box', 'no');
   page.pane.machines(
     listing([machine('box'), machine('dead'), machine('new')]),
   );
   assert.strictEqual(row(page, 'box'), kept);
-  assert.strictEqual(input.value, 'la');
-  assert.strictEqual(doc.activeElement, input);
+  assert.strictEqual(doc.activeElement, cancel);
   assert.deepStrictEqual(names(page), ['here', 'box', 'dead', 'new']);
   // Nor does one that lists another machine before it.
   page.pane.machines(
     listing([machine('ahead'), machine('box'), machine('new')]),
   );
   assert.deepStrictEqual(names(page), ['here', 'ahead', 'box', 'new']);
-  assert.strictEqual(doc.activeElement, input);
-  assert.strictEqual(input.value, 'la');
+  assert.strictEqual(doc.activeElement, cancel);
+  assert.ok(press(page.win, cancel, 'Enter'));
+  assert.ok(press(page.win, cancel, 'Escape', {keyCode: 229}));
+  assert.ok(!kept.querySelector('.machines-question').hidden);
+  // If the opener has been folded away, Escape returns to the fold button.
+  fold(page, 'box');
+  assert.ok(!press(page.win, cancel, 'Escape'));
+  assert.strictEqual(doc.activeElement, more);
   // A machine that is listed no more is gone, and one listed in its
   // place is there, wherever the keyboard is.
-  press(page, input, 'Escape');
   doc.activeElement.blur();
   page.pane.machines(
     listing([machine('ahead'), machine('other'), machine('new')]),
@@ -298,141 +275,6 @@ function testTheListShowsEveryMachineThisOneFirst() {
   assert.strictEqual(row(page, 'box'), null);
   page.win.close();
   console.log('  ok - the list shows every machine, this one first');
-}
-
-function testRenameIsAnEditBoxInPlaceOfTheName() {
-  const page = makePane();
-  const doc = page.win.document;
-  page.pane.machines(listing([machine('box')]));
-  const box = row(page, 'box');
-  const input = box.querySelector('.machines-rename-input');
-  const name = box.querySelector('.machines-name');
-  assert.ok(input.hidden && !name.hidden);
-  fold(page, 'box');
-  // A key in a row that asks nothing is left alone.
-  assert.ok(press(page, act(page, 'box', 'rename'), 'Escape'));
-  act(page, 'box', 'rename').click();
-  assert.ok(!input.hidden && name.hidden);
-  assert.strictEqual(input.value, 'box');
-  assert.strictEqual(doc.activeElement, input);
-  assert.strictEqual(input.getAttribute('aria-label'), 'New name for box');
-  assert.strictEqual(act(page, 'box', 'yes').textContent, 'Rename');
-  // A rename destroys nothing: its button is a form's Save, not red.
-  assert.ok(
-    act(page, 'box', 'yes').classList.contains('sidebar-inline-form-save'),
-  );
-  assert.strictEqual(shown(page, 'box', 'machines-question-text'), '');
-  assert.ok(box.querySelector('.machines-actions').hidden);
-  // Typing is the box's; Escape takes the name back.
-  assert.ok(press(page, input, 'l'));
-  input.value = 'lab';
-  assert.ok(!press(page, input, 'Escape'), 'Escape is the row\u2019s');
-  assert.ok(input.hidden && !name.hidden);
-  assert.strictEqual(doc.activeElement, act(page, 'box', 'rename'));
-  // Folded while its name is typed, the row keeps the box on its
-  // line, and gives the keyboard back to the fold button: Rename is
-  // folded away.
-  act(page, 'box', 'rename').click();
-  fold(page, 'box');
-  assert.ok(!input.hidden);
-  press(page, input, 'Escape');
-  assert.strictEqual(doc.activeElement, act(page, 'box', 'more'));
-  fold(page, 'box');
-  // The same name and no name are no rename.
-  for (const typed of [' box ', '  ']) {
-    act(page, 'box', 'rename').click();
-    input.value = typed;
-    press(page, input, 'Enter');
-    assert.ok(input.hidden);
-  }
-  // Enter on Cancel is that button's, not the box's.
-  act(page, 'box', 'rename').click();
-  assert.ok(press(page, act(page, 'box', 'no'), 'Enter'));
-  assert.deepStrictEqual(page.sent, []);
-  // While the input method composes the name, Enter chooses its
-  // candidate and Escape leaves the composition: neither is the
-  // row's (Chromium names such a key by the code 229).
-  input.value = ' lab ';
-  for (const ime of [{isComposing: true}, {keyCode: 229}]) {
-    assert.ok(press(page, input, 'Enter', ime));
-    assert.ok(press(page, input, 'Escape', ime));
-  }
-  assert.deepStrictEqual(page.sent, []);
-  assert.ok(!input.hidden, 'still renaming');
-  // Enter renames: the row is busy until the daemon answers.
-  assert.ok(!press(page, input, 'Enter'));
-  assert.deepStrictEqual(page.sent, [
-    {
-      type: 'machineAction',
-      action: 'rename',
-      name: 'box',
-      fingerprint: 'cccc-dddd',
-      address: 'https://box:8787',
-      newName: 'lab',
-      generation: 1,
-    },
-  ]);
-  assert.ok(box.classList.contains('busy'));
-  assert.strictEqual(box.getAttribute('aria-busy'), 'true');
-  assert.ok(
-    act(page, 'box', 'rename').disabled && act(page, 'box', 'reboot').disabled,
-  );
-  assert.strictEqual(shown(page, 'box', 'machines-note'), 'Renaming\u2026');
-  assert.strictEqual(doc.activeElement, box);
-  // Every page is told of the rename first: the row is the machine's
-  // under its new name, and the answer is shown there.
-  page.pane.machines(
-    listing([machine('lab')], {renamed: {name: 'box', newName: 'lab'}}),
-  );
-  assert.strictEqual(row(page, 'lab'), box);
-  assert.deepStrictEqual(names(page), ['here', 'lab']);
-  assert.ok(box.classList.contains('busy'));
-  page.pane.machines(
-    listing([machine('lab')], {
-      action: 'rename',
-      name: 'box',
-      generation: 1,
-      info: 'box is now called lab.',
-    }),
-  );
-  assert.ok(!box.classList.contains('busy'));
-  assert.strictEqual(box.getAttribute('aria-busy'), 'false');
-  assert.strictEqual(
-    shown(page, 'lab', 'machines-note'),
-    'box is now called lab.',
-  );
-  assert.strictEqual(shown(page, 'lab', 'machines-error'), '');
-  assert.ok(!act(page, 'lab', 'rename').disabled);
-  // A name the daemon refuses is said in the row, which keeps its name.
-  act(page, 'lab', 'rename').click();
-  assert.strictEqual(
-    shown(page, 'lab', 'machines-note'),
-    '',
-    'a new edit starts clean',
-  );
-  input.value = 'not a name';
-  act(page, 'lab', 'yes').click();
-  page.pane.machines(
-    listing([machine('lab')], {
-      action: 'rename',
-      name: 'lab',
-      generation: 2,
-      error: "Invalid machine name 'not a name'",
-    }),
-  );
-  assert.strictEqual(
-    shown(page, 'lab', 'machines-error'),
-    "Invalid machine name 'not a name'",
-  );
-  assert.strictEqual(shown(page, 'lab', 'machines-note'), '');
-  assert.deepStrictEqual(names(page), ['here', 'lab']);
-  // A rename of a machine this pane does not list moves nothing.
-  page.pane.machines(
-    listing([machine('lab')], {renamed: {name: 'elsewhere', newName: 'there'}}),
-  );
-  assert.strictEqual(row(page, 'lab'), box);
-  page.win.close();
-  console.log('  ok - Rename is an edit box in place of the name');
 }
 
 function testRebootAndDeleteAskInTheRow() {
@@ -497,7 +339,7 @@ function testRebootAndDeleteAskInTheRow() {
   // There is no third: the command is forgotten with its last answer,
   // and what is said of it then is said under the list.
   const notice = page.el.querySelector('.machines-notice');
-  act(page, 'box', 'rename').click();
+  act(page, 'box', 'reboot').click();
   act(page, 'box', 'no').click();
   page.pane.machines(listing([machine('box')], failed));
   assert.strictEqual(shown(page, 'box', 'machines-error'), '');
@@ -612,7 +454,7 @@ function testRebootAndDeleteAskInTheRow() {
   );
   assert.strictEqual(act(page, 'box', 'yes').textContent, 'Delete');
   assert.ok(!act(page, 'box', 'remove').hidden);
-  assert.ok(!press(page, act(page, 'box', 'no'), 'Escape'));
+  assert.ok(!press(page.win, act(page, 'box', 'no'), 'Escape'));
   assert.strictEqual(doc.activeElement, act(page, 'box', 'remove'));
   act(page, 'box', 'remove').click();
   act(page, 'box', 'yes').click();
@@ -746,14 +588,14 @@ function testAnotherMachineUnderTheNameGetsARowOfItsOwn() {
   // another machine.
   page.pane.machines(listing([machine('box', {fingerprint: ''})]));
   fold(page, 'box');
-  act(page, 'box', 'rename').click();
-  const renaming = row(page, 'box');
+  act(page, 'box', 'remove').click();
+  const removing = row(page, 'box');
   page.pane.machines(listing([machine('box', {fingerprint: 'eeee-ffff'})]));
-  assert.strictEqual(row(page, 'box'), renaming);
-  assert.ok(!renaming.querySelector('.machines-rename-input').hidden);
+  assert.strictEqual(row(page, 'box'), removing);
+  assert.ok(!removing.querySelector('.machines-question').hidden);
   page.pane.machines(listing([machine('box', {...other, fingerprint: ''})]));
-  assert.notStrictEqual(row(page, 'box'), renaming);
-  assert.ok(row(page, 'box').querySelector('.machines-rename-input').hidden);
+  assert.notStrictEqual(row(page, 'box'), removing);
+  assert.ok(row(page, 'box').querySelector('.machines-question').hidden);
   page.win.close();
   console.log('  ok - another machine under the name gets a row of its own');
 }
@@ -818,7 +660,7 @@ function testAddAMachine() {
   assert.ok(field('login').closest('label').hidden);
   assert.ok(!field('url').closest('label').hidden);
   assert.ok(!field('password').closest('label').hidden);
-  assert.ok(press(page, field('url'), 'h'));
+  assert.ok(press(page.win, field('url'), 'h'));
   submit.click();
   assert.strictEqual(
     error.textContent,
@@ -859,9 +701,9 @@ function testAddAMachine() {
   open.click();
   submit.click();
   // Escape leaves a composition of the input method, not the form.
-  assert.ok(press(page, field('login'), 'Escape', {isComposing: true}));
+  assert.ok(press(page.win, field('login'), 'Escape', {isComposing: true}));
   assert.ok(!form.hidden);
-  assert.ok(!press(page, field('login'), 'Escape'));
+  assert.ok(!press(page.win, field('login'), 'Escape'));
   assert.ok(form.hidden && error.hidden);
   // What the daemon said of an add goes with the next thing asked
   // for: it is of the registry before it.
@@ -890,9 +732,8 @@ function testNothingIsSentWhileTheDaemonIsAway() {
   const page = makePane();
   page.pane.machines(listing([machine('box')]));
   fold(page, 'box');
-  // The daemon goes away under a rename: the row stops waiting and says so.
-  act(page, 'box', 'rename').click();
-  row(page, 'box').querySelector('.machines-rename-input').value = 'lab';
+  // The daemon goes away during removal: the row stops waiting and says so.
+  act(page, 'box', 'remove').click();
   act(page, 'box', 'yes').click();
   assert.strictEqual(page.sent.length, 1);
   page.pane.disconnected();
@@ -945,7 +786,7 @@ function testAGuestSeesTheListAndTheExamples() {
   assert.ok(row(page, 'box').querySelector('.machines-actions').hidden);
   assert.ok(act(page, 'box', 'remove').hidden);
   assert.ok(add.hidden);
-  assert.strictEqual(page.el.querySelectorAll('.machines-example').length, 5);
+  assert.strictEqual(page.el.querySelectorAll('.machines-example').length, 4);
   // Unfolded, its row shows what is known of the machine, but not
   // its load, which the daemon tells the owner alone: none is asked.
   fold(page, 'box');
@@ -964,17 +805,16 @@ function testAGuestSeesTheListAndTheExamples() {
   assert.ok(!add.hidden);
   // A row that was asking when the page stopped being the owner's
   // asks no more: nothing is left to confirm.
-  act(page, 'box', 'rename').click();
+  act(page, 'box', 'reboot').click();
   page.manage = false;
   page.pane.machines(listing([machine('box')]));
   assert.ok(row(page, 'box').querySelector('.machines-question').hidden);
-  assert.ok(row(page, 'box').querySelector('.machines-rename-input').hidden);
   assert.deepStrictEqual(page.sent, []);
   page.win.close();
   console.log('  ok - a guest sees the list and the examples');
 }
 
-async function testAnUnfoldedRowShowsTheLoadOfItsMachine() {
+function testAnUnfoldedRowShowsTheLoadOfItsMachine() {
   const page = makePane();
   const load = key => row(page, key).querySelector('.machines-load');
   const points = (key, series) =>
@@ -998,10 +838,11 @@ async function testAnUnfoldedRowShowsTheLoadOfItsMachine() {
   assert.ok(!load('').hidden);
   assert.strictEqual(shown(page, '', 'machines-load-note'), 'Measuring\u2026');
   assert.strictEqual(shown(page, '', 'machines-load-legend'), '');
-  // and asks again every three seconds.
-  const asked = Date.now();
-  await until(() => page.loads.length === 2);
-  assert.ok(Date.now() - asked >= 2500, 'no sooner than its period');
+  // and asks again every three seconds, no sooner.
+  page.clock.tick(2999);
+  assert.strictEqual(page.loads.length, 1);
+  page.clock.tick(1);
+  assert.strictEqual(page.loads.length, 2);
   // A registered machine is asked for by its name, with every other
   // unfolded one; a machine that is not reached shows no load and is
   // asked for none.
@@ -1065,6 +906,24 @@ async function testAnUnfoldedRowShowsTheLoadOfItsMachine() {
   assert.strictEqual(shown(page, 'box', 'machines-load-legend'), '');
   page.pane.load({...refused, machine: 'gone'});
   assert.strictEqual(shown(page, '', 'machines-load-note'), '');
+  // An answer stamped with another machine's fingerprint (the one the
+  // name had when it was asked, replaced since) is not this row's.
+  page.pane.load({
+    ...refused,
+    machine: 'box',
+    error: 'The old box.',
+    fingerprint: 'eeee-ffff',
+    address: 'https://box:8787',
+  });
+  assert.strictEqual(shown(page, 'box', 'machines-load-note'), 'It is busy.');
+  page.pane.load({
+    ...refused,
+    machine: 'box',
+    error: 'This box.',
+    fingerprint: 'cccc-dddd',
+    address: 'https://box:8787',
+  });
+  assert.strictEqual(shown(page, 'box', 'machines-load-note'), 'This box.');
 
   // Nothing is asked while the daemon is away, while the page is in
   // the background, while the pane has no box or while it is out of
@@ -1092,8 +951,7 @@ async function testAnUnfoldedRowShowsTheLoadOfItsMachine() {
     {type: 'getMachineLoad', machine: 'box'},
     {type: 'getMachineLoad', machine: 'dead'},
   ]);
-  // A machine that is renamed keeps its row unfolded and its load,
-  // and is asked for by its new name.
+  // The next list keeps an unfolded row's load.
   page.pane.load({
     type: 'machineLoad',
     machine: 'box',
@@ -1101,12 +959,8 @@ async function testAnUnfoldedRowShowsTheLoadOfItsMachine() {
     error: '',
     samples: [[1400, 4, 5, 6]],
   });
-  page.pane.machines(
-    listing([machine('lab'), machine('dead')], {
-      renamed: {name: 'box', newName: 'lab'},
-    }),
-  );
-  assert.deepStrictEqual(legend('lab'), [
+  page.pane.machines(listing([machine('box'), machine('dead')]));
+  assert.deepStrictEqual(legend('box'), [
     'CPU 4%',
     'Memory 5%',
     'I/O 6%',
@@ -1115,14 +969,15 @@ async function testAnUnfoldedRowShowsTheLoadOfItsMachine() {
   fold(page, 'dead');
   assert.deepStrictEqual(page.loads.slice(-2), [
     {type: 'getMachineLoad'},
-    {type: 'getMachineLoad', machine: 'lab'},
+    {type: 'getMachineLoad', machine: 'box'},
   ]);
   // The last row folded, the asking ends: no timer is left that would
   // look, three seconds on, whether to ask.
   fold(page, '');
-  fold(page, 'lab');
+  fold(page, 'box');
+  assert.deepStrictEqual(page.clock.intervals, []);
   const looks = page.looks;
-  await new Promise(resolve => setTimeout(resolve, 3500));
+  page.clock.tick(3000);
   assert.strictEqual(page.looks, looks);
   page.win.close();
   console.log('  ok - an unfolded row shows the load of its machine');
@@ -1142,17 +997,16 @@ function testTheExamplesGoIntoTheChatBox() {
     [
       '/machine add user@host',
       '/machine add <name> <https://url> <password>',
-      '/machine rename <name> <new name>',
       '/machine remove <name>',
       '/machine list',
     ],
   );
-  const use = examples[4].querySelector('button');
+  const use = examples[3].querySelector('button');
   assert.strictEqual(
     use.getAttribute('aria-label'),
     'Put /machine list into the chat box',
   );
-  examples[4].querySelector('code').click();
+  examples[3].querySelector('code').click();
   assert.deepStrictEqual(page.prompts, []);
   use.click();
   examples[0].querySelector('button').click();
@@ -1163,20 +1017,16 @@ function testTheExamplesGoIntoTheChatBox() {
   console.log('  ok - an example goes into the chat box');
 }
 
-async function main() {
+function main() {
   testTheListShowsEveryMachineThisOneFirst();
-  testRenameIsAnEditBoxInPlaceOfTheName();
   testRebootAndDeleteAskInTheRow();
   testAnotherMachineUnderTheNameGetsARowOfItsOwn();
   testAddAMachine();
   testNothingIsSentWhileTheDaemonIsAway();
   testAGuestSeesTheListAndTheExamples();
-  await testAnUnfoldedRowShowsTheLoadOfItsMachine();
+  testAnUnfoldedRowShowsTheLoadOfItsMachine();
   testTheExamplesGoIntoTheChatBox();
   console.log('machinesPane: all tests passed');
 }
 
-main().catch(err => {
-  console.error('FAIL:', err && err.stack ? err.stack : err);
-  process.exit(1);
-});
+main();

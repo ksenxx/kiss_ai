@@ -2,6 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (module fixtures imported from other test modules are
+#   used by param name)
 """E2E: the Create pull request line of the composer's "..." menu, pressed in a real browser.
 
 Headless Chromium loads the page from the production
@@ -25,24 +27,16 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Browser, Locator, Page, expect, sync_playwright
+from playwright.sync_api import Browser, Locator, Page, expect
 
 from kiss.agents.sorcar.git_worktree import repo_lock
 from kiss.tests.server.test_create_pr_action import GH_LOGIN_ENV
 from kiss.tests.server.test_explorer_scm_commands import ExplorerHarness, _git
+from kiss.tests.webapp.test_history_filter_menu import browser  # noqa: F401  (fixture)
 from kiss.tests.webapp.test_remote_terminal_tab import _open_page
 
 _OUTCOME_TOAST = '.kiss-notification[data-notification-id^="create-pr:"]'
 _BUSY = re.compile(r"\bis-busy\b")
-
-
-@pytest.fixture(scope="module")
-def browser() -> Iterator[Browser]:
-    """One shared headless Chromium for every test in this module."""
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
-        yield b
-        b.close()
 
 
 @pytest.fixture

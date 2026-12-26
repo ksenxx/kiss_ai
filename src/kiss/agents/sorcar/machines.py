@@ -98,7 +98,7 @@ import urllib.request
 from collections.abc import Buffer, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -121,7 +121,7 @@ from kiss.agents.sorcar.local_endpoint import (
     send,
 )
 from kiss.core import machine_keys, pqc, tls_certs
-from kiss.core.config import machine_home, read_remote_urls, remote_url_file
+from kiss.core.config import machine_home, machine_path, read_remote_urls, remote_url_file
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import LockTimeoutError, locked, locked_call
 from kiss.core.processes import kill_process_tree, popen_process_group
@@ -228,6 +228,9 @@ URL_MAX_CHARS = 2048
 
 MAX_CARDS = 1000
 """The most machines one enrolment request or one introduction may name."""
+
+RENAME_REFUSED = "Registered machines cannot be renamed."
+"""The reply to an older client, or to an add of a registered key under a new name."""
 
 MAX_MACHINES = 1000
 """The most machines the registry holds: no add, enrolment or introduction makes it larger."""
@@ -364,8 +367,14 @@ class HistoryPage:
 
 
 def machines_file() -> Path:
-    """Return the registry path, ``$KISS_HOME/machines.json``."""
-    return machine_home() / MACHINES_FILE
+    """Return the registry path, ``$KISS_HOME/machines.json``.
+
+    The same ``Path`` every time for the same home
+    (:func:`~kiss.core.config.machine_path`): every frame of a link and
+    every forwarded command ``stat`` the registry, and joining the path
+    anew cost twice the ``stat``.
+    """
+    return machine_path(MACHINES_FILE)
 
 
 def local_machine_name() -> str:
@@ -496,10 +505,10 @@ def queued_introductions() -> dict[str, list[dict[str, Any]]]:
 
     The write that registers a machine queues its card for every
     other machine, and theirs for it (:func:`_replace`); a card
-    leaves the queue once its machine took it.  A machine that could
-    not be reached when another one was added (:func:`add_and_introduce`),
-    or that has no address to be dialled at, is told about it after
-    the next successful handshake with it
+    leaves the queue once its machine took it (:func:`_took`).  A
+    machine that could not be reached when another one was added
+    (:func:`add_and_introduce`), or that has no address to be dialled
+    at, is told about it after the next successful handshake with it
     (:meth:`MachineLink.request`).  By its key, which is what a
     machine is: its name and its address may change before it is
     told.  Only the machines with something to be told are listed.
@@ -515,6 +524,17 @@ def _introductions(registry: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
         for key, cards in (queued.items() if isinstance(queued, dict) else ())
         if isinstance(cards, list) and cards
     }
+
+
+def _without(
+    queued: dict[str, list[dict[str, Any]]], gone: dict[str, list[dict[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Return the cards of *queued* that are not in *gone*, both by the key of their machine."""
+    left = {
+        key: [card for card in cards if card not in gone.get(key, [])]
+        for key, cards in queued.items()
+    }
+    return {key: cards for key, cards in left.items() if cards}
 
 
 def machine_host(machine: Machine) -> str:
@@ -634,6 +654,7 @@ def _entry(machine: Machine) -> dict[str, str]:
 
 def save_machines(
     machines: list[Machine], introductions: dict[str, list[dict[str, Any]]] | None = None,
+    *, enrolment: tuple[MachineLink, Machine] | None = None,
 ) -> None:
     """Write the registry atomically (created 0600); drop the links of machines no longer in it.
 
@@ -643,6 +664,9 @@ def save_machines(
             (:func:`queued_introductions`); those the file holds by
             default.  Either way only a machine of *machines* keeps its
             cards: what was queued for a removed one goes with it.
+        enrolment: The link enrolling an older entry and its new machine.
+            The link takes the key only after the write succeeds, but
+            before :func:`close_links` retires links to the old entry.
 
     Raises:
         MachineError: Nothing was written: the file that the write
@@ -669,6 +693,9 @@ def save_machines(
         atomic_write_text(hosts_path, json.dumps(records, indent=2))
         _remember_hosts(records)
         atomic_write_text(path, json.dumps(registry, indent=2), mode=0o600)
+    if enrolment is not None:
+        link, enrolled = enrolment
+        link.machine = enrolled
     close_links(keep=machines)
 
 
@@ -1129,11 +1156,12 @@ def _put(
     machine: Machine,
     pem: str | None,
     introductions: dict[str, list[dict[str, Any]]],
+    enrolling: MachineLink | None = None,
 ) -> None:
     """Write the registry *machines* and the pin of its *machine*; the registry lock is held.
 
-    The pin is published first; a Stop or a registry-write error
-    before the entry follows puts the previous pin back (or removes
+    The pin is published first; a Stop or an error that leaves the
+    registry file as it was puts the previous pin back (or removes
     the new one), so the entry the registry still holds keeps the
     certificate it was registered with.
 
@@ -1145,6 +1173,7 @@ def _put(
             the pin as it is.
         introductions: The cards each machine has yet to be told,
             written with the registry (:func:`save_machines`).
+        enrolling: The link to give *machine* once registered, if any.
     """
     cert = machine.cert_file()
     try:
@@ -1153,20 +1182,20 @@ def _put(
         previous: str | None = cert.read_text(encoding="utf-8", errors="surrogateescape")
     except FileNotFoundError:
         previous = None
+    registry = _pin_bytes(machines_file())
     try:
         if pem:
             cert.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(cert, pem)
         elif pem is not None:
             cert.unlink(missing_ok=True)
-        save_machines(machines, introductions)
-    except BaseException as exc:
-        # Unless the entry was published (the registry write went
-        # through; what failed came after it), the registry still names
-        # the daemon the previous pin verified.  A refused save wrote
-        # nothing (``MachineError``), whatever the registry lists: a
-        # renewal leaves the entry of its machine as it was.
-        if isinstance(exc, MachineError) or machine not in load_machines():
+        enrolment = (enrolling, machine) if enrolling is not None else None
+        save_machines(machines, introductions, enrolment=enrolment)
+    except BaseException:
+        # Unless the registry was written (what failed came after it),
+        # it still names the daemon the previous pin verified.  Only
+        # its bytes tell: a renewal's entry is listed before and after.
+        if _pin_bytes(machines_file()) == registry:
             if previous is None:
                 cert.unlink(missing_ok=True)
             else:
@@ -1178,10 +1207,9 @@ def _register(
     machine: Machine, pem: str | None, told: set[str],
     in_place_of: Machine | None = None, pinned: bytes | None = None,
 ) -> list[Machine]:
-    """Register *machine* in place of every entry of its name or of its key.
+    """Register *machine* in place of any entry of its name.
 
-    A machine has one entry: the one of an older registration under
-    another name goes, with its pin.  *pem* is :func:`_put`'s and
+    An add cannot rename a registered key.  *pem* is :func:`_put`'s and
     *told* is :func:`_replace`'s.  With *in_place_of*, the entry
     that is registered again, and *pinned*, what the caller found
     its pin to hold (:func:`_pin_bytes`), only while the registry
@@ -1196,8 +1224,9 @@ def _register(
     Raises:
         MachineError: The registry is busy, cannot be read
             (:func:`_registry`), is full with a machine more
-            (:data:`MAX_MACHINES`), or no longer holds *in_place_of*
-            with the pin *pinned*.
+            (:data:`MAX_MACHINES`), the add would rename a registered
+            machine, or the registry no longer holds *in_place_of* with
+            the pin *pinned*.
         OSError: The pin of *in_place_of* cannot be read (nothing is
             written then), or a file of the registry cannot be
             written (:func:`_put`).
@@ -1211,7 +1240,7 @@ def _register(
                 f"the registration of {in_place_of.name} was changed or removed meanwhile, "
                 "and is left as it is"
             )
-        return _replace(current, queued, machine, pem, told)
+        return _replace(current, queued, machine, pem, told, in_place_of=in_place_of)
 
 
 def _replace(
@@ -1220,8 +1249,16 @@ def _replace(
     machine: Machine,
     pem: str | None,
     told: set[str],
+    *,
+    enrolling: MachineLink | None = None,
+    in_place_of: Machine | None = None,
 ) -> list[Machine]:
     """Write the registry *current* with *machine* in place of its entries (:func:`_register`).
+
+    An add cannot change a registered key's name.  A link *enrolling*
+    an older entry keeps that entry's name, as does ``/kssync`` when
+    it registers *in_place_of* again over its own login.  Another
+    entry of the key they learn is a duplicate and goes with its pin.
 
     The registry lock is held, and *current* and *queued* are what
     the registry holds (:func:`_registry`).  The same write queues the
@@ -1238,6 +1275,13 @@ def _replace(
     (:func:`register_cards`).
     """
     same = [m for m in current if m.name != machine.name and m.key == machine.key]
+    if same and enrolling is None and (
+        in_place_of is None or in_place_of.name != machine.name
+        or in_place_of.address() != machine.address()
+    ):
+        raise MachineError(
+            f"This machine is already registered as {same[0].name!r}. {RENAME_REFUSED}"
+        )
     kept = [m for m in current if m.name != machine.name and m.key != machine.key]
     registry = [*kept, machine]
     _checked_room(current, len(registry) - len(current))
@@ -1250,9 +1294,12 @@ def _replace(
         named = {new["key"] for new in cards}
         waiting = [old for old in queued.get(key, []) if old.get("key") not in named]
         queued[key] = [*waiting, *cards]
-    _put(registry, machine, pem, queued)
+    _put(registry, machine, pem, queued, enrolling)
     for gone in same:
-        gone.cert_file().unlink(missing_ok=True)
+        # The registry names *machine* now: a pin that cannot go is left
+        # behind, so an error of this call means the registry was not written.
+        with suppress(OSError):
+            gone.cert_file().unlink(missing_ok=True)
     return registry
 
 
@@ -1337,6 +1384,36 @@ def _end_back_off(links: Iterable[MachineLink]) -> None:
     """
     for health in {id(link._health): link._health for link in links}.values():
         health.reset()
+
+
+def dial_anew(key: str) -> None:
+    """End the back-off of the cached links to the registered machine with the key *key*.
+
+    For the daemon that has just admitted a link of that machine
+    (:meth:`ServerApi._admit_machine
+    <kiss.server.sorcar.ServerApi._admit_machine>`): a machine that
+    dials this one is up and has this machine registered, whatever a
+    link to it failed or was refused with before.  A machine that is
+    added dials the one that adds it as soon as it is enrolled, which
+    may be before that one has registered it; refused, it would not
+    dial again for :data:`DOWN_BACKOFF` seconds, although the next
+    thing it hears is that machine's link.  The card of itself that
+    the adding machine tells it then ends the back-off as well
+    (:func:`register_cards`) where the card is taken
+    (:func:`_send_cards`).
+
+    Args:
+        key: The machine's public key, as its registry entry holds it.
+    """
+    _end_back_off(locked_call(_links_lock, _links_to, key))
+
+
+def _links_to(key: str) -> list[MachineLink]:
+    """Return the cached links to the machine registered with *key* (under the lock).
+
+    Those of every lane.
+    """
+    return [link for cached, link in _links.items() if cached[2] == key]
 
 
 def forget_key(key: str) -> str:
@@ -1640,8 +1717,9 @@ class Added:
         machine: The machine as registered.
         introduced: The other machines of the registry that were told
             about it, by name.
-        queued: Those that could not be reached or have no address:
-            they are told after the next handshake with them.
+        queued: Those that did not take its card (they could not be
+            reached, have no address, or answered with an error): they
+            are told after the next handshake with them.
         users: The addresses the machine now lets sign in because this
             machine's users were sent to it.
         refused: ``"address: reason"`` for each user it did not add.
@@ -1686,9 +1764,10 @@ def add_and_introduce(
     there (:func:`_answering_tunnel`), else at the URL it was added
     by.  The password is not kept.
 
-    The machine is registered then (in place of an entry of the same
-    name, or of the same key under another name), and the write that
-    registers it queues what it and every other machine the registry
+    An add of a key already registered under another name is refused
+    (except for a duplicate on re-registration, below).  Otherwise
+    the machine takes the place of any entry of the same name.  The
+    write queues what it and every other machine the registry
     holds at that moment have yet to be told of each other
     (:func:`_replace`): a machine that was registered here while the
     enrolment ran, by another add, was not in the request.  The
@@ -1697,7 +1776,11 @@ def add_and_introduce(
     same time): the ones that took the card can dial the new machine
     and are admitted by it; one that could not be reached or has no
     address is told after the next handshake with it
-    (:func:`queued_introductions`).
+    (:func:`queued_introductions`).  An introduction is this
+    daemon's own business with the other machine, not a user's
+    (:func:`_send_cards`): every machine that has this one
+    registered takes it, whoever owns it, so the new machine and
+    each of the others reach each other both ways.
 
     A wrong address or password changes nothing here, and neither
     does an add that the registry has no room for
@@ -1722,8 +1805,10 @@ def add_and_introduce(
     still holds that entry with the pin that this add found beside
     it when it started (:func:`_register`): whoever removed the
     machine or registered it anew meanwhile, were it with the same
-    entry and a new pin, is not undone.  The other machine has
-    registered this one by then all the same.
+    entry and a new pin, is not undone.  When the name and login
+    are unchanged, a duplicate entry of the key the daemon answers
+    with is removed.  The other machine has registered this one by
+    then all the same.
 
     Args:
         name: The name the machine is registered under; empty: its host.
@@ -1734,9 +1819,9 @@ def add_and_introduce(
             supplies them: who they are is known to the server layer
             (:func:`kiss.server.users.machine_users`), not to this
             module.  None are sent when none are given.
-        owner: Which of *users* is this machine's owner
-            (:func:`kiss.server.users.owner`); empty when it has none
-            or sends no users.
+        owner: This machine's owner
+            (:func:`kiss.server.users.owner`): which of *users* that
+            is; empty when it has none.
         providers: Who vouches for each of *users* here, by address
             (:func:`kiss.server.users.machine_user_providers`): the
             other machine lets that provider's account sign in.
@@ -1746,8 +1831,9 @@ def add_and_introduce(
             of that entry and its pin as they are.
 
     Raises:
-        MachineError: On a bad name or address, a registry that is
-            full or cannot be read, an unreachable daemon, a failed
+        MachineError: On a bad name (one that means this machine
+            too) or address, a registry that is full or cannot be
+            read, an unreachable daemon, a failed
             enrolment or a rejected password, or, with *in_place_of*,
             a daemon that answered the enrolment and cannot be dialled
             or a registration that the registry no longer holds: the
@@ -1766,6 +1852,11 @@ def add_and_introduce(
             cannot be written from then on only keeps cards queued
             that were told.
     """
+    # A name given that means this machine would run its tasks here
+    # (:func:`is_local_machine`).  The default of a second daemon on this
+    # host (``127.0.0.1``), and the name of the entry registered again, stay.
+    if name and is_local_machine(name) and (in_place_of is None or name != in_place_of.name):
+        raise MachineError(f"'{name}' is a name of this machine")
     name = name or default_name(address)
     if not _NAME_RE.fullmatch(name):
         raise MachineError(
@@ -1918,7 +2009,8 @@ def _meet(
 
     Every other machine of *registered* that has a key is told the
     card of *machine*, all at once (:func:`_present`); one that
-    cannot be reached or has no address keeps it queued.  The card
+    cannot be reached, does not take it or has no address keeps it
+    queued.  The card
     is the one that was queued, with the certificate *pem*: the pin
     of the machine's name is another machine's once another add
     takes the name (:func:`_staged_pin`).  *machine*,
@@ -1944,7 +2036,7 @@ def _meet(
 
     Returns:
         The names of the other machines that took the card of
-        *machine*, and the names of those it stays queued for.
+        *machine*, and of those it stays queued for.
     """
     others = [m for m in registered if m.key and m.key != machine.key]
     told = _present(_card(machine, pem), others)
@@ -1968,7 +2060,7 @@ def added_summary(added: Added) -> str:
         parts.append(f"Introduced to {', '.join(added.introduced)}.")
     if added.queued:
         parts.append(
-            f"Could not reach {', '.join(added.queued)}: "
+            f"Not yet introduced to {', '.join(added.queued)}: "
             "they are told the next time they answer."
         )
     count = len(added.users)
@@ -1982,31 +2074,41 @@ def added_summary(added: Added) -> str:
     return " ".join(parts)
 
 
-def _present(card: dict[str, str], others: list[Machine]) -> set[str]:
+def _present(
+    card: dict[str, str], others: list[Machine], origin: MachineLink | None = None,
+) -> set[str]:
     """Tell each of *others* that has an address the *card* of a machine, all at once.
 
     The card leaves the queue of every machine that took it
-    (:func:`_took`).  A registry that is busy just then keeps it
-    queued: that machine is told it once more after the next
-    handshake with it, which changes nothing there.
+    (:func:`_took`).  A registry that is busy just then keeps it in
+    its file: a machine that took it is told it once more after the
+    next handshake with it, which changes nothing there.
+
+    Args:
+        card: The card to tell.
+        others: The machines to tell it.
+        origin: The link whose handshake led here (:func:`_tell`).
 
     Returns:
         The names of the machines that took the card.
     """
-    told = _tell_all([card], [m for m in others if m.url])
+    told = _tell_all([card], [m for m in others if m.url], origin)
     try:
         _took({m.key: [card] for m in others if m.name in told})
     except (MachineError, OSError) as exc:
-        logger.info("The card of %s stays queued where it was taken: %s", card["name"], exc)
+        logger.info(
+            "The registry keeps the card of %s where it was taken: %s", card["name"], exc,
+        )
     return told
 
 
 def _took(cards: dict[str, list[dict[str, Any]]]) -> None:
-    """Take off the queue the *cards* that were told: by the key of the machine that took them.
+    """Take off the queue the *cards* that were taken, by the key of their machine.
 
-    The registry lock is waited for :data:`REGISTRY_LOCK_SLICE`
-    seconds and no longer: the cards are delivered, and one that
-    stays queued is only told once more.
+    The registry lock is waited for
+    :data:`REGISTRY_LOCK_SLICE` seconds and no longer: the cards are
+    delivered, and one that was taken and stays queued is only told
+    once more.
 
     Raises:
         MachineError: The registry is busy or cannot be read.
@@ -2016,15 +2118,14 @@ def _took(cards: dict[str, list[dict[str, Any]]]) -> None:
         return
     with registry_lock(REGISTRY_LOCK_SLICE):
         machines, queued = _registry()
-        left = {
-            key: [card for card in waiting if card not in cards.get(key, [])]
-            for key, waiting in queued.items()
-        }
+        left = _without(queued, cards)
         if left != queued:
             save_machines(machines, left)
 
 
-def _tell_all(cards: list[dict[str, Any]], machines: list[Machine]) -> set[str]:
+def _tell_all(
+    cards: list[dict[str, Any]], machines: list[Machine], origin: MachineLink | None = None,
+) -> set[str]:
     """Tell each of *machines* the *cards* (:func:`_tell`), all at once.
 
     Returns:
@@ -2033,11 +2134,16 @@ def _tell_all(cards: list[dict[str, Any]], machines: list[Machine]) -> set[str]:
     if not machines:
         return set()
     with ThreadPoolExecutor(max_workers=min(8, len(machines))) as pool:
-        took = list(pool.map(partial(_tell, cards), machines))
-    return {machine.name for machine, ok in zip(machines, took) if ok}
+        answers = list(pool.map(partial(_tell, cards, origin=origin), machines))
+    return {machine.name for machine, took in zip(machines, answers) if took}
 
 
-def _tell(cards: list[dict[str, Any]], machine: Machine, pin: Path | None = None) -> bool:
+def _tell(
+    cards: list[dict[str, Any]],
+    machine: Machine,
+    pin: Path | None = None,
+    origin: MachineLink | None = None,
+) -> bool:
     """Introduce the machines of *cards* to *machine* over a link of this call's own.
 
     Args:
@@ -2045,10 +2151,17 @@ def _tell(cards: list[dict[str, Any]], machine: Machine, pin: Path | None = None
         machine: The machine to tell them.
         pin: The pin the link verifies the machine with, instead of
             the one registered for it (:class:`MachineLink`).
+        origin: The link whose handshake led to this call
+            (:func:`_tell_queued`).  Once it is retired the machine is
+            not dialled: the retirement is looked at here, as the dial
+            starts, and not only where the calls that lead here begin.
 
     Returns:
-        Whether the machine answered that it took them.
+        Whether the machine took them; ``False`` when it could not be
+        told or did not take them (:func:`_send_cards`).
     """
+    if origin is not None and origin._retired:
+        return False
     link = MachineLink(machine, pin)
     try:
         _send_cards(link, cards)
@@ -2063,27 +2176,37 @@ def _tell(cards: list[dict[str, Any]], machine: Machine, pin: Path | None = None
 def _send_cards(link: MachineLink, cards: list[dict[str, Any]]) -> None:
     """Introduce the machines of *cards* to the machine of *link* (``machineIntroduce``).
 
+    The command is this daemon's own business with that machine, as
+    a removal is (``machineForget``), and names no user: the machine
+    takes the cards from any machine that it has registered, whoever
+    owns either machine, so that the machines one adds and the ones
+    it had reach each other both ways.  No page can send it: a
+    daemon takes it from the link of a registered machine alone.
+
     Raises:
-        MachineError: The machine did not answer, or answered that it
-            did not take the cards.
+        MachineError: The machine did not answer, or did not take the
+            cards (a card that is none, a registry that is full or
+            busy, a daemon of an older version that takes cards from
+            its own owner alone): they stay queued for it.
     """
-    reply = link.request({"type": "machineIntroduce", "cards": cards}, "machineIntroduced")
+    reply = link.request(
+        {"type": "machineIntroduce", "cards": cards}, "machineIntroduced", errors=True,
+    )
     if reply.get("error"):
-        raise MachineError(
-            f"{link.machine.name} did not take the cards: {str(reply['error'])[:200]}"
-        )
+        said = str(reply["error"])[:200]
+        raise MachineError(f"{link.machine.name} did not take the cards: {said}")
 
 
 def _tell_queued(link: MachineLink) -> None:
     """Tell the machine of *link* the cards queued for it; forget the ones it took.
 
-    Called after a request on a socket the link just opened
-    (:meth:`MachineLink.request`): the machine answers now.  The
-    cards go out :data:`MAX_CARDS` at a time, the most that a machine
-    takes in one message, and each lot it took leaves the queue
-    (:func:`_took`).  Whatever fails here leaves the other cards
-    queued for the next handshake and is no failure of the request
-    that led here.
+    Called after the first request on a socket the link just opened
+    (:meth:`MachineLink.request`), whoever it was for: the machine
+    answers now.  The cards go out :data:`MAX_CARDS` at a time, the
+    most that a machine takes in one message, and each lot it took
+    leaves the queue (:func:`_took`).  Whatever fails here leaves
+    the other cards queued for the next handshake and is no failure
+    of the request that led here.
 
     The machines of the cards it took are then told its card once
     more (:func:`_present`), as a new machine is at the end of its
@@ -2100,6 +2223,12 @@ def _tell_queued(link: MachineLink) -> None:
     (:func:`_staged_pin`), leaves all of that to the add, which does
     it once it knows that its registration holds, with the card it
     registered (:func:`add_and_introduce`).
+
+    A link that was retired meanwhile (:meth:`MachineLink.call_off`:
+    a Stop gave its dial up, or the registry changed its entry) tells
+    the machine no more cards and dials none of the other machines:
+    such a dial would start after the Stop, or with a card that is
+    out of date.
     """
     if link._cert_file == link.machine.cert_file():
         _deliver_queued(link, card_of(link.machine))
@@ -2118,99 +2247,17 @@ def _deliver_queued(link: MachineLink, card: dict[str, str]) -> None:
         logger.info("%s was not told about the machines queued for it: %s", machine.name, exc)
     if told:
         others = [m for m in load_machines() if m.key in told]
-        took = _present(card, others)
+        took = _present(card, others, link)
         if took:
-            _tell([card_of(m) for m in others if m.name in took], machine, link._cert_file)
+            _tell([card_of(m) for m in others if m.name in took], machine, link._cert_file, link)
 
 
 def _pin_bytes(pin: Path) -> bytes | None:
-    """Return what the pin file *pin* holds; ``None`` when there is no file."""
+    """Return what the file *pin* (a pin, or the registry) holds; ``None`` when there is none."""
     try:
         return pin.read_bytes()
     except FileNotFoundError:
         return None
-
-
-def _set_pin(pin: Path, pem: bytes | None) -> None:
-    """Make the pin file *pin* hold *pem*; ``None`` leaves no file."""
-    if pem is None:
-        pin.unlink(missing_ok=True)
-    else:
-        pin.write_bytes(pem)
-
-
-def rename_machine(
-    name: str, new_name: str, fingerprint: str = "", address: str = "",
-) -> Machine:
-    """Call the registered machine *name* *new_name* from now on; return it as registered now.
-
-    The name is this machine's label for the other one: nothing is
-    told to that machine or to any other, which keep the names they
-    gave.  What is filed under the name goes with it: the place in
-    the registry and the pinned certificate (its file is named after
-    the machine) move, and the host name the machine's daemon gave of
-    itself is noted under the new name as well (:func:`note_host`,
-    best-effort; the note under the old name stays, as that of a
-    removed machine does: it names the address it was observed at
-    (:func:`_host_of`), so only a machine registered later under the
-    old name at that same address is labelled by it, until its own
-    host name is observed).  The pin is filed
-    under the new name before the registry names it and leaves the
-    old name after, so the entry the registry holds has its
-    certificate at every moment.  The link cached for the old name is
-    closed by the write (:func:`save_machines`); the next request
-    dials under the new name.
-
-    Raises:
-        MachineError: *new_name* is not a machine name, is another
-            machine's, or means this machine; no machine is called
-            *name*, or the one that is is not the machine a page
-            listed with *fingerprint* and *address*
-            (:func:`not_the_machine`); the registry is busy or cannot
-            be read.
-        OSError: The registry could not be written.  Like a
-            ``MachineError``, it leaves the registry and the pins as
-            they were, a file an earlier machine left under the new
-            name included.
-    """
-    if not _NAME_RE.fullmatch(new_name):
-        raise MachineError(
-            f"Invalid machine name {new_name!r} (use letters, digits, '.', '_' or '-')"
-        )
-    with registry_lock():
-        registry, queued = _registry()
-        machine = next((m for m in registry if m.name == name), None)
-        if machine is None:
-            raise MachineError(f"No machine named {name!r} is registered")
-        if refusal := not_the_machine(machine, fingerprint, address):
-            raise MachineError(refusal)
-        if new_name == name:
-            return machine
-        if any(m.name == new_name for m in registry):
-            raise MachineError(f"A machine named {new_name!r} is already registered")
-        if is_local_machine(new_name):
-            raise MachineError(f"{new_name!r} is a name of this machine")
-        renamed = replace(machine, name=new_name)
-        host = _host_of(machine)
-        pin, new_pin = machine.cert_file(), renamed.cert_file()
-        pem, before = _pin_bytes(pin), _pin_bytes(new_pin)
-        try:
-            _set_pin(new_pin, pem)
-            save_machines([renamed if m is machine else m for m in registry], queued)
-        except BaseException:
-            # Unless the registry names the machine by now (what failed
-            # came after its write), the new name has again what it had:
-            # nothing, or the file an earlier machine left there.
-            if renamed not in load_machines():
-                _set_pin(new_pin, before)
-            raise
-        # Where the pin is two files now, the old one goes with the old
-        # name.  A file system that ignores case keeps a name that
-        # changed its case only in the one file it had.
-        if pem is not None and not pin.samefile(new_pin):
-            pin.unlink(missing_ok=True)
-    note_host(renamed, host)
-    return renamed
 
 
 def remove_and_tell(name: str, fingerprint: str = "", address: str = "") -> str | None:
@@ -2307,6 +2354,7 @@ def removed_summary(name: str, untold: str) -> str:
 
 def ping_machine(
     machine: Machine, cert_file: Path | None = None, specs: bool = False,
+    asker: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the ``pong`` of the machine's daemon, dialled on a link of its own.
 
@@ -2318,15 +2366,45 @@ def ping_machine(
             ``specs`` of the ``pong``
             (:func:`kiss.server.machine_specs.specs`), which a daemon
             older than the question leaves out.
+        asker: Whose question it is, as every command a daemon
+            forwards for a user names it (``user`` and ``isOwner``):
+            the machine answers what that user may know of it, its
+            specs to its own owner alone.  ``None`` for a probe that
+            reads nothing of the ``pong`` (:func:`machine_status`):
+            *specs* takes an asker that names its ``user``.
 
     Raises:
-        MachineError: The daemon cannot be used.
+        ValueError: *specs* is asked for nobody.  The machine is not
+            dialled: a question about it that names no user is not
+            sent.
+        MachineError: The daemon cannot be used, or refuses *asker*.
     """
-    link = MachineLink(machine, cert_file)
+    stamps = asker or {}
+    if specs and "user" not in stamps:
+        raise ValueError(f"A probe of the specs of {machine.name} names the user who asks.")
+    return _ping(MachineLink(machine, cert_file), specs, stamps)
+
+
+def _ping(
+    link: MachineLink, specs: bool = False, stamps: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return the ``pong`` of the daemon that *link* dials, then close the link.
+
+    *specs* is :func:`ping_machine`'s, *stamps* its *asker*: what names
+    the user who asks, nothing for a probe that reads nothing of the
+    ``pong`` (:func:`link_status`).
+
+    Raises:
+        MachineError: The daemon cannot be used, or refuses the asker.
+    """
     try:
-        return link.request({"type": "ping", "specs": specs}, "pong")
+        pong = link.request({**(stamps or {}), "type": "ping", "specs": specs}, "pong", errors=True)
     finally:
         link.close()
+    if "error" in pong:
+        machine = link.machine
+        raise MachineError(f"{machine.name} ({machine.address()}) refused: {pong['error']}")
+    return pong
 
 
 def machine_status(machine: Machine, cert_file: Path | None = None) -> str:
@@ -2337,8 +2415,22 @@ def machine_status(machine: Machine, cert_file: Path | None = None) -> str:
         cert_file: The pin to verify its TLS with, instead of the one
             registered for it (:class:`MachineLink`).
     """
+    return link_status(MachineLink(machine, cert_file))
+
+
+def link_status(link: MachineLink) -> str:
+    """Return ``"reachable"`` or the reason the daemon that *link* dials cannot be used.
+
+    :func:`machine_status` on a link that the caller made, and can
+    therefore call off while the dial is under way
+    (:meth:`MachineLink.call_off`).
+
+    Args:
+        link: A link of the caller's own, which is closed here: not a
+            cached one (:func:`link_for`).
+    """
     try:
-        ping_machine(machine, cert_file)
+        _ping(link)
         return "reachable"
     except MachineError as exc:
         return str(exc)
@@ -2415,6 +2507,10 @@ def _open_channel(
     then only what a handshake needs.  The socket reads no answer to
     the hello that is longer than that; it reads frames of the full
     size from the moment the finish goes out (:meth:`MachineLink._dial`).
+    A daemon whose ``auth_ok`` says that it opens Zstandard is sent
+    long texts compressed with it (:func:`machine_channel.opens_zstd
+    <kiss.agents.sorcar.machine_channel.opens_zstd>`); an older one
+    says nothing and gets them deflated, as before.
 
     Args:
         ws: The socket, just opened.
@@ -2473,6 +2569,7 @@ def _open_channel(
         raise machine_channel.ChannelError("the daemon did not prove that it knows the password")
     if admitted:
         ws.channel.limit = machine_channel.MESSAGE_MAX_BYTES
+        ws.channel.zstd = machine_channel.opens_zstd(answer)
     return answer, presented
 
 
@@ -2669,7 +2766,10 @@ class MachineLink:
             self._drop()
             raise self._retired_error()
 
-    def _dial(self, timeout: float, stream: bool) -> ClientConnection:
+    def _dial(
+        self, timeout: float, stream: bool, bundle: bool = False, views: bool = False,
+        slices: bool = False,
+    ) -> ClientConnection:
         """Open and authenticate a socket; the handshake has *timeout* seconds.
 
         Takes no lock: the shared request socket's connect holds the
@@ -2727,7 +2827,13 @@ class MachineLink:
         machine does not push a whole transcript at a socket that
         only wants its replies.  A stream socket
         (:meth:`open_connection`) relays a tab's events and stays an
-        ordinary peer.
+        ordinary peer; one whose reader takes the frames of a burst in
+        one says so (*bundle*, ``"bundle": true`` in the same finish),
+        as does one whose reader gathers the slices of a transcript
+        (*slices*, ``"slices": true``),
+        and one that shows no chat tab (the machine's terminals and
+        browser pages) says that (*views*, ``"views": true``): the
+        daemon sends it nothing that is sent for a chat tab.
 
         The WebSocket reads no answer to the hello that is longer
         than a handshake needs (``max_size``): whoever answers at the
@@ -2746,7 +2852,7 @@ class MachineLink:
 
         The WebSocket itself compresses nothing (``compression``
         ``None``): it would see sealed bytes only.  The channel
-        deflates a text before it seals it
+        compresses a text before it seals it
         (:class:`~kiss.agents.sorcar.machine_channel.Channel`): the
         frames a link carries are JSON, and a machine's CHATS page
         (``history``) or a relayed transcript (``task_events``) is
@@ -2768,14 +2874,14 @@ class MachineLink:
         if not machine.key and self._password is None:
             try:
                 machine = self._with_key()
-            except MachineError as exc:
+            except (MachineError, OSError) as exc:
                 # The back-off of the link that enrolled, which had a
                 # record of its own: a password the daemon refused
                 # counts toward its lockout whoever sent it.
                 raise self._fail(
                     f"{machine.name} ({machine.address()}) was added by an older version "
                     f"and could not be enrolled: {exc}",
-                    exc.backoff,
+                    getattr(exc, "backoff", 0.0),
                 ) from exc
         where = f"{machine.name} ({machine.address()})"
         if not machine.url:
@@ -2809,8 +2915,16 @@ class MachineLink:
         )
         # ``parts``: the link joins the parts of a big frame (a
         # transcript, a picture) the daemon sends in pieces, see
-        # ``local_endpoint.frame_parts``.
-        role: dict[str, Any] = {"link": not stream, "parts": True}
+        # ``local_endpoint.frame_parts``.  ``bundle``: the reader of
+        # this socket takes the frames of a burst in one
+        # (``local_endpoint.bundle_frames``).  ``slices``: it gathers
+        # the slices of a transcript (``local_endpoint.FrameJoiner``).
+        # ``views``: the socket shows no chat tab, so no chat tab's
+        # frames are sent to it.
+        role: dict[str, Any] = {
+            "link": not stream, "parts": True, "bundle": bundle, "slices": slices,
+            "views": views,
+        }
         if stream:
             role["userBrowser"] = DAEMON_ID
         deadline = time.monotonic() + timeout
@@ -2874,10 +2988,9 @@ class MachineLink:
         then.  The enrolled entry is registered in place of the one
         that was enrolled, and only while the registry still holds
         that one: an entry removed during its enrolment stays removed.
-        The link takes the enrolled machine before the registry is
-        written: the write retires the links of every entry that
-        changed (:func:`close_links`), and this link is the changed
-        entry's by then.
+        The link takes the enrolled machine once the registry is
+        written and before it retires the links of the old entry
+        (:func:`save_machines`).
 
         The enrolled machine and the other machines that have a key
         are to meet as an added machine and the others do: the write
@@ -2903,7 +3016,11 @@ class MachineLink:
         Raises:
             MachineError: The registry no longer holds the entry (it
                 was removed, or registered again at another address),
-                the enrolment failed, or the registry is busy.
+                the enrolment failed, or the registry is busy or
+                cannot be read or written.
+            OSError: A registry file or certificate cannot be read,
+                written or removed (:func:`_put`); the link keeps the
+                entry it had.
         """
         legacy = self.machine
         entry = next((m for m in load_machines() if m.name == legacy.name), None)
@@ -2928,10 +3045,9 @@ class MachineLink:
             current, queued = _registry()
             if self._retired or entry not in current:
                 raise self._retired_error()
-            self.machine = fresh
             # Told none: the machine is named every other one once more, and
             # each of those that it takes is then told its card.
-            _replace(current, queued, fresh, pem, set())
+            _replace(current, queued, fresh, pem, set(), enrolling=self)
         return fresh
 
     @staticmethod
@@ -2975,12 +3091,24 @@ class MachineLink:
 
     def request(
         self, cmd: dict[str, Any], reply_type: str, timeout: float = REQUEST_TIMEOUT,
-        *, errors: bool = False, close_after: bool = False,
+        *, errors: bool = False, close_after: bool = False, taken: bool = False,
     ) -> dict[str, Any]:
         """Send *cmd* and return the first *reply_type* event answering it.
 
         An empty *reply_type* is for a command the daemon does not
         answer (``recordFileUsage``): ``{}`` is returned once it is sent.
+
+        With *taken*, the command goes out between two ``ping``s of
+        this link's own (they name no user: the daemon answers them
+        whoever the command is for).  The daemon runs a connection's
+        commands in order, so what it says of the command, it says
+        between their two ``pong``s.  An ``error`` frame read before
+        the first ``pong`` refuses an earlier command, one that has no
+        reply and was not waited for: it is skipped, not taken for
+        this command's.  A command that has no reply returns at the
+        second ``pong``, when the daemon has done it or refused it; one
+        that has a reply is followed by no second ``ping``, its reply
+        ends the exchange.
 
         The command is stamped with a fresh ``generation``; a reply that
         echoes a ``generation`` must echo this one, and one of the
@@ -2994,7 +3122,10 @@ class MachineLink:
         *errors*, an ``error`` frame answering the command (a refused
         custom-model name, say) comes back as a *reply_type* reply
         carrying its text as ``error``, and whatever else it says as
-        it is, instead of being skipped.
+        it is, instead of being skipped.  The refusal of a command
+        that has no reply (*taken*) is the ``error`` frame between the
+        two ``pong``s, returned at the second: the link's next request
+        finds nothing of this one on the socket.
         *timeout*
         bounds the wait for the reply, however many frames arrive or
         are already buffered; connecting first, when the socket is not
@@ -3028,11 +3159,13 @@ class MachineLink:
         included, opens a connection of its own instead of waiting
         there for its whole budget.
 
-        The first request answered on a socket the link opened is
+        The first request answered on a socket the link opened,
+        whoever it is for (the owner's, a guest's, a probe), is
         followed, outside the link's turn, by what was queued for the
         machine while it could not be reached (:func:`_tell_queued`):
         it answers now.  Not a ``machineIntroduce``, which tells the
-        machine cards itself: whoever sent it takes them off the queue.
+        machine cards itself: whoever sent it takes them off the
+        queue.
 
         Raises:
             MachineError: When the daemon is unreachable, refuses this
@@ -3048,6 +3181,7 @@ class MachineLink:
                 timeout,
                 errors,
                 close_after,
+                taken,
                 acquire_timeout=timeout,
             )
         except LockTimeoutError:
@@ -3063,7 +3197,7 @@ class MachineLink:
 
     def _request_locked(
         self, cmd: dict[str, Any], reply_type: str, timeout: float, errors: bool,
-        close_after: bool,
+        close_after: bool, taken: bool,
     ) -> tuple[dict[str, Any], bool]:
         """:meth:`request`'s body, under the lock.
 
@@ -3114,7 +3248,7 @@ class MachineLink:
         deadline = time.monotonic() + timeout
         try:
             try:
-                reply = self._exchange(cmd, reply_type, deadline, timeout, errors)
+                reply = self._exchange(cmd, reply_type, deadline, timeout, errors, taken)
             except ConnectionClosed as exc:
                 if not kept:
                     self._drop()
@@ -3125,7 +3259,7 @@ class MachineLink:
                 self._drop()
                 self._connect(min(_remaining(deadline), REQUEST_TIMEOUT))
                 try:
-                    reply = self._exchange(cmd, reply_type, deadline, timeout, errors)
+                    reply = self._exchange(cmd, reply_type, deadline, timeout, errors, taken)
                 except ConnectionClosed as again:
                     self._drop()
                     raise self._fail(
@@ -3144,12 +3278,12 @@ class MachineLink:
 
     def _exchange(
         self, cmd: dict[str, Any], reply_type: str, deadline: float, timeout: float,
-        errors: bool,
+        errors: bool, taken: bool,
     ) -> dict[str, Any]:
         """Send *cmd* on the open socket and return its *reply_type* answer (under the lock).
 
         *deadline* bounds the exchange (*timeout* only names the budget
-        in the error); *errors* is :meth:`request`'s.
+        in the error); *errors* and *taken* are :meth:`request`'s.
 
         Raises:
             ConnectionClosed: When the socket was found closed before the
@@ -3175,15 +3309,27 @@ class MachineLink:
             # stopped reading) would wedge every later request to
             # the machine, and the link's close at exit.
             frame = cmd | {"generation": generation}
+            ping = json.dumps({"type": "ping", "generation": generation})
             # Frames the daemon pushed since the last request (a
             # ``myModelsData`` broadcast for another client's edit,
             # say) are stale: drained first, they can neither pass for
             # this request's answer nor delay it.
             self._drain_buffered(deadline)
+            if taken:
+                send(self._ws, ping, timeout=_send_budget(deadline))
             send(self._ws, json.dumps(frame), timeout=_send_budget(deadline))
             sent = True
             if not reply_type:
-                return {}
+                if not taken:
+                    return {}
+                send(self._ws, ping, timeout=_send_budget(deadline))
+            # *taken*: the daemon speaks of the command after the
+            # ``pong`` of the first ``ping`` (``opened``).  A command
+            # that has no reply ends at the ``pong`` of the second,
+            # with the ``error`` frame that came before it, if any.
+            awaited = reply_type or "pong"
+            opened = not taken
+            refusal: dict[str, Any] = {}
             # A reply sent in pieces (a big file's ``fileContent``, see
             # ``web_server._reply_frames``): every piece but the last
             # carries ``more``.  Joined here, so the caller sees one
@@ -3197,7 +3343,7 @@ class MachineLink:
             joiner = FrameJoiner()
             while True:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"no {reply_type} within {timeout:g}s")
+                    raise TimeoutError(f"no {awaited} within {timeout:g}s")
                 try:
                     text = self._ws.recv(timeout=min(_READ_SLICE, _remaining(deadline)))
                 except TimeoutError:
@@ -3211,9 +3357,14 @@ class MachineLink:
                     continue
                 if msg.get("generation", generation) != generation:
                     continue  # another request's answer
-                if msg.get("type") == reply_type:
+                if not opened and msg.get("type") == "pong":
+                    opened = True
+                    continue
+                if msg.get("type") == awaited:
                     if correlated and "generation" not in msg:
                         continue  # pushed for another client's edit, not an answer
+                    if not reply_type:
+                        return refusal
                     if head is None and msg.get("more") is not True:
                         return msg
                     if head is None:
@@ -3242,10 +3393,18 @@ class MachineLink:
                 # that is the answer, as a reply of the expected type
                 # carrying the ``error`` and whatever else the refusal
                 # says (what a question of it is about, say), not a
-                # timeout that would count the machine as down.
-                if errors:
+                # timeout that would count the machine as down.  One
+                # that came before the command was opened refuses an
+                # earlier command, whose sender did not wait for it.
+                if errors and opened:
                     error = str(msg.pop("text", "") or "error")
-                    return msg | {"type": reply_type, "error": error}
+                    answer = msg | {"type": reply_type, "error": error}
+                    if reply_type:
+                        return answer
+                    # Of a command that has no reply: returned at the
+                    # ``pong``, which is then not left on the socket
+                    # for the link's next request.
+                    refusal = refusal or answer
         except (ConnectionClosed, ValueError, OSError, RuntimeError) as exc:
             # OSError: a reply not read in time (``TimeoutError``) among others.
             # RuntimeError: out of threads, ``send`` could not start its writer.
@@ -3264,7 +3423,7 @@ class MachineLink:
                 # abandon() shut the socket down under the request: the
                 # host slept, which is no failure of the machine and
                 # starts no back-off.  A command that has no reply was
-                # still being written.
+                # still being written, or waited for (*taken*).
                 doing = f"waiting for {reply_type}" if reply_type else f"sending {cmd.get('type')}"
                 raise MachineError(
                     f"{self.machine.name} ({self.machine.address()}): the host slept "
@@ -3319,7 +3478,10 @@ class MachineLink:
         if ws is not None:
             hang_up(ws)
 
-    def open_connection(self, timeout: float = REQUEST_TIMEOUT) -> ClientConnection:
+    def open_connection(
+        self, timeout: float = REQUEST_TIMEOUT, bundle: bool = False, views: bool = False,
+        slices: bool = False,
+    ) -> ClientConnection:
         """Open a fresh authenticated socket to the daemon for a long-lived stream.
 
         A stream (a chat tab running on the machine, see
@@ -3347,6 +3509,23 @@ class MachineLink:
         returned by the ``try`` itself, it was dropped open, with its
         threads answering the daemon's pings and nobody to close it.
 
+        Args:
+            timeout: Seconds the handshake may take.
+            bundle: Whether the caller takes the frames of a burst in
+                one (:func:`~kiss.agents.sorcar.local_endpoint.bundle_frames`):
+                the daemon then sends the frames that queued for the
+                socket while it was busy as one bundle, else one by one.
+            slices: Whether the caller gathers the slices of a
+                transcript
+                (:class:`~kiss.agents.sorcar.local_endpoint.FrameJoiner`):
+                the daemon then sends a replayed transcript as its
+                slices, else in parts as any big frame.  A caller that
+                reads the socket frame by frame leaves it off.
+            views: Whether the stream shows no chat tab (the machine's
+                terminals and browser pages only): the daemon then
+                sends it nothing that is sent for a chat tab, which a
+                stream gets otherwise, whichever tab it relays.
+
         Raises:
             MachineError: When the daemon is unreachable or refuses the
                 link (the link backs off as after a failed request).
@@ -3357,7 +3536,9 @@ class MachineLink:
         try:
             try:
                 locked_call(self._idle, self._start_dial, dial)
-                opened.append(self._dial(timeout, stream=True))
+                opened.append(
+                    self._dial(timeout, stream=True, bundle=bundle, views=views, slices=slices)
+                )
             finally:
                 locked_call(self._idle, self._end_dial, dial)
             return opened[0]
@@ -3387,6 +3568,35 @@ class MachineLink:
         """Close the socket; the next :meth:`request` re-connects."""
         locked_call(self._lock, self._drop)
 
+    def call_off(self) -> None:
+        """Retire the link without waiting for what is under way on it.
+
+        For a caller that gives a dial up and must not wait for it: a
+        Stop of ``/kssync`` leaves the dials of its machine check
+        running on their own threads.  The link is retired and its
+        request socket, when it has one, is shut down
+        (:func:`hang_up`): what :meth:`retire` does before it waits.
+        A dial under way ends on its own from there.  A request in
+        flight fails with the registry-changed error.  A handshake
+        that ends afterwards drops its socket (:meth:`_connect`).  An
+        enrolment (of an entry that an older version wrote) does not
+        write the registry (:meth:`_with_key`).
+
+        What follows a request that already had its answer
+        (:func:`_tell_queued`) stops as well: no more of the cards
+        queued for the machine go out on this link, and the machines
+        of the cards it took by then are not dialled.
+
+        A registry write that has already started is not called off
+        and finishes: the one of :meth:`_with_key`, past its check
+        under the registry lock, and the one that takes off the queue
+        the cards that the machine took (:func:`_took`).
+        """
+        self._retired = True
+        ws = self._ws
+        if ws is not None:
+            hang_up(ws)
+
     def retire(self) -> None:
         """Close for good: every later :meth:`request` fails instead of re-connecting.
 
@@ -3411,10 +3621,7 @@ class MachineLink:
         socket it opens is its caller's, who must not be handed one
         after the caller of this method was told the link is closed.
         """
-        self._retired = True
-        ws = self._ws
-        if ws is not None:
-            hang_up(ws)
+        self.call_off()
         locked_call(self._lock, self._drop)
         locked_call(
             self._idle, self._idle.wait_for, self._dials_done, ENROLL_TIMEOUT + REQUEST_TIMEOUT,
@@ -4276,10 +4483,15 @@ def _history_order(session: dict[str, Any]) -> tuple[int, float]:
     each of the three the latest completed row comes first: the
     completion time is ``endTs`` (epoch ms) when set, else the launch
     ``timestamp`` (epoch seconds).  The same key the local list sorts
-    by (``persistence._history_order_sql``).
+    by (``persistence._history_order_sql``).  The matches a search
+    finds in the archive of a history (``archived``) come after all
+    of these, as each machine lists them after its live matches: a
+    live task of a chat still in use may be older than they are.
     """
     end_ms = float(session.get("endTs") or 0)
     done = end_ms / 1000.0 if end_ms > 0 else float(session.get("timestamp") or 0.0)
+    if session.get("archived"):
+        return -1, done
     if session.get("is_running"):
         return 2, done
     pinned = session.get("is_pinned") or session.get("chat_is_pinned")

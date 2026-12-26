@@ -58,6 +58,11 @@ async function testHexColours() {
     await words('.a { background: url(#frag) , url("a.svg#abc"); content: "#fff"; }', tokens),
     [],
   );
+  // Only 3, 4, 6 or 8 hex digits make a colour.
+  for (const hex of ['#abc', '#abcd', '#abcdef', '#abcdef01']) {
+    assert.match((await words(`.a { color: ${hex}; }`))[0], /Hex colour/, hex);
+  }
+  assert.deepStrictEqual(await words('.a { --hash: #12345; --key: #abcdef0; }'), []);
   console.log('  ok - hex colours only inside token-block custom properties');
 }
 
@@ -76,6 +81,21 @@ async function testRadii() {
     await words('.a { --blur-radius: 6px; filter: blur(var(--blur-radius)); }'),
     [],
   );
+  // A product written without spaces in min()/max()/clamp() is one
+  // word there: each factor is checked, at its own place.
+  assert.deepStrictEqual(
+    await words('.a { border-radius: min(2*6px, 1em) max(6px*2, 1em) clamp(1em, 2*3px*2, 2em); }'),
+    ['Raw radius "6px"', 'Raw radius "6px"', 'Raw radius "3px"'].map(
+      t => t + ' outside the token block; use a --radius-* token (kiss/design-tokens)',
+    ),
+  );
+  assert.deepStrictEqual(await ranges('.a { border-radius: min(2*6px, 1em); }'), ['1:27-30']);
+  // A factor before a function is parsed into the function's name.
+  assert.deepStrictEqual(await ranges('.a { border-radius: min(6px*var(--k), 1em); }'), [
+    '1:25-28',
+  ]);
+  // An escaped `*` of a custom property's name is no product.
+  assert.deepStrictEqual(await words('.a { --r\\*6px: 1rem; border-radius: var(--r\\*6px); }'), []);
   console.log('  ok - px radii rejected, 0 / % / tokens allowed');
 }
 

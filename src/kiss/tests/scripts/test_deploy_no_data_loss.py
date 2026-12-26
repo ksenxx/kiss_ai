@@ -45,7 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
-from kiss.agents.sorcar import cron_agent
+from kiss.agents.sorcar import cron_agent, db_files
 from kiss.core import key_store
 from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.core.remote_password import password_accepted
@@ -64,6 +64,12 @@ _FINGERPRINT = _ROOT / "src" / "kiss" / "scripts" / "db_fingerprint.py"
 # from a copy of the tree with one of them left out.
 _HELPERS = ("sync_db.py", "relocate_work_dir.py", "carry_over_tables.py",
             "running_tasks.py", "db_fingerprint.py", "legacy_task_db.py")
+_A_CLOSED_WAL_DATABASE = """import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("PRAGMA journal_mode=WAL")
+con.execute("CREATE TABLE made (here)")
+con.close()
+"""
 
 _FAKE_SSH = """#!/bin/bash
 while [ $# -gt 0 ]; do
@@ -258,6 +264,30 @@ class InstallApiKeysTest(unittest.TestCase):
         self.assertIn("from the dotfiles repo", real.read_text())
         self.assertIn(".kiss/api_keys.env", real.read_text())
         self.assertFalse((real.parent / "bashrc.sorcar-new").exists())
+
+    def test_the_bashrc_is_not_touched_while_the_daemon_holds_its_lock(self) -> None:
+        """kiss-web edits ~/.bashrc under ``<file>.kiss.lock``; the deploy waits for it.
+
+        Without the lock, a key line the daemon added between the script's
+        read and its rename was lost.
+        """
+        self.rc.write_text("original\n")
+        with open(self.home / ".bashrc.kiss.lock", "a+b") as held:
+            lock_exclusive(held)
+            script = subprocess.Popen(
+                ["bash", str(_INSTALL_KEYS)], env=self.env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(1.5)
+            self.assertIsNone(script.poll(), "the script went on while the lock was held")
+            # What the daemon writes under its lock.
+            self.rc.write_text("original\nexport NEW_API_KEY=x\n")
+            unlock(held)
+            out, err = script.communicate(timeout=60)
+        self.assertEqual(script.returncode, 0, err)
+        text = self.rc.read_text()
+        self.assertIn("export NEW_API_KEY=x", text)
+        self.assertIn(".kiss/api_keys.env", text)
 
 
 class RemoteConfigTest(unittest.TestCase):
@@ -560,7 +590,7 @@ class RunningTasksTest(unittest.TestCase):
         that row said nothing was running, and the deploy restarted the web app under it.
         """
         self._make([("LIVE", 0, 2.0)])
-        con = sqlite3.connect(self.db)
+        con = db_files.connect(self.db)
         con.execute(
             "INSERT INTO events(task_id, seq, event_json, timestamp)"
             " VALUES ('LIVE', 1, '{}', ?)", (time.time() - 1200,))
@@ -582,7 +612,7 @@ class RunningTasksTest(unittest.TestCase):
         holds 16 MiB of events; both answers come after reading less than one.
         """
         self._make([("LIVE", 0, 2.0), ("CRASHED", 0, 90000.0), ("FINISHED", 1700000000, 9.0)])
-        con = sqlite3.connect(self.db)
+        con = db_files.connect(self.db)
         con.execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64)"
             " INSERT INTO events(task_id, seq, event_json, timestamp)"
@@ -696,6 +726,71 @@ class RunningTasksTest(unittest.TestCase):
 
         self.assertEqual((done.returncode, done.stdout), (0, "{False, True}\n"), done.stderr)
 
+    @posix_only("needs a named pipe")
+    def test_a_named_pipe_put_at_the_path_before_sqlite_opens_it_is_not_waited_on(self) -> None:
+        """Audit P186-1: after the look at the header, SQLite opened the path by name again,
+        and a pipe put there in between was opened for a writer that never comes."""
+        swap = (
+            "import os, sys\n"
+            "def swap(event, args):\n"
+            "    if event == 'sqlite3.connect':\n"
+            "        os.mkfifo(sys.argv[1] + '.pipe')\n"
+            "        os.replace(sys.argv[1] + '.pipe', sys.argv[1])\n"
+            "sys.addaudithook(swap)\n"
+            "from kiss.scripts import running_tasks\n"
+            "sys.exit(running_tasks.main(sys.argv[1:]))\n"
+        )
+        events = Path(db_files.events_db_path(self.db))
+        for mode in ((), ("--unfinished",)):
+            self.db.unlink(missing_ok=True)
+            events.unlink(missing_ok=True)  # _make puts the events in the file beside
+            self._make([("LIVE", 0, 2.0)])
+            try:
+                done = _run(sys.executable, "-c", swap, str(self.db), "300", *mode, timeout=60)
+            except subprocess.TimeoutExpired:
+                self.fail(f"running_tasks.py {' '.join(mode)} blocked opening the pipe")
+            self.assertEqual((done.returncode, done.stdout), (1, "unknown\n"), mode)
+            self.assertTrue(stat.S_ISFIFO(self.db.stat().st_mode))
+
+    @posix_only("needs a named pipe")
+    def test_a_named_pipe_put_at_the_events_file_before_sqlite_attaches_it_is_not_waited_on(
+        self,
+    ) -> None:
+        """Audit P186-1 for the events file: SQLite opens it by name after the look at its
+        header, and a pipe put there in between was attached for a writer that never comes."""
+        events = Path(db_files.events_db_path(self.db))
+        # The authorizer of the script's connection runs between the look and the ATTACH.
+        swap = (
+            "import os, sqlite3, sys, threading\n"
+            "events = sys.argv[1]\n"
+            "opened = []\n"
+            "def put_a_pipe(action, *names):\n"
+            "    if action == sqlite3.SQLITE_ATTACH:\n"
+            "        os.mkfifo(events + '.pipe')\n"
+            "        os.replace(events + '.pipe', events)\n"
+            "    return sqlite3.SQLITE_OK\n"
+            "def watch(event, args):\n"
+            "    here = threading.get_ident()\n"
+            "    if event == 'sqlite3.connect/handle':\n"
+            "        opened.append((args[0], here))\n"
+            "    elif event == 'open' and args[0] == events and opened and opened[-1][1] == here:\n"
+            "        opened.pop()[0].set_authorizer(put_a_pipe)\n"
+            "sys.addaudithook(watch)\n"
+            "from kiss.scripts import running_tasks\n"
+            "sys.exit(running_tasks.main(sys.argv[2:]))\n"
+        )
+        for mode in ((), ("--unfinished",)):
+            self.db.unlink(missing_ok=True)
+            events.unlink(missing_ok=True)
+            self._make([("LIVE", 0, 2.0)])
+            command = (sys.executable, "-c", swap, str(events), str(self.db), "300", *mode)
+            try:
+                done = _run(*command, timeout=60)
+            except subprocess.TimeoutExpired:
+                self.fail(f"running_tasks.py {' '.join(mode)} blocked attaching the pipe")
+            self.assertEqual((done.returncode, done.stdout), (1, "unknown\n"), mode)
+            self.assertTrue(stat.S_ISFIFO(events.stat().st_mode))
+
     def test_the_wrong_number_of_arguments_is_a_usage_error(self) -> None:
         """A silent 0 would read as "nothing is running"."""
         done = _run(sys.executable, str(_RUNNING_TASKS))
@@ -783,7 +878,7 @@ def _take_a_step(con: sqlite3.Connection) -> None:
 
 def _step_until(db: Path, stop: threading.Event) -> None:
     """Until *stop*: commit step after step of task ``T1``, as fast as SQLite takes them."""
-    con = sqlite3.connect(db, timeout=60)
+    con = db_files.connect(db, timeout=60)
     con.execute("PRAGMA synchronous = OFF")
     while not stop.is_set():
         _take_a_step(con)
@@ -818,7 +913,7 @@ class FingerprintTest(unittest.TestCase):
 
     def _execute(self, sql: str) -> None:
         """Run one statement against the database."""
-        con = sqlite3.connect(self.db)
+        con = db_files.connect(self.db)
         con.execute(sql)
         con.commit()
         con.close()
@@ -833,9 +928,20 @@ class FingerprintTest(unittest.TestCase):
         self._execute(
             "INSERT INTO events(task_id, seq, event_json, timestamp)"
             " VALUES ('T1', 1, '{}', 2.0)")
+        after = self._fingerprint()
 
-        self.assertNotEqual(self._fingerprint(), before)
+        self.assertNotEqual(after, before)
         self.assertTrue(before.startswith("1 "))
+        # An event of a task the database has no row for is not one a sync moves
+        # or a snapshot holds: neither the count nor the newest row is its.
+        self._execute(
+            "INSERT INTO events(task_id, seq, event_json, timestamp)"
+            " VALUES ('NO ROW', 0, '{}', 3.0)")
+        self.assertEqual(self._fingerprint(), after)
+        # ... nor the timestamp, where no task has an event and such a row has rowid 0.
+        self._execute("DELETE FROM events WHERE task_id = 'T1'")
+        self._execute("UPDATE events SET id = 0")
+        self.assertEqual(self._fingerprint().split()[3:6], ["0", "0", "0"])
 
     def test_a_task_getting_further_along_changes_it(self) -> None:
         """A step or a token spent on a task nobody here knows about."""
@@ -897,7 +1003,9 @@ class FingerprintTest(unittest.TestCase):
         name = "kiss#home %41" if os.name == "nt" else "kiss#home ?mode=rw %41"
         home = self.tmp / name
         home.mkdir()
+        events = Path(db_files.events_db_path(self.db))  # the database is both files
         self.db = self.db.rename(home / "history.db")
+        events.rename(db_files.events_db_path(self.db))
 
         self.assertEqual(self._fingerprint(), before)
         self.assertEqual([p.name for p in self.tmp.iterdir()], [home.name])
@@ -928,11 +1036,12 @@ class FingerprintTest(unittest.TestCase):
         The answer then described a database that never was: the steps of one moment
         beside the events or the digest of a later one.
         """
-        con = sqlite3.connect(self.db)
+        con = db_files.connect(self.db)
         con.execute("PRAGMA journal_mode=WAL")  # the app's mode: a reader does not block it
         con.close()
         quiet = self.tmp / "quiet.db"
         shutil.copy(self.db, quiet)
+        shutil.copy(db_files.events_db_path(self.db), db_files.events_db_path(quiet))
         stop = threading.Event()
         writer = threading.Thread(target=_step_until, args=(self.db, stop))
         writer.start()
@@ -946,7 +1055,7 @@ class FingerprintTest(unittest.TestCase):
             stop.set()
             writer.join()
         # Every answer is what a copy nobody else writes to says after as many commits.
-        con = sqlite3.connect(quiet)
+        con = db_files.connect(quiet)
         con.execute("PRAGMA synchronous = OFF")
         steps = 3
         for answer in dict.fromkeys(seen):
@@ -955,6 +1064,50 @@ class FingerprintTest(unittest.TestCase):
             steps = max(steps, int(answer.split()[1]))
             self.assertEqual(answer, db_fingerprint.fingerprint(str(quiet)))
         con.close()
+
+    def test_a_writer_in_a_transaction_is_waited_for_but_not_for_ever(self) -> None:
+        """A database of two files is read at an instant at which no writer has a transaction open.
+
+        Its files are committed one after the other, so the line of any other instant may
+        hold the task rows of after a transaction beside the events of before it.
+        """
+        before = self._fingerprint()
+        writer = db_files.connect(self.db, isolation_level=None, check_same_thread=False)
+        self.addCleanup(writer.close)
+        writer.execute("BEGIN IMMEDIATE")
+        ends = threading.Timer(0.3, writer.execute, ["ROLLBACK"])
+        ends.start()
+        self.assertEqual(db_fingerprint.fingerprint(str(self.db)), before)
+        ends.join()
+
+        # A transaction that outlasts the wait is "I could not look", not a line.
+        writer.execute("BEGIN IMMEDIATE")
+        self.addCleanup(setattr, db_fingerprint, "LOCK_WAIT_S", db_fingerprint.LOCK_WAIT_S)
+        db_fingerprint.LOCK_WAIT_S = 0.2
+        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+            db_fingerprint.fingerprint(str(self.db))
+
+    @posix_only("a file is made read-only with chmod")
+    def test_files_that_may_only_be_read_are_summarised_as_a_reader_sees_them(self) -> None:
+        """No write lock can be had on them, and none is needed to read them."""
+        before = self._fingerprint()
+        for file in (self.db, Path(db_files.events_db_path(self.db))):
+            file.chmod(0o444)
+
+        self.assertEqual(self._fingerprint(), before)
+
+    @posix_only("a file is made read-only with chmod")
+    def test_a_log_index_that_may_only_be_read_costs_the_lock_not_the_answer(self) -> None:
+        """SQLite refuses the write lock of a file whose ``-shm`` may only be read."""
+        self._execute("PRAGMA main.journal_mode=WAL")
+        self._execute("PRAGMA evdb.journal_mode=WAL")
+        before = self._fingerprint()
+        keeper = db_files.connect(self.db)  # while it is open the two -shm files are there
+        self.addCleanup(keeper.close)
+        keeper.execute("SELECT count(*) FROM task_history, events").fetchall()
+        Path(db_files.events_db_path(self.db) + "-shm").chmod(0o444)
+
+        self.assertEqual(self._fingerprint(), before)
 
     def test_a_database_without_a_column_it_reads_is_not_an_answer(self) -> None:
         """A missing column is not the text of its own name.
@@ -1216,7 +1369,7 @@ class CarryOverTablesTest(unittest.TestCase):
         con.execute("INSERT INTO chat_owners VALUES ('C', 'ann@example.org')")
         con.commit()
         con.close()
-        con = sqlite3.connect(self.new)
+        con = db_files.connect(self.new)
         tasks = (("T", "C", 1000.0, ""), ("UNSEEN", "C", 1500.0, ""),
                  ("SUB", "S", 1600.0, "UNSEEN"), ("NEW", "C", 3000.0, ""),
                  ("LATE", "L", 2500.0, "T"), ("LATE-SUB", "L", 2600.0, "LATE"),
@@ -1244,7 +1397,7 @@ class CarryOverTablesTest(unittest.TestCase):
         done = self._carry()
 
         self.assertIn("8 deleted task(s) removed", done.stdout)
-        con = sqlite3.connect(f"file:{self.new}?mode=ro", uri=True)
+        con = db_files.connect_read_only(self.new)
         try:
             self.assertEqual(
                 [r[0] for r in con.execute("SELECT id FROM task_history ORDER BY id")],
@@ -1940,8 +2093,11 @@ class CarryOverTablesTest(unittest.TestCase):
         con = sqlite3.connect(self.old)
         con.execute("PRAGMA journal_mode=WAL")
         con.close()
+        # Each database is its history file and its events file.
+        made = sorted(os.listdir(self.tmp))
+        self.assertEqual(made, ["new.db", "new.db.events", "old.db", "old.db.events"])
         self._carry()
-        self.assertEqual(sorted(os.listdir(self.tmp)), ["new.db", "old.db"])
+        self.assertEqual(sorted(os.listdir(self.tmp)), made)
         lock = sqlite3.connect(self.new, isolation_level=None)
         lock.execute("BEGIN IMMEDIATE")
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1957,7 +2113,7 @@ class CarryOverTablesTest(unittest.TestCase):
             finally:
                 lock.close()
         carrying.result()
-        self.assertEqual(sorted(os.listdir(self.tmp)), ["new.db", "old.db"])
+        self.assertEqual(sorted(os.listdir(self.tmp)), made)
         self.assertEqual(self._models(self.old), {"gpt-5.6-sol": 7})
         self.assertEqual(self._models(self.new), {"gpt-5.6-sol": 7})
 
@@ -2211,6 +2367,18 @@ class ReplacementNeverLosesTest(unittest.TestCase):
         return sorted(p for p in self.remote_kiss.glob("history.db.replaced-*")
                       if not p.name.endswith(("-wal", "-shm")))
 
+    def _sqlite_keeps_its_files(self) -> bool:
+        """Whether the ``python3`` the script runs keeps the files of a database it has closed.
+
+        SQLite deletes the ``-wal`` and ``-shm`` of a database when the
+        last connection to it closes.  The one in the ``python3`` a Mac
+        comes with keeps both, the ``-wal`` empty, beside every database
+        it has read, and nothing a script does there has it remove them.
+        """
+        probe = Path(self.tmp) / "probe.db"
+        _run("python3", "-c", _A_CLOSED_WAL_DATABASE, str(probe), env=self.env)
+        return Path(f"{probe}-wal").exists()
+
     def test_the_replaced_database_stays_readable_all_along(self) -> None:
         """It is kept as a second link, so there is never a moment without one."""
         self._make_db(self.local_db, ["L1"])
@@ -2245,8 +2413,15 @@ class ReplacementNeverLosesTest(unittest.TestCase):
 
         kept = self._backups()
         self.assertEqual(len(kept), 1)
-        # The -wal was folded in: none is kept, and reading the backup left none.
-        self.assertEqual(list(self.remote_kiss.glob("history.db.replaced-*")), kept)
+        # The -wal was folded in: none is kept, and reading the backup left
+        # none but what its SQLite keeps beside every database it has closed.
+        left = sorted(set(self.remote_kiss.glob("history.db.replaced-*")) - set(kept))
+        if self._sqlite_keeps_its_files():
+            self.assertEqual([p.name for p in left],
+                             [f"{kept[0].name}-shm", f"{kept[0].name}-wal"])
+            self.assertEqual(left[1].stat().st_size, 0)
+        else:
+            self.assertEqual(left, [])
         self.assertEqual(self._tasks(kept[0]), ["R1", "RWAL"])
         self.assertEqual(self._tasks(self.remote_db), ["L1"])
         self.assertFalse((self.remote_kiss / "history.db-wal").exists())
@@ -2355,9 +2530,9 @@ class ReplacementNeverLosesTest(unittest.TestCase):
         (root / "src" / "kiss" / "scripts").mkdir(parents=True)
         shutil.copy(_SYNC_TASK_DB, root / "scripts" / "sync-task-db.sh")
         # The web-app code sync_db.py runs on the target: the chat-summary
-        # module and the task-column module.
+        # module, the task-column module and the one that names a database's files.
         (root / "src" / "kiss" / "agents" / "sorcar").mkdir(parents=True)
-        for module in ("chat_summary.py", "history_columns.py"):
+        for module in ("chat_summary.py", "history_columns.py", "db_files.py"):
             shutil.copy(_ROOT / "src" / "kiss" / "agents" / "sorcar" / module,
                         root / "src" / "kiss" / "agents" / "sorcar" / module)
         for name in _HELPERS:

@@ -14,8 +14,9 @@ second ``closeTab``.
 
 This contract is exercised by the tests below:
 
-1. ``closeTab`` during a running task marks the state
-   ``frontend_closed=True`` but does NOT pop the registry entry.
+1. ``closeTab`` while a task is active (``is_task_active``) or its
+   worker thread is installed marks the state ``frontend_closed=True``
+   but does NOT pop the registry entry.
 2. When the task ends, ``_dispose_if_closed`` pops the state AND
    ``printer.cleanup_tab`` is called (so per-tab printer state is
    torn down too).
@@ -32,22 +33,15 @@ import shutil
 import tempfile
 import threading
 
-import kiss.agents.sorcar.persistence as th
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 
 def _silent_server() -> AgentServer:
-    """``AgentServer`` whose printer.broadcast is a no-op (for tests).
-
-    Avoids polluting test stdout with JSON event lines while still
-    exercising the real registry / ``_subscribers`` / ``cleanup_tab``
-    machinery.
-    """
-    server = AgentServer()
-    server.printer.broadcast = lambda event: None  # type: ignore[assignment]
-    return server
+    """``AgentServer`` whose events go to memory, not stdout."""
+    return AgentServer(printer=MemoryPrinter())
 
 
 def _register(
@@ -76,24 +70,17 @@ class TestDeferredDisposal:
 
     def teardown_method(self) -> None:
         agent_state.agent_states.clear()
-        th._close_thread_db()
         restore_persistence(self.saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_close_tab_during_running_task_defers(self) -> None:
+    def test_close_tab_while_the_worker_is_installed_defers(self) -> None:
+        """A worker created but not yet started (``_cmd_run``'s startup window) is a task."""
         server = _silent_server()
         tab_id = "tab-defer"
         task_id = "task-defer"
-        state = _register(task_id, tab_id, is_task_active=True)
+        state = _register(task_id, tab_id)
         server.printer.subscribe_tab(task_id, tab_id)
-        release = threading.Event()
-
-        def fake() -> None:
-            release.wait(timeout=5)
-
-        thr = threading.Thread(target=fake, daemon=True)
-        state.task_thread = thr
-        thr.start()
+        state.task_thread = threading.Thread(target=print)
 
         server._close_tab(tab_id)
 
@@ -103,11 +90,8 @@ class TestDeferredDisposal:
         server._dispose_if_closed(tab_id)
         assert agent_state.get(task_id) is state
 
-        release.set()
-        thr.join(timeout=5)
         with server._state_lock:
             state.task_thread = None
-            state.is_task_active = False
         server.printer.cleanup_task(task_id)
         server._dispose_if_closed(tab_id)
 
@@ -129,13 +113,6 @@ class TestDeferredDisposal:
         server._dispose_if_closed(tab_id)
         assert agent_state.get(task_id) is None
 
-    def test_close_tab_idle_disposes_immediately(self) -> None:
-        server = _silent_server()
-        tab_id = "tab-idle"
-        _register("task-idle", tab_id)
-        server._close_tab(tab_id)
-        assert agent_state.get("task-idle") is None
-
     def test_dispose_if_closed_noop_when_not_flagged(self) -> None:
         server = _silent_server()
         tab_id = "tab-still-open"
@@ -145,7 +122,7 @@ class TestDeferredDisposal:
         server._dispose_if_closed(tab_id)
         assert agent_state.get("task-still-open") is state
 
-    def test_dispose_if_closed_idempotent_and_unknown_tab_safe(self) -> None:
+    def test_close_tab_idle_disposes_and_dispose_is_idempotent(self) -> None:
         server = _silent_server()
         server._dispose_if_closed("tab-never-existed")
         server._dispose_if_closed("")

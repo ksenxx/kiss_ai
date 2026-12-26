@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Shared sign-in tools and prompt for the Google Workspace agents.
+"""Shared sign-in tools, prompt and REST backend for the Google Workspace agents.
 
 Every Google agent (Gmail, Calendar, Drive, Docs, Sheets, Chat) signs in
 the same way: ``authenticate_<service>()`` opens Google's consent page
@@ -14,11 +14,17 @@ in the user's own browser, the page is approved there, and
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from typing import Any
 
+from kiss.agents.third_party_agents._channel_agent_utils import (
+    ToolMethodBackend,
+    dump_bounded,
+)
 from kiss.agents.third_party_agents._device_auth import connect_prompt
 from kiss.agents.third_party_agents._google_oauth import (
+    GoogleSession,
     clear_connection,
     connection_status,
     finish_connect,
@@ -26,6 +32,8 @@ from kiss.agents.third_party_agents._google_oauth import (
     is_connected,
     start_connect,
 )
+
+_TIMEOUT = 30
 
 
 def bad_segment(value: str, name: str) -> str | None:
@@ -48,6 +56,115 @@ def bad_segment(value: str, name: str) -> str | None:
             {"ok": False, "error": f"invalid {name}: must not contain path separators or '..'"}
         )
     return None
+
+
+def escape_drive_query(query: str) -> str:
+    """Escape a value for embedding in a Drive ``q`` single-quoted string.
+
+    Args:
+        query: Raw user-supplied search text.
+
+    Returns:
+        The text with backslashes and single quotes backslash-escaped.
+    """
+    return query.replace("\\", "\\\\").replace("'", "\\'")
+
+
+class GoogleRestBackend(ToolMethodBackend):
+    """Channel backend of a Google REST API that also lists the user's Drive files.
+
+    Talks to the API at ``base_url`` (and Drive v3 for listing) through a
+    :class:`GoogleSession`, which signs each request with the user's
+    Google token.  Outbound-only: there is no inbound message stream.
+    """
+
+    def __init__(self, service: str, label: str, base_url: str) -> None:
+        """Set up the backend of one Google service.
+
+        Args:
+            service: KISS service name, whose stored sign-in signs the requests.
+            label: Human-readable service label for the connection info.
+            base_url: The service's API root.
+        """
+        self._service = service
+        self._label = label
+        self._http: Any = GoogleSession(service)
+        self._base_url = base_url
+        self._drive_base_url = "https://www.googleapis.com/drive/v3"
+        self._request_lock = threading.Lock()
+        self._connection_info = ""
+
+    def connect(self) -> bool:
+        """Check that the service has a stored Google sign-in.
+
+        Returns:
+            True if a sign-in is stored.
+        """
+        if not is_connected(self._service):
+            self._connection_info = f"{self._label} is not connected. Please authenticate first."
+            return False
+        self._connection_info = f"{self._label} connected."
+        return True
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        params: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Issue an authenticated Google API request.
+
+        Args:
+            method: HTTP method (``"GET"``, ``"POST"``, or ``"PUT"``).
+            url: Full request URL.
+            params: Optional query parameters.
+            payload: Optional JSON body.
+
+        Returns:
+            ``{"ok": True, "result": <parsed JSON>}`` on success or
+            ``{"ok": False, "error": ...}`` on an HTTP error status.
+        """
+        with self._request_lock:
+            resp = self._http.request(method, url, params=params, json=payload, timeout=_TIMEOUT)
+        if resp.status_code >= 400:
+            return {"ok": False, "error": f"HTTP {resp.status_code}: {resp.text[:500]}"}
+        try:
+            result: Any = resp.json()
+        except ValueError:
+            result = resp.text
+        return {"ok": True, "result": result}
+
+    def _list_drive_files(self, mime_type: str, query: str, max_results: int) -> str:
+        """List the user's Drive files of one type, optionally filtered by name.
+
+        Args:
+            mime_type: The Google Workspace type of the files listed.
+            query: Optional substring to match against file names.
+            max_results: Maximum number of files to return.
+
+        Returns:
+            JSON string with ok status and files (id, name,
+            modifiedTime, webViewLink).
+        """
+        try:
+            q = f"mimeType='{mime_type}'"
+            if query:
+                q += f" and name contains '{escape_drive_query(query)}'"
+            resp = self._request(
+                "GET",
+                f"{self._drive_base_url}/files",
+                params={
+                    "q": q,
+                    "pageSize": max_results,
+                    "fields": "files(id,name,modifiedTime,webViewLink)",
+                },
+            )
+            if not resp["ok"]:
+                return json.dumps(resp)
+            return dump_bounded({"ok": True, "files": resp["result"].get("files", [])}, indent=None)
+        except Exception as e:
+            return json.dumps({"ok": False, "error": str(e)})
 
 
 def google_auth_prompt(service: str, label: str) -> str:

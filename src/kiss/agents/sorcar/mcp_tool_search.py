@@ -26,6 +26,10 @@ No server is deferred unless the user asks for it (:func:`upfront_tool_chars`,
 sees only the names sometimes picks the wrong tool, where the same
 model with every definition in view does not
 (``reports/mcp-tool-deferral.html`` has the measurements).
+
+The tools of the connected apps reach an agent through the same
+:class:`DeferredTools`, worded for apps
+(:mod:`kiss.agents.third_party_agents.app_tools`).
 """
 
 from __future__ import annotations
@@ -262,6 +266,25 @@ class DeferredTools:
             self.loaded[name] = call
         return f"{name}: {declared['description']}\narguments: {json.dumps(declared['parameters'])}"
 
+    def _no_match(self, query: str) -> str:
+        """Return the answer to a search for *query* that no tool matches."""
+        return (
+            f"No deferred MCP tool matches {query!r}. A tool that is not deferred needs "
+            "no lookup: call it directly, under its own name. The deferred tools are the "
+            f"ones listed in the description of {self.search_name}; to find one of those, "
+            "try other keywords."
+        )
+
+    def _unknown(self, name: str) -> str:
+        """Return the answer to a call of *name*, which is none of the tools."""
+        closest = ", ".join(self._ranked(name)[:3])
+        return (
+            f"Error: {name!r} is not a deferred MCP tool."
+            f"{f' Closest: {closest}.' if closest else ''} A tool that is not deferred "
+            f"does not go through {self.call_name}: call it directly, under its own name. "
+            f"The deferred tools are the ones listed in the description of {self.search_name}."
+        )
+
     def search(self, query: str, limit: int = DEFAULT_LIMIT) -> str:
         """Return the definitions of the deferred tools *query* names or describes.
 
@@ -286,12 +309,7 @@ class DeferredTools:
             ranked = self._ranked(query)
             matches, names = len(ranked), ranked[:limit]
         if not names:
-            return (
-                f"No deferred MCP tool matches {query!r}. A tool that is not deferred needs "
-                "no lookup: call it directly, under its own name. The deferred tools are the "
-                f"ones listed in the description of {self.search_name}; to find one of those, "
-                "try other keywords."
-            )
+            return self._no_match(query)
         note = (
             f"Showing {len(names)} of {matches} matches; name a tool exactly or raise "
             "limit for the others.\n\n"
@@ -315,13 +333,7 @@ class DeferredTools:
             deferred tool and for arguments that are no JSON object.
         """
         if name not in self.tools:
-            closest = ", ".join(self._ranked(name)[:3])
-            return (
-                f"Error: {name!r} is not a deferred MCP tool."
-                f"{f' Closest: {closest}.' if closest else ''} A tool that is not deferred "
-                f"does not go through {self.call_name}: call it directly, under its own name. "
-                f"The deferred tools are the ones listed in the description of {self.search_name}."
-            )
+            return self._unknown(name)
         agent, step = _response(current_tool_call())
         if not self._given_to(agent, name):
             return (

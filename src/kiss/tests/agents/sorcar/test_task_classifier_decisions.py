@@ -34,7 +34,8 @@ import json
 import os
 import threading
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -69,6 +70,9 @@ INPUT_TOKENS = 612
 OUTPUT_TOKENS = 5
 REPORTED_COST = 3.1e-05  # what the scripted endpoint says it charged (not the catalog rate)
 UPSTREAM_COST = 4.4e-05  # what the provider billed the user's own key for a ``byok`` state
+# A run model no provider serves: should a decisions-route test fall back
+# to the LLM classifier, the fallback fails at once instead of a paid call.
+RUN_MODEL = "kiss-test-unroutable-model"
 
 
 def _cached_decision(task: str) -> TaskClassification | None:
@@ -103,6 +107,7 @@ class _JevHandler(BaseHTTPRequestHandler):
     """
 
     requests: list[dict[str, Any]] = []
+    timeout = 10  # an accepted connection whose client stalls is dropped, not served forever
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return
@@ -176,36 +181,48 @@ def _llm_responder(verdict: str) -> Any:
 
 
 @pytest.fixture
-def env(monkeypatch: pytest.MonkeyPatch) -> Iterator[IsolatedKissHome]:
-    """Isolated KISS_HOME with the classifier on, a fake key, and a Jev replay.
+def home(monkeypatch: pytest.MonkeyPatch) -> Iterator[IsolatedKissHome]:
+    """Isolated KISS_HOME with the classifier and its decisions route on, memos empty.
+
+    ``classify_with_decisions`` is written explicitly so the route stays
+    on whatever the default is.
+    """
+    monkeypatch.setenv(_DISABLE_ENV, "0")
+    isolated = IsolatedKissHome("kiss-task-classifier-decisions-")
+    try:
+        isolated.write_config(classify_with_decisions=True)
+        clear_classification_cache()
+        yield isolated
+    finally:
+        clear_classification_cache()
+        isolated.cleanup()
+
+
+@pytest.fixture
+def env(
+    home: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[IsolatedKissHome]:
+    """The isolated *home* with a fake OpenRouter key and a Jev replay.
 
     Yields the isolated home; ``KISS_DECISIONS_BASE_URL`` points at the
     replay server and ``OPENROUTER_API_KEY`` is a placeholder the replay
     ignores, so the decisions route is enabled whatever the developer's
-    real keys are.  ``classify_with_decisions`` is written explicitly so
-    the route stays on whatever the default is.
+    real keys are.
     """
-    saved = os.environ.get(_DISABLE_ENV)
-    os.environ[_DISABLE_ENV] = "0"
-    isolated = IsolatedKissHome("kiss-task-classifier-decisions-")
-    isolated.write_config(classify_with_decisions=True)
-    clear_classification_cache()
     monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "test-key")
-    server = HTTPServer(("127.0.0.1", 0), _JevHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     _JevHandler.requests = []
-    monkeypatch.setenv(_BASE_URL_ENV, f"http://127.0.0.1:{server.server_port}/api")
-    try:
-        yield isolated
-    finally:
-        server.shutdown()
-        clear_classification_cache()
-        if saved is None:
-            os.environ.pop(_DISABLE_ENV, None)
-        else:
-            os.environ[_DISABLE_ENV] = saved
-        isolated.cleanup()
+    with ThreadingHTTPServer(("127.0.0.1", 0), _JevHandler) as server:
+        # The connection ``select`` announced may be gone by the accept: without
+        # a deadline the serving loop, and ``shutdown`` waiting for it, block for good.
+        server.socket.settimeout(0.5)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setenv(_BASE_URL_ENV, f"http://127.0.0.1:{server.server_port}/api")
+            yield home
+        finally:
+            server.shutdown()
+            thread.join(5)
 
 
 def _expected_cost() -> float:
@@ -223,7 +240,7 @@ def _expected_cost() -> float:
 def test_each_kind_maps_to_its_verdict(env: IsolatedKissHome, kind: str) -> None:
     """Every option of the ``kind`` question yields its documented verdict, catalog-priced."""
     task = f"kind:{kind} classify me"
-    outcome = classify_task(task=task, model_name="claude-haiku-4-5")
+    outcome = classify_task(task=task, model_name=RUN_MODEL)
     assert outcome.classification == TaskClassification(is_simple=_KIND_VERDICTS[kind])
     assert outcome.budget_used == pytest.approx(_expected_cost())
     assert outcome.tokens_used == INPUT_TOKENS + OUTPUT_TOKENS
@@ -240,15 +257,15 @@ def test_verdict_is_memoised_separately_from_the_llm_memo(env: IsolatedKissHome)
     """A repeat is served from the memo at zero cost; the LLM memo stays empty."""
     task = "kind:development add a flag"
     assert _cached_decision(task) is None
-    first = classify_task(task=task, model_name="claude-haiku-4-5")
+    first = classify_task(task=task, model_name=RUN_MODEL)
     assert first.classification == TaskClassification(is_simple=False)
     assert _cached_decision(task) is not None
-    second = classify_task(task=task, model_name="gpt-5.6-sol")  # any run model shares it
+    second = classify_task(task=task, model_name=RUN_MODEL + "-2")  # any run model shares it
     assert second.classification == first.classification
     assert (second.budget_used, second.tokens_used, second.steps) == (0.0, 0, 0)
     assert len(_JevHandler.requests) == 1
     # Keyed by the decisions criteria, not the LLM prompt.
-    assert cached_classification(task, "claude-haiku-4-5") is None
+    assert cached_classification(task, RUN_MODEL) is None
     assert cached_classification(
         task, DEFAULT_DECISIONS_MODEL, _decisions_model_config(), _DECISIONS_CRITERIA
     ) == first.classification
@@ -259,15 +276,22 @@ def test_memo_is_bound_to_the_decisions_endpoint(
 ) -> None:
     """A verdict memoised from one endpoint is not served for another."""
     task = "kind:simple what time is it"
-    classify_task(task=task, model_name="claude-haiku-4-5")
+    classify_task(task=task, model_name=RUN_MODEL)
     assert _cached_decision(task) is not None
     monkeypatch.setenv(_BASE_URL_ENV, os.environ[_BASE_URL_ENV] + "/other")
     assert _cached_decision(task) is None
 
 
-def test_cli_models_are_classified_by_decisions(env: IsolatedKissHome) -> None:
-    """``cc/*`` and ``codex/*`` runs get a Jev verdict like any other model."""
+def test_cli_models_are_classified_by_decisions(
+    env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``cc/*`` and ``codex/*`` runs get a Jev verdict like any other model.
+
+    ``PATH`` holds no CLI, so a fallback to the LLM classifier could not
+    start the developer's own ``claude`` (a paid turn).
+    """
     task = "kind:git_only push the branch"
+    monkeypatch.setenv("PATH", str(tmp_path))
     outcome = classify_task(task=task, model_name="cc/claude-fable-5")
     assert outcome.classification == TaskClassification(is_simple=True)
     assert len(_JevHandler.requests) == 1
@@ -276,7 +300,7 @@ def test_cli_models_are_classified_by_decisions(env: IsolatedKissHome) -> None:
 def test_task_is_truncated_before_it_is_sent(env: IsolatedKissHome) -> None:
     """The state sent to Jev is the truncated task, like the LLM prompt."""
     task = "kind:simple " + "x" * (CLASSIFIER_TASK_MAX_CHARS * 2)
-    outcome = classify_task(task=task, model_name="claude-haiku-4-5")
+    outcome = classify_task(task=task, model_name=RUN_MODEL)
     assert outcome.classification is not None
     state = _JevHandler.requests[0]["body"]["state"]
     assert state.endswith("[task truncated for classification]")
@@ -285,14 +309,14 @@ def test_task_is_truncated_before_it_is_sent(env: IsolatedKissHome) -> None:
 
 def test_response_without_usage_still_yields_a_verdict(env: IsolatedKissHome) -> None:
     """A usage-less response is a verdict at zero recorded spend."""
-    outcome = classify_task(task="no-usage build it", model_name="claude-haiku-4-5")
+    outcome = classify_task(task="no-usage build it", model_name=RUN_MODEL)
     assert outcome.classification == TaskClassification(is_simple=False)
     assert (outcome.budget_used, outcome.tokens_used, outcome.steps) == (0.0, 0, 0)
 
 
 def test_a_byok_verdict_is_charged_with_the_providers_own_bill(env: IsolatedKissHome) -> None:
     """On a BYOK request ``usage.cost`` is OpenRouter's fee only (December 2026 audit)."""
-    outcome = classify_task(task="byok rename a variable", model_name="claude-haiku-4-5")
+    outcome = classify_task(task="byok rename a variable", model_name=RUN_MODEL)
     assert outcome.classification == TaskClassification(is_simple=True)
     assert outcome.budget_used == pytest.approx(REPORTED_COST + UPSTREAM_COST)
     assert outcome.tokens_used == INPUT_TOKENS + OUTPUT_TOKENS
@@ -320,7 +344,7 @@ def test_low_confidence_choice_gets_the_conservative_verdict(env: IsolatedKissHo
     """A ``simple`` pick below the probability floor is treated as ambiguous (conservative)."""
     answers = _choice_answer("simple")
     answers["kind"]["probabilities"]["simple"] = CLASSIFIER_DECISIONS_MIN_PROBABILITY - 0.01
-    outcome = classify_task(task=_answers_state(answers), model_name="claude-haiku-4-5")
+    outcome = classify_task(task=_answers_state(answers), model_name=RUN_MODEL)
     assert outcome.classification == TaskClassification(is_simple=False)
     assert outcome.budget_used == pytest.approx(_expected_cost())
 
@@ -334,7 +358,7 @@ def test_probability_floor_applies_only_below_it(env: IsolatedKissHome) -> None:
     odd = _choice_answer("git_only")
     odd["kind"]["probabilities"] = {"git_only": "high"}
     for answers in (at_floor, without, odd):
-        outcome = classify_task(task=_answers_state(answers), model_name="claude-haiku-4-5")
+        outcome = classify_task(task=_answers_state(answers), model_name=RUN_MODEL)
         assert outcome.classification == TaskClassification(is_simple=True)
     assert len(_JevHandler.requests) == 3
 
@@ -387,13 +411,10 @@ def test_decisions_failure_falls_back_to_the_llm(env: IsolatedKissHome, state: s
 
 
 def test_unreachable_decisions_endpoint_falls_back(
-    env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch
+    env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch, refusing_port: int
 ) -> None:
     """A connection failure to the decisions API is a soft failure: the LLM decides."""
-    closed = HTTPServer(("127.0.0.1", 0), _JevHandler)
-    port = closed.server_port
-    closed.server_close()
-    monkeypatch.setenv(_BASE_URL_ENV, f"http://127.0.0.1:{port}/api")
+    monkeypatch.setenv(_BASE_URL_ENV, f"http://127.0.0.1:{refusing_port}/api")
     llm = StandInModelServer(_llm_responder('{"is_simple": false}'))
     try:
         outcome = classify_task(
@@ -468,7 +489,7 @@ def test_sorcar_agent_banks_the_decisions_spend(env: IsolatedKissHome) -> None:
     """``_classify_task_once`` records Jev's cost and tokens at zero steps; the fold banks them."""
     agent = SorcarAgent("decisions-classifier-wiring")
     verdict = agent._classify_task_once(
-        "claude-haiku-4-5", "kind:internet what is the weather", None, enabled_override=True
+        RUN_MODEL, "kind:internet what is the weather", None, enabled_override=True
     )
     assert verdict == TaskClassification(is_simple=False)
     spend = agent._classifier_spend
@@ -516,24 +537,14 @@ def test_sorcar_agent_banks_the_decisions_spend(env: IsolatedKissHome) -> None:
     ],
 )
 def test_live_jev_verdicts(
-    monkeypatch: pytest.MonkeyPatch, task: str, expected: TaskClassification
+    home: IsolatedKissHome,
+    monkeypatch: pytest.MonkeyPatch,
+    task: str,
+    expected: TaskClassification,
 ) -> None:
     """Against OpenRouter itself, Jev's kind criteria yield the expected verdicts."""
-    saved = os.environ.get(_DISABLE_ENV)
-    os.environ[_DISABLE_ENV] = "0"
     monkeypatch.delenv(_BASE_URL_ENV, raising=False)
-    isolated = IsolatedKissHome("kiss-task-classifier-decisions-live-")
-    isolated.write_config(classify_with_decisions=True)
-    clear_classification_cache()
-    try:
-        outcome = classify_task(task=task, model_name="claude-haiku-4-5")
-    finally:
-        clear_classification_cache()
-        if saved is None:
-            os.environ.pop(_DISABLE_ENV, None)
-        else:
-            os.environ[_DISABLE_ENV] = saved
-        isolated.cleanup()
+    outcome = classify_task(task=task, model_name=RUN_MODEL)
     assert outcome.classification == expected
     assert outcome.steps == 0
     assert 0 < outcome.budget_used < 0.001

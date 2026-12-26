@@ -48,12 +48,14 @@ const {installTokenisedCss} = require('./designTokens');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {
   POLL_MS,
+  clickTaskInfo,
   drawerOpen,
   pollCount,
   lastPoll,
   replyToPoll,
 } = require('./remote_drawer_helpers');
 const {chatTabs} = require('./history_helpers');
+const {registryLists} = require('./questionAnswers_helpers');
 const {swipeLeftToFileScreen} = require('./subagent_tab_helpers');
 const {
   VOICE_CFG,
@@ -104,6 +106,20 @@ function display(win, id) {
 }
 
 /**
+ * How the row of the text box stands: the height of its one grid row
+ * and whether the text box in it is seen.  Open it is ['1fr',
+ * 'visible'].  Under a file the row is not taken out of the page: it
+ * is closed, and hidden with the text box in it, ['0fr', 'hidden']
+ * (main.css #input-wrap).
+ */
+function textRow(win) {
+  return [
+    win.getComputedStyle(byId(win, 'input-wrap')).gridTemplateRows,
+    win.getComputedStyle(byId(win, 'task-input')).visibility,
+  ];
+}
+
+/**
  * Open the history sidebar from the burger, answer its getHistory with
  * *sessions* and return the rendered task rows.
  */
@@ -136,13 +152,6 @@ function startTaskOutOfCompactMode(win) {
   send(win, {type: 'setTaskText', text: 'do something'});
   send(win, {type: 'clear', chat_id: 'chat-1'});
   click(win, byId(win, 'compact-btn'));
-}
-
-/** Click the header of the Task Info line of the task on screen. */
-function clickTaskInfo(win) {
-  const hdr = win.document.querySelector('#output > #task-info > .tc-h');
-  assert.ok(hdr, 'the Task Info line stands in the chat');
-  click(win, hdr);
 }
 
 /**
@@ -197,14 +206,6 @@ function swipeToFileOfAnotherChat(win, name, beforeSwipe) {
 /** The tabs the page asked the daemon to stop. */
 function stopsPosted(posted) {
   return ofType(posted, 'stop').map(m => m.tabId);
-}
-
-/** The daemon's tab registry now lists the chat tabs *ids*. */
-function registryLists(win, ids) {
-  send(win, {
-    type: 'tabs_state',
-    tabs: ids.map(id => ({tabId: id, chatId: '', title: 'new chat'})),
-  });
 }
 
 async function main() {
@@ -457,7 +458,7 @@ async function main() {
     () => {
       const {win} = makePage();
       loadMainCss(win);
-      assert.notStrictEqual(display(win, 'input-wrap'), 'none');
+      assert.deepStrictEqual(textRow(win), ['1fr', 'visible']);
       assert.notStrictEqual(display(win, 'tricks-btn'), 'none');
       win.document.body.classList.add('content-tab-open');
       assert.notStrictEqual(
@@ -475,7 +476,7 @@ async function main() {
       // So does the button that folds the composer away, the first of
       // that row.
       assert.notStrictEqual(display(win, 'input-drawer-btn'), 'none');
-      assert.strictEqual(display(win, 'input-wrap'), 'none', 'no text box');
+      assert.deepStrictEqual(textRow(win), ['0fr', 'hidden'], 'no text box');
       assert.strictEqual(display(win, 'file-chips'), 'none');
       assert.strictEqual(display(win, 'autocomplete'), 'none');
       assert.strictEqual(
@@ -543,7 +544,7 @@ async function main() {
         'the inline hide applies again once the content tab closes',
       );
       container.style.display = '';
-      assert.notStrictEqual(display(win, 'input-wrap'), 'none');
+      assert.deepStrictEqual(textRow(win), ['1fr', 'visible']);
     },
   );
 
@@ -565,6 +566,9 @@ async function main() {
         'none',
         "no Stop for the owner's run: the chat swiped in from is idle",
       );
+      // The page's running look (body.task-running) goes with Stop.
+      const body = win.document.body;
+      assert.ok(!body.classList.contains('task-running'));
       send(win, {type: 'status', running: true, tabId: chat});
       assert.strictEqual(api.getActiveTabId(), file, 'the file stays');
       assert.strictEqual(
@@ -572,6 +576,7 @@ async function main() {
         'flex',
         'Stop shows once the chat swiped in from runs',
       );
+      assert.ok(body.classList.contains('task-running'));
       posted.length = 0;
       click(win, stop);
       assert.deepStrictEqual(
@@ -585,6 +590,7 @@ async function main() {
       );
       send(win, {type: 'status', running: false, tabId: chat});
       assert.strictEqual(stop.style.display, 'none', 'and goes with its run');
+      assert.ok(!body.classList.contains('task-running'));
 
       // That chat closes on another surface: the screen is handed to
       // the file's owner (the chat a swipe back now returns to), whose
@@ -606,6 +612,11 @@ async function main() {
         !stop.classList.contains('stopping'),
         'and its pending stop ends with the run',
       );
+      // Its next run ends with a terminal event alone: Stop goes too.
+      send(win, {type: 'status', running: true, tabId: owner});
+      assert.strictEqual(stop.style.display, 'flex');
+      send(win, {type: 'task_done', tabId: owner});
+      assert.strictEqual(stop.style.display, 'none', 'the run is over');
     },
   );
 

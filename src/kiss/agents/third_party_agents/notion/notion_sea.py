@@ -22,7 +22,6 @@ Usage::
 from __future__ import annotations
 
 import json
-import logging
 import threading
 from typing import Any
 from urllib.parse import quote
@@ -42,8 +41,6 @@ from kiss.agents.third_party_agents._channel_agent_utils import (
 )
 from kiss.core.browser_handoff import portal_handoff
 from kiss.core.config import kiss_home
-
-logger = logging.getLogger(__name__)
 
 _TIMEOUT = 30
 _NOTION_VERSION = "2022-06-28"
@@ -719,18 +716,20 @@ class NotionChannelBackend(ToolMethodBackend):
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
-    def notion_list_users(self, start_cursor: str = "") -> str:
+    def notion_list_users(self, start_cursor: str = "", page_size: int = 50) -> str:
         """List the users in the Notion workspace.
 
         Args:
             start_cursor: Pagination cursor from a previous call.
+            page_size: Maximum users to return (default 50); a result
+                marked truncated has no next_cursor: ask again with fewer.
 
         Returns:
             JSON string with ok status, users (id, name, type),
             next_cursor, and has_more.
         """
         try:
-            params: dict[str, str] = {}
+            params = {"page_size": str(page_size)}
             if start_cursor:
                 params["start_cursor"] = start_cursor
             data, err = self._request("GET", "/users", params=params)
@@ -778,12 +777,16 @@ class NotionChannelBackend(ToolMethodBackend):
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
-    def notion_get_comments(self, block_id: str, start_cursor: str = "") -> str:
+    def notion_get_comments(
+        self, block_id: str, start_cursor: str = "", page_size: int = 20
+    ) -> str:
         """List the unresolved comments on a page or block.
 
         Args:
             block_id: The page or block ID whose comments to list.
             start_cursor: Pagination cursor from a previous call.
+            page_size: Maximum comments to return (default 20); a result
+                marked truncated has no next_cursor: ask again with fewer.
 
         Returns:
             JSON string with ok status, comments (id, text,
@@ -793,7 +796,7 @@ class NotionChannelBackend(ToolMethodBackend):
             err = _bad_segment(block_id, "block_id")
             if err:
                 return err
-            params = {"block_id": block_id}
+            params = {"block_id": block_id, "page_size": str(page_size)}
             if start_cursor:
                 params["start_cursor"] = start_cursor
             data, req_err = self._request("GET", "/comments", params=params)
@@ -901,20 +904,26 @@ class NotionAgent(BaseChannelAgent):
                 return "token cannot be empty."
             from kiss.agents.third_party_agents.muse_auth._common import muse_auth_enabled
 
+            # A sign-in and a clear of this agent run whole under its wiring lock
+            # (taken before the config lock, as in _wire_deferred), so a clear
+            # never blanks the token of a sign-in stored while it ran.
             try:
-                if muse_auth_enabled():
-                    # The token replaces the vault entry in one step and never
-                    # touches config.json: a backend that connects meanwhile
-                    # finds the old or the new credential, never neither,
-                    # and a store the vault refuses leaves the old one.
-                    enroll_credential(
-                        _config.path, None, "notion", {"kind": "bearer", "token": token.strip()}
-                    )
-                    if not agent._backend.connect():  # pragma: no cover - just enrolled
-                        return json.dumps({"ok": False, "error": agent._backend._connection_info})
-                else:
-                    _config.save({"token": token.strip()})
-                    agent._backend._token = token.strip()
+                with agent._backend._wire_lock:
+                    if muse_auth_enabled():
+                        # The token replaces the vault entry in one step and never
+                        # touches config.json: a backend that connects meanwhile
+                        # finds the old or the new credential, never neither,
+                        # and a store the vault refuses leaves the old one.
+                        enroll_credential(
+                            _config.path, None, "notion", {"kind": "bearer", "token": token.strip()}
+                        )
+                        if not agent._backend.connect():  # pragma: no cover - just enrolled
+                            return json.dumps(
+                                {"ok": False, "error": agent._backend._connection_info}
+                            )
+                    else:
+                        _config.save({"token": token.strip()})
+                        agent._backend._token = token.strip()
             except Exception as e:
                 return json.dumps({"ok": False, "error": f"could not save config: {e}"})
             return json.dumps({"ok": True, "message": "Notion configured."})
@@ -925,8 +934,12 @@ class NotionAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            agent._backend._token = ""
-            clear_enrollment(_config.path, "notion")
+            # Only a clear that succeeded retires the backend: a failed one
+            # leaves the sign-in, and the backend keeps sending its token.
+            with agent._backend._wire_lock:
+                clear_enrollment(_config.path, "notion")
+                agent._backend._token = ""
+                agent._backend._muse = False
             return "Notion configuration cleared."
 
         return [check_notion_auth, authenticate_notion, clear_notion_auth]

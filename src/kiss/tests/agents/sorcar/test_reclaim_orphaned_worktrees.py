@@ -28,78 +28,24 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess
-import tempfile
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
-import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
     _git,
 )
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-
-
-def _redirect_db(tmpdir: str) -> tuple:
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore_db(saved: tuple) -> None:
-    th._close_thread_db()
-    (th._DB_PATH, th._KISS_DIR) = saved
-
-
-def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "test@test.com"],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "Test"],
-        capture_output=True, check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True, check=True,
-    )
-    return path
-
-
-def _patch_super_run(
-    return_value: str = "success: true\nsummary: test done\n",
-) -> Any:
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    original = parent_class.run
-
-    def fake_run(self_agent: Any, **kwargs: object) -> str:
-        # What a real task does: resolve work_dir, then call the
-        # ``create_worktree`` tool before its first edit.
-        self_agent.work_dir = str(Path(str(kwargs.get("work_dir") or ".")).resolve())
-        self_agent.create_worktree()
-        return return_value
-
-    parent_class.run = fake_run
-    return original
-
-
-def _unpatch_super_run(original: Any) -> None:
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    parent_class.run = original
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase, git, make_repo
+from kiss.tests.agents.sorcar.local_model_server import (
+    MODEL,
+    StreamingHandler,
+    finish_body,
+    serve,
+    tool_call_body,
+)
 
 
 def _plant_orphan_worktree(
@@ -157,15 +103,48 @@ def _plant_orphan_worktree(
     return wt_dir
 
 
-class TestReclaimStagedDirty:
+def _diverge(repo: Path, wt_dir: Path) -> None:
+    """Commit conflicting README edits in *wt_dir* and on *repo*'s main branch."""
+    (wt_dir / "README.md").write_text("worktree change\n")
+    GitWorktreeOps.stage_all(wt_dir)
+    assert GitWorktreeOps.commit_all(wt_dir, "wt edit")
+    (repo / "README.md").write_text("main change\n")
+    _git("add", "-A", cwd=repo)
+    _git("commit", "-m", "main edit", cwd=repo)
+
+
+def run_create_worktree_task(
+    agent: ChatSorcarAgent, prompt: str, repo: Path, **run_kwargs: Any
+) -> None:
+    """Run *agent* on *repo* against a local model that calls ``create_worktree``, then finishes.
+
+    Args:
+        agent: The agent to run.
+        prompt: The task's prompt.
+        repo: The task's work dir.
+        **run_kwargs: More keyword arguments for ``agent.run`` (a ``printer``).
+    """
+    script = [tool_call_body("create_worktree", {}, 1000), finish_body("done", 1000)]
+    with serve(script, StreamingHandler) as (url, _requests):
+        agent.run(
+            prompt_template=prompt, work_dir=str(repo), model_name=MODEL,
+            model_config={"base_url": url, "api_key": "local"}, max_steps=10,
+            max_budget=1.0, use_memory=False, verbose=False, web_tools=False, **run_kwargs,
+        )
+
+
+class RepoTest:
+    """Give every test a fresh ``self.repo`` inside its own ``self.tmpdir``."""
+
+    @pytest.fixture(autouse=True)
+    def _repo(self, tmp_path: Path) -> None:
+        """Create the repository under pytest's per-test temporary directory."""
+        self.tmpdir = str(tmp_path)
+        self.repo = make_repo(tmp_path / "repo")
+
+
+class TestReclaimStagedDirty(RepoTest):
     """Reclaim commits staged edits and merges them into main."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_reclaims_staged_worktree(self) -> None:
         wt_dir = _plant_orphan_worktree(
@@ -185,15 +164,8 @@ class TestReclaimStagedDirty:
         assert (self.repo / "staged_file.txt").exists()
 
 
-class TestReclaimUnstagedAndUntracked:
+class TestReclaimUnstagedAndUntracked(RepoTest):
     """Reclaim commits unstaged edits and merges them into main."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_reclaims_unstaged_worktree(self) -> None:
         wt_dir = _plant_orphan_worktree(
@@ -214,15 +186,8 @@ class TestReclaimUnstagedAndUntracked:
         assert (self.repo / "new_untracked.txt").exists()
 
 
-class TestReclaimWithBaseline:
+class TestReclaimWithBaseline(RepoTest):
     """Reclaim uses squash_merge_from_baseline when a baseline is saved."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_reclaims_with_baseline_commit(self) -> None:
         wt_dir = _plant_orphan_worktree(
@@ -241,15 +206,8 @@ class TestReclaimWithBaseline:
         assert not (self.repo / "baseline_marker.txt").exists()
 
 
-class TestReclaimTwoOrphans:
+class TestReclaimTwoOrphans(RepoTest):
     """Reclaim merges multiple orphans in one pass (repro of user's report)."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_two_orphan_worktrees_are_reclaimed(self) -> None:
         wt1 = _plant_orphan_worktree(
@@ -278,15 +236,8 @@ class TestReclaimTwoOrphans:
         )
 
 
-class TestReclaimSafetyGuards:
+class TestReclaimSafetyGuards(RepoTest):
     """Every safety guard preserves the worktree instead of merging it."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_skips_when_original_branch_no_longer_exists(self) -> None:
         wt_dir = _plant_orphan_worktree(
@@ -303,6 +254,7 @@ class TestReclaimSafetyGuards:
         # Main tree is on main, but the worktree was cut from a
         # different branch that still exists.
         _git("branch", "feature", cwd=self.repo)
+        assert GitWorktreeOps.branch_exists(self.repo, "feature")
         wt_dir = _plant_orphan_worktree(
             self.repo,
             "kiss/wt-1000-wrongbase",
@@ -363,36 +315,6 @@ class TestReclaimSafetyGuards:
         assert other_dir.exists()
         assert GitWorktreeOps.branch_exists(self.repo, "other")
 
-    def test_preserves_on_merge_conflict(self) -> None:
-        # Baseline captures the user's dirty state.  Then we commit a
-        # divergent change on main AFTER worktree creation so the
-        # cherry-pick has a real cross-branch conflict.
-        wt_dir = _plant_orphan_worktree(
-            self.repo, "kiss/wt-1000-conflict",
-            with_baseline=True,
-            dirty_kind="clean",
-        )
-        # Divergent commit inside the worktree.
-        (wt_dir / "README.md").write_text("worktree change\n")
-        GitWorktreeOps.stage_all(wt_dir)
-        assert GitWorktreeOps.commit_all(wt_dir, "wt edit")
-        # Divergent commit on main.
-        (self.repo / "README.md").write_text("main change\n")
-        _git("add", "-A", cwd=self.repo)
-        _git("commit", "-m", "main edit", cwd=self.repo)
-
-        reclaimed = GitWorktreeOps.reclaim_orphaned_worktrees(self.repo)
-
-        # Merge conflict → preserve.
-        assert reclaimed == 0
-        assert wt_dir.exists()
-        assert GitWorktreeOps.branch_exists(
-            self.repo, "kiss/wt-1000-conflict",
-        )
-        # Main tree returned to its committed state (no conflict
-        # markers dangling).
-        assert not GitWorktreeOps.has_uncommitted_changes(self.repo)
-
     def test_conflict_parks_worktree_so_later_passes_skip_it(
         self, caplog: pytest.LogCaptureFixture,
     ) -> None:
@@ -400,20 +322,21 @@ class TestReclaimSafetyGuards:
         for-review; the next pass skips it without re-running the
         failing merge."""
         branch = "kiss/wt-1000-conflict-once"
+        # The baseline is the cut point; the divergent commit on main
+        # after it gives the cherry-pick a real cross-branch conflict.
         wt_dir = _plant_orphan_worktree(
             self.repo, branch, with_baseline=True, dirty_kind="clean",
         )
-        (wt_dir / "README.md").write_text("worktree change\n")
-        GitWorktreeOps.stage_all(wt_dir)
-        assert GitWorktreeOps.commit_all(wt_dir, "wt edit")
-        (self.repo / "README.md").write_text("main change\n")
-        _git("add", "-A", cwd=self.repo)
-        _git("commit", "-m", "main edit", cwd=self.repo)
+        _diverge(self.repo, wt_dir)
 
         with caplog.at_level(logging.INFO, logger="kiss.agents.sorcar.git_worktree"):
             assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 0
             assert "returned conflict" in caplog.text
             assert GitWorktreeOps.load_preserve_marker(self.repo, branch)
+            assert wt_dir.exists()
+            assert GitWorktreeOps.branch_exists(self.repo, branch)
+            # Main is back at its committed state: no conflict markers left.
+            assert not GitWorktreeOps.has_uncommitted_changes(self.repo)
             caplog.clear()
             head = GitWorktreeOps.head_sha(self.repo)
             assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 0
@@ -427,12 +350,7 @@ class TestReclaimSafetyGuards:
         """The plain ``git merge --squash`` path parks a real conflict."""
         branch = "kiss/wt-1000-conflict-nobase"
         wt_dir = _plant_orphan_worktree(self.repo, branch, dirty_kind="clean")
-        (wt_dir / "README.md").write_text("worktree change\n")
-        GitWorktreeOps.stage_all(wt_dir)
-        assert GitWorktreeOps.commit_all(wt_dir, "wt edit")
-        (self.repo / "README.md").write_text("main change\n")
-        _git("add", "-A", cwd=self.repo)
-        _git("commit", "-m", "main edit", cwd=self.repo)
+        _diverge(self.repo, wt_dir)
 
         assert GitWorktreeOps.reclaim_orphaned_worktrees(self.repo) == 0
         assert GitWorktreeOps.load_preserve_marker(self.repo, branch)
@@ -599,15 +517,8 @@ class TestReclaimSafetyGuards:
         assert (self.repo / "legacy_recovered.txt").exists()
 
 
-class TestReclaimCleanWorktree:
+class TestReclaimCleanWorktree(RepoTest):
     """A clean worktree with a committed diff still gets merged and removed."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_committed_only_worktree_is_reclaimed(self) -> None:
         wt_dir = _plant_orphan_worktree(
@@ -660,17 +571,10 @@ class TestReclaimCleanWorktree:
         assert not (self.repo / "baseline_marker.txt").exists()
 
 
-class TestReclaimLegacySpare:
+class TestReclaimLegacySpare(RepoTest):
     """A pool spare of an older release (``branch.<name>.kiss-spare=1``,
     no ``kiss-original``) is discarded, never merged; one that was
     written to externally is preserved."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _plant_spare(self, branch: str) -> Path:
         wt_dir = self.repo / ".kiss-worktrees" / branch.replace("/", "_")
@@ -724,15 +628,8 @@ class TestReclaimLegacySpare:
             assert GitWorktreeOps.branch_exists(self.repo, branch)
 
 
-class TestRegisteredWorktreesHelper:
+class TestRegisteredWorktreesHelper(RepoTest):
     """Behaviour of the low-level parser."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_lists_main_and_kiss_worktrees(self) -> None:
         _plant_orphan_worktree(
@@ -750,24 +647,13 @@ class TestRegisteredWorktreesHelper:
         detached_dir = Path(self.tmpdir) / "detached"
         head = GitWorktreeOps.head_sha(self.repo)
         assert head is not None
-        subprocess.run(
-            ["git", "-C", str(self.repo), "worktree", "add", "--detach",
-             str(detached_dir), head],
-            capture_output=True, check=True,
-        )
+        git(self.repo, "worktree", "add", "--detach", str(detached_dir), head)
         pairs = GitWorktreeOps.registered_worktrees(self.repo)
         assert detached_dir not in {p for p, _ in pairs}
 
 
-class TestBranchConfigLoaders:
+class TestBranchConfigLoaders(RepoTest):
     """load_original_branch / load_baseline_commit are reciprocal to savers."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_load_missing_returns_none(self) -> None:
         assert GitWorktreeOps.load_original_branch(
@@ -791,21 +677,11 @@ class TestBranchConfigLoaders:
         ) == "deadbeef"
 
 
-class TestReclaimWiredIntoWorktreeAgent:
+class TestReclaimWiredIntoWorktreeAgent(TempDbTestBase):
     """End-to-end via ChatSorcarAgent: next task adopts orphans."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.db_saved = _redirect_db(self.tmpdir)
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-        self.original_run = _patch_super_run()
-
-    def teardown_method(self) -> None:
-        _unpatch_super_run(self.original_run)
-        _restore_db(self.db_saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_next_task_reclaims_orphans(self) -> None:
+        self.repo = make_repo(Path(self.tmpdir) / "repo")
         # Plant two orphan worktrees from a "dead" prior process.
         wt1 = _plant_orphan_worktree(
             self.repo, "kiss/wt-orphan-a", dirty_kind="staged",
@@ -819,7 +695,7 @@ class TestReclaimWiredIntoWorktreeAgent:
         # New agent runs a fresh task whose ``create_worktree`` call
         # reclaims orphans before creating its own worktree.
         agent = ChatSorcarAgent("test")
-        agent.run(prompt_template="task", work_dir=str(self.repo))
+        run_create_worktree_task(agent, "task", self.repo)
 
         # Orphans gone.
         assert not wt1.exists()

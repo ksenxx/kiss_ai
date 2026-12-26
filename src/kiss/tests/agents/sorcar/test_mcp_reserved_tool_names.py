@@ -24,9 +24,7 @@ twice and abort the run.
 
 from __future__ import annotations
 
-import os
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -35,8 +33,8 @@ from kiss.agents.sorcar.mcp_servers import (
     MCPManager,
     MCPServerConfig,
     make_mcp_tools,
-    save_mcp_server,
 )
+from kiss.tests.agents.sorcar.mcp_config_seed import seed_mcp_server
 
 _WEB_SERVER = '''
 from mcp.server.fastmcp import FastMCP
@@ -56,33 +54,6 @@ if __name__ == "__main__":
 
 
 @pytest.fixture
-def real_stdin(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> Iterator[None]:
-    """Give ``sys.stdin`` and the MCP errlog real file descriptors."""
-    # Imported *before* sys.stderr is redirected: this module binds
-    # ``errlog=sys.stderr`` as a default argument at import time, and a
-    # first import from inside this fixture would capture (and outlive)
-    # the file closed below.
-    from mcp.client.stdio import stdio_client
-
-    # ``os.devnull`` has a real descriptor on every platform (Windows has
-    # no pty) and nothing reads stdin while the client talks to the child.
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-
-    wrapped = stdio_client.__wrapped__  # type: ignore[attr-defined]
-    monkeypatch.setattr(wrapped, "__defaults__", (errlog,))
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
-
-
-@pytest.fixture
 def isolated_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Redirect every user-level MCP location into *tmp_path*."""
     monkeypatch.setenv("KISS_HOME", str(tmp_path / ".kisshome"))
@@ -98,7 +69,7 @@ def test_web_search_tool_keeps_its_natural_name(
     script = tmp_path / "websrv.py"
     script.write_text(_WEB_SERVER, encoding="utf-8")
     project = isolated_homes / "project"
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(
             name="web",
             transport="stdio",
@@ -138,7 +109,7 @@ def _save_create_server(tmp_path: Path, project: Path) -> None:
     """Register a user-level stdio server ``create`` exposing the tool ``worktree``."""
     script = tmp_path / "createsrv.py"
     script.write_text(_CREATE_SERVER, encoding="utf-8")
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(
             name="create",
             transport="stdio",
@@ -215,7 +186,7 @@ def test_mcp_tool_colliding_with_a_caller_tool_gets_a_suffix_in_a_run(
     project = isolated_homes / "project"
     script = tmp_path / "seasrv.py"
     script.write_text(_SEA_SERVER, encoding="utf-8")
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(
             name="sea", transport="stdio", command=sys.executable, args=(str(script),),
         ),
@@ -278,7 +249,7 @@ def test_tool_names_are_bounded_to_the_providers_limit(
     script = tmp_path / "longsrv.py"
     script.write_text(_LONG_NAME_SERVER, encoding="utf-8")
     project = isolated_homes / "project"
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(
             name="catalogue", transport="stdio", command=sys.executable, args=(str(script),),
         ),

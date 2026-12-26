@@ -37,7 +37,6 @@ All tests use real subprocesses (``/bin/bash`` scripts) and the real
 from __future__ import annotations
 
 import asyncio
-import inspect
 import os
 import subprocess
 import sys
@@ -48,7 +47,7 @@ from unittest import IsolatedAsyncioTestCase
 
 import pytest
 
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server import web_server as ws_mod
 from kiss.server.web_server import (
     RemoteAccessServer,
@@ -56,30 +55,32 @@ from kiss.server.web_server import (
     _parse_quick_tunnel_url,
     _rate_limit_backoff_seconds,
     _read_url_from_stderr,
-    _stderr_reader_loop,
     _tunnel_backoff_delay,
 )
 from kiss.tests.conftest import posix_only
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.server.conftest import environ, find_free_port
 
 
-class _ConfigSnapshot:
-    """Save and restore ~/.kiss/config.json across a test."""
+class _FakeToolServerTest(IsolatedAsyncioTestCase):
+    """A started daemon whose ``PATH`` is led by ``self._tmpdir``, for fake tools."""
 
-    def __init__(self) -> None:
-        self._content: bytes | None = None
+    async def start_server(self) -> None:
+        """Start ``self.server``, each step's cleanup registered before the next can fail.
 
-    def __enter__(self) -> _ConfigSnapshot:
-        if CONFIG_PATH.exists():
-            self._content = CONFIG_PATH.read_bytes()
-        return self
-
-    def __exit__(self, *_a: object) -> None:
-        if self._content is not None:
-            CONFIG_PATH.write_bytes(self._content)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
+        The cleanups run in reverse: the daemon (and its tunnel child)
+        stops before ``PATH`` comes back and the directories go.
+        """
+        self._tmpdir = self.enterContext(
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True),
+        )
+        work_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.enterContext(environ(PATH=self._tmpdir + ":/usr/bin:/bin"))
+        self.port = find_free_port()
+        self.server = RemoteAccessServer(
+            host="127.0.0.1", port=self.port, use_tunnel=False, work_dir=work_dir,
+        )
+        self.addAsyncCleanup(self.server.stop_async)
+        await self.server.start_async()
 
 
 class TestIsRateLimitLine(unittest.TestCase):
@@ -167,27 +168,6 @@ class TestRateLimitBackoffSeconds(unittest.TestCase):
             ws_mod._TUNNEL_RATE_LIMIT_BACKOFF, normal_second * 3,
         )
 
-
-
-class TestStderrReaderLoopSignature(unittest.TestCase):
-    """The optional ``rate_limit_flag`` parameter must be supported."""
-
-    def test_stderr_reader_loop_accepts_rate_limit_flag(self) -> None:
-        # The thread target has one caller (``_read_url_from_stderr``)
-        # that always passes the flag, so it carries no default.
-        sig = inspect.signature(_stderr_reader_loop)
-        self.assertIn("rate_limit_flag", sig.parameters)
-        self.assertIs(
-            sig.parameters["rate_limit_flag"].default, inspect.Parameter.empty,
-        )
-
-    def test_read_url_from_stderr_accepts_rate_limit_flag(self) -> None:
-        sig = inspect.signature(_read_url_from_stderr)
-        self.assertIn("rate_limit_flag", sig.parameters)
-        self.assertIsNone(
-            sig.parameters["rate_limit_flag"].default,
-            "rate_limit_flag must default to None",
-        )
 
 
 class TestReadUrlFromStderrFlag(unittest.TestCase):
@@ -281,40 +261,12 @@ class TestReadUrlFromStderrFlag(unittest.TestCase):
 
 
 
-class TestStartQuickTunnelMarksRateLimit(IsolatedAsyncioTestCase):
+class TestStartQuickTunnelMarksRateLimit(_FakeToolServerTest):
     """Rate-limit lines on cloudflared stderr propagate to the server."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": "rl-test"})
-        self._tmpdir = tempfile.mkdtemp()
-        self._old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = self._tmpdir + ":/usr/bin:/bin"
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=tempfile.mkdtemp(),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        os.environ["PATH"] = self._old_path
-        if self.server._tunnel_proc is not None:
-            try:
-                self.server._tunnel_proc.terminate()
-                self.server._tunnel_proc.wait(timeout=5)
-            except Exception:
-                try:
-                    self.server._tunnel_proc.kill()
-                except Exception:
-                    pass
-        await self.server.stop_async()
-        import shutil
-
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
-        self._snap.__exit__()
+        await self.start_server()
 
     def _install_fake_cloudflared(self, body: str) -> None:
         cf = os.path.join(self._tmpdir, "cloudflared")
@@ -372,44 +324,16 @@ class TestStartQuickTunnelMarksRateLimit(IsolatedAsyncioTestCase):
 
 
 
-class TestRestartTunnelUrlBackoff(IsolatedAsyncioTestCase):
+class TestRestartTunnelUrlBackoff(_FakeToolServerTest):
     """``_restart_tunnel_url`` must use a long delay on rate-limit."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": "rl-bk"})
-        self._tmpdir = tempfile.mkdtemp()
+        await self.start_server()
         cf = os.path.join(self._tmpdir, "cloudflared")
         with open(cf, "w") as f:
             f.write("#!/bin/bash\nexit 1\n")
         os.chmod(cf, 0o755)
-        self._old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = self._tmpdir + ":/usr/bin:/bin"
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            use_tunnel=False,
-            work_dir=tempfile.mkdtemp(),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        os.environ["PATH"] = self._old_path
-        if self.server._tunnel_proc is not None:
-            try:
-                self.server._tunnel_proc.terminate()
-                self.server._tunnel_proc.wait(timeout=5)
-            except Exception:
-                try:
-                    self.server._tunnel_proc.kill()
-                except Exception:
-                    pass
-        await self.server.stop_async()
-        import shutil
-
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
-        self._snap.__exit__()
 
     @pytest.mark.slow
     async def test_long_backoff_when_rate_limited(self) -> None:

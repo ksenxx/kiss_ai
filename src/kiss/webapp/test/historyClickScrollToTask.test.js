@@ -262,6 +262,8 @@ function testClickLoadsTaskNotInTranscript() {
 
 function testClickRowWithoutTaskIdJustSwitches() {
   const {win, posted, tabId} = setupTabWithNeighbour();
+  // Another tab is on screen, so only the click can bring chat-1 back.
+  twoTabs(win);
   const resumeBefore = resumeMessages(posted).length;
 
   clickTask(win, null, 'Untitled chat');
@@ -504,6 +506,41 @@ function testLaterClickEndsTheReadBack() {
   );
   assert.strictEqual(shownTask(win), 'Task Z');
   win.close();
+
+  // A new run in the tab ends it too: its transcript's next neighbour
+  // must not resume the search, nor make the task sent after the run
+  // continue the task clicked before it.
+  const next = setupTabWithNeighbour();
+  send(next.win, {
+    type: 'status',
+    running: true,
+    tabId: next.tabId,
+    startTs: Date.now(),
+  });
+  clickTask(next.win, 39, 'Task Y');
+  send(next.win, {type: 'clear', tabId: next.tabId, chat_id: 'chat-1'});
+  const before = ofType(next.posted, 'getAdjacentTask').length;
+  send(next.win, {
+    type: 'task_events',
+    tabId: next.tabId,
+    chat_id: 'chat-1',
+    task_id: '43',
+    task: 'Task C',
+    events: [{type: 'system_output', text: 'output of task C\n'}],
+  });
+  answerPrev(next.win, next.posted, next.tabId, {id: '42', title: 'Task B'});
+  assert.deepStrictEqual(
+    askedSince(next.posted, before).slice(1),
+    [],
+    'the new run ended the search for the task clicked before it',
+  );
+  send(next.win, {type: 'status', running: false, tabId: next.tabId});
+  assert.strictEqual(
+    submitPrompt(next.win, next.posted, 'go on').continueTaskId,
+    undefined,
+    'the task sent after the new run continues the chat last task',
+  );
+  next.win.close();
   console.log('PASS a later history click ends the read-back');
 }
 
@@ -940,6 +977,37 @@ function testNextTaskContinuesTheTaskScrolledTo() {
     'the task the daemon was asked for is the one it continues',
   );
   third.win.close();
+
+  // A click on a task already shown, while the replays of others are on
+  // their way: the tab stays on the newer click, and the late replays
+  // neither take it off the clicked task nor rebuild the transcript.
+  const late = setupTabWithNeighbour();
+  clickTask(late.win, 40, 'Task Z');
+  clickTask(late.win, 39, 'Task Y');
+  clickTask(late.win, 41, 'Task A');
+  assert.deepStrictEqual(
+    resumeMessages(late.posted).map(m => m.taskId),
+    [40, 39, 41],
+  );
+  for (const [id, task] of [
+    ['40', 'Task Z'],
+    ['39', 'Task Y'],
+    ['41', 'Task A'],
+  ]) {
+    assert.strictEqual(shownTask(late.win), 'Task A', 'before the replay of ' + id);
+    send(late.win, {
+      type: 'task_events',
+      tabId: late.tabId,
+      chat_id: 'chat-1',
+      task_id: id,
+      task,
+      events: [{type: 'system_output', text: 'output of ' + task + '\n'}],
+    });
+  }
+  assert.strictEqual(shownTask(late.win), 'Task A', 'the last click wins');
+  assert.ok(!late.O.textContent.includes('output of Task Z'), 'the superseded replay is dropped');
+  assert.ok(!late.O.textContent.includes('output of Task Y'), 'so is the one before');
+  late.win.close();
 
   // While the tab's task runs the tab stays on it: a click reads the
   // thread back to the clicked task, and what is typed is for the run.

@@ -30,8 +30,14 @@ function run(suite) {
       },
     );
     let out = '';
-    child.stdout.on('data', chunk => (out += chunk));
-    child.stderr.on('data', chunk => (out += chunk));
+    // A child that could not be started (no pid: EAGAIN, EMFILE, ...)
+    // emits 'error' and may have no pipes: a failure of its suite, not
+    // of the runner.  A started one always ends with 'close'.
+    child.stdout?.on('data', chunk => (out += chunk));
+    child.stderr?.on('data', chunk => (out += chunk));
+    child.on('error', err => {
+      if (!child.pid) resolve({suite, code: 1, out: `${out}${err}\n`});
+    });
     child.on('close', code => resolve({suite, code, out}));
   });
 }

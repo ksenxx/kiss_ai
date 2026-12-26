@@ -30,21 +30,21 @@ Covers:
   directory; now serialised by an ``fcntl`` lock with an atomic
   extract-to-temp + rename publish.
 
-No mocks/patches/fakes: real :class:`JsonPrinter` /
-:class:`AgentServer` / :class:`ChatSorcarAgent` subclasses (the
-same technique the existing server regression tests use), real
-threads, and the real sqlite persistence layer.
+No mocks/patches/fakes: real :class:`JsonPrinter` / :class:`AgentServer`
+subclasses, real :class:`ChatSorcarAgent` runs against a loopback
+stand-in model endpoint (no provider key needed), real threads, and
+the real sqlite persistence layer.
 """
 
 from __future__ import annotations
 
 import os
 import queue
-import random
 import sqlite3
 import threading
 import time
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -52,14 +52,18 @@ import pytest
 
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.persistence import _add_task
-from kiss.core.models.model_info import get_available_models
+from kiss.core.models.model_info import calculate_cost
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.file_index import FileIndexRegistry
 from kiss.server.json_printer import JsonPrinter, _BashState
 from kiss.server.server import AgentServer
 from kiss.tests.server.conftest import local_view
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
 
 
 class _CapturePrinter(JsonPrinter):
@@ -74,90 +78,62 @@ class _CapturePrinter(JsonPrinter):
         self.events.append(event)
 
 
-def _pop_states(*task_ids: str) -> None:
-    """Remove test-created entries from the global agent-state registry.
-
-    The run may have re-keyed the pre-registered state to the real
-    ``task_history`` id, so also drop any state whose tab was created
-    by this test (``w2``-prefixed tab ids).
-    """
-    for task_id in task_ids:
-        agent_state.unregister(task_id)
-    with agent_state.STATE_LOCK:
-        stale = [
-            st.task_id
-            for st in agent_state.snapshot()
-            if st.tab_id.startswith("w2")
-        ]
-        for key in stale:
-            agent_state.unregister(key)
+# The usage one stand-in model step records: the ``usage`` of
+# :func:`finish_response` priced as :data:`STANDIN_MODEL`.
+_USAGE = finish_response()["usage"]
+ONE_STEP_TOKENS = _USAGE["total_tokens"]
+ONE_STEP_COST = calculate_cost(
+    STANDIN_MODEL, _USAGE["prompt_tokens"], _USAGE["completion_tokens"],
+)
 
 
-
-class _ScriptedAgent(ChatSorcarAgent):
-    """Real agent subclass whose ``run`` allocates a real task row.
-
-    Mirrors exactly what the task_runner relies on from
-    :meth:`ChatSorcarAgent.run` under ``_skip_persistence=True``: a
-    fresh ``task_history`` row per call (via the real ``_add_task``),
-    ``_last_task_id`` updated under ``_task_id_lock``, the printer's
-    thread-local ``task_id`` set for the duration of the run and
-    cleared to ``""`` on exit, metric counters accumulated across
-    calls — and NO result/extra save of its own.
-    """
-
-    def run(self, *args: Any, **kwargs: Any) -> str:
-        """Allocate a task row, bump metrics, and return a YAML result."""
-        prompt_template = kwargs.get("prompt_template", "")
-        printer = kwargs.get("printer")
-        task_id, self._chat_id = _add_task(
-            prompt_template, chat_id=self._chat_id or "",
-        )
-        with self._task_id_lock:
-            self._last_task_id = task_id
-        if printer is not None:
-            printer._thread_local.task_id = str(task_id)
-        self.total_tokens_used = int(self.total_tokens_used or 0) + 100
-        self.budget_used = float(self.budget_used or 0.0) + 0.25
-        if printer is not None:
-            printer._thread_local.task_id = ""
-        return (
-            "success: true\n"
-            "is_continue: false\n"
-            f"summary: done {prompt_template}\n"
-        )
+def _finish(_request: dict[str, Any]) -> dict[str, Any]:
+    """Answer every model call with ``finish``."""
+    return finish_response()
 
 
-def _run_scripted_task(
-    tmp_path: Path, tab_id: str, prompt: str,
-) -> tuple[AgentServer, _CapturePrinter, _ScriptedAgent]:
-    """Run *prompt* through the real ``_run_task`` with a scripted agent."""
-    models = get_available_models()
-    if not models:
-        pytest.skip("no models configured in this environment")
-    printer = _CapturePrinter()
-    server = AgentServer(printer)
-    agent = _ScriptedAgent("Sorcar")
-    state = AgentState(
-        f"pre-{tab_id}", agent=agent, tab_id=tab_id, server_owned=True,
-    )
-    agent_state.register(state)
+@pytest.fixture
+def model_config() -> Iterator[dict[str, Any]]:
+    """The ``modelConfig`` of a loopback stand-in model answering ``finish``."""
+    model = StandInModelServer(_finish)
+    try:
+        yield model.model_config
+    finally:
+        model.stop()
+
+
+def _run_real_task(
+    server: AgentServer, model_config: dict[str, Any], tmp_path: Path,
+    state: AgentState, prompt: str,
+) -> None:
+    """Run *prompt* through the real ``_run_task`` on *state*'s tab with a real agent."""
+    state.agent = ChatSorcarAgent("Sorcar")
     server._run_task({
-        "tabId": tab_id,
+        "tabId": state.tab_id,
         "prompt": prompt,
         "workDir": str(tmp_path),
-        "model": models[0],
+        "model": STANDIN_MODEL,
+        "modelConfig": model_config,
+        "classifyTasks": False,
+        "useWorktree": False,
+        "autoCommit": False,
         "_state_key": state.task_id,
     })
-    return server, printer, agent
+
+
+def _tab_state(tab_id: str) -> AgentState:
+    """Register and return a server-owned state for the test tab *tab_id*."""
+    state = AgentState(f"pre-{tab_id}", tab_id=tab_id, server_owned=True)
+    agent_state.register(state)
+    return state
 
 
 def _fetch_rows(tasks: list[str]) -> dict[str, tuple[Any, ...]]:
-    """Fetch (result, start_ts, end_ts, tokens, cost) per task text."""
+    """Fetch (result, start_ts, end_ts, tokens, cost, steps) per task text."""
     conn = sqlite3.connect(str(persistence._DB_PATH))
     try:
         rows = conn.execute(
-            "SELECT task, result, start_ts, end_ts, tokens, cost "
+            "SELECT task, result, start_ts, end_ts, tokens, cost, steps "
             "FROM task_history WHERE task IN ({})".format(
                 ",".join("?" * len(tasks)),
             ),
@@ -168,73 +144,52 @@ def _fetch_rows(tasks: list[str]) -> dict[str, tuple[Any, ...]]:
     return {r[0]: r[1:] for r in rows}
 
 
-def test_f2_every_subtask_row_gets_result_and_extra(tmp_path: Path) -> None:
-    tab_id = "w2f2-tab"
+def test_f2_every_subtask_row_gets_result_and_extra(
+    tmp_path: Path, model_config: dict[str, Any],
+) -> None:
+    """Each subtask row (and a single-task row) carries its own result and usage."""
+    server = AgentServer(_CapturePrinter())
+    single_tab, multi_tab = _tab_state("w2f2s-tab"), _tab_state("w2f2-tab")
     try:
-        _run_scripted_task(
-            tmp_path,
-            tab_id,
+        _run_real_task(server, model_config, tmp_path, single_tab, "w2f2 single gamma")
+        _run_real_task(
+            server, model_config, tmp_path, multi_tab,
             "<task>w2f2 alpha one</task>\n<task>w2f2 beta two</task>",
         )
-        rows = _fetch_rows(["w2f2 alpha one", "w2f2 beta two"])
-        assert set(rows) == {"w2f2 alpha one", "w2f2 beta two"}
-        for task_text, (result, start_ts, end_ts, tokens, cost) in rows.items():
-            assert result == f"done {task_text}", task_text
+        rows = _fetch_rows(["w2f2 single gamma", "w2f2 alpha one", "w2f2 beta two"])
+        assert len(rows) == 3, rows
+        for task_text, (result, start_ts, end_ts, tokens, cost, steps) in rows.items():
+            assert result == "<p>done</p>", task_text
             assert start_ts > 0, task_text
             assert end_ts >= start_ts, task_text
-            assert tokens == 100, task_text
-            assert cost == pytest.approx(0.25), task_text
+            # Every row holds its own one-step run's usage, not zero and
+            # not the cumulative total of the prompt.
+            assert (tokens, steps) == (ONE_STEP_TOKENS, 1), task_text
+            assert cost == pytest.approx(ONE_STEP_COST), task_text
     finally:
-        _pop_states(f"pre-{tab_id}")
-
-
-def test_f2_single_task_persistence_unchanged(tmp_path: Path) -> None:
-    tab_id = "w2f2s-tab"
-    try:
-        _run_scripted_task(tmp_path, tab_id, "w2f2 single gamma")
-        rows = _fetch_rows(["w2f2 single gamma"])
-        (result, start_ts, end_ts, tokens, cost) = rows["w2f2 single gamma"]
-        assert result == "done w2f2 single gamma"
-        assert start_ts > 0
-        assert end_ts >= start_ts
-        assert tokens == 100
-        assert cost == pytest.approx(0.25)
-    finally:
-        _pop_states(f"pre-{tab_id}")
-
+        # The run re-keys a state to its task row: remove it by its
+        # current key, and only that object.
+        agent_state.unregister(single_tab.task_id, single_tab)
+        agent_state.unregister(multi_tab.task_id, multi_tab)
 
 
 def test_f6_task_cleanup_leaves_fallback_bash_state_alone(
-    tmp_path: Path,
+    tmp_path: Path, model_config: dict[str, Any],
 ) -> None:
-    tab_id = "w2f6-tab"
+    state = _tab_state("w2f6-tab")
     try:
-        models = get_available_models()
-        if not models:
-            pytest.skip("no models configured in this environment")
         printer = _CapturePrinter()
         server = AgentServer(printer)
         fallback = _BashState()
         fallback.streamed = True
         fallback.buffer.append("pending task-less output")
         printer._bash_states[""] = fallback
-        agent = _ScriptedAgent("Sorcar")
-        state = AgentState(
-            f"pre-{tab_id}", agent=agent, tab_id=tab_id, server_owned=True,
-        )
-        agent_state.register(state)
-        server._run_task({
-            "tabId": tab_id,
-            "prompt": "w2f6 reset probe",
-            "workDir": str(tmp_path),
-            "model": models[0],
-            "_state_key": state.task_id,
-        })
+        _run_real_task(server, model_config, tmp_path, state, "w2f6 reset probe")
+        assert _fetch_rows(["w2f6 reset probe"]), "the task never ran"
         assert fallback.streamed is True
         assert fallback.buffer == ["pending task-less output"]
     finally:
-        _pop_states(f"pre-{tab_id}")
-
+        agent_state.unregister(state.task_id, state)
 
 
 class _BlockingBroadcastPrinter(JsonPrinter):
@@ -316,9 +271,11 @@ def test_f9_ask_user_question_waits_on_resolved_queue() -> None:
     server = AgentServer(printer=printer)
     tab_id = "w2f9-tab"
     task_key = "990901"
+    stop = threading.Event()
+    worker: threading.Thread | None = None
+    state = AgentState(task_key, tab_id=tab_id, server_owned=True)
+    agent_state.register(state)
     try:
-        state = AgentState(task_key, tab_id=tab_id, server_owned=True)
-        agent_state.register(state)
         q1: queue.Queue[str] = queue.Queue(maxsize=1)
         state.user_answer_queue = q1
         printer.subscribe_tab(task_key, tab_id)
@@ -327,14 +284,15 @@ def test_f9_ask_user_question_waits_on_resolved_queue() -> None:
 
         def agent_thread() -> None:
             printer._thread_local.task_id = task_key
-            printer._thread_local.stop_event = threading.Event()
+            printer._thread_local.stop_event = stop
             try:
                 outcome["answer"] = server._ask_user_question("Proceed?")
             except BaseException as exc:  # pragma: no cover — fail path
                 outcome["error"] = exc
 
-        worker = threading.Thread(target=agent_thread, daemon=True)
-        worker.start()
+        thread = threading.Thread(target=agent_thread, daemon=True)
+        thread.start()
+        worker = thread  # only a started thread is joined on cleanup
         assert printer.ask_user_sent.wait(timeout=5)
         q2: queue.Queue[str] = queue.Queue(maxsize=1)
         state.user_answer_queue = q2
@@ -347,8 +305,16 @@ def test_f9_ask_user_question_waits_on_resolved_queue() -> None:
         )
         assert outcome.get("answer") == "yes-go-ahead"
     finally:
-        _pop_states(task_key)
-
+        stop.set()  # a worker still waiting (the regression) raises out of its wait
+        printer.release_ask_user.set()
+        try:
+            if worker is not None:
+                worker.join(timeout=10)
+        finally:
+            agent_state.unregister(state.task_id, state)
+    assert worker is not None and not worker.is_alive(), (
+        "the ask-user worker ignored its stop event"
+    )
 
 
 class _WorkDirPrinter(_CapturePrinter):
@@ -409,23 +375,35 @@ def test_f13_concurrent_save_config_is_serialised(tmp_path: Path) -> None:
         d = str(tmp_path / f"proj{i}")
         os.makedirs(d)
         dirs.append(d)
+    start = threading.Barrier(2, timeout=10)
+    errors: list[BaseException] = []
+    done: list[int] = []
 
     def save(i: int) -> None:
-        time.sleep(random.random() * 0.05)
-        server._cmd_save_config({
-            "config": {"work_dir": dirs[i], "use_web_browser": bool(i)},
-        })
+        try:
+            start.wait()
+            server._cmd_save_config({
+                "config": {"work_dir": dirs[i], "use_web_browser": bool(i)},
+            })
+            done.append(i)
+        except BaseException as exc:  # pragma: no cover — fail path
+            errors.append(exc)
 
     threads = [
         threading.Thread(target=save, args=(i,), daemon=True)
         for i in range(2)
     ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10)
-    registry.stop()
-    assert all(not t.is_alive() for t in threads)
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert all(not t.is_alive() for t in threads)
+    finally:
+        start.abort()
+        registry.stop()
+    assert errors == []
+    assert sorted(done) == [0, 1], "both saves must complete"
     cfg = load_config()
     assert server.work_dir in dirs
     assert printer.work_dir == server.work_dir
@@ -447,7 +425,7 @@ def _make_model_zip(src_dir: Path, model_name: str) -> Path:
 
 
 def test_f12_concurrent_model_download_is_safe(tmp_path: Path) -> None:
-    from kiss.server.speech import _ensure_downloaded_model
+    from kiss.server import speech
 
     model_name = "vosk-model-test-w2f12"
     zip_path = _make_model_zip(tmp_path / "src", model_name)
@@ -455,12 +433,15 @@ def test_f12_concurrent_model_download_is_safe(tmp_path: Path) -> None:
     models_dir = tmp_path / "models"
     errors: list[BaseException] = []
     results: list[Path] = []
+    start = threading.Barrier(6, timeout=30)
 
     def worker() -> None:
         try:
-            time.sleep(random.random() * 0.05)
+            start.wait()
             results.append(
-                _ensure_downloaded_model(models_dir, model_name, url),
+                speech.download_once(
+                    url, models_dir / model_name, speech._publish_model_zip,
+                ),
             )
         except BaseException as exc:  # pragma: no cover — fail path
             errors.append(exc)

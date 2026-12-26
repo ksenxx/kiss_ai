@@ -18,14 +18,6 @@ from kiss.server.json_printer import (
 )
 
 
-def _start(printer: JsonPrinter) -> None:
-    printer.start_recording()
-
-
-def _drain(printer: JsonPrinter) -> list[dict]:
-    return printer.stop_recording()
-
-
 class TestCoalesceEvents(unittest.TestCase):
     def test_no_merge_missing_text_in_current(self):
         events = [
@@ -39,16 +31,16 @@ class TestCoalesceEvents(unittest.TestCase):
 class TestUnknownPrintType(unittest.TestCase):
     def test_unknown_type_records_nothing(self):
         p = JsonPrinter()
-        _start(p)
+        p.start_recording()
         p.print(SimpleNamespace(unknown_attr="value"), type="no_such_type")
-        assert _drain(p) == []
+        assert p.stop_recording() == []
 
     def test_record_types_keep_their_fields(self):
         # the provider's applied context edits are a record like a compaction:
         # the keyword fields are the event, persisted as given
         p = JsonPrinter()
         p.adopt_thread_binding("task-edits")
-        _start(p)
+        p.start_recording()
         edits = [{"type": "clear_tool_uses_20250919", "cleared_tool_uses": 10,
                   "cleared_input_tokens": 80770}]
         try:
@@ -101,7 +93,7 @@ class TestUsageInfoReplayed(unittest.TestCase):
     def test_usage_info_in_stopped_recording(self):
         p = JsonPrinter()
         p._thread_local.task_id = "t-usage"
-        _start(p)
+        p.start_recording()
         p.print(
             "Steps: 3/100, Total tokens: 1,234, Budget: $0.5000/$10.00, ",
             type="usage_info",
@@ -109,7 +101,7 @@ class TestUsageInfoReplayed(unittest.TestCase):
             cost="$0.5000",
             total_steps=3,
         )
-        events = _drain(p)
+        events = p.stop_recording()
         usage = [e for e in events if e.get("type") == "usage_info"]
         assert len(usage) == 1
         assert usage[0]["total_tokens"] == 1234
@@ -119,7 +111,7 @@ class TestUsageInfoReplayed(unittest.TestCase):
     def test_usage_info_in_peeked_recording(self):
         p = JsonPrinter()
         p._thread_local.task_id = "t-usage-peek"
-        _start(p)
+        p.start_recording()
         p.print(
             "Steps: 7/100, Total tokens: 42, Budget: $0.0100/$10.00, ",
             type="usage_info",

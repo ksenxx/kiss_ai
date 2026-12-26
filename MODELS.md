@@ -1,25 +1,25 @@
 # Models in the bundled catalog
 
-KISS Sorcar ships a catalog of **1225 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
+KISS Sorcar ships a catalog of **1304 models** across **7 provider categories**, with built-in prices, context lengths, and capability flags (`fc` function calling, `gen` generation, `emb` embedding, `dec` typed decisions via OpenRouter's `/api/alpha/decisions`). The source of truth is [src/kiss/core/models/MODEL_INFO.json](src/kiss/core/models/MODEL_INFO.json); `uv run python -m kiss.scripts.update_models` refreshes that file and rewrites the counts and lists below, so do not edit them by hand. Models are grouped by the provider that routes them (whose API key or CLI serves the model). How costs are computed from these prices is described in [README.md](README.md#models-supported).
 
 The Amazon Bedrock entries (`bedrock/<Bedrock model or inference-profile id>`, such as `bedrock/us.anthropic.claude-opus-4-6-v1`, `bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0` or `bedrock/us.openai.gpt-6-astra`) are the Claude and OpenAI GPT ids the updater found in its AWS region (`AWS_REGION`, default `us-east-1`): the system-defined cross-region inference profiles and any Claude foundation model id that accepts on-demand calls there. Each one is a copy of its `claude-*` or `gpt-*` entry (same context length, capabilities and effort suffixes: `-low`/`-medium`/`-high`/`-max` for Claude, `-low`/`-medium`/`-high`/`-xhigh` for GPT) with the prices scaled by Bedrock's regional premium: a `global.` profile costs the same as the direct entry, a geographic (`us.`, `eu.`, `apac.`, `jp.`, `au.`) or in-region (`anthropic.`, `openai.`) id of a Claude 4.5-or-later model or of a GPT model 10% more. GPT-5.5 and GPT-5.4 have one Bedrock on-demand rate (the 10%-higher one) on every profile, `global.` included. In AWS GovCloud (US), Claude costs 20% more and OpenAI GPT 32% more than the direct entry. Configure `AWS_BEARER_TOKEN_BEDROCK` or an `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` pair, plus `AWS_REGION`, to use them; re-running the updater on a machine in another region relists the ids that region serves. An id the region serves that is not in the catalog can still be used by name or added under Settings → Custom Models.
 
 | Provider category | Catalog entries |
 |---|---:|
 | OpenAI | 147 |
-| Anthropic | 80 |
-| Amazon Bedrock (`bedrock/*`) | 256 |
-| Gemini | 72 |
-| OpenRouter | 578 |
-| Claude Code CLI (`cc/*`) | 78 |
+| Anthropic | 92 |
+| Amazon Bedrock (`bedrock/*`) | 299 |
+| Gemini | 77 |
+| OpenRouter | 585 |
+| Claude Code CLI (`cc/*`) | 90 |
 | Codex CLI (`codex/*`) | 14 |
 
 Current catalog capability totals:
 
-- **1167** generation-capable models
-- **1041** function-calling-capable models
+- **1248** generation-capable models
+- **1125** function-calling-capable models
 - **6** embedding models
-- **46** decision models
+- **44** decision models
 
 Full model list:
 
@@ -177,7 +177,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>Anthropic (80)</strong></summary>
+<summary><strong>Anthropic (92)</strong></summary>
 
 - `claude-fable-5`
 - `claude-fable-5-1`
@@ -237,6 +237,12 @@ Full model list:
 - `claude-opus-5-5-max`
 - `claude-opus-5-5-medium`
 - `claude-opus-5-5-xhigh`
+- `claude-opus-5-6`
+- `claude-opus-5-6-high`
+- `claude-opus-5-6-low`
+- `claude-opus-5-6-max`
+- `claude-opus-5-6-medium`
+- `claude-opus-5-6-xhigh`
 - `claude-opus-5-high`
 - `claude-opus-5-low`
 - `claude-opus-5-max`
@@ -254,6 +260,12 @@ Full model list:
 - `claude-sonnet-5-5-max`
 - `claude-sonnet-5-5-medium`
 - `claude-sonnet-5-5-xhigh`
+- `claude-sonnet-5-6`
+- `claude-sonnet-5-6-high`
+- `claude-sonnet-5-6-low`
+- `claude-sonnet-5-6-max`
+- `claude-sonnet-5-6-medium`
+- `claude-sonnet-5-6-xhigh`
 - `claude-sonnet-5-high`
 - `claude-sonnet-5-low`
 - `claude-sonnet-5-max`
@@ -263,7 +275,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>Amazon Bedrock (bedrock/*) (256)</strong></summary>
+<summary><strong>Amazon Bedrock (bedrock/*) (299)</strong></summary>
 
 - `bedrock/global.anthropic.claude-fable-5`
 - `bedrock/global.anthropic.claude-fable-5-1`
@@ -272,6 +284,12 @@ Full model list:
 - `bedrock/global.anthropic.claude-fable-5-1-max`
 - `bedrock/global.anthropic.claude-fable-5-1-medium`
 - `bedrock/global.anthropic.claude-fable-5-1-xhigh`
+- `bedrock/global.anthropic.claude-fable-5-2`
+- `bedrock/global.anthropic.claude-fable-5-2-high`
+- `bedrock/global.anthropic.claude-fable-5-2-low`
+- `bedrock/global.anthropic.claude-fable-5-2-max`
+- `bedrock/global.anthropic.claude-fable-5-2-medium`
+- `bedrock/global.anthropic.claude-fable-5-2-xhigh`
 - `bedrock/global.anthropic.claude-fable-5-high`
 - `bedrock/global.anthropic.claude-fable-5-low`
 - `bedrock/global.anthropic.claude-fable-5-max`
@@ -312,12 +330,17 @@ Full model list:
 - `bedrock/global.anthropic.claude-opus-5-5-max`
 - `bedrock/global.anthropic.claude-opus-5-5-medium`
 - `bedrock/global.anthropic.claude-opus-5-5-xhigh`
+- `bedrock/global.anthropic.claude-opus-5-6`
+- `bedrock/global.anthropic.claude-opus-5-6-high`
+- `bedrock/global.anthropic.claude-opus-5-6-low`
+- `bedrock/global.anthropic.claude-opus-5-6-max`
+- `bedrock/global.anthropic.claude-opus-5-6-medium`
+- `bedrock/global.anthropic.claude-opus-5-6-xhigh`
 - `bedrock/global.anthropic.claude-opus-5-high`
 - `bedrock/global.anthropic.claude-opus-5-low`
 - `bedrock/global.anthropic.claude-opus-5-max`
 - `bedrock/global.anthropic.claude-opus-5-medium`
 - `bedrock/global.anthropic.claude-opus-5-xhigh`
-- `bedrock/global.anthropic.claude-sonnet-4-20250514-v1:0`
 - `bedrock/global.anthropic.claude-sonnet-4-5-20250929-v1:0`
 - `bedrock/global.anthropic.claude-sonnet-4-6`
 - `bedrock/global.anthropic.claude-sonnet-4-6-high`
@@ -331,6 +354,12 @@ Full model list:
 - `bedrock/global.anthropic.claude-sonnet-5-5-max`
 - `bedrock/global.anthropic.claude-sonnet-5-5-medium`
 - `bedrock/global.anthropic.claude-sonnet-5-5-xhigh`
+- `bedrock/global.anthropic.claude-sonnet-5-6`
+- `bedrock/global.anthropic.claude-sonnet-5-6-high`
+- `bedrock/global.anthropic.claude-sonnet-5-6-low`
+- `bedrock/global.anthropic.claude-sonnet-5-6-max`
+- `bedrock/global.anthropic.claude-sonnet-5-6-medium`
+- `bedrock/global.anthropic.claude-sonnet-5-6-xhigh`
 - `bedrock/global.anthropic.claude-sonnet-5-high`
 - `bedrock/global.anthropic.claude-sonnet-5-low`
 - `bedrock/global.anthropic.claude-sonnet-5-max`
@@ -392,8 +421,11 @@ Full model list:
 - `bedrock/global.openai.gpt-6.2-sol-low`
 - `bedrock/global.openai.gpt-6.2-sol-medium`
 - `bedrock/global.openai.gpt-6.2-sol-xhigh`
-- `bedrock/us.anthropic.claude-3-haiku-20240307-v1:0`
-- `bedrock/us.anthropic.claude-3-sonnet-20240229-v1:0`
+- `bedrock/global.openai.gpt-6.3-astra`
+- `bedrock/global.openai.gpt-6.3-astra-high`
+- `bedrock/global.openai.gpt-6.3-astra-low`
+- `bedrock/global.openai.gpt-6.3-astra-medium`
+- `bedrock/global.openai.gpt-6.3-astra-xhigh`
 - `bedrock/us.anthropic.claude-fable-5`
 - `bedrock/us.anthropic.claude-fable-5-1`
 - `bedrock/us.anthropic.claude-fable-5-1-high`
@@ -401,6 +433,12 @@ Full model list:
 - `bedrock/us.anthropic.claude-fable-5-1-max`
 - `bedrock/us.anthropic.claude-fable-5-1-medium`
 - `bedrock/us.anthropic.claude-fable-5-1-xhigh`
+- `bedrock/us.anthropic.claude-fable-5-2`
+- `bedrock/us.anthropic.claude-fable-5-2-high`
+- `bedrock/us.anthropic.claude-fable-5-2-low`
+- `bedrock/us.anthropic.claude-fable-5-2-max`
+- `bedrock/us.anthropic.claude-fable-5-2-medium`
+- `bedrock/us.anthropic.claude-fable-5-2-xhigh`
 - `bedrock/us.anthropic.claude-fable-5-high`
 - `bedrock/us.anthropic.claude-fable-5-low`
 - `bedrock/us.anthropic.claude-fable-5-max`
@@ -442,6 +480,12 @@ Full model list:
 - `bedrock/us.anthropic.claude-opus-5-5-max`
 - `bedrock/us.anthropic.claude-opus-5-5-medium`
 - `bedrock/us.anthropic.claude-opus-5-5-xhigh`
+- `bedrock/us.anthropic.claude-opus-5-6`
+- `bedrock/us.anthropic.claude-opus-5-6-high`
+- `bedrock/us.anthropic.claude-opus-5-6-low`
+- `bedrock/us.anthropic.claude-opus-5-6-max`
+- `bedrock/us.anthropic.claude-opus-5-6-medium`
+- `bedrock/us.anthropic.claude-opus-5-6-xhigh`
 - `bedrock/us.anthropic.claude-opus-5-high`
 - `bedrock/us.anthropic.claude-opus-5-low`
 - `bedrock/us.anthropic.claude-opus-5-max`
@@ -460,6 +504,12 @@ Full model list:
 - `bedrock/us.anthropic.claude-sonnet-5-5-max`
 - `bedrock/us.anthropic.claude-sonnet-5-5-medium`
 - `bedrock/us.anthropic.claude-sonnet-5-5-xhigh`
+- `bedrock/us.anthropic.claude-sonnet-5-6`
+- `bedrock/us.anthropic.claude-sonnet-5-6-high`
+- `bedrock/us.anthropic.claude-sonnet-5-6-low`
+- `bedrock/us.anthropic.claude-sonnet-5-6-max`
+- `bedrock/us.anthropic.claude-sonnet-5-6-medium`
+- `bedrock/us.anthropic.claude-sonnet-5-6-xhigh`
 - `bedrock/us.anthropic.claude-sonnet-5-high`
 - `bedrock/us.anthropic.claude-sonnet-5-low`
 - `bedrock/us.anthropic.claude-sonnet-5-max`
@@ -521,11 +571,16 @@ Full model list:
 - `bedrock/us.openai.gpt-6.2-sol-low`
 - `bedrock/us.openai.gpt-6.2-sol-medium`
 - `bedrock/us.openai.gpt-6.2-sol-xhigh`
+- `bedrock/us.openai.gpt-6.3-astra`
+- `bedrock/us.openai.gpt-6.3-astra-high`
+- `bedrock/us.openai.gpt-6.3-astra-low`
+- `bedrock/us.openai.gpt-6.3-astra-medium`
+- `bedrock/us.openai.gpt-6.3-astra-xhigh`
 
 </details>
 
 <details>
-<summary><strong>Gemini (72)</strong></summary>
+<summary><strong>Gemini (77)</strong></summary>
 
 - `gemini-2.5-flash`
 - `gemini-2.5-flash-image`
@@ -576,6 +631,11 @@ Full model list:
 - `gemini-4-carbon-high`
 - `gemini-4-carbon-low`
 - `gemini-4-carbon-medium`
+- `gemini-4-helium`
+- `gemini-4-helium-high`
+- `gemini-4-helium-low`
+- `gemini-4-helium-medium`
+- `gemini-4-helium-xhigh`
 - `gemini-4-hydrogen`
 - `gemini-4-hydrogen-high`
 - `gemini-4-hydrogen-low`
@@ -603,7 +663,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>OpenRouter (578)</strong></summary>
+<summary><strong>OpenRouter (585)</strong></summary>
 
 - `openrouter/aion-labs/aion-2.0`
 - `openrouter/aion-labs/aion-3.0`
@@ -676,6 +736,12 @@ Full model list:
 - `openrouter/anthropic/claude-opus-5.5-max`
 - `openrouter/anthropic/claude-opus-5.5-medium`
 - `openrouter/anthropic/claude-opus-5.5-xhigh`
+- `openrouter/anthropic/claude-opus-5.6`
+- `openrouter/anthropic/claude-opus-5.6-high`
+- `openrouter/anthropic/claude-opus-5.6-low`
+- `openrouter/anthropic/claude-opus-5.6-max`
+- `openrouter/anthropic/claude-opus-5.6-medium`
+- `openrouter/anthropic/claude-opus-5.6-xhigh`
 - `openrouter/anthropic/claude-sonnet-4.5`
 - `openrouter/anthropic/claude-sonnet-4.6`
 - `openrouter/anthropic/claude-sonnet-4.6-high`
@@ -694,6 +760,12 @@ Full model list:
 - `openrouter/anthropic/claude-sonnet-5.5-max`
 - `openrouter/anthropic/claude-sonnet-5.5-medium`
 - `openrouter/anthropic/claude-sonnet-5.5-xhigh`
+- `openrouter/anthropic/claude-sonnet-5.6`
+- `openrouter/anthropic/claude-sonnet-5.6-high`
+- `openrouter/anthropic/claude-sonnet-5.6-low`
+- `openrouter/anthropic/claude-sonnet-5.6-max`
+- `openrouter/anthropic/claude-sonnet-5.6-medium`
+- `openrouter/anthropic/claude-sonnet-5.6-xhigh`
 - `openrouter/baidu/ernie-5.5-flash-preview`
 - `openrouter/baidu/ernie-light-dt-1.0-intl`
 - `openrouter/baseten/bison-1`
@@ -818,7 +890,6 @@ Full model list:
 - `openrouter/heygen/heygen-decision-1`
 - `openrouter/heygen/heygen-decision-1-turbo`
 - `openrouter/ibm-granite/granite-4.2-8b`
-- `openrouter/inclusionai/ling-3.0-flash`
 - `openrouter/inclusionai/ling-3.1-flash`
 - `openrouter/inclusionai/ling-3.2-air`
 - `openrouter/inclusionai/ling-3.2-flash`
@@ -844,6 +915,7 @@ Full model list:
 - `openrouter/meta-llama/llama-guard-4-12b`
 - `openrouter/meta/muse-ember`
 - `openrouter/meta/muse-ember-1.1`
+- `openrouter/meta/muse-glimmer-1.5`
 - `openrouter/meta/muse-glimmer-30b`
 - `openrouter/meta/muse-spark-1.1`
 - `openrouter/meta/muse-spark-1.2`
@@ -886,12 +958,8 @@ Full model list:
 - `openrouter/morph/morph-v3-large`
 - `openrouter/morph/reflex`
 - `openrouter/motif-technologies/motif-3`
-- `openrouter/nace-ai/drex-max`
-- `openrouter/nace-ai/drex-max-finance`
 - `openrouter/nace-ai/drex-max-v2`
 - `openrouter/nex-agi/nex-ic`
-- `openrouter/nousresearch/hermes-4-405b`
-- `openrouter/nvidia/nemotron-3-nano-30b-a3b`
 - `openrouter/nvidia/nemotron-3-super-120b-a12b`
 - `openrouter/nvidia/nemotron-3-ultra-550b-a55b`
 - `openrouter/nvidia/nemotron-3.5-decision-8b`
@@ -1015,6 +1083,7 @@ Full model list:
 - `openrouter/perplexity/sonar-pro`
 - `openrouter/perplexity/sonar-pro-search`
 - `openrouter/perplexity/sonar-reasoning-pro`
+- `openrouter/prime-intellect/intellect-4`
 - `openrouter/prism-ml/ternary-bonsai-2-27b`
 - `openrouter/prism-ml/ternary-bonsai-2-9b`
 - `openrouter/qwen/qwen-2.5-72b-instruct`
@@ -1074,20 +1143,21 @@ Full model list:
 - `openrouter/scaledown/summarize`
 - `openrouter/stepfun/step-3.7-flash`
 - `openrouter/stepfun/step-5`
+- `openrouter/subquadratic/subq-savant-1.5`
+- `openrouter/subquadratic/subq-snap-1.3`
 - `openrouter/tencent/hy-mt2-1.8b`
 - `openrouter/tencent/hy-mt2-30b-a3b`
 - `openrouter/tencent/hy-mt2-7b`
 - `openrouter/tencent/hy4`
 - `openrouter/tencent/hy4-flash`
+- `openrouter/tencent/hy4.1-flash`
 - `openrouter/thedrummer/cydonia-24b-v4.1`
 - `openrouter/thedrummer/skyfall-36b-v2`
 - `openrouter/thedrummer/unslopnemo-12b`
 - `openrouter/thinkingmachines/inkling`
 - `openrouter/thinkingmachines/inkling-2-mini`
 - `openrouter/thinkingmachines/inkling-2-small`
-- `openrouter/thinkingmachines/inkling-small`
 - `openrouter/tngtech/deepseek-r1t2-chimera`
-- `openrouter/togethercomputer/tev1-4b-experimental`
 - `openrouter/typesafe/jev-1.13`
 - `openrouter/typesafe/jev-1.14`
 - `openrouter/typesafe/jev-1.16`
@@ -1113,15 +1183,12 @@ Full model list:
 - `openrouter/xiaomi/mimo-v2.6-flash-mopd`
 - `openrouter/xiaomi/mimo-v2.6-pro`
 - `openrouter/xiaomi/mimo-v2.6-pro-ultraspeed`
-- `openrouter/z-ai/glm-4.5`
 - `openrouter/z-ai/glm-4.5-air`
-- `openrouter/z-ai/glm-4.5v`
 - `openrouter/z-ai/glm-4.6`
 - `openrouter/z-ai/glm-4.6v`
 - `openrouter/z-ai/glm-4.7`
 - `openrouter/z-ai/glm-4.7-flash`
 - `openrouter/z-ai/glm-5`
-- `openrouter/z-ai/glm-5-turbo`
 - `openrouter/z-ai/glm-5.1`
 - `openrouter/z-ai/glm-5.2`
 - `openrouter/z-ai/glm-5.2-high`
@@ -1187,7 +1254,7 @@ Full model list:
 </details>
 
 <details>
-<summary><strong>Claude Code CLI (cc/*) (78)</strong></summary>
+<summary><strong>Claude Code CLI (cc/*) (90)</strong></summary>
 
 - `cc/claude-fable-5`
 - `cc/claude-fable-5-1`
@@ -1242,6 +1309,12 @@ Full model list:
 - `cc/claude-opus-5-5-max`
 - `cc/claude-opus-5-5-medium`
 - `cc/claude-opus-5-5-xhigh`
+- `cc/claude-opus-5-6`
+- `cc/claude-opus-5-6-high`
+- `cc/claude-opus-5-6-low`
+- `cc/claude-opus-5-6-max`
+- `cc/claude-opus-5-6-medium`
+- `cc/claude-opus-5-6-xhigh`
 - `cc/claude-opus-5-high`
 - `cc/claude-opus-5-low`
 - `cc/claude-opus-5-max`
@@ -1259,6 +1332,12 @@ Full model list:
 - `cc/claude-sonnet-5-5-max`
 - `cc/claude-sonnet-5-5-medium`
 - `cc/claude-sonnet-5-5-xhigh`
+- `cc/claude-sonnet-5-6`
+- `cc/claude-sonnet-5-6-high`
+- `cc/claude-sonnet-5-6-low`
+- `cc/claude-sonnet-5-6-max`
+- `cc/claude-sonnet-5-6-medium`
+- `cc/claude-sonnet-5-6-xhigh`
 - `cc/claude-sonnet-5-high`
 - `cc/claude-sonnet-5-low`
 - `cc/claude-sonnet-5-max`

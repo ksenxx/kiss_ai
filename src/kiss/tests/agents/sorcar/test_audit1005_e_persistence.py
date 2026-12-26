@@ -18,36 +18,50 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import sqlite3
-import tempfile
 import threading
-import time
+from collections.abc import Iterator
 from contextlib import closing
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files
+from kiss.core.locked import _race_delay
 from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.pause import Pause
 
 _SNAPSHOT_TAIL = f".failed_events.jsonl.consumed-{1:020d}-{os.getpid()}-" + "b" * 32
 
 
 @pytest.fixture
-def kiss_dir(monkeypatch: pytest.MonkeyPatch):
-    tmp = tempfile.mkdtemp()
-    home = Path(tmp) / ".kiss"
-    home.mkdir()
-    monkeypatch.setenv("KISS_HOME", str(home))
-    saved = (th._DB_PATH, th._KISS_DIR)
-    th._KISS_DIR = home
+def kiss_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A scratch ``$KISS_HOME``; the database and the process-owner marker are released after."""
+    saved = redirect_persistence(tmp_path)
+    monkeypatch.setenv("KISS_HOME", str(th._KISS_DIR))
     try:
-        yield home
+        yield th._KISS_DIR
     finally:
-        close_db()
-        (th._DB_PATH, th._KISS_DIR) = saved
-        shutil.rmtree(tmp, ignore_errors=True)
+        restore_persistence(saved)
+
+
+def test_nested_redirect_keeps_the_outer_owner_marker(kiss_dir: Path, tmp_path: Path) -> None:
+    """A redirect inside a redirected home mints its own marker; the restore keeps the outer one."""
+    th._add_task("outer")
+    outer_dir, outer_token, _handle = th._owner_state or ("", "", None)
+    saved = redirect_persistence(tmp_path / "nested")
+    try:
+        th._add_task("inner")
+        inner_dir, inner_token, _inner_handle = th._owner_state or ("", "", None)
+    finally:
+        restore_persistence(saved)
+    assert inner_token not in ("", outer_token)
+    assert not (Path(inner_dir) / f"{inner_token}.lock").exists()
+    assert (Path(outer_dir) / f"{outer_token}.lock").exists()
+    assert th._process_owner_token() == outer_token
 
 
 def _committed_legacy_snapshot(kiss_dir: Path) -> str:
@@ -71,32 +85,45 @@ def _committed_legacy_snapshot(kiss_dir: Path) -> str:
     return task_id
 
 
-def test_a_replay_racing_the_adoption_never_duplicates_committed_rows(
-    kiss_dir: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _adopter_after_rename(renamed: Path, _frame_locals: dict[str, Any]) -> bool:
+    """``Pause`` matcher: the adopter thread, once the snapshot carries its new name."""
+    return threading.current_thread().name == "adopter" and renamed.exists()
+
+
+def _adopt(errors: list[BaseException]) -> None:
+    """Open the first connection (it adopts the snapshot); record what it raised."""
+    try:
+        th._get_db()
+    except BaseException as exc:  # surfaced on the test thread
+        errors.append(exc)
+
+
+def test_a_replay_racing_the_adoption_never_duplicates_committed_rows(kiss_dir: Path) -> None:
     """The replayer claims the renamed snapshot the instant it appears, and skips it."""
-    monkeypatch.setenv("KISS_RACE_DELAY", "0.1")  # widens the window after the rename
     task_id = _committed_legacy_snapshot(kiss_dir)
     th._DB_PATH = kiss_dir / "history.db"
-
-    adopter = threading.Thread(target=th._get_db)  # a first connection adopts
-    adopter.start()
     renamed = kiss_dir / ("history.db" + _SNAPSHOT_TAIL)
-    deadline = time.monotonic() + 10
-    while not renamed.exists():
-        assert time.monotonic() < deadline, "snapshot was never adopted"
-        time.sleep(0.001)
-    # The invariant the replayer relies on, sampled the instant the renamed
-    # file is visible: its marker is visible too (the old order published the
-    # file first and re-keyed the marker afterwards).
-    with closing(sqlite3.connect(str(th._DB_PATH), timeout=10)) as raw:
-        visible = raw.execute(
-            "SELECT 1 FROM replayed_journals WHERE snapshot = ?", (renamed.name,),
-        ).fetchone()
-    assert visible is not None, "renamed snapshot is visible before its marker"
-    th._replay_failed_events()  # runs inside the adopter's window
-    adopter.join(timeout=10)
+    errors: list[BaseException] = []
+    adopter = threading.Thread(target=_adopt, args=(errors,), name="adopter", daemon=True)
+    # Hold the adopter right after its rename, before it drops the old marker.
+    with Pause(_race_delay.__code__, partial(_adopter_after_rename, renamed)) as hold:
+        adopter.start()
+        try:
+            assert hold.paused.wait(10), "snapshot was never adopted"
+            # The invariant the replayer relies on, sampled while the renamed
+            # file is visible: its marker is visible too (the old order
+            # published the file first and re-keyed the marker afterwards).
+            with closing(db_files.connect(str(th._DB_PATH), timeout=10)) as raw:
+                visible = raw.execute(
+                    "SELECT 1 FROM replayed_journals WHERE snapshot = ?", (renamed.name,),
+                ).fetchone()
+            assert visible is not None, "renamed snapshot is visible before its marker"
+            th._replay_failed_events()  # runs inside the adopter's window
+        finally:
+            hold.release()
+            adopter.join(timeout=10)
     assert not adopter.is_alive()
+    assert not errors, errors
 
     events = th._get_db().execute(
         "SELECT event_json FROM events WHERE task_id = ?", (task_id,),

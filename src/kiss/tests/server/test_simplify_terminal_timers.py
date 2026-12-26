@@ -35,6 +35,7 @@ are recorded here instead:
 
 from __future__ import annotations
 
+import shlex
 import sys
 import threading
 import time
@@ -43,9 +44,9 @@ from pathlib import Path
 import pytest
 
 from kiss.server.terminal_tab import TerminalService
-from kiss.tests.server.test_terminal_tab_service import (
+from kiss.tests.server.test_terminal_tab_service import (  # noqa: F401 (autouse fixture)
     ConnPrinter,
-    hermetic_shell,
+    _bash_without_dotfiles,
     session_count,
 )
 
@@ -55,11 +56,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 _CYCLES = 20
-
-
-@pytest.fixture(autouse=True)
-def _bash_without_dotfiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SHELL", str(hermetic_shell(tmp_path)))
 
 
 def _timers_of(svc: TerminalService) -> list[threading.Timer]:
@@ -111,10 +107,12 @@ def test_reattach_cancels_the_grace_timer_instead_of_leaking_its_thread(
 def test_shutdown_cancels_the_grace_timer_of_a_detached_shell(tmp_path: Path) -> None:
     printer = ConnPrinter()
     svc = TerminalService(printer)
-    svc.open("tab-gone", "conn-1", str(tmp_path), 80, 24)
-    printer.wait_for(lambda: printer.of_type("terminalOpened", "conn-1"))
-    svc.viewer_gone("conn-1")
-    svc.shutdown()
+    try:
+        svc.open("tab-gone", "conn-1", str(tmp_path), 80, 24)
+        printer.wait_for(lambda: printer.of_type("terminalOpened", "conn-1"))
+        svc.viewer_gone("conn-1")
+    finally:
+        svc.shutdown()
     assert session_count(svc) == 0
     printer.wait_for(lambda: printer.of_type("terminalExit"))
     # The 2 s hang-up kill timer runs out; the 60 s grace timer was
@@ -130,12 +128,22 @@ def test_a_detached_shell_that_exits_takes_its_grace_timer_along(tmp_path: Path)
     """
     printer = ConnPrinter()
     svc = TerminalService(printer)
+    release = tmp_path / "release-exit"
     try:
         svc.open("tab-exit", "conn-1", str(tmp_path), 80, 24)
         printer.wait_for(lambda: printer.of_type("terminalOpened", "conn-1"))
-        svc.input("tab-exit", "conn-1", "sleep 0.3; exit\n")
+        # The shell exits only once the test has seen the detach's timer
+        # (or after a 30 s failsafe).
+        marker = shlex.quote(str(release))
+        svc.input(
+            "tab-exit", "conn-1",
+            f"for _ in $(seq 1500); do [ -e {marker} ] && break; sleep 0.02; done; exit\n",
+        )
         svc.viewer_gone("conn-1")
-        assert len(_timers_of(svc)) == 1, "the detach armed the grace timer"
+        with svc._lock:
+            grace = svc._sessions["tab-exit"].grace_timer
+        assert grace is not None and _timers_of(svc) == [grace], "the detach armed the timer"
+        release.touch()
         printer.wait_for(lambda: printer.of_type("terminalExit"))
         with svc._lock:
             assert "tab-exit" not in svc._sessions
@@ -143,6 +151,7 @@ def test_a_detached_shell_that_exits_takes_its_grace_timer_along(tmp_path: Path)
         # was the only one; the pump's pop cancelled it.
         assert _settled_timers(svc) == []
     finally:
+        release.touch()
         svc.shutdown()
 
 
@@ -174,10 +183,9 @@ def test_stale_timer_firing_after_reattach_does_not_hang_up_a_later_disconnect(
         with svc._lock:
             assert session.grace_timer is not stale
         # The stale timer's body, exactly as its thread would run it
-        # once it gets the lock: it must stand down.
-        stale_run = threading.Thread(target=svc._expire_detached, args=(session,))
-        stale_run.start()
-        stale_run.join(5)
+        # once it gets the lock (this thread is not the session's
+        # current grace timer either): it must stand down.
+        svc._expire_detached(session)
         assert session_count(svc) == 1
         assert not session.hung_up
         # The shell is still live for the next re-attach.

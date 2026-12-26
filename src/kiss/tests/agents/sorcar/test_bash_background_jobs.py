@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -42,13 +44,19 @@ from kiss.core.tool_interrupt import (
     register_tool_call,
     unregister_tool_call,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.conftest import source_pinned_env
+from kiss.tests.server.pause import Pause, noted
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="POSIX shell/process-group semantics"
 )
 
 _JOB_ID_RE = re.compile(r"Started background job (j[0-9a-f]{8}) \(pid (\d+)\)")
+_RELEASE_GATE = (
+    "n=0; while [ ! -f go ]; do "
+    "[ $n -lt 1200 ] || { echo 'release gate timed out' >&2; exit 1; }; "
+    "n=$((n+1)); sleep 0.05; done"
+)
 
 
 def _start(tools: UsefulTools, command: str) -> tuple[str, int, Path]:
@@ -70,6 +78,23 @@ def _shown_tail(tools: UsefulTools, directory: Path, name: str, end: str, chars:
     return tools.bash_job(job_id, tail_lines=3, max_output_chars=header + chars)[header:]
 
 
+def _check_tail_secret_windows(tmp_path: Path) -> None:
+    """Exercise the tail windows in a fresh interpreter with an empty key store."""
+    secret, packed = "S16-tail-credential-0123456789abcdefghij", "s16-tail-packed-0123456789"
+    add_secrets({"S16_TAIL_KEY": secret, "KEY": packed})
+    tools = UsefulTools(work_dir=str(tmp_path))
+    shown = _shown_tail(tools, tmp_path, "ascii", secret + "TRAILER", 30)
+    assert shown == "p" * 11 + "S16_TAIL_KEY" + "TRAILER"
+    shown = _shown_tail(tools, tmp_path, "wide", secret + "\U0001f600" * 25, 30)
+    assert shown == "L_KEY" + "\U0001f600" * 25
+    shown = _shown_tail(tools, tmp_path, "packed", packed * 60 + "x" * 20, 100)
+    assert re.fullmatch("[KEY]+x{20}", shown), shown
+    parted = "\U0001f600" + "w" * 297 + "YZ"
+    add_secrets({"KEY": parted})
+    shown = _shown_tail(tools, tmp_path, "parted", parted * 10 + "x" * 20, 162)
+    assert re.fullmatch("[KEY]+x{20}", shown), shown
+
+
 def _wait_pid_dead(pid: int, timeout: float = 10) -> None:
     deadline = time.monotonic() + timeout
     while pid_alive(pid) and time.monotonic() < deadline:
@@ -84,6 +109,12 @@ def _wait_for_text(path: Path, text: str, timeout: float = 10) -> None:
             return
         time.sleep(0.05)
     pytest.fail(f"{text!r} never appeared in {path}")
+
+
+def _set_once(first: threading.Event, then: threading.Event) -> None:
+    """Set *then* once *first* is set (given up after 10 s)."""
+    if first.wait(10):
+        then.set()
 
 
 class TestStart:
@@ -171,7 +202,7 @@ class TestStart:
         worktree.mkdir(parents=True)
         marker = parent / "leaked"
         tools = UsefulTools(work_dir=str(worktree))
-        result = tools.Bash(f"touch {marker}", "escape", background=True)
+        result = tools.Bash(f"touch {shlex.quote(str(marker))}", "escape", background=True)
         assert result.startswith("Error:"), result
         assert tools._jobs == {}
         time.sleep(0.3)
@@ -182,20 +213,30 @@ class TestBashJob:
     def test_tail_while_running_then_wait(self, tmp_path: Path) -> None:
         tools = UsefulTools(work_dir=str(tmp_path))
         job_id, pid, log_path = _start(
-            tools, "for i in 1 2 3; do echo line$i; done; sleep 1.5; echo final",
+            tools,
+            "for i in 1 2 3; do echo line$i; done; "
+            f"{_RELEASE_GATE}; echo final",
         )
-        _wait_for_text(log_path, "line3")
-        tail = tools.bash_job(job_id)  # default action is "tail"
-        assert f"Job {job_id}: running (pid {pid}, " in tail
-        assert "Command: for i in 1 2 3" in tail
-        assert f"Log: {log_path}" in tail
-        assert tail.endswith("--- last 50 log lines ---\nline1\nline2\nline3\n")
+        try:
+            _wait_for_text(log_path, "line3")
+            tail = tools.bash_job(job_id)  # default action is "tail"
+            assert f"Job {job_id}: running (pid {pid}, " in tail
+            assert "Command: for i in 1 2 3" in tail
+            assert f"Log: {log_path}" in tail
+            assert tail.endswith("--- last 50 log lines ---\nline1\nline2\nline3\n")
 
-        started = time.monotonic()
-        report = tools.bash_job(job_id, action="wait", timeout_seconds=30)
-        assert time.monotonic() - started < 15
-        assert f"Job {job_id}: exited with code 0" in report
-        assert report.endswith("line1\nline2\nline3\nfinal\n")
+            (tmp_path / "go").touch()
+            started = time.monotonic()
+            report = tools.bash_job(job_id, action="wait", timeout_seconds=30)
+            assert time.monotonic() - started < 15
+            assert f"Job {job_id}: exited with code 0" in report
+            assert report.endswith("line1\nline2\nline3\nfinal\n")
+        finally:
+            try:
+                (tmp_path / "go").touch()
+            finally:
+                tools.bash_job(job_id, action="kill")
+                tools._jobs[job_id].ended.result(timeout=10)
 
     def test_wait_on_finished_job_returns_immediately(self, tmp_path: Path) -> None:
         tools = UsefulTools(work_dir=str(tmp_path))
@@ -222,7 +263,7 @@ class TestBashJob:
         tools = UsefulTools(work_dir=str(tmp_path))
         child_pid_file = tmp_path / "child.pid"
         job_id, pid, _log = _start(
-            tools, f"sleep 60 & echo $! > {child_pid_file}; wait",
+            tools, "sleep 60 & echo $! > child.pid; wait",
         )
         _wait_for_text(child_pid_file, "\n")
         child_pid = int(child_pid_file.read_text().strip())
@@ -241,7 +282,7 @@ class TestBashJob:
         # job's process group; kill must still reach it.
         tools = UsefulTools(work_dir=str(tmp_path))
         child_pid_file = tmp_path / "daemon.pid"
-        job_id, pid, _log = _start(tools, f"sleep 60 & echo $! > {child_pid_file}")
+        job_id, pid, _log = _start(tools, "sleep 60 & echo $! > daemon.pid")
         _wait_for_text(child_pid_file, "\n")
         assert "exited with code 0" in tools.bash_job(job_id, action="wait", timeout_seconds=10)
         child_pid = int(child_pid_file.read_text().strip())
@@ -263,27 +304,46 @@ class TestBashJob:
         # a stranger's group by the time of the signal (B/S13-F5).
         tools = UsefulTools(work_dir=str(tmp_path))
         child_pid_file = tmp_path / "daemon.pid"
-        job_id, pid, _log = _start(tools, f"sleep 60 & echo $! > {child_pid_file}; sleep 1")
-        _wait_for_text(child_pid_file, "\n")
-        child_pid = int(child_pid_file.read_text().strip())
-        report: list[str] = []
-        shell = tools._jobs[job_id].process
-        with Pause(kill_process_tree.__code__, lambda f: f["proc"] is shell) as pause:
-            killer = threading.Thread(
-                target=lambda: report.append(tools.bash_job(job_id, action="kill")), daemon=True
-            )
-            killer.start()
-            assert pause.paused.wait(10), "the kill never reached the group signal"
-            deadline = time.monotonic() + 10
-            while not exited_unreaped(shell) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            time.sleep(0.5)  # longer than any other thread took to reap an exited shell
-            assert shell.returncode is None, "the shell was reaped under a pending group signal"
-            assert pid_alive(child_pid)
-            pause.release()
-            killer.join(20)
-        assert report and "exited with code 0" in report[0], report
-        _wait_pid_dead(child_pid)
+        killer: threading.Thread | None = None
+        job_id, pid, _log = _start(
+            tools, f"sleep 60 & echo $! > daemon.pid; {_RELEASE_GATE}",
+        )
+        try:
+            _wait_for_text(child_pid_file, "\n")
+            child_pid = int(child_pid_file.read_text().strip())
+            report: list[str] = []
+            shell = tools._jobs[job_id].process
+            with Pause(kill_process_tree.__code__, lambda f: f["proc"] is shell) as pause:
+                killer = threading.Thread(
+                    target=lambda: report.append(tools.bash_job(job_id, action="kill")), daemon=True
+                )
+                killer.start()
+                assert pause.paused.wait(10), "the kill never reached the group signal"
+                (tmp_path / "go").touch()  # the shell exits only now, inside the kill
+                deadline = time.monotonic() + 10
+                while not exited_unreaped(shell) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert exited_unreaped(shell), "the released shell never exited"
+                time.sleep(0.5)  # allow a competing reaper to run while the signal is pending
+                assert shell.returncode is None, "the shell was reaped under a pending group signal"
+                assert pid_alive(child_pid)
+                pause.release()
+                killer.join(20)
+                assert not killer.is_alive(), "the kill did not finish"
+            assert report and "exited with code 0" in report[0], report
+            _wait_pid_dead(child_pid)
+        finally:
+            # Pause.__exit__ releases a held owner before any cleanup waits for it.
+            try:
+                (tmp_path / "go").touch()
+            finally:
+                try:
+                    tools.bash_job(job_id, action="kill")
+                    tools._jobs[job_id].ended.result(timeout=10)
+                finally:
+                    if killer is not None and killer.ident is not None:
+                        killer.join(20)
+                        assert not killer.is_alive(), "the killer thread survived cleanup"
 
     def test_a_status_read_during_the_reap_reports_the_exit(self, tmp_path: Path) -> None:
         # The watcher is held inside its reap, after ``waitpid`` and before
@@ -371,19 +431,46 @@ class TestBashJob:
         bytes, and the three bytes left of that character count as
         three more characters).
         """
-        secret, packed = "S16-tail-credential-0123456789abcdefghij", "s16-tail-packed-0123456789"
-        add_secrets({"S16_TAIL_KEY": secret, "KEY": packed})
+        # add_secrets deliberately lasts for the interpreter's lifetime.  Keep
+        # these longest-secret assumptions (and additions) out of the test worker.
+        result = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys; from pathlib import Path; "
+                "from kiss.tests.agents.sorcar.test_bash_background_jobs "
+                "import _check_tail_secret_windows; "
+                "_check_tail_secret_windows(Path(sys.argv[1]))",
+                str(tmp_path),
+            ],
+            env=source_pinned_env(KISS_HOME=str(tmp_path / "kiss-home")),
+            capture_output=True, text=True, timeout=90,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def test_tail_of_one_long_line_tells_nothing_of_somebody_elses_secret(
+        self, tmp_path: Path,
+    ) -> None:
+        """How much of a one-line log is shown does not follow a secret that is not the caller's.
+
+        The lead read before the line's end was twice the longest secret
+        of anyone, so the length of the tail a user was shown told them
+        how long the machine's key or another user's project key is: a
+        log of the caller's own secret back to back is replaced by names
+        far shorter than the budget, so what is shown is what was read.
+        The lead now follows the caller's own secrets: a secret of
+        somebody else is only in the log if the caller's program printed
+        it, so the caller knew it already.
+        """
+        own = "x16-own-" + "0123456789" * 4
+        add_secrets({"A": own})
         tools = UsefulTools(work_dir=str(tmp_path))
-        shown = _shown_tail(tools, tmp_path, "ascii", secret + "TRAILER", 30)
-        assert shown == "p" * 11 + "S16_TAIL_KEY" + "TRAILER"
-        shown = _shown_tail(tools, tmp_path, "wide", secret + "\U0001f600" * 25, 30)
-        assert shown == "L_KEY" + "\U0001f600" * 25
-        shown = _shown_tail(tools, tmp_path, "packed", packed * 60 + "x" * 20, 100)
-        assert re.fullmatch("[KEY]+x{20}", shown), shown
-        parted = "\U0001f600" + "w" * 297 + "YZ"
-        add_secrets({"KEY": parted})
-        shown = _shown_tail(tools, tmp_path, "parted", parted * 10 + "x" * 20, 162)
-        assert re.fullmatch("[KEY]+x{20}", shown), shown
+        before = _shown_tail(tools, tmp_path, "other-before", own * 2000, 1000)
+        # Longer than every secret the tests of this module register as the caller's own
+        # (300 characters, in the test above): the registry is the process's, so a shorter
+        # one would change nothing in a run of the whole module, with the lead as it was.
+        add_secrets({"X16_OTHER_KEY": "o" * 900}, own=False)
+        after = _shown_tail(tools, tmp_path, "other-after", own * 2000, 1000)
+        assert set(after) <= set("A") and len(after) == len(before), (before, after)
 
     def test_tail_budget_counts_characters_not_bytes(self, tmp_path: Path) -> None:
         """A UTF-8 line that fits ``max_output_chars`` is shown, not lost to its byte count.
@@ -454,11 +541,19 @@ class TestStop:
         stop = threading.Event()
         tools = UsefulTools(stop_event=stop, work_dir=str(tmp_path))
         job_id, pid, _log = _start(tools, "sleep 60")
-        threading.Timer(0.7, stop.set).start()
-        started = time.monotonic()
-        tools.bash_job(job_id, action="wait", timeout_seconds=60)
-        assert time.monotonic() - started < 10
-        _wait_pid_dead(pid)
+        waiting = threading.Event()
+        stopper = threading.Thread(target=_set_once, args=(waiting, stop), daemon=True)
+        stopper.start()
+        try:
+            started = time.monotonic()
+            with Pause(UsefulTools._wait_for_job.__code__, partial(noted, waiting)):
+                tools.bash_job(job_id, action="wait", timeout_seconds=60)
+            assert waiting.is_set(), "the Stop landed before the wait began"
+            assert time.monotonic() - started < 10
+            _wait_pid_dead(pid)
+        finally:
+            stop.set()
+            stopper.join(timeout=10)
 
     def test_tool_panel_interrupt_raises_from_wait(self, tmp_path: Path) -> None:
         tools = UsefulTools(work_dir=str(tmp_path))
@@ -478,16 +573,20 @@ class TestStop:
                 unregister_tool_call(token)
 
         thread = threading.Thread(target=run, daemon=True)
-        thread.start()
-        time.sleep(0.7)
-        assert thread.ident is not None
-        assert interrupt_tool_call(thread.ident, "bash_job") is True
-        thread.join(timeout=30)
-        assert not thread.is_alive()
-        assert outcome == {"interrupted": True}, outcome
-        # Interrupting the WAIT does not kill the job itself.
-        assert pid_alive(pid)
-        tools.bash_job(job_id, action="kill")
+        waiting = threading.Event()
+        try:
+            with Pause(UsefulTools._wait_for_job.__code__, partial(noted, waiting)):
+                thread.start()
+                assert waiting.wait(10), "bash_job never began its wait"
+            assert thread.ident is not None
+            assert interrupt_tool_call(thread.ident, "bash_job") is True
+            thread.join(timeout=30)
+            assert not thread.is_alive()
+            assert outcome == {"interrupted": True}, outcome
+            # Interrupting the WAIT does not kill the job itself.
+            assert pid_alive(pid)
+        finally:
+            tools.bash_job(job_id, action="kill")
         _wait_pid_dead(pid)
 
 

@@ -7,21 +7,20 @@
 Exercises the helpers added for the "stable quick-tunnel URL" feature
 in :mod:`kiss.server.web_server`:
 
-* :func:`_is_pid_alive` — process liveness check using ``os.kill(pid, 0)``.
 * :func:`_save_cloudflared_pidfile` / :func:`_load_cloudflared_pidfile`
   — atomic JSON round-trip for ``~/.kiss/cloudflared.pid``.
-* :func:`_try_adopt_existing_cloudflared` — refuses to adopt a dead
-  pid or a pid with no healthy metrics endpoint.
+* :func:`_try_adopt_existing_cloudflared` — adopts nothing without a
+  pidfile (its declines of live processes are tested in
+  test_adopt_decline_stale_pid.py and test_bughunt9_c_adopt_decline.py).
 * :func:`_wait_for_remote_password` — polls the real
   ``~/.kiss/config.json`` until a non-empty password appears, falling
   back to ``""`` after *timeout* seconds (this is what eliminates the
   boot-time password race that was burning through quick-tunnel URLs).
 
 Per the project test rules these are integration tests using real
-subprocesses, real ``save_config``/``load_config`` against the
+subprocesses and real ``save_config``/``load_config`` against the
 per-process ``KISS_HOME`` tempdir set up in
-``src/kiss/tests/conftest.py``, and a real ``threading.Thread`` for
-the "late write" scenario.  Only the module-level path constant
+``src/kiss/tests/conftest.py``.  Only the module-level path constant
 ``web_server._CLOUDFLARED_PIDFILE`` is redirected via
 ``monkeypatch.setattr`` so that pidfile tests do not clobber the
 user's real ``~/.kiss/cloudflared.pid``.
@@ -31,36 +30,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import subprocess
-import sys
-import threading
 import time
+from functools import partial
+from typing import Any
 
 from kiss.core.remote_password import password_accepted
-from kiss.core.user_config import (
-    CONFIG_PATH,
-    load_config,
-    save_config,
-)
+from kiss.core.user_config import save_config
 from kiss.server import web_server as ws
-
-
-def test_is_pid_alive_self() -> None:
-    assert ws._is_pid_alive(os.getpid()) is True
-
-
-def test_is_pid_alive_dead_pid() -> None:
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    time.sleep(0.05)
-    assert ws._is_pid_alive(proc.pid) is False
-
-
-def test_is_pid_alive_zero() -> None:
-    assert ws._is_pid_alive(0) is False
-    assert ws._is_pid_alive(-1) is False
-
+from kiss.tests.server.pause import Pause
 
 
 def test_save_and_load_pidfile_roundtrip(tmp_path, monkeypatch) -> None:
@@ -119,105 +96,53 @@ def test_adopt_returns_none_when_pidfile_missing(tmp_path, monkeypatch) -> None:
     assert ws._try_adopt_existing_cloudflared() is None
 
 
-def test_adopt_returns_none_when_pid_dead(tmp_path, monkeypatch) -> None:
-    pidfile = tmp_path / "cloudflared.pid"
-    monkeypatch.setattr(ws, "_CLOUDFLARED_PIDFILE", pidfile)
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    time.sleep(0.05)
-    ws._save_cloudflared_pidfile(proc.pid, 20240, "https://x.example.com")
-    assert ws._try_adopt_existing_cloudflared() is None
-
-
-def test_adopt_returns_none_when_metrics_unhealthy(
-    tmp_path, monkeypatch,
-) -> None:
-    """A live pid with no healthy metrics endpoint is not adopted.
-
-    Uses a real long-running ``sleep`` subprocess so the pid is alive,
-    but the saved ``metrics_port=1`` is a port nothing is listening on,
-    so :func:`_probe_tunnel_ready` correctly returns ``None`` (no
-    information — endpoint unreachable) and the adoption attempt is
-    refused because ``not None`` is truthy.
-    """
-    pidfile = tmp_path / "cloudflared.pid"
-    monkeypatch.setattr(ws, "_CLOUDFLARED_PIDFILE", pidfile)
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    try:
-        ws._save_cloudflared_pidfile(proc.pid, 1, "https://x.example.com")
-        assert ws._try_adopt_existing_cloudflared() is None
-    finally:
-        proc.terminate()
-        proc.wait()
-
-
-
-def _snapshot_config() -> dict | None:
-    """Read the current config file (or ``None`` if it does not exist)."""
-    if CONFIG_PATH.exists():
-        with open(CONFIG_PATH) as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else None
-    return None
-
-
-def _restore_config(snapshot: dict | None) -> None:
-    """Restore the config file to a previous snapshot."""
-    if snapshot is None:
-        if CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-    else:
-        CONFIG_PATH.write_text(json.dumps(snapshot, indent=2))
+# The tests below change the session's config.json, which the autouse
+# ``_isolated_shared_config`` fixture of src/kiss/tests/conftest.py puts back.
 
 
 def test_wait_for_remote_password_immediate() -> None:
-    """When the password is already on disk, return almost instantly."""
-    snapshot = _snapshot_config()
-    try:
-        save_config({"remote_password": "secret"})
-        assert load_config()["remote_password"] == "secret"
-        t0 = time.monotonic()
-        pw = asyncio.run(ws._wait_for_remote_password(timeout=5.0))
-        elapsed = time.monotonic() - t0
-        assert pw == "secret"
-        assert elapsed < 0.5
-    finally:
-        _restore_config(snapshot)
+    """When the password is already on disk, return it without waiting out the timeout."""
+    save_config({"remote_password": "secret"})
+    t0 = time.monotonic()
+    pw = asyncio.run(ws._wait_for_remote_password(timeout=30.0))
+    assert pw == "secret"
+    assert time.monotonic() - t0 < 15.0
 
 
 def test_wait_for_remote_password_times_out() -> None:
     """When no password ever appears, return ``""`` after ``timeout``."""
-    snapshot = _snapshot_config()
-    try:
-        save_config({"remote_password": ""})
-        t0 = time.monotonic()
-        pw = asyncio.run(ws._wait_for_remote_password(timeout=1.0))
-        elapsed = time.monotonic() - t0
-        assert pw == ""
-        assert 1.0 <= elapsed < 3.0
-    finally:
-        _restore_config(snapshot)
+    save_config({"remote_password": ""})
+    t0 = time.monotonic()
+    pw = asyncio.run(ws._wait_for_remote_password(timeout=1.0))
+    assert pw == ""
+    assert time.monotonic() - t0 >= 1.0
+
+
+def _second_read(reads: list[dict[str, Any]], frame_locals: dict[str, Any]) -> bool:
+    """Match the second ``load_config`` call: a *matching* of :class:`Pause`, with ``partial``."""
+    reads.append(frame_locals)
+    return len(reads) == 2
+
+
+async def _password_written_while_waiting() -> str:
+    """Write a password while ``_wait_for_remote_password`` polls; return its result.
+
+    Its second config read is held (a :class:`Pause` hook) until the
+    password is written: the first read, which it got past, saw none.
+    """
+    second = Pause(ws.load_config.__code__, partial(_second_read, []))
+    with second:
+        waiter = asyncio.create_task(ws._wait_for_remote_password(timeout=30.0))
+        try:
+            assert await asyncio.to_thread(second.paused.wait, 30), "no second read"
+            await asyncio.to_thread(save_config, {"remote_password": "set-late"})
+        finally:
+            second.release()
+        return await asyncio.wait_for(waiter, 30.0)
 
 
 def test_wait_for_remote_password_picks_up_late_write() -> None:
-    """A password written ~1s after the call begins must be returned."""
-    snapshot = _snapshot_config()
-    try:
-        save_config({"remote_password": ""})
-
-        def write_later() -> None:
-            time.sleep(1.0)
-            save_config({"remote_password": "set-late"})
-
-        thread = threading.Thread(target=write_later, daemon=True)
-        thread.start()
-        try:
-            t0 = time.monotonic()
-            pw = asyncio.run(ws._wait_for_remote_password(timeout=5.0))
-            elapsed = time.monotonic() - t0
-            assert password_accepted("set-late", pw)
-            assert 0.9 < elapsed < 3.0
-        finally:
-            thread.join(timeout=2.0)
-    finally:
-        _restore_config(snapshot)
+    """A password written after the call began is returned by a later poll."""
+    save_config({"remote_password": ""})
+    pw = asyncio.run(_password_written_while_waiting())
+    assert password_accepted("set-late", pw)

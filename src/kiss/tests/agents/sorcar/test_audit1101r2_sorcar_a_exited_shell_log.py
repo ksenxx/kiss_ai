@@ -17,16 +17,14 @@ The schedule is synchronized, not raced: the writer fills the log with
 more than the wait can take before the deadline and only then lets the
 shell exit, so the wait cannot find the log at its end; the first piece
 taken waits for the shell's exit, so the deadline is met on an exited
-shell.  The writer's pid is kept in a file, a cleanup handle that does
-not depend on the job registry.  Real shells in ``tmp_path``, nothing
-mocked.
+shell.  The writer stops once the test creates its ``release`` file (or
+after 120 s), a cleanup that depends neither on the job registry nor
+on a pid a stranger may have by then.  Real shells in ``tmp_path``,
+nothing mocked.
 """
 
 from __future__ import annotations
 
-import contextlib
-import os
-import signal
 import threading
 import time
 from pathlib import Path
@@ -35,30 +33,24 @@ import pytest
 
 from kiss.agents.sorcar.useful_tools import BackgroundJob, UsefulTools
 from kiss.core.config import DEFAULT_CONFIG
+from kiss.tests.agents.sorcar.test_audit1101_s3_follow_job import (
+    _bash_in_thread,
+    _kill_jobs,
+    _wait_exit,
+)
 from kiss.tests.conftest import posix_only
 
 pytestmark = posix_only("the host Bash tool runs bash loops and sleeps")
 
 #: The shell starts a writer on its stdout (the job's log): it writes 4 MiB, signals
-#: ``ready`` and keeps writing.  The shell records the writer's pid and exits on the signal.
+#: ``ready`` and keeps writing until ``release`` exists (120 s at most).  The shell exits
+#: on the signal.
 EXIT_LEAVING_A_WRITER = (
     "( head -c 4194304 /dev/zero | tr '\\0' x; touch ready; "
-    "while :; do head -c 65536 /dev/zero | tr '\\0' x; sleep 0.01; done ) & "
-    "echo $! > writer.pid; while [ ! -f ready ]; do sleep 0.01; done; exit 0"
+    "while [ ! -e release ] && [ \"$SECONDS\" -lt 120 ]; do "
+    "head -c 65536 /dev/zero | tr '\\0' x; sleep 0.01; done ) & "
+    "while [ ! -f ready ]; do sleep 0.01; done; exit 0"
 )
-
-
-def _wait_exit(job: BackgroundJob) -> int | None:
-    deadline = time.monotonic() + 10
-    while job.returncode() is None and time.monotonic() < deadline:
-        time.sleep(0.05)
-    return job.returncode()
-
-
-def _kill_writer(tmp_path: Path) -> None:
-    """Kill the writer by the pid the shell recorded, whether or not its job is still registered."""
-    with contextlib.suppress(FileNotFoundError, ValueError, ProcessLookupError):
-        os.kill(int((tmp_path / "writer.pid").read_text()), signal.SIGKILL)
 
 
 def test_the_deadline_holds_against_a_writer_the_exited_shell_left_behind(
@@ -83,21 +75,13 @@ def test_the_deadline_holds_against_a_writer_the_exited_shell_left_behind(
         time.sleep(0.2)
 
     tools = UsefulTools(stream_callback=slow_sink, work_dir=str(tmp_path), jobs=jobs)
-    outcome: list[str] = []
-    thread = threading.Thread(
-        target=lambda: outcome.append(
-            tools.Bash(EXIT_LEAVING_A_WRITER, "flood", timeout_seconds=60)
-        ),
-        daemon=True,
-    )
-    thread.start()
+    thread, outcome = _bash_in_thread(tools, EXIT_LEAVING_A_WRITER, timeout_seconds=60)
     thread.join(timeout=20)
     try:
         assert not thread.is_alive(), f"Bash still draining after 20 s; {sum(taken)} chars taken"
     finally:
-        _kill_writer(tmp_path)  # the log stops growing, so a stuck wait ends too
-        for job_id in list(jobs):
-            tools.bash_job(job_id, action="kill")
+        (tmp_path / "release").touch()  # the log stops growing, so a stuck wait ends too
+        _kill_jobs(tools)
         thread.join(timeout=60)
     assert shell_exited.is_set(), "the shell did not exit within 10 s of the first piece"
     (out,) = outcome

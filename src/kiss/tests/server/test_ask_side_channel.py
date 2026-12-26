@@ -52,15 +52,18 @@ import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.seas.ask import ask_sea
-from kiss.agents.sorcar import daemon_client, sea_commands
+from kiss.agents.sorcar import cron_agent, sea_commands
 from kiss.agents.sorcar.sea_apply import apply_sea
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
 from kiss.server.web_server import Payload, WebPrinter
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
+from kiss.tests.conftest import wait_for
+from kiss.tests.local_ws import ThreadedFakeDaemon
 from kiss.tests.server.conftest import (
     clear_agent_states,
+    make_capturing_server,
     redirect_persistence,
     restore_persistence,
 )
@@ -81,20 +84,6 @@ class _AgentStub:
 
     def __init__(self, task_id: str) -> None:
         self.last_task_id = task_id
-
-
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]]]:
-    """Real :class:`AgentServer` whose broadcasts land in a list."""
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-
-    def _capture(event: dict[str, Any]) -> None:
-        with lock:
-            events.append(event)
-
-    server.printer.broadcast = _capture  # type: ignore[assignment]
-    return server, events
 
 
 def _register_running_task(
@@ -126,22 +115,70 @@ def _reset() -> Iterator[None]:
 # ---------------------------------------------------------------------------
 
 
-def _install_dispatch_capture(
-    server: AgentServer,
-) -> list[dict[str, Any]]:
-    """Replace ``_dispatch_ask_side_channel`` with a recorder.
+class _AskDaemon(ThreadedFakeDaemon):
+    """A local-endpoint daemon stand-in that answers every ``/ask`` run it is sent.
 
-    Verifies the interception in ``_cmd_append_user_message`` without
-    firing an actual daemon dispatch (the socket/thread side is
-    exercised separately by the dispatcher tests).
+    The real ``_dispatch_ask_side_channel`` worker and the real
+    ``daemon_client.run`` connect to it; :attr:`frames` holds the ``run``
+    command each connection really sent.  The answer is a running status,
+    a successful ``result`` (no spend) and the terminal status.
     """
-    calls: list[dict[str, Any]] = []
 
-    def _capture(**kwargs: Any) -> None:
-        calls.append(kwargs)
+    ANSWER = "<p>Step 3 failed because the file was missing.</p>"
 
-    server._dispatch_ask_side_channel = _capture  # type: ignore[assignment]
-    return calls
+    def __init__(self) -> None:
+        """Serve from a thread with its own loop."""
+        self.frames: list[dict[str, Any]] = []
+        super().__init__("kiss_ask_side_")
+
+    async def _handle(self, ws: Any) -> None:
+        frame = json.loads(await ws.recv())
+        self.frames.append(frame)
+        for event in (
+            {"type": "status", "running": True},
+            {
+                "type": "result", "taskId": "ask-child", "success": True,
+                "text": self.ANSWER, "cost": "$0.0000", "total_tokens": 0, "step_count": 0,
+            },
+            {"type": "status", "running": False},
+        ):
+            await ws.send(json.dumps({**event, "tabId": frame.get("tabId", "")}))
+        try:
+            await ws.recv()
+        except Exception:  # the client hung up: the run is over
+            pass
+
+
+def _ask_workers() -> list[threading.Thread]:
+    """Return the live side-channel worker threads of this process."""
+    return [t for t in threading.enumerate() if t.name == "kiss-ask-sidechannel"]
+
+
+@pytest.fixture
+def ask_daemon(monkeypatch: pytest.MonkeyPatch) -> Iterator[_AskDaemon]:
+    """Serve the stand-in as the daemon the side channel dispatches to."""
+    daemon = _AskDaemon()
+    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
+    try:
+        yield daemon
+    finally:
+        try:
+            assert wait_for(lambda: not _ask_workers()), "an /ask worker never ended"
+        finally:
+            daemon.close()
+
+
+def _dispatched(daemon: _AskDaemon, count: int) -> list[dict[str, Any]]:
+    """Return the *count* ``run`` frames the daemon was sent, once every worker ended.
+
+    A worker ends after it broadcast its answer, so with no worker alive
+    the frame list is final: ``count == 0`` proves nothing was dispatched.
+    """
+    assert wait_for(lambda: len(daemon.frames) >= count and not _ask_workers())
+    assert len(daemon.frames) == count, daemon.frames
+    assert all(frame["type"] == "run" for frame in daemon.frames)
+    return daemon.frames
 
 
 @pytest.mark.parametrize(
@@ -155,15 +192,16 @@ def _install_dispatch_capture(
         ("/ask\u00a0after a no-break space", "after a no-break space"),
     ],
 )
-def test_ask_routing_accepts_word_boundary(prompt: str, expected: str) -> None:
+def test_ask_routing_accepts_word_boundary(
+    prompt: str, expected: str, ask_daemon: _AskDaemon,
+) -> None:
     """``/ask`` followed by whitespace and a non-empty tail is dispatched, stripped."""
-    server, _events = _make_server()
+    server, _events = make_capturing_server()
     st = _register_running_task("task-abc", "tab-1")
-    calls = _install_dispatch_capture(server)
 
     server._cmd_append_user_message({"tabId": "tab-1", "prompt": prompt})
 
-    assert [c["question"] for c in calls] == [expected]
+    assert [f["prompt"] for f in _dispatched(ask_daemon, 1)] == [expected]
     assert st.pending_user_messages == []
 
 
@@ -181,19 +219,18 @@ def test_ask_routing_accepts_word_boundary(prompt: str, expected: str) -> None:
         "?ask alternate prefix",
     ],
 )
-def test_ask_routing_rejects_non_matches(prompt: str) -> None:
+def test_ask_routing_rejects_non_matches(prompt: str, ask_daemon: _AskDaemon) -> None:
     """A non-``/ask`` (or empty-question) prompt is queued for the agent, never dispatched."""
-    server, _events = _make_server()
+    server, _events = make_capturing_server()
     st = _register_running_task("task-abc", "tab-1")
-    calls = _install_dispatch_capture(server)
 
     server._cmd_append_user_message({"tabId": "tab-1", "prompt": prompt})
 
-    assert calls == []
+    assert _dispatched(ask_daemon, 0) == []
     assert st.pending_user_messages == [prompt]
 
 
-def test_ask_message_bypasses_pending_queue_and_dispatches() -> None:
+def test_ask_message_bypasses_pending_queue_and_dispatches(ask_daemon: _AskDaemon) -> None:
     """``/ask`` on a live tab MUST fire the side channel, not queue.
 
     ``pending_user_messages`` MUST be empty afterwards — the whole
@@ -202,9 +239,8 @@ def test_ask_message_bypasses_pending_queue_and_dispatches() -> None:
     carry the OWNER's task id, tab id, chat id, and the stripped
     question.
     """
-    server, events = _make_server()
+    server, events = make_capturing_server()
     _register_running_task("task-abc", "tab-1", chat_id="chat-1")
-    calls = _install_dispatch_capture(server)
 
     server._cmd_append_user_message({
         "tabId": "tab-1",
@@ -215,15 +251,14 @@ def test_ask_message_bypasses_pending_queue_and_dispatches() -> None:
     assert st is not None
     assert st.pending_user_messages == []
     assert st.unattributed_prompt_echoes == []
-    assert calls == [{
-        "tab_id": "tab-1",
-        "owner_task_id": "task-abc",
-        "owner_agent": st.agent,
-        "chat_id": "chat-1",
-        "question": "why did the last step fail?",
-        # No file was sent with the question.
-        "attachments": None,
-    }]
+    (frame,) = _dispatched(ask_daemon, 1)
+    assert frame["prompt"] == "why did the last step fail?"
+    assert (frame["parentTaskId"], frame["parentTabId"], frame["chatId"]) == (
+        "task-abc", "tab-1", "chat-1",
+    )
+    assert frame["sideChannel"] is True
+    # No file was sent with the question.
+    assert not frame.get("attachments")
     # The user's typed line is echoed into the tab so it shows up in
     # the transcript above where the answer will land.  The echo is
     # routed by the owning task (the printer records it and stamps one
@@ -238,7 +273,7 @@ def test_ask_message_bypasses_pending_queue_and_dispatches() -> None:
     }]
 
 
-def test_ask_help_answers_with_the_description_without_dispatch() -> None:
+def test_ask_help_answers_with_the_description_without_dispatch(ask_daemon: _AskDaemon) -> None:
     """``/ask help`` on a live tab is answered with the ask SEA's ``description()``.
 
     Like every ``/xxx help``, it never launches the answering agent:
@@ -249,9 +284,8 @@ def test_ask_help_answers_with_the_description_without_dispatch() -> None:
     """
     from kiss.agents.seas.ask import ask_sea
 
-    server, events = _make_server()
+    server, events = make_capturing_server()
     _register_running_task("task-abc", "tab-1", chat_id="chat-1")
-    calls = _install_dispatch_capture(server)
     sea_commands.refresh_registry()
 
     server._cmd_append_user_message({"tabId": "tab-1", "prompt": "/ask HELP"})
@@ -259,7 +293,7 @@ def test_ask_help_answers_with_the_description_without_dispatch() -> None:
     st = agent_state.find_by_tab("tab-1")
     assert st is not None
     assert st.pending_user_messages == []
-    assert calls == []
+    assert _dispatched(ask_daemon, 0) == []
     assert [e for e in events if e.get("type") == "prompt"] == [{
         "type": "prompt", "text": "/ask HELP", "steer": True, "taskId": "task-abc",
     }]
@@ -273,10 +307,12 @@ def test_ask_help_answers_with_the_description_without_dispatch() -> None:
 
     # ``/ask help me`` is a real question: dispatched as before.
     server._cmd_append_user_message({"tabId": "tab-1", "prompt": "/ask help me"})
-    assert [c["question"] for c in calls] == ["help me"]
+    assert [f["prompt"] for f in _dispatched(ask_daemon, 1)] == ["help me"]
 
 
-def test_ask_check_answers_with_the_dry_run_report_without_dispatch() -> None:
+def test_ask_check_answers_with_the_dry_run_report_without_dispatch(
+    ask_daemon: _AskDaemon,
+) -> None:
     """``/ask check`` on a live tab is the daemon's dry-run report, not a dispatch.
 
     ``check`` is reserved like ``help`` (``sea_commands.RESERVED_SUBCOMMANDS``):
@@ -285,14 +321,13 @@ def test_ask_check_answers_with_the_dry_run_report_without_dispatch() -> None:
     """
     from kiss.agents.seas.ask import ask_sea
 
-    server, events = _make_server()
+    server, events = make_capturing_server()
     _register_running_task("task-abc", "tab-1", chat_id="chat-1")
-    calls = _install_dispatch_capture(server)
     sea_commands.refresh_registry()
 
     server._cmd_append_user_message({"tabId": "tab-1", "prompt": "/ask check"})
 
-    assert calls == []
+    assert _dispatched(ask_daemon, 0) == []
     (answer,) = [e for e in events if e.get("type") == "ask_answer"]
     assert answer["success"] is True and answer["question"] == "check"
     assert answer["text"] == sea_commands.sea_check("ask", Path(ask_sea.__file__))
@@ -310,7 +345,7 @@ def test_ask_through_a_run_on_a_busy_tab_is_the_side_channel_too() -> None:
     SEA's description), not steering text handed to the running
     agent.  A plain line still steers.
     """
-    server, events = _make_server()
+    server, events = make_capturing_server()
     st = _register_running_task("task-abc", "tab-1", chat_id="chat-1")
     st.task_thread = threading.Thread(target=lambda: None, daemon=True)
     sea_commands.refresh_registry()
@@ -349,7 +384,7 @@ def test_run_on_a_busy_tab_admits_the_message_in_the_lock_hold_that_found_the_ta
     is held at its entry while the task ends, which lands the race for
     sure; one that queues the text under its own lock never gets there.
     """
-    server, events = _make_server()
+    server, events = make_capturing_server()
     original = _register_running_task("task-orig", "tab-busy", chat_id="chat-orig")
     original.task_thread = threading.Thread(target=lambda: None, daemon=True)
     failures: list[BaseException] = []
@@ -370,8 +405,8 @@ def test_run_on_a_busy_tab_admits_the_message_in_the_lock_hold_that_found_the_ta
     with held:
         worker = threading.Thread(target=submit, daemon=True)
         worker.start()
-        while worker.is_alive() and not held.paused.is_set():
-            worker.join(0.01)
+        # Leaving ``held`` releases the pause even when this fails.
+        assert wait_for(lambda: held.paused.is_set() or not worker.is_alive())
         with server._state_lock:
             reruns, redispatch, _ = server._release_run_state(original, {}, "tab-busy", "", "")
             if successor_chat:
@@ -394,26 +429,27 @@ def test_run_on_a_busy_tab_admits_the_message_in_the_lock_hold_that_found_the_ta
     assert redispatch is True
 
 
-def test_non_ask_message_still_queues_and_does_not_dispatch() -> None:
+def test_non_ask_message_still_queues_and_does_not_dispatch(ask_daemon: _AskDaemon) -> None:
     """A plain follow-up MUST take the original queue path.
 
     Regression guard: the /ask interception is opt-in on the prefix
     only; every other message must reach ``pending_user_messages``
     exactly as before (that queue is what the drain hook reads).
     """
-    server, _ = _make_server()
+    server, _ = make_capturing_server()
     st = _register_running_task("task-xyz", "tab-2", chat_id="chat-2")
-    calls = _install_dispatch_capture(server)
 
     server._cmd_append_user_message({
         "tabId": "tab-2", "prompt": "plain follow-up",
     })
 
     assert st.pending_user_messages == ["plain follow-up"]
-    assert calls == []
+    assert _dispatched(ask_daemon, 0) == []
 
 
-def test_ask_in_idle_tab_asks_about_the_next_task_parent(tmp_path: Path) -> None:
+def test_ask_in_idle_tab_asks_about_the_next_task_parent(
+    tmp_path: Path, ask_daemon: _AskDaemon,
+) -> None:
     """``/ask`` in a tab running nothing is about the task a new task there would continue.
 
     That is the task the user loaded in the tab (``continueTaskId``),
@@ -422,34 +458,33 @@ def test_ask_in_idle_tab_asks_about_the_next_task_parent(tmp_path: Path) -> None
     message is still refused, and so is ``/ask`` in a tab whose chat
     has no task yet.  A tab pinned on the last task (reopened from
     the history) that asks about the first gets the echo and the
-    answer, each recorded once under the first task.
+    answer, each recorded once under the first task.  The answers are the
+    real worker's, relayed from the daemon stand-in's result.
     """
     saved = redirect_persistence(tmp_path)
     printer = _WireCapturingWebPrinter()
     server = AgentServer(printer=printer)
     server.use_private_tab_registry(tmp_path / "tabs.json")
-    calls = _install_dispatch_capture(server)
     try:
         first_id, chat_id = th._add_task("first task", "")
         last_id, _ = th._add_task("second task", chat_id)
         first, last = str(first_id), str(last_id)
         server._replay_session(chat_id, "idle-tab")
         server._cmd_append_user_message({"tabId": "idle-tab", "prompt": "/ask what changed?"})
+        _dispatched(ask_daemon, 1)  # its answer is out before the tab moves on
         server._replay_session(chat_id, "idle-tab", task_id=last)
         server._cmd_append_user_message({
             "tabId": "idle-tab", "prompt": "/ask and the first?", "continueTaskId": first,
         })
-        server._broadcast_ask_answer(
-            tab_id="idle-tab", owner_task_id=first, chat_id=chat_id,
-            question="and the first?", text="It wrote a file.", success=True,
-        )
+        _dispatched(ask_daemon, 2)
         server._cmd_append_user_message({"tabId": "idle-tab", "prompt": "plain follow-up"})
         server._cmd_append_user_message({"tabId": "fresh-tab", "prompt": "/ask anything?"})
 
-        assert [(c["owner_task_id"], c["chat_id"], c["question"]) for c in calls] == [
+        frames = _dispatched(ask_daemon, 2)
+        assert [(f["parentTaskId"], f["chatId"], f["prompt"]) for f in frames] == [
             (last, chat_id, "what changed?"), (first, chat_id, "and the first?"),
         ]
-        assert all(c["tab_id"] == "idle-tab" and c["owner_agent"] is None for c in calls)
+        assert all(f["parentTabId"] == "idle-tab" and f["sideChannel"] for f in frames)
         echoes = [
             (tab, ev["taskId"], ev["text"]) for tab, ev in printer.wire
             if ev["type"] == "prompt" and ev.get("steer")
@@ -467,9 +502,12 @@ def test_ask_in_idle_tab_asks_about_the_next_task_parent(tmp_path: Path) -> None
             ("fresh-tab", "There is no task in this chat to ask about yet."),
         ]
         answers = [
-            (tab, ev["taskId"]) for tab, ev in printer.wire if ev["type"] == "ask_answer"
+            (tab, ev["taskId"], ev["text"]) for tab, ev in printer.wire
+            if ev["type"] == "ask_answer"
         ]
-        assert answers == [("idle-tab", first)]
+        assert answers == [
+            ("idle-tab", last, _AskDaemon.ANSWER), ("idle-tab", first, _AskDaemon.ANSWER),
+        ]
         th._flush_chat_events()
         row = th._load_chat_events_by_task_id(first)
         assert row is not None and isinstance(row["events"], list)
@@ -480,7 +518,7 @@ def test_ask_in_idle_tab_asks_about_the_next_task_parent(tmp_path: Path) -> None
         restore_persistence(saved)
 
 
-def test_ask_message_with_leading_whitespace_is_not_intercepted() -> None:
+def test_ask_message_with_leading_whitespace_is_not_intercepted(ask_daemon: _AskDaemon) -> None:
     """``  /ask q`` (leading whitespace) MUST fall through to the queue.
 
     The SEA slash-command parser (``_split_slash_command``) rejects
@@ -489,19 +527,20 @@ def test_ask_message_with_leading_whitespace_is_not_intercepted() -> None:
     a typo (extra spaces) would silently reroute a follow-up message
     away from the running agent.
     """
-    server, _ = _make_server()
+    server, _ = make_capturing_server()
     st = _register_running_task("task-lead", "tab-lead")
-    calls = _install_dispatch_capture(server)
 
     server._cmd_append_user_message({
         "tabId": "tab-lead", "prompt": "   /ask why did this fail?",
     })
 
     assert st.pending_user_messages == ["   /ask why did this fail?"]
-    assert calls == []
+    assert _dispatched(ask_daemon, 0) == []
 
 
-def test_ask_message_without_allocated_owner_task_id_falls_through() -> None:
+def test_ask_message_without_allocated_owner_task_id_falls_through(
+    ask_daemon: _AskDaemon,
+) -> None:
     """No dispatch until the owner task has a persisted ``task_history`` row.
 
     Between ``run()`` entry and ``_add_task`` the running agent has
@@ -513,7 +552,7 @@ def test_ask_message_without_allocated_owner_task_id_falls_through() -> None:
     ``unattributed_prompt_echoes`` for the drain hook to persist
     once the task row exists) and skip the side channel.
     """
-    server, _ = _make_server()
+    server, events = make_capturing_server()
     st = AgentState(
         "task-pre", tab_id="tab-pre", chat_id="chat-pre",
         server_owned=True,
@@ -522,7 +561,6 @@ def test_ask_message_without_allocated_owner_task_id_falls_through() -> None:
     # No ``agent`` attached — ``_persisted_task_id`` returns ``""``, the
     # exact pre-allocation window the fix protects.
     agent_state.register(st)
-    calls = _install_dispatch_capture(server)
 
     server._cmd_append_user_message({
         "tabId": "tab-pre", "prompt": "/ask why did this fail?",
@@ -533,19 +571,31 @@ def test_ask_message_without_allocated_owner_task_id_falls_through() -> None:
     # hook records it against whichever task consumes it.
     assert st.pending_user_messages == ["/ask why did this fail?"]
     assert st.unattributed_prompt_echoes == ["/ask why did this fail?"]
-    assert calls == []
+    assert _dispatched(ask_daemon, 0) == []
+
+    # The drain gives it to the agent: its durable echo says so, which
+    # keeps it a message in the task's transcript (no ``steer_settled``
+    # can name a prompt sent without an id).
+    server.printer._thread_local.task_id = "task-pre"
+    try:
+        assert server.printer.drain_pending_user_messages()[0] == ["/ask why did this fail?"]
+    finally:
+        server.printer._thread_local.task_id = ""
+    assert [e for e in events if e.get("recordOnly")] == [{
+        "type": "prompt", "text": "/ask why did this fail?", "steer": True, "read": True,
+        "recordOnly": True,
+    }]
 
 
-def test_ask_message_with_empty_question_falls_through_to_queue() -> None:
+def test_ask_message_with_empty_question_falls_through_to_queue(ask_daemon: _AskDaemon) -> None:
     """A bare ``/ask`` MUST NOT dispatch (no question to answer).
 
     It also MUST NOT vanish silently: the original queue path fires,
     exactly like any other non-blank message, so the user sees
     normal steering-message behaviour instead of a mystery no-op.
     """
-    server, _ = _make_server()
+    server, _ = make_capturing_server()
     st = _register_running_task("task-q", "tab-q")
-    calls = _install_dispatch_capture(server)
 
     server._cmd_append_user_message({
         "tabId": "tab-q", "prompt": "/ask   ",
@@ -555,7 +605,7 @@ def test_ask_message_with_empty_question_falls_through_to_queue() -> None:
     # parser only decides whether to intercept — trimming is not its
     # job.
     assert st.pending_user_messages == ["/ask   "]
-    assert calls == []
+    assert _dispatched(ask_daemon, 0) == []
 
 
 # ---------------------------------------------------------------------------
@@ -563,49 +613,10 @@ def test_ask_message_with_empty_question_falls_through_to_queue() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _install_daemon_run_capture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> list[dict[str, Any]]:
-    """Replace ``daemon_client.run`` with a recorder.
-
-    Returns the mutable list every fake dispatch appends its kwargs
-    to.  The recorder returns immediately with a canned successful
-    :class:`daemon_client.TaskResult` — the answer the worker relays
-    into the owner task's transcript.
-    """
-    calls: list[dict[str, Any]] = []
-
-    def _fake_run(prompt: str, **kwargs: Any) -> daemon_client.TaskResult:
-        kwargs["prompt"] = prompt
-        calls.append(kwargs)
-        return daemon_client.TaskResult(
-            text="<p>Step 3 failed because the file was missing.</p>",
-            success=True,
-            cost=0.01,
-            tokens=10,
-            steps=2,
-        )
-
-    monkeypatch.setattr(daemon_client, "run", _fake_run)
-    return calls
-
-
-def _wait_for(condition: Any, timeout: float = 5.0) -> None:
-    """Poll *condition* until true or *timeout* seconds elapse."""
-    import time
-
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if condition():
-            return
-        time.sleep(0.01)
-    raise AssertionError("timed out waiting for side-channel dispatch")
-
-
 def test_side_channel_calls_daemon_run_with_correct_arguments(
-    monkeypatch: pytest.MonkeyPatch,
+    ask_daemon: _AskDaemon,
 ) -> None:
-    """The worker MUST call ``daemon_client.run`` with the pinned args.
+    """The ``run`` frame the worker's ``daemon_client.run`` really sends carries the pinned args.
 
     - ``prompt`` is the user's question (verbatim).
     - ``sea_path`` is the resolved ``ask_sea.py`` path.
@@ -619,8 +630,7 @@ def test_side_channel_calls_daemon_run_with_correct_arguments(
     - no worktree / auto-commit flags exist any more (read-only Q&A:
       ``AskSea`` is a worker, so the worktree tools are dropped).
     """
-    server, _ = _make_server()
-    calls = _install_daemon_run_capture(monkeypatch)
+    server, _events = make_capturing_server()
 
     server._dispatch_ask_side_channel(
         tab_id="tab-1",
@@ -629,31 +639,27 @@ def test_side_channel_calls_daemon_run_with_correct_arguments(
         chat_id="chat-xyz",
         question="why did the last step fail?",
     )
-    _wait_for(lambda: len(calls) == 1)
+    (frame,) = _dispatched(ask_daemon, 1)
 
-    kwargs = calls[0]
-    assert kwargs["prompt"] == "why did the last step fail?"
-    assert kwargs["sea_path"] == str(Path(ask_sea.__file__))
-    assert "append_to_prompt" not in kwargs
-    assert "append_to_system_prompt" not in kwargs
-    assert kwargs["parent_task_id"] == "task-abc"
-    assert kwargs["parent_tab_id"] == "tab-1"
-    assert kwargs["chat_id"] == "chat-xyz"
-    assert "use_worktree" not in kwargs and "auto_commit" not in kwargs
-    assert kwargs["side_channel"] is True
-    # What the daemon applies from the dispatched script for that owner:
-    cmd: dict[str, Any] = {
-        "seaPath": kwargs["sea_path"],
-        "parentTaskId": kwargs["parent_task_id"],
-        "prompt": kwargs["prompt"],
-    }
+    assert frame["prompt"] == "why did the last step fail?"
+    assert frame["seaPath"] == str(Path(ask_sea.__file__))
+    assert not frame.get("appendToPrompt")
+    assert not frame.get("appendToSystemPrompt")
+    assert frame["parentTaskId"] == "task-abc"
+    assert frame["parentTabId"] == "tab-1"
+    assert frame["chatId"] == "chat-xyz"
+    assert not frame.get("useWorktree") and not frame.get("autoCommit")
+    assert frame["sideChannel"] is True
+    # What the daemon applies from the dispatched script for that owner,
+    # given the frame it received:
+    cmd = dict(frame)
     apply_sea(cmd)
     assert cmd["prompt"] == (
         "why did the last step fail?\n\n"
         "The question above is about the task with id task-abc. "
         "Call task_context with that task id, then answer the question."
     )
-    assert "appendToPrompt" not in cmd and "appendToSystemPrompt" not in cmd
+    assert cmd["appendToPrompt"] == "" and cmd["appendToSystemPrompt"] == ""
     hooked = cmd["systemPromptHook"]("<the assembled prompt>")
     assert hooked == ask_sea.AskSea().system_prompt("<the assembled prompt>")
     assert "<the assembled prompt>" not in hooked
@@ -663,11 +669,11 @@ def test_side_channel_calls_daemon_run_with_correct_arguments(
     ) in hooked
     assert cmd["toolProfile"] == "none"
     assert [t.__name__ for t in cmd["toolsHook"]([])] == ["task_context"]
-    assert "useWorktree" not in cmd and "autoCommit" not in cmd
+    assert not cmd.get("useWorktree") and not cmd.get("autoCommit")
 
 
 def test_side_channel_ask_sea_path_resolves_to_bundled_seas_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ask_daemon: _AskDaemon, tmp_path: Path,
 ) -> None:
     """The dispatched agent path MUST be the bundled ``ask_sea.py``.
 
@@ -698,36 +704,43 @@ class Sea(BaseSea):
         sea_commands.refresh_registry()
         assert sea_commands.get_command("ask") == shadow / "ask_sea.py"
 
-        server, _ = _make_server()
-        calls = _install_daemon_run_capture(monkeypatch)
+        server, _events = make_capturing_server()
 
         server._dispatch_ask_side_channel(
             tab_id="tab-1", owner_task_id="task-1", owner_agent=None,
             chat_id="chat-1", question="q",
         )
-        _wait_for(lambda: len(calls) == 1)
+        (frame,) = _dispatched(ask_daemon, 1)
     finally:
         seas_md.unlink()
 
-    dispatched = Path(calls[0]["sea_path"]).resolve()
+    dispatched = Path(frame["seaPath"]).resolve()
     assert dispatched == Path(ask_sea.__file__).resolve()
 
 
-def test_side_channel_survives_daemon_run_exception(
-    monkeypatch: pytest.MonkeyPatch,
+def test_side_channel_survives_a_daemon_that_refuses_the_connection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     """A crashing dispatch MUST be swallowed (logged, not raised).
 
     A background daemon thread that propagates an exception would
     print an unhandled-exception traceback into the daemon log and
     then die; the interactive session must keep running either way.
+    The crash is the real ``daemon_client.run`` failing on the endpoint
+    of a daemon that has stopped: its port refuses the connection.
     """
-    server, events = _make_server()
-
-    def _boom(prompt: str, **kwargs: Any) -> None:
-        raise RuntimeError("simulated daemon failure")
-
-    monkeypatch.setattr(daemon_client, "run", _boom)
+    daemon = _AskDaemon()
+    try:
+        endpoint = json.loads(daemon.endpoint_file.read_text(encoding="utf-8"))
+        ca = tmp_path / "ca.pem"
+        ca.write_bytes(Path(endpoint["ca"]).read_bytes())
+        stale_endpoint = tmp_path / "sorcar-local.json"
+        stale_endpoint.write_text(json.dumps({**endpoint, "ca": str(ca)}), encoding="utf-8")
+    finally:
+        daemon.close()
+    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(stale_endpoint))
+    server, events = make_capturing_server()
     # The worker MUST NOT raise back into any calling thread — this
     # call would surface an unhandled thread exception in the test
     # runner if it did.  Instead the user gets a FAILED answer panel
@@ -736,11 +749,12 @@ def test_side_channel_survives_daemon_run_exception(
         tab_id="tab-1", owner_task_id="task-1", owner_agent=None,
         chat_id="chat-1", question="q",
     )
-    _wait_for(lambda: any(e["type"] == "ask_answer" for e in events))
+    assert wait_for(lambda: any(e["type"] == "ask_answer" for e in events) and not _ask_workers())
     answers = [e for e in events if e["type"] == "ask_answer"]
     assert len(answers) == 1
     assert answers[0]["success"] is False
-    assert "simulated daemon failure" in answers[0]["text"]
+    assert f"Cannot connect to the sorcar daemon at {endpoint['url']}" in answers[0]["text"]
+    assert "refused" in answers[0]["text"]
     assert answers[0]["question"] == "q"
     assert "tabId" not in answers[0]
     assert answers[0]["taskId"] == "task-1"
@@ -751,9 +765,7 @@ def test_side_channel_survives_daemon_run_exception(
 # ---------------------------------------------------------------------------
 
 
-def test_side_channel_broadcasts_answer_into_owner_task(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_side_channel_broadcasts_answer_into_owner_task(ask_daemon: _AskDaemon) -> None:
     """A finished dispatch MUST emit exactly one ``ask_answer`` event.
 
     The answering sub-agent's nested tab is closed by the frontend
@@ -764,8 +776,7 @@ def test_side_channel_broadcasts_answer_into_owner_task(
     makes the printer record + persist it under the running task and
     route it to that task's viewer tabs) -- not the asking tab id.
     """
-    server, events = _make_server()
-    _install_daemon_run_capture(monkeypatch)
+    server, events = make_capturing_server()
     _register_running_task("task-abc", "tab-1")
 
     server._dispatch_ask_side_channel(
@@ -775,14 +786,14 @@ def test_side_channel_broadcasts_answer_into_owner_task(
         chat_id="chat-xyz",
         question="why did step 3 fail?",
     )
-    _wait_for(lambda: any(e["type"] == "ask_answer" for e in events))
+    _dispatched(ask_daemon, 1)
 
     answers = [e for e in events if e["type"] == "ask_answer"]
     assert len(answers) == 1
     assert answers[0] == {
         "type": "ask_answer",
         "question": "why did step 3 fail?",
-        "text": "<p>Step 3 failed because the file was missing.</p>",
+        "text": _AskDaemon.ANSWER,
         "success": True,
         "taskId": "task-abc",
     }
@@ -867,30 +878,3 @@ def test_ask_answer_reaches_the_tabs_showing_the_owner_now(tmp_path: Path) -> No
     finally:
         server._file_index.stop()
         restore_persistence(saved)
-
-
-def test_broadcast_ask_answer_without_owner_task_omits_task_id() -> None:
-    """No owner task id → no ``taskId`` stamp (transient, still shown).
-
-    The running task had not allocated its row at dispatch time; the
-    answer is still rendered live in the asking tab, it just cannot
-    be filed under a task for replay.
-    """
-    server, events = _make_server()
-    server._broadcast_ask_answer(
-        tab_id="tab-9",
-        owner_task_id="",
-        chat_id="chat-9",
-        question="q",
-        text="a",
-        success=True,
-    )
-    assert events == [
-        {
-            "type": "ask_answer",
-            "question": "q",
-            "text": "a",
-            "success": True,
-            "tabId": "tab-9",
-        }
-    ]

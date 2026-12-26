@@ -26,7 +26,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from types import CodeType, FrameType
+from types import FrameType
 from typing import Any
 
 import pytest
@@ -51,7 +51,7 @@ from kiss.core.tool_interrupt import (
     wait_interruptible,
 )
 from kiss.tests.agents.sorcar.test_dispatch_timeout import _LocalDaemon, _send_event
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import LineStep, Pause, Pauses
 
 
 class _StaggeredFinishDaemon(_LocalDaemon):
@@ -110,6 +110,14 @@ def _start(work_dir: Path, task: str) -> agent_dispatch.AgentJob:
     assert job is not None, out
     assert "agent_job('', 'wait_any')" in out, out
     return job
+
+
+def _join_started(*threads: threading.Thread) -> None:
+    """Join each started thread of *threads* within 30 s and fail if one is still running."""
+    started = [thread for thread in threads if thread.ident is not None]
+    for thread in started:
+        thread.join(30)
+    assert not any(thread.is_alive() for thread in started), started
 
 
 def _finished(job: agent_dispatch.AgentJob, seconds: float = 20.0) -> bool:
@@ -224,23 +232,25 @@ def test_wait_any_returns_a_result_once_to_concurrent_waiters_and_for_repeated_i
                     functools.partial(_on_thread, "agent-job-")) for _ in range(2)]
     holds = [Pause(raise_if_interrupted.__code__, functools.partial(_on_thread, "waiter"))
              for _ in range(3)]
-    with Pauses(*starts, *holds):
-        unread = _launch(tmp_path)
-        assert starts[0].paused.wait(20)
-        read = _launch(tmp_path)
-        assert starts[1].paused.wait(20)
-        waits = [(f"{unread.job_id} {unread.job_id}", twice)] * 2 + [(read.job_id, single)]
-        waiters = [threading.Thread(target=_wait_any, args=(tool, *wait), name="waiter")
-                   for wait in waits]
-        for waiter, hold in zip(waiters, holds):
-            waiter.start()
-            assert hold.paused.wait(20)
-        starts[0].release()
-        unread.thread.join(20)  # finishes; nobody has read it
-        starts[1].release()
-        assert tool(read.job_id, "wait", "20") == read.result  # a single-job read
-    for waiter in waiters:
-        waiter.join(20)
+    waiters: list[threading.Thread] = []
+    try:
+        with Pauses(*starts, *holds):
+            unread = _launch(tmp_path)
+            assert starts[0].paused.wait(20)
+            read = _launch(tmp_path)
+            assert starts[1].paused.wait(20)
+            waits = [(f"{unread.job_id} {unread.job_id}", twice)] * 2 + [(read.job_id, single)]
+            for wait, hold in zip(waits, holds):
+                waiters.append(threading.Thread(
+                    target=_wait_any, args=(tool, *wait), name="waiter", daemon=True))
+                waiters[-1].start()
+                assert hold.paused.wait(20)
+            starts[0].release()
+            unread.thread.join(20)  # finishes; nobody has read it
+            starts[1].release()
+            assert tool(read.job_id, "wait", "20") == read.result  # a single-job read
+    finally:
+        _join_started(*waiters)
     returned = "Every listed job has finished and its result was already returned: "
     assert sorted(twice) == sorted([
         f"{returned}{unread.job_id}.",
@@ -289,13 +299,16 @@ def test_an_interrupted_wait_any_leaves_its_results_unread(
     read.thread.join(20)
     hook = _ClaimReturned()
     ends: list[object] = []
-    waiter = threading.Thread(target=hook.wait_any, args=(tool, ends))
+    waiter = threading.Thread(target=hook.wait_any, args=(tool, ends), daemon=True)
     waiter.start()
-    assert hook.parked.wait(20) and lost.reported and read.reported and waiter.ident is not None
-    assert tool(read.job_id, "tail") == read.result
-    assert inject_async_exception(waiter.ident, KeyboardInterrupt) == 1
-    hook.resume.set()
-    waiter.join(20)
+    try:
+        assert hook.parked.wait(20) and lost.reported and read.reported
+        assert tool(read.job_id, "tail") == read.result
+        assert waiter.ident is not None
+        assert inject_async_exception(waiter.ident, KeyboardInterrupt) == 1
+    finally:
+        hook.resume.set()
+        _join_started(waiter)
     assert [type(end) for end in ends] == [KeyboardInterrupt], ends
     assert tool("", "wait_any", "0") == (
         f"Finished: {lost.job_id}; running: none.\n\n"
@@ -380,6 +393,7 @@ def test_waits_end_early_once_every_job_finished_with_a_result_unread(
     tool = make_agent_job_tool()
     tools = UsefulTools(work_dir=str(tmp_path))
     tools.idle_children = functools.partial(unread_results_note, None)
+    job_id = ""
     try:
         # No job yet: the hook is quiet and a poll runs to its deadline.
         assert unread_results_note(None) == ""
@@ -409,7 +423,8 @@ def test_waits_end_early_once_every_job_finished_with_a_result_unread(
         # unread result; a sleep that became a wait on a running job says so too.
         third = _start(tmp_path, "third child")
         assert _finished(third)
-        job_id = tools.Bash("sleep 30", "hold", background=True).split()[3]
+        # Outlives every step below, however loaded the machine; killed at the end.
+        job_id = tools.Bash("sleep 600", "hold", background=True).split()[3]
         started = time.monotonic()
         report = tools.bash_job(job_id, "wait", timeout_seconds=60)
         assert time.monotonic() - started < 10, report
@@ -443,37 +458,9 @@ def test_waits_end_early_once_every_job_finished_with_a_result_unread(
         report = tools.bash_job(job_id, "wait", timeout_seconds=10)
         assert "ended early" not in report and "running (pid" not in report.split("\n", 1)[0]
     finally:
+        if job_id:
+            tools.bash_job(job_id, "kill")
         daemon.close()
-
-
-class _HoldAtLine:
-    """Trace function: hold its thread at the *n*-th line event of *code*'s own frame."""
-
-    def __init__(self, code: CodeType, n: int) -> None:
-        self.code = code
-        self.n = n
-        self.seen = 0
-        self.held = threading.Event()
-        self.go = threading.Event()
-
-    def __call__(self, frame: FrameType, event: str, arg: object) -> Any:
-        if frame.f_code is not self.code:
-            return None
-        if event == "line":
-            self.seen += 1
-            if self.seen == self.n:
-                self.held.set()
-                self.go.wait(30)
-        return self
-
-
-def _ask(notes: list[str], trace: _HoldAtLine | None) -> None:
-    """One wait of the standalone owner asking whether to end early, traced by *trace*."""
-    sys.settrace(trace)
-    try:
-        notes.append(unread_results_note(None))
-    finally:
-        sys.settrace(None)
 
 
 def test_two_overlapping_waits_are_not_both_ended_over_one_unread_result(
@@ -488,27 +475,28 @@ def test_two_overlapping_waits_are_not_both_ended_over_one_unread_result(
     """
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(tmp_path / "no-daemon.json"))
     code = inspect.unwrap(unread_results_note).__code__
-    point = 0
-    held = True
-    while held:  # one line further each round, until the note has no line left
-        point += 1
+    step = -1
+    reached = True
+    while reached:  # one line further each round, until the note has no line left
+        step += 1
         _launch(tmp_path).thread.join(20)
         notes: list[str] = []
-        hold = _HoldAtLine(code, point)
-        first = threading.Thread(target=_ask, args=(notes, hold))
-        second = threading.Thread(target=_ask, args=(notes, None))
+        hold = LineStep(step, code)
+        first = threading.Thread(
+            target=hold.run, args=(functools.partial(_look, notes),), daemon=True)
+        second = threading.Thread(target=_look, args=(notes,), daemon=True)
         first.start()
-        while first.is_alive() and not hold.held.is_set():
-            time.sleep(0.005)
-        held = hold.held.is_set()
-        second.start()
-        second.join(0.3)  # it answers at once, or waits for the first to leave the note
-        hold.go.set()
-        first.join(20)
-        second.join(20)
-        assert len(notes) == 2 and sorted(map(bool, notes)) == [False, True], (point, notes)
+        try:
+            assert hold.held.wait(20), step
+            second.start()
+            second.join(0.3)  # it answers at once, or waits for the first to leave the note
+        finally:
+            hold.release()
+            _join_started(first, second)
+        reached = hold.reached
+        assert len(notes) == 2 and sorted(map(bool, notes)) == [False, True], (step, notes)
         agent_dispatch.kill_jobs_of(None)  # one job a round: the note runs the same lines
-    assert point > 4, "the note had too few lines for the race to be exercised"
+    assert step > 3, "the note had too few lines for the race to be exercised"
 
 
 def _poll(tools: UsefulTools, outs: list[str]) -> None:
@@ -541,16 +529,19 @@ def test_a_child_finishing_during_a_polls_pause_ends_the_poll_there(
                   functools.partial(_on_thread, "agent-job-"))
     pause = Pause(wait_interruptible.__code__, functools.partial(_on_thread, "poller"))
     poller = threading.Thread(target=_poll, args=(tools, outs), name="poller", daemon=True)
-    with Pauses(start, pause):
-        late = _launch(tmp_path)
-        assert start.paused.wait(20)
-        started = time.monotonic()
-        poller.start()
-        assert pause.paused.wait(20) and notes == [""] and not late.finished
-        start.release()
-        late.thread.join(20)  # finishes during the pause; nobody has read it
-        pause.release()
-        poller.join(30)
+    try:
+        with Pauses(start, pause):
+            late = _launch(tmp_path)
+            assert start.paused.wait(20)
+            started = time.monotonic()
+            poller.start()
+            assert pause.paused.wait(20) and notes == [""] and not late.finished
+            start.release()
+            late.thread.join(20)  # finishes during the pause; nobody has read it
+            pause.release()
+            poller.join(30)
+    finally:
+        _join_started(poller)
     assert outs and time.monotonic() - started < 30, "the poll went on past the child's finish"
     note = (
         f"every sub-agent job of this task has finished and the result of {late.job_id} "

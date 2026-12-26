@@ -39,51 +39,28 @@ import json
 import unittest
 from typing import Any
 
+import pytest
+
 from kiss.core import user_config
 from kiss.core.user_config import load_config
-from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import make_capturing_server
+
+# The shared config.json is restored after each test by the autouse
+# ``_isolated_shared_config`` fixture of tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("clean_registry")
 
 
-class _ConfigIsolationMixin(unittest.TestCase):
-    """Snapshot/restore the shared test config.json around each test.
-
-    The test process shares one ``KISS_HOME`` (set by conftest), so a
-    test that writes junk into ``config.json`` must restore the prior
-    contents or it will order-flake unrelated tests (the iter-6
-    ``selectModel`` lesson).
-    """
-
-    def setUp(self) -> None:
-        self._cfg_path = user_config.CONFIG_PATH
-        self._saved = (
-            self._cfg_path.read_bytes() if self._cfg_path.exists() else None
-        )
-
-    def tearDown(self) -> None:
-        if self._saved is None:
-            self._cfg_path.unlink(missing_ok=True)
-        else:
-            self._cfg_path.write_bytes(self._saved)
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-
-    def _write_config(self, data: dict[str, Any]) -> None:
-        self._cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        self._cfg_path.write_text(json.dumps(data))
-
-    def _server(self) -> tuple[AgentServer, list[dict[str, Any]]]:
-        server = AgentServer()
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-        return server, events
+def _write_config(data: dict[str, Any]) -> None:
+    """Hand-edit the session-shared config.json to exactly *data*."""
+    user_config.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    user_config.CONFIG_PATH.write_text(json.dumps(data))
 
 
-class TestSaveConfigJunkTypes(_ConfigIsolationMixin):
+class TestSaveConfigJunkTypes(unittest.TestCase):
     """``saveConfig`` payloads with junk-typed values must be neutralised."""
 
     def test_junk_work_dir_does_not_corrupt_daemon_work_dir(self) -> None:
-        server, _ = self._server()
+        server, _ = make_capturing_server()
         original = server.work_dir
         server._handle_command(
             {"type": "saveConfig", "config": {"work_dir": [1, 2]}},
@@ -92,7 +69,7 @@ class TestSaveConfigJunkTypes(_ConfigIsolationMixin):
         self.assertIsInstance(load_config()["work_dir"], str)
 
     def test_junk_endpoint_not_persisted_and_models_still_reply(self) -> None:
-        server, events = self._server()
+        server, events = make_capturing_server()
         server._handle_command(
             {"type": "saveConfig", "config": {"custom_endpoint": 123}},
         )
@@ -101,7 +78,7 @@ class TestSaveConfigJunkTypes(_ConfigIsolationMixin):
 
     def test_junk_remote_password_not_persisted(self) -> None:
         """``saveConfig`` never touches the password, junk or not."""
-        server, _ = self._server()
+        server, _ = make_capturing_server()
         server._handle_command(
             {
                 "type": "saveConfig",
@@ -114,22 +91,22 @@ class TestSaveConfigJunkTypes(_ConfigIsolationMixin):
         self.assertEqual(cfg["remote_password"], "")
 
 
-class TestHandEditedConfigJunkTypes(_ConfigIsolationMixin):
+class TestHandEditedConfigJunkTypes(unittest.TestCase):
     """Junk types hand-edited into config.json must not break readers."""
 
     def test_get_models_survives_non_string_custom_endpoint(self) -> None:
-        self._write_config({"custom_endpoint": 123})
-        server, events = self._server()
+        _write_config({"custom_endpoint": 123})
+        server, events = make_capturing_server()
         events.clear()
         server._handle_command({"type": "getModels"})
         self.assertIn("models", [e.get("type") for e in events])
 
     def test_get_models_survives_list_custom_headers(self) -> None:
-        self._write_config({
+        _write_config({
             "custom_endpoint": "http://localhost:9/v1",
             "custom_headers": ["Authorization: Bearer x"],
         })
-        server, events = self._server()
+        server, events = make_capturing_server()
         events.clear()
         server._handle_command({"type": "getModels"})
         models_events = [e for e in events if e.get("type") == "models"]
@@ -138,7 +115,7 @@ class TestHandEditedConfigJunkTypes(_ConfigIsolationMixin):
         self.assertIn("custom/v1", names)
 
     def test_load_config_sanitizes_defaults_keys_only(self) -> None:
-        self._write_config({
+        _write_config({
             "work_dir": 7,
             "last_model": None,
             "use_web_browser": 1,
@@ -150,6 +127,3 @@ class TestHandEditedConfigJunkTypes(_ConfigIsolationMixin):
         self.assertIs(cfg["use_web_browser"], True)
         self.assertEqual(cfg["tunnel_token"], ["keep", "me"])
 
-
-if __name__ == "__main__":
-    unittest.main()

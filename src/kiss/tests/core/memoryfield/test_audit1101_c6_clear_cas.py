@@ -4,22 +4,25 @@
 # add your name here
 """A sync that started before a clear/rebuild writes nothing into the rebuilt index.
 
-Audit 2026-11-01, C6 F1.  ``_create_schema`` restarts the ``revision``
-counter at zero, so a row of a rebuilt index can carry the same revision
-as the row the old index held for that page.  A sync that snapshotted the
-old index and only then wrote (``evaluate.py --rebuild`` runs ``clear()``
-+ ``sync()`` while the daemon's own syncs are in flight) matched the new
-row with its stale CAS token and deleted the recreated page.  The slow
-sync's embedder performs the recreate + rebuild during its embedding
-window, which is deterministic: the snapshot is taken before the first
-embedding and every write after it.
+Audit 2026-11-01, C6 F1.  ``evaluate.py --rebuild`` runs ``clear()`` +
+``sync()`` while the daemon's own syncs are in flight.  A sync that
+snapshotted the old index and only then wrote applied its CAS tokens,
+which describe rows of the old build, to the rebuilt one.  ``clear()``
+gives the index a fresh ``generation`` and ``_write`` skips a batch read
+from another one.  The slow sync's embedder clears the index and rebuilds
+just ``a.md`` during its embedding window, which is deterministic: the
+snapshot is taken before the first embedding and every write after it.
+The slow sync's insert of ``b.md`` would then succeed in the rebuilt index
+but for the generation check.
 """
 
 import sqlite3
+import sys
 import threading
-import time
 from contextlib import closing
+from functools import partial
 from pathlib import Path
+from types import FrameType
 
 from kiss.core.memoryfield.index import VectorIndex, hashed_embedding
 from kiss.core.memoryfield.pages import MemoryDir
@@ -30,28 +33,26 @@ def test_sync_started_before_a_rebuild_skips_its_stale_writes(tmp_path: Path) ->
     memory.write("a", "Original version")
     fast = VectorIndex(memory, embed=hashed_embedding)
     fast.sync()
-    memory.delete("a")  # the slow sync will snapshot a.md as stale ...
-    memory.write("b", "Trigger a slow embedding batch")  # ... and embed b
+    memory.write("b", "Trigger a slow embedding batch")  # the slow sync embeds b
     rebuilt: list[bool] = []
 
     def embed_after_rebuilding_once(text: str) -> list[float]:
         if not rebuilt:
             rebuilt.append(True)
-            memory.write("a", "Newly recreated version")
             fast.clear()
-            fast.sync()  # the new index holds a.md at revision 1 again
+            fast.sync(names={"a"})  # the rebuilt index holds a.md alone
         return hashed_embedding(text)
 
     slow = VectorIndex(memory, embed=embed_after_rebuilding_once)
     report = slow.sync()
     assert rebuilt
     assert (report.added, report.updated, report.removed) == (0, 0, 0)
-    assert memory.page_names() == ["a", "b"]
+    assert sorted(fast.frontmatters()) == ["a"], "the stale sync wrote into the rebuilt index"
+    # The next sync, started after the rebuild, adds b.md.
+    assert fast.sync().added == 1
     assert sorted(fast.frontmatters()) == ["a", "b"]
-    assert fast.frontmatters()["a"]["title"] == "a"
-    # The rebuilt index is complete and consistent: a further sync changes nothing.
     assert fast.sync().unchanged == 2
-    assert [hit.name for hit in fast.search("Newly recreated version", k=1)] == ["a"]
+    assert [hit.name for hit in fast.search("Trigger a slow embedding batch", k=1)] == ["b"]
 
 
 def test_clear_during_an_open_write_transaction_breaks_neither_side(tmp_path: Path) -> None:
@@ -67,32 +68,69 @@ def test_clear_during_an_open_write_transaction_breaks_neither_side(tmp_path: Pa
     memory.write("a", "Original version")
     index = VectorIndex(memory, embed=hashed_embedding)
     index.sync()
-    opened = threading.Event()
+    opened, release, clearing = threading.Event(), threading.Event(), threading.Event()
     errors: list[BaseException] = []
-
-    def hold_a_transaction() -> None:
-        """Another process's sync, mid-transaction on the index for 0.3 s."""
-        with closing(sqlite3.connect(index.path, timeout=30.0)) as writer:
-            writer.execute("BEGIN IMMEDIATE")
-            writer.execute("UPDATE pages SET stat_key = 'racing'")
-            opened.set()
-            time.sleep(0.3)
-            try:
-                writer.commit()
-            except sqlite3.Error as exc:
-                errors.append(exc)
-
-    thread = threading.Thread(target=hold_a_transaction, daemon=True)
-    thread.start()
-    assert opened.wait(10)
-    # Meanwhile the index is cleared and rebuilt.
-    index.clear()
+    writer = threading.Thread(
+        target=_hold_a_transaction, args=(index.path, opened, release, errors), daemon=True
+    )
+    clearer = threading.Thread(target=_clear, args=(index, clearing, errors), daemon=True)
+    writer.start()
+    try:
+        assert opened.wait(10)
+        clearer.start()
+        assert clearing.wait(10), "the clear never started its write"
+        clearer.join(0.2)
+        assert clearer.is_alive(), "the clear ran inside another sync's open transaction"
+    finally:
+        release.set()
+        writer.join(30)
+        if clearer.ident is not None:  # started
+            clearer.join(30)
+    assert not writer.is_alive() and not clearer.is_alive()
+    assert errors == []
+    # The index, cleared after the transaction ended, is rebuilt.
     memory.write("b", "Second page")
     fresh = VectorIndex(memory, embed=hashed_embedding)
     report = fresh.sync()
-    thread.join(10)
-    assert errors == []
     assert (report.added, report.updated, report.removed) == (2, 0, 0)
     assert fresh.sync().unchanged == 2
     assert [hit.name for hit in index.search("Second page", k=1)] == ["b"]
     assert not Path(f"{index.path}-journal").exists()
+
+
+def _hold_a_transaction(
+    path: Path, opened: threading.Event, release: threading.Event, errors: list[BaseException]
+) -> None:
+    """Another process's sync, mid-transaction on the index until *release*."""
+    try:
+        with closing(sqlite3.connect(path, timeout=30.0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE pages SET stat_key = 'racing'")
+            opened.set()
+            if not release.wait(60):
+                errors.append(TimeoutError("the transaction was never released"))
+            writer.commit()
+    except sqlite3.Error as exc:
+        errors.append(exc)
+
+
+def _clear(index: VectorIndex, clearing: threading.Event, errors: list[BaseException]) -> None:
+    """``index.clear()``, setting *clearing* as it calls ``execute("BEGIN IMMEDIATE")``."""
+    sys.setprofile(partial(_note_clear_sql, clearing))
+    try:
+        index.clear()
+    except BaseException as exc:  # noqa: BLE001 - re-raised by the test's assertion
+        errors.append(exc)
+    finally:
+        sys.setprofile(None)
+
+
+def _note_clear_sql(clearing: threading.Event, frame: FrameType, event: str, arg: object) -> None:
+    """Set *clearing* at clear's first ``Connection.execute`` (its ``BEGIN IMMEDIATE``)."""
+    if (
+        event == "c_call"
+        and frame.f_code is VectorIndex.clear.__code__
+        and getattr(arg, "__name__", None) == "execute"
+        and isinstance(getattr(arg, "__self__", None), sqlite3.Connection)
+    ):
+        clearing.set()

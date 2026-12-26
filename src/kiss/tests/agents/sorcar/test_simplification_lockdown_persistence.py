@@ -29,34 +29,25 @@ break it.  Locked-down contracts:
 from __future__ import annotations
 
 import json
-import shutil
-import tempfile
-import time
-from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 from kiss.tests.persistence_helpers import close_db
 
-
-def _redirect(tmpdir: str):
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved) -> None:
-    th._DB_PATH, th._KISS_DIR = saved
+_DERIVED_EXTRA_KEYS = (
+    "auto_commit_mode", "is_parallel", "is_worktree",
+    "work_dir", "version", "steps", "startTs", "endTs",
+    "is_favorite", "max_budget",
+)
+"""Keys the ``extra`` projections synthesize from the row's own columns."""
 
 
 def _event_seqs(task_id: str) -> list[int]:
-    """Return the raw ``seq`` values for *task_id* in insertion order."""
+    """Return the raw ``seq`` values for *task_id* in insertion (``events.id``) order."""
     with th._rw_lock.read_lock():
         db = th._get_db()
         rows = db.execute(
-            "SELECT seq FROM events WHERE task_id = ? ORDER BY seq",
+            "SELECT seq FROM events WHERE task_id = ? ORDER BY id",
             (task_id,),
         ).fetchall()
         return [r["seq"] for r in rows]
@@ -78,26 +69,11 @@ def _session_events(session: dict[str, object] | None) -> list[dict[str, object]
 
 
 def _assert_strictly_increasing_unique(seqs: list[int]) -> None:
-    assert len(seqs) == len(set(seqs)), f"duplicate seqs: {seqs}"
-    assert seqs == sorted(seqs), f"seqs not increasing: {seqs}"
-    for a, b in zip(seqs, seqs[1:]):
-        assert b > a, f"seqs not strictly increasing: {seqs}"
+    """Each seq, in insertion order, is larger than the one inserted before it."""
+    assert all(b > a for a, b in zip(seqs, seqs[1:])), f"seqs not strictly increasing: {seqs}"
 
 
-class _PersistenceTestBase:
-    """Shared tempdir DB redirection (mirrors test_favorite_task.py)."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class TestCloseDbReconnect(_PersistenceTestBase):
+class TestCloseDbReconnect(TempDbTestBase):
     """(1) ``close_db()`` reconnect path and cache hygiene."""
 
     def test_rows_survive_close_db_and_reconnect(self) -> None:
@@ -129,7 +105,7 @@ class TestCloseDbReconnect(_PersistenceTestBase):
         assert [e["text"] for e in events] == ["e0", "e1", "e2"]
 
 
-class TestInterleavedQueueAndAppend(_PersistenceTestBase):
+class TestInterleavedQueueAndAppend(TempDbTestBase):
     """(2) Interleaved async queue + sync append seq contract."""
 
     def test_interleaved_seqs_strictly_increasing_no_losses(self) -> None:
@@ -171,7 +147,7 @@ class TestInterleavedQueueAndAppend(_PersistenceTestBase):
         _assert_strictly_increasing_unique(_event_seqs(task_id))
 
 
-class TestSaveResultAndExtra(_PersistenceTestBase):
+class TestSaveResultAndExtra(TempDbTestBase):
     """(3) Sentinel overwrite, extra JSON round-trip, flush-before-write."""
 
     def test_add_task_writes_sentinel_and_save_result_overwrites(self) -> None:
@@ -203,30 +179,18 @@ class TestSaveResultAndExtra(_PersistenceTestBase):
         assert len(_event_seqs(task_id)) == 1
         session = th._load_chat_events_by_task_id(task_id)
         assert session is not None
-        loaded = json.loads(str(session["extra"]))
-        for k in (
-            "auto_commit_mode", "is_parallel", "is_worktree",
-            "work_dir", "version", "steps", "startTs", "endTs",
-            "is_favorite", "max_budget",
-        ):
-            loaded.pop(k, None)
-        assert loaded == extra
-        row_extra = json.loads(str(_history_row(task_id)["extra"]))
-        for k in (
-            "auto_commit_mode", "is_parallel", "is_worktree",
-            "work_dir", "version", "steps", "startTs", "endTs",
-            "is_favorite", "max_budget",
-        ):
-            row_extra.pop(k, None)
-        assert row_extra == extra
+        for raw in (session["extra"], _history_row(task_id)["extra"]):
+            loaded = json.loads(str(raw))
+            for k in _DERIVED_EXTRA_KEYS:
+                loaded.pop(k, None)
+            assert loaded == extra
 
 
-class TestChatIdLookups(_PersistenceTestBase):
+class TestChatIdLookups(TempDbTestBase):
     """(4) ``_add_task`` persists a distinct chat_id per task row."""
 
     def test_add_task_persists_row_chat_id(self) -> None:
         old_id, old_chat = th._add_task("repeated task")
-        time.sleep(0.02)
         new_id, new_chat = th._add_task("repeated task")
         assert old_chat != new_chat
 
@@ -234,7 +198,7 @@ class TestChatIdLookups(_PersistenceTestBase):
         assert _history_row(new_id)["chat_id"] == new_chat
 
 
-class TestHasEventsFlag(_PersistenceTestBase):
+class TestHasEventsFlag(TempDbTestBase):
     """(5) ``has_events`` set via both write paths."""
 
     def test_sync_append_sets_has_events(self) -> None:
@@ -253,7 +217,7 @@ class TestHasEventsFlag(_PersistenceTestBase):
         assert _history_row(task_id)["has_events"] == 1
 
 
-class TestChatContextCacheFreshness(_PersistenceTestBase):
+class TestChatContextCacheFreshness(TempDbTestBase):
     """(6) ``_load_chat_context_text`` never serves stale text."""
 
     def test_writes_after_cached_read_are_visible(self) -> None:
@@ -263,7 +227,6 @@ class TestChatContextCacheFreshness(_PersistenceTestBase):
         th._save_task_result("ctx result one", task_id=task_id)
         second = th._load_chat_context_text(chat_id)
         assert "ctx result one" in second
-        time.sleep(0.02)
         th._add_task("ctx task two", chat_id=chat_id)
         third = th._load_chat_context_text(chat_id)
         assert "ctx task one" in third

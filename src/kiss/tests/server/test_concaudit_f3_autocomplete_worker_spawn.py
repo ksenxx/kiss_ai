@@ -20,7 +20,6 @@ non-root uid).  No mocks or patches.
 
 from __future__ import annotations
 
-import time
 import unittest
 
 import pytest
@@ -29,6 +28,7 @@ from kiss.server.server import AgentServer
 from kiss.tests.conftest import (
     nproc_limit_lowered_to_one,
     thread_start_can_be_starved,
+    wait_for,
 )
 from kiss.tests.server._memory_printer import MemoryPrinter
 
@@ -41,6 +41,7 @@ class TestAutocompleteWorkerSpawnFailure(unittest.TestCase):
             pytest.skip("RLIMIT_NPROC cannot starve Thread.start on this host")
         printer = MemoryPrinter()
         server = AgentServer(printer=printer)
+        self.addCleanup(server._stop_complete_worker)
         with nproc_limit_lowered_to_one(), self.assertRaises(RuntimeError):
             server._ensure_complete_worker()
         self.assertIsNone(
@@ -55,14 +56,11 @@ class TestAutocompleteWorkerSpawnFailure(unittest.TestCase):
         worker = server._complete_worker
         assert worker is not None
         self.assertTrue(worker.is_alive())
-        deadline = time.monotonic() + 10
-        ghosts: list = []
-        while time.monotonic() < deadline:
-            ghosts = [e for e in printer.emitted if e.get("type") == "ghost"]
-            if ghosts:
-                break
-            time.sleep(0.02)
-        self.assertTrue(ghosts, "autocomplete request was never answered")
+        self.assertTrue(
+            wait_for(lambda: any(e.get("type") == "ghost" for e in printer.emitted), 10),
+            "autocomplete request was never answered",
+        )
+        ghosts = [e for e in printer.emitted if e.get("type") == "ghost"]
         self.assertEqual(ghosts[0].get("query"), "hel")
         assert server._complete_queue is not None
         self.assertTrue(server._complete_queue.empty())

@@ -26,6 +26,7 @@ const {
 const {makeRunner, key} = require('./ui_antipattern_harness');
 const {paste, settle, typeAndSend} = require('./attachment_helpers');
 const {tabEl} = require('./subagent_tab_helpers');
+const {questionCall} = require('./questionAnswers_helpers');
 const {
   VOICE_CFG,
   voicePageState,
@@ -66,14 +67,7 @@ function makePage(withMarked, voice) {
 }
 
 function askQuestionCall(win, tab, question) {
-  send(win, {
-    type: 'tool_call',
-    name: 'ask_user_question',
-    extras: {question},
-    callId: 41,
-    tabId: tab,
-    ts: Date.now(),
-  });
+  send(win, questionCall(question, tab));
 }
 
 // A tool may ask through the agent's question callback without being
@@ -106,14 +100,19 @@ function pressEnter(win) {
   key(win, win.document.getElementById('task-input'), 'Enter');
 }
 
-const runner = makeRunner();
-// An async test (fn returns a promise) reports when it settles; the
-// summary waits for all of them.
-const pending = [];
+// The runner closes a test's pages once it has ended, pass or fail.
+const runner = makeRunner({windows: pages});
+// The tests in order of registration, run one at a time (runTests): an
+// async one has settled before the next one starts.
+const tests = [];
 
 function test(name, fn) {
-  const settled = runner.test(name, fn);
-  if (settled) pending.push(settled);
+  tests.push([name, fn]);
+}
+
+async function runTests() {
+  for (const [name, fn] of tests) await runner.test(name, fn);
+  runner.report('askQuestionPanel');
 }
 
 test('the ask_user_question tool call renders as the Question panel', () => {
@@ -320,7 +319,10 @@ test('a failed tool_result on a question renders the error, not an answer', () =
     ts: Date.now(),
   });
   const panel = win.document.querySelector('#output .tc-question');
-  assert.ok(!panel.querySelector('.tc-question-answer'), 'no answer block');
+  // The answer is a sibling user message, so look for it in the whole
+  // transcript.
+  assert.ok(!win.document.querySelector('.tc-question-answer'), 'no answer');
+  assert.ok(!panel.classList.contains('tc-question-answered'));
   assert.ok(panel.querySelector('.tr'), 'the error result block is shown');
 });
 
@@ -822,10 +824,9 @@ test('the parked prompt and the answer in progress both survive a reload', () =>
 // Paste a HEIC photo whose decode (the createImageBitmap the page asks
 // the browser for) is parked forever, so its attachment chip stays busy.
 // The page gives up on a photo after 60 s (main.js's
-// ATTACH_PREPARE_TIMEOUT_MS); that deadline is recorded, never armed.
-// An async test goes on only once the tests registered after it have
-// run, which takes over 60 s on a busy host: the photo had failed by
-// then, and the Enter meant to wait for it sent at once.
+// ATTACH_PREPARE_TIMEOUT_MS); that deadline is recorded, never armed,
+// so a slow host cannot fail the photo before the Enter meant to wait
+// for it.
 async function pasteHeic(win) {
   win.createImageBitmap = () => new Promise(() => {});
   const deadlines = recordTimers(win, 60 * 1000);
@@ -1156,7 +1157,4 @@ test('the clear button reflects the parked prompt that comes back', () => {
   );
 });
 
-Promise.all(pending).then(() => {
-  for (const win of pages) win.close();
-  runner.report('askQuestionPanel');
-});
+runTests();

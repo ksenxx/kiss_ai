@@ -16,8 +16,6 @@ Config state is isolated by the per-test ``isolated_kiss_home`` fixture.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 import pytest
 import requests
 
@@ -29,23 +27,15 @@ from kiss.agents.third_party_agents.telegram.telegram_sea import (
 from kiss.tests.agents.third_party_agents.telegram_bot_api import (
     TOKEN,
     BotApiServer,
-    configured_backend,
-    serve_bot_api,
+)
+from kiss.tests.agents.third_party_agents.telegram_bot_api import (
+    telegram_backend as telegram_backend,
+)
+from kiss.tests.agents.third_party_agents.telegram_bot_api import (
+    telegram_receiver as telegram_receiver,
 )
 
 pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
-
-@pytest.fixture()
-def receiver() -> Iterator[BotApiServer]:
-    """Yield a running Bot API receiver, stopping it afterward."""
-    yield from serve_bot_api()
-
-
-@pytest.fixture()
-def backend(receiver: BotApiServer) -> TelegramChannelBackend:
-    """A backend with a persisted token, pointed at the local receiver."""
-    return configured_backend(receiver)
 
 
 def test_send_typing_posts_send_chat_action(

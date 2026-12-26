@@ -22,82 +22,35 @@ BUG-33 FIX: copy_dirty_state reads ``git status --porcelain -z``, whose
 
 from __future__ import annotations
 
+import functools
 import shutil
-import subprocess
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any, cast
 
-import kiss.agents.sorcar.persistence as th
+import pytest
+
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
     _git,
+    repo_lock,
 )
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core.locked import locked_call
+from kiss.tests.agents.sorcar.conftest import make_repo
+from kiss.tests.agents.sorcar.test_audit1019_f4_interruptible_locks import _taking, waits_in
+from kiss.tests.conftest import wait_for
 
 
-def _redirect_db(tmpdir: str) -> tuple:
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
+def _setup_into(agent: ChatSorcarAgent, repo: Path, outcome: list[object]) -> None:
+    """Append what ``agent._try_setup_worktree(repo, ...)`` returned or raised to *outcome*."""
+    try:
+        outcome.append(agent._try_setup_worktree(repo, str(repo)))
+    except BaseException as exc:  # noqa: BLE001 - re-raised on the test thread
+        outcome.append(exc)
 
 
-def _restore_db(saved: tuple) -> None:
-    th._close_thread_db()
-    (th._DB_PATH, th._KISS_DIR) = saved
-
-
-def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "test@test.com"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "Test"],
-        capture_output=True,
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
-
-
-def _patch_super_run(
-    return_value: str = "success: true\nsummary: test done\n",
-) -> Any:
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    original = parent_class.run
-
-    def fake_run(self_agent: object, **kwargs: object) -> str:
-        return return_value
-
-    parent_class.run = fake_run
-    return original
-
-
-def _unpatch_super_run(original: Any) -> None:
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    parent_class.run = original
-
-
+@pytest.mark.usefixtures("temp_db")
 class TestBug30Fix:
     """BUG-30 FIX: current_branch is read inside repo_lock, preventing
     races with concurrent checkouts.
@@ -105,28 +58,41 @@ class TestBug30Fix:
 
     def setup_method(self) -> None:
         self._tmpdir = tempfile.mkdtemp()
-        self._saved = _redirect_db(self._tmpdir)
 
     def teardown_method(self) -> None:
-        _restore_db(self._saved)
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
 
-    def test_correct_original_branch_recorded(self) -> None:
-        """BUG-30 FIX: original_branch is correctly recorded for new worktree."""
-        repo = _make_repo(Path(self._tmpdir) / "repo")
-
+    def test_branch_switched_while_lock_held_is_recorded(self) -> None:
+        """BUG-30 FIX: a checkout made by the repo_lock holder (another tab)
+        before setup gets the lock is the branch setup records."""
+        repo = make_repo(Path(self._tmpdir) / "repo")
+        _git("branch", "other", cwd=repo)
         agent = ChatSorcarAgent("agent_a")
         agent._chat_id = "tab_a"
-
-        assert GitWorktreeOps.current_branch(repo) == "main"
-
-        wt_work = agent._try_setup_worktree(repo, str(repo))
-        assert wt_work is not None
+        lock = repo_lock(repo)
+        outcome: list[object] = []
+        worker = threading.Thread(target=_setup_into, args=(agent, repo, outcome), daemon=True)
+        lock.acquire()
+        try:
+            worker.start()
+            waiting = functools.partial(
+                waits_in, worker, locked_call.__code__, functools.partial(_taking, lock),
+            )
+            assert wait_for(waiting, 30), "setup never waited for repo_lock"
+            assert GitWorktreeOps.checkout(repo, "other") == (True, "")
+        finally:
+            lock.release()
+            if worker.ident is not None:
+                worker.join(timeout=30)
+        assert not worker.is_alive()
+        if isinstance(outcome[0], BaseException):
+            raise outcome[0]
 
         wt = agent._wt
         assert wt is not None
-        assert wt.original_branch == "main"
+        assert outcome == [wt.wt_dir]
+        assert wt.original_branch == "other"
 
         GitWorktreeOps.remove(repo, wt.wt_dir)
         GitWorktreeOps.prune(repo)
@@ -141,6 +107,7 @@ class TestBug30Fix:
         assert agent._merge_conflict_warning is None
 
 
+@pytest.mark.usefixtures("temp_db")
 class TestBug31Fix:
     """BUG-31 FIX: MERGE_FAILED is now handled distinctly from CONFLICT
     in both merge() and the commit_and_merge tool, with correct messages.
@@ -148,17 +115,15 @@ class TestBug31Fix:
 
     def setup_method(self) -> None:
         self._tmpdir = tempfile.mkdtemp()
-        self._saved = _redirect_db(self._tmpdir)
 
     def teardown_method(self) -> None:
-        _restore_db(self._saved)
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
 
 
     def test_merge_commit_failure_not_reported_as_conflict(self) -> None:
         """BUG-31 FIX: A commit failure is NOT called a 'conflict'."""
-        repo = _make_repo(Path(self._tmpdir) / "repo")
+        repo = make_repo(Path(self._tmpdir) / "repo")
 
         agent = ChatSorcarAgent("test")
         agent._chat_id = "test31"
@@ -198,7 +163,7 @@ class TestBug31Fix:
 
     def test_commit_and_merge_commit_failure_not_conflict_message(self) -> None:
         """BUG-31 FIX: commit_and_merge gives correct message for MERGE_FAILED."""
-        repo = _make_repo(Path(self._tmpdir) / "repo")
+        repo = make_repo(Path(self._tmpdir) / "repo")
 
         agent = ChatSorcarAgent("test")
         agent._chat_id = "test31r"
@@ -238,6 +203,7 @@ class TestBug31Fix:
             GitWorktreeOps.delete_branch(repo, wt.branch)
 
 
+@pytest.mark.usefixtures("temp_db")
 class TestBug33Fix:
     """BUG-33 FIX: copy_dirty_state mirrors a file whose name git would
     C-quote in plain ``git status --porcelain`` output.
@@ -245,15 +211,13 @@ class TestBug33Fix:
 
     def setup_method(self) -> None:
         self._tmpdir = tempfile.mkdtemp()
-        self._saved = _redirect_db(self._tmpdir)
 
     def teardown_method(self) -> None:
-        _restore_db(self._saved)
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def test_non_ascii_filename_copied(self) -> None:
         """BUG-33 FIX: File with non-ASCII name IS copied to worktree."""
-        repo = _make_repo(Path(self._tmpdir) / "repo")
+        repo = make_repo(Path(self._tmpdir) / "repo")
 
         _git("config", "core.quotePath", "true", cwd=repo)
 

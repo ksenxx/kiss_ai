@@ -18,9 +18,11 @@ owns the update.  Checked here:
   progress stayed hidden for every remote task); the reply keeps the
   poll's ``tabId`` and ``token`` and is stamped ``machine``;
 * the task's first poll has the machine's daemon run its first update
-  at once (``running: true``), and the next one is due thirty minutes
-  after that one ended (the model answers the update while it holds
+  at once (``running: true``), and the next one is due two minutes
+  after that one ended, the task having just started (the model answers the update while it holds
   the task's own call, so its endpoint serves calls side by side);
+* an hour into the task an update (here a refreshed one, the task's
+  row on the machine set back by that hour) is fresh for half an hour;
 * the page's word about its screen (``visible``) is forwarded like the
   poll: the next update is due five minutes after the last while the
   tab's chat is on a screen, and thirty again once the last page that
@@ -47,7 +49,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
+import sqlite3
+import time
 from http.server import ThreadingHTTPServer
 from typing import Any
 
@@ -60,18 +63,25 @@ class TestRemoteTaskUpdate(RemoteTabsHarness):
 
     model_server_class = ThreadingHTTPServer
 
+    async def _ended(self, tab: str, reply: dict[str, Any]) -> dict[str, Any]:
+        """Poll box until the update run *reply* tells of has ended; return that poll's reply."""
+        async with asyncio.timeout(90):
+            while reply["running"]:
+                await asyncio.sleep(0.1)
+                reply = await self._ask({
+                    "type": "getTaskUpdate", "tabId": tab, "token": "t1", "machine": "box",
+                }, "taskUpdate")
+        return reply
+
     async def test_poll_of_a_bound_tab_is_answered_by_its_machine(self) -> None:
         tab = "tab-upd"
-        _FinishingModel.released = threading.Event()
         # The root task on box keeps running: its sub-agent's call is held
         # until the release below.
         await self._fan_out(tab, hold=180.0)
         try:
             # The model holds its second call, the sub-agent's: the call of
             # the update that the task's first poll starts must come after it.
-            async with asyncio.timeout(60):
-                while _FinishingModel.calls < 2:
-                    await asyncio.sleep(0.05)
+            self.assertTrue(await asyncio.to_thread(_FinishingModel.sub_agent_held.wait, 60))
             reply = await self._ask({
                 "type": "getTaskUpdate", "tabId": tab, "token": "t1", "machine": "box",
             }, "taskUpdate")
@@ -87,14 +97,28 @@ class TestRemoteTaskUpdate(RemoteTabsHarness):
             self.assertEqual((reply["updatedAt"], reply["dueAt"]), (0, 0))
 
             # The update's one model call is answered at once, beside the
-            # held one; the next automatic update is due half an hour later.
-            done = reply
-            async with asyncio.timeout(90):
-                while done["running"]:
-                    await asyncio.sleep(0.1)
-                    done = await self._ask({
-                        "type": "getTaskUpdate", "tabId": tab, "token": "t1", "machine": "box",
-                    }, "taskUpdate")
+            # held one; the next automatic update is due two minutes later
+            # (whole milliseconds): the task has just started.
+            done = await self._ended(tab, reply)
+            self.assertEqual((done["content"], done["error"]), (SUMMARY, ""))
+            self.assertLessEqual(abs(done["dueAt"] - done["updatedAt"] - 2 * 60_000), 1)
+
+            # An hour into the task (its row on box says so from here on)
+            # an update, here one the refresh button asks for, is fresh
+            # for as long as the screens allow: half an hour on none.
+            box_db = sqlite3.connect(self.remote.home / "history.db", timeout=30)
+            self.addCleanup(box_db.close)
+            with box_db:
+                box_db.execute(
+                    "UPDATE task_history SET start_ts = ? WHERE id = ?",
+                    (int((time.time() - 3600) * 1000), done["taskId"]),
+                )
+            again = await self._ask({
+                "type": "getTaskUpdate", "tabId": tab, "token": "t1", "refresh": True,
+                "machine": "box",
+            }, "taskUpdate")
+            self.assertTrue(again["running"], again)
+            done = await self._ended(tab, again)
             self.assertEqual((done["content"], done["error"]), (SUMMARY, ""))
             self.assertEqual(done["dueAt"] - done["updatedAt"], 30 * 60_000)
 
@@ -118,8 +142,11 @@ class TestRemoteTaskUpdate(RemoteTabsHarness):
                 writer.write(json.dumps(word).encode("utf-8") + b"\n")
                 await writer.drain()
                 parted = {}
-                while parted.get("type") != "taskUpdate":
-                    parted = json.loads(await asyncio.wait_for(reader.readline(), timeout=90))
+                async with asyncio.timeout(90):  # the answer, however many frames come first
+                    while parted.get("type") != "taskUpdate":
+                        line = await reader.readline()
+                        assert line, "the second page's connection closed"
+                        parted = json.loads(line)
             self.assertEqual(parted["dueAt"] - parted["updatedAt"], 5 * 60_000)
             still = await self._ask({
                 "type": "getTaskUpdate", "tabId": tab, "token": "t1", "machine": "box",

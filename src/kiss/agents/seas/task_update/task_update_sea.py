@@ -10,10 +10,14 @@ task-info panel's periodic task update is the ``/eta`` agent's answer,
 see :mod:`kiss.server.task_update`; :data:`PROMPT_TEMPLATE` still
 identifies the rows of the releases in which this agent produced it.)
 
-The agent reads the task's persisted transcript (``$KISS_HOME/history.db``)
-through the :func:`task_transcript` tool defined here (a thin wrapper
-over :func:`kiss.agents.sorcar.task_digest.transcript_page`) and
-answers with a short markdown progress report.
+The agent reads the task's persisted transcript through the
+:func:`task_transcript` tool defined here (a thin wrapper over
+:func:`kiss.agents.sorcar.task_digest.transcript_page`) and answers
+with a short markdown progress report.  The transcript is the task's
+row in ``$KISS_HOME/history.db`` and its events in the ``events.db``
+beside it; a task of a chat nobody used for a month is read from the
+archive of the two (``history.old.db``, ``events.old.db``), where it
+stays.
 """
 
 from __future__ import annotations
@@ -68,7 +72,8 @@ class TaskUpdateSea(WorkerSea):
         """Return the one-sentence help text shown by ``/task_update help``."""
         return (
             "Reports what a running or finished Sorcar task has done so far and its partial "
-            f"results by reading its persisted transcript from ~/{HOME_DIR}/history.db; use it as "
+            f"results by reading its persisted transcript from the task database in ~/{HOME_DIR} "
+            "(history.db with events.db, or their archive for an old chat); use it as "
             '`/task_update <task_id>` in the chat or `run_agent(agent="task_update", '
             'task="<task_id>")`.'
         )
@@ -109,13 +114,15 @@ def task_transcript(task_id: str, start: int = 0, count: int = 150) -> str:
         ``start + count - 1``, and a line telling how many entries
         remain; or an error line when no task has that id.
     """
-    from kiss.agents.sorcar.task_digest import no_task, transcript_page
+    from kiss.agents.sorcar.task_digest import no_task, transcript_page, where_task_is
     from kiss.server import access
 
     # The model chose the id: a task the session's user may not read is none to it.
+    # A task of an archived chat is asked about, and read, where it is.
     task_id = str(task_id or "").strip()
-    if not access.caller_reads(task_id):
-        return no_task(task_id)
-    return transcript_page(task_id, start, count)
+    with where_task_is(task_id):
+        if not access.caller_reads(task_id):
+            return no_task(task_id)
+        return transcript_page(task_id, start, count)
 
 

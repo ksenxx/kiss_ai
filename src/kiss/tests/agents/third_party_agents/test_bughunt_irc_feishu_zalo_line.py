@@ -10,6 +10,8 @@ Bugs covered:
 (C) IRC substring check "PRIVMSG" in line misclassifies non-PRIVMSG lines.
 (D) IRC send_message silently no-ops when not connected (breaks retry contract).
 (E/F) Feishu send_message swallows failures / must raise when unconfigured.
+(M) Feishu's poll read one page of the chat, without a cursor, and took the app's own
+    replies for a user's; authenticate_feishu stored a secret Feishu refuses.
 (G) Zalo send_message discards error JSON and never raises.
 (H) LINE send_message silently returns when unconfigured / swallows errors.
 (I) Zalo/LINE poll_messages ignore channel_id when draining the webhook queue.
@@ -26,27 +28,38 @@ import gc
 import hashlib
 import hmac
 import json
+import os
 import socket
 import threading
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Event
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
-from kiss.agents.third_party_agents._account_inbox import account_inbox
+from kiss.agents.third_party_agents import _kiss_web_launcher
+from kiss.agents.third_party_agents._account_inbox import account_inbox, sign_in_id
 from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelConfig,
+    ChannelRunner,
     config_file_lock,
-    write_private_file,
+    load_channel_state,
 )
-from kiss.agents.third_party_agents.feishu.feishu_sea import FeishuChannelBackend
+from kiss.agents.third_party_agents.feishu.feishu_sea import (
+    _POLL_PAGES,
+    FeishuAgent,
+    FeishuChannelBackend,
+)
+from kiss.agents.third_party_agents.feishu.feishu_sea import _config as _feishu_config
+from kiss.agents.third_party_agents.feishu.feishu_sea import (
+    _make_backend as _make_feishu_backend,
+)
 from kiss.agents.third_party_agents.irc import irc_sea
 from kiss.agents.third_party_agents.irc.irc_sea import IRCChannelBackend
 from kiss.agents.third_party_agents.irc.irc_sea import _config as _irc_config
@@ -59,6 +72,7 @@ from kiss.agents.third_party_agents.zalo.zalo_sea import _config as _zalo_config
 from kiss.agents.third_party_agents.zalo.zalo_sea import _keep_text_message as _keep_zalo_message
 from kiss.tests.agents.third_party_agents.irc_test_utils import IRCServer, read_lines
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
+    asking_for_config_lock,
     auth_tools,
     loopback_policy,
     wait_until,
@@ -206,6 +220,39 @@ class TestIRCBugs:
         assert result["ok"] is False and "was closed" in result["error"], result
         assert self.backend._sock is None
 
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            b":srv 433 * bot :Nickname is already in use",
+            b":srv 437 * bot :Nick temporarily unavailable",
+            b":srv  437 * bot :Nick temporarily unavailable",
+            b"ERROR :Closing link",
+            b":srv ERROR :Closing link",
+            b":srv  ERROR :Closing link",
+        ],
+    )
+    def test_a_refused_registration_is_not_connected(self, refusal: bytes) -> None:
+        """A server that refuses the registration and keeps the line open is no connection.
+
+        The session cannot be used (a PRIVMSG on it is never delivered),
+        so the backend hangs up instead of reporting it connected.
+        """
+        join = threading.Thread.join.__code__
+        with ThreadPoolExecutor(max_workers=1) as pool, Pause(join, _is_startup_wait) as startup:
+            connecting = pool.submit(self.backend.connect_irc, "127.0.0.1", self.server.port, "bot")
+            with self.server.accept() as conn:
+                read_lines(conn, "USER")
+                assert startup.paused.wait(10)
+                conn.sendall(refusal + b"\r\n")
+                reader = self.backend._reader_thread
+                assert reader is not None and wait_until(lambda: not reader.is_alive())
+                startup.release()
+                result = json.loads(connecting.result(timeout=10))
+                conn.settimeout(5)
+                assert conn.recv(64) == b""
+        assert result["ok"] is False and "was closed" in result["error"], result
+        assert self.backend._sock is None
+
     def test_a_disconnect_during_a_connect_wins(self) -> None:
         """A connection that is being made when ``disconnect`` runs is closed, not kept.
 
@@ -259,30 +306,46 @@ class TestIRCBugs:
         assert self.backend._nick == "" and _irc_config.load() is None
 
     def test_privmsg_text_and_command_parsing(self) -> None:
-        """(B)+(C) text keeps a single leading ':'; non-PRIVMSG lines ignored."""
+        """(B)+(C) text keeps a single leading ':'; non-PRIVMSG lines ignored.
+
+        The first line ends in a euro sign whose three bytes the reader's
+        4096-byte reads cut in two: it arrives whole, not as U+FFFD.
+        """
         result = json.loads(
             self.backend.connect_irc(
                 server="127.0.0.1", port=self.server.port, nick="kissbot", use_tls=False
             )
         )
         assert result["ok"] is True, result
+        long_line = ":u!u@h PRIVMSG #ch :" + "a" * 4075 + "\u20ac"
+        assert len(long_line.encode()) == 4098  # the sign's first byte is the 4096th
         with self.server.accept() as conn:
+            conn.sendall(long_line.encode() + b"\r\n")
             conn.sendall(b":alice!u@h PRIVMSG #ch ::) hello\r\n")
             conn.sendall(b":srv NOTICE kissbot :please use PRIVMSG to chat\r\n")
+            # A channel's refusal is not the session's: the line stays up.
+            conn.sendall(b":srv 437 kissbot  #busy :Channel temporarily unavailable\r\n")
+            conn.sendall(b"PING :tick\r\n")
+            pong = read_lines(conn, "PONG")[-1]
             # Sentinel PRIVMSG on the same TCP connection: FIFO ordering guarantees
-            # the NOTICE was processed before the sentinel is queued, so once the
-            # sentinel arrives we know the NOTICE was (correctly) not enqueued.
+            # the NOTICE and the 437 were processed before the sentinel is queued, so
+            # once it arrives we know they were (correctly) not enqueued.
             conn.sendall(b":bob!u@h PRIVMSG #ch :sentinel\r\n")
             messages: list = []
             deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and len(messages) < 2:
+            while time.monotonic() < deadline and len(messages) < 3:
                 more, _ = self.backend.poll_messages("", "")
                 messages.extend(more)
                 time.sleep(0.1)
-        assert [m["text"] for m in messages] == [":) hello", "sentinel"], messages
-        assert messages[0]["user"] == "alice"
-        assert messages[0]["target"] == "#ch"
-        assert messages[1]["user"] == "bob"
+        assert [m["text"] for m in messages] == [
+            "a" * 4075 + "\u20ac",
+            ":) hello",
+            "sentinel",
+        ], messages
+        assert messages[1]["user"] == "alice"
+        assert messages[1]["target"] == "#ch"
+        assert pong == "PONG :tick"
+        assert messages[2]["user"] == "bob"
 
 
 def test_irc_send_message_unconnected_raises() -> None:
@@ -388,6 +451,11 @@ def _keep_zalo_messages(*users: str) -> None:
         inbox.extend({"ts": "1", "user": user, "text": f"from {user}"} for user in users)
 
 
+def _append_upload(backend: ZaloChannelBackend, path: str, answers: list[str]) -> None:
+    """Append what ``upload_image(path)`` answers to *answers*."""
+    answers.append(backend.upload_image(path))
+
+
 class TestZaloBugs:
     """Zalo bugs (G) send errors swallowed and (I) poll ignores channel_id."""
 
@@ -409,6 +477,25 @@ class TestZaloBugs:
             )
         ]
         assert server.header("access_token") == "tok"
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a named pipe")
+    def test_upload_of_a_pipe_is_refused_without_waiting(self, tmp_path: Path) -> None:
+        """A named pipe nobody writes to is refused at once, not waited on, and nothing is sent."""
+        pipe = tmp_path / "image.png"
+        os.mkfifo(pipe)
+        answers: list[str] = []
+        with _zalo_api(b'{"error": 0, "data": {"attachment_id": "a1"}}') as (backend, server):
+            upload = threading.Thread(
+                target=_append_upload, args=(backend, str(pipe), answers), daemon=True
+            )
+            upload.start()
+            upload.join(10)
+            image = tmp_path / "real.png"
+            image.write_bytes(b"png")
+            assert json.loads(backend.upload_image(str(image)))["attachment_id"] == "a1"
+        assert not upload.is_alive()
+        assert json.loads(answers[0]) == {"ok": False, "error": f"not a regular file: {pipe}"}
+        assert [r["path"] for r in server.requests] == ["/v2.0/oa/upload/image"]
 
     def test_poll_messages_filters_by_channel_id(self, isolated_kiss_home: Path) -> None:
         """(I) poll_messages must only return messages from the given user."""
@@ -466,7 +553,7 @@ class TestLineBugs:
         """A backend per test, under a clean home."""
         self.backend = LineChannelBackend()
 
-    def _put(self, user: str, group_id: str, room_id: str, text: str) -> None:
+    def _put(self, user: str, group_id: str, room_id: str, text: str, event_id: str = "") -> None:
         with account_inbox(_line_config) as inbox:
             inbox.append(
                 {
@@ -476,13 +563,25 @@ class TestLineBugs:
                     "reply_token": "",
                     "group_id": group_id,
                     "room_id": room_id,
+                    "event_id": event_id,
                 }
             )
 
     def test_send_message_unconfigured_raises(self) -> None:
-        """(H) send_message must raise when the LINE API is not configured."""
-        with pytest.raises(RuntimeError):
+        """(H) send_message must raise when the LINE API is not configured; the tools say so."""
+        with pytest.raises(RuntimeError, match="Not connected to LINE"):
             self.backend.send_message("U1", "hello")
+        backend = self.backend
+        answers = [
+            backend.push_text_message("U1", "hi"),
+            backend.reply_message("token", '[{"type": "text", "text": "hi"}]'),
+            backend.get_profile("U1"),
+            backend.get_quota(),
+            backend.leave_group("G1"),
+            backend.push_image_message("U1", "https://x/i.png", "https://x/p.png"),
+        ]
+        not_connected = {"ok": False, "error": "Not connected to LINE"}
+        assert [json.loads(answer) for answer in answers] == [not_connected] * 6
 
     def test_poll_messages_filters_by_group(self) -> None:
         """(I) poll_messages("G1") returns only messages from group G1."""
@@ -493,11 +592,77 @@ class TestLineBugs:
         assert [m["text"] for m in messages] == ["group msg"]
 
     def test_poll_messages_filters_by_user(self) -> None:
-        """(I) poll_messages("U1") returns only the DM from user U1."""
+        """(I) poll_messages("U1") returns only the DM from user U1, not what U1 said in G1."""
         self._put("U1", "", "", "dm")
         self._put("U2", "G1", "", "group msg")
+        self._put("U1", "G1", "", "U1 in the group")
         messages, _ = self.backend.poll_messages("U1", "")
         assert [m["text"] for m in messages] == ["dm"]
+        messages, _ = self.backend.poll_messages("G1", "")
+        assert [m["text"] for m in messages] == ["group msg", "U1 in the group"]
+
+    @pytest.mark.parametrize("step", ["polled", "saved", "released", "first task"])
+    def test_batch_of_a_stopped_tick_is_returned_once_by_the_next_poll(
+        self, tmp_path: Path, step: str
+    ) -> None:
+        """A polled batch is in the inbox or in the gateway's state wherever its tick ends.
+
+        It used to leave the inbox with the poll, before the runner had
+        parked it: a tick stopped while its tasks ran lost what it had
+        not settled, and LINE's redelivery was then dropped as known.
+        Each message leaves its event ID in the inbox once it leaves.
+        """
+        for n in range(3):
+            self._put("U1", "", "", f"m{n}", f"e{n}")
+        self._put("U2", "G1", "", "another chat's", "g")
+        stopped = _LineStoppedAt()
+        stopped.step = step
+        state_path = tmp_path / "state.json"
+        runner = ChannelRunner(
+            backend=stopped, channel_name="U1", agent_name="LINE Test", state_path=state_path
+        )
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_once()
+        state = load_channel_state(state_path)
+        parked = [] if step == "polled" else ["m0", "m1", "m2"]
+        assert [m["text"] for m in state["pending_envelopes"]] == parked
+        self._put("U1", "", "", "m3", "e3")  # received since
+        fresh = LineChannelBackend()
+        fresh.bind_channel_state(state)
+        polled = [fresh.poll_messages("U1", "", limit=2)[0] for _ in range(2)]
+        assert [[m["text"] for m in batch] for batch in polled] == [["m0", "m1"], ["m2", "m3"]]
+        assert fresh.poll_saved() and not fresh.poll_saved()  # the runner's step after its save
+        assert state["pending_envelopes"] == []
+        with account_inbox(_line_config) as inbox:
+            assert [entry.get("text", entry["event_id"]) for entry in inbox] == [
+                *(f"e{n}" for n in range(4)),
+                "another chat's",
+            ]
+
+    def test_a_claim_released_again_takes_no_identical_twin(self, tmp_path: Path) -> None:
+        """A tick stopped once its batch left the inbox: the next poll's replay takes nothing more.
+
+        Events without an event ID are told apart by the receipt a poll
+        gives them, so the 51st of 51 identical ones is not taken for one
+        of the 50 claimed.
+        """
+        for _ in range(51):
+            self._put("U1", "", "", "same")
+        stopped = _LineStoppedAt()
+        stopped.step = "released"
+        state_path = tmp_path / "state.json"
+        runner = ChannelRunner(
+            backend=stopped, channel_name="U1", agent_name="LINE Test", state_path=state_path
+        )
+        with pytest.raises(KeyboardInterrupt):
+            runner.run_once()
+        state = load_channel_state(state_path)
+        fresh = LineChannelBackend()
+        fresh.bind_channel_state(state)
+        assert len(fresh.poll_messages("U1", "", limit=60)[0]) == 51
+        assert fresh.poll_saved()
+        with account_inbox(_line_config) as inbox:
+            assert inbox == []
 
     def test_poll_messages_empty_channel_returns_all(self) -> None:
         """(I) poll_messages("") returns all queued messages."""
@@ -506,6 +671,45 @@ class TestLineBugs:
         self._put("U3", "", "R1", "room msg")
         messages, _ = self.backend.poll_messages("", "")
         assert [m["text"] for m in messages] == ["dm", "group msg", "room msg"]
+
+
+class _LineStoppedAt(LineChannelBackend):
+    """The production backend in a tick that is stopped (Ctrl-C) at one of its steps.
+
+    Its connect only reads the sign-in: the production one needs the
+    ``linebot`` SDK, which the tests do not install, and listens on the
+    fixed port 18081.  The tests put the messages in the inbox as the
+    listener keeps them.
+    """
+
+    step = ""
+
+    def connect(self) -> bool:
+        """Bind the backend to the stored sign-in, as the production connect does first."""
+        self._sign_in = sign_in_id(_line_config)
+        return True
+
+    def poll_messages(
+        self, channel_id: str, oldest: str, limit: int = 10
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Stop the tick as its poll is over: the runner has saved nothing of the batch yet."""
+        polled = super().poll_messages(channel_id, oldest, limit)
+        if self.step == "polled":
+            raise KeyboardInterrupt
+        return polled
+
+    def poll_saved(self) -> bool:
+        """Stop the tick once the runner saved the batch: before or after it leaves the inbox."""
+        if self.step == "saved":
+            raise KeyboardInterrupt
+        released = super().poll_saved()
+        if self.step == "released":
+            raise KeyboardInterrupt
+        return released
+
+    def send_typing(self, channel_id: str, thread_ts: str = "") -> None:
+        """Stop the tick where the runner announces the task it is about to launch."""
+        raise KeyboardInterrupt
 
 
 _LINE_EVENT = (
@@ -776,7 +980,11 @@ class _ZaloOA(_JSONResponder):
 
 
 class _HeldZaloOA(_ZaloOA):
-    """``GET /getoa`` that answers the token ``held`` only once the test releases it."""
+    """``GET /getoa`` that answers the token ``held`` only once the test releases it.
+
+    Not released within 10 s, it answers 504: the renewal fails rather
+    than succeed without the overlap the test meant to schedule.
+    """
 
     arrived: Event
     release: Event
@@ -784,8 +992,17 @@ class _HeldZaloOA(_ZaloOA):
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         if self.headers.get("access_token") == "held":
             self.arrived.set()
-            self.release.wait(10)
+            if not self.release.wait(10):
+                self.send_error(504)
+                return
         self.do_POST()
+
+
+class _EphemeralZaloBackend(ZaloChannelBackend):
+    """The real backend whose ``connect()`` binds an ephemeral port, not the shared 18082."""
+
+    def _start_webhook_server(self, port: int = 0) -> bool:
+        return super()._start_webhook_server(port)
 
 
 class TestZaloWebhookSignature:
@@ -1011,6 +1228,7 @@ class TestZaloWebhookSignature:
             try:
                 assert Held.arrived.wait(10)
                 assert json.loads(authenticate("tok-2", oa_secret_key="key-2"))["ok"]
+                assert not renewal.done(), "the renewal did not overlap the sign-in"
             finally:
                 Held.release.set()
             assert json.loads(renewal.result(10))["ok"]
@@ -1022,8 +1240,9 @@ class TestZaloWebhookSignature:
         """A clear removes config and inbox as one step: no sign-in is saved in between.
 
         The clear is held where it removes the inbox (the test has that
-        file's lock, as the listener has while it keeps a message), so a
-        sign-in that came then would have its message removed.  No test
+        file's lock, as the listener has while it keeps a message); a
+        sign-in made then is seen asking for the sign-in lock the clear
+        holds, so it is saved only after the inbox is gone.  No test
         stops a sign-in between its save and its take-over by the
         agent's backend: nothing real (a request, a file lock) lies
         between the two to hold it at.
@@ -1031,21 +1250,18 @@ class TestZaloWebhookSignature:
         inbox = _zalo_config.account_path("inbox.json")
         _zalo_config.save({"access_token": "tok", "oa_secret_key": _ZALO_SECRET})
         tools = auth_tools(ZaloAgent())
-        kept_early = False
         with recording_server(_ZaloOA) as zalo, ThreadPoolExecutor(2) as pool:
             monkeypatch.setenv("ZALO_API_BASE", f"{zalo.base_url}/v2.0/oa")
             with config_file_lock(inbox):
                 clear = pool.submit(tools["clear_zalo_auth"])
                 assert wait_until(lambda: not _zalo_config.path.exists())
-                sign_in = pool.submit(auth_tools(ZaloAgent())["authenticate_zalo"], "tok-2")
-                wait([sign_in], timeout=1)
-                if _zalo_config.path.exists():  # what the listener does under this lock
-                    kept_early = True
-                    write_private_file(inbox, json.dumps([{"user": "U", "text": "early"}]))
+                with asking_for_config_lock(_zalo_config.account_path("sign_in")) as asked:
+                    sign_in = pool.submit(auth_tools(ZaloAgent())["authenticate_zalo"], "tok-2")
+                    assert asked.wait(10), "the sign-in never asked for the sign-in lock"
+                assert not _zalo_config.path.exists()
             clear.result(10)
             assert json.loads(sign_in.result(10))["ok"]
-        polled = self.backend.poll_messages("", "")[0]
-        assert [m["text"] for m in polled] == (["early"] if kept_early else [])
+        assert self.backend.poll_messages("", "")[0] == []
 
     def test_announced_body_length_is_checked_before_a_body_is_read(self) -> None:
         """A malformed or absurd Content-Length is refused; no body of that length is read."""
@@ -1061,6 +1277,7 @@ class TestZaloWebhookSignature:
     def test_connect_with_a_stored_key_starts_the_listener(self) -> None:
         """connect() itself starts a live listener and delivers a correctly signed event."""
         _zalo_config.save({"access_token": "tok", "oa_secret_key": _ZALO_SECRET})
+        self.backend = _EphemeralZaloBackend()
         assert self.backend._webhook_server is None
         assert self.backend.connect() is True, self.backend.connection_info
         assert self.backend.connection_info == "Zalo OA configured"
@@ -1069,8 +1286,204 @@ class TestZaloWebhookSignature:
         assert self.backend.poll_messages("", "")[0][0]["text"] == "run this"
 
 
+_FEISHU_APP = {"app_id": "cli_kiss", "app_secret": "s3cret"}
+_FEISHU_T0 = 1_718_287_200_000  # a whole second, in milliseconds: the fixture's clock starts here
+
+
+class _FeishuServer(RecordingServer):
+    """Feishu Open Platform stand-in: the app ``_FEISHU_APP`` and the messages of its chat ``oc_1``.
+
+    ``page_limit`` is the most messages it lists per page (Feishu's own is 50).
+    """
+
+    def __init__(self, address: tuple[str, int], handler: type) -> None:
+        super().__init__(address, handler)
+        self.messages: list[dict[str, Any]] = []
+        self.page_limit = 50
+
+    def post(self, offset_ms: int, text: str, sender_type: str = "user", **fields: Any) -> None:
+        """Add a message created *offset_ms* after ``_FEISHU_T0``, as a list request returns it."""
+        self.messages.append(
+            {
+                "message_id": f"om_{len(self.messages) + 1}",
+                "create_time": str(_FEISHU_T0 + offset_ms),
+                "sender": {"id": f"{sender_type}_1", "sender_type": sender_type},
+                "body": {"content": json.dumps({"text": text})},
+                **fields,
+            }
+        )
+
+
+class _FeishuHandler(RecordingHandler):
+    """Answers the token, send-message and list-messages requests as Feishu documents them."""
+
+    def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        server = cast(_FeishuServer, self.server)
+        body = self._read_body()
+        path = self.record_request(body)["path"]
+        if path == "/open-apis/auth/v3/tenant_access_token/internal":
+            token = {"code": 0, "msg": "ok", "tenant_access_token": "t-kiss", "expire": 7200}
+            self._json(200, token if body == _FEISHU_APP else {"code": 10014, "msg": "bad secret"})
+        elif path == "/open-apis/im/v1/messages" and self.bearer_ok("t-kiss"):
+            newest = int(server.messages[-1]["create_time"]) - _FEISHU_T0
+            server.post(newest + 1, json.loads(body["content"])["text"], "app")
+            self._json(200, {"code": 0, "msg": "success", "data": {"message_id": "om_sent"}})
+        else:
+            self._json(400, {"code": 99991663, "msg": "refused"})
+
+    def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        server = cast(_FeishuServer, self.server)
+        entry = self.record_request(None)
+        query = {name: values[0] for name, values in entry["query"].items()}
+        listing = entry["path"] == "/open-apis/im/v1/messages" and self.bearer_ok("t-kiss")
+        if not listing or query.get("container_id_type") != "chat":
+            self._json(400, {"code": 230001, "msg": "invalid request parameter"})
+            return
+        if query.get("container_id") != "oc_1":
+            self._json(400, {"code": 230002, "msg": "the bot is not in the chat"})
+            return
+        start = int(query.get("start_time", 0)) * 1000  # seconds, as documented
+        listed = [m for m in server.messages if int(m["create_time"]) >= start]
+        if query.get("sort_type") == "ByCreateTimeDesc":
+            listed.reverse()
+        token = query.get("page_token") or "0"
+        if not token.isdigit():
+            self._json(400, {"code": 230001, "msg": "invalid page_token"})
+            return
+        first = int(token)
+        last = first + min(int(query["page_size"]), server.page_limit)
+        data: dict[str, Any] = {"has_more": last < len(listed), "items": listed[first:last]}
+        if data["has_more"]:
+            data["page_token"] = str(last)
+        self._json(200, {"code": 0, "msg": "success", "data": data})
+
+
+@pytest.fixture
+def feishu(monkeypatch: pytest.MonkeyPatch) -> Iterator[_FeishuServer]:
+    """The stored sign-in of ``_FEISHU_APP`` and the local stand-in its SDK client talks to.
+
+    The SDK (``lark_oapi``) is not a dependency of the project: a user of
+    the Feishu channel installs it.  Without it these tests are skipped.
+    """
+    pytest.importorskip("lark_oapi")
+    with recording_server(_FeishuHandler, _FeishuServer) as server:
+        monkeypatch.setenv("FEISHU_API_BASE", server.base_url)
+        _feishu_config.save(_FEISHU_APP)
+        yield server
+
+
+def _feishu_backend() -> FeishuChannelBackend:
+    """Return a backend connected with the stored sign-in."""
+    backend = FeishuChannelBackend()
+    assert backend.connect(), backend.connection_info
+    return backend
+
+
+def _feishu_tick(state_path: Path) -> int:
+    """Run one tick of a gateway of the chat ``oc_1``; return the number of tasks it ran."""
+    return ChannelRunner(_make_feishu_backend(), "oc_1", "Feishu", state_path=state_path).run_once()
+
+
 class TestFeishuBugs:
-    """Feishu bug (E): send_message must not swallow failures."""
+    """Feishu bugs (E) send failures swallowed and (M) the poll and the sign-in."""
+
+    def test_poll_starts_at_the_newest_message_and_reads_every_page(
+        self, feishu: _FeishuServer
+    ) -> None:
+        """(M) Each message that follows the first poll is returned once, oldest first."""
+        feishu.page_limit = 2
+        for offset in range(3):  # the chat's history: not replayed by a gateway that starts
+            feishu.post(offset, f"old {offset}")
+        backend = _feishu_backend()
+        polled = backend.poll_messages("oc_1", "0")
+        assert polled == ([], str(_FEISHU_T0 + 2))
+        feishu.post(10, "new 10")
+        feishu.post(20, "new 20")
+        feishu.post(20, "same millisecond")
+        feishu.post(30, "recalled", deleted=True)
+        feishu.post(40, "new 40")
+        feishu.post(1500, "next second")
+        batches = []
+        for _ in range(4):
+            polled = backend.poll_messages("oc_1", polled[1], limit=2)
+            batches.append([message["text"] for message in polled[0]])
+        # A batch ends at ``limit`` messages, not inside those of one millisecond.
+        first_batch = ["new 10", "new 20", "same millisecond"]
+        assert batches == [first_batch, ["new 40", "next second"], [], []]
+        assert polled[1] == str(_FEISHU_T0 + 1500)
+        assert feishu.requests[-1]["query"]["start_time"] == [str(_FEISHU_T0 // 1000 + 1)]
+        # A run of recalled messages longer than one poll's pages, in one second, is crossed.
+        for offset in range(2000, 2000 + 2 * _POLL_PAGES + 5):
+            feishu.post(offset, "recalled", deleted=True)
+        feishu.post(3000, "after the recalled ones")
+        first = backend.poll_messages("oc_1", polled[1], limit=2)
+        assert first == ([], f"{_FEISHU_T0 + 1500}/{2 * _POLL_PAGES}")
+        assert [m["text"] for m in backend.poll_messages("oc_1", first[1])[0]] == [
+            "after the recalled ones"
+        ]
+        # A page token Feishu refuses is dropped: the next poll starts at the cursor again.
+        cursor = str(_FEISHU_T0 + 1500)
+        assert backend.poll_messages("oc_1", f"{cursor}/bad") == ([], cursor)
+
+    def test_poll_reads_a_bounded_number_of_pages(self, feishu: _FeishuServer) -> None:
+        """(M) A server that keeps listing what the cursor is past ends a poll; the next goes on."""
+        feishu.page_limit = 1
+        for offset in range(_POLL_PAGES + 1):
+            feishu.post(offset, "read before")
+        cursor = str(_FEISHU_T0 + _POLL_PAGES)
+        backend = _feishu_backend()
+        assert backend.poll_messages("oc_1", cursor) == ([], f"{cursor}/{_POLL_PAGES}")
+        assert len(feishu.paths("GET")) == _POLL_PAGES
+        assert backend.poll_messages("oc_1", f"{cursor}/{_POLL_PAGES}") == ([], cursor)
+        assert len(feishu.paths("GET")) == _POLL_PAGES + 1
+
+    def test_poll_of_an_empty_chat_and_a_refused_poll(self, feishu: _FeishuServer) -> None:
+        """(M) An empty chat starts the cursor before its first message; a refusal keeps it."""
+        backend = _feishu_backend()
+        polled = backend.poll_messages("oc_1", "0")
+        assert polled == ([], "1000")
+        feishu.post(0, "", body={"content": "not JSON"})
+        assert [m["text"] for m in backend.poll_messages("oc_1", polled[1])[0]] == ["not JSON"]
+        assert backend.poll_messages("oc_other", "1000") == ([], "1000")
+
+    def test_gateway_answers_a_message_once_and_not_its_own_reply(
+        self, feishu: _FeishuServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(M) The ticks of a gateway answer a new message once: the reply is no message to answer.
+
+        No daemon runs, so the task ends with the product's own connection
+        error, which is the reply.
+        """
+        monkeypatch.setattr(_kiss_web_launcher, "_ENDPOINT_FILE_OVERRIDE", str(tmp_path / "none"))
+        state_path = tmp_path / "state.json"
+        feishu.post(0, "written before the gateway started")
+        assert _feishu_tick(state_path) == 0
+        feishu.post(10, "question")
+        assert _feishu_tick(state_path) == 1
+        assert _feishu_tick(state_path) == 0
+        assert [m["sender"]["sender_type"] for m in feishu.messages] == ["user", "user", "app"]
+        _feishu_config.clear()
+        with pytest.raises(SystemExit):  # a gateway of an app that is signed out
+            _make_feishu_backend()
+
+    def test_authenticate_keeps_the_sign_in_feishu_does_not_confirm(
+        self, feishu: _FeishuServer, refusing_port: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """(M) A secret Feishu refuses, or is not reached for, replaces no config or client."""
+        agent = FeishuAgent()
+        tools = auth_tools(agent)
+        client = agent._backend._client
+        refused = tools["authenticate_feishu"](app_id="cli_kiss", app_secret="mistyped")
+        assert json.loads(refused) == {"ok": False, "error": "bad secret"}
+        assert _feishu_config.load() == _FEISHU_APP and agent._backend._client is client
+        tools["clear_feishu_auth"]()
+        assert json.loads(tools["authenticate_feishu"](**_FEISHU_APP))["ok"] is True
+        assert _feishu_config.load() == _FEISHU_APP and agent._backend._client is not None
+        monkeypatch.setenv("FEISHU_API_BASE", f"http://127.0.0.1:{refusing_port}/")
+        assert json.loads(tools["authenticate_feishu"]("cli_other", "s3cret"))["ok"] is False
+        assert _feishu_config.load() == _FEISHU_APP
+        monkeypatch.delenv("FEISHU_API_BASE")  # the client is then one of Feishu's own host
+        assert _feishu_backend()._client.config.domain == "https://open.feishu.cn"
 
     def test_send_message_unconfigured_raises(self) -> None:
         """(E) send_message must raise when no client is configured."""

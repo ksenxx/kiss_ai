@@ -21,40 +21,30 @@ list handed to the subscriber equals the final registry.
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar import sea_commands
-from kiss.core.config import kiss_home
-from kiss.tests.agents.sorcar.conftest import isolated_sea_registry
+from kiss.core.locked import locked_call
+from kiss.tests.agents.sorcar.conftest import write_sea
+from kiss.tests.agents.sorcar.test_sea_commands import _write_seas_md
+from kiss.tests.server.pause import Pause
+
+pytestmark = pytest.mark.usefixtures("sea_registry")
+
+_STUB = "# stub SEA for tests\n"
 
 
-@pytest.fixture(autouse=True)
-def _reset_sea_commands() -> Iterator[None]:
-    """Drop the module's in-memory state before and after each test.
-
-    Also removes the ``SEAS.md`` written into the session-wide
-    ``$KISS_HOME`` so it cannot shadow bundled commands for later tests.
-    """
-    with isolated_sea_registry():
-        yield
-
-
-def _touch_sea(folder: Path, name: str) -> Path:
-    """Create a stub SEA ``<name>/<name>_sea.py`` under *folder* and return it."""
-    path = folder / name / f"{name}_sea.py"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("# stub SEA for tests\n", encoding="utf-8")
-    return path
-
-
-def _write_seas_md(lines: list[str]) -> None:
-    """Overwrite ``~/.kiss/SEAS.md`` with *lines* (one per row)."""
-    home = kiss_home()
-    home.mkdir(parents=True, exist_ok=True)
-    (home / "SEAS.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+def _notes_delivery(
+    thread: threading.Thread, called: threading.Event, frame_locals: dict[str, Any]
+) -> bool:
+    """Note *thread* asking for the delivery lock; never hold it (a :class:`Pause` matcher)."""
+    if threading.current_thread() is thread and frame_locals["fn"] is sea_commands._notify:
+        called.set()
+    return False
 
 
 def test_concurrent_refreshes_notify_subscribers_in_publish_order(
@@ -80,20 +70,24 @@ def test_concurrent_refreshes_notify_subscribers_in_publish_order(
     re-entrancy deadlock the module guards against.
     """
     folder = tmp_path / "seas"
-    _touch_sea(folder, "alpha")
+    write_sea(folder, "alpha", _STUB)
     _write_seas_md([str(folder)])
 
     delivered: list[list[str]] = []
     first_delivery_started = threading.Event()
     release_first = threading.Event()
     errors: list[BaseException] = []
+    expired: list[str] = []
 
     def subscriber(commands: list[str]) -> None:
         # Re-entrancy check: a subscriber may read the registry.
         sea_commands.list_commands()
         if not first_delivery_started.is_set():
             first_delivery_started.set()
-            assert release_first.wait(timeout=10.0), "first delivery never released"
+            # A failsafe far beyond every budget of the test thread below;
+            # recorded, since ``_notify`` swallows a subscriber's assertion.
+            if not release_first.wait(timeout=120.0):
+                expired.append("first delivery never released")
         delivered.append(commands)
 
     def run_refresh() -> None:
@@ -105,33 +99,39 @@ def test_concurrent_refreshes_notify_subscribers_in_publish_order(
     sea_commands.subscribe(subscriber)
 
     first = threading.Thread(target=run_refresh, name="refresh-A")
-    first.start()
-    assert first_delivery_started.wait(timeout=10.0), "snapshot A was never delivered"
-
-    _touch_sea(folder, "beta")
     second = threading.Thread(target=run_refresh, name="refresh-B")
-    second.start()
-    # Give thread 2 the chance to publish AND deliver B before A's
-    # delivery is released.  Unfixed code lets it finish here; fixed
-    # code parks it until A's delivery completes, so this times out.
-    second.join(timeout=1.0)
-
-    release_first.set()
-    first.join(timeout=10.0)
-    second.join(timeout=10.0)
+    second_delivers = threading.Event()
+    first.start()
+    try:
+        assert first_delivery_started.wait(timeout=10.0), "snapshot A was never delivered"
+        write_sea(folder, "beta", _STUB)
+        # Thread 2 installs B, then asks for the delivery lock while A's
+        # delivery is held: wait until it has, then give it the chance to
+        # deliver B too.  Unfixed code finishes here; fixed code parks it
+        # until A's delivery completes, so this join times out.
+        with Pause(locked_call.__code__, partial(_notes_delivery, second, second_delivers)):
+            second.start()
+            assert second_delivers.wait(timeout=30.0), "refresh-B never asked to deliver B"
+        assert "beta" in sea_commands.list_commands(), "snapshot B was never published"
+        second.join(timeout=1.0)
+    finally:
+        release_first.set()
+        first.join(timeout=10.0)
+        if second.ident is not None:
+            second.join(timeout=10.0)
     assert not first.is_alive(), "refresh-A deadlocked"
     assert not second.is_alive(), "refresh-B deadlocked"
     assert not errors, errors
+    assert not expired, expired
 
     final = sea_commands.list_commands()
     assert "alpha" in final and "beta" in final
-    assert delivered, "subscriber never notified"
-    assert delivered[-1] == final, (
-        f"subscriber ended on stale snapshot {delivered[-1]!r}; "
-        f"registry is {final!r}; deliveries were {delivered!r}"
-    )
-    assert delivered == sorted(delivered, key=len), (
-        f"snapshots delivered out of publish order: {delivered!r}"
+    # Exactly A then B: a delivery of A whose wait timed out (the
+    # subscriber's assert is swallowed by ``_notify``) records nothing.
+    assert len(delivered) == 2, f"deliveries were {delivered!r}"
+    assert "alpha" in delivered[0] and "beta" not in delivered[0], delivered
+    assert delivered[1] == final, (
+        f"subscriber ended on stale snapshot {delivered[1]!r}; registry is {final!r}"
     )
 
 
@@ -149,7 +149,7 @@ def test_a_rescan_with_nothing_to_deliver_does_not_wait_for_a_slow_subscriber(
     rescan behind it.
     """
     folder = tmp_path / "seas"
-    _touch_sea(folder, "alpha")
+    write_sea(folder, "alpha", _STUB)
     _write_seas_md([str(folder)])
     delivery_started = threading.Event()
     release = threading.Event()

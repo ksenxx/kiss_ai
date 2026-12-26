@@ -33,15 +33,15 @@ fails on the pre-fix ``with`` sites and passes on the fixed ones.
 from __future__ import annotations
 
 import asyncio
-import subprocess
 import sys
 import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar import mcp_servers, sea_commands
-from kiss.tests.lock_injection import hammer
+from kiss.tests.lock_injection import hammer, run_in_child
 
 
 class _ModelLookup:
@@ -52,18 +52,32 @@ class _ModelLookup:
         sea_commands.get_command("slack")
 
 
+_TOGGLED = "audit1013toggled"
+
+
 class _MissRefresh:
-    """``get_command`` of an unknown name: the rescan republishes under both registry locks."""
+    """The publish of the rescan a ``get_command`` miss runs, under both registry locks.
+
+    :func:`~kiss.agents.sorcar.sea_commands.refresh_registry` reads the
+    folders holding no lock and then publishes the result through
+    ``_publish``; only that publish takes the locks.  A whole rescan takes a
+    few milliseconds, longer than the hammer's gap between interrupts, so
+    the worker publishes scans read once up front, alternately with and
+    without the SEA ``/audit1013toggled``: every publish changes the
+    registry and delivers it to the subscriber under ``_notify_lock``, and
+    :attr:`deliveries` records what it was given.
+    """
 
     def __init__(self) -> None:
-        self.notified = 0
-        sea_commands.subscribe(self._note)
-
-    def _note(self, names: list[str]) -> None:
-        self.notified += 1
+        scanned = sea_commands._scan_sources(sea_commands._read_seas_md_folders())
+        self.scans = [scanned, {**scanned, _TOGGLED: Path(f"{_TOGGLED}_sea.py")}]
+        self.calls = 0
+        self.deliveries: list[list[str]] = []
+        sea_commands.subscribe(self.deliveries.append)
 
     def __call__(self) -> None:
-        sea_commands.get_command("audit1013-no-such-sea")
+        self.calls += 1
+        sea_commands._publish(next(sea_commands._scan_numbers), self.scans[self.calls % 2])
 
 
 async def _finished() -> None:
@@ -104,6 +118,10 @@ def run_hammer(name: str) -> None:
     hammer(driver, locks, contend=contended)
     if isinstance(driver, _ReapFinishedStraggler):
         driver.manager.shutdown()
+    if isinstance(driver, _MissRefresh):
+        # The notification path really ran: snapshots with and without the toggled SEA.
+        assert any(_TOGGLED in names for names in driver.deliveries), driver.deliveries[-3:]
+        assert any(_TOGGLED not in names for names in driver.deliveries), len(driver.deliveries)
     # The registry still works afterwards: the daemon's next ``run_agent`` resolves.
     assert sea_commands.get_command("slack") is not None
 
@@ -111,11 +129,7 @@ def run_hammer(name: str) -> None:
 @pytest.mark.parametrize("name", sorted(_DRIVERS))
 def test_tool_lock_survives_injection(name: str) -> None:
     """No lock site a task thread runs in the tool modules leaks the lock under injection."""
-    proc = subprocess.run(
-        [sys.executable, "-c", f"import {__name__} as m; m.run_hammer({name!r})"],
-        capture_output=True, text=True, timeout=120, check=False,
-    )
-    assert proc.returncode == 0, f"{name}: {proc.stderr[-3000:]}"
+    run_in_child(__name__, f"run_hammer({name!r})", 120)
 
 
 _CONDITION_ENTER = threading.Condition.__enter__.__code__

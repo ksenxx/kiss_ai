@@ -77,10 +77,10 @@ function pageDialogs(win) {
  * nothing is a dialog or lies over the page on their account: the page
  * has the dialogs it had before they opened (`dialogsBefore`, from
  * pageDialogs), the tips sit inside none of them, and their shadow
- * root holds no dialog, no overlay element and no rule that lays a box
- * over the page or dims it.  jsdom lays nothing out, so the rules are
- * read from the stylesheet the component embeds; the boxes themselves
- * are measured in Chromium (tests/webapp/test_tips_window.py).
+ * root holds no dialog and no overlay element.  jsdom lays nothing out:
+ * that no box of the tips lies over the page, and that the page beside
+ * them takes the pointer, is measured in Chromium
+ * (tests/webapp/test_tips_window.py).
  */
 function assertTipsInline(win, dialogsBefore) {
   const {host, root} = panelParts(win);
@@ -108,41 +108,21 @@ function assertTipsInline(win, dialogsBefore) {
   assert.strictEqual(region.getAttribute('role'), 'region');
   assert.strictEqual(region.getAttribute('aria-label'), 'Tips');
   assert.strictEqual(region.parentNode, root, 'nothing wraps the region');
-  const css = root.querySelector('style').textContent;
-  // The one positioned box is the Copy button of a code block, in the
-  // corner of its own block.
-  const positioned = {};
-  for (const [, selector, decls] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-    const position = /(?:^|[;\s])position:\s*([a-z-]+)/.exec(decls);
-    if (position) positioned[selector.trim()] = position[1];
-  }
-  assert.deepStrictEqual(
-    positioned,
-    {'.tips-code': 'relative', '.tips-copy': 'absolute'},
-    'no box of the tips is laid over the page',
-  );
-  for (const layer of [/\binset\s*:/, /z-index/, /scrim/, /backdrop/]) {
-    assert.doesNotMatch(css, layer, 'no layer over the page, no dimming');
-  }
 }
 
 /**
- * A click on `target`, a control of the page outside the tips, reaches
- * it and leaves the tips open: they cover nothing, and no click outside
- * closes them.
+ * A click on `target`, a control of the page outside the tips, is not
+ * cancelled and leaves the tips open: no click outside closes them.
+ * (That the click can reach the control, which nothing covers, is
+ * measured in Chromium: tests/webapp/test_tips_window.py.)
  */
 function assertPageTakesClick(win, target) {
   const host = tipsHost(win);
   assert.ok(host, 'the tips are open');
   assert.ok(!host.contains(target), 'test setup: a target outside the tips');
-  let reached = 0;
-  const onClick = () => reached++;
-  target.addEventListener('click', onClick);
   const notCancelled = target.dispatchEvent(
     new win.MouseEvent('click', {bubbles: true, cancelable: true}),
   );
-  target.removeEventListener('click', onClick);
-  assert.strictEqual(reached, 1, 'the click reaches its target');
   assert.strictEqual(notCancelled, true, 'the tips cancel no click outside');
   assert.strictEqual(tipsHost(win), host, 'a click outside leaves them open');
 }

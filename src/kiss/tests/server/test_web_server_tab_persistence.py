@@ -24,58 +24,24 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import tempfile
-import time
 import unittest
-from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
 
-from websockets.asyncio.client import ClientConnection, connect
-
-import kiss.agents.sorcar.persistence as th
-import kiss.core.user_config as vc
 from kiss.server import agent_state
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.server.conftest import (
-    find_free_port,
-    no_verify_ssl,
-    redirect_persistence,
-    restore_persistence,
-)
+from kiss.tests.server.test_web_server_tab_mirroring import TabMirroringBase
 
 
-class TestTabPersistence(IsolatedAsyncioTestCase):
+class TestTabPersistence(TabMirroringBase):
     """Tabs are global server state: only ``closeTab`` disposes them."""
 
-    async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-tab-persistence-")
-        self.saved = redirect_persistence(self.tmpdir)
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
-        vc.CONFIG_DIR = Path(self.tmpdir) / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
+    async def _start_server(self) -> None:
+        """Start the daemon, recording every backend command it dispatches.
 
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-
-        self.port = find_free_port()
-        self.url = f"wss://127.0.0.1:{self.port}/ws"
-        self.ctx = no_verify_ssl()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
-        )
-        # Observe every backend command dispatch (and still forward
-        # it) so the tests can assert that no ``closeTab`` is ever
-        # issued on behalf of a mere disconnect.
+        Every command is still forwarded, so the tests can assert that
+        no ``closeTab`` is ever issued on behalf of a mere disconnect.
+        """
+        await super()._start_server()
+        assert self.server is not None
         self.dispatched: list[dict[str, Any]] = []
         orig_run_cmd = self.server._run_cmd
 
@@ -84,48 +50,6 @@ class TestTabPersistence(IsolatedAsyncioTestCase):
             await orig_run_cmd(cmd)
 
         self.server._run_cmd = recording_run_cmd  # type: ignore[assignment]
-        await self.server.start_async()
-        self._sockets: list[ClientConnection] = []
-
-    async def asyncTearDown(self) -> None:
-        for ws in self._sockets:
-            try:
-                await ws.close()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    async def _connect_ok(self) -> ClientConnection:
-        """Open + successfully authenticate one WSS connection."""
-        ws = await connect(self.url, ssl=self.ctx)
-        self._sockets.append(ws)
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
-        resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-        self.assertEqual(resp["type"], "auth_ok")
-        return ws
-
-    async def _wait_for_event(
-        self, ws: ClientConnection, wanted: str, timeout: float = 6.0,
-    ) -> dict | None:
-        """Return the first event of type *wanted* within *timeout*."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            remaining = max(0.05, deadline - time.monotonic())
-            try:
-                raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
-            except TimeoutError:
-                return None
-            ev = json.loads(raw)
-            if ev.get("type", "") == wanted:
-                return dict(ev)
-        return None
 
     def _close_tabs_dispatched(self) -> list[str]:
         """Return the tab ids of every dispatched ``closeTab`` command."""
@@ -145,14 +69,17 @@ class TestTabPersistence(IsolatedAsyncioTestCase):
         )
 
         ws = await self._connect_ok()
-        await ws.send(json.dumps({
-            "type": "ready", "tabId": tab_id, "restoredTabs": [],
-        }))
-        self.assertIsNotNone(await self._wait_for_event(ws, "focusInput"))
+        await self._ready(ws, tab_id=tab_id)
+        # The ready handler's tab-registry sync has run.
+        self.assertIsNotNone(await self._wait_for_event(ws, "tabs_state"))
         await ws.close()
-
-        # Give any (wrongly) armed teardown ample time to fire.
-        await asyncio.sleep(1.0)
+        assert self.server is not None
+        printer = self.server._printer
+        async with asyncio.timeout(30):
+            # Until the daemon dropped the connection's registration:
+            # its whole close path has run.
+            while printer._pending_sends:
+                await asyncio.sleep(0.05)
         state = agent_state.find_by_tab(tab_id)
         self.assertIsNotNone(
             state,
@@ -177,23 +104,15 @@ class TestTabPersistence(IsolatedAsyncioTestCase):
         )
 
         ws = await self._connect_ok()
-        await ws.send(json.dumps({
-            "type": "ready", "tabId": tab_id, "restoredTabs": [],
-        }))
+        await self._ready(ws, tab_id=tab_id)
         self.assertIsNotNone(await self._wait_for_event(ws, "focusInput"))
 
         await ws.send(json.dumps({"type": "closeTab", "tabId": tab_id}))
 
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            if agent_state.find_by_tab(tab_id) is None:
-                break
-            await asyncio.sleep(0.05)
-        self.assertIsNone(
-            agent_state.find_by_tab(tab_id),
-            "an explicit closeTab must still dispose the idle tab's "
-            "backend state",
-        )
+        async with asyncio.timeout(30):
+            while agent_state.find_by_tab(tab_id) is not None:
+                await asyncio.sleep(0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

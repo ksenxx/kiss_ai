@@ -17,74 +17,44 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import tempfile
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import connect
 
-import kiss.core.user_config as vc
 from kiss.core.brand import PRODUCT_NAME
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import no_verify_ssl, recv_until, start_tls_daemon
 
 
 class TestCommandFieldSanitizing(IsolatedAsyncioTestCase):
     """Malformed client fields never reach path/reply construction."""
 
     async def asyncSetUp(self) -> None:
-        # resolve(): the server replies with resolved paths, and on macOS
-        # mkdtemp returns /var/... which is a symlink to /private/var/...
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-cmd-sanitize-")).resolve()
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
-        vc.CONFIG_DIR = self.tmpdir / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
+        self.server, self.tmpdir = await start_tls_daemon(self, "kiss-cmd-sanitize-")
         self.work_dir = self.tmpdir / "repo"
-        self.work_dir.mkdir()
         # newline="\n": the server returns the file's bytes verbatim and the
         # tests compare against "hi\n"; text mode would write CRLF on Windows.
         (self.work_dir / "hello.txt").write_text("hi\n", encoding="utf-8", newline="\n")
-        certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=self.tmpdir / "remote-url.json",
-            local_endpoint_file=self.tmpdir / "sorcar-local.json",
-            work_dir=str(self.work_dir),
-        )
-        await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _roundtrip(
-        self, payloads: list[dict[str, Any]], reply_type: str,
+        self, payloads: list[dict[str, Any]], reply_type: str, forbidden: str = "",
     ) -> dict[str, Any]:
         """Authenticate, send *payloads* in order, return the first
-        reply of *reply_type*."""
+        reply of *reply_type*; fail on a *forbidden* reply before it."""
         async with connect(
-            f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
+            f"wss://127.0.0.1:{self.server.port}/ws", ssl=no_verify_ssl(),
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
-            while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-                if msg.get("type") == "auth_ok":
-                    break
+            await recv_until(ws.recv, "auth_ok")
             for payload in payloads:
                 await ws.send(json.dumps(payload))
-            while True:
-                msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-                if msg.get("type") == reply_type:
-                    return dict(msg)
+            async with asyncio.timeout(30):
+                while True:
+                    msg = json.loads(await ws.recv())
+                    self.assertNotEqual(msg.get("type"), forbidden, msg)
+                    if msg.get("type") == reply_type:
+                        return dict(msg)
 
     async def test_open_file_non_string_workdir_and_tabid(self) -> None:
         reply = await self._roundtrip(
@@ -97,14 +67,15 @@ class TestCommandFieldSanitizing(IsolatedAsyncioTestCase):
         self.assertEqual(reply["tabId"], "")
 
     async def test_open_file_non_string_path_is_ignored(self) -> None:
-        # The malformed openFile yields no reply; the follow-up
-        # checkPaths reply is the first one the client sees.
+        # The malformed openFile yields no reply: no fileContent arrives
+        # before the reply to the follow-up checkPaths.
         reply = await self._roundtrip(
             [
                 {"type": "openFile", "path": ["hello.txt"], "tabId": "t"},
                 {"type": "checkPaths", "paths": ["hello.txt"], "tabId": "t"},
             ],
             "pathsExist",
+            forbidden="fileContent",
         )
         self.assertEqual(reply["results"], {"hello.txt": True})
 

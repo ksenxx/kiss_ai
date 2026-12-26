@@ -27,6 +27,7 @@ No mocks or patches.
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -40,6 +41,23 @@ from kiss.tests.conftest import (
     thread_start_can_be_starved,
 )
 from kiss.tests.server._memory_printer import MemoryPrinter
+
+
+def _cleanup_timers_of(printer: MemoryPrinter) -> list[threading.Timer]:
+    """The live ``threading.Timer`` threads that will call *printer*'s ``cleanup_task``."""
+    return [
+        t
+        for t in threading.enumerate()
+        if isinstance(t, threading.Timer) and getattr(t.function, "__self__", None) is printer
+    ]
+
+
+def _cancel_cleanup_timers(printer: MemoryPrinter) -> None:
+    """Cancel and join *printer*'s cleanup timers, then drop the task state they would."""
+    for timer in _cleanup_timers_of(printer):
+        timer.cancel()
+        timer.join(timeout=5)
+        printer.cleanup_task(*timer.args)
 
 
 class TestSetupFailureTimerSpawnFailure(unittest.TestCase):
@@ -57,6 +75,7 @@ class TestSetupFailureTimerSpawnFailure(unittest.TestCase):
         broken_script = Path(tmp.name) / "broken_agent.py"
         broken_script.write_text("def prompt(:\n", encoding="utf-8")
         printer = MemoryPrinter()
+        self.addCleanup(_cancel_cleanup_timers, printer)
         server = AgentServer(printer=printer)
         server.use_private_tab_registry(Path(tmp.name) / "tabs.json")
         tab_id = "TAB-C3-TIMER"
@@ -102,6 +121,9 @@ class TestSetupFailureTimerSpawnFailure(unittest.TestCase):
         # The tab is idle again.
         self.assertIsNone(state.task_thread)
         self.assertFalse(state.busy())
+        # No timer could start, so the recording was dropped at once.
+        self.assertEqual(_cleanup_timers_of(printer), [])
+        self.assertEqual(printer.peek_recording_for_task(state.task_id), [])
 
     def test_setup_failure_result_and_timer_on_the_normal_path(self) -> None:
         """Without exhaustion the same path still broadcasts one result."""
@@ -110,6 +132,7 @@ class TestSetupFailureTimerSpawnFailure(unittest.TestCase):
         broken_script = Path(tmp.name) / "broken_agent.py"
         broken_script.write_text("def prompt(:\n", encoding="utf-8")
         printer = MemoryPrinter()
+        self.addCleanup(_cancel_cleanup_timers, printer)
         server = AgentServer(printer=printer)
         server.use_private_tab_registry(Path(tmp.name) / "tabs.json")
         tab_id = "TAB-C3-TIMER-OK"
@@ -129,6 +152,9 @@ class TestSetupFailureTimerSpawnFailure(unittest.TestCase):
         ]
         self.assertEqual(len(results), 1, printer.emitted)
         self.assertIn("Task failed", results[0]["text"])
+        # The recording is kept for a late viewer, released by the armed timer.
+        self.assertNotEqual(printer.peek_recording_for_task(state.task_id), [])
+        self.assertEqual([t.args for t in _cleanup_timers_of(printer)], [(state.task_id,)])
 
 
 if __name__ == "__main__":

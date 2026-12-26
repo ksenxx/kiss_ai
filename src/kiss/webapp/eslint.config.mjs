@@ -1,12 +1,19 @@
 /**
- * ESLint flat config for the KISS Sorcar webapp (media/): the
- * recommended rules plus prettier (gts's .prettierrc), with browser
- * globals.  Formatting is prettier's alone; eslint-config-prettier
- * turns the overlapping stylistic rules off.
+ * ESLint flat config for the KISS Sorcar webapp (media/) and the apps
+ * of its Apps panel (../apps/, linted from src/kiss with `-c`, which
+ * makes that folder the base path): the recommended rules plus
+ * prettier (gts's .prettierrc, given here so that a file outside this
+ * folder is formatted as one in it is), with browser globals.
+ * Formatting is prettier's alone; eslint-config-prettier turns the
+ * overlapping stylistic rules off.
  */
+import {createRequire} from "node:module";
+
 import eslint from "@eslint/js";
 import prettierConfig from "eslint-config-prettier";
 import pluginPrettier from "eslint-plugin-prettier";
+
+const gtsPrettier = createRequire(import.meta.url)("gts/.prettierrc.json");
 
 export default [
   {
@@ -24,13 +31,13 @@ export default [
       prettier: pluginPrettier,
     },
     rules: {
-      "prettier/prettier": "error",
+      "prettier/prettier": ["error", gtsPrettier],
       "prefer-const": "error",
       "prefer-arrow-callback": "error",
     },
   },
   {
-    files: ["media/**/*.js"],
+    files: ["media/**/*.js", "apps/**/*.js"],
     languageOptions: {
       globals: {
         document: "readonly",

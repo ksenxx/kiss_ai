@@ -31,7 +31,7 @@ from kiss.agents.sorcar.persistence import _record_steer_input
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.server import agent_state
 from kiss.tests.server._memory_printer import MemoryPrinter
-from kiss.tests.server.conftest import EntryGate
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_subagent_prompt_inject_stop import (
     _Harness,
     _persisted_prompts,
@@ -41,6 +41,14 @@ from kiss.tests.server.test_subagent_prompt_inject_stop import (
 
 def _steer_prompts(rows: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
     return [e for e in _persisted_prompts(rows, text) if e.get("steer") is True]
+
+
+def _send(h: _Harness, cmd: dict[str, Any], errors: list[BaseException]) -> None:
+    """Thread body: ``h.server._handle_command(cmd)``, with what it raised added to *errors*."""
+    try:
+        h.server._handle_command(cmd)
+    except BaseException as exc:  # noqa: BLE001 - the test asserts on it
+        errors.append(exc)
 
 
 @pytest.mark.usefixtures("isolated_db")
@@ -122,23 +130,32 @@ class TestSteerPromptEchoFlag:
         """
         printer = MemoryPrinter()
         h = _Harness(printer)  # type: ignore[arg-type]
-        gate = EntryGate(_record_steer_input.__code__)
-        sender = gate.start(h.server._handle_command, {
+        gate = Pause(_record_steer_input.__code__, bool)
+        cmd = {
             "type": "appendUserMessage",
             "prompt": "LATE ECHO",
             "promptId": "p-late",
             "tabId": "tab-parent",
-        })
+        }
+        errors: list[BaseException] = []
+        sender = threading.Thread(target=_send, args=(h, cmd, errors), daemon=True)
         try:
-            assert gate.reached.wait(10), "the echo never reached the input history"
-            with agent_state.STATE_LOCK:
-                h.parent_state.is_task_active = False
-            if rebound:
-                h.server._registry_update_tab("tab-parent", chat_id="another-chat", create=True)
+            with gate:
+                sender.start()
+                assert gate.paused.wait(10), "the echo never reached the input history"
+                with agent_state.STATE_LOCK:
+                    h.parent_state.is_task_active = False
+                if rebound:
+                    h.server._registry_update_tab(
+                        "tab-parent", chat_id="another-chat", create=True,
+                    )
         finally:
-            gate.release.set()
-            sender.join(10)
-            threading.setprofile(None)
+            gate.release()
+            if sender.ident is not None:
+                sender.join(10)
+        assert not sender.is_alive(), "the sender did not finish"
+        assert not gate.expired, "the sender went on before the tab changed"
+        assert errors == []
         echoes = [
             e for e in printer.emitted if e.get("type") == "prompt" and e.get("text") == "LATE ECHO"
         ]

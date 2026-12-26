@@ -18,16 +18,16 @@ model is sent to by ``OPENAI_BASE_URL``: nothing leaves the machine.
 
 from __future__ import annotations
 
-import math
-import struct
 import threading
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
+from kiss.core import config as config_module
 from kiss.server import speech
 from kiss.tests.agents.sorcar.local_model_server import ScriptedHandler, serve, text_body
+from kiss.tests.server.test_voice_dual_check import _tone_pcm
 
 NO_WORDS: dict[str, Any] = {"text": "", "language": None}
 """What ``transcribe_pcm`` returns for sound that holds no words."""
@@ -42,17 +42,20 @@ class RefusingModel(ScriptedHandler):
         """Answer as scripted, or with a 401 while the provider is down."""
         if RefusingModel.down.is_set():
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            self.send_error(401, "Incorrect API key provided")
+            # The SDK surfaces the provider's error.message, not a raw HTML body.
+            body = b'{"error":{"message":"Incorrect API key provided"}}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         super().do_POST()
 
 
 def tone() -> bytes:
     """Return a second of a loud 440 Hz tone (16 kHz mono s16le): sound that counts as speech."""
-    return b"".join(
-        struct.pack("<h", int(20000 * math.sin(2 * math.pi * 440 * i / speech.SAMPLE_RATE)))
-        for i in range(speech.SAMPLE_RATE)
-    )
+    return _tone_pcm(1.0, 20000)
 
 
 def asked(request: dict[str, Any]) -> str:
@@ -66,6 +69,8 @@ def asked(request: dict[str, Any]) -> str:
 def requests(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, Any]]]:
     """Serve a model that hears French, as the transcription model; yield what it is asked."""
     RefusingModel.down.clear()
+    # No listed language (KISS_VOICE_LANGUAGES): only gpt-audio, on the local server.
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "voice_languages", "")
     with serve([text_body("fr\nNous livrons vendredi.")], RefusingModel) as (url, received):
         monkeypatch.setenv("OPENAI_BASE_URL", url)
         monkeypatch.setenv("OPENAI_API_KEY", "sk-kiss-verbatim-test")
@@ -94,7 +99,9 @@ def test_a_model_that_does_not_answer_is_raised_to_the_caller_that_asks(
     """A failed call comes back as no words, unless the caller asked to be told of it."""
     RefusingModel.down.set()
     assert speech.transcribe_pcm(tone()) == NO_WORDS
-    assert "transcription failed" in capsys.readouterr().err
+    # The one user of the machine is told why, in the provider's words.
+    told = capsys.readouterr().err
+    assert "transcription failed: " in told and "Incorrect API key provided" in told
     with pytest.raises(Exception, match="Incorrect API key provided"):
         speech.transcribe_pcm(tone(), raise_failure=True)
     assert "transcription failed" not in capsys.readouterr().err

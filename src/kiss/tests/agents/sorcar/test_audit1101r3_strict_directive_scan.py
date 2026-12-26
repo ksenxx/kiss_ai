@@ -134,11 +134,18 @@ function strictByV8(script, sandbox) {
 const cases = input.cases.map(
   ([script, sandbox]) => [script, scan(script), strictByV8(script, sandbox)],
 );
-const timings = input.long.map((script) => {
-  const start = performance.now();
-  const found = scan(script);
-  return [script.length, found, performance.now() - start];
-});
+// The best of five samples: a preemption of the process inflates one
+// sample's wall-clock time, not all five.
+function bestMs(script) {
+  let best = Infinity;
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    scan(script);
+    best = Math.min(best, performance.now() - start);
+  }
+  return best;
+}
+const timings = input.long.map((script) => [script.length, scan(script), bestMs(script)]);
 process.stdout.write(JSON.stringify({ cases, timings }));
 """
 
@@ -153,7 +160,9 @@ def _scanner_source() -> str:
     return match.group(0)
 
 
-def _run_harness() -> dict[str, list]:
+@pytest.fixture(scope="module")
+def harness() -> dict[str, list]:
+    """The scan's verdicts and timings, from one run of the node harness."""
     payload = {"source": _scanner_source(), "cases": CASES, "long": LONG_SCRIPTS}
     completed = subprocess.run(
         ["node", "-e", HARNESS], input=json.dumps(payload), capture_output=True, text=True,
@@ -163,17 +172,19 @@ def _run_harness() -> dict[str, list]:
     return results
 
 
-def test_the_scan_finds_a_directive_exactly_when_v8_runs_the_script_strict() -> None:
-    results = _run_harness()["cases"]
+def test_the_scan_finds_a_directive_exactly_when_v8_runs_the_script_strict(
+    harness: dict[str, list],
+) -> None:
+    results = harness["cases"]
     assert len(results) == len(CASES)
     assert all(verdict is not None for _script, _found, verdict in results), results
     assert [case for case in results if case[1] != case[2]] == []
     assert sum(1 for _script, found, _verdict in results if found) == 31
 
 
-def test_the_scan_is_linear_in_the_prologue() -> None:
+def test_the_scan_is_linear_in_the_prologue(harness: dict[str, list]) -> None:
     """3,000 string statements (the regex stalled at 25) are scanned in milliseconds."""
-    timings = _run_harness()["timings"]
+    timings = harness["timings"]
     assert [found for _size, found, _ms in timings] == [False, False, True, False]
     assert all(ms < 200 for _size, _found, ms in timings), timings
 

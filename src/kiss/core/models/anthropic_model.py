@@ -26,7 +26,7 @@ from anthropic.lib.bedrock import AnthropicBedrock
 from anthropic.resources.messages import Messages
 from pydantic import TypeAdapter
 
-from kiss.core import stop_signal, user_config
+from kiss.core import stop_signal, user_config, user_context
 from kiss.core.kiss_error import KISSError, ModelRefusalError, OutputCapError
 from kiss.core.locked import locked_call
 from kiss.core.models.model import (
@@ -118,7 +118,13 @@ def _effort_level_for(model_name: str, model_config: dict[str, Any]) -> str | No
        default because the two differ on Opus 5.5 and Haiku 5.5
        (``medium`` when omitted) and the request must match the catalog.
        Entries that reject the parameter (Haiku 4.5, Sonnet 4.5) carry no
-       ``thinking`` and get none.
+       ``thinking`` and get none.  The entry is the caller's
+       (``model_info._callers_entry``): a guest of the machine kept from
+       an endpoint under the name reads the catalog's own.
+    4. Otherwise, for a name the catalog does not list, the level its
+       Claude effort suffix names (``model_info.claude_alias_level``):
+       a new model, or a catalog older than the model's aliases, still
+       runs ``claude-opus-5-7-high`` at ``high``.
 
     Args:
         model_name: The catalog model name as passed to the adapter.
@@ -127,7 +133,7 @@ def _effort_level_for(model_name: str, model_config: dict[str, Any]) -> str | No
     Returns:
         The effort level string, or ``None`` when nothing selects one.
     """
-    from kiss.core.models.model_info import MODEL_INFO
+    from kiss.core.models.model_info import _callers_entry, claude_alias_level
 
     explicit = model_config.get("reasoning_effort")
     if explicit is not None:
@@ -135,8 +141,10 @@ def _effort_level_for(model_name: str, model_config: dict[str, Any]) -> str | No
     native = model_config.get("output_config")
     if isinstance(native, dict) and native.get("effort") is not None:
         return str(native["effort"])
-    info = MODEL_INFO.get(model_name)
-    if info is not None and info.thinking in ANTHROPIC_EFFORT_LEVELS:
+    info = _callers_entry(model_name)
+    if info is None:
+        return claude_alias_level(model_name) or None
+    if info.thinking in ANTHROPIC_EFFORT_LEVELS:
         return str(info.thinking)
     return None
 
@@ -279,14 +287,15 @@ def _claude_profile(model_name: str) -> ClaudeProfile:
 
     Returns:
         ``(info, version)`` where ``info`` is the ``MODEL_INFO`` entry of
-        the base id (``None`` when uncatalogued) and ``version`` the
+        the base id as the caller reads it (``model_info._callers_entry``;
+        ``None`` when uncatalogued) and ``version`` the
         ``(family, major, minor)`` tuple of :func:`_parse_claude_version`
         (``None`` when the name is outside the grammar).
     """
-    from kiss.core.models.model_info import MODEL_INFO, _strip_thinking_alias
+    from kiss.core.models.model_info import _callers_entry, _strip_thinking_alias
 
     model_name = _strip_thinking_alias(model_name)
-    return MODEL_INFO.get(model_name), _parse_claude_version(model_name)
+    return _callers_entry(model_name), _parse_claude_version(model_name)
 
 
 def _uses_adaptive_thinking(profile: ClaudeProfile) -> bool:
@@ -522,6 +531,9 @@ def _transcript(att: Attachment) -> str:
     threads converting the same new clip at once may both transcribe it.
     On a keep-alive's ping thread the transcription is cut, and none is
     started, once the tool call has ended: the ping is not sent then.
+    A reply that came in under a Stop is paid for: it is remembered,
+    and the Stop is then raised (on a ping thread ``ping_cancelled``
+    drops the ping instead), so the stopped task sends no request.
     """
     key = (hashlib.sha256(att.data).digest(), att.mime_type)
     with _TRANSCRIPTS_LOCK:
@@ -529,11 +541,14 @@ def _transcript(att: Attachment) -> str:
         if text is not None:
             _TRANSCRIPTS.move_to_end(key)
             return text
-    text = transcribe_audio(att.data, att.mime_type, cancel=ping_stop_event())
+    ping_stop = ping_stop_event()
+    text = transcribe_audio(att.data, att.mime_type, cancel=ping_stop)
     with _TRANSCRIPTS_LOCK:
         _TRANSCRIPTS[key] = text
         if len(_TRANSCRIPTS) > _TRANSCRIPT_CACHE_SIZE:
             _TRANSCRIPTS.popitem(last=False)
+    if ping_stop is None and stop_signal.stop_requested():
+        raise stop_error()
     return text
 
 
@@ -567,16 +582,18 @@ def _attachments_to_blocks(attachments: list[Attachment]) -> list[dict[str, Any]
                 text = _transcript(att)
                 blocks.append({"type": "text", "text": f"[Audio transcription]\n{text}"})
             except Exception as exc:
+                # The type is the string the sender's page gave with the
+                # file: a guest's is logged as the type of a string.
                 logger.warning(
                     "Anthropic does not support %s attachments and "
                     "automatic transcription failed (%s); skipping.",
-                    att.mime_type,
-                    exc,
+                    user_context.log_value(att.mime_type),
+                    user_context.log_error(exc),
                 )
         else:
             logger.warning(
                 "Anthropic does not support %s attachments; skipping.",
-                att.mime_type,
+                user_context.log_value(att.mime_type),
             )
     return blocks
 
@@ -1073,6 +1090,13 @@ class _SigV4Bedrock(AnthropicBedrock):
     settings panel saves later is for the models created after it.  So
     the SDK's constructor is given an api_key, which keeps it from
     reading the environment, and the credentials are set once it returns.
+
+    Without a key pair it signs with boto3's default chain, read through
+    a session of its own at the first request (on the thread that sends
+    it, whose task's Stop ends a ``credential_process`` command) and kept
+    per region: :func:`~kiss.core.models.aws_credentials.signing_credentials`,
+    not the session the SDK builds, whose providers run the command
+    without a deadline.
     """
 
     def __init__(
@@ -1089,6 +1113,38 @@ class _SigV4Bedrock(AnthropicBedrock):
         self.aws_secret_key = aws_secret_key
         self.aws_session_token = aws_session_token
 
+    def _prepare_request(self, request: httpx2.Request) -> None:
+        """Sign *request* with SigV4 as the SDK does, with this client's own credentials.
+
+        The SDK calls this for every attempt, so a retry is signed afresh:
+        with its own date and, once the chain renewed them, the new
+        credentials.
+        """
+        # botocore takes 0.2 s to import: only once a request is signed.
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+
+        from kiss.core.models.aws_credentials import signing_credentials
+
+        aws_credentials = signing_credentials(
+            self.aws_access_key or "",
+            self.aws_secret_key or "",
+            self.aws_session_token or "",
+            self.aws_region,
+        )
+        headers = request.headers.copy()
+        headers.pop("connection", None)  # a proxy may drop it: it is not signed
+        signed = AWSRequest(
+            method=request.method.upper(),
+            url=str(request.url),
+            headers=headers,
+            data=request.read(),
+        )
+        credentials = aws_credentials.get_frozen_credentials()
+        SigV4Auth(credentials, "bedrock", self.aws_region).add_auth(signed)
+        prepared = signed.prepare().headers
+        request.headers.update({key: value for key, value in prepared.items() if value is not None})
+
 
 def _bedrock_client(
     bearer_token: str, credentials: Sequence[str], timeout: httpx2.Timeout
@@ -1099,7 +1155,8 @@ def _bedrock_client(
     ``api_key``; the SDK refuses it together with an access key pair, so
     the pair is passed only when no token is set (:class:`_SigV4Bedrock`).
     With neither, the client falls back to boto3's credential chain
-    (``~/.aws``, an instance role).
+    (``~/.aws``, an instance role), a profile's ``credential_process``
+    command run with a deadline (:class:`_SigV4Bedrock`).
 
     Args:
         bearer_token: The Bedrock API key (bearer token), or ``""``.
@@ -1346,6 +1403,8 @@ class AnthropicModel(Model):
         # built from that very reading: read again by the builder, a save
         # in between left one setting's client under the other's reuse key.
         # The key store's lock keeps a save from tearing the AWS fields.
+        # They end the reuse key: whose pair signs is told by them there
+        # (Model._note_reading).
         inputs = (
             (self.api_key, *locked_call(user_config._config_lock, _bedrock_credentials))
             if self.bedrock
@@ -1735,9 +1794,12 @@ class AnthropicModel(Model):
             The raw Anthropic response message.
 
         Raises:
+            KISSError: When the model may no longer send a request
+                (:meth:`Model._require_access`); nothing is sent then.
             TimeoutError: When the streaming connection delivers no data
                 (or no events) for ``stream_stall_timeout`` seconds.
         """
+        self._require_access()
         # Until the response headers are complete there is no response
         # for the stream watchdog to cut, and the byte-level clock only
         # bounds the silence between two reads: a peer trickling header
@@ -1992,7 +2054,9 @@ class AnthropicModel(Model):
             false) or the request as it goes on the wire carries no
             cache breakpoint (an ``extra_body`` override replaced the
             field that held it).  ``None`` too when the keep-alive was
-            stopped while the request was built: it is not sent then.
+            stopped while the request was built, or the model may no
+            longer send a request (:meth:`Model._access_refusal`; the
+            next request of the task says why): it is not sent then.
         """
         if not self.model_config.get("enable_cache", True):
             return None
@@ -2033,7 +2097,7 @@ class AnthropicModel(Model):
         # The tool call may have ended while the request was built: audio
         # still to be transcribed then is missing from it (_transcript),
         # and the agent's next request is about to go through the client.
-        if ping_cancelled():
+        if ping_cancelled() or self._access_refusal():
             return None
         # No SDK retries: a failed ping is just a cold cache, and the agent
         # thread waits for this request when the tool call ends.  The SDK

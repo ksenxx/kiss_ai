@@ -2,6 +2,9 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (module fixtures imported from
+#   kiss.tests.webapp.test_history_filter_menu are re-exported for pytest
+#   by name)
 """Pins in the Chats sidebar, against a real daemon in a real Chromium.
 
 A task is pinned from the "…" menu of its row, a chat from the menu of
@@ -31,7 +34,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import BrowserContext, Locator, Page, expect, sync_playwright
+from playwright.sync_api import BrowserContext, Locator, Page, expect
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.agents.sorcar import persistence
@@ -39,7 +42,13 @@ from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import goto_retrying_network_change, reload_retrying_network_change
 from kiss.tests.persistence_helpers import close_db
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
-from kiss.tests.webapp.test_history_filter_menu import _settle, _watch, _Window
+from kiss.tests.webapp.test_history_filter_menu import (
+    _settle,
+    _watch,
+    _Window,
+    browser,  # noqa: F401  (module fixture used by param name)
+    harness,  # noqa: F401  (fixture used by param name)
+)
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -48,6 +57,7 @@ _DAY = 86400.0
 _FOLD = ":scope > .sidebar-item-collapse"
 _MORE = ":scope > .sidebar-item-more"
 _PINNED_SEP = '#history-list .history-day-sep[data-day="pinned"]'
+_DESKTOP = {"viewport": {"width": 1280, "height": 800}}
 
 # What the Chats list shows from top to bottom: its separators and,
 # for every item of the list, what it is, the tasks it lists and, in
@@ -99,26 +109,20 @@ _EDGES_JS = """([chatId, ...buttons]) => {
 }"""
 
 
-@pytest.fixture
-def harness():
-    """A real daemon with its own history database."""
-    h = _ServerHarness()
-    yield h
-    h.stop()
+def _noon_offset() -> int:
+    """The UTC offset, in hours, of a zone where it is now between noon and 1 pm.
 
-
-@pytest.fixture(scope="module")
-def browser():
-    """One shared headless Chromium."""
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True, args=["--ignore-certificate-errors"])
-        yield b
-        b.close()
+    The pages run in that zone (``_open``) and the tasks are dated from
+    its noon (``_noon_today``): a test that spans the local midnight of
+    the machine would see its "Today" turn into "Yesterday".
+    """
+    return 12 - datetime.datetime.now(datetime.UTC).hour
 
 
 def _noon_today() -> float:
-    """Noon of the local day, as the timestamp of a task launched today."""
-    noon = datetime.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
+    """Noon of the day in the zone of ``_noon_offset``: the launch of a task of today."""
+    zone = datetime.timezone(datetime.timedelta(hours=_noon_offset()))
+    noon = datetime.datetime.now(zone).replace(hour=12, minute=0, second=0, microsecond=0)
     return noon.timestamp()
 
 
@@ -185,11 +189,30 @@ def _load(page: Page, load: Callable[[], object]) -> None:
 
 
 def _open(browser, harness: _ServerHarness, **device) -> tuple[BrowserContext, Page]:
-    """The daemon's page in a browser context of its own: nothing is cached."""
-    context = browser.new_context(ignore_https_errors=True, **device)
-    page = context.new_page()
-    _load(page, functools.partial(goto_retrying_network_change, page, harness.base_url + "/"))
+    """The daemon's page in a browser context of its own: nothing is cached.
+
+    The page's clock is in the zone of ``_noon_offset`` (``Etc/GMT-5``
+    is UTC+5).  A page that fails to load closes its context.
+    """
+    offset = _noon_offset()
+    zone = f"Etc/GMT{-offset:+d}" if offset else "Etc/GMT"
+    context = browser.new_context(ignore_https_errors=True, timezone_id=zone, **device)
+    try:
+        page = context.new_page()
+        _load(page, functools.partial(goto_retrying_network_change, page, harness.base_url + "/"))
+    except BaseException:
+        context.close()
+        raise
     return context, page
+
+
+def _expect_fresh(browser, harness: _ServerHarness, expected: list[str]) -> None:
+    """Wait until the Chats list of a desktop browser with nothing cached shows *expected*."""
+    context, page = _open(browser, harness, **_DESKTOP)
+    try:
+        _expect_list(page, expected)
+    finally:
+        context.close()
 
 
 def _expect_list(page: Page, expected: list[str]) -> None:
@@ -224,10 +247,52 @@ def _project(page: Page, project_id: str) -> Locator:
     )
 
 
+def _by_day(page: Page, old: float) -> list[str]:
+    """The Chats list of the first test before anything is pinned, its
+    three-day-old chat launched at *old* and dated in *page*'s zone.
+
+    Each page gets the zone of ``_open``'s own call: one opened after
+    the UTC midnight has the next zone, in which *old* may fall on
+    another date.  Three days ago is in last year on January 1 to 3:
+    its date then has the year.
+    """
+    old_day = page.evaluate(
+        """ts => {
+          const day = new Date(ts * 1000);
+          const opts = {weekday: 'short', month: 'short', day: 'numeric'};
+          if (day.getFullYear() !== new Date().getFullYear()) opts.year = 'numeric';
+          return day.toLocaleDateString(undefined, opts);
+        }""",
+        old,
+    )
+    return [
+        "sep:Today",
+        "chat:alpha two,alpha one (Pin chat)",
+        "sep:Yesterday",
+        "chat:beta one (Pin chat)",
+        f"sep:{old_day}",
+        "chat:gamma one (Pin chat)",
+    ]
+
+
+_AT_REST_JS = """() => !document.getElementById('history-list')
+  .getAnimations({subtree: true})
+  .some(move => !(move instanceof CSSTransition) && !(move instanceof CSSAnimation))"""
+
+
 def _press_pin(row: Locator, reads: str) -> None:
     """Open the "…" menu of *row* -- a task's panel, a chat's header or
     a project's -- and press its pin line, which is on screen and
-    reads *reads* (a line shows its button's ``aria-label``)."""
+    reads *reads* (a line shows its button's ``aria-label``).
+
+    The rows are at rest first.  A press takes its row to another
+    section and the list shows that as a glide (``settleHistoryRows``
+    of main.js), which draws a row that got wider past the list's
+    right edge for its first frames.  Playwright scrolls what it
+    clicks into view, which a pointer does not: on a row that still
+    glides that is a few pixels sideways, and the list closes a row's
+    menu when it scrolls (``closeHistoryRowMenu``)."""
+    row.page.wait_for_function(_AT_REST_JS)
     row.locator(_MORE).click()
     pin = row.locator(":scope > .sidebar-item-actions .sidebar-item-pin")
     expect(pin).to_be_visible()
@@ -255,22 +320,9 @@ def test_pinned_tasks_and_chats_are_listed_and_unpinned_across_a_restart(
     _seed("alpha two", chat_a, today)
     chat_b = _seed("beta one", "", today - _DAY)
     chat_c = _seed("gamma one", "", today - 3 * _DAY)
-    desktop = {"viewport": {"width": 1280, "height": 800}}
-    context, page = _open(browser, harness, **desktop)
+    context, page = _open(browser, harness, **_DESKTOP)
     try:
-        old_day = page.evaluate(
-            "ts => new Date(ts * 1000).toLocaleDateString(undefined, "
-            "{weekday: 'short', month: 'short', day: 'numeric'})",
-            today - 3 * _DAY,
-        )
-        by_day = [
-            "sep:Today",
-            "chat:alpha two,alpha one (Pin chat)",
-            "sep:Yesterday",
-            "chat:beta one (Pin chat)",
-            f"sep:{old_day}",
-            "chat:gamma one (Pin chat)",
-        ]
+        by_day = _by_day(page, today - 3 * _DAY)
         _expect_list(page, by_day)
         assert page.locator(_PINNED_SEP).count() == 0
         # The daemon's finished tasks carry the green tick.
@@ -322,18 +374,10 @@ def test_pinned_tasks_and_chats_are_listed_and_unpinned_across_a_restart(
             "aria-label", "Pin task"
         )
 
-        other_context, other = _open(browser, harness, **desktop)
-        try:
-            _expect_list(other, pinned)
-        finally:
-            other_context.close()
+        _expect_fresh(browser, harness, pinned)
 
         harness.run(_restarted(harness))
-        other_context, other = _open(browser, harness, **desktop)
-        try:
-            _expect_list(other, pinned)
-        finally:
-            other_context.close()
+        _expect_fresh(browser, harness, pinned)
         _load(page, functools.partial(reload_retrying_network_change, page))
         _expect_list(page, pinned)
 
@@ -359,9 +403,9 @@ def test_pinned_tasks_and_chats_are_listed_and_unpinned_across_a_restart(
         expect(_header(page, chat_b)).to_be_focused()
         assert page.locator(_PINNED_SEP).count() == 0
 
-        other_context, other = _open(browser, harness, **desktop)
+        other_context, other = _open(browser, harness, **_DESKTOP)
         try:
-            _expect_list(other, by_day)
+            _expect_list(other, _by_day(other, today - 3 * _DAY))
             assert set(other.evaluate(_PINS_JS)) == {"Pin chat:false", "Pin task:false"}
         finally:
             other_context.close()
@@ -392,8 +436,7 @@ def test_a_project_and_what_is_pinned_in_one_are_listed_and_unpinned_across_a_re
     _seed("zeta one", "", today - _DAY)
     persistence._set_chat_project(chat_d, paper)
     persistence._set_chat_project(chat_e, site)
-    desktop = {"viewport": {"width": 1280, "height": 800}}
-    context, page = _open(browser, harness, **desktop)
+    context, page = _open(browser, harness, **_DESKTOP)
     try:
         # A project is listed by its newest task; both are folded.
         days = ["sep:Yesterday", "chat:zeta one (Pin chat)"]
@@ -438,12 +481,11 @@ def test_a_project_and_what_is_pinned_in_one_are_listed_and_unpinned_across_a_re
             "sep:Projects",
             "project:Site (Pin project)",
         ] + days
+        # The pins are in the database before the daemon stops: the
+        # page lists a press before its write reaches the daemon.
+        _expect_fresh(browser, harness, pinned)
         harness.run(_restarted(harness))
-        other_context, other = _open(browser, harness, **desktop)
-        try:
-            _expect_list(other, pinned)
-        finally:
-            other_context.close()
+        _expect_fresh(browser, harness, pinned)
         _load(page, functools.partial(reload_retrying_network_change, page))
         _expect_list(page, pinned)
 
@@ -467,13 +509,25 @@ def test_a_project_and_what_is_pinned_in_one_are_listed_and_unpinned_across_a_re
             + days,
         )
 
-        other_context, other = _open(browser, harness, **desktop)
-        try:
-            _expect_list(other, unpinned + days)
-        finally:
-            other_context.close()
+        _expect_fresh(browser, harness, unpinned + days)
     finally:
         context.close()
+
+
+def test_the_restarted_daemon_is_stopped_with_its_harness() -> None:
+    """The daemon ``_restarted`` started in place of the harness's own
+    stops with the harness: its own listener stops serving and is
+    released (the freed port is not probed: another test may bind it)."""
+    harness = _ServerHarness()
+    try:
+        harness.run(_restarted(harness))
+        replacement = harness.server
+        listener = replacement._ws_server
+        assert listener.is_serving()
+    finally:
+        harness.stop()
+    assert not listener.is_serving()
+    assert replacement._ws_server is None
 
 
 def test_a_chat_is_pinned_on_a_phone(browser, harness) -> None:

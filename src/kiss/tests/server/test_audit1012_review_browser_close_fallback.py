@@ -22,15 +22,17 @@ released, the dead browser is torn down and a new tab opens afterwards.
 
 from __future__ import annotations
 
-import asyncio
-import os
+import functools
 import signal
-import time
+import threading
 from typing import Any
 
 import pytest
+from playwright.async_api import CDPSession
 
 from kiss.server.browser_tab import _CLOSE_TIMEOUT
+from kiss.tests.server.pause import Pause
+from kiss.tests.server.test_audit1013_browser_teardown_bounded import PINNABLE, pin_browser
 from kiss.tests.server.test_browser_tab_service import (
     _PLAYWRIGHT_CACHE,
     _events,
@@ -40,17 +42,15 @@ from kiss.tests.server.test_browser_tab_service import (
 )
 
 
-async def _browser_pid(service: Any) -> int:
-    """The pid of the Chromium browser process behind the service's context."""
-    session = await service._context.browser.new_browser_cdp_session()
-    try:
-        info = await session.send("SystemInfo.getProcessInfo")
-    finally:
-        await session.detach()
-    return next(int(proc["id"]) for proc in info["processInfo"] if proc["type"] == "browser")
+def _noted_page_close(sent: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note the DevTools ``Page.close`` send and let it go on: a *matching* of :class:`Pause`."""
+    if frame_locals.get("method") == "Page.close":
+        sent.set()
+    return False
 
 
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(not PINNABLE, reason="needs Linux pidfds and procfs")
 def test_frozen_then_dead_browser_releases_the_lifecycle_lock(
     daemon: Any, page_server: str
 ) -> None:
@@ -58,22 +58,21 @@ def test_frozen_then_dead_browser_releases_the_lifecycle_lock(
     service = server.browser_tabs
     server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c1"})
     tab_id = _wait(lambda: _events(printer, "openBrowserTab"), "tab opened", 90)[-1]["tab_id"]
-    pid = asyncio.run_coroutine_threadsafe(_browser_pid(service), service._loop).result(30)
+    browser = pin_browser(service)
     old_context = service._context
 
-    os.kill(pid, signal.SIGSTOP)
+    sent = threading.Event()
     try:
+        browser.send(signal.SIGSTOP)
         # The frozen browser answers neither close: the DevTools fallback is
         # in flight, under the lifecycle lock, when the browser dies.
-        service.close(tab_id)
-        time.sleep(_CLOSE_TIMEOUT + 1.0)
+        with Pause(CDPSession.send.__code__, functools.partial(_noted_page_close, sent)):
+            service.close(tab_id)
+            assert sent.wait(_CLOSE_TIMEOUT + 30), "the DevTools close fallback was never sent"
         assert service._launch_lock.locked()
-        os.kill(pid, signal.SIGKILL)
+        browser.send(signal.SIGKILL)
     finally:
-        try:
-            os.kill(pid, signal.SIGCONT)
-        except ProcessLookupError:
-            pass
+        browser.end()
 
     # The browser's death reaches the service: the close gives up, the lock
     # is released and the dead context is torn down.

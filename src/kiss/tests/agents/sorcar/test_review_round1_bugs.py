@@ -11,93 +11,53 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from collections.abc import Generator
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import pytest
 
 from kiss.agents.sorcar import persistence
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import legacy_db
 
 
-@pytest.fixture
-def temp_db(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> Generator[Path]:
-    """Point persistence at a temp DB and reset per-thread connection cache."""
-    db_path = tmp_path / "history.db"
-    monkeypatch.setattr(persistence, "_DB_PATH", db_path)
-    close_db()
-    yield db_path
-    close_db()
+def _deny_insert_into_new_history(
+    action: int, arg1: str | None, *_: str | None,
+) -> int:
+    """SQLite authorizer: deny every INSERT into ``task_history__new``."""
+    if action == sqlite3.SQLITE_INSERT and arg1 == "task_history__new":
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
 
 
-def _make_legacy_db(path: Path) -> None:
-    """Create an old-schema (INTEGER id + extra JSON) DB at *path*."""
-    conn = sqlite3.connect(str(path), isolation_level=None)
-    conn.executescript(
-        """
-        CREATE TABLE task_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp REAL NOT NULL,
-            task TEXT NOT NULL,
-            has_events INTEGER DEFAULT 0,
-            result TEXT DEFAULT '',
-            chat_id CHAR(32) DEFAULT '',
-            extra TEXT DEFAULT ''
-        );
-        CREATE TABLE events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id INTEGER NOT NULL,
-            seq INTEGER NOT NULL,
-            event_json TEXT NOT NULL,
-            timestamp REAL NOT NULL
-        );
-        """
-    )
-    conn.close()
-
-
-def test_persist_bug1_migration_rolls_back_on_failure(
-    temp_db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_persist_bug1_migration_rolls_back_on_failure(temp_db: Path) -> None:
     """A crash mid-migration must leave the legacy DB structurally intact.
 
-    Inject an exception after the new tables are created but before the
-    final rename; the legacy ``task_history`` (INTEGER id, ``extra``
-    column) must still be reachable, not a half-converted hybrid.
+    SQLite's authorizer denies the copy of the rows into the new
+    ``task_history__new`` table created inside the migration's
+    transaction; the legacy ``task_history`` (INTEGER id, ``extra``
+    column, its row) must still be there, without the new tables and
+    with no transaction left open.
     """
-    _make_legacy_db(temp_db)
-    conn = sqlite3.connect(str(temp_db), isolation_level=None)
-    conn.execute(
-        "INSERT INTO task_history (timestamp, task, result, extra) "
-        "VALUES (?, ?, ?, ?)",
-        (1.0, "legacy task", "ok", json.dumps({"model": "gpt-5"})),
-    )
-    conn.close()
-
-    original_loads = persistence.json.loads
-
-    def _crash_loads(s: str, *a: Any, **kw: Any) -> Any:
-        if s == '{"model": "gpt-5"}':
-            raise RuntimeError("simulated mid-migration crash")
-        return original_loads(s, *a, **kw)
-
-    monkeypatch.setattr(persistence.json, "loads", _crash_loads)
-    with pytest.raises(RuntimeError, match="simulated"):
-        persistence._get_db()
-    monkeypatch.undo()
-    close_db()
-
-    conn = sqlite3.connect(str(temp_db), isolation_level=None)
-    cols = {
-        r[1]: (r[2] or "").upper()
-        for r in conn.execute("PRAGMA table_info(task_history)").fetchall()
-    }
-    conn.close()
-    assert cols.get("id", "").upper() == "INTEGER"
-    assert "extra" in cols
+    with legacy_db(temp_db) as conn:
+        conn.execute(
+            "INSERT INTO task_history (timestamp, task, result, extra) "
+            "VALUES (?, ?, ?, ?)",
+            (1.0, "legacy task", "ok", json.dumps({"model": "gpt-5"})),
+        )
+        conn.set_authorizer(_deny_insert_into_new_history)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            persistence._migrate_old_schema_if_needed(conn)
+        conn.set_authorizer(None)
+        assert not conn.in_transaction
+        cols = {
+            r[1]: (r[2] or "").upper()
+            for r in conn.execute("PRAGMA table_info(task_history)").fetchall()
+        }
+        assert cols["id"] == "INTEGER"
+        assert "extra" in cols
+        assert conn.execute("SELECT task FROM task_history").fetchall() == [("legacy task",)]
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert not tables & {"task_history__new", "events__new"}
 
 
 def test_persist_bug2_migration_is_idempotent_after_prior_crash(
@@ -109,20 +69,14 @@ def test_persist_bug2_migration_is_idempotent_after_prior_crash(
     tables but BEFORE the rename.  The next ``_get_db()`` boot must
     drop the stale tables and re-attempt cleanly.
     """
-    _make_legacy_db(temp_db)
-    conn = sqlite3.connect(str(temp_db), isolation_level=None)
-    conn.execute(
-        "INSERT INTO task_history (timestamp, task, result, extra) "
-        "VALUES (?, ?, ?, ?)",
-        (1.0, "legacy", "ok", "{}"),
-    )
-    conn.execute(
-        "CREATE TABLE task_history__new (id TEXT PRIMARY KEY)"
-    )
-    conn.execute(
-        "CREATE TABLE events__new (id INTEGER PRIMARY KEY)"
-    )
-    conn.close()
+    with legacy_db(temp_db) as conn:
+        conn.execute(
+            "INSERT INTO task_history (timestamp, task, result, extra) "
+            "VALUES (?, ?, ?, ?)",
+            (1.0, "legacy", "ok", "{}"),
+        )
+        conn.execute("CREATE TABLE task_history__new (id TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE events__new (id INTEGER PRIMARY KEY)")
 
     db = persistence._get_db()
     rows = db.execute(
@@ -137,15 +91,13 @@ def test_persist_bug3_migration_handles_missing_events_table(
     temp_db: Path,
 ) -> None:
     """A legacy DB with no ``events`` table must still migrate cleanly."""
-    _make_legacy_db(temp_db)
-    conn = sqlite3.connect(str(temp_db), isolation_level=None)
-    conn.execute(
-        "INSERT INTO task_history (timestamp, task, result, extra) "
-        "VALUES (?, ?, ?, ?)",
-        (1.0, "task A", "ok", "{}"),
-    )
-    conn.execute("DROP TABLE events")
-    conn.close()
+    with legacy_db(temp_db) as conn:
+        conn.execute(
+            "INSERT INTO task_history (timestamp, task, result, extra) "
+            "VALUES (?, ?, ?, ?)",
+            (1.0, "task A", "ok", "{}"),
+        )
+        conn.execute("DROP TABLE events")
 
     db = persistence._get_db()
     rows = db.execute("SELECT id, task FROM task_history").fetchall()
@@ -236,7 +188,5 @@ def test_sorcar_bug1_is_task_history_id_contract() -> None:
     assert not persistence.is_task_history_id("")
     assert not persistence.is_task_history_id(None)
     assert not persistence.is_task_history_id(123)
-    assert not persistence.is_task_history_id(
-        uuid.uuid4().hex.upper()
-    )
+    assert not persistence.is_task_history_id("A" + "0" * 31)
     assert not persistence.is_task_history_id(str(uuid.uuid4()))

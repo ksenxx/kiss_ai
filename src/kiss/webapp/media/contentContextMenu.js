@@ -20,49 +20,73 @@
 
 (function () {
   const MENU_ID = 'sorcar-content-context-menu';
+  // What MENU_CSS styles: the menu by its id, which gives each rule
+  // the weight to stand against the sheet of a previewed document, or
+  // by its class, which the menu keeps while it fades out: it has no
+  // id then (KissPresence.remove of main.js takes it for that time).
+  const MENU_SEL = ':is(#' + MENU_ID + ',.sorcar-ctx-menu)';
 
   // The menu is a floating surface of the chat page, like the sidebar
-  // trees' menu (main.css .tree-ctx-menu): the raised surface with a
-  // hairline, an 8px corner and the wide soft shadow; its rows have a
-  // 6px corner and take the neutral hover fill, the shortcut is
-  // tertiary text.  Every themed value is a token of main.css, written
-  // `var(--token,fallback)` with the dark palette's value as the
-  // fallback, so the menu follows the page's theme; the sandboxed
-  // preview gets the values instead (see literalMenuCss).  Sizes are in
-  // px, the text's being the page's (--theme-font-size): the preview's
-  // root font size is not the page's.
+  // trees' menu (main.css .tree-ctx-menu): raised glass under a
+  // hairline of the text colour, a 14px corner and the wide soft
+  // shadow, blurring what lies under it, and it fades in where it
+  // stands (filling backwards: a busy page draws a frame a hair
+  // before the fade's start, and the menu is not to be whole in it);
+  // its rows are as high as that menu's (taller under a
+  // finger), have an 8px corner and take the neutral hover fill, the
+  // shortcut is tertiary text.  Every themed value is a token of
+  // main.css, written `var(--token,fallback)` with the dark palette's
+  // value as the fallback (no blur without the token: a fallback holds
+  // no bracket, see literalMenuCss), so the menu follows the page's
+  // theme; the sandboxed preview gets the values instead.  Sizes are
+  // in px, the text's being the page's (--theme-font-size): the
+  // preview's root font size is not the page's.
   const MENU_CSS =
-    '#' +
-    MENU_ID +
+    MENU_SEL +
     '{position:fixed;z-index:2147483647;min-width:180px;' +
     'padding:var(--space-1,4px);margin:0;' +
-    'background:var(--menu-bg,#1a212b);color:var(--fg,#e7edf3);' +
-    'border:1px solid var(--border,#ffffff1a);' +
-    'border-radius:var(--radius-lg,8px);' +
+    'background:var(--glass-raised,#1a212be6);color:var(--fg,#e7edf3);' +
+    'border:1px solid var(--glass-border,#e7edf31a);' +
+    'border-radius:var(--radius-xl,14px);' +
     'box-shadow:var(--shadow-lg,0 12px 40px #00000073);' +
+    '-webkit-backdrop-filter:var(--glass-blur,none);' +
+    'backdrop-filter:var(--glass-blur,none);' +
+    'animation:sorcar-ctx-in var(--dur-fast,.12s) var(--ease,ease-out) ' +
+    'backwards;' +
     'font:var(--theme-font-size,13px) var(--font-ui,system-ui,' +
     '-apple-system,"Segoe UI",Roboto,' +
     'Helvetica,Arial,sans-serif);user-select:none;' +
     '-webkit-user-select:none}' +
-    '#' +
-    MENU_ID +
-    ' .sorcar-ctx-item{display:flex;justify-content:space-between;' +
-    'gap:24px;padding:var(--space-1,4px) var(--space-2,8px);' +
-    'border-radius:var(--radius-md,6px);cursor:pointer;' +
+    '@keyframes sorcar-ctx-in{from{opacity:0}}' +
+    '@media (prefers-reduced-motion:reduce){' +
+    MENU_SEL +
+    '{animation:none}}' +
+    MENU_SEL +
+    ' .sorcar-ctx-item{display:flex;align-items:center;' +
+    'justify-content:space-between;gap:24px;' +
+    'min-height:var(--menu-row-h,32px);padding:0 var(--space-2,8px);' +
+    'border-radius:var(--radius-md,8px);cursor:pointer;' +
     'white-space:nowrap}' +
-    '#' +
-    MENU_ID +
-    ' .sorcar-ctx-item:hover,#' +
-    MENU_ID +
+    MENU_SEL +
+    ' .sorcar-ctx-item:hover,' +
+    MENU_SEL +
     ' .sorcar-ctx-item:focus{background:var(--hover,#ffffff13);' +
     'outline:none}' +
-    '#' +
-    MENU_ID +
-    ' .sorcar-ctx-item.disabled{opacity:.4;cursor:default;' +
+    MENU_SEL +
+    ' .sorcar-ctx-item.disabled{opacity:.45;cursor:default;' +
     'pointer-events:none}' +
-    '#' +
-    MENU_ID +
-    ' .sorcar-ctx-key{color:var(--faint,#8391a0);font-size:.85em}';
+    MENU_SEL +
+    ' .sorcar-ctx-key{color:var(--faint,#8391a0);font-size:.85em}' +
+    // On the fill of the row the pointer or the keyboard is on, the
+    // faint ink is too weak to read: the shortcut takes the row's.
+    MENU_SEL +
+    ' .sorcar-ctx-item:hover .sorcar-ctx-key,' +
+    MENU_SEL +
+    ' .sorcar-ctx-item:focus .sorcar-ctx-key{color:inherit}';
+  // In a page that has the presence helper (KissPresence of main.js)
+  // the helper fades the menu in and out, and the sheet's own entrance
+  // does not run under it.
+  const PRESENCE_CSS = MENU_SEL + '{animation:none}';
 
   /** True when *el* is an `<input>`/`<textarea>` with a text cursor. */
   function isTextField(el) {
@@ -712,9 +736,24 @@
       );
     }
 
+    /**
+     * Take the open menu out of the document.  In the chat page it
+     * fades out first, closed off from every press meanwhile
+     * (KissPresence.remove of main.js): from the opacity it is seen
+     * at, its entrance ending here, and without the focus, which a
+     * menu that leaves the document loses by leaving.  The sandboxed
+     * preview has no such helper and loses the menu at once.
+     */
+    function removeMenu() {
+      if (win && win.KissPresence) {
+        win.KissPresence.remove(menu);
+        if (menu.contains(doc.activeElement)) doc.activeElement.blur();
+      } else menu.parentNode.removeChild(menu);
+    }
+
     function close() {
       const restore = focusStillOnMenu();
-      if (menu && menu.parentNode) menu.parentNode.removeChild(menu);
+      if (menu && menu.parentNode) removeMenu();
       menu = null;
       const prev = opener;
       opener = null;
@@ -772,7 +811,32 @@
     }
 
     function ensureStyle() {
-      if (!doc.getElementById(MENU_ID + '-style')) setMenuStyle(doc, MENU_CSS);
+      if (doc.getElementById(MENU_ID + '-style')) return;
+      const fades = win && win.KissPresence;
+      setMenuStyle(doc, fades ? MENU_CSS + PRESENCE_CSS : MENU_CSS);
+    }
+
+    /**
+     * The element of the menu that opens, with no row in it yet.  One
+     * menu shows: the one on its way out (removeMenu) is the menu
+     * again, and not a second one that comes from nothing beside it.
+     * In the chat page the menu fades in (KissPresence.come of
+     * main.js): a new one from nothing, the one that was leaving from
+     * the opacity it is seen at, with all that made it the menu.
+     */
+    function menuElement() {
+      let el = doc.querySelector('.sorcar-ctx-menu[data-leaving]');
+      if (el) el.replaceChildren();
+      else {
+        el = doc.createElement('div');
+        el.id = MENU_ID;
+        el.className = 'sorcar-ctx-menu';
+        el.setAttribute('role', 'menu');
+        el.setAttribute('data-sorcar-ctx', '');
+        (doc.body || doc.documentElement).appendChild(el);
+      }
+      if (win && win.KissPresence) win.KissPresence.come(el);
+      return el;
     }
 
     function open(x, y, target) {
@@ -781,10 +845,7 @@
       const model = buildMenuModel(doc, target);
       const scope =
         (typeof options.scope === 'function' && options.scope(target)) || null;
-      menu = doc.createElement('div');
-      menu.id = MENU_ID;
-      menu.setAttribute('role', 'menu');
-      menu.setAttribute('data-sorcar-ctx', '');
+      menu = menuElement();
       model.forEach(item => {
         const el = doc.createElement('div');
         el.className = 'sorcar-ctx-item' + (item.enabled ? '' : ' disabled');
@@ -808,7 +869,8 @@
         el.addEventListener('click', ev => {
           ev.preventDefault();
           ev.stopPropagation();
-          if (!item.enabled) return;
+          // A row of a menu that was closed does nothing.
+          if (!item.enabled || el.parentNode !== menu) return;
           activate({
             id: item.id,
             text: item.text,
@@ -818,7 +880,6 @@
         });
         menu.appendChild(el);
       });
-      (doc.body || doc.documentElement).appendChild(menu);
       clampMenu(win, menu, x, y, 180, model.length * 24 + 8);
       opener = doc.activeElement;
       const first = focusableItems()[0];

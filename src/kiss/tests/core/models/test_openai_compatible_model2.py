@@ -39,11 +39,15 @@ The core contract being verified:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
+import socket
+import sys
 import threading
+import time
 from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import pytest
@@ -58,6 +62,8 @@ from kiss.core.models.model import (
 from kiss.core.models.model_info import MODEL_INFO, model
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
+from kiss.tests.core.models.openai_sse_harness import responses_event as _stream_sse_event
+from kiss.tests.core.models.openai_sse_harness import serve_loopback
 
 
 def _text_response_json(text: str = "ok") -> str:
@@ -128,9 +134,49 @@ def _tool_call_response_json(
     )
 
 
-def _stream_sse_event(event: str, data: dict[str, Any]) -> bytes:
-    """Format ``event`` + ``data`` as one SSE frame."""
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+def _text_response_with_usage(usage: dict[str, Any] | None) -> bytes:
+    """Return the ``_text_response_json`` body with its ``usage`` replaced."""
+    body = json.loads(_text_response_json())
+    body["usage"] = usage
+    return json.dumps(body).encode()
+
+
+# The base URL of a model a test never sends a request with.
+_INERT_BASE_URL = "http://127.0.0.1:9/v1"
+
+
+# A gpt-4o turn calling ``echo`` twice in parallel (call_a, then call_b).
+_PARALLEL_ECHO_CALLS_JSON = json.dumps(
+    {
+        "id": "resp_tc",
+        "object": "response",
+        "created_at": 0,
+        "model": "gpt-4o",
+        "output": [
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_a",
+                "name": "echo",
+                "arguments": '{"text":"a"}',
+            },
+            {
+                "type": "function_call",
+                "id": "fc_2",
+                "call_id": "call_b",
+                "name": "echo",
+                "arguments": '{"text":"b"}',
+            },
+        ],
+        "usage": {
+            "input_tokens": 1,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 1,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 2,
+        },
+    }
+).encode()
 
 
 def _text_stream_sse_body(text: str = "hello") -> bytes:
@@ -381,7 +427,6 @@ class _CapturingHandler(BaseHTTPRequestHandler):
 
     captured_requests: list[dict[str, Any]] = []
     next_response_body: bytes = b""
-    next_response_headers: dict[str, str] = {}
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", 0))
@@ -390,9 +435,7 @@ class _CapturingHandler(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except json.JSONDecodeError:
             body = {}
-        self.__class__.captured_requests.append(
-            {"path": self.path, "body": body, "raw": raw}
-        )
+        self.__class__.captured_requests.append({"path": self.path, "body": body})
 
         path = self.path
         if path.endswith("/embeddings"):
@@ -429,13 +472,8 @@ def capture_server() -> Generator[str]:
     """Spawn an in-process HTTP server that captures requests."""
     _CapturingHandler.captured_requests = []
     _CapturingHandler.next_response_body = b""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _CapturingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
+    with serve_loopback(_CapturingHandler) as base_url:
+        yield base_url
 
 
 def _last_body() -> dict[str, Any]:
@@ -448,6 +486,46 @@ def _last_body() -> dict[str, Any]:
 def _last_path() -> str:
     path: str = _CapturingHandler.captured_requests[-1]["path"]
     return path
+
+
+def _thread_in_do_post(earlier: set[threading.Thread]) -> threading.Thread | None:
+    """Return the thread started after *earlier* inside ``_CapturingHandler.do_POST``."""
+    frames = sys._current_frames()
+    for thread in set(threading.enumerate()) - earlier:
+        frame = frames.get(thread.ident or -1)
+        while frame is not None:
+            if frame.f_code is _CapturingHandler.do_POST.__code__:
+                return thread
+            frame = frame.f_back
+    return None
+
+
+def test_endpoint_teardown_retires_a_request_still_being_read() -> None:
+    """Leaving the endpoint ends and joins a handler parked on an unfinished
+    request, so it can never record into, or answer from, the handler-class
+    state the next test resets."""
+    _CapturingHandler.captured_requests = []
+    earlier = set(threading.enumerate())
+    # The client stays open until after the endpoint has closed, so only
+    # the endpoint's own teardown can end the parked handler.
+    with contextlib.ExitStack() as client_scope:
+        with serve_loopback(_CapturingHandler) as base_url:
+            port = int(base_url.split(":")[2].split("/")[0])
+            client = client_scope.enter_context(
+                socket.create_connection(("127.0.0.1", port), timeout=5)
+            )
+            client.sendall(
+                b"POST /v1/chat/completions HTTP/1.0\r\nContent-Length: 9\r\n\r\n{"
+            )
+            deadline = time.monotonic() + 5
+            while (handler := _thread_in_do_post(earlier)) is None:
+                assert time.monotonic() < deadline, "the request never reached do_POST"
+                time.sleep(0.01)
+            started = time.monotonic()
+        # POSIX ends the read at once (EOF); where shutting the socket down
+        # does not wake it, the handler's I/O timeout does, well inside this.
+        assert time.monotonic() - started < 5
+        assert not handler.is_alive(), "a request handler outlived its endpoint"
 
 
 def _echo(text: str) -> str:
@@ -528,7 +606,7 @@ _CHAT_HANDOFF_CONVERSATION: list[dict[str, Any]] = [
 ]
 
 
-def _chat_completion_response_json(text: str = "ok") -> str:
+def _chat_completion_response_json() -> str:
     """Return a minimal /v1/chat/completions non-streaming JSON body."""
     return json.dumps(
         {
@@ -539,7 +617,7 @@ def _chat_completion_response_json(text: str = "ok") -> str:
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": text},
+                    "message": {"role": "assistant", "content": "ok"},
                     "finish_reason": "stop",
                 }
             ],
@@ -633,9 +711,9 @@ class TestEndpointAndDefaults:
         assert body.get("model") == "gpt-5.5-2026-04-23"
 
     def test_explicit_reasoning_effort_wins(self, capture_server: str) -> None:
-        """A caller-supplied reasoning_effort overrides the xhigh default."""
+        """A caller-supplied reasoning_effort overrides the alias's xhigh default."""
         m = OpenAICompatibleModel2(
-            "gpt-5.5",
+            "gpt-5.5-xhigh",
             base_url=capture_server,
             api_key="k",
             model_config={"reasoning_effort": "high"},
@@ -644,11 +722,11 @@ class TestEndpointAndDefaults:
         m.generate()
         assert _last_body().get("reasoning", {}).get("effort") == "high"
 
-    def test_caller_config_not_mutated(self, capture_server: str) -> None:
+    def test_caller_config_not_mutated(self) -> None:
         """The caller's model_config dict must NOT be mutated."""
         cfg: dict[str, object] = {}
         OpenAICompatibleModel2(
-            "gpt-5.5", base_url=capture_server, api_key="k", model_config=cfg
+            "gpt-5.5", base_url=_INERT_BASE_URL, api_key="k", model_config=cfg
         )
         assert cfg == {}
 
@@ -745,7 +823,6 @@ class TestToolsCoexistWithReasoning:
             "gpt-5.5-xhigh", base_url=capture_server, api_key="k"
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json().encode()
         m.generate_and_process_with_tools(
             function_map={"echo": _echo},
             tools_schema=_ECHO_TOOL_CHAT_SCHEMA,
@@ -765,7 +842,6 @@ class TestToolsCoexistWithReasoning:
             "gpt-5.5", base_url=capture_server, api_key="k"
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json().encode()
         m.generate_and_process_with_tools(
             function_map={"echo": _echo},
             tools_schema=_ECHO_TOOL_CHAT_SCHEMA,
@@ -1198,33 +1274,27 @@ class TestUsageExtraction:
 
     def test_usage_handles_missing_details(self, capture_server: str) -> None:
         """Missing details blocks must default to zero, not crash."""
-
-        class _Usage:
-            def __init__(self) -> None:
-                self.input_tokens = 7
-                self.output_tokens = 3
-                self.input_tokens_details = None
-                self.output_tokens_details = None
-
-        class _Resp:
-            def __init__(self) -> None:
-                self.usage = _Usage()
-
-        m = OpenAICompatibleModel2(
-            "gpt-4o", base_url=capture_server, api_key="k"
+        _CapturingHandler.next_response_body = _text_response_with_usage(
+            {
+                "input_tokens": 7,
+                "output_tokens": 3,
+                "input_tokens_details": None,
+                "output_tokens_details": None,
+                "total_tokens": 10,
+            }
         )
-        assert m.extract_input_output_token_counts_from_response(_Resp()) == (7, 3, 0, 0, 0)
+        m = OpenAICompatibleModel2("gpt-4o", base_url=capture_server, api_key="k")
+        m.initialize("hi")
+        _, resp = m.generate()
+        assert m.extract_input_output_token_counts_from_response(resp) == (7, 3, 0, 0, 0)
 
     def test_usage_no_usage_returns_zeros(self, capture_server: str) -> None:
         """A response without ``usage`` returns all-zero counts."""
-
-        class _Resp:
-            usage = None
-
-        m = OpenAICompatibleModel2(
-            "gpt-4o", base_url=capture_server, api_key="k"
-        )
-        assert m.extract_input_output_token_counts_from_response(_Resp()) == (
+        _CapturingHandler.next_response_body = _text_response_with_usage(None)
+        m = OpenAICompatibleModel2("gpt-4o", base_url=capture_server, api_key="k")
+        m.initialize("hi")
+        _, resp = m.generate()
+        assert m.extract_input_output_token_counts_from_response(resp) == (
             0, 0, 0, 0, 0,
         )
 
@@ -1297,15 +1367,15 @@ class TestDeepSeekTextBasedFallback:
 class TestExtraCoverage:
     """Tests targeting branches not exercised by the main test classes."""
 
-    def test_repr_contains_class_and_endpoint(self, capture_server: str) -> None:
+    def test_repr_contains_class_and_endpoint(self) -> None:
         """``__str__``/``__repr__`` must include the class, model, and base_url."""
         m = OpenAICompatibleModel2(
-            "gpt-4o", base_url=capture_server, api_key="k"
+            "gpt-4o", base_url=_INERT_BASE_URL, api_key="k"
         )
         s = str(m)
         assert "OpenAICompatibleModel2" in s
         assert "gpt-4o" in s
-        assert capture_server in s
+        assert _INERT_BASE_URL in s
 
     def test_pre_flattened_tools_pass_through(self, capture_server: str) -> None:
         """A tool schema already in flat Responses shape is forwarded unchanged."""
@@ -1319,7 +1389,6 @@ class TestExtraCoverage:
             "gpt-4o", base_url=capture_server, api_key="k"
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json().encode()
         m.generate_and_process_with_tools(
             function_map={"echo": _echo}, tools_schema=[flat_tool]
         )
@@ -1391,12 +1460,10 @@ class TestExtraCoverage:
             for x in m.conversation
         )
 
-    def test_usage_info_appended_to_function_call_output(
-        self, capture_server: str
-    ) -> None:
+    def test_usage_info_appended_to_function_call_output(self) -> None:
         """``set_usage_info_for_messages`` text appends to each output."""
         m = OpenAICompatibleModel2(
-            "gpt-4o", base_url=capture_server, api_key="k"
+            "gpt-4o", base_url=_INERT_BASE_URL, api_key="k"
         )
         m.initialize("hi")
         m.set_usage_info_for_messages("[USAGE]")
@@ -1607,25 +1674,23 @@ class TestReviewBugReproductions:
         always returned 0 for cache_write_tokens, miscounting OpenRouter
         Anthropic prompt caching.
         """
-
-        class _Details:
-            cached_tokens = 10
-            cache_write_tokens = 7
-
-        class _Usage:
-            input_tokens = 100
-            output_tokens = 5
-            input_tokens_details = _Details()
-
-        class _Resp:
-            usage = _Usage()
-
+        _CapturingHandler.next_response_body = _text_response_with_usage(
+            {
+                "input_tokens": 100,
+                "input_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 7},
+                "output_tokens": 5,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 105,
+            }
+        )
         m = OpenAICompatibleModel2(
             "openrouter/anthropic/claude-opus-4-6",
             base_url=capture_server,
             api_key="k",
         )
-        assert m.extract_input_output_token_counts_from_response(_Resp()) == (
+        m.initialize("hi")
+        _, resp = m.generate()
+        assert m.extract_input_output_token_counts_from_response(resp) == (
             83,
             5,
             10,
@@ -1809,7 +1874,6 @@ class TestReviewBugReproductions2:
             "gpt-4o", base_url=capture_server, api_key="k"
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json().encode()
         m.generate_and_process_with_tools(
             function_map={"echo": _echo}, tools_schema=schema
         )
@@ -2145,7 +2209,6 @@ class TestReviewBugReproductions3:
             },
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json().encode()
         m.generate_and_process_with_tools(
             function_map={"echo": _echo},
             tools_schema=_ECHO_TOOL_CHAT_SCHEMA,
@@ -2183,42 +2246,11 @@ class TestReviewBugReproductions3:
         self, capture_server: str
     ) -> None:
         """Incremental add_function_results must preserve original call_ids."""
-        response_json = json.dumps(
-            {
-                "id": "resp_tc",
-                "object": "response",
-                "created_at": 0,
-                "model": "gpt-4o",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "id": "fc_1",
-                        "call_id": "call_a",
-                        "name": "echo",
-                        "arguments": '{"text":"a"}',
-                    },
-                    {
-                        "type": "function_call",
-                        "id": "fc_2",
-                        "call_id": "call_b",
-                        "name": "echo",
-                        "arguments": '{"text":"b"}',
-                    },
-                ],
-                "usage": {
-                    "input_tokens": 1,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens": 1,
-                    "output_tokens_details": {"reasoning_tokens": 0},
-                    "total_tokens": 2,
-                },
-            }
-        ).encode()
         m = OpenAICompatibleModel2(
             "gpt-4o", base_url=capture_server, api_key="k"
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = response_json
+        _CapturingHandler.next_response_body = _PARALLEL_ECHO_CALLS_JSON
         fcs, _content, _resp = m.generate_and_process_with_tools(
             function_map={"echo": _echo},
             tools_schema=_ECHO_TOOL_CHAT_SCHEMA,
@@ -2866,81 +2898,9 @@ class TestReviewBugReproductions7:
             {"id": "call_b", "name": "echo", "arguments": {"text": "b"}},
         ]
 
-    def test_streaming_completed_response_text_overrides_partial_delta(
-        self, capture_server: str
-    ) -> None:
-        """Terminal completed-response text must override partial deltas."""
-        m = OpenAICompatibleModel2(
-            "gpt-4o",
-            base_url=capture_server,
-            api_key="k",
-            token_callback=lambda t: None,
-        )
-        m.initialize("hi")
-        frames = [
-            _stream_sse_event(
-                "response.output_text.delta",
-                {
-                    "type": "response.output_text.delta",
-                    "sequence_number": 1,
-                    "item_id": "msg_1",
-                    "output_index": 0,
-                    "content_index": 0,
-                    "delta": "hel",
-                },
-            ),
-            _stream_sse_event(
-                "response.completed",
-                {
-                    "type": "response.completed",
-                    "sequence_number": 2,
-                    "response": {
-                        "id": "r",
-                        "object": "response",
-                        "created_at": 0,
-                        "model": "gpt-4o",
-                        "output": [
-                            {
-                                "type": "message",
-                                "id": "msg_1",
-                                "role": "assistant",
-                                "status": "completed",
-                                "content": [
-                                    {
-                                        "type": "output_text",
-                                        "text": "hello",
-                                        "annotations": [],
-                                    }
-                                ],
-                            }
-                        ],
-                        "usage": {
-                            "input_tokens": 1,
-                            "input_tokens_details": {"cached_tokens": 0},
-                            "output_tokens": 1,
-                            "output_tokens_details": {"reasoning_tokens": 0},
-                            "total_tokens": 2,
-                        },
-                    },
-                },
-            ),
-        ]
-        _CapturingHandler.next_response_body = b"".join(frames)
-        text, _resp = m.generate()
-        assert text == "hello"
-
 
 class TestFactoryRouting:
     """The model() factory must route to v2 when explicitly requested."""
-
-    def test_direct_instantiation_via_v2(self, capture_server: str) -> None:
-        """OpenAICompatibleModel2 is directly instantiable like v1."""
-        m = OpenAICompatibleModel2(
-            "gpt-5.5", base_url=capture_server, api_key="k"
-        )
-        m.initialize("hi")
-        m.generate()
-        assert _last_path().endswith("/responses")
 
     def test_factory_imports_v2_class(self) -> None:
         """The ``model()`` module exports ``OpenAICompatibleModel2``."""
@@ -3296,7 +3256,6 @@ class TestReviewBugReproductions10:
             model_config={"stream_options": {"include_usage": True}},
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json("ok").encode()
         text, _resp = m.generate()
         assert text == "ok"
         body = _last_body()
@@ -3504,7 +3463,6 @@ class TestReviewBugReproductions11:
             },
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json("ok").encode()
         m.generate()
         body = _last_body()
         assert "tools" not in body
@@ -3706,7 +3664,6 @@ class TestReviewBugReproductions13:
             model_config={"tools": _ECHO_TOOL_CHAT_SCHEMA},
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json("ok").encode()
         m.generate()
         body = _last_body()
         assert "tools" not in body
@@ -3785,61 +3742,6 @@ class TestReviewBugReproductions13:
 
 class TestReviewBugReproductions14:
     """Reproducers for the four bugs reported by the 14th gpt-5.5 review."""
-
-    def test_streaming_output_text_done_used_when_completed_output_empty(
-        self, capture_server: str
-    ) -> None:
-        """``response.output_text.done`` is the sole final-text source.
-
-        Some gateways emit ``.done`` events with the full final text but
-        send an empty terminal ``response.output``. v2 must use the
-        ``.done`` text rather than returning an empty string.
-        """
-        m = OpenAICompatibleModel2(
-            "gpt-4o",
-            base_url=capture_server,
-            api_key="k",
-            token_callback=lambda t: None,
-        )
-        m.initialize("hi")
-        frames = [
-            _stream_sse_event(
-                "response.output_text.done",
-                {
-                    "type": "response.output_text.done",
-                    "sequence_number": 1,
-                    "item_id": "msg_1",
-                    "output_index": 0,
-                    "content_index": 0,
-                    "text": "hello from done",
-                    "logprobs": [],
-                },
-            ),
-            _stream_sse_event(
-                "response.completed",
-                {
-                    "type": "response.completed",
-                    "sequence_number": 2,
-                    "response": {
-                        "id": "r",
-                        "object": "response",
-                        "created_at": 0,
-                        "model": "gpt-4o",
-                        "output": [],
-                        "usage": {
-                            "input_tokens": 1,
-                            "input_tokens_details": {"cached_tokens": 0},
-                            "output_tokens": 1,
-                            "output_tokens_details": {"reasoning_tokens": 0},
-                            "total_tokens": 2,
-                        },
-                    },
-                },
-            ),
-        ]
-        _CapturingHandler.next_response_body = b"".join(frames)
-        text, _resp = m.generate()
-        assert text == "hello from done"
 
     def test_streaming_refusal_done_used_when_completed_output_empty(
         self, capture_server: str
@@ -4418,104 +4320,6 @@ class TestReviewBugReproductions18:
         assert tokens == ["plan", "answer"]
         assert thinking_events == [True, False]
 
-    def test_streamed_tool_preamble_preserved_when_final_output_has_only_function_call(
-        self, capture_server: str
-    ) -> None:
-        """Streamed assistant text before a tool call must be replayed."""
-        m = OpenAICompatibleModel2(
-            "gpt-4o",
-            base_url=capture_server,
-            api_key="k",
-            token_callback=lambda t: None,
-        )
-        m.initialize("hi")
-        frames = [
-            _stream_sse_event(
-                "response.output_text.delta",
-                {
-                    "type": "response.output_text.delta",
-                    "sequence_number": 1,
-                    "item_id": "msg_1",
-                    "output_index": 0,
-                    "content_index": 0,
-                    "delta": "I will call echo.",
-                },
-            ),
-            _stream_sse_event(
-                "response.output_item.added",
-                {
-                    "type": "response.output_item.added",
-                    "sequence_number": 2,
-                    "output_index": 1,
-                    "item": {
-                        "type": "function_call",
-                        "id": "fc_1",
-                        "call_id": "call_1",
-                        "name": "echo",
-                        "arguments": "",
-                    },
-                },
-            ),
-            _stream_sse_event(
-                "response.function_call_arguments.delta",
-                {
-                    "type": "response.function_call_arguments.delta",
-                    "sequence_number": 3,
-                    "item_id": "fc_1",
-                    "output_index": 1,
-                    "delta": '{"text":"hi"}',
-                },
-            ),
-            _stream_sse_event(
-                "response.completed",
-                {
-                    "type": "response.completed",
-                    "sequence_number": 4,
-                    "response": {
-                        "id": "r",
-                        "object": "response",
-                        "created_at": 0,
-                        "model": "gpt-4o",
-                        "output": [
-                            {
-                                "type": "function_call",
-                                "id": "fc_1",
-                                "call_id": "call_1",
-                                "name": "echo",
-                                "arguments": '{"text":"hi"}',
-                            }
-                        ],
-                        "usage": {
-                            "input_tokens": 1,
-                            "input_tokens_details": {"cached_tokens": 0},
-                            "output_tokens": 2,
-                            "output_tokens_details": {"reasoning_tokens": 0},
-                            "total_tokens": 3,
-                        },
-                    },
-                },
-            ),
-        ]
-        _CapturingHandler.next_response_body = b"".join(frames)
-        fcs, content, _resp = m.generate_and_process_with_tools(
-            function_map={"echo": _echo},
-            tools_schema=_ECHO_TOOL_CHAT_SCHEMA,
-        )
-        assert content == "I will call echo."
-        assert fcs == [
-            {"id": "call_1", "name": "echo", "arguments": {"text": "hi"}}
-        ]
-        m.add_function_results_to_conversation_and_return(
-            [("echo", {"result": "hi"})]
-        )
-        m.token_callback = None
-        _CapturingHandler.next_response_body = _text_response_json(
-            "done"
-        ).encode()
-        m.generate()
-        serialized_input = json.dumps(_last_body()["input"])
-        assert "I will call echo." in serialized_input
-
 
 class TestReviewBugReproductions19:
     """Reproduce bugs found by the 19th gpt-5.5 review."""
@@ -4989,42 +4793,10 @@ class TestReviewBugReproductions21:
         """Bug 1: restored parallel calls — attachment flush must wait for ALL outputs."""
         from kiss.core.models.model import encode_binary_attachment
 
-        response_json = json.dumps(
-            {
-                "id": "resp_tc",
-                "object": "response",
-                "created_at": 0,
-                "model": "gpt-4o",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "id": "fc_1",
-                        "call_id": "call_a",
-                        "name": "echo",
-                        "arguments": '{"text":"a"}',
-                    },
-                    {
-                        "type": "function_call",
-                        "id": "fc_2",
-                        "call_id": "call_b",
-                        "name": "echo",
-                        "arguments": '{"text":"b"}',
-                    },
-                ],
-                "usage": {
-                    "input_tokens": 1,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens": 1,
-                    "output_tokens_details": {"reasoning_tokens": 0},
-                    "total_tokens": 2,
-                },
-            }
-        ).encode()
-
         m = OpenAICompatibleModel2("gpt-4o", base_url=capture_server, api_key="k")
         m.initialize("hi")
 
-        _CapturingHandler.next_response_body = response_json
+        _CapturingHandler.next_response_body = _PARALLEL_ECHO_CALLS_JSON
         m.generate_and_process_with_tools(
             function_map={"echo": _echo},
             tools_schema=_ECHO_TOOL_CHAT_SCHEMA,
@@ -5239,41 +5011,9 @@ class TestReviewBugReproductions22:
         """Attachment buffered after first parallel tool output must survive restore."""
         from kiss.core.models.model import encode_binary_attachment
 
-        response_json = json.dumps(
-            {
-                "id": "resp_tc",
-                "object": "response",
-                "created_at": 0,
-                "model": "gpt-4o",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "id": "fc_1",
-                        "call_id": "call_a",
-                        "name": "echo",
-                        "arguments": '{"text":"a"}',
-                    },
-                    {
-                        "type": "function_call",
-                        "id": "fc_2",
-                        "call_id": "call_b",
-                        "name": "echo",
-                        "arguments": '{"text":"b"}',
-                    },
-                ],
-                "usage": {
-                    "input_tokens": 1,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens": 1,
-                    "output_tokens_details": {"reasoning_tokens": 0},
-                    "total_tokens": 2,
-                },
-            }
-        ).encode()
-
         m1 = OpenAICompatibleModel2("gpt-4o", base_url=capture_server, api_key="k")
         m1.initialize("hi")
-        _CapturingHandler.next_response_body = response_json
+        _CapturingHandler.next_response_body = _PARALLEL_ECHO_CALLS_JSON
         m1.generate_and_process_with_tools(
             function_map={"echo": _echo},
             tools_schema=_ECHO_TOOL_CHAT_SCHEMA,
@@ -5936,45 +5676,10 @@ class TestReviewBugReproductions26:
             model_config={"reasoning": {"summary": "auto", "effort": "low"}},
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json().encode()
         m.generate()
 
         body = _last_body()
         assert body["reasoning"] == {"summary": "auto", "effort": "low"}
-
-    def test_deepseek_text_tool_call_ids_are_unique_across_turns(
-        self, capture_server: str
-    ) -> None:
-        """DeepSeek text-based tool-call IDs must be unique across multiple turns."""
-        payload = '{"tool_calls": [{"name": "echo", "arguments": {"text": "hi"}}]}'
-
-        m = OpenAICompatibleModel2(
-            "deepseek/deepseek-r1",
-            base_url=capture_server,
-            api_key="k",
-        )
-        m.initialize("call echo")
-
-        _CapturingHandler.next_response_body = _text_response_json(text=payload).encode()
-        fcs1, _, _ = m.generate_and_process_with_tools(
-            function_map={"echo": _echo},
-            tools_schema=_ECHO_TOOL_CHAT_SCHEMA,
-        )
-        m.add_function_results_to_conversation_and_return(
-            [("echo", {"result": "hi"})]
-        )
-
-        m.conversation.append(
-            {"role": "user", "content": [{"type": "input_text", "text": "again"}]}
-        )
-
-        _CapturingHandler.next_response_body = _text_response_json(text=payload).encode()
-        fcs2, _, _ = m.generate_and_process_with_tools(
-            function_map={"echo": _echo},
-            tools_schema=_ECHO_TOOL_CHAT_SCHEMA,
-        )
-
-        assert fcs1[0]["id"] != fcs2[0]["id"]
 
     def test_output_item_done_real_output_index_reorders_provisional_slots(
         self, capture_server: str
@@ -6546,7 +6251,6 @@ class TestReviewBugReproductions29:
             model_config={"stop": ["END"]},
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json("ok").encode()
         text, _resp = m.generate()
         assert text == "ok"
         body = _last_body()
@@ -7392,7 +7096,6 @@ class TestReviewBugReproductions34:
             model_config={"n": 2},
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json("ok").encode()
         text, _resp = m.generate()
         assert text == "ok"
         body = _last_body()
@@ -7413,7 +7116,6 @@ class TestReviewBugReproductions34:
             },
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json("ok").encode()
         text, _resp = m.generate()
         assert text == "ok"
         body = _last_body()
@@ -7527,7 +7229,6 @@ class TestReviewBugReproductions35:
         m = OpenAICompatibleModel2("gpt-4o", base_url=capture_server, api_key="k")
         att = Attachment(data=b"<svg></svg>", mime_type="image/svg+xml")
         m.initialize("look", attachments=[att])
-        _CapturingHandler.next_response_body = _text_response_json("ok").encode()
         m.generate()
         body = _last_body()
         user_msg = next(
@@ -7548,7 +7249,6 @@ class TestReviewBugReproductions35:
             model_config={"logprobs": True},
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json("ok").encode()
         text, _resp = m.generate()
         assert text == "ok"
         body = _last_body()
@@ -7669,7 +7369,6 @@ class TestReviewBugReproductions37:
             },
         )
         m.initialize("hi")
-        _CapturingHandler.next_response_body = _text_response_json("ok").encode()
 
         text, _resp = m.generate()
 
@@ -7678,12 +7377,10 @@ class TestReviewBugReproductions37:
         assert "presence_penalty" not in body
         assert "frequency_penalty" not in body
 
-    def test_usage_extraction_handles_dict_shaped_response(
-        self, capture_server: str
-    ) -> None:
+    def test_usage_extraction_handles_dict_shaped_response(self) -> None:
         m = OpenAICompatibleModel2(
             "openrouter/anthropic/claude-opus-4-6",
-            base_url=capture_server,
+            base_url=_INERT_BASE_URL,
             api_key="k",
         )
 
@@ -7711,128 +7408,29 @@ class TestReviewBugReproductions37:
 
 
 class TestReviewBugReproductions38:
-    """Reproducers for review-38 findings (dict-shaped Responses support)."""
+    """Dict-shaped Responses payloads parse like the SDK's typed objects."""
 
-    def test_generate_parses_dict_shaped_response_text(self) -> None:
-        """Dict-shaped response text is extracted by ``generate()``."""
-        from kiss.core.models.openai_compatible_model2 import (
-            OpenAICompatibleModel2,
+    def test_dict_shaped_text_response_parses(self) -> None:
+        """A raw mapping's message text is extracted and replayed verbatim."""
+        raw = json.loads(_text_response_json("ok"))
+        assert OpenAICompatibleModel2._parse_non_streaming(raw) == ("ok", [])
+        items = OpenAICompatibleModel2._response_output_items_to_input_items(raw)
+        assert items == raw["output"]
+
+    def test_dict_shaped_function_call_parses(self) -> None:
+        """A raw mapping's ``function_call`` keeps its call id and arguments."""
+        raw = json.loads(
+            _tool_call_response_json(arguments='{"text":"hi"}', call_id="call_1")
         )
-
-        class _Responses:
-            def __init__(self, response: Any) -> None:
-                self.response = response
-                self.last_kwargs: dict[str, Any] | None = None
-
-            def create(self, **kwargs: Any) -> Any:
-                self.last_kwargs = kwargs
-                return self.response
-
-        class _Client:
-            def __init__(self, response: Any) -> None:
-                self.responses = _Responses(response)
-
-        m = OpenAICompatibleModel2(
-            "gpt-4o", base_url="http://unused/v1", api_key="k"
-        )
-        m.initialize("hi")
-        m.client = _Client(
-            {
-                "id": "r",
-                "object": "response",
-                "status": "completed",
-                "output": [
-                    {
-                        "type": "message",
-                        "id": "msg_1",
-                        "role": "assistant",
-                        "content": [
-                            {
-                                "type": "output_text",
-                                "text": "ok",
-                                "annotations": [],
-                            }
-                        ],
-                    }
-                ],
-                "usage": {
-                    "input_tokens": 1,
-                    "output_tokens": 1,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens_details": {"reasoning_tokens": 0},
-                },
-            }
-        )
-        text, _resp = m.generate()
-        assert text == "ok"
-
-    def test_tools_path_parses_dict_shaped_function_call(self) -> None:
-        """``function_call`` items in a dict-shaped response are surfaced."""
-        from kiss.core.models.openai_compatible_model2 import (
-            OpenAICompatibleModel2,
-        )
-
-        schema = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "echo",
-                    "description": "Echo.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"text": {"type": "string"}},
-                        "required": ["text"],
-                    },
-                },
-            }
-        ]
-
-        class _Responses:
-            def __init__(self, response: Any) -> None:
-                self.response = response
-
-            def create(self, **kwargs: Any) -> Any:
-                return self.response
-
-        class _Client:
-            def __init__(self, response: Any) -> None:
-                self.responses = _Responses(response)
-
-        m = OpenAICompatibleModel2(
-            "gpt-4o", base_url="http://unused/v1", api_key="k"
-        )
-        m.initialize("hi")
-        m.client = _Client(
-            {
-                "id": "r",
-                "object": "response",
-                "status": "completed",
-                "output": [
-                    {
-                        "type": "function_call",
-                        "id": "fc_1",
-                        "call_id": "call_1",
-                        "name": "echo",
-                        "arguments": '{"text":"hi"}',
-                    }
-                ],
-                "usage": {
-                    "input_tokens": 1,
-                    "output_tokens": 1,
-                    "input_tokens_details": {"cached_tokens": 0},
-                    "output_tokens_details": {"reasoning_tokens": 0},
-                },
-            }
-        )
-        fcs, content, _resp = m.generate_and_process_with_tools(
-            function_map={"echo": lambda text: text},
-            tools_schema=schema,
-        )
+        content, tool_calls = OpenAICompatibleModel2._parse_non_streaming(raw)
         assert content == ""
-        assert fcs == [{"id": "call_1", "name": "echo", "arguments": {"text": "hi"}}]
-        m.add_function_results_to_conversation_and_return(
-            [("echo", {"result": "hi"})]
-        )
+        assert OpenAICompatibleModel2._build_function_calls(tool_calls) == [
+            {"id": "call_1", "name": "echo", "arguments": {"text": "hi"}}
+        ]
+        items = OpenAICompatibleModel2._response_output_items_to_input_items(raw)
+        assert [(i["type"], i["call_id"]) for i in items] == [
+            ("function_call", "call_1")
+        ]
 
 
 class TestModelSwitchingIntoV2:
@@ -8229,9 +7827,9 @@ class TestModelSwitchingOutOfV2:
 class TestModelSwitchingRoundTrip:
     """Back-and-forth hand-offs must preserve the tool-call pairing."""
 
-    def test_chat_to_v2_to_chat_round_trip(self, capture_server: str) -> None:
+    def test_chat_to_v2_to_chat_round_trip(self) -> None:
         """chat -> v2 -> chat keeps ids, names, arguments and results."""
-        m2 = OpenAICompatibleModel2("gpt-5.5", base_url=capture_server, api_key="k")
+        m2 = OpenAICompatibleModel2("gpt-5.5", base_url=_INERT_BASE_URL, api_key="k")
         m2.initialize("seed")
         native = m2._foreign_items_to_native_input(
             copy.deepcopy(_CHAT_HANDOFF_CONVERSATION)

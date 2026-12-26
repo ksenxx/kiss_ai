@@ -30,8 +30,14 @@ const {
   clickTab,
   snapshotEntry,
   tabIds: openIds,
+  stripIds,
 } = require('./simplify2_harness');
-const {tabEl: stripEl} = require('./subagent_tab_helpers');
+const {
+  tabEl: stripEl,
+  stripActive,
+  stripShown,
+  swipe,
+} = require('./subagent_tab_helpers');
 
 function makePage(extraScripts) {
   return makeChatPage({bodyClass: 'remote-chat', extraScripts});
@@ -39,21 +45,6 @@ function makePage(extraScripts) {
 
 function entry(tabId) {
   return snapshotEntry(tabId, tabId, 'chat-' + tabId);
-}
-
-function stripIds(win) {
-  return Array.from(
-    win.document.querySelectorAll('#tab-list .chat-tab[data-tab-id]'),
-  ).map(el => el.dataset.tabId);
-}
-
-function stripActive(win) {
-  const el = win.document.querySelector('#tab-list .chat-tab.active');
-  return el ? el.dataset.tabId : null;
-}
-
-function stripShown(win) {
-  return win.document.getElementById('tab-bar').style.display !== 'none';
 }
 
 function spawnSubagent(win, parentId, subId, title) {
@@ -346,22 +337,6 @@ function testClosingAChatClosesItsSubagentsAndKeepsItsFiles() {
 // Keyboard navigation along the strip (arrows, Home/End, the roving
 // tabindex, Enter) is pinned by tabBarAccessibility.test.js.
 
-/** One finger dragged across *target* from x = *from* to x = *to*;
- *  *during* runs before the finger lifts. */
-function drag(win, target, from, to, during) {
-  const at = x => [{clientX: x, clientY: 100}];
-  const fire = (type, touches, changed) => {
-    const e = new win.Event(type, {bubbles: true, cancelable: true});
-    Object.defineProperty(e, 'touches', {value: touches});
-    Object.defineProperty(e, 'changedTouches', {value: changed});
-    target.dispatchEvent(e);
-  };
-  fire('touchstart', at(from), at(from));
-  fire('touchmove', at(to), at(to));
-  if (during) during();
-  fire('touchend', [], at(to));
-}
-
 function testBrowserTabIsListedButOpensInTheBackground() {
   const {win, posted} = makePage(['browserTab.js', 'mobileSwipe.js']);
   send(win, {type: 'tabs_state', tabs: [entry('a')]});
@@ -399,21 +374,21 @@ function testBrowserTabIsListedButOpensInTheBackground() {
       scrollsLeft,
     });
   };
-  drag(win, page, 100, 300);
+  swipe(win, page, 100, 300);
   assert.strictEqual(stripActive(win), 'browser__1', 'no word yet');
   answer(false, 'browser__404');
   assert.strictEqual(stripActive(win), 'browser__1', 'word on a closed tab');
   answer(true);
   assert.strictEqual(stripActive(win), 'browser__1', 'the page scrolls');
-  drag(win, page, 100, 300);
+  swipe(win, page, 100, 300);
   answer(false);
   assert.strictEqual(stripActive(win), 'a', 'nothing to scroll: the chat');
   clickTab(win, 'browser__1');
-  drag(win, page, 100, 300, () => answer(false));
+  swipe(win, page, 100, 300, () => answer(false));
   assert.strictEqual(stripActive(win), 'a', 'said before the finger lifted');
   clickTab(win, 'browser__1');
   // The user moved on to the task info before the daemon answered.
-  drag(win, page, 100, 300);
+  swipe(win, page, 100, 300);
   click(win, win.document.getElementById('meta-drawer-btn'));
   answer(false);
   assert.ok(
@@ -422,11 +397,11 @@ function testBrowserTabIsListedButOpensInTheBackground() {
   );
   click(win, win.document.getElementById('meta-drawer-btn'));
   assert.strictEqual(stripActive(win), 'browser__1');
-  drag(win, page, 300, 100, () => answer(false));
+  swipe(win, page, 300, 100, () => answer(false));
   assert.strictEqual(stripActive(win), 'browser__1', 'leftwards: the page');
-  drag(win, win.document.querySelector('.browser-url'), 100, 300);
+  swipe(win, win.document.querySelector('.browser-url'), 100, 300);
   assert.strictEqual(stripActive(win), 'browser__1', 'the address field');
-  drag(win, win.document.querySelector('.browser-toolbar'), 100, 300);
+  swipe(win, win.document.querySelector('.browser-toolbar'), 100, 300);
   assert.strictEqual(stripActive(win), 'a', 'the toolbar swipes too');
   // Let queued DOM observers finish before destroying their document.
   queueMicrotask(win.close.bind(win));

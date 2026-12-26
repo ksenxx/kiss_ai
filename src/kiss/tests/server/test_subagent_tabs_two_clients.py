@@ -12,10 +12,11 @@ tab.
 
 A surface is one chat page, i.e. one connection to the daemon.  This
 test runs the REAL daemon on its local WSS endpoint with several real
-client connections (``two_client_harness``); only the LLM loop is
-scripted (the parent fans out through ``run_agents_parallel``, whose
-children are sub-tasks of the same daemon; one child nests a
-grandchild, and the leaves block until released).
+client connections (``two_client_harness``); only the model is
+scripted, by the loopback stand-in (:class:`StandInModelServer`): the
+parent calls ``run_parallel``, whose children are sub-tasks of the
+same daemon; one child nests a grandchild, and the leaves' model calls
+block until released.
 
 Checked on the wire, per client:
 
@@ -49,15 +50,19 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 import uuid
 from functools import partial
 from typing import Any
 
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar import persistence as _persistence
-from kiss.agents.sorcar.agent_dispatch import run_agents_parallel
-from kiss.core.models.model_info import get_available_models
+from kiss.server import agent_state
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+    tool_call_response,
+)
 from kiss.tests.server.two_client_harness import Client, TwoClientHarness, page_after
 
 PARENT_PROMPT = "fan out: spawn two sub-agents xq9"
@@ -67,126 +72,119 @@ GRANDCHILD_MARK = "GRANDCHILD"
 WAVE2_MARK = "SECONDWAVE"
 
 
-def _fan_out(agent: Any, tasks: list[str]) -> None:
-    """Call ``run_parallel`` the way the model does: the ``tool_call`` /
-    ``tool_result`` events frame the fan-out in the transcript.  The
-    children are daemon sub-tasks of the calling task
-    (:func:`run_agents_parallel`, dispatched to the harness daemon)."""
-    tool_input = {"tasks": json.dumps(tasks)}
-    agent.printer.print(
-        "run_parallel", type="tool_call", tool_input=tool_input,
-        call_id=uuid.uuid4().hex,
-    )
-    results = run_agents_parallel(agent.work_dir, tasks, parent_agent=agent)
-    agent.printer.print(
-        results, type="tool_result", tool_name="run_parallel",
-        tool_input=tool_input, is_error=False, interrupted=False,
-    )
+def _fan_out(tasks: list[str]) -> dict[str, Any]:
+    """The model's ``run_parallel`` call for *tasks*."""
+    return tool_call_response("run_parallel", {"tasks": json.dumps(tasks)})
+
+
+def _task_and_step(request: dict[str, Any]) -> tuple[str, int]:
+    """The run's prompt (its first user message) and how many tool results it has seen."""
+    messages = request.get("messages", [])
+    prompt = next((str(m.get("content")) for m in messages if m.get("role") == "user"), "")
+    return prompt, sum(1 for m in messages if m.get("role") == "tool")
 
 
 class SubagentTabsTwoClientsTest(TwoClientHarness):
     """Sub-agent tabs open everywhere, close everywhere."""
 
     def setUp(self) -> None:
-        if not get_available_models():
-            self.skipTest("no model credentials: the daemon refuses every run")
         super().setUp()
+        self.plan: dict[str, Any] = {}
+        self.gate_timeouts: list[str] = []
+        self.model = StandInModelServer(self._respond)
+        self.addCleanup(self.model.stop)
         # ``run_parallel`` children are dispatched to the daemon hosting
         # the parent; record this harness daemon's endpoint the way
         # kiss-web does at boot.
-        self._cron_stop = cron_agent.start_scheduler_thread(
-            interval=3600, endpoint_file=str(self.endpoint_file),
+        cron_stop = cron_agent.start_scheduler_thread(
+            interval=3600,
+            endpoint_file=str(self.endpoint_file),
         )
+        self.addCleanup(cron_agent.stop_scheduler_thread, cron_stop)
+        # Runs first: every worker a test admitted -- the parent's tail
+        # included, when the test failed midway -- ends while the model,
+        # the dispatch endpoint and the daemon are still up.
+        self.addCleanup(self._join_tasks)
 
     def tearDown(self) -> None:
-        cron_agent.stop_scheduler_thread(self._cron_stop)
         super().tearDown()
+        self.assertEqual(self.gate_timeouts, [], "a held model call was never released")
 
-    def _install_plan(self, plan: Any) -> None:
-        """Replace the LLM loop: *plan(agent, prompt)* does the run's work."""
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Answer a model call of the run *request* belongs to, per the test's plan.
 
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            self_agent.printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            self_agent.model_name = str(
-                kwargs.get("model_name")
-                or getattr(self_agent, "model_name", "") or "",
-            )
-            self_agent.work_dir = str(
-                kwargs.get("work_dir")
-                or getattr(self_agent, "work_dir", ".") or ".",
-            )
-            # What the real ``run`` records: the dispatcher reads it to see
-            # that the task asks for sub-agents (same-family children).
-            self_agent.task_description = str(kwargs.get("prompt_template", ""))
-            plan(self_agent, self_agent.task_description)
-            self_agent.total_tokens_used = 5
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = "success: true\nis_continue: false\nsummary: done\n"
-            if self_agent.printer is not None:  # pragma: no branch
-                self_agent.printer.print(
-                    raw, type="result", step_count=1,
-                    total_tokens=5, cost="$0.0010",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
+        ``self.plan`` maps a prompt marker (the most specific first) to
+        the run's replies: an ``Event`` holds the run's first call until
+        the test sets it, then the run finishes; a list holds the
+        ``run_parallel`` task lists of its first calls, after which it
+        finishes.  A prompt with no marker (another chat) finishes.
+        """
+        prompt, step = _task_and_step(request)
+        for marker, reply in self.plan.items():
+            if marker not in prompt:
+                continue
+            if isinstance(reply, threading.Event):
+                if not reply.wait(timeout=60):
+                    self.gate_timeouts.append(marker)
+            elif step < len(reply):
+                return _fan_out(reply[step])
+            break
+        return finish_response("done")
 
     def _install_fanout_stub(self, leaf_release: threading.Event) -> None:
         """Parent fans out two children; one nests a grandchild."""
-
-        def plan(agent: Any, prompt: str) -> None:
-            if GRANDCHILD_MARK in prompt:
-                leaf_release.wait(timeout=60)
-            elif NEST_MARK in prompt:
-                # Fan out IMMEDIATELY: no client can have subscribed to
-                # this sub-agent's tab yet, the worst case for parenting
-                # the grandchild under a tab every client knows.
-                _fan_out(agent, [f"{GRANDCHILD_MARK} leaf"])
-            elif CHILD_MARK in prompt:
-                leaf_release.wait(timeout=60)
-            elif PARENT_PROMPT in prompt:
-                _fan_out(agent, [
+        self.plan = {
+            GRANDCHILD_MARK: leaf_release,
+            # Fans out at its first call: no client can have subscribed
+            # to this sub-agent's tab yet, the worst case for parenting
+            # the grandchild under a tab every client knows.
+            NEST_MARK: [[f"{GRANDCHILD_MARK} leaf"]],
+            CHILD_MARK: leaf_release,
+            PARENT_PROMPT: [
+                [
                     f"{CHILD_MARK} plain leaf",
                     f"{CHILD_MARK} {NEST_MARK} parent of a grandchild sub-agent",
-                ])
-
-        self._install_plan(plan)
+                ]
+            ],
+        }
 
     def _install_two_wave_stub(
-        self, wave1_release: threading.Event, wave2_release: threading.Event,
+        self,
+        wave1_release: threading.Event,
+        wave2_release: threading.Event,
     ) -> None:
         """Parent fans out one child, then -- once it is over -- another."""
-
-        def plan(agent: Any, prompt: str) -> None:
-            if WAVE2_MARK in prompt:
-                wave2_release.wait(timeout=60)
-            elif CHILD_MARK in prompt:
-                wave1_release.wait(timeout=60)
-            elif PARENT_PROMPT in prompt:
-                _fan_out(agent, [f"{CHILD_MARK} first wave"])
-                _fan_out(agent, [f"{CHILD_MARK} {WAVE2_MARK} second wave"])
-
-        self._install_plan(plan)
+        self.plan = {
+            WAVE2_MARK: wave2_release,
+            CHILD_MARK: wave1_release,
+            PARENT_PROMPT: [
+                [f"{CHILD_MARK} first wave"],
+                [f"{CHILD_MARK} {WAVE2_MARK} second wave"],
+            ],
+        }
 
     # -- helpers -----------------------------------------------------------
 
     def _submit(self, client: Client, prompt: str) -> None:
-        client.send({
-            "type": "submit",
-            "prompt": prompt,
-            "model": "",
-            "attachments": [],
-            "workDir": self.repo,
-            "tabId": client.tab_id,
-        })
+        client.send(
+            {
+                # A ``run``: a page's ``submit`` carries no model endpoint.
+                "type": "run",
+                "prompt": prompt,
+                "model": STANDIN_MODEL,
+                "modelConfig": self.model.model_config,
+                "classifyTasks": False,
+                "isParallel": True,
+                "useWebTools": False,
+                "attachments": [],
+                "workDir": self.repo,
+                "tabId": client.tab_id,
+            }
+        )
 
     def _parent_task_id(self) -> str | None:
         parents = [
-            r for r in _persistence._load_history()
-            if PARENT_PROMPT in str(r.get("task", ""))
+            r for r in _persistence._load_history() if PARENT_PROMPT in str(r.get("task", ""))
         ]
         return str(parents[0]["id"]) if parents else None
 
@@ -195,49 +193,30 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
             parent_task_id,
         )
 
-    def _running_announced(self, client: Client) -> set[str]:
-        """Sub-agent tabs *client* was told to open, minus the ones told over."""
-        opened: set[str] = set()
-        for e in list(client.events):
-            if e.get("type") == "openSubagentTab":
-                opened.add(str(e["tab_id"]))
-            elif e.get("type") == "subagentDone":
-                opened.discard(str(e.get("tab_id")))
-        return opened
+    def _close(self, page: Client, tab_id: str, clients: tuple[Client, ...]) -> None:
+        """Close *tab_id* from *page*; wait until every one of *clients* has the close.
 
-    def _watch_child(self, client: Client, task_id: str, parent_tab: str) -> str:
-        """Subscribe *client* to a spawned child's stream, as a page does on ``new_tab``.
-
-        Returns the shared sub-agent tab id ``{parent_tab}__sub_{task_id}``.
+        The ``closeTab`` carries a fresh ``ack`` token, which rides the
+        registry snapshot that omits the tab: an older snapshot without
+        it (one from before the tab was published) is not taken for
+        the close.
         """
-        sub_tab = f"{parent_tab}__sub_{task_id}"
-        client.send({"type": "resumeSession", "taskId": task_id, "tabId": sub_tab})
-        return sub_tab
+        ack = f"close-{uuid.uuid4().hex}"
+        page.send({"type": "closeTab", "tabId": tab_id, "ack": ack})
+        for client in clients:
+            self.wait_for(
+                partial(self._close_answered, client, ack, tab_id),
+                what=f"{client.name}: the registry without the closed tab {tab_id}",
+            )
 
     @staticmethod
-    def _registry_dropped(client: Client, tab_id: str) -> bool:
-        """Whether a ``tabs_state`` snapshot without *tab_id* reached *client*."""
+    def _close_answered(client: Client, ack: str, tab_id: str) -> bool:
+        """Whether *client* got the snapshot answering close *ack*, and it omits *tab_id*."""
         return any(
-            not any(t.get("tabId") == tab_id for t in e.get("tabs", []))
+            ack in e.get("acks", ())
+            and not any(t.get("tabId") == tab_id for t in e.get("tabs", []))
             for e in client.of_type("tabs_state")
         )
-
-    def _open_deferred_tab(self, client: Client, tab_id: str) -> None:
-        """Open the registry tab *tab_id* on *client* as its user would.
-
-        A connecting client is offered the other tabs' transcripts
-        (``replay_deferred``) and asks for one with a connection-scoped
-        ``resumeSession`` when the user opens the tab (main.js
-        ``requestDeferredReplay``).
-        """
-        offer = self.wait_event(client, "replay_deferred", tabId=tab_id)
-        client.send({
-            "type": "resumeSession",
-            "id": offer["chatId"],
-            "tabId": tab_id,
-            "scoped": True,
-        })
-        self.wait_event(client, "task_events", tabId=tab_id)
 
     def _daemon_view(self, tab_id: str) -> tuple[list[str], str | None]:
         """The tasks *tab_id* is a fan-out viewer of and the task it is pinned to, per the daemon.
@@ -268,7 +247,7 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
         sub_tab = f"{parent_tab}__sub_{task_id}"
         for client in clients:
             self.wait_event(client, "new_tab", task_id=task_id)
-            self._watch_child(client, task_id, parent_tab)
+            self.watch_child(client, task_id, parent_tab)
             self.wait_event(client, "openSubagentTab", tab_id=sub_tab)
         return sub_tab
 
@@ -294,6 +273,23 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
         )
 
     @staticmethod
+    def _live_worker(task_id: str) -> threading.Thread | None:
+        """The live worker thread of the daemon run of persisted task *task_id*.
+
+        The worker releases its registry slot before its last broadcasts
+        (the run's ``subagentDone``), so a caller joins the thread itself.
+        """
+        with agent_state.STATE_LOCK:
+            return next(
+                (
+                    s.task_thread
+                    for s in agent_state.agent_states.values()
+                    if getattr(s.agent, "last_task_id", None) == task_id and s.thread_alive()
+                ),
+                None,
+            )
+
+    @staticmethod
     def _run_ended(client: Client, tab_id: str) -> bool:
         """Whether *client* saw the run in *tab_id* start and then end."""
         running = [e.get("running") for e in client.of_type("status", tabId=tab_id)]
@@ -306,11 +302,7 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
         self._install_fanout_stub(leaf_release)
 
         # Two clients connected before the run.
-        a = self.open_client("a")
-        a.ready()
-        b = self.open_client("b")
-        b.ready()
-        self.wait_event(b, "tabs_state")
+        a, b = self._two_pages()
         self._submit(a, PARENT_PROMPT)
 
         try:
@@ -322,21 +314,19 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
                 children = self._child_rows(parent_task_id)
                 if len(children) != 2:
                     return None
-                nesting = [
-                    c for c in children if NEST_MARK in str(c.get("task", ""))
-                ]
-                grand = (
-                    self._child_rows(str(nesting[0]["task_id"]))
-                    if nesting else []
-                )
+                nesting = [c for c in children if NEST_MARK in str(c.get("task", ""))]
+                grand = self._child_rows(str(nesting[0]["task_id"])) if nesting else []
                 if len(grand) != 1:
                     return None
                 return {
                     "parent": parent_task_id,
-                    "plain": str(next(
-                        c["task_id"] for c in children
-                        if NEST_MARK not in str(c.get("task", ""))
-                    )),
+                    "plain": str(
+                        next(
+                            c["task_id"]
+                            for c in children
+                            if NEST_MARK not in str(c.get("task", ""))
+                        )
+                    ),
                     "nesting": str(nesting[0]["task_id"]),
                     "grand": str(grand[0]["task_id"]),
                 }
@@ -357,16 +347,15 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
                 ):
                     ev = self.wait_event(client, "new_tab", task_id=task_id)
                     self.assertEqual(ev["parent_tab_id"], parent, (client.name, ev))
-                    self._watch_child(client, task_id, parent)
+                    self.watch_child(client, task_id, parent)
 
             # 2. A client connecting MID-RUN gets the same running
             #    sub-agents from its ready replay.
             c = self.open_client("c")
             c.ready()
             self.wait_for(
-                lambda: self._running_announced(c) == set(tabs),
-                what=f"c: running sub-agent tabs on replay, got "
-                f"{self._running_announced(c)}",
+                lambda: self.running_subagent_tabs(c) == set(tabs),
+                what=f"c: running sub-agent tabs on replay, got {self.running_subagent_tabs(c)}",
             )
             # c's own replay is over once it has offered c each child's
             # transcript (the announcements counted above reach every
@@ -379,10 +368,13 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
             for client in (a, b, c):
                 for ev in list(client.events):
                     if ev.get("task_id") == ids["grand"] and ev.get("type") in (
-                        "new_tab", "openSubagentTab",
+                        "new_tab",
+                        "openSubagentTab",
                     ):
                         self.assertEqual(
-                            ev["parent_tab_id"], nesting_tab, (client.name, ev),
+                            ev["parent_tab_id"],
+                            nesting_tab,
+                            (client.name, ev),
                         )
 
             # 2b. While they run the daemon holds each tab's view (the
@@ -416,15 +408,20 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
         #    too) and to open none.
         late = self.open_client("late")
         late.ready()
-        self._open_deferred_tab(late, a.tab_id)
+        self.open_deferred_tab(late, a.tab_id)
         for tab, task_id in tabs.items():
             self.wait_event(late, "subagentDone", tab_id=tab, task_id=task_id)
         # A page still holding a finished child's tab asks for it by
         # name: the answer closes it and nothing is attached to the tab.
-        late.send({
-            "type": "resumeSession", "taskId": ids["plain"], "tabId": plain_tab,
-            "scoped": True, "replayId": "by-name",
-        })
+        late.send(
+            {
+                "type": "resumeSession",
+                "taskId": ids["plain"],
+                "tabId": plain_tab,
+                "scoped": True,
+                "replayId": "by-name",
+            }
+        )
         self.wait_event(late, "replayDone", replayId="by-name")
         (answer,) = late.of_type("subagentDone", replayId="by-name")
         self.assertEqual((answer["tab_id"], answer["task_id"]), (plain_tab, ids["plain"]))
@@ -441,15 +438,11 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
         wave1_release = threading.Event()
         wave2_release = threading.Event()
         self._install_two_wave_stub(wave1_release, wave2_release)
-
-        a = self.open_client("a")
-        a.ready()
-        b = self.open_client("b")
-        b.ready()
-        self.wait_event(b, "tabs_state")
-        self._submit(a, PARENT_PROMPT)
+        a, b = self._two_pages()
 
         try:
+            self._submit(a, PARENT_PROMPT)
+
             def _wave1() -> dict[str, str] | None:
                 parent_task_id = self._parent_task_id()
                 if parent_task_id is None:
@@ -462,32 +455,28 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
             ids = self.wait_for(_wave1, what="first-wave child row")
             for client in (a, b):
                 self.wait_event(client, "new_tab", task_id=ids["child"])
-                self._watch_child(client, ids["child"], a.tab_id)
+                self.watch_child(client, ids["child"], a.tab_id)
 
             # The user closes the RUNNING chat's tab: the registry drops
             # it for every client (each page then closes the child's tab
             # along with its parent).
-            a.send({"type": "closeTab", "tabId": a.tab_id})
-            for client in (a, b):
-                self.wait_for(
-                    partial(self._registry_dropped, client, a.tab_id),
-                    what=f"{client.name}: registry without the closed chat",
-                )
+            self._close(a, a.tab_id, (a, b))
 
             # The chat is reopened from history under a NEW tab id (what
             # a History-panel click does): the running child is announced
             # under the new tab on every client.
             parent_row = next(
-                r for r in _persistence._load_history()
-                if str(r["id"]) == ids["parent"]
+                r for r in _persistence._load_history() if str(r["id"]) == ids["parent"]
             )
             new_tab = f"reopened-{uuid.uuid4().hex[:8]}"
-            b.send({
-                "type": "resumeSession",
-                "id": parent_row["chat_id"],
-                "taskId": ids["parent"],
-                "tabId": new_tab,
-            })
+            b.send(
+                {
+                    "type": "resumeSession",
+                    "id": parent_row["chat_id"],
+                    "taskId": ids["parent"],
+                    "tabId": new_tab,
+                }
+            )
             new_child_tab = f"{new_tab}__sub_{ids['child']}"
             for client in (a, b):
                 ev = self.wait_event(client, "openSubagentTab", tab_id=new_child_tab)
@@ -497,11 +486,9 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
             c = self.open_client("c")
             c.ready()
             self.wait_event(c, "replay_deferred", tabId=new_child_tab)
-            self.assertEqual(self._running_announced(c), {new_child_tab})
-        finally:
+            self.assertEqual(self.running_subagent_tabs(c), {new_child_tab})
             wave1_release.set()
 
-        try:
             # The child's end drops the daemon's view of both ids.
             for tab in (f"{a.tab_id}__sub_{ids['child']}", new_child_tab):
                 self.wait_event(a, "subagentDone", tab_id=tab, task_id=ids["child"])
@@ -511,23 +498,26 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
             # tab too.
             def _wave2() -> str | None:
                 children = self._child_rows(ids["parent"])
-                second = [
-                    c for c in children if WAVE2_MARK in str(c.get("task", ""))
-                ]
+                second = [c for c in children if WAVE2_MARK in str(c.get("task", ""))]
                 return str(second[0]["task_id"]) if second else None
 
             second_id = self.wait_for(_wave2, what="second-wave child row")
             for client in (a, b):
                 ev = self.wait_event(client, "new_tab", task_id=second_id)
                 self.assertEqual(ev["parent_tab_id"], new_tab, (client.name, ev))
-                self._watch_child(client, second_id, new_tab)
-        finally:
+                self.watch_child(client, second_id, new_tab)
             wave2_release.set()
-
-        for client in (a, b):
-            self.wait_event(
-                client, "subagentDone", tab_id=f"{new_tab}__sub_{second_id}",
-            )
+            for client in (a, b):
+                self.wait_event(
+                    client,
+                    "subagentDone",
+                    tab_id=f"{new_tab}__sub_{second_id}",
+                )
+        finally:
+            # Pass or fail, neither wave stays parked past the test.
+            wave1_release.set()
+            wave2_release.set()
+        self.wait_for(partial(self._run_ended, b, new_tab), what="parent task to finish")
 
     def test_a_chat_resumed_into_a_child_tab_survives_the_childs_end(self) -> None:
         wave1_release = threading.Event()
@@ -542,22 +532,24 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
         other = next(
             r for r in _persistence._load_history() if other_prompt in str(r.get("task", ""))
         )
-        b.send({"type": "closeTab", "tabId": b.tab_id})
-        self.wait_for(
-            lambda: not self._registry_lists(a, b.tab_id), what="the other chat's tab closed",
-        )
+        self._close(b, b.tab_id, (a, b))
 
         self._submit(a, PARENT_PROMPT)
         try:
             (child,) = self.wait_for(
-                lambda: self._children(self._parent_task_id(), 1), what="child row",
+                lambda: self._children(self._parent_task_id(), 1),
+                what="child row",
             )
             child_tab = self._watch_spawn((a, b), child, a.tab_id)
             # A client resumes the other chat into the running child's tab.
-            b.send({
-                "type": "resumeSession", "id": other["chat_id"],
-                "taskId": str(other["id"]), "tabId": child_tab,
-            })
+            b.send(
+                {
+                    "type": "resumeSession",
+                    "id": other["chat_id"],
+                    "taskId": str(other["id"]),
+                    "tabId": child_tab,
+                }
+            )
             for client in (a, b):
                 self.wait_event(client, "task_events", tabId=child_tab, chat_id=other["chat_id"])
                 self.wait_for(
@@ -565,14 +557,21 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
                     what=f"{client.name}: the tab in the registry",
                 )
 
-            # The child ends: the parent spawns the next one.
+            # The child ends: the parent spawns the next one.  Once the
+            # child's worker is over, its end has told the pages all it
+            # will; a fence per page then holds every frame of it.
+            worker = self._live_worker(child)
+            assert worker is not None, "the child is not running"
             wave1_release.set()
+            worker.join(timeout=30)
+            self.assertFalse(worker.is_alive(), "the child's worker did not end")
             _, second = self.wait_for(
-                lambda: self._children(self._parent_task_id(), 2), what="second child row",
+                lambda: self._children(self._parent_task_id(), 2),
+                what="second child row",
             )
             for client in (a, b):
                 self.wait_event(client, "new_tab", task_id=second)
-            time.sleep(0.5)
+                self._settled(client)
             for client in (a, b):
                 self.assertEqual(client.of_type("subagentDone", tab_id=child_tab), [], client.name)
                 page = page_after(a.tab_id, list(client.events))
@@ -585,7 +584,8 @@ class SubagentTabsTwoClientsTest(TwoClientHarness):
                 self.assertTrue(self._registry_lists(client, child_tab), client.name)
             self.assertEqual(self._daemon_view(child_tab)[1], str(other["id"]))
             self.assertEqual(
-                self.server._agent_server._tab_chat_views.get(child_tab), other["chat_id"],
+                self.server._agent_server._tab_chat_views.get(child_tab),
+                other["chat_id"],
             )
         finally:
             wave1_release.set()

@@ -9,12 +9,7 @@ No mocks, patches, fakes, or test doubles. All tests use real objects.
 
 from __future__ import annotations
 
-import os
-import threading
-from collections.abc import Generator
 from pathlib import Path
-
-import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 
@@ -33,36 +28,24 @@ class TestResumeChatNoMatch:
 class TestValidTabSwitch:
     """Cover successful tab switch in go_to_url (lines 235-236)."""
 
-    @pytest.fixture()
-    def http_server(self, tmp_path: Path) -> Generator[str]:
-        """Start a minimal HTTP server for testing."""
-        import http.server
-        import socketserver
-
-        html = "<html><body><h1>Tab Switch Test</h1></body></html>"
-        (tmp_path / "index.html").write_text(html)
-
-        handler = http.server.SimpleHTTPRequestHandler
-        srv = socketserver.TCPServer(("127.0.0.1", 0), handler)
-        port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        old_dir = os.getcwd()
-        os.chdir(str(tmp_path))
-        yield f"http://127.0.0.1:{port}/index.html"
-        os.chdir(old_dir)
-        srv.shutdown()
-
-    def test_valid_tab_switch(self, http_server: str, tmp_path: Path) -> None:
-        """Switching to tab 0 should succeed (lines 235-236)."""
+    def test_valid_tab_switch(self, tmp_path: Path) -> None:
+        """``tab:N`` makes tab N the tool's page and renders that page."""
         from kiss.agents.sorcar.web_use_tool import WebUseTool
 
         profile = str(tmp_path / "browser_profile")
         tool = WebUseTool(user_data_dir=profile, headless=True)
         try:
-            tool.go_to_url(http_server)
-            result = tool.go_to_url("tab:0")
-            assert "Error" not in result
-            assert "Tab Switch Test" in result or "Page:" in result
+            first = tool.go_to_url("data:text/html,<title>one</title><h1>Tab One Marker</h1>")
+            assert "Tab One Marker" in first, first
+            page1 = tool._page
+            page2 = tool._context.new_page()
+            page2.goto("data:text/html,<title>two</title><h1>Tab Two Marker</h1>")
+            tabs = tool._context.pages
+            second = tool.go_to_url(f"tab:{tabs.index(page2)}")
+            assert "Tab Two Marker" in second, second
+            assert tool._page is page2
+            back = tool.go_to_url(f"tab:{tabs.index(page1)}")
+            assert "Tab One Marker" in back, back
+            assert tool._page is page1
         finally:
             tool.close()

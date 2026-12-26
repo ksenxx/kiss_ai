@@ -7,48 +7,27 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-import sys
 import time
 import uuid
 
 import pytest
 
-from kiss.tests.persistence_helpers import close_db
+from kiss.agents.sorcar import persistence
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 @contextlib.contextmanager
-def _fresh_persistence_module(tmp_path, db_path=None):
-    """Yield a freshly re-imported persistence module bound to *tmp_path*.
+def _fresh_persistence_module(tmp_path):
+    """Yield the persistence module bound to ``tmp_path/history.db``.
 
-    On exit, the freshly-imported module is removed from ``sys.modules``
-    and the ORIGINAL module object (with its original ``_DB_PATH``) is
-    restored, so later tests in the same process that lazily import
-    ``kiss.agents.sorcar.persistence`` see the real module again instead
-    of a leftover copy bound to this test's temp database.
+    The database paths and the owner marker are restored on exit, so
+    later tests see the process's own database again.
     """
-    saved = {
-        name: mod
-        for name, mod in sys.modules.items()
-        if name.startswith("kiss.agents.sorcar.persistence")
-    }
-    for name in saved:
-        del sys.modules[name]
-    from kiss.agents.sorcar import persistence as P
-    P._KISS_DIR = tmp_path
-    P._DB_PATH = db_path if db_path is not None else tmp_path / "history.db"
-    close_db(P)
+    saved = redirect_db(tmp_path)
     try:
-        yield P
+        yield persistence
     finally:
-        close_db(P)
-        for name in list(sys.modules):
-            if name.startswith("kiss.agents.sorcar.persistence"):
-                del sys.modules[name]
-        sys.modules.update(saved)
-        original = saved.get("kiss.agents.sorcar.persistence")
-        if original is not None:
-            import kiss.agents.sorcar as _sorcar_pkg
-            setattr(_sorcar_pkg, "persistence", original)  # noqa: B010
+        restore_db(saved)
 
 
 @pytest.fixture
@@ -278,7 +257,7 @@ def test_migration_from_old_schema(tmp_path, monkeypatch):
     conn.commit()
     conn.close()
     monkeypatch.setenv("KISS_HOME", str(tmp_path))
-    with _fresh_persistence_module(tmp_path, db_path) as P:
+    with _fresh_persistence_module(tmp_path) as P:
         db = P._get_db()
         cols = {
             r[1]: r[2].upper()
@@ -365,7 +344,7 @@ def test_resume_after_migration_uses_new_uuid_ids(tmp_path, monkeypatch):
     conn.commit()
     conn.close()
     monkeypatch.setenv("KISS_HOME", str(tmp_path))
-    with _fresh_persistence_module(tmp_path, db_path) as P:
+    with _fresh_persistence_module(tmp_path) as P:
         entries = P._load_history()
         assert len(entries) == 1
         new_id = entries[0]["id"]

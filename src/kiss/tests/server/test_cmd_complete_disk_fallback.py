@@ -41,6 +41,7 @@ class TestCmdCompleteDiskFallback(unittest.TestCase):
         self._tmp = TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.server = AgentServer()
+        self.addCleanup(self.server._stop_complete_worker)
         self.events: list[dict[str, Any]] = []
         self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
 

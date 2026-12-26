@@ -84,9 +84,11 @@ known when it was made):
 
 from __future__ import annotations
 
+import contextvars
 import math
 import re
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -106,6 +108,10 @@ QUESTION = (
     "task's request and plan, what is done and what clearly remains (reviews, test runs, "
     "fixes, merges and the final report count too), the pace so far, and whatever the task "
     "is waiting on right now. "
+    'Use the "Rounds still planned" count the task reported and the pace of comparable rounds. '
+    "The count includes any round in progress. Allow only for work left since the report, "
+    "count parallel reviews as one cycle and avoid counting the same work twice. "
+    "Zero still allows for other work and wrap-up. Missing or unknown is not zero. "
     'Write "Time left: unknown." instead only when no estimate is possible, as when the '
     "task is waiting for the user."
 )
@@ -135,8 +141,9 @@ You have exactly two tools: `task_context` and `finish`. There is no shell, \
 file access, memory or browser; do not look for them, and never read \
 ~/{{HOME_DIR}}/history.db yourself.
 1. The prompt ends with the TASK CONTEXT of the task it names: all that was \
-known when the question was asked: status, elapsed time, spend, the sub-agent \
-tasks, the tail of the progress log, and the newest transcript entries (TOOL \
+known when the question was asked: status, elapsed time, spend, the latest \
+round count the task reported, the sub-agent tasks, the tail of the progress \
+log, and the newest transcript entries (TOOL \
 CALL, RESULT, OUTPUT, ASSISTANT, THOUGHT, SUMMARY, USER, ASK ANSWER, FINISH, \
 TASK RESULT), oldest first. Its "Now" line is the instant your estimate counts \
 from. Only when the prompt has no TASK CONTEXT, call `task_context(task_id)` \
@@ -188,6 +195,9 @@ NEAR_RUN = 1.5
 
 OTHER_PHASE = 0.3
 """What an estimate made in the other phase of a run counts, next to 1 (:func:`_closing`)."""
+
+OTHER_MACHINE = 0.1
+"""What an estimate made on another machine counts for the most likely value (:func:`_alike`)."""
 
 RANGE_NEAR = 0.65
 """The range is read off estimates this many times as near as the most likely value is.
@@ -251,6 +261,13 @@ CONTEXT_HEADING = "\n\nTASK CONTEXT\n\n"
 _TASK_ID = re.compile(r"\b[0-9a-f]{32}\b")
 
 
+def _estimates_of_caller() -> list[dict[str, Any]]:
+    """Return the estimates of the history among the rows of the user the calling code runs for."""
+    from kiss.server import access
+
+    return eta_observations.predictions(own=access.caller_rows_sql())
+
+
 class EtaSea(WorkerSea):
     """The ``/eta`` SEA."""
 
@@ -262,6 +279,9 @@ class EtaSea(WorkerSea):
 
     reminded = False
     """Whether the run's agent has been told to read the task first (:data:`READ_FIRST`)."""
+
+    history: Future[list[dict[str, Any]]] | None = None
+    """The history's estimates, read while the model answers; ``None`` when no read is out."""
 
     optional_hooks = ("llm_call_hook", "tool_call_hook")
     """Both hooks add to the answer and guard nothing: without the first the agent calls
@@ -332,7 +352,7 @@ class EtaSea(WorkerSea):
 
     def tools(self, tools: list[Any]) -> list[Any]:
         """Return the only tool, :meth:`task_context`, and forget the task of an earlier run."""
-        self.task_id, self.reminded = "", False
+        self.task_id, self.reminded, self.history = "", False, None
         return tools + [self.task_context]
 
     def tool_call_hook(self, name: str, args: dict[str, Any]) -> Verdict:
@@ -367,10 +387,10 @@ class EtaSea(WorkerSea):
         """Return everything that was known about a Sorcar task when the question was asked.
 
         Sections: header (prompt, running/finished status, model, work
-        dir, start time, elapsed time, spend, last event time, and "Now",
-        the instant the question is asked at in UTC and local time), the
-        sub-agent tasks it had dispatched (id, status, steps, cost, task
-        text), the newest part of the progress log the task keeps, and
+        dir, start time, elapsed time, spend, last event time, planned
+        rounds if reported, and "Now", the instant of the question in
+        UTC and local time), dispatched sub-agent tasks (id, status,
+        steps, cost, task text), the tail of the task's progress log, and
         its transcript entries oldest first — numbered TOOL CALL, RESULT,
         OUTPUT, ASSISTANT, THOUGHT, SUMMARY, USER, ASK ANSWER, FINISH
         and TASK RESULT lines.  The whole text is capped at 60k
@@ -409,6 +429,12 @@ class EtaSea(WorkerSea):
         first message with no target, are sent as they are; the
         ``task_context`` tool still serves the latter.
 
+        The estimate of the answer is corrected by the history
+        (:meth:`corrected`), a third of a second to read: the read
+        starts here, on a thread of its own in the context of this
+        call (the user the run is for), and goes on while the model
+        answers (:attr:`history`).
+
         Args:
             new_messages: The messages the next model call adds.
 
@@ -424,6 +450,9 @@ class EtaSea(WorkerSea):
             named = eta_observations.TARGET.findall(_text_of(content))
             if named:
                 added = CONTEXT_HEADING + self.task_context(named[-1][0])
+                reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eta-history")
+                self.history = reader.submit(contextvars.copy_context().run, _estimates_of_caller)
+                reader.shutdown(wait=False)  # the read goes on; its thread ends with it
                 return [
                     *new_messages[:index],
                     {**message, "content": _with_text(content, added)},
@@ -438,7 +467,9 @@ class EtaSea(WorkerSea):
         this estimate and every scored estimate of a task that had ended
         by *as_of*, among those of the user this run is for
         (``kiss.server.access.caller_rows_sql``): how long the tasks of
-        somebody else took corrects nothing here.  The agent's own
+        somebody else took corrects nothing here.  The history is the
+        one :meth:`llm_call_hook` began to read when the model was
+        asked, taken once, and read here when there is none.  The agent's own
         estimate is returned for a task the history does not hold and
         when the correction is no estimate
         (:func:`~kiss.agents.sorcar.time_left.is_estimate`), as the
@@ -449,9 +480,8 @@ class EtaSea(WorkerSea):
             as_of: When the estimate was asked for (epoch seconds).
             agent: The estimate the agent stated.
         """
-        from kiss.server import access
-
-        made = eta_observations.predictions(own=access.caller_rows_sql())
+        history, self.history = self.history, None
+        made = history.result() if history else _estimates_of_caller()
         known = eta_observations.query(made, task_id, as_of, agent)
         if known is None:
             return agent
@@ -497,25 +527,37 @@ class EtaSea(WorkerSea):
             off = y - (y_mean + slope * (x - x_mean))
             trust = float(weight.sum()) / (float(weight.sum()) + PRIOR_WEIGHT)
             others = KIND_WEIGHT / weight.sum()
-            alike = weight * (_alike(known, past, x - said, 1.0) + others)
-            middle = _quantile(off, alike, 0.5)
+            order = np.argsort(off)  # one sort for both weightings of the residuals
+            alike = weight * (_alike(known, past, x - said, 1.0, True) + others)
+            (middle,) = _quantiles(off, alike, order, 0.5)
             centre += trust * (float(y_mean + slope * (said - x_mean)) + middle - centre)
-            alike = weight * (_alike(known, past, x - said, RANGE_NEAR) + others)
-            middle = _quantile(off, alike, 0.5)
-            low += trust * (_quantile(off, alike, RANGE_LOW) - middle - low)
-            high += trust * (_quantile(off, alike, RANGE_HIGH) - middle - high)
+            alike = weight * (_alike(known, past, x - said, RANGE_NEAR, False) + others)
+            middle, lowest, highest = _quantiles(off, alike, order, 0.5, RANGE_LOW, RANGE_HIGH)
+            low += trust * (lowest - middle - low)
+            high += trust * (highest - middle - high)
         best = min(math.exp(min(centre, math.log(_YEAR_S))), _YEAR_S)
         return TimeLeft(best * math.exp(low), best, min(best * math.exp(high), _YEAR_S))
 
 
 def _alike(
-    known: dict[str, Any], past: list[dict[str, Any]], apart: np.ndarray, width: float,
+    known: dict[str, Any],
+    past: list[dict[str, Any]],
+    apart: np.ndarray,
+    width: float,
+    same_machine: bool,
 ) -> np.ndarray:
     """Return how much each estimate of *past* is like the estimate *known*, from 0 to 1.
 
     Alike are the estimates of tasks of the same kind, the ones that
     run the same SEA (``""``: plain Sorcar): the agent misjudges a
     quick ``/kssync`` and a day-long plain task in opposite directions.
+    With *same_machine*, an estimate made on another machine counts
+    :data:`OTHER_MACHINE` of one made on the same: a machine's tasks
+    miss together (its speed, and the work its user sends to it).
+    The most likely value is read that way; the spread of the range
+    is taken from every machine's alike, as one machine's are too few
+    to tell its ends.  An observation of an older build, without a
+    ``machine``, counts as one of this history's own machine (``""``).
     Among them, the nearer the agent's most likely value the more
     alike (*apart* is how far each one's lies from this one's, in ln
     units; :data:`NEAR`), and the nearer the time the task had run
@@ -525,11 +567,20 @@ def _alike(
     other phase of a run (:func:`_closing`) counts :data:`OTHER_PHASE`
     of one made in the same.
     """
-    kind = np.array([one["sea"] == known["sea"] for one in past])
+    kind = np.array([
+        (one["sea"] == known["sea"])
+        * (
+            1.0
+            if not same_machine or one.get("machine", "") == known.get("machine", "")
+            else OTHER_MACHINE
+        )
+        for one in past
+    ])
     later = np.array([_run(one) for one in past]) - _run(known)
     phase = np.array([_closing(one) for one in past]) == _closing(known)
     near = np.exp(-0.5 * ((apart / NEAR) ** 2 + (later / NEAR_RUN) ** 2) / width**2)
-    return kind * np.where(phase, 1.0, OTHER_PHASE) * near
+    weights: np.ndarray = kind * np.where(phase, 1.0, OTHER_PHASE) * near
+    return weights
 
 
 def _run(one: dict[str, Any]) -> float:
@@ -552,11 +603,16 @@ def _closing(one: dict[str, Any]) -> bool:
     return bool(one["children"] > 0 and one["children_running"] == 0)
 
 
-def _quantile(values: np.ndarray, weights: np.ndarray, share: float) -> float:
-    """Return the value under which the *share* of the *weights* of *values* lies."""
-    order = np.argsort(values)
+def _quantiles(
+    values: np.ndarray, weights: np.ndarray, order: np.ndarray, *shares: float
+) -> list[float]:
+    """Return, for each of *shares*, the value under which that share of the *weights* lies.
+
+    *order* is ``np.argsort(values)``, sorted once by the caller for every weighting.
+    """
     reached = np.cumsum(weights[order])
-    return float(values[order][np.searchsorted(reached, share * reached[-1])])
+    at = np.searchsorted(reached, np.array(shares) * reached[-1])
+    return [float(value) for value in values[order][at]]
 
 
 def _text_blocks(content: Any) -> list[dict[str, Any]]:

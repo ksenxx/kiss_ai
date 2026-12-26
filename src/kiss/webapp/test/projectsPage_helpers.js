@@ -20,6 +20,7 @@ const {
   byId,
   typeInto,
   stubDesktop,
+  plain,
 } = require('./simplify2_harness');
 const {all} = require('./ui_antipattern_harness');
 
@@ -189,11 +190,6 @@ function volumeSlider(panel) {
 function setVolume(win, panel, percent) {
   volumeSlider(panel).value = String(percent);
   firePick(win, volumeSlider(panel));
-}
-
-/** Plain copy of a value made in the page's realm. */
-function plain(value) {
-  return JSON.parse(JSON.stringify(value));
 }
 
 // The rows of a "Default working directory" list that open the folder

@@ -39,30 +39,24 @@ from kiss.tests.server.conftest import no_verify_ssl, redirect_persistence, rest
 class TestPrivateDaemonLockout(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-private-lockout-"))
-        self._saved = redirect_persistence(self.tmp)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmp))
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
             local_endpoint_file=self.tmp / "sorcar-local.json",
             work_dir=str(self.tmp),
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_private_async()
 
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        restore_persistence(self._saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
     async def _first_reply(self, frame: dict[str, object], origin: str | None) -> str:
-        """Connect from loopback, send *frame*, return the reply ``type`` (or ``closed``)."""
+        """Connect from loopback, send *frame*, return the reply ``type``."""
         url = f"wss://127.0.0.1:{self.server.port}/ws"
         async with connect(url, ssl=no_verify_ssl(), origin=origin) as ws:  # type: ignore[arg-type]
             await ws.send(json.dumps(frame))
-            try:
-                resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-                return str(resp.get("type"))
-            except Exception:
-                return "closed"
+            resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            return str(resp.get("type"))
 
     async def test_locked_private_daemon_still_refuses_the_loopback_browser(self) -> None:
         origin = f"http://127.0.0.1:{self.server.port}"

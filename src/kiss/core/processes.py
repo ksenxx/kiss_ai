@@ -34,9 +34,9 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from functools import cache, partial
+from functools import cache
 from types import FrameType
-from typing import IO, Any
+from typing import IO, Any, Literal, overload
 
 from kiss.core import user_context
 from kiss.core.locked import locked_call
@@ -919,9 +919,12 @@ def kill_env_marked(mark: str) -> None:
     started).  A process keeps the entry through ``fork``, ``setsid`` and
     ``nohup``, so the ones that left their process group are found too;
     one started with a scrubbed environment (``env -i``) is not.  The
-    sweep is repeated until it finds nothing, so a process forked while
-    a sweep ran does not survive, and given up after
-    :data:`_SWEEP_SECONDS`.  A sweep that signalled a process for the
+    sweep is repeated until two in a row find nothing, so a process
+    forked while a sweep ran does not survive, and given up after
+    :data:`_SWEEP_SECONDS`.  One empty sweep is not enough: a marked
+    process that forks after the sweep listed the processes and exits
+    before its environment is read (a zombie's is empty) leaves a child
+    that sweep never saw.  A sweep that signalled a process for the
     first time is not charged to those seconds: however long it took,
     another follows it.  On Linux a process is held by a pidfd from
     before its environment is read and signalled through it: the signal
@@ -938,21 +941,26 @@ def kill_env_marked(mark: str) -> None:
         return
     killed: set[int] = set()
     deadline = time.monotonic() + _SWEEP_SECONDS
+    empty_sweeps = 0
     while True:
         began = time.monotonic()
         pids = _env_marked_pids(mark)
         if not pids:
-            break
-        if not killed.issuperset(pids):
-            # The seconds are for the wait on processes that outlive their SIGKILL.
-            # Charged for its own work, the first sweep of a loaded Mac (``ps`` twice
-            # for each of 264 processes) used them up and was not repeated: what was
-            # forked during it lived on.
-            killed.update(pids)
-            deadline += time.monotonic() - began
-        if time.monotonic() >= deadline:  # pragma: no cover — processes that outlive SIGKILL
-            logger.warning("Processes carrying %s are still listed: %s", mark, pids)
-            break
+            empty_sweeps += 1
+            if empty_sweeps == 2:
+                break
+        else:
+            empty_sweeps = 0
+            if not killed.issuperset(pids):
+                # The seconds are for the wait on processes that outlive their SIGKILL.
+                # Charged for its own work, the first sweep of a loaded Mac (``ps`` twice
+                # for each of 264 processes) used them up and was not repeated: what was
+                # forked during it lived on.
+                killed.update(pids)
+                deadline += time.monotonic() - began
+            if time.monotonic() >= deadline:  # pragma: no cover — processes outliving SIGKILL
+                logger.warning("Processes carrying %s are still listed: %s", mark, pids)
+                break
         time.sleep(0.05)
     if killed:
         logger.info("Killed %d processes carrying %s", len(killed), mark)
@@ -1089,6 +1097,7 @@ def _ps_commands(options: list[str]) -> dict[int, str]:
 _REAP_GRACE_SECONDS = 2.0
 
 
+@overload
 def run_process_group(
     args: list[str],
     timeout: float,
@@ -1096,24 +1105,60 @@ def run_process_group(
     between_slices: Callable[[], None] | None = None,
     cwd: str | None = None,
     graceful: bool = False,
-) -> subprocess.CompletedProcess[str]:
+    text: Literal[True] = True,
+    *,
+    stdin: int | None = subprocess.DEVNULL,
+) -> subprocess.CompletedProcess[str]: ...
+
+
+@overload
+def run_process_group(
+    args: list[str],
+    timeout: float,
+    env: dict[str, str] | None = None,
+    between_slices: Callable[[], None] | None = None,
+    cwd: str | None = None,
+    graceful: bool = False,
+    *,
+    text: Literal[False],
+    stdin: int | None = subprocess.DEVNULL,
+) -> subprocess.CompletedProcess[bytes]: ...
+
+
+def run_process_group(
+    args: list[str],
+    timeout: float,
+    env: dict[str, str] | None = None,
+    between_slices: Callable[[], None] | None = None,
+    cwd: str | None = None,
+    graceful: bool = False,
+    text: bool = True,
+    *,
+    stdin: int | None = subprocess.DEVNULL,
+) -> subprocess.CompletedProcess[Any]:
     """Run *args* to completion in its own process group, bounded by *timeout*.
 
     Like ``subprocess.run(args, capture_output=True, text=True,
-    timeout=timeout)`` with stdin closed, but a child that outlives
-    *timeout* is killed with its whole group (:func:`kill_process_tree`)
-    rather than alone, and so is a child whose wait any other exception
-    cuts short (a Stop landing as ``KeyboardInterrupt`` or an injected
-    exception), which ``subprocess.run`` would leave running.  The wait
-    is taken in slices of :data:`_STOP_POLL_SECONDS`, between which an
-    injected Stop is raised (never inside a blocking wait) and
-    *between_slices* is called: what it raises ends the run the same
-    way, for a caller whose Stop is an event it has to look at.  The reap
-    after the kill waits for the child itself, at most
-    :data:`_REAP_GRACE_SECONDS`, never for its pipes: a grandchild that
-    outlived the kill in its own session (or on Windows without
-    ``taskkill``) is left behind instead of parking the caller until it
-    exits.
+    timeout=timeout)`` with stdin closed (unless *stdin* says
+    otherwise), but a child that outlives *timeout* is killed with its
+    whole group (:func:`kill_process_tree`) rather than alone, and so is
+    a child whose wait any other exception cuts short (a Stop landing as
+    ``KeyboardInterrupt`` or an injected exception), which
+    ``subprocess.run`` would leave running.  The wait is taken in slices
+    of :data:`_STOP_POLL_SECONDS`, between which an injected Stop is
+    raised (never inside a blocking wait) and *between_slices* is
+    called: what it raises ends the run the same way, for a caller whose
+    Stop is an event it has to look at.  The pipes are read and the exit
+    watched without reaping the child (:func:`_read_until_exit`), so its
+    group id stays its own for the handler's kill: ``Popen.communicate``
+    reaped an exited leader as a ``KeyboardInterrupt`` passed through
+    it, and a Stop raised as its ``waitpid`` returned left
+    ``returncode`` unset on a pid the kernel was free to hand on.  The
+    child is reaped once no group signal can follow.  The reap after the
+    kill waits for the child itself, at most :data:`_REAP_GRACE_SECONDS`,
+    never for its pipes: a grandchild that outlived the kill in its own
+    session (or on Windows without ``taskkill``) is left behind instead
+    of parking the caller until it exits.
 
     Args:
         args: The command line.
@@ -1127,9 +1172,15 @@ def run_process_group(
             :data:`_REAP_GRACE_SECONDS`), not with ``SIGKILL`` at once:
             for a child that cleans up after itself, as git removes the
             ``.lock`` files it holds.
+        text: Decode the output as UTF-8 text, a byte that is not UTF-8
+            replaced and line ends translated (the default); ``False``
+            returns the bytes the child wrote, for output that must be
+            read exactly (the file names ``git -z`` prints).
+        stdin: The child's stdin: closed (the default), or ``None`` to
+            inherit the caller's, for a command that may ask there.
 
     Returns:
-        The completed process with its decoded output.
+        The completed process with its output, decoded unless *text* is false.
 
     Raises:
         OSError: When the command could not be started.
@@ -1141,80 +1192,113 @@ def run_process_group(
     # The Popen is held from before the spawn, which runs inside the
     # ``try``: a Stop raised as the spawning call returns reaches the
     # handler with the child in hand (see :func:`start_process_group`).
-    proc: subprocess.Popen[Any] = object.__new__(subprocess.Popen)
-    # Pipe -> who closes it, whichever claims it first: the thread that
-    # reads it for ``communicate`` (Windows) or the handler below.
-    owners: dict[Any, str] = {}
+    proc: subprocess.Popen[bytes] = object.__new__(subprocess.Popen)
     try:
         start_process_group(
             proc,
             args,
-            stdin=subprocess.DEVNULL,
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=env,
             cwd=cwd,
         )
-        if IS_WINDOWS:  # pragma: no cover — Windows-only branch
-            proc._readerthread = partial(_read_claimed_pipe, owners)  # type: ignore[attr-defined]
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                stdout, stderr = proc.communicate(
-                    timeout=min(deadline - time.monotonic(), _STOP_POLL_SECONDS)
-                )
-                break
-            except subprocess.TimeoutExpired as exc:
-                if time.monotonic() >= deadline:
-                    exc.timeout = timeout  # the caller's, not the last slice's
-                    raise
-                if between_slices is not None:
-                    between_slices()
+        stdout, stderr = _read_until_exit(proc, timeout, between_slices)
     except BaseException:
         if getattr(proc, "pid", None) is None:
             raise  # never spawned; ``Popen.__init__`` closed what it had opened
-        # ``communicate`` may have reaped the child before the exception
-        # landed: its group id could be a stranger's by then (see
-        # :func:`kill_process_group`), so only a live child is killed.
-        if proc.returncode is None and graceful:
+        # The leader is unreaped here unless :func:`start_process_group`
+        # killed and reaped it (a Stop raised as the spawn returned): only
+        # a group whose id is still the child's is signalled (see
+        # :func:`pid_handed_on`).
+        if not pid_handed_on(proc) and graceful:
             terminate_process_group(proc, _REAP_GRACE_SECONDS)
-        elif proc.returncode is None:
+        elif not pid_handed_on(proc):
             kill_process_tree(proc)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=_REAP_GRACE_SECONDS)
         # The pipes go with the child: left open, they lived as long as
         # the Popen, which the raised error's traceback keeps alive for
-        # as long as the caller keeps the error.  On Windows
-        # ``communicate`` reads each pipe on a thread of its own, which
-        # closes it at EOF; closing under its read would park this
-        # thread instead.  Only a pipe no reader has claimed is closed
-        # here: a reader never made or never started, and one starting
-        # only now, which finds the claim taken and leaves the pipe.
+        # as long as the caller keeps the error.
         for pipe in (proc.stdout, proc.stderr):
-            if pipe is not None and owners.setdefault(pipe, "handler") == "handler":
+            if pipe is not None:
                 pipe.close()
         raise
-    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+    try:
+        returncode = proc.wait()
+    except BaseException:
+        proc.poll()  # it has exited: a Stop landing in the wait must not leave a zombie
+        raise
+    if text:
+        return subprocess.CompletedProcess(
+            args, returncode, _decoded_text(stdout), _decoded_text(stderr)
+        )
+    return subprocess.CompletedProcess(args, returncode, stdout, stderr)
 
 
-def _read_claimed_pipe(  # pragma: no cover — Windows-only
-    owners: dict[Any, str], pipe: IO[str], buffer: list[str]
-) -> None:
-    """Read *pipe* to EOF into *buffer* and close it, unless its claim in *owners* is taken.
+def _decoded_text(data: bytes) -> str:
+    """*data* as ``Popen`` text mode reads it: UTF-8, bad bytes replaced, line ends ``\\n``."""
+    return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
-    The body of a Windows ``communicate`` reader thread, in place of
-    ``Popen._readerthread``, which reads unasked.  ``dict.setdefault``
-    is atomic, so of the thread and the handler of
-    :func:`run_process_group` exactly one gets each pipe, in any order.
+
+def _read_until_exit(
+    proc: subprocess.Popen[bytes], timeout: float, between_slices: Callable[[], None] | None,
+) -> tuple[bytes, bytes]:
+    """Read *proc*'s stdout and stderr to EOF and wait for its exit, never reaping it.
+
+    Each wait is at most :data:`_STOP_POLL_SECONDS`, so an injected Stop
+    is raised within that long; *between_slices* is called once per
+    :data:`_STOP_POLL_SECONDS` while the child runs or a pipe is open,
+    never once it is done or past the timeout.  A pipe is closed at its
+    EOF.  The exit is watched with :func:`exited_unreaped`: the leader
+    stays a zombie, so its group id cannot pass to a stranger before the
+    caller's last group signal.
+
+    Args:
+        proc: A child started with :func:`start_process_group`, both
+            pipes binary.
+        timeout: Seconds from now the child may run.
+        between_slices: Called once per slice while the child is pending,
+            or ``None``.
+
+    Returns:
+        Everything the child wrote to stdout and to stderr.
+
+    Raises:
+        subprocess.TimeoutExpired: When the child had not exited within
+            *timeout*; it is left to the caller to kill.
     """
-    if owners.setdefault(pipe, "reader") == "reader":
-        try:
-            buffer.append(pipe.read())
-        finally:
-            pipe.close()
+    assert proc.stdout is not None and proc.stderr is not None
+    chunks: dict[IO[bytes], list[bytes]] = {proc.stdout: [], proc.stderr: []}
+    pipes = list(chunks)
+    deadline = time.monotonic() + timeout
+    slice_end = time.monotonic() + _STOP_POLL_SECONDS
+    while True:
+        now = time.monotonic()
+        if now >= deadline:  # before the exit check: an exit seen late is not in time
+            raise subprocess.TimeoutExpired(
+                proc.args, timeout, b"".join(chunks[proc.stdout]), b"".join(chunks[proc.stderr])
+            )
+        if not pipes and exited_unreaped(proc):
+            break
+        if now >= slice_end:
+            if between_slices is not None:
+                between_slices()
+            slice_end = time.monotonic() + _STOP_POLL_SECONDS
+            continue  # the callback may have used up the time: check it again
+        wait = min(deadline, slice_end) - now
+        if not pipes:
+            # Halving near the deadline keeps the last exit check just before it.
+            time.sleep(min((deadline - now) / 2, slice_end - now, 0.01))
+            continue
+        for pipe in _readable_pipes(pipes, wait):
+            chunk = os.read(pipe.fileno(), 65536)
+            if chunk:
+                chunks[pipe].append(chunk)
+            else:
+                pipes.remove(pipe)
+                pipe.close()
+    return b"".join(chunks[proc.stdout]), b"".join(chunks[proc.stderr])
 
 
 #: How long :func:`run_capped` keeps reading a command's pipes after the
@@ -1486,39 +1570,53 @@ def _drain_stderr(
         stream.close()
 
 
-def _windows_pipe_readable(stream: IO[bytes], seconds: float) -> bool:  # pragma: no cover — Windows
-    """:func:`_pipe_readable` for Windows, where no readiness API works on a pipe.
+def _windows_pipe_ready(handle: int) -> bool:  # pragma: no cover — Windows
+    """Whether the pipe behind *handle* has bytes waiting, or is at EOF or dead."""
+    import _winapi
+
+    try:
+        return bool(_winapi.PeekNamedPipe(handle)[0])  # type: ignore[attr-defined]
+    except OSError:
+        return True  # EOF or a dead handle: the read reports which (b"" or the error)
+
+
+def _windows_readable_pipes(  # pragma: no cover — Windows
+    streams: list[IO[bytes]], seconds: float,
+) -> list[IO[bytes]]:
+    """:func:`_readable_pipes` for Windows, where no readiness API works on a pipe.
 
     ``PeekNamedPipe`` is polled instead, 1 ms apart at first and twice
     as long after every miss: it reports the bytes waiting, and fails
     (a broken pipe) once the pipe is empty and every writer is gone.
     """
-    import _winapi
     import msvcrt
 
-    handle = msvcrt.get_osfhandle(stream.fileno())  # type: ignore[attr-defined]
+    handles = [msvcrt.get_osfhandle(s.fileno()) for s in streams]  # type: ignore[attr-defined]
     deadline = time.monotonic() + seconds
     pause = 0.001
     while True:
-        try:
-            if _winapi.PeekNamedPipe(handle)[0]:  # type: ignore[attr-defined]
-                return True
-        except OSError:
-            return True  # EOF or a dead handle: the read reports which (b"" or the error)
+        pairs = zip(streams, handles, strict=True)
+        ready = [s for s, handle in pairs if _windows_pipe_ready(handle)]
         left = deadline - time.monotonic()
-        if left <= 0:
-            return False
+        if ready or left <= 0:
+            return ready
         time.sleep(min(pause, left))
         pause *= 2
 
 
+def _readable_pipes(streams: list[IO[bytes]], seconds: float) -> list[IO[bytes]]:
+    """Those of *streams* (at least one) with bytes to read or at EOF, waiting at most *seconds*."""
+    if IS_WINDOWS:  # pragma: no cover — Windows-only branch
+        return _windows_readable_pipes(streams, seconds)
+    with selectors.DefaultSelector() as ready:
+        for stream in streams:
+            ready.register(stream, selectors.EVENT_READ)
+        return [key.fileobj for key, _ in ready.select(seconds)]  # type: ignore[misc]
+
+
 def _pipe_readable(stream: IO[bytes], seconds: float) -> bool:
     """Whether *stream* has bytes to read or is at EOF, waiting at most *seconds* for either."""
-    if IS_WINDOWS:  # pragma: no cover — Windows-only branch
-        return _windows_pipe_readable(stream, seconds)
-    with selectors.DefaultSelector() as ready:
-        ready.register(stream, selectors.EVENT_READ)
-        return bool(ready.select(seconds))
+    return bool(_readable_pipes([stream], seconds))
 
 
 def _read_some(
@@ -1544,7 +1642,7 @@ def _read_some(
     between bytecodes and never inside the blocking wait, so one wait
     for the whole remaining time would hold it, and the child, back
     that long.  Windows polls the pipe for the same slices
-    (:func:`_windows_pipe_readable`): a plain read there was deaf to
+    (:func:`_windows_readable_pipes`): a plain read there was deaf to
     the Stop, and held open by a descendant outside the Job Object.
 
     Args:
@@ -1932,6 +2030,10 @@ def _windows_children_by_parent() -> dict[int, list[int]]:  # pragma: no cover �
     return children
 
 
+#: Seconds :func:`end_pinned_descendants` goes on taking snapshots that find new descendants.
+_DESCENDANT_SWEEP_SECONDS = 5.0
+
+
 def end_pinned_descendants(handle: int) -> int:  # pragma: no cover — Windows-only
     """Terminate every descendant of the process behind a :func:`pin_process` handle.
 
@@ -1944,8 +2046,12 @@ def end_pinned_descendants(handle: int) -> int:  # pragma: no cover — Windows-
     parent's number and started no earlier than the parent: the pinned
     parent's number belongs to no other process now, and any earlier
     holder of it ended before the parent started.  Every child found is
-    held open the same way while its own children are looked up, then
-    all of them are terminated.
+    terminated at once and held open the same way while its own
+    children are looked up.  The snapshot of the process table is taken
+    again until one finds no new descendant (for at most
+    :data:`_DESCENDANT_SWEEP_SECONDS`): a parent still running (the
+    browser of a driver not killed yet) starts children after a
+    snapshot, and once that parent is terminated nothing ends them.
 
     Args:
         handle: A :func:`pin_process` handle on the parent, which may
@@ -1959,36 +2065,44 @@ def end_pinned_descendants(handle: int) -> int:  # pragma: no cover — Windows-
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
     ntdll = ctypes.WinDLL("ntdll")  # type: ignore[attr-defined]
     kernel32.OpenProcess.restype = ctypes.c_void_p
-    by_parent = _windows_children_by_parent()
     root = kernel32.GetProcessId(ctypes.c_void_p(handle))
-    pending = [(root, _windows_created(kernel32, handle))]
+    # Number -> creation time of the root and of every descendant held open in *found*.
+    tree = {root: _windows_created(kernel32, handle)}
     found: list[int] = []
-    seen = {root}
+    ended = 0
+    deadline = time.monotonic() + _DESCENDANT_SWEEP_SECONDS
     try:
-        while pending:
-            parent, parent_created = pending.pop()
-            for pid in by_parent.get(parent, []):
-                if pid in seen:
-                    continue
-                seen.add(pid)
-                child = kernel32.OpenProcess(
-                    _PROCESS_TERMINATE | _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION,
-                    False,
-                    pid,
-                )
-                if not child:
-                    continue
-                created = _windows_created(kernel32, child)
-                if (
-                    parent_created
-                    and created >= parent_created
-                    and _windows_parent_pid(ntdll, child) == parent
-                ):
-                    found.append(child)
-                    pending.append((pid, created))
-                else:
-                    kernel32.CloseHandle(ctypes.c_void_p(child))
-        return sum(bool(kernel32.TerminateProcess(ctypes.c_void_p(h), 1)) for h in found)
+        while True:
+            by_parent = _windows_children_by_parent()
+            pending = list(tree.items())
+            grown = False
+            while pending:
+                parent, parent_created = pending.pop()
+                for pid in by_parent.get(parent, []):
+                    if pid in tree:
+                        continue
+                    child = kernel32.OpenProcess(
+                        _PROCESS_TERMINATE | _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION,
+                        False,
+                        pid,
+                    )
+                    if not child:
+                        continue
+                    created = _windows_created(kernel32, child)
+                    if (
+                        parent_created
+                        and created >= parent_created
+                        and _windows_parent_pid(ntdll, child) == parent
+                    ):
+                        found.append(child)
+                        ended += bool(kernel32.TerminateProcess(ctypes.c_void_p(child), 1))
+                        tree[pid] = created
+                        pending.append((pid, created))
+                        grown = True
+                    else:
+                        kernel32.CloseHandle(ctypes.c_void_p(child))
+            if not grown or time.monotonic() >= deadline:
+                return ended
     finally:
         for child in found:
             kernel32.CloseHandle(ctypes.c_void_p(child))

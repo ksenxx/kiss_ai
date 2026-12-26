@@ -24,7 +24,7 @@ import subprocess
 import time
 import unittest
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +91,21 @@ def page_after(tab_id: str, frames: list[dict[str, Any]]) -> dict[str, Any]:
     return shown
 
 
+def _on_loop[T](loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, T], timeout: float) -> T:
+    """Run *coro* on *loop* and return its result; the *timeout* is kept on that loop.
+
+    The coroutine is cancelled there once *timeout* passes, so nothing of
+    it goes on after the caller has failed.  A loop too busy to deliver
+    even that is given 30 more seconds, then told to cancel it.
+    """
+    future = asyncio.run_coroutine_threadsafe(asyncio.wait_for(coro, timeout), loop)
+    try:
+        return future.result(timeout=timeout + 30)
+    except BaseException:
+        future.cancel()
+        raise
+
+
 class Client:
     """One chat-page-like local connection and everything it received."""
 
@@ -100,15 +115,21 @@ class Client:
         self.events: list[dict[str, Any]] = []
         self.tab_id = f"{name}-tab-{uuid.uuid4().hex[:8]}"
         self.closed = False
+        self.reader: Any = None
+        self.writer: Any = None
 
-        async def _open() -> tuple[Any, Any]:
-            return await open_local_connection(
+        async def _open() -> None:
+            # Kept on the loop, not returned: a login done as the caller
+            # gives up is the connection that close() then ends.
+            self.reader, self.writer = await open_local_connection(
                 harness.server, limit=16 * 1024 * 1024,
             )
 
-        self.reader, self.writer = asyncio.run_coroutine_threadsafe(
-            _open(), harness.loop,
-        ).result(timeout=10)
+        try:
+            _on_loop(harness.loop, _open(), 10)
+        except BaseException:
+            self.close()
+            raise
 
         async def _drain() -> None:
             while True:
@@ -129,9 +150,7 @@ class Client:
             self.writer.write((json.dumps(cmd) + "\n").encode("utf-8"))
             await self.writer.drain()
 
-        asyncio.run_coroutine_threadsafe(_send(), self.harness.loop).result(
-            timeout=10,
-        )
+        _on_loop(self.harness.loop, _send(), 10)
 
     def ready(self, restored_tabs: list[dict[str, Any]] | None = None) -> None:
         """Announce this page to the daemon, as ``main.js`` does at boot."""
@@ -182,6 +201,8 @@ class Client:
         self.closed = True
 
         async def _close() -> None:
+            if self.writer is None:  # the login did not get through
+                return
             self.writer.close()
             try:
                 await self.writer.wait_closed()
@@ -189,9 +210,7 @@ class Client:
                 pass
 
         try:
-            asyncio.run_coroutine_threadsafe(
-                _close(), self.harness.loop,
-            ).result(timeout=5)
+            _on_loop(self.harness.loop, _close(), 5)
         except Exception:
             pass
 
@@ -209,19 +228,61 @@ class TwoClientHarness(DaemonLocalHarness):
         super().tearDown()
 
     def open_client(self, name: str) -> Client:
-        """Connect a new page *name* and wait for the daemon to register it."""
-        before = self._local_client_count()
+        """Connect a new page *name* and wait for the daemon to register it.
+
+        A connection the daemon did not have before is the new page's: a
+        count would stay put when a closed page leaves meanwhile.
+        """
+        before = self._local_clients()
         client = Client(self, name)
         self.clients.append(client)
         self.wait_for(
-            lambda: self._local_client_count() > before,
+            lambda: self._local_clients() - before,
             what=f"{name}: local connection registered",
         )
         return client
 
-    def _local_client_count(self) -> int:
+    @staticmethod
+    def watch_child(client: Client, task_id: str, parent_tab: str) -> str:
+        """Subscribe *client* to a spawned child's stream, as a page does on ``new_tab``.
+
+        Returns the shared sub-agent tab id ``{parent_tab}__sub_{task_id}``.
+        """
+        sub_tab = f"{parent_tab}__sub_{task_id}"
+        client.send({"type": "resumeSession", "taskId": task_id, "tabId": sub_tab})
+        return sub_tab
+
+    def open_deferred_tab(self, client: Client, tab_id: str) -> None:
+        """Open the registry tab *tab_id* on *client* as its user would.
+
+        A connecting client is offered the other tabs' transcripts
+        (``replay_deferred``) and asks for one with a connection-scoped
+        ``resumeSession`` when the user opens the tab (main.js
+        ``requestDeferredReplay``).
+        """
+        offer = self.wait_event(client, "replay_deferred", tabId=tab_id)
+        client.send({
+            "type": "resumeSession",
+            "id": offer["chatId"],
+            "tabId": tab_id,
+            "scoped": True,
+        })
+        self.wait_event(client, "task_events", tabId=tab_id)
+
+    @staticmethod
+    def running_subagent_tabs(client: Client) -> set[str]:
+        """Sub-agent tabs *client* was told to open, minus the ones told over."""
+        opened: set[str] = set()
+        for e in list(client.events):
+            if e.get("type") == "openSubagentTab":
+                opened.add(str(e["tab_id"]))
+            elif e.get("type") == "subagentDone":
+                opened.discard(str(e.get("tab_id")))
+        return opened
+
+    def _local_clients(self) -> set[object]:
         with self.server._printer._ws_lock:
-            return len(self.server._printer._local_clients)
+            return set(self.server._printer._local_clients)
 
     @staticmethod
     def wait_for(

@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import shutil
 import tempfile
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
@@ -29,35 +28,31 @@ class TestTrajectoryRoutes(IsolatedAsyncioTestCase):
     """Test the ``/trajectories/`` page and its JSON API on the web server."""
 
     async def asyncSetUp(self) -> None:
+        # Each cleanup is registered as soon as its step is done, so a
+        # failing step still undoes the ones before it (in reverse).
         self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        self.addCleanup(
+            _restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None,
+        )
         save_config({"remote_password": ""})
 
-        tmp = Path(tempfile.mkdtemp(prefix="kiss_traj_test_"))
-        self.addCleanup(shutil.rmtree, tmp, True)
-        self._jobs_root = tmp / "jobs"
+        self._tmp = Path(self.enterContext(
+            tempfile.TemporaryDirectory(prefix="kiss_traj_test_", ignore_cleanup_errors=True),
+        ))
+        self._jobs_root = self._tmp / "jobs"
         self._jobs_root.mkdir(parents=True)
-        (tmp / "work").mkdir()
+        (self._tmp / "work").mkdir()
         write_trajectory(self._jobs_root, "job_2024_01_01_00_00_00_1", "Agent A")
-        self._orig_get_jobs_root = web_server.get_jobs_root
+        self.addCleanup(setattr, web_server, "get_jobs_root", web_server.get_jobs_root)
         web_server.get_jobs_root = lambda *a, **k: self._jobs_root
 
         self.server = RemoteAccessServer(
             host="127.0.0.1",
             port=self.port,
-            work_dir=str(tmp / "work"),
+            work_dir=str(self._tmp / "work"),
         )
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        web_server.get_jobs_root = self._orig_get_jobs_root
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
+        self.addAsyncCleanup(self.server.stop_async)
 
     async def _http_get(self, path: str) -> tuple[int, str]:
         status, body, _headers = await self._fetch(path)
@@ -231,8 +226,8 @@ class TestTrajectoryRoutes(IsolatedAsyncioTestCase):
         """
         private = RemoteAccessServer(
             host="127.0.0.1", port=0, work_dir=self.server.work_dir,
-            url_file=Path(tempfile.mkdtemp(prefix="kiss_private_")) / "unused-url.json",
-            local_endpoint_file=Path(tempfile.mkdtemp(prefix="kiss_private_")) / "local.json",
+            url_file=self._tmp / "private-url.json",
+            local_endpoint_file=self._tmp / "private-local.json",
         )
         await private.start_private_async()
         self.addAsyncCleanup(private.stop_async)
@@ -264,6 +259,14 @@ class TestTrajectoryRoutes(IsolatedAsyncioTestCase):
         self.assertGreater(int(headers.get("Retry-After", "0")), 0)
         status, _body = await self._http_get("/api/jobs")
         self.assertEqual(status, 200, "the lockout is per visitor IP")
+
+
+def _restore_config(text: str | None) -> None:
+    """Put back the config file's *text* of before the test (``None``: there was none)."""
+    if text is not None:
+        CONFIG_PATH.write_text(text)
+    elif CONFIG_PATH.exists():
+        CONFIG_PATH.unlink()
 
 
 def _basic(password: str) -> str:

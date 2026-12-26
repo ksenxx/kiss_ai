@@ -7,8 +7,9 @@
 
 KISS Office (``singularity/office``) is the docs and storage suite that the KISS relay this machine
 is signed in to serves under ``<relay>/office``.  It has no accounts of its own: this machine
-vouches for its user with its relay token and gets a one-time ticket back
-(:func:`office_ticket`).  The page that :func:`office_link` names with such a ticket is shown in
+vouches for its owner with its relay token and gets a one-time ticket back
+(:func:`office_ticket`); for any other user it shows the pass that the user's own browser got
+at the tunnel server.  The page that :func:`office_link` names with such a ticket is shown in
 an iframe; everything after that is between that page and the office.
 
 The office also serves KISS Connect, where a user signs the connectors in, under
@@ -36,21 +37,55 @@ from kiss.server import tunnel_backends
 
 TIMEOUT_SECONDS = 15.0
 ANSWER_MAX_BYTES = 64 * 1024
+PASS_MAX_BYTES = 512
+"""The most bytes of a pass of the tunnel server, which is printable ASCII without a space."""
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _REFUSALS = {
     401: "the tunnel server no longer accepts this machine's sign-in; sign in again in Settings",
+    403: (
+        "it opens for the owner of this machine, and for a user whose pass of the tunnel "
+        "server this machine shows"
+    ),
     429: "it has too many sign-ins waiting; try again in a minute",
 }
+_UNPROVEN = (
+    "KISS Office opens on this machine for its owner, and for a user whom the tunnel server "
+    "vouches for.  Sign in at {relay} as {user} and open this machine from the list there."
+)
+_SIGNED_OUT = (
+    "KISS Office needs this machine to be signed in to a KISS tunnel server: "
+    "sign in under Settings, then open it again."
+)
 _CONNECT_REFUSALS = {
     **_REFUSALS,
+    403: (
+        "it opens KISS Connect for the owner of this machine, and for a user whose pass of "
+        "the tunnel server this machine shows"
+    ),
     404: "it has no KISS Connect",
     502: "its KISS Connect refused the sign-in",
     503: "its KISS Connect is not running; try again in a minute",
 }
 
 
+# The kinds of file that have an app of their own in KISS Office (KISS Documents, KISS
+# Spreadsheets, KISS Presentations): what the ``home`` of :func:`office_link` may be.
+HOMES = ("doc", "sheet", "slides")
+
+
 class OfficeError(RuntimeError):
     """Why KISS Office cannot be opened, in words for the user; no secret is in them."""
+
+
+class Unproven(OfficeError):  # noqa: N818 - the name the design gives it
+    """The office does not take this machine's word for the user (HTTP 403).
+
+    It opens a session, its own or that of KISS Connect, on a machine's word for the
+    machine's owner alone.  For anyone else it wants the pass that the user's own browser
+    got at the tunnel server, and the one that was shown, if any, was not that user's or not
+    good any more.  What a page brought and no pass can be is not shown to the office at
+    all: it is the same answer, without the question.
+    """
 
 
 class Ticket(NamedTuple):
@@ -130,7 +165,8 @@ def _ask(
         raise OfficeError(f"KISS Office at {office} cannot be reached: {exc}") from exc
     if status != 200:
         why = refusals.get(status, f"it answered HTTP {status}")
-        raise OfficeError(f"KISS Office at {office} is not available: {why}.")
+        failure = Unproven if status == 403 else OfficeError
+        raise failure(f"KISS Office at {office} is not available: {why}.")
     return answer
 
 
@@ -141,6 +177,8 @@ def _pin(office: str, digest: str) -> None:
     has that form, so an entry that an earlier version saved under another spelling counts.
     The file is read, compared and saved under a lock of every KISS thread and process of this
     machine: of two first uses at the same moment, the second sees what the first saved.
+    A file that cannot be read is not replaced, one nested deeper than JSON is decoded
+    (``RecursionError``) included.
     """
     path = pins_path()
     try:
@@ -151,7 +189,7 @@ def _pin(office: str, digest: str) -> None:
             if not known:
                 saved = json.dumps({**pins, office: digest}, indent=2) + "\n"
                 atomic_write_text(path, saved, mode=0o600)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         raise OfficeError(
             f"The office keys in {path} cannot be read or saved; repair or delete that file."
         ) from exc
@@ -163,22 +201,27 @@ def _pin(office: str, digest: str) -> None:
         )
 
 
-def _office() -> tuple[str, str]:
-    """Return the address of this machine's office and the relay token that vouches there.
-
-    The office of this machine's relay (``<relay>/office``; ``KISS_OFFICE_URL`` names another
-    one, for tests and self-hosting), in its one form and without a trailing slash.
+def _relay() -> tuple[str, str]:
+    """Return the relay this machine is signed in to and the token that vouches for it there.
 
     Raises:
-        OfficeError: This machine is not signed in to a relay, or the office's address is plain
-            ``http`` to another machine.
+        OfficeError: This machine is not signed in to a relay.
     """
     relay, token = tunnel_backends.relay_token()
     if not token:
-        raise OfficeError(
-            "KISS Office needs this machine to be signed in to a KISS tunnel server: "
-            "sign in under Settings, then open it again."
-        )
+        raise OfficeError(_SIGNED_OUT)
+    return relay, token
+
+
+def _office(relay: str) -> str:
+    """Return the address of the office of *relay*, the relay this machine is signed in to.
+
+    ``<relay>/office`` (``KISS_OFFICE_URL`` names another one, for tests and self-hosting), in
+    its one form and without a trailing slash.
+
+    Raises:
+        OfficeError: The office's address is plain ``http`` to another machine.
+    """
     office = _one_form(os.environ.get("KISS_OFFICE_URL") or f"{relay}/office").rstrip("/")
     if not _private(office):
         raise OfficeError(
@@ -186,10 +229,12 @@ def _office() -> tuple[str, str]:
             "the way could replace its key and its page.  Only an office on this machine may "
             "use http.  Nothing was sent to it."
         )
-    return office, token
+    return office
 
 
-def _signed_in(user: str, name: str, app: str = "") -> tuple[str, dict[str, Any], bytes, str]:
+def _signed_in(
+    user: str, name: str, app: str = "", proof: str = ""
+) -> tuple[str, dict[str, Any], bytes, str]:
     """Sign *user* in at this machine's office and return what the office answers.
 
     The checks and the sealing are those :func:`office_ticket` tells of.
@@ -199,6 +244,8 @@ def _signed_in(user: str, name: str, app: str = "") -> tuple[str, dict[str, Any]
         name: The name shown for that user.
         app: Empty for the office itself; ``connect`` for the KISS Connect it serves, which
             then answers in the office's place.
+        proof: The pass of the tunnel server that the user's page got (:func:`office_ticket`),
+            empty without one; it travels sealed, as the token does.
 
     Returns:
         The office's address, its answer (a JSON object whose ``ticket`` is a string), the
@@ -207,7 +254,13 @@ def _signed_in(user: str, name: str, app: str = "") -> tuple[str, dict[str, Any]
     Raises:
         OfficeError: As :func:`office_ticket` raises it.
     """
-    office, token = _office()
+    # In this order: who is unproven is told at which tunnel server to sign in, and what no
+    # pass can be is none wherever the office is.
+    relay, token = _relay()
+    if len(proof) > PASS_MAX_BYTES or not all("!" <= char <= "~" for char in proof):
+        # A page chose this text, and the office refuses the whole request for it (HTTP 400).
+        raise Unproven("What the page brought for a pass of the tunnel server is none.")
+    office = _office(relay)
     try:
         key = json.loads(_ask(office, "/key"))
         kem, dsa, sig = (base64.b64decode(key[part]) for part in ("kem", "dsa", "sig"))
@@ -220,7 +273,9 @@ def _signed_in(user: str, name: str, app: str = "") -> tuple[str, dict[str, Any]
     reply_key = os.urandom(32)
     reply = base64.b64encode(reply_key).decode()
     asked = {"token": token, "user": user, "name": name, "reply_key": reply}
-    ask = json.dumps({**asked, "app": app} if app else asked)
+    asked |= {"app": app} if app else {}
+    asked |= {"pass": proof} if proof else {}
+    ask = json.dumps(asked)
     refusals = _CONNECT_REFUSALS if app else _REFUSALS
     sealed = _ask(office, "/session", pqc.seal(kem, ask.encode(), b"kiss-office|session"), refusals)
     try:
@@ -231,7 +286,7 @@ def _signed_in(user: str, name: str, app: str = "") -> tuple[str, dict[str, Any]
     return office, answer, kem, digest
 
 
-def office_ticket(user: str, name: str) -> Ticket:
+def office_ticket(user: str, name: str, proof: str = "") -> Ticket:
     """Return a one-time ticket that lets *user* into KISS Office, and the office's proved key.
 
     Asks the office of this machine's relay (``<relay>/office``; ``KISS_OFFICE_URL`` names
@@ -247,33 +302,51 @@ def office_ticket(user: str, name: str) -> Ticket:
     The ticket is for the user the caller names: a caller names the user it acts for (the one
     the daemon signed in and stamped the command with), never one that a page names.
 
+    A ticket opens a user's Drive home, documents and shares, so the office does not take
+    this machine's word for who the user is, except for the machine's owner (the account the
+    tunnel server registered the machine to).  Anyone else is there when the tunnel server
+    says so: the user's page asks it for a pass (``POST <relay>/v1/portal/pass``, with the
+    browser's sign-in at the tunnel server's page; good for a minute and for one use), this
+    machine hands the pass on as *proof*, and the office redeems it and opens the session of
+    the account the tunnel server names, when that is *user*.
+
     Args:
         user: The e-mail address of the user the daemon signed in.
         name: The name the office shows for that user.
+        proof: The pass of the tunnel server that the user's page got; empty without one.
 
     Returns:
         The office's address, the ticket, the office's sealing key and the digest of its
         signing key.
 
     Raises:
+        Unproven: No *proof* is shown and *user* is not the machine's owner; or the one that
+            is shown, for the owner as for anyone else, is used, too old, another machine's
+            or another account's, or a text that no pass can be.
         OfficeError: This machine is not signed in to a relay, the office's address is plain
             ``http`` to another machine, the office cannot be reached or refuses, or its
             signing key is not the saved one.
     """
-    office, answer, key, digest = _signed_in(user, name)
+    office, answer, key, digest = _signed_in(user, name, proof=proof)
     return Ticket(office, answer["ticket"], key, digest)
 
 
-def connect_session(user: str, name: str) -> tuple[str, dict[str, Any]]:
+def connect_session(user: str, name: str, proof: str = "") -> tuple[str, dict[str, Any]]:
     """Return the KISS Connect of this machine's office and its session for *user*.
 
     The office is asked as for :func:`office_ticket`, with the same checks before anything is
     sent to it, and hands the question to the KISS Connect it serves, whose answer comes back
     encrypted under the same fresh key.
 
+    KISS Connect keeps a user's sign-ins to other services, so the office does not take this
+    machine's word for who the user is, except for the machine's owner: as for
+    :func:`office_ticket`, anyone else is there on the pass that the user's own page got at
+    the tunnel server, which this machine hands on as *proof*.
+
     Args:
         user: The e-mail address of the user the daemon signed in.
         name: The name KISS Connect shows for that user.
+        proof: The pass of the tunnel server that the user's page got; empty without one.
 
     Returns:
         The address of KISS Connect (``<office>/connect``) and what it answered: the ``ticket``
@@ -282,10 +355,11 @@ def connect_session(user: str, name: str) -> tuple[str, dict[str, Any]]:
         ``machine_token_expires``), the ``user`` and the ``name``.
 
     Raises:
+        Unproven: As :func:`office_ticket` raises it.
         OfficeError: As :func:`office_ticket` raises it; the office serves no KISS Connect, or
             its KISS Connect does not answer or answers with no session.
     """
-    office, answer, _, _ = _signed_in(user, name, "connect")
+    office, answer, _, _ = _signed_in(user, name, "connect", proof)
     if not (isinstance(answer.get("machine_token"), str) and answer["machine_token"]):
         raise OfficeError(f"KISS Office at {office} answered with no KISS Connect session.")
     return f"{office}/connect", answer
@@ -295,16 +369,16 @@ def is_connect_token_endpoint(url: str) -> bool:
     """Whether *url* is where the KISS Connect of this machine's office renews access tokens.
 
     ``<office>/connect/oauth/token``, however the office's address is spelled.  False where
-    this machine has no office (:func:`_office`).
+    this machine has no office (:func:`_relay`, :func:`_office`).
     """
     try:
-        office, _ = _office()
+        office = _office(_relay()[0])
     except OfficeError:
         return False
     return _one_form(url) == f"{office}/connect/oauth/token"
 
 
-def office_link(user: str, name: str, theme: str) -> str:
+def office_link(user: str, name: str, theme: str, proof: str = "", home: str = "") -> str:
     """Return the address that shows KISS Office to *user* in an iframe, good for one use.
 
     The office's page with a ticket of :func:`office_ticket`, which says what is checked
@@ -314,24 +388,63 @@ def office_link(user: str, name: str, theme: str) -> str:
         user: The e-mail address of the user the daemon signed in.
         name: The name the office shows for that user.
         theme: ``light``; anything else is ``dark``.
+        proof: The pass of the tunnel server that the user's page got; empty without one.
+        home: The kind of file whose app the page opens as (one of :data:`HOMES`: KISS
+            Documents, KISS Spreadsheets, KISS Presentations); anything else opens the Drive.
 
     Returns:
-        ``<office>/#t=<ticket>&k=<digest of the signing key>&theme=<theme>``.
+        ``<office>/#t=<ticket>&k=<digest of the signing key>&theme=<theme>``, and after it
+        ``&home=<home>`` for a *home* of :data:`HOMES`.
 
     Raises:
         OfficeError: As :func:`office_ticket` raises it.
     """
-    office, ticket, _, digest = office_ticket(user, name)
-    return f"{office}/#t={ticket}&k={digest}&theme={'light' if theme == 'light' else 'dark'}"
+    office, ticket, _, digest = office_ticket(user, name, proof)
+    link = f"{office}/#t={ticket}&k={digest}&theme={'light' if theme == 'light' else 'dark'}"
+    return f"{link}&home={home}" if home in HOMES else link
 
 
-def office_reply(user: str, theme: str) -> dict[str, str]:
+def unproven(user: str) -> dict[str, str]:
+    """Return where the page of *user* asks for a pass, and what to tell a user without one.
+
+    Returns:
+        ``{"passAt": "<relay>", "error": "..."}``: the tunnel server this machine is signed in
+        to, at which a page asks with the browser's own sign-in (:func:`office_ticket`), and
+        the words that say how *user* gets in.  A machine that is signed in to none has
+        nowhere to ask: ``passAt`` is empty then, and the words say that.
+    """
+    relay, token = tunnel_backends.relay_token()
+    if not token:
+        return {"passAt": "", "error": _SIGNED_OUT}
+    return {"passAt": relay, "error": _UNPROVEN.format(relay=relay, user=user)}
+
+
+def office_reply(
+    user: str, theme: str, proof: str | None = None, home: str = "",
+) -> dict[str, str]:
     """Return the fields of the daemon's ``officeLink`` event for *user*: ``url``, or ``error``.
 
+    The ``url`` is the link of :func:`office_link` that opens the office as the app of *home*.
     The office shows the part of the address before the ``@`` as the user's name.  A machine
     whose ``cryptography`` has no post-quantum algorithms (``pqc.Unavailable``) is told so.
+
+    The office takes this machine's word for its owner alone (:func:`office_ticket`).  Anyone
+    else is answered, at a first call without a *proof*, with ``passAt`` beside the ``error``
+    (:func:`unproven`): a page that knows how asks the tunnel server for a pass and calls
+    again with it, and any other page shows the error.  A call that brings a *proof*, also an
+    empty one, is answered with ``url`` or ``error`` alone.
+
+    Args:
+        user: The e-mail address of the user the daemon signed in.
+        theme: ``light``; anything else is ``dark``.
+        proof: The pass that the user's page got at the tunnel server, empty when it got
+            none; ``None`` while the page was not asked for one.
+        home: The kind of file whose app the office opens as (:func:`office_link`).
     """
     try:
-        return {"url": office_link(user, user.partition("@")[0], theme)}
+        return {"url": office_link(user, user.partition("@")[0], theme, proof or "", home)}
+    except Unproven:
+        told = unproven(user)
+        return told if proof is None else {"error": told["error"]}
     except (OfficeError, pqc.Unavailable) as exc:
         return {"error": str(exc)}

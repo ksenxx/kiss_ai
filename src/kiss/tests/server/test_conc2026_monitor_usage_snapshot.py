@@ -25,15 +25,12 @@ the ledger satisfies ``tokens == steps * 100`` and
 ``cost == steps * 0.5`` exactly (0.5 sums without rounding error) —
 a torn read is the only way to break the invariant.
 
-Round-5 repair: the original test only raced overlay reads against a
-free-running writer, and under the GIL the writer usually finished in
-its first timeslice — 95 of 100 measured trials performed ZERO reads
-while the writer was alive, so the advertised concurrent property was
-never exercised.  The writer now parks on a HANDSHAKE halfway through
-its appends: the reader provably overlays while the writer is alive
-and mid-stream (and, parked between two known operations, the overlay
-must report exactly the half-way totals), and the test asserts a
-NONZERO concurrent observation count before the quiescent check.
+A free-running writer usually finished in its first timeslice under the
+GIL, so racing reads against it almost never overlapped an attribution.
+The reader is instead held (:class:`~kiss.tests.server.pause.Pause`)
+inside the overlay at the entry of ``live_usage_snapshot`` while one
+attribution lands; the overlay must report the post-attribution totals,
+which it misses if any part of the triple is read before that call.
 """
 
 from __future__ import annotations
@@ -41,15 +38,18 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.core.kiss_agent import KISSAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.pause import Pause, on_thread
 
 _WRITES = 4000
 """Attributions the writer thread performs (bounds the ledger sums)."""
@@ -79,19 +79,6 @@ class TestMonitorUsageSnapshot:
             "7", agent=agent, tab_id="tab-snap", server_owned=True,
         ))
 
-        half = _WRITES // 2
-        midway = threading.Event()
-        resume = threading.Event()
-
-        def attribute() -> None:
-            """Bank _WRITES coherent records, parking on the handshake."""
-            for _ in range(half):
-                agent._attribute_usage(0.5, 100, 1)
-            midway.set()
-            assert resume.wait(timeout=30), "reader never released the writer"
-            for _ in range(_WRITES - half):
-                agent._attribute_usage(0.5, 100, 1)
-
         def overlay_once() -> dict[str, Any]:
             """Perform one overlay read and assert the coherence invariant."""
             session: dict[str, Any] = {"tokens": 0, "cost": 0.0, "steps": 0}
@@ -101,35 +88,33 @@ class TestMonitorUsageSnapshot:
             assert session["cost"] == steps * 0.5, f"torn read: {session!r}"
             return session
 
-        writer = threading.Thread(target=attribute, daemon=True)
-        writer.start()
-        concurrent_reads = 0
-        try:
-            # Handshake: the writer is provably ALIVE and mid-stream,
-            # parked between two known attributions, so this overlay
-            # read is guaranteed concurrent AND its result is exactly
-            # the half-way totals — the interleaving the original test
-            # almost never reached (95/100 trials had zero reads while
-            # the writer lived).
-            assert midway.wait(timeout=30), "writer never reached the handshake"
-            assert writer.is_alive()
-            session = overlay_once()
-            concurrent_reads += 1
-            assert session["steps"] == half, session
-            resume.set()
-            # Free-running race for the second half: every read that
-            # lands while the writer is still appending must also be
-            # coherent.
-            while writer.is_alive():
-                overlay_once()
-                concurrent_reads += 1
-        finally:
-            resume.set()
-            writer.join(timeout=30)
-        assert not writer.is_alive()
-        assert concurrent_reads > 0, (
-            "the test never observed the overlay concurrently with the writer"
-        )
+        half = _WRITES // 2
+        for _ in range(half):
+            agent._attribute_usage(0.5, 100, 1)
+        results: list[dict[str, Any]] = []
+
+        def read() -> None:
+            """Overlay once on the reader thread and keep the session."""
+            results.append(overlay_once())
+
+        reader = threading.Thread(target=read, daemon=True)
+        # The reader is held inside the overlay at the entry of the one
+        # snapshot call while an attribution lands: any part of the
+        # triple read before that call would miss it and tear.
+        with Pause(
+            RelentlessAgent.live_usage_snapshot.__code__, partial(on_thread, reader),
+        ) as held:
+            reader.start()
+            try:
+                assert held.paused.wait(timeout=30), "the overlay never took its snapshot"
+                agent._attribute_usage(0.5, 100, 1)
+            finally:
+                held.release()
+                reader.join(timeout=30)
+        assert not reader.is_alive(), "the overlay stalled"
+        assert [r["steps"] for r in results] == [half + 1], "the attribution was missed"
+        for _ in range(_WRITES - half - 1):
+            agent._attribute_usage(0.5, 100, 1)
 
         # The final, quiescent overlay reports the full ledger.
         session = overlay_once()

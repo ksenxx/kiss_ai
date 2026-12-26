@@ -64,6 +64,8 @@ import ast
 import contextlib
 import hashlib
 import importlib._bootstrap
+import importlib.util
+import json
 import logging
 import math
 import os
@@ -72,14 +74,16 @@ import threading
 import types
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from importlib.machinery import ExtensionFileLoader, SourcelessFileLoader
 from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import WORKER_DEFAULTS, BaseSea, ChannelSea, WorkerSea
+from kiss.agents.sorcar.sea_files import extension_name, is_sea_filename, sea_stem
 from kiss.core.locked import locked_call
 from kiss.core.stop_signal import stop_requested
 from kiss.core.tool_interrupt import ToolCallInterrupted, call_without_injection
-from kiss.core.utils import read_bytes_waiting_for_writer
+from kiss.core.utils import atomic_write_text, read_bytes_waiting_for_writer
 
 logger = logging.getLogger(__name__)
 
@@ -301,8 +305,8 @@ BASE_CLASS_DOCS: dict[str, str] = {
                "settings (`/write`, `/write_paper`, `bestrouter`).",
     "WorkerSea": "A focused tool-bound run on the caller's tree as it is: lays the worker "
                  "defaults (no classifier, no browser, no memory) under the SEA's own keys "
-                 "and drops the `create_worktree` / `commit_and_merge` tools (`/sh`, `/ask`, "
-                 "`/merge`, `/remember`, `/forget`, `/task_update`).",
+                 "and drops the `create_worktree` / `commit_and_merge` tools and the two app "
+                 "tools (`/sh`, `/ask`, `/merge`, `/remember`, `/forget`, `/task_update`).",
     "ChannelSea": "A worker that serves an external service (Slack, email, cron), not the "
                   "caller's project; every behaviour this adds is listed in the channel "
                   "table. The command registry reads the base name from the source, so a "
@@ -413,7 +417,7 @@ def script_name(path: str) -> str:
     The name ``run_agent`` reports the sub-task under (``"the write_paper
     agent task ..."``) and the ``{name}`` of the channel preamble.
     """
-    return Path(path).stem.removesuffix("_sea")
+    return sea_stem(Path(path)).removesuffix("_sea")
 
 
 def safe_message(exc: BaseException) -> str:
@@ -495,27 +499,21 @@ def _in_execution(thread: threading.Thread, module_name: str) -> bool:
     return False
 
 
-def _stack_modules(ident: int | None, *functions: Any) -> Iterator[str | None]:
-    """Yield the ``module_name`` of every call of one of *functions* on the stack of the live
-    thread *ident*, innermost first (``None`` for a call that has not named its module yet)."""
-    codes = {function.__code__ for function in functions}
-    frame = sys._current_frames().get(ident or 0)
-    while frame is not None:
-        if frame.f_code in codes:
-            yield frame.f_locals.get("module_name")
-        frame = frame.f_back
-
-
 def _waited_module(ident: int | None) -> str | None:
     """Return the module name the thread *ident* waits to execute, or ``None``.
 
-    Read from its stack, a :func:`_claim` call, so nothing is left to go
-    stale when a Stop ends the wait.  :func:`_claim` runs under
+    Read from its stack, the innermost :func:`_claim` call, so nothing is
+    left to go stale when a Stop ends the wait.  :func:`_claim` runs under
     :data:`_EXECUTING` and gives it up only inside its wait: for a
     caller holding :data:`_EXECUTING`, another thread in :func:`_claim`
     is waiting.
     """
-    return next(_stack_modules(ident, _claim), None)
+    frame = sys._current_frames().get(ident or 0)
+    while frame is not None:
+        if frame.f_code is _claim.__code__:
+            return frame.f_locals.get("module_name")
+        frame = frame.f_back
+    return None
 
 
 def _waits_on_thread(module_name: str, me: threading.Thread) -> bool:
@@ -667,7 +665,9 @@ def _source_execution(
             real_path = os.path.realpath(path)
             stamp = file_stamp(Path(real_path))
             source = read_bytes_waiting_for_writer(Path(real_path))
-            key = f"{_module_name(Path(real_path))}__{source_revision(source)}"
+            # Native libraries are mapped once per path, not once per revision.
+            revision = "native" if extension_name(path) else source_revision(source)
+            key = f"{_module_name(Path(real_path))}__{revision}"
             with _executing(key, str(path)) as name:
                 if name is None or os.path.realpath(path) != real_path or (
                     read_bytes_waiting_for_writer(Path(real_path)) != source
@@ -684,10 +684,12 @@ def execute_python_file(path: str | Path) -> dict[str, Any]:
 
     The one loader of SEAs (the daemon's ``seaPath``, the
     slash-command registry, the dispatcher, SEAs that load other
-    scripts such as ``skillopt``).  The source is compiled and executed
-    directly (no ``__pycache__`` read or write), so every call observes
-    the file's CURRENT contents and the caller's directory is never
-    littered with bytecode.  The module is registered in ``sys.modules``
+    scripts such as ``skillopt``). Source and explicit ``.pyc`` files
+    run from a fresh snapshot, without reading or writing a separate
+    bytecode cache. Native Python extensions stay loaded, including
+    the base classes they imported. Restart the process after changing
+    the library or one of those bases.
+    The module is registered in ``sys.modules``
     exactly as ``import`` does, under a name derived from the file's
     path, and stays registered: ``@dataclass`` under ``from __future__
     import annotations`` and ``typing.get_type_hints`` resolve string
@@ -720,7 +722,7 @@ def execute_python_file(path: str | Path) -> dict[str, Any]:
         the file the text was read from and the revision of that text.
 
     Raises:
-        SeaError: *path* is not the path of an existing ``.py`` file,
+        SeaError: *path* does not name a supported Python module file,
             or names a module that raises at import time
             (``BaseException`` included: a file raising
             ``KeyboardInterrupt`` or ``SystemExit`` at import time is a
@@ -733,16 +735,21 @@ def execute_python_file(path: str | Path) -> dict[str, Any]:
     path = Path(path)
     raw_path = str(path)
     try:
-        is_py_file = path.suffix == ".py" and path.is_file()
+        is_py_file = is_sea_filename(path) and path.is_file()
     except (OSError, ValueError):
         # e.g. an embedded NUL byte makes ``is_file`` raise ValueError.
         is_py_file = False
     if not is_py_file:
-        raise SeaError(f"SEA {raw_path!r} is not an existing Python (.py) file")
-    execution = _source_execution(path)
+        raise SeaError(
+            f"SEA {raw_path!r} is not an existing Python (.py) file, bytecode (.pyc) "
+            "or compatible extension"
+        )
+    native = extension_name(path)
+    execution = _source_execution(path)  # _in_execution looks up this local by name
     with execution as (name, real_path, source, _):
-        module = types.ModuleType(name)
-        module.__file__ = raw_path
+        if native:
+            # CPython looks up PyInit_<leaf>. Keep the path-specific name as a prefix.
+            name = f"{name}.{native}"
         # A failed re-execution must not unregister the module of an
         # earlier, successful execution of the same file whose classes
         # still resolve their annotations through this name: the previous
@@ -750,8 +757,19 @@ def execute_python_file(path: str | Path) -> dict[str, Any]:
         # so a Stop landing right after it is undone like any failure.
         previous = sys.modules.get(name)
         try:
-            sys.modules[name] = module
-            module.__dict__[SOURCE] = _run_source(path, module, real_path, source)
+            if native:
+                revision = (real_path, source_revision(source))
+                if previous is not None:
+                    if vars(previous).get(SOURCE) != revision:
+                        raise ImportError("native SEA changed; restart Sorcar to reload it")
+                    return vars(previous)
+                module = _load_extension(name, real_path, native)
+                module.__dict__[SOURCE] = revision
+            else:
+                module = types.ModuleType(name)
+                module.__file__ = raw_path
+                sys.modules[name] = module
+                module.__dict__[SOURCE] = _run_source(path, module, real_path, source)
         except BaseException as exc:  # noqa: BLE001 — untrusted module code may raise anything
             if previous is None:
                 sys.modules.pop(name, None)
@@ -764,10 +782,60 @@ def execute_python_file(path: str | Path) -> dict[str, Any]:
     return module.__dict__
 
 
+def _load_extension(name: str, path: str, native: str) -> types.ModuleType:
+    """Load an extension by file and give its SEA classes this file's module identity.
+
+    The identity is the module's ``__name__``, which names it in
+    ``sys.modules``. A library that was already imported normally (Cython
+    returns that module again) keeps its own name and spec; a module whose
+    name nothing owns (a single-phase ``m_name`` such as ``pkg.foo_sea``)
+    takes *name*. A link whose target is not named as an extension is refused.
+    """
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or not isinstance(spec.loader, ExtensionFileLoader):
+        raise ImportError(f"not a Python extension: {path}")
+    module = importlib.util.module_from_spec(spec)
+    if sys.modules.get(module.__name__) is module:
+        # module_from_spec replaced the spec of the module imported normally.
+        module.__spec__ = importlib.util.spec_from_file_location(
+            module.__name__, module.__file__, loader=module.__loader__
+        )
+    else:
+        module.__name__ = name
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    # Cython can bake the build name (e.g. pkg.foo_sea) into the class.
+    # Its sys.modules alias may point to a different installation. Use
+    # this module's identity for annotation lookup and method deduplication.
+    for cls in vars(module).values():
+        if not isinstance(cls, type) or not issubclass(cls, BaseSea) or cls is BaseSea:
+            continue
+        if cls.__module__.rpartition(".")[2] != native:
+            continue
+        # Don't relabel a base imported from another package's foo_sea.
+        owner = sys.modules.get(cls.__module__)
+        if owner is not None and owner is not module and vars(owner).get(cls.__name__) is cls:
+            continue
+        cls.__module__ = module.__name__
+    return module
+
+
+class _BytecodeLoader(SourcelessFileLoader):
+    """Let Python validate and decode the claimed bytecode, not a second read of the file."""
+
+    def __init__(self, name: str, path: str, data: bytes) -> None:
+        super().__init__(name, path)
+        self._data = data
+
+    def get_data(self, path: str) -> bytes:
+        """Supply the snapshot selected by the revision gate to ``get_code``."""
+        return self._data
+
+
 def _run_source(
     path: Path, module: types.ModuleType, real_path: str, source: bytes
 ) -> tuple[str, str]:
-    """Compile the claimed snapshot of *path*, run it in *module*, return what ran.
+    """Run the source or bytecode snapshot of *path* in *module* and return what ran.
 
     Directly, with no ``__pycache__`` read or write: the module runs
     the file's current contents, where the import machinery would run
@@ -786,8 +854,11 @@ def _run_source(
     Returns:
         The real path of the file the source was read from, and the revision of the source.
     """
-    code = compile(source, str(path), "exec", dont_inherit=True)
-    exec(code, module.__dict__)  # noqa: S102 — the script is the user's own code
+    if path.suffix == ".pyc":
+        _BytecodeLoader(module.__name__, str(path), source).exec_module(module)
+    else:
+        code = compile(source, str(path), "exec", dont_inherit=True)
+        exec(code, module.__dict__)  # noqa: S102 — the script is the user's own code
     return real_path, source_revision(source)
 
 
@@ -826,7 +897,7 @@ def _module_name(path: Path) -> str:
     whose name is not UTF-8 is a path like any other.
     """
     digest = hashlib.sha1(str(path).encode("utf-8", "surrogateescape")).hexdigest()[:12]
-    return f"_kiss_sea_{path.stem}_{digest}"
+    return f"_kiss_sea_{sea_stem(path)}_{digest}"
 
 
 _IMPORTED_STAMPS: dict[str, tuple[int, int, int]] = {}
@@ -1076,7 +1147,7 @@ def refresh_imported_module(path: Path, stale: bool = False) -> bool:
             landing in it is re-raised unchanged (:func:`is_stop`).
     """
     raw_path = str(path)
-    if parsed_sea(path).stamp is None:
+    if extension_name(path) or parsed_sea(path).stamp is None:
         return False
     while True:
         execution = _source_execution(path)
@@ -1191,7 +1262,8 @@ def declares_hidden(path: Path) -> bool:
     accepted by :func:`resolve_settings` but does not hide the SEA.
     Only a constant value under a string-literal key in a settings dict
     of that method counts (:func:`settings_dicts`: ``model_config``'s
-    contents are not settings).
+    contents are not settings).  A SEA installed as bytecode alone
+    answers from what its source declared (:func:`write_declarations`).
     """
     return parsed_sea(path).literals.get("hidden") is True
 
@@ -1206,7 +1278,9 @@ def declares_channel(path: Path) -> bool:
     import alias, or as the last attribute of a dotted name) in the
     bases of a class the file defines; a channel reached through a
     base class of another file is still a channel when loaded
-    (``isinstance``), but is not listed.
+    (``isinstance``), but is not listed.  A SEA installed as bytecode
+    alone answers from what its source declared
+    (:func:`write_declarations`).
     """
     return "ChannelSea" in parsed_sea(path).bases
 
@@ -1222,6 +1296,11 @@ deriving from anything else may (:attr:`ParsedSea.bases`).
 @dataclass(frozen=True)
 class ParsedSea:
     """What :func:`parsed_sea` reads from a SEA's source without executing it.
+
+    Of a SEA installed as bytecode alone it holds what the source
+    declared when the installer read it (:func:`write_declarations`);
+    of bytecode without those declarations, and of a native build,
+    the stamp alone.
 
     Attributes:
         stamp: The file revision ``(mtime_ns, size, inode)`` the rest
@@ -1288,26 +1367,119 @@ def parsed_sea(path: Path) -> ParsedSea:
     revision that does not parse is memoised with empty ``bases`` and
     ``literals``, so the registry watcher does not re-read a broken SEA
     on every poll.
+
+    Bytecode (``foo_sea.pyc``) has no source to parse: the answer is
+    what the file ``foo_sea.declarations.json`` beside it holds
+    (:func:`write_declarations`), read once per revision of the
+    bytecode.  Without that file, or with one of another shape, the
+    bytecode declares nothing, and the file is looked for again by the
+    next call.  A native build declares nothing either.
     """
     stamp = file_stamp(path)
     if stamp is None:
         return _UNREADABLE
+    if path.suffix not in (".py", ".pyc"):
+        # No source declarations. Discovery needs only the file stamp; do
+        # not read a whole native library or execute a SEA during a scan.
+        return ParsedSea(stamp, set(), {}, False)
     cached = _PARSE_CACHE.get(path)
     if cached is None or cached.stamp != stamp:
-        try:
-            source = path.read_bytes()
-        except OSError:
-            return _UNREADABLE
-        mentions = b"register_as_model" in source
-        try:
-            tree = ast.parse(source)
-        except PARSE_ERRORS:
-            cached = ParsedSea(stamp, set(), {}, mentions)
+        if path.suffix == ".pyc":
+            cached = _declared(path, stamp)
+            if cached is None:
+                return ParsedSea(stamp, set(), {}, False)
         else:
-            literals = {key: node.value for key, node in settings_literals(tree).items()}
-            cached = ParsedSea(stamp, _class_bases(tree), literals, mentions)
+            try:
+                source = path.read_bytes()
+            except OSError:
+                return _UNREADABLE
+            mentions = b"register_as_model" in source
+            try:
+                tree = ast.parse(source)
+            except PARSE_ERRORS:
+                cached = ParsedSea(stamp, set(), {}, mentions)
+            else:
+                literals = {key: node.value for key, node in settings_literals(tree).items()}
+                cached = ParsedSea(stamp, _class_bases(tree), literals, mentions)
         _PARSE_CACHE[path] = cached
     return cached
+
+
+DECLARATIONS_SUFFIX = ".declarations.json"
+"""What the name of a SEA's declarations file adds to the SEA's stem: ``foo_sea.pyc`` is read
+with ``foo_sea.declarations.json`` beside it (:func:`write_declarations`)."""
+
+
+def write_declarations(source: str | Path) -> Path:
+    """Write what the SEA source *source* declares into a file beside it, and return that file.
+
+    An installation that keeps a SEA as bytecode alone has no source
+    for :func:`parsed_sea` to read.  Its installer calls this for
+    every SEA script before it deletes the source: ``foo_sea.py`` gets
+    the sidecar ``foo_sea.declarations.json``, from which
+    :func:`parsed_sea` answers for ``foo_sea.pyc``.  The sidecar is a
+    JSON object with the keys ``bases`` (the names, sorted),
+    ``literals`` (an object) and ``mentions_register_as_model`` (a
+    boolean): the fields of :class:`ParsedSea`.  A literal JSON cannot
+    hold (bytes, a complex number, ``...``, a float that is no number)
+    is left out.  The file is staged and renamed into place, so no
+    reader sees half of it.
+
+    Args:
+        source: The path of the SEA's Python source.
+
+    Returns:
+        The path of the sidecar.
+
+    Raises:
+        SeaError: *source* cannot be read; nothing is written.
+    """
+    source = Path(source)
+    parsed = parsed_sea(source)
+    if parsed.stamp is None:
+        raise SeaError(f"SEA {str(source)!r} cannot be read")
+    declarations = {
+        "bases": sorted(parsed.bases),
+        "literals": {key: value for key, value in parsed.literals.items() if _json_holds(value)},
+        "mentions_register_as_model": parsed.mentions_register_as_model,
+    }
+    sidecar = source.with_name(sea_stem(source) + DECLARATIONS_SUFFIX)
+    atomic_write_text(sidecar, json.dumps(declarations, indent=2) + "\n", create_mode=0o666)
+    return sidecar
+
+
+def _json_holds(value: Any) -> bool:
+    """Return whether JSON can hold the settings literal *value* as it is."""
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError):  # no JSON type, or a number JSON has no text for
+        return False
+    return True
+
+
+def _declared(path: Path, stamp: tuple[int, int, int]) -> ParsedSea | None:
+    """Return what the sidecar of the bytecode SEA at *path*, of revision *stamp*, declares.
+
+    ``None`` without a sidecar, or with one that is not what
+    :func:`write_declarations` writes: the bytecode then declares
+    nothing, as before there were sidecars.
+    """
+    try:
+        declared = json.loads(path.with_name(sea_stem(path) + DECLARATIONS_SUFFIX).read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(declared, dict):
+        return None
+    bases, literals = declared.get("bases"), declared.get("literals")
+    mentions = declared.get("mentions_register_as_model")
+    if (
+        isinstance(bases, list)
+        and all(isinstance(base, str) for base in bases)
+        and isinstance(literals, dict)
+        and isinstance(mentions, bool)
+    ):
+        return ParsedSea(stamp, set(bases), literals, mentions)
+    return None
 
 
 def _class_bases(tree: ast.Module) -> set[str]:

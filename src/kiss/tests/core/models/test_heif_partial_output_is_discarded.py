@@ -23,10 +23,8 @@ installed on the machine running the suite.
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import os
-import signal
 import sys
 import textwrap
 import threading
@@ -224,20 +222,18 @@ def test_a_stop_during_conversion_kills_the_converter_and_its_delegate(
     deadline = time.monotonic() + 30
     while not (marker.exists() and marker.read_text()) and time.monotonic() < deadline:
         time.sleep(0.01)
+    # No kill by this number afterwards: once the delegate is gone the pid may
+    # name an unrelated process.  A delegate the Stop missed ends by itself.
     delegate_pid = int(marker.read_text())
-    try:
-        assert worker.ident is not None
-        injected = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            ctypes.c_ulong(worker.ident), ctypes.py_object(KeyboardInterrupt)
-        )
-        assert injected == 1
-        worker.join(timeout=30)
-        assert not worker.is_alive()
-        assert isinstance(outcome.get("error"), KeyboardInterrupt), outcome
-        deadline = time.monotonic() + 10
-        while not _exited(delegate_pid) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert _exited(delegate_pid), "the converter's delegate outlived the Stop"
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(delegate_pid, signal.SIGKILL)
+    assert worker.ident is not None
+    injected = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(worker.ident), ctypes.py_object(KeyboardInterrupt)
+    )
+    assert injected == 1
+    worker.join(timeout=30)
+    assert not worker.is_alive()
+    assert isinstance(outcome.get("error"), KeyboardInterrupt), outcome
+    deadline = time.monotonic() + 10
+    while not _exited(delegate_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _exited(delegate_pid), "the converter's delegate outlived the Stop"

@@ -31,19 +31,14 @@ from kiss.agents.seas.base.base_sea import BaseSea
 from kiss.agents.seas.review_paper.review_paper_sea import (
     _BULLET,
     _NO_POPPLER,
-    _REVIEW_GATES,
-    _SENTENCE_END,
+    _heading_gates,
     _parts,
-    _unwrap,
+    _text_gates,
+    _unscored_dimensions,
     _verdict,
     read_paper,
 )
-from kiss.agents.seas.write_paper.write_paper_sea import (
-    _duplicated_sentences,
-    _failed_gates,
-    _hits,
-    _section,
-)
+from kiss.agents.seas.write_paper.write_paper_sea import _failed_gates, _section
 from kiss.agents.seas.write_patent.write_patent_sea import (
     CLAIM_GATE_NOTE,
     PRIOR_ART_SOURCES,
@@ -263,9 +258,10 @@ def read_patent(patent_path: str, first_page: int = 1, last_page: int = 0) -> st
     """Return the text of a patent or draft, one ``=== page N ===`` block per page.
 
     Args:
-        patent_path: Path of a PDF (text extracted per page with pdftotext, layout
-            kept so claims and tables stay readable), or a ``.md``/``.txt`` draft
-            returned as a single page.
+        patent_path: Path of a PDF (text extracted per page with pdftotext in
+            reading order, so two columns may interleave; ``check_patent_claims``
+            orders the columns of the claims), or a ``.md``/``.txt`` draft returned
+            as a single page.
         first_page: First page to return (1-based; below 1 is clamped to 1).
         last_page: Last page to return; ``0`` means the end of the document.
 
@@ -292,14 +288,16 @@ _CLAIMS_END = re.compile(
 """A line that ends the claims: the section a patent prints after them, a row of asterisks or
 any Markdown heading that does not mention a claim (``## What is claimed is`` heads them)."""
 _PAGE_NOISE = re.compile(
-    r"(?:\d+\s*)+|(?:page\s+)?\d+\s+(?:of|/)\s*\d+|=== page \d+ ===|"
+    r"\d+(?:\s+\d+)*\s*|(?:page\s+)?\d+\s+(?:of|/)\s*\d+|=== page \d+ ===|"
     r"(?:US|EP|WO)\s*[\d,./ -]+(?:[AB]\d?)?|"
     r"(?:U\.?S\.? Patent|Patent Application Publication)\b.*",
     re.IGNORECASE,
 )
 
 
-_LINE_END_HYPHEN = re.compile(r"(\w+)[-\u00ad]\n(\w+)")
+_LINE_END_HYPHEN = re.compile(r"\b(\w+)[-\u00ad]\n(\w+)")
+"""A word split by a line-end hyphen; ``\\b`` keeps a long token from being rescanned at
+every character."""
 _NO_CLAIMS = (
     "no numbered claims found: {path} ({words} words read).  A scanned PDF has no text to "
     "read and an unusual layout can hide the claims: write the claims to a text file, a "
@@ -418,6 +416,8 @@ def check_patent_claims(patent_path: str, jurisdiction: str = "US") -> str:
         )
     except (OSError, ValueError, ET.ParseError, subprocess.TimeoutExpired) as exc:
         return f"error: {re.sub(r'\s*\n\s*', ' ', str(exc).strip())}"  # Poppler: several lines
+    # A page break is a line break: ``^`` of _CLAIMS_START matches only after a newline.
+    text = text.replace("\f", "\n")
     start = _CLAIMS_START.search(text)
     if start is None:
         return _NO_CLAIMS.format(path=path, words=len(text.split()))
@@ -474,16 +474,7 @@ def _bullets(body: list[str], first_line: int) -> list[tuple[int, str]]:
 def _structure(review: str) -> list[str]:
     """Return the structure gates: headings, summary length, bullets, claim citations, scores."""
     parts = _parts(review, _HEADINGS)
-    present = [h for h in _HEADINGS if h in parts]
-    lines = _section("headings missing", [h for h in _HEADINGS if h not in parts], 0)
-    starts = [parts[h][0] for h in present]
-    if starts != sorted(starts):
-        where = ", ".join(f"{h} L{parts[h][0]}" for h in present)
-        lines.append(f"headings out of order: {where} FAIL")
-    if "Summary" in parts:
-        text = " ".join(parts["Summary"][1]).strip()
-        count = len([s for s in _SENTENCE_END.split(text) if s.strip()])
-        lines.append(f"summary sentences: {count} (3 to 5) {_verdict(3 <= count <= 5)}")
+    lines = _heading_gates(parts, _HEADINGS, 3, 5)
     if "Prior art" in parts:
         bullets = _bullets(parts["Prior art"][1], parts["Prior art"][0] + 1)
         lines.append(f"prior-art bullets: {len(bullets)} (at least 1) {_verdict(bool(bullets))}")
@@ -505,11 +496,7 @@ def _structure(review: str) -> list[str]:
         lines.append(f"recommendations numbered: {numbered} (at least 1) {_verdict(numbered > 0)}")
     if "Scores" in parts:
         scores = "\n".join(parts["Scores"][1])
-        missing = []
-        for name in _DIMENSIONS:
-            found = re.search(rf"(?im)^\s*{re.escape(name)}\s*:\s*(\d{{1,2}})\s*/\s*10\b", scores)
-            if found is None or not 1 <= int(found.group(1)) <= 10:
-                missing.append(name)
+        missing = _unscored_dimensions(scores, _DIMENSIONS)
         if not re.search(r"(?im)^\s*Allowance likelihood\s*:\s*(?:10|[1-9])\s*/\s*10\b", scores):
             missing.append("Allowance likelihood (N/10)")
         if not re.search(r"(?im)^\s*Confidence\s*:\s*[1-5]\s*/\s*5\b", scores):
@@ -548,18 +535,7 @@ def check_patent_review(review_path: str, word_limit: int = DEFAULT_WORD_LIMIT) 
         "Python whitespace-separated tokens, including headings and scores",
     ]
     lines += _structure(review)
-    unwrapped = _unwrap(review, _HEADINGS)
-    for name, pattern, limit, note in _REVIEW_GATES:
-        lines += _section(name, _hits(unwrapped, pattern), limit, _GATE_NOTES.get(name, note))
-    lines += _section("duplicated sentences", _duplicated_sentences(unwrapped), 0)
-    non_ascii = [
-        f"L{i}: {line.strip()[:100]}"
-        for i, line in enumerate(review.splitlines(), 1)
-        if any(ord(c) > 127 for c in line)
-    ]
-    lines += _section(
-        "non-ASCII lines", non_ascii, -1, "plain ASCII unless quoting the application"
-    )
+    lines += _text_gates(review, _HEADINGS, _GATE_NOTES, "the application")
     lines.append(f"summary: {_failed_gates(lines[1:])} gate(s) failed")
     return "\n".join(lines)
 

@@ -31,7 +31,6 @@ import kiss.agents.sorcar.persistence as pm
 from kiss.agents.sorcar.persistence import (
     _load_default_model,
     _load_model_usage,
-    _record_model_usage,
 )
 from kiss.core import config as config_module
 from kiss.core.user_config import load_config, save_config
@@ -83,24 +82,39 @@ def _listed(server: AgentServer, printer: CapturePrinter) -> dict[str, tuple[int
     return {row["name"]: (row["uses"], row["last"]) for row in reply["models"]}
 
 
+_TAB = "usage-tab"
+
+
+def _picker() -> AgentServer:
+    """A server with the open tab :data:`_TAB` whose model picker the tests use."""
+    server = AgentServer(printer=CapturePrinter())
+    server.tab_registry.open_tab(_TAB, "usage")
+    return server
+
+
+def _pick(server: AgentServer, model: str) -> float:
+    """Pick *model* in :data:`_TAB`'s model picker; return the date of the pick."""
+    server._cmd_select_model({"tabId": _TAB, "model": model})
+    assert server.tab_registry.picks(_TAB)[1] == model
+    return _load_model_usage()[model][1]
+
+
 class TestModelPickerUpdatesUsage:
     """_cmd_select_model must call _record_model_usage, which counts and dates the pick."""
-
 
     def test_select_model_behavioral(self) -> None:
         """Selecting a model via the picker increments its usage count and changes no default."""
         save_config({"default_model": "the-default"})
         assert _load_model_usage() == {}
+        server = _picker()
 
-        _record_model_usage("gpt-4o")
+        _pick(server, "gpt-4o")
+        assert _load_model_usage()["gpt-4o"][0] == 1
 
-        usage = _load_model_usage()
-        assert usage["gpt-4o"][0] == 1
-
-        _record_model_usage("gpt-4o")
+        _pick(server, "gpt-4o")
         assert _load_model_usage()["gpt-4o"][0] == 2
 
-        _record_model_usage("claude-sonnet")
+        _pick(server, "claude-sonnet")
         usage = _load_model_usage()
         assert usage["gpt-4o"][0] == 2
         assert usage["claude-sonnet"][0] == 1
@@ -109,13 +123,24 @@ class TestModelPickerUpdatesUsage:
         assert _load_default_model() == "the-default"
 
     def test_a_pick_is_dated_and_the_latest_pick_has_the_newest_date(self) -> None:
-        """The picker lists the models picked last first: every pick dates its row."""
-        _record_model_usage("gpt-4o")
-        first = _load_model_usage()["gpt-4o"][1]
-        _record_model_usage("claude-sonnet")
-        _record_model_usage("gpt-4o")
+        """The picker lists the models picked last first: every pick dates its row.
+
+        The earlier picks are then redated into 1970, so the last pick's
+        date is the newest whatever the wall clock does between picks
+        (equal samples, backward corrections).
+        """
+        server = _picker()
+        assert _pick(server, "gpt-4o") > 0 and _pick(server, "claude-sonnet") > 0
+        with closing(sqlite3.connect(pm._DB_PATH, timeout=10)) as db, db:
+            db.executemany(
+                "UPDATE model_usage SET last_used = ? WHERE model = ?",
+                [(1.0, "gpt-4o"), (2.0, "claude-sonnet")],
+            )
+        assert _load_model_usage() == {"gpt-4o": (1, 1.0), "claude-sonnet": (1, 2.0)}
+        _pick(server, "gpt-4o")
         usage = _load_model_usage()
-        assert 0 < first < usage["claude-sonnet"][1] < usage["gpt-4o"][1]
+        assert usage["claude-sonnet"] == (1, 2.0) and usage["gpt-4o"][0] == 2
+        assert usage["gpt-4o"][1] > 2.0, "the pick refreshed its row's date"
 
     def test_a_pick_committed_during_a_listing_is_counted_and_dated_or_absent(
         self, monkeypatch: pytest.MonkeyPatch,

@@ -17,6 +17,11 @@ Only the ACTIVE top-level chat tab follows the reader: a background
 chat keeps its own task's title, and a sub-agent tab keeps its
 numbered description.
 
+The title follows what the reader unfolds as it follows a scroll: a
+Trajectory panel opened in a chat that does not scroll (on a daemon's
+own page, ``daemon_page``) retitles the tab to the task that then
+fills the chat.
+
 There is no row of chat tabs any more: the strip ``#tab-list`` draws
 the chat on screen and its sub-agents only, so a background chat's
 title is read from ``window._testApi.openTabs()`` (what the Chats
@@ -26,22 +31,17 @@ panel's pick restores) and chats are switched with
 
 from __future__ import annotations
 
-from pathlib import Path
+import time
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect
 
 from kiss.tests.webapp.test_history_failed_red_cross import (
-    _build_test_page,
     _open_history_page,
-)
-
-_REMOTE_CSS = (
-    Path(__file__).resolve().parents[3]
-    / "kiss"
-    / "webapp"
-    / "media"
-    / "remote-codex.css"
+    _open_remote_page,
+    daemon_browser,  # noqa: F401  (module fixture used by param name)
+    daemon_page,
+    show_chats,
 )
 
 _OWN_TASK = "Refactor the payment service to use the new ledger API"
@@ -52,17 +52,6 @@ _PREVIEW_TASK = "Investigate the flaky nightly build on arm64"
 def _clip(text: str) -> str:
     """``clipTabTitle``: 30 characters plus an ellipsis."""
     return text if len(text) <= 30 else text[:30] + "\u2026"
-
-
-@pytest.fixture(scope="module")
-def _browser():
-    """Launch one headless Chromium for every test in the module."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            yield browser
-        finally:
-            browser.close()
 
 
 def _post(page, event: dict) -> None:
@@ -184,31 +173,6 @@ def _scroll_output(page, where: str) -> None:
     )
 
 
-def _open_remote_page(_browser):
-    """Boot the harness as the remote webapp: ``remote-chat`` on
-    ``<body>`` BEFORE ``main.js`` runs and ``remote-codex.css``
-    restyling the tab strip."""
-    html = _build_test_page()
-    html = html.replace("<body>", '<body class="remote-chat">', 1)
-    css = _REMOTE_CSS.read_text(encoding="utf-8")
-    html = html.replace("</head>", f"<style>{css}</style></head>", 1)
-    context = _browser.new_context(viewport={"width": 480, "height": 900})
-    page = context.new_page()
-    page.set_content(html, wait_until="load")
-    page.wait_for_function(
-        "document.getElementById('history-list') !== null", timeout=5000)
-    page.evaluate(
-        "() => {"
-        " document.getElementById('app').style.display = '';"
-        " const ov = document.getElementById('kiss-server-loading');"
-        " if (ov) ov.style.display = 'none';"
-        " }"
-    )
-    err = page.evaluate("() => window.__iifeError")
-    assert not err, f"main.js IIFE setup raised: {err}"
-    return context, page
-
-
 def _check_strip_follows_reader(page) -> None:
     """The strip's label for the active tab tracks the reader through
     a neighbour scroll."""
@@ -236,6 +200,65 @@ def test_label_follows_neighbour_scroll(_browser) -> None:
         _check_strip_follows_reader(page)
     finally:
         context.close()
+
+
+def _said(lines: list[str], result: str) -> list[dict]:
+    """The events a task stored that said each of *lines* as a
+    paragraph and ended with *result*."""
+    events: list[dict] = []
+    for line in lines:
+        events += [{"type": "text_delta", "text": line}, {"type": "text_end"}]
+    return [*events, {"type": "result", "success": True, "text": result}]
+
+
+# Where the chat rests, the label of the tab on screen and the first
+# 20 characters of each row the Chats panel highlights.
+_SHOWN_JS = """() => ({
+  top: document.getElementById('output').scrollTop,
+  label: document.querySelector(
+    '.chat-tab[aria-selected="true"] .chat-tab-label').textContent,
+  rows: [...document.querySelectorAll('#history-list .history-active-task')]
+    .map(row => row.textContent.trim().slice(0, 20)),
+})"""
+
+
+def test_label_follows_a_panel_the_reader_unfolds(daemon_browser, tmp_path) -> None:  # noqa: F811
+    """What the reader unfolds retitles the tab as a scroll does.
+
+    On a daemon's own page: a chat of two finished tasks, opened from
+    the Chats panel in a window its transcript fits, so that nothing
+    scrolls.  The previous task, loaded above by a turn of the wheel,
+    is a few folded lines there, and the tab names its own task.  With
+    its Trajectory panel unfolded, and filled by the daemon, the
+    previous task takes the chat over: the label and the highlight of
+    the Chats panel name it, and the chat still rests at its top.
+    """
+    now = time.time()
+    guide = [f"Line {n} of the guide." for n in range(60)]
+    report = "\n\n".join(f"Paragraph {n} of the report." for n in range(8))
+    seed = [
+        {"chat_id": "ledger", "task": _PREV_TASK, "timestamp": now - 200,
+         "events": _said(guide, "Guide written."), "result": "Guide written."},
+        {"chat_id": "ledger", "task": _OWN_TASK, "timestamp": now - 100,
+         "events": _said(["Refactored."], report), "result": report},
+    ]
+    with daemon_page(daemon_browser, tmp_path / "daemon", seed, height=1600) as (page, _sent):
+        show_chats(page, 2)
+        page.locator("#history-list .sidebar-item", has_text=_OWN_TASK[:20]).click()
+        expect(page.locator("#output > .rc")).to_be_visible(timeout=30000)
+        # A turn of the wheel past the top of a transcript that fits
+        # its chat loads the previous task.
+        page.locator("#output").hover()
+        page.mouse.wheel(0, -100)
+        trajectory = page.locator("#output > .adjacent-task > .trajectory")
+        expect(trajectory).to_be_visible(timeout=30000)
+        assert page.evaluate(_SHOWN_JS) == {
+            "top": 0, "label": _clip(_OWN_TASK), "rows": [_OWN_TASK[:20]]}
+
+        trajectory.locator("> .trajectory-h").click()
+        expect(trajectory.locator("> .trajectory-sub > *").first).to_be_visible(timeout=30000)
+        assert page.evaluate(_SHOWN_JS) == {
+            "top": 0, "label": _clip(_PREV_TASK), "rows": [_PREV_TASK[:20]]}
 
 
 def test_background_tab_keeps_own_title(_browser) -> None:
@@ -305,29 +328,35 @@ def test_history_preview_tab_is_titled(_browser) -> None:
         context.close()
 
 
-def test_subagent_tab_keeps_numbered_title(_browser) -> None:
+@pytest.mark.parametrize(("task_index", "prefix"), [(2, "3. "), (None, "")])
+def test_subagent_tab_keeps_numbered_title(
+    _browser, task_index: int | None, prefix: str
+) -> None:
     """A sub-agent tab's transcript opens with its description and its
-    title is the numbered description: the index is kept."""
+    title is the description (its first 40 characters), numbered by the
+    daemon's 0-based ``taskIndex`` when it sends one; the title does not
+    follow the reader the way a chat's does."""
     context, page = _open_history_page(_browser)
     try:
         parent = _active_tab_id(page)
         _replay_own_task(page, parent)
         sub_id = parent + "__sub_7"
-        _post(page, {"type": "openSubagentTab", "tab_id": sub_id,
-                     "parent_tab_id": parent, "task_id": "7",
-                     "description": _PREVIEW_TASK})
+        event: dict[str, object] = {"type": "openSubagentTab", "tab_id": sub_id,
+                 "parent_tab_id": parent, "task_id": "7",
+                 "description": _PREVIEW_TASK}
+        if task_index is not None:
+            event["taskIndex"] = task_index
+        _post(page, event)
         _click_tab(page, sub_id)
         assert _own_panel_text(page) == _PREVIEW_TASK
-        label = _label(page, sub_id)
-        assert label.endswith(_PREVIEW_TASK[:40]), label
-        assert label != _clip(_PREVIEW_TASK), label
+        assert _label(page, sub_id) == prefix + _PREVIEW_TASK[:40]
     finally:
         context.close()
 
 
 def test_remote_label_follows_neighbour_scroll(_browser) -> None:
     """Remote webapp pills: same rule under ``remote-codex.css``."""
-    context, page = _open_remote_page(_browser)
+    context, page = _open_remote_page(_browser, 480, 900)
     try:
         assert "remote-chat" in page.evaluate(
             "() => document.body.className").split()

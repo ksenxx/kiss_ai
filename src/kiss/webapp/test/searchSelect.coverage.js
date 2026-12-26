@@ -12,7 +12,7 @@
 // gate as an untested line does.
 //
 // jsdom has no visualViewport: the suite runs the arms that read the
-// window in its place, and src/kiss/tests/webapp/test_bottom_strip.py
+// window in its place, and src/kiss/tests/webapp/test_top_strip.py
 // measures the list in Chromium, which has one.
 
 /* global require */

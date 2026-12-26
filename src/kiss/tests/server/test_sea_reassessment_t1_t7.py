@@ -50,7 +50,7 @@ from kiss.agents.sorcar.sea_lint import lint_prose
 from kiss.agents.sorcar.sea_settings import META_SETTINGS, SETTING_DOCS, SETTING_TYPES
 from kiss.agents.sorcar.task_metadata import sea_name_of_agent
 from kiss.core.kiss_agent import KISSAgent
-from kiss.core.models.model_info import get_available_models
+from kiss.tests.server.parallel_agent_harness import restore_env, seed_provider_key
 from kiss.tests.server.test_run_agent_subagent_tab import DaemonLocalHarness
 from kiss.tests.server.test_run_config_echo import _parent
 
@@ -323,11 +323,12 @@ class ReassessmentDaemonTest(DaemonLocalHarness):
     """``/sh`` through ``run_agent``: the lock, and the alias of a path dispatch."""
 
     def setUp(self) -> None:
+        # The daemon accepts a run only with a runnable model; the executor is the
+        # stub below, so no request reaches the provider.
+        seed_provider_key(self)
         super().setUp()
-        self._saved_env = os.environ.get("KISS_SORCAR_LOCAL")
+        self.addCleanup(restore_env, "KISS_SORCAR_LOCAL", os.environ.get("KISS_SORCAR_LOCAL"))
         os.environ["KISS_SORCAR_LOCAL"] = str(self.endpoint_file)
-        if not get_available_models():
-            self.skipTest("the daemon accepts a run only with a configured model")
         self.local_sea = Path(self.tmpdir) / "local_sea.py"
         self.local_sea.write_text(textwrap.dedent("""
             from kiss.agents.seas.base.base_sea import BaseSea
@@ -350,13 +351,6 @@ class ReassessmentDaemonTest(DaemonLocalHarness):
             return raw
 
         self._parent_class.run = stub_run
-
-    def tearDown(self) -> None:
-        if self._saved_env is None:
-            os.environ.pop("KISS_SORCAR_LOCAL", None)
-        else:
-            os.environ["KISS_SORCAR_LOCAL"] = self._saved_env
-        super().tearDown()
 
     def test_sh_by_path_reports_its_command_name_and_honours_its_lock(self) -> None:
         parent = _parent(self.repo)

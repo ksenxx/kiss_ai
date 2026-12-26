@@ -18,19 +18,21 @@ these tests run on.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar import machine_channel, machines
 from kiss.core import key_store
-from kiss.core.machine_keys import machine_keys
+from kiss.core.machine_keys import keys_lock, machine_keys
 from kiss.scripts import renew_machine_keys
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, source_pinned_env, wait_for
 
 pytestmark = posix_only("./rsorcar runs the script on a POSIX remote")
 
@@ -38,6 +40,8 @@ TEXT = "export OPENAI_API_KEY=sk-marker-51c2d8\n"
 """The text of the key store of the home."""
 HOST = socket.gethostname().split(".")[0].lower()
 """What a home names when its keys are this host's."""
+OTHER = "another-host" if HOST == "other-host" else "other-host"
+"""What a home names when its keys are those of another host."""
 ASKED = "the deploy asked for new ones"
 """Why the keys of a home are renewed when the script is told ``renew``."""
 SEALED, STAMP, STAGED = key_store.SEALED_FILE, renew_machine_keys.HOST_FILE, "keys.renewed"
@@ -62,6 +66,65 @@ sys.exit(renew_machine_keys.main(sys.argv[2:]))
 """
 """A program that runs the script with its arguments but the first, and ends as a killed process
 does at the first thing it does after it has renamed something to a name that matches the first."""
+
+HELD = """
+import os, sys, time
+
+name, reached, go = sys.argv[1:4]
+deadline = time.monotonic() + 300
+
+
+def hold(seen, args):
+    if seen == "os.rename" and os.path.basename(str(args[1])) == name:
+        open(reached, "w").close()
+        while not os.path.exists(go):
+            if time.monotonic() > deadline:
+                os._exit(8)
+            time.sleep(0.01)
+
+
+sys.addaudithook(hold)
+from kiss.scripts import renew_machine_keys
+
+sys.exit(renew_machine_keys.main(sys.argv[4:]))
+"""
+"""A program that runs the script with its arguments but the first three, and says when it is
+about to give a file the name that is the first: it makes the file named second then, and goes on
+once the file named third is there.  A test that is gone by then leaves it there for five
+minutes at most: it ends with status 8."""
+
+BLOCKED = """
+import os, sys
+
+lock, blocked = sys.argv[1:3]
+
+
+def tell(frame, event, result):
+    if event == "return" and frame.f_code.co_name == "_try_lock" and result is False:
+        if os.path.samestat(os.fstat(frame.f_locals["fd"]), os.stat(lock)):
+            open(blocked, "w").close()
+
+
+sys.setprofile(tell)
+"""
+"""The start of a program that makes the file named second when it finds the file named first
+locked by another process (``kiss.core.file_lock._try_lock`` returns ``False`` on it)."""
+
+WAITS = BLOCKED + """
+from kiss.scripts import renew_machine_keys
+
+sys.exit(renew_machine_keys.main(sys.argv[3:]))
+"""
+"""A program that runs the script with its arguments but the first two, and tells as
+:data:`BLOCKED` does."""
+
+WANTS = BLOCKED + """
+from kiss.core.machine_keys import machine_sign_key
+
+print(machine_sign_key().public.hex())
+"""
+"""A program that prints the public signing key of its machine home, as a daemon gets it at its
+start (made when the home has none), and tells as :data:`BLOCKED` does."""
 
 
 @pytest.fixture
@@ -99,9 +162,30 @@ def cut_after(renamed: str, *arguments: str) -> int:
     hook on what the interpreter is about to do (``sys.addaudithook``)
     can, and the script, the files and the renames are the real ones.
     """
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)}
-    done = subprocess.run([sys.executable, "-c", CUT, renamed, *arguments], env=env, timeout=120)
+    done = subprocess.run(
+        [sys.executable, "-c", CUT, renamed, *arguments], env=source_pinned_env(), timeout=120
+    )
     return done.returncode
+
+
+@contextlib.contextmanager
+def running(program: str, *arguments: str | Path) -> Iterator[subprocess.Popen[str]]:
+    """Run the Python *program* with *arguments* for the block; it is killed and reaped after."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", program, *arguments], env=source_pinned_env(),
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        yield child
+    finally:
+        child.kill()
+        child.communicate(timeout=30)
+
+
+def is_waiting(child: subprocess.Popen[str], blocked: Path) -> bool:
+    """Return whether *child* found the lock held (it made *blocked*) and still waits for it."""
+    assert wait_for(lambda: blocked.exists() or child.poll() is not None, 120)
+    return blocked.exists() and child.poll() is None
 
 
 def key_folders(home: Path) -> list[str]:
@@ -126,8 +210,8 @@ def test_keys_that_are_the_hosts_own_stay(home: Path, capsys: pytest.CaptureFixt
         (None, []),
         ("", ["--running"]),
         (HOST.upper() + ".example.com\n", []),
-        ("other-host\n", ["keep"]),
-        ("other-host\n", ["--running", "keep"]),
+        (OTHER + "\n", ["keep"]),
+        (OTHER + "\n", ["--running", "keep"]),
     ):
         stamp.unlink()
         if recorded is not None:
@@ -135,6 +219,43 @@ def test_keys_that_are_the_hosts_own_stay(home: Path, capsys: pytest.CaptureFixt
         assert run(capsys, *arguments) == (0, "", "")
         assert stamp.read_text() == HOST + "\n" and public(home) == own
     assert key_folders(home) == ["keys", STAMP] and key_store.read(home) == TEXT
+
+
+def test_two_deploys_of_one_host_at_once_take_their_turns(home: Path, tmp_path: Path) -> None:
+    """A run waits for one that has written ``keys.host`` and not yet put it in its place.
+
+    Both write it under one name beside it.  Without the wait, the second run deleted what
+    the first had written there, and the first failed, or put the second's unfinished file
+    in the place.
+    """
+    written, waiting, go = (tmp_path / name for name in ("written", "waiting", "go"))
+    keep, lock = ["--running", "keep"], keys_lock(home / "keys")
+    with running(HELD, STAMP, written, go, *keep) as first:
+        assert wait_for(written.exists, 120)
+        with running(WAITS, lock, waiting, *keep) as second:
+            assert is_waiting(second, waiting)
+            go.touch()
+            assert (first.wait(120), second.wait(120)) == (0, 0)
+    assert (home / STAMP).read_text() == HOST + "\n" and key_folders(home) == [STAMP]
+
+
+def test_a_process_that_wants_the_keys_while_they_change_place_waits_for_them(
+    home: Path, tmp_path: Path
+) -> None:
+    """Audit P186-2: between the two renames the home has no keys, and a daemon started then
+    made a pair of its own there: the renewal failed and the key store no longer opened."""
+    key_store.write(home, TEXT)
+    old = public(home)
+    reached, waiting, go = (tmp_path / name for name in ("reached", "waiting", "go"))
+    with running(HELD, "keys", reached, go, "renew") as renewal:
+        assert wait_for(reached.exists, 120) and not (home / "keys").exists()
+        with running(WANTS, keys_lock(home / "keys"), waiting) as wants:
+            assert is_waiting(wants, waiting)
+            go.touch()
+            assert renewal.wait(120) == 0
+            out, _ = wants.communicate(timeout=120)
+    assert bytes.fromhex(out) == public(home) != old
+    assert key_store.read(home) == TEXT and (home / STAMP).read_text() == HOST + "\n"
 
 
 def test_a_copied_home_gets_keys_of_its_own(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -150,9 +271,10 @@ def test_a_copied_home_gets_keys_of_its_own(home: Path, capsys: pytest.CaptureFi
     """
     key_store.write(home, TEXT)
     old, stamp = machine_keys(home / "keys", make=False), home / STAMP
-    stamp.write_text("Other-Host.example.com\n")
+    recorded = OTHER.title() + ".example.com\n"
+    stamp.write_text(recorded)
     of_another_host = (
-        f"WARNING: the machine keys of this host are those of the host other-host ({STAMP} in"
+        f"WARNING: the machine keys of this host are those of the host {OTHER} ({STAMP} in"
         f" {home} says so) and stay as they are. Deploy with SORCAR_RENEW_KEYS=1 if this host"
         " was made from a copy of that host's disk (it gets keys of its own), or with"
         " SORCAR_RENEW_KEYS=0 if it is that host under a new name (it keeps them).\n"
@@ -165,7 +287,7 @@ def test_a_copied_home_gets_keys_of_its_own(home: Path, capsys: pytest.CaptureFi
         f" ({ASKED}): deploy again, the same way, when it can be restarted.\n",
         "",
     )
-    assert stamp.read_text() == "Other-Host.example.com\n" and public(home) == old.sign.public
+    assert stamp.read_text() == recorded and public(home) == old.sign.public
     assert key_folders(home) == ["keys", STAMP]
     status, out, err = run(capsys, "renew")
     new = machine_keys(home / "keys", make=False)
@@ -236,12 +358,12 @@ def test_a_renewal_cut_while_the_keys_change_place_is_finished_or_complete(
     """
     key_store.write(home, TEXT)
     old, stamp = public(home), home / STAMP
-    stamp.write_text("other-host\n")
+    stamp.write_text(OTHER + "\n")
     (home / "keys.replaced-notes.txt").write_text("not a folder of keys\n")
     assert cut_after("keys.replaced-*", "renew") == 9
     (kept,) = home.glob("keys.replaced-2*")
     made = public(home, STAGED)
-    assert not (home / "keys").exists() and stamp.read_text() == "other-host\n"
+    assert not (home / "keys").exists() and stamp.read_text() == OTHER + "\n"
     status, out, err = run(capsys)
     assert (status, err) == (0, "")
     assert out.splitlines()[:2] == [
@@ -253,7 +375,7 @@ def test_a_renewal_cut_while_the_keys_change_place_is_finished_or_complete(
     ]
     assert public(home) == made and old == public(home, kept.name)
     assert key_store.read(home) == TEXT and stamp.read_text() == HOST + "\n"
-    stamp.write_text("other-host\n")
+    stamp.write_text(OTHER + "\n")
     assert cut_after("keys", "renew") == 9
     assert not stamp.exists() and STAGED not in key_folders(home)
     assert public(home) != made and key_store.read(home) == TEXT
@@ -281,7 +403,7 @@ def test_keys_that_cannot_be_renewed_stay_and_the_reason_is_one_line(
 ) -> None:
     """Keys that another account could have read are not renewed: one line, status 1, no change."""
     key_store.write(home, TEXT)
-    (home / STAMP).write_text("other-host\n")
+    (home / STAMP).write_text(OTHER + "\n")
     own = public(home)
     os.chmod(home / "keys", 0o755)
     status, out, err = run(capsys, "renew")
@@ -291,7 +413,7 @@ def test_keys_that_cannot_be_renewed_stay_and_the_reason_is_one_line(
         " (mode 0755)\n"
     )
     os.chmod(home / "keys", 0o700)
-    assert (home / STAMP).read_text() == "other-host\n" and key_folders(home) == ["keys", STAMP]
+    assert (home / STAMP).read_text() == OTHER + "\n" and key_folders(home) == ["keys", STAMP]
     assert public(home) == own and key_store.read(home) == TEXT
 
 
@@ -299,14 +421,9 @@ def test_a_release_without_guests_renews_the_keys_of_the_home(home: Path) -> Non
     """The script as a release runs it (``KISS_SINGULARITY=0``): a process of its own."""
     key_store.write(home, TEXT)
     own = public(home)
-    env = {
-        **os.environ,
-        "KISS_SINGULARITY": "0",
-        "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry),
-    }
     done = subprocess.run(
         [sys.executable, "-m", "kiss.scripts.renew_machine_keys", "renew"],
-        env=env, capture_output=True, text=True, timeout=120,
+        env=source_pinned_env(KISS_SINGULARITY="0"), capture_output=True, text=True, timeout=120,
     )
     assert (done.returncode, done.stderr) == (0, "")
     assert ASKED in done.stdout

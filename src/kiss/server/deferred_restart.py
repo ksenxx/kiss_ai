@@ -22,7 +22,7 @@ import logging
 import os
 from pathlib import Path
 
-from kiss.core.processes import find_bash
+from kiss.core.processes import child_environ, find_bash
 
 logger = logging.getLogger(__name__)
 
@@ -69,4 +69,6 @@ def claim(path: Path) -> tuple[list[str], str, dict[str, str]] | None:
         return None
     argv = [find_bash() or "bash", installer, "--restart-only", "--non-interactive"]
     cwd = workdir if os.path.isdir(workdir) else str(Path.home())
-    return argv, cwd, dict(os.environ, KISS_HOME=home)
+    env = child_environ()
+    env["KISS_HOME"] = home
+    return argv, cwd, env

@@ -35,11 +35,9 @@ no mocks.
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
 from types import CodeType
 from typing import Any
@@ -95,24 +93,6 @@ _SLOW_BETA_SCRIPT = _SERVER_SCRIPT.replace(
     '    if name == "beta":\n        await anyio.sleep(60)\n'
     '    return [types.TextContent(type="text", text=f"called {name}")]',
 )
-
-
-@pytest.fixture
-def real_stdin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
-    """Give ``sys.stdin`` (and the MCP errlog) a real file descriptor.
-
-    Under pytest the std streams are in-memory capture objects whose
-    ``.fileno()`` raises, so the stdio transport cannot spawn its child.
-    """
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
 
 
 def _config(tmp_path: Path, mode: str, source: str = _SERVER_SCRIPT) -> MCPServerConfig:

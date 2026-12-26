@@ -34,10 +34,10 @@ import threading
 
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.tests.server.test_review2_stale_run_undo import _Base
+from kiss.tests.server.test_review2_stale_run_undo import _ServerCase
 
 
-class TestAtomicGenerationCapture(_Base):
+class TestAtomicGenerationCapture(_ServerCase):
     """Finding 1: the returned token is the caller's OWN stamp."""
 
     def test_update_tab_returns_generation_from_its_own_critical_section(
@@ -62,7 +62,7 @@ class TestAtomicGenerationCapture(_Base):
         must return ITS token — pre-fix the post-hoc lookup returned
         B's, and A's compensating undo then deleted B's tab."""
         parked = threading.Event()
-        release = threading.Event()
+        release = self._gate()
         real_broadcast = self.server._broadcast_tabs_state
         first_call = threading.Event()
 
@@ -84,15 +84,14 @@ class TestAtomicGenerationCapture(_Base):
                     )
                 )
 
-            thread = threading.Thread(target=publish_a, daemon=True)
-            thread.start()
+            thread = self._start(publish_a)
             self.assertTrue(parked.wait(timeout=10), "A never broadcast")
             gen_b = self.server._registry_update_tab("t", chat_id="chat-a")
             release.set()
-            thread.join(timeout=10)
-            self.assertFalse(thread.is_alive())
+            self._join(thread, "publication A")
         finally:
-            release.set()
+            # The parked thread holds real_broadcast itself; the cleanup
+            # opens the gate and joins it before the fixture unwinds.
             self.server._broadcast_tabs_state = real_broadcast  # type: ignore[method-assign]
 
         self.assertTrue(result)
@@ -118,7 +117,7 @@ class TestAtomicGenerationCapture(_Base):
         self.assertTrue(reg.has_tab("legacy"))
 
 
-class TestRemovalGenerationWiring(_Base):
+class TestRemovalGenerationWiring(_ServerCase):
     """Finding 3: cleanup tails stand down after a legitimate reopen."""
 
     def _register_state(self, tab_id: str, task_id: str) -> AgentState:
@@ -212,7 +211,7 @@ class TestRemovalGenerationWiring(_Base):
             self.server._tab_chat_views["t"] = "chat-1"
 
         parked = threading.Event()
-        release = threading.Event()
+        release = self._gate()
         real_broadcast = self.server._broadcast_tabs_state
 
         def parking_broadcast(ack: str = "") -> None:
@@ -225,10 +224,7 @@ class TestRemovalGenerationWiring(_Base):
 
         self.server._broadcast_tabs_state = parking_broadcast  # type: ignore[assignment]
         try:
-            closer = threading.Thread(
-                target=self.server._close_tab, args=("t",), daemon=True,
-            )
-            closer.start()
+            closer = self._start(self.server._close_tab, "t")
             self.assertTrue(parked.wait(timeout=10), "close never parked")
             # The reopen (serially AFTER the close's removal).
             self.server._registry_update_tab(
@@ -240,10 +236,10 @@ class TestRemovalGenerationWiring(_Base):
                 if reopened is not None:
                     reopened.frontend_closed = False
             release.set()
-            closer.join(timeout=10)
-            self.assertFalse(closer.is_alive())
+            self._join(closer, "the close")
         finally:
-            release.set()
+            # The parked thread holds real_broadcast itself; the cleanup
+            # opens the gate and joins it before the fixture unwinds.
             self.server._broadcast_tabs_state = real_broadcast  # type: ignore[method-assign]
 
         # Serial outcome of close-then-reopen: tab open on chat-2 with

@@ -39,15 +39,21 @@ from kiss.core.tool_interrupt import inject_async_exception
 from kiss.server.json_printer import JsonPrinter
 
 
-class _RecordingPrinter:
-    """Minimal broadcast sink: collects every warning message."""
+class _RecordingPrinter(JsonPrinter):
+    """A real :class:`JsonPrinter` that collects every warning message it sends.
+
+    Warnings reach it through the server path, ``broadcast_transient``
+    under the printer's ``delivery_lock``.
+    """
 
     def __init__(self) -> None:
+        super().__init__()
         self.messages: list[str] = []
-        self._lock = threading.Lock()
+        self._messages_lock = threading.Lock()
 
     def broadcast(self, event: dict[str, Any]) -> None:
-        with self._lock:
+        """Record the event's message."""
+        with self._messages_lock:
             self.messages.append(str(event.get("message", "")))
 
 
@@ -56,16 +62,24 @@ def _lines(messages: list[str]) -> list[str]:
     return [line for msg in messages for line in msg.split("\n")]
 
 
-class _BlockingBrokenPrinter:
-    """Blocks inside ``broadcast`` until released, then raises."""
+class _BlockingBrokenPrinter(JsonPrinter):
+    """A real :class:`JsonPrinter` whose send blocks until released, then raises.
+
+    The send runs inside ``broadcast_transient``, holding ``delivery_lock``.
+    ``_flush_warnings`` swallows what ``broadcast`` raises, so a release
+    that never came is recorded in ``expired`` for the test to assert.
+    """
 
     def __init__(self) -> None:
+        super().__init__()
         self.entered = threading.Event()
         self.release = threading.Event()
+        self.expired = False
 
     def broadcast(self, event: dict[str, Any]) -> None:
+        """Block until released (at most 30 s), then fail."""
         self.entered.set()
-        assert self.release.wait(30)
+        self.expired = not self.release.wait(30)
         raise RuntimeError("printer is broken")
 
 
@@ -74,27 +88,35 @@ def test_add_warning_prepend_under_concurrent_flush_delivers_old_once() -> None:
     agent = ChatSorcarAgent("f2-add-warning-race")
     printer = _RecordingPrinter()
     stop = threading.Event()
+    errors: list[BaseException] = []
 
     def flusher() -> None:
-        while not stop.is_set():
-            agent._flush_warnings(printer)
+        try:
+            while not stop.is_set():
+                agent._flush_warnings(printer)
+        except BaseException as exc:  # noqa: BLE001 — raised by the test below
+            errors.append(exc)
 
-    flushers = [threading.Thread(target=flusher) for _ in range(4)]
-    for t in flushers:
-        t.start()
+    flushers = [threading.Thread(target=flusher, daemon=True) for _ in range(4)]
+    deadline = time.monotonic() + 60
     try:
+        for t in flushers:
+            t.start()
         for i in range(300):
             # Store the round's "old" warning only once the previous
             # round was flushed, so each broadcast holds one round.
             while agent._merge_conflict_warning is not None:
-                pass
+                assert time.monotonic() < deadline, "flushers stopped draining"
+                assert all(t.is_alive() for t in flushers), "a flusher died"
             agent.add_warning(f"OLD-{i}")
             agent.add_warning(f"REASON-{i}", prepend=True)
     finally:
         stop.set()
         for t in flushers:
-            t.join(timeout=30)
-            assert not t.is_alive()
+            if t.ident is not None:
+                t.join(timeout=30)
+        assert not any(t.is_alive() for t in flushers)
+    assert errors == [], errors
     agent._flush_warnings(printer)
 
     lines = _lines(printer.messages)
@@ -115,7 +137,7 @@ def test_add_warning_never_loses_a_concurrent_set() -> None:
     agent = ChatSorcarAgent("f2-add-warning-vs-set")
     printer = _RecordingPrinter()
     n = 500
-    go = threading.Barrier(2)
+    go = threading.Barrier(2, timeout=30)
 
     def adder() -> None:
         go.wait()
@@ -127,12 +149,17 @@ def test_add_warning_never_loses_a_concurrent_set() -> None:
         for i in range(n):
             agent.add_warning(f"SET-{i}", prepend=True)
 
-    threads = [threading.Thread(target=adder), threading.Thread(target=setter)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=60)
-        assert not t.is_alive()
+    threads = [threading.Thread(target=f, daemon=True) for f in (adder, setter)]
+    try:
+        for t in threads:
+            t.start()
+    finally:
+        if threads[1].ident is None:
+            go.abort()  # the started peer leaves its wait with BrokenBarrierError
+        for t in threads:
+            if t.ident is not None:
+                t.join(timeout=60)
+    assert not any(t.is_alive() for t in threads)
     agent._flush_warnings(printer)
     lines = _lines(printer.messages)
     for i in range(n):
@@ -167,7 +194,9 @@ def _flush_fails_while_slot_is_rewritten(
     finally:
         printer.release.set()
         flusher.join(timeout=30)
-        assert not flusher.is_alive()
+    assert not flusher.is_alive()
+    # The concurrent write did not wait for the broadcast to end.
+    assert not printer.expired
 
 
 def test_failed_broadcast_keeps_both_old_and_concurrent_warning() -> None:
@@ -184,12 +213,9 @@ def test_failed_broadcast_with_empty_slot_restores_plain_warning() -> None:
     """Without a concurrent write, the failed warning is put back as is."""
     agent = ChatSorcarAgent("f2-flush-restore-plain")
     agent.add_warning("M")
-
-    class _Broken:
-        def broadcast(self, event: dict[str, Any]) -> None:
-            raise RuntimeError("printer is broken")
-
-    agent._flush_warnings(_Broken())
+    printer = _BlockingBrokenPrinter()
+    printer.release.set()
+    agent._flush_warnings(printer)
     assert agent._merge_conflict_warning == "M"
 
 
@@ -218,10 +244,11 @@ def test_a_stop_while_the_broadcast_waits_for_the_printer_keeps_the_warning() ->
         assert flusher.ident is not None
         assert inject_async_exception(flusher.ident, KeyboardInterrupt) == 1
         flusher.join(timeout=30)
+        # The Stop ended the flush while it still waited for the printer.
+        assert not flusher.is_alive(), raised
     finally:
         printer.delivery_lock.release()
         flusher.join(timeout=30)
-    assert not flusher.is_alive(), raised
     assert [type(exc) for exc in raised] == [KeyboardInterrupt]
     good = _RecordingPrinter()
     agent._flush_warnings(good)

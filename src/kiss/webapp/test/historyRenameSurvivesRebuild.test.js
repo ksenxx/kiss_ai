@@ -18,8 +18,8 @@ const {
   ofType,
   plain,
   settle: tick,
-  captureTimers,
-  fireCapturedTimers,
+  recordTimers,
+  fireTimers,
 } = require('./simplify2_harness');
 const {
   sendHistory,
@@ -152,15 +152,20 @@ async function testConcurrentRenameOverlayExpires() {
   sendHistory(win, posted, [
     makeRow({id: 'A', task_id: 1, chat_summary: 'Fix the login bug'}),
   ]);
-  // The rename itself arms the overlay's expiry (W8 F2), so the capture
-  // starts before it.
-  const timers = captureTimers(win);
+  // The rename itself arms the overlay's expiry (W8 F2), 10.1 s of the
+  // page's clock away, so the recording starts before it: the expiry
+  // fires when the test says, not when the host's 10.1 s run out.
+  const expiries = recordTimers(win, 10100);
   win.document.querySelector('#history-list .history-chat-rename').click();
   const input = title(win, 'A').querySelector('input');
   input.value = 'First surface title';
   key(win, input, 'Enter');
   await tick();
   assert.strictEqual(title(win, 'A').textContent, 'First surface title');
+  assert.ok(
+    expiries.some(t => !t.cleared),
+    'the rename armed the expiry',
+  );
   // The other surface's rename won: every refresh carries its title,
   // which the overlay still covers 9 s after the rename.
   now += 9000;
@@ -180,7 +185,7 @@ async function testConcurrentRenameOverlayExpires() {
   // itself (the timer it armed fires, its due time having come).
   const asked = ofType(posted, 'getHistory').length;
   now += 2000;
-  fireCapturedTimers(win, timers);
+  fireTimers(expiries);
   await tick();
   assert.ok(ofType(posted, 'getHistory').length > asked, 'the expiry refreshes');
   sendHistory(win, posted, [

@@ -24,9 +24,7 @@ then.
 
 from __future__ import annotations
 
-import os
 import shlex
-import signal
 import sys
 import threading
 import time
@@ -49,6 +47,7 @@ FLOOD = "while :; do head -c 65536 /dev/zero | tr '\\0' x; sleep 0.01; done"
 def _bash_in_thread(tools: UsefulTools, command: str, **kwargs: object) -> tuple[
     threading.Thread, list[str],
 ]:
+    """Run ``tools.Bash(command, ...)`` on a daemon thread; return it and its result list."""
     outcome: list[str] = []
     thread = threading.Thread(
         target=lambda: outcome.append(tools.Bash(command, "flood", **kwargs)),  # type: ignore[arg-type]
@@ -59,11 +58,13 @@ def _bash_in_thread(tools: UsefulTools, command: str, **kwargs: object) -> tuple
 
 
 def _kill_jobs(tools: UsefulTools) -> None:
+    """Kill every job still registered with *tools*."""
     for job_id in list(tools._jobs):
         tools.bash_job(job_id, action="kill")
 
 
 def _wait_exit(job: BackgroundJob) -> int | None:
+    """Return *job*'s exit code once it has one (``None`` after 10 s)."""
     deadline = time.monotonic() + 10
     while job.returncode() is None and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -161,13 +162,16 @@ def test_a_foreground_result_leaves_its_detached_child_and_no_watcher(
     for as long as a child the command detached (``nohup server &``)
     lived, and killed that child when the task was stopped later; run
     with a shorter timeout, as a foreground shell, the same command
-    leaves the child running (audit 2026-11-10, C/C13-F2).
+    leaves the child running (audit 2026-11-10, C/C13-F2).  The child
+    exits on its own once the test creates ``release`` (120 s at most):
+    no signal goes to a re-parented pid a stranger may have by then.
     """
     monkeypatch.setattr(DEFAULT_CONFIG, "bash_detach_seconds", 120)
     stop = threading.Event()
     tools = UsefulTools(work_dir=str(tmp_path), stop_event=stop)
     before = set(threading.enumerate())
-    out = tools.Bash("nohup tail -f /dev/null >/dev/null 2>&1 & echo pid=$!", "serve")
+    serve = "while [ ! -e release ] && [ \"$SECONDS\" -lt 120 ]; do sleep 0.05; done"
+    out = tools.Bash(f"nohup bash -c '{serve}' >/dev/null 2>&1 & echo pid=$!", "serve")
     child = int(out.split("pid=")[1].split()[0])
     try:
         assert not tools._jobs
@@ -179,7 +183,7 @@ def test_a_foreground_result_leaves_its_detached_child_and_no_watcher(
         time.sleep(1)  # twice the poll of a watcher, were one left
         assert pid_alive(child), "the Stop killed the child the command detached"
     finally:
-        os.kill(child, signal.SIGKILL)
+        (tmp_path / "release").touch()
 
 
 # --- F5: an exit between the last read and the end of the wait -----------------
@@ -346,11 +350,12 @@ def test_a_command_that_deletes_its_log_before_the_wait_reads_it_is_reported(
     tools = UsefulTools(work_dir=str(tmp_path), scratch_dir=str(scratch))
     hook = _WaitBeginsAfterTheCommand(scratch)
     command = f"rm -rf {shlex.quote(str(scratch))} && echo deleted && touch after"
+    previous = sys.getprofile()
     sys.setprofile(hook)
     try:
         out = tools.Bash(command, "delete the scratch dir")
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
     assert hook.deleted_first, "the wait began before the command had deleted its log"
     assert out == "deleted\n", out
     assert after.exists() and not tools._jobs

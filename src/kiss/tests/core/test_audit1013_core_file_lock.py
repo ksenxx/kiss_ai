@@ -20,22 +20,24 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from types import FrameType
 
 import pytest
 
-from kiss.core.file_lock import exclusive_file_lock, lock_exclusive, unlock
+from kiss.core.file_lock import _try_lock, exclusive_file_lock, lock_exclusive, unlock
 
 
 def _hold(lock: Path, held: threading.Event, release: threading.Event) -> threading.Thread:
     """Start a thread that holds *lock* until *release* is set; *held* fires once taken."""
 
     def run() -> None:
-        with exclusive_file_lock(lock):
+        with exclusive_file_lock(lock, timeout=5):
             held.set()
             release.wait(10)
 
@@ -110,15 +112,37 @@ def test_a_waiter_kept_past_its_timeout_takes_a_lock_that_is_free_by_then(tmp_pa
     held, release = threading.Event(), threading.Event()
     holder = _hold(lock, held, release)
     previous = signal.signal(signal.SIGALRM, partial(_keep_the_waiter, release, holder))
+    started = time.monotonic()
+    # The runner's own deadline (pytest-timeout's) may be this timer: it is re-armed after.
+    outer_delay, outer_interval = signal.setitimer(signal.ITIMER_REAL, 0.01)
     try:
-        started = time.monotonic()
-        signal.setitimer(signal.ITIMER_REAL, 0.01)
         with exclusive_file_lock(lock, timeout=0.03) as locked:
             assert locked is True
             assert time.monotonic() - started >= 0.1
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+        if outer_delay:  # an overdue deadline fires at once
+            left = max(outer_delay - (time.monotonic() - started), 1e-6)
+            signal.setitimer(signal.ITIMER_REAL, left, outer_interval)
+        release.set()
+        holder.join(5)
+
+
+def test_a_waiter_kept_after_a_probe_made_in_time_looks_at_the_lock_again(tmp_path: Path) -> None:
+    """The look that ends the wait is one made past the deadline.  A waiter that its
+    ``between_probes`` (or the scheduler) kept past its 5 ms right after a probe made in time
+    reported that older look as the lock's state, though the holder had let go since."""
+    lock = tmp_path / "x.lock"
+    held, release = threading.Event(), threading.Event()
+    holder = _hold(lock, held, release)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        linger = partial(_keep_the_waiter, release, holder, 0, None)
+        assert lock_exclusive(fd, timeout=0.005, between_probes=linger) is True
+        unlock(fd)
+    finally:
+        os.close(fd)
         release.set()
         holder.join(5)
 
@@ -141,25 +165,55 @@ def _take_context_manager(lock: Path, acquired: threading.Event, timeout: float 
         acquired.set()
 
 
+def _note_a_held_probe(
+    contended: threading.Event, frame: FrameType, event: str, arg: object,
+) -> None:
+    """A profile hook: set *contended* once a probe of the lock (``_try_lock``) found it held."""
+    if event == "return" and frame.f_code is _try_lock.__code__ and arg is False:
+        contended.set()
+
+
+def _take_observed(
+    take: Callable[[Path, threading.Event, float | None], None],
+    lock: Path, acquired: threading.Event, timeout: float | None, contended: threading.Event,
+) -> None:
+    """Run *take* on this thread with :func:`_note_a_held_probe` watching its probes."""
+    previous = sys.getprofile()
+    sys.setprofile(partial(_note_a_held_probe, contended))
+    try:
+        take(lock, acquired, timeout)
+    finally:
+        sys.setprofile(previous)
+
+
 def _assert_waiter_blocks_until_released(
     lock: Path, take: Callable[[Path, threading.Event, float | None], None], timeout: float | None,
-) -> None:
+) -> float:
     """A waiter must stay blocked while the holder keeps *lock* and acquire once it lets go.
 
-    This is a handshake, not a stopwatch: the waiter cannot set
-    ``acquired`` while the holder keeps the lock (the lock is really
-    held, so ``acquired.wait(0.2)`` can only succeed if the lock is
-    broken), and must set it after ``release`` whatever the scheduler
-    does in between.
+    This is a handshake, not a stopwatch: the holder lets go only once
+    a probe of the waiter found the lock held (so the two did contend,
+    however late the waiter started), the waiter cannot have set
+    ``acquired`` by then, and must set it after ``release`` whatever
+    the scheduler does in between.
+
+    Returns:
+        The seconds from the release until the waiter was seen holding the lock.
     """
     held, release, acquired = threading.Event(), threading.Event(), threading.Event()
+    contended = threading.Event()
     holder = _hold(lock, held, release)
-    waiter = threading.Thread(target=take, args=(lock, acquired, timeout), daemon=True)
+    waiter = threading.Thread(
+        target=_take_observed, args=(take, lock, acquired, timeout, contended), daemon=True,
+    )
     waiter.start()
     try:
-        assert not acquired.wait(0.2)
+        assert contended.wait(5), "the waiter never found the lock held"
+        assert not acquired.is_set(), "the waiter took the lock while the holder had it"
+        released_at = time.monotonic()
         release.set()
         assert acquired.wait(5)
+        return time.monotonic() - released_at
     finally:
         release.set()
         holder.join(5)
@@ -202,6 +256,6 @@ def test_exclusive_file_lock_timeout_names_the_lock_file(tmp_path: Path) -> None
         holder.join(5)
 
 
-def test_unbounded_blocking_wait_still_blocks_in_the_kernel(tmp_path: Path) -> None:
-    """Without a timeout the POSIX path is the plain blocking ``flock``."""
+def test_unbounded_wait_takes_the_lock_once_released(tmp_path: Path) -> None:
+    """Without a timeout the wait has no limit: it lasts until the holder lets go."""
     _assert_waiter_blocks_until_released(tmp_path / "x.lock", _take_context_manager, timeout=None)

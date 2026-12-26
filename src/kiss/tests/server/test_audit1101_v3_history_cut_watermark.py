@@ -28,15 +28,12 @@ import shutil
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 from kiss.server.server import AgentServer
-from kiss.tests.agents.sorcar.test_steer_inputs import (
-    _redirect,
-    _restore,
-    _set_task_timestamp,
-)
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.test_steer_inputs import _set_task_timestamp
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 from kiss.tests.server.pause import Pause
 
 
@@ -45,15 +42,11 @@ class TestHistoryCutWatermark(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp(prefix="kiss-hist-cut-")
-        self.saved = _redirect(self.tmp)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(restore_db, redirect_db(Path(self.tmp) / ".kiss"))
         self.server = AgentServer()
         self.events: list[dict] = []
         self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        close_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _replies(self) -> list[dict]:
         return [e for e in self.events if e.get("type") == "inputHistory"]
@@ -76,12 +69,14 @@ class TestHistoryCutWatermark(unittest.TestCase):
         with Pause(th._safe_str.__code__, lambda _locals: True) as pause:
             reader = threading.Thread(target=self._read_history, args=(failures,))
             reader.start()
-            self.assertTrue(pause.paused.wait(10), "the history read never ran")
-            self.server._delete_history(
-                {}, "the task", th._task_tree, "", th._delete_task, task_id,
-            )
-            pause.release()
-            reader.join(10)
+            try:
+                self.assertTrue(pause.paused.wait(10), "the history read never ran")
+                self.server._delete_history(
+                    {}, "the task", th._task_tree, "", th._delete_task, task_id,
+                )
+            finally:
+                pause.release()
+                reader.join(10)
         self.assertFalse(reader.is_alive())
         self.assertEqual(failures, [])
         self.assertEqual(th._load_input_texts(), [])

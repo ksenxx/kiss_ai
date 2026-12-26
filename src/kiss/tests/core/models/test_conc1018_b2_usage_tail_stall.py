@@ -37,7 +37,11 @@ from kiss.tests.core.models.openai_sse_harness import (
 )
 
 _MODEL = "gpt-usage-tail-under-test"
-_STALL = 1.5
+# The stall clock starts at the last byte received, so a turn that waits for
+# the stall returns at least _STALL after the server answered; a turn that
+# ends at the usage chunk returns at once.  Timing from the answer (not from
+# ``generate()``) keeps client setup out of the measurement.
+_STALL = 30.0
 
 
 def _chunk(choices: list[dict[str, Any]], usage: dict[str, Any] | None = None) -> bytes:
@@ -56,12 +60,22 @@ def _chunk(choices: list[dict[str, Any]], usage: dict[str, Any] | None = None) -
 class _HoldAfterUsage:
     """Stream a complete turn, then keep the connection silent (no ``[DONE]``)."""
 
-    def __init__(self) -> None:
-        """Create the release gate the test opens on exit."""
+    def __init__(self, chunks: list[bytes] | None = None) -> None:
+        """Create the release gate the test opens on exit.
+
+        Args:
+            chunks: The chunks to send before the hold; ``None`` sends a
+                complete turn with its usage on a chunk of its own.
+        """
         self.release = threading.Event()
+        self.answered_at = 0.0
+        self.chunks = chunks
 
     def __call__(self, request: Request) -> Reply:
         """Answer with content, finish, usage, then hold the socket."""
+        self.answered_at = time.monotonic()
+        if self.chunks is not None:
+            return Reply(sse_chunks=self.chunks, hold=self.release)
         return Reply(
             sse_chunks=[
                 _chunk([{"index": 0, "delta": {"role": "assistant", "content": "The "}}]),
@@ -98,9 +112,8 @@ class TestStallAfterUsageChunk:
                     token_callback=tokens.append,
                 )
                 model.initialize("question")
-                started = time.monotonic()
                 text, response = model.generate()
-                elapsed = time.monotonic() - started
+                elapsed = time.monotonic() - responder.answered_at
             finally:
                 responder.release.set()
             request_count = len(server.requests)
@@ -149,12 +162,7 @@ class TestStallAfterUsageChunk:
         Usage on an earlier chunk is a running count: leaving at the bare
         finish chunk because of it billed (3, 1) and never read the (3, 9).
         """
-        release = threading.Event()
-
-        def responder(_request: Request) -> Reply:
-            """Send *chunks*, then hold the socket."""
-            return Reply(sse_chunks=chunks, hold=release)
-
+        responder = _HoldAfterUsage(chunks)
         with ScriptedOpenAIServer(responder) as server:
             try:
                 model = OpenAICompatibleModel(
@@ -165,11 +173,10 @@ class TestStallAfterUsageChunk:
                     token_callback=lambda _t: None,
                 )
                 model.initialize("q")
-                started = time.monotonic()
                 text, response = model.generate()
-                elapsed = time.monotonic() - started
+                elapsed = time.monotonic() - responder.answered_at
             finally:
-                release.set()
+                responder.release.set()
         assert text == "xy"
         assert elapsed < _STALL
         assert model.extract_input_output_token_counts_from_response(response) == billed

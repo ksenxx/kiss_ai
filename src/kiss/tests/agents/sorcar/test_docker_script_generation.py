@@ -41,6 +41,7 @@ import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from types import CodeType
 
 from kiss.agents.sorcar.docker_manager import (
     MAX_OUTPUT_CHARS,
@@ -54,6 +55,7 @@ from kiss.agents.sorcar.docker_tools import _CHUNK_BYTES, DockerTools
 from kiss.agents.sorcar.useful_tools import _truncate_output
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_error import KISSError
+from kiss.core.locked import locked_call
 from kiss.core.tool_verdict import ToolRedirect
 
 
@@ -282,8 +284,21 @@ def _forget(pending: PendingRewrite | None) -> None:
 def _link_probe(path: str) -> bool:
     """The guards' ``link`` probe of *path*, run by the local bash and read as the managers do."""
     return subprocess.run(
-        ["/bin/bash", "-c", probe_command(path, "link")], check=False,
+        ["/bin/bash", "-c", probe_command(path, "link")], check=False, timeout=30,
     ).returncode != 1
+
+
+def _wait_until_in(thread: threading.Thread, code: CodeType, timeout: float) -> bool:
+    """Whether *thread* is running *code* (a frame of its stack) within *timeout* seconds."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        frame = sys._current_frames().get(thread.ident or 0)
+        while frame is not None:
+            if frame.f_code is code:
+                return True
+            frame = frame.f_back
+        time.sleep(0.01)
+    return False
 
 
 def _collect(results: list[str], call: Callable[..., str], *args: str) -> None:
@@ -452,6 +467,9 @@ class TestDockerToolsWithoutDocker(unittest.TestCase):
         """
         for tools in (self.tools, DockerTools(host_bash_without_python)):
             target = self.dir / "crlf.txt"
+            target.write_bytes(b"alpha\r\nbeta\r\ngamma\r\n")
+            self.assertIn("Successfully replaced 1", tools.Edit(str(target), "beta", "BETA"))
+            self.assertEqual(target.read_bytes(), b"alpha\r\nBETA\r\ngamma\r\n")
             target.write_bytes(b"old\r\nsecond\r\n")
             result = tools.Edit(str(target), "old\nsecond", "new\nlast")
             self.assertIn("Successfully replaced 1 occurrence", result)
@@ -815,21 +833,29 @@ class TestDockerToolsWithoutDocker(unittest.TestCase):
             results: list[str] = []
             first = threading.Thread(
                 target=_collect, args=(results, tools.Edit, str(target), "first=old", "first=new"),
+                daemon=True,
             )
-            first.start()
-            self.assertTrue(entered.wait(10), "the first editor never ran")
             args = (
                 (tools.Edit, str(target), "second=old", "second=new") if second == "Edit"
                 else (tools.Write, str(target), "first=new\nsecond=new\n")
             )
-            other = threading.Thread(target=_collect, args=(results, *args))
-            other.start()
-            other.join(1.0)
-            self.assertEqual(events, ["edit start"], f"{second} ran during a paused Edit")
-            release.set()
-            first.join(10)
-            other.join(10)
+            other = threading.Thread(target=_collect, args=(results, *args), daemon=True)
+            first.start()
+            try:
+                self.assertTrue(entered.wait(10), "the first editor never ran")
+                other.start()
+                self.assertTrue(
+                    _wait_until_in(other, locked_call.__code__, 10),
+                    f"the {second} never reached the write lock",
+                )
+                self.assertEqual(events, ["edit start"], f"{second} ran during a paused Edit")
+            finally:
+                release.set()
+                first.join(40)
+                if other.ident is not None:
+                    other.join(40)
             self.assertFalse(first.is_alive() or other.is_alive())
+            self.assertEqual(len(results), 2, results)
             kind = second.lower()
             self.assertEqual(events, ["edit start", "edit end", f"{kind} start", f"{kind} end"])
             self.assertTrue(all("Successfully" in r for r in results), results)

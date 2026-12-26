@@ -13,12 +13,20 @@
 'use strict';
 
 const assert = require('assert');
-const {makePage, send, click, byId, ofType} = require('./simplify2_harness');
+const {
+  makePage,
+  send,
+  click,
+  byId,
+  ofType,
+  plain,
+} = require('./simplify2_harness');
 const {
   groupedSession,
   todayNoonSec,
   freezeClock,
   chatHeader,
+  shownTitles,
 } = require('./history_helpers');
 
 // The pages openList made: a suite hands them to its runner, which
@@ -61,11 +69,6 @@ const STREAM = [
 ];
 // The page of Paper's rows: the tasks of c1 and c2.
 const PAPER_ROWS = [STREAM[1], STREAM[3], STREAM[4]];
-
-/** Plain copy of a value made in the page's realm. */
-function plain(value) {
-  return JSON.parse(JSON.stringify(value));
-}
 
 /**
  * A page with the Chats drawer open that knows `projects` and the
@@ -117,9 +120,24 @@ function generation(posted) {
 }
 
 /**
+ * The number (`generation`) of the page's last request for project
+ * `id`'s rows from row `offset` on, `limit` of them, else of its last
+ * request for the project (0: none).  Each project request carries a
+ * number of its own, which its reply echoes.
+ */
+function projectGeneration(posted, id, offset, limit) {
+  const asked = projectRequests(posted).filter(m => m.project === id);
+  const req =
+    asked.filter(m => m.offset === offset && m.limit === limit).pop() ||
+    asked.pop();
+  return req ? req.generation : 0;
+}
+
+/**
  * What the page sends for `limit` rows of project `id` from row
  * `offset` on, under the WORKDIR filter `workDir` and for the rows of
- * scope `scope` (default: every row).
+ * scope `scope` (default: every row), numbered as the last such
+ * request (projectGeneration).
  */
 function pageRequest(posted, id, workDir, offset, limit, scope) {
   return {
@@ -129,7 +147,7 @@ function pageRequest(posted, id, workDir, offset, limit, scope) {
     scope: scope || '',
     offset,
     limit,
-    generation: generation(posted),
+    generation: projectGeneration(posted, id, offset, limit),
   };
 }
 
@@ -146,15 +164,34 @@ function sendStream(win, posted, sessions, extra) {
 
 /**
  * The daemon's page of project `id`'s rows from row `offset` on, asked
- * to hold `limit` rows (default: one page), for the list's view.
+ * to hold `limit` rows (default: one page): the answer to the last
+ * such request.
  */
 function sendProjectPage(win, posted, id, sessions, offset, limit) {
+  const at = offset || 0;
+  const rows = limit || PAGE;
   send(win, {
     type: 'history',
     project: id,
-    offset: offset || 0,
-    limit: limit || PAGE,
-    generation: generation(posted),
+    offset: at,
+    limit: rows,
+    generation: projectGeneration(posted, id, at, rows),
+    sessions,
+  });
+}
+
+/**
+ * The daemon's answer to the page's request `req` (projectRequests)
+ * with `sessions`: it echoes the request's project, offset, limit and
+ * generation.
+ */
+function answerRequest(win, req, sessions) {
+  send(win, {
+    type: 'history',
+    project: req.project,
+    offset: req.offset,
+    limit: req.limit,
+    generation: req.generation,
     sessions,
   });
 }
@@ -214,9 +251,7 @@ function press(win, id, cls) {
 
 /** A chat panel as `chat:<id>[<its visible rows' titles>]`. */
 function chatShape(group) {
-  const titles = Array.from(group.querySelectorAll('.sidebar-item'))
-    .filter(r => r.style.display !== 'none')
-    .map(r => r.querySelector('.sidebar-item-text').textContent);
+  const titles = shownTitles(group.querySelectorAll('.sidebar-item'));
   return 'chat:' + group.dataset.chatId + '[' + titles.join(',') + ']';
 }
 
@@ -314,6 +349,18 @@ function dropTargets(win) {
   return Array.from(win.document.querySelectorAll('.history-drop-target'));
 }
 
+/**
+ * The daemon's answer, which every page gets, to the newest move of
+ * chat `chatId` to project `projectId` (`''`: out of its project) the
+ * page asked for: the chatProject that echoes its moveId.
+ */
+function answerMove(win, posted, chatId, projectId) {
+  const move = ofType(posted, 'setChatProject')
+    .filter(m => m.chatId === chatId && m.projectId === projectId)
+    .pop();
+  send(win, {type: 'chatProject', chatId, projectId, moveId: move.moveId});
+}
+
 /** The moves the page asked the daemon for from `posted[from]` on: [chat, project]. */
 function moves(posted, from) {
   return ofType(posted.slice(from), 'setChatProject').map(m => [m.chatId, m.projectId]);
@@ -332,6 +379,7 @@ function menuToggles(win, menu, newState) {
 }
 
 module.exports = {
+  answerMove,
   windows,
   T,
   PAGE,
@@ -346,9 +394,11 @@ module.exports = {
   streamRequests,
   projectRequests,
   generation,
+  projectGeneration,
   pageRequest,
   sendStream,
   sendProjectPage,
+  answerRequest,
   rowsOf,
   pageOf,
   rowCount,
@@ -360,7 +410,6 @@ module.exports = {
   shape,
   transfer,
   drag,
-  pressOn,
   pressAndRelease,
   startDrag,
   dropTargets,

@@ -49,6 +49,7 @@ class _CapturingPrinter(JsonPrinter):
 
     def broadcast_transient(
         self, event: dict[str, Any], task_id: Any = None, tab_id: str = "",
+        current_tab: str = "",
     ) -> None:
         """Record the tab-stamped *event* (a late charge's ``usage_info``)."""
         self.broadcast(dict(event, taskId=task_id))

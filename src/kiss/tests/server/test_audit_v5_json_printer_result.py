@@ -22,53 +22,93 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import threading
-import time
 import unittest
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
+from kiss.tests.server.parallel_agent_harness import TaskCapturePrinter
 from kiss.tests.server.pause import Pause
 
 _TASK = "v5-result-task"
 
 
-class _CapturingPrinter(JsonPrinter):
-    """A real printer whose broadcasts are kept in order."""
+def _on_timer(_frame_locals: dict[str, Any]) -> bool:
+    """Match a flush run by the printer's timer: a *matching* of :class:`Pause`."""
+    return isinstance(threading.current_thread(), threading.Timer)
 
-    def __init__(self) -> None:
-        super().__init__()
-        self.captured: list[dict[str, Any]] = []
 
-    def broadcast(self, event: dict[str, Any]) -> None:
-        event = self._inject_task_id(event)
-        with self._lock:
-            self.captured.append(dict(event))
-        super().broadcast(event)
+@contextlib.contextmanager
+def _pending_output(printer: JsonPrinter, task_id: str) -> Iterator[str]:
+    """Stream Bash output of *task_id* until a tail of it is buffered; yield all text streamed.
+
+    The timer's flush is held at its entry until the block ends, so the
+    tail is still pending when the block emits the terminal ``result``;
+    the timer is then released and joined.
+    """
+    printer._thread_local.task_id = task_id
+    printer.print("Bash", type="tool_call", tool_input={"command": "echo"})
+    streamed = ""
+    with Pause(JsonPrinter.flush_bash_output.__code__, _on_timer):
+        # A fragment 100 ms after the last flush is flushed at once: stream
+        # until one is buffered, whatever the load.
+        for n in range(50):
+            printer.print(f"{n} ", type="bash_stream")
+            streamed += f"{n} "
+            with printer._bash_lock:
+                state = printer._bash_states[task_id]
+                if state.buffer:
+                    timer = state.timer
+                    break
+        else:
+            raise AssertionError("no fragment stayed buffered")
+        yield streamed
+    if timer is not None:
+        timer.join(10)
+        assert not timer.is_alive(), "the flush timer did not finish"
+
+
+def _assert_flushed_before_result(events: list[dict[str, Any]], streamed: str) -> None:
+    """Assert *events* end with ``result``, every text streamed by the task before it."""
+    types = [e["type"] for e in events]
+    assert "result" in types, types
+    assert types[types.index("result") + 1 :] == [], f"after result: {types}"
+    output = [e for e in events if e["type"] == "system_output"]
+    assert "".join(e["text"] for e in output) == streamed, output
+    assert all(e.get("taskId") == _TASK for e in output), output
+
+
+def _check_terminal_flush(printer: TaskCapturePrinter, finish: Callable[[], None]) -> None:
+    """Stream with a tail pending, run *finish* to emit the result, check the order."""
+    printer._thread_local.task_id = _TASK
+    printer.start_recording()
+    with _pending_output(printer, _TASK) as streamed:
+        finish()
+        _assert_flushed_before_result(printer.captured, streamed)
+    _assert_flushed_before_result(printer.captured, streamed)  # the released timer sent none
+    printer._thread_local.task_id = _TASK
+    _assert_flushed_before_result(printer.stop_recording(), streamed)
 
 
 class TestResultFlushesPendingBashOutput(unittest.TestCase):
     """V5-3: nothing streamed by the task lands after its ``result``."""
 
     def test_no_system_output_after_result(self) -> None:
-        printer = _CapturingPrinter()
-        printer._thread_local.task_id = _TASK
-        printer.start_recording()
-        printer.print("Bash", type="tool_call", tool_input={"command": "echo"})
-        printer.print("first ", type="bash_stream")
-        printer.print("second", type="bash_stream")
-        printer.print("done", type="result")
-        time.sleep(0.4)
-        recorded = printer.stop_recording()
-        for events in (printer.captured, recorded):
-            types = [e["type"] for e in events]
-            self.assertIn("result", types)
-            self.assertEqual(
-                types[types.index("result") + 1 :], [], f"events after result: {types}"
-            )
-            streamed = "".join(e["text"] for e in events if e["type"] == "system_output")
-            self.assertEqual(streamed, "first second")
+        printer = TaskCapturePrinter()
+        _check_terminal_flush(printer, functools.partial(printer.print, "done", type="result"))
+
+
+def _fail(server: AgentServer) -> None:
+    """Emit the runner's own failure result of the task, from a thread bound to no task."""
+    server.printer._thread_local.task_id = ""
+    server._broadcast_failure_result(
+        agent=None, result_summary="Task stopped by user",
+        task_history_id=_TASK, tab_id="v5-tab",
+    )
 
 
 class TestRunnerFailureResultFlushesPendingBashOutput(unittest.TestCase):
@@ -80,34 +120,13 @@ class TestRunnerFailureResultFlushesPendingBashOutput(unittest.TestCase):
     by the thread.
     """
 
-    def _streamed_then_failed(self, task_id: str) -> _CapturingPrinter:
-        printer = _CapturingPrinter()
-        printer._thread_local.task_id = task_id
-        printer.start_recording()
-        printer.print("Bash", type="tool_call", tool_input={"command": "echo"})
-        printer.print("first ", type="bash_stream")
-        printer.print("second", type="bash_stream")
-        printer._thread_local.task_id = ""
-        AgentServer(printer)._broadcast_failure_result(
-            agent=None, result_summary="Task stopped by user",
-            task_history_id=task_id, tab_id="v5-tab",
-        )
-        time.sleep(0.4)
-        return printer
-
     def test_no_system_output_after_the_runner_result(self) -> None:
-        printer = self._streamed_then_failed(_TASK)
-        printer._thread_local.task_id = _TASK
-        recorded = printer.stop_recording()
-        for events in (printer.captured, recorded):
-            types = [e["type"] for e in events]
-            self.assertEqual(types[types.index("result") + 1 :], [], f"after result: {types}")
-            streamed = [e for e in events if e["type"] == "system_output"]
-            self.assertEqual("".join(e["text"] for e in streamed), "first second")
-            self.assertTrue(all(e.get("taskId") == _TASK for e in streamed), streamed)
+        printer = TaskCapturePrinter()
+        server = AgentServer(printer)  # built before the output streams: no gap opens
+        _check_terminal_flush(printer, functools.partial(_fail, server))
 
     def test_a_task_without_streamed_output_just_gets_the_result(self) -> None:
-        printer = _CapturingPrinter()
+        printer = TaskCapturePrinter()
         AgentServer(printer)._broadcast_failure_result(
             agent=None, result_summary="Task failed: boom",
             task_history_id="v5-no-bash", tab_id="v5-tab",
@@ -125,26 +144,37 @@ class TestResultReadsOffsetsAtomically(unittest.TestCase):
     """V5-4: cost, tokens and steps of one event come from one generation."""
 
     def test_offsets_written_mid_event_do_not_mix(self) -> None:
-        printer = _CapturingPrinter()
+        printer = TaskCapturePrinter()
         printer.set_usage_offsets(_TASK, 1.0, 1, 1)
+        # One rendezvous: the emitter held at a second, separate offset read
+        # (unfixed) or the emitter done (fixed: one locked read, no hold).
+        rendezvous = threading.Event()
 
         def emit_result() -> None:
             printer._thread_local.task_id = _TASK
-            printer.print(
-                "done", type="result", total_tokens=0, cost="$0.0000", step_count=0, cost_usd=0.0,
-            )
+            try:
+                printer.print(
+                    "done", type="result",
+                    total_tokens=0, cost="$0.0000", step_count=0, cost_usd=0.0,
+                )
+            finally:
+                rendezvous.set()
 
         def second_read(frame_locals: dict[str, Any]) -> bool:
-            return frame_locals.get("offsets") is printer._tokens_offsets
+            held = frame_locals.get("offsets") is printer._tokens_offsets
+            if held:
+                rendezvous.set()
+            return held
 
         emitter = threading.Thread(target=emit_result, name="v5-emitter", daemon=True)
-        with Pause(JsonPrinter._read_offset.__code__, second_read) as hold:
-            emitter.start()
-            # Unfixed: held between the budget read and the token read.
-            # Fixed: one locked read, the hold never triggers.
-            hold.paused.wait(1)
-            printer.set_usage_offsets(_TASK, 2.0, 2, 2)
-        emitter.join(10)
+        try:
+            with Pause(JsonPrinter._read_offset.__code__, second_read) as hold:
+                emitter.start()
+                self.assertTrue(rendezvous.wait(10), "the emitter neither paused nor finished")
+                printer.set_usage_offsets(_TASK, 2.0, 2, 2)
+                self.assertFalse(hold.expired)
+        finally:
+            emitter.join(10)
         self.assertFalse(emitter.is_alive())
         results = [e for e in printer.captured if e["type"] == "result"]
         self.assertEqual(len(results), 1)

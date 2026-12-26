@@ -19,6 +19,7 @@ when AWS credentials are in the environment and is skipped otherwise.
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Callable
 from typing import Any
@@ -48,8 +49,12 @@ from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOp
 from kiss.tests.core.models.test_bedrock_claude import (
     _LIVE_AWS,
     _LIVE_CREDENTIALS,
+    HANGING_HELPER_CASES,
+    SH_HELPER,
     _reloaded_catalog,
     _set_aws,
+    check_a_hanging_helper_ends,
+    credential_helper,
 )
 from kiss.tests.core.models.test_openai_compatible_model2 import (
     _ECHO_TOOL_CHAT_SCHEMA,
@@ -340,6 +345,25 @@ def test_no_credentials_is_reported_before_any_request(monkeypatch) -> None:
         assert server.requests == []
 
 
+@SH_HELPER
+@HANGING_HELPER_CASES
+def test_a_credential_helper_that_hangs_is_ended(
+    answers: int, expires_in: float, stopped: bool, monkeypatch, tmp_path
+) -> None:
+    """A profile's ``credential_process`` command that prints no credentials is ended.
+
+    At its deadline or at the task's Stop, wherever botocore waited for
+    it without a timeout: asked for the first credentials while the
+    client is built, on the task's thread, and for new ones while a
+    request is signed, on the thread that sends it.
+    """
+    log = credential_helper(monkeypatch, tmp_path, answers, expires_in)
+    with _bedrock_endpoint(monkeypatch) as server:
+        turn = functools.partial(_text_turn, _ASTRA)
+        check_a_hanging_helper_ends(turn, log, answers, stopped, monkeypatch)
+        assert server.requests == []
+
+
 def test_endpoint_follows_the_region_and_the_client_its_credentials(monkeypatch) -> None:
     """The runtime endpoint of AWS_REGION (us-east-1 when unset); one client per credentials."""
     monkeypatch.delenv(BASE_URL_ENV_VAR, raising=False)
@@ -522,6 +546,7 @@ def test_set_model_keeps_the_bedrock_endpoint_to_bedrock_gpt_models(monkeypatch)
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.live_api
 @pytest.mark.skipif(not _LIVE_CREDENTIALS, reason="no Bedrock credentials in the environment")
 def test_live_bedrock_gpt_tool_turn(monkeypatch) -> None:
     """One real tool-calling turn on Bedrock's GPT-6 Luna cross-region profile.

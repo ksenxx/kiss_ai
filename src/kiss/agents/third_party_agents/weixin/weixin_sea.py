@@ -34,7 +34,6 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
-from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -50,6 +49,7 @@ from kiss.agents.third_party_agents._account_inbox import (
     sign_in_id,
 )
 from kiss.agents.third_party_agents._backend_utils import (
+    DeadlineRequestHandler,
     ThreadedHTTPServer,
     announced_length,
     drain_request_body,
@@ -245,8 +245,8 @@ class WeixinChannelBackend(InboxBackend):
         """Start the WeChat callback HTTP server on the configured port."""
         backend = self
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
+        class Handler(DeadlineRequestHandler):  # a sender that stalls or trickles is dropped
+            def do_GET(self) -> None:  # noqa: N802 - http.server naming
                 """Answer the WeChat URL verification handshake."""
                 params = parse_qs(urlparse(self.path).query)
                 signature = params.get("signature", [""])[0]
@@ -264,7 +264,7 @@ class WeixinChannelBackend(InboxBackend):
                 self.end_headers()
                 self.wfile.write(body)
 
-            def do_POST(self) -> None:
+            def do_POST(self) -> None:  # noqa: N802 - http.server naming
                 """Authenticate and keep an inbound plaintext WeChat XML message.
 
                 A rejection path with a parseable ``Content-Length``

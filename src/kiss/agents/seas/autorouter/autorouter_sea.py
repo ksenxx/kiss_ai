@@ -50,9 +50,9 @@ own task history shows about each model's cost, speed and reliability, at
 most ``tier_routing.EVIDENCE_MAX_CHARS`` characters of it
 (:func:`~kiss.agents.seas.tier_routing.observed_evidence`
 cuts a longer file at a line boundary).
-The file is rewritten from ``$KISS_HOME/history.db`` outside this file (so
-refreshing the evidence never edits this SEA), and the protocol treats it
-as the posterior over the tier-order prior.
+The file is rewritten from ``$KISS_HOME/history.db`` and the ``events.db``
+beside it outside this file (so refreshing the evidence never edits this
+SEA), and the protocol treats it as the posterior over the tier-order prior.
 
 ``settings()`` (a sequential ``worker`` that picks its model per run) and
 the methods ``system_prompt()`` / ``register_as_model()`` /

@@ -16,15 +16,14 @@
 
 from __future__ import annotations
 
-import inspect
+import dis
+import os
 import subprocess
 import sys
 import threading
 import time
 import tracemalloc
-from collections.abc import Callable
 from pathlib import Path
-from types import CodeType
 
 import pytest
 
@@ -39,33 +38,58 @@ from kiss.server.explorer import (
     git_file_diff,
     git_show,
 )
+from kiss.tests.agents.sorcar.conftest import flock_held_by_peer
 from kiss.tests.conftest import posix_only
 
-#: Holds the flock on the file named on the command line until its stdin has a line.
-_HOLD_FLOCK = """\
-import fcntl, sys
-lock = open(sys.argv[1], "a+")
-fcntl.flock(lock, fcntl.LOCK_EX)
-print("held", flush=True)
-sys.stdin.readline()
-"""
-
+#: The caller's environment (PATH and the platform's variables) without
+#: its ``GIT_*`` settings, with a fixed identity and no user/system config.
 _ENV = {
+    **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
     "GIT_AUTHOR_NAME": "t",
     "GIT_AUTHOR_EMAIL": "t@x",
     "GIT_COMMITTER_NAME": "t",
     "GIT_COMMITTER_EMAIL": "t@x",
-    "HOME": "/nonexistent",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
 }
+
+#: The line of ``git_action``'s ``with repo_lock(...)`` statement, from its bytecode.
+_LOCK_LINE = next(
+    ins.positions.lineno for ins in dis.get_instructions(git_action)
+    if ins.argval == "repo_lock" and ins.positions is not None
+)
 
 
 def _git(repo: Path, *args: str) -> str:
-    """Run git in *repo* and return its stdout, raising on failure."""
+    """Run git in *repo* and return its stdout, raising on failure or after 60 s."""
     result = subprocess.run(
         ["git", "-C", str(repo), *args],
-        capture_output=True, text=True, check=True, env=_ENV,
+        capture_output=True, text=True, check=True, env=_ENV, timeout=60,
     )
     return result.stdout.strip()
+
+
+def _parked_at_the_lock(thread: threading.Thread) -> bool:
+    """Whether *thread* stays parked on ``git_action``'s lock acquisition (up to 10 s to get there).
+
+    A thread parked in the lock's (C) acquire has ``git_action``'s own
+    frame as its innermost Python frame, on the ``with repo_lock(``
+    line, for as long as the holder keeps the lock; anywhere else it is
+    inside a callee (git runs through subprocess) or past the lock and
+    gone.  Twenty samples in a row there is the proof.
+    """
+    stable = 0
+    deadline = time.monotonic() + 10
+    while stable < 20 and time.monotonic() < deadline:
+        time.sleep(0.01)
+        frame = sys._current_frames().get(thread.ident or -1)
+        parked = (
+            frame is not None
+            and frame.f_code is git_action.__code__
+            and frame.f_lineno == _LOCK_LINE
+        )
+        stable = stable + 1 if parked else 0
+    return stable == 20
 
 
 def _commit(repo: Path, message: str) -> str:
@@ -101,44 +125,23 @@ class TestGitActionLock:
         sha = _git(repo, "rev-parse", "HEAD")
         linked = tmp_path / "linked"
         _git(repo, "worktree", "add", "-q", str(linked), "-b", "side")
-        held = threading.Event()
-        release = threading.Event()
-
-        def hold_main_lock() -> None:
-            with repo_lock(repo):
-                held.set()
-                release.wait(10)
-
-        holder = threading.Thread(target=hold_main_lock, daemon=True)
-        holder.start()
-        assert held.wait(10)
         result: dict[str, object] = {}
 
         def run_action() -> None:
             result.update(git_action(str(linked), "checkoutDetached", sha))
 
+        # The test thread holds the lock: leaving the ``with`` always
+        # releases it, so no holder thread can outlive a failed check.
         action = threading.Thread(target=run_action, daemon=True)
         try:
-            action.start()
-            # Meet the action at its lock acquisition: a thread parked in
-            # the lock's (C) acquire has ``git_action``'s own frame as its
-            # innermost Python frame, on the ``with repo_lock(`` line, for
-            # as long as the holder keeps the lock; anywhere else it is
-            # inside a callee (git runs through subprocess) or past the
-            # lock and gone.
-            lock_line = _source_line(git_action, "with repo_lock(")
-            stable = 0
-            deadline = time.monotonic() + 10
-            while stable < 20 and time.monotonic() < deadline:
-                time.sleep(0.01)
-                line = _innermost_line(action, git_action.__code__)
-                stable = stable + 1 if line == lock_line else 0
-            assert stable == 20, "git_action is not waiting for the lock"
-            assert result == {}
+            with repo_lock(repo):
+                action.start()
+                assert _parked_at_the_lock(action), "git_action is not waiting for the lock"
+                assert result == {}
         finally:
-            release.set()
-            action.join(10)
-            holder.join(10)
+            if action.ident is not None:
+                action.join(30)
+        assert not action.is_alive()
         assert result.get("ok") is True, result
         assert _git(linked, "rev-parse", "HEAD") == sha
         assert _git(linked, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"  # detached
@@ -185,9 +188,9 @@ class TestGitActionLock:
             for branch, where in ("side", "../linked"), ("task", ".kiss-worktrees/kiss_wt-1"):
                 _git(tmp_path / "main", "worktree", "add", "-q", where, "-b", branch)
         elif layout == "symlinked":
-            kept = tmp_path / "storage" / ".kiss-worktrees"
-            kept.mkdir(parents=True)
-            (repo / ".kiss-worktrees").symlink_to(kept, target_is_directory=True)
+            storage = tmp_path / "storage" / ".kiss-worktrees"
+            storage.mkdir(parents=True)
+            (repo / ".kiss-worktrees").symlink_to(storage, target_is_directory=True)
             _git(repo, "worktree", "add", "-q", ".kiss-worktrees/kiss_wt-1", "-b", "task")
         else:
             _git(tmp_path, "clone", "-q", "--bare", str(repo), "bare.git")
@@ -195,32 +198,24 @@ class TestGitActionLock:
                 added = str(tmp_path / name)
                 _git(tmp_path / "bare.git", "worktree", "add", "-q", added, "-b", name)
         sha = _git(tmp_path / actor, "rev-parse", "HEAD")
-        held = threading.Event()
-        release = threading.Event()
-
-        def transaction() -> None:
-            with repo_lock(tmp_path / holder):
-                held.set()
-                release.wait(30)
-
         result: dict[str, object] = {}
 
         def run_action() -> None:
             result.update(git_action(str(tmp_path / actor), "createTag", sha, "v1"))
 
-        merging = threading.Thread(target=transaction, daemon=True)
-        merging.start()
-        assert held.wait(10)
+        # The test thread is the transaction: leaving the ``with`` always
+        # releases the lock, so no holder thread can outlive a failed check.
         action = threading.Thread(target=run_action, daemon=True)
-        action.start()
         try:
-            action.join(1.0)
-            assert action.is_alive() and result == {}, "the action ran inside the transaction"
-            assert _git(tmp_path / actor, "tag", "--list") == ""
+            with repo_lock(tmp_path / holder):
+                action.start()
+                assert _parked_at_the_lock(action), "the action did not wait for the transaction"
+                assert result == {}, "the action ran inside the transaction"
+                assert _git(tmp_path / actor, "tag", "--list") == ""
         finally:
-            release.set()
-            action.join(30)
-            merging.join(10)
+            if action.ident is not None:
+                action.join(30)
+        assert not action.is_alive()
         assert result.get("ok") is True, result
         assert _git(tmp_path / actor, "tag", "--list") == "v1"
 
@@ -235,35 +230,11 @@ class TestGitActionLock:
         """
         monkeypatch.setattr(git_worktree, "PROCESS_LOCK_TIMEOUT_SECONDS", 0.5)
         sha = _git(repo, "rev-parse", "HEAD")
-        peer = subprocess.Popen(
-            [sys.executable, "-c", _HOLD_FLOCK, str(repo / ".git" / "kiss-reclaim.lock")],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-        )
-        assert peer.stdin is not None and peer.stdout is not None
-        try:
-            assert peer.stdout.readline().strip() == "held"
+        with flock_held_by_peer(repo / ".git" / "kiss-reclaim.lock"):
             busy = git_action(str(repo), "createTag", sha, "v1")
             assert "still using this repository" in str(busy.get("error")), busy
             assert _git(repo, "tag", "--list") == ""
-        finally:
-            peer.stdin.write("\n")
-            peer.stdin.close()
-            peer.wait(timeout=10)
         assert git_action(str(repo), "createTag", sha, "v1").get("ok") is True
-
-
-def _innermost_line(thread: threading.Thread, code: CodeType) -> int | None:
-    """The line *thread* is on when its innermost Python frame runs *code*, else None."""
-    frame = sys._current_frames().get(thread.ident or -1)
-    if frame is None or frame.f_code is not code:
-        return None
-    return frame.f_lineno
-
-
-def _source_line(function: Callable[..., object], text: str) -> int:
-    """The number of the first line of *function* containing *text*."""
-    lines, first = inspect.getsourcelines(function)
-    return first + next(i for i, line in enumerate(lines) if text in line)
 
 
 class TestStreamedOutput:
@@ -271,14 +242,23 @@ class TestStreamedOutput:
 
     def test_git_file_at_streams_a_huge_blob(self, repo: Path) -> None:
         line = "x" * 1023 + "\n"
-        (repo / "big.txt").write_text(line * (32 * 1024))  # 32 MiB
+        (repo / "big.txt").write_text(line * (32 * 1024), newline="\n")  # 32 MiB
         sha = _commit(repo, "big")
-        tracemalloc.start()
+        # Measured from here, whether or not the caller already traces
+        # (``-X tracemalloc``): a session this test did not start is
+        # only reset, never stopped.
+        started = not tracemalloc.is_tracing()
+        if started:
+            tracemalloc.start()
+        tracemalloc.reset_peak()
         try:
+            base, _ = tracemalloc.get_traced_memory()
             reply = git_file_at(str(repo), sha, "big.txt")
             _, peak = tracemalloc.get_traced_memory()
+            peak -= base
         finally:
-            tracemalloc.stop()
+            if started:
+                tracemalloc.stop()
         assert reply["truncated"] is True
         # The first GIT_SHOW_MAX_BYTES of the blob, byte for byte.
         assert reply["text"] == (line * (32 * 1024))[:GIT_SHOW_MAX_BYTES]
@@ -367,7 +347,7 @@ class TestStreamedOutputIsGitsOutput:
 
     def test_a_failing_git_is_an_error_not_content(self, repo: Path) -> None:
         base = _git(repo, "rev-parse", "HEAD")
-        (repo / "latin.txt").write_text("plain\n")
+        (repo / "latin.txt").write_text("plain\n", newline="\n")
         (repo / ".gitattributes").write_text("latin.txt diff=broken\n")
         sha = _commit(repo, "broken textconv")
         _git(repo, "config", "diff.broken.textconv", "missing-test-textconv-command")

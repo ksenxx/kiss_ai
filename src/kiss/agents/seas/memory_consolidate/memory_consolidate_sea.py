@@ -45,6 +45,7 @@ from kiss.agents.seas.memory_jobs import (
     ModelCalls,
     count_option,
     json_objects,
+    numbered_verdicts,
     option,
 )
 from kiss.agents.sorcar.sorcar_agent import _memory_settings, _persisted_task_id
@@ -139,8 +140,6 @@ Answer with a JSON list only, [] when nothing is lost: [{{"fact": "<the lost fac
 </merged>
 """
 
-MERGED_RE = re.compile(r"\s*TITLE:[ \t]*([^\n]+)\n+SUMMARY:[ \t]*([^\n]+)\n+(.*\S)", re.DOTALL)
-
 SYSTEM_PROMPT = """\
 You run the memory consolidation job. Call consolidate_memory() exactly once: it does the \
 whole job as the options in the task text say. Then call finish with its report as \
@@ -181,6 +180,22 @@ def family_text(family: consolidate.Family) -> str:
     )
 
 
+def merged_page(reply: str) -> tuple[str, str, str] | None:
+    """Return the ``(title, summary, body)`` of a merge *reply*; ``None`` when it is none.
+
+    A ``TITLE:`` line, a ``SUMMARY:`` line and the body, blank lines allowed between
+    them, none of the three empty.  Read line by line: the pattern this replaced took
+    cubic time on a reply of padded headers without a body.
+    """
+    head, _, rest = reply.lstrip().partition("\n")
+    second, _, body = rest.lstrip("\n").partition("\n")
+    if not head.startswith("TITLE:") or not second.startswith("SUMMARY:"):
+        return None
+    parts = (head.removeprefix("TITLE:"), second.removeprefix("SUMMARY:"), body)
+    title, summary, body = (part.strip() for part in parts)
+    return (title, summary, body) if title and summary and body else None
+
+
 def examine(calls: ModelCalls, family: consolidate.Family) -> Verdict:
     """Have the models write the page that replaces *family* and check that it loses no fact.
 
@@ -192,10 +207,10 @@ def examine(calls: ModelCalls, family: consolidate.Family) -> Verdict:
     reply = calls.ask(calls.model, MERGE_PROMPT.format(limit=MAX_PAGE_BYTES, pages=pages))
     if reply.strip().strip(".").upper() == "SEPARATE":
         return Verdict(reason="separate records", final=True)
-    match = MERGED_RE.match(reply)
-    if match is None:
+    merged = merged_page(reply)
+    if merged is None:
         return Verdict(reason="the merge reply could not be used")
-    title, summary, body = (part.strip() for part in match.groups())
+    title, summary, body = merged
     size = len("\n".join((title, summary, body)).encode("utf-8"))
     if size > MAX_PAGE_BYTES:
         return Verdict(reason=f"the merged page is too large ({size} bytes)", final=True)
@@ -203,18 +218,17 @@ def examine(calls: ModelCalls, family: consolidate.Family) -> Verdict:
         calls.judge,
         QUESTIONS_PROMPT.format(per_page=QUESTIONS_PER_PAGE, most=MAX_QUESTIONS, pages=pages),
     )
-    questions = [q for q in json_objects(asked) or [] if q.get("q") and q.get("a")]
-    questions = questions[:MAX_QUESTIONS]
+    # Text in both fields: a number or a list as a question failed the join of the list.
+    questions = [
+        q for q in json_objects(asked) or []
+        if all(isinstance(q.get(key), str) and q[key].strip() for key in ("q", "a"))
+    ][:MAX_QUESTIONS]
     if not questions:
         return Verdict(reason="no questions could be written to check the merge")
     listed = "\n".join(f"{n}. Q: {q['q']}\n   A: {q['a']}" for n, q in enumerate(questions, 1))
     page = f"title: {title}\nsummary: {summary}\n\n{body}"
-    judged = json_objects(calls.ask(calls.judge, JUDGE_PROMPT.format(page=page, questions=listed)))
-    # Every verdict given on a question counts: one judged twice is not judged by the last.
-    given: dict[str, set[str]] = {}
-    for item in judged or []:
-        given.setdefault(str(item.get("n")), set()).add(str(item.get("verdict")))
-    verdicts = [given.get(str(n), set()) for n in range(1, len(questions) + 1)]
+    judged = calls.ask(calls.judge, JUDGE_PROMPT.format(page=page, questions=listed))
+    verdicts = numbered_verdicts(judged, len(questions))
     lost = [q["q"] for q, said in zip(questions, verdicts) if said & {"DIFFERENT", "ABSENT"}]
     if lost:
         reason = f"{len(lost)} of {len(questions)} facts not kept ({'; '.join(lost[:3])})"
@@ -243,7 +257,11 @@ def list_merges(indexes: dict[str, VectorIndex]) -> str:
     lines = []
     for memory, index in indexes.items():
         for record in consolidate.merges(index.memory):
-            state = f"restored {record['restored']}" if "restored" in record else "in place"
+            state = "in place"
+            if "restored" in record:
+                state = f"restored {record['restored']}"
+            elif "restoring" in record:
+                state = f"restore started {record['restoring']}, not finished"
             lines.append(
                 f"- `{qualified(memory, record['id'])}`: {', '.join(record['members'])} "
                 f"into {record['target']} ({state})"

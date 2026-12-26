@@ -26,6 +26,7 @@ from typing import Any
 
 from kiss.server.server import AgentServer
 from kiss.tests.server.conftest import init_repo, run_git
+from kiss.tests.server.parallel_agent_harness import CapturePrinter, OfflineFastModel
 
 
 class TestManualCommitAfterWorktreeCleanup(unittest.TestCase):
@@ -33,6 +34,7 @@ class TestManualCommitAfterWorktreeCleanup(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-stale-wt-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.repo = str(Path(self.tmpdir) / "repo")
         Path(self.repo).mkdir(parents=True, exist_ok=True)
         init_repo(self.repo)
@@ -41,27 +43,22 @@ class TestManualCommitAfterWorktreeCleanup(unittest.TestCase):
             Path(self.repo) / ".kiss-worktrees" / "kiss_wt-1781574606-49147541",
         )
 
-        self.server = AgentServer()
+        # The commit message comes from the real generator with every
+        # provider hidden: its fallback subject, no network call.
+        self.enterContext(OfflineFastModel())
+        self.printer = CapturePrinter()
+        self.server = AgentServer(self.printer)
         self.server.work_dir = self.repo
-        self.events: list[dict[str, Any]] = []
-
-        def capture(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
 
         Path(self.repo, "edited.txt").write_text("dirty content\n")
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def _last_done_event(self) -> dict[str, Any]:
-        for ev in reversed(self.events):
-            if ev.get("type") == "autocommit_done":
-                return ev
-        raise AssertionError(
-            f"No autocommit_done event captured. Events: {self.events}",
-        )
+        done = self.printer.events_of_type("autocommit_done")
+        if not done:
+            raise AssertionError(
+                f"No autocommit_done event captured. Events: {self.printer.captured}",
+            )
+        return done[-1]
 
     def test_commit_via_stale_worktree_path_uses_parent_repo(self) -> None:
         """A stale path below ``.kiss-worktrees/kiss_wt-…``

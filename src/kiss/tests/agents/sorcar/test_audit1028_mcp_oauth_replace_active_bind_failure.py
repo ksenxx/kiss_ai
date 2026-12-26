@@ -13,7 +13,6 @@ in the middle of a replacement).
 from __future__ import annotations
 
 import json
-import socket
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -21,7 +20,7 @@ import pytest
 
 from kiss.agents.sorcar.mcp_oauth import MCPLoginSession, make_mcp_auth_tools
 from kiss.agents.sorcar.mcp_servers import MCPServerConfig
-from kiss.tests.conftest import find_free_port
+from kiss.tests.conftest import find_free_port, occupy_loopback_port
 
 
 @pytest.fixture
@@ -59,14 +58,8 @@ def test_bind_failure_unpublishes_the_cancelled_session(
     assert first.wait(10.0)
     assert MCPLoginSession.active("deadmcp") is first
 
-    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        blocker.bind(("127.0.0.1", mcp_redirect_port))
-        blocker.listen(1)
-        with pytest.raises(OSError):
-            MCPLoginSession.start(cfg, wait_seconds=1.0)
-    finally:
-        blocker.close()
+    with occupy_loopback_port(mcp_redirect_port), pytest.raises(OSError):
+        MCPLoginSession.start(cfg, wait_seconds=1.0)
 
     assert first._cancelled
     assert MCPLoginSession.active("deadmcp") is None

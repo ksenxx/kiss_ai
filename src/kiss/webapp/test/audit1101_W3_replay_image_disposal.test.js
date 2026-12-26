@@ -30,7 +30,6 @@ const {
   stubRaf,
   ofType,
   readyTabId,
-  settle,
 } = require('./simplify2_harness');
 const {
   bootParallelRun,
@@ -38,8 +37,9 @@ const {
 } = require('./subagent_tab_helpers');
 const {makeRunner} = require('./ui_antipattern_harness');
 
-const {test, report} = makeRunner();
+// The runner closes the pages a test built when it has ended.
 const pages = [];
+const {test, report} = makeRunner({windows: pages});
 
 /** A page whose IntersectionObserver records its registrations. */
 function pageWithObserver() {
@@ -257,9 +257,17 @@ async function main() {
     );
     const [img] = lazyImages(observer, parentId);
     assert.ok(img.isConnected, 'on screen again');
-    observer.callback([{target: img, isIntersecting: true}]);
-    const req = ofType(posted, 'getReplayImage').pop();
-    assert.ok(req && req.tabId === parentId, 'the shown picture is asked for');
+    // One batch may report the same picture twice: it is asked for once,
+    // so no second answer can mark the shown picture missing.
+    const asked = posted.length;
+    observer.callback([
+      {target: img, isIntersecting: true},
+      {target: img, isIntersecting: true},
+    ]);
+    const reqs = ofType(posted.slice(asked), 'getReplayImage');
+    assert.strictEqual(reqs.length, 1, 'BUG: the picture is asked for twice');
+    const req = reqs[0];
+    assert.ok(req.tabId === parentId, 'the shown picture is asked for');
     send(win, {
       type: 'replayImage',
       token: req.token,
@@ -429,8 +437,6 @@ async function main() {
   });
 
   report('audit1101_W3_replay_image_disposal');
-  await settle();
-  for (const win of pages) win.close();
 }
 
 main().catch(err => {

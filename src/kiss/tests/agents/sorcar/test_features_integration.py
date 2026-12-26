@@ -55,13 +55,18 @@ class TestWebBrowserToggle:
         assert agent.web_use_tool is None
 
     def test_web_tools_true_has_browser_tools(self) -> None:
-        """When web_tools=True, _setup_tools includes every browser tool."""
-        agent = SorcarAgent("with-web")
+        """When web_tools=True, _setup_tools includes every browser tool,
+        and the tool's own surface (the owner's) is exactly
+        ``BROWSER_TOOL_NAMES``: a tool added to ``WebUseTool`` but left
+        out of the list fails here."""
+        agent = SorcarAgent("with-web")  # its web_use_tool starts as None
         agent._use_web_tools = True
-        agent.web_use_tool = None
-        tools = agent._get_tools()
-        tool_names = {t.__name__ for t in tools}
-        assert _EXPECTED_BROWSER_TOOLS <= tool_names
+        tool_names = {t.__name__ for t in agent._get_tools()}
         assert agent.web_use_tool is not None
-        agent.web_use_tool.close()
-        agent.web_use_tool = None
+        try:
+            surface = {t.__name__ for t in agent.web_use_tool.get_tools()}
+            assert surface == set(BROWSER_TOOL_NAMES)
+            assert surface <= tool_names
+        finally:
+            agent.web_use_tool.close()
+            agent.web_use_tool = None

@@ -30,8 +30,6 @@ consecutive empty (whitespace-only, no tool-calls) responses, raise a
 from __future__ import annotations
 
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 import pytest
@@ -40,6 +38,7 @@ from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import KISSError
 from kiss.core.models import model_families
 from kiss.core.models.model_info import MODEL_INFO
+from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
 
 # A routed name: it has no OpenRouter twin, so after the empty turns the
 # loop raises instead of switching to a real fallback model (which it
@@ -113,22 +112,33 @@ def _tool_call_response(call_id: str, name: str, args: dict[str, Any]) -> dict[s
     }
 
 
-class _AlwaysEmptyHandler(BaseHTTPRequestHandler):
-    """Always responds with an empty assistant turn (no text, no tool_calls)."""
+def _always_empty(_request: Request) -> Reply:
+    """Answer every request with an empty assistant turn (no text, no tool_calls)."""
+    return Reply(json_body=_empty_assistant_response())
 
-    def do_POST(self) -> None:  # noqa: N802
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length:
-            self.rfile.read(content_length)
-        body = json.dumps(_empty_assistant_response()).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+def _tool_results(request: Request) -> list[str]:
+    """Return the contents of the ``role="tool"`` messages of *request*."""
+    return [m["content"] for m in request.body["messages"] if m.get("role") == "tool"]
+
+
+def _tool_call_then_empty(request: Request) -> Reply:
+    """Call ``run_command`` until a request carries its result, then answer empty."""
+    if _tool_results(request):
+        return Reply(json_body=_empty_assistant_response())
+    return Reply(json_body=_tool_call_response("call_ls", "run_command", {"command": "echo hi"}))
+
+
+def run_command(command: str) -> str:
+    """Pretend to run a shell command.
+
+    Args:
+        command: The command line.
+
+    Returns:
+        ``ran: <command>``.
+    """
+    return f"ran: {command}"
 
 
 class TestEmptyResponseSilentDeath:
@@ -138,12 +148,7 @@ class TestEmptyResponseSilentDeath:
         """When the model only ever returns empty assistant turns, the agent
         must raise a visible ``KISSError`` instead of silently returning the
         empty string (which downstream renders as ``"(no result)"``)."""
-        server = HTTPServer(("127.0.0.1", 0), _AlwaysEmptyHandler)
-        port = server.server_address[1]
-        t = threading.Thread(target=server.serve_forever, daemon=True)
-        t.start()
-
-        try:
+        with ScriptedOpenAIServer(_always_empty, joined=True) as server:
             agent = KISSAgent("test-always-empty")
             with pytest.raises(KISSError) as excinfo:
                 agent.run(
@@ -152,10 +157,7 @@ class TestEmptyResponseSilentDeath:
                     max_steps=20,
                     max_budget=1.0,
                     verbose=False,
-                    model_config={
-                        "base_url": f"http://127.0.0.1:{port}/v1",
-                        "api_key": "sk-test",
-                    },
+                    model_config={"base_url": server.base_url, "api_key": "sk-test"},
                 )
             msg = str(excinfo.value).lower()
             assert "empty" in msg
@@ -163,8 +165,6 @@ class TestEmptyResponseSilentDeath:
                 f"Agent took {agent.step_count} steps; expected <=2 before "
                 f"raising on consecutive empty responses"
             )
-        finally:
-            server.shutdown()
 
     def test_empty_after_tool_call_raises_kiss_error(self) -> None:
         """Reproduces the exact claude-fable-5 production failure: model
@@ -176,61 +176,26 @@ class TestEmptyResponseSilentDeath:
         — the loop returned ``""`` which rendered as ``"(no result)"`` and
         was persisted as ``"No summary available"``.
         """
-        call_count = [0]
-
-        class _ToolThenEmptyHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
-                content_length = int(self.headers.get("Content-Length", 0))
-                if content_length:
-                    self.rfile.read(content_length)
-                idx = call_count[0]
-                call_count[0] += 1
-                if idx == 0:
-                    resp = _tool_call_response(
-                        "call_ls",
-                        "Bash",
-                        {"command": "echo hi", "description": "test"},
-                    )
-                else:
-                    resp = _empty_assistant_response()
-                body = json.dumps(resp).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                pass
-
-        server = HTTPServer(("127.0.0.1", 0), _ToolThenEmptyHandler)
-        port = server.server_address[1]
-        t = threading.Thread(target=server.serve_forever, daemon=True)
-        t.start()
-
-        try:
+        with ScriptedOpenAIServer(_tool_call_then_empty, joined=True) as server:
             agent = KISSAgent("test-empty-after-tool")
-
-            def _bash(command: str, description: str) -> str:
-                return f"ran: {command}"
-
             with pytest.raises(KISSError) as excinfo:
                 agent.run(
                     model_name=_MODEL,
                     prompt_template="run a command",
-                    tools=[_bash],
+                    tools=[run_command],
                     max_steps=20,
                     max_budget=1.0,
                     verbose=False,
-                    model_config={
-                        "base_url": f"http://127.0.0.1:{port}/v1",
-                        "api_key": "sk-test",
-                    },
+                    model_config={"base_url": server.base_url, "api_key": "sk-test"},
                 )
             msg = str(excinfo.value).lower()
             assert "empty" in msg
             assert agent.step_count <= 3, (
                 f"Agent took {agent.step_count} steps; expected <=3"
             )
-        finally:
-            server.shutdown()
+            # One tool call that really ran, then the two empty turns.
+            requests = server.requests
+            assert len(requests) == 3
+            assert _tool_results(requests[0]) == []
+            [result] = _tool_results(requests[1])
+            assert result.startswith("ran: echo hi\n")

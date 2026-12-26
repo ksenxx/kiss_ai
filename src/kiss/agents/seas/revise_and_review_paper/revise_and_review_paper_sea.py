@@ -55,15 +55,22 @@ from pathlib import Path
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import BaseSea
+from kiss.agents.sorcar.sea_files import installed_sea
 from kiss.core import singularity
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.server.agent_state import current_agent
 
-WRITE_PAPER_SEA = str(Path(__file__).resolve().parents[1] / "write_paper" / "write_paper_sea.py")
-"""Absolute path of the bundled ``/write_paper`` SEA, the writer of every round."""
+WRITE_PAPER_SEA = str(
+    installed_sea(Path(__file__).resolve().parents[1] / "write_paper" / "write_paper_sea.py")
+)
+"""Absolute path of the bundled ``/write_paper`` SEA, the writer of every round: its source,
+or its bytecode where the installation has no source."""
 
-REVIEW_PAPER_SEA = str(Path(__file__).resolve().parents[1] / "review_paper" / "review_paper_sea.py")
-"""Absolute path of the bundled ``/review_paper`` SEA, the reviewer of every round."""
+REVIEW_PAPER_SEA = str(
+    installed_sea(Path(__file__).resolve().parents[1] / "review_paper" / "review_paper_sea.py")
+)
+"""Absolute path of the bundled ``/review_paper`` SEA, the reviewer of every round, as
+:data:`WRITE_PAPER_SEA`."""
 
 VERDICTS = (
     "strong reject",
@@ -162,9 +169,9 @@ Reviews go to `<work dir>/reports/<stem>-round<N>-review.txt`.
    with `.pdf`). If missing or older than the `.tex`, run one writer round for the build.
 3. Stage the PDF, review, then call
    `loop_status("<work dir>/reports/<stem>-round*-review.txt", max_rounds)` and obey it.
-   On CHECK (no readable recommendation), read that review's score lines against the
-   venue's scale, decide the verdict yourself, log it, and call `loop_status` again
-   with `overrides="<round>=<verdict>"`.
+   On CHECK (no readable recommendation), read each named review's score lines against
+   the venue's scale, decide the verdicts yourself, log them, and call `loop_status`
+   again with all of them, `overrides="<round>=<verdict>, ..."`.
 4. On CONTINUE, triage each weakness: a writing fix; an allowed experiment, ablation or
    benchmark (the writer runs it{_SEARCH_ROUTE}); or a ruled-out point, stated in the paper \
 as a limitation that
@@ -387,8 +394,11 @@ Report back in at most 150 words: the output path, the word count, the score lin
 the Recommendation line. The review text itself stays in the file; do not repeat it."""
 
 
-_RECOMMENDATION = re.compile(r"^\s*Recommendation\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
-"""The final ``Recommendation: <verdict>`` line of a review."""
+_RECOMMENDATION = re.compile(
+    r"^[ \t]*Recommendation[ \t]*:[ \t]*(.*?)[ \t]*$", re.IGNORECASE | re.MULTILINE
+)
+"""A ``Recommendation: <verdict>`` line of a review; the verdict stays on its line and may be
+empty."""
 
 _VERDICT_AT_START = re.compile(
     "^[\\s*_\"'`]*(" + "|".join(sorted(VERDICTS, key=len, reverse=True)) + r")(?![a-z])"
@@ -534,10 +544,11 @@ def loop_status(reviews: str, max_rounds: int = DEFAULT_MAX_ROUNDS, overrides: s
             lines.append(f"round {n}: no readable Recommendation line; {detail}")
     if unreadable:
         rounds = ", ".join(str(n) for n in unreadable)
+        items = ", ".join(f"{n}=<verdict>" for n in unreadable)
         lines.append(
             f"CHECK: round {rounds} has no readable Recommendation line. Read the review's "
-            "score lines against the venue's scale, decide the verdict, record it in the "
-            f'log and call loop_status again with overrides="{unreadable[0]}=<verdict>".'
+            "score lines against the venue's scale, decide the verdicts, record them in the "
+            f'log and call loop_status again with all of them: overrides="{items}".'
         )
     else:
         lines.append(_decision(progress, max_rounds))

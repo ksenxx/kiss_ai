@@ -5,6 +5,14 @@
 # add your name here
 # Docker entrypoint: clone the repository, run its install.sh, start kiss-web.
 #
+# A clone of the private repository is a developer's: the install is one
+# with --dev, the clone stays, and kiss-web serves it.  A clone of the
+# public repository gets a customer's install (--customer: also over the
+# install of a container made before the two kinds existed), which
+# deletes the clone (only the binaries of KISS Sorcar stay in the
+# container); kiss-web serves the home directory, and the next start
+# clones again.
+#
 # Environment:
 #   GH_TOKEN             GitHub token; with one the private kiss.git is
 #                        cloned, without one (or when it is not reachable)
@@ -59,6 +67,13 @@ else
     REPO_DIR="$REPO_DIR_FALLBACK"
 fi
 info "REPO_DIR=$REPO_DIR"
+if [ "$REPO_DIR" = "$REPO_DIR_PRIMARY" ]; then
+    MODE="--dev"
+    WORK_DIR="$REPO_DIR"
+else
+    MODE="--customer"
+    WORK_DIR="$HOME"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Install: the app under $APP_DIR, Playwright's Chromium, cloudflared.
@@ -68,7 +83,7 @@ info "REPO_DIR=$REPO_DIR"
 # ---------------------------------------------------------------------------
 step "Running $REPO_DIR/install.sh..."
 export PATH="$HOME/.local/bin:$PATH"
-KISS_SKIP_LAUNCH=1 bash "$REPO_DIR/install.sh" --non-interactive
+KISS_SKIP_LAUNCH=1 bash "$REPO_DIR/install.sh" --non-interactive "$MODE"
 info "install.sh completed"
 
 # ---------------------------------------------------------------------------
@@ -77,12 +92,12 @@ info "install.sh completed"
 #    kiss-web refuses every non-loopback peer while no password is set.
 # ---------------------------------------------------------------------------
 step "Configuring the webapp password..."
-PASSWORD_LINE=$(python3 "$REPO_DIR/src/kiss/scripts/remote_config.py" \
-    "$KISS_HOME/config.json" "$REPO_DIR" "${KISS_WEB_PASSWORD:-}")
+PASSWORD_LINE=$("$APP_DIR/.venv/bin/python" -m kiss.scripts.remote_config \
+    "$KISS_HOME/config.json" "$WORK_DIR" "${KISS_WEB_PASSWORD:-}")
 info "Webapp password: ${PASSWORD_LINE#SORCAR_PASSWORD=}"
 
 # ---------------------------------------------------------------------------
 # 5. Start kiss-web in the foreground (PID 1's child; signals stop it).
 # ---------------------------------------------------------------------------
-info "Starting kiss-web (work dir: $REPO_DIR) on port 8787..."
-exec "$APP_DIR/.venv/bin/kiss-web" --workdir "$REPO_DIR"
+info "Starting kiss-web (work dir: $WORK_DIR) on port 8787..."
+exec "$APP_DIR/.venv/bin/kiss-web" --workdir "$WORK_DIR"

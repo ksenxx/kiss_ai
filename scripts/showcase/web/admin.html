@@ -1,0 +1,304 @@
+<!doctype html>
+<!-- Author: Koushik Sen (ksen@berkeley.edu) -->
+<!-- A made-up back office of the showcase's store, shown live in the Browser tab while
+     the long build of the tour builds it (showcase/remote_browser.py, storyboard.py).
+     Self-contained: no external resource, no real store.  The page has the areas the
+     build has finished by the hour the film shows (data_build.py: built), which the
+     storyboard hands to admin.show; an area that came with the last call is marked new.
+     Nothing moves by itself: no animation, no transition, no timer. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Storefront Admin</title>
+<style>
+  :root {
+    --ink: #1a2233; --muted: #667085; --line: #e3e7ee; --paper: #f5f6fa; --card: #ffffff;
+    --accent: #4338ca; --accent-soft: #eceafd; --good: #157f4b; --good-soft: #e2f4ea;
+    --warn: #b45309; --warn-soft: #fdf0d8; --bad: #b42318; --bad-soft: #fde7e4;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font: 13.5px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: var(--ink); background: var(--paper); overflow: hidden;
+    display: grid; grid-template: 48px minmax(0, 1fr) / 208px minmax(0, 1fr);
+  }
+  header {
+    grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 0 18px;
+    background: #171c2e; color: #fff; font-weight: 700; font-size: 15px;
+  }
+  header .mark { width: 22px; height: 22px; border-radius: 6px; background: #8b83f5;
+    display: grid; place-items: center; font-size: 12px; }
+  header input { margin-left: 18px; flex: 0 1 320px; min-width: 0; height: 30px; border: 0;
+    border-radius: 8px; padding: 0 12px; background: #262d45; color: #c9d0e3; font: inherit;
+    font-weight: 400; font-size: 13px; }
+  header .flag { margin-left: auto; font: 600 11.5px ui-monospace, Menlo, Consolas, monospace;
+    padding: 3px 8px; border-radius: 999px; background: #2c3555; color: #b9c3ff; }
+  header .me { width: 28px; height: 28px; border-radius: 50%; background: #f4b740;
+    color: #3b2a00; display: grid; place-items: center; font-size: 13px; }
+  nav { background: var(--card); border-right: 1px solid var(--line); padding: 14px 10px;
+    display: flex; flex-direction: column; gap: 2px; }
+  nav button { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px;
+    border: 0; border-radius: 8px; background: none; font: inherit; font-weight: 550;
+    color: #38415a; text-align: left; white-space: nowrap; }
+  nav button:hover { background: var(--paper); }
+  nav button.here { background: var(--accent-soft); color: var(--accent); }
+  nav button i { width: 8px; height: 8px; border-radius: 2px; background: currentColor;
+    opacity: .55; }
+  .new { margin-left: auto; font-size: 10px; font-weight: 700; letter-spacing: .04em;
+    text-transform: uppercase; padding: 1px 6px; border-radius: 999px;
+    background: var(--good-soft); color: var(--good); }
+  main { padding: 18px 22px; overflow: hidden; min-width: 0; }
+  section[hidden] { display: none; }
+  h1 { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; font-size: 19px;
+    letter-spacing: -0.01em; }
+  h1 small { font-size: 12.5px; font-weight: 500; color: var(--muted); }
+  h1 .act { margin-left: auto; font: inherit; font-size: 12.5px; font-weight: 600; height: 30px;
+    padding: 0 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--card);
+    color: var(--ink); }
+  h2 { margin: 16px 0 8px; font-size: 13.5px; }
+  .chips { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .chips span { padding: 4px 10px; border-radius: 999px; background: var(--card);
+    border: 1px solid var(--line); font-weight: 550; font-size: 12.5px; color: #38415a; }
+  .chips span.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  table { width: 100%; border-collapse: collapse; background: var(--card);
+    border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th, td { padding: 8px 12px; text-align: left; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  th { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+    background: #fafbfd; border-bottom: 1px solid var(--line); }
+  td { border-bottom: 1px solid #eef0f5; }
+  tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px;
+    font-weight: 600; background: var(--paper); color: #38415a; }
+  .pill.good { background: var(--good-soft); color: var(--good); }
+  .pill.warn { background: var(--warn-soft); color: var(--warn); }
+  .pill.bad { background: var(--bad-soft); color: var(--bad); }
+  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .tile { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px; }
+  .tile b { display: block; font-size: 22px; letter-spacing: -0.02em; }
+  .tile span { color: var(--muted); font-size: 12.5px; }
+  .tile.none b { color: #c3c9d6; }
+  .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .card code { font: 700 15px ui-monospace, Menlo, Consolas, monospace; color: var(--accent); }
+  .card .row { display: flex; align-items: center; gap: 8px; }
+  .card .row > :last-child { margin-left: auto; }
+  .meter { height: 6px; border-radius: 3px; background: #e9ecf3; overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--accent); }
+  .meter.low i { background: #e2882a; }
+  .btn { height: 28px; padding: 0 12px; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--card); font: inherit; font-size: 12.5px; font-weight: 600; }
+  .btn.go { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .split { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 4fr); gap: 14px; }
+  .who { display: flex; align-items: center; gap: 10px; }
+  .who i { width: 34px; height: 34px; border-radius: 50%; background: var(--accent-soft);
+    color: var(--accent); display: grid; place-items: center; font-style: normal;
+    font-weight: 700; }
+  .log { margin: 0; padding: 0; list-style: none; background: var(--card);
+    border: 1px solid var(--line); border-radius: 10px; }
+  .log li { padding: 7px 12px; border-bottom: 1px solid #eef0f5; display: flex; gap: 10px; }
+  .log li:last-child { border-bottom: 0; }
+  .log time { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+  .chart { display: flex; align-items: flex-end; gap: 10px; height: 190px; padding: 14px 16px 0;
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px 10px 0 0; }
+  .chart div { flex: 1; display: flex; flex-direction: column-reverse; }
+  .chart i { display: block; background: var(--accent); }
+  .chart i + i { background: #a9a3f7; border-radius: 4px 4px 0 0; }
+  .days { display: flex; gap: 10px; padding: 6px 16px 10px; background: var(--card);
+    border: 1px solid var(--line); border-top: 0; border-radius: 0 0 10px 10px;
+    color: var(--muted); font-size: 11.5px; }
+  .days span { flex: 1; text-align: center; }
+  .key { margin-left: auto; display: flex; gap: 14px; font-size: 12.5px; font-weight: 500;
+    color: var(--muted); }
+  .key i { display: inline-block; width: 9px; height: 9px; border-radius: 2px;
+    background: var(--accent); margin-right: 5px; }
+  .key span + span i { background: #a9a3f7; }
+  /* Beside the chat the tab is as narrow as a phone: the navigation lies across the top
+     and the tables keep their first columns. */
+  @media (max-width: 700px) {
+    body { grid-template: 44px auto minmax(0, 1fr) / minmax(0, 1fr); }
+    header input, header .flag, .wide, .new { display: none; }
+    header .me { margin-left: auto; }
+    nav { flex-direction: row; border-right: 0; border-bottom: 1px solid var(--line);
+      padding: 6px 8px; overflow: hidden; }
+    nav button { flex: none; height: 28px; padding: 0 8px; }
+    nav button i { display: none; }
+    main { padding: 12px; }
+    .tiles, .cards, .split { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    th, td { padding: 6px 8px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="mark">S</span>Storefront Admin
+  <input value="Search orders, customers, SKUs" readonly aria-label="Search">
+  <span class="flag">admin_v2</span><span class="me">M</span>
+</header>
+<nav aria-label="Areas"></nav>
+<main></main>
+<script>
+(function () {
+  'use strict';
+  const HOME = 'the shell';
+  const pill = (text, kind) => '<span class="pill ' + (kind || '') + '">' + text + '</span>';
+  const rows = (list, cells) => list.map(row => '<tr>' + cells(row) + '</tr>').join('');
+  const head = (title, note, act) => '<h1>' + title + ' <small>' + note + '</small>' +
+    (act ? '<button class="act">' + act + '</button>' : '') + '</h1>';
+  const STATUS = {Paid: 'good', Shipped: '', Unfulfilled: 'warn', 'Refund requested': 'bad'};
+  const ORDERS = [
+    ['#10482', 'Ana Reis', 3, '$184.20', 'Paid', '10:12'],
+    ['#10481', 'Tom Okafor', 1, '$39.00', 'Unfulfilled', '09:58'],
+    ['#10480', 'Mei Tanaka', 5, '$412.75', 'Shipped', '09:41'],
+    ['#10479', 'Lars Holm', 2, '$96.40', 'Refund requested', '09:30'],
+    ['#10478', 'Priya Nair', 1, '$24.99', 'Paid', '09:12'],
+    ['#10477', 'Sam Ortiz', 4, '$230.10', 'Shipped', '08:47'],
+    ['#10476', 'Zoe Blum', 2, '$71.80', 'Unfulfilled', '08:20'],
+    ['#10475', 'Ivan Petrov', 1, '$18.50', 'Paid', '08:02'],
+  ];
+  const REFUNDS = [
+    ['#10479', 'Lars Holm', 'Arrived damaged', '$96.40', 'Full'],
+    ['#10466', 'Nora Diaz', 'Wrong size', '$24.00', 'Partial'],
+    ['#10451', 'Ken Ito', 'Never arrived', '$58.90', 'Full'],
+    ['#10440', 'Ada Moss', 'Changed her mind', '$112.00', 'Full'],
+    ['#10433', 'Raj Mehta', 'Charged twice', '$39.00', 'Full'],
+  ];
+  const STOCK = [
+    ['MUG-WHT-12', 'Ceramic mug, white', 412, 100], ['TEE-BLK-M', 'T-shirt, black, M', 18, 40],
+    ['BAG-CNV-01', 'Canvas tote', 230, 60], ['CAP-NVY-OS', 'Cap, navy', 6, 25],
+    ['NTB-A5-DOT', 'Notebook A5, dotted', 0, 50], ['BTL-STL-75', 'Steel bottle, 750 ml', 141, 40],
+    ['SOCK-GRY-L', 'Socks, grey, L', 22, 30],
+  ];
+  const COUPONS = [
+    ['WELCOME10', '10% off the first order', 412, 1000, 'Active', 'until Dec 31'],
+    ['FREESHIP', 'Free express shipping', 88, 200, 'Active', 'until Dec 15'],
+    ['HOLIDAY25', '25% off everything', 0, 5000, 'Scheduled', 'Dec 20 to Dec 26'],
+    ['VIP15', '15% off for VIP customers', 37, 500, 'Active', 'no end date'],
+    ['BLACKFRI', '30% off everything', 3120, 5000, 'Expired', 'Nov 27 to Nov 30'],
+    ['TEAM50', '50% off for staff', 9, 50, 'Active', 'until Dec 31'],
+  ];
+  const CUSTOMERS = [
+    ['Ana Reis', 14, '$1,912.40', 'VIP'], ['Mei Tanaka', 9, '$1,204.10', 'VIP'],
+    ['Sam Ortiz', 7, '$688.30', 'Newsletter'], ['Lars Holm', 4, '$301.75', ''],
+    ['Priya Nair', 3, '$96.20', 'Newsletter'], ['Tom Okafor', 1, '$39.00', ''],
+  ];
+  const ROLES = ['Owner', 'Manager', 'Support', 'Warehouse'];
+  const RIGHTS = [
+    ['View orders', 1, 1, 1, 1], ['Refund an order', 1, 1, 1, 0], ['Adjust stock', 1, 1, 0, 1],
+    ['Edit coupons', 1, 1, 0, 0], ['Export customer data', 1, 0, 0, 0],
+    ['Manage staff', 1, 0, 0, 0],
+  ];
+  const AUDIT = [
+    ['10:14', 'Maya approved the refund of #10466 ($24.00)'],
+    ['10:02', 'Dev (Support) was refused: Adjust stock'],
+    ['09:47', 'Lena (Manager) changed coupon FREESHIP: limit 200'],
+  ];
+  // Revenue of the last 14 days, web then app, in pixels of the chart.
+  const SALES = [[52, 18], [60, 22], [48, 20], [70, 26], [84, 30], [118, 48], [96, 38],
+    [64, 24], [58, 20], [66, 24], [72, 28], [90, 34], [102, 40], [78, 30]];
+  const DAYS = [22, 23, 24, 25, 26, 27, 28, 29, 30, 1, 2, 3, 4, 5];
+  // What the home screen counts of each area once the area is built.
+  const COUNTS = [['orders', '37', 'orders to fulfil'], ['refunds', '5', 'refunds waiting'],
+    ['inventory', '3', 'products low on stock'], ['sales reports', '$84,210', 'revenue, 14 days']];
+
+  const SCREENS = {
+    [HOME]: shown => head('Good morning, Maya', 'Signed in as Owner') + '<div class="tiles">' +
+      COUNTS.map(([area, count, what]) => shown.includes(area)
+        ? '<div class="tile"><b>' + count + '</b><span>' + what + '</span></div>'
+        : '<div class="tile none"><b>&ndash;</b><span>' + what + '</span></div>').join('') +
+      '</div>',
+    orders: () => head('Orders', '1,284 in the last 14 days', 'Export CSV') +
+      '<div class="chips"><span class="on">All 1,284</span><span>Unfulfilled 37</span>' +
+      '<span>Refund requested 5</span><span class="wide">Shipped 1,198</span></div><table>' +
+      '<tr><th>Order</th><th>Customer</th><th class="num wide">Items</th><th class="num">Total' +
+      '</th><th>Status</th><th class="wide">Placed</th></tr>' +
+      rows(ORDERS, ([id, who, items, total, status, at]) => '<td class="mono">' + id + '</td><td>' +
+        who + '</td><td class="num wide">' + items + '</td><td class="num">' + total +
+        '</td><td>' + pill(status, STATUS[status]) + '</td><td class="wide">' + at + '</td>') +
+      '</table>',
+    refunds: () => head('Refunds', 'Approval queue') +
+      '<div class="chips"><span class="on">Waiting 5</span><span>Approved today 12</span>' +
+      '<span>Declined 1</span></div><table><tr><th>Order</th><th class="wide">Customer</th>' +
+      '<th class="wide">Reason</th><th class="num">Amount</th><th>Kind</th><th></th></tr>' +
+      rows(REFUNDS, ([id, who, why, amount, kind]) => '<td class="mono">' + id +
+        '</td><td class="wide">' + who + '</td><td class="wide">' + why + '</td><td class="num">' +
+        amount + '</td><td>' + pill(kind) + '</td><td><button class="btn go">Approve</button> ' +
+        '<button class="btn wide">Decline</button></td>') + '</table>',
+    inventory: () => head('Inventory', '214 products', 'Import CSV') + '<table><tr><th>SKU</th>' +
+      '<th>Product</th><th class="num">On hand</th><th class="wide">Level</th>' +
+      '<th class="num wide">Reorder at</th><th>Status</th></tr>' +
+      rows(STOCK, ([sku, name, have, floor]) => '<td class="mono">' + sku + '</td><td>' + name +
+        '</td><td class="num">' + have + '</td><td class="wide"><div class="meter' +
+        (have < floor ? ' low' : '') + '"><i style="width:' + Math.min(100, have / 4) +
+        '%"></i></div></td><td class="num wide">' + floor + '</td><td>' +
+        (have === 0 ? pill('Out of stock', 'bad') : have < floor ? pill('Low stock', 'warn')
+          : pill('In stock', 'good')) + '</td>') + '</table>',
+    coupons: () => head('Coupons', '4 active', 'New coupon') + '<div class="cards">' +
+      COUPONS.map(([code, what, used, limit, state, when]) => '<div class="card"><div class="row">' +
+        '<code>' + code + '</code>' + pill(state, {Active: 'good', Scheduled: 'warn'}[state]) +
+        '</div><span>' + what + '</span><div class="meter"><i style="width:' +
+        100 * used / limit + '%"></i></div><div class="row"><span>' + used.toLocaleString('en-US') +
+        ' of ' + limit.toLocaleString('en-US') + ' used</span><span>' + when + '</span></div></div>')
+        .join('') + '</div>',
+    customers: () => head('Customers', '9,412 in all', 'Privacy export') + '<div class="split">' +
+      '<table><tr><th>Name</th><th class="num">Orders</th><th class="num">Spent</th>' +
+      '<th class="wide">Tag</th></tr>' + rows(CUSTOMERS, ([who, orders, spent, tag]) => '<td>' +
+        who + '</td><td class="num">' + orders + '</td><td class="num">' + spent +
+        '</td><td class="wide">' + (tag ? pill(tag) : '') + '</td>') + '</table>' +
+      '<div class="card wide"><div class="who"><i>AR</i><div><b>Ana Reis</b><br>' +
+      'ana.reis@example.com</div></div><div class="row">' + pill('VIP', 'good') +
+      '<span>customer since March 2024</span></div><ul class="log">' +
+      ORDERS.slice(0, 3).map(([id, , , total, status]) => '<li><time>' + id + '</time>' + total +
+        ' ' + pill(status, STATUS[status]) + '</li>').join('') + '</ul></div></div>',
+    'staff roles': () => head('Staff roles', '4 roles, 11 people', 'Invite') + '<table><tr>' +
+      '<th>May</th>' + ROLES.map(role => '<th>' + role + '</th>').join('') + '</tr>' +
+      rows(RIGHTS, ([what, ...may]) => '<td>' + what + '</td>' + may.map(yes => '<td>' +
+        (yes ? pill('yes', 'good') : pill('no')) + '</td>').join('')) + '</table>' +
+      '<h2>Audit log</h2><ul class="log">' + AUDIT.map(([at, what]) => '<li><time>' + at +
+        '</time>' + what + '</li>').join('') + '</ul>',
+    'sales reports': () => '<h1>Sales reports <small>Last 14 days</small><span class="key">' +
+      '<span><i></i>Web</span><span><i></i>App</span></span>' +
+      '<button class="act" style="margin-left:14px">Export CSV</button></h1><div class="tiles">' +
+      [['$84,210', 'revenue'], ['1,284', 'orders'], ['$65.58', 'average order'],
+        ['1.9%', 'refund rate']].map(([count, what]) => '<div class="tile"><b>' + count +
+        '</b><span>' + what + '</span></div>').join('') + '</div><h2>Revenue by day and channel' +
+      '</h2><div class="chart">' + SALES.map(([web, app]) => '<div><i style="height:' + web +
+        'px"></i><i style="height:' + app + 'px"></i></div>').join('') + '</div><div class="days">' +
+      DAYS.map(day => '<span>' + day + '</span>').join('') + '</div>',
+  };
+
+  // The areas the admin has, those that came with the last build, and the one on screen.
+  let shown = [];
+  let fresh = [];
+  let open = HOME;
+  function render() {
+    document.querySelector('nav').innerHTML = shown.map(area => '<button data-area="' + area +
+      '"' + (area === open ? ' class="here"' : '') + '><i></i>' +
+      (area === HOME ? 'Home' : area[0].toUpperCase() + area.slice(1)) +
+      (fresh.includes(area) ? '<span class="new">new</span>' : '') + '</button>').join('');
+    document.querySelector('main').innerHTML = SCREENS[open](shown);
+  }
+  // The development server has a new build: the admin now has `areas`.
+  function show(areas) {
+    fresh = shown.length ? areas.filter(area => !shown.includes(area)) : [];
+    shown = areas;
+    render();
+  }
+  document.querySelector('nav').addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    open = button.dataset.area;
+    render();
+  });
+  window.admin = {show: show};
+  show([HOME]);
+})();
+</script>
+</body>
+</html>

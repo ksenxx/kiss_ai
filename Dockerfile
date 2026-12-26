@@ -1,14 +1,15 @@
 # KISS Sorcar in a container: the kiss-web daemon and its webapp, nothing
 # else.  scripts/docker-startup.sh (the entrypoint) clones the repository,
-# runs its install.sh and starts kiss-web in the foreground on port 8787.
+# runs its install.sh (--dev for the private repo, --customer for the public
+# repo, which deletes the clone), configures the webapp password from the
+# app's venv, and starts kiss-web in the foreground on port 8787.
 FROM debian:bookworm-slim
 
 # What install.sh needs on a bare Debian: bash, git and curl for the clone
 # and the uv/cloudflared downloads, perl for its new-session re-exec and
 # update lock, ca-certificates for every https download, sudo so the
-# Playwright step can install Chromium's system libraries, build tools for
-# the few Python packages uv has to compile.  python3 runs
-# src/kiss/scripts/remote_config.py before the app's venv exists.
+# Playwright step can install Chromium's system libraries, and build tools
+# for the few Python packages uv has to compile.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash git curl ca-certificates perl sudo procps \
     python3 build-essential libssl-dev \
@@ -19,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 0.11.15 carry two file-write/deletion advisories, and a release that
 # knows no CPython 3.15 to download (0.12.19 knows none) cannot build
 # the environment: install.sh would fetch another uv beside it.
-ENV UV_VERSION=0.13.13
+ENV UV_VERSION=0.14.0
 RUN ARCH=$(uname -m) && \
     case "$ARCH" in \
         x86_64)  TARGET="x86_64-unknown-linux-gnu" ;; \

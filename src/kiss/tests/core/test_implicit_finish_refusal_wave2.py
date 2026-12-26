@@ -59,13 +59,10 @@ def _last_messages(
         requests.append(request)
         return _text_response(f"Text {turn}.")
 
-    server = _serve(respond)
-    try:
-        agent = KISSAgent("wave2-refused-implicit-finish")
-        agent.tool_call_guard = guard
+    agent = KISSAgent("wave2-refused-implicit-finish")
+    agent.tool_call_guard = guard
+    with _serve(respond) as server:
         result = _run(server, agent, tool_call_hook=hook)
-    finally:
-        server.shutdown()
     return [str(request["messages"][-1]["content"]) for request in requests], result
 
 

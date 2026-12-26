@@ -23,6 +23,8 @@
 
 const assert = require('assert');
 const h = require('./ui_antipattern_harness');
+// openTabs() record of an id, or null once the tab is closed.
+const {tabRecord} = require('./simplify2_harness');
 
 /** The tab row a content tab is listed on: the content pane's row in the
  *  split layout, the file screen's strip on a stacked surface. */
@@ -41,11 +43,6 @@ function contentTabIdNamed(win, name) {
     win.document.querySelectorAll('.chat-tab.content-tab[data-tab-id]'),
   ).find(e => e.textContent.indexOf(name) >= 0);
   return el ? el.dataset.tabId : null;
-}
-
-/** openTabs() record of *id*, or undefined once the tab is closed. */
-function tabRecord(win, id) {
-  return win._testApi.openTabs().find(t => t.id === id);
 }
 
 function testFileOpenedFromAFileStaysInTheGroupWhenThatFileCloses(stacked) {
@@ -103,7 +100,7 @@ function testFileOpenedFromAFileStaysInTheGroupWhenThatFileCloses(stacked) {
       `${row} .chat-tab[data-tab-id="${x}"] .chat-tab-close`,
     ),
   );
-  assert.strictEqual(tabRecord(win, x), undefined, `${label}: x.txt closed`);
+  assert.strictEqual(tabRecord(win, x), null, `${label}: x.txt closed`);
   assert.strictEqual(
     tabRecord(win, y).rootId,
     'a1',
@@ -140,7 +137,7 @@ async function testKeepEditingOverATopLevelFileFocusesTheComposer() {
     posted.some(m => m.type === 'closeTab' && m.tabId === 'a1'),
     'the idle chat left behind is retired',
   );
-  assert.strictEqual(tabRecord(win, 'a1'), undefined, 'a1 is gone');
+  assert.strictEqual(tabRecord(win, 'a1'), null, 'a1 is gone');
   assert.strictEqual(
     tabRecord(win, file).rootId,
     file,

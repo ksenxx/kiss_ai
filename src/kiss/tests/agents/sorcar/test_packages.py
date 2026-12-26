@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import inspect
 import json
 import os
 import sys
@@ -35,9 +36,9 @@ from kiss.agents.sorcar.channel_workspace import (
 from kiss.agents.sorcar.mcp_servers import (
     MCPManager,
     MCPServerConfig,
+    add_mcp_server,
     load_mcp_servers,
     make_mcp_tools,
-    save_mcp_server,
     user_mcp_config_path,
 )
 from kiss.agents.sorcar.package_install import delete_reply
@@ -48,6 +49,8 @@ from kiss.agents.sorcar.packages import (
     Package,
     PackageError,
     Server,
+    _installed,
+    _installed_configs,
     installed_packages,
     load_package,
     load_part,
@@ -56,10 +59,12 @@ from kiss.agents.sorcar.packages import (
     package_servers,
     package_skills,
     packages_dir,
+    packages_lock,
     part_files,
     server_files,
 )
 from kiss.agents.sorcar.skills import Skill, discover_skills, load_skill_content, make_skill_tool
+from kiss.core.file_lock import _try_lock, exclusive_file_lock, lock_exclusive
 from kiss.tests.conftest import posix_only
 
 _MANIFESTS = {"extension": "gemini-extension.json", "plugin": ".claude-plugin/plugin.json"}
@@ -435,6 +440,96 @@ def test_of_two_parts_with_one_name_the_first_usable_is_the_part(home: Path) -> 
         ("clash:both", "command", "The command wins."),
         ("clash:noprompt", "agent", "So the sub-agent has the name."),
     ]
+
+
+def test_a_part_loads_the_text_of_the_definition_listed(home: Path) -> None:
+    """Sweep 2026-12-21, P158-2 and P158-3: the text loaded was not always the part's.
+
+    Of two commands with one name the first with a text was loaded, not
+    the one listed; a command whose file is the manifest never loaded;
+    and a part whose package was replaced by one without it (or with a
+    part of another kind in its place) loaded whatever file now has its
+    path, a ``SKILL.md`` too.
+    """
+    manifest = {"name": "demo", "skills": ["./extra"], "commands": {
+        "a b": {"content": ""}, "a_b": {"content": "Useful command."},
+        "go": {"source": "./go.md"}, "self": {"source": "./.claude-plugin/plugin.json"},
+    }}
+    skill_md = _md("One.", "Original skill.")
+    files = {"go.md": "Original command.\n", "extra/one/SKILL.md": skill_md}
+    root = _install("plugin", "demo", manifest, files)
+    skills = package_skills()
+    assert [skills["demo:a_b"].description, skills["demo:go"].description] == [
+        "Useful command.", "Original command.",
+    ]
+    assert "\n\nUseful command.\n\n" in load_part(skills["demo:a_b"])
+    assert f"\n\n{json.dumps(manifest)}\n\n" in load_part(skills["demo:self"])
+    assert "\n\nOriginal command.\n\n" in load_part(skills["demo:go"])
+    assert "<skill_content name=\"demo:one\">\nOriginal skill.\n" in load_skill_content(
+        skills["demo:one"]
+    )
+    assert delete_reply("plugin", "demo")["ok"]
+    files = {"go.md": _md("New sub-agent.", "New sub-agent."), "extra/one/SKILL.md": skill_md}
+    _install("plugin", "demo", {"name": "demo", "agents": ["./go.md"]}, files)
+    assert _parts(package_skills().values()) == [("demo:go", "agent", "New sub-agent.")]
+    assert load_part(skills["demo:go"]) == (
+        f"Error: skill file is no longer readable: {root / 'go.md'}"
+    )
+    assert load_skill_content(skills["demo:one"]) == (
+        f"Error: skill file is no longer readable: {root / 'extra' / 'one' / 'SKILL.md'}"
+    )
+
+
+class _ReplaceAtOpen:
+    """``sys.setprofile`` hook: the file *path* is replaced by *other* as it is opened, once."""
+
+    def __init__(self, path: Path, other: Path) -> None:
+        self._path: Path | None = path
+        self._other = other
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
+        from kiss.agents.sorcar.useful_tools import _open_regular
+
+        if (
+            self._path is not None
+            and event == "call" and frame.f_code is _open_regular.__code__
+            and frame.f_locals.get("resolved") == self._path
+        ):
+            os.replace(self._other, self._path)
+            self._path = None
+
+
+@pytest.mark.parametrize(
+    ("grown", "text", "parts"),
+    [  # a manifest read whole is no package: no parts
+        ("gemini-extension.json", json.dumps({"name": "grown", "pad": "x" * _MIB}), None),
+        ("commands/go.toml", 'prompt = "' + "x" * _MIB + '"\n', ["grown:helper"]),
+        ("agents/helper.md", _md("Big.", "x" * _MIB), ["grown:go"]),
+    ],
+    ids=["manifest", "command", "agent"],
+)
+def test_a_file_replaced_as_it_is_read_is_read_within_bounds(
+    home: Path, grown: str, text: str, parts: list[str] | None,
+) -> None:
+    """Sweep 2026-12-21, P158-6: the 1 MiB bound was a look at the file before it was opened.
+
+    A file replaced by a larger one in between was read whole.
+    """
+    root = _install("extension", "grown", {"name": "grown"}, {
+        "commands/go.toml": 'prompt = "Go."\n', "agents/helper.md": _md("Helps.", "Help."),
+    })
+    (home / "big").write_text(text, encoding="utf-8")
+    found = None
+    # The thread that opens it is one each read starts (skills._read_regular_file).
+    profile = threading.getprofile()
+    threading.setprofile(_ReplaceAtOpen(root / grown, home / "big"))
+    try:
+        with contextlib.suppress(PackageError):
+            found = [skill.name for skill in load_package("extension", root).skills]
+    finally:
+        threading.setprofile(profile)
+    assert not (home / "big").exists()  # it was replaced as it was opened
+    assert found == parts
 
 
 def test_a_package_is_read_within_bounds(home: Path) -> None:
@@ -821,7 +916,10 @@ def test_package_servers_have_their_variables_written_out(
     writes a package's server into a configuration file.
     """
     monkeypatch.setenv("FROM_DAEMON", "daemon-value")
-    for name in ("UNSET_ANYWHERE", "region", "port", "ratio", "verbose", "tags", "unset"):
+    for name in (
+        "UNSET_ANYWHERE", "region", "port", "ratio", "verbose", "tags", "unset", "mixed",
+        "nothing", "junk",
+    ):
         monkeypatch.delenv(name, raising=False)
     project = str(home / "project")
     unset = {"UNSET_ANYWHERE": {"default": "no option of an extension"}}
@@ -908,6 +1006,7 @@ def test_package_servers_have_their_variables_written_out(
         name="plug", command=f"{plugin}/run.sh",
         args=("k123", "$NOT_EXPANDED", str(plugin / ".data"), project),
         env=(*exported.items(), ("API_KEY", "k123")), cwd=str(plugin), inherit_env=False,
+        package=str(plugin),
     )
     assert (plugin / ".data").is_dir() and (stuck / ".data").is_file()
     assert servers["stuck"].cwd == project
@@ -915,35 +1014,72 @@ def test_package_servers_have_their_variables_written_out(
 
     assert load_mcp_servers(project) == servers
     mine = MCPServerConfig(name="plug", command="mine")
-    save_mcp_server(mine, "user", project)
+    add_mcp_server(mine, project)
     assert load_mcp_servers(project) == {**servers, "plug": mine}
     saved = json.loads(user_mcp_config_path().read_text(encoding="utf-8"))
     assert list(saved["mcpServers"]) == ["plug"]
 
 
-class _PauseBeforeFolder:
-    """``sys.setprofile`` hook of one thread: wait, once, where a folder is about to be made."""
+_LOCK_CODE = inspect.unwrap(exclusive_file_lock).__code__
 
-    def __init__(self) -> None:
+
+def _before_the_plugins_lock(frame: FrameType, event: str, arg: Any) -> bool:
+    """Whether *frame* starts to take the lock of the plugins (:func:`packages_lock`)."""
+    return (
+        event == "call" and frame.f_code is _LOCK_CODE
+        and frame.f_locals.get("lock_path") == packages_lock("plugin")
+    )
+
+
+def _at_the_data_folder(frame: FrameType, event: str, arg: Any) -> bool:
+    """Whether *frame*, :func:`_installed_configs`, is about to make a plugin's data folder."""
+    return event == "c_call" and arg is os.mkdir and frame.f_code is _installed_configs.__code__
+
+
+class _PauseOnce:
+    """``sys.setprofile`` hook of one thread: wait, once, where *at* says it is."""
+
+    def __init__(self, at: Callable[[FrameType, str, Any], bool]) -> None:
+        self._at = at
         self.reached = threading.Event()
         self.resume = threading.Event()
 
     def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
-        if event == "c_call":
-            makes = arg is os.mkdir
-        else:
-            makes = event == "call" and frame.f_code is os.makedirs.__code__
-        if makes and not self.reached.is_set():
+        if not self.reached.is_set() and self._at(frame, event, arg):
             self.reached.set()
-            self.resume.wait(60)
+            assert self.resume.wait(60), "the paused thread was never let go on"
+
+
+class _LockWatch:
+    """``sys.setprofile`` hook of one thread: its takes of *lock*, and a look finding it held.
+
+    With *park*, the thread waits at that first look until :attr:`go` is set.
+    """
+
+    def __init__(self, lock: Path, park: bool = False) -> None:
+        self._lock = str(lock)
+        self._park = park
+        self.takes = 0
+        self.refused = threading.Event()
+        self.go = threading.Event()
+
+    def __call__(self, frame: FrameType, event: str, arg: Any) -> None:
+        if event == "call" and frame.f_code is lock_exclusive.__code__:
+            self.takes += os.fspath(frame.f_locals["target"].name) == self._lock
+        elif event == "return" and frame.f_code is _try_lock.__code__ and arg is False:
+            first = not self.refused.is_set()
+            self.refused.set()
+            if first and self._park:
+                assert self.go.wait(60), "the parked thread was never let go on"
 
 
 def _servers_into(
-    found: dict[str, MCPServerConfig], project: str, pause: _PauseBeforeFolder,
+    found: list[dict[str, MCPServerConfig]], project: str, hook: _PauseOnce | _LockWatch,
 ) -> None:
-    sys.setprofile(pause)
+    """Append :func:`package_servers` of *project*, read under *hook* (a thread's target)."""
+    sys.setprofile(hook)
     try:
-        found.update(package_servers(project))
+        found.append(package_servers(project))
     finally:
         sys.setprofile(None)
 
@@ -974,8 +1110,8 @@ def test_a_plugin_deleted_while_its_servers_are_read_is_not_made_again(
     """
     example = {"example": {"command": "example"}}
     root = _install("plugin", "demo", {"name": "demo", "mcpServers": example})
-    pause = _PauseBeforeFolder()
-    found: dict[str, MCPServerConfig] = {}
+    pause = _PauseOnce(_before_the_plugins_lock)
+    found: list[dict[str, MCPServerConfig]] = []
     reader = threading.Thread(
         target=_servers_into, args=(found, str(home / "project"), pause), daemon=True,
     )
@@ -993,47 +1129,82 @@ def test_a_plugin_deleted_while_its_servers_are_read_is_not_made_again(
         reader.join(timeout=60)
     assert not reader.is_alive()
     assert os.listdir(packages_dir("plugin")) == ([] if deleted and installed is None else ["demo"])
-    assert (sorted(found), (root / ".data").is_dir()) == (servers, data_folder)
+    [read] = found  # the read ended normally
+    assert (sorted(read), (root / ".data").is_dir()) == (servers, data_folder)
 
 
-def _servers_found(found: dict[str, MCPServerConfig], project: str) -> None:
-    found.update(package_servers(project))
+def test_a_plugin_is_not_deleted_while_its_data_folder_is_made(home: Path) -> None:
+    """The read of a plugin holds the plugins' lock until its data folder is made.
+
+    A delete in between is refused, so the folder is made in the plugin
+    that was read, and the plugin can be deleted once the read is done.
+    """
+    root = _install("plugin", "demo", {"name": "demo", "mcpServers": {"one": {"command": "one"}}})
+    pause = _PauseOnce(_at_the_data_folder)
+    found: list[dict[str, MCPServerConfig]] = []
+    reader = threading.Thread(
+        target=_servers_into, args=(found, str(home / "project"), pause), daemon=True,
+    )
+    reader.start()
+    try:
+        assert pause.reached.wait(30)
+        refused = delete_reply("plugin", "demo")
+    finally:
+        pause.resume.set()
+        reader.join(timeout=60)
+    assert not reader.is_alive()
+    assert refused["message"] == (
+        "The plugin demo could not be deleted (the plugins are being changed; try again)."
+    )
+    [read] = found
+    assert (sorted(read), (root / ".data").is_dir()) == (["one"], True)
+    assert delete_reply("plugin", "demo")["ok"] and not root.exists()
 
 
 @pytest.mark.parametrize("released", [True, False])
-def test_the_servers_of_a_plugin_are_read_under_the_packages_lock(
-    home: Path, released: bool,
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_servers_of_a_package_are_read_under_the_packages_lock(
+    home: Path, kind: str, released: bool,
 ) -> None:
     """Sweep 2026-12-13, S7-RR1 and S7-RR3: servers read beside a delete were the old plugin's.
 
     A plugin that had its data folder was read without the lock, and a
     reader that waited in vain for the lock returned what it had read
-    before the delete.
+    before the delete.  Sweep 2026-12-21, P158-1 and P158-4: an
+    extension was read without the lock at all, and the lock was waited
+    for once a package, :data:`LOCK_SECONDS` each time.
     """
     import shutil
 
-    from kiss.agents.sorcar.packages import packages_lock
-    from kiss.core.file_lock import exclusive_file_lock
-
-    root = _install("plugin", "demo", {"name": "demo", "mcpServers": {"old": {"command": "old"}}})
+    root = _install(kind, "demo", {"name": "demo", "mcpServers": {"old": {"command": "old"}}})
+    for other in ("one", "two"):
+        _install(kind, other, {"name": other})
     if released:
         (root / ".data").mkdir()
-    found: dict[str, MCPServerConfig] = {}
+    # A reader that found the lock held waits there until it is free: the delete and the
+    # install below cannot outlast its LOCK_SECONDS of waiting for it.
+    watch = _LockWatch(packages_lock(kind), park=released)
+    found: list[dict[str, MCPServerConfig]] = []
     reader = threading.Thread(
-        target=_servers_found, args=(found, str(home / "project")), daemon=True,
+        target=_servers_into, args=(found, str(home / "project"), watch), daemon=True,
     )
-    with exclusive_file_lock(packages_lock("plugin")):
-        reader.start()
-        reader.join(timeout=1)
-        assert reader.is_alive()  # it waits for the lock, as it would behind a delete
-        shutil.rmtree(root)
-        if released:
-            _install("plugin", "demo", {"name": "demo", "mcpServers": {"new": {"command": "new"}}})
-        else:
-            reader.join(timeout=60)  # it gives up after LOCK_SECONDS
-    reader.join(timeout=60)
+    try:
+        with exclusive_file_lock(packages_lock(kind)):
+            reader.start()
+            # It found the lock held (the only one held), as it would behind a delete.
+            assert watch.refused.wait(30)
+            shutil.rmtree(root)
+            if released:
+                _install(kind, "demo", {"name": "demo", "mcpServers": {"new": {"command": "new"}}})
+            else:
+                reader.join(timeout=60)  # it gives up after LOCK_SECONDS
+    finally:
+        watch.go.set()  # once the lock is free
+        if reader.ident is not None:
+            reader.join(timeout=60)
     assert not reader.is_alive()
-    assert sorted(found) == (["new"] if released else [])
+    assert [sorted(read) for read in found] == [["new"] if released else []]
+    assert watch.takes == 1  # one wait for the three packages, not one each
 
 
 class _LeaveAtRead:
@@ -1478,6 +1649,44 @@ def test_folders_that_are_no_packages_never_break_discovery(home: Path) -> None:
     assert load_mcp_servers(project) == {}
 
 
+@posix_only("a symbolic link needs a privilege on Windows")
+def test_a_file_or_a_looping_link_among_packages_is_never_read_as_one(home: Path) -> None:
+    """Sweep 2026-12-21, P158-7: only a folder is probed as a package; no link hides the rest.
+
+    A file was read as a manifest-less plugin on every agent start; a
+    link that loops, listed before a package, must not cost that
+    package its parts and servers.
+    """
+    project = str(home / "project")
+    _write(packages_dir("plugin"), {"notes.txt": "Not a folder."})
+    os.symlink("aaa", packages_dir("plugin") / "aaa")
+    _install("plugin", "demo", {"name": "demo", "mcpServers": {"demo": {"command": "run"}}}, {
+        "commands/go.md": "Go.\n",
+    })
+    assert [manifest.name for manifest in _installed("plugin")] == ["demo"]
+    assert list(_found(project)) == ["demo:go"]
+    assert list(load_mcp_servers(project)) == ["demo"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a path with no drive or no root is Windows'")
+def test_a_declared_path_with_a_drive_or_a_root_names_nothing(home: Path) -> None:
+    """Sweep 2026-12-21, P158-5: ``\\dir\\x.md`` and ``D:x.md`` lead out of the package.
+
+    Neither is absolute, so both were joined to the package's folder,
+    and the first of a command's sources was the file outside it.
+    """
+    outside = _write(home / "outside", {"x.md": "Outside.\n"}) / "x.md"
+    sources = [
+        "\\" + str(outside.relative_to(outside.anchor)), f"{outside.drive}x.md", "./cmds/go.md",
+    ]
+    root = _install("plugin", "demo", {"name": "demo", "commands": {"go": {"source": sources}}}, {
+        "cmds/go.md": "Go.\n",
+    })
+    skills = package_skills()
+    assert skills["demo:go"].path == str(root / "cmds" / "go.md")
+    assert "\n\nGo.\n\n" in load_part(skills["demo:go"])
+
+
 def test_a_declared_path_no_file_system_takes_names_nothing(home: Path) -> None:
     """A lone surrogate or a NUL in a path a manifest declares breaks no agent's start.
 
@@ -1543,9 +1752,15 @@ def test_a_fifo_or_a_link_loop_in_a_package_blocks_no_discovery(home: Path) -> N
         try:
             assert not worker.is_alive(), f"blocked opening a FIFO after {outcome}"
         finally:
-            for fifo in fifos:  # a writer releases a blocked open
-                with contextlib.suppress(OSError):
-                    os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            # A writer releases a blocked open; one that comes and goes, until the worker ends,
+            # each FIFO it reaches after a first pass (that writer's open fails while no one
+            # reads that FIFO yet).
+            deadline = time.monotonic() + 30
+            while worker.is_alive() and time.monotonic() < deadline:
+                for fifo in fifos:
+                    with contextlib.suppress(OSError):
+                        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                worker.join(timeout=0.05)
     assert _parts(outcome[0].values()) == [("pipes:good", "command", "Good.")]
     assert outcome[1] == f"Error: skill file is no longer readable: {fifos[0]}"
 

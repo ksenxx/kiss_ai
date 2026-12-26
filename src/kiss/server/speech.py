@@ -52,6 +52,7 @@ import re
 import string
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -63,7 +64,7 @@ from typing import Any
 
 from kiss.agents.sorcar import http_deadline
 from kiss.core import config as config_module
-from kiss.core import model_access
+from kiss.core import guest, model_access, user_context
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.models.model import Attachment
@@ -71,9 +72,9 @@ from kiss.core.speech_synthesis import _env_timeout_seconds, audio_timeout_secon
 from kiss.core.utils import replace_waiting_for_readers
 from kiss.server.language_id import (
     LANGUAGE_ID_TIMEOUT_SECONDS,
-    REQUESTS,
-    identify_language,
+    VOICE,
     language_names,
+    request_language,
     voice_languages,
 )
 
@@ -805,37 +806,63 @@ def _transcription_config(audio_model: str) -> dict[str, Any]:
     return model_config
 
 
-def transcription_refusal(audio_model: str = DEFAULT_AUDIO_MODEL) -> str:
-    """Return why whoever is current may not have speech transcribed on *audio_model*.
-
-    What the model factory would answer :func:`transcribe_pcm`
-    (:func:`kiss.core.model_access.model_refusal`), for a caller that
-    tells its user why instead of returning no words.
+def _audio_models(languages: list[str]) -> tuple[str, str]:
+    """Return the models an utterance is transcribed on: the first attempt's and the retry's.
 
     Args:
-        audio_model: The transcription model, as :func:`transcribe_pcm` takes it.
+        languages: The languages the user listed (:func:`voice_languages`).
+    """
+    first = LISTED_LANGUAGES_AUDIO_MODEL if languages else DEFAULT_AUDIO_MODEL
+    return first, DEFAULT_AUDIO_MODEL
+
+
+def transcription_refusal() -> str:
+    """Return why whoever is current may not have speech transcribed.
+
+    What the model factory would answer :func:`transcribe_pcm`
+    (:func:`kiss.core.model_access.model_refusal`) on each model it
+    asks, for a caller that tells its user why instead of returning no
+    words.  One model that may be called is enough: the retry runs
+    when the first attempt is refused.
 
     Returns:
-        ``""`` when the call may be made, always so on a machine of one
+        ``""`` when a call may be made, always so on a machine of one
         user; else the reason, for the user to read.
     """
-    return model_access.model_refusal(audio_model, _transcription_config(audio_model))
+    refusal = ""
+    for audio_model in _audio_models(voice_languages()):
+        refusal = model_access.model_refusal(audio_model, _transcription_config(audio_model))
+        if not refusal:
+            break
+    return refusal
+
+
+def _said(text: str) -> str:
+    """Return what the machine's log may say of *text*, words that somebody said.
+
+    The words for the owner, quoted.  For a guest only how many
+    characters they are: the log is the machine's, the words are the
+    guest's.
+    """
+    if user_context.current() is None:
+        return repr(text)
+    return f"<{len(text)} characters a guest said>"
 
 
 def transcribe_pcm(
     pcm: bytes,
-    audio_model: str | None = None,
     expect_wake_prefix: bool = False,
     wake_agreed: bool = False,
     keep_wake_word: bool = False,
     raise_failure: bool = False,
-    spoken: concurrent.futures.Future[str | None] | None = None,
     wake_samples: int | None = None,
+    trimmed: bool = False,
 ) -> dict[str, Any]:
     """Transcribe spoken audio with a KISS (Sorcar) transcription agent.
 
     Runs one non-agentic :class:`kiss.core.kiss_agent.KISSAgent` step
-    on *audio_model* with the utterance attached as WAV audio.  The
+    on an audio model (:func:`_audio_models`) with the utterance
+    attached as WAV audio.  The
     attachment is placed before the instruction text in the user
     message (the empirically validated ordering that makes the model
     transcribe the speech instead of answering it), and the agent is
@@ -868,8 +895,8 @@ def transcribe_pcm(
     When the user listed the languages they speak
     (:func:`~kiss.server.language_id.voice_languages`), the agent runs
     on :data:`LISTED_LANGUAGES_AUDIO_MODEL` and is told
-    the speech is in one of them, and which one it is, the language
-    returned, is asked of
+    the speech is in one of them, and which one of several it is, the
+    language returned, is asked of
     :func:`~kiss.server.language_id.identify_language` while the agent
     transcribes.  Over 430 clips of English, Hindi and Bengali
     (2026-12-18) gpt-audio's own guess, from every language there is,
@@ -878,11 +905,7 @@ def transcribe_pcm(
     prompt echoed) where gemini-4-hydrogen-low broke it for none.
 
     Args:
-        pcm: Raw 16kHz mono s16le PCM of the utterance.
-        audio_model: The model the transcription agent runs on;
-            ``None``: :data:`LISTED_LANGUAGES_AUDIO_MODEL`
-            when the user listed their languages, else
-            :data:`DEFAULT_AUDIO_MODEL` (``gpt-audio``).
+        pcm: 16kHz mono s16le PCM of the utterance.
         expect_wake_prefix: Whether *pcm* begins with the wake-word
             audio whose transcript must confirm the wake.
         wake_agreed: Whether the browser's grammar and grammar-free
@@ -894,35 +917,38 @@ def transcribe_pcm(
         raise_failure: Whether an agent call that fails is raised to
             the caller, which then tells silence from a model that
             did not answer, instead of coming back as empty text.
-        spoken: The caller's request of
-            :func:`~kiss.server.language_id.identify_language` for the
-            language of *pcm*, if it made one; else one is made here
-            when the user listed their languages.
         wake_samples: How many samples at the start of *pcm* precede
             the speech (the page's ``wakeSamples``): the language is
             told from the rest, not from the English wake word.
+        trimmed: Whether the caller already trimmed the trailing
+            silence of *pcm* (:func:`trim_trailing_silence`), in the
+            one pass whose result its own recognizer hears too;
+            otherwise it is trimmed here.
 
     Returns:
         ``{"text": <str>, "language": <tag str or None>}``.  ``text``
         is the words as they were said, and
-        ``""`` when *pcm* is empty or silent, no words
+        ``""`` when *pcm* is empty (silence, trimmed), no words
         were recognized, the agent call fails (errors are reported
         on stderr, unless *raise_failure*), or *expect_wake_prefix* is set and the transcript
         does not confirm the wake word; ``language`` is ``None``
         whenever it is unknown, and one of the user's languages when
         they listed them.
     """
-    pcm = trim_trailing_silence(pcm)
+    # Imported here: ``office_ai`` imports this module for the speech of the Office.
+    from kiss.server import office_ai
+
+    if not trimmed:
+        pcm = trim_trailing_silence(pcm)
     if not pcm:
         return {"text": "", "language": None}
     languages = voice_languages()
-    if audio_model is None:
-        audio_model = LISTED_LANGUAGES_AUDIO_MODEL if languages else DEFAULT_AUDIO_MODEL
-    if spoken is None and languages:
+    first_model, retry_model = _audio_models(languages)
+    # One listed language is the answer: nothing is asked.
+    spoken: concurrent.futures.Future[str | None] | None = None
+    if len(languages) > 1:
         heard = pcm[2 * (wake_samples or 0) :] or pcm
-        spoken = REQUESTS.submit(
-            identify_language, pcm_to_wav_bytes(heard), languages,
-        )
+        spoken = request_language(pcm_to_wav_bytes(heard), languages)
     prompt = TRANSCRIPTION_USER_PROMPT + (
         WAKE_WORD_PROMPT if expect_wake_prefix else PRODUCT_NAME_PROMPT
     )
@@ -942,7 +968,7 @@ def transcribe_pcm(
         # together", 8 of 555 clips on 2026-12-18), with no setting
         # that lifts it.
         retry_tail = b"\x00\x00" * int(RETRY_EXTRA_TAIL_SECONDS * SAMPLE_RATE)
-        attempts = ((audio_model, pcm), (DEFAULT_AUDIO_MODEL, pcm + retry_tail))
+        attempts = ((first_model, pcm), (retry_model, pcm + retry_tail))
         for attempt, (model_name, audio) in enumerate(attempts):
             agent = KISSAgent("voice-transcriber")
             try:
@@ -958,15 +984,18 @@ def transcribe_pcm(
                     ],
                 )
             except Exception as err:
-                if attempt or model_name == DEFAULT_AUDIO_MODEL:
+                if attempt or model_name == retry_model:
                     raise
                 print(
-                    f"{model_name} transcription failed ({err}); retrying "
-                    f"on {DEFAULT_AUDIO_MODEL}",
+                    f"{model_name} transcription failed ({user_context.log_error(err)}); retrying "
+                    f"on {retry_model}",
                     file=sys.stderr,
                     flush=True,
                 )
                 continue
+            finally:
+                # A guest's attempt is the guest's spend, whatever came of it.
+                office_ai.account_guest_agent(VOICE, agent, model_name)
             raw_text, guessed = parse_transcription_reply(reply)
             cleaned = clean_transcript(raw_text)
             text = cleaned if keep_wake_word else strip_leading_wake_word(cleaned)
@@ -974,7 +1003,7 @@ def transcribe_pcm(
             if looks_like_stt_refusal(text, guessed):
                 print(
                     f"transcription attempt {attempt + 1} returned a "
-                    f"refusal-shaped hallucination: {text!r}",
+                    f"refusal-shaped hallucination: {_said(text)}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -1003,7 +1032,7 @@ def transcribe_pcm(
                 return {"text": text, "language": found}
             print(
                 "wake word not confirmed by the transcript; "
-                f"rejecting the utterance: {cleaned!r}",
+                f"rejecting the utterance: {_said(cleaned)}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -1012,7 +1041,9 @@ def transcribe_pcm(
     except Exception as err:  # noqa: BLE001 — degrade to empty text
         if raise_failure:
             raise
-        print(f"transcription failed: {err}", file=sys.stderr, flush=True)
+        print(
+            f"transcription failed: {user_context.log_error(err)}", file=sys.stderr, flush=True
+        )
         return {"text": "", "language": None}
 
 
@@ -1024,15 +1055,19 @@ def _spoken_language(
     """Return the language of an utterance that was transcribed.
 
     Args:
-        spoken: The request of :func:`identify_language` for it, if
-            one was made.
+        spoken: The request of
+            :func:`~kiss.server.language_id.identify_language` for it,
+            if one was made.
         guessed: The language the transcription agent named.
         languages: The user's languages (empty: any).
 
     Returns:
-        The language *spoken* found, else *guessed* when it is one of
-        *languages* (or they are any), else ``None``.
+        The one language the user listed; of several, the one *spoken*
+        found, else *guessed* when it is one of *languages* (or they
+        are any), else ``None``.
     """
+    if len(languages) == 1:
+        return languages[0]
     if spoken is not None:
         try:
             found = spoken.result(timeout=LANGUAGE_ID_TIMEOUT_SECONDS)
@@ -1045,9 +1080,7 @@ def _spoken_language(
     return None
 
 
-def _ensure_downloaded_model(
-    models_dir: Path, model_name: str, url: str | None = None,
-) -> Path:
+def _ensure_downloaded_model(models_dir: Path, model_name: str) -> Path:
     """Return the local directory of *model_name*, downloading it once.
 
     :func:`download_once` serialises concurrent callers (threads and
@@ -1058,15 +1091,13 @@ def _ensure_downloaded_model(
         models_dir: Directory that caches downloaded models.
         model_name: Name of the model (also the extracted directory
             and the remote zip's basename).
-        url: Optional override of the download URL (tests use a
-            ``file://`` URL); defaults to the official Vosk mirror.
 
     Returns:
         Path to the unpacked model directory.
     """
-    if url is None:
-        url = MODEL_ZIP_URL_TEMPLATE.format(model_name)
-    return download_once(url, models_dir / model_name, _publish_model_zip)
+    return download_once(
+        MODEL_ZIP_URL_TEMPLATE.format(model_name), models_dir / model_name, _publish_model_zip,
+    )
 
 
 def _publish_model_zip(tmp_zip: Path, model_dir: Path) -> None:
@@ -1150,10 +1181,7 @@ class SpeakerRegistry:
     embedding reuses that speaker's number.
     """
 
-    def __init__(
-        self, threshold: float = SPEAKER_DISTANCE_THRESHOLD
-    ) -> None:
-        self._threshold = threshold
+    def __init__(self) -> None:
         self._embeddings: list[list[float]] = []
 
     def identify(self, embedding: list[float]) -> int:
@@ -1169,21 +1197,26 @@ class SpeakerRegistry:
             if distance < best_distance:
                 best_number = i + 1
                 best_distance = distance
-        if best_number and best_distance <= self._threshold:
+        if best_number and best_distance <= SPEAKER_DISTANCE_THRESHOLD:
             return best_number
         self._embeddings.append(list(embedding))
         return len(self._embeddings)
 
 
 class SpeakerIdentifier:
-    """Extracts x-vector voice embeddings and numbers the speakers.
+    """Extracts x-vector voice embeddings and numbers the speakers of each user.
 
     Wraps a Vosk recognizer with the speaker-identification model
     attached: each utterance's PCM yields one x-vector, which a
-    :class:`SpeakerRegistry` maps to a stable per-voice number.  Not
-    thread-safe; each ``RemoteAccessServer`` builds one lazily and
-    calls it under its own ``_voice_speaker_lock``
-    (``RemoteAccessServer._identify_voice_speaker`` in web_server.py).
+    :class:`SpeakerRegistry` maps to a stable per-voice number.  The
+    model is one for everybody; the voices are kept per user, in
+    memory only: the owner's (and the one user's of a machine without
+    guests) in one registry, each guest's in one of their own, so a
+    number says nothing of the voices another user's pages heard.  A
+    guest's are kept while the guest's store is open and dropped when
+    it is sealed (:meth:`forget`).  Each ``RemoteAccessServer`` builds
+    one lazily (``RemoteAccessServer._identify_voice_speaker`` in
+    web_server.py); its threads may call it at once.
     """
 
     def __init__(self, models_dir: Path) -> None:
@@ -1195,25 +1228,77 @@ class SpeakerIdentifier:
             SpkModel(str(ensure_spk_model(models_dir)))
         )
         self._registry = SpeakerRegistry()
+        self._guests: dict[str, SpeakerRegistry] = {}
+        # One caller at a time has the recognizer, and one a registry.
+        self._lock = threading.Lock()
+        # The recognizer raised on an utterance: it is not used again.
+        self._failed = False
 
     def speaker_of(self, pcm: bytes) -> int | None:
         """Return the speaker number for an utterance's PCM audio.
+
+        The number counts the voices of whoever is current
+        (:func:`kiss.core.user_context.current`) and of nobody else.
+        A guest's voice is numbered and kept only while the guest's
+        store is held open (:func:`kiss.core.guest.store_open`): one
+        that arrives when the store is sealed already, of a recording
+        that was still being transcribed, would stay here after
+        :meth:`forget` was told of the seal.
 
         Args:
             pcm: Raw 16kHz mono s16le PCM of the utterance.
 
         Returns:
             The stable speaker number (1, 2, ...) or ``None`` when the
-            audio yields no x-vector (e.g. empty or too short).
+            audio yields no x-vector (e.g. empty or too short), it is a
+            guest's whose store is not open, or the recognizer raised
+            on an earlier utterance.
+
+        Raises:
+            Exception: What the recognizer raised on this utterance.
         """
         if not pcm:
             return None
         block_bytes = 2 * BLOCK_SIZE
-        for start in range(0, len(pcm), block_bytes):
-            self._recognizer.AcceptWaveform(pcm[start:start + block_bytes])
-        result = json.loads(self._recognizer.FinalResult())
-        self._recognizer.Reset()
-        embedding = result.get("spk")
-        if not isinstance(embedding, list) or not embedding:
+        ctx = user_context.current()
+        with self._lock:
+            if self._failed:
+                return None
+            try:
+                for start in range(0, len(pcm), block_bytes):
+                    self._recognizer.AcceptWaveform(pcm[start:start + block_bytes])
+                result = json.loads(self._recognizer.FinalResult())
+                self._recognizer.Reset()
+            except Exception:
+                # Before the lock is left: nobody who waits for it gets
+                # a recognizer that stopped in the middle of an utterance.
+                self._failed = True
+                raise
+            embedding = result.get("spk")
+            if not isinstance(embedding, list) or not embedding:
+                return None
+            if ctx is None:
+                # Counted before the lock is left, as it always was: no
+                # voice measured later is counted ahead of this one.
+                return self._registry.identify(embedding)
+        try:
+            # The store is waited for before the lock is taken: nobody
+            # else's voice waits for a store that is being sealed.  So
+            # when two calls for one guest overlap, the voice that was
+            # measured later can be counted first.
+            with guest.store_open(ctx.store), self._lock:
+                return self._guests.setdefault(ctx.user, SpeakerRegistry()).identify(embedding)
+        except OSError:
             return None
-        return self._registry.identify(embedding)
+
+    def forget(self, user: str) -> None:
+        """Drop the voices kept of the guest *user*, whose store was sealed or opened anew.
+
+        The guest's next voice is their speaker 1 again.  The voices of
+        the owner, who has no store to seal, are not a guest's and stay.
+
+        Args:
+            user: The guest's e-mail address
+                (:attr:`kiss.core.user_context.UserContext.user`).
+        """
+        self._guests.pop(user, None)

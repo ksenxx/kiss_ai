@@ -9,8 +9,8 @@
 A chat runs on a model of its own: the one the user picked for it in
 the model picker under the text box, else the default of the chat's
 project, else the default of the Settings sheet.  Its folder is the
-one picked for it in the working directory drop-down of the strip at
-the bottom of the window, else the default of the Settings sheet, while
+one picked for it in the working directory drop-down of the strip along
+the top of the window, else the default of the Settings sheet, while
 it is in no project; in a project it is the project's default, else the
 default of the Settings sheet, whatever was picked in the strip.
 
@@ -56,6 +56,7 @@ from kiss.tests.server.test_explorer_scm_commands import (
     _request,
     harness,  # noqa: F401  (module fixture used by param name)
 )
+from kiss.tests.webapp.test_phone_machine_dropdown import _wait_for_count
 from kiss.tests.webapp.test_projects_page import (
     _NEW,
     _NO_CONTENT_TAB_JS,
@@ -133,7 +134,7 @@ def _models(harness) -> tuple[str, str, str]:
 
 
 def _header_folder(page) -> str:
-    """The folder the bottom strip's drop-down shows selected."""
+    """The folder the top strip's drop-down shows selected."""
     return str(page.eval_on_selector("#chat-workdir", "el => el.value"))
 
 
@@ -226,8 +227,24 @@ def _open_in_a_new_chat(browser, harness):
     later starts on such a chat: not one that picked nothing.
     """
     context, page, frames = _open_page(browser, harness)
-    _new_chat(page)
+    try:
+        _new_chat(page)
+    except BaseException:
+        context.close()
+        raise
     return context, page, frames
+
+
+def _open_two_pages(browser, harness):
+    """Open the page in two browsers on one daemon; return the two
+    ``(context, page, frames)``.  The first is closed when the second
+    cannot be opened."""
+    first = _open_page(browser, harness)
+    try:
+        return first, _open_page(browser, harness)
+    except BaseException:
+        first[0].close()
+        raise
 
 
 def _same_chat_in(page, other) -> str:
@@ -346,6 +363,8 @@ def test_two_chats_keep_their_folders_and_the_one_without_a_pick_follows_a_new_d
         _pick_folder(page, "#cfg-default-work-dir", new_default)
         _close_settings(page)
         assert wait_for(lambda: harness.server._agent_server.work_dir == new_default)
+        # The frame list fills only while Playwright runs its event loop.
+        _wait_for_count(page, frames, "saveConfig", 0)
         assert [f["config"] for f in _sent(frames, "saveConfig")] == [{"work_dir": new_default}]
 
         # The chat that picked no folder is in the new default; the other one stays.
@@ -357,8 +376,10 @@ def test_two_chats_keep_their_folders_and_the_one_without_a_pick_follows_a_new_d
         _new_chat(page)
         page.wait_for_function(_HEADER_FOLDER_IS_JS, arg=new_default)
     finally:
-        context.close()
-        _save_settings(harness, work_dir=repo)
+        try:
+            context.close()
+        finally:
+            _save_settings(harness, work_dir=repo)
 
 
 # The folder dialog the "Default working directory" button of Settings
@@ -527,6 +548,7 @@ def test_two_chats_keep_their_models_and_the_one_without_a_pick_follows_a_new_de
         assert button.inner_text() == new_default
         _close_settings(page)
         assert wait_for(lambda: harness.server._agent_server._default_model == new_default)
+        _wait_for_count(page, frames, "saveConfig", 0)
         assert [f["config"] for f in _sent(frames, "saveConfig")] == [
             {"default_model": new_default},
         ]
@@ -540,8 +562,10 @@ def test_two_chats_keep_their_models_and_the_one_without_a_pick_follows_a_new_de
         _new_chat(page)
         page.wait_for_function(_PILL_IS_JS, arg=new_default)
     finally:
-        context.close()
-        _save_settings(harness, default_model="")
+        try:
+            context.close()
+        finally:
+            _save_settings(harness, default_model="")
 
 
 def test_a_folder_picked_in_one_browser_is_the_chats_in_every_browser(browser, harness):
@@ -551,8 +575,7 @@ def test_a_folder_picked_in_one_browser_is_the_chats_in_every_browser(browser, h
     os.makedirs(picked, exist_ok=True)
     with open(os.path.join(picked, "there.txt"), "w") as there:
         there.write("there\n")
-    context, page, _ = _open_page(browser, harness)
-    other_context, other, other_frames = _open_page(browser, harness)
+    (context, page, _), (other_context, other, other_frames) = _open_two_pages(browser, harness)
     try:
         chat = _same_chat_in(page, other)
         other.wait_for_function(_HEADER_FOLDER_IS_JS, arg=repo)
@@ -580,15 +603,16 @@ def test_a_folder_picked_in_one_browser_is_the_chats_in_every_browser(browser, h
         page.wait_for_function(_HEADER_FOLDER_IS_JS, arg=repo)
         assert harness.server._agent_server.tab_registry.picks(chat) == ("", "")
     finally:
-        context.close()
-        other_context.close()
+        try:
+            context.close()
+        finally:
+            other_context.close()
 
 
 def test_a_model_picked_in_one_browser_is_the_chats_in_every_browser(browser, harness):
     """Two browsers on one daemon: the model shows in the other and its prompts go with it."""
     default, own, _ = _models(harness)
-    context, page, _ = _open_page(browser, harness)
-    other_context, other, other_frames = _open_page(browser, harness)
+    (context, page, _), (other_context, other, other_frames) = _open_two_pages(browser, harness)
     try:
         chat = _same_chat_in(page, other)
         other.wait_for_function(_PILL_IS_JS, arg=default)
@@ -606,8 +630,10 @@ def test_a_model_picked_in_one_browser_is_the_chats_in_every_browser(browser, ha
         page.wait_for_function(_PILL_IS_JS, arg=default)
         assert harness.server._agent_server.tab_registry.picks(chat) == ("", "")
     finally:
-        context.close()
-        other_context.close()
+        try:
+            context.close()
+        finally:
+            other_context.close()
 
 
 def test_a_first_start_works_in_the_home_folder_which_the_strip_shows_selected(

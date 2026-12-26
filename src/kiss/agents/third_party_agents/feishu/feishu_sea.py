@@ -6,6 +6,8 @@
 
 Provides authenticated access to Feishu/Lark via app_id and app_secret.
 Stores config in ``$KISS_HOME/third_party_agents/feishu/config.json``.
+The API host is Feishu's (``https://open.feishu.cn``); ``$FEISHU_API_BASE``
+names another, e.g. ``https://open.larksuite.com`` for a Lark app.
 
 Usage::
 
@@ -16,6 +18,7 @@ Usage::
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any
 
@@ -38,6 +41,47 @@ _config = ChannelConfig(
         "app_secret",
     ),
 )
+
+
+_PAGE_SIZE = 50  # the most messages Feishu lists per page
+_POLL_PAGES = 20  # the most pages one poll reads
+
+
+def _client(app_id: str, app_secret: str) -> Any:
+    """Return an SDK client of the app, for the API host ``$FEISHU_API_BASE`` when it is set."""
+    import lark_oapi as lark
+
+    builder = lark.Client.builder().app_id(app_id).app_secret(app_secret)
+    base = os.environ.get("FEISHU_API_BASE", "").rstrip("/")
+    if base:
+        builder = builder.domain(base)
+    return builder.build()
+
+
+def _message_page(client: Any, chat_id: str, since: int, page_token: str = "") -> Any:
+    """Return one page of a chat's messages, as the SDK gives it.
+
+    The page lists the oldest messages from the second of *since* on (a
+    ``create_time``, in milliseconds); without one (``0``) it is the
+    chat's newest message alone.
+
+    Raises:
+        RuntimeError: Feishu refused the request.
+    """
+    from lark_oapi.api.im.v1 import ListMessageRequest
+
+    builder = ListMessageRequest.builder().container_id_type("chat").container_id(chat_id)
+    if since:
+        builder = builder.start_time(str(since // 1000)).sort_type("ByCreateTimeAsc")
+        builder = builder.page_size(_PAGE_SIZE)
+    else:
+        builder = builder.sort_type("ByCreateTimeDesc").page_size(1)
+    if page_token:
+        builder = builder.page_token(page_token)
+    resp = client.im.v1.message.list(builder.build())
+    if not resp.success():
+        raise RuntimeError(resp.msg)
+    return resp.data
 
 
 class FeishuSea(ChannelSea):
@@ -77,11 +121,7 @@ class FeishuChannelBackend(ToolMethodBackend):
             self._connection_info = "No Feishu config found."
             return False
         try:
-            import lark_oapi as lark
-
-            self._client = (
-                lark.Client.builder().app_id(cfg["app_id"]).app_secret(cfg["app_secret"]).build()
-            )
+            self._client = _client(cfg["app_id"], cfg["app_secret"])
             self._connection_info = f"Connected with app_id {cfg['app_id']}"
             return True
         except Exception as e:
@@ -103,49 +143,80 @@ class FeishuChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Poll Feishu chat for new messages."""
+        """Return the chat's messages created after the cursor *oldest*, oldest first.
+
+        The cursor is the ``create_time`` (milliseconds) of the last
+        message returned.  Without one (``""``/``"0"``) nothing is
+        returned and the cursor starts at the chat's newest message: a
+        gateway answers what is written from its first poll on, not the
+        chat's history.  After a cursor the oldest *limit* messages that
+        follow it are returned, with those created in the same
+        millisecond as the last of them: a burst longer than *limit*
+        arrives over several polls, and the cursor never points inside
+        a millisecond.  Recalled messages are left out.  A poll reads
+        ``_POLL_PAGES`` pages at most; one that stops there with no
+        message returns the cursor ``<create_time>/<page_token>``, and
+        the next poll goes on from that page, so a run of recalled
+        messages longer than one poll's pages is crossed.  A refused
+        request returns nothing and keeps the cursor, without its page
+        token: a token Feishu no longer takes cannot stop the polls.
+        """
         client = self._client
         if not client or not channel_id:  # pragma: no branch
             return [], oldest
+        since_text, _, page_token = (oldest or "0").partition("/")
         try:
-            from lark_oapi.api.im.v1 import ListMessageRequest
-
-            req = (
-                ListMessageRequest.builder()
-                .container_id(channel_id)
-                .container_id_type("chat_id")
-                .page_size(limit)
-                .build()
-            )
-            resp = client.im.v1.message.list(req)
-            if not resp.success():  # pragma: no branch
-                return [], oldest
+            since = int(since_text)
+            if not since:
+                newest = _message_page(client, channel_id, 0).items
+                # In an empty chat every message that comes is new.
+                return [], str(int(newest[0].create_time)) if newest else "1000"
             messages: list[dict[str, Any]] = []
-            new_oldest = oldest
-            for item in resp.data.items or []:  # pragma: no branch
-                ts = item.create_time or ""
-                if oldest and ts <= oldest:  # pragma: no branch
-                    continue
-                new_oldest = ts
-                body = item.body
-                text = ""
-                if body:  # pragma: no branch
-                    try:
-                        content = json.loads(body.content or "{}")
-                        text = content.get("text", "")
-                    except Exception:
-                        text = str(body.content or "")
-                messages.append(
-                    {
-                        "ts": ts,
-                        "user": item.sender.id if item.sender else "",
-                        "text": text,
-                        "message_id": item.message_id or "",
-                    }
-                )
-            return messages, new_oldest
+            cursor = since
+            for _ in range(_POLL_PAGES):
+                page = _message_page(client, channel_id, since, page_token)
+                for item in page.items or []:
+                    ts = int(item.create_time)
+                    # A page starts at the cursor's second, with what the cursor is past.
+                    if ts <= since or item.deleted:
+                        continue
+                    if len(messages) >= limit and ts != cursor:
+                        return messages, str(cursor)
+                    cursor = ts
+                    body = item.body
+                    text = ""
+                    if body:  # pragma: no branch
+                        try:
+                            content = json.loads(body.content or "{}")
+                            text = content.get("text", "")
+                        except Exception:
+                            text = str(body.content or "")
+                    messages.append(
+                        {
+                            "ts": str(ts),
+                            "user": item.sender.id if item.sender else "",
+                            "sender_type": item.sender.sender_type if item.sender else "",
+                            "text": text,
+                            "message_id": item.message_id or "",
+                        }
+                    )
+                page_token = page.page_token or ""
+                if not page.has_more or not page_token:
+                    break
+            else:
+                if not messages:  # every item read was recalled or past the cursor
+                    return [], f"{since}/{page_token}"
+            return messages, str(cursor)
         except Exception:
-            return [], oldest
+            return [], since_text if page_token else oldest
+
+    def is_from_bot(self, msg: dict[str, Any]) -> bool:
+        """Return whether an app sent the polled message: this one's replies, or another bot's.
+
+        Args:
+            msg: Message dict from :meth:`poll_messages`.
+        """
+        return msg.get("sender_type") == "app"
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a Feishu message.
@@ -280,7 +351,7 @@ class FeishuChannelBackend(ToolMethodBackend):
             builder = (
                 ListMessageRequest.builder()
                 .container_id(container_id)
-                .container_id_type("chat_id")
+                .container_id_type("chat")
                 .page_size(page_size)
             )
             if start_time:  # pragma: no branch
@@ -412,19 +483,7 @@ class FeishuAgent(BaseChannelAgent):
     def __init__(self) -> None:
         super().__init__("Feishu Agent")
         self._backend = FeishuChannelBackend()
-        cfg = _config.load()
-        if cfg:  # pragma: no branch
-            try:
-                import lark_oapi as lark
-
-                self._backend._client = (
-                    lark.Client.builder()
-                    .app_id(cfg["app_id"])
-                    .app_secret(cfg["app_secret"])
-                    .build()
-                )
-            except Exception:
-                pass
+        self._backend.connect()
 
     def _is_authenticated(self) -> bool:
         """Return True if the backend is authenticated."""
@@ -472,17 +531,24 @@ class FeishuAgent(BaseChannelAgent):
             for val, name in [(app_id, "app_id"), (app_secret, "app_secret")]:  # pragma: no branch
                 if not val.strip():  # pragma: no branch
                     return f"{name} cannot be empty."
+            cfg = {"app_id": app_id.strip(), "app_secret": app_secret.strip()}
             try:
-                import lark_oapi as lark
-
-                client = (
-                    lark.Client.builder()
-                    .app_id(app_id.strip())
-                    .app_secret(app_secret.strip())
-                    .build()
+                from lark_oapi.api.auth.v3 import (
+                    InternalTenantAccessTokenRequest,
+                    InternalTenantAccessTokenRequestBody,
                 )
+
+                client = _client(**cfg)
+                # A token asked for with the pair proves it to Feishu.  (A request
+                # of the SDK's own would pass on the token it caches for the app.)
+                body = InternalTenantAccessTokenRequestBody.builder()
+                body = body.app_id(cfg["app_id"]).app_secret(cfg["app_secret"])
+                request = InternalTenantAccessTokenRequest.builder().request_body(body.build())
+                resp = client.auth.v3.tenant_access_token.internal(request.build())
+                if not resp.success():
+                    return json.dumps({"ok": False, "error": resp.msg})
+                _config.save(cfg)
                 agent._backend._client = client
-                _config.save({"app_id": app_id.strip(), "app_secret": app_secret.strip()})
                 return json.dumps({"ok": True, "message": "Feishu credentials saved."})
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
@@ -501,18 +567,15 @@ class FeishuAgent(BaseChannelAgent):
 
 
 def _make_backend() -> FeishuChannelBackend:
-    """Create a configured backend for channel poll mode."""
-    backend = FeishuChannelBackend()
-    cfg = _config.load()
-    if not cfg:  # pragma: no branch
-        print("Not authenticated. Run: kiss-feishu -t 'authenticate'")
-        sys.exit(1)
-    import lark_oapi as lark
+    """Create a backend for channel poll mode.
 
-    backend._client = (
-        lark.Client.builder().app_id(cfg["app_id"]).app_secret(cfg["app_secret"]).build()
-    )
-    return backend
+    Only the stored sign-in is checked here: the caller's ``connect()``
+    builds the client, from the sign-in stored then.
+    """
+    if _config.load():
+        return FeishuChannelBackend()
+    print("Not authenticated. Run: kiss-feishu -t 'authenticate'")
+    sys.exit(1)
 
 
 def main() -> None:

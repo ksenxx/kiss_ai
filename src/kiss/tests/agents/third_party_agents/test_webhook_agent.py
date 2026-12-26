@@ -23,17 +23,15 @@ import sys
 import time
 import uuid
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 import requests
 
 from kiss.agents.sorcar.channel_workspace import use_workspace
-from kiss.agents.third_party_agents._channel_agent_utils import (
-    config_file_lock,
-    write_private_file,
-)
 from kiss.agents.third_party_agents.webhook import webhook_sea
 from kiss.agents.third_party_agents.webhook.webhook_sea import (
     _RATE_LIMIT_WINDOW_SECONDS,
@@ -42,10 +40,15 @@ from kiss.agents.third_party_agents.webhook.webhook_sea import (
     _config,
     _make_backend,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name, wait_until
+from kiss.tests.agents.third_party_agents.muse_test_utils import (
+    sign_in_waits_for_a_clear_at_its_inbox,
+    tools_by_name,
+    wait_until,
+)
 from kiss.tests.agents.third_party_agents.recording_http import (
     half_closed_post_status,
     raw_post_status,
+    send_pieces,
 )
 from kiss.tests.server.pause import Pause, any_call
 
@@ -832,14 +835,25 @@ def test_reply_a_delivery_target_did_not_take_raises(
 
 
 def test_stalled_upload_gives_its_handler_thread_back() -> None:
-    """A sender that stops mid-body is disconnected after the listener's read timeout."""
+    """A sender that stops or trickles mid-body is disconnected at the listener's deadline.
+
+    A trickling sender pauses less than the per-read timeout each time
+    and used to hold its handler thread for as long as it kept sending.
+    """
     backend, _ = _start_backend(name="slow", secret=_SECRET, kind="github")
     try:
         assert backend._server is not None
-        backend._server.connection_timeout = 0.2
+        handler: Any = backend._server.RequestHandlerClass
+        handler.timeout = 0.2  # this server's own class: it is made per start
         with socket.create_connection(("127.0.0.1", backend._bound_port), timeout=10) as peer:
             peer.sendall(b"POST /hook/slow HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc")
             assert peer.recv(1024) == b""  # closed without a status: nothing was accepted
+        body = b'{"trickled": true}'
+        headers = {**_github_headers(body), "Content-Length": str(len(body))}
+        head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+        pieces = [f"POST /hook/slow HTTP/1.1\r\n{head}\r\n".encode()]
+        pieces += [body[i : i + 3] for i in range(0, len(body), 3)]
+        assert send_pieces(backend._bound_port, pieces, gap=0.1) == b""
         assert backend.poll_messages("slow", "0")[0] == []
     finally:
         backend.disconnect()
@@ -870,25 +884,14 @@ def test_clear_is_one_step_for_this_agents_edits_and_for_a_new_sign_in() -> None
     agent = WebhookAgent()
     tools = tools_by_name(agent)
     assert json.loads(tools["authenticate_webhook"](port="0"))["ok"]
-    inbox = _config.account_path("inbox.json")
-    kept_early = False
-    with ThreadPoolExecutor(2) as pool:
+    with ThreadPoolExecutor(1) as pool:
         with agent._backend._state_lock:
             clear = pool.submit(tools["clear_webhook_auth"])
             assert not wait_until(lambda: not _config.path.exists(), timeout=1)
         clear.result(10)
         assert not _config.path.exists()
 
-        assert json.loads(tools["authenticate_webhook"](port="0"))["ok"]
-        with config_file_lock(inbox):
-            clear = pool.submit(tools["clear_webhook_auth"])
-            assert wait_until(lambda: not _config.path.exists())
-            sign_in = pool.submit(tools_by_name(WebhookAgent())["authenticate_webhook"], port="0")
-            wait([sign_in], timeout=1)
-            if _config.path.exists():  # what the listener does with an event under this lock
-                kept_early = True
-                write_private_file(inbox, json.dumps([{"user": "r", "text": "early"}]))
-        clear.result(10)
-        assert json.loads(sign_in.result(10))["ok"]
-    polled = WebhookChannelBackend().poll_messages("", "0")[0]
-    assert [m["text"] for m in polled] == (["early"] if kept_early else [])
+    assert json.loads(tools["authenticate_webhook"](port="0"))["ok"]
+    sign_in = partial(tools_by_name(WebhookAgent())["authenticate_webhook"], port="0")
+    sign_in_waits_for_a_clear_at_its_inbox(_config, tools["clear_webhook_auth"], sign_in)
+    assert WebhookChannelBackend().poll_messages("", "0")[0] == []

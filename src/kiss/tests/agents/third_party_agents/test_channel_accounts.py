@@ -14,6 +14,7 @@ real agents against the suite's local servers and the real Muse daemon.
 from __future__ import annotations
 
 import base64
+import contextlib
 import contextvars
 import functools
 import hashlib
@@ -49,12 +50,14 @@ from kiss.agents.third_party_agents import (
 )
 from kiss.agents.third_party_agents._channel_agent_utils import (
     ChannelRunner,
+    _load_gateway_state,
     channel_override_config,
     channel_state_lock,
     default_channel_state,
     derive_state_path,
     load_channel_state,
     save_channel_state,
+    state_changes,
 )
 from kiss.agents.third_party_agents._device_auth import ConsentSession, LoopbackPkceSession
 from kiss.agents.third_party_agents.discord import discord_sea
@@ -113,12 +116,14 @@ from kiss.tests.agents.third_party_agents.test_mattermost_recent_messages import
 from kiss.tests.agents.third_party_agents.test_mattermost_recent_messages import (
     _signed_in as _mattermost_signed_in,
 )
-from kiss.tests.conftest import posix_only
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.conftest import posix_only, source_pinned_env
+from kiss.tests.server.pause import Pause, Pauses, any_call, noted_on
 
 _NOT_A_NAME = 'is not an account name: use lowercase letters, digits and "_", at most 32 characters'
 # The code a removal of a folder runs (the type stubs declare ``rmtree`` as a protocol).
 _RMTREE = shutil.rmtree.__code__  # type: ignore[attr-defined]
+# The code a thread runs as it asks for the lock of ``state_changes``.
+_STATE_CHANGES = state_changes.__wrapped__.__code__  # type: ignore[attr-defined]
 
 
 def test_account_names_folders_and_services(tmp_path: Path) -> None:
@@ -305,10 +310,22 @@ def _note_workspace(seen: list[str]) -> None:
 
 
 def _in_new_thread(fn: Callable[..., object], *args: Any) -> None:
-    """Run ``fn(*args)`` on a plain new thread and wait for it."""
-    thread = threading.Thread(target=fn, args=args)
+    """Run ``fn(*args)`` on a new thread that starts in an empty context, and wait for it.
+
+    The context is given: whether a plain thread inherits its starter's
+    is an option of the interpreter (``-X thread_inherit_context``).
+    """
+    thread = threading.Thread(target=fn, args=args, context=contextvars.Context())
     thread.start()
-    thread.join(timeout=30)
+    _join(thread)
+
+
+def _join(*threads: threading.Thread) -> None:
+    """Wait up to 30 seconds for each of *threads* that was started; fail if one still runs."""
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join(30)
+    assert not any(thread.is_alive() for thread in threads)
 
 
 def test_binding_block_nesting_process_and_threads() -> None:
@@ -324,8 +341,8 @@ def test_binding_block_nesting_process_and_threads() -> None:
             assert current_workspace() == "other"
             raise RuntimeError("the block failed")
         assert current_workspace() == "work"
-        # A copy of the context carries the binding; a plain thread does
-        # not, and one that was given the account works on it.
+        # A copy of the context carries the binding; a thread in an empty
+        # context does not, and one that was given the account works on it.
         assert contextvars.copy_context().run(current_workspace) == "work"
         _in_new_thread(_note_workspace, seen)
         _in_new_thread(run_in_workspace, current_workspace(), _note_workspace, seen)
@@ -412,13 +429,6 @@ def test_two_telegram_accounts_in_files(bot_api: BotApiServer, isolated_kiss_hom
     assert _send(bot_api, "default") == ({"ok": True, "message_id": 77}, [_TOKENS["default"]])
 
 
-def _restore_when_removed(path: Path, text: str, stop: threading.Event) -> None:
-    """Write *text* back to *path* as soon as it is gone, until *stop* is set."""
-    while not stop.is_set():  # no pause: the file is back before the one who removed it looks
-        if not path.exists():
-            path.write_text(text)
-
-
 def test_two_telegram_accounts_in_the_vault(
     muse_env: Path, bot_api: BotApiServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -483,16 +493,21 @@ def test_two_telegram_accounts_in_the_vault(
     deletion = threading.Thread(
         target=_collect, args=(answers, auth_status.disconnect_channel, "telegram", "work")
     )
-    at_entry = Pause(clear_credentials.__code__, _any_entry)
-    at_poll = Pause(RecordingBackend.poll_messages.__code__, _any_entry)
+    at_entry = Pause(clear_credentials.__code__, any_call)
+    at_poll = Pause(RecordingBackend.poll_messages.__code__, any_call)
+    waiting = threading.Event()
+    at_lock = Pause(_STATE_CHANGES, functools.partial(noted_on, tick, waiting))
     monkeypatch.setenv("KISS_MUSE_AUTH", "0")  # the tool leaves the entry to the deletion
-    with Pauses(at_entry, at_poll):
-        deletion.start()
-        assert at_entry.paused.wait(30) and not work_dir.exists()
-        tick.start()
-        assert not at_poll.paused.wait(1)
-    deletion.join(30)
-    tick.join(30)
+    try:
+        with Pauses(at_entry, at_poll, at_lock):
+            deletion.start()
+            assert at_entry.paused.wait(30) and not work_dir.exists()
+            tick.start()
+            # The tick asks for the lock the held deletion has, and polls nothing.
+            assert waiting.wait(30) and not at_poll.paused.is_set()
+    finally:
+        _join(deletion, tick)
+    assert not at_entry.expired, "the deletion went on before the tick asked for the lock"
     monkeypatch.setenv("KISS_MUSE_AUTH", "1")
     assert (answers, processed, backend.polled_oldest) == ([""], [0], ["0"])
     assert enrolled_services() == []
@@ -502,14 +517,19 @@ def test_two_telegram_accounts_in_the_vault(
     # vault entry after the file) is not one the tool left: the disconnect went through.
     telegram_sea._config.save({"bot_token": _TOKENS["default"]})
     config = telegram_sea._config.path
-    stop = threading.Event()
-    writer = threading.Thread(target=_restore_when_removed, args=(config, config.read_text(), stop))
-    writer.start()
+    text = config.read_text()
+    answers = []
+    deletion = threading.Thread(
+        target=_collect, args=(answers, auth_status.disconnect_channel, "telegram")
+    )
     try:
-        assert auth_status.disconnect_channel("telegram") == ""
+        with Pause(clear_credentials.__code__, any_call) as at_vault:
+            deletion.start()
+            assert at_vault.paused.wait(30) and not config.exists()
+            config.write_text(text)
     finally:
-        stop.set()
-        writer.join()
+        _join(deletion)
+    assert answers == [""] and config.read_text() == text
 
 
 # ---------------------------------------------------------------- the probe and the disconnect
@@ -523,16 +543,6 @@ def _telegram_row() -> dict[str, Any]:
 def _collect(results: list[Any], fn: Callable[..., Any], *args: Any) -> None:
     """Append what ``fn(*args)`` returns to *results*: the target of a thread."""
     results.append(fn(*args))
-
-
-def _any_entry(frame_locals: dict[str, Any]) -> bool:
-    """Match every entry of the function a :class:`Pause` watches."""
-    return True
-
-
-def _on_the_tick(frame_locals: dict[str, Any]) -> bool:
-    """Match an entry on the thread named ``tick``."""
-    return threading.current_thread().name == "tick"
 
 
 def _is_local(name: str, value: object, frame_locals: dict[str, Any]) -> bool:
@@ -577,7 +587,7 @@ def _sign_in_while_disconnecting(
     deletion = threading.Thread(
         target=_collect, args=(answers, auth_status.disconnect_channel, "telegram", account)
     )
-    with Pause(held.__code__, _any_entry) as pause:
+    with Pause(held.__code__, any_call) as pause:
         if muse is not None:
             muse.setenv("KISS_MUSE_AUTH", "0")
         deletion.start()
@@ -641,6 +651,15 @@ def test_probe_lists_the_accounts_and_disconnect_forgets_one(
     assert auth_status.channel_status("telegram") == signed_out
 
 
+@pytest.fixture
+def _work_gmail_sign_in_cancelled(google: GoogleServer) -> Iterator[None]:
+    """Cancel the Gmail sign-in of ``work`` left under way, before the Google server goes."""
+    yield
+    with use_workspace("work"):
+        ConsentSession.cancel_active("gmail")
+
+
+@pytest.mark.usefixtures("_work_gmail_sign_in_cancelled")
 def test_two_google_accounts_sign_in_side_by_side(
     google: GoogleServer, isolated_kiss_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -690,7 +709,7 @@ def test_two_google_accounts_sign_in_side_by_side(
         with use_workspace("work"):
             state = derive_state_path(GmailAgent, "Gmail", "work", "inbox")
         backend, processed, tick = _tick_of_work(state)
-        with Pause(RecordingBackend.poll_messages.__code__, _any_entry) as pause:
+        with Pause(RecordingBackend.poll_messages.__code__, any_call) as pause:
             tick.start()
             assert pause.paused.wait(30)
             assert auth_status.disconnect_channel("gmail", "work") == refusal
@@ -707,16 +726,21 @@ def test_two_google_accounts_sign_in_side_by_side(
         aside = functools.partial(_is_local, "self", tick_lock.with_suffix(".aside"))
         at_lock = Pause(lock_exclusive.__code__, functools.partial(_locks, tick_lock))
         moved = Pause(Path.replace.__code__, aside)
-        with Pauses(at_lock, moved):
-            tick.start()
-            assert at_lock.paused.wait(30)
-            deletion.start()
-            assert moved.paused.wait(30)
-            at_lock.release()
-            tick.join(1)
-            assert tick.is_alive()
-        deletion.join(30)
-        tick.join(30)
+        looking = threading.Event()
+        at_look = Pause(_STATE_CHANGES, functools.partial(noted_on, tick, looking))
+        try:
+            with Pauses(at_lock, moved, at_look):
+                tick.start()
+                assert at_lock.paused.wait(30)
+                looking.clear()  # the tick has its lock file: what it asks for next is the look
+                deletion.start()
+                assert moved.paused.wait(30)
+                at_lock.release()
+                # Locked, it asks for the lock the held deletion has, to look for its file.
+                assert looking.wait(30)
+        finally:
+            _join(deletion, tick)
+        assert not (at_lock.expired or moved.expired), "a hold ran out before its release"
         assert (answers, processed, backend.polled_oldest) == ([refusal], [0], ["after"])
         lock.unlink()
         if os.geteuid() != 0:  # root opens what is closed to its owner
@@ -958,26 +982,37 @@ def test_a_deleted_slack_workspace_takes_its_gateway_state(isolated_kiss_home: P
     sign_in = slack_sea._token_path("work").parent
     at_state = Pause(Path.unlink.__code__, functools.partial(_is_local, "self", late))
     at_sign_in = Pause(_RMTREE, functools.partial(_is_local, "path", sign_in))
-    at_poll = Pause(RecordingBackend.poll_messages.__code__, _any_entry)
-    with Pauses(at_sign_in, at_state, at_poll):
-        deletion.start()
-        assert at_sign_in.paused.wait(30)
-        tick.start()
-        assert not at_poll.paused.wait(1)  # it waits for the deletion before it reads
-        # And until the state is gone: with the sign-in deleted and the state still there,
-        # it would read what the deleted workspace had.
-        at_sign_in.release()
-        assert at_state.paused.wait(30) and "work" not in slack_sea.accounts() and late.exists()
-        assert not at_poll.paused.wait(1)
-    deletion.join(30)
-    tick.join(30)
+    at_poll = Pause(RecordingBackend.poll_messages.__code__, any_call)
+    waiting = threading.Event()
+    at_lock = Pause(_STATE_CHANGES, functools.partial(noted_on, tick, waiting))
+    try:
+        with Pauses(at_sign_in, at_state, at_poll, at_lock):
+            deletion.start()
+            assert at_sign_in.paused.wait(30)
+            tick.start()
+            # It asks for the lock the held deletion has before it reads, and polls nothing,
+            assert waiting.wait(30) and not at_poll.paused.is_set()
+            # nor until the state is gone: with the sign-in deleted and the state still there,
+            # it would read what the deleted workspace had.
+            at_sign_in.release()
+            assert at_state.paused.wait(30) and "work" not in slack_sea.accounts()
+            assert late.exists() and not at_poll.paused.is_set()
+    finally:
+        _join(deletion, tick)
+    assert not (at_sign_in.expired or at_state.expired), "a hold ran out before its release"
     assert (answers, processed, backend.polled_oldest) == ([""], [0], ["0"])
-    assert load_channel_state(late) == {**default_channel_state(), "cursor": "after"}
+    assert load_channel_state(late) == {**default_channel_state(), "cursor": "after", "channel": ""}
 
 
 def _slack_work() -> None:
-    """Sign the Slack workspace ``work`` in."""
+    """Sign the Slack workspace ``work`` in, beside ``work-dev``, whose gateway of ``ops`` has run.
+
+    The names of that gateway's files start like those of ``work``'s gateway of ``dev-ops``.
+    """
     slack_sea._save_token("xoxp-x", "work")
+    slack_sea._save_token("xoxp-x", "work-dev")
+    state = derive_state_path(slack_sea.SlackAgent, "Slack", "work-dev", "ops")
+    ChannelRunner(RecordingBackend(), "ops", "t", workspace="work-dev", state_path=state).run_once()
 
 
 def _telegram_work() -> None:
@@ -986,7 +1021,9 @@ def _telegram_work() -> None:
         telegram_sea._config.save({"bot_token": _TOKENS["work"]})
 
 
-def _tick_of_work(state: Path) -> tuple[RecordingBackend, list[int], threading.Thread]:
+def _tick_of_work(
+    state: Path, channel: str = ""
+) -> tuple[RecordingBackend, list[int], threading.Thread]:
     """Return a tick of the gateway of ``work`` whose state file is *state*, not yet started.
 
     With its backend, which notes the cursor of every poll, and the
@@ -994,10 +1031,10 @@ def _tick_of_work(state: Path) -> tuple[RecordingBackend, list[int], threading.T
     """
     backend = RecordingBackend(cursor="after")
     runner = ChannelRunner(
-        backend=backend, channel_name="", agent_name="t", workspace="work", state_path=state
+        backend=backend, channel_name=channel, agent_name="t", workspace="work", state_path=state
     )
     processed: list[int] = []
-    tick = threading.Thread(target=_collect, args=(processed, runner.run_once), name="tick")
+    tick = threading.Thread(target=_collect, args=(processed, runner.run_once))
     return backend, processed, tick
 
 
@@ -1013,13 +1050,15 @@ def test_a_tick_under_way_never_brings_back_the_state_of_a_deleted_account(
     folder = isolated_kiss_home / "third_party_agents" / name / "accounts" / "work"
     sign_in()
     with use_workspace("work"):
-        state = derive_state_path(agent_cls, label, "work", "room")
+        state = derive_state_path(agent_cls, label, "work", "dev-ops")
     save_channel_state(state, {**default_channel_state(), "cursor": "before"})
 
     # The account is deleted while its gateway's tick is polling: the tick goes on, and
     # what it saves at its end does not bring the state back, nor the account's folder.
-    backend, processed, tick = _tick_of_work(state)
-    with Pause(RecordingBackend.poll_messages.__code__, _any_entry) as pause:
+    # The tick recorded its channel in its state before it connected: the files are its
+    # workspace's for certain, also where their names start like another workspace's (Slack).
+    backend, processed, tick = _tick_of_work(state, "dev-ops")
+    with Pause(RecordingBackend.poll_messages.__code__, any_call) as pause:
         tick.start()
         assert pause.paused.wait(30)
         assert auth_status.disconnect_channel(name, "work") == ""
@@ -1030,16 +1069,18 @@ def test_a_tick_under_way_never_brings_back_the_state_of_a_deleted_account(
     # Added again under the same name, the account starts from nothing, and its ticks save.
     sign_in()
     with use_workspace("work"):
-        assert derive_state_path(agent_cls, label, "work", "room") == state
-    backend, processed, tick = _tick_of_work(state)
+        assert derive_state_path(agent_cls, label, "work", "dev-ops") == state
+    backend, processed, tick = _tick_of_work(state, "dev-ops")
     tick.start()
     tick.join(30)
     assert (processed, backend.polled_oldest) == ([0], ["0"])
-    assert load_channel_state(state)["cursor"] == "after"
+    assert load_channel_state(state) == {
+        **default_channel_state(), "cursor": "after", "channel": "dev-ops"
+    }
 
     # A tick that opened its lock file before the account was deleted and locks it after
     # holds no lock: it does not run, and it saves nothing.
-    backend, processed, tick = _tick_of_work(state)
+    backend, processed, tick = _tick_of_work(state, "dev-ops")
     its_lock = functools.partial(_locks, state.with_suffix(".lock"))
     with Pause(lock_exclusive.__code__, its_lock) as pause:
         tick.start()
@@ -1048,7 +1089,33 @@ def test_a_tick_under_way_never_brings_back_the_state_of_a_deleted_account(
     tick.join(30)
     assert (processed, backend.polled_oldest) == ([0], [])
     assert not state.exists() and not state.with_suffix(".lock").exists() and not folder.exists()
-    if name != "telegram":  # Slack removes no folder: its deletion is held in the test above
+    if name == "slack":  # it removes no folder (its deletion is held in the test above), and
+        # left the state that is another workspace's for certain, by the channel it records
+        other = derive_state_path(agent_cls, label, "work-dev", "ops")
+        assert load_channel_state(other) == {**default_channel_state(), "channel": "ops"}
+
+        # A state saved before ticks recorded their channel may be ``work-dev``'s by its
+        # name: the deletion leaves it and gives ``work`` a folder of its own.  A tick that
+        # locked it before the deletion and loads it after does not run on it, and the
+        # account added again starts from nothing in its folder.
+        sign_in()
+        save_channel_state(state, {**default_channel_state(), "cursor": "before"})
+        backend, processed, tick = _tick_of_work(state, "dev-ops")
+        with Pause(_load_gateway_state.__code__, any_call) as pause:
+            tick.start()
+            assert pause.paused.wait(30)
+            assert auth_status.disconnect_channel(name, "work") == ""
+        tick.join(30)
+        assert (processed, backend.polled_oldest) == ([0], [])
+        assert load_channel_state(state)["cursor"] == "before"
+        sign_in()
+        with use_workspace("work"):
+            fresh = derive_state_path(agent_cls, label, "work", "dev-ops")
+        assert fresh.parent.parent == state.parent
+        backend, processed, tick = _tick_of_work(fresh, "dev-ops")
+        tick.start()
+        tick.join(30)
+        assert (processed, backend.polled_oldest) == ([0], ["0"])
         return
 
     # A tick that starts while the account's folder is being removed makes its lock file
@@ -1061,14 +1128,20 @@ def test_a_tick_under_way_never_brings_back_the_state_of_a_deleted_account(
         target=_collect, args=(answers, auth_status.disconnect_channel, name, "work")
     )
     at_removal = Pause(_RMTREE, functools.partial(_is_local, "path", folder))
-    at_poll = Pause(RecordingBackend.poll_messages.__code__, _any_entry)
-    with Pauses(at_removal, at_poll):
-        deletion.start()
-        assert at_removal.paused.wait(30)
-        tick.start()
-        assert not at_poll.paused.wait(1) and not state.with_suffix(".lock").exists()
-    deletion.join(30)
-    tick.join(30)
+    at_poll = Pause(RecordingBackend.poll_messages.__code__, any_call)
+    waiting = threading.Event()
+    at_lock = Pause(_STATE_CHANGES, functools.partial(noted_on, tick, waiting))
+    try:
+        with Pauses(at_removal, at_poll, at_lock):
+            deletion.start()
+            assert at_removal.paused.wait(30)
+            tick.start()
+            # It asks for the lock the held deletion has before it makes its lock file.
+            assert waiting.wait(30) and not at_poll.paused.is_set()
+            assert not state.with_suffix(".lock").exists()
+    finally:
+        _join(deletion, tick)
+    assert not at_removal.expired, "the removal went on before the tick asked for the lock"
     assert (answers, processed, backend.polled_oldest) == ([""], [0], ["0"])
 
 
@@ -1081,15 +1154,31 @@ class _TokenEndpoint(RecordingHandler):
         self._json(200, {"ok": True, **rotated})
 
 
-def _gateway_of_work(module: Any) -> subprocess.Popen[str]:
-    """Start the gateway of the account ``work`` of *module*'s connector: its CLI, a process."""
+@contextlib.contextmanager
+def _gateway_of_work(module: Any) -> Iterator[tuple[subprocess.Popen[str], Pause]]:
+    """Run the gateway of the account ``work`` of *module*'s connector: its CLI, a process.
+
+    Yields the process once its refresh of the token is held at the
+    provider, with the hold.  On the way out the hold is released and
+    the process, if it still runs, killed; it is reaped in either case.
+    """
     command = [sys.executable, "-m", module.__name__, "--workspace", "work"]
-    return subprocess.Popen(
-        [*command, "--channel", "C0123456789", "--allow-users", "alice"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
+    with Pause(_TokenEndpoint.do_POST.__code__, any_call) as at_refresh:
+        gateway = subprocess.Popen(
+            [*command, "--channel", "C0123456789", "--allow-users", "alice"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=source_pinned_env(),
+        )
+        try:
+            assert at_refresh.paused.wait(60)
+            yield gateway, at_refresh
+        finally:
+            at_refresh.release()
+            if gateway.returncode is None:
+                gateway.kill()
+                gateway.communicate(timeout=30)
 
 
 def _slack_rotating() -> Path:
@@ -1120,15 +1209,15 @@ def _discord_anew() -> Path:
 
 
 @pytest.mark.parametrize(
-    "name, module, base_url, sign_in, sign_in_anew, says",
+    "name, module, base_url, sign_in, sign_in_anew, says, anew_status",
     [
         (
             *("slack", slack_sea, "KISS_SLACK_BASE_URL"),
-            *(_slack_rotating, _slack_anew, "was signed out meanwhile"),
+            *(_slack_rotating, _slack_anew, "was signed out meanwhile", 0),
         ),
         (
             *("discord", discord_sea, "DISCORD_OAUTH_BASE"),
-            *(_discord_rotating, _discord_anew, "needs a Discord bot token"),
+            *(_discord_rotating, _discord_anew, "needs a Discord bot token", 1),
         ),
     ],
     ids=["slack", "discord"],
@@ -1140,6 +1229,7 @@ def test_a_token_refreshed_for_a_sign_in_that_is_gone_is_not_saved(
     sign_in: Callable[[], Path],
     sign_in_anew: Callable[[], Path],
     says: str,
+    anew_status: int,
     isolated_kiss_home: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1150,9 +1240,7 @@ def test_a_token_refreshed_for_a_sign_in_that_is_gone_is_not_saved(
     folder = sign_in()
     with recording_server(_TokenEndpoint) as provider:
         monkeypatch.setenv(base_url, provider.base_url)
-        at_refresh = Pause(_TokenEndpoint.do_POST.__code__, _any_entry)
-        with at_refresh, _gateway_of_work(module) as gateway:
-            assert at_refresh.paused.wait(60)
+        with _gateway_of_work(module) as (gateway, at_refresh):
             assert auth_status.disconnect_channel(name, "work") == ""
             assert auth_status.connected_accounts(name) == [] and not folder.exists()
             at_refresh.release()
@@ -1162,14 +1250,12 @@ def test_a_token_refreshed_for_a_sign_in_that_is_gone_is_not_saved(
         # Signed in anew before the provider answers, the account keeps that sign-in: the
         # answer is for the one it replaced, and is not saved over it.
         sign_in()
-        at_refresh = Pause(_TokenEndpoint.do_POST.__code__, _any_entry)
-        with at_refresh, _gateway_of_work(module) as gateway:
-            assert at_refresh.paused.wait(60)
+        with _gateway_of_work(module) as (gateway, at_refresh):
             config = sign_in_anew()
             anew = config.read_text()
             at_refresh.release()
             gateway.communicate(timeout=60)
-        assert config.read_text() == anew
+        assert gateway.returncode == anew_status and config.read_text() == anew
     assert not [request for request in provider.requests if "rotated" in request["authorization"]]
 
 
@@ -1184,14 +1270,20 @@ def test_a_slack_token_moved_into_the_vault_goes_with_its_workspace(muse_env: Pa
     deletion = threading.Thread(
         target=_collect, args=(answers, auth_status.disconnect_channel, "slack", "work")
     )
-    with Pause(store_credentials.__code__, _any_entry) as at_store:
-        wiring.start()
-        assert at_store.paused.wait(30)
-        deletion.start()
-        deletion.join(1)
-        assert deletion.is_alive()
-    wiring.join(30)
-    deletion.join(30)
+    waiting = threading.Event()
+    at_store = Pause(store_credentials.__code__, any_call)
+    at_lock = Pause(_STATE_CHANGES, functools.partial(noted_on, deletion, waiting))
+    try:
+        with Pauses(at_store, at_lock):
+            wiring.start()
+            assert at_store.paused.wait(30)
+            deletion.start()
+            # The removal asks for the lock the held move has, and goes on once it is through.
+            assert waiting.wait(30) and not answers
+    finally:
+        _join(wiring, deletion)
+    assert not at_store.expired, "the move went on before the removal asked for the lock"
+    assert len(clients) == 1 and clients[0] is not None
     assert answers == [""] and enrolled_services() == [] and slack_sea.accounts() == []
 
 

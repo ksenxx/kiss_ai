@@ -30,6 +30,7 @@ leaked its lock within the first few hundred injections.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -49,21 +50,25 @@ from kiss.tests.server.conftest import ensure_loop
 class _Player:
     """``play`` of a fresh clip on the worker: dedupe, eviction and the queue put.
 
-    The clip is not valid base64 and the event carries no text, so the
-    player's worker drops it without starting any process.  The first
-    play happens here, so the worker thread exists before the hammer
-    starts (an interrupt inside ``Thread.start`` would be the test's
-    own leak of ``threading._active_limbo_lock``).
+    The child runs with a player command (:data:`_PLAYER_ENV`), so
+    ``play`` takes the lock and queues every clip.  The clip is not
+    valid base64 and the event carries no text, so the player's worker
+    drops it without starting the player.  The first play happens
+    here, so the worker thread exists before the hammer starts (an
+    interrupt inside ``Thread.start`` would be the test's own leak of
+    ``threading._active_limbo_lock``).
     """
 
     def __init__(self) -> None:
         self.player = TalkPlayer()
         self.n = 0
-        self.player.play({"audioB64": "!!", "talkId": "prime"})
+        assert self.player.play({"audioB64": "!!", "talkId": "prime"}), "no player command"
+        worker = self.player._worker
+        assert worker is not None and worker.is_alive()
 
     def __call__(self) -> None:
         self.n += 1
-        self.player.play({"audioB64": "!!", "talkId": f"t{self.n}"})
+        assert self.player.play({"audioB64": "!!", "talkId": f"t{self.n}"})
 
 
 class _Shared:
@@ -115,6 +120,9 @@ def run_hammer(name: str) -> None:
         while not player.player._queue.empty() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert player.player._queue.empty(), "the player's worker no longer drains"
+        player.player.shutdown()
+        assert player.player._worker is not None
+        assert not player.player._worker.is_alive(), "the player's worker outlived shutdown"
     elif name == "talk_shared":
         hammer(_Shared(), {"_shared_lock": talk_player._shared_lock},
                contend=talk_player._shared_lock)
@@ -125,6 +133,11 @@ def run_hammer(name: str) -> None:
         driver.dir.cleanup()
 
 
+#: The child's player command.  It never runs (every clip is dropped
+#: undecoded), but without one ``play`` returns before its lock.
+_PLAYER_ENV = {talk_player._PLAY_CMD_ENV: "true"}
+
+
 @pytest.mark.parametrize(
     "path", ["talk_play", "talk_shared", "browser_loop", "browser_target"]
 )
@@ -132,5 +145,6 @@ def test_task_thread_entries_keep_their_locks(path: str) -> None:
     proc = subprocess.run(
         [sys.executable, "-c", f"import {__name__} as m; m.run_hammer({path!r})"],
         capture_output=True, text=True, timeout=120, check=False,
+        env={**os.environ, **_PLAYER_ENV},
     )
     assert proc.returncode == 0, proc.stderr[-3000:]

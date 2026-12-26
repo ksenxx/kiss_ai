@@ -40,8 +40,6 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     recording_server,
 )
 
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
 _MESSAGES: dict[str, dict[str, Any]] = {
     "m1": {
         "id": "m1",

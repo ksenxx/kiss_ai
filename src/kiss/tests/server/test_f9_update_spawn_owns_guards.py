@@ -31,48 +31,24 @@ ahead of the spawn.
 from __future__ import annotations
 
 import asyncio
-import json
-import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from typing import Any
 
-import kiss.server.agent_state as agent_state
 from kiss.server.web_server import _cancel_task
-from kiss.tests.local_ws import LocalReader, LocalWriter
-from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
-
-TAB = "tab-f9-spawn-owns-guards"
-_UNKNOWN_MODEL = "f9-spawn-owns-guards-no-such-model"
-
-# Blocks until the release file appears; gives up once the tmpdir is
-# gone because it runs detached.
-HELD_INSTALL_SH = """#!/bin/bash
-while [ ! -e "{release}" ]; do
-    [ -d "{tmpdir}" ] || exit 5
-    sleep 0.05
-done
-exit 0
-"""
+from kiss.tests.server.test_audit0924_runpath_update_barrier import _UpdateBarrierTestBase
 
 
-class TestCancelledUpdateHandlerLeavesSpawnInCharge(_UpdateCheckTestBase):
+class TestCancelledUpdateHandlerLeavesSpawnInCharge(_UpdateBarrierTestBase):
     """Guards stay up through a cancelled handler; the spawn's watcher lowers them."""
+
+    TAB = "tab-f9-spawn-owns-guards"
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
-        self.install_root = Path(self.tmpdir) / "kiss_ai"
-        self.install_root.mkdir()
-        self.server._install_root = self.install_root
-        self.server._update_log_path = Path(self.tmpdir) / "update.log"
-        self.release = Path(self.tmpdir) / "release"
-        script = self.install_root / "install.sh"
-        script.write_text(HELD_INSTALL_SH.format(release=self.release, tmpdir=self.tmpdir))
-        script.chmod(0o755)
-        self._writers: list[LocalWriter] = []
+        # Both gates hold the single executor worker; teardown releases
+        # them first, so a failed assertion never parks the worker.
+        self.first_gate = threading.Event()
         self.gate = threading.Event()
-        self._clear_tab()
         # The periodic PyPI check would otherwise queue its fetch on the
         # single worker ahead of the spawn.
         await _cancel_task(self.server._version_check_task)
@@ -80,95 +56,20 @@ class TestCancelledUpdateHandlerLeavesSpawnInCharge(_UpdateCheckTestBase):
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
 
     async def asyncTearDown(self) -> None:
+        self.first_gate.set()
         self.gate.set()
-        self.release.write_text("")
-        proc = self.server._update_proc
-        if proc is not None and proc.poll() is None:
-            try:
-                await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), 6)
-            except (TimeoutError, subprocess.TimeoutExpired):
-                proc.kill()
-                proc.wait()
-        await self._wait_until(self._tab_idle, "the tab to go idle")
-        self._clear_tab()
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
         await super().asyncTearDown()
-
-    # -- helpers --------------------------------------------------------
-
-    def _clear_tab(self) -> None:
-        with agent_state.STATE_LOCK:
-            stale = [st.task_id for st in agent_state.snapshot() if st.tab_id == TAB]
-        for task_id in stale:
-            agent_state.unregister(task_id)
-
-    def _tab_idle(self) -> bool:
-        with agent_state.STATE_LOCK:
-            st = agent_state.find_by_tab(TAB)
-            return st is None or (st.task_thread is None and not st.is_task_active)
-
-    def _barrier_up(self) -> bool:
-        with agent_state.STATE_LOCK:
-            return bool(self.server._agent_server._update_installing)
-
-    def _installer_running(self) -> bool:
-        proc = self.server._update_proc
-        return proc is not None and proc.poll() is None
-
-    async def _send(self, writer: LocalWriter, cmd: dict[str, object]) -> None:
-        writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await writer.drain()
-
-    async def _wait_until(self, predicate: Any, what: str, timeout: float = 5.0) -> None:
-        deadline = asyncio.get_running_loop().time() + timeout
-        while not predicate():
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AssertionError(f"timed out waiting for {what}")
-            await asyncio.sleep(0.02)
-
-    async def _run_and_expect(
-        self, reader: LocalReader, writer: LocalWriter, prompt: str, admitted: bool,
-    ) -> None:
-        """Submit a ``run`` on TAB and assert the barrier refused or admitted it."""
-        await self._send(writer, {
-            "type": "run", "tabId": TAB, "prompt": prompt, "workDir": self.tmpdir,
-            "model": _UNKNOWN_MODEL, "useWorktree": False, "autoCommit": False,
-            "classifyTasks": False,
-        })
-        if admitted:
-            # The admitted run reaches the runner's own model check.
-            result = await self._wait_for_event(reader, "result")
-            self.assertEqual(result.get("tabId"), TAB)
-            self.assertIn("No model available", str(result.get("text")))
-            await self._wait_until(self._tab_idle, "the tab to go idle")
-            return
-        status = await self._wait_for_event(reader, "status")
-        self.assertEqual(status.get("tabId"), TAB)
-        self.assertFalse(status.get("running"))
-        err = await self._wait_for_event(reader, "error")
-        self.assertIn("update is being installed", str(err.get("text")))
-        with agent_state.STATE_LOCK:
-            self.assertIsNone(agent_state.find_by_tab(TAB))
-
-    # -- test -----------------------------------------------------------
 
     async def test_cancelled_handler_leaves_guards_and_watcher_to_the_spawn(self) -> None:
         loop = asyncio.get_running_loop()
-        reader, writer = await self._connect_local()
-        self._writers.append(writer)
-        await self._send_ready(writer, TAB)
+        reader, writer = await self._client()
 
         # The single worker runs jobs in submission order: the first
         # gate holds it while the handler queues its install.sh lookup;
         # the second gate queues behind that lookup, so the spawn the
         # handler submits once the lookup returns queues behind the
         # second gate.
-        first_gate = threading.Event()
+        first_gate = self.first_gate
         first_blocker = loop.run_in_executor(None, first_gate.wait)
         handler = asyncio.create_task(self.server._handle_run_update(""))
         await asyncio.sleep(0)
@@ -204,8 +105,8 @@ class TestCancelledUpdateHandlerLeavesSpawnInCharge(_UpdateCheckTestBase):
         # exit watcher takes over the barrier.
         self.gate.set()
         await blocker
-        await self._wait_until(self._installer_running, "the installer to be running")
-        await self._wait_until(lambda: not self.server._update_starting, "the spawn to finish")
+        # Running, and its spawn has handed it over (``_update_starting`` is down).
+        await self._wait_installer_running()
         self.assertTrue(self._barrier_up(), "the barrier dropped under a running installer")
         watcher = self.server._update_watch_task
         self.assertIsNotNone(watcher, "no exit watcher for the installer the handler spawned")
@@ -232,9 +133,7 @@ class TestCancelledUpdateHandlerLeavesSpawnInCharge(_UpdateCheckTestBase):
         barrier on its way out.
         """
         loop = asyncio.get_running_loop()
-        reader, writer = await self._connect_local()
-        self._writers.append(writer)
-        await self._send_ready(writer, TAB)
+        reader, writer = await self._client()
         # ``ready`` fans out through the executor too: let it finish
         # (focusInput is its last reply; the sentinel drains the
         # worker) so only the handler meets the shutdown executor.
@@ -245,17 +144,20 @@ class TestCancelledUpdateHandlerLeavesSpawnInCharge(_UpdateCheckTestBase):
         loop.set_default_executor(executor)
         blocker = loop.run_in_executor(None, self.gate.wait)
         handler = asyncio.create_task(self.server._handle_run_update(""))
-        await asyncio.sleep(0)
-        self.assertTrue(self.server._update_starting)
-        self.assertTrue(self._barrier_up())
-        executor.shutdown(wait=False)
-        self.gate.set()
-        await blocker
-        with self.assertRaises(RuntimeError):
-            await handler
-        # Commands are dispatched on the default executor too: give the
-        # daemon a live one again before anything else runs on it.
-        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        try:
+            await asyncio.sleep(0)
+            self.assertTrue(self.server._update_starting)
+            self.assertTrue(self._barrier_up())
+            executor.shutdown(wait=False)
+            self.gate.set()
+            await blocker
+            with self.assertRaises(RuntimeError):
+                await handler
+        finally:
+            self.gate.set()
+            # Commands are dispatched on the default executor too: give the
+            # daemon a live one again before anything else (cleanup too) runs on it.
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
         self.assertIsNone(self.server._update_proc)
         self.assertIsNone(self.server._update_watch_task)
         self.assertFalse(

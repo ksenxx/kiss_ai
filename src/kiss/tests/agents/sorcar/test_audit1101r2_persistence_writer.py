@@ -40,7 +40,7 @@ there).
 
 from __future__ import annotations
 
-import inspect
+import dis
 import json
 import sys
 import threading
@@ -55,7 +55,7 @@ import pytest
 import kiss.agents.sorcar.persistence as th
 from kiss.core.locked import locked_call
 from kiss.server.task_runner import inject_keyboard_interrupt
-from kiss.tests.persistence_helpers import close_db, queued_events
+from kiss.tests.persistence_helpers import close_db, event_count, queued_events
 
 
 @pytest.fixture
@@ -68,55 +68,70 @@ def isolated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pat
     close_db()
 
 
-def _event_count(task_id: str) -> int:
-    """Return the number of persisted events of *task_id*."""
-    row = th._get_db().execute(
-        "SELECT COUNT(*) AS n FROM events WHERE task_id = ?", (task_id,),
-    ).fetchone()
-    return int(row["n"])
-
-
 def test_a_task_scoped_flush_survives_a_concurrent_append(isolated_db: Path) -> None:
     """A producer appending while another task's flush scans the queue does not break the flush."""
     task_a, _chat = th._add_task("flushed task")
     task_b, _chat = th._add_task("busy task")
     event = json.dumps({"type": "text", "text": "x"})
-    # The producer serialises its events itself, as the runner does: the
-    # work between two appends is where a flush's scan starts overlapping.
-    dict_event: dict[str, object] = {"type": "text", "text": "y" * 1024}
-    stop = threading.Event()
     errors: list[BaseException] = []
+    parked = threading.Event()
+    release = threading.Event()
+    seen: set[int] = set()
 
-    def producer() -> None:
-        """Append events for task B flat out until stopped."""
-        while not stop.is_set():
-            th._queue_chat_event(dict_event, task_b)
+    def park_in_the_scans_loop(frame: FrameType, kind: str, _arg: Any) -> Any:
+        """Park the scan the first time one of its lines runs again (its loop is iterating)."""
+        if frame.f_code is not th._flush_target.__code__:
+            return None
+        if kind != "line":
+            return park_in_the_scans_loop
+        if frame.f_lineno not in seen:
+            seen.add(frame.f_lineno)
+            return park_in_the_scans_loop
+        parked.set()
+        if not release.wait(30):  # raised into the scan: the append did not overlap it
+            raise AssertionError("the test never released the parked scan")
+        return None  # the rest of the scan runs untraced
 
     def flusher() -> None:
         """Flush task A; the defect raised RuntimeError out of this call."""
+        previous = sys.gettrace()
+        sys.settrace(park_in_the_scans_loop)
         try:
             th._flush_chat_events(task_a)
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
+        finally:
+            sys.settrace(previous)
 
-    prod = threading.Thread(target=producer, name="r2-producer", daemon=True)
     flush = threading.Thread(target=flusher, name="r2-flusher", daemon=True)
-    # The writer blocks on the write lock, so the queue stays long enough
-    # for the flush's scan of it to overlap the producer's appends.
+    # The producer's append lands while the scan is parked; its wake-up then
+    # waits for the condition the parked scan holds, until the scan resumes.
+    prod = threading.Thread(
+        target=th._queue_chat_event, args=(event, task_b), name="r2-producer", daemon=True,
+    )
+    # The writer blocks on the write lock, so the queue stays as it is
+    # until the flush has scanned it.
     with th._rw_lock.write_lock():
         th._queue_chat_event(event, task_a)
-        for _ in range(300_000):
+        for _ in range(3):
             th._queue_chat_event(event, task_b)
-        prod.start()
+        queued = len(th._event_deque)
         flush.start()
-        flush.join(0.5)  # the flush has computed its goal (or raised) by now
-        stop.set()
+        try:
+            assert parked.wait(30), "the flush's scan never iterated"
+            prod.start()
+            appended = time.monotonic() + 30
+            while len(th._event_deque) == queued and time.monotonic() < appended:
+                time.sleep(0.001)
+            assert len(th._event_deque) == queued + 1, "the producer's append never landed"
+        finally:
+            release.set()
     prod.join(10)
-    assert not prod.is_alive(), "the producer did not stop"
+    assert not prod.is_alive(), "the producer did not return"
     flush.join(60)
     assert not flush.is_alive(), "the flush did not return"
     assert not errors, errors
-    assert _event_count(task_a) == 1
+    assert event_count(task_a) == 1
 
 
 def test_a_stop_inside_the_writers_start_leaves_one_writer(isolated_db: Path) -> None:
@@ -141,13 +156,14 @@ def test_a_stop_inside_the_writers_start_leaves_one_writer(isolated_db: Path) ->
 
     interval = sys.getswitchinterval()
     sys.setswitchinterval(5.0)
+    previous = sys.getprofile()  # a profiler of the test run is handed back afterwards
     sys.setprofile(stop_once_the_thread_exists)
     try:
         with pytest.raises(KeyboardInterrupt):
             th._queue_chat_event({"type": "text", "text": "once"}, task_id)
         th._start_event_writer()
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
         sys.setswitchinterval(interval)
     flush()
     th._queue_chat_event({"type": "text", "text": "next"}, task_id)
@@ -182,6 +198,7 @@ def test_a_writer_that_dies_holding_a_batch_leaves_it_to_its_replacement(
             release.wait(10)
         return trace
 
+    previous = threading.gettrace()  # the default of the run's later threads is restored
     threading.settrace(trace)
     try:
         th._queue_chat_event(event, task_id)
@@ -192,7 +209,7 @@ def test_a_writer_that_dies_holding_a_batch_leaves_it_to_its_replacement(
         release.set()
         writer.join(10)
     finally:
-        threading.settrace(None)
+        threading.settrace(previous)
     assert not writer.is_alive(), "the injected Stop did not end the writer"
 
     flushed = threading.Event()
@@ -204,13 +221,13 @@ def test_a_writer_that_dies_holding_a_batch_leaves_it_to_its_replacement(
 
     threading.Thread(target=flush, name="r2-flush-1", daemon=True).start()
     assert flushed.wait(10), "the flush hung after the writer died"
-    assert _event_count(task_id) == 1
+    assert event_count(task_id) == 1
     # The watermark is intact: a later event is flushed by the usual path.
     th._queue_chat_event(event, task_id)
     flushed.clear()
     threading.Thread(target=flush, name="r2-flush-2", daemon=True).start()
     assert flushed.wait(10), "the flush hung after the replacement writer took over"
-    assert _event_count(task_id) == 2
+    assert event_count(task_id) == 2
     assert th._pending_count() == 0
 
 
@@ -248,19 +265,38 @@ def test_flushes_waiting_behind_a_long_queue_do_not_rescan_it(isolated_db: Path)
         flusher.join(60)
     assert not any(flusher.is_alive() for flusher in flushers), "a flush did not return"
     assert cpu < 0.25, f"sixteen waiting flushes used {cpu:.2f}s of CPU in one second"
-    assert [_event_count(task) for task in waiting] == [1] * len(waiting)
+    assert [event_count(task) for task in waiting] == [1] * len(waiting)
+
+
+def _release_line(name: str) -> int:
+    """The line of ``_release_batch_locked`` whose bytecode uses *name*.
+
+    ``popleft`` and ``notify_all`` are the method loads of the pop and the
+    wake-up, ``_events_popped`` the store of the count: anchored in the
+    bytecode, the boundary survives a reformatting of the source.
+    """
+    lines = [
+        instruction.positions.lineno
+        for instruction in dis.get_instructions(th._release_batch_locked)
+        if instruction.argval == name and instruction.positions
+        and instruction.opname in ("LOAD_ATTR", "LOAD_METHOD", "STORE_GLOBAL")
+    ]
+    assert len(lines) == 1 and lines[0] is not None, (
+        f"_release_batch_locked no longer uses {name} on exactly one line: {lines}"
+    )
+    return lines[0]
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
 @pytest.mark.parametrize(
     ("boundary", "pops"),
     [
-        ("_event_deque.popleft()", 0),
-        ("_event_deque.popleft()", 1),
-        ("_event_deque.popleft()", th._BATCH_MAX - 1),
-        ("_pending_cond.notify_all()", th._BATCH_MAX),
-        ("_events_popped += 1", 0),
-        ("_events_popped += 1", th._BATCH_MAX - 1),
+        ("popleft", 0),
+        ("popleft", 1),
+        ("popleft", th._BATCH_MAX - 1),
+        ("notify_all", th._BATCH_MAX),
+        ("_events_popped", 0),
+        ("_events_popped", th._BATCH_MAX - 1),
     ],
 )
 def test_a_writer_that_dies_acknowledging_a_batch_cannot_release_a_later_flush(
@@ -288,10 +324,7 @@ def test_a_writer_that_dies_acknowledging_a_batch_cannot_release_a_later_flush(
     event = json.dumps({"type": "text", "text": "x"})
     th._stop_event_writer()
     popped = th._events_popped  # the queue is empty and nothing pops until the batch below
-    source, first_line = inspect.getsourcelines(th._release_batch_locked)
-    boundary_line = first_line + next(
-        index for index, line in enumerate(source) if line.strip() == boundary
-    )
+    boundary_line = _release_line(boundary)
     first_taken, release_first = threading.Event(), threading.Event()
     dying, release_death = threading.Event(), threading.Event()
     tail_taken, release_tail = threading.Event(), threading.Event()
@@ -333,7 +366,7 @@ def test_a_writer_that_dies_acknowledging_a_batch_cannot_release_a_later_flush(
         """Flush task B and record how many of its events were persisted at that moment."""
         try:
             th._flush_chat_events(task_b)
-            counts.append(_event_count(task_b))
+            counts.append(event_count(task_b))
         except BaseException as exc:  # noqa: BLE001 - reported by the test
             errors.append(exc)
 
@@ -344,6 +377,7 @@ def test_a_writer_that_dies_acknowledging_a_batch_cannot_release_a_later_flush(
         th._queue_chat_event(event, task_b)
 
     flusher = threading.Thread(target=flush_b, name="r2-flush-b", daemon=True)
+    previous = threading.gettrace()  # the default of the run's later threads is restored
     threading.settrace(trace)
     try:
         locked_call(th._pending_cond, enqueue)
@@ -364,17 +398,63 @@ def test_a_writer_that_dies_acknowledging_a_batch_cannot_release_a_later_flush(
         assert rechecked.wait(10), "the flusher did not re-check its target"
         # B is persisted by nobody yet: the flusher must still be waiting.
         assert counts == [] and not errors, (counts, errors)
-        assert _event_count(task_b) == 0 and queued_events(task_b) == 1
+        assert event_count(task_b) == 0 and queued_events(task_b) == 1
         assert rechecks and not any(rechecks), rechecks
     finally:
         release_first.set()
         release_death.set()
         release_tail.set()
-        threading.settrace(None)
+        threading.settrace(previous)
     flusher.join(20)
     assert not flusher.is_alive(), "the flush of task B hung"
     assert counts == [1], f"the flush returned with task B's events persisted: {counts}"
     assert not errors, errors
-    assert _event_count(task_a) >= th._BATCH_MAX  # re-persisted by the replacement writer
+    assert event_count(task_a) >= th._BATCH_MAX  # re-persisted by the replacement writer
     th._flush_chat_events()
+    assert th._pending_count() == 0
+
+
+def test_only_the_event_the_writer_waits_for_wakes_it(
+    isolated_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Events queued inside the writer's batch window notify nobody; the one that fills it does.
+
+    Every queued event used to notify the writer's condition, which woke
+    the writer inside its window only to wait again, once per streamed
+    event.  A thread that waits on the same condition sees what the
+    producers notify: nothing for the events that arrive inside the
+    window.  The window is ten seconds here, so a batch that is
+    persisted long before that was ended by the event that filled it.
+    """
+    monkeypatch.setattr(th, "_BATCH_WINDOW_S", 10.0)
+    task_id, _chat = th._add_task("a stream of events")
+    th._queue_chat_event({"type": "text", "n": 0}, task_id)  # wakes the idle writer
+    deadline = time.monotonic() + 10
+    while th._writer_wakes_at != th._BATCH_MAX:  # the writer is in its window
+        assert time.monotonic() < deadline, "the writer did not open its window"
+        time.sleep(0.005)
+    waiting = threading.Event()
+    notified: list[bool] = []
+
+    def observe() -> None:
+        with th._pending_cond:
+            waiting.set()
+            notified.append(th._pending_cond.wait(1.0))
+
+    observer = threading.Thread(target=observe, name="r2-observer", daemon=True)
+    observer.start()
+    assert waiting.wait(10)
+    with th._pending_cond:  # taken once the observer waits
+        pass
+    for n in range(1, 21):
+        th._queue_chat_event({"type": "text", "n": n}, task_id)
+    observer.join(10)
+    assert notified == [False], "an event inside the window notified the condition"
+    assert event_count(task_id) == 0  # the window is still open
+    started = time.monotonic()
+    for n in range(21, th._BATCH_MAX):
+        th._queue_chat_event({"type": "text", "n": n}, task_id)
+    th._flush_chat_events(task_id)
+    assert time.monotonic() - started < 5, "the event that filled the batch did not end the window"
+    assert event_count(task_id) == th._BATCH_MAX
     assert th._pending_count() == 0

@@ -34,18 +34,12 @@ its exit watcher lowers it.
 
 from __future__ import annotations
 
-import asyncio
-import json
 import threading
 from pathlib import Path
 from typing import Any
 
 import kiss.server.agent_state as agent_state
-import kiss.server.web_server as ws
-from kiss.tests.local_ws import LocalReader, LocalWriter
-from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
-
-TAB = "tab-conc1018-idle-owner"
+from kiss.tests.server.test_audit0924_runpath_update_barrier import _UpdateBarrierTestBase
 
 INSTALL_SH = """#!/bin/bash
 echo launched >> "{marker}"
@@ -54,48 +48,33 @@ exit 0
 """
 
 
-class TestUpdateIdleCancelLeavesBarrierOwnerAlone(_UpdateCheckTestBase):
+class TestUpdateIdleCancelLeavesBarrierOwnerAlone(_UpdateBarrierTestBase):
     """A Cancel that loses to the idle verdict does not cancel the launch."""
 
+    TAB = "tab-conc1018-idle-owner"
+    IDLE_POLL_S = 0.3
+
     async def asyncSetUp(self) -> None:
-        self._orig_poll = ws._IDLE_UPDATE_POLL_S
-        ws._IDLE_UPDATE_POLL_S = 0.3
         await super().asyncSetUp()
-        self.install_root = Path(self.tmpdir) / "kiss_ai"
-        self.install_root.mkdir()
-        self.server._install_root = self.install_root
-        self.server._update_log_path = Path(self.tmpdir) / "update.log"
         self.marker = Path(self.tmpdir) / "launched"
-        script = self.install_root / "install.sh"
-        script.write_text(INSTALL_SH.format(marker=self.marker))
-        script.chmod(0o755)
-        self.agent_server = self.server._agent_server
+        self._install_stub(INSTALL_SH.format(marker=self.marker))
         self.busy = agent_state.AgentState(
             "conc1018-idle-owner-busy",
             tab_id="tab-conc1018-busy",
             is_task_active=True,
         )
-        self._writers: list[LocalWriter] = []
+        self.addCleanup(agent_state.unregister, self.busy.task_id, self.busy)
         self.verdict_reached = threading.Event()
         self.release_verdict = threading.Event()
         self._real_spawn = self.server._spawn_update_script
         self.server._spawn_update_script = self._gated_spawn  # type: ignore[method-assign]
 
     async def asyncTearDown(self) -> None:
+        # The gate first: a spawn parked behind it hands its installer over, and the
+        # poller is disarmed before the busy task is dropped, so nothing starts later.
         self.release_verdict.set()
-        agent_state.unregister(self.busy.task_id, self.busy)
-        proc = self.server._update_proc
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+        await self._end_updates(self.release)
         await super().asyncTearDown()
-        ws._IDLE_UPDATE_POLL_S = self._orig_poll
 
     def _gated_spawn(
         self, script: Path | None, conn_id: str = "",
@@ -110,37 +89,13 @@ class TestUpdateIdleCancelLeavesBarrierOwnerAlone(_UpdateCheckTestBase):
         self.release_verdict.wait(timeout=30)
         return self._real_spawn(script, conn_id)
 
-    async def _send(self, writer: LocalWriter, cmd: dict[str, object]) -> None:
-        writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await writer.drain()
-
-    async def _wait_pending_idle(self, reader: LocalReader, expected: bool) -> None:
-        for _ in range(200):
-            ev = await self._wait_for_event(reader, "update_available")
-            if ev.get("pendingIdle") is expected:
-                return
-        raise AssertionError(f"never saw pendingIdle={expected}")
-
-    async def _wait_until(self, predicate: Any, what: str, timeout: float = 5.0) -> None:
-        deadline = asyncio.get_running_loop().time() + timeout
-        while not predicate():
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AssertionError(f"timed out waiting for {what}")
-            await asyncio.sleep(0.01)
-
-    def _barrier_up(self) -> bool:
-        with agent_state.STATE_LOCK:
-            return bool(self.agent_server._update_installing)
-
     def _installer_alive(self) -> bool:
         proc = self.server._update_proc
         return proc is not None and proc.poll() is None
 
     async def test_cancel_after_idle_verdict_does_not_cancel_the_launch(self) -> None:
         agent_state.register(self.busy)
-        reader, writer = await self._connect_local()
-        self._writers.append(writer)
-        await self._send_ready(writer, TAB)
+        reader, writer = await self._client()
         await self._wait_pending_idle(reader, False)
         await self._send(writer, {"type": "updateWhenIdle"})
         await self._wait_pending_idle(reader, True)

@@ -15,69 +15,30 @@ command over the real local WSS transport.
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
-import json
-import os
-import shutil
 import stat
-import tempfile
 import threading
 import unittest
-from pathlib import Path
 from typing import Any
 
 from kiss.server import tricks
 from kiss.server.commands import _CommandsMixin, broadcast_tricks_data
 from kiss.server.sorcar import API, validate_command
-from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import is_root, posix_only
-from kiss.tests.local_ws import open_local_connection
-
-_BUNDLED = "## Trick\n\nBundled promptlet one.\n\n## Trick\n\nBundled two.\n"
-_USER = (
-    "Notes the user typed above the first heading.\n\n"
-    "## Trick\n\nFirst mine.\n\n"
-    "## Other\n\nNot a trick, stays put.\n\n"
-    "## Trick\n\nSecond mine.\n\n"
-    "## Trick\n\nThird mine.\n"
+from kiss.tests.server.promptlet_harness import (
+    USER,
+    TricksCommandHome,
+    TricksEndpoint,
+    TricksHome,
+    queued_on_publish_lock,
 )
 
 
-class _TricksHome(unittest.TestCase):
-    """Pin ``KISS_HOME`` and ``KISS_INJECTIONS_PATH`` to temp files."""
-
-    def setUp(self) -> None:
-        self._saved = {
-            k: os.environ.get(k) for k in ("KISS_HOME", "KISS_INJECTIONS_PATH")
-        }
-        self.home = Path(tempfile.mkdtemp(prefix="kiss_edit_trick_"))
-        self.kiss_dir = self.home / ".kiss"
-        self.kiss_dir.mkdir(parents=True)
-        bundled = self.kiss_dir / "bundled_INJECTIONS.md"
-        bundled.write_text(_BUNDLED, encoding="utf-8")
-        os.environ["KISS_HOME"] = str(self.kiss_dir)
-        os.environ["KISS_INJECTIONS_PATH"] = str(bundled)
-        self.user_file = self.kiss_dir / "MY_INJECTION.md"
-
-    def tearDown(self) -> None:
-        for k, v in self._saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        shutil.rmtree(self.home, ignore_errors=True)
-
-    def user_text(self) -> str:
-        return self.user_file.read_text(encoding="utf-8")
-
-
-class TestEditMyInjectionTrick(_TricksHome):
+class TestEditMyInjectionTrick(TricksHome):
     """The helper rewrites exactly the matching ``## Trick`` section, in place."""
 
     def setUp(self) -> None:
         super().setUp()
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
 
     def test_edits_middle_section_in_place_and_keeps_everything_else(self) -> None:
         self.assertIsNone(
@@ -194,7 +155,7 @@ class TestEditMyInjectionTrick(_TricksHome):
             )
         finally:
             self.user_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
         self.assertEqual(self.user_file.stat().st_mtime_ns, before)
 
     def test_new_body_duplicating_another_promptlet_is_rejected(self) -> None:
@@ -202,7 +163,7 @@ class TestEditMyInjectionTrick(_TricksHome):
             tricks.edit_my_injection_trick("First mine.", "Third mine."),
             "That promptlet is already in ~/.kiss/MY_INJECTION.md",
         )
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
     def test_new_body_may_equal_a_bundled_promptlet(self) -> None:
         # Only the user file is checked for duplicates, like the Add button.
@@ -227,7 +188,7 @@ class TestEditMyInjectionTrick(_TricksHome):
                 "Promptlet must not contain a line starting with '## '",
                 repr(new_text),
             )
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
     def test_unknown_body_reports_error_without_touching_file(self) -> None:
         for missing in ("Bundled two.", "Not a trick, stays put.", "nope"):
@@ -236,7 +197,7 @@ class TestEditMyInjectionTrick(_TricksHome):
                 "That promptlet is not in ~/.kiss/MY_INJECTION.md",
                 missing,
             )
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
     def test_missing_file_is_seeded_then_default_can_be_edited(self) -> None:
         self.user_file.unlink()
@@ -278,13 +239,9 @@ class TestEditMyInjectionTrick(_TricksHome):
         # The rewrite is atomic (staged sibling + ``os.replace``), so a
         # read-only FILE is replaced fine; an unwritable DIRECTORY is
         # what makes the write fail.
-        self.kiss_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
-        try:
-            with self.assertRaises(OSError):
-                tricks.edit_my_injection_trick("First mine.", "Changed.")
-        finally:
-            self.kiss_dir.chmod(stat.S_IRWXU)
-        self.assertEqual(self.user_text(), _USER)
+        with self.read_only_home(), self.assertRaises(OSError):
+            tricks.edit_my_injection_trick("First mine.", "Changed.")
+        self.assertEqual(self.user_text(), USER)
 
     def test_concurrent_edits_of_different_tricks_keep_both(self) -> None:
         results: list[str | None] = []
@@ -352,48 +309,37 @@ class TestEditMyInjectionTrick(_TricksHome):
         )
 
 
-class _FakePrinter:
-    def __init__(self) -> None:
-        self.messages: list[dict[str, Any]] = []
+class _ReadyDuringResult:
+    """A ``broadcast`` that takes an edit's result while another client's ``ready`` lists.
 
-    def broadcast(self, msg: dict[str, Any]) -> None:
-        self.messages.append(msg)
+    The ``ready`` (``broadcast_tricks_data`` on a thread of its own) is
+    started as the result is handed over and the result is recorded once
+    the ``ready`` waits for the publication lock (``queued``) or has
+    sent its list already, which would then reach the page first.
+    """
 
+    def __init__(self, printer: Any, events: list[dict[str, Any]]) -> None:
+        self.printer = printer
+        self.events = events
+        self.ready: threading.Thread | None = None
+        self.queued = False
 
-class _ReadyDuringResultPrinter(_FakePrinter):
-    """Takes an edit's result while another client's ``ready`` asks for the list."""
-
-    def broadcast(self, msg: dict[str, Any]) -> None:
+    def __call__(self, msg: dict[str, Any]) -> None:
         if msg.get("type") == "trickResult":
-            self.ready = threading.Thread(target=broadcast_tricks_data, args=(self, ""))
+            self.ready = threading.Thread(
+                target=broadcast_tricks_data, args=(self.printer, ""), daemon=True,
+            )
             self.ready.start()
-            # A list sent within this wait was read after the edit, and
-            # would reach the page before the edit's result.
-            self.ready.join(0.3)
-        super().broadcast(msg)
+            self.queued = queued_on_publish_lock(self.ready, broadcast_tricks_data)
+        self.events.append(msg)
 
 
-class _FakeServer(_CommandsMixin):
-    def __init__(self) -> None:
-        self.printer: Any = _FakePrinter()
-        self.work_dir = "/tmp"
-        self._state_lock = threading.RLock()
-
-
-    def last(self, event_type: str) -> dict[str, Any] | None:
-        for msg in reversed(self.printer.messages):
-            if msg.get("type") == event_type:
-                return dict(msg)
-        return None
-
-
-class TestEditTrickCommand(_TricksHome):
+class TestEditTrickCommand(TricksCommandHome):
     """The daemon's ``editTrick`` rewrites the file and answers the panel."""
 
     def setUp(self) -> None:
         super().setUp()
-        self.server = _FakeServer()
-        self.user_file.write_text(_USER, encoding="utf-8")
+        self.user_file.write_text(USER, encoding="utf-8")
 
     def test_command_is_in_the_catalog_and_handler_table(self) -> None:
         self.assertEqual(API["editTrick"].required, ("text", "newText"))
@@ -415,7 +361,7 @@ class TestEditTrickCommand(_TricksHome):
         self.server._cmd_edit_trick(
             {"text": "Second mine.", "newText": "Second, edited.", "connId": "c1"}
         )
-        msg = self.server.last("tricksData")
+        msg = self.last("tricksData")
         assert msg is not None
         self.assertNotIn("connId", msg, "edits repaint every window, not only the sender")
         self.assertEqual(
@@ -430,17 +376,17 @@ class TestEditTrickCommand(_TricksHome):
         )
         self.assertEqual(msg["userCount"], 3)
         self.assertIn("## Trick\n\nSecond, edited.\n", self.user_text())
-        self.assertIsNone(self.server.last("error"))
+        self.assertIsNone(self.last("error"))
 
     def test_rejection_answers_sender_with_error_then_stamped_resync(self) -> None:
         self.server._cmd_edit_trick(
             {"text": "First mine.", "newText": "Third mine.", "connId": "c9"}
         )
         self.assertEqual(
-            [m["type"] for m in self.server.printer.messages],
+            [m["type"] for m in self.events],
             ["error", "tricksData"],
         )
-        err, resync = self.server.printer.messages
+        err, resync = self.events
         self.assertEqual(err["connId"], "c9")
         self.assertEqual(
             err["text"], "That promptlet is already in ~/.kiss/MY_INJECTION.md"
@@ -452,7 +398,7 @@ class TestEditTrickCommand(_TricksHome):
         self.assertEqual(
             resync["tricks"][:3], ["First mine.", "Second mine.", "Third mine."]
         )
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
     def test_stamped_edit_is_answered_with_its_result_before_the_list(self) -> None:
         """A page that stamps its edit is told whether THAT edit was made."""
@@ -462,7 +408,7 @@ class TestEditTrickCommand(_TricksHome):
         self.server._cmd_edit_trick(
             {"text": "First mine.", "newText": "Third mine.", "connId": "c1", "generation": 5}
         )
-        made, made_list, refused, resync = self.server.printer.messages
+        made, made_list, refused, resync = self.events
         self.assertEqual(
             made, {"type": "trickResult", "generation": 4, "error": "", "connId": "c1"}
         )
@@ -486,14 +432,21 @@ class TestEditTrickCommand(_TricksHome):
 
     def test_no_list_of_a_stamped_edit_precedes_its_result(self) -> None:
         """A list read after the edit is published after the edit's result."""
-        printer = _ReadyDuringResultPrinter()
-        self.server.printer = printer
-        self.server._cmd_edit_trick(
-            {"text": "First mine.", "newText": "First, edited.", "connId": "c1", "generation": 1}
-        )
-        printer.ready.join(10)
+        gate = _ReadyDuringResult(self.server.printer, self.events)
+        self.server.printer.broadcast = gate  # type: ignore[method-assign, assignment]
+        try:
+            self.server._cmd_edit_trick(
+                {"text": "First mine.", "newText": "First, edited.", "connId": "c1",
+                 "generation": 1}
+            )
+        finally:
+            if gate.ready is not None:
+                gate.ready.join(10)
+        assert gate.ready is not None
+        self.assertFalse(gate.ready.is_alive())
+        self.assertTrue(gate.queued, "the ready's list was not held behind the edit's result")
         self.assertEqual(
-            [m["type"] for m in printer.messages],
+            [m["type"] for m in self.events],
             ["trickResult", "tricksData", "tricksData"],
         )
 
@@ -501,26 +454,26 @@ class TestEditTrickCommand(_TricksHome):
         self.server._cmd_edit_trick(
             {"text": "Bundled two.", "newText": "x", "connId": "c2"}
         )
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertEqual(err["connId"], "c2")
         self.assertEqual(err["text"], "That promptlet is not in ~/.kiss/MY_INJECTION.md")
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
     def test_non_string_fields_are_treated_as_empty(self) -> None:
         self.server._cmd_edit_trick({"text": "First mine.", "newText": ["x"]})
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertNotIn("connId", err)
         self.assertEqual(err["text"], "Promptlet must not be empty")
-        self.server.printer.messages.clear()
+        self.events.clear()
         self.server._cmd_edit_trick({"text": 7, "newText": "x"})
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertEqual(err["text"], "That promptlet is not in ~/.kiss/MY_INJECTION.md")
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
         # No connId to stamp: the resync reaches every window, unstamped.
-        resync = self.server.last("tricksData")
+        resync = self.last("tricksData")
         assert resync is not None
         self.assertNotIn("connId", resync)
 
@@ -528,89 +481,30 @@ class TestEditTrickCommand(_TricksHome):
     @unittest.skipIf(is_root(), "root ignores file permissions")
     def test_os_error_on_write_answers_error_not_crash(self) -> None:
         # Unwritable directory: the atomic rewrite cannot stage its temp file.
-        self.kiss_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
-        try:
+        with self.read_only_home():
             self.server._cmd_edit_trick(
                 {"text": "First mine.", "newText": "Changed.", "connId": "c3"}
             )
-        finally:
-            self.kiss_dir.chmod(stat.S_IRWXU)
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertEqual(err["connId"], "c3")
         self.assertTrue(
             err["text"].startswith("Could not write ~/.kiss/MY_INJECTION.md: ")
         )
-        self.assertEqual(self.user_text(), _USER)
-        resync = self.server.last("tricksData")
+        self.assertEqual(self.user_text(), USER)
+        resync = self.last("tricksData")
         assert resync is not None
         self.assertEqual(resync["connId"], "c3")
         self.assertEqual(resync["tricks"][0], "First mine.")
 
 
-class TestEditTrickOverLocalChannel(_TricksHome):
+class TestEditTrickOverLocalChannel(TricksEndpoint):
     """``editTrick`` travels the real transport: local WSS → catalog → handler."""
 
-    def setUp(self) -> None:
-        super().setUp()
-        self.user_file.write_text(_USER, encoding="utf-8")
-        self.tmp = tempfile.TemporaryDirectory()
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True
-        )
-        self.loop_thread.start()
-        self.server = RemoteAccessServer(
-            local_endpoint_file=os.path.join(self.tmp.name, "sorcar-local.json"),
-            url_file=os.path.join(self.tmp.name, "remote-url.json"),
-        )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_private_async(), self.loop,
-        ).result(timeout=30)
-
-    def tearDown(self) -> None:
-        async def _shutdown() -> None:
-            await self.server.stop_async()
-
-        concurrent.futures.wait(
-            [asyncio.run_coroutine_threadsafe(_shutdown(), self.loop)],
-            timeout=5,
-        )
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-        self.tmp.cleanup()
-        super().tearDown()
-
-    def _roundtrip(
-        self, cmd: dict[str, Any], want_type: str
-    ) -> dict[str, Any]:
-        async def _talk() -> dict[str, Any]:
-            reader, writer = await open_local_connection(self.server)
-            try:
-                writer.write(json.dumps(cmd).encode() + b"\n")
-                await writer.drain()
-                while True:
-                    line = await asyncio.wait_for(
-                        reader.readline(), timeout=10
-                    )
-                    if not line:
-                        raise AssertionError(
-                            f"connection closed before a {want_type!r} event"
-                        )
-                    event: dict[str, Any] = json.loads(line)
-                    if event.get("type") == want_type:
-                        return event
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        return asyncio.run_coroutine_threadsafe(_talk(), self.loop).result(
-            timeout=15
-        )
+    user_seed = USER
 
     def test_edit_over_the_wire_rewrites_file_and_returns_list(self) -> None:
-        event = self._roundtrip(
+        event = self.roundtrip(
             {"type": "editTrick", "text": "First mine.", "newText": "First, edited."},
             "tricksData",
         )
@@ -628,7 +522,7 @@ class TestEditTrickOverLocalChannel(_TricksHome):
         self.assertIn("## Trick\n\nFirst, edited.\n", self.user_text())
 
     def test_stamped_edit_over_the_wire_gets_its_result(self) -> None:
-        event = self._roundtrip(
+        event = self.roundtrip(
             {
                 "type": "editTrick",
                 "text": "First mine.",
@@ -641,19 +535,19 @@ class TestEditTrickOverLocalChannel(_TricksHome):
         self.assertNotIn("connId", event)
 
     def test_missing_new_text_is_rejected_by_the_catalog(self) -> None:
-        event = self._roundtrip({"type": "editTrick", "text": "First mine."}, "error")
+        event = self.roundtrip({"type": "editTrick", "text": "First mine."}, "error")
         self.assertEqual(event["text"], "Invalid editTrick command: missing newText")
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
     def test_rejection_error_reaches_the_sender(self) -> None:
-        event = self._roundtrip(
+        event = self.roundtrip(
             {"type": "editTrick", "text": "First mine.", "newText": "Second mine."},
             "error",
         )
         self.assertEqual(
             event["text"], "That promptlet is already in ~/.kiss/MY_INJECTION.md"
         )
-        self.assertEqual(self.user_text(), _USER)
+        self.assertEqual(self.user_text(), USER)
 
 
 if __name__ == "__main__":

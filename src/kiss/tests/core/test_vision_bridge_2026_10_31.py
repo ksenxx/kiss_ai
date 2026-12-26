@@ -25,6 +25,7 @@ from PIL import Image, ImageDraw, ImageFont
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core import config as config_module
 from kiss.core import stop_signal
+from kiss.core.base import collecting_trajectories
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import BudgetExceededError, KISSError
 from kiss.core.models.anthropic_model import AnthropicModel
@@ -595,7 +596,8 @@ def test_a_description_made_in_the_last_step_is_billed_before_the_run_ends(
     script = [tool_call_body("Read", {"file_path": str(png_path)}, prompt_tokens=100)]
     chat_call_cost = calculate_cost(TEXT_ONLY_MODEL, 100, 100)
     cap = chat_call_cost + VISION_COST / 2
-    agent = KISSAgent("vision-bridge-last-step")
+    with collecting_trajectories():
+        agent = KISSAgent("vision-bridge-last-step")
     with ScriptedAnthropicServer(_vision_turn("A white PNG reading KISS 42.")) as vision:
         _route_the_bridge_to(monkeypatch, vision)
         with serve(script) as (url, requests):

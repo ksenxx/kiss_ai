@@ -47,7 +47,11 @@ const {
   stubMonaco,
   answerCheckPaths,
 } = require('./simplify2_harness');
-const {findLinks} = require('./file_link_helpers');
+// The shared chat page with the harness's fake Monaco (stubMonaco), which
+// serves the EDITABLE content-tab path.  Each created editor is recorded
+// (with its initial value) and exposes _type(text) so a test can make
+// the tab dirty like a real keystroke would.
+const {findLinks, pageWithMonaco: makePage} = require('./file_link_helpers');
 const {writeReport, reportRequests} = require('./subagent_tab_helpers');
 const {
   questionButton,
@@ -55,20 +59,6 @@ const {
   openDirtyContentTab,
   makeRunner,
 } = require('./ui_antipattern_harness');
-
-// The shared chat page with the harness's fake Monaco (stubMonaco), which
-// serves the EDITABLE content-tab path.  Each created editor is recorded
-// (with its initial value) and exposes _type(text) so a test can make
-// the tab dirty like a real keystroke would.
-function makePage() {
-  let created;
-  const {win, posted} = makeSharedPage({
-    beforeScripts: win => {
-      created = stubMonaco(win);
-    },
-  });
-  return {win, posted, created};
-}
 
 /**
  * The open question of the file tab whose id starts with *prefix*
@@ -224,9 +214,19 @@ async function testSameScopeErrorStillClearsReloadFlag() {
     path: FILE_PATH,
     error: 'notes.txt was deleted',
   });
-  // ...so a later click on the file's link (a plain open, no reload
+  // ...so a success the daemon still sends for that reload is dropped,
+  // and a later click on the file's link (a plain open, no reload
   // requested) must NOT replace the dirty editor: it only brings the
   // tab forward.
+  send(win, {
+    type: 'fileContent',
+    tabId: 'a1',
+    token: reload.token,
+    path: FILE_PATH,
+    name: 'notes.txt',
+    content: 'late reload on disk',
+    version: 'ver-late',
+  });
   send(win, {
     type: 'fileContent',
     tabId: 'a1',

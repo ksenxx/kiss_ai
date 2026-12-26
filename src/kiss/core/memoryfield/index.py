@@ -48,12 +48,13 @@ import time
 import uuid
 from array import array
 from collections import OrderedDict
-from collections.abc import Callable, Collection
-from contextlib import closing
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from kiss.core import model_access
+from kiss.core import guest, model_access, user_context
 from kiss.core.locked import locked_call
 from kiss.core.memoryfield.pages import (
     MAX_PAGE_BYTES,
@@ -64,6 +65,7 @@ from kiss.core.memoryfield.pages import (
     split_frontmatter,
 )
 from kiss.core.memoryfield.statements import STATEMENT_FORMAT, page_statements
+from kiss.core.tool_interrupt import call_without_injection
 
 if TYPE_CHECKING:
     import numpy as np
@@ -212,7 +214,13 @@ class ModelEmbedder:
     """Embedder backed by a KISS framework embedding model.
 
     Thread-safe: the model client is created once, under a lock, and then
-    shared, so its HTTP connection pool is reused across calls.
+    shared, so its HTTP connection pool is reused across calls.  It is
+    created with the key of whoever the creating thread runs for
+    (:mod:`kiss.core.user_context`).  A guest's key is read in the
+    guest's store, which is held open meanwhile
+    (:func:`kiss.core.guest.store_open`); in a store that is closed no
+    client is made, and the embedding that asked for it raises
+    ``FileNotFoundError``.  A request holds nothing.
 
     Args:
         model_name: Embedding model name from the model catalog, e.g.
@@ -233,17 +241,35 @@ class ModelEmbedder:
         return locked_call(self._lock, self._client_locked)
 
     def _client_locked(self) -> Any:
-        """The body of :meth:`_client`; the caller holds ``_lock``."""
+        """The body of :meth:`_client`; the caller holds ``_lock``.
+
+        The model takes the key of whoever the calling thread runs for.
+        A guest's is read in the guest's store, so the model is made with
+        that store held open (:func:`kiss.core.guest.store_open`), also
+        on a worker thread that a task left behind.
+
+        Raises:
+            FileNotFoundError: The model is still to be made, and the
+                store of the guest is closed: no key is looked for, the
+                machine's included.
+        """
         if self._model is None:
             from kiss.core.models.model_info import model as create_model
 
-            model = create_model(self.model_name)
-            model.initialize("")
+            ctx = user_context.current()
+            with guest.store_open(None if ctx is None else ctx.store):
+                model = create_model(self.model_name)
+                model.initialize("")
             self._model = model
         return self._model
 
     def __call__(self, text: str) -> list[float]:
-        """Embed *text* with the configured model (lazily initialised)."""
+        """Embed *text* with the configured model (lazily initialised).
+
+        Raises:
+            FileNotFoundError: The client is still to be made, for a
+                guest whose store is closed (see the class).
+        """
         vector: list[float] = self._client().get_embedding(text, embedding_model=self.model_name)
         return vector
 
@@ -255,6 +281,10 @@ class ModelEmbedder:
 
         Returns:
             One vector per text, in order.
+
+        Raises:
+            FileNotFoundError: The client is still to be made, for a
+                guest whose store is closed (see the class).
         """
         vectors: list[list[float]] = self._client().get_embeddings(
             texts, embedding_model=self.model_name
@@ -409,6 +439,24 @@ def _embed_all(embed: Embedder, texts: list[str]) -> list[list[float]]:
     return vectors
 
 
+def _open(path: Path, opened: list[sqlite3.Connection]) -> None:
+    """Open the database file *path* and put its connection into *opened*.
+
+    Called as one step that a Stop of the thread does not split
+    (:func:`~kiss.core.tool_interrupt.call_without_injection`).  A Stop
+    raised as ``sqlite3.connect`` returns would leave a connection that
+    nobody has, and such a one stays open until the garbage collector
+    finds it: each is in a reference cycle with its statement cache.
+
+    One thread at a time uses the connection, the one that runs the
+    block of :meth:`VectorIndex._database`.  It does not insist on the
+    thread that opened it (``check_same_thread``): a block that a Stop
+    left waiting is ended where the Stop is dropped, which may be
+    another thread, and closes the connection there.
+    """
+    opened.append(sqlite3.connect(path, timeout=30.0, check_same_thread=False))
+
+
 def _frontmatter_json(frontmatter: dict[str, Any]) -> str:
     """*frontmatter* as the JSON text stored in a page's row.
 
@@ -479,7 +527,7 @@ class SyncReport:
 
 @dataclass(frozen=True)
 class _Rows:
-    """Decoded index rows that share one embedding dimension, in filename order.
+    """Decoded index rows that share one embedding dimension, in page-name order.
 
     Attributes:
         generation: The ``generation`` of the index the rows were read from.
@@ -567,14 +615,19 @@ class VectorIndex:
         if len(self._query_vectors) > QUERY_CACHE_SIZE:
             self._query_vectors.popitem(last=False)
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, opened: list[sqlite3.Connection]) -> sqlite3.Connection:
         """Open the index database, creating or migrating the schema when needed.
 
         An index already at :data:`SCHEMA_VERSION` is opened with reads
         only; otherwise the tables, missing columns and ``meta`` keys are
         created first.  The returned connection holds no open transaction,
-        so readers never block writers. Callers must close it (use
-        ``closing(...)``).
+        so readers never block writers.  It is in *opened* from the step
+        that opens it, which a Stop of the thread does not split, so the
+        caller closes what *opened* holds whatever ends this call or
+        comes after it (:meth:`_database` does).
+
+        Args:
+            opened: An empty list of the caller's, which gets the connection.
 
         Raises:
             ValueError: If the index path is a symlink (it would be followed
@@ -584,29 +637,64 @@ class VectorIndex:
         self.memory.root.mkdir(parents=True, exist_ok=True)
         if self.path.is_symlink():
             raise ValueError(f"Index path {self.path} is a symlink; refusing to use it.")
-        conn = sqlite3.connect(self.path, timeout=30.0)
+        call_without_injection(_open, self.path, opened)
+        conn = opened[0]
         try:
-            try:
-                meta = dict(
-                    conn.execute(
-                        "SELECT key, value FROM meta"
-                        " WHERE key IN ('model_code', 'schema_version', 'generation')"
-                    ).fetchall()
-                )
-            except sqlite3.OperationalError:
-                meta = {}  # new file: no meta table yet
-            if meta.get("schema_version") != SCHEMA_VERSION or "generation" not in meta:
-                self._create_schema(conn)
-                meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-            if meta.get("model_code") != self.model_code:
-                raise ValueError(
-                    f"Index {self.path} was built with embedding model {meta.get('model_code')!r}, "
-                    f"not {self.model_code!r}; delete it or use a distinct model_code."
-                )
-        except BaseException:
-            conn.close()
-            raise
+            meta = dict(
+                conn.execute(
+                    "SELECT key, value FROM meta"
+                    " WHERE key IN ('model_code', 'schema_version', 'generation')"
+                ).fetchall()
+            )
+        except sqlite3.OperationalError:
+            meta = {}  # new file: no meta table yet
+        if meta.get("schema_version") != SCHEMA_VERSION or "generation" not in meta:
+            self._create_schema(conn)
+            meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        if meta.get("model_code") != self.model_code:
+            raise ValueError(
+                f"Index {self.path} was built with embedding model {meta.get('model_code')!r}, "
+                f"not {self.model_code!r}; delete it or use a distinct model_code."
+            )
         return conn
+
+    @contextmanager
+    def _database(self) -> Iterator[sqlite3.Connection]:
+        """Open the index database for the block and close it after, in a store that is held open.
+
+        The index of a guest's memory is a file of the guest's store, and
+        opening it makes the file, its schema and the folder it is in.
+        It is read and written on worker threads that go on when their
+        task is stopped (:meth:`MemoryTools.search
+        <kiss.core.memoryfield.tools.MemoryTools.search>`), after which
+        the store may be sealed.  So the store is held for as long as
+        the connection is open (:func:`kiss.core.guest.store_open`), and
+        one that is closed is left as it is: the block does not run.
+        The connection is closed here, before the store is let go,
+        whatever ends the block: a context manager around it would be
+        skipped by a Stop that arrives as it is entered or left, with
+        the file open and the store free to be sealed.  One case is
+        left: a Stop that arrives just as the ``with`` of this very
+        block is entered or left ends nothing of it.  The connection
+        stays open and the store held until the Stop is dropped; one
+        that is kept for longer than its thread lives leaves the
+        connection open after the store was let go.  Nothing is read
+        or written through it then, and a seal of the store meanwhile
+        deletes the file it is on.
+        For the owner's memory there is no store to hold.
+
+        Raises:
+            ValueError: As :meth:`_connect`.
+            OSError: The memory is a guest's whose store is closed (a
+                ``FileNotFoundError``) or cannot be held.
+        """
+        with guest.store_open(self.memory.store):
+            opened: list[sqlite3.Connection] = []
+            try:
+                yield self._connect(opened)
+            finally:
+                for conn in opened:  # none when the index could not be opened
+                    conn.close()
 
     def _create_schema(self, conn: sqlite3.Connection) -> None:
         """Create the tables, add missing columns and seed the ``meta`` keys.
@@ -773,6 +861,16 @@ class VectorIndex:
         could match the new rows by coincidence) is skipped whole and
         left to the next sync.
 
+        A guest's memory is in a store that is sealed while nobody uses
+        it, and a sync can go on after the task that started it.  So
+        each of its steps in the store (the snapshot, the listing of
+        the pages, the read of a page, a write) holds the store open
+        for itself (:func:`kiss.core.guest.store_open`), and none is
+        made in a store that is closed.  An embedding request holds
+        nothing; the client of a provider's model, which looks the
+        guest's key up in the store, is made with the store held
+        (:class:`ModelEmbedder`).
+
         Args:
             verify: Hash every page even when its stat key matches (used by
                 ``memory_refresh`` to catch edits that preserved size and
@@ -795,10 +893,14 @@ class VectorIndex:
                 :data:`~kiss.core.memoryfield.pages.MUTATION_LOCK_TIMEOUT`
                 when rows are to be written or removed; the batches written
                 before are kept.
+            OSError: If the memory is a guest's whose store is closed (a
+                ``FileNotFoundError``), also when it was closed while
+                this sync was embedding, or cannot be held: nothing
+                more is read or written there (:meth:`_database`).
         """
         started = time.monotonic()
         unchanged = 0
-        with closing(self._connect()) as conn:
+        with self._database() as conn:
             conn.execute("BEGIN")  # one snapshot for the three reads
             meta = conn.execute("SELECT value FROM meta WHERE key = 'generation'").fetchone()
             generation = meta[0]
@@ -816,7 +918,8 @@ class VectorIndex:
                     for row in conn.execute("SELECT filename, revision, format FROM statements")
                 }
         scan_ns = time.time_ns()
-        pages = self.memory.page_stats()
+        with guest.store_open(self.memory.store):
+            pages = self.memory.page_stats()
         if names is not None:
             pages = {name: st for name, st in pages.items() if name in names}
             stored = {filename: row for filename, row in stored.items() if filename[:-3] in names}
@@ -846,14 +949,15 @@ class VectorIndex:
             ):
                 unchanged += 1
                 continue
-            try:
-                path = self.memory.page_path(name)  # refuses a page swapped for a symlink
-                data = read_page_bytes(path)
-            except FileNotFoundError:
-                # Deleted by another process since the scan: its row (if
-                # any) is stale and is removed below.
-                on_disk.discard(filename)
-                continue
+            with guest.store_open(self.memory.store):  # a closed store is not read: it raises
+                try:
+                    path = self.memory.page_path(name)  # refuses a page swapped for a symlink
+                    data = read_page_bytes(path)
+                except FileNotFoundError:
+                    # Deleted by another process since the scan: its row (if
+                    # any) is stale and is removed below.
+                    on_disk.discard(filename)
+                    continue
             digest = hashlib.sha256(data).digest()
             key = stat_key(pages[name], scan_ns, digest)
             queue = pending
@@ -977,7 +1081,7 @@ class VectorIndex:
         """
         added, updated, removed = report.added, report.updated, report.removed
         skipped_message = "%s row changed or was removed after this sync started; skipping it"
-        with closing(self._connect()) as conn, conn:
+        with self._database() as conn, conn:
             # Take the write lock up front so reading and advancing the
             # revision counter is atomic with the row writes it numbers.
             conn.execute("BEGIN IMMEDIATE")
@@ -1052,7 +1156,7 @@ class VectorIndex:
         """
         import numpy as np
 
-        with closing(self._connect()) as conn:
+        with self._database() as conn:
             token = conn.execute(
                 "SELECT (SELECT value FROM meta WHERE key = 'generation'),"
                 " (SELECT value FROM meta WHERE key = 'revision'), COUNT(*) FROM pages"
@@ -1062,13 +1166,16 @@ class VectorIndex:
                 return cache[1]
             rows = conn.execute(
                 "SELECT filename, frontmatter, revision, sha256, embedding FROM pages"
-                " ORDER BY filename"
             ).fetchall()
         by_dims: dict[int, list[tuple[str, str, int, bytes, bytes]]] = {}
         for filename, frontmatter_json, revision, digest, blob in rows:
             by_dims.setdefault(len(blob) // 4, []).append(
                 (filename[:-3], frontmatter_json, revision, digest, blob)
             )
+        for group in by_dims.values():
+            # Page-name order, the order of equal scores: "foo" comes before
+            # "foo-bar", though "foo-bar.md" sorts before "foo.md".
+            group.sort(key=operator.itemgetter(0))
         groups = {
             dims: _Rows(
                 generation=token[0],
@@ -1224,7 +1331,7 @@ class VectorIndex:
         filenames = list(position)
         best: dict[int, tuple[float, int]] = {}
         in_step = 0
-        with closing(self._connect()) as conn:
+        with self._database() as conn:
             for start in range(0, len(filenames), _STATEMENT_QUERY_PAGES):
                 chunk = filenames[start : start + _STATEMENT_QUERY_PAGES]
                 # No row counts once the index is another build than the one
@@ -1320,7 +1427,7 @@ class VectorIndex:
 
     def count(self) -> int:
         """Number of pages currently in the index."""
-        with closing(self._connect()) as conn:
+        with self._database() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0])
 
     def clear(self) -> None:
@@ -1337,7 +1444,7 @@ class VectorIndex:
         concurrent clear (another thread, or a parallel ``evaluate.py``
         run) just empties the same file again.
         """
-        with closing(self._connect()) as conn, conn:
+        with self._database() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM pages")
             conn.execute("DELETE FROM statements")

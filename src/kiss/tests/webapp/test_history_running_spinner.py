@@ -6,278 +6,202 @@
 circle next to every task that is currently running.
 
 This is the running-indicator counterpart to
-``test_history_failed_red_cross.py``.  It exercises the full
-pipeline used by the History sidebar to surface the
+``test_history_failed_red_cross.py``.  A daemon in a process of its own
+(``daemon_window`` of that module) holds the seeded tasks, some of them
+as running, and Chromium shows the daemon's own page, so the tests
+exercise the full pipeline that surfaces the
 ``.sidebar-item-running`` cyan spinner:
 
-* The **backend** half — :meth:`AgentServer._get_running_task_ids`
-  must report the row id of a task whose worker thread is alive.
-  ``_get_history`` must then stamp ``is_running=True`` (and
-  ``failed=False``) on every such row in the ``history`` broadcast,
-  EVEN when the persisted ``result`` is the "Agent Failed Abruptly"
-  sentinel left behind by a prior crashed task on the same row.
+* The **backend** half -- the daemon lists the row of a task whose
+  worker is alive as ``is_running`` (and not ``failed``) in the
+  ``history`` it sends, EVEN when the persisted ``result`` is the
+  "Agent Failed Abruptly" sentinel left behind by a prior crashed
+  task on the same row.
 
-* The **frontend** half — ``renderHistory`` in ``media/main.js``
+* The **frontend** half -- ``renderHistory`` in ``media/main.js``
   must render a visible ``.sidebar-item-running`` spinner as the FIRST
-  child of every row whose ``is_running`` is ``True``: a 12x12 ring
-  whose leading edge is the brand cyan, the working colour
-  (``--brand-cyan``, ``#0e9fc0`` = ``rgb(14, 159, 192)``),
+  child of every row whose ``is_running`` is ``True``: a 12x12 ring,
+  an arc of the brand gradient (violet, blue, cyan: ``--brand-a/b/c``)
+  that fades out behind its cyan head,
   rotated by the ``status-spin`` keyframe animation -- the same ring,
   same animation as the composer's ``#wait-spinner``.
   Rows whose ``is_running`` is ``False`` must NOT render the spinner.
 
-* A **live update** half — a ``status: running=true`` event must
-  trigger ``refreshHistory()`` and a subsequent ``history`` reply
-  with ``is_running=true`` must make the dot appear on the
-  matching row WITHOUT a full page reload.  Likewise for the
-  ``status: running=false`` transition that drops the dot.
+* A **live update** half -- a task the reader starts makes the page
+  ask its daemon for the list again, and the spinner appears on the
+  task's row WITHOUT a full page reload.  Likewise for the end of the
+  task, which drops the spinner, and for a task the page lists as
+  completed when the daemon's ``status`` says that it runs: the
+  spinner appears on the row the task has.
 
-The Playwright harness mirrors ``test_history_failed_red_cross.py``
-so the same review checklist applies (visible offsetParent, real
-viewport, real CSS).
+Two cases no daemon sends are shown on that module's static page
+(``_open_history_page``), where the test hands the page each event: a
+``status`` that ends a task with no ``tasks_updated`` ahead of it, and
+a running row in a later page of a list whose first page holds a
+completed row.
+
+The same review checklist as the red cross's applies (visible
+offsetParent, real viewport, real CSS).
 """
 
 from __future__ import annotations
 
+import functools
+import time
 from pathlib import Path
+from threading import Event
+from typing import Any
 
-import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Browser, Page, expect
 
-from kiss.tests.server.test_history_running_spinner import _history_event_from_real_backend
-
-_MEDIA_DIR = (
-    Path(__file__).resolve().parents[3]
-    / "kiss"
-    / "webapp"
-    / "media"
+from kiss.tests.webapp.test_history_failed_red_cross import (
+    DAEMON_S,
+    PAGE_MS,
+    _open_history_page,
+    _post_history,
+    _sample_sessions,
+    await_frame,
+    daemon_browser,  # noqa: F401  (module fixture used by param name)
+    daemon_page,
+    daemon_window,
+    held_model,  # noqa: F401  (module fixture used by param name)
+    received_so_far,
+    sent_so_far,
+    show_chats,
+    start_task,
 )
-_CSS = _MEDIA_DIR / "main.css"
-_API_JS = _MEDIA_DIR / "api.js"
-_PANEL_COPY_JS = _MEDIA_DIR / "panelCopy.js"
-_JS = _MEDIA_DIR / "main.js"
-_HTML = _MEDIA_DIR / "chat.html"
 
-# The working colour of every running indicator: main.css's
-# ``--brand-cyan`` (#0e9fc0), a brand constant no theme overrides.
-_CYAN = "rgb(14, 159, 192)"
-
-
-def _build_test_page() -> str:
-    """Return a self-contained HTML page that loads the real CSS+JS."""
-    css = _CSS.read_text(encoding="utf-8")
-    api_js = _API_JS.read_text(encoding="utf-8")
-    panel_copy_js = _PANEL_COPY_JS.read_text(encoding="utf-8")
-    js = _JS.read_text(encoding="utf-8")
-    html = _HTML.read_text(encoding="utf-8")
-    body_start = html.find("<body")
-    body_open_end = html.find(">", body_start) + 1
-    body_end = html.find("</body>")
-    body = html[body_open_end:body_end]
-    body = "\n".join(
-        line for line in body.splitlines()
-        if "<script" not in line and "</script>" not in line
-    )
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <style>
-    :root {{
-      --theme-font-size: 13px;
-      --theme-font-family: -apple-system, BlinkMacSystemFont,
-        'Segoe UI', Roboto, sans-serif;
-      --theme-editor-background: #1e1e1e;
-      --theme-editor-foreground: #cccccc;
-      --theme-input-background: #3c3c3c;
-      --theme-input-foreground: #cccccc;
-      --theme-input-border: #3c3c3c;
-      --theme-sideBar-background: #252526;
-      --theme-panel-border: #80808059;
-      --theme-descriptionForeground: #8b8b8b;
-      --theme-textLink-foreground: #3794ff;
-      --theme-charts-red: #f44747;
-      --theme-charts-green: #6a9955;
-      --theme-charts-yellow: #d7ba7d;
-      --theme-charts-purple: #c586c0;
-      --theme-terminal-ansiCyan: #4ec9b0;
-    }}
-    html, body {{ height: 100%; margin: 0; padding: 0; }}
-  </style>
-  <style>{css}</style>
-  <title>history running spinner test</title>
-</head>
-<body>
-{body}
-  <script>
-    window.__postedMessages = [];
-    window.acquireTransport = function () {{
-      return {{
-        postMessage: function (msg) {{ window.__postedMessages.push(msg); }},
-        setState: function () {{}},
-        getState: function () {{ return null; }},
-      }};
-    }};
-    window.hljs = {{
-      highlightElement: function () {{}},
-      highlightAll: function () {{}},
-    }};
-    window.marked = {{ parse: function (s) {{ return s; }} }};
-    window.__TRICKS__ = [];
-    window.__post = function (ev) {{
-      window.dispatchEvent(new MessageEvent('message', {{ data: ev }}));
-    }};
-    window.__iifeError = null;
-    window.addEventListener('error', function (ev) {{
-      if (!window.__iifeError) window.__iifeError = String(ev.error || ev.message);
-    }});
-  </script>
-  <script>{api_js}</script>
-  <script>{panel_copy_js}</script>
-  <script>{js}</script>
-</body>
-</html>
+# The paint of every running indicator's ring: one turn that starts
+# clear and runs through main.css's brand hues, violet, blue and cyan.
+# The page follows the browser's light colour scheme (main.js
+# sets body.light-theme), so they are the light theme's
+# (``--brand-a/b/c-light``: #7c3aed, #1f6fe5, #0891b2).
+_RING = (
+    "conic-gradient(from 90deg, rgba(0, 0, 0, 0) 6%, rgb(124, 58, 237) 40%, "
+    "rgb(31, 111, 229) 72%, rgb(8, 145, 178))"
+)
+# The result a task that crashed leaves on its row.
+_ABRUPT = "Agent Failed Abruptly"
+# The id of the seeded task that a daemon holds as running once told to (``_hold_as_running``).
+_HELD_TASK = "ab" * 16
+# The rows of the list in order: title, section, spinner, laid out or not.
+_ROWS_JS = """
+() => Array.from(
+  document.querySelectorAll('#history-list .sidebar-item'),
+).map(row => ({
+  text: row.querySelector('.sidebar-item-text').textContent,
+  category: row.dataset.category,
+  hasRunningDot: !!row.querySelector('.sidebar-item-running'),
+  visible: row.offsetParent !== null,
+}))
+"""
+# Whether the list's running row is laid out.
+_RUNNING_ROW_SHOWN_JS = (
+    "() => document.querySelector("
+    "'#history-list .sidebar-item[data-category=\"running\"]'"
+    ").offsetParent !== null"
+)
+# Whether the list's running row shows its spinning ring, painted *ring*.
+_RUNNING_DOT_SHOWN_JS = """
+(ring) => {
+  const row = document.querySelector(
+    '#history-list .sidebar-item[data-category="running"]',
+  );
+  const dot = row && row.querySelector('.sidebar-item-running');
+  if (!row || !dot) return false;
+  const cs = getComputedStyle(dot);
+  return row.offsetParent !== null &&
+    dot.offsetParent !== null &&
+    cs.backgroundImage === ring &&
+    cs.animationName === 'status-spin';
+}
 """
 
 
-@pytest.fixture(scope="module")
-def _browser():
-    """Launch one headless Chromium for every test in the module."""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            yield browser
-        finally:
-            browser.close()
-
-
-def _open_history_page(_browser, width: int = 480, height: int = 900):
-    """Open the test harness and return ``(context, page)``."""
-    context = _browser.new_context(viewport={"width": width, "height": height})
-    page = context.new_page()
-    page.set_content(_build_test_page(), wait_until="load")
-    page.wait_for_function(
-        "document.getElementById('history-list') !== null",
-        timeout=5000,
-    )
-    page.evaluate(
-        "() => {"
-        " document.getElementById('app').style.display = '';"
-        " const ov = document.getElementById('kiss-server-loading');"
-        " if (ov) ov.style.display = 'none';"
-        " document.getElementById('sidebar').classList.add('open');"
-        " }"
-    )
-    iife_err = page.evaluate("() => window.__iifeError")
-    if iife_err:
-        pytest.fail(f"main.js IIFE setup raised: {iife_err}")
-    return context, page
-
-
-def _sample_sessions() -> list[dict]:
-    """Return one running, one failed and one completed session."""
+def _tasks() -> list[dict[str, Any]]:
+    """Return one running, one failed and one completed task, each in a chat of its own."""
+    now = time.time()
     return [
-        {
-            "id": "chat-run",
-            "task_id": 2001,
-            "title": "running task",
-            "preview": "running task",
-            "timestamp": 1700000100,
-            "has_events": True,
-            "failed": False,
-            "is_running": True,
-            "tokens": 0, "cost": 0.0, "steps": 0,
-            "is_favorite": False, "work_dir": "",
-            "model": "", "is_worktree": False,
-            "is_parallel": False, "auto_commit_mode": False,
-            "startTs": 1700000100000, "endTs": 0,
-        },
-        {
-            "id": "chat-fail",
-            "task_id": 2002,
-            "title": "failing task",
-            "preview": "failing task",
-            "timestamp": 1700000000,
-            "has_events": True,
-            "failed": True,
-            "is_running": False,
-            "tokens": 0, "cost": 0.0, "steps": 0,
-            "is_favorite": False, "work_dir": "",
-            "model": "", "is_worktree": False,
-            "is_parallel": False, "auto_commit_mode": False,
-            "startTs": 1700000000000, "endTs": 1700000001000,
-        },
-        {
-            "id": "chat-ok",
-            "task_id": 2003,
-            "title": "successful task",
-            "preview": "successful task",
-            "timestamp": 1700000200,
-            "has_events": True,
-            "failed": False,
-            "is_running": False,
-            "tokens": 0, "cost": 0.0, "steps": 0,
-            "is_favorite": False, "work_dir": "",
-            "model": "", "is_worktree": False,
-            "is_parallel": False, "auto_commit_mode": False,
-            "startTs": 1700000200000, "endTs": 1700000201000,
-        },
+        {"chat_id": "chat-ok", "task": "successful task", "result": "done",
+         "timestamp": now - 300},
+        {"chat_id": "chat-fail", "task": "failing task", "result": "Task stopped by user",
+         "timestamp": now - 200},
+        {"chat_id": "chat-run", "task": "running task", "running": True, "timestamp": now - 100},
     ]
 
 
-def _post_history(
-    page,
-    sessions: list[dict],
-    offset: int = 0,
-    generation: int = 0,
-    expected_total: int | None = None,
-) -> None:
-    """Dispatch a ``message`` event with a ``history`` payload."""
-    ev = {
-        "type": "history",
-        "sessions": sessions,
-        "offset": offset,
-        "generation": generation,
-    }
-    if expected_total is None:
-        expected_total = len(sessions) if offset == 0 else None
-    if expected_total is None:
-        before = page.evaluate(
-            "() => document.querySelectorAll("
-            "'#history-list .sidebar-item'"
-            ").length"
-        )
-        expected_total = int(before) + len(sessions)
-    page.evaluate("event => window.__post(event)", ev)
-    page.wait_for_function(
-        "expected => document.querySelectorAll("
-        "'#history-list .sidebar-item'"
-        ").length === expected",
-        arg=expected_total,
-        timeout=5000,
-    )
-    # Chat panels without a running task start collapsed: open them
-    # all, as a user inspecting the rows would, so the rows and their
-    # status dots lay out. The explicit expands are remembered per
-    # chat across the later re-renders.
-    page.evaluate(
-        "() => document.querySelectorAll('#history-list "
-        ".history-chat-group.collapsed .history-chat-collapse')"
-        ".forEach(h => h.click())"
+def _lists(title: str, running: bool, event: dict[str, Any]) -> bool:
+    """Whether the ``history`` *event* lists the task *title* with ``is_running`` *running*."""
+    return any(
+        row["title"] == title and row["is_running"] is running for row in event["sessions"]
     )
 
 
-def test_running_session_renders_spinner(_browser) -> None:
-    """Every ``s.is_running`` session must render exactly one visible
+def _list_answered(page: Page, sent: list[dict[str, Any]], received: list[str]) -> None:
+    """Return once the daemon has answered every request for its list that *page*, loaded, sends.
+
+    A daemon answers the page's ``ready`` with a ``tasks_updated``, at
+    which the page asks for its list once more.  With the answer to its
+    last request the page has the rows the daemon holds and no request
+    of its own is on the way or due: it sends one the moment a frame
+    asks for the list, where it would fold it into a request still in
+    flight (``refreshHistory`` of ``main.js``).
+    """
+    await_frame(page, received, "tasks_updated")
+    answered = None
+    while True:
+        asked = [frame["generation"] for frame in sent[:sent_so_far(page, sent)]
+                 if frame["type"] == "getHistory"][-1]
+        if asked == answered:
+            return
+        await_frame(page, received, "history", generation=asked)
+        answered = asked
+
+
+def _asks_for_its_list(page: Page, sent: list[dict[str, Any]], before: int) -> bool:
+    """Whether *page* asks its daemon for the list within :data:`PAGE_MS` of this call.
+
+    A test calls this once the daemon's frame that must make the page
+    ask has reached the browser (``await_frame``).  The request is one
+    of the commands the page sends after its first *before*.
+    """
+    deadline = time.monotonic() + PAGE_MS / 1000
+    while True:
+        # The commands sent so far are counted before the clock is read: a request
+        # that left after the deadline never counts.
+        upto = sent_so_far(page, sent)
+        if time.monotonic() >= deadline:
+            return False
+        if any(frame["type"] == "getHistory" for frame in sent[before:upto]):
+            return True
+        page.wait_for_timeout(50)
+
+
+def _hold_as_running(home: Path, task_id: str) -> None:
+    """Have the daemon in *home* hold its seeded task *task_id* as running.
+
+    The task is seeded with ``running: "later"``: the daemon registers
+    its run once the file ``run-<task id>`` is in its home and answers
+    with ``run-<task id>.done`` (``start_remote_daemon``).  It sends no
+    page a frame about it.
+    """
+    (home / f"run-{task_id}").touch()
+    # The daemon looks for the file every 20 ms and registers the run: its own part of the step.
+    deadline = time.monotonic() + DAEMON_S
+    while not (home / f"run-{task_id}.done").exists():
+        assert time.monotonic() < deadline, f"the daemon does not hold the task {task_id}"
+        time.sleep(0.02)
+
+
+def test_running_session_renders_spinner(daemon_browser: Browser, tmp_path: Path) -> None:  # noqa: F811
+    """Every running task must render exactly one visible
     cyan spinner inside its row.
 
     Asserts the element exists, is painted, and matches the intended
     geometry / colour / animation from ``main.css``.
     """
-    context, page = _open_history_page(_browser)
-    try:
-        _post_history(page, _sample_sessions())
+    with daemon_page(daemon_browser, tmp_path / "daemon", _tasks()) as (page, _sent):
+        show_chats(page, 3)
         info = page.evaluate(
             """
             () => {
@@ -301,8 +225,8 @@ def test_running_session_renders_spinner(_browser) -> None:
                     height: cs.height,
                     isSpinner: dot.classList.contains('status-spinner'),
                     borderRadius: cs.borderRadius,
-                    borderTopColor: cs.borderTopColor,
-                    borderTopWidth: cs.borderTopWidth,
+                    ringPaint: cs.backgroundImage,
+                    ringCut: cs.maskImage,
                     animationName: cs.animationName,
                     animationDuration: cs.animationDuration,
                     animationIterationCount: cs.animationIterationCount,
@@ -342,12 +266,12 @@ def test_running_session_renders_spinner(_browser) -> None:
         assert dot["borderRadius"] in ("5px", "50%"), (
             f"running spinner is not a ring: border-radius={dot['borderRadius']}"
         )
-        assert dot["borderTopWidth"] == "2px", (
-            f"running spinner ring must be 2px thick; got {dot['borderTopWidth']!r}"
-        )
-        assert dot["borderTopColor"] == _CYAN, (
-            "running spinner is not the cyan working colour: "
-            f"border-top-color={dot['borderTopColor']!r}; expected {_CYAN}"
+        assert dot["ringCut"].startswith("radial-gradient(") and (
+            "calc(100% - 2px)" in dot["ringCut"]
+        ), f"running spinner ring must be 2px thick; got {dot['ringCut']!r}"
+        assert dot["ringPaint"] == _RING, (
+            "running spinner is not the brand's arc: "
+            f"background-image={dot['ringPaint']!r}; expected {_RING}"
         )
         assert dot["animationName"] == "status-spin", (
             "running spinner must animate via 'status-spin'; "
@@ -396,21 +320,18 @@ def test_running_session_renders_spinner(_browser) -> None:
         assert not ok["hasFailedDot"], (
             "completed task should not render a .sidebar-item-failed element"
         )
-    finally:
-        context.close()
 
 
-def test_running_filter_is_checked_by_default(_browser) -> None:
+def test_running_filter_is_checked_by_default(daemon_browser: Browser, tmp_path: Path) -> None:  # noqa: F811
     """The History sidebar's #hf-running checkbox must default to
     checked so running rows show as soon as the user unfolds their
-    chat's panel (``_post_history`` opens the panels through their
+    chat's panel (``show_chats`` opens the panels through their
     chevrons; a running task does not unfold its panel on its own).
 
     A default-unchecked running filter would make the feature appear
     broken even though the dot DOM exists.
     """
-    context, page = _open_history_page(_browser)
-    try:
+    with daemon_page(daemon_browser, tmp_path / "daemon", _tasks()) as (page, _sent):
         defaults = page.evaluate(
             """
             () => ({
@@ -422,7 +343,7 @@ def test_running_filter_is_checked_by_default(_browser) -> None:
         )
         assert defaults == {"running": True, "errors": True, "completed": True}
 
-        _post_history(page, _sample_sessions())
+        show_chats(page, 3)
         visible_running_dot = page.evaluate(
             """
             () => {
@@ -438,57 +359,150 @@ def test_running_filter_is_checked_by_default(_browser) -> None:
         assert visible_running_dot, (
             "running task spinner should be visible with default filters"
         )
-    finally:
-        context.close()
 
 
-def test_running_filter_toggle_hides_and_shows_running_row(_browser) -> None:
+def test_running_filter_toggle_hides_and_shows_running_row(
+    daemon_browser: Browser, tmp_path: Path,  # noqa: F811
+) -> None:
     """Unchecking the "Running" filter must hide the running row;
-    re-checking it must restore it."""
-    context, page = _open_history_page(_browser)
-    try:
-        _post_history(page, _sample_sessions())
-        visible0 = page.evaluate(
-            "() => document.querySelector("
-            "'#history-list .sidebar-item[data-category=\"running\"]'"
-            ").offsetParent !== null"
+    re-checking it must restore it.  The reader does both on the
+    "Running" line of the filter menu."""
+    with daemon_page(daemon_browser, tmp_path / "daemon", _tasks()) as (page, _sent):
+        show_chats(page, 3)
+        assert page.evaluate(_RUNNING_ROW_SHOWN_JS), (
+            "running row should be visible before any filter change"
         )
-        assert visible0, "running row should be visible before any filter change"
 
-        page.evaluate(
-            "() => { const c = document.getElementById('hf-running');"
-            " c.checked = false; c.dispatchEvent(new Event('change')); }"
+        page.locator("#history-filter-btn").click()
+        page.locator('#history-filter-menu .fg-row[data-fg="status"]').click()
+        running = page.locator('#fg-status .fg-option[data-for="hf-running"]')
+        running.click()
+        assert not page.evaluate("() => document.getElementById('hf-running').checked")
+        assert not page.evaluate(_RUNNING_ROW_SHOWN_JS), (
+            "running row should hide when Running filter is unchecked"
         )
-        hidden = page.evaluate(
-            "() => document.querySelector("
-            "'#history-list .sidebar-item[data-category=\"running\"]'"
-            ").offsetParent === null"
-        )
-        assert hidden, "running row should hide when Running filter is unchecked"
 
-        page.evaluate(
-            "() => { const c = document.getElementById('hf-running');"
-            " c.checked = true; c.dispatchEvent(new Event('change')); }"
-        )
-        visible1 = page.evaluate(
-            "() => document.querySelector("
-            "'#history-list .sidebar-item[data-category=\"running\"]'"
-            ").offsetParent !== null"
-        )
-        assert visible1, (
+        running.click()
+        assert page.evaluate("() => document.getElementById('hf-running').checked")
+        assert page.evaluate(_RUNNING_ROW_SHOWN_JS), (
             "running row should reappear when Running filter is re-checked"
         )
-    finally:
-        context.close()
 
 
-def test_status_running_true_event_triggers_history_refresh(_browser) -> None:
+def test_status_running_true_event_triggers_history_refresh(
+    daemon_browser: Browser, tmp_path: Path, held_model: tuple[str, Event],  # noqa: F811
+) -> None:
+    """A task that starts running must make the page ask its daemon
+    for the list again; the daemon's answer must then make the spinner
+    appear on the task's row WITHOUT a full page reload.  The end of
+    the task does the same and drops the spinner.
+
+    The reader starts the task in the page; it runs until the test
+    lets the stand-in model answer.  The daemon sends ``tasks_updated``
+    next to the ``status`` of the task's start and of its end, and the
+    page asks at either: the two tests below show that a ``status``
+    alone makes it ask.
+    """
+    model_url, release = held_model
+    seed = [{"chat_id": "chat-ok", "task": "successful task", "result": "done",
+             "timestamp": time.time() - 300}]
+    with daemon_window(
+        daemon_browser, tmp_path / "daemon", seed, model_url=model_url
+    ) as (page, sent, received):
+        rows = page.locator("#history-list .sidebar-item")
+        spinners = rows.locator(".sidebar-item-running")
+        _list_answered(page, sent, received)
+        expect(rows).to_have_count(1, timeout=PAGE_MS)
+        assert spinners.count() == 0, "no running dot expected before the task starts running"
+
+        tab_id = page.evaluate("() => window._testApi.getActiveTabId()")
+        seen, before = received_so_far(page, received), sent_so_far(page, sent)
+        start_task(page, "live task")
+        await_frame(page, received, "status", seen, tabId=tab_id, running=True)
+        assert _asks_for_its_list(page, sent, before), (
+            "a task that starts running must make the page ask for its list again"
+        )
+        await_frame(
+            page, received, "history", seen, where=functools.partial(_lists, "live task", True)
+        )
+        live = rows.filter(has_text="live task")
+        expect(live.locator(".sidebar-item-running")).to_have_count(1, timeout=PAGE_MS)
+
+        seen, before = received_so_far(page, received), sent_so_far(page, sent)
+        release.set()
+        await_frame(page, received, "status", seen, tabId=tab_id, running=False)
+        assert _asks_for_its_list(page, sent, before), (
+            "a task that ends must make the page ask for its list again"
+        )
+        await_frame(
+            page, received, "history", seen, where=functools.partial(_lists, "live task", False)
+        )
+        expect(spinners).to_have_count(0, timeout=PAGE_MS)
+        expect(rows).to_have_count(2, timeout=PAGE_MS)
+
+
+def test_status_alone_puts_the_spinner_on_a_row_listed_as_completed(
+    daemon_browser: Browser, tmp_path: Path,  # noqa: F811
+) -> None:
+    """A ``status: running=true`` alone must make the page ask its
+    daemon for the list again, and the answer must put the spinner on
+    the row the page lists as completed: the task keeps its one row.
+
+    The daemon holds a task of its history as running from the moment
+    the test says so and tells no page (``_hold_as_running``), so the
+    row stays as listed.  The reader then opens the task's chat, and
+    the daemon's answer says that the task runs: a ``status`` for the
+    chat's tab and no ``tasks_updated``, which leaves the ``status``
+    as the one frame that makes the page ask.
+    """
+    home = tmp_path / "daemon"
+    seed = [{"chat_id": "chat-live", "task": "live task", "task_id": _HELD_TASK,
+             "events": [{"type": "text", "text": "live task worked"}], "result": "done",
+             "running": "later", "timestamp": time.time() - 100}]
+    with daemon_window(daemon_browser, home, seed) as (page, sent, received):
+        row = page.locator("#history-list .sidebar-item")
+        spinner = row.locator(".sidebar-item-running")
+        _list_answered(page, sent, received)
+        show_chats(page, 1)
+        expect(row).to_have_attribute("data-category", "completed", timeout=PAGE_MS)
+        assert spinner.count() == 0, "no running dot expected before the task starts running"
+
+        _hold_as_running(home, _HELD_TASK)
+        seen, before = received_so_far(page, received), sent_so_far(page, sent)
+        row.click()
+        await_frame(page, received, "status", seen, running=True)
+        assert _asks_for_its_list(page, sent, before), (
+            "a status that says a task runs must make the page ask for its list again"
+        )
+        assert not any(
+            '"tasks_updated"' in frame for frame in received[seen:received_so_far(page, received)]
+        ), "the daemon sent tasks_updated as well: the status was not alone in making the page ask"
+        await_frame(
+            page, received, "history", seen, where=functools.partial(_lists, "live task", True)
+        )
+        expect(spinner).to_have_count(1, timeout=PAGE_MS)
+        expect(row).to_have_attribute("data-category", "running", timeout=PAGE_MS)
+        expect(row).to_have_count(1, timeout=PAGE_MS)
+
+
+def test_each_status_event_alone_triggers_history_refresh_on_static_page(
+    _browser: Browser,
+) -> None:
     """A backend ``status: running=true`` event must trigger the
     frontend to refetch history.  The follow-up ``history`` reply
     with ``is_running=true`` must then make the spinner
-    appear on the matching row WITHOUT a full page reload.
+    appear on the matching row WITHOUT a full page reload.  A
+    ``status: running=false`` must do the same and drop the spinner:
+    the task goes from completed to running and back on its one row.
+
+    On the static page, where each ``status`` is the only event the
+    page is handed.  No daemon sends the ``status`` that ends a task
+    alone: the ``tasks_updated`` of the task's end goes ahead of it,
+    and the page asks at that one already.  A task that a daemon
+    holds as running (``_hold_as_running``) ends with no frame at all,
+    so its row's way back to completed is not a daemon's to show.
     """
-    context, page = _open_history_page(_browser)
+    context, page = _open_history_page(_browser, remote=False)
     try:
         finished_sample = dict(_sample_sessions()[2])
         finished_sample["task_id"] = 4001
@@ -515,7 +529,7 @@ def test_status_running_true_event_triggers_history_refresh(_browser) -> None:
             "() => window.__postedMessages.some("
             "m => m && m.type === 'getHistory'"
             ")",
-            timeout=5000,
+            timeout=PAGE_MS,
         )
         generation = page.evaluate(
             "() => {"
@@ -546,7 +560,7 @@ def test_status_running_true_event_triggers_history_refresh(_browser) -> None:
             "() => window.__postedMessages.some("
             "m => m && m.type === 'getHistory'"
             ")",
-            timeout=5000,
+            timeout=PAGE_MS,
         )
         generation2 = page.evaluate(
             "() => {"
@@ -572,7 +586,7 @@ def test_status_running_true_event_triggers_history_refresh(_browser) -> None:
 
 
 def test_running_spinner_is_centered_middle_left_in_history_task_panel(
-    _browser,
+    daemon_browser: Browser, tmp_path: Path,  # noqa: F811
 ) -> None:
     """At a narrow viewport the running marker must remain at the
     middle-left of the task panel's line of text.
@@ -582,12 +596,12 @@ def test_running_spinner_is_centered_middle_left_in_history_task_panel(
     marker should stay on the left edge, vertically centered on that
     line.
     """
-    context, page = _open_history_page(_browser, width=180, height=900)
-    try:
-        session = dict(_sample_sessions()[0])
-        session["title"] = "a deliberately long running history task title"
-        session["preview"] = session["title"]
-        _post_history(page, [session])
+    seed = [{"chat_id": "chat-run", "task": "a deliberately long running history task title",
+             "running": True, "timestamp": time.time() - 100}]
+    with daemon_page(
+        daemon_browser, tmp_path / "daemon", seed, width=180, height=900
+    ) as (page, _sent):
+        show_chats(page, 1)
         geometry = page.evaluate(
             """
             () => {
@@ -614,85 +628,116 @@ def test_running_spinner_is_centered_middle_left_in_history_task_panel(
             }
             """
         )
-        assert geometry["rowWidth"] < 170, geometry
+        assert 0 < geometry["rowWidth"] < 170, geometry
         assert abs(geometry["dotMiddle"] - geometry["firstLineMiddle"]) <= 2, (
             geometry
         )
         assert geometry["dotLeft"] < geometry["textLeft"], geometry
-    finally:
-        context.close()
 
 
-def test_search_results_can_render_running_spinner(_browser) -> None:
+def test_search_results_can_render_running_spinner(
+    daemon_browser: Browser, tmp_path: Path,  # noqa: F811
+) -> None:
     """Search-triggered history results must use the same running-dot
     rendering path as normal history loads."""
-    context, page = _open_history_page(_browser)
-    try:
+    with daemon_page(daemon_browser, tmp_path / "daemon", _tasks()) as (page, sent):
         page.fill("#history-search", "running")
-        page.wait_for_function(
-            "() => window.__postedMessages.some("
-            "m => m && m.type === 'getHistory' && m.query === 'running'"
-            ")",
-            timeout=5000,
-        )
-        search_generation = page.evaluate(
-            "() => {"
-            " const m = window.__postedMessages.slice().reverse().find("
-            " x => x && x.type === 'getHistory' && x.query === 'running'"
-            " );"
-            " return m ? m.generation : 0;"
-            " }"
-        )
-        _post_history(
-            page, [_sample_sessions()[0]],
-            generation=int(search_generation),
-        )
+        show_chats(page, 1)
+        searched = [frame for frame in sent[:sent_so_far(page, sent)]
+                    if frame["type"] == "getHistory" and frame.get("query") == "running"]
+        assert searched, "the search box must ask the daemon for the matching tasks"
         dot_visible = page.evaluate(
             """
-            (cyan) => {
+            (ring) => {
               const row = document.querySelector('#history-list .sidebar-item');
               const dot = row && row.querySelector('.sidebar-item-running');
               return !!row && row.offsetParent !== null &&
                 row.querySelector('.sidebar-item-text').textContent ===
                   'running task' &&
                 !!dot && dot.offsetParent !== null &&
-                getComputedStyle(dot).borderTopColor === cyan &&
+                getComputedStyle(dot).backgroundImage === ring &&
                 getComputedStyle(dot).animationName === 'status-spin';
             }
             """,
-            _CYAN,
+            _RING,
         )
         assert dot_visible, (
-            "running search result did not show a visible cyan spinner"
+            "running search result did not show a visible spinner"
         )
-    finally:
-        context.close()
 
 
 def test_paginated_history_batch_can_append_running_spinner(
-    _browser,
+    daemon_browser: Browser, tmp_path: Path,  # noqa: F811
 ) -> None:
     """A running task arriving in an ``offset > 0`` pagination batch
     must still get a visible spinner when appended to existing
-    rows."""
-    context, page = _open_history_page(_browser)
+    rows.
+
+    A daemon lists its running tasks first, so one of them is in a
+    later page only when more of them run than a page holds (50): this
+    daemon runs 51, and its one completed task follows them.  The next
+    test shows a later page's running row go ahead of a completed row
+    that the list holds from its first page.
+    """
+    now = time.time()
+    seed = [
+        {"chat_id": "chat-ok", "task": "successful task", "result": "done",
+         "timestamp": now - 500},
+        *({"chat_id": f"chat-run-{n:02d}", "task": f"running task {n:02d}", "running": True,
+           "timestamp": now - 400 + n} for n in range(51)),
+    ]
+    with daemon_window(daemon_browser, tmp_path / "daemon", seed) as (page, sent, received):
+        rows = page.locator("#history-list .sidebar-item")
+        _list_answered(page, sent, received)
+        expect(rows).to_have_count(50, timeout=PAGE_MS)
+        first_page = set(rows.locator(".sidebar-item-text").all_text_contents())
+        seen = received_so_far(page, received)
+        page.locator("#history-list").hover()
+        page.mouse.wheel(0, 100000)
+        await_frame(page, received, "history", seen, offset=50)
+        show_chats(page, 52)
+        asked = [frame["offset"] for frame in sent[:sent_so_far(page, sent)]
+                 if frame["type"] == "getHistory"]
+        assert asked.count(50) == 1, asked
+        state = page.evaluate(_ROWS_JS)
+        appended = [row for row in state if row["text"] not in first_page]
+        late = next(iter({f"running task {n:02d}" for n in range(51)} - first_page))
+        assert appended == [
+            {
+                "text": late,
+                "category": "running",
+                "hasRunningDot": True,
+                "visible": True,
+            },
+            {
+                "text": "successful task",
+                "category": "completed",
+                "hasRunningDot": False,
+                "visible": True,
+            },
+        ]
+
+
+def test_running_row_of_a_later_page_goes_ahead_of_a_completed_row_on_static_page(
+    _browser: Browser,
+) -> None:
+    """A running task arriving in an ``offset > 0`` pagination batch
+    must still get a visible spinner when appended to existing
+    rows: it is placed ahead of the completed row that the list holds
+    from its first page.
+
+    On the static page: a daemon lists its running tasks first, its
+    own and other machines' alike (``_history_order_sql``,
+    ``merged_history``), so none sends a running row in a page behind
+    one that holds a completed row.
+    """
+    context, page = _open_history_page(_browser, remote=False)
     try:
         completed = _sample_sessions()[2]
-        running = _sample_sessions()[0]
+        running = _sample_sessions()[1]
         _post_history(page, [completed], offset=0, expected_total=1)
         _post_history(page, [running], offset=1, expected_total=2)
-        state = page.evaluate(
-            """
-            () => Array.from(
-              document.querySelectorAll('#history-list .sidebar-item'),
-            ).map(row => ({
-              text: row.querySelector('.sidebar-item-text').textContent,
-              category: row.dataset.category,
-              hasRunningDot: !!row.querySelector('.sidebar-item-running'),
-              visible: row.offsetParent !== null,
-            }))
-            """
-        )
+        state = page.evaluate(_ROWS_JS)
         assert state == [
             {
                 "text": "running task",
@@ -712,55 +757,31 @@ def test_paginated_history_batch_can_append_running_spinner(
 
 
 def test_backend_history_event_renders_spinner_end_to_end(
-    _browser,
+    daemon_browser: Browser, tmp_path: Path,  # noqa: F811
 ) -> None:
-    """Drive a real ``getHistory`` broadcast (with a synthetic alive
-    worker thread) through the real frontend renderer and assert the
-    cyan spinner is visible on the row backed by the real DB."""
-    context, page = _open_history_page(_browser)
-    try:
-        event = _history_event_from_real_backend(fake_running_task_id="-1")
-        row = next(
-            s for s in event["sessions"]
-            if s["title"] == "running task from real backend"
+    """A daemon whose worker for a task is alive lists the task as
+    running, and its page shows the cyan spinner on the task's row:
+    the row is the daemon's own, and it still holds the result of a
+    run that crashed, which must not turn the spinner into a cross."""
+    seed = [{"chat_id": "chat-run", "task": "running task from real backend",
+             "running": True, "result": _ABRUPT, "timestamp": time.time() - 100}]
+    with daemon_window(daemon_browser, tmp_path / "daemon", seed) as (page, _sent, received):
+        event = await_frame(page, received, "history")
+        listed = next(
+            row for row in event["sessions"] if row["title"] == "running task from real backend"
         )
-        assert row["is_running"] is True, (
-            "synthetic alive-thread fixture should produce is_running=True"
-        )
-        page.evaluate("event => window.__post(event)", event)
-        page.wait_for_function(
-            "() => document.querySelectorAll("
-            "'#history-list .sidebar-item'"
-            ").length >= 1",
-            timeout=5000,
+        assert listed["is_running"] is True and listed["failed"] is False, (
+            f"a daemon whose worker for a task is alive lists the task as running: {listed}"
         )
         # A running task does not unfold its chat's panel: the user
         # opens it through the "Show details" chevron.
-        page.evaluate(
-            "() => document.querySelectorAll("
-            "'.history-chat-group.collapsed .history-chat-collapse')"
-            ".forEach(btn => btn.click())"
-        )
-        dot_visible = page.evaluate(
-            """
-            (cyan) => {
-              const row = document.querySelector(
-                '#history-list .sidebar-item[data-category="running"]',
-              );
-              const dot = row && row.querySelector('.sidebar-item-running');
-              if (!row || !dot) return false;
-              const cs = getComputedStyle(dot);
-              return row.offsetParent !== null &&
-                dot.offsetParent !== null &&
-                cs.borderTopColor === cyan &&
-                cs.animationName === 'status-spin';
-            }
-            """,
-            _CYAN,
-        )
-        assert dot_visible, (
+        show_chats(page, 1)
+        row = page.locator("#history-list .sidebar-item")
+        expect(row.locator(".sidebar-item-text")).to_have_text("running task from real backend")
+        assert page.evaluate(_RUNNING_DOT_SHOWN_JS, _RING), (
             "real backend → frontend pipeline did not render a visible "
-            "cyan spinner on the running row"
+            "spinner on the running row"
         )
-    finally:
-        context.close()
+        assert row.locator(".sidebar-item-failed").count() == 0, (
+            "a running row must not show the cross of its earlier, crashed run"
+        )

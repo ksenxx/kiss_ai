@@ -35,8 +35,9 @@ to hide fable-5 thinking on every agentic turn:
 
 Test strategy (no mocks, patches, or fakes):
 
-* kwargs-level tests assert the wire request now carries
-  ``display: "summarized"`` and no forced ``tool_choice``;
+* kwargs-level tests assert that caller-supplied ``thinking`` and
+  ``tool_choice`` pass through (the per-model request shape is checked
+  catalog-wide in test_anthropic_adaptive_thinking_catalog_regression.py);
 * an end-to-end SSE test drives a real ``anthropic`` client against a
   local ``ThreadingHTTPServer`` that (a) captures the exact JSON request
   body and (b) replays the adaptive-thinking stream shape the live API
@@ -81,14 +82,6 @@ _OPENAI_FINISH_TOOL = {
         },
     },
 }
-
-
-_ADAPTIVE_MODELS = [
-    "claude-fable-5",
-    "claude-sonnet-5",
-    "claude-opus-4-7",
-    "claude-opus-4-8",
-]
 
 
 def _fable_thinking_tool_events() -> list[tuple[str, str]]:
@@ -235,32 +228,14 @@ class _FableHandler(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="module")
 def fable_server() -> Generator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _FableHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.shutdown()
+    with ThreadingHTTPServer(("127.0.0.1", 0), _FableHandler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
 
 
 class TestThinkingDisplaySummarized:
     """Adaptive-thinking requests must ask for summarized thinking text."""
-
-    @pytest.mark.parametrize("name", _ADAPTIVE_MODELS)
-    def test_adaptive_thinking_requests_summarized_display(self, name: str) -> None:
-        """``thinking.display`` must be ``"summarized"`` for adaptive models.
-
-        Without it, fable-5 defaults to ``display: "omitted"`` and returns
-        thinking blocks whose ``thinking`` field is empty (signature only),
-        with zero ``thinking_delta`` stream events — the user sees no
-        thinking tokens at all.
-        """
-        m = AnthropicModel(name, api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs()
-        assert kwargs.get("thinking") == {
-            "type": "adaptive",
-            "display": "summarized",
-        }, (name, kwargs.get("thinking"))
 
     def test_user_supplied_thinking_config_is_respected(self) -> None:
         """An explicit ``thinking`` in model_config must pass through unchanged."""
@@ -276,20 +251,6 @@ class TestThinkingDisplaySummarized:
 
 class TestNoForcedToolChoiceWithThinking:
     """Forced tool use silently disables adaptive thinking — never send it."""
-
-    @pytest.mark.parametrize("name", _ADAPTIVE_MODELS)
-    def test_adaptive_thinking_does_not_force_tool_choice(self, name: str) -> None:
-        """``tool_choice`` must be left at the API default (``auto``).
-
-        ``tool_choice={"type": "any"}`` makes the Anthropic API silently
-        drop thinking for adaptive-thinking models ("graceful thinking
-        degradation"): the response contains only ``tool_use`` blocks and
-        no thinking is ever revealed.
-        """
-        m = AnthropicModel(name, api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs(tools=[_FINISH_TOOL])
-        assert "tool_choice" not in kwargs, (name, kwargs.get("tool_choice"))
 
     def test_non_thinking_model_still_forces_tool_use(self) -> None:
         """Models without thinking keep ``tool_choice=any`` for agentic turns."""
@@ -330,12 +291,12 @@ class TestFable5ThinkingEndToEnd:
             token_callback=tokens.append,
             thinking_callback=thinking_events.append,
         )
-        m.client = anthropic.Anthropic(api_key="test-key", base_url=fable_server)
         m.conversation = [{"role": "user", "content": "What is 27*31? Then finish."}]
-
-        tool_calls, content, _response = m.generate_and_process_with_tools(
-            {}, tools_schema=[_OPENAI_FINISH_TOOL]
-        )
+        with anthropic.Anthropic(api_key="test-key", base_url=fable_server) as client:
+            m.client = client
+            tool_calls, content, _response = m.generate_and_process_with_tools(
+                {}, tools_schema=[_OPENAI_FINISH_TOOL]
+            )
 
         assert len(_CAPTURED_REQUESTS) == 1
         request = _CAPTURED_REQUESTS[0]

@@ -29,8 +29,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import clear_agent_states
 
 
 class TestFilesEventCarriesPrefix(unittest.TestCase):
@@ -38,6 +38,8 @@ class TestFilesEventCarriesPrefix(unittest.TestCase):
 
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(clear_agent_states)
         root = Path(self._tmp.name)
         (root / "src").mkdir()
         (root / "src" / "util.py").write_text("x = 1\n")
@@ -45,10 +47,8 @@ class TestFilesEventCarriesPrefix(unittest.TestCase):
         self.server = AgentServer()
         self.events: list[dict[str, Any]] = []
         self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
-        self._tmp.cleanup()
+        # Runs first: the index's scan worker ends before its tree goes.
+        self.addCleanup(self.server._file_index.stop)
 
     def _wait_for_files_events(self, count: int, timeout: float = 10.0) -> list[dict[str, Any]]:
         deadline = time.monotonic() + timeout

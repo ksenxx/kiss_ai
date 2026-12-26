@@ -10,75 +10,65 @@ helpers come from ``kiss.tests.server.voice_tts``.
 
 from __future__ import annotations
 
-import asyncio
-import shutil
-import tempfile
-import threading
 import unittest
 from pathlib import Path
 from typing import Any
 
-from kiss.server.web_server import RemoteAccessServer
+import pytest
+
 from kiss.tests.conftest import goto_retrying_network_change
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.server.conftest import start_threaded_tls_daemon
 from kiss.tests.server.voice_tts import HAVE_MAC_TTS, _make_sorcar_wav, _say_wav
+
+# Turns the listener on at *sensitivity* with its debug log, before the
+# page's scripts run, and records what the page hears: `window.__voiceLog`
+# is every console line (the recognizers' finals are its `[voice] result:`
+# and `[voice] free-result:` lines), `window.__wakes` the stored
+# sensitivity at each wake (each time the voice button turns
+# `voice-triggered`).
+_RECORD_WAKES_JS = """
+localStorage.setItem('kissVoiceEnabled', '1');
+localStorage.setItem('kissVoiceDebug', '1');
+localStorage.setItem('kissVoiceSensitivity', '%d');
+window.__voiceLog = [];
+const log = console.log.bind(console);
+console.log = (...args) => { window.__voiceLog.push(args.join(' ')); log(...args); };
+window.__wakes = [];
+document.addEventListener('DOMContentLoaded', () => {
+  const btn = document.getElementById('voice-btn');
+  if (!btn) return;
+  let woke = false;
+  new MutationObserver(() => {
+    const now = btn.classList.contains('voice-triggered');
+    if (now && !woke) window.__wakes.push(localStorage.getItem('kissVoiceSensitivity'));
+    woke = now;
+  }).observe(btn, {attributes: true, attributeFilter: ['class']});
+});
+"""
+# Whether the recognizer finals of *kind* (`result` or `free-result`)
+# whose text matches the regular expression *pattern* number *n* or more.
+_FINALS_JS = """([kind, pattern, n]) => window.__voiceLog.filter(line =>
+  line.startsWith(`[voice] ${kind}: `) && new RegExp(pattern, 'i').test(line)).length >= n"""
 
 
 @unittest.skipUnless(HAVE_MAC_TTS, "requires macOS `say` and `afconvert`")
+@pytest.mark.usefixtures("stand_in_microphone")
 class TestVoiceWakeWordMicBrowser(unittest.TestCase):
     """Speaking 'Hey Sorcar' into the (fake-device) microphone of a real
     Chromium visiting the real web app fires the wake indicator and
     never types the literal wake phrase into the input."""
 
     def setUp(self) -> None:
-        self.tmpdir = Path(tempfile.mkdtemp())
-        self.wav = _make_sorcar_wav(self.tmpdir)
-        self.port = find_free_port()
-
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True,
-        )
-        self.loop_thread.start()
-
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            url_file=self.tmpdir / "remote-url.json",
-            local_endpoint_file=self.tmpdir / "sorcar-local.json",
-        )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_async(), self.loop,
-        ).result(timeout=60)
-
-    def tearDown(self) -> None:
-        try:
-            asyncio.run_coroutine_threadsafe(
-                self.server.stop_async(), self.loop,
-            ).result(timeout=30)
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self.loop_thread.join(timeout=10)
-            self.loop.close()
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.server, _, self.tmpdir = start_threaded_tls_daemon(self, "kiss-wake-")
 
     def test_wake_word_mic_browser(self) -> None:
         from playwright.sync_api import sync_playwright
 
+        wav = _make_sorcar_wav(self.tmpdir)
         with sync_playwright() as pw:
-            browser = _launch_chromium_with_mic(pw, self.wav)
+            browser = _launch_chromium_with_mic(pw, wav)
             try:
-                context = browser.new_context(ignore_https_errors=True)
-                context.add_init_script(
-                    "localStorage.setItem('kissVoiceEnabled', '1');"
-                )
-                page = context.new_page()
-                goto_retrying_network_change(
-                    page,
-                    f"https://127.0.0.1:{self.port}/",
-                    wait_until="load",
-                    timeout=60_000,
-                )
+                page = _open_listening_page(browser, self.server.port, 80)
                 page.evaluate(
                     "window.__seenInputValues = [];"
                     "const inp = document.getElementById('task-input');"
@@ -118,17 +108,7 @@ class TestVoiceWakeWordMicBrowser(unittest.TestCase):
         with sync_playwright() as pw:
             browser = _launch_chromium_with_mic(pw, wav)
             try:
-                context = browser.new_context(ignore_https_errors=True)
-                context.add_init_script(
-                    "localStorage.setItem('kissVoiceEnabled', '1');"
-                )
-                page = context.new_page()
-                goto_retrying_network_change(
-                    page,
-                    f"https://127.0.0.1:{self.port}/",
-                    wait_until="load",
-                    timeout=60_000,
-                )
+                page = _open_listening_page(browser, self.server.port, 80)
                 page.wait_for_function(
                     "document.getElementById('voice-btn')"
                     ".classList.contains('voice-listening')",
@@ -171,36 +151,15 @@ class TestVoiceWakeWordMicBrowser(unittest.TestCase):
         with sync_playwright() as pw:
             browser = _launch_chromium_with_mic(pw, wav)
             try:
-                context = browser.new_context(ignore_https_errors=True)
-                context.add_init_script(
-                    "localStorage.setItem('kissVoiceEnabled', '1');"
-                    "localStorage.setItem('kissVoiceSensitivity', '100');"
-                )
-                page = context.new_page()
-                goto_retrying_network_change(
-                    page,
-                    f"https://127.0.0.1:{self.port}/",
-                    wait_until="load",
-                    timeout=60_000,
-                )
-                page.evaluate(
-                    "window.__sawWake = false;"
-                    "const btn = document.getElementById('voice-btn');"
-                    "new MutationObserver(() => {"
-                    "  if (btn.classList.contains('voice-triggered'))"
-                    "    window.__sawWake = true;"
-                    "}).observe(btn, {attributes: true});"
-                )
+                page = _open_listening_page(browser, self.server.port, 100)
+                # Chromium loops the WAV: once the free recognizer has
+                # finished its last phrase twice, both recognizers have
+                # decoded every phrase of one whole loop.
                 page.wait_for_function(
-                    "document.getElementById('voice-btn')"
-                    ".classList.contains('voice-listening')",
-                    timeout=300_000,
+                    _FINALS_JS, arg=["free-result", "saturday", 2], timeout=300_000,
                 )
-                # Chromium loops the WAV, so this covers every phrase
-                # (about 12 s of audio) at least once.
-                page.wait_for_timeout(20_000)
-                self.assertFalse(
-                    page.evaluate("window.__sawWake"),
+                self.assertEqual(
+                    page.evaluate("window.__wakes"), [],
                     "everyday speech must not wake the listener",
                 )
             finally:
@@ -208,7 +167,21 @@ class TestVoiceWakeWordMicBrowser(unittest.TestCase):
 
 
 def _launch_chromium_with_mic(pw: Any, wav: Path) -> Any:
-    """Launch headless Chromium whose fake microphone plays *wav* on a loop."""
+    """Launch headless Chromium whose fake microphone plays *wav* on a loop.
+
+    The microphone plays *wav* from its first sample the moment a page
+    opens it, and the page's listener hears it from its first audio
+    block on, some 100 ms later: a recording whose first saying must be
+    heard whole begins with a pause.
+
+    Chromium itself accepts the daemon's self-signed certificate
+    (``--ignore-certificate-errors``).  Left to the context's
+    ``ignore_https_errors``, every new connection fails its certificate
+    check and the request it is handed to starts over.  The page asks
+    for all of its scripts at once, and on a busy machine one request
+    is handed 32 such connections in a row, which is as many restarts
+    as Chromium allows (``net::ERR_TOO_MANY_RETRIES``).
+    """
     return pw.chromium.launch(
         headless=True,
         args=[
@@ -217,8 +190,21 @@ def _launch_chromium_with_mic(pw: Any, wav: Path) -> Any:
             f"--use-file-for-fake-audio-capture={wav}",
             "--autoplay-policy=no-user-gesture-required",
             "--mute-audio",
+            "--ignore-certificate-errors",
         ],
     )
+
+
+def _open_listening_page(browser: Any, port: int, sensitivity: int) -> Any:
+    """Open the daemon's page on *port* in a fresh context of *browser*,
+    its listener on at *sensitivity* and recorded (``_RECORD_WAKES_JS``)."""
+    context = browser.new_context(ignore_https_errors=True)
+    context.add_init_script(_RECORD_WAKES_JS % sensitivity)
+    page = context.new_page()
+    goto_retrying_network_change(
+        page, f"https://127.0.0.1:{port}/", wait_until="load", timeout=60_000,
+    )
+    return page
 
 
 if __name__ == "__main__":

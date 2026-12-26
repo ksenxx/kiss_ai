@@ -133,11 +133,16 @@ class TestLostMachineStatusMarker(RemoteTabsHarness):
                 writer.write(json.dumps({"type": name}).encode() + b"\n")
             await writer.drain()
             frames: list[dict[str, Any]] = []
-            while [f["type"] for f in frames].count("inputHistory") < 2:
-                frames.append(json.loads(await asyncio.wait_for(reader.readline(), 90)))
+            histories = 0
+            # One deadline for the whole answer: heartbeats do not extend it.
+            async with asyncio.timeout(90):
+                while histories < 2:
+                    frames.append(json.loads(await reader.readline()))
+                    histories += frames[-1].get("type") == "inputHistory"
             return frames
         finally:
             writer.close()
+            await writer.wait_closed()
 
     async def test_a_surface_away_at_the_loss_is_told_the_tab_stopped_on_no_machine(self) -> None:
         tab = "tab-lost-away"
@@ -149,8 +154,9 @@ class TestLostMachineStatusMarker(RemoteTabsHarness):
         before = list(self.frames)  # what a surface going away now has seen
         stream = self.server._server_api.remote_tabs._tabs[tab]
         await asyncio.to_thread(stream._ws.close)  # lost here; the machine runs on
-        while (await self._until("tabMachine", tab))["machine"]:
-            pass  # the surface online has been told all of the loss
+        async with asyncio.timeout(120):
+            while (await self._until("tabMachine", tab))["machine"]:
+                pass  # the surface online has been told all of the loss
         away = await self._frames_on_ready()
         self.assertEqual(_told(away, tab), [("tabMachines", ""), ("status", False)], away)
         # To that connection alone: the surface online is told nothing twice.
@@ -180,17 +186,16 @@ class TestLostMachineStatusMarker(RemoteTabsHarness):
     async def test_a_lost_stream_marks_the_terminal_status(self) -> None:
         tab = "tab-lost-marker"
         await self._fan_out(tab)  # the task is still running on box
-        self.remote.stop()
+        await asyncio.to_thread(self.remote.stop)
         frames: list[dict[str, Any]] = []
-        for _ in range(400):
-            msg = await self._next()
-            if msg.get("tabId") != tab:
-                continue
-            frames.append(msg)
-            if msg.get("type") == "tabMachine" and msg.get("machine") == "":
-                break
-        else:
-            raise AssertionError("the tab was never unbound")
+        async with asyncio.timeout(120):  # "the tab was never unbound"
+            while True:
+                msg = await self._next()
+                if msg.get("tabId") != tab:
+                    continue
+                frames.append(msg)
+                if msg.get("type") == "tabMachine" and msg.get("machine") == "":
+                    break
         errors = [f for f in frames if f.get("type") == "error"]
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("lost the connection to box", errors[0]["text"])
@@ -202,13 +207,14 @@ class TestLostMachineStatusMarker(RemoteTabsHarness):
         tab = "tab-unknown-machine"
         await self._submit(tab, "Say hello", "nowhere")
         frames: list[dict[str, Any]] = []
-        for _ in range(100):
-            msg = await self._next()
-            if msg.get("tabId") != tab:
-                continue
-            frames.append(msg)
-            if msg.get("type") == "error":
-                break
+        async with asyncio.timeout(90):
+            while True:
+                msg = await self._next()
+                if msg.get("tabId") != tab:
+                    continue
+                frames.append(msg)
+                if msg.get("type") == "error":
+                    break
         self.assertEqual(frames[-1].get("code"), "prompt_refused", frames)
         status = _status_before_error(frames)
         self.assertIs(status.get("running"), False, frames)

@@ -17,50 +17,71 @@ page would open the re-cleared transcript with the follow-up's
 text.
 
 No mocks: a real ``AgentServer``, a real agent-script file, a real
-worker thread; only the LLM-driven ``run`` of the agent is stubbed.
+worker thread and the agent's real run, whose model is a local
+stand-in endpoint that answers ``finish`` at once.
 """
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import tempfile
 import threading
 import unittest
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.tests.persistence_helpers import retire_when_drained
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    join_run_workers,
+    make_capturing_server,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
+
+
+def _finish_at_once(_request: dict[str, Any]) -> dict[str, Any]:
+    """Answer every stand-in model request with a ``finish`` call."""
+    return finish_response("ok")
 
 
 class TestSeaChatOverrideReechoesPrompt(unittest.TestCase):
     """The override ``clear`` is preceded by the run's own prompt echo."""
 
     def setUp(self) -> None:
+        # _drain_runs, registered last, runs first: it ends every run.
+        # The test tree, the registry and the stand-in model are then
+        # retired as one unit (last-in first-out), and only once no
+        # worker the join gave up on is still running.
+        self.earlier = set(threading.enumerate())
+        retire = contextlib.ExitStack()
+        self.addCleanup(retire_when_drained, retire.close)
+        self.standin = StandInModelServer(_finish_at_once)
+        retire.callback(self.standin.stop)
+        self.server, self.events = make_capturing_server()
+        retire.callback(clear_agent_states)
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-sea-chat-echo-")
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
+        retire.callback(shutil.rmtree, self.tmpdir, True)
+        self.addCleanup(self._drain_runs)
 
-        def recording_broadcast(event: dict[str, Any]) -> None:
-            with self._events_lock:
-                self.events.append(event)
+    def _drain_runs(self) -> None:
+        """Stop every run still going and join its worker.
 
-        self.server.printer.broadcast = recording_broadcast  # type: ignore[assignment]
-
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-
-        def stub_run(self_agent: object, **kwargs: object) -> str:
-            return "success: true\nsummary: ok\n"
-
-        self._parent_class.run = stub_run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        A worker that outlives the join fails the test and is kept as a
+        leftover, which defers the retirements until it has ended.
+        """
+        try:
+            for state in agent_state.snapshot():
+                # The worker clears ``stop_event`` when it leaves its slot.
+                if (stop := state.stop_event) is not None:
+                    stop.set()
+        finally:
+            join_run_workers(self.earlier)
 
     def test_override_clear_follows_a_fresh_prompt_echo(self) -> None:
         """Broadcast order: echo, clear, echo (same prompt), clear (SEA chat)."""
@@ -75,6 +96,7 @@ class TestSeaChatOverrideReechoesPrompt(unittest.TestCase):
             encoding="utf-8",
         )
         tab_id = "sea-echo-tab"
+        admitted = agent_state.chat_admissions.get("sea-pinned-chat", 0)
         self.server._cmd_run({
             "type": "run",
             "prompt": "the run's own prompt",
@@ -82,22 +104,23 @@ class TestSeaChatOverrideReechoesPrompt(unittest.TestCase):
             "workDir": work_dir,
             "useWorktree": False,
             "autoCommit": False,
-            "model": "",
+            "model": STANDIN_MODEL,
+            "modelConfig": self.standin.model_config,
+            "classifyTasks": False,
             "seaPath": str(script),
         })
-        state = agent_state.find_by_tab(tab_id)
-        assert state is not None and state.task_thread is not None
-        worker = state.task_thread
-        worker.join(timeout=60)
-        assert not worker.is_alive(), "worker did not finish"
+        # The worker may already have left its registry slot: join it by name.
+        join_run_workers(self.earlier, timeout=60)
+        # The move onto the SEA's chat counts as a run admitted to it: a
+        # replay of that chat attached before the move is done again.
+        assert agent_state.chat_admissions["sea-pinned-chat"] == admitted + 1
 
-        with self._events_lock:
-            announced = [
-                (e["type"], e.get("text", e.get("chat_id")))
-                for e in self.events
-                if e.get("tabId") == tab_id
-                and e.get("type") in ("setTaskText", "clear")
-            ]
+        announced = [
+            (e["type"], e.get("text", e.get("chat_id")))
+            for e in self.events
+            if e.get("tabId") == tab_id
+            and e.get("type") in ("setTaskText", "clear")
+        ]
         clears = [a for a in announced if a[0] == "clear"]
         assert len(clears) == 2, announced
         assert clears[1] == ("clear", "sea-pinned-chat"), announced

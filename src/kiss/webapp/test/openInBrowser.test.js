@@ -32,6 +32,7 @@ const {
   captureTimers,
   htmlFrames,
 } = require('./simplify2_harness.js');
+const fileLinks = require('./file_link_helpers');
 
 const WD = '/ws/proj';
 const PAGE =
@@ -77,16 +78,7 @@ function page(url, opensBrowser) {
 
 /** Open *path* as the daemon's fileContent reply does; the tab's view. */
 function openFile(ctx, path, content, extra) {
-  ctx.win._testApi.switchToTab(ctx.tab);
-  send(ctx.win, {
-    type: 'fileContent',
-    path,
-    name: path.split('/').pop(),
-    tabId: ctx.tab,
-    content,
-    version: '1:1',
-    ...extra,
-  });
+  fileLinks.openFile(ctx.win, ctx.tab, path, content, extra);
   const views = ctx.win.document.querySelectorAll('.content-tab-view');
   return views[views.length - 1];
 }

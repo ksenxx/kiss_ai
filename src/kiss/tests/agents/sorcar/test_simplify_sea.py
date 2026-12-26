@@ -4,9 +4,10 @@
 # add your name here
 """End-to-end tests for the SEA loader and registry fixes of the simplification pass.
 
-* :func:`kiss.agents.sorcar.sea_settings.execute_python_file` serialises
-  the ``sys.modules`` swap, so a broken revision executed in one thread
-  cannot unregister the module a good revision registered in another;
+* :func:`kiss.agents.sorcar.sea_settings.execute_python_file` restores
+  the ``sys.modules`` entry per publication name, so a broken revision
+  executed in one thread cannot unregister the module a good revision
+  registered in another;
 * :func:`kiss.agents.sorcar.sea_commands.model_sea` reads the registry
   snapshot only (a miss on a real model name no longer walks every SEA
   folder), while the slash-command path keeps its miss rescan;
@@ -26,7 +27,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -35,14 +36,10 @@ from kiss.agents.seas.base.base_sea import WORKER_DEFAULTS
 from kiss.agents.sorcar import sea_apply, sea_commands, sea_lint, sea_settings
 from kiss.agents.sorcar.sea_settings import SeaError, execute_python_file, wire_field
 from kiss.core.config import kiss_home
-from kiss.tests.agents.sorcar.conftest import isolated_sea_registry
+from kiss.tests.agents.sorcar.conftest import write_sea as _write_sea
+from kiss.tests.conftest import wait_for
 
-
-@pytest.fixture(autouse=True)
-def _reset_sea_commands() -> Iterator[None]:
-    """Drop the registry state before and after each test, and the test ``SEAS.md``."""
-    with isolated_sea_registry():
-        yield
+pytestmark = pytest.mark.usefixtures("sea_registry")
 
 
 def _write_seas_md(folder: Path) -> None:
@@ -50,14 +47,6 @@ def _write_seas_md(folder: Path) -> None:
     home = kiss_home()
     home.mkdir(parents=True, exist_ok=True)
     (home / "SEAS.md").write_text(f"{folder}\n", encoding="utf-8")
-
-
-def _write_sea(folder: Path, name: str, source: str) -> Path:
-    """Write ``<folder>/<name>/<name>_sea.py`` with *source* and return it."""
-    path = folder / name / f"{name}_sea.py"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source, encoding="utf-8")
-    return path
 
 
 _BROKEN_REVISION = '''\
@@ -68,7 +57,7 @@ from pathlib import Path
 
 GATE = Path({gate!r})
 GATE.with_name("started").touch()  # proves THIS revision is the one executing
-deadline = time.monotonic() + 10
+deadline = time.monotonic() + 60  # outlasts the test's own 10 s waits
 while not GATE.exists() and time.monotonic() < deadline:
     time.sleep(0.01)
 raise RuntimeError("broken revision")
@@ -79,24 +68,19 @@ _GOOD_REVISION = 'MARK = "good"\n'
 
 def _wait_for(condition: Callable[[], bool], what: str) -> None:
     """Poll *condition* for up to ten seconds."""
-    deadline = time.monotonic() + 10
-    while not condition():
-        if time.monotonic() > deadline:
-            raise AssertionError(f"timed out waiting for {what}")
-        time.sleep(0.01)
+    assert wait_for(condition, 10), f"timed out waiting for {what}"
 
 
 def test_concurrent_executions_of_one_file_keep_the_good_module(tmp_path: Path) -> None:
     """A broken revision failing in one thread leaves the good revision registered.
 
     Thread 1 executes a revision that blocks at import (so its module is
-    registered under the file's name) and then raises; meanwhile the file
-    is rewritten and thread 2 executes the good revision.  Without the
-    loader lock, thread 2 registers and returns, then thread 1's failure
-    path ("no previous entry") pops thread 2's module: a ``@dataclass``
-    or ``get_type_hints`` of the good revision would later fail with
-    ``KeyError`` in ``sys.modules``.  With the lock, thread 2 waits for
-    thread 1 to finish, and its module stays registered.
+    registered) and then raises; meanwhile the file is rewritten and
+    thread 2 executes the good revision, which runs beside the blocked
+    one under its own publication name and returns first.  Thread 1's
+    failure path ("no previous entry") must not pop thread 2's module: a
+    ``@dataclass`` or ``get_type_hints`` of the good revision would later
+    fail with ``KeyError`` in ``sys.modules``.
     """
     sea = tmp_path / "flaky_sea.py"
     gate = tmp_path / "gate"
@@ -113,19 +97,23 @@ def test_concurrent_executions_of_one_file_keep_the_good_module(tmp_path: Path) 
     def _run_good() -> None:
         namespaces.append(execute_python_file(str(sea)))
 
-    broken = threading.Thread(target=_run_broken)
+    broken = threading.Thread(target=_run_broken, daemon=True)
+    good = threading.Thread(target=_run_good, daemon=True)
     broken.start()
-    # The module is registered before its source is read, so wait for
-    # the broken revision's own marker: only then is the rewrite below
-    # certain to be read by the second thread, not the first.
-    _wait_for(gate.with_name("started").exists, "the broken revision to start executing")
-    sea.write_text(_GOOD_REVISION, encoding="utf-8")
-    good = threading.Thread(target=_run_good)
-    good.start()
-    time.sleep(0.3)  # unlocked: the good revision has returned by now
-    gate.touch()
-    broken.join(timeout=10)
-    good.join(timeout=10)
+    try:
+        # The module is registered before its source is read, so wait for
+        # the broken revision's own marker: only then is the rewrite below
+        # certain to be read by the second thread, not the first.
+        _wait_for(gate.with_name("started").exists, "the broken revision to start executing")
+        sea.write_text(_GOOD_REVISION, encoding="utf-8")
+        good.start()
+        good.join(timeout=10)
+        assert namespaces and broken.is_alive(), "the good revision did not publish first"
+    finally:
+        gate.touch()
+        broken.join(timeout=10)
+        if good.ident is not None:
+            good.join(timeout=10)
     assert not broken.is_alive() and not good.is_alive()
     assert len(errors) == 1 and "broken revision" in str(errors[0])
     assert len(namespaces) == 1 and namespaces[0]["MARK"] == "good"
@@ -423,11 +411,16 @@ def test_apply_sea_evaluates_then_applies_the_run(tmp_path: Path) -> None:
     assert direct["useMemory"] is False and via_apply["useMemory"] is False
 
 
-def test_sea_lint_fix_without_paths_rewrites_nothing_in_a_clean_checkout() -> None:
-    """``sea lint --fix`` with no path targets the bundled scripts (and finds nothing to fix)."""
+def test_sea_lint_without_paths_checks_the_bundled_scripts_clean() -> None:
+    """``sea lint`` with no path targets the bundled scripts and finds nothing (so nothing
+    for ``--fix`` to rewrite).  Read-only: ``--fix`` would rewrite the checkout's tracked
+    scripts under every other test; ``test_sea_lint.py`` drives it on temporary copies."""
     from kiss.agents.sorcar.sea_cli import main
 
-    assert main(["lint", "--fix"]) == 0
+    assert sea_lint.default_targets(False, sea_lint.registered_commands()) == (
+        sea_lint.bundled_seas()
+    )
+    assert main(["lint"]) == 0
 
 
 def test_lint_all_registered_covers_a_user_command_once(tmp_path: Path) -> None:

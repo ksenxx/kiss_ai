@@ -24,6 +24,10 @@ def test_vs_bug1_replay_uses_str_parent_task_id() -> None:
     assert _coerce_id(5) == "5"
     assert _coerce_id("") is None
     assert _coerce_id([5]) is None
+    # Zero and bools are no ids (``True`` is an ``int`` too).
+    assert _coerce_id(0) is None
+    assert _coerce_id(True) is None
+    assert _coerce_id(None) is None
 
 
 def test_vs_bug3_commands_reject_non_string_taskid() -> None:

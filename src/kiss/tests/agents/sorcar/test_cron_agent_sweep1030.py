@@ -16,36 +16,17 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
-import yaml
 
 from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.cron_agent import cron_job, load_jobs, tick
+from kiss.tests.agents.sorcar.test_cron_agent import (
+    _create,
+    _isolated_kiss_home,  # noqa: F401  (an autouse fixture)
+    _set_job_fields,
+)
 from kiss.tests.persistence_helpers import use_home
-
-
-@pytest.fixture(autouse=True)
-def _isolated_kiss_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Point KISS_HOME at a per-test temp dir so the job store is isolated."""
-    use_home(monkeypatch, tmp_path)
-
-
-def _create(**fields: Any) -> dict:
-    """Create a job with ``cron_job("create", ...)`` and return the created-job view."""
-    reply = yaml.safe_load(cron_job("create", **fields))
-    assert "created" in reply, reply
-    return dict(reply["created"])
-
-
-def _set_job_fields(job_id: str, **fields: object) -> None:
-    """Rewrite stored fields of one job directly in the job store."""
-    jobs = load_jobs()
-    for job in jobs:
-        if job["id"] == job_id:
-            job.update(fields)
-    cron_agent.save_jobs(jobs)
 
 
 def test_adoption_carries_a_malformed_job_over_disabled(
@@ -61,8 +42,9 @@ def test_adoption_carries_a_malformed_job_over_disabled(
     kiss, s10s = tmp_path / ".kiss", tmp_path / ".s10s"
     use_home(monkeypatch, s10s)
     assert cron_agent.adopt_previous_home_jobs() == []
-    tests = _create(name="Run the tests", command="pytest -q", schedule="every 2h")
-    broken = _create(name="Broken", command="true", schedule="every 1h")
+    tests = _create(cron_job("create", name="Run the tests", command="pytest -q",
+                             schedule="every 2h"))
+    broken = _create(cron_job("create", name="Broken", command="true", schedule="every 1h"))
     _set_job_fields(broken["id"], schedule="every fortnight", next_run_at=5.0)
     use_home(monkeypatch, kiss)
     now = time.time()
@@ -103,13 +85,17 @@ def test_a_job_has_no_budget_of_its_own() -> None:
     with pytest.raises(TypeError, match="max_budget"):
         cron_job("create", name="x", schedule="every 5m", prompt="p", max_budget="2")  # type: ignore[call-arg]
     assert load_jobs() == []
-    assert "max_budget" not in _create(name="plain", schedule="every 5m", prompt="p")
+    assert "max_budget" not in _create(
+        cron_job("create", name="plain", schedule="every 5m", prompt="p")
+    )
     assert "max_budget" not in load_jobs()[0]
 
 
 def test_a_huge_failure_streak_still_records_the_run() -> None:
     """The 1025th repeat of a failure is recorded like the 2nd, and the job keeps its schedule."""
-    job = _create(name="broken", command="echo same-error >&2; exit 3", schedule="every 1m")
+    job = _create(cron_job(
+        "create", name="broken", command="echo same-error >&2; exit 3", schedule="every 1m",
+    ))
     _set_job_fields(job["id"], next_run_at=1.0)
     assert tick(2.0) == 1
     _set_job_fields(job["id"], next_run_at=1.0, failure_streak=1024)

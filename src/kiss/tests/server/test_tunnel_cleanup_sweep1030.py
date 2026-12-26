@@ -62,7 +62,11 @@ class TestOrphanPidfileOfADeadProcess(_PidfileTestBase):
 
     def test_dead_pid_is_not_reported_as_recycled(self) -> None:
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
-        dead.wait()
+        try:
+            dead.wait(timeout=30)
+        finally:
+            dead.kill()  # a no-op once it exited
+            dead.wait(timeout=10)
         ws._save_cloudflared_pidfile(dead.pid, 45678, "https://old.trycloudflare.com")
         self.assertTrue(ws._cloudflared_pidfile().exists())
 

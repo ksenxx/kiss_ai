@@ -18,6 +18,11 @@
 
 const assert = require('assert');
 const {makePage: makeChatPage, send, stubRaf} = require('./simplify2_harness');
+const {freezeClock} = require('./history_helpers');
+
+// The pages' clock stays at this instant, so a slow run cannot end the 15 s
+// launch window before the switch these tests expect (or hide a re-arm).
+const FROZEN_NOW_MS = 1_700_500_000_000;
 
 /** A page on chat tab-a; `connected: false` leaves the daemon status unsent. */
 function makePage(opts) {
@@ -25,7 +30,10 @@ function makePage(opts) {
   const {win} = makeChatPage({
     bodyClass: 'remote-chat',
     initialState: {chatId: 'tab-a'},
-    beforeScripts: stubRaf,
+    beforeScripts(win) {
+      stubRaf(win);
+      freezeClock(win, FROZEN_NOW_MS);
+    },
     sourceUrl: 'launch-main.js',
   });
   if (connected) send(win, {type: 'daemonStatus', connected: true});

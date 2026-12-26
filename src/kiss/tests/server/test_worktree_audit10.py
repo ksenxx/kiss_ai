@@ -17,11 +17,13 @@ BUG-51: `_get_worktree_changed_files` returns `[]` when `git diff`
     fails (bad base_ref, corrupt repo, etc.), which triggers silent
     auto-discard of valid agent work.  The agent's changes are
     permanently lost with no user notification.
+
+Every git call of the tests is bounded and hermetic (:func:`git`), and
+each repository's hooks are its own (:func:`make_repo`).
 """
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -30,15 +32,11 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps, MergeResult
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 from kiss.tests.conftest import seed_worktree
 from kiss.tests.server.worktree_helpers import worktree_changed_files
 
-
-@pytest.fixture(autouse=True)
-def _clean_agent_registry():
-    """Drop any agent states a test registered, pass or fail."""
-    yield
-    agent_state.agent_states.clear()
+pytestmark = pytest.mark.usefixtures("clean_registry")
 
 
 def _register_wt_tab(tab_id: str, agent: ChatSorcarAgent) -> None:
@@ -49,30 +47,9 @@ def _register_wt_tab(tab_id: str, agent: ChatSorcarAgent) -> None:
     agent_state.register(state)
 
 
-def _make_repo(tmp_path: Path, name: str = "repo") -> Path:
-    """Create a bare-minimum git repo with one commit."""
-    repo = tmp_path / name
-    repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=repo, capture_output=True, check=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@test.com"],
-        cwd=repo, capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "config", "commit.gpgsign", "false"],
-        cwd=repo, capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test"],
-        cwd=repo, capture_output=True, check=True,
-    )
-    (repo / "init.txt").write_text("init")
-    subprocess.run(["git", "add", "."], cwd=repo, capture_output=True, check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "init"],
-        cwd=repo, capture_output=True, check=True,
-    )
-    return repo
+def _repo(tmp_path: Path) -> Path:
+    """A repository on ``main`` with one committed ``init.txt``."""
+    return make_repo(tmp_path / "repo", {"init.txt": "init"})
 
 
 def _create_worktree_branch(
@@ -90,12 +67,10 @@ def _create_worktree_branch(
     if dirty_file:
         (wt_dir / dirty_file).write_text("dirty content")
         GitWorktreeOps.stage_all(wt_dir)
-        GitWorktreeOps.commit_staged(
-            wt_dir, "kiss: baseline", no_verify=True,
-        )
+        assert GitWorktreeOps.commit_staged(wt_dir, "kiss: baseline", no_verify=True)
         baseline = GitWorktreeOps.head_sha(wt_dir)
-        if baseline:
-            GitWorktreeOps.save_baseline_commit(repo, branch, baseline)
+        assert baseline is not None
+        GitWorktreeOps.save_baseline_commit(repo, branch, baseline)
     return wt_dir, baseline
 
 
@@ -103,16 +78,18 @@ def _add_agent_commit(wt_dir: Path, fname: str, content: str) -> None:
     """Add a commit in the worktree simulating agent work."""
     (wt_dir / fname).write_text(content)
     GitWorktreeOps.stage_all(wt_dir)
-    GitWorktreeOps.commit_staged(wt_dir, f"agent: edit {fname}")
+    assert GitWorktreeOps.commit_staged(wt_dir, f"agent: edit {fname}")
 
 
-def _cleanup(repo: Path, branch: str, wt_dir: Path) -> None:
-    """Best-effort cleanup of a worktree + branch."""
-    if wt_dir.exists():
-        GitWorktreeOps.remove(repo, wt_dir)
-    GitWorktreeOps.prune(repo)
-    if GitWorktreeOps.branch_exists(repo, branch):
-        GitWorktreeOps.delete_branch(repo, branch)
+def _commit_on_main(repo: Path, fname: str, content: str) -> None:
+    (repo / fname).write_text(content)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", f"main: edit {fname}")
+
+
+def _stashed_untracked(repo: Path, fname: str) -> str:
+    """Return *fname* as saved in the untracked parent of the newest stash."""
+    return git(repo, "show", f"stash@{{0}}^3:{fname}")
 
 
 class TestBug49StashPopOnMergeFailure:
@@ -129,7 +106,7 @@ class TestBug49StashPopOnMergeFailure:
 
     def test_stash_not_popped_on_conflict(self, tmp_path: Path) -> None:
         """After a CONFLICT merge, stash must NOT be popped — tree stays clean."""
-        repo = _make_repo(tmp_path)
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug49a-1"
         wt_dir, baseline = _create_worktree_branch(repo, branch)
 
@@ -137,13 +114,7 @@ class TestBug49StashPopOnMergeFailure:
         GitWorktreeOps.remove(repo, wt_dir)
         GitWorktreeOps.prune(repo)
 
-        (repo / "init.txt").write_text("main conflicting version")
-        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
-        subprocess.run(
-            ["git", "commit", "-m", "conflict on main"],
-            cwd=repo, capture_output=True,
-        )
-
+        _commit_on_main(repo, "init.txt", "main conflicting version")
         (repo / "user_file.txt").write_text("user wip")
 
         agent = ChatSorcarAgent("test")
@@ -160,47 +131,30 @@ class TestBug49StashPopOnMergeFailure:
         result, _resolved, stash_warning, _cleanup_warning = agent._do_merge(wt)
         assert result == MergeResult.CONFLICT
 
-        status = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=repo, capture_output=True, text=True,
-        )
-        assert "user_file.txt" not in status.stdout, (
+        assert "user_file.txt" not in git(repo, "status", "--porcelain"), (
             "BUG-49: stash was popped on CONFLICT — tree is dirty, "
             "manual instructions will fail"
         )
-
-        stash_list = subprocess.run(
-            ["git", "stash", "list"],
-            cwd=repo, capture_output=True, text=True,
+        assert _stashed_untracked(repo, "user_file.txt") == "user wip", (
+            "the stash does not hold the user's saved change"
         )
-        assert "kiss" in stash_list.stdout.lower() or stash_list.stdout.strip(), (
-            "Stash should contain the user's saved changes"
-        )
-
         assert stash_warning, (
             "BUG-49: stash_warning should be non-empty when stash was "
             "not popped due to merge failure"
         )
 
-        subprocess.run(["git", "stash", "drop"], cwd=repo, capture_output=True)
-        _cleanup(repo, branch, wt_dir)
-
     def test_stash_not_popped_on_merge_failed(self, tmp_path: Path) -> None:
         """After a MERGE_FAILED, stash must NOT be popped — tree stays clean."""
-        repo = _make_repo(tmp_path)
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug49b-1"
-        wt_dir = repo / ".kiss-worktrees" / branch.replace("/", "_")
-
-        assert GitWorktreeOps.create(repo, branch, wt_dir)
-        GitWorktreeOps.save_original_branch(repo, branch, "main")
+        wt_dir, _baseline = _create_worktree_branch(repo, branch)
 
         _add_agent_commit(wt_dir, "agent.txt", "agent work")
         GitWorktreeOps.remove(repo, wt_dir)
         GitWorktreeOps.prune(repo)
 
-        hooks_dir = repo / ".git" / "hooks"
-        hooks_dir.mkdir(parents=True, exist_ok=True)
-        hook = hooks_dir / "pre-commit"
+        # The repository's own hooks folder (``core.hooksPath`` of make_repo).
+        hook = repo / ".git" / "hooks" / "pre-commit"
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
 
@@ -219,26 +173,18 @@ class TestBug49StashPopOnMergeFailure:
         result, _resolved, stash_warning, _cleanup_warning = agent._do_merge(wt)
         assert result == MergeResult.MERGE_FAILED
 
-        status = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=repo, capture_output=True, text=True,
-        )
-        assert "user_dirty.txt" not in status.stdout, (
+        assert "user_dirty.txt" not in git(repo, "status", "--porcelain"), (
             "BUG-49: stash was popped on MERGE_FAILED — tree is dirty"
         )
-
+        assert _stashed_untracked(repo, "user_dirty.txt") == "user wip"
         assert stash_warning, (
             "BUG-49: stash_warning should be set when stash was kept "
             "due to merge failure"
         )
 
-        hook.unlink()
-        subprocess.run(["git", "stash", "drop"], cwd=repo, capture_output=True)
-        _cleanup(repo, branch, wt_dir)
-
     def test_stash_still_popped_on_success(self, tmp_path: Path) -> None:
         """On SUCCESS merge, stash MUST still be popped — user changes restored."""
-        repo = _make_repo(tmp_path)
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug49c-1"
         wt_dir, baseline = _create_worktree_branch(repo, branch)
 
@@ -259,24 +205,19 @@ class TestBug49StashPopOnMergeFailure:
         )
         seed_worktree(agent, wt)
 
-        result, _resolved, stash_warning, _cleanup_warning = agent._do_merge(wt)
+        result, _resolved, _stash_warning, _cleanup_warning = agent._do_merge(wt)
         assert result == MergeResult.SUCCESS
 
-        status = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=repo, capture_output=True, text=True,
-        )
-        assert "user_file.txt" in status.stdout, (
+        assert "user_file.txt" in git(repo, "status", "--porcelain"), (
             "Regression: stash not popped on SUCCESS — user changes lost"
         )
-
-        _cleanup(repo, branch, wt_dir)
+        assert (repo / "user_file.txt").read_text() == "user wip"
 
     def test_merge_conflict_instructions_mention_stash(
         self, tmp_path: Path,
     ) -> None:
         """merge() CONFLICT message must mention stash pop."""
-        repo = _make_repo(tmp_path)
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug49e-1"
         wt_dir, baseline = _create_worktree_branch(repo, branch)
 
@@ -284,11 +225,7 @@ class TestBug49StashPopOnMergeFailure:
         GitWorktreeOps.remove(repo, wt_dir)
         GitWorktreeOps.prune(repo)
 
-        (repo / "init.txt").write_text("main conflict")
-        subprocess.run(["git", "add", "."], cwd=repo, capture_output=True)
-        subprocess.run(
-            ["git", "commit", "-m", "conflict"], cwd=repo, capture_output=True,
-        )
+        _commit_on_main(repo, "init.txt", "main conflict")
         (repo / "user.txt").write_text("wip")
 
         agent = ChatSorcarAgent("test")
@@ -303,9 +240,6 @@ class TestBug49StashPopOnMergeFailure:
             "BUG-49: merge() CONFLICT message must mention 'git stash pop'"
         )
 
-        subprocess.run(["git", "stash", "drop"], cwd=repo, capture_output=True)
-        _cleanup(repo, branch, wt_dir)
-
 
 class TestBug50MergeOrphansBranch:
     """BUG-50: When `original_branch` is None (crash recovery scenario
@@ -318,7 +252,7 @@ class TestBug50MergeOrphansBranch:
         self, tmp_path: Path,
     ) -> None:
         """merge() must name the branch when original_branch is None."""
-        repo = _make_repo(tmp_path)
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug50a-1"
         wt_dir = repo / ".kiss-worktrees" / branch.replace("/", "_")
         assert GitWorktreeOps.create(repo, branch, wt_dir)
@@ -347,14 +281,12 @@ class TestBug50MergeOrphansBranch:
             "Branch should be preserved for manual recovery"
         )
 
-        _cleanup(repo, branch, wt_dir)
-
     def test_no_warning_when_original_branch_set_and_success(
         self, tmp_path: Path,
     ) -> None:
         """Normal merge (original_branch set, merge succeeds) should NOT
         set _merge_conflict_warning."""
-        repo = _make_repo(tmp_path)
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug50b-1"
         wt_dir, baseline = _create_worktree_branch(repo, branch)
         _add_agent_commit(wt_dir, "agent.txt", "work")
@@ -373,8 +305,6 @@ class TestBug50MergeOrphansBranch:
         assert agent._wt is None
         assert agent._merge_conflict_warning is None
 
-        _cleanup(repo, branch, wt_dir)
-
 
 class TestBug51DiffFailureSilentDiscard:
     """BUG-51: When `git diff --name-only base_ref` fails inside
@@ -389,7 +319,7 @@ class TestBug51DiffFailureSilentDiscard:
 
     def test_diff_failure_does_not_return_empty(self, tmp_path: Path) -> None:
         """When git diff fails, must still detect changes via fallback."""
-        repo = _make_repo(tmp_path)
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug51a-1"
         wt_dir = repo / ".kiss-worktrees" / branch.replace("/", "_")
         assert GitWorktreeOps.create(repo, branch, wt_dir)
@@ -398,10 +328,7 @@ class TestBug51DiffFailureSilentDiscard:
         bogus_baseline = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
         GitWorktreeOps.save_baseline_commit(repo, branch, bogus_baseline)
 
-        (wt_dir / "agent_work.txt").write_text("real agent work")
-        GitWorktreeOps.stage_all(wt_dir)
-        GitWorktreeOps.commit_staged(wt_dir, "agent commit")
-
+        _add_agent_commit(wt_dir, "agent_work.txt", "real agent work")
         (wt_dir / "uncommitted.txt").write_text("wip")
 
         server = AgentServer()
@@ -416,20 +343,20 @@ class TestBug51DiffFailureSilentDiscard:
             baseline_commit=bogus_baseline,
         ))
 
-        changed = worktree_changed_files(server, "bug51a-tab")
-
-        assert len(changed) > 0, (
-            "BUG-51: _get_worktree_changed_files returned [] on diff "
-            "failure — agent work would be silently discarded"
+        assert worktree_changed_files(server, "bug51a-tab") == [
+            "agent_work.txt", "uncommitted.txt",
+        ], (
+            "BUG-51: _get_worktree_changed_files lost the agent's work on "
+            "diff failure — it would be silently discarded"
         )
 
-        _cleanup(repo, branch, wt_dir)
-
     def test_valid_baseline_still_works(self, tmp_path: Path) -> None:
-        """Normal case: valid baseline, diff works, changes detected."""
-        repo = _make_repo(tmp_path)
+        """Valid baseline: the diff starts at it, so the baseline's dirty file is not listed."""
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug51b-1"
-        wt_dir, baseline = _create_worktree_branch(repo, branch)
+        wt_dir, baseline = _create_worktree_branch(repo, branch, dirty_file="dirty.txt")
+        assert baseline is not None
+        assert GitWorktreeOps.load_baseline_commit(repo, branch) == baseline
         _add_agent_commit(wt_dir, "agent.txt", "work")
 
         server = AgentServer()
@@ -441,14 +368,11 @@ class TestBug51DiffFailureSilentDiscard:
             wt_dir=wt_dir, baseline_commit=baseline,
         ))
 
-        changed = worktree_changed_files(server, "bug51b-tab")
-        assert "agent.txt" in changed
-
-        _cleanup(repo, branch, wt_dir)
+        assert worktree_changed_files(server, "bug51b-tab") == ["agent.txt"]
 
     def test_no_changes_returns_empty(self, tmp_path: Path) -> None:
         """When there are genuinely no changes, must still return []."""
-        repo = _make_repo(tmp_path)
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug51c-1"
         wt_dir, baseline = _create_worktree_branch(repo, branch)
 
@@ -461,23 +385,18 @@ class TestBug51DiffFailureSilentDiscard:
             wt_dir=wt_dir, baseline_commit=baseline,
         ))
 
-        changed = worktree_changed_files(server, "bug51c-tab")
-        assert changed == [], (
+        assert worktree_changed_files(server, "bug51c-tab") == [], (
             "No agent changes — should return empty list"
         )
-
-        _cleanup(repo, branch, wt_dir)
 
     def test_fallback_branch_diff_with_bad_baseline(
         self, tmp_path: Path,
     ) -> None:
         """Worktree already removed + bad baseline: fallback branch diff
         should still detect changes when possible."""
-        repo = _make_repo(tmp_path)
+        repo = _repo(tmp_path)
         branch = "kiss/wt-bug51d-1"
-        wt_dir = repo / ".kiss-worktrees" / branch.replace("/", "_")
-        assert GitWorktreeOps.create(repo, branch, wt_dir)
-        GitWorktreeOps.save_original_branch(repo, branch, "main")
+        wt_dir, _baseline = _create_worktree_branch(repo, branch)
 
         _add_agent_commit(wt_dir, "agent.txt", "work")
 
@@ -495,10 +414,6 @@ class TestBug51DiffFailureSilentDiscard:
             baseline_commit=bogus,
         ))
 
-        changed = worktree_changed_files(server, "bug51d-tab")
-        assert len(changed) > 0, (
-            "BUG-51: branch diff with bad baseline returned [] — "
-            "agent work would be lost"
+        assert worktree_changed_files(server, "bug51d-tab") == ["agent.txt"], (
+            "BUG-51: branch diff with bad baseline lost the agent's work"
         )
-
-        _cleanup(repo, branch, wt_dir)

@@ -35,7 +35,8 @@ import pytest
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.kiss_tmp import kiss_tmp_dir
-from kiss.core.tool_verdict import ToolRedirect
+from kiss.tests.agents.sorcar.conftest import job_id as _job_id
+from kiss.tests.agents.sorcar.test_audit1101r2_sorcar_a_append_mode import redirected_append
 from kiss.tests.conftest import host_sed_is_gnu, posix_only
 
 pytestmark = posix_only("the host Bash tool runs bash here-documents, sleeps and sed")
@@ -46,11 +47,6 @@ def tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> UsefulTools:
     """A tool set on a work dir with no detach grace."""
     monkeypatch.setattr(DEFAULT_CONFIG, "bash_detach_seconds", 0)
     return UsefulTools(work_dir=str(tmp_path))
-
-
-def _job_id(started: str) -> str:
-    assert started.startswith("Started background job "), started
-    return started.split()[3]
 
 
 # --- F1: an append into a FIFO ------------------------------------------------
@@ -110,12 +106,6 @@ def test_heredoc_append_into_a_fifo_is_refused_without_reading_it(
 # --- F2: an append redirected to a Write ------------------------------------
 
 
-def _redirected_append(tools: UsefulTools, command: str) -> ToolRedirect:
-    with pytest.raises(ToolRedirect) as raised:
-        tools.Bash(command, "append", timeout_seconds=5)
-    return raised.value
-
-
 def test_redirected_append_keeps_what_another_writer_appended_meanwhile(
     tools: UsefulTools, tmp_path: Path,
 ) -> None:
@@ -123,7 +113,7 @@ def test_redirected_append_keeps_what_another_writer_appended_meanwhile(
     log.write_text("initial\n")
     tools.redirect = True
     tools.Read(str(log))
-    redirect = _redirected_append(tools, "cat >> log.txt <<'EOF'\nrequested-append\nEOF")
+    redirect = redirected_append(tools, "cat >> log.txt <<'EOF'\nrequested-append\nEOF")
     assert redirect.name == "Write"
     assert redirect.arguments == {"file_path": str(log), "content": "initial\nrequested-append\n"}
     assert redirect.note.startswith("Appended through Write(")
@@ -136,7 +126,7 @@ def test_redirected_append_keeps_what_another_writer_appended_meanwhile(
     assert tools.Write(**redirect.arguments).startswith("Successfully wrote 25 characters")
     assert log.read_text() == "initial\nrequested-append\n"
     # tee -a goes the same way, and a file that did not change is written as named.
-    redirect = _redirected_append(tools, "tee -a log.txt <<'EOF'\nvia tee\nEOF")
+    redirect = redirected_append(tools, "tee -a log.txt <<'EOF'\nvia tee\nEOF")
     assert redirect.arguments["content"] == "initial\nrequested-append\nvia tee\n"
     assert tools.Write(**redirect.arguments).startswith("Successfully wrote 33 characters")
     assert log.read_text() == "initial\nrequested-append\nvia tee\n"
@@ -149,14 +139,14 @@ def test_pending_append_is_forgotten_when_another_call_touches_the_file(
     log.write_text("initial\n")
     tools.redirect = True
     tools.Read(str(log))
-    redirect = _redirected_append(tools, "cat >> log.txt <<'EOF'\nmore\nEOF")
+    redirect = redirected_append(tools, "cat >> log.txt <<'EOF'\nmore\nEOF")
     # A Read of the file in between: the Write is then the overwrite it names.
     tools.Read(str(log), force=True)
     log.write_text("initial\nexternal\n")
     assert tools.Write(**redirect.arguments).startswith("Successfully wrote")
     assert log.read_text() == "initial\nmore\n"
     # A Write of other content is a plain Write, and clears the pending append.
-    redirect = _redirected_append(tools, "cat >> log.txt <<'EOF'\nmore\nEOF")
+    redirect = redirected_append(tools, "cat >> log.txt <<'EOF'\nmore\nEOF")
     assert tools.Write(str(log), "replaced\n").startswith("Successfully wrote")
     assert log.read_text() == "replaced\n"
     log.write_text("replaced\nexternal\n")
@@ -166,8 +156,8 @@ def test_pending_append_is_forgotten_when_another_call_touches_the_file(
     other = tmp_path / "other.txt"
     other.write_text("o\n")
     tools.Read(str(other))
-    first = _redirected_append(tools, "cat >> log.txt <<'EOF'\nagain\nEOF")
-    second = _redirected_append(tools, "cat >> other.txt <<'EOF'\nmore\nEOF")
+    first = redirected_append(tools, "cat >> log.txt <<'EOF'\nagain\nEOF")
+    second = redirected_append(tools, "cat >> other.txt <<'EOF'\nmore\nEOF")
     log.write_text("initial\nmore\nmore\nexternal\n")
     other.write_text("o\nexternal\n")
     assert tools.Write(**second.arguments).startswith("Successfully wrote")

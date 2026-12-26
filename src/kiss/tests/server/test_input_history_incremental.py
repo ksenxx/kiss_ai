@@ -25,16 +25,15 @@ from __future__ import annotations
 import shutil
 import tempfile
 import time
+from pathlib import Path
 
 import kiss.agents.sorcar.persistence as th
 from kiss.server.server import AgentServer
 from kiss.tests.agents.sorcar.test_steer_inputs import (
-    _redirect,
-    _restore,
     _set_steer_timestamp,
     _set_task_timestamp,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 class TestIncrementalInputHistory:
@@ -42,14 +41,13 @@ class TestIncrementalInputHistory:
 
     def setup_method(self) -> None:
         self.tmp = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmp)
+        self.saved = redirect_db(Path(self.tmp) / ".kiss")
         self.server = AgentServer()
         self.events: list[dict] = []
         self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
 
     def teardown_method(self) -> None:
-        close_db()
-        _restore(self.saved)
+        restore_db(self.saved)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _replies(self) -> list[dict]:

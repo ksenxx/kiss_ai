@@ -33,6 +33,7 @@ import unittest
 
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import stop_task
 
 
 class TestViewerStopCrossTaskHijack(unittest.TestCase):
@@ -101,7 +102,7 @@ class TestViewerStopCrossTaskHijack(unittest.TestCase):
         self.server.printer.subscribe_tab("9202", viewer)
 
         try:
-            self.server._stop_task(viewer)
+            stop_task(self.server, viewer)
             self.assertTrue(
                 target_stop.wait(2.0),
                 "Stop from the viewer tab never reached the task the "

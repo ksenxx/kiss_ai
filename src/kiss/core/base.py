@@ -100,8 +100,10 @@ def collecting_trajectories(save: bool = True) -> Iterator[TrajectoryScope]:
     executors, its summarizer, the task classifier, the commit-message
     writer, ...) — records the file it saves on the yielded
     :class:`TrajectoryScope`, or saves none when *save* is ``False``.
-    What a headless runner uses to know every file a run wrote without
-    relying on the files' naming convention.  Scopes nest: the innermost
+    An agent created outside every scope saves no trajectory: a scope
+    is the only way to ask for trajectory files.  What a headless runner
+    uses to know every file a run wrote without relying on the files'
+    naming convention.  Scopes nest: the innermost
     one applies.  A sub-agent dispatched through the daemon
     (``run_agent``, ``run_parallel``) is another task, outside the scope.
 
@@ -229,18 +231,20 @@ class Base:
         }
 
     def _save(self) -> None:
-        """Save the agent's state to a YAML file in the artifacts directory.
+        """Save the agent's state to a YAML file in the artifacts directory, when asked to.
 
-        The file is saved to {artifact_dir}/trajectories/trajectory_{name}_{id}_{timestamp}.yaml
+        Only an agent created under a ``collecting_trajectories(save=True)``
+        scope writes its trajectory; with no scope, or a scope with
+        ``save=False``, nothing is written and no artifacts directory is
+        made.  The file is saved to
+        {artifact_dir}/trajectories/trajectory_{name}_{id}_{timestamp}.yaml
+        and its path is recorded on the scope.
 
         The write is atomic: this runs from the ``finally`` of every
-        ``run()`` while the server is serving the same file to the
+        ``run()`` while the server may be serving the same file to the
         trajectory visualizer, and trajectories are large enough that a
         truncate-then-stream write leaves a wide window in which a
         reader sees an empty or half-written document.
-
-        Under a :func:`collecting_trajectories` scope the path is
-        recorded on it, or nothing is written when the scope says so.
 
         A run made for a guest of the machine
         (:mod:`kiss.core.user_context`) writes nothing either: the
@@ -249,11 +253,11 @@ class Base:
         exchanges of a guest's run are the guest's.
         """
         scope = self._trajectory_scope
-        if (scope is not None and not scope.save) or user_context.current() is not None:
+        if scope is None or not scope.save or user_context.current() is not None:
             return
         path = self.get_trajectory_path()
         atomic_write_text(path, dump_yaml(self._build_state_dict(), indent=2))
-        if scope is not None and path not in scope.paths:
+        if path not in scope.paths:
             scope.paths.append(path)
 
     def get_trajectory_path(self) -> Path:

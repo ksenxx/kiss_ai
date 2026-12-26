@@ -17,7 +17,6 @@ from __future__ import annotations
 import shutil
 import tempfile
 import unittest
-from typing import Any
 
 import kiss.agents.sorcar.persistence as _pm
 import kiss.core.user_config as _vc
@@ -41,12 +40,6 @@ class TestEmptyTabIdPhantom(unittest.TestCase):
         _vc.CONFIG_PATH = type(_vc.CONFIG_PATH)(self._tmpdir) / "config.json"
 
         self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-
-        def capture(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
 
     def tearDown(self) -> None:
         agent_state.agent_states.clear()

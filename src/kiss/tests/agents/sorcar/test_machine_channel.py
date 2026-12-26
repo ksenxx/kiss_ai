@@ -23,17 +23,21 @@ Who a link admits, what a tunnel between the two machines can do to
 it, and the enrolment itself are tested in
 ``test_machines_enrolment.py``.
 
+A sealed message that opens and then does not hold what its first byte
+says is one that only an end of the session can seal, and neither end
+of the product does: both seal with ``Channel.seal``.  A test here
+seals it with a key of its own, which it gave a ``Channel`` as the key
+to open with: an admitted machine gone wrong.
+
 What no test reaches, because nothing done end to end makes it happen:
 
 * The limit of 2**32 messages that one key seals (``Channel.seal``): a
   test would have to send four thousand million messages.
-* ``Channel.open`` on a channel that has ended: both connection classes
-  close their socket at the first message their channel refuses, and so
-  never give it a second one.
-* A sealed message that opens and then does not hold what its first
-  byte says (no first byte, no deflate stream, no UTF-8): only an end
-  of the session has the keys to seal one, and both ends seal with
-  ``Channel.seal``, which never does.
+* An end whose Python was built without Zstandard
+  (``machine_channel.zstd`` is ``None``): this interpreter has it.
+  Such an end says nothing about Zstandard and is sent deflate, which
+  the tests of an older machine and of an older daemon cover from the
+  other side.
 * The daemon's ``_HeadAwareServerConnection.send`` with a channel that
   refuses to seal: that takes the limit above, or a frame the daemon
   broadcasts in the instant between the message that ended the channel
@@ -42,10 +46,13 @@ What no test reaches, because nothing done end to end makes it happen:
 
 from __future__ import annotations
 
+import gc
 import json
+import os
 import random
 import secrets
 import ssl
+import sys
 import threading
 import time
 import zlib
@@ -57,6 +64,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from compression import zstd
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect as ws_connect
 from websockets.sync.connection import Connection
@@ -65,11 +73,12 @@ from websockets.typing import Data
 
 from kiss.agents.sorcar import local_endpoint, machine_channel
 from kiss.agents.sorcar import machines as mach
+from kiss.agents.sorcar.chrome_bridge import _release_server
 from kiss.core import pqc
 from kiss.server.web_server import _AUTH_FAIL_MAX
 from kiss.tests import link_stand_in
 from kiss.tests.local_ws import make_test_tls
-from kiss.tests.remote_daemon import RemoteDaemon, require_test_home, start_remote_daemon
+from kiss.tests.remote_daemon import RemoteDaemon, forget_machines, held_by, start_remote_daemon
 
 PASSWORD = "b-s3cret-passw0rd"
 """The remote password of every daemon here, and the one an add shows a scripted daemon."""
@@ -100,24 +109,12 @@ def _changed(fields: dict[str, Any], change: dict[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in {**fields, **change}.items() if value is not ABSENT}
 
 
-def _forget_everything() -> None:
-    """Leave this machine with no registered machine, no pin and no open link.
-
-    Only the home of a test session is emptied (:func:`require_test_home`).
-    """
-    home = require_test_home()
-    mach.save_machines([])
-    pins = home / mach.MACHINE_CERTS_DIR
-    for pin in pins.iterdir() if pins.is_dir() else ():
-        pin.unlink(missing_ok=True)
-
-
 @pytest.fixture(autouse=True)
 def _empty_registry() -> Iterator[None]:
     """Every test starts and ends with nothing registered on this machine."""
-    _forget_everything()
+    forget_machines()
     yield
-    _forget_everything()
+    forget_machines()
 
 
 @contextmanager
@@ -148,21 +145,13 @@ def private(tmp_path: Path) -> Iterator[RemoteDaemon]:
         yield daemon
 
 
-def _held_by(daemon: RemoteDaemon) -> list[dict[str, Any]]:
-    """Return the entries of the machines in the ``machines.json`` of *daemon*'s home."""
-    try:
-        text = (daemon.home / mach.MACHINES_FILE).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return []
-    return list(json.loads(text)["machines"])
-
-
 @contextmanager
 def _dialled(daemon: RemoteDaemon) -> Iterator[Connection]:
     """Open a WebSocket to *daemon* on which nothing was said yet; close it behind the caller."""
     endpoint = local_endpoint.read_endpoint(daemon.home / local_endpoint.LOCAL_ENDPOINT_FILE)
     assert endpoint is not None
-    with ws_connect(endpoint.url, ssl=local_endpoint.client_ssl_context(endpoint)) as client:
+    ssl_context = local_endpoint.client_ssl_context(endpoint)
+    with ws_connect(endpoint.url, ssl=ssl_context, proxy=None) as client:
         yield client
 
 
@@ -197,13 +186,13 @@ def test_a_hello_the_daemon_cannot_use_is_refused_with_the_reason(
     to, gets as far as the daemon's answer.
     """
     hello, _kem = machine_channel.new_hello("stranger", pqc.new_sign_key().public, enrol=True)
-    held = _held_by(remote)
+    held = held_by(remote)
     with _dialled(remote) as client:
         refusal = _greet(client, _changed(hello.fields(), change))
         with pytest.raises(ConnectionClosed):
             client.recv(timeout=10.0)
     assert refusal == {"type": "machine_refused", "reason": reason}
-    assert _held_by(remote) == held
+    assert held_by(remote) == held
 
 
 def test_a_machine_that_hangs_up_after_the_answer_is_not_registered(remote: RemoteDaemon) -> None:
@@ -215,7 +204,7 @@ def test_a_machine_that_hangs_up_after_the_answer_is_not_registered(remote: Remo
 
     box = mach.add_and_introduce("box", remote.url, PASSWORD).machine
     assert mach.link_for(box).request(PING, "pong")["type"] == "pong"
-    keys = [entry["key"] for entry in _held_by(remote)]
+    keys = [entry["key"] for entry in held_by(remote)]
     assert machine_channel.encoded(stranger.public) not in keys
 
 
@@ -249,7 +238,7 @@ def test_a_first_sealed_message_that_is_no_signed_finish_is_refused_and_counted(
     hello, _kem = machine_channel.new_hello("stranger", key.public, enrol=True)
     with _dialled(private) as client:
         assert _greet(client, hello.fields())["type"] == "auth_locked"
-    assert _held_by(private) == []
+    assert held_by(private) == []
 
 
 @pytest.mark.parametrize("text", [True, False], ids=["deflated", "as it is"])
@@ -273,7 +262,7 @@ def test_a_finish_larger_than_a_handshake_needs_is_not_opened(
         client.send(session.channel(client=True).seal(padded if text else padded.encode()))
         with pytest.raises(ConnectionClosed):
             client.recv(timeout=10.0)
-    assert machine_channel.encoded(key.public) not in [entry["key"] for entry in _held_by(remote)]
+    assert machine_channel.encoded(key.public) not in [entry["key"] for entry in held_by(remote)]
 
 
 def _pong(command: dict[str, Any]) -> list[dict[str, Any]]:
@@ -299,6 +288,73 @@ def test_a_link_opens_no_answer_larger_than_a_handshake_needs(tmp_path: Path) ->
         server.shutdown()
 
 
+def _open_descriptors() -> int:
+    """Count the descriptors the process has open, the kernel's own files left out.
+
+    A thread that an earlier test of the process left reads those now
+    and then: the sampler of the machine's load (``machine_load``) has
+    ``/proc/stat`` or ``/proc/diskstats`` open for a moment every few
+    seconds.  A descriptor closed since it was listed (the listing's
+    own) is not counted either.
+    """
+    count = 0
+    for entry in Path("/proc/self/fd").iterdir():
+        try:
+            count += not os.readlink(entry).startswith(("/proc/", "/sys/"))
+        except OSError:
+            pass
+    return count
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="counts descriptors in /proc")
+def test_a_stand_in_that_is_shut_down_leaves_no_descriptor_open(tmp_path: Path) -> None:
+    """Shutting a stand-in down also closes the wake-up pipe its websockets server opened.
+
+    The first stand-in opens what the process keeps for good (its first
+    certificate, the key library), so the count starts after it.  The
+    selector of ``serve_forever`` sits in a reference cycle until the
+    collector frees it, so each count follows a collection.
+    """
+    before = 0
+    server: Any = None  # the last stand-in tells below which websockets this is
+    for n in range(4):
+        server, _machine, _ca = link_stand_in.stand_in(tmp_path / str(n), _pong)
+        serving = [t for t in threading.enumerate() if t.name == "stand-in-daemon"]
+        server.shutdown()
+        for thread in serving:
+            thread.join(10)
+            assert not thread.is_alive(), "the stand-in did not stop serving"
+        gc.collect()
+        before = before or _open_descriptors()
+    assert _open_descriptors() == before
+    if not isinstance(getattr(server, "shutdown_watcher", None), int):
+        return  # the scenario needs websockets 15's pipe; a socket pair is the library's
+    # A shutdown landing while the loop registers its socket with the selector:
+    # the registration fails on the closed socket, and the pipe is closed all the same.
+    server = serve(_never_called, "127.0.0.1", 0)
+    sys.setprofile(partial(_shut_down_at_register, server))
+    try:
+        link_stand_in._serve_until_shutdown(server)
+    finally:
+        sys.setprofile(None)
+    assert server.socket.fileno() == -1, "the shutdown did not land at the registration"
+    gc.collect()
+    assert _open_descriptors() == before
+
+
+def _never_called(ws: ServerConnection) -> None:
+    """Serve a connection of a server no client reaches."""
+    raise AssertionError("a server shut down before it served was reached")
+
+
+def _shut_down_at_register(server: Any, frame: Any, event: str, arg: Any) -> None:
+    """Profile hook: shut *server* down as its loop calls the selector's ``register``."""
+    if event == "c_call" and getattr(arg, "__name__", "") == "register" and (
+        type(getattr(arg, "__self__", None)).__name__ == "epoll"
+    ) and server.socket.fileno() != -1:
+        server.shutdown()
+
+
 def test_an_end_does_not_decrypt_a_message_longer_than_it_takes() -> None:
     """A message too long as it arrives is refused for its length, whatever it holds.
 
@@ -318,6 +374,90 @@ def test_an_end_does_not_decrypt_a_message_longer_than_it_takes() -> None:
     noise = secrets.token_bytes(len(longest) + machine_channel.SEALED_EXTRA_BYTES + 1)
     with pytest.raises(machine_channel.ChannelError, match="holds more than the 65536 bytes"):
         channel.open(noise)
+
+
+def test_an_end_decompresses_no_more_of_a_zstandard_message_than_it_takes() -> None:
+    """A text Zstandard made short is opened up to the end's limit and not a byte beyond.
+
+    The sealing end was told that the other opens Zstandard.  A text
+    of ``HANDSHAKE_MAX_BYTES`` letters, the most the opening end
+    takes, arrives whole; one letter more ends the channel, though
+    the sealed message is a few dozen bytes long.
+    """
+    hello, kem = machine_channel.new_hello("stranger", pqc.new_sign_key().public)
+    clear, theirs = machine_channel.answer(hello, pqc.new_sign_key())
+    ours, _presented = machine_channel.accept(hello, kem, clear, None)
+    channel, sender = ours.channel(client=True), theirs.channel(client=False)
+    sender.zstd = True
+    longest = "a" * machine_channel.HANDSHAKE_MAX_BYTES
+    sealed = sender.seal(longest)
+    assert len(sealed) < 200
+    assert channel.open(sealed) == longest
+
+    with pytest.raises(machine_channel.ChannelError, match="holds more than the 65536 bytes"):
+        channel.open(sender.seal(longest + "a"))
+
+
+def test_an_admitted_end_opens_a_zstandard_message_of_the_widest_window_the_other_makes() -> None:
+    """A text longer than the widest Zstandard window an end opens arrives whole.
+
+    Five megabytes that do not shrink much: the sealing end's frame
+    asks for the widest window its level makes, 2 MiB, which is the
+    widest the opening end grants.
+    """
+    hello, kem = machine_channel.new_hello("stranger", pqc.new_sign_key().public)
+    clear, theirs = machine_channel.answer(hello, pqc.new_sign_key())
+    ours, _presented = machine_channel.accept(hello, kem, clear, None)
+    channel, sender = ours.channel(client=True), theirs.channel(client=False)
+    sender.zstd = True
+    channel.limit = machine_channel.MESSAGE_MAX_BYTES
+    text = random.Random(5).randbytes(2_500_000).hex()
+    sealed = sender.seal(text)
+    assert len(text) * 2 // 5 < len(sealed) < len(text) * 3 // 5
+    assert channel.open(sealed) == text
+
+
+FIRST_TO_CLIENT = b"kiss-machine-link|v1|to-client|" + bytes(8)
+"""What the first message a daemon seals for the machine that dialled it is bound to."""
+
+
+def _wide_frame() -> bytes:
+    """Return a Zstandard frame of four megabytes in one window: twice the widest an end opens."""
+    return zstd.compress(bytes(4 << 20), options={zstd.CompressionParameter.window_log: 23})
+
+
+@pytest.mark.parametrize(
+    "plain",
+    [
+        pytest.param(b"", id="no first byte"),
+        pytest.param(b"\x03not deflate", id="no deflate stream"),
+        pytest.param(b"\x03" + zlib.compress(b"a" * 5000)[:-4], id="a deflate stream cut short"),
+        pytest.param(b"\x05not Zstandard", id="no Zstandard frame"),
+        pytest.param(b"\x05" + zstd.compress(b"a" * 5000)[:-4], id="a Zstandard frame cut short"),
+        pytest.param(b"\x05" + _wide_frame(), id="a Zstandard frame of too wide a window"),
+        pytest.param(b"\x01\xff\xfe", id="no UTF-8"),
+    ],
+)
+def test_a_message_that_does_not_hold_what_its_first_byte_says_ends_the_channel(
+    plain: bytes,
+) -> None:
+    """An end that holds the session's key and seals what ``seal`` never does is cut off.
+
+    *plain* is sealed as the daemon's first message, with the key the
+    dialling end opens with.  It opens, so the end counts it; what it
+    holds is not what its first byte says (text ``1``, deflated ``2``,
+    Zstandard ``4``), and from then on the end neither opens nor seals.
+    """
+    their_key = secrets.token_bytes(32)
+    channel = machine_channel.Channel(secrets.token_bytes(32), their_key, client=True)
+    why = "does not hold what its first byte says"
+    with pytest.raises(machine_channel.ChannelError, match=why):
+        channel.open(pqc.encrypt(their_key, plain, FIRST_TO_CLIENT))
+    second = pqc.encrypt(their_key, b"\x01next", FIRST_TO_CLIENT[:-1] + b"\x01")
+    with pytest.raises(machine_channel.ChannelError, match=why):
+        channel.open(second)
+    with pytest.raises(machine_channel.ChannelError, match=why):
+        channel.seal("an answer")
 
 
 @dataclass
@@ -357,7 +497,10 @@ class ScriptedDaemon:
         ctx.load_cert_chain(certfile, keyfile)
         ctx.num_tickets = 0  # as link_stand_in: a late ticket loses the sync client's upgrade
         self._server = serve(self._serve, "127.0.0.1", 0, ssl=ctx)
-        threading.Thread(target=self._server.serve_forever, name="scripted", daemon=True).start()
+        self._serving = threading.Thread(
+            target=self._server.serve_forever, name="scripted", daemon=True,
+        )
+        self._serving.start()
         url = f"https://127.0.0.1:{self._server.socket.getsockname()[1]}"
         self.machine = mach.Machine("box", url, key=machine_channel.encoded(self.key.public))
 
@@ -383,8 +526,8 @@ class ScriptedDaemon:
         return visit.said[1:]
 
     def close(self) -> None:
-        """Stop taking connections."""
-        self._server.shutdown()
+        """Stop taking connections: shut the server down, join it and close its wake-up pipe."""
+        _release_server(self._server, self._serving)
 
 
 @contextmanager
@@ -560,23 +703,31 @@ def stream(remote: RemoteDaemon) -> Iterator[machine_channel.SealedClientConnect
     """A sealed connection of this machine to B, which it added: what a chat's stream runs on."""
     box = mach.add_and_introduce("box", remote.url, PASSWORD).machine
     stream = mach.link_for(box).open_connection()
-    assert isinstance(stream, machine_channel.SealedClientConnection)
-    yield stream
-    stream.close()
+    try:
+        assert isinstance(stream, machine_channel.SealedClientConnection)
+        yield stream
+    finally:
+        stream.close()
 
 
-def _reply(stream: Connection, reply_type: str, decode: bool | None = None) -> Data:
+def _reply(
+    stream: Connection, reply_type: str, decode: bool | None = None,
+    deadline: float | None = None,
+) -> Data:
     """Return the next message of *stream* that is a frame of *reply_type*, as ``recv`` gives it.
 
     Frames the daemon sends unasked meanwhile are skipped.  *decode* is
     the ``decode`` of each ``recv``.  Fails the test when no such frame
-    comes within 10 seconds.
+    comes by *deadline* (a ``time.monotonic()`` time; by default 10
+    seconds from now).
     """
-    deadline = time.monotonic() + 10.0
-    while True:
-        message = stream.recv(deadline - time.monotonic(), decode)
+    if deadline is None:
+        deadline = time.monotonic() + 10.0
+    while (remaining := deadline - time.monotonic()) > 0:
+        message = stream.recv(remaining, decode)
         if json.loads(message)["type"] == reply_type:
             return message
+    pytest.fail(f"no {reply_type!r} frame in time")
 
 
 def test_a_binary_message_is_carried_out_as_its_text_would_be(
@@ -618,11 +769,57 @@ def test_an_admitted_machine_s_messages_may_be_larger_than_a_handshake_s(
     """
     text = "a" * (2 * machine_channel.HANDSHAKE_MAX_BYTES)
     stream.send(json.dumps({"type": text}))
-    parts = [json.loads(_reply(stream, "part"))]
+    deadline = time.monotonic() + 10.0  # for all the parts: an endless answer fails the test
+    parts = [json.loads(_reply(stream, "part", deadline=deadline))]
     while parts[-1].get("more"):
-        parts.append(json.loads(_reply(stream, "part")))
+        parts.append(json.loads(_reply(stream, "part", deadline=deadline)))
     answer = json.loads("".join(part["data"] for part in parts))
     assert answer["text"] == f"Unknown command: {text}"
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["a machine of this version", "an older one"])
+def test_a_daemon_seals_with_zstandard_only_for_a_machine_whose_finish_says_that_it_opens_it(
+    older: bool, remote: RemoteDaemon,
+) -> None:
+    """A daemon's long reply is Zstandard for a machine that said it opens it, else deflate.
+
+    The handshake is made by hand, as this machine, which the daemon
+    has registered; the finish of an older machine says nothing about
+    Zstandard.  The command is of an unknown type that repeats itself
+    33,000 characters on, further back than deflate looks, and the
+    daemon's answer quotes it whole: deflate leaves more than half of
+    it, Zstandard under two fifths.  The daemon's ``auth_ok`` says
+    that it opens Zstandard, whoever asks.
+    """
+    box = mach.add_and_introduce("box", remote.url, PASSWORD).machine
+    key = mach.own_key()
+    hello, kem = machine_channel.new_hello(mach.local_machine_name(), key.public)
+    block = random.Random(33).randbytes(16_500).hex()
+    text = block + block[:17_000]
+    assert len(zlib.compress(text.encode())) > len(text) // 2
+    with _dialled(remote) as client:
+        session, _presented = machine_channel.accept(
+            hello, kem, _greet(client, hello.fields()), machine_channel.decoded(box.key),
+        )
+        channel = session.channel(client=True)
+        finish = machine_channel.finish(session, key, role={"parts": True})
+        if older:
+            del finish["zstd"]
+        client.send(channel.seal(json.dumps(finish)))
+        channel.limit = machine_channel.MESSAGE_MAX_BYTES
+        admitted = json.loads(channel.open(client.recv(timeout=10.0)))
+        assert admitted == {**link_stand_in.AUTH_OK, "zstd": True}
+        client.send(channel.seal(json.dumps({"type": text})))
+        answer: dict[str, Any] = {}
+        sealed: Data = b""
+        while answer.get("type") != "error":  # frames the daemon sends unasked are skipped
+            sealed = client.recv(timeout=10.0)
+            answer = json.loads(channel.open(sealed))
+    assert answer["text"] == f"Unknown command: {text}"
+    if older:
+        assert len(sealed) > len(text) // 2
+    else:
+        assert len(sealed) < len(text) * 2 // 5
 
 
 def _character(rng: random.Random) -> str:
@@ -662,6 +859,7 @@ def test_a_text_that_deflating_does_not_shorten_is_sealed_as_it_is_and_arrives_i
     frame = json.dumps({"type": text}, ensure_ascii=False)
     body = frame.encode("utf-8")
     assert len(zlib.compress(body)) >= len(body) >= 1024
+    assert len(zstd.compress(body, 3)) >= len(body)  # what this link seals with
 
     stream.send(frame)
     assert json.loads(_reply(stream, "error"))["text"] == f"Unknown command: {text}"

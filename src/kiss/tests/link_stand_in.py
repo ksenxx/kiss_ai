@@ -21,6 +21,7 @@ daemon (:mod:`kiss.tests.remote_daemon`).
 from __future__ import annotations
 
 import json
+import os
 import ssl
 import threading
 from collections.abc import Callable
@@ -39,7 +40,8 @@ PASSWORD = "pw"
 """The remote password of every stand-in: what a test adds one with."""
 
 AUTH_OK = {"type": "auth_ok", "local": True, "echoesGeneration": True}
-"""What a current daemon answers a machine whose link it admits."""
+"""What a current daemon answers a machine whose link it admits, but for ``"zstd": true``:
+a stand-in says nothing about Zstandard, as an older daemon, and is sent deflate."""
 
 Answer = Callable[[dict[str, Any]], list[dict[str, Any]]]
 """A test's script: the frames the stand-in sends for a command of the link."""
@@ -93,6 +95,28 @@ def _serve_link(
         ws.send(_sealed(channel, reply))
 
 
+def _serve_until_shutdown(server: Server) -> None:
+    """Serve until ``server.shutdown()``, then close the wake-up pipe websockets 15 leaves open.
+
+    ``shutdown()`` closes the listening socket and then writes one byte to
+    the pipe, so the pipe is closed only once that byte is read: its last
+    use.  A shutdown that closes the socket while the loop registers it
+    makes the registration fail with ``EBADF``; the loop ends then too.
+    From websockets 17 on the wake-up channel is a socket pair the library
+    closes itself, and Windows has none: nothing is left to close there.
+    """
+    try:
+        server.serve_forever()
+    except OSError:
+        if server.socket.fileno() != -1:  # not a socket the shutdown closed
+            raise
+    watcher = getattr(server, "shutdown_watcher", None)
+    if isinstance(watcher, int):
+        os.read(watcher, 1)
+        os.close(watcher)
+        os.close(server.shutdown_notifier)
+
+
 def stand_in(
     tmp: Path, answer: Answer, auth_ok: dict[str, Any] | None = None,
     enrol_reply: EnrolReply | None = None,
@@ -131,6 +155,7 @@ def stand_in(
         answer=answer, enrol_reply=enrol_reply,
     )
     server = serve(handler, "127.0.0.1", 0, ssl=ctx)
-    threading.Thread(target=server.serve_forever, name="stand-in-daemon", daemon=True).start()
+    threading.Thread(target=_serve_until_shutdown, args=(server,), name="stand-in-daemon",
+                     daemon=True).start()
     card["url"] = f"https://127.0.0.1:{server.socket.getsockname()[1]}"
     return server, mach.Machine(name="stand-in", url=card["url"], key=card["key"]), ca_file

@@ -10,8 +10,9 @@ The server asserts the ``Authorization: Bearer`` header on every call,
 returns canned JSON, and records requests (method, path, body) for
 verification.
 
-State is isolated per test: ``isolated_kiss_home`` points ``KISS_HOME`` at a
-fresh temporary directory and the config paths resolve ``$KISS_HOME`` lazily.
+State is isolated per test: the conftest's autouse ``isolated_kiss_home``
+points ``KISS_HOME`` at a fresh temporary directory and the config paths
+resolve ``$KISS_HOME`` lazily.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ import json
 import shutil
 import stat
 import sys
-from urllib.parse import urlparse
 
 import pytest
 
@@ -108,61 +108,54 @@ class _FirecrawlRequestHandler(RecordingHandler):
 
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         body = self._read_body()
-        self.record_request(body)
+        path = self.record_request(body)["path"]
         if not self.bearer_ok(_API_KEY):
-            self._reply(401, json.dumps({"error": "Unauthorized: Invalid token"}))
+            self._json(401, {"error": "Unauthorized: Invalid token"})
             return
-        path = urlparse(self.path).path
         url = (body or {}).get("url", "")
         if path == "/v2/scrape":
             if url == "https://fail.example":
-                self._reply(500, json.dumps({"error": "An unexpected error occurred."}))
+                self._json(500, {"error": "An unexpected error occurred."})
             elif url == "https://apifalse.example":
-                self._reply(200, json.dumps({"success": False, "error": "denied by policy"}))
+                self._json(200, {"success": False, "error": "denied by policy"})
             elif url == "https://notjson.example":
                 self._reply(200, "this is not json", content_type="text/plain")
             elif url == "https://array.example":
-                self._reply(200, json.dumps([1, 2, 3]))
+                self._json(200, [1, 2, 3])
             elif url == "https://empty.example":
-                self._reply(200, json.dumps({"success": True}))
+                self._json(200, {"success": True})
             elif url == "https://htmlpage.example":
-                self._reply(200, json.dumps({"success": True, "data": _HTML_DATA}))
+                self._json(200, {"success": True, "data": _HTML_DATA})
             else:
-                self._reply(200, json.dumps({"success": True, "data": _SCRAPE_DATA}))
+                self._json(200, {"success": True, "data": _SCRAPE_DATA})
         elif path == "/v2/map":
-            self._reply(200, json.dumps({"success": True, "links": _MAP_LINKS}))
+            self._json(200, {"success": True, "links": _MAP_LINKS})
         elif path == "/v2/search":
-            self._reply(200, json.dumps({"success": True, "data": {"web": _SEARCH_WEB}}))
+            self._json(200, {"success": True, "data": {"web": _SEARCH_WEB}})
         elif path == "/v2/crawl":
-            self._reply(
-                200,
-                json.dumps({"success": True, "id": _CRAWL_ID, "url": f"/v2/crawl/{_CRAWL_ID}"}),
-            )
+            self._json(200, {"success": True, "id": _CRAWL_ID, "url": f"/v2/crawl/{_CRAWL_ID}"})
         else:
-            self._reply(404, json.dumps({"error": "Not found"}))
+            self._json(404, {"error": "Not found"})
 
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
-        self.record_request(None)
+        path = self.record_request(None)["path"]
         if not self.bearer_ok(_API_KEY):
-            self._reply(401, json.dumps({"error": "Unauthorized: Invalid token"}))
-            return
-        path = urlparse(self.path).path
-        if path == f"/v2/crawl/{_CRAWL_ID}":
-            self._reply(200, json.dumps(_CRAWL_STATUS))
+            self._json(401, {"error": "Unauthorized: Invalid token"})
+        elif path == f"/v2/crawl/{_CRAWL_ID}":
+            self._json(200, _CRAWL_STATUS)
         elif path == f"/v2/crawl/{_CRAWL_ID_PAGED}":
-            self._reply(200, json.dumps(_CRAWL_STATUS_PAGED))
+            self._json(200, _CRAWL_STATUS_PAGED)
         else:
-            self._reply(404, json.dumps({"error": "Crawl job not found."}))
+            self._json(404, {"error": "Crawl job not found."})
 
     def do_DELETE(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
-        self.record_request(None)
+        path = self.record_request(None)["path"]
         if not self.bearer_ok(_API_KEY):
-            self._reply(401, json.dumps({"error": "Unauthorized: Invalid token"}))
-            return
-        if urlparse(self.path).path == f"/v2/crawl/{_CRAWL_ID}":
-            self._reply(200, json.dumps({"status": "cancelled"}))
+            self._json(401, {"error": "Unauthorized: Invalid token"})
+        elif path == f"/v2/crawl/{_CRAWL_ID}":
+            self._json(200, {"status": "cancelled"})
         else:
-            self._reply(404, json.dumps({"error": "Crawl job not found."}))
+            self._json(404, {"error": "Crawl job not found."})
 
 
 @pytest.fixture()
@@ -180,9 +173,6 @@ def backend(fc_server):
     b._base_url = base_url
     b._api_key = _API_KEY
     return b, server
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 def test_check_auth_unauthenticated_message() -> None:

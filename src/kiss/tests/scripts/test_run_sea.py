@@ -34,16 +34,16 @@ import os
 import select
 import subprocess
 import sys
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 import yaml
 
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, source_pinned_env
+from kiss.tests.core.models.openai_sse_harness import serve_loopback
 
 ROOT = Path(__file__).resolve().parents[4]
 SCRIPT = ROOT / "scripts" / "run_sea.py"
@@ -141,7 +141,7 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
     with a summary quoting the task and the ``pwd`` output.
     """
 
-    requests: list[dict[str, Any]] = []
+    requests: list[dict[str, Any]]  # each fixture's subclass has a list of its own
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         """Keep the test output clean."""
@@ -182,18 +182,25 @@ class FakeOpenAIHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-@pytest.fixture(scope="module")
+class FakeOpenAI(NamedTuple):
+    """The fake API of one test: its ``/v1`` URL and the request bodies it received."""
+
+    url: str
+    requests: list[dict[str, Any]]
+
+
+@pytest.fixture
 def fake_openai() -> Any:
-    """Serve the fake OpenAI API on a loopback port; yield its ``/v1`` URL."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAIHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}/v1"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    """Serve the fake OpenAI API on a loopback port for one test.
+
+    :func:`serve_loopback` shuts down every open connection and joins every
+    handler thread on exit, so none outlives the test or records into
+    another test's requests.
+    """
+    requests: list[dict[str, Any]] = []
+    handler = type("Handler", (FakeOpenAIHandler,), {"requests": requests})
+    with serve_loopback(handler) as url:
+        yield FakeOpenAI(url, requests)
 
 
 @pytest.fixture
@@ -216,10 +223,9 @@ def _write_sea(folder: Path, name: str, *, model: str = "", work_dir: str = "") 
     return path
 
 
-def _env(kiss_home: Path, fake_url: str) -> dict[str, str]:
-    env = os.environ.copy()
-    env["KISS_HOME"] = str(kiss_home)
-    env[FAKE_URL_ENV] = fake_url
+def _env(kiss_home: Path, fake_openai: FakeOpenAI) -> dict[str, str]:
+    """The script's environment: this checkout's ``kiss``, a private home, the fake API."""
+    env = source_pinned_env(KISS_HOME=str(kiss_home), **{FAKE_URL_ENV: fake_openai.url})
     env.pop("KISS_SORCAR_LOCAL", None)
     return env
 
@@ -246,36 +252,45 @@ def _run_in_pty(args: list[str], env: dict[str, str], cwd: Path) -> tuple[int, s
     import pty  # POSIX only; imported here so collection succeeds where the module is skipped
 
     master, slave = pty.openpty()
-    proc = subprocess.Popen(
-        [sys.executable, str(SCRIPT), *args],
-        env=env,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=slave,
-        stderr=slave,
-    )
-    os.close(slave)
-    chunks: list[bytes] = []
-    deadline = time.monotonic() + RUN_TIMEOUT
     try:
-        while True:
-            remaining = deadline - time.monotonic()
-            assert remaining > 0, b"".join(chunks).decode(errors="replace")
-            if not select.select([master], [], [], remaining)[0]:
-                continue
-            try:
-                data = os.read(master, 65536)
-            except OSError:  # EIO: the child closed its end
-                break
-            if not data:
-                break
-            chunks.append(data)
-        return proc.wait(timeout=RUN_TIMEOUT), b"".join(chunks).decode(errors="replace")
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(SCRIPT), *args],
+                env=env,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=slave,
+                stderr=slave,
+            )
+        finally:
+            os.close(slave)  # the child has its own copy; a failed start leaves none
+        try:
+            return _read_pty(master, proc, time.monotonic() + RUN_TIMEOUT)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
         os.close(master)
+
+
+def _read_pty(master: int, proc: subprocess.Popen[bytes], deadline: float) -> tuple[int, str]:
+    """Read *master* until the child closes it, then wait for the exit, both by *deadline*."""
+    chunks: list[bytes] = []
+    while True:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, b"".join(chunks).decode(errors="replace")
+        if not select.select([master], [], [], remaining)[0]:
+            continue
+        try:
+            data = os.read(master, 65536)
+        except OSError:  # EIO: the child closed its end
+            break
+        if not data:
+            break
+        chunks.append(data)
+    code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    return code, b"".join(chunks).decode(errors="replace")
 
 
 def _result_yaml(stdout: str) -> dict[str, Any]:
@@ -284,9 +299,11 @@ def _result_yaml(stdout: str) -> dict[str, Any]:
     return loaded
 
 
-def _assert_run_seen(task: str, model: str, work_dir: Path) -> None:
-    """The last two requests were this run's ``pwd`` step and ``finish`` step."""
-    bash_step, finish_step = FakeOpenAIHandler.requests[-2:]
+def _assert_run_seen(
+    fake_openai: FakeOpenAI, task: str, model: str, work_dir: Path
+) -> None:
+    """The two requests were this run's ``pwd`` step and ``finish`` step."""
+    bash_step, finish_step = fake_openai.requests
     assert _task_in(bash_step["messages"]) == task
     assert _task_in(finish_step["messages"]) == task
     assert bash_step["model"] == finish_step["model"] == model
@@ -295,7 +312,9 @@ def _assert_run_seen(task: str, model: str, work_dir: Path) -> None:
     assert str(work_dir.resolve()) in str(tool_outputs[0]["content"]), tool_outputs
 
 
-def test_sea_by_path_runs_in_cwd_exit_0(fake_openai: str, kiss_home: Path, tmp_path: Path) -> None:
+def test_sea_by_path_runs_in_cwd_exit_0(
+    fake_openai: FakeOpenAI, kiss_home: Path, tmp_path: Path
+) -> None:
     """A SEA given by path runs in the cwd; the YAML result is printed; exit 0 on success."""
     sea = _write_sea(tmp_path / "seas", "probe")
     cwd = tmp_path / "cwd"
@@ -306,11 +325,11 @@ def test_sea_by_path_runs_in_cwd_exit_0(fake_openai: str, kiss_home: Path, tmp_p
     assert result["success"] is True
     assert "echo: say hello" in result["summary"]
     assert str(cwd.resolve()) in result["summary"]
-    _assert_run_seen("say hello", "fake-model", cwd)
+    _assert_run_seen(fake_openai, "say hello", "fake-model", cwd)
 
 
 def test_failed_finish_in_work_dir_flag_exit_1(
-    fake_openai: str, kiss_home: Path, tmp_path: Path
+    fake_openai: FakeOpenAI, kiss_home: Path, tmp_path: Path
 ) -> None:
     """``success: false`` gives exit 1 (result still printed); ``--work-dir`` is the work dir."""
     sea = _write_sea(tmp_path / "seas", "probe")
@@ -323,11 +342,11 @@ def test_failed_finish_in_work_dir_flag_exit_1(
     )
     assert proc.returncode == 1, proc.stderr
     assert _result_yaml(proc.stdout)["success"] is False
-    _assert_run_seen(f"{FAIL_MARKER} now", "fake-model", flagged)
+    _assert_run_seen(fake_openai, f"{FAIL_MARKER} now", "fake-model", flagged)
 
 
 def test_sea_settings_pin_model_and_work_dir(
-    fake_openai: str, kiss_home: Path, tmp_path: Path
+    fake_openai: FakeOpenAI, kiss_home: Path, tmp_path: Path
 ) -> None:
     """The SEA's ``model`` / ``work_dir`` settings win over ``-m`` / ``--work-dir``."""
     pinned = tmp_path / "pinned"
@@ -342,11 +361,11 @@ def test_sea_settings_pin_model_and_work_dir(
     )
     assert proc.returncode == 0, proc.stderr
     assert _result_yaml(proc.stdout)["success"] is True
-    _assert_run_seen("pinned run", "sea-model", pinned)
+    _assert_run_seen(fake_openai, "pinned run", "sea-model", pinned)
 
 
 def test_a_relative_work_dir_setting_is_relative_to_the_work_dir_flag(
-    fake_openai: str, kiss_home: Path, tmp_path: Path
+    fake_openai: FakeOpenAI, kiss_home: Path, tmp_path: Path
 ) -> None:
     """A SEA's relative ``work_dir`` names a directory of the caller's, not of the process cwd."""
     flagged = tmp_path / "flagged"
@@ -359,11 +378,11 @@ def test_a_relative_work_dir_setting_is_relative_to_the_work_dir_flag(
         tmp_path,
     )
     assert proc.returncode == 0, proc.stderr
-    _assert_run_seen("relative run", "fake-model", flagged / "sub")
+    _assert_run_seen(fake_openai, "relative run", "fake-model", flagged / "sub")
 
 
 def test_finish_with_wrong_arguments_is_corrected_exit_0(
-    fake_openai: str, kiss_home: Path, tmp_path: Path
+    fake_openai: FakeOpenAI, kiss_home: Path, tmp_path: Path
 ) -> None:
     """A ``finish`` call with a wrong argument is a tool error the model corrects, no result."""
     sea = _write_sea(tmp_path / "seas", "probe")
@@ -377,7 +396,7 @@ def test_finish_with_wrong_arguments_is_corrected_exit_0(
     assert "Traceback" not in proc.stderr, proc.stderr
     # Three steps: ``pwd``, the bad ``finish``, then the corrected one,
     # issued on reading the bad call's error as a tool result.
-    bad_step, good_step = FakeOpenAIHandler.requests[-2:]
+    _, bad_step, good_step = fake_openai.requests
     assert _task_in(good_step["messages"]) == f"{BAD_FINISH_MARKER} please"
     tool_outputs = [m for m in good_step["messages"] if m.get("role") == "tool"]
     assert len(tool_outputs) == 2, good_step["messages"]
@@ -385,7 +404,7 @@ def test_finish_with_wrong_arguments_is_corrected_exit_0(
     assert len([m for m in bad_step["messages"] if m.get("role") == "tool"]) == 1
 
 
-def test_sea_by_name_from_seas_md(fake_openai: str, kiss_home: Path, tmp_path: Path) -> None:
+def test_sea_by_name_from_seas_md(fake_openai: FakeOpenAI, kiss_home: Path, tmp_path: Path) -> None:
     """A name is resolved through ``$KISS_HOME/SEAS.md`` like the daemon's ``/name``."""
     folder = tmp_path / "my-seas"
     _write_sea(folder, "named")
@@ -393,27 +412,26 @@ def test_sea_by_name_from_seas_md(fake_openai: str, kiss_home: Path, tmp_path: P
     proc = _run(["named", "by name", "-m", "fake-model"], _env(kiss_home, fake_openai), tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert _result_yaml(proc.stdout)["success"] is True
-    _assert_run_seen("by name", "fake-model", tmp_path)
+    _assert_run_seen(fake_openai, "by name", "fake-model", tmp_path)
 
 
 def test_unknown_name_lists_registered_seas(
-    fake_openai: str, kiss_home: Path, tmp_path: Path
+    fake_openai: FakeOpenAI, kiss_home: Path, tmp_path: Path
 ) -> None:
     """An unknown name exits with a message naming every registered SEA; no model call."""
     folder = tmp_path / "my-seas"
     _write_sea(folder, "named")
     (kiss_home / "SEAS.md").write_text(f"{folder}\n", encoding="utf-8")
-    before = len(FakeOpenAIHandler.requests)
     proc = _run(["no_such_sea", "task"], _env(kiss_home, fake_openai), tmp_path)
     assert proc.returncode == 1
     assert "unknown SEA 'no_such_sea'; known names: " in proc.stderr
     names = proc.stderr.strip().split("known names: ", 1)[1].split(", ")
     assert "named" in names and "sh" in names, names
-    assert len(FakeOpenAIHandler.requests) == before
+    assert fake_openai.requests == []
 
 
 def test_tty_stdout_is_verbose_and_does_not_reprint_result(
-    fake_openai: str, kiss_home: Path, tmp_path: Path
+    fake_openai: FakeOpenAI, kiss_home: Path, tmp_path: Path
 ) -> None:
     """On a terminal the run is verbose and the result is not printed again at the end."""
     sea = _write_sea(tmp_path / "seas", "probe")
@@ -421,6 +439,6 @@ def test_tty_stdout_is_verbose_and_does_not_reprint_result(
         [str(sea), "on a tty", "-m", "fake-model"], _env(kiss_home, fake_openai), tmp_path
     )
     assert code == 0, output
-    _assert_run_seen("on a tty", "fake-model", tmp_path)
+    _assert_run_seen(fake_openai, "on a tty", "fake-model", tmp_path)
     assert "echo: on a tty" in output, output
     assert "summary: <p>echo: on a tty</p>" not in output, output

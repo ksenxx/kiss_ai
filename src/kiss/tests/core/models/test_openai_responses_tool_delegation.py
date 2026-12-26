@@ -44,16 +44,17 @@ import json
 import logging
 import threading
 from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 import pytest
 
 from kiss.core.models.model import Attachment
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+from kiss.tests.core.models.openai_sse_harness import responses_event, serve_loopback
 
 
-def _chat_response_json(text: str = "chat-ok") -> bytes:
+def _chat_response_json() -> bytes:
     """Return a minimal /v1/chat/completions non-streaming JSON body."""
     return json.dumps(
         {
@@ -64,7 +65,7 @@ def _chat_response_json(text: str = "chat-ok") -> bytes:
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": text},
+                    "message": {"role": "assistant", "content": "chat-ok"},
                     "finish_reason": "stop",
                 }
             ],
@@ -106,11 +107,7 @@ def _responses_text_json(text: str = "resp-ok") -> bytes:
     ).encode()
 
 
-def _responses_tool_call_json(
-    name: str = "echo",
-    arguments: str = '{"text": "hello"}',
-    call_id: str = "call_abc",
-) -> bytes:
+def _responses_tool_call_json() -> bytes:
     """Return a /v1/responses JSON body: reasoning item + function_call."""
     return json.dumps(
         {
@@ -126,9 +123,9 @@ def _responses_tool_call_json(
                 {
                     "type": "function_call",
                     "id": "fc_1",
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": arguments,
+                    "call_id": "call_abc",
+                    "name": "echo",
+                    "arguments": '{"text": "hello"}',
                 },
             ],
             "usage": {
@@ -142,29 +139,21 @@ def _responses_tool_call_json(
     ).encode()
 
 
-def _sse(event: str, data: dict[str, Any]) -> bytes:
-    """Format one SSE frame."""
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
-
-
-def _responses_tool_call_sse(
-    name: str = "echo",
-    args_text: str = '{"text": "hello"}',
-    call_id: str = "call_stream",
-) -> bytes:
+def _responses_tool_call_sse() -> bytes:
     """Build a streaming /v1/responses SSE body carrying a function_call."""
+    args_text = '{"text": "hello"}'
     item = {
         "type": "function_call",
         "id": "fc_s1",
-        "call_id": call_id,
-        "name": name,
+        "call_id": "call_stream",
+        "name": "echo",
         "arguments": "",
     }
     done_item = dict(item)
     done_item["arguments"] = args_text
     return b"".join(
         [
-            _sse(
+            responses_event(
                 "response.output_item.added",
                 {
                     "type": "response.output_item.added",
@@ -173,7 +162,7 @@ def _responses_tool_call_sse(
                     "item": item,
                 },
             ),
-            _sse(
+            responses_event(
                 "response.function_call_arguments.delta",
                 {
                     "type": "response.function_call_arguments.delta",
@@ -183,7 +172,7 @@ def _responses_tool_call_sse(
                     "delta": args_text,
                 },
             ),
-            _sse(
+            responses_event(
                 "response.completed",
                 {
                     "type": "response.completed",
@@ -211,6 +200,9 @@ def _responses_tool_call_sse(
     )
 
 
+_STATE_LOCK = threading.Lock()
+
+
 class _DelegationHandler(BaseHTTPRequestHandler):
     """Captures POST bodies; serves /chat/completions and /responses."""
 
@@ -224,15 +216,21 @@ class _DelegationHandler(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except json.JSONDecodeError:
             body = {}
-        self.__class__.captured_requests.append({"path": self.path, "body": body})
-
         streaming = bool(body.get("stream"))
+        with _STATE_LOCK:
+            self.__class__.captured_requests.append({"path": self.path, "body": body})
+            queued = (
+                self.__class__.responses_queue.pop(0)
+                if self.__class__.responses_queue
+                and not self.path.endswith("/chat/completions")
+                else None
+            )
         if self.path.endswith("/chat/completions"):
             payload = _chat_response_json()
             content_type = "application/json"
         else:
-            if self.__class__.responses_queue:
-                payload = self.__class__.responses_queue.pop(0)
+            if queued is not None:
+                payload = queued
             elif streaming:
                 payload = _responses_tool_call_sse()
             else:
@@ -256,13 +254,8 @@ def capture_server() -> Generator[str]:
     """Spawn an in-process HTTP server that captures requests."""
     _DelegationHandler.captured_requests = []
     _DelegationHandler.responses_queue = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _DelegationHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
+    with serve_loopback(_DelegationHandler) as base_url:
+        yield base_url
 
 
 def _last_request() -> dict[str, Any]:
@@ -530,32 +523,32 @@ class TestEndpointSelection:
         assert req["body"]["reasoning_effort"] == "xhigh"
         assert req["body"]["tools"], "tools must still be attached"
 
-    def test_flag_false_forces_chat_completions(
+    def test_openai_host_auto_delegates_unless_flag_false(
         self, capture_server: str
     ) -> None:
-        """use_responses_api=False disables delegation even with effort set.
-
-        The unknown capture-server endpoint keeps the effort on the chat
-        transport (adaptive optimistic send).
-        """
-        m = _make_model(
-            capture_server, model_config={"use_responses_api": False}
-        )
-        m.initialize("hi")
-        m.generate_and_process_with_tools({"echo": echo})
-        req = _last_request()
-        assert req["path"].endswith("/chat/completions")
-        assert req["body"]["reasoning_effort"] == "xhigh"
-        assert "use_responses_api" not in req["body"]
-
-    def test_openai_host_auto_delegates(self) -> None:
-        """api.openai.com is auto-detected without any flag."""
-        m = OpenAICompatibleModel(
-            "gpt-5.5-xhigh",
-            base_url="https://api.openai.com/v1",
-            api_key="test-key",
-        )
-        assert m._should_delegate_to_responses() is True
+        """An api.openai.com base_url delegates tools + effort to /v1/responses
+        without any flag; ``use_responses_api=False`` keeps the same request on
+        chat.completions, where OpenAI rejects tools + effort, so the effort is
+        stripped.  The capture server's URL carries an ``api.openai.com`` path
+        segment so the real endpoint detection sees OpenAI's endpoint."""
+        openai_url = f"{capture_server}/api.openai.com"
+        for model_config, path, effort in (
+            (None, "/responses", {"effort": "xhigh", "summary": "auto"}),
+            ({"use_responses_api": False}, "/chat/completions", None),
+        ):
+            m = OpenAICompatibleModel(
+                "gpt-5.5-xhigh",
+                base_url=openai_url,
+                api_key="test-key",
+                model_config=model_config,
+            )
+            m.initialize("hi")
+            m.generate_and_process_with_tools({"echo": echo})
+            req = _last_request()
+            assert req["path"].endswith(path)
+            assert req["body"].get("reasoning", req["body"].get("reasoning_effort")) == effort
+            assert req["body"]["tools"], "tools must still be attached"
+            assert "use_responses_api" not in req["body"]
 
     def test_generate_without_tools_stays_on_chat_completions(
         self, capture_server: str
@@ -610,7 +603,6 @@ class TestUsageExtraction:
         """input/output/cached/reasoning token fields map correctly."""
         m = _make_model(capture_server)
         m.initialize("hi")
-        _DelegationHandler.responses_queue = [_responses_text_json()]
         _, _, response = m.generate_and_process_with_tools({"echo": echo})
         counts = m.extract_input_output_token_counts_from_response(response)
         assert counts == (6, 6, 4, 0, 0)
@@ -619,7 +611,6 @@ class TestUsageExtraction:
         """Chat-shaped usage keeps working after a delegated turn."""
         m = _make_model(capture_server)
         m.initialize("hi")
-        _DelegationHandler.responses_queue = [_responses_text_json()]
         m.generate_and_process_with_tools({"echo": echo})
         _, response = m.generate()
         counts = m.extract_input_output_token_counts_from_response(response)
@@ -660,7 +651,6 @@ class TestHandoffConversationDelegated:
                 ],
             },
         ]
-        _DelegationHandler.responses_queue = [_responses_text_json()]
         m.generate_and_process_with_tools({"echo": echo})
         body = _last_request()["body"]
         fc = next(it for it in body["input"] if it.get("type") == "function_call")
@@ -683,7 +673,6 @@ class TestHandoffConversationDelegated:
         m = _make_model(capture_server)
         att = Attachment(data=b"\x89PNG\r\n\x1a\n", mime_type="image/png")
         m.initialize("look", attachments=[att])
-        _DelegationHandler.responses_queue = [_responses_text_json()]
         m.generate_and_process_with_tools({"echo": echo})
         body = _last_request()["body"]
         user = next(
@@ -709,7 +698,6 @@ class TestHandoffConversationDelegated:
             {"type": "file", "file": {"file_id": "file-abc"}},
             {"type": "file", "file": {}},
         ]
-        _DelegationHandler.responses_queue = [_responses_text_json()]
         m.generate_and_process_with_tools({"echo": echo})
         user = next(it for it in _last_request()["body"]["input"] if it.get("role") == "user")
         assert user["content"] == [

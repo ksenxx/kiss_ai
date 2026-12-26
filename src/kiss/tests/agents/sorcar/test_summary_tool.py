@@ -15,21 +15,16 @@ covered by the jsdom suite in
 the chat page the call is a harmless no-op).
 
 There is deliberately NO mechanical enforcement of the every-5-steps
-cadence: ``ChatSorcarAgent`` installs no ``tool_call_guard`` and no
-``pre_step_hook`` for summaries (the hardwired gate that once rejected
-every other tool call on steps divisible by 5 has been removed).
+cadence (the hardwired gate that once rejected every other tool call on
+steps divisible by 5 has been removed).
 
 This module verifies the Python side end-to-end:
 
 * the ``summary`` tool function is a no-op returning an empty string;
-* ``SorcarAgent`` (and therefore ``ChatSorcarAgent``) registers the tool;
-* ``ChatSorcarAgent`` leaves ``tool_call_guard`` / ``pre_step_hook``
-  as the plain inherited attributes — no summary gate, no reminder
-  hook, no rejection of other tools;
-* the generic ``KISSAgent._execute_tool`` blocked-dispatch path (still
-  used by ``SorcarAgent._block_finish_when_user_message_pending``)
-  keeps working: a guard-blocked tool is not executed and its printed
-  ``tool_result`` event carries ``is_error=True``.
+* ``SorcarAgent`` and ``ChatSorcarAgent`` register the tool;
+* a real ``ChatSorcarAgent`` run that calls an ordinary tool at the
+  former gate step gets that tool's output, with no rejection and no
+  reminder.
 
 The Settings sheet's "Show/hide summaries" check box (config key
 ``summaries``, on by default) turns the summaries off: real
@@ -40,8 +35,6 @@ setting or the run's project says so.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +47,18 @@ from kiss.agents.sorcar.sorcar_agent import SorcarAgent, summary
 from kiss.core import config as config_module
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.user_config import apply_config_to_env, load_config
-from kiss.tests.agents.seas.sea_contract import system_message, tool_names
-from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve
+from kiss.tests.agents.seas.sea_contract import (
+    system_message,
+    tool_names,
+    tool_result_text,
+    tool_results,
+)
+from kiss.tests.agents.sorcar.local_model_server import (
+    MODEL,
+    finish_body,
+    serve,
+    tool_call_body,
+)
 
 
 def test_summary_tool_is_noop() -> None:
@@ -63,9 +66,10 @@ def test_summary_tool_is_noop() -> None:
     assert summary("Did six things, then six more.") == ""
 
 
-def test_sorcar_agent_registers_summary_tool() -> None:
-    """The base SorcarAgent toolset must include the ``summary`` tool."""
-    agent = SorcarAgent("summary-tool-registration-base")
+@pytest.mark.parametrize("agent_class", [SorcarAgent, ChatSorcarAgent])
+def test_agent_registers_summary_tool(agent_class: type[SorcarAgent]) -> None:
+    """SorcarAgent and its subclass ChatSorcarAgent offer the no-op ``summary`` tool."""
+    agent = agent_class("summary-tool-registration")
     agent._use_web_tools = False
     tools = agent._get_tools()
     names = [getattr(t, "__name__", "") for t in tools]
@@ -74,71 +78,35 @@ def test_sorcar_agent_registers_summary_tool() -> None:
     assert tool("one. two. three. four. five.") == ""
 
 
-def test_chat_agent_registers_summary_tool() -> None:
-    """ChatSorcarAgent inherits the ``summary`` tool from SorcarAgent."""
-    agent = ChatSorcarAgent("summary-tool-registration")
-    agent._use_web_tools = False
-    tools = agent._get_tools()
-    names = [getattr(t, "__name__", "") for t in tools]
-    assert "summary" in names
-    tool = tools[names.index("summary")]
-    assert tool("one. two. three. four. five.") == ""
+def test_ordinary_tools_run_at_the_former_summary_gate_step(tmp_path: Path) -> None:
+    """A chat run calling ``Bash`` at steps 1-6, step 5 among them, never calls ``summary``.
 
-
-def test_no_hardwired_summary_enforcement() -> None:
-    """ChatSorcarAgent carries no summary gate or reminder hook.
-
-    The enforcement machinery (``_summary_tool_guard``,
-    ``_summary_reminder_hook``, ``_SUMMARY_GATE_REJECTION`` and the
-    ``tool_call_guard`` / ``pre_step_hook`` property overrides) was
-    removed: a fresh agent exposes the plain inherited attributes with
-    their ``None`` defaults, plain assignment round-trips (the class no
-    longer intercepts it with a delegating setter), and the module
-    exports none of the old enforcement symbols.
+    Every call runs and returns its own output, and nothing the model
+    receives afterwards asks for a summary: no rejection, no reminder.
     """
-    import kiss.agents.sorcar.chat_sorcar_agent as mod
-
-    for symbol in (
-        "_SUMMARY_GATE_REJECTION",
-        "_summary_tool_guard",
-        "_summary_reminder_hook",
-    ):
-        assert not hasattr(mod, symbol)
-        assert not hasattr(ChatSorcarAgent, symbol)
-    for attr in ("tool_call_guard", "pre_step_hook"):
-        assert not isinstance(getattr(ChatSorcarAgent, attr, None), property)
-
-    agent = ChatSorcarAgent("no-summary-enforcement")
-    # A never-run agent has no instance attributes yet (RelentlessAgent
-    # assigns them in _reset() at run() time); with the property
-    # overrides gone, reads no longer return bound gate methods.
-    assert getattr(agent, "tool_call_guard", None) is None
-    assert getattr(agent, "pre_step_hook", None) is None
-    tmpdir = tempfile.mkdtemp(prefix="kiss_no_enforcement_")
-    try:
-        agent._reset(None, None, None, None, tmpdir, None)
-        assert agent.tool_call_guard is None
-        assert agent.pre_step_hook is None
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-    def guard(name: str, args: dict[str, Any]) -> str | None:
-        """Sample guard used to prove plain assignment round-trips.
-
-        Args:
-            name: The tool name (unused).
-            args: The tool arguments (unused).
-
-        Returns:
-            Always ``None`` (allow).
-        """
-        del name, args
-        return None
-
-    agent.tool_call_guard = guard
-    assert agent.tool_call_guard is guard
-    agent.tool_call_guard = None
-    assert agent.tool_call_guard is None
+    steps = 6
+    bodies = [
+        tool_call_body("Bash", {"command": f"echo step-{n}", "description": "echo"}, 500)
+        for n in range(1, steps + 1)
+    ]
+    with serve([*bodies, finish_body("<p>ok</p>", prompt_tokens=500)]) as (url, requests):
+        result = ChatSorcarAgent("no-summary-enforcement").run(
+            prompt_template="Echo six times.",
+            model_name=MODEL,
+            work_dir=str(tmp_path),
+            max_steps=steps + 2,
+            max_budget=1.0,
+            model_config={"base_url": url, "api_key": "local"},
+            use_memory=False,
+            verbose=False,
+            web_tools=False,
+        )
+    assert yaml.safe_load(result)["success"] is True
+    final = requests[steps]
+    results = [tool_result_text(r) for r in tool_results(final)]
+    assert [r.strip() for r in results] == [f"step-{n}" for n in range(1, steps + 1)]
+    later = [m for m in final["messages"] if m["role"] != "system"][1:]
+    assert not any("summary" in str(m.get("content", "")).lower() for m in later)
 
 
 # --- "Show/hide summaries": the ``summaries`` switch -------------------------
@@ -166,11 +134,23 @@ def _first_request(tmp_path: Path, tool_profile: str = "") -> dict[str, Any]:
 
 
 def test_summaries_on_offers_the_tool_and_states_its_rule(tmp_path: Path) -> None:
-    """The default: the model is offered ``summary`` and told when to call it."""
+    """The default: the model is offered ``summary`` and told when to call it.
+
+    The tool takes an optional whole number of the rounds the task still
+    plans, which the rules ask for and ``/eta`` reads.
+    """
     assert DEFAULT_CONFIG.summaries is True
     request = _first_request(tmp_path)
     assert "summary" in tool_names(request)
-    assert _RULES_HEADING in system_message(request)
+    system = system_message(request)
+    assert _RULES_HEADING in system
+    assert "Rounds left: N." in system and "rounds_left" in system
+    tool = next(t for t in request["tools"] if t["function"]["name"] == "summary")
+    parameters = tool["function"]["parameters"]
+    assert parameters["properties"]["rounds_left"]["type"] == "integer"
+    assert "review cycles" in parameters["properties"]["rounds_left"]["description"]
+    assert parameters["required"] == ["description"]
+    assert summary("Ran the first review.", rounds_left=2) == ""
 
 
 def test_summaries_off_sends_the_model_nothing_about_summaries(
@@ -186,6 +166,7 @@ def test_summaries_off_sends_the_model_nothing_about_summaries(
     assert "summary" not in tool_names(request)
     system = system_message(request)
     assert "Periodic Activity Summaries" not in system
+    assert "Rounds left: N." in system
     assert "summary(" not in system and "summary tool" not in system
     before, after = system.split("## Voice Interaction", 1)
     assert before.rstrip().endswith("resume the task in a new context.")
@@ -202,6 +183,7 @@ def test_a_restricted_profile_promises_no_summary_tool_when_off(
     monkeypatch.setattr(DEFAULT_CONFIG, "summaries", False)
     off = _first_request(tmp_path, profile)
     assert tool_names(off) == tool_names(on) - {"summary"}
+    assert "Rounds left: N." in system_message(off)  # Lightweight prompt, no summary tool.
     note = system_message(off).split(f"# Restricted tool profile: {profile}", 1)[1]
     names = note.split("plus finish: ", 1)[1].split(".", 1)[0]
     listed = {part.strip() for part in names.split(",")}

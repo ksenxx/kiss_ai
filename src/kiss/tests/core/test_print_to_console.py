@@ -9,7 +9,6 @@ with real objects.
 """
 
 import functools
-import io
 import re
 import unittest
 from types import SimpleNamespace
@@ -17,42 +16,24 @@ from typing import Any
 
 from kiss.agents.sorcar.docker_manager import _timeout_message, _with_exit_code
 from kiss.agents.sorcar.useful_tools import UsefulTools, sleep_alternative
-from kiss.core.print_to_console import ConsolePrinter
 from kiss.core.tool_interrupt import USER_INTERRUPTED_MESSAGE
 from kiss.core.utils import finish
-
-
-def _make() -> tuple[ConsolePrinter, io.StringIO]:
-    buf = io.StringIO()
-    return ConsolePrinter(file=buf), buf
+from kiss.tests.core.test_simplify_core_regr import _make_printer
 
 
 class TestPrintUnknownType(unittest.TestCase):
     def test_unknown_type_prints_nothing(self):
-        p, buf = _make()
-        p.print(SimpleNamespace(unknown_attr="value"), type="no_such_type")
-        assert buf.getvalue() == ""
-
-
-class TestThinkingCallbackFlow(unittest.TestCase):
-    """thinking_callback(True) -> token_callback -> thinking_callback(False) flow."""
-
-    def test_full_thinking_flow(self):
-        p, buf = _make()
-        p.thinking_callback(True)
-        p.token_callback("I think")
-        p.thinking_callback(False)
-
-        out = buf.getvalue()
-        assert "Thinking" in out
-        assert "I think" in out
+        for content in (SimpleNamespace(unknown_attr="value"), "x"):
+            p, buf = _make_printer()
+            p.print(content, type="no_such_type")
+            assert buf.getvalue() == ""
 
 
 class TestBashStreamDedup(unittest.TestCase):
     """Test that tool_result doesn't repeat bash_stream output."""
 
     def test_tool_result_error_skips_content_after_bash_stream(self):
-        p, buf = _make()
+        p, buf = _make_printer()
         p.print("line1\n", type="bash_stream")
         buf_before = buf.getvalue()
         assert "line1" in buf_before
@@ -78,7 +59,7 @@ class TestBashStreamInResultPanel(unittest.TestCase):
     """
 
     def test_bash_output_appears_between_result_rules(self) -> None:
-        p, buf = _make()
+        p, buf = _make_printer()
         marker = "STREAMED_BASH_BODY_MARKER_xyz"
         p.print(
             "Bash",
@@ -102,7 +83,7 @@ class TestBashStreamInResultPanel(unittest.TestCase):
     def test_multiple_bash_stream_chunks_all_between_rules(self) -> None:
         """Every chunk streamed during a single Bash call must end up
         inside the same Result panel, not split across the boundary."""
-        p, buf = _make()
+        p, buf = _make_printer()
         p.print(
             "Bash",
             type="tool_call",
@@ -127,7 +108,7 @@ class TestBashStreamInResultPanel(unittest.TestCase):
         """Regression guard: tools that never emit ``bash_stream``
         (e.g. ``Read``) must still print their tool_result content
         inside the Result rules."""
-        p, buf = _make()
+        p, buf = _make_printer()
         p.print("Read", type="tool_call", tool_input={"file_path": "/tmp/x"})
         p.print("file contents here\n", type="tool_result", tool_name="Read")
         out = buf.getvalue()
@@ -145,7 +126,7 @@ class TestStreamedBashStatus(unittest.TestCase):
     """
 
     def setUp(self) -> None:
-        self.printer, self.buf = _make()
+        self.printer, self.buf = _make_printer()
         self.tools = UsefulTools(
             stream_callback=functools.partial(self.printer.print, type="bash_stream"),
         )
@@ -199,7 +180,7 @@ class TestStreamedBashStatus(unittest.TestCase):
 
 def _result_panel(raw: str) -> tuple[bool, set[str]]:
     """Print *raw* as a ``result`` event; return (says FAILED, SGR codes of the border lines)."""
-    p, _ = _make()
+    p, _ = _make_printer()
     p._console.record = True
     p.print(raw, type="result")
     out = p._console.export_text(styles=True)

@@ -29,11 +29,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -42,8 +39,10 @@ from pathlib import Path
 import pytest
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files
 from kiss.tests.conftest import IS_WINDOWS, is_root, made_unreadable, posix_only
 from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 
 # A process of the version before 2026.10.2: its database is ``sorcar.db`` (argv[1]).
 # It replays its journal and stops where a snapshot is claimed and read but not yet
@@ -73,19 +72,17 @@ th._replay_failed_events()
 
 
 @pytest.fixture
-def kiss_dir(monkeypatch: pytest.MonkeyPatch):
-    tmp = tempfile.mkdtemp()
-    home = Path(tmp) / ".kiss"
-    home.mkdir()
-    monkeypatch.setenv("KISS_HOME", str(home))
-    saved = (th._DB_PATH, th._KISS_DIR)
-    th._KISS_DIR = home
+def kiss_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """A scratch ``$KISS_HOME``; the database and the process-owner marker are released after.
+
+    Each test points ``th._DB_PATH`` at the database its migration case needs.
+    """
+    saved = redirect_persistence(tmp_path)
+    monkeypatch.setenv("KISS_HOME", str(th._KISS_DIR))
     try:
-        yield home
+        yield th._KISS_DIR
     finally:
-        close_db()
-        (th._DB_PATH, th._KISS_DIR) = saved
-        shutil.rmtree(tmp, ignore_errors=True)
+        restore_persistence(saved)
 
 
 def _open_conns_for(path: Path) -> int:
@@ -118,9 +115,10 @@ def test_adoption_write_failure_neither_leaks_nor_withholds_the_connection(
         )
         + "\n"
     )
-    blocker = sqlite3.connect(str(db_path))
-    blocker.execute(
-        "CREATE TRIGGER audit_block BEFORE INSERT ON replayed_journals "
+    blocker = db_files.connect(str(db_path))
+    blocker.execute(  # a trigger lives in the file of its table
+        f"CREATE TRIGGER {db_files.events_schema(blocker)}.audit_block "
+        "BEFORE INSERT ON replayed_journals "
         "BEGIN SELECT RAISE(ABORT, 'adoption refused'); END"
     )
     blocker.commit()
@@ -137,7 +135,7 @@ def test_adoption_write_failure_neither_leaks_nor_withholds_the_connection(
 
     # Once the write succeeds again, the next NEW connection adopts it.
     close_db()
-    blocker = sqlite3.connect(str(db_path))
+    blocker = db_files.connect(str(db_path))
     blocker.execute("DROP TRIGGER audit_block")
     blocker.commit()
     blocker.close()

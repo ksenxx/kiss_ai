@@ -32,6 +32,7 @@ the product's joins, the standard library's and those of other packages
 all get it.  Both can go once no supported interpreter has the defect.
 """
 
+import _thread
 import functools
 import sys
 import threading
@@ -47,17 +48,19 @@ _LONGEST_PAUSE_SECONDS = 0.02
 
 
 @functools.cache
-def _ended_thread() -> threading.Thread:
-    """Return a thread that has ended.
+def _ended_thread() -> _thread._ThreadHandle:
+    """Return the handle of a native thread that has ended.
 
     A timed join of it only converts the timeout, which raises what the
     interpreter raises for a timeout it cannot use (NaN, a value too
-    large, not a number).
+    large, not a number).  The thread is started with ``_thread``, not
+    ``threading``: it runs no trace or profile hook, so a hook that
+    imports kiss cannot wait for the import lock this thread's starter
+    may hold.
     """
-    thread = threading.Thread(target=int, daemon=True)
-    thread.start()
-    _native_join(thread)
-    return thread
+    handle = _thread.start_joinable_thread(int)
+    handle.join()
+    return handle
 
 
 def bounded_join(self: threading.Thread, timeout: float | None = None) -> None:
@@ -83,7 +86,9 @@ def bounded_join(self: threading.Thread, timeout: float | None = None) -> None:
         _native_join(self)
         return
     _native_join(self, 0)
-    _native_join(_ended_thread(), timeout)
+    # ``Thread.join`` clamps the timeout the same way before its handle sees it.
+    timeout = max(timeout, 0)
+    _ended_thread().join(timeout)
     deadline = time.monotonic() + timeout
     pause = _FIRST_PAUSE_SECONDS
     while self.is_alive():

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import os
 import re
-import signal
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -24,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from kiss.agents.sorcar.sea_docs import TABLES
+from kiss.core.processes import kill_env_marked
 from kiss.tests.agents.third_party_agents.muse_test_utils import muse_daemons_of
 from kiss.tests.conftest import posix_only
 
@@ -32,12 +32,29 @@ pytestmark = posix_only("the Muse daemon only runs on Unix")
 
 @pytest.fixture
 def fresh_home(tmp_path: Path) -> Iterator[Path]:
-    """Yield an empty ``KISS_HOME`` and kill any daemon the lint left under it."""
+    """Yield an empty ``KISS_HOME`` and kill any process the lint left under it.
+
+    Only where pidfds work: :func:`kill_env_marked` then signals each process
+    through a pidfd opened before its environment is read, never a reused pid.
+    Elsewhere it would signal a bare pid, so nothing is signalled and a daemon
+    left behind fails the test instead.
+    """
     home = tmp_path / "home"
     home.mkdir()
     yield home
-    for pid in muse_daemons_of(home):
-        os.kill(pid, signal.SIGKILL)
+    if _pidfds_work():
+        kill_env_marked(f"KISS_HOME={home}")
+    else:  # pragma: no cover — macOS, or a kernel or sandbox without pidfd_open
+        assert muse_daemons_of(home) == set(), "the lint left a Muse daemon running"
+
+
+def _pidfds_work() -> bool:
+    """Whether this process can pin a process by a pidfd (Linux 5.3+, not refused by a sandbox)."""
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except (AttributeError, OSError):  # pragma: no cover — no pidfd_open here
+        return False
+    return True
 
 
 def run_sea_cli(home: Path, *argv: str) -> subprocess.CompletedProcess[str]:

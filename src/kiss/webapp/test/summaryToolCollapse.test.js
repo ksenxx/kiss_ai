@@ -15,6 +15,7 @@ const {
   sendToolPanels,
   summaryPanels,
 } = require('./simplify2_harness');
+const {topLevel} = require('./prompt_step_helpers');
 
 const DESC =
   'The agent explored the repository layout and read the main entry ' +
@@ -22,10 +23,6 @@ const DESC =
   'It then ran the existing test suite to establish a green baseline. ' +
   'Next it drafted the new feature behind a flag. It wired the flag ' +
   'into the CLI. Finally it re-ran the impacted tests and they passed.';
-
-function topLevel(win) {
-  return Array.from(output(win).children).filter(el => el.id !== 'welcome');
-}
 
 function testSummaryPanelCreatedAndCollapsed() {
   const {win} = makePage();
@@ -362,8 +359,12 @@ function testToolResultLandsInsideCollapsedSummaryPanel() {
     content: 'Summary recorded.',
   });
   const p = summaryPanels(win)[0];
-  assert.ok(
-    p.querySelector('.bash-panel'),
+  // The adopted tool panels carry their own results; the summary's own
+  // is the one result directly on it.
+  const own = Array.from(p.querySelectorAll(':scope > .bash-panel'));
+  assert.deepStrictEqual(
+    own.map(el => el.textContent.trim()),
+    ['Summary recorded.'],
     'the summary tool_result output must land inside the summary panel',
   );
   assert.ok(

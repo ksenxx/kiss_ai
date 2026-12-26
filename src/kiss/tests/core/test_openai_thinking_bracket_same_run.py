@@ -33,18 +33,12 @@ import io
 from kiss.core.print_to_console import ConsolePrinter
 from kiss.tests.core.models.openai_sse_harness import (
     ScriptedOpenAIServer,
+    run_bounded,
 )
 from kiss.tests.core.models.test_openai_thinking_bracket_same_run import (  # noqa: F401
     _ANSWER,
-    _DEADLINE,
-    _MODEL,
-    _PLAIN_ANSWER,
-    _REASONING_THEN_CUT,
-    _STALL_TIMEOUT,
     _CutThenAnswerPolicy,
-    _delta_chunk,
     _make_model,
-    _run_bounded,
     cut_then_answer,
 )
 
@@ -97,7 +91,7 @@ def test_a_retry_in_the_same_run_does_not_render_answers_as_reasoning(
         model.add_message_to_conversation("user", "Failed to get response. Try again.")
         model.generate()
 
-    cut, retried = _run_bounded(model.generate, retry)
+    cut, retried = run_bounded(model.generate, retry)
 
     assert cut is not None, "the cut stream should have failed the turn"
     assert retried is None, f"the retry failed: {retried!r}"

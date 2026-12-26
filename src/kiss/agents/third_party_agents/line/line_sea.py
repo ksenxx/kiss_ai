@@ -22,15 +22,20 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import sys
 import threading
 from typing import Any
 
 from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.third_party_agents._account_inbox import (
+    InboxBackend,
     account_inbox,
     drop_account_inbox,
+    parked_envelopes,
+    saving_sign_in,
     sign_in_change,
+    sign_in_id,
 )
 from kiss.agents.third_party_agents._backend_utils import (
     DeadlineRequestHandler,
@@ -43,7 +48,6 @@ from kiss.agents.third_party_agents._backend_utils import (
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
-    ToolMethodBackend,
     channel_main,
     clear_enrollment,
     config_file_lock,
@@ -169,6 +173,44 @@ def _keep_received(messages: list[dict[str, Any]], secret: str) -> bool:
     except OSError:
         return False
     return True
+
+
+def _chat_of(message: dict[str, Any]) -> str:
+    """Return the chat of a received *message*: its group, its room, else its sender's DM."""
+    return str(message.get("group_id") or message.get("room_id") or message.get("user", ""))
+
+
+def _release_claim(
+    inbox: list[dict[str, Any]], state: dict[str, Any], sign_in: str | None
+) -> None:
+    """Take the batch claimed in *state* out of *inbox*, leaving the event IDs it had.
+
+    As :func:`.release_claim`: one message goes for each claimed one,
+    and a claim made under another sign-in names nothing.  LINE may
+    deliver an event again, so the ID of one taken out stays in the
+    inbox, marked ``taken`` (the newest :data:`_MAX_TAKEN_EVENTS`).
+
+    Args:
+        inbox: The messages of :func:`account_inbox`, changed in place.
+        state: A channel-state dict whose ``inbox_claim`` is the batch.
+        sign_in: The id the polling backend is wired from, or ``None``.
+    """
+    claimed = []
+    if sign_in is None or state.get("sign_in", "") == sign_in:
+        claimed = [json.dumps(m, sort_keys=True) for m in state.get("inbox_claim") or []]
+    marks: list[dict[str, Any]] = []
+    left: list[dict[str, Any]] = []
+    for entry in inbox:
+        text = json.dumps(entry, sort_keys=True)
+        if entry.get("taken"):
+            marks.append(entry)
+        elif text in claimed:
+            claimed.remove(text)
+            if entry.get("event_id"):
+                marks.append({"event_id": entry["event_id"], "taken": True})
+        else:
+            left.append(entry)
+    inbox[:] = marks[-_MAX_TAKEN_EVENTS:] + left
 
 
 class _SdkLineApi:
@@ -331,11 +373,15 @@ class _MuseLineApi:
         self._call("POST", f"/v2/bot/group/{group_id}/leave")
 
 
-class LineChannelBackend(ToolMethodBackend):
+class LineChannelBackend(InboxBackend):
     """Channel backend for LINE Messaging API.
 
-    Uses webhook queue pattern for receiving inbound messages.
+    The webhook listener keeps the events it verified in the account's
+    inbox, which the gateway polls: a polled batch leaves it once the
+    runner has parked it in the gateway's state (:meth:`poll_saved`).
     """
+
+    _inbox_config = _config
 
     def __init__(self) -> None:
         self._api_obj: Any = None
@@ -436,6 +482,7 @@ class LineChannelBackend(ToolMethodBackend):
 
     def connect(self) -> bool:
         """Authenticate with LINE and start webhook server."""
+        self._sign_in = sign_in_id(_config)  # read first: a later clear makes it stale
         try:
             if not self._prepare_delivery():
                 return False
@@ -526,35 +573,59 @@ class LineChannelBackend(ToolMethodBackend):
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
     ) -> tuple[list[dict[str, Any]], str]:
-        """Take up to ``limit`` received messages out of the account's inbox.
+        """Return up to ``limit`` messages: those still parked in the state, then the inbox's.
 
-        Messages of other sources than ``channel_id`` (when given) and
-        matching ones beyond ``limit`` stay for the poll they belong to.
-        The event ID of a message taken stays as well, marked ``taken``
-        (the last :data:`_MAX_TAKEN_EVENTS`): LINE may deliver it again.
+        As :meth:`.InboxBackend.poll_messages`, with two differences.
+        A message is of the chat it was sent in (:func:`_chat_of`), and
+        the messages of other chats than ``channel_id`` (when given) stay
+        for the polls of their gateways.  A message that leaves the inbox
+        leaves its event ID there (:func:`_release_claim`).
         """
-
-        def keep(msg: dict[str, Any]) -> bool:
-            if not channel_id:
-                return True
-            return channel_id in (
-                msg.get("user", ""),
-                msg.get("group_id", ""),
-                msg.get("room_id", ""),
-            )
-
-        taken: list[dict[str, Any]] = []
-        left: list[dict[str, Any]] = []
-        with account_inbox(_config) as inbox:
-            marks = [entry for entry in inbox if entry.get("taken")]
-            for message in inbox:
-                if not message.get("taken"):
-                    (taken if keep(message) and len(taken) < limit else left).append(message)
-            marks += [
-                {"event_id": m["event_id"], "taken": True} for m in taken if m.get("event_id")
+        state = self._channel_state
+        parked = parked_envelopes(state, self._sign_in)
+        with account_inbox(_config, self._sign_in) as inbox:
+            if state is not None:  # the batch of a tick that died after it had saved it
+                _release_claim(inbox, state, self._sign_in)
+            # A claim names its messages by their content: one without an event ID gets
+            # a receipt of its own, so a claim released again takes no identical twin.
+            inbox[:] = [
+                m
+                if m.get("taken") or m.get("event_id") or m.get("receipt")
+                else {**m, "receipt": secrets.token_hex(8)}
+                for m in inbox
             ]
-            inbox[:] = marks[-_MAX_TAKEN_EVENTS:] + left
-        return taken, oldest
+            matching = [
+                m
+                for m in inbox
+                if not m.get("taken") and (not channel_id or _chat_of(m) == channel_id)
+            ]
+            taken = matching[: max(limit - len(parked), 0)]
+            if state is None:  # nothing parks it: it leaves with the poll
+                _release_claim(inbox, {"inbox_claim": taken}, None)
+        if state is not None:
+            state["inbox_claim"] = taken
+            state["pending_envelopes"] = parked[limit:]
+            if self._sign_in is not None:
+                state["sign_in"] = self._sign_in
+        return parked[:limit] + taken, oldest
+
+    def poll_saved(self) -> bool:
+        """Take the last poll's batch out of the inbox, once the runner saved it in the state.
+
+        Returns:
+            Whether a batch left the inbox: the state is then to be saved again.
+
+        Raises:
+            OSError: As :func:`account_inbox`.  The claim stays in the
+                state, for the next poll to release.
+        """
+        state = self._channel_state
+        if state is None or not state.get("inbox_claim"):
+            return False
+        with account_inbox(_config, self._sign_in) as inbox:
+            _release_claim(inbox, state, self._sign_in)
+        state["inbox_claim"] = []
+        return True
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send a LINE push message.
@@ -562,9 +633,18 @@ class LineChannelBackend(ToolMethodBackend):
         Raises:
             RuntimeError: If the LINE API client is not configured.
         """
-        if not self._api:
+        self._connected_api().push_text(channel_id, text)
+
+    def _connected_api(self) -> Any:
+        """Return the Messaging API adapter.
+
+        Raises:
+            RuntimeError: There is none: no sign-in is stored, or it was cleared.
+        """
+        api = self._api
+        if api is None:
             raise RuntimeError("Not connected to LINE")
-        self._api.push_text(channel_id, text)
+        return api
 
     def disconnect(self) -> None:
         """Stop the embedded webhook server and release backend resources.
@@ -589,9 +669,8 @@ class LineChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status.
         """
-        assert self._api is not None
         try:
-            self._api.push_text(to, text)
+            self._connected_api().push_text(to, text)
             return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -607,11 +686,10 @@ class LineChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status.
         """
-        assert self._api is not None
         try:
             msgs_data = json.loads(messages_json)
             texts = [m.get("text", "") for m in msgs_data if m.get("type") == "text"]
-            self._api.reply_texts(reply_token, texts)
+            self._connected_api().reply_texts(reply_token, texts)
             return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -625,9 +703,8 @@ class LineChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with user profile (displayName, pictureUrl, statusMessage).
         """
-        assert self._api is not None
         try:
-            return json.dumps({"ok": True, **self._api.get_profile(user_id)})
+            return json.dumps({"ok": True, **self._connected_api().get_profile(user_id)})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -637,9 +714,8 @@ class LineChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with quota information.
         """
-        assert self._api is not None
         try:
-            return json.dumps({"ok": True, **self._api.get_quota()})
+            return json.dumps({"ok": True, **self._connected_api().get_quota()})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
 
@@ -652,9 +728,8 @@ class LineChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status.
         """
-        assert self._api is not None
         try:
-            self._api.leave_group(group_id)
+            self._connected_api().leave_group(group_id)
             return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -670,9 +745,8 @@ class LineChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status.
         """
-        assert self._api is not None
         try:
-            self._api.push_image(to, image_url, preview_url)
+            self._connected_api().push_image(to, image_url, preview_url)
             return json.dumps({"ok": True})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -717,12 +791,14 @@ def _muse_authenticate(
         return json.dumps({"ok": False, "error": f"LINE rejected the token: {detail}"})
     try:
         with sign_in_change(_config):  # a clear removes sign-in and inbox as one step
-            enroll_credential(
-                _config.path,
-                {"channel_secret": channel_secret} if channel_secret else None,
-                "line",
-                {"kind": "bearer", "token": channel_access_token},
-            )
+            # A channel's secret is its own: with another one, the inbox is another bot's.
+            with saving_sign_in(_config, ("channel_secret",)):
+                enroll_credential(
+                    _config.path,
+                    {"channel_secret": channel_secret} if channel_secret else None,
+                    "line",
+                    {"kind": "bearer", "token": channel_access_token},
+                )
             if not backend._wire_muse():  # pragma: no cover - credential was just stored
                 return json.dumps({"ok": False, "error": backend._connection_info})
     except Exception as e:
@@ -818,13 +894,16 @@ class LineAgent(BaseChannelAgent):
                 )
             try:
                 api = _SdkLineApi(channel_access_token.strip())
+                secret = channel_secret.strip()
                 with sign_in_change(_config):  # a clear removes sign-in and inbox as one step
-                    _config.save(
-                        {
-                            "channel_access_token": channel_access_token.strip(),
-                            "channel_secret": channel_secret.strip(),
-                        }
-                    )
+                    # A channel's secret is its own: with another one, the inbox is another bot's.
+                    with saving_sign_in(_config, ("channel_secret",)):
+                        _config.save(
+                            {
+                                "channel_access_token": channel_access_token.strip(),
+                                "channel_secret": secret,
+                            }
+                        )
                     agent._backend._api = api
                 return json.dumps({"ok": True, "message": "LINE credentials saved."})
             except Exception as e:

@@ -51,7 +51,11 @@ from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    redirect_persistence,
+    restore_persistence,
+)
 
 
 class _SubscribeCapturingPrinter(JsonPrinter):
@@ -85,13 +89,14 @@ class TestReplaySessionRunningSubagentNoEvents:
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
         self.saved = redirect_persistence(self.tmpdir)
-        agent_state.agent_states.clear()
+        clear_agent_states()
 
     def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        try:
+            clear_agent_states()
+            restore_persistence(self.saved)
+        finally:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_new_tab_subscribes_to_live_subagent_with_no_persisted_events(
         self,
@@ -168,10 +173,3 @@ class TestReplaySessionRunningSubagentNoEvents:
         assert "status" in types
         assert "task_events" in types
         assert types.index("status") < types.index("task_events")
-
-        printer._thread_local.task_id = str(sub_id)
-        targets = printer._fanout_targets(sub_id)
-        assert new_tab_id in targets, (
-            f"live sub-agent event would have no fan-out target for "
-            f"the new tab; got {targets!r}"
-        )

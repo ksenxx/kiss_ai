@@ -10,10 +10,10 @@
 // terminalInput.  This module builds the view for one such tab:
 //
 //   const view = TerminalTabView.create(tabId, {
-//     send: msg => api[msg.type](msg),   // terminalOpen / terminalResize /
-//                                        // terminalClose
-//     sendLive: msg => bool,   // terminalInput: sent on the connection
-//                              // that is up now (true), or not at all
+//     send: msg => api.send(msg),   // terminalResize
+//     sendLive: msg => bool,   // terminalOpen / terminalInput: sent on
+//                              // the connection that is up now (true),
+//                              // or not at all
 //     workDir: '/path/the/shell/starts/in',   // '' = the daemon's work dir
 //     machine: 'box',       // a registered machine the shell runs on,
 //                           // '' (default) = the daemon's own machine
@@ -46,6 +46,9 @@
   const FIT_BASE = 'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0';
   const LOAD_TIMEOUT_MS = 15000;
   const RESIZE_DEBOUNCE_MS = 100;
+  // The tab says that the terminal is loading once xterm.js has taken
+  // this long to arrive: on a shorter wait the line would only flash.
+  const LOADING_NOTE_MS = 300;
   const DIM = '\x1b[2m';
   const RED = '\x1b[31m';
   const RESET = '\x1b[0m';
@@ -172,18 +175,20 @@
     let fit = null;
     let observer = null;
     let resizeTimer = null;
+    let loadingTimer = null;
     let visible = false;
     let starting = false;
     let fontSize = opts.fontSize || 13;
-    // Output that arrived before xterm was ready (a re-attached shell
-    // may print before the terminal exists on this page).
-    let pending = [];
     // Set once a shell was opened for this tab, so a later
     // terminalOpened with attached:false means the old shell is gone.
     let hadShell = false;
-    // Set once terminalOpen was sent, so a reconnect re-sends it even
-    // when the socket dropped before the first terminalOpened came.
+    // Set once a shell was asked for, so a reconnect asks again even
+    // when the socket dropped before the first terminalOpened came, or
+    // was down when the shell was asked for.
     let openRequested = false;
+    // Set while the last ask could not go out (no connection, or one
+    // not authenticated yet): the next connection asks (view.reconnect).
+    let openOwed = false;
     // Set while an Enter on an ended shell asks for a new one, so the
     // fresh shell's terminalOpened is not reported as a lost session.
     let restarting = false;
@@ -214,9 +219,52 @@
     }
 
     function note(text, colour) {
-      const line = '\r\n' + (colour || DIM) + text + RESET + '\r\n';
-      if (term) term.write(line);
-      else pending.push(line);
+      term.write('\r\n' + (colour || DIM) + text + RESET + '\r\n');
+    }
+
+    /**
+     * What the surface was just given (the terminal, or the note that
+     * it could not load) arrives a moment after its tab: it fades in
+     * where the page has its presence helper (window.KissPresence of
+     * media/main.js).
+     */
+    function comeSurface() {
+      if (global.KissPresence) global.KissPresence.come(surface);
+    }
+
+    /**
+     * The note the surface shows (of the wait, or of a load that
+     * failed) is about to give way to what the caller puts there.
+     * Where the page has its presence helper and the tab is drawn, the
+     * note fades out over the surface, out of the flow where it stood
+     * and from the opacity it was seen at: it blends with what comes,
+     * and nothing moves when it has gone.  Else the caller's change of
+     * the surface takes it at once.
+     */
+    function leaveNote() {
+      const note = surface.firstElementChild;
+      const width = note ? note.getBoundingClientRect().width : 0;
+      if (!width || !global.KissPresence) return;
+      note.style.width = width + 'px';
+      note.style.opacity = global.getComputedStyle(surface).opacity;
+      note.style.position = 'absolute';
+      el.appendChild(note);
+      global.KissPresence.remove(note);
+    }
+
+    /**
+     * xterm.js has not arrived within LOADING_NOTE_MS: the tab says
+     * what it waits for, in place of an empty box (or of the note of
+     * the load that failed before this one), drawn as the page draws
+     * the note of a tab that has nothing to show (main.css).
+     */
+    function showLoading() {
+      const msg = document.createElement('div');
+      msg.className = 'terminal-loading content-binary-note';
+      msg.textContent = 'Loading the terminal\u2026';
+      leaveNote();
+      surface.replaceChildren(msg);
+      comeSurface();
     }
 
     function openShell() {
@@ -232,7 +280,12 @@
       // A shell on a registered machine: the daemon forwards the
       // command there (kiss/server/remote_views.py).
       if (opts.machine) open.machine = opts.machine;
-      send(open);
+      // Over the connection that is up, or not at all: the reconnect
+      // asks again (view.reconnect).  From the transport's offline
+      // batch it would go out a second time behind that one, and a
+      // shell that ended meanwhile would be started again unasked.
+      openOwed = !sendLive(open);
+      return !openOwed;
     }
 
     function restartShell() {
@@ -273,8 +326,10 @@
     function start() {
       if (term || starting || view.disposed) return;
       starting = true;
+      loadingTimer = setTimeout(showLoading, LOADING_NOTE_MS);
       ensureXterm().then(
         () => {
+          clearTimeout(loadingTimer);
           starting = false;
           if (view.disposed || term) return;
           term = new global.Terminal({
@@ -293,8 +348,10 @@
           });
           fit = new global.FitAddon.FitAddon();
           term.loadAddon(fit);
-          surface.replaceChildren(); // a load-error note from an earlier try
+          leaveNote();
+          surface.replaceChildren(); // the note of the wait or of a failed try
           term.open(surface);
+          comeSurface();
           term.attachCustomKeyEventHandler(keyHandler);
           fit.fit();
           term.onData(data => {
@@ -323,13 +380,13 @@
             }, RESIZE_DEBOUNCE_MS);
           });
           observer.observe(el);
-          pending.forEach(chunk => term.write(chunk));
-          pending = [];
           openShell();
           if (visible) term.focus();
         },
         err => {
+          clearTimeout(loadingTimer);
           starting = false;
+          if (view.disposed) return;
           // No terminal to write into: say so in the tab itself.  A
           // later show of the tab (switch away and back) retries.
           const msg = document.createElement('div');
@@ -338,7 +395,9 @@
             'The terminal could not load xterm.js from jsDelivr (' +
             (err && err.message ? err.message : err) +
             ').  Check the connection, then switch to another tab and back to retry.';
+          leaveNote();
           surface.replaceChildren(msg);
+          comeSurface();
         },
       );
     }
@@ -359,9 +418,10 @@
       });
     };
 
+    // Output, exit and error notes come for a shell this view asked
+    // for, so only once xterm is there (openShell runs after it).
     view.data = function (text) {
-      if (term) term.write(text);
-      else pending.push(text);
+      term.write(text);
     };
 
     // What is dropped on the terminal (the path of a file or a folder,
@@ -415,9 +475,13 @@
       detached = true;
     };
 
-    view.reconnect = function () {
-      if (view.disposed || view.exited || !openRequested) return;
-      openShell();
+    // Ask for the shell again on a new connection (*all*: after an
+    // outage), or only when the last ask could not go out; false when
+    // it cannot go out now either (the connection is not authenticated).
+    view.reconnect = function (all) {
+      if (view.disposed || view.exited || !openRequested) return true;
+      if (!all && !openOwed) return true;
+      return openShell();
     };
 
     view.retheme = function () {
@@ -438,6 +502,7 @@
       if (view.disposed) return;
       view.disposed = true;
       clearTimeout(resizeTimer);
+      clearTimeout(loadingTimer);
       if (observer) observer.disconnect();
       if (term) term.dispose();
       term = null;

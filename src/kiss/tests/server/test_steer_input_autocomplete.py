@@ -33,23 +33,31 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import join_orphan_sweeps
 from kiss.tests.persistence_helpers import close_db
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.conftest import make_capturing_server
 from kiss.tests.server.pause import Pause
 
 
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]]]:
-    """A real :class:`AgentServer` whose broadcasts land in a list."""
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
+def _append_recording(
+    server: AgentServer, cmd: dict[str, Any], errors: list[BaseException],
+) -> None:
+    """Thread body: ``_cmd_append_user_message(cmd)``, with what it raised added to *errors*."""
+    try:
+        server._cmd_append_user_message(cmd)
+    except BaseException as exc:  # noqa: BLE001 - the test asserts on it
+        errors.append(exc)
 
-    def capture(event: dict[str, Any]) -> None:
-        with lock:
-            events.append(event)
 
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    return server, events
+def _join(worker: threading.Thread, gate: Pause, errors: list[BaseException]) -> None:
+    """Join *worker* (10 s), once *gate* is released; fail on what went wrong."""
+    gate.release()
+    if worker.ident is not None:
+        worker.join(10)
+    assert not worker.is_alive(), "the sender did not finish"
+    assert not gate.expired, "the sender went on before the race was set up"
+    assert errors == []
 
 
 def _steer_texts() -> list[str]:
@@ -84,7 +92,7 @@ class TestSteerInputSavedForAutocomplete:
         agent_state.agent_states.clear()
 
     def test_append_user_message_is_saved_and_completed(self) -> None:
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = AgentState("task-1", tab_id="tab-1", server_owned=True)
         st.is_task_active = True
         agent_state.register(st)
@@ -107,7 +115,7 @@ class TestSteerInputSavedForAutocomplete:
 
     def test_run_on_busy_tab_is_saved(self) -> None:
         """A ``run`` while the tab's task thread is alive is steer text."""
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = AgentState("task-2", tab_id="tab-2", server_owned=True)
         st.is_task_active = True
         st.task_thread = threading.Thread(target=lambda: None)
@@ -140,18 +148,17 @@ class TestSteerInputSavedForAutocomplete:
         server._registry_update_tab("reused", chat_id=owner_chat, create=True)
         printer.subscribe_tab(owner.task_id, "reused")
         gate = Pause(th._record_steer_input.__code__, bool)
-        worker = threading.Thread(
-            target=server._cmd_append_user_message,
-            args=({"tabId": "reused", "prompt": "private old instruction"},),
-        )
-        with gate:
-            worker.start()
-            assert gate.paused.wait(10)
-            server._replay_session(other_chat, "reused")
-            printer.emitted.clear()
-            gate.release()
-        worker.join(10)
-        assert not worker.is_alive()
+        errors: list[BaseException] = []
+        cmd = {"tabId": "reused", "prompt": "private old instruction"}
+        worker = threading.Thread(target=_append_recording, args=(server, cmd, errors), daemon=True)
+        try:
+            with gate:
+                worker.start()
+                assert gate.paused.wait(10)
+                server._replay_session(other_chat, "reused")
+                printer.emitted.clear()
+        finally:
+            _join(worker, gate, errors)
         assert owner.pending_user_messages == ["private old instruction"]
         assert "private old instruction" in _steer_texts()
         assert not [e for e in printer.emitted if e.get("type") == "prompt"]
@@ -184,18 +191,17 @@ class TestSteerInputSavedForAutocomplete:
         agent_state.register(owner)
         printer.subscribe_tab(owner.task_id, "steered")
         gate = Pause(th._record_steer_input.__code__, bool)
-        worker = threading.Thread(
-            target=server._cmd_append_user_message,
-            args=({"tabId": "steered", "prompt": "last instruction"},),
-        )
-        with gate:
-            worker.start()
-            assert gate.paused.wait(10)
-            printer.agent_task_finished(agent, owner_id)
-            assert agent_state.get(str(owner_id)) is None
-            gate.release()
-        worker.join(10)
-        assert not worker.is_alive()
+        errors: list[BaseException] = []
+        cmd = {"tabId": "steered", "prompt": "last instruction"}
+        worker = threading.Thread(target=_append_recording, args=(server, cmd, errors), daemon=True)
+        try:
+            with gate:
+                worker.start()
+                assert gate.paused.wait(10)
+                printer.agent_task_finished(agent, owner_id)
+                assert agent_state.get(str(owner_id)) is None
+        finally:
+            _join(worker, gate, errors)
         th._flush_chat_events()
         session = th._load_chat_events_by_task_id(str(owner_id))
         assert session is not None
@@ -205,7 +211,7 @@ class TestSteerInputSavedForAutocomplete:
 
     def test_dropped_message_is_not_saved(self) -> None:
         """A message no live task accepts is neither queued nor remembered."""
-        server, events = _make_server()
+        server, events = make_capturing_server()
         agent_state.register(
             AgentState("task-idle", tab_id="tab-idle", server_owned=True),
         )
@@ -226,7 +232,7 @@ class TestSteerInputSavedForAutocomplete:
         It is delivered and echoed like a ``userAnswer``, and like one it
         stays out of the autocomplete history (it may be a secret).
         """
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = AgentState("task-ask", tab_id="tab-ask", server_owned=True)
         st.is_task_active = True
         # Pending as ``_publish_ask`` leaves it: the text and the ask's id.
@@ -248,7 +254,7 @@ class TestSteerInputSavedForAutocomplete:
 
     def test_answer_via_run_on_asking_tab_is_not_saved(self) -> None:
         """Same rule for the ``run``-to-a-tab-awaiting-an-answer path."""
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = AgentState("task-ask2", tab_id="tab-ask2", server_owned=True)
         st.is_task_active = True
         st.task_thread = threading.Thread(target=lambda: None)
@@ -267,7 +273,7 @@ class TestSteerInputSavedForAutocomplete:
 
     def test_followup_task_list_is_saved(self) -> None:
         """A ``<task>`` list typed mid-run is prompt history too."""
-        server, _events = _make_server()
+        server = AgentServer()
         st = AgentState("task-fu", tab_id="tab-fu", server_owned=True)
         st.is_task_active = True
         agent_state.register(st)
@@ -279,7 +285,7 @@ class TestSteerInputSavedForAutocomplete:
         assert _steer_texts() == [text]
 
     def test_repeat_message_saved_once(self) -> None:
-        server, _events = _make_server()
+        server = AgentServer()
         st = AgentState("task-3", tab_id="tab-3", server_owned=True)
         st.is_task_active = True
         agent_state.register(st)
@@ -293,17 +299,24 @@ class TestSteerInputSavedForAutocomplete:
 
     def test_echo_survives_unwritable_db(self, tmp_path: Path) -> None:
         """A failing sqlite write must not swallow the user's prompt echo."""
-        server, events = _make_server()
+        server, events = make_capturing_server()
         st = AgentState("task-4", tab_id="tab-4", server_owned=True)
         st.is_task_active = True
         agent_state.register(st)
+        # The server's startup threads write the database: done before it goes bad.
+        join_orphan_sweeps()
+        startup = [
+            t for t in threading.enumerate()
+            if t.name in ("orphan-task-sweep", "task-machine-backfill")
+        ]
+        assert startup == [], f"startup writers still running: {startup}"
 
         saved = (th._DB_PATH, th._KISS_DIR)
-        close_db()
-        # A directory is not a database file: every open fails.
-        th._DB_PATH = tmp_path
-        th._KISS_DIR = tmp_path
         try:
+            close_db()
+            # A directory is not a database file: every open fails.
+            th._DB_PATH = tmp_path
+            th._KISS_DIR = tmp_path
             server._cmd_append_user_message(
                 {"tabId": "tab-4", "prompt": "still echoed"},
             )

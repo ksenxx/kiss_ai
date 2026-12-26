@@ -78,7 +78,10 @@ _AT_SYMLINK_NOFOLLOW = 0x100
 """``statx`` flag: look at a symbolic link itself, not at what it points to."""
 
 _FOLDER_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-"""The ``os.open`` flags of a folder a guest's listing reads."""
+"""The ``os.open`` flags of a folder that a listing reads through its descriptor."""
+
+_LINK_TARGET_FLAGS = os.O_RDONLY | getattr(os, "O_PATH", 0)
+"""The ``os.open`` flags of what a link leads to, opened to be looked at: nothing of it is read."""
 
 _STATX_BTIME = 0x800
 """``statx`` mask bit: the birth time is wanted / was filled in."""
@@ -124,6 +127,13 @@ def folder_entries(directory: Path, work_dir: str = "") -> list[tuple[str, bool,
     A guest's link is a file whatever it points to: following it would
     tell whether a folder is there, anywhere on the machine.
 
+    The owner's folder is read through a descriptor too where other
+    users work on the machine (:func:`kiss.core.guest.open_listed`): a
+    program of a guest can put such a link in a folder that is lent,
+    and the names in a folder of another user are not the owner's to
+    see.  The owner's link to a folder stays a folder, the one that
+    was opened to tell (:func:`_linked_folder`).
+
     An entry that may not be shown to whoever is current
     (:func:`kiss.core.guest.browsable`) is left out: another user's
     folder, a link that leads out of a guest's own folders.
@@ -135,30 +145,97 @@ def folder_entries(directory: Path, work_dir: str = "") -> list[tuple[str, bool,
 
     Raises:
         OSError: When the directory cannot be read.
-        kiss.core.guest.Refused: When a guest may not read it.
+        kiss.core.guest.Refused: When whoever is current may not read it.
     """
-    fd = guest.open_file(directory, _FOLDER_FLAGS, work_dir) if guest.active() else None
+    return [entry[:3] for entry in _looked_at(directory, work_dir, "name")]
+
+
+def _open_listed(directory: Path, work_dir: str) -> int | None:
+    """Open *directory* for a listing to read through its descriptor; ``None``: read by its name.
+
+    A guest's as :func:`kiss.core.guest.open_file` opens a folder, the
+    owner's as the file picker opens one
+    (:func:`kiss.core.guest.open_listed`: by its name in an installation
+    with one user).  The caller closes the descriptor.
+
+    Raises:
+        OSError: When the directory cannot be opened.
+        kiss.core.guest.Refused: When whoever is current may not read it.
+    """
+    if guest.active():
+        return guest.open_file(directory, _FOLDER_FLAGS, work_dir)
+    return guest.open_listed(directory)
+
+
+def _linked_folder(path: str, key: str) -> tuple[str, float]:
+    """Return the folder that the owner's link *path* leads to, and the time of what it leads to.
+
+    The folder is ``""`` for none that is shown.  The time is the one
+    a listing sorted by *key* orders the link by (:func:`_time_of`); 0
+    for the key ``"name"`` and where the link leads to nothing that is
+    shown.
+
+    What the link leads to is opened once and asked about as it was
+    opened (:func:`kiss.core.guest.open_shown`), not looked at by the
+    name of the link: a program of a guest that leads the link
+    elsewhere meanwhile has the listing tell nothing of a folder of
+    another user.  Linux only, as the listing through a descriptor
+    that asks here.
+    """
     try:
-        entries: list[tuple[str, bool, bool]] = []
-        with guest.one_look(), os.scandir(directory if fd is None else fd) as scan:
-            for entry in scan:
-                if not guest.browsable(os.path.join(directory, entry.name)):
-                    continue
-                try:
-                    if fd is None:
-                        # What the entry's path leads to, looked at: the type
-                        # the folder records would also make a folder of one
-                        # that cannot be (no search permission on *directory*).
-                        is_dir = stat.S_ISDIR(entry.stat().st_mode)
-                    else:
-                        is_dir = entry.is_dir(follow_symlinks=False)
-                    entries.append((entry.name, is_dir, entry.is_symlink()))
-                except OSError:
-                    entries.append((entry.name, False, False))
-        return entries
+        fd = guest.open_shown(path, _LINK_TARGET_FLAGS)
+    except (OSError, guest.Refused):
+        return "", 0.0
+    try:
+        st = os.fstat(fd)
+        opened = f"/proc/self/fd/{fd}"
+        real = os.readlink(opened) if stat.S_ISDIR(st.st_mode) else ""
+        return real, 0.0 if key == "name" else _time_of(opened, st, key == "created")
     finally:
-        if fd is not None:
-            os.close(fd)
+        os.close(fd)
+
+
+def _looked_at(
+    directory: Path, work_dir: str, key: str,
+) -> list[tuple[str, bool, bool, str, float | None]]:
+    """Return the entries of :func:`folder_entries`, each with what its link leads to.
+
+    The fourth value is the folder, the fifth the time a listing sorted
+    by *key* orders the entry by.  Both are known for the owner's link
+    in a listing read through a descriptor (:func:`_linked_folder`);
+    for every other entry they are ``""`` and ``None``.
+    """
+    entries: list[tuple[str, bool, bool, str, float | None]] = []
+    with guest.one_look():
+        fd = _open_listed(directory, work_dir)
+        try:
+            # The owner's entries are asked about as those of the folder that was opened.
+            owners = fd is not None and not guest.active()
+            folder = os.readlink(f"/proc/self/fd/{fd}") if owners else directory
+            with os.scandir(directory if fd is None else fd) as scan:
+                for entry in scan:
+                    path = os.path.join(folder, entry.name)
+                    if not guest.browsable(path):
+                        continue
+                    real, when = "", None
+                    try:
+                        if fd is None:
+                            # What the entry's path leads to, looked at: the type
+                            # the folder records would also make a folder of one
+                            # that cannot be (no search permission on *directory*).
+                            is_dir = stat.S_ISDIR(entry.stat().st_mode)
+                        elif owners and stat.S_ISLNK(entry.stat(follow_symlinks=False).st_mode):
+                            real, when = _linked_folder(path, key)
+                            is_dir = bool(real)
+                        else:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        entries.append((entry.name, is_dir, entry.is_symlink(), real, when))
+                    except OSError:
+                        entries.append((entry.name, False, False, "", None))
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return entries
 
 
 def list_directory(
@@ -193,29 +270,30 @@ def list_directory(
     """
     dirs: list[dict[str, Any]] = []
     files: list[dict[str, Any]] = []
-    for name, is_dir, is_link in folder_entries(directory, work_dir):
+    key, _, direction = (sort if sort in DIR_SORT_ORDERS else "name-asc").partition("-")
+    linked: dict[str, float] = {}  # the time of what a link leads to, where it was opened
+    for name, is_dir, is_link, real, when in _looked_at(directory, work_dir, key):
         if name in EXPLORER_EXCLUDED_NAMES:
             continue
+        if when is not None:
+            linked[name] = when
         entry = directory / name
         item = {"name": name, "path": str(entry), "isDir": is_dir}
         if is_dir and is_link:
             # The link's real target lets the Explorer recognise a
             # symlink cycle (a folder that is its own ancestor).
             try:
-                item["real"] = str(entry.resolve())
+                item["real"] = real or str(entry.resolve())
             except (OSError, RuntimeError):
                 pass
         (dirs if is_dir else files).append(item)
-    key, _, direction = (sort if sort in DIR_SORT_ORDERS else "name-asc").partition("-")
     descending = direction == "desc"
-    # The times of a guest's entries are read through the folder itself.
-    dir_fd = None
-    if key != "name" and guest.active():
-        dir_fd = guest.open_file(directory, _FOLDER_FLAGS, work_dir)
+    # The times of entries listed through the folder itself are read through it.
+    dir_fd = _open_listed(directory, work_dir) if key != "name" else None
     try:
         entries = (
-            _sort_entries(dirs, key, descending, dir_fd)
-            + _sort_entries(files, key, descending, dir_fd)
+            _sort_entries(dirs, key, descending, dir_fd, linked)
+            + _sort_entries(files, key, descending, dir_fd, linked)
         )
     finally:
         if dir_fd is not None:
@@ -234,26 +312,36 @@ def _entry_sort_key(item: dict[str, Any]) -> tuple[str, str]:
 
 
 def _sort_entries(
-    items: list[dict[str, Any]], key: str, descending: bool, dir_fd: int | None = None,
+    items: list[dict[str, Any]],
+    key: str,
+    descending: bool,
+    dir_fd: int | None,
+    linked: dict[str, float],
 ) -> list[dict[str, Any]]:
     """Order one group (the folders or the files) of a listing.
 
     *key* is ``"name"``, ``"created"`` or ``"modified"``.  A time order
     sorts the name-ordered group by time with a stable sort, so entries
     with equal times are in name order; *descending* reverses the group.
-    *dir_fd* is the open folder of a guest's listing (:func:`_entry_time`).
+    *dir_fd* is the open folder of a listing read through its
+    descriptor and *linked* the times of its links
+    (:func:`_entry_time`).
     """
     ordered = sorted(items, key=_entry_sort_key)
     if key != "name":
         ordered.sort(
-            key=functools.partial(_entry_time, created=key == "created", dir_fd=dir_fd),
+            key=functools.partial(
+                _entry_time, created=key == "created", dir_fd=dir_fd, linked=linked,
+            ),
         )
     if descending:
         ordered.reverse()
     return ordered
 
 
-def _entry_time(item: dict[str, Any], created: bool, dir_fd: int | None = None) -> float:
+def _entry_time(
+    item: dict[str, Any], created: bool, dir_fd: int | None, linked: dict[str, float],
+) -> float:
     """Return when the entry *item* was created (*created*) or last modified.
 
     Seconds since the epoch, read through a symlink (the listing shows
@@ -261,15 +349,34 @@ def _entry_time(item: dict[str, Any], created: bool, dir_fd: int | None = None) 
     (a dangling link, a file deleted meanwhile).  Where no birth time
     is known the inode change time stands in for it.
 
-    *dir_fd* is the open folder of a guest's listing: the entry is
-    looked at by its name in that folder and a link is not followed, so
-    the order tells nothing of a file the guest may not read.
+    *dir_fd* is the open folder of a listing that is read through its
+    descriptor (:func:`_open_listed`: a guest's, and the owner's where
+    other users work on the machine): the entry is looked at by its
+    name in that folder.  A guest's link is not followed, so the order
+    tells nothing of a file the guest may not read.  The owner's is as
+    old as what it leads to, as in a listing by name: *linked* holds
+    that time by the entry's name, read when the listing opened what
+    the link led to (:func:`_linked_folder`).  A link that the listing
+    did not open, one put in the place of a file since, is not
+    followed here either.
     """
+    when = linked.get(item["name"])
+    if when is not None:
+        return when
     path: str = item["path"] if dir_fd is None else item["name"]
     try:
         st = os.stat(path, dir_fd=dir_fd, follow_symlinks=dir_fd is None)
+        return _time_of(path, st, created, dir_fd)
     except OSError:
         return 0.0
+
+
+def _time_of(path: str, st: os.stat_result, created: bool, dir_fd: int | None = None) -> float:
+    """Return when the file at *path* with the status *st* was created (*created*) or modified.
+
+    Where no birth time is known (:func:`birth_time`, which takes
+    *dir_fd* too) the inode change time stands in for it.
+    """
     if not created:
         return st.st_mtime
     born = birth_time(path, st, dir_fd)

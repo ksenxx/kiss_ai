@@ -4,26 +4,13 @@
 # add your name here
 """End-to-end tests for memory_refresh: re-indexing, duplicate, stale and review reporting."""
 
-import sys
 from pathlib import Path
 from types import FrameType
 
 from kiss.core.memoryfield.index import VectorIndex, hashed_embedding
 from kiss.core.memoryfield.pages import MemoryDir
 from kiss.core.memoryfield.tools import MemoryTools
-
-
-def make_tools(root: Path) -> MemoryTools:
-    return MemoryTools(root, embed=hashed_embedding)
-
-
-def set_stamp(tools: MemoryTools, name: str, key: str, value: str) -> None:
-    """Rewrite frontmatter line *key* of page *name* by hand, as an editor would."""
-    path = tools.memory.page_path(name)
-    text = path.read_text(encoding="utf-8")
-    start = text.index(f"{key}:")
-    end = text.index("\n", start)
-    path.write_text(text[:start] + f"{key}: {value!r}" + text[end:], encoding="utf-8")
+from kiss.tests.core.memoryfield.support import CallCount, make_tools, profiled, set_stamp
 
 
 class _AgentWritesFirst:
@@ -85,8 +72,8 @@ def test_refresh_reports_stale_pages_and_skips_unparseable_dates(tmp_path: Path)
     tools.memory_write("fresh", "written just now")
     tools.memory_write("old", "written long ago")
     tools.memory_write("dateless", "timestamp got mangled")
-    set_stamp(tools, "old", "verified", "2020-01-05T00:00:00Z")
-    set_stamp(tools, "dateless", "verified", "not-a-date")
+    set_stamp(tools.memory, "old", "verified", "2020-01-05T00:00:00Z")
+    set_stamp(tools.memory, "dateless", "verified", "not-a-date")
     out = tools.memory_refresh(stale_days=365)
     assert "Pages not verified or updated in 365 days" in out
     stale_section = out.split("Pages not verified or updated")[1]
@@ -97,8 +84,8 @@ def test_refresh_reports_stale_pages_and_skips_unparseable_dates(tmp_path: Path)
     # first of January is before 01:30 UTC on the second, whatever the offsets say.
     tools.memory_write("later", "verified at 01:30 UTC on the second")
     tools.memory_write("earlier", "verified at 22:30 UTC on the first")
-    set_stamp(tools, "later", "verified", "2000-01-01T23:30:00-02:00")
-    set_stamp(tools, "earlier", "verified", "2000-01-02T00:30:00+02:00")
+    set_stamp(tools.memory, "later", "verified", "2000-01-01T23:30:00-02:00")
+    set_stamp(tools.memory, "earlier", "verified", "2000-01-02T00:30:00+02:00")
     stale_section = tools.memory_refresh(stale_days=365).split("Pages not verified or updated")[1]
     assert stale_section.splitlines()[1:] == [
         "  earlier  (verified 2000-01-02T00:30:00+02:00)",
@@ -113,7 +100,7 @@ def test_a_job_rewrite_does_not_make_a_page_look_verified(tmp_path: Path) -> Non
     first = agent.memory.read("ports").frontmatter
     assert (first["task"], first["writer"], first["sources"]) == ("task-7", "agent", "install.sh")
     assert first["created"] <= first["verified"] <= first["updated"]
-    set_stamp(agent, "ports", "verified", "2020-01-05T00:00:00Z")
+    set_stamp(agent.memory, "ports", "verified", "2020-01-05T00:00:00Z")
     job = MemoryTools(
         tmp_path / "memory", embed=hashed_embedding, task_id="job-1", writer="consolidation"
     )
@@ -160,15 +147,11 @@ def test_a_job_rewrite_does_not_make_a_page_look_verified(tmp_path: Path) -> Non
     # The time a job keeps is the one stored when its write holds the memory's lock: an
     # agent's verification committed while the job waited for the lock survives the job's
     # write, on a page verified long ago and on one that did not exist when the job began.
-    set_stamp(agent, "ports", "verified", "2020-01-05T00:00:00Z")
+    set_stamp(agent.memory, "ports", "verified", "2020-01-05T00:00:00Z")
     for name in ("ports", "tides"):
         hook = _AgentWritesFirst(agent, name)
-        previous = sys.getprofile()
-        sys.setprofile(hook)
-        try:
+        with profiled(hook):
             job.memory_write(name, "Rewritten by the job.")
-        finally:
-            sys.setprofile(previous)
         raced = agent.memory.read(name)
         assert raced.body == "Rewritten by the job.\n"
         assert raced.frontmatter["writer"] == "consolidation"
@@ -185,12 +168,12 @@ def test_refresh_lists_pages_past_their_review_date(tmp_path: Path) -> None:
     tools.memory_write("licence", "The licence runs out next decade.", review_after="2999-01-01")
     tools.memory_write("mangled", "Somebody edited the date.", review_after="2020-06-30")
     tools.memory_write("plain", "A fact that does not expire.")
-    set_stamp(tools, "mangled", "review_after", "soon")
+    set_stamp(tools.memory, "mangled", "review_after", "soon")
     assert tools.memory.read("price").frontmatter["review_after"] == "2020-06-30"
     assert "review_after" not in tools.memory.read("plain").frontmatter
     # Written after its review date: the writer has just verified it.
     assert "No near-duplicate or stale pages." in tools.memory_refresh()
-    set_stamp(tools, "price", "verified", "2020-01-05T00:00:00Z")
+    set_stamp(tools.memory, "price", "verified", "2020-01-05T00:00:00Z")
     due = "Pages past their review_after date (re-verify and rewrite, or delete):\n  price  ("
     out = tools.memory_refresh(stale_days=100_000)
     assert due + "review after 2020-06-30)" in out
@@ -206,33 +189,24 @@ def test_refresh_lists_pages_past_their_review_date(tmp_path: Path) -> None:
     tools.memory_write("same-day", "The ferry leaves at dawn.", review_after="2020-06-30")
     tools.memory_write("day-after", "Invoices are due in March.", review_after="2020-06-30")
     tools.memory_write("tail", "The printer needs toner.", review_after="2020-06-30")
-    set_stamp(tools, "same-day", "verified", "2020-07-01T00:30:00+02:00")  # 22:30 UTC, June 30
-    set_stamp(tools, "day-after", "verified", "2020-06-30T23:30:00-02:00")  # 01:30 UTC, July 1
-    set_stamp(tools, "tail", "verified", "2020-01-05T00:00:00Z")
-    set_stamp(tools, "tail", "review_after", "2020-06-30NOT_A_DATE")
+    # Verified at 22:30 UTC on June 30, and at 01:30 UTC on July 1.
+    set_stamp(tools.memory, "same-day", "verified", "2020-07-01T00:30:00+02:00")
+    set_stamp(tools.memory, "day-after", "verified", "2020-06-30T23:30:00-02:00")
+    set_stamp(tools.memory, "tail", "verified", "2020-01-05T00:00:00Z")
+    set_stamp(tools.memory, "tail", "review_after", "2020-06-30NOT_A_DATE")
     out = tools.memory_refresh(stale_days=100_000)
     assert due.replace("price", "same-day") + "review after 2020-06-30)" in out
     assert "day-after" not in out and "tail" not in out
     # A time that falls on no UTC day (outside the years 1 to 9999) is no date either:
     # as a review date it is skipped, as a verification it does not count.
-    set_stamp(tools, "licence", "review_after", "9999-12-31T23:30:00-02:00")
-    set_stamp(tools, "mangled", "review_after", "0001-01-01T00:30:00+02:00")
-    set_stamp(tools, "tail", "review_after", "2020-06-30")
-    set_stamp(tools, "tail", "verified", "9999-12-31T23:30:00-02:00")
+    set_stamp(tools.memory, "licence", "review_after", "9999-12-31T23:30:00-02:00")
+    set_stamp(tools.memory, "mangled", "review_after", "0001-01-01T00:30:00+02:00")
+    set_stamp(tools.memory, "tail", "review_after", "2020-06-30")
+    set_stamp(tools.memory, "tail", "verified", "9999-12-31T23:30:00-02:00")
     out = tools.memory_refresh(stale_days=100_000)
     listed = "review after 2020-06-30)\n  tail  (review after 2020-06-30)"
     assert due.replace("price", "same-day") + listed in out
     assert "licence" not in out and "mangled" not in out
-
-
-class _FrontmatterReads:
-    """Profile hook: counts the calls of ``VectorIndex.frontmatters`` made while it is installed."""
-
-    count = 0
-
-    def __call__(self, frame: FrameType, event: str, arg: object) -> None:
-        if event == "call" and frame.f_code is VectorIndex.frontmatters.__code__:
-            self.count += 1
 
 
 def test_refresh_decodes_the_frontmatter_of_a_memory_once(tmp_path: Path) -> None:
@@ -240,14 +214,10 @@ def test_refresh_decodes_the_frontmatter_of_a_memory_once(tmp_path: Path) -> Non
     tools = MemoryTools(tmp_path / "memory", embed=hashed_embedding, domains={"tides": "d"})
     tools.memory_write("price", "The plan costs 20 dollars a month.", review_after="2020-06-30")
     tools.memory_write("tides/table", "High water is at noon.")
-    set_stamp(tools, "price", "verified", "2020-01-05T00:00:00Z")
-    reads = _FrontmatterReads()
-    previous = sys.getprofile()
-    sys.setprofile(reads)
-    try:
+    set_stamp(tools.memory, "price", "verified", "2020-01-05T00:00:00Z")
+    reads = CallCount(VectorIndex.frontmatters.__code__)
+    with profiled(reads):
         out = tools.memory_refresh(stale_days=365)
-    finally:
-        sys.setprofile(previous)
     assert reads.count == 2  # one for each memory
     assert "  price  (review after 2020-06-30)\n" in out
     assert "  price  (verified 2020-01-05T00:00:00Z)\n" in out and "table" not in out

@@ -18,17 +18,19 @@
 
 const assert = require('assert');
 const harness = require('./simplify2_harness');
+const {installTokenisedCss} = require('./designTokens');
 
 const send = harness.send;
 
 /**
- * One harness page with main.css applied and a transcript rendered: a
+ * One harness page with main.css applied (its tokens inlined, so the
+ * cascade computes every border) and a transcript rendered: a
  * system prompt, a prompt, a thought and two tool calls.  Every test
  * reads (or folds and unfolds) the same headers, so they share it.
  */
 function renderTranscript() {
   const {win, posted} = harness.makePage();
-  harness.loadMainCss(win);
+  installTokenisedCss(win, 'main.css');
   send(win, {
     type: 'task_events',
     events: [],
@@ -73,9 +75,22 @@ function testNoChevronInAnyHeader(win) {
   hdr.click();
   assert.ok(!bash.classList.contains('collapsed'), 'a header click unfolds it');
   assert.strictEqual(hdr.getAttribute('aria-expanded'), 'true');
+  assertNoFrame(win, bash, 'open');
   hdr.click();
   assert.ok(bash.classList.contains('collapsed'), 'a second click folds it');
   console.log('  ok - no event panel header starts with a chevron');
+}
+
+/** No border, whatever rule reaches it, on any side of the `state` panel. */
+function assertNoFrame(win, panel, state) {
+  const cs = win.getComputedStyle(panel);
+  for (const side of ['top', 'right', 'bottom', 'left']) {
+    assert.strictEqual(
+      cs.getPropertyValue('border-' + side + '-style'),
+      'none',
+      'the ' + state + ' panel draws no ' + side + ' border',
+    );
+  }
 }
 
 function testToolCallHeaderIsFlat(win) {
@@ -90,30 +105,12 @@ function testToolCallHeaderIsFlat(win) {
       assert.strictEqual(cs.getPropertyValue('border-' + side + '-style'), 'none', sel + ' has no ' + side + ' border');
     }
   }
-  // JSDOM drops a `border: 1px solid var(--border)` shorthand from the
-  // computed style (var() in a shorthand), so a frame round the panel
-  // would not show there: the panel's rule and the open panel's card
-  // (a ::before, which jsdom cannot compute) are read from the parsed
-  // stylesheet rules' CSSOM style instead.  .tc shares both rules with
-  // the other panels: the selector lists name them all.
-  const rules = {'.tc': null, '.tc:not(.collapsed)::before': null};
-  for (const sheet of win.document.styleSheets) {
-    for (const rule of sheet.cssRules) {
-      for (const sel of (rule.selectorText || '').split(',')) {
-        if (sel.trim() in rules) rules[sel.trim()] = rule;
-      }
-    }
-  }
-  assert.ok(rules['.tc'], 'main.css declares .tc');
-  assert.strictEqual(rules['.tc'].style.border, '', 'the panel draws no frame');
-  const card = rules['.tc:not(.collapsed)::before'];
-  assert.ok(card, 'main.css declares the open panel card');
-  assert.strictEqual(
-    card.style.background,
-    'var(--panel-tint)',
-    'the open panel shows its content in a card of the shared panel tint',
-  );
-  assert.strictEqual(card.style.border, '', 'the card draws no frame either');
+  // The folded panel draws no frame (the open one: testNoChevronInAnyHeader,
+  // whose clicks leave the header hovered, so it runs last).
+  assertNoFrame(win, out.querySelector('.tc.collapsible'), 'folded');
+  // The open panel's card is a ::before, which jsdom cannot compute: its
+  // fill and the hairline that sets it off are checked in Chromium
+  // (test_remote_panels.py).
   console.log('  ok - the tool call header has no background and no border of its own');
 }
 
@@ -153,23 +150,24 @@ function testBashHeaderMatchesTheOtherToolHeaders(win) {
 
 // Every collapsible header the transcript renders, by its markup, with
 // the weight of its innermost part.  Every step's line reads the same:
-// its title at the medium step, what follows it (the one line a folded
-// panel tells of its content) at the regular one.  A tool's line is
-// regular and holds the tool's name in a span of the medium step; the
-// text of a prompt's, the thoughts' and the Trajectory's header is the
-// title itself.  A label that names what a panel holds (`.tr .rl`, the
-// result label inside a tool-result panel, and the /ask answer's
-// label) is the medium step too.
+// its title at the semibold step (600: strong enough to lead the line,
+// short of bold), what follows it (the one line a folded panel tells
+// of its content) at the regular one.  A tool's line is regular and
+// holds the tool's name in a span of the semibold step; the text of a
+// prompt's, the thoughts' and the Trajectory's header is the title
+// itself, and so is the label of an /ask answer's line.  A label
+// that names what a panel holds (`.tr .rl`, the result label inside a
+// tool-result panel) is the medium step.
 const HEADER_MARKUP = [
   ['<div class="tc-h">Read</div>', '400'],
-  ['<div class="tc-h"><span class="tc-h-name">Read</span></div>', '500'],
+  ['<div class="tc-h"><span class="tc-h-name">Read</span></div>', '600'],
   ['<div class="tr"><span class="rl">Result</span></div>', '500'],
-  ['<div class="system-prompt-h">System prompt</div>', '500'],
-  ['<div class="prompt-h">Prompt</div>', '500'],
-  ['<div class="llm-panel-hdr">Thoughts</div>', '500'],
-  ['<div class="trajectory-h">Trajectory</div>', '500'],
+  ['<div class="system-prompt-h">System prompt</div>', '600'],
+  ['<div class="prompt-h">Prompt</div>', '600'],
+  ['<div class="llm-panel-hdr">Thoughts</div>', '600'],
+  ['<div class="trajectory-h">Trajectory</div>', '600'],
   ['<div class="llm-panel-hdr"><span class="collapse-preview">a thought</span></div>', '400'],
-  ['<span class="ask-answer-label">Answer</span>', '500'],
+  ['<span class="ask-answer-label">Answer</span>', '600'],
   ['<div class="tc-h tc-h-bash">Bash</div>', '400'],
 ];
 

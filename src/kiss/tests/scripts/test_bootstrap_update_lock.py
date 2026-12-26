@@ -36,6 +36,7 @@ through a FIFO gate, and "is the lock held?" is probed with a real
 """
 
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -480,10 +481,8 @@ class InstallLockTest(unittest.TestCase):
             "the reset ran anyway and destroyed the unstashable local state",
         )
 
-    def test_conflicting_local_edit_survives_in_stash_after_pop_fails(self) -> None:
-        # The end-of-run ``git stash pop`` can conflict when a local edit
-        # collides with what upstream changed.  The run still succeeds,
-        # a warning points at the stash, and the edit is recoverable.
+    def _diverge_upstream(self) -> Path:
+        """Give ``data.txt`` v1 to the clone, then rewrite it upstream; return the clone."""
         seed = self.tmp / "seed"
         origin = self.tmp / "origin.git"
         clone = self.home / ".kiss" / "kiss_ai"
@@ -496,6 +495,112 @@ class InstallLockTest(unittest.TestCase):
         _git("add", "data.txt", cwd=seed, env=self.env)
         _git("commit", "-q", "--amend", "--no-edit", cwd=seed, env=self.env)
         _git("push", "-q", "--force", str(origin), "main", cwd=seed, env=self.env)
+        return clone
+
+    def test_unreadable_status_skips_the_destructive_reset(self) -> None:
+        # ``git status`` failing (here on a bad setting) read as a clean tree:
+        # nothing was stashed and the reset destroyed the local edit.
+        clone = self._diverge_upstream()
+        (clone / "data.txt").write_text("my local edit\n")
+        _git("config", "status.showUntrackedFiles", "bogus", cwd=clone, env=self.env)
+        self.release.write_text("")
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("skipping the reset", result.stdout + result.stderr)
+        self.assertEqual((clone / "data.txt").read_text(), "my local edit\n")
+
+    def _stash_list(self, clone: Path) -> list[str]:
+        return subprocess.run(
+            ["git", "-C", str(clone), "stash", "list", "--format=%gs"],
+            env=self.env, capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+
+    def test_only_the_stash_this_run_made_is_restored(self) -> None:
+        # A stash made while the installer ran is the newest at the end:
+        # ``git stash pop`` restored that one instead of the run's own.
+        clone = self._diverge_upstream()
+        (clone / "mine.txt").write_text("my local edit\n")
+        first = self._start()
+        self._wait_for(lambda: self._count("started") == 1, "the installer")
+        (clone / "other.txt").write_text("stashed by somebody else\n")
+        _git("stash", "push", "-q", "-u", "-m", "other", cwd=clone, env=self.env)
+        self.release.write_text("")
+        out, _ = first.communicate(timeout=60)
+        self.assertEqual(first.returncode, 0, out)
+        self.assertEqual((clone / "mine.txt").read_text(), "my local edit\n")
+        self.assertFalse((clone / "other.txt").exists(), "another stash was popped")
+        self.assertEqual(self._stash_list(clone), ["On main: other"])
+
+    def _git_hook_env(self, after: str, command: str) -> dict[str, str]:
+        """Env whose ``git`` runs bash *command* once, after a git run whose
+        arguments start with *after*."""
+        bin_dir = self.tmp / "hook-bin"
+        bin_dir.mkdir()
+        ran = self.tmp / "hook-ran"
+        (bin_dir / "git").write_text(
+            f'#!/bin/bash\n"{shutil.which("git")}" "$@"\nrc=$?\n'
+            f'case "$*" in "{after}"*) [ -e "{ran}" ] || {{ : > "{ran}"\n'
+            f'  PATH="{self.env["PATH"]}" bash -c {shlex.quote(command)}; }} ;; esac\n'
+            'exit $rc\n'
+        )
+        (bin_dir / "git").chmod(0o755)
+        return {"PATH": f"{bin_dir}:{self.env['PATH']}"}
+
+    def test_an_edit_made_during_the_fetch_survives_the_reset(self) -> None:
+        # The tree was found clean before the fetch, and ``reset --hard``
+        # after it threw away what changed in between.
+        clone = self._diverge_upstream()
+        hook = self._git_hook_env("fetch", f"echo 'edit during fetch' > {clone}/data.txt")
+        self.release.write_text("")
+        result = self._run(hook)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("reset to upstream failed", result.stdout + result.stderr)
+        self.assertEqual((clone / "data.txt").read_text(), "edit during fetch\n")
+
+    def test_a_stash_made_in_another_worktree_is_left_where_it_is(self) -> None:
+        # Linked worktrees share the stash list: one stashed right after the
+        # run's own push, or between its finding its entry and dropping it.
+        for after in ("stash push", "stash list --format=%gd %H"):
+            with self.subTest(after=after):
+                self.tearDown()
+                self.setUp()
+                clone = self._diverge_upstream()
+                other = self.tmp / "other-worktree"
+                _git("worktree", "add", "-q", "--detach", str(other), cwd=clone, env=self.env)
+                (clone / "mine.txt").write_text("my local edit\n")
+                hook = self._git_hook_env(
+                    after,
+                    f"cd {other} && echo other > other.txt && git -c user.name=t"
+                    " -c user.email=t@example.com stash push -q -u -m other",
+                )
+                self.release.write_text("")
+                result = self._run(hook)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((clone / "mine.txt").read_text(), "my local edit\n")
+                self.assertFalse((clone / "other.txt").exists(), "another stash was applied")
+                self.assertEqual(self._stash_list(clone), ["On (no branch): other"])
+
+    def test_a_checkout_that_is_a_linked_worktree_is_updated_in_place(self) -> None:
+        # Its .git is a file: the checkout counted as no Git tree and was
+        # deleted, local edits and all, before a replacement existed.
+        clone = self.home / ".kiss" / "kiss_ai"
+        main = self.tmp / "main-clone"
+        clone.rename(main)
+        _git("worktree", "add", "-q", "-b", "wt", str(clone), "origin/main", cwd=main,
+             env=self.env)
+        _git("branch", "-q", "--set-upstream-to", "origin/main", "wt", cwd=main, env=self.env)
+        (clone / "notes.txt").write_text("local notes\n")
+        self.release.write_text("")
+        result = self._run({"GIT_ALLOW_PROTOCOL": "file"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self._count("started"), 1)
+        self.assertEqual((clone / "notes.txt").read_text(), "local notes\n")
+
+    def test_conflicting_local_edit_survives_in_stash_after_pop_fails(self) -> None:
+        # The end-of-run ``git stash pop`` can conflict when a local edit
+        # collides with what upstream changed.  The run still succeeds,
+        # a warning points at the stash, and the edit is recoverable.
+        clone = self._diverge_upstream()
         (clone / "data.txt").write_text("my conflicting local edit\n")
 
         self.release.write_text("")

@@ -6,46 +6,30 @@
 'use strict';
 
 const assert = require('assert');
-const {makePage, send, click} = require('./simplify2_harness');
+const {
+  makePage,
+  send,
+  click,
+  recordTimers,
+  fireTimers,
+} = require('./simplify2_harness');
 
+// The toasts' 5 s auto-dismiss timers are recorded, never armed
+// (recordTimers): a test fires the one it wants.
 function makeDomPage() {
-  // Timers are recorded, never armed: a test fires the one it wants.
-  const scheduledTimeouts = [];
+  let dismissTimers = null;
   const {win, posted} = makePage({
     beforeScripts(win) {
-      const realClearTimeout = win.clearTimeout.bind(win);
-      win.setTimeout = function (callback, delay) {
-        const timeout = {callback, delay, cleared: false};
-        scheduledTimeouts.push(timeout);
-        return timeout;
-      };
-      win.clearTimeout = function (timeout) {
-        if (timeout && typeof timeout === 'object') {
-          timeout.cleared = true;
-          return;
-        }
-        realClearTimeout(timeout);
-      };
+      dismissTimers = recordTimers(win, 5000);
     },
   });
-  return {
-    win,
-    posted,
-    scheduledTimeouts,
-    close: () => win.close(),
-  };
+  return {win, posted, dismissTimers, close: () => win.close()};
 }
 
-function timerDelays(wv) {
-  return wv.scheduledTimeouts.filter(t => !t.cleared).map(t => t.delay);
-}
-
-function latestTimer(wv, delay) {
-  for (let i = wv.scheduledTimeouts.length - 1; i >= 0; i--) {
-    const timeout = wv.scheduledTimeouts[i];
-    if (!timeout.cleared && timeout.delay === delay) return timeout;
-  }
-  return null;
+/** The newest 5 s auto-dismiss timer still armed, or null. */
+function armedDismiss(wv) {
+  const live = wv.dismissTimers.filter(t => !t.cleared && !t.fired);
+  return live.length ? live[live.length - 1] : null;
 }
 
 function testStickyStateRefreshesAfterReusingNotificationId() {
@@ -79,23 +63,23 @@ function testStickyStateRefreshesAfterReusingNotificationId() {
       'reused notification id must expose sticky=false after refresh',
     );
     assert.ok(
-      timerDelays(wv).includes(5000),
+      armedDismiss(wv),
       'transient info notification must schedule a 5s auto-dismiss timer',
     );
 
     toast.dispatchEvent(new wv.win.MouseEvent('mouseenter', {bubbles: true}));
     assert.ok(
-      !timerDelays(wv).includes(5000),
+      !armedDismiss(wv),
       'hovering the toast must clear the transient auto-dismiss timer',
     );
 
     toast.dispatchEvent(new wv.win.MouseEvent('mouseleave', {bubbles: true}));
-    const dismissTimer = latestTimer(wv, 5000);
+    const dismissTimer = armedDismiss(wv);
     assert.ok(
       dismissTimer,
       'leaving a reused now-transient toast must reschedule auto-dismiss using current sticky state',
     );
-    dismissTimer.callback();
+    fireTimers([dismissTimer]);
     assert.ok(
       !wv.win.document.querySelector('.kiss-notification'),
       'running the rescheduled auto-dismiss timer must remove the toast',
@@ -204,7 +188,7 @@ function testRepaintUnderPointerKeepsDismissCleared() {
     const toast = wv.win.document.querySelector('.kiss-notification');
     assert.ok(toast, 'notification must render');
     toast.dispatchEvent(new wv.win.MouseEvent('mouseenter', {bubbles: true}));
-    assert.ok(!timerDelays(wv).includes(5000), 'hover clears the timer');
+    assert.ok(!armedDismiss(wv), 'hover clears the timer');
 
     send(wv.win, Object.assign({}, ev, {message: 'second'}));
     assert.strictEqual(
@@ -213,13 +197,13 @@ function testRepaintUnderPointerKeepsDismissCleared() {
       'the repaint reuses the toast',
     );
     assert.ok(
-      !timerDelays(wv).includes(5000),
+      !armedDismiss(wv),
       'a repaint under the pointer must not re-arm the auto-dismiss',
     );
 
     toast.dispatchEvent(new wv.win.MouseEvent('mouseleave', {bubbles: true}));
     assert.ok(
-      latestTimer(wv, 5000),
+      armedDismiss(wv),
       'leaving the toast arms the auto-dismiss again',
     );
   } finally {
@@ -244,7 +228,7 @@ function testStickyErrorRepaintCancelsTransientDismiss() {
     });
     const toast = win.document.querySelector('.kiss-notification');
     assert.ok(toast, 'notification must render');
-    const transientDismiss = latestTimer(wv, 5000);
+    const transientDismiss = armedDismiss(wv);
     assert.ok(transientDismiss, 'the transient toast armed its 5 s dismiss');
 
     send(win, {
@@ -264,7 +248,7 @@ function testStickyErrorRepaintCancelsTransientDismiss() {
       'the sticky repaint cancels the transient dismiss',
     );
     assert.ok(
-      !timerDelays(wv).includes(5000),
+      !armedDismiss(wv),
       'the sticky repaint arms no new auto-dismiss',
     );
     assert.ok(toast.isConnected, 'the sticky error stays on screen');

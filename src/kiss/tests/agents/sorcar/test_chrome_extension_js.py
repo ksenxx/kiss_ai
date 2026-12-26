@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from patchright.sync_api import sync_playwright
+from patchright.sync_api import Browser, Page, sync_playwright
 
 BACKGROUND_JS = (
     Path(__file__).parents[3] / "agents" / "sorcar" / "chrome_extension" / "background.js"
@@ -65,13 +66,24 @@ TYPE_JS = _extract("KISS_TYPE_JS")
 
 
 @pytest.fixture(scope="module")
-def page():
+def browser() -> Iterator[Browser]:
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        pg = browser.new_page()
+        chromium = p.chromium.launch(headless=True)
+        try:
+            yield chromium
+        finally:
+            chromium.close()
+
+
+@pytest.fixture
+def page(browser: Browser) -> Iterator[Page]:
+    """A fresh TEST_PAGE per test: no test sees what another added to the DOM."""
+    pg = browser.new_page()
+    try:
         pg.set_content(TEST_PAGE)
         yield pg
-        browser.close()
+    finally:
+        pg.close()
 
 
 def _uid_of(snapshot: str, needle: str) -> int:
@@ -249,8 +261,6 @@ def test_a_uid_is_never_reused_for_another_element(page) -> None:
     with pytest.raises(Exception, match=r"no longer exists.*fresh snapshot"):
         page.evaluate(f"({CLICK_JS})({uid})")
     assert page.evaluate("document.body.dataset.action") == ""
-    page.evaluate("document.getElementById('delete-all').remove()")
-    page.evaluate("document.getElementById('delete-account').remove()")
 
 
 def test_click_works_on_svg_controls(page) -> None:
@@ -270,7 +280,6 @@ def test_click_works_on_svg_controls(page) -> None:
     uid = _uid_of(snap, "Remove item")
     assert page.evaluate(f"({CLICK_JS})({uid})") == f'clicked [{uid}] <svg> "Remove item"'
     assert page.evaluate("window.__svg_clicked") is True
-    page.evaluate("document.getElementById('svg-button').remove()")
 
 
 def test_type_text_sets_value_and_fires_framework_events(page) -> None:
@@ -360,7 +369,6 @@ def test_every_editing_host_is_listed_and_typed_into(page) -> None:
     # A field inside an editor is a field: its value is replaced, not typed into.
     page.evaluate(f"({TYPE_JS})({_uid_of(snap, 'Nested field')}, {json.dumps('new value')})")
     assert page.evaluate("document.getElementById('nested').value") == "new value"
-    page.evaluate("document.getElementById('editors').remove()")
 
 
 def test_click_reports_an_element_whose_value_is_a_number(page) -> None:
@@ -378,7 +386,6 @@ def test_click_reports_an_element_whose_value_is_a_number(page) -> None:
     uid = _uid_of(snap, "<progress>")
     assert page.evaluate(f"({CLICK_JS})({uid})") == f'clicked [{uid}] <progress> "0.5"'
     assert page.evaluate("window.__bar_clicks") == 1
-    page.evaluate("document.getElementById('bar').remove()")
 
 
 def test_type_text_rejects_non_text_elements(page) -> None:

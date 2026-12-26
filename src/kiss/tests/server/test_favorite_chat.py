@@ -15,30 +15,17 @@ with real daemons in ``test_machine_history.py``.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
+import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.server.conftest import (
-    make_capturing_server,
-    redirect_persistence,
-    restore_persistence,
-)
+from kiss.tests.server.conftest import make_capturing_server
 
 from .test_history_chat_first_task import _history_sessions
 
 
+@pytest.mark.usefixtures("history_db")
 class TestChatFavorite:
     """The star a user gives a chat is stored, kept and listed."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _stars(self) -> dict[str, bool]:
         """Return what a fresh history page says of each listed task's chat."""

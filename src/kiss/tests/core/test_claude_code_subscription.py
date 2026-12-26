@@ -437,6 +437,49 @@ def test_auth_status_when_the_cli_cannot_run(
     assert "failed" in status["error"]
 
 
+_SAVED_KEY = {"loggedIn": True, "authMethod": "api_key"}
+_NO_LOGIN = {"loggedIn": False, "authMethod": "none"}
+
+
+@pytest.mark.parametrize(
+    ("auth", "exported", "switch"),
+    [
+        (_LOGGED_IN, True, True),
+        (_SAVED_KEY, True, False),
+        (_SAVED_KEY, False, True),
+        (_NO_LOGIN, True, False),
+        (_NO_LOGIN, False, None),
+    ],
+    ids=["subscription", "saved-key", "saved-key-alone", "no-login", "nothing"],
+)
+def test_a_live_test_bills_what_the_host_can_pay_with(
+    fake_claude: _FakeClaude,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    auth: dict[str, Any],
+    exported: bool,
+    switch: bool | None,
+) -> None:
+    """``claude_live_billing``, the fixture of the live ``cc/`` tests, sets the switch.
+
+    On where the CLI has a login to a subscription, off where it has
+    none and a key is exported, and no test where there is neither.  A
+    key the CLI saved at an earlier ``/login`` counts as no login beside
+    an exported key: ``claude auth status`` reports such a key whether
+    or not a turn can still use it, and the live tests of a machine in
+    that state failed with "Not logged in" (2026-12-10 to 2026-12-22).
+    """
+    fake_claude.configure(auth=auth)
+    if not exported:
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
+    if switch is None:
+        with pytest.raises(pytest.skip.Exception, match="not logged in"):
+            request.getfixturevalue("claude_live_billing")
+        return
+    request.getfixturevalue("claude_live_billing")
+    assert config_module.DEFAULT_CONFIG.claude_code_use_subscription is switch
+
+
 def test_apply_config_to_env_mirrors_the_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     """The stored switch reaches ``DEFAULT_CONFIG``; a missing key means the default."""
     monkeypatch.setattr(config_module.DEFAULT_CONFIG, "claude_code_use_subscription", True)

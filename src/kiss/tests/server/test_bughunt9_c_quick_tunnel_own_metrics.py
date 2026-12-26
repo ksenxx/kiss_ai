@@ -87,45 +87,51 @@ class _ForeignHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def _stop_server(httpd: http.server.HTTPServer, thread: threading.Thread) -> None:
+    """Stop *httpd*'s serving loop, close its socket and join *thread*."""
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "foreign metrics server thread did not stop"
+
+
 class TestQuickTunnelPrefersOwnMetricsPort(unittest.TestCase):
     """The stderr-less fallback must return OUR URL, not a foreign one."""
 
     fake_cloudflared = _FAKE_CLOUDFLARED
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        tmpdir = Path(self._tmp.name)
+        # Bind the foreign server first so a skip leaves nothing changed.
+        foreign: http.server.HTTPServer | None = None
+        for port in range(20240, 20260):
+            try:
+                foreign = http.server.HTTPServer(
+                    ("127.0.0.1", port), _ForeignHandler,
+                )
+                break
+            except OSError:
+                continue
+        if foreign is None:
+            self.skipTest("no free port in the 20240-20259 scan range")
+        self.addCleanup(foreign.server_close)
+        thread = threading.Thread(target=foreign.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(_stop_server, foreign, thread)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tmpdir = Path(tmp.name)
         script = tmpdir / "cloudflared"
         script.write_text(self.fake_cloudflared)
         script.chmod(
             script.stat().st_mode
             | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH,
         )
-        self._old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{tmpdir}{os.pathsep}{self._old_path}"
-        self._old_pidfile = ws._CLOUDFLARED_PIDFILE
+        old_path = os.environ.get("PATH", "")
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        os.environ["PATH"] = f"{tmpdir}{os.pathsep}{old_path}"
+        self.addCleanup(setattr, ws, "_CLOUDFLARED_PIDFILE", ws._CLOUDFLARED_PIDFILE)
         ws._CLOUDFLARED_PIDFILE = tmpdir / "cloudflared.pid"
-        self._foreign: http.server.HTTPServer | None = None
-        for port in range(20240, 20260):
-            try:
-                self._foreign = http.server.HTTPServer(
-                    ("127.0.0.1", port), _ForeignHandler,
-                )
-                break
-            except OSError:
-                continue
-        if self._foreign is None:
-            self.skipTest("no free port in the 20240-20259 scan range")
-        threading.Thread(
-            target=self._foreign.serve_forever, daemon=True,
-        ).start()
-
-    def tearDown(self) -> None:
-        os.environ["PATH"] = self._old_path
-        ws._CLOUDFLARED_PIDFILE = self._old_pidfile
-        if self._foreign is not None:
-            self._foreign.shutdown()
-        self._tmp.cleanup()
 
     @pytest.mark.slow
     @posix_only("fake cloudflared is a bash script")

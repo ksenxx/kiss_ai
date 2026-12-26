@@ -27,8 +27,8 @@ from pathlib import Path
 from kiss.agents.sorcar.mcp_servers import (
     MCPServerConfig,
     make_mcp_tools,
-    save_mcp_server,
 )
+from kiss.tests.agents.sorcar.mcp_config_seed import seed_mcp_server
 from kiss.tests.agents.sorcar.test_sorcar_mcp import (  # noqa: F401
     isolated_homes,
 )
@@ -85,7 +85,7 @@ def test_malformed_schema_does_not_break_tool_building(
     script = tmp_path / "badschema.py"
     script.write_text(_MALFORMED_SERVER_SCRIPT, encoding="utf-8")
     project = isolated_homes / "project"
-    save_mcp_server(
+    seed_mcp_server(
         MCPServerConfig(
             name="badschema",
             transport="stdio",

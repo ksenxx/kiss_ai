@@ -17,7 +17,9 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import sys
 import threading
+import time
 from pathlib import Path
 
 import kiss.scripts.update_models as update_models
@@ -79,6 +81,24 @@ def test_sync_catalog_docs_updates_both_files(tmp_path: Path, monkeypatch) -> No
     assert sync_catalog_docs() is False
 
 
+def _sync_into(outcome: list[object]) -> None:
+    """Run ``sync_catalog_docs``; append its result, or the exception it raised."""
+    try:
+        outcome.append(sync_catalog_docs())
+    except BaseException as e:  # handed to the test thread, which asserts on it
+        outcome.append(e)
+
+
+def _in_lock_wait(thread: threading.Thread) -> bool:
+    """Whether *thread* is inside ``lock_exclusive`` (the wait for the file lock)."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    while frame is not None:
+        if frame.f_code.co_name == "lock_exclusive":
+            return True
+        frame = frame.f_back
+    return False
+
+
 def test_sync_catalog_docs_waits_for_the_catalog_writer(tmp_path: Path, monkeypatch) -> None:
     """A sync that starts during a catalog update describes the catalog that update leaves."""
     models, model_info = _copy_repo_files(tmp_path)
@@ -88,15 +108,22 @@ def test_sync_catalog_docs_waits_for_the_catalog_writer(tmp_path: Path, monkeypa
     data = json.loads(model_info.read_text(encoding="utf-8"))
     retired = next(iter(data))
     assert f"- `{retired}`\n" in models.read_text(encoding="utf-8")
-    sync = threading.Thread(target=sync_catalog_docs, daemon=True)
-    with update_models.catalog_lock(model_info):
-        sync.start()
-        sync.join(timeout=1)
-        waited = sync.is_alive()
-        del data[retired]
-        update_models._write_model_info_json(model_info, data)
-    sync.join(timeout=60)
-    assert waited and not sync.is_alive()
+    outcome: list[object] = []
+    sync = threading.Thread(target=_sync_into, args=(outcome,), daemon=True)
+    try:
+        with update_models.catalog_lock(model_info):
+            sync.start()
+            deadline = time.monotonic() + 30
+            while sync.is_alive() and not _in_lock_wait(sync) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            # While this thread holds the lock, the sync can only be waiting for it.
+            assert _in_lock_wait(sync), outcome
+            del data[retired]
+            update_models._write_model_info_json(model_info, data)
+    finally:
+        if sync.ident is not None:
+            sync.join(timeout=60)
+    assert not sync.is_alive() and outcome == [True]
     assert f"- `{retired}`\n" not in models.read_text(encoding="utf-8")
 
 

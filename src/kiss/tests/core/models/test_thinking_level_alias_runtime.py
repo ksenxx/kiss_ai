@@ -205,6 +205,28 @@ def test_saved_endpoint_keeps_the_bundled_thinking_level_after_restart(
     assert _model_thinking_level("gpt-5.6-sol") == "high"
 
 
+def test_a_renamed_alias_is_sent_as_the_base_it_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The settings panel renames an entry whole, its ``alias_of`` included, so a renamed
+    alias still names the model its endpoint knows.  ``-xhigh`` came off the new name
+    instead: ``front-xhigh`` was sent as ``front`` where ``front-high`` was sent as
+    ``vendor-real``.  A name with no entry still loses its ``-xhigh``."""
+    registry = tmp_path / "MY_MODELS.json"
+    monkeypatch.setattr(mi, "USER_MY_MODELS_PATH", registry)
+    endpoint = "http://127.0.0.1:1/v1"
+    fields = {"context_length": 8192, "input_price_per_1M": 1, "output_price_per_1M": 2}
+    alias = {**fields, "alias_of": "vendor-real", "endpoint": endpoint}
+    registry.write_text(json.dumps({f"vendor-real-{level}": alias for level in ("xhigh", "high")}))
+    for level in ("xhigh", "high"):
+        renamed = f"front-{level}"
+        assert mi.save_custom_model(renamed, endpoint, original_name=f"vendor-real-{level}") is None
+        adapter = mi.model(renamed, model_config=mi.custom_model_config(renamed))
+        assert isinstance(adapter, OpenAICompatibleBase)
+        assert adapter._api_model_name == "vendor-real"
+    assert _strip_thinking_alias("vendor-real-xhigh") == "vendor-real"
+
+
 def test_provider_model_name_maps_alias_to_base_wire_id() -> None:
     """The wire model id for every alias is the base provider id."""
     assert _provider_model_name("gpt-5.6-sol-high") == "gpt-5.6-sol"

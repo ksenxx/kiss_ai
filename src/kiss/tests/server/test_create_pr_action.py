@@ -13,7 +13,8 @@ have).
 Not covered, because nothing here may stand in for GitHub:
 
 * a ``gh pr create`` that succeeds and an open pull request that is
-  reused (``pr_flow._reused_or_created``) need a repository on a real
+  reused (``pr_flow._reused_or_created``; only one into the pushed-for
+  base, ``gh pr list --base``) need a repository on a real
   GitHub that the tests could write to;
 * ``_create_pr``'s last-resort ``except`` needs git, gh or the
   description writer to raise, which none does on any input.
@@ -50,6 +51,7 @@ from kiss.server import pr_flow
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
 from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
+from kiss.tests.server.conftest import run_git_checked
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_remote_machine_settings import REPLY_SECONDS, RemoteMachineCase
 
@@ -66,9 +68,21 @@ GH_LOGIN_ENV = (
 
 
 def _git(cwd: Path, *args: str) -> str:
-    result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
-    assert result.returncode == 0, f"git {args}: {result.stderr}"
-    return result.stdout.strip()
+    """Run git in *cwd* (bounded by ``run_git``'s timeout); return its stripped stdout."""
+    return run_git_checked(cwd, *args).strip()
+
+
+def _gh_logged_in() -> bool:
+    """Whether a ``gh`` here is logged in; a host that does not answer in 30 s is no login."""
+    if shutil.which("gh") is None:
+        return False
+    try:
+        return subprocess.run(
+            ["gh", "auth", "status"], capture_output=True, stdin=subprocess.DEVNULL,
+            check=False, timeout=30,
+        ).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def _commit(work: Path, name: str, message: str) -> None:
@@ -139,7 +153,17 @@ async def _press(
     """
     cmd = {"type": "createPrAction", "tabId": tab, "workDir": str(work), **fields}
     case.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-    await case.writer.drain()
+    async with asyncio.timeout(REPLY_SECONDS):
+        await case.writer.drain()
+    return await _answer(case, tab)
+
+
+async def _answer(case: Any, tab: str = TAB) -> list[dict[str, Any]]:
+    """Read what *case*'s connection is told about a press of *tab*.
+
+    Returns:
+        The press's toasts in order and, last, its ``pr_done``.
+    """
     seen: list[dict[str, Any]] = []
     async with asyncio.timeout(REPLY_SECONDS):
         while not seen or seen[-1]["type"] != "pr_done":
@@ -382,6 +406,10 @@ class TestCreatePr(_NoGhLogin, _DaemonCase):
                         assert not press.done(), press.result()
                         await asyncio.sleep(0.01)
                     await asyncio.to_thread(_git_under_the_lock, work, *git_step)
+            except BaseException:
+                press.cancel()
+                await asyncio.gather(press, return_exceptions=True)
+                raise
             finally:
                 pause.release()
             return await press
@@ -582,8 +610,9 @@ class TestCreatePr(_NoGhLogin, _DaemonCase):
             close_timeout=2.0,
         )
         self.addAsyncCleanup(ws.close)
-        await ws.send(json.dumps({"type": "auth", "token": endpoint.token, "link": True}))
-        self.assertEqual(json.loads(await ws.recv())["type"], "auth_ok")
+        async with asyncio.timeout(REPLY_SECONDS):
+            await ws.send(json.dumps({"type": "auth", "token": endpoint.token, "link": True}))
+            self.assertEqual(json.loads(await ws.recv())["type"], "auth_ok")
         link = SimpleNamespace(reader=LocalReader(ws), writer=LocalWriter(ws))
 
         seen = await _press(link, work)
@@ -604,12 +633,19 @@ class TestCreatePr(_NoGhLogin, _DaemonCase):
             self.skipTest("RLIMIT_NPROC cannot starve Thread.start on this host")
         work, bare = _repo(self.root, "starved")
         _branch(work, "f", "Add f")
-        cmd = {"type": "createPrAction", "tabId": TAB, "workDir": str(work)}
+        (page,) = self.server._printer._conn_endpoints
+        cmd = {"type": "createPrAction", "tabId": TAB, "workDir": str(work), "connId": page}
 
         # Thread exhaustion for real: threads count against the lowered limit.
-        with nproc_limit_lowered_to_one(), self.assertRaises(RuntimeError):
+        with nproc_limit_lowered_to_one():
             self.server._agent_server._handle_command(cmd)
 
+        # The pressing connection alone is told why (in the interpreter's
+        # words), so its button stops spinning.
+        seen = await _answer(self)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(_outcome(seen[0])[:3], (False, False, ""))
+        self.assertRegex(seen[0]["message"], "^The press could not start: .+")
         # Nothing was pushed, and the tab is not left refusing the next press.
         self.assertEqual(_git(bare, "branch", "--format=%(refname:short)"), "main")
         self.assertTrue((await _press(self, work))[-1]["success"])
@@ -624,10 +660,7 @@ class TestCreatePrWithGhLoggedIn(_DaemonCase):
         monkeypatch.setenv("GH_REPO", f"{NO_SUCH_OWNER}/gh-env")
 
     async def test_gh_is_asked_about_the_pushed_repository_and_its_failure_kept(self) -> None:
-        logged_in = shutil.which("gh") is not None and subprocess.run(
-            ["gh", "auth", "status"], capture_output=True, check=False,
-        ).returncode == 0
-        if not logged_in:
+        if not await asyncio.to_thread(_gh_logged_in):
             self.skipTest("needs a gh that is logged in on this machine")
         # origin is on github.com (git pushes to the bare repository here).  gh's
         # own settings name two other repositories: the one in its environment

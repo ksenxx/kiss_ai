@@ -11,19 +11,21 @@ locks; nothing is mocked.
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections.abc import Iterator
 
 import pytest
 
-from kiss.core.locked import ACQUIRE_SLICE_SECONDS, LockTimeoutError, locked, locked_call
+from kiss.core.locked import LockTimeoutError, locked, locked_call
+from kiss.tests.core.test_locked_call_sliced_acquire_wave2 import _BOUND, SliceWatch
 
 
 def _hold(lock: threading.RLock, taken: threading.Event, release: threading.Event) -> None:
     with lock:
         taken.set()
-        release.wait(10)
+        release.wait(_BOUND)
 
 
 @pytest.fixture
@@ -33,12 +35,13 @@ def held_lock() -> Iterator[tuple[threading.RLock, threading.Event]]:
     taken, release = threading.Event(), threading.Event()
     holder = threading.Thread(target=_hold, args=(lock, taken, release), daemon=True)
     holder.start()
-    assert taken.wait(5)
     try:
+        assert taken.wait(_BOUND)
         yield lock, release
     finally:
         release.set()
-        holder.join(5)
+        holder.join(_BOUND)
+    assert not holder.is_alive()
 
 
 def _record(calls: list[str], name: str) -> str:
@@ -55,9 +58,10 @@ def test_a_held_lock_times_out_without_running_fn(
     started = time.monotonic()
     with pytest.raises(LockTimeoutError, match="held for 0.3s"):
         locked_call(lock, _record, calls, "late", acquire_timeout=0.3)
-    assert 0.25 <= time.monotonic() - started < 0.3 + ACQUIRE_SLICE_SECONDS
+    # A watchdog, not a latency bound: a descheduled test thread must not fail it.
+    assert 0.25 <= time.monotonic() - started < _BOUND / 2
     assert calls == []
-    assert not lock.acquire(timeout=0)
+    assert not lock.acquire(timeout=0), "the timeout must come while the holder holds"
 
 
 def test_zero_takes_a_free_lock_and_refuses_a_held_one(
@@ -77,11 +81,29 @@ def test_a_lock_freed_within_the_bound_is_taken(
 ) -> None:
     """A wait longer than one slice keeps trying until the holder lets go."""
     lock, release = held_lock
-    threading.Timer(ACQUIRE_SLICE_SECONDS + 0.2, release.set).start()
+    watch = SliceWatch(lock)
     calls: list[str] = []
-    assert locked_call(lock, _record, calls, "taken", acquire_timeout=5.0) == "taken"
+    taker = threading.Thread(target=_take_watched, args=(lock, watch, calls), daemon=True)
+    taker.start()
+    try:
+        assert watch.failed_slice.wait(_BOUND), "the taker never tried the held lock"
+        assert calls == []
+    finally:
+        release.set()
+        taker.join(_BOUND)
+    assert not taker.is_alive()
     assert calls == ["taken"]
-    assert not lock._is_owned()  # type: ignore[attr-defined]
+    assert lock.acquire(timeout=0), "the taker leaked the lock"
+    lock.release()
+
+
+def _take_watched(lock: threading.RLock, watch: SliceWatch, calls: list[str]) -> None:
+    """Take *lock* through a bounded ``locked_call`` with *watch* observing its slices."""
+    sys.setprofile(watch)
+    try:
+        locked_call(lock, _record, calls, "taken", acquire_timeout=_BOUND)
+    finally:
+        sys.setprofile(None)
 
 
 def test_a_reentrant_take_ignores_the_bound() -> None:

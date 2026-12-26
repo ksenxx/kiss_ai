@@ -14,10 +14,9 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
+const {mediaPath} = require('./mediaFiles');
 
-const MEDIA = path.join(__dirname, '..', 'media');
-const MAIN_CSS = path.join(MEDIA, 'main.css');
+const MAIN_CSS = mediaPath('main.css');
 
 // Names of the design tokens (see the "Design tokens" block in main.css).
 const TOKEN_NAME =
@@ -63,7 +62,7 @@ function inlineDesignTokens(css) {
  * matching prelude becomes `@media screen`.
  */
 function installTokenisedCss(win, name, {applyMedia} = {}) {
-  let css = inlineDesignTokens(fs.readFileSync(path.join(MEDIA, name), 'utf8'));
+  let css = inlineDesignTokens(fs.readFileSync(mediaPath(name), 'utf8'));
   if (applyMedia) {
     css = css.replace(/@media ([^{]+)\{/g, (m, prelude) =>
       applyMedia.test(prelude) ? '@media screen {' : m,

@@ -31,7 +31,8 @@ next read (:func:`open_recommendations`, what the right sidebar's
 RECOMMENDATIONS subpanel and ``/good_morning`` show).  A click on a row
 of the subpanel is recorded with the lists shown
 (:mod:`kiss.agents.seas.recommendations.feedback`), which is what the
-next run learns from.
+next run learns from.  A suggestion the subpanel's card has shown is
+deleted one turn of the card later (:func:`drop_recommendation`).
 """
 
 from __future__ import annotations
@@ -48,9 +49,9 @@ from typing import Any
 
 from kiss.agents.seas.base.base_sea import WorkerSea
 from kiss.agents.seas.recommendations.feedback import (
-    LOCK_TIMEOUT,
     extend_list,
     forget_list,
+    home_lock,
     load_feedback,
     record_list,
 )
@@ -58,8 +59,8 @@ from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.history_columns import CRON_TASK_MARKER
 from kiss.agents.third_party_agents.auth_status import probe_statuses
 from kiss.agents.third_party_agents.recent_messages import read_recent_messages
+from kiss.core import guest, tool_interrupt
 from kiss.core.config import kiss_home, machine_home
-from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.memoryfield.tools import MemoryTools
 from kiss.core.utils import atomic_write_text
 from kiss.server import access
@@ -113,6 +114,25 @@ OWN_SEA_PREFIXES = ("recommendations", "cron_prompt")
 PROMPT = f"Suggest {RECOMMENDATION_COUNT} tasks from my recent work and my connected apps."
 """Every run's task text (a run outside the daemon has no ``sea`` column to drop it by)."""
 
+MEMORY_STEP = (
+    "2. When apps are connected, call `memory_pull` once or twice (e.g. "
+    "`memory_pull(\"tasks done with <app>\")`) to learn what the user actually did in those "
+    "apps before; a memory tool error or an empty memory just means there is no such "
+    "record.\n"
+)
+"""Step 2 of the procedure: what the user did in the apps before, found by the memory's search."""
+
+GUEST_MEMORY_STEP = (
+    "2. When apps are connected, call `memory_list` once and `memory_read` on the one or "
+    "two pages about those apps to learn what the user actually did in those apps before; "
+    "a memory tool error or an empty memory just means there is no such record.\n"
+)
+"""Step 2 for a guest of the machine, whose run has no search (:func:`memory_read_tools`).
+
+Like the owner's step it stays in the procedure where memory is off and no memory tool is
+offered: its last sentence says what the error of a memory tool means.
+"""
+
 SYSTEM_PROMPT = (
     "You suggest the user's next tasks for their AI assistant.\n\n"
     "1. Gather, calling each of these once (all four in your first step when you can):\n"
@@ -131,11 +151,8 @@ SYSTEM_PROMPT = (
     "what became of them, and, for each list you stored lately, how many tasks the user "
     "started while it was on show and, when there were any, which of its suggestions were "
     "left alone.\n"
-    "2. When apps are connected, call `memory_pull` once or twice (e.g. "
-    "`memory_pull(\"tasks done with <app>\")`) to learn what the user actually did in those "
-    "apps before; a memory tool error or an empty memory just means there is no such "
-    "record.\n"
-    f"3. Choose {RECOMMENDATION_COUNT} suggestions, each grounded in a listed task or "
+    + MEMORY_STEP
+    + f"3. Choose {RECOMMENDATION_COUNT} suggestions, each grounded in a listed task or "
     "message:\n"
     "   - from the tasks: finish what failed or was stopped, the next step after a success, "
     "a check the changed area now needs, a repeated chore that could be automated;\n"
@@ -193,6 +210,11 @@ SYSTEM_PROMPT = (
 """
 )
 
+GUEST_SYSTEM_PROMPT = SYSTEM_PROMPT.replace(MEMORY_STEP, GUEST_MEMORY_STEP).replace(
+    "memory_pull", "memory_read"
+)
+"""The procedure as a guest of the machine is given it: it names the memory tools a guest has."""
+
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
@@ -202,9 +224,9 @@ def recommendations_file() -> Path:
     return kiss_home() / "recommendations.json"
 
 
-def _lock() -> contextlib.AbstractContextManager[bool]:
+def _lock() -> contextlib.AbstractContextManager[None]:
     """The inter-process lock every change of the stored list is made under."""
-    return exclusive_file_lock(recommendations_file().with_suffix(".lock"), timeout=LOCK_TIMEOUT)
+    return home_lock(recommendations_file().with_suffix(".lock"))
 
 
 def _publish(generated: float, tasks: list[str], added: list[str]) -> None:
@@ -263,7 +285,10 @@ def load_recommendations() -> dict[str, Any]:
 
 def _plain(text: str, limit: int) -> str:
     """Collapse *text* (possibly HTML) to one line of at most *limit* chars."""
-    flat = _WS_RE.sub(" ", _TAG_RE.sub(" ", text)).strip()
+    # A tag ends at a ">", so the pattern is tried up to the last one only: at a "<"
+    # that no ">" follows it reads to the end of the text, at every such "<" again.
+    end = text.rfind(">") + 1
+    flat = _WS_RE.sub(" ", _TAG_RE.sub(" ", text[:end]) + text[end:]).strip()
     return flat if len(flat) <= limit else flat[: limit - 1].rstrip() + "…"
 
 
@@ -305,14 +330,23 @@ def user_tasks(results: bool = True) -> list[dict[str, object]]:
 
     The top-level rows of whoever the calling code runs for
     (:func:`kiss.agents.sorcar.persistence.user_tasks_since`) without
-    the automations (:func:`_is_automation`).
+    the automations (:func:`_is_automation`).  A guest's scheduled run
+    works in a folder of the guest's like any task of theirs, not under
+    ``<home>/cron/``: it is left out by the mark its row carries
+    (``task_history.is_cron``).  The owner's rows are told apart as
+    they were, by :func:`_is_automation` alone, which does not know an
+    ``in_chat`` job of an ordinary prompt that works in a folder of
+    its own.
 
     Args:
         results: Whether the rows carry the result texts; a caller that
             only compares requests and states passes ``False``.
     """
+    own_sql, own_params = access.caller_rows_sql()
+    if guest.active():
+        own_sql += "AND is_cron = 0 "
     rows = persistence.user_tasks_since(
-        time.time() - MAX_DAYS * 86400, access.caller_rows_sql(), results=results,
+        time.time() - MAX_DAYS * 86400, (own_sql, own_params), results=results,
     )
     return [row for row in rows if not _is_automation(row)]
 
@@ -409,10 +443,13 @@ def open_recommendations() -> dict[str, Any]:
     asked for (:func:`taken`) is deleted from the file, not only left
     out of the answer: it stays away when that task is deleted from
     the history later.  While the store cannot be changed (another
-    process holds its lock for :data:`LOCK_TIMEOUT` seconds, or the
-    file cannot be written) the answer leaves the suggestion out all
-    the same, and a later read deletes it.  What the sidebar and
-    ``/good_morning`` show.
+    process holds its lock for
+    :data:`~kiss.agents.seas.recommendations.feedback.LOCK_TIMEOUT`
+    seconds, the file cannot be written, or the list is a guest's whose
+    store has been closed since the command that asked,
+    :func:`~kiss.agents.seas.recommendations.feedback.home_lock`) the
+    answer leaves the suggestion out all the same, and a later read
+    deletes it.  What the sidebar and ``/good_morning`` show.
 
     Returns:
         ``{"generatedAt": float, "tasks": list[str]}``.
@@ -424,11 +461,45 @@ def open_recommendations() -> dict[str, Any]:
     with contextlib.suppress(OSError), _lock():
         # Read both again: a run may have stored a new list, and the user
         # started a task, while this reader waited for its turn.
-        stored = load_recommendations()
+        stored = _stored()
+        added = stored.pop("added")
         still_open = _still_open(stored)
         if still_open != stored:
-            _publish(still_open["generatedAt"], still_open["tasks"], _stored()["added"])
+            _publish(still_open["generatedAt"], still_open["tasks"], added)
     return still_open
+
+
+def drop_recommendation(task: str) -> bool:
+    """Delete the suggestion *task* from the stored list.
+
+    For a suggestion the sidebar's card has had on show and kept for
+    one more turn (the page's ``recommendationSeen``): the reader saw
+    it and left it alone, so it gives way to the others.  The sentence
+    is found as requests are compared, whatever its case and spacing
+    (:func:`_key`).  The list keeps the time of its run and its added
+    suggestions; nothing is written when it does not hold the
+    sentence.  The click record keeps the lists the suggestion was
+    shown in, so the next run learns that it was left alone.
+
+    Args:
+        task: The sentence, as the list showed it.
+
+    Returns:
+        Whether the list held it.
+
+    Raises:
+        OSError: The store is another writer's for more than
+            :data:`~kiss.agents.seas.recommendations.feedback.LOCK_TIMEOUT`
+            seconds (a ``TimeoutError``), or the list cannot be written.
+    """
+    key = _key(task)
+    with _lock():
+        stored = _stored()
+        kept = [held for held in stored["tasks"] if _key(held) != key]
+        if len(kept) == len(stored["tasks"]):
+            return False
+        _publish(stored["generatedAt"], kept, stored["added"])
+    return True
 
 
 def connected_apps() -> str:
@@ -436,7 +507,9 @@ def connected_apps() -> str:
 
     Probes every installed channel agent in a subprocess (up to about
     45 seconds); an app whose probe failed or timed out counts as not
-    connected.
+    connected.  For a guest of the machine the probe builds and asks
+    the apps a guest may run, and no other
+    (:func:`~kiss.agents.third_party_agents.auth_status.all_channel_statuses`).
 
     Returns:
         ``"Connected apps: Gmail, Google Calendar."`` or ``"No
@@ -486,7 +559,8 @@ class Readers:
         One line per task: how long ago it started, the directory it ran
         in, its state (ok / failed / running / stopped, see :func:`_state`),
         the request and the first line of the result.  Sub-agents, side
-        channels, cron runs and earlier runs of this agent are left out,
+        channels and the automations (cron runs and earlier runs of this
+        agent, as :func:`user_tasks` tells them) are left out,
         and so is a failed or stopped attempt at a request the user made
         again in the same directory (the newer run tells what became of
         it); at most the newest :data:`MAX_TASKS` remaining tasks are
@@ -615,7 +689,8 @@ class Readers:
                 "suggestion"
             )
         for entry, end in zip(reversed(lists), reversed(ends)):
-            # A sentence a list holds twice is one suggestion of it.
+            # A sentence a list holds twice is one suggestion of it (a list recorded
+            # before a run's repeated sentence was refused may hold one).
             tasks = list(dict.fromkeys(entry["tasks"]))
             unopened = [task for task in tasks if task not in opened]
             beside = sum(entry["at"] <= at < end for at in started)
@@ -629,13 +704,22 @@ class Readers:
 
 
 def memory_read_tools() -> list[Callable[..., Any]]:
-    """Return read-only tools over the user's general memory, or none when memory is off.
+    """Return the tools that read the user's general memory, or none when memory is off.
 
     ``memory_search``, ``memory_pull`` and ``memory_read`` of a
     :class:`MemoryTools` on the configured memory root (see
     :func:`kiss.agents.sorcar.sorcar_agent._memory_settings`); the
     general memory is where the user's work in third-party apps is
     recorded, so the domain memories of repositories are not attached.
+
+    A guest of the machine (:mod:`kiss.core.guest`) is given
+    ``memory_list`` and ``memory_read``, which read the pages and write
+    nothing.  A search keeps an index beside the pages, written by a
+    thread that goes on when the run is stopped
+    (:meth:`MemoryTools.search`).  That thread holds the guest's store
+    for each write and writes nothing into a store that is closed
+    (:func:`kiss.core.guest.store_open`); the guest's run is kept to
+    the two reading tools all the same, so it writes no index at all.
     """
     from kiss.agents.sorcar.sorcar_agent import _memory_settings
 
@@ -643,6 +727,8 @@ def memory_read_tools() -> list[Callable[..., Any]]:
     if not enabled:
         return []
     memory = MemoryTools(root)
+    if guest.active():
+        return [memory.memory_list, memory.memory_read]
     return [memory.memory_search, memory.memory_pull, memory.memory_read]
 
 
@@ -650,24 +736,26 @@ def save_recommendations(tasks: list[str]) -> str:
     """Store the suggested tasks for the sidebar's RECOMMENDATIONS subpanel.
 
     One run at a time (``<home>/recommendations.lock``) records its list
-    for the click report and then publishes it: the lists are recorded
-    in the order they go on show, each dated when it is recorded, and
-    the one on show is in the record.  The run compares its list with
-    the user's tasks once its turn has come, and a list that cannot be
-    published leaves the record again: it was never on show.  The
-    list of the run before gives way to this one; the suggestions that
-    were added to the stored list (:func:`add_recommendations`) stay,
-    after this run's, but for the ones this run makes too and for what
-    is more than :data:`MAX_RECOMMENDATIONS` in all.
+    for the click report and then publishes it
+    (:func:`_record_and_publish`): the lists are recorded in the order
+    they go on show, each dated when it is recorded, and the one on
+    show is in the record.  The run compares its list with the user's
+    tasks once its turn has come.  The list of the run before gives
+    way to this one; the suggestions that were added to the stored
+    list (:func:`add_recommendations`) stay, after this run's, but for
+    the ones this run makes too and for what is more than
+    :data:`MAX_RECOMMENDATIONS` in all.
 
     Args:
         tasks: Exactly fifty non-empty one-sentence task prompts of at most
-            :data:`MAX_SENTENCE_CHARS` characters each.
+            :data:`MAX_SENTENCE_CHARS` characters each, no two of them
+            the same but for case and spacing (:func:`_key`).
 
     Returns:
         ``"Saved 50 recommendations."`` or an error describing what to fix
         (the over-long sentences are named with their lengths, so the
-        model never has to count characters itself; the sentences a
+        model never has to count characters itself; a sentence given
+        twice is named with the one it repeats; the sentences a
         task of the user's already asked for are named with that
         task's state, see :func:`taken`).
     """
@@ -686,6 +774,18 @@ def save_recommendations(tasks: list[str]) -> str:
             f"Error: shorten these to at most {MAX_SENTENCE_CHARS} characters and call "
             f"again with all {RECOMMENDATION_COUNT}: {', '.join(too_long)}."
         )
+    first: dict[str, int] = {}
+    twice = [
+        f"#{index + 1} (#{first[key] + 1})"
+        for index, key in enumerate(map(_key, cleaned))
+        if first.setdefault(key, index) != index
+    ]
+    if twice:
+        return (
+            "Error: these repeat an earlier sentence of the list (each is named with the "
+            f"one it repeats); replace them and call again with all {RECOMMENDATION_COUNT}: "
+            f"{', '.join(twice)}."
+        )
     # One run at a time: a scheduled run and a manual one may overlap, and the
     # run that records its list first must also be the first to show it.
     with _lock():
@@ -699,19 +799,37 @@ def save_recommendations(tasks: list[str]) -> str:
                 "task that asked for it); replace them and call again with all "
                 f"{RECOMMENDATION_COUNT}: {', '.join(repeated)}."
             )
-        keys = {_key(task) for task in cleaned}
-        added = [task for task in _stored()["added"] if _key(task) not in keys]
-        # Recorded before it is on show: a click on one of its rows finds the list.
-        # The record dates it, after this run's wait for its turn: a task the user
-        # started in that wait was started beside the list on show then.  The added
-        # suggestions are in the record already, with the list they joined.
-        at = record_list(cleaned)
-        try:
-            _publish(at, (cleaned + added)[:MAX_RECOMMENDATIONS], added)
-        except BaseException:
-            forget_list(at)
-            raise
+        added = [task for task in _stored()["added"] if _key(task) not in first]
+        # One step for a Stop, which is thrown once both files are written (the wait
+        # for the record is one for a click's write, LOCK_TIMEOUT seconds at most):
+        # thrown between the two writes, it left a recorded list that was never
+        # shown, or took the list on show out of the record.
+        tool_interrupt.call_without_injection(_record_and_publish, cleaned, added)
     return f"Saved {RECOMMENDATION_COUNT} recommendations."
+
+
+def _record_and_publish(tasks: list[str], added: list[str]) -> None:
+    """Record the list *tasks* for the click report, then publish it ahead of *added*.
+
+    Recorded before it is on show: a click on one of its rows finds the
+    list.  The record dates it, after the run's wait for its turn: a
+    task the user started in that wait was started beside the list on
+    show then.  The added suggestions are in the record already, with
+    the list they joined.  A list that cannot be published leaves the
+    record again: it was never on show.
+    """
+    at = record_list(tasks)
+    try:
+        _publish(at, (tasks + added)[:MAX_RECOMMENDATIONS], added)
+    except BaseException:
+        forget_list(at)
+        raise
+
+
+def _unrecorded(tasks: list[str]) -> bool:
+    """Whether the list recorded last lacks one of the suggestions *tasks*."""
+    lists = load_feedback()["lists"]
+    return not set(tasks) <= set(lists[-1]["tasks"] if lists else ())
 
 
 def add_recommendations(tasks: list[str]) -> int:
@@ -731,11 +849,13 @@ def add_recommendations(tasks: list[str]) -> int:
     click report takes the suggestions as part of the list on show
     (:func:`~kiss.agents.seas.recommendations.feedback.extend_list`),
     once they are published: none is recorded that was never shown.
-    Nothing is written when the list stays as it is.  The next run
-    stores its own list ahead of the added suggestions and keeps them
-    (:func:`save_recommendations`): one leaves the list when the user
-    runs it (:func:`open_recommendations`) or when newer ones push it
-    off the end.
+    Nothing is written when the list stays as it is and its record
+    holds the suggestions; a call that published them and could not
+    record them (see Raises) records them when it is made again.  The
+    next run stores its own list ahead of the added suggestions and
+    keeps them (:func:`save_recommendations`): one leaves the list
+    when the user runs it (:func:`open_recommendations`) or when newer
+    ones push it off the end.
 
     Args:
         tasks: One-sentence task prompts.
@@ -747,7 +867,8 @@ def add_recommendations(tasks: list[str]) -> int:
         OSError: The store is another writer's for more than
             :data:`~kiss.agents.seas.recommendations.feedback.LOCK_TIMEOUT`
             seconds (a ``TimeoutError``), or the list or the click
-            record cannot be written.
+            record cannot be written.  A call that the record ended
+            this way has put its suggestions on show.
     """
     with _lock():
         stored = _stored()
@@ -762,8 +883,12 @@ def add_recommendations(tasks: list[str]) -> int:
         rest = [task for task in stored["tasks"] if _key(task) not in first]
         listed = (leading + rest)[:MAX_RECOMMENDATIONS]
         added = [task for task in listed if task in leading or task in stored["added"]]
-        if (listed, added) != (stored["tasks"], stored["added"]):
+        changed = (listed, added) != (stored["tasks"], stored["added"])
+        if changed:
             _publish(stored["generatedAt"] or time.time(), listed, added)
+        # A list that stays as it is may be ahead of its record: the call that put these
+        # rows on show could not record them, and is made again.
+        if changed or _unrecorded(leading):
             extend_list(leading, MAX_RECOMMENDATIONS)
     return len(first.keys() - held.keys())
 
@@ -785,15 +910,15 @@ class RecommendationsSea(WorkerSea):
         )
 
     def system_prompt(self, system_prompt: str) -> str:
-        """Replace the assistant's system prompt with the suggestion procedure."""
-        return SYSTEM_PROMPT
+        """Replace the assistant's system prompt with the procedure for whoever runs the agent."""
+        return GUEST_SYSTEM_PROMPT if guest.active() else SYSTEM_PROMPT
 
     def prompt(self, task: str) -> str:
         """Ignore *task*: every run suggests from the history, the apps, the clicks and memory."""
         return PROMPT
 
     def tools(self, tools: list[Callable[..., Any]]) -> list[Callable[..., Any]]:
-        """The readers of history, apps, messages and clicks, read-only memory and the store.
+        """The readers of history, apps, messages, clicks and memory, and the store.
 
         The three listings are those of one :class:`Readers`, made here
         for the run: their ages share its clock.  ``tool_profile`` is

@@ -4,7 +4,7 @@
 // add your name here
 //
 // End-to-end (JSDOM) tests: the working directory drop-down of the
-// bottom strip follows the MACHINE the active tab runs its tasks on.
+// top strip follows the MACHINE the active tab runs its tasks on.
 //
 // * a tab bound to a registered machine lists THAT machine's working
 //   directory and the directories selected there so far (the daemon's
@@ -44,11 +44,12 @@ const {
   currentDir,
   pick,
   errorNotifications,
+  pickProject,
+  pressSend,
 } = require('./workdir_helpers');
 const {
   pickMachine,
   stripButton,
-  typeInto,
   click,
   recordTimers,
   fireTimers,
@@ -98,12 +99,6 @@ function boot(opts) {
   send(made.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
   made.posted.length = 0;
   return made;
-}
-
-/** Type *text* in the composer and press Send. */
-function pressSend(win, text) {
-  typeInto(win, byId(win, 'task-input'), text);
-  click(win, byId(win, 'send-btn'));
 }
 
 /** Where each task sent so far runs: its machine and its folder there. */
@@ -192,7 +187,7 @@ function testAMachinePickListsTheMachinesDirectories() {
 }
 
 function testAPickOnTheMachineGoesToTheMachine() {
-  const {win, posted} = boot();
+  const {win, posted, setLive} = boot();
   pickMachine(win, 'gpu-box');
   send(win, BOX_DIRS);
   posted.length = 0;
@@ -290,6 +285,24 @@ function testAPickOnTheMachineGoesToTheMachine() {
     'a refused check sends nothing',
   );
   assert.strictEqual(errorNotifications(win).length, 2);
+  // A pick checked just as the connection goes is not queued for a
+  // later one, where it would land after its check gave it up: it is
+  // refused at once, and its check is over (no timeout report later).
+  const timers = recordTimers(win, 10000);
+  pick(win, '/srv/proj');
+  token = msgs(posted, 'listDir')[2].token;
+  setLive(false);
+  send(win, {
+    type: 'dirListing',
+    token: token,
+    path: '/srv/proj',
+    machine: 'gpu-box',
+    entries: [],
+  });
+  assert.strictEqual(msgs(posted, 'setWorkDir').length, 1, 'nothing queued');
+  assert.ok(errorNotifications(win)[0].includes('unreachable'));
+  fireTimers(timers);
+  assert.strictEqual(errorNotifications(win).length, 3, 'no late timeout');
 }
 
 function testChooseOnTheMachineBrowsesItsFolders() {
@@ -529,16 +542,6 @@ function testAMachineDirectoryNobodySelectedIsNotListed() {
   });
   assert.strictEqual(optionLabels(win)[0], '/work/boot');
   assert.strictEqual(currentDir(win), '/work/boot');
-}
-
-/**
- * Put the new chat on screen, a chat of this machine, in project *id*;
- * '' takes it out of its project.
- */
-function pickProject(win, id) {
-  const select = byId(win, 'chat-project');
-  select.value = id;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
 }
 
 /** Pick /srv/other on gpu-box; returns the check sent there, unanswered. */

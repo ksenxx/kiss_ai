@@ -6,9 +6,7 @@
 
 from __future__ import annotations
 
-import shutil
-import tempfile
-from pathlib import Path
+import re
 from typing import Any, cast
 
 import kiss.agents.sorcar.persistence as th
@@ -17,21 +15,8 @@ from kiss.agents.sorcar.persistence import (
     _add_task,
     _save_task_result,
 )
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve
-
-
-def _redirect(tmpdir: str) -> tuple:
-    """Redirect DB to a temp dir and reset the singleton connection."""
-    old = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = Path(tmpdir) / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    return old
-
-
-def _restore(saved: tuple) -> None:
-    (th._DB_PATH, th._KISS_DIR) = saved
 
 
 def _seed_chat(n: int) -> str:
@@ -43,17 +28,18 @@ def _seed_chat(n: int) -> str:
     return chat_id
 
 
-class TestBuildChatPromptTruncation:
+def _entries(prompt: str) -> list[str]:
+    """Return the body lines of the prompt's ``### Task``/``### Result`` blocks, in order."""
+    return re.findall(r"^### (?:Task|Result) \d+\n(.*)$", prompt, re.M)
+
+
+def _seeded(kept: list[int]) -> list[str]:
+    """Return the entries :func:`_seed_chat` wrote for the tasks *kept*, in order."""
+    return [line for i in kept for line in (f"task {i}", f"result {i}")]
+
+
+class TestBuildChatPromptTruncation(TempDbTestBase):
     """Tests for the MAX_TASKS truncation in build_chat_prompt."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_max_tasks_constant_is_ten(self) -> None:
         """Document the truncation budget — change here if MAX_TASKS changes."""
@@ -75,7 +61,7 @@ class TestBuildChatPromptTruncation:
         for i in range(1, 6):
             assert f"### Task {i}\ntask {i}" in out
             assert f"### Result {i}\nresult {i}" in out
-        assert "### Task 6" not in out
+        assert _entries(out) == _seeded(list(range(1, 6)))
         assert out.endswith("# Task (work on it now)\n\nnow")
 
     def test_exactly_at_limit_renders_all_entries(self) -> None:
@@ -85,10 +71,7 @@ class TestBuildChatPromptTruncation:
         agent.resume_chat_by_id(chat_id)
         out = agent.build_chat_prompt("now")
 
-        for i in range(1, MAX_TASKS + 1):
-            assert f"task {i}" in out
-            assert f"result {i}" in out
-        assert "### Task 11" not in out
+        assert _entries(out) == _seeded(list(range(1, MAX_TASKS + 1)))
 
     def test_one_over_limit_drops_one_middle_entry(self) -> None:
         """N == MAX_TASKS+1 → drop exactly the third-oldest entry (index 2)."""
@@ -97,13 +80,8 @@ class TestBuildChatPromptTruncation:
         agent.resume_chat_by_id(chat_id)
         out = agent.build_chat_prompt("now")
 
-        assert "task 3" not in out
-        assert "result 3" not in out
-        for kept in (1, 2, 4, 5, 6, 7, 8, 9, 10, 11):
-            assert f"task {kept}" in out
-            assert f"result {kept}" in out
-        assert "### Task 10" in out
-        assert "### Task 11" not in out
+        assert _entries(out) == _seeded([1, 2, 4, 5, 6, 7, 8, 9, 10, 11])
+        assert "### Task 10\ntask 11" in out
 
     def test_far_over_limit_keeps_first_two_and_last_eight(self) -> None:
         """N >> MAX_TASKS → first 2 entries kept, last (MAX_TASKS-2) kept."""
@@ -113,16 +91,10 @@ class TestBuildChatPromptTruncation:
         agent.resume_chat_by_id(chat_id)
         out = agent.build_chat_prompt("now")
 
-        kept_inputs = {1, 2} | set(range(n - (MAX_TASKS - 2) + 1, n + 1))
-        assert kept_inputs == {1, 2, 13, 14, 15, 16, 17, 18, 19, 20}
-        for kept in kept_inputs:
-            assert f"task {kept}" in out
-            assert f"result {kept}" in out
-        for dropped in set(range(1, n + 1)) - kept_inputs:
-            assert f"task {dropped}" not in out
-            assert f"result {dropped}" not in out
+        kept_inputs = [1, 2, *range(n - (MAX_TASKS - 2) + 1, n + 1)]
+        assert kept_inputs == [1, 2, 13, 14, 15, 16, 17, 18, 19, 20]
+        assert _entries(out) == _seeded(kept_inputs)
         assert out.count("### Task ") == MAX_TASKS
-        assert "### Task 11" not in out
 
     def test_empty_result_omits_result_block(self) -> None:
         """Entries with empty result should not produce a '### Result' block."""
@@ -147,17 +119,8 @@ def _seed_long_chat(n: int, result_chars: int) -> str:
     return chat_id
 
 
-class TestBuildChatPromptDigest:
+class TestBuildChatPromptDigest(TempDbTestBase):
     """Older results are digested and the prefix is bounded (cost lever WP5)."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_newest_two_full_older_digested(self) -> None:
         chat_id = _seed_long_chat(4, result_chars=1000)
@@ -216,17 +179,8 @@ class TestBuildChatPromptDigest:
         assert "<pre>code 2</pre>" not in out and "Result 2 heading" in out
 
 
-class TestRunArguments:
+class TestRunArguments(TempDbTestBase):
     """``run`` fills its arguments into the task, never into the chat history around it."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_history_quoting_a_placeholder_reaches_the_model_as_written(self) -> None:
         """Three runs of one chat on the scripted local model; the second passes arguments."""

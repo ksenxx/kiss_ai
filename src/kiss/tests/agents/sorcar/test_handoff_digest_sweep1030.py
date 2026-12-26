@@ -19,19 +19,24 @@
 
 from __future__ import annotations
 
+import functools
+import itertools
 import sys
 import threading
-import time
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from kiss.agents.sorcar.handoff_digest import (
     describe_written_files,
     handoff_digest,
     parse_tool_calls,
 )
+from kiss.tests.agents.sorcar.test_handoff_digest import _call
+from kiss.tests.server.pause import LineStep
 
 PARSER_STACK = 8 << 20
 """Bytes of stack of the thread the deep sources are digested on.
@@ -46,12 +51,6 @@ set here, :data:`SUM_TERMS` terms are too many for both.
 """
 SUM_TERMS = 200_000
 """Terms of the sum the parser gives up on: over five times what :data:`PARSER_STACK` holds."""
-
-
-def _call(name: str, **args: Any) -> str:
-    """Render a tool call the way the executor records it in a model message."""
-    rendered = ", ".join(f"{k}={v!r}" for k, v in args.items())
-    return f"```python\n{name}({rendered})\n```"
 
 
 def _turn_with_prose_snippets() -> list[dict[str, Any]]:
@@ -94,47 +93,76 @@ def test_calls_without_a_results_message_keep_empty_results() -> None:
     assert all(c.result == "" for c in parse_tool_calls(turn))
 
 
-def _churn(path: Path, stop: threading.Event) -> None:
-    """Create and delete *path* until *stop* is set."""
-    while not stop.is_set():
-        path.write_bytes(b"x\n")
-        path.unlink()
+def _describe_into(lines: list[str], path: Path) -> None:
+    """Append the lines :func:`describe_written_files` gives for *path* to *lines*."""
+    lines.extend(describe_written_files([path]))
 
 
 def test_a_file_deleted_while_it_is_described_is_reported_gone(tmp_path: Path) -> None:
+    """The file is deleted before each line of the call in turn: it is there or gone, no error."""
     path = tmp_path / "out.txt"
-    stop = threading.Event()
-    churner = threading.Thread(target=_churn, args=(path, stop), daemon=True)
-    churner.start()
-    interval = sys.getswitchinterval()
     seen: set[str] = set()
-    try:
-        sys.setswitchinterval(1e-6)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            (line,) = describe_written_files([path])
-            seen.add(line)
-    finally:
-        stop.set()
-        churner.join(timeout=10)
-        sys.setswitchinterval(interval)
-    assert seen <= {f"- {path} (2 bytes)", f"- {path} (0 bytes)", f"- {path} (no longer exists)"}
-    assert f"- {path} (no longer exists)" in seen
+    for step in itertools.count():
+        path.write_bytes(b"x\n")
+        hold = LineStep(step, describe_written_files.__code__)
+        lines: list[str] = []
+        describe = functools.partial(_describe_into, lines, path)
+        worker = threading.Thread(target=hold.run, args=(describe,))
+        worker.start()
+        assert hold.held.wait(10)
+        path.unlink()
+        hold.release()
+        worker.join(10)
+        assert not worker.is_alive()
+        (line,) = lines
+        seen.add(line)
+        if not hold.reached:
+            break
+    assert seen == {f"- {path} (2 bytes)", f"- {path} (no longer exists)"}
     # A path that is now a directory is no longer the file the task wrote.
     path.mkdir()
     assert describe_written_files([path]) == [f"- {path} (no longer exists)"]
 
 
+def _settle[T](future: Future[T], function: Callable[..., T], args: tuple[Any, ...]) -> None:
+    try:
+        future.set_result(function(*args))
+    except BaseException as exc:
+        future.set_exception(exc)
+
+
 def _on_parser_stack[T](function: Callable[..., T], *args: Any) -> T:
-    """Return ``function(*args)`` run on a thread with :data:`PARSER_STACK` bytes of stack."""
+    """Return ``function(*args)`` run on a thread with :data:`PARSER_STACK` bytes of stack.
+
+    The stack size applies to threads started while it is set, so it is
+    restored right after the start; the thread is a daemon, so a hung
+    parser fails the wait without blocking the session's exit.
+    """
+    future: Future[T] = Future()
     previous = threading.stack_size(PARSER_STACK)
     try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(function, *args).result()
+        threading.Thread(target=_settle, args=(future, function, args), daemon=True).start()
     finally:
         threading.stack_size(previous)
+    return future.result(timeout=300)
 
 
+@pytest.fixture
+def default_int_digits() -> Iterator[None]:
+    """Pin the interpreter's default 4300-digit ``int`` to ``str`` limit for the test.
+
+    ``PYTHONINTMAXSTRDIGITS=0`` (or a limit past the literal's 6,021 digits)
+    would let ``str`` of the test's hexadecimal literal succeed.
+    """
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        yield
+    finally:
+        sys.set_int_max_str_digits(previous)
+
+
+@pytest.mark.usefixtures("default_int_digits")
 def test_source_the_parser_gives_up_on_costs_only_its_own_detail(tmp_path: Path) -> None:
     """Python too deep to parse, or a literal too long to print, leaves the digest standing.
 

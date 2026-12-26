@@ -28,8 +28,12 @@ open) and the side panel.
 * A window widened across 900px has its panes in place from the first
   frame: the history panel and the side panel, drawers in the narrower
   window, do not slide into their columns across their neighbours.
+* A window whose panes stand side by side leaves a chat that rests at
+  its end there when it widens, a running chat and a finished one: the
+  browser lays it out with the columns of the narrower window first,
+  and the scroll of that layout is not taken for the reader's.
 * The machine drop-down (this machine's name until a pick is made)
-  leads a breadcrumb in the strip along the bottom edge of the window:
+  leads a breadcrumb in the strip along the top edge of the window:
   the body colour at the medium weight, from the window's left edge, a
   ">" between it and the working directory.  Each name's down chevron
   follows it directly, however long the other entries of its list are.
@@ -43,11 +47,36 @@ git repository — no mocks.
 
 from __future__ import annotations
 
-import pytest
+import functools
+import queue
 
-from kiss.tests.conftest import reload_retrying_network_change
+import pytest
+from playwright.sync_api import expect
+
+from kiss.tests.conftest import (
+    reload_retrying_network_change,
+    turn_compact_mode_off,
+    wait_two_frames,
+)
+from kiss.tests.server.parallel_agent_harness import StandInModelServer, finish_response
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
+)
+from kiss.tests.webapp.test_chat_follows_beside_content_tab import (
+    _PARAGRAPH,
+    _PARAGRAPHS,
+    _SETTLED,
+    _next_step,
+    _one_line_width,
+    _resize,
+    _tell,
+)
+from kiss.tests.webapp.test_history_failed_red_cross import (
+    PAGE_MS,
+    await_frame,
+    daemon_window,
+    received_so_far,
+    start_task,
 )
 from kiss.tests.webapp.test_workspace_sections import (
     _explorer_row,
@@ -66,6 +95,13 @@ def _rect(page, selector: str) -> dict:
 _VIEW = "#content-tab-area .content-tab-view:not([style*='display: none']) "
 
 
+def _blend_over(page) -> None:
+    """Wait until the window's pictures of before and after the content
+    pane came or left have blended (main.js blendPane): the window
+    answers no hit test while they do."""
+    page.wait_for_function("() => !document.documentElement.matches(':active-view-transition')")
+
+
 def _open_file(page, name: str = "feature.txt") -> None:
     """Open *name* from the Explorer: a text file lands in the editor
     (Monaco, or the plain fallback), a Markdown file in its preview
@@ -80,6 +116,13 @@ def _open_file(page, name: str = "feature.txt") -> None:
         + _VIEW + ".content-html-frame",
         timeout=30000,
     )
+    _blend_over(page)
+    # The drag tests close the last file to remove the content pane.
+    # Leave only the file tabs, not the Explorer tab that opened them.
+    page.locator("#content-tab-list .chat-tab", has_text="Explorer").locator(
+        ".chat-tab-close",
+    ).click()
+    page.wait_for_selector("#app-dock #explorer-app", state="attached")
 
 
 # What each pane is measured by: the chat by its transcript, the content
@@ -107,7 +150,7 @@ _STRIPS_JS = """panes => {
     if (!box.width || !box.height) return;
     const at = document.elementFromPoint(
       (box.left + box.right) / 2, (box.top + box.bottom) / 2);
-    const owner = Object.keys(panes).find(pane => at.closest(panes[pane])) || '';
+    const owner = at && Object.keys(panes).find(pane => at.closest(panes[pane])) || '';
     strips.push([kind, name, box.left, box.right, owner]);
   };
   for (const [name, sel] of Object.entries(panes)) {
@@ -164,9 +207,7 @@ def _pane_widths(page, order: list[str]) -> dict[str, int]:
 def _resize_window(page, width: int) -> None:
     """Give the window *width* px and let the page answer its resize."""
     page.set_viewport_size({"width": width, "height": 900})
-    page.evaluate(
-        "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
-    )
+    wait_two_frames(page)
 
 
 def _reload(page) -> None:
@@ -248,10 +289,10 @@ def test_the_panes_fill_the_window_side_by_side(browser, harness, width):
         area = _rect(page, "#content-tab-area")
         assert (tabs["left"], tabs["right"]) == (area["left"], area["right"])
         assert tabs["bottom"] == pytest.approx(area["top"], abs=1)
-        # The side panel is in use beside the file: its Explorer
-        # opens a second one.
-        _explorer_row(page, "README.md").click()
-        page.wait_for_selector(_VIEW + ".content-html-frame", timeout=30000)
+        # The side panel stays in use beside the file: reopen Explorer
+        # from its tile to open a second file.
+        _open_file(page, "README.md")
+        assert page.locator(_VIEW + ".content-html-frame").is_visible()
         assert page.locator("#content-tab-list .chat-tab").count() == 2
         assert _pane_widths(page, _DEFAULT_ORDER) == both
 
@@ -265,6 +306,7 @@ def test_the_panes_fill_the_window_side_by_side(browser, harness, width):
                 timeout=15000,
             )
         page.wait_for_selector("body:not(.content-pane-open)", state="attached", timeout=15000)
+        _blend_over(page)
         assert page.locator("#content-tab-bar").is_hidden()
         assert _pane_widths(page, ["sidebar", "chat", "meta"]) == alone
     finally:
@@ -292,6 +334,137 @@ def test_a_narrow_window_takes_room_from_the_other_panes_not_the_chat(browser, h
         assert _pane_widths(page, _DEFAULT_ORDER) == narrow
     finally:
         context.close()
+
+
+def test_a_window_that_widens_leaves_a_running_chat_at_its_end(browser, tmp_path):
+    """A running chat stays at its end in a window that gets wider, and follows what comes.
+
+    On a daemon's own page, whose task runs on a stand-in model and says a paragraph a
+    step (``_next_step``).  The side panels take a fifth of the window each, in px the
+    page writes when it hears of the window's new size.  The browser lays the window out
+    before that, in the columns of the window before: there the chat of a wider window is
+    wider than it will be, and where that shortens its transcript, the browser scrolls
+    the chat to that bottom.
+    """
+    lines: queue.Queue[str] = queue.Queue()
+    model = StandInModelServer(functools.partial(_next_step, lines))
+    try:
+        with daemon_window(
+            browser, tmp_path / "daemon", [], model_url=model.url, width=1280, height=800
+        ) as (page, _sent, received):
+            start_task(page, "Describe the fox.")
+            try:
+                expect(page.locator("#output .task-panel")).to_be_visible(timeout=30000)
+                turn_compact_mode_off(page)
+                for text in _PARAGRAPHS[:11]:
+                    _tell(page, received, lines, text)
+                chat = _tell(page, received, lines, _PARAGRAPHS[11])
+                assert chat["top"] > 0 and chat["away"] <= 1, chat
+
+                # ``short`` is the narrowest window whose chat wraps the last paragraph as
+                # the widest one does; the windows tried on the way leave the chat at its
+                # end.
+                short = _one_line_width(page)
+                assert _resize(page, short - 40)["away"] <= 1
+                # 8 px short of that window, the last paragraph takes one more line; in the
+                # columns of the window 32 px narrower, the chat is 8 px wider than in the
+                # ``short`` window, and the paragraph does not.
+                chat = _resize(page, short - 8)
+                assert not chat["pill"] and chat["away"] <= 1, chat
+                chat = _tell(page, received, lines, "A line after the window widened.")
+                assert not chat["pill"] and chat["away"] <= 1, chat
+            finally:
+                # The task ends before its daemon stops, whatever became of the checks:
+                # the model has no step of it open then.
+                seen = received_so_far(page, received)
+                lines.put("")
+                await_frame(page, received, "status", seen, running=False)
+    finally:
+        # A step that still waits for a line (the task did not get as far as its checks)
+        # ends the task.
+        lines.put("")
+        model.stop()
+
+
+# A paragraph a little over a line long in a chat 750 px wide, and a task's result of
+# eighteen of them: they all take their second line at the same width of the window.
+_SHORT_PARAGRAPH = _PARAGRAPH[:102]
+_SHORT_PARAGRAPHS = "".join(f"<p>{_SHORT_PARAGRAPH}</p>" for _ in range(18))
+
+# Where the chat rests and how far it can scroll, the height of the last paragraph of the
+# result on screen, and whether the page holds the chat for a reader (it switches the
+# browser's scroll anchoring on with that lock, setUserScrollLock in main.js).
+_RESULT_CHAT_JS = """words => {
+  const out = document.getElementById('output');
+  const paragraphs = [...out.querySelectorAll('p')].filter(
+    p => p.textContent.startsWith(words) && p.getBoundingClientRect().height > 0);
+  return {
+    top: out.scrollTop,
+    max: out.scrollHeight - out.clientHeight,
+    held: out.style.overflowAnchor !== 'none',
+    last: paragraphs[paragraphs.length - 1].getBoundingClientRect().height,
+  };
+}"""
+
+
+def _finish_with_short_paragraphs(_request: dict) -> dict:
+    """The stand-in model's answer to every request: the task is over, with its result."""
+    return finish_response(_SHORT_PARAGRAPHS)
+
+
+def _result_chat(page, width: int, height: int) -> dict:
+    """Make the window *width* x *height* and return the chat once its width has settled."""
+    page.set_viewport_size({"width": width, "height": height})
+    page.evaluate(_SETTLED)
+    return dict(page.evaluate(_RESULT_CHAT_JS, _SHORT_PARAGRAPH[:20]))
+
+
+def test_a_window_that_widens_leaves_a_finished_chat_at_its_end(browser, tmp_path):
+    """A finished chat that rests at its end stays there in a window that gets wider.
+
+    On a daemon's own page, its panes side by side in every window tried, whose task
+    ends at once with a result of eighteen short paragraphs.  The chat that ran it
+    rests at the result's end.  In the columns of the window before, where the browser
+    lays the wider window out first, every paragraph is on one line and the transcript
+    fits the chat, which the browser scrolls to its top; in the window's own columns
+    the paragraphs take two lines again.
+    """
+    model = StandInModelServer(_finish_with_short_paragraphs)
+    try:
+        with daemon_window(
+            browser, tmp_path / "daemon", [], model_url=model.url, width=1280, height=900
+        ) as (page, _sent, received):
+            seen = received_so_far(page, received)
+            start_task(page, "Describe the fox.")
+            await_frame(page, received, "status", seen, running=False)
+            page.wait_for_function(
+                "() => !window._testApi.openTabs().some(tab => tab.isRunning)", timeout=PAGE_MS)
+
+            # ``wide`` is the narrowest window whose chat has a paragraph on one line.
+            # The transcript overflows the 900 px window by more than the lines the
+            # paragraphs give up there, so the chat is off its top in every window tried.
+            one_line = _result_chat(page, 1512, 900)["last"]
+            wide, narrow = 1512, 1000
+            while wide - narrow > 1:
+                middle = (wide + narrow) // 2
+                if _result_chat(page, middle, 900)["last"] > one_line:
+                    narrow = middle
+                else:
+                    wide = middle
+            chat = _result_chat(page, wide - 40, 900)
+            assert chat["last"] > one_line and not chat["held"], chat
+            assert chat["top"] == chat["max"] > 18 * one_line, chat
+
+            # A taller window leaves the chat 150 px to scroll, less than the eighteen
+            # lines: 32 px wider, in the columns of this window, the transcript fits.
+            height = 900 + int(chat["max"]) - 150
+            chat = _result_chat(page, wide - 40, height)
+            assert chat["top"] == chat["max"] == 150 and not chat["held"], chat
+            chat = _result_chat(page, wide - 8, height)
+            assert chat["last"] > one_line, chat
+            assert chat["top"] == chat["max"] > 0 and not chat["held"], chat
+    finally:
+        model.stop()
 
 
 def test_a_handle_moves_one_boundary_and_the_widths_survive_a_reload(browser, harness):
@@ -409,6 +582,7 @@ def test_a_grip_drag_moves_its_pane_and_the_order_survives_a_reload(browser, har
         assert _pane_widths(page, moved) == first
         page.click("#content-tab-list .chat-tab.active .chat-tab-close")
         page.wait_for_selector("body:not(.content-pane-open)", state="attached", timeout=15000)
+        _blend_over(page)
         _pane_widths(page, ["meta", "sidebar", "chat"])
         _open_file(page)
 
@@ -445,26 +619,31 @@ def test_a_grip_drag_moves_its_pane_and_the_order_survives_a_reload(browser, har
 # the moment it is on the desktop layout, for a third of a second: longer
 # than a drawer takes to slide.  The first measure is taken as the page
 # changes its layout, before it has drawn it.  ``window.paneFrames``
-# resolves with the measures.
+# is set to ``{frames}`` once the measures are in, or to ``{error}``
+# when one of them throws.
 _RECORD_FRAMES_JS = (
     "panes => { const strips = "
     + _STRIPS_JS
     + """;
-  window.paneFrames = new Promise(done => {
-    const frames = [];
-    let end = 0;
-    const measure = () => {
+  window.paneFrames = null;
+  const frames = [];
+  let end = 0;
+  const measure = () => {
+    try {
       frames.push(strips(panes));
-      if (performance.now() < end) requestAnimationFrame(measure);
-      else done(frames);
-    };
-    new MutationObserver((_changes, observer) => {
-      if (!document.body.classList.contains('remote-desktop')) return;
-      observer.disconnect();
-      end = performance.now() + 350;
-      measure();
-    }).observe(document.body, {attributeFilter: ['class']});
-  });
+    } catch (e) {
+      window.paneFrames = {error: String(e)};
+      return;
+    }
+    if (performance.now() < end) requestAnimationFrame(measure);
+    else window.paneFrames = {frames};
+  };
+  new MutationObserver((_changes, observer) => {
+    if (!document.body.classList.contains('remote-desktop')) return;
+    observer.disconnect();
+    end = performance.now() + 350;
+    measure();
+  }).observe(document.body, {attributeFilter: ['class']});
 }"""
 )
 
@@ -497,7 +676,10 @@ def test_a_window_widened_to_the_desktop_layout_has_its_panes_in_place_at_once(b
         # cross the pane on its left on the way.
         page.evaluate(_RECORD_FRAMES_JS, _PANES)
         page.set_viewport_size({"width": 1400, "height": 900})
-        frames = page.evaluate("window.paneFrames")
+        page.wait_for_function("window.paneFrames !== null", timeout=15000)
+        recorded = page.evaluate("window.paneFrames")
+        assert "error" not in recorded, recorded
+        frames = recorded["frames"]
         assert len(frames) > 1
         for strips in frames:
             assert _tiled_widths(strips, order, 1400) == first
@@ -525,6 +707,7 @@ def test_a_content_pane_that_closes_under_a_drag_ends_the_drag(browser, harness)
         page.mouse.move(x - 40, y, steps=4)
         page.evaluate(_CLOSE_TAB_JS)
         page.wait_for_selector("body:not(.content-pane-open)", state="attached", timeout=15000)
+        _blend_over(page)
         assert page.evaluate(_SELECTS_JS) != "none"
         page.mouse.move(x - 200, y, steps=4)
         page.mouse.up()
@@ -542,6 +725,7 @@ def test_a_content_pane_that_closes_under_a_drag_ends_the_drag(browser, harness)
         assert _pane_widths(page, ["sidebar", "content", "chat", "meta"]) == wider
         page.evaluate(_CLOSE_TAB_JS)
         page.wait_for_selector("body:not(.content-pane-open)", state="attached", timeout=15000)
+        _blend_over(page)
         assert page.evaluate(_SELECTS_JS) != "none"
         page.mouse.move(10, y, steps=4)
         page.mouse.up()
@@ -609,7 +793,7 @@ def test_the_arrow_keys_move_a_pane_by_its_grip_and_size_it_by_its_handle(browse
 # name shown, and the drop-down whose button a click on the name and on
 # the chevron lands on.
 _CHEVRONS_JS = """() => {
-  const strip = document.getElementById('bottom-strip');
+  const strip = document.getElementById('top-strip');
   const machines = document.getElementById('chat-machine');
   window.dispatchEvent(new MessageEvent('message', {data: {
     type: 'machines', checkedAt: 1, machines: [
@@ -648,7 +832,7 @@ def _assert_chevrons_follow_the_names(chevrons: dict) -> None:
         assert chevrons[which]["hits"] == [f"chat-{which}-wrap"] * 2, chevrons
 
 
-def test_machine_name_leads_a_breadcrumb_along_the_bottom_edge_of_the_window(browser, harness):
+def test_machine_name_leads_a_breadcrumb_along_the_top_edge_of_the_window(browser, harness):
     context, page, _ = _open_page(browser, harness)
     try:
         page.wait_for_function(
@@ -674,13 +858,10 @@ def test_machine_name_leads_a_breadcrumb_along_the_bottom_edge_of_the_window(bro
               const cs = getComputedStyle(el);
               const probe = document.createElement('span');
               probe.style.color = 'var(--fg)';
-              probe.style.paddingLeft = 'var(--space-3)';
               document.body.appendChild(probe);
               const fg = getComputedStyle(probe).color;
-              const column = parseFloat(getComputedStyle(probe).paddingLeft);
               probe.remove();
-              return {shown: el.textContent, color: cs.color, fg,
-                      weight: cs.fontWeight, column};
+              return {shown: el.textContent, color: cs.color, fg, weight: cs.fontWeight};
             }"""
         )
         # A breadcrumb, not a banner: the name in the body colour (no
@@ -688,39 +869,47 @@ def test_machine_name_leads_a_breadcrumb_along_the_bottom_edge_of_the_window(bro
         assert style["shown"] == name
         assert style["color"] == style["fg"]
         assert style["weight"] == "500"
-        # The strip ("machine > directory") lies along the bottom edge of
-        # the window: under the composer and as wide as the window, the
-        # app's icon (the page's own favicon, loaded) one step of the
-        # page's spacing in from the window's left edge, the machine
-        # name right after it, left of the ">", and the directory right
-        # of it.
-        strip = _rect(page, "#bottom-strip")
-        window = page.evaluate("[innerWidth, innerHeight]")
-        assert _rect(page, "#input-area")["bottom"] <= strip["top"] + 1
-        assert [strip["left"], strip["right"], strip["bottom"]] == [0, *window]
+        # The strip ("machine > directory") lies along the top edge of
+        # the window, as wide as the window, and the composer ends at
+        # the window's lower edge.  The strip's line stands in its
+        # middle: the app's icon (the page's own favicon, loaded) leads
+        # it, the machine name right after it, left of the ">", and the
+        # directory right of it.
+        strip = _rect(page, "#top-strip")
+        width, height = page.evaluate("[innerWidth, innerHeight]")
+        assert [strip["left"], strip["right"], strip["top"]] == [0, width, 0]
+        assert _rect(page, "#input-area")["bottom"] == pytest.approx(height, abs=1)
         assert page.evaluate(
             """() => {
-              const icon = document.getElementById('bottom-strip-icon');
+              const icon = document.getElementById('top-strip-icon');
               const favicon = document.querySelector('link[rel="icon"][type="image/png"]');
               return icon.complete && icon.naturalWidth > 0 && icon.src === favicon.href;
             }"""
         )
-        icon = _rect(page, "#bottom-strip-icon")
-        assert icon["left"] == pytest.approx(style["column"], abs=1)
+        icon = _rect(page, "#top-strip-icon")
+        line = page.evaluate(
+            """() => {
+              const parts = [...document.getElementById('top-strip').children]
+                .map(el => el.getBoundingClientRect()).filter(box => box.width > 0);
+              return [parts[0].left, parts[parts.length - 1].right];
+            }"""
+        )
+        assert line[0] == pytest.approx(icon["left"], abs=0.5)
+        assert sum(line) / 2 == pytest.approx(width / 2, abs=1)
         assert icon["width"] == pytest.approx(icon["height"], abs=0.5)
         machine = _rect(page, "#chat-machine-wrap .strip-select-btn")
         assert icon["right"] < machine["left"] <= icon["right"] + 8
-        sep = _rect(page, "#bottom-strip-sep")
+        sep = _rect(page, "#top-strip-sep")
         workdir = _rect(page, "#chat-workdir-wrap .strip-select-btn")
-        assert page.locator("#bottom-strip-sep").inner_text() == ">"
+        assert page.locator("#top-strip-sep").inner_text() == ">"
         assert machine["right"] <= sep["left"] + 1 <= workdir["left"]
         assert page.locator("#chat-workdir").input_value() == str(harness.work_dir)
         _assert_chevrons_follow_the_names(page.evaluate(_CHEVRONS_JS))
-        # With a file open the strip stays where it is, under the chat
-        # and under the pane: the content area ends where it begins.
+        # With a file open the strip stays where it is, over the chat
+        # and over the pane: the pane's column begins where it ends.
         _open_file(page)
-        assert _rect(page, "#bottom-strip") == strip
-        assert _rect(page, "#content-tab-area")["bottom"] == pytest.approx(strip["top"], abs=1)
+        assert _rect(page, "#top-strip") == strip
+        assert _rect(page, _grip("content"))["top"] == pytest.approx(strip["bottom"], abs=1)
     finally:
         context.close()
 
@@ -746,7 +935,7 @@ _BESIDE_CONTENT_TABS_JS = """() => {
 
 
 def test_strip_is_parted_from_the_panes_by_the_same_hairline_as_the_tab_rows(browser, harness):
-    """The strip begins with the 1px border every other boundary of the
+    """The strip ends with the 1px border every other boundary of the
     page uses, the one the content pane's tab row ends in.  With a file
     open nothing of the strip stands beside that tab row: the chat's
     first row has the row's height, and the transcript starts where the
@@ -757,14 +946,14 @@ def test_strip_is_parted_from_the_panes_by_the_same_hairline_as_the_tab_rows(bro
             "document.getElementById('chat-machine').textContent.length > 0",
             timeout=15000,
         )
-        border = page.evaluate(_BORDER_JS, ["#bottom-strip", "Top"])
+        border = page.evaluate(_BORDER_JS, ["#top-strip", "Bottom"])
         assert border[0] == "1px" and border[1] == "solid"
         # The chat alone: the hairline is the only thing between the
-        # composer and the names.
-        strip = _rect(page, "#bottom-strip")
+        # names and the panes under them.
+        strip = _rect(page, "#top-strip")
         machine = _rect(page, "#chat-machine-wrap .strip-select-btn")
-        assert _rect(page, "#input-area")["bottom"] == pytest.approx(strip["top"], abs=1)
-        assert machine["top"] == pytest.approx(strip["top"] + 1, abs=0.5)
+        assert machine["bottom"] == pytest.approx(strip["bottom"] - 1, abs=0.5)
+        assert _rect(page, _grip("chat"))["top"] == pytest.approx(strip["bottom"], abs=1)
 
         _open_file(page)
         assert page.evaluate(_BORDER_JS, ["#content-tab-bar", "Bottom"]) == border
@@ -780,7 +969,7 @@ def test_strip_is_parted_from_the_panes_by_the_same_hairline_as_the_tab_rows(bro
         # The machine drop-down holds one pick (no list box) and its
         # button shows this machine's name on one line that still
         # ellipsizes: the strip is as tall as it was without the file.
-        assert _rect(page, "#bottom-strip") == strip
+        assert _rect(page, "#top-strip") == strip
         select = page.evaluate(
             """() => {
               const el = document.getElementById('chat-machine');

@@ -28,15 +28,15 @@ import pytest
 from kiss.agents.sorcar.docker_manager import ATTACH_PREFIX, DockerManager
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.agents.sorcar.useful_tools import _READ_CHARS, UsefulTools
-from kiss.core import key_store, secret_redaction
+from kiss.core import key_store, secret_redaction, user_context
 from kiss.core.config import DEFAULT_CONFIG
-from kiss.core.printer import Printer
-from kiss.core.secret_redaction import StreamRedactor, redact_secrets
+from kiss.core.secret_redaction import StreamRedactor, add_secrets, redact_secrets
 from kiss.core.tool_verdict import ALLOW, Verdict, refuse
 from kiss.core.user_config import api_keys_env_path
 from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
 from kiss.tests.conftest import posix_only
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.core.test_failover_other_family_2026_10_31 import CapturePrinter
 from kiss.tests.core.test_key_store import writing_end
 
 pytestmark = posix_only("the commands are bash")
@@ -179,14 +179,18 @@ def test_the_secrets_kept_for_what_a_store_held_are_those_it_held_then(store: Pa
     staged = store.with_name("staged")
     os.mkfifo(staged)
     os.replace(staged, store)
-    redactor = threading.Thread(target=redact_secrets, args=("anything",), daemon=True)
+    redacted: list[str] = []
+    redactor = threading.Thread(target=_redact_into, args=(redacted,), daemon=True)
     redactor.start()
     end = writing_end(store, redactor)
-    os.write(end, first)
-    staged.write_bytes(other)
-    os.replace(staged, store)
-    os.close(end)
-    redactor.join(60)
+    try:
+        os.write(end, first)
+        staged.write_bytes(other)
+        os.replace(staged, store)
+    finally:
+        os.close(end)  # the end of the pipe: the redactor's read returns
+        redactor.join(60)
+    assert redacted == ["anything"]
     staged.write_bytes(first)
     os.replace(staged, store)
     assert redact_secrets("value-of-the-first value-of-another") == "FIRST_TOKEN OTHER_TOKEN"
@@ -209,14 +213,24 @@ def test_a_link_to_what_is_no_file_is_no_part_of_the_store_and_is_not_opened(
     waits = redactor.is_alive()
     with contextlib.suppress(OSError):  # a writer, for a redactor that waits for one
         os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+    redactor.join(10)
     assert not waits
     assert redact_secrets(f"key={KEY}") == "key=ANTHROPIC_API_KEY"
     assert key_store.read(store.parent) == STORE
 
 
-def _redact_until(done: threading.Event) -> None:
-    while not done.is_set():
-        redact_secrets("output")
+def _redact_into(redacted: list[str]) -> None:
+    """Add the redaction of a text to *redacted* (a thread's target): nothing if it raised."""
+    redacted.append(redact_secrets("anything"))
+
+
+def _redact_until(done: threading.Event, errors: list[BaseException]) -> None:
+    """Redact a text until *done* is set; add what it raised, if anything, to *errors*."""
+    try:
+        while not done.is_set():
+            redact_secrets("output")
+    except BaseException as error:  # noqa: BLE001 — reported to the test
+        errors.append(error)
 
 
 def test_readers_at_once_forget_no_secret(store: Path) -> None:
@@ -224,10 +238,13 @@ def test_readers_at_once_forget_no_secret(store: Path) -> None:
     reader that was slow to read does not put back only the keys known when it began."""
     keys = [f"rotated-fake-key-{number:04d}" for number in range(30)]
     done = threading.Event()
-    readers = [threading.Thread(target=_redact_until, args=(done,)) for _ in range(4)]
-    for reader in readers:
-        reader.start()
+    errors: list[BaseException] = []
+    readers: list[threading.Thread] = []
     try:
+        for _ in range(4):
+            reader = threading.Thread(target=_redact_until, args=(done, errors), daemon=True)
+            reader.start()
+            readers.append(reader)
         for key in keys:  # saved as the settings are: a new file replaces the store
             fresh = store.with_name("fresh")
             fresh.write_text(f"export ANTHROPIC_API_KEY={key}\n")
@@ -236,7 +253,8 @@ def test_readers_at_once_forget_no_secret(store: Path) -> None:
     finally:
         done.set()
         for reader in readers:
-            reader.join()
+            reader.join(30)
+    assert errors == [] and not [reader for reader in readers if reader.is_alive()]
     assert [key for key in keys if redact_secrets(key) != "ANTHROPIC_API_KEY"] == []
 
 
@@ -296,21 +314,33 @@ def test_a_stream_holds_back_only_what_may_open_a_secret(store: Path) -> None:
     assert shown == ["before ", "LATER_TOKEN after"]
 
 
-class _Events(Printer):
-    """A real ``Printer`` that keeps every event, as ``history.db`` does."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, Any]] = []
-
-    def print(self, content: Any, type: str = "text", **kwargs: Any) -> None:  # noqa: A002
-        self.events.append({"type": type, "content": content, **kwargs})
-
-    def token_callback(self, token: str) -> None:
-        pass
-
-    def reset(self) -> None:
-        pass
+def test_a_guests_stream_waits_for_the_guests_own_secrets_alone(
+    store: Path, tmp_path: Path
+) -> None:
+    """The machine's key is replaced in a guest's output where it stands whole, and no end
+    of that output waits for it: whether a guess was held back would tell the guest how the
+    key begins, a character at a time.  The guest's own key is held back and replaced as
+    the owner's is in the owner's run.  A value that the owner and the guest both keep
+    outside a store goes by the name each of them gave it."""
+    ada = user_context.UserContext("ada@example.com", tmp_path / "ada", tmp_path / "ada-home")
+    ada.store.mkdir()
+    guess = f"guess={KEY[:9]}"
+    shown: list[str] = []
+    with user_context.use(ada):
+        stream = StreamRedactor(shown.append)
+        stream.feed(guess)
+        assert shown == [guess]
+        assert redact_secrets(f"key={KEY}") == "key=ANTHROPIC_API_KEY"
+        api_keys_env_path().write_text(f"export OPENAI_API_KEY={LATER}\n")
+        stream.feed(f" own={LATER[:9]}")
+        stream.feed(f"{LATER[9:]} {KEY} sk-ant")
+        stream.flush()
+    assert shown == [guess, " own=", "OPENAI_API_KEY ANTHROPIC_API_KEY sk-ant"]
+    add_secrets({"B_TOKEN": "a-value-of-two-users"})
+    with user_context.use(ada):
+        add_secrets({"A_TOKEN": "a-value-of-two-users"})
+        assert redact_secrets("a-value-of-two-users") == "A_TOKEN"
+    assert redact_secrets("a-value-of-two-users") == "B_TOKEN"
 
 
 def save_key() -> str:
@@ -377,7 +407,8 @@ def test_a_secret_a_tool_prints_is_neither_stored_nor_sent(
             "finish", {"success": True, "summary_in_html": "<p>done</p>"}, 1000, "toolu_7"
         ),
     ]
-    printer = _Events()
+    # Streaming, so Bash output reaches the printer as history.db keeps it.
+    printer = CapturePrinter(streaming=True)
     with anthropic_server.serve(script) as (url, requests):
         monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
         SorcarAgent("redaction").run(
@@ -426,12 +457,15 @@ def test_output_read_from_a_job_log_is_redacted_across_two_reads(
         pieces.append(piece)
         (tmp_path / "release").touch()
 
-    command = (
-        f"printf 'k={KEY[:12]}'; while [ ! -e release ]; do sleep 0.01; done; "
-        f"printf '{KEY[12:]}\\nend sk-ant'"
-    )
+    # The wait is bounded well inside the call's 30 s: the command always ends by itself,
+    # in the foreground, and leaves no job behind.
+    command = f"printf 'k={KEY[:12]}'; {_wait_for('release')}; printf '{KEY[12:]}\\nend sk-ant'"
     watched = UsefulTools(stream_callback=on_piece, work_dir=str(tmp_path))
-    watched.Bash(command, "split key", timeout_seconds=30, on_timeout="background")
+    try:
+        out = watched.Bash(command, "split key", timeout_seconds=30, on_timeout="background")
+    finally:
+        (tmp_path / "release").touch()
+    assert out == "k=ANTHROPIC_API_KEY\nend sk-ant"
     assert pieces == ["k=", "ANTHROPIC_API_KEY\nend ", "sk-ant"]
     unwatched = UsefulTools(work_dir=str(tmp_path))
     out = unwatched.Bash("printf 'k=sk-ant'", "end", timeout_seconds=30, on_timeout="background")
@@ -455,6 +489,19 @@ def test_a_result_cut_to_its_budget_keeps_no_part_of_a_secret(store: Path, tmp_p
     assert set(head + tail) <= set("ANTHROPIC_API_KEY ")
 
 
+def _wait_for(marker: str) -> str:
+    """A shell loop that waits for the file *marker*, for 10 s at most.
+
+    A marker still absent then ends the command with status 3 before
+    anything after the loop is printed, so a phase never advances without
+    its acknowledgement.
+    """
+    return (
+        f"i=0; while [ ! -e {marker} ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; "
+        f"[ -e {marker} ] || {{ echo 'no {marker}' >&2; exit 3; }}"
+    )
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not running")
 def test_container_output_is_redacted_within_each_stream(store: Path) -> None:
@@ -463,7 +510,17 @@ def test_container_output_is_redacted_within_each_stream(store: Path) -> None:
     nothing is shown: neither the output still queued nor the end held back."""
     container = docker.from_env().containers.run(IMAGE, command="sleep infinity", detach=True)
     pieces: list[str] = []
+    touched: list[int | None] = []
     stop = threading.Event()
+
+    def release_at(piece: str) -> None:
+        # Each part is printed once the one before it is shown: stdout's
+        # head, then stderr's line, whatever the scheduling of the streams.
+        # A marker never touched ends the command (``_wait_for``).
+        pieces.append(piece)
+        marker = "/tmp/stdout-shown" if piece == "k=" else "/tmp/stderr-shown"
+        if piece == "k=" or "warning" in piece:
+            touched.append(container.exec_run(["touch", marker]).exit_code)
 
     def stop_at(piece: str) -> None:
         pieces.append(piece)
@@ -472,13 +529,15 @@ def test_container_output_is_redacted_within_each_stream(store: Path) -> None:
 
     try:
         with DockerManager(f"{ATTACH_PREFIX}{container.id}") as manager:
-            manager.stream_callback = pieces.append
+            manager.stream_callback = release_at
             manager.Bash(
-                f"printf 'k={KEY[:12]}'; sleep 1; echo warning >&2; sleep 1; "
+                f"printf 'k={KEY[:12]}'; {_wait_for('/tmp/stdout-shown')}; "
+                f"echo warning >&2; {_wait_for('/tmp/stderr-shown')}; "
                 f"printf '{KEY[12:]}\\nend sk-ant'",
                 "split key",
             )
             assert "".join(pieces) == "k=warning\nANTHROPIC_API_KEY\nend sk-ant"
+            assert touched == [0, 0]
             pieces.clear()
             manager.stop_event = stop
             manager.stream_callback = stop_at

@@ -394,11 +394,17 @@ class TestDirectCatalogPricesMatchProviderPages:
             ("openrouter/google/gemini-4-hydrogen", 1.5, 0.075),
             ("gemini-helium", 1.5, 0.075),
             ("gemini-helium-xhigh", 1.5, 0.075),
+            ("gemini-4-helium", 1.5, 0.075),
+            ("gemini-4-helium-low", 1.5, 0.075),
         ],
     )
     def test_every_gemini_4_cache_read_is_five_percent_of_input(self, name, inp, read):
         """ai.google.dev pricing 2026-12-01: Carbon $4 / $0.20 cached, Hydrogen $1.50 / $0.075;
-        2026-12-18: Gemini Helium (its id has no ``4``) $1.50 / $0.075.
+        2026-12-18: Gemini Helium (its id has no ``4``) $1.50 / $0.075;
+        2026-12-22: ``gemini-4-helium`` ("Gemini 4 Helium" in the API's model
+        list; the page prices Gemini Helium only, as ``gemini-helium``, while
+        its other Gemini 4 products carry ``gemini-4-`` ids) was catalogued at
+        $0 ("needs pricing") and billed every call as free.
 
         The direct entries carry no cache price (the updater adds Gemini models
         without one), and the generic 0.1x Gemini rule billed every cached token
@@ -489,6 +495,34 @@ class TestAnthropicCacheReadFamilies:
             assert info.cache_read_price_per_1M == pytest.approx(info.input_price_per_1M * 0.1), (
                 name
             )
+
+    @pytest.mark.parametrize(
+        ("name", "inp", "out", "read", "write", "write_1h"),
+        [
+            ("claude-opus-5-6", 4.0, 20.0, 0.20, 5.0, 8.0),
+            ("claude-opus-5-6-max", 4.0, 20.0, 0.20, 5.0, 8.0),
+            ("openrouter/anthropic/claude-opus-5.6", 4.0, 20.0, 0.20, 5.0, 8.0),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.10, 2.5, 4.0),
+            ("claude-sonnet-5-6-low", 2.0, 10.0, 0.10, 2.5, 4.0),
+            ("openrouter/anthropic/claude-sonnet-5.6", 2.0, 10.0, 0.10, 2.5, 4.0),
+        ],
+    )
+    def test_opus_and_sonnet_56_read_at_five_percent(self, name, inp, out, read, write, write_1h):
+        """Opus 5.6 $4 / $20, read $0.20; Sonnet 5.6 $2 / $10, read $0.10 (2026-12-22).
+
+        The direct entries derived the plain 0.1x read ($0.40 / $0.20), twice
+        Anthropic's rate, while their OpenRouter twins published 0.05x.
+        """
+        info = MODEL_INFO[name]
+        assert info.input_price_per_1M == pytest.approx(inp)
+        assert info.output_price_per_1M == pytest.approx(out)
+        assert info.cache_read_price_per_1M == pytest.approx(read)
+        assert info.cache_write_price_per_1M == pytest.approx(write)
+        assert info.cache_write_1h_price_per_1M == pytest.approx(write_1h)
+        cost = calculate_cost(name, 10_000, 1_000, 1_000_000, 20_000)
+        assert cost == pytest.approx(
+            (10_000 * inp + 1_000 * out + 1_000_000 * read + 20_000 * write) / 1e6
+        )
 
     def test_openrouter_opus_55_passthrough_carries_the_same_rate(self):
         info = MODEL_INFO["openrouter/anthropic/claude-opus-5.5"]

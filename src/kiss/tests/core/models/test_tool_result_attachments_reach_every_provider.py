@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -39,12 +38,10 @@ from kiss.core.models.gemini_model import GeminiModel
 from kiss.core.models.model import encode_binary_attachment
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer
 from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
-    serve,
     text_part,
 )
 from kiss.tests.core.models.openai_sse_harness import (
@@ -123,12 +120,6 @@ def png_bytes(tmp_path: Path) -> bytes:
     path = tmp_path / "screenshot.png"
     _write_gradient_png(path)
     return path.read_bytes()
-
-
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
 
 
 def _screenshot_result(png: bytes) -> dict[str, Any]:

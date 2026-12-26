@@ -2,29 +2,29 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Integration test that reproduces bug I6 listed in bugs.md.
+"""Regression guard for the fixed bug I6: a docstring listing parameters
+its method does not take.
 
 Moved from ``kiss.tests.agents.third_party_agents.test_bugs_reproduction`` because this test
 depends only on ``kiss.agents.sorcar`` (the Discord bug I2 test, which
 depends on ``kiss.agents.third_party_agents``, remains in the original
-module).  The test demonstrates the buggy behavior and should FAIL
-until the bug is fixed.  No mocks, patches, fakes, or test doubles are
-used.
+module).  No mocks, patches, fakes, or test doubles are used.
 """
 
 import inspect
+import re
 
 
 class TestI6DocstringReferencesNonExistentParams:
     def test_open_docstring_does_not_reference_args(self) -> None:
-        """open() takes no parameters, so its docstring shouldn't list Args."""
+        """Every name open()'s docstring lists under Args: is a parameter."""
         from kiss.agents.sorcar.docker_manager import DockerManager
 
         doc = inspect.getdoc(DockerManager.open) or ""
-        sig = inspect.signature(DockerManager.open)
-        params = [p for p in sig.parameters if p != "self"]
+        params = set(inspect.signature(DockerManager.open).parameters) - {"self"}
+        args = doc.split("Args:", 1)[1] if "Args:" in doc else ""
+        section = re.split(r"\n\S", args, maxsplit=1)[0]
+        documented = set(re.findall(r"^\s+(\w+)(?: \(|:)", section, re.MULTILINE))
 
-        assert "image_name" not in doc or params, (
-            "open() docstring references 'image_name' parameter but "
-            f"open() takes no arguments (params={params})"
-        )
+        assert documented <= params, (documented, params)
+        assert "image_name" not in doc and "image_name" not in params

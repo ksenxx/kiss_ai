@@ -15,24 +15,9 @@ Each test exercises a real filesystem fixture (no mocks).
 
 from __future__ import annotations
 
-import os
-import shutil
-import tempfile
 from pathlib import Path
 
-import pytest
-
 from kiss.agents.sorcar.useful_tools import UsefulTools
-
-
-@pytest.fixture
-def temp_dir():
-    d = Path(tempfile.mkdtemp()).resolve()
-    cwd = Path.cwd()
-    os.chdir(d)
-    yield d
-    os.chdir(cwd)
-    shutil.rmtree(d, ignore_errors=True)
 
 
 def test_empty_file_returns_sentinel(temp_dir: Path) -> None:

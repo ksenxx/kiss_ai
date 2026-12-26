@@ -13,7 +13,7 @@ abort cascade / stop-on-timeout frames of ``daemon_client.run``
 arriving on another connection) found the thread with
 ``is_alive() == False``:
 
-* ``_stop_task`` decided watchdog-arming with a raw
+* ``_signal_stop`` decided watchdog-arming with a raw
   ``task_thread.is_alive()`` — which had DRIFTED from the ident-aware
   :meth:`AgentState.thread_alive` the rest of the codebase uses for
   exactly this window (S3-05 / C-R4) — so no force-stop watchdog was
@@ -30,12 +30,12 @@ that has not started.)
 The register→start interleaving cannot be timed reliably through the
 wire, so this test constructs it directly with the REAL objects: it
 registers the state exactly as ``_cmd_run`` does (same fields, same
-lock), calls the real ``_stop_task`` while the real worker thread is
+lock), presses a real Stop (``stop_task``) while the real worker thread is
 created but not yet started — the wire-visible window — and only then
 starts the thread on the real ``_run_task``.  The run parks inside a
 real SEA getter (untrusted setup code with no cooperative
 checks); a run the stop fails to kill is released via a flag file in
-``tearDown``, where the getter raises — so no LLM is ever invoked.
+the test's cleanup, where the getter raises — so no LLM is ever invoked.
 
 Branch-coverage notes:
 
@@ -49,9 +49,7 @@ from __future__ import annotations
 
 import os
 import queue
-import shutil
 import tempfile
-import textwrap
 import threading
 import time
 import uuid
@@ -62,32 +60,16 @@ from unittest import TestCase
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import wait_for
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.conftest import stop_task
+from kiss.tests.server.parallel_agent_harness import (
+    blocking_sea_script,
+    join_workers,
+    rmtree_when_drained,
+)
 
 _STOP_LABEL = "Task stopped by user"
-
-_BLOCKING_SCRIPT = textwrap.dedent(
-    """
-    import pathlib
-    import time
-
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def settings(self, settings):
-            \"\"\"Block until interrupted; raise if released or timed out.\"\"\"
-            (_DIR / "entered").write_text("1", encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release").exists():
-                    raise RuntimeError("released before the stop landed")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the stop")
-    """
-)
 
 
 class TestStopBeforeThreadStart(TestCase):
@@ -100,18 +82,22 @@ class TestStopBeforeThreadStart(TestCase):
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
         self.script = self.tmp / "agent.py"
-        self.script.write_text(_BLOCKING_SCRIPT, encoding="utf-8")
+        self.script.write_text(
+            blocking_sea_script(
+                on_release='raise RuntimeError("released before the stop landed")',
+            ),
+            encoding="utf-8",
+        )
         self.printer = MemoryPrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.work_dir)
-        self.thread: threading.Thread | None = None
-
-    def tearDown(self) -> None:
-        (self.tmp / "release").write_text("1", encoding="utf-8")
-        if self.thread is not None:
-            self.thread.join(timeout=90)
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        # Cleanups run last-first: release the getter, then join the
+        # started workers (failing before the registry is cleared),
+        # then remove the directory.
+        self.addCleanup(rmtree_when_drained, self.tmp)
+        self.workers: list[threading.Thread] = []
+        self.addCleanup(join_workers, self.workers, 90.0)
+        self.addCleanup((self.tmp / "release").write_text, "1", encoding="utf-8")
 
     def _event(
         self, event_type: str, tab_id: str, **fields: Any,
@@ -132,13 +118,8 @@ class TestStopBeforeThreadStart(TestCase):
         timeout: float,
         **fields: Any,
     ) -> dict[str, Any] | None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            ev = self._event(event_type, tab_id, **fields)
-            if ev is not None:
-                return ev
-            time.sleep(0.02)
-        return None
+        wait_for(lambda: self._event(event_type, tab_id, **fields) is not None, timeout)
+        return self._event(event_type, tab_id, **fields)
 
     def test_stop_in_prestart_window_still_stops_the_run(self) -> None:
         tab_id = "prestart-tab"
@@ -168,24 +149,31 @@ class TestStopBeforeThreadStart(TestCase):
         thread = threading.Thread(
             target=self.server._run_task, args=(cmd,), daemon=True,
         )
-        self.thread = thread
         state.task_thread = thread
         with self.server._state_lock:
             agent_state.register(state)
 
-        # The stop lands NOW — thread created, not started.
-        self.server._stop_task(tab_id)
-        ack = self._event("stop_ack", tab_id)
+        # The stop lands NOW — thread created, not started.  What it
+        # did is read before the start (the run's end clears the stop
+        # event), and the thread is started even if the stop raises:
+        # a registered worker that never starts keeps the cleanup's
+        # join waiting for its start.
+        try:
+            stop_task(self.server, tab_id)
+            ack = self._event("stop_ack", tab_id)
+            stop_set = state.stop_event is not None and state.stop_event.is_set()
+        finally:
+            # ``_cmd_run`` starts the thread; the run enters the agent
+            # script's blocking getter, which never checks the
+            # cooperative stop event — only the watchdog's injection
+            # can kill it.
+            thread.start()
+            self.workers.append(thread)
         self.assertIsNotNone(ack, "stop was not acknowledged at all")
         assert ack is not None
         self.assertTrue(ack["accepted"])
-        assert state.stop_event is not None
-        self.assertTrue(state.stop_event.is_set())
+        self.assertTrue(stop_set, "the stop did not set the run's stop event")
 
-        # ``_cmd_run`` starts the thread; the run enters the agent
-        # script's blocking getter, which never checks the cooperative
-        # stop event — only the watchdog's injection can kill it.
-        thread.start()
         result = self._wait_event("result", tab_id, timeout=12.0)
         self.assertIsNotNone(
             result,

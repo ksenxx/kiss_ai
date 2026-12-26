@@ -17,6 +17,7 @@ the daemon runs as a separate process.
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import os
 import shutil
@@ -38,6 +39,7 @@ from kiss.agents.sorcar import my_chrome, web_stealth
 from kiss.agents.sorcar.chrome_bridge import ChromeBridge, extension_dir
 from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.agents.third_party_agents import _device_auth
+from kiss.agents.third_party_agents._channel_agent_utils import config_file_lock
 from kiss.agents.third_party_agents._device_auth import (
     ConsentSession,
     DeviceFlowProvider,
@@ -68,6 +70,8 @@ from kiss.agents.third_party_agents.muse_auth.client import (
 from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import (
     NextcloudTalkAgent,
     NextcloudTalkChannelBackend,
+    _current_turn,
+    _take_turn,
 )
 from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import _config as nc_config
 from kiss.agents.third_party_agents.signal.signal_sea import (
@@ -89,6 +93,7 @@ from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.agents.third_party_agents.conftest import FAKE_SIGNAL_LINK_CLI
 from kiss.tests.agents.third_party_agents.muse_test_utils import (
     auth_tools,
+    finish_tool,
     loopback_policy,
     wait_until,
 )
@@ -97,9 +102,9 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingServer,
     serve_recording,
 )
-from kiss.tests.conftest import IS_WINDOWS, install_cli_script
+from kiss.tests.conftest import IS_WINDOWS, install_cli_script, source_pinned_env
 from kiss.tests.server._memory_printer import MemoryPrinter
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses, any_call, noted_on
 
 _MS_TENANT = "contoso.onmicrosoft.com"
 
@@ -361,6 +366,11 @@ class _AuthHandler(RecordingHandler):
             else:
                 self._json(400, {"error": "authorization_pending"})
             return
+        # pop() claims the approved code atomically: of two concurrent polls
+        # exactly one is granted, the other gets incorrect_device_code.
+        if self.server.devices.pop(form["device_code"], None) is None:
+            self._json(400, {"error": "incorrect_device_code"})
+            return
         # A Matrix homeserver MUST issue a refresh token (short-lived tokens).
         body = self.server.issue(
             state.scope, form.get("scope", ""), True if state.dialect == "matrix" else None
@@ -374,11 +384,11 @@ class _AuthHandler(RecordingHandler):
             body["scope"] = ",".join(state.scope.split())
         else:
             body["scope"] = state.scope
-        del self.server.devices[form["device_code"]]
         self._json(200, body)
 
     def _refresh(self, form: dict[str, str]) -> None:
-        self.server.refreshes += 1
+        with self.server._lock:  # handlers run concurrently; += is not atomic
+            self.server.refreshes += 1
         if self.server.refresh_hook is not None:
             # Something happens on the client while the grant is in flight.
             self.server.refresh_hook()
@@ -467,6 +477,9 @@ class _NextcloudServer(RecordingServer):
     def __init__(self, address: tuple[str, int], handler: type) -> None:
         super().__init__(address, handler)
         self.flows: dict[str, bool] = {}
+        self._flow_count = 0
+        # Guards ``flows`` and ``_flow_count``: handler threads and the test change them.
+        self._lock = threading.Lock()
         self.app_passwords: dict[str, str] = {}
         self.login_name = "alice@example.com"
         self.disabled = False
@@ -476,11 +489,31 @@ class _NextcloudServer(RecordingServer):
         # ``server`` reported by the poll answer (defaults to the base URL).
         self.reported_server = ""
         self.revoked: list[str] = []
+        # When set, ``/room`` redirects to an endpoint that accepts any credential.
+        self.redirect_room = False
 
-    def grant(self) -> None:
-        """Simulate the user clicking "Grant access" on the only open flow."""
-        token = next(t for t, done in self.flows.items() if not done)
-        self.flows[token] = True
+    def open_flow(self) -> str:
+        """Start a login flow and return its poll token (``poll-1``, ``poll-2``, ...)."""
+        with self._lock:
+            self._flow_count += 1
+            token = f"poll-{self._flow_count}"
+            self.flows[token] = False
+            return token
+
+    def grant(self, token: str | None = None) -> None:
+        """Simulate the user clicking "Grant access" on *token* (default: the only open flow)."""
+        with self._lock:
+            if token is None:
+                token = next(t for t, done in self.flows.items() if not done)
+            self.flows[token] = True
+
+    def redeem(self, token: str) -> bool:
+        """Consume the flow *token* if it was granted; tell whether it was."""
+        with self._lock:
+            if not self.flows.get(token):
+                return False
+            del self.flows[token]
+            return True
 
 
 class _NextcloudHandler(RecordingHandler):
@@ -501,8 +534,7 @@ class _NextcloudHandler(RecordingHandler):
                 data = b"<html>login page</html>"
                 self._reply(200, data, "text/html")
                 return
-            token = f"poll-{len(self.server.flows) + 1}"
-            self.server.flows[token] = False
+            token = self.server.open_flow()
             endpoint_base = self.server.base_url
             if self.server.foreign_endpoint:
                 endpoint_base = "http://nextcloud.evil.example"
@@ -518,10 +550,9 @@ class _NextcloudHandler(RecordingHandler):
             if self.server.poll_error:
                 self._json(500, {"message": "database down"})
                 return
-            if not self.server.flows.get(token):
+            if not self.server.redeem(token):
                 self._json(404, {})
                 return
-            del self.server.flows[token]
             app_password = f"app-password-{token}"
             self.server.app_passwords[app_password] = self.server.login_name
             self._json(
@@ -533,7 +564,7 @@ class _NextcloudHandler(RecordingHandler):
                 },
             )
         elif path == "/login/v2/grant":
-            self.server.flows[form["stateToken"]] = True
+            self.server.grant(form["stateToken"])
             self._reply(200, "<!doctype html><h1>Account connected</h1>", "text/html")
         else:
             self._json(404, {})
@@ -558,7 +589,13 @@ class _NextcloudHandler(RecordingHandler):
         if path.startswith("/login/v2/flow/"):
             self._reply(200, _GRANT_PAGE.format(token=path.rpartition("/")[2]), "text/html")
             return
-        ok = self._basic_password() is not None
+        if self.server.redirect_room and path.endswith("/room"):
+            self.send_response(302)
+            self.send_header("Location", f"{self.server.base_url}/accepting")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        ok = path == "/accepting" or self._basic_password() is not None
         meta = {"status": "ok" if ok else "failure", "statuscode": 200 if ok else 997}
         rooms = [{"token": "r1", "displayName": "General"}] if ok else []
         body = {"ocs": {"meta": meta, "data": rooms}}
@@ -607,15 +644,6 @@ def _no_leftover_sessions() -> Any:
     yield
     while ConsentSession._active:
         ConsentSession._active.popitem()[1].cancel()
-
-
-def _finish(tool: Any, attempts: int = 30) -> dict[str, Any]:
-    """Call a finish tool until it stops reporting ``pending``."""
-    for _ in range(attempts):
-        result: dict[str, Any] = json.loads(tool())
-        if result.get("status") != "pending":
-            return result
-    raise AssertionError("finish tool kept reporting pending")
 
 
 def _vault_entry(service: str) -> dict[str, Any]:
@@ -669,7 +697,7 @@ def test_github_device_flow_enrolls_bearer_and_connects(
         "tab, else ask the user to finish it), then call this tool again.",
     }
     auth_server.approve()
-    done = _finish(tools["finish_github_auth"])
+    done = finish_tool(tools["finish_github_auth"])
     assert done == {
         "ok": True,
         "message": "GitHub connected.",
@@ -714,7 +742,7 @@ def test_github_expiring_token_is_refreshed_by_daemon(
     assert started["status"] == "consent_required"
     assert auth_server.requests[0]["form"]["client_id"] == "env-app"
     auth_server.approve()
-    done = _finish(tools["finish_github_auth"])
+    done = finish_tool(tools["finish_github_auth"])
     assert done["ok"] is True and done["login"] == "octocat"
     entry = _vault_entry("github")["authorized_user_info"]
     assert entry["kind"] == "oauth2_refresh_token"
@@ -767,7 +795,7 @@ def test_github_denied_and_rejected_client(
     monkeypatch.setenv("KISS_GITHUB_CLIENT_ID", "kiss-app")
     assert json.loads(tools["authenticate_github"]())["status"] == ("consent_required")
     auth_server.deny()
-    denied = _finish(tools["finish_github_auth"])
+    denied = finish_tool(tools["finish_github_auth"])
     assert denied == {
         "ok": False,
         "error": "GitHub sign-in failed: sign-in refused (access_denied)",
@@ -799,7 +827,7 @@ def test_github_device_flow_legacy_mode(
     started = json.loads(tools["authenticate_github"]())
     assert started["status"] == "consent_required"
     auth_server.approve()
-    done = _finish(tools["finish_github_auth"])
+    done = finish_tool(tools["finish_github_auth"])
     assert done["ok"] is True and done["read_only"] is False
     assert json.loads(gh_config.path.read_text()) == {
         "token": "access-1",
@@ -837,7 +865,7 @@ def test_twitch_device_code_grant_and_refresh(
     # Nothing is written until the sign-in lands.
     assert not tw_config.path.exists()
     auth_server.approve()
-    done = _finish(tools["finish_twitch_auth"])
+    done = finish_tool(tools["finish_twitch_auth"])
     assert done == {
         "ok": True,
         "message": "Twitch credentials saved (Muse-auth).",
@@ -878,7 +906,7 @@ def test_twitch_slow_down_and_token_path(
     session = ConsentSession._active["twitch"]
     assert isinstance(session, DeviceFlowSession)
     auth_server.approve()
-    done = _finish(tools["finish_twitch_auth"])
+    done = finish_tool(tools["finish_twitch_auth"])
     assert done["ok"] is True
     assert session._interval == pytest.approx(1.05)  # 1 s + the slow-down step
     assert _vault_entry("twitch")["authorized_user_info"] == {
@@ -909,7 +937,7 @@ def test_twitch_legacy_mode_device_flow(
     tools = auth_tools(agent)
     assert json.loads(tools["authenticate_twitch"]("cid1"))["status"] == "consent_required"
     auth_server.approve()
-    done = _finish(tools["finish_twitch_auth"])
+    done = finish_tool(tools["finish_twitch_auth"])
     assert done["ok"] is True and done["login"] == "kisscaster"
     saved = json.loads(tw_config.path.read_text())
     assert saved["access_token"] == "access-1" and saved["client_id"] == "cid1"
@@ -919,6 +947,78 @@ def test_twitch_legacy_mode_device_flow(
     direct = json.loads(tools["authenticate_twitch"]("cid1", "sec", "hand-token", "chan"))
     assert direct["ok"] is True
     assert json.loads(tw_config.path.read_text())["client_secret"] == "sec"
+
+
+def _validating_twitch(frame_locals: dict[str, Any]) -> bool:
+    """Match the pre-store ``/users`` validation of a Twitch sign-in."""
+    return frame_locals.get("client_id") == "cid1"
+
+
+@pytest.mark.parametrize("home", ["isolated_kiss_home", "muse_env"])
+def test_twitch_clear_during_validation_is_not_undone(
+    home: str,
+    request: pytest.FixtureRequest,
+    auth_server: _AuthServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A clear that lands while a finished sign-in is validated stays cleared.
+
+    The finish takes its session out of the registry before validating,
+    so the clear had no session to cancel and the late store signed the
+    account back in.  It now refuses to store once a clear changed the
+    sign-in id since the sign-in started.
+    """
+    request.getfixturevalue(home)
+    monkeypatch.setenv("TWITCH_OAUTH_BASE", auth_server.base_url)
+    agent = TwitchAgent()
+    agent._backend._helix_base = f"{auth_server.base_url}/helix"
+    tools = auth_tools(agent)
+    assert json.loads(tools["authenticate_twitch"]("cid1"))["status"] == "consent_required"
+    auth_server.approve()
+    result: list[dict[str, Any]] = []
+    signer = threading.Thread(
+        target=_finish_into, args=(tools["finish_twitch_auth"], result), daemon=True
+    )
+    from kiss.agents.third_party_agents.twitch.twitch_sea import _probe_token
+
+    with Pause(_probe_token.__code__, _validating_twitch) as pause:
+        signer.start()
+        assert pause.paused.wait(30.0)
+        assert tools["clear_twitch_auth"]() == "Twitch authentication cleared."
+        pause.release()
+        signer.join(30.0)
+    assert not signer.is_alive()
+    assert result[0]["ok"] is False and "cleared meanwhile" in result[0]["error"]
+    assert not agent._is_authenticated()
+    assert not tw_config.path.exists() and not vault_has_credentials("twitch")
+
+
+def _finish_into(finish: Any, result: list[dict[str, Any]]) -> None:
+    """Run :func:`finish_tool` on *finish* and append its answer to *result*."""
+    result.append(finish_tool(finish))
+
+
+def _answer_into(call: Any, answers: list[str]) -> None:
+    """Append the answer of *call* to *answers* (a thread's target)."""
+    answers.append(call())
+
+
+# The generator behind the ``config_file_lock`` context manager: it starts at the lock's entry.
+_CONFIG_LOCK_CODE = inspect.unwrap(config_file_lock).__code__
+
+
+def _assert_blocked(thread: threading.Thread, entered: threading.Event) -> None:
+    """Assert *thread* reached the lock or turn it races for (*entered*) and waits there."""
+    assert entered.wait(10.0), "the competitor never tried for the lock"
+    thread.join(0.2)
+    assert thread.is_alive(), "the competitor got past a lock the held thread owns"
+
+
+def _join_started(*threads: threading.Thread) -> None:
+    """Join every started one of *threads* for at most 30 seconds (a test's cleanup)."""
+    for thread in threads:
+        if thread.ident is not None:
+            thread.join(30.0)
 
 
 # ----------------------------------------------------------------- MS Teams
@@ -956,7 +1056,7 @@ def test_msteams_device_code_delegated_token(
     # Nothing is written until the sign-in lands.
     assert not ms_config.path.exists()
     auth_server.approve()
-    done = _finish(tools["finish_msteams_auth"])
+    done = finish_tool(tools["finish_msteams_auth"])
     assert done == {"ok": True, "message": "MS Teams credentials saved (Muse-auth)."}
     assert json.loads(ms_config.path.read_text()) == {"tenant_id": _MS_TENANT, "bot_id": "B1"}
     entry = _vault_entry("msteams")["authorized_user_info"]
@@ -1012,18 +1112,27 @@ def test_msteams_clear_waits_for_a_sign_in_under_way(
     tools = auth_tools(agent)
     assert json.loads(tools["authenticate_msteams"](_MS_TENANT))["status"] == "consent_required"
     auth_server.approve()
-    signer = threading.Thread(target=_finish, args=(tools["finish_msteams_auth"],), daemon=True)
-    clearer = threading.Thread(target=tools["clear_msteams_auth"], daemon=True)
-    with Pause(store_credentials.__code__, _storing_msteams) as pause:
-        signer.start()
-        assert pause.paused.wait(30.0)
-        clearer.start()
-        clearer.join(0.5)
-        assert clearer.is_alive()  # it waits for the enrollment instead of landing inside it
-        pause.release()
-        signer.join(30.0)
-        clearer.join(30.0)
+    results: list[dict[str, Any]] = []
+    answers: list[str] = []
+    signer = threading.Thread(
+        target=_finish_into, args=(tools["finish_msteams_auth"], results), daemon=True
+    )
+    clearer = threading.Thread(
+        target=_answer_into, args=(tools["clear_msteams_auth"], answers), daemon=True
+    )
+    locking = threading.Event()
+    hold = Pause(store_credentials.__code__, _storing_msteams)
+    try:
+        with Pauses(hold, Pause(_CONFIG_LOCK_CODE, functools.partial(noted_on, clearer, locking))):
+            signer.start()
+            assert hold.paused.wait(30.0)
+            clearer.start()
+            # It waits for the enrollment's lock instead of landing inside it.
+            _assert_blocked(clearer, locking)
+    finally:
+        _join_started(signer, clearer)
     assert not signer.is_alive() and not clearer.is_alive()
+    assert results[0]["ok"] is True and answers == ["MS Teams authentication cleared."]
     assert not ms_config.path.exists() and not vault_has_credentials("msteams")
 
 
@@ -1041,7 +1150,7 @@ def test_msteams_device_code_requires_refresh_token_and_muse(
     assert auth_server.requests[0]["path"] == "/organizations/oauth2/v2.0/devicecode"
     assert auth_server.requests[0]["form"]["client_id"] == "app-1"
     auth_server.approve()
-    result = _finish(tools["finish_msteams_auth"])
+    result = finish_tool(tools["finish_msteams_auth"])
     assert result["ok"] is False and "offline_access" in result["error"]
     assert not vault_has_credentials("msteams")
     # The tenant rides on the session, so a config.json edited while the
@@ -1050,7 +1159,7 @@ def test_msteams_device_code_requires_refresh_token_and_muse(
     ms_config.path.parent.mkdir(parents=True, exist_ok=True)
     ms_config.path.write_text(json.dumps({"tenant_id": "bad/tenant"}))
     auth_server.approve()
-    result = _finish(tools["finish_msteams_auth"])
+    result = finish_tool(tools["finish_msteams_auth"])
     assert result["ok"] is False and "offline_access" in result["error"]
     assert not vault_has_credentials("msteams")
 
@@ -1094,7 +1203,7 @@ def test_nextcloud_login_flow_v2_enrolls_app_password(
     pending = json.loads(tools["finish_nextcloud_auth"]())
     assert pending["status"] == "pending"
     nextcloud_server.grant()
-    done = _finish(tools["finish_nextcloud_auth"])
+    done = finish_tool(tools["finish_nextcloud_auth"])
     assert done == {"ok": True, "message": "Nextcloud credentials saved (Muse-auth)."}
     import base64
 
@@ -1194,7 +1303,7 @@ def test_the_agent_completes_the_nextcloud_sign_in_in_the_users_chrome(
     assert f"id={tab} " in use_my_chrome("list_tabs")
     assert use_my_chrome("close_tab", tab_id=tab) == "Tab closed."
     assert f"id={tab} " not in use_my_chrome("list_tabs")
-    done = _finish(tools["finish_nextcloud_auth"])
+    done = finish_tool(tools["finish_nextcloud_auth"])
     granted = [r["form"] for r in nextcloud_server.requests if r["path"] == "/login/v2/grant"]
     assert granted == [{"stateToken": "poll-1"}]  # the page's own form, sent by that Chrome
     assert done == {"ok": True, "message": "Nextcloud credentials saved (Muse-auth)."}
@@ -1265,7 +1374,7 @@ def test_the_agent_completes_the_nextcloud_sign_in_in_the_browser_tab(
     confirmed = tool.click(int(grant[grant.index("[") + 1 : grant.index("]")]))
     assert "Account connected" in confirmed
 
-    done = _finish(tools["finish_nextcloud_auth"])
+    done = finish_tool(tools["finish_nextcloud_auth"])
     granted = [r["form"] for r in nextcloud_server.requests if r["path"] == "/login/v2/grant"]
     assert granted == [{"stateToken": "poll-1"}]  # the page's own form, sent by that tab
     assert done == {"ok": True, "message": "Nextcloud credentials saved (Muse-auth)."}
@@ -1348,27 +1457,135 @@ def test_nextcloud_login_flow_marker_stays_with_its_own_sign_in(
     assert started["status"] == "consent_required"
     nextcloud_server.grant()
     nextcloud_server.app_passwords["direct-pw"] = "bob"
-    direct_sign_in = auth_tools(NextcloudTalkAgent())["authenticate_nextcloud"]
-    browser = threading.Thread(target=_finish, args=(tools["finish_nextcloud_auth"],), daemon=True)
-    direct = threading.Thread(
-        target=direct_sign_in, args=(nextcloud_server.base_url, "bob", "direct-pw"), daemon=True
+    direct_sign_in = functools.partial(
+        auth_tools(NextcloudTalkAgent())["authenticate_nextcloud"],
+        nextcloud_server.base_url,
+        "bob",
+        "direct-pw",
     )
-    with Pause(mint_surrogate.__code__, _for_nextcloud) as pause:
-        browser.start()
-        assert pause.paused.wait(10.0)  # stored, and now wiring its backend
-        direct.start()
-        direct.join(1.0)  # it lands now, or once the browser sign-in is through
-        pause.release()
-        browser.join(10.0)
-        direct.join(10.0)
+    results: list[dict[str, Any]] = []
+    answers: list[str] = []
+    browser = threading.Thread(
+        target=_finish_into, args=(tools["finish_nextcloud_auth"], results), daemon=True
+    )
+    direct = threading.Thread(target=_answer_into, args=(direct_sign_in, answers), daemon=True)
+    turning = threading.Event()
+    hold = Pause(mint_surrogate.__code__, _for_nextcloud)
+    try:
+        with Pauses(hold, Pause(_take_turn.__code__, functools.partial(noted_on, direct, turning))):
+            browser.start()
+            assert hold.paused.wait(10.0)  # stored, and now wiring its backend
+            direct.start()
+            _assert_blocked(direct, turning)  # it lands once the browser sign-in is through
+    finally:
+        _join_started(browser, direct)
     assert not browser.is_alive() and not direct.is_alive()
+    assert results[0]["ok"] is True and json.loads(answers[0])["ok"] is True
     stored = json.loads(nc_config.path.read_text())
     assert stored == {"url": nextcloud_server.base_url, "username": "bob"}
 
 
-def _is_revocation(frame_locals: dict[str, Any]) -> bool:
-    """Match every entry of the paused code: it is paused wherever it is called."""
-    return True
+def _browser_probe(frame_locals: dict[str, Any]) -> bool:
+    """Match the credential check of the browser sign-in (the emulator's login name)."""
+    return frame_locals.get("username") == "alice@example.com"
+
+
+@pytest.mark.parametrize("later", ["direct", "clear"])
+def test_nextcloud_browser_sign_in_checked_during_a_later_one_is_not_stored(
+    later: str, muse_env: Path, nextcloud_server: _NextcloudServer
+) -> None:
+    """A collected browser grant whose check outlasts a direct sign-in or a clear stores nothing."""
+    from kiss.agents.third_party_agents.nextcloud.nextcloud_sea import _probe_credentials
+
+    tools = auth_tools(NextcloudTalkAgent())
+    started = json.loads(tools["authenticate_nextcloud"](nextcloud_server.base_url))
+    assert started["status"] == "consent_required"
+    nextcloud_server.grant()
+    nextcloud_server.app_passwords["direct-pw"] = "bob"
+    other = auth_tools(NextcloudTalkAgent())
+    results: list[dict[str, Any]] = []
+    browser = threading.Thread(
+        target=_finish_into, args=(tools["finish_nextcloud_auth"], results), daemon=True
+    )
+    with Pause(_probe_credentials.__code__, _browser_probe) as pause:
+        browser.start()
+        assert pause.paused.wait(10.0)  # the grant is collected, its check not sent
+        if later == "direct":
+            direct = other["authenticate_nextcloud"]
+            assert json.loads(direct(nextcloud_server.base_url, "bob", "direct-pw"))["ok"]
+        else:
+            assert other["clear_nextcloud_auth"]() == "Nextcloud authentication cleared."
+        pause.release()
+        browser.join(10.0)
+    assert not browser.is_alive()
+    assert results[0]["ok"] is False and "Not stored" in results[0]["error"]
+    if later == "direct":
+        stored = json.loads(nc_config.path.read_text())
+        assert stored == {"url": nextcloud_server.base_url, "username": "bob"}
+    else:
+        assert not nc_config.path.exists() and not vault_has_credentials("nextcloud")
+
+
+@pytest.mark.parametrize("later", ["direct", "clear"])
+def test_nextcloud_browser_sign_in_finished_before_a_later_one_cancels_it_is_not_stored(
+    later: str, isolated_kiss_home: Path, nextcloud_server: _NextcloudServer
+) -> None:
+    """A browser sign-in finished between a later one's turn and its cancel stores nothing."""
+    tools = auth_tools(NextcloudTalkAgent())
+    started = json.loads(tools["authenticate_nextcloud"](nextcloud_server.base_url))
+    assert started["status"] == "consent_required"
+    nextcloud_server.grant()
+    nextcloud_server.app_passwords["direct-pw"] = "bob"
+    other = auth_tools(NextcloudTalkAgent())
+    answers: list[str] = []
+    if later == "direct":
+        call = functools.partial(
+            other["authenticate_nextcloud"], nextcloud_server.base_url, "bob", "direct-pw"
+        )
+    else:
+        call = other["clear_nextcloud_auth"]
+    later_thread = threading.Thread(target=_answer_into, args=(call, answers), daemon=True)
+    results: list[dict[str, Any]] = []
+    browser = threading.Thread(
+        target=_finish_into, args=(tools["finish_nextcloud_auth"], results), daemon=True
+    )
+    looking = threading.Event()
+    hold = Pause(ConsentSession.cancel_active.__code__, any_call)
+    look = Pause(_current_turn.__code__, functools.partial(noted_on, browser, looking))
+    try:
+        with Pauses(hold, look):
+            later_thread.start()
+            # The later one took its turn, the session is not cancelled.
+            assert hold.paused.wait(10.0)
+            browser.start()
+            # It would finish here unless the turn and the cancel are one step.
+            _assert_blocked(browser, looking)
+    finally:
+        _join_started(later_thread, browser)
+    assert not browser.is_alive() and not later_thread.is_alive()
+    assert results[0]["ok"] is False
+    if later == "direct":
+        assert json.loads(answers[0])["ok"] is True
+        assert json.loads(nc_config.path.read_text())["username"] == "bob"
+    else:
+        assert answers[0] == "Nextcloud authentication cleared."
+        assert not nc_config.path.exists()
+
+
+def test_nextcloud_credential_check_follows_no_redirect(
+    isolated_kiss_home: Path, nextcloud_server: _NextcloudServer
+) -> None:
+    """A ``/room`` that redirects to an endpoint accepting anything does not pass the check."""
+    nextcloud_server.app_passwords["good-pw"] = "bob"
+    tools = auth_tools(NextcloudTalkAgent())
+    assert json.loads(tools["authenticate_nextcloud"](nextcloud_server.base_url, "bob", "good-pw"))[
+        "ok"
+    ]
+    nextcloud_server.redirect_room = True
+    bad = json.loads(tools["authenticate_nextcloud"](nextcloud_server.base_url, "eve", "nope"))
+    assert bad["ok"] is False and "HTTP 302" in bad["error"]
+    assert json.loads(nc_config.path.read_text())["username"] == "bob"
+    assert "/accepting" not in [r["path"] for r in nextcloud_server.requests]
 
 
 @pytest.mark.parametrize("same_agent", [False, True])
@@ -1383,10 +1600,10 @@ def test_nextcloud_clear_leaves_a_sign_in_made_during_its_revocation(
         "consent_required"
     )
     nextcloud_server.grant()
-    assert _finish(tools["finish_nextcloud_auth"])["ok"] is True
+    assert finish_tool(tools["finish_nextcloud_auth"])["ok"] is True
     nextcloud_server.app_passwords["direct-pw"] = "bob"
     clearing = threading.Thread(target=tools["clear_nextcloud_auth"], daemon=True)
-    with Pause(NextcloudTalkChannelBackend.revoke_app_password.__code__, _is_revocation) as pause:
+    with Pause(NextcloudTalkChannelBackend.revoke_app_password.__code__, any_call) as pause:
         clearing.start()
         assert pause.paused.wait(10.0)  # the sign-in to clear is read, its revocation not sent
         signing_in = tools if same_agent else auth_tools(NextcloudTalkAgent())
@@ -1407,6 +1624,49 @@ def test_nextcloud_clear_leaves_a_sign_in_made_during_its_revocation(
     assert not nc_config.path.exists() and "direct-pw" not in nextcloud_server.revoked
 
 
+def test_nextcloud_clear_revokes_the_sign_in_it_read(
+    muse_env: Path, nextcloud_server: _NextcloudServer
+) -> None:
+    """The revoking backend gets the sign-in the clear read, before its agent signs in again.
+
+    It copied the agent's live surrogate after the read: a direct
+    sign-in of the same agent landing between the two had its own app
+    password revoked by the clear of the browser one.
+    """
+    tools = auth_tools(NextcloudTalkAgent())
+    assert json.loads(tools["authenticate_nextcloud"](nextcloud_server.base_url))["status"] == (
+        "consent_required"
+    )
+    nextcloud_server.grant()
+    assert finish_tool(tools["finish_nextcloud_auth"])["ok"] is True
+    nextcloud_server.app_passwords["direct-pw"] = "bob"
+    clearing = threading.Thread(target=tools["clear_nextcloud_auth"], daemon=True)
+    answers: list[str] = []
+    direct_sign_in = functools.partial(
+        tools["authenticate_nextcloud"], nextcloud_server.base_url, "bob", "direct-pw"
+    )
+    sign_in = threading.Thread(target=_answer_into, args=(direct_sign_in, answers), daemon=True)
+    turning = threading.Event()
+    hold = Pause(mint_surrogate.__code__, _for_nextcloud)
+    try:
+        with Pauses(
+            hold, Pause(_take_turn.__code__, functools.partial(noted_on, sign_in, turning))
+        ):
+            clearing.start()
+            assert hold.paused.wait(10.0)  # the revoking backend is being made
+            sign_in.start()
+            _assert_blocked(sign_in, turning)  # it lands once the clear has read its sign-in
+    finally:
+        _join_started(clearing, sign_in)
+    assert not clearing.is_alive() and not sign_in.is_alive()
+    assert json.loads(answers[0])["ok"] is True
+    # Its surrogate ends with the later store, so the revocation may be refused; it
+    # never reaches the later sign-in's password.
+    assert set(nextcloud_server.revoked) <= {"app-password-poll-1"}
+    assert json.loads(nc_config.path.read_text())["username"] == "bob"
+    assert json.loads(tools["check_nextcloud_auth"]()) == {"ok": True, "room_count": 1}
+
+
 def test_nextcloud_login_flow_legacy_mode(
     isolated_kiss_home: Path, nextcloud_server: _NextcloudServer, refusing_port: int
 ) -> None:
@@ -1417,7 +1677,7 @@ def test_nextcloud_login_flow_legacy_mode(
         "consent_required"
     )
     nextcloud_server.grant()
-    done = _finish(tools["finish_nextcloud_auth"])
+    done = finish_tool(tools["finish_nextcloud_auth"])
     assert done == {"ok": True, "message": "Nextcloud credentials saved."}
     assert json.loads(nc_config.path.read_text()) == {
         "url": nextcloud_server.base_url,
@@ -1596,7 +1856,7 @@ def test_daemon_refresh_edge_cases(
     tools = auth_tools(agent)
     tools["authenticate_github"]()
     auth_server.approve()
-    assert _finish(tools["finish_github_auth"])["ok"] is True
+    assert finish_tool(tools["finish_github_auth"])["ok"] is True
     entry_file = muse_auth_dir() / "vault" / "github.json"
     info = json.loads(entry_file.read_text())["authorized_user_info"]
     # An unparseable expires_in from the grant defaults to one hour.
@@ -1650,6 +1910,14 @@ def test_nextcloud_non_json_and_poll_error(nextcloud_server: _NextcloudServer) -
     )
 
 
+def _forget_issued_token(auth_server: _AuthServer, service: str) -> None:
+    """Wait until *service*'s approved sign-in got its token, then make the server forget it."""
+    session = ConsentSession._active[service]
+    session._thread.join(timeout=10.0)
+    assert not session._thread.is_alive() and session.result, "the approved poll got no token"
+    del auth_server.access_tokens[session.result["access_token"]]
+
+
 def test_failure_paths_after_approval(
     muse_env: Path, auth_server: _AuthServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1677,11 +1945,9 @@ def test_failure_paths_after_approval(
 
     # Twitch: the API rejects the freshly issued token → nothing enrolled.
     tw_tools["authenticate_twitch"]("cid1")
-    session = ConsentSession._active["twitch"]
     auth_server.approve()
-    session._thread.join(timeout=10.0)
-    auth_server.access_tokens.clear()
-    rejected = _finish(tw_tools["finish_twitch_auth"])
+    _forget_issued_token(auth_server, "twitch")
+    rejected = finish_tool(tw_tools["finish_twitch_auth"])
     assert rejected == {"ok": False, "error": "Twitch rejected the new token: HTTP 401"}
     assert not vault_has_credentials("twitch") and twitch._is_authenticated() is False
     assert not tw_config.path.exists()
@@ -1693,7 +1959,7 @@ def test_failure_paths_after_approval(
     gh_tools = auth_tools(github)
     gh_tools["authenticate_github"]()
     auth_server.approve()
-    result = _finish(gh_tools["finish_github_auth"])
+    result = finish_tool(gh_tools["finish_github_auth"])
     assert result == {
         "ok": False,
         "error": "GitHub rejected the new token: InvalidHeader while validating the token",
@@ -1741,27 +2007,48 @@ class _ScriptedSession(ConsentSession):
         return step  # type: ignore[no-any-return]
 
 
+def _noted_join(
+    thread: threading.Thread, joining: threading.Event, frame_locals: dict[str, Any]
+) -> bool:
+    """Note a join of *thread* and let it go on: a *matching* of :class:`Pause`."""
+    if frame_locals.get("self") is thread:
+        joining.set()
+    return False
+
+
+def _register_once_joined(joining: threading.Event, late: _ScriptedSession) -> dict[str, Any]:
+    """A scripted poll: once a finish waits on this session, let *late* replace it, approve."""
+    if not joining.wait(10.0):
+        raise RuntimeError("no finish waited on the first session")
+    late.register()
+    return {"access_token": "stale"}
+
+
 def test_session_registry_is_race_safe_and_backs_off_on_timeouts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A newer session survives a stale finish; timeouts slow the poll down."""
     # Compare-and-pop: the stale session A completes while finish() waits
     # on it, but session B took A's place meanwhile → A is not handed out.
-    # Inexhaustibly pending: even if this thread stalls >= first's 0.3 s
-    # interval and finish() snapshots ``late``, it stays pending throughout.
+    # A approves only once finish() is joining A's thread, so finish()
+    # really picked A before B replaced it.
     late = _ScriptedSession("scripted", [None] * 200)
-
-    def approve_after_replacement() -> dict[str, Any]:
-        late.register()
-        return {"access_token": "stale"}
-
-    first = _ScriptedSession("scripted", [approve_after_replacement], 0.3)
-    first.register()
-    assert ConsentSession.finish("scripted", wait_seconds=10.0) == (None, "pending")
-    assert first.result == {"access_token": "stale"} and not first._thread.is_alive()
-    assert ConsentSession._active["scripted"] is late
-    ConsentSession.cancel_active("scripted")
-    late._thread.join(timeout=5.0)
+    joining = threading.Event()
+    first = _ScriptedSession(
+        "scripted", [functools.partial(_register_once_joined, joining, late)], 0.05
+    )
+    try:
+        with Pause(
+            threading.Thread.join.__code__, functools.partial(_noted_join, first._thread, joining)
+        ):
+            first.register()
+            assert ConsentSession.finish("scripted", wait_seconds=10.0) == (None, "pending")
+        assert first.result == {"access_token": "stale"} and not first._thread.is_alive()
+        assert ConsentSession._active["scripted"] is late
+    finally:
+        first.cancel()
+        ConsentSession.cancel_active("scripted")
+        _join_started(first._thread, late._thread)
     assert not late._thread.is_alive() and "scripted" not in ConsentSession._active
 
     # RFC 8628 section 3.5: a connection timeout is not terminal; the
@@ -1796,10 +2083,13 @@ def test_token_lifetime_counts_from_acquisition_and_origins_ignore_default_ports
     session._thread.join(timeout=10.0)
     got, status = ConsentSession.finish("late")
     assert got is session and status == "ok"
+    # The token arrived well before this finish: the lifetime counts from then.
+    session.result_at -= 50.0
     grant = TokenGrant.from_session(session)  # type: ignore[arg-type]
     assert grant.acquired_at == session.result_at
     info = grant.vault_credential("https://id.example/token", "cid")
-    assert info["expires_at"] == pytest.approx(session.result_at + 100)
+    # Exact: a relative approx of an epoch time tolerates about half an hour.
+    assert info["expires_at"] == session.result_at + 100
 
     origin = _device_auth._origin
     assert origin("https://cloud.example.com") == origin("https://cloud.example.com:443/x")
@@ -1819,7 +2109,7 @@ def test_github_sign_in_never_disturbs_the_working_credential(
     tools = auth_tools(agent)
     tools["authenticate_github"](read_only=True)
     auth_server.approve()
-    assert _finish(tools["finish_github_auth"])["ok"] is True
+    assert finish_tool(tools["finish_github_auth"])["ok"] is True
     assert json.loads(tools["check_github_auth"]()) == {"ok": True, "read_only": True}
     working = {"kind": "bearer", "token": "access-1"}
 
@@ -1833,9 +2123,8 @@ def test_github_sign_in_never_disturbs_the_working_credential(
 
     # The API rejects the new token → the old one stays enrolled and usable.
     auth_server.approve()
-    ConsentSession._active["github"]._thread.join(timeout=10.0)
-    auth_server.access_tokens.pop("access-2")
-    rejected = _finish(tools["finish_github_auth"])
+    _forget_issued_token(auth_server, "github")
+    rejected = finish_tool(tools["finish_github_auth"])
     assert rejected == {"ok": False, "error": "GitHub rejected the new token: HTTP 401"}
     assert _vault_entry("github")["authorized_user_info"] == working
     assert json.loads(tools["check_github_auth"]()) == {"ok": True, "read_only": True}
@@ -1848,7 +2137,7 @@ def test_github_sign_in_never_disturbs_the_working_credential(
     assert started["status"] == "consent_required"
     assert pending._cancelled is True and ConsentSession._active["github"] is not pending
     auth_server.approve(auth_server.pending_codes()[-1])
-    done = _finish(tools["finish_github_auth"])
+    done = finish_tool(tools["finish_github_auth"])
     assert done["ok"] is True and done["read_only"] is False
     assert json.loads(gh_config.path.read_text()) == {"read_only": "false"}
     assert _vault_entry("github")["authorized_user_info"]["kind"] == "bearer"
@@ -1860,7 +2149,7 @@ def test_github_sign_in_never_disturbs_the_working_credential(
     auth_server.expiring = auth_server.bad_refresh_token = True
     tools["authenticate_github"](read_only=True)
     auth_server.approve(auth_server.pending_codes()[-1])
-    refused = _finish(tools["finish_github_auth"])
+    refused = finish_tool(tools["finish_github_auth"])
     assert refused["ok"] is False and "invalid refresh_token value" in refused["error"]
     assert json.loads(gh_config.path.read_text()) == {"read_only": "false"}
     assert _vault_entry("github")["authorized_user_info"] == working
@@ -1886,7 +2175,7 @@ def test_device_polling_ignores_ambient_proxy_settings(
     tools = auth_tools(agent)
     assert json.loads(tools["authenticate_github"]())["status"] == ("consent_required")
     auth_server.approve()
-    done = _finish(tools["finish_github_auth"])
+    done = finish_tool(tools["finish_github_auth"])
     assert done["ok"] is True and done["login"] == "octocat"
 
 
@@ -1903,7 +2192,7 @@ def test_msteams_graph_permission_verdicts_and_superseding(
     tools = auth_tools(agent)
     assert json.loads(tools["authenticate_msteams"](_MS_TENANT))["status"] == ("consent_required")
     auth_server.approve()
-    result = _finish(tools["finish_msteams_auth"])
+    result = finish_tool(tools["finish_msteams_auth"])
     assert result == {
         "ok": False,
         "error": "Microsoft Graph rejected the acquired token (HTTP 401)",
@@ -1914,7 +2203,7 @@ def test_msteams_graph_permission_verdicts_and_superseding(
     auth_server.graph_status = 403
     assert json.loads(tools["authenticate_msteams"](_MS_TENANT))["status"] == ("consent_required")
     auth_server.approve()
-    assert _finish(tools["finish_msteams_auth"])["ok"] is True
+    assert finish_tool(tools["finish_msteams_auth"])["ok"] is True
     assert vault_has_credentials("msteams")
     # A newer sign-in supersedes a pending one.
     assert json.loads(tools["authenticate_msteams"](_MS_TENANT))["status"] == ("consent_required")
@@ -1950,9 +2239,8 @@ def test_twitch_token_supersedes_pending_sign_in(
     # A rejected browser sign-in leaves the working token untouched.
     assert json.loads(tools["authenticate_twitch"]("cid1"))["status"] == "consent_required"
     auth_server.approve(auth_server.pending_codes()[-1])  # the cancelled flow's code lingers
-    ConsentSession._active["twitch"]._thread.join(timeout=10.0)
-    auth_server.access_tokens.clear()
-    rejected = _finish(tools["finish_twitch_auth"])
+    _forget_issued_token(auth_server, "twitch")
+    rejected = finish_tool(tools["finish_twitch_auth"])
     assert rejected == {"ok": False, "error": "Twitch rejected the new token: HTTP 401"}
     assert _vault_entry("twitch")["authorized_user_info"] == {"kind": "bearer", "token": "direct"}
     auth_server.access_tokens["direct"] = "clips:edit"
@@ -1970,7 +2258,7 @@ def test_nextcloud_uses_the_server_url_the_login_flow_reports(
         "consent_required"
     )
     nextcloud_server.grant()
-    assert _finish(tools["finish_nextcloud_auth"])["ok"] is True
+    assert finish_tool(tools["finish_nextcloud_auth"])["ok"] is True
     assert json.loads(nc_config.path.read_text())["url"] == f"{nextcloud_server.base_url}/cloud"
     assert agent._backend._url == f"{nextcloud_server.base_url}/cloud"
     assert json.loads(tools["check_nextcloud_auth"]()) == {"ok": True, "room_count": 1}
@@ -2034,7 +2322,7 @@ def test_matrix_oauth_device_flow_registers_client_and_refreshes(
     monkeypatch.setattr(_device_auth, "_FINISH_WAIT_S", 0.2)
     assert json.loads(tools["finish_matrix_auth"]())["status"] == "pending"
     auth_server.approve()
-    done = _finish(tools["finish_matrix_auth"])
+    done = finish_tool(tools["finish_matrix_auth"])
     assert done["ok"] is True and done["user_id"] == "@alice:example.org"
     assert done["device_id"] == device_id
     assert "warning" not in done
@@ -2189,27 +2477,61 @@ def test_matrix_refresh_never_resurrects_a_cleared_or_replaced_session(
     assert auth_server.revoked == ["access-1"]  # no revocation URL configured this time
 
 
-def _hold_grant(answering: threading.Event, held: threading.Event) -> None:
-    """Say that a refresh grant is being answered, and hold the answer until *held* is set."""
+def _hold_grant(
+    answering: threading.Event, held: threading.Event, expired: threading.Event
+) -> None:
+    """Say that a refresh grant is being answered; hold the answer until *held* is set.
+
+    *expired* is set when the hold ended on its own after 60 seconds.
+    """
     answering.set()
-    held.wait(10.0)
+    if not held.wait(60.0):
+        expired.set()
 
 
-# A backend of the account in another process: it renews the token and prints the one
-# its client holds then.
+# A backend of the account in another process (argv: the ready and trying files). It
+# makes its client, says so, waits for a line on stdin, renews the token and prints the
+# one its client holds then; it says when it tries for the renewal gate.
 _RENEW_IN_ANOTHER_PROCESS = """
+import functools, inspect, sys
+from pathlib import Path
 from kiss.agents.third_party_agents.matrix import matrix_sea
+from kiss.core.file_lock import exclusive_file_lock
+from kiss.tests.server.pause import Pause
 
+def note_gate(trying, frame_locals):
+    if Path(frame_locals["lock_path"]).name.startswith("matrix-renewal-"):
+        trying.touch()
+    return False
+
+ready, trying = (Path(arg) for arg in sys.argv[1:3])
 backend = matrix_sea.MatrixChannelBackend()
 backend._client = matrix_sea._client_from_config(matrix_sea._config.load())
-print("ready", flush=True)
-backend.refresh_if_needed()
+ready.touch()
+sys.stdin.readline()
+with Pause(inspect.unwrap(exclusive_file_lock).__code__, functools.partial(note_gate, trying)):
+    backend.refresh_if_needed()
 print(backend._client.access_token)
 """
 
 
+def _exists_or_exited(path: Path, process: subprocess.Popen[str]) -> bool:
+    """Tell whether *path* exists or *process* has exited (a :func:`wait_until` predicate)."""
+    return path.exists() or process.poll() is not None
+
+
+def _reap(process: subprocess.Popen[str]) -> None:
+    """Kill *process* if it still runs, wait for it (bounded) and close its pipes."""
+    if process.poll() is None:
+        process.kill()
+    process.wait(10.0)
+    for stream in (process.stdin, process.stdout):
+        if stream is not None:
+            stream.close()
+
+
 def test_matrix_refresh_is_shared_by_the_backends_of_an_account(
-    isolated_kiss_home: Path, auth_server: _AuthServer
+    isolated_kiss_home: Path, auth_server: _AuthServer, tmp_path: Path
 ) -> None:
     """A token one backend renewed reaches the others; a deleted account does not come back."""
     auth_server.expiring = True
@@ -2231,22 +2553,40 @@ def test_matrix_refresh_is_shared_by_the_backends_of_an_account(
     # gateway beside an agent): it waits for the grant of the first and uses its answer.
     # Both redeemed the refresh token: the server granted one of them, and the other took
     # the refusal for a logout while the first had not stored its answer yet.
-    answering, held = threading.Event(), threading.Event()
-    auth_server.refresh_hook = functools.partial(_hold_grant, answering, held)
+    answering, held, expired = threading.Event(), threading.Event(), threading.Event()
+    auth_server.refresh_hook = functools.partial(_hold_grant, answering, held, expired)
     renewal = threading.Thread(target=first.refresh_if_needed, daemon=True)
-    renewal.start()
-    assert answering.wait(10.0)
-    with subprocess.Popen(
-        [sys.executable, "-c", _RENEW_IN_ANOTHER_PROCESS], stdout=subprocess.PIPE, text=True
-    ) as other:
-        assert other.stdout is not None and other.stdout.readline() == "ready\n"
+    ready, trying = tmp_path / "ready", tmp_path / "trying"
+    other = subprocess.Popen(
+        [sys.executable, "-c", _RENEW_IN_ANOTHER_PROCESS, str(ready), str(trying)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=source_pinned_env(),  # this checkout's matrix_sea, not an installed one
+    )
+    try:
+        wait_until(functools.partial(_exists_or_exited, ready, other), timeout=60.0)
+        assert ready.exists(), "the other process exited before its client was made"
+        renewal.start()
+        assert answering.wait(10.0)
+        assert other.stdin is not None
+        other.stdin.write("go\n")
+        other.stdin.flush()
+        wait_until(functools.partial(_exists_or_exited, trying, other), timeout=30.0)
+        assert trying.exists(), "the other process never tried for the renewal gate"
         with pytest.raises(subprocess.TimeoutExpired):
-            other.wait(1.0)
+            other.wait(0.5)  # it waits at the gate for the grant in flight
         assert auth_server.refreshes == 1
         held.set()
         renewal.join(10.0)
-        assert not renewal.is_alive() and other.wait(20.0) == 0
-        assert first._client.access_token == other.stdout.read().strip() == "access-1"
+        output, _ = other.communicate(timeout=30.0)
+        assert not renewal.is_alive() and other.returncode == 0
+        assert first._client.access_token == output.strip() == "access-1"
+    finally:
+        held.set()
+        _reap(other)
+        _join_started(renewal)
+    assert not expired.is_set(), "the grant was answered before the other process waited"
     # A backend that finds the stored token still valid uses it: the one it holds was
     # replaced by the renewal.
     third.refresh_if_needed()
@@ -2296,9 +2636,8 @@ def test_matrix_without_oauth_api_and_failure_paths(
         "consent_required"
     )
     auth_server.approve()
-    ConsentSession._active["matrix"]._thread.join(timeout=10.0)
-    auth_server.access_tokens.clear()
-    rejected = _finish(tools["finish_matrix_auth"])
+    _forget_issued_token(auth_server, "matrix")
+    rejected = finish_tool(tools["finish_matrix_auth"])
     assert rejected == {
         "ok": False,
         "error": "the homeserver rejected the new token: M_UNKNOWN_TOKEN",
@@ -2310,7 +2649,7 @@ def test_matrix_without_oauth_api_and_failure_paths(
         "consent_required"
     )
     auth_server.deny()
-    assert _finish(tools["finish_matrix_auth"]) == {
+    assert finish_tool(tools["finish_matrix_auth"]) == {
         "ok": False,
         "error": "Matrix sign-in failed: sign-in refused (access_denied)",
     }
@@ -2322,7 +2661,7 @@ def test_matrix_without_oauth_api_and_failure_paths(
         "consent_required"
     )
     auth_server.approve()
-    assert _finish(tools["finish_matrix_auth"])["ok"] is True
+    assert finish_tool(tools["finish_matrix_auth"])["ok"] is True
     assert json.loads(mx_config.path.read_text())["revocation_url"] == ""
     assert tools["clear_matrix_auth"]() == "Matrix authentication cleared."
     assert auth_server.revoked == []
@@ -2405,7 +2744,7 @@ def test_signal_link_flow_renders_qr_and_records_linked_account(
     pending = json.loads(tools["finish_signal_auth"]())
     assert pending["status"] == "pending" and "scan" in pending["error"]
     (fake_signal_cli.parent / "scanned").touch()
-    done = _finish(tools["finish_signal_auth"], attempts=60)
+    done = finish_tool(tools["finish_signal_auth"], attempts=60)
     assert done == {"ok": True, "message": "Signal linked.", "phone_number": "+15550001111"}
     assert json.loads(sg_config.path.read_text()) == {
         "phone_number": "+15550001111",
@@ -2436,7 +2775,7 @@ def test_signal_link_failure_paths(isolated_kiss_home: Path, fake_signal_cli: Pa
         == "consent_required"
     )
     (state / "fail").touch()
-    failed = _finish(tools["finish_signal_auth"], attempts=60)
+    failed = finish_tool(tools["finish_signal_auth"], attempts=60)
     assert failed == {
         "ok": False,
         "error": "Signal linking failed: linking failed: Link request timed out",
@@ -2450,7 +2789,7 @@ def test_signal_link_failure_paths(isolated_kiss_home: Path, fake_signal_cli: Pa
         == "consent_required"
     )
     (state / "scanned").touch()
-    done = _finish(tools["finish_signal_auth"], attempts=60)
+    done = finish_tool(tools["finish_signal_auth"], attempts=60)
     assert done["ok"] is True and done["phone_number"] == "+15550009999"
     (state / "scanned").unlink()
     (state / "silent").unlink()
@@ -2478,7 +2817,7 @@ def test_signal_link_failure_paths(isolated_kiss_home: Path, fake_signal_cli: Pa
     started = json.loads(tools["authenticate_signal"](signal_cli_path=str(fake_signal_cli)))
     assert started["status"] == "consent_required"
     (state / "scanned").touch()
-    done = _finish(tools["finish_signal_auth"], attempts=100)
+    done = finish_tool(tools["finish_signal_auth"], attempts=100)
     assert done["ok"] is True and done["phone_number"] == "+15550001111"
     (state / "scanned").unlink()
     (state / "noisy").unlink()
@@ -2492,7 +2831,7 @@ def test_signal_link_failure_paths(isolated_kiss_home: Path, fake_signal_cli: Pa
     session._thread.join(timeout=15)
     assert not session._thread.is_alive()
     assert session._process.returncode is not None and not Path(session.page).exists()
-    assert _finish(tools["finish_signal_auth"]) == {
+    assert finish_tool(tools["finish_signal_auth"]) == {
         "ok": False,
         "error": "Signal linking failed: the sign-in request expired before it was approved",
     }
@@ -2513,7 +2852,7 @@ def test_signal_link_ends_what_its_launcher_left_running(
     started = json.loads(tools["authenticate_signal"](signal_cli_path=str(fake_signal_cli)))
     assert started["status"] == "consent_required"
     (state / "scanned").touch()
-    done = _finish(tools["finish_signal_auth"], attempts=100)
+    done = finish_tool(tools["finish_signal_auth"], attempts=100)
     assert done == {"ok": True, "message": "Signal linked.", "phone_number": "+15550001111"}
     assert not pid_alive(int((state / "orphan-pid").read_text())) and _link_files() == []
     # Ended by a SIGTERM, which it records; Windows has none and terminates its job.
@@ -2692,9 +3031,8 @@ def test_pending_codes_tolerates_concurrent_token_redemptions(auth_server: _Auth
     assert auth_server.devices == {} and auth_server.pending_codes() == []
 
 
-def _redeem_one_use_token(base_url: str, answers: list[Any]) -> None:
-    """Redeem the ``one-use`` refresh token over HTTP; record (status, body) or the error."""
-    form = {"grant_type": "refresh_token", "refresh_token": "one-use", "client_id": "cid"}
+def _post_token_form(base_url: str, form: dict[str, str], answers: list[Any]) -> None:
+    """Post *form* to the token endpoint; record (status, body) or the error."""
     try:
         with requests.Session() as session:
             response = session.post(
@@ -2708,6 +3046,63 @@ def _redeem_one_use_token(base_url: str, answers: list[Any]) -> None:
         answers.append(("dropped", str(exc)))
 
 
+class _ParkAfterLookup:
+    """A ``threading.settrace`` hook holding two handlers at one rendezvous.
+
+    Each handler of *server* running *code* is parked once its frame has
+    bound the local *name* (its lookup is done) until the other one has
+    too, so the step after the lookup is really contended.  The parked
+    threads are recorded, so a test joins its own handlers and no other
+    thread of the process (another emulator's handlers are not traced).
+    """
+
+    def __init__(self, server: _AuthServer, code: Any, name: str) -> None:
+        self.server = server
+        self.code = code
+        self.name = name
+        self.looked_up = threading.Barrier(2, timeout=10)
+        self.threads: list[threading.Thread] = []
+
+    def __call__(self, frame: Any, event: str, arg: Any) -> Any:
+        """Trace *frame*: park it at the rendezvous right after its lookup."""
+        if frame.f_code is not self.code or frame.f_locals["self"].server is not self.server:
+            return None
+        if self.name not in frame.f_locals:
+            return self
+        # Returning None does not clear an installed local trace (CPython
+        # keeps ``f_trace``), so stop tracing explicitly: one rendezvous.
+        frame.f_trace = None
+        self.threads.append(threading.current_thread())
+        self.looked_up.wait()
+        return None
+
+
+def _post_twice_contended(hook: _ParkAfterLookup, base_url: str, form: dict[str, str]) -> list[Any]:
+    """Post *form* from two clients at once with *hook* tracing; return both answers."""
+    answers: list[Any] = []
+    workers = [
+        threading.Thread(target=_post_token_form, args=(base_url, form, answers)) for _ in range(2)
+    ]
+    previous = threading.gettrace()
+    threading.settrace(hook)
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+    finally:
+        threading.settrace(previous)
+        # Both handlers are done once they have answered: a hook that kept
+        # tracing past its one rendezvous used to park the loser at a second
+        # barrier wait until the barrier broke, ten seconds after the test.
+        for handler in hook.threads:
+            handler.join(timeout=5)
+    assert not any(worker.is_alive() for worker in workers)
+    assert len(hook.threads) == 2 and not hook.looked_up.broken, "no contended rendezvous"
+    assert not any(handler.is_alive() for handler in hook.threads), "a handler is still parked"
+    return sorted(answers, key=str)
+
+
 def test_concurrent_redemptions_of_a_one_use_refresh_token(auth_server: _AuthServer) -> None:
     """Two simultaneous refreshes: one grant and one ``invalid_grant``, no dropped connection.
 
@@ -2717,45 +3112,44 @@ def test_concurrent_redemptions_of_a_one_use_refresh_token(auth_server: _AuthSer
     """
     auth_server.expiring = True
     auth_server.refresh_tokens["one-use"] = "repo"
-    looked_up = threading.Barrier(2, timeout=10)
-
-    def park_after_lookup(frame: Any, event: str, arg: Any) -> Any:
-        if frame.f_code is not _AuthHandler._refresh.__code__:
-            return None
-        if "scope" not in frame.f_locals:
-            return park_after_lookup
-        # Returning None does not clear an installed local trace (CPython
-        # keeps ``f_trace``), so stop tracing explicitly: one rendezvous.
-        frame.f_trace = None
-        looked_up.wait()
-        return None
-
-    answers: list[Any] = []
-    workers = [
-        threading.Thread(target=_redeem_one_use_token, args=(auth_server.base_url, answers))
-        for _ in range(2)
-    ]
-    before = set(threading.enumerate())
-    previous = threading.gettrace()
-    threading.settrace(park_after_lookup)
-    try:
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join(timeout=30)
-    finally:
-        threading.settrace(previous)
-    assert not any(worker.is_alive() for worker in workers)
+    hook = _ParkAfterLookup(auth_server, _AuthHandler._refresh.__code__, "scope")
+    form = {"grant_type": "refresh_token", "refresh_token": "one-use", "client_id": "cid"}
     granted = {"access_token": "access-1", "token_type": "bearer", "expires_in": 3600}
-    assert sorted(answers, key=str) == [
+    assert _post_twice_contended(hook, auth_server.base_url, form) == [
         (200, {**granted, "refresh_token": "refresh-1"}),
         (400, {"error": "invalid_grant"}),
     ]
     assert list(auth_server.refresh_tokens) == ["refresh-1"]
-    # Both handlers are done once they have answered: a hook that kept
-    # tracing past its one rendezvous used to park the loser at a second
-    # barrier wait until the barrier broke, ten seconds after the test.
-    handlers = [thread for thread in threading.enumerate() if thread not in before]
-    for handler in handlers:
-        handler.join(timeout=5)
-    assert not any(handler.is_alive() for handler in handlers), "a handler is still parked"
+    assert auth_server.refreshes == 2  # both counted, though they ran at once
+
+
+def test_concurrent_polls_of_one_approved_device_code(auth_server: _AuthServer) -> None:
+    """Two simultaneous polls of an approved code: one token, one refusal, nothing dropped."""
+    auth_server.devices["device-x"] = _DeviceState("github", "repo")
+    auth_server.approve("device-x")
+    hook = _ParkAfterLookup(auth_server, _AuthHandler._token.__code__, "state")
+    form = {"grant_type": _device_auth.DEVICE_CODE_GRANT, "device_code": "device-x"}
+    granted = {"access_token": "access-1", "token_type": "bearer", "scope": "repo"}
+    assert _post_twice_contended(hook, auth_server.base_url, form) == [
+        (200, granted),
+        (400, {"error": "incorrect_device_code"}),
+    ]
+    assert auth_server.access_tokens == {"access-1": "repo"} and auth_server.devices == {}
+
+
+def _start_nextcloud_flow(base_url: str) -> str:
+    """Start a Login Flow v2 on the emulator; return its poll token."""
+    reply = requests.post(f"{base_url}/index.php/login/v2", timeout=10).json()
+    return str(reply["poll"]["token"])
+
+
+def test_nextcloud_flow_tokens_are_never_reused(nextcloud_server: _NextcloudServer) -> None:
+    """A flow started after another was redeemed gets a new poll token and app password."""
+    base = nextcloud_server.base_url
+    first, second = _start_nextcloud_flow(base), _start_nextcloud_flow(base)
+    nextcloud_server.grant(first)
+    redeemed = requests.post(f"{base}/login/v2/poll", data={"token": first}, timeout=10)
+    assert redeemed.json()["appPassword"] == "app-password-poll-1"
+    third = _start_nextcloud_flow(base)
+    assert (first, second, third) == ("poll-1", "poll-2", "poll-3")
+    assert nextcloud_server.flows == {"poll-2": False, "poll-3": False}

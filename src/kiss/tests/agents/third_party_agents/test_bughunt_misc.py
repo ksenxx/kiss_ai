@@ -8,9 +8,6 @@ Covers:
 - govee.py: importing the module must not sys.exit when GOVEE_API_KEY is unset.
 - imessage_sea.py: AppleScript source built by the real script-builder functions
   must escape backslashes and double quotes in interpolated values.
-- phone_sea.py: poll_messages must persist its cursor to _last_msg_id so
-  the ``oldest or self._last_msg_id`` fallback advances across calls (verified
-  against a real local HTTP server that records request params).
 """
 
 from __future__ import annotations
@@ -20,17 +17,9 @@ import subprocess
 import sys
 import unittest
 
-import pytest
-
 from kiss.agents.third_party_agents.imessage.imessage_sea import (
     _build_send_attachment_script,
     _build_send_message_script,
-)
-from kiss.agents.third_party_agents.phone.phone_sea import _config as _phone_config
-from kiss.tests.agents.third_party_agents.recording_http import (
-    PhoneApiHandler,
-    RecordingServer,
-    recording_server,
 )
 
 
@@ -89,52 +78,6 @@ class TestIMessageAppleScriptEscaping(unittest.TestCase):
         """A service value outside iMessage/SMS must be rejected, not interpolated."""
         with self.assertRaises(ValueError):
             _build_send_message_script("+14155238886", "hi", service='x" & quit')
-
-
-class _PhoneHandler(PhoneApiHandler):
-    messages = [
-        {"timestamp": 111, "from": "+15550001", "body": "hi", "id": "1"},
-        {"timestamp": 222, "from": "+15550001", "body": "there", "id": "2"},
-    ]
-
-
-def _since_cursors(server: RecordingServer) -> list[str]:
-    """The ``since`` query value of every ``/api/sms/messages`` poll, in order."""
-    polls = [r for r in server.requests if r["path"] == "/api/sms/messages"]
-    return [r["query"].get("since", [""])[0] for r in polls]
-
-
-@pytest.mark.usefixtures("isolated_kiss_home")
-class TestPhoneControlPollCursor(unittest.TestCase):
-    """poll_messages must advance and reuse its stored cursor across calls."""
-
-    def setUp(self) -> None:
-        """Start a real local HTTP server and point the phone config at it."""
-        self._server = self.enterContext(recording_server(_PhoneHandler))
-        port = self._server.server_address[1]
-        _phone_config.save({"device_ip": "127.0.0.1", "device_port": str(port)})
-
-    def test_second_poll_sends_advanced_cursor(self) -> None:
-        """After a poll returns messages, a later poll with oldest='' must reuse the cursor."""
-        from kiss.agents.third_party_agents.phone.phone_sea import (
-            PhoneControlChannelBackend,
-        )
-
-        backend = PhoneControlChannelBackend()
-        self.assertTrue(backend.connect())
-
-        messages, new_oldest = backend.poll_messages("+15550001", "")
-        self.assertEqual(len(messages), 2)
-        self.assertEqual(new_oldest, "222")
-        self.assertEqual(_since_cursors(self._server), [""])
-
-        messages2, _ = backend.poll_messages("+15550001", "")
-        self.assertEqual(len(messages2), 2)
-        self.assertEqual(
-            _since_cursors(self._server),
-            ["", "222"],
-            "second poll with oldest='' must fall back to the stored _last_msg_id cursor",
-        )
 
 
 if __name__ == "__main__":

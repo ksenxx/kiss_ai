@@ -2,6 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (the `browser` and `harness` module fixtures are imported
+#   from kiss.tests.webapp.test_history_filter_menu and used by param name)
 """E2E test: the composer's ghost suggestion starts where the typed text ends.
 
 The ghost text is drawn by ``#ghost-overlay`` (``media/chat.html``), a
@@ -17,54 +19,46 @@ overlay's copy of a long line was narrower than the typed line and the
 suggestion was drawn over its last letters.
 
 The production RemoteAccessServer serves the page to a real headless
-Chromium.  The test types into the composer, paints a suggestion
-through the page's own ``ghost`` message handler and compares where
-the suggestion starts with where the textarea's caret sits after the
-typed text.  The caret is measured on a hidden div given every
-text-layout property of the textarea (the usual way to find a
-textarea's caret coordinates): on one long line at desktop width, and
-on wrapped lines holding a long path at phone width.
+Chromium.  The daemon's task history holds the typed text followed by
+the suggestion, so once the test types the text into the composer the
+daemon's own autocomplete sends the suggestion as the ghost.  The test
+waits for it and compares where the suggestion starts with where the
+textarea's caret sits after the typed text.  The caret is measured on a
+hidden div given every text-layout property of the textarea (the usual
+way to find a textarea's caret coordinates): on one long line at desktop
+width, and on wrapped lines holding a long path at phone width.
 """
 
 from __future__ import annotations
 
-import threading
-from pathlib import Path
 from typing import Any
 
-import pytest
-from playwright.sync_api import Browser, sync_playwright
+from playwright.sync_api import Browser, expect
 
 from kiss.tests.conftest import goto_retrying_network_change
-from kiss.tests.webapp.test_codex_task_panel_style import _start_live_server
+from kiss.tests.server.test_content_tab_file_links import _ServerHarness
+from kiss.tests.webapp.test_content_tab_file_links import _wait_ready
+from kiss.tests.webapp.test_history_filter_menu import (
+    _seed,
+    browser,  # noqa: F401  (module fixture used by param name)
+    harness,  # noqa: F401  (fixture used by param name)
+)
 
 _ONE_LINE = (
     "Refactor the session manager so every reconnect replays the pending "
-    "events in the order they arrived"
+    "events in order"
 )
 _WRAPPED = (
     "Look at src/kiss/webapp/media/composer_ghost_overlay_alignment_helpers.js "
     "and fix the overlap between the typed text and the ghost suggestion"
 )
 _SUGGESTION = " and add a regression test"
+_LONG_DRAFT = "\n".join(f"line {i}" for i in range(200))
 
-_TYPE_AND_MEASURE_JS = """
+_MEASURE_JS = """
 ({text, suggestion}) => {
-  const overlay = document.getElementById('kiss-server-loading');
-  if (overlay) overlay.style.display = 'none';
-  document.getElementById('app').style.display = '';
   const inp = document.getElementById('task-input');
-  inp.focus();
-  inp.value = text;
-  inp.setSelectionRange(text.length, text.length);
-  inp.dispatchEvent(new Event('input', {bubbles: true}));
-  // The daemon's ghost reply, through the page's own handler.
-  const data = {type: 'ghost', suggestion, query: text};
-  const tabId = window._testApi.getActiveTabId();
-  if (tabId) data.tabId = tabId;
-  window.dispatchEvent(new MessageEvent('message', {data}));
   const ghost = document.querySelector('#ghost-overlay .ghost-text');
-  if (!ghost) return null;
 
   // Where the textarea puts the text after the typed text: a div with
   // the textarea's text layout, laid exactly over it.
@@ -131,51 +125,37 @@ _TYPE_AND_MEASURE_JS = """
 """
 
 
-def _measure(browser: Browser, port: object, width: int, text: str) -> dict[str, Any]:
-    """Type *text* on a page *width* pixels wide and measure ghost and caret."""
-    page = browser.new_page(ignore_https_errors=True, viewport={"width": width, "height": 900})
+def _type_with_ghost(
+    browser: Browser, harness: _ServerHarness, size: tuple[int, int], text: str, js: str,
+) -> dict[str, Any]:
+    """Type *text* in the composer of a page of *size*, wait for the daemon's ghost
+    suggestion and return what *js* (given the text and the suggestion) measures."""
+    page = browser.new_page(
+        ignore_https_errors=True, viewport={"width": size[0], "height": size[1]},
+    )
     try:
-        goto_retrying_network_change(page, f"https://127.0.0.1:{port}/", wait_until="load")
-        page.wait_for_selector("#task-input", state="attached")
-        measured: dict[str, Any] | None = page.evaluate(
-            _TYPE_AND_MEASURE_JS, {"text": text, "suggestion": _SUGGESTION},
+        goto_retrying_network_change(page, harness.base_url + "/")
+        _wait_ready(page)
+        page.locator("#task-input").fill(text)
+        expect(page.locator("#ghost-overlay .ghost-text")).to_have_text(
+            _SUGGESTION.strip(), timeout=30000,
         )
+        measured: dict[str, Any] = page.evaluate(js, {"text": text, "suggestion": _SUGGESTION})
     finally:
         page.close()
-    assert measured is not None, "the page painted no ghost suggestion"
     return measured
 
 
-@pytest.mark.timeout(180)
-def test_ghost_suggestion_starts_where_the_typed_text_ends(tmp_path: Path) -> None:
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server, args=(tmp_path, ready, done, state), daemon=True,
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError("RemoteAccessServer startup failed") from startup_error
-        with sync_playwright() as p:
-            browser = p.chromium.launch(args=["--ignore-certificate-errors"])
-            try:
-                # Wide enough for the line to stay one line in a wide system
-                # font too: DejaVu Sans, which a Linux machine draws
-                # ``system-ui`` with, sets it 669px wide, and the composer of
-                # a 1280px window has 662px for text beside its save and
-                # clear buttons.
-                desktop = _measure(browser, state["port"], 1600, _ONE_LINE)
-                phone = _measure(browser, state["port"], 390, _WRAPPED)
-            finally:
-                browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
+def test_ghost_suggestion_starts_where_the_typed_text_ends(browser, harness) -> None:
+    for i, text in enumerate((_ONE_LINE, _WRAPPED)):
+        _seed(harness, text + _SUGGESTION, "ghost-chat", age=60 + i)
+    # Wide enough for the line to stay one line in a wide system font
+    # too: DejaVu Sans, which a Linux machine draws ``system-ui`` with,
+    # sets it 646px wide at the composer's 15px, and the composer of a
+    # window this wide (as wide as the transcript's column, 860px) has
+    # 750px for text beside its save and clear buttons.
+    desktop = _type_with_ghost(browser, harness, (1600, 900), _ONE_LINE, _MEASURE_JS)
+    phone = _type_with_ghost(browser, harness, (390, 900), _WRAPPED, _MEASURE_JS)
     assert desktop["lines"] == 1, desktop
     assert phone["lines"] >= 3, phone
     for measured in (desktop, phone):
@@ -194,20 +174,8 @@ def test_ghost_suggestion_starts_where_the_typed_text_ends(tmp_path: Path) -> No
 
 
 _LONG_DRAFT_JS = """
-(suggestion) => {
-  const overlay = document.getElementById('kiss-server-loading');
-  if (overlay) overlay.style.display = 'none';
-  document.getElementById('app').style.display = '';
+() => {
   const inp = document.getElementById('task-input');
-  inp.focus();
-  const text = Array.from({length: 200}, (_, i) => 'line ' + i).join('\\n');
-  inp.value = text;
-  inp.setSelectionRange(text.length, text.length);
-  inp.dispatchEvent(new Event('input', {bubbles: true}));
-  const data = {type: 'ghost', suggestion, query: text};
-  const tabId = window._testApi.getActiveTabId();
-  if (tabId) data.tabId = tabId;
-  window.dispatchEvent(new MessageEvent('message', {data}));
   inp.scrollTop = inp.scrollHeight;
   inp.dispatchEvent(new Event('scroll'));
   const ghost = document.querySelector('#ghost-overlay .ghost-text');
@@ -228,8 +196,7 @@ _LONG_DRAFT_JS = """
 """
 
 
-@pytest.mark.timeout(180)
-def test_long_draft_scrolls_inside_the_composer(tmp_path: Path) -> None:
+def test_long_draft_scrolls_inside_the_composer(browser, harness) -> None:
     """A draft taller than the window scrolls inside the textarea.
 
     The composer used to grow with every line, pushing the box (and
@@ -237,31 +204,8 @@ def test_long_draft_scrolls_inside_the_composer(tmp_path: Path) -> None:
     share of the window and scrolls; the ghost overlay scrolls with
     it so a suggestion still sits after the last typed line.
     """
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server, args=(tmp_path, ready, done, state), daemon=True,
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        with sync_playwright() as p:
-            browser = p.chromium.launch(args=["--ignore-certificate-errors"])
-            try:
-                page = browser.new_page(
-                    ignore_https_errors=True, viewport={"width": 1000, "height": 700},
-                )
-                goto_retrying_network_change(
-                    page, f"https://127.0.0.1:{state['port']}/", wait_until="load",
-                )
-                page.wait_for_selector("#task-input", state="attached")
-                measured: dict[str, Any] = page.evaluate(_LONG_DRAFT_JS, _SUGGESTION)
-            finally:
-                browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
+    _seed(harness, _LONG_DRAFT + _SUGGESTION, "ghost-chat", age=60)
+    measured = _type_with_ghost(browser, harness, (1000, 700), _LONG_DRAFT, _LONG_DRAFT_JS)
     assert measured["scrollable"], measured
     assert measured["overflowY"] == "auto", measured
     assert measured["scrollTop"] > 0, measured

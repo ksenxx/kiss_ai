@@ -125,23 +125,6 @@ class RunAgentChildAskTwoClientsTest(TwoClientHarness):
                     return str(child["task_id"])
         return None
 
-    def _watch_child(self, client: Client, task_id: str, parent_tab: str) -> str:
-        """Subscribe *client* to the child's stream, as a page does on ``new_tab``."""
-        sub_tab = f"{parent_tab}__sub_{task_id}"
-        client.send({"type": "resumeSession", "taskId": task_id, "tabId": sub_tab})
-        return sub_tab
-
-    def _open_deferred_tab(self, client: Client, tab_id: str) -> None:
-        """Open the registry tab *tab_id* on *client* as its user would."""
-        offer = self.wait_event(client, "replay_deferred", tabId=tab_id)
-        client.send({
-            "type": "resumeSession",
-            "id": offer["chatId"],
-            "tabId": tab_id,
-            "scoped": True,
-        })
-        self.wait_event(client, "task_events", tabId=tab_id)
-
     @staticmethod
     def _more_than(
         client: Client, event_type: str, key: str, value: str, count: int,
@@ -149,14 +132,17 @@ class RunAgentChildAskTwoClientsTest(TwoClientHarness):
         """Whether *client* got more than *count* *event_type* events with ``key == value``."""
         return len(client.of_type(event_type, **{key: value})) > count
 
-    def _running_child_tabs(self, client: Client) -> set[str]:
-        opened: set[str] = set()
-        for e in list(client.events):
-            if e.get("type") == "openSubagentTab":
-                opened.add(str(e["tab_id"]))
-            elif e.get("type") == "subagentDone":
-                opened.discard(str(e.get("tab_id")))
-        return opened
+    def _open_child_tab(self, client: Client, child_id: str, parent_tab: str) -> str:
+        """Open the child's tab on *client* from its ``new_tab``; check its question.
+
+        Returns the child's sub-agent tab id.
+        """
+        ev = self.wait_event(client, "new_tab", task_id=child_id)
+        self.assertEqual(ev["parent_tab_id"], parent_tab, (client.name, ev))
+        child_tab = self.watch_child(client, child_id, parent_tab)
+        ask = self.wait_event(client, "askUser", tabId=child_tab)
+        self.assertEqual(ask["question"], QUESTION, (client.name, ask))
+        return child_tab
 
     # -- the test ------------------------------------------------------------
 
@@ -175,26 +161,21 @@ class RunAgentChildAskTwoClientsTest(TwoClientHarness):
             "tabId": a.tab_id,
         })
         child_id = self.wait_for(self._child_task_id, what="child row")
-        child_tab = f"{a.tab_id}__sub_{child_id}"
 
         # 1. Both clients open the child's tab and, watching it, get
         #    the question stamped with the child's tab.
-        for client in (a, b):
-            ev = self.wait_event(client, "new_tab", task_id=child_id)
-            self.assertEqual(ev["parent_tab_id"], a.tab_id, (client.name, ev))
-            self._watch_child(client, child_id, a.tab_id)
-            ask = self.wait_event(client, "askUser", tabId=child_tab)
-            self.assertEqual(ask["question"], QUESTION, (client.name, ask))
+        child_tab = self._open_child_tab(a, child_id, a.tab_id)
+        self.assertEqual(self._open_child_tab(b, child_id, a.tab_id), child_tab)
 
         # 2. A client connecting mid-question gets the running child from
         #    its replay and the pending question once it opens the tab.
         c = self.open_client("c")
         c.ready()
         self.wait_for(
-            lambda: child_tab in self._running_child_tabs(c),
+            lambda: child_tab in self.running_subagent_tabs(c),
             what="c: running child on replay",
         )
-        self._watch_child(c, child_id, a.tab_id)
+        self.watch_child(c, child_id, a.tab_id)
         self.assertEqual(
             self.wait_event(c, "askUser", tabId=child_tab)["question"], QUESTION,
         )
@@ -236,6 +217,6 @@ class RunAgentChildAskTwoClientsTest(TwoClientHarness):
         #    pending question.
         late = self.open_client("late")
         late.ready()
-        self._open_deferred_tab(late, a.tab_id)
-        self.assertEqual(self._running_child_tabs(late), set())
+        self.open_deferred_tab(late, a.tab_id)
+        self.assertEqual(self.running_subagent_tabs(late), set())
         self.assertEqual(late.of_type("askUser"), [])

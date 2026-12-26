@@ -57,10 +57,15 @@ def _children(parent: int, needle: str) -> set[int]:
     pytest session, exports ``COLUMNS=80`` into the environment when there
     is no terminal, and procps ``ps`` cuts every line at that width, which
     drops ``run-driver`` and ``--user-data-dir=`` from the long Playwright
-    command lines.
+    command lines.  The ``ps`` run is bounded, so a ``ps`` that does not
+    return fails the test instead of the callers' deadlines never firing.
     """
     listing = subprocess.run(
-        ["ps", "-A", "-ww", "-o", "pid=,ppid=,args="], capture_output=True, text=True, check=False
+        ["ps", "-A", "-ww", "-o", "pid=,ppid=,args="],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
     ).stdout
     pids = set()
     for line in listing.splitlines():
@@ -87,16 +92,25 @@ def _launch_task(service: Any, loop: asyncio.AbstractEventLoop) -> asyncio.Task[
     )
 
 
+def _in_mask(loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether a task on *loop* is suspended inside the user-agent mask.
+
+    The launch runs its steps in a task of their own (``_within``), so the
+    mask is in that task's chain, not in the open's.
+    """
+    return any(_suspended_in(t, "_mask_headless_user_agent") for t in asyncio.all_tasks(loop))
+
+
 def _cancel_and_freeze(
     task: asyncio.Task[Any], browser: int, outcome: concurrent.futures.Future[bool]
 ) -> None:
-    """On the loop thread: cancel *task* and freeze *browser* if the task is still in the mask.
+    """On the loop thread: cancel the open *task*, freeze *browser* if the launch is in the mask.
 
     Both happen in one loop callback, so the cancellation is delivered at
     the mask's await even if the browser's answer to it is already in the
-    pipe; a task that has left the mask meanwhile is left alone.
+    pipe; a launch that has left the mask meanwhile is left alone.
     """
-    caught = _suspended_in(task, "_mask_headless_user_agent")
+    caught = _in_mask(task.get_loop())
     if caught:
         task.cancel()
         os.kill(browser, signal.SIGSTOP)
@@ -126,7 +140,7 @@ def _freeze_browser_in_mask(
             future.result()
             return None
         task = _launch_task(service, loop)
-        if task is not None and _suspended_in(task, "_mask_headless_user_agent"):
+        if task is not None and _in_mask(loop):
             outcome: concurrent.futures.Future[bool] = concurrent.futures.Future()
             loop.call_soon_threadsafe(_cancel_and_freeze, task, browser, outcome)
             if outcome.result(10):

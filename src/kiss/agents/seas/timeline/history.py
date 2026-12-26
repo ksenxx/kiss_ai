@@ -44,7 +44,11 @@ OPENING_CHARS = 400
 
 _ID_PREFIX = re.compile(r"[0-9a-f]{6,32}")
 _NUMBER = re.compile(r"\d+")
-_JOB_STARTED = re.compile(r"Started background job (\w+)")
+# How a tool result opens that started a background job: ``Bash(background=True)``, or a
+# command left running when its deadline came (``on_timeout`` or the automatic detach).
+_JOB_STARTED = re.compile(
+    r"(?:Started|Still running after \S+ left running as) background job (\w+)"
+)
 
 
 @dataclass
@@ -152,6 +156,16 @@ def _minute(event: dict[str, Any], start_ms: int) -> float | None:
     return (at - start_ms) / 60000 if at else None
 
 
+def _over_wait(start: float, end: float) -> bool:
+    """Return whether ``start..end`` (minutes) lasts more than :data:`WAIT_MINUTES`.
+
+    The length is compared in whole milliseconds, the unit the events
+    record, so a call of exactly ten minutes is no wait whatever the
+    rounding of the minutes.
+    """
+    return round((end - start) * 60000) > WAIT_MINUTES * 60000
+
+
 def _waits(events: list[dict[str, Any]], agents: list[Agent], start_ms: int) -> list[Wait]:
     """Return the waits of the task whose *events* these are, given its *agents*.
 
@@ -176,11 +190,11 @@ def _waits(events: list[dict[str, Any]], agents: list[Agent], start_ms: int) -> 
             call.returned = _minute(event, start_ms)
             job = _JOB_STARTED.match(str(event.get("content") or ""))
             if job:
-                jobs[job[1]] = str(call.event.get("description") or "")
+                jobs[job[1]] = str(_tool_call_args(call.event).get("description") or "")
     waits: list[Wait] = []
     for call in calls:
         called, returned = _minute(call.event, start_ms), call.returned
-        if called is None or returned is None or returned - called <= WAIT_MINUTES:
+        if called is None or returned is None or not _over_wait(called, returned):
             continue
         args = _tool_call_args(call.event)
         detail = (
@@ -189,7 +203,7 @@ def _waits(events: list[dict[str, Any]], agents: list[Agent], start_ms: int) -> 
         what = f"{call.event.get('name')}: {detail}" if detail else str(call.event.get("name"))
         for gap_start, gap_end in _gaps(called, returned, busy):
             inside = any(w.start <= gap_start and gap_end <= w.end for w in waits)
-            if gap_end - gap_start > WAIT_MINUTES and not inside:
+            if _over_wait(gap_start, gap_end) and not inside:
                 waits.append(Wait(gap_start, gap_end, what))
     return waits
 
@@ -229,7 +243,9 @@ def _inputs(events: list[dict[str, Any]], start_ms: int) -> list[tuple[float, st
     messages it is about (:func:`_named`) a new text, and a
     ``steer_settled`` event is about the ones that wait no longer.  A
     message reads as its last edit left it, and stays the input it
-    was sent as, when it was sent.
+    was sent as, when it was sent.  A ``steer_settled`` event flagged
+    ``deleted`` is the user deleting the messages from the queue: the
+    agent never read them, so they are no inputs.
 
     An ``/ask`` question is the side query it started, not an input.
     It never waits in the queue, so a message that reads as one is
@@ -246,12 +262,15 @@ def _inputs(events: list[dict[str, Any]], start_ms: int) -> list[tuple[float, st
     inputs: list[tuple[float, str]] = []
     # The ids each input that waits for the agent was sent under, by its place in the inputs.
     waiting: dict[int, list[str]] = {}
+    deleted: set[int] = set()
     for event in events:
         kind, text = event.get("type"), str(event.get("text") or "")
         names: list[str] = list(event.get("promptIds") or ())
         if kind == "steer_settled":
             for index in _named(waiting, names):
                 del waiting[index]
+                if event.get("deleted"):
+                    deleted.add(index)
         elif kind == "steer_edited":
             for index in _named(waiting, names):
                 inputs[index] = (inputs[index][0], text)
@@ -262,7 +281,7 @@ def _inputs(events: list[dict[str, Any]], start_ms: int) -> list[tuple[float, st
             if at is not None and (not asked or queued.intersection(names)):
                 waiting[len(inputs)] = names
                 inputs.append((at, text))
-    return inputs
+    return [sent for index, sent in enumerate(inputs) if index not in deleted]
 
 
 def read_run(task: dict[str, Any]) -> Run:

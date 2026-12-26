@@ -35,8 +35,8 @@
 'use strict';
 
 const assert = require('assert');
-const {send, settle, click} = require('./simplify2_harness');
-const {key} = require('./ui_antipattern_harness');
+const {send, settle, click, openChat} = require('./simplify2_harness');
+const {key, showApp} = require('./ui_antipattern_harness');
 const {
   makePage,
   closePage,
@@ -55,15 +55,9 @@ const {
 } = require('./panelExpandPage_helpers');
 
 // The sub panels of the right sidebar, by id.
-const SECTIONS = [
-  'meta-users',
-  'meta-explorer',
-  'meta-skills',
-  'meta-apps',
-  'meta-recommendations',
-];
+const SECTIONS = ['meta-launcher-section', 'meta-recommendations'];
 
-/** Show the Recommendations sub panel, which is hidden until its machine has answered. */
+/** Give the Recommendations section a task to show. */
 function recommend(page) {
   send(page.win, {
     type: 'recommendations',
@@ -86,16 +80,7 @@ function showFile(page, name, tabId = 'a1') {
 
 /** Open a chat tab on /ws and a file of it beside the chat. */
 function openFile(page) {
-  send(page.win, {
-    type: 'tabs_state',
-    tabs: [{tabId: 'a1', chatId: 'chat-1', title: 'a1', workDir: '/ws'}],
-  });
-  send(page.win, {
-    type: 'task_events',
-    tabId: 'a1',
-    task: 'the task',
-    events: [],
-  });
+  openChat(page.win);
   showFile(page, 'notes.md');
 }
 
@@ -124,10 +109,7 @@ function testEveryPanelOfThePageHasItsButton() {
     sectionName(el(page, 'meta-recommendations')),
     'Recommendations',
   );
-  assert.strictEqual(
-    sectionName(el(page, 'meta-apps')),
-    'Connectors \u00b7 Schedule \u00b7 Spend',
-  );
+  assert.strictEqual(sectionName(el(page, 'meta-launcher-section')), 'Apps');
   assertButton(el(page, 'sidebar'), 'chats');
   assertButton(el(page, 'app'), 'chat');
   // The content pane has it last in the row of its tabs.
@@ -158,7 +140,7 @@ function testEachPanelFillsTheWindowAndComesBack() {
     assertFillsAndComesBack(page, panel, name);
   // A sub panel of the right sidebar is held by the sidebar and by
   // #app: neither may hold it back or cut it.
-  click(win, buttonOf(el(page, 'meta-users')));
+  click(win, buttonOf(el(page, 'meta-launcher-section')));
   assert.deepStrictEqual(
     Array.from(doc.querySelectorAll('.kiss-expand-path'), describe),
     ['#app', '#meta-panel'],
@@ -167,74 +149,71 @@ function testEachPanelFillsTheWindowAndComesBack() {
   click(win, buttonOf(el(page, 'sidebar')));
   assertFills(page, el(page, 'sidebar'), 'chats');
   assert.strictEqual(
-    buttonOf(el(page, 'meta-users')).getAttribute('aria-expanded'),
+    buttonOf(el(page, 'meta-launcher-section')).getAttribute('aria-expanded'),
     'false',
   );
   closePage(page);
 }
 
-// A tabbed sub panel has one button, which fills the window with the
-// pane on show: the tabs switch there as they do in the sidebar, the
-// button stays last in the header, and the pane picked is the one on
-// show when the panel is back.
-function testTabsSwitchWhileASubPanelFillsTheWindow() {
+// An app opens at the size of the content pane. If the user expands
+// that pane, its tabs still switch apps and each app brings its own
+// tools along. The app picked stays on show when the pane is back.
+function testAppTabsSwitchWhileTheContentPaneFillsTheWindow() {
   const page = makePage();
   const {win} = page;
-  const apps = el(page, 'meta-apps');
-  const name = sectionName(apps);
+  const pane = el(page, 'content-pane');
+  const list = el(page, 'content-tab-list');
+  const ids = ['connectors', 'schedule', 'spend'];
   const shown = () =>
-    Array.from(apps.querySelectorAll('.meta-pane'))
-      .filter(pane => computedDisplay(page, pane) !== 'none')
-      .map(pane => pane.id);
-  click(win, buttonOf(apps));
-  assert.deepStrictEqual(shown(), ['meta-apps-pane']);
-  for (const tab of ['schedule', 'spend']) {
-    click(win, el(page, 'meta-' + tab + '-tab'));
-    assert.deepStrictEqual(shown(), ['meta-' + tab + '-pane']);
-    assert.strictEqual(
-      el(page, 'meta-' + tab + '-tab').getAttribute('aria-selected'),
-      'true',
-    );
-    // The header shows the refresh button of the pane picked, before
-    // the expand button.
-    assert.ok(!el(page, 'meta-' + tab + '-refresh').hidden);
-    assert.ok(el(page, 'meta-apps-refresh').hidden);
-    assertFills(page, apps, name);
-    assert.strictEqual(rowOf(apps).lastElementChild, buttonOf(apps));
+    Array.from(pane.querySelectorAll('.kapp'))
+      .filter(app => displayed(page, app))
+      .map(app => app.id);
+  for (const id of ids) {
+    showApp(win, id);
+    assertBack(page, id + ' opened without expanding');
+    assert.deepStrictEqual(shown(), [id + '-app']);
   }
-  click(win, buttonOf(apps));
-  assertBack(page, 'the button of the tabbed sub panel');
-  assert.deepStrictEqual(shown(), ['meta-spend-pane']);
+  assert.deepStrictEqual(tabNames(list), [
+    'Connectors (legacy)',
+    'Schedule',
+    'Spend',
+  ]);
+  click(win, buttonOf(pane));
+  for (const [index, id] of ids.entries()) {
+    click(win, list.querySelectorAll('.chat-tab')[index]);
+    assert.deepStrictEqual(shown(), [id + '-app']);
+    const tab = list.querySelectorAll('.chat-tab')[index];
+    assert.strictEqual(tab.getAttribute('aria-selected'), 'true');
+    const tool = el(page, id + '-app').querySelector('.kapp-tools button');
+    assert.ok(tool && displayed(page, tool), id + ' refresh button');
+    assertFills(page, pane, 'contents');
+    assert.strictEqual(rowOf(pane).lastElementChild, buttonOf(pane));
+  }
+  click(win, buttonOf(pane));
+  assertBack(page, 'the button of the content pane');
+  assert.deepStrictEqual(shown(), ['spend-app']);
   closePage(page);
 }
 
-// A pane of a tabbed sub panel is something to expand too: its sub
-// panel fills the window with that pane on show, whichever pane was
-// on show before, and the tab of the pane is the one picked.
-function testPaneOfATabbedSubPanelFillsTheWindowInIt() {
+// Expanding an app's active pane explicitly expands the content pane,
+// not the sidebar it was opened from.
+function testAppPaneExpandsInTheContentPane() {
   const page = makePage();
-  const {PE} = page;
-  const explorer = el(page, 'meta-explorer');
-  const name = sectionName(explorer);
-  const picked = () =>
-    Array.from(explorer.querySelectorAll('.meta-tab'))
-      .filter(tab => tab.getAttribute('aria-selected') === 'true')
-      .map(tab => tab.id);
-  assert.deepStrictEqual(picked(), ['meta-launcher-tab']);
-  PE.expand(el(page, 'meta-scm-pane'));
-  assertFills(page, explorer, name);
-  assert.deepStrictEqual(picked(), ['meta-scm-tab']);
-  assert.ok(!el(page, 'meta-scm-pane').hidden);
-  assert.ok(el(page, 'meta-explorer-pane').hidden);
-  // The other pane, in the sub panel that fills the window already.
-  PE.expand(el(page, 'meta-explorer-pane'));
-  assertFills(page, explorer, name);
-  assert.deepStrictEqual(picked(), ['meta-explorer-tab']);
-  // The pane on show: nothing is pressed.
-  PE.close();
-  PE.expand(el(page, 'meta-explorer-pane'));
-  assertFills(page, explorer, name);
-  assert.deepStrictEqual(picked(), ['meta-explorer-tab']);
+  const {win, PE} = page;
+  const pane = el(page, 'content-pane');
+  for (const [id, inner] of [
+    ['source-control', 'meta-scm-pane'],
+    ['explorer', 'meta-explorer-pane'],
+  ]) {
+    showApp(win, id);
+    assertBack(page, id + ' opened without expanding');
+    PE.expand(el(page, inner));
+    assertFills(page, pane, 'contents');
+    assert.ok(displayed(page, el(page, inner)));
+    PE.close();
+    assertBack(page, id + ' restored');
+    assert.ok(displayed(page, el(page, inner)));
+  }
   closePage(page);
 }
 
@@ -244,17 +223,15 @@ function testPaneOfATabbedSubPanelFillsTheWindowInIt() {
 function testFoldedSubPanelShowsWhatItHoldsOnlyWhileItFillsTheWindow() {
   const page = makePage();
   const {win} = page;
-  const apps = el(page, 'meta-apps');
+  const apps = el(page, 'meta-launcher-section');
   const toggle = apps.querySelector('.meta-section-toggle');
-  const body = el(page, 'meta-apps-list');
-  // The bodies of the two tabs that are not picked.
-  const others = [el(page, 'meta-schedule-body'), el(page, 'meta-spend-body')];
-  const othersShown = () => others.filter(other => displayed(page, other));
+  const body = el(page, 'meta-launcher');
+  const tile = el(page, 'schedule-app-btn');
   assert.ok(displayed(page, body));
   click(win, toggle);
   assert.ok(apps.classList.contains('collapsed'));
   assert.ok(!displayed(page, body), 'folded');
-  assert.ok(!displayed(page, el(page, 'meta-apps-tabs')), 'folded: no tabs');
+  assert.ok(!displayed(page, tile), 'folded: no tiles');
   click(win, buttonOf(apps));
   assertFills(page, apps, sectionName(apps));
   assert.ok(apps.classList.contains('collapsed'), 'the fold is kept');
@@ -263,12 +240,13 @@ function testFoldedSubPanelShowsWhatItHoldsOnlyWhileItFillsTheWindow() {
     displayed(page, body),
     'what the folded sub panel holds is on show',
   );
-  assert.ok(displayed(page, el(page, 'meta-apps-tabs')), 'and its tabs');
-  assert.deepStrictEqual(othersShown(), [], 'the picked tab only');
+  assert.ok(displayed(page, tile), 'and its tiles');
+  assert.ok(!displayed(page, el(page, 'schedule-app')), 'still docked');
   click(win, buttonOf(apps));
   assertBack(page, 'the button of the folded sub panel');
   assert.ok(apps.classList.contains('collapsed'), 'folded again');
   assert.ok(!displayed(page, body), 'folded again');
+  assert.ok(!displayed(page, tile), 'tiles folded again');
   closePage(page);
 }
 
@@ -280,31 +258,33 @@ function testSidebarMeasuresItsSectionsAgain() {
   const page = makePage({bodyHeight: 120});
   const {win} = page;
   const panel = el(page, 'meta-panel');
-  const users = el(page, 'meta-users');
+  const apps = el(page, 'meta-launcher-section');
   const share = () => panel.style.getPropertyValue('--meta-body-share');
   assert.strictEqual(share(), '120.00px');
   panel.style.setProperty('--meta-body-share', '99px');
-  click(win, buttonOf(users));
+  click(win, buttonOf(apps));
   assert.strictEqual(share(), '120.00px', 'measured when the section expands');
   panel.style.setProperty('--meta-body-share', '99px');
-  click(win, buttonOf(users));
+  click(win, buttonOf(apps));
   assert.strictEqual(share(), '120.00px', 'measured when the section is back');
   assertBack(page, 'the button of the section');
   closePage(page);
 }
 
-// A text a panel puts into the message box (the example of the
-// Schedule pane) is to be seen where it went: a sub panel that fills
-// the window over the box gives the window back.  The chat view holds
-// the box: it keeps the window when the example is tapped in the
-// drawer of a narrow page that lies over it, and only the drawer goes.
+// An example command should be visible in the composer after insertion.
+// An expanded Schedule app gives the window back. If the chat fills the
+// window beneath the drawer, the Recommendations example closes only
+// that drawer.
 function testTextPutIntoTheMessageBoxGetsTheWindowBack() {
   const docked = makePage();
   const box = el(docked, 'task-input');
-  const EXAMPLE = '#meta-schedule-pane .meta-example-cmd';
-  const example = docked.doc.querySelector(EXAMPLE);
-  click(docked.win, buttonOf(el(docked, 'meta-apps')));
-  click(docked.win, el(docked, 'meta-schedule-tab'));
+  showApp(docked.win, 'schedule');
+  const example = docked.doc.querySelector(
+    '#meta-schedule-pane .meta-example-cmd',
+  );
+  const pane = el(docked, 'content-pane');
+  click(docked.win, buttonOf(pane));
+  assertFills(docked, pane, 'contents');
   click(docked.win, example);
   assertBack(docked, 'the message box has the window');
   assert.strictEqual(box.value, example.dataset.insertId);
@@ -316,11 +296,15 @@ function testTextPutIntoTheMessageBoxGetsTheWindowBack() {
   click(narrow.win, buttonOf(app));
   click(narrow.win, el(narrow, 'meta-drawer-btn'));
   assert.ok(drawer.classList.contains('open'));
-  click(narrow.win, el(narrow, 'meta-schedule-tab'));
-  click(narrow.win, narrow.doc.querySelector(EXAMPLE));
+  send(narrow.win, {type: 'recommendations', tasks: []});
+  const command = drawer.querySelector(
+    '#meta-recommendations-empty .meta-example-cmd',
+  );
+  assert.ok(command && displayed(narrow, command));
+  click(narrow.win, command);
   assert.ok(!drawer.classList.contains('open'), 'the drawer closed');
   assertFills(narrow, app, 'chat');
-  assert.strictEqual(el(narrow, 'task-input').value, example.dataset.insertId);
+  assert.strictEqual(el(narrow, 'task-input').value, '/recommendations now');
   closePage(narrow);
 }
 
@@ -393,32 +377,32 @@ function testDrawerAndThePanelsInIt() {
   const page = makePage({desktop: false});
   const {win, PE} = page;
   const drawer = el(page, 'meta-panel');
-  const users = el(page, 'meta-users');
+  const apps = el(page, 'meta-launcher-section');
   const toggle = el(page, 'meta-drawer-btn');
   const state = () => [
     drawer.classList.contains('open'),
     drawer.hasAttribute('inert'),
   ];
   assert.deepStrictEqual(state(), [false, true]);
-  PE.expand(users);
-  assertFills(page, users, sectionName(users));
+  PE.expand(apps);
+  assertFills(page, apps, sectionName(apps));
   assert.deepStrictEqual(state(), [false, false], 'in reach meanwhile');
   PE.close();
   assertBack(page, 'closed');
   assert.deepStrictEqual(state(), [false, true], 'closed as before');
 
-  PE.expand(users);
+  PE.expand(apps);
   click(win, toggle);
   assertBack(page, 'the drawer was opened under the panel');
   assert.deepStrictEqual(state(), [true, false]);
 
-  click(win, buttonOf(users));
-  assertFills(page, users, sectionName(users));
+  click(win, buttonOf(apps));
+  assertFills(page, apps, sectionName(apps));
   click(win, toggle);
   assertBack(page, 'the drawer was closed behind the panel');
   assert.deepStrictEqual(state(), [false, true]);
   click(win, toggle);
-  assert.strictEqual(computedDisplay(page, users), 'contents');
+  assert.strictEqual(computedDisplay(page, apps), 'contents');
   assertBack(page, 'the drawer opened again');
   closePage(page);
 }
@@ -431,15 +415,15 @@ function testSidebarBesideTheFileAndThePanelsInIt() {
   const page = makePage();
   const {doc, PE} = page;
   const sidebar = el(page, 'meta-panel');
-  const users = el(page, 'meta-users');
+  const apps = el(page, 'meta-launcher-section');
   const state = () => [
     doc.body.classList.contains('content-pane-open'),
     sidebar.hasAttribute('inert'),
   ];
   openFile(page);
   assert.deepStrictEqual(state(), [true, false]);
-  PE.expand(users);
-  assertFills(page, users, sectionName(users));
+  PE.expand(apps);
+  assertFills(page, apps, sectionName(apps));
   assert.deepStrictEqual(state(), [true, false], 'in reach meanwhile');
   PE.close();
   assertBack(page, 'closed');
@@ -556,6 +540,33 @@ async function testPanelsInTheFlowOfThePageFillTheWindow() {
   closePage(page);
 }
 
+// The folder picker that fills the window is opened again for another
+// purpose, which moves it to another place of the page at once: the
+// window is given back, and no old holder keeps the classes.
+async function testFolderPickerMovedWhileItFillsTheWindow() {
+  const page = makePage();
+  const {win, doc, PE} = page;
+  type(page, 'a prompt to save');
+  const select = el(page, 'chat-workdir');
+  select.selectedIndex = [...select.options].findIndex(
+    o => o.id === 'chat-workdir-choose',
+  );
+  select.dispatchEvent(new win.Event('change', {bubbles: true}));
+  await settle();
+  const picker = el(page, 'folder-picker');
+  const before = picker.parentElement;
+  click(win, buttonOf(picker));
+  assert.strictEqual(PE.expanded(), picker);
+  click(win, el(page, 'input-save-btn'));
+  await settle();
+  assert.strictEqual(picker.parentElement.id, 'composer-panels');
+  assert.notStrictEqual(picker.parentElement, before, 'the picker moved');
+  assert.ok(displayed(page, picker), 'the picker is open again');
+  assertBack(page, 'the moved picker gave the window back');
+  assert.strictEqual(doc.querySelector('.kiss-expand-path'), null);
+  closePage(page);
+}
+
 // Escape over a sheet (the settings, the promptlets) while a panel
 // fills the window gives the window back first, as it does over a
 // drawer: when the sheet itself fills the window, and when a panel
@@ -574,9 +585,9 @@ function testEscapeGivesTheWindowBackBeforeItClosesASheet() {
   assertBack(page, 'the settings gave the window back');
   assert.ok(open(), 'and stay open');
   // A sub panel of the right sidebar fills it, over the settings.
-  const users = el(page, 'meta-users');
-  click(win, buttonOf(users));
-  key(win, buttonOf(users), 'Escape');
+  const apps = el(page, 'meta-launcher-section');
+  click(win, buttonOf(apps));
+  key(win, buttonOf(apps), 'Escape');
   assertBack(page, 'the sub panel gave the window back');
   assert.ok(open(), 'the settings under it stay open');
   // The chat view fills it, the settings in it.
@@ -624,7 +635,7 @@ function testEscapeClosesOneThingAtATime() {
 
   const narrow = makePage({desktop: false});
   const DRAWERS = [
-    ['meta-panel', 'meta-drawer-btn', el(narrow, 'meta-users')],
+    ['meta-panel', 'meta-drawer-btn', el(narrow, 'meta-launcher-section')],
     ['sidebar', 'menu-btn', el(narrow, 'sidebar')],
   ];
   for (const [id, toggle, panel] of DRAWERS) {
@@ -646,8 +657,8 @@ function testEscapeClosesOneThingAtATime() {
 // tab is: before that it has nothing to fill the window with.  Beside
 // the chat it fills the window and comes back like every panel, a
 // column of its own with its tabs in its row.  A file that opens
-// meanwhile shows there, one picked in the Explorer under the pane
-// too (the pane keeps the window: it shows the file), and the pane
+// meanwhile shows there, one picked in the Explorer app too (the
+// pane keeps the window: it shows the file), and the pane
 // gives the window back when its last tab closes.
 async function testContentPaneFillsTheWindowBesideTheChat() {
   const page = makePage();
@@ -665,7 +676,11 @@ async function testContentPaneFillsTheWindowBesideTheChat() {
   showFile(page, 'more.md');
   assertFills(page, pane, 'contents');
   assert.deepStrictEqual(tabNames(list), ['notes.md', 'more.md']);
-  click(win, el(page, 'meta-explorer-tab'));
+  click(win, buttonOf(pane));
+  assertBack(page, 'the Apps grid is in reach again');
+  showApp(win, 'explorer');
+  click(win, buttonOf(pane));
+  assertFills(page, pane, 'contents');
   const {token} = posted.filter(m => m.type === 'listDir').pop();
   send(win, {
     type: 'dirListing',
@@ -815,10 +830,11 @@ async function runTests() {
   const tests = [
     testEveryPanelOfThePageHasItsButton,
     testEachPanelFillsTheWindowAndComesBack,
-    testTabsSwitchWhileASubPanelFillsTheWindow,
-    testPaneOfATabbedSubPanelFillsTheWindowInIt,
+    testAppTabsSwitchWhileTheContentPaneFillsTheWindow,
+    testAppPaneExpandsInTheContentPane,
     testFoldedSubPanelShowsWhatItHoldsOnlyWhileItFillsTheWindow,
     testPanelsInTheFlowOfThePageFillTheWindow,
+    testFolderPickerMovedWhileItFillsTheWindow,
     testEscapeGivesTheWindowBackBeforeItClosesASheet,
     testSidebarMeasuresItsSectionsAgain,
     testTextPutIntoTheMessageBoxGetsTheWindowBack,

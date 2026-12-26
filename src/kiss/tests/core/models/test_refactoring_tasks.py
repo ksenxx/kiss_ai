@@ -15,7 +15,6 @@ from __future__ import annotations
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.model import (
     Model,
-    _build_text_based_tools_prompt,
     _parse_text_based_tool_calls,
 )
 from kiss.core.models.model_info import model
@@ -100,13 +99,6 @@ class TestAnthropicAddFunctionResults:
         )
         result_msg = m.conversation[1]
         assert result_msg["content"][1]["tool_use_id"] == "toolu_extra_1"
-
-
-class TestBuildTextBasedToolsPrompt:
-    """Tests for _build_text_based_tools_prompt."""
-
-    def test_empty_function_map_returns_empty(self) -> None:
-        assert _build_text_based_tools_prompt({}) == ""
 
 
 class TestParseTextBasedToolCalls:

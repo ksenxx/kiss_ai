@@ -33,18 +33,19 @@ from kiss.agents.sorcar import sea_commands, sea_lint, sea_settings
 from kiss.core.config import kiss_home
 from kiss.core.stop_signal import set_thread_stop_event
 from kiss.core.tool_interrupt import ToolCallInterrupted
-from kiss.tests.agents.sorcar.conftest import reset_sea_registry
+from kiss.tests.agents.sorcar.conftest import isolated_sea_registry
+from kiss.tests.agents.sorcar.conftest import write_sea as _write_sea
 
 
 @pytest.fixture(autouse=True)
 def _reset_sea_commands() -> Iterator[None]:
-    """Drop the registry state before and after each test, and the test ``SEAS.md``."""
-    reset_sea_registry()
+    """Drop the registry state and the thread's stop event around each test, and ``SEAS.md``."""
     set_thread_stop_event(None)
-    yield
-    reset_sea_registry()
-    set_thread_stop_event(None)
-    (kiss_home() / "SEAS.md").unlink(missing_ok=True)
+    try:
+        with isolated_sea_registry():
+            yield
+    finally:
+        set_thread_stop_event(None)
 
 
 def _register(folder: Path) -> None:
@@ -53,14 +54,6 @@ def _register(folder: Path) -> None:
     home.mkdir(parents=True, exist_ok=True)
     (home / "SEAS.md").write_text(f"{folder}\n", encoding="utf-8")
     sea_commands.refresh_registry()
-
-
-def _write_sea(folder: Path, name: str, source: str) -> Path:
-    """Write ``<folder>/<name>/<name>_sea.py`` with *source* and return it."""
-    path = folder / name / f"{name}_sea.py"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(source, encoding="utf-8")
-    return path
 
 
 _HIDDEN_IN_MODEL_CONFIG = '''\

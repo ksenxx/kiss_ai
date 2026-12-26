@@ -19,6 +19,11 @@
 // The reported bug: after a chat page reload, bars of earlier tasks
 // (the adjacent-transcript surface) were rendered without a click
 // handler, so clicking them silently did nothing.
+//
+// On each of those surfaces the bar is a button that says what a
+// press does (a browser presses a button on Enter and on Space:
+// test_chat_smoothness.py; the plain box of an exported page:
+// usability.test.js).
 
 const assert = require('assert');
 const {makePage, send, click} = require('./simplify2_harness');
@@ -27,13 +32,18 @@ function inputBox(win) {
   return win.document.getElementById('task-input');
 }
 
-/** Click *bar* and assert the input box now holds *text*. */
+/** Click *bar*, a button, and assert the input box now holds *text*. */
 function assertClickCopies(win, bar, text, surface) {
   assert.ok(bar, surface + ': the "Suggested next" bar must be rendered');
-  assert.strictEqual(
-    bar.querySelector('.fu-text').textContent,
-    text,
-    surface + ': the bar must show the suggested prompt',
+  assert.deepStrictEqual(
+    [
+      bar.tagName,
+      bar.type,
+      bar.getAttribute('aria-label'),
+      bar.querySelector('.fu-text').textContent,
+    ],
+    ['BUTTON', 'button', 'Use the suggested next task: ' + text, text],
+    surface + ': the bar must be a button that shows the suggested prompt',
   );
   inputBox(win).value = '';
   click(win, bar);

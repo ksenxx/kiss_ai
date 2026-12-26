@@ -49,10 +49,15 @@ _CHILD_TESTS = (
 
 
 def _git(cwd: Path, *args: str) -> str:
-    """Run ``git *args`` in *cwd* with a clean repository scope; return stdout."""
+    """Run ``git *args`` in *cwd* with a clean repository scope; return stdout.
+
+    No stdin, and ``subprocess.TimeoutExpired`` after 60 s (a hanging
+    hook or credential helper), so the test fails instead of stranding pytest.
+    """
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
     return subprocess.run(
-        ["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True,
+        ["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        text=True, check=True, timeout=60,
     ).stdout
 
 

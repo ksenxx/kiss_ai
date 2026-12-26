@@ -42,17 +42,18 @@ def _interrupt_after_spawn(frame: FrameType, event: str, arg: Any) -> None:
 def test_stop_inside_enter_stops_the_ping_thread() -> None:
     """The thread spawned by an interrupted ``__enter__`` exits instead of pinging for 40 min."""
     keep_alive = PromptCacheKeepAlive(None, {}, None, time.time())
+    previous = sys.getprofile()
     sys.setprofile(_interrupt_after_spawn)
     try:
         with pytest.raises(KeyboardInterrupt), keep_alive:
             raise AssertionError("the body must not run")
     finally:
-        sys.setprofile(None)
+        sys.setprofile(previous)
     thread: threading.Thread = keep_alive._thread
     # ``join`` refuses a thread whose bootstrap has not set ``_started``
-    # yet; the spawn already happened, so the flag arrives at once.
-    deadline = time.monotonic() + 5.0
-    while thread.ident is None and time.monotonic() < deadline:
-        time.sleep(0.001)
+    # yet (it publishes ``ident`` before that); the spawn already happened,
+    # so the flag arrives at once.
+    started: threading.Event = thread._started  # type: ignore[attr-defined]
+    assert started.wait(5.0), "the spawned keep-alive thread never started"
     thread.join(5.0)
     assert not thread.is_alive(), "the keep-alive thread outlived its interrupted __enter__"

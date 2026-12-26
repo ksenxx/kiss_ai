@@ -34,17 +34,19 @@ import contextlib
 import ctypes
 import errno
 import os
+import re
 import shutil
 import stat
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from kiss.core import guest
+from kiss.core import guest, singularity
 from kiss.core.locked import locked
 from kiss.core.processes import run_capped
 from kiss.server import drive_home
@@ -74,6 +76,34 @@ _TOOL_TIMEOUT_S = 30
 """Deadline of the ``git grep`` / ``git diff`` child of one request."""
 
 _FIND_EXCLUDED_DIRS = (".git", ".svn", ".hg", "node_modules", ".venv", "__pycache__")
+
+_FOUND_ROW = re.compile(rb"([^\0]+)\0(\d+)\0([^\n]*)\n")
+"""A line ``git grep -n -z`` found: the path, the line's number and its text."""
+
+_LINE_PIECE = 64 * 1024
+"""Bytes of a line that :func:`_held` reads at a time; a longer line is read in pieces."""
+
+_PATH_ESCAPES = {
+    7: b"\\a", 8: b"\\b", 9: b"\\t", 10: b"\\n", 11: b"\\v", 12: b"\\f", 13: b"\\r",
+    34: b'\\"', 92: b"\\\\",
+}
+"""How git writes the bytes of a path that it quotes (:func:`_quoted`)."""
+
+_LINK_SETTINGS = ("-c", f"core.attributesFile={os.devnull}", "-c", "core.autocrlf=false")
+"""Settings of ``git diff`` for the copy that stands for a link (:func:`compare_files`).
+
+Git asks what the attributes say of a file (that it is binary, a filter,
+a ``textconv`` program) and changes the ends of its lines where the
+owner's settings say so, and does neither to a link; the copy is a file.
+So the owner's attributes are an empty file to that run, the machine's
+are left out of it (``GIT_ATTR_NOSYSTEM``), and no line end is changed.
+"""
+
+_NAMES_IN = (b"diff --git ", b"--- ", b"+++ ", b"Binary files ")
+"""How the lines begin in which git writes the names of the two files of a diff."""
+
+_UNSAID = re.compile(rb"[\0-\x08\x0b-\x1f\x7f]")
+"""The bytes git writes as ``?`` in an error: control characters, but no tab and no newline."""
 
 _COPY_CHUNK = 1024 * 1024
 """Bytes of a file :func:`_copy_file` reads at a time."""
@@ -307,7 +337,7 @@ def _upload(parent: str, name: str, data: bytes, overwrite: bool, root: str) -> 
             return {"error": f"A file {Path(exc.filename).name} is in the way of a folder"}
     # The guest's workspace by its real path, as a sandbox policy names folders.
     work_dir = os.path.realpath(root)
-    with _pinned(target.parent, root) as folder:
+    with _pinned(target.parent, root, target.name) as folder:
         leaf = folder / target.name
         try:
             if overwrite and not leaf.is_symlink():
@@ -398,6 +428,7 @@ def _create_pinned(root: str, target: Path, is_dir: bool) -> None:
     fd = _open_folder(real)
     spelled = folder  # an error names the entry as the request spelled it, like one by path
     try:
+        _leave_others(Path(f"/proc/self/fd/{fd}"), folder, (names[0],))
         for name in names[:-1]:
             spelled /= name
             try:
@@ -465,7 +496,7 @@ def _open_folder(real: str) -> int:
 
 
 @contextlib.contextmanager
-def _pinned(folder: str | Path, root: str) -> Iterator[Path]:
+def _pinned(folder: str | Path, root: str, *names: str) -> Iterator[Path]:
     """Yield a name of *folder* that keeps naming the folder it is now.
 
     The links of *folder* are resolved once, the result must lie in the
@@ -473,19 +504,51 @@ def _pinned(folder: str | Path, root: str) -> Iterator[Path]:
     through a descriptor of that folder (:func:`_open_folder`), spelled
     ``/proc/self/fd/N``: a folder on the way that is swapped for a link
     after the check leads no deletion, rename or paste out of the
-    workspace.  An error raised meanwhile names the folder as the
-    request spelled it.
+    workspace.  Nor into a folder of another user: the entries *names*
+    of the folder, those the action reads, creates, replaces or takes
+    away, are asked about again once the folder is open
+    (:func:`_leave_others`).  An error raised meanwhile names the
+    folder as the request spelled it.
 
     macOS and Windows have no such spelling and keep the checked name:
     a folder swapped for a link is still followed there, as it is by
     :func:`_new_entry`.
+
+    Raises:
+        kiss.core.guest.Refused: The folder that was opened makes one
+            of *names* an entry of another user's.
     """
     real = _resolved(folder, root)
     if not _PINS:
         yield Path(folder)
         return
     with _named(_open_folder(real), folder) as pinned:
+        _leave_others(pinned, folder, names)
         yield pinned
+
+
+def _leave_others(pinned: Path, folder: str | Path, names: tuple[str, ...]) -> None:
+    """Refuse the owner's action on the entries *names* of the open folder *pinned*.
+
+    The request was asked about by its names (:func:`_others_refusal`).
+    A program of a guest that may write in a folder of the path (one
+    the owner lends) can give a name there to a link meanwhile, and the
+    folder that was then opened is one of another user's, or one that
+    holds the folders of the users.  So the same question
+    (:func:`kiss.core.guest.another_users`) is asked again about each
+    entry by the path the kernel knows the open folder by: the action
+    works in that folder, whatever its name leads to later.
+
+    Raises:
+        kiss.core.guest.Refused: An entry is another user's and was not
+            shared with the owner, or holds a folder of another user;
+            said of the entry as the request spelled its *folder*.
+    """
+    real = os.path.realpath(pinned)
+    for name in names:
+        refusal = guest.another_users(os.path.join(real, name), True)
+        if refusal:
+            raise guest.Refused(refusal.replace(real, str(folder), 1))
 
 
 @contextlib.contextmanager
@@ -544,7 +607,7 @@ def _rename(path: str, dest: str, overwrite: bool, root: str) -> dict[str, Any]:
     if target.parent != src.parent or target.name in ("", ".", ".."):
         return {"error": f"Not a valid name: {target.name!r}"}
     os.fsencode(target)  # a name that cannot be encoded is refused as the request spelled it
-    with _pinned(src.parent, root) as folder:
+    with _pinned(src.parent, root, src.name, target.name) as folder:
         src, target = folder / src.name, folder / target.name
         if not os.path.lexists(target):
             _rename_noreplace(src, target)
@@ -734,7 +797,7 @@ def _delete(path: str, root: str) -> dict[str, Any]:
         return {"error": f"Not found: {path}"}
     if target.parent == target:
         return {"error": "Refusing to delete a file-system root"}
-    with _pinned(target.parent, root) as folder:
+    with _pinned(target.parent, root, target.name) as folder:
         _remove(folder / target.name)
     return {"ok": True, "path": str(target)}
 
@@ -764,7 +827,10 @@ def _paste(path: str, dest_dir: str, move: bool, overwrite: bool, root: str) -> 
         return {"error": f"Not found: {path}"}
     if not os.path.isdir(dest_dir):
         return {"error": f"Not a folder: {dest_dir}"}
-    with _pinned(src.parent, root) as folder, _pinned(dest_dir, root) as dest:
+    with (
+        _pinned(src.parent, root, src.name) as folder,
+        _pinned(dest_dir, root, src.name) as dest,
+    ):
         src = folder / src.name
         same_folder = src.parent.resolve() == dest.resolve()
         if src.is_dir() and not src.is_symlink():
@@ -1099,7 +1165,12 @@ def find_in_folder(folder: str, query: str) -> dict[str, Any]:
     daemon runs on (Windows ships no ``grep``); ``--no-index`` makes it
     walk *folder* directly, so it works outside a repository too.
     What lies in *folder* and belongs to another user of the machine
-    (:func:`kiss.core.guest.others_below`) is not searched.
+    (:func:`kiss.core.guest.others_below`) is not searched.  Where a
+    user has such a folder, the search runs where *folder* leads when
+    it begins, and where a program of that user can write there, in
+    *folder* as it was opened (:func:`_searched`): a line is then a
+    match once the daemon has read it there itself
+    (:func:`_confirmed`).
 
     Returns:
         ``{"ok": True, "path": folder, "query": query, "text": <lines>,
@@ -1118,28 +1189,37 @@ def find_in_folder(folder: str, query: str) -> dict[str, Any]:
         "--no-color", "--no-column", "--no-full-name", "-n", "-I", "-F", "-e", query, "--", ".",
     ]
     cmd += [f":(exclude,glob)**/{d}/**" for d in _FIND_EXCLUDED_DIRS]
-    # ``literal``: a name is no pattern, whatever characters it holds.
-    real = os.path.realpath(folder)
-    cmd += [
-        f":(exclude,literal){os.path.relpath(other, real)}"
-        for other in guest.others_below(folder)
-    ]
-    try:
-        # A stream cut mid-line ends with a partial match: ``last_full_line``
-        # drops it.
-        proc = run_capped(
-            cmd, cwd=folder, limit=TEXT_MAX_BYTES, timeout=_TOOL_TIMEOUT_S,
-            keep_stderr=_STDERR_KEEP_BYTES, last_full_line=True,
-        )
-    except OSError as exc:
-        return {"error": f"git grep failed: {exc}"}
-    if proc.timed_out:
+    with _searched(folder) as (cwd, root):
+        real = os.path.realpath(cwd) if root is None else os.readlink(cwd)
+        refusal = guest.another_users(real)
+        if refusal:
+            return {"error": refusal.replace(real, folder, 1)}
+        if root is not None:
+            cmd.insert(cmd.index("-n"), "-z")  # the rows _confirmed reads
+        # ``literal``: a name is no pattern, whatever characters it holds.
+        cmd += [
+            f":(exclude,literal){os.path.relpath(other, real)}"
+            for other in guest.others_below(real)
+        ]
+        try:
+            # A stream cut mid-line ends with a partial match: ``last_full_line``
+            # drops it.
+            proc = run_capped(
+                cmd, cwd=cwd, limit=TEXT_MAX_BYTES, timeout=_TOOL_TIMEOUT_S,
+                keep_stderr=_STDERR_KEEP_BYTES, last_full_line=True,
+            )
+        except OSError as exc:
+            return {"error": f"git grep failed: {exc}"}
+        if proc.timed_out:
+            return {"error": "Search timed out"}
+        if not proc.truncated and proc.returncode not in (0, 1):
+            return {"error": proc.stderr.strip() or "git grep failed"}
+        found = proc.stdout if root is None else _confirmed(root, proc.stdout)
+    if found is None:
         return {"error": "Search timed out"}
-    if not proc.truncated and proc.returncode not in (0, 1):
-        return {"error": proc.stderr.strip() or "git grep failed"}
     # Only the terminator git writes ends a row (``splitlines`` would also cut a matched
     # line at a form feed, U+2028 or a lone CR); a stream that was not cut ends with one.
-    lines = proc.stdout.decode("utf-8", "replace").split("\n")
+    lines = found.decode("utf-8", "replace").split("\n")
     if not lines[-1]:
         del lines[-1]
     truncated = proc.truncated or len(lines) > FIND_MAX_MATCHES
@@ -1157,37 +1237,668 @@ def find_in_folder(folder: str, query: str) -> dict[str, Any]:
     }
 
 
+@contextlib.contextmanager
+def _searched(folder: str) -> Iterator[tuple[str, int | None]]:
+    """Yield the name ``git grep`` searches *folder* by and the descriptor behind that name.
+
+    *folder* itself and ``None`` where no folder is pinned
+    (:data:`_PINS`).  Elsewhere a program of a guest can give a name
+    of the path to a link once the request was asked about
+    (:func:`_others_refusal`), and git would search a folder of
+    another user.  So git is given the real path of *folder*, and
+    ``None``, where no such program can write that folder, one in it
+    or one around it (:func:`_others_write`), and where no other user
+    has a folder on the machine: no name of that path, and none below
+    it, leads elsewhere by the time git comes to it.  Where one can,
+    the folder is opened, no link followed (:func:`_open_folder`), and
+    git works in what was opened: the name is the descriptor's, as
+    another process reaches it.
+    """
+    if not _PINS:
+        yield folder, None
+        return
+    real = os.path.realpath(folder)
+    if not (_others_write(real) and guest.others_below(os.sep)):
+        yield real, None
+        return
+    fd = _open_folder(real)
+    try:
+        yield f"/proc/{os.getpid()}/fd/{fd}", fd
+    finally:
+        os.close(fd)
+
+
+def _confirmed(root: int, found: bytes) -> bytes | None:
+    """Return, as ``git grep -n`` writes them, the lines of *found* that the daemon reads too.
+
+    *found* is what ``git grep -n -z`` wrote of the open folder *root*
+    (:data:`_FOUND_ROW`).  git opens a file by its name after it looked
+    what the name is: a program of a guest that swaps a folder of the
+    tree for a link in between has git report a line of a file of
+    another user.  So no line is taken from git's word: each file is
+    read again from *root* down, folder by folder (:func:`_held_below`),
+    and a line is kept when the file holds that text under that number.
+
+    Returns:
+        The lines kept, or ``None`` when the files were not read
+        within the time a search may take (:data:`_TOOL_TIMEOUT_S`): a
+        file put in the place of one that git read may have no end.
+    """
+    deadline = time.monotonic() + _TOOL_TIMEOUT_S
+    rows = _FOUND_ROW.findall(found)
+    folders: dict[bytes, dict[bytes, dict[int, bytes]]] = {}
+    for path, number, text in rows:
+        folder, name = os.path.split(path)
+        folders.setdefault(folder, {}).setdefault(name, {})[int(number)] = text
+    held: set[tuple[bytes, int]] = set()
+    with guest.one_look():  # whose folders are whose is read once for all the folders
+        for folder, files in folders.items():
+            held |= _held_below(root, folder, files, deadline)
+    if time.monotonic() > deadline:
+        return None
+    return b"".join(
+        b"%b:%b:%b\n" % (_quoted(path), number, text)
+        for path, number, text in rows
+        if (path, int(number)) in held
+    )
+
+
+def _held_below(
+    root: int, folder: bytes, files: dict[bytes, dict[int, bytes]], deadline: float,
+) -> set[tuple[bytes, int]]:
+    """Return the path and the number of every line of *files* that its file holds.
+
+    *files* names files of *folder*, a path below the open folder
+    *root*, each with the texts looked for by their numbers
+    (:func:`_held`).  Every folder of the path is opened in the one
+    before it, none through a link; none for a path that leads to no
+    folder by now.  The one that holds the files is asked about once,
+    by the path the kernel knows it by: a folder that the owner may
+    take whole (:func:`kiss.core.guest.another_users`) holds no file of
+    another user, and the files of any other are asked about one by
+    one.
+    """
+    held: set[tuple[bytes, int]] = set()
+    with contextlib.ExitStack() as opened:
+        try:
+            fd = root
+            for name in folder.split(b"/") if folder else ():
+                fd = os.open(name, _FOLDER, dir_fd=fd)
+                opened.callback(os.close, fd)
+            whole = not guest.another_users(os.readlink(f"/proc/self/fd/{fd}"), True)
+        except OSError:
+            return held
+        for name, lines in files.items():
+            numbers = _held(fd, name, lines, whole, deadline)
+            held |= {(os.path.join(folder, name), number) for number in numbers}
+    return held
+
+
+def _held(
+    folder: int, name: bytes, lines: dict[int, bytes], whole: bool, deadline: float,
+) -> set[int]:
+    """Return the numbers of *lines* under which the file *name* holds their text.
+
+    None for a file that is not there or not the owner's to see.  The
+    file is opened in the open *folder*, not through a link, and asked about by
+    the path the kernel knows it by
+    (:func:`kiss.core.guest.another_users`) unless the folder is the
+    owner's *whole*: a folder of a user who came to the machine since
+    the search began is not read either.
+
+    The file may be another than the one git read, as long as a guest's
+    program wants: no line of it is held in memory beyond the longest
+    text that is looked for (:data:`_LINE_PIECE`), and the reading ends
+    at the time *deadline* (``time.monotonic``).
+    """
+    held: set[int] = set()
+    size = max(_LINE_PIECE, max(map(len, lines.values())) + 1)
+    last = max(lines)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError:
+        return held
+    try:
+        if not whole and guest.another_users(os.readlink(f"/proc/self/fd/{fd}")):
+            return held
+        with open(fd, "rb", closefd=False) as file:  # refuses a folder
+            number, starts = 1, True
+            while number <= last and time.monotonic() < deadline:
+                piece = file.readline(size)
+                if not piece:
+                    break
+                ends = piece.endswith(b"\n")
+                # A whole line: the piece starts one, and ends it or the file.
+                entire = starts and (ends or len(piece) < size)
+                if entire and lines.get(number) == piece.removesuffix(b"\n"):
+                    held.add(number)
+                starts = ends
+                number += ends
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return held
+
+
+def _quoted(path: bytes) -> bytes:
+    """Return *path* as git writes a path under ``core.quotePath=false``.
+
+    In quotes, with its escapes, where a byte is a control character, a
+    quote or a backslash; as it is otherwise.
+    """
+    if not any(byte < 32 or byte in (34, 92, 127) for byte in path):
+        return path
+    return b'"%b"' % b"".join(
+        _PATH_ESCAPES.get(byte) or (bytes((byte,)) if 32 <= byte != 127 else b"\\%03o" % byte)
+        for byte in path
+    )
+
+
 def compare_files(a: str, b: str) -> dict[str, Any]:
     """Unified diff of two files (VS Code's "Compare Selected").
 
     Uses ``git diff --no-index`` so the output is the same diff format
     the commit graph shows, without needing either file in a repo.
+    Where another user has a folder on the machine, git compares what
+    the daemon read of a file that a program of theirs can change
+    (:func:`_staged`): the diff is the one it writes of the two names,
+    as they were asked about (:func:`_head_as_asked`) and as long as
+    the reply may be.
 
     Returns:
         ``{"ok": True, "path": a, "dest": b, "text": <diff>,
         "truncated": bool}`` or ``{"error": ...}``.
+
+    Raises:
+        kiss.core.guest.Refused: A file is not one that is shown to the
+            owner of a machine with several users.
+        ValueError: The record of the folders once lent is not a list
+            of absolute paths, where git would be given what the
+            daemon read of a file (:func:`_staged`).
+        sqlite3.Error: The shares cannot be read there.
     """
     for p in (a, b):
         if not os.path.isfile(p):
             return {"error": f"Not a file: {p}"}
+    deadline = time.monotonic() + _TOOL_TIMEOUT_S
+    out, truncated = b"", False
     try:
-        proc = run_capped(
-            [  # core.quotePath=false: as in find_in_folder
-                # --git-dir: no repository, so none around the daemon's own folder is asked
-                # for the filters and textconv programs its settings name.
-                "git", "--git-dir", os.devnull, "-c", "core.quotePath=false", "diff",
-                "--no-color", "--no-ext-diff", "--no-index", "--", a, b,
-            ],
-            limit=TEXT_MAX_BYTES, timeout=_TOOL_TIMEOUT_S, keep_stderr=_STDERR_KEEP_BYTES,
-        )
+        with _staged(a, b, deadline) as (folder, runs, asked):
+            # The names of the copies are replaced in the head of git's diff, which holds
+            # a name three times at most: that many bytes more than the reply has room for
+            # are read, so the reply is full where the paths are the shorter names, and a
+            # name that was cut where the reading ended lies beyond it.
+            spare = 3 * sum(len(_written(name)) for name in asked)
+            for names, link in runs:
+                room = TEXT_MAX_BYTES - len(out)
+                proc = run_capped(
+                    [  # core.quotePath=false: as in find_in_folder
+                        # --git-dir: no repository, so none around the daemon's own folder is
+                        # asked for the filters and textconv programs its settings name.
+                        "git", "--git-dir", os.devnull, "-c", "core.quotePath=false",
+                        *(_LINK_SETTINGS if link else ()),
+                        "diff", "--no-color", "--no-ext-diff", "--no-index", "--", *names,
+                    ],
+                    cwd=folder, limit=room + spare,
+                    timeout=max(deadline - time.monotonic(), 0), keep_stderr=_STDERR_KEEP_BYTES,
+                    env={**os.environ, "GIT_ATTR_NOSYSTEM": "1"} if link else None,
+                )
+                if proc.timed_out:
+                    return {"error": "diff timed out"}
+                # --no-index exits 1 when the files differ, 0 when identical.
+                if not proc.truncated and proc.returncode not in (0, 1):
+                    # The names first: one that ends with a space ends git's words with it.
+                    said = {_said(name): _said(path) for name, path in asked.items()}
+                    return {"error": _as_asked(proc.stderr, said).strip() or "git diff failed"}
+                diff = _head_as_asked(proc.stdout, asked)
+                out += (_of_a_link(diff) if link else diff)[:room]
+                truncated = proc.truncated or len(diff) > room
+                if truncated:
+                    break
+    except TimeoutError:
+        return {"error": "diff timed out"}
     except OSError as exc:
         return {"error": f"diff failed: {exc}"}
-    if proc.timed_out:
-        return {"error": "diff timed out"}
-    # --no-index exits 1 when the files differ, 0 when identical.
-    if not proc.truncated and proc.returncode not in (0, 1):
-        return {"error": proc.stderr.strip() or "git diff failed"}
-    text = proc.stdout.decode("utf-8", "replace")
+    text = out.decode("utf-8", "replace")
     if not text:
         text = f"{a} and {b} are identical\n"
-    return {"ok": True, "path": a, "dest": b, "text": text, "truncated": proc.truncated}
+    return {"ok": True, "path": a, "dest": b, "text": text, "truncated": truncated}
+
+
+@contextlib.contextmanager
+def _staged(
+    a: str, b: str, deadline: float,
+) -> Iterator[tuple[str | None, list[tuple[list[str], bool]], dict[str, str]]]:
+    """Yield the folder ``git diff`` runs in, its runs to compare *a* with *b*, and their paths.
+
+    A run is the two names git is given and whether a link is behind
+    them (:func:`_runs`); the paths are those that were asked about,
+    by the names git is given for them (:func:`_as_asked`).  ``None``,
+    the daemon's own folder, and one run of the two names where git
+    may open both files by their names (:func:`_by_name`), and where
+    no other user has a folder on the machine.  Elsewhere a program of
+    a guest can give a name of a path to a link once the request was
+    asked about (:func:`_others_refusal`), and git would show a file
+    of another user.  So git is given the name of a file only where no
+    such program can change what it names, and of any other file what
+    the daemon read of it, in a folder of the daemon's own
+    (:func:`_given`), under the path that was asked about
+    (:func:`_plain`).  A link is read there too: to git a link and
+    what was read of one are two kinds of file.  A file that is asked
+    about under two spellings is read once, and git is given two
+    names of its copy, as it has two names of the file.  A path that
+    begins with ``//`` is given as the path of its copy with one ``/``
+    more: git writes a path without its first ``/``, and takes a name
+    that still begins with one for the side that has no file, where
+    the owner's settings write nothing before a name
+    (``diff.noprefix``).  The folder of what the daemon read is one
+    for temporary files, and the daemon's own where no program of
+    another user can write a folder around it (:func:`_route`,
+    :func:`_others_write`).  Where one can, what was read has no more
+    than a name there, as a file has in a lent folder, and nothing is
+    compared; nor is anything where that cannot be told.  The files
+    are read by the time *deadline* (``time.monotonic``).
+
+    Raises:
+        TimeoutError: A file was not read in time.
+        PermissionError: A program of another user can write a folder
+            around the folder for temporary files.
+        OSError: A file cannot be opened or copied, or the record of
+            the folders once lent cannot be read.
+        ValueError: That record is not a list of absolute paths.
+        sqlite3.Error: The shares cannot be read.
+        kiss.core.guest.Refused: A file is not shown to the owner.
+    """
+    with guest.one_look():  # the shares are read once for the two files
+        by_name = {path: _by_name(path) for path in dict.fromkeys((a, b))}
+    if all(by_name.values()) or not guest.others_below(os.sep):
+        yield None, [([a, b], False)], {}
+        return
+    with tempfile.TemporaryDirectory(prefix="kiss-compare-") as stage:
+        if any(_others_write(place) for place in _route(stage)):
+            raise PermissionError(
+                errno.EACCES,
+                "A program of another user can write the folder for temporary files",
+                os.path.dirname(stage),
+            )
+        given: dict[str, tuple[str, bool]] = {}
+        read: dict[str, tuple[str, bool]] = {}
+        for path, named in by_name.items():
+            if named and not os.path.islink(path):  # git runs in the folder of the copies
+                given[path] = (os.path.join(os.getcwd(), path), False)
+                continue
+            plain = _plain(path)
+            name, links = read.get(plain) or _given(plain, stage, deadline)
+            copy = os.path.join(os.curdir, name) if plain in read else name
+            if path.startswith(os.sep * 2):
+                copy = os.sep + os.path.join(stage, copy)
+            given[path], read[plain] = (copy, links), (name, links)
+        asked = {name: path for path, (name, _) in given.items()}
+        yield stage, _runs(given[a], given[b]), asked
+
+
+def _as_asked(error: str, asked: dict[str, str]) -> str:
+    """Return git's *error* with the paths that were asked about in the place of git's names.
+
+    Git names a file as it was given.  *asked* has the path for each
+    name git was given: for one that stands for what the daemon read
+    (:func:`_given`) the path of the file, and for a path the path
+    itself, so no name is replaced within the path of the other file;
+    each as git writes it there (:func:`_said`, :func:`_written`).
+    A longer name is looked for first, in one pass over the words, and
+    a name is one where no letter, digit, ``.`` or ``-`` comes before
+    it and none of these or a ``/`` after it: the one letter that
+    names a file in ``/`` is not that letter in every word.
+    """
+    if not asked:
+        return error
+    names = "|".join(map(re.escape, sorted(asked, key=len, reverse=True)))
+    parts = re.split(rf"(?<![\w.-])({names})(?![\w./-])", error)
+    return "".join(asked.get(part, part) for part in parts)
+
+
+def _said(path: str) -> str:
+    """Return the path *path* as the daemon reads it in an error of git's.
+
+    Git writes ``?`` for a control character that is no tab and ends
+    no line (:data:`_UNSAID`), and its words are read as UTF-8, with a
+    mark for a byte that is none (:func:`kiss.core.processes.run_capped`).
+    """
+    return _UNSAID.sub(b"?", os.fsencode(path)).decode("utf-8", "replace")
+
+
+def _head_as_asked(diff: bytes, asked: dict[str, str]) -> bytes:
+    """Return *diff* with, in its head, the names git writes of the paths that were asked about.
+
+    Git writes the name of a file as it was given (:func:`_written`),
+    and what the daemon read has the name of the path that was asked
+    about only where that path is plain (:func:`_plain`): not where
+    it is a second spelling of a file or begins with ``//``
+    (:func:`_staged`), nor where it is long and what was read has a
+    short name (:func:`_short`).  The head is all that comes before the
+    first changed lines, which begin with ``@@``; the names are
+    replaced as in an error (:func:`_as_asked`), in the lines where
+    git writes them (:data:`_NAMES_IN`).  A diff of plain paths, each
+    given as it is written, is returned as git wrote it.
+    """
+    names = {_written(name): _written(path) for name, path in asked.items()}
+    if all(name == path for name, path in names.items()):
+        return diff
+    head, changes, rest = diff.partition(b"\n@@")
+    lines = [
+        _as_asked(line.decode("latin-1"), names).encode("latin-1")
+        if line.startswith(_NAMES_IN) else line
+        for line in head.split(b"\n")
+    ]
+    return b"\n".join(lines) + changes + rest
+
+
+def _written(path: str) -> str:
+    """Return the name git writes in the head of a diff for the file it is given as *path*.
+
+    Without the ``/`` that a path from the root begins with, and with
+    git's escapes where it writes the name in quotes (:func:`_quoted`).
+    Each byte of the name is a character of the text returned, as the
+    head is read to look for it.
+    """
+    name = os.fsencode(path[path.startswith(os.sep):])
+    quoted = _quoted(name)
+    return (name if quoted == name else quoted[1:-1]).decode("latin-1")
+
+
+def _runs(first: tuple[str, bool], second: tuple[str, bool]) -> list[tuple[list[str], bool]]:
+    """Return the runs of ``git diff`` that compare two files as git compares their names.
+
+    Each of *first* and *second* is the name git is given and whether
+    the file is a link (:func:`_staged`).  One run of the two names,
+    unless one is a link and the other is not: of such a pair git
+    writes that the one was deleted and the other made, which is each
+    of them compared with nothing.
+    """
+    (one, one_links), (other, other_links) = first, second
+    if one_links == other_links:
+        return [([one, other], one_links)]
+    return [([one, os.devnull], one_links), ([os.devnull, other], other_links)]
+
+
+def _of_a_link(diff: bytes) -> bytes:
+    """Return *diff*, which git wrote of the copy of a link, as git writes it of the link.
+
+    The copy is a file to git, which tells the kind at the end of a
+    line of the head: ``100644`` of a file, ``120000`` of a link.  It
+    tells it once, twice where it takes the first name for the side
+    that has no file (:func:`_staged`), and not at all where that
+    name is the only one; never in a line that holds a name
+    (:data:`_NAMES_IN`), and what a link says, below the head, may
+    end as such a line does.
+    """
+    head, changes, rest = diff.partition(b"\n@@")
+    lines = [
+        line[:-6] + b"120000"
+        if line.endswith(b" 100644") and not line.startswith(_NAMES_IN) else line
+        for line in head.split(b"\n")
+    ]
+    return b"\n".join(lines) + changes + rest
+
+
+def _given(path: str, stage: str, deadline: float) -> tuple[str, bool]:
+    """Return the name ``git diff`` is given for what was read of *path*, and if *path* is a link.
+
+    The name is the plain *path* (:func:`_plain`) without the leading
+    ``/``, under which the folder *stage* holds what was read: run in
+    that folder, git writes the same diff, names included.  A long
+    path has a short name there (:func:`_short`): one for which the
+    longest of the ways git is given a copy (:func:`_staged`) takes
+    half the length a path may have, or more.  A shorter one has room
+    under *stage*, and git, which cuts each thing it says of a file
+    at 4,096 bytes, says it of the copy with the name whole
+    (:func:`_said`).  Neither is so for a short name where the path
+    of *stage* is itself nearly as long as a path may be: a folder
+    for temporary files that leaves a name no room.  Of a link what
+    was read is what the link says (:func:`_entry`), as git compares
+    links and never the file one leads to; the name of a link is not
+    for git, which follows it to a folder or a pipe that was put
+    where it leads.  Of any other file it is a copy (:func:`_stage`),
+    and of one that the owner cannot read a file that cannot be read
+    either (:func:`_shut`): git says of it what it says of the file.
+    """
+    name = path.lstrip(os.sep)
+    longest = os.sep + os.path.join(stage, os.curdir, name)
+    if len(os.fsencode(longest)) >= os.pathconf(stage, "PC_PATH_MAX") // 2:
+        name = _short(path, stage)
+    copy = os.path.join(stage, name)
+    os.makedirs(os.path.dirname(copy), exist_ok=True)
+    status, said = _entry(path)
+    if stat.S_ISLNK(status.st_mode):
+        with open(copy, "xb") as target:
+            target.write(said)
+        return name, True
+    try:
+        _stage(path, copy, deadline)
+    except PermissionError:
+        _shut(copy, status)
+    return name, False
+
+
+def _short(path: str, stage: str) -> str:
+    """Return a name for what is read of the long *path* in the folder *stage*.
+
+    The last name of the path, in a new folder of its own.  Git
+    writes more of a name than its letters: quotes around one that
+    holds a character it escapes (:func:`_quoted`), and a tab after
+    one that holds a space.  The folder has a space and a quote in
+    its name where the folders of *path* have either, so that git
+    writes of this name all that it writes of the path, which then
+    takes its place (:func:`_head_as_asked`).
+    """
+    folders, last = os.path.split(path)
+    raw = os.fsencode(folders)
+    marks = (" " if b" " in raw else "") + ('"' if _quoted(raw) != raw else "")
+    return os.path.join(os.path.basename(tempfile.mkdtemp(prefix=marks, dir=stage)), last)
+
+
+def _shut(copy: str, status: os.stat_result) -> None:
+    """Make the new *copy* stand for a file of that *status* which the owner cannot read.
+
+    As large as the file and to be executed if the file is, with
+    nothing in it and no permission to read it: git tells by the size
+    and the kind of two files whether it reads them, and where it
+    does it says of this one what it says of the file.
+    """
+    with open(copy, "xb") as target:
+        target.truncate(status.st_size)
+        os.fchmod(target.fileno(), status.st_mode & stat.S_IXUSR)
+
+
+def _by_name(path: str) -> bool:
+    """Whether ``git diff`` may open the file *path* by its name, as it was asked about.
+
+    On Windows, which runs no program of a guest.  Elsewhere where the
+    name leads when git follows it as it leads now: no program of
+    another user can write a folder around a place where the way
+    turns, or around the file at its end (:func:`_route`,
+    :func:`_others_write`).  The way turns at every link it follows,
+    the file among them where it is one (git looks where a link leads,
+    for a folder or a pipe there), and in every folder it climbs out
+    of with ``..``.  A folder that only holds one that such a program
+    can write is the owner's own to compare in, as the release does.
+    Not where that cannot be told: there git is given what the daemon
+    read of the file (:func:`_given`).
+    """
+    try:
+        return os.name == "nt" or not any(_others_write(place) for place in _route(path))
+    except Exception:  # the way, the record or the shares cannot be read: nothing is told
+        return False
+
+
+def _plain(path: str) -> str:
+    """Return the path under which what the daemon read of the file *path* is compared.
+
+    The path that was asked about, from the root and without ``.`` or
+    a doubled ``/``, as the daemon's page asks: of that name git
+    writes what it writes of the file's.  A path that climbs with
+    ``..`` has no such name, since a folder of copies has none of the
+    links that the climb began in: it is compared under the path it
+    leads to, the last name in the real path of its folder.  No name
+    made of either leads out of the folder of the copies.
+
+    Raises:
+        OSError: The daemon's own folder is gone.
+    """
+    folder, last = os.path.split(os.path.join(os.getcwd(), path))
+    if os.pardir in folder.split(os.sep):
+        folder = os.path.realpath(folder)
+    return os.path.normpath(os.path.join(os.sep, folder.lstrip(os.sep), last))
+
+
+@singularity.takes_over("multiuser.git_guard")
+def _route(path: str) -> list[str]:
+    """Return the real path of *path* after every place where the way to it turns.
+
+    A way turns where it follows a link and where it climbs with
+    ``..``: whoever can write such a place decides where the name
+    leads by the time it is followed.  On a machine of one user nobody
+    else does, and the real path is all there is to ask about.  Where
+    a machine has guests, the private module walks the way as the
+    guard of the daemon's git commands does.
+
+    Raises:
+        OSError: The daemon's own folder is gone.
+    """
+    return [os.path.realpath(path)]
+
+
+def _others_write(place: str) -> bool:
+    """Whether a program of another user can write the folder *place*, or one in or around it.
+
+    One can where the folder is lent now (:func:`_lent_now`), and
+    where it was lent once (:func:`once_lent`): a program that was
+    started while a folder was lent goes on writing there.
+
+    Args:
+        place: The real path of a folder, or of a file: no folder lies
+            in a file, so of a file the answer is about the folders
+            around it alone, those that decide what its name leads to.
+
+    Raises:
+        OSError: The record of the folders once lent cannot be read.
+        ValueError: That record is not a list of absolute paths.
+        sqlite3.Error: The shares cannot be read.
+    """
+    here = Path(place)
+    return _lent_now(place) or any(
+        here.is_relative_to(lent) or Path(lent).is_relative_to(here) for lent in once_lent()
+    )
+
+
+def _saved_by_name(path: str) -> bool:
+    """Whether the editor's save may write the file *path*, a real path, by its name.
+
+    As the release writes it, where no program of another user can
+    write a folder around the file (:func:`_others_write`) or no other
+    user has a folder on the machine.  Not where that cannot be told:
+    the save through the folder as it is opened (:func:`_pinned`) is
+    right in every folder, and a record that cannot be read keeps no
+    file from being saved.
+    """
+    try:
+        return not (_others_write(path) and guest.others_below(os.sep))
+    except Exception:  # the record or the shares cannot be read: nothing is told
+        return False
+
+
+@singularity.takes_over("multiuser.git_guard")
+def _lent_now(folder: str) -> bool:
+    """Whether somebody other than its user can write *folder*, or a folder in or around it, now.
+
+    Nobody on a machine of one user.  Where a machine has guests, the
+    private module answers by the rule that guards the daemon's git
+    commands: a guest can write the guests' own folders, the folders
+    lent to every guest and those shared with one to work in.
+
+    Args:
+        folder: The real path of a folder.
+
+    Raises:
+        sqlite3.Error: The shares cannot be read.
+    """
+    return False
+
+
+@singularity.takes_over("multiuser.lent_folders")
+def once_lent() -> list[str]:
+    """Return the folders that somebody other than their user could once write: real paths.
+
+    None on a machine of one user.  Where a machine has guests, the
+    private module keeps the record: a folder is written down when it
+    is granted to a guest, and stays until its user says that it is
+    theirs alone again.
+
+    Raises:
+        OSError: The record is there and cannot be read.
+        ValueError: The record is not a list of absolute paths.
+    """
+    return []
+
+
+def _entry(path: str) -> tuple[os.stat_result, bytes]:
+    """Return the status of *path*, a link not followed, and what *path* says where it is a link.
+
+    Looked at in the folder of *path*, which is opened as a door opens
+    what it shows the owner (:func:`kiss.core.guest.open_shown`), and
+    to be searched only (``O_PATH`` on Linux, ``O_SEARCH`` on macOS):
+    git asks no more of the folder of a file that it is given by name,
+    so a folder that the owner may enter and not list is compared in as
+    on a machine of one user. Where neither flag exists, the folder is read.
+
+    Raises:
+        OSError: The folder cannot be opened, or holds nothing by that name.
+        kiss.core.guest.Refused: The folder is not shown to the owner.
+    """
+    folder, name = os.path.split(path)
+    search = getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY))
+    fd = guest.open_shown(folder, os.O_DIRECTORY | search)
+    try:
+        status = os.lstat(name, dir_fd=fd)
+        link = stat.S_ISLNK(status.st_mode)
+        return status, os.readlink(os.fsencode(name), dir_fd=fd) if link else b""
+    finally:
+        os.close(fd)
+
+
+def _stage(path: str, copy: str, deadline: float) -> None:
+    """Copy the file *path*, opened as a door opens what it shows the owner, to the new *copy*.
+
+    As far as the file went when it was opened: one that a program
+    appends to has no end, and what is no file by then (a pipe put in
+    its place) has no size to read.  A file of any size, as git
+    compares one, read by the time *deadline* (``time.monotonic``); a
+    stretch of it that holds nothing but zero bytes is left out of the
+    copy, a hole as it is in a file that was made large and never
+    written.  The copy may be executed if the file may: git tells that
+    of the two it compares.
+
+    Raises:
+        TimeoutError: The file was not read in time.
+        OSError: The file cannot be opened or copied.
+        kiss.core.guest.Refused: The file is not shown to the owner.
+    """
+    fd = guest.open_shown(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        status = os.fstat(fd)
+        # ``open`` refuses a folder that was put in the place of the file.
+        with open(fd, "rb", closefd=False) as source, open(copy, "xb") as target:
+            left = status.st_size
+            while left and (data := source.read(min(left, _COPY_CHUNK))):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"{path} was not read in time")
+                if data.count(0) == len(data):
+                    target.seek(len(data), os.SEEK_CUR)
+                else:
+                    target.write(data)
+                left -= len(data)
+            target.truncate(status.st_size - left)
+            os.fchmod(target.fileno(), 0o700 if status.st_mode & stat.S_IXUSR else 0o600)
+    finally:
+        os.close(fd)

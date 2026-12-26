@@ -20,12 +20,8 @@ runs the real agents; no mocks.
 
 from __future__ import annotations
 
-import json
 import tempfile
-import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
@@ -34,7 +30,10 @@ import yaml
 from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import BudgetExceededError
-from kiss.core.printer import Printer
+from kiss.tests.agents.sorcar.local_model_server import serve, tool_call_body
+from kiss.tests.agents.sorcar.test_multi_session_final_result_event import (
+    RecordingPrinter,
+)
 
 _MODEL = "gpt-4o-mini"  # $0.15/M input, $0.60/M output
 
@@ -51,103 +50,27 @@ def note(text: str) -> str:
     return f"noted: {text}"
 
 
-def _tool_call_body(
-    name: str, arguments: dict[str, Any], prompt_tokens: int, completion_tokens: int = 100,
-) -> bytes:
-    return json.dumps({
-        "id": "chatcmpl-partial",
-        "object": "chat.completion",
-        "created": 0,
-        "model": _MODEL,
-        "choices": [{
-            "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": f"Working on it: calling {name}.",
-                "tool_calls": [{
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": name, "arguments": json.dumps(arguments)},
-                }],
-            },
-            "finish_reason": "tool_calls",
-        }],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        },
-    }).encode()
-
-
-class _Handler(BaseHTTPRequestHandler):
-    """Answer every request with the class-level ``body``."""
-
-    body: bytes = b""
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        """Silence the access log."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        length = int(self.headers.get("Content-Length", 0))
-        if length:
-            self.rfile.read(length)
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(self.body)))
-        self.end_headers()
-        self.wfile.write(self.body)
-
-
-@contextmanager
-def _serve(body: bytes) -> Iterator[str]:
-    """Serve *body* to every POST on a local port for the block's duration."""
-    handler = type("Handler", (_Handler,), {"body": body})
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=30)
+def _tool_call_body(name: str, arguments: dict[str, Any], prompt_tokens: int) -> bytes:
+    """One model turn calling *name*, narrated as the trajectory assertions expect."""
+    return tool_call_body(name, arguments, prompt_tokens, text=f"Working on it: calling {name}.")
 
 
 @pytest.fixture
 def note_forever() -> Iterator[str]:
     """Endpoint that calls ``note`` on every turn; ~$0.0011 per step."""
-    with _serve(_tool_call_body("note", {"text": "still working"}, 7000)) as url:
+    with serve([_tool_call_body("note", {"text": "still working"}, 7000)]) as (url, _):
         yield url
 
 
 @pytest.fixture
 def continue_expensively() -> Iterator[str]:
     """Endpoint that ends every session with ``is_continue=True`` for ~$0.30."""
-    with _serve(_tool_call_body(
+    with serve([_tool_call_body(
         "finish",
         {"success": False, "is_continue": True, "summary_in_html": "<p>did part A</p>"},
         2_000_000,
-    )) as url:
+    )]) as (url, _):
         yield url
-
-
-class RecordingPrinter(Printer):
-    """Printer that records every event as ``(type, content, kwargs)``."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[tuple[str, Any, dict[str, Any]]] = []
-        self.token_callback = None  # type: ignore[method-assign,assignment]
-
-    def print(self, content: Any, type: str = "text", **kwargs: Any) -> None:  # noqa: A002
-        self.events.append((type, content, kwargs))
-
-    def token_callback(self, token: str) -> None:  # type: ignore[no-redef]
-        return None
-
-    def reset(self) -> None:
-        return None
 
 
 def _run(agent: RelentlessAgent, base_url: str, max_budget: float, **kwargs: Any) -> str:
@@ -191,9 +114,9 @@ class TestSubagentPartialResult:
         # The usage block the agentic loop appends is stripped.
         assert "```text" not in summary
         # The parent-facing result event carries the same payload.
-        results = [c for (t, c, _kw) in printer.events if t == "result"]
+        results = printer.result_events()
         assert len(results) == 1
-        assert yaml.safe_load(str(results[0]))["summary"] == summary
+        assert yaml.safe_load(str(results[0][0]))["summary"] == summary
         assert agent.budget_used >= 0.0025
 
     def test_top_level_task_still_raises(self, note_forever: str) -> None:
@@ -252,7 +175,7 @@ class TestLimitHitAfterToolRanIsRecorded:
 
     def test_step_recorded_before_budget_error(self) -> None:
         body = _tool_call_body("spend", {"note": "children"}, 10)
-        with _serve(body) as base_url:
+        with serve([body]) as (base_url, _):
             agent = KISSAgent("spender")
             with pytest.raises(BudgetExceededError):
                 agent.run(

@@ -49,11 +49,17 @@ if (process.platform !== 'linux') {
   process.exit(0);
 }
 
+// The environment variable naming the helper's lifeline: a file the
+// helper holds an exclusive flock(2) on while it lives (see HOLD).  The
+// runner itself gets a SIGKILL when the helper dies (PR_SET_PDEATHSIG).
+const LIFELINE_ENV = 'KISS_TEST_WAVE3_LIFELINE';
+
 // Runs `node <runner>` as a child subreaper, then waits for each worker
 // whose pid a file in `pid_dir` names: "signal N"/"exit N" is how it
 // ended, "alive" means it still ran 3 s after the runner exited (the
 // helper then kills it), "not-ours" that the helper could not wait for
-// it.  Prints {"status": <runner exit status>, "fates": {file: fate}}.
+// it.  Prints {"status": <runner exit status>, "fates": {file: fate},
+// "left": <how many processes the runner left to the helper>}.
 // A runner that outlives the deadline (an optional 4th argument, 60 s by
 // default) is SIGTERMed, which lets run-all.js's killAllAndExit SIGKILL
 // its suites' groups, then SIGKILLed if it stays, and reported with
@@ -71,12 +77,23 @@ if (process.platform !== 'linux') {
 // runner gets a session of its own, so no group the helper kills is the
 // helper's.
 const SUBREAPER_HELPER = `
-import ctypes, json, os, signal, subprocess, sys, time
+import ctypes, fcntl, json, os, signal, subprocess, sys, time
 node, runner, pid_dir = sys.argv[1:4]
 deadline = float(sys.argv[4]) if len(sys.argv) > 4 else 60
 ready = sys.argv[5].split(",") if len(sys.argv) > 5 else []
 startup = float(sys.argv[6]) if len(sys.argv) > 6 else 20
-ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+libc = ctypes.CDLL(None)
+libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+helper = os.getpid()
+lifeline_file = os.path.join(os.path.dirname(pid_dir), "lifeline")
+lifeline = open(lifeline_file, "w")
+fcntl.flock(lifeline, fcntl.LOCK_EX)
+os.environ["${LIFELINE_ENV}"] = lifeline_file
+
+def die_with_helper():
+    libc.prctl(1, 9, 0, 0, 0)  # PR_SET_PDEATHSIG, SIGKILL
+    if os.getppid() != helper:  # the helper died before the prctl
+        os._exit(1)
 
 def adopted():
     """Pids of this process's children: what the runner left behind."""
@@ -86,11 +103,11 @@ def adopted():
         if not name.isdigit():
             continue
         try:
-            with open("/proc/%s/stat" % name) as f:
-                stat = f.read()
+            with open("/proc/%s/stat" % name, "rb") as f:
+                stat = f.read()  # bytes: a process name need not decode
         except OSError:
             continue
-        if stat[stat.rindex(")") + 2:].split()[1] == me:
+        if stat[stat.rindex(b")") + 2:].split()[1].decode() == me:
             pids.append(int(name))
     return pids
 
@@ -127,7 +144,7 @@ def missing():
 status = "timeout"
 proc = subprocess.Popen(
     [node, runner], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    start_new_session=True,
+    start_new_session=True, preexec_fn=die_with_helper,
 )
 ready_by = time.monotonic() + startup
 while missing() and proc.poll() is None and time.monotonic() < ready_by:
@@ -153,29 +170,28 @@ fates = {
     name: fate(int(open(os.path.join(pid_dir, name)).read()))
     for name in sorted(os.listdir(pid_dir)) if not name.endswith(".tmp")
 }
-for pid in adopted():
+left = adopted()
+for pid in left:
     kill_group(pid)
     try:
         os.waitpid(pid, 0)
     except ChildProcessError:
         pass
-print(json.dumps({"status": status, "fates": fates}))
+print(json.dumps({"status": status, "fates": fates, "left": len(left)}))
 `;
 
-/** SIGKILL every pid a file in `pidDir` names that is still alive. */
-function killRecordedWorkers(pidDir) {
-  for (const name of fs.readdirSync(pidDir)) {
-    const pid = parseInt(fs.readFileSync(path.join(pidDir, name), 'utf8'), 10);
-    try {
-      if (pid > 0) process.kill(pid, 'SIGKILL');
-    } catch {
-      // ESRCH: already gone.
-    }
-  }
-}
+// A process that blocks until the helper has died, however it died (the
+// kernel drops the lock with it), then exits: the hanging processes of
+// these tests run it, so none outlives a helper SIGKILLed by its own
+// timeout, which no cleanup of the helper's or this file's survives.
+const HOLD = `import fcntl, os; fcntl.flock(open(os.environ["${LIFELINE_ENV}"]), fcntl.LOCK_SH)`;
 
-/** A suite that, `startDelayMs` after node started it, starts a `sleep`
- * worker with stdio 'ignore' (left in the suite's process group), records
+// A statement that hangs the node process running it until the helper
+// has died.
+const HANG = `require('child_process').spawnSync('python3', ['-c', ${JSON.stringify(HOLD)}]);`;
+
+/** A suite that, `startDelayMs` after node started it, starts a worker
+ * (HOLD) with stdio 'ignore' (left in the suite's process group), records
  * the worker's pid in `pidFile`, then runs the statement `then`.  A pid
  * file appears whole, by a rename (`record`, which `then` may use too):
  * the helper takes its being there for the process being on record. */
@@ -190,7 +206,7 @@ function suiteSource(pidFile, then, startDelayMs = 0) {
     '}',
     'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ' +
       `${startDelayMs});`,
-    "const worker = spawn('sleep', ['300'], {stdio: 'ignore'});",
+    `const worker = spawn('python3', ['-c', ${JSON.stringify(HOLD)}], {stdio: 'ignore'});`,
     `record(${JSON.stringify(pidFile)}, worker.pid);`,
     then,
     '',
@@ -201,6 +217,11 @@ function testReportedSuitesTakeTheirWorkersWithThem() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runall-wave3-'));
   const pidDir = path.join(dir, 'pids');
   fs.mkdirSync(pidDir);
+  // A process outside the helper's tree, on record only half-written (a
+  // .tmp name, as a recorder killed between its write and its rename
+  // leaves): the helper's cleanup must not signal it.
+  const bystander = spawn('sleep', ['120'], {stdio: 'ignore'});
+  fs.writeFileSync(path.join(pidDir, 'bystander.tmp'), String(bystander.pid));
   try {
     fs.copyFileSync(
       path.join(__dirname, 'run-all.js'),
@@ -256,8 +277,10 @@ function testReportedSuitesTakeTheirWorkersWithThem() {
       {hung: 'signal 9', leaky: 'signal 9'},
       `each worker was killed with its reported suite's group\n${out}`,
     );
+    // A zombie until this (synchronous) test returns, if it was killed.
+    assert.ok(!gone(bystander.pid), 'the half-written record was left alone');
   } finally {
-    killRecordedWorkers(pidDir);
+    bystander.kill('SIGKILL');
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
@@ -280,7 +303,7 @@ function testAHungRunnerStillGetsItsWorkersCleanedUp() {
       path.join(dir, 'run-all.js'),
       suiteSource(
         path.join(pidDir, 'stuck'),
-        'setInterval(() => {}, 1000);',
+        HANG,
         1500,
       ),
     );
@@ -309,7 +332,6 @@ function testAHungRunnerStillGetsItsWorkersCleanedUp() {
       'the worker the hung runner left behind is gone',
     );
   } finally {
-    killRecordedWorkers(pidDir);
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
@@ -340,11 +362,8 @@ function testARunnerThatNeverGetsReadyIsReportedAsSuch(runnerSource) {
     );
     const out = `${res.stdout || ''}${res.stderr || ''}`;
     assert.strictEqual(res.status, 0, `the helper finished\n${out}`);
-    assert.deepStrictEqual(
-      JSON.parse(res.stdout.trim().split('\n').pop()),
-      {status: 'not ready: stuck', fates: {}},
-      out,
-    );
+    const {status, fates} = JSON.parse(res.stdout.trim().split('\n').pop());
+    assert.deepStrictEqual({status, fates}, {status: 'not ready: stuck', fates: {}}, out);
   } finally {
     fs.rmSync(dir, {recursive: true, force: true});
   }
@@ -355,10 +374,10 @@ function testARunnerThatNeverGetsReadyIsReportedAsSuch(runnerSource) {
 // worker of its own.  Killing the runner at the deadline reached neither;
 // the suite was adopted by the helper, which waited for the recorded
 // worker only ("not-ours": a grandchild) and exited, and the outer
-// cleanup kills recorded pids, never the suite: both lived on.  The helper
-// now SIGTERMs the runner first, so run-all.js's killAllAndExit retires
-// its suites' groups, and after the forced kill of a runner that cannot
-// (here one ignoring SIGTERM) it kills and reaps the groups of the
+// cleanup killed recorded pids, never the suite: both lived on.  The
+// helper now SIGTERMs the runner first, so run-all.js's killAllAndExit
+// retires its suites' groups, and after the forced kill of a runner that
+// cannot (here one ignoring SIGTERM) it kills and reaps the groups of the
 // children it adopted.  `fates.suite` tells who retired the suite:
 // "not-ours" when the runner reaped it, "signal 9" when the helper did.
 function testAHungRunnersSuiteTreeIsRetired(runnerSource, fates, why) {
@@ -372,7 +391,7 @@ function testAHungRunnersSuiteTreeIsRetired(runnerSource, fates, why) {
       suiteSource(
         path.join(pidDir, 'worker'),
         `record(${JSON.stringify(path.join(pidDir, 'suite'))}, ` +
-          'process.pid);\nsetInterval(() => {}, 1000);',
+          `process.pid);\n${HANG}`,
       ),
     );
     // The deadline starts once the suite has recorded both pids, however
@@ -411,7 +430,6 @@ function testAHungRunnersSuiteTreeIsRetired(runnerSource, fates, why) {
       );
     }
   } finally {
-    killRecordedWorkers(pidDir);
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
@@ -425,7 +443,7 @@ const STUBBORN_RUNNER = [
   "process.on('SIGTERM', () => {});",
   "spawn(process.execPath, [path.join(__dirname, 'hang.test.js')], " +
     "{stdio: 'ignore', detached: true});",
-  'setInterval(() => {}, 1000);',
+  HANG,
   '',
 ].join('\n');
 
@@ -475,11 +493,188 @@ function testAFailingRunReportsInFull(done) {
   });
 }
 
+/** Whether the process `pid` has ended (a zombie has). */
+function gone(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'latin1');
+    return stat.slice(stat.lastIndexOf(')') + 2)[0] === 'Z';
+  } catch {
+    return true;
+  }
+}
+
+/** Block until `ok()` holds, for at most `ms`; whether it did. */
+function waitUntil(ok, ms) {
+  const until = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > until) return false;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  return true;
+}
+
+// A run of the real runner leaves its parent nothing: every watcher (see
+// run-all.js's LEASH) is the runner's child, killed and reaped with its
+// suite, not an orphan handed to the nearest subreaper (here the helper)
+// to stay a zombie under one that reaps nothing.  The helper's scan of
+// /proc reads each process's stat as bytes: a process whose name is not
+// UTF-8, running meanwhile, does not break it.
+function testACleanRunLeavesItsParentNothing() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runall-wave3-clean-'));
+  const pidDir = path.join(dir, 'pids');
+  fs.mkdirSync(pidDir);
+  const oddName = spawn(
+    'python3',
+    ['-c', 'import ctypes, time; ctypes.CDLL(None).prctl(15, b"\\xffwave3", 0, 0, 0); time.sleep(60)'],
+    {stdio: 'ignore'},
+  );
+  try {
+    assert.ok(
+      waitUntil(() => {
+        try {
+          return fs.readFileSync(`/proc/${oddName.pid}/comm`).includes('wave3');
+        } catch {
+          return false;
+        }
+      }, 10000),
+      'the oddly named process is running',
+    );
+    fs.copyFileSync(path.join(__dirname, 'run-all.js'), path.join(dir, 'run-all.js'));
+    for (const s of ['a', 'b', 'c']) fs.writeFileSync(path.join(dir, `${s}.test.js`), '');
+    const res = spawnSync(
+      'python3',
+      ['-c', SUBREAPER_HELPER, process.execPath, path.join(dir, 'run-all.js'), pidDir],
+      {encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL'},
+    );
+    const out = `${res.stdout || ''}${res.stderr || ''}`;
+    assert.strictEqual(res.status, 0, `the helper finished\n${out}`);
+    assert.deepStrictEqual(
+      JSON.parse(res.stdout.trim().split('\n').pop()),
+      {status: 0, fates: {}, left: 0},
+      out,
+    );
+  } finally {
+    oddName.kill('SIGKILL');
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+}
+
+// Runs the command of its arguments as a child subreaper that reaps
+// every process handed to it and exits once it has none left; SIGUSR1
+// SIGKILLs the command.
+const REAPER = `
+import ctypes, os, signal, subprocess, sys
+ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+command = subprocess.Popen(sys.argv[1:])
+signal.signal(signal.SIGUSR1, lambda *_: command.kill())
+while True:
+    try:
+        os.wait()
+    except ChildProcessError:
+        break
+`;
+
+// A helper SIGKILLed mid-run (as by a timeout of its own caller) takes the
+// runner with it (PR_SET_PDEATHSIG), even one that hangs on a timer of its
+// own, and the runner's worker ends as its lock on the helper's lifeline
+// goes (HOLD): nothing hangs on.  The helper runs under REAPER, which
+// reaps the runner and the worker as they end and then exits, so neither
+// is left a zombie and no pid is signalled after its process was reaped
+// (the runner exits by itself after 30 s if it outlives the helper).
+function testAKilledHelperLeavesNothingRunning() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runall-wave3-killed-'));
+  const pidDir = path.join(dir, 'pids');
+  fs.mkdirSync(pidDir);
+  const runnerFile = path.join(pidDir, 'runner');
+  let reaper = null;
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'run-all.js'),
+      suiteSource(
+        path.join(pidDir, 'worker'),
+        `record(${JSON.stringify(runnerFile)}, process.pid);\n` +
+          'setInterval(() => {}, 1000);\nsetTimeout(() => process.exit(0), 30000);',
+      ),
+    );
+    reaper = spawn(
+      'python3',
+      [
+        '-c',
+        REAPER,
+        'python3',
+        '-c',
+        SUBREAPER_HELPER,
+        process.execPath,
+        path.join(dir, 'run-all.js'),
+        pidDir,
+      ],
+      {stdio: 'ignore'},
+    );
+    assert.ok(
+      waitUntil(() => fs.existsSync(runnerFile), 20000),
+      'the runner started and recorded its worker',
+    );
+    reaper.kill('SIGUSR1');
+    assert.ok(
+      waitUntil(() => gone(reaper.pid), 10000),
+      'the runner and its worker ended with the helper',
+    );
+  } finally {
+    reaper?.kill('SIGKILL');
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
+}
+
+// A runner killed while it starts its suites leaves none running: each
+// suite's watcher starts before it and holds out until the suite has
+// named its process group.  The runner is stopped and SIGKILLed as soon
+// as it has a child, then again for a run stopped later; the suites,
+// which record their pids and would hang for 30 s, must be gone.
+function testARunnerKilledMidStartLeavesNoSuite() {
+  const children = pid => `/proc/${pid}/task/${pid}/children`;
+  if (!fs.existsSync(children(process.pid))) return;
+  for (const atChildren of [1, 6]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runall-wave3-mid-'));
+    const pidDir = path.join(dir, 'pids');
+    fs.mkdirSync(pidDir);
+    try {
+      fs.copyFileSync(path.join(__dirname, 'run-all.js'), path.join(dir, 'run-all.js'));
+      for (let i = 0; i < 12; i++) {
+        fs.writeFileSync(
+          path.join(dir, `s${i}.test.js`),
+          `require('fs').writeFileSync(${JSON.stringify(path.join(pidDir, `s${i}`))}, String(process.pid));\n` +
+            'setInterval(() => {}, 1000);\nsetTimeout(() => process.exit(0), 30000);\n',
+        );
+      }
+      const runner = spawn(process.execPath, [path.join(dir, 'run-all.js')], {stdio: 'ignore'});
+      waitUntil(() => {
+        try {
+          return fs.readFileSync(children(runner.pid), 'utf8').trim().split(/\s+/).length >= atChildren;
+        } catch {
+          return false;
+        }
+      }, 20000);
+      runner.kill('SIGSTOP');
+      runner.kill('SIGKILL');
+      // A suite started before the kill may record itself after it.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+      const pids = fs.readdirSync(pidDir).map(name => Number(fs.readFileSync(path.join(pidDir, name), 'utf8')));
+      assert.ok(
+        waitUntil(() => pids.every(gone), 10000),
+        `killed at ${atChildren} children, no suite of the runner is left (${pids.filter(p => !gone(p))})`,
+      );
+    } finally {
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  }
+}
+
 testReportedSuitesTakeTheirWorkersWithThem();
+testACleanRunLeavesItsParentNothing();
+testAKilledHelperLeavesNothingRunning();
+testARunnerKilledMidStartLeavesNoSuite();
 testAHungRunnerStillGetsItsWorkersCleanedUp();
-testARunnerThatNeverGetsReadyIsReportedAsSuch(
-  'setInterval(() => {}, 1000);\n',
-);
+testARunnerThatNeverGetsReadyIsReportedAsSuch(`${HANG}\n`);
 testARunnerThatNeverGetsReadyIsReportedAsSuch('process.exit(3);\n');
 testAHungRunnersSuiteTreeIsRetired(
   fs.readFileSync(path.join(__dirname, 'run-all.js'), 'utf8'),

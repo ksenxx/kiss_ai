@@ -31,12 +31,14 @@ import asyncio
 import json
 import subprocess
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import kiss.server.agent_state as agent_state
 import kiss.server.web_server as ws
 from kiss.tests.local_ws import LocalReader, LocalWriter
+from kiss.tests.server.parallel_agent_harness import override_attribute
 from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
 
 TAB = "tab-a0924-barrier"
@@ -58,51 +60,68 @@ exit 1
 """
 
 
-class TestUpdateRunBarrier(_UpdateCheckTestBase):
-    """Fresh runs are refused while the installer is launching or running."""
+async def _close_writer(writer: LocalWriter) -> None:
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except Exception:
+        pass
+
+
+def _capture_errors(step: Callable[[], None], errors: list[BaseException]) -> None:
+    try:
+        step()
+    except BaseException as exc:  # re-raised by the test on its own thread
+        errors.append(exc)
+
+
+class _UpdateBarrierTestBase(_UpdateCheckTestBase):
+    """A daemon with a stub ``install.sh`` and one tab ``TAB`` for the barrier suites.
+
+    Every resource gets its cleanup when it is acquired, so a failed
+    wait in the teardown (a tab that never goes idle, an installer that
+    never exits) cannot skip the base teardown that stops the daemon,
+    the PyPI stub and restores persistence and the module globals.
+    """
+
+    TAB = TAB
+    # ``ws._IDLE_UPDATE_POLL_S`` for the test, ``None`` to keep the default.
+    IDLE_POLL_S: float | None = None
 
     async def asyncSetUp(self) -> None:
-        self._orig_poll = ws._IDLE_UPDATE_POLL_S
-        ws._IDLE_UPDATE_POLL_S = 0.05
+        if self.IDLE_POLL_S is not None:
+            override_attribute(self, ws, "_IDLE_UPDATE_POLL_S", self.IDLE_POLL_S)
         await super().asyncSetUp()
+        # The base teardown runs as a cleanup, after this class's
+        # asyncTearDown and even when that (or the rest of setUp) fails.
+        self.addAsyncCleanup(_UpdateCheckTestBase.asyncTearDown, self)
+        self.addCleanup(self._clear_tab)
         self.install_root = Path(self.tmpdir) / "kiss_ai"
         self.install_root.mkdir()
         self.server._install_root = self.install_root
         self.server._update_log_path = Path(self.tmpdir) / "update.log"
         self.release = Path(self.tmpdir) / "release"
-        self._install_stub(
-            HELD_INSTALL_SH.format(release=self.release, tmpdir=self.tmpdir),
-        )
+        self._install_stub(HELD_INSTALL_SH.format(release=self.release, tmpdir=self.tmpdir))
         self.agent_server = self.server._agent_server
-        self._writers: list[LocalWriter] = []
-        self._threads: list[threading.Thread] = []
-        self._hold = threading.Event()
         self._clear_tab()
 
     async def asyncTearDown(self) -> None:
-        self._hold.set()
-        for th in self._threads:
-            th.join(timeout=5)
         self.release.write_text("")
-        proc = self.server._update_proc
-        if proc is not None and proc.poll() is None:
-            try:
-                await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), 6)
-            except (TimeoutError, subprocess.TimeoutExpired):
-                proc.kill()
-                proc.wait()
+        await self._finish_installer()
         await self._wait_tab_idle()
-        self._clear_tab()
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await super().asyncTearDown()
-        ws._IDLE_UPDATE_POLL_S = self._orig_poll
 
     # -- helpers --------------------------------------------------------
+
+    async def _finish_installer(self) -> None:
+        """Wait for a running installer to exit, killing it after 5 s (bounded)."""
+        proc = self.server._update_proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            await asyncio.to_thread(proc.wait, 5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            await asyncio.to_thread(proc.wait, 5)
 
     def _install_stub(self, body: str) -> None:
         script = self.install_root / "install.sh"
@@ -111,21 +130,14 @@ class TestUpdateRunBarrier(_UpdateCheckTestBase):
 
     def _clear_tab(self) -> None:
         with agent_state.STATE_LOCK:
-            stale = [
-                st.task_id for st in agent_state.snapshot() if st.tab_id == TAB
-            ]
+            stale = [st.task_id for st in agent_state.snapshot() if st.tab_id == self.TAB]
         for task_id in stale:
             agent_state.unregister(task_id)
 
     def _run_cmd(self, prompt: str) -> dict[str, Any]:
         return {
-            "type": "run",
-            "tabId": TAB,
-            "prompt": prompt,
-            "workDir": self.tmpdir,
-            "model": _UNKNOWN_MODEL,
-            "useWorktree": False,
-            "autoCommit": False,
+            "type": "run", "tabId": self.TAB, "prompt": prompt, "workDir": self.tmpdir,
+            "model": _UNKNOWN_MODEL, "useWorktree": False, "autoCommit": False,
             "classifyTasks": False,
         }
 
@@ -133,68 +145,93 @@ class TestUpdateRunBarrier(_UpdateCheckTestBase):
         with agent_state.STATE_LOCK:
             return bool(self.agent_server._update_installing)
 
+    def _installer_running(self) -> bool:
+        proc = self.server._update_proc
+        return proc is not None and proc.poll() is None and not self.server._update_starting
+
+    def _tab_idle(self) -> bool:
+        with agent_state.STATE_LOCK:
+            st = agent_state.find_by_tab(self.TAB)
+            return st is None or (st.task_thread is None and not st.is_task_active)
+
     async def _client(self) -> tuple[LocalReader, LocalWriter]:
         reader, writer = await self._connect_local()
-        self._writers.append(writer)
-        await self._send_ready(writer, TAB)
+        self.addAsyncCleanup(_close_writer, writer)
+        await self._send_ready(writer, self.TAB)
         return reader, writer
 
     async def _send(self, writer: LocalWriter, cmd: dict[str, object]) -> None:
         writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
         await writer.drain()
 
-    async def _wait_until(self, predicate: Any, what: str, timeout: float = 5.0) -> None:
+    async def _wait_until(self, predicate: Any, what: str, timeout: float = 30.0) -> None:
+        # The default fits a fresh process on Windows, where the first run
+        # keeps its tab busy for about 6 s of imports.
         deadline = asyncio.get_running_loop().time() + timeout
         while not predicate():
             if asyncio.get_running_loop().time() >= deadline:
                 raise AssertionError(f"timed out waiting for {what}")
             await asyncio.sleep(0.02)
 
+    async def _wait_pending_idle(self, reader: LocalReader, expected: bool) -> None:
+        """Read ``update_available`` events until one says ``pendingIdle`` is *expected*."""
+        for _ in range(200):
+            ev = await self._wait_for_event(reader, "update_available")
+            if ev.get("pendingIdle") is expected:
+                return
+        raise AssertionError(f"never saw pendingIdle={expected}")
+
     async def _wait_installer_running(self) -> None:
-        await self._wait_until(
-            lambda: self.server._update_proc is not None
-            and self.server._update_proc.poll() is None
-            and not self.server._update_starting,
-            "the installer to be running",
-        )
+        await self._wait_until(self._installer_running, "the installer to be running")
 
     async def _wait_tab_idle(self) -> None:
-        def idle() -> bool:
-            with agent_state.STATE_LOCK:
-                st = agent_state.find_by_tab(TAB)
-                return st is None or (
-                    st.task_thread is None and not st.is_task_active
-                )
-        await self._wait_until(idle, "the tab to go idle")
+        await self._wait_until(self._tab_idle, "the tab to go idle")
+
+    async def _run_and_expect(
+        self, reader: LocalReader, writer: LocalWriter, prompt: str, admitted: bool,
+    ) -> None:
+        """Send a ``run`` on TAB and assert the update barrier refused or admitted it."""
+        await self._send(writer, self._run_cmd(prompt))
+        if admitted:
+            # The admitted run reaches the runner's own model check.
+            result = await self._wait_for_event(reader, "result")
+            self.assertEqual(result.get("tabId"), self.TAB)
+            self.assertIn("No model available", str(result.get("text")))
+            await self._wait_tab_idle()
+            st = agent_state.find_by_tab(self.TAB)
+            assert st is not None
+            self.assertEqual(st.last_user_prompt, prompt)
+            return
+        status = await self._wait_for_event(reader, "status")
+        self.assertEqual(status.get("tabId"), self.TAB)
+        self.assertFalse(status.get("running"))
+        err = await self._wait_for_event(reader, "error")
+        self.assertEqual(err.get("tabId"), self.TAB)
+        self.assertIn("update is being installed", str(err.get("text")))
+        # Nothing was registered for the tab: no state, no thread.
+        with agent_state.STATE_LOCK:
+            self.assertIsNone(agent_state.find_by_tab(self.TAB))
+
+
+class TestUpdateRunBarrier(_UpdateBarrierTestBase):
+    """Fresh runs are refused while the installer is launching or running."""
+
+    IDLE_POLL_S = 0.05
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self._hold = threading.Event()
+        self.addCleanup(self._hold.set)
 
     async def _submit_and_expect_refusal(
         self, reader: LocalReader, writer: LocalWriter,
     ) -> None:
-        """Send a ``run`` on TAB and assert the update barrier refused it."""
-        await self._send(writer, self._run_cmd("started during the update"))
-        status = await self._wait_for_event(reader, "status")
-        self.assertEqual(status.get("tabId"), TAB)
-        self.assertFalse(status.get("running"))
-        err = await self._wait_for_event(reader, "error")
-        self.assertEqual(err.get("tabId"), TAB)
-        self.assertIn("update is being installed", str(err.get("text")))
-        # Nothing was registered for the tab: no state, no thread.
-        with agent_state.STATE_LOCK:
-            self.assertIsNone(agent_state.find_by_tab(TAB))
+        await self._run_and_expect(reader, writer, "started during the update", admitted=False)
 
     async def _submit_and_expect_admission(
         self, reader: LocalReader, writer: LocalWriter,
     ) -> None:
-        """Send a ``run`` on TAB and assert ``_run_task`` really ran it."""
-        await self._send(writer, self._run_cmd("started after the update"))
-        # The admitted run reaches the runner's own model check.
-        result = await self._wait_for_event(reader, "result")
-        self.assertEqual(result.get("tabId"), TAB)
-        self.assertIn("No model available", str(result.get("text")))
-        await self._wait_tab_idle()
-        st = agent_state.find_by_tab(TAB)
-        assert st is not None
-        self.assertEqual(st.last_user_prompt, "started after the update")
+        await self._run_and_expect(reader, writer, "started after the update", admitted=True)
 
     # -- tests ----------------------------------------------------------
 
@@ -263,7 +300,6 @@ class TestUpdateRunBarrier(_UpdateCheckTestBase):
         # it instead of being refused.
         worker = threading.Thread(target=self._hold.wait, daemon=True)
         worker.start()
-        self._threads.append(worker)
         running = agent_state.AgentState(
             "a0924-barrier-running", tab_id=TAB, server_owned=True,
             task_thread=worker, is_task_active=True,
@@ -294,7 +330,6 @@ class TestUpdateRunBarrier(_UpdateCheckTestBase):
         # re-verification must refuse to arm for it too.
         worker = threading.Thread(target=self._hold.wait, daemon=True)
         worker.start()
-        self._threads.append(worker)
         starting = agent_state.AgentState(
             "a0924-barrier-starting", tab_id="tab-a0924-starting",
             server_owned=True, task_thread=worker,
@@ -342,39 +377,62 @@ class TestUpdateRunBarrier(_UpdateCheckTestBase):
         # alive under a raised barrier — either the submit saw the
         # barrier (refused) or the poller saw the live thread (deferred).
         violations = 0
-        for i in range(25):
+        try:
+            for i in range(25):
+                with agent_state.STATE_LOCK:
+                    self.agent_server._update_installing = False
+                self.server._update_when_idle_armed = 1
+                self._clear_tab()
+                outcome = await self._race_arm_and_submit(f"race {i}")
+                self.assertIsInstance(outcome["armed"], bool)
+                if outcome["live_under_barrier"]:
+                    violations += 1
+                await self._wait_tab_idle()
+        finally:
             with agent_state.STATE_LOCK:
                 self.agent_server._update_installing = False
-            self.server._update_when_idle_armed = 1
-            self._clear_tab()
-            start = threading.Barrier(2)
-            outcome: dict[str, Any] = {}
-
-            def arm() -> None:
-                start.wait()
-                outcome["armed"] = self.server._arm_update_barrier_if_idle(1)
-
-            def submit() -> None:
-                start.wait()
-                self.agent_server._cmd_run(self._run_cmd(f"race {i}"))
-                with agent_state.STATE_LOCK:
-                    st = agent_state.find_by_tab(TAB)
-                    outcome["live_under_barrier"] = (
-                        st is not None
-                        and st.task_thread is not None
-                        and bool(self.agent_server._update_installing)
-                    )
-
-            t1 = threading.Thread(target=arm)
-            t2 = threading.Thread(target=submit)
-            t1.start()
-            t2.start()
-            await asyncio.to_thread(t1.join)
-            await asyncio.to_thread(t2.join)
-            if outcome["live_under_barrier"]:
-                violations += 1
-            await self._wait_tab_idle()
-        with agent_state.STATE_LOCK:
-            self.agent_server._update_installing = False
-        self.server._update_when_idle_armed = 0
+            self.server._update_when_idle_armed = 0
         self.assertEqual(violations, 0)
+
+    async def _race_arm_and_submit(self, prompt: str) -> dict[str, Any]:
+        """Start an arming attempt and a submit together; return both outcomes.
+
+        Bounded throughout: the start barrier times out, the joins are
+        off-loop with a deadline, and the barrier is aborted on the way
+        out so a contestant whose partner never started cannot wait
+        forever.  A contestant's exception is re-raised here.
+        """
+        start = threading.Barrier(2, timeout=5)
+        outcome: dict[str, Any] = {}
+        errors: list[BaseException] = []
+
+        def arm() -> None:
+            start.wait()
+            outcome["armed"] = self.server._arm_update_barrier_if_idle(1)
+
+        def submit() -> None:
+            start.wait()
+            self.agent_server._cmd_run(self._run_cmd(prompt))
+            with agent_state.STATE_LOCK:
+                st = agent_state.find_by_tab(TAB)
+                outcome["live_under_barrier"] = (
+                    st is not None
+                    and st.task_thread is not None
+                    and bool(self.agent_server._update_installing)
+                )
+
+        threads = [
+            threading.Thread(target=_capture_errors, args=(step, errors), daemon=True)
+            for step in (arm, submit)
+        ]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                await asyncio.to_thread(thread.join, 10)
+                self.assertFalse(thread.is_alive(), "a contestant is stuck")
+        finally:
+            start.abort()
+        if errors:
+            raise errors[0]
+        return outcome

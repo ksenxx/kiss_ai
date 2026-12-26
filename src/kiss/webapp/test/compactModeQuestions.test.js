@@ -29,6 +29,7 @@ const {
   shape,
   inside,
 } = require('./compactMode_helpers');
+const {ANSWERERS, ownerSetUp} = require('./pageVariant_helpers');
 
 const {test, report} = makeRunner({windows: openWindows});
 
@@ -60,35 +61,47 @@ test('a question that waits for its answer is read whole', () => {
 
   // A question whose call another event folded before the daemon asked
   // comes back out to be read as soon as the daemon asks, and folds
-  // where it stood.
-  const late = makePage({stored: 'on'});
-  startTask(late);
-  askCall(late, 42);
-  send(late.win, {type: 'warning', message: 'slow network', tabId: late.tabId});
-  const closed = ['#compact-live', 'Trajectory 2 events', 'Warning: slow network'];
-  assert.deepStrictEqual(shape(late), closed);
-  ask(late, 'q2');
-  assert.deepStrictEqual(shape(late), [
-    '#compact-live',
-    'Trajectory 1 event',
-    'open: Question (answer in the chat box below)',
-    'Warning: slow network',
-  ]);
-  // The daemon closes the question: its panel folds at once.
-  askDone(late);
-  assert.deepStrictEqual(shape(late), closed);
-  answer(late);
-  assert.deepStrictEqual(inside(late), [
-    'Prompt do something',
-    'open: Question',
-    'Warning: slow network',
-    'open: Response',
-  ]);
+  // where it stood.  So does one that another user alone can answer,
+  // on a page that has such users (pageVariant_helpers.js names who
+  // is asked), with the line that says who is asked.
+  for (const answerer of ANSWERERS) {
+    const late = makePage({stored: 'on'});
+    startTask(late);
+    if (answerer) {
+      send(late.win, {type: 'users', me: 'viewer@example.org', isOwner: false, chat: false, users: []});
+    }
+    askCall(late, 42);
+    send(late.win, {type: 'warning', message: 'slow network', tabId: late.tabId});
+    const closed = ['#compact-live', 'Trajectory 2 events', 'Warning: slow network'];
+    assert.deepStrictEqual(shape(late), closed);
+    ask(late, 'q2', answerer);
+    assert.deepStrictEqual(shape(late), [
+      '#compact-live',
+      'Trajectory 1 event',
+      answerer ? 'open: Question' : 'open: Question (answer in the chat box below)',
+      'Warning: slow network',
+    ]);
+    // Nobody designated: no such warning for anybody; else it names the answerer.
+    const warned = late.O.textContent.match(/Only (.*?) can answer this question\./);
+    assert.strictEqual(warned ? warned[1] : '', answerer || '');
+    // The daemon closes the question: its panel folds at once.
+    askDone(late);
+    assert.deepStrictEqual(shape(late), closed);
+    answer(late);
+    assert.deepStrictEqual(inside(late), [
+      'Prompt do something',
+      'open: Question',
+      'Warning: slow network',
+      'open: Response',
+    ]);
+  }
 });
 
 test('an answered question stays in sight until the daemon closes it', () => {
   const page = makePage({stored: 'on'});
   const {win, tabId} = page;
+  // The answer box takes the answer of the page's user.
+  ownerSetUp(win);
   startTask(page);
   tool(page, 1);
   askCall(page, 43);

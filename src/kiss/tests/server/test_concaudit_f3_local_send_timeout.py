@@ -25,6 +25,7 @@ attribute so the test does not wait 30 s.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 import time
 import unittest
@@ -43,12 +44,21 @@ _PAYLOAD = "x" * 65536
 
 _MESSAGE_COUNT = 400
 
+_BATCH = 5
+"""Payloads sent before waiting for the reading peer: well under its budget."""
 
-async def _take(client: ClientConnection, every: float, sizes: list[int]) -> None:
-    """Take *client*'s messages, one each *every* seconds, noting their *sizes*."""
+
+async def _take(client: ClientConnection, sizes: list[int]) -> None:
+    """Take *client*'s messages, noting their *sizes*."""
     async for message in client:
         sizes.append(len(message))
-        await asyncio.sleep(every)
+
+
+async def _cancel_and_await(task: asyncio.Task[None]) -> None:
+    """Cancel *task* and await it: any error but the cancellation fails the test."""
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 def _registers_outside(
@@ -73,10 +83,12 @@ class TestLocalSendTimeout(unittest.IsolatedAsyncioTestCase):
             ping_interval=None, max_size=None, compression=None,
         )
         self.port = next(iter(self.server.sockets)).getsockname()[1]
+        # A cleanup, not asyncTearDown: it runs after the clients' aborts.
+        self.addAsyncCleanup(self._close_server)
 
-    async def asyncTearDown(self) -> None:
+    async def _close_server(self) -> None:
         self.server.close()
-        await self.server.wait_closed()
+        await asyncio.wait_for(self.server.wait_closed(), 10)
 
     async def _handler(self, ws: ServerConnection) -> None:
         """Register *ws* with the printer as a local peer until it closes."""
@@ -131,24 +143,25 @@ class TestLocalSendTimeout(unittest.IsolatedAsyncioTestCase):
         fast, fast_endpoint = await self._connect()
         self.printer._send_timeout = 30  # the budget, not the timeout, drops it
         self.printer._max_send_backlog = 20 * len(_PAYLOAD)
+        # The slow peer reads nothing; the fast one is waited for after
+        # each batch, so its queue never nears the budget however the
+        # loop is scheduled.
+        slow.transport.pause_reading()
         got: list[int] = []
-        readers = [
-            asyncio.create_task(_take(slow, 0.02, [])),
-            asyncio.create_task(_take(fast, 0, got)),
-        ]
-        for reader in readers:
-            self.addCleanup(reader.cancel)
-        for _ in range(_MESSAGE_COUNT):
-            self.printer._send_to_local_clients(_PAYLOAD)
-            await asyncio.sleep(0.001)
+        fast_reader = asyncio.create_task(_take(fast, got))
+        self.addAsyncCleanup(_cancel_and_await, fast_reader)
+        for sent in range(_BATCH, _MESSAGE_COUNT + 1, _BATCH):
+            for _ in range(_BATCH):
+                self.printer._send_to_local_clients(_PAYLOAD)
+            deadline = time.monotonic() + 10
+            while len(got) < sent and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            self.assertEqual(len(got), sent, "the reading peer stopped receiving")
         self.assertNotIn(slow_endpoint, self.printer._local_clients)
         self.assertNotIn(slow_endpoint, self.printer._pending_sends)
         await asyncio.wait_for(slow_endpoint.wait_closed(), 5)
         # The peer that keeps up got every payload, twenty budgets' worth:
         # a payload counts against the budget only until it is sent.
-        deadline = time.monotonic() + 10
-        while len(got) < _MESSAGE_COUNT and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
         self.assertEqual(got, [len(_PAYLOAD)] * _MESSAGE_COUNT)
         self.assertIn(fast_endpoint, self.printer._local_clients)
 

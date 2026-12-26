@@ -25,45 +25,27 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import shutil
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
 
 from kiss.agents.sorcar import machines as mach
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
-from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.server.test_remote_machine_settings import RemoteMachineCase
 
 
-class TestRemoteWorkDirs(IsolatedAsyncioTestCase):
+class TestRemoteWorkDirs(RemoteMachineCase):
     """One local daemon, one remote daemon seeded with work dirs, one client."""
 
-    async def asyncSetUp(self) -> None:
-        # realpath: ``listDir`` replies with the resolved directory, and
-        # macOS's ``/var/folders`` is a symlink to ``/private/var/...``.
-        self.tmpdir = os.path.realpath(tempfile.mkdtemp())
-        # Cleanups, each registered as its resource starts, not asyncTearDown:
-        # unittest skips the tear-down when the set-up fails.
-        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
-        mach.save_machines([])
-        self.addCleanup(mach.save_machines, [])
-        root = Path(self.tmpdir)
-        self.box_work = root / "box-work"
+    def seed(self, root: Path) -> dict[str, Any]:
+        """Give the box two folders in its work dir and a recent list of three."""
         self.box_other = root / "box-other"
-        (self.box_work / "sub-a").mkdir(parents=True)
+        (self.box_work / "sub-a").mkdir()
         (self.box_work / "sub-b").mkdir()
         self.box_other.mkdir()
-        self.home_work = root / "home-work"
-        self.home_work.mkdir()
         now = time.time()
-        self.remote = await asyncio.to_thread(
-            start_remote_daemon, root / "remote-home", password="pw-remote",
-            config={
+        return {
+            "config": {
                 "work_dir": str(self.box_work),
                 "max_budget": 123.5,
                 "recent_work_dirs": [
@@ -72,48 +54,7 @@ class TestRemoteWorkDirs(IsolatedAsyncioTestCase):
                     {"path": str(root / "box-gone"), "ts": now - 120},
                 ],
             },
-        )
-        self.addCleanup(self.remote.stop)
-        certfile = root / "cert.pem"
-        keyfile = root / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(certfile),
-            keyfile=str(keyfile), url_file=root / "remote-url.json",
-            local_endpoint_file=root / "sorcar-local.json",
-        )
-        # Registered before the start: one that fails part-way is stopped too.
-        self.addAsyncCleanup(self.server.stop_async)
-        await self.server.start_async()
-        self.reader, self.writer = await open_local_connection(self.server)
-        self.addCleanup(self.writer.close)
-        await self._ask({"type": "setWorkDir", "workDir": str(self.home_work)}, "workDirChanged")
-        added = await self._ask({
-            "type": "machineAction", "action": "add", "name": "box",
-            "address": self.remote.url, "machinePassword": "pw-remote",
-        }, "machines")
-        self.assertEqual(added["error"], "")
-
-    async def _send(self, cmd: dict[str, Any]) -> None:
-        self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await self.writer.drain()
-
-    async def _next(self, timeout: float = 60.0) -> dict[str, Any]:
-        line = await asyncio.wait_for(self.reader.readline(), timeout=timeout)
-        assert line, "local connection closed"
-        msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-        return msg
-
-    async def _ask(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
-        """Send *cmd* and return the first *reply_type* message, noting the others."""
-        await self._send(cmd)
-        self.skipped: list[dict[str, Any]] = []
-        for _ in range(300):
-            msg = await self._next()
-            if msg.get("type") == reply_type:
-                return msg
-            self.skipped.append(msg)
-        raise AssertionError(f"no {reply_type} reply")
+        }
 
     def _remote_config(self) -> dict[str, Any]:
         text = (Path(self.tmpdir) / "remote-home" / "config.json").read_text(encoding="utf-8")
@@ -227,8 +168,7 @@ class TestRemoteWorkDirs(IsolatedAsyncioTestCase):
         self.assertEqual(listing["entries"], [])
 
     async def test_get_machines_notices_a_registry_change_without_refresh(self) -> None:
-        before = await self._ask({"type": "getMachines"}, "machines")
-        self.assertEqual([m["name"] for m in before["machines"] if not m["local"]], ["box"])
+        await self._machines_listing(1, ["box"])
         # Registered behind the daemon's back, as `/machine add` or the
         # CLI does: the cached report is stale and is rebuilt.  (A second
         # daemon: a machine has one entry in the registry, whatever it is
@@ -238,30 +178,22 @@ class TestRemoteWorkDirs(IsolatedAsyncioTestCase):
         )
         self.addCleanup(other.stop)
         await asyncio.to_thread(mach.add_and_introduce, "box2", other.url, "pw-remote2")
-        after = await self._machines_listing(["box", "box2"])
-        self.assertEqual(after["action"], "")
+        await self._machines_listing(2, ["box", "box2"])
         await asyncio.to_thread(mach.remove_and_tell, "box2")
-        await self._machines_listing(["box"])
+        await self._machines_listing(3, ["box"])
 
-    async def _machines_listing(self, expected: list[str]) -> dict[str, Any]:
-        """Ask ``getMachines`` and return the reply naming *expected* remote machines.
+    async def _machines_listing(self, generation: int, expected: list[str]) -> None:
+        """Ask ``getMachines`` stamped *generation*; its reply must name *expected* machines.
 
-        The daemon's registry watcher also pushes an unsolicited
-        ``machines`` frame (pinged from the registry as it was when the
-        watcher woke) after every registration; such a frame about the
-        previous state may land before the direct reply, so the frames
-        are read until one lists *expected*.
+        The daemon's registry watcher also pushes unsolicited ``machines``
+        frames, and an earlier request's reply may land late: only the
+        frame echoing *generation* is the answer.
         """
-        await self._send({"type": "getMachines"})
-        seen: list[list[str]] = []
-        for _ in range(300):
-            msg = await self._next()
-            if msg.get("type") != "machines":
-                continue
-            names = [m["name"] for m in msg["machines"] if not m["local"]]
-            if names == expected:
-                return msg
-            seen.append(names)
-            if len(seen) > 2:
-                break
-        raise AssertionError(f"no machines reply listing {expected}; got {seen}")
+        await self._send({"type": "getMachines", "generation": generation})
+        async with asyncio.timeout(60):
+            while True:
+                msg = await self._next("machines")
+                if msg.get("generation") == generation:
+                    break
+        self.assertEqual(msg["action"], "")
+        self.assertEqual([m["name"] for m in msg["machines"] if not m["local"]], expected)

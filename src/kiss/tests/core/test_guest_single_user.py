@@ -83,9 +83,23 @@ os.close(fd)
 fd = guest.open_file(folder / "file", os.O_RDONLY, work)
 out["file"] = os.read(fd, 100).decode()
 os.close(fd)
+# A file that a door reads by itself, behind a link that leads out of its folder.
+shown = root / "link"
+try:
+    os.symlink(folder / "file", shown)
+except OSError as error:
+    if getattr(error, "winerror", None) != 1314:  # Windows: no right to make links
+        raise
+    shown = folder / "file"
+fd = guest.open_shown(shown, os.O_RDONLY)
+out["shown"] = os.read(fd, 100).decode()
+os.close(fd)
+out["listed"] = guest.open_listed(folder)
 # A file put in place in one step: one that is there is replaced and keeps its permission bits.
 guest.write_bytes(folder / "file", b"the owner's bytes", work)
 out["bytes"] = [(folder / "file").read_bytes().decode(), sorted(os.listdir(folder))]
+guest.write_text(folder / "text", "the owner's text", work)
+out["text"] = (folder / "text").read_text()
 # The same file and folder as ``os`` makes them: the permission bits are the ones asked for.
 os.close(os.open(root / "plain", os.O_WRONLY | os.O_CREAT, 0o600))
 os.makedirs(root / "plain-folder", 0o700)
@@ -98,18 +112,34 @@ except FileExistsError:
     out["new_folder"] = mode(root / "new-folder") == mode(root / "plain-folder")
 with guest.one_look():
     out["one_look"] = guest.browsable(str(root / "anybody's"))
+with guest.store_open(None), guest.store_open(root / "a-store"):
+    out["store_open"] = os.path.exists(root / "a-store")
+with guest.store_held(), guest.store_held(can_end=True) as ended:
+    out["store_held"] = ended() is None
+os.environ.pop("ADDED_BY_THE_CALLER", None)
 with guest.helper():
     env = guest.helper_env()
 out["helper_env"] = env == dict(os.environ)
 env["ADDED_BY_THE_CALLER"] = "1"
 out["helper_env_is_a_copy"] = "ADDED_BY_THE_CALLER" not in os.environ
+# No process has this number: it is beyond every OS's process id type.
+no_such_pid = 2**40
+out["browser"] = [
+    guest.browser_command(argv, {"A": "b"}, [work]), guest.browser_env(work),
+    guest.browser_pid(os.getpid(), 7), guest.profile_in_use(work, os.getpid(), None),
+    guest.profile_in_use(work, no_such_pid, work),
+]
 start = threading.Thread.start
 ports = iter([80, 443])
 guest.set_blocked_ports(ports)
 out["ports_left_unread"] = list(ports)
 guest.install()
 guest.install(lambda user: ["/shared"])
-out["install"] = [threading.Thread.start is start, subprocess.run(argv).returncode]
+started = subprocess.run(
+    argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    timeout=60,
+)
+out["install"] = [threading.Thread.start is start, started.returncode]
 with guard_proxy.guarded(), guard_proxy.guarded_for_guest():
     out["guarded"] = connect()
 guard_proxy.guard_process()
@@ -147,7 +177,13 @@ calls = [
     partial(guest.browsable, str(owners), work), partial(guest.own, work), guest.one_look,
     partial(guest.others_below, work), partial(guest.another_users, str(owners)),
     partial(guest.open_file, owners, os.O_RDONLY, work),
-    partial(guest.make_dirs, root / "made", work), partial(guest.work_dir, work),
+    partial(guest.open_shown, owners, os.O_RDONLY), partial(guest.open_listed, root),
+    partial(guest.make_dirs, root / "made", work), partial(guest.make_dir, root / "made", work),
+    partial(guest.write_bytes, owners, b"a guest's", work),
+    partial(guest.write_text, owners, "a guest's", work), partial(guest.work_dir, work),
+    partial(guest.store_open, root / "store"), guest.store_held,
+    partial(guest.browser_command, argv, {}, [work]), partial(guest.browser_env, work),
+    partial(guest.browser_pid, 1, 1), partial(guest.profile_in_use, work, 1, work),
     partial(guard_proxy.refused, "127.0.0.1", 80), guard_proxy.start, guard_proxy.guarded,
     guard_proxy.guarded_for_guest, guard_proxy.guard_process, sandbox.available,
 ]
@@ -161,7 +197,8 @@ with user_context.use(user_context.UserContext("ann@example.com", root / "store"
         else:
             answered.append(getattr(call, "func", call).__name__)
 print(json.dumps({
-    "answered": answered, "refusals": sorted(refusals), "made": (root / "made").exists(),
+    "answered": answered, "refusals": sorted(refusals),
+    "made": (root / "made").exists() or owners.read_text() != "the owner's",
     "owner_again": guest.command(argv, work),
 }))
 """
@@ -222,10 +259,19 @@ def test_what_every_function_does_where_one_user_works(tmp_path: Path) -> None:
         "browsable": [True, True],
         "own": True,
         "one_look": True,
+        # Nobody's files are in a store that is sealed: what would hold one open runs as it
+        # is, and makes no folder.
+        "store_open": False,
+        "store_held": True,
         "others_below": [],
         "another_users": ["", ""],
         "file": "the owner's",
+        # A link is followed wherever it leads: no file is another user's.
+        "shown": "the owner's",
+        # A folder is listed by its name: there is no descriptor to list it through.
+        "listed": None,
         "bytes": ["the owner's bytes", ["file"]],
+        "text": "the owner's text",
         "modes": [True, True],
         # A folder that must be new is made once: the name is taken after that.
         "new_folder": True,
@@ -233,6 +279,10 @@ def test_what_every_function_does_where_one_user_works(tmp_path: Path) -> None:
         # A helper program gets a copy of the process's environment.
         "helper_env": True,
         "helper_env_is_a_copy": True,
+        # A browser's driver is started as it is and its Chromium with what the caller
+        # builds; a process has the number its browser tells, and a profile is in use
+        # while the process that left its number there lives.
+        "browser": [[[sys.executable, "-c", "pass"], {"A": "b"}, None], {}, 7, True, False],
         # The daemon's ports are read, as where guests work, and kept from nobody.
         "ports_left_unread": [],
         # No backstop is installed: threads and processes start as before.

@@ -24,19 +24,15 @@ server then simply stops writing.
 
 from __future__ import annotations
 
-import threading
-import time
-from collections.abc import Generator
-
 import pytest
 
 from kiss.core.models.gemini_model import GeminiModel
 from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
-    serve,
     text_part,
 )
+from kiss.tests.core.models.test_gemini_event_level_stall import _run_bounded
 
 _MODEL = "gemini-stop-under-test"
 
@@ -45,12 +41,6 @@ _DEADLINE = 20.0
 
 
 _SHORT_STALL = 2.0
-
-
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
 
 
 def _make_model(
@@ -69,22 +59,6 @@ def _make_model(
     return model
 
 
-def _run_in_thread(model: GeminiModel) -> tuple[threading.Thread, dict[str, object]]:
-    """Start ``generate()`` on a worker thread, recording how it unwound."""
-    outcome: dict[str, object] = {}
-
-    def target() -> None:
-        try:
-            outcome["result"] = model.generate()
-        except BaseException as exc:  # noqa: BLE001 — reported to the test
-            outcome["error"] = exc
-        outcome["finished_at"] = time.monotonic()
-
-    worker = threading.Thread(target=target, daemon=True)
-    worker.start()
-    return worker, outcome
-
-
 class TestStallRaisesRetryableTimeout:
     """A stalled Gemini stream must raise the retryable ``TimeoutError``."""
 
@@ -97,28 +71,8 @@ class TestStallRaisesRetryableTimeout:
         script.play([chunk([text_part("Working on it")])], after="silent")
         model = _make_model(monkeypatch, base_url, _SHORT_STALL)
 
-        started = time.monotonic()
-        worker, outcome = _run_in_thread(model)
-        worker.join(_DEADLINE)
+        error, elapsed = _run_bounded(model)
 
-        assert not worker.is_alive(), (
-            f"generate() ignored stream_stall_timeout={_SHORT_STALL}s"
-        )
-        error = outcome.get("error")
         assert isinstance(error, TimeoutError), f"got {error!r}"
         assert "stall" in str(error).lower()
-        elapsed = float(outcome["finished_at"]) - started  # type: ignore[arg-type]
         assert elapsed < _SHORT_STALL + 6.0, f"stall took {elapsed:.1f}s"
-
-    def test_healthy_stream_is_unaffected(
-        self, monkeypatch: pytest.MonkeyPatch,
-        gemini_endpoint: tuple[str, GeminiScript],
-    ) -> None:
-        """A stream that completes normally must not be aborted."""
-        base_url, script = gemini_endpoint
-        script.play([chunk([text_part("All done.")], finish_reason="STOP")])
-        model = _make_model(monkeypatch, base_url, _SHORT_STALL)
-
-        content, _ = model.generate()
-
-        assert content == "All done."

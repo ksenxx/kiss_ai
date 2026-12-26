@@ -172,10 +172,12 @@ def atomic_write_text(
 
     1. An explicit *mode* always wins, for new AND existing targets
        (secret-bearing callers force ``0o600`` regardless of history).
-    2. An existing target keeps its current bits — a deliberately
-       ``chmod``-ed file is never clobbered on update (``os.replace``
-       publishes the STAGED inode's mode, so this must be copied over
-       explicitly).
+    2. An existing target that is a regular file keeps its current bits
+       — a deliberately ``chmod``-ed file is never clobbered on update
+       (``os.replace`` publishes the STAGED inode's mode, so this must be
+       copied over explicitly).  A link that is replaced, or anything
+       else that is no regular file, hands on none: the file is created
+       as in 3.
     3. A NEW target is created with *create_mode* filtered by the
        process umask.  The default is ``0o600``: several callers store
        secrets (``config.json`` holds ``remote_password`` and
@@ -231,6 +233,13 @@ def atomic_write_bytes(
     same file could leave the two outputs interleaved there.  A missing
     directory stays the error it was for that write.
 
+    The permission bits an existing *target* keeps are those of a regular
+    file of that very name, looked at without following a link.  A link
+    that is replaced hands on none, neither its own nor those of what it
+    leads to (a file elsewhere: another user's, where others can write
+    the directory); nor does anything else that is no regular file.  The
+    file in its place is created as a new one is.
+
     Args:
         target: Destination path.
         data: The full content to write.
@@ -251,7 +260,9 @@ def atomic_write_bytes(
     preserved: int | None = mode
     if preserved is None:
         with contextlib.suppress(OSError):  # new file: created with create_mode below
-            preserved = stat.S_IMODE(target.stat().st_mode)
+            found = target.lstat().st_mode  # of the entry itself, never through a link
+            if stat.S_ISREG(found):
+                preserved = stat.S_IMODE(found)
     # A new file is staged with create_mode so the kernel applies the
     # process umask at creation, exactly like Path.write_text — without
     # the process-global (and thread-racy) os.umask() probe.  An existing
@@ -259,11 +270,11 @@ def atomic_write_bytes(
     # content is complete, just before publication.
     tmp = _staging_path(target)
     try:
-        _write_staged(tmp, data, create_mode if preserved is None else 0o600)
-        # Applied to the staged file only: os.replace moves the inode,
-        # mode included, so a second chmod on the target would be a no-op.
-        if preserved is not None:
-            _try_chmod(tmp, preserved)
+        # Applied to the staged file only, and through its descriptor:
+        # os.replace moves the inode, mode included, so a second chmod on
+        # the target would be a no-op, and one on the staged name would
+        # reach whatever stands there by then.
+        _write_staged(tmp, data, create_mode if preserved is None else 0o600, preserved)
         replace_waiting_for_readers(tmp, target, guard)
     except BaseException:
         # The handler's first call, a C function on a ``str``: see
@@ -512,7 +523,9 @@ def _staged_beside(path: Path) -> bool:
     )
 
 
-def read_text_waiting_for_writer(path: Path, errors: str = "strict") -> str:
+def read_text_waiting_for_writer(
+    path: Path, errors: str = "strict", regular_only: bool = False,
+) -> str:
     """``Path.read_text`` (UTF-8, universal newlines) that waits out an in-flight replace.
 
     See :func:`read_bytes_waiting_for_writer` for the Windows race this
@@ -522,11 +535,12 @@ def read_text_waiting_for_writer(path: Path, errors: str = "strict") -> str:
     Args:
         path: The file to read.
         errors: The decoding error handler.
+        regular_only: As for :func:`read_bytes_waiting_for_writer`.
 
     Returns:
         The file's text.
     """
-    text = read_bytes_waiting_for_writer(path).decode("utf-8", errors=errors)
+    text = read_bytes_waiting_for_writer(path, regular_only).decode("utf-8", errors=errors)
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
@@ -569,6 +583,10 @@ def _make_writable_and_retry(
     is removed as a tree of its own.  Each path gets one retry
     (*attempted*); a file that is already gone is fine (another remover
     got there first); any other failure raises the original *exc*.
+
+    For Windows only (:func:`rmtree_force`): it reaches the entry by its
+    path, and on POSIX a program that writes the tree puts a link on
+    that path.
     """
     if isinstance(exc, FileNotFoundError):
         return
@@ -590,6 +608,137 @@ def _make_writable_and_retry(
         raise exc from None
 
 
+def _open_up(name: str, dir_fd: int | None) -> None:
+    """Give ``u+rwx`` to the directory *name* itself: a link in its place is not followed.
+
+    *name* is looked up in the open directory *dir_fd* (``None``: it is
+    a path).  A directory without the read bit cannot be opened for
+    ``os.fchmod``.  Where ``os.chmod`` can leave a link alone (macOS),
+    it is told to.  Linux has no such ``chmod``: there the entry is
+    opened for no use of its content (``O_PATH``, which no bit of it
+    refuses), as a directory and not through a link, and ``chmod`` is
+    given that descriptor by its name under ``/proc``.
+    """
+    if os.chmod in os.supports_follow_symlinks:
+        os.chmod(name, stat.S_IRWXU, dir_fd=dir_fd, follow_symlinks=False)
+        return
+    pinned = os.open(
+        name,
+        os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW,  # pyright: ignore[reportAttributeAccessIssue]
+        dir_fd=dir_fd,
+    )
+    try:
+        os.chmod(f"/proc/self/fd/{pinned}", stat.S_IRWXU)
+    except FileNotFoundError as error:  # the directory is there: it is /proc that is not
+        raise PermissionError(errno.EACCES, "No /proc to reach the directory by", name) from error
+    finally:
+        os.close(pinned)
+
+
+def _open_folder(name: str, dir_fd: int | None) -> int:
+    """Open the directory *name* for listing; a symbolic link in its place is refused.
+
+    *name* is looked up in the open directory *dir_fd* (``None``: it is
+    a path, the root of a tree).  A directory that is refused for want
+    of its read bit gets ``u+rwx`` (:func:`_open_up`) and is opened once
+    more.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(name, flags, dir_fd=dir_fd)
+    except PermissionError:
+        _open_up(name, dir_fd)
+        return os.open(name, flags, dir_fd=dir_fd)
+
+
+def _named(step: Callable[..., Any], name: str, folder: int, path: str) -> Any:
+    """Return ``step(name, dir_fd=folder)``: *step* taken on an entry of an open directory.
+
+    ``None`` is returned for an entry that is gone (another remover got
+    there first); any other failure is raised with the entry's path,
+    *name* in *path*, the path of *folder*.
+    """
+    try:
+        return step(name, dir_fd=folder)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        error.filename = os.path.join(path, name)
+        raise
+
+
+def _forced(step: Callable[..., Any], name: str, folder: int, path: str) -> Any:
+    """Return :func:`_named` of the same, taken once more where it was refused.
+
+    POSIX refuses to delete an entry of a directory without the write
+    bit and to look one up in a directory without the search bit: the
+    bits are on the directory.  The directory open at *folder*, one of
+    the tree, gets ``u+rwx`` through that descriptor, for which no name
+    is looked up, and the step is taken a second time.  Where the bits
+    cannot be given, the refusal is what is raised.
+    """
+    try:
+        return _named(step, name, folder, path)
+    except PermissionError as refused:
+        try:
+            os.fchmod(folder, stat.S_IRWXU)
+        except OSError:
+            raise refused from None
+        return _named(step, name, folder, path)
+
+
+def _delete_files(folder: int, path: str, todo: list[tuple[int | None, int, str, str]]) -> None:
+    """Delete what lies in the open directory *folder* and is no directory.
+
+    Its directories are added to *todo*, to be emptied
+    (:func:`_empty_folder`).  *path* is the directory's, for an error.
+    """
+    with os.scandir(folder) as entries:
+        listed = list(entries)
+    for entry in listed:
+        try:
+            is_folder = entry.is_dir(follow_symlinks=False)
+        except OSError:  # no type in the listing, and the entry cannot be asked: as a file
+            is_folder = False
+        if is_folder:
+            todo.append((None, folder, path, entry.name))
+        else:
+            _forced(os.unlink, entry.name, folder, path)
+
+
+def _empty_folder(top: int, path: str) -> None:
+    """Delete everything in the directory open at *top*, read-only parts included.
+
+    Every entry is reached through the open directory it lies in, from
+    *top* down, and never by a path: a directory is opened by its name
+    in the open one above it, not through a link, and what is in it is
+    deleted by its name in the open directory.  So nothing outside the
+    tree is touched when a program that writes the tree swaps a part of
+    it for a link meanwhile.  One directory per level is open at a
+    time.  *path* is the path of *top*, for an error.
+    """
+    # What is left to do, the next step last.  ``(None, folder, path, name)``: empty the
+    # directory *name* of the open directory *folder*, whose path is *path*.  With a
+    # descriptor first: that directory, open there, is empty by now, close and remove it.
+    todo: list[tuple[int | None, int, str, str]] = []
+    try:
+        _delete_files(top, path, todo)
+        while todo:
+            inner, folder, path, name = todo.pop()
+            if inner is not None:
+                os.close(inner)
+                _forced(os.rmdir, name, folder, path)
+                continue
+            inner = _forced(_open_folder, name, folder, path)
+            if inner is not None:
+                todo.append((inner, folder, path, name))
+                _delete_files(inner, os.path.join(path, name), todo)
+    finally:
+        for inner, _, _, _ in todo:
+            if inner is not None:
+                os.close(inner)
+
+
 def rmtree_force(path: str | Path) -> None:
     """Remove the directory tree *path*, including read-only parts; absent is fine.
 
@@ -599,11 +748,64 @@ def rmtree_force(path: str | Path) -> None:
     it stops at a directory without the write bit.  Failures other than
     missing write bits propagate.
 
+    On POSIX the tree may be one that a program of another user writes
+    (a guest's scratch folder), and a bit given or an entry deleted by
+    its path lands where that program puts a link.  So *path* is
+    followed once, to the directory the tree lies in, which is held
+    open.  The tree is opened by its name in it as the directory it is,
+    not through a link (the slashes after the name are dropped:
+    ``link/`` names the directory behind a link), and everything below
+    is reached from that descriptor (:func:`_empty_folder`).  A *path*
+    that ends in ``.`` or ``..`` is refused before anything is opened,
+    as ``rm`` refuses it: that is no name in the directory held but one
+    looked up inside what stands before it, and ``link/.`` emptied the
+    directory behind the link.  The emptied directory is removed by its
+    name in the directory held, and only while the name still names it:
+    another directory that stands there by then is not this call's to
+    remove, and a name that nothing has any more (another remover took
+    the directory) is asked nothing: a removal asked for then took the
+    empty directory that came to stand there meanwhile.  Windows has no
+    descriptor of a directory and runs no program of a guest: there the
+    tree is removed by its paths, after the same refusal of a *path*
+    that ends in ``.`` or ``..``.
+
     Args:
         path: The directory to remove.
+
+    Raises:
+        OSError: What could not be removed, read-only parts aside; a
+            *path* that is no directory, or that named something else
+            once its tree was emptied; a *path* that ends in ``.`` or
+            ``..`` (``EINVAL``, nothing is removed).
     """
     root = str(path)
-    shutil.rmtree(root, onexc=functools.partial(_make_writable_and_retry, root, set()))
+    if os.path.basename(root.rstrip(os.sep + (os.altsep or ""))) in (".", ".."):
+        raise OSError(errno.EINVAL, "The path of a tree to remove ends in . or ..", root)
+    if os.name == "nt":
+        shutil.rmtree(root, onexc=functools.partial(_make_writable_and_retry, root, set()))
+        return
+    root = root.rstrip("/") or root
+    holder, name = os.path.split(root)
+    try:
+        # Opened to look names up in: that asks no bit of it where a system can (Linux).
+        held = os.open(holder or ".", getattr(os, "O_PATH", 0) | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return
+    top = None
+    try:
+        top = _named(_open_folder, name, held, holder)
+        if top is not None:
+            _empty_folder(top, root)
+            now = _named(os.lstat, name, held, holder)
+            if now is None:
+                return
+            if not os.path.samestat(now, os.fstat(top)):
+                raise FileExistsError(errno.EEXIST, "Not the directory that was emptied", root)
+            _named(os.rmdir, name, held, holder)
+    finally:
+        os.close(held)
+        if top is not None:
+            os.close(top)
 
 
 def _staging_prefix(target: Path) -> str:
@@ -659,8 +861,8 @@ def _staging_path(target: Path) -> str:
     staging file behind.
 
     The call into C has a check point of its own in a process with a
-    Python audit hook (``sys.addaudithook``; importing ``filelock``
-    registers one): ``os.unlink`` raises the audit event ``os.remove``
+    Python audit hook (``sys.addaudithook``; ``filelock`` registers one
+    when its first lock is created): ``os.unlink`` raises the audit event ``os.remove``
     before it removes anything, and the hook's entry raises a pending
     Stop, which comes out of the call with the file still in place.  An
     exception that comes out of the removal is therefore followed by a
@@ -697,7 +899,7 @@ def _past_max_path(path: str) -> str:
     return "\\\\?\\" + full
 
 
-def _write_staged(staged: str, data: bytes, create_mode: int) -> None:
+def _write_staged(staged: str, data: bytes, create_mode: int, mode: int | None = None) -> None:
     """Create the staging file *staged* holding *data*.
 
     The one staging primitive of this module: every atomic write and
@@ -714,17 +916,31 @@ def _write_staged(staged: str, data: bytes, create_mode: int) -> None:
     buffered rather than a bare ``os.write``, whose POSIX-legal short
     return count would be published as a permanently truncated file.
 
+    The bits of *mode* are given to the file through its descriptor,
+    before it is closed.  Given to the name afterwards, they went to
+    whatever stood there by then: in a directory that a program of
+    another user can write, a link to a file elsewhere, put in the
+    staged file's place.
+
     Args:
         staged: A name from :func:`_staging_path`.
         data: The complete content.
         create_mode: Mode bits passed to ``os.open`` (umask applies).
+        mode: The bits the file has once *data* is in it (best effort,
+            :func:`_try_chmod`); ``None`` leaves those it was created with.
     """
     with open(staged, "xb", opener=functools.partial(os.open, mode=create_mode)) as file:
         file.write(data)
+        if mode is not None:
+            file.flush()  # a write after the change would take a set-user-ID bit off again
+            _try_chmod(file.fileno(), mode)
 
 
-def _try_chmod(path: str | Path, mode: int) -> None:
-    """Apply *mode* to *path*, ignoring filesystems that refuse it."""
+def _try_chmod(path: str | Path | int, mode: int) -> None:
+    """Apply *mode* to *path* (a name, or the descriptor of an open file).
+
+    A filesystem that refuses it is ignored.
+    """
     try:
         os.chmod(path, mode)
     except OSError:

@@ -21,18 +21,26 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import tempfile
+import unittest
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import ClientConnection, connect
 
+from kiss.core import user_config
 from kiss.core.user_config import save_config
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    environ,
+    find_free_port,
+    no_verify_ssl,
+    recv_until,
+    restore_config_attr,
+    scope_config_to,
+)
 
 _PASSWORD = "Correct-Horse-Battery-1"
 _BUNDLED = "Bundled trick: read the error message."
@@ -70,30 +78,26 @@ class TestServedTricksFollowFileEdits(IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.port = find_free_port()
-        self._saved_env = {
-            k: os.environ.get(k) for k in ("KISS_HOME", "KISS_INJECTIONS_PATH")
-        }
-        kiss_dir = Path(tempfile.mkdtemp(prefix="kiss_html_fresh_")) / ".kiss"
-        kiss_dir.mkdir(parents=True)
+        root = Path(self.enterContext(
+            tempfile.TemporaryDirectory(prefix="kiss_html_fresh_", ignore_cleanup_errors=True),
+        ))
+        kiss_dir = root / ".kiss"
+        kiss_dir.mkdir()
+        (root / "work").mkdir()
         self.my_injection = kiss_dir / "MY_INJECTION.md"
         self.my_injection.write_text(_tricks_file(_TRICK_A), encoding="utf-8")
         self.bundled = kiss_dir / "bundled_INJECTIONS.md"
         self.bundled.write_text(_tricks_file(_BUNDLED), encoding="utf-8")
-        os.environ["KISS_HOME"] = str(kiss_dir)
-        os.environ["KISS_INJECTIONS_PATH"] = str(self.bundled)
-        save_config({"remote_password": _PASSWORD})  # in the home set just above
+        self.enterContext(
+            environ(KISS_HOME=str(kiss_dir), KISS_INJECTIONS_PATH=str(self.bundled)),
+        )
+        scope_config_to(self, kiss_dir)  # an explicit override outranks $KISS_HOME
+        save_config({"remote_password": _PASSWORD})
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, work_dir=tempfile.mkdtemp(),
+            host="127.0.0.1", port=self.port, work_dir=str(root / "work"),
         )
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        for k, v in self._saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        self.addAsyncCleanup(self.server.stop_async)
 
     async def _page(self) -> str:
         """Return the page a tunnel visitor who has not logged in is served."""
@@ -101,22 +105,23 @@ class TestServedTricksFollowFileEdits(IsolatedAsyncioTestCase):
             "127.0.0.1", self.port, ssl=no_verify_ssl(),
             server_hostname="localhost",
         )
-        writer.write(
-            b"GET / HTTP/1.1\r\nHost: localhost\r\n"
-            b"Cf-Connecting-Ip: 203.0.113.9\r\nConnection: close\r\n\r\n"
-        )
-        await writer.drain()
-        raw = await asyncio.wait_for(reader.read(), timeout=15)
-        writer.close()
+        try:
+            writer.write(
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n"
+                b"Cf-Connecting-Ip: 203.0.113.9\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(), timeout=15)
+        finally:
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), 10)
         return raw.split(b"\r\n\r\n", 1)[1].decode("utf-8")
 
     async def _ready_tricks(self, ws: ClientConnection) -> tuple[list[str], int]:
         """Send the ``ready`` of a page load; return the promptlets and the user's count."""
         await ws.send(json.dumps({"type": "ready", "tabId": "t1", "password": _PASSWORD}))
-        while True:
-            event = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
-            if event["type"] == "tricksData":
-                return event["tricks"], event["userCount"]
+        event = await recv_until(ws.recv, "tricksData", timeout=15)
+        return event["tricks"], event["userCount"]
 
     def _daemon_trick_completions(self, query: str) -> list[str]:
         backend = self.server._agent_server
@@ -151,7 +156,8 @@ class TestServedTricksFollowFileEdits(IsolatedAsyncioTestCase):
             additional_headers={"Cf-Connecting-Ip": "203.0.113.9"},
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": _PASSWORD}))
-            self.assertEqual(json.loads(await ws.recv())["type"], "auth_ok")
+            reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+            self.assertEqual(reply["type"], "auth_ok")
             self.assertEqual(await self._ready_tricks(ws), ([_TRICK_A, _BUNDLED], 1))
 
             # The user edits the file while the daemon keeps running.
@@ -162,3 +168,26 @@ class TestServedTricksFollowFileEdits(IsolatedAsyncioTestCase):
             self.assertEqual(
                 await self._ready_tricks(ws), ([_TRICK_B, _TRICK_A, _BUNDLED], 2),
             )
+
+
+def test_an_earlier_config_override_and_its_file_survive(tmp_path: Path) -> None:
+    """The case's password lands in its own home, not in an override set before it."""
+    config_globals = vars(user_config)
+    before = {name: config_globals.get(name) for name in ("CONFIG_DIR", "CONFIG_PATH")}
+    sentinel = tmp_path / "config.json"
+    sentinel.write_text('{"sentinel": true}', encoding="utf-8")
+    user_config.CONFIG_DIR = tmp_path
+    user_config.CONFIG_PATH = sentinel
+    try:
+        result = unittest.TestResult()
+        TestServedTricksFollowFileEdits(
+            "test_page_served_before_login_holds_no_personal_promptlet",
+        ).run(result)
+        assert result.wasSuccessful(), result.errors + result.failures
+        assert sentinel.read_text(encoding="utf-8") == '{"sentinel": true}'
+        assert (config_globals["CONFIG_DIR"], config_globals["CONFIG_PATH"]) == (
+            tmp_path, sentinel,
+        )
+    finally:
+        for name, value in before.items():
+            restore_config_attr(name, value)

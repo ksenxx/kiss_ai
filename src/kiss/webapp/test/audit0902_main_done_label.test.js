@@ -469,6 +469,40 @@ async function testNeighbourTaskShowsItsOwnTime() {
   console.log('  ok - a neighbouring task shows its own time');
 }
 
+// A run of an hour or more tells its hours, and one of a day or more
+// its days in place of its seconds: a task of almost five days read
+// "6972m 0s".  The clock of a task that still runs tells its time in
+// the same units.
+async function testLongRunsTellHoursAndDays() {
+  const {win} = makePage();
+  const tabId = win._testApi.getActiveTabId();
+  const MINUTE = 60_000;
+  const runs = [
+    [59 * MINUTE + 59_000, '59m 59s'],
+    [60 * MINUTE, '1h 0m 0s'],
+    [(23 * 60 + 59) * MINUTE + 59_000, '23h 59m 59s'],
+    [24 * 60 * MINUTE, '1d 0h 0m'],
+    [((4 * 24 + 20) * 60 + 12) * MINUTE + 59_000, '4d 20h 12m'],
+  ];
+  send(win, {type: 'status', running: false, tabId});
+  for (const [ms, label] of runs) {
+    send(win, replay(tabId, 7, {startTs: NOW - ms, endTs: NOW}));
+    assert.strictEqual(await timeRow(win), label, 'a task that is over');
+  }
+  for (const [ms, label] of runs) {
+    const startTs = NOW - ms;
+    send(win, {type: 'status', running: true, attached: true, tabId, startTs});
+    send(win, replay(tabId, 8, {startTs}));
+    assert.strictEqual(
+      await timeRow(win),
+      'Running ' + label,
+      'a task that still runs',
+    );
+  }
+  win.close();
+  console.log('  ok - long runs tell hours and days');
+}
+
 async function main() {
   testSpanOnTheEventWins();
   testFallbackUsesTheFinishedTabsClock();
@@ -483,6 +517,7 @@ async function main() {
   await testStatusOnlyEndReadsTheTabsClock();
   await testFileViewShowsTheTimeOfTheChatBehindIt();
   await testNeighbourTaskShowsItsOwnTime();
+  await testLongRunsTellHoursAndDays();
   console.log('all audit0902 done-label tests passed');
 }
 

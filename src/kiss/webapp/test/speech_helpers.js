@@ -52,6 +52,10 @@ function assertNoSpeech(spoken, scenario) {
  * browser's player shows: paused until `play()` and after `pause()`
  * or the end of the clip, an error after `fire('error')`.  `pause()`
  * fires nothing: a test says what the browser reports (`fire('pause')`).
+ * It stands in for the browser's player because JSDOM has no media
+ * pipeline (`HTMLMediaElement.play` is not implemented and nothing
+ * decodes or ends); real playback needs a browser runner these suites
+ * do not have.
  *
  * @param {*} [playResult] What `play()` returns: a promise, or a function
  *   of the player returning one; `undefined` resolves at once.

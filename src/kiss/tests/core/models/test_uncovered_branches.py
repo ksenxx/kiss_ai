@@ -241,14 +241,13 @@ class TestAnthropicBuildKwargs:
 
 class TestAnthropicTokenCounts:
     def test_no_usage(self) -> None:
+        from anthropic.types import Message
+
         from kiss.core.models.anthropic_model import AnthropicModel
 
         m = AnthropicModel("claude-haiku-4-5", api_key="test")
-
-        class FakeResp:
-            usage = None
-
-        assert m.extract_input_output_token_counts_from_response(FakeResp()) == (
+        response = Message.model_construct(usage=None)
+        assert m.extract_input_output_token_counts_from_response(response) == (
             0,
             0,
             0,
@@ -258,64 +257,59 @@ class TestAnthropicTokenCounts:
 
 
 class TestAnthropicHelpers:
-    def test_normalize_list_of_objects(self) -> None:
+    """``_normalize_content_blocks`` over the SDK's own content-block types."""
+
+    def test_normalize_text_and_thinking_blocks(self) -> None:
+        from anthropic.types import TextBlock, ThinkingBlock
+
         from kiss.core.models.anthropic_model import AnthropicModel
 
         m = AnthropicModel("claude-haiku-4-5", api_key="test")
-
-        class TextBlock:
-            type = "text"
-            text = "hello"
-
-        class ThinkBlock:
-            type = "thinking"
-            thinking = "hmm"
-
-        result = m._normalize_content_blocks([TextBlock(), ThinkBlock()])
-        assert len(result) == 2
-        assert result[0] == {"type": "text", "text": "hello"}
-        assert result[1] == {"type": "thinking", "thinking": "hmm"}
+        result = m._normalize_content_blocks(
+            [
+                TextBlock(type="text", text="hello"),
+                ThinkingBlock(type="thinking", thinking="hmm", signature="sig"),
+                # A replayed block whose signature was never set.
+                ThinkingBlock.model_construct(type="thinking", thinking="raw"),
+            ]
+        )
+        assert result == [
+            {"type": "text", "text": "hello"},
+            {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+            {"type": "thinking", "thinking": "raw"},
+        ]
 
     def test_normalize_model_dump_block(self) -> None:
+        from anthropic.types import ServerToolUseBlock
+
         from kiss.core.models.anthropic_model import AnthropicModel
 
         m = AnthropicModel("claude-haiku-4-5", api_key="test")
-
-        class DumpBlock:
-            type = "custom"
-
-            def model_dump(self, exclude_none: bool = False) -> dict:
-                return {"type": "custom", "data": "val"}
-
-        result = m._normalize_content_blocks([DumpBlock()])
-        assert result[0] == {"type": "custom", "data": "val"}
+        block = ServerToolUseBlock(
+            type="server_tool_use", id="s1", name="web_search", input={"q": "a"}
+        )
+        result = m._normalize_content_blocks([block])
+        assert result == [block.model_dump(exclude_none=True)]
+        assert result[0]["type"] == "server_tool_use"
 
     def test_normalize_unknown_block_fallback(self) -> None:
         from kiss.core.models.anthropic_model import AnthropicModel
 
         m = AnthropicModel("claude-haiku-4-5", api_key="test")
-
-        class WeirdBlock:
-            pass
-
-        result = m._normalize_content_blocks([WeirdBlock()])
-        assert result[0]["type"] == "text"
-        assert "WeirdBlock" in result[0]["text"]
+        result = m._normalize_content_blocks([42])
+        assert result == [{"type": "text", "text": "42"}]
 
     def test_normalize_tool_use_block(self) -> None:
+        from anthropic.types import ToolUseBlock
+
         from kiss.core.models.anthropic_model import AnthropicModel
 
         m = AnthropicModel("claude-haiku-4-5", api_key="test")
-
-        class ToolBlock:
-            type = "tool_use"
-            id = "tid"
-            name = "fn"
-            input = {"x": 1}
-
-        result = m._normalize_content_blocks([ToolBlock()])
-        assert result[0]["type"] == "tool_use"
-        assert result[0]["name"] == "fn"
+        block = ToolUseBlock(type="tool_use", id="tid", name="fn", input={"x": 1})
+        result = m._normalize_content_blocks([block])
+        assert result == [
+            {"type": "tool_use", "id": "tid", "name": "fn", "input": {"x": 1}}
+        ]
 
 
 class TestAnthropicAddFunctionResults:

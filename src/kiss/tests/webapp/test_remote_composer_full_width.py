@@ -30,11 +30,12 @@ Before the CSS fix the remote assertions fail with the composer at
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import pytest
 from playwright.sync_api import sync_playwright
+
+from kiss.tests.webapp.chat_html_blocks import CHAT_HTML, extract_div_block
 
 _MEDIA_DIR = (
     Path(__file__).resolve().parents[3]
@@ -44,36 +45,6 @@ _MEDIA_DIR = (
 )
 _MAIN_CSS = _MEDIA_DIR / "main.css"
 _CODEX_CSS = _MEDIA_DIR / "remote-codex.css"
-_HTML = _MEDIA_DIR / "chat.html"
-
-
-def _extract_div_block(src: str, div_id: str) -> str:
-    """Return the literal ``<div id="{div_id}">…</div>`` block.
-
-    Reads the actual shipped ``chat.html`` and balances ``<div>`` /
-    ``</div>`` pairs from the opening tag to its matching close tag, so
-    the test exercises the exact DOM the user sees.  The opening tag may
-    carry additional attributes after the ``id`` (e.g. ``#output`` ships
-    with ``role="tabpanel" aria-label="Chat"``).
-    """
-    m = re.search(rf'<div id="{re.escape(div_id)}"[^>]*>', src)
-    assert m, f"{div_id} div not found in chat.html"
-    start = m.start()
-    i = m.end()
-    depth = 1
-    div_open = re.compile(r"<div\b", re.IGNORECASE)
-    div_close = re.compile(r"</div>", re.IGNORECASE)
-    while depth > 0:
-        no = div_open.search(src, i)
-        nc = div_close.search(src, i)
-        assert nc, f"unbalanced <div> for {div_id}"
-        if no and no.start() < nc.start():
-            depth += 1
-            i = no.end()
-        else:
-            depth -= 1
-            i = nc.end()
-    return src[start:i]
 
 
 def _build_test_page(body_class: str) -> str:
@@ -87,16 +58,15 @@ def _build_test_page(body_class: str) -> str:
     ``"remote-chat"`` (mobile) or ``"remote-chat remote-desktop"``
     (desktop).
     """
-    src = _HTML.read_text(encoding="utf-8")
+    src = CHAT_HTML.read_text(encoding="utf-8")
     output = (
-        _extract_div_block(src, "output")
+        extract_div_block(src, "output")
         .replace("{{PRODUCT_NAME}}", "KISS Sorcar")
-        .replace("{{TAGLINE}}", "Your AI assistant.")
         .replace("{{WELCOME_LOGO_SRC}}", "")
         .replace("{{WELCOME_LOGO_DARK_SRC}}", "")
     )
     input_area = (
-        _extract_div_block(src, "input-area")
+        extract_div_block(src, "input-area")
         .replace("{{INPUT_PLACEHOLDER}}", "Ask anything")
         .replace("{{ENTERKEYHINT}}", "")
         .replace("{{MODEL_NAME}}", "claude-fable-5")
@@ -230,7 +200,13 @@ def _assert_full_width(m: dict) -> None:
     assert m["outputWidth"] <= m["bodyWidth"]
 
 
-def test_remote_composer_fills_chat_page_mobile(_browser) -> None:
+@pytest.fixture(scope="module")
+def _mobile(_browser) -> dict:
+    """The composer geometry of the phone-width remote page, measured once."""
+    return _measure(_browser, "remote-chat", viewport_width=420)
+
+
+def test_remote_composer_fills_chat_page_mobile(_mobile) -> None:
     """Remote web app, phone width: the panel holding the input textbox
     and the buttons must be as wide as the chat page.
 
@@ -238,8 +214,7 @@ def test_remote_composer_fills_chat_page_mobile(_browser) -> None:
     ``max-width: 90%`` + centered, so it measures ~90% of the available
     width and this assertion fails.
     """
-    m = _measure(_browser, "remote-chat", viewport_width=420)
-    _assert_full_width(m)
+    _assert_full_width(_mobile)
 
 
 def test_remote_composer_fills_chat_page_desktop(_browser) -> None:
@@ -249,11 +224,11 @@ def test_remote_composer_fills_chat_page_desktop(_browser) -> None:
     _assert_full_width(m)
 
 
-def test_remote_textbox_and_buttons_span_panel(_browser) -> None:
+def test_remote_textbox_and_buttons_span_panel(_mobile) -> None:
     """Inside the full-width panel, both the textbox row and the button
     row must stretch across the panel's whole content width so the
     controls actually use the reclaimed space."""
-    m = _measure(_browser, "remote-chat", viewport_width=420)
+    m = _mobile
     assert abs(m["wrapWidth"] - m["footerWidth"]) <= 1, (
         f"textbox row ({m['wrapWidth']}px) and button row "
         f"({m['footerWidth']}px) must be equally wide inside the panel"

@@ -2,120 +2,131 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Tests for the generate_api_docs script."""
+"""End-to-end tests of the generate_api_docs script.
 
-import ast
+The tests run an unmodified copy of the script in a checkout of their own: its
+``src/kiss`` holds the documented modules, the last of them with a few fixture
+definitions appended for the signature edge cases.  The ``API.md`` it writes at
+that checkout's root is what the tests read.
+"""
+
+from __future__ import annotations
+
 import os
 import re
-import textwrap
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from markdown_it import MarkdownIt
 
 from kiss.scripts import generate_api_docs
-from kiss.scripts.generate_api_docs import (
-    ClassInfo,
-    ModuleDoc,
-    _format_arg,
-    _format_func_sig,
-    discover_modules,
-    generate_markdown,
-)
+from kiss.tests.conftest import source_pinned_env
+
+FIXTURES = f'''
+
+def fixture_long_default(x="{"a" * 100}"): ...
 
 
-class TestFormatArg:
-
-    def test_long_default_truncated(self) -> None:
-        arg = ast.arg(arg="x")
-        default = ast.Constant(value="a" * 100)
-        result = _format_arg(arg, default)
-        assert "..." in result
+def fixture_varargs(*args): ...
 
 
-class TestFormatFuncSig:
-    def _parse_func(self, code: str) -> ast.FunctionDef:
-        tree = ast.parse(textwrap.dedent(code))
-        return tree.body[0]  # type: ignore[return-value]
-
-    def test_vararg(self) -> None:
-        func = self._parse_func("def f(*args): pass")
-        assert _format_func_sig(func) == "(*args)"
-
-    def test_positional_only_parameters_are_kept(self) -> None:
-        """Audit SC1: the parameters before ``/`` were left out of the signature."""
-        func = self._parse_func("def f(a, b: int = 1, /, c=2, *, d, **kw) -> None: pass")
-        assert _format_func_sig(func) == "(a, b: int = 1, /, c = 2, *, d, **kw) -> None"
-        # The ``self`` of a method is not part of its call, with or without the marker.
-        method = self._parse_func("def m(self, a=0, /, b=1): pass")
-        assert _format_func_sig(method, skip_self=True) == "(a = 0, /, b = 1)"
-        only_self = self._parse_func("def m(self, /, b): pass")
-        assert _format_func_sig(only_self, skip_self=True) == "(b)"
+def fixture_positional(a, b: int = 1, /, c=2, *, d, **kw) -> None: ...
 
 
-class TestGenerateMarkdown:
-    def test_basic_structure(self) -> None:
-        modules = [
-            ModuleDoc(
-                name="mypack",
-                doc="My package.",
-                classes=[ClassInfo(name="Foo", bases=[], doc="A foo.", init_sig="()")],
-            ),
-        ]
-        md = generate_markdown(modules)
-        assert "# KISS Framework API Reference" in md
-        assert "Table of Contents" in md
-        assert "`mypack`" in md
-        assert "class Foo" in md
+class FixtureFoo:
+    """A foo."""
+
+    def keeps(self, a=0, /, b=1): ...
+
+    def only_self(self, /, b): ...
+'''
+"""Appended to the last documented module: what each signature renders as is asserted below."""
+
+MODULES = [
+    ".".join(("kiss", *Path(rel).with_suffix("").parts)) for rel in generate_api_docs.INCLUDE_FILES
+]
 
 
-class TestEndToEnd:
-    def test_generate_produces_valid_markdown(self) -> None:
-        modules = discover_modules()
-        md = generate_markdown(modules)
-        assert len(md) > 1000
-        assert md.startswith("# KISS Framework API Reference")
-        assert "KISSAgent" in md
-        assert "RelentlessAgent" in md
-        assert "SorcarAgent" in md
-        # A ``@name.setter`` is not a second method, called with the value:
-        # the property is one entry, marked as one that can be assigned.
-        assert "<br/>`budget_used() -> float` *(property, settable)*" in md
-        assert "budget_used(value" not in md
+@dataclass
+class Generated:
+    """One run of the command in its own checkout."""
 
-    def test_table_of_contents_links_reach_the_module_headings(self) -> None:
-        """Rendered as CommonMark, the contents list is one working link per module."""
-        modules = discover_modules()
-        html = MarkdownIt("commonmark").render(generate_markdown(modules))
-        toc, body = html.split("</details>", 1)
-        links = re.findall(r'<li><a href="#([^"]+)"><code>([^<]+)</code></a></li>', toc)
-        headings = re.findall(r'<h\d><a id="([^"]+)"></a><code>([^<]+)</code>', body)
-        assert "<pre>" not in toc
-        assert [name for _, name in links] == [m.name for m in modules]
-        assert headings == links
-        assert len({target for target, _ in links}) == len(modules)
-
-    def test_main_renames_a_whole_document_over_api_md(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    ) -> None:
-        """Audit SC1: written in place, ``API.md`` was empty, then partial, while a generator
-        filled it, and two generators left a mix of their documents.  It is renamed into place
-        whole: the hard link goes on naming the document of the run before, and the file
-        keeps its mode."""
-        output = tmp_path / "API.md"
-        monkeypatch.setattr(generate_api_docs, "PROJECT_ROOT", tmp_path)
-        monkeypatch.setattr(generate_api_docs, "OUTPUT", output)
-        output.write_text("the document of the run before\n")
-        mode = output.stat().st_mode
-        os.link(output, tmp_path / "earlier")
-        assert generate_api_docs.main() == 0
-        modules = discover_modules()
-        assert capsys.readouterr().out == f"Generated API.md ({len(modules)} modules)\n"
-        assert (tmp_path / "earlier").read_text() == "the document of the run before\n"
-        assert output.read_text(encoding="utf-8") == generate_markdown(modules)
-        assert output.stat().st_mode == mode
-        assert sorted(entry.name for entry in tmp_path.iterdir()) == ["API.md", "earlier"]
+    root: Path
+    run: subprocess.CompletedProcess[str]
+    mode_before: int
+    markdown: str
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+@pytest.fixture(scope="module")
+def generated(tmp_path_factory: pytest.TempPathFactory) -> Generated:
+    """Run the copied script once in a fresh checkout whose ``API.md`` holds an older document."""
+    root = tmp_path_factory.mktemp("checkout")
+    package = root / "src" / "kiss"
+    script = package / "scripts" / "generate_api_docs.py"
+    script.parent.mkdir(parents=True)
+    shutil.copy(generate_api_docs.__file__, script)
+    for rel in generate_api_docs.INCLUDE_FILES:
+        (package / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(generate_api_docs.KISS_SRC / rel, package / rel)
+    last = package / generate_api_docs.INCLUDE_FILES[-1]
+    last.write_text(last.read_text(encoding="utf-8") + FIXTURES, encoding="utf-8")
+    output = root / "API.md"
+    output.write_text("the document of the run before\n")
+    output.chmod(0o640)
+    mode_before = output.stat().st_mode
+    os.link(output, root / "earlier")
+    run = subprocess.run(
+        [sys.executable, str(script)], cwd=root, env=source_pinned_env(),
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    return Generated(root, run, mode_before, output.read_text(encoding="utf-8"))
+
+
+def test_the_command_renames_a_whole_document_over_api_md_at_its_root(
+    generated: Generated,
+) -> None:
+    """Audit SC1: written in place, ``API.md`` was empty, then partial, while a generator
+    filled it, and two generators left a mix of their documents.  It is renamed into place
+    whole at the checkout's root, keeps its mode, and its other name keeps the old document.
+    """
+    assert (generated.run.returncode, generated.run.stderr) == (0, "")
+    assert generated.run.stdout == f"Generated API.md ({len(MODULES)} modules)\n"
+    assert (generated.root / "earlier").read_text() == "the document of the run before\n"
+    assert (generated.root / "API.md").stat().st_mode == generated.mode_before
+    assert sorted(entry.name for entry in generated.root.iterdir()) == ["API.md", "earlier", "src"]
+
+
+def test_the_document_holds_the_public_api_with_its_signatures(generated: Generated) -> None:
+    """The documented classes are there, and each signature reads as it is called."""
+    md = generated.markdown
+    assert md.startswith("# KISS Framework API Reference") and "Table of Contents" in md
+    for name in ("KISSAgent", "RelentlessAgent", "SorcarAgent"):
+        assert f"`class {name}" in md
+    # A ``@name.setter`` is not a second method, called with the value:
+    # the property is one entry, marked as one that can be assigned.
+    assert "<br/>`budget_used() -> float` *(property, settable)*" in md
+    assert "budget_used(value" not in md
+    assert "<br/>`def fixture_long_default(x = ...)`" in md  # a long default is cut
+    assert "<br/>`def fixture_varargs(*args)`" in md
+    # Audit SC1: the parameters before ``/`` were left out of the signature.
+    assert "<br/>`def fixture_positional(a, b: int = 1, /, c = 2, *, d, **kw) -> None`" in md
+    # The ``self`` of a method is not part of its call, with or without the marker.
+    assert "`class FixtureFoo` — A foo." in md
+    assert "- **keeps**<br/>`keeps(a = 0, /, b = 1)`" in md
+    assert "- **only_self**<br/>`only_self(b)`" in md
+
+
+def test_table_of_contents_links_reach_the_module_headings(generated: Generated) -> None:
+    """Rendered as CommonMark, the contents list is one working link per module."""
+    html = MarkdownIt("commonmark").render(generated.markdown)
+    toc, body = html.split("</details>", 1)
+    links = re.findall(r'<li><a href="#([^"]+)"><code>([^<]+)</code></a></li>', toc)
+    headings = re.findall(r'<h\d><a id="([^"]+)"></a><code>([^<]+)</code>', body)
+    assert "<pre>" not in toc
+    assert [name for _, name in links] == MODULES
+    assert headings == links
+    assert len({target for target, _ in links}) == len(MODULES)

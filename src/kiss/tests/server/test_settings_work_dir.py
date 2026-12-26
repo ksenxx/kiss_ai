@@ -26,33 +26,49 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 import tempfile
 import threading
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest import IsolatedAsyncioTestCase
 
 import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
 from kiss.server.commands import _CommandsMixin
-from kiss.server.server import AgentServer
-from kiss.server.web_server import Payload, RemoteAccessServer, WebPrinter
-from kiss.tests.local_ws import LocalReader, LocalWriter, open_local_connection
+from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.local_ws import (
+    LocalReader,
+    LocalWriter,
+    _generate_self_signed_cert,
+    open_local_connection,
+)
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses
+
+
+def _adopting(new_dir: str, entered: threading.Event, frame_locals: dict[str, Any]) -> bool:
+    """Note an adoption of *new_dir* and let it go on: a *matching* of :class:`Pause`."""
+    if frame_locals.get("new_dir") == new_dir:
+        entered.set()
+    return False
 
 
 class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
     """getConfig / saveConfig handle ``work_dir`` over a real local connection."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
+        # Each cleanup is registered as its resource is taken, so a
+        # failed step still undoes the earlier ones (in reverse: the
+        # daemon stops before the database and the config come back).
+        self.tmpdir = self.enterContext(
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True),
+        )
+        for name in ("CONFIG_DIR", "CONFIG_PATH"):
+            self.addCleanup(setattr, vc, name, getattr(vc, name))
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(th._close_thread_db)
         vc.CONFIG_DIR = Path(self.tmpdir) / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
 
@@ -63,7 +79,6 @@ class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
 
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
-        from kiss.tests.local_ws import _generate_self_signed_cert
         _generate_self_signed_cert(certfile, keyfile)
 
         self.server = RemoteAccessServer(
@@ -75,21 +90,7 @@ class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
         await self.server.start_async()
-        self._writers: list[LocalWriter] = []
-
-    async def asyncTearDown(self) -> None:
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addAsyncCleanup(self.server.stop_async)
 
     async def _connect(
         self,
@@ -97,8 +98,16 @@ class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
         reader, writer = await open_local_connection(
             self.server, limit=16 * 1024 * 1024,
         )
-        self._writers.append(writer)
+        self.addAsyncCleanup(self._close_writer, writer)
         return reader, writer
+
+    @staticmethod
+    async def _close_writer(writer: LocalWriter) -> None:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
 
     async def _send(
         self, writer: LocalWriter, cmd: dict[str, Any],
@@ -289,9 +298,7 @@ class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
         must name the adopted directory: an adoption that overtook the
         held reply would leave this one surface on the superseded one
         (its Explorer, its history scope, the directory it advertises
-        for the next task) while the daemon and the picker moved on.
-        The in-process version of this race is
-        :class:`TestConfigReplyOrderedAgainstWorkDirChange`."""
+        for the next task) while the daemon and the picker moved on."""
         reader_viewer, writer_viewer = await self._connect()
         reader_picker, writer_picker = await self._connect()
         await self._send(
@@ -304,7 +311,12 @@ class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
             _CommandsMixin._broadcast_to_conn.__code__,
             lambda loc: loc["event"].get("type") == "configData",
         )
-        with held:
+        adopting = threading.Event()
+        adoption = Pause(
+            _CommandsMixin._apply_new_work_dir.__code__,
+            partial(_adopting, str(self.dir_b), adopting),
+        )
+        with Pauses(held, adoption):
             await self._send(writer_viewer, {"type": "getConfig"})
             self.assertTrue(
                 await asyncio.to_thread(held.paused.wait, 10), "no configData reply",
@@ -313,11 +325,16 @@ class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
                 writer_picker,
                 {"type": "setWorkDir", "workDir": str(self.dir_b), "reply": True},
             )
-            # An adoption ordered against the held reply waits for it; an
-            # unordered one completes within this window and its
-            # ``workDirChanged`` overtakes the stale reply on the wire.
+            self.assertTrue(
+                await asyncio.to_thread(adopting.wait, 10), "the adoption never started",
+            )
+            # The adoption is in its critical section while the reply is
+            # held: an ordered one waits for the reply, an unordered one
+            # completes within this window and its ``workDirChanged``
+            # overtakes the stale reply on the wire.
             await asyncio.sleep(0.5)
             held.release()
+        self.assertFalse(held.expired, "the held reply was let go by its own timeout")
         seen: list[tuple[str, str]] = []
 
         def reply_and_change_seen(msg: dict[str, Any]) -> bool:
@@ -338,119 +355,3 @@ class TestWorkDirConfigRoundTrip(IsolatedAsyncioTestCase):
             reader_picker, self._config_data_with_work_dir(str(self.dir_b)), timeout=10.0,
         )
         self.assertEqual(self.server._agent_server.work_dir, str(self.dir_b))
-
-
-class _WireCapturingWebPrinter(WebPrinter):
-    """A real ``WebPrinter`` whose wire is a list: every payload in send order."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.wire: list[dict[str, Any]] = []
-        self._wire_lock = threading.Lock()
-
-    def _send_to_conn(
-        self, conn_id: str, data: Payload, ahead: bool = False, user: str = "",
-    ) -> None:
-        self._capture(data)
-
-    def _send_to_ws_clients(self, data: Payload, tab_id: str = "", about: str = "") -> None:
-        self._capture(data)
-
-    def _capture(self, data: Payload) -> None:
-        # No replay slot (``replay_snapshot``) here: nothing replays.
-        assert isinstance(data, str)
-        with self._wire_lock:
-            self.wire.append(json.loads(data))
-
-
-class _ParkingReplyServer(AgentServer):
-    """Real server whose first ``configData`` reply parks until released."""
-
-    def __init__(self, printer: WebPrinter) -> None:
-        super().__init__(printer=printer)
-        self.parked = threading.Event()
-        self.release = threading.Event()
-
-    def _broadcast_to_conn(self, event: dict[str, Any], conn_id: str) -> None:
-        """Park the first ``configData`` reply, built but unsent, then delegate."""
-        if event.get("type") == "configData" and not self.parked.is_set():
-            self.parked.set()
-            if not self.release.wait(timeout=60):
-                raise TimeoutError("parked too long in _broadcast_to_conn")
-        super()._broadcast_to_conn(event, conn_id)
-
-
-class TestConfigReplyOrderedAgainstWorkDirChange(TestCase):
-    """A delayed ``configData`` reply never undoes a newer ``workDirChanged``.
-
-    Two surfaces' commands run on two executor threads.  One surface's
-    ``getConfig`` reply is built (naming the directory of the moment)
-    and then sent; a ``setWorkDir`` from the other surface that adopts
-    a new directory and broadcasts ``workDirChanged`` in between would
-    reach the first surface BEFORE its stale reply, which then puts
-    that surface back on the old directory (its Explorer, its history
-    scope and the directory it advertises for the next task) while the
-    daemon and every other surface stay on the new one.  Snapshot and
-    send are ordered against adoptions instead, so whatever the wire
-    carries last names the directory the daemon is on.
-    """
-
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
-        vc.CONFIG_DIR = Path(self.tmpdir) / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
-        self.dir_a = Path(self.tmpdir) / "ws_a"
-        self.dir_b = Path(self.tmpdir) / "ws_b"
-        self.dir_a.mkdir()
-        self.dir_b.mkdir()
-        self.printer = _WireCapturingWebPrinter()
-        self.server = _ParkingReplyServer(self.printer)
-        self.server.work_dir = str(self.dir_a)
-
-    def tearDown(self) -> None:
-        self.server.release.set()
-        self.server._file_index.stop()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_delayed_config_reply_does_not_undo_a_newer_work_dir(self) -> None:
-        """A ``getConfig`` reply parked between its snapshot and its send
-        while another connection's ``setWorkDir`` adopts a new directory:
-        on the viewer's wire the last of ``workDirChanged`` / ``configData``
-        must name the adopted directory, never the superseded one."""
-        getter = threading.Thread(
-            target=self.server._cmd_get_config, args=({"connId": "viewer"},),
-        )
-        getter.start()
-        self.assertTrue(self.server.parked.wait(timeout=10), "no configData reply")
-        adopter = threading.Thread(
-            target=self.server._cmd_set_work_dir,
-            args=({"workDir": str(self.dir_b), "connId": "picker"},),
-        )
-        adopter.start()
-        # An adoption ordered against the parked reply waits for it (this
-        # join then times out); an unordered one completes here and its
-        # ``workDirChanged`` precedes the stale reply on the wire.
-        adopter.join(timeout=0.5)
-        self.server.release.set()
-        getter.join(timeout=10)
-        adopter.join(timeout=10)
-        self.assertFalse(getter.is_alive() or adopter.is_alive(), "a command hung")
-        self.assertEqual(self.server.work_dir, str(self.dir_b))
-
-        seen = [
-            (e["type"], e.get("workDir") or e["config"]["work_dir"])
-            for e in self.printer.wire
-            if e["type"] in ("workDirChanged", "configData")
-        ]
-        self.assertIn(("workDirChanged", str(self.dir_b)), seen)
-        self.assertIn("configData", [kind for kind, _ in seen])
-        self.assertEqual(
-            seen[-1][1], str(self.dir_b),
-            f"the viewer is left on the superseded directory: {seen}",
-        )

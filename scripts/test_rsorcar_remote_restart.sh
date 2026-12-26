@@ -14,7 +14,8 @@
 # real history.db.  What is checked:
 #   * a task running on the remote (a row without end time, writing events
 #     now) leaves kiss-web untouched: no stop, no restart, the published URL
-#     kept, the deploy going on to its end and succeeding;
+#     kept, the deploy going on to its end and succeeding; the same when the
+#     remote's database is split in two, the events in events.db (test 1b);
 #   * no running task: kiss-web is restarted and the old URL dropped;
 #   * FORCE_RESTART=1, a web app that is not running, or LIVE_TASK_WINDOW=0
 #     restart it even with a task running;
@@ -54,9 +55,11 @@ grep -q "7d. Wait for the local endpoint" "$WORK/remote.sh" \
 
 # --- One fake remote: $1 is the fixture dir, $2 the age in seconds of the
 # newest event of the one task in its history.db ("" for a finished task,
-# "corrupt" for a database that cannot be read).
+# "corrupt" for a database that cannot be read), $3 "split" for a database
+# the web app has split in two, the events in events.db (without it: one
+# file, as an earlier release left it).
 make_remote() {
-    local fix="$1" age="$2"
+    local fix="$1" age="$2" layout="${3:-}"
     mkdir -p "$fix/home/.kiss" "$fix/home/.local/bin" "$fix/bin" \
              "$fix/kiss/.venv/bin" "$fix/kiss/src/kiss/core"
     git -C "$fix/kiss" init -q
@@ -76,8 +79,8 @@ make_remote() {
         printf 'SQLite format 3\0' > "$fix/home/.kiss/history.db"
         head -c 512 /dev/zero >> "$fix/home/.kiss/history.db"
     else
-        python3 - "$fix/home/.kiss/history.db" "$age" <<'PY'
-import sqlite3, sys, time
+        python3 - "$fix/home/.kiss/history.db" "$age" "$layout" <<'PY'
+import os, sqlite3, sys, time
 con = sqlite3.connect(sys.argv[1])
 con.executescript(
     "CREATE TABLE task_history(id TEXT PRIMARY KEY, timestamp REAL, task TEXT,"
@@ -91,6 +94,14 @@ else:
     con.execute("INSERT INTO task_history VALUES ('T1', ?, 'a task', ?, 'done')", (now, int(now)))
     con.execute("INSERT INTO events VALUES ('T1', 0, '{}', ?)", (now,))
 con.commit()
+if sys.argv[3] == "split":
+    # What the web app makes of it: the events in events.db, and in
+    # history.db an index under their name (db_files.TRIPWIRE_DDL).
+    con.execute("ATTACH DATABASE ? AS events_db",
+                (os.path.join(os.path.dirname(sys.argv[1]), "events.db"),))
+    con.executescript(
+        "CREATE TABLE events_db.events AS SELECT * FROM events; DROP TABLE events;"
+        "CREATE INDEX events ON task_history(id) WHERE id IS NULL;")
 PY
     fi
     # PATH stubs.  systemctl records what it is asked and answers is-active
@@ -144,12 +155,24 @@ echo "$OUT" | grep -q "task T1 (last event [0-9]*s ago)" \
 $OUT"
 [[ -f "$WORK/busy/home/.kiss/remote-url.json" ]] \
     || fail "the running web app's published URL was dropped"
-grep -q "install.sh --non-interactive" "$WORK/busy/install.log" \
-    || fail "install.sh did not run on the remote: $(cat "$WORK/busy/install.log" 2>/dev/null)"
+grep -q "install.sh --non-interactive --dev" "$WORK/busy/install.log" \
+    || fail "install.sh did not run as a developer's install on the remote: $(cat "$WORK/busy/install.log" 2>/dev/null)"
 echo "$OUT" | grep -q "SORCAR_PUBLIC_URL=https://fake.example" \
     || fail "the deploy did not go on to the public URL after leaving kiss-web running:
 $OUT"
 pass "a task running on the remote keeps kiss-web as it is; the deploy still installs and succeeds"
+
+# --- Test 1b: the same on a database split in two ------------------------------
+# The heartbeat of the running task is in events.db; history.db has no events.
+make_remote "$WORK/busy-split" 5 split
+OUT=$(run_remote "$WORK/busy-split") || fail "the remote script failed with a task running in a split database:
+$OUT"
+restarted "$WORK/busy-split" && fail "kiss-web was restarted with a task running in a split database:
+$OUT"
+echo "$OUT" | grep -q "'1' task(s) are running on this host; kiss-web is left running" \
+    || fail "the task running in a split database was not seen:
+$OUT"
+pass "a task running on a remote whose database is split in two (history.db, events.db) keeps kiss-web as it is"
 
 # --- Test 2: nothing running: kiss-web is restarted ---------------------------
 make_remote "$WORK/idle" ""

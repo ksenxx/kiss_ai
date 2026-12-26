@@ -2,417 +2,288 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Regression test: creating a sub-agent tab must NOT switch the
-foreground tab.
+"""Regression test, in Chromium: a sub-agent tab opens in the background.
 
-Background
-==========
+When the daemon starts a sub-agent it sends ``new_tab`` so the page
+opens a tab for it under the parent's chat.  The tab used to be made
+with ``createNewTab()``, which showed it for a frame, minted a new
+backend chat (``newChat``), asked for the welcome screen
+(``getWelcomeInfo``) and took keyboard focus from the composer the user
+types in.  The tab must instead open without being shown: the parent
+stays on screen with the composer focused, the new tab sits right of
+the parent under the id the daemon derives from the task, the page asks
+once for what the sub-agent did so far, and a second announcement of
+the same sub-agent opens nothing more.
 
-When the backend starts a sub-agent (e.g. via ``run_parallel``), it
-broadcasts a ``new_tab`` event so every page that owns the parent
-run_parallel tab materialises a sub-agent tab.  Historically the
-frontend handler called ``createNewTab()`` to do that — which flips
-``activeTabId`` to the just-created tab as a side effect — and then
-immediately called ``switchToTab(parentTabBeforeNew)`` to switch the
-view back to the parent.
+A daemon sends the ``new_tab`` of a sub-agent that runs on it once
+(``ChatSorcarAgent.run``): a window that connects later is told
+``openSubagentTab`` instead (``_open_persisted_subagent_tabs`` of
+``server.py``).  What a page does get twice from it is that
+``openSubagentTab``: every window answers the ``new_tab`` by asking for
+the sub-agent's replay, and the daemon's answer to each
+(``_announce_or_end_subagent_tab``) reaches every window.  The first
+test therefore has two windows of a real daemon.  A task that is to
+start a sub-agent is started in one of them, on a model that holds
+that start back until the other window has opened a "New chat": the
+open chats are the daemon's (``tabs_state``), so that chat stands after
+the parent in the first window's tab list as well, where a tab added
+at the end and one put next to its parent land in different places.
+The test reads the first window's tab list, the frames its daemon sent
+it and the commands it sent back.
 
-Two problems follow:
-
-1. **Visible flicker.**  The brief activation runs the full
-   ``saveCurrentTab`` → ``restoreTab(newTab)`` → ``setRunningState`` →
-   ``focusInputWithRetry`` pipeline before reversing it, painting the
-   sub-agent's empty welcome screen for one animation frame.
-2. **Stray side effects** of ``createNewTab``:
-
-   * It posts ``{type:'newChat', tabId: newTab.id}`` to the backend.
-     The sub-agent run shares the parent's ``chat_id``; minting a
-     fresh backend chat for the sub-agent tab is wrong.
-   * It posts ``{type:'getWelcomeInfo'}`` even though the new
-     tab will never display a welcome screen (the imminent
-     ``openSubagentTab`` flips it into a sub-agent view).
-   * It triggers ``focusInputWithRetry()`` on the sub-agent tab,
-     stealing keyboard focus from the parent the user is typing in.
-
-The fix is to materialise the sub-agent tab **in the background**:
-push a fresh tab into the ``tabs`` array, render the tab bar, persist
-state — and leave ``activeTabId`` untouched.  No ``newChat`` /
-``getWelcomeInfo`` posts.  No focus theft.
-
-This file runs the real ``main.js`` source in Node.js (no jsdom, no
-mocks) so a future regression that re-introduces the spurious tab
-switch — or its side effects — will be caught.
+The same ``new_tab`` twice is the subject of the second test, on the
+static page (``main.js`` through
+``test_history_failed_red_cross._build_test_page``): its docstring says
+when a daemon sends that.
 """
 
 from __future__ import annotations
 
-import subprocess
-import unittest
+import functools
+import json
+import time
+from collections.abc import Iterator
 from pathlib import Path
+from threading import Event
+from typing import Any
 
-_MAIN_JS = (
-    Path(__file__).resolve().parents[3]
-    / "kiss"
-    / "webapp"
-    / "media"
-    / "main.js"
+import pytest
+from playwright.sync_api import Browser, Page
+
+from kiss.tests.server.parallel_agent_harness import StandInModelServer
+from kiss.tests.webapp.test_history_failed_red_cross import (
+    DAEMON_S,
+    PAGE_MS,
+    SUBAGENT_TASK,
+    SubagentModel,
+    _open_history_page,
+    await_frame,
+    daemon_browser,  # noqa: F401  (module fixture used by param name)
+    daemon_window,
+    open_window,
+    received_so_far,
+    sent_so_far,
+    start_task,
+    subagents_asked,
 )
+from kiss.tests.webapp.test_tab_switch_race_regression import open_new_chat
+
+# Record the shown tab at every class change and node insertion, as it
+# happens (a MutationObserver would only report after the event is
+# handled, when a brief switch to the new tab is already undone).
+_ACTIVE_WATCH = """() => {
+  window.__activeSeen = [];
+  const record = () => window.__activeSeen.push(window._testApi.getActiveTabId());
+  for (const [proto, names] of [
+    [DOMTokenList.prototype, ['add', 'remove', 'toggle', 'replace']],
+    [Node.prototype, ['appendChild', 'insertBefore', 'replaceChild']],
+    [Element.prototype, ['replaceChildren', 'setAttribute']],
+  ]) {
+    for (const name of names) {
+      const real = proto[name];
+      proto[name] = function (...args) { record(); return real.apply(this, args); };
+    }
+  }
+}"""
+
+_ON_SCREEN_JS = "id => window._testApi.getActiveTabId() === id"
+_TABS_ARE_JS = """ids =>
+  JSON.stringify(window._testApi.openTabs().map(tab => tab.id)) === JSON.stringify(ids)"""
 
 
-def _run_node(script: str) -> subprocess.CompletedProcess[str]:
-    """Run a JS script in Node.js and return the completed result."""
-    return subprocess.run(
-        ["node", "-e", script],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+def _start_subagents_when_let(
+    model: SubagentModel, fan_out: Event, request: dict[str, Any],
+) -> dict[str, Any]:
+    """Answer the model call *request* as *model* does, a task's fan-out once *fan_out* is set.
 
-
-
-def _extract_function(js: str, name: str) -> str:
-    """Slice a top-level (IIFE-scope) function definition out of *js*.
-
-    Reads the source between ``function <name>(`` and the next
-    sibling ``\\n  function`` declaration.  Mirrors the helper used in
-    ``test_tab_switch_race_regression.py``.
+    The call that starts a task's sub-agents waits a minute at most, as
+    a held sub-agent's does.
     """
-    idx = js.index("function " + name + "(")
-    end = js.index("\n  function ", idx + 1)
-    return js[idx:end]
+    if subagents_asked(request):
+        fan_out.wait(60)
+    return model.answer(request)
 
 
-class TestCreateBackgroundSubagentTabBehavior(unittest.TestCase):
-    """End-to-end behaviour of ``createBackgroundSubagentTab`` and the
-    refactored ``case 'new_tab':`` handler, executed in Node.js."""
+@pytest.fixture
+def held_fan_out() -> Iterator[tuple[str, Event]]:
+    """A stand-in model server (:class:`SubagentModel`) whose tasks start sub-agents when told.
 
-    js: str
+    Yields:
+        Its address, for :func:`daemon_window`, and the event that lets
+        a task ``start N sub-agents`` start them: until it is set the
+        task runs with the daemon's progress helper as its only
+        sub-agent.  The sub-agents then run until the test ends.
+    """
+    model = SubagentModel()
+    fan_out = Event()
+    server = StandInModelServer(functools.partial(_start_subagents_when_let, model, fan_out))
+    try:
+        yield server.url, fan_out
+    finally:
+        fan_out.set()
+        model.release.set()
+        server.stop()
 
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.js = _MAIN_JS.read_text()
 
-    def test_creates_tab_without_switching_active(self) -> None:
-        """The helper must add the sub-agent tab without changing
-        ``activeTabId`` and without posting ``newChat`` (which would
-        falsely mint a backend chat for what is really the parent's
-        chat session).
-        """
-        helper_src = _extract_function(self.js, "createBackgroundSubagentTab")
-        result = _run_node(
-            r"""
-            var posted = [];
-            var transport = { postMessage: function(m) { posted.push(m); } };
-            var tabs = [
-                { id: 'parent-1', title: 'parent', isSubagentTab: false },
-            ];
-            var activeTabId = 'parent-1';
-            var selectedModel = 'm';
-            var crypto = { randomUUID: function() { return 'sub-uuid-1'; } };
-            function genTabId() { return crypto.randomUUID(); }
-            function makeTab(title) {
-                return {
-                    id: genTabId(),
-                    title: title || 'new chat',
-                    isSubagentTab: false,
-                    parentTabId: '',
-                };
-            }
-            function placeSubagentTabAfterParent(subTab, parentId) {
-                var i = tabs.indexOf(subTab);
-                if (i >= 0) tabs.splice(i, 1);
-                var p = tabs.findIndex(function(t) { return t.id === parentId; });
-                if (p < 0) { tabs.push(subTab); return; }
-                tabs.splice(p + 1, 0, subTab);
-            }
-            function getTab(id) {
-                return tabs.find(function(t) { return t.id === id; }) || null;
-            }
-            function renderTabBar() {}
-            function persistTabState() {}
-            """
-            + helper_src
-            + r"""
-            var beforeActive = activeTabId;
-            var sub = createBackgroundSubagentTab('parent-1', 'sub-uuid-1');
-            // The daemon names the sub-agent tab's id, so a second spawn
-            // under the same id reuses the open tab instead of stacking one.
-            var again = createBackgroundSubagentTab('parent-1', 'sub-uuid-1');
+def _frames(received: list[str], kind: str) -> list[dict[str, Any]]:
+    """The frames of type *kind* among the frames *received* from the daemon."""
+    named = [json.loads(text) for text in list(received) if f'"{kind}"' in text]
+    return [frame for frame in named if frame.get("type") == kind]
 
-            var errors = [];
-            if (activeTabId !== beforeActive)
-                errors.push('activeTabId changed: ' + activeTabId);
-            if (!sub || sub.id !== 'sub-uuid-1')
-                errors.push('helper did not return new tab');
-            if (again !== sub)
-                errors.push('second spawn did not reuse the open tab');
-            if (tabs.length !== 2)
-                errors.push('tabs length not 2: ' + tabs.length);
-            if (tabs[0].id !== 'parent-1')
-                errors.push('parent not first: ' + tabs[0].id);
-            if (tabs[1].id !== 'sub-uuid-1')
-                errors.push('sub not right of parent: ' + tabs[1].id);
-            if (posted.length !== 0)
-                errors.push('unexpected post: ' + JSON.stringify(posted));
 
-            if (errors.length) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-            """,
+def _await_frames(
+    page: Page, received: list[str], kind: str, count: int, **fields: Any,
+) -> list[dict[str, Any]]:
+    """Wait until the daemon has sent *page* *count* events of type *kind* with *fields*.
+
+    As :func:`await_frame`, for an event that the daemon sends more
+    than once: it has :data:`DAEMON_S` to send them.
+    """
+    deadline = time.monotonic() + DAEMON_S
+    while True:
+        found = [
+            frame for frame in _frames(received, kind)
+            if all(frame.get(key) == value for key, value in fields.items())
+        ]
+        if len(found) >= count:
+            return found
+        assert time.monotonic() < deadline, (
+            f"the daemon sent the page {len(found)} {kind} with {fields}, not {count}"
         )
-        assert result.returncode == 0, (
-            f"stdout={result.stdout!r}  stderr={result.stderr!r}"
-        )
-        assert "PASS" in result.stdout
-
-    def test_new_tab_message_keeps_parent_active(self) -> None:
-        """Behavioural simulation of the full ``case 'new_tab':`` flow.
-
-        Reproduces the bug as it existed before the fix:
-
-        * Pre-fix: dispatching the ``new_tab`` event briefly flipped
-          ``activeTabId`` to the new sub-agent tab and posted
-          ``newChat`` + ``getWelcomeInfo`` to the backend.
-        * Post-fix: ``activeTabId`` never changes, only a
-          ``resumeSession`` is posted (carrying the new sub tab's id),
-          and the new sub tab is queued immediately to the right of
-          its parent.
-        """
-        result = _run_node(
-            r"""
-            var posted = [];
-            var transport = { postMessage: function(m) { posted.push(m); } };
-            var idCounter = 0;
-            function genTabId() {
-                idCounter += 1;
-                return 'tab-' + idCounter;
-            }
-            function makeTab(title) {
-                return {
-                    id: genTabId(), title: title || 'new chat',
-                    parentTabId: '', isSubagentTab: false,
-                };
-            }
-            function placeSubagentTabAfterParent(subTab, parentId) {
-                var i = tabs.indexOf(subTab);
-                if (i >= 0) tabs.splice(i, 1);
-                var p = tabs.findIndex(function(t) { return t.id === parentId; });
-                if (p < 0) { tabs.push(subTab); return; }
-                tabs.splice(p + 1, 0, subTab);
-            }
-            function renderTabBar() {}
-            function persistTabState() {}
-
-            // === The function under test (port of the post-fix
-            // ``case 'new_tab':`` body in main.js) ===
-            function createBackgroundSubagentTab(parentId) {
-                var subTab = makeTab('new chat');
-                if (parentId) subTab.parentTabId = parentId;
-                placeSubagentTabAfterParent(subTab, parentId);
-                renderTabBar();
-                persistTabState();
-                return subTab;
-            }
-
-            function handleNewTabEvent(ev) {
-                if (ev.parent_tab_id &&
-                    !tabs.find(function(t) { return t.id === ev.parent_tab_id; }))
-                    return;
-                if (ev.task_id === undefined || ev.task_id === null) return;
-                var parentTabBeforeNew = ev.parent_tab_id || '';
-                var subAgentTabId;
-                if (parentTabBeforeNew) {
-                    var subTab = createBackgroundSubagentTab(parentTabBeforeNew);
-                    subAgentTabId = subTab.id;
-                } else {
-                    // Non-sub-agent ``new_tab`` is currently unused by the
-                    // backend, but if it ever resurfaces we keep the
-                    // legacy "create + activate" behaviour.
-                    var fresh = makeTab('new chat');
-                    tabs.push(fresh);
-                    activeTabId = fresh.id;
-                    subAgentTabId = fresh.id;
-                }
-                transport.postMessage({
-                    type: 'resumeSession',
-                    taskId: ev.task_id,
-                    tabId: subAgentTabId,
-                });
-            }
-
-            // === Scenario ===
-            var tabs = [
-                { id: 'parent-A', title: 'parent', parentTabId: '' },
-                { id: 'other-B', title: 'other', parentTabId: '' },
-            ];
-            var activeTabId = 'parent-A';
-
-            handleNewTabEvent({
-                type: 'new_tab',
-                task_id: 999,
-                parent_tab_id: 'parent-A',
-            });
-
-            var errors = [];
-            // The active tab must NOT change.
-            if (activeTabId !== 'parent-A')
-                errors.push('activeTabId changed to: ' + activeTabId);
-            // Exactly one resumeSession message was sent for the new sub.
-            if (posted.length !== 1)
-                errors.push('expected 1 post, got ' + posted.length +
-                            ': ' + JSON.stringify(posted));
-            else if (posted[0].type !== 'resumeSession')
-                errors.push('expected resumeSession, got: ' + posted[0].type);
-            else if (posted[0].taskId !== 999)
-                errors.push('wrong taskId: ' + posted[0].taskId);
-            // No newChat / getWelcomeInfo side effects.
-            for (var i = 0; i < posted.length; i++) {
-                if (posted[i].type === 'newChat')
-                    errors.push('newChat must not be posted for sub-agent tab');
-                if (posted[i].type === 'getWelcomeInfo')
-                    errors.push('getWelcomeInfo must not be posted');
-            }
-            // The new tab must sit immediately to the right of the parent.
-            if (tabs.length !== 3)
-                errors.push('tabs length not 3: ' + tabs.length);
-            if (tabs[0].id !== 'parent-A')
-                errors.push('parent moved');
-            if (tabs[1].id !== posted[0].tabId)
-                errors.push('sub not adjacent to parent: ' +
-                            tabs.map(function(t) { return t.id; }).join(','));
-            if (tabs[2].id !== 'other-B')
-                errors.push('other tab order disturbed: ' +
-                            tabs.map(function(t) { return t.id; }).join(','));
-            if (tabs[1].parentTabId !== 'parent-A')
-                errors.push('parent linkage missing: ' + tabs[1].parentTabId);
-
-            if (errors.length) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-            """,
-        )
-        assert result.returncode == 0, (
-            f"stdout={result.stdout!r}  stderr={result.stderr!r}"
-        )
-        assert "PASS" in result.stdout
-
-    def test_old_behavior_was_bug(self) -> None:
-        """Sanity check: the pre-fix flow DID switch active tab.
-
-        Documents the original buggy behaviour so a future refactor
-        that accidentally restores it is recognised as the same bug.
-        """
-        result = _run_node(
-            r"""
-            var posted = [];
-            var transport = { postMessage: function(m) { posted.push(m); } };
-            var idCounter = 0;
-            function genTabId() { idCounter += 1; return 'tab-' + idCounter; }
-            function makeTab(title) {
-                return { id: genTabId(), title: title || 'new chat',
-                         parentTabId: '' };
-            }
-            function saveCurrentTab() {}
-            function restoreTab(tab) { /* would touch DOM */ }
-            function renderTabBar() {}
-            function persistTabState() {}
-            function setRunningState(_) {}
-            function stopTimer() {}
-            function removeSpinner() {}
-            function focusInputWithRetry() {}
-
-            // Old buggy ``createNewTab`` (simplified).
-            function createNewTab() {
-                saveCurrentTab();
-                var tab = makeTab('new chat');
-                tabs.push(tab);
-                activeTabId = tab.id;   // <-- switches active!
-                restoreTab(tab);
-                renderTabBar();
-                persistTabState();
-                setRunningState(false);
-                stopTimer();
-                removeSpinner();
-                transport.postMessage({type: 'newChat', tabId: tab.id});
-                transport.postMessage({type: 'getWelcomeInfo'});
-                focusInputWithRetry();
-            }
-            function switchToTab(id) {
-                saveCurrentTab();
-                activeTabId = id;
-                renderTabBar();
-                persistTabState();
-            }
-
-            // Old handler.
-            function oldHandler(ev) {
-                if (ev.parent_tab_id &&
-                    !tabs.find(function(t) { return t.id === ev.parent_tab_id; }))
-                    return;
-                if (ev.task_id === undefined || ev.task_id === null) return;
-                var parentTabBeforeNew = ev.parent_tab_id || '';
-                createNewTab();
-                var subAgentTabId = activeTabId;
-                transport.postMessage({
-                    type: 'resumeSession',
-                    taskId: ev.task_id,
-                    tabId: subAgentTabId,
-                });
-                if (parentTabBeforeNew) {
-                    switchToTab(parentTabBeforeNew);
-                }
-            }
-
-            var tabs = [{ id: 'parent-A', title: 'parent' }];
-            var activeTabId = 'parent-A';
-            var seenActiveDuringHandler = null;
-
-            // Hook into saveCurrentTab to capture activeTabId right
-            // after createNewTab flipped it (before switchToTab
-            // reverted it).
-            var oldSave = saveCurrentTab;
-            var saves = [];
-            saveCurrentTab = function() {
-                saves.push(activeTabId);
-                oldSave();
-            };
-
-            oldHandler({
-                type: 'new_tab', task_id: 1, parent_tab_id: 'parent-A',
-            });
-
-            // The OLD handler flipped activeTabId to the new tab
-            // (caught by the second save call done inside
-            // ``switchToTab``).  Confirm the bug existed:
-            //   saves[0] = parent (before createNewTab inner save)
-            //   saves[1] = newly-created sub tab (during switchToTab)
-            var errors = [];
-            if (saves.length !== 2)
-                errors.push('expected 2 saves, got ' + saves.length);
-            else if (saves[1] === 'parent-A')
-                errors.push('active never flipped — bug not reproduced');
-            // And it posted newChat + getWelcomeInfo + resumeSession.
-            var types = posted.map(function(m) { return m.type; });
-            if (types.indexOf('newChat') < 0)
-                errors.push('old handler should have posted newChat');
-            if (types.indexOf('getWelcomeInfo') < 0)
-                errors.push('old handler should have posted getWelcomeInfo');
-
-            if (errors.length) {
-                process.stdout.write('FAIL: ' + errors.join('; '));
-                process.exit(1);
-            }
-            process.stdout.write('PASS');
-            """,
-        )
-        assert result.returncode == 0, (
-            f"stdout={result.stdout!r}  stderr={result.stderr!r}"
-        )
-        assert "PASS" in result.stdout
+        page.wait_for_timeout(20)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def _lists_tab(tab_id: str, snapshot: dict[str, Any]) -> bool:
+    """Whether the ``tabs_state`` event *snapshot* lists the chat tab *tab_id*."""
+    return any(tab.get("tabId") == tab_id for tab in snapshot.get("tabs", []))
+
+
+def _announces_held_subagent(event: dict[str, Any]) -> bool:
+    """Whether the ``openSubagentTab`` event *event* is for a sub-agent the task started."""
+    return str(event.get("description", "")).startswith(SUBAGENT_TASK)
+
+
+def test_new_tab_opens_subagent_in_background(
+    daemon_browser: Browser, held_fan_out: tuple[str, Event], tmp_path: Path,  # noqa: F811
+) -> None:
+    """One ``new_tab`` for one sub-agent opens one background tab between its parent and the
+    chat after it and asks for one replay, answered to this window alone (one
+    ``openSubagentTab``, though another window asked too); nothing on screen or in focus
+    moves off the parent."""
+    url, fan_out = held_fan_out
+    with daemon_window(daemon_browser, tmp_path, [], model_url=url) as (
+        other_window, _, other_received,
+    ):
+        page, sent, received = open_window(daemon_browser, other_window.url, 1400, 900)
+        try:
+            parent = page.evaluate("() => window._testApi.getActiveTabId()")
+            start_task(page, "start 1 sub-agents")
+            # The daemon lists the task's tab to the other window, where it takes the place
+            # of that window's idle chat.
+            await_frame(
+                other_window, other_received, "tabs_state",
+                where=functools.partial(_lists_tab, parent),
+            )
+            other_window.wait_for_function(_ON_SCREEN_JS, arg=parent, timeout=PAGE_MS)
+            # The daemon's progress helper, the task's only sub-agent so far, has ended: its
+            # tab is closed.
+            await_frame(page, received, "subagentDone")
+            before_other = received_so_far(page, received)
+            other = open_new_chat(other_window)
+            await_frame(
+                page, received, "tabs_state", before_other,
+                where=functools.partial(_lists_tab, other),
+            )
+            page.wait_for_function(_TABS_ARE_JS, arg=[parent, other], timeout=PAGE_MS)
+            page.evaluate(_ACTIVE_WATCH)
+            asked_before = sent_so_far(page, sent)
+            before_fan_out = received_so_far(page, received)
+
+            fan_out.set()
+
+            announced = await_frame(
+                page, received, "openSubagentTab", before_fan_out, where=_announces_held_subagent,
+            )
+            sub, task_id = announced["tab_id"], announced["task_id"]
+            assert sub == f"{parent}__sub_{task_id}"
+            # Both windows asked for the sub-agent's replay; each answer goes to its asker
+            # alone, so the other window's answer never reaches this one.
+            _await_frames(other_window, other_received, "openSubagentTab", 1, tab_id=sub)
+            # A page that showed the tab only on what follows an announcement (the tab's
+            # ``status``, its ``task_events``) has done so by now.
+            page.wait_for_timeout(500)
+            announcements = [f for f in _frames(received, "openSubagentTab") if f["tab_id"] == sub]
+            assert len(announcements) == 1, announcements
+            spawns = [f for f in _frames(received, "new_tab") if f["task_id"] == task_id]
+            assert len(spawns) == 1, spawns
+            assert spawns[0]["parent_tab_id"] == parent, spawns
+            seen = page.evaluate("() => window.__activeSeen")
+            assert seen and set(seen) == {parent}, seen
+            assert page.evaluate("() => window._testApi.getActiveTabId()") == parent
+            assert page.evaluate("() => document.activeElement.id") == "task-input"
+            tabs = page.evaluate("() => window._testApi.openTabs()")
+            assert [t["id"] for t in tabs] == [parent, sub, other], tabs
+            assert tabs[1]["isSubagentTab"] is True
+            assert tabs[1]["isRunning"] is True
+            posted = sent[asked_before:]
+            kinds = [m.get("type") for m in posted]
+            assert "newChat" not in kinds and "getWelcomeInfo" not in kinds, kinds
+            replays = [m for m in posted if m.get("type") == "resumeSession"
+                       and m.get("taskId") == task_id]
+            assert len(replays) == 1, posted
+            assert replays[0]["tabId"] == sub, replays
+        finally:
+            page.close()
+
+
+def test_a_new_tab_delivered_twice_opens_one_background_tab(_browser) -> None:
+    """Two deliveries of one ``new_tab`` open one background tab and ask
+    for one replay; nothing on screen or in focus moves off the parent.
+
+    On the static page, the event handed to it twice.  A daemon sends a
+    page the ``new_tab`` of a sub-agent again in one case: the sub-agent
+    runs on a registered machine (``run_agent`` with ``machine``) and
+    the page says ``ready`` a second time while it runs, which a page
+    does when its socket was lost and is open again
+    (``RemoteTabs.replay_to``).  A page's socket to a daemon that stays
+    up is lost when the network drops it or, the page hearing nothing,
+    after 45 s of silence (``_STALE_AFTER_MS`` of ``transport.js``);
+    with the browser's network taken down and brought back the socket
+    stays open and the page says no second ``ready``.  For a sub-agent
+    that runs on the daemon itself no further window and no such outage
+    brings a second ``new_tab``.
+    """
+    context, page = _open_history_page(_browser)
+    try:
+        parent = page.evaluate("() => window._testApi.getActiveTabId()")
+        page.evaluate("(id) => window.__post({type: 'status', running: true, tabId: id})",
+                      parent)
+        page.evaluate("() => window._testApi.createNewTab()")
+        other = page.evaluate("() => window._testApi.getActiveTabId()")
+        assert other != parent
+        page.evaluate("(id) => window._testApi.switchToTab(id)", parent)
+        page.focus("#task-input")
+        page.evaluate("() => { window.__postedMessages.length = 0; }")
+        page.evaluate(_ACTIVE_WATCH)
+        spawn = {"type": "new_tab", "parent_tab_id": parent, "task_id": "t42"}
+
+        page.evaluate("(ev) => window.__post(ev)", spawn)
+        page.evaluate("(ev) => window.__post(ev)", spawn)
+
+        seen = page.evaluate("() => window.__activeSeen")
+        assert seen and set(seen) == {parent}, seen
+        assert page.evaluate("() => window._testApi.getActiveTabId()") == parent
+        assert page.evaluate("() => document.activeElement.id") == "task-input"
+        tabs = page.evaluate("() => window._testApi.openTabs()")
+        assert [t["id"] for t in tabs] == [parent, f"{parent}__sub_t42", other], tabs
+        assert tabs[1]["isSubagentTab"] is True
+        assert tabs[1]["isRunning"] is True
+        posted = page.evaluate("() => window.__postedMessages")
+        kinds = [m.get("type") for m in posted]
+        assert "newChat" not in kinds and "getWelcomeInfo" not in kinds, posted
+        replays = [m for m in posted if m.get("type") == "resumeSession"]
+        assert len(replays) == 1, posted
+        assert replays[0]["taskId"] == "t42", replays
+        assert replays[0]["tabId"] == f"{parent}__sub_t42", replays
+    finally:
+        context.close()

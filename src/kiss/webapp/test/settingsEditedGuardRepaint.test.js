@@ -174,6 +174,9 @@ function testEditsAreSavedWhenTheUserTurnsToThePage() {
   assert.strictEqual(saves().length, 1, 'a press on the page saves the edit');
   assert.strictEqual(JSON.stringify(saves()[0].config), '{"custom_headers":"X-Mine: 2"}');
   assert.ok(panel.classList.contains('open'), 'and the panel stays open');
+  // The box's blur after the press fires `change`: no new edit.
+  doc.getElementById('cfg-custom-headers').dispatchEvent(
+    new win.Event('change', {bubbles: true}));
 
   // The marks went with the save: a second press sends nothing more,
   // and the daemon's next value repaints the field.

@@ -34,21 +34,22 @@ agent run (external to the code under test).
 
 from __future__ import annotations
 
-import os
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
+from kiss.server.task_runner import inject_if_owned
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_shutdown_persists_uninterruptible_worker import (
     _swallow_interrupts_until,
 )
 
 
 def _make_remote_server(tmp: Path) -> Any:
-    os.environ.setdefault("KISS_WORKDIR", "/tmp")
     from kiss.server.web_server import RemoteAccessServer
 
     return RemoteAccessServer(
@@ -66,7 +67,8 @@ class _CooperativeWorker:
     interrupt handlers do) and then spends *cleanup_seconds* in its
     "cleanup finally" — longer than the sweep's 1 s pre-injection
     join, like a SQLite persist waiting out the busy timeout.  Records
-    any ``KeyboardInterrupt`` landing in that cleanup.
+    any ``KeyboardInterrupt`` landing in that cleanup.  ``acked`` is set
+    once the stop is acknowledged.
     """
 
     def __init__(
@@ -75,6 +77,7 @@ class _CooperativeWorker:
         self.daemon = daemon
         self.state = state
         self.cleanup_seconds = cleanup_seconds
+        self.acked = threading.Event()
         self.interrupted = threading.Event()
         self.finished = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -85,6 +88,7 @@ class _CooperativeWorker:
             assert stop is not None
             stop.wait(30)
             self.daemon._cancel_outcome(self.state)  # acknowledges the stop
+            self.acked.set()
             deadline = time.monotonic() + self.cleanup_seconds
             while time.monotonic() < deadline:
                 time.sleep(0.005)
@@ -97,12 +101,15 @@ class _CooperativeWorker:
 class _StubbornWorker:
     """Stands in for a run wedged in a call that ignores the stop event.
 
-    An interrupt ends it, after *cleanup_seconds* in its "cleanup finally".
+    It spins in Python (so an injected ``KeyboardInterrupt`` lands at the
+    next bytecode) for *lifetime* seconds or until :meth:`stop`.  An
+    interrupt ends it, after *cleanup_seconds* in its "cleanup finally".
     """
 
     def __init__(self, lifetime: float = 60.0, cleanup_seconds: float = 0.0) -> None:
         self.lifetime = lifetime
         self.cleanup_seconds = cleanup_seconds
+        self.release = threading.Event()
         self.interrupted = threading.Event()
         self.finished = threading.Event()
         self.thread = threading.Thread(target=self._spin, daemon=True)
@@ -110,13 +117,26 @@ class _StubbornWorker:
     def _spin(self) -> None:
         try:
             deadline = time.monotonic() + self.lifetime
-            while time.monotonic() < deadline:
+            while time.monotonic() < deadline and not self.release.is_set():
                 time.sleep(0.005)
         except KeyboardInterrupt:
             self.interrupted.set()
             time.sleep(self.cleanup_seconds)
         finally:
             self.finished.set()
+
+    def stop(self) -> None:
+        """Release the worker and, when it was started, join it: it must have ended."""
+        self.release.set()
+        if self.thread.ident is not None:
+            self.thread.join(10)
+            assert not self.thread.is_alive(), "the worker outlived its release"
+
+
+def _after(event: threading.Event, _frame_locals: dict[str, Any]) -> bool:
+    """Hold the call until *event* (10 s at most), then let it go on: a *matching* of Pause."""
+    event.wait(10)
+    return False
 
 
 def _register(task_id: str, tab_id: str, thread: threading.Thread) -> AgentState:
@@ -141,16 +161,24 @@ def test_sweep_does_not_reinterrupt_acknowledged_cleanup(
     state = _register("sweep-acked", "TAB-SWEEP-ACKED", threading.Thread())
     worker = _CooperativeWorker(daemon, state, cleanup_seconds=3.0)
     state.task_thread = worker.thread
-    worker.thread.start()
+    try:
+        # The guarded injection is reached only after the worker acknowledged.
+        with Pause(inject_if_owned.__code__, partial(_after, worker.acked)):
+            worker.thread.start()
+            remote._stop_active_agent_tasks(timeout=10.0)
 
-    remote._stop_active_agent_tasks(timeout=10.0)
-
-    assert worker.finished.wait(15), "the worker never finished its cleanup"
-    assert not worker.interrupted.is_set(), (
-        "BUG: the shutdown sweep injected KeyboardInterrupt into the "
-        "cleanup of an already-acknowledged stop"
-    )
-    assert state.stop_acknowledged, "the cooperative ack must have happened"
+        assert worker.finished.is_set(), "the sweep returned before the worker's cleanup"
+        assert not worker.interrupted.is_set(), (
+            "BUG: the shutdown sweep injected KeyboardInterrupt into the "
+            "cleanup of an already-acknowledged stop"
+        )
+        assert state.stop_acknowledged, "the cooperative ack must have happened"
+    finally:
+        assert state.stop_event is not None
+        state.stop_event.set()
+        if worker.thread.ident is not None:
+            worker.thread.join(15)
+            assert not worker.thread.is_alive()
 
 
 def test_sweep_still_interrupts_a_wedged_worker(
@@ -161,17 +189,19 @@ def test_sweep_still_interrupts_a_wedged_worker(
     state = _register("sweep-wedged", "TAB-SWEEP-WEDGED", threading.Thread())
     worker = _StubbornWorker(lifetime=60.0)
     state.task_thread = worker.thread
-    worker.thread.start()
+    try:
+        worker.thread.start()
+        t0 = time.monotonic()
+        remote._stop_active_agent_tasks(timeout=10.0)
+        elapsed = time.monotonic() - t0
 
-    t0 = time.monotonic()
-    remote._stop_active_agent_tasks(timeout=10.0)
-    elapsed = time.monotonic() - t0
-
-    assert worker.finished.wait(15), "the wedged worker was never interrupted"
-    assert worker.interrupted.is_set(), (
-        "BUG: the guarded sweep no longer interrupts a wedged worker"
-    )
-    assert elapsed < 10.5, elapsed
+        assert worker.finished.is_set(), "the wedged worker was not stopped by the sweep"
+        assert worker.interrupted.is_set(), (
+            "BUG: the guarded sweep no longer interrupts a wedged worker"
+        )
+        assert elapsed < 10.5, elapsed
+    finally:
+        worker.stop()
 
 
 def test_sweep_awaits_a_merging_task_thread(
@@ -185,14 +215,16 @@ def test_sweep_awaits_a_merging_task_thread(
     with agent_state.STATE_LOCK:
         state.is_merging = True
         state.merge_thread = worker.thread
-    worker.thread.start()
+    try:
+        worker.thread.start()
+        remote._stop_active_agent_tasks(timeout=10.0)
 
-    remote._stop_active_agent_tasks(timeout=10.0)
-
-    assert worker.finished.wait(15), "the merging worker never finished"
-    assert not worker.interrupted.is_set(), (
-        "BUG: the shutdown sweep interrupted an in-flight merge"
-    )
+        assert worker.finished.is_set(), "the sweep returned before the merge finished"
+        assert not worker.interrupted.is_set(), (
+            "BUG: the shutdown sweep interrupted an in-flight merge"
+        )
+    finally:
+        worker.stop()
 
 
 def test_sweep_interrupts_the_worker_behind_one_that_swallows_its_interrupt(
@@ -215,9 +247,9 @@ def test_sweep_interrupts_the_worker_behind_one_that_swallows_its_interrupt(
     _register("sweep-deaf", "TAB-SWEEP-DEAF", deaf)
     worker = _StubbornWorker(lifetime=60.0, cleanup_seconds=0.3)
     _register("sweep-behind", "TAB-SWEEP-BEHIND", worker.thread)
-    deaf.start()
-    worker.thread.start()
     try:
+        deaf.start()
+        worker.thread.start()
         remote._stop_active_agent_tasks(timeout=3.0)
         assert worker.finished.is_set(), (
             "the worker behind an unstarted and a deaf one was interrupted too late "
@@ -225,4 +257,7 @@ def test_sweep_interrupts_the_worker_behind_one_that_swallows_its_interrupt(
         )
     finally:
         release.set()
-        deaf.join(10)
+        worker.stop()
+        if deaf.ident is not None:
+            deaf.join(10)
+            assert not deaf.is_alive()

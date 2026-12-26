@@ -20,36 +20,76 @@ pinned here were verified live on 2026-10-07:
 
 from __future__ import annotations
 
+import json
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 
 import kiss.scripts.update_models as mod
+from kiss.core import config as config_module
+from kiss.tests.core.models.anthropic_sse_harness import text_message_stream
 
 FULL = ("low", "medium", "high", "xhigh", "max")
 
 
-class _ProbeStub:
-    """Fake ``model()`` factory that accepts exactly the levels in ``ok``."""
+class _EffortHandler(BaseHTTPRequestHandler):
+    """A Messages endpoint that answers HTTP 400 to an ``output_config.effort`` it does not take.
 
-    def __init__(self, ok: set[str]) -> None:
-        self.ok = ok
-        self.calls: list[tuple[str, str]] = []
+    The server carries ``accepted`` (the levels it takes) and ``efforts`` (the
+    level of every request, in arrival order).
+    """
 
-    def __call__(self, model_name: str, model_config: dict[str, Any], **_: Any) -> Any:
-        level = model_config["reasoning_effort"]
-        self.calls.append((model_name, level))
-        if level not in self.ok:
-            raise RuntimeError("400 This model does not support effort level")
+    def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
+        """Record the request's effort and answer it."""
+        server: _EffortServer = self.server  # type: ignore[assignment]
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        effort = body.get("output_config", {}).get("effort")
+        server.efforts.append(effort)
+        if effort in server.accepted:
+            status, ctype, reply = 200, "text/event-stream", b"".join(text_message_stream())
+        else:
+            error = {"type": "invalid_request_error", "message": "unsupported effort"}
+            status, ctype = 400, "application/json"
+            reply = json.dumps({"type": "error", "error": error}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
 
-        class _M:
-            def initialize(self, *a: Any, **k: Any) -> None:
-                pass
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        """Silence the default stderr access log."""
 
-            def generate(self) -> tuple[str, None]:
-                return "Hello", None
 
-        return _M()
+class _EffortServer(ThreadingHTTPServer):
+    """The loopback server :class:`_EffortHandler` answers on."""
+
+    def __init__(self, accepted: set[str]) -> None:
+        super().__init__(("127.0.0.1", 0), _EffortHandler)
+        self.accepted = accepted
+        self.efforts: list[str | None] = []
+
+
+@contextmanager
+def _claude_endpoint(
+    accepted: set[str], monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_EffortServer]:
+    """Point the real Anthropic client at an :class:`_EffortServer` taking *accepted*."""
+    server = _EffortServer(accepted)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 @pytest.mark.parametrize(
@@ -98,42 +138,36 @@ def test_openrouter_claude_slugs_use_the_twin_ladder() -> None:
     )
 
 
-def test_detect_probes_direct_claude_descending(monkeypatch: pytest.MonkeyPatch) -> None:
-    stub = _ProbeStub(ok=set(FULL))
-    monkeypatch.setattr("kiss.core.models.model_info.model", stub)
-    assert mod.detect_thinking_level("claude-opus-5-5") == "max"
-    assert stub.calls == [("claude-opus-5-5", "max")]
-
-
-def test_detect_stops_at_ladder_top_for_opus_4_6(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Opus 4.6's ladder has no ``xhigh``: ``max`` is the first probe."""
-    stub = _ProbeStub(ok={"low", "medium", "high", "max"})
-    monkeypatch.setattr("kiss.core.models.model_info.model", stub)
-    assert mod.detect_thinking_level("claude-opus-4-6") == "max"
-    assert [lvl for _, lvl in stub.calls] == ["max"]
-
-
-def test_detect_returns_high_for_opus_4_5(monkeypatch: pytest.MonkeyPatch) -> None:
-    stub = _ProbeStub(ok={"low", "medium", "high"})
-    monkeypatch.setattr("kiss.core.models.model_info.model", stub)
-    assert mod.detect_thinking_level("claude-opus-4-5") == "high"
-    assert [lvl for _, lvl in stub.calls] == ["high"]
-
-
-def test_detect_returns_none_when_effort_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Haiku 4.5 / Sonnet 4.5 reject the parameter at every level."""
-    stub = _ProbeStub(ok=set())
-    monkeypatch.setattr("kiss.core.models.model_info.model", stub)
-    assert mod.detect_thinking_level("claude-haiku-4-5") is None
-    assert [lvl for _, lvl in stub.calls] == ["max", "xhigh", "high", "medium", "low"]
+@pytest.mark.parametrize(
+    ("name", "accepted", "verdict", "wire"),
+    [
+        ("claude-opus-5-5", set(FULL), "max", ["max"]),
+        # Opus 4.6's ladder has no ``xhigh``: below ``max`` the next probe is ``high``.
+        ("claude-opus-4-6", {"low", "medium", "high"}, "high", ["max", "high"]),
+        ("claude-opus-4-5", {"low", "medium", "high"}, "high", ["high"]),
+        # Haiku 4.5 / Sonnet 4.5 reject the parameter at every level.
+        ("claude-haiku-4-5", set(), None, ["max", "xhigh", "high", "medium", "low"]),
+    ],
+)
+def test_detect_probes_direct_claude_descending(
+    name: str,
+    accepted: set[str],
+    verdict: str | None,
+    wire: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real client sends each rung of the model's ladder as ``output_config.effort``."""
+    with _claude_endpoint(accepted, monkeypatch) as server:
+        assert mod.detect_thinking_level(name) == verdict
+    assert server.efforts == wire
 
 
 def test_cc_and_openrouter_claude_stay_gated(monkeypatch: pytest.MonkeyPatch) -> None:
-    stub = _ProbeStub(ok=set(FULL))
-    monkeypatch.setattr("kiss.core.models.model_info.model", stub)
-    assert mod.detect_thinking_level("cc/claude-opus-5-5") is None
-    assert mod.detect_thinking_level("openrouter/anthropic/claude-opus-5.5") is None
-    assert stub.calls == []
+    """``cc/`` and OpenRouter Claude keys are mirrored from their twin, never probed."""
+    with _claude_endpoint(set(FULL), monkeypatch) as server:
+        assert mod.detect_thinking_level("cc/claude-opus-5-5") is None
+        assert mod.detect_thinking_level("openrouter/anthropic/claude-opus-5.5") is None
+    assert server.efforts == []
 
 
 def test_split_writes_five_claude_aliases_and_high_base() -> None:

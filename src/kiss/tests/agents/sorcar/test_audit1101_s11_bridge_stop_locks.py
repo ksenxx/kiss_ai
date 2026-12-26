@@ -33,28 +33,45 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 from collections.abc import Callable
+from types import FrameType
 from typing import NoReturn
 
 import pytest
 
 from kiss.agents.sorcar.chrome_bridge import ChromeBridge
+from kiss.core.locked import locked_call
 from kiss.tests.agents.sorcar.test_chrome_bridge import ExtensionPeer
 from kiss.tests.lock_injection import inject, lock_is_free
 
-_LOCK_FILES = ("chrome_bridge.py", "locked.py")
 
+def _lock_wait(thread: threading.Thread, lock: object) -> FrameType | None:
+    """Return *thread*'s ``locked_call`` frame while it waits to acquire *lock*, else ``None``.
 
-def _waiting_on_a_bridge_lock(thread: threading.Thread) -> bool:
-    """Whether *thread*'s innermost Python frame is a bridge lock acquisition."""
+    The acquire is a C call, so a thread blocked in it has
+    ``locked_call`` as its innermost Python frame, with *lock* as that
+    frame's ``lock``: the frame and its locals decide, not the text of
+    the source line it runs.
+    """
     assert thread.ident is not None
     frame = sys._current_frames().get(thread.ident)
-    if frame is None:
-        return False
-    top = traceback.extract_stack(frame)[-1]
-    line = top.line or ""
-    return top.filename.endswith(_LOCK_FILES) and ("acquire(" in line or line.startswith("with "))
+    if frame is None or frame.f_code is not locked_call.__code__:
+        return None
+    return frame if frame.f_locals.get("lock") is lock else None
+
+
+def _await_lock_wait(
+    thread: threading.Thread, lock: object, other_than: FrameType | None = None
+) -> FrameType:
+    """Wait (5 s at most) for *thread* to wait on *lock* in a frame other than *other_than*."""
+    deadline = time.monotonic() + 5
+    while True:
+        frame = _lock_wait(thread, lock)
+        if frame is not None and frame is not other_than:
+            return frame
+        if time.monotonic() > deadline or not thread.is_alive():
+            _fail("the worker never reached the lock")
+        time.sleep(0.005)
 
 
 def _fail(message: str) -> NoReturn:
@@ -85,18 +102,16 @@ def _stop_while_blocked(
     lock.acquire()  # type: ignore[attr-defined]
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 5
-    while not _waiting_on_a_bridge_lock(thread):
-        if time.monotonic() > deadline:
-            _fail("the worker never reached the lock")
-        time.sleep(0.005)
+    first = _await_lock_wait(thread, lock)
     assert inject(thread) == 1
     if gone_while_held:
         thread.join(3)
         if thread.is_alive():
             _fail("the Stop did not reach the thread while the lock was held")
     else:
-        time.sleep(1)  # longer than an acquire slice: the Stop has been delivered
+        # The Stop has been delivered once the cleanup waits for the lock in
+        # a new acquire (``first`` is kept alive here, so it is not reused).
+        _await_lock_wait(thread, lock, other_than=first)
     lock.release()  # type: ignore[attr-defined]
     thread.join(3)
     if thread.is_alive():

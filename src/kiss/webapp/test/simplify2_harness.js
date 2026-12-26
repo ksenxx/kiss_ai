@@ -9,8 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const {JSDOM, VirtualConsole} = require('jsdom');
 const {installTokenisedCss} = require('./designTokens');
-
-const MEDIA = path.join(__dirname, '..', 'media');
+const {MEDIA, APP_SCRIPTS, APP_STYLES, mediaPath} = require('./mediaFiles');
 
 // The page scripts in the order chat.html loads them.  makePage evals the
 // four the chat always needs plus whatever `extraScripts` names, in this
@@ -35,7 +34,7 @@ const PAGE_SCRIPTS = [
   'appWindow.js',
   'audioPrefs.js',
   'kissSounds.js',
-  'machinesPane.js',
+  ...APP_SCRIPTS,
   'textAutocomplete.js',
   'searchSelect.js',
   'dragDrop.js',
@@ -43,7 +42,16 @@ const PAGE_SCRIPTS = [
   'panelExpand.js',
   'voice.js',
 ];
-const DEFAULT_SCRIPTS = ['panelCopy.js', 'api.js', 'dragDrop.js', 'main.js'];
+// The scripts every page gets: the chat's, and the apps' but the
+// Machines list (machinesPane.js), which a suite names when it wants
+// the list in its window.
+const DEFAULT_SCRIPTS = [
+  'panelCopy.js',
+  'api.js',
+  ...APP_SCRIPTS.filter(name => name !== 'machinesPane.js'),
+  'dragDrop.js',
+  'main.js',
+];
 
 /**
  * Name further page scripts, which chat.html loads in this order right
@@ -136,25 +144,35 @@ function newDom(opts) {
 
 /**
  * Install a recording transport on *win*: `posted` collects every
- * message the page posts and the persisted state starts as
- * *initialState*.
+ * message the page posts (queued, or live while the connection is up:
+ * `setLive(false)` takes it down for `postLive`, which then refuses)
+ * and the persisted state starts as *initialState*.
  *
- * @returns {{posted: Array<object>, getState: Function}} The message
- *   ledger and a reader of the state the page last persisted.
+ * @returns {{posted: Array<object>, getState: Function,
+ *   setLive: Function}} The message ledger, a reader of the state the
+ *   page last persisted, and the switch of the connection.
  */
 function installRecordingTransport(win, initialState) {
   const posted = [];
   let state = initialState;
+  let live = true;
   win.acquireTransport = function () {
     return {
       postMessage: msg => posted.push(msg),
+      postLive: msg => live && posted.push(msg) > 0,
       getState: () => state,
       setState: s => {
         state = s;
       },
     };
   };
-  return {posted, getState: () => state};
+  return {
+    posted,
+    getState: () => state,
+    setLive: value => {
+      live = value;
+    },
+  };
 }
 
 /**
@@ -179,9 +197,10 @@ function installRecordingTransport(win, initialState) {
  *   `sourceUrl` names the eval'd main.js for V8 (`//# sourceURL=…`), which
  *   the `*.coverage.js` gates use to find its coverage entries; an object
  *   names several scripts (`{'main.js': 'x-main.js', 'voice.js': …}`).
- * @returns {{win: object, posted: Array<object>, getState: Function}}
- *   The window, every message the page posted in order, and a reader of
- *   the state the page last persisted through the transport.
+ * @returns {{win: object, posted: Array<object>, getState: Function,
+ *   setLive: Function}} The window, every message the page posted in
+ *   order, a reader of the state the page last persisted through the
+ *   transport, and the switch of its connection (`postLive`).
  */
 function makePage(opts) {
   const {
@@ -192,7 +211,10 @@ function makePage(opts) {
     sourceUrl,
   } = opts || {};
   const win = newDom(opts);
-  const {posted, getState} = installRecordingTransport(win, initialState);
+  const {posted, getState, setLive} = installRecordingTransport(
+    win,
+    initialState,
+  );
 
   if (beforeScripts) beforeScripts(win);
 
@@ -202,19 +224,19 @@ function makePage(opts) {
   const sourceUrls =
     typeof sourceUrl === 'string' ? {'main.js': sourceUrl} : sourceUrl || {};
   for (const name of PAGE_SCRIPTS.filter(n => wanted.includes(n))) {
-    let src = fs.readFileSync(path.join(MEDIA, name), 'utf8');
+    let src = fs.readFileSync(mediaPath(name), 'utf8');
     if (name === 'main.js' && mainSource) src = mainSource(src);
     if (sourceUrls[name]) src += '\n//# sourceURL=' + sourceUrls[name];
     win.eval(src);
   }
 
-  return {win, posted, getState};
+  return {win, posted, getState, setLive};
 }
 
-/** Eval panelCopy.js, api.js, dragDrop.js and main.js into *win*, in that order. */
+/** Eval the scripts every page gets (DEFAULT_SCRIPTS) into *win*, in their order. */
 function loadPageScripts(win) {
-  for (const name of DEFAULT_SCRIPTS) {
-    win.eval(fs.readFileSync(path.join(MEDIA, name), 'utf8'));
+  for (const name of PAGE_SCRIPTS.filter(n => DEFAULT_SCRIPTS.includes(n))) {
+    win.eval(fs.readFileSync(mediaPath(name), 'utf8'));
   }
 }
 
@@ -248,7 +270,7 @@ function makePreloadedPage(tabId) {
 /** Append media/`name` to *win*'s <head> as a <style>, as written. */
 function appendCss(win, name) {
   const styleEl = win.document.createElement('style');
-  styleEl.textContent = fs.readFileSync(path.join(MEDIA, name), 'utf8');
+  styleEl.textContent = fs.readFileSync(mediaPath(name), 'utf8');
   win.document.head.appendChild(styleEl);
 }
 
@@ -333,12 +355,12 @@ function stubMonaco(win, install = true) {
         const revealed = [];
         const model = {
           getAlternativeVersionId: () => version,
+          onDidChangeContent: cb => listeners.push(cb),
           getValue: () => value,
           getLineCount: () => value.split('\n').length,
         };
         const editor = {
           getModel: () => model,
-          onDidChangeModelContent: cb => listeners.push(cb),
           setPosition: pos => revealed.push(pos.lineNumber),
           revealLineInCenter: () => {},
           getDomNode: () => holder,
@@ -503,27 +525,62 @@ function stubRaf(win) {
  */
 function queueRaf(win) {
   const frames = [];
-  // The batch run() is dispatching: a frame of it cancelled by an
-  // earlier frame of the same batch must not run, as in a browser.
-  let running = [];
+  // The ids of the frames not yet run nor cancelled, queued or in a
+  // batch some run() (nested or not) is dispatching: a frame cancelled
+  // by an earlier frame must not run, as in a browser.
+  const pending = new Set();
   let nextId = 0;
   win.requestAnimationFrame = function (cb) {
     const id = ++nextId;
-    frames.push({id, cb, cancelled: false});
+    frames.push({id, cb});
+    pending.add(id);
     return id;
   };
   win.cancelAnimationFrame = function (id) {
     const i = frames.findIndex(f => f.id === id);
     if (i >= 0) frames.splice(i, 1);
-    const f = running.find(r => r.id === id);
-    if (f) f.cancelled = true;
+    pending.delete(id);
   };
   function run() {
-    running = frames.splice(0);
-    for (const f of running) if (!f.cancelled) f.cb();
-    running = [];
+    for (const f of frames.splice(0)) if (pending.delete(f.id)) f.cb();
   }
   return {frames, run};
+}
+
+/**
+ * Load browserTab.js into the jsdom window `win` and mount a view of tab
+ * `tab-1` in its body.  Install the window's stubs (frames, timers,
+ * clock, screen) first.
+ *
+ * @param {object} win The jsdom window.
+ * @returns {{view: object, sent: Array<object>, screen: Element}} the
+ *   view, the messages it has sent so far (copies) and its screen.
+ */
+function mountBrowserTab(win) {
+  win.eval(fs.readFileSync(path.join(MEDIA, 'browserTab.js'), 'utf8'));
+  const sent = [];
+  const view = win.BrowserTabView.create('tab-1', {
+    send: msg => sent.push(JSON.parse(JSON.stringify(msg))),
+  });
+  win.document.body.appendChild(view.el);
+  return {view, sent, screen: view.el.querySelector('.browser-screen')};
+}
+
+/**
+ * The page is hidden, or seen again (*state*: 'hidden' or 'visible'),
+ * as the browser says it: `visibilityState` and `hidden` agree, then
+ * `visibilitychange` fires.
+ */
+function setPageVisibility(win, state) {
+  Object.defineProperty(win.document, 'visibilityState', {
+    configurable: true,
+    get: () => state,
+  });
+  Object.defineProperty(win.document, 'hidden', {
+    configurable: true,
+    get: () => state === 'hidden',
+  });
+  win.document.dispatchEvent(new win.Event('visibilitychange'));
 }
 
 const DESKTOP_QUERY = '(min-width: 900px)';
@@ -642,6 +699,15 @@ function ofType(posted, type) {
   return posted.filter(m => m && m.type === type);
 }
 
+/** The messages of `type` the page posted, as plain objects without the type. */
+function commandsOf(posted, type) {
+  return ofType(posted, type).map(m => {
+    const command = plain(m);
+    delete command.type;
+    return command;
+  });
+}
+
 /** The last message of `type` the page posted, or null. */
 function lastMsg(posted, type) {
   for (let i = posted.length - 1; i >= 0; i -= 1) {
@@ -678,8 +744,14 @@ function typeInto(win, el, value) {
   el.dispatchEvent(new win.Event('input', {bubbles: true}));
 }
 
-/** Whether `el` and every ancestor up to #output is displayed. */
+/**
+ * Whether `el` is in the page and it and every ancestor up to #output
+ * is displayed; a detached element is not.  `el` must be an element: a
+ * missing one throws rather than passing either way.
+ */
 function isDisplayed(win, el) {
+  assert.ok(el && el.nodeType === 1, 'isDisplayed needs an element');
+  if (!win.document.contains(el)) return false;
   for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
     if (win.getComputedStyle(n).getPropertyValue('display').trim() === 'none')
       return false;
@@ -734,7 +806,29 @@ function pickMachine(win, value) {
 }
 
 /**
- * The button of a drop-down of the bottom strip: what the user sees
+ * The model the picker's pill shows, without the U+200E marks
+ * refreshModelLabel adds for its leading truncation.
+ */
+function modelLabel(win) {
+  return byId(win, 'model-name').textContent.replace(/\u200e/g, '');
+}
+
+/** Open the model picker and click the row named exactly *model*. */
+function pickModel(win, model) {
+  click(win, byId(win, 'model-btn'));
+  const item = Array.from(
+    win.document.querySelectorAll('#model-list .model-item'),
+  ).find(
+    el =>
+      el.querySelector('.model-item-name').textContent.replace(/\u200e/g, '') ===
+      model,
+  );
+  assert.ok(item, 'the picker offers ' + model);
+  click(win, item);
+}
+
+/**
+ * The button of a drop-down of the top strip: what the user sees
  * and presses in place of the select `#selectId`, which is never shown
  * (`chat-machine`, `chat-workdir` or `chat-project`).
  */
@@ -922,10 +1016,12 @@ function recordTimers(win, ms) {
 
 /**
  * Run every timer of recordTimers in *timers* that was neither cleared
- * nor fired yet, once: draining the same ledger again runs nothing.
+ * nor fired yet, once: draining the same ledger again runs nothing.  A
+ * timer armed by a callback is not part of the batch (it waits for the
+ * next drain), and one cancelled by an earlier callback stays quiet.
  */
 function fireTimers(timers) {
-  for (const timer of timers) {
+  for (const timer of timers.slice()) {
     if (timer.cleared || timer.fired) continue;
     timer.fired = true;
     timer.fn(...timer.args);
@@ -940,7 +1036,7 @@ function fireTimers(timers) {
  * values are left as written.
  */
 function loadRemoteCss(win, tokens) {
-  for (const name of ['main.css', 'remote-codex.css']) {
+  for (const name of ['main.css', ...APP_STYLES, 'remote-codex.css']) {
     if (tokens) installTokenisedCss(win, name);
     else appendCss(win, name);
   }
@@ -1105,12 +1201,14 @@ function historyTaskPage() {
 /**
  * A jsdom VirtualConsole that counts the page's reloads into *reloads*:
  * jsdom cannot navigate, so every `window.location.reload()` surfaces
- * there as a "Not implemented: navigation" jsdomError.
+ * there as a "Not implemented: navigation" jsdomError.  Any other
+ * jsdomError is printed, not dropped.
  */
 function reloadCountingConsole(reloads) {
   const virtualConsole = new VirtualConsole();
   virtualConsole.on('jsdomError', err => {
     if (/navigation/.test(String(err && err.message))) reloads.push(1);
+    else console.error(err);
   });
   return virtualConsole;
 }
@@ -1318,6 +1416,23 @@ function tabRecord(win, tabId) {
   return win._testApi.openTabs().find(t => t.id === tabId) || null;
 }
 
+/** Assert that no toast (`.kiss-notification`) is on screen `where`. */
+function assertNoToast(win, where) {
+  assert.strictEqual(
+    win.document.querySelectorAll('.kiss-notification').length,
+    0,
+    'no toast ' + where,
+  );
+}
+
+/** The text of the notice `id` of the page; '' when it shows none. */
+function noticeText(win, id) {
+  const notice = win.document.querySelector(
+    '.kiss-notification[data-notification-id="' + id + '"]',
+  );
+  return notice ? notice.textContent : '';
+}
+
 /** The ids on the tab strip (`#tab-list .chat-tab`), in strip order. */
 function stripIds(win) {
   return Array.from(win.document.querySelectorAll('#tab-list .chat-tab'))
@@ -1338,6 +1453,11 @@ function flushMicrotasks() {
 /** Normalize JSON values from another JavaScript realm for strict comparison. */
 function plain(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+/** deepStrictEqual of *actual*, taken through plain, and *expected*. */
+function assertPlainEqual(actual, expected, message) {
+  assert.deepStrictEqual(plain(actual), expected, message);
 }
 
 /** The promptlet panel's rows in display order. */
@@ -1391,9 +1511,12 @@ function statusMetrics(win) {
 
 module.exports = {
   plain,
+  assertPlainEqual,
   promptletRows,
   tabIds,
   tabRecord,
+  assertNoToast,
+  noticeText,
   stripIds,
   makeLaunchedPage,
   storageSnapshot,
@@ -1406,6 +1529,7 @@ module.exports = {
   rowText,
   flushMicrotasks,
   queueRaf,
+  mountBrowserTab,
   showTips,
   MEDIA,
   newDom,
@@ -1427,10 +1551,12 @@ module.exports = {
   captureTimers,
   fireCapturedTimers,
   fakeMatchMedia,
+  setPageVisibility,
   fakeIntervals,
   waitFor,
   withTeardown,
   ofType,
+  commandsOf,
   readyTabId,
   sendWorkDir,
   sendEmptyWorkDir,
@@ -1438,6 +1564,8 @@ module.exports = {
   rowsByTitle,
   answering,
   pickMachine,
+  modelLabel,
+  pickModel,
   stripButton,
   stripLabel,
   lastMsg,

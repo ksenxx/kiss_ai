@@ -42,7 +42,8 @@ const {
   runMenuItem,
   openExplorer,
   explorerRow,
-  showPane,
+  showApp,
+  fileTabs,
   toast,
   question,
   questionButton,
@@ -80,7 +81,7 @@ function machinePage() {
   const {win, posted} = page;
   send(win, {type: 'configData', config: {work_dir: WD}, machine: 'laptop'});
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
-  showPane(win, 'meta-explorer-tab');
+  showApp(win, 'explorer');
   answerListing(win, posted, WD, '', [
     {name: 'foo.py', path: WD + '/foo.py', isDir: false},
     {name: 'sub', path: WD + '/sub', isDir: true},
@@ -116,19 +117,14 @@ async function openFile(win, owner, path, content, token) {
   await sleep(0);
 }
 
-/** The open editors' tabs, in tab order (an array of this realm). */
-function editorTabs(win) {
-  return Array.from(win._testApi.openTabs()).filter(t => t.isContentTab);
-}
-
 /** The paths of the open editors, in tab order. */
 function editorPaths(win) {
-  return editorTabs(win).map(t => t.contentPath);
+  return fileTabs(win).map(t => t.contentPath);
 }
 
 /** The text in the one editor of *path*, brought on screen. */
 function editorText(win, created, path) {
-  const open = editorTabs(win).filter(t => t.contentPath === path);
+  const open = fileTabs(win).filter(t => t.contentPath === path);
   assert.strictEqual(open.length, 1, 'one editor of ' + path);
   win._testApi.switchToTab(open[0].id);
   // An open tab's view stays in the page, hidden unless it is the one shown.
@@ -142,6 +138,7 @@ function editorText(win, created, path) {
 
 /** Rename... the entry at *path* to *name*; returns the fsAction sent. */
 function renameEntry(win, posted, path, name) {
+  showApp(win, 'explorer');
   const row = explorerRow(win, path);
   runMenuItem(win, row, 'Rename...');
   const input = row.querySelector('input.explorer-input');
@@ -159,6 +156,8 @@ function questionRow(win, path) {
   let at = path;
   let row = explorerRow(win, at);
   while (!row || row.closest('.explorer-kids[hidden]')) {
+    // '' slices to '' for ever: a tree that shows none of *path*'s folders.
+    assert.ok(at.lastIndexOf('/') > 0, 'the tree shows a folder of ' + path);
     at = at.slice(0, at.lastIndexOf('/'));
     row = explorerRow(win, at);
   }
@@ -233,7 +232,7 @@ function unsavedQuestion(win, path) {
  * is asked in the editor's own view, under its Save bar.
  */
 function closeQuestion(win, path) {
-  const tab = editorTabs(win).find(t => t.contentPath === path);
+  const tab = fileTabs(win).find(t => t.contentPath === path);
   const asked = question(win, 'close-dirty-' + tab.id);
   if (!asked) return null;
   assert.ok(
@@ -278,6 +277,7 @@ async function main() {
       version: 'v1',
     });
     await sleep(0);
+    showApp(win, 'explorer');
     runMenuItem(win, explorerRow(win, WD + '/a.txt'), 'Cut');
     runMenuItem(win, explorerRow(win, WD + '/dir'), 'Paste');
     const move = ofType(posted, 'fsAction').pop();
@@ -288,7 +288,7 @@ async function main() {
       ok: true,
       path: WD + '/dir/a.txt',
     });
-    const tab = win._testApi.openTabs().find(t => t.isContentTab);
+    const [tab] = fileTabs(win);
     assert.strictEqual(tab.contentPath, WD + '/dir/a.txt');
     assert.strictEqual(tab.title, 'a.txt');
     // Pasted into the folder it is in, the file stays, and so does its
@@ -360,12 +360,7 @@ async function main() {
     await sleep(0);
     const bar = win.document.querySelector('.content-save-bar');
     const rename = (from, to) => {
-      const row = explorerRow(win, WD + '/' + from);
-      runMenuItem(win, row, 'Rename...');
-      const input = row.querySelector('input.explorer-input');
-      input.value = to;
-      key(win, input, 'Enter');
-      const token = ofType(posted, 'fsAction').pop().token;
+      const {token} = renameEntry(win, posted, WD + '/' + from, to);
       send(win, {type: 'fsResult', token, ok: true, path: WD + '/' + to});
       answerListing(win, posted, WD, '', [
         {name: to, path: WD + '/' + to, isDir: false},
@@ -384,6 +379,95 @@ async function main() {
     assert.strictEqual(rename('a.HTM', 'a.txt'), null, 'no longer one');
     assert.ok(
       bar.querySelector('.content-save-path').textContent.includes('a.txt'),
+    );
+    win.close();
+  });
+
+  await test('a renamed file shown without its text (a file card, a player) is read again under its new name', async () => {
+    const {win, posted} = makePage();
+    openExplorer(win, posted, [
+      {name: 'a.bin', path: WD + '/a.bin', isDir: false},
+      {name: 'v.mp4', path: WD + '/v.mp4', isDir: false},
+    ]);
+    const owner = win._testApi.getActiveTabId();
+    const reply = (name, fields) =>
+      send(win, {
+        type: 'fileContent',
+        tabId: owner,
+        path: WD + '/' + name,
+        name,
+        ...fields,
+      });
+    reply('a.bin', {
+      unsupported: true,
+      url: '/file/old-ticket',
+      mime: 'application/octet-stream',
+    });
+    reply('v.mp4', {binary: true, url: '/file/old-video', mime: 'video/mp4'});
+    await sleep(0);
+    const rename = (from, to) => {
+      const token = renameEntry(win, posted, WD + '/' + from, to).token;
+      send(win, {type: 'fsResult', token, ok: true, path: WD + '/' + to});
+      const reload = ofType(posted, 'openFile').pop();
+      assert.strictEqual(
+        reload.path,
+        WD + '/' + to,
+        'the file is read again under its new path',
+      );
+      assert.ok(reload.token.startsWith('reload:'));
+      return reload.token;
+    };
+    const card = () => win.document.querySelector('.content-file-info');
+    // Until the new read answers, and when it fails, the old reply's
+    // name and /file/ link are gone: Download asks for the new path.
+    const pending = rename('a.bin', 'new.bin');
+    for (const step of ['pending', 'failed']) {
+      assert.strictEqual(
+        card().querySelector('.content-file-info-name').textContent,
+        'new.bin',
+        step,
+      );
+      assert.strictEqual(
+        win.document.querySelector('a.content-file-info-btn'),
+        null,
+        step,
+      );
+      // Nor does it claim a read is under way: the read may fail.
+      assert.strictEqual(
+        card().querySelector('.content-file-info-note').textContent,
+        'Renamed. Reload it from disk if it does not show.',
+        step,
+      );
+      if (step === 'pending')
+        reply('new.bin', {token: pending, error: 'read failed'});
+    }
+    click(win, card().querySelector('button.content-file-info-btn'));
+    const bytes = ofType(posted, 'openFile').pop();
+    assert.deepStrictEqual(
+      [bytes.path, bytes.download],
+      [WD + '/new.bin', true],
+    );
+    reply('new.bin', {
+      token: bytes.token,
+      unsupported: true,
+      url: '/file/new-ticket',
+      mime: 'application/octet-stream',
+    });
+    assert.strictEqual(
+      card().querySelector('a.content-file-info-btn').getAttribute('href'),
+      '/file/new-ticket?download=1',
+    );
+    reply('w.mp4', {
+      token: rename('v.mp4', 'w.mp4'),
+      binary: true,
+      url: '/file/new-video',
+      mime: 'video/mp4',
+    });
+    assert.deepStrictEqual(editorPaths(win), [WD + '/new.bin', WD + '/w.mp4']);
+    const players = win.document.querySelectorAll('.content-media');
+    assert.deepStrictEqual(
+      Array.from(players, p => p.getAttribute('src')),
+      ['/file/new-video'],
     );
     win.close();
   });
@@ -410,6 +494,7 @@ async function main() {
     ]);
     assert.strictEqual(editorText(win, created, WD + '/b.txt'), 'a text');
     // Cut + Paste into dir, Replace: likewise.
+    showApp(win, 'explorer');
     listFolder(win, posted, WD, [
       {name: 'b.txt'},
       {name: 'dir', isDir: true},
@@ -446,7 +531,7 @@ async function main() {
     const owner = win._testApi.getActiveTabId();
     const sent = () => ofType(posted, 'fsAction').length;
     const closeQuestions = () =>
-      editorTabs(win).filter(t => closeQuestion(win, t.contentPath));
+      fileTabs(win).filter(t => closeQuestion(win, t.contentPath));
     await openFile(win, owner, WD + '/a.txt', 'a text');
     await openFile(win, owner, WD + '/b.txt', 'b text');
     created[0].editor._type('a edited');
@@ -454,8 +539,9 @@ async function main() {
     // Both with unsaved edits.  Replace: b.txt's are asked about first,
     // and nothing is sent meanwhile.
     renameEntry(win, posted, WD + '/a.txt', 'b.txt');
-    pressReplace(win, posted, WD + '/b.txt');
     const before = sent();
+    pressReplace(win, posted, WD + '/b.txt');
+    assert.strictEqual(sent(), before, 'Replace asks before it replaces');
     let asked = unsavedQuestion(win, WD + '/b.txt');
     assert.strictEqual(
       asked.querySelector('.inline-question-text').textContent,
@@ -690,6 +776,7 @@ async function main() {
     await openFile(win, owner, REAL + '/b.txt', 'b text');
     // b.txt cut and a.txt's Delete confirmed while the tree lists the
     // link; b.txt is asked about too, and that question left open.
+    showApp(win, 'explorer');
     runMenuItem(win, explorerRow(win, WD + '/alias/b.txt'), 'Cut');
     runMenuItem(win, explorerRow(win, WD + '/alias/a.txt'), 'Delete');
     const aRow = explorerRow(win, WD + '/alias/a.txt');
@@ -732,12 +819,8 @@ async function main() {
   await test('Rename... of a folder keeps it in its parent', async () => {
     const {win, posted} = makePage();
     openExplorer(win, posted, [{name: 'src', path: WD + '/src', isDir: true}]);
-    const row = explorerRow(win, WD + '/src');
-    runMenuItem(win, row, 'Rename...');
-    const input = row.querySelector('input.explorer-input');
-    input.value = 'lib';
-    key(win, input, 'Enter');
-    const [rename] = ofType(posted, 'fsAction');
+    const rename = renameEntry(win, posted, WD + '/src', 'lib');
+    assert.strictEqual(ofType(posted, 'fsAction').length, 1);
     assert.strictEqual(rename.action, 'rename');
     assert.strictEqual(rename.path, WD + '/src');
     assert.strictEqual(rename.dest, WD + '/lib');
@@ -841,17 +924,18 @@ async function main() {
     assert.strictEqual(asks(), 1);
     for (let i = 0; i < 3; i++) send(win, {type: 'status', running: false});
     assert.strictEqual(asks(), 1, 'the repaints ask nothing more');
-    send(win, BOX_DIRS);
-    send(win, {type: 'status', running: false});
-    assert.strictEqual(asks(), 1);
-    // An outage swallows a reply: the reconnected page asks again.
+    // An outage swallows the reply still owed: the reconnected page asks
+    // again, once (without the outage the ask in flight gates a new one).
     pickMachine(win, '');
     send(win, {type: 'daemonStatus', connected: false});
     send(win, {type: 'daemonStatus', connected: true});
     send(win, {type: 'machines', machines: MACHINES, checkedAt: 2});
-    const sent = asks();
+    assert.strictEqual(asks(), 1);
     pickMachine(win, 'gpu-box');
-    assert.ok(asks() > sent, 'asked again after the outage');
+    assert.strictEqual(asks(), 2, 'asked again after the outage');
+    send(win, BOX_DIRS);
+    send(win, {type: 'status', running: false});
+    assert.strictEqual(asks(), 2, 'the answered machine is asked nothing more');
     win.close();
   });
 

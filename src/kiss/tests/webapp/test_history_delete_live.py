@@ -12,13 +12,14 @@ or its sidebar closed.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
 
 from kiss.agents.sorcar import persistence
-from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.conftest import goto_retrying_network_change, reload_retrying_network_change
 from kiss.tests.server.test_content_tab_file_links import _ServerHarness
 from kiss.tests.webapp.test_content_tab_file_links import _wait_ready
 
@@ -56,7 +57,7 @@ def _chat(harness: _ServerHarness, title: str, tasks: int = 1) -> tuple[str, lis
 
 
 def _db_count(sql: str, *params: object) -> int:
-    with sqlite3.connect(str(persistence._DB_PATH)) as db:
+    with contextlib.closing(sqlite3.connect(str(persistence._DB_PATH))) as db:
         return int(db.execute(sql, params).fetchone()[0])
 
 
@@ -181,9 +182,16 @@ def test_deletes_leave_every_sidebar_and_the_database(harness) -> None:
         watcher.evaluate("() => document.getElementById('menu-btn').click()")
         _wait_sidebar(watcher, lambda s: hidden not in s["chats"] and pair in s["chats"])
 
-        # A reload paints the cached list first: none of the deleted chats.
-        watcher.reload()
+        # A reload paints the kept page one first (paintCachedHistory):
+        # none of the deleted chats or projects is in it, nor in the
+        # list the reply paints over it.
+        deleted = {lone, in_x, watched, hidden}
+        cached = watcher.evaluate("() => localStorage.getItem('sorcar-history-page1')")
+        assert in_y in cached and pair in cached
+        assert not [c for c in deleted if c in cached] and "ProjY" not in cached
+        reload_retrying_network_change(watcher)
         _wait_ready(watcher)
         state = _wait_sidebar(watcher, lambda s: pair in s["chats"])
-        assert not {lone, in_x, watched, hidden} & set(state["chats"])
+        listed = set(state["chats"]).union(*state["projects"].values())
+        assert not deleted & listed and "ProjY" not in state["projects"]
         browser.close()

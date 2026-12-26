@@ -59,13 +59,16 @@ import logging
 import os
 import stat
 import tempfile
-from collections.abc import Iterable
-from contextlib import suppress
+import threading
+import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from kiss.core import pqc, singularity
+from kiss.core.file_lock import exclusive_file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +77,26 @@ _PROBE = b"kiss-key-pair"
 
 _NO_LINK = getattr(os, "O_NOFOLLOW", 0)
 """The flag that makes ``os.open`` fail on a symbolic link instead of opening what it names."""
+
+_HELD = threading.local()
+"""``locks``: the lock files of machine keys that this thread holds (:func:`holding_keys`)."""
+
+_KEY_FILES = ("machine.kem.pub", "machine.kem", "machine.sig.pub", "machine.sig")
+"""The four files of ``keys/``, in the order they are read."""
+
+_SETTLED_NS = 2_000_000_000
+"""How long ago the key files must have changed last for their keys to be kept.
+
+A file system stamps a change with the time of its own clock: every
+few milliseconds on most, every two seconds on FAT.  A file changed
+twice within one tick, with the same size, has the stamps of the first
+change.  Keys read that soon after a change are not kept
+(:func:`machine_keys`): every change after a kept reading shows.
+"""
+
+_Stamps = tuple[tuple[int, int, int, int, int], ...]
+"""The revision of the four key files: device, inode, size, and the times of the last
+change to the content and to the inode, of each."""
 
 
 @dataclass(frozen=True)
@@ -195,21 +218,77 @@ def _private_bytes(path: Path) -> bytes:
         return file.read()
 
 
-def machine_keys(keys: Path, make: bool = True) -> MachineKeys:
+_kept: dict[Path, tuple[_Stamps, MachineKeys]] = {}
+"""The keys last read from each ``keys/`` folder, with the revision of the files they were."""
+
+
+def _stamps(keys: Path) -> _Stamps | None:
+    """Return the revision of the four key files of *keys*; ``None`` unless all are private files.
+
+    From one ``lstat`` of each name, which reads no file.  A name that
+    is missing, a link, another account's or open to other accounts
+    has no revision: the reading that follows tells what is wrong with
+    it (:func:`_private_bytes`).
+    """
+    stamps = []
+    try:
+        for name in _KEY_FILES:
+            status = os.lstat(keys / name)
+            _require_private(keys / name, status, "file")
+            stamps.append((
+                status.st_dev, status.st_ino, status.st_size,
+                status.st_mtime_ns, status.st_ctime_ns,
+            ))
+    except OSError:
+        return None
+    return tuple(stamps)
+
+
+def machine_keys(keys: Path, make: bool = True, wait: float | None = None) -> MachineKeys:
     """Return the machine's keys in the folder *keys*, which a machine without it gets here.
 
     The name of the folder is put on disk before its keys are used,
     whoever made them: a store sealed to keys that a power failure took
     away would never open again.
 
+    The four files are read while *keys* names one folder.  The renewal
+    of the keys (``src/kiss/scripts/renew_machine_keys.py``) moves the
+    folder away and another into its place: a caller it overtakes reads
+    again, so that nobody gets the sealing pair of the keys that were
+    with the signing pair of the new ones, and one that makes keys
+    waits for the new ones meanwhile (:func:`keys_lock`).  The keys
+    returned are those of the moment: a caller that seals with them
+    what must still open after a renewal puts it in place under that
+    lock, and only while the folder still holds them
+    (:func:`holding_keys`, :func:`holds_keys`).
+
+    Reading the keys proves both pairs, which takes two milliseconds
+    (a signature, mostly), and a daemon asks for them at every
+    handshake of a machine link.  So the keys that were read are kept
+    for as long as the four files are the ones they were read from:
+    every call still looks at the machine home, the folder and the
+    four names (whose they are, who else may reach them, that none is
+    a link), and reads and proves the keys again when a file's
+    device, inode, size or one of its two times has changed.  The
+    keys of files that have changed are let go of at once, and keys
+    read less than :data:`_SETTLED_NS` after their files changed are
+    not kept.  The kept keys are those of one such reading, and the
+    files of a folder moved into the place of theirs are other files:
+    a renewal is a change like any other.
+
     Args:
         keys: ``keys/`` of a machine home.
         make: ``False`` for a caller that only opens what was sealed:
             nothing is made or changed for it, neither keys nor the
-            machine home, and a machine without keys is a
-            ``FileNotFoundError``.
+            machine home, and a machine without keys, or with none in
+            place while they are renewed, is a ``FileNotFoundError``.
+        wait: The most seconds to wait, while no keys are in place, for
+            whoever makes them or renews them; ``None`` waits until
+            they are, as a process does that cannot go on without them.
 
     Raises:
+        TimeoutError: No keys were in place, and the lock of whoever
+            makes or renews them was another's, for longer than *wait*.
         kiss.core.pqc.Unavailable: This machine cannot make such keys.
         kiss.core.pqc.Tampered: A public key is not the one of its private seed.
         PermissionError: The machine home is not a folder of this account,
@@ -220,48 +299,136 @@ def machine_keys(keys: Path, make: bool = True) -> MachineKeys:
     """
     if make:
         private_home(keys.parent)
-        if not (keys / "machine.kem").exists():
-            _make_machine_keys(keys)
-        sync_folder(keys.parent)
-    _require_private(keys, os.lstat(keys), "folder")
-    kem, kem_seed, sig, sig_seed = (
-        _private_bytes(keys / name)
-        for name in ("machine.kem.pub", "machine.kem", "machine.sig.pub", "machine.sig")
-    )
+    while True:
+        if make:
+            if not (keys / "machine.kem").exists():
+                _make_machine_keys(keys, wait)
+            sync_folder(keys.parent)
+        try:
+            folder = os.lstat(keys)
+        except FileNotFoundError:
+            if not make:
+                raise
+            continue  # moved away since the look above: the next round waits for the new keys
+        _require_private(keys, folder, "folder")
+        now = time.time_ns()
+        stamps = _stamps(keys)
+        kept = _kept.get(keys)
+        if kept is not None and kept[0] == stamps:
+            return kept[1]
+        _kept.pop(keys, None)
+        try:
+            kem, kem_seed, sig, sig_seed = (_private_bytes(keys / name) for name in _KEY_FILES)
+        except FileNotFoundError:
+            if _in_place(keys, folder):
+                raise
+            continue
+        if _in_place(keys, folder):
+            break
     seal, sign = pqc.SealKey(kem, kem_seed), pqc.SignKey(sig, sig_seed)
     require_pair(seal, "keys/machine.kem.pub")
     try:
         pqc.sign(sign, b"", _PROBE)
     except ValueError as error:
         raise pqc.Tampered("keys/machine.sig.pub is not the public key of its seed") from error
-    return MachineKeys(seal, sign)
+    loaded = MachineKeys(seal, sign)
+    if stamps is not None and max(max(stamp[3:]) for stamp in stamps) + _SETTLED_NS < now:
+        _kept[keys] = stamps, loaded
+    return loaded
 
 
-def _make_machine_keys(keys: Path) -> None:
+def _in_place(keys: Path, folder: os.stat_result) -> bool:
+    """Whether *keys* still names the folder that had the status *folder*: nothing moved it away."""
+    try:
+        return os.path.samestat(os.lstat(keys), folder)
+    except FileNotFoundError:
+        return False
+
+
+def keys_lock(keys: Path) -> Path:
+    """Return the lock file held by whoever makes the folder of machine keys *keys* or moves it.
+
+    ``.keys.lock`` in the machine home for its ``keys/``: the renewal of
+    the keys (``src/kiss/scripts/renew_machine_keys.py``) holds it from
+    its first step to its last, so that a process that wants the keys
+    while none are in place waits for the new ones instead of making a
+    pair of its own, and one that has sealed with them waits before it
+    puts that in place (:func:`holding_keys`).
+    """
+    return keys.parent / f".{keys.name}.lock"
+
+
+@contextmanager
+def holding_keys(keys: Path, timeout: float | None = None) -> Iterator[None]:
+    """Hold the lock of the folder of machine keys *keys* for the block (:func:`keys_lock`).
+
+    For whoever makes the folder or moves it, and for whoever puts in
+    place what it sealed with the keys of the folder
+    (:func:`kiss.core.key_store.write`): no renewal replaces the keys
+    during the block, so what :func:`holds_keys` says at its start
+    holds to its end.  A thread that holds the lock already goes on:
+    the renewal seals the stores of guests while it holds it.
+
+    Args:
+        keys: ``keys/`` of a machine home.
+        timeout: The most seconds to wait for whoever holds the lock;
+            ``None`` waits until it is free, as a process does that
+            cannot go on without the keys.
+
+    Raises:
+        TimeoutError: The lock was another's for longer than *timeout*.
+    """
+    lock = os.path.realpath(keys_lock(keys))
+    held: set[str] = _HELD.__dict__.setdefault("locks", set())
+    if lock in held:
+        yield
+        return
+    with exclusive_file_lock(Path(lock), timeout=timeout):
+        try:
+            held.add(lock)
+            yield
+        finally:
+            held.discard(lock)
+
+
+def holds_keys(keys: Path, machine: MachineKeys) -> bool:
+    """Return whether the folder *keys* holds the keys *machine*: no renewal has replaced them.
+
+    Args:
+        keys: ``keys/`` of a machine home.
+        machine: Keys that :func:`machine_keys` returned for that folder.
+    """
+    try:
+        found = [(keys / name).read_bytes() for name in ("machine.kem.pub", "machine.sig.pub")]
+    except FileNotFoundError:
+        return False
+    return found == [machine.seal.public, machine.sign.public]
+
+
+def _make_machine_keys(keys: Path, wait: float | None) -> None:
     """Make the folder *keys* with two new key pairs: whole, or not at all.
 
     The four files are written into a folder beside it, which then takes
-    its name.  Nobody ever reads some of them, and of two makers at once
-    (two daemons on one machine home) one wins: the other finds the
-    winner's keys in the way of its own and leaves them.  Nothing else
-    that goes wrong is taken for that.
+    its name.  Makers take turns (:func:`holding_keys`), each waiting
+    *wait* seconds at most for its own: of two at once (two daemons on
+    one machine home) the second finds the first one's keys and leaves
+    them.
     """
     from kiss.core.utils import rmtree_force
 
-    staged = Path(tempfile.mkdtemp(prefix="keys.new-", dir=keys.parent))
-    try:
-        seal, sign = pqc.new_seal_key(), pqc.new_sign_key()
-        write_durably(staged / "machine.kem", [cast(bytes, seal.seed)])
-        write_durably(staged / "machine.kem.pub", [seal.public])
-        write_durably(staged / "machine.sig", [cast(bytes, sign.seed)])
-        write_durably(staged / "machine.sig.pub", [sign.public])
+    with holding_keys(keys, wait):
+        if (keys / "machine.kem").exists():
+            return
+        staged = Path(tempfile.mkdtemp(prefix="keys.new-", dir=keys.parent))
         try:
+            seal, sign = pqc.new_seal_key(), pqc.new_sign_key()
+            write_durably(staged / "machine.kem", [cast(bytes, seal.seed)])
+            write_durably(staged / "machine.kem.pub", [seal.public])
+            write_durably(staged / "machine.sig", [cast(bytes, sign.seed)])
+            write_durably(staged / "machine.sig.pub", [sign.public])
             os.rename(staged, keys)
-        except OSError:
-            if not (keys / "machine.kem").exists():
-                raise
-    finally:
-        rmtree_force(staged)
+        finally:
+            rmtree_force(staged)
 
 
 @singularity.takes_over("multiuser.user_key")
@@ -363,6 +530,12 @@ def stage_durably(path: Path, parts: Iterable[bytes]) -> Path:
     under its name, of an earlier try or of somebody else, a file or a
     link, is deleted and never written to.  If one of the parts cannot
     be had or written, the file is deleted at once.
+
+    One writer of *path* at a time, which is the caller's to see to (a
+    lock of the store, of the user or of the home that *path* is in):
+    the name of the file is the same for all, so that a writer that was
+    cut short leaves one file, which the next deletes.  A second writer
+    meanwhile would delete what the first has written here.
 
     Args:
         path: The file to replace, or to make.

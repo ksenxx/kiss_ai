@@ -10,20 +10,34 @@ No mocks, patches, fakes, or test doubles. All tests use real objects.
 from __future__ import annotations
 
 import queue
-import subprocess
 import threading
-import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from kiss.agents.sorcar import persistence as th
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.conftest import (
+    admitted,
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
+    run_recording,
+)
+from kiss.tests.server.pause import Pause
 
 
-def _git(tmpdir: str, *args: str) -> None:
-    """Run a git command in tmpdir."""
-    subprocess.run(["git", *args], cwd=tmpdir, capture_output=True, check=True)
+@pytest.fixture
+def private_db(tmp_path: Path) -> Iterator[None]:
+    """Run the test against a private history database, restored after the call phase."""
+    saved = redirect_persistence(tmp_path)
+    try:
+        yield
+    finally:
+        restore_persistence(saved)
 
 
 class TestUserAnswerDrain:
@@ -31,10 +45,8 @@ class TestUserAnswerDrain:
 
     def test_user_answer_drains_stale(self) -> None:
         """Pre-filling a task queue before userAnswer should drain stale item."""
-        import queue as queue_mod
-
         server = AgentServer()
-        q: queue_mod.Queue[str] = queue_mod.Queue(maxsize=1)
+        q: queue.Queue[str] = queue.Queue(maxsize=1)
         q.put("stale")
         state = agent_state.AgentState(
             "task-7", tab_id="7", server_owned=True, is_task_active=True,
@@ -51,121 +63,86 @@ class TestUserAnswerDrain:
         assert answer == "new"
 
 
-class TestResumeSessionWithTask:
-    """Cover resumeSession handler calling _replay_session (line 179)."""
+@pytest.mark.usefixtures("private_db")
+class TestResumeSessionWithEvents:
+    """Cover the resumeSession command replaying a recorded session (lines 554-555)."""
 
-    def test_resume_session_with_task(self) -> None:
-        """resumeSession with a non-empty chatId calls _replay_session."""
-        server = AgentServer()
-        events: list[dict[str, object]] = []
-        orig = server.printer.broadcast
+    def test_resume_session_replays_recorded_events(self) -> None:
+        """resumeSession with a chatId and a tabId broadcasts the task's recorded events."""
+        task_id, chat_id = th._add_task("test-replay-session-task", chat_id="0")
+        test_events: list[dict[str, Any]] = [
+            {"type": "text_delta", "text": "hello"},
+            {"type": "result", "summary": "done"},
+        ]
+        for ev in test_events:
+            th._append_chat_event(ev, task_id=task_id)
 
-        def capture(ev: dict[str, object]) -> None:
-            events.append(ev)
-            orig(ev)
-
-        server.printer.broadcast = capture  # type: ignore[assignment]
+        server, captured = make_capturing_server()
         server._handle_command(
-            {"type": "resumeSession", "chatId": "999999"}
+            {"type": "resumeSession", "chatId": chat_id, "tabId": "tab-replay"}
         )
-        err = [e for e in events if e.get("type") == "error"]
-        assert len(err) == 0
 
-
-class TestReplaySessionWithEvents:
-    """Cover successful _replay_session path (lines 554-555)."""
-
-    def test_replay_session_with_recorded_events(self, tmp_path: Path) -> None:
-        """_replay_session broadcasts task_events when events exist."""
-        orig_dir = th._KISS_DIR
-        orig_db = th._DB_PATH
-        try:
-            th._KISS_DIR = tmp_path
-            th._DB_PATH = tmp_path / "history.db"
-
-            task_text = "test-replay-session-task"
-            task_id, chat_id = th._add_task(task_text, chat_id="0")
-            test_events: list[dict[str, object]] = [
-                {"type": "text_delta", "text": "hello"},
-                {"type": "result", "summary": "done"},
-            ]
-            for ev in test_events:
-                th._append_chat_event(ev, task_id=task_id)
-
-            server = AgentServer()
-            captured: list[dict[str, object]] = []
-            orig_broadcast = server.printer.broadcast
-
-            def capture(ev: dict[str, object]) -> None:
-                captured.append(ev)
-                orig_broadcast(ev)
-
-            server.printer.broadcast = capture  # type: ignore[assignment]
-
-            server._replay_session(chat_id, tab_id="tab-replay")
-
-            task_ev = [e for e in captured if e.get("type") == "task_events"]
-            assert len(task_ev) == 1
-            ev_list = task_ev[0].get("events", [])
-            assert isinstance(ev_list, list)
-            # The synthesized task_settings event leads the replay.
-            assert len(ev_list) == 3
-            assert ev_list[0].get("type") == "task_settings"
-        finally:
-            close_db()
-            th._KISS_DIR = orig_dir
-            th._DB_PATH = orig_db
+        task_ev = [e for e in captured if e.get("type") == "task_events"]
+        assert len(task_ev) == 1
+        assert str(task_ev[0].get("task_id")) == str(task_id)
+        ev_list = task_ev[0].get("events", [])
+        assert isinstance(ev_list, list)
+        # The synthesized task_settings event leads the replay.
+        assert ev_list[0].get("type") == "task_settings"
+        assert [
+            {k: e.get(k) for k in recorded} for e, recorded in zip(ev_list[1:], test_events)
+        ] == test_events
+        assert len(ev_list) == 3
+        assert not [e for e in captured if e.get("type") == "error"]
 
 
 class TestAwaitUserResponseLoop:
     """Cover _await_user_response loop continuing (466->462)."""
 
     def test_await_user_response_delayed(self) -> None:
-        """Answer arriving after first timeout iteration covers loop branch."""
-        import queue as queue_mod
-
+        """An answer put only after a timed-out ``get`` is returned by the next one."""
         server = AgentServer()
         stop_event = threading.Event()
-        server.printer._thread_local.stop_event = stop_event
-        server.printer._thread_local.task_id = "42"
-        q: queue_mod.Queue[str] = queue_mod.Queue(maxsize=1)
-        state = agent_state.AgentState(
-            "42", tab_id="42", server_owned=True, is_task_active=True,
-        )
-        state.user_answer_queue = q
-        agent_state.register(state)
-        server.printer.subscribe_tab("42", "42")
+        q: queue.Queue[str] = queue.Queue(maxsize=1)
+        gets: list[None] = []
+        result: list[str] = []
+        errors: list[BaseException] = []
 
-        def delayed_answer() -> None:
-            time.sleep(1.0)
-            q.put("delayed")
+        def second_get(frame_locals: dict[str, Any]) -> bool:
+            if frame_locals.get("self") is q:
+                gets.append(None)
+            return len(gets) == 2
 
-        t = threading.Thread(target=delayed_answer, daemon=True)
-        t.start()
-        try:
-            result = server._await_user_response(q)
-        finally:
-            agent_state.unregister(state.task_id, state)
-            server.printer._thread_local.task_id = ""
-        assert result == "delayed"
-        t.join(timeout=2)
+        def wait_for_answer() -> None:
+            server.printer._thread_local.stop_event = stop_event
+            result.append(server._await_user_response(q))
+
+        with Pause(queue.Queue.get.__code__, second_get) as pause:
+            worker = threading.Thread(
+                target=run_recording, args=(wait_for_answer, errors), daemon=True,
+            )
+            worker.start()
+            try:
+                assert pause.paused.wait(30), "the wait never polled the queue twice"
+                q.put_nowait("delayed")
+                pause.release()
+                worker.join(30)
+            finally:
+                stop_event.set()
+                pause.release()
+                worker.join(30)
+        assert not worker.is_alive()
+        assert not pause.expired
+        assert errors == []
+        assert result == ["delayed"]
 
 
 class TestRunTaskDrain:
-    """Cover drain of stale answers at start of _run_task_inner (lines 268-269)."""
+    """Cover the fresh answer queue at start of a run (lines 268-269)."""
 
     def test_run_task_creates_fresh_queue(self) -> None:
-        """Each task gets a fresh user_answer queue (RC8 fix)."""
-        server = AgentServer()
-        captured: list[dict[str, object]] = []
-        orig = server.printer.broadcast
-
-        def cap(ev: dict[str, object]) -> None:
-            captured.append(ev)
-            orig(ev)
-
-        server.printer.broadcast = cap  # type: ignore[assignment]
-
+        """Each task gets a fresh, empty user_answer queue (RC8 fix)."""
+        server, captured = make_capturing_server()
         tab_id = "1"
         stale_q: queue.Queue[str] = queue.Queue(maxsize=1)
         stale_q.put("stale-answer")
@@ -175,23 +152,23 @@ class TestRunTaskDrain:
         prev.user_answer_queue = stale_q
         agent_state.register(prev)
 
+        cmd = {
+            "type": "run",
+            "prompt": "test drain",
+            "model": "nonexistent-model",
+            "tabId": tab_id,
+        }
         try:
-            server._handle_command({
-                "type": "run",
-                "prompt": "test drain",
-                "model": "nonexistent-model",
-                "tabId": tab_id,
-            })
-
-            state = agent_state.find_by_tab(tab_id)
-            thread = state.task_thread if state is not None else None
-            if thread:
-                thread.join(timeout=30)
+            # The run's own state is taken right after admission; on exit,
+            # pass or fail, its worker is released, joined and its state
+            # unregistered (the failing model ends the run at once).
+            with admitted(server, cmd, stop=False) as state:
+                fresh = state.user_answer_queue
+                assert fresh is not None and fresh is not stale_q
+                assert fresh.empty()
+                assert stale_q.get_nowait() == "stale-answer"
         finally:
-            with agent_state.STATE_LOCK:
-                for st in agent_state.snapshot():
-                    if st.tab_id == tab_id:
-                        agent_state.unregister(st.task_id, st)
+            agent_state.unregister(prev.task_id, prev)
 
         status_events = [
             e for e in captured

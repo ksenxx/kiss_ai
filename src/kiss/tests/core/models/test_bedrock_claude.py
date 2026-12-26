@@ -31,24 +31,41 @@ Run with::
 from __future__ import annotations
 
 import base64
+import functools
+import http.server
 import json
+import logging
 import os
+import re
 import struct
+import subprocess
+import sys
+import threading
+import time
 import zlib
+from collections.abc import Callable
+from concurrent import futures
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import anthropic
 import pytest
+from botocore.session import Session
 
 from kiss.agents.sorcar.sorcar_agent import _model_family
 from kiss.core import config as config_module
-from kiss.core.models import model_info
+from kiss.core import stop_signal
+from kiss.core.kiss_error import KISSError
+from kiss.core.models import aws_credentials, codex_model, model_info
 from kiss.core.models.anthropic_model import AnthropicModel
+from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+from kiss.core.processes import pid_alive
 from kiss.core.user_config import API_KEY_ENV_VARS, get_current_api_keys
 from kiss.core.utils import config_to_dict
-from kiss.server.autocomplete import ranked_function_calling_models
+from kiss.server.autocomplete import model_picker_sort_key, ranked_function_calling_models
 from kiss.server.helpers import model_vendor
-from kiss.tests.conftest import executor_of
+from kiss.tests.conftest import executor_of, posix_only, wait_for
 from kiss.tests.core.models.anthropic_sse_harness import (
     ScriptedAnthropicServer,
     text_message_stream,
@@ -196,7 +213,7 @@ def test_unknown_bedrock_name_is_not_known_and_unpriced() -> None:
     name = "bedrock/anthropic.claude-nope-9-v1:0"
     assert not model_info.is_known_model(name)
     assert model_info.bedrock_model_id(name) == "anthropic.claude-nope-9-v1:0"
-    with pytest.raises(Exception):
+    with pytest.raises(KISSError, match=f"Cannot calculate budget for unknown model '{name}'"):
         model_info.calculate_cost(name, 10, 10)
 
 
@@ -323,7 +340,8 @@ def test_picker_groups_bedrock_models_contiguously(monkeypatch, tmp_path) -> Non
     The picker renders a group header whenever the vendor changes between
     neighbours.  A Bedrock entry is priced like its Claude twin, so with
     Anthropic's sort order it would land between the Claude models and
-    split the Anthropic group in two.
+    split the Anthropic group in two.  The list is in the order of the
+    key the picker ranks one name by.
     """
     monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
     assert model_info.save_custom_model(_OPUS) is None
@@ -332,6 +350,7 @@ def test_picker_groups_bedrock_models_contiguously(monkeypatch, tmp_path) -> Non
     _set_aws(monkeypatch, AWS_BEARER_TOKEN_BEDROCK="bearer")
     ranked = ranked_function_calling_models()
     assert _OPUS in ranked
+    assert ranked == sorted(ranked, key=model_picker_sort_key)
     vendors = [model_vendor(name)[0] for name in ranked]
     headers = [vendor for i, vendor in enumerate(vendors) if i == 0 or vendors[i - 1] != vendor]
     assert len(headers) == len(set(headers)), headers
@@ -497,6 +516,196 @@ def test_ambient_legacy_credential_files_configure_bedrock(monkeypatch, tmp_path
         "[Credentials]\naws_access_key_id = AKIA\naws_secret_access_key = s\n", encoding="utf-8"
     )
     assert model_info.bedrock_credentials_configured() is True
+
+
+_PROCESS_PROFILE = "[profile dev]\ncredential_process = /usr/bin/get-creds\n"
+_NO_SOURCE_PROFILE = _PROCESS_PROFILE.replace("credential_process", "credential_pr0cess")
+"""A profile botocore finds a credential source in, and one of the same
+size it finds none in (an unknown key)."""
+
+
+def test_credential_chain_is_built_again_when_the_environment_or_a_file_changes(
+    monkeypatch, tmp_path
+) -> None:
+    """What botocore builds is kept while the environment and the shared files are the same."""
+    _set_aws(monkeypatch)
+    config = tmp_path / "config"
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    built = model_info._aws_credential_chain()
+    assert built is not None and model_info._aws_credential_chain() is built  # no file: kept
+    assert model_info.bedrock_credentials_configured() is False
+    # Any variable may be part of a path botocore expands: a changed one is a new chain.
+    monkeypatch.setenv("KISS_TEST_UNRELATED", "1")
+    rebuilt = model_info._aws_credential_chain()
+    assert rebuilt is not None and rebuilt is not built
+    assert model_info._aws_credential_chain() is rebuilt
+    # A profile that is nowhere is an answer too, kept until its file appears.
+    monkeypatch.setenv("AWS_PROFILE", "dev")
+    assert model_info._aws_credential_chain() is None
+    assert model_info.bedrock_credentials_configured() is False
+    config.write_text(_PROCESS_PROFILE, encoding="utf-8")
+    assert model_info.bedrock_credentials_configured() is True
+    # The stamps of a file this young cannot tell its next change: nothing is kept of it.
+    assert model_info._aws_credential_chain() is not model_info._aws_credential_chain()
+    config.write_text(_NO_SOURCE_PROFILE, encoding="utf-8")  # same size, within the same tick
+    assert model_info.bedrock_credentials_configured() is False
+    config.unlink()
+    assert model_info._aws_credential_chain() is None  # ProfileNotFound again
+    monkeypatch.delenv("AWS_PROFILE")
+    assert model_info.bedrock_credentials_configured() is False
+    # The providers of a kept chain read their own sources each time they are asked.
+    kept = model_info._aws_credential_chain()
+    monkeypatch.setenv("BOTO_CONFIG", str(tmp_path / "boto.cfg"))
+    assert model_info._aws_credential_chain() is not kept
+    kept = model_info._aws_credential_chain()
+    (tmp_path / "boto.cfg").write_text(
+        "[Credentials]\naws_access_key_id = AKIA\naws_secret_access_key = s\n", encoding="utf-8"
+    )
+    assert model_info._aws_credential_chain() is kept  # not one of the files it was built from
+    assert model_info.bedrock_credentials_configured() is True
+    # They read the mapping they were built with: another mapping of the same
+    # variables is a new chain, whatever becomes of the first one.
+    first = os.environ
+    monkeypatch.setattr(os, "environ", dict(first))
+    monkeypatch.setitem(first, "BOTO_CONFIG", str(tmp_path / "no-such-file"))
+    assert model_info._aws_credential_chain() is not kept
+    assert model_info.bedrock_credentials_configured() is True
+
+
+class _ExportsWhenWarned(logging.Handler):
+    """Exports an environment variable when a record reaches it.
+
+    On a logger of botocore's, that is a change of the environment while
+    botocore builds a credential chain, as another thread may make one.
+    """
+
+    def __init__(self, variable: str, value: str) -> None:
+        super().__init__()
+        self.variable, self.value = variable, value
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Export the variable; the record itself is of no interest."""
+        os.environ[self.variable] = self.value
+
+
+def test_a_chain_built_while_the_environment_changes_is_not_kept(monkeypatch, tmp_path) -> None:
+    """A change of the environment under botocore's hands leaves no chain to be met again.
+
+    botocore warns, while it builds the chain, of an IMDS endpoint set
+    beside the IPv6 mode.  A handler of that record exports another
+    credentials file then: after botocore read the profile, before it
+    names the file to the provider that reads it.  That chain is of
+    neither environment, so once the variable is set back the answer is
+    the first file's again.
+    """
+    _set_aws(monkeypatch)
+    without, with_keys = str(tmp_path / "no-such-file"), tmp_path / "with-keys"
+    with_keys.write_text(
+        "[default]\naws_access_key_id = AKIA\naws_secret_access_key = s\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", without)
+    monkeypatch.setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://169.254.169.254")
+    monkeypatch.setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE", "ipv6")
+    warned = logging.getLogger("botocore.utils")
+    exports = _ExportsWhenWarned("AWS_SHARED_CREDENTIALS_FILE", str(with_keys))
+    level = warned.level
+    warned.setLevel(logging.WARNING)
+    warned.addHandler(exports)
+    try:
+        assert model_info.bedrock_credentials_configured() is True
+    finally:
+        warned.removeHandler(exports)
+        warned.setLevel(level)
+    assert os.environ["AWS_SHARED_CREDENTIALS_FILE"] == str(with_keys)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", without)
+    assert model_info.bedrock_credentials_configured() is False
+
+
+def _kept_chain_of(monkeypatch, config: Path, configured: bool) -> os.stat_result:
+    """Point botocore at the settled *config*: its chain is kept and answers *configured*."""
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    kept = model_info._aws_credential_chain()
+    assert kept is not None and model_info._aws_credential_chain() is kept
+    assert model_info.bedrock_credentials_configured() is configured
+    return config.stat()
+
+
+def test_kept_credential_chain_follows_every_change_of_a_settled_file(
+    monkeypatch, tmp_path
+) -> None:
+    """A chain kept for files that have settled is built again whatever changes of them.
+
+    Each case has a config file of its own, old enough for its chain to
+    be kept, and changes it in a way that leaves as much of its stamp as
+    that way can: the answer after the change is the one for the file as
+    it is then.
+    """
+    _set_aws(monkeypatch)
+    monkeypatch.setenv("AWS_PROFILE", "dev")
+    edited, replaced, deleted, grown, both = (
+        tmp_path / name for name in ("edited", "replaced", "deleted", "grown", "both")
+    )
+    for config in (edited, replaced, deleted):
+        config.write_text(_PROCESS_PROFILE, encoding="utf-8")
+    grown.write_text(_NO_SOURCE_PROFILE, encoding="utf-8")
+    both.write_text(_PROCESS_PROFILE + "[profile prod]\nregion = us-west-2\n", encoding="utf-8")
+    credentials = tmp_path / "shared-credentials"
+    credentials.write_text("[other]\naws_access_key_id = AKIA\n", encoding="utf-8")
+    time.sleep(model_info._AWS_RACY_WINDOW_NS / 1e9 + 0.3)
+
+    # Rewritten in place with as many bytes, its modification time put back.
+    before = _kept_chain_of(monkeypatch, edited, True)
+    edited.write_text(_NO_SOURCE_PROFILE, encoding="utf-8")
+    os.utime(edited, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = edited.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino, before.st_size, before.st_mtime_ns
+    )
+    assert model_info.bedrock_credentials_configured() is False
+
+    # Another file of that size and modification time, moved over it.
+    before = _kept_chain_of(monkeypatch, replaced, True)
+    new = tmp_path / "new"
+    new.write_text(_NO_SOURCE_PROFILE, encoding="utf-8")
+    os.utime(new, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(new, replaced)
+    assert model_info.bedrock_credentials_configured() is False
+
+    _kept_chain_of(monkeypatch, deleted, True)
+    deleted.unlink()
+    assert model_info.bedrock_credentials_configured() is False  # ProfileNotFound
+
+    _kept_chain_of(monkeypatch, grown, False)
+    with grown.open("a", encoding="utf-8") as file:
+        file.write("credential_process = /usr/bin/get-creds\n")
+    assert model_info.bedrock_credentials_configured() is True
+
+    # Another profile of the same file, selected by the environment, and back.
+    _kept_chain_of(monkeypatch, both, True)
+    monkeypatch.setenv("AWS_PROFILE", "prod")
+    assert model_info.bedrock_credentials_configured() is False  # a region alone
+    monkeypatch.setenv("AWS_PROFILE", "missing")
+    assert model_info.bedrock_credentials_configured() is False  # ProfileNotFound
+    monkeypatch.setenv("AWS_PROFILE", "dev")
+    assert model_info.bedrock_credentials_configured() is True
+
+    # The other file of the two: half a key pair for the selected profile stops the
+    # chain before it comes to the config file's source.
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
+    _kept_chain_of(monkeypatch, both, True)
+    credentials.write_text("[dev]\naws_access_key_id = AKIA\n", encoding="utf-8")
+    assert model_info.bedrock_credentials_configured() is False
+
+
+def test_a_default_model_with_an_api_key_does_not_ask_the_aws_chain(monkeypatch) -> None:
+    """The default and fast models of a provider with an API key need no AWS setting to be sound."""
+    _set_aws(monkeypatch)
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "key")
+    default, fast = model_info.get_default_model(), model_info.get_fast_model()
+    assert default.startswith("claude-") and fast.startswith("claude-")
+    # botocore cannot build a chain with this setting; Anthropic comes before Bedrock.
+    monkeypatch.setenv("AWS_METADATA_SERVICE_TIMEOUT", "not-a-number")
+    assert (model_info.get_default_model(), model_info.get_fast_model()) == (default, fast)
 
 
 def test_factory_builds_bedrock_adapter(monkeypatch) -> None:
@@ -725,13 +934,14 @@ def test_live_bedrock_generation(monkeypatch) -> None:
 def _run_turn(
     server: ScriptedAnthropicServer,
     monkeypatch,
-    name: str = _OPUS + "-high",
     bearer: str = "bearer-token",
     model_config: dict | None = None,
 ) -> AnthropicModel:
-    """Run one real turn through ``AnthropicBedrock`` against *server*."""
+    """Run one real turn of Opus through ``AnthropicBedrock`` against *server*."""
     monkeypatch.setenv("ANTHROPIC_BEDROCK_BASE_URL", server.base_url)
-    adapter = AnthropicModel(name, api_key=bearer, bedrock=True, model_config=model_config)
+    adapter = AnthropicModel(
+        _OPUS + "-high", api_key=bearer, bedrock=True, model_config=model_config
+    )
     adapter.initialize("Say ok.")
     adapter.generate()
     return adapter
@@ -751,7 +961,7 @@ def test_bearer_token_turn(monkeypatch) -> None:
     assert "model" not in body
     assert "service_tier" not in body
     assert "cache_control" not in body
-    assert body["anthropic_version"] == "bedrock-2023-05-31"
+    assert body["anthropic_version"] == "2026-10-21"
     assert body["anthropic_beta"] == ["interleaved-thinking-2025-05-14"]
     assert body["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert body["output_config"] == {"effort": "high"}
@@ -882,6 +1092,233 @@ def test_stop_during_the_address_lookup_ends_a_bedrock_request(
             adapter.client.close()
         assert isinstance(error, KeyboardInterrupt), repr(error)
         assert server.requests == [], "the request was sent after it was stopped"
+
+
+_CREDENTIAL_HELPER = """echo $$ >> "$1"
+[ "$(wc -l < "$1")" -le "$2" ] && exec cat "$3"
+exec sleep 30
+"""
+"""A profile's ``credential_process`` command: it logs its pid to ``$1``,
+prints the credentials in ``$3`` in its first ``$2`` runs and hangs in every
+later one, as a helper that waits for a login does."""
+
+SH_HELPER = posix_only("the credential_process helper is an sh script")
+"""The gate of every test whose ``credential_process`` is an sh script."""
+
+HANGING_HELPER_CASES = pytest.mark.parametrize(
+    ("answers", "expires_in", "stopped"),
+    [(0, 0, False), (1, 60, False), (0, 0, True), (1, 60, True)],
+    ids=["chain", "renewal", "stop", "renewal-stop"],
+)
+"""Where the helper hangs and what ends it: asked for the first credentials
+or for new ones (the first expire within the minutes botocore renews them
+in), ended at its deadline or by the task's Stop."""
+
+
+def credential_helper(monkeypatch, tmp_path: Path, answers: int, expires_in: float = 0) -> Path:
+    """Make a ``credential_process`` profile the only AWS credentials; return the log of its pids.
+
+    The credentials it prints expire *expires_in* seconds from now (never
+    when 0).  The region is the test's own: the Anthropic SDK keeps one
+    boto3 session per region, with the profile that session read.
+    """
+    names = ("helper.sh", "pids", "answer", "aws")
+    script, log, answer, config = (tmp_path / name for name in names)
+    script.write_text(_CREDENTIAL_HELPER)
+    credentials = {"Version": 1, "AccessKeyId": "AKIAHELPER", "SecretAccessKey": "helper-secret"}
+    if expires_in:
+        expiry = datetime.now(UTC) + timedelta(seconds=expires_in)
+        credentials |= {"SessionToken": "helper-token", "Expiration": expiry.isoformat()}
+    answer.write_text(json.dumps(credentials))
+    command = f'sh "{script}" "{log}" {answers} "{answer}"'
+    config.write_text(f"[default]\ncredential_process = {command}\n")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    _set_aws(monkeypatch, AWS_REGION=tmp_path.name)
+    return log
+
+
+def check_a_hanging_helper_ends(
+    turn: Callable[[], object], log: Path, answers: int, stopped: bool, monkeypatch
+) -> None:
+    """Run *turn* as a task while the profile's credential helper hangs, and check how it ends.
+
+    With *stopped* the task's Stop is pressed once the helper runs the
+    time it hangs, and the turn ends as stopped.  Without, the turn fails
+    at the helper's deadline (a second here) with an error that names the
+    command.  Either way the helper, which answered *answers* times
+    before, is ended too, at once.
+    """
+    stop = threading.Event()
+    if not stopped:
+        monkeypatch.setattr(aws_credentials, "_CREDENTIAL_HELPER_SECONDS", 1.0)
+    with futures.ThreadPoolExecutor(
+        1, initializer=stop_signal.set_thread_stop_event, initargs=(stop,)
+    ) as task:  # bound to the Stop the way the runner binds a task thread
+        running = task.submit(turn)
+        if stopped:
+            hanging = functools.partial(_runs_more_than, log, answers)
+            assert wait_for(hanging, 10), "the credential helper never hung"
+            stop.set()
+        error = running.exception(10)
+    if stopped:
+        assert isinstance(error, KeyboardInterrupt), repr(error)
+    else:
+        assert isinstance(error, KISSError), repr(error)
+        assert re.search(r"credential_process.*helper\.sh.* within 1s", str(error)), error
+    *answered, hung = map(int, log.read_text().split())
+    assert len(answered) == answers
+    assert wait_for(functools.partial(_has_ended, hung), 2), "the hung helper was not ended"
+
+
+def _runs_more_than(log: Path, answers: int) -> bool:
+    """Return whether the helper logging its pids to *log* has run more than *answers* times."""
+    return log.exists() and len(log.read_text().split()) > answers
+
+
+def _has_ended(pid: int) -> bool:
+    """Return whether process *pid* is gone."""
+    return not pid_alive(pid)
+
+
+@SH_HELPER
+def test_credential_helper_of_a_profile_signs_the_turn(monkeypatch, tmp_path) -> None:
+    """Without configured keys the chain's credentials sign: here a ``credential_process``'s.
+
+    The command runs once for every client of the region: a second
+    turn, and a copy of the client (a send-once request, the cache
+    keep-alive) that once read the chain again, sign with what it
+    printed.  Only the clients' botocore session runs the command with
+    the task's Stop: another botocore session of the process still runs
+    it as botocore does, also on a thread whose task was stopped.
+    """
+    log = credential_helper(monkeypatch, tmp_path, answers=2)
+    with _bedrock_server() as server:
+        adapter = _run_turn(server, monkeypatch, bearer="")
+        _run_turn(server, monkeypatch, bearer="")
+        adapter._no_retry_client().messages.create(
+            model=_OPUS_ID, max_tokens=8, messages=[{"role": "user", "content": "hi"}]
+        )
+        authorizations = [headers["authorization"] for headers in server.request_headers]
+    assert len(authorizations) == 3
+    assert all(a.startswith("AWS4-HMAC-SHA256 Credential=AKIAHELPER/") for a in authorizations)
+    assert len(log.read_text().split()) == 1
+    stopped, bound = threading.Event(), stop_signal.get_thread_stop_event()
+    stopped.set()
+    stop_signal.set_thread_stop_event(stopped)
+    try:
+        assert Session().get_credentials().access_key == "AKIAHELPER"
+    finally:
+        stop_signal.set_thread_stop_event(bound)
+    assert len(log.read_text().split()) == 2
+
+
+_ASSUMED_ROLE = """<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+<AssumeRoleResult><Credentials><AccessKeyId>AKIAROLE</AccessKeyId>
+<SecretAccessKey>role-secret</SecretAccessKey><SessionToken>role-token</SessionToken>
+<Expiration>{expiration}</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"""
+"""STS's answer to an ``AssumeRole`` call, valid until ``{expiration}``."""
+
+
+class _StsHandler(http.server.BaseHTTPRequestHandler):
+    """A local STS endpoint: it records each call's signature and answers it with a role's keys."""
+
+    signatures: list[str]
+
+    def do_POST(self) -> None:
+        """Answer an ``AssumeRole`` call."""
+        self.rfile.read(int(self.headers["content-length"]))
+        self.signatures.append(self.headers["authorization"])
+        expiration = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        body = _ASSUMED_ROLE.format(expiration=expiration).encode()
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        """Keep the test's output clean."""
+
+
+def test_a_role_is_assumed_in_the_configured_region(monkeypatch, tmp_path) -> None:
+    """A profile's role is assumed through the STS of the Bedrock region, as the SDK did.
+
+    A session without the region assumed it through the global endpoint,
+    which cannot assume a role of another partition (GovCloud's here).
+    """
+    signatures: list[str] = []
+    handler = type("Sts", (_StsHandler,), {"signatures": signatures})
+    config = tmp_path / "aws"
+    config.write_text(
+        "[default]\nrole_arn = arn:aws-us-gov:iam::123456789012:role/bedrock\n"
+        "source_profile = source\n[profile source]\n"
+        "aws_access_key_id = AKIASOURCE\naws_secret_access_key = source-secret\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    _set_aws(monkeypatch, AWS_REGION="us-gov-west-1")
+    sts = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_STS", f"http://127.0.0.1:{sts.server_port}")
+    threading.Thread(target=sts.serve_forever, daemon=True).start()
+    try:
+        with _bedrock_server() as server:
+            _run_turn(server, monkeypatch, bearer="")
+            authorization = server.request_headers[-1]["authorization"]
+    finally:
+        sts.shutdown()
+        sts.server_close()
+    assert authorization.startswith("AWS4-HMAC-SHA256 Credential=AKIAROLE/")
+    [signature] = signatures
+    assert re.search(r"Credential=AKIASOURCE/\d+/us-gov-west-1/sts/", signature), signature
+
+
+@SH_HELPER
+def test_a_credential_helper_reads_the_callers_stdin(tmp_path) -> None:
+    """A ``credential_process`` command reads the stdin of the process, as botocore lets it.
+
+    One that asks for a confirmation there got an empty stdin once it
+    was run with a deadline.  Run in a child interpreter, whose stdin
+    the test owns.
+    """
+    script, answer, config = tmp_path / "confirm.sh", tmp_path / "answer", tmp_path / "aws"
+    script.write_text(
+        'read reply; [ "$reply" = confirm ] || { echo unconfirmed >&2; exit 1; }; exec cat "$1"\n'
+    )
+    credentials = {"Version": 1, "AccessKeyId": "AKIACONFIRMED", "SecretAccessKey": "s"}
+    answer.write_text(json.dumps(credentials))
+    config.write_text(f'[default]\ncredential_process = sh "{script}" "{answer}"\n')
+    env = {key: value for key, value in os.environ.items() if not key.startswith("AWS_")}
+    env |= {"AWS_CONFIG_FILE": str(config), "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "none")}
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from kiss.core.models.aws_credentials import signing_credentials\n"
+                "print(signing_credentials('', '', '', 'us-east-1').access_key)\n",
+        ],
+        input="confirm\n",
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+    )
+    assert (child.returncode, child.stdout.strip()) == (0, "AKIACONFIRMED"), child.stderr
+
+
+@SH_HELPER
+@HANGING_HELPER_CASES
+def test_a_credential_helper_that_hangs_is_ended(
+    answers: int, expires_in: float, stopped: bool, monkeypatch, tmp_path
+) -> None:
+    """A helper that prints no credentials is ended at its deadline or at the task's Stop.
+
+    botocore waited for it without a timeout, on the thread of the task
+    (the SDK signs the request there): past the request's deadlines and
+    its Stop, which only cut the connection pool.
+    """
+    log = credential_helper(monkeypatch, tmp_path, answers, expires_in)
+    with _bedrock_server() as server:
+        turn = functools.partial(_run_turn, server, monkeypatch, bearer="")
+        check_a_hanging_helper_ends(turn, log, answers, stopped, monkeypatch)
+        assert server.requests == []
 
 
 def test_keep_prompt_cache_warm_pings_bedrock(monkeypatch) -> None:
@@ -1393,6 +1830,218 @@ def test_geographic_entry_seeded_at_the_global_rate_is_repriced(monkeypatch, tmp
     assert model_info.calculate_cost(fresh, 0, 0, million) == pytest.approx(0.275)
 
 
+@pytest.mark.parametrize("endpoint", ["", "https://gateway.invalid/v1"])
+def test_an_unlisted_effort_alias_of_a_registered_profile_is_that_profile(
+    monkeypatch, tmp_path, endpoint: str
+) -> None:
+    """A profile the registry prices is what every effort alias sent as it costs.
+
+    ``bedrock/eu.anthropic.claude-opus-5-6-high`` is no catalog key and
+    goes out as the profile ``bedrock/eu.anthropic.claude-opus-5-6``,
+    which the registry holds at its own prices and size, with an
+    endpoint of its own or without.  The alias was billed and sized by
+    the direct ``claude-opus-5-6-high`` entry instead (1.1x Anthropic's
+    rate, the catalog's window): one profile at two prices.  An alias
+    the registry holds under its own name keeps that entry, and a level
+    of a model before Claude 5, which is not sent to the profile's
+    endpoint, keeps Bedrock's rate.
+    """
+    profile = "bedrock/eu.anthropic.claude-opus-5-6"
+    older = "bedrock/eu.anthropic.claude-opus-4-6-v1:0"
+    own: dict[str, Any] = {
+        "context_length": 65536,
+        "input_price_per_1M": 12.0,
+        "output_price_per_1M": 60.0,
+    }
+    if endpoint:
+        own["endpoint"] = endpoint
+    path = tmp_path / "MY_MODELS.json"
+    path.write_text(json.dumps({profile: own, older: own}))
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", path)
+    _set_aws(monkeypatch, AWS_BEARER_TOKEN_BEDROCK="b", AWS_REGION="us-east-1")
+    million = 1_000_000
+    usage = (million, million, million, million)
+    bedrock_rate = 1.1 * model_info.calculate_cost("claude-opus-4-6-high", million, million)
+    # Saved after start-up first, then as the next start loads it.
+    for catalog in (model_info.MODEL_INFO, _reloaded_catalog()):
+        monkeypatch.setattr(model_info, "MODEL_INFO", catalog)
+        route = model_info.custom_model_config(profile)
+        base = model_info.model(profile, route)
+        assert isinstance(base, AnthropicModel | OpenAICompatibleModel)
+        for level in ("low", "medium", "high", "xhigh", "max"):
+            alias = f"{profile}-{level}"
+            assert alias not in model_info.MODEL_INFO
+            assert model_info.calculate_cost(alias, million, million) == pytest.approx(72.0)
+            assert model_info.get_max_context_length(alias) == 65536
+            assert model_info.custom_model_config(alias) == route
+            adapter = model_info.model(alias, route)
+            assert isinstance(adapter, type(base))
+            assert adapter._api_model_name == base._api_model_name
+            assert model_info.calculate_cost(adapter, *usage) == pytest.approx(
+                model_info.calculate_cost(profile, *usage)
+            )
+        # Only ``-xhigh`` of an older model is sent to its profile's endpoint.
+        assert model_info.calculate_cost(older + "-xhigh", million, million) == pytest.approx(72.0)
+        assert model_info.custom_model_config(older + "-high") is None
+        assert model_info.calculate_cost(older + "-high", million, million) == pytest.approx(
+            bedrock_rate if endpoint else 72.0
+        )
+    # Explicit wins: an alias the registry prices under its own name.
+    path.write_text(json.dumps({profile: own, profile + "-high": {**own, "input_price_per_1M": 1}}))
+    assert model_info.calculate_cost(profile + "-high", million, million) == pytest.approx(61.0)
+    assert model_info.calculate_cost(profile + "-low", million, million) == pytest.approx(72.0)
+    # No entry of the profile, or one of the alias that states no price:
+    # Anthropic's rate at the geographic premium, as before.
+    for registry in ({profile: own, profile + "-high": {"alias_of": profile}}, {}):
+        path.write_text(json.dumps(registry))
+        assert model_info.calculate_cost(profile + "-high", million, million) == pytest.approx(
+            1.1 * model_info.calculate_cost("claude-opus-5-6-high", million, million)
+        )
+
+
+@pytest.mark.parametrize("endpoint", ["", "https://gateway.invalid/v1"])
+def test_a_renamed_alias_is_tiered_as_the_model_it_is_sent_as(
+    monkeypatch, tmp_path, endpoint: str
+) -> None:
+    """The long-prompt tier of an alias is that of the model the request names.
+
+    The settings panel keeps the ``alias_of`` marker of an entry it
+    renames, so an alias of Claude Haiku 5.5 (5x every rate over 100K
+    prompt tokens) can stand under an Opus name, and the reverse.
+    Bedrock itself is sent the profile the name spells and bills that
+    model's tier; the Opus-named alias was billed Haiku's, $0.92 instead
+    of $0.184 for 150K input and 1K output tokens.  An endpoint of the
+    entry's own is sent the marked model, so there the marker decides.
+    """
+    opus = "bedrock/eu.anthropic.claude-opus-5-5"
+    haiku = "bedrock/eu.anthropic.claude-haiku-5-5"
+    own: dict[str, Any] = {
+        "context_length": 500000,
+        "input_price_per_1M": 1.2,
+        "output_price_per_1M": 4.0,
+    }
+    if endpoint:
+        own["endpoint"] = endpoint
+    registry = {
+        opus + "-medium": {**own, "alias_of": haiku},
+        haiku + "-medium": {**own, "alias_of": opus},
+    }
+    path = tmp_path / "MY_MODELS.json"
+    path.write_text(json.dumps(registry))
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", path)
+    _set_aws(monkeypatch, AWS_BEARER_TOKEN_BEDROCK="b", AWS_REGION="us-east-1")
+    # Saved after start-up first, then as the next start loads it.
+    for catalog in (model_info.MODEL_INFO, _reloaded_catalog()):
+        monkeypatch.setattr(model_info, "MODEL_INFO", catalog)
+        for name, marked in ((opus, haiku), (haiku, opus)):
+            alias = name + "-medium"
+            adapter = model_info.model(alias, model_info.custom_model_config(alias))
+            assert isinstance(adapter, AnthropicModel | OpenAICompatibleModel)
+            assert (adapter._api_model_name == marked) == bool(endpoint)
+            sent_haiku = (name == haiku) != bool(endpoint)
+            cost = pytest.approx(0.92 if sent_haiku else 0.184)
+            assert model_info.calculate_cost(alias, 150_000, 1000) == cost
+            assert model_info.calculate_cost(adapter, 150_000, 1000) == cost
+            assert model_info.calculate_cost(alias, 100_000, 1000) == pytest.approx(0.124)
+    if endpoint:
+        return
+    # A name the catalog lists keeps the entry it was loaded with.  An endpoint it is
+    # given afterwards is where the next call goes, as the marked model.
+    listed = "bedrock/us.anthropic.claude-opus-5-5-medium"
+    assert listed in model_info.MODEL_INFO
+    entry = {**own, "alias_of": "bedrock/us.anthropic.claude-haiku-5-5"}
+    path.write_text(json.dumps({listed: entry}))
+    monkeypatch.setattr(model_info, "MODEL_INFO", _reloaded_catalog())
+    assert model_info.calculate_cost(listed, 150_000, 1000) == pytest.approx(0.184)
+    path.write_text(json.dumps({listed: {**entry, "endpoint": "https://gateway.invalid/v1"}}))
+    gateway = model_info.model(listed, model_info.custom_model_config(listed))
+    assert isinstance(gateway, OpenAICompatibleModel)
+    assert gateway._api_model_name == entry["alias_of"]
+    assert model_info.calculate_cost(listed, 150_000, 1000) == pytest.approx(0.92)
+    assert model_info.calculate_cost(gateway, 150_000, 1000) == pytest.approx(0.92)
+    # The model built for the endpoint keeps sending the marked model once the registry
+    # drops the endpoint; the name goes to Bedrock again.
+    path.write_text(json.dumps({listed: entry}))
+    assert model_info.calculate_cost(gateway, 150_000, 1000) == pytest.approx(0.92)
+    assert model_info.calculate_cost(listed, 150_000, 1000) == pytest.approx(0.184)
+
+
+def test_an_unpriced_endpoint_alias_costs_the_registry_model_it_is_sent_as(
+    monkeypatch, tmp_path
+) -> None:
+    """An alias that states no price is billed as the model its endpoint is sent.
+
+    ``{"alias_of": "gateway-Pro", "endpoint": ...}`` under a ``bedrock/``
+    or harbor-prefixed name goes out to that endpoint as ``gateway-Pro``,
+    which the registry prices there at $45/$150.  The alias was billed
+    by its name instead, at the list rate of a model the endpoint was
+    never sent ($0.066 or $0.08 where the call cost $0.60).  The marked
+    model's long-prompt tier is the alias's too: none under a Haiku
+    name, whose own tier is 5x.  A marked model the catalog lists as
+    well costs what the registry says, added since the start or not.  A
+    marked model the registry does not price on that endpoint leaves the
+    name's rate, as before.
+    """
+    gateway = "https://gateway.invalid/v1"
+    alias = {"alias_of": "gateway-Pro", "endpoint": gateway}
+    opus = "bedrock/eu.anthropic.claude-opus-5-6"
+    haiku = "bedrock/eu.anthropic.claude-haiku-5-5-high"
+    sonnet = "bedrock/eu.anthropic.claude-sonnet-5-6-high"
+    registry = {
+        "gateway-Pro": {
+            "context_length": 200000,
+            "input_price_per_1M": 45.0,
+            "output_price_per_1M": 150.0,
+            "endpoint": gateway,
+        },
+        "gateway-Bare": {"endpoint": gateway},
+        "claude-sonnet-5-6": {
+            "context_length": 123456,
+            "input_price_per_1M": 3.0,
+            "output_price_per_1M": 15.0,
+            "endpoint": gateway,
+        },
+        sonnet: {"alias_of": "claude-sonnet-5-6", "endpoint": gateway},
+        opus + "-xhigh": alias,
+        opus + "-high": alias,
+        haiku: alias,
+        "openai/gpt-5.5-xhigh": alias,
+        # Left alone: not registered, priced on another endpoint, not priced.
+        "openai/gpt-5.5-high": {"alias_of": "gpt-5.5", "endpoint": gateway},
+        opus + "-low": {**alias, "endpoint": "https://other.invalid/v1"},
+        opus + "-medium": {"alias_of": "gateway-Bare", "endpoint": gateway},
+    }
+    path = tmp_path / "MY_MODELS.json"
+    path.write_text(json.dumps(registry))
+    monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", path)
+    _set_aws(monkeypatch, AWS_BEARER_TOKEN_BEDROCK="b", AWS_REGION="us-east-1")
+    usage = (10_000, 1000)
+    # Saved after start-up first, then as the next start loads it.
+    for catalog in (model_info.MODEL_INFO, _reloaded_catalog()):
+        monkeypatch.setattr(model_info, "MODEL_INFO", catalog)
+        for name in (opus + "-xhigh", opus + "-high", haiku, "openai/gpt-5.5-xhigh"):
+            adapter = model_info.model(name, model_info.custom_model_config(name))
+            assert isinstance(adapter, OpenAICompatibleModel)
+            assert adapter._api_model_name == "gateway-Pro"
+            assert model_info.calculate_cost(name, *usage) == pytest.approx(0.60)
+            assert model_info.calculate_cost(adapter, *usage) == pytest.approx(0.60)
+            assert model_info.calculate_cost(adapter, 150_000, 1000) == pytest.approx(6.90)
+            assert model_info.get_max_context_length(name) == 200000
+        adapter = model_info.model(sonnet, model_info.custom_model_config(sonnet))
+        assert isinstance(adapter, OpenAICompatibleModel)
+        assert adapter._api_model_name == "claude-sonnet-5-6"
+        assert model_info.calculate_cost(sonnet, *usage) == pytest.approx(0.045)
+        assert model_info.calculate_cost(adapter, *usage) == pytest.approx(0.045)
+        assert model_info.get_max_context_length(sonnet) == 123456
+        assert model_info.calculate_cost("openai/gpt-5.5-high", *usage) == pytest.approx(
+            model_info.calculate_cost("gpt-5.5", *usage)
+        )
+        for level in ("low", "medium"):
+            assert model_info.calculate_cost(f"{opus}-{level}", *usage) == pytest.approx(
+                1.1 * model_info.calculate_cost(f"claude-opus-5-6-{level}", *usage)
+            )
+
+
 def test_cold_import_reprices_old_seeds_and_keeps_unknown_bedrock_entries(tmp_path) -> None:
     """A fresh interpreter loads a registry of ``bedrock/`` entries and prices them right.
 
@@ -1528,6 +2177,7 @@ def test_bedrock_only_configuration_has_default_and_fast_models(monkeypatch, tmp
         monkeypatch.setattr(config_module.DEFAULT_CONFIG, key, "")
     (tmp_path / "bin").mkdir()
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))  # no claude / codex CLI
+    monkeypatch.setattr(codex_model, "_UI_CANDIDATE_PATHS", ())  # nor the Codex app's
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(model_info, "USER_MY_MODELS_PATH", tmp_path / "MY_MODELS.json")
     haiku = "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"
@@ -1570,6 +2220,7 @@ def test_no_registered_bedrock_model_means_no_bedrock_default(monkeypatch, tmp_p
         monkeypatch.setattr(config_module.DEFAULT_CONFIG, key, "")
     (tmp_path / "bin").mkdir()
     monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setattr(codex_model, "_UI_CANDIDATE_PATHS", ())  # nor the Codex app's CLI
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(
         model_info,

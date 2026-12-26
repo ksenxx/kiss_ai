@@ -16,7 +16,9 @@ pinned here:
 * :func:`persistence._select_event_rows` never loads a row
   above ``MAX_EVENT_ROW_CHARS`` into Python: SQLite returns the event
   type and the head of its text, and the row becomes a clipped event
-  (or a ``system_output`` note when it carries no text);
+  (or a ``system_output`` note when it carries no text).  It tells the
+  rows that are whole for sure by their size in bytes and reads only
+  a row of more bytes again, to count its characters;
 * :func:`server._coalesced_replay_events` clips every delta event's
   text and keeps only the newest events that fit the frame budget,
   with a note standing in for the omitted prefix.
@@ -24,15 +26,24 @@ pinned here:
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
+import sqlite3
+import sys
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import kiss.agents.sorcar.persistence as th
+from kiss.agents.sorcar import db_files, history_archive, task_digest
+from kiss.agents.sorcar.event_text import SerialisedEvent
+from kiss.agents.sorcar.local_endpoint import frame_text
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.server import server as server_mod
 from kiss.server.json_printer import (
@@ -40,7 +51,8 @@ from kiss.server.json_printer import (
     SYSTEM_OUTPUT_CAP_MARKER,
     JsonPrinter,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.test_events_split import _put_back_as_one_file
+from kiss.tests.persistence_helpers import redirect_db, restore_db
 
 
 class _CapturingPrinter(JsonPrinter):
@@ -64,6 +76,29 @@ def _system_output_text(events: list[dict[str, Any]]) -> str:
     return "".join(
         e.get("text", "") for e in events if e.get("type") == "system_output"
     )
+
+
+def _delete_row_read_again(
+    other: sqlite3.Connection, task_id: str, seq: int, statement: str,
+) -> None:
+    """Trace callback: delete the row at *seq* as the long rows are about to be read again.
+
+    The statement that reads them takes their ``seq`` values as a JSON array.
+    """
+    if "json_each" in statement:
+        other.execute("DELETE FROM events WHERE task_id = ? AND seq = ?", (task_id, seq))
+
+
+def _replay_frame(task_id: str) -> str:
+    """The ``task_events`` frame the server replays the stored task *task_id* as."""
+    events = server_mod._stored_replay_events(server_mod._task_row(task_id), lazy=False, live=False)
+    return frame_text({"type": "task_events", "events": events, "tabId": "t"})
+
+
+def _event_rows(path: str) -> int:
+    """How many events the database file *path* holds itself."""
+    with closing(sqlite3.connect(path)) as conn:
+        return int(conn.execute("SELECT count(*) FROM events").fetchone()[0])
 
 
 class StreamCapTest(unittest.TestCase):
@@ -161,24 +196,22 @@ class OversizedRowTest(unittest.TestCase):
     """Legacy rows above the row cap are clipped by SQLite, not loaded."""
 
     def setUp(self) -> None:
-        self._saved = (th._DB_PATH, th._KISS_DIR)
         self._dir = Path(tempfile.mkdtemp(prefix="kiss_replay_caps_"))
         self.addCleanup(shutil.rmtree, self._dir, True)
-        th._KISS_DIR = self._dir
-        th._DB_PATH = self._dir / "history.db"
+        # Cleanups run last-in first-out: the private owner marker and
+        # connections are released before the directory is removed.
+        self.addCleanup(restore_db, redirect_db(self._dir))
 
-    def tearDown(self) -> None:
-        close_db()
-        th._DB_PATH, th._KISS_DIR = self._saved
-
-    def _insert_raw_row(self, task_id: str, event_json: str) -> None:
+    def _insert_raw_row(
+        self, task_id: str, event_json: str | bytes, timestamp: object = 1.0,
+    ) -> None:
         db = th._get_db()
         with th._rw_lock.write_lock():
             db.execute(
                 "INSERT INTO events (task_id, seq, timestamp, event_json) "
                 "VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM events "
-                "WHERE task_id = ?), 1.0, ?)",
-                (task_id, task_id, event_json),
+                "WHERE task_id = ?), ?, ?)",
+                (task_id, task_id, timestamp, event_json),
             )
             db.commit()
 
@@ -227,6 +260,276 @@ class OversizedRowTest(unittest.TestCase):
         self.assertEqual(events[0]["type"], "text_delta")
         self.assertNotIn("blob", events[0])
         self.assertTrue(events[0]["text"].startswith("y" * th.MAX_EVENT_TEXT_CHARS))
+
+    def test_a_row_is_measured_in_characters_whatever_its_bytes(self) -> None:
+        """A row of more bytes than the cap and no more characters is loaded whole.
+
+        One of more characters is clipped at a count of characters.
+        Every loader returns the same events, a part of the transcript
+        too.
+        """
+        task_id, _chat = th._add_task("accents")
+        wide = "\u00e9" * (th.MAX_EVENT_ROW_CHARS // 2 + 1000)
+        long = "\u00e9" * (th.MAX_EVENT_ROW_CHARS + 100)
+        stored = [
+            {"type": "prompt", "text": "p"},
+            {"type": "text_delta", "text": wide},
+            {"type": "system_output", "text": long, "kept": [1, 2]},
+            {"type": "tool_call", "content": long, "tool": "Write"},
+            {"type": "text", "text": "end"},
+        ]
+        for event in stored:
+            self._insert_raw_row(task_id, json.dumps(event, ensure_ascii=False))
+        self._insert_raw_row(task_id, "{" + long)  # malformed, oversized: left out
+        self.assertGreater(len(json.dumps(stored[1], ensure_ascii=False).encode()),
+                           th.MAX_EVENT_ROW_CHARS)
+
+        session = th._load_chat_events_by_task_id(task_id)
+        assert session is not None
+        events = session["events"]
+        assert isinstance(events, list)
+        self.assertEqual(
+            [e["type"] for e in events],
+            ["prompt", "text_delta", "system_output", "system_output", "text"],
+        )
+        # The long texts are compared outside assertEqual: its message would hold them.
+        self.assertTrue(events[1]["text"] == wide)
+        self.assertTrue(
+            events[2]["text"] == "\u00e9" * th.MAX_EVENT_TEXT_CHARS
+            + "\n... [truncated: this system_output event was 4 MB] ...\n",
+        )
+        self.assertEqual(events[2]["kept"], [1, 2])
+        self.assertEqual(events[3]["text"], "[a tool_call event of 4 MB was not replayed]")
+        self.assertEqual([e["_timestamp"] for e in events], [1.0] * 5)
+
+        digest = task_digest.load_task(task_id)
+        assert digest is not None
+        self.assertTrue(digest["events"] == events)
+        by_seq = th._load_task_events_by_seq(task_id, [(1, 6)])
+        self.assertEqual(list(by_seq), [1, 2, 3, 4, 5])
+        self.assertTrue(list(by_seq.values()) == events)
+        part = th._load_task_events_by_seq(task_id, [(2, 3), (5, 9)])
+        self.assertEqual(list(part), [2, 3, 5])
+        self.assertTrue(all(part[seq] == by_seq[seq] for seq in part))
+
+    def test_a_row_that_is_not_one_bare_json_value_decodes_as_before(self) -> None:
+        """White space, bytes, a BOM, trailing data: as ``json.loads`` has them.
+
+        A row is read by one call of the JSON decoder, which takes one
+        value with nothing around it; any other row is left to
+        ``json.loads``, which decodes or refuses it.  A row neither
+        decodes is left out: one cut short, one nested too deep, one
+        with an integer of more digits than Python converts.
+        """
+        task_id, _chat = th._add_task("odd texts")
+        # The default limit, whatever limit this interpreter was started with.
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(4300)
+        stored: list[tuple[str | bytes, bool]] = [
+            ('{"type": "text", "text": "bare"}', True),
+            (' \n{"type": "text", "text": "space before"}', True),
+            ('{"type": "text", "text": "space after"}\n ', True),
+            (b'{"type": "text", "text": "bytes"}', True),
+            (b'\xef\xbb\xbf{"type": "text", "text": "bytes after a BOM"}', True),
+            ('\ufeff{"type": "text", "text": "text after a BOM"}', False),
+            ('{"type": "text", "text": "two values"}{"type": "text"}', False),
+            ('{"type": "text", "text": "then prose"} and prose', False),
+            ('{"type": "text", "text": "cut', False),
+            ('{"type": "text", "text": "deep", "in": ' + "[" * 100_000 + "]" * 100_000 + "}",
+             False),
+            ('{"type": "text", "text": "long number", "n": ' + "9" * 5000 + "}", False),
+            ('{"type": "text", "text": "last"}', True),
+        ]
+        for value, _shown in stored:
+            self._insert_raw_row(task_id, value)
+        shown = {seq: value for seq, (value, kept) in enumerate(stored, 1) if kept}
+        texts = ["bare", "space before", "space after", "bytes", "bytes after a BOM", "last"]
+        want = [{"type": "text", "text": text, "_timestamp": 1.0} for text in texts]
+
+        session = th._load_chat_events_by_task_id(task_id)
+        assert session is not None
+        self.assertEqual(session["events"], want)
+        self.assertEqual(
+            th._load_task_events_by_seq(task_id, [(1, len(stored))]), dict(zip(shown, want)),
+        )
+
+    def test_a_long_row_is_replayed_as_the_text_it_was_stored_as(self) -> None:
+        """A replay sends a long stored row as its text with the stamps added, not written anew.
+
+        The frame is what ``json.dumps`` writes for its events, as it
+        was: that is how a row is stored.  A row some other writer
+        stored travels in its own spelling of the same value.  A row
+        that is short, not ASCII or not bare, one whose time stamp is
+        not a finite number or stands for a field of its own, and one
+        a stage of the replay replaces are written anew.
+        """
+        task_id, _chat = th._add_task("long rows")
+        long = "o" * th.KEPT_ROW_CHARS
+        at = 1797889417.25
+        picture = {"b64": "aGk=", "mime": "image/png", "path": "p.png"}
+        clipped = long + "y" * server_mod.MAX_REPLAY_EVENT_TEXT_CHARS
+        rows: list[tuple[str, object, bool]] = [
+            (json.dumps({"type": "tool_result", "content": f'"é" \\ 😀 {long}'}), at, True),
+            (json.dumps({"type": "tool_call", "command": "short"}), at, False),
+            (json.dumps({"type": "tool_result", "content": "é" + long}, ensure_ascii=False), at,
+             False),
+            (json.dumps({"type": "tool_result", "sizes": [1, 2.5], "content": long},
+                        separators=(",", ":")), 7, True),
+            (json.dumps({"type": "tool_result", "content": long}) + "\n", at, False),
+            (json.dumps({"type": "tool_result", "content": long, "ts": 5}), at, True),
+            (json.dumps({"type": "tool_result", "content": long, "_timestamp": 3}), at, False),
+            (json.dumps({"type": "tool_result", "content": long}), "junk", False),
+            (json.dumps({"type": "tool_result", "content": long}), float("inf"), False),
+            (json.dumps({"type": "system_output", "text": clipped}), at, True),
+            (json.dumps({"type": "tool_result", "content": long, "images": [picture]}), at, True),
+        ]
+        for text, timestamp, _kept in rows:
+            self._insert_raw_row(task_id, text, timestamp)
+        session = th._load_chat_events_by_task_id(task_id)
+        assert session is not None
+        events = session["events"]
+        assert isinstance(events, list)
+        self.assertEqual(
+            [dict(ev) for ev in events],
+            [{**json.loads(text), "_timestamp": timestamp} for text, timestamp, _kept in rows],
+        )
+        self.assertEqual(
+            [type(ev) is SerialisedEvent and bool(ev.text) for ev in events],
+            [kept for _text, _timestamp, kept in rows],
+        )
+        self.assertEqual({type(ev) for ev in events}, {dict, SerialisedEvent})
+        self.assertEqual(events[0].text, f'{rows[0][0][:-1]}, "_timestamp": {at}}}')
+        self.assertEqual(events[0].text, json.dumps(events[0]))
+        by_seq = th._load_task_events_by_seq(task_id, [(1, 1), (4, 4)])
+        self.assertEqual(
+            [getattr(by_seq[seq], "text", None) for seq in (1, 4)],
+            [events[0].text, events[3].text],
+        )
+
+        plain = server_mod._coalesced_replay_events([dict(ev) for ev in events], task_id)
+        out = server_mod._coalesced_replay_events(events, task_id)
+        self.assertEqual([dict(ev) for ev in out], [dict(ev) for ev in plain])
+        self.assertEqual(
+            [ev.get("ts") for ev in out],
+            [1797889417250, 1797889417250, 1797889417250, 7000, 1797889417250, 5, 1797889417250,
+             None, None, 1797889417250, 1797889417250],
+        )
+        self.assertIn(f"[{th.KEPT_ROW_CHARS} characters omitted from replay]", out[9]["text"])
+        self.assertEqual(out[10]["images"][0]["lazy"], {"taskId": task_id, "index": 0})
+        frame = {"type": "task_events", "events": out, "tabId": "t"}
+        text = frame_text(frame)
+        self.assertEqual(json.loads(text), json.loads(json.dumps(frame)))
+        # The other writer's row in its own spelling, behind it the stamps.
+        self.assertIn(f'{rows[3][0][:-1]}, "_timestamp": 7.0, "ts": 7000}}', text)
+        del out[3]
+        self.assertEqual(frame_text(frame), json.dumps({**frame, "events": plain[:3] + plain[4:]}))
+
+    def test_long_stored_rows_are_cut_where_the_frame_budget_cut_them(self) -> None:
+        """Rows that keep their text are measured by it: the same cut, the same frame."""
+        task_id, _chat = th._add_task("more than a frame")
+        megabyte = "m" * (1 << 20)
+        for n in range(18):
+            self._insert_raw_row(
+                task_id, json.dumps({"type": "tool_result", "n": n, "content": megabyte}),
+            )
+        session = th._load_chat_events_by_task_id(task_id)
+        assert session is not None
+        events = session["events"]
+        assert isinstance(events, list)
+        plain = server_mod._coalesced_replay_events([dict(ev) for ev in events], task_id)
+        out = server_mod._coalesced_replay_events(events, task_id)
+        self.assertEqual([ev.get("n") for ev in out], [None, *range(3, 18)])
+        self.assertIn("[3 earlier events are not shown", out[0]["text"])
+        self.assertEqual([dict(ev) for ev in out], [dict(ev) for ev in plain])
+        frame = {"type": "task_events", "events": out, "tabId": "t"}
+        self.assertEqual(frame_text(frame), json.dumps({**frame, "events": plain}))
+
+    def test_a_long_row_deleted_while_the_transcript_is_read_is_left_out(self) -> None:
+        """A row that is gone when it is read again costs the read nothing else.
+
+        Another process deletes the middle one of three long rows
+        between the transcript's SELECT and the statement that reads
+        the long rows again: a second connection, in an SQLite trace
+        callback on the loader's connection.  It opens the database as
+        any other process does, with the file of the events attached
+        (``db_files.connect``): the history file alone has no such table.
+        """
+        task_id, _chat = th._add_task("deleted meanwhile")
+        long = "y" * (th.MAX_EVENT_ROW_CHARS + 100)
+        for n in range(3):
+            self._insert_raw_row(task_id, json.dumps({"type": "text", "text": f"short {n}"}))
+            self._insert_raw_row(
+                task_id, json.dumps({"type": "system_output", "text": long, "n": n}),
+            )
+        db = th._get_db()
+        with closing(db_files.connect(th._DB_PATH, isolation_level=None)) as other:
+            db.set_trace_callback(partial(_delete_row_read_again, other, task_id, 4))
+            try:
+                session = th._load_chat_events_by_task_id(task_id)
+            finally:
+                db.set_trace_callback(None)
+        assert session is not None
+        events = session["events"]
+        assert isinstance(events, list)
+        self.assertEqual(
+            [e["text"] if e["type"] == "text" else e["n"] for e in events],
+            ["short 0", 0, "short 1", "short 2", 2],
+        )
+        self.assertEqual(list(th._load_task_events_by_seq(task_id, [(1, 6)])), [1, 2, 3, 5, 6])
+
+    def test_a_replay_reads_the_rows_where_the_database_keeps_them(self) -> None:
+        """A stored task is replayed as the same frame from each place its rows can lie in.
+
+        The events of a database lie in the file beside its history
+        file; those of a chat nobody used for a month in the archive,
+        until a command names the chat; those of a database an earlier
+        release wrote in the history file itself, until it is opened.
+        The long row travels as the text it was stored as each time,
+        and the oversized one is clipped by SQLite each time: in the
+        archive too, where a digest reads the task without bringing it
+        back.
+        """
+        task_id, chat_id = th._add_task("kept in three places")
+        at = 1797889417.25
+        long_row = json.dumps({"type": "tool_result", "content": "o" * th.KEPT_ROW_CHARS})
+        oversized = {"type": "system_output", "text": "x" * (th.MAX_EVENT_ROW_CHARS + 100)}
+        self._insert_raw_row(task_id, json.dumps({"type": "text", "text": "short"}), at)
+        self._insert_raw_row(task_id, long_row, at)
+        self._insert_raw_row(task_id, json.dumps(oversized), at)
+        th._save_task_result("done", task_id, success=True)
+        th._save_task_extra({"endTs": int(at * 1000)}, task_id=task_id)
+        hist = str(th._DB_PATH)
+        events_file = db_files.events_db_path(hist)
+        beside = _replay_frame(task_id)
+        self.assertIn(f'{long_row[:-1]}, "_timestamp": {at}, "ts": {int(at * 1000)}}}', beside)
+        self.assertIn('"text": "short"', beside)
+        self.assertIn("[truncated: this system_output event was 4 MB]", beside)
+        self.assertLess(len(beside), th.MAX_EVENT_ROW_CHARS)
+        self.assertEqual(_event_rows(events_file), 3)
+        live = task_digest.load_task(task_id)
+        assert live is not None
+        self.assertEqual(
+            [e["type"] for e in live["events"]], ["text", "tool_result", "system_output"],
+        )
+
+        self.assertEqual(history_archive.run(now=time.time() + 45 * 86400).tasks, 1)
+        self.assertEqual(_event_rows(events_file), 0)
+        self.assertIsNone(task_digest.load_task(task_id))
+        with task_digest.where_task_is(task_id):
+            archived = task_digest.load_task(task_id)
+        assert archived is not None
+        # The long texts are compared outside assertEqual: its message would hold them.
+        self.assertTrue(archived["events"] == live["events"])
+        self.assertEqual(_event_rows(events_file), 0)
+        server_mod.AgentServer._bring_back_named({"type": "resumeSession", "chatId": chat_id})
+        self.assertEqual(_event_rows(events_file), 3)
+        self.assertTrue(_replay_frame(task_id) == beside)
+
+        _put_back_as_one_file(hist)
+        self.assertFalse(Path(events_file).exists())
+        self.assertEqual(_event_rows(hist), 3)
+        self.assertTrue(_replay_frame(task_id) == beside)
+        self.assertEqual(_event_rows(events_file), 3)
 
     def test_metadata_only_load_reads_no_events(self) -> None:
         task_id, chat_id = th._add_task("meta only")
@@ -306,6 +609,10 @@ class BoundReplayEventsTest(unittest.TestCase):
         self.assertEqual(out[1], latest)
         self.assertEqual([e for e in out if e.get("type") == "usage_info"], [latest])
         self.assertEqual(out[-1]["n"], count - 1)
+        # The note and the totals were not measured, the events behind
+        # them were: the frame is one text all the same.
+        frame = {"type": "task_events", "events": out, "tabId": "t"}
+        self.assertEqual(frame_text(frame), json.dumps(frame))
         # A kept suffix that has its own totals carries nothing across.
         evs_with_totals = [*evs, {"type": "usage_info", "text": "", "cost": "$0.9000"}]
         out = server_mod._coalesced_replay_events(evs_with_totals)
@@ -315,6 +622,35 @@ class BoundReplayEventsTest(unittest.TestCase):
         # No usage_info in the cut prefix: nothing to carry.
         out = server_mod._coalesced_replay_events(evs[3:])
         self.assertEqual([e for e in out if e.get("type") == "usage_info"], [])
+
+    def test_each_event_holds_the_text_it_was_measured_by(self) -> None:
+        """A replay's events are copies with their text; what was recorded is left as it was."""
+        recorded = [
+            {"type": "prompt", "text": 'say "hi" \\ é 😀', "ts": 5},
+            {"type": "text_delta", "text": "a"},
+            {"type": "text_delta", "text": "b"},
+            {"type": "tool_call", "name": "Bash", "tool_input": {"sizes": [1, 2.5, None]}},
+            {"type": "system_output", "text": "o" * (server_mod.MAX_REPLAY_EVENT_TEXT_CHARS + 2)},
+        ]
+        before = copy.deepcopy(recorded)
+        out = server_mod._coalesced_replay_events(recorded)
+        self.assertEqual(recorded, before)
+        self.assertEqual({type(ev) for ev in recorded}, {dict})
+        plain = [dict(ev) for ev in out]
+        self.assertEqual(out, plain)
+        self.assertEqual(
+            [ev["type"] for ev in plain], ["prompt", "text_delta", "tool_call", "system_output"],
+        )
+        self.assertEqual(
+            [ev.text for ev in out if isinstance(ev, SerialisedEvent)],
+            [json.dumps(ev) for ev in plain],
+        )
+        frame = {"type": "task_events", "events": out, "tabId": "t"}
+        self.assertEqual(frame_text(frame), json.dumps({**frame, "events": plain}))
+        # An event that a later stage changes is sent as it is then.
+        out[0]["text"] = "edited"
+        self.assertEqual(frame_text(frame), json.dumps(frame))
+        self.assertIn('"text": "edited"', frame_text(frame))
 
     def test_note_without_timestamp(self) -> None:
         per_event = server_mod.MAX_REPLAY_EVENT_TEXT_CHARS

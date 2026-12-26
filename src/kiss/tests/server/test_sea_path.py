@@ -7,33 +7,35 @@
 Spin up a real :class:`kiss.server.web_server.RemoteAccessServer` with a
 temporary local endpoint and drive ``kiss.server.sorcar.run`` with
 an ``sea_path`` script against it.  The only replaced boundary is the
-LLM itself: like the other task-runner suites in this directory,
-``SorcarAgent``'s parent ``run`` is swapped for a stub so the daemon's
-full run pipeline (``run`` command dispatch → worker thread →
-SEA overrides → agent wiring → event broadcast → status end)
-executes for real without any model API calls.
+LLM itself: every run talks to a local stand-in endpoint
+(:class:`StandInModelServer`) that records each request (its model,
+messages and tools) and answers with scripted tool calls, so the
+daemon's full run pipeline (``run`` command dispatch → worker thread →
+SEA overrides → agent wiring → executor → event broadcast → status end)
+executes for real without any model API call.
 """
 
 from __future__ import annotations
 
-import asyncio
-import shutil
-import tempfile
 import textwrap
-import threading
 import unittest
 from pathlib import Path
 from typing import Any, cast
 
-from kiss.agents.sorcar import local_endpoint
 from kiss.agents.sorcar import persistence as _persistence
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core import user_config
-from kiss.core.models.model_info import get_available_models
 from kiss.server import sorcar
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.persistence_helpers import close_db
 from kiss.tests.server.conftest import init_repo
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    LocalDaemonTestCase,
+    StandInModelServer,
+    finish_response,
+    request_text,
+    tool_call_response,
+)
+
+CLIENT_MODEL = "gpt-4o"
+"""The model a client passes where the script names :data:`STANDIN_MODEL`."""
 
 
 def _task_chat_id(task_id: str) -> str:
@@ -44,105 +46,24 @@ def _task_chat_id(task_id: str) -> str:
     return ""
 
 
-class AgentPathApiTest(unittest.TestCase):
+class AgentPathApiTest(LocalDaemonTestCase):
     """Drive ``sorcar.run(sea_path=...)`` against a real local daemon."""
 
+    home_prefix = "sorcar_sea_path_"
+
     def setUp(self) -> None:
+        # Before the daemon, so that it stops after the task threads are joined.
+        self.requests: list[dict[str, Any]] = []
+        self.replies: list[dict[str, Any]] = []
+        self.model = StandInModelServer(self._respond)
+        self.addCleanup(self.model.stop)
+        super().setUp()
         # Resolved: macOS mkdtemp returns a symlinked /var/... path while
         # the worktree machinery canonicalizes the repo (git_worktree
         # resolves it), so un-resolved paths break startswith checks.
-        self.tmpdir = str(Path(tempfile.mkdtemp(prefix="sorcar_sea_path_")).resolve())
-        self.endpoint_file = str(Path(self.tmpdir) / "sorcar-local.json")
-        self.repo = str(Path(self.tmpdir) / "repo")
-        Path(self.repo).mkdir(parents=True, exist_ok=True)
-        init_repo(self.repo)
-
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved_persistence = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
-        self._saved_config_override = (
-            vars(user_config).get("CONFIG_DIR"),
-            vars(user_config).get("CONFIG_PATH"),
-        )
-        user_config.CONFIG_DIR = kiss_dir
-        user_config.CONFIG_PATH = kiss_dir / "config.json"
-
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True,
-        )
-        self.loop_thread.start()
-        self.server = RemoteAccessServer(
-            local_endpoint_file=self.endpoint_file, work_dir=self.repo,
-        )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_private_async(), self.loop,
-        ).result(timeout=30)
-
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        from kiss.server import agent_state
-
-        for state in agent_state.snapshot():
-            if state.agent is not None and state.agent._wt_pending:
-                try:
-                    state.agent.discard()
-                except Exception:  # pragma: no cover — best-effort cleanup
-                    pass
-        agent_state.agent_states.clear()
-
-        async def _shutdown() -> None:
-            ws_server = self.server._ws_server
-            if ws_server is not None:
-                ws_server.close()
-                await ws_server.wait_closed()
-            local_endpoint.remove_endpoint_if_owned(
-                self.server._local_endpoint_file, self.server._local_token,
-            )
-            pending = [
-                t for t in asyncio.all_tasks()
-                if t is not asyncio.current_task()
-            ]
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-
-        try:
-            asyncio.run_coroutine_threadsafe(
-                _shutdown(), self.loop,
-            ).result(timeout=5)
-        except Exception:
-            pass
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-
-        close_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_persistence
-        saved_dir, saved_path = self._saved_config_override
-        if saved_dir is None:
-            if "CONFIG_DIR" in vars(user_config):
-                delattr(user_config, "CONFIG_DIR")
-        else:
-            user_config.CONFIG_DIR = saved_dir
-        if saved_path is None:
-            if "CONFIG_PATH" in vars(user_config):
-                delattr(user_config, "CONFIG_PATH")
-        else:
-            user_config.CONFIG_PATH = saved_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.tmpdir = str(Path(self.tmpdir).resolve())
+        self.repo = str(Path(self.repo).resolve())
+        self.start_daemon()
 
     def _write_py(self, name: str, content: str) -> str:
         """Write a Python file under the test tmpdir and return its path.
@@ -158,61 +79,45 @@ class AgentPathApiTest(unittest.TestCase):
         path.write_text(textwrap.dedent(content))
         return str(path)
 
-    def _install_recording_stub(self, seen: dict[str, Any]) -> None:
-        """Swap the agent's LLM run for a stub recording its kwargs.
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Record *request*; answer with the next scripted reply, else finish."""
+        self.requests.append(request)
+        return self.replies.pop(0) if self.replies else finish_response("agent ok")
 
-        Args:
-            seen: Dict that receives the kwargs the daemon-built agent
-                was invoked with (plus a few agent attributes).
-        """
+    def _run(self, prompt: str, **kwargs: Any) -> sorcar.TaskResult:
+        """Run *prompt* in ``self.repo`` on the stand-in model unless *kwargs* say otherwise."""
+        options: dict[str, Any] = {
+            "work_dir": self.repo, "model": STANDIN_MODEL,
+            "model_config": self.model.model_config,
+            "endpoint_file": self.endpoint_file, "timeout": 60,
+        }
+        return sorcar.run(prompt, **(options | kwargs))
 
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen.update(kwargs)
-            seen["_web_tools_attr"] = getattr(
-                self_agent, "_use_web_tools", None,
-            )
-            seen["_is_parallel_attr"] = getattr(
-                self_agent, "_is_parallel", None,
-            )
-            seen["_use_memory_attr"] = getattr(
-                self_agent, "_use_memory_override", "MISSING",
-            )
-            seen["_base_system_prompt_attr"] = getattr(
-                self_agent, "_base_system_prompt", None,
-            )
-            seen["_append_basic_tools_attr"] = getattr(
-                self_agent, "_append_basic_tools", None,
-            )
-            # The SEA's ``tools`` method, applied by ``perform_task``
-            # (below the stubbed boundary): recorded for the tests to
-            # call on a sample toolset.
-            seen["_tools_hook_attr"] = getattr(self_agent, "_tools_hook", None)
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            kwargs["printer"].print(
-                raw, type="result", step_count=1, total_tokens=1,
-                cost="$0.0010",
-            )
-            return raw
+    def _tool_names(self) -> list[str]:
+        """The tools the first request of the last run offered the model."""
+        return sorted(t["function"]["name"] for t in self.requests[0].get("tools") or [])
 
-        self._parent_class.run = stub_run
+    def _system_text(self) -> str:
+        """The system message of the first request."""
+        messages = self.requests[0]["messages"]
+        return "\n".join(
+            str(m.get("content") or "") for m in messages if m.get("role") == "system"
+        )
 
     def test_settings_override_every_supported_parameter(self) -> None:
         """Each ``settings()`` key replaces the value passed for that parameter.
 
         The client passes explicit values for every overridable
         parameter and the script's ``settings()`` sets each — the
-        daemon-built agent must see the SCRIPT's values, proving the
+        model requests must carry the SCRIPT's values, proving the
         settings were applied on the daemon and won over the passed
-        arguments.  ``system_prompt()`` replaces the client's system
+        arguments: the script's model, at the script's endpoint (the
+        client's is a closed port), in the script's work dir and
+        budget.  ``system_prompt()`` replaces the client's system
         prompt, and ``tools()`` with ``tool_profile: "none"`` makes the
-        script's tools the whole tool set.
+        script's tools the whole tool set, which the model then calls.
         """
-        available = get_available_models()
-        assert available, "test needs at least one available model"
-        script_model = available[-1]
+        assert CLIENT_MODEL != STANDIN_MODEL
         repo2 = str(Path(self.tmpdir) / "repo2")
         Path(repo2).mkdir(parents=True, exist_ok=True)
         init_repo(repo2)
@@ -240,9 +145,9 @@ class AgentPathApiTest(unittest.TestCase):
                 def settings(self, settings):
                     return settings | {{
                         "work_dir": {repo2!r},
-                        "model": {script_model!r},
+                        "model": {STANDIN_MODEL!r},
                         "max_budget": 1.25,
-                        "model_config": {{"base_url": "http://localhost:1234/v1"}},
+                        "model_config": {self.model.model_config!r},
                         # The script's False values must win over the
                         # client-passed True values.
                         "use_web_tools": False,
@@ -259,49 +164,38 @@ class AgentPathApiTest(unittest.TestCase):
                     return tools + [scripted_tool]
             ''',
         )
-        seen: dict[str, Any] = {}
-        self._install_recording_stub(seen)
-        result = sorcar.run(
+        self.replies.append(tool_call_response("scripted_tool", {"x": 21}))
+        result = self._run(
             "client prompt",
-            work_dir=self.repo,
-            model=available[0],
+            model=CLIENT_MODEL,
             system_prompt="client system prompt",
             sea_path=sea_path,
             max_budget=9.5,
-            model_config={"base_url": "http://client:1/v1"},
+            model_config={"base_url": "http://127.0.0.1:9/v1", "api_key": "kiss-test-key"},
             use_web_tools=True,
             use_memory=True,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
         )
-        assert result.success is True
-        assert result.text == "agent ok"
-        assert "scripted prompt marker" in str(seen["prompt_template"])
-        assert "client prompt" not in str(seen["prompt_template"])
-        # The scripted ``work_dir`` wins over the client-passed repo.
-        assert seen["work_dir"] == repo2
-        assert seen["model_name"] == script_model
-        # The script's ``system_prompt()`` return is this run's prompt; a
-        # sub-agent inherits the caller's base prompt, as with ``prompt()``.
-        assert seen["_base_system_prompt_attr"] == "client system prompt"
-        assert str(seen["system_prompt"]).startswith("scripted system prompt")
-        assert seen["max_budget"] == 1.25
-        assert seen["model_config"] == {"base_url": "http://localhost:1234/v1"}
-        # The script's ``use_web_tools`` / ``use_memory`` False values
-        # override the client-passed True values, so the run built no
-        # web or memory tools.
-        assert seen["_web_tools_attr"] is False
-        assert seen["_use_memory_attr"] is False
-        # The daemon passes no ``tools``: the SEA's ``tools()`` is the
-        # agent's tools hook, applied to the built-in toolset by
-        # ``perform_task``.
-        assert seen["tools"] == []
-        scripted = seen["_tools_hook_attr"]([])
-        assert [t.__name__ for t in scripted] == ["scripted_tool"]
-        assert scripted[0](x=21) == 42
-        # ``tool_profile: "none"`` means ONLY these tools (+ finish):
-        # the basic toolset is switched off.
-        assert seen["_append_basic_tools_attr"] is False
+        assert result.success is True, result
+        assert "agent ok" in result.text, result.text
+        assert len(self.requests) == 2, self.requests
+        assert {r["model"] for r in self.requests} == {STANDIN_MODEL}
+        text = request_text(self.requests[0])
+        assert "scripted prompt marker" in text
+        assert "client prompt" not in text
+        # The scripted ``work_dir`` and budget win over the client's.
+        assert f"- Work dir: {repo2}\n" in text, text
+        assert "Max budget (USD): $1.25" in text, text
+        assert self._system_text().startswith("scripted system prompt"), self._system_text()
+        # ``tool_profile: "none"`` means ONLY the script's tools (+ finish):
+        # no basic toolset, and the script's ``use_web_tools`` /
+        # ``use_memory`` False values beat the client's True, so no web
+        # or memory tools either.
+        assert self._tool_names() == ["finish", "scripted_tool"], self._tool_names()
+        # The model's call ran the script's tool: its result is in the next request.
+        tool_results = [
+            m for m in self.requests[1]["messages"] if m.get("role") == "tool"
+        ]
+        assert [str(m["content"]).split("\n")[0] for m in tool_results] == ["42"], tool_results
 
     def test_missing_settings_keep_passed_and_default_values(self) -> None:
         """Parameters absent from ``settings()`` keep the caller's values.
@@ -326,30 +220,24 @@ class AgentPathApiTest(unittest.TestCase):
 
             ''',
         )
-        seen: dict[str, Any] = {}
-        self._install_recording_stub(seen)
-        result = sorcar.run(
+        result = self._run(
             "original prompt",
-            work_dir=self.repo,
             system_prompt="kept system prompt",
             sea_path=sea_path,
             max_budget=3.5,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
         )
-        assert result.success is True
-        assert "prompt from script" in str(seen["prompt_template"])
+        assert result.success is True, result
+        text = request_text(self.requests[0])
+        assert "prompt from script (original prompt)" in text
         # No worktree is created before the run: the agent starts in
         # the passed repo itself (it calls ``create_worktree`` itself
         # when it needs one).
-        assert seen["work_dir"] == self.repo
-        assert seen["_base_system_prompt_attr"] == "kept system prompt"
-        assert seen["max_budget"] == 3.5
-        assert seen["_is_parallel_attr"] is True
-        assert seen["tools"] == []
-        # No ``tools()`` method: the staged tools hook is the identity.
-        assert callable(seen["_tools_hook_attr"])
-        assert seen["_tools_hook_attr"]([print, len]) == [print, len]
+        assert f"- Work dir: {self.repo}\n" in text, text
+        assert "kept system prompt" in self._system_text()
+        assert "Max budget (USD): $3.50" in text, text
+        assert "Parallel mode: parallel" in text, text
+        # No ``tools()`` method: the basic toolset is offered unchanged.
+        assert {"Bash", "Read", "finish"} <= set(self._tool_names()), self._tool_names()
 
     def test_tools_method_keeps_basic_tools(self) -> None:
         """A ``tools()`` SEA adds its tools and keeps the basic toolset.
@@ -377,21 +265,11 @@ class AgentPathApiTest(unittest.TestCase):
 
             ''',
         )
-        seen: dict[str, Any] = {}
-        self._install_recording_stub(seen)
-        result = sorcar.run(
-            "run with added tools",
-            work_dir=self.repo,
-            sea_path=sea_path,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
+        result = self._run("run with added tools", sea_path=sea_path)
+        assert result.success is True, result
+        assert {"Bash", "Read", "finish", "script_tool"} <= set(self._tool_names()), (
+            self._tool_names()
         )
-        assert result.success is True
-        assert seen["tools"] == []
-        assert [t.__name__ for t in seen["_tools_hook_attr"]([print])] == [
-            "print", "script_tool",
-        ]
-        assert seen["_append_basic_tools_attr"] is True
 
     def test_chat_id_continues_existing_chat(self) -> None:
         """A ``settings()['chat_id']`` override continues that chat's context.
@@ -401,32 +279,9 @@ class AgentPathApiTest(unittest.TestCase):
         under that chat and see the first task in its prompt context —
         proving the override reached ``state.chat_id`` on the daemon.
         """
-        prompts_seen: list[str] = []
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            prompts_seen.append(str(kwargs.get("prompt_template", "")))
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = (
-                "success: true\n"
-                "is_continue: false\n"
-                "summary: chat marker answer\n"
-            )
-            kwargs["printer"].print(
-                raw, type="result", step_count=1, total_tokens=1,
-                cost="$0.0010",
-            )
-            return raw
-
-        self._parent_class.run = stub_run
-        first = sorcar.run(
-            "remember the word plugh",
-            work_dir=self.repo,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-        )
-        assert first.success is True
+        self.replies.append(finish_response("chat marker answer"))
+        first = self._run("remember the word plugh")
+        assert first.success is True, first
         assert first.chat_id
         sea_path = self._write_py(
             "chat_agent.py",
@@ -441,20 +296,15 @@ class AgentPathApiTest(unittest.TestCase):
                     return settings | {{"chat_id": {first.chat_id!r}}}
             ''',
         )
-        second = sorcar.run(
-            "what was the word?",
-            work_dir=self.repo,
-            sea_path=sea_path,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-        )
-        assert second.success is True
+        second = self._run("what was the word?", sea_path=sea_path)
+        assert second.success is True, second
         assert second.chat_id == first.chat_id
         assert second.task_id and second.task_id != first.task_id
         assert _task_chat_id(second.task_id) == first.chat_id
-        assert len(prompts_seen) == 2
-        assert "remember the word plugh" in prompts_seen[1]
-        assert "chat marker answer" in prompts_seen[1]
+        assert len(self.requests) == 2, self.requests
+        text = request_text(self.requests[1])
+        assert "remember the word plugh" in text
+        assert "chat marker answer" in text
 
     def test_broken_agent_scripts_fail_the_task_with_diagnostics(self) -> None:
         """Import errors, missing classes, broken ``settings()``/``prompt()`` stop the task.
@@ -465,8 +315,6 @@ class AgentPathApiTest(unittest.TestCase):
         methods run later, on the assembled prompt and toolset: see
         :meth:`test_broken_hook_methods_fail_the_run`.)
         """
-        seen: dict[str, Any] = {}
-        self._install_recording_stub(seen)
         cases = [
             (
                 "importfail_agent.py",
@@ -639,34 +487,24 @@ class Sea(BaseSea):
         for name, source, expected_parts in cases:
             with self.subTest(script=name):
                 sea_path = self._write_py(name, source)
-                result = sorcar.run(
-                    "should not run the agent",
-                    work_dir=self.repo,
-                    sea_path=sea_path,
-                    endpoint_file=self.endpoint_file,
-                    timeout=60,
-                )
+                result = self._run("should not run the agent", sea_path=sea_path)
                 assert result.success is False
                 assert "SeaError" in result.text
                 for part in expected_parts:
                     assert part in result.text, (part, result.text)
-        assert "prompt_template" not in seen, (
-            "a broken SEA must stop the task before the agent runs"
-        )
+        assert self.requests == [], "a broken SEA must stop the task before the agent runs"
 
     def test_broken_hook_methods_fail_the_run(self) -> None:
         """A raising or mistyped ``system_prompt()`` fails the run before the LLM is called.
 
         The method is applied by ``SorcarAgent.run`` on the assembled
         prompt, so its error surfaces inside the run: the task fails,
-        the LLM (the stubbed parent ``run``) is never reached, and the
+        the LLM (the stand-in endpoint) is never reached, and the
         diagnostic is the task's persisted result.  The ``sorcar.run``
         client sees ``success=False`` with an empty text, as the daemon
         broadcasts no ``result`` event for an agent that RETURNED a
         failure summary.
         """
-        seen: dict[str, Any] = {}
-        self._install_recording_stub(seen)
         cases = [
             (
                 "raising_system_prompt_agent.py",
@@ -694,13 +532,7 @@ class Sea(BaseSea):
         for name, source, expected_parts in cases:
             with self.subTest(script=name):
                 sea_path = self._write_py(name, source)
-                result = sorcar.run(
-                    "should not run the agent",
-                    work_dir=self.repo,
-                    sea_path=sea_path,
-                    endpoint_file=self.endpoint_file,
-                    timeout=60,
-                )
+                result = self._run("should not run the agent", sea_path=sea_path)
                 assert result.success is False
                 persisted = {
                     row["id"]: str(row["result"])
@@ -708,7 +540,7 @@ class Sea(BaseSea):
                 }
                 for part in expected_parts:
                     assert part in persisted[result.task_id], (part, persisted)
-        assert "prompt_template" not in seen, (
+        assert self.requests == [], (
             "a broken system_prompt() must stop the run before the LLM is called"
         )
 

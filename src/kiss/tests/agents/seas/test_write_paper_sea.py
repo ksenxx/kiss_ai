@@ -19,12 +19,17 @@ the ``check_paper`` tool really runs on the fixture.
 
 from __future__ import annotations
 
+import gc
+import inspect
 import os
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -33,14 +38,16 @@ from kiss.agents.seas.write_paper.write_paper_sea import WritePaperSea
 from kiss.agents.sorcar import sea_commands
 from kiss.agents.sorcar.sea_settings import resolve_settings
 from kiss.core import tool_interrupt
+from kiss.core.file_lock import lock_exclusive
 from kiss.core.processes import pid_alive
 from kiss.tests.agents.seas.conftest import gate, tex_program
 from kiss.tests.agents.seas.sea_contract import assert_appending_sea_run, assert_no_removed_getters
+from kiss.tests.agents.seas.test_write_patent_sea import _wait_until_queued
 from kiss.tests.agents.sorcar.local_model_server import (
     finish_body,
     tool_call_body,
 )
-from kiss.tests.conftest import IS_WINDOWS
+from kiss.tests.conftest import IS_WINDOWS, posix_only, source_pinned_env, wait_for
 
 _ABSTRACT = " ".join(f"word{i}" for i in range(160))
 
@@ -227,6 +234,18 @@ def test_check_paper_flags_the_sloppy_prose_and_skips_non_prose(tmp_path: Path) 
     assert gate(report, "bib entries never cited") == "bib entries never cited: 1 (limit 0) FAIL"
     assert "    unused\n" in report
     assert report.endswith("summary: 7 gate(s) failed")
+    # Starred verbatim is no prose either, and what follows the \end{document} that ends
+    # the paper TeX never reads; one inside a verbatim ends nothing.
+    tex = (
+        "\\begin{document}\n\\begin{verbatim*}We delve.\\end{verbatim*}\n"
+        "\\begin{Verbatim*}We delve.\\end{Verbatim*}\n"
+        "\\begin{verbatim}\\end{document}\\end{verbatim}\nWe leverage.\n"
+        "\\end{document}\nWe delve. \\ref{missing}\n\\begin{verbatim}x\\end{verbatim}\n"
+    )
+    report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+    assert gate(report, "slop vocabulary") == "slop vocabulary: 1 (limit 0) FAIL"
+    assert f"L{_line(tex, 'We leverage')}: ...We leverage...." in report
+    assert gate(report, "\\ref without \\label").endswith(": 0 (limit 0) PASS")
 
 
 def test_check_paper_passes_clean_prose_and_reports_missing_inputs(tmp_path: Path) -> None:
@@ -261,6 +280,15 @@ def test_check_paper_passes_clean_prose_and_reports_missing_inputs(tmp_path: Pat
     assert gate(report, "slop vocabulary") == "slop vocabulary: 1 (limit 0) FAIL"
     missing = tmp_path / "nope.tex"
     assert write_paper_sea.check_paper(str(missing)) == f"no such file: {missing}"
+    # A byte that is not UTF-8 is read as a replacement character, not raised; a pipe at
+    # the path, which has no writer, is no file to wait on.
+    path.write_bytes(b"\\begin{document}\nCaf\xe9. We delve.\n\\end{document}\n")
+    report = write_paper_sea.check_paper(str(path))
+    assert gate(report, "slop vocabulary") == "slop vocabulary: 1 (limit 0) FAIL"
+    assert "    L2: Caf\ufffd. We delve." in report
+    if not IS_WINDOWS and os.geteuid():
+        path.chmod(0)
+        assert write_paper_sea.check_paper(str(path)) == f"no such file: {path}"
 
 
 def test_check_paper_catches_the_forms_the_rules_name(tmp_path: Path) -> None:
@@ -327,6 +355,16 @@ note={URL or arXiv ID to be updated}, year={2024}}
 """
 
 
+def _evidence(report: str, name: str) -> str:
+    """Return the indented lines gate *name* of *report* lists under its header."""
+    lines = report.splitlines()
+    start = lines.index(gate(report, name)) + 1
+    end = start
+    while end < len(lines) and lines[end].startswith("    "):
+        end += 1
+    return "\n".join(lines[start:end])
+
+
 def test_check_paper_flags_the_researched_slop_tells(tmp_path: Path) -> None:
     """Each gate added from the 2024-2026 AI-writing studies fires on its own examples."""
     path = _write(tmp_path, _TELLS_TEX, _TELLS_BIB)
@@ -356,8 +394,9 @@ def test_check_paper_flags_the_researched_slop_tells(tmp_path: Path) -> None:
     assert gate(report, "fabricated-reference signatures").startswith(
         "fabricated-reference signatures: 6 (limit 0) FAIL"
     )
-    assert "    refs.bib L2: ...@article{fake1, author={John Doe and Jane Smith}" in report
-    assert "Sheehy" not in report
+    evidence = _evidence(report, "fabricated-reference signatures")
+    assert "    refs.bib L2: ...@article{fake1, author={John Doe and Jane Smith}" in evidence
+    assert "Sheehy" not in evidence
 
     # The same facts written plainly pass every one of these gates, and so do
     # technical uses of the same words: a workload that changes rapidly, a caveat
@@ -451,9 +490,11 @@ def test_check_paper_flags_the_iclr_2027_reviewer_tells(tmp_path: Path) -> None:
     headings = gate(report, "hedged or question headings")
     assert headings.startswith("hedged or question headings: 3 (limit 0) FAIL")
     result_line = _line(_README_TEX, "what it does not show")
-    assert f"    L{result_line}: Result, and what it does not show\n" in report
-    assert "Why does \\emph{the schedule} not drift?" in report
-    assert "One task, two vendors." in report and "Threats to validity" not in report
+    heading_evidence = _evidence(report, "hedged or question headings")
+    assert f"    L{result_line}: Result, and what it does not show" in heading_evidence
+    assert "Why does \\emph{the schedule} not drift?" in heading_evidence
+    assert "One task, two vendors." in heading_evidence
+    assert "Threats to validity" not in heading_evidence
     # The abstract's own concessions are not repeated under the body; the body's two
     # sentences are listed for review (CHECK), with "We do not claim" among them.
     body = gate(report, "concessions in the body")
@@ -554,6 +595,8 @@ def test_build_paper_builds_a_clean_paper_with_bibtex(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tex_bin: str
 ) -> None:
     """pdflatex, bibtex, pdflatex, pdflatex produce a PDF with no errors, refs or overfull boxes."""
+    if not shutil.which("bibtex", path=tex_bin):
+        pytest.skip("bibtex is not installed beside pdflatex")
     path = _write(tmp_path, _CLEAN_TEX, _CLEAN_BIB)
     # The paper and the TeX directory are named from a directory that is not the paper's:
     # the programs found from here run there.
@@ -572,7 +615,7 @@ def test_build_paper_builds_a_clean_paper_with_bibtex(
     assert (tmp_path / "paper.pdf").read_bytes().startswith(b"%PDF-")
     # Without a bib request the bibliography pass is skipped; pdflatex is found on PATH.
     monkeypatch.setenv("PATH", tex_bin + os.pathsep + os.environ.get("PATH", ""))
-    assert shutil.which("pdflatex") == str(Path(tex_bin) / "pdflatex")
+    assert os.path.samefile(Path(shutil.which("pdflatex") or "").parent, tex_bin)
     path.write_text(_CLEAN_TEX.replace(r"\bibliography{refs}", "").replace(r"~\cite{bitcask}", ""))
     report = write_paper_sea.build_paper(str(path))
     assert "no bibliography requested; bibtex skipped" in report
@@ -583,6 +626,12 @@ def test_build_paper_builds_a_clean_paper_with_bibtex(
     assert "no bibliography requested; bibtex skipped" in report
     # ... a biblatex paper does.  TeX Live may or may not ship biber; either way
     # the pass is reported by name, and a non-zero exit is marked FAIL.
+    kpsewhich = shutil.which("kpsewhich", path=tex_bin)
+    sty = kpsewhich and subprocess.run(
+        [kpsewhich, "biblatex.sty"], capture_output=True, text=True, timeout=60
+    ).stdout.strip()
+    if not sty:
+        pytest.skip("the biblatex package is not installed")
     path.write_text(_BIBLATEX_TEX, encoding="utf-8")
     report = write_paper_sea.build_paper(str(path))
     assert re.search(r"^biber: exit (?:0|[1-9]\d* FAIL)$", report, flags=re.MULTILINE), report
@@ -618,6 +667,48 @@ def test_build_paper_reports_last_page_fill_and_float_pages(tmp_path: Path, tex_
     # A paper without floats lists none; a missing PDF or aux is reported, not raised.
     assert write_paper_sea.float_pages(tmp_path / "nope.aux") == []
     assert write_paper_sea.last_page_fill(tmp_path / "nope.pdf") == "?"
+    # Nor are the floats of the .aux an earlier build left (a \nofiles paper writes none).
+    path.write_text(
+        "\\documentclass{article}\\nofiles\\begin{document}Hi.\\end{document}\n",
+        encoding="utf-8",
+    )
+    report = write_paper_sea.build_paper(str(path), tex_bin=tex_bin)
+    assert gate(report, "floats (label: number on page)") == (
+        "floats (label: number on page): 0 (list only) PASS"
+    )
+    # A page numbered in roman is a page too.
+    aux = tmp_path / "roman.aux"
+    aux.write_text("\\newlabel{fig:probe}{{1}{i}{}{}{}}\n", encoding="utf-8")
+    assert write_paper_sea.float_pages(aux) == ["fig:probe: number 1 on page i"]
+
+
+_READ_PIPES = """
+import sys
+from pathlib import Path
+from kiss.agents.seas.write_paper import write_paper_sea
+print(write_paper_sea.check_paper(sys.argv[1]))
+print(write_paper_sea.float_pages(Path(sys.argv[2])))
+"""
+
+
+@posix_only("a named pipe")
+def test_a_pipe_with_no_writer_is_no_file_to_read(tmp_path: Path) -> None:
+    """A pipe named as the paper or as its .aux is not read, so nothing waits for a writer.
+
+    The reads run in a child with a deadline: one that blocks fails the test, not hangs it.
+    """
+    tex, aux = tmp_path / "paper.tex", tmp_path / "paper.aux"
+    os.mkfifo(tex)
+    os.mkfifo(aux)
+    child = subprocess.run(
+        [sys.executable, "-c", _READ_PIPES, str(tex), str(aux)],
+        env=source_pinned_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.splitlines() == [f"no such file: {tex}", "[]"]
 
 
 def test_build_paper_summarizes_errors_undefined_refs_and_overfull_boxes(
@@ -672,9 +763,17 @@ def test_build_paper_summarizes_errors_undefined_refs_and_overfull_boxes(
     assert (tmp_path / "paper.pdf").read_bytes() == earlier and "pdflatex 3: exit 0" in lines
     assert "pages: ?" in lines and "last page fill: ?" in lines
     assert "pdf: not written FAIL" in lines
+    # Nor is one that names another file, even with the size of the PDF on disk.
+    path.write_text(
+        "\\documentclass{article}\\begin{document}\\typeout{Output written on "
+        f"OTHER.pdf (17 pages, {len(earlier)} bytes).}}\\end{{document}}\n",
+        encoding="utf-8",
+    )
+    lines = write_paper_sea.build_paper(str(path), tex_bin=tex_bin).splitlines()
+    assert "pages: ?" in lines and "pdf: not written FAIL" in lines
 
 
-def test_summarize_log_reads_wrapped_and_quoted_undefined_keys() -> None:
+def test_summarize_log_reads_wrapped_and_quoted_undefined_keys(tmp_path: Path) -> None:
     """TeX breaks its output lines at 79 characters; a key is read across the break."""
     log = (
         "LaTeX Warning: Reference `fig:measurements-on-the-longitudinal-results' on page\n"
@@ -703,6 +802,25 @@ def test_summarize_log_reads_wrapped_and_quoted_undefined_keys() -> None:
     assert write_paper_sea._summarize_log(log)[3] == "1"
     log = "Output written on paper.dvi (1 page, 260 bytes).\nTranscript written on paper.log.\n"
     assert write_paper_sea._summarize_log(log)[3] == "?"
+    # Windows ends the lines with CR LF: the wrapped record and warning still read whole.
+    log = wrapped.replace("\n", "\r\n") + "\r\nLaTeX Warning: Reference `a-b' on page 1 u\r\n"
+    assert write_paper_sea._summarize_log(log + "ndefined.\r\n")[1::2] == (["a-b"], "3")
+    # With the PDF given, the record must name that file, with its size: a line the
+    # document printed about another file is not the record of the PDF on disk.
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-" + bytes(95))
+    for name, pages in (
+        ("paper.pdf", "3"),
+        ("./paper.pdf", "3"),
+        ("OTHER.pdf", "?"),
+        ("elsewhere/paper.pdf", "?"),
+        ('""', "?"),
+    ):
+        log = f"Output written on {name} (3 pages, 100 bytes).\n"
+        assert write_paper_sea._summarize_log(log, pdf)[3] == pages, name
+    assert write_paper_sea._summarize_log('Output written on "" (1 page, 9 bytes).\n')[3] == "?"
+    log = "Output written on gone.pdf (3 pages, 100 bytes).\n"
+    assert write_paper_sea._summarize_log(log, tmp_path / "gone.pdf")[3] == "?"
     # A file name that holds a page count of its own is read to its end.
     for suffix, pages in (("dvi", "?"), ("pdf", "1")):
         log = f'Output written on "draft.pdf (2 pages).{suffix}" (1 page, 252 bytes).\n'
@@ -734,6 +852,19 @@ def test_a_percent_after_a_line_break_starts_a_comment(tmp_path: Path) -> None:
         assert gate(report, "\\ref without \\label").startswith(
             f"\\ref without \\label: {live} "
         ), tex
+    # An \end{document} quoted in an inline \verb (or \verb*) ends nothing, with a % after
+    # it in the quote and with the letter \verb* may be delimited by.
+    for verb in (
+        "\\verb|\\end{document}|",
+        "\\verb*+\\end{document}+",
+        "\\verb|\\end{document}%|\n",
+        "\\verb*|\\end{document}%|\n",
+        "\\verb*X\\end{document}X",
+    ):
+        tex = f"\\begin{{document}}{verb} We delve. \\ref{{missing}}\\end{{document}}\n"
+        report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+        assert gate(report, "slop vocabulary").startswith("slop vocabulary: 1 "), tex
+        assert gate(report, "\\ref without \\label").startswith("\\ref without \\label: 1 ")
 
 
 def test_abstract_counts_words_and_whole_numbers_not_punctuation(tmp_path: Path) -> None:
@@ -758,6 +889,38 @@ def test_abstract_counts_words_and_whole_numbers_not_punctuation(tmp_path: Path)
     tex = abstract + "We counted 120 and 12.5 and 3.12.\n\\end{document}\n"
     report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
     assert gate(report, numbers) == f"{numbers}: 1 (limit 0) FAIL" and "\n    12\n" in report
+    # Nor is a number a part of a comma-grouped one.
+    tex = head + "We counted 10 and 000 and 2,500.\\end{abstract}\n10,000 and 2,500.\n"
+    report = write_paper_sea.check_paper(str(_write(tmp_path, tex + "\\end{document}\n", None)))
+    assert gate(report, numbers) == f"{numbers}: 2 (limit 0) FAIL"
+    assert "\n    000\n    10\n" in report
+    # Nor of a grouped or decimal number glued to its unit.
+    for body in ("10,000ms", "10.5x"):
+        tex = f"{head}We counted 10.\\end{{abstract}}\n{body}\n\\end{{document}}\n"
+        report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+        assert gate(report, numbers) == f"{numbers}: 1 (limit 0) FAIL", body
+    # A macro defined after the end of the document, or in a comment, defines nothing.
+    tex, define = f"{head}Typeset with \\LaTeX.{tail}", "\\newcommand{\\LaTeX}{x}\n"
+    for source, orphans in ((define + tex, 1), (tex + define, 0), (f"%{define}{tex}", 0)):
+        report = write_paper_sea.check_paper(str(_write(tmp_path, source, None)))
+        assert gate(report, numbers).startswith(f"{numbers}: {orphans} "), source
+    # A biblatex citation's key is no word of the abstract, nor is one cited in a note,
+    # nor a key after a note with a brace-protected ] or ).
+    words = " ".join(["w"] * 150)
+    tex = (
+        f"{head}{words} \\textcite[p.~3]{{a}} \\parencite{{b}} \\textcites[p.~1]{{c}}\n"
+        f"[p.~2]{{d,e}} \\fullcite{{f}} \\footfullcite{{g}} \\textcite {{h}}"
+        f" \\cite[see \\cite{{i}}]{{j}} \\textcites[see {{chapter [1]}}]{{k}}{{l}}"
+        f" \\textcites(see {{p. (1)}})(){{m}}{{n}}.{tail}"
+    )
+    report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+    assert gate(report, "abstract words") == "abstract words: 150 (150 to 250) PASS"
+    # A long comma-grouped number glued to a unit is read once, not once per comma.
+    tex = f"{head}We counted 1.\\end{{abstract}}\n{'1,' * 50000}1s\n\\end{{document}}\n"
+    started = time.process_time()
+    report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+    assert time.process_time() - started < 5
+    assert gate(report, numbers) == f"{numbers}: 1 (limit 0) FAIL"
 
 
 def test_bib_names_keep_their_dots_and_a_file_named_twice_is_read_once(tmp_path: Path) -> None:
@@ -775,6 +938,95 @@ def test_bib_names_keep_their_dots_and_a_file_named_twice_is_read_once(tmp_path:
         assert gate(report, "fabricated-reference signatures").startswith(
             "fabricated-reference signatures: 1 (limit 0) FAIL"
         )
+    # biblatex's citation commands cite too, with their optional arguments.
+    tex = (
+        "\\begin{document}\\textcite{real} \\parencite[see][p.~2]{gone} \\autocite{real}"
+        "\\addbibresource{refs.v1.bib}\\end{document}\n"
+    )
+    report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+    assert gate(report, "\\cite without bib entry") == "\\cite without bib entry: 1 (limit 0) FAIL"
+    assert "    gone\n" in report
+    assert gate(report, "bib entries never cited").endswith(": 0 (limit 0) PASS")
+    # So do the multicite, full and spaced forms, every source of a multicite.
+    (tmp_path / "many.bib").write_text(
+        "".join(f"@misc{{{k}, title={{T}}}}\n" for k in "abcde"), encoding="utf-8"
+    )
+    tex = (
+        "\\begin{document}\\textcites(see)()[p.~1]{a}\n  {b} \\fullcite{c} \\textcite {d}"
+        " \\footfullcite[p.~2]{e}\\bibliography{many}\\end{document}\n"
+    )
+    report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+    assert gate(report, "bib entries never cited").endswith(": 0 (limit 0) PASS"), report
+    assert gate(report, "\\cite without bib entry").endswith(": 0 (limit 0) PASS")
+    # And the keys after a note that holds a ] or a ) in braces, and one cited in a note.
+    tex = (
+        "\\begin{document}\\textcites[see {chapter [1]}]{a}{b} \\textcites(see {p. (1)})()"
+        "{c}{d} \\cite[see \\cite{e}]{a}\\bibliography{many}\\end{document}\n"
+    )
+    report = write_paper_sea.check_paper(str(_write(tmp_path, tex, None)))
+    assert gate(report, "bib entries never cited").endswith(": 0 (limit 0) PASS"), report
+    assert gate(report, "\\cite without bib entry").endswith(": 0 (limit 0) PASS")
+
+
+def test_each_bib_file_is_read_once_and_one_gone_since_keeps_the_others(tmp_path: Path) -> None:
+    """A bib named twice is opened once; one removed after its read drops no later bib."""
+    (tmp_path / "a.bib").write_text("@misc{ka, title={T}}\n", encoding="utf-8")
+    (tmp_path / "b.bib").write_text("@misc{kb, title={T}}\n", encoding="utf-8")
+    tex = "\\begin{document}\\cite{ka,kb}\\bibliography{a,b}\\end{document}\n"
+    path = _write(tmp_path, tex, None)
+    _BIB_WATCH.opens = [str(tmp_path)]
+    try:
+        report = write_paper_sea.check_paper(str(path), "a.bib")
+    finally:
+        opened = _BIB_WATCH.opens[1:]
+        _BIB_WATCH.opens = []
+    assert opened == ["a.bib", "b.bib"], opened
+    assert not (tmp_path / "a.bib").exists()
+    assert gate(report, "\\cite without bib entry").endswith(": 0 (limit 0) PASS"), report
+    assert gate(report, "bib entries never cited").endswith(": 0 (limit 0) PASS")
+    # a.bib, the same file as b.bib when looked at, is another one when opened: the file
+    # read is the one marked read, and b.bib is still read.
+    (tmp_path / "a.bib").hardlink_to(tmp_path / "b.bib")
+    (tmp_path / "c.bib").write_text("@misc{kc, title={T}}\n", encoding="utf-8")
+    path = _write(tmp_path, tex.replace("ka,kb", "kb,kc"), None)
+    _BIB_WATCH.opens = [str(tmp_path), "swap"]
+    try:
+        report = write_paper_sea.check_paper(str(path))
+    finally:
+        _BIB_WATCH.opens = []
+    assert (tmp_path / "a.bib").read_text(encoding="utf-8") == "@misc{kc, title={T}}\n"
+    assert gate(report, "\\cite without bib entry").endswith(": 0 (limit 0) PASS"), report
+    assert gate(report, "bib entries never cited").endswith(": 0 (limit 0) PASS")
+
+
+_BIB_WATCH = threading.local()
+"""``opens``, while the thread that reads the bibs has armed it: the folder of the bibs
+watched, then the names of the bibs opened there (``swap`` first: a.bib is swapped for
+c.bib as it opens, instead of b.bib removing it).  Other threads' opens are not looked at."""
+
+
+def _watch_bib_opens(event: str, args: tuple[Any, ...]) -> None:
+    """Audit hook: record each bib opened in the armed folder; remove ``a.bib`` as ``b.bib`` opens.
+
+    An audit hook cannot be removed, so it is installed once and does nothing unless
+    :data:`_BIB_WATCH` names a folder for the opening thread.
+    """
+    if event != "open" or not isinstance(args[0], (str, os.PathLike)):
+        return
+    opens = getattr(_BIB_WATCH, "opens", None)
+    if not opens:
+        return
+    name = Path(args[0])
+    if str(name.parent) == opens[0] and name.suffix == ".bib":
+        swap = opens[1:2] == ["swap"]
+        opens.append(name.name)
+        if swap and name.name == "a.bib" and (name.parent / "c.bib").exists():
+            os.replace(name.parent / "c.bib", name)
+        elif not swap and name.name == "b.bib":
+            (name.parent / "a.bib").unlink(missing_ok=True)
+
+
+sys.addaudithook(_watch_bib_opens)
 
 
 def test_summary_counts_failed_gates_and_concessions_are_found_in_linear_time(
@@ -807,13 +1059,27 @@ def test_summary_counts_failed_gates_and_concessions_are_found_in_linear_time(
     found = write_paper_sea._concessions("One run.\n" * 6000)
     assert time.process_time() - started < 1.0
     assert len(found) == 6000 and found[-1] == "L6000: One run."
+    # So are 40000 hits of a word and of a hedged heading (counting the lines from the
+    # start for each took seconds), and 6000 tables that never close (looking for the
+    # close from each did).
+    started = time.process_time()
+    hits = write_paper_sea._hits("delve\n" * 40000, "delve")
+    headings = write_paper_sea._hedged_headings("\\section{Why not?}\n" * 40000)
+    _, prose = write_paper_sea._live_and_prose("\\begin{tabular}\n" * 6000 + "We delve.")
+    assert time.process_time() - started < 1.0
+    assert hits[-1] == "L40000: ...delve..." and headings[-1] == "L40000: Why not?"
+    assert prose.endswith("\\begin{tabular}\nWe delve.")
 
 
-def _build_as_tool_call(outcome: list[str], tex_path: str, tex_bin: str) -> None:
+def _build_as_tool_call(
+    abort: threading.Event, outcome: list[str], tex_path: str, tex_bin: str
+) -> None:
     """Thread body: run ``build_paper`` as the agent runs a tool call, so a Stop reaches it."""
     token = tool_interrupt.new_tool_call("build_paper")
     tool_interrupt.register_tool_call(token)
     try:
+        if abort.is_set():  # teardown may have begun before the tool was registered
+            raise tool_interrupt.ToolCallInterrupted
         report = write_paper_sea.build_paper(tex_path, tex_bin)
         tool_interrupt.end_tool_call(token)
         outcome.append(report)
@@ -838,22 +1104,29 @@ def test_build_paper_stops_with_the_task_and_fails_a_program_it_cannot_use(
     # Stop reaches a build that waits for a program printing nothing, and kills the program.
     quiet = tex_program(
         tmp_path / "quiet",
-        "import os, time\nwith open('pid', 'w') as out:\n    out.write(str(os.getpid()))\n"
-        "time.sleep(30)\n",
+        "import os, time\nwith open('pid.tmp', 'w') as out:\n    out.write(str(os.getpid()))\n"
+        "os.replace('pid.tmp', 'pid')\ntime.sleep(30)\n",
     )
     outcome: list[str] = []
-    worker = threading.Thread(target=_build_as_tool_call, args=(outcome, str(path), quiet))
+    abort = threading.Event()
+    worker = threading.Thread(target=_build_as_tool_call, args=(abort, outcome, str(path), quiet))
     worker.start()
-    deadline = time.monotonic() + 60
-    while not ((docs / "pid").is_file() and (docs / "pid").read_text().strip()):
-        assert time.monotonic() < deadline, "the build never ran its pdflatex"
-        time.sleep(0.02)
-    assert worker.ident is not None and tool_interrupt.interrupt_tool_call(worker.ident)
-    worker.join(10)
+    try:
+        assert wait_for((docs / "pid").exists, timeout=60), "the build never ran its pdflatex"
+        pid = int((docs / "pid").read_text())
+        assert worker.ident is not None and tool_interrupt.interrupt_tool_call(worker.ident)
+        worker.join(10)
+    finally:
+        abort.set()
+        try:
+            if worker.is_alive() and worker.ident is not None:
+                tool_interrupt.interrupt_tool_call(worker.ident)
+        finally:
+            worker.join(60)
+            assert not worker.is_alive(), "the build worker did not drain"
     assert outcome == ["stopped"]
     # ``pid_alive``: ``os.kill(pid, 0)`` ends a process on Windows, where the program is
     # the last of the build's job to go, a moment after the kill.
-    pid = int((docs / "pid").read_text())
     deadline = time.monotonic() + 10
     while pid_alive(pid):
         assert time.monotonic() < deadline, "the Stop left the pdflatex running"
@@ -899,6 +1172,256 @@ def test_build_paper_stops_with_the_task_and_fails_a_program_it_cannot_use(
     )
     monkeypatch.setenv("PATH", poppler + os.pathsep + os.environ.get("PATH", ""))
     assert write_paper_sea.last_page_fill(path) == "?"
+    # A last page without text is 0% full, not the fill of the page before it; a
+    # pdftotext that fails, or finds no text on any page, gives no figure.
+    for script, fill in (
+        ("sys.stdout.write('a\\nb\\n\\fa\\n\\f\\f')", "0%"),
+        ("sys.stdout.write('a\\nb\\n\\fa\\n\\f')", "50%"),
+        ("sys.stdout.write('a\\n\\f'); sys.exit(1)", "?"),
+        ("sys.stdout.write('\\f\\f')", "?"),
+    ):
+        tex_program(tmp_path / "poppler", f"import sys\n{script}\n", "pdftotext")
+        assert write_paper_sea.last_page_fill(path) == fill, script
+
+
+def _build_into(reports: list[str], tex_path: str, tex_bin: str) -> None:
+    """Thread body: append the report of ``build_paper(tex_path, tex_bin)`` to *reports*."""
+    reports.append(write_paper_sea.build_paper(tex_path, tex_bin))
+
+
+def test_build_paper_reads_the_source_once_it_holds_the_build_lock(tmp_path: Path) -> None:
+    """A source removed while the build waited for another one is reported, not raised."""
+    path = _write(tmp_path, "\\begin{document}Hi.\\end{document}\n", None)
+    tex_bin = tex_program(tmp_path / "bin", "open('ran', 'w').close()\n")
+    reports: list[str] = []
+    queued = threading.Thread(target=_build_into, args=(reports, str(path), tex_bin))
+    try:
+        with write_paper_sea._build_lock(tmp_path):
+            queued.start()
+            _wait_until_queued(queued)
+            path.unlink()
+    finally:
+        if queued.ident is not None:
+            queued.join(60)
+            assert not queued.is_alive(), "the queued build did not drain"
+    assert reports == [f"no such file: {path}"]
+    assert not (tmp_path / "ran").exists()
+    if IS_WINDOWS:  # making a link takes a privilege there
+        return
+    # A name that comes to lead to the old bibliography control file meanwhile is not
+    # built: the cleanup would remove the source.
+    path = _write(tmp_path, "\\begin{document}Hi.\\end{document}\n", None)
+    (tmp_path / "paper.bcf").write_text("kept", encoding="utf-8")
+    queued = threading.Thread(target=_build_into, args=(reports, str(path), tex_bin))
+    try:
+        with write_paper_sea._build_lock(tmp_path):
+            queued.start()
+            _wait_until_queued(queued)
+            path.unlink()
+            path.symlink_to("paper.bcf")
+    finally:
+        if queued.ident is not None:
+            queued.join(60)
+            assert not queued.is_alive(), "the queued build did not drain"
+    assert reports[1] == f"not built: {path} no longer leads to {path}; build again"
+    assert (tmp_path / "paper.bcf").read_text(encoding="utf-8") == "kept"
+    assert not (tmp_path / "ran").exists()
+
+
+_HOLD_BUILD_LOCK = """\
+import os, sys, time
+from pathlib import Path
+from kiss.agents.seas.write_paper import write_paper_sea
+with write_paper_sea._build_lock(Path(sys.argv[1])):
+    open(sys.argv[2], "w").close()
+    deadline = time.monotonic() + 120
+    while not os.path.exists(sys.argv[3]):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the test never released the build lock")
+        time.sleep(0.05)
+"""
+
+
+def test_a_build_waits_for_one_of_another_kiss_home(tmp_path: Path) -> None:
+    """The build lock is the folder's own: a process with another KISS home holds it too.
+
+    The other process holds the lock until the test releases it; the build started meanwhile
+    is watched until it polls the lock and has run nothing by then.  The folder gets no file
+    but where folders cannot be locked (Windows), the lock file every build takes there.
+    """
+    docs, other = tmp_path / "docs", tmp_path / "other"
+    docs.mkdir()
+    other.mkdir()
+    path = _write(docs, "\\begin{document}Hi.\\end{document}\n", None)
+    tex_bin = tex_program(tmp_path / "bin", "open('ran', 'w').close()\n")
+    held, release = tmp_path / "held", tmp_path / "release"
+    # Looked at before the holder locks the folder: the lock file the builds take where
+    # the file system locks no folder.
+    lock = [] if _folder_lockable(docs) else [write_paper_sea._FOLDER_LOCK_FILE]
+    env = source_pinned_env(KISS_HOME=str(other), TMPDIR=str(other))
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLD_BUILD_LOCK, str(docs), str(held), str(release)], env=env
+    )
+    reports: list[str] = []
+    queued = threading.Thread(target=_build_into, args=(reports, str(path), tex_bin))
+    try:
+        deadline = time.monotonic() + 60
+        while not held.exists():
+            assert holder.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        queued.start()
+        _wait_until_queued(queued)
+        assert sorted(p.name for p in docs.iterdir()) == [*lock, "paper.tex"]
+    finally:
+        try:
+            try:
+                release.touch()
+                holder.wait(60)
+            finally:
+                holder.kill()  # nothing once it has exited
+                holder.wait(timeout=60)
+        finally:
+            if queued.ident is not None:
+                queued.join(60)
+                assert not queued.is_alive(), "the queued build did not drain"
+    assert holder.returncode == 0
+    assert len(reports) == 1 and reports[0].startswith("pdflatex 1: exit 0\n")
+    assert (docs / "ran").exists()
+
+
+class _StopAtLine:
+    """A trace function that raises ``KeyboardInterrupt`` at the *n*-th line the build lock runs.
+
+    Only the lines of :func:`write_paper_sea._build_lock` and those of the descriptor's
+    ``close`` while it has a descriptor left to close count (not the call of the object's
+    collection that finds it closed), and it raises once at most: the way a Stop lands at
+    any step of the release.
+    """
+
+    def __init__(self, n: int) -> None:
+        self.left = n
+        self.raised = False
+        self.codes = {
+            inspect.unwrap(write_paper_sea._build_lock).__code__,
+            write_paper_sea._Descriptor.close.__code__,
+        }
+
+    def trace(self, frame: Any, event: str, arg: Any) -> Any:
+        """``sys.settrace`` hook: trace only the watched code, and stop at its *n*-th line."""
+        if frame.f_code not in self.codes:
+            return None
+        closed = "self" in frame.f_locals and not frame.f_locals["self"].fds
+        if event == "line" and not self.raised and not closed:
+            if self.left == 0:
+                self.raised = True
+                raise KeyboardInterrupt
+            self.left -= 1
+        return self.trace
+
+
+def _folder_lockable(folder: Path) -> bool:
+    """Whether *folder*'s file system locks a folder's descriptor (Windows and NFS do not)."""
+    if IS_WINDOWS:
+        return False
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        return lock_exclusive(fd, blocking=False)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="Windows opens no folder to lock")
+def test_a_stop_while_the_build_lock_is_released_frees_the_folder(tmp_path: Path) -> None:
+    """A Stop at any line of leaving the build lock leaks no lock on the folder.
+
+    For every *n* until a release runs to its end, a Stop lands at the *n*-th line of the
+    release; another descriptor of the folder then takes the lock at once.
+    """
+    if not _folder_lockable(tmp_path):
+        pytest.skip("the file system locks no folder")
+    saved = sys.gettrace()
+    n = 0
+    while True:
+        stop = _StopAtLine(n)
+        try:
+            with write_paper_sea._build_lock(tmp_path):
+                sys.settrace(stop.trace)
+        except KeyboardInterrupt:
+            if not stop.raised:  # a real one, not the Stop the trace injected
+                raise
+        finally:
+            sys.settrace(saved)
+        gc.collect()
+        fd = os.open(tmp_path, os.O_RDONLY)
+        try:
+            assert lock_exclusive(fd, blocking=False), f"the folder stayed locked after line {n}"
+        finally:
+            os.close(fd)
+        if not stop.raised:
+            break
+        n += 1
+    assert n >= 2
+
+
+def test_build_paper_keeps_its_source_and_never_reports_files_it_did_not_write(
+    tmp_path: Path,
+) -> None:
+    """A source named as a build file, an old .aux that cannot go, a stale PDF: no false build.
+
+    A ``.tex`` that is a link to ``paper.bcf`` would be removed as the old bibliography
+    control file; an ``.aux`` left in a folder that refuses its removal would feed this build
+    an earlier build's labels and bibliography; a ``pdflatex`` that prints the record of the
+    PDF already there, size and all, without writing it, did not write it.
+    """
+    tex_bin = tex_program(tmp_path / "bin", "open('ran', 'w').close()\n")
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    source = "\\documentclass{article}\\begin{document}Hi.\\end{document}\n"
+    (docs / "paper.bcf").write_text(source, encoding="utf-8")
+    names = ["paper.bcf"]
+    if not IS_WINDOWS:  # making a link takes a privilege there
+        (docs / "paper.tex").symlink_to("paper.bcf")
+        names.append("paper.tex")
+    for name in names:
+        assert write_paper_sea.build_paper(str(docs / name), tex_bin) == (
+            f"not built: {docs / 'paper.bcf'} has the name of a file the build removes or "
+            "writes (paper.bcf); rename the source to paper.tex"
+        )
+    assert (docs / "paper.bcf").read_text(encoding="utf-8") == source
+    assert not (docs / "ran").exists()
+
+    if not IS_WINDOWS and os.geteuid() != 0:  # root removes files from any folder
+        (docs / "paper.tex").unlink()
+        path = _write(docs, source, None)
+        # A folder this process cannot open may be locked by another: no build.
+        docs.chmod(0o333)
+        try:
+            report = write_paper_sea.build_paper(str(path), tex_bin)
+        finally:
+            docs.chmod(0o755)
+        assert report.startswith("not built: [Errno 13] "), report
+        (docs / "paper.aux").write_text("\\bibdata{old}\n", encoding="utf-8")
+        docs.chmod(0o555)
+        try:
+            report = write_paper_sea.build_paper(str(path), tex_bin)
+        finally:
+            docs.chmod(0o755)
+        assert report.startswith("not built: the paper.aux of an earlier build stays: "), report
+        assert not (docs / "ran").exists()
+
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_bytes(b"%PDF-1.5 old")
+    size = "{os.path.getsize('paper.pdf')}"
+    record = f'import os\nprint(f"Output written on paper.pdf (17 pages, {size} bytes).")\n'
+    stale = tex_program(tmp_path / "stale", record)
+    path = _write(tmp_path, source, None)
+    lines = write_paper_sea.build_paper(str(path), stale).splitlines()
+    assert "pages: ?" in lines and "pdf: not written FAIL" in lines
+    fresh = tex_program(tmp_path / "fresh", f"open('paper.pdf', 'wb').write(b'x')\n{record}")
+    lines = write_paper_sea.build_paper(str(path), fresh).splitlines()
+    assert "pages: 17" in lines and f"pdf: {pdf}" in lines
 
 
 def test_agent_gets_the_rules_and_the_tools_and_the_real_gate_report(tmp_path: Path) -> None:

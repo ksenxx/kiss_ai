@@ -38,10 +38,10 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-import textwrap
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -63,6 +63,7 @@ from kiss.server.server import (
 )
 from kiss.server.task_runner import _rows_of_run, _run_row_id
 from kiss.server.task_update import charge_side_channel_usage
+from kiss.tests.server.parallel_agent_harness import blocking_sea_script
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.test_web_server_tab_mirroring import (
     TabMirroringBase,
@@ -70,27 +71,8 @@ from kiss.tests.server.test_web_server_tab_mirroring import (
 
 _SENTINEL = "audit0926_replay_boundary_sentinel"
 
-_FAILING_SCRIPT = textwrap.dedent(
-    """
-    import pathlib
-    import time
-
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def settings(self, settings):
-            \"\"\"Block until released, then raise (the task ends in setup).\"\"\"
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release").exists():
-                    raise RuntimeError("setup exploded")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the release")
-    """
-)
+# Blocks until released, then raises: the task ends in setup.
+_FAILING_SCRIPT = blocking_sea_script(on_release='raise RuntimeError("setup exploded")')
 
 
 def _rendered(messages: list[dict[str, Any]], tab_id: str) -> list[dict[str, Any]]:
@@ -176,6 +158,46 @@ def _is_launcher_result(frame: FrameType) -> bool:
     )
 
 
+@contextmanager
+def traced_by(hook: Callable[[FrameType, str, Any], Any]) -> Iterator[None]:
+    """Trace the calling thread with *hook*, then restore its previous trace function.
+
+    Args:
+        hook: The ``sys.settrace`` function installed for the block.
+    """
+    previous = sys.gettrace()
+    sys.settrace(hook)
+    try:
+        yield
+    finally:
+        sys.settrace(previous)
+
+
+class _Worker(threading.Thread):
+    """A daemon thread that keeps what its target raised for :meth:`finish`."""
+
+    def __init__(self, target: Callable[..., object], *args: Any, **kwargs: Any) -> None:
+        super().__init__(target=target, args=args, kwargs=kwargs, daemon=True)
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            super().run()
+        except BaseException as exc:  # re-raised by finish() in the test's thread
+            self.error = exc
+
+    def finish(self, timeout: float = 10.0) -> None:
+        """Join the thread and re-raise the exception its target raised.
+
+        Args:
+            timeout: Seconds the thread may still take to end.
+        """
+        self.join(timeout)
+        assert not self.is_alive(), f"{self.name} did not end in {timeout}s"
+        if self.error is not None:
+            raise self.error
+
+
 class TestReplayBoundary(TabMirroringBase):
     """Replay snapshots are atomic with respect to live task events."""
 
@@ -257,29 +279,22 @@ class TestReplayBoundary(TabMirroringBase):
         def emit() -> None:
             # Parks the producer after its event is recorded (and the
             # recording lock released), at the start of the fan-out.
-            sys.settrace(_hook("_fanout_stamped", "call", park))
-            try:
+            with traced_by(_hook("_fanout_stamped", "call", park)):
                 self._emit_delta(task_id, "[X]")
-            finally:
-                sys.settrace(None)
 
         def run() -> None:
-            emitter = threading.Thread(target=emit, daemon=True)
+            emitter = _Worker(emit)
             emitter.start()
-            assert paused.wait(5), "producer never recorded its event"
-            replayer = threading.Thread(
-                target=vs._replay_session,
-                args=(chat_id, "tab-t"),
-                kwargs={"conn_id": conn_b},
-                daemon=True,
-            )
-            replayer.start()
-            # Runs to completion unless it must wait for the producer.
-            replayer.join(1.5)
-            release.set()
-            emitter.join(10)
-            replayer.join(10)
-            assert not emitter.is_alive() and not replayer.is_alive()
+            try:
+                assert paused.wait(5), "producer never recorded its event"
+                replayer = _Worker(vs._replay_session, chat_id, "tab-t", conn_id=conn_b)
+                replayer.start()
+                # Runs to completion unless it must wait for the producer.
+                replayer.join(1.5)
+            finally:
+                release.set()
+            emitter.finish()
+            replayer.finish()
 
         await asyncio.to_thread(run)
         view = _rendered(await self._drain(ws_b), "tab-t")
@@ -297,9 +312,7 @@ class TestReplayBoundary(TabMirroringBase):
         task_id, chat_id = await self._running_task_viewed_by_a()
         await asyncio.to_thread(self._emit_delta, task_id, "HEAD ")
         ws_b, conn_b = await self._connect_b()
-        emitter = threading.Thread(
-            target=self._emit_delta, args=(task_id, "[Y]"), daemon=True,
-        )
+        emitter = _Worker(self._emit_delta, task_id, "[Y]")
 
         def emit_after_snapshot() -> None:
             emitter.start()
@@ -310,20 +323,15 @@ class TestReplayBoundary(TabMirroringBase):
             # The snapshot is coalesced for the payload after it is
             # taken (and, since the fix, after ``delivery_lock`` is
             # released).
-            sys.settrace(
-                _hook("_coalesced_replay_events", "call", emit_after_snapshot),
-            )
-            try:
+            with traced_by(_hook("_coalesced_replay_events", "call", emit_after_snapshot)):
                 vs._replay_session(chat_id, "tab-t", conn_id=conn_b)
-            finally:
-                sys.settrace(None)
 
         def run() -> None:
-            replayer = threading.Thread(target=replay, daemon=True)
+            replayer = _Worker(replay)
             replayer.start()
-            replayer.join(15)
-            emitter.join(10)
-            assert not replayer.is_alive() and not emitter.is_alive()
+            replayer.finish(15)
+            assert emitter.ident is not None, "the snapshot was never coalesced"
+            emitter.finish()
 
         await asyncio.to_thread(run)
         view = _rendered(await self._drain(ws_b), "tab-t")
@@ -359,6 +367,7 @@ class TestReplayBoundary(TabMirroringBase):
         # Parks the task thread once the launcher's recorded result
         # broadcast returns, before the viewer copies are chosen.
         hook = _hook("broadcast", "return", park, _is_launcher_result)
+        previous = threading.gettrace()
         threading.settrace(hook)
         try:
             vs._cmd_run({
@@ -374,7 +383,7 @@ class TestReplayBoundary(TabMirroringBase):
                 "seaPath": str(script),
             })
         finally:
-            threading.settrace(None)  # type: ignore[arg-type]
+            threading.settrace(previous)  # type: ignore[arg-type]
         state = agent_state.find_by_tab(launcher)
         assert state is not None and state.task_thread is not None
         task_thread = state.task_thread
@@ -385,19 +394,13 @@ class TestReplayBoundary(TabMirroringBase):
         def run() -> None:
             (tmp / "release").write_text("1", encoding="utf-8")
             assert paused.wait(30), "the setup failure was never broadcast"
-            replayer = threading.Thread(
-                target=vs._replay_session,
-                args=(chat_id, viewer),
-                kwargs={"conn_id": conn_b},
-                daemon=True,
-            )
+            replayer = _Worker(vs._replay_session, chat_id, viewer, conn_id=conn_b)
             replayer.start()
             # Runs to completion unless it must wait for the task thread.
             replayer.join(1.5)
             release.set()
-            replayer.join(10)
+            replayer.finish()
             task_thread.join(30)
-            assert not replayer.is_alive()
             assert not task_thread.is_alive()
 
         await asyncio.to_thread(run)
@@ -412,9 +415,9 @@ class TestReplayBoundary(TabMirroringBase):
         """A task event and a tab-stamped prompt persist in live order.
 
         The producer of a ``text_delta`` is parked after its event was
-        recorded and sent but before it was queued for persistence; a
-        tab-stamped injected ``prompt`` is then recorded, sent and
-        persisted.  The events table (read back ``ORDER BY seq``) must
+        recorded but before it was queued for persistence and sent; a
+        tab-stamped injected ``prompt`` is then broadcast by another
+        thread.  The events table (read back ``ORDER BY seq``) must
         keep the order the clients saw: delta first, prompt second.
         """
         assert self.server is not None
@@ -428,30 +431,44 @@ class TestReplayBoundary(TabMirroringBase):
         ))
         paused = threading.Event()
         release = threading.Event()
+        expired = threading.Event()
 
         def park() -> None:
             paused.set()
-            release.wait(10)
+            if not release.wait(10):
+                expired.set()  # [A] went on alone: an [A, B] order proves nothing
 
         def emit() -> None:
-            sys.settrace(_hook("_persist_event", "call", park))
-            try:
+            with traced_by(_hook("_queue_chat_event", "call", park)):
                 self._emit_delta(str(task_id), "[A]")
-            finally:
-                sys.settrace(None)
+
+        def inject() -> None:
+            with traced_by(_hook("broadcast", "call", injecting.set)):
+                printer.broadcast({
+                    "type": "prompt", "text": "[B]", "tabId": "tab-p",
+                    "taskId": str(task_id),
+                })
+
+        injecting = threading.Event()
+        emitter = _Worker(emit)
+        injector = _Worker(inject)
 
         def run() -> None:
-            emitter = threading.Thread(target=emit, daemon=True)
             emitter.start()
-            # Parks only where persistence runs after the fan-out.
-            paused.wait(1.5)
-            printer.broadcast({
-                "type": "prompt", "text": "[B]", "tabId": "tab-p",
-                "taskId": str(task_id),
-            })
-            release.set()
-            emitter.join(10)
-            assert not emitter.is_alive()
+            try:
+                assert paused.wait(5), "[A] was never queued for persistence"
+                injector.start()
+                assert injecting.wait(5), "[B] was never broadcast"
+                # Completes unless it must wait for [A]'s delivery.
+                injector.join(1.0)
+            finally:
+                release.set()
+                try:
+                    emitter.finish()
+                finally:
+                    if injector.ident is not None:
+                        injector.finish()
+            assert not expired.is_set(), "[A]'s hold expired before [B] was broadcast"
 
         await asyncio.to_thread(run)
         th._flush_chat_events(str(task_id))
@@ -475,42 +492,12 @@ class TestReplayBoundary(TabMirroringBase):
         replay must still carry them instead of falling back to the
         events loaded from the database before the attach.
         """
-        assert self.server is not None
-        printer = self.server._printer
-        vs = self.server._agent_server
-        task_id, chat_id = await self._running_task_viewed_by_a()
-        await asyncio.to_thread(self._emit_delta, task_id, "HEAD ")
-        ws_b, conn_b = await self._connect_b()
-
-        def finish_task() -> None:
-            printer._thread_local.task_id = task_id
-            printer.broadcast({"type": "text_delta", "text": "FINAL"})
-            printer.broadcast({"type": "result", "text": "all done"})
-            printer.stop_recording()
-
-        def end_task_after_attach() -> None:
-            ender = threading.Thread(target=finish_task, daemon=True)
-            ender.start()
-            ender.join(10)
-            assert not ender.is_alive()
-
-        def replay() -> None:
-            # ``_broadcast_viewer_running`` runs after the attach and
-            # before the replay is built.
-            sys.settrace(_hook(
-                "_broadcast_viewer_running", "call", end_task_after_attach,
-            ))
-            try:
-                vs._replay_session(chat_id, "tab-t", conn_id=conn_b)
-            finally:
-                sys.settrace(None)
-
-        await asyncio.to_thread(replay)
-        view = _rendered(await self._drain(ws_b), "tab-t")
+        # ``_broadcast_viewer_running`` runs after the attach and before
+        # the replay is built.
+        view = await self._finish_after(("_broadcast_viewer_running", "call"))
         self.assertEqual(_text(view), "HEAD FINAL", view)
         results = [ev for ev in view if ev.get("type") == "result"]
         self.assertEqual([ev.get("text") for ev in results], ["all done"])
-        agent_state.agent_states.clear()
 
     async def test_r3_payload_build_does_not_stall_other_deliveries(
         self,
@@ -536,24 +523,20 @@ class TestReplayBoundary(TabMirroringBase):
             release.wait(15)
 
         def replay() -> None:
-            sys.settrace(_hook("with_synthesized_events", "call", park))
-            try:
+            with traced_by(_hook("with_synthesized_events", "call", park)):
                 vs._replay_session(chat_id, "tab-t", conn_id=conn_b)
-            finally:
-                sys.settrace(None)
 
-        replayer = threading.Thread(target=replay, daemon=True)
+        replayer = _Worker(replay)
         replayer.start()
         try:
             self.assertTrue(await asyncio.to_thread(paused.wait, 10))
-            emitter = threading.Thread(
-                target=self._emit_delta, args=(task_id, "[Z]"), daemon=True,
-            )
+            emitter = _Worker(self._emit_delta, task_id, "[Z]")
             emitter.start()
             await asyncio.to_thread(emitter.join, 5)
             self.assertFalse(
                 emitter.is_alive(), "the live event waited for the replay build",
             )
+            emitter.finish(0)
             got = await self._wait_for_event(
                 self.ws_a, "text_delta", timeout=5,
                 pred=lambda ev: ev.get("text") == "[Z]",
@@ -562,7 +545,7 @@ class TestReplayBoundary(TabMirroringBase):
         finally:
             release.set()
             await asyncio.to_thread(replayer.join, 15)
-        self.assertFalse(replayer.is_alive())
+        replayer.finish(0)
         view = _rendered(await self._drain(ws_b), "tab-t")
         self.assertEqual(_text(view), "h" * 2000 + "[Z]")
         agent_state.agent_states.clear()
@@ -596,18 +579,19 @@ class TestReplayBoundary(TabMirroringBase):
             if after_stop is not None:
                 after_stop(task_id)
 
+        enders: list[_Worker] = []
+
         def end_task() -> None:
-            ender = threading.Thread(target=finish_task, daemon=True)
+            # Joined, not finished: an exception raised in a trace hook
+            # would surface inside the replay instead of the test.
+            ender = _Worker(finish_task)
+            enders.append(ender)
             ender.start()
             ender.join(10)
-            assert not ender.is_alive()
 
         def replay() -> None:
-            sys.settrace(_hook(*when, end_task))
-            try:
+            with traced_by(_hook(*when, end_task)):
                 vs._replay_session(chat_id, "tab-t", conn_id=conn_b)
-            finally:
-                sys.settrace(None)
 
         if when[0]:
             await asyncio.to_thread(replay)
@@ -616,6 +600,8 @@ class TestReplayBoundary(TabMirroringBase):
             await asyncio.to_thread(
                 vs._replay_session, chat_id, "tab-t", conn_id=conn_b,
             )
+        self.assertEqual(len(enders), 1, f"the trace point {when} was never hit")
+        enders[0].finish(0)
         view = _rendered(await self._drain(ws_b), "tab-t")
         agent_state.agent_states.clear()
         return view
@@ -738,10 +724,12 @@ class TestReplayBoundary(TabMirroringBase):
         attach and its snapshot.
 
         The runner cleans up subtask A and the printer bridge re-keys
-        the SAME agent state to the freshly allocated subtask B.  B's
-        replay of A must still use the recording it captured at attach
-        (whose final events it was already sent live), not discard it
-        because the state now carries B's id.
+        the SAME agent state to the freshly allocated subtask B, which
+        records under its own row.  B's replay shows the subtask the
+        run is on, from its start, as a replay asked for now does.  The
+        recording captured at the attach is A's: replayed, the tab
+        showed the finished subtask, and of the next one only what it
+        said behind the snapshot.
         """
         assert self.server is not None
         printer = self.server._printer
@@ -757,13 +745,15 @@ class TestReplayBoundary(TabMirroringBase):
             next_id, _ = th._add_task("second subtask", chat_id=state.chat_id)
             printer.agent_task_allocated(agent, next_id, state.chat_id)
             assert state.task_id == str(next_id)
+            printer._thread_local.task_id = str(next_id)
+            printer.start_recording()
+            printer.broadcast({"type": "text_delta", "text": "NEXT"})
 
         view = await self._finish_after(
             ("_race_delay", "call"), next_subtask,
         )
-        self.assertEqual(_text(view), "HEAD FINAL", view)
-        results = [ev for ev in view if ev.get("type") == "result"]
-        self.assertEqual([ev.get("text") for ev in results], ["all done"])
+        self.assertEqual(_text(view), "NEXT", view)
+        self.assertEqual([ev for ev in view if ev.get("type") == "result"], [])
 
     async def test_run_given_its_row_before_the_attach_is_replayed_under_it(self) -> None:
         """A run gets its history row between B's row read and its attach.
@@ -795,11 +785,8 @@ class TestReplayBoundary(TabMirroringBase):
             row.append(str(task_id))
 
         def replay() -> None:
-            sys.settrace(_hook("_attach_viewer_to_running_chat", "call", allocate_row))
-            try:
+            with traced_by(_hook("_attach_viewer_to_running_chat", "call", allocate_row)):
                 vs._replay_session(chat_id, "tab-t", conn_id=conn_b)
-            finally:
-                sys.settrace(None)
 
         await asyncio.to_thread(replay)
         replays = [ev for ev in await self._drain(ws_b) if ev.get("type") == "task_events"]
@@ -864,13 +851,11 @@ class TestReplayBoundary(TabMirroringBase):
             return None
 
         def replay() -> None:
-            sys.settrace(hook)
-            try:
-                vs._replay_session(chat_id, "tab-t", conn_id=conn_b)
-            except KeyboardInterrupt:
-                pass
-            finally:
-                sys.settrace(None)
+            with traced_by(hook):
+                try:
+                    vs._replay_session(chat_id, "tab-t", conn_id=conn_b)
+                except KeyboardInterrupt:
+                    pass
 
         await asyncio.to_thread(replay)
         self.assertEqual(interrupted, [True], "the trace point was never hit")
@@ -923,8 +908,7 @@ class TestReplayBoundary(TabMirroringBase):
             return None
 
         def emit() -> None:
-            sys.settrace(hook)
-            try:
+            with traced_by(hook):
                 printer.broadcast({
                     "type": "task_events", "tabId": "tab-t",
                     "taskId": task_id,
@@ -935,8 +919,6 @@ class TestReplayBoundary(TabMirroringBase):
                     "taskId": task_id,
                 })
                 self._emit_delta(task_id, "[D]")
-            finally:
-                sys.settrace(None)
 
         await asyncio.to_thread(emit)
         self.assertEqual(under_lock, [], "json.dumps ran under delivery_lock")

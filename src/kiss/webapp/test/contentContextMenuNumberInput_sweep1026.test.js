@@ -204,7 +204,7 @@ const run = (async () => {
       win.getSelection().selectAllChildren(other);
       assert.ok(
         menuRow(win, num, 'copy').classList.contains('disabled'),
-        'text selected elsewhere is not the unfocused field\'s to copy',
+        "text selected elsewhere is not the unfocused field's to copy",
       );
       num.focus();
       win.getSelection().selectAllChildren(other);
@@ -283,8 +283,9 @@ const run = (async () => {
   // selection the user made while the read was pending (the caret
   // moved, other text selected) is not where it was asked for, and the
   // old offsets are nowhere over text the field has changed meanwhile:
-  // the clipboard text is dropped then, in a text field and in a
-  // contenteditable alike, and lands when nothing moved.
+  // the clipboard text is dropped then, and lands when nothing moved.
+  // The contenteditable case runs in Chromium, on a native selection
+  // (test_content_context_menu_paste_sweep1026.py).
   await runner.test(
     'a Paste whose clipboard read lands after the selection moved pastes nowhere',
     async () => {
@@ -315,47 +316,6 @@ const run = (async () => {
       assert.strictEqual(txt.value, 'aXcdefgh', 'an untouched one is pasted');
       assert.strictEqual(txt.selectionStart, 2);
       assert.deepStrictEqual(inputs, ['aXcdefgh']);
-
-      doc.body.insertAdjacentHTML(
-        'beforeend',
-        '<div id="ce" contenteditable="true">abcdef</div>',
-      );
-      Object.defineProperty(win.HTMLElement.prototype, 'isContentEditable', {
-        configurable: true,
-        get() {
-          return this.getAttribute('contenteditable') === 'true';
-        },
-      });
-      const ce = doc.getElementById('ce');
-      const sel = win.getSelection();
-      function select(start, end) {
-        const range = doc.createRange();
-        range.setStart(ce.firstChild, start);
-        range.setEnd(ce.firstChild, end);
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
-      // (jsdom drops the selection when the menu focuses its first
-      // item, which Chromium does not: it is installed once the menu
-      // is up, before the item is clicked.)
-      function pasteAt(start, end) {
-        ce.dispatchEvent(
-          new win.MouseEvent('contextmenu', {bubbles: true, cancelable: true}),
-        );
-        select(start, end);
-        doc
-          .querySelector('#sorcar-content-context-menu [data-action="paste"]')
-          .dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
-      }
-      pasteAt(1, 2);
-      select(4, 5);
-      deliver('X');
-      await settle();
-      assert.strictEqual(ce.textContent, 'abcdef', 'contenteditable: kept');
-      pasteAt(1, 2);
-      deliver('X');
-      await settle();
-      assert.strictEqual(ce.textContent, 'aXcdef', 'contenteditable: pasted');
       assert.deepStrictEqual(unhandled, []);
       assert.deepStrictEqual(listenerErrors, []);
     },
@@ -447,7 +407,11 @@ const run = (async () => {
         '<!DOCTYPE html><body><textarea id="ta">ab</textarea>' +
           win.ContentContextMenu.contentContextMenuBootstrapHtml() +
           '</body>',
-        {runScripts: 'dangerously', pretendToBeVisual: true, url: 'about:srcdoc'},
+        {
+          runScripts: 'dangerously',
+          pretendToBeVisual: true,
+          url: 'about:srcdoc',
+        },
       );
       const fwin = preview.window;
       windows.push(fwin);
@@ -471,7 +435,11 @@ const run = (async () => {
         'true',
         'Paste is disabled where the clipboard cannot be read',
       );
-      assert.strictEqual(paste.textContent.includes('V'), true, 'shortcut shown');
+      assert.strictEqual(
+        paste.textContent.includes('V'),
+        true,
+        'shortcut shown',
+      );
     },
   );
 })();

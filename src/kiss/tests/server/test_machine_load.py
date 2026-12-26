@@ -26,12 +26,16 @@ counts the busy time itself).
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
+import sys
 import threading
-import time
 from typing import Any
 
 import psutil
+import pytest
 
+from kiss.agents.sorcar import machines
 from kiss.server import machine_load
 from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
 
@@ -39,74 +43,122 @@ from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
 class TestMachineLoad(RemoteTabsHarness):
     """``getMachineLoad`` is answered by the machine it names, with what that machine sampled."""
 
-    async def _load(self, machine: str = "", newer_than: float = 0.0) -> dict[str, Any]:
+    async def _load(
+        self, machine: str = "", before: list[list[Any]] | None = None,
+    ) -> dict[str, Any]:
         """Ask *machine* ("": this daemon's) for its load until it has two samples.
 
         Args:
             machine: The registered machine to ask.
-            newer_than: The time the newest sample must be later than.
+            before: Samples of an earlier reply: the samples must have
+                changed since (a sample was taken after it).  The times
+                are not compared: the wall clock may be set back.
         """
         cmd = {"type": "getMachineLoad", **({"machine": machine} if machine else {})}
-        reply: dict[str, Any] = {}
-        for _ in range(120):
-            reply = await self._ask(cmd, "machineLoad")
-            samples = reply["samples"]
-            if len(samples) >= 2 and samples[-1][0] > newer_than:
-                return reply
-            await asyncio.sleep(0.5)
-        raise AssertionError(f"no new sample: {reply}")
+        async with asyncio.timeout(60):  # one deadline for every ask
+            while True:
+                reply = await self._ask(cmd, "machineLoad")
+                samples = reply["samples"]
+                if len(samples) >= 2 and samples != before:
+                    return reply
+                await asyncio.sleep(0.5)
 
     def _check_samples(self, samples: list[list[Any]]) -> None:
-        """Every sample is a time and three percentages, a period after the one before it.
+        """Every sample is a time and three percentages; there are no more than a window holds.
 
-        The I/O figure is ``None`` on a machine that lists no disk (both daemons
-        run on this one).
+        The I/O figure is ``None`` when no disk was listed at the sample
+        (a machine without one, or a read that failed then).  How far
+        apart the samples are is not checked: a host that was busy or
+        asleep, or whose clock was set, spaces them as it does.
         """
         self.assertLessEqual(len(samples), round(machine_load.WINDOW / machine_load.PERIOD))
-        disks = machine_load.disk_busy_ms()
         for at, cpu, memory, io in samples:
-            self.assertLess(abs(at - time.time()), 2 * machine_load.WINDOW)
-            self.assertEqual(io is None, not disks, samples)
+            self.assertIsInstance(at, float)
             for percent in (cpu, memory, io or 0):
                 self.assertTrue(0 <= percent <= 100, samples)
-        times = [sample[0] for sample in samples]
-        for earlier, later in zip(times, times[1:]):
-            # A sleep never ends early; the times are rounded to a tenth.
-            self.assertGreaterEqual(later - earlier, machine_load.PERIOD - 0.2)
-        self.assertLess(times[-1] - times[-2], 4 * machine_load.PERIOD)
 
     async def test_a_daemon_samples_its_machine_from_its_start_on(self) -> None:
-        reply = await self._load()
+        before = psutil.virtual_memory().percent
+        earlier = await self._ask({"type": "getMachineLoad"}, "machineLoad")
+        reply = await self._load(before=earlier["samples"])
+        after = psutil.virtual_memory().percent
         self.assertEqual(
             {key: value for key, value in reply.items() if key != "samples"},
             {"type": "machineLoad", "window": machine_load.WINDOW, "error": ""},
         )
         self._check_samples(reply["samples"])
-        # The memory in use is what psutil tells this test, give or take
-        # what the tests running beside this one take meanwhile.
-        self.assertAlmostEqual(reply["samples"][-1][2], psutil.virtual_memory().percent, delta=10)
+        # The memory in use is what psutil told this test before and after
+        # the sample was taken, give or take what the tests running beside
+        # this one took or freed in between.
+        memory = reply["samples"][-1][2]
+        self.assertTrue(min(before, after) - 5 <= memory <= max(before, after) + 5, memory)
         # One sampler, whoever asks and however often it is started: a
         # later reply goes on from this one's samples.
         machine_load.start()
-        later = await self._load(newer_than=reply["samples"][-1][0])
+        later = await self._load(before=reply["samples"])
         self.assertIn(reply["samples"][-1], later["samples"])
         self._check_samples(later["samples"])
         self.assertEqual([t.name for t in threading.enumerate()].count("machine-load"), 1)
 
     async def test_a_registered_machine_tells_its_own_load(self) -> None:
         reply = await self._load("box")
+        # Stamped with which machine "box" was, for a page to tell a
+        # reply of a machine replaced since under the name.
+        box = machines.find_machine("box")
+        assert box is not None and box.fingerprint()
         self.assertEqual(
             {key: value for key, value in reply.items() if key != "samples"},
-            {"type": "machineLoad", "machine": "box", "window": machine_load.WINDOW, "error": ""},
+            {
+                "type": "machineLoad", "machine": "box", "window": machine_load.WINDOW,
+                "error": "", "fingerprint": box.fingerprint(), "address": box.address(),
+            },
         )
         self._check_samples(reply["samples"])
 
-        # A machine that is down, and one this daemon does not know, tell none.
+        # A machine that is down tells none, still stamped; one this
+        # daemon does not know tells none and is stamped nothing.
         await asyncio.to_thread(self.remote.stop)
         for name in ("box", "nowhere"):
             refused = await self._ask({"type": "getMachineLoad", "machine": name}, "machineLoad")
             self.assertEqual((refused["machine"], refused["samples"]), (name, []))
             self.assertTrue(refused["error"])
+            self.assertEqual("fingerprint" in refused, name == "box")
+
+
+_STARVED_OF_THREADS = """
+import json, resource, threading
+from kiss.server import machine_load
+
+soft, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+resource.setrlimit(resource.RLIMIT_NPROC, (1, hard))
+try:
+    threading.Thread(target=int).start()
+except RuntimeError:
+    machine_load.start()
+    starved = machine_load.load_reply()
+    resource.setrlimit(resource.RLIMIT_NPROC, (soft, hard))
+    later = machine_load.load_reply()
+    print(json.dumps([starved, later, [thread.name for thread in threading.enumerate()]]))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no limit of threads to lower")
+def test_a_machine_without_a_thread_for_the_sampler_says_so_and_asks_again() -> None:
+    """The daemon starts all the same, its reply says why no sample comes, and the next starts one.
+
+    The child lowers its own limit of threads (``RLIMIT_NPROC``), so
+    that the start of the sampler's thread fails for real; a user whose
+    threads the limit does not count (root, macOS) prints nothing.
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", _STARVED_OF_THREADS],
+        capture_output=True, text=True, timeout=120, check=True,
+    )
+    if not done.stdout:
+        pytest.skip("this user's threads are not limited")
+    starved, later, names = json.loads(done.stdout)
+    assert starved["samples"] == [] and "can't start new thread" in starved["error"]
+    assert later["error"] == "" and names.count("machine-load") == 1
 
 
 def test_the_io_figure_is_the_busiest_disk() -> None:

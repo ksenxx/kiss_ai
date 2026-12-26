@@ -38,7 +38,6 @@ test doubles.
 from __future__ import annotations
 
 import functools
-import random
 import shutil
 import tempfile
 import threading
@@ -52,12 +51,14 @@ import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree, MergeResult, _merge_fix_steps
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent, auto_commit_changes
+from kiss.core import config as config_module
 from kiss.core.models.model_info import model as _model_factory
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.conftest import executor_of, seed_worktree
 from kiss.tests.persistence_helpers import close_db
 from kiss.tests.server.conftest import assert_repo_root, run_git, run_git_checked
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
 
 
 def _make_repo(base: Path, name: str) -> Path:
@@ -95,33 +96,6 @@ class _TempDbTestBase:
         agent_state.agent_states.clear()
         agent_state.agent_states.update(self._saved_states)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-
-class _CollectingPrinter:
-    """Minimal real printer collecting broadcasts and prints."""
-
-    def __init__(self) -> None:
-        self.events: list[dict[str, object]] = []
-        self.printed: list[tuple[object, dict[str, object]]] = []
-        self._thread_local = threading.local()
-
-    def broadcast(self, event: dict[str, object]) -> None:
-        self.events.append(event)
-
-    def print(self, content: object, type: str = "text", **kwargs: object) -> None:
-        self.printed.append((content, {"type": type, **kwargs}))
-
-
-class _BrokenBroadcastPrinter:
-    """Real printer whose ``broadcast`` always raises."""
-
-    def __init__(self) -> None:
-        self.attempts = 0
-        self._thread_local = threading.local()
-
-    def broadcast(self, event: dict[str, object]) -> None:
-        self.attempts += 1
-        raise RuntimeError("broadcast pipe closed")
 
 
 def _fresh_openai_model(api_key: str, config: dict[str, object] | None = None) -> Any:
@@ -247,7 +221,7 @@ class TestF04CommitFailureNotification(_TempDbTestBase):
         (repo / "work.txt").write_text("agent output\n")
 
         agent: Any = ChatSorcarAgent("f04")
-        collecting = _CollectingPrinter()
+        collecting = CapturePrinter()
         agent.printer = collecting
         agent._tab_id = "tab-f04"
 
@@ -262,7 +236,7 @@ class TestF04CommitFailureNotification(_TempDbTestBase):
         assert committed is False
 
         notifications = [
-            e for e in collecting.events if e.get("type") == "notification"
+            e for e in collecting.captured if e.get("type") == "notification"
         ]
         stages = [(e.get("message"), e.get("sticky", False)) for e in notifications]
         assert len(notifications) == 2, stages
@@ -332,13 +306,13 @@ class TestF06ConfigSanitization(_SetModelHarness):
 class TestF07GeminiThoughtSignatures(_SetModelHarness):
     """Gemini-to-Gemini switch must carry the thought-signature map."""
 
-    def test_signatures_survive_gemini_switch(self) -> None:
+    def test_signatures_survive_gemini_switch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.importorskip("google.genai")
         sorcar: Any = SorcarAgent("f07")
-        try:
-            old_model: Any = _model_factory("gemini-2.5-flash")
-        except Exception as exc:  # no key configured in this environment
-            pytest.skip(f"gemini model unavailable: {exc}")
+        # ``initialize`` builds the client, which takes no empty key; nothing
+        # here calls the API, so the test needs no key of the machine's.
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "GEMINI_API_KEY", "test-key")
+        old_model: Any = _model_factory("gemini-2.5-flash")
         old_model.initialize("task")
         old_model._thought_signatures["call-1"] = b"sig-bytes"
         set_model = self._set_model_tool(sorcar)
@@ -365,26 +339,50 @@ class TestF10CrossRepoDeadlock(_TempDbTestBase):
         assert agent1._try_setup_worktree(repo_a, str(repo_a)) is not None
         assert agent2._try_setup_worktree(repo_b, str(repo_b)) is not None
 
+        created: dict[str, Path | None] = {}
         errors: list[BaseException] = []
-
-        def _switch(agent: ChatSorcarAgent, repo: Path) -> None:
-            try:
-                time.sleep(random.random() * 0.05)
-                agent._try_setup_worktree(repo, str(repo))
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
-
-        t1 = threading.Thread(target=_switch, args=(agent1, repo_b), daemon=True)
-        t2 = threading.Thread(target=_switch, args=(agent2, repo_a), daemon=True)
+        start = threading.Barrier(2, timeout=30)
+        t1 = threading.Thread(
+            target=self._add_worktree,
+            args=(agent1, repo_b, start, created, errors),
+            daemon=True,
+        )
+        t2 = threading.Thread(
+            target=self._add_worktree,
+            args=(agent2, repo_a, start, created, errors),
+            daemon=True,
+        )
         t1.start()
         t2.start()
-        t1.join(timeout=90)
-        t2.join(timeout=90)
+        deadline = time.monotonic() + 90
+        for worker in (t1, t2):
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
 
-        # Before the fix, each thread held its destination repo's lock
-        # while _release_worktree tried to lock the other repo (ABBA).
+        # Before the fix, each thread held one repo's lock while it
+        # waited for the other repo's (ABBA).
         assert not t1.is_alive() and not t2.is_alive(), "cross-repo deadlock"
         assert errors == []
+        # Each agent keeps the worktree it had and gains the other repo's.
+        for agent in (agent1, agent2):
+            assert set(agent._wts) == {repo_a.resolve(), repo_b.resolve()}
+        for name in (agent1.name, agent2.name):
+            path = created[name]
+            assert path is not None and path.is_dir(), created
+
+    def _add_worktree(
+        self,
+        agent: ChatSorcarAgent,
+        repo: Path,
+        start: threading.Barrier,
+        created: dict[str, Path | None],
+        errors: list[BaseException],
+    ) -> None:
+        """Give *agent* a worktree of *repo* once both threads are at *start*."""
+        try:
+            start.wait()
+            created[agent.name] = agent._try_setup_worktree(repo, str(repo))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
 
 
 class TestF11FlushWarningsRobustness(_TempDbTestBase):
@@ -395,13 +393,13 @@ class TestF11FlushWarningsRobustness(_TempDbTestBase):
         agent.add_warning("stash pop failed; run 'git stash pop'")
         agent.add_warning("merge conflict; resolve manually")
 
-        broken = _BrokenBroadcastPrinter()
+        broken = _BrokenBroadcastJsonPrinter()
         agent._flush_warnings(broken)  # must not raise
         assert broken.attempts == 1
 
-        good = _CollectingPrinter()
+        good = CapturePrinter()
         agent._flush_warnings(good)
-        messages = [e["message"] for e in good.events if e["type"] == "warning"]
+        messages = [e["message"] for e in good.events_of_type("warning")]
         assert messages == [
             "stash pop failed; run 'git stash pop'\nmerge conflict; resolve manually",
         ]

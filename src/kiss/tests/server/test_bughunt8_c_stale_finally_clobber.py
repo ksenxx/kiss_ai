@@ -42,11 +42,19 @@ import unittest
 from typing import Any
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.core.models.model_info import get_available_models
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
-from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import init_repo, redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import (
+    init_repo,
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
 
 
 class _BlockingAgent(ChatSorcarAgent):
@@ -56,11 +64,12 @@ class _BlockingAgent(ChatSorcarAgent):
         super().__init__("Bughunt8 blocking agent")
         self.entered = threading.Event()
         self.release = threading.Event()
+        self.released_by_test = False
 
     def run(self, **kwargs: Any) -> str:  # type: ignore[override]
         """Block inside the task until the test releases it."""
         self.entered.set()
-        self.release.wait(timeout=30)
+        self.released_by_test = self.release.wait(timeout=30)
         raise KeyboardInterrupt("stopped by test")
 
 
@@ -68,28 +77,18 @@ class TestStaleWorkerFinallyClobbersNewTask(unittest.TestCase):
     """BUG-TR8-5: stale cleanup must not destroy a re-registered tab."""
 
     def setUp(self) -> None:
-        models = get_available_models()
-        if not models:
-            self.skipTest("no model API key configured")
-        self.model = models[0]
         agent_state.agent_states.clear()
+        self.addCleanup(agent_state.agent_states.clear)
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-bh8c-stale-")
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
         init_repo(self.tmpdir)
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-        self._events_lock = threading.Lock()
-
-        def capture(event: dict[str, Any]) -> None:
-            with self._events_lock:
-                self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        # A loopback endpoint admits the run on any host, provider or not;
+        # the blocking agent never calls it.
+        standin = StandInModelServer(lambda _request: finish_response())
+        self.addCleanup(standin.stop)
+        self.model_config = standin.model_config
+        self.server, _ = make_capturing_server()
 
     def test_stale_finally_leaves_fresh_tab_state_intact(self) -> None:
         tab_id = "bh8c-stale-tab"
@@ -109,7 +108,8 @@ class TestStaleWorkerFinallyClobbersNewTask(unittest.TestCase):
             args=({
                 "type": "run",
                 "prompt": "task one",
-                "model": self.model,
+                "model": STANDIN_MODEL,
+                "modelConfig": self.model_config,
                 "workDir": self.tmpdir,
                 "tabId": tab_id,
                 "_state_key": state1.task_id,
@@ -117,39 +117,46 @@ class TestStaleWorkerFinallyClobbersNewTask(unittest.TestCase):
             daemon=True,
         )
         state1.task_thread = worker1
-        worker1.start()
-        assert agent1.entered.wait(timeout=30), "task 1 never started"
-
-        # While worker1 is still inside its run (and therefore has its
-        # whole cleanup ahead of it), the frontend closes and reopens
-        # the tab: a FRESH state for the SAME tab id is registered and
-        # armed for a new task.
         agent2 = ChatSorcarAgent("Bughunt8 fresh agent")
         queue2: queue.Queue[str] = queue.Queue(maxsize=1)
         stop2 = threading.Event()
-        thread2 = threading.Thread(
-            target=stop2.wait, args=(15,), daemon=True,
-        )
-        thread2.start()
-        with self.server._state_lock:
-            state2 = AgentState(
-                "bh8c-fresh-task-2",
-                agent=agent2,
-                tab_id=tab_id,
-                server_owned=True,
-                stop_event=stop2,
-                task_thread=thread2,
-            )
-            state2.user_answer_queue = queue2
-            state2.is_task_active = True
-            state2.pending_user_messages.append("queued follow-up")
-            agent_state.register(state2)
-
-        agent1.release.set()
-        worker1.join(timeout=60)
-        self.assertFalse(worker1.is_alive(), "stale worker never finished")
-
+        # The new task's worker stand-in lives until the test ends.
+        thread2 = threading.Thread(target=stop2.wait, daemon=True)
         try:
+            worker1.start()
+            thread2.start()
+            assert agent1.entered.wait(timeout=30), "task 1 never started"
+
+            # While worker1 is still inside its run (and therefore has its
+            # whole cleanup ahead of it), the frontend closes and reopens
+            # the tab: the old state is disposed and a FRESH state for the
+            # SAME tab id is registered and armed for a new task, so a
+            # by-tab lookup in the stale worker's cleanup would find it.
+            with agent_state.STATE_LOCK:
+                agent_state.unregister(state1.task_id, state1)
+                state2 = AgentState(
+                    "bh8c-fresh-task-2",
+                    agent=agent2,
+                    tab_id=tab_id,
+                    server_owned=True,
+                    stop_event=stop2,
+                    task_thread=thread2,
+                )
+                state2.user_answer_queue = queue2
+                state2.is_task_active = True
+                state2.pending_user_messages.append("queued follow-up")
+                agent_state.register(state2)
+                self.assertIs(agent_state.find_by_tab(tab_id), state2)
+
+            agent1.release.set()
+            worker1.join(timeout=60)
+            self.assertFalse(worker1.is_alive(), "stale worker never finished")
+            self.assertTrue(
+                agent1.released_by_test,
+                "task 1's gate expired before the fresh state was registered",
+            )
+            self.assertTrue(thread2.is_alive(), "the fresh task's worker ended early")
+            self.assertIs(agent_state.find_by_tab(tab_id), state2)
             self.assertIs(
                 state2.agent,
                 agent2,
@@ -194,8 +201,11 @@ class TestStaleWorkerFinallyClobbersNewTask(unittest.TestCase):
                 "the NEW task's state",
             )
         finally:
+            agent1.release.set()
             stop2.set()
+            worker1.join(timeout=60)
             thread2.join(timeout=5)
+        self.assertFalse(thread2.is_alive())
 
 
 if __name__ == "__main__":

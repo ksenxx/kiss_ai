@@ -20,20 +20,11 @@ from pathlib import Path
 import pytest
 
 from kiss.core.file_lock import exclusive_file_lock
-
-
-def _hold(lock: Path, held: threading.Event, release: threading.Event) -> threading.Thread:
-    """Start a thread that holds *lock* until *release* is set; *held* fires once taken."""
-
-    def run() -> None:
-        with exclusive_file_lock(lock):
-            held.set()
-            release.wait(10)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    assert held.wait(5)
-    return thread
+from kiss.tests.core.test_audit1013_core_file_lock import (
+    _assert_waiter_blocks_until_released,
+    _hold,
+    _take_context_manager,
+)
 
 
 def test_timeout_elapses_while_another_holder_keeps_the_lock(tmp_path: Path) -> None:
@@ -53,19 +44,7 @@ def test_timeout_elapses_while_another_holder_keeps_the_lock(tmp_path: Path) -> 
 
 
 def test_timeout_wait_takes_the_lock_once_released(tmp_path: Path) -> None:
-    lock = tmp_path / "x.lock"
-    held, release = threading.Event(), threading.Event()
-    holder = _hold(lock, held, release)
-    threading.Timer(0.2, release.set).start()
-    try:
-        started = time.monotonic()
-        with exclusive_file_lock(lock, timeout=5.0) as locked:
-            assert locked is True
-            elapsed = time.monotonic() - started
-        assert 0.15 <= elapsed < 4.0
-    finally:
-        release.set()
-        holder.join(5)
+    _assert_waiter_blocks_until_released(tmp_path / "x.lock", _take_context_manager, timeout=5.0)
 
 
 def test_timeout_is_ignored_without_blocking(tmp_path: Path) -> None:

@@ -109,19 +109,22 @@ def test_changed_files_fallback_lists_names_with_carriage_returns(tmp_path: Path
     wt_agent._chat_id = "wt-cr"
     wt_work = wt_agent._try_setup_worktree(repo, str(repo))
     assert wt_work is not None
-    agent_state.register(
-        agent_state.AgentState("wt-cr-key", agent=wt_agent, tab_id="wt-cr", server_owned=True),
-    )
-    _dirty(Path(wt_work))
-    # The original branch no longer resolves, so the diff against it fails
-    # and the listing falls back to ``git status --porcelain -z``.
-    run_git_checked(repo, "branch", "-m", "main", "renamed")
+    state = agent_state.AgentState("wt-cr-key", agent=wt_agent, tab_id="wt-cr", server_owned=True)
+    agent_state.register(state)
     try:
-        changed = worktree_changed_files(server, "wt-cr")
+        _dirty(Path(wt_work))
+        # The original branch no longer resolves, so the diff against it fails
+        # and the listing falls back to ``git status --porcelain -z``.
+        run_git_checked(repo, "branch", "-m", "main", "renamed")
+        try:
+            changed = worktree_changed_files(server, "wt-cr")
+        finally:
+            run_git_checked(repo, "branch", "-m", "renamed", "main")
     finally:
-        run_git_checked(repo, "branch", "-m", "renamed", "main")
-        wt_agent.discard()
-        agent_state.agent_states.clear()
+        try:
+            wt_agent.discard()
+        finally:
+            agent_state.unregister("wt-cr-key", state)
 
     assert {CR, OLD, NEW, UNTRACKED_CR, UNTRACKED_CRLF} <= set(changed), changed
     assert not {LF, "a\nb.txt", "c\nd.txt", "new\nname\n.txt"} & set(changed), changed

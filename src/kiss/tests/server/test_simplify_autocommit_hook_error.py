@@ -30,7 +30,7 @@ from typing import Any
 import kiss.server.merge_flow as _merge_flow_module
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import posix_only
-from kiss.tests.server.conftest import assert_repo_root, run_git, run_git_checked
+from kiss.tests.server.conftest import init_repo, run_git, run_git_checked
 
 _HOOK_REASON = "HOOK-REJECT: commits are refused by this hook"
 
@@ -51,17 +51,15 @@ class TestManualCommitReportsHookOutput(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-hook-error-test-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
         self.repo = str(Path(self.tmpdir) / "otherrepo")
-        Path(self.repo).mkdir()
-        run_git_checked(self.repo, "init", "-q")
-        assert_repo_root(self.repo)
-        run_git_checked(self.repo, "config", "user.email", "test@example.com")
-        run_git_checked(self.repo, "config", "user.name", "Test User")
-        run_git_checked(self.repo, "config", "commit.gpgsign", "false")
-        Path(self.repo, "seed.txt").write_text("seed\n")
-        run_git_checked(self.repo, "add", "seed.txt")
-        run_git_checked(self.repo, "commit", "-q", "-m", "seed")
-        hook = Path(self.repo, ".git", "hooks", "pre-commit")
+        init_repo(self.repo)
+        # A repo-local hooksPath overrides a developer's global core.hooksPath,
+        # so the commit runs exactly the hook written below.
+        hooks = Path(self.repo, ".git", "hooks")
+        hooks.mkdir(exist_ok=True)
+        run_git_checked(self.repo, "config", "core.hooksPath", str(hooks))
+        hook = hooks / "pre-commit"
         hook.write_text(f"#!/bin/sh\necho '{_HOOK_REASON}' >&2\nexit 1\n")
         hook.chmod(hook.stat().st_mode | 0o111)
 
@@ -80,7 +78,6 @@ class TestManualCommitReportsHookOutput(unittest.TestCase):
 
     def tearDown(self) -> None:
         _merge_flow_module.generate_commit_message_from_diff = self._orig_gen
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_autocommit_done_carries_hook_stderr(self) -> None:
         target = Path(self.repo, "made-by-task.txt")

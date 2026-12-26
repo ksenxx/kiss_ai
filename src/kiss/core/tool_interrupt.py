@@ -37,11 +37,12 @@ decides under :data:`_INJECT_LOCK`, which the tool thread never touches.
 The ``closing`` flag on the token orders the two sides: a tool that has
 begun returning is never injected, and an injection that raced the
 return is drained by :func:`end_tool_call` so it cannot surface later
-in the agent loop.  The standard library's waits take their locks the
-unsafe way, so a thread that can be injected runs each slice of one
-through :func:`call_without_injection`, which holds the exception back
-until the slice has returned (the one lock both sides take for that is
-taken through :func:`~kiss.core.locked.locked_call`).
+in the agent loop.  The standard library's waits and ``Event.set`` take
+their locks the unsafe way, so a thread that can be injected makes each
+``set`` here and each slice of a wait through
+:func:`call_without_injection`, which holds the exception back until
+that call has returned (the one lock both sides take for that is taken
+through :func:`~kiss.core.locked.locked_call`).
 
 A call made while the thread already runs one (the ``Write`` a tool's
 :class:`~kiss.core.tool_verdict.ToolRedirect` stands for, its follow-up)
@@ -209,6 +210,37 @@ def call_without_injection[**P, T](fn: Callable[P, T], /, *args: P.args, **kwarg
             raise exc_type
 
 
+def hold_injection(tid: int) -> None:
+    """Hold what is injected into thread *tid* until it calls :func:`release_injection`.
+
+    For a thread no injection may reach before its cleanup guarantee is
+    in place: its starter marks it, as :func:`call_without_injection`
+    marks the calling thread, while holding a lock that every injector
+    of that thread takes and that the thread itself takes before it
+    calls :func:`release_injection` (``_cmd_run`` and the task
+    worker's ``STATE_LOCK``).
+
+    Args:
+        tid: The ``ident`` of the thread, started and not yet released.
+    """
+    locked_call(_HELD_LOCK, _HELD.__setitem__, tid, [None])
+
+
+def release_injection() -> None:
+    """End this thread's :func:`hold_injection`, raising what was injected meanwhile.
+
+    Does nothing on a thread that holds nothing.
+
+    Raises:
+        BaseException: The exception class injected during the hold.
+    """
+    held = _HELD.pop(threading.get_ident(), None)
+    if held is not None:
+        exc_type = locked_call(_HELD_LOCK, held.pop)
+        if exc_type is not None:
+            raise exc_type
+
+
 _call_ids = itertools.count(1)
 
 
@@ -313,7 +345,9 @@ def register_tool_call(token: ToolCallToken) -> None:
     click marks the calls nested in the clicked one AFTER it reads the
     registry: a call registering meanwhile is in neither that snapshot
     nor its parent's mark, and only the clicked call's mark reaches it.
-    Plain reads and stores, so no lock is held on the tool thread.
+    Plain reads and stores but for the event's ``set``, made with a Stop
+    held back (:func:`call_without_injection`): one injected here leaves
+    no lock held on the tool thread.
 
     Args:
         token: The token :func:`new_tool_call` returned on this thread.
@@ -325,7 +359,7 @@ def register_tool_call(token: ToolCallToken) -> None:
     while enclosing is not None:
         if enclosing.interrupted and not enclosing.closing:
             token.interrupted = True
-            token.event.set()
+            call_without_injection(token.event.set)
             return
         enclosing = enclosing.parent
 
@@ -687,13 +721,16 @@ def interrupt_tool_call(
 def _signal(call: ToolCallToken) -> None:
     """Mark *call* interrupted, set its event and arm its watchdog.  Called under the lock.
 
-    ``armed`` is stored once the watchdog runs, never before: a Stop cut
-    short around that store costs a second watchdog, which finds the
-    call injected or closing and does nothing; one stored early would
-    leave a call no later Stop can force.
+    A task thread under its own Stop makes this call too (see
+    :func:`interrupt_tool_call`): the event's ``set`` and the watchdog's
+    start, which take a lock of the standard library, are made with
+    that Stop held back.  ``armed`` is stored once the watchdog runs,
+    never before: a Stop cut short around that store costs a second
+    watchdog, which finds the call injected or closing and does nothing;
+    one stored early would leave a call no later Stop can force.
     """
     call.interrupted = True
-    call.event.set()
+    call_without_injection(call.event.set)
     if call.armed:
         return  # a repeated Stop must not arm a second watchdog
     watchdog = threading.Thread(
@@ -703,7 +740,6 @@ def _signal(call: ToolCallToken) -> None:
         daemon=True,
     )
     try:
-        # A task thread makes this call too (see ``interrupt_tool_call``).
         call_without_injection(watchdog.start)
     except RuntimeError:  # pragma: no cover — thread exhaustion
         # No forced fallback here: the caller may hold a lock the tool

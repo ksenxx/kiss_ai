@@ -15,12 +15,10 @@ R6 of C5-F2).  Now the forwarded resume carries a ``replayId`` the
 machine echoes on every frame of the answer and ends with
 ``replayDone``; the relay routes by that id alone.
 
-The race is pinned without sleeps: the stream's lock is an ``RLock``
-the relay thread takes per frame, so holding it from the test pauses
-relaying while the test still routes B's resume itself; an observer
-connection on the remote confirms the task-end status is out before
-B's resume goes, so the stream carries the status ahead of B's
-transcript, and the relay sees both only after B's sink exists.
+The race is pinned without sleeps: the relay thread is held at the
+entry of its delivery of the task-end status (before it takes any
+lock), so the stream carries the status ahead of B's transcript, and
+the relay sees both only after B's sink exists.
 """
 
 from __future__ import annotations
@@ -29,13 +27,13 @@ import asyncio
 import json
 import shutil
 import tempfile
+import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest import IsolatedAsyncioTestCase
-
-from websockets.sync.client import ClientConnection
 
 from kiss.agents.sorcar import machines as mach
 from kiss.server.remote_tabs import RemoteTab, RemoteTabs
@@ -47,14 +45,45 @@ from kiss.tests.local_ws import (
     _generate_self_signed_cert,
     open_local_connection,
 )
-from kiss.tests.server.pause import Pause
+from kiss.tests.server.pause import Pause, Pauses, noted
+from kiss.tests.server.test_remote_tabs import machine_tabs
 
 TAB = "tab-shared"
 Conn = tuple[LocalReader, LocalWriter]
 
 
-class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
-    """One local daemon with two clients, one remote daemon seeded with a chat."""
+def _task_end_of(tab: RemoteTab, local: dict[str, Any]) -> bool:
+    """Whether *tab*'s relay is delivering a task end of :data:`TAB` that answers no replay.
+
+    A *matching* of :class:`Pause`, bound to the tab with ``partial``.
+    """
+    msg = local["msg"]
+    return (
+        local["self"] is tab
+        and msg.get("type") == "status"
+        and msg.get("tabId") == TAB
+        and msg.get("running") is False
+        and not msg.get("replayId")
+    )
+
+
+REPLY_SECONDS = 60.0
+"""How long a read of a connection waits, in all, for the frame it is after."""
+
+
+class RemoteReplayCase(IsolatedAsyncioTestCase):
+    """One local daemon with two clients, one remote daemon seeded with :attr:`SEED`, as ``box``.
+
+    Also the fixture of ``test_audit1020_remote_replay_sink``.
+    """
+
+    SEED: ClassVar[list[dict[str, Any]]] = [
+        {"chat_id": "chat-seeded", "task": "Seeded task", "result": "done", "task_id": "seeded-1"},
+        {"chat_id": "chat-other", "task": "Other task", "result": "done", "task_id": "seeded-2"},
+    ]
+
+    def _seeded(self, remote_home: Path) -> None:
+        """Adjust the remote's seeded database under *remote_home* (nothing here)."""
 
     async def asyncSetUp(self) -> None:
         # Cleanups, each registered as its resource starts, not asyncTearDown:
@@ -67,25 +96,10 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
 
         remote_home = Path(self.tmpdir) / "remote-home"
         self.remote = await asyncio.to_thread(
-            start_remote_daemon,
-            remote_home,
-            password="pw-remote",
-            seed=[
-                {
-                    "chat_id": "chat-seeded",
-                    "task": "Seeded task",
-                    "result": "done",
-                    "task_id": "seeded-1",
-                },
-                {
-                    "chat_id": "chat-other",
-                    "task": "Other task",
-                    "result": "done",
-                    "task_id": "seeded-2",
-                },
-            ],
+            start_remote_daemon, remote_home, password="pw-remote", seed=self.SEED,
         )
         self.addCleanup(self.remote.stop)
+        self._seeded(remote_home)
         certfile = Path(self.tmpdir) / "cert.pem"
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
@@ -108,7 +122,6 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
         self.addCleanup(self.conn_b[1].close)
         await self._fence(self.conn_b)
         (self.conn_b_id,) = set(self.server._printer._conn_endpoints) - known
-        self.observer: ClientConnection | None = None
         await self._send(
             self.conn_a,
             {
@@ -119,12 +132,10 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
                 "machinePassword": "pw-remote",
             },
         )
-        added = await self._until(self.conn_a, "machines")
+        # Registry pushes are ``machines`` frames too: the add's answer names the action.
+        added = await self._until(self.conn_a, "machines", action="add")
         self.assertEqual(added["error"], "")
-
-    async def asyncTearDown(self) -> None:
-        if self.observer is not None:
-            self.observer.close()
+        self.assertIn("box", [row["name"] for row in added["machines"]])
 
     async def _send(self, conn: Conn, cmd: dict[str, Any]) -> None:
         conn[1].write(json.dumps(cmd).encode("utf-8") + b"\n")
@@ -136,6 +147,38 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
         msg: dict[str, Any] = json.loads(line.decode("utf-8"))
         return msg
 
+    async def _read_until(
+        self,
+        conn: Conn,
+        reply_type: str,
+        forbidden: tuple[str, ...] = (),
+        **fields: Any,
+    ) -> list[dict[str, Any]]:
+        """Read *conn* up to its next *reply_type* frame matching *fields*; return every frame read.
+
+        Bounded by :data:`REPLY_SECONDS` in all, so a stream of other
+        frames (heartbeats, registry pushes) cannot keep it waiting.  A
+        frame of a *forbidden* type read on the way fails the test.
+        """
+        read: list[dict[str, Any]] = []
+        try:
+            async with asyncio.timeout(REPLY_SECONDS):
+                while True:
+                    line = await conn[0].readline()
+                    assert line, "local connection closed"
+                    msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+                    self.assertNotIn(msg.get("type"), forbidden, f"misrouted frame: {msg}")
+                    read.append(msg)
+                    if msg.get("type") == reply_type and all(
+                        msg.get(k) == v for k, v in fields.items()
+                    ):
+                        return read
+        except TimeoutError:
+            kinds = [m.get("type") for m in read]
+            raise AssertionError(
+                f"no {reply_type} reply within {REPLY_SECONDS:g} s; read {kinds}"
+            ) from None
+
     async def _until(
         self,
         conn: Conn,
@@ -143,17 +186,8 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
         forbidden: tuple[str, ...] = (),
         **fields: Any,
     ) -> dict[str, Any]:
-        """Read *conn* up to its next *reply_type* frame matching *fields*.
-
-        A frame of a *forbidden* type read on the way fails the test.
-        """
-        deadline = time.monotonic() + 45.0
-        while time.monotonic() < deadline:
-            msg = await self._next(conn, timeout=max(0.01, deadline - time.monotonic()))
-            self.assertNotIn(msg.get("type"), forbidden, f"misrouted frame: {msg}")
-            if msg.get("type") == reply_type and all(msg.get(k) == v for k, v in fields.items()):
-                return msg
-        raise AssertionError(f"no {reply_type} reply within 45 s")
+        """The next *reply_type* frame of *conn* matching *fields* (:meth:`_read_until`)."""
+        return (await self._read_until(conn, reply_type, forbidden, **fields))[-1]
 
     async def _fence(self, conn: Conn, forbidden: tuple[str, ...] = ()) -> None:
         """Read *conn* up to the reply of a request sent now.
@@ -177,53 +211,54 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
             cmd["connId"] = conn_id
         return cmd
 
+
+class TestRemoteReplayCorrelation(RemoteReplayCase):
+    """Replays told apart by id, and resumes ordered against history clicks."""
+
     def _bound_tab(self) -> RemoteTab:
         tab = self.server._server_api.remote_tabs._tabs[TAB]
         assert isinstance(tab, RemoteTab)
         return tab
-
-    def _observe_task_end(self, observer: ClientConnection) -> None:
-        """Run a command the remote has no SEA for on the tab; return once its status is out.
-
-        The run fails before any model is called (``SeaError``), so
-        the remote broadcasts ``status running:false`` for the tab: a
-        frame of the tab that answers no replay.
-        """
-        observer.send(
-            json.dumps(
-                {
-                    "type": "run",
-                    "tabId": TAB,
-                    "prompt": "never runs",
-                    "seaCommand": "no-such-command",
-                }
-            )
-        )
-        deadline = time.monotonic() + 45.0
-        while True:
-            msg = json.loads(observer.recv(timeout=max(0.01, deadline - time.monotonic())))
-            if msg.get("type") == "status" and msg.get("tabId") == TAB and not msg["running"]:
-                return
 
     async def test_a_task_end_between_sink_and_transcript_misroutes_nothing(self) -> None:
         """Client B's transcript reaches B alone when a task of the tab ends just before it."""
         await self._send(self.conn_a, self._resume_cmd("chat-seeded"))
         first = await self._until(self.conn_a, "task_events", tabId=TAB)
         self.assertEqual(first["task"], "Seeded task")
+        # A's answer is relayed to its end (``replayDone``): B's sink is the only one from here.
+        await self._answered()
         tab = self._bound_tab()
         remote_tabs = self.server._server_api.remote_tabs
-        self.observer = await asyncio.to_thread(mach.link_for(tab.machine).open_connection)
-        with tab.lock:  # relaying paused: the status waits on the socket
-            await asyncio.to_thread(self._observe_task_end, self.observer)
+        observer = await asyncio.to_thread(mach.link_for(tab.machine).open_connection)
+        self.addCleanup(observer.close)
+        task_end = Pause(RemoteTab._relay_frame.__code__, partial(_task_end_of, tab))
+        with task_end:  # the relay held at the status, before it takes any lock
+            # A run the remote has no SEA for fails before any model is
+            # called (``SeaError``): the remote broadcasts ``status
+            # running:false`` for the tab, a frame that answers no replay.
+            # The command names whose it is, as every command the tab's
+            # stream forwards does (``RemoteTab._frame``): one over a
+            # machine's link that names nobody is refused, with a
+            # ``status running:false`` to its sender alone, and no task
+            # of the tab ends.
+            await asyncio.to_thread(observer.send, json.dumps(tab._frame({
+                "type": "run", "tabId": TAB, "prompt": "never runs",
+                "seaCommand": "no-such-command",
+            })))
+            self.assertTrue(await asyncio.to_thread(task_end.paused.wait, 45))
             # B's resume, registered and forwarded while the status is
             # still unrelayed: on the stream the status precedes B's
             # transcript, and the relay sees it with B's sink in place.
-            remote_tabs.route(self._resume_cmd("chat-seeded", self.conn_b_id))
+            route_b = partial(remote_tabs.route, self._resume_cmd("chat-seeded", self.conn_b_id))
+            self.assertTrue(await asyncio.to_thread(route_b))
             (replay_id,) = tab.replay_sinks
+        self.assertFalse(task_end.expired)
         events = await self._until(self.conn_b, "task_events", tabId=TAB)
         self.assertEqual(events["task"], "Seeded task")
         # A got the task's end (and whatever else the tab broadcast),
         # not B's transcript.
+        ended = await self._until(self.conn_a, "result", ("task_events",), tabId=TAB)
+        self.assertIn("no-such-command", ended["text"])
         await self._fence(self.conn_a, forbidden=("task_events",))
         self.assertEqual(events["replayId"], replay_id)
         # The ``replayDone`` closing B's answer precedes the answer to
@@ -234,17 +269,9 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
         self.assertNotIn(replay_id, tab.replay_sinks)
 
     async def _remote(self, field: str) -> str:
-        """What the machine's own registry holds as *field* (``chatId``, ``taskId``) of the tab.
-
-        Asked with a minute to answer, not a request's usual 8 s: a
-        daemon's first ``ready`` loads the model backends and every SEA
-        script before it sends ``tabs_state`` (1.7 s alone, 10.3 s measured
-        on a busy machine, and over 8 s once in a full run of the suite).
-        """
-        reply = await asyncio.to_thread(
-            mach.link_for(self._bound_tab().machine).request, {"type": "ready"}, "tabs_state", 60,
-        )
-        return next(str(t[field]) for t in reply["tabs"] if t["tabId"] == TAB)
+        """What the machine's own registry holds as *field* (``chatId``, ``taskId``) of the tab."""
+        tabs = await machine_tabs(self.remote.home)
+        return next(str(t[field]) for t in tabs if t["tabId"] == TAB)
 
     _CLICK = {"type": "resumeSession", "machine": "box", "chatId": "chat-other", "tabId": TAB}
     """A CHATS-panel click: the machine's other chat is picked in the tab."""
@@ -263,13 +290,11 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
         self.assertEqual(self._bound_tab().chat_id, "chat-other")
         self.assertEqual(await self._remote("chatId"), "chat-other")
         await self._send(self.conn_b, {"type": "getInputHistory"})
-        shown: list[str] = []
-        while True:
-            msg = await self._next(self.conn_b, timeout=45.0)
-            if msg.get("type") == "inputHistory":
-                break
-            if msg.get("type") == "task_events" and msg.get("tabId") == TAB:
-                shown.append(msg["task"])
+        shown = [
+            msg["task"]
+            for msg in await self._read_until(self.conn_b, "inputHistory")
+            if msg.get("type") == "task_events" and msg.get("tabId") == TAB
+        ]
         self.assertEqual(shown, shown_to_b)
 
     async def _held_before_its_send(self, stale_resume: Callable[[], object]) -> None:
@@ -292,21 +317,35 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
             and local["cmd"].get("chatId") == "chat-seeded"
             and bool(local["cmd"].get("replayId")),
         )
-        with stale:
-            resume = asyncio.create_task(asyncio.to_thread(stale_resume))
-            self.assertTrue(await asyncio.to_thread(stale.paused.wait, 30))
-            await self._send(self.conn_a, self._CLICK)
-            # The click is answered in the window if anything lets it reach the machine.
-            deadline = time.monotonic() + 2.0
-            while other is None and time.monotonic() < deadline:
-                try:
-                    msg = await self._next(self.conn_a, timeout=deadline - time.monotonic())
-                except TimeoutError:
-                    break
-                if msg.get("type") == "task_events" and msg.get("tabId") == TAB:
-                    other = msg
-            stale.release()
-            await resume
+        clicked = threading.Event()
+        click = Pause(
+            RemoteTabs._resume.__code__,
+            lambda local: local["cmd"].get("chatId") == "chat-other" and noted(clicked, local),
+        )
+        resume: asyncio.Task[object] | None = None
+        with Pauses(stale, click):
+            try:
+                resume = asyncio.create_task(asyncio.to_thread(stale_resume))
+                self.assertTrue(await asyncio.to_thread(stale.paused.wait, 30))
+                # B's send is held inside the tab's navigation step.
+                self.assertTrue(tab.navigation.locked())
+                await self._send(self.conn_a, self._CLICK)
+                # A's click is on its way to the machine, competing for that step.
+                self.assertTrue(await asyncio.to_thread(clicked.wait, 30))
+                # The click is answered in the window if anything lets it reach the machine.
+                deadline = time.monotonic() + 2.0
+                while other is None and time.monotonic() < deadline:
+                    try:
+                        msg = await self._next(self.conn_a, timeout=deadline - time.monotonic())
+                    except TimeoutError:
+                        break
+                    if msg.get("type") == "task_events" and msg.get("tabId") == TAB:
+                        other = msg
+            finally:
+                stale.release()
+                if resume is not None:
+                    await asyncio.wait_for(resume, REPLY_SECONDS)
+        self.assertFalse(stale.expired)
         other = other or await self._until(self.conn_a, "task_events", tabId=TAB)
         self.assertEqual(other["task"], "Other task")
         # B is shown the tab's chats in the order they were picked.
@@ -431,3 +470,37 @@ class TestRemoteReplayCorrelation(IsolatedAsyncioTestCase):
         await self._until(self.conn_a, "task_events", tabId=TAB)
         await self._until(self.conn_b, "task_events", tabId=TAB)
         self.assertEqual(self._bound_tab().replay_sinks, {})
+
+    async def _told_no_transcript(self, conn: Conn) -> None:
+        """The next ``status`` of the tab on *conn* is idle and names no latest task."""
+        status = await self._until(conn, "status", tabId=TAB)
+        self.assertEqual((status["running"], status.get("latestTaskId")), (False, ""))
+
+    async def test_the_machines_word_that_a_chat_has_no_transcript_reaches_the_pages(self) -> None:
+        """The status of a machine's chat with nothing to replay is passed on as it is.
+
+        The machine says in that status that the chat has no task
+        (``latestTaskId: ""``), which the chat page waits for before
+        it shows the chat's welcome block.  This daemon knows nothing
+        of the chat's tasks and names none in the offers it makes
+        (``_replay_deferred_frame``): the page that asked gets the
+        machine's status, a page that connects later gets it ahead of
+        the offer (``RemoteTab.last_status``), and so does that page's
+        own request for the transcript.  The status of a chat that has
+        a transcript says nothing of the chat's tasks.
+        """
+        await self._send(self.conn_a, self._resume_cmd("chat-with-no-task"))
+        await self._told_no_transcript(self.conn_a)
+        remote_tabs = self.server._server_api.remote_tabs
+        await asyncio.to_thread(remote_tabs.replay_to, self.conn_b_id, "another-tab")
+        await self._told_no_transcript(self.conn_b)
+        offer = await self._until(self.conn_b, "replay_deferred", tabId=TAB)
+        self.assertEqual((offer["chatId"], "latestTaskId" in offer), ("chat-with-no-task", False))
+        fetch = {**self._fetch_cmd(), "chatId": "chat-with-no-task"}
+        self.assertTrue(await asyncio.to_thread(remote_tabs.route, fetch))
+        await self._told_no_transcript(self.conn_b)
+        await self._send(self.conn_a, self._resume_cmd("chat-seeded"))
+        status = await self._until(self.conn_a, "status", tabId=TAB)
+        self.assertNotIn("latestTaskId", status)
+        await self._until(self.conn_a, "task_events", tabId=TAB)
+        self.assertNotIn("latestTaskId", self._bound_tab().last_status[TAB])

@@ -25,7 +25,6 @@ patches, no test doubles:
 from __future__ import annotations
 
 import json
-from collections.abc import Generator
 from typing import Any
 
 import pytest
@@ -35,7 +34,6 @@ from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
     function_call_part,
-    serve,
     text_part,
 )
 
@@ -55,12 +53,6 @@ _FINISH_TOOL = {
         },
     },
 }
-
-
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
 
 
 def _make_model(
@@ -180,7 +172,8 @@ class TestThoughtTextNeverReachesContent:
 
         assert content == _ANSWER
         assert len(script.paths) == 1
-        assert "streamGenerateContent" in script.paths[0]
+        # The catalog includes preview models that are not served on /v1/.
+        assert script.paths[0].startswith(f"/v1beta/models/{_MODEL}:streamGenerateContent")
 
 
 class TestUsageComesFromTheChunkThatCarriesIt:

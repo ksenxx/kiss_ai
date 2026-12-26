@@ -34,10 +34,10 @@ These tests assert that contract end-to-end:
    non-content sentinels (``Error: ...``, ``(file is empty)``, the
    ``Read binary file ...`` header) — none of those must be
    syntax-highlighted, so the gutter must NOT appear.
-4. An *agent-flow* test wires a real :class:`KISSAgent` and stub
-   printer together to prove that the ``tool_input`` propagation
-   from ``_handle_function_call`` to ``printer.print`` (which is
-   what makes the highlighting possible at all) is in place.
+4. *Agent-flow* tests run the real Sorcar ``Read`` tool on a real
+   file through a real :class:`KISSAgent` and ``ConsolePrinter`` to
+   prove that the ``tool_input`` propagation to ``printer.print``
+   (which is what makes the highlighting possible at all) is in place.
 
 The tests use a wide terminal width so rich never wraps the line
 gutter onto a second visual line, which would defeat the simple
@@ -47,12 +47,23 @@ gutter onto a second visual line, which would defeat the simple
 from __future__ import annotations
 
 import io
+import json
+import os
 import re
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 
+from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.print_to_console import ConsolePrinter
+from kiss.tests.core.models.openai_sse_harness import (
+    Reply,
+    Request,
+    ScriptedOpenAIServer,
+    delta_chunk,
+)
 
 _WIDE = 200
 
@@ -288,9 +299,10 @@ class TestReadSyntaxHighlightingInvariant(unittest.TestCase):
             tool_name="Read",
             tool_input={"file_path": "/tmp/missing.py"},
         )
+        # A one-line body: Syntax would number it "1 Error: ...", which
+        # _has_line_gutter (two numbered lines) cannot see.
         body = _between_result_rules(buf.getvalue())
-        assert "Error: File not found" in body, body
-        assert not _has_line_gutter(body), body
+        assert body == "Error: File not found: /tmp/missing.py", body
 
     def test_read_empty_file_sentinel_is_not_highlighted(self) -> None:
         p, buf = _make_printer()
@@ -306,8 +318,7 @@ class TestReadSyntaxHighlightingInvariant(unittest.TestCase):
             tool_input={"file_path": "/tmp/empty.py"},
         )
         body = _between_result_rules(buf.getvalue())
-        assert "(file is empty)" in body, body
-        assert not _has_line_gutter(body), body
+        assert body == "(file is empty)", body
 
     def test_read_binary_header_is_not_highlighted(self) -> None:
         """A binary-attachment header is metadata, not source code."""
@@ -373,52 +384,75 @@ class TestReadSyntaxHighlightingInvariant(unittest.TestCase):
 
 
 
-class _RecordingPrinter:
-    """Minimal stub printer that records every ``print`` call."""
+def _streamed_tool_call(name: str, arguments: dict[str, Any]) -> Reply:
+    """A streamed Chat Completions turn that calls *name* with *arguments*."""
+    call = {
+        "index": 0,
+        "id": f"call_{name}",
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+    return Reply(
+        sse_chunks=[
+            delta_chunk("chatcmpl-r", "gpt-4o-mini", {"role": "assistant", "tool_calls": [call]}),
+            delta_chunk("chatcmpl-r", "gpt-4o-mini", {}, finish_reason="tool_calls"),
+            b"data: [DONE]\n\n",
+        ]
+    )
 
-    def __init__(self) -> None:
-        self.calls: list[tuple[Any, dict[str, Any]]] = []
 
-    def print(self, content: Any, **kwargs: Any) -> None:
-        self.calls.append((content, kwargs))
+def _run_read(work_dir: str, read_arguments: dict[str, Any]) -> str:
+    """Run a real agent whose model calls the Sorcar ``Read`` with *read_arguments*.
+
+    The local model endpoint streams that one ``Read`` call (an agent with a
+    printer streams), then ``finish``; the agent prints to a wide console.
+
+    Returns:
+        The captured console output.
+    """
+    replies = iter(
+        [
+            _streamed_tool_call("Read", read_arguments),
+            _streamed_tool_call("finish", {"result": "read"}),
+        ]
+    )
+
+    def respond(request: Request) -> Reply:
+        return next(replies)
+
+    printer, buf = _make_printer()
+    with ScriptedOpenAIServer(respond, joined=True) as server:
+        base_url = server.base_url
+        result = KISSAgent("read highlighting").run(
+            model_name="gpt-4o-mini",
+            prompt_template="Read the file.",
+            tools=[UsefulTools(work_dir=work_dir).Read],
+            max_steps=5,
+            max_budget=1.0,
+            printer=printer,
+            model_config={"base_url": base_url, "api_key": "sk-test"},
+        )
+    assert result == "read", result
+    return buf.getvalue()
 
 
 class TestAgentForwardsToolInputOnReadResult(unittest.TestCase):
-    """End-to-end check that the agentic loop forwards ``tool_input``
-    on the ``tool_result`` event — the very wire that makes the
+    """End-to-end check that the agent forwards ``tool_input`` on the
+    ``tool_result`` event — the very wire that makes the
     syntax-highlighting branch reachable in the printer.
     """
 
     def test_execute_tool_emits_tool_input_on_read_result(self) -> None:
-        printer = _RecordingPrinter()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "hello.py")
+            Path(path).write_text("a = 1\nb = 2\nc = 3\nd = 4\n")
+            out = _run_read(tmp, {"file_path": path, "start_line": 3})
 
-        agent = KISSAgent.__new__(KISSAgent)
-        agent.name = "test"
-        agent.printer = printer  # type: ignore[assignment]
-        agent.function_map = {
-            "Read": lambda file_path, **kw: f"contents of {file_path}"
-        }
-
-        function_args = {"file_path": "/tmp/hello.py", "start_line": 1}
-        function_name, response = agent._execute_tool(
-            {"name": "Read", "arguments": function_args}
-        )
-
-        assert function_name == "Read", function_name
-        assert "contents of /tmp/hello.py" in response, response
-
-        assert printer.calls, "agent did not emit any printer.print() call"
-        result_calls = [
-            (c, kw) for c, kw in printer.calls if kw.get("type") == "tool_result"
-        ]
-        assert result_calls, printer.calls
-        _, kwargs = result_calls[-1]
-        assert kwargs.get("tool_name") == "Read", kwargs
-        assert kwargs.get("tool_input") == function_args, (
-            "agent did not forward tool_input on the Read tool_result "
-            "event; printer cannot syntax-highlight without it. "
-            f"Got kwargs={kwargs}"
-        )
+        # The gutter starts at the offset only if start_line reached the printer.
+        body = _between_result_rules(out)
+        assert "c = 3" in body and "b = 2" not in body, body
+        numbers = [line.split()[0] for line in body.splitlines() if line.strip()]
+        assert numbers[:2] == ["3", "4"], body
 
 
 class TestAgentExceptionPathDoesNotHighlight(unittest.TestCase):
@@ -430,20 +464,12 @@ class TestAgentExceptionPathDoesNotHighlight(unittest.TestCase):
     immediately sees the failure."""
 
     def test_read_raise_renders_failed_rule_not_gutter(self) -> None:
-        printer, buf = _make_printer()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "x.py")
+            Path(path).write_text("def foo():\n    return 42\n")
+            # An argument Read does not take makes the real call raise TypeError.
+            out = _run_read(tmp, {"file_path": path, "bogus": 1})
 
-        def _raises(**_: Any) -> str:
-            raise ValueError("simulated read failure")
-
-        agent = KISSAgent.__new__(KISSAgent)
-        agent.name = "test"
-        agent.printer = printer  # type: ignore[assignment]
-        agent.function_map = {"Read": _raises}
-
-        function_args = {"file_path": "/tmp/x.py"}
-        agent._execute_tool({"name": "Read", "arguments": function_args})
-
-        out = buf.getvalue()
         assert "FAILED" in out, (
             "Agent did not surface FAILED rule for a raising Read "
             f"tool call.\n\nOutput:\n{out}"

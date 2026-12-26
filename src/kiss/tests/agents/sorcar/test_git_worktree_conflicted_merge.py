@@ -12,35 +12,38 @@ restores the clean tree.  Every test uses real git in a temp repo.
 
 from __future__ import annotations
 
+import os
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar.git_worktree import GitWorktreeOps, MergeResult, _git
+from kiss.agents.sorcar.git_worktree import (
+    GitWorktreeOps,
+    MergeResult,
+    _conflicted_merges,
+    _git,
+)
+from kiss.core.processes import run_process_group
+from kiss.tests.agents.sorcar.conftest import HERMETIC_GIT, make_repo
+from kiss.tests.agents.sorcar.conftest import git as _run
 from kiss.tests.conftest import posix_only
 from kiss.tests.server.pause import Pause
 
 
-def _run(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True,
-    )
-    return result.stdout
+class _ScratchRepo:
+    """A disposable ``main`` repository holding ``f.txt``, per test."""
 
+    def setup_method(self) -> None:
+        self.tmpdir = tempfile.mkdtemp()
+        self.repo = make_repo(Path(self.tmpdir) / "repo", {"f.txt": "a\nb\nc\n"})
 
-def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
-    _run(path, "config", "user.email", "t@t.com")
-    _run(path, "config", "user.name", "T")
-    (path / "f.txt").write_text("a\nb\nc\n")
-    _run(path, "add", ".")
-    _run(path, "commit", "-qm", "initial")
-    return path
+    def teardown_method(self) -> None:
+        # A merge a test began and never finished stays in the process-wide registry.
+        _conflicted_merges.pop(self.repo, None)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
 def _conflicting_branch(repo: Path, *, with_baseline: bool) -> tuple[str, str | None]:
@@ -91,13 +94,7 @@ def _switch_to_other_as_the_sequence_ends(frame_locals: dict[str, Any]) -> bool:
     return False
 
 
-class TestBeginConflictedMerge:
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+class TestBeginConflictedMerge(_ScratchRepo):
 
     def test_baseline_branch_leaves_markers_and_reports_paths(self) -> None:
         branch, baseline = _conflicting_branch(self.repo, with_baseline=True)
@@ -182,19 +179,15 @@ class TestBeginConflictedMerge:
         assert GitWorktreeOps.status_porcelain(self.repo) == ""
 
 
-class TestFinishConflictedMerge:
+class TestFinishConflictedMerge(_ScratchRepo):
     def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
+        super().setup_method()
         self.branch, self.baseline = _conflicting_branch(self.repo, with_baseline=True)
         self.head_before = _run(self.repo, "rev-parse", "HEAD").strip()
         self.conflicted = GitWorktreeOps.begin_conflicted_merge(
             self.repo, self.branch, self.baseline,
         )
         assert self.conflicted == ["f.txt"]
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _finish(self) -> MergeResult:
         return GitWorktreeOps.finish_conflicted_merge(
@@ -354,13 +347,7 @@ class TestFinishConflictedMerge:
         assert GitWorktreeOps.paths_with_conflict_markers(self.repo, []) == []
 
 
-class TestAbortConflictedMerge:
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+class TestAbortConflictedMerge(_ScratchRepo):
 
     def test_restores_tracked_state_and_keeps_files_git_never_knew(self) -> None:
         """The merge's own files go with the reset; a file nobody staged stays (C10-F8).
@@ -420,3 +407,18 @@ class TestAbortConflictedMerge:
         GitWorktreeOps.abort_conflicted_merge(self.repo, before, "")
 
         assert (self.repo / "mine.txt").exists()
+
+    def test_with_no_merge_in_place_a_cherry_pick_of_the_users_goes_on(self) -> None:
+        """No merge of its own (refused or applied nothing): the sequence is the user's (P155-1)."""
+        branch, _ = _conflicting_branch(self.repo, with_baseline=False)
+        head = _run(self.repo, "rev-parse", "HEAD").strip()
+        run_process_group(  # conflicts, so it exits nonzero
+            ["git", "-C", str(self.repo), "cherry-pick", f"{branch}~1"], 60,
+            env={**os.environ, **HERMETIC_GIT},
+        )
+        assert (self.repo / ".git" / "CHERRY_PICK_HEAD").is_file()
+
+        assert GitWorktreeOps.abort_conflicted_merge(self.repo, "", head)
+
+        assert (self.repo / ".git" / "CHERRY_PICK_HEAD").is_file()
+        assert GitWorktreeOps.status_porcelain(self.repo) == "UU f.txt"

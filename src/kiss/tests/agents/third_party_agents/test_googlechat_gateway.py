@@ -29,6 +29,7 @@ from kiss.agents.third_party_agents.googlechat.googlechat_sea import (
     GoogleChatAgent,
     _make_backend,
 )
+from kiss.core import browser_handoff as _browser_handoff
 from kiss.core.browser_handoff import MY_CHROME, set_user_browser_opener
 from kiss.tests.agents.third_party_agents.google_test_utils import GoogleServer, sign_in
 from kiss.tests.agents.third_party_agents.recording_daemon import (
@@ -48,17 +49,18 @@ _NO_APP = "spaces/NOAPP"  # a project without a configured Chat app
 
 
 class _GatewayServer(_ChatServer):
-    """The local Chat API with ``spaces.messages.create``; ``broken`` fails the message listing."""
+    """The local Chat API with ``spaces.messages.create``; ``broken`` fails listings it names."""
 
-    broken = False
+    broken = ""  # a path part ("/messages", "/spaces") whose listings Chat refuses
 
 
 class _GatewayHandler(_ChatHandler):
     """Adds ``spaces.messages.create`` to the local Chat API."""
 
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
-        """Answer as the parent does, a broken server's message listing with 503."""
-        if cast(_GatewayServer, self.server).broken and "/messages" in self.path:
+        """Answer as the parent does, a broken listing with 503."""
+        broken = cast(_GatewayServer, self.server).broken
+        if broken and broken in self.path:
             self.record_request(None)
             self._json(503, {"error": {"code": 503, "message": "The service is unavailable."}})
         else:
@@ -97,9 +99,6 @@ class _GatewayHandler(_ChatHandler):
             created["clientAssignedMessageId"] = entry["query"]["messageId"][0]
         history.append(created)
         self._json(200, created)
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 @pytest.fixture()
@@ -183,21 +182,48 @@ def test_a_reply_goes_to_its_thread_or_fails(chat: _GatewayServer) -> None:
     assert len(team) == 4
 
 
-def test_a_write_without_a_chat_app_opens_its_configuration_page(chat: _GatewayServer) -> None:
-    """Chat refuses a write for a missing Chat app: its console page opens for the user."""
-    opened: list[str] = []
+class _UsersChrome:
+    """The user's Chrome of a test: records the pages it opens, each in tab 7."""
 
-    def users_chrome(url: str) -> tuple[str, int]:
-        opened.append(url)
+    def __init__(self) -> None:
+        self.opened: list[str] = []
+
+    def __call__(self, url: str) -> tuple[str, int]:
+        self.opened.append(url)
         return MY_CHROME, 7
 
-    set_user_browser_opener(users_chrome)
+
+@pytest.fixture()
+def users_chrome() -> Iterator[_UsersChrome]:
+    """Open pages in a recording user's Chrome, the Chat app page counting as never opened.
+
+    Only the opener and that page's entry of the process-wide reopen guard are swapped;
+    both are restored afterwards, so other pages and the previous opener stay as they were.
+    """
+    chrome = _UsersChrome()
+    previous_opener = _browser_handoff._user_browser_opener
+    with _browser_handoff._lock:
+        previous_opening = _browser_handoff._recent.pop(_CHAT_APP_PAGE, None)
+    set_user_browser_opener(chrome)
     try:
-        refused = json.loads(GoogleChatAgent()._backend.post_message(_NO_APP, "Hi"))
+        yield chrome
     finally:
-        set_user_browser_opener(None)
+        set_user_browser_opener(previous_opener)
+        with _browser_handoff._lock:
+            if previous_opening is None:
+                _browser_handoff._recent.pop(_CHAT_APP_PAGE, None)
+            else:
+                _browser_handoff._recent[_CHAT_APP_PAGE] = previous_opening
+            _browser_handoff._lock.notify_all()
+
+
+def test_a_write_without_a_chat_app_opens_its_configuration_page(
+    chat: _GatewayServer, users_chrome: _UsersChrome
+) -> None:
+    """Chat refuses a write for a missing Chat app: its console page opens for the user."""
+    refused = json.loads(GoogleChatAgent()._backend.post_message(_NO_APP, "Hi"))
     assert refused["ok"] is False and "Chat app not found" in refused["error"]
-    assert opened == [_CHAT_APP_PAGE]
+    assert users_chrome.opened == [_CHAT_APP_PAGE]
     assert refused["instructions"].startswith("Configure the Chat app on its page")
     assert f"{_CHAT_APP_PAGE} is now open in the user's own Chrome (tab id 7)" in (
         refused["instructions"]
@@ -263,7 +289,8 @@ def test_a_poll_starts_again_when_chat_no_longer_knows_its_page(chat: _GatewaySe
     expired = cursor.removesuffix("2") + "expired"
     assert _polled(expired, 2) == (["three"], "2026-12-07T10:00:02Z")
     assert [r["query"].get("pageToken") for r in chat.requests[1:]] == [["expired"], None]
-    chat.broken = True  # any other refusal is the tick's failure, with or without a page token
+    # Any other refusal is the tick's failure, with or without a page token.
+    chat.broken = "/messages"
     with pytest.raises(HttpError, match="503"):
         _polled(cursor, 2)
 
@@ -273,7 +300,7 @@ def test_a_failed_listing_is_a_failed_tick(
 ) -> None:
     """Chat refusing the message listing fails the tick, so that the breaker pauses the channel."""
     state = tmp_path / "state.json"
-    chat.broken = True
+    chat.broken = "/messages"
     for _ in range(5):
         with pytest.raises(HttpError, match="503"):
             _tick(state)
@@ -282,7 +309,7 @@ def test_a_failed_listing_is_a_failed_tick(
     assert saved["paused_until"] > time.time()
     asked = len(chat.requests)
     assert _tick(state) == 0 and len(chat.requests) == asked  # paused: Chat is not asked
-    chat.broken = False
+    chat.broken = ""
     state.write_text(json.dumps({**saved, "paused_until": 0.0}))
     assert _tick(state) == 0 and json.loads(state.read_text())["failures"] == 0
 
@@ -303,6 +330,10 @@ def test_find_channel_reads_past_the_first_page(chat: _GatewayServer) -> None:
             backend.find_channel(name)
     chat.page_cap = 100
     assert backend.find_channel("Team 3") == "spaces/S3"
+    # A refused listing is the tick's failure with Chat's error, not a space that is missing.
+    chat.broken = "/spaces"
+    with pytest.raises(HttpError, match="503"):
+        backend.find_channel("Team 3")
 
 
 def test_cron_delivers_to_a_space_named_by_its_resource_name(chat: _GatewayServer) -> None:

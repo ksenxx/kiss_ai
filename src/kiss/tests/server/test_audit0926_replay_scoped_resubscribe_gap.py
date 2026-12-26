@@ -35,6 +35,7 @@ import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
+from kiss.tests.server.test_audit0926_replay_boundary import traced_by
 from kiss.tests.server.test_web_server_tab_mirroring import (
     TabMirroringBase,
 )
@@ -254,11 +255,8 @@ class TestScopedReplayResubscribeGap(TabMirroringBase):
                 emitter.join(1.0)
 
         def replay() -> None:
-            sys.settrace(hook)
-            try:
+            with traced_by(hook):
                 vs._replay_session(chat_id, "tab-t", conn_id=conn_b)
-            finally:
-                sys.settrace(None)
 
         def run_replay() -> None:
             replayer = threading.Thread(target=replay, daemon=True)

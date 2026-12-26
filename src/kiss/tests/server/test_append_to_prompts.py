@@ -6,7 +6,7 @@
 
 Drive ``kiss.server.sorcar.run(add_to_system_prompt=...,
 add_to_prompt=...)`` against a real daemon with a temporary
-local endpoint, with only the executor LLM stubbed (see
+local endpoint, whose real executor talks to a loopback stand-in model (see
 :class:`kiss.tests.server.test_append_basic_tools.DaemonRunApiHarness`).
 
 Contract under test: ``append_to_system_prompt`` is appended to the
@@ -43,7 +43,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
         """Return the task-executor ``KISSAgent`` calls, in order.
 
         Args:
-            calls: The record list filled by the executor stub.
+            calls: The record list ``_record_sessions`` fills.
 
         Returns:
             The calls whose arguments carry ``task_description`` — the
@@ -61,7 +61,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
         prompt must NOT carry it.
         """
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with a system prompt suffix",
             work_dir=self.repo,
@@ -82,7 +82,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
     def test_append_to_prompt_appended(self) -> None:
         """The suffix lands in the executed task prompt, not the system prompt."""
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with a prompt suffix",
             work_dir=self.repo,
@@ -103,7 +103,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
     def test_defaults_append_nothing(self) -> None:
         """Without the parameters, neither prompt carries the markers."""
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task without suffixes",
             work_dir=self.repo,
@@ -119,7 +119,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
     def test_append_to_prompt_reaches_every_subtask(self) -> None:
         """A multi-``<task>`` prompt gets the suffix on EACH subtask."""
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "<task>first subtask body</task><task>second subtask body</task>",
             work_dir=self.repo,
@@ -146,7 +146,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
         """With ``system_prompt`` set, the suffix follows the replacement."""
         custom_base = "CUSTOM-BASE-SYSTEM-PROMPT-7805: call finish when done."
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "task with custom base and suffix",
             work_dir=self.repo,
@@ -183,7 +183,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
             ''',
         )
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "script appends to both prompts",
             work_dir=self.repo,
@@ -220,7 +220,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
             ''',
         )
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         result = sorcar.run(
             "script with broken add_to_prompt setting",
             work_dir=self.repo,
@@ -245,7 +245,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
         exercised by every other suite of this harness.
         """
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         self._raw_daemon_run({
             "appendToSystemPrompt": {"marker": "MALFORMED-SYS-3341"},
             "appendToPrompt": ["MALFORMED-PROMPT-3341"],
@@ -264,7 +264,7 @@ class AppendToPromptsApiTest(DaemonRunApiHarness):
         events must carry the corresponding suffix.
         """
         calls: list[dict[str, Any]] = []
-        self._install_executor_stub(calls)
+        self._record_sessions(calls)
         events: list[dict[str, Any]] = []
         self._raw_daemon_run(
             {

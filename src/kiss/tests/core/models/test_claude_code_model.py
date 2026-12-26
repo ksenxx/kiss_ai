@@ -19,8 +19,7 @@ from kiss.core.models.model import (
     _build_text_based_tools_prompt,
 )
 from kiss.core.models.model_info import MODEL_INFO, model
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
-from kiss.tests.core.models.test_cli_subprocess_lifecycle import install_cli
+from kiss.tests.core.models.test_cli_subprocess_lifecycle import healthy_turn, install_cli
 
 _has_claude = shutil.which("claude") is not None
 
@@ -43,14 +42,16 @@ class TestBuildPrompt:
 
 class TestGenerateAndProcessWithTools:
 
-    @pytest.mark.slow
-    def test_system_prompt_restored_when_originally_empty(self) -> None:
+    def test_system_prompt_restored_when_originally_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        install_cli(tmp_path, monkeypatch, "claude", healthy_turn("claude"))
         m = ClaudeCodeModel("cc/opus")
         m.initialize("test")
-        try:
-            m.generate_and_process_with_tools({"finish": lambda result: result})
-        except Exception:
-            pass
+        calls, content, _ = m.generate_and_process_with_tools(
+            {"finish": lambda result: result}
+        )
+        assert (calls, content) == ([], "hello")
         assert "system_instruction" not in m.model_config
 
 
@@ -545,23 +546,39 @@ class TestModelInfoEntries:
             assert MODEL_INFO[name].is_function_calling_supported
 
 
+_CLAUDE_OLDER_THAN_SAFE_MODE = """
+    import sys
+
+    if sys.argv[1:] == ["--version"]:
+        print("2.1.143 (Claude Code)")
+    elif "--safe-mode" in sys.argv:
+        sys.exit("error: unknown option '--safe-mode'")
+"""
+
+
+def test_a_live_test_skips_on_a_cli_older_than_an_option_of_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """``claude_live_billing`` skips, naming the CLI's version and the option it lacks.
+
+    claude 2.1.143 answers every turn ``error: unknown option
+    '--safe-mode'`` (the option came with 2.1.169), which failed the six
+    live ``cc/`` tests on a machine with that CLI (2026-12-25).  The
+    stand-in answers as that CLI does; with a key exported, nothing else
+    of the fixture skips.
+    """
+    install_cli(tmp_path, monkeypatch, "claude", _CLAUDE_OLDER_THAN_SAFE_MODE)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api-test")
+    with pytest.raises(pytest.skip.Exception, match=r"2\.1\.143 \(Claude Code\) .* --safe-mode "):
+        request.getfixturevalue("claude_live_billing")
+
+
 @requires_claude_cli
 @pytest.mark.slow
 @pytest.mark.live_cli
+@pytest.mark.usefixtures("claude_live_billing")
 class TestGenerateIntegration:
     """Integration tests that actually call the claude CLI."""
-
-    @pytest.fixture(autouse=True)
-    def _bill_the_api_key_when_not_logged_in(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Without a Claude login, run on ``ANTHROPIC_API_KEY`` or skip."""
-        from kiss.core.config import DEFAULT_CONFIG
-        from kiss.core.models.claude_code_model import claude_auth_status
-
-        if claude_auth_status()["loggedIn"]:
-            return
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            pytest.skip("claude is not logged in and ANTHROPIC_API_KEY is not set")
-        monkeypatch.setattr(DEFAULT_CONFIG, "claude_code_use_subscription", False)
 
     @pytest.mark.timeout(60)
     def test_generate_token_counts(self) -> None:

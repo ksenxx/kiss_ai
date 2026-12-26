@@ -12,7 +12,7 @@ be able to
 Wiring under test (all production code, no mocks of it): the server
 resolves a frontend viewer tab (subscribed to the sub-agent's task
 stream) to the sub-agent's task-keyed ``agent_state`` entry, which
-makes both ``_stop_task(viewer_tab)`` and ``_cmd_append_user_message``
+makes both a Stop of the viewer tab and ``_cmd_append_user_message``
 reach ONLY that sub-agent.  A sub-agent is a daemon sub-task with its
 own ``stop_event``, so stopping it leaves the parent's event untouched.
 """
@@ -20,36 +20,20 @@ own ``stop_event``, so stopping it leaves the parent's event untouched.
 from __future__ import annotations
 
 import threading
-from typing import Any
+
+import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import clear_agent_states
+from kiss.tests.server.conftest import make_capturing_server, stop_task
 
 
+@pytest.mark.usefixtures("clean_registry")
 class TestViewerTabResolvesToSubagent:
     """A frontend viewer tab subscribed to a sub-agent's task stream
     must resolve to the sub-agent's task-keyed agent state for both
     Stop and prompt injection."""
-
-    def setup_method(self) -> None:
-        clear_agent_states()
-
-    def teardown_method(self) -> None:
-        clear_agent_states()
-
-    def _make_server(self) -> tuple[AgentServer, list[dict[str, Any]]]:
-        server = AgentServer()
-        events: list[dict[str, Any]] = []
-        lock = threading.Lock()
-
-        def capture(event: dict[str, Any]) -> None:
-            with lock:
-                events.append(event)
-
-        server.printer.broadcast = capture  # type: ignore[assignment]
-        return server, events
 
     def _register_subagent(
         self, server: AgentServer, *, task_id: str, viewer_tab: str,
@@ -81,7 +65,7 @@ class TestViewerTabResolvesToSubagent:
         return parent, state
 
     def test_stop_on_viewer_tab_sets_only_subagent_event(self) -> None:
-        server, _events = self._make_server()
+        server, _events = make_capturing_server()
         parent, state = self._register_subagent(
             server, task_id="77", viewer_tab="viewer-tab",
         )
@@ -89,7 +73,7 @@ class TestViewerTabResolvesToSubagent:
             "a state with parent_task_id set must report is_subagent"
         )
         assert state.stop_event is not None
-        server._stop_task("viewer-tab")
+        stop_task(server, "viewer-tab")
         assert state.stop_event.is_set(), (
             "Stop on the sub-agent's chat tab must set the "
             "sub-agent's own stop event"
@@ -99,7 +83,7 @@ class TestViewerTabResolvesToSubagent:
         )
 
     def test_append_user_message_routes_to_subagent_queue(self) -> None:
-        server, events = self._make_server()
+        server, events = make_capturing_server()
         parent, state = self._register_subagent(
             server, task_id="77", viewer_tab="viewer-tab",
         )

@@ -20,6 +20,11 @@ import time
 def read_lines(conn: socket.socket, until: str, timeout: float = 5.0) -> list[str]:
     """Read CRLF lines from *conn* until one starts with *until*.
 
+    The connection is read one byte at a time, so nothing after the
+    matching line is consumed (the next call reads it, however TCP
+    coalesced the writes) and a line is decoded only once it is whole
+    (a UTF-8 character split between two segments stays one character).
+
     Args:
         conn: An accepted client connection.
         until: Prefix of the last line to read (e.g. ``"USER "``).
@@ -33,7 +38,7 @@ def read_lines(conn: socket.socket, until: str, timeout: float = 5.0) -> list[st
             *timeout* passed without a matching line.
     """
     deadline = time.monotonic() + timeout
-    buf = ""
+    buf = b""
     lines: list[str] = []
     while True:
         remaining = deadline - time.monotonic()
@@ -43,14 +48,15 @@ def read_lines(conn: socket.socket, until: str, timeout: float = 5.0) -> list[st
             )
         conn.settimeout(remaining)
         try:
-            chunk = conn.recv(4096).decode("utf-8", errors="replace")
+            byte = conn.recv(1)
         except TimeoutError:
             continue
-        if not chunk:
+        if not byte:
             raise AssertionError(f"connection closed before {until!r}; got {lines}")
-        buf += chunk
-        while "\r\n" in buf:
-            line, buf = buf.split("\r\n", 1)
+        buf += byte
+        if buf.endswith(b"\r\n"):
+            line = buf[:-2].decode("utf-8", errors="replace")
+            buf = b""
             lines.append(line)
             if line.startswith(until):
                 return lines

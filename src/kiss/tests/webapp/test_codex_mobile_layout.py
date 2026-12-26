@@ -38,10 +38,8 @@ to ``kiss.tests.server.test_codex_mobile_layout``):
 
 from __future__ import annotations
 
-import asyncio
 import re
 import ssl
-import threading
 import urllib.request
 from pathlib import Path
 
@@ -49,6 +47,7 @@ import pytest
 
 from kiss.tests.server.test_codex_mobile_layout import _build_html
 from kiss.tests.webapp.design_tokens import inline_design_tokens
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
 
 MEDIA_DIR = (
     Path(__file__).resolve().parents[2] / "webapp" / "media"
@@ -290,9 +289,12 @@ def _dark_palette_block() -> str:
 
 
 def test_codex_composer_card() -> None:
-    """Composer = a raised --surface2 (input.background) box with the
-    input hairline (--border-input), a 10px corner and the soft
-    --shadow-sm; focus darkens the hairline instead of adding a glow."""
+    """Composer = a capsule of raised glass (over --surface2,
+    input.background, where a palette has no glass) framed like every
+    text field (--border-field, which shows at 3:1 where the glass
+    hairline did not), a 20px corner and --shadow-md under a line of light;
+    focus fades in a glow and a ring on layers of their own, and
+    changes nothing of the box itself."""
     dark = _dark_palette_block()
     assert re.search(
         r"--surface2:\s*var\(--theme-input-background,\s*#1a212b\)", dark
@@ -306,37 +308,42 @@ def test_codex_composer_card() -> None:
     )
     assert m, "composer #input-container rule missing"
     composer = m.group(1)
-    assert "background: var(--surface2)" in composer, (
-        "composer surface must be themed via var(--surface2)"
+    assert "background: var(--glass-raised, var(--surface2))" in composer, (
+        "composer surface must be the raised glass, over var(--surface2)"
     )
-    assert "border: 1px solid var(--border-input)" in composer, (
-        "composer hairline must be themed via var(--border-input)"
+    assert "border: 1px solid var(--border-field)" in composer, (
+        "composer hairline must be a text field's, var(--border-field)"
     )
-    assert "border-radius: 10px" in composer, (
-        "10px composer radius missing"
+    assert "border-radius: 20px" in composer, (
+        "20px composer radius missing"
     )
     # The shadow is a design token, which inline_design_tokens expands:
     # read the token's name from the stylesheet as written.
     raw = re.search(
         r"body\.remote-chat #input-container\s*\{([^}]*)\}", _read_codex_css()
     )
-    assert raw and "box-shadow: var(--shadow-sm)" in raw.group(1), (
-        "composer must carry the soft --shadow-sm"
+    assert raw and "box-shadow: var(--shadow-md), var(--glass-highlight)" in raw.group(1), (
+        "composer must carry --shadow-md under its line of light"
     )
-    focus = re.search(
-        r"body\.remote-chat #input-container:focus-within\s*\{([^}]*)\}", css
+    assert not re.search(r"body\.remote-chat #input-container:focus-within\s*\{", css), (
+        "focus must not repaint the box"
     )
-    assert focus and "border-color: var(--border-hover)" in focus.group(1), (
-        "focus must darken the hairline"
+    layers = re.search(
+        r"body\.remote-chat #input-container:focus-within::before,\n"
+        r"body\.remote-chat #input-container:focus-within::after,[^{]*\{([^}]*)\}",
+        css,
     )
-    assert "box-shadow" not in focus.group(1), "focus must not add a glow"
+    assert layers and "opacity: 1" in layers.group(1), (
+        "focus must fade in the glow and the ring"
+    )
 
 
 def test_codex_circular_composer_controls() -> None:
-    """Composer controls are circles, 28px for a mouse and 36px for a
-    finger (``body.remote-mobile``); send is a --send-bg circle
-    in the theme's primary-button colours (button.background /
-    button.foreground, reached through --primary-bg / --primary-fg)."""
+    """Composer controls are circles, 28px for a mouse (Send 34px)
+    and 36px for a finger (``body.remote-mobile``); send is a circle
+    of the brand gradient over --send-bg, the theme's primary-button
+    colour (button.background / button.foreground, reached through
+    --primary-bg / --primary-fg)."""
     dark = _dark_palette_block()
     assert re.search(
         r"--primary-bg:\s*var\(--theme-button-background,\s*#4d9fff\)", dark
@@ -354,16 +361,16 @@ def test_codex_circular_composer_controls() -> None:
     m = re.search(r"body\.remote-chat #send-btn[^{]*\{([^}]*)\}", css)
     assert m, "#send-btn rule missing"
     send = m.group(1)
-    assert "background: var(--send-bg)" in send, (
-        "send button must be themed via var(--send-bg)"
+    assert "background: var(--grad-brand) var(--send-bg)" in send, (
+        "send button must be the brand gradient over var(--send-bg)"
     )
     # The circle is main.css's #send-btn radius, which the remote rule
     # keeps (the rule is shared with Send's twin, the fold button).
     main_css = inline_design_tokens((MEDIA_DIR / "main.css").read_text(encoding="utf-8"))
     main_send = re.search(r"(?m)^#send-btn,\n#input-drawer-btn \{([^}]*)\}", main_css)
     assert main_send and "border-radius: 50%" in main_send.group(1)
-    assert "width: 28px" in send and "height: 28px" in send, (
-        "28px circular send button size (a mouse's) missing"
+    assert "width: 34px" in send and "height: 34px" in send, (
+        "34px circular send button size (a mouse's) missing"
     )
     # A finger's size is one rule for the buttons of the composer's row,
     # Send among them.
@@ -376,14 +383,14 @@ def test_codex_circular_composer_controls() -> None:
 
 
 def test_codex_tab_chips_and_status() -> None:
-    """Tab chips are quiet 6px chips: no fill until hovered, the
+    """Tab chips are quiet 8px chips: no fill until hovered, the
     selection fill when active; the status row is restyled too."""
     css = inline_design_tokens(_read_codex_css())
     chip = re.search(
         r"body\.remote-chat #tab-bar \.chat-tab\s*\{([^}]*)\}", css
     )
     assert chip, "tab chip rule missing"
-    assert "border-radius: 6px" in chip.group(1), "tab chips must have 6px corners"
+    assert "border-radius: 8px" in chip.group(1), "tab chips must have 8px corners"
     assert "background: transparent" in chip.group(1)
     active = re.search(
         r"body\.remote-chat #tab-bar \.chat-tab\.active\s*\{([^}]*)\}", css
@@ -392,14 +399,6 @@ def test_codex_tab_chips_and_status() -> None:
         "the active chip must carry the selection fill"
     )
     assert "body.remote-chat #tab-status-bar" in css
-
-
-def test_task_panel_not_restyled_on_remote() -> None:
-    """The inline task panel (``.ev.task-panel``, the first event of
-    every task's thread) must keep main.css's look, the right-aligned
-    neutral user bubble, so remote-codex.css must not target it at all."""
-    css = re.sub(r"/\*.*?\*/", "", _read_codex_css(), flags=re.S)
-    assert "task-panel" not in css
 
 
 def test_codex_rounded_panels() -> None:
@@ -462,25 +461,6 @@ def test_muted_label_color_tokens_present() -> None:
     )
 
 
-def test_main_js_remote_desktop_wiring() -> None:
-    """main.js wires the desktop dock unconditionally (the remote webapp
-    is the only surface): the MobileSwipe install and a typeof-guarded
-    matchMedia('(min-width: 900px)') listener that adds/removes the
-    remote-desktop body class, with no remote-chat gate in front."""
-    js = (MEDIA_DIR / "main.js").read_text(encoding="utf-8")
-    assert "typeof window.matchMedia === 'function'" in js
-    mm = js.find("window.matchMedia('(min-width: 900px)')")
-    assert mm != -1
-    block = js[mm : mm + 2500]
-    assert "document.body.classList.add('remote-desktop')" in block
-    assert "document.body.classList.remove('remote-desktop')" in block
-    assert re.search(r"addEventListener\('change',\s*applyRemoteDesktop\)", block)
-    assert "window.MobileSwipe.install(document, onMobileSwipe" in js
-    assert "classList.contains('remote-chat')" not in js, (
-        "the desktop dock and swipe wiring must not be gated on remote-chat"
-    )
-
-
 def test_sidebar_resizer_in_chat_html() -> None:
     """chat.html ships an accessible resize handle for the history panel."""
     html = CHAT_HTML.read_text(encoding="utf-8")
@@ -534,97 +514,31 @@ def test_server_serves_codex_stylesheet_over_http(
     ``_process_request`` route rather than a look-alike test server.
     """
     from kiss.server.web_server import MEDIA_DIR as SRV_MEDIA
-    from kiss.server.web_server import RemoteAccessServer
-    from kiss.tests.local_ws import _generate_self_signed_cert
 
-    certfile = tmp_path / "cert.pem"
-    keyfile = tmp_path / "key.pem"
-    _generate_self_signed_cert(certfile, keyfile)
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-
-    def run_server() -> None:
-        async def scenario() -> None:
-            server = RemoteAccessServer(
-                host="127.0.0.1",
-                port=0,
-                work_dir=str(tmp_path),
-                certfile=str(certfile),
-                keyfile=str(keyfile),
-                url_file=tmp_path / "remote-url.json",
-                local_endpoint_file=tmp_path / "sorcar-local.json",
-            )
-            started = False
-            try:
-                await server.start_async()
-                started = True
-                assert server._ws_server is not None
-                state["port"] = next(
-                    iter(server._ws_server.sockets)
-                ).getsockname()[1]
-                ready.set()
-                while not done.is_set():
-                    await asyncio.sleep(0.02)
-            except BaseException as exc:
-                state["error"] = exc
-                ready.set()
-            finally:
-                if started:
-                    await server.stop_async()
-
-        asyncio.run(scenario())
-
-    thread = threading.Thread(target=run_server, daemon=True)
-    thread.start()
-    assert ready.wait(30), "RemoteAccessServer failed to start"
-    startup_error = state.get("error")
-    if isinstance(startup_error, BaseException):
-        raise AssertionError(
-            "RemoteAccessServer startup failed"
-        ) from startup_error
-    port = state["port"]
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
 
     def fetch(url: str) -> tuple[int, str, bytes]:
-        with urllib.request.urlopen(
-            url, timeout=10, context=context
-        ) as response:
+        with urllib.request.urlopen(url, timeout=10, context=context) as response:
             return (
                 response.status,
                 response.headers.get("Content-Type", ""),
                 response.read(),
             )
 
-    try:
-        status, content_type, page_bytes = fetch(
-            f"https://127.0.0.1:{port}/"
-        )
+    with live_remote_server(tmp_path) as port:
+        status, content_type, page_bytes = fetch(f"https://127.0.0.1:{port}/")
         assert status == 200
         assert "text/html" in content_type
         page = page_bytes.decode("utf-8")
-        m = re.search(
-            r'href="(/media/remote-codex\.css\?v=[0-9a-f]{16})"', page
-        )
+        m = re.search(r'href="(/media/remote-codex\.css\?v=[0-9a-f]{16})"', page)
         assert m, "served page must link remote-codex.css"
 
-        status, content_type, body = fetch(
-            f"https://127.0.0.1:{port}{m.group(1)}"
-        )
+        status, content_type, body = fetch(f"https://127.0.0.1:{port}{m.group(1)}")
         assert status == 200
         assert "text/css" in content_type
         assert body == (SRV_MEDIA / "remote-codex.css").read_bytes()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
-    thread_error = state.get("error")
-    if isinstance(thread_error, BaseException):
-        raise AssertionError(
-            "RemoteAccessServer thread failed"
-        ) from thread_error
 
 
 def test_media_url_cache_busts_codex_css() -> None:

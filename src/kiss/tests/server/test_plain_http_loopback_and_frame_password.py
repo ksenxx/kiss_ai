@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ipaddress
 import json
 import logging
 import os
@@ -50,25 +49,29 @@ import socket
 import ssl
 import struct
 import tempfile
-import time
+import threading
 import unittest
 import urllib.error
 import urllib.request
+from asyncio.selector_events import BaseSelectorEventLoop
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 from websockets.typing import Origin
 
 from kiss.agents.sorcar import local_endpoint
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.remote_password import generate_password
 from kiss.core.user_config import CONFIG_PATH, load_config, save_config
-from kiss.server.web_server import RemoteAccessServer
+from kiss.server.http_speed import GzipCache
+from kiss.server.web_server import RemoteAccessServer, _build_html
 from kiss.tests.conftest import posix_only
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
-from kiss.tests.server.test_install_problems_notice import _unpark
+from kiss.tests.server.conftest import find_free_port, lan_ip, no_verify_ssl
+from kiss.tests.server.pause import Pause, any_call, noted_on
 
 AUTH_OK = {"type": "auth_ok", "local": False, "echoesGeneration": True}
 """The daemon's ``auth_ok`` to a password or loopback client (``sorcar._auth_ok``)."""
@@ -76,14 +79,21 @@ AUTH_OK_LOCAL = {"type": "auth_ok", "local": True, "echoesGeneration": True}
 """The daemon's ``auth_ok`` to a client with the local token."""
 
 
-def _lan_ip() -> str | None:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("192.0.2.1", 9))
-            ip = str(sock.getsockname()[0])
-    except OSError:
-        return None
-    return None if ipaddress.ip_address(ip).is_loopback else ip
+def _unpark(held: int, fifo: Path, parked: Path) -> None:
+    """Let go of the reader parked on *fifo*; with none parked (*held* < 0),
+    move the FIFO out of a later reader's reach, then let go of one that got in."""
+    if held >= 0:
+        os.close(held)
+        return
+    with contextlib.suppress(OSError):
+        os.rename(fifo, parked)
+        os.close(os.open(parked, os.O_WRONLY | os.O_NONBLOCK))
+
+
+def _note_thread(threads: list[threading.Thread], _frame_locals: dict[str, Any]) -> bool:
+    """Note the calling thread and let it go on: a *matching* of :class:`Pause`."""
+    threads.append(threading.current_thread())
+    return False
 
 
 def _set_env(name: str, value: str | None) -> None:
@@ -101,9 +111,12 @@ class _ServerCase(IsolatedAsyncioTestCase):
         self._port = find_free_port()
         self._orig_config = CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
         save_config({"remote_password": self.password})
-        self._endpoint_file = Path(tempfile.mkdtemp()) / "sorcar-local.json"
+        # Removed after asyncTearDown has stopped the daemon.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self._endpoint_file = root / "sorcar-local.json"
+        (root / "work").mkdir()
         self._server = RemoteAccessServer(
-            host="0.0.0.0", port=self._port, work_dir=tempfile.mkdtemp(),
+            host="0.0.0.0", port=self._port, work_dir=str(root / "work"),
             use_tunnel=False, local_endpoint_file=self._endpoint_file,
         )
         await self._server.start_async()
@@ -136,14 +149,15 @@ class _ServerCase(IsolatedAsyncioTestCase):
     async def _recv(self, ws: Any) -> dict[str, Any]:
         """The next frame that is not one of the daemon's unsolicited broadcasts.
 
-        Those are ``update_available`` and ``seaCommands``, the SEA
-        command list sent when the registry's watcher ends a rescan
-        that changed it: its first one included, which on a loaded
-        machine is after the test's client connected.
+        Those are ``update_available``, the watchdog's ``heartbeat``
+        (every 15 s, to every registered socket) and ``seaCommands``,
+        the SEA command list sent when the registry's watcher ends a
+        rescan that changed it: its first one included, which on a
+        loaded machine is after the test's client connected.
         """
         while True:
             reply = dict(json.loads(await asyncio.wait_for(ws.recv(), timeout=10)))
-            if reply["type"] not in ("update_available", "seaCommands"):
+            if reply["type"] not in ("update_available", "heartbeat", "seaCommands"):
                 return reply
 
     def _token(self) -> str:
@@ -191,7 +205,7 @@ class TestPlainHttpLoopback(_ServerCase):
                     break
                 except ssl.SSLWantReadError:
                     raw.sendall(outgoing.read())
-                    incoming.write(raw.recv(65536))
+                    incoming.write(raw.recv(65536) or self.fail("closed in the TLS handshake"))
             # The client's Finished is still in ``outgoing``: send it, the
             # request and the close_notify as one TCP write.
             tls.write(b"HEAD / HTTP/1.1\r\nHost: kiss\r\n\r\n")
@@ -202,11 +216,18 @@ class TestPlainHttpLoopback(_ServerCase):
             while b"\r\n\r\n" not in reply:
                 data = raw.recv(65536)
                 if not data:
-                    break
+                    return reply
                 incoming.write(data)
-                with contextlib.suppress(ssl.SSLError):
-                    while True:
-                        reply += tls.read(65536)
+                while True:
+                    try:
+                        chunk = tls.read(65536)
+                    except ssl.SSLWantReadError:
+                        break  # the record is incomplete: read more of the socket
+                    except ssl.SSLZeroReturnError:
+                        return reply  # the server's close_notify
+                    if not chunk:
+                        return reply
+                    reply += chunk
             return reply
 
     def _note_refusal(self, record: logging.LogRecord) -> bool:
@@ -222,14 +243,16 @@ class TestPlainHttpLoopback(_ServerCase):
         incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         tls = no_verify_ssl().wrap_bio(incoming, outgoing, server_hostname="127.0.0.1")
         raw = socket.create_connection(("127.0.0.1", self._port), 10)
+        self.addCleanup(raw.close)
         raw.setblocking(False)
-        while True:
-            try:
-                tls.do_handshake()
-                break
-            except ssl.SSLWantReadError:
-                await loop.sock_sendall(raw, outgoing.read())
-                incoming.write(await loop.sock_recv(raw, 65536) or self.fail("TLS closed"))
+        async with asyncio.timeout(10):
+            while True:
+                try:
+                    tls.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    await loop.sock_sendall(raw, outgoing.read())
+                    incoming.write(await loop.sock_recv(raw, 65536) or self.fail("TLS closed"))
         tls.write(b"GET / HTTP/1.1\r\nHost: kiss\r\n\r\n")
         logger = logging.getLogger("kiss.server.web_server")
         self._refused = asyncio.Event()
@@ -237,7 +260,8 @@ class TestPlainHttpLoopback(_ServerCase):
         self.addCleanup(logger.removeFilter, self._note_refusal)
         with self.assertLogs(logger, "DEBUG") as logs:
             # One write (Finished + request) and a reset before the server's loop runs.
-            raw.send(outgoing.read())
+            data = outgoing.read()
+            self.assertEqual(raw.send(data), len(data))
             raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             raw.close()
             await asyncio.wait_for(self._refused.wait(), 10)
@@ -249,8 +273,16 @@ class TestPlainHttpLoopback(_ServerCase):
         servers = (self._server._ws_server, self._server._ws_loopback_server)
         return [c for s in servers if s is not None for c in s.handlers]
 
+    def _leave(self, raw: socket.socket, graceful: bool) -> None:
+        """End the client side of *raw*: a FIN when *graceful*, else a reset."""
+        if graceful:
+            raw.shutdown(socket.SHUT_WR)
+        else:
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            raw.close()
+
     async def _leave_a_page_load(
-        self, headers: bytes = b"", *, graceful: bool = False, render_first: bool = False,
+        self, headers: bytes = b"", *, graceful: bool = False, stage: str = "render",
     ) -> None:
         """Ask for the page, leave before it is answered, and check that nothing is logged.
 
@@ -258,12 +290,14 @@ class TestPlainHttpLoopback(_ServerCase):
         connection it wrote to was closed already.  The render parks
         on a FIFO (the bundled tricks: a writer opens once a reader
         waits); the client then leaves with a FIN (*graceful*) or a
-        reset.  With *render_first* the render is let go first and the
-        loop held while it finishes, so its result is queued ahead of
-        the client's leaving, which then reaches the daemon one step
-        of the handshake later.
+        reset, at *stage*: ``"render"`` while the render is parked,
+        ``"gzip"`` while the rendered page's compression is held in
+        its thread, ``"ready"`` with the loop held from the render's
+        release until the render's result is queued on it, ahead of
+        the leaving, which then reaches the daemon one step of the
+        handshake later.
         """
-        fifo = Path(tempfile.mkdtemp()) / "INJECTIONS.md"
+        fifo = Path(self.enterContext(tempfile.TemporaryDirectory())) / "INJECTIONS.md"
         parked = fifo.with_name("parked")
         os.mkfifo(fifo)
         self.addCleanup(_set_env, "KISS_INJECTIONS_PATH", os.environ.get("KISS_INJECTIONS_PATH"))
@@ -271,29 +305,41 @@ class TestPlainHttpLoopback(_ServerCase):
         loop = asyncio.get_running_loop()
         raw = socket.create_connection(("127.0.0.1", self._port), 10)
         self.addCleanup(raw.close)
-        raw.sendall(b"GET / HTTP/1.1\r\nHost: kiss\r\n" + headers + b"\r\n")
+        render_threads: list[threading.Thread] = []
         held, deadline = -1, loop.time() + 30
         with self.assertNoLogs("websockets.server", "ERROR"):
             try:
-                while held < 0:
-                    self.assertLess(loop.time(), deadline, "the page was never rendered")
-                    try:
-                        held = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-                    except OSError:
-                        await asyncio.sleep(0.02)
+                with Pause(_build_html.__code__, partial(_note_thread, render_threads)):
+                    raw.sendall(b"GET / HTTP/1.1\r\nHost: kiss\r\n" + headers + b"\r\n")
+                    while held < 0:
+                        self.assertLess(loop.time(), deadline, "the page was never rendered")
+                        try:
+                            held = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                        except OSError:
+                            await asyncio.sleep(0.02)
                 os.rename(fifo, parked)
                 (connection,) = self._handlers()
-                if render_first:
-                    os.close(held)
-                    held = -1
-                if graceful:
-                    raw.shutdown(socket.SHUT_WR)
+                (render_thread,) = render_threads
+                if stage == "ready":
+                    queued = threading.Event()
+                    write_to_self = vars(BaseSelectorEventLoop)["_write_to_self"].__code__
+                    with Pause(write_to_self, partial(noted_on, render_thread, queued)):
+                        os.close(held)
+                        held = -1
+                        self._leave(raw, graceful)
+                        # Blocks the loop: the render's call_soon_threadsafe wakes it.
+                        self.assertTrue(queued.wait(10), "the render never finished")
+                elif stage == "gzip":
+                    with Pause(GzipCache.compress.__code__, any_call) as gzip:
+                        os.close(held)
+                        held = -1
+                        self.assertTrue(await asyncio.to_thread(gzip.paused.wait, 10))
+                        self._leave(raw, graceful)
+                        await asyncio.wait_for(
+                            asyncio.shield(connection.connection_lost_waiter), 10,
+                        )
                 else:
-                    raw.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                    raw.close()
-                if render_first:
-                    time.sleep(1)
-                else:
+                    self._leave(raw, graceful)
                     await asyncio.wait_for(asyncio.shield(connection.connection_lost_waiter), 10)
             finally:
                 _unpark(held, fifo, parked)
@@ -311,16 +357,16 @@ class TestPlainHttpLoopback(_ServerCase):
     @unittest.skipUnless(hasattr(os, "mkfifo"), "the hold is a FIFO")
     async def test_a_client_gone_while_its_page_is_compressed_is_not_answered(self) -> None:
         """The reset reaches the daemon after the render, while the gzip runs in its thread."""
-        await self._leave_a_page_load(b"Accept-Encoding: gzip\r\n", render_first=True)
+        await self._leave_a_page_load(b"Accept-Encoding: gzip\r\n", stage="gzip")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "the hold is a FIFO")
     async def test_a_client_that_closed_as_its_page_was_ready_is_not_answered(self) -> None:
         """A FIN ends it too: ``websockets``' side is closed a loop turn before the loss."""
-        await self._leave_a_page_load(graceful=True, render_first=True)
+        await self._leave_a_page_load(graceful=True, stage="ready")
 
     async def test_plain_http_from_lan_peer_is_refused(self) -> None:
         """A non-loopback peer gets 400 before the app is served in the clear."""
-        ip = _lan_ip()
+        ip = lan_ip()
         if ip is None:
             self.skipTest("machine has no non-loopback interface")
         reply = await asyncio.to_thread(
@@ -473,7 +519,7 @@ class TestLoopbackNeedsNoPassword(_ServerCase):
 
     async def test_lan_peer_still_needs_the_password(self) -> None:
         """A non-loopback peer is not a browser on this machine."""
-        ip = _lan_ip()
+        ip = lan_ip()
         if ip is None:
             self.skipTest("machine has no non-loopback interface")
         async with connect(f"wss://{ip}:{self._port}/ws", ssl=no_verify_ssl()) as ws:
@@ -495,9 +541,12 @@ class TestLocalOnlyDaemonUnchanged(IsolatedAsyncioTestCase):
     async def test_loopback_browser_is_refused(self) -> None:
         orig = CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
         save_config({"remote_password": "Correct-Horse-Battery-1"})
-        endpoint_file = Path(tempfile.mkdtemp()) / "sorcar-local.json"
+        # Removed after the ``finally`` below has stopped the daemon.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        endpoint_file = root / "sorcar-local.json"
+        (root / "work").mkdir()
         server = RemoteAccessServer(
-            host="127.0.0.1", port=0, work_dir=tempfile.mkdtemp(),
+            host="127.0.0.1", port=0, work_dir=str(root / "work"),
             use_tunnel=False, local_endpoint_file=endpoint_file,
         )
         await server.start_private_async()
@@ -605,13 +654,16 @@ class TestFramePassword(_ServerCase):
     async def test_frame_without_password_closes_socket(self) -> None:
         for bad in ({}, {"password": "wrong"}, {"password": 42}):
             ws = await self._authed()
-            await ws.send(json.dumps({"type": "ping", **bad}))
-            reply = await self._recv(ws)
-            self.assertEqual(reply["type"], "error", bad)
-            self.assertEqual(reply["code"], "auth_failed", bad)
-            with self.assertRaises(Exception):
-                await asyncio.wait_for(ws.recv(), timeout=10)
-            await ws.close()
+            try:
+                await ws.send(json.dumps({"type": "ping", **bad}))
+                reply = await self._recv(ws)
+                self.assertEqual(reply["type"], "error", bad)
+                self.assertEqual(reply["code"], "auth_failed", bad)
+                # A timeout is no ConnectionClosed: a silent open socket fails.
+                with self.assertRaises(ConnectionClosed, msg=bad):
+                    await asyncio.wait_for(ws.recv(), timeout=10)
+            finally:
+                await ws.close()
 
     async def test_rotated_password_shuts_session_out(self) -> None:
         """install.sh re-run (new password on disk) stops the old session at its next frame."""

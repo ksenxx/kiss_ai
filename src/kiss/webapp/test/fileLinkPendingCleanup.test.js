@@ -20,14 +20,10 @@
 'use strict';
 
 const assert = require('assert');
-const {send, clickTab} = require('./simplify2_harness');
-const {
-  makeWorkDirPage,
-  pendingCounts,
-  checkPathCommands,
-  findLinks,
-  findMissing,
-} = require('./file_link_helpers');
+const {send} = require('./simplify2_harness');
+const links = require('./file_link_helpers');
+const {makeWorkDirPage, pendingCounts, checkPathCommands} = links;
+const {findLinks, findMissing, twoTabsWithPendingLinks, sendToolResult} = links;
 
 const WORK_DIR = '/tmp/kiss-link-cleanup';
 
@@ -48,17 +44,6 @@ function leaveAndRetire(win, tabId) {
   assert.ok(!isOpen(win, tabId), `tab ${tabId} must have been retired`);
 }
 
-// A tool_result whose body mentions a file path: the ordinary way a
-// candidate span is born.
-function sendToolResult(win, tabId, content) {
-  send(win, {
-    type: 'tool_result',
-    content,
-    tabId,
-    workDir: WORK_DIR,
-  });
-}
-
 // A dropped connection is the one case where the reply can never come.
 // Until it was handled, the in-flight key survived the outage and every
 // later panel mentioning that path sent nothing at all.
@@ -66,7 +51,7 @@ function testLostReplyDoesNotWedgeThePathForEver() {
   const {win, posted} = makeWorkDirPage(WORK_DIR);
   const tabId = win._testApi.getActiveTabId();
 
-  sendToolResult(win, tabId, 'wrote ./src/foo.py');
+  sendToolResult(win, tabId, 'wrote ./src/foo.py', WORK_DIR);
   assert.deepStrictEqual(
     checkPathCommands(posted).map(c => c.paths),
     [['./src/foo.py']],
@@ -77,7 +62,7 @@ function testLostReplyDoesNotWedgeThePathForEver() {
   // No second request is needed -- the one reply resolves both spans --
   // so this must stay deduped.
   posted.length = 0;
-  sendToolResult(win, tabId, 'read ./src/foo.py again');
+  sendToolResult(win, tabId, 'read ./src/foo.py again', WORK_DIR);
   assert.deepStrictEqual(
     checkPathCommands(posted),
     [],
@@ -89,12 +74,16 @@ function testLostReplyDoesNotWedgeThePathForEver() {
   send(win, {type: 'daemonStatus', connected: false});
   posted.length = 0;
   send(win, {type: 'daemonStatus', connected: true});
-  assert.strictEqual(checkPathCommands(posted).length, 1, 'precondition: reissued');
+  assert.strictEqual(
+    checkPathCommands(posted).length,
+    1,
+    'precondition: reissued',
+  );
 
   // That reissue is itself in flight now, so a later panel mentioning
   // the same path is deduped against it rather than asking a third time.
   posted.length = 0;
-  sendToolResult(win, tabId, 'and ./src/foo.py once more');
+  sendToolResult(win, tabId, 'and ./src/foo.py once more', WORK_DIR);
   assert.deepStrictEqual(
     checkPathCommands(posted),
     [],
@@ -125,7 +114,7 @@ function testClosingATabReleasesItsPendingSpans() {
 
   // Twenty panels in the tab, none of them ever answered.
   for (let i = 0; i < 20; i += 1) {
-    sendToolResult(win, tabB, `touched ./src/gen${i}.py`);
+    sendToolResult(win, tabB, `touched ./src/gen${i}.py`, WORK_DIR);
   }
   const before = pendingCounts(win);
   assert.strictEqual(before.spans, 20, 'twenty spans must be waiting');
@@ -150,67 +139,79 @@ function testClosingATabReleasesItsPendingSpans() {
   console.log('  ok - closing a tab releases its pending file links');
 }
 
-function testClearingATranscriptReleasesItsPendingSpans() {
+// A transcript reset by `clear` (a new task starts in the tab) or by
+// `showWelcome` (the tab goes back to the welcome screen) discards its
+// spans, in a background tab and in the one on screen alike.
+function testResettingATranscriptReleasesItsPendingSpans(type) {
   const {win} = makeWorkDirPage(WORK_DIR);
-  const tabA = win._testApi.getActiveTabId();
-  win._testApi.createNewTab();
-  const tabB = win._testApi.getActiveTabId();
-  clickTab(win, tabA);
-
-  sendToolResult(win, tabA, 'visible ./src/a.py');
-  sendToolResult(win, tabB, 'hidden ./src/b.py');
-  assert.strictEqual(
-    pendingCounts(win).spans,
-    2,
+  const {first, second} = twoTabsWithPendingLinks(win, WORK_DIR);
+  assert.deepStrictEqual(
+    pendingCounts(win),
+    {spans: 2, checks: 2},
     'both tabs must have a span waiting',
   );
 
-  // A new task starts in the hidden tab: its transcript is discarded.
-  send(win, {type: 'clear', tabId: tabB});
+  send(win, {type, tabId: second});
   assert.deepStrictEqual(
     pendingCounts(win),
     {spans: 1, checks: 1},
-    "clearing a background tab must release exactly that tab's spans",
+    `${type} of a background tab must release exactly that tab's spans`,
   );
 
-  // ...and now in the visible one.
-  send(win, {type: 'clear', tabId: tabA});
+  send(win, {type, tabId: first});
   assert.deepStrictEqual(
     pendingCounts(win),
     {spans: 0, checks: 0},
-    'clearing the visible transcript must release its spans too',
+    `${type} of the visible tab must release its spans too`,
   );
   win.close();
-  console.log('  ok - clearing a transcript releases its pending file links');
+  console.log(`  ok - ${type} releases the pending file links of its tab`);
 }
 
-function testShowWelcomeReleasesPendingSpans() {
-  const {win} = makeWorkDirPage(WORK_DIR);
-  const tabA = win._testApi.getActiveTabId();
-  win._testApi.createNewTab();
-  const tabB = win._testApi.getActiveTabId();
-  clickTab(win, tabA);
-
-  sendToolResult(win, tabA, 'visible ./src/a.py');
-  sendToolResult(win, tabB, 'hidden ./src/b.py');
-
-  send(win, {type: 'showWelcome', tabId: tabB});
-  assert.deepStrictEqual(
-    pendingCounts(win),
-    {spans: 1, checks: 1},
-    'resetting a background tab to the welcome screen must release its ' +
-      'spans',
+// Audit 2026-12-21 (P260-13): a panel the transcript loses for good
+// (an early prompt the authoritative one rewrites, a session's result
+// the merged one replaces) takes its spans out of the registry: no
+// reply could promote them, and a reconnect must not ask about them
+// again.
+function testPanelsRemovedForGoodReleaseTheirSpans() {
+  const {win, posted} = makeWorkDirPage(WORK_DIR);
+  const tabId = win._testApi.getActiveTabId();
+  send(win, {type: 'prompt', text: 'see ./src/early.py', early: true, tabId});
+  send(win, {type: 'prompt', text: 'see ./src/final.py', tabId});
+  send(win, {
+    type: 'result',
+    success: true,
+    is_continue: true,
+    summary: 'handoff ./src/handoff.py',
+    tabId,
+  });
+  send(win, {
+    type: 'result',
+    success: true,
+    summary:
+      '<h3>Previous Session 1</h3><p>handoff</p>\n\n---\n\n' +
+      '<p>done ./src/done.py</p>',
+    tabId,
+  });
+  assert.strictEqual(
+    pendingCounts(win).spans,
+    2,
+    'only the spans still in the transcript wait for a reply',
   );
-
-  send(win, {type: 'showWelcome', tabId: tabA});
+  const before = checkPathCommands(posted).length;
+  send(win, {type: 'daemonStatus', connected: false});
+  send(win, {type: 'daemonStatus', connected: true});
+  const reissued = checkPathCommands(posted)
+    .slice(before)
+    .flatMap(c => c.paths)
+    .sort();
   assert.deepStrictEqual(
-    pendingCounts(win),
-    {spans: 0, checks: 0},
-    'resetting the visible tab to the welcome screen must release its ' +
-      'spans',
+    reissued,
+    ['./src/done.py', './src/final.py'],
+    'a reconnect asks only about the paths still on screen',
   );
   win.close();
-  console.log('  ok - showWelcome releases pending file links');
+  console.log('  ok - panels removed for good release their file links');
 }
 
 // An ordinary answered round trip emptying both sets is the tail of
@@ -226,7 +227,8 @@ function testAReplacedTranscriptIgnoresTheOldCheckReply(oldExists) {
   const tabId = win._testApi.getActiveTabId();
   const file = WORK_DIR + '/report.txt';
   send(win, {type: 'prompt', text: file, tabId});
-  const asks = () => checkPathCommands(posted).filter(c => c.paths.includes(file));
+  const asks = () =>
+    checkPathCommands(posted).filter(c => c.paths.includes(file));
   assert.strictEqual(asks().length, 1);
   send(win, {
     type: 'task_events',
@@ -248,7 +250,7 @@ function testAReplacedTranscriptIgnoresTheOldCheckReply(oldExists) {
   assert.deepStrictEqual(
     pendingCounts(win),
     {spans: 1, checks: 1},
-    'BUG - the old check\'s reply settled the replacement\'s span',
+    "BUG - the old check's reply settled the replacement's span",
   );
   reply(asks()[1], !oldExists);
   assert.deepStrictEqual(pendingCounts(win), {spans: 0, checks: 0});
@@ -256,14 +258,14 @@ function testAReplacedTranscriptIgnoresTheOldCheckReply(oldExists) {
   assert.strictEqual(findMissing(win, file).length, oldExists ? 1 : 0);
   // The replacement's own reply was the last word: a later check of
   // the path (another panel) is answered normally.
-  sendToolResult(win, tabId, 'again ' + file);
+  sendToolResult(win, tabId, 'again ' + file, WORK_DIR);
   assert.strictEqual(asks().length, 3);
   reply(asks()[2], true);
   assert.deepStrictEqual(pendingCounts(win), {spans: 0, checks: 0});
   assert.strictEqual(findLinks(win, file).length, oldExists ? 1 : 2);
   win.close();
   console.log(
-    '  ok - a replaced transcript ignores the old check\'s reply (old ' +
+    "  ok - a replaced transcript ignores the old check's reply (old " +
       (oldExists ? 'positive' : 'negative') +
       ')',
   );
@@ -272,8 +274,9 @@ function testAReplacedTranscriptIgnoresTheOldCheckReply(oldExists) {
 function main() {
   testLostReplyDoesNotWedgeThePathForEver();
   testClosingATabReleasesItsPendingSpans();
-  testClearingATranscriptReleasesItsPendingSpans();
-  testShowWelcomeReleasesPendingSpans();
+  testResettingATranscriptReleasesItsPendingSpans('clear');
+  testResettingATranscriptReleasesItsPendingSpans('showWelcome');
+  testPanelsRemovedForGoodReleaseTheirSpans();
   testAReplacedTranscriptIgnoresTheOldCheckReply(true);
   testAReplacedTranscriptIgnoresTheOldCheckReply(false);
   console.log('fileLinkPendingCleanup.test.js: all tests passed');

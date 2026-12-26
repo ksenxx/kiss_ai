@@ -58,7 +58,6 @@ from kiss.server.web_server import (
 from kiss.tests.local_ws import _generate_self_signed_cert
 from kiss.tests.server.conftest import (
     FORWARDED_VISITOR,
-    find_free_port,
     no_verify_ssl,
     redirect_persistence,
     restore_persistence,
@@ -69,10 +68,15 @@ class _ServerTestBase(IsolatedAsyncioTestCase):
     """Shared real-server setup/teardown for the bug-hunt tests."""
 
     async def asyncSetUp(self) -> None:
+        # Every resource gets its cleanup as soon as it exists: cleanups
+        # run (last first) even when asyncSetUp raises or a later cleanup
+        # fails.  The CONFIG_DIR/CONFIG_PATH overrides are dropped by the
+        # autouse ``_isolated_shared_config`` fixture.
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt-ws-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
         self.saved = redirect_persistence(self.tmpdir)
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
+        self.addCleanup(restore_persistence, self.saved)
+        self.addCleanup(th._close_thread_db)
         vc.CONFIG_DIR = Path(self.tmpdir) / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
 
@@ -80,37 +84,23 @@ class _ServerTestBase(IsolatedAsyncioTestCase):
         keyfile = Path(self.tmpdir) / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
 
-        self.port = find_free_port()
-        self.url = f"wss://127.0.0.1:{self.port}/ws"
         self.ctx = no_verify_ssl()
         self.server = RemoteAccessServer(
             host="127.0.0.1",
-            port=self.port,
+            port=0,
             certfile=str(certfile),
             keyfile=str(keyfile),
             url_file=Path(self.tmpdir) / "remote-url.json",
             local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-        self._sockets: list[ClientConnection] = []
-
-    async def asyncTearDown(self) -> None:
-        for ws in self._sockets:
-            try:
-                await ws.close()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.url = f"wss://127.0.0.1:{self.server.port}/ws"
 
     async def _connect(self, password: str = "") -> ClientConnection:
         """Open one WSS connection (as a forwarded visitor) and send an auth attempt."""
         ws = await connect(self.url, ssl=self.ctx, additional_headers=FORWARDED_VISITOR)
-        self._sockets.append(ws)
+        self.addAsyncCleanup(ws.close)
         await ws.send(json.dumps({"type": "auth", "password": password}))
         return ws
 
@@ -225,7 +215,7 @@ class AuthFailureRegistryGrowthTest(_ServerTestBase):
         )
 
         ws = await connect(self.url, ssl=self.ctx, additional_headers=FORWARDED_VISITOR)
-        self._sockets.append(ws)
+        self.addAsyncCleanup(ws.close)
         try:
             await ws.send(json.dumps({"type": "auth", "password": "s3cret"}))
         except Exception:

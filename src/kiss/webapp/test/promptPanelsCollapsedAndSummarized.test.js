@@ -25,18 +25,18 @@ const {
   // The running task without its prompt echo: the tests here send their
   // own prompts.
   openRunningTask,
+  answerCheckPaths,
 } = require('./simplify2_harness');
-const {sendStep} = require('./prompt_step_helpers');
+const {sendStep, topLevel} = require('./prompt_step_helpers');
 
-function makePage() {
-  // Markdown rendering, so a prompt can show a picture.
-  const {win, posted} = buildPage({extraScripts: ['marked.min.js']});
+function makePage(beforeScripts) {
+  // Markdown rendering is loaded, as in the served page.
+  const {win, posted} = buildPage({
+    extraScripts: ['marked.min.js'],
+    beforeScripts,
+  });
   loadMainCss(win);
   return {win, posted};
-}
-
-function topLevel(win) {
-  return Array.from(output(win).children).filter(el => el.id !== 'welcome');
 }
 
 /** What each of *els* is: its first two class names. */
@@ -250,15 +250,38 @@ function testFirstSummaryFoldsPromptsEvenWhenUserUnfoldedThem() {
   );
 }
 
-function testPromptWithImageIsFoldedUnderSummary() {
-  const {win, posted} = makePage();
-  openRunningTask(win, posted, 'Picture prompt');
-  send(win, {
-    type: 'prompt',
-    text: 'Look at this ![shot](data:image/png;base64,iVBORw0KGgo=)',
-  });
+// What a prompt may hold that Markdown would read as markup: tags it
+// names, a list, a fence, underscores, a picture, an entity.
+const ODD_TEXT = [
+  'Keep notes in <scratch dir>, not in <pre><code> or my_own_file.',
+  '- first',
+  '- second',
+  '```',
+  'mv /tmp/a.txt  /tmp/b.txt',
+  '```',
+  '    indented &amp; ![shot](data:image/png;base64,iVBORw0KGgo=)',
+].join('\n');
+
+function testPromptPanelsShowTheirTextAsItWasSent() {
+  // The daemon says that the files a prompt names exist.
+  const {win, posted} = makePage(answerCheckPaths);
+  openRunningTask(win, posted, 'Odd prompt');
+  // The early text of a prompt is replaced by the one that was sent.
+  send(win, {type: 'prompt', text: '**early**', early: true});
+  send(win, {type: 'system_prompt', text: ODD_TEXT});
+  send(win, {type: 'prompt', text: ODD_TEXT});
   const pr = output(win).querySelector('.ev.prompt');
-  assert.ok(pr.querySelector('img'), 'the prompt shows its image');
+  for (const cls of ['system-prompt', 'prompt']) {
+    const body = output(win).querySelector('.' + cls + '-body');
+    assert.strictEqual(body.textContent, ODD_TEXT, cls + ': every character');
+    // Its file names open their files; nothing else is an element.
+    assert.deepStrictEqual(
+      Array.from(body.querySelectorAll('*'), el => el.textContent),
+      ['/tmp/a.txt', '/tmp/b.txt'],
+    );
+    assert.ok(!body.classList.contains('md-body'), cls + ': no Markdown');
+  }
+  assert.strictEqual(output(win).querySelectorAll('.ev.prompt').length, 1);
   assert.ok(pr.classList.contains('collapsed'), 'and still starts folded');
   sendStep(win, 1);
   send(win, {type: 'tool_call', name: 'summary', description: 'one step'});
@@ -266,7 +289,7 @@ function testPromptWithImageIsFoldedUnderSummary() {
   assert.strictEqual(
     pr.parentElement,
     summary.querySelector(':scope > .summary-sub'),
-    'a prompt is adopted even when it shows a picture',
+    'the prompt is adopted by the summary',
   );
   assert.strictEqual(
     summary.nextElementSibling,
@@ -274,9 +297,7 @@ function testPromptWithImageIsFoldedUnderSummary() {
     'nothing is moved after the summary',
   );
   win.close();
-  console.log(
-    '  ok - a prompt showing an image is folded under the summary too',
-  );
+  console.log('  ok - the prompt panels show their text as it was sent');
 }
 
 function testSteerMessageStaysOutsideWhilePromptEchoFolds() {
@@ -387,7 +408,7 @@ const TESTS = [
   testUserCanUnfoldAndRefold,
   testFirstSummaryFoldsPromptsUnderIt,
   testFirstSummaryFoldsPromptsEvenWhenUserUnfoldedThem,
-  testPromptWithImageIsFoldedUnderSummary,
+  testPromptPanelsShowTheirTextAsItWasSent,
   testSteerMessageStaysOutsideWhilePromptEchoFolds,
   testReplayOfRunningTaskFoldsPromptsUnderSummary,
   testFinishedTaskFoldsEverythingIntoTrajectory,

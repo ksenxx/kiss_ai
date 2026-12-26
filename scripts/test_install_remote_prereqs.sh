@@ -49,7 +49,9 @@ pass "a host with git, curl, tar, python3 and ssh is left alone (exit 0)"
 
 # --- Test 2: root in a real debian:13 container --------------------------------
 if docker info >/dev/null 2>&1; then
-    OUT=$(docker run --rm -i debian:13 bash -c \
+    # The container belongs to the docker daemon, not to this script's process group: the
+    # deadline inside it ends it (and --rm removes it) before the pytest wrapper's 600 s.
+    OUT=$(docker run --rm -i debian:13 timeout -k 10 500 bash -c \
             'cat > /tmp/prereqs.sh; command -v git && exit 99; bash /tmp/prereqs.sh && command -v git curl python3 ssh' \
             < "$SCRIPT" 2>&1) || fail "the real install in debian:13 failed (rc $?):
 $OUT"

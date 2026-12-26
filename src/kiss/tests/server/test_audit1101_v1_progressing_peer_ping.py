@@ -62,6 +62,8 @@ import kiss.server.web_server as ws_mod
 from kiss.core.user_config import CONFIG_PATH, save_config
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server.conftest import find_free_port
+from kiss.tests.server.parallel_agent_harness import override_attribute
+from kiss.tests.server.test_audit1016_server_web_stalled_peer_ping import _restore_config
 
 
 def _loopback_rcvbuf() -> int:
@@ -75,6 +77,8 @@ def _loopback_rcvbuf() -> int:
     reader's pace are sized from this.
     """
     with socket.socket() as listener, socket.socket() as client:
+        listener.settimeout(10)
+        client.settimeout(10)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
@@ -84,10 +88,13 @@ def _loopback_rcvbuf() -> int:
 
 
 class _SlowSocket(socket.socket):
-    """A socket whose owner reads at most *rate* bytes a second, counted from its first read.
+    """A socket whose owner reads at most *rate* bytes a second once :meth:`pace` was called.
 
-    A read takes what the pace has allowed since the last one, so a
-    reader that woke up late catches up instead of falling behind.
+    Before that it reads at full speed (the handshake, the auth reply).
+    A paced read takes what the pace has allowed since the last one, so
+    a reader that woke up late catches up instead of falling behind,
+    and the transfer cannot end before its size over *rate* has passed
+    since :meth:`pace`, however the threads are scheduled.
     """
 
     def __init__(self, rate: int) -> None:
@@ -96,14 +103,24 @@ class _SlowSocket(socket.socket):
         self.started = 0.0
         self.taken = 0
 
+    def pace(self) -> None:
+        """Start the pace now: from here on reads take *rate* bytes a second."""
+        self.started = time.monotonic()
+
     def recv(self, size: int, flags: int = 0) -> bytes:
         if not self.started:
-            self.started = time.monotonic()
+            return super().recv(size, flags)
         while (allowed := int((time.monotonic() - self.started) * self.rate) - self.taken) < 1:
             time.sleep(1 / 64)
         data = super().recv(min(size, allowed), flags)
         self.taken += len(data)
         return data
+
+
+def _shutdown(sock: socket.socket) -> None:
+    """Shut *sock* down both ways, ending a read blocked on it; ignore a closed one."""
+    with contextlib.suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
 
 
 @unittest.skipIf(
@@ -116,17 +133,24 @@ class TestProgressingPeerPing(IsolatedAsyncioTestCase):
     """A peer reading eight receive buffers a second keeps its connection through a ping."""
 
     async def asyncSetUp(self) -> None:
-        self.rcvbuf = _loopback_rcvbuf()
+        self.rcvbuf = await asyncio.to_thread(_loopback_rcvbuf)
         self.payload = base64.b64encode(os.urandom(18 * self.rcvbuf)).decode("ascii")
         self.port = find_free_port()
-        self._orig_config = CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None
+        self.addCleanup(
+            _restore_config, CONFIG_PATH.read_text() if CONFIG_PATH.exists() else None,
+        )
         save_config({"remote_password": ""})
+        work_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(work_dir.cleanup)
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, work_dir=tempfile.mkdtemp(), use_tunnel=False,
+            host="127.0.0.1", port=self.port, work_dir=work_dir.name, use_tunnel=False,
         )
         self.server._printer._send_timeout = 0.5
-        self._orig_pong_timeout = ws_mod._WS_PING_TIMEOUT
-        ws_mod._WS_PING_TIMEOUT = 1.0
+        # Cleanups, not asyncTearDown: a setup that fails halfway skips
+        # the teardown, and the module-wide timeout and the half-started
+        # server must not outlive the test.
+        override_attribute(self, ws_mod, "_WS_PING_TIMEOUT", 1.0)
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
         for task in (self.server._version_check_task, self.server._watchdog_task):
             if task is not None:
@@ -134,33 +158,26 @@ class TestProgressingPeerPing(IsolatedAsyncioTestCase):
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
-    async def asyncTearDown(self) -> None:
-        ws_mod._WS_PING_TIMEOUT = self._orig_pong_timeout
-        await self.server.stop_async()
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
     def _read_slowly(
-        self, results: list[str], authed: threading.Event, release: threading.Event,
+        self, sock: _SlowSocket, results: list[str], authed: threading.Event,
+        release: threading.Event,
     ) -> None:
-        """Read one big frame, then wait for the heartbeat behind the pong.
+        """Read one big frame on *sock*, then wait for the heartbeat behind the pong.
 
-        The connection stays open until *release* is set, so the test
-        can look at the server's side of it first.
+        The whole run is bounded by one 30 s deadline; the connection
+        stays open until *release* is set, so the test can look at the
+        server's side of it first.
         """
-        sock = _SlowSocket(8 * self.rcvbuf)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
-        sock.connect(("127.0.0.1", self.port))
+        deadline = time.monotonic() + 30
         try:
+            sock.connect(("127.0.0.1", self.port))
             with connect(
                 f"ws://127.0.0.1:{self.port}/ws", sock=sock, ping_interval=None,
-                compression=None, max_size=None, close_timeout=0.2,
+                compression=None, max_size=None, close_timeout=0.2, open_timeout=10,
             ) as client:
                 client.send(json.dumps({"type": "auth", "password": ""}))
                 while True:
-                    wire = client.recv(timeout=20)
+                    wire = client.recv(timeout=max(deadline - time.monotonic(), 0))
                     assert isinstance(wire, str), "the daemon sends text frames"
                     frame = json.loads(wire)
                     if frame.get("type") == "auth_ok":
@@ -177,19 +194,54 @@ class TestProgressingPeerPing(IsolatedAsyncioTestCase):
     async def test_ping_during_a_slow_transfer_keeps_the_peer(self) -> None:
         results: list[str] = []
         authed, release = threading.Event(), threading.Event()
+        sock = _SlowSocket(8 * self.rcvbuf)
+        sock.settimeout(10)  # the connect; the handshake sets its own
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
         reader = asyncio.create_task(
-            asyncio.to_thread(self._read_slowly, results, authed, release),
+            asyncio.to_thread(self._read_slowly, sock, results, authed, release),
         )
+        # Cleanups run last-in first-out: release and shut the reader's
+        # socket down (which ends any read it is in), then join it.
+        self.addAsyncCleanup(asyncio.wait_for, reader, 10)
+        self.addCleanup(sock.close)
+        self.addCleanup(_shutdown, sock)
         self.addCleanup(release.set)
-        self.assertTrue(await asyncio.to_thread(authed.wait, 10))
+        self.assertTrue(await asyncio.to_thread(authed.wait, 10), results)
         assert self.server._ws_server is not None
         endpoint = next(iter(self.server._ws_server.connections))
+        # The frame is 24 receive buffers read at 8 a second from here on,
+        # so the transfer lasts at least 3 s whatever the scheduling.
+        sock.pace()
         self.server._printer.broadcast({"type": "notice", "text": self.payload})
-        await asyncio.sleep(0.3)  # the frame is queued, the reader is on its way
+        # The ping must go out behind the frame: wait until this endpoint
+        # holds more than a receive buffer of it unsent.
+        queued_by = time.monotonic() + 5
+        while (
+            ws_mod._unsent_bytes(endpoint.transport) <= self.rcvbuf
+            and time.monotonic() < queued_by
+        ):
+            await asyncio.sleep(0.01)
+        self.assertGreater(
+            ws_mod._unsent_bytes(endpoint.transport), self.rcvbuf,
+            "the notice never queued at the endpoint",
+        )
         started = time.monotonic()
         await asyncio.wait_for(self.server._watchdog_ping_clients(), 20)
         tick = time.monotonic() - started
         self.assertLess(tick, ws_mod._WS_PING_TIMEOUT + 1, "the tick waited for the slow ping")
+        # The ping is now queued behind the transfer: let a whole
+        # shortened pong timeout pass while the transfer is still going.
+        await asyncio.sleep(max(started + ws_mod._WS_PING_TIMEOUT - time.monotonic(), 0))
+        ping = self.server._ping_tasks.get(endpoint)
+        assert ping is not None, "the tick never pinged the endpoint"
+        self.assertFalse(ping.done(), "the ping was not pending behind the transfer")
+        self.assertGreater(
+            ws_mod._unsent_bytes(endpoint.transport), 0,
+            "the transfer ended before the ping's timeout passed",
+        )
+        self.assertNotIn(
+            "complete", results, "the transfer ended before the ping's timeout passed",
+        )
         deadline = time.monotonic() + 20
         while len(results) < 2 and time.monotonic() < deadline:
             await asyncio.sleep(0.05)

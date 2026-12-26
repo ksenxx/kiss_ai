@@ -54,6 +54,8 @@ const {
   finishTask,
   advance,
   tool,
+  named,
+  setHidden,
   askCall,
   ask,
   askDone,
@@ -383,17 +385,36 @@ test('a running task reads as the Live card, its Trajectory line and its current
     'the Trajectory line stands right after the Live card',
   );
 
-  // The end of the task: its text, its Trajectory and its result, as
-  // without the mode.  The Task Info line stays, under the Trajectory.
-  finishTask(page);
-  const all = inSight(page);
-  assert.strictEqual(all.length, 3);
-  assert.strictEqual(row(all[1]), 'Trajectory 5 events');
-  assert.ok(all[2].classList.contains('rc'), 'the result follows');
-  assert.strictEqual(taskInfo(page).previousElementSibling, traj);
-  assert.strictEqual(trajectory(page), traj, 'the same Trajectory panel');
-  assert.strictEqual(card(page), null, 'the card goes with the run');
-  assert.ok(!page.O.classList.contains('compact-mode'));
+  // The result of the task ends the view: its text, its Trajectory
+  // and its result, as without the mode.  The Task Info line stays,
+  // under the Trajectory, with the lines of a task that is over.
+  send(win, {type: 'result', summary: '<p>done</p>', success: true, tabId});
+  const over = () => {
+    const all = inSight(page);
+    assert.strictEqual(all.length, 3);
+    assert.strictEqual(row(all[1]), 'Trajectory 5 events');
+    assert.ok(all[2].classList.contains('rc'), 'the result follows');
+    assert.strictEqual(taskInfo(page).previousElementSibling, traj);
+    assert.strictEqual(timeline(page).previousElementSibling, taskInfo(page));
+    assert.strictEqual(trajectory(page), traj, 'the same Trajectory panel');
+    assert.strictEqual(card(page), null, 'the card goes with the view');
+    assert.ok(!page.O.classList.contains('compact-mode'));
+    return page.O.innerHTML;
+  };
+  const answered = over();
+  assert.ok(win.document.body.classList.contains('task-running'), 'the task runs on');
+  // What the daemon says before the task ends does not bring the view
+  // back, and the end of the task changes nothing in the transcript.
+  send(win, {type: 'usage_info', total_tokens: 10, cost: '$0.0100', tabId});
+  assert.strictEqual(over(), answered);
+  // Nor does a look at another chat: the tab comes back with the
+  // same rows (its Time row is the restore's own).
+  win._testApi.createNewTab();
+  win._testApi.switchToTab(tabId);
+  over();
+  send(win, {type: 'task_done', tabId});
+  send(win, {type: 'status', running: false, tabId});
+  over();
 });
 
 test('the Live card tells the time, the estimate, the figures and the progress report', () => {
@@ -474,6 +495,77 @@ test('the Live card tells the time, the estimate, the figures and the progress r
   assert.strictEqual(card(page).report, 'No idea how long.');
   update(page, {content: ''});
   assert.strictEqual(card(page).report, NO_REPORT);
+});
+
+/** The picture requests the page has posted, oldest first. */
+function pictureAsks(page) {
+  return ofType(page.posted, 'openFile').filter(m => /^img-\d+$/.test(m.token));
+}
+
+/** The daemon's answer to the picture request *ask*: a PNG of *base64*. */
+function pictureSent(page, ask, base64) {
+  send(page.win, {
+    type: 'fileContent',
+    path: '/w/' + ask.path,
+    name: ask.path,
+    tabId: ask.tabId,
+    token: ask.token,
+    binary: true,
+    mime: 'image/png',
+    base64,
+  });
+}
+
+// P256-5 / P256-8 audit 2026-12-21: the card kept the picture of the
+// tab before when the next tab's report had the same markup, and every
+// report's pictures were read twice, for the card and for Task Info.
+test("the report's pictures are read once for the card and Task Info, and anew for each tab", () => {
+  const page = makePage({stored: 'on'});
+  const {win, tabId} = page;
+  const plot = '<p><img src="plot.png" alt="Plot"></p>';
+  const cardImg = () => win.document.querySelector('#compact-live img');
+  startTask(page);
+  send(win, {type: 'task_settings', tabId, settings: {task_id: 't1'}});
+  advance(page, 1000);
+  update(page, {content: plot});
+  const asks = pictureAsks(page);
+  assert.strictEqual(asks.length, 1, 'BUG - each view read the picture');
+  assert.deepStrictEqual([asks[0].path, asks[0].tabId], ['plot.png', tabId]);
+  pictureSent(page, asks[0], 'AAAA');
+  const views = Array.from(win.document.querySelectorAll('img[alt="Plot"]'));
+  assert.strictEqual(views.length, 2);
+  for (const img of views)
+    assert.strictEqual(img.getAttribute('src'), 'data:image/png;base64,AAAA');
+
+  // Another tab's report of the same markup names that task's file:
+  // the card shows no picture of the first tab's while it is read.
+  win._testApi.createNewTab();
+  const second = win._testApi.getActiveTabId();
+  startTask(page, second);
+  send(win, {type: 'task_settings', tabId: second, settings: {task_id: 't2'}});
+  advance(page, 1000);
+  update(page, {content: plot, taskId: 't2'});
+  const ask = pictureAsks(page)[1];
+  assert.strictEqual(pictureAsks(page).length, 2);
+  assert.strictEqual(ask.tabId, second);
+  assert.strictEqual(cardImg().getAttribute('src'), null, "BUG - the first tab's picture");
+  pictureSent(page, ask, 'BBBB');
+  assert.strictEqual(cardImg().getAttribute('src'), 'data:image/png;base64,BBBB');
+
+  // Back on the first tab its kept report, of the same markup, shows
+  // its own picture in both views, never the second tab's.
+  win._testApi.switchToTab(tabId);
+  assert.notStrictEqual(
+    cardImg().getAttribute('src'),
+    'data:image/png;base64,BBBB',
+    "BUG - the card kept the second tab's picture",
+  );
+  const back = pictureAsks(page).slice(-1)[0];
+  assert.strictEqual(pictureAsks(page).length, 3);
+  assert.strictEqual(back.tabId, tabId);
+  pictureSent(page, back, 'CCCC');
+  for (const img of win.document.querySelectorAll('img[alt="Plot"]'))
+    assert.strictEqual(img.getAttribute('src'), 'data:image/png;base64,CCCC');
 });
 
 test('without the mode a running task reads as before and polls nothing', () => {
@@ -1710,19 +1802,26 @@ test('the result of a session that ended to continue is under the Trajectory lin
   assert.ok(!isDisplayed(win, handed));
 
   // A second session that ends so joins the first.  The result that
-  // ends the task is the task's: it is in sight when it comes.
+  // ends the task is the task's: it is in sight when it comes, in the
+  // place of the results of the sessions before it, and the view ends
+  // with it.
   nextSession(page, 'Two files are read.');
   tool(page, 3);
   assert.deepStrictEqual(shape(page), ['#compact-live', 'Trajectory 8 events', 'Thinking']);
   send(win, {type: 'result', summary: '<p>All read.</p>', success: true, tabId: page.tabId});
-  const results = page.O.querySelectorAll(':scope > .rc');
-  assert.strictEqual(results.length, 3);
-  assert.ok(!isDisplayed(win, results[0]) && !isDisplayed(win, results[1]));
-  assert.ok(isDisplayed(win, results[2]));
-  assert.ok(!results[2].classList.contains('compact-folded'));
+  const last = () => {
+    const results = page.O.querySelectorAll(':scope > .rc');
+    assert.strictEqual(results.length, 1);
+    assert.ok(isDisplayed(win, results[0]));
+    assert.strictEqual(results[0].querySelector('.rc-body').textContent, 'All read.');
+    assert.ok(!page.O.classList.contains('compact-mode'));
+    return inSight(page).map(row);
+  };
+  const answered = last();
+  assert.strictEqual(answered[1], 'Trajectory 6 events');
 
-  // The merged result of the sessions takes the place of every
-  // session's own, the ones under the line too.
+  // The merged result of the sessions takes that result's place: the
+  // transcript reads as before.
   send(win, {
     type: 'result',
     summary:
@@ -1731,12 +1830,7 @@ test('the result of a session that ended to continue is under the Trajectory lin
     success: true,
     tabId: page.tabId,
   });
-  assert.strictEqual(page.O.querySelectorAll(':scope > .rc').length, 1);
-  assert.deepStrictEqual(shape(page).slice(0, 3), [
-    '#compact-live',
-    'Trajectory 5 events',
-    'Read f3.txt',
-  ]);
+  assert.deepStrictEqual(last(), answered);
 
   // A task stopped in a later session reads as it does without the
   // mode: its Trajectory holds the events, and the result of the
@@ -1809,15 +1903,33 @@ test('a complex task goes into the mode with its first progress report, and the 
   const asked = pollCount(page);
   advance(page, MIN);
   assert.strictEqual(pollCount(page), asked);
-  // The next task of the tab starts as tasks start, and goes into the
-  // mode with its own first report.
+  // The reader's word holds for the next task of the tab: nothing
+  // asks for its progress, and its first report, which the open Task
+  // Info line asked for, leaves it as the reader has it.
   finishTask(page);
   startTask(page);
-  assert.strictEqual(card(page), null);
   settings(page, {task_id: 't2'});
+  assert.strictEqual(pollCount(page), asked);
+  toggleInfo(page);
   update(page, {content: 'The second task has started.', taskId: 't2'});
-  assert.strictEqual(btn.getAttribute('aria-checked'), 'true');
-  assert.strictEqual(card(page).report, 'The second task has started.');
+  assert.strictEqual(btn.getAttribute('aria-checked'), 'false');
+  assert.strictEqual(card(page), null);
+
+  // The switch a report made is its task's alone: the next task of
+  // the tab starts as tasks start, and goes into the mode with its
+  // own first report.
+  const next = makePage();
+  startTask(next);
+  settings(next, {});
+  update(next, {content: 'Half of the files are read.'});
+  assert.strictEqual(next.btn.getAttribute('aria-checked'), 'true');
+  finishTask(next);
+  startTask(next);
+  assert.strictEqual(card(next), null);
+  settings(next, {task_id: 't2'});
+  update(next, {content: 'The second task has started.', taskId: 't2'});
+  assert.strictEqual(next.btn.getAttribute('aria-checked'), 'true');
+  assert.strictEqual(card(next).report, 'The second task has started.');
 });
 
 test('a simple task, and one the reader took out of the mode, stay as they are', () => {
@@ -2037,14 +2149,6 @@ function timelineAsks(page) {
   return ofType(page.posted, 'getTaskTimeline');
 }
 
-/** Hide the page (its browser tab is in the background), or show it again. */
-function setHidden(page, hidden) {
-  Object.defineProperty(page.win.document, 'hidden', {
-    configurable: true,
-    get: () => hidden,
-  });
-}
-
 /** The page's last request for a timeline. */
 function lastTimelineAsk(page) {
   const asks = timelineAsks(page);
@@ -2071,17 +2175,6 @@ function chart(page) {
   const [scheme, b64] = img.getAttribute('src').split(',');
   assert.strictEqual(scheme, 'data:image/svg+xml;base64');
   return Buffer.from(b64, 'base64').toString('utf8');
-}
-
-/** An event of the running task that tells its id, as the daemon's do. */
-function named(page, taskId, tabId) {
-  send(page.win, {
-    type: 'tool_call',
-    name: 'Read',
-    path: 'named.txt',
-    tabId: tabId || page.tabId,
-    taskId,
-  });
 }
 
 test("the Timeline line opens to the chart of the task's sub-agents, drawn anew every half minute", () => {
@@ -2315,26 +2408,35 @@ test('the Timeline line is the transcript on screen\'s: it goes with the tab, th
   assert.strictEqual(chart(page), '<svg>first tab</svg>');
   assert.strictEqual(timelineAsks(page).length, 7);
 
-  // A task that runs on another machine is asked of that machine.
+  // A task that runs on another machine is asked of that machine, at
+  // once.  A task id names a task of one machine: the chart of this
+  // machine's task t1 is not the other's, nor is a late answer to it.
+  const local = lastTimelineAsk(page);
   send(win, {type: 'tabMachine', tabId, machine: 'gpu-box'});
+  assert.strictEqual(chart(page), LOADING, 'BUG - the other machine\'s chart');
+  assert.strictEqual(lastTimelineAsk(page).machine, 'gpu-box');
+  assert.strictEqual(lastTimelineAsk(page).taskId, 't1');
+  assert.strictEqual(timelineAsks(page).length, 8);
+  drawn(page, local, {svg: '<svg>this machine</svg>'});
+  assert.strictEqual(chart(page), LOADING);
   advance(page, TIMELINE_MS);
   assert.strictEqual(lastTimelineAsk(page).machine, 'gpu-box');
-  assert.strictEqual(timelineAsks(page).length, 8);
+  assert.strictEqual(timelineAsks(page).length, 9);
 
   // While the daemon is away nothing is asked, nor while nobody looks
   // at the page: the first request after that asks again.
   send(win, {type: 'daemonStatus', connected: false});
   advance(page, 2 * TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 8);
+  assert.strictEqual(timelineAsks(page).length, 9);
   send(win, {type: 'daemonStatus', connected: true});
   advance(page, TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 9);
+  assert.strictEqual(timelineAsks(page).length, 10);
   setHidden(page, true);
   advance(page, 2 * TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 9);
+  assert.strictEqual(timelineAsks(page).length, 10);
   setHidden(page, false);
   advance(page, TIMELINE_MS);
-  assert.strictEqual(timelineAsks(page).length, 10);
+  assert.strictEqual(timelineAsks(page).length, 11);
 
   // A task that takes the tab starts with the line folded.
   replaceTask(page);
@@ -2343,7 +2445,7 @@ test('the Timeline line is the transcript on screen\'s: it goes with the tab, th
   click(win, timelineHeader(page));
   assert.strictEqual(chart(page), LOADING);
   assert.strictEqual(lastTimelineAsk(page).taskId, 't3');
-  assert.strictEqual(timelineAsks(page).length, 11);
+  assert.strictEqual(timelineAsks(page).length, 12);
   drawn(page, lastTimelineAsk(page), {svg: '<svg>as it ran</svg>'});
 
   // The end of the task takes the card and leaves the line, open as
@@ -2354,7 +2456,7 @@ test('the Timeline line is the transcript on screen\'s: it goes with the tab, th
   assert.deepStrictEqual(shape(page), ['Trajectory 2 events', 'Resultdone']);
   assert.strictEqual(row(timeline(page)), 'open: Timeline');
   assert.strictEqual(chart(page), '<svg>as it ran</svg>');
-  assert.strictEqual(timelineAsks(page).length, 12);
+  assert.strictEqual(timelineAsks(page).length, 13);
   assert.strictEqual(lastTimelineAsk(page).taskId, 't3');
 });
 

@@ -37,9 +37,39 @@ function testAutocommitDoneAppendsResultPanel() {
   console.log('  ok - autocommit_done appends its result panel');
 }
 
+// A session replayed from the task history renders its saved commit
+// outcome the same way: the result panel, and no progress line left.
+function testReplayedAutocommitDoneRendersItsResult() {
+  const {win} = makePage({beforeScripts: stubRaf});
+  send(win, {
+    type: 'task_events',
+    tabId: win._testApi.getActiveTabId(),
+    task_id: '7',
+    task: 'commit it',
+    events: [
+      {type: 'prompt', text: 'commit it'},
+      {type: 'worktree_progress', message: 'Committing\u2026'},
+      {type: 'autocommit_done', success: true, committed: true, message: 'Committed: replayed'},
+    ],
+  });
+  const results = Array.from(win.document.querySelectorAll('#output .wt-result-ok'));
+  assert.ok(
+    results.some(el => (el.textContent || '').includes('Committed: replayed')),
+    'the replayed commit outcome must render as a result panel',
+  );
+  assert.strictEqual(
+    win.document.querySelector('#output .wt-progress'),
+    null,
+    'the replayed outcome must remove the progress line',
+  );
+  win.close();
+  console.log('  ok - a replayed autocommit_done renders its result panel');
+}
+
 try {
   testAutocommitDoneAppendsResultPanel();
-  console.log('1 passed, 0 failed');
+  testReplayedAutocommitDoneRendersItsResult();
+  console.log('2 passed, 0 failed');
 } catch (err) {
   console.error(err && err.stack ? err.stack : String(err));
   process.exit(1);

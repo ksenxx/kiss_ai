@@ -15,9 +15,6 @@ newline-delimited surface of ``asyncio.open_unix_connection``:
 ``reader.readline()`` returns one event per frame with a trailing
 newline (``b""`` once the connection is closed).  Keeping that surface
 means a test written against the former Unix socket reads the same.
-
-:func:`open_remote_connection` opens the same listener as a browser
-would (password ``auth``), for tests that need a non-local peer.
 """
 
 from __future__ import annotations
@@ -26,7 +23,10 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import ssl
+import tempfile
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -47,13 +47,9 @@ class LocalReader:
     def __init__(self, ws: ClientConnection) -> None:
         self._ws = ws
         self._eof = False
-        self._pending: bytes = b""
 
     async def readline(self) -> bytes:
         """Return the next event as ``json + b"\\n"``, or ``b""`` at EOF."""
-        if self._pending:
-            line, self._pending = self._pending, b""
-            return line
         if self._eof:
             return b""
         try:
@@ -63,18 +59,6 @@ class LocalReader:
             return b""
         data = message.encode("utf-8") if isinstance(message, str) else bytes(message)
         return data + b"\n"
-
-    async def read(self, n: int = -1) -> bytes:
-        """Return up to *n* bytes of the next event line (``-1``: the whole line)."""
-        line = await self.readline()
-        if n < 0 or n >= len(line):
-            return line
-        self._pending = line[n:]
-        return line[:n]
-
-    def at_eof(self) -> bool:
-        """Whether the connection has closed and nothing is buffered."""
-        return self._eof and not self._pending
 
 
 class LocalWriter:
@@ -120,30 +104,9 @@ class LocalWriter:
         self._closing = True
         asyncio.ensure_future(self._ws.close())
 
-    def is_closing(self) -> bool:
-        """Whether :meth:`close` has been called."""
-        return self._closing
-
     async def wait_closed(self) -> None:
         """Wait for the closing handshake to finish."""
         await self._ws.wait_closed()
-
-    def get_extra_info(self, name: str, default: Any = None) -> Any:
-        """Mirror ``StreamWriter.get_extra_info`` for the underlying transport."""
-        transport = getattr(self._ws, "transport", None)
-        if transport is None:
-            return default
-        return transport.get_extra_info(name, default)
-
-    @property
-    def transport(self) -> Any:
-        """The underlying asyncio transport."""
-        return getattr(self._ws, "transport", None)
-
-    @property
-    def connection(self) -> ClientConnection:
-        """The raw ``websockets`` connection (for protocol-level tests)."""
-        return self._ws
 
 
 def _endpoint_file(server_or_path: Any) -> Path:
@@ -174,6 +137,8 @@ async def connect_local(
     Raises:
         ConnectionError: When the endpoint file is missing or the daemon
             does not accept the token as local.
+        TimeoutError: When the daemon does not answer ``auth`` within
+            *open_timeout*.  The connection is closed on every failure.
     """
     path = _endpoint_file(server_or_path)
     endpoint = local_endpoint.read_endpoint(path)
@@ -187,11 +152,14 @@ async def connect_local(
         compression=None,
         max_size=max_size,
     )
-    await ws.send(json.dumps({"type": "auth", "token": endpoint.token}))
-    reply = json.loads(await asyncio.wait_for(ws.recv(), open_timeout))
-    if reply.get("type") != "auth_ok" or not reply.get("local"):
+    try:
+        await ws.send(json.dumps({"type": "auth", "token": endpoint.token}))
+        reply = json.loads(await asyncio.wait_for(ws.recv(), open_timeout))
+        if reply.get("type") != "auth_ok" or not reply.get("local"):
+            raise ConnectionError(f"local auth rejected: {reply!r}")
+    except BaseException:
         await ws.close()
-        raise ConnectionError(f"local auth rejected: {reply!r}")
+        raise
     return ws
 
 
@@ -219,38 +187,6 @@ async def open_local_connection(
         open_timeout=open_timeout,
     )
     return LocalReader(ws), LocalWriter(ws)
-
-
-async def open_remote_connection(
-    server: Any,
-    password: str = "",
-    *,
-    max_size: int | None = _DEFAULT_MAX_SIZE,
-) -> ClientConnection:
-    """Connect to *server*'s listener the way a browser does.
-
-    Sends the password ``auth`` frame and returns the raw connection
-    after ``auth_ok``.
-
-    Args:
-        server: The ``RemoteAccessServer`` under test.
-        password: The remote password to present (empty by default).
-        max_size: Largest incoming frame accepted.
-
-    Returns:
-        The raw ``websockets`` connection.
-    """
-    endpoint = local_endpoint.read_endpoint(Path(server._local_endpoint_file))
-    assert endpoint is not None, "daemon endpoint file missing"
-    ssl_ctx = local_endpoint.client_ssl_context(endpoint)
-    ws = await connect(
-        endpoint.url, ssl=ssl_ctx, compression=None, max_size=max_size,
-        close_timeout=2.0,
-    )
-    await ws.send(json.dumps({"type": "auth", "password": password}))
-    reply = json.loads(await asyncio.wait_for(ws.recv(), 10.0))
-    assert reply.get("type") == "auth_ok", reply
-    return ws
 
 
 def _generate_self_signed_cert(
@@ -354,3 +290,73 @@ async def fake_daemon(
             yield path
         finally:
             server.close(close_connections=True)
+
+
+class ThreadedFakeDaemon:
+    """A :func:`fake_daemon` served on an event loop of its own thread.
+
+    For tests whose client under test (``daemon_client.run``) blocks the
+    test thread.  Subclasses implement :meth:`_handle`, and set the
+    attributes it reads before calling ``super().__init__``: the server
+    is up when the constructor returns.  The thread owns the loop from
+    the start: a failed start is re-raised by the constructor after the
+    thread ended, and :meth:`close` stops the server, verifies the
+    thread ended (the loop is closed on it) and removes the temp dir.
+    """
+
+    def __init__(self, prefix: str) -> None:
+        """Start serving in a new temp dir named *prefix*; return once it is up."""
+        self._dir = Path(tempfile.mkdtemp(prefix=prefix))
+        self.endpoint_file = self._dir / "sorcar-local.json"
+        self._ready = threading.Event()
+        self._error: BaseException | None = None
+        self._closed = asyncio.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        try:
+            self._loop = asyncio.new_event_loop()
+            try:
+                self._thread.start()
+            except BaseException:
+                self._loop.close()
+                raise
+        except BaseException:  # nothing serves yet: clean up here
+            shutil.rmtree(self._dir, ignore_errors=True)
+            raise
+        try:
+            if not self._ready.wait(30) or self._error is not None:
+                raise AssertionError("the daemon stand-in never came up") from self._error
+        except BaseException:  # also an interrupt of the wait: stop the started thread
+            self.close()
+            raise
+
+    def _run(self) -> None:
+        """Serve on this thread's loop until :meth:`close`, then close the loop here."""
+        try:
+            self._loop.run_until_complete(self._serve())
+        except BaseException as exc:  # noqa: BLE001 -- re-raised by __init__
+            self._error = exc
+        finally:
+            self._ready.set()
+            self._loop.close()
+            # Also when :meth:`close` gave up waiting for this thread.
+            shutil.rmtree(self._dir, ignore_errors=True)
+
+    async def _serve(self) -> None:
+        """Keep the stand-in up until :meth:`close`."""
+        async with fake_daemon(self._dir, self._handle, endpoint_file=self.endpoint_file):
+            self._ready.set()
+            await self._closed.wait()
+
+    async def _handle(self, ws: ServerConnection) -> None:
+        """Serve one authenticated client connection."""
+        raise NotImplementedError
+
+    def close(self) -> None:
+        """Stop serving, close every connection and remove the temp dir (idempotent)."""
+        try:
+            self._loop.call_soon_threadsafe(self._closed.set)
+        except RuntimeError:  # the loop already ended (a failed start, a second close)
+            pass
+        self._thread.join(timeout=30)
+        assert not self._thread.is_alive(), "the daemon stand-in did not stop"
+        shutil.rmtree(self._dir, ignore_errors=True)

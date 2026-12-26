@@ -31,39 +31,21 @@ the tab — and must emit NOTHING for the viewer tab.
 from __future__ import annotations
 
 import os
-import shutil
 import tempfile
-import textwrap
-import time
+import threading
 from pathlib import Path
 from typing import Any
 from unittest import TestCase
 
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import wait_for
 from kiss.tests.server._memory_printer import MemoryPrinter
-
-_BLOCKING_SCRIPT = textwrap.dedent(
-    """
-    import pathlib
-    import time
-
-    from kiss.agents.seas.base.base_sea import BaseSea
-
-    _DIR = pathlib.Path(__file__).resolve().parent
-
-
-    class Sea(BaseSea):
-        def settings(self, settings):
-            \"\"\"Block until released, then raise (the task ends in setup).\"\"\"
-            (_DIR / "entered-{marker}").write_text("1", encoding="utf-8")
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                if (_DIR / "release-{marker}").exists():
-                    raise RuntimeError("released")
-                time.sleep(0.02)
-            raise RuntimeError("timed out waiting for the release")
-    """
+from kiss.tests.server.parallel_agent_harness import (
+    blocking_sea_script,
+    join_workers,
+    parked_worker,
+    rmtree_when_drained,
 )
 
 
@@ -74,23 +56,21 @@ class TestViewerStatusNewerRun(TestCase):
         os.environ.setdefault("KISS_WORKDIR", "/tmp")
         agent_state.agent_states.clear()
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-audit0903-newer-run-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(rmtree_when_drained, self.tmp)
         self.work_dir = self.tmp / "wd"
         self.work_dir.mkdir()
         self.printer = MemoryPrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.work_dir)
+        # Cleanups run last-first: release both gates, then join the
+        # workers pinned while parked, then remove the directory.
+        self.workers: list[threading.Thread] = []
+        self.addCleanup(join_workers, self.workers, 90.0)
+        self.addCleanup(self._release_gates)
 
-    def tearDown(self) -> None:
+    def _release_gates(self) -> None:
         for marker in ("old", "new"):
             (self.tmp / f"release-{marker}").write_text("1", encoding="utf-8")
-        deadline = time.monotonic() + 90
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        agent_state.agent_states.clear()
 
     def _statuses(self, tab_id: str) -> list[dict[str, Any]]:
         return [
@@ -99,18 +79,12 @@ class TestViewerStatusNewerRun(TestCase):
             if ev.get("type") == "status" and ev.get("tabId") == tab_id
         ]
 
-    def _wait(self, predicate: Any, timeout: float) -> bool:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if predicate():
-                return True
-            time.sleep(0.02)
-        return False
-
-    def _start_parked_run(self, tab_id: str, chat_id: str, marker: str) -> None:
+    def _start_parked_run(self, tab_id: str, chat_id: str, marker: str) -> threading.Thread:
+        """Start a run parked in its SEA getter and return its pinned worker."""
         script = self.tmp / f"agent-{marker}.py"
         script.write_text(
-            _BLOCKING_SCRIPT.format(marker=marker), encoding="utf-8",
+            blocking_sea_script(entered=f"entered-{marker}", release=f"release-{marker}"),
+            encoding="utf-8",
         )
         self.server._cmd_run({
             "type": "run",
@@ -124,13 +98,16 @@ class TestViewerStatusNewerRun(TestCase):
             "seaPath": str(script),
         })
         self.assertTrue(
-            self._wait((self.tmp / f"entered-{marker}").exists, 30.0),
+            wait_for((self.tmp / f"entered-{marker}").exists, 30.0),
             f"run {marker} never reached the SEA getter",
         )
+        worker = parked_worker(tab_id)
+        self.workers.append(worker)
+        return worker
 
     def test_stale_replay_status_is_suppressed_for_newer_run(self) -> None:
         launcher, viewer = "old-launcher", "viewer-tab"
-        self._start_parked_run(launcher, "chat-old", "old")
+        old_worker = self._start_parked_run(launcher, "chat-old", "old")
         with self.server._state_lock:
             old_state = agent_state.find_by_tab(launcher)
         self.assertIsNotNone(old_state)
@@ -144,12 +121,12 @@ class TestViewerStatusNewerRun(TestCase):
         )
 
         # A NEWER run starts on the very same viewer tab.
-        self._start_parked_run(viewer, "chat-new", "new")
+        new_worker = self._start_parked_run(viewer, "chat-new", "new")
 
         # The old task ends while the viewer owns the newer run.
         (self.tmp / "release-old").write_text("1", encoding="utf-8")
         self.assertTrue(
-            self._wait(
+            wait_for(
                 lambda: any(
                     e.get("running") is False
                     for e in self._statuses(launcher)
@@ -158,6 +135,10 @@ class TestViewerStatusNewerRun(TestCase):
             ),
             "the old run never broadcast its terminal status",
         )
+        # Its viewer fan-out follows the launcher's status: inspect the
+        # viewer only once the old worker has finished sending.
+        old_worker.join(timeout=30)
+        self.assertFalse(old_worker.is_alive(), "the old run's worker never ended")
         # The end fan-out must not have flipped the busy viewer either
         # (its guard predates this fix and must keep holding).
         self.assertFalse(
@@ -200,7 +181,7 @@ class TestViewerStatusNewerRun(TestCase):
         # The newer run keeps running untouched and ends normally.
         (self.tmp / "release-new").write_text("1", encoding="utf-8")
         self.assertTrue(
-            self._wait(
+            wait_for(
                 lambda: any(
                     e.get("running") is False
                     for e in self._statuses(viewer)
@@ -209,6 +190,8 @@ class TestViewerStatusNewerRun(TestCase):
             ),
             "the newer run never broadcast its own terminal status",
         )
+        new_worker.join(timeout=30)
+        self.assertFalse(new_worker.is_alive(), "the newer run's worker never ended")
 
     def test_live_attach_still_broadcasts_running_true(self) -> None:
         """The busy-viewer guard must not suppress a NORMAL attach.
@@ -241,7 +224,7 @@ class TestViewerStatusNewerRun(TestCase):
         self.printer.subscribe_tab(old_state.task_id, viewer)
         (self.tmp / "release-old").write_text("1", encoding="utf-8")
         self.assertTrue(
-            self._wait(
+            wait_for(
                 lambda: any(
                     e.get("running") is False
                     for e in self._statuses(viewer)
@@ -271,7 +254,7 @@ class TestViewerStatusNewerRun(TestCase):
         assert old_state is not None
         (self.tmp / "release-old").write_text("1", encoding="utf-8")
         self.assertTrue(
-            self._wait(
+            wait_for(
                 lambda: any(
                     e.get("running") is False
                     for e in self._statuses(launcher)

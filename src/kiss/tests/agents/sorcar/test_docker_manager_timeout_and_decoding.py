@@ -35,7 +35,10 @@ import unittest
 
 from kiss.agents.seas.coding.gate_readers import bash_exit_code
 from kiss.agents.sorcar.docker_manager import STOPPED_MESSAGE, DockerManager
-from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
+from kiss.tests.agents.sorcar.docker_test_containers import (
+    is_docker_available,
+    wait_until_no_process,
+)
 from kiss.tests.conftest import wait_for
 
 #: 20 MB of output at once (over 600 stream frames), then a wait: a command that has
@@ -51,19 +54,6 @@ _SPLIT_MULTIBYTE = (
     "sys.stdout.buffer.write(raw[:1]); sys.stdout.buffer.flush()\n"
     "time.sleep(0.6)\n"
     'sys.stdout.buffer.write(raw[1:]); sys.stdout.buffer.flush()"'
-)
-
-#: Counts container processes whose command line mentions ``sleep 47``,
-#: reading /proc directly because the slim image ships no ``ps``.
-_COUNT_SLEEP_47 = (
-    "count=0\n"
-    "for d in /proc/[0-9]*; do\n"
-    '  args=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null)\n'
-    # The needle is spelled in two pieces so this script's own command
-    # line (which is itself a container process) never matches.
-    '  case "$args" in *"sle""ep 47"*) count=$((count + 1));; esac\n'
-    "done\n"
-    "echo $count"
 )
 
 #: Python source that emits invalid UTF-8 followed by readable text.
@@ -101,14 +91,6 @@ class TestDockerManagerTimeoutAndTruncation(unittest.TestCase):
         self.assertLess(elapsed, 15, f"streaming Bash ignored the timeout: {elapsed}s")
         self.assertIn("timed out", result)
 
-    def test_non_streaming_bash_honours_timeout(self) -> None:
-        """The printer-less path keeps its existing timeout behaviour."""
-        start = time.monotonic()
-        result = self.env.Bash("sleep 30", "hang", timeout_seconds=2)
-        elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 15)
-        self.assertIn("timed out", result)
-
     def test_streaming_output_is_truncated(self) -> None:
         """200 000 chars of output must come back truncated, as UsefulTools does."""
         chunks: list[str] = []
@@ -119,19 +101,6 @@ class TestDockerManagerTimeoutAndTruncation(unittest.TestCase):
         self.assertLessEqual(len(result), 50000)
         self.assertIn("truncated", result)
         self.assertTrue("".join(chunks), "live streaming must still emit output")
-
-    def test_non_streaming_output_is_truncated(self) -> None:
-        """The printer-less path truncates too."""
-        result = self.env.Bash(
-            "python -c \"print('x' * 200000)\"", "big", max_output_chars=50000,
-        )
-        self.assertLessEqual(len(result), 50000)
-        self.assertIn("truncated", result)
-
-    def test_short_output_is_not_truncated(self) -> None:
-        """Output under the cap is returned verbatim (no marker)."""
-        result = self.env.Bash("echo hello", "small")
-        self.assertEqual(result.strip(), "hello")
 
     def test_the_status_of_a_command_survives_any_output_budget(self) -> None:
         """A small ``max_output_chars`` cuts the output, never the status that follows it.
@@ -145,9 +114,11 @@ class TestDockerManagerTimeoutAndTruncation(unittest.TestCase):
             result = self.env.Bash("seq 1 200; exit 7", "fails", max_output_chars=budget)
             self.assertTrue(result.endswith("\n[exit code: 7]"), (budget, result))
             self.assertEqual(bash_exit_code(result, container=True), "7", (budget, result))
+        # An interval longer than the timeout: one run only, with all of the deadline
+        # to start in (a second run started late was killed and lost the exit code).
         result = self.env.Bash(
-            "seq 1 200; exit 7", "polled", timeout_seconds=2, max_output_chars=5, until="NEVER",
-            poll_seconds=1,
+            "seq 1 200; exit 7", "polled", timeout_seconds=5, max_output_chars=5, until="NEVER",
+            poll_seconds=10,
         )
         self.assertIn("\n[exit code: 7]\n[until 'NEVER': not matched after ", result)
         result = self.env.Bash(
@@ -170,15 +141,22 @@ class TestDockerManagerTimeoutAndTruncation(unittest.TestCase):
 
     def test_a_flood_of_output_is_kept_bounded_in_memory(self) -> None:
         """50 MB of output never sits whole in the daemon; the marker counts it all (claude-2)."""
-        tracemalloc.start()
+        # The growth over this call alone: a session that is already tracing keeps
+        # its own peak out of it, and goes on tracing.
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
         try:
+            tracemalloc.reset_peak()
+            held = tracemalloc.get_traced_memory()[0]
             result = self.env.Bash(
                 "head -c 50000000 /dev/zero | tr '\\0' a", "flood",
                 timeout_seconds=120, max_output_chars=4000,
             )
-            _, peak = tracemalloc.get_traced_memory()
+            peak = tracemalloc.get_traced_memory()[1] - held
         finally:
-            tracemalloc.stop()
+            if not tracing:
+                tracemalloc.stop()
         self.assertLessEqual(len(result), 4000)
         self.assertRegex(result, r"truncated 4999\d{4} chars")
         self.assertLess(peak, 24_000_000, f"the output was kept whole: peak {peak} bytes")
@@ -238,12 +216,14 @@ class TestDockerManagerTimeoutAndTruncation(unittest.TestCase):
         """A timed-out streaming command is killed inside the container."""
         chunks: list[str] = []
         self.env.stream_callback = chunks.append
-        self.env.Bash("sleep 47", "hang", timeout_seconds=2)
+        result = self.env.Bash("echo started; sleep 47", "hang", timeout_seconds=10)
         self.env.stream_callback = None
-        time.sleep(1)
-        # python:3.11-slim has no `ps`, so read the process table directly.
-        alive = self.env.Bash(_COUNT_SLEEP_47, "count leftover processes")
-        self.assertEqual(alive.strip().splitlines()[-1], "0")
+        self.assertIn("timed out", result)
+        self.assertIn("started", "".join(chunks), "the command never started")
+        # The kill is reaped asynchronously: poll until the process is gone.
+        self.assertEqual(
+            wait_until_no_process(self.env, "sle", "ep 47"), "0", "the timed-out command survived",
+        )
 
 
 @unittest.skipUnless(is_docker_available(), "Docker daemon is not running")

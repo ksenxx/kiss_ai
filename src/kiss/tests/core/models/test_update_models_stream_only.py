@@ -14,7 +14,7 @@ import json
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -29,6 +29,9 @@ class _StreamOnlyChatHandler(BaseHTTPRequestHandler):
     streaming it returns the HTTP 400 / ``invalid_request_error`` that a
     stream-only vendor model returns.
     """
+
+    # A connection that stalls mid-request times out instead of holding its thread.
+    timeout = 5.0
 
     def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
         length = int(self.headers.get("Content-Length", "0") or "0")
@@ -154,7 +157,7 @@ def _stream_only_server() -> Iterator[str]:
 
     Yields the OpenAI-compatible ``base_url`` (``http://127.0.0.1:<port>/v1``).
     """
-    server = HTTPServer(("127.0.0.1", 0), _StreamOnlyChatHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StreamOnlyChatHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

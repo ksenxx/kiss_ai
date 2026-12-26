@@ -18,17 +18,29 @@ the user makes (the wheel, a scroll key, a press on the bar) and under
 the pointer, where it is stronger, and goes again shortly after the
 last scroll.  A scroll the page makes itself shows none.  The sidebar's
 list and the chat's transcript both behave so.
+
+The page is a daemon's own, in a desktop window (the remote desktop
+page) with 40 chats in its list.  The scrollers that are not laid out,
+or hold too little to scroll, are shown and overfilled by the test.
+
+The page's canvas is a soft glow (main.css, ``#app::before``) that
+shows through the sidebar's glass and behind the transcript, so a bare
+gutter is not one colour: it is flat across its six pixels (``_bare``),
+where a thumb stands out from the gaps beside it.
 """
 
 from __future__ import annotations
 
 import io
+import re
+from collections.abc import Iterator
 
 import pytest
 from PIL import Image
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 
-from kiss.server.web_server import _SHARE_PAGE_LIGHT_VARS_CSS
+from kiss.tests.conftest import wait_two_frames
+from kiss.tests.webapp.test_history_failed_red_cross import PAGE_MS
 from kiss.tests.webapp.test_history_panel_tints import (
     _open_remote_desktop_page,
 )
@@ -48,41 +60,79 @@ _CHAT = "#output"
 
 Pixel = tuple[int, int, int]
 
+# The class of ``<body>`` on the light palette.
+_LIGHT = re.compile(r"\blight-theme\b")
+
+# A press on the theme button changes the palette as a view transition
+# (main.js revealRemoteTheme): a picture of the old look lies over the
+# page until the new one has opened from the button.  The gutters are
+# read from pictures of the page, so a press waits for this.
+_REVEAL_OVER_JS = "() => !document.documentElement.matches(':active-view-transition')"
+
+# The canvas is a glow (see the module docstring), drawn a level off in
+# places while a part of the page moves: the row the closed tips give
+# back, a panel that comes into sight.  The gutters are compared from
+# one picture to the next, so the page is handed out at rest, with no
+# animation running (the glow's own is paused while no task runs).
+_AT_REST_JS = "() => !document.getAnimations().some(a => a.playState === 'running')"
+
 
 @pytest.fixture(scope="module")
-def _page():
-    """The remote desktop page in a Chromium drawing real scrollbars."""
+def _page(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Page]:
+    """A daemon's remote desktop page, on its dark palette, in a Chromium drawing real scrollbars.
+
+    The daemon's certificate is self-signed; its page opens on the
+    light palette (the system's, as Playwright's window reports it) and
+    the "Dark mode" button of its side panel chooses the dark one.  A
+    fresh window shows the Tips panel over the chat's transcript: it is
+    closed as a reader closes it.  The page comes settled (its daemon
+    has answered it) with the tips to show in the served page itself:
+    showing them is the page's part (``PAGE_MS``).
+    """
     with sync_playwright() as p:
-        browser = p.chromium.launch(ignore_default_args=["--hide-scrollbars"])
+        browser = p.chromium.launch(
+            args=["--ignore-certificate-errors"], ignore_default_args=["--hide-scrollbars"],
+        )
         try:
-            context, page = _open_remote_desktop_page(browser)
-            page.evaluate(
-                """([sels, chat]) => {
-                  const tall = () => {
-                    const d = document.createElement('div');
-                    d.style.height = '3000px';
-                    return d;
-                  };
-                  for (const s of sels.slice(1)) {
-                    const el = document.querySelector(s);
-                    for (let up = el.parentElement; up; up = up.parentElement) {
-                      if (getComputedStyle(up).display === 'none') up.style.display = 'block';
-                    }
-                    el.style.cssText = 'display:block;height:100px;width:200px';
-                    el.appendChild(tall());
-                  }
-                  const t = document.createElement('div');
-                  t.className = 'task-panel-text';
-                  t.id = 'probe-task-text';
-                  t.style.cssText = 'width:200px;max-height:100px';
-                  t.appendChild(tall());
-                  document.body.appendChild(t);
-                  document.querySelector(chat).appendChild(tall());
-                }""",
-                [_SCROLLERS, _CHAT],
-            )
-            yield page
-            context.close()
+            with _open_remote_desktop_page(browser, tmp_path_factory.mktemp("daemon")) as page:
+                page.click("#theme-btn")
+                expect(page.locator("body")).not_to_have_class(_LIGHT)
+                page.wait_for_function(_REVEAL_OVER_JS)
+                tips = page.locator("kiss-tips-panel")
+                expect(tips).to_be_visible(timeout=PAGE_MS)
+                tips.locator(".tips-close").click()
+                expect(tips).to_have_count(0, timeout=PAGE_MS)
+                page.evaluate(
+                    """([sels, chat]) => {
+                      const tall = () => {
+                        const d = document.createElement('div');
+                        d.style.height = '3000px';
+                        return d;
+                      };
+                      for (const s of sels.slice(1)) {
+                        const el = document.querySelector(s);
+                        for (let up = el.parentElement; up; up = up.parentElement) {
+                          if (getComputedStyle(up).display === 'none') up.style.display = 'block';
+                        }
+                        el.style.cssText = 'display:block;height:100px;width:200px';
+                        el.appendChild(tall());
+                      }
+                      const t = document.createElement('div');
+                      t.className = 'task-panel-text';
+                      t.id = 'probe-task-text';
+                      t.style.cssText = 'width:200px;max-height:100px';
+                      t.appendChild(tall());
+                      document.body.appendChild(t);
+                      document.querySelector(chat).appendChild(tall());
+                    }""",
+                    [_SCROLLERS, _CHAT],
+                )
+                # The promptlets panel shown above takes its room from the
+                # transcript in steps (main.js moveRow) and fades in
+                # meanwhile, once the page has seen it: two frames later.
+                wait_two_frames(page)
+                page.wait_for_function(_AT_REST_JS)
+                yield page
         finally:
             browser.close()
 
@@ -134,14 +184,40 @@ def _shows_bar(page: Page, selector: str) -> bool:
     )
 
 
-# Scroll an element from the page's own script and resolve once its
-# scroll event has been dispatched (at once when it is there already).
-_SCRIPTED_SCROLL_JS = """([s, top]) => new Promise(done => {
+# Scroll an element from the page's own script to `top` (null: until its
+# last child covers its whole box) and return where it was and went;
+# `window.__scriptedScroll` turns true once its scroll event came.  A
+# scroll that did not move it gets no event: its listener goes at once.
+_SCRIPTED_SCROLL_JS = """([s, top]) => {
   const el = document.querySelector(s);
-  if (el.scrollTop === top) { done(); return; }
-  el.addEventListener('scroll', () => done(), {once: true});
+  const from = el.scrollTop;
+  if (top === null) {
+    const y = e => e.getBoundingClientRect().top;
+    top = from + y(el.lastElementChild) - y(el) + 500;
+  }
+  window.__scriptedScroll = false;
+  const seen = () => { window.__scriptedScroll = true; };
+  el.addEventListener('scroll', seen, {once: true});
   el.scrollTop = top;
-})"""
+  if (el.scrollTop === from) el.removeEventListener('scroll', seen);
+  return {from, to: el.scrollTop};
+}"""
+
+
+def _scripted_scroll(page: Page, selector: str, top: float | None = None) -> float:
+    """Scroll ``selector`` from the page's own script to ``top`` (``None``:
+    until its last child covers its whole box), wait for the scroll
+    event of a scroll that moved it and return its new ``scrollTop``.
+    A scroll that cannot reach ``top`` (or, for ``None``, does not move)
+    fails."""
+    moved = page.evaluate(_SCRIPTED_SCROLL_JS, [selector, top])
+    if top is None:
+        assert moved["to"] > moved["from"], f"{selector} did not scroll: {moved}"
+    else:
+        assert abs(moved["to"] - top) < 1, f"{selector} cannot scroll to {top}: {moved}"
+    if moved["to"] != moved["from"]:
+        page.wait_for_function("window.__scriptedScroll === true", timeout=5000)
+    return float(moved["to"])
 
 
 def _at_rest(page: Page, selector: str) -> list[list[Pixel]]:
@@ -153,7 +229,7 @@ def _at_rest(page: Page, selector: str) -> list[list[Pixel]]:
         "(s) => !document.querySelector(s).classList.contains('scrolling')", arg=selector
     )
     for top in (40, 0):
-        page.evaluate(_SCRIPTED_SCROLL_JS, [selector, top])
+        _scripted_scroll(page, selector, top)
     return _gutter_rows(page, selector)
 
 
@@ -183,6 +259,17 @@ def _colours(rows: list[list[Pixel]]) -> set[Pixel]:
     return {px for row in rows for px in row}
 
 
+def _bare(rows: list[list[Pixel]]) -> bool:
+    """Whether nothing is drawn in the gutter: each row is the canvas
+    alone, whose glow changes by no more than two levels of a channel
+    across the gutter (a thumb differs from its gaps by tens)."""
+    return all(
+        max(px[channel] for px in row) - min(px[channel] for px in row) <= 2
+        for row in rows
+        for channel in range(3)
+    )
+
+
 @pytest.mark.parametrize("selector", [*_SCROLLERS, "#probe-task-text", _CHAT])
 def test_every_scroller_has_the_slim_gutter(_page, selector: str) -> None:
     """Each scrolling element gives up exactly the 6px gutter."""
@@ -201,11 +288,11 @@ def test_bar_is_out_of_sight_unless_the_user_scrolls(_page, selector: str) -> No
     brings the thumb up and it goes again shortly after."""
     page = _page
     idle = _at_rest(page, selector)
-    assert len(_colours(idle)) == 1, sorted(_colours(idle))
+    assert _bare(idle), sorted(_colours(idle))
     assert not _shows_bar(page, selector)
 
     scrolled = _scrolled_by_wheel(page, selector)
-    assert len(_colours(scrolled)) > 1, "the user's scroll shows the thumb"
+    assert not _bare(scrolled), "the user's scroll shows the thumb"
 
     page.wait_for_function(
         "(s) => !document.querySelector(s).classList.contains('scrolling')", arg=selector
@@ -219,20 +306,21 @@ def test_thumb_is_a_slim_pill_that_strengthens_under_the_pointer(_page) -> None:
     under the pointer it is stronger, scrolling or not."""
     page = _page
     idle = _at_rest(page, _LIST)
-    bg = idle[0][0]
+    # The rows the thumb is read on, as they are with nothing drawn.
+    bg, bg_end = idle[12], idle[1]
     rows = _scrolled_by_wheel(page, _LIST)
     rest, track = rows[12], rows[-12]
-    # Track: every gutter pixel is the list background; nothing drawn.
-    assert set(track) == {bg}, track
+    # Track: every gutter pixel is as it is at rest; nothing drawn.
+    assert track == idle[-12], (track, idle[-12])
     # Thumb: 1px gap, 4 thumb pixels, 1px gap.
-    assert rest[0] == bg and rest[-1] == bg, rest
+    assert rest[0] == bg[0] and rest[-1] == bg[-1], (rest, bg)
     thumb = rest[1 : 1 + _THUMB]
-    assert len(set(thumb)) == 1 and thumb[0] != bg, rest
+    assert _bare([thumb]) and not _bare([rest]), rest
     # Rounded end: on the thumb's first row (the row after its 1px gap)
     # the outer columns are only partly covered by the arc, so they
     # sit between the bare track and the thumb's interior.
     end = rows[1]
-    assert _luma(bg) < _luma(end[1]) < _luma(end[2]), (bg, end)
+    assert _luma(bg_end[1]) < _luma(end[1]) < _luma(end[2]), (bg_end, end)
     assert _luma(end[1]) < _luma(rest[1]), (end, rest)
 
     # The pointer on the thumb, the scroll long over.
@@ -244,8 +332,8 @@ def test_thumb_is_a_slim_pill_that_strengthens_under_the_pointer(_page) -> None:
     )
     on_thumb = _gutter_rows(page, _LIST)[12]
     # The dark page: a stronger thumb is a lighter one.
-    assert _luma(bg) < _luma(rest[2]) < _luma(on_thumb[2]), (bg, rest, on_thumb)
-    assert on_thumb[0] == bg and on_thumb[-1] == bg, on_thumb
+    assert _luma(bg[2]) < _luma(rest[2]) < _luma(on_thumb[2]), (bg, rest, on_thumb)
+    assert on_thumb[0] == bg[0] and on_thumb[-1] == bg[-1], (on_thumb, bg)
 
 
 def test_press_on_the_bar_scrolls_and_shows_it(_page) -> None:
@@ -269,7 +357,7 @@ def test_press_on_the_bar_scrolls_and_shows_it(_page) -> None:
         "(s) => !document.querySelector(s).classList.contains('scrolling')", arg=_LIST
     )
     page.locator(f"{_LIST} .history-day-sep").last.click()
-    page.evaluate(_SCRIPTED_SCROLL_JS, [_LIST, 0])
+    _scripted_scroll(page, _LIST, 0)
     assert not _shows_bar(page, _LIST)
 
 
@@ -327,22 +415,11 @@ def test_bar_stays_while_a_press_held_on_it_scrolls(_page) -> None:
         )
         assert len(_colours(_gutter_rows(page, _HELD))) == 1
         # The press is over: a scroll the page makes now shows no bar.
-        page.evaluate(_SCRIPTED_SCROLL_JS, [_HELD, 0])
+        _scripted_scroll(page, _HELD, 0)
         assert not _shows_bar(page, _HELD)
     finally:
         page.mouse.up()
         page.evaluate("document.getElementById('probe-held').remove()")
-
-
-# Scroll an element from the page's own script until its last child
-# covers its whole box; resolves to the new scrollTop once the scroll
-# event has been dispatched.
-_LAST_CHILD_OVER_BOX_JS = """(s) => new Promise(done => {
-  const el = document.querySelector(s);
-  const top = r => r.getBoundingClientRect().top;
-  el.addEventListener('scroll', () => done(el.scrollTop), {once: true});
-  el.scrollTop += top(el.lastElementChild) - top(el) + 500;
-})"""
 
 
 def test_scroll_key_with_nothing_focused_shows_the_bar(_page) -> None:
@@ -351,7 +428,7 @@ def test_scroll_key_with_nothing_focused_shows_the_bar(_page) -> None:
     so the transcript's bar shows."""
     page = _page
     _at_rest(page, _CHAT)
-    top = page.evaluate(_LAST_CHILD_OVER_BOX_JS, _CHAT)
+    top = _scripted_scroll(page, _CHAT)
     box = page.locator(_CHAT).bounding_box()
     assert box is not None
     page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
@@ -370,15 +447,18 @@ def test_scroll_key_with_nothing_focused_shows_the_bar(_page) -> None:
 def test_remote_light_theme_thumb_follows_the_light_foreground(_page) -> None:
     """On the remote page the light theme is a ``light-theme`` class on
     ``<body>`` (not ``<html>``), so the thumb colour has to be derived
-    there too: with the production light-theme variables the thumb of
-    a list being scrolled is clearly darker than the light background."""
+    there too: on the light palette, which the "Light mode" button
+    brings back, the thumb of a list being scrolled is clearly darker
+    than the light background."""
     page = _page
-    page.add_style_tag(content=_SHARE_PAGE_LIGHT_VARS_CSS)
-    page.evaluate("() => document.body.classList.add('light-theme')")
+    page.click("#theme-btn")
     try:
+        expect(page.locator("body")).to_have_class(_LIGHT)
+        page.wait_for_function(_REVEAL_OVER_JS)
         rest = _scrolled_by_wheel(page, _LIST)[12]
     finally:
-        page.evaluate("() => document.body.classList.remove('light-theme')")
+        page.click("#theme-btn")
+        page.wait_for_function(_REVEAL_OVER_JS)
     bg, thumb = rest[0], rest[2]
     assert _luma(bg) > 200, rest
     # A 20% mix of the light theme's #0b0f14 foreground into the sidebar

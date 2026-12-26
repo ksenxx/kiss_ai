@@ -37,11 +37,13 @@ import contextlib
 import inspect
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +86,7 @@ from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, wai
 from kiss.tests.conftest import IS_WINDOWS, install_cli_script
 from kiss.tests.conftest import read_browser_launches as _opened
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.pause import Pause, on_thread
 
 _FAKE_BROWSER = """#!/usr/bin/env python3
 # Scripted stand-in for the user's browser: records the URLs it is asked
@@ -126,12 +129,14 @@ def fake_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
         the test started is released and reaped at teardown, whether or
         not the test's assertions passed.
     """
-    home = tmp_path / "browser"
+    # A folder name with a space: ``$BROWSER`` is a command line, so the
+    # path is quoted once (the form both of its parsers read).
+    home = tmp_path / "my browser"
     home.mkdir()
     script = home / "browser"
     install_cli_script(script, _FAKE_BROWSER)
     launcher = script.with_name("browser.cmd") if IS_WINDOWS else script
-    monkeypatch.setenv("BROWSER", str(launcher))
+    monkeypatch.setenv("BROWSER", f'"{launcher}"')
     monkeypatch.setenv("KISS_HEADLESS", "0")
     yield home
     _release_lingering_opener(home)
@@ -229,8 +234,8 @@ def _launches(home: Path, count: int) -> list[list[str]]:
     return _opened(home)
 
 
-def _release_lingering_opener(home: Path) -> None:
-    """Let the ``linger`` opener exit and reap it.
+def _release_lingering_opener(home: Path, patience: float = 10.0) -> None:
+    """Let the ``linger`` opener exit and reap it, failing after *patience* seconds.
 
     ``open_in_default_browser`` deliberately leaves a still-running
     opener alone (it may be the browser itself), so the fixture ends it
@@ -242,8 +247,14 @@ def _release_lingering_opener(home: Path) -> None:
     pid_file = home / "linger-pid"
     if IS_WINDOWS or not pid_file.exists():
         return
+    pid = int(pid_file.read_text())
+    deadline = time.monotonic() + patience
     with contextlib.suppress(ChildProcessError):  # already reaped
-        os.waitpid(int(pid_file.read_text()), 0)
+        # Bounded: a stopped opener cannot see the marker go; it is left
+        # to the session's subprocess reaper instead of blocking here.
+        while os.waitpid(pid, os.WNOHANG) == (0, 0):
+            assert time.monotonic() < deadline, f"the lingering opener {pid} did not exit"
+            time.sleep(0.02)
 
 
 def _unique_url(path: str = "signin") -> str:
@@ -292,10 +303,13 @@ def test_browser_env_placeholder_and_fallback_list_are_honoured(
     fake_browser: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``%s`` receives the URL; ``os.pathsep`` entries are tried in order."""
-    launcher = os.environ["BROWSER"]
-    monkeypatch.setenv("BROWSER", f'/no/such/browser{os.pathsep}"{launcher}" --new-tab=%s')
+    launcher = os.environ["BROWSER"]  # the browser's path, quoted (it holds a space)
+    monkeypatch.setenv("BROWSER", f"/no/such/browser{os.pathsep}{launcher} --new-tab=%s")
     url = _unique_url("placeholder")
-    assert _launch_commands(url) == [["/no/such/browser", url], [launcher, f"--new-tab={url}"]]
+    assert _launch_commands(url) == [
+        ["/no/such/browser", url],
+        [launcher.strip('"'), f"--new-tab={url}"],
+    ]
     assert open_in_default_browser(url) is True
     assert _launches(fake_browser, 1) == [[f"--new-tab={url}"]]
 
@@ -362,7 +376,7 @@ def test_missing_or_failing_opener_reports_not_opened(
     (fake_browser / "refuse").unlink()
     assert open_in_default_browser(url) is True
     assert _launches(fake_browser, 2) == [[url], [url]]
-    monkeypatch.setenv("BROWSER", str(fake_browser / "does-not-exist"))
+    monkeypatch.setenv("BROWSER", f'"{fake_browser / "does-not-exist"}"')
     assert open_in_default_browser(_unique_url("missing")) is False
 
 
@@ -375,6 +389,25 @@ def test_lingering_opener_counts_as_opened(
     url = _unique_url("linger")
     assert open_in_default_browser(url) is True
     assert _launches(fake_browser, 1) == [[url]]
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="the fixture reaps its opener on POSIX only")
+def test_the_fixture_gives_up_on_an_opener_that_never_exits(tmp_path: Path) -> None:
+    """The fixture's teardown fails at its deadline when the opener stays, and leaves it alone.
+
+    It used to wait for the opener without a bound.  This one ignores
+    the marker and exits on its own after 30 s: waited for, it would
+    have ended the teardown late and without a failure.
+    """
+    opener = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        (tmp_path / "linger-pid").write_text(str(opener.pid))
+        with pytest.raises(AssertionError, match=f"opener {opener.pid} did not exit"):
+            _release_lingering_opener(tmp_path, patience=0.2)
+        assert opener.poll() is None
+    finally:
+        opener.kill()
+        opener.wait(10)
 
 
 def test_recently_opened_url_is_not_opened_twice(fake_browser: Path) -> None:
@@ -510,6 +543,65 @@ def test_open_for_user_without_daemon_or_browser(
     assert open_for_user(_unique_url("nothing")) == NOT_OPENED
 
 
+class _SlowTab(_BrowserTab):
+    """A Browser-tab opener that holds every launch until ``gate`` is set.
+
+    The hold outlasts every wait of the test's controller, so a slow
+    controller cannot turn the launch into a failure; a hold that ran out
+    anyway is noted in ``timed_out`` for the test to assert.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = threading.Event()
+        self.timed_out = False
+
+    def __call__(self, url: str) -> bool:
+        self.urls.append(url)  # visible while the launch is in flight
+        if not self.gate.wait(60):
+            self.timed_out = True
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def _open_into(url: str, results: list[str]) -> None:
+    """Thread body: one ``open_for_user(url)`` whose answer goes to *results*."""
+    results.append(open_for_user(url))
+
+
+def _two_callers_of_one_launch(slow: _SlowTab, url: str) -> list[str]:
+    """Open *url* from two threads, the second arriving while the first's launch is held.
+
+    The second caller must be queued behind the in-flight launch before
+    it is released; otherwise it would arrive after the launch settled
+    and be answered by the reopen guard.  The launch is released and
+    every started caller joined however the controller exits.
+    """
+    slow.gate.clear()
+    results: list[str] = []
+    threads = [threading.Thread(target=_open_into, args=(url, results)) for _ in range(2)]
+    try:
+        threads[0].start()
+        assert wait_until(lambda: slow.urls.count(url) == 1, timeout=10.0), "no launch"
+        threads[1].start()
+        # (``Condition._waiters`` is CPython-private; there is no public way
+        # to observe a parked waiter.)
+        assert wait_until(
+            lambda: len(_browser_handoff._lock._waiters) == 1,  # type: ignore[attr-defined]
+            timeout=10.0,
+        ), "the second caller did not join the launch"
+        assert results == []  # the second caller is waiting, not guessing
+    finally:
+        slow.gate.set()
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(15)
+    assert not any(thread.is_alive() for thread in threads), "open_for_user() did not return"
+    assert not slow.timed_out
+    return results
+
+
 @pytest.mark.usefixtures("browser_tab")
 def test_concurrent_callers_share_the_final_outcome(fake_browser: Path) -> None:
     """A caller that finds the same page mid-launch waits for the real outcome.
@@ -517,71 +609,21 @@ def test_concurrent_callers_share_the_final_outcome(fake_browser: Path) -> None:
     The ``browser_tab`` fixture is requested only so its teardown resets the
     opener installed by ``set_browser_tab_opener(slow)`` below.
     """
-    gate = threading.Event()
-
-    class _SlowTab(_BrowserTab):
-        def __call__(self, url: str) -> bool:
-            self.urls.append(url)  # visible while the launch is in flight
-            assert gate.wait(10)
-            if isinstance(self.result, Exception):
-                raise self.result
-            return self.result
-
     slow = _SlowTab()
     set_browser_tab_opener(slow)
     (fake_browser / "refuse").touch()  # the fallback fails too
     slow.result = False
     url = _unique_url("concurrent-fail")
-    results: list[str] = []
-    threads = [
-        threading.Thread(target=lambda: results.append(open_for_user(url))) for _ in range(2)
-    ]
-    threads[0].start()
-    assert wait_until(lambda: len(slow.urls) == 1, timeout=10.0), "condition not met in time"
-    threads[1].start()  # arrives while the first launch is in flight
-    # ... and blocks on the guard's condition until that launch settles.
-    # (``Condition._waiters`` is CPython-private; there is no public way to
-    # observe a parked waiter.)
-    assert wait_until(
-        lambda: len(_browser_handoff._lock._waiters) == 1,  # type: ignore[attr-defined]
-        timeout=10.0,
-    ), "condition not met in time"
-    assert results == []  # the second caller is waiting, not guessing
-    gate.set()
-    for thread in threads:
-        thread.join(15)
-        assert not thread.is_alive(), "open_for_user() did not return"
     # Nothing opened anywhere: neither caller claims the user sees the page.
-    assert results == [NOT_OPENED, NOT_OPENED]
+    assert _two_callers_of_one_launch(slow, url) == [NOT_OPENED, NOT_OPENED]
     # The waiter retried the tab itself once the first claim was released.
     assert slow.urls == [url, url]
 
     # A launch that succeeds is shared: one tab, both callers told about it.
-    gate.clear()
     slow.result = True
     other = _unique_url("concurrent-ok")
-    results.clear()
-    threads = [
-        threading.Thread(target=lambda: results.append(open_for_user(other))) for _ in range(2)
-    ]
-    threads[0].start()
-    assert wait_until(lambda: slow.urls.count(other) == 1, timeout=10.0), (
-        "condition not met in time"
-    )
-    threads[1].start()
-    # The second caller must be queued behind the in-flight launch before it
-    # is released; otherwise it would arrive after the launch settled and be
-    # answered by the reopen guard, which also opens nothing.
-    assert wait_until(
-        lambda: len(_browser_handoff._lock._waiters) == 1,  # type: ignore[attr-defined]
-        timeout=10.0,
-    ), "condition not met in time"
-    assert results == []
-    gate.set()
-    for thread in threads:
-        thread.join(15)
-        assert not thread.is_alive(), "open_for_user() did not return"
-    assert results == [BROWSER_TAB, BROWSER_TAB] and slow.urls.count(other) == 1
+    assert _two_callers_of_one_launch(slow, other) == [BROWSER_TAB, BROWSER_TAB]
+    assert slow.urls.count(other) == 1
 
 
 def _open_until_stopped(url: str, stopped: threading.Event) -> None:
@@ -623,8 +665,9 @@ def test_stop_reaches_a_caller_waiting_for_another_callers_launch() -> None:
         assert owner.is_alive(), "the launch in flight must not be affected"
     finally:
         gate.set()
-        owner.join(15)
-        waiter.join(15)
+        for thread in (owner, waiter):
+            if thread.ident is not None:
+                thread.join(15)
     assert not owner.is_alive() and not waiter.is_alive()
     # The stopped waiter gave up a claim that was not its own: the launch is on record.
     assert open_for_user(url) == BROWSER_TAB and launched == [url]
@@ -753,7 +796,8 @@ class _ReopenBetweenTheRecords:
 
     As the arming thread starts its second one (the record of its launch
     taken once more after a Stop), another thread opens *url* again, and
-    is waited for until its launch is in flight.
+    is waited for until it is held in its launch: the page claimed again,
+    the claim not settled until the test releases ``held``.
     """
 
     def __init__(self, url: str) -> None:
@@ -763,6 +807,10 @@ class _ReopenBetweenTheRecords:
         self.reopener = threading.Thread(
             target=open_in_default_browser, args=(url,), kwargs={"once": False}
         )
+        self.held = Pause(
+            inspect.unwrap(_browser_handoff._launch_default).__code__,
+            partial(on_thread, self.reopener),
+        )
 
     def __call__(self, code: object, offset: int) -> None:
         if threading.get_ident() != self.thread:
@@ -770,9 +818,7 @@ class _ReopenBetweenTheRecords:
         self.calls += 1
         if self.calls == 2:
             self.reopener.start()
-            assert wait_until(
-                lambda: not _browser_handoff._recent[self.url].settled, timeout=10.0
-            ), "the page was not claimed again"
+            assert self.held.paused.wait(10.0), "the page was not claimed again"
 
 
 def test_a_record_taken_again_after_a_stop_leaves_a_newer_launch_alone(
@@ -785,17 +831,24 @@ def test_a_record_taken_again_after_a_stop_leaves_a_newer_launch_alone(
     tab of the earlier launch is no longer handed out as the page's.
     """
     url = _unique_url("stop-reopen")
-    (fake_browser / "linger").touch()  # the default browser's launch stays in flight
     reopen = _ReopenBetweenTheRecords(url)
     start = sys.monitoring.events.PY_START
-    with (
-        _stop_at(inspect.unwrap(_browser_handoff._settle), start),
-        _monitored(call_without_injection, start, reopen),
-        pytest.raises(KeyboardInterrupt),
-    ):
-        open_for_user(url)
-    assert my_chrome_tab(url) == 0, "the newer launch went on record as the earlier one's"
-    reopen.reopener.join(15)
+    try:
+        # The reopener stays held (its claim unsettled) until the block ends.
+        with reopen.held:
+            with (
+                _stop_at(inspect.unwrap(_browser_handoff._settle), start),
+                _monitored(call_without_injection, start, reopen),
+                pytest.raises(KeyboardInterrupt),
+            ):
+                open_for_user(url)
+            assert reopen.reopener.is_alive() and not reopen.held.expired
+            assert my_chrome_tab(url) == 0, "the newer launch went on record as the earlier one's"
+    finally:
+        reopen.held.release()
+        if reopen.reopener.ident is not None:
+            reopen.reopener.join(15)
+    assert not reopen.reopener.is_alive()
     assert open_for_user(url) == DEFAULT_BROWSER and my_chrome.urls == [url]
 
 

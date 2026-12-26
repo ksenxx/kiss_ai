@@ -17,12 +17,12 @@ the reader does not split at, is still stored as typed.
 from __future__ import annotations
 
 from kiss.server import tricks
-from kiss.tests.server.test_tricks_add_promptlet import _TricksHome
+from kiss.tests.server.promptlet_harness import TricksHome
 
 _HEADING_ERROR = "Promptlet must not contain a line starting with '## '"
 
 
-class TestTrailingHeadingLine(_TricksHome):
+class TestTrailingHeadingLine(TricksHome):
     """A bare ``##`` last line is a heading the reader would split at."""
 
     def test_add_refuses_a_body_ending_in_a_bare_heading(self) -> None:
@@ -46,7 +46,7 @@ class TestTrailingHeadingLine(_TricksHome):
         self.assertIn("Check the docs\n###", tricks.read_tricks_data()["tricks"])
 
 
-class TestStoredTrailingHeadingLine(_TricksHome):
+class TestStoredTrailingHeadingLine(TricksHome):
     """A stored promptlet that ends the file with a bare ``##`` keeps that line.
 
     A hand-edited file may end in ``##`` without a newline, which the

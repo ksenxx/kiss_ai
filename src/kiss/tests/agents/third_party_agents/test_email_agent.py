@@ -18,7 +18,6 @@ import email
 import imaplib
 import json
 import sys
-import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -39,16 +38,13 @@ from kiss.agents.third_party_agents.email.email_sea import (
 )
 from kiss.tests.agents.third_party_agents.email_test_utils import (
     _ImapLiteServer,
-    _make_ssl_context,
+    connected_inbox,
     raw_plain,
 )
-from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
+from kiss.tests.agents.third_party_agents.muse_test_utils import process_time_zone, tools_by_name
 
 _AUTH_TRIO = {"check_email_auth", "authenticate_email", "clear_email_auth"}
 _BACKEND_TOOLS = {"send_email", "list_unread_emails", "read_email", "mark_email_read"}
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 def _authenticate(agent: EmailAgent) -> None:
@@ -367,38 +363,8 @@ _Inbox = tuple[EmailChannelBackend, _ImapLiteServer]
 @pytest.fixture()
 def inbox(tmp_path: Path) -> Iterator[_Inbox]:
     """The backend of ``bot@example.com`` and the IMAP stand-in that holds its INBOX."""
-    imap = _ImapLiteServer(_make_ssl_context(tmp_path))
-    try:
-        _config.save(
-            {
-                "imap_host": "127.0.0.1",
-                "imap_port": str(imap.port),
-                "smtp_host": "127.0.0.1",
-                "email_address": "bot@example.com",
-                "password": "app-password",
-            }
-        )
-        backend = EmailChannelBackend()
-        assert backend.connect() is True
-        yield backend, imap
-    finally:
-        imap.close()
-
-
-@pytest.fixture()
-def zone_behind_utc() -> Iterator[None]:
-    """Put the process 8 hours behind UTC, where a date read as local time would show.
-
-    Windows cannot (it has no ``time.tzset``): there the test runs in the machine's own zone.
-    """
-    if not hasattr(time, "tzset"):
-        yield
-        return
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("TZ", "PST8")
-        time.tzset()
-        yield
-    time.tzset()
+    with connected_inbox(tmp_path) as pair:
+        yield pair
 
 
 def _deliver(imap: _ImapLiteServer, when: float, zone_hours: int = 0, /, **headers: str) -> None:
@@ -464,18 +430,18 @@ class TestRecentMessages:
         texts = [m["text"] for m in backend.recent_messages(_SINCE, 10)]
         assert texts == ["", "Ping", "Hi bot, please help."]
 
-    def test_date_ending_in_minus_zero_is_utc_in_any_zone(
-        self, inbox: _Inbox, zone_behind_utc: None
-    ) -> None:
+    def test_date_ending_in_minus_zero_is_utc_in_any_zone(self, inbox: _Inbox) -> None:
         """Where the server names no arrival time, the ``Date`` header gives the time.
 
         A ``-0000`` date (``formatdate`` writes it) is a UTC time, not the machine's; an
-        arrival time is exact in any zone too.
+        arrival time is exact in any zone too.  The process runs 8 hours behind UTC, where a
+        date read as local time would show.
         """
         backend, imap = inbox
         imap.add_message(raw_plain(Date=formatdate(_SINCE + 60)), "")
         _deliver(imap, _SINCE + 120, 5)
-        times = [m["time"] for m in backend.recent_messages(_SINCE, 10)]
+        with process_time_zone("PST8"):
+            times = [m["time"] for m in backend.recent_messages(_SINCE, 10)]
         assert times == [_SINCE + 120, _SINCE + 60]
 
     def test_newest_first_up_to_the_limit_past_an_unreadable_mail(self, inbox: _Inbox) -> None:

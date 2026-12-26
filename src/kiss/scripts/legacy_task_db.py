@@ -34,24 +34,38 @@ Usage:
         and the old name is swapped for a symlink to the new one, so
         that a web app still running the previous version finds its
         database there at every moment and keeps writing to the same file.
+        What ``sorcar.db`` keeps beside it is renamed the same way, before
+        the database: its events file (``sorcar.db.events`` becomes
+        ``events.db``) and its archive (``sorcar.old.db`` with
+        ``sorcar.old.db.events`` become ``history.old.db`` with
+        ``events.old.db``).  Another file that has one of those new
+        names already is not this database's, whose files are all under
+        the old name: it is moved out of the way first, like the
+        leftover, to ``<name>.stale-<UTC time>`` -- left there, the
+        database would show that file's events as its own.  The
+        leftover ``history.db`` is moved out of the way alone: it was
+        last written when a database was one file without an archive, so
+        what has those names is not its.
         Prints one line per rename; nothing when there was nothing to do.
 
 It is stdlib-only and self-contained so that it can be piped straight
 into a remote ``python3`` over ssh.  The persistence layer
-(``kiss.agents.sorcar.persistence``) does the same adoption, under a
-lock, through ``kiss.core.config.adopt_legacy_file``; both forms above
-take that lock (``history.db.rename.lock``) whenever there is a
-``sorcar.db``, so neither sees a rename half done.
+(``kiss.agents.sorcar.persistence._adopt_legacy_db_name``) does the same
+adoption, under a lock, through ``kiss.core.config.adopt_legacy_file``;
+both forms above take that lock (``history.db.rename.lock``) whenever
+there is a ``sorcar.db``, so neither sees a rename half done.
 """
 
 from __future__ import annotations
 
+import filecmp
 import os
+import shutil
 import sqlite3
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 try:
@@ -66,6 +80,73 @@ except ImportError:  # POSIX has no msvcrt
 CURRENT_NAME = "history.db"
 LEGACY_NAME = "sorcar.db"
 SIDECARS = ("-wal", "-shm", "")
+# What a database keeps beside it -- the archive, and the events file of each -- under
+# its current name and under the legacy one (``kiss.agents.sorcar.db_files`` names
+# them), in the order they are renamed.
+COMPANIONS = (
+    ("events.old.db", "sorcar.old.db.events"),
+    ("history.old.db", "sorcar.old.db"),
+    ("events.db", "sorcar.db.events"),
+)
+
+
+def _opened(uri: str) -> sqlite3.Connection:
+    """Connect by the ``file:`` URI *uri* and read the database, which opens its files."""
+    connection = sqlite3.connect(uri, uri=True)
+    try:
+        connection.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.Error:
+        connection.close()
+        raise
+    return connection
+
+
+def _lacks_its_wal(path: str) -> bool:
+    """Tell whether *path* is a WAL database with no ``-wal`` file and no journal to roll back."""
+    path = os.path.realpath(path)  # SQLite keeps both beside the file a link leads to
+    try:
+        with open(path, "rb") as file:
+            header = file.read(20)
+    except OSError:
+        return False
+    return header[18:] == b"\x02\x02" and not (
+        os.path.lexists(path + "-wal") or os.path.lexists(path + "-journal")
+    )
+
+
+def _connect_read_only(path: Path) -> sqlite3.Connection:
+    """Open the database file *path* read-only and read it, which opens its WAL.
+
+    SQLite reads a WAL database through its ``-wal`` file, and a read-only
+    connection creates an empty one where there is none: the last program
+    to close the database deleted it.  The SQLite of the ``python3`` a Mac
+    comes with does not, and cannot open such a database ("unable to open
+    database file"), which says nothing about the database.  There a
+    connection that may write reads once, which has SQLite create the file,
+    and is closed once the read-only one is open beside it.  It runs
+    nothing else and is not the last to close, so it folds no ``-wal`` in
+    and deletes none; and it is opened only where there is no ``-wal``
+    whose rows it could move and no journal it could roll back.  Same
+    helper as ``connect_read_only`` of ``scripts/sync-task-db.sh``.
+
+    Raises:
+        sqlite3.DatabaseError: The file is no database, or a damaged one.
+        sqlite3.OperationalError: It cannot be opened or read now (it is
+            locked, say).
+    """
+    uri = path.absolute().as_uri()  # not abspath(): "link/.." is not beside the link
+    try:
+        return _opened(uri + "?mode=ro")
+    except sqlite3.OperationalError:
+        if not _lacks_its_wal(str(path)):
+            raise
+    # Only with a SQLite whose read-only connection creates no ``-wal`` (a Mac's own
+    # python3); the sync suites run this file under it (test_sync_task_db_both_ways.py).
+    creator = _opened(uri + "?mode=rw")  # pragma: no cover
+    try:  # pragma: no cover
+        return _opened(uri + "?mode=ro")
+    finally:  # pragma: no cover
+        creator.close()
 
 
 def is_pre_2026_04_db(path: Path) -> bool:
@@ -89,18 +170,13 @@ def is_pre_2026_04_db(path: Path) -> bool:
     if not os.path.isfile(path):
         return False
     try:
-        conn = sqlite3.connect(f"{Path(os.path.abspath(path)).as_uri()}?mode=ro", uri=True)
-    except sqlite3.Error:  # pragma: no cover — unreadable file
-        return False
-    try:
-        cols = {
-            r[1]: (r[2] or "").upper()
-            for r in conn.execute("PRAGMA table_info(task_history)").fetchall()
-        }
+        with closing(_connect_read_only(path)) as conn:
+            cols = {
+                r[1]: (r[2] or "").upper()
+                for r in conn.execute("PRAGMA table_info(task_history)").fetchall()
+            }
     except sqlite3.Error:
         return False
-    finally:
-        conn.close()
     return cols.get("id") == "INTEGER"
 
 
@@ -162,9 +238,10 @@ def adopt_legacy_db(kiss_dir: Path) -> list[str]:
 
     Raises:
         sqlite3.Error: ``sorcar.db`` is a database SQLite cannot read now
-            (locked, say); nothing has been renamed.
-        TimeoutError: The lock was not released in time (:func:`_rename_lock`);
-            nothing has been renamed.
+            (locked, say), and nothing has been renamed; or a file beside
+            it is (:func:`_adopt_companion`), and the renames before it
+            stay: the next run goes on from there.
+        TimeoutError: A lock was not released in time (:func:`_rename_lock`).
     """
     if not (kiss_dir / LEGACY_NAME).is_file():
         return []
@@ -191,8 +268,10 @@ def _try_lock(fd: int) -> bool:
 
 
 @contextmanager
-def _rename_lock(kiss_dir: Path, timeout: float = 30.0) -> Iterator[None]:
-    """Hold ``history.db.rename.lock`` of *kiss_dir*, the lock of the web app's adoption.
+def _rename_lock(
+    kiss_dir: Path, timeout: float = 30.0, name: str = CURRENT_NAME
+) -> Iterator[None]:
+    """Hold ``<name>.rename.lock`` of *kiss_dir*, the lock of the web app's adoption of *name*.
 
     The lock is probed every 50 ms for at most *timeout* seconds (the web
     app's ``ADOPTION_LOCK_TIMEOUT``): a holder only looks at the files and
@@ -202,7 +281,7 @@ def _rename_lock(kiss_dir: Path, timeout: float = 30.0) -> Iterator[None]:
     Raises:
         TimeoutError: Another process still held the lock after *timeout* seconds.
     """
-    lock_path = kiss_dir / (CURRENT_NAME + ".rename.lock")
+    lock_path = kiss_dir / (name + ".rename.lock")
     with open(lock_path, "a+") as lock:
         deadline = time.monotonic() + timeout
         while not _try_lock(lock.fileno()):
@@ -251,13 +330,7 @@ def _wal_held_open(database: Path) -> sqlite3.Connection | None:
                 return None
     except OSError:
         return None
-    connection = sqlite3.connect(f"{Path(os.path.abspath(database)).as_uri()}?mode=ro", uri=True)
-    try:
-        connection.execute("PRAGMA schema_version").fetchone()
-    except sqlite3.Error:
-        connection.close()
-        raise
-    return connection
+    return _connect_read_only(database)
 
 
 def _free_name(path: Path, suffixes: tuple[str, ...] = ("",)) -> Path:
@@ -287,18 +360,149 @@ def _link_over(source: Path, target: Path) -> None:
     os.replace(staged, target)
 
 
-def _adopt_legacy_db_locked(kiss_dir: Path) -> list[str]:
-    """The renames of :func:`adopt_legacy_db`, with the lock held.
+def _leftovers(current: Path, legacy: Path) -> list[str]:
+    """Return the suffixes of the files under *current*'s name that are not *legacy*'s own.
 
-    A web app of the previous version opens ``sorcar.db`` at any moment, a
-    connection per operation, so the old name stays usable throughout, as
+    Same rule as ``kiss.core.config._leftovers``: every file of a distinct
+    database, and the sidecar of a deleted one too (SQLite would replay
+    its WAL over the adoptee), except a sidecar that an attempt that died
+    linked or copied already.
+    """
+    if _hard_linked(current, legacy):
+        return []
+    found = []
+    for suffix in SIDECARS:
+        target = current.with_name(current.name + suffix)
+        source = legacy.with_name(legacy.name + suffix)
+        if not target.exists() or _hard_linked(target, source):
+            continue
+        if not (source.is_file() and filecmp.cmp(target, source, shallow=False)):
+            found.append(suffix)
+    return found
+
+
+def _give_current_name(legacy: Path, current: Path) -> None:
+    """Rename the database *legacy* and its sidecars to *current*, the old name staying usable.
+
+    A web app of the previous version opens the old name at any moment, a
+    connection per operation, so that name stays usable throughout, as
     in ``kiss.core.config.adopt_legacy_file``: the files are hard-linked to
     their new names, the old name is swapped for the symlink in one
     rename, and only then are the old sidecar names dropped, all under a
-    connection that keeps the WAL in place.  A plain rename left no file
-    under the old name for a moment; a writer recreated it empty, and its
-    rows were stranded there.  Not on Windows, where SQLite does not
-    resolve the link: the files are simply renamed.
+    connection of the caller's that keeps the WAL in place.  A plain rename
+    left no file under the old name for a moment; a writer recreated it
+    empty, and its rows were stranded there.  Not on Windows, where SQLite
+    does not resolve the link: the sidecars are copied, the main file
+    renamed, and only then the old sidecars dropped, so an attempt that
+    died keeps every file under the old name.
+    """
+    for suffix in SIDECARS:
+        source = legacy.with_name(legacy.name + suffix)
+        target = current.with_name(current.name + suffix)
+        if not source.exists() or _hard_linked(source, target):
+            continue
+        if os.name != "nt":
+            _link_over(source, target)
+        elif suffix:
+            shutil.copyfile(source, target)
+        else:
+            os.replace(source, target)
+    if os.name != "nt":
+        link = legacy.with_name(legacy.name + ".link")
+        # Staged like the hard links (:func:`_link_over`): beside what has the name.
+        if not (link.is_symlink() and os.readlink(link) == current.name):
+            link = _free_name(link)
+            os.symlink(current.name, link)
+        os.replace(link, legacy)
+    for suffix in filter(None, SIDECARS):
+        legacy.with_name(legacy.name + suffix).unlink(missing_ok=True)
+
+
+def _set_aside(current: Path, legacy: Path, why: str) -> list[str]:
+    """Move what has *current*'s name and is not *legacy*'s own out of the way.
+
+    The files :func:`_leftovers` names go to ``<name>.stale-<UTC time>``, as
+    ``kiss.core.config.adopt_legacy_file`` names it: kept, never deleted,
+    never read, and never put over a file that has one of those names
+    already.
+
+    Returns:
+        The line that reports it, ``<file> <why>; kept as <its new name>``,
+        in a list, the file being a sidecar when only sidecars were in the
+        way; empty when nothing was.
+    """
+    leftovers = _leftovers(current, legacy)
+    if not leftovers:
+        return []
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    # Not over the leftover an adoption of the same second set aside.
+    set_aside = _free_name(current.with_name(f"{current.name}.stale-{stamp}"), SIDECARS)
+    for suffix in leftovers:
+        os.replace(
+            current.with_name(current.name + suffix),
+            set_aside.with_name(set_aside.name + suffix),
+        )
+    named = "" if "" in leftovers else leftovers[0]
+    return [f"{current.name}{named} {why}; kept as {set_aside.name}{named}"]
+
+
+def _adopt_companion(kiss_dir: Path, name: str, legacy_name: str) -> list[str]:
+    """Rename *legacy_name*, a file ``sorcar.db`` keeps beside it, to *name*.
+
+    As the web app does it (``kiss.core.config.adopt_legacy_file``) and
+    under the lock it takes for that file, ``<name>.rename.lock``, with
+    the file's WAL kept in place meanwhile.  Another file that has the
+    new name already belongs to another database -- this one's files are
+    all under the legacy name -- and is moved out of the way first
+    (:func:`_set_aside`): skipped, the database got its new name beside
+    that file and showed its events, with its own left under the old name.
+
+    Returns:
+        One line per rename performed, in order; empty when the file is
+        not there or has its new name already.
+
+    Raises:
+        sqlite3.Error: The connection that keeps the file's WAL in place
+            cannot read it now (:func:`_wal_held_open`: it is locked, or
+            has SQLite's header and is no database); it keeps its name,
+            and so does the one that has the new name.  Any other file
+            is renamed whatever it holds, as the web app renames it -- a
+            damaged database, a file this user cannot read: it is this
+            database's, and the one in the way is not.
+        TimeoutError: The lock was not released in time (:func:`_rename_lock`).
+    """
+    current = kiss_dir / name
+    legacy = kiss_dir / legacy_name
+    # No such file is a final answer, as for the database: no lock, no lock file.
+    if not legacy.is_file():
+        return []
+    done: list[str] = []
+    with _rename_lock(kiss_dir, name=name):
+        if not legacy.is_file():
+            return []
+        # The symlink an earlier adoption left under the old name: nothing to rename.
+        if current.exists() and not _hard_linked(current, legacy) and current.samefile(legacy):
+            return []
+        held = _wal_held_open(legacy) if os.name != "nt" else None
+        try:
+            done.extend(_set_aside(current, legacy, "belongs to another database"))
+            _give_current_name(legacy, current)
+        finally:
+            if held is not None:
+                held.close()
+    done.append(f"{legacy_name} renamed to {name}")
+    return done
+
+
+def _adopt_legacy_db_locked(kiss_dir: Path) -> list[str]:
+    """The renames of :func:`adopt_legacy_db`, with the lock held.
+
+    In the order of ``persistence._adopt_legacy_db_name``: what the
+    database keeps beside it first (:data:`COMPANIONS`), so that nobody
+    opens it under its new name before what it reads is beside it, then
+    a leftover ``history.db`` out of the way, then the database
+    (:func:`_give_current_name`).  Files beside a ``sorcar.db`` that is a
+    link belong to another database and keep their names.
     """
     if _live_db_name_locked(kiss_dir) != LEGACY_NAME:
         return []
@@ -307,37 +511,11 @@ def _adopt_legacy_db_locked(kiss_dir: Path) -> list[str]:
     done: list[str] = []
     held = _wal_held_open(legacy) if os.name != "nt" else None
     try:
-        if current.exists() and not _hard_linked(current, legacy):
-            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            # Not over the leftover an adoption of the same second set aside.
-            set_aside = _free_name(current.with_name(f"{CURRENT_NAME}.stale-{stamp}"), SIDECARS)
-            for suffix in SIDECARS:
-                if current.with_name(CURRENT_NAME + suffix).exists():
-                    os.replace(
-                        current.with_name(CURRENT_NAME + suffix),
-                        set_aside.with_name(set_aside.name + suffix),
-                    )
-            done.append(
-                f"{CURRENT_NAME} is a leftover from before 2026-04-24; kept as {set_aside.name}"
-            )
-        for suffix in SIDECARS:
-            source = legacy.with_name(LEGACY_NAME + suffix)
-            target = current.with_name(CURRENT_NAME + suffix)
-            if not source.exists() or _hard_linked(source, target):
-                continue
-            if os.name == "nt":
-                os.replace(source, target)
-            else:
-                _link_over(source, target)
-        if os.name != "nt":
-            link = legacy.with_name(LEGACY_NAME + ".link")
-            # Staged like the hard links (:func:`_link_over`): beside what has the name.
-            if not (link.is_symlink() and os.readlink(link) == CURRENT_NAME):
-                link = _free_name(link)
-                os.symlink(CURRENT_NAME, link)
-            os.replace(link, legacy)
-            for suffix in filter(None, SIDECARS):
-                legacy.with_name(LEGACY_NAME + suffix).unlink(missing_ok=True)
+        if not legacy.is_symlink():
+            for name, legacy_name in COMPANIONS:
+                done.extend(_adopt_companion(kiss_dir, name, legacy_name))
+        done.extend(_set_aside(current, legacy, "is a leftover from before 2026-04-24"))
+        _give_current_name(legacy, current)
     finally:
         if held is not None:
             held.close()

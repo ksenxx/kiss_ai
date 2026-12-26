@@ -9,41 +9,52 @@
 // model load that never settles, and vosk.js must not leak the Web Worker
 // of a model that failed to load.
 //
+// What a real browser can be made to do is tested there, with nothing
+// replaced: src/kiss/tests/webapp/test_vosk_model_load_chromium.py runs
+// the real voice.js and vosk.js (and its real Worker) in Chromium against
+// a loopback model URL that stalls or answers 404, and checks the model
+// requests, the Workers constructed and terminated and the mic button:
+// the 30 s timeout paints the error, a re-enable shares the download in
+// flight, the second timeout gives it up and terminates its Worker, and a
+// 404 (the worker's {event:'error'} load failure) paints its reason,
+// terminates the Worker and lets every retry download again.
+//
+// This suite keeps only the faults Chromium cannot be made to produce on
+// demand, so each one needs a stand-in, and says which:
+//
+//  * A model that loads.  The real one is a 50 MB download, so the
+//    voice.js scenarios that need one (a slow download arriving after
+//    its attempt timed out, then shared or kept) play the engine with a
+//    window.Vosk.createModel whose promises the test settles by hand.
+//    The same stub plays a bare rejection with no error, which the real
+//    createModel never makes (voice.js still guards against it).  A load
+//    that fails after its attempt timed out is driven in Chromium
+//    (src/kiss/tests/webapp/test_vosk_model_load_chromium.py).  With
+//    the stub, the test fires voice.js's 30 s model-load timers by hand
+//    (captureLoadTimeouts) rather than sleeping past real ones.
+//  * A Worker that never boots (its blob: URL blocked by CSP, a crash of
+//    its top-level script or WASM) and a worker that reports load:false
+//    or a later error after its model loaded.  jsdom has no Worker, so
+//    the real vosk.js runs over fakeWorkerClass, which plays the
+//    worker's side of the protocol and records terminate(); jsdom has no
+//    URL.createObjectURL either, so the blob: URL is a fixed string.
+//
 // Defects being reproduced (each test failed against the pre-fix code):
 //
-//  CAND-4  vosk.js's createModel settles only when its worker posts a
-//          'load' message. A worker that fails to boot at all (its blob:
-//          URL blocked by CSP, a top-level script/WASM crash) fires only
-//          a Worker 'error' event that nobody listens for, so createModel
-//          never settles, startBrowserPipeline never reaches its settle
-//          handler, and `busy` stays true for the page lifetime: the mic
-//          button is wedged on 'loading' and every later re-enable defers
-//          to `busy` and merely repaints 'loading'. voice.js must bound
-//          the load with a timeout that paints the error state and clears
-//          `busy` so a re-enable can try again.
+//  CAND-4  A model load that never settles left `busy` true for the page
+//          lifetime; voice.js bounds every attempt with a timeout, keeps
+//          a download that is still running for the next attempt, and
+//          forgets one that failed.
 //
-//  CAND-5  When the worker boots but the model fails to load (bad or
-//          unreachable modelUrl: the worker posts 'load' with
-//          result=false), createModel rejected and dropped the Model
-//          instance without terminate(): the live Web Worker leaked, one
-//          more per retry. The real media/vosk.js is exercised for this,
-//          with only the Worker/createObjectURL browser primitives
-//          stubbed (jsdom has no Web Workers).
+//  CAND-5  When the worker reported load:false, createModel rejected and
+//          dropped the Model instance without terminate(): the live Web
+//          Worker leaked, one more per retry.
 //
-//  W5 F1   (audit 2026-11-01) The vendored worker reports a failed model
-//          load (WASM init, IndexedDB, a model download answering 404,
-//          extraction, Kaldi model construction) as the protocol message
-//          {event:'error', error:<message>}, never as {event:'load',
-//          result:false}.  createModel listened only for 'load' and the
-//          native Worker 'error' event, so a real load failure left it
-//          pending for ever with its Worker alive; voice.js then timed
-//          out and, its page-wide modelPromise being forgotten only on
-//          rejection, every later enable reused the dead promise: no new
-//          download until the page was reloaded.
+//  CAND-6  A Worker that fails to boot fires only a Worker 'error' event,
+//          which nobody listened for, so createModel never settled.
 //
-// The CAND-4 harness mimics voiceBrowserPipelineLifecycle.test.js: real
-// voice.js + main.js in jsdom, with the embedder capabilities (Vosk,
-// AudioContext, getUserMedia) stubbed the way that suite stubs them.
+//  W5 F1   The worker's {event:'error'} load failure must not kill a
+//          model that loaded: its listener is one-shot.
 
 const assert = require('assert');
 const fs = require('fs');
@@ -56,12 +67,16 @@ const {
   MEDIA,
 } = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {micBtn, makeVoskWindow, VOICE_CFG} = require('./voice_page_helpers');
+const {
+  micBtn,
+  makeVoskWindow,
+  FakeWorkerBase,
+  VOICE_CFG,
+} = require('./voice_page_helpers');
 
 const {test, report} = makeRunner();
 
 const MODEL_URL = 'https://models.example.com/m.tar.gz';
-const LOAD_ERROR = 'HTTP error! status: 404';
 
 /** A loaded model.  No test grants the microphone, so the pipeline
  *  never builds a recognizer from it. */
@@ -76,56 +91,32 @@ function fakeModel() {
 // concurrently.  Any other delay (the fake worker's own failure, the
 // pipeline's own timers) keeps the real setTimeout.  Between two steps a
 // test waits one timer turn (settle): the pipeline and createModel move
-// on promise chains alone.
-const LOAD_TIMEOUT_MS = 60;
+// on promise chains alone.  main.js arms timers of the same length of
+// its own: a load timer is one set while voice.js (named VOICE_URL for
+// V8) is on the stack.
+const LOAD_TIMEOUT_MS = 30000;
+const VOICE_URL = 'model-lifecycle-voice.js';
 
 /**
  * A Worker stand-in for jsdom (which has none): records postMessage
  * traffic and terminate() calls and lets the test play the worker's side
- * of the vosk protocol.  `failure` makes every instance fail by itself:
- * `{bootError}` raises the standard asynchronous `error` event shortly
- * after construction without ever posting a load message (a script/WASM
- * that fails to boot); `{loadError}` answers the {action:'load'} message
- * with the protocol message {event:'error', error} (what the embedded
- * RecognizerWorker posts when load() rejects) and never with a 'load'.
+ * of the vosk protocol.  With `bootError` every instance raises the
+ * standard asynchronous `error` event shortly after construction without
+ * ever posting a load message (a script/WASM that fails to boot).
  */
-function fakeWorkerClass(workers, failure) {
-  const {bootError, loadError} = failure || {};
-  return class FakeWorker {
+function fakeWorkerClass(workers, bootError) {
+  return class FakeWorker extends FakeWorkerBase {
     constructor() {
-      this.listeners = new Map();
-      this.posted = [];
-      this.terminated = false;
-      workers.push(this);
+      super(workers);
       if (bootError) setTimeout(() => this.emitError({message: bootError}), 5);
-    }
-    addEventListener(type, cb) {
-      const list = this.listeners.get(type) || [];
-      list.push(cb);
-      this.listeners.set(type, list);
-    }
-    removeEventListener(type, cb) {
-      const list = this.listeners.get(type) || [];
-      const i = list.indexOf(cb);
-      if (i >= 0) list.splice(i, 1);
-    }
-    postMessage(msg) {
-      this.posted.push(msg);
-      if (loadError && msg && msg.action === 'load') {
-        setTimeout(() => this.emit({event: 'error', error: loadError}), 5);
-      }
-    }
-    terminate() {
-      this.terminated = true;
     }
     /** Play the worker: deliver `data` to the page-side Model. */
     emit(data) {
-      for (const cb of (this.listeners.get('message') || []).slice())
-        cb({data});
+      this.dispatch('message', {data});
     }
     /** Boot failure: the standard asynchronous Worker `error` event. */
     emitError(err) {
-      for (const cb of (this.listeners.get('error') || []).slice()) cb(err);
+      this.dispatch('error', err);
     }
     errorListenerCount() {
       return (this.listeners.get('error') || []).length;
@@ -136,9 +127,8 @@ function fakeWorkerClass(workers, failure) {
 /**
  * A browser-mode page whose window.Vosk.createModel returns promises the
  * test settles (or never settles) by hand, counting every call.  With
- * `realVosk` the real vendored vosk.js supplies window.Vosk instead, over
- * fake Workers (`bootWorkers`) that fail as `workerFailure` says
- * (fakeWorkerClass's `failure`; without one they never report at all).
+ * `bootError` the real vendored vosk.js supplies window.Vosk instead,
+ * over fake Workers (`bootWorkers`) that fail to boot with that message.
  */
 function makePage(opts) {
   const options = opts || {};
@@ -150,10 +140,11 @@ function makePage(opts) {
     beforeScripts: win =>
       installVoiceStubs(win, options, mic, vosk, bootWorkers, loadTimers),
     extraScripts: ['voice.js'],
+    sourceUrl: {'voice.js': VOICE_URL},
   });
   // voice.js only reads window.Vosk lazily (loadVosk at mic click), so
   // the real bundle may follow it.
-  if (options.realVosk) {
+  if (options.bootError) {
     win.eval(fs.readFileSync(path.join(MEDIA, 'vosk.js'), 'utf8'));
   }
   /** Fire every armed, uncleared model-load timeout, as the clock would. */
@@ -169,7 +160,9 @@ function captureLoadTimeouts(win, loadTimers) {
   const realSetTimeout = win.setTimeout;
   const realClearTimeout = win.clearTimeout;
   win.setTimeout = function (cb, ms, ...args) {
-    if (ms !== LOAD_TIMEOUT_MS) return realSetTimeout.call(win, cb, ms, ...args);
+    if (ms !== LOAD_TIMEOUT_MS || !new Error().stack.includes(VOICE_URL)) {
+      return realSetTimeout.call(win, cb, ms, ...args);
+    }
     const timer = {cb};
     loadTimers.push(timer);
     return timer;
@@ -197,13 +190,10 @@ function installVoiceStubs(win, options, mic, vosk, bootWorkers, loadTimers) {
     },
   });
 
-  if (options.realVosk) {
-    // Integrated mode: the REAL vendored vosk.js is loaded below and
-    // window.Vosk comes from it; its Workers fail to boot (the leak the
-    // boot-error path exists for), fail the model load (the protocol
-    // error) or, without a `workerFailure`, never report at all (the
-    // leak the give-up cancel exists for).
-    win.Worker = fakeWorkerClass(bootWorkers, options.workerFailure);
+  if (options.bootError) {
+    // The REAL vendored vosk.js is loaded after the page and window.Vosk
+    // comes from it; its Workers fail to boot.
+    win.Worker = fakeWorkerClass(bootWorkers, options.bootError);
     if (typeof win.URL.createObjectURL !== 'function') {
       win.URL.createObjectURL = () => 'blob:fake-vosk-worker';
     }
@@ -211,91 +201,26 @@ function installVoiceStubs(win, options, mic, vosk, bootWorkers, loadTimers) {
     win.Vosk = {
       createModel: () => {
         vosk.createModelCalls++;
-        const settler = {cancelled: false};
-        const load = new Promise((resolve, reject) => {
+        const settler = {};
+        vosk.settlers.push(settler);
+        return new Promise((resolve, reject) => {
           settler.resolve = resolve;
           settler.reject = reject;
         });
-        // The engine's give-up handle (vosk.js createModel.cancel): the
-        // real one terminates the worker, then rejects the load.
-        load.cancel = () => {
-          settler.cancelled = true;
-          settler.reject(new Error('Gave up loading the speech model'));
-        };
-        vosk.settlers.push(settler);
-        return load;
       },
     };
   }
 
-  win.__VOICE__ = Object.assign({}, VOICE_CFG, options.cfg || {});
+  win.__VOICE__ = Object.assign({}, VOICE_CFG);
   win.localStorage.setItem('kissVoiceEnabled', '0');
-}
-
-// ---------------------------------------------------------------------
-// CAND-5 harness: the REAL media/vosk.js in a bare window. jsdom has no
-// Web Workers, so the Worker handed to vosk's WorkerFactory is a fake
-// that records postMessage traffic and terminate() calls and lets the
-// test play the worker's side of the protocol.
-// ---------------------------------------------------------------------
-
-/** The live list of 'error' listeners on the page-side Models of `win`
- *  (createModel's one-shot protocol-error listener). */
-function modelErrorListeners(win) {
-  const listeners = [];
-  const realAdd = win.EventTarget.prototype.addEventListener;
-  const realRemove = win.EventTarget.prototype.removeEventListener;
-  win.EventTarget.prototype.addEventListener = function (type, cb, opts) {
-    if (type === 'error' && this instanceof win.Vosk.Model) listeners.push(cb);
-    return realAdd.call(this, type, cb, opts);
-  };
-  win.EventTarget.prototype.removeEventListener = function (type, cb, opts) {
-    if (type === 'error' && this instanceof win.Vosk.Model) {
-      const i = listeners.indexOf(cb);
-      if (i >= 0) listeners.splice(i, 1);
-    }
-    return realRemove.call(this, type, cb, opts);
-  };
-  return listeners;
 }
 
 async function main() {
   await test(
-    'CAND-4: a model load that never settles times out into the error ' +
-      'state instead of wedging voice on loading forever',
+    'CAND-4: a retry made after the timeout shares the download in flight ' +
+      'and goes on to the microphone when it arrives',
     async () => {
-      const page = makePage({cfg: {modelLoadTimeoutMs: LOAD_TIMEOUT_MS}});
-      const {win, vosk, fireLoadTimeout} = page;
-      micBtn(win).click(); // browser mode: pipeline starts directly
-      await settle();
-      assert.strictEqual(vosk.createModelCalls, 1);
-      assert.ok(
-        micBtn(win).classList.contains('voice-loading'),
-        `must be loading while the model loads: ${micBtn(win).className}`,
-      );
-      // The worker never posts 'load': createModel never settles.
-      fireLoadTimeout();
-      await settle();
-      const btn = micBtn(win);
-      assert.ok(
-        btn.classList.contains('voice-error'),
-        `the timed-out load must paint the error state: ${btn.className}`,
-      );
-      assert.strictEqual(
-        win.localStorage.getItem('kissVoiceEnabled'),
-        '0',
-        'the failed attempt must clear the persisted intent',
-      );
-      win.close();
-    },
-  );
-
-  await test(
-    'CAND-4: after the timeout, busy is cleared so re-enabling is honoured; ' +
-      'it waits for the download already in flight instead of starting a ' +
-      'second one',
-    async () => {
-      const page = makePage({cfg: {modelLoadTimeoutMs: LOAD_TIMEOUT_MS}});
+      const page = makePage();
       const {win, mic, vosk, fireLoadTimeout} = page;
       micBtn(win).click();
       await settle();
@@ -330,7 +255,7 @@ async function main() {
     'CAND-4: a model that arrives after its timeout is kept for the next ' +
       'enable, which uses it without another download',
     async () => {
-      const page = makePage({cfg: {modelLoadTimeoutMs: LOAD_TIMEOUT_MS}});
+      const page = makePage();
       const {win, mic, vosk, fireLoadTimeout} = page;
       micBtn(win).click();
       await settle();
@@ -357,133 +282,10 @@ async function main() {
   );
 
   await test(
-    'CAND-4: a shared load that fails after the timeout is forgotten, so ' +
-      'the next enable starts a fresh one',
-    async () => {
-      const page = makePage({cfg: {modelLoadTimeoutMs: LOAD_TIMEOUT_MS}});
-      const {win, vosk, fireLoadTimeout} = page;
-      micBtn(win).click();
-      await settle();
-      fireLoadTimeout();
-      await settle();
-      vosk.settlers[0].reject(new Error('model download failed'));
-      await settle();
-      assert.ok(
-        micBtn(win).classList.contains('voice-error'),
-        `the late failure must not repaint the UI: ${micBtn(win).className}`,
-      );
-      micBtn(win).click();
-      await settle();
-      assert.strictEqual(
-        vosk.createModelCalls,
-        2,
-        'a failed download is not reused; the retry downloads again',
-      );
-      win.close();
-    },
-  );
-
-  await test(
-    'CAND-4: a load that two attempts in a row timed out on is given up as ' +
-      'stalled: the engine cancels it and the next enable downloads afresh',
-    async () => {
-      const page = makePage({cfg: {modelLoadTimeoutMs: LOAD_TIMEOUT_MS}});
-      const {win, mic, vosk, fireLoadTimeout} = page;
-      micBtn(win).click();
-      await settle();
-      fireLoadTimeout();
-      await settle();
-      assert.ok(!vosk.settlers[0].cancelled, 'the first timeout keeps sharing');
-      micBtn(win).click(); // the retry shares the load still in flight
-      await settle();
-      assert.strictEqual(vosk.createModelCalls, 1);
-      fireLoadTimeout(); // ... which never settles either
-      await settle();
-      assert.ok(micBtn(win).classList.contains('voice-error'));
-      assert.ok(vosk.settlers[0].cancelled, 'the second timeout cancels it');
-      micBtn(win).click();
-      await settle();
-      assert.strictEqual(
-        vosk.createModelCalls,
-        2,
-        'the third attempt must not wait on the stalled load again',
-      );
-      assert.ok(
-        micBtn(win).classList.contains('voice-loading'),
-        `the fresh load must be visibly loading: ${micBtn(win).className}`,
-      );
-      vosk.settlers[1].resolve(fakeModel());
-      await settle();
-      assert.strictEqual(mic.calls.length, 1, 'the fresh model opens the mic');
-      assert.ok(!vosk.settlers[1].cancelled, 'the fresh load is never cancelled');
-      win.close();
-    },
-  );
-
-  await test(
-    'W10/F1 integrated: real vosk.js+voice.js — a worker that never reports ' +
-      'is terminated when its load is given up, so retries never pile up ' +
-      'live workers',
-    async () => {
-      const page = makePage({
-        realVosk: true,
-        cfg: {modelLoadTimeoutMs: LOAD_TIMEOUT_MS},
-      });
-      const {win, bootWorkers, fireLoadTimeout} = page;
-      for (let attempt = 1; attempt <= 6; attempt++) {
-        micBtn(win).click();
-        await settle();
-        fireLoadTimeout();
-        await settle();
-        assert.ok(micBtn(win).classList.contains('voice-error'));
-        const live = bootWorkers.filter(w => !w.terminated);
-        assert.ok(
-          live.length <= 1,
-          `attempt ${attempt}: ${live.length} live workers of ${bootWorkers.length}`,
-        );
-        assert.strictEqual(
-          live.length,
-          attempt % 2,
-          `attempt ${attempt}: the given-up worker must be terminated`,
-        );
-      }
-      assert.strictEqual(bootWorkers.length, 3, 'one fresh load per give-up');
-      assert.ok(bootWorkers.every(w => w.terminated), 'all hard-terminated');
-      win.close();
-    },
-  );
-
-  await test(
-    'CAND-4: a load failure reported before the timeout still paints the ' +
-      'error and clears busy (regression guard)',
-    async () => {
-      const page = makePage({cfg: {modelLoadTimeoutMs: 5000}});
-      const {win, vosk} = page;
-      micBtn(win).click();
-      await settle();
-      vosk.settlers[0].reject(new Error('model download failed'));
-      await settle();
-      const btn = micBtn(win);
-      assert.ok(
-        btn.classList.contains('voice-error'),
-        `a real load failure must stay visible: ${btn.className}`,
-      );
-      assert.ok(
-        btn.getAttribute('data-tooltip').includes('model download failed'),
-        `the failure reason must be shown: ${btn.getAttribute('data-tooltip')}`,
-      );
-      micBtn(win).click();
-      await settle();
-      assert.strictEqual(vosk.createModelCalls, 2, 'retry must be possible');
-      win.close();
-    },
-  );
-
-  await test(
     'CAND-4: a bare rejection (the vendored reject() carries no error) ' +
       'still paints a readable reason',
     async () => {
-      const page = makePage({cfg: {modelLoadTimeoutMs: 5000}});
+      const page = makePage();
       const {win, vosk} = page;
       micBtn(win).click();
       await settle();
@@ -542,7 +344,10 @@ async function main() {
     load.cancel();
     await settle();
     assert.ok(workers[0].terminated, 'the silent worker is hard-terminated');
-    assert.match(rejection && rejection.message, /Gave up loading the speech model/);
+    assert.match(
+      rejection && rejection.message,
+      /Gave up loading the speech model/,
+    );
     const loaded = win.Vosk.createModel(MODEL_URL);
     let model = null;
     loaded.then(m => {
@@ -690,153 +495,32 @@ async function main() {
     },
   );
 
-  await test(
-    "W5 F1: the worker's {event:'error'} load failure rejects createModel " +
-      'with the reason, hard-terminates the Worker and drops the listeners',
-    async () => {
-      const {win, workers} = makeVoskWindow(fakeWorkerClass);
-      const modelListeners = modelErrorListeners(win);
-      let rejection = null;
-      win.Vosk.createModel(MODEL_URL).catch(e => {
-        rejection = e;
-      });
-      assert.strictEqual(workers.length, 1, 'the model must spawn a worker');
-      const worker = workers[0];
-      assert.ok(
-        worker.posted.some(m => m && m.action === 'load'),
-        'the model must have asked its worker to load',
-      );
-      assert.strictEqual(
-        modelListeners.length,
-        1,
-        'createModel must listen for the protocol error while loading',
-      );
-      // The real worker: LoadVosk()/IDBFS/downloadAndExtract rejected, so
-      // RecognizerWorker posts the protocol error and no load message.
-      worker.emit({event: 'error', error: LOAD_ERROR});
-      await settle();
-      assert.ok(rejection, 'createModel must reject on the protocol error');
-      assert.ok(
-        String(rejection.message).includes(LOAD_ERROR),
-        'the rejection carries the load error detail: ' + rejection.message,
-      );
-      assert.ok(
-        String(rejection.message).includes(MODEL_URL),
-        'the rejection names the model: ' + rejection.message,
-      );
-      // The worker never built its Kaldi model: Worker.terminate()
-      // reclaims it.
-      assert.strictEqual(
-        worker.terminated,
-        true,
-        'the load-failed Worker must be reclaimed with Worker.terminate()',
-      );
-      assert.strictEqual(
-        worker.errorListenerCount(),
-        0,
-        'the one-shot boot-error listener is removed on settlement',
-      );
-      assert.strictEqual(
-        modelListeners.length,
-        0,
-        'the one-shot protocol-error listener is removed on settlement',
-      );
-      win.close();
-    },
-  );
-
-  await test(
-    'W5 F1: every load-failure retry frees its own Worker, and a model ' +
-      'that loaded keeps its Worker through a later protocol error',
-    async () => {
-      const {win, workers} = makeVoskWindow(fakeWorkerClass);
-      const modelListeners = modelErrorListeners(win);
-      for (let attempt = 0; attempt < 3; attempt++) {
-        let rejected = 0;
-        win.Vosk.createModel(MODEL_URL).catch(() => {
-          rejected++;
-        });
-        assert.strictEqual(workers.length, attempt + 1);
-        workers[attempt].emit({event: 'error', error: LOAD_ERROR});
-        await settle();
-        assert.strictEqual(rejected, 1, `attempt ${attempt} must reject`);
-      }
-      const leaked = workers.filter(w => !w.terminated);
-      assert.strictEqual(
-        leaked.length,
-        0,
-        `${leaked.length} of ${workers.length} load-failed workers leaked`,
-      );
-      // A successful load: the protocol-error listener goes away with
-      // the boot listener, so a runtime error (an unknown message, a
-      // recognizer the worker no longer knows) cannot kill the model.
-      let model = null;
-      win.Vosk.createModel(MODEL_URL).then(m => {
-        model = m;
-      });
-      const live = workers[3];
-      live.emit({event: 'load', result: true});
-      await settle();
-      assert.ok(model, 'createModel must resolve');
-      assert.strictEqual(modelListeners.length, 0, 'listener dropped on load');
-      live.emit({event: 'error', error: 'Unknown message {}'});
-      live.emit({event: 'error', recognizerId: 'gone', error: 'no such'});
-      await settle();
-      assert.ok(!live.terminated, 'a late error must not kill the live model');
-      assert.ok(model.ready, 'the model stays ready');
-      win.close();
-    },
-  );
-
-  await test(
-    'W5 F1 integrated: real main.js+voice.js+vosk.js — a 404 model ' +
-      'download paints its reason, and the retry downloads afresh',
-    async () => {
-      const {win, bootWorkers} = makePage({
-        realVosk: true,
-        workerFailure: {loadError: LOAD_ERROR},
-        cfg: {modelLoadTimeoutMs: 5000},
-      });
-      micBtn(win).click();
-      await waitFor(
-        () => micBtn(win).classList.contains('voice-error'),
-        'the mic button must recover to the error state',
-      );
-      const tooltip = micBtn(win).getAttribute('data-tooltip');
-      assert.ok(
-        tooltip.includes(LOAD_ERROR),
-        `the download failure must be shown, not a timeout: ${tooltip}`,
-      );
-      assert.strictEqual(bootWorkers.length, 1, 'one Worker for the first try');
-      assert.strictEqual(
-        bootWorkers[0].terminated,
-        true,
-        'and it is reclaimed',
-      );
-      // The outage is over as far as voice.js can know: the retry must
-      // start a fresh download instead of reusing the dead promise.
-      micBtn(win).click();
-      await waitFor(
-        () => bootWorkers.length === 2 && bootWorkers[1].terminated,
-        'the retry must create a second Worker and reclaim it in turn',
-      );
-      assert.ok(
-        micBtn(win).classList.contains('voice-error'),
-        `the retry fails visibly again: ${micBtn(win).className}`,
-      );
-      win.close();
-    },
-  );
+  await test("W5 F1: a model that loaded keeps its Worker through a later {event:'error'}", async () => {
+    const {win, workers} = makeVoskWindow(fakeWorkerClass);
+    let model = null;
+    win.Vosk.createModel(MODEL_URL).then(m => {
+      model = m;
+    });
+    const live = workers[0];
+    live.emit({event: 'load', result: true});
+    await settle();
+    assert.ok(model, 'createModel must resolve');
+    // A runtime error (an unknown message, a recognizer the worker no
+    // longer knows) is not a load failure: the one-shot load-error
+    // listener went away with the load.
+    live.emit({event: 'error', error: 'Unknown message {}'});
+    live.emit({event: 'error', recognizerId: 'gone', error: 'no such'});
+    await settle();
+    assert.ok(!live.terminated, 'a late error must not kill the live model');
+    assert.ok(model.ready, 'the model stays ready');
+    win.close();
+  });
 
   await test(
     'CAND-6 integrated: real main.js+vosk.js+voice.js — a Worker boot ' +
       'error recovers the mic UI AND terminates the Worker before retry',
     async () => {
-      const page = makePage({
-        realVosk: true,
-        workerFailure: {bootError: 'worker boot failed'},
-        cfg: {modelLoadTimeoutMs: 5000},
-      });
+      const page = makePage({bootError: 'worker boot failed'});
       const {win, bootWorkers} = page;
       micBtn(win).click();
       await waitFor(

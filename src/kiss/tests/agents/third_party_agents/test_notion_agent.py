@@ -243,8 +243,7 @@ class _NotionRequestHandler(RecordingHandler):
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         self._route(self._read_body())
 
-    def do_PATCH(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
-        self._route(self._read_body())
+    do_PATCH = do_POST  # noqa: N815 (BaseHTTPRequestHandler API)
 
 
 @pytest.fixture()
@@ -260,9 +259,6 @@ def backend(notion_server):
     b._base_url = f"{notion_server.base_url}/v1"
     b._token = _TOKEN
     return b, notion_server
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 _ALL_TOOL_NAMES = {
@@ -730,15 +726,19 @@ def test_notion_list_users(backend) -> None:
         {"id": "u-2", "name": "KISS Bot", "type": "bot"},
     ]
     assert server.requests[-1]["path"] == "/v1/users"
-    assert server.requests[-1]["query"] == {}
+    assert server.requests[-1]["query"] == {"page_size": ["50"]}
 
 
 def test_notion_list_users_with_cursor(backend) -> None:
-    """start_cursor becomes a query parameter on /v1/users."""
+    """start_cursor and page_size become query parameters on /v1/users.
+
+    A page cut to fit the output has no cursor, so a smaller page_size
+    is the only way to reach the users it lost.
+    """
     b, server = backend
-    result = json.loads(b.notion_list_users(start_cursor="c5"))
+    result = json.loads(b.notion_list_users(start_cursor="c5", page_size=10))
     assert result["ok"] is True
-    assert server.requests[-1]["query"] == {"start_cursor": ["c5"]}
+    assert server.requests[-1]["query"] == {"start_cursor": ["c5"], "page_size": ["10"]}
 
 
 def test_notion_create_comment(backend) -> None:
@@ -777,15 +777,19 @@ def test_notion_get_comments(backend) -> None:
         {"id": "c-2", "text": "", "created_time": "", "created_by": ""},
     ]
     assert server.requests[-1]["path"] == "/v1/comments"
-    assert server.requests[-1]["query"] == {"block_id": ["page-1"]}
+    assert server.requests[-1]["query"] == {"block_id": ["page-1"], "page_size": ["20"]}
 
 
 def test_notion_get_comments_with_cursor(backend) -> None:
-    """start_cursor becomes a query parameter on /v1/comments."""
+    """start_cursor and page_size become query parameters on /v1/comments."""
     b, server = backend
-    result = json.loads(b.notion_get_comments("page-1", start_cursor="c7"))
+    result = json.loads(b.notion_get_comments("page-1", start_cursor="c7", page_size=3))
     assert result["ok"] is True
-    assert server.requests[-1]["query"] == {"block_id": ["page-1"], "start_cursor": ["c7"]}
+    assert server.requests[-1]["query"] == {
+        "block_id": ["page-1"],
+        "page_size": ["3"],
+        "start_cursor": ["c7"],
+    }
 
 
 def test_path_traversal_ids_rejected_before_any_request(backend) -> None:

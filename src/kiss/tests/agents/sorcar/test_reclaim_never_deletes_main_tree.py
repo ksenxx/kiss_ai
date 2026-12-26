@@ -24,43 +24,18 @@ after it.  Real git repositories are used throughout — no mocks.
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 
 
-def _make_repo(path: Path, branch: str) -> Path:
-    """Create a real git repo whose checked-out branch is *branch*.
-
-    Args:
-        path: Directory to initialize (created if missing).
-        branch: Branch name to check out.
-
-    Returns:
-        The repository path.
-    """
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", branch, str(path)], capture_output=True, check=True
-    )
-    for key, value in (("user.email", "test@test.com"), ("user.name", "Test")):
-        subprocess.run(
-            ["git", "-C", str(path), "config", key, value],
-            capture_output=True, check=True,
-        )
-    (path / "README.md").write_text("# Deployed project\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True, check=True,
-    )
-    return path
+def _make_repo(path: Path, branch: str, git_dir: Path | None = None) -> Path:
+    """Create a git repo at *path* on *branch* with a committed ``README.md``."""
+    return make_repo(path, {"README.md": "# Deployed project\n"}, branch, git_dir)
 
 
 def test_reclaim_leaves_main_tree_on_worktree_named_branch() -> None:
@@ -105,20 +80,10 @@ def test_a_linked_checkout_never_deletes_the_primary_tree(separate_git_dir: bool
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         primary = root / ".kiss-worktrees" / "kiss_wt-outer" / "nested" / "primary"
-        git_dir = primary / ".git"
-        if separate_git_dir:
-            git_dir = root / "sep.git"
-            subprocess.run(
-                ["git", "init", "-b", "kiss/wt-ordinary", "--separate-git-dir", str(git_dir),
-                 str(primary)],
-                capture_output=True, check=True,
-            )
-        _make_repo(primary, "kiss/wt-ordinary")
+        git_dir = root / "sep.git" if separate_git_dir else primary / ".git"
+        _make_repo(primary, "kiss/wt-ordinary", git_dir if separate_git_dir else None)
         linked = root / "linked"
-        subprocess.run(
-            ["git", "-C", str(primary), "worktree", "add", "-b", "side", str(linked)],
-            capture_output=True, check=True,
-        )
+        git(primary, "worktree", "add", "-b", "side", str(linked))
         stray = root / "stray"
         stray.mkdir()
         clone = _make_repo(linked / ".kiss-worktrees" / "kiss_wt-clone", "main")
@@ -154,7 +119,7 @@ def test_reclaim_spares_an_orphan_whose_settings_git_cannot_read(
     """
     with tempfile.TemporaryDirectory() as tmp:
         repo = _make_repo(Path(tmp) / "project", "main")
-        subprocess.run(["git", "-C", str(repo), "branch", "elsewhere"], check=True)
+        git(repo, "branch", "elsewhere")
         branch = "kiss/wt-orphan"
         wt_dir = repo / ".kiss-worktrees" / "kiss_wt-orphan"
         assert GitWorktreeOps.create(repo, branch, wt_dir)

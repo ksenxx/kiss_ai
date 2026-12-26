@@ -439,12 +439,49 @@ def _usable(record: dict[str, Any]) -> bool:
     return bool(record.get("access_token")) and time.time() < record.get("expires_at", 0) - 60
 
 
+_OAUTH_ERRORS = (
+    "invalid_request",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "invalid_scope",
+)
+"""The reasons a token endpoint may give for a refusal (RFC 6749, section 5.2)."""
+
+
+def _refusal(record: dict[str, Any], resp: requests.Response) -> str:
+    """Return what the error of a refused refresh tells of the answer *resp*.
+
+    Google's own token endpoint is quoted, as far as 200 characters go.
+    Any other is the one a record names in its place (the KISS Connect
+    a sign-in was made at): its answer is another party's text, and of
+    it only the reason is told, when it is one of :data:`_OAUTH_ERRORS`.
+
+    Args:
+        record: The token record that was refreshed.
+        resp: The 400 or 401 of its token endpoint.
+    """
+    if record["token_url"] == _provider().token_url:
+        return resp.text[:200]
+    try:
+        reason = resp.json().get("error")
+    except (ValueError, AttributeError):  # no JSON, or JSON that is no object
+        reason = None
+    return str(reason) if reason in _OAUTH_ERRORS else "no reason given"
+
+
 def _access_token(service: str) -> str:
     """Return *service*'s access token from its token file, refreshed when due.
 
     The refresh runs under the file's lock and re-reads the record
     first, so it neither repeats a refresh another process just did nor
     writes a token back over a sign-in that was cleared meanwhile.
+
+    The refresh token is posted to the token endpoint of the record and
+    nowhere else: a token endpoint does not redirect, and one that
+    answers with a redirect is not followed (a 307 or a 308 would have
+    the form sent again, as it is, to the address it names).
 
     Args:
         service: KISS service name.
@@ -457,7 +494,7 @@ def _access_token(service: str) -> str:
             :class:`SignInExpiredError` when Google refused the refresh
             token.
         requests.RequestException: When the token endpoint could not be
-            asked (unreachable, or a server error).
+            asked (unreachable, a server error, or a redirect).
     """
     path = _record_path(service)
     record = _read_json(path)
@@ -476,11 +513,17 @@ def _access_token(service: str) -> str:
         }
         if record.get("client_secret"):
             form["client_secret"] = record["client_secret"]
-        resp = requests.post(record["token_url"], data=form, timeout=30)
+        resp = requests.post(record["token_url"], data=form, timeout=30, allow_redirects=False)
         if resp.status_code in (400, 401):
             raise SignInExpiredError(
                 f"Google no longer accepts the {service} sign-in (HTTP {resp.status_code}: "
-                f"{resp.text[:200]}); call authenticate_{service}() to sign in again"
+                f"{_refusal(record, resp)}); call authenticate_{service}() to sign in again"
+            )
+        if 300 <= resp.status_code < 400:
+            raise requests.HTTPError(
+                f"the token endpoint of the {service} sign-in answered with a redirect "
+                f"(HTTP {resp.status_code}), which is not followed",
+                response=resp,
             )
         resp.raise_for_status()
         data = resp.json()

@@ -205,7 +205,10 @@ def _report_call(severity: str, prompt_tokens: int) -> bytes:
 
 
 def _tool_schema_on_the_wire(request: dict[str, Any], name: str) -> dict[str, Any]:
-    return next(t["function"] for t in request["tools"] if t["function"]["name"] == name)
+    schema: dict[str, Any] = next(
+        t["function"] for t in request["tools"] if t["function"]["name"] == name
+    )
+    return schema
 
 
 def _trajectory_files() -> set[Path]:
@@ -312,7 +315,9 @@ class TestHeadlessPath:
         before = _trajectory_files()
         with serve(script) as (url, requests):
             env.setenv(URL_ENV, url)
-            outcome = run_sea(sea_path, "Review the patch.", work_dir=str(tmp_path))
+            outcome = run_sea(
+                sea_path, "Review the patch.", work_dir=str(tmp_path), save_trajectories=True
+            )
         assert outcome.error == ""
         assert outcome.success is False
         assert outcome.model == MODEL == requests[0]["model"]
@@ -335,7 +340,7 @@ class TestHeadlessPath:
         for path in outcome.trajectory_paths:
             path.unlink()
 
-    def test_save_trajectories_false_writes_nothing(
+    def test_a_run_writes_no_trajectory_unless_asked(
         self, sea_path: Path, env: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         env.setenv(MODE_ENV, "token-cap")
@@ -343,9 +348,7 @@ class TestHeadlessPath:
         before = _trajectory_files()
         with serve(script) as (url, _requests):
             env.setenv(URL_ENV, url)
-            outcome = run_sea(
-                sea_path, "Review the patch.", work_dir=str(tmp_path), save_trajectories=False
-            )
+            outcome = run_sea(sea_path, "Review the patch.", work_dir=str(tmp_path))
         assert "Token cap: 200 output tokens." in outcome.result
         assert outcome.trajectory_paths == ()
         assert _trajectory_files() == before
@@ -513,6 +516,29 @@ class TestFailingHook:
         for _ in range(2):
             with pytest.raises(SeaError, match=r"raised: RuntimeError: broken"):
                 shared.tool_call_hook("Bash", {})
+
+    def test_optional_hooks_that_is_not_a_tuple_of_names_is_a_broken_sea(self) -> None:
+        """A typo'd declaration fails the run at load as a :exc:`SeaError`, not as a TypeError."""
+
+        class Typo(BaseSea):
+            optional_hooks = None  # type: ignore[assignment]
+
+            def tool_call_hook(self, name: str, args: dict[str, Any]) -> Verdict:
+                raise RuntimeError("broken")
+
+        class NotNames(Typo):
+            optional_hooks = (1,)  # type: ignore[assignment]
+            tool_call_hook = Typo.tool_call_hook
+
+        for sea, got in ((Typo(), "NoneType"), (NotNames(), "int")):
+            broken = rf"optional_hooks of SEA .* must be a tuple of hook names, got {got}"
+            with pytest.raises(SeaError, match=broken):
+                evaluate_sea([sea], "task")
+            # The hooks called without evaluate_sea (a SkillOpt rollout) say so too.
+            with pytest.raises(SeaError, match=broken):
+                sea_commands.base_tool_call_hook([sea], "Bash", {})
+        listed = type("Listed", (BaseSea,), {"optional_hooks": ["tool_call_hook"]})
+        assert evaluate_sea([listed()], "task").tool_call_hook("Bash", {}).allowed
 
 
 class TestContract:

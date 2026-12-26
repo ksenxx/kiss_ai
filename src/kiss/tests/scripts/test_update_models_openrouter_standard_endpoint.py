@@ -25,10 +25,9 @@ from __future__ import annotations
 
 import json
 import sys
-import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +35,7 @@ import pytest
 
 import kiss.scripts.update_models as mod
 from kiss.core.models import model_info
+from kiss.tests.scripts.test_update_models_decisions import _loopback_server, _point_fetch_at
 
 SOL_ID = "openai/gpt-5.6-sol"
 SOL = f"openrouter/{SOL_ID}"
@@ -150,26 +150,29 @@ def _entry(**prices: Any) -> dict[str, Any]:
 
 
 class _OpenRouterHandler(BaseHTTPRequestHandler):
-    """Serve the models listing, its decisions variant and ``/<id>/endpoints``."""
+    """Serve the models listing, its decisions variant and ``/<id>/endpoints``.
 
-    listing: dict[str, Any] = {"data": []}
-    endpoints: dict[str, Any] = {}  # model id -> document, or an int HTTP status
-    lookups: list[str] = []  # the model ids whose endpoints were requested, in order
+    :func:`_openrouter` gives each server a subclass of its own that holds
+    its documents and its lookups.
+    """
+
+    listing: dict[str, Any]
+    endpoints: dict[str, Any]  # model id -> document, or an int HTTP status
+    lookups: list[str]  # the model ids whose endpoints were requested, in order
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return
 
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
-        handler = _OpenRouterHandler
         document: Any
         if self.path.endswith("/endpoints"):
             model_id = self.path.split("/api/v1/models/", 1)[1].removesuffix("/endpoints")
-            handler.lookups.append(model_id)
-            document = handler.endpoints.get(model_id, _endpoints(model_id))
+            self.lookups.append(model_id)
+            document = self.endpoints.get(model_id, _endpoints(model_id))
         elif "output_modalities=decisions" in self.path:
             document = {"data": []}
         else:
-            document = handler.listing
+            document = self.listing
         if isinstance(document, int):
             self.send_response(document)
             self.send_header("Content-Length", "0")
@@ -187,24 +190,16 @@ class _OpenRouterHandler(BaseHTTPRequestHandler):
 def _openrouter(
     monkeypatch: pytest.MonkeyPatch, listing: list[dict[str, Any]], endpoints: dict[str, Any]
 ) -> Iterator[list[str]]:
-    """Point the updater at a local OpenRouter; yield the endpoint lookups it receives."""
-    _OpenRouterHandler.listing = {"data": listing}
-    _OpenRouterHandler.endpoints = endpoints
-    _OpenRouterHandler.lookups = []
-    server = HTTPServer(("127.0.0.1", 0), _OpenRouterHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    url = f"http://127.0.0.1:{server.server_port}/api/v1/models"
-    monkeypatch.setattr(mod, "OPENROUTER_MODELS_URL", url)
-    monkeypatch.setattr(
-        mod, "OPENROUTER_DECISIONS_MODELS_URL", f"{url}?output_modalities=decisions"
-    )
-    try:
-        yield _OpenRouterHandler.lookups
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    """Point the updater at a local OpenRouter; yield the endpoint lookups it receives.
+
+    The updater's URLs point back at OpenRouter when the context ends.
+    """
+    lookups: list[str] = []
+    state = {"listing": {"data": listing}, "endpoints": endpoints, "lookups": lookups}
+    handler = type("_OneOpenRouter", (_OpenRouterHandler,), state)
+    with _loopback_server(handler) as base, monkeypatch.context() as local:
+        _point_fetch_at(local, f"{base}/api/v1/models")
+        yield lookups
 
 
 def _refresh(
@@ -253,6 +248,14 @@ _GEM_STANDARD_FIELDS = {
     "audio_input_price_per_1M": 1.5,
     "audio_output_price_per_1M": 7.5,
 }
+_GEM_AT_SURCHARGE = {
+    "input_price_per_1M": 0.825,
+    "output_price_per_1M": 4.125,
+    "cache_read_price_per_1M": 0.0825,
+    "audio_input_price_per_1M": 0.825,
+    "audio_output_price_per_1M": 8.25,
+    "image_output_price_per_1M": 33.0,
+}
 
 
 def _gem_endpoints() -> dict[str, Any]:
@@ -268,15 +271,7 @@ def _gem_endpoints() -> dict[str, Any]:
 
 def test_entry_catalogued_at_the_surcharge_is_corrected(monkeypatch: pytest.MonkeyPatch) -> None:
     """gemini-3.8-flash: catalog == headline == google-vertex/us, so the headline moves nothing."""
-    at_surcharge = {
-        "input_price_per_1M": 0.825,
-        "output_price_per_1M": 4.125,
-        "cache_read_price_per_1M": 0.0825,
-        "audio_input_price_per_1M": 0.825,
-        "audio_output_price_per_1M": 8.25,
-        "image_output_price_per_1M": 33.0,
-    }
-    current = {GEM: _entry(**at_surcharge)}
+    current = {GEM: _entry(**_GEM_AT_SURCHARGE)}
     listing = [_listed(GEM_ID, _GEM_REGIONAL, hf="")]
     endpoints = {GEM_ID: _gem_endpoints()}
     *_, stuck, _new = _refresh(monkeypatch, current, listing, endpoints, guard=False)
@@ -463,14 +458,29 @@ def test_unreadable_endpoint_listing_keeps_headlines_and_ends_the_lookups(
     assert f"failed for {GEM_ID} " in warning
 
 
-_GEM_AT_SURCHARGE = {
-    "input_price_per_1M": 0.825,
-    "output_price_per_1M": 4.125,
-    "cache_read_price_per_1M": 0.0825,
-    "audio_input_price_per_1M": 0.825,
-    "audio_output_price_per_1M": 8.25,
-    "image_output_price_per_1M": 33.0,
-}
+def test_model_without_an_endpoint_listing_keeps_its_headline_and_the_lookups_go_on(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """HTTP 404 for one model's endpoints settles that model alone (gpt-5.6-cyber, 2026-12-21).
+
+    The models listed after it were left at their regional headlines:
+    gemini-3.8-flash was catalogued at $0.825/$4.125 again.
+    """
+    cyber = "openai/gpt-5.6-cyber"
+    listing = [
+        _listed(cyber, _flat(12.5, 75.0)),
+        _listed(GEM_ID, _GEM_REGIONAL),
+        _listed(SOL_ID, _sol_pricing(1.1)),
+    ]
+    endpoints = {cyber: 404, GEM_ID: _gem_endpoints(), SOL_ID: _sol_endpoints()}
+    replaced, fetched, lookups, _changes, _new = _refresh(monkeypatch, {}, listing, endpoints)
+    assert replaced == [GEM, SOL]
+    assert lookups == [cyber] * 3 + [GEM_ID, SOL_ID]  # api_get's attempts
+    assert fetched[f"openrouter/{cyber}"]["input_price_per_1M"] == 12.5
+    assert {f: fetched[GEM][f] for f in fetched[GEM] if "price" in f} == _GEM_STANDARD_FIELDS
+    output = capsys.readouterr().out
+    assert "WARNING" not in output
+    assert f"{cyber}: no endpoint listing at OpenRouter, its listed price stands" in output
 
 
 def _run_main(

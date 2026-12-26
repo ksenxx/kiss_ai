@@ -20,7 +20,6 @@ import tomllib
 import pytest
 
 from kiss.core.models.codex_model import CodexModel
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 
 
 @pytest.mark.parametrize(

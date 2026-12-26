@@ -48,6 +48,23 @@ The script prints what it would change and writes nothing unless
 still holds the values that were read, so a task the daemon finishes
 meanwhile is skipped and reported; running the script again is safe
 and, once every row is repaired, changes nothing.
+
+The task rows are in ``history.db`` and their ``llm_call`` events in
+the ``events.db`` beside it.  The chats nobody used for 30 days are in
+the archive beside the two (``history.old.db`` with ``events.old.db``),
+and most rows this script is for are that old: where the archive
+exists its rows are repaired too, in place.  A chat is in one of the
+two databases with all its sub-tasks, so each is planned and written
+by itself, in a transaction of its own, and nothing is moved between
+them; the archive's report follows the other under a line that names
+its file.  (A chat that an interrupted move left in both is reported
+in both; its rows in ``history.db`` are the ones that stay.)  A
+sub-task that a sync from another machine wrote into ``history.db``
+while its parent is archived is in neither plan under that parent:
+the run ends with a line that names such parents, which the next run
+after the daemon's archive pass repairs.  A history that stays one
+file has no archive; one beside it is another database's and is left
+alone.
 """
 
 from __future__ import annotations
@@ -56,6 +73,7 @@ import argparse
 import contextlib
 import json
 import math
+import os
 import sqlite3
 import sys
 import time
@@ -63,6 +81,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from kiss.agents.sorcar.db_files import (
+    archive_db_path,
+    connect,
+    connect_read_only,
+    stays_single_file,
+)
 from kiss.core.config import machine_home
 
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read", "cache_write")
@@ -107,7 +131,8 @@ def _own_spend(conn: sqlite3.Connection) -> dict[str, tuple[float, int]]:
     """Sum each task's own ``llm_call`` events into ``(cost, tokens)``.
 
     Args:
-        conn: Connection to the ``history.db`` database.
+        conn: Connection to the task database, its events file attached
+            (``db_files.connect``).
 
     Returns:
         Task id to the cost and tokens of the LLM calls the task made
@@ -210,7 +235,8 @@ def plan_repairs(
     """Find the settled tasks whose totals fall short of their sub-tasks'.
 
     Args:
-        conn: Connection to the ``history.db`` database.
+        conn: Connection to the task database, its events file attached
+            (``db_files.connect``).
         min_shortfall: Smallest missing cost, in USD, worth repairing;
             must be positive so a repair always raises the row.
         now_ms: The current time in epoch milliseconds (defaults to
@@ -283,7 +309,7 @@ def apply_repairs(conn: sqlite3.Connection, repairs: list[Repair]) -> list[Repai
     """Write *repairs* to ``task_history`` in one transaction.
 
     Args:
-        conn: Read-write connection to the ``history.db`` database.
+        conn: Read-write connection to the task database.
         repairs: The rows to update, as returned by :func:`plan_repairs`.
 
     Returns:
@@ -322,41 +348,32 @@ def _format(repair: Repair) -> str:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Report, and with ``--apply`` write, the missing sub-task spend.
+def _backfill(db_path: str, apply: bool, min_shortfall: float) -> int:
+    """Report, and with *apply* write, the missing sub-task spend of one database.
 
     Args:
-        argv: Command-line arguments (defaults to ``sys.argv[1:]``).
+        db_path: Its history file: ``history.db``, or the archive's
+            ``history.old.db``.  The events are read from the events
+            file beside it.
+        apply: Write the repaired totals instead of only reporting them.
+        min_shortfall: Smallest missing cost, in USD, worth repairing.
 
     Returns:
-        Process exit code: 0 on success, 1 when the database cannot be
-        opened.
+        0 on success, 1 when the database cannot be opened.
     """
-    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--db", default=str(machine_home() / "history.db"))
-    parser.add_argument(
-        "--apply", action="store_true",
-        help="write the repaired totals; without it the script only reports them",
-    )
-    parser.add_argument(
-        "--min-shortfall", type=float, default=0.0001, metavar="USD",
-        help="ignore rows short by less than this much (default: 0.0001)",
-    )
-    args = parser.parse_args(argv)
-    if not args.min_shortfall > 0:
-        parser.error("--min-shortfall must be a positive number")
-    uri = f"{Path(args.db).absolute().as_uri()}?mode={'rw' if args.apply else 'ro'}"
+    uri = f"{Path(db_path).absolute().as_uri()}?mode={'rw' if apply else 'ro'}"
     with contextlib.ExitStack() as stack:  # closes the connection on every way out
         try:
-            conn = stack.enter_context(
-                contextlib.closing(sqlite3.connect(uri, uri=True, timeout=30.0))
-            )
+            # SQLite opens a named pipe like a file, and waits for a writer that never comes.
+            if not Path(db_path).is_file():
+                raise sqlite3.OperationalError("not a regular file")
+            conn = stack.enter_context(contextlib.closing(connect(uri, uri=True, timeout=30.0)))
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT 1 FROM task_history LIMIT 1")
         except sqlite3.Error as exc:
-            print(f"cannot open {args.db}: {exc}", file=sys.stderr)
+            print(f"cannot open {db_path}: {exc}", file=sys.stderr)
             return 1
-        repairs, unsettled, cyclic = plan_repairs(conn, args.min_shortfall)
+        repairs, unsettled, cyclic = plan_repairs(conn, min_shortfall)
         for repair in repairs:
             print(_format(repair))
         total = sum(repair.added_cost for repair in repairs)
@@ -369,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
             f"{len(repairs)} task{'s' if len(repairs) != 1 else ''} short by "
             f"${total:,.4f} in total" + "".join(f"; {note}" for note in skipped_notes)
         )
-        if not args.apply:
+        if not apply:
             if repairs:
                 print("dry run: re-run with --apply to write these totals")
             return 0
@@ -384,6 +401,96 @@ def main(argv: list[str] | None = None) -> int:
             + ", ".join(repair.task_id[:8] for repair in skipped)
         )
     return 0
+
+
+def _archive_of(db_path: str) -> str:
+    """Return the history file of the archive of the database at *db_path*, ``""`` for none.
+
+    A history that stays one file (``db_files.stays_single_file``) has no archive: files
+    with an archive's names beside it are another database's, as ``sync_db`` takes them.
+    """
+    archive = archive_db_path(db_path)
+    if not os.path.exists(archive):
+        return ""
+    with contextlib.closing(connect_read_only(db_path)) as conn:
+        return "" if stays_single_file(conn) else archive
+
+
+_SPLIT_SQL = (
+    "SELECT p.id FROM {here}.task_history p JOIN {there}.task_history c "
+    "ON c.parent_task_id = p.id "
+    "WHERE NOT EXISTS (SELECT 1 FROM {here}.task_history s WHERE s.id = c.id)"
+)
+"""The tasks of one history file (*here*) with a sub-task whose row only the other holds."""
+
+
+def _split_parents(db_path: str, archive: str) -> list[str]:
+    """Return the tasks that have a sub-task only in the other of the two databases.
+
+    A sync from another machine writes a settled sub-task into ``history.db`` while its
+    parent is archived, and the two stay apart until the daemon's next archive pass.
+    Each database is planned by itself, so such a parent is planned without that sub-task.
+
+    Args:
+        db_path: The live history file.
+        archive: The history file of its archive.
+
+    Returns:
+        The ids of those parents, sorted.
+    """
+    with contextlib.closing(connect_read_only(db_path)) as conn:
+        conn.execute("ATTACH DATABASE ? AS old", (Path(archive).absolute().as_uri() + "?mode=ro",))
+        rows = conn.execute(
+            _SPLIT_SQL.format(here="main", there="old")
+            + " UNION "
+            + _SPLIT_SQL.format(here="old", there="main")
+        ).fetchall()
+    return sorted(str(row[0]) for row in rows)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Report, and with ``--apply`` write, the missing sub-task spend.
+
+    The database at ``--db`` first, then its archive where it has one.
+    A last line names the tasks that have a sub-task only in the other
+    of the two, which neither plan adds to them.
+
+    Args:
+        argv: Command-line arguments (defaults to ``sys.argv[1:]``).
+
+    Returns:
+        Process exit code: 0 on success, 1 when a database cannot be
+        opened.
+    """
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
+    parser.add_argument(
+        "--db", default=str(machine_home() / "history.db"),
+        help="history.db to repair, with the events.db and the archive beside it",
+    )
+    parser.add_argument(
+        "--apply", action="store_true",
+        help="write the repaired totals; without it the script only reports them",
+    )
+    parser.add_argument(
+        "--min-shortfall", type=float, default=0.0001, metavar="USD",
+        help="ignore rows short by less than this much (default: 0.0001)",
+    )
+    args = parser.parse_args(argv)
+    if not args.min_shortfall > 0:
+        parser.error("--min-shortfall must be a positive number")
+    code = _backfill(args.db, args.apply, args.min_shortfall)
+    archive = _archive_of(args.db) if code == 0 else ""
+    if archive:
+        print(f"archive {archive}:")
+        code = _backfill(archive, args.apply, args.min_shortfall)
+        split = _split_parents(args.db, archive) if code == 0 else []
+        if split:
+            print(
+                "sub-tasks in the other of the two databases were not added to: "
+                + ", ".join(task_id[:8] for task_id in split)
+                + "; run again after the daemon's next archive pass has joined them"
+            )
+    return code
 
 
 if __name__ == "__main__":

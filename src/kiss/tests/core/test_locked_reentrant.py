@@ -24,6 +24,7 @@ from typing import Any, cast
 import pytest
 
 from kiss.core.locked import locked_call
+from kiss.tests.conftest import source_pinned_env
 from kiss.tests.lock_injection import hammer
 
 LOCK = threading.RLock()
@@ -61,7 +62,7 @@ def run_hammer() -> None:
 def test_reentrant_take_keeps_the_outer_hold_under_injection() -> None:
     proc = subprocess.run(
         [sys.executable, "-c", f"import {__name__} as m; m.run_hammer()"],
-        capture_output=True, text=True, timeout=180, check=False,
+        capture_output=True, text=True, timeout=180, check=False, env=source_pinned_env(),
     )
     assert proc.returncode == 0, proc.stderr[-3000:]
 
@@ -81,8 +82,9 @@ def test_reentrant_take_runs_the_section_and_leaves_the_lock_held_by_the_outer_f
 
     assert locked_call(LOCK, outer) == "ok"
     assert seen == [True, True]
-    assert LOCK.acquire(blocking=False), "the outer release must leave the lock free"
-    LOCK.release()
+    # ``acquire(False)`` would succeed for the owner itself, so it cannot see a
+    # hold the outer release leaked on this thread; ownership can.
+    assert not cast(Any, LOCK)._is_owned(), "the outer release must leave the lock free"
 
 
 if __name__ == "__main__":

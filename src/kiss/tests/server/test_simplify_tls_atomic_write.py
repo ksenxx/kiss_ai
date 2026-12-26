@@ -105,14 +105,15 @@ class TlsFilesAreWrittenAtomicallyTests(TestCase):
         # on the first read and hide the second half's origin.
         with self.ca.open("rb", buffering=0) as reader:
             head = reader.read(len(old_pem) // 2)
-            for _ in range(5):
-                tls_certs.generate_local_ca(self.ca, self.ca_key)
+            tls_certs.generate_local_ca(self.ca, self.ca_key)
             tail = reader.readall()
 
         new_pem = self.ca.read_bytes()
         self.assertNotEqual(old_pem, new_pem)
+        # The open descriptor still names the replaced inode: it reads
+        # the old PEM to its end, whole.
         seen = head + tail
-        self.assertIn(seen, (old_pem, new_pem))
+        self.assertEqual(seen, old_pem)
         x509.load_pem_x509_certificate(seen)
         # The ``/ca.crt`` handler reads the whole file at once; after the
         # rewrite it serves the new CA, never an empty body.

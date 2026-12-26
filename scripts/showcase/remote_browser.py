@@ -13,8 +13,9 @@ and ``media/browserTab.js``).
 Here the daemon machine's browser is a second page of the film's own
 browser.  ``RemotePage`` has the fake daemon open the tab
 (``daemon_content.js``: ``showPage``) and then, with every frame of the
-film, does on the page what the tab's viewer did on its picture and sends
-the tab the page's picture when it changed.
+film, keeps the page as large as the tab's screen, does on the page what
+the tab's viewer did on its picture and sends the tab the page's picture
+when it changed.
 """
 
 from __future__ import annotations
@@ -36,19 +37,24 @@ PAINT = """async picture => {
 }"""
 
 
+# The Browser tab's screen as its last ``browserViewport`` command reported it.
+VIEWPORT = "window.__daemon.content.viewport"
+
+
 class RemotePage:
-    """A page of the daemon machine's browser while an agent shows it to the user.
+    """A page of a machine's browser while an agent shows it to the user.
 
     Attributes:
         page: The page itself.  What the agent does on it (a click, a
             typed text) is done here; the tab shows it with the next frame.
     """
 
-    def __init__(self, film: stage.Film, name: str, detail: float) -> None:
+    def __init__(self, film: stage.Film, name: str, detail: float, machine: str = "") -> None:
         """Show the page ``name`` in a Browser tab that opens by itself.
 
         The page is as large as the tab's screen.  Until ``hide`` it moves
-        on with the film: its clock, the viewer's input and its picture.
+        on with the film: its clock, its size, the viewer's input and its
+        picture.
 
         Args:
             film: The film whose chat page shows the tab.
@@ -56,12 +62,18 @@ class RemotePage:
             detail: How many times finer than the tab asks for the
                 pictures are: the enlargement of the film's closest
                 close-up on the tab, which then shows them sharp.
+            machine: The registered machine whose browser has the page:
+                the one the task that shows it runs on.  Empty for the
+                daemon's own machine.
         """
         self.film = film
         app = film.app
-        app.evaluate("name => window.__daemon.content.showPage(name)", name)
-        film.settle("!!window.__daemon.content.viewport")
-        view = app.evaluate("() => window.__daemon.content.viewport")
+        app.evaluate(
+            "([name, machine]) => window.__daemon.content.showPage(name, machine)",
+            [name, machine],
+        )
+        film.settle(f"!!{VIEWPORT}")
+        view = app.evaluate(f"() => {VIEWPORT}")
         browser = film.page.context.browser
         assert browser is not None, "the film's page has no browser"
         self.context = app_page.new_context(
@@ -80,13 +92,27 @@ class RemotePage:
     def frame(self) -> None:
         """Move the page on by one frame of the film.
 
-        Its clock moves on, what the viewer did on its picture since the
-        frame before is done on it, and the tab gets its new picture.
+        Its clock moves on, it takes the size of the tab's screen, what
+        the viewer did on its picture since the frame before is done on
+        it, and the tab gets its new picture.
         """
         self.context.clock.run_for(stage.FRAME_MS)
+        self.fit()
         for event in self.film.app.evaluate("() => window.__daemon.content.takeInputs()"):
             self.replay(event)
         self.stream()
+
+    def fit(self) -> None:
+        """Give the page the size of the tab's screen, if the screen has another one now.
+
+        The tab reports its screen's size when it changes (the pane that
+        holds it filling the window, or going back beside the chat), and
+        the daemon resizes its page to it (``browser_tab.py``: ``set_viewport``).
+        """
+        view = self.film.app.evaluate(f"() => {VIEWPORT}")
+        size = {"width": view["width"], "height": view["height"]}
+        if self.page.viewport_size != size:
+            self.page.set_viewport_size(size)
 
     def replay(self, event: dict[str, Any]) -> None:
         """Do on the page what the viewer did on its picture.
@@ -129,9 +155,11 @@ class RemotePage:
         """Click, as the tab's viewer, on the picture of the page's element ``selector``.
 
         The film's pointer moves to the element's picture and clicks
-        there; the page gets the click with the next frame.
+        there, once the chat page takes a click (``stage.BLEND_OVER``);
+        the page gets the click with the next frame.
         """
         self.point(selector)
+        self.film.settle(stage.BLEND_OVER)
         self.film.tap()
 
     def hide(self) -> None:

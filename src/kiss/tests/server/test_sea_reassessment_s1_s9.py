@@ -21,7 +21,6 @@ S9  is covered by the tests of the SEA it concerned, which are not in this tree.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +36,6 @@ from kiss.agents.sorcar.agent_dispatch import (
     parse_run_options,
     resolve_agent,
 )
-from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.run_config import run_config_line
 from kiss.agents.sorcar.sea_commands import base_settings
 from kiss.agents.sorcar.sea_docs import precedence_block, precedence_example, render
@@ -51,32 +49,12 @@ from kiss.agents.sorcar.sea_settings import (
     resolve_settings,
 )
 from kiss.core.models.model_info import model
+from kiss.tests.agents.sorcar.test_tool_profiles import _bare_agent
+from kiss.tests.server import test_sea_simplification_proposals as _proposals
 from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
 
-
-@pytest.fixture
-def home() -> Iterator[IsolatedKissHome]:
-    isolated = IsolatedKissHome(prefix="kiss-sea-s1s9-")
-    isolated.write_config(classify_tasks=False)
-    try:
-        yield isolated
-    finally:
-        isolated.cleanup()
-
-
-def _bare_agent(work_dir: Path) -> ChatSorcarAgent:
-    """A parent agent with the attributes ``run()`` sets before ``_get_tools``."""
-    agent = ChatSorcarAgent("s1s9-parent")
-    agent._use_web_tools = False
-    agent._is_parallel = True
-    agent._use_memory_override = None
-    agent._append_basic_tools = True
-    agent.web_use_tool = None
-    agent._memory_tools = None
-    agent.work_dir = str(work_dir)
-    agent.docker_manager = None
-    agent.printer = None
-    return agent
+# The shared fixture (a module attribute, so pytest collects it here too).
+home = _proposals.home
 
 
 # --- S1: one sentence, one source --------------------------------------------

@@ -34,13 +34,16 @@ import asyncio
 import contextlib
 import json
 import os
+import selectors
 import shutil
 import socket
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 from playwright.sync_api import (
@@ -54,9 +57,13 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
+from kiss.agents.sorcar.local_endpoint import bundle_frames
 from kiss.core.user_config import save_config
 from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
 from kiss.tests.server.conftest import FORWARDED_VISITOR
+from kiss.tests.server.parallel_agent_harness import run_on_loop, shutdown_server, stop_loop
+from kiss.tests.server.pause import Pause
 from kiss.tests.webapp.test_workspace_sections import _show_view
 
 _PASSWORD = "terminal-regression-secret"
@@ -64,41 +71,29 @@ _CM_SAVE = "CM API save a credential:"
 _NATIVE_PROMPT = "Message:  Show password prompt"
 
 
-async def _serve(
-    server: RemoteAccessServer, ready: threading.Event, stopped: threading.Event,
-) -> None:
-    await server.start_async()
-    ready.set()
-    try:
-        while not stopped.is_set():
-            await asyncio.sleep(0.02)
-    finally:
-        await server.stop_async()
-
-
-def _run_server(
-    server: RemoteAccessServer, ready: threading.Event, stopped: threading.Event,
-) -> None:
-    asyncio.run(_serve(server, ready, stopped))
-
-
 @pytest.fixture
 def password_server(tmp_path: Path) -> Iterator[RemoteAccessServer]:
-    """Run the production server with a password and isolated test persistence."""
+    """Run the production server with a password and isolated test persistence.
+
+    The server runs on an event loop of a daemon thread: its start and
+    its shutdown are each bounded (a start that fails or overruns is
+    still shut down), and the loop is closed only once its thread ended.
+    """
     save_config({
         "remote_password": _PASSWORD, "work_dir": str(tmp_path),
     })
     server = RemoteAccessServer(host="127.0.0.1", port=0, work_dir=str(tmp_path))
-    ready, stopped = threading.Event(), threading.Event()
-    thread = threading.Thread(target=_run_server, args=(server, ready, stopped))
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
     try:
-        assert ready.wait(30), "test daemon failed to start"
-        yield server
+        try:
+            run_on_loop(loop, server.start_async(), timeout=30)
+            yield server
+        finally:
+            shutdown_server(server, loop)
     finally:
-        stopped.set()
-        thread.join(timeout=30)
-        assert not thread.is_alive(), "test daemon failed to stop"
+        stop_loop(loop, thread)
 
 
 def _without_forwarded_header(route: Route, request: Request) -> None:
@@ -131,28 +126,62 @@ def password_browser(
     browser_home = tmp_path / "browser-home"
     browser_home.mkdir(parents=True)
     read_fd, write_fd = os.pipe()
-    with subprocess.Popen(
-        ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1440x1000x24", "-ac"],
-        pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ) as xvfb:
+    try:
+        xvfb = subprocess.Popen(
+            ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "1440x1000x24", "-ac"],
+            pass_fds=(write_fd,), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except BaseException:
+        os.close(read_fd)
+        raise
+    finally:
         os.close(write_fd)
+    try:
         try:
-            with os.fdopen(read_fd) as display:
-                display_name = ":" + display.readline().strip()
-            with sync_playwright() as p:
-                context = p.chromium.launch_persistent_context(
-                    str(tmp_path / "profile"), headless=False,
-                    ignore_default_args=["--enable-automation"],
-                    env={**os.environ, "HOME": str(browser_home), "DISPLAY": display_name},
-                )
-                _as_forwarded_visitor(context)
-                try:
-                    yield context
-                finally:
-                    context.close()
+            display_name = _display_name(read_fd, timeout=30)
         finally:
-            xvfb.terminate()
-            xvfb.wait(timeout=10)
+            os.close(read_fd)
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                str(tmp_path / "profile"), headless=False,
+                ignore_default_args=["--enable-automation"],
+                env={**os.environ, "HOME": str(browser_home), "DISPLAY": display_name},
+            )
+            _as_forwarded_visitor(context)
+            try:
+                yield context
+            finally:
+                context.close()
+    finally:
+        _end_process(xvfb)
+
+
+def _display_name(read_fd: int, timeout: float) -> str:
+    """Return ``:N`` for the display number Xvfb writes, one line, to *read_fd* in *timeout* s."""
+    deadline = time.monotonic() + timeout
+    data = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(read_fd, selectors.EVENT_READ)
+        while not data.endswith(b"\n"):
+            left = deadline - time.monotonic()
+            assert left > 0 and selector.select(left), f"Xvfb named no display in {timeout:g} s"
+            chunk = os.read(read_fd, 64)
+            assert chunk, f"Xvfb exited before naming its display (got {data!r})"
+            data += chunk
+    number = data.decode().strip()
+    assert number.isdigit(), f"Xvfb named no display number: {data!r}"
+    return ":" + number
+
+
+def _end_process(process: subprocess.Popen[bytes]) -> None:
+    """Terminate *process* and reap it, killing it if it outlives 10 s."""
+    process.terminate()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
 
 
 def _open_login(context: BrowserContext, url: str) -> tuple[Page, Page]:
@@ -395,10 +424,13 @@ class _Link:
         self.answers.set()
         self.down = threading.Event()
         self._lock = threading.Lock()
+        self._cuts = 0  # under ``_lock``: a connection made before a cut is not carried
         self._sockets: list[socket.socket] = []
+        self._workers: list[threading.Thread] = []
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self._listener.getsockname()[1]}"
-        threading.Thread(target=self._accept, daemon=True).start()
+        self._acceptor = threading.Thread(target=self._accept, daemon=True)
+        self._acceptor.start()
 
     def _accept(self) -> None:
         while True:
@@ -406,16 +438,41 @@ class _Link:
                 browser, _ = self._listener.accept()
             except OSError:
                 return  # closed
+            self._relay(browser)
+
+    def _relay(self, browser: socket.socket) -> None:
+        """Connect *browser* to the daemon and carry both ways; a failed step ends both sockets.
+
+        The daemon is dialled outside ``_lock`` (a cut never waits for a
+        connect) and with a deadline; the connection is carried only
+        when no cut came meanwhile.
+        """
+        with self._lock:
+            cuts = self._cuts
+        unowned = [browser]  # closed at the end unless the relay's workers own them
+        try:
+            if self.down.is_set():
+                return
+            daemon = socket.create_connection(("127.0.0.1", self._daemon_port), timeout=10)
+            unowned.append(daemon)
+            daemon.settimeout(None)
             with self._lock:
-                if self.down.is_set():
-                    browser.close()
-                    continue
-                daemon = socket.create_connection(("127.0.0.1", self._daemon_port))
-                self._sockets += [browser, daemon]
-            for source, sink in ((browser, daemon), (daemon, browser)):
-                threading.Thread(
-                    target=self._carry, args=(source, sink, source is daemon), daemon=True,
-                ).start()
+                if self.down.is_set() or self._cuts != cuts:
+                    return
+                for source, sink in ((browser, daemon), (daemon, browser)):
+                    worker = threading.Thread(
+                        target=self._carry, args=(source, sink, source is daemon), daemon=True,
+                    )
+                    worker.start()
+                    self._workers.append(worker)
+                self._sockets += unowned
+                unowned = []
+        except (OSError, RuntimeError):
+            pass  # the daemon refused, or no worker thread could start: this browser is ended
+        finally:
+            _hang_up(*unowned)  # wakes a worker that started before a later step failed
+            for sock in unowned:
+                sock.close()
 
     def _carry(self, source: socket.socket, sink: socket.socket, from_daemon: bool) -> None:
         """Pass what *source* sends on to *sink* until either ends, then end both."""
@@ -436,15 +493,23 @@ class _Link:
         """Take the link down: its connections end, and each new one as it is made."""
         with self._lock:
             self.down.set()
+            self._cuts += 1
             _hang_up(*self._sockets)
             self._sockets.clear()
 
     def close(self) -> None:
-        """End the relay: its connections, what it kept back, and its listener."""
+        """End the relay: its connections, what it kept back, its listener and its threads."""
         self.cut()
         self.answers.set()
         _hang_up(self._listener)
         self._listener.close()
+        deadline = time.monotonic() + 10
+        with self._lock:
+            threads = [self._acceptor, *self._workers]
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        alive = [thread.name for thread in threads if thread.is_alive()]
+        assert not alive, f"relay threads still running after 10 s: {alive}"
 
 
 def _hang_up(*sockets: socket.socket) -> None:
@@ -467,8 +532,10 @@ def _log_socket(logs: list[_SocketLog], ws: WebSocket) -> None:
 
 
 def _log_frame(log: _SocketLog, direction: str, payload: str | bytes) -> None:
-    frame = json.loads(payload)
-    log.append((direction, frame.get("type", ""), frame.get("password", "")))
+    """Add to *log* each frame of *payload*, which may be a bundle of them."""
+    for text in bundle_frames(payload):
+        frame = json.loads(text)
+        log.append((direction, frame.get("type", ""), frame.get("password", "")))
 
 
 def _wait_for_frame(page: Page, logs: list[_SocketLog], line: tuple[str, str, str]) -> _SocketLog:
@@ -538,3 +605,39 @@ def test_password_typed_while_an_earlier_one_is_unanswered_waits_for_the_answer(
             assert page.evaluate("localStorage.getItem('sorcar-remote-pwd')") == _PASSWORD
         finally:
             browser.close()
+
+
+def _daemon_carrier(link: _Link, frame_locals: dict[str, Any]) -> bool:
+    """Match the start of *link*'s carrier of the daemon's bytes: a *matching* of Pause."""
+    thread = frame_locals.get("self")
+    args: tuple[Any, ...] = getattr(thread, "_args", ())
+    return getattr(thread, "_target", None) == link._carry and args[2:] == (True,)
+
+
+@pytest.mark.skipif(
+    not thread_start_can_be_starved(), reason="RLIMIT_NPROC cannot starve Thread.start here",
+)
+def test_a_relay_whose_second_carrier_cannot_start_ends_the_first() -> None:
+    """A connection carried one way only is ended: the carrier already in ``recv`` is woken.
+
+    Closing a socket does not wake a ``recv`` blocked on it (Linux): the
+    carrier of the browser's bytes stayed blocked with neither socket
+    registered for a cut, and the link's close failed waiting for it.
+    """
+    with socket.create_server(("127.0.0.1", 0)) as daemon, contextlib.closing(
+        _Link(daemon.getsockname()[1]),
+    ) as link, Pause(threading.Thread.start.__code__, partial(_daemon_carrier, link)) as held:
+        daemon.settimeout(10)
+        port = int(link.url.rsplit(":", 1)[1])
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as browser:
+            peer, _ = daemon.accept()
+            with peer:
+                peer.settimeout(10)
+                assert held.paused.wait(10), "the daemon's carrier never started"
+                browser.sendall(b"ping")
+                assert peer.recv(4) == b"ping"  # the browser's carrier runs, now in recv
+                with nproc_limit_lowered_to_one():
+                    held.release()  # its Thread.start fails: no thread can start
+                    assert browser.recv(1) == b"", "the browser's side was not ended"
+                assert peer.recv(1) == b"", "the daemon's side was not ended"
+        assert not held.expired

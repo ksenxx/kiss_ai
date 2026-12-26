@@ -56,14 +56,8 @@ class _SlackHandler(RecordingHandler):
         body = self._read_raw().decode("utf-8", errors="replace")
         path = self.record_request(body)["path"]
         port = self.server.server_address[1]
-        if path.endswith("/auth.test"):
-            payload: dict[str, Any] = {
-                "ok": True,
-                "user_id": "UBOT",
-                "user": "bot",
-                "team": "testteam",
-            }
-        elif path.endswith("/conversations.list"):
+        payload: dict[str, Any]
+        if path.endswith("/conversations.list"):
             payload = _CHANNELS_JSON
         elif path.endswith("/files.getUploadURLExternal"):
             payload = {
@@ -72,10 +66,7 @@ class _SlackHandler(RecordingHandler):
                 "file_id": "F1",
             }
         elif "/upload/v1/" in path:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"OK - upload complete")
+            self._reply(200, "OK - upload complete", "text/plain")
             return
         elif path.endswith("/files.completeUploadExternal"):
             payload = {"ok": True, "files": [{"id": "F1", "title": "a.txt"}]}
@@ -117,7 +108,6 @@ class TestSlackRenameBugs:
             base_url=f"{slack_server.base_url}/",
             retry_handlers=[],
         )
-        self.backend._bot_user_id = "UBOT"
 
     @pytest.mark.parametrize(
         "name,channel_id,used,unused",

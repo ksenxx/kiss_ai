@@ -39,6 +39,7 @@ from kiss.tests.webapp.test_content_tab_file_links import (
     _wait_ready,
     browser,  # noqa: F401  (module fixture used by param name)
 )
+from kiss.tests.webapp.test_history_filter_menu import _contrast
 
 _MONACO = "#content-tab-area .monaco-editor"
 
@@ -139,7 +140,13 @@ def _assert_editor_matches_palette(page, background: str, selection: str) -> Non
 
 
 def _toggle_theme(page) -> None:
+    """Press the theme button and wait for the other palette, which is
+    on the page from the frame after the press on."""
+    light = page.evaluate("() => document.body.classList.contains('light-theme')")
     page.evaluate("() => document.getElementById('theme-btn').click()")
+    page.wait_for_function(
+        "was => document.body.classList.contains('light-theme') !== was", arg=light,
+    )
 
 
 class TestContentTabMonacoTheme:
@@ -203,5 +210,25 @@ class TestContentTabMonacoTheme:
             _assert_editor_matches_palette(
                 page, "rgb(11, 15, 20)", "rgb(29, 61, 99)",
             )
+        finally:
+            context.close()
+
+    def test_line_numbers_meet_wcag_aa_in_both_themes(self, browser, harness) -> None:
+        """An open file's line numbers read at 4.5:1 or better (WCAG AA)
+        on the gutter behind them, in the light theme and in the dark."""
+        context, page, _sent = _open_page(browser, harness)
+        try:
+            _open_editor(page, str(_fresh_file(harness, "theme_d.py")), "lnk-t4")
+            ratios: dict[str, float] = {}
+            for _ in range(2):
+                ink = _visible_editor_style(
+                    page, ".line-numbers:not(.active-line-number)", "color",
+                )
+                ground = _visible_editor_style(page, ".margin", "backgroundColor")
+                # Both opaque, so the ratio needs no blending.
+                assert "rgba" not in ink + ground, (ink, ground)
+                ratios[f"{ink} on {ground}"] = _contrast(ink, ground)
+                _toggle_theme(page)
+            assert len(ratios) == 2 and min(ratios.values()) >= 4.5, ratios
         finally:
             context.close()

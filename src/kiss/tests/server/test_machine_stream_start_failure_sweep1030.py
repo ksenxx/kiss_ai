@@ -24,7 +24,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import shutil
-import sys
 import tempfile
 import threading
 import unittest
@@ -33,6 +32,7 @@ from typing import Any
 
 from websockets.protocol import State
 
+from kiss.agents.sorcar import local_endpoint
 from kiss.agents.sorcar import machines as mach
 from kiss.server.machine_stream import MachineStream
 from kiss.server.remote_views import RemoteViews
@@ -52,21 +52,31 @@ class MachineStreamStartFailureTest(TwoClientHarness):
 
     def setUp(self) -> None:
         super().setUp()
+        try:
+            self._set_up_box()
+        except BaseException:
+            self.tearDown()  # a failed setUp skips it; the cleanups run all the same
+            raise
+
+    def _set_up_box(self) -> None:
+        """Start the remote daemon, open the page and register the daemon as ``box``.
+
+        What it makes is undone by cleanups, which run after the
+        harness's tearDown even when one step of either fails.
+        """
         mach.save_machines([])
+        self.addCleanup(mach.save_machines, [])
         self.remote_dir = tempfile.mkdtemp(prefix="stream_start_")
+        self.addCleanup(shutil.rmtree, self.remote_dir, ignore_errors=True)
         self.remote = start_remote_daemon(Path(self.remote_dir) / "home", password="pw-remote")
+        self.addCleanup(self.remote.stop)
         self.a = self.open_client("a")
         self.a.send({
             "type": "machineAction", "action": "add", "name": "box",
             "address": self.remote.url, "machinePassword": "pw-remote",
         })
-        self.assertEqual(self.wait_event(self.a, "machines")["error"], "")
-
-    def tearDown(self) -> None:
-        super().tearDown()
-        self.remote.stop()
-        mach.save_machines([])
-        shutil.rmtree(self.remote_dir, ignore_errors=True)
+        # The add's own answer: a registry push (no action) may come first.
+        self.assertEqual(self.wait_event(self.a, "machines", action="add")["error"], "")
 
     @staticmethod
     def _close_sockets(streams: list[MachineStream]) -> None:
@@ -76,11 +86,8 @@ class MachineStreamStartFailureTest(TwoClientHarness):
 
     def test_terminal_open_is_refused_and_the_socket_closed(self) -> None:
         """The opener gets a ``terminalError``; the socket is closed; the next open works."""
-        if sys.platform == "win32":
-            self.skipTest("terminal tabs need a pty")
         streams: list[MachineStream] = []
         starved = contextlib.ExitStack()
-        self.addCleanup(starved.close)
         self.addCleanup(self._close_sockets, streams)
 
         def starve_the_relay(frame_locals: dict[str, Any]) -> bool:
@@ -93,7 +100,9 @@ class MachineStreamStartFailureTest(TwoClientHarness):
             starved.close()
             return False
 
-        with Pauses(
+        # The limit is restored on the way out, before the harness's
+        # tearDown, which starts threads, even when the wait fails.
+        with starved, Pauses(
             Pause(threading.Thread.__init__.__code__, starve_the_relay),
             Pause(RemoteViews._refuse.__code__, restore_at_refusal),
         ):
@@ -102,7 +111,6 @@ class MachineStreamStartFailureTest(TwoClientHarness):
                 "workDir": "", "machine": "box",
             })
             err = self.wait_event(self.a, "terminalError", timeout=20, tab_id="term-x")
-        starved.close()
         self.assertIn("box: the stream could not start", err["text"])
         (stream,) = streams
         self.assertIs(stream._ws.protocol.state, State.CLOSED)
@@ -120,21 +128,25 @@ class MachineStreamStartFailureTest(TwoClientHarness):
         """The view stream's warm-up thread is starved: the run is refused, the next bind works."""
         tabs = self.server._server_api.remote_tabs
         starved = contextlib.ExitStack()
-        self.addCleanup(starved.close)
+        binder: list[int] = []  # the thread that builds the warm-up
 
         def starve_the_warm_up(frame_locals: dict[str, Any]) -> bool:
             if frame_locals.get("name") == "remote-views-warm-box":
+                binder.append(threading.get_ident())
                 starved.enter_context(nproc_limit_lowered_to_one())
             return False
 
-        def restore_at_the_next_warning(_frame_locals: dict[str, Any]) -> bool:
-            starved.close()  # the failed start is logged (so is an error that escapes)
+        def restore_at_the_binders_warning(_frame_locals: dict[str, Any]) -> bool:
+            # The binding thread logs the failed start (so is an error
+            # that escapes); another thread's warning comes too early.
+            if threading.get_ident() in binder:
+                starved.close()
             return False
 
         resume = {"type": "resumeSession", "tabId": "chat", "machine": "box"}
-        with Pauses(
+        with starved, Pauses(
             Pause(threading.Thread.__init__.__code__, starve_the_warm_up),
-            Pause(logging.Logger.warning.__code__, restore_at_the_next_warning),
+            Pause(logging.Logger.warning.__code__, restore_at_the_binders_warning),
         ):
             self.a.send(resume)
             refused = self.wait_event(self.a, "error", tabId="chat")
@@ -150,14 +162,17 @@ class MachineStreamStartFailureTest(TwoClientHarness):
     def test_a_close_whose_send_thread_cannot_start_still_ends_the_stream(self) -> None:
         """The helper thread of a bound tab's forwarded ``closeTab`` is starved: the unbind ends."""
         api = self.server._server_api
-        self.a.send({"type": "resumeSession", "tabId": "chat", "machine": "box"})
-        self.wait_event(self.a, "tabMachine", tabId="chat", machine="box")
+        # A tab id that makes the closeTab too long for its sender to write itself
+        # (``local_endpoint.send``): only such a write needs the helper thread.
+        chat = "c" * local_endpoint._AT_ONCE_CHARS
+        self.a.send({"type": "resumeSession", "tabId": chat, "machine": "box"})
+        self.wait_event(self.a, "tabMachine", tabId=chat, machine="box")
         self.wait_for(lambda: api.remote_views._streams, what="the machine's view stream")
         with api.remote_tabs._lock:
-            stream = api.remote_tabs._tabs["chat"]
+            stream = api.remote_tabs._tabs[chat]
         starved = contextlib.ExitStack()
-        self.addCleanup(starved.close)
         sender: list[int] = []  # the thread forwarding the closeTab
+        starving: list[int] = []  # the helper starts it starved
 
         def note_the_sender(frame_locals: dict[str, Any]) -> bool:
             if frame_locals["cmd"].get("type") == "closeTab":
@@ -167,6 +182,7 @@ class MachineStreamStartFailureTest(TwoClientHarness):
         def starve_its_helper(frame_locals: dict[str, Any]) -> bool:
             helper = frame_locals.get("name") == "sorcar-local-send"
             if helper and sender == [threading.get_ident()]:
+                starving.append(threading.get_ident())
                 starved.enter_context(nproc_limit_lowered_to_one())
             return False
 
@@ -177,16 +193,17 @@ class MachineStreamStartFailureTest(TwoClientHarness):
                 starved.close()
             return False
 
-        with Pauses(
+        with starved, Pauses(
             Pause(MachineStream.send.__code__, note_the_sender),
             Pause(threading.Thread.__init__.__code__, starve_its_helper),
             Pause(MachineStream._close_socket.__code__, restore),
             Pause(logging.Logger.warning.__code__, restore),
         ):
-            self.a.send({"type": "closeTab", "tabId": "chat"})
+            self.a.send({"type": "closeTab", "tabId": chat})
             # The unbind goes on past the failed send: the tab's stream is closed and
             # the machine's view stream, kept open for the binding, is released.
             self.wait_for(lambda: not api.remote_views._streams, what="the view stream to close")
+        self.assertEqual(starving, sender, "the closeTab's helper thread was not starved")
         self.assertIs(stream._ws.protocol.state, State.CLOSED)
 
     def test_a_dropped_page_whose_grace_timer_cannot_start_has_its_shell_hung_up_at_once(
@@ -197,8 +214,6 @@ class MachineStreamStartFailureTest(TwoClientHarness):
         Detached with no timer, nothing would ever hang the shell up, and
         the stream would stay open for a terminal no page owns.
         """
-        if sys.platform == "win32":
-            self.skipTest("terminal tabs need a pty")
         views = self.server._server_api.remote_views
         self.a.send({
             "type": "terminalOpen", "tab_id": "term-g", "cols": 80, "rows": 24,
@@ -239,8 +254,6 @@ class MachineStreamStartFailureTest(TwoClientHarness):
         timer cannot start either, so the shell ends at once (the test
         above).
         """
-        if sys.platform == "win32":
-            self.skipTest("terminal tabs need a pty")
         views = self.server._server_api.remote_views
         self.a.send({
             "type": "terminalOpen", "tab_id": "term-g", "cols": 80, "rows": 24,

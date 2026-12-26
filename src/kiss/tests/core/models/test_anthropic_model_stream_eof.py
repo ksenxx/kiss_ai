@@ -28,7 +28,6 @@ finished (and billed) answer was thrown away and asked for again.
 from __future__ import annotations
 
 import threading
-import time
 from typing import Any
 
 import pytest
@@ -176,16 +175,16 @@ def test_a_body_left_open_after_message_stop_is_a_finished_turn(
         )
         model.initialize("question")
         try:
-            started = time.monotonic()
             text, response = model.generate()
-            elapsed = time.monotonic() - started
+            # Set only by the harness failsafe: the body's end, not
+            # message_stop, would have ended this turn.
+            assert not release.is_set(), "the turn waited for the held body to close"
         finally:
             release.set()
             model.client.close()
         request_count = len(server.requests)
     assert text == "complete answer"
     assert tokens == ["complete answer"]
-    assert elapsed < _STALL, f"waited {elapsed:.2f}s for a finished turn"
     assert response.stop_reason == "end_turn"
     assert request_count == 1
     assert [m["role"] for m in model.conversation] == ["user", "assistant"]

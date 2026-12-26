@@ -32,7 +32,9 @@ from kiss.tests.server.test_explorer_scm_commands import (
 )
 from kiss.tests.webapp.test_office_ai import (
     MODEL,
+    _carried,
     _chats_settle_at,
+    _listen,
     _open_office,
     _spent,
     _until,
@@ -41,6 +43,7 @@ from kiss.tests.webapp.test_office_tab import (
     BIN,
     login,  # noqa: F401  (fixture of ``office``)
     office,  # noqa: F401  (fixture used by param name)
+    the_tile_opens_the_office,
 )
 from kiss.tests.webapp.test_remote_terminal_tab import (
     browser,  # noqa: F401  (module fixture used by param name)
@@ -52,6 +55,7 @@ pytestmark = [
     pytest.mark.skipif(
         not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries"
     ),
+    the_tile_opens_the_office,  # every test opens the office from the tile
 ]
 
 # Whether the open workbook has nothing under way: saved, calculated, painted.
@@ -84,13 +88,16 @@ def _new_sheet(
     spreadsheet open and the keyboard in its cell A1.
     """
     context, page, framed = _open_office(browser, harness, office)
-    framed.get_by_role("button", name="New", exact=True).click()
-    framed.get_by_role("menuitem", name="New spreadsheet", exact=True).click()
-    framed.get_by_role("dialog", name="New spreadsheet").get_by_role("textbox", name="Name").fill(
-        name
-    )
-    page.keyboard.press("Enter")
-    _until(framed, IDLE)
+    try:
+        framed.get_by_role("button", name="New", exact=True).click()
+        framed.get_by_role("menuitem", name="New spreadsheet", exact=True).click()
+        named = framed.get_by_role("dialog", name="New spreadsheet")
+        named.get_by_role("textbox", name="Name").fill(name)
+        page.keyboard.press("Enter")
+        _until(framed, IDLE)
+    except BaseException:  # the caller gets no context to close
+        context.close()
+        raise
     return context, page, framed
 
 
@@ -322,13 +329,13 @@ def test_words_after_the_equals_sign_become_a_formula(
         assert _shown(framed, "B1") == ["65"]  # a formula: it follows its cells
 
         _click(page, framed, "C1")
-        calls = framed.evaluate(PUMP)["spent"]["calls"]
+        _listen(page, framed)
         page.keyboard.type("=TRUE + FALSE")  # a formula of the sheet's own: no model is asked
         page.wait_for_timeout(1500)  # twice the rest after which words get a suggestion
         expect(framed.locator(".sheet-aicells-ghost")).to_be_hidden()
         page.keyboard.press("Enter")
         assert _shown(framed, "C1") == ["1"]
-        assert framed.evaluate(PUMP)["spent"]["calls"] == calls
+        assert _carried(page, framed) == ([], [])  # no chat was asked for, none answered
     finally:
         context.close()
 

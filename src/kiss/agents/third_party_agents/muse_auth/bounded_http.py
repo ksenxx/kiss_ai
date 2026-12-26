@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import socket
+import sys
 import threading
 from collections.abc import Iterator
 from typing import Any
@@ -26,6 +27,7 @@ import requests
 import urllib3.connection
 from requests.adapters import HTTPAdapter
 from urllib3 import connectionpool
+from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
 
 from kiss.agents.sorcar import http_deadline
 
@@ -39,19 +41,36 @@ class WatchedConnection(urllib3.connection.HTTPConnection):
     """Connection mixin: the TCP socket ends with the deadline of its thread's session."""
 
     def _new_conn(self) -> socket.socket:
-        """Make the connection's TCP socket and put it under the deadline, before any TLS.
+        """Make the connection's TCP socket under its thread's session deadline, before any TLS.
+
+        Without a deadline this is urllib3's own.  With one, the name lookup
+        and the connect have what the session has left
+        (:meth:`~kiss.agents.sorcar.http_deadline.Deadline.connect`): the
+        stock path looks the name up with no time limit at all.  Failures
+        are reported as urllib3 reports them.
 
         Raises:
-            TimeoutError: The deadline has expired; the socket is closed unused.
+            NameResolutionError: The host name could not be looked up.
+            ConnectTimeoutError: The lookup or the connect ran out of time.
+            NewConnectionError: No connection could be made.
+            RuntimeError: The process cannot start the lookup's thread.
         """
-        sock = super()._new_conn()
-        deadline = getattr(_OF_THREAD, "deadline", None)
-        if deadline is not None:
-            try:
-                deadline.watch(sock)
-            except TimeoutError:
-                sock.close()
-                raise
+        deadline: http_deadline.Deadline | None = getattr(_OF_THREAD, "deadline", None)
+        if deadline is None:
+            return super()._new_conn()
+        try:
+            sock = deadline.connect((self._dns_host, self.port), self.timeout, self.source_address)
+        except socket.gaierror as e:
+            raise NameResolutionError(self.host, self, e) from e
+        except TimeoutError as e:
+            raise ConnectTimeoutError(
+                self, f"Connection to {self.host} timed out. (connect timeout={self.timeout})"
+            ) from e
+        except OSError as e:
+            raise NewConnectionError(self, f"Failed to establish a new connection: {e}") from e
+        for option in self.socket_options or ():
+            sock.setsockopt(*option)
+        sys.audit("http.client.connect", self, self.host, self.port)
         return sock
 
 

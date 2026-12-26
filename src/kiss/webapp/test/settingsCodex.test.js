@@ -56,6 +56,12 @@ const CODEX = {
       /Could not read the codex login: .*boom/,
       'warn',
     ],
+    // The probe never ran (its thread could not start): no `installed`.
+    [
+      {error: 'codex-status could not start: no threads'},
+      /^Could not read the codex login: codex-status could not start/,
+      'warn',
+    ],
     [BASE, /Not logged in: click "Sign in with ChatGPT"/, 'warn'],
     [
       {...BASE, useSubscription: false},

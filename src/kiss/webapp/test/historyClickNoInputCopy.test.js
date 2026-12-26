@@ -262,6 +262,10 @@ function testResumeBranchPreservesTypedDraft() {
     `a history click on a resumable row must preserve the ` +
       `draft the user already typed — got ${JSON.stringify(input(win).value)}`,
   );
+  const resume = lastMsg(posted, 'resumeSession');
+  assert.ok(resume, `the click still opens the chat`);
+  assert.strictEqual(resume.chatId, 'chat-draft-resume');
+  assert.strictEqual(resume.taskId, 11);
 
   win.close();
   console.log(`  ok - resume branch preserves a typed draft`);
@@ -426,6 +430,8 @@ function testTaskTextEmptyWithoutPreviewOrTitle() {
   sendEmptyWorkDir(win);
   openSidebar(win);
 
+  const tabBefore = win._testApi.getActiveTabId();
+  const resumeBefore = ofType(posted, 'resumeSession').length;
   sendHistory(win, posted, [
     gatewaySession({
       id: 'chat-no-text',
@@ -447,6 +453,12 @@ function testTaskTextEmptyWithoutPreviewOrTitle() {
     '',
     `and the chat input textbox stays empty — got ` +
       `${JSON.stringify(input(win).value)}`,
+  );
+  assertOpenedInFreshTab(win, tabBefore, 'a row with no text');
+  assert.strictEqual(
+    ofType(posted, 'resumeSession').length,
+    resumeBefore,
+    `an event-less row has nothing to resume`,
   );
 
   win.close();

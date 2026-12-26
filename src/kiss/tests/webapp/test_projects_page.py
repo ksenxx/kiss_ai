@@ -5,10 +5,10 @@
 """E2E tests of the Projects page in a real browser (``media/projects.js``).
 
 * A new project that is saved, or cancelled, closes the Projects tab and
-  takes the content window off the screen; the bottom strip then offers the
+  takes the content window off the screen; the top strip then offers the
   saved project after ``Default``, the choice of a chat in no project.
 * The pin of a project's panel looks like the pin of a project's page in
-  Claude Code Desktop: a 28px ghost icon button with an 8px corner, no
+  Claude Code Desktop: a 28px ghost icon button with a 10px corner, no
   border and no fill until the pointer is over it, holding a 20px pushpin
   in the text's colour, an outline while the project is not pinned and
   solid while it is, named "Pin project" / "Unpin project".  On a phone
@@ -32,6 +32,21 @@
   when the page is loaded again, and what the project left alone still
   follows the Settings sheet.  On a desktop, a tablet and a phone their
   rows lie inside the panel, the controls of a row side by side.
+* What the page shows and hides fades: the New project panel and the
+  button it replaces, a group that unfolds, the error line, the question
+  before a delete, the panel of a deleted project.  The page's state and
+  its layout change at once: what leaves gives up its room with the
+  press and fades where it stood, and the blocks that the change moved
+  glide to their places, a phone's page that scrolls to the New project
+  panel with them.  A page that has projects never draws the line of an
+  empty page; nothing fades or glides where motion is unwanted.
+* A project deleted over another connection is out of the page at once:
+  the model list that was open in its panel is closed and back in the
+  composer, and what fades where the panel stood names no project.
+* A save the daemon refuses shows its error line above whatever the user
+  types in meanwhile: the list of addresses that is open under a
+  description glides down with it, and a tap in the description puts
+  the caret there.
 
 Real ``RemoteAccessServer`` + headless Chromium; the projects are stored
 by the daemon.  ``test/projectsPage.test.js`` covers the page's logic.
@@ -39,18 +54,29 @@ by the daemon.  ``test/projectsPage.test.js`` covers the page's logic.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import sys
 import time
 
+import pytest
+from playwright.sync_api import Error as PlaywrightError
+
+from kiss.agents.sorcar import local_endpoint
+from kiss.agents.sorcar.persistence import _delete_project
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.server.commands import _PROJECTS_PUBLISH_LOCK, _CommandsMixin
-from kiss.tests.conftest import goto_retrying_network_change, mark_version_seen
+from kiss.tests.conftest import (
+    goto_retrying_network_change,
+    mark_version_seen,
+    reload_retrying_network_change,
+)
 from kiss.tests.server.test_explorer_scm_commands import (
     _request,
     harness,  # noqa: F401  (module fixture used by param name)
 )
+from kiss.tests.webapp.test_chat_presence import BEFORE_START_JS
 from kiss.tests.webapp.test_phone_machine_dropdown import _IPHONE_UA
 from kiss.tests.webapp.test_workspace_sections import (
     browser,  # noqa: F401  (module fixture used by param name)
@@ -59,6 +85,10 @@ from kiss.tests.webapp.test_workspace_sections import (
 _NEW = ".projects-new-slot .project-panel"
 _NO_CONTENT_TAB_JS = "() => !window._testApi.openTabs().some(t => t.isContentTab)"
 _PANE_OPEN_JS = "() => document.body.classList.contains('content-pane-open')"
+# Whether nothing of the Projects page is on its way: no fade and no glide runs in it.
+_PAGE_RESTS_JS = (
+    "() => !document.querySelector('.projects-tab-view').getAnimations({subtree: true}).length"
+)
 _HEADER_PROJECTS_JS = """() => ({
   hidden: document.getElementById('chat-project-wrap').hidden,
   options: Array.from(document.getElementById('chat-project').options, o => o.textContent),
@@ -188,16 +218,18 @@ _NEAR_MISS_JS = """(pin) => {
 
 
 def _note_projects_answer(answers, payload):
-    """Keep in *answers* the frame *payload* of the daemon that answers a page's ``getProjects``.
+    """Keep in *answers* the frames of the daemon's *payload* that answer a page's ``getProjects``.
 
     That answer alone names the chats' projects; the ``projects`` event of a change does not.
+    Frames that queued for the page come as one, a bundle, and the answer may be one of them.
     """
-    try:
-        frame = json.loads(payload)
-    except ValueError:
-        return
-    if isinstance(frame, dict) and frame.get("type") == "projects" and "chatProjects" in frame:
-        answers.append(frame)
+    for text in local_endpoint.bundle_frames(payload):
+        try:
+            frame = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(frame, dict) and frame.get("type") == "projects" and "chatProjects" in frame:
+            answers.append(frame)
 
 
 def _watch_socket(answers, socket):
@@ -217,19 +249,21 @@ def _open_page(browser, harness, **context_options):  # noqa: F811
     would not reach the daemon.
     """
     context = browser.new_context(ignore_https_errors=True, **context_options)
-    mark_version_seen(context)
-    # A phone's one-time swipe hint, a toast over the sidebar, was read before.
-    context.add_init_script("localStorage.setItem('kiss-swipe-hint-dismissed', '1')")
-    page = context.new_page()
-    answers: list[dict] = []
-    page.on("websocket", functools.partial(_watch_socket, answers))
-    goto_retrying_network_change(page, harness.base_url + "/")
-    page.wait_for_selector("#task-input", state="visible", timeout=30000)
-    page.wait_for_function("() => !!(window._testApi && window._testApi.getActiveTabId())")
-    deadline = time.monotonic() + 30
-    while not answers:
-        assert time.monotonic() < deadline, "the daemon did not answer the page's getProjects"
-        page.wait_for_timeout(25)
+    try:
+        mark_version_seen(context)
+        page = context.new_page()
+        answers: list[dict] = []
+        page.on("websocket", functools.partial(_watch_socket, answers))
+        goto_retrying_network_change(page, harness.base_url + "/")
+        page.wait_for_selector("#input-drawer-btn", state="visible", timeout=30000)
+        page.wait_for_function("() => !!(window._testApi && window._testApi.getActiveTabId())")
+        deadline = time.monotonic() + 30
+        while not answers:
+            assert time.monotonic() < deadline, "the daemon did not answer the page's getProjects"
+            page.wait_for_timeout(25)
+    except BaseException:
+        context.close()
+        raise
     return context, page
 
 
@@ -247,13 +281,22 @@ def _wait_for_connect_focus(page):
     page.evaluate("() => new Promise(resolve => setTimeout(resolve, 350))")
 
 
+# The window's pictures of before and after the page came or left have blended (main.js
+# blendPane): until then the window answers no press, and animations that a test slows
+# while they blend keep it so.
+_BLEND_OVER_JS = "() => !document.documentElement.matches(':active-view-transition')"
+
+
 def _open_projects(page):
     """Press the sidebar's Projects row; a phone's sidebar, a swipe away, is slid in first."""
     row = page.locator("#projects-row")
+    # A sidebar on its way out is still on screen, and gone before the press.
+    page.wait_for_function("() => !document.getElementById('sidebar').getAnimations().length")
     if not row.is_visible():
         page.evaluate("() => document.getElementById('sidebar').classList.add('open')")
     row.click()
     page.wait_for_selector(".projects-tab-view .projects-new-btn", state="visible")
+    page.wait_for_function(_BLEND_OVER_JS)
 
 
 def _save_new_project(page, name):
@@ -263,6 +306,7 @@ def _save_new_project(page, name):
     page.fill(f"{_NEW} .project-name", name)
     page.click(f"{_NEW} .project-save")
     page.wait_for_function(_NO_CONTENT_TAB_JS)
+    page.wait_for_function(_BLEND_OVER_JS)
 
 
 def _shown(page, button):
@@ -310,23 +354,33 @@ def _open_settings(page):
     page.wait_for_function("() => !!document.getElementById('cfg-default-work-dir').dataset.value")
 
 
-def _assert_form_layout(page, form, toggle_lines):
+def _assert_form_layout(page, form, toggle_lines, phone=False):
     """The settings form *form* is laid out as every settings form is.
 
     Its max budget, default model and default working directory stand in
-    one row, the last two one widget at one width; its check boxes stand
-    two to a row, *toggle_lines* naming how many each line holds; and the
-    list of either button opens under the button, inside that row and on
-    the screen.
+    one row, the last two one widget at one width; a *phone*'s sheet has
+    no room for the three side by side (a model's name of 24 letters
+    would show its first dozen): there the budget and the model share a
+    line, the model with most of it, and the working directory has the
+    next line to itself.  Its check boxes stand two to a row,
+    *toggle_lines* naming how many each line holds; and the list of
+    either button opens under the button, inside that row and on the
+    screen.
     """
     layout = page.eval_on_selector(form, _FORM_LAYOUT_JS)
     row = layout["row"]
     budget, model, folder = layout["controls"]
-    bottoms = [control["bottom"] for control in layout["controls"]]
-    assert max(bottoms) - min(bottoms) <= 1, "the three boxes stand on one line"
+    assert abs(budget["bottom"] - model["bottom"]) <= 1, "the first two boxes stand on one line"
     assert row["left"] <= budget["left"] and budget["right"] <= model["left"]
-    assert model["right"] <= folder["left"] and folder["right"] <= row["right"] + 0.5
-    assert abs(model["width"] - folder["width"]) <= 1, "one widget at one width"
+    if phone:
+        assert model["right"] <= row["right"] + 0.5 and model["width"] >= 2 * budget["width"]
+        assert folder["bottom"] >= model["bottom"] + folder["height"], "the third under them"
+        assert abs(folder["left"] - row["left"]) <= 0.5, "from the row's left edge"
+        assert abs(folder["right"] - row["right"]) <= 0.5, "to its right edge"
+    else:
+        assert abs(folder["bottom"] - model["bottom"]) <= 1, "the three boxes stand on one line"
+        assert model["right"] <= folder["left"] and folder["right"] <= row["right"] + 0.5
+        assert abs(model["width"] - folder["width"]) <= 1, "one widget at one width"
     assert abs(model["height"] - folder["height"]) <= 1
     assert layout["toggles"] == toggle_lines
     for kind in ("model", "folder"):
@@ -394,10 +448,11 @@ def test_new_project_saved_or_cancelled_closes_tab_and_content_window(
         _open_projects(page)
         assert page.evaluate(_PANE_OPEN_JS), "the page opens in the content window"
         page.click(".projects-new-btn")
-        # The button gives way to the panel it opened; the page opened next
-        # (_open_projects waits for the button) shows it again.
+        # The button gives way to the panel it opened (its picture fades);
+        # the page opened next (_open_projects waits for the button) shows
+        # it again.
         assert page.is_visible(f"{_NEW} .project-name")
-        assert not page.is_visible(".projects-new-btn")
+        page.wait_for_selector(".projects-new-btn", state="hidden")
         page.fill(f"{_NEW} .project-name", "Never saved")
         page.click(f"{_NEW} .project-cancel")
         page.wait_for_function(_NO_CONTENT_TAB_JS)
@@ -460,7 +515,7 @@ def test_project_pin_looks_like_claude_code_desktops(browser, harness):  # noqa:
         hover_fill = page.evaluate(_TOKEN_JS, "--hover")
 
         assert pin.evaluate(_PIN_LOOK_JS) == {
-            "size": [28, 28], "icon": [20, 20], "radius": "8px", "border": "0px",
+            "size": [28, 28], "icon": [20, 20], "radius": "10px", "border": "0px",
             "fill": "rgba(0, 0, 0, 0)", "held": False, "ink": text_colour,
             "shown": ["project-pin-outline"], "names": ["Pin project", "Pin project"],
             "clearOfName": True,
@@ -485,20 +540,42 @@ def test_project_pin_looks_like_claude_code_desktops(browser, harness):  # noqa:
 
 
 def test_project_pin_has_a_finger_sized_target_on_a_phone(browser, harness):  # noqa: F811
-    """On a phone a touch just outside the 28px drawing still presses the pin."""
+    """A phone's page glides to the New project panel, where a touch just outside the
+    28px drawing still presses the pin."""
     context, page = _open_page(
         browser, harness, viewport={"width": 393, "height": 852}, device_scale_factor=3,
         is_mobile=True, has_touch=True, user_agent=_IPHONE_UA,
     )
     try:
         _open_projects(page)
-        page.click(".projects-new-btn")
+        # The page scrolls to the panel that came by a glide (slowed, to be
+        # seen), and to where the panel lies: taller than the view, its top
+        # ends at the top of the view.  What glides takes no press.
+        _slow_animations(context, page, 0.2)
+        watched = {"button": ".projects-new-btn", "new": _NEW, "intro": ".projects-intro"}
+        page.evaluate(_WATCH_DRAWN_JS, watched)
+        frames = _frames(page, ".projects-new-btn", ["new"], ["button"])
+        _assert_glides(frames, "intro", "New project")
+        under = page.evaluate(
+            "([panel, view]) => document.querySelector(panel).getBoundingClientRect().top"
+            " - document.querySelector(view).getBoundingClientRect().top",
+            [_NEW, ".projects-tab-view"],
+        )
+        assert abs(under) <= 0.5, under
         pin = page.locator(f"{_NEW} .project-pin-btn")
         pin.scroll_into_view_if_needed()
         assert pin.evaluate(_PIN_LOOK_JS)["size"] == [28, 28], "the drawing keeps its size"
         assert pin.evaluate(_NEAR_MISS_JS)
     finally:
         context.close()
+
+
+def test_a_page_that_fails_to_open_leaves_no_context_behind(browser, harness):  # noqa: F811
+    """A context whose page cannot be made is closed, not left in the shared browser."""
+    before = len(browser.contexts)
+    with pytest.raises(PlaywrightError, match="Invalid timezone"):
+        _open_page(browser, harness, timezone_id="NotAnActualTimezone/NoSuchPlace")
+    assert len(browser.contexts) == before
 
 
 def test_new_project_form_takes_no_edit_while_its_create_is_on_its_way(
@@ -594,9 +671,14 @@ def test_a_setting_left_alone_is_not_stored_when_another_connection_changed_it(
     ):
         monkeypatch.setattr(DEFAULT_CONFIG, name, getattr(DEFAULT_CONFIG, name))
     before = _request(harness, {"type": "getConfig"}, "configData")["config"]
-    _save_settings(harness, max_budget=25, compaction=True)
-    context, page = _open_page(browser, harness, viewport={"width": 1400, "height": 900})
-    try:
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(
+            _save_settings, harness,
+            max_budget=before["max_budget"], compaction=before["compaction"],
+        )
+        _save_settings(harness, max_budget=25, compaction=True)
+        context, page = _open_page(browser, harness, viewport={"width": 1400, "height": 900})
+        cleanup.callback(context.close)
         _open_projects(page)
         page.click(".projects-new-btn")
         page.wait_for_function(
@@ -613,9 +695,6 @@ def test_a_setting_left_alone_is_not_stored_when_another_connection_changed_it(
             p["settings"] for p in _stored_projects(harness) if p["name"] == "Follows the product"
         ]
         assert stored == [{"use_memory": False}], "the budget and Compaction follow the product"
-    finally:
-        _save_settings(harness, max_budget=before["max_budget"], compaction=before["compaction"])
-        context.close()
 
 
 def test_a_project_given_the_folder_of_the_settings_sheet_stores_none(
@@ -659,7 +738,8 @@ def test_a_project_given_the_folder_of_the_settings_sheet_stores_none(
 def test_settings_forms_set_their_defaults_in_one_row_and_their_check_boxes_two_to_a_row(
     browser, harness,  # noqa: F811
 ):
-    """The Settings sheet and a project's panel, on a desktop and on a phone."""
+    """The Settings sheet and a project's panel, on a desktop and on a
+    phone, whose sheet gives the working directory a line of its own."""
     phone = dict(
         viewport={"width": 393, "height": 852}, device_scale_factor=3,
         is_mobile=True, has_touch=True, user_agent=_IPHONE_UA,
@@ -671,13 +751,13 @@ def test_settings_forms_set_their_defaults_in_one_row_and_their_check_boxes_two_
             # switches stand with the sounds they play, in the "Sounds"
             # of the sheet and of the panel.
             _open_settings(page)
-            _assert_form_layout(page, "#settings-panel", [2, 2, 1])
+            _assert_form_layout(page, "#settings-panel", [2, 2, 1], phone=options is phone)
             page.click("#settings-panel-close")
             page.wait_for_selector("#settings-panel .config-defaults-row", state="hidden")
             _open_projects(page)
             page.click(".projects-new-btn")
             page.locator(f"{_NEW} .config-toggles").scroll_into_view_if_needed()
-            _assert_form_layout(page, _NEW, [2, 2, 1])
+            _assert_form_layout(page, _NEW, [2, 2, 1], phone=options is phone)
         finally:
             context.close()
 
@@ -814,7 +894,7 @@ def test_a_projects_sounds_and_notifications_are_its_own_once_saved(
 
         # The page loaded again shows the project's choices, in groups that
         # are folded again, and the browser's where the project has none.
-        page.reload()
+        reload_retrying_network_change(page)
         page.wait_for_selector("#task-input", state="visible", timeout=30000)
         panel = _listed_panel(page, "Own sounds")
         kept = {**_BROWSERS_CHOICES, **own, "sound_volume": "40"}
@@ -872,3 +952,394 @@ def test_sounds_and_notifications_lie_inside_a_panel_on_desktop_tablet_and_phone
                     assert cell["right"] > cell["left"] and cell["bottom"] > cell["top"]
         finally:
             context.close()
+
+
+# From now on, in every frame: the time of the page's animations (a slowed
+# page counts it slower), how many animations run in the Projects page and,
+# of each of the elements named, the opacity it is drawn with, its `hidden`
+# and the top of what it holds; null for one that is not displayed or not
+# in the page.
+_WATCH_DRAWN_JS = """selectors => {
+  const frames = window.__seen = [];
+  const held = document.createRange();
+  const look = () => {
+    const view = document.querySelector('.projects-tab-view');
+    const frame = {
+      time: document.timeline.currentTime,
+      moving: view ? view.getAnimations({subtree: true}).length : 0,
+    };
+    for (const [name, selector] of Object.entries(selectors)) {
+      const el = document.querySelector(selector);
+      if (el) held.selectNodeContents(el);
+      frame[name] = el && el.getClientRects().length
+        ? [Number(getComputedStyle(el).opacity), el.hidden, held.getBoundingClientRect().top]
+        : null;
+    }
+    frames.push(frame);
+    requestAnimationFrame(look);
+  };
+  requestAnimationFrame(look);
+}"""
+# What a project deleted elsewhere has left on the page: its picture in the
+# list (whether it is closed off, how many of its parts a script or a form
+# could go by, how many rows of the model list it holds, its box), the
+# model list (whether it is open, whether it is back where the composer
+# opens it), and whether the panel *under* it takes presses on its way.
+_LEFT_BEHIND_JS = """(under) => {
+  const picture = document.querySelector('.projects-list > [aria-hidden="true"]');
+  const list = document.getElementById('model-dropdown');
+  const box = picture && picture.getBoundingClientRect();
+  return {
+    picture: picture && {
+      inert: picture.inert,
+      named: [picture, ...picture.querySelectorAll('*')].filter(part =>
+        ['id', 'name', 'for', 'data-project-id'].some(name => part.hasAttribute(name)),
+      ).length,
+      rows: picture.querySelectorAll('.model-item').length,
+      box: [box.left, box.top, box.width, box.height],
+    },
+    list: list && [
+      list.classList.contains('open'),
+      list.parentNode === document.getElementById('model-btn').parentNode,
+    ],
+    under: getComputedStyle(document.querySelector(under)).pointerEvents,
+  };
+}"""
+# How much more the Projects page scrolls over than its column is high: what
+# hangs out of the column adds to it, and so does a column that ends above the
+# end of its window (the page scrolls over its window at least).
+_SCROLLS_OVER_JS = (
+    "() => document.querySelector('.projects-tab-view').scrollHeight"
+    " - document.querySelector('.projects-page-inner').offsetHeight"
+)
+
+
+# From now on, after every frame the page drew: the top of the text box *selector*, the
+# top of the autocomplete's layer that lies over it, and whether the list of addresses
+# in that layer is open.  Read in a task of its own, when the callbacks of the frame
+# have all run: what the frame shows.
+_WATCH_LIST_JS = """selector => {
+  const frames = window.__listSeen = [];
+  const box = document.querySelector(selector);
+  const note = () => {
+    const layer = document.querySelector('.kiss-ta-layer:not([data-leaving])');
+    frames.push({
+      box: box.getBoundingClientRect().top,
+      layer: layer.getBoundingClientRect().top,
+      open: !layer.querySelector('.kiss-ta-list').hidden,
+    });
+  };
+  const look = () => {
+    setTimeout(note);
+    requestAnimationFrame(look);
+  };
+  requestAnimationFrame(look);
+}"""
+
+
+def _slow_animations(context, page, rate):
+    """Run what *page* animates at *rate* of its speed: a busy machine draws it too.
+
+    Not while the window blends its panes (``blendPane`` of main.js, a view
+    transition) or an animation waits to begin: one that waits when the rate
+    changes begins far ahead of the slowed time (22 s were seen), and the
+    window, which answers no press during a blend, answers none until then.
+    """
+    page.wait_for_function(
+        "() => !document.documentElement.matches(':active-view-transition')"
+        " && !document.getAnimations().some(animation => animation.pending)"
+    )
+    cdp = context.new_cdp_session(page)
+    cdp.send("Animation.enable")
+    cdp.send("Animation.setPlaybackRate", {"playbackRate": rate})
+
+
+def _frames(page, press, come, leave):
+    """Click *press*, scrolled into view; the frames of the watch from the one before the click
+    until the watched elements *come* are there, those of *leave* gone and nothing on its way."""
+    page.locator(press).first.scroll_into_view_if_needed()
+    since = page.evaluate(
+        "new Promise(resolve => requestAnimationFrame(() => resolve(window.__seen.length)))"
+    )
+    page.click(press)
+    page.wait_for_function(
+        "([since, come, leave]) => {"
+        "  const last = window.__seen.length > since && window.__seen.at(-1);"
+        "  return last && !last.moving && !leave.some(name => last[name])"
+        "    && come.every(name => last[name] && last[name][0] === 1);"
+        "}",
+        arg=[since, come, leave],
+    )
+    return page.evaluate("since => window.__seen.slice(since - 1)", since)
+
+
+def _assert_glides(frames, name, press):
+    """The watched block *name* came to a new place over *frames* in steps.
+
+    No step is longer than a glide goes in the time of its frame: a glide
+    takes 180 ms and is at its fastest, 4.55 times its mean speed, when it
+    sets out.  A block that jumps goes its whole way in one frame.
+    """
+    drawn = [(frame["time"], frame[name][2]) for frame in frames]
+    way = drawn[-1][1] - drawn[0][1]
+    assert abs(way) > 3, (press, name, way)
+    for (before, was), (now, top) in zip(drawn, drawn[1:]):
+        step = (top - was) / way
+        assert -0.01 <= step <= 0.05 + 4.6 * (now - before) / 180, (press, name, drawn)
+
+
+def test_what_the_page_shows_and_hides_fades(browser, harness):  # noqa: F811
+    """The New project panel, a group, the error line, the delete question and a deleted
+    panel come and leave by a fade, and the blocks they move glide to their places; a
+    frame a hair before the start of a fade or a glide draws what that sets out from."""
+    context, page = _open_page(browser, harness, viewport={"width": 1280, "height": 900})
+    try:
+        for name in ("Fades", "Stays", "Last"):
+            _save_new_project(page, name)
+        ids = {project["name"]: project["id"] for project in _stored_projects(harness)}
+        panel, under, last = (
+            f'.project-panel[data-project-id="{ids[name]}"]' for name in ("Fades", "Stays", "Last")
+        )
+        ending = f"{last} .config-subpanel:has(+ .project-error)"  # the last group of the page
+        _slow_animations(context, page, 0.2)
+        page.evaluate(_WATCH_DRAWN_JS, {
+            "empty": ".projects-empty", "button": ".projects-new-btn", "new": _NEW,
+            "group": f"{_NEW} .config-subpanel-body", "new actions": f"{_NEW} .project-actions",
+            "list": ".projects-list", "panel": panel, "error": f"{panel} .project-error",
+            "question": f"{panel} .project-confirm", "actions": f"{panel} .project-actions",
+            "picture": ".projects-list > [aria-hidden]", "under": under,
+            "last group": f"{ending} .config-subpanel-body", "buttons": f"{last} .project-actions",
+            "last": last,
+        })
+        # A page that has projects never draws the line of an empty one, and
+        # its panels stay where they came.
+        _open_projects(page)
+        page.wait_for_function(
+            "() => !window.__seen.at(-1).moving"
+            " && window.__seen.filter(frame => frame.under).length > 30"
+        )
+        opening = page.evaluate("window.__seen")
+        assert not any(frame["empty"] for frame in opening), "the line of an empty page is drawn"
+        page.evaluate(BEFORE_START_JS)
+        for name in ("panel", "under"):
+            assert len({frame[name][2] for frame in opening if frame[name]}) == 1, f"{name} moved"
+        assert (
+            page.text_content(".projects-empty")
+            == "No projects yet. Press New project to make one."
+        )
+        # A form without a name is not saved: Save shows the error line.
+        page.fill(f"{panel} .project-name", "")
+        group = f"{_NEW} .config-subpanel-toggle"
+        delete, shift = f"{panel} .project-delete", ["actions", "under"]
+        # (the button pressed, what it shows, what it hides, the blocks that this moves)
+        steps = [
+            (".projects-new-btn", ["new"], ["button"], ["list"]),
+            (group, ["group"], [], ["new actions", "list"]),
+            (group, [], ["group"], ["new actions", "list"]),
+            (delete, ["question"], [], shift),
+            (f"{panel} .project-delete-no", [], ["question"], shift),
+            (f"{panel} .project-save", ["error"], [], shift),
+            (f"{panel} .project-cancel", [], ["error"], shift),
+            (delete, ["question"], [], shift),
+            (f"{panel} .project-cancel", [], ["question"], shift),
+            (delete, ["question"], [], shift),
+        ]
+        for press, come, leave, moved in steps:
+            frames = _frames(page, press, come, leave)
+            for name in come + leave:
+                drawn = [frame[name] for frame in frames if frame[name]]
+                faded = [opacity for opacity, _, _ in drawn]
+                assert min(faded) < 1 and faded == sorted(faded, reverse=name in leave), (
+                    press, name, drawn,
+                )
+                # What leaves is hidden for the page, and out of its flow, with
+                # the press: only its picture stays, where the element stood.
+                if name in leave:
+                    for opacity, hidden, top in drawn:
+                        assert hidden or opacity == 1, (press, name, drawn)
+                        assert abs(top - drawn[0][2]) <= 0.5, (press, name, drawn)
+            for name in moved:
+                _assert_glides(frames, name, press)
+        # A deleted project's panel is out of the list with the daemon's answer:
+        # what fades where it stood is a picture of it, which the panel under
+        # it glides over into the place that is now its own.  The page, with
+        # two panels left under that place, does not scroll.
+        frames = _frames(page, f"{panel} .project-delete-yes", [], ["panel"])
+        stood = frames[0]["panel"][2]
+        pictures = [frame["picture"] for frame in frames if frame["picture"]]
+        faded = [opacity for opacity, _, _ in pictures]
+        assert min(faded) < 1 and faded == sorted(faded, reverse=True), pictures
+        assert all(abs(top - stood) <= 0.5 for _, _, top in pictures), (stood, pictures)
+        gone = next(frame for frame in frames if not frame["panel"])
+        assert gone["picture"], "a frame shows neither the panel nor its picture"
+        assert not any(frame["panel"] and frame["picture"] for frame in frames), "a frame of both"
+        _assert_glides(frames, "under", "delete")
+        assert abs(frames[-1]["under"][2] - stood) <= 0.5
+        # A group that folds at the page's end lets the page come down by one
+        # glide: the group fades where the screen had it, and the buttons under
+        # it stay (what is on its way out of the flow adds nothing to scroll
+        # over).  So does the last panel, deleted there: the page comes down
+        # over its picture.
+        at_end = "() => document.querySelector('.projects-tab-view').scrollTo(0, 1e6)"
+        page.click(f"{ending} .config-subpanel-toggle")
+        page.wait_for_function(_PAGE_RESTS_JS)
+        page.evaluate(at_end)
+        frames = _frames(page, f"{ending} .config-subpanel-toggle", [], ["last group"])
+        _assert_glides(frames, "list", "fold at the end")
+        for name in ("buttons", "last group"):
+            stays = [frame[name][2] for frame in frames if frame[name]]
+            assert max(stays) - min(stays) <= 0.5, (name, stays)
+        page.click(f"{last} .project-delete")
+        page.wait_for_function(_PAGE_RESTS_JS)
+        page.evaluate(at_end)
+        frames = _frames(page, f"{last} .project-delete-yes", [], ["last"])
+        _assert_glides(frames, "list", "delete at the end")
+        stays = [frame["picture"][2] - frames[0]["last"][2] for frame in frames if frame["picture"]]
+        assert stays and max(map(abs, stays)) <= 0.5, stays
+        assert page.evaluate("window.__before") == []
+        # Where motion is unwanted a group is there, and gone, at once: nothing
+        # fades, nothing glides.  (The sidebar's list of chats, a project
+        # shorter, has come to rest first.)
+        page.wait_for_function(
+            "() => !document.getAnimations().some(animation => animation.playState === 'running')"
+        )
+        page.emulate_media(reduced_motion="reduce")
+        for come, leave in ((["group"], []), ([], ["group"])):
+            frames = _frames(page, group, come, leave)
+            assert not any(frame["moving"] for frame in frames), frames
+            shown = [frame["group"] for frame in frames if frame["group"]]
+            assert all(opacity == 1 and not hidden for opacity, hidden, _ in shown), shown
+            assert len({frame["new actions"][2] for frame in frames}) == 2, frames
+        assert page.evaluate("document.getAnimations().length") == 0
+    finally:
+        context.close()
+
+
+def test_a_project_deleted_elsewhere_leaves_its_picture_and_frees_the_model_list(
+    browser, harness,  # noqa: F811
+):
+    """A project deleted over another connection while its model list is open is out of
+    the page at once; what fades where its panel stood names no project and holds no list.
+    Such pictures add nothing to what the page scrolls over, in a short page either."""
+    context, page = _open_page(browser, harness, viewport={"width": 1280, "height": 900})
+    try:
+        # Two panels under the one that leaves: the page has no need to scroll.
+        for name in ("Deleted elsewhere", "Under it", "Last"):
+            _save_new_project(page, name)
+        panel = _listed_panel(page, "Deleted elsewhere")
+        under = f'.project-panel[data-project-id="{page.evaluate(_PANEL_ID_JS, "Under it")}"]'
+        # Twenty times slower: the picture is there to be looked at for two seconds.
+        _slow_animations(context, page, 0.05)
+        _open_list(page, f'{panel} .pick-field-btn[data-kind="model"]')
+        stood = page.eval_on_selector(
+            panel, "el => (b => [b.left, b.top, b.width, b.height])(el.getBoundingClientRect())"
+        )
+        project = page.get_attribute(panel, "data-project-id")
+        _request(harness, {"type": "deleteProject", "projectId": project}, "projects")
+        page.wait_for_selector(panel, state="detached")
+        left = page.evaluate(_LEFT_BEHIND_JS, under)
+        assert left["picture"], "no picture of the panel"
+        assert all(abs(now - was) <= 0.5 for now, was in zip(left["picture"].pop("box"), stood))
+        assert left == {
+            "picture": {"inert": True, "named": 0, "rows": 0},
+            "list": [False, True],
+            "under": "none",
+        }
+        # The picture has faded: the panel under it is in its place, and pressed again.
+        page.wait_for_function(_PAGE_RESTS_JS)
+        assert page.locator(".projects-list > [aria-hidden]").count() == 0
+        box = page.eval_on_selector(
+            under, "el => [el.getBoundingClientRect().top, getComputedStyle(el).pointerEvents]"
+        )
+        assert abs(box[0] - stood[1]) <= 0.5 and box[1] == "auto", box
+        # Every project goes, the page at its top: all but the oldest, the last
+        # panel first, then the oldest.  The pictures of the first hang under the
+        # end of the page's column, which cuts them off there: they add nothing to
+        # what the page scrolls over.  The column of the page that is left then,
+        # shorter than its window, reaches down to the window's end: the picture
+        # is seen as far down as the window goes.
+        page.evaluate("() => document.querySelector('.projects-tab-view').scrollTo(0, 0)")
+        stored = [project["id"] for project in reversed(_stored_projects(harness))]
+        for batch in (stored[:-1], stored[-1:]):
+            for gone in batch:
+                _request(harness, {"type": "deleteProject", "projectId": gone}, "projects")
+            page.wait_for_selector(
+                f'.projects-list [data-project-id="{batch[-1]}"]', state="detached"
+            )
+            assert page.evaluate(_SCROLLS_OVER_JS) == 0
+        # A project made over another connection arrives on the page the user looks
+        # at: its panel fades in (at a twentieth of the speed, for over two seconds).
+        made = {"name": "Made elsewhere", "description": "", "settings": {}}
+        _request(
+            harness, {"type": "saveProject", "requestId": "elsewhere", "project": made}, "projects"
+        )
+        page.wait_for_function(_LISTED_JS, arg="Made elsewhere")
+        arrived = ".projects-list .project-panel[data-project-id]"
+        assert page.eval_on_selector(arrived, "el => Number(getComputedStyle(el).opacity)") < 1
+    finally:
+        context.close()
+
+
+def test_a_refused_save_takes_the_list_of_addresses_along_with_its_description(
+    browser, harness,  # noqa: F811
+):
+    """The error line of a save the daemon refuses comes above a description whose list of
+    addresses is open: the list is under the description in every frame of the glide, and
+    the description's last line is the description's own then, not a list left behind."""
+    context, page = _open_page(
+        browser, harness, viewport={"width": 393, "height": 852}, device_scale_factor=3,
+        is_mobile=True, has_touch=True, user_agent=_IPHONE_UA,
+    )
+    try:
+        for name in ("Refused", "Typed in"):
+            _save_new_project(page, name)
+        refused, typed = (_listed_panel(page, name) for name in ("Refused", "Typed in"))
+        description = f"{typed} .project-description"
+        page.evaluate("() => window.TextAutocomplete.setPeople(['aa@b.test', 'az@b.test'])")
+        # The save waits at the daemon for the lock a project is stored under.  Another
+        # process deletes the project meanwhile: the daemon refuses the save.
+        with _PROJECTS_PUBLISH_LOCK:
+            page.click(f"{refused} .project-save")
+            _wait_for_create_at_the_daemon()
+            assert _delete_project(page.get_attribute(refused, "data-project-id"))
+            # The description lies in the upper half of the window (its list opens under
+            # it), and the place of the error line, before the buttons of the panel
+            # above, is in view: the page does not scroll to make up for the line.
+            page.eval_on_selector(
+                f"{refused} .config-subpanel:has(+ .project-error)",
+                "el => el.scrollIntoView({block: 'start'})",
+            )
+            page.tap(description)
+            page.keyboard.type("@a")
+            page.wait_for_function(
+                "() => document.querySelectorAll('.kiss-ta-list:not([hidden]) .ac-item').length"
+                " === 2"
+            )
+            # The list has been open for a while, and the sidebar is away: the end of
+            # their own ways tells the list nothing while the description glides.
+            page.wait_for_function(
+                "() => !['.kiss-ta-layer', '#sidebar'].some(part =>"
+                " document.querySelector(part).getAnimations({subtree: true}).length)"
+            )
+            _slow_animations(context, page, 0.2)
+            page.evaluate(_WATCH_LIST_JS, description)
+            page.wait_for_function("() => window.__listSeen.length > 2")
+            # A phone has no pointer that rests over the page: the browser tells of none
+            # that the page moves under (the mouse of the presses above is out of the way).
+            page.mouse.move(1, 1)
+        page.wait_for_selector(f"{refused} .project-error", state="visible")
+        page.wait_for_function(_PAGE_RESTS_JS)
+        seen = page.evaluate("window.__listSeen.length")
+        page.wait_for_function("seen => window.__listSeen.length > seen + 2", arg=seen)
+        frames = page.evaluate("window.__listSeen")
+        assert frames[-1]["box"] - frames[0]["box"] > 8, "the error line moved no description"
+        left = [f for f in frames if not f["open"] or abs(f["layer"] - f["box"]) > 0.5]
+        # What lies on the last line of the description, where a list left behind hangs.
+        last_line = page.eval_on_selector(
+            description,
+            "el => (at => document.elementFromPoint(at.left + 24, at.bottom - 4) === el)"
+            "(el.getBoundingClientRect())",
+        )
+        assert (left[:3], len(left), last_line) == ([], 0, True), len(frames)
+    finally:
+        context.close()

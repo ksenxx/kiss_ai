@@ -12,7 +12,7 @@
 // are the commands of api.js, each once.
 
 const assert = require('assert');
-const {SORCAR_API_COMMANDS} = require('../media/api');
+const {SORCAR_API_COMMANDS} = require('./sorcarApi_helpers').loadSorcarApi();
 const {makeRunner} = require('./ui_antipattern_harness');
 const {openNextSocket} = require('./transport_page_helpers');
 const {

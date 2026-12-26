@@ -12,8 +12,6 @@ folding is independent: open that outer panel before checking its summaries.
 
 from __future__ import annotations
 
-import json
-import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -22,10 +20,8 @@ import pytest
 from playwright.sync_api import Page, expect, sync_playwright
 
 from kiss.tests.conftest import compact_mode_off
-from kiss.tests.webapp.test_remote_panels import (
-    _load_page,
-    _start_remote_server,
-)
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
+from kiss.tests.webapp.test_remote_panels import _load_page
 
 PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg"
@@ -38,16 +34,7 @@ ANSWER = "release <b>literally</b>\nnext line"
 @pytest.fixture
 def chat_page(tmp_path: Path) -> Iterator[Page]:
     """Serve an isolated production webapp and close it after each test."""
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_remote_server, args=(tmp_path, ready, done, state), daemon=True
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "remote server did not start"
-        assert "error" not in state, state
+    with live_remote_server(tmp_path) as port:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
                 headless=True, args=["--ignore-certificate-errors"]
@@ -56,23 +43,12 @@ def chat_page(tmp_path: Path) -> Iterator[Page]:
             compact_mode_off(context)
             try:
                 page = context.new_page()
-                profiler = context.new_cdp_session(page)
-                profiler.send("Profiler.enable")
-                profiler.send(
-                    "Profiler.startPreciseCoverage", {"callCount": True, "detailed": True}
-                )
-                _load_page(page, f"https://127.0.0.1:{state['port']}/")
+                _load_page(page, f"https://127.0.0.1:{port}/")
                 expect(page.locator("#kiss-server-loading")).to_be_hidden()
                 yield page
-                coverage = profiler.send("Profiler.takePreciseCoverage")
-                (tmp_path / "page-coverage.json").write_text(json.dumps(coverage))
             finally:
                 context.close()
                 browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-        assert not thread.is_alive(), "remote server did not stop"
 
 
 def _send(page: Page, events: list[dict[str, Any]], tab: str | None = None) -> None:
@@ -266,7 +242,9 @@ def test_thoughts_with_media_fold_into_summary(chat_page: Page, media: str) -> N
     expect(page.locator(".trajectory-sub > .llm-panel")).to_have_count(0)
     expect(page.locator(".trajectory-sub > .tc-summary .summary-sub > .llm-panel")).to_have_count(2)
     expect(page.locator(".trajectory-sub > .tc-summary ~ .tc:has(img.tr-img)")).to_be_visible()
-    expect(page.locator(".tc-summary > .summary-sub")).to_be_hidden()
+    # The live rows that the fold took off the screen fade out as pictures
+    # beside the transcript (.folded-home); the transcript holds one digest.
+    expect(page.locator("#output .tc-summary > .summary-sub")).to_be_hidden()
 
 
 @pytest.mark.parametrize("content,is_error", [("", False), ("interrupted", True)])
@@ -318,7 +296,16 @@ def test_background_summary_does_not_leak_panels(chat_page: Page) -> None:
     page.locator("#new-chat-btn").click()
     first = page.evaluate("window._testApi.getActiveTabId()")
     assert first != placeholder
-    expect(page.locator(f'.chat-tab[data-tab-id="{placeholder}"]')).to_have_count(0)
+    # The open-tab list, not the DOM (which renders the active chat only), shows
+    # the placeholder dropped and the "+" chat kept.
+    page.wait_for_function(
+        """([gone, kept]) => {
+          const ids = window._testApi.openTabs().map(t => t.id);
+          return !ids.includes(gone) && ids.includes(kept);
+        }""",
+        arg=[placeholder, first],
+        timeout=15000,
+    )
     # The daemon answers the "+" (its ``newChat``) with a ``showWelcome``
     # that resets the tab unless the tab already has a task.  A run
     # always opens with the daemon's setTaskText echo, so the hidden

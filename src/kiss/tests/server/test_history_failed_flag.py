@@ -13,53 +13,18 @@ session entry in ``main.js`` ``renderHistory`` and renders a red dot
 
 from __future__ import annotations
 
-import shutil
 import sqlite3
-import tempfile
-import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
-from typing import Any
 
 from kiss.agents.sorcar import persistence as th
-from kiss.server.server import AgentServer
 from kiss.tests.persistence_helpers import close_db
+from kiss.tests.server.test_history_title_full_text import HistoryServerCase
 
 
-class TestHistoryFailedFlag(unittest.TestCase):
+class TestHistoryFailedFlag(HistoryServerCase):
     """``getHistory`` reports per-task failed status for UI marking."""
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.mkdtemp()
-        self._orig_db_path = th._DB_PATH  # type: ignore[attr-defined]
-        close_db()
-        th._DB_PATH = Path(self._tmp) / "history.db"  # type: ignore[attr-defined]
-
-        self.server = AgentServer()
-        self.server.work_dir = self._tmp
-        self.events: list[dict[str, Any]] = []
-        self._lock = threading.Lock()
-        orig = self.server.printer.broadcast
-
-        def capture(e: dict[str, Any]) -> None:
-            with self._lock:
-                self.events.append(dict(e))
-            orig(e)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        close_db()
-        th._DB_PATH = self._orig_db_path  # type: ignore[attr-defined]
-        shutil.rmtree(self._tmp, ignore_errors=True)
-
-    def _sessions(self) -> list[dict[str, Any]]:
-        with self._lock:
-            for e in reversed(self.events):
-                if e["type"] == "history":
-                    return list(e["sessions"])
-        return []
 
     def test_failed_flag_for_each_result_kind(self) -> None:
         ok_id, _ = th._add_task("ok task")
@@ -83,9 +48,7 @@ class TestHistoryFailedFlag(unittest.TestCase):
             task_id=restart_id,
         )
 
-        self.server._handle_command({"type": "getHistory"})
-        sessions = self._sessions()
-        by_task = {s["title"]: s for s in sessions}
+        by_task = {s["title"]: s for s in self._history()}
 
         self.assertFalse(by_task["ok task"]["failed"])
         self.assertTrue(by_task["fail task"]["failed"])
@@ -111,15 +74,22 @@ class TestHistoryFailedFlag(unittest.TestCase):
         )
 
         recovered_id, _ = th._add_task("recovered task")
-        th._recover_orphaned_tasks(set())
+        # Disowned: what a row a dead process left behind looks like (its
+        # owner's liveness marker died with it).  This process's own rows
+        # are live and never swept.
+        th._get_db().execute(
+            "UPDATE task_history SET owner = '' WHERE id = ?", (recovered_id,),
+        )
+        self.assertEqual(th._recover_orphaned_tasks(set()), 1)
+        row = th._get_db().execute(
+            "SELECT result FROM task_history WHERE id = ?", (recovered_id,),
+        ).fetchone()
+        self.assertEqual(row["result"], "Task terminated unexpectedly (process killed)")
 
-        self.server._handle_command({"type": "getHistory"})
-        sessions = self._sessions()
-        by_task = {s["title"]: s for s in sessions}
+        by_task = {s["title"]: s for s in self._history()}
 
         self.assertTrue(by_task["killed task"]["failed"])
         self.assertTrue(by_task["recovered task"]["failed"])
-        del recovered_id
 
     def test_failed_flag_for_agent_verdict(self) -> None:
         """A ``finish(success=False)`` run keeps its HTML summary as the
@@ -141,8 +111,7 @@ class TestHistoryFailedFlag(unittest.TestCase):
         th._save_task_result(result=summary, task_id=no_verdict_id)
         th._save_task_extra({"endTs": 1.0}, task_id=no_verdict_id)
 
-        self.server._handle_command({"type": "getHistory"})
-        by_task = {s["title"]: s for s in self._sessions()}
+        by_task = {s["title"]: s for s in self._history()}
 
         self.assertTrue(by_task["/machine add ksen@host"]["failed"])
         self.assertIn("failed", by_task["/machine add ksen@host"]["tags"])
@@ -185,8 +154,7 @@ class TestHistoryFailedFlag(unittest.TestCase):
         verdict_id, _ = th._add_task("verdict task")
         th._save_task_result(result="<p>no</p>", task_id=verdict_id, success=False)
 
-        self.server._handle_command({"type": "getHistory"})
-        by_task = {s["title"]: s for s in self._sessions()}
+        by_task = {s["title"]: s for s in self._history()}
         self.assertFalse(by_task["legacy task"]["failed"])
         self.assertTrue(by_task["verdict task"]["failed"])
 

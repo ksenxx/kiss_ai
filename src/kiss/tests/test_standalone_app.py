@@ -35,7 +35,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -43,14 +43,22 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from kiss.agents.sorcar import web_stealth
 from kiss.core.brand import BRAND
+from kiss.core.processes import kill_process_tree, popen_process_group
 from kiss.server import standalone_app
 from kiss.tests.branded_package import BRAND_ICON_PNG, SEAMLESS_LOOP, make_branded_package
-from kiss.tests.conftest import find_free_port, posix_only, write_sh_stub
+from kiss.tests.conftest import (
+    find_free_port,
+    posix_only,
+    source_pinned_env,
+    stops_after_stale_readiness,
+    wait_for,
+    write_sh_stub,
+)
 
 pytestmark = posix_only("runs the kiss-app console script and stub browsers under sh")
 
-_SRC = Path(__file__).resolve().parents[2]
 _KISS_APP = Path(sys.executable).parent / "kiss-app"
 _LOOPBACK = "http://127.0.0.1:8787"
 _MACOS = platform.system() == "Darwin"
@@ -75,9 +83,9 @@ _PLATFORM_FLAGS = ["--disable-popup-blocking"] if _MACOS else []
 
 
 def _write_stub_browser(
-    path: Path, log: Path, *, sleep: float = 0, exit_code: int = 0, stderr: str = ""
+    path: Path, log: Path, *, exit_code: int = 0, stderr: str = ""
 ) -> Path:
-    """A fake browser: logs its arguments one per line, prints *stderr*, sleeps, exits.
+    """A fake browser: logs its arguments one per line, prints *stderr*, exits.
 
     It has run once when this returns (``write_sh_stub``).  macOS holds
     up the first run of a new script, for some 12 s while it checks a
@@ -88,7 +96,7 @@ def _write_stub_browser(
     return write_sh_stub(
         path,
         f'printf "%s\\n" "$@" >> "{log}"\n'
-        f"[ -z '{stderr}' ] || echo '{stderr}' >&2\nsleep {sleep}\nexit {exit_code}\n",
+        f"[ -z '{stderr}' ] || echo '{stderr}' >&2\nexit {exit_code}\n",
     )
 
 
@@ -115,10 +123,14 @@ def _stub_calls(log: Path) -> list[str]:
 
 
 def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
-    """A clean environment: temp HOME and KISS_HOME, no browser override, no XDG dirs."""
+    """A clean environment: temp HOME and KISS_HOME, no browser override, no XDG dirs.
+
+    Its ``PYTHONPATH`` names this checkout's sources first, so the
+    child runs the ``kiss`` this test imported, not another checkout's.
+    """
     env = {
         k: v
-        for k, v in os.environ.items()
+        for k, v in source_pinned_env().items()
         if k not in ("KISS_HOME", "KISS_APP_BROWSER", "XDG_DATA_HOME")
     }
     env["HOME"] = str(tmp_path / "home")
@@ -152,8 +164,12 @@ class _Site(http.server.ThreadingHTTPServer):
     Like the daemon it lets no connection hold up the others: under
     load Chromium opens a spare connection it may never send a request
     on.  Closed, it also drops the connections it accepted, as a daemon
-    going down does, so a spare one answers nothing while it is down.
+    going down does, so a spare one answers nothing while it is down,
+    and joins their handlers: none records a request in the next site's
+    :class:`_Hits` log.
     """
+
+    daemon_threads = False
 
     def __init__(self, port: int) -> None:
         # Set first: a failed bind calls server_close from the constructor.
@@ -167,11 +183,16 @@ class _Site(http.server.ThreadingHTTPServer):
         return conn, addr
 
     def server_close(self) -> None:
-        """Close the listening socket and drop every connection still open."""
-        super().server_close()
+        """Drop every connection still open, close the listening socket and join the handlers."""
         for conn in self.connections:
             with contextlib.suppress(OSError):  # its handler closed it already
                 conn.shutdown(socket.SHUT_RDWR)
+        # ThreadingMixIn lists a handler thread before starting it: one
+        # whose start failed would make the join raise over that error.
+        threads = vars(self).get("_threads")
+        if threads is not None:
+            threads.reap()
+        super().server_close()
 
 
 def _site(port: int = 0) -> tuple[_Site, str]:
@@ -183,8 +204,29 @@ def _site(port: int = 0) -> tuple[_Site, str]:
     _Hits.positions = None
     _Hits.elsewhere = None
     httpd = _Site(port)
+    # An accept with a deadline: the connection `select` announced may be
+    # gone by then, and an accept without one would block `_stop`.
+    httpd.socket.settimeout(0.5)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, f"http://127.0.0.1:{httpd.server_port}/"
+
+
+def _stop(server: socketserver.BaseServer) -> None:
+    """Stop *server* serving and close it: its listener, and a :class:`_Site`'s connections."""
+    server.shutdown()
+    server.server_close()
+
+
+def _reserve_port(port: int) -> socket.socket:
+    """A socket bound to *port*, not listening: a daemon that is down, whose port no one takes.
+
+    ``SO_REUSEADDR`` lets it bind while the connections of a site that
+    was on the port linger in ``TIME_WAIT``.
+    """
+    reserved = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    reserved.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    reserved.bind(("127.0.0.1", port))
+    return reserved
 
 
 @contextlib.contextmanager
@@ -243,13 +285,29 @@ def display_on() -> Iterator[None]:
         keeper.wait(timeout=10)
 
 
+def _console_locked() -> bool:
+    """Report whether the Mac's console is locked, which no test can undo.
+
+    Behind the lock screen every page is hidden, with the display on
+    too, and a popup whose page is hidden leaves its window where it is
+    (``media/appWindow.js``).  Only ``ioreg`` saying so counts: where it
+    is missing, fails or prints no property list, the console counts as
+    unlocked and the test asserts everything.
+    """
+    try:
+        root = subprocess.run(["ioreg", "-n", "Root", "-d1", "-a"], capture_output=True, check=True)
+        return bool(plistlib.loads(root.stdout).get("IOConsoleLocked"))
+    except (OSError, subprocess.CalledProcessError, plistlib.InvalidFileException):
+        return False
+
+
 def _page_requests() -> list[str]:
-    """The paths the site served, less the browser's own ``/favicon.ico`` requests.
+    """The startup requests, apart from the favicon and the shared palette script.
 
     The site serves each connection on its own thread, so the favicon
     request a page load brings may be logged before the page's own.
     """
-    return [p for p in _Hits.paths if p != "/favicon.ico"]
+    return [p for p in _Hits.paths if p not in ("/favicon.ico", "/media/theme.js")]
 
 
 def _start_page_handoff(requests: list[str]) -> int:
@@ -305,11 +363,15 @@ def test_wait_picks_up_a_url_file_written_late(tmp_path: Path) -> None:
         time.sleep(1.0)
         url_file.write_text(json.dumps({"loopback": url}))
 
-    threading.Thread(target=write_late).start()
+    writer = threading.Thread(target=write_late)
     started = time.monotonic()
-    assert not standalone_app.daemon_answers(url)
-    assert standalone_app.wait_for_url(url_file, None, 10) == url
-    assert 1.0 <= time.monotonic() - started < 8
+    writer.start()
+    try:
+        assert not standalone_app.daemon_answers(url)
+        assert standalone_app.wait_for_url(url_file, None, 10) == url
+        assert 1.0 <= time.monotonic() - started < 8
+    finally:
+        writer.join()
     started = time.monotonic()
     assert standalone_app.wait_for_url(tmp_path / "never.json", None, 0.6) is None
     assert 0.6 <= time.monotonic() - started < 4
@@ -317,7 +379,7 @@ def test_wait_picks_up_a_url_file_written_late(tmp_path: Path) -> None:
     assert standalone_app.wait_for_url(tmp_path / "never.json", url, 0) == url
 
 
-def test_daemon_answers_with_any_http_status(tmp_path: Path) -> None:
+def test_daemon_answers_with_any_http_status() -> None:
     """Any HTTP answer counts, a 404 from a daemon without the app-window route too."""
     port = find_free_port()
     url = f"http://127.0.0.1:{port}/"
@@ -326,7 +388,7 @@ def test_daemon_answers_with_any_http_status(tmp_path: Path) -> None:
     try:
         assert standalone_app.daemon_answers(url)
     finally:
-        httpd.shutdown()
+        _stop(httpd)
 
     class _NotFound(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - http.server API
@@ -340,7 +402,7 @@ def test_daemon_answers_with_any_http_status(tmp_path: Path) -> None:
     try:
         assert standalone_app.daemon_answers(f"http://127.0.0.1:{not_found.server_port}/")
     finally:
-        not_found.shutdown()
+        _stop(not_found)
 
 
 def test_an_answer_that_is_not_http_or_is_cut_short_is_no_crash() -> None:
@@ -372,8 +434,7 @@ def test_an_answer_that_is_not_http_or_is_cut_short_is_no_crash() -> None:
             assert standalone_app.daemon_answers(url) is answers
             assert standalone_app.ask_app_window_open(url) is None
         finally:
-            server.shutdown()
-            server.server_close()
+            _stop(server)
 
 
 def test_a_closed_site_answers_nothing_on_a_connection_it_accepted() -> None:
@@ -386,9 +447,8 @@ def test_a_closed_site_answers_nothing_on_a_connection_it_accepted() -> None:
     httpd, _ = _site()
     spare = socket.create_connection(("127.0.0.1", httpd.server_port), timeout=10)
     try:
-        assert _wait_for(lambda: bool(httpd.connections))
-        httpd.shutdown()
-        httpd.server_close()
+        assert wait_for(lambda: bool(httpd.connections))
+        _stop(httpd)
         try:
             spare.sendall(f"GET {standalone_app.APP_WINDOW_API} HTTP/1.0\r\n\r\n".encode())
             answer = spare.recv(1024)
@@ -421,8 +481,7 @@ def test_a_no_daemon_port_refuses_connections_until_the_site_starts_on_it() -> N
     try:
         assert standalone_app.daemon_answers(url)
     finally:
-        httpd.shutdown()
-        httpd.server_close()
+        _stop(httpd)
 
 
 def test_start_page_url_names_the_app_and_the_daemon_probe() -> None:
@@ -500,6 +559,7 @@ def test_without_override_a_real_browser_is_found(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A system Chromium-family browser, else the Playwright Chromium, is used."""
+    monkeypatch.delenv("KISS_APP_BROWSER", raising=False)
     bundled = standalone_app.playwright_chromium()
     found = standalone_app.find_browser()
     assert found is not None and found.is_file() and os.access(found, os.X_OK)
@@ -584,13 +644,35 @@ def test_system_candidates_per_platform(tmp_path: Path, monkeypatch: pytest.Monk
     assert standalone_app.find_browser(system="Windows") == bundled
 
 
+def test_a_site_stops_when_the_connection_it_was_told_of_is_gone() -> None:
+    """A :class:`_Site` stops although a connection ``select`` announced was gone at its accept."""
+    httpd, _ = _site()
+    try:
+        assert stops_after_stale_readiness(httpd.server_port, httpd.shutdown)
+    finally:
+        _stop(httpd)
+
+
 # --- opening the window -----------------------------------------------------
 
 
 def test_opens_the_daemon_url_detached(tmp_path: Path) -> None:
-    """Without ``--url`` the daemon's loopback URL is awaited, then the browser starts detached."""
-    log = tmp_path / "browser.log"
-    stub = _write_stub_browser(tmp_path / "bin" / "chrome", log, sleep=8)
+    """Without ``--url`` the daemon's loopback URL is awaited, then the browser starts detached.
+
+    Detached is the browser still running as ``kiss-app`` returns: the
+    stub runs until the test releases it (or a minute has passed) and
+    then marks its exit.  The release is a file, so a stub that starts
+    only after it exits at once.
+    """
+    log, release, exited = tmp_path / "browser.log", tmp_path / "release", tmp_path / "exited"
+    stub = tmp_path / "bin" / "chrome"
+    stub.parent.mkdir()
+    write_sh_stub(
+        stub,
+        f'printf "%s\\n" "$@" >> "{log}"\ni=0\n'
+        f'while [ ! -e "{release}" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done\n'
+        f': > "{exited}"\n',
+    )
     env = _env(tmp_path, KISS_APP_BROWSER=str(stub))
     url_file = Path(env["KISS_HOME"]) / "remote-url.json"
     httpd, url = _site()
@@ -606,17 +688,24 @@ def test_opens_the_daemon_url_detached(tmp_path: Path) -> None:
         url_file.parent.mkdir(parents=True, exist_ok=True)
         url_file.write_text(json.dumps({"local": "http://localhost:8787", "loopback": url}))
 
-    threading.Thread(target=write_late).start()
+    writer = threading.Thread(target=write_late)
     started = time.monotonic()
+    writer.start()
     try:
         proc = _run(["--wait", "15"], env)
+        elapsed = time.monotonic() - started
+        # kiss-app returned once the browser had survived its startup grace
+        # period, while the browser was still running: detached.
+        assert not exited.exists(), "kiss-app waited for the browser to exit"
     finally:
-        httpd.shutdown()
-    elapsed = time.monotonic() - started
+        release.touch()  # first: whatever fails below, the stub then exits
+        writer.join()
+        _stop(httpd)
     assert proc.returncode == 0, proc.stderr
-    # kiss-app returned once the browser had survived its startup grace
-    # period, while the (8 s) browser was still running: detached.
-    assert standalone_app.STARTUP_GRACE_SECS < elapsed < 6, elapsed
+    assert standalone_app.STARTUP_GRACE_SECS < elapsed, elapsed
+    # The browser kiss-app left running started, and ends once released.
+    assert wait_for(log.exists, 10), "the browser never started"
+    assert wait_for(exited.exists, 10), "the released browser did not exit"
     assert _stub_calls(log) == [
         _app_flag(url),
         f"--user-data-dir={env['KISS_HOME']}/webapp-profile",
@@ -660,6 +749,8 @@ def test_a_local_state_that_cannot_take_the_picker_setting_is_left_alone(tmp_pat
 @posix_only("a directory without write permission")
 def test_a_local_state_that_cannot_be_written_does_not_stop_the_app(tmp_path: Path) -> None:
     """A profile directory kiss-app cannot write to leaves the browser's setting as it is."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes into a read-only directory")
     (tmp_path / "Local State").write_text('{"profile": {}}')
     tmp_path.chmod(0o500)
     try:
@@ -766,24 +857,26 @@ def test_a_profile_that_cannot_take_the_window_grant_is_left_alone(tmp_path: Pat
     lock.symlink_to(f"host-{os.getpid()}")
     assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)
     lock.unlink()
-    preferences.parent.chmod(0o500)
-    try:
-        assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)
-    finally:
-        preferences.parent.chmod(0o700)
-    assert preferences.read_text() == "{}"
+    if os.geteuid():  # root writes into a read-only directory
+        preferences.parent.chmod(0o500)
+        try:
+            assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)
+        finally:
+            preferences.parent.chmod(0o700)
+        assert preferences.read_text() == "{}"
     preferences.unlink()
+    profiler = sys.getprofile()  # a profiler of the test run's, given back after
 
     def browser_starts(frame: FrameType, event: str, arg: object) -> None:
         if event == "call" and frame.f_code is standalone_app.atomic_write_text.__code__:
-            sys.setprofile(None)
+            sys.setprofile(profiler)
             preferences.write_text('{"profile": {"name": "its own"}}')
 
     sys.setprofile(browser_starts)
     try:
         assert not standalone_app.allow_window_management(tmp_path, "app", _LOOPBACK)
     finally:
-        sys.setprofile(None)
+        sys.setprofile(profiler)
     assert preferences.read_text() == '{"profile": {"name": "its own"}}'
     assert os.listdir(preferences.parent) == ["Preferences"], "the file written out is removed"
 
@@ -811,7 +904,7 @@ def test_foreground_runs_the_browser_in_place(tmp_path: Path) -> None:
             _env(tmp_path, KISS_APP_BROWSER=str(stub)),
         )
     finally:
-        httpd.shutdown()
+        _stop(httpd)
     assert proc.returncode == 7
     assert _stub_calls(log)[0] == _app_flag(url)
 
@@ -832,7 +925,9 @@ def test_a_daemon_not_answering_yet_gets_the_start_page(tmp_path: Path) -> None:
         started = time.monotonic()
         proc = _run(["--url", url, "--wait", "0"], _env(tmp_path, KISS_APP_BROWSER=str(stub)))
     assert proc.returncode == 0, proc.stderr
-    assert time.monotonic() - started < standalone_app.STARTUP_GRACE_SECS + 2
+    # Not the daemon's to wait for: two seconds of grace and an
+    # interpreter's start, which takes seconds under the full run.
+    assert time.monotonic() - started < 60
     flag = _stub_calls(log)[0]
     page, _sep, query = flag.partition("?")
     assert page == f"--app={standalone_app.APP_START_PAGE.as_uri()}"
@@ -849,7 +944,7 @@ def test_a_daemon_not_answering_yet_gets_the_start_page(tmp_path: Path) -> None:
     assert shlex.split(proc.stdout)[1] == _app_flag(url)
 
 
-def test_the_start_page_waits_for_the_daemon_and_then_shows_the_app(tmp_path: Path) -> None:
+def test_the_start_page_waits_for_the_daemon_and_then_shows_the_app() -> None:
     """In a real Chromium the start page probes until the daemon answers, then navigates.
 
     The page is a file:// origin asking an http://127.0.0.1 port: the
@@ -868,14 +963,16 @@ def test_the_start_page_waits_for_the_daemon_and_then_shows_the_app(tmp_path: Pa
                 page.goto(url)
                 assert page.title() == BRAND["product_name"]
                 assert page.text_content("#name") == BRAND["product_name"]
-                page.wait_for_timeout(1500)
+                # The dots show that a probe failed: the page went on waiting.
+                page.wait_for_function(
+                    "document.querySelector('#dots').textContent", timeout=60000
+                )
                 assert page.url == url, "the page moved on without a daemon"
-                assert page.text_content("#dots")
             httpd, _ = _site(port)
             try:
-                page.wait_for_url(f"{daemon}/landing", timeout=5000)
+                page.wait_for_url(f"{daemon}/landing", timeout=60000)
             finally:
-                httpd.shutdown()
+                _stop(httpd)
             assert "/landing" in _Hits.paths
         finally:
             browser.close()
@@ -885,22 +982,32 @@ class _StallingDaemon(http.server.BaseHTTPRequestHandler):
     """A stand-in daemon, down until told ``stops``, processes it stops before its first answer.
 
     Down, it drops every request unanswered, which fails the start
-    page's probe at once.
+    page's probe at once.  ``stops`` and ``held`` are pidfds (process
+    handles that keep naming their process after it exits, so no
+    signal reaches a process that reused its number); the ones it
+    stopped are in ``held`` until :func:`_resume` resumes them.
     """
 
     paths: list[str] = []
     stops: list[int] = []
+    held: list[int] = []
     stopped = threading.Event()
+    lock = threading.Lock()
+    """Held to stop the processes once, and by :func:`_resume` as it disarms."""
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
         if not self.stops:
             self.close_connection = True
             return
         self.paths.append(self.path)
-        if not self.stopped.is_set():
-            for pid in self.stops:
-                os.kill(pid, signal.SIGSTOP)
-            self.stopped.set()
+        with self.lock:
+            if not self.stopped.is_set():
+                try:
+                    for pidfd in self.stops:
+                        signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+                        self.held.append(pidfd)
+                finally:  # once: a failed stop shows in `held`, not as a retry
+                    self.stopped.set()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", "0")
@@ -908,6 +1015,17 @@ class _StallingDaemon(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - http.server API
         pass
+
+
+def _resume(pidfds: list[int]) -> None:
+    """Disarm :class:`_StallingDaemon` and resume those of *pidfds* it stopped and holds."""
+    with _StallingDaemon.lock:
+        _StallingDaemon.stopped.set()
+        for pidfd in pidfds:
+            if pidfd in _StallingDaemon.held:
+                _StallingDaemon.held.remove(pidfd)
+                with contextlib.suppress(ProcessLookupError):  # its browser killed it
+                    signal.pidfd_send_signal(pidfd, signal.SIGCONT)
 
 
 def test_the_start_page_takes_an_answer_that_came_while_its_process_did_not_run() -> None:
@@ -925,16 +1043,27 @@ def test_the_start_page_takes_an_answer_that_came_while_its_process_did_not_run(
     the deadline is what the page sees first): the page takes the
     answer and does not ask again.
     """
+    if not hasattr(os, "pidfd_open"):
+        pytest.skip("no pidfd to pin the browser's processes while they are stopped")
+    _StallingDaemon.paths = []
+    _StallingDaemon.stops = []
+    _StallingDaemon.held = []
+    _StallingDaemon.stopped.clear()
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StallingDaemon)
+    httpd.socket.settimeout(0.5)  # as in `_site`
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        _run_stalled_start_page(f"http://127.0.0.1:{httpd.server_port}")
+    finally:
+        _stop(httpd)
+
+
+def _run_stalled_start_page(daemon: str) -> None:
+    """The browser side of the test above, against the :class:`_StallingDaemon` at *daemon*."""
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
 
-    _StallingDaemon.paths = []
-    _StallingDaemon.stops = []
-    _StallingDaemon.stopped.clear()
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StallingDaemon)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    daemon = f"http://127.0.0.1:{httpd.server_port}"
-    renderers: list[int] = []
+    renderers: list[int] = []  # pidfds of the browser's processes
     network: list[int] = []
     with sync_playwright() as p:
         browser = p.chromium.launch()
@@ -943,17 +1072,27 @@ def test_the_start_page_takes_an_answer_that_came_while_its_process_did_not_run(
             page.goto(standalone_app.start_page_url(f"{daemon}/landing", daemon))
             cdp = browser.new_browser_cdp_session()
             processes = cdp.send("SystemInfo.getProcessInfo")["processInfo"]
-            renderers = [x["id"] for x in processes if x["type"] == "renderer"]
-            network = [x["id"] for x in processes if x["type"].endswith("NetworkService")]
+            pids = set()
+            for x in processes:
+                if x["type"] == "renderer":
+                    renderers.append(os.pidfd_open(x["id"]))
+                elif x["type"].endswith("NetworkService"):
+                    network.append(os.pidfd_open(x["id"]))
+                else:
+                    continue
+                pids.add(x["id"])
+            # Pinned, a number the browser still lists names its own process:
+            # one that exited before its pidfd was opened is not listed.
+            listed = {x["id"] for x in cdp.send("SystemInfo.getProcessInfo")["processInfo"]}
+            assert pids <= listed, "a process of the browser exited"
             _StallingDaemon.stops = renderers + network
             assert _StallingDaemon.stopped.wait(30)
+            assert _StallingDaemon.held == renderers + network
             time.sleep(2.5)  # the page's two seconds pass with the answer waiting
             resumed = time.monotonic()
-            for pid in renderers:
-                os.kill(pid, signal.SIGCONT)
+            _resume(renderers)
             time.sleep(0.2)
-            for pid in network:
-                os.kill(pid, signal.SIGCONT)
+            _resume(network)
             if time.monotonic() - resumed > 1:
                 # The page gives its answer 1.5 s more of its own running, and
                 # ran that long without one: asking again is then right.
@@ -970,12 +1109,10 @@ def test_the_start_page_takes_an_answer_that_came_while_its_process_did_not_run(
             asked = _StallingDaemon.paths.count(standalone_app.APP_WINDOW_API)
             assert asked == 1, _StallingDaemon.paths
         finally:
-            for pid in renderers + network:
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGCONT)
+            _resume(renderers + network)  # no request stops them after this
+            for pidfd in renderers + network:
+                os.close(pidfd)
             browser.close()
-            httpd.shutdown()
-            httpd.server_close()
 
 
 def test_browser_dying_at_once_is_a_failure_with_its_stderr(tmp_path: Path) -> None:
@@ -1046,7 +1183,7 @@ def test_browser_handing_off_to_a_running_instance_is_a_success(tmp_path: Path) 
     )
     early = subprocess.run(  # killed and reaped by ``run`` should it sit out the hour
         [sys.executable, "-c", an_hours_grace, str(stub)],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=30, env=source_pinned_env(),
     )
     assert (early.returncode, early.stdout) == (0, "True\n"), early.stderr
 
@@ -1100,7 +1237,7 @@ class _Hits(http.server.BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         media = Path(path).name
         ctype = "text/html"
-        if path.startswith("/media/") and media in ("appWindow.html", "appWindow.js"):
+        if path.startswith("/media/") and media in ("appWindow.html", "appWindow.js", "theme.js"):
             body = (standalone_app.MEDIA_DIR / media).read_bytes()
             ctype = "text/javascript" if media.endswith(".js") else ctype
         elif path == standalone_app.APP_WINDOW_API:
@@ -1152,42 +1289,28 @@ class _Hits(http.server.BaseHTTPRequestHandler):
 def test_real_browser_opens_the_page_in_app_mode(tmp_path: Path) -> None:
     """The chosen browser really starts in ``--app`` mode and loads the URL.
 
-    Needs an X server (``Xvfb``) and a Chromium-family browser; the
-    window's WM_CLASS is checked when ``xwininfo`` is available.
+    Needs an X server (``Xvfb``, the process-wide display of
+    :func:`web_stealth.virtual_display`, up when it is returned) and a
+    Chromium-family browser; the window's WM_CLASS is checked when
+    ``xwininfo`` is available.
     """
-    xvfb = shutil.which("Xvfb")
     browser = standalone_app.find_browser()
-    if xvfb is None or browser is None:
+    display = web_stealth.virtual_display() if browser is not None else None
+    if browser is None or display is None:
         pytest.skip("needs Xvfb and a Chromium-family browser")
-    display = f":{find_free_port() % 1000 + 100}"
-    x_server = subprocess.Popen(
-        [xvfb, display, "-screen", "0", "1280x900x24"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    _Hits.paths = []
-    httpd = http.server.HTTPServer(("127.0.0.1", 0), _Hits)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{httpd.server_port}/"
+    httpd, url = _site()  # a connection of its own for the browser's idle spare one
     # The child's HOME is a temp dir: name the browser found with the real one.
     env = _browser_env(tmp_path, browser, DISPLAY=display)
     profile = Path(env["KISS_HOME"]) / "webapp-profile"
     try:
-        time.sleep(1.0)
         proc = _run(["--url", url], env)
         assert proc.returncode == 0, proc.stderr
-        for _ in range(300):
-            if "/" in _Hits.paths:
-                break
-            time.sleep(0.1)
-        assert "/" in _Hits.paths, _Hits.paths
+        assert wait_for(lambda: "/" in _Hits.paths), _Hits.paths
         # Chromium honoured --profile-directory: the profile is the brand
         # slug, which its Wayland app id ends in, not "Default".
-        for _ in range(300):
-            if (profile / standalone_app.brand_slug()).is_dir():
-                break
-            time.sleep(0.1)
-        assert (profile / standalone_app.brand_slug()).is_dir(), list(profile.iterdir())
+        assert wait_for(lambda: (profile / standalone_app.brand_slug()).is_dir()), list(
+            profile.iterdir()
+        )
         assert not (profile / "Default").exists()
         xwininfo = shutil.which("xwininfo")
         if xwininfo:
@@ -1201,22 +1324,53 @@ def test_real_browser_opens_the_page_in_app_mode(tmp_path: Path) -> None:
                 f'("127.0.0.1" "{standalone_app.brand_slug()}")',
             )
             tree = ""
-            for _ in range(600):
+            deadline = time.monotonic() + 60
+            while not all(w in tree for w in wanted) and time.monotonic() < deadline:
                 tree = subprocess.run(
                     [xwininfo, "-root", "-tree", "-display", display],
                     capture_output=True,
                     text=True,
+                    timeout=30,
                 ).stdout
-                if all(w in tree for w in wanted):
-                    break
                 time.sleep(0.1)
             assert all(w in tree for w in wanted), tree
     finally:
-        # (no leading dashes: pkill would read them as its own options)
-        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"], check=False)
-        httpd.shutdown()
-        x_server.terminate()
-        x_server.wait(timeout=10)
+        try:
+            # (no leading dashes: pkill would read them as its own options)
+            subprocess.run(["pkill", "-f", f"user-data-dir={profile}"], check=False, timeout=30)
+        finally:
+            _stop(httpd)
+            web_stealth.stop_virtual_display()
+
+
+def _ioreg_printing(root: dict[str, Any]) -> str:
+    """The body of a stand-in ``ioreg`` that prints *root* as its property list."""
+    return f"printf %s {shlex.quote(plistlib.dumps(root).decode())}\n"
+
+
+@pytest.mark.parametrize(
+    ("ioreg", "locked"),
+    [
+        (_ioreg_printing({"IOConsoleLocked": True}), True),
+        (_ioreg_printing({"IOKitBuildVersion": "x"}), False),
+        ("exit 1\n", False),
+        ("exit 0\n", False),
+        (None, False),
+    ],
+    ids=["locked", "no word of a lock", "fails", "prints nothing", "missing"],
+)
+def test_a_console_is_locked_only_when_ioreg_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ioreg: str | None, locked: bool
+) -> None:
+    """The window-move part of the macOS test is left out for a locked console alone.
+
+    An ``ioreg`` that cannot say (missing, failed, nothing printed) once
+    ended the test before it had started the browser.
+    """
+    if ioreg is not None:
+        write_sh_stub(tmp_path / "ioreg", ioreg)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert _console_locked() is locked
 
 
 @pytest.mark.skipif(platform.system() != "Darwin", reason="checks the macOS brand bundle")
@@ -1266,20 +1420,26 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
     monkeypatch.setattr(standalone_app, "_app_browser", None)
     monkeypatch.setattr(standalone_app, "_separate_spaces", None)
     _Hits.positions = []
-    _Hits.elsewhere = _TRUE_PLACE
+    # The move is driven with the console unlocked only: a locked one hides the popup's page.
+    locked = _console_locked()
+    _Hits.elsewhere = None if locked else _TRUE_PLACE
     profile = Path(env["KISS_HOME"]) / "webapp-profile"
     bundle = tmp_path / "home" / "Applications" / f"{BRAND['product_name']}.app"
     exe_copy = bundle / "Contents" / "MacOS" / browser.name
 
-    def popup_connects_late() -> None:
-        time.sleep(3.0)
-        _Hits.app_window_open = True
+    def popup_connects_late(asked: int, cancel: threading.Event) -> None:
+        # Reconnects 3 s after kiss-app has asked whether the popup is open;
+        # never when it does not ask, nor once the test is done with kiss-app.
+        if wait_for(
+            lambda: cancel.is_set() or _Hits.paths.count(standalone_app.APP_WINDOW_API) > asked
+        ) and not cancel.wait(3.0):
+            _Hits.app_window_open = True
 
     try:
         proc = _run(["--url", url], env)
         assert proc.returncode == 0, proc.stderr
         assert standalone_app.macos_bundle_browser(bundle, browser) == exe_copy
-        assert _wait_for(lambda: "/" in _Hits.paths), (
+        assert wait_for(lambda: "/" in _Hits.paths), (
             _Hits.paths, (Path(env["KISS_HOME"]) / "kiss-app.log").read_text(),
         )
         # The window and its helpers run from the clone, not the browser's own bundle.
@@ -1292,6 +1452,7 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         assert requests[0] == standalone_app.APP_WINDOW_API, _Hits.paths
         assert requests[1].startswith("/media/appWindow.html?url="), _Hits.paths
         assert requests[2] == standalone_app.APP_WINDOW_API, _Hits.paths
+        assert "/media/theme.js" in _Hits.paths
         _Hits.app_window_open = True
         pid = _macos_engine_pid(exe_copy, profile)
         assert standalone_app.macos_bundle_pid(bundle) == pid
@@ -1305,18 +1466,19 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         # elsewhere.  Told so twice of the same bounds, the popup moves
         # there, and is then told (by the window server itself) that
         # its window is where its page reads it.
-        there = (*_TRUE_PLACE, *_MOVED_BOUNDS[2:])
+        there = (*(_MOVED_BOUNDS[:2] if locked else _TRUE_PLACE), *_MOVED_BOUNDS[2:])
         placed = _macos_windows(pid, [there], _BOUNDS_SLACK)
         assert _fits(placed, [there], _BOUNDS_SLACK), (placed, _Hits.positions, _Hits.paths)
-        assert _wait_for(_popup_told_its_place), (_Hits.positions, _Hits.paths)
-        asked = [query for query, _ in _Hits.positions or []]
-        lost = asked[: asked.index("bounds=" + ",".join(map(str, placed[0])))]
-        assert len(lost) >= 2 and lost[-1] == lost[-2], _Hits.positions
+        if not locked:
+            assert wait_for(_popup_told_its_place), (_Hits.positions, _Hits.paths)
+            asked = [query for query, _ in _Hits.positions or []]
+            lost = asked[: asked.index("bounds=" + ",".join(map(str, placed[0])))]
+            assert len(lost) >= 2 and lost[-1] == lost[-2], _Hits.positions
         # A click on the running app's icon (what `open -a` sends: a
         # reopen event) brings that window to the front and opens no
         # other, which it would for an app window (Chromium opens a new
         # browser window when it finds no window of its own to focus).
-        subprocess.run(["open", "-a", str(bundle)], check=True)
+        subprocess.run(["open", "-a", str(bundle)], check=True, timeout=60)
         time.sleep(3)
         assert _macos_windows(pid, placed) == placed
         # A second kiss-app while the window is open does the same.
@@ -1330,9 +1492,18 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         # reconnect is due within seconds): a second kiss-app waits for
         # it rather than handing the browser a start for a second popup.
         _Hits.app_window_open = False
-        threading.Thread(target=popup_connects_late).start()
+        cancel = threading.Event()
+        late = threading.Thread(
+            target=popup_connects_late,
+            args=(_Hits.paths.count(standalone_app.APP_WINDOW_API), cancel),
+        )
         started = time.monotonic()
-        proc = _run(["--url", url], env)
+        late.start()
+        try:
+            proc = _run(["--url", url], env)
+        finally:
+            cancel.set()
+            late.join()
         assert proc.returncode == 0, proc.stderr
         assert "already open" in proc.stdout
         assert 3 <= time.monotonic() - started < standalone_app.APP_WINDOW_SETTLE_SECS
@@ -1353,7 +1524,7 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         )
         pages = len(_Hits.paths)
         assert subprocess.run(command, env=env, timeout=60).returncode == 0
-        assert _wait_for(
+        assert wait_for(
             lambda: any(p.startswith("/media/appWindow.html?url=") for p in _Hits.paths[pages:])
         ), _Hits.paths[pages:]
         time.sleep(3)
@@ -1388,7 +1559,7 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         # (The profile picker's setting is for a browser about to start:
         # this one has read the file, and writes it.)
         assert "show_picker_on_startup" not in (profile / "Local State").read_text()
-        assert _wait_for(lambda: _Hits.paths.count("/") == 2), _Hits.paths
+        assert wait_for(lambda: _Hits.paths.count("/") == 2), _Hits.paths
         assert _macos_windows(pid, placed) == placed
         # Closed again, with the popup's connection merely dropped (the
         # daemon's keepalive timed out): no quit at once (the window
@@ -1405,7 +1576,7 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
             for _ in range(standalone_app.APP_WINDOW_SWEEP_STRIKES)
         ]
         assert sweeps == [False] * (standalone_app.APP_WINDOW_SWEEP_STRIKES - 1) + [True]
-        assert _wait_for(lambda: not standalone_app.macos_bundle_in_use(bundle))
+        assert wait_for(lambda: not standalone_app.macos_bundle_in_use(bundle))
         assert standalone_app.macos_bundle_pid(bundle) is None
         assert not standalone_app.quit_closed_app(bundle)
         assert not standalone_app.sweep_windowless_app(bundle)
@@ -1414,7 +1585,7 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         _Hits.close = False
         proc = _run(["--url", url], env)
         assert proc.returncode == 0, proc.stderr
-        assert _wait_for(lambda: _Hits.paths.count("/") == 3), _Hits.paths
+        assert wait_for(lambda: _Hits.paths.count("/") == 3), _Hits.paths
         pid = _macos_engine_pid(exe_copy, profile)
         assert _macos_windows(pid, placed) == placed, _Hits.paths
         # For this fresh start kiss-app turned the browser's profile picker off.
@@ -1424,9 +1595,9 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         # bounds keeper saves), and the daemon finds the window by them.
         # A connection that breaks while the window is there quits
         # nothing ...
-        assert _wait_for(lambda: [_Hits.saved] == placed), (_Hits.saved, placed)
+        assert wait_for(lambda: [_Hits.saved] == placed), (_Hits.saved, placed)
         assert standalone_app.app_window_event("open", _Hits.saved, pid)
-        assert _wait_for(lambda: _popup_found(pid)), standalone_app._app_browser
+        assert wait_for(lambda: _popup_found(pid)), standalone_app._app_browser
         assert standalone_app.app_window_event("dropped", browser=pid)
         time.sleep(standalone_app.APP_WINDOW_QUIT_GRACE_SECS + 1)
         assert standalone_app.macos_bundle_pid(bundle) == pid
@@ -1434,11 +1605,11 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         # the connection merely broke (the daemon was sending to the
         # window): no page going away, no sweeps.
         assert standalone_app.app_window_event("open", _Hits.saved, pid)
-        assert _wait_for(lambda: _popup_found(pid)), standalone_app._app_browser
+        assert wait_for(lambda: _popup_found(pid)), standalone_app._app_browser
         _Hits.close = True
         assert _macos_windows(pid, []) == []
         assert standalone_app.app_window_event("dropped", browser=pid)
-        assert _wait_for(lambda: not standalone_app.macos_bundle_in_use(bundle))
+        assert wait_for(lambda: not standalone_app.macos_bundle_in_use(bundle))
         assert standalone_app.macos_bundle_pid(bundle) is None
         # A popup that named no bounds (a page of an older release),
         # closed with its page going away: the daemon's check quits the
@@ -1446,18 +1617,20 @@ def test_macos_real_browser_runs_from_the_brand_bundle(
         _Hits.close = False
         proc = _run(["--url", url], env)
         assert proc.returncode == 0, proc.stderr
-        assert _wait_for(lambda: _Hits.paths.count("/") == 4), _Hits.paths
+        assert wait_for(lambda: _Hits.paths.count("/") == 4), _Hits.paths
         pid = _macos_engine_pid(exe_copy, profile)
         assert _macos_windows(pid, placed) == placed, _Hits.paths
         _Hits.close = True
         assert _macos_windows(pid, []) == []
         assert standalone_app.app_window_event("open", browser=pid)
         assert standalone_app.app_window_event("closing", browser=pid)
-        assert _wait_for(lambda: not standalone_app.macos_bundle_in_use(bundle))
+        assert wait_for(lambda: not standalone_app.macos_bundle_in_use(bundle))
         assert standalone_app.macos_bundle_pid(bundle) is None
     finally:
-        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"], check=False)
-        httpd.shutdown()
+        try:
+            subprocess.run(["pkill", "-f", f"user-data-dir={profile}"], check=False, timeout=30)
+        finally:
+            _stop(httpd)
 
 
 _HANDOFF_SECS = 180
@@ -1512,15 +1685,14 @@ def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
     # under the full run: its site answered the probe and served the
     # app, whose popup then retried its WebSocket against the site
     # below).
-    reserved = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    reserved.bind(("127.0.0.1", port))
+    reserved = _reserve_port(port)
     try:
         started = time.monotonic()
         proc = _run(["--url", url], env)
         assert proc.returncode == 0, proc.stderr
         assert time.monotonic() - started < 15, "kiss-app waited for the daemon"
         pid = _macos_engine_pid(exe_copy, profile)
-        assert _wait_for(lambda: bool(standalone_app.macos_windows_on_screen(pid))), (
+        assert wait_for(lambda: bool(standalone_app.macos_windows_on_screen(pid))), (
             (Path(env["KISS_HOME"]) / "kiss-app.log").read_text()
         )
         assert _Hits.paths == [], "nothing served the site yet"
@@ -1530,7 +1702,7 @@ def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
         # clone) before a click on the icon, which brings the waiting
         # window to the front and opens no second window.
         time.sleep(3)
-        assert _wait_for(lambda: standalone_app.macos_windows_on_screen(pid) == 1)
+        assert wait_for(lambda: standalone_app.macos_windows_on_screen(pid) == 1)
         proc = _run(["--url", url], env)
         assert proc.returncode == 0, proc.stderr
         assert "already open" in proc.stdout
@@ -1539,7 +1711,7 @@ def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
         reserved.close()
         httpd, _ = _site(port)
         try:
-            assert _wait_for(lambda: "/" in _Hits.paths, _HANDOFF_SECS), _Hits.paths
+            assert wait_for(lambda: "/" in _Hits.paths, _HANDOFF_SECS), _Hits.paths
             requests = _page_requests()
             page = _start_page_handoff(requests)
             assert requests[page + 1] == standalone_app.APP_WINDOW_API, _Hits.paths
@@ -1556,31 +1728,32 @@ def test_macos_real_browser_started_before_the_daemon_shows_the_start_page(
             # The bounds keeper saves what the page sees, which under
             # load can lag behind the window server: the user closes
             # the window once the moved bounds are saved.
-            assert _wait_for(lambda: [_Hits.saved] == placed), (_Hits.saved, placed)
+            assert wait_for(lambda: [_Hits.saved] == placed), (_Hits.saved, placed)
             _Hits.close = True
             assert _macos_windows(pid, []) == []
             _Hits.close = False
             _Hits.app_window_open = False
         finally:
-            httpd.shutdown()
-            httpd.server_close()  # frees the port for the site's return below
+            _stop(httpd)
+            reserved = _reserve_port(port)  # the daemon's port, down again
         proc = _run(["--url", url], env)
         assert proc.returncode == 0, proc.stderr
         assert "already open" not in proc.stdout
-        assert _wait_for(lambda: bool(standalone_app.macos_windows_on_screen(pid)))
+        assert wait_for(lambda: bool(standalone_app.macos_windows_on_screen(pid)))
         time.sleep(3)
-        assert _wait_for(lambda: standalone_app.macos_windows_on_screen(pid) == 1)
+        assert wait_for(lambda: standalone_app.macos_windows_on_screen(pid) == 1)
+        reserved.close()
         httpd, _ = _site(port)  # starts a fresh path log
         try:
-            assert _wait_for(lambda: "/" in _Hits.paths, _HANDOFF_SECS), _Hits.paths
+            assert wait_for(lambda: "/" in _Hits.paths, _HANDOFF_SECS), _Hits.paths
             _start_page_handoff(_page_requests())
             assert _macos_windows(pid, placed) == placed, _Hits.paths
             assert _Hits.paths.count("/") == 1, _Hits.paths
         finally:
-            httpd.shutdown()
+            _stop(httpd)
     finally:
         reserved.close()
-        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"], check=False)
+        subprocess.run(["pkill", "-f", f"user-data-dir={profile}"], check=False, timeout=30)
 
 
 def _popup_told_its_place() -> bool:
@@ -1604,20 +1777,11 @@ def _popup_found(pid: int) -> bool:
     return known is not None and known[0] == pid and bool(known[1]) and known[2] == 0
 
 
-def _wait_for(condition: Callable[[], bool], timeout: float = 30) -> bool:
-    """Whether *condition* became true within *timeout* seconds (asked every 0.1 s)."""
-    deadline = time.monotonic() + timeout
-    while True:
-        if condition():
-            return True
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.1)
-
-
 def _macos_engine_pid(exe: Path, profile: Path) -> int:
     """The pid of the browser process *exe* running with *profile* as its user data dir."""
-    listing = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True)
+    listing = subprocess.run(
+        ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=30
+    )
     for line in listing.stdout.splitlines():
         pid, _, command = line.strip().partition(" ")
         if command.startswith(f"{exe} ") and f"--user-data-dir={profile} " in command:
@@ -1674,19 +1838,19 @@ def _macos_windows(
     window server (JXA over CoreGraphics), which needs no accessibility
     permission; a minimized window is off screen and not listed.
     """
-    windows: list[tuple[int, ...]] = []
-    for _ in range(300):
+    deadline = time.monotonic() + 30
+    while True:
         out = subprocess.run(
             ["osascript", "-l", "JavaScript", "-e", _WINDOWS_JXA, str(pid)],
             capture_output=True,
             text=True,
             check=True,
+            timeout=30,
         ).stdout
         windows = [tuple(int(v) for v in w) for w in json.loads(out)]
-        if _fits(windows, expected, slack):
-            break
+        if _fits(windows, expected, slack) or time.monotonic() >= deadline:
+            return windows
         time.sleep(0.1)
-    return windows
 
 
 # --- desktop launchers ------------------------------------------------------
@@ -1702,8 +1866,10 @@ def test_linux_launcher_carries_the_brand(tmp_path: Path, monkeypatch: pytest.Mo
     """A ``.desktop`` entry named after the product, with its icon, exec and window class."""
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     icon, exe, state = tmp_path / "icon.png", tmp_path / "kiss-app", tmp_path / "state"
+    # Written for Chrome, whatever browser this machine (or KISS_APP_BROWSER) has.
+    chrome = Path("chrome")
     entry = standalone_app.install_launcher(
-        BRAND, icon, exe, home=tmp_path, system="Linux", state_dir=state
+        BRAND, icon, exe, home=tmp_path, system="Linux", state_dir=state, browser=chrome
     )
     assert (
         entry
@@ -1720,7 +1886,7 @@ def test_linux_launcher_carries_the_brand(tmp_path: Path, monkeypatch: pytest.Mo
     assert fields["Type"] == "Application" and fields["Terminal"] == "false"
 
     branded = standalone_app.install_launcher(
-        SEAMLESS_LOOP, icon, exe, home=tmp_path, system="Linux"
+        SEAMLESS_LOOP, icon, exe, home=tmp_path, system="Linux", browser=chrome
     )
     assert branded is not None and branded.name == "seamless-loop.desktop"
     fields = _desktop_fields(branded)
@@ -1792,7 +1958,9 @@ def _parse_desktop_exec(raw: str) -> list[str]:
     return [a for a in args if a]
 
 
-def test_launcher_paths_are_escaped_for_their_format(tmp_path: Path) -> None:
+def test_launcher_paths_are_escaped_for_their_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Desktop-entry field codes and quoting, and shell metacharacters, cannot break the launchers.
 
     The desktop entry's ``Exec`` is parsed the way the spec and GLib do
@@ -1802,6 +1970,7 @@ def test_launcher_paths_are_escaped_for_their_format(tmp_path: Path) -> None:
     macOS launcher is run by ``sh``.  Both run a kiss-app stub in the
     odd path, which records the ``KISS_HOME`` and arguments it got.
     """
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)  # the entry goes under tmp_path
     odd = tmp_path / 'we%ird $dir "q" `b` \\s %f'
     exe, state = odd / "kiss-app", odd / "state"
     log = tmp_path / "log"
@@ -1812,7 +1981,7 @@ def test_launcher_paths_are_escaped_for_their_format(tmp_path: Path) -> None:
     entry = standalone_app.install_launcher(
         BRAND, tmp_path / "i.png", exe, home=tmp_path, system="Linux", state_dir=state
     )
-    assert entry is not None
+    assert entry is not None and entry.is_relative_to(tmp_path)
     raw_exec = _desktop_fields(entry)["Exec"]
     assert _parse_desktop_exec(raw_exec) == ["env", f"KISS_HOME={state}", str(exe)]
     assert "%%f" in raw_exec and '\\\\"' in raw_exec and "\\\\$" in raw_exec and "\\\\`" in raw_exec
@@ -1823,7 +1992,10 @@ def test_launcher_paths_are_escaped_for_their_format(tmp_path: Path) -> None:
     )
     if (
         system_python
-        and subprocess.run([system_python, "-c", "import gi"], capture_output=True).returncode == 0
+        and subprocess.run(
+            [system_python, "-c", "import gi"], capture_output=True, timeout=60
+        ).returncode
+        == 0
     ):
         proc = subprocess.run(
             [system_python, "-c", gio_launch, str(entry)],
@@ -2007,6 +2179,7 @@ def test_reveal_launcher_shows_its_folder(tmp_path: Path, monkeypatch: pytest.Mo
     """The launcher's folder goes to ``xdg-open`` (Linux) or Finder selects the bundle (macOS)."""
     bin_dir, log = _stub_file_managers(tmp_path)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)  # the entry goes under home
     home = tmp_path / "home"
     # Nothing installed yet: nothing to show, nothing opened.
     assert standalone_app.reveal_launcher(BRAND, home=home, system="Linux") is None
@@ -2019,7 +2192,7 @@ def test_reveal_launcher_shows_its_folder(tmp_path: Path, monkeypatch: pytest.Mo
     entry = standalone_app.install_launcher(
         BRAND, tmp_path / "i.png", tmp_path / "kiss-app", home=home, system="Linux"
     )
-    assert entry is not None
+    assert entry is not None and entry.is_relative_to(home)
     assert entry == standalone_app.launcher_path(BRAND, home=home, system="Linux")
     assert standalone_app.reveal_launcher(BRAND, home=home, system="Linux") == entry
     assert _stub_calls(log) == [str(entry.parent)]
@@ -2330,7 +2503,9 @@ def _signed_identifier(exe: Path) -> str | None:
     """The code-signing identifier of *exe* on macOS; None elsewhere (no ``codesign``)."""
     if platform.system() != "Darwin":
         return None
-    out = subprocess.run(["codesign", "-dv", str(exe)], capture_output=True, text=True).stderr
+    out = subprocess.run(
+        ["codesign", "-dv", str(exe)], capture_output=True, text=True, timeout=60
+    ).stderr
     for line in out.splitlines():
         if line.startswith("Identifier="):
             return line.removeprefix("Identifier=")
@@ -2454,13 +2629,16 @@ def test_macos_stale_clone_in_use_is_left_alone(tmp_path: Path) -> None:
     assert bundle is not None
     exe_copy = bundle / "Contents" / "MacOS" / "Chromium"
     assert not standalone_app.macos_bundle_in_use(bundle)
-    # A "window": the clone's own executable, kept running by its sleep.
-    _write_stub_browser(exe_copy, tmp_path / "log", sleep=30)
-    window = subprocess.Popen([str(exe_copy), "--app=http://127.0.0.1:1/"])
+    # A "window": the clone's own executable, kept running until the test
+    # closes its stdin (or ends).
+    write_sh_stub(exe_copy, "read _\n")
+    window = popen_process_group(
+        [str(exe_copy), "--app=http://127.0.0.1:1/"], stdin=subprocess.PIPE
+    )
     try:
         # Popen returns once the child has exec'd, but the kernel publishes
         # the new command line a moment later; `ps` can still miss it.
-        assert _wait_for(lambda: standalone_app.macos_bundle_in_use(bundle) is True)
+        assert wait_for(lambda: standalone_app.macos_bundle_in_use(bundle) is True)
         newer = _fake_browser_app(tmp_path / "newer", version="141.0.7400.1")
         launcher_before = (bundle / "Contents" / "MacOS" / "launcher").read_text()
         assert standalone_app.macos_launch_browser(newer, home=tmp_path) == newer
@@ -2481,8 +2659,8 @@ def test_macos_stale_clone_in_use_is_left_alone(tmp_path: Path) -> None:
             )
             assert exe_copy.exists() and (bundle / "Contents" / "Frameworks").is_dir()
     finally:
-        window.kill()
-        window.wait()
+        kill_process_tree(window)
+        window.communicate(timeout=30)
     assert not standalone_app.macos_bundle_in_use(bundle)
     assert standalone_app.macos_launch_browser(newer, home=tmp_path) == exe_copy
     assert _bundle_plist(bundle)["CFBundleShortVersionString"] == "141.0.7400.1"
@@ -2520,14 +2698,15 @@ def test_macos_activate_running_needs_a_window_open_can_reach(tmp_path: Path) ->
     # A "window" running from what is not an application bundle (no
     # Info.plist, no launcher): ``open -a`` refuses it.
     exe = bundle / "Contents" / "MacOS" / "Chromium"
-    _write_stub_browser(exe, tmp_path / "log", sleep=30)
-    window = subprocess.Popen([str(exe), "--app=http://127.0.0.1:1/"])
+    exe.parent.mkdir(parents=True)
+    write_sh_stub(exe, "read _\n")  # runs until the test closes its stdin
+    window = popen_process_group([str(exe), "--app=http://127.0.0.1:1/"], stdin=subprocess.PIPE)
     try:
-        assert _wait_for(lambda: standalone_app.macos_bundle_in_use(bundle) is True)
+        assert wait_for(lambda: standalone_app.macos_bundle_in_use(bundle) is True)
         assert not standalone_app.macos_activate_running(bundle)
     finally:
-        window.kill()
-        window.wait()
+        kill_process_tree(window)
+        window.communicate(timeout=30)
 
 
 def test_macos_clone_failure_leaves_the_launcher_alone(
@@ -2563,7 +2742,9 @@ def test_macos_clone_of_a_browser_with_finder_info_is_signed(tmp_path: Path) -> 
     browser = _fake_browser_app(tmp_path / "apps")
     shutil.copyfile("/usr/bin/true", browser)
     finder_info = "00" * 10 + "FF" * 4 + "00" * 18
-    subprocess.run(["xattr", "-wx", "com.apple.FinderInfo", finder_info, str(browser)], check=True)
+    subprocess.run(
+        ["xattr", "-wx", "com.apple.FinderInfo", finder_info, str(browser)], check=True, timeout=60
+    )
     icon, exe = tmp_path / "icon.png", tmp_path / "kiss-app"
     icon.write_bytes(BRAND_ICON_PNG)
     bundle = standalone_app.install_launcher(

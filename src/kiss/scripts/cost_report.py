@@ -28,14 +28,20 @@ before and after a change can be compared.  Count KPIs are also reported
 per 1,000 model calls (``*_per_1k_calls``) because two windows never
 hold the same amount of work.
 
-Only the ``task_history`` and ``events`` tables are read; nothing is
-written.  A missing or foreign event field contributes nothing to the
-figure it belongs to.
+Only the ``task_history`` and ``events`` tables are read: the tasks in
+``history.db`` and their events in the ``events.db`` beside it.  A
+window that reaches chats nobody used for 30 days finds them in the
+archive beside the two (``history.old.db`` with ``events.old.db``),
+which is read as well when it exists (a history that stays one file
+has none).  Nothing is written and nothing is moved between them.  A
+missing or foreign event field contributes nothing to the figure it
+belongs to.
 """
 
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import math
 import os
@@ -44,12 +50,15 @@ import sqlite3
 import time
 from collections import defaultdict
 from collections.abc import Iterator
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import batched
+from operator import itemgetter
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeGuard
 
+from kiss.agents.sorcar.db_files import archive_db_path, connect, stays_single_file
 from kiss.agents.sorcar.fanout_guard import is_review_task
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import DEFAULT_CONFIG, kiss_home, machine_home
@@ -115,7 +124,6 @@ class TaskRow:
     id: str
     parent_id: str
     task: str
-    model: str
     cost: float
     tokens: int
     steps: int
@@ -150,7 +158,9 @@ class TaskRow:
     unchanged Read)."""
     routine_output_tokens: int = 0
     routine_lowered: int = 0
-    """Routine calls that ran at the lowered ``routine_turn_effort``."""
+    """Routine calls that ran at the lowered ``routine_turn_effort``: marked ``lowered``,
+    since an event's ``effort`` is the one the call ran at (a ``run_effort`` or a cap retry
+    sets it too).  Events from before the mark count none."""
 
 
 def _count(value: Any) -> int:
@@ -200,18 +210,35 @@ def _marks(batch: tuple[str, ...]) -> str:
     return ",".join("?" * len(batch))
 
 
-def _events_of(conn: sqlite3.Connection, task_ids: list[str]) -> Iterator[tuple[str, str]]:
-    """Yield ``(task_id, event_json)`` for every event of *task_ids*, each task's in order."""
+def _events_of(
+    conns: list[sqlite3.Connection], task_ids: list[str],
+) -> Iterator[tuple[str, str]]:
+    """Yield ``(task_id, event_json)`` for every event of *task_ids*, each task's in order.
+
+    *conns* are the live pair, then the archive pair where there is one.  A task's events
+    can lie in both (a sync writes the new events of an archived task into the live events
+    file): an archived event whose ``(task_id, seq)`` the live file holds is left out.
+    """
     for batch in batched(task_ids, BIND_BATCH):
-        yield from conn.execute(
-            f"SELECT task_id, event_json FROM events WHERE task_id IN ({_marks(batch)}) "
-            "ORDER BY task_id, seq",
-            batch,
-        )
+        streams = [
+            conn.execute(
+                f"SELECT task_id, seq, {place}, event_json FROM events "
+                f"WHERE task_id IN ({_marks(batch)}) ORDER BY task_id, seq",
+                batch,
+            )
+            for place, conn in enumerate(conns)
+        ]
+        live = None
+        for task_id, seq, place, event_json in heapq.merge(*streams, key=itemgetter(0, 1)):
+            if place == 0:
+                live = (task_id, seq)
+            elif (task_id, seq) == live:
+                continue
+            yield task_id, event_json
 
 
-def _scan_events(conn: sqlite3.Connection, rows: dict[str, TaskRow]) -> None:
-    """Fill the per-task event figures of every task in *rows*."""
+def _scan_events(conns: list[sqlite3.Connection], rows: dict[str, TaskRow]) -> None:
+    """Fill the per-task event figures of every task in *rows* from the events of *conns*."""
     seen_reads: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
     last_cost: dict[str, float] = {}
     last_steps: dict[str, int] = {}
@@ -226,7 +253,7 @@ def _scan_events(conn: sqlite3.Connection, rows: dict[str, TaskRow]) -> None:
     last_tool: dict[str, str] = {}
     # Characters streamed as system_output since the last tool_call.
     streamed: dict[str, int] = defaultdict(int)
-    for task_id, event_json in _events_of(conn, list(rows)):
+    for task_id, event_json in _events_of(conns, list(rows)):
         try:
             event = json.loads(event_json)
         except ValueError:
@@ -260,7 +287,7 @@ def _scan_events(conn: sqlite3.Connection, rows: dict[str, TaskRow]) -> None:
             if event.get("routine"):
                 row.routine_calls += 1
                 row.routine_output_tokens += output_tokens
-                row.routine_lowered += 1 if event.get("effort") else 0
+                row.routine_lowered += 1 if event.get("lowered") else 0
         if kind == "tool_call" and event.get("name") == "Read":
             row.reads += 1
             path = str(event.get("path") or event.get("file_path") or "")
@@ -323,6 +350,18 @@ def _scan_events(conn: sqlite3.Connection, rows: dict[str, TaskRow]) -> None:
 def load_tasks(db_path: str, since: float, until: float | None = None) -> dict[str, TaskRow]:
     """Load every task that started in ``[since, until)`` with its event figures.
 
+    The tasks are in the history file and their events in the events
+    file beside it (``history.db`` + ``events.db``).  The chats nobody
+    used for 30 days are in the archive beside them (``history.old.db``
+    + ``events.old.db``), which a window that old reaches: it is read
+    too when it exists, unless the history stays one file
+    (``db_files.stays_single_file``): that one has no archive, and one
+    beside it is another database's.  Both are opened read-only and
+    nothing moves between them; a task that is in both (a chat on its
+    way from one to the other) is counted once, as the live one, and
+    so is each of its events, whichever of the two events files holds
+    it.
+
     Args:
         db_path: Path of the ``history.db`` to read.
         since: Epoch seconds; tasks with an older ``timestamp`` are skipped.
@@ -332,30 +371,44 @@ def load_tasks(db_path: str, since: float, until: float | None = None) -> dict[s
     Returns:
         Task rows keyed by task id.
     """
-    conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True)
-    try:
-        # One read transaction: the rows and their events are those of one
-        # moment, whatever the daemon commits while they are read.
-        conn.execute("BEGIN")
-        rows = _select_rows(
-            conn, "timestamp >= ? AND timestamp < ?",
-            (since, until if until is not None else 1e18),
-        )
-        _scan_events(conn, rows)
+    rows: dict[str, TaskRow] = {}
+    with ExitStack() as stack:
+        conns: list[sqlite3.Connection] = []
+        for path in (db_path, archive_db_path(db_path)):
+            if conns and (not os.path.exists(path) or stays_single_file(conns[0])):
+                break
+            conns.append(
+                stack.enter_context(
+                    closing(connect(f"{Path(path).absolute().as_uri()}?mode=ro", uri=True))
+                )
+            )
+        for conn in conns:
+            # One read transaction: the rows and their events are those of one
+            # moment, whatever the daemon commits while they are read.  A file is
+            # entered by the first statement that reads it, so that one names a
+            # table of the history file and one of the events file.
+            conn.execute("BEGIN")
+            conn.execute("SELECT 1 FROM task_history, events LIMIT 0")
+        for conn in conns:
+            found = _select_rows(
+                conn, "timestamp >= ? AND timestamp < ?",
+                (since, until if until is not None else 1e18),
+            )
+            rows.update({task_id: row for task_id, row in found.items() if task_id not in rows})
+        _scan_events(conns, rows)
         # Ancestors that started before the window, so a child in the
         # window is attributed to its real tree instead of becoming a
         # root of its own (their own figures are not counted).
         missing = {r.parent_id for r in rows.values() if r.parent_id} - set(rows)
         while missing:
             ancestors: dict[str, TaskRow] = {}
-            for batch in batched(missing, BIND_BATCH):
-                ancestors.update(_select_rows(conn, f"id IN ({_marks(batch)})", batch))
+            for conn in conns:
+                for batch in batched(missing, BIND_BATCH):
+                    ancestors = _select_rows(conn, f"id IN ({_marks(batch)})", batch) | ancestors
             for row in ancestors.values():
                 row.in_window = False
             rows.update(ancestors)
             missing = {r.parent_id for r in ancestors.values() if r.parent_id} - set(rows)
-    finally:
-        conn.close()
     return rows
 
 
@@ -363,15 +416,15 @@ def _select_rows(
     conn: sqlite3.Connection, where: str, params: tuple[Any, ...],
 ) -> dict[str, TaskRow]:
     cur = conn.execute(
-        "SELECT id, parent_task_id, task, model, cost, tokens, steps, timestamp "
+        "SELECT id, parent_task_id, task, cost, tokens, steps, timestamp "
         f"FROM task_history WHERE {where}",
         params,
     )
     return {
         r[0]: TaskRow(
-            id=r[0], parent_id=r[1] or "", task=r[2] or "", model=r[3] or "",
-            cost=float(r[4] or 0.0), tokens=int(r[5] or 0), steps=int(r[6] or 0),
-            timestamp=float(r[7] or 0.0),
+            id=r[0], parent_id=r[1] or "", task=r[2] or "",
+            cost=float(r[3] or 0.0), tokens=int(r[4] or 0), steps=int(r[5] or 0),
+            timestamp=float(r[6] or 0.0),
         )
         for r in cur
     }
@@ -630,7 +683,10 @@ def main(argv: list[str] | None = None) -> int:
         Process exit code (0 on success).
     """
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("--db", default=str(machine_home() / "history.db"))
+    parser.add_argument(
+        "--db", default=str(machine_home() / "history.db"),
+        help="history.db to read, with the events.db and the archive beside it",
+    )
     parser.add_argument("--hours", type=float, default=24.0)
     parser.add_argument("--since", help="window start (ISO 8601 or epoch); overrides --hours")
     parser.add_argument("--until", help="window end (ISO 8601 or epoch); default: now")

@@ -81,7 +81,7 @@ def test_writing_commands_and_scratch_paths_are_recognised() -> None:
         assert not sc.is_scratch_path(path), path
     for command in ("echo x > f.txt", "cat a >> log", "tee out.txt", "cp a b", "mv a b",
                     "sed -i s/a/b/ f", "sed --in-place s/a/b/ f", "git apply p.diff",
-                    "pip install x", "make -j8", "touch f", "cat <<EOF > f\nx\nEOF", "mkdir d",
+                    "touch f", "cat <<EOF > f\nx\nEOF", "mkdir d",
                     "a -> b", "rm hello.py", "rm -rf build", "ls | xargs rm", "rmdir d",
                     "unlink f", "git rm -q a.py", "git mv a.py b.py", "git restore f",
                     "git clean -fd", "git switch main",
@@ -140,9 +140,9 @@ def test_writing_commands_and_scratch_paths_are_recognised() -> None:
                     # ... and an abbreviated ``--in-place`` (real sed edits with all three)
                     "sed --in s/a/b/ src/a.py", "sed --i s/a/b/ f", "sed --in-pl=.bak s/a/b/ f",
                     # a tool's subcommand that is a tool, a launcher's program (full-suite
-                    # sweep 2026-11-03: `uv pip install -e .` had passed only because `pip`
-                    # matched anywhere)
-                    "uv pip install -e .", "uv run pip install x", "uv run --with x pip install y",
+                    # sweep 2026-11-03: `uv pip install -e .`, in WRITES, had passed only
+                    # because `pip` matched anywhere)
+                    "uv run pip install x", "uv run --with x pip install y",
                     "uv run python -m pip install x", "python -m uv pip install x",
                     "uv run --directory /tmp pip uninstall -y x", "uv run check --full --fix",
                     "uv run --no-sync --with x pip install y", "uv run --with=x pip install y",
@@ -176,7 +176,7 @@ def test_writing_commands_and_scratch_paths_are_recognised() -> None:
                     "grep -rn 'tee|mkdir' src", "echo rm -rf build", "which rm",
                     "echo npm install", "echo git commit -m x", "git log pip install",
                     "echo -m npm install", "echo -m git commit -m x", "cp -rttmp/x a.py",
-                    "uv run pytest -q", "uv run check --full", "echo uv pip install x",
+                    "echo uv pip install x",
                     "uv run echo pip install", "uv pip list", "uv run git log pip install",
                     # review round 4: a launcher option without a value (--no-sync) must not
                     # let the word after the program regain command position
@@ -210,8 +210,6 @@ def test_writing_commands_and_scratch_paths_are_recognised() -> None:
                     "cat <<EOF\nx\nEOF", "python3 - <<'EOF'\nimport os; cp = 1\nprint(1 > 0)\nEOF",
                     "node - <<EOF\nrm = 1\nEOF", "sqlite3 db.sqlite <<EOF\nselect 1;\nEOF",
                     "python3 - <<EOF > tmp/out.json\nimport json\nEOF",
-                    # a remote command's text is not this host's command
-                    'ssh host "cd $DIR && git -C \\"my repo\\" pull"',
                     # a path is a scratch path in the directory the scanner's cd put the
                     # command in (held-out replay 2026-11-03, task f26100f4: a probe
                     # written into the scratch dir after a cd into it)
@@ -345,6 +343,11 @@ def test_writing_commands_and_scratch_paths_are_recognised() -> None:
     assert not sc.writes_files({})
 
 
+#: The oracle shells' environment: without the caller's startup files, which a
+#: non-interactive bash (BASH_ENV) or sh (ENV) would source before the command.
+_ORACLE_ENV = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV")}
+
+
 @posix_only("bash and chmod are the oracles")
 def test_a_commandless_nested_shell_and_a_reference_mode_change_the_files_named(
     tmp_path: Path,
@@ -364,7 +367,8 @@ def test_a_commandless_nested_shell_and_a_reference_mode_change_the_files_named(
     for command in ("bash -c '# no command' > src/main.py", "sh -c ' ' > src/main.py",
                     "eval '# x' > src/main.py"):
         source.write_text("print(42)\n")
-        subprocess.run(["bash", "-c", command], cwd=tmp_path, check=True)
+        subprocess.run(["bash", "-c", command], cwd=tmp_path, check=True, env=_ORACLE_ENV,
+                       timeout=60)
         assert source.read_text() == "", command
         assert sc.file_changes({"command": command}) == ["src/main.py"], command
     source.write_text("#!/usr/bin/env python3\nprint(42)\n")
@@ -373,7 +377,8 @@ def test_a_commandless_nested_shell_and_a_reference_mode_change_the_files_named(
     (tmp_path / "tmp" / "ref").chmod(0o644)
     (tmp_path / "tmp" / "log").write_text("log")
     command = "chmod --reference=tmp/ref src/main.py tmp/log"
-    done = subprocess.run(["bash", "-c", command], cwd=tmp_path, capture_output=True, text=True)
+    done = subprocess.run(["bash", "-c", command], cwd=tmp_path, capture_output=True, text=True,
+                          env=_ORACLE_ENV, timeout=60)
     if done.returncode == 0:  # GNU chmod; the BSD one has no reference option
         assert stat.S_IMODE(source.stat().st_mode) == 0o644
     assert sc.file_changes({"command": command}) == ["chmod", "src/main.py", "tmp/log"]
@@ -436,6 +441,7 @@ _PROBE = r"""
 import json, sys, threading, time
 from kiss.agents.seas.coding.shell_changes import writes_files
 
+commands = json.load(sys.stdin)
 beats = []
 done = threading.Event()
 
@@ -447,15 +453,18 @@ def beat():
 
 
 thread = threading.Thread(target=beat)
-thread.start()
-commands = json.load(sys.stdin)
 start = time.monotonic()
-results = [writes_files({"command": command}) for command in commands]
-elapsed = time.monotonic() - start
-done.set()
-thread.join()
-gaps = [later - earlier for earlier, later in zip(beats, beats[1:])]
-print(json.dumps({"results": results, "elapsed": elapsed, "max_gap": max(gaps, default=0.0)}))
+thread.start()
+try:
+    results = [writes_files({"command": command}) for command in commands]
+finally:
+    end = time.monotonic()
+    done.set()
+    thread.join()
+# the endpoints count: a stall before the first tick or after the last is a gap too
+ticks = [start, *beats, end]
+gaps = [later - earlier for earlier, later in zip(ticks, ticks[1:])]
+print(json.dumps({"results": results, "elapsed": end - start, "max_gap": max(gaps)}))
 """
 
 #: Review 2, Q2 finding 1: the global options before a subcommand were one

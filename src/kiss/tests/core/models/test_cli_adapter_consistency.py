@@ -29,6 +29,9 @@ logged in``, ``Exceeded maximum turns``) for the model's answer.
 """
 
 import json
+import os
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from typing import Any
@@ -41,7 +44,6 @@ from kiss.core.kiss_error import KISSError
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.codex_model import CodexModel
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 from kiss.tests.core.models.test_cli_subprocess_lifecycle import install_cli
 
 _CODEX_EMITS_A_TOOL_CALL = """
@@ -626,3 +628,32 @@ def test_stand_in_scripts_are_valid_python() -> None:
         _CLAUDE_REPORTS_A_NULL_RESULT_TEXT,
     ):
         compile(textwrap.dedent(body), "<stand-in>", "exec")
+
+
+_PRINTS_THROUGH_A_STAND_IN = """
+import shutil, subprocess, sys
+from kiss.tests.conftest import cli_printing
+with cli_printing("claude", [{"type": "result", "argv": "kept"}]):
+    done = subprocess.run([shutil.which("claude"), "a b"], input=b"x", capture_output=True)
+print(sys.executable, done.returncode, done.stdout.decode(), sep="|", end="")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the shebang launch is POSIX's")
+@pytest.mark.parametrize(
+    "name", ["it's spaced/cli Python", "cli \\Users/python", "bin/python ", "tab\tdir/py"]
+)
+def test_stand_in_starts_under_an_interpreter_whose_path_has_a_space(
+    tmp_path: Path, name: str
+) -> None:
+    """A stand-in launches although the kernel cannot name its interpreter in a shebang."""
+    interpreter = tmp_path / name
+    interpreter.parent.mkdir()
+    interpreter.symlink_to(sys.executable)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    done = subprocess.run(
+        [str(interpreter), "-c", _PRINTS_THROUGH_A_STAND_IN],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    stream = '{"type": "result", "argv": "kept"}\n'
+    assert done.stdout.split("|") == [str(interpreter), "0", stream], done.stderr

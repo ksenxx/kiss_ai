@@ -45,14 +45,18 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
+import h11
 import httpx
+import httpx2
+import openai
 import pytest
 
 from kiss.core import stop_signal
 from kiss.core.kiss_error import KISSError
-from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+from kiss.core.models.openai_compatible_model import OpenAICompatibleModel, _await_call
 from kiss.core.models.stream_abort import CONNECT_TIMEOUT
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.core.models.openai_sse_harness import (
@@ -62,6 +66,7 @@ from kiss.tests.core.models.openai_sse_harness import (
     assert_left_during_the_retry_sleep,
     retry_later,
 )
+from kiss.tests.server.pause import Pause, Pauses, logged
 
 # Margin above CONNECT_TIMEOUT for the interrupt to unwind; far below the
 # 60 s request timeout that used to cover the connect phase.
@@ -131,11 +136,36 @@ def test_embeddings_whose_indices_are_not_the_inputs_are_rejected(indices: list[
         )
         with pytest.raises(KISSError, match="Embedding generation failed.*indices"):
             model.get_embeddings(["a", "b"])
+
+
+def test_embeddings_rows_are_reordered_by_their_index() -> None:
     with ScriptedOpenAIServer(_embeddings_with_indices([1, 0])) as server:
         model = OpenAICompatibleModel(
             "text-embedding-3-small", base_url=server.base_url, api_key="sk-test"
         )
         assert model.get_embeddings(["a", "b"]) == [[1.0], [0.0]], "rows reordered by index"
+
+
+def _read_under(
+    stop: threading.Event, reads: list[tuple[float, bytes]], frame_locals: dict[str, Any]
+) -> bool:
+    """Log when and what a parser was fed on a thread bound to *stop*: a *matching* of Pause.
+
+    The request's worker inherits its caller's stop event, so an HTTP
+    client of another thread of the process is not counted.
+    """
+    if stop_signal.get_thread_stop_event() is stop:
+        reads.append((time.monotonic(), frame_locals["data"]))
+    return False
+
+
+def _deadline_under(
+    stop: threading.Event, deadlines: list[float], frame_locals: dict[str, Any]
+) -> bool:
+    """Note an ``_await_call`` deadline on a thread bound to *stop*: a *matching* of Pause."""
+    if stop_signal.get_thread_stop_event() is stop:
+        deadlines.append(frame_locals["deadline"])
+    return False
 
 
 def test_a_trickling_embeddings_body_is_cut_at_the_timeout() -> None:
@@ -148,13 +178,15 @@ def test_a_trickling_embeddings_body_is_cut_at_the_timeout() -> None:
     endpoint and succeeds (the memory tools keep their instance for the
     whole daemon).
     """
-    hold = threading.Event()
+    release = threading.Event()
 
     def respond(request: Request) -> Reply:
         if request.body["input"] == "x":
-            return Reply(sse_chunks=[b"{"], hold=hold)
+            return Reply(json_body=_embeddings_reply(request).json_body, trickle=release)
         return _embeddings_reply(request)
 
+    reads: list[tuple[float, bytes]] = []
+    deadlines: list[float] = []
     with ScriptedOpenAIServer(respond) as server:
         model = OpenAICompatibleModel(
             "text-embedding-3-small",
@@ -163,16 +195,34 @@ def test_a_trickling_embeddings_body_is_cut_at_the_timeout() -> None:
             model_config={"timeout": 0.5},
         )
         outcome: dict[str, Any] = {}
-        thread = threading.Thread(target=_embed_into, args=(model, outcome), daemon=True)
-        started = time.monotonic()
-        thread.start()
-        thread.join(5.0)
+        stop = threading.Event()  # never set: it tells this request's threads apart
+        thread = threading.Thread(target=_embed_into, args=(model, outcome, "x", stop), daemon=True)
         try:
+            # Every chunk this request's HTTP parser is fed, and when, and
+            # the request's own whole-request deadline.
+            with Pauses(
+                Pause(h11.Connection.receive_data.__code__, partial(_read_under, stop, reads)),
+                Pause(_await_call.__code__, partial(_deadline_under, stop, deadlines)),
+            ):
+                thread.start()
+                thread.join(5.0)
             assert not thread.is_alive(), "the trickling reply held the request past its timeout"
-            assert time.monotonic() - started >= 0.5
-            assert isinstance(outcome.get("error"), KISSError), outcome
+            [deadline] = deadlines
+            assert time.monotonic() >= deadline
+            # Only reads before the real deadline count, whenever the cut landed.
+            trickled = [at for at, data in reads if data and not data.strip() and at < deadline]
+            assert len(trickled) >= 3, f"the body never trickled before the deadline: {reads}"
+            error = outcome.get("error")
+            assert isinstance(error, KISSError), outcome
+            # A byte every 20 ms keeps the SDK's 0.5 s read timeout from
+            # firing: the cut is the whole-request bound's.  Its error is
+            # what the worker raised on the shut-down socket (the body
+            # read so far, parsed as JSON), not a ``TimeoutError``.
+            assert not isinstance(error.__cause__, openai.APITimeoutError), outcome
         finally:
-            hold.set()
+            release.set()
+            if thread.ident is not None:  # started
+                thread.join(5.0)
         assert model.get_embedding("after the timeout") == [0.5, 0.0]
         assert [request.body["input"] for request in server.requests] == ["x", "after the timeout"]
 
@@ -287,9 +337,20 @@ def test_an_embedding_ends_at_a_stop_set_before_it_or_just_before_its_reply(
     assert len(server.requests) == (0 if already_set else 1), "sent after the Stop"
 
 
-@pytest.mark.parametrize("timeout", [httpx.Timeout(5.0, connect=2.0), None])
-def test_a_configured_timeout_object_is_sent_as_is(timeout: httpx.Timeout | None) -> None:
+@pytest.mark.parametrize(
+    ("timeout", "sent"),
+    [
+        (20.0, httpx.Timeout(20.0, connect=CONNECT_TIMEOUT)),
+        (httpx.Timeout(5.0, connect=2.0), httpx.Timeout(5.0, connect=2.0)),
+        (None, httpx.Timeout(None)),
+    ],
+    ids=["number", "timeout-object", "none"],
+)
+def test_a_configured_timeout_object_is_sent_as_is(
+    timeout: float | httpx.Timeout | None, sent: httpx.Timeout
+) -> None:
     """Only a plain number gets the connect cap; an ``httpx.Timeout`` or ``None`` goes as is."""
+    sends: list[dict[str, Any]] = []
     with ScriptedOpenAIServer(_embeddings_reply) as server:
         model = OpenAICompatibleModel(
             "text-embedding-3-small",
@@ -297,17 +358,28 @@ def test_a_configured_timeout_object_is_sent_as_is(timeout: httpx.Timeout | None
             api_key="sk-test",
             model_config={"timeout": timeout},
         )
-        assert model.get_embedding("x") == [0.5, 0.0]
+        # The send of the SDK's own client, whichever HTTP library it is built on.
+        with Pause(openai.DefaultHttpxClient.send.__code__, partial(logged, sends)):
+            assert model.get_embedding("x") == [0.5, 0.0]
+        url = f"{server.base_url}/embeddings"
+    assert [
+        send["request"].extensions["timeout"]
+        for send in sends
+        if send["request"].method == "POST" and str(send["request"].url) == url
+    ] == [sent.as_dict()]
 
 
-def test_an_embeddings_timeout_that_is_not_finite_is_refused() -> None:
+@pytest.mark.parametrize("timeout_type", [httpx.Timeout, httpx2.Timeout])
+def test_an_embeddings_timeout_that_is_not_finite_is_refused(
+    timeout_type: type[httpx.Timeout] | type[httpx2.Timeout],
+) -> None:
     """No clock reaches a ``nan`` deadline: the request is refused instead of sent unbounded."""
     with ScriptedOpenAIServer(_embeddings_reply) as server:
         model = OpenAICompatibleModel(
             "text-embedding-3-small",
             base_url=server.base_url,
             api_key="sk-test",
-            model_config={"timeout": httpx.Timeout(2.0, read=math.nan)},
+            model_config={"timeout": timeout_type(2.0, read=math.nan)},
         )
         with pytest.raises(KISSError, match="Embedding generation failed.*finite"):
             model.get_embedding("x")
@@ -415,28 +487,32 @@ def _embed_into(
         stop_signal.set_thread_stop_event(None)
 
 
-def _wait_until_connecting() -> None:
-    """Wait (at most 10 s) until a thread (the request's) sits in ``socket.create_connection``."""
+def _wait_until_connecting(address: tuple[str, int]) -> None:
+    """Wait (at most 10 s) until a thread sits in ``socket.create_connection`` to *address*."""
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        frames = sys._current_frames().values()
-        if any(frame.f_code.co_name == "create_connection" for frame in frames):
-            return
+        for frame in sys._current_frames().values():
+            if (
+                frame.f_code is socket.create_connection.__code__
+                and frame.f_locals.get("address") == address
+            ):
+                return
         time.sleep(0.01)
     raise AssertionError("the embeddings request never started connecting")
 
 
 def test_a_stop_during_the_embeddings_connect_lands_within_the_connect_timeout() -> None:
     listener, fillers = _syn_dropping_listener()
-    host, port = listener.getsockname()
+    thread: threading.Thread | None = None
     try:
+        host, port = listener.getsockname()
         model = OpenAICompatibleModel(
             "text-embedding-3-small", base_url=f"http://{host}:{port}/v1", api_key="sk-test"
         )
         outcome: dict[str, Any] = {}
         thread = threading.Thread(target=_embed_into, args=(model, outcome), daemon=True)
         thread.start()
-        _wait_until_connecting()
+        _wait_until_connecting((host, port))
         stopped_at = time.monotonic()
         assert inject_async_exception(thread.ident or -1, KeyboardInterrupt) == 1
         thread.join(CONNECT_TIMEOUT + _UNWIND_MARGIN)
@@ -446,3 +522,5 @@ def test_a_stop_during_the_embeddings_connect_lands_within_the_connect_timeout()
     finally:
         for sock in [*fillers, listener]:
             sock.close()
+        if thread is not None and thread.ident is not None:  # started
+            thread.join(CONNECT_TIMEOUT + _UNWIND_MARGIN)

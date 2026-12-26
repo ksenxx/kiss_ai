@@ -24,23 +24,25 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 from pathlib import Path
 
 import pytest
 
+from kiss.core.processes import run_process_group
 from kiss.tests.conftest import is_root, posix_only
-from kiss.tests.scripts.test_install_script_heartbeat import (
-    _extract_signal_helpers,
-    _reset_signal_dispositions,
-)
+from kiss.tests.scripts.test_install_script_heartbeat import _extract_signal_helpers
+from kiss.tests.scripts.test_install_update_lock import SIGNAL_DEFAULTS
 
 pytestmark = posix_only("install.sh is a bash installer (Darwin/Linux only)")
 
 REPO = Path(__file__).resolve().parents[4]
 INSTALL_APP = REPO / "install.sh"
 MEDIA = "src/kiss/webapp/media"
+TIMEOUT = 600
+"""Seconds any command of these tests may take: far more than any needs, it ends a hung one."""
 
 
 def extract_block(name: str) -> str:
@@ -58,11 +60,14 @@ def extract_app_files_block() -> str:
     return extract_block("kiss-platform") + extract_block("kiss-app-files")
 
 
-def run_block(project_dir: Path, home: Path, commands: str) -> subprocess.CompletedProcess[str]:
+def run_block(
+    project_dir: Path, home: Path, commands: str, mode: str = "--dev"
+) -> subprocess.CompletedProcess[str]:
     """Run *commands* after the extracted block with the installer's variables set.
 
     ``$APP_DIR/.venv/bin/python`` is this test's interpreter, so
     ``compile_app_library`` writes ``.pyc`` files the test can import.
+    *mode* is the kind of install: ``--dev`` (a developer's) or empty (a customer's).
     """
     app_dir = home / "kiss"
     venv_bin = app_dir / ".venv" / "bin"
@@ -75,12 +80,12 @@ def run_block(project_dir: Path, home: Path, commands: str) -> subprocess.Comple
         f'PROJECT_DIR="{project_dir}"\n'
         f'KISS_HOME_DIR="{home}"\n'
         f'APP_DIR="{app_dir}"\n'
+        f'_KISS_MODE="{mode}"\n'
+        f"{extract_block('kiss-install-mode')}\n"
         f"{extract_app_files_block()}\n"
         f"{commands}\n"
     )
-    return subprocess.run(
-        ["bash", "-c", harness], capture_output=True, text=True, cwd=str(project_dir), check=False
-    )
+    return run_process_group(["bash", "-c", harness], TIMEOUT, cwd=str(project_dir))
 
 
 def installed_python_files(app_dir: Path) -> tuple[set[str], set[str]]:
@@ -105,21 +110,22 @@ def installed_app(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def test_bash_syntax_and_executable() -> None:
     """The script parses and is executable like install.sh."""
     assert os.access(INSTALL_APP, os.X_OK)
-    subprocess.run(["bash", "-n", str(INSTALL_APP)], check=True)
+    subprocess.run(["bash", "-n", str(INSTALL_APP)], check=True, timeout=TIMEOUT)
 
 
 def test_project_files_and_frontend_installed(installed_app: Path) -> None:
     """The venv inputs and the webapp frontend are in the app directory."""
     for name in ("pyproject.toml", "uv.lock", "README.md", "LICENSE"):
         assert (installed_app / name).is_file(), name
-    for name in ("chat.html", "main.js", "main.css", "brand.json", "kiss-icon.svg"):
+    for name in ("chat.html", "main.js", "main.css", "theme.js", "brand.json", "kiss-icon.svg"):
         assert (installed_app / MEDIA / name).is_file(), name
     # Data files the runtime reads next to its modules travel too.
     assert (installed_app / "src/kiss/SYSTEM.md").is_file()
     assert (installed_app / "src/kiss/core/models/MODEL_INFO.json").is_file()
     # The checkout's commit hash, shown next to the version in Settings.
     head = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"], cwd=REPO, capture_output=True, text=True
+        ["git", "rev-parse", "--short", "HEAD"], cwd=REPO, capture_output=True, text=True,
+        timeout=TIMEOUT,
     ).stdout.strip()
     assert head
     assert (installed_app / "src/kiss/core/_commit.txt").read_text().strip() == head
@@ -153,6 +159,7 @@ def test_library_is_byte_compiled_and_scripts_kept(installed_app: Path) -> None:
         "src/kiss/agents/sorcar/cron_prompt_sea.py",
         "src/kiss/agents/sorcar/chat_summary.py",
         "src/kiss/agents/sorcar/history_columns.py",
+        "src/kiss/agents/sorcar/db_files.py",
         "src/kiss/scripts/sync_db.py",
         "src/kiss/scripts/carry_over_tables.py",
         "src/kiss/scripts/merge_memory_pages.py",
@@ -170,6 +177,7 @@ def test_library_is_byte_compiled_and_scripts_kept(installed_app: Path) -> None:
                 "src/kiss/agents/sorcar/cron_agent.py",
                 "src/kiss/agents/sorcar/chat_summary.py",
                 "src/kiss/agents/sorcar/history_columns.py",
+                "src/kiss/agents/sorcar/db_files.py",
                 "src/kiss/scripts/sync_db.py",
                 "src/kiss/scripts/carry_over_tables.py",
                 "src/kiss/scripts/merge_memory_pages.py",
@@ -247,17 +255,21 @@ with tempfile.TemporaryDirectory() as keys_home:
     key_store.write(Path(keys_home), "export OF_THE_INSTALLED=copy")
     command = ["sh", keys_home + "/bin/kiss-keys", "export"]
     shell = {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}
-    printed = subprocess.run(command, capture_output=True, text=True, cwd=keys_home, env=shell)
+    printed = subprocess.run(
+        command, capture_output=True, text=True, cwd=keys_home, env=shell, timeout=60)
     assert (printed.returncode, printed.stdout) == (0, "export OF_THE_INSTALLED=copy"), printed
 print("ok", len(commands), w._read_version())
 """
-    env = dict(os.environ, PYTHONPATH=str(installed_app / "src"))
+    # Without the variable the kept sources (_version.py, the SEAs) would leave __pycache__
+    # folders in the installed copy that test_library_is_byte_compiled_and_scripts_kept forbids.
+    env = dict(os.environ, PYTHONPATH=str(installed_app / "src"), PYTHONDONTWRITEBYTECODE="1")
     result = subprocess.run(
         [sys.executable, "-c", probe],
         capture_output=True,
         text=True,
         env=env,
         cwd=str(installed_app),
+        timeout=TIMEOUT,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.startswith("ok "), result.stdout
@@ -299,7 +311,7 @@ def test_find_fallback_without_git(tmp_path: Path, inside_another_repository: bo
     answers there, and lists none of the tree's files.
     """
     if inside_another_repository:
-        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, timeout=TIMEOUT)
     checkout = fake_checkout(tmp_path)
     home = tmp_path / "home"
     result = run_block(checkout, home, "copy_app_files\ncopy_brand_overlay\ncompile_app_library")
@@ -337,6 +349,63 @@ def test_rerun_replaces_stale_files(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert not (home / "kiss/src/kiss/core/mod.py").exists()
     assert (home / "kiss/.venv/marker").read_text() == "keep"
+
+
+WHOLE_BYTES = 64 * 1024 * 1024
+"""The size of the file whose copy a reader watches: tar writes it in thousands of pieces."""
+
+
+def _note_sizes(path: Path, over: threading.Event, sizes: set[int]) -> None:
+    """Add to *sizes* every size the file *path* is found to have until *over* is set."""
+    while not over.is_set():
+        try:
+            sizes.add(path.stat().st_size)
+        except OSError:
+            pass  # its folder is between the two renames that replace it
+
+
+def test_a_file_of_the_app_is_whole_from_the_moment_it_is_there(tmp_path: Path) -> None:
+    """A kiss-web that runs from the app reads its files while an update replaces them.
+
+    macOS and Linux leave it up during an update.  What it finds under a
+    name is a whole file, of the app before or of the new one: the first
+    part of one is a script that no page can run.
+    """
+    checkout = fake_checkout(tmp_path)
+    (checkout / MEDIA / "main.js").write_bytes(b"x" * WHOLE_BYTES)
+    home = tmp_path / "home"
+    assert run_block(checkout, home, "copy_app_files").returncode == 0
+    sizes: set[int] = set()
+    over = threading.Event()
+    reader = threading.Thread(
+        target=_note_sizes, args=(home / "kiss" / MEDIA / "main.js", over, sizes), daemon=True,
+    )
+    reader.start()
+    try:
+        result = run_block(checkout, home, "copy_app_files")
+    finally:
+        over.set()
+        reader.join(TIMEOUT)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sizes == {WHOLE_BYTES}, sorted(sizes)[:4]
+
+
+@pytest.mark.skipif(is_root(), reason="root reads a file that nobody may read")
+def test_a_copy_that_fails_leaves_the_app_as_it_was(tmp_path: Path) -> None:
+    """The files are replaced once all of them are copied: a copy that fails replaces none."""
+    checkout = fake_checkout(tmp_path)
+    home = tmp_path / "home"
+    assert run_block(checkout, home, "copy_app_files").returncode == 0
+    (checkout / "src/kiss/core/mod.py").write_text("VALUE = 2\n")
+    unread = checkout / MEDIA / "chat.html"
+    unread.chmod(0)
+    result = run_block(checkout, home, "copy_app_files")
+    unread.chmod(0o600)
+    assert result.returncode != 0, result.stdout + result.stderr
+    app = home / "kiss"
+    assert (app / "src/kiss/core/mod.py").read_text() == "VALUE = 1\n"
+    assert (app / MEDIA / "chat.html").read_text() == "<html></html>"
+    assert sorted(entry.name for entry in app.iterdir()) == [".venv", "pyproject.toml", "src"]
 
 
 PRIVATE_PACKAGE = {
@@ -385,7 +454,7 @@ def _ask_the_loader(app: Path) -> str:
     env["PYTHONPATH"] = str(app / "src")
     asked = subprocess.run(
         [sys.executable, "-c", ASK_THE_LOADER], capture_output=True, text=True, env=env,
-        cwd=str(app.parent), check=False,
+        cwd=str(app.parent), check=False, timeout=TIMEOUT,
     )
     assert asked.returncode == 0, asked.stderr
     return asked.stdout.strip()
@@ -445,8 +514,8 @@ def test_a_git_checkout_installs_a_file_named_outside_ascii(tmp_path: Path) -> N
     checkout = tmp_path / "checkout"
     (checkout / MEDIA).mkdir(parents=True)
     (checkout / MEDIA / "caf\u00e9.js").write_text("export {}")
-    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-    subprocess.run(["git", "-C", str(checkout), "add", "-A"], check=True)
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True, timeout=TIMEOUT)
+    subprocess.run(["git", "-C", str(checkout), "add", "-A"], check=True, timeout=TIMEOUT)
     home = tmp_path / "home"
     result = run_block(checkout, home, "copy_app_files")
     assert result.returncode == 0, result.stdout + result.stderr
@@ -497,9 +566,7 @@ def test_venv_is_built_on_a_python_line_of_the_range(tmp_path: Path) -> None:
     """
     app = tmp_path / "home" / "kiss"
     app.mkdir(parents=True)
-    (app / "pyproject.toml").write_text(
-        '[project]\nname = "x"\nversion = "1"\nrequires-python = ">=3.13"\n'
-    )
+    (app / "pyproject.toml").write_text(TINY_PROJECT)
     requests = tmp_path / "requests.txt"
     uv = tmp_path / "uv"
     uv.write_text(f'#!/bin/bash\ncat "{app}/.python-version" >> "{requests}"\nexec uv "$@"\n')
@@ -514,26 +581,19 @@ def test_venv_is_built_on_a_python_line_of_the_range(tmp_path: Path) -> None:
     elsewhere = tmp_path / "elsewhere"
     env = {**_uv_env(), **CALLERS_UV, "UV_PROJECT_ENVIRONMENT": str(elsewhere)}
     for _ in ("first install", "update"):
-        result = subprocess.run(
-            ["bash", "-c", harness], capture_output=True, text=True, env=env, cwd=tmp_path
-        )
+        result = run_process_group(["bash", "-c", harness], TIMEOUT, env=env, cwd=str(tmp_path))
         assert result.returncode == 0, result.stdout + result.stderr
     assert not elsewhere.exists()
     assert sorted(path.name for path in app.iterdir()) == [
         ".python-version", ".venv", "pyproject.toml", "uv.lock",
     ]
-    line = subprocess.run(
-        [str(app / ".venv/bin/python"), "-c", 'import sys; print("%d.%d" % sys.version_info[:2])'],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert (app / ".python-version").read_text() == line
+    line = _python_line(app / ".venv/bin/python")
+    assert (app / ".python-version").read_text() == line + "\n"
     first, update = requests.read_text().splitlines()
-    assert update == line.strip()
+    assert update == line
     bounds = re.fullmatch(r">=3\.(\d+),<3\.(\d+)", first)
     assert bounds, first
-    assert line.strip() in [f"3.{minor}" for minor in range(int(bounds[1]), int(bounds[2]))]
+    assert line in [f"3.{minor}" for minor in range(int(bounds[1]), int(bounds[2]))]
 
 
 TINY_PROJECT = '[project]\nname = "x"\nversion = "1"\nrequires-python = ">=3.13"\n'
@@ -591,6 +651,7 @@ def _python_line(python: Path) -> str:
         capture_output=True,
         text=True,
         check=True,
+        timeout=TIMEOUT,
     ).stdout.strip()
 
 
@@ -598,7 +659,8 @@ def _older_python_line(env: dict[str, str]) -> str:
     """A CPython line older than the range that uv finds here; the test is skipped without one."""
     for line in ("3.14", "3.13"):
         found = subprocess.run(
-            ["uv", "python", "find", "--no-project", line], capture_output=True, env=env
+            ["uv", "python", "find", "--no-project", line], capture_output=True, env=env,
+            timeout=TIMEOUT,
         )
         if found.returncode == 0:
             return line
@@ -618,7 +680,8 @@ def test_an_environment_on_a_line_the_range_left_behind_is_built_anew(tmp_path: 
     app.mkdir(parents=True)
     (app / "pyproject.toml").write_text(TINY_PROJECT)
     subprocess.run(
-        ["uv", "venv", "-q", "--python", old, str(app / ".venv")], check=True, env=env, cwd=tmp_path
+        ["uv", "venv", "-q", "--python", old, str(app / ".venv")], check=True, env=env,
+        cwd=tmp_path, timeout=TIMEOUT,
     )
     (app / ".python-version").write_text(old + "\n")
     assert _python_line(app / ".venv/bin/python") == old
@@ -630,9 +693,7 @@ def test_an_environment_on_a_line_the_range_left_behind_is_built_anew(tmp_path: 
         'build_app_venv "$(command -v uv)"\n'
         'if python_line_in_range "$(cat "$APP_DIR/.python-version")"; then echo moved; fi\n'
     )
-    result = subprocess.run(
-        ["bash", "-c", harness], capture_output=True, text=True, env=env, cwd=tmp_path
-    )
+    result = run_process_group(["bash", "-c", harness], TIMEOUT, env=env, cwd=str(tmp_path))
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.endswith("moved\n"), result.stdout + result.stderr
     line = _python_line(app / ".venv/bin/python")
@@ -653,7 +714,8 @@ def say(name, text):
 
 
 say(sys.argv[1] + ".up", sys.prefix)
-while not os.path.exists("go"):
+deadline = time.monotonic() + 600
+while not os.path.exists("go") and time.monotonic() < deadline:
     time.sleep(0.05)
 try:
     import late
@@ -663,7 +725,8 @@ except ImportError as error:
 """
 """A program of an environment.  It says where it runs from (in the file
 ``<name>.up``) and, once there is a file ``go`` beside it, where it found a
-module that it had not imported until then (in the file ``<name>``)."""
+module that it had not imported until then (in the file ``<name>``); without
+``go`` it gives up after ten minutes, so a test that dies leaves no program behind."""
 
 
 def _read_when_there(path: Path) -> str:
@@ -694,9 +757,8 @@ def _rebuild_checkouts(
         + "".join(extract_block(name) for name in blocks)
         + commands
     )
-    return subprocess.run(
-        ["bash", "-c", harness], capture_output=True, text=True, env=env, cwd=home.parent,
-        preexec_fn=_reset_signal_dispositions,
+    return run_process_group(
+        [*SIGNAL_DEFAULTS, "bash", "-c", harness], TIMEOUT, env=env, cwd=str(home.parent)
     )
 
 
@@ -778,11 +840,11 @@ def test_only_a_checkouts_own_environment_off_the_range_is_built_anew(tmp_path: 
     identity = ["-c", "user.name=x", "-c", "user.email=x@x", "-c", "commit.gpgsign=false"]
     worktree = ["worktree", "add", "-q", "--detach", str(dev)]
     for args in (["init", "-q"], ["commit", "-qm", "x", "--allow-empty"], worktree):
-        subprocess.run(["git", "-C", str(bare), *identity, *args], check=True)
+        subprocess.run(["git", "-C", str(bare), *identity, *args], check=True, timeout=TIMEOUT)
     for checkout in (*checkouts, moved, aborted, stuck):
         checkout.mkdir(parents=True, exist_ok=True)
         (checkout / "pyproject.toml").write_text(TINY_PROJECT)
-    subprocess.run(["git", "-C", str(killed), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(killed), "init", "-q"], check=True, timeout=TIMEOUT)
     in_tree = '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
     (failing / "pyproject.toml").write_text(TINY_PROJECT + in_tree)
     (failing / "backend.py").write_text(IN_TREE_BACKEND)
@@ -794,7 +856,7 @@ def test_only_a_checkouts_own_environment_off_the_range_is_built_anew(tmp_path: 
     packages = f"{lib}/site-packages"
     for checkout in on_old_line:
         venv = ["uv", "venv", "-q", "--python", old, str(checkout / ".venv")]
-        subprocess.run(venv, check=True, env=env)
+        subprocess.run(venv, check=True, env=env, timeout=TIMEOUT)
         (checkout / ".venv" / "kept").touch()
         (checkout / packages / "late.py").touch()
         # What an earlier move to another line kept in it, or the developer put there.
@@ -802,7 +864,8 @@ def test_only_a_checkouts_own_environment_off_the_range_is_built_anew(tmp_path: 
         (checkout / ".venv" / ".replaced" / "earlier").touch()
         if checkout not in (nolock, owned):
             lock_it = ["uv", "lock", "--offline"]
-            subprocess.run(lock_it, check=True, capture_output=True, env=env, cwd=checkout)
+            subprocess.run(
+                lock_it, check=True, capture_output=True, env=env, cwd=checkout, timeout=TIMEOUT)
     lock = (dev / "uv.lock").read_text()
     (silent / ".venv" / "bin").mkdir(parents=True)
     (silent / ".venv" / "bin" / "python").symlink_to(tmp_path / "gone")
@@ -849,7 +912,8 @@ def test_only_a_checkouts_own_environment_off_the_range_is_built_anew(tmp_path: 
     assert (killed / packages / "late.py").samefile(aside / "late.py")
     listed = ["-c", "core.excludesFile=", "status", "--porcelain", "--untracked-files=all"]
     status = subprocess.run(
-        ["git", "-C", str(killed), *listed], check=True, capture_output=True, text=True
+        ["git", "-C", str(killed), *listed], check=True, capture_output=True, text=True,
+        timeout=TIMEOUT,
     ).stdout
     assert "pyproject.toml" in status and ".venv" not in status, status
     # One that is killed right before it moves the old one aside leaves its mark in it, which
@@ -878,16 +942,17 @@ def test_only_a_checkouts_own_environment_off_the_range_is_built_anew(tmp_path: 
         )
         assert ended.returncode == 130, ended.stdout + ended.stderr
         assert not (aborted / ".venv.replaced").exists(), ended.stdout + ended.stderr
-    workers = [
-        subprocess.Popen(["bash", "-c", command], cwd=busy, stdout=subprocess.DEVNULL)
+    sealed_holds = os.geteuid() != 0
+    workers: list[subprocess.Popen[bytes]] = []
+    try:
         for command in (
             "exec .venv/bin/python worker.py relative",
             ". .venv/bin/activate && exec python worker.py activated",
             'exec tail -f "$PWD/.venv/pyvenv.cfg"',
-        )
-    ]
-    sealed_holds = os.geteuid() != 0
-    try:
+        ):
+            workers.append(
+                subprocess.Popen(["bash", "-c", command], cwd=busy, stdout=subprocess.DEVNULL)
+            )
         for name in ("relative", "activated"):
             assert Path(_read_when_there(busy / f"{name}.up")).samefile(busy / ".venv")
         (busy / ".venv" / "lib").chmod(0o555)
@@ -926,11 +991,11 @@ def test_only_a_checkouts_own_environment_off_the_range_is_built_anew(tmp_path: 
         (busy / "go").touch()
         found = [_read_when_there(busy / name) for name in ("relative", "activated")]
     finally:
-        for path in (sealed, sealed / ".venv", stuck, *busy.glob(".venv*/**/lib")):
-            path.chmod(0o755)
         for worker in workers:
             worker.kill()
-            worker.wait()
+            worker.wait(timeout=30)
+        for path in (sealed, sealed / ".venv", stuck, *busy.glob(".venv*/**/lib")):
+            path.chmod(0o755)
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
     assert result.stdout.endswith("the install goes on with 3.98 /nowhere 1\n"), out
@@ -1037,6 +1102,7 @@ def test_the_staging_build_builds_the_project_on_a_line_of_the_range_and_goes(
     (checkout / "backend.py").write_text(IN_TREE_BACKEND)
     subprocess.run(
         ["uv", "lock", "--offline"], check=True, capture_output=True, env=env, cwd=checkout,
+        timeout=TIMEOUT,
     )
     home = tmp_path / "home"
     killed, stray, saved = (
@@ -1081,15 +1147,14 @@ def test_the_staging_build_builds_the_project_on_a_line_of_the_range_and_goes(
         f'stage_python_environment "{uv}" 2>&1 || echo "rc=$?"\n'
     )
     elsewhere = tmp_path / "elsewhere"
-    result = subprocess.run(
+    result = run_process_group(
         ["bash", "-c", harness],
-        capture_output=True,
-        text=True,
+        TIMEOUT,
         env={
             **env, **CALLERS_UV, "UV_PROJECT_ENVIRONMENT": str(elsewhere),
             "BACKEND_RAN": str(backend_ran),
         },
-        cwd=tmp_path,
+        cwd=str(tmp_path),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     before, _, without_lock = result.stdout.partition("without a lock file:\n")

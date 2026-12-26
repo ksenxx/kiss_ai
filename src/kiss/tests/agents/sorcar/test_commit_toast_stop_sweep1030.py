@@ -16,38 +16,37 @@ after the commit message was generated.
 from __future__ import annotations
 
 import functools
-import subprocess
-import threading
-import time
+import shlex
 from pathlib import Path
 
 from kiss.agents.sorcar.sorcar_agent import auto_commit_changes
 from kiss.core.tool_interrupt import inject_async_exception
-from kiss.tests.conftest import posix_only
+from kiss.tests.agents.sorcar.conftest import make_repo
+from kiss.tests.agents.sorcar.stop_target import StopTarget
+from kiss.tests.conftest import posix_only, wait_for
 
+# The hook says it runs, then waits for the test's release (60 s at most), so the commit
+# is still running when the Stop is injected however late the test sees the marker.
 _HOOK = """#!/bin/sh
-touch '{marker}'
-sleep 2
+touch {marker}
+i=0
+while [ ! -e {release} ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
+[ -e {release} ] || touch {expired}
 """
 
 
-def _git(repo: Path, *args: str) -> None:
-    """Run ``git -C repo args``; fail the test when it fails."""
-    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+def _expired(tmp_path: Path) -> Path:
+    """The file the hook creates when it ends on its 60 s cap instead of the release."""
+    return tmp_path / "hook-expired"
 
 
-def _repo_with_slow_hook(tmp_path: Path, marker: Path) -> Path:
-    """A repo with one commit, an uncommitted file and a pre-commit hook that sleeps."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.email", "t@t.com")
-    _git(repo, "config", "user.name", "T")
-    (repo / "README.md").write_text("# test\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "initial")
+def _repo_with_held_hook(tmp_path: Path, marker: Path, release: Path) -> Path:
+    """A repo with one commit, an uncommitted file and a pre-commit hook held until *release*."""
+    repo = make_repo(tmp_path / "repo")
     hook = repo / ".git" / "hooks" / "pre-commit"
-    hook.write_text(_HOOK.format(marker=marker))
+    hook.write_text(_HOOK.format(marker=shlex.quote(str(marker)),
+                                 release=shlex.quote(str(release)),
+                                 expired=shlex.quote(str(_expired(tmp_path)))))
     hook.chmod(0o755)
     (repo / "work.txt").write_text("agent work\n")
     return repo
@@ -63,31 +62,26 @@ def _record(stages: list[str], stage: str, subject: str) -> None:
     stages.append(stage)
 
 
-def _commit(repo: Path, stages: list[str], raised: list[BaseException]) -> None:
-    """Thread body: run the auto-commit, keeping the interrupt it raises."""
-    try:
-        auto_commit_changes(
-            repo, None, _fixed_message, notify_fn=functools.partial(_record, stages),
-        )
-    except BaseException as exc:  # the injected Stop
-        raised.append(exc)
-
-
 @posix_only("the pre-commit hook is a POSIX shell script")
 def test_stop_during_commit_hook_closes_the_generating_toast(tmp_path: Path) -> None:
     marker = tmp_path / "hook-started"
-    repo = _repo_with_slow_hook(tmp_path, marker)
+    release = tmp_path / "hook-released"
+    repo = _repo_with_held_hook(tmp_path, marker, release)
     stages: list[str] = []
-    raised: list[BaseException] = []
-    worker = threading.Thread(target=_commit, args=(repo, stages, raised), daemon=True)
+    worker = StopTarget(functools.partial(
+        auto_commit_changes, repo, None, _fixed_message,
+        notify_fn=functools.partial(_record, stages),
+    ))
     worker.start()
-    deadline = time.monotonic() + 30
-    while not marker.exists():
-        assert time.monotonic() < deadline, "the pre-commit hook never ran"
-        time.sleep(0.01)
-    assert worker.ident is not None
-    assert inject_async_exception(worker.ident, KeyboardInterrupt) == 1
-    worker.join(timeout=30)
+    try:
+        assert wait_for(marker.exists), "the pre-commit hook never ran"
+        # Made only while the worker still runs the auto-commit: 0 once that has ended.
+        stop = functools.partial(inject_async_exception, exc_type=KeyboardInterrupt)
+        assert worker.deliver(stop) == 1
+    finally:
+        release.touch()
+        worker.join(timeout=30)
     assert not worker.is_alive()
-    assert [type(exc) for exc in raised] == [KeyboardInterrupt]
+    assert not _expired(tmp_path).exists(), "the hook ended on its 60 s cap, not on release"
+    assert isinstance(worker.raised, KeyboardInterrupt), (worker.result, worker.raised)
     assert stages == ["generating", "failed"]

@@ -15,8 +15,10 @@ Every test here talks to a REAL :class:`RemoteAccessServer` over real
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,7 +33,6 @@ from typing import Any
 import pytest
 from websockets.asyncio.client import connect
 
-import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
 from kiss.server.explorer import (
     DIR_LISTING_MAX_ENTRIES,
@@ -45,8 +46,35 @@ from kiss.server.explorer import (
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import is_root, posix_only
 from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    find_free_port,
+    no_verify_ssl,
+    redirect_persistence,
+    restore_persistence,
+)
+
+
+def _wait_past(path: Path, probes: Path) -> None:
+    """Return once a file written now gets later timestamps than *path* has.
+
+    A new file is created in the folder *probes* until its modification
+    and change times both pass *path*'s (a file system of coarse
+    timestamps takes up to its resolution; a fresh file each time, as
+    where ``st_ctime`` is the creation time a rewrite never advances
+    it); the test is skipped when none does within 5 seconds.
+    """
+    then = path.stat()
+    deadline = time.monotonic() + 5
+    attempt = 0
+    while time.monotonic() < deadline:
+        attempt += 1
+        probe = probes / f"probe-{attempt}"
+        probe.write_text("probe")
+        now = probe.stat()
+        if now.st_mtime_ns > then.st_mtime_ns and now.st_ctime_ns > then.st_ctime_ns:
+            return
+        time.sleep(0.01)
+    pytest.skip("the file system gives files written apart the same timestamps")
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -142,21 +170,31 @@ def build_repo(repo: Path) -> dict[str, str]:
 
 
 class ExplorerHarness:
-    """A real RemoteAccessServer whose work dir is a real git repository."""
+    """A real RemoteAccessServer whose work dir is a real git repository.
+
+    Every resource registers its own undo on ``_cleanup`` as soon as it
+    is taken, so a construction that fails part-way unwinds what it
+    took (and :meth:`stop` unwinds it all), in reverse order.
+    """
 
     def __init__(self) -> None:
+        self._cleanup = contextlib.ExitStack()
+        try:
+            self._start()
+        except BaseException:
+            self._cleanup.close()
+            raise
+
+    def _start(self) -> None:
         # Canonical (symlink-free): the daemon reports paths it has
         # resolved (fileContent/fileSaved, git worktree roots), so a
         # symlinked temp dir (macOS /var -> /private/var) would make
         # the paths tests compare differ from the ones they created.
         self.tmpdir = os.path.realpath(tempfile.mkdtemp(prefix="kiss-explorer-scm-"))
+        self._cleanup.callback(shutil.rmtree, self.tmpdir, ignore_errors=True)
         tmp = Path(self.tmpdir)
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = tmp / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
+        self._cleanup.callback(restore_persistence, redirect_persistence(tmp))
+        self._cleanup.callback(_restore_config_paths, vc.CONFIG_DIR, vc.CONFIG_PATH)
         vc.CONFIG_DIR = tmp / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
 
@@ -193,48 +231,58 @@ class ExplorerHarness:
         self._thread = threading.Thread(
             target=self.loop.run_forever, daemon=True,
         )
+        self._cleanup.callback(self._close_loop)
         self._thread.start()
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_async(), self.loop,
-        ).result(60)
+        # Join the work the loop started in threads (status probes)
+        # before the loop closes under it; registered before the server
+        # so it runs after the server's stop.
+        self._cleanup.callback(self.run, self.loop.shutdown_default_executor())
+        # Registered before the start: one that fails part-way is stopped too.
+        self._cleanup.callback(self.run, self.server.stop_async())
+        self.run(self.server.start_async())
+
+    def _close_loop(self) -> None:
+        """Stop the loop's thread and close the loop once it has stopped."""
+        if self._thread.is_alive():
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self._thread.join(timeout=30)
+        if not self.loop.is_running():
+            self.loop.close()
 
     def run(self, coro: Coroutine[Any, Any, Any]) -> Any:
-        """Run *coro* on the server loop and return its result."""
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(60)
+        """Run *coro* on the server loop and return its result.
+
+        Raises:
+            TimeoutError: *coro* ran 60 s; it is cancelled on the loop
+                first, so it does not go on beside later tests.
+        """
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        try:
+            return future.result(60)
+        except TimeoutError:
+            future.cancel()
+            raise
 
     def stop(self) -> None:
         """Stop the server, its loop, and restore redirected globals."""
-        try:
-            try:
-                asyncio.run_coroutine_threadsafe(
-                    self.server.stop_async(), self.loop,
-                ).result(60)
-            finally:
-                # Join the work the loop started in threads (status probes)
-                # before the loop closes under it.
-                asyncio.run_coroutine_threadsafe(
-                    self.loop.shutdown_default_executor(), self.loop,
-                ).result(60)
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self._thread.join(timeout=30)
-            self.loop.close()
-            close_db()
-            th._DB_PATH, th._KISS_DIR = self._saved_persistence
-            vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self._cleanup.close()
+
+
+def _restore_config_paths(config_dir: Path, config_path: Path) -> None:
+    """Point ``user_config`` back at *config_dir* and *config_path*."""
+    vc.CONFIG_DIR, vc.CONFIG_PATH = config_dir, config_path
 
 
 _LONG_REPO_COMMITS = GIT_LOG_MAX_LIMIT + 5
 
 
-def _long_repo(harness: ExplorerHarness) -> Path:
+@pytest.fixture(scope="module")
+def long_repo(harness: ExplorerHarness) -> Path:
     """A repository with more commits than the gitLog hard cap (built
     once per module, on first use, through ``git fast-import`` so the
-    500+ commits take well under a second)."""
+    500+ commits take well under a second).  A build that fails is
+    reported to every test that asks for it, never reused half-built."""
     repo = Path(harness.tmpdir) / "long-repo"
-    if repo.exists():
-        return repo
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
     stream = []
@@ -270,16 +318,16 @@ async def _ws_request(
     harness: ExplorerHarness, payload: dict, reply_type: str,
 ) -> dict:
     """Authenticate over wss://, send *payload*, return the first
-    *reply_type* event."""
-    async with connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
+    *reply_type* event, all within one 30-second deadline."""
+    async with asyncio.timeout(30), connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
         await ws.send(json.dumps({"type": "auth", "password": ""}))
         while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
+            msg = json.loads(await ws.recv())
             if msg.get("type") == "auth_ok":
                 break
         await ws.send(json.dumps(payload))
         while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
+            msg = json.loads(await ws.recv())
             if msg.get("type") == reply_type:
                 reply: dict = msg
                 return reply
@@ -475,24 +523,26 @@ class TestListDirectorySort:
     def test_created_is_the_birth_time_where_the_file_system_has_one(
         self, tmp_path: Path,
     ) -> None:
+        listed = tmp_path / "listed"
+        listed.mkdir()
         for name in ("first.txt", "second.txt", "third.txt"):
-            (tmp_path / name).write_text(name)
-            time.sleep(0.05)
+            (listed / name).write_text(name)
+            _wait_past(listed / name, tmp_path)
         # Rewritten, the oldest file is the last modified and the last
         # changed; it was still born first.
-        oldest = tmp_path / "first.txt"
+        oldest = listed / "first.txt"
         oldest.write_text("rewritten")
         rewritten_last = ["second.txt", "third.txt", "first.txt"]
-        assert self._names(tmp_path, "modified-asc") == rewritten_last
+        assert self._names(listed, "modified-asc") == rewritten_last
         born = birth_time(str(oldest), oldest.stat())
         if born is None:
             # No birth time on this file system: the change time stands in.
-            assert self._names(tmp_path, "created-asc") == rewritten_last
+            assert self._names(listed, "created-asc") == rewritten_last
             return
         assert born < oldest.stat().st_mtime
         by_birth = ["first.txt", "second.txt", "third.txt"]
-        assert self._names(tmp_path, "created-asc") == by_birth
-        assert self._names(tmp_path, "created-desc") == by_birth[::-1]
+        assert self._names(listed, "created-asc") == by_birth
+        assert self._names(listed, "created-desc") == by_birth[::-1]
 
     @pytest.mark.skipif(sys.platform != "linux", reason="procfs records no birth time")
     def test_files_without_a_birth_time_are_still_listed(self, tmp_path: Path) -> None:
@@ -550,12 +600,13 @@ class TestGitStatus:
     ) -> None:
         # dir/nested.py is staged as modified; modify it again unstaged.
         target = harness.work_dir / "dir" / "nested.py"
-        original = target.read_text()
-        target.write_text("x = 3\n")
+        # Bytes: the shared tree is put back as it was, line endings too.
+        original = target.read_bytes()
+        target.write_bytes(b"x = 3\n")
         try:
             reply = _request(harness, {"type": "gitStatus"}, "gitStatus")
         finally:
-            target.write_text(original)
+            target.write_bytes(original)
         groups = sorted(
             c["group"] for c in reply["changes"] if c["path"] == "dir/nested.py"
         )
@@ -669,20 +720,18 @@ class TestGitLog:
         assert reply["commits"][0]["sha"] == harness.shas["merge"]
 
     @pytest.mark.parametrize("bad", [0, -3, True, "5", None, 2.5])
-    def test_invalid_limit_falls_back_to_default(self, harness, bad) -> None:
+    def test_invalid_limit_falls_back_to_default(self, harness, long_repo, bad) -> None:
         """Junk limits fall back to the default, which really is 50: a
         repository with more commits than that is cut at 50."""
-        long_repo = _long_repo(harness)
         reply = _request(
             harness, {"type": "gitLog", "workDir": str(long_repo), "limit": bad},
             "gitLog",
         )
         assert len(reply["commits"]) == GIT_LOG_DEFAULT_LIMIT
 
-    def test_huge_limit_is_clamped(self, harness) -> None:
+    def test_huge_limit_is_clamped(self, harness, long_repo) -> None:
         """A limit above the cap returns at most GIT_LOG_MAX_LIMIT commits,
         and a limit between default and cap is honoured as given."""
-        long_repo = _long_repo(harness)
         reply = _request(
             harness,
             {"type": "gitLog", "workDir": str(long_repo),
@@ -761,13 +810,13 @@ class TestGitLog:
             "    --) break;;\n"
             "  esac\n"
             "done\n"
-            f"exec {real_git} \"$@\"\n"
+            f"exec {shlex.quote(real_git)} \"$@\"\n"
         )
         shim.chmod(0o755)
         monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
         assert subprocess.run(
             ["git", "log", "--diff-merges=first-parent", "-1"],
-            capture_output=True, text=True, cwd=harness.work_dir,
+            capture_output=True, text=True, cwd=harness.work_dir, timeout=60,
         ).returncode == 129
         legacy = git_log(str(harness.work_dir), 20)
         assert legacy == modern

@@ -27,7 +27,9 @@
 # the profile when the PC has none: it downloads uv, Python, the Python
 # packages and Chromium (about 1 GB, so the PC must be online), builds
 # the app in %USERPROFILE%\.kiss\kiss, starts the kiss-web daemon and
-# opens the app's window.  "KISS-Sorcar-Setup.exe /S" installs without a
+# opens the app's window.  The app is installed compiled, and install.sh
+# deletes the unpacked sources when it is done: of kiss_pkg only the
+# uninstaller stays.  "KISS-Sorcar-Setup.exe /S" installs without a
 # window.  The uninstaller it registers (Settings > Apps) removes the app
 # and keeps the user's settings and history.
 #

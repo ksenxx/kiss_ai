@@ -129,6 +129,7 @@ from kiss.agents.sorcar.agent_dispatch import _parent_model_config
 from kiss.agents.sorcar.sorcar_agent import _attribute_side_agent_usage, side_call_binding
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import ModelRefusalError, OutputCapError
+from kiss.core.utils import atomic_write_text, read_text_waiting_for_writer
 from kiss.server.agent_state import current_agent
 
 SECTION_HEADING = "## GEPA: reflective text evolution on a Pareto frontier"
@@ -336,13 +337,19 @@ def markdown(value: Any, level: int = 3) -> str:
 
 
 def reflection_prompt(text: str, records: list[dict[str, Any]]) -> str:
-    """Return the official reflection prompt for *text* and the *records* of a minibatch."""
+    """Return the official reflection prompt for *text* and the *records* of a minibatch.
+
+    Each slot of the template is filled once: a ``<side_info>`` in *text*
+    was the slot of the records too when the slots were replaced in turn.
+    """
     examples = "\n\n".join(
         f"# Example {n}\n"
         + "".join(f"## {key}\n{markdown(value)}" for key, value in record.items())
         for n, record in enumerate(records, 1)
     )
-    return REFLECTION_PROMPT.replace("<curr_param>", text).replace("<side_info>", examples)
+    head, rest = REFLECTION_PROMPT.split("<curr_param>")
+    middle, tail = rest.split("<side_info>")
+    return head + text + middle + examples + tail
 
 
 def proposal(reply: str, cut: bool = False) -> str:
@@ -416,10 +423,12 @@ def reflect(text_file: str, records_file: str, new_text_file: str, model: str = 
     if caller is None:
         return "Error: reflect is a tool of a running /gepa task, called on the task's thread"
     work_dir = Path(caller.work_dir)
-    records = json.loads((work_dir / records_file).read_text())
+    # Regular files only: the open of a named pipe that nobody writes never returns.
+    records = json.loads(read_text_waiting_for_writer(work_dir / records_file, regular_only=True))
     if not records:
         return "no proposal: the component has no records"
-    prompt = reflection_prompt((work_dir / text_file).read_text(), records)
+    current = read_text_waiting_for_writer(work_dir / text_file, regular_only=True)
+    prompt = reflection_prompt(current, records)
     name = model or caller.model_name
     config = _parent_model_config(caller, name, False) or {}
     config.pop("system_instruction", None)  # the reflection call has no system prompt
@@ -453,7 +462,8 @@ def reflect(text_file: str, records_file: str, new_text_file: str, model: str = 
         return "no proposal: the reply holds no text"
     target = work_dir / new_text_file
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text)
+    # Whole or not at all: a resumed run or a parallel evaluation reads the proposal.
+    atomic_write_text(target, text)
     return (
         f"proposal written to {target}: {len(text)} characters, from a prompt of "
         f"{len(prompt)} characters, ${reflector.budget_used:.4f}"

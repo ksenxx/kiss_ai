@@ -4,7 +4,8 @@
 # add your name here
 """Tests for worktree bugs 1–5 fixes.
 
-BUG 1: _conflict_of false positives with baseline
+BUG 1 (obsolete): ``_conflict_of`` was removed; the dirty-baseline merge
+    cases live in test_worktree_merge_conflict_dirty_baseline.py
 BUG 2: copy_dirty_state doesn't delete old file on rename
 BUG 3: stash pop failure silently loses user's dirty edits
 BUG 4 (obsolete): covered _parse_diff_hunks/_prepare_merge_view of the
@@ -18,41 +19,18 @@ BUG 5 (obsolete): covered ``_release_worktree``'s branch fallback on
 from __future__ import annotations
 
 import os
-import subprocess
 import tempfile
 from pathlib import Path
+
+import pytest
 
 from kiss.agents.sorcar.git_worktree import (
     GitWorktree,
     GitWorktreeOps,
     _git,
 )
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import seed_worktree
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ["git", "init", "-b", "main", str(path)], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True, check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True, check=True,
-    )
-    return path
 
 
 def _create_worktree(repo: Path, branch: str) -> Path:
@@ -63,27 +41,13 @@ def _create_worktree(repo: Path, branch: str) -> Path:
     return wt_dir
 
 
-def _setup_baseline(repo: Path, wt_dir: Path, branch: str) -> str:
-    """Copy dirty state into worktree and create baseline commit.
-
-    Returns the baseline commit SHA.
-    """
-    GitWorktreeOps.copy_dirty_state(repo, wt_dir)
-    GitWorktreeOps.stage_all(wt_dir)
-    GitWorktreeOps.commit_staged(wt_dir, "kiss: baseline from dirty state")
-    sha = GitWorktreeOps.head_sha(wt_dir)
-    assert sha is not None
-    GitWorktreeOps.save_baseline_commit(repo, branch, sha)
-    return sha
-
-
 class TestBug2RenameDeletesOldFile:
     """copy_dirty_state must remove the old path on renames."""
 
     def test_staged_rename_removes_old_file(self) -> None:
         """When user has a staged rename, old file is deleted from worktree."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             _git("mv", "README.md", "DOCS.md", cwd=repo)
 
             wt_dir = _create_worktree(repo, "kiss/wt-rename-1")
@@ -100,7 +64,7 @@ class TestBug2RenameDeletesOldFile:
     def test_rename_with_content_change(self) -> None:
         """Rename + modify: old deleted, new has updated content."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             _git("mv", "README.md", "DOCS.md", cwd=repo)
             (repo / "DOCS.md").write_text("# Updated docs\n")
             _git("add", "DOCS.md", cwd=repo)
@@ -114,7 +78,7 @@ class TestBug2RenameDeletesOldFile:
     def test_rename_to_subdirectory(self) -> None:
         """Rename into a subdirectory: old deleted, new created."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             (repo / "docs").mkdir()
             _git("mv", "README.md", "docs/README.md", cwd=repo)
 
@@ -135,7 +99,7 @@ class TestBug2RenameDeletesOldFile:
         """
         for staged in (True, False):
             with tempfile.TemporaryDirectory() as tmp:
-                repo = _make_repo(Path(tmp) / "repo")
+                repo = make_repo(Path(tmp) / "repo")
                 (repo / "dir").mkdir()
                 (repo / "dir" / "x").write_text("tracked x\n")
                 _git("add", "-A", cwd=repo)
@@ -162,10 +126,11 @@ class TestBug2RenameDeletesOldFile:
 class TestBug3StashPopWarning:
     """merge() includes stash-pop warning in return message."""
 
-    def test_merge_returns_stash_warning_on_conflict(self) -> None:
-        """When stash pop fails, merge() return value warns the user."""
+    @pytest.mark.parametrize("staged", [False, True], ids=["unstaged", "staged"])
+    def test_merge_returns_stash_warning_on_conflict(self, staged: bool) -> None:
+        """When stash pop fails, the merge lands and the user's edit is kept in the stash."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-stash-1"
             wt_dir = _create_worktree(repo, branch)
             GitWorktreeOps.save_original_branch(repo, branch, "main")
@@ -178,6 +143,8 @@ class TestBug3StashPopWarning:
             _git("checkout", "main", cwd=repo)
 
             (repo / "README.md").write_text("<<<conflict-marker>>>\n")
+            if staged:
+                _git("add", "README.md", cwd=repo)
 
             import kiss.agents.sorcar.persistence as th
             old_db = (th._DB_PATH, th._KISS_DIR)
@@ -197,12 +164,12 @@ class TestBug3StashPopWarning:
                 ))
 
                 result = agent.merge()
-                if "stash pop" in result.lower() or "stash" in result.lower():
-                    assert "git stash pop" in result
-                elif "conflict" in result.lower():
-                    pass
-                else:
-                    assert "Successfully merged" in result
+                assert "Successfully merged" in result, result
+                assert "git stash pop" in result, result
+                shown = _git("show", "HEAD:README.md", cwd=repo).stdout
+                assert shown == "# Agent version\n"
+                kept = _git("show", "stash@{0}:README.md", cwd=repo).stdout
+                assert kept == "<<<conflict-marker>>>\n"
             finally:
                 th._close_thread_db()
                 th._DB_PATH, th._KISS_DIR = old_db
@@ -210,7 +177,7 @@ class TestBug3StashPopWarning:
     def test_merge_success_no_stash_warning(self) -> None:
         """When stash pop succeeds, no warning in the message."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-stash-3"
             wt_dir = _create_worktree(repo, branch)
             GitWorktreeOps.save_original_branch(repo, branch, "main")
@@ -248,84 +215,3 @@ class TestBug3StashPopWarning:
                 th._close_thread_db()
                 th._DB_PATH, th._KISS_DIR = old_db
 
-
-class TestBug1ConflictDetectionBaseline:
-    """_conflict_of should NOT false-positive with baseline."""
-
-    def test_no_false_positive_with_dirty_state_baseline(self) -> None:
-        """Dirty state in baseline shouldn't trigger false conflict.
-
-        Scenario: user has dirty README.md → baseline captures it →
-        agent modifies agent.py → original branch hasn't moved.
-        Result: NO conflict (README.md is user's dirty state, not
-        a change on the original branch).
-        """
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
-
-            (repo / "README.md").write_text("# Dirty user edit\n")
-
-            branch = "kiss/wt-conflict-1"
-            wt_dir = _create_worktree(repo, branch)
-            GitWorktreeOps.save_original_branch(repo, branch, "main")
-            baseline = _setup_baseline(repo, wt_dir, branch)
-
-            (wt_dir / "agent.py").write_text("# agent\n")
-            GitWorktreeOps.stage_all(wt_dir)
-            GitWorktreeOps.commit_staged(wt_dir, "agent work")
-
-            orig_fork = f"{baseline}^"
-            orig_diff = _git(
-                "diff", "--name-only", orig_fork, "main", cwd=repo,
-            )
-            orig_files = set(orig_diff.stdout.strip().splitlines())
-            assert not orig_files
-
-            wt_diff = _git("diff", "--name-only", baseline, cwd=wt_dir)
-            wt_files = set(wt_diff.stdout.strip().splitlines())
-            assert "agent.py" in wt_files
-
-            assert not (orig_files & wt_files)
-
-    def test_real_conflict_still_detected(self) -> None:
-        """When original branch advances and touches same file as agent, conflict IS detected."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
-
-            (repo / "extra.txt").write_text("extra\n")
-            _git("add", ".", cwd=repo)
-            _git("commit", "-m", "second commit", cwd=repo)
-
-            (repo / "user.txt").write_text("user notes\n")
-
-            branch = "kiss/wt-conflict-2"
-            wt_dir = _create_worktree(repo, branch)
-            GitWorktreeOps.save_original_branch(repo, branch, "main")
-            baseline = _setup_baseline(repo, wt_dir, branch)
-
-            head_at_creation = _git(
-                "rev-parse", f"{baseline}^", cwd=wt_dir,
-            )
-            assert head_at_creation.returncode == 0
-
-            (wt_dir / "README.md").write_text("# Agent edit\n")
-            GitWorktreeOps.stage_all(wt_dir)
-            GitWorktreeOps.commit_staged(wt_dir, "agent work")
-
-            _git("checkout", "main", cwd=repo)
-            (repo / "README.md").write_text("# Main edit\n")
-            _git("add", "README.md", cwd=repo)
-            _git("commit", "-m", "main advance", cwd=repo)
-
-            orig_fork = f"{baseline}^"
-            orig_diff = _git(
-                "diff", "--name-only", orig_fork, "main", cwd=repo,
-            )
-            orig_files = set(orig_diff.stdout.strip().splitlines())
-            assert "README.md" in orig_files
-
-            wt_diff = _git("diff", "--name-only", baseline, cwd=wt_dir)
-            wt_files = set(wt_diff.stdout.strip().splitlines())
-            assert "README.md" in wt_files
-
-            assert orig_files & wt_files

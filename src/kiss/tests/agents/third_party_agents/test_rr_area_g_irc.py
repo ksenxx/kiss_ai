@@ -31,8 +31,6 @@ from kiss.agents.third_party_agents.irc.irc_sea import IRCChannelBackend, _confi
 from kiss.tests.agents.third_party_agents.irc_test_utils import IRCServer, read_lines
 from kiss.tests.agents.third_party_agents.muse_test_utils import wait_until
 
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
 
 @pytest.fixture()
 def server() -> Iterator[IRCServer]:

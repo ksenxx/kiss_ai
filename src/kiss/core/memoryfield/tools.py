@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from kiss.core import config as config_module
-from kiss.core import tool_interrupt
+from kiss.core import guest, tool_interrupt
 from kiss.core.memoryfield.index import Embedder, SearchHit, VectorIndex, embedding_text
 from kiss.core.memoryfield.pages import (
     AGENT,
@@ -157,7 +157,8 @@ def _index_and_compare(index: VectorIndex, name: str) -> list[tuple[str, float]]
     has its row: the pages returned are the closest that still exist.
     """
     index.sync(names={name})
-    existing = index.memory.page_stats()
+    with guest.store_open(index.memory.store):
+        existing = index.memory.page_stats()
     similar = index.similar_pages(name, DUPLICATE_THRESHOLD, k=index.count())
     return [pair for pair in similar if pair[0] in existing][:DUPLICATE_PAGES]
 
@@ -184,8 +185,9 @@ class MemoryTools:
             addressed as ``<name>/<page>``.  A name must follow the page
             naming rules and must not be ``"general"``.
         task_id: Id of the task these tools serve, stored as ``task`` in
-            every page it writes (its events are in history.db); empty
-            when the caller is no task.
+            every page it writes (its events are in events.db, or in
+            events.old.db once its chat is archived); empty when the
+            caller is no task.
         writer: One of :data:`WRITERS`, stored as ``writer`` in every page
             written.  Only an ``"agent"`` write sets the page's
             ``verified`` time (see :meth:`MemoryDir.write`).
@@ -318,7 +320,18 @@ class MemoryTools:
         abandoned worker finishes only its current embedding batch in the
         background (safe: the index writes each batch in its own
         transaction) and then stops, so process exit, which joins pool
-        threads, waits for at most that batch.
+        threads, waits for at most that batch.  It holds no store of a
+        guest, which may be sealed by then: the pages are listed and
+        read, the index and the memory's lock opened, and the guest's
+        key of the embedding model looked up, only in a store that is
+        open, held open for that long
+        (:func:`kiss.core.guest.store_open`), so in a sealed one the
+        worker's next step there raises: it reads nothing and makes no
+        file.  The batch it was about to embed still goes to the
+        model's provider, with text read before, where the model's
+        client was made before (none is made in a sealed store); its
+        vectors are written only if the store is open again when the
+        worker goes to write them, for a page that has not changed.
 
         Hit names come back qualified with the memory they were found in.
         A memory whose statement vectors are still being written ranks by
@@ -336,6 +349,8 @@ class MemoryTools:
 
         Raises:
             ValueError: If *memory* names no attached memory.
+            OSError: If a memory is a guest's whose store is closed (a
+                ``FileNotFoundError``; see :meth:`VectorIndex.sync`).
         """
         selected = self._selected(memory)
         cancel = threading.Event()
@@ -604,7 +619,9 @@ class MemoryTools:
         to embed for it.  The embedding request runs on a worker thread
         and is given :data:`WRITE_INDEX_SECONDS`: a failed or slow request
         costs the notice, never the write (the next search then indexes
-        the page).
+        the page).  A worker that is left behind, by a slow request or a
+        Stop, stores the row only while the store of the guest whose
+        page it is lies open, as in :meth:`search`.
 
         Returns:
             Up to :data:`DUPLICATE_PAGES` ``(page name, similarity)`` pairs

@@ -24,6 +24,7 @@ from pathlib import Path
 from shlex import quote
 from typing import Any
 
+import psutil
 import pytest
 
 from kiss.agents.seas.sh import sh_sea
@@ -57,6 +58,7 @@ from kiss.agents.sorcar.sea_settings import WORKER_DEFAULTS, SeaError
 from kiss.core import stop_signal, tool_interrupt
 from kiss.core.context_compaction import COMPACTION_START_TOKENS, STUB_PREFIX
 from kiss.core.llm_reply import LLMReply, zero_usage
+from kiss.core.processes import pid_alive
 from kiss.core.tool_verdict import ALLOW, end_run, refuse
 from kiss.tests.agents.seas.sea_contract import assert_worker_contract, tool_names
 from kiss.tests.agents.sorcar.local_model_server import (
@@ -72,7 +74,13 @@ from kiss.tests.agents.sorcar.test_cost_audit_20261023 import (
     _model_costs,
     history_db,  # noqa: F401  (the fixture)
 )
-from kiss.tests.agents.third_party_agents.recording_daemon import RecordingDaemon
+from kiss.tests.conftest import IS_WINDOWS, source_pinned_env, wait_for
+from kiss.tests.remote_daemon import start_remote_daemon
+from kiss.tests.server.parallel_agent_harness import (
+    StandInModelServer,
+    finish_response,
+    tool_call_response,
+)
 
 _SH_SEA = Path(sh_sea.__file__).resolve()
 _SKILLOPT_SEA = Path(skillopt_sea.__file__).resolve()
@@ -164,9 +172,14 @@ def test_sea_target_reads_splices_and_validates_the_prompt_constant(tmp_path: Pa
     first, last = _assigned_span(original, "SYSTEM_PROMPT")
     assert candidate_lines[: first - 1] == original_lines[: first - 1]
     assert candidate_lines[-(len(original_lines) - last) :] == original_lines[last:]
+    kept = tmp_path / "kept.txt"  # a link at the proposal's name: replaced, not written through
+    kept.write_text("kept", encoding="utf-8")
+    if not IS_WINDOWS:  # making a link takes a privilege there
+        target.proposal_path().symlink_to(kept)
     proposal = target.write_proposal("single line prompt")
     assert proposal == target.path.with_name("sh_sea.py.proposed")
     assert "'single line prompt'" in proposal.read_text(encoding="utf-8")
+    assert kept.read_text(encoding="utf-8") == "kept" and not proposal.is_symlink()
     adopted = tmp_path / "adopted" / "sh_sea.py"
     adopted.parent.mkdir()
     shutil.copy(proposal, adopted)
@@ -524,7 +537,8 @@ def test_constant_target_reads_splices_and_keeps_the_template_fields(tmp_path: P
 def test_skill_target_uses_the_whole_file_as_text(tmp_path: Path) -> None:
     """A SKILL.md is its own text and is injected as an appended system prompt."""
     skill = tmp_path / "SKILL.md"
-    skill.write_text("---\nname: demo\n---\n# Demo\nDo things.\n", encoding="utf-8")
+    original = "---\nname: demo\n---\n# Demo\nDo things.\n"
+    skill.write_text(original, encoding="utf-8")
     target = load_target(skill)
     assert isinstance(target, SkillTarget)
     assert target.kind == "skill"
@@ -536,6 +550,20 @@ def test_skill_target_uses_the_whole_file_as_text(tmp_path: Path) -> None:
     assert candidate.text() == "# New\n"
     assert target.write_proposal("# P\n").read_text(encoding="utf-8") == "# P\n"
     assert target.proposal_path() == tmp_path / "SKILL.md.proposed"
+    # A ``.proposed`` that is a link (to the skill itself) is replaced, never written through
+    # (on Windows making a link takes a privilege, so there it is a plain file).
+    target.proposal_path().unlink()
+    if not IS_WINDOWS:
+        target.proposal_path().symlink_to(skill)
+    target.write_proposal("# Q\n")
+    assert skill.read_text(encoding="utf-8") == original
+    assert not target.proposal_path().is_symlink()
+    # The target is the file as the run read it: an edit since is not proposed over.
+    skill.write_text("# Edited\n", encoding="utf-8")
+    assert target.text() == original
+    with pytest.raises(ValueError, match="changed during the run"):
+        target.write_proposal("# R\n")
+    assert target.proposal_path().read_text(encoding="utf-8") == "# Q\n"
 
 
 # --------------------------------------------------------------------------
@@ -654,6 +682,10 @@ def test_verify_grades_expect_regex_check_and_success(tmp_path: Path) -> None:
     bare = EvalTask(id="t", prompt="p")
     assert verify(bare, "", True, tmp_path) == (True, "pass")
     assert verify(bare, "", False, tmp_path) == (False, "rollout did not finish successfully")
+    # A run of "<" with no ">" after it is text, stripped in linear time (it was quadratic).
+    started = time.thread_time()
+    assert skillopt_sea.plain_text("<b>x</b>" + "<" * 200_000) == "x" + "<" * 200_000
+    assert time.thread_time() - started < 5
 
 
 def test_patches_parse_apply_and_budget() -> None:
@@ -673,6 +705,7 @@ def test_patches_parse_apply_and_budget() -> None:
     assert apply_patch(text, Patch("delete", " b", "")) == "a c"
     assert apply_patch(text, Patch("add", "zzz", "+")) is None
     assert apply_patch(text, Patch("replace", "zzz", "+")) is None
+    assert skillopt_sea._clip("whole", 0) == "\n  [... 5 characters omitted ...]\n"
     assert [edit_budget(i, 5, 4, 2) for i in range(5)] == [4, 4, 3, 2, 2]
     assert edit_budget(0, 1, 4, 2) == 4
     assert edit_budget(3, 5, 2, 2) == 2
@@ -780,7 +813,7 @@ def test_one_round_accepts_a_candidate_that_passes_more_selection_tasks(tmp_path
     assert "skipped patch with missing anchor" in log and "accepted: 1.000 > 0.500" in log
     text = format_report(report)
     assert "proposal written to" in text and "+Return the exact output." in text
-    assert skillopt_sea.status(str(out)).splitlines()[3:] == text.splitlines()[3:]
+    assert skillopt_sea.status(str(out)) == text
     # ``fresh`` leaves a proposal that is not the file this run wrote: another run's, which
     # accepted the same text for the target since and published it as a run does.
     published = proposal.read_text(encoding="utf-8")
@@ -938,6 +971,29 @@ def test_imported_trajectories_and_a_custom_env_drive_a_constant_target(tmp_path
     assert not (tmp_path / "out" / "round_02" / "train").exists()
 
 
+def test_a_candidate_whose_proposal_is_not_written_is_not_the_best(tmp_path: Path) -> None:
+    """The round that cannot publish its winner accepts nothing: the state the run saves,
+    and a resume starts from, is the text the proposal carries, and the round is played again."""
+    module = tmp_path / "harness_core.py"
+    module.write_text(_TEMPLATE_MODULE, encoding="utf-8")
+    env = {"class": f"{__name__}:MarkerEnv", "log": str(tmp_path / "env"), "marker": "Verify"}
+    tasks = [
+        {"id": "t1", "prompt": "p", "split": "train"},
+        {"id": "t2", "prompt": "q", "split": "select"},
+    ]
+    evals = _evals(tmp_path, tasks, env=env)
+    patch = {"op": "add", "anchor": "Be careful.", "text": " Verify.", "rationale": ""}
+    (tmp_path / "harness_core.py.proposed").mkdir()  # where the proposal cannot be written
+    with serve([_patches_body(patch)] * 2) as (url, requests):
+        with pytest.raises(OSError):
+            run_optimization(_config(tmp_path, module, evals, url, constant="SYSTEM_PROMPT"))
+    assert len(requests) == 2  # the failure analyst and the ranker
+    state = json.loads((tmp_path / "out" / "state.json").read_text(encoding="utf-8"))
+    assert state["best_text"] == state["original_text"] and "proposal" not in state
+    assert state["rounds_done"] == 0 and state["history"] == []
+    assert "no candidate beat the original" in skillopt_sea.status(str(tmp_path / "out"))
+
+
 def test_second_round_resumes_and_rejects_a_tie_or_regression(tmp_path: Path) -> None:
     """Resuming continues from the accepted text; a candidate scoring <= best is buffered."""
     sea = _copy_sh_sea(tmp_path)
@@ -1024,6 +1080,7 @@ def test_second_round_resumes_and_rejects_a_tie_or_regression(tmp_path: Path) ->
     assert "no candidate beat the original" in format_report(report)
     assert not (tmp_path / "sh_sea.py.proposed").exists()
     out = tmp_path / "out"
+    assert json.loads((out / "round_01" / "proposed_patches.json").read_text()) == []
     assert sorted(p.name for p in out.iterdir()) == ["log.txt", "round_01", "state.json"]
 
     # Round 5: a different eval set in the same out_dir is another run, not a resume.
@@ -1039,16 +1096,8 @@ def test_second_round_resumes_and_rejects_a_tie_or_regression(tmp_path: Path) ->
     assert "starting over" in (out / "log.txt").read_text(encoding="utf-8")
 
 
-def test_cost_cap_crashed_rollouts_and_epoch_batches(tmp_path: Path) -> None:
-    """``max_cost`` stops before a round; a rollout exception is a failed task, not a crash."""
-    sea = _copy_sh_sea(tmp_path)
-    evals = _evals(tmp_path, [{"id": "a", "prompt": "echo alpha", "expect": ["alpha"]}])
-    with serve([finish_body("<p>x</p>")]) as (url, requests):
-        report = run_optimization(_config(tmp_path, sea, evals, url, max_cost=0.0))
-    assert requests == [] and report["rounds_done"] == 0 and report["rounds"] == []
-    assert "stopping: spent" in (tmp_path / "out" / "log.txt").read_text(encoding="utf-8")
-
-    # An unknown tool_profile makes SorcarAgent.run raise: a failed rollout, not a crash.
+def _bogus_profile_sea(tmp_path: Path) -> Path:
+    """Write a target with an unknown ``tool_profile``: its rollouts fail at once, free."""
     broken = tmp_path / "broken_sea.py"
     broken.write_text(
         """
@@ -1063,6 +1112,20 @@ class Sea(BaseSea):
 """,
         encoding="utf-8",
     )
+    return broken
+
+
+def test_cost_cap_crashed_rollouts_and_epoch_batches(tmp_path: Path) -> None:
+    """``max_cost`` stops before a round; a rollout exception is a failed task, not a crash."""
+    sea = _copy_sh_sea(tmp_path)
+    evals = _evals(tmp_path, [{"id": "a", "prompt": "echo alpha", "expect": ["alpha"]}])
+    with serve([finish_body("<p>x</p>")]) as (url, requests):
+        report = run_optimization(_config(tmp_path, sea, evals, url, max_cost=0.0))
+    assert requests == [] and report["rounds_done"] == 0 and report["rounds"] == []
+    assert "stopping: spent" in (tmp_path / "out" / "log.txt").read_text(encoding="utf-8")
+
+    # An unknown tool_profile makes SorcarAgent.run raise: a failed rollout, not a crash.
+    broken = _bogus_profile_sea(tmp_path)
     three = _evals(tmp_path, [{"id": t, "prompt": f"echo {t}", "expect": [t]} for t in "abc"])
     with serve([_patches_body()]) as (url, requests):
         report = run_optimization(
@@ -1183,8 +1246,8 @@ def test_run_rollout_sub_task_inherits_the_prompt_suffix(
     (after the SEA's ``prompt(task)`` shaped it) and hands it to
     ``SorcarAgent.run(prompt_suffix=...)``, so the dispatch inherits it
     like a daemon-run task's ``appendToPrompt``; the SEA's own suffix
-    belongs to the prompt body and is not inherited.  The dispatch is
-    read off a local daemon stand-in reached through ``KISS_SORCAR_LOCAL``.
+    belongs to the prompt body and is not inherited.  A real local daemon
+    runs the child; both agents call the same JSON/SSE model endpoint.
     """
     sea = tmp_path / "suffix_sea.py"
     sea.write_text(
@@ -1200,31 +1263,48 @@ class Sea(BaseSea):
 """,
         encoding="utf-8",
     )
-    daemon = RecordingDaemon(text="child ok", tokens=1, steps=1, chat_id="c")
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
-    # The task asks for a sub-agent in so many words: a same-family child
-    # for the caller's own task would otherwise be refused (fanout_guard).
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: dict[str, Any]) -> dict[str, Any]:
+        requests.append(request)
+        if len(requests) == 1:
+            return tool_call_response(
+                "run_agent", {"task": "child task", "agent": "", "timeout": "30"}
+            )
+        return finish_response("<p>child ok</p>" if len(requests) == 2 else "<p>done</p>")
+
+    # The task explicitly authorizes a sub-agent (the fanout guard otherwise refuses it).
     task = EvalTask(id="t", prompt="parent task: delegate to a sub-agent", expect=["done"])
-    bodies = [
-        tool_call_body("run_agent", {"task": "child task", "agent": "", "timeout": "30"}, 500),
-        finish_body("<p>done</p>", 600),
-    ]
+    monkeypatch.setenv("KISS_DISABLE_TASK_CLASSIFIER", "1")
+    home = tmp_path / "home"
+    home.mkdir()
+    model = StandInModelServer(respond)
     try:
-        with serve(bodies) as (url, requests):
-            cfg = _config(tmp_path, sea, tmp_path / "unused.json", url)
+        daemon = start_remote_daemon(
+            tmp_path / "daemon", scheduler=False, config={"classify_tasks": False},
+            env={"HOME": str(home), "USERPROFILE": str(home),
+                 "PYTHONPATH": source_pinned_env()["PYTHONPATH"]},
+        )
+        try:
+            monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.home / "sorcar-local.json"))
+            cfg = _config(tmp_path, sea, tmp_path / "unused.json", model.url)
             rollout = run_rollout(
                 SeaTarget(sea), task, cfg, tmp_path / "w1",
                 {"max_steps": 7, "prompt_suffix": "\n\nEVAL-SUFFIX"},
             )
+        finally:
+            daemon.stop()
     finally:
-        daemon.close()
+        model.stop()
     assert rollout.passed, rollout
+    assert len(requests) == 3, requests
     user = [m for m in requests[0]["messages"] if m["role"] == "user"]
     assert str(user[0]["content"]).rstrip().endswith("ROLLOUT-SUFFIX\n\nEVAL-SUFFIX")
-    (call,) = daemon.run_commands
-    assert call["prompt"] == "child task"
-    assert call["appendToPrompt"] == "\n\nEVAL-SUFFIX"
-    assert "child ok" in str(requests[1]["messages"][-1]["content"])
+    child = [m for m in requests[1]["messages"] if m["role"] == "user"]
+    child_prompt = str(child[0]["content"])
+    assert "child task" in child_prompt and child_prompt.count("EVAL-SUFFIX") == 1
+    assert "ROLLOUT-SUFFIX" not in child_prompt
+    assert "child ok" in str(requests[2]["messages"][-1]["content"])
 
 
 def test_missing_split_is_an_error(tmp_path: Path) -> None:
@@ -1417,16 +1497,7 @@ def test_analyst_spend_is_charged_to_the_task_under_the_optimizer_model(tmp_path
     th._save_task_extra({"cost": 1.0, "tokens": 1_000, "steps": 1}, task_id=task_id)
     parent = ChatSorcarAgent("skillopt-spend-test")
     parent._last_task_id = task_id
-    broken = tmp_path / "broken_sea.py"  # its rollouts fail at once and cost nothing
-    broken.write_text(
-        "from kiss.agents.seas.base.base_sea import BaseSea\n\n"
-        "class Sea(BaseSea):\n"
-        "    def system_prompt(self, system_prompt):\n"
-        "        return 'p'\n\n"
-        "    def settings(self, settings):\n"
-        "        return settings | {'tool_profile': 'bogus'}\n",
-        encoding="utf-8",
-    )
+    broken = _bogus_profile_sea(tmp_path)
     evals = _evals(tmp_path, [{"id": "a", "prompt": "echo a", "expect": ["a"]}])
     with serve([_patches_body()]) as (url, requests):
         run_optimization(_config(tmp_path, broken, evals, url, epochs=1, batch_size=1), parent)
@@ -1473,10 +1544,7 @@ def _gated_handler(held: int) -> Any:
 
 def _wait_for(path: Path) -> None:
     """Wait until *path* exists, a minute at most."""
-    deadline = time.monotonic() + 60
-    while not path.exists():
-        assert time.monotonic() < deadline, f"{path} did not appear"
-        time.sleep(0.02)
+    assert wait_for(path.exists, timeout=60), f"{path} did not appear"
 
 
 def _run_in_a_tool_call(stop: threading.Event, outcome: list[Any], fn: Any, *args: Any) -> None:
@@ -1548,25 +1616,85 @@ def test_a_stop_ends_the_batch_at_once_and_the_next_run_plays_the_round_again(
 
 
 def test_a_stop_kills_the_setup_or_the_check_that_is_running(tmp_path: Path) -> None:
-    """A task's command does not hold a stopped batch for as long as it likes to run."""
+    """A task's command does not hold a stopped batch for as long as it likes to run.
+
+    Each command publishes its process id and waits on its own release gate.  The Stop
+    must kill that live process while its gate is still closed, not await a normal exit.
+    """
     target = load_target(_copy_sh_sea(tmp_path))
     work = tmp_path / "work"
-    setup = "touch started; sleep 20; touch late"
-    slow = EvalTask(id="slow", prompt="p", setup=setup, check="sleep 20")
-    stop = threading.Event()
+    # Under Git bash ``$$`` is the MSYS pid, which ``/proc/<pid>/winpid`` maps to the Windows one.
+    own_pid = "$(cat /proc/$$/winpid)" if IS_WINDOWS else "$$"
+    command = (
+        f"echo {own_pid} > {{0}}.tmp && mv {{0}}.tmp {{0}}.pid && "
+        "while [ ! -e {0}.release ]; do sleep 0.05; done"
+    )
+    slow = EvalTask(
+        id="slow", prompt="p", setup=command.format("setup"), check=command.format("check")
+    )
     outcome: list[Any] = []
-    began = time.monotonic()
     with serve([finish_body("<p>x</p>")]) as (url, requests):
         cfg = _config(tmp_path, target.path, tmp_path / "unused.json", url)
-        for call in ((run_rollout, target, slow, cfg, work), (verify, slow, "", True, work)):
+        calls = {
+            "setup": (run_rollout, target, slow, cfg, work),
+            "check": (verify, slow, "", True, work),
+        }
+        for name, call in calls.items():
+            stop = threading.Event()
             thread = threading.Thread(target=_run_in_a_tool_call, args=(stop, outcome, *call))
+            release = work / f"{name}.release"
             thread.start()
-            _wait_for(work / "started")
-            stop.set()
-            thread.join(60)
+            try:
+                _wait_for(work / f"{name}.pid")
+                pid = int((work / f"{name}.pid").read_text())
+                assert pid_alive(pid), f"the {name} exited before Stop"
+                stop.set()
+                thread.join(60)
+                assert not thread.is_alive(), f"the Stop did not end the {name}"
+                assert not release.exists() and not pid_alive(pid), name
+            finally:
+                stop.set()
+                try:
+                    release.touch()
+                finally:
+                    thread.join(60)
+                    assert not thread.is_alive(), f"the {name} worker did not drain"
     assert outcome[0].error == "stopped" and outcome[0].cost == 0.0 and requests == []
     assert isinstance(outcome[1], subprocess.TimeoutExpired)
-    assert time.monotonic() - began < 15 and not (work / "late").exists()
+    assert outcome[1].cmd == slow.check
+
+
+def test_a_stop_kills_a_regex_search_that_backtracks(tmp_path: Path) -> None:
+    """An ``expect_regex`` that backtracks for minutes holds neither the Stop nor the process."""
+    task = EvalTask(id="t", prompt="p", expect_regex="^(a+)+$")
+    stop = threading.Event()
+    outcome: list[Any] = []
+    args = (stop, outcome, verify, task, "a" * 30 + "!", True, tmp_path)
+    thread = threading.Thread(target=_run_in_a_tool_call, args=args, daemon=True)
+    thread.start()
+    try:
+        child = _regex_child()
+    finally:
+        stop.set()
+        thread.join(30)
+    assert not thread.is_alive(), "the Stop did not end the regex search"
+    assert isinstance(outcome[0], subprocess.TimeoutExpired), outcome
+    assert "expect_regex '^(a+)+$'" in str(outcome[0])
+    assert not child.is_running()
+
+
+def _regex_child() -> psutil.Process:
+    """Wait, a minute at most, for the child of this process that searches an ``expect_regex``."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        for child in psutil.Process().children():
+            try:
+                if skillopt_sea._REGEX_SEARCH in child.cmdline():
+                    return child
+            except psutil.Error:  # a child that ended meanwhile
+                continue
+        time.sleep(0.02)
+    raise AssertionError("no regex search started")
 
 
 @pytest.mark.parametrize("when", ["before the run", "while a setup runs"])
@@ -1602,9 +1730,11 @@ import time
 
 from kiss.agents.seas.base.base_sea import BaseSea
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+
 
 def note(hook: str) -> None:
-    with open('TMP/hooks.log', 'a') as log:
+    with open(os.path.join(HERE, 'hooks.log'), 'a') as log:
         log.write(hook + '\\n')
 
 
@@ -1622,8 +1752,8 @@ class Sea(BaseSea):
 
     def prompt(self, prompt):
         note('prompt')
-        open('TMP/prompt.held', 'w').close()
-        while not os.path.exists('TMP/gate'):
+        open(os.path.join(HERE, 'prompt.held'), 'w').close()
+        while not os.path.exists(os.path.join(HERE, 'gate')):
             time.sleep(0.02)
         return prompt
 """
@@ -1633,8 +1763,7 @@ def test_a_stop_starts_no_agent_after_the_prompt_hook_and_no_command(tmp_path: P
     """A Stop pressed while the target's ``prompt()`` runs is seen before the agent starts:
     none of its other hooks is called after it.  And no check is started after a Stop."""
     sea = tmp_path / "gated_sea.py"
-    # ``as_posix``: the path goes into string literals, where ``C:\Users`` is a bad escape
-    sea.write_text(_GATED_PROMPT_SEA.replace("TMP", tmp_path.as_posix()), encoding="utf-8")
+    sea.write_text(_GATED_PROMPT_SEA, encoding="utf-8")
     check = EvalTask(id="b", prompt="p", check="touch checked")
     stop = threading.Event()
     outcome: list[Any] = []
@@ -1793,6 +1922,10 @@ except KeyboardInterrupt:
 """
 
 
+# A batch whose worker thread cannot be started (``RuntimeError: can't start new thread``)
+# cancels the rollouts no worker took, so it leases ``<work_root>.live`` only for those
+# running.  That failure is not driven here: it needs the process's thread limit exhausted
+# while the test runs, which other processes of the same user make nondeterministic.
 def test_a_rollout_left_running_does_not_keep_its_process_from_exiting(tmp_path: Path) -> None:
     """The process of a stopped run exits while the tool that ignored the Stop is still held.
 
@@ -1804,6 +1937,7 @@ def test_a_rollout_left_running_does_not_keep_its_process_from_exiting(tmp_path:
     with serve(script) as (url, _):
         child = subprocess.run(
             [sys.executable, "-c", _STOPPED_CHILD, str(tmp_path), url, MODEL],
+            env=source_pinned_env(),
             capture_output=True,
             text=True,
             timeout=skillopt_sea.STOP_GRACE_SECONDS + 90,
@@ -1838,6 +1972,46 @@ def test_a_setup_or_a_check_that_fails_is_a_failed_rollout_of_a_batch_that_goes_
     ]
     assert [r["cost"] > 0 for r in rollouts] == [True, False, True]
     assert report["total_cost"] > rollouts[0]["cost"] + rollouts[2]["cost"]
+
+    # A task whose work directory cannot be made, or whose prompt the target cannot
+    # shape, is a failed rollout too: its batch's other rollouts are not lost with it.
+    picky = tmp_path / "picky_sea.py"
+    picky.write_text(_PICKY_SEA, encoding="utf-8")
+    root = tmp_path / "batch"
+    root.mkdir()
+    (root / "blocked").write_text("a file", encoding="utf-8")
+    batch = [
+        EvalTask(id="ok", prompt="echo ok", expect=["ok"]),
+        EvalTask(id="blocked", prompt="echo ok"),
+        EvalTask(id="refused", prompt="refuse"),
+    ]
+    with serve([finish_body("<p>ok</p>")]) as (url, requests):
+        cfg = _config(tmp_path, picky, evals, url)
+        results = InProcessEnv().rollouts(load_target(picky), batch, cfg, root)
+    assert [(r.passed, r.verdict.split(":")[0]) for r in results] == [
+        (True, "pass"),
+        (False, "setup failed"),
+        (False, "rollout could not start"),
+    ]
+    assert results[0].cost > 0 and len(requests) == 1
+
+
+_PICKY_SEA = """
+from kiss.agents.seas.base.base_sea import BaseSea
+
+
+class Sea(BaseSea):
+    def system_prompt(self, system_prompt):
+        return 'p'
+
+    def settings(self, settings):
+        return settings | {'tool_profile': 'none'}
+
+    def prompt(self, prompt):
+        if prompt == 'refuse':
+            raise RuntimeError('no prompt for this task')
+        return prompt
+"""
 
 
 @pytest.mark.parametrize("same_path", [True, False])
@@ -1890,7 +2064,7 @@ def test_fresh_removes_what_the_earlier_run_made_and_nothing_else(tmp_path: Path
     assert sorted(p.name for p in out.iterdir()) == names
     assert [sorted(p.name for p in (out / name).iterdir()) for name in others] == [["mine.txt"]] * 3
     assert (out / "log.txt").read_text(encoding="utf-8") == "someone else's\n"
-    assert len((out / "log_2.txt").read_text(encoding="utf-8").splitlines()) == 2  # the last run's
+    assert len((out / "log_2.txt").read_text(encoding="utf-8").splitlines()) == 3  # the last run's
     (out / "state.json").write_text("[]", encoding="utf-8")  # not a run's: someone else's file
     with pytest.raises(ValueError, match="not the state of a SkillOpt run"):
         run_optimization(cfg)
@@ -1903,12 +2077,38 @@ def test_fresh_removes_what_the_earlier_run_made_and_nothing_else(tmp_path: Path
     resumed = _config(tmp_path, sea, evals, "http://unused", max_cost=0.0, out_dir=other)
     skillopt_sea.Optimizer(resumed)
     state = json.loads((other / "state.json").read_text(encoding="utf-8"))
-    assert state.pop("made") == ["log.txt"] and (other / "log.txt").read_text() == ""
-    (other / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    assert state.pop("made") == ["log.txt"]
+    assert (other / "log.txt").read_text() == f"skillopt run {state['run']}\n"
+    kept = tmp_path / "kept.json"  # the state behind a link: read through it, never written
+    kept.write_text(json.dumps(state), encoding="utf-8")
+    (other / "state.json").unlink()
+    if IS_WINDOWS:  # making a link takes a privilege there: the state is a plain file
+        shutil.copy(kept, other / "state.json")
+    else:
+        (other / "state.json").symlink_to(kept)
     (other / "log.txt").write_text("someone else's\n", encoding="utf-8")
     assert run_optimization(resumed)["rounds_done"] == 0
+    assert json.loads(kept.read_text()) == state and not (other / "state.json").is_symlink()
     assert (other / "log.txt").read_text(encoding="utf-8") == "someone else's\n"
-    assert len((other / "log_2.txt").read_text(encoding="utf-8").splitlines()) == 2
+    assert len((other / "log_2.txt").read_text(encoding="utf-8").splitlines()) == 3
+
+    # Nor is what was put in the place of a round or a log the run made: it stays.
+    third = tmp_path / "third"
+    with serve([finish_body("<p>a</p>"), _patches_body()]) as (url, _):
+        run_optimization(_config(tmp_path, sea, evals, url, out_dir=third))
+    for name in ("round_01", "log.txt"):
+        (third / name).rename(third / f"moved_{name}")
+    (third / "round_01").mkdir()
+    (third / "round_01" / "mine.txt").write_text("keep", encoding="utf-8")
+    (third / "log.txt").write_text("someone else's\n", encoding="utf-8")
+    idle = _config(tmp_path, sea, evals, "http://unused", max_cost=0.0, out_dir=third)
+    run_optimization(idle)
+    assert (third / "round_01" / "mine.txt").read_text(encoding="utf-8") == "keep"
+    assert (third / "log.txt").read_text(encoding="utf-8") == "someone else's\n"
+    idle.fresh = True
+    run_optimization(idle)
+    assert (third / "round_01" / "mine.txt").exists() and (third / "moved_round_01").is_dir()
+    assert (third / "log.txt").read_text(encoding="utf-8") == "someone else's\n"
 
 
 def _save_until(optimizer: Any, done: threading.Event, saves: list[int]) -> None:
@@ -1931,8 +2131,12 @@ def test_one_run_at_a_time_per_out_dir_and_status_reads_a_whole_state(tmp_path: 
         thread.start()
         try:
             assert handler.started.wait(60)
-            (tmp_path / "link").symlink_to(tmp_path / "out")  # the same directory by another name
-            again = _config(tmp_path, sea, evals, url, max_cost=0.0, out_dir=tmp_path / "link")
+            # The same directory by another name, where making a link takes no privilege.
+            same = tmp_path / "out"
+            if not IS_WINDOWS:
+                (tmp_path / "link").symlink_to(same)
+                same = tmp_path / "link"
+            again = _config(tmp_path, sea, evals, url, max_cost=0.0, out_dir=same)
             with pytest.raises(ValueError, match="another optimization is running"):
                 run_optimization(again)
             # Another directory, the same target: the two would write one ``.proposed``.

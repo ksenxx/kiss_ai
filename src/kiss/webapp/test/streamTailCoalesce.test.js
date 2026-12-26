@@ -29,6 +29,7 @@ const {
   makePage: makeChatPage,
   send,
   stubRaf,
+  queueRaf,
   nextFrames,
   stubGeometry,
   fakeGeometry,
@@ -51,6 +52,8 @@ function makePage(opts) {
       // callback synchronously and returns 0: the flush handle stays 0,
       // so every chunk must keep the original per-event tail.
       if (opts.syncRaf) stubRaf(win);
+      // Frames that run when the test says so (queueRaf).
+      if (opts.frames) Object.assign(opts.frames, queueRaf(win));
     },
   });
 }
@@ -534,6 +537,75 @@ async function testSweepScrollsSiblingSubpanels() {
 }
 
 // --------------------------------------------------------------------
+// The sweep reads sizes where they cost the browser nothing.  The
+// frame that draws the chunks folds the older panels with them and
+// reads no size: read right after the drawing, a size has the browser
+// lay the frame out for the script.  The frame after it reads them
+// before anything else is drawn: the browser has laid the text out by
+// then.  A chunk that comes between the two is drawn after that
+// sweep and gets one of its own, and a stream that pauses asks for no
+// frame.
+// --------------------------------------------------------------------
+
+function testSweepReadsSizesInTheFrameAfterTheDraw() {
+  const frames = {};
+  const {win, posted} = makePage({frames});
+  const O = win.document.getElementById('output');
+  fakeGeometry(O, {sh: 3000, ch: 500});
+  startRunningTask(win, posted);
+  send(win, {type: 'tool_call', name: 'Bash', command: 'make zero'});
+  send(win, {type: 'tool_call', name: 'Bash', command: 'make one'});
+  send(win, {
+    type: 'tool_call',
+    name: 'Bash',
+    command: 'make',
+    description: 'build',
+  });
+  send(win, {type: 'system_output', text: 'line one\n'});
+  while (frames.frames.length) frames.run();
+  const panels = O.querySelectorAll('.ev.tc');
+  const body = panels[2].querySelector(':scope > .tc-b');
+  const written = panels[2].querySelector('.bash-panel-content');
+  win._geoByClass['tc-b'] = {sh: 800, ch: 100};
+  // The reader left the call's own text mid-way, and opened the
+  // oldest panel by hand.
+  body.scrollTop = 10;
+  panels[0].classList.remove('collapsed');
+
+  send(win, {type: 'system_output', text: 'line two\n'});
+  frames.run();
+  assert.strictEqual(written.textContent, 'line one\nline two\n');
+  assert.ok(
+    panels[0].classList.contains('collapsed'),
+    'the frame that draws the chunk folds the older panel with it',
+  );
+  assert.strictEqual(
+    body.scrollTop,
+    10,
+    'BUG: the frame that drew the chunk read sizes right after the drawing',
+  );
+
+  // The next chunk comes before the next frame: that frame sweeps
+  // what the last one drew, then draws.
+  send(win, {type: 'system_output', text: 'line three\n'});
+  frames.run();
+  assert.strictEqual(body.scrollTop, 700, 'the frame after the draw sweeps');
+  assert.strictEqual(written.textContent, 'line one\nline two\nline three\n');
+  body.scrollTop = 10;
+  frames.run();
+  assert.strictEqual(
+    body.scrollTop,
+    700,
+    'BUG: a chunk drawn after a sweep got no sweep of its own',
+  );
+
+  // Nothing came since: no frame is asked for, and nothing is swept.
+  assert.strictEqual(frames.frames.length, 0, 'a paused stream asks no frame');
+  win.close();
+  console.log('  ok - the sweep reads sizes in the frame after the draw');
+}
+
+// --------------------------------------------------------------------
 // Transcript replacement (replay) cancels the pending sweep: the
 // deferred tail belongs to the outgoing transcript and must neither
 // run against the replayed one nor crash.
@@ -598,6 +670,7 @@ async function main() {
   await testChunkAfterSwitchRetargetsSweep();
   await testTaskEndFlushesPendingSweepWhileRunning();
   await testSweepScrollsSiblingSubpanels();
+  testSweepReadsSizesInTheFrameAfterTheDraw();
   await testReplayCancelsPendingSweep();
   console.log('streamTailCoalesce: all tests passed');
 }

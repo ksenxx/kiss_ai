@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -37,7 +36,7 @@ import pytest
 from kiss.core.brand import BRAND
 from kiss.core.processes import pid_alive
 from kiss.server import standalone_app
-from kiss.tests.conftest import posix_only, write_sh_stub
+from kiss.tests.conftest import posix_only, source_pinned_env, write_sh_stub
 
 pytestmark = posix_only("stub commands are sh scripts")
 
@@ -63,19 +62,26 @@ def _hanging_commands(bin_dir: Path, *names: str) -> None:
 
 
 def _stuck_probe(
-    bin_dir: Path, name: str, probe: Callable[..., Any], *args: Any, **kwargs: Any
+    bin_dir: Path, name: str, probe: Callable[..., Any], *args: Any, timeout: float = TIMEOUT
 ) -> Any:
-    """Call ``probe(*args, **kwargs)`` against the stuck stub *name*; return its result.
+    """Call ``probe(*args, timeout=timeout)`` against the stuck stub *name*; return its result.
 
-    Asserts that the stub ran and that the probe waited its whole timeout
-    for it, so a stub that failed to start (which also yields the
-    "cannot tell" value) does not pass for a stuck one.
+    Asserts that the stub ran during the call and that the probe waited
+    its whole *timeout* for it, and not much longer, so a stub that
+    failed to start (which also yields the "cannot tell" value) does
+    not pass for a stuck one.  A probe whose timeout is the product's
+    default is called without one (*timeout* is then that default).
     """
+    if timeout != standalone_app.PROBE_TIMEOUT_SECS:
+        probe = partial(probe, timeout=timeout)
+    (bin_dir / f"{name}.started").unlink(missing_ok=True)
     started = time.monotonic()
-    result = probe(*args, **kwargs)
+    result = probe(*args)
     elapsed = time.monotonic() - started
     assert (bin_dir / f"{name}.started").exists(), f"the {name} stub never ran"
-    assert TIMEOUT <= elapsed < 5.0, f"{name}: waited {elapsed:.2f}s for a {TIMEOUT}s timeout"
+    assert timeout <= elapsed < timeout + 5.0, (
+        f"{name}: waited {elapsed:.2f}s for a {timeout}s timeout"
+    )
     return result
 
 
@@ -117,6 +123,7 @@ def _trickle(server: socket.socket, head: bytes, drip: bytes, hung_up: threading
     its test instead of hanging it.
     """
     with server, server.accept()[0] as conn:
+        conn.settimeout(30)  # a probe that connects and never asks ends the peer too
         conn.recv(65536)
         conn.sendall(head)
         give_up = time.monotonic() + TRICKLE_SECS
@@ -153,9 +160,11 @@ def test_a_trickled_answer_ends_at_the_probes_deadline() -> None:
         peer = threading.Thread(target=_trickle, args=(server, head, drip, hung_up), daemon=True)
         peer.start()
         started = time.monotonic()
-        answer = probe(f"http://127.0.0.1:{server.getsockname()[1]}/")
-        elapsed = time.monotonic() - started
-        peer.join(TRICKLE_SECS + 30)
+        try:
+            answer = probe(f"http://127.0.0.1:{server.getsockname()[1]}/")
+            elapsed = time.monotonic() - started
+        finally:
+            peer.join(TRICKLE_SECS + 60)
         assert answer is no_answer, f"{head!r}: answered {answer!r} after {elapsed:.2f}s"
         assert timeout <= elapsed < timeout + 3.0, f"waited {elapsed:.2f}s for a {timeout}s timeout"
         assert hung_up.is_set() and not peer.is_alive(), "the probe left its connection open"
@@ -166,10 +175,17 @@ def test_unanswering_ps_is_not_nothing_running(
 ) -> None:
     """A stale bundle is kept when ``ps`` cannot say whether a window runs from it.
 
-    The watchdog treats the same answer as "no candidate to quit".
-    Once ``ps`` answers again the bundle is replaced.
+    The watchdog treats the same answer as "no candidate to quit": the
+    app's profile has a live holder (this process), so the question
+    reaches ``ps``.  Each probe gives up on it at the product's own
+    :data:`~kiss.server.standalone_app.PROBE_TIMEOUT_SECS`.  Once ``ps``
+    answers again the bundle is replaced.
     """
-    monkeypatch.setattr(standalone_app, "PROBE_TIMEOUT_SECS", TIMEOUT)
+    monkeypatch.setenv("KISS_HOME", str(tmp_path / "home"))
+    profile = tmp_path / "home" / standalone_app.PROFILE_DIR_NAME
+    profile.mkdir(parents=True)
+    (profile / "SingletonLock").symlink_to(f"host-{os.getpid()}")
+    assert standalone_app.app_browser_pid() == os.getpid()
     apps = tmp_path / "Applications"
     bundle = apps / f"{BRAND['product_name']}.app"
     exe_copy = bundle / "Contents" / "MacOS" / "Chromium"
@@ -178,11 +194,11 @@ def test_unanswering_ps_is_not_nothing_running(
     (bundle / "Contents" / "Frameworks").mkdir()
     icon, exe, state = tmp_path / "icon.png", tmp_path / "kiss-app", tmp_path / "state"
 
-    assert standalone_app.macos_bundle_in_use(bundle) is None
-    assert standalone_app.macos_bundle_pid(bundle) is None
-    started = time.monotonic()
-    assert standalone_app.write_macos_launcher(apps, BRAND, icon, exe, state, None) is None
-    assert time.monotonic() - started >= TIMEOUT
+    stuck_ps = partial(_stuck_probe, stuck_bin, "ps", timeout=standalone_app.PROBE_TIMEOUT_SECS)
+    assert stuck_ps(standalone_app.macos_bundle_in_use, bundle) is None
+    assert stuck_ps(standalone_app.macos_bundle_pid, bundle) is None
+    launcher = stuck_ps(standalone_app.write_macos_launcher, apps, BRAND, icon, exe, state, None)
+    assert launcher is None
     assert exe_copy.exists() and (bundle / "Contents" / "Frameworks").is_dir()
 
     (stuck_bin / "ps").unlink()  # the real ``ps`` answers again
@@ -200,7 +216,7 @@ def test_a_wait_that_never_elapses_is_a_usage_error(tmp_path: Path) -> None:
     for good.  The command runs in a child, which this test's own
     deadline kills if it does.
     """
-    env = {**os.environ, "KISS_HOME": str(tmp_path)}  # no remote-url.json there
+    env = source_pinned_env(KISS_HOME=str(tmp_path))  # no remote-url.json there
     for wait in ("nan", "inf"):
         refused = subprocess.run(
             [sys.executable, "-m", "kiss.server.standalone_app", "--wait", wait],
@@ -219,22 +235,26 @@ def test_silent_playwright_driver_cannot_hang_the_browser_lookup(
     for the driver's handshake with no deadline of its own, and
     ``kiss-app`` asks it before opening any window (``find_browser``,
     ``sandboxed``), so a driver that starts and never answers would park
-    the app for good. The real Node driver is stopped by a preload
-    module before its handshake; the product timeout is unchanged. An
+    the app for good. A preload module holds the real Node driver silent
+    before its handshake, for two minutes past the lookup's timeout, and
+    then ends it: a driver the lookup failed to stop is gone on its own,
+    so the test signals no pid it read (which may be another process's
+    by then).  The product timeout is unchanged. An
     invalid Node option then exercises an immediate driver failure.
     The lookup is cached per process:
     cleared before each question here and at the end, so the tests that
     follow ask the real driver again.
     """
+    timeout = standalone_app.PLAYWRIGHT_TIMEOUT_SECS
     pid_file = tmp_path / "node.pid"
-    preload = tmp_path / "stop-node.cjs"
+    preload = tmp_path / "silence-node.cjs"
     preload.write_text(
         f"require('node:fs').writeFileSync({json.dumps(str(pid_file))}, String(process.pid));\n"
-        "process.kill(process.pid, 'SIGSTOP');\n", encoding="utf-8",
+        "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, "
+        f"{int((timeout + 120) * 1000)});\nprocess.exit(1);\n", encoding="utf-8",
     )
     monkeypatch.delenv("PLAYWRIGHT_NODEJS_PATH", raising=False)
     monkeypatch.setenv("NODE_OPTIONS", f"--require={json.dumps(str(preload))}")
-    timeout = standalone_app.PLAYWRIGHT_TIMEOUT_SECS
     lookup = standalone_app.playwright_chromium
     lookup.cache_clear()
     try:
@@ -258,5 +278,3 @@ def test_silent_playwright_driver_cannot_hang_the_browser_lookup(
         assert elapsed < timeout, f"a dead driver took {elapsed:.2f}s to give up on"
     finally:
         lookup.cache_clear()
-        if pid_file.exists() and pid_alive(int(pid_file.read_text())):
-            os.kill(int(pid_file.read_text()), signal.SIGKILL)

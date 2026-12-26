@@ -33,7 +33,6 @@ from kiss.server.web_server import _EXECUTOR_WORKERS, RemoteAccessServer
 from kiss.tests.server.conftest import (
     FORWARDED_VISITOR,
     environ,
-    find_free_port,
     no_verify_ssl,
     redirect_persistence,
     restore_persistence,
@@ -43,19 +42,14 @@ from kiss.tests.server.conftest import (
 class TestNonAuthSecondFrame(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-auth-frame-"))
-        self._saved = redirect_persistence(self.tmp)
-        self._env = environ(KISS_HOME=str(self.tmp / "home"))
-        self._env.__enter__()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmp))
+        self.enterContext(environ(KISS_HOME=str(self.tmp / "home")))
         save_config({"remote_password": "correct-horse"})
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(host="127.0.0.1", port=self.port, work_dir=str(self.tmp))
+        self.server = RemoteAccessServer(host="127.0.0.1", port=0, work_dir=str(self.tmp))
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        self._env.__exit__(None, None, None)
-        restore_persistence(self._saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.port = self.server.port
 
     async def _replies_to(self, frames: list[dict[str, object]]) -> list[dict[str, object]]:
         """Send *frames* in turn from a relayed (non-loopback) peer; return every reply."""

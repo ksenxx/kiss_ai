@@ -10,8 +10,8 @@ configured ``system_instruction`` as the first conversation message in
 (Responses) never stores it and sends it as top-level ``instructions`` on
 every request, passing any ``role="system"`` conversation item through
 verbatim.  The Sorcar ``set_model`` tool and the ``KISSAgent`` fallback
-switch both do ``new_model.initialize("")`` and then overwrite
-``new_model.conversation`` with the old one, so:
+switch both do ``new_model.initialize("")`` and then carry the old
+conversation over with ``hand_off_conversation``, so:
 
 * v2 -> v1: the v1 request carried no system message at all.
 * v1 -> v2: the request carried ``instructions=<prompt>`` AND
@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from kiss.core.models.model import Model, hand_off_conversation
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.tests.core.models.openai_sse_harness import (
@@ -155,10 +156,10 @@ def _system_items(items: list[Any]) -> list[dict[str, Any]]:
     return [it for it in items if isinstance(it, dict) and it.get("role") == "system"]
 
 
-def _hand_off(old: Any, new: Any) -> None:
+def _hand_off(old: Model, new: Model) -> None:
     """Switch a live conversation to *new* the way ``set_model`` does."""
     new.initialize("")
-    new.conversation = old.conversation
+    hand_off_conversation(old, new)
 
 
 class TestResponsesToChatCompletions:

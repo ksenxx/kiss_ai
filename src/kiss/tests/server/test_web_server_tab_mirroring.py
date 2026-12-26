@@ -44,11 +44,12 @@ from websockets.asyncio.client import ClientConnection, connect
 
 import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
+from kiss.core.models import model_info
 from kiss.server import agent_state
 from kiss.server.tab_registry import OpenTabOutcome, TabRegistry
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import is_root, posix_only
-from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
+from kiss.tests.local_ws import LocalWriter, _generate_self_signed_cert, open_local_connection
 from kiss.tests.server.conftest import (
     find_free_port,
     no_verify_ssl,
@@ -82,16 +83,56 @@ def _tab_t_has_no_pin(snapshot: dict[str, Any]) -> bool:
     )
 
 
+def _unregister_states_since(before: list[agent_state.AgentState]) -> None:
+    """Unregister the agent states registered since *before* was snapshotted, and no other.
+
+    Ownership is by registration time on purpose: pytest runs one test
+    at a time per process, so a state registered meanwhile is this
+    test's (its daemon's, or one a subclass registered by hand with any
+    tab id or none) or one a thread of an earlier test left behind.
+    """
+    for state in agent_state.snapshot():
+        if not any(state is kept for kept in before):
+            agent_state.unregister(state.task_id, state)
+
+
+async def _close_writer(writer: LocalWriter) -> None:
+    """Close a local-socket *writer* and wait for its closing handshake."""
+    writer.close()
+    await writer.wait_closed()
+
+
+async def _end_held_run(
+    test: TabMirroringBase, released: Path, workers: list[threading.Thread],
+) -> None:
+    """Release a held SEA import, stop the daemon, then join *workers* even if the stop failed."""
+    released.touch()
+    try:
+        await test._stop_server()
+    finally:
+        for worker in workers:
+            await asyncio.to_thread(worker.join, 30)
+        test.assertFalse(any(w.is_alive() for w in workers), "the run's worker outlived the test")
+
+
 class TabMirroringBase(IsolatedAsyncioTestCase):
     """Shared harness: one real daemon, N real WSS clients."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-tab-mirror-")
-        self.saved = redirect_persistence(self.tmpdir)
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
+        # Each cleanup is registered before the step it undoes can be
+        # left half-done; they run in reverse: the daemon stops, the
+        # test's own agent states go, then persistence, config and the
+        # directory come back.
+        self.tmpdir = self.enterContext(tempfile.TemporaryDirectory(
+            prefix="kiss-tab-mirror-", ignore_cleanup_errors=True,
+        ))
+        self.addCleanup(setattr, vc, "CONFIG_PATH", vc.CONFIG_PATH)
+        self.addCleanup(setattr, vc, "CONFIG_DIR", vc.CONFIG_DIR)
         vc.CONFIG_DIR = Path(self.tmpdir) / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(th._close_thread_db)
+        self.addCleanup(_unregister_states_since, agent_state.snapshot())
 
         self.certfile = Path(self.tmpdir) / "cert.pem"
         self.keyfile = Path(self.tmpdir) / "key.pem"
@@ -99,6 +140,7 @@ class TabMirroringBase(IsolatedAsyncioTestCase):
         self.ctx = no_verify_ssl()
         self._sockets: list[ClientConnection] = []
         self.server: RemoteAccessServer | None = None
+        self.addAsyncCleanup(self._stop_server)
         await self._start_server()
 
     async def _start_server(self) -> None:
@@ -127,21 +169,11 @@ class TabMirroringBase(IsolatedAsyncioTestCase):
             await self.server.stop_async()
             self.server = None
 
-    async def asyncTearDown(self) -> None:
-        await self._stop_server()
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    async def _connect_ok(self) -> ClientConnection:
-        """Open + successfully authenticate one WSS connection."""
+    async def _connect_ok(self, **said: Any) -> ClientConnection:
+        """Open + successfully authenticate one WSS connection (*said*: more of its ``auth``)."""
         ws = await connect(self.url, ssl=self.ctx, max_size=64 * 1024 * 1024)
         self._sockets.append(ws)
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
+        await ws.send(json.dumps({"type": "auth", "password": "", **said}))
         resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
         self.assertEqual(resp["type"], "auth_ok")
         return ws
@@ -251,9 +283,12 @@ class TestTabMirroring(TabMirroringBase):
         await self._send(ws_a, {
             "type": "openTab", "tabId": "tab-x", "title": "doomed",
         })
-        self.assertIsNotNone(
-            await self._wait_for_snapshot_with(ws_b, present={"tab-x"}),
-        )
+        # Both clients past the tab-present snapshot: an absent one A
+        # takes afterwards can only be the close's, not ready's empty one.
+        for ws in (ws_a, ws_b):
+            self.assertIsNotNone(
+                await self._wait_for_snapshot_with(ws, present={"tab-x"}),
+            )
         await self._send(ws_b, {"type": "closeTab", "tabId": "tab-x"})
         snap_a = await self._wait_for_snapshot_with(ws_a, absent={"tab-x"})
         self.assertIsNotNone(
@@ -678,10 +713,13 @@ class TestTabMirroringReviewFixes(TabMirroringBase):
             ws_c = await self._connect_ok()
             await self._ready(ws_c, tab_id="tab-t")
             frames: list[dict[str, Any]] = []
-            while not frames or frames[-1].get("type") != "task_events":
-                frame = json.loads(await asyncio.wait_for(ws_c.recv(), timeout=8))
-                if _for_tab_t(frame):
-                    frames.append(frame)
+            # One deadline for the whole collection: unrelated frames
+            # must not extend it.
+            async with asyncio.timeout(30):
+                while not frames or frames[-1].get("type") != "task_events":
+                    frame = json.loads(await ws_c.recv())
+                    if _for_tab_t(frame):
+                        frames.append(frame)
             unpinned = await self._wait_for_event(
                 ws_a, "tabs_state", pred=_tab_t_has_no_pin,
             )
@@ -694,6 +732,7 @@ class TestTabMirroringReviewFixes(TabMirroringBase):
         finally:
             release.set()
             worker.join(timeout=5)
+        self.assertFalse(worker.is_alive(), "the stand-in task thread did not exit")
         self.assertEqual(frames[-1]["task"], "prompt B", "a running chat replayed a finished task")
         self.assertTrue(
             any(f.get("type") == "status" and f.get("running") for f in frames),
@@ -828,111 +867,96 @@ class TestTabMirroringReviewFixes(TabMirroringBase):
         fixed task panel of the freshly adopted tab.  It must carry the
         submitted prompt (stamped on the agent state at submit time).
         """
-        from kiss.core import config as kiss_config
-        from kiss.core.models.model_info import get_available_models
-
-        # The run must survive ``_run_task``'s model validation to
-        # reach its (slow) SEA import, so a REAL catalog model
-        # is needed.  On a keyless machine, fake one provider
-        # credential on the daemon-shared config; the run is stopped
-        # while still blocked in the tools import, so no LLM is ever
-        # actually called.
-        cfg = kiss_config.DEFAULT_CONFIG
-        saved_key = cfg.OPENAI_API_KEY
-        if not get_available_models():
-            cfg.OPENAI_API_KEY = "sk-kiss-e2e-fake"
-        try:
-            available = get_available_models()
-            self.assertTrue(available)
-            model = available[0]
-            # A SEA that blocks its import (interruptibly, with
-            # a 60 s failsafe) holds the run in the pre-history-row
-            # setup window while the late client connects.
-            tools_py = Path(self.tmpdir) / "slow_agent.py"
-            tools_py.write_text(
-                """
+        # A SEA whose import marks its entry and blocks until released
+        # holds the run in the pre-history-row setup window; it fails
+        # closed (raises) if the release never comes.
+        entered = Path(self.tmpdir) / "sea-entered"
+        released = Path(self.tmpdir) / "sea-released"
+        workers: list[threading.Thread] = []
+        # Cleanups run in reverse: the held run ends first (release,
+        # daemon stop, bounded worker joins), then the model catalog
+        # path comes back, also when ending the run failed.
+        self.addCleanup(setattr, model_info, "USER_MY_MODELS_PATH", model_info.USER_MY_MODELS_PATH)
+        self.addAsyncCleanup(_end_held_run, self, released, workers)
+        # The run must pass ``_run_task``'s model validation to reach
+        # its SEA import: a custom model on a dead local endpoint is
+        # admitted without any provider key and can never reach an LLM.
+        model_info.USER_MY_MODELS_PATH = Path(self.tmpdir) / "MY_MODELS.json"
+        model = "tab-mirror-replay-local-model"
+        self.assertIsNone(model_info.save_custom_model(
+            model, endpoint="http://127.0.0.1:9/v1", api_key="kiss-test-key",
+        ))
+        tools_py = Path(self.tmpdir) / "slow_agent.py"
+        tools_py.write_text(
+            f"""
 import time
+from pathlib import Path
 from kiss.agents.seas.base.base_sea import BaseSea
-for _ in range(1200):
+Path({str(entered)!r}).touch()
+_deadline = time.monotonic() + 60
+while not Path({str(released)!r}).exists():
+    if time.monotonic() > _deadline:
+        raise RuntimeError("the test never released the SEA import")
     time.sleep(0.05)
 class Sea(BaseSea):
     def tools(self, tools):
         return tools + []
 """,
-                encoding="utf-8",
-            )
-            tab_id = "api-panel-window"
-            ws_a = await self._connect_ok()
-            await self._ready(ws_a)
-            reader, writer = await open_local_connection(self.server)
-            try:
-                writer.write(json.dumps({
-                    "type": "run",
-                    "prompt": "Panel me during setup",
-                    "tabId": tab_id,
-                    "model": model,
-                    "workDir": self.tmpdir,
-                    "seaPath": str(tools_py),
-                    "useWorktree": False,
-                    "isParallel": False,
-                    "autoCommit": False,
-                }).encode("utf-8") + b"\n")
-                await writer.drain()
-                # The tab is registered + chat-bound synchronously
-                # before the worker thread starts; wait for the
-                # snapshot so the late client's ready is guaranteed to
-                # find the binding.
-                self.assertIsNotNone(
-                    await self._wait_for_snapshot_with(
-                        ws_a, present={tab_id},
-                    ),
-                )
+            encoding="utf-8",
+        )
+        tab_id = "api-panel-window"
+        ws_a = await self._connect_ok()
+        await self._ready(ws_a)
+        _reader, writer = await open_local_connection(self.server)
+        self.addAsyncCleanup(_close_writer, writer)
+        writer.write(json.dumps({
+            "type": "run",
+            "prompt": "Panel me during setup",
+            "tabId": tab_id,
+            "model": model,
+            "workDir": self.tmpdir,
+            "seaPath": str(tools_py),
+            "useWorktree": False,
+            "isParallel": False,
+            "autoCommit": False,
+        }).encode("utf-8") + b"\n")
+        await writer.drain()
+        # The tab is registered + chat-bound synchronously before
+        # the worker thread starts; wait for the snapshot so the
+        # late client's ready is guaranteed to find the binding.
+        self.assertIsNotNone(
+            await self._wait_for_snapshot_with(ws_a, present={tab_id}),
+        )
+        async with asyncio.timeout(30):
+            while not entered.exists():
+                await asyncio.sleep(0.05)
+        # The worker is captured while the import holds it: the run
+        # clears ``task_thread`` before its thread has returned.
+        state = agent_state.find_by_tab(tab_id)
+        assert state is not None and state.task_thread is not None
+        workers.append(state.task_thread)
 
-                ws_b = await self._connect_ok()
-                await self._ready(ws_b, tab_id=tab_id)
-                replay = await self._wait_for_event(
-                    ws_b, "task_events",
-                    pred=lambda ev: ev.get("tabId") == tab_id,
-                )
-                self.assertIsNotNone(
-                    replay,
-                    "the late client never received the running tab's "
-                    "replay",
-                )
-                assert replay is not None
-                self.assertEqual(
-                    replay.get("task"),
-                    "Panel me during setup",
-                    "the pre-history-row replay blanked the task panel "
-                    "text",
-                )
-            finally:
-                # Stop the task while it is still blocked in the tools
-                # import (the daemon force-interrupts a non-cooperating
-                # setup after ~1 s) and wait for the terminal status so
-                # teardown never overlaps a live worker — and, on a
-                # machine with real keys, no LLM call is ever made.
-                try:
-                    writer.write(json.dumps({
-                        "type": "stop", "tabId": tab_id,
-                    }).encode("utf-8") + b"\n")
-                    await writer.drain()
-                    await self._wait_for_event(
-                        ws_a, "status", timeout=15.0,
-                        pred=lambda ev: (
-                            ev.get("tabId") == tab_id
-                            and not ev.get("running", True)
-                        ),
-                    )
-                except Exception:
-                    pass
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except Exception:
-                    pass
-        finally:
-            cfg.OPENAI_API_KEY = saved_key
+        ws_b = await self._connect_ok()
+        await self._ready(ws_b, tab_id=tab_id)
+        replay = await self._wait_for_event(
+            ws_b, "task_events",
+            pred=lambda ev: ev.get("tabId") == tab_id,
+        )
+        assert replay is not None, "the late client never received the running tab's replay"
+        self.assertEqual(
+            replay.get("task"),
+            "Panel me during setup",
+            "the pre-history-row replay blanked the task panel text",
+        )
+        # Stop the run, release the import and require its terminal status.
+        writer.write(json.dumps({"type": "stop", "tabId": tab_id}).encode("utf-8") + b"\n")
+        await writer.drain()
+        released.touch()
+        done = await self._wait_for_event(
+            ws_a, "status", timeout=30.0,
+            pred=lambda ev: ev.get("tabId") == tab_id and not ev.get("running", True),
+        )
+        self.assertIsNotNone(done, "the stopped run never reported its end")
 
     @unittest.skipIf(is_root(), "root bypasses directory permissions")
     @posix_only("chmod-based directory permission denial")

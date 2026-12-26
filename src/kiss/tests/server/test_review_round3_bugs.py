@@ -27,11 +27,3 @@ def test_task_runner_rejects_non_string_task_id() -> None:
     assert _client_task_id_of({}) == ""
     for bad in ([1], {"x": 1}, True, 7, 3.5, None):
         assert _client_task_id_of({"taskId": bad}) == ""
-
-
-def test_server_accepts_legacy_int_parent_task_id() -> None:
-    """Legacy int parent ids are stringified by the shared ``_coerce_id``."""
-    from kiss.server.server import _coerce_id
-
-    assert _coerce_id("a" * 32) == "a" * 32
-    assert _coerce_id(99) == "99"

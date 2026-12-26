@@ -18,12 +18,7 @@
 const assert = require('assert');
 const {makePage, send, click, byId} = require('./simplify2_harness');
 const {sendHistory, makeRow} = require('./history_helpers');
-
-function scopedFetches(posted, tabId) {
-  return posted.filter(
-    m => m.type === 'resumeSession' && m.scoped === true && m.tabId === tabId,
-  );
-}
+const {scopedFetches} = require('./ui_antipattern_harness');
 
 /** Adopt `tab-b` (bound to chat c-b) next to the boot tab. */
 function adoptTab(win) {
@@ -84,19 +79,19 @@ function testFetchOnFirstActivationOnly() {
   const {win, posted} = makePage();
   const bootTab = adoptDeferredTab(win, '');
   assert.strictEqual(
-    scopedFetches(posted, 'tab-b').length,
+    scopedFetches(posted, ['tab-b']).length,
     0,
     'an offer for a tab not on screen is not fetched',
   );
   win._testApi.switchToTab('tab-b');
-  const fetches = scopedFetches(posted, 'tab-b');
+  const fetches = scopedFetches(posted, ['tab-b']);
   assert.strictEqual(fetches.length, 1, 'opening the tab fetches once');
   assert.strictEqual(fetches[0].chatId, 'c-b');
   assert.strictEqual(fetches[0].taskId, undefined, 'no pinned task');
   win._testApi.switchToTab(bootTab);
   win._testApi.switchToTab('tab-b');
   assert.strictEqual(
-    scopedFetches(posted, 'tab-b').length,
+    scopedFetches(posted, ['tab-b']).length,
     1,
     'a second activation does not fetch again',
   );
@@ -117,7 +112,7 @@ function testFetchOnFirstActivationOnly() {
     chatId: 'c-b',
     taskId: 't9',
   });
-  const again = scopedFetches(posted, 'tab-b');
+  const again = scopedFetches(posted, ['tab-b']);
   assert.strictEqual(
     again.length,
     2,
@@ -143,10 +138,10 @@ function testPinnedTaskAndUnknownTab() {
     taskId: '',
   });
   win._testApi.switchToTab('tab-b');
-  const fetches = scopedFetches(posted, 'tab-b');
+  const fetches = scopedFetches(posted, ['tab-b']);
   assert.strictEqual(fetches.length, 1);
   assert.strictEqual(fetches[0].taskId, 't-old');
-  assert.strictEqual(scopedFetches(posted, 'nope').length, 0);
+  assert.strictEqual(scopedFetches(posted, ['nope']).length, 0);
   win.close();
   console.log(
     '  ok - the fetch names the pinned task; unknown tabs are ignored',
@@ -167,12 +162,12 @@ function testActiveSubagentTabFetchesItsOwnOffer() {
   win._testApi.switchToTab('tab-b__sub_1');
   assert.strictEqual(win._testApi.getActiveTabId(), 'tab-b__sub_1');
   assert.strictEqual(
-    scopedFetches(posted, 'tab-b').length,
+    scopedFetches(posted, ['tab-b']).length,
     1,
     "opening the child fetches the root chat's deferred transcript",
   );
   assert.strictEqual(
-    scopedFetches(posted, 'tab-b__sub_1').length,
+    scopedFetches(posted, ['tab-b__sub_1']).length,
     0,
     'the child itself is not fetched as a deferred tab',
   );
@@ -184,7 +179,7 @@ function testActiveSubagentTabFetchesItsOwnOffer() {
     chatId: 'c-b',
     taskId: 's1',
   });
-  const own = scopedFetches(posted, 'tab-b__sub_1');
+  const own = scopedFetches(posted, ['tab-b__sub_1']);
   assert.strictEqual(own.length, 1, 'an active child fetches its own offer');
   assert.strictEqual(own[0].chatId, 'c-b');
   assert.strictEqual(own[0].taskId, 's1');
@@ -195,7 +190,7 @@ function testActiveSubagentTabFetchesItsOwnOffer() {
     chatId: 'c-b',
     taskId: '',
   });
-  assert.strictEqual(scopedFetches(posted, 'tab-b').length, 2);
+  assert.strictEqual(scopedFetches(posted, ['tab-b']).length, 2);
   win.close();
   console.log('  ok - an active sub-agent tab fetches its own offer');
 }
@@ -237,7 +232,7 @@ function testNewRunDropsThePendingFetch() {
   send(win, {type: 'clear', tabId: 'tab-b', chat_id: 'c-b'});
   send(win, {type: 'status', running: true, tabId: 'tab-b', startTs: 1});
   win._testApi.switchToTab('tab-b');
-  assert.strictEqual(scopedFetches(posted, 'tab-b').length, 0);
+  assert.strictEqual(scopedFetches(posted, ['tab-b']).length, 0);
   win.close();
   console.log('  ok - a new run drops the pending fetch');
 }

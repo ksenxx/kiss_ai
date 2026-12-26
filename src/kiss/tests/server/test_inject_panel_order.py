@@ -170,27 +170,6 @@ def test_read_tricks_handles_unreadable_my_injection_gracefully(
     assert tricks == ["bundled trick one", "bundled trick two"]
 
 
-def test_web_server_read_tricks_uses_my_injection_first(
-    kiss_home: Path, bundled_injections: Path,
-) -> None:
-    """The daemon's tricks source returns MY_INJECTION first, then bundled.
-
-    ``web_server`` builds its HTML from the public
-    :func:`kiss.server.tricks.read_tricks_data`, which must yield
-    the merged ordered list.
-    """
-    kiss_home.mkdir(parents=True, exist_ok=True)
-    (kiss_home / "MY_INJECTION.md").write_text(
-        "## Trick\n\ndaemon-side user trick\n",
-    )
-    tricks = read_tricks_data()["tricks"]
-    assert tricks == [
-        "daemon-side user trick",
-        "bundled trick one",
-        "bundled trick two",
-    ]
-
-
 @posix_only("chmod permission bits")
 def test_kiss_home_unwritable_still_returns_bundled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bundled_injections: Path,

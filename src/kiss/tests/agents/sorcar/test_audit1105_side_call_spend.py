@@ -16,15 +16,15 @@ its caller, and the SEA's trial cost counts that findings check.
 
 from __future__ import annotations
 
-import functools
 import json
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from kiss.agents.seas.coding.gate_readers import answered_findings
-from kiss.agents.sorcar import commit_message, decide_tool
+from kiss.agents.sorcar import commit_message
 from kiss.agents.sorcar import persistence as th
 from kiss.agents.sorcar.decide_tool import DEFAULT_DECISIONS_MODEL, make_decide_tool
 from kiss.agents.sorcar.sorcar_agent import (
@@ -33,7 +33,9 @@ from kiss.agents.sorcar.sorcar_agent import (
     _attribute_tts_usage,
     side_call_binding,
 )
-from kiss.core.kiss_agent import KISSAgent
+from kiss.core import config as config_module
+from kiss.core.models import decisions_model
+from kiss.core.models.model_info import calculate_cost, get_fast_model
 from kiss.tests.agents.sorcar.test_cost_audit_20261023 import (
     _llm_call,
     _model_costs,
@@ -44,6 +46,11 @@ from kiss.tests.agents.sorcar.test_decide_tool import (
     STATE,
     _decisions_server,
 )
+from kiss.tests.core.models.anthropic_sse_harness import (
+    ScriptedAnthropicServer,
+    text_message_stream,
+)
+from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
 
 FABLE = "claude-fable-5-1"
 AUDIO = "gpt-audio-1.5"
@@ -71,6 +78,12 @@ def _agent(task_id: str) -> SorcarAgent:
 def _split(task_id: str) -> dict[str, list[float]]:
     split: dict[str, list[float]] = json.loads(_model_costs(task_id))
     return split
+
+
+def _serve_decisions_at(monkeypatch: Any, base_url: str) -> None:
+    """Configure the decisions model: an OpenRouter key, and *base_url* as its endpoint."""
+    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr(decisions_model, "OPENROUTER_DECISIONS_BASE_URL", base_url)
 
 
 def _row_cost(task_id: str) -> float:
@@ -135,21 +148,21 @@ class TestSideCallRecords:
         assert _split(task) == {FABLE: [1.0, 1_000], AUDIO: [0.064, 1_000]}
 
     def test_commit_message_is_filed_under_the_fast_model(self, monkeypatch: Any) -> None:
+        """With an Anthropic key the fast model is Anthropic's; a local server answers it."""
         task = _row(finished=True)
         agent = _agent(task)
-        monkeypatch.setattr(commit_message, "get_fast_model", lambda: "claude-sonnet-5-5")
-
-        def fake_run(self: KISSAgent, **kwargs: Any) -> str:
-            assert kwargs["model_name"] == "claude-sonnet-5-5"
-            self.budget_used = 0.18
-            self.total_tokens_used = 40_000
-            return "fix: a thing"
-
-        monkeypatch.setattr(KISSAgent, "run", fake_run)
-        message = commit_message.generate_commit_message_from_diff("diff --git a b", bill_to=agent)
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "sk-test")
+        fast = get_fast_model()
+        with ScriptedAnthropicServer(text_message_stream("fix: a thing", fast)) as server:
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", server.base_url)
+            message = commit_message.generate_commit_message_from_diff(
+                "diff --git a b", bill_to=agent)
+        assert [request["model"] for request in server.requests] == [fast]
         assert message.startswith("fix: a thing")
-        assert _row_cost(task) == pytest.approx(1.18)
-        assert _split(task) == {FABLE: [1.0, 1_000], "claude-sonnet-5-5": [0.18, 40_000]}
+        cost = calculate_cost(fast, 3, 4)  # the harness turn: 3 tokens in, 4 out
+        assert cost > 0
+        assert _row_cost(task) == pytest.approx(1.0 + cost)
+        assert _split(task) == {FABLE: [1.0, 1_000], fast: [pytest.approx(cost), 7]}
 
     def test_decide_tool_is_filed_under_the_decisions_model(self) -> None:
         task = _row(finished=True)
@@ -165,16 +178,10 @@ class TestSideCallRecords:
 
 @pytest.mark.usefixtures("history_db")
 class TestGateDecideCharge:
-    def _serve_decide(self, monkeypatch: Any, base_url: str) -> None:
-        real = decide_tool.make_decide_tool
-        monkeypatch.setattr(decide_tool, "decisions_tool_available", lambda: True)
-        monkeypatch.setattr(decide_tool, "make_decide_tool", functools.partial(
-            real, model_config={"base_url": base_url, "api_key": "test-key"}))
-
     def test_answered_findings_reports_the_spend(self, monkeypatch: Any) -> None:
         spent: list[tuple[float, int]] = []
         with _decisions_server() as base_url:
-            self._serve_decide(monkeypatch, base_url)
+            _serve_decisions_at(monkeypatch, base_url)
             answered = answered_findings("summary", ["1. a finding"],
                                          lambda c, t: spent.append((c, t)))
         assert answered is not None
@@ -183,23 +190,40 @@ class TestGateDecideCharge:
 
 class TestCodingSeaFindingsCheck:
     def test_the_findings_check_spend_is_logged_and_counted_in_the_trial_cost(
-        self, monkeypatch: Any, tmp_path: Any,
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     ) -> None:
-        from types import SimpleNamespace
-
+        """An unanswered finding and its billed decision survive the real trajectory writer."""
         from kiss.agents.seas.coding import coding_sea
 
-        def fake_answered(summary: str, findings: list[str],
-                          on_usage: Any = None) -> list[bool]:
-            on_usage(0.0123, 123)
-            return [False] * len(findings)
-
-        monkeypatch.setattr(coding_sea, "answered_findings", fake_answered)
         trajectory = tmp_path / "trajectory.jsonl"
-        harness = SimpleNamespace(
-            open_findings=["1. a finding"], turns=3,
-            _log=lambda record: trajectory.open("a").write(json.dumps(record) + "\n"))
-        verdict = coding_sea.ContainerHarness.unanswered_verdict(
-            harness, {"summary_in_html": "done"})  # type: ignore[arg-type]
-        assert verdict is not None and "a finding" in verdict
+        config = tmp_path / "config.json"
+        config.write_text(json.dumps({
+            "container": "", "workdir": str(tmp_path), "prompt": "Resolve the finding.",
+            "model": FABLE, "trajectory": str(trajectory), "finish_gate": True,
+        }))
+        harness = coding_sea.ContainerHarness(str(config))
+        finding = "1. a finding"
+        harness.open_findings = [finding]
+        harness.turns = 3
+
+        def reply(_request: Request) -> Reply:
+            return Reply(json_body={
+                "model": "typesafe/jev-1.13-20260917",
+                "answers": {"f0": {"type": "noul", "noul": 0.01}},
+                "usage": {"input_tokens": 123, "output_tokens": 0, "cost": 0.0123},
+            })
+
+        with ScriptedOpenAIServer(reply) as server:
+            _serve_decisions_at(monkeypatch, server.base_url)
+            verdict = harness.unanswered_verdict({"summary_in_html": "No evidence yet."})
+        assert len(server.requests) == 1
+        question = server.requests[0].body["questions"]["f0"]
+        assert question["type"] == "noul" and finding in question["instructions"]
+        assert verdict == coding_sea.UNANSWERED_VERDICT.format(findings=finding)
+        records = [json.loads(line) for line in trajectory.read_text().splitlines()]
+        assert len(records) == 1
+        assert records[0].items() >= {
+            "event": "findings_answered", "turn": 3, "cost_usd": 0.0123, "tokens": 123,
+        }.items()
+        assert records[0]["answered"] == [False]
         assert coding_sea.review_usage(trajectory) == (pytest.approx(0.0123), 123)

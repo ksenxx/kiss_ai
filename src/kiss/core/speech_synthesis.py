@@ -31,6 +31,7 @@ import base64
 import sys
 from typing import Any
 
+from kiss.core import user_context
 from kiss.core.config import env_float
 from kiss.core.kiss_agent import KISSAgent
 
@@ -191,5 +192,8 @@ def synthesize_talk_audio(
         base64.b64decode(data)
         return data, "audio/mpeg"
     except Exception as err:  # noqa: BLE001 — talk must degrade, not raise
-        print(f"talk speech synthesis failed: {err}", file=sys.stderr, flush=True)
+        # The daemon's stderr is the machine's: of a guest's task it gets the
+        # kind of the error, whose text can quote the script.
+        told = user_context.log_error(err)
+        print(f"talk speech synthesis failed: {told}", file=sys.stderr, flush=True)
         return None

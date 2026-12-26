@@ -23,7 +23,6 @@ created under ``tmp_path``.
 from __future__ import annotations
 
 import shlex
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -37,32 +36,14 @@ from kiss.agents.sorcar.git_worktree import (
     strip_worktree_suffix,
 )
 from kiss.agents.sorcar.sorcar_agent import _WorktreeCleanupOutcome
+from kiss.tests.agents.sorcar.conftest import git as _run_git
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import seed_worktree
-
-
-def _run_git(repo: Path, *args: str) -> str:
-    """Run git in *repo*, asserting success, returning stdout."""
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    return result.stdout
 
 
 def _init_repo(tmp_path: Path) -> Path:
     """Create a git repo with one commit and return its root."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    _run_git(repo, "init")
-    _run_git(repo, "config", "user.email", "test@example.com")
-    _run_git(repo, "config", "user.name", "Test")
-    _run_git(repo, "config", "commit.gpgsign", "false")
-    (repo / "a.txt").write_text("hello\n")
-    _run_git(repo, "add", "-A")
-    _run_git(repo, "commit", "-m", "initial")
-    return repo
+    return make_repo(tmp_path / "repo", {"a.txt": "hello\n"})
 
 
 def _make_worktree(repo: Path, slug: str = "kiss_wt-test-1") -> tuple[str, Path]:

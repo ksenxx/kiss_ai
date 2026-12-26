@@ -30,6 +30,11 @@ from typing import Any
 import requests
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import (
+    drop_account_inbox,
+    sign_in_change,
+    sign_in_id,
+)
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
@@ -575,6 +580,7 @@ def _muse_authenticate(
     credential: dict[str, Any],
     channel_name: str,
     login: str,
+    started: str | None = None,
 ) -> str:
     """Enroll an already-validated Twitch credential into the Muse vault.
 
@@ -602,13 +608,16 @@ def _muse_authenticate(
         credential: The vault ``authorized_user_info`` payload.
         channel_name: Optional default channel metadata.
         login: The account login the probe reported.
+        started: The :func:`sign_in_id` a browser sign-in started at;
+            ``None`` for a hand-supplied token (:func:`_check_started`).
 
     Returns:
         JSON string with the result.
     """
     meta = {k: v for k, v in (("client_id", client_id), ("channel_name", channel_name)) if v}
     try:
-        with backend._wire_lock:
+        with sign_in_change(_config), backend._wire_lock:
+            _check_started(started)
             enroll_credential(_config.path, meta, "twitch", credential)
             wired = backend._wire_muse()
         if not wired:  # pragma: no cover - credential was just stored
@@ -662,12 +671,33 @@ def _probe_token(helix_base: str, client_id: str, access_token: str) -> tuple[st
     return str(user.get("login", "")), ""
 
 
+def _check_started(started: str | None) -> None:
+    """Refuse to store a browser sign-in when the account was cleared since it *started*.
+
+    Call under :func:`sign_in_change`, which a clear holds too, so the
+    check and the store that follows see no clear in between.  The
+    network validation runs before, outside the lock.
+
+    Args:
+        started: The :func:`sign_in_id` read when the sign-in was
+            registered; ``None`` for a change that needs no check.
+
+    Raises:
+        RuntimeError: When a clear changed the sign-in id since.
+    """
+    if started is not None and sign_in_id(_config) != started:
+        raise RuntimeError(
+            "the Twitch sign-in was cleared meanwhile; run authenticate_twitch again"
+        )
+
+
 def _legacy_authenticate(
     backend: TwitchChannelBackend,
     client_id: str,
     access_token: str,
     channel_name: str,
     client_secret: str = "",
+    started: str | None = None,
 ) -> str:
     """Validate a Twitch access token directly and write ``config.json``.
 
@@ -686,6 +716,8 @@ def _legacy_authenticate(
         access_token: OAuth2 access token.
         channel_name: Optional default channel metadata.
         client_secret: Optional app secret kept for the legacy config.
+        started: The :func:`sign_in_id` a browser sign-in started at;
+            ``None`` for a hand-supplied token (:func:`_check_started`).
 
     Returns:
         JSON string with the validation result.
@@ -698,7 +730,8 @@ def _legacy_authenticate(
         user = _account_row(result)
         if user is None:
             return json.dumps({"ok": False, "error": str(result)})
-        with backend._wire_lock:
+        with sign_in_change(_config), backend._wire_lock:
+            _check_started(started)
             _config.save(
                 {
                     "client_id": client_id,
@@ -880,7 +913,9 @@ class TwitchAgent(BaseChannelAgent):
             # The metadata the finish step needs rides on the session; the
             # stored configuration is untouched until the sign-in lands.
             session.options["channel_name"] = channel_name.strip()
-            session.register()
+            with sign_in_change(_config):  # a clear after this changes the id it records
+                session.options["sign_in"] = sign_in_id(_config)
+                session.register()
             return json.dumps(consent_required("twitch", "Twitch", session))
 
         def finish_twitch_auth() -> str:
@@ -905,6 +940,7 @@ class TwitchAgent(BaseChannelAgent):
                 return json.dumps({"ok": False, "error": f"Twitch sign-in failed: {status}"})
             grant = TokenGrant.from_session(session)
             channel_name = str(session.options.get("channel_name", ""))
+            started = str(session.options.get("sign_in", ""))
             # Validate first: a rejected token must not disturb the
             # credential that is currently in use.
             login, error = _probe_token(
@@ -919,9 +955,10 @@ class TwitchAgent(BaseChannelAgent):
                     grant.vault_credential(session.provider.token_url, session.client_id),
                     channel_name,
                     login or "",
+                    started,
                 )
             return _legacy_authenticate(
-                agent._backend, session.client_id, grant.access_token, channel_name
+                agent._backend, session.client_id, grant.access_token, channel_name, "", started
             )
 
         def clear_twitch_auth() -> str:
@@ -932,8 +969,11 @@ class TwitchAgent(BaseChannelAgent):
             """
             ConsentSession.cancel_active("twitch")
             backend = agent._backend
-            with backend._wire_lock:
+            # Under the sign-in lock, changing the sign-in id: a browser
+            # sign-in past its handoff then refuses to store (_check_started).
+            with sign_in_change(_config), backend._wire_lock:
                 clear_enrollment(_config.path, "twitch")
+                drop_account_inbox(_config)
                 backend._client_id = ""
                 backend._access_token = ""
                 backend._user_id = ""

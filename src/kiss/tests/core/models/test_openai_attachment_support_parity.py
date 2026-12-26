@@ -43,71 +43,13 @@ import pytest
 from kiss.core.models.model import Attachment
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
-from kiss.tests.core.models.openai_sse_harness import (
-    Reply,
-    Request,
-    ScriptedOpenAIServer,
+from kiss.tests.core.models.openai_sse_harness import ScriptedOpenAIServer
+from kiss.tests.core.models.test_model_config_forwarding_parity import (
+    chat_reply,
+    responses_reply,
 )
 
 _MODEL = "attachment-parity-under-test"
-
-
-def _chat_reply(request: Request) -> Reply:
-    """Answer a Chat Completions call with one short assistant message."""
-    return Reply(
-        json_body={
-            "id": "chatcmpl-attachments",
-            "object": "chat.completion",
-            "created": 0,
-            "model": _MODEL,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "ok"},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {
-                "prompt_tokens": 3,
-                "completion_tokens": 1,
-                "total_tokens": 4,
-            },
-        }
-    )
-
-
-def _responses_reply(request: Request) -> Reply:
-    """Answer a Responses call with one short assistant message."""
-    return Reply(
-        json_body={
-            "id": "resp_attachments",
-            "object": "response",
-            "created_at": 0,
-            "model": _MODEL,
-            "parallel_tool_calls": True,
-            "tool_choice": "auto",
-            "tools": [],
-            "status": "completed",
-            "output": [
-                {
-                    "type": "message",
-                    "id": "msg_1",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [
-                        {"type": "output_text", "text": "ok", "annotations": []}
-                    ],
-                }
-            ],
-            "usage": {
-                "input_tokens": 3,
-                "input_tokens_details": {"cached_tokens": 0},
-                "output_tokens": 1,
-                "output_tokens_details": {"reasoning_tokens": 0},
-                "total_tokens": 4,
-            },
-        }
-    )
 
 
 def _attachment(mime_type: str, marker: str) -> Attachment:
@@ -147,7 +89,7 @@ def chat_body_with(attachments: list[Attachment]) -> dict[str, Any]:
     Returns:
         The JSON body the local endpoint received.
     """
-    with ScriptedOpenAIServer(_chat_reply) as server:
+    with ScriptedOpenAIServer(chat_reply) as server:
         model = OpenAICompatibleModel(
             _MODEL, base_url=server.base_url, api_key="test-key"
         )
@@ -165,7 +107,7 @@ def responses_body_with(attachments: list[Attachment]) -> dict[str, Any]:
     Returns:
         The JSON body the local endpoint received.
     """
-    with ScriptedOpenAIServer(_responses_reply) as server:
+    with ScriptedOpenAIServer(responses_reply) as server:
         model = OpenAICompatibleModel2(
             _MODEL, base_url=server.base_url, api_key="test-key"
         )

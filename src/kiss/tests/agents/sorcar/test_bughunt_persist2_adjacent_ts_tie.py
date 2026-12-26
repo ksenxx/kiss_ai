@@ -26,54 +26,32 @@ patches, fakes, or test doubles.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
-from pathlib import Path
-
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.persistence import (
     _add_task,
     _get_adjacent_task_by_chat_id,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _force_equal_timestamps(self, chat_id: str, ts: float) -> None:
-        db = th._get_db()
-        with th._rw_lock.write_lock():
-            db.execute(
-                "UPDATE task_history SET timestamp = ? WHERE chat_id = ?",
-                (ts, chat_id),
-            )
-            db.commit()
+def _force_equal_timestamps(chat_id: str, ts: float) -> None:
+    db = th._get_db()
+    with th._rw_lock.write_lock():
+        db.execute(
+            "UPDATE task_history SET timestamp = ? WHERE chat_id = ?",
+            (ts, chat_id),
+        )
+        db.commit()
 
 
-class TestAdjacentNavigationWithTimestampTies(_TempDbTestBase):
+class TestAdjacentNavigationWithTimestampTies(TempDbTestBase):
     """(timestamp, id) ordering must make tied rows reachable."""
 
     def test_next_and_prev_traverse_equal_timestamps_by_id(self) -> None:
         t1, chat_id = _add_task("task one")
         t2, _ = _add_task("task two", chat_id=chat_id)
         t3, _ = _add_task("task three", chat_id=chat_id)
-        self._force_equal_timestamps(chat_id, 1000.0)
+        _force_equal_timestamps(chat_id, 1000.0)
 
         nxt = _get_adjacent_task_by_chat_id(chat_id, t1, "next")
         assert nxt is not None

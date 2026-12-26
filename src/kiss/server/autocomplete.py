@@ -25,7 +25,12 @@ from kiss.agents.sorcar.persistence import (
     _prefix_match_tasks,
 )
 from kiss.core import guest, user_context
-from kiss.core.models.model_info import MODEL_INFO, get_available_models
+from kiss.core.models.model_info import (
+    ModelInfo,
+    _callers_entry,
+    _guests_registry,
+    get_available_models,
+)
 from kiss.server import access
 from kiss.server.file_index import Picker
 from kiss.server.helpers import SUGGESTION_LIMIT as _COMPLETIONS_LIMIT
@@ -88,12 +93,6 @@ def trailing_identifier(query: str) -> str:
     return token if len(token) >= 2 else ""
 
 
-def _asker() -> access.Viewer:
-    """Return who the calling thread completes for: the guest of its context, else the owner."""
-    ctx = user_context.current()
-    return access.viewer_of({}, ctx.user if ctx is not None else "")
-
-
 def _file_usage() -> dict[str, int]:
     """Return how often each file was mentioned, for the picker of whoever is current.
 
@@ -120,10 +119,12 @@ def read_active_file_head(path: str, work_dir: str = "") -> str:
     degrades to 0 there instead of raising ``AttributeError``.
 
     A guest's file is read only where a guest may read
-    (:func:`kiss.core.guest.open_file`): in the work folder and in the
+    (:func:`kiss.core.guest.readable`): in the work folder and in the
     guest's own home.  And nobody's is read that the doors do not show
-    them (:func:`kiss.core.guest.browsable`): a system file for a
-    guest, a file of another user of the machine.
+    them (:func:`kiss.core.guest.open_shown`): a system file for a
+    guest, a file of another user of the machine.  What was opened
+    decides, so a link to such a file that a program of another user
+    put in the place of *path* a moment ago is not read either.
 
     Args:
         path: Path of the active editor file.
@@ -135,10 +136,11 @@ def read_active_file_head(path: str, work_dir: str = "") -> str:
         *path* is not a regular file or when it is not the asker's to
         read.
     """
+    full = os.path.join(work_dir, path)
     try:
-        if not guest.browsable(path, work_dir):
+        if guest.readable(full, work_dir):
             return ""
-        fd = guest.open_file(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0), work_dir)
+        fd = guest.open_shown(full, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except (OSError, ValueError, guest.Refused):  # ValueError: a NUL byte in the path
         return ""
     try:
@@ -179,21 +181,36 @@ def identifier_prefix_matches(content: str, partial: str) -> list[str]:
     ]
 
 
-def model_picker_sort_key(name: str) -> tuple[int, float]:
+def model_picker_sort_key(
+    name: str, registered: dict[str, Any] | None = None
+) -> tuple[int, float]:
     """Return the model picker's canonical sort key for *name*.
 
     Models are grouped by vendor (see
     :func:`~kiss.server.helpers.model_vendor`) with the most
     expensive model first within each vendor.  Used by the daemon's ``getModels`` reply.
+    The prices are those whoever is current is charged
+    (:func:`~kiss.core.models.model_info._callers_entry`); a custom
+    model they are kept from ranks at nothing.
 
     Args:
         name: A model name present in ``MODEL_INFO``.
+        registered: The registry (``MY_MODELS.json``) as read by a caller
+            that ranks many names by one reading of it
+            (:func:`~kiss.core.models.model_info._guests_registry`);
+            read when the name needs it, if omitted.
 
     Returns:
         ``(vendor_order, -total_price_per_1M)``.
     """
-    info = MODEL_INFO[name]
-    price = float(info.input_price_per_1M) + float(info.output_price_per_1M)
+    return _entry_sort_key(name, _callers_entry(name, registered))
+
+
+def _entry_sort_key(name: str, info: ModelInfo | None) -> tuple[int, float]:
+    """Return :func:`model_picker_sort_key` of *name* for a caller that reads the entry *info*."""
+    price = 0.0
+    if info is not None:
+        price = float(info.input_price_per_1M) + float(info.output_price_per_1M)
     return (model_vendor(name)[1], -price)
 
 
@@ -203,17 +220,19 @@ def ranked_function_calling_models() -> list[str]:
     Candidates are the currently-runnable models (a provider credential
     is configured) that support function calling, sorted by
     :func:`model_picker_sort_key` — the single business rule behind
-    the model picker.
+    the model picker.  The entry a model is kept by is the one it is
+    ranked by: each name is looked up once.
 
     Returns:
         Model names, best-vendor-first, most expensive first per vendor.
     """
-    names = [
-        name for name in get_available_models()
-        if name in MODEL_INFO and MODEL_INFO[name].is_function_calling_supported
-    ]
-    names.sort(key=model_picker_sort_key)
-    return names
+    registered = _guests_registry()
+    keys: dict[str, tuple[int, float]] = {}
+    for name in get_available_models():
+        info = _callers_entry(name, registered)
+        if info is not None and info.is_function_calling_supported:
+            keys[name] = _entry_sort_key(name, info)
+    return sorted(keys, key=keys.__getitem__)
 
 
 def _accepted_suffix(query: str, text: str) -> str:
@@ -293,6 +312,7 @@ class _AutocompleteMixin:
         snapshot_content: str | None = None,
         chat_id: str = "",
         tab_id: str = "",
+        viewer: access.Viewer | None = None,
     ) -> list[str]:
         """Return every identifier from the active file/chat context.
 
@@ -311,10 +331,11 @@ class _AutocompleteMixin:
         the leading non-token portion of the query with each
         identifier.
 
-        What is read is the asker's to read (:func:`_asker`): a guest's
-        file on disk only in the work folder of the tab *tab_id* or in
-        the guest's home, and the chat only for somebody who may read
-        all of it (a chat of which single tasks were shared gives none).
+        What is read is the asker's to read (*viewer*; whoever the
+        calling thread runs for when not given): a guest's file on disk
+        only in the work folder of the tab *tab_id* or in the guest's
+        home, and the chat only for somebody who may read all of it (a
+        chat of which single tasks were shared gives none).
         """
         partial = trailing_identifier(query)
         if not partial:
@@ -335,13 +356,14 @@ class _AutocompleteMixin:
             content = read_active_file_head(snapshot_file, work_dir)
         else:
             content = ""
-        viewer = _asker()
-        # Every row of a machine that never had a guest is its owner's:
-        # answered without a read, at every keystroke.
-        whole_chat = (viewer.owner and not viewer.others) or bool(
-            access.chat_mode(viewer, chat_id),
-        )
-        chat_text = _load_chat_context_text(chat_id) if whole_chat else ""
+        chat_text = ""
+        if chat_id:
+            if viewer is None:
+                viewer = access._caller()
+            # Every row of a machine that never had a guest is its owner's:
+            # answered without a read, at every keystroke.
+            if (viewer.owner and not viewer.others) or access.chat_mode(viewer, chat_id):
+                chat_text = _load_chat_context_text(chat_id)
         if not content and not chat_text:
             return []
         combined = content + ("\n" + chat_text if chat_text else "")
@@ -491,12 +513,12 @@ class _AutocompleteMixin:
         earlier source's ordering so e.g. a history task that
         happens to equal a trick body never appears twice.
 
-        Every source is the asker's own (:func:`_asker`: the guest
-        whose context the calling thread is in, else the owner): the
-        tasks and messages that user sent, that user's tricks, and
-        what that user may read of the active file and the chat.
+        Every source is the asker's own (the guest whose context the
+        calling thread is in, else the owner): the tasks and messages
+        that user sent, that user's tricks, and what that user may read
+        of the active file and the chat.
         """
-        viewer = _asker()
+        viewer = access._caller()
         out: list[dict[str, str]] = []
         seen: set[str] = set()
 
@@ -521,7 +543,7 @@ class _AutocompleteMixin:
                 return out
 
         for ident in self._active_file_identifier_matches(
-            query, snapshot_file, snapshot_content, chat_id, tab_id,
+            query, snapshot_file, snapshot_content, chat_id, tab_id, viewer,
         ):
             _add("identifier", ident)
             if len(out) >= _COMPLETIONS_LIMIT:
@@ -667,7 +689,8 @@ class _AutocompleteMixin:
 
         A work_dir whose covering root was never indexed is left
         alone: the first ``getFiles`` there scans it from scratch.  An
-        empty *work_dir* is the daemon-wide one, as for :meth:`_get_files`.
+        empty *work_dir* is the daemon-wide one (a task always names
+        the folder it ran in, a guest's too).
         A guest's task ends in that guest's context: the index is the
         one of the guest's own registry
         (:meth:`FileIndexRegistry.of_current`).
@@ -747,13 +770,14 @@ class _AutocompleteMixin:
         """Send file list for the ``@``-mention picker, scoped to *work_dir*.
 
         ``work_dir`` selects the directory the picker is rooted at.  An
-        empty value falls back to ``self.work_dir``: the chat page
-        stamps the active tab's ``workDir`` on the ``getFiles`` command
-        so tabs with different working directories see their own files,
-        independent of the daemon-wide default.  Each item's ``text`` is
-        the mention to insert verbatim: ``./path`` for entries of the
-        work dir, ``~/path`` for entries elsewhere below the home
-        directory (see :class:`kiss.server.file_index.Picker`).
+        empty value falls back to ``self.work_dir`` for the owner: the
+        chat page stamps the active tab's ``workDir`` on the
+        ``getFiles`` command so tabs with different working directories
+        see their own files, independent of the daemon-wide default.
+        Each item's ``text`` is the mention to insert verbatim:
+        ``./path`` for entries of the work dir, ``~/path`` for entries
+        elsewhere below the home directory (see
+        :class:`kiss.server.file_index.Picker`).
 
         Must not block the message-handling thread (H9).  When the
         index covering the work_dir is ready the reply is a few
@@ -774,7 +798,10 @@ class _AutocompleteMixin:
 
         A guest's picker is rooted where the guest may work: *work_dir*
         when it is such a folder, else the work folder of the guest's
-        home (:func:`kiss.core.guest.work_dir`).  It lists that folder
+        home (:func:`kiss.core.guest.work_dir`).  An empty value is
+        that work folder too: the daemon-wide folder is the owner's
+        choice, and the root of a guest's picker only when the guest
+        names it and may work there.  The picker lists its folder
         alone (:meth:`_picker`) and ranks without the usage counts,
         which are the owner's (:func:`_file_usage`).  The index is built
         by the worker of the asker's own registry
@@ -788,7 +815,7 @@ class _AutocompleteMixin:
         it before, in this run of the daemon or an earlier one, is
         dropped by the build queued here.
         """
-        wd = guest.work_dir(work_dir or self.work_dir)
+        wd = guest.work_dir(work_dir) or self.work_dir
         token: object = object()
         with self._state_lock:
             self._files_latest_request[conn_id] = token
@@ -845,24 +872,29 @@ class _AutocompleteMixin:
         below the home directory is served by the home index unless the
         home scan turned out to skip it (gitignored, collapsed bulk
         data), in which case the work_dir becomes a root of its own and
-        one more build round is requested with the same callback.  The
-        reply is emitted only while ``token`` is still the connection's
-        latest request; ranking happens outside ``_state_lock`` (the
-        usage read is a database query) and the token check plus
-        emission happen under it, so a superseding request's own
-        emission can never be followed by this stale one (audit0903 F5).
+        one more build round is requested with the same callback.  A
+        request that is no longer the connection's latest (``token``)
+        when its turn comes is dropped at once: every keystroke of a
+        cold picker queues one, and neither the usage read nor the
+        ranking is done for nobody.  The reply is emitted only while
+        ``token`` is still the latest; ranking happens outside
+        ``_state_lock`` (the usage read is a database query) and the
+        token check plus emission happen under it, so a superseding
+        request's own emission can never be followed by this stale one
+        (audit0903 F5).
         """
         try:
+            if not self._files_is_latest(conn_id, token):
+                return  # superseded before the worker came to it: nothing looked up
             picker = self._picker(work_dir)
+            if not self._files_is_latest(conn_id, token):
+                return  # superseded meanwhile: neither ranked nor given a second round
             if picker is None:
-                with self._state_lock:
-                    superseded = self._files_latest_request.get(conn_id) is not token
                 on_ready = functools.partial(
                     user_context.run_in, user_context.current(),
                     self._emit_indexed_files, prefix, work_dir, conn_id, tab_id, token,
                 )
-                registry = self._file_index.of_current()
-                if not superseded and not registry.ensure(work_dir, on_ready):
+                if not self._file_index.of_current().ensure(work_dir, on_ready):
                     self._release_files_token(conn_id, token)
                 return
             ranked = picker.search(prefix, _file_usage())
@@ -880,6 +912,11 @@ class _AutocompleteMixin:
             # has to complete normally (A-C1).
             logger.exception("indexed file-picker reply failed for %s", work_dir)
             self._release_files_token(conn_id, token)
+
+    def _files_is_latest(self, conn_id: str, token: object) -> bool:
+        """Whether *token* is still *conn_id*'s latest ``getFiles`` request."""
+        with self._state_lock:
+            return self._files_latest_request.get(conn_id) is token
 
     def _release_files_token(self, conn_id: str, token: object) -> None:
         """Forget *token* if it is still *conn_id*'s latest ``getFiles`` request."""

@@ -13,27 +13,13 @@ prove an oversize sdist aborts before anything is uploaded and that the build
 runs on the committed tree minus the excluded paths.
 """
 
-import subprocess
-from pathlib import Path
-
 from kiss.tests.conftest import posix_only
-
-REPO_ROOT = Path(__file__).resolve().parents[4]
-SIZE_TEST_SCRIPT = REPO_ROOT / "scripts" / "test_release_pypi_size.sh"
+from kiss.tests.scripts.shell_suite import run_suite
 
 pytestmark = posix_only("runs the bash release PyPI size suite from scripts/")
 
 
 def test_pypi_distributions_fit_and_oversize_aborts_upload() -> None:
     """The PyPI size suite must pass end to end."""
-    result = subprocess.run(
-        ["bash", str(SIZE_TEST_SCRIPT)],
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-        timeout=600,
-        check=False,
-    )
-    assert result.returncode == 0, f"PyPI size suite failed:\n{result.stdout}\n{result.stderr}"
-    assert "ALL TESTS PASSED" in result.stdout
-    assert "oversize sdist aborts publish_to_pypi before uv publish" in result.stdout
+    out = run_suite("test_release_pypi_size.sh")
+    assert "oversize sdist aborts publish_to_pypi before uv publish" in out

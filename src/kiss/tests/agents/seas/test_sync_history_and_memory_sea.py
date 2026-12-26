@@ -27,10 +27,13 @@ import sys
 import tarfile
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+import psutil
 import pytest
 
 import kiss.agents.sorcar.persistence as persistence
@@ -53,10 +56,11 @@ from kiss.agents.seas.sync_history_and_memory.sync_history_and_memory_sea import
     format_reports,
     sync_history_and_memory,
 )
-from kiss.agents.sorcar import history_columns, sea_commands
+from kiss.agents.sorcar import db_files, history_columns, sea_commands
 from kiss.agents.sorcar import machines as machine_registry
 from kiss.agents.sorcar.machines import Machine, save_machines
 from kiss.core import stop_signal
+from kiss.core.config import DEV_INSTALL_MARK
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.memoryfield.pages import MemoryDir
 from kiss.core.tool_interrupt import (
@@ -77,6 +81,7 @@ from kiss.tests.agents.seas.sea_contract import (
 )
 from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
 from kiss.tests.conftest import posix_only, wait_for
+from kiss.tests.ssh_server import SSHD, start_sshd
 
 pytestmark = posix_only("drives the engine through a bash ssh stand-in")
 
@@ -88,7 +93,9 @@ pytestmark = posix_only("drives the engine through a bash ssh stand-in")
 # real client would (exit 255); ``flaky<N>`` dies after the number of calls
 # in $FLAKY_AFTER_flaky<N>.  A machine with a ``pysite`` directory in its
 # home runs python with it on PYTHONPATH, so a ``sitecustomize.py`` there
-# can skew the machine's clock.  A ``<host>.gate`` file under $REMOTE_ROOT
+# can skew the machine's clock; one with a ``banner`` file there writes it
+# before every command's output, as a shell does whose startup file prints
+# a greeting.  A ``<host>.gate`` file under $REMOTE_ROOT
 # holds the machine's commands until the test removes it; the first one
 # to wait there creates ``<host>.gate.reached``.  A ``<host>.stall`` file
 # makes the machine's master ignore its exit request, whose arrival
@@ -128,6 +135,7 @@ gate="$REMOTE_ROOT/$host.gate"
 if [ -e "$gate" ]; then touch "$gate.reached"; while [ -e "$gate" ]; do sleep 0.05; done; fi
 export HOME="$REMOTE_ROOT/$host"
 [ -d "$HOME/pysite" ] && export PYTHONPATH="$HOME/pysite"
+[ -f "$HOME/banner" ] && cat "$HOME/banner"
 exec bash -c "$*"
 """
 
@@ -135,13 +143,17 @@ PLACEHOLDER = peer_sync.UNFINISHED_RESULT
 
 
 class Sandbox:
-    """A local KISS home and one fake remote machine per host, reached through the fake ssh."""
+    """A local KISS home and one fake remote machine per host, reached through the fake ssh.
+
+    Every home is a development install's: it holds the mark ``install.sh --dev`` writes.
+    """
 
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch, *hosts: str) -> None:
         """Lay out the homes and put the fake ssh on PATH."""
         self.root = root
         self.home = root / "local" / ".kiss"
         self.home.mkdir(parents=True)
+        (self.home / DEV_INSTALL_MARK).touch()
         bindir = root / "bin"
         bindir.mkdir()
         fake = bindir / "ssh"
@@ -150,12 +162,14 @@ class Sandbox:
         monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
         monkeypatch.setenv("REMOTE_ROOT", str(root / "remotes"))
         monkeypatch.setenv("KISS_HOME", str(self.home))
-        # The host names a sync learns are also kept in this process-wide map: a name
-        # an earlier test learnt would not be saved to this home, nor ours forgotten.
-        monkeypatch.setattr(machine_registry, "_hosts", {})
+        # The stand-in runs bash twice per command: a BASH_ENV of the caller's would add its
+        # start-up time to every command, inactivity deadlines included.
+        monkeypatch.delenv("BASH_ENV", raising=False)
+        fresh_host_maps(monkeypatch)
         self.hosts = hosts
         for host in hosts:
             (root / "remotes" / host / ".kiss").mkdir(parents=True)
+            (root / "remotes" / host / ".kiss" / DEV_INSTALL_MARK).touch()
 
     def machines(self, *hosts: str) -> list[Machine]:
         """Registered ssh machines for *hosts* (all of them by default), named after the host."""
@@ -177,6 +191,43 @@ class Sandbox:
         """Sync the local home with every host and return the reports."""
         return PeerSync(self.machines(), dry_run=dry_run, home=self.home).run()
 
+    def drain_workers(self) -> None:
+        """Wait (bounded, checked) until no thread is still running a peer sync's work.
+
+        ``PeerSync.run`` does not wait for a worker its Stop left running: one that went on
+        after the test would write into the next test's home and host maps.  Its pool is
+        shut down with its queued work cancelled, so a worker is one of the run's only
+        while it is inside ``peer_sync``; an idle pool of anything else is not waited for.
+        """
+        deadline = time.monotonic() + 20
+        while running := [thread.name for thread in threading.enumerate() if in_peer_sync(thread)]:
+            assert time.monotonic() < deadline, f"{running} outlived the stopped run"
+            time.sleep(0.02)
+
+
+def in_peer_sync(thread: threading.Thread) -> bool:
+    """Whether *thread*, not the calling one, is running code of ``peer_sync`` right now."""
+    if thread is threading.current_thread():
+        return False
+    frame = sys._current_frames().get(thread.ident or 0)
+    while frame is not None:
+        if frame.f_code.co_filename == peer_sync.__file__:
+            return True
+        frame = frame.f_back
+    return False
+
+
+def fresh_host_maps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the test empty process-wide host maps, the pair swapped in under its lock.
+
+    The host names a sync learns are also kept in these maps: a name an earlier test
+    learnt would not be saved to this home, nor ours forgotten, and the marks of the
+    names whose save is still owed belong with the names.
+    """
+    with machine_registry._hosts_lock:
+        monkeypatch.setattr(machine_registry, "_hosts", {})
+        monkeypatch.setattr(machine_registry, "_unsaved_hosts", set())
+
 
 def make_db(path: Path, tasks: dict[str, dict[str, Any]]) -> None:
     """Create a history database with the real schema holding *tasks*.
@@ -187,37 +238,40 @@ def make_db(path: Path, tasks: dict[str, dict[str, Any]]) -> None:
     default the start).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
-    persistence._init_tables(conn)
-    for task_id, options in tasks.items():
-        start = float(options.get("timestamp", 1.0))
-        events = int(options.get("events", 3))
-        event_ts = float(options.get("event_ts", start))
-        conn.execute(
-            "INSERT INTO task_history(id, timestamp, task, result, end_ts, has_events)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                task_id,
-                start,
-                f"task {task_id}",
-                options.get("result", "done"),
-                options.get("end_ts", 2.0),
-                int(events > 0),
-            ),
-        )
-        for seq in range(events):
+    with closing(sqlite3.connect(path)) as conn:
+        persistence._init_tables(conn)
+        for task_id, options in tasks.items():
+            start = float(options.get("timestamp", 1.0))
+            events = int(options.get("events", 3))
+            event_ts = float(options.get("event_ts", start))
             conn.execute(
-                "INSERT INTO events(task_id, seq, event_json, timestamp) VALUES (?, ?, ?, ?)",
-                (task_id, seq, json.dumps({"task": task_id, "seq": seq}), event_ts),
+                "INSERT INTO task_history(id, timestamp, task, result, end_ts, has_events)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    task_id,
+                    start,
+                    f"task {task_id}",
+                    options.get("result", "done"),
+                    options.get("end_ts", 2.0),
+                    int(events > 0),
+                ),
             )
-    conn.commit()
-    conn.close()
+            for seq in range(events):
+                conn.execute(
+                    "INSERT INTO events(task_id, seq, event_json, timestamp) VALUES (?, ?, ?, ?)",
+                    (task_id, seq, json.dumps({"task": task_id, "seq": seq}), event_ts),
+                )
+        conn.commit()
 
 
 def tasks_in(path: Path) -> dict[str, int]:
-    """Return every task id of a database mapped to its number of events."""
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
+    """Return every task id of a database mapped to its number of events.
+
+    The database is opened read-only by ``db_files.connect_read_only``, as in ``seqs_of``:
+    its ``file:`` URI is built by ``as_uri``, so a ``#``, ``?`` or ``%`` in the path (a
+    ``--basetemp`` may hold one) is escaped, not read as URI syntax.
+    """
+    with closing(db_files.connect_read_only(path)) as conn:
         return {
             str(row[0]): int(row[1])
             for row in conn.execute(
@@ -225,31 +279,56 @@ def tasks_in(path: Path) -> dict[str, int]:
                 " LEFT JOIN events e ON e.task_id = t.id GROUP BY t.id"
             )
         }
-    finally:
-        conn.close()
 
 
 def finish_task(path: Path, task_id: str) -> None:
     """End a running task the way the web app does: result and end time written, events old."""
-    conn = sqlite3.connect(path)
-    conn.execute(
-        "UPDATE task_history SET result = 'done', end_ts = ? WHERE id = ?", (time.time(), task_id)
-    )
-    conn.execute("UPDATE events SET timestamp = ? WHERE task_id = ?", (time.time() - 3600, task_id))
-    conn.commit()
-    conn.close()
+    with closing(db_files.connect(path)) as conn:
+        conn.execute(
+            "UPDATE task_history SET result = 'done', end_ts = ? WHERE id = ?",
+            (time.time(), task_id),
+        )
+        conn.execute(
+            "UPDATE events SET timestamp = ? WHERE task_id = ?", (time.time() - 3600, task_id)
+        )
+        conn.commit()
+
+
+def execute(path: Path, *statements: str) -> None:
+    """Run *statements* on the history file at *path* and commit them."""
+    with closing(sqlite3.connect(path)) as conn:
+        for statement in statements:
+            conn.execute(statement)
+        conn.commit()
 
 
 def seqs_of(path: Path, task_id: str) -> list[int]:
     """Return the ``seq`` of every event of *task_id* in a database, in order."""
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
+    with closing(db_files.connect_read_only(path)) as conn:
         rows = conn.execute(
             "SELECT seq FROM events WHERE task_id = ? ORDER BY seq", (task_id,)
         ).fetchall()
-    finally:
-        conn.close()
     return [int(row[0]) for row in rows]
+
+
+@contextmanager
+def running(threads: list[threading.Thread], stop: threading.Event) -> Iterator[None]:
+    """Run the block while *threads* run; then set *stop* and wait for them, 30 s in all.
+
+    The threads are started inside the guard, so a start that fails (the runner out of
+    threads) leaves none of the started ones running; only started ones are joined.  No
+    test: failing a later start alone takes a test double.
+    """
+    try:
+        for thread in threads:
+            thread.start()
+        yield
+    finally:
+        stop.set()
+        deadline = time.monotonic() + 30
+        for thread in threads:
+            if thread.is_alive():  # one that never started cannot be joined
+                thread.join(max(0.0, deadline - time.monotonic()))
 
 
 def page_text(memory: MemoryDir, name: str) -> str:
@@ -355,13 +434,17 @@ def test_branded_and_stock_installs_sync_with_each_other(
     MemoryDir(remotes / "stock" / ".brand" / "memories").write("stray", "old\n")
     # branded: the same brand as this machine, and a leftover empty stock directory.
     make_db(remotes / "branded" / ".brand" / "history.db", {"B1": {}})
-    # fresh: has never run anything.
-    (remotes / "fresh" / ".kiss").rmdir()
+    (box.kiss_dir("branded") / DEV_INSTALL_MARK).rename(
+        remotes / "branded" / ".brand" / DEV_INSTALL_MARK
+    )
+    # fresh: installed under this machine's brand, has never run anything.
+    (remotes / "fresh" / ".kiss").rename(remotes / "fresh" / ".brand")
     # multi: two daemons of another brand; the registered one (port 8787) owns .other-b,
     # which beats a stock .kiss holding a history.
     make_db(box.db("multi"), {"K1": {}})
     for name, port in ((".other-a", 9999), (".other-b", 8787)):
         make_db(remotes / "multi" / name / "history.db", {f"M{port}": {}})
+        (remotes / "multi" / name / DEV_INSTALL_MARK).touch()
         (remotes / "multi" / name / "sorcar-local.json").write_text(
             json.dumps({"url": f"ws://127.0.0.1:{port}/ws"})
         )
@@ -405,6 +488,7 @@ def test_two_daemons_of_one_login_and_an_ipv6_login_each_sync_their_own_history(
     make_db(box.db("2001:db8::1"), {"V1": {}})
     for name, port in ((".first", 1111), (".second", 2222)):
         make_db(multi / name / "history.db", {f"M{port}": {}})
+        (multi / name / DEV_INSTALL_MARK).touch()
         (multi / name / "sorcar-local.json").write_text(
             json.dumps({"url": f"ws://127.0.0.1:{port}/ws"})
         )
@@ -535,30 +619,23 @@ def test_unfinished_filter_reads_the_sources_clock_and_odd_schemas(tmp_path: Pat
     assert peer_sync.unfinished_tasks(str(delta), now=1000.0 + peer_sync.RUNNING_WINDOW + 1) == []
     # Events alone (the target has the task's row already) are never held back: the row is
     # in place and events only ever append, so fresh ones are no sign of an unfinished row.
-    conn = sqlite3.connect(delta)
-    conn.execute("DELETE FROM task_history")
-    conn.commit()
-    conn.close()
+    execute(delta, "DELETE FROM task_history")
     assert peer_sync.unfinished_tasks(str(delta), now=1100.0) == []
-    conn = sqlite3.connect(delta)
-    conn.execute("DROP TABLE task_history")
-    conn.commit()
-    conn.close()
+    execute(delta, "DROP TABLE task_history")
     assert peer_sync.unfinished_tasks(str(delta), now=1100.0) == []
     # A delta of an ancient schema: no events table, task rows without end_ts or result.
     bare = tmp_path / "bare.db"
-    conn = sqlite3.connect(bare)
-    conn.execute("CREATE TABLE task_history (id TEXT PRIMARY KEY, timestamp REAL)")
-    conn.execute("INSERT INTO task_history VALUES ('fresh', 5000.0), ('old', 1.0)")
-    conn.commit()
-    conn.close()
+    execute(
+        bare,
+        "CREATE TABLE task_history (id TEXT PRIMARY KEY, timestamp REAL)",
+        "INSERT INTO task_history VALUES ('fresh', 5000.0), ('old', 1.0)",
+    )
     assert peer_sync.unfinished_tasks(str(bare), now=5010.0) == ["fresh"]
     held = peer_sync.UnfinishedFilter(now=5010.0)
     held(str(bare))
     assert held.held == ["fresh"]
-    conn = sqlite3.connect(bare)
-    assert [r[0] for r in conn.execute("SELECT id FROM task_history")] == ["old"]
-    conn.close()
+    with closing(db_files.connect_read_only(bare)) as conn:
+        assert [r[0] for r in conn.execute("SELECT id FROM task_history")] == ["old"]
     empty = peer_sync.UnfinishedFilter(now=1e9)
     empty(str(bare))
     assert empty.held == []
@@ -693,9 +770,7 @@ def test_pages_relayed_through_a_fast_clock_become_conflicts_not_overwrites(
     )
 
 
-def test_a_merge_waits_for_an_agents_write_and_gives_up_after_the_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_merge_waits_for_an_agents_write_and_gives_up_after_the_timeout(tmp_path: Path) -> None:
     """The merge holds the memory's and the domain memories' mutation locks, as MemoryDir does."""
     memory = MemoryDir(tmp_path / "memories")
     memory.write("note", "old\n")
@@ -708,23 +783,6 @@ def test_a_merge_waits_for_an_agents_write_and_gives_up_after_the_timeout(
     memory_delta.pack(other.root, ["note.md", "dom/deep.md"], stream)
     results: list[dict[str, Any]] = []
     root_lock = Path(f"{memory.root}.lock")
-    at_root_lock = threading.Event()
-    real_merge_module = memory_delta.merge_module
-
-    def noticing_merge_module() -> Any:
-        """The merge rules, their lock acquisition flagging the test at the memory's lock."""
-        rules = real_merge_module()
-        real_lock = rules._lock
-
-        def noticed_lock(descriptor: int, path: Path) -> None:
-            if path == root_lock:
-                at_root_lock.set()
-            real_lock(descriptor, path)
-
-        rules._lock = noticed_lock
-        return rules
-
-    monkeypatch.setattr(memory_delta, "merge_module", noticing_merge_module)
 
     def merge() -> None:
         results.append(
@@ -738,15 +796,15 @@ def test_a_merge_waits_for_an_agents_write_and_gives_up_after_the_timeout(
         worker.start()
         # The merge reaches the memory's lock while the agent holds it, and waits there:
         # the domain lock it takes next is not even created yet.
-        assert at_root_lock.wait(10.0), "the merge must take the memory's lock"
-        worker.join(0.5)
-        assert worker.is_alive(), "the merge must wait for the agent's write"
+        assert wait_for(partial(waits_for_lock, worker, root_lock), 10.0), (
+            "the merge must wait for the agent's write at the memory's lock"
+        )
         assert not (memory.root / "dom.lock").exists()
         memory.page_path("note").write_text(
             memory.page_path("note").read_text().replace("old", "agent's")
         )
         stamp_page(memory, "note", "2030-01-01T00:00:00Z")
-    worker.join(10.0)
+    worker.join(10.0)  # after the lock: an assertion failing above frees the worker too
     assert not worker.is_alive()
 
     # The merge compared against the page as the agent left it: the write survived.
@@ -756,13 +814,18 @@ def test_a_merge_waits_for_an_agents_write_and_gives_up_after_the_timeout(
     assert result["received"] == 2 and result["counts"]["kept"] == 1
     assert result["counts"]["added"] == 1 and (memory.root / "dom.lock").is_file()
 
-    # A lock held past the timeout: the merge gives up rather than write under it.
-    monkeypatch.setattr(memory_delta, "LOCK_TIMEOUT", 0.3)
+    # A lock held past the timeout: the merge gives up rather than write under it.  The
+    # rules are an instance of their own with a short deadline (unpack_and_merge gives
+    # them the production one of a minute); they take the locks as unpack_and_merge does.
+    rules = memory_delta.merge_module()
+    rules.LOCK_TIMEOUT = 0.3
+    staging = tmp_path / "staging"
+    assert memory_delta.unpack(io.BytesIO(stream.getvalue()), staging) == 2
     with (
         exclusive_file_lock(memory.root / "dom.lock", timeout=5.0),
         pytest.raises(TimeoutError, match="dom.lock still locked"),
     ):
-        memory_delta.unpack_and_merge(io.BytesIO(stream.getvalue()), memory.root, 0.0)
+        rules.locked_merge(staging, memory.root, 0.0)
     assert page_text(MemoryDir(memory.root / "dom"), "deep") == "deep\n"
 
     # A memory reached through a symlink is the same memory, under the same lock.
@@ -772,7 +835,7 @@ def test_a_merge_waits_for_an_agents_write_and_gives_up_after_the_timeout(
         exclusive_file_lock(root_lock, timeout=5.0),
         pytest.raises(TimeoutError, match="memories.lock still locked"),
     ):
-        memory_delta.unpack_and_merge(io.BytesIO(stream.getvalue()), alias, 0.0)
+        rules.locked_merge(staging, alias, 0.0)
     # The memory's own lock too (the domain locks are free): a merge that skipped
     # it would go through here, whatever the worker's schedule above was, and
     # overwrite the page once it is stamped older than the incoming one.
@@ -781,7 +844,7 @@ def test_a_merge_waits_for_an_agents_write_and_gives_up_after_the_timeout(
         exclusive_file_lock(root_lock, timeout=5.0),
         pytest.raises(TimeoutError, match="memories.lock still locked"),
     ):
-        memory_delta.unpack_and_merge(io.BytesIO(stream.getvalue()), memory.root, 0.0)
+        rules.locked_merge(staging, memory.root, 0.0)
     assert page_text(memory, "note") == "agent's\n"
 
 
@@ -805,9 +868,8 @@ def test_task_deletions_travel_but_spare_a_task_running_on_the_target(
             },
         },
     )
-    conn = sqlite3.connect(box.db())
-    persistence._delete_task_rows(conn, ["gone", "busy"], "")
-    conn.close()
+    with closing(db_files.connect(box.db())) as conn:
+        persistence._delete_task_rows(conn, ["gone", "busy"], "")
     assert set(tasks_in(box.db())) == {"keep"}
 
     [report] = box.run()
@@ -845,6 +907,9 @@ def test_a_machine_that_cannot_be_reached_does_not_stop_the_others(
     assert alpha.error == "" and tasks_in(box.db("alpha")) == {"L1": 3, "A1": 3}
     assert "Connection refused" in dead.error and dead.pulled == {}
     assert flaky1.error == "flaky1 (me@flaky1): ssh: connection to flaky1 closed"
+    # The probe that died is the one that tells a development install: the check was not
+    # made, and the only ssh started for flaky1 after it is the close of its connection.
+    assert (tmp_path / "remotes" / "flaky1.count").stat().st_size == 3
     assert "_extract failed on me@flaky2" in flaky2.error and "closed" in flaky2.error
     assert tasks_in(box.db("flaky1")) == {"F1": 3} and tasks_in(box.db("flaky2")) == {"F2": 3}
     assert web.error == "not an ssh machine (https://web:8787); only ssh machines are synced"
@@ -873,6 +938,92 @@ def test_the_stand_in_ssh_refuses_every_call_past_a_flaky_machines_limit(
     for _ in range(10):
         refused = subprocess.run(burst, capture_output=True, timeout=60)
         assert refused.stdout == b"" and refused.stderr.count(b"flaky3 closed") == 32
+
+
+NOT_A_DEV_PEER = (
+    "{0} (me@{0}): skipped, not a development install (its KISS home ~/.kiss has no "
+    ".dev-install file, which `./install.sh --dev` writes); a customer install never syncs "
+    "its history and memory"
+)
+"""Why the peer named in ``{0}`` was skipped: its KISS home lacks the mark."""
+
+
+def snapshot(root: Path) -> dict[str, tuple[int, bytes]]:
+    """Every path under *root* mapped to its modification time and, for a file, its bytes."""
+    return {
+        str(path.relative_to(root)): (
+            path.stat().st_mtime_ns,
+            path.read_bytes() if path.is_file() else b"",
+        )
+        for path in root.rglob("*")
+    }
+
+
+def test_a_customer_peer_is_skipped_while_a_development_peer_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A registered machine whose KISS home lacks the mark of ``install.sh --dev`` gets the
+    home probe and nothing else: none of its rows and pages travel and none reach it."""
+    box = Sandbox(tmp_path, monkeypatch, "alpha", "flaky1")  # flaky1: its ssh calls are counted
+    (box.kiss_dir("flaky1") / DEV_INSTALL_MARK).unlink()  # a customer's install
+    make_db(box.db(), {"L1": {}})
+    make_db(box.db("alpha"), {"A1": {}})
+    make_db(box.db("flaky1"), {"C1": {}})
+    box.memory().write("local-page", "mine\n")
+    box.memory("flaky1").write("customer-page", "theirs\n")
+    save_machines(box.machines())
+    remotes = tmp_path / "remotes"
+    before = snapshot(remotes / "flaky1")
+
+    text = sync_history_and_memory()
+
+    assert text.startswith("Synced 1 of 2 machine(s).") and "alpha (me@alpha): ok in" in text
+    assert f"flaky1 (me@flaky1): FAILED: {NOT_A_DEV_PEER.format('flaky1')}\n" in f"{text}\n"
+    # Its home is byte for byte as it was, and three ssh calls were made to it (the
+    # connection, the home probe, the connection's end): no script, row or page went either way.
+    assert snapshot(remotes / "flaky1") == before
+    assert (remotes / "flaky1.count").stat().st_size == 3
+    assert tasks_in(box.db("flaky1")) == {"C1": 3}
+    assert page_text(box.memory("flaky1"), "local-page") == ""
+    assert tasks_in(box.db()) == tasks_in(box.db("alpha")) == {"L1": 3, "A1": 3}
+    assert page_text(box.memory("alpha"), "local-page") == "mine\n"
+    for host in ("", "alpha"):
+        assert page_text(box.memory(host), "customer-page") == "", host
+
+
+def test_a_peer_that_does_not_prove_to_be_a_development_install_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail safe: only the probe's exact answer lets a peer take part.  One whose shell writes
+    a greeting before the answer (its mark is there), one whose mark is a directory and one
+    with no KISS home at all are skipped after the probe, and nothing is created on them.
+
+    A probe that dies leaves the check unmade and its peer skipped as well: flaky1 of
+    ``test_a_machine_that_cannot_be_reached_does_not_stop_the_others``.
+    """
+    hosts = ("flaky1", "flaky2", "flaky3")  # their stand-in counts every ssh started for them
+    box = Sandbox(tmp_path, monkeypatch, *hosts)
+    remotes = tmp_path / "remotes"
+    (remotes / "flaky1" / "banner").write_text("Welcome\n")
+    (box.kiss_dir("flaky2") / DEV_INSTALL_MARK).unlink()
+    (box.kiss_dir("flaky2") / DEV_INSTALL_MARK).mkdir()
+    shutil.rmtree(box.kiss_dir("flaky3"))
+    make_db(box.db(), {"L1": {}})
+    box.memory().write("local-page", "mine\n")
+    before = snapshot(remotes)
+
+    reports = box.run()
+
+    assert [report.error for report in reports] == [
+        r"flaky1 (me@flaky1): unexpected KISS home 'Welcome\n.kiss\n.dev-install'",
+        NOT_A_DEV_PEER.format("flaky2"),
+        NOT_A_DEV_PEER.format("flaky3"),
+    ]
+    assert [report.home for report in reports] == ["", "", ""]
+    # Each machine: the connection, the home probe, the connection's end, and no file changed.
+    after = snapshot(remotes)
+    assert [len(after.pop(f"{host}.count")[1]) for host in hosts] == [3, 3, 3]
+    assert after == before
 
 
 def test_dry_run_changes_nothing_and_counts_what_would_travel(
@@ -930,19 +1081,18 @@ def test_machines_busy_writing_during_the_sync_lose_nothing(
 
     def hammer(host: str) -> None:
         try:
-            conn = sqlite3.connect(box.db(host), timeout=30)
-            seq = 0
-            while not stop.is_set():
-                conn.execute(
-                    "INSERT INTO events(task_id, seq, event_json, timestamp) "
-                    "VALUES (?, ?, '{}', ?)",
-                    (f"{host or 'local'}-live", seq, time.time()),
-                )
-                conn.commit()
-                box.memory(host).write(f"{host or 'local'}-page", f"rewrite {seq}\n")
-                seq += 1
-                writes[host] = seq
-            conn.close()
+            with closing(db_files.connect(box.db(host), timeout=30)) as conn:
+                seq = 0
+                while not stop.is_set():
+                    conn.execute(
+                        "INSERT INTO events(task_id, seq, event_json, timestamp) "
+                        "VALUES (?, ?, '{}', ?)",
+                        (f"{host or 'local'}-live", seq, time.time()),
+                    )
+                    conn.commit()
+                    box.memory(host).write(f"{host or 'local'}-page", f"rewrite {seq}\n")
+                    seq += 1
+                    writes[host] = seq
         except BaseException as exc:  # noqa: BLE001 — reported by the test, not lost on the thread
             errors.append(exc)
 
@@ -971,18 +1121,8 @@ def test_machines_busy_writing_during_the_sync_lose_nothing(
     # daemon: a thread that never ends fails the assertions below, not pytest's exit
     threads = [threading.Thread(target=hammer, args=(host,), daemon=True) for host in writes]
     threads.append(threading.Thread(target=lift_gate, daemon=True))
-    # Started inside the try, so that a start that fails (the runner out of threads) leaves
-    # no writer running.  No test: failing a later start alone takes a test double.
-    try:
-        for thread in threads:
-            thread.start()
+    with running(threads, stop):
         reports = box.run()
-    finally:
-        stop.set()
-        deadline = time.monotonic() + 30
-        for thread in threads:
-            if thread.is_alive():  # one that never started cannot be joined
-                thread.join(max(0.0, deadline - time.monotonic()))
 
     assert errors == []
     assert [thread.is_alive() for thread in threads] == [False] * 4
@@ -1046,16 +1186,8 @@ def test_pages_deleted_and_written_again_during_the_sync_fail_no_machine(
 
     # daemon: a thread that never ends fails the assertions below, not pytest's exit
     threads = [threading.Thread(target=agent, args=(host,), daemon=True) for host in hosts]
-    try:
-        for thread in threads:
-            thread.start()
+    with running(threads, stop):
         reports = [report for _ in range(6) for report in box.run()]
-    finally:
-        stop.set()
-        deadline = time.monotonic() + 30
-        for thread in threads:
-            if thread.is_alive():  # one that never started cannot be joined
-                thread.join(max(0.0, deadline - time.monotonic()))
 
     assert errors == []
     assert [thread.is_alive() for thread in threads] == [False] * 3
@@ -1380,9 +1512,13 @@ def test_ssh_peer_commands_ride_the_master_connection() -> None:
 
 @pytest.mark.skipif(shutil.which("ssh") is None, reason="no ssh client on this host")
 def test_ssh_peer_reports_a_refused_master_connection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusing_port: int
 ) -> None:
-    """``open()`` runs the real ``ssh``; a host that refuses is a ``PeerError``, not a hang."""
+    """``open()`` runs the real ``ssh``; a host that refuses is a ``PeerError``, not a hang.
+
+    The port refuses for the whole test (``refusing_port``): no service of the host that
+    listens on a fixed port can turn the refusal into a handshake.
+    """
     # An empty configuration of the test's own: the developer's ``~/.ssh/config`` (a
     # proxy for every host, say) must not decide what this login dials.
     config = tmp_path / "ssh_config"
@@ -1391,29 +1527,92 @@ def test_ssh_peer_reports_a_refused_master_connection(
     control = control_directory()
     try:
         with pytest.raises(PeerError, match="cannot connect"):
-            SshPeer("nowhere", "nobody@127.0.0.1:1", control).open()
+            SshPeer("nowhere", f"nobody@127.0.0.1:{refusing_port}", control).open()
     finally:
         for leftover in control.glob("*"):
             leftover.unlink()
         control.rmdir()
 
 
+@pytest.mark.skipif(not SSHD or shutil.which("ssh") is None, reason="no sshd or ssh on this host")
+def test_a_sync_over_a_real_ssh_login_carries_history_and_memory_both_ways(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through a private ``sshd`` on loopback, with the real OpenSSH client and no stand-in.
+
+    The stand-in of the other tests drops every option; here the client takes the run's
+    own (master connection, control socket, port, ``-F`` config), the remote half runs in
+    a real login with a home of its own, and the run closes the master at its end.
+    """
+    local = tmp_path / "local" / ".kiss"
+    remote = tmp_path / "remote"
+    (remote / ".kiss").mkdir(parents=True)
+    (remote / ".kiss" / DEV_INSTALL_MARK).touch()  # only a development install is synced
+    make_db(local / "history.db", {"L1": {}})
+    make_db(remote / ".kiss" / "history.db", {"R1": {}})
+    MemoryDir(local / "memories").write("here", "from here\n")
+    MemoryDir(remote / ".kiss" / "memories").write("there", "from there\n")
+    monkeypatch.setenv("KISS_HOME", str(local))
+    fresh_host_maps(monkeypatch)
+    server = start_sshd(tmp_path / "sshd", remote / ".kiss", home=remote)
+    try:
+        monkeypatch.setenv(machine_registry.SSH_CONFIG_ENV, str(server.config))
+        sync = PeerSync([Machine("loopback", ssh=server.login)], home=local)
+        [report] = sync.run()
+    finally:
+        server.stop()
+    assert report.error == "", report.error
+    assert report.home == "~/.kiss"
+    both = {"L1": 3, "R1": 3}
+    assert tasks_in(local / "history.db") == tasks_in(remote / ".kiss" / "history.db") == both
+    for memory in (MemoryDir(local / "memories"), MemoryDir(remote / ".kiss" / "memories")):
+        assert (page_text(memory, "here"), page_text(memory, "there")) == (
+            "from here\n",
+            "from there\n",
+        )
+    assert not sync.control_dir.exists()
+
+
 # ---------------------------------------------------------------- stopping a run
 
 
 def stand_ins_gone(box: Sandbox) -> bool:
-    """Whether no stand-in ssh of *box*, nor a command naming a path of it, is running."""
-    listed = subprocess.run(
-        ["pgrep", "-f", str(box.root)], capture_output=True, check=False
-    )
-    return listed.returncode == 1
+    """Whether no stand-in ssh of *box*, nor a command naming a path of it, is running.
+
+    Every process's arguments are compared with the path as plain text, read as the kernel
+    keeps them (``ps`` replaces the bytes of a non-ASCII path it cannot print in the C
+    locale, and ``pgrep -f`` reads the path as a regular expression).
+    """
+    root = str(box.root)
+    processes = psutil.process_iter(["cmdline"])
+    return not any(root in arg for process in processes for arg in process.info["cmdline"] or ())
 
 
-def sync_as_a_tool_call(outcome: list[Any]) -> None:
-    """Thread body: call the tool inside a registered tool call, as the agent does."""
+def interrupt_the_sync(thread: threading.Thread, abort: threading.Event) -> None:
+    """Stop the tool call *thread* runs (:func:`sync_as_a_tool_call` with *abort*).
+
+    *abort* is set first: a thread that has not registered its call yet, which the Stop
+    of a tool call does not reach, sees it once registered and does not sync.  The Stop
+    is pressed again until it hits a registered call, the thread ends, or 20 s pass.
+    """
+    abort.set()
+    deadline = time.monotonic() + 20
+    while thread.is_alive() and not interrupt_tool_call(
+        thread.ident or 0, "sync_history_and_memory"
+    ):
+        if time.monotonic() > deadline:
+            return  # not registered yet: *abort* ends it when it is
+        time.sleep(0.02)
+
+
+def sync_as_a_tool_call(outcome: list[Any], abort: threading.Event) -> None:
+    """Thread body: call the tool inside a registered tool call, as the agent does;
+    a teardown that set *abort* before the call was registered ends it there."""
     token = new_tool_call("sync_history_and_memory")
     register_tool_call(token)
     try:
+        if abort.is_set():
+            raise ToolCallInterrupted
         outcome.append(sync_history_and_memory())
         end_tool_call(token)
     except ToolCallInterrupted as exc:
@@ -1428,10 +1627,52 @@ def sync_under_a_task_stop(sync: PeerSync, stop: threading.Event, outcome: list[
     outcome.append(sync.run())
 
 
-def cancel_once_reached(reached: Path, cancel: threading.Event) -> None:
-    """Thread body: set *cancel* once a stand-in ssh waits at its machine's gate."""
-    wait_for(reached.exists)
+def cancel_once_reached(reached: Path, cancel: threading.Event, arrived: list[bool]) -> None:
+    """Thread body: set *cancel* once a stand-in ssh waits at its machine's gate.
+
+    Whether it got there within 30 s goes into *arrived*; *cancel* is set either way, so
+    that a phase which never got there does not run on.  The teardown setting *cancel*
+    first ends the wait.
+    """
+    deadline = time.monotonic() + 30
+    while not (reached.exists() or cancel.wait(0.02)) and time.monotonic() < deadline:
+        pass
+    arrived.append(reached.exists())
     cancel.set()
+
+
+def stop_and_drain(
+    box: Sandbox, thread: threading.Thread, stop: Callable[[], object], gate: Path
+) -> None:
+    """Teardown of a run held at *gate*: press its Stop, lift the gate, wait for its thread
+    and for the pool workers of *box*, and check that they ended.
+
+    In this order, so that an assertion failing while the gate holds the run does not
+    release a run that goes on into the next test (whose PATH may hold the real ssh).
+    The Stop is pressed only for a run still going: the test may have pressed it already.
+    """
+    try:
+        if thread.is_alive():
+            stop()
+    finally:  # a Stop that raised still lifts the gate and drains the run
+        gate.unlink(missing_ok=True)
+        thread.join(timeout=20)
+        box.drain_workers()
+        assert not thread.is_alive(), f"{thread.name} outlived its Stop"
+
+
+def waits_for_lock(thread: threading.Thread, path: Path) -> bool:
+    """Whether *thread* is inside ``merge_memory_pages._lock`` waiting for the lock *path*.
+
+    ``_lock`` returns as soon as it holds the lock: a thread found in it does not hold it.
+    """
+    frame = sys._current_frames().get(thread.ident or 0)
+    while frame is not None:
+        code = frame.f_code
+        if code.co_name == "_lock" and code.co_filename == f"{memory_delta.MERGE_MODULE}.py":
+            return bool(frame.f_locals.get("path") == path)
+        frame = frame.f_back
+    return False
 
 
 def merge_waiter(waits_in: Any) -> threading.Thread | None:
@@ -1477,18 +1718,19 @@ def test_the_stop_of_the_tool_call_ends_a_sync_whose_ssh_never_returns(
     gate = box.root / "remotes" / "alpha.gate"
     gate.touch()
     outcome: list[Any] = []
-    thread = threading.Thread(target=sync_as_a_tool_call, args=(outcome,), daemon=True)
+    abort = threading.Event()
+    thread = threading.Thread(target=sync_as_a_tool_call, args=(outcome, abort), daemon=True)
     thread.start()
+    assert thread.ident is not None
     try:
         assert wait_for(Path(f"{gate}.reached").exists)
-        assert thread.ident is not None
         assert interrupt_tool_call(thread.ident, "sync_history_and_memory") is True
         thread.join(timeout=20)
         assert not thread.is_alive(), "the Stop did not end the sync"
         # Looked for while the gate still holds it: a parked ssh is gone only if it was killed.
         assert wait_for(partial(stand_ins_gone, box), 5), "the parked ssh outlived the Stop"
     finally:
-        gate.unlink()
+        stop_and_drain(box, thread, partial(interrupt_the_sync, thread, abort), gate)
     assert isinstance(outcome[0], ToolCallInterrupted), outcome
     assert tasks_in(box.db("beta")) == {"B1": 3}  # stopped in the first wave: nothing travelled
     # Nothing of the stopped run is in the way of the next one.
@@ -1521,7 +1763,7 @@ def test_the_stop_of_the_task_ends_a_sync_and_reports_its_machines_as_stopped(
         # Looked for while the gate still holds it: a parked ssh is gone only if it was killed.
         assert wait_for(partial(stand_ins_gone, box), 5), "the parked ssh outlived the Stop"
     finally:
-        gate.unlink()
+        stop_and_drain(box, thread, stop.set, gate)
     alpha, beta = outcome[0]
     # beta was stopped in its first wave or refused the next: the same words either way.
     assert alpha.error == "alpha (me@alpha): stopped" and beta.error == "beta (me@beta): stopped"
@@ -1549,18 +1791,28 @@ def test_a_stop_does_not_wait_for_a_merge_into_this_machine(
     thread = threading.Thread(
         target=sync_under_a_task_stop, args=(sync, stop, outcome), daemon=True
     )
-    with sync.lock:  # held as by another machine's merge, which no Stop ends
-        thread.start()
-        assert wait_for(partial(a_merge_waits, waits_in))
-        waiter = merge_waiter(waits_in)
-        stop.set()
-        thread.join(timeout=10)
-        assert not thread.is_alive(), "the Stop waited for the merge"
-        assert outcome[0][0].error == "alpha (me@alpha): stopped"
-        returned = copy.deepcopy(outcome[0])
+    waiter = None
+    try:
+        with sync.lock:  # held as by another machine's merge, which no Stop ends
+            try:
+                thread.start()
+                assert wait_for(partial(a_merge_waits, waits_in))
+                waiter = merge_waiter(waits_in)
+                stop.set()
+                thread.join(timeout=10)
+                assert not thread.is_alive(), "the Stop waited for the merge"
+                assert outcome[0][0].error == "alpha (me@alpha): stopped"
+                returned = copy.deepcopy(outcome[0])
+            finally:
+                # The Stop pressed before the lock is let go, whatever failed: no phase of
+                # the run goes on into the next test.
+                stop.set()
+    finally:
+        if thread.ident is not None:
+            thread.join(timeout=10)
+        box.drain_workers()  # the waiter among them
     # The lock is free: the merge that waited for it is refused, as every phase after a Stop is.
     assert waiter is not None
-    waiter.join(timeout=10)
     assert not waiter.is_alive() and tasks_in(box.db()) == {"L1": 3}
     assert page_text(box.memory(), "note") == ""
     assert outcome[0] == returned  # the worker left behind wrote nothing into the run's reports
@@ -1618,7 +1870,7 @@ def test_a_stop_pressed_during_a_wave_starts_no_ssh_after_it(
             sync.peers[0][0].run("true")
         thread.join(timeout=20)
     finally:
-        gate.unlink()
+        stop_and_drain(box, thread, stop.set, gate)
     assert not thread.is_alive()
     assert count.stat().st_size == started + 1  # the close of the connection, and no other ssh
     assert [report.error for report in outcome[0]] == ["flaky1 (me@flaky1): stopped"]
@@ -1655,26 +1907,33 @@ def test_an_ssh_ends_when_it_stalls_or_its_run_is_stopped_but_not_while_it_moves
     try:
         # Silent for longer than it may be: killed, with the command it started.
         with pytest.raises(PeerError, match=r"alpha \(me@alpha\): ssh moved no data for 0\.3 s"):
-            peer.call(peer.command(f"sleep 3; touch {marker}"), peer.cancel, 0.3)
+            silent = f"sleep 3; touch {shlex.quote(str(marker))}"
+            peer.call(peer.command(silent), peer.cancel, 0.3)
         assert wait_for(partial(stand_ins_gone, box), 5) and not marker.exists()
-        # A line every 0.1 s for over a second: never silent for the 0.5 s it may be.
-        slow = "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $i; sleep 0.1; done; echo end >&2"
+        # A line every 0.1 s for three seconds: never silent for the 2 s it may be, which
+        # leaves the two bash starts before the first line time on a loaded runner.
+        slow = "for i in $(seq 30); do echo $i; sleep 0.1; done; echo end >&2"
         with (tmp_path / "out").open("wb") as out:
-            assert peer.call(peer.command(slow), peer.cancel, 0.5, stdout=out) == (0, b"end\n")
-        assert (tmp_path / "out").read_text().split() == [str(i) for i in range(1, 13)]
+            assert peer.call(peer.command(slow), peer.cancel, 2.0, stdout=out) == (0, b"end\n")
+        assert (tmp_path / "out").read_text().split() == [str(i) for i in range(1, 31)]
         # A Stop while a phase waits on the machine ends the phase,
         gate = box.root / "remotes" / "alpha.gate"
         gate.touch()
+        arrived: list[bool] = []
         stopper = threading.Thread(
-            target=cancel_once_reached, args=(Path(f"{gate}.reached"), peer.cancel)
+            target=cancel_once_reached, args=(Path(f"{gate}.reached"), peer.cancel, arrived)
         )
         stopper.start()
-        remote = Location("me@alpha:~/.kiss/history.db")
-        with pytest.raises(SyncError, match=r"alpha \(me@alpha\): stopped"):
-            peer.runner().run(remote, PHASE_MANIFEST, [], None, str(tmp_path / "manifest"))
-        stopper.join()
-        assert wait_for(partial(stand_ins_gone, box), 5)  # killed: the gate still holds
-        gate.unlink()
+        try:
+            remote = Location("me@alpha:~/.kiss/history.db")
+            with pytest.raises(SyncError, match=r"alpha \(me@alpha\): stopped"):
+                peer.runner().run(remote, PHASE_MANIFEST, [], None, str(tmp_path / "manifest"))
+            stopper.join(timeout=60)
+            # The phase was stopped while it waited at the gate, not before it got there.
+            assert arrived == [True]
+            assert wait_for(partial(stand_ins_gone, box), 5)  # killed: the gate still holds
+        finally:
+            stop_and_drain(box, stopper, peer.cancel.set, gate)
         # and nothing starts after it: no phase, not even a merge on this machine, no command.
         merge = peer_sync.LockedRunner(peer, threading.Lock())
         with pytest.raises(SyncError, match="stopped"):
@@ -1723,6 +1982,30 @@ def test_tool_checks_the_registry_before_syncing(
         "A1": 3,
         "B1": 3,
     }
+
+
+def test_a_customer_install_syncs_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without the mark of ``install.sh --dev`` in this machine's KISS home the tool does
+    nothing: no ssh is started for a registered machine and no file of any home changes."""
+    box = Sandbox(tmp_path, monkeypatch, "flaky1")  # its stand-in counts every ssh started
+    (box.home / DEV_INSTALL_MARK).unlink()  # a customer's install
+    make_db(box.db(), {"L1": {}})
+    make_db(box.db("flaky1"), {"F1": {}})
+    box.memory().write("local-page", "mine\n")
+    save_machines(box.machines())
+    before = snapshot(tmp_path)
+
+    text = sync_history_and_memory()
+
+    assert text == sea_module.NOT_A_DEV_INSTALL
+    assert "is not a development install" in text and "./install.sh --dev" in text
+    assert "a customer install never syncs its history and memory" in text
+    # Both homes are as they were, and there is no flaky1.count: no ssh was started.
+    assert snapshot(tmp_path) == before
+    # The mark alone decides: with it the same machine syncs.
+    (box.home / DEV_INSTALL_MARK).touch()
+    assert sync_history_and_memory().startswith("Synced 1 of 1 machine(s).")
+    assert tasks_in(box.db("flaky1")) == {"L1": 3, "F1": 3}
 
 
 def test_format_reports_names_failures_held_back_tasks_conflicts_and_skew() -> None:

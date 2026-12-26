@@ -24,8 +24,11 @@
 
 const assert = require('assert');
 const harness = require('./simplify2_harness');
-const {send, snapshotEntry} = harness;
-const {tabEl} = require('./subagent_tab_helpers');
+// tabBarIds: the ids on the group strip, in order (the chat on screen
+// and its sub-agent tabs); activeTabId: the strip's active entry, the
+// tab on screen.
+const {send, snapshotEntry, stripIds: tabBarIds} = harness;
+const {tabEl, stripActive: activeTabId} = require('./subagent_tab_helpers');
 const ui = require('./ui_antipattern_harness');
 const {makeRunner} = ui;
 
@@ -39,25 +42,11 @@ function makePage() {
   return page;
 }
 
-// The ids on the group strip, in order: the chat on screen and its
-// sub-agent tabs.
-function tabBarIds(win) {
-  return Array.from(win.document.querySelectorAll('#tab-list .chat-tab'))
-    .filter(el => !!el.dataset.tabId)
-    .map(el => el.dataset.tabId);
-}
-
 // Every open chat tab (the Chats panel's subject), in tab order.
 function openChatIds(win) {
   return Array.from(win._testApi.openTabs())
     .filter(t => !t.isSubagentTab && !t.isContentTab)
     .map(t => t.id);
-}
-
-function activeTabId(win) {
-  // The strip's active entry is the tab on screen.
-  const el = win.document.querySelector('#tab-list .chat-tab.active');
-  return el ? el.dataset.tabId : null;
 }
 
 // A chat "parent" on screen with one sub-agent tab per *subIds* entry,
@@ -596,29 +585,11 @@ async function testCloseControlIsAccessibleAndDoesNotSwitchTabs() {
 async function openFiles(narrow, files) {
   const ctx = ui.makePage({narrow});
   openWindows.push(ctx.win);
-  ui.send(ctx.win, {type: 'configData', config: {work_dir: '/ws/a'}});
-  ui.send(ctx.win, {
-    type: 'tabs_state',
-    tabs: [{tabId: 'a1', workDir: '/ws/a', chatId: 'chat-1'}],
-  });
-  for (const name of files) {
-    const path = '/shared/' + name;
-    ui.send(ctx.win, {
-      type: 'fileContent',
-      tabId: 'a1',
-      path,
-      name,
-      content: 'v1',
-      version: '1',
-    });
-    await ui.sleep(0);
-  }
+  await ui.openFileTabs(ctx, files);
   return ctx;
 }
 
-function fileTab(win, name) {
-  return win.document.querySelector(`.content-tab[aria-label="${name}"]`);
-}
+const {fileTab} = ui;
 
 async function testFocusSurvivesClosingTheFocusedTab() {
   // A tab closed from its own close control takes the focused node
@@ -787,9 +758,17 @@ function testRemoteControlOrderAndThemeAccessibility() {
   ).map(el => el.id);
   assert.deepStrictEqual(
     actions,
-    ['model-picker', 'wait-spinner', 'send-btn', 'stop-btn'],
+    ['model-picker', 'wait-spinner', 'stop-slot', 'send-btn'],
     'the model picker must sit right of the footer, before the ' +
-      'spinner, send and stop controls',
+      'spinner, the stop control in its slot and the send control',
+  );
+  // Stop has a slot of its own beside Send, whose room is always kept:
+  // the row does not change when a task starts or ends.
+  assert.deepStrictEqual(
+    Array.from(win.document.getElementById('stop-slot').children).map(
+      el => el.id,
+    ),
+    ['stop-btn'],
   );
 
   const themeBtn = win.document.getElementById('theme-btn');

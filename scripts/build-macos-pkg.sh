@@ -37,7 +37,8 @@
 # (about 1 GB, so the Mac must be online), builds the app in ~/.kiss/kiss,
 # starts the kiss-web daemon and opens the app's window.  The installed
 # app is the one the curl installer installs, and its Update button
-# updates it the same way.
+# updates it the same way: compiled, with the copy of the sources in
+# ~/.kiss/kiss_pkg deleted when the install is done.
 #
 # An unsigned package installs only after the user has allowed it under
 # System Settings > Privacy & Security > "Open Anyway".  A package for

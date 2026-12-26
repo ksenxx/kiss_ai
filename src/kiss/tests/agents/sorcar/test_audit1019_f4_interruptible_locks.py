@@ -11,8 +11,9 @@
   holder released.  They now acquire through ``locked_call``, which
   acquires in short slices; the shape of each test
   is ``test_conc1018_f_repo_lock_stop.py``: a holder thread keeps the
-  lock for ``_HOLD_SECONDS``, the blocked thread is stopped after one
-  second and must end well before the holder releases.
+  lock until the test releases it, the blocked thread is stopped once
+  its stack shows it waiting for that lock and must end while the
+  holder still holds it.
 * S4-1 — ``_reclaim_process_lock`` and ``_file_lock`` waited without
   limit in the kernel's ``flock``; a wedged other process hung the
   waiter and nothing could stop it.  The wait is now polled (so a Stop
@@ -21,26 +22,27 @@
 * S4-3 — ``_git_stdout_head`` read git's stdout with a plain ``read``,
   which a descendant that left git's process group (``setsid``) kept
   open past the watchdog kill; and a git that could not start raised
-  out of it.  A git alias starting such a descendant shows the read
-  giving up ``PIPE_GIVE_UP_SECONDS`` after the kill, and an empty
+  out of it.  A git alias starting such a descendant (it ends once the
+  test creates its release file) shows the read giving up
+  ``PIPE_GIVE_UP_SECONDS`` after the kill, and an empty
   ``PATH`` shows the "no output" return.
 * D2-1 — a re-entrant sliced ``locked_call`` (the thread already
   owns the ``RLock``) used to enter its ``try`` before acquiring, so a
   Stop landing between the two made the ``finally`` release the OUTER
   hold (no ``RuntimeError``: the recursion count just dropped to 0).
   It now runs the critical section directly when the thread owns the
-  lock.  A ``sys.settrace`` line hook forces the interrupt onto the
-  acquire line and a second thread checks the outer hold survived.
+  lock.  A ``sys.setprofile`` hook raises the interrupt as the lock's
+  ``acquire`` is called and a second thread checks the outer hold
+  survived.
 """
 
 from __future__ import annotations
 
 import contextlib
 import functools
-import linecache
 import os
+import select
 import shlex
-import signal
 import subprocess
 import sys
 import tempfile
@@ -48,7 +50,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import FrameType
+from types import CodeType, FrameType
 from typing import Any
 
 import pytest
@@ -63,30 +65,46 @@ from kiss.agents.sorcar.git_worktree import (
     repo_lock,
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
+from kiss.core.file_lock import lock_exclusive
 from kiss.core.kiss_error import KISSError
 from kiss.core.locked import locked_call
 from kiss.core.processes import PIPE_GIVE_UP_SECONDS
 from kiss.server.task_runner import inject_keyboard_interrupt
-from kiss.tests.conftest import posix_only, seed_worktree
+from kiss.tests.agents.sorcar.conftest import make_repo
+from kiss.tests.conftest import posix_only, seed_worktree, wait_for
 
-_HOLD_SECONDS = 8.0
+# A safety bound only: every holder is released by the test.
+_HOLD_SECONDS = 60.0
 
 
-def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", str(path)], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@t"], check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "t"], check=True)
-    (path / "README.md").write_text("x\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "init"], check=True)
-    return path.resolve()
+def waits_in(
+    thread: threading.Thread, code: CodeType, matching: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """Whether *thread*'s stack has a frame running *code* whose locals are *matching*."""
+    assert thread.ident is not None
+    frame = sys._current_frames().get(thread.ident)
+    while frame is not None:
+        if frame.f_code is code and matching(dict(frame.f_locals)):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def probing(lock_path: Path, frame_locals: dict[str, Any]) -> bool:
+    """A *matching* of :func:`waits_in` on ``lock_exclusive``: it polls *lock_path*."""
+    name = getattr(frame_locals.get("target"), "name", None)
+    return isinstance(name, str) and os.path.realpath(name) == os.path.realpath(lock_path)
+
+
+def _taking(lock: object, frame_locals: dict[str, Any]) -> bool:
+    """A *matching* of :func:`waits_in` on ``locked_call``: it takes *lock*."""
+    return frame_locals.get("lock") is lock
 
 
 @pytest.fixture
 def repo() -> Iterator[Path]:
     with tempfile.TemporaryDirectory() as tmp:
-        yield _make_repo(Path(tmp) / "repo")
+        yield make_repo(Path(tmp) / "repo", branch="master").resolve()
 
 
 def _hold_lock(repo: Path, held: threading.Event, release: threading.Event) -> None:
@@ -100,11 +118,8 @@ def _hold_lock(repo: Path, held: threading.Event, release: threading.Event) -> N
         lock.release()
 
 
-def _run_until_stopped(
-    taker: Callable[[], object], started: threading.Event, outcome: dict[str, object],
-) -> None:
+def _run_until_stopped(taker: Callable[[], object], outcome: dict[str, object]) -> None:
     """Tab B: a ``repo_lock`` taker on the same repository."""
-    started.set()
     try:
         outcome["result"] = taker()
     except KeyboardInterrupt:
@@ -112,24 +127,30 @@ def _run_until_stopped(
 
 
 def _assert_stop_lands(
-    repo: Path, taker: Callable[[], object], blocker: Callable[[], None],
+    repo: Path,
+    taker: Callable[[], object],
+    release: Callable[[], None],
+    code: CodeType,
+    matching: Callable[[dict[str, Any]], bool],
 ) -> None:
-    """Run *taker* on a thread while *blocker* keeps it waiting; stop it after 1 s."""
-    started = threading.Event()
+    """Run *taker* on a thread; stop it once it waits in *code* (:func:`waits_in`).
+
+    The holder keeps the lock until *release*, which runs on every exit.
+    """
     outcome: dict[str, object] = {}
-    blocked = threading.Thread(
-        target=_run_until_stopped, args=(taker, started, outcome), daemon=True,
-    )
+    blocked = threading.Thread(target=_run_until_stopped, args=(taker, outcome), daemon=True)
     blocked.start()
-    assert started.wait(5)
-    time.sleep(1.0)
-    assert blocked.is_alive()
-    t_inject = time.monotonic()
-    assert blocked.ident is not None
-    assert inject_keyboard_interrupt(blocked.ident) == 1
-    blocked.join(timeout=_HOLD_SECONDS + 5)
-    blocker()
-    assert not blocked.is_alive()
+    try:
+        waiting = functools.partial(waits_in, blocked, code, matching)
+        assert wait_for(waiting, 30), f"the taker never waited for the lock: {outcome}"
+        t_inject = time.monotonic()
+        assert blocked.ident is not None
+        assert inject_keyboard_interrupt(blocked.ident) == 1
+        blocked.join(timeout=10)
+        assert not blocked.is_alive(), "the Stop did not land while the lock was held"
+    finally:
+        release()
+        blocked.join(timeout=10)
     assert "result" not in outcome, outcome
     stopped_at = outcome["stopped_at"]
     assert isinstance(stopped_at, float)
@@ -191,34 +212,57 @@ def test_stop_lands_while_blocked_on_another_tabs_repo_lock(repo: Path, name: st
         release.set()
         holder.join(timeout=5)
 
-    _assert_stop_lands(repo, taker, release_holder)
+    _assert_stop_lands(
+        repo, taker, release_holder, locked_call.__code__,
+        functools.partial(_taking, repo_lock(repo)),
+    )
 
 
 # --- S4-1: the cross-process flock wait is bounded and interruptible ---
 
 _FLOCK_HOLDER = """
-import fcntl, sys, time
+import fcntl, select, sys
 handle = open(sys.argv[1], "a+")
 fcntl.flock(handle, fcntl.LOCK_EX)
 print("held", flush=True)
-time.sleep(float(sys.argv[2]))
+select.select([sys.stdin], [], [], float(sys.argv[2]))
 """
 
 
-def _hold_flock_in_child(lock_path: Path, seconds: float) -> subprocess.Popen[str]:
-    """Another Sorcar process holding *lock_path* for *seconds*."""
+@contextlib.contextmanager
+def flock_held_by_child(lock_path: Path) -> Iterator[Callable[[], None]]:
+    """Hold *lock_path* in another process (another Sorcar) until released.
+
+    Yields the release: it closes the child's stdin, on which the child
+    waits at most ``_HOLD_SECONDS``, and reaps the child (killing it after
+    10 s).  Every exit of the block releases; the child's readiness is
+    awaited for 30 s at most.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
-        [sys.executable, "-c", _FLOCK_HOLDER, str(lock_path), str(seconds)],
-        stdout=subprocess.PIPE, text=True,
+        [sys.executable, "-c", _FLOCK_HOLDER, str(lock_path), str(_HOLD_SECONDS)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )
-    assert proc.stdout is not None
-    assert proc.stdout.readline().strip() == "held"
-    return proc
+    release = functools.partial(_end_child, proc)
+    try:
+        assert proc.stdout is not None
+        assert select.select([proc.stdout], [], [], 30)[0], "the child never took the lock"
+        assert proc.stdout.readline().strip() == "held"
+        yield release
+    finally:
+        release()
 
 
 def _end_child(proc: subprocess.Popen[str]) -> None:
-    proc.kill()
-    proc.wait(timeout=5)
+    """Let the child of :func:`flock_held_by_child` end; reap it and close its pipes."""
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.close()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+    proc.stdout.close()
 
 
 @posix_only("fcntl.flock held by a child process")
@@ -228,16 +272,13 @@ def test_reclaim_lock_held_by_another_process_raises_after_the_bound(
     git_common = _git_common_dir(repo)
     assert git_common is not None
     lock_path = git_common / "kiss-reclaim.lock"
-    child = _hold_flock_in_child(lock_path, 30)
     monkeypatch.setattr(git_worktree, "PROCESS_LOCK_TIMEOUT_SECONDS", 1.0)
-    try:
+    with flock_held_by_child(lock_path):
         t0 = time.monotonic()
         with pytest.raises(KISSError, match="kiss-reclaim.lock.*another Sorcar process"):
             with _reclaim_process_lock(repo):
                 pass
         assert 1.0 <= time.monotonic() - t0 < 5.0
-    finally:
-        _end_child(child)
     # Released by the child: the lock is taken at once and the normal path runs.
     t0 = time.monotonic()
     with _reclaim_process_lock(repo):
@@ -250,9 +291,13 @@ def test_stop_lands_while_waiting_for_another_processes_flock(repo: Path) -> Non
     """``GitWorktreeOps.create`` on a task thread, blocked by another process's flock."""
     git_common = _git_common_dir(repo)
     assert git_common is not None
-    child = _hold_flock_in_child(git_common / "kiss-reclaim.lock", _HOLD_SECONDS)
+    lock_path = git_common / "kiss-reclaim.lock"
     taker = functools.partial(GitWorktreeOps.create, repo, "kiss/wt-f4c", repo.parent / "wt3")
-    _assert_stop_lands(repo, taker, functools.partial(_end_child, child))
+    with flock_held_by_child(lock_path) as release:
+        _assert_stop_lands(
+            repo, taker, release, lock_exclusive.__code__,
+            functools.partial(probing, lock_path),
+        )
 
 
 # --- S4-3: ``_git_stdout_head`` cannot be held open by a stray descendant ---
@@ -260,11 +305,11 @@ def test_stop_lands_while_waiting_for_another_processes_flock(repo: Path) -> Non
 _SESSION_LEADER = """
 import os, sys, time
 os.setsid()
-with open(sys.argv[1], "w") as f:
-    f.write(str(os.getpid()))
 sys.stdout.write("hello\\n")
 sys.stdout.flush()
-time.sleep(float(sys.argv[2]))
+deadline = time.monotonic() + float(sys.argv[2])
+while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline:
+    time.sleep(0.05)
 """
 
 
@@ -274,9 +319,10 @@ def test_stdout_head_gives_up_on_a_pipe_held_by_a_descendant_in_its_own_session(
 ) -> None:
     script = tmp_path / "leader.py"
     script.write_text(_SESSION_LEADER)
-    pid_file = tmp_path / "leader.pid"
+    # The leader ends once this file exists: no signal goes to a pid it may no longer own.
+    release = tmp_path / "leader.release"
     alias = "!" + " ".join(
-        shlex.quote(a) for a in (sys.executable, str(script), str(pid_file), "60")
+        shlex.quote(a) for a in (sys.executable, str(script), str(release), "60")
     )
     monkeypatch.setattr(git_worktree, "_GIT_TIMEOUT_SECONDS", 1.0)
     t0 = time.monotonic()
@@ -285,8 +331,7 @@ def test_stdout_head_gives_up_on_a_pipe_held_by_a_descendant_in_its_own_session(
             "-c", f"alias.hang={alias}", "hang", cwd=repo, max_bytes=1000,
         )
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        release.touch()
     elapsed = time.monotonic() - t0
     assert (text, truncated) == ("hello", True)
     assert 1.0 <= elapsed < 1.0 + PIPE_GIVE_UP_SECONDS + 4.0, f"read held for {elapsed:.1f}s"
@@ -304,17 +349,11 @@ def test_stdout_head_without_git_on_the_path_reports_no_output(
 
 # --- D2-1: a Stop before a re-entrant acquire must not release the outer hold ---
 
-_INNER_CODE = locked_call.__code__
-
-
-def _interrupt_at_acquire(frame: FrameType, event: str, arg: Any) -> Any:
-    """Trace hook: ``KeyboardInterrupt`` on the acquire line of ``locked_call``."""
-    if frame.f_code is not _INNER_CODE:
-        return None
-    source_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
-    if event == "line" and "lock.acquire(" in source_line:
-        raise KeyboardInterrupt
-    return _interrupt_at_acquire
+def _interrupt_at_acquire(lock: threading.RLock, frame: FrameType, event: str, arg: Any) -> None:
+    """Profile hook: ``KeyboardInterrupt`` as *lock*'s ``acquire`` is called, before it runs."""
+    if event == "c_call" and getattr(arg, "__self__", None) is lock:
+        if arg.__name__ == "acquire":
+            raise KeyboardInterrupt
 
 
 def _inner() -> str:
@@ -337,13 +376,14 @@ def _other_thread_can_take(lock: threading.RLock) -> bool:
 
 def _outer(lock: threading.RLock, outcome: dict[str, object]) -> None:
     """The outer critical section: a nested take, with a Stop landing before its acquire."""
-    sys.settrace(_interrupt_at_acquire)
+    previous = sys.getprofile()
+    sys.setprofile(functools.partial(_interrupt_at_acquire, lock))
     try:
         outcome["inner"] = locked_call(lock, _inner)
     except KeyboardInterrupt:
         outcome["stopped"] = True
     finally:
-        sys.settrace(None)
+        sys.setprofile(previous)
     # Still inside the outer hold: no other thread may take the lock.
     outcome["leaked"] = _other_thread_can_take(lock)
 

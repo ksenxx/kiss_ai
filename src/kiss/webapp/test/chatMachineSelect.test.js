@@ -3,7 +3,7 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 //
-// The machine drop-down of the strip along the bottom of the window
+// The machine drop-down of the strip along the top of the window
 // (#chat-machine: the select holds the entries and the pick and is
 // never shown; the page shows its button, whose label reads the entry
 // in use and whose press opens the list of media/searchSelect.js):
@@ -66,8 +66,11 @@ const {
   pickMachine: pick,
   stripButton,
   stripLabel,
+  ofType,
+  lastMsg,
 } = require('./simplify2_harness');
 const {lastGetHistory, makeRow} = require('./history_helpers');
+const {typeAndSend: submit} = require('./attachment_helpers');
 
 const MACHINES = [
   {
@@ -109,23 +112,13 @@ function tooltip(win) {
   return stripButton(win, 'chat-machine').title;
 }
 
-function submit(win, text) {
-  win.document.getElementById('task-input').value = text;
-  win.document.getElementById('send-btn').click();
-}
-
-function lastSubmit(posted) {
-  const submits = posted.filter(m => m && m.type === 'submit');
-  return submits[submits.length - 1];
-}
-
 function setMachines(posted) {
   return posted.filter(m => m && m.type === 'setMachine').map(m => m.machine);
 }
 
 // A page that knows this machine's name and the registered machines.
-function readyPage(state) {
-  const page = makePage(state);
+function readyPage() {
+  const page = makePage();
   send(page.win, {type: 'configData', config: {}, machine: 'laptop'});
   send(page.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
   return page;
@@ -138,7 +131,7 @@ function runTask(win, posted, text) {
   const tabId = win._testApi.getActiveTabId();
   send(win, {type: 'status', running: true, tabId});
   send(win, {type: 'status', running: false, tabId});
-  return lastSubmit(posted);
+  return lastMsg(posted, 'submit');
 }
 
 // The three registered machines of MACHINES as the drop-down lists
@@ -584,7 +577,7 @@ function testAnAddressNamedMachineIsListedByItsHostName() {
   console.log('  ok - an address-named machine is listed by its host name');
 }
 function testAClosedTabForgetsAndAReloadRestores() {
-  const {win, posted, state} = readyPage();
+  const {win, state} = readyPage();
   const api = win._testApi;
   // Two chats sent to gpu-box that the daemon has not bound yet: each
   // holds its machine as an unsent pick.
@@ -861,7 +854,7 @@ function testAPickMadeWhileTheChatRunsOpensANewChatAndLeavesTheRun() {
   const api = win._testApi;
   const tab = api.getActiveTabId();
   submit(win, 'run here');
-  assert.strictEqual(lastSubmit(posted).machine, '', 'the task runs here');
+  assert.strictEqual(lastMsg(posted, 'submit').machine, '', 'the task runs here');
   send(win, {type: 'status', running: true, tabId: tab});
   assert.ok(!select(win).disabled, 'the drop-down stays usable mid-run');
 
@@ -902,7 +895,7 @@ function testAPickMadeWhileTheChatRunsOpensANewChatAndLeavesTheRun() {
   send(win, {type: 'status', running: false, tabId: tab});
   posted.length = 0;
   submit(win, 'go on here');
-  const here = lastSubmit(posted);
+  const here = lastMsg(posted, 'submit');
   assert.strictEqual(here.tabId, tab);
   assert.strictEqual(here.machine, '', 'the chat left keeps its machine');
 
@@ -911,7 +904,7 @@ function testAPickMadeWhileTheChatRunsOpensANewChatAndLeavesTheRun() {
   assert.strictEqual(select(win).value, 'gpu-box');
   posted.length = 0;
   submit(win, 'now on the gpu');
-  const there = lastSubmit(posted);
+  const there = lastMsg(posted, 'submit');
   assert.strictEqual(there.tabId, fresh);
   assert.strictEqual(there.machine, 'gpu-box', 'the new chat runs there');
   win.close();
@@ -999,7 +992,7 @@ function testARefusedRunKeepsTheChatsMachineAndThePick() {
   const tab = api.getActiveTabId();
   assert.notStrictEqual(tab, left, 'the pick opened a new chat');
   submit(win, 'now on the gpu');
-  assert.strictEqual(lastSubmit(posted).machine, 'gpu-box');
+  assert.strictEqual(lastMsg(posted, 'submit').machine, 'gpu-box');
   assert.deepStrictEqual(
     persistedPicks(state),
     {[tab]: 'gpu-box'},
@@ -1019,8 +1012,14 @@ function testARefusedRunKeepsTheChatsMachineAndThePick() {
   );
   assert.deepStrictEqual(persistedPicks(state), {[tab]: 'gpu-box'});
   // The retry goes through: the daemon's binding confirms the pick.
+  const before = ofType(posted, 'submit').length;
   submit(win, 'try again');
-  assert.strictEqual(lastSubmit(posted).machine, 'gpu-box');
+  const retries = ofType(posted, 'submit').slice(before);
+  assert.deepStrictEqual(
+    retries.map(m => [m.prompt, m.tabId, m.machine]),
+    [['try again', tab, 'gpu-box']],
+    'the retry is posted once, for the chat, on gpu-box',
+  );
   send(win, {type: 'tabMachine', tabId: tab, machine: 'gpu-box'});
   assert.deepStrictEqual(persistedPicks(state), {}, 'bound: no pick left');
   assert.strictEqual(select(win).value, 'gpu-box');
@@ -1211,8 +1210,8 @@ function testPlusOpensItsChatOnTheMachineTheDropDownShows() {
   assert.strictEqual(select(win).value, 'gpu-box');
   assert.deepStrictEqual(persistedPicks(state), {[second]: 'gpu-box'});
   submit(win, 'evaluate');
-  assert.strictEqual(lastSubmit(posted).tabId, second);
-  assert.strictEqual(lastSubmit(posted).machine, 'gpu-box');
+  assert.strictEqual(lastMsg(posted, 'submit').tabId, second);
+  assert.strictEqual(lastMsg(posted, 'submit').machine, 'gpu-box');
   win.close();
 
   // A new chat that is open already is brought forward and moved to
@@ -1237,8 +1236,8 @@ function testPlusOpensItsChatOnTheMachineTheDropDownShows() {
   assert.deepStrictEqual(persistedPicks(other.state), {[waiting]: ''});
   assert.deepStrictEqual(setMachines(other.posted), []);
   submit(other.win, 'also here');
-  assert.strictEqual(lastSubmit(other.posted).tabId, waiting);
-  assert.strictEqual(lastSubmit(other.posted).machine, '');
+  assert.strictEqual(lastMsg(other.posted, 'submit').tabId, waiting);
+  assert.strictEqual(lastMsg(other.posted, 'submit').machine, '');
   other.win.close();
   console.log('  ok - "+" opens its chat on the machine the drop-down shows');
 }

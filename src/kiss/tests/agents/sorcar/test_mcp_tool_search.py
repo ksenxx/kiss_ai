@@ -19,7 +19,6 @@ against a scripted OpenAI-compatible endpoint.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 import time
@@ -35,12 +34,14 @@ from kiss.agents.sorcar.decide_tool import DEFAULT_DECISIONS_MODEL
 from kiss.agents.sorcar.mcp_servers import (
     MCPManager,
     MCPServerConfig,
+    add_mcp_server,
     make_mcp_tools,
-    save_mcp_server,
+    user_mcp_config_path,
 )
 from kiss.agents.sorcar.mcp_tool_search import DeferredTools
 from kiss.core import tool_interrupt
 from kiss.core.models.model_info import model
+from kiss.tests.agents.sorcar.mcp_config_seed import seed_mcp_server
 
 _REPLAY_SERVER = '''
 import json
@@ -127,26 +128,6 @@ def _bulk(count: int) -> list[dict]:
         _tool(f"op_{i}", f"Operation {i}. " + "x" * 1500, ("target",), target=_TEXT)
         for i in range(count)
     ]
-
-
-@pytest.fixture
-def real_stdin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
-    """Give ``sys.stdin`` and the MCP errlog real file descriptors."""
-    # Imported before sys.stderr is redirected: the module binds
-    # ``errlog=sys.stderr`` as a default argument at import time.
-    from mcp.client.stdio import stdio_client
-
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-    wrapped = stdio_client.__wrapped__  # type: ignore[attr-defined]
-    monkeypatch.setattr(wrapped, "__defaults__", (errlog,))
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
 
 
 @pytest.fixture
@@ -421,10 +402,12 @@ def test_a_saved_always_load_survives_and_does_not_restart_the_server(project: P
     entry = json.loads((project / ".mcp.json").read_text())["mcpServers"]["clock"]
     (project / ".mcp.json").unlink()
     config = MCPServerConfig(name="clock", command=entry["command"], args=tuple(entry["args"]))
-    saved = save_mcp_server(replace(config, always_load=False), "project", str(project))
-    assert json.loads(saved.read_text())["mcpServers"]["clock"]["alwaysLoad"] is False
+    add_mcp_server(replace(config, always_load=False), str(project))
+    saved = json.loads(user_mcp_config_path().read_text())
+    assert saved["mcpServers"]["clock"]["alwaysLoad"] is False
     assert _listed(_load(project)) == META
-    save_mcp_server(replace(config, always_load=True), "project", str(project))
+    # Edited by hand: nothing in the product replaces a configured server.
+    seed_mcp_server(replace(config, always_load=True), "user", str(project))
     assert _listed(_load(project)) == ["clock_now"]
     assert log.read_text().splitlines() == ["start"]
 
@@ -657,8 +640,8 @@ def test_a_deferred_tool_called_by_name_in_cli_text_keeps_its_argument_types(
     """A CLI model's call arrives as text; the deferred tool's own schema types its arguments."""
     from kiss.core.models.claude_code_model import ClaudeCodeModel
     from kiss.core.models.model import _build_text_based_tools_prompt
-    from kiss.tests.conftest import install_cli_script
-    from kiss.tests.core.models.test_cc_xml_invoke_tool_calls import _FAKE_CLAUDE, _delta_lines
+    from kiss.tests.core.models.conftest import install_replaying_claude
+    from kiss.tests.core.models.test_cc_xml_invoke_tool_calls import _delta_lines
 
     _add_server(project, "tracker", TRACKER, alwaysLoad=False)
     tools = _load(project)
@@ -666,12 +649,10 @@ def test_a_deferred_tool_called_by_name_in_cli_text_keeps_its_argument_types(
         '<invoke name="tracker_add_issue_comment">\n<parameter name="repo">o/d</parameter>\n'
         '<parameter name="number">7</parameter>\n<parameter name="body">123</parameter>\n</invoke>'
     )
-    events = project.parent / "events.jsonl"
-    events.write_text("\n".join(_delta_lines(text, 5)) + "\n", encoding="utf-8")
     bin_dir = project.parent / "bin"
     bin_dir.mkdir()
-    install_cli_script(bin_dir / "claude", _FAKE_CLAUDE.format(events=str(events)))
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    events = install_replaying_claude(bin_dir, monkeypatch)
+    events.write_text("\n".join(_delta_lines(text, 5)) + "\n", encoding="utf-8")
     cli = ClaudeCodeModel("cc/opus", model_config={"timeout": 20})
     cli.initialize("Comment on issue 7 of o/d.")
     (call,), _, _ = cli.generate_and_process_with_tools(tools)

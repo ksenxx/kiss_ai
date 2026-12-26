@@ -55,6 +55,7 @@ def base_url() -> Iterator[str]:
     finally:
         httpd.shutdown()
         thread.join(timeout=10)
+        httpd.server_close()
 
 
 @pytest.fixture

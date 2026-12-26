@@ -127,7 +127,6 @@ from kiss.agents.sorcar.daemon_client import (
     run as run,
 )
 from kiss.agents.sorcar.machines import default_name, local_machine_name
-from kiss.agents.sorcar.persistence import _rename_remote_subtasks_machine
 from kiss.agents.sorcar.sea_settings import file_stamp
 from kiss.core.brand import PRODUCT_NAME
 from kiss.core.config import machine_home
@@ -140,6 +139,7 @@ from kiss.server import (
     machine_load,
     machine_reboot,
     machine_specs,
+    office_ai,
     sidebar_panels,
     users,
 )
@@ -172,6 +172,13 @@ HISTORY_FIRST_WAIT = 3.0
 See :meth:`ServerApi.await_history_reply`; a second past the merged
 history's own wait for a machine that does not answer
 (:data:`~kiss.agents.sorcar.machines.HISTORY_FANOUT_WAIT`).
+"""
+
+HISTORY_AHEAD_WAIT = 0.5
+"""Seconds the replies of a ``ready`` wait for this daemon's own CHATS rows.
+
+See :meth:`ServerApi.await_own_history`; the rows of a page take a few
+milliseconds, and a daemon that needs longer answers the ``ready`` first.
 """
 
 
@@ -275,6 +282,12 @@ class ApiCommand:
             while the guest's store is held open, and is refused while
             this machine cannot keep stores or confine programs.  A
             command that only shows history needs no store.
+        daemon: Whether the command is a daemon's own business with
+            this one: what another daemon that has this machine
+            registered sends on its own account, naming no user, and
+            is answered with nothing of anybody's
+            (:meth:`ServerApi._stamp_sender`).  ``False`` for every
+            command that is somebody's to send.
     """
 
     name: str
@@ -283,6 +296,7 @@ class ApiCommand:
     guest: bool = False
     needs: tuple[Need, ...] = ()
     store: bool = False
+    daemon: bool = False
 
 
 _TASK_READ = Need("taskId", "task", access.READ)
@@ -336,8 +350,15 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("getTaskTags", required=("taskId",), guest=True, needs=(_TASK_READ,)),
     ApiCommand("setTaskTags", required=("taskId", "tags"), guest=True, needs=(_TASK_OWNER,)),
     # ``maxBudget`` is not required here: its handler answers a missing
-    # or malformed one with the ``taskBudget`` the page waits for.
-    ApiCommand("setTaskBudget", required=("taskId",), guest=True, needs=(_TASK_OWNER,)),
+    # or malformed one with the ``taskBudget`` the page waits for.  It
+    # takes ``full``, not ``owner``: the user a task runs for has that
+    # much in a chat that is shared with them.  The handler refuses
+    # whoever has it and neither owns the task nor sent it
+    # (``access.budget_refusal``).
+    ApiCommand(
+        "setTaskBudget", required=("taskId",), guest=True,
+        needs=(Need("taskId", "task", access.FULL),),
+    ),
     ApiCommand("deleteTask", required=("taskId",), guest=True, needs=(_TASK_OWNER,)),
     ApiCommand("deleteChat", required=("chatId",), guest=True, needs=(_CHAT_OWNER,)),
     ApiCommand("getProjects", guest=True),
@@ -386,9 +407,15 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     # step with the accounts it has of the sender (``singularity.connect.hosted_client``).
     ApiCommand("connectOpen", guest=True, store=True),
     ApiCommand("connectSync", guest=True, store=True),
-    # A chat the office's page asks one of the owner's models, or what was said to the page for
-    # the owner's speech-to-text to write down (``kiss.server.office_ai``).
-    ApiCommand("officeAi", required=("op", "bridge")),
+    # What the sender has at Google, copied into the sender's KISS Drive with the sender's
+    # sign-in of KISS Connect, and the documents the page made of the copies
+    # (``singularity.connect.google_sync``).
+    ApiCommand("googleSync", required=("app",), guest=True, store=True),
+    ApiCommand("googleSyncNote", required=("app", "natives"), guest=True, store=True),
+    # A chat the office's page asks one of the sender's models, or what was said to the page for
+    # the sender's speech-to-text to write down (``kiss.server.office_ai``): a guest's runs on
+    # the models the guest may use, with the keys in the guest's store, and is the guest's spend.
+    ApiCommand("officeAi", required=("op", "bridge"), guest=True, store=True),
     ApiCommand("browserOpen"),
     ApiCommand("browserClose", required=("tab_id",)),
     ApiCommand("browserNavigate", required=("tab_id", "action")),
@@ -456,10 +483,10 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("getMachines", handler="get_machines", guest=True),
     ApiCommand("getMachineLoad", handler="get_machine_load"),
     ApiCommand("machineAction", required=("action", "name"), handler="machine_action"),
-    # Sent by a machine over its link, never by a page: the machines it
-    # has added since, and the end of the link.
-    ApiCommand("machineIntroduce", required=("cards",), handler="machine_introduce"),
-    ApiCommand("machineForget", handler="machine_forget"),
+    # Sent by a machine over its link as its own, never by a page: the
+    # machines it has added since, and the end of the link.
+    ApiCommand("machineIntroduce", required=("cards",), handler="machine_introduce", daemon=True),
+    ApiCommand("machineForget", handler="machine_forget", daemon=True),
     # A guest's own sign-ins, in the guest's store.
     ApiCommand("getAppsStatus", handler="get_apps_status", guest=True, store=True),
     ApiCommand(
@@ -482,6 +509,7 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
         "recommendationClicked", required=("task", "position", "shown"),
         handler="recommendation_clicked",
     ),
+    ApiCommand("recommendationSeen", required=("task",), handler="recommendation_seen"),
     ApiCommand("listDir", handler="list_dir", guest=True, store=True),
     ApiCommand("gitStatus", handler="git_status", guest=True, store=True),
     ApiCommand("gitLog", handler="git_log", guest=True, store=True),
@@ -517,7 +545,7 @@ API: dict[str, ApiCommand] = {c.name: c for c in (
     ApiCommand("updateModels", handler="update_models"),
     ApiCommand("snoozeUpdate", handler="snooze_update"),
     ApiCommand("updateWhenIdle", handler="update_when_idle"),
-    ApiCommand("ping", handler="ping", guest=True),
+    ApiCommand("ping", handler="ping", guest=True, daemon=True),
     ApiCommand("serverReset", handler="server_reset"),
     ApiCommand(
         "voiceTranscribe", required=("audio",), handler="voice_transcribe", guest=True,
@@ -693,6 +721,22 @@ class Auth:
             is sent to it as separate ``part`` frames
             (:func:`~kiss.agents.sorcar.local_endpoint.frame_parts`),
             whole to any other client.
+        bundle: The peer takes several frames in one (``"bundle": true``,
+            named where ``parts`` is: the webapp's ``transport.js``, a
+            machine's stream of a tab, ``daemon_client``): the frames
+            that queue for it behind a send go out as one bundle
+            (:func:`~kiss.agents.sorcar.local_endpoint.bundle_frame`),
+            one by one to any other client.
+        slices: The peer gathers the slices of a transcript
+            (``"slices": true``, named where ``parts`` is, by the same
+            three): a frame whose long ``events`` list makes it a
+            :class:`~kiss.agents.sorcar.local_endpoint.Transcript` is
+            sent to it as that transcript's slices, in parts or whole
+            to any other client.
+        views: The peer shows no chat tab (``"views": true``, named
+            where ``parts`` is: a machine's stream of this machine's
+            terminals and browser pages): nothing that is sent for a
+            chat tab is sent to it.
         password: The stored password a ``"remote"`` client was
             admitted with (``""`` for the other kinds).  The transport
             shuts the session out once another one is in force.
@@ -712,14 +756,18 @@ class Auth:
             link or stream the connection is, admitted by the handshake
             of :mod:`kiss.agents.sorcar.machine_channel` (a ``"local"``
             client); empty for every other peer.  Such a connection's
-            ``link``, ``parts`` and ``user_browser`` are those of the
-            machine's sealed finish, not of its ``auth`` frame, which
-            anybody between the two machines may have written.
+            ``link``, ``parts``, ``bundle``, ``slices``, ``views`` and
+            ``user_browser`` are those of the machine's sealed finish,
+            not of its ``auth`` frame, which anybody between the two
+            machines may have written.
     """
 
     kind: AuthKind
     link: bool = False
     parts: bool = False
+    bundle: bool = False
+    slices: bool = False
+    views: bool = False
     password: str = ""
     user_browser: str = ""
     token: str = ""
@@ -734,13 +782,15 @@ def _auth_result(
     link = fields.get("link") is True
     daemon = fields.get("userBrowser")
     return Auth(
-        kind, link=link, parts=fields.get("parts") is True, password=password,
+        kind, link=link, parts=fields.get("parts") is True,
+        bundle=fields.get("bundle") is True, slices=fields.get("slices") is True,
+        views=fields.get("views") is True, password=password,
         user_browser=daemon if isinstance(daemon, str) and not link else "", token=token,
         machine=machine,
     )
 
 
-def _auth_ok(local: bool, proof: str = "") -> str:
+def _auth_ok(local: bool, proof: str = "", zstd: bool = False) -> str:
     """Return the ``auth_ok`` frame for an accepted auth or password-enrolment proof.
 
     ``echoesGeneration`` tells a machine link (``machines.MachineLink``)
@@ -759,10 +809,16 @@ def _auth_ok(local: bool, proof: str = "") -> str:
         proof: This daemon's proof that it knows the remote password,
             for a machine that enrols with it (:meth:`Session.proof
             <kiss.agents.sorcar.machine_channel.Session.proof>`).
+        zstd: Whether to tell an admitted machine that this daemon
+            opens Zstandard (:data:`machine_channel.ZSTD
+            <kiss.agents.sorcar.machine_channel.ZSTD>`), so its link
+            may seal with it.
     """
     frame: dict[str, Any] = {"type": "auth_ok", "local": local, "echoesGeneration": True}
     if proof:
         frame["proof"] = proof
+    if zstd:
+        frame["zstd"] = True
     return json.dumps(frame)
 
 
@@ -832,15 +888,6 @@ def _enrolment_reply(
         logger.warning("Refusing an enrolment: the remote password changed since it was proved")
         return {"error": _WRONG_ENROL_PASSWORD}
     return backend._admit_enrolment(request, machine_channel.encoded(key))
-
-
-def _names_by_identity(registry: list[machines.Machine]) -> dict[str, str]:
-    """Return the name of each machine of *registry*, by what a rename leaves it.
-
-    Its key, or the address it is dialled at for an entry that has no
-    key yet (one an older version wrote, not reached since).
-    """
-    return {machine.key or machine.address(): machine.name for machine in registry}
 
 
 def _introduced(key: str, cards: object) -> dict[str, Any]:
@@ -1115,9 +1162,9 @@ class ServerBackend(Protocol):
         self, cmd: dict[str, Any], endpoint: Any,
     ) -> None: ...
 
-    async def _handle_voice_transcribe(
+    def _handle_voice_transcribe(
         self, cmd: dict[str, Any], endpoint: Any,
-    ) -> None: ...
+    ) -> Coroutine[Any, Any, None]: ...
 
     def _handle_voice_stream(self, cmd: dict[str, Any], endpoint: Any) -> None: ...
 
@@ -1156,6 +1203,8 @@ class ServerBackend(Protocol):
     def _tunnel_logout(self) -> dict[str, Any]: ...
 
     def _user_session(self, credential: str) -> str: ...
+
+    def _ask_before_reset(self, conn_id: str) -> bool: ...
 
     async def _handle_server_reset(self, conn_id: str = "") -> None: ...
 
@@ -1253,10 +1302,9 @@ class ServerApi:
     )
     own_actions: frozenset[str] = frozenset({
         "cronAction", "machineAction", "appAction",
-        "startCodexLogin", "recordFileUsage", "recommendationClicked",
+        "startCodexLogin", "recordFileUsage", "recommendationClicked", "recommendationSeen",
         "shareChatTasks", "searchSkills", "installSkill", "deleteSkill",
         "searchPackages", "installPackage", "deletePackage",
-        "startTunnelLogin", "cancelTunnelLogin", "tunnelLogout",
     })
     polls: frozenset[str] = frozenset({
         *sidebar_panels.MACHINE_PANEL_REPLIES,
@@ -1298,12 +1346,6 @@ class ServerApi:
         # (``_machine_lock``) instead of living for the daemon's life.
         self._machine_locks: dict[str, asyncio.Lock] = {}
         self._machine_lock_users: Counter[str] = Counter()
-        # The name each registered machine had when the registry was
-        # last looked at, by the machine's key (its address while it
-        # has none): one found under another name is a machine that
-        # was renamed (:meth:`follow_renames`, one call at a time).
-        self._machine_names = _names_by_identity(machines.load_machines())
-        self._renames_lock = asyncio.Lock()
         # The subpanel forward in flight per (connection, command,
         # machine): a poll repeated while its predecessor is still
         # waiting on the machine is dropped (see ``_spawn_panel_reply``).
@@ -1323,6 +1365,11 @@ class ServerApi:
         # The latest history page asked for per connection (see
         # ``get_history``): the connection's next one is answered after it.
         self._pending_history: dict[str, asyncio.Task[None]] = {}
+        # Per connection with history pages under way: set while the
+        # page being answered waits for the registered machines' rows
+        # (see ``await_own_history``).  The page's worker thread says
+        # so; the entry goes with the connection's last page.
+        self._history_asks_machines: dict[str, asyncio.Event] = {}
         # The latest ``@``-mention file list asked of a machine per
         # (connection, tab, machine) (see ``dispatch``): the next one
         # with the same key is answered after it.
@@ -1337,19 +1384,28 @@ class ServerApi:
         # or that of one list of the Skills subpanel (the skills of a
         # folder, the extensions, the plugins).
         self._pending_reads: dict[tuple[str, str, str], asyncio.Task[None]] = {}
+        # The highest ``listGeneration`` asked for in a queue of a Skills
+        # list while it holds a list (see ``_queue_list``).
+        self._list_generations: dict[tuple[str, str, str], int] = {}
         # The latest tunneling mode picked per (connection, machine;
         # empty for this daemon; see ``set_tunnel_mode``): the next
         # one with the same key is stored after it.
         self._pending_modes: dict[tuple[str, str], asyncio.Task[None]] = {}
+        # The latest cancel of, or sign-out from, the tunnel server per
+        # (connection, machine; empty for this daemon; see
+        # ``start_tunnel_login``): a sign-in asked after it starts once
+        # it is done, so it never cancels the sign-in that replaced the
+        # one cancelled.
+        self._pending_logins: dict[tuple[str, str], asyncio.Task[None]] = {}
         # The brand's running ``signin login`` (see ``signin_login``).
         self.signin = SigninLogin()
         # The ids of the notices this daemon was told to retire (see
         # ``dismiss_notice``): a ``ready`` skips them in the event-loop
         # step in which it sends its bootstrap events.
         self.dismissed_notices: set[str] = set()
-        # Set by ``cancel_background_replies``: from then on no reply
-        # is spawned (a frame can still arrive while the cancelled
-        # tasks are awaited, before the listeners close).
+        # Set by ``stop_admitting``: from then on no reply is spawned
+        # and no Git Commit or Create PR is started (a frame can still
+        # arrive while a shutdown waits, before the listeners close).
         self._closing = False
         for spec in self.commands.values():
             if not callable(
@@ -1371,7 +1427,10 @@ class ServerApi:
            tail all key the tab identically.
         2. Validates *cmd* against the catalog
            (:func:`validate_command`) and answers an invalid command
-           with a direct ``error`` event to the sender only.
+           with a direct ``error`` event to the sender only, which
+           tells a registered machine which of its requests it
+           refuses, as every refusal below does
+           (:func:`~kiss.server.commands.request_generation`).
         3. Stamps the connection's ``conn_id`` as ``connId`` —
            overwriting any client-supplied value so it cannot be
            spoofed — which keys the backend's per-connection
@@ -1463,6 +1522,8 @@ class ServerApi:
             reply: dict[str, Any] = {"type": "error", "text": error}
             if tab_id:
                 reply["tabId"] = tab_id
+            if generation := request_generation(cmd, of_link=True):
+                reply["generation"] = generation
             await self._backend._reply_direct(ctx.endpoint, reply, str(cmd.get("type")))
             return
         # Whose tab the command names is the stream's to say that
@@ -1473,8 +1534,24 @@ class ServerApi:
             cmd.pop("tabUser", None)
         cmd["connId"] = ctx.conn_state["conn_id"]
         await self._stamp_sender(cmd, ctx)
+        # Who started a task is separate from whose permissions it runs
+        # with.  A page (even on loopback) sends ``submit``; a program
+        # uses the local token.  Preserve that distinction when a daemon
+        # forwards the submit.  ``run`` is the programmatic API, except
+        # for a frontend explicitly relaying a user's own input.  A
+        # local child keeps its parent's cron rule; a child sent across
+        # machines has no parent row on the receiving daemon.
+        peer = bool(ctx.conn_state.get("peer"))
+        if cmd["type"] == "submit" and not peer:
+            cmd["automatic"] = ctx.is_local
+        elif cmd["type"] == "run":
+            cmd["automatic"] = not cmd.get("userInitiated") and (
+                peer or not str_field(cmd, "parentTaskId").strip()
+            )
         # Refused before the command is forwarded anywhere, the settings
-        # of a registered machine included.
+        # of a registered machine included.  Updates, the server reset
+        # and reboots are the owner's on every machine, a hosted one
+        # (``hosted_machine``) too: no catalog entry lets a guest send them.
         refusal = self._guest_refusal(cmd, ctx)
         # Nobody names, and so steers or closes, the tab of another
         # user, and a tab that was nobody's is its sender's from then
@@ -1535,17 +1612,30 @@ class ServerApi:
         users, each stamped by that daemon with a ``user`` field: the
         user's address, or ``""`` for a user that daemon has no
         address for (it is signed in nowhere, or its scheduler started
-        the task).  A command of that connection without the field is
-        no user's: it is that daemon's own (a ``ping``, a card it
-        introduces, the upkeep of its streams).  Nobody's (``""``)
-        when the scheduler, not a person, started the task, and when
-        another daemon forwards a command that is not the owner's here
-        for a user it names no address for.
+        the task).  Nobody's (``""``) when the scheduler, not a
+        person, started the task, and when another daemon forwards a
+        command that is not the owner's here for a user it names no
+        address for.
+
+        A command without the field that comes over a connection a
+        machine's key admitted is that daemon's own, and nobody's
+        here: it has neither the owner's rights nor a user's, and
+        names the tab of nobody (what it says of ``tabUser`` is
+        dropped).  It is carried out only when it is a daemon's own
+        business (:attr:`ApiCommand.daemon`: a ``ping``, the cards
+        of the machines it introduces, the end of its link, what it
+        says of a call) and names no tab; it is then marked
+        ``daemonsOwn``, which nobody else writes.  Every other one is
+        refused as the command of somebody this machine does not let
+        in is (:meth:`_guest_refusal`): a daemon names the user of
+        whatever it sends for one, the upkeep of its streams
+        included.
 
         ``isOwner`` says whether the command is the owner's of this
         machine.  A command that another daemon forwards for a user:
-        when that user is the owner here (:meth:`_names_owner`).  Every
-        other command of a daemon that serves one user: always.
+        when that user is the owner here (:meth:`_names_owner`).  That
+        daemon's own: never.  Every other command of a daemon that
+        serves one user: always.
 
         Only a program on this machine and another daemon, which
         dispatch sub-agents, are believed about a parent task
@@ -1564,9 +1654,15 @@ class ServerApi:
         state = ctx.conn_state
         peer = bool(state.get("peer"))
         cmd.pop("userEpoch", None)
+        cmd.pop("daemonsOwn", None)
+        nobodys = bool(state.get("machineKey")) and "user" not in cmd
+        if nobodys:
+            cmd.pop("tabUser", None)
+            if self.commands[cmd["type"]].daemon and not cmd.get("tabId"):
+                cmd["daemonsOwn"] = True
         forwarded = peer and "user" in cmd
         stamped = str_field(cmd, "user").strip().lower() if peer else ""
-        cmd["isOwner"] = not forwarded or self._names_owner(stamped, cmd)
+        cmd["isOwner"] = not nobodys and (not forwarded or self._names_owner(stamped, cmd))
         if cmd["isOwner"] and _sent_by_nobody(cmd, ctx):
             cmd["user"] = ""
         elif stamped:
@@ -1611,13 +1707,16 @@ class ServerApi:
 
         This daemon serves one user: a command that is not the owner's
         (another daemon forwards it for somebody else,
-        :meth:`_names_owner`) is refused, whatever it asks for.
+        :meth:`_names_owner`, or sends it for nobody) is refused,
+        whatever it asks for.  Not another daemon's own business with
+        this one (``daemonsOwn``, :meth:`_stamp_sender`): that is no
+        user's, and is answered with nothing of the owner's.
 
         Args:
             cmd: The validated, stamped command.
             ctx: The transport context of the call.
         """
-        return "" if cmd["isOwner"] else users.OWNER_ONLY
+        return "" if cmd["isOwner"] or cmd.get("daemonsOwn") else users.OWNER_ONLY
 
     @staticmethod
     def _tab_user(cmd: dict[str, Any], ctx: ApiContext) -> str:
@@ -1716,7 +1815,18 @@ class ServerApi:
         for every panel when it loads, and a guest's is not to open on
         one error for each panel that is the owner's.  A refused change
         of a task's budget (``setTaskBudget``) is answered with the
-        ``taskBudget`` its Task Info row waits for.
+        ``taskBudget`` its Task Info row waits for.  A refused request
+        of KISS Office's AI bridge (``officeAi``) is answered with the
+        ``officeAiReply`` the office's frame reads
+        (:func:`office_ai.refused <kiss.server.office_ai.refused>`):
+        an ``error`` event never reaches that frame, which then says
+        that no model is connected, or waits out its request.  A registered
+        machine is told which of its requests the answer refuses,
+        whatever the answer is
+        (:func:`~kiss.server.commands.request_generation`): its link
+        takes a ``machines`` reply by that number alone, and waited
+        for a refused one until the machine counted as one that does
+        not answer.
 
         Args:
             cmd: The validated, stamped command.
@@ -1738,8 +1848,12 @@ class ServerApi:
             reply = sidebar_panels.refused_panel_reply(cmd, text)
         elif cmd["type"] == "setTaskBudget":
             reply = task_budget_event(cmd, None, text)
+        elif cmd["type"] == "officeAi":
+            reply = office_ai.refused(cmd, text) or refusal_event(cmd, text)
         else:
             reply = refusal_event(cmd, text)
+        if generation := request_generation(cmd, of_link=True):
+            reply["generation"] = generation
         await self._backend._reply_direct(ctx.endpoint, reply, cmd["type"])
 
     async def _route(self, cmd: dict[str, Any], tab_id: str, ctx: ApiContext) -> None:
@@ -1847,16 +1961,26 @@ class ServerApi:
                 ctx.endpoint, forwarder, machine, cmd,
                 refetch_history=name in self.history_writes,
             )
-            if name in self.own_actions or (
-                name == "getTaskUpdate" and (cmd.get("refresh") or "visible" in cmd)
-            ):
+            if name == "getTaskUpdate" and "visible" in cmd:
+                # The page's word that a task's chat is on its screen or
+                # has left it (the first is said once a minute, the
+                # second once): never dropped, in the background, and
+                # one after another per connection, machine and tab in
+                # the order said, so a late "on screen" never outlives
+                # the "left" said after it.
+                key = (cmd["connId"], machine, f"taskVisible:{cmd.get('tabId', '')}")
+                self._spawn_after(self._pending_reads, key, forwarded)
+            elif name in ("cancelTunnelLogin", "tunnelLogout"):
+                # In the background, one after another per connection
+                # and machine, and ahead of the sign-in asked next
+                # (``start_tunnel_login``).
+                self._spawn_after(self._pending_logins, (cmd["connId"], machine), forwarded)
+            elif name == "startTunnelLogin":
+                self._spawn_behind(self._pending_logins, (cmd["connId"], machine), forwarded)
+            elif name in self.own_actions or (name == "getTaskUpdate" and cmd.get("refresh")):
                 # A user's own action (the Task update's refresh button
-                # and the share button's history fetch included) or the
-                # page's word that a task's chat is on its screen or
-                # has left it (``visible``; the first is said once a
-                # minute, the second once), never
-                # dropped; slow (the device login's CLI and the tunnel
-                # server's sign-in may take a
+                # and the share button's history fetch included), never
+                # dropped; slow (the device login's CLI may take a
                 # minute to print its code, the share's reply may be
                 # megabytes of transcripts, the check of a skill, an
                 # extension or a plugin takes a model call) but in the
@@ -1894,14 +2018,22 @@ class ServerApi:
                 # (the skills) or kind (the extensions, the plugins):
                 # the list asked when the tab's folder changes is not
                 # the repeat of the one on its way for the folder left,
-                # and the one asked after an install or a delete is
-                # answered after the one on its way, with what the
-                # machine has by then, instead of being dropped as its
-                # repeat.  Of the lists waiting together only the last
-                # is asked.
-                scope = cmd.get("workDir" if name == "getSkills" else "kind") or ""
-                key = (cmd["connId"], machine, f"{name}:{scope}")
-                self._spawn_after(self._pending_reads, key, forwarded, newest_only=True)
+                # and the one asked after an install or a delete (the
+                # list that follows an installed skill too,
+                # ``_forwarded_reply``) is answered after the one on its
+                # way, with what the machine has by then, instead of
+                # being dropped as its repeat.  Of the lists waiting
+                # together only the last is asked.
+                key = (
+                    self._skills_queue(cmd, machine) if name == "getSkills"
+                    else (cmd["connId"], machine, f"{name}:{cmd.get('kind') or ''}")
+                )
+                # Made with the listGeneration the queue carries
+                # (``_spawn_list``), not *cmd*'s own.
+                forwarded.close()
+                self._spawn_list(key, cmd, functools.partial(
+                    self._forwarded_reply, ctx.endpoint, forwarder, machine,
+                ))
             elif name in self.polls:
                 # A poll, the model picker's list asked anew at every
                 # switch to the machine, its tooltip's read of the Claude
@@ -1956,9 +2088,10 @@ class ServerApi:
         if name == "ready":
             # The client has the tabs now: replay the one it shows among
             # those running on remote machines to it, offer the others.
+            # The tabs of the user the ``ready`` was handled for.
             await asyncio.to_thread(
                 self.remote_tabs.replay_to, cmd["connId"], str(cmd.get("tabId") or ""),
-                cmd.get("lazy") is True, ctx.conn_state.get("tabUser", ""),
+                cmd.get("lazy") is True, self._tab_user(cmd, ctx),
             )
             await asyncio.to_thread(self.remote_views.replay_to, cmd["connId"])
 
@@ -1988,7 +2121,7 @@ class ServerApi:
     def _spawn_after(
         self, pending: dict[K, asyncio.Task[None]], key: K, reply: Coroutine[Any, Any, None],
         newest_only: bool = False,
-    ) -> None:
+    ) -> asyncio.Task[None] | None:
         """Run *reply* in the background once the task *pending* holds under *key* is done.
 
         The replies sharing a key go out in the order they were asked
@@ -2007,20 +2140,64 @@ class ServerApi:
                 its predecessor is done, a newer reply queued under
                 *key*: of the replies waiting together only the last
                 is sent.
+
+        Returns:
+            The task *reply* runs in, None when nothing was spawned.
+        """
+        task = self._spawn_behind(pending, key, reply, pending if newest_only else None)
+        if task is not None:
+            pending[key] = task
+            task.add_done_callback(functools.partial(self._forget_pending, pending, key))
+        return task
+
+    def _spawn_behind(
+        self, pending: dict[K, asyncio.Task[None]], key: K, reply: Coroutine[Any, Any, None],
+        superseding: dict[K, asyncio.Task[None]] | None = None,
+    ) -> asyncio.Task[None] | None:
+        """Run *reply* in the background once the task *pending* holds under *key* is done.
+
+        Unlike :meth:`_spawn_after`, *reply* does not queue under
+        *key*: a later reply with the key does not wait for it (a
+        cancel of a sign-in is not held up behind a slow start).
+        Nothing is spawned once the server is shutting down (*reply*
+        is closed unrun, as by :meth:`_spawn_reply`).
+
+        Args:
+            pending: The latest task per key.
+            key: The key whose task *reply* waits for.
+            reply: The coroutine that sends the reply.
+            superseding: See :meth:`_after`.
+
+        Returns:
+            The task, or ``None`` once the server is shutting down.
         """
         if self._closing:
             reply.close()
-            return
-        superseding = pending if newest_only else None
+            return None
         task = self._spawn_reply(self._after(pending.get(key), reply, superseding, key))
         assert task is not None
-        pending[key] = task
-        task.add_done_callback(functools.partial(self._forget_pending, pending, key))
         # Cancelled before *reply* started (at shutdown: before its
         # first step, or while still waiting on its predecessor), the
         # task leaves *reply* unawaited; close it rather than let the
         # GC warn.  A reply that did run is closed already: a no-op.
         task.add_done_callback(functools.partial(self._close_reply, reply))
+        return task
+
+    @staticmethod
+    def _skills_queue(cmd: dict[str, Any], machine: str) -> tuple[str, str, str]:
+        """Return the key of :attr:`_pending_reads` the skills list of *cmd*'s folder queues under.
+
+        The ``getSkills`` of a connection and the list that follows an
+        installed skill share it, so an older list never lands after
+        the fresh one.
+
+        Args:
+            cmd: The ``getSkills`` or ``installSkill`` command
+                (``connId``, optional ``workDir``).
+            machine: The registered machine it names; ``""`` for this
+                daemon.
+        """
+        return (cmd["connId"], machine, f"getSkills:{cmd.get('workDir') or ''}")
 
     @staticmethod
     async def _after(
@@ -2075,6 +2252,82 @@ class ServerApi:
         pending = self._pending_history.get(conn_id)
         if pending is not None:
             await asyncio.wait({pending}, timeout=HISTORY_FIRST_WAIT)
+
+    async def await_own_history(self, conn_id: str) -> None:
+        """Wait, briefly, for this daemon's own rows of the CHATS page *conn_id* asked for.
+
+        The page handles the frames of a (re)connect in the order they
+        arrive, each on its main thread: with the replies of ``ready``
+        (the model list, the settings, a dozen more) in front of it,
+        the CHATS list was the last thing to appear.
+        :meth:`RemoteAccessServer._handle_ready` calls this before its
+        first reply, so the list goes out first.  The wait is for what
+        this daemon has at hand only: it ends when the connection's
+        pages are answered, when the one being answered starts to
+        wait for the registered machines' rows
+        (:meth:`_history_fanout_started`; their answer takes a network
+        round trip, or
+        :data:`~kiss.agents.sorcar.machines.HISTORY_FANOUT_WAIT` when
+        one is down), or after :data:`HISTORY_AHEAD_WAIT`.  A
+        connection with no page under way does not wait.
+
+        Args:
+            conn_id: The connection whose ``ready`` is being handled.
+        """
+        pending = self._pending_history.get(conn_id)
+        if pending is None:
+            return
+        asked = asyncio.ensure_future(self._history_asks_machines[conn_id].wait())
+        try:
+            await asyncio.wait(
+                {pending, asked}, timeout=HISTORY_AHEAD_WAIT,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            asked.cancel()
+
+    def _note_history_fanout(self, conn_id: str) -> None:
+        """Let a ``ready`` of *conn_id* that waits for the page's own rows go on.
+
+        The page that says so is the one being answered: its thread
+        posts this before it returns.  Only a page cancelled meanwhile
+        (at shutdown) has nothing kept for it any more.
+        """
+        asks = self._history_asks_machines.get(conn_id)
+        if asks is not None:
+            asks.set()
+
+    def _history_fanout_started(self, conn_id: str) -> None:
+        """Note that the CHATS page of *conn_id* has its own rows and now asks the machines.
+
+        Called by :meth:`AgentServer._get_history
+        <kiss.server.server.AgentServer._get_history>` on the page's
+        worker thread; the note is taken on the event loop.
+
+        Args:
+            conn_id: The connection the page is for.
+        """
+        with contextlib.suppress(RuntimeError):  # the loop closed meanwhile
+            self._backend._printer._loop.call_soon_threadsafe(self._note_history_fanout, conn_id)
+
+    async def _history_page(self, cmd: dict[str, Any], asks: asyncio.Event) -> None:
+        """Answer one CHATS page (:meth:`get_history`).
+
+        Args:
+            cmd: The ``getHistory`` command.
+            asks: Its connection's word that the page being answered
+                waits for the machines' rows; taken back once this
+                page is answered, for the pages behind it.
+        """
+        try:
+            await self._forward_detached(cmd)
+        finally:
+            asks.clear()
+
+    def _forget_history_asks(self, conn_id: str, page: asyncio.Task[None]) -> None:
+        """Drop what is kept for *conn_id* once *page*, the last of its CHATS pages, is done."""
+        if conn_id not in self._pending_history:
+            self._history_asks_machines.pop(conn_id, None)
 
     def _dispatch_detached(self, cmd: dict[str, Any], tab_id: str, ctx: ApiContext) -> bool:
         """Dispatch *cmd* in the background when its tab binds to a machine or waits on one.
@@ -2187,6 +2440,18 @@ class ServerApi:
                 functools.partial(self._forget_pending, self._panel_replies, key),
             )
 
+    def stop_admitting(self) -> None:
+        """Start no background reply and no repository command from here on: the daemon stops.
+
+        The first step of :meth:`cancel_background_replies`, and all of
+        it that a shutdown which keeps answering while it waits takes
+        (the SIGTERM one, from its own thread: the replies in flight go
+        on).  A Merge, a Git Commit or a Create PR pressed during that
+        wait would start rewriting the repository behind the shutdown,
+        which then waits for it too or cuts it at its forced exit.
+        """
+        self._closing = True
+
     async def cancel_background_replies(self) -> None:
         """Cancel and await every background reply and detached command (at shutdown).
 
@@ -2200,7 +2465,7 @@ class ServerApi:
         on its way to one, on a thread): it must not finish a login
         after the daemon is gone.
         """
-        self._closing = True
+        self.stop_admitting()
         self.signin.close()
         tasks = list(self._background_replies)
         for task in tasks:
@@ -2233,11 +2498,15 @@ class ServerApi:
                 await self._backend._reply_direct(endpoint, reply, str(cmd["type"]))
                 if reply.get("type") == "skillInstall" and reply.get("status") == "installed":
                     # The machine's skills changed: its new list
-                    # follows, as after an install here.
-                    skills = await asyncio.to_thread(
-                        sidebar_panels.machine_panel_reply, machine, {**cmd, "type": "getSkills"},
+                    # follows, as after an install here, in the
+                    # folder's queue of lists.
+                    self._spawn_list(
+                        self._skills_queue(cmd, machine), {**cmd, "type": "getSkills"},
+                        functools.partial(
+                            self._forwarded_reply, endpoint, self.forwarders["getSkills"],
+                            machine,
+                        ),
                     )
-                    await self._backend._reply_direct(endpoint, skills, "getSkills")
         except Exception:  # noqa: BLE001 - a background task must not die silently
             logger.warning("forwarding %s to %s failed", cmd.get("type"), machine, exc_info=True)
         if refetch_history:
@@ -2408,7 +2677,8 @@ class ServerApi:
 
         The web app opened at ``127.0.0.1`` on this machine itself needs
         no password, whatever its ``auth`` frame carries
-        (:meth:`_is_loopback_browser`); the per-IP lockout protects the
+        (:meth:`_is_loopback_browser`); the lockout, per bucket of
+        addresses (:func:`~kiss.server.web_server._auth_bucket`), protects the
         password, which such a page is not guessing.  A private daemon
         (``local_only``) admits tokens only, so it never qualifies
         there — on the locked path of :meth:`authenticate` as little as
@@ -2516,10 +2786,20 @@ class ServerApi:
            and one removed after it has its connection closed by
            whoever watches the registry.
         6. The machine is admitted with ``auth_ok`` (``"local": true``),
-           as a client with the local token is.  One that asked to be
+           as a client with the local token is.  Each end seals long
+           texts with Zstandard for an end whose first sealed message
+           (the finish, this ``auth_ok``) says that it opens it, and
+           deflates them for any other.  One that asked to be
            enrolled is served by :meth:`_enrol_machine` instead of
            steps 5 and 6 and not admitted: the link it dials next is a
-           registered machine's.
+           registered machine's.  Before it is told so, this daemon's
+           own links to that machine end their back-off
+           (:func:`machines.dial_anew
+           <kiss.agents.sorcar.machines.dial_anew>`): a machine that
+           dials this one is up and has this one registered, whatever
+           it refused a link with before.  That takes nobody's word:
+           a machine of another owner is dialled again as soon as it
+           is heard from all the same.
 
         What the connection is for (``link``, ``parts``,
         ``userBrowser`` of :class:`Auth`) is read from the sealed
@@ -2592,7 +2872,10 @@ class ServerApi:
             await self._refuse_unregistered(websocket, hello.name, ip)
             return None
         websocket.channel.limit = machine_channel.MESSAGE_MAX_BYTES
-        await websocket.send(_auth_ok(local=True))
+        websocket.channel.zstd = machine_channel.opens_zstd(finish)
+        # On a worker thread: the cache of the links is locked while a registry is read.
+        await asyncio.to_thread(machines.dial_anew, machine_channel.encoded(hello.key))
+        await websocket.send(_auth_ok(local=True, zstd=machine_channel.ZSTD))
         logger.info("The link of the machine %r from %s is admitted", hello.name, ip)
         return _auth_result("local", finish, machine=hello.key)
 
@@ -2724,8 +3007,10 @@ class ServerApi:
            changes the page's origin would expose the daemon to
            everyone it relays.
 
-        1. A source IP that is still rate-limited after too many
-           failed logins is answered with ``auth_locked`` (carrying
+        1. A client whose address is still rate-limited after too many
+           failed logins (counted per IPv4 address and per IPv6 /64
+           network, :func:`~kiss.server.web_server._auth_bucket`) is
+           answered with ``auth_locked`` (carrying
            ``retry_after`` seconds) and closed — telling the client
            WHY instead of leaving its loading overlay spinning.  The
            local token (0a), a registered machine key on a
@@ -2784,7 +3069,8 @@ class ServerApi:
         ip = backend._client_ip(websocket)
         lock_remaining = backend._auth_lock_remaining(ip)
         if lock_remaining > 0.0:
-            # The lockout is per IP, and every peer reaching loopback
+            # The lockout is per bucket (``web_server._auth_bucket``: an
+            # IPv4 address, an IPv6 /64), and every peer reaching loopback
             # without a forwarded client IP shares 127.0.0.1 with the
             # machine's own clients: read one frame so a valid local
             # token, the password-free loopback browser page or a
@@ -2872,7 +3158,7 @@ class ServerApi:
                 # Re-check the lockout BEFORE comparing or accepting the
                 # submitted credential, with no await between this check
                 # and the compare: a peer socket may have tripped the
-                # per-IP threshold while this already-admitted
+                # per-bucket threshold while this already-admitted
                 # connection was waiting for the user's input or for the
                 # config reload above.  Without this check, any number
                 # of sockets admitted while the failure count was below
@@ -3039,6 +3325,8 @@ class ServerApi:
             cmd: The ``autocommitAction`` or ``createPrAction`` command.
             ctx: The transport context of the current call.
         """
+        if self._closing:
+            return  # The daemon is stopping (:meth:`stop_admitting`).
         # The stamp is this daemon's alone: a client's own ``replyTo``
         # must not aim another connection's reply.
         cmd["replyTo"] = cmd["connId"] if ctx.conn_state.get("link") else ""
@@ -3061,14 +3349,18 @@ class ServerApi:
         Sanitizes the command's ``restoredTabs`` (warnings included)
         and writes the cleaned list back for the backend's ready
         handler, then fans the command out through it (models / input
-        history / config / session replay).
+        history / config / session replay).  The tabs are those of
+        the user whose tabs the command names (:meth:`_tab_user`):
+        another daemon's connection sends the ``ready`` of its own
+        users, and one of a guest is answered nothing of the tabs of
+        this machine's owner.
 
         Args:
             cmd: The ``ready`` command.
             ctx: The transport context of the current call.
         """
         cmd["restoredTabs"] = self._backend._sanitized_restored_tabs(cmd)
-        await self._backend._handle_ready(cmd, ctx.endpoint, ctx.conn_state.get("tabUser", ""))
+        await self._backend._handle_ready(cmd, ctx.endpoint, self._tab_user(cmd, ctx))
 
     async def submit(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Start a task from a chat page's ``submit``.
@@ -3301,13 +3593,16 @@ class ServerApi:
         The right sidebar's "Schedule" subpanel polls this command.
         The direct reply, to whichever endpoint (local or remote)
         asked, is ``{"type": "cronJobs", "jobs": [...]}`` with the
-        rows of :func:`kiss.server.sidebar_panels.cron_jobs_report`.
+        rows of :func:`kiss.server.sidebar_panels.cron_jobs_report`,
+        each linked to its last run when the sender may see that task.
 
         Args:
             cmd: The ``getCronJobs`` command (no fields).
             ctx: The transport context of the current call.
         """
-        jobs = await asyncio.to_thread(sidebar_panels.cron_jobs_report)
+        jobs = await asyncio.to_thread(
+            sidebar_panels.cron_jobs_report, access.visible_tasks_sql(access.viewer_of(cmd)),
+        )
         await self._backend._reply_direct(
             ctx.endpoint, {"type": "cronJobs", "jobs": jobs}, "getCronJobs"
         )
@@ -3321,20 +3616,25 @@ class ServerApi:
         subprocess; ``refresh: true`` — the subpanel's refresh button,
         or an app waiting for its connect task — probes again, and
         refreshes that overlap share one probe) with the ``run`` and
-        ``serial`` that order the replies.
+        ``serial`` that order the replies.  The reply repeats
+        ``refresh`` (true or false): the page's refresh button spins
+        until the refresh's reply comes, whatever cached poll answers
+        before it.
 
         A probe takes seconds, and each connection's commands are
         dispatched one at a time, so the reply is produced by a
         background task: a ``submit`` or ``stop`` sent right after the
-        poll is not held up behind the probe.
+        poll is not held up behind the probe.  A guest who closed their
+        files before that task got to them is answered as at the door
+        (:func:`kiss.server.sidebar_panels.apps_reply_to`).
 
         Args:
             cmd: The ``getAppsStatus`` command (optional ``refresh``).
             ctx: The transport context of the current call.
         """
         self._spawn_reply(self._reply_from_thread(
-            ctx.endpoint, "getAppsStatus", {}, sidebar_panels.apps_reply,
-            bool(cmd.get("refresh")),
+            ctx.endpoint, "getAppsStatus", {"refresh": bool(cmd.get("refresh"))},
+            sidebar_panels.apps_reply_to, cmd,
         ))
 
     async def app_action(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
@@ -3378,17 +3678,79 @@ class ServerApi:
         bundled and the user's skills plus the project skills of the
         command's ``workDir`` (the daemon's work dir when it has none).
         It names that ``workDir`` ("" for none): the page drops the
-        list of another folder than the one it browses by then.
+        list of another folder than the one it browses by then.  The
+        lists of a folder are answered one after another, in the
+        connection's queue that the list following an installed skill
+        joins too (:meth:`_skills_queue`): an older list never lands
+        after the fresh one.
 
         Args:
             cmd: The ``getSkills`` command (optional ``workDir``).
             ctx: The transport context of the current call.
         """
-        reply = await asyncio.to_thread(
+        self._spawn_skills_reply(ctx.endpoint, cmd)
+
+    def _spawn_skills_reply(self, endpoint: Any, cmd: dict[str, Any]) -> None:
+        """Queue the ``skills`` reply for the folder of *cmd* in the folder's queue of lists.
+
+        Of the lists waiting together only the last is made
+        (:meth:`_spawn_list`).
+
+        Args:
+            endpoint: The requesting client's transport endpoint.
+            cmd: The ``getSkills`` or ``installSkill`` command
+                (``connId``, optional ``workDir`` and ``listGeneration``).
+        """
+        self._spawn_list(
+            self._skills_queue(cmd, ""), cmd, functools.partial(self._skills_reply, endpoint),
+        )
+
+    def _skills_reply(self, endpoint: Any, cmd: dict[str, Any]) -> Coroutine[Any, Any, None]:
+        """Return the coroutine that sends *endpoint* the ``skills`` list for the folder of *cmd*.
+
+        The list repeats the ``listGeneration`` of *cmd*
+        (:func:`sidebar_panels.list_echo`).
+        """
+        stamp = {"workDir": str_field(cmd, "workDir"), **sidebar_panels.list_echo(cmd)}
+        return self._reply_from_thread(
+            endpoint, "getSkills", stamp,
             skill_install.skills_reply, self._backend._cmd_work_dir(cmd),
         )
-        reply["workDir"] = str_field(cmd, "workDir")
-        await self._backend._reply_direct(ctx.endpoint, reply, "getSkills")
+
+    def _spawn_list(
+        self, key: tuple[str, str, str], cmd: dict[str, Any],
+        reply_of: Callable[[dict[str, Any]], Coroutine[Any, Any, None]],
+    ) -> None:
+        """Queue the reply ``reply_of(cmd)`` to the Skills list *cmd* in queue *key*, newest only.
+
+        A list queued behind another replaces it when both wait
+        (``newest_only`` of :meth:`_spawn_after`): it then answers the
+        refresh the replaced one was asked for too, so *cmd* is made
+        with the highest ``listGeneration`` asked for in the queue
+        since it was last empty (:attr:`_list_generations`).
+
+        Args:
+            key: The queue of :attr:`_pending_reads`.
+            cmd: The list's command (a ``getSkills``, a ``getPackages``,
+                the ``installSkill`` whose list follows it).
+            reply_of: Makes the reply's coroutine from the command.
+        """
+        asked = request_generation(cmd, "listGeneration")
+        queued = self._list_generations.get(key, 0) if key in self._pending_reads else 0
+        if queued > asked:
+            cmd = {**cmd, "listGeneration": queued}
+        self._spawn_after(self._pending_reads, key, reply_of(cmd), newest_only=True)
+        task = self._pending_reads.get(key)
+        if task is None:
+            self._list_generations.pop(key, None)
+            return
+        self._list_generations[key] = max(asked, queued)
+        task.add_done_callback(functools.partial(self._forget_list_generation, key))
+
+    def _forget_list_generation(self, key: tuple[str, str, str], task: asyncio.Task[None]) -> None:
+        """Drop the ``listGeneration`` of queue *key* once *task*, its last list, is done."""
+        if key not in self._pending_reads:
+            self._list_generations.pop(key, None)
 
     async def search_skills(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Search the skills.sh registry for the Skills subpanel.
@@ -3435,35 +3797,26 @@ class ServerApi:
                 ``review`` and ``workDir``).
             ctx: The transport context of the current call.
         """
-        self._spawn_reply(self._reply_skill_install(
-            ctx.endpoint, str_field(cmd, "id"), str_field(cmd, "review"),
-            self._backend._cmd_work_dir(cmd), str_field(cmd, "workDir"),
-        ))
+        self._spawn_reply(self._reply_skill_install(ctx.endpoint, cmd))
 
-    async def _reply_skill_install(
-        self, endpoint: Any, skill: str, review: str, work_dir: str, named_dir: str,
-    ) -> None:
+    async def _reply_skill_install(self, endpoint: Any, cmd: dict[str, Any]) -> None:
         """Install in a thread; send the ``skillInstall`` reply and, after an install, ``skills``.
 
         Args:
             endpoint: The requesting client's transport endpoint.
-            skill: The registry id of the skill.
-            review: The ``review`` of the reply the user answered:
-                install the files it was about (``""``: none).
-            work_dir: The folder whose project skills count as
-                installed and which the ``skills`` event lists.
-            named_dir: The command's ``workDir`` ("" for none), which
-                the ``skills`` event names.
+            cmd: The ``installSkill`` command (``id``, optional
+                ``review`` and ``workDir``: the folder whose project
+                skills count as installed and which the ``skills``
+                event lists and names).
         """
         try:
             reply = await asyncio.to_thread(
-                skill_install.install_reply, skill, review, work_dir,
+                skill_install.install_reply, str_field(cmd, "id"), str_field(cmd, "review"),
+                self._backend._cmd_work_dir(cmd),
             )
             await self._backend._reply_direct(endpoint, reply, "installSkill")
             if reply["status"] == "installed":
-                skills = await asyncio.to_thread(skill_install.skills_reply, work_dir)
-                skills["workDir"] = named_dir
-                await self._backend._reply_direct(endpoint, skills, "getSkills")
+                self._spawn_skills_reply(endpoint, cmd)
         except Exception:  # noqa: BLE001 - a background task must not die silently
             logger.warning("installSkill reply failed", exc_info=True)
 
@@ -3524,13 +3877,16 @@ class ServerApi:
         :func:`kiss.agents.sorcar.package_install.packages_reply`: the
         packages of ``kind`` (``extension`` or ``plugin``) with what
         the agent uses of each and what it still needs, or the
-        ``error`` of a kind that is neither.
+        ``error`` of a kind that is neither.  It repeats the command's
+        ``listGeneration`` (:func:`sidebar_panels.list_echo`).
 
         Args:
-            cmd: The ``getPackages`` command (``kind``).
+            cmd: The ``getPackages`` command (``kind``, optional
+                ``listGeneration``).
             ctx: The transport context of the current call.
         """
         reply = await asyncio.to_thread(package_install.packages_reply, str_field(cmd, "kind"))
+        reply.update(sidebar_panels.list_echo(cmd))
         await self._backend._reply_direct(ctx.endpoint, reply, "getPackages")
 
     async def search_packages(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
@@ -3643,7 +3999,9 @@ class ServerApi:
                 str(cmd.get("schedule") or ""), str(cmd.get("what") or ""),
                 str(cmd.get("kind") or "prompt"),
             )
-        jobs = await asyncio.to_thread(sidebar_panels.cron_jobs_report)
+        jobs = await asyncio.to_thread(
+            sidebar_panels.cron_jobs_report, access.visible_tasks_sql(access.viewer_of(cmd)),
+        )
         await self._backend._reply_direct(
             ctx.endpoint,
             {
@@ -3736,7 +4094,7 @@ class ServerApi:
 
     def _machines_event(
         self, refresh: bool, action: str, error: str, name: str = "", generation: int = 0,
-        info: str = "", ping: bool = True, renamed: tuple[str, str] | None = None,
+        info: str = "", ping: bool = True,
     ) -> dict[str, Any]:
         """Return the ``machines`` event (blocking: pings when asked to or the cache is stale).
 
@@ -3759,10 +4117,6 @@ class ServerApi:
                 ping said of each machine and no new one
                 (:func:`~kiss.server.sidebar_panels.machines_listing`):
                 the event is there at once.
-            renamed: The old and the new name of a machine renamed just
-                now, sent as ``renamed: {name, newName}``: a page moves
-                what it keeps under the old name (the machine a tab is
-                headed to) to the new one.
         """
         if ping:
             rows = sidebar_panels.machines_report(*self._local_machine_address(), refresh)
@@ -3776,8 +4130,6 @@ class ServerApi:
             event["generation"] = generation
         if info:
             event["info"] = info
-        if renamed:
-            event["renamed"] = {"name": renamed[0], "newName": renamed[1]}
         return event
 
     def _listing(self) -> list[dict[str, Any]]:
@@ -3804,19 +4156,22 @@ class ServerApi:
         return event
 
     async def broadcast_machines(self) -> None:
-        """Push a fresh ``machines`` reply (pinged anew) to owner, local, and link peers.
+        """Push a fresh ``machines`` reply (pinged anew) to the owner's peers.
 
         Called by the backend when ``machines.json`` changed under the
         daemon (a ``/machine add`` task or the CLI registered or removed
-        a machine), so the owner's browsers, local clients, owner-level
-        daemon links, and daemon streams get the new list at once
+        a machine), so the owner's browsers and local clients, the
+        daemon links and streams that are the owner's (no guest's
+        session token and no machine's key admitted them), and the
+        streams of registered machines that stand for the owner get
+        the new list at once
         instead of at their next poll (guest browsers do not receive
         ``machines`` broadcasts).  The reply's ``action`` is ``""`` as
         for a poll.
         """
         self._backend._printer.broadcast(await self._listed_event(True, "", ""))
 
-    async def broadcast_machine_listing(self, renamed: tuple[str, str] | None = None) -> None:
+    async def broadcast_machine_listing(self) -> None:
         """Push the registry as it is, without a ping, to those :meth:`broadcast_machines` tells.
 
         Sent by the backend when the pings of a changed registry take
@@ -3825,19 +4180,14 @@ class ServerApi:
         whole budget): the drop-down of every page lists a machine that
         was added, and drops one that was removed, without waiting for
         them.  A machine not pinged yet has the status ``checking``;
-        the pinged list follows.  Sent too when a machine was renamed
-        (*renamed*: its old and its new name, :meth:`_machines_event`),
-        so every page learns the new name of what it shows under the
-        old one.
+        the pinged list follows.
         """
-        self._backend._printer.broadcast(
-            await self._listed_event(False, "", "", ping=False, renamed=renamed),
-        )
+        self._backend._printer.broadcast(await self._listed_event(False, "", "", ping=False))
 
     async def machine_action(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
-        """Add, remove, rename or reboot a machine and send the fresh list.
+        """Add, remove or reboot a machine and send the fresh list.
 
-        ``add``, ``remove`` and ``rename`` are applied by
+        ``add`` and ``remove`` are applied by
         :func:`kiss.server.sidebar_panels.machine_action`; the direct
         reply is a ``machines`` message (as for ``getMachines``,
         pinged anew) carrying the ``action`` and an ``error`` text when
@@ -3846,15 +4196,10 @@ class ServerApi:
         handshakes to their timeouts, which must not hold up the
         connection's ``submit``, ``stop`` or ``ping``.
 
-        A ``rename`` gives the registered machine ``name`` the name
-        ``newName`` on this machine alone (the machine is not told);
-        what this daemon files under the name follows
-        (:meth:`_follow_rename`), and every page is first sent a
-        ``machines`` message with ``renamed: {name, newName}``.
-
         A ``reboot`` restarts the operating system of the machine
         ``name``: a registered machine's daemon is asked over its
-        link, and ``""`` or this machine's own name mean this machine
+        link and told who asks (it restarts for its own owner alone),
+        and ``""`` or this machine's own name mean this machine
         (:meth:`_reply_reboot`).  It is answered with a ``machines``
         message whose ``info`` says the machine is rebooting, before
         the command runs, and with a second one when the command
@@ -3864,19 +4209,18 @@ class ServerApi:
 
         Args:
             cmd: The ``machineAction`` command (``action``: ``add``,
-                ``remove``, ``rename`` or ``reboot``; ``name``;
+                ``remove`` or ``reboot``; ``name``;
                 optional ``address`` and ``machinePassword`` for
                 ``add``, the machine's own password travelling under
                 that name because the frame's ``password`` is this
-                daemon's credential; ``newName`` for ``rename``;
-                optional ``fingerprint`` and ``address`` for
-                ``remove``, ``rename`` and ``reboot``, those the page
+                daemon's credential; optional ``fingerprint`` and
+                ``address`` for ``remove`` and ``reboot``, those the page
                 listed for ``name``: the action is refused when
                 another machine has the name by now,
                 :func:`~kiss.agents.sorcar.machines.not_the_machine`).  The
                 reply includes ``info`` on a successful ``add`` (what
-                it did), on a ``rename`` (the two names), on a
-                ``reboot`` (that the machine is rebooting) and on a
+                it did), on a ``reboot`` (that the machine is rebooting)
+                and on a
                 ``remove`` whose peer did not confirm removal (no URL,
                 unreachable, lost reply, or peer error, warning that
                 it may still have this machine registered and to
@@ -3895,18 +4239,22 @@ class ServerApi:
         that have a URL (excluding replaced entries of the same name or
         key, and queuing offline or URL-less peers), so each admits the
         new one's links and can dial it when its card has a reachable
-        URL.  Taken from the link of a registered
-        machine only, and only as the owner's command
-        (:meth:`_guest_refusal`): a page cannot register a machine this
-        way.  The direct reply is ``{"type": "machineIntroduced",
-        "added": [the names the new machines got here], "error": "",
-        "generation": <command generation or 0>}``.
+        URL.  Taken from the link of a registered machine only, as
+        that daemon's own business, whoever owns it (``daemonsOwn``,
+        :meth:`_stamp_sender`): a page cannot register a machine this
+        way, and the machines of two owners that know each other learn
+        of each other's new machines.  The direct reply is
+        ``{"type": "machineIntroduced", "added": [the names the new
+        machines got here], "error": "", "generation": <command
+        generation or 0>}``.
         When a card is malformed or the registry has no room for the new
         machines, ``error`` is set, nothing is written, and no list is
         broadcast; whenever ``machines.json`` actually changes, the
         registry watcher pushes the fresh ``machines`` list to the
-        owner's browsers, local clients, owner-level daemon links, and
-        daemon streams (excluding guest browsers).
+        owner's browsers and local clients, the daemon links and
+        streams that are the owner's (no guest's session token and no
+        machine's key admitted them), and the streams of registered
+        machines that stand for the owner (excluding guest browsers).
 
         Args:
             cmd: The ``machineIntroduce`` command (``cards``: a list of
@@ -3983,27 +4331,17 @@ class ServerApi:
         if action == "reboot":
             await self._reply_reboot(
                 endpoint, name, request_generation(cmd), fingerprint, address,
+                {"user": cmd["user"], "isOwner": cmd["isOwner"]},
             )
             return
         # An ``add`` without a name registers the address's host.
         machine = name.strip() or default_name(address)
-        new_name = str(cmd.get("newName") or "").strip()
         async with self._machine_lock(machine):
             try:
-                if action == "rename":
-                    # The registry as it is before the rename: the look
-                    # after it then finds the rename, also of a machine
-                    # registered since the registry was last looked at.
-                    await self.follow_renames()
                 error, info = await asyncio.to_thread(
                     sidebar_panels.machine_action,
-                    action, name, address, str(cmd.get("machinePassword") or ""), new_name,
-                    fingerprint,
+                    action, name, address, str(cmd.get("machinePassword") or ""), fingerprint,
                 )
-                if action == "rename":
-                    # Before the answer: the page that asked reads the new
-                    # name of its tabs first, as every other page does.
-                    await self.follow_renames()
             except Exception as exc:  # noqa: BLE001 - a background task must not die silently
                 logger.warning("machineAction %s failed", action, exc_info=True)
                 error, info = str(exc) or type(exc).__name__, ""
@@ -4014,21 +4352,24 @@ class ServerApi:
 
     async def _reply_reboot(
         self, endpoint: Any, name: str, generation: int, fingerprint: str, address: str,
+        asker: dict[str, Any],
     ) -> None:
         """Restart the machine *name* and answer *endpoint* with ``machines`` events as it goes.
 
-        A registered machine is asked over its link
+        A registered machine is asked over its link and told who asks
         (:func:`~kiss.server.machine_reboot.reboot_registered_machine`):
-        the page is told that it is rebooting, or why not, and then
-        only of a command that failed there.  One that is not the
-        machine the page listed under the name is not asked
+        it restarts for its own owner alone.  The page is told that it
+        is rebooting, or why not, and then only of a command that
+        failed there.  One that is not the machine the page listed
+        under the name is not asked
         (:func:`~kiss.agents.sorcar.machines.not_the_machine`).
         Nothing (``""``) and this machine's own name mean this machine
         (:meth:`_reboot_this_machine`).  The name this machine shares
-        with a registered one (``add`` takes such a name) restarts
-        neither: it is this machine's by the contract and the other's
-        in the list of the page, and a restart is not guessed.  The
-        Machines pane names this machine by nothing, so its row of
+        with a registered one (``add`` refuses such a name given, takes
+        it as the default of an address, and took it in older versions)
+        restarts neither: it is this machine's by the contract and the
+        other's in the list of the page, and a restart is not guessed.
+        The Machines pane names this machine by nothing, so its row of
         this machine restarts it all the same.  Nor does this machine
         restart for its own name said with what a page listed under
         it (a fingerprint or an address): that names the registered
@@ -4047,6 +4388,8 @@ class ServerApi:
             fingerprint: The one the page listed for a registered
                 machine *name*; empty when the command has none.
             address: The address the page listed for it, likewise.
+            asker: Whose command it is, as it was stamped (``user``
+                and ``isOwner``): what a registered machine is told.
         """
         named = name.strip()
         host = local_machine_name()
@@ -4062,7 +4405,7 @@ class ServerApi:
             answers = iter([(refusal, "")])
         else:
             answers = machine_reboot.reboot_registered_machine(
-                machine, functools.partial(self._backend._printer.is_connected, endpoint),
+                machine, functools.partial(self._backend._printer.is_connected, endpoint), asker,
             )
         while (answer := await asyncio.to_thread(next, answers, None)) is not None:
             await self._reply_machines(
@@ -4105,76 +4448,6 @@ class ServerApi:
             endpoint, False, "reboot", error, "machineAction", name, generation, rebooting,
             ping=False,
         )
-
-    async def follow_renames(self) -> None:
-        """Follow the machines the registry shows renamed since the last look; tell every page.
-
-        A machine is known by its key, or by its address while it has
-        none (:func:`_names_by_identity`).  One the registry has under
-        another name than before is a machine that was renamed: by
-        this daemon's ``machineAction``, by a ``/machine rename`` task
-        or the CLI (another process), or by registering the machine
-        again under a new name.  What this daemon files under the old
-        name moves to the new one (:meth:`_follow_rename`), and every
-        page is sent the registry with ``renamed: {name, newName}``
-        (:meth:`broadcast_machine_listing`).  Called by the ``rename``
-        command, before its write and after it, and by the backend's
-        registry watch, one call at a time: whichever looks first
-        after a rename follows it and the other finds none, so a
-        rename is told once, and the command's answer waits for a
-        follow the watch began.
-        """
-        async with self._renames_lock:
-            for renamed in await asyncio.to_thread(self._renamed_machines):
-                await asyncio.to_thread(self._follow_rename, *renamed)
-                await self.broadcast_machine_listing(renamed)
-
-    def _renamed_machines(self) -> list[tuple[str, str]]:
-        """Return the old and the new name of each machine renamed since the last call (blocking).
-
-        Not one whose old name is a registered machine's again (the
-        name went to another machine in the same change): what is
-        filed under that name is that machine's now.  A machine that
-        was known by its address is looked for at that address among
-        all entries: the one there may have its key by now (another
-        process renamed it and reached it for the first time since
-        the last call).
-        """
-        registry = machines.load_machines()
-        now = {machine.address(): machine.name for machine in registry}
-        now.update(_names_by_identity(registry))
-        taken = {machine.name for machine in registry}
-        renamed = [
-            (name, now[known]) for known, name in self._machine_names.items()
-            if now.get(known, name) != name and name not in taken
-        ]
-        self._machine_names = _names_by_identity(registry)
-        return renamed
-
-    def _follow_rename(self, name: str, new_name: str) -> None:
-        """Move what this daemon files under the machine name *name* to *new_name* (blocking).
-
-        The registry has the machine under its new name already, with
-        its pin, its host name and no cached link of the old name
-        (:func:`~kiss.agents.sorcar.machines.rename_machine`).  What
-        follows here leaves nothing headed for a name that is no
-        machine any more: the tabs bound to the machine and the views
-        shown from it (:meth:`RemoteTabs.rename_machine
-        <kiss.server.remote_tabs.RemoteTabs.rename_machine>`), the
-        models picked for it in the tabs (every page gets the
-        ``tabs_state``), the machine new chats are headed to when it is
-        this one (``last_machine``: every surface gets the
-        ``machineChanged``), and the records of the sub-agents run on
-        it, whose late spend is asked of the machine by its name.  The
-        history rows name the host a task ran on, not the name the
-        machine has here: they need nothing.
-        """
-        server = self._backend._agent_server
-        self.remote_tabs.rename_machine(name, new_name)
-        if server.tab_registry.rename_machine(name, new_name):
-            server._publish_tabs_state()
-        server._cmd_set_machine({"machine": new_name}, renamed_from=name)
-        _rename_remote_subtasks_machine(name, new_name)
 
     async def get_machine_work_dirs(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """Send a client the working directories of a registered machine.
@@ -4330,6 +4603,21 @@ class ServerApi:
             ctx: The transport context of the current call.
         """
         await asyncio.to_thread(sidebar_panels.recommendation_clicked, cmd)
+
+    async def recommendation_seen(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
+        """Delete a suggestion the card of the Recommendations subpanel has shown.
+
+        The page sends the command for the row that was on show one
+        turn of the card before the turn that just ended; the
+        suggestion leaves the stored list
+        (:func:`kiss.server.sidebar_panels.recommendation_seen`).
+        There is no reply.
+
+        Args:
+            cmd: The ``recommendationSeen`` command: ``task`` (the sentence).
+            ctx: The transport context of the current call.
+        """
+        await asyncio.to_thread(sidebar_panels.recommendation_seen, cmd)
 
     async def list_dir(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
         """List a directory for the remote webapp's Explorer view.
@@ -4554,9 +4842,16 @@ class ServerApi:
             cmd: The ``getHistory`` command.
             ctx: The transport context of the current call.
         """
-        self._spawn_after(
-            self._pending_history, ctx.conn_state["conn_id"], self._forward_detached(cmd),
-        )
+        conn_id = ctx.conn_state["conn_id"]
+        # The backend says when the page starts to wait for the machines.
+        self._backend._agent_server.history_fanout_started = self._history_fanout_started
+        asks = self._history_asks_machines.get(conn_id, asyncio.Event())
+        page = self._spawn_after(self._pending_history, conn_id, self._history_page(cmd, asks))
+        if page is not None:
+            self._history_asks_machines[conn_id] = asks
+            # After ``_forget_pending``: a cancelled page that never ran
+            # is forgotten too.
+            page.add_done_callback(functools.partial(self._forget_history_asks, conn_id))
 
     async def voice_transcribe(
         self, cmd: dict[str, Any], ctx: ApiContext,
@@ -4721,7 +5016,7 @@ class ServerApi:
             cmd: The ``tunnelLogout`` command (no fields are used).
             ctx: The transport context of the current call.
         """
-        self._spawn_reply(self._reply_from_thread(
+        self._spawn_after(self._pending_logins, (cmd["connId"], ""), self._reply_from_thread(
             ctx.endpoint, "tunnelLogout", {"generation": request_generation(cmd)},
             self._backend._tunnel_logout,
         ))
@@ -4740,7 +5035,7 @@ class ServerApi:
             cmd: The ``cancelTunnelLogin`` command (no fields are used).
             ctx: The transport context of the current call.
         """
-        self._spawn_reply(self._reply_from_thread(
+        self._spawn_after(self._pending_logins, (cmd["connId"], ""), self._reply_from_thread(
             ctx.endpoint, "cancelTunnelLogin", {"generation": request_generation(cmd)},
             self._backend._cancel_tunnel_login,
         ))
@@ -4751,21 +5046,32 @@ class ServerApi:
         The direct reply is the ``tunnelLogin`` event of
         :meth:`RemoteAccessServer._start_tunnel_login
         <kiss.server.web_server.RemoteAccessServer._start_tunnel_login>`:
-        the page and the one-time code the user approves the sign-in
-        with, or the ``error``.  It goes to this sender only: whoever
-        reads the code can approve the sign-in with an account of their
-        own.  The server's client may take a minute to print the code,
-        so the reply is produced by a background task; the sheet then
-        polls ``getTunnelStatus`` for the outcome.
+        the private browser link, a legacy device prompt (the page and
+        the one-time code the user approves the sign-in with) or the
+        ``error``.  It goes to this sender only: whoever reads the link
+        or the code can approve the sign-in with an account of their
+        own.  The server's client may take a minute to start, so the
+        reply is produced by a background task; the sheet then polls
+        ``getTunnelStatus`` for the outcome.  It starts once the
+        connection's cancel or sign-out sent before it is done
+        (:meth:`cancel_tunnel_login`), which would otherwise cancel
+        this sign-in, the one that replaced the cancelled one; a
+        cancel sent after it is not held up behind it.  The reply
+        repeats the command's ``generation``, the click's number (0
+        when it carries none), as the other tunnel commands do: the
+        sheet drops the late reply of a sign-in a newer one replaced,
+        and opens no tab for it.
 
         Args:
             cmd: The ``startTunnelLogin`` command (``provider``:
                 ``google`` or ``okta``; optional ``server``, the tunnel
-                server's address, and ``name``, the name to ask for).
+                server's address, ``name``, the name to ask for, and
+                ``generation``, the click's number).
             ctx: The transport context of the current call.
         """
-        self._spawn_reply(self._reply_from_thread(
-            ctx.endpoint, "startTunnelLogin", {}, self._backend._start_tunnel_login,
+        self._spawn_behind(self._pending_logins, (cmd["connId"], ""), self._reply_from_thread(
+            ctx.endpoint, "startTunnelLogin", {"generation": request_generation(cmd)},
+            self._backend._start_tunnel_login,
             str_field(cmd, "provider"), str_field(cmd, "server"), str_field(cmd, "name"),
         ))
 
@@ -5004,14 +5310,19 @@ class ServerApi:
 
         A connection's commands are dispatched one after another, so
         the ``pong`` reaches the sender only once every command it sent
-        before the ``ping`` has been taken.  The chat page's
-        transport (``media/transport.js``) relies
-        on that: after a (re)connect it flushes the commands queued
+        before the ``ping`` has been taken, and after what those
+        commands said to it
+        (:meth:`WebPrinter.queued_sends
+        <kiss.server.web_server.WebPrinter.queued_sends>`).  The
+        chat page's transport (``media/transport.js``) relies
+        on the first: after a (re)connect it flushes the commands queued
         while the socket was down, sends ``ping`` and keeps the batch
         until ``pong`` arrives, re-sending it on the next connection if
         this one dies first.  Another daemon's
         :class:`~kiss.agents.sorcar.machines.MachineLink` pings this
-        one the same way; the ``pong`` names this machine (its short
+        one the same way, and relies on the second: the refusal of a
+        command it sent between two ``ping``s is the ``error`` before
+        the second ``pong``.  The ``pong`` names this machine (its short
         host name, ``machine``) so that daemon can label this machine
         by its name rather than by the address it was registered at,
         and the brand installed here (``brand``,
@@ -5042,12 +5353,13 @@ class ServerApi:
         """
         pong: dict[str, Any] = {
             "type": "pong",
-            "machine": local_machine_name() if access.viewer_of(cmd).owner else "",
+            "machine": local_machine_name() if cmd["isOwner"] else "",
             "brand": machine_brand.brand_info(),
             "user": cmd["user"],
         }
         if cmd.get("specs") is True and cmd["isOwner"]:
             pong["specs"] = await asyncio.to_thread(machine_specs.specs)
+        await self._backend._printer.sends_done(ctx.conn_state.get("said", []))
         await self._backend._reply_direct(ctx.endpoint, pong, "ping")
 
     async def auth(self, cmd: dict[str, Any], ctx: ApiContext) -> None:
@@ -5068,12 +5380,19 @@ class ServerApi:
         """Restart the kiss-web daemon at the user's request.
 
         Args:
-            cmd: The ``serverReset`` command (unused).
+            cmd: The ``serverReset`` command.  ``confirmed: false`` is
+                the click of a page that asked nobody, none of its
+                tabs running a task: with a task in flight here the
+                page is told to ask first and nothing restarts.  Any
+                other command restarts whatever runs.
             ctx: The transport context of the current call; supplies
                 the requesting ``conn_id`` so acknowledgement
                 notifications reach only the requesting window.
         """
-        await self._backend._handle_server_reset(ctx.conn_state["conn_id"])
+        conn_id = ctx.conn_state["conn_id"]
+        if cmd.get("confirmed") is False and self._backend._ask_before_reset(conn_id):
+            return
+        await self._backend._handle_server_reset(conn_id)
 
     @staticmethod
     def trajectory_jobs() -> tuple[int, str, bytes]:
@@ -5130,11 +5449,10 @@ class ServerApi:
         jobs_root = _ws.get_jobs_root()
         # Authorize against the SAME allow-list the ``/api/jobs`` listing
         # exposes (``discover_job_dirs`` — only ``job_*`` directories under a
-        # recognized ``.kiss.artifacts/jobs`` root).  Using ``find_job_dir``
-        # here would additionally accept any child directory of the primary
-        # root and follow directory symlinks pointing outside every job root,
-        # disclosing unlisted or out-of-tree data and disagreeing with the
-        # listing endpoint.
+        # recognized ``.kiss.artifacts/jobs`` root), then require the
+        # resolved directory to stay inside one of those roots: discovery
+        # follows directory symlinks, which could point outside every job
+        # root and disclose out-of-tree data.
         discovered = discover_job_dirs(jobs_root)
         job_dir = discovered.get(job_name)
         if job_dir is None or not _job_dir_is_contained(job_dir, discovered):
@@ -5144,9 +5462,8 @@ class ServerApi:
             return (404, "application/json", body)
         # Load from the ALREADY-validated directory: with ``job_dir``
         # given, ``load_job_trajectories`` reads it as is and does not
-        # re-resolve the name via ``find_job_dir`` (primary-root
-        # preference, follows symlinks), which would discard the
-        # containment check above.
+        # re-resolve the name (a second discovery walk), which would
+        # discard the containment check above.
         body = json.dumps(
             load_job_trajectories(jobs_root, job_name, job_dir=job_dir)
         ).encode("utf-8")

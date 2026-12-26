@@ -43,14 +43,17 @@ from typing import Any
 
 import pytest
 
+from kiss.tests.conftest import source_pinned_env
+
 _GOOD = {"context_length": 8192, "input_price_per_1M": 1.5, "output_price_per_1M": 3}
 _ENDPOINT = "http://127.0.0.1:9/v1"
 
 
 def _run(code: str, home: Path, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
     """Run *code* in a fresh interpreter with ``KISS_HOME=home``; return its JSON output."""
-    env = {name: value for name, value in os.environ.items() if name != "KISS_MODEL_INFO_PATH"}
-    env.update({"KISS_HOME": str(home), **(extra_env or {})})
+    env = source_pinned_env(KISS_HOME=str(home))
+    env.pop("KISS_MODEL_INFO_PATH", None)
+    env.update(extra_env or {})
     proc = subprocess.run(
         [sys.executable, "-c", code],
         env=env,
@@ -158,6 +161,37 @@ def test_a_user_catalog_with_a_string_price_falls_back_to_the_bundled_one(
         f"print(json.dumps([{name!r} in mi.MODEL_INFO, len(mi.MODEL_INFO) > 100]))\n"
     )
     assert _run(code, home, {"KISS_MODEL_INFO_PATH": str(catalog)}) == [False, True]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX")
+@pytest.mark.parametrize("linked", [False, True], ids=["pipe", "link-to-pipe"])
+def test_a_named_pipe_for_the_registry_or_the_catalog_is_not_waited_on(
+    tmp_path: Path, linked: bool
+) -> None:
+    """A pipe nobody writes to, at either path or behind a link there, is refused unread.
+
+    A plain ``open`` of it never returns: the import, and with it every
+    KISS process, hung there (as did a settings save, holding the edit
+    locks).  Both now read as unreadable files: the bundled catalog is
+    loaded, the registry holds no model and a save is refused.
+    """
+    home = tmp_path / "kiss_home"
+    home.mkdir()
+    places = {"registry": home / "MY_MODELS.json", "catalog": tmp_path / "MODEL_INFO.json"}
+    for kind, place in places.items():
+        pipe = tmp_path / f"{kind}.pipe" if linked else place
+        os.mkfifo(pipe)
+        if linked:
+            place.symlink_to(pipe)
+    code = (
+        "import json\n"
+        "from kiss.core.models import model_info as mi\n"
+        f"saved = mi.save_custom_model('piped-model', {_ENDPOINT!r})\n"
+        "print(json.dumps([len(mi.MODEL_INFO) > 100, mi.list_custom_models(), saved]))\n"
+    )
+    loaded, custom, saved = _run(code, home, {"KISS_MODEL_INFO_PATH": str(places["catalog"])})
+    assert (loaded, custom) == (True, [])
+    assert "unreadable" in saved
 
 
 _CUSTOM_MODEL_RUN = """
@@ -283,6 +317,117 @@ def test_a_custom_model_deleted_or_renamed_after_start_is_gone_at_once(tmp_path:
     }
 
 
+_REUSED = "gpt-fx182-reused"
+_BEDROCK_CHEAP = "bedrock/global.acme.fx182-cheap-v1"
+_BEDROCK_MID = "bedrock/global.acme.fx182-mid-v1"
+_TWIN_BASE = "openrouter/openai/gpt-fx182"
+_REUSE_REGISTRY = {
+    _REUSED: {**_GOOD, "endpoint": _ENDPOINT},
+    _BEDROCK_CHEAP: {**_GOOD, "output_price_per_1M": 1},
+    _BEDROCK_MID: {**_GOOD, "output_price_per_1M": 10},
+    _TWIN_BASE + "-high": {**_GOOD, "alias_of": _TWIN_BASE},
+}
+
+_REUSE_NAMES = """
+import json
+from kiss.core.models import model_info as mi
+
+def state():
+    return [
+        %r in mi.get_available_models(),
+        mi.registered_bedrock_model(cheapest=True),
+        mi.openrouter_twin("gpt-fx182-high"),
+    ]
+
+result = {"loaded": state()}
+mi.USER_MY_MODELS_PATH.write_text(%r, encoding="utf-8")
+result["edited"] = state()
+print(json.dumps(result))
+"""
+
+
+def test_a_selection_goes_by_the_entry_a_reused_name_has_now(tmp_path: Path) -> None:
+    """The picker, the Bedrock default and the fallback twin read the registry as it is now.
+
+    They read the flags and prices loaded at start: a chat model's name
+    given to an embedding model stayed in the picker, a Bedrock id whose
+    entry now costs $100/M was still the cheapest, and the OpenRouter
+    effort alias the registry no longer holds was still the twin of the
+    direct alias, whose bare twin is there.
+    """
+    home = _home_with_registry(tmp_path, _REUSE_REGISTRY)
+    catalog = tmp_path / "MODEL_INFO.json"
+    catalog.write_text(
+        json.dumps({
+            "gpt-fx182": _GOOD,
+            "gpt-fx182-high": {**_GOOD, "alias_of": "gpt-fx182"},
+            _TWIN_BASE: _GOOD,
+        }),
+        encoding="utf-8",
+    )
+    edited = {
+        _REUSED: {**_GOOD, "endpoint": _ENDPOINT, "gen": False},
+        _BEDROCK_CHEAP: {**_GOOD, "output_price_per_1M": 100},
+        _BEDROCK_MID: {**_GOOD, "output_price_per_1M": 10},
+    }
+    code = _REUSE_NAMES % (_REUSED, json.dumps(edited))
+    result = _run(code, home, {"KISS_MODEL_INFO_PATH": str(catalog), "OPENAI_API_KEY": "k"})
+    assert result == {
+        "loaded": [True, _BEDROCK_CHEAP, _TWIN_BASE + "-high"],
+        "edited": [False, _BEDROCK_MID, _TWIN_BASE],
+    }
+
+
+_BEDROCK_CLAUDE = "bedrock/global.anthropic.claude-fx182-v1:0"
+_BEDROCK_GPT_A = "bedrock/global.openai.gpt-fx182-a"
+_BEDROCK_GPT_B = "bedrock/global.openai.gpt-fx182-b"
+
+_STRONG_BEDROCK = """
+import json, sys
+from kiss.core.models import model_families as mf, model_info as mi
+
+def edit_while_ranking(frame, event, arg):
+    if event == "call" and frame.f_code is mf._bedrock_rank.__code__:
+        sys.setprofile(None)
+        mi.USER_MY_MODELS_PATH.write_text(%r, encoding="utf-8")
+
+sys.setprofile(edit_while_ranking)
+try:
+    during = list(mf._strong_bedrock_models())
+finally:
+    sys.setprofile(None)
+print(json.dumps({"during": during, "after": list(mf._strong_bedrock_models())}))
+"""
+
+
+def test_the_strongest_bedrock_model_of_the_other_family_is_ranked_by_one_reading(
+    tmp_path: Path,
+) -> None:
+    """P182-5: the other family's Bedrock model is ranked by the registry as it is, read once.
+
+    The candidates were filtered by the registry but ranked by the
+    prices loaded at start: GPT profile A, whose name went to a $1
+    model since, still outranked the $9 B.  An edit that lands while the
+    ids are ranked is the next selection's: the one under way ranks by
+    the reading it filtered by.
+    """
+    loaded = {
+        _BEDROCK_CLAUDE: {**_GOOD, "output_price_per_1M": 100},
+        _BEDROCK_GPT_A: {**_GOOD, "output_price_per_1M": 10},
+        _BEDROCK_GPT_B: {**_GOOD, "output_price_per_1M": 9},
+    }
+    home = _home_with_registry(tmp_path, loaded)
+    catalog = tmp_path / "MODEL_INFO.json"
+    catalog.write_text(json.dumps({"gpt-fx182-other": _GOOD}), encoding="utf-8")
+    reused = {**loaded, _BEDROCK_GPT_A: {**_GOOD, "output_price_per_1M": 1}}
+    code = _STRONG_BEDROCK % json.dumps(reused)
+    result = _run(code, home, {"KISS_MODEL_INFO_PATH": str(catalog)})
+    assert result == {
+        "during": [_BEDROCK_CLAUDE, _BEDROCK_GPT_A],
+        "after": [_BEDROCK_CLAUDE, _BEDROCK_GPT_B],
+    }
+
+
 _RUNNING = "gpt-fx19c-running"
 _GATEWAY = "openai/gpt-fx19c-listed"
 _ROUTER = "fx19c-router-xhigh"
@@ -352,6 +497,7 @@ if loaded:
 
 import yaml
 
+from kiss.core.base import collecting_trajectories
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import KISSError
 from kiss.core.models import model_info as mi
@@ -386,7 +532,8 @@ def task(model_config):
     models.append(agent.model)
 
 
-agent = KISSAgent("fx19c tab")  # As a tab keeps its agent, and with it the model, between tasks.
+with collecting_trajectories():  # The saved trajectory is checked below.
+    agent = KISSAgent("fx19c tab")  # As a tab keeps its agent, and its model, between tasks.
 config = mi.custom_model_config(name)
 result = {"registered": registration()}
 runs, models = [], []
@@ -726,6 +873,120 @@ def test_an_alias_given_a_literals_name_or_a_new_name_is_sent_as_its_base(tmp_pa
     assert _run(_AN_ALIAS_UNDER_A_LITERALS_NAME % False, home) == daemon
 
 
+_PRICE_FAMILY = {
+    "fx24-alias-high": {**_GOOD, "alias_of": "gpt-5.5", "endpoint": _ENDPOINT},
+    "fx24-literal-high": {**_GOOD, "endpoint": _ENDPOINT},
+}
+
+_A_BUILT_MODELS_PRICE_FAMILY = """
+import json
+import os
+from pathlib import Path
+from kiss.core.models import model_info as mi
+
+registry, loaded, edit = %r, %r, %r
+alias, literal = registry
+if not loaded:
+    path = Path(os.environ["KISS_HOME"]) / "MY_MODELS.json"
+    path.write_text(json.dumps(registry), encoding="utf-8")
+
+
+def billed(model):
+    # A prompt over the 272K tokens of GPT-5.5's long-context tier, and its Fast tier.
+    return [
+        mi.calculate_cost(model, 500_000, 0),
+        model.cost_multiplier_for_response({"service_tier": "fast"}),
+    ]
+
+
+models = [mi.model(name, model_config=mi.custom_model_config(name)) for name in registry]
+before = [billed(model) for model in models]
+# The settings panel: both models deleted, each given the name of the other,
+# or the alias renamed to a name without a level, which is sent as it is.
+renamed = None
+if edit == "delete":
+    for name in registry:
+        assert mi.delete_custom_model(name) is None
+elif edit == "swap":
+    for new, old in (("fx24-spare", alias), (alias, literal), (literal, "fx24-spare")):
+        assert mi.save_custom_model(new, %r, original_name=old) is None
+else:
+    assert mi.save_custom_model("fx24-front", %r, original_name=alias) is None
+    front = mi.model("fx24-front", model_config=mi.custom_model_config("fx24-front"))
+    renamed = [front.model_name, billed(front)]
+print(json.dumps({
+    "before": before, "after": [billed(model) for model in models], "renamed": renamed,
+}))
+"""
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+@pytest.mark.parametrize("edit", ["delete", "swap", "rename"])
+def test_a_built_model_keeps_the_price_family_of_the_base_it_sends(
+    tmp_path: Path, loaded: bool, edit: str
+) -> None:
+    """P182-4: a running model is billed by the family of the model its entry names.
+
+    The prices of a built model are those of the entry it was built
+    with, but the rules that go by the model family (the long-context
+    uplift, the processing tier's factor) asked the registry, as it is
+    now, what the model's name is an alias of.  A custom alias of
+    GPT-5.5 that was deleted, or whose name went to a literal model,
+    while it ran lost the 2x of its 500K-token prompt and the 2.5x of
+    the Fast tier, though it still sent ``gpt-5.5``; a literal model
+    whose name went to such an alias gained both.  An alias renamed to a
+    name without a level sends that name, and is billed as the literal
+    model it now is.
+    """
+    home = _home_with_registry(tmp_path, _PRICE_FAMILY if loaded else {})
+    script = _A_BUILT_MODELS_PRICE_FAMILY % (_PRICE_FAMILY, loaded, edit, _ENDPOINT, _ENDPOINT)
+    result = _run(script, home)
+    assert result["before"] == [[1.5, 2.5], [0.75, 2.0]]
+    assert result["after"] == result["before"]
+    assert result["renamed"] == (
+        ["fx24-front", [0.75, 2.0]] if edit == "rename" else None
+    )
+
+
+_AN_ALIAS_DELETED_WHILE_IT_IS_PRICED = """
+import json
+import os
+import sys
+from pathlib import Path
+from kiss.core.models import model_info as mi
+
+path = Path(os.environ["KISS_HOME"]) / "MY_MODELS.json"
+path.write_text(json.dumps(%r), encoding="utf-8")
+
+
+def delete_before_normalization(frame, event, arg):
+    # The entry is read and built; its cache prices are about to be derived.
+    if event == "call" and frame.f_code.co_name == "_normalize_entry":
+        sys.settrace(None)
+        path.write_text("{}", encoding="utf-8")
+
+
+sys.settrace(delete_before_normalization)
+cost = mi.calculate_cost("fx24-alias-high", 0, 0, 100_000)
+sys.settrace(None)
+print(json.dumps({"cached": cost}))
+"""
+
+
+def test_an_alias_added_after_start_is_priced_by_the_entry_that_was_read(tmp_path: Path) -> None:
+    """P182-4: one reading of the registry gives an added alias its entry and its cache prices.
+
+    The cache prices of an entry added after start are derived when it
+    is looked up, by the family of the model it is an alias of, which
+    was read from the registry a second time: deleted in between, the
+    alias of GPT-5.5 was billed 100K cached tokens at the input price
+    instead of at a tenth of it.
+    """
+    home = _home_with_registry(tmp_path, {})
+    result = _run(_AN_ALIAS_DELETED_WHILE_IT_IS_PRICED % _PRICE_FAMILY, home)
+    assert result == {"cached": pytest.approx(0.015)}
+
+
 # One bundled model per capability a settings-panel save must keep: the
 # Responses transport (its thinking aliases mirror the base's flag), a
 # decisions-only model, an embedding model, a model with an OpenRouter
@@ -795,3 +1056,159 @@ def test_a_saved_credential_keeps_the_catalog_capability_flags(tmp_path: Path) -
     after = _run(_FLAG_SNAPSHOT % (_FLAGGED, _FLAGS, False, _ENDPOINT), home)
     assert after.pop("decisions_class") == "DecisionsModel"
     assert after == before
+
+
+_ONE_USER = """
+import json, sys
+from kiss.core.models import model_info as mi
+
+names, dropped = %r, %r
+registry, reads = str(mi.USER_MY_MODELS_PATH), []
+
+
+def count_read(event, arguments):
+    if event == "open" and str(arguments[0]) == registry:
+        reads.append(event)
+
+
+def fields(info):
+    unlisted = ("catalog_own", "catalog_measured", "registry_entry", "loaded_endpoint")
+    return info and {name: value for name, value in vars(info).items() if name not in unlisted}
+
+
+def read(name):
+    built = mi.model(name, model_config=mi.custom_model_config(name))
+    loaded = mi.MODEL_INFO[name]
+    shaped_by = loaded.loaded_endpoint
+    return [
+        str(getattr(built, "base_url", "")), built.api_key, list(mi.get_model_prices(name)),
+        mi.calculate_cost(built, 100_000, 1_000), mi.calculate_cost(name, 100_000, 1_000),
+        mi.get_max_context_length(name), mi._output_price(name),
+        fields(mi._loaded_model_info(name)),
+        [shaped_by and shaped_by[0], fields(loaded.catalog_own)],
+        fields(loaded.catalog_measured),
+    ]
+
+
+result = {name: read(name) for name in names}
+sys.addaudithook(count_read)
+for name in names:
+    mi._output_price(name)
+mi.registered_bedrock_model(False)
+result["registry reads"] = len(reads)
+if dropped:
+    assert mi.delete_custom_model(dropped) is None
+    result["dropped"] = [mi.is_known_model(dropped), mi._output_price(dropped)]
+print(json.dumps(result))
+"""
+_PRICES = ("input_price_per_1M", "output_price_per_1M")
+_VENDOR_KEYS = {
+    "ANTHROPIC_API_KEY": "anthropic-key",
+    "AWS_BEARER_TOKEN_BEDROCK": "bedrock-bearer",
+    "AWS_REGION": "us-east-1",
+}
+
+
+@pytest.mark.parametrize("private_package", ["", "0"])
+def test_a_custom_model_answers_the_one_user_beside_the_entry_the_table_holds_without_it(
+    tmp_path: Path, private_package: str
+) -> None:
+    """One user is answered by the registry, as ever; the table keeps the entry without it.
+
+    ``MY_MODELS.json`` may give a catalog name to an endpoint: a custom
+    model.  The one user of the machine is then sent there and priced by
+    the registry's entry: for the name, its generated aliases and a name
+    the registry alone knows.  Beside each entry a custom model shaped,
+    the table keeps the registry key of that model
+    (``ModelInfo.loaded_endpoint``), and beside each catalog name the
+    registry overrides the catalog's own entry
+    (``ModelInfo.catalog_own``): also where the registry only states a
+    price without an endpoint, which is everybody's until the name is
+    given one.  Beside a Bedrock profile whose ``claude-*`` model the
+    registry overrides, it keeps the profile measured against the
+    catalog's own model (``ModelInfo.catalog_measured``):
+    Bedrock's premium is on it once, also when the model is registered
+    at the profile's prices.  Those entries answer a guest of the
+    machine who is kept from the custom model, and guests exist only
+    with the private package (``KISS_SINGULARITY=0`` runs without it).
+    Nobody is answered by them here, and what ranks by the table reads
+    no registry for it: the branches for a kept caller (in
+    ``_usable_entry``, ``_endpoint_withheld``, ``_claude_entry_withheld``,
+    ``_callers_entry``, ``_guests_registry``, ``_output_price``,
+    ``model_picker_sort_key`` and ``_offered_models``) cannot be reached
+    by one user and are covered by
+    ``singularity/tests/core/test_model_access.py``.
+    """
+    env = {**_VENDOR_KEYS, "KISS_SINGULARITY": private_package}
+    model, alias = "claude-fable-5", "claude-fable-5-high"
+    dear, both, stated = "claude-fable-5-1", "claude-haiku-5-5", "claude-sonnet-5"
+    profiles = [f"bedrock/us.anthropic.{name}" for name in (model, dear, both, "claude-opus-4-7")]
+    profile, dear_profile, both_profile, lone_profile = profiles
+    listed = [model, alias, dear, both, stated, *profiles]
+    (tmp_path / "alone").mkdir()
+    alone = _run(_ONE_USER % (listed, ""), _home_with_registry(tmp_path / "alone", {}), env)
+    assert all(alone[name][8:] == [[None, None], None] for name in listed)
+
+    custom = {**_GOOD, "endpoint": _ENDPOINT, "api_key": "house-key"}
+    registry = {
+        model: {**custom, **dict(zip(_PRICES, [0.0, 0.0]))},
+        # Priced as their Bedrock profiles are; the second is registered with its profile.
+        dear: {**custom, **dict(zip(_PRICES, alone[dear_profile][2]))},
+        both: {**custom, **dict(zip(_PRICES, alone[both_profile][2]))},
+        both_profile: custom,
+        lone_profile: custom,  # a profile whose ``claude-*`` model the registry leaves alone
+        # Prices stated for a provider's model, no endpoint: one the catalog lists, one not.
+        stated: _GOOD,
+        "claude-house-note": _GOOD,
+        **dict.fromkeys(["house-llama", "house-note", "gpt-stub"], custom),
+        # A Bedrock model of the registry alone that embeds: no default is chosen among such.
+        "bedrock/house-embedder": {**custom, "gen": False, "emb": True},
+    }
+    bundled = json.loads((Path(__file__).parents[3] / "core/models/MODEL_INFO.json").read_text())
+    catalog = tmp_path / "MODEL_INFO.json"
+    # Two names the catalog holds nothing usable for: the registry's entries stand in.
+    catalog.write_text(
+        json.dumps({**bundled, "house-note": "no entry", "gpt-stub": {"context_length": 1}})
+    )
+    only_registered = ["house-llama", "house-note", "gpt-stub", "claude-house-note"]
+    after = _run(
+        _ONE_USER % ([*listed, *only_registered], "house-llama"),
+        _home_with_registry(tmp_path, registry),
+        {**env, "KISS_MODEL_INFO_PATH": str(catalog)},
+    )
+
+    for name, prices in (
+        (model, [0.0, 0.0]), (alias, [0.0, 0.0]), (both, alone[both_profile][2]),
+        (both_profile, [1.5, 3]), (lone_profile, [1.5, 3]), ("house-llama", [1.5, 3]),
+        ("house-note", [1.5, 3]),
+    ):
+        cost = pytest.approx((100_000 * prices[0] + 1_000 * prices[1]) / 1e6)
+        sent = [_ENDPOINT, "house-key", prices, cost, cost, 8192, prices[1]]
+        assert after[name][:7] == sent, name
+    for name in (stated, "claude-house-note"):
+        assert after[name][:3] == ["", "anthropic-key", [1.5, 3]], name
+    assert after[profile][:3] == ["", "bedrock-bearer", alone[profile][2]]
+    # A custom model the registry has dropped is unknown, and ranked by its loaded entry.
+    assert after["dropped"] == [False, 3]
+    # What ranks by the table reads no registry for the one user, whatever the registry holds:
+    # not for a name a custom model shaped, nor for a Bedrock model that cannot generate.
+    assert alone["registry reads"] == after["registry reads"] == 0
+
+    for name, endpoint_of in (
+        (model, model), (alias, model), (dear, dear), (both, both),
+        (both_profile, both_profile), (lone_profile, lone_profile),
+    ):
+        assert after[name][8] == [endpoint_of, alone[name][7]], name
+    # What the registry states without an endpoint is no custom model.  Beside a catalog
+    # name the catalog's own entry is kept all the same, for the day the name is given an
+    # endpoint; beside a name of the registry alone there is nothing to keep.
+    assert after[stated][8:] == [[None, alone[stated][7]], None]
+    assert after["claude-house-note"][8:] == [[None, None], None]
+    for name in only_registered[:3]:
+        assert after[name][8:] == [[name, None], None]
+    # A profile of the catalog measured against its model as the catalog holds it is the
+    # profile of the machine without a registry; the registry's own keeps its prices.
+    for name in (profile, dear_profile):
+        assert after[name][8:] == [[None, None], alone[name][7]], name
+    assert after[both_profile][9] == after[both_profile][7]
+    assert after[lone_profile][9] is None

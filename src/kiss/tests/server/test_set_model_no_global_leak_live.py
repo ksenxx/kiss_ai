@@ -28,24 +28,25 @@ model A, Gemini for model B).
 
 from __future__ import annotations
 
-import threading
-import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import kiss.core.user_config as user_config
 from kiss.agents.sorcar import persistence as sorcar_persistence
 from kiss.agents.sorcar.persistence import _load_default_model
 from kiss.core.models.model_info import get_available_models
-from kiss.server import agent_state
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import (
     requires_anthropic_api_key,
     requires_gemini_api_key,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import redirect_db, restore_db
+from kiss.tests.server.parallel_agent_harness import CapturePrinter
+
+pytestmark = pytest.mark.usefixtures("clean_registry", "both_models_available")
 
 MODEL_A = "claude-haiku-4-5"
 MODEL_B = "gemini-2.5-flash"
@@ -80,18 +81,20 @@ def _isolate_config(tmp_path: Path) -> Any:
 
 @pytest.fixture(autouse=True)
 def _isolate_sorcar_db(tmp_path: Path) -> Any:
-    """Redirect the Sorcar SQLite DB to a per-test temp file."""
-    orig_kiss_dir = sorcar_persistence._KISS_DIR
-    orig_db_path = sorcar_persistence._DB_PATH
-    test_dir = tmp_path / "sorcar_db_dir"
-    test_dir.mkdir()
-    sorcar_persistence._KISS_DIR = test_dir
-    sorcar_persistence._DB_PATH = test_dir / "history.db"
-    close_db()
-    yield
-    close_db()
-    sorcar_persistence._KISS_DIR = orig_kiss_dir
-    sorcar_persistence._DB_PATH = orig_db_path
+    """Redirect the Sorcar SQLite DB (and owner marker) to a per-test home."""
+    saved = redirect_db(tmp_path / "sorcar_db_dir")
+    try:
+        yield
+    finally:
+        restore_db(saved)
+
+
+@pytest.fixture
+def both_models_available() -> None:
+    """Fail unless both models of the scenario can be called."""
+    available = get_available_models()
+    assert MODEL_A in available, f"{MODEL_A} not available"
+    assert MODEL_B in available, f"{MODEL_B} not available"
 
 
 def _persisted_task_models() -> list[str]:
@@ -103,65 +106,23 @@ def _persisted_task_models() -> list[str]:
     return [str(model or "") for (model,) in rows]
 
 
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]]]:
-    """Spin up a real :class:`AgentServer` whose broadcasts land in a list."""
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-    original_broadcast = server.printer.broadcast
+def _run_observed(
+    server: AgentServer, printer: CapturePrinter, cmd: dict[str, Any],
+) -> list[str]:
+    """Run *cmd* to its end; return the models that served its LLM calls.
 
-    def capture(event: dict[str, Any]) -> None:
-        with lock:
-            events.append(dict(event))
-        original_broadcast(event)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
-    return server, events
-
-
-class _ModelSampler:
-    """Polls the live agent's ``model_name`` while a task runs.
-
-    ``_run_task`` disposes ``state.agent`` when the task ends, so the
-    only way to observe which model the task actually ran on is to
-    sample the live agent (and its inner per-session executor) while
-    the run is in flight.  Real LLM round-trips take seconds, so a
-    2 ms poll cannot miss the model that served them.
+    ``_run_task`` returns only after the task's terminal event, so every
+    ``llm_call`` record (the model that actually served each call) is
+    captured by then.  The run must have ended in a successful
+    ``task_done``.
     """
-
-    def __init__(self, state: agent_state.AgentState) -> None:
-        """Start sampling *state*'s live agent on a daemon thread.
-
-        Args:
-            state: The task's agent state whose ``agent`` should be
-                sampled.
-        """
-        self._state = state
-        self.samples: set[str] = set()
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._poll, daemon=True)
-        self._thread.start()
-
-    def _poll(self) -> None:
-        """Record every distinct model name the live agent exposes."""
-        while not self._stop.is_set():
-            agent = self._state.agent
-            if agent is not None:
-                name = getattr(agent, "model_name", "")
-                if name:
-                    self.samples.add(name)
-                executor = getattr(agent, "_current_executor", None)
-                if executor is not None:
-                    model = getattr(executor, "model", None)
-                    if model is not None:
-                        self.samples.add(model.model_name)
-            time.sleep(0.002)
-
-    def stop(self) -> set[str]:
-        """Stop sampling and return the collected model names."""
-        self._stop.set()
-        self._thread.join(timeout=5)
-        return self.samples
+    printer.clear()
+    server._run_task(cmd)
+    ends = printer.events_of_type("task_done")
+    assert ends and ends[-1].get("success", True) is True, (
+        f"the task did not succeed: {[e.get('type') for e in printer.captured][-20:]}"
+    )
+    return [str(e["model"]) for e in printer.events_of_type("llm_call")]
 
 
 @requires_anthropic_api_key
@@ -169,21 +130,12 @@ class _ModelSampler:
 class TestSetModelDoesNotLeakIntoNextChatPageTask:
     """Mid-task ``set_model`` must never change the picker/global model."""
 
-    def setup_method(self) -> None:
-        agent_state.agent_states.clear()
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-
     @pytest.mark.slow
     def test_next_task_runs_on_picker_model(self, tmp_path: Any) -> None:
         """Task 2 in the same chat page runs on the picker's model A."""
-        available = get_available_models()
-        assert MODEL_A in available, f"{MODEL_A} not available"
-        assert MODEL_B in available, f"{MODEL_B} not available"
-
         user_config.save_config({"default_model": MODEL_A})
-        server, events = _make_server()
+        printer = CapturePrinter()
+        server = AgentServer(printer=printer)
         baseline = _persisted_task_models()
 
         server._handle_command({"type": "openTab", "tabId": TAB_ID})
@@ -198,14 +150,11 @@ class TestSetModelDoesNotLeakIntoNextChatPageTask:
             "workDir": str(tmp_path),
         }
         state = server._resolve_run_state(cmd1)
-        sampler1 = _ModelSampler(state)
-        server._run_task(cmd1)
-        samples1 = sampler1.stop()
+        served1 = _run_observed(server, printer, cmd1)
 
-        assert MODEL_B in samples1, (
-            f"set_model to {MODEL_B} never took effect in task 1; "
-            f"observed models: {sorted(samples1)}; events tail: "
-            f"{[e.get('type') for e in events][-20:]}"
+        assert served1[:1] == [MODEL_A] and MODEL_B in served1, (
+            f"task 1 did not start on {MODEL_A} and switch to {MODEL_B}; "
+            f"models that served its calls: {served1}"
         )
 
         assert _load_default_model() == MODEL_A, (
@@ -232,18 +181,12 @@ class TestSetModelDoesNotLeakIntoNextChatPageTask:
         assert state2 is state, (
             "the tab's idle state was not reused for the second run"
         )
-        sampler2 = _ModelSampler(state2)
-        server._run_task(cmd2)
-        samples2 = sampler2.stop()
+        served2 = _run_observed(server, printer, cmd2)
 
-        assert MODEL_A in samples2, (
-            f"task 2 never ran on the picker model {MODEL_A}; "
-            f"observed models: {sorted(samples2)}"
-        )
-        assert MODEL_B not in samples2, (
-            f"task 2 ran on {MODEL_B}, which task 1's set_model "
-            "switched to — the mid-task model change leaked into the "
-            "next task in the same chat page"
+        assert served2 and set(served2) == {MODEL_A}, (
+            f"task 2 was not served by the picker model {MODEL_A} alone "
+            f"(models that served its calls: {served2}): task 1's "
+            "set_model leaked into the next task in the same chat page"
         )
 
         persisted = _persisted_task_models()[len(baseline):]
@@ -266,19 +209,9 @@ class TestSetModelDoesNotLeakIntoPersistedTaskModel:
     History sidebar shows and what any global consumer reads.
     """
 
-    def setup_method(self) -> None:
-        agent_state.agent_states.clear()
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-
     def test_persisted_model_is_launch_model(self, tmp_path: Any) -> None:
         """A run that switches to model B must still be recorded as A."""
         from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-
-        available = get_available_models()
-        assert MODEL_A in available, f"{MODEL_A} not available"
-        assert MODEL_B in available, f"{MODEL_B} not available"
 
         # A live LLM occasionally ignores the "call set_model" prompt;
         # retry the run (with a fresh baseline) up to 3 times before
@@ -296,7 +229,7 @@ class TestSetModelDoesNotLeakIntoPersistedTaskModel:
                 work_dir=str(tmp_path),
                 web_tools=False,
             )
-            assert "success" in result
+            assert yaml.safe_load(result).get("success") is True, result
             if agent.model_name == MODEL_B:
                 break
 

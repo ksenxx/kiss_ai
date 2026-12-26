@@ -25,10 +25,6 @@ from kiss.tests.agents.third_party_agents.channel_agent_registry import (
 )
 from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name
 
-# Every channel's ChannelConfig resolves KISS_HOME lazily, so each test
-# starts from an empty per-test home and leaves nothing behind.
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
-
 
 def _auth_tool_name(class_name: str, prefix: str) -> str:
     """Return the name of *class_name*'s auth tool that starts with *prefix*."""
@@ -41,8 +37,22 @@ def _auth_tool(class_name: str, module_path: str, prefix: str):
     return tools[_auth_tool_name(class_name, prefix)]
 
 
+def _isolate_whatsapp_bridge(class_name: str, port: int) -> None:
+    """Point WhatsApp's bridge probe at *port*, on which nobody listens.
+
+    Its check and clear both probe the bridge, and the default port (8080)
+    may be the developer's own running bridge or another test's server.
+    """
+    if class_name == "WhatsAppAgent":
+        from kiss.agents.third_party_agents.whatsapp.whatsapp_sea import _config
+
+        _config.save({"bridge_port": str(port)})
+
+
 @pytest.mark.parametrize("class_name,module_path", ALL_CHANNEL_AGENTS, ids=AGENT_IDS)
-def test_check_auth_unauthenticated(class_name: str, module_path: str) -> None:
+def test_check_auth_unauthenticated(
+    class_name: str, module_path: str, refusing_port: int
+) -> None:
     """check_*_auth() reports the unconfigured state and names the tool that configures it.
 
     A check that wrongly answered success (``"Feishu authenticated."``, a
@@ -50,11 +60,13 @@ def test_check_auth_unauthenticated(class_name: str, module_path: str) -> None:
     """
     if class_name == "IMessageAgent" and sys.platform != "darwin":
         pytest.skip("macOS-only agent")
+    _isolate_whatsapp_bridge(class_name, refusing_port)
     result = _auth_tool(class_name, module_path, "check_")()
     authenticate = _auth_tool_name(class_name, "authenticate_")
     if class_name == "WhatsAppAgent":
         status = json.loads(result)
         assert status["paired"] is False, result
+        assert status["bridge_running"] is False, result
         assert authenticate in status["next_step"], result
         return
     lower = result.lower()
@@ -71,13 +83,9 @@ def test_clear_auth_when_not_authenticated(
     """clear_*_auth() works without error even when not authenticated.
 
     WhatsApp's clear refuses while a bridge it did not start answers on its
-    port, and the default port (8080) may be the developer's own running
-    bridge, so the agent is pointed at a port nobody listens on.
+    port.
     """
-    if class_name == "WhatsAppAgent":
-        from kiss.agents.third_party_agents.whatsapp.whatsapp_sea import _config
-
-        _config.save({"bridge_port": str(refusing_port)})
+    _isolate_whatsapp_bridge(class_name, refusing_port)
     result = _auth_tool(class_name, module_path, "clear_")()
     assert "cleared" in result.lower() or "removed" in result.lower(), (
         f"Expected cleared message, got: {result[:200]}"

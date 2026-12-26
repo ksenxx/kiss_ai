@@ -188,6 +188,12 @@ class TestContentTabMenuBar:
             _choose(page, "File", "Save")
             _wait_for_disk(path, "beta = 2\nalpha = 1")
             assert path.read_text() == "beta = 2\nalpha = 1\n"
+            # _wait_for_disk never pumps Playwright's event loop; this
+            # wait does, flushing the framesent callback into `sent`.
+            page.wait_for_function(
+                "() => !document.querySelector('.chat-tab.content-dirty')",
+                timeout=10000,
+            )
             assert [f["type"] for f in sent].count("saveFile") == 1
         finally:
             context.close()

@@ -96,15 +96,20 @@ class RecordingDaemon:
         self._startup_error: BaseException | None = None
         self._loop = asyncio.new_event_loop()
         self._closed = asyncio.Event()
-        self._thread = threading.Thread(
-            target=self._loop.run_until_complete,
-            args=(self._serve(),),
-            daemon=True,
-        )
-        self._thread.start()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        try:
+            self._thread.start()
+        except BaseException:
+            self._loop.close()
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            raise
         if not self._ready.wait(10) or self._startup_error is not None:
             self.close()
             raise RuntimeError("the recording daemon never came up") from self._startup_error
+
+    def _run(self) -> None:
+        """Thread entry: serve on the daemon's own loop until :meth:`close`."""
+        self._loop.run_until_complete(self._serve())
 
     async def _serve(self) -> None:
         try:
@@ -122,17 +127,22 @@ class RecordingDaemon:
             return
         self.commands.append(command)
         tab_id = command.get("tabId", "")
-        stream: list[dict[str, Any]] = [{"type": "status", "running": True}]
+        stream: list[dict[str, Any]] = []
         if self.chat_id:
             stream.append({"type": "clear", "chat_id": self.chat_id})
         stream += [self.result, {"type": "status", "running": False}]
         try:
+            await ws.send(json.dumps({"type": "status", "running": True, "tabId": tab_id}))
+            await self._hold()
             for event in stream:
                 await ws.send(json.dumps({**event, "tabId": tab_id}))
             async for line in ws:
                 self.commands.append(json.loads(line))
         except ConnectionClosed:
             pass
+
+    async def _hold(self) -> None:
+        """Wait, once the sub-task was reported running, before its result is sent."""
 
     @property
     def run_commands(self) -> list[dict[str, Any]]:
@@ -163,6 +173,35 @@ class RecordingDaemon:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
+class HoldingDaemon(RecordingDaemon):
+    """A :class:`RecordingDaemon` whose sub-tasks stay running until :meth:`release`.
+
+    ``running`` is set once a sub-task was reported running; clearing
+    ``gate`` holds the next ones again.  :meth:`close` releases every
+    held sub-task first: a handler parked on the gate keeps the server
+    from shutting down, so the base ``close`` would wait out its join.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.gate = threading.Event()
+        self.running = threading.Event()
+        super().__init__(**kwargs)
+
+    async def _hold(self) -> None:
+        self.running.set()
+        while not self.gate.is_set():
+            await asyncio.sleep(0.02)
+
+    def release(self) -> None:
+        """Let every held sub-task finish."""
+        self.gate.set()
+
+    def close(self) -> None:
+        """Release the held sub-tasks, then stop serving."""
+        self.release()
+        super().close()
+
+
 @contextmanager
 def serve_recording_daemon(
     module: ModuleType,
@@ -187,11 +226,13 @@ def serve_recording_daemon(
     Yields:
         The running daemon stand-in.
     """
-    daemon = daemon_class(**kwargs)
     saved = getattr(module, attribute)
-    setattr(module, attribute, str(daemon.endpoint_file))
+    daemon = daemon_class(**kwargs)
     try:
+        setattr(module, attribute, str(daemon.endpoint_file))
         yield daemon
     finally:
-        setattr(module, attribute, saved)
-        daemon.close()
+        try:
+            setattr(module, attribute, saved)
+        finally:
+            daemon.close()

@@ -30,7 +30,7 @@ from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar import agent_dispatch, cron_agent
+from kiss.agents.sorcar import cron_agent
 from kiss.agents.sorcar.agent_dispatch import make_agent_job_tool, make_run_agent_tool
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server.json_printer import JsonPrinter
@@ -151,14 +151,14 @@ def test_leftover_job_spend_is_published_after_the_result(
     """
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
     monkeypatch.setenv("KISS_DISABLE_TASK_CLASSIFIER", "1")
+    script = tmp_path / "helper.py"
+    script.write_text(_HELPER_SEA)
     daemon = _StopConfirmingDaemon(stopped_result={
         "type": "result", "taskId": "task-stopped-1", "success": False,
         "text": "Task stopped", "cost": _STOPPED_COST, "total_tokens": 4321,
         "step_count": 7,
     })
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
-    script = tmp_path / "helper.py"
-    script.write_text(_HELPER_SEA)
     _RunAgentThenFinishHandler.requests = 0
     _RunAgentThenFinishHandler.script = str(script)
     srv, url = _start_server(_RunAgentThenFinishHandler)
@@ -166,8 +166,8 @@ def test_leftover_job_spend_is_published_after_the_result(
     try:
         agent = _run(printer, tmp_path, url)
     finally:
-        agent_dispatch.kill_jobs_of(None)
         srv.shutdown()
+        srv.server_close()
         daemon.close()
     assert _RunAgentThenFinishHandler.requests >= 2  # the live-jobs gate rejects one finish
     assert daemon.wait_for_command("stop"), "the leftover job was not stopped"
@@ -214,6 +214,7 @@ def test_no_leftover_job_trailing_totals_equal_the_result(
         agent = _run(printer, tmp_path, url)
     finally:
         srv.shutdown()
+        srv.server_close()
     budget, tokens, steps = agent.usage_snapshot()
     assert budget > 0
     types = [e.get("type") for e in printer.events]

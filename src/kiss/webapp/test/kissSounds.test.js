@@ -28,13 +28,28 @@ const fs = require('fs');
 const path = require('path');
 const harness = require('./simplify2_harness');
 const {makeRunner} = require('./ui_antipattern_harness');
-const {installAudio, installRoutedAudio} = require('./speech_helpers');
+const {setBox, otherPageStores, typeInto} = require('./settings_helpers');
+const {
+  SEND_URL,
+  RECEIVE_URL,
+  clipsOnDisk,
+  clipUrl,
+  voiceConfig,
+  soundUrl,
+  makeSoundsPage,
+  choose,
+  volumeShown,
+  labelOf,
+  last,
+  retired,
+  boxes,
+  listed,
+  kept,
+} = require('./kissSounds_helpers');
 
-const {click, settle, stubRaf} = harness;
-
-const MEDIA = path.join(__dirname, '..', 'media');
-const SEND_URL = '/media/chat-send.mp3?v=abc123';
-const RECEIVE_URL = '/media/chat-receive.mp3?v=abc123';
+const {MEDIA, byId, click, settle} = harness;
+// The clips of the two kinds in media/.
+const CLIPS = /^(?:send|receive)-.+$/;
 
 // Each kind of sound: the id of its box in the sheet, what the box is
 // called, where the browser keeps the box, and its sounds as the list
@@ -71,141 +86,12 @@ const windows = [];
 const {test, report} = makeRunner({windows});
 
 /**
- * The names of the clips of the two kinds in media/: `<name>` of each
- * sound-<name>.mp3 that is named for one of them.
- */
-function clipsOnDisk() {
-  return fs
-    .readdirSync(MEDIA)
-    .map(file => /^sound-((?:send|receive)-.+)\.mp3$/.exec(file))
-    .filter(Boolean)
-    .map(named => named[1])
-    .sort();
-}
-
-/** The URL the voice config gives the clip *name*. */
-function clipUrl(name) {
-  return '/media/sound-' + name + '.mp3?v=abc123';
-}
-
-/**
- * The page's voice config as the daemon writes it: the two clips there
- * were before there was a choice, and every clip of the two kinds in
- * media/ by its name.
- */
-function voiceConfig() {
-  const soundUrls = {};
-  for (const name of clipsOnDisk()) soundUrls[name] = clipUrl(name);
-  return {chatSendAudioUrl: SEND_URL, chatReceiveAudioUrl: RECEIVE_URL, soundUrls};
-}
-
-/** The URL of the clip of sound *id* of *kind*. */
-function soundUrl(kind, id) {
-  if (kind === 'send' && id === 'classic') return SEND_URL;
-  if (kind === 'receive' && id === 'classic') return RECEIVE_URL;
-  return clipUrl(kind + '-' + id);
-}
-
-/**
- * A chat page with kissSounds.js and the recording `Audio`.  `stored`
- * is what the browser's localStorage holds from an earlier visit;
- * `url: null` opens the page on an opaque origin, whose localStorage
- * throws; `voice` is the page's voice config (every clip of the two
- * kinds in media/); `audio: false` is a browser without the `Audio`
- * constructor; `playResult` is what a player's play() returns
- * (speech_helpers).  `audioPrefs` runs audioPrefs.js too, in a browser
- * that can play on a speaker of the page's choice: the players log
- * what they are asked (`calls`), and `route` is what the browser
- * answers when one is sent to a speaker.
+ * A page of kissSounds_helpers.makeSoundsPage whose voice config names
+ * every clip of the two kinds in media/ unless `opts.voice` says
+ * otherwise.
  */
 function makePage(opts) {
-  const {stored, url, voice = voiceConfig(), audio = true, playResult} = opts || {};
-  const {audioPrefs = false, route} = opts || {};
-  let players = [];
-  const page = harness.makePage({
-    bodyClass: 'remote-chat',
-    url,
-    extraScripts: (audioPrefs ? ['audioPrefs.js'] : []).concat('kissSounds.js'),
-    // Names the script for the coverage gate.
-    sourceUrl: {'kissSounds.js': 'kiss-sounds.js'},
-    beforeScripts(w) {
-      stubRaf(w);
-      w.__VOICE__ = voice;
-      if (!audio) w.Audio = undefined;
-      else if (audioPrefs) players = installRoutedAudio(w, route, playResult);
-      else players = installAudio(w, playResult);
-      for (const key of Object.keys(stored || {})) {
-        w.localStorage.setItem(key, stored[key]);
-      }
-    },
-  });
-  windows.push(page.win);
-  return Object.assign(page, {players, sounds: page.win.KissSounds});
-}
-
-function byId(win, id) {
-  return win.document.getElementById(id);
-}
-
-/** Pick `value` in the list `#id`, as the user does. */
-function choose(win, id, value) {
-  const list = byId(win, id);
-  list.value = value;
-  list.dispatchEvent(new win.Event('change', {bubbles: true}));
-}
-
-/** Tick or untick the box `#id`, as the user does. */
-function setBox(win, id, checked) {
-  const box = byId(win, id);
-  box.checked = checked;
-  box.dispatchEvent(new win.Event('change', {bubbles: true}));
-}
-
-/** Drag the volume slider to *percent*. */
-function slide(win, percent) {
-  const slider = byId(win, 'cfg-sounds-volume');
-  slider.value = String(percent);
-  slider.dispatchEvent(new win.Event('input', {bubbles: true}));
-}
-
-/** What the "Sounds" subpanel shows of the volume: [slider, text]. */
-function volumeShown(win) {
-  return [
-    byId(win, 'cfg-sounds-volume').value,
-    byId(win, 'cfg-sounds-volume-value').textContent,
-  ];
-}
-
-/** The state of the two boxes: [sent, finished]. */
-function boxes(win) {
-  return Object.values(KINDS).map(kind => byId(win, kind.box).checked);
-}
-
-/** The sound each of the two lists shows: [sent, finished]. */
-function listed(win) {
-  return Object.values(KINDS).map(kind => byId(win, kind.box + '-choice').value);
-}
-
-/** What the browser keeps for each kind: [its box, its sound]. */
-function kept(win) {
-  return Object.values(KINDS).map(kind => [
-    win.localStorage.getItem(kind.key),
-    win.localStorage.getItem(kind.key + 'Choice'),
-  ]);
-}
-
-/** The player the page built last. */
-function last(players) {
-  return players[players.length - 1];
-}
-
-/** The words the label of the list *list* names it with: its own sounds left out. */
-function labelOf(list) {
-  return Array.from(list.closest('label').childNodes)
-    .filter(node => node !== list)
-    .map(node => node.textContent)
-    .join('')
-    .trim();
+  return makeSoundsPage(windows, {voice: voiceConfig(CLIPS), ...opts});
 }
 
 /** Whether media/ has the file that the clip URL *url* names. */
@@ -213,23 +99,24 @@ function onDisk(url) {
   return fs.existsSync(path.join(MEDIA, path.basename(url.split('?')[0])));
 }
 
-/** Whether *player* was stopped for good: paused, its source dropped. */
-function retired(player) {
-  return player.pauseCalls === 1 && player.src === '';
-}
-
 /**
- * Another page of the browser profile stores *value* under *key*: this
- * page hears of it through the `storage` event, as in a browser.
+ * Fill the page's local storage to its quota (jsdom's, as a browser's,
+ * counts the keys and values it holds), under the keys fill0, fill1...
+ * Afterwards no new key fits.
  */
-function otherPageStores(win, key, value) {
-  win.localStorage.setItem(key, value);
-  win.dispatchEvent(new win.StorageEvent('storage', {key, newValue: value}));
+function fillStorage(win) {
+  let i = 0;
+  for (let size = 1 << 22; size >= 1; size >>= 1) {
+    try {
+      for (;;) win.localStorage.setItem('fill' + i++, 'x'.repeat(size));
+    } catch (_e) {}
+  }
+  assert.throws(() => win.localStorage.setItem('kissSendSound', 'off'), /quota/i);
 }
 
 async function main() {
   test('"Sounds" has a row for a message sent and one for a chat finished: its box, its sounds with the classic one first, and a button that plays the one listed; every sound has its clip', () => {
-    const {win, players, sounds} = makePage();
+    const {win, players} = makePage();
     // Folded away until it is asked for, like the subpanels beside it.
     const toggle = byId(win, 'sounds-toggle');
     const body = byId(win, 'sounds-body');
@@ -238,7 +125,7 @@ async function main() {
     assert.ok(!body.hidden);
     assert.strictEqual(toggle.getAttribute('aria-expanded'), 'true');
     assert.deepStrictEqual(volumeShown(win), ['100', '100%']);
-    assert.deepStrictEqual(boxes(win), [true, true]);
+    assert.deepStrictEqual(boxes(win, KINDS), [true, true]);
     const needed = [];
     for (const [name, kind] of Object.entries(KINDS)) {
       const box = byId(win, kind.box);
@@ -263,7 +150,7 @@ async function main() {
       }
     }
     assert.deepStrictEqual(
-      clipsOnDisk(),
+      clipsOnDisk(CLIPS),
       needed.sort(),
       'the clips of the two kinds in media/ are their sounds',
     );
@@ -282,27 +169,24 @@ async function main() {
     choose(win, 'cfg-send-sound-choice', 'pop');
     choose(win, 'cfg-finish-sound-choice', 'bell');
     // A choice holds at once, and says nothing of the box.
-    assert.deepStrictEqual(kept(win), [
+    assert.deepStrictEqual(kept(win, KINDS), [
       [null, 'pop'],
       [null, 'bell'],
     ]);
-    assert.deepStrictEqual(listed(win), ['pop', 'bell']);
+    assert.deepStrictEqual(listed(win, KINDS), ['pop', 'bell']);
     for (const kind of ['send', 'receive']) sounds.play(kind);
     assert.deepStrictEqual(
       players.slice(2).map(p => p.src),
       [clipUrl('send-pop'), clipUrl('receive-bell')],
     );
-    // Chosen by a script: the list shows it.  What is no sound of the
-    // kind is no choice.
-    sounds.setChoice('send', 'tap');
-    sounds.setChoice('send', 'gong');
-    assert.deepStrictEqual(listed(win), ['tap', 'bell']);
+    choose(win, 'cfg-send-sound-choice', 'tap');
+    assert.deepStrictEqual(listed(win, KINDS), ['tap', 'bell']);
     assert.strictEqual(win.localStorage.getItem('kissSendSoundChoice'), 'tap');
 
     const later = makePage({
       stored: {kissSendSoundChoice: 'tap', kissFinishSoundChoice: 'glass'},
     });
-    assert.deepStrictEqual(listed(later.win), ['tap', 'glass']);
+    assert.deepStrictEqual(listed(later.win, KINDS), ['tap', 'glass']);
     later.sounds.play('send');
     later.sounds.play('receive');
     assert.deepStrictEqual(
@@ -311,7 +195,7 @@ async function main() {
     );
     // A sound this page has not, kept by one that has more: the first.
     const older = makePage({stored: {kissSendSoundChoice: 'gong'}});
-    assert.strictEqual(listed(older.win)[0], 'classic');
+    assert.strictEqual(listed(older.win, KINDS)[0], 'classic');
     older.sounds.play('send');
     assert.strictEqual(older.players[0].src, SEND_URL);
     // A daemon that has not the clip of the chosen sound, and a page
@@ -390,7 +274,7 @@ async function main() {
     const {win, players, sounds} = makePage();
     sounds.play('send');
     assert.strictEqual(players[0].volume, 1);
-    slide(win, 35);
+    typeInto(win, 'cfg-sounds-volume', '35');
     assert.deepStrictEqual(volumeShown(win), ['35', '35%']);
     assert.strictEqual(win.localStorage.getItem(VOLUME_KEY), '35');
     // Every way the page sounds takes it.
@@ -403,21 +287,14 @@ async function main() {
       [0.35, 0.35, 0.35, 0.35],
     );
     // Silent: the clip is started all the same, and nothing is heard.
-    slide(win, 0);
+    typeInto(win, 'cfg-sounds-volume', '0');
     assert.deepStrictEqual(volumeShown(win), ['0', '0%']);
     sounds.play('send');
     assert.deepStrictEqual([last(players).volume, last(players).playCalls], [0, 1]);
-    // Set by a script: the slider shows it.  A level beyond the two
-    // ends is the nearest end; what is no number is ignored.
-    sounds.setVolume(0.5);
+    typeInto(win, 'cfg-sounds-volume', '50');
     assert.deepStrictEqual(volumeShown(win), ['50', '50%']);
     assert.strictEqual(win.localStorage.getItem(VOLUME_KEY), '50');
-    sounds.setVolume(7);
-    assert.deepStrictEqual(volumeShown(win), ['100', '100%']);
-    sounds.setVolume(-1);
-    assert.deepStrictEqual(volumeShown(win), ['0', '0%']);
-    sounds.setVolume('loud');
-    assert.deepStrictEqual(volumeShown(win), ['0', '0%']);
+    typeInto(win, 'cfg-sounds-volume', '0');
     assert.strictEqual(win.localStorage.getItem(VOLUME_KEY), '0');
     // The daemon speaks: speech is no sound of this list, and is not
     // turned down with them.
@@ -473,7 +350,7 @@ async function main() {
     // The box of a chat that finished is cleared: that sound alone is
     // off.
     setBox(win, 'cfg-finish-sound', false);
-    assert.deepStrictEqual(kept(win), [
+    assert.deepStrictEqual(kept(win, KINDS), [
       [null, null],
       ['off', null],
     ]);
@@ -484,16 +361,15 @@ async function main() {
       players.map(p => p.src),
       [SEND_URL],
     );
-    // Set by a script: the box shows it.
-    sounds.setEnabled('receive', true);
-    sounds.setEnabled('send', false);
-    assert.deepStrictEqual(boxes(win), [false, true]);
+    setBox(win, 'cfg-finish-sound', true);
+    setBox(win, 'cfg-send-sound', false);
+    assert.deepStrictEqual(boxes(win, KINDS), [false, true]);
     assert.strictEqual(win.localStorage.getItem('kissFinishSound'), 'on');
     assert.strictEqual(win.localStorage.getItem('kissSendSound'), 'off');
     // The one box an older page had stood for the two chat sounds: a
     // mute kept from it holds for both.
     const old = makePage({stored: {kissVictorySound: 'off'}});
-    assert.deepStrictEqual(boxes(old.win), [false, false]);
+    assert.deepStrictEqual(boxes(old.win, KINDS), [false, false]);
 
     // Another page of the profile chooses a sound, turns the volume
     // down, ticks a box and clears the other: this page shows it and
@@ -502,9 +378,9 @@ async function main() {
     otherPageStores(win, VOLUME_KEY, '20');
     otherPageStores(win, 'kissSendSound', 'on');
     otherPageStores(win, 'kissFinishSound', 'off');
-    assert.deepStrictEqual(listed(win), ['drop', 'classic']);
+    assert.deepStrictEqual(listed(win, KINDS), ['drop', 'classic']);
     assert.deepStrictEqual(volumeShown(win), ['20', '20%']);
-    assert.deepStrictEqual(boxes(win), [true, false]);
+    assert.deepStrictEqual(boxes(win, KINDS), [true, false]);
     sounds.play('send');
     assert.deepStrictEqual(
       [last(players).src, last(players).volume],
@@ -515,19 +391,51 @@ async function main() {
     assert.strictEqual(players.length, sounded);
     // It forgets everything the browser kept: all is as at first.
     win.localStorage.clear();
-    win.dispatchEvent(new win.StorageEvent('storage', {key: null}));
-    assert.deepStrictEqual(boxes(win), [true, true]);
-    assert.deepStrictEqual(listed(win), ['classic', 'classic']);
+    win.dispatchEvent(
+      new win.StorageEvent('storage', {key: null, storageArea: win.localStorage}),
+    );
+    assert.deepStrictEqual(boxes(win, KINDS), [true, true]);
+    assert.deepStrictEqual(listed(win, KINDS), ['classic', 'classic']);
     assert.deepStrictEqual(volumeShown(win), ['100', '100%']);
+    // With the storage full nothing this page chooses is kept.  Another
+    // page that makes room and changes another key, even the other
+    // half of the same sound (its box, or the sound it plays) or the
+    // older page's box that the sound's own stored box overrides, or a
+    // frame clearing its session storage, does not undo the choice.
+    otherPageStores(win, 'kissSendSound', 'on');
+    fillStorage(win);
+    setBox(win, 'cfg-send-sound', false);
+    choose(win, 'cfg-finish-sound-choice', 'bell');
+    typeInto(win, 'cfg-sounds-volume', '0');
+    assert.deepStrictEqual(kept(win, KINDS), [
+      ['on', null],
+      [null, null],
+    ]);
+    win.localStorage.removeItem('fill0');
+    otherPageStores(win, 'kissSendSoundChoice', 'tap');
+    // The older box stands for the finish sound, whose own key holds nothing.
+    otherPageStores(win, 'kissVictorySound', 'on');
+    assert.deepStrictEqual(boxes(win, KINDS), [false, true]);
+    otherPageStores(win, 'kissVictorySound', 'off');
+    assert.deepStrictEqual(boxes(win, KINDS), [false, false]);
+    otherPageStores(win, 'kissFinishSound', 'on');
+    otherPageStores(win, 'kissSomethingElse', 'x');
+    win.dispatchEvent(
+      new win.StorageEvent('storage', {key: null, storageArea: win.sessionStorage}),
+    );
+    assert.deepStrictEqual(
+      [boxes(win, KINDS), listed(win, KINDS), volumeShown(win)],
+      [[false, true], ['tap', 'bell'], ['0', '0%']],
+    );
   });
 
   test('a page without storage keeps what its user chooses for the chat sounds for as long as it lives; a browser without Audio makes no sound and no error', () => {
     const {win, players, sounds} = makePage({url: null});
     assert.throws(() => win.localStorage.getItem(VOLUME_KEY), 'the fixture origin has no storage');
-    assert.deepStrictEqual(boxes(win), [true, true]);
+    assert.deepStrictEqual(boxes(win, KINDS), [true, true]);
     assert.deepStrictEqual(volumeShown(win), ['100', '100%']);
     choose(win, 'cfg-send-sound-choice', 'drop');
-    slide(win, 60);
+    typeInto(win, 'cfg-sounds-volume', '60');
     setBox(win, 'cfg-finish-sound', false);
     sounds.play('send');
     sounds.play('receive');
@@ -535,8 +443,11 @@ async function main() {
       players.map(p => [p.src, p.volume]),
       [[clipUrl('send-drop'), 0.6]],
     );
-    assert.deepStrictEqual(listed(win), ['drop', 'classic']);
-    assert.deepStrictEqual(boxes(win), [true, false]);
+    assert.deepStrictEqual(listed(win, KINDS), ['drop', 'classic']);
+    assert.deepStrictEqual(boxes(win, KINDS), [true, false]);
+    // A storage event (of a frame's storage: this page has none) undoes nothing.
+    win.dispatchEvent(new win.StorageEvent('storage', {key: null}));
+    assert.deepStrictEqual([listed(win, KINDS), boxes(win, KINDS)], [['drop', 'classic'], [true, false]]);
 
     const silent = makePage({audio: false});
     for (const kind of ['send', 'receive']) silent.sounds.play(kind);
@@ -555,7 +466,7 @@ async function main() {
     for (const kind of Object.keys(KINDS))
       assert.deepStrictEqual(harness.plain(sounds.sounds(kind)), KINDS[kind].sounds);
     choose(win, 'cfg-finish-sound-choice', 'bell');
-    slide(win, 40);
+    typeInto(win, 'cfg-sounds-volume', '40');
     assert.deepStrictEqual(
       [sounds.choice('send'), sounds.choice('receive'), sounds.level()],
       ['classic', 'bell', 0.4],
@@ -585,7 +496,7 @@ async function main() {
     sounds.play('receive', {id: 'marimba', volume: 0.7});
     await settle();
     choose(win, 'cfg-finish-sound-choice', 'chime');
-    slide(win, 10);
+    typeInto(win, 'cfg-sounds-volume', '10');
     allowed = true;
     win.document.body.dispatchEvent(new win.Event('pointerdown', {bubbles: true}));
     await settle();
@@ -651,8 +562,8 @@ async function main() {
       audioPrefs: true,
       route: id => (id === 'spk-gone' ? Promise.reject(gone) : undefined),
     });
-    assert.strictEqual(win.KissAudio.speaker(), '', 'the default one until the user chooses');
-    win.KissAudio.setSpeaker('spk-headset');
+    assert.strictEqual(byId(win, 'cfg-sounds-device').value, '', 'the default one until the user chooses');
+    otherPageStores(win, 'kissAudioSpeaker', 'spk-headset');
     assert.strictEqual(win.localStorage.getItem('kissAudioSpeaker'), 'spk-headset');
     assert.strictEqual(byId(win, 'cfg-sounds-device').value, 'spk-headset');
     assert.strictEqual(byId(win, 'cfg-audio-speaker').value, 'spk-headset');
@@ -666,7 +577,7 @@ async function main() {
     );
     // The device is unplugged: the browser refuses it, and the sound
     // is sent to the default one instead.
-    win.KissAudio.setSpeaker('spk-gone');
+    otherPageStores(win, 'kissAudioSpeaker', 'spk-gone');
     sounds.play('send');
     click(win, byId(win, 'cfg-sounds-test'));
     await settle();

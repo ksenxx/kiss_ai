@@ -32,7 +32,9 @@
 # fed on ``NEED_BYTES=... bash -s`` against this machine's disk, and the test
 # checks that it runs before the ~/.ssh copy and the sync, that it removes a stale ~/.kiss/history.db.incoming on the remote, and
 # that a remote without room stops the deploy there (SORCAR_DISK_HEADROOM_GB
-# set to more than any disk holds), while SORCAR_SKIP_DISK_CHECK=1 skips it.
+# set to more than any disk holds; test 5, which also checks that the task
+# database is measured as history.db and events.db, the archive beside them
+# and the -wal file of each), while SORCAR_SKIP_DISK_CHECK=1 skips it.
 # Step 1d runs for real: src/kiss/scripts/machine_key_twin.py asks the remote
 # for its host name, its ~/.kiss/keys.host and its machine key, and the stub
 # answers out of the fake remote HOME (the host is this machine, unless a
@@ -95,7 +97,7 @@ EOF
     # The deploy helpers rsorcar insists on: the two it runs locally are
     # no-ops, the rest only need to exist (they travel to the "remote").
     # The git sync (step 3) records the ssh-key switch it was handed.
-    printf '#!/bin/bash\nprintf "SORCAR_SKIP_SSH_COPY=%%s\\n" "${SORCAR_SKIP_SSH_COPY-unset}" >> "%s/sync-repo-env.txt"\nexit 0\n' "$fix" \
+    printf '#!/bin/bash\nprintf "SORCAR_SKIP_SSH_COPY=%%s\\nbranch=%%s\\n" "${SORCAR_SKIP_SSH_COPY-unset}" "$4" >> "%s/sync-repo-env.txt"\nexit 0\n' "$fix" \
         > "$dir/scripts/sync-repo.sh"
     printf '#!/bin/bash\nexit 0\n' > "$dir/scripts/sync-task-db.sh"
     # The GitHub credentials (step 8, run only when a test asks for it)
@@ -127,6 +129,7 @@ EOF
                   scripts/wait-for-public-url.sh \
                   src/kiss/scripts/sync_db.py src/kiss/agents/sorcar/chat_summary.py \
                   src/kiss/agents/sorcar/history_columns.py \
+                  src/kiss/agents/sorcar/db_files.py \
                   src/kiss/scripts/relocate_work_dir.py \
                   src/kiss/scripts/carry_over_tables.py \
                   src/kiss/scripts/db_fingerprint.py \
@@ -498,6 +501,7 @@ git -C "$WORK/wt/main" config user.email "test@test.com"
 git -C "$WORK/wt/main" config user.name "Test"
 git -C "$WORK/wt/main" add -A
 git -C "$WORK/wt/main" commit -q -m "initial"
+git -C "$WORK/wt/main" tag main      # a tag of the branch's name must not rename it
 git -C "$WORK/wt/main" worktree add -q "$WORK/wt/linked" -b kiss/wt-test
 OUT=$(run_rsorcar "$WORK/wt" "$WORK/wt/linked/rsorcar") || fail "rsorcar failed from a worktree:
 $OUT"
@@ -506,6 +510,8 @@ $OUT"
 echo "$OUT" | grep -q "deploying $WORK/wt/main -> user@fakehost" \
     || fail "the deploy from a worktree did not deploy the main repository:
 $OUT"
+grep -qx 'branch=main' "$WORK/wt/sync-repo-env.txt" \
+    || fail "the main repository's branch was not deployed: $(cat "$WORK/wt/sync-repo-env.txt")"
 [[ ! -f "$WORK/wt/install-marker.txt" ]] \
     || fail "the deploy from a worktree ran install.sh locally: $(cat "$WORK/wt/install-marker.txt")"
 pass "from a linked worktree, the main repository is deployed and nothing is installed here"
@@ -530,14 +536,28 @@ pass "a remote where git cannot be installed stops the deploy before the git syn
 # No disk holds a million gigabytes, so the real check fails against this
 # machine's own filesystem; the deploy must stop before the ~/.ssh copy, the
 # sync and the install.
+# The task database here is the pair the web app works on and the archive of
+# old chats beside it, each file with a -wal: a remote that has none of it
+# yet gets it all, the pair as a snapshot and the archive as the rows of the
+# next sync.  651289 bytes of them.
 make_env "$WORK/full"
 populate_checkout "$WORK/full/checkout" 0 "$WORK/full"
+head -c 1000 /dev/zero > "$WORK/full/home/.kiss/history.db"
+head -c 200 /dev/zero > "$WORK/full/home/.kiss/history.db-wal"
+head -c 30 /dev/zero > "$WORK/full/home/.kiss/events.db"
+head -c 4 /dev/zero > "$WORK/full/home/.kiss/events.db-wal"
+head -c 50000 /dev/zero > "$WORK/full/home/.kiss/history.old.db"
+head -c 50 /dev/zero > "$WORK/full/home/.kiss/history.old.db-wal"
+head -c 600000 /dev/zero > "$WORK/full/home/.kiss/events.old.db"
+head -c 5 /dev/zero > "$WORK/full/home/.kiss/events.old.db-wal"
 if OUT=$(SORCAR_DISK_HEADROOM_GB=1000000 run_rsorcar "$WORK/full" "$WORK/full/checkout/rsorcar"); then
     fail "rsorcar went on although the remote has no room for the deploy"
 fi
 echo "$OUT" | grep -q "Not enough room on .*the deploy needs about 976.6 TiB" \
     || fail "the room check did not explain the shortfall:
 $OUT"
+grep -q " DB_BYTES=651289 " "$WORK/full/ssh-args.txt" \
+    || fail "the task database was not measured as its four files with their -wal files (651289 bytes): $(grep -o 'DB_BYTES=[0-9]*' "$WORK/full/ssh-args.txt")"
 echo "$OUT" | grep -q "user@fakehost does not have room for the deploy" \
     || fail "no clear error message when the remote has no room:
 $OUT"

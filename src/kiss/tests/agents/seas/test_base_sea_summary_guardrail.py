@@ -38,11 +38,24 @@ from kiss.agents.seas.merge import merge_sea
 from kiss.agents.sorcar import persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.sea_commands import evaluate_sea
+from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.core.config import DEFAULT_CONFIG
+from kiss.core.kiss_agent import KISSAgent
 from kiss.core.llm_reply import LLMReply
-from kiss.tests.agents.seas.conftest import run_sea
-from kiss.tests.agents.seas.sea_contract import system_message, tool_names, tool_results
-from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
+from kiss.core.models.codex_model import CodexModel
+from kiss.tests.agents.seas.conftest import init_repo, run_sea
+from kiss.tests.agents.seas.sea_contract import (
+    system_message,
+    tool_names,
+    tool_result_text,
+    tool_results,
+)
+from kiss.tests.agents.sorcar.local_model_server import (
+    finish_body,
+    text_body,
+    tool_call_body,
+    tool_calls_body,
+)
 
 
 def _bash(step: int) -> bytes:
@@ -55,6 +68,78 @@ def _bash(step: int) -> bytes:
 def _run(tmp_path: Path, script: list[bytes], tool_profile: str) -> tuple[Any, list[dict]]:
     run = evaluate_sea([BaseSea()], "count to twelve with Bash")
     return run_sea(run, script, tmp_path, max_steps=20, tool_profile=tool_profile)
+
+
+@pytest.mark.parametrize("report", ["missing", "reply", "description", "summary"])
+def test_first_result_asks_once_for_a_missing_plan(tmp_path: Path, report: str) -> None:
+    """A tool-only task gets one reminder, unless it reported anywhere in its first turn."""
+    calls: list[tuple[str, dict[str, Any]]] = [
+        ("Bash", {"command": "echo first", "description": "Inspect inputs"}),
+        ("Bash", {"command": "echo second", "description": "Check results"}),
+    ]
+    if report == "description":
+        calls[1][1]["description"] = "Rounds left: 0. Check results"
+    if report == "summary":
+        calls.append(("summary", {"description": "Started", "rounds_left": 2}))
+    first = tool_calls_body(calls, 500, text="Rounds left: 1." if report == "reply" else "")
+    profile = "shell+control" if report == "summary" else "bash"
+    parsed, requests = _run(tmp_path, [first, _bash(3), finish_body("done", 700)], profile)
+    assert parsed["success"] and len(requests) == 3
+    results = tool_results(requests[-1])
+    assert "first" in results[0] and "second" in results[1] and "step-3" in results[-1]
+    assert ("Rounds left: N." in results[0]) == (report == "missing")
+    assert tool_result_text(results[0]).strip() == "first"
+    assert all("Rounds left: N." not in result for result in results[1:])
+
+
+@pytest.mark.parametrize("reported", [False, True])
+def test_native_plan_is_checked_after_the_whole_codex_turn(tmp_path: Path, reported: bool) -> None:
+    """Native calls run before the reply. Only the existing continuation has its usage line."""
+    sea = BaseSea()
+    agent = KISSAgent("native plan")
+    agent._reset("codex/gpt-5.5", True, 10, 1.0, None, verbose=False)
+    agent.tool_call_hook = sea.tool_call_hook
+    agent.llm_response_hook = sea.llm_response_hook
+    agent._setup_tools(sea.tools([UsefulTools(work_dir=str(tmp_path)).Bash]))
+    model = agent.model
+    assert isinstance(model, CodexModel)
+    model.initialize("Inspect inputs")
+    agent.step_count = 1
+    with agent._native_tools_exposed():
+        bridge = model._tool_bridge
+        assert bridge is not None
+        for description in ("Inspect", "Rounds left: 0. Check" if reported else "Check"):
+            args = {"command": "printf native", "description": description}
+            result = bridge._server.serve_call({"name": "Bash", "arguments": args})
+            assert result == {"text": "native"}
+    assert agent._act_on_reply(agent._native_turn, [], "", 0, []) is None
+    model.conversation[1:] = sea.llm_call_hook(model.conversation[1:])
+    prompt = model._build_prompt()
+    assert prompt.count("Rounds left: N.") == int(not reported)
+    assert "Rounds left: N." not in prompt.split("Steps: 1/")[0]
+
+
+def test_plan_reminder_waits_for_a_result_after_a_text_only_reply(tmp_path: Path) -> None:
+    """Leave the loop's retry message alone until there is an actual tool result."""
+    script = [text_body("Reading the inputs."), _bash(2), finish_body("done")]
+    parsed, requests = _run(tmp_path, script, "bash")
+    assert parsed["success"] and len(requests) == 3
+    assert "Rounds left: N." not in requests[1]["messages"][-1]["content"]
+    (result,) = tool_results(requests[-1])
+    assert "Rounds left: N." in result and "step-2" in tool_result_text(result)
+
+
+def test_refused_first_call_keeps_the_plan_reminder_in_its_footer(tmp_path: Path) -> None:
+    """A refusal replaces the tool's output, not the reminder on the next request."""
+    init_repo(tmp_path)
+    path = tmp_path / "example.txt"
+    first = tool_call_body("Write", {"file_path": str(path), "content": "test"}, prompt_tokens=500)
+    parsed, requests = _run(tmp_path, [first, _bash(2), finish_body("done")], "shell+edit")
+    assert parsed["success"] and len(requests) == 3 and not path.exists()
+    refused, following = tool_results(requests[-1])
+    assert "REFUSED: the Write call" in tool_result_text(refused)
+    assert "Rounds left: N." in refused and "Rounds left: N." not in tool_result_text(refused)
+    assert "Rounds left: N." not in following
 
 
 def test_tenth_step_tool_call_runs_and_asks_for_the_summary(tmp_path: Path) -> None:

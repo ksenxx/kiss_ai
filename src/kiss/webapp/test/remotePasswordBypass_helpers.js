@@ -14,7 +14,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const {JSDOM, VirtualConsole} = require('jsdom');
-const {sleep} = require('./simplify2_harness');
+const {plain, reloadCountingConsole, sleep} = require('./simplify2_harness');
 const {installFakeWebSocket} = require('./transport_page_helpers');
 const {freezeClock} = require('./history_helpers');
 
@@ -59,17 +59,11 @@ function buildDom(opts) {
   // A page of the tunnel (https), unless `url` names another address
   // the daemon serves it at.
   if (!opts.opaqueOrigin) jsdomOpts.url = opts.url || 'https://example.test/';
-  if (opts.silent) jsdomOpts.virtualConsole = new VirtualConsole();
-  if (opts.reloads) {
-    // jsdom cannot navigate: every window.location.reload() surfaces
-    // as a "Not implemented: navigation" jsdomError, which is how the
-    // tests count reload requests.
-    const vc = new VirtualConsole();
-    vc.on('jsdomError', err => {
-      if (/navigation/.test(String(err && err.message))) opts.reloads.push(1);
-    });
-    jsdomOpts.virtualConsole = vc;
-  }
+  // jsdom cannot navigate: every window.location.reload() surfaces as a
+  // "Not implemented: navigation" jsdomError, which is how the tests
+  // count reload requests.
+  if (opts.reloads) jsdomOpts.virtualConsole = reloadCountingConsole(opts.reloads);
+  else if (opts.silent) jsdomOpts.virtualConsole = new VirtualConsole();
   const dom = new JSDOM(html, jsdomOpts);
   // The shim's overlay escalation, lockout and reload budgets are windows
   // of the page's clock: every page reads a frozen one (a scenario that
@@ -180,12 +174,6 @@ function isVisible(el) {
 
 function tick() {
   return sleep(5);
-}
-
-// Frames dispatched into the page arrive as jsdom objects whose
-// prototype differs from a literal's; compare them as plain data.
-function plain(x) {
-  return JSON.parse(JSON.stringify(x));
 }
 
 module.exports = {

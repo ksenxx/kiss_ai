@@ -27,27 +27,7 @@ from kiss.agents.sorcar.git_worktree import (
     MergeResult,
     _git,
 )
-
-
-def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        check=True,
-    )
-    return path
+from kiss.tests.agents.sorcar.conftest import make_repo
 
 
 def _create_worktree(repo: Path, branch: str) -> Path:
@@ -84,7 +64,7 @@ class TestMergeCommitMessageFromBaseline:
         commit on the branch.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-merge-msg-1"
             wt_dir = _create_worktree(repo, branch)
             baseline = GitWorktreeOps.head_sha(wt_dir)
@@ -113,7 +93,7 @@ class TestMergeCommitMessageFromBaseline:
         message equals the LAST commit's message (branch HEAD).
         """
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-merge-msg-2"
             wt_dir = _create_worktree(repo, branch)
             baseline = GitWorktreeOps.head_sha(wt_dir)
@@ -141,7 +121,7 @@ class TestMergeCommitMessageFromBaseline:
         want.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-merge-msg-3"
             wt_dir = _create_worktree(repo, branch)
             baseline = GitWorktreeOps.head_sha(wt_dir)
@@ -167,7 +147,7 @@ class TestMergeCommitMessageLegacy:
 
     def test_uses_branch_head_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-merge-msg-legacy"
             wt_dir = _create_worktree(repo, branch)
 
@@ -186,7 +166,7 @@ class TestMergeCommitMessageLegacy:
 
     def test_no_squashed_commit_header(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-merge-msg-legacy-2"
             wt_dir = _create_worktree(repo, branch)
 
@@ -209,13 +189,13 @@ class TestMergeCommitMessageHelper:
 
     def test_fallback_on_missing_branch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             msg = GitWorktreeOps._merge_commit_message(repo, "no/such-branch")
             assert msg == "kiss: merged from no/such-branch"
 
     def test_returns_branch_head(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            repo = _make_repo(Path(tmp) / "repo")
+            repo = make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-helper"
             wt_dir = _create_worktree(repo, branch)
             (wt_dir / "z.txt").write_text("z\n")

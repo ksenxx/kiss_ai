@@ -17,8 +17,6 @@
 
 const assert = require('assert');
 const {
-  send,
-  stubRaf,
   ofType,
   captureTimers,
   fireCapturedTimers,
@@ -26,21 +24,10 @@ const {
 const {
   sendHistory,
   makeRow,
-  openChatsPage,
-  freezeClock,
+  FROZEN_NOW_MS,
+  openFrozenChatsPage: openPage,
+  refreshHistory,
 } = require('./history_helpers');
-
-const FROZEN_NOW_MS = 1_700_500_000_000;
-
-// The page's clock stands still: a click's star is shielded from stale
-// refetches for 10 s of it, so a stalled run must not let the host's
-// clock end the shield between a click and the reply that follows it.
-function openPage() {
-  return openChatsPage(win => {
-    stubRaf(win);
-    freezeClock(win, FROZEN_NOW_MS);
-  });
-}
 
 function rows(favorite) {
   return [
@@ -81,8 +68,7 @@ function main() {
   );
 
   // A refetch from BEFORE the write landed: the daemon still says no.
-  send(win, {type: 'tasks_updated'});
-  sendHistory(win, posted, rows(false));
+  refreshHistory(win, posted, rows(false));
   assert.strictEqual(
     rowEl(win),
     row,
@@ -96,8 +82,7 @@ function main() {
   );
 
   // The write landed: the daemon agrees; still the same rows on screen.
-  send(win, {type: 'tasks_updated'});
-  sendHistory(win, posted, rows(true));
+  refreshHistory(win, posted, rows(true));
   assert.strictEqual(rowEl(win), row, 'the agreeing page kept the row element');
   assert.ok(
     rowEl(win)
@@ -132,8 +117,7 @@ function testARemoteRowOfTheSameTaskIdKeepsItsOwnFlag() {
       machine: 'gpu-box',
     }),
   ];
-  send(win, {type: 'tasks_updated'});
-  sendHistory(win, posted, remote());
+  refreshHistory(win, posted, remote());
   const remoteRow = remoteRowEl(win);
   assert.ok(remoteRow, 'the remote row is rendered');
   assert.strictEqual(
@@ -144,14 +128,14 @@ function testARemoteRowOfTheSameTaskIdKeepsItsOwnFlag() {
   // The remote row agreeing with the local toggle is no acknowledgement
   // either: back on the local page, a refetch from before the write
   // still shows the optimistic star.
-  send(win, {type: 'tasks_updated'});
-  sendHistory(win, posted, [Object.assign(remote()[0], {is_favorite: true})]);
-  send(win, {type: 'tasks_updated'});
-  sendHistory(win, posted, rows(false));
+  refreshHistory(win, posted, [
+    Object.assign(remote()[0], {is_favorite: true}),
+  ]);
+  refreshHistory(win, posted, rows(false));
   assert.ok(
-    rowEl(win).querySelector('.sidebar-item-favorite').classList.contains(
-      'favorited',
-    ),
+    rowEl(win)
+      .querySelector('.sidebar-item-favorite')
+      .classList.contains('favorited'),
     'BUG: the remote row consumed the local overlay',
   );
   win.close();
@@ -166,11 +150,7 @@ function testAStarEndsAtItsBound() {
   // built again.
   const timers = [];
   let now = FROZEN_NOW_MS;
-  const {win, posted} = openChatsPage(w => {
-    stubRaf(w);
-    freezeClock(w, FROZEN_NOW_MS);
-    captureTimers(w, timers);
-  });
+  const {win, posted} = openPage(w => captureTimers(w, timers));
   win.Date.now = () => now;
   const pending = () => win._testApi.pendingHistoryFlagCount();
   // The delays of the timers of a bound that are armed.
@@ -184,10 +164,7 @@ function testAStarEndsAtItsBound() {
     timers.find(t => t.ms === ms && !t.cleared && !t.fired).cb();
     return ofType(posted, 'getHistory').length > asked;
   };
-  const page = sessions => {
-    send(win, {type: 'tasks_updated'});
-    sendHistory(win, posted, sessions);
-  };
+  const page = sessions => refreshHistory(win, posted, sessions);
   const starOf = chat =>
     win.document.querySelector(
       '#history-list .history-chat-group[data-chat-id="' +
@@ -209,7 +186,11 @@ function testAStarEndsAtItsBound() {
   now = FROZEN_NOW_MS + 10100;
   assert.ok(boundPasses(10100), 'the bound asked for the list anew');
   assert.strictEqual(pending(), 1, 'BUG: the star of a row that left is kept');
-  assert.deepStrictEqual(armed(), [3210], 'BUG: the second bound is not planned');
+  assert.deepStrictEqual(
+    armed(),
+    [3210],
+    'BUG: the second bound is not planned',
+  );
   sendHistory(win, posted, []);
   assert.strictEqual(pending(), 1);
   assert.deepStrictEqual(armed(), [3210]);
@@ -229,7 +210,11 @@ function testAStarEndsAtItsBound() {
   win.document.getElementById('sidebar').classList.remove('open');
   now += 10100;
   assert.ok(!boundPasses(10100), 'a hidden list asks for nothing');
-  assert.strictEqual(pending(), 0, 'BUG: kept for a refetch that is not coming');
+  assert.strictEqual(
+    pending(),
+    0,
+    'BUG: kept for a refetch that is not coming',
+  );
   assert.deepStrictEqual(armed(), []);
 
   // A page the daemon sent meanwhile, parked for a held press, lands
@@ -249,7 +234,10 @@ function testAStarEndsAtItsBound() {
   const released = timers.length;
   win.dispatchEvent(new win.MouseEvent('mouseup', {bubbles: true}));
   fireCapturedTimers(win, timers, released);
-  assert.ok(!starred(), 'BUG: the parked page landed with the star of a click that is over');
+  assert.ok(
+    !starred(),
+    'BUG: the parked page landed with the star of a click that is over',
+  );
   assert.strictEqual(pending(), 0);
 
   // So does the list built again from the rows it holds (Group by).
@@ -262,7 +250,10 @@ function testAStarEndsAtItsBound() {
   now += 10100;
   assert.ok(!boundPasses(10100));
   groupBy('hf-group-chat');
-  assert.ok(!starred(), 'BUG: the list was built again with the star of a click that is over');
+  assert.ok(
+    !starred(),
+    'BUG: the list was built again with the star of a click that is over',
+  );
   assert.strictEqual(pending(), 0);
 
   // A row that leaves the list after the bound of its star takes the
@@ -288,7 +279,11 @@ function testAStarEndsAtItsBound() {
   assert.strictEqual(pending(), 0, 'BUG: kept past its bound for a parked row');
   const shownB = starOf('B');
   page(rows(false).slice(1));
-  assert.strictEqual(starOf('B'), shownB, 'the page reads like the list: its rows stay');
+  assert.strictEqual(
+    starOf('B'),
+    shownB,
+    'the page reads like the list: its rows stay',
+  );
   const dropped = timers.length;
   win.dispatchEvent(new win.MouseEvent('mouseup', {bubbles: true}));
   fireCapturedTimers(win, timers, dropped);
@@ -309,9 +304,16 @@ function testAStarEndsAtItsBound() {
   assert.ok(!boundPasses(10100));
   const confirmed = starOf('A');
   page(chatStarred(rows(false), 0));
-  assert.strictEqual(starOf('A'), confirmed, 'the confirming page kept the row');
+  assert.strictEqual(
+    starOf('A'),
+    confirmed,
+    'the confirming page kept the row',
+  );
   groupBy('hf-group-project');
-  assert.ok(starred(), 'BUG: the list was built again without the star the daemon confirmed');
+  assert.ok(
+    starred(),
+    'BUG: the list was built again without the star the daemon confirmed',
+  );
 
   // A row keeps what the daemon last said of it through clicks whose
   // bounds pass unanswered: the first one's star is not the daemon's.
@@ -322,7 +324,10 @@ function testAStarEndsAtItsBound() {
     assert.ok(!boundPasses(10100));
   }
   groupBy('hf-group-chat');
-  assert.ok(!starred(), 'BUG: the list was built again with the star of an earlier click');
+  assert.ok(
+    !starred(),
+    'BUG: the list was built again with the star of an earlier click',
+  );
 
   // So does a later page that agrees within the bound (the list moved
   // down a row since the first page: its last row comes again).
@@ -337,7 +342,9 @@ function testAStarEndsAtItsBound() {
   groupBy('hf-group-project');
   assert.deepStrictEqual(
     Array.from(
-      win.document.querySelectorAll('#history-list .sidebar-item[data-chat-favorite]'),
+      win.document.querySelectorAll(
+        '#history-list .sidebar-item[data-chat-favorite]',
+      ),
       row => row.dataset.chatFavorite,
     ).filter(value => value === '1'),
     ['1', '1'],
@@ -358,8 +365,15 @@ function testAStarEndsAtItsBound() {
   assert.ok(!starred(), 'the parked page landed with what the daemon said');
   // So does a page that arrives then, before the bound's timer.
   sendHistory(win, posted, rows(false));
-  assert.deepStrictEqual(armed(), [10100], 'BUG: the bound was called off by an old page');
-  assert.ok(boundPasses(10100), 'BUG: the list was not asked anew at the bound');
+  assert.deepStrictEqual(
+    armed(),
+    [10100],
+    'BUG: the bound was called off by an old page',
+  );
+  assert.ok(
+    boundPasses(10100),
+    'BUG: the list was not asked anew at the bound',
+  );
   assert.strictEqual(pending(), 0);
 
   // The rows the list holds are no word of the daemon's.  A star
@@ -373,7 +387,10 @@ function testAStarEndsAtItsBound() {
   assert.strictEqual(pending(), 1, 'BUG: the list agreed with itself');
   assert.deepStrictEqual(armed(), [10100]);
   now += 10100;
-  assert.ok(boundPasses(10100), 'BUG: an unanswered star asked for nothing at its bound');
+  assert.ok(
+    boundPasses(10100),
+    'BUG: an unanswered star asked for nothing at its bound',
+  );
   assert.strictEqual(pending(), 0);
   win.close();
 }

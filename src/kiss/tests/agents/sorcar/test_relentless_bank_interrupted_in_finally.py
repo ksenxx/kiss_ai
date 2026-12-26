@@ -44,6 +44,7 @@ def _run(tmp_path: Path, interrupt_first_bank: bool) -> tuple[tuple[float, int, 
             raise KeyboardInterrupt("injected stop")
 
     escaped = False
+    saved_trace = sys.gettrace()  # a debugger's or coverage's, given back after the run
     with serve([finish_body("<p>ok</p>", prompt_tokens=500)]) as (url, _requests):
         if interrupt_first_bank:
             sys.settrace(stop_at_first_bank)
@@ -60,7 +61,8 @@ def _run(tmp_path: Path, interrupt_first_bank: bool) -> tuple[tuple[float, int, 
         except KeyboardInterrupt:
             escaped = True
         finally:
-            sys.settrace(None)
+            if interrupt_first_bank:
+                sys.settrace(saved_trace)
     assert fired == interrupt_first_bank
     return agent.usage_snapshot(), escaped
 

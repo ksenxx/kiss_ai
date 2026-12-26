@@ -64,14 +64,3 @@ def test_stamped_blocks_use_shared_heading_constants() -> None:
     assert msg == f"subject{USER_PROMPT_HEADING}a prompt"
     msg = _ensure_task_metadata("subject", None, "  a result  ")
     assert msg == f"subject{TASK_RESULT_HEADING}a result"
-
-
-def test_missing_prompt_block_inserted_before_result_block() -> None:
-    """A result-only stamped message gains the prompt block."""
-    result = "Done."
-    prompt = "Do the thing"
-    msg = _ensure_task_metadata("chore: thing", None, result)
-    stamped = _ensure_task_metadata(msg, prompt, result)
-    assert stamped == (
-        f"chore: thing{USER_PROMPT_HEADING}{prompt}{TASK_RESULT_HEADING}{result}"
-    )

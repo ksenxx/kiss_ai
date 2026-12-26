@@ -56,6 +56,7 @@ const {
 } = require('./simplify2_harness');
 const {installTokenisedCss} = require('./designTokens');
 const {key} = require('./ui_antipattern_harness');
+const {gridColumns, listRows} = require('./projectsPage_helpers');
 const {
   currentDir,
   pick: pickHeaderDir,
@@ -260,11 +261,6 @@ function listOpen(win) {
   return byId(win, 'model-dropdown').classList.contains('open');
 }
 
-/** The rows of the open list. */
-function listRows(win) {
-  return Array.from(win.document.querySelectorAll('#model-list .model-item'));
-}
-
 /** What a row names, without the marks that pin a path's direction. */
 function rowName(row) {
   return row.textContent.replace(/\u200e/g, '');
@@ -304,13 +300,6 @@ function labelText(control) {
     .filter(node => node.nodeType === 3)
     .map(node => node.textContent.trim())
     .join('');
-}
-
-/** How many cells the grid `grid` sets side by side, by main.css. */
-function gridColumns(win, grid) {
-  const style = win.getComputedStyle(grid);
-  assert.strictEqual(style.display, 'grid');
-  return style.gridTemplateColumns.match(/[\w-]+\([^)]*\)/g).length;
 }
 
 /** The `config` of every saveConfig the page posted, as plain objects. */
@@ -434,7 +423,7 @@ function testChooseOpensTheFolderDialog() {
   const {win, posted} = makeFolderPage('/srv/other');
   installTokenisedCss(win, 'main.css');
   openSettings(win);
-  const cell = byId(win, 'cfg-default-work-dir-row');
+  const cell = byId(win, 'cfg-default-work-dir').closest('.config-label');
   assert.notStrictEqual(win.getComputedStyle(cell).display, 'none');
 
   // "Choose ..." is no folder: the button shows what it showed, the
@@ -576,8 +565,9 @@ function testAMachinesSheetShowsAndSavesThatMachinesDefaultFolder() {
   // The sheet of a registered machine has the defaults too, that
   // machine's: none is on show until gpu-box has answered.
   assert.ok(byId(win, 'settings-panel').classList.contains('for-machine'));
-  for (const id of ['cfg-default-work-dir-row', 'cfg-default-model-row']) {
-    assert.notStrictEqual(win.getComputedStyle(byId(win, id)).display, 'none');
+  for (const id of ['cfg-default-work-dir', 'cfg-default-model']) {
+    const cell = byId(win, id).closest('.config-label');
+    assert.notStrictEqual(win.getComputedStyle(cell).display, 'none');
   }
   assert.strictEqual(shownDir(win), '');
   sendGpuConfig(win, '/gpu/work');

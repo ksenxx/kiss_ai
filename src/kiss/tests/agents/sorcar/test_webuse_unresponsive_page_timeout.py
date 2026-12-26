@@ -30,8 +30,9 @@ import subprocess
 import sys
 import threading
 import time
-from asyncio import selector_events
+from asyncio import selector_events, timeouts
 from collections.abc import Callable
+from concurrent.futures import Future
 from pathlib import Path
 from types import CodeType
 from typing import Any
@@ -53,11 +54,11 @@ from kiss.agents.sorcar.web_use_tool import (
 )
 from kiss.core.processes import pid_alive, signal_unreaped_child
 from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
-from kiss.server.browser_tab import BrowserTabService, _log_future_error
+from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.agents.sorcar.test_web_use_sweep1030 import _UserChrome
 from kiss.tests.conftest import posix_only
 from kiss.tests.server._memory_printer import MemoryPrinter
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import Pause, Pauses, logged
 
 _STUCK_PAGE = (
     b"<html><head><title>stuck page</title></head><body><p>hello</p>"
@@ -112,36 +113,45 @@ _WHEELWEDGE_PAGE = (
     b'addEventListener("mousemove", function () { while (true) {} });'
     b"</script></body></html>"
 )
-# A button whose own ``mousemove`` handler never returns, and an iframe of
-# another site (``localhost``, so a renderer of its own) whose script never
-# returns: a move over the iframe is held by the iframe, one onto the button
-# by the page.
+# A button to start from on the left and, on the right, one whose own
+# ``mousemove`` handler never returns.  Between them, over the whole height
+# of the viewport, an iframe of another site (``localhost``, so a renderer
+# of its own) whose ``mousemove`` handler does not return either: a move over
+# the iframe is held by the iframe, one onto the button on the right by the page.
 _JUMPWEDGE_PAGE = (
     b"<html><head><title>jumpwedge</title></head><body>"
-    b'<button style="position: fixed; left: 10px; top: 400px; width: 200px; height: 100px"'
+    b'<button style="position: fixed; left: 20px; top: 400px; width: 160px; height: 100px">'
+    b"Start</button>"
+    b'<button style="position: fixed; left: 900px; top: 400px; width: 200px; height: 100px"'
     b' onmousemove="while (true) {}">Press</button>'
-    b'<iframe style="position: fixed; left: 500px; top: 0; width: 300px; height: 300px"'
-    b' src="http://localhost:%s/spin"></iframe>'
+    b'<iframe style="position: fixed; left: 300px; top: 0; width: 400px; height: 100vh;'
+    b' border: 0" src="http://localhost:%s/spin"></iframe>'
     b"</body></html>"
 )
-_SPIN_PAGE = b"<html><body><script>while (true) {}</script></body></html>"
-_SILENT_IFRAME_CENTRE = (650.0, 150.0)
+# The iframe answers until the pointer comes.  One whose first script never
+# returns is not sent the pointer's moves by Chromium 156 in a browser with
+# a profile folder: the page around it answers them, and no path is cut short.
+_SPIN_PAGE = (
+    b"<html><body><script>"
+    b'addEventListener("mousemove", function () { while (true) {} });'
+    b"</script></body></html>"
+)
+# Where the iframe begins and ends from left to right, and the box of the wedging button.
+_SILENT_IFRAME_XS = (300.0, 700.0)
+_WEDGING_BUTTON = (900.0, 400.0, 1100.0, 500.0)
 
 # Each bounded read gives up after 10 s (``_PAGE_READ_TIMEOUT_MS``); the
 # join deadline leaves generous slack for browser start-up on slow CI.
 _JOIN_TIMEOUT_S = 120
 
-# ``/held`` reports that its request arrived and is answered once let go:
-# a call the late-watchdog test keeps in flight.
-_HELD_ARRIVED = threading.Event()
-_HELD_GO = threading.Event()
-
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 — http.server API
         if self.path.startswith("/held"):
-            _HELD_ARRIVED.set()
-            _HELD_GO.wait(60)
+            server = self.server
+            assert isinstance(server, _Server)
+            server.held_arrived.set()
+            server.held_go.wait(60)
         if self.path.startswith("/stuck"):
             body, ctype = _STUCK_PAGE, "text/html"
         elif self.path.startswith("/busy"):
@@ -173,43 +183,101 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def _serve() -> tuple[http.server.ThreadingHTTPServer, str]:
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+class _Server(http.server.ThreadingHTTPServer):
+    """The pages' server of one test, with a ``/held`` gate of its own.
+
+    ``/held`` reports that its request arrived (``held_arrived``) and is
+    answered once let go (``held_go``): a call a test keeps in flight.
+    ``held_cancelled`` tells the helper thread that waits on the gate
+    that its test is over: woken, it does nothing more.  The events are
+    the server's, so a request or a helper left over from one test
+    never reaches the gate of the next.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _Handler)
+        self.base = f"http://127.0.0.1:{self.server_address[1]}"
+        self.held_arrived = threading.Event()
+        self.held_go = threading.Event()
+        self.held_cancelled = threading.Event()
+
+
+def _serve() -> tuple[_Server, str]:
+    srv = _Server()
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+    return srv, srv.base
+
+
+class _Helper(threading.Thread):
+    """A daemon thread of a test, which keeps what its target raised for :meth:`ended`."""
+
+    def __init__(self, target: Callable[..., object], *args: object) -> None:
+        super().__init__(target=target, args=args, name=target.__name__, daemon=True)
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            super().run()
+        except BaseException as exc:  # noqa: BLE001 — raised again where the thread is joined
+            self.error = exc
+
+    def ended(self, seconds: float = 30.0) -> None:
+        """Join a started thread for *seconds*: fail if it still runs, raise what it raised."""
+        if self.ident is None:
+            return
+        self.join(seconds)
+        assert not self.is_alive(), f"{self.name} is still running after {seconds:.0f}s"
+        if self.error is not None:
+            raise self.error
+
+
+def _process_listing(timeout: float) -> list[str]:
+    """Return every process's command line; a listing that fails, is empty or times out raises."""
+    if sys.platform == "win32":
+        listing = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "$ErrorActionPreference = 'Stop';"
+            " Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }",
+        ]
+    else:
+        listing = ["ps", "-axww", "-o", "command="]
+    output = subprocess.run(listing, capture_output=True, timeout=timeout, check=True).stdout
+    lines = output.decode(errors="replace").splitlines()
+    assert lines, "the process listing is empty: not even this process is in it"
+    return lines
 
 
 def _lingering_browser_processes(profile: Path, seconds: float = 30.0) -> list[str]:
     """Return the command lines that still name *profile* after *seconds* of waiting.
 
     Every process of a Chromium (browser, renderers, crash handlers)
-    carries its user data directory on its command line.
+    carries its user data directory on its command line.  A listing that
+    failed is no proof that nothing is left: it raises, and so does the
+    first one when it takes longer than *seconds*.  A later listing gets
+    only what is left of *seconds*; when that cuts it short, or nothing
+    is left for it, the answer is the one of the listing before it,
+    never an empty one (the wait goes on only while something is left).
     """
-    if sys.platform == "win32":
-        listing = [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }",
-        ]
-    else:
-        listing = ["ps", "-axww", "-o", "command="]
     deadline = time.monotonic() + seconds
-    while True:
-        output = subprocess.run(listing, capture_output=True, timeout=120).stdout
-        lines = output.decode(errors="replace").splitlines()
-        left = [line for line in lines if str(profile) in line]
-        if not left or time.monotonic() >= deadline:
-            return left
-        time.sleep(0.5)
+    left = [line for line in _process_listing(seconds) if str(profile) in line]
+    while left:
+        time.sleep(min(0.5, max(deadline - time.monotonic(), 0.0)))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            left = [line for line in _process_listing(remaining) if str(profile) in line]
+        except subprocess.TimeoutExpired:
+            break
+    return left
 
 
-def _drive(
-    tool: WebUseTool,
-    base: str,
-    out: dict[str, object],
-    calls: Callable[[WebUseTool, str, dict[str, object]], None] | None = None,
-) -> None:
+_Calls = Callable[[WebUseTool, str, dict[str, object]], None]
+
+
+def _drive(tool: WebUseTool, base: str, out: dict[str, object], calls: _Calls) -> None:
     """Run the tool calls and close the tool on one thread.
 
     Playwright's sync API is bound to the thread that started it, so the
@@ -217,9 +285,58 @@ def _drive(
     back to a cross-thread close when this worker never finishes.
     """
     try:
-        (calls or _drive_calls)(tool, base, out)
+        calls(tool, base, out)
     finally:
         tool.close()
+
+
+def _driven(
+    tool: WebUseTool, calls: _Calls, timeout: float = _JOIN_TIMEOUT_S
+) -> tuple[str, dict[str, object]]:
+    """Run *calls* and the tool's close on a worker thread; return the pages' address and results.
+
+    The worker is over when this returns, and the results are read only
+    then: what the calls or the close raised is raised here, so calls
+    that all came back are no success before the close did as well.  A
+    worker still running after *timeout* seconds is wedged in a tool
+    call.  It is stopped (the daemon's Stop, which ends the calls that
+    are left) and Chromium is reaped from here (the tool kills the
+    recorded browser PID directly, which fails the call that waits for
+    it); the worker has a minute to end, and the test fails either way.
+
+    The pages' server is given up last: once the worker is over, or
+    once it has outlived its Stop, the close of its browser and that
+    minute.  That is decided first and fails the test naming the
+    worker, whose browser is gone by then, so no page asks the server
+    any more.
+    """
+    srv, base = _serve()
+    out: dict[str, object] = {}
+    worker = _Helper(_drive, tool, base, out, calls)
+    try:
+        worker.start()
+        worker.join(timeout)
+        hung = worker.is_alive()
+        if hung:
+            assert worker.ident is not None
+            inject_async_exception(worker.ident, ToolCallInterrupted)
+            try:
+                tool.close()
+            finally:
+                worker.join(60)
+    finally:
+        over = not worker.is_alive()
+        srv.shutdown()
+        srv.server_close()
+    if not over:
+        pytest.fail(
+            f"the {worker.name} worker outlived its Stop, the close of its browser and a 60 s"
+            f" join.  The calls got as far as: {sorted(out)}"
+        )
+    if hung:
+        pytest.fail(f"a tool call hung; the calls got as far as: {sorted(out)}")
+    worker.ended()
+    return base, out
 
 
 def _drive_calls(tool: WebUseTool, base: str, out: dict[str, object]) -> None:
@@ -255,60 +372,46 @@ def _drive_calls(tool: WebUseTool, base: str, out: dict[str, object]) -> None:
     out["click"] = tool.click(1)
     out["press"] = tool.press_key("End")
     out["scroll"] = tool.scroll("down", 1)
-    out["done"] = True
 
 
 def test_tools_return_errors_instead_of_hanging_on_stuck_page(tmp_path):
-    srv, base = _serve()
     tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
-    out: dict[str, object] = {}
-    worker = threading.Thread(target=_drive, args=(tool, base, out), daemon=True)
-    worker.start()
-    worker.join(_JOIN_TIMEOUT_S)
-    try:
-        assert out.get("done") is True, f"tool call hung; progress so far: {sorted(out)}"
+    base, out = _driven(tool, _drive_calls)
 
-        # Sanity: a responsive page is read through the same bounded path.
-        assert str(out["ok_tree"]).startswith("Page: fine page\n")
-        assert '[1] link "go"' in str(out["ok_tree"])
-        assert str(out["ok_text"]).startswith("Page: fine page\n")
-        assert "hello" in str(out["ok_text"])
-        assert str(out["busy_tree"]).startswith("Page: busy page\n")
-        assert '[1] link "back"' in str(out["busy_tree"])
-        assert f"[0] svg title - {base}/svg (active)" in str(out["svg_tabs"])
-        assert str(out["wedged_click"]).startswith("Error clicking element 1: ")
-        assert "Timeout" in str(out["wedged_click"])
+    # Sanity: a responsive page is read through the same bounded path.
+    assert str(out["ok_tree"]).startswith("Page: fine page\n")
+    assert '[1] link "go"' in str(out["ok_tree"])
+    assert str(out["ok_text"]).startswith("Page: fine page\n")
+    assert "hello" in str(out["ok_text"])
+    assert str(out["busy_tree"]).startswith("Page: busy page\n")
+    assert '[1] link "back"' in str(out["busy_tree"])
+    assert f"[0] svg title - {base}/svg (active)" in str(out["svg_tabs"])
+    assert str(out["wedged_click"]).startswith("Error clicking element 1: ")
+    assert "Timeout" in str(out["wedged_click"])
 
-        # The stuck page: navigation reports an error (its read timed out)
-        # and get_page_content returns an error string instead of hanging.
-        assert str(out["stuck_nav"]).startswith("Error navigating to ")
-        assert "Timeout" in str(out["stuck_nav"])
-        assert str(out["stuck_text"]).startswith("Error getting page content: ")
-        assert "Timeout" in str(out["stuck_text"])
-        assert float(out["stuck_nav_s"]) < 60  # type: ignore[arg-type]
-        assert float(out["stuck_text_s"]) < 60  # type: ignore[arg-type]
+    # The stuck page: navigation reports an error (its read timed out)
+    # and get_page_content returns an error string instead of hanging.
+    assert str(out["stuck_nav"]).startswith("Error navigating to ")
+    assert "Timeout" in str(out["stuck_nav"])
+    assert str(out["stuck_text"]).startswith("Error getting page content: ")
+    assert "Timeout" in str(out["stuck_text"])
+    assert float(out["stuck_nav_s"]) < 60  # type: ignore[arg-type]
+    assert float(out["stuck_text_s"]) < 60  # type: ignore[arg-type]
 
-        # Listing tabs still works while the active tab is unresponsive.
-        tabs = str(out["tabs"])
-        assert tabs.startswith("Open tabs (")
-        assert "(unresponsive)" in tabs
-        assert f"{base}/stuck (active)" in tabs
+    # Listing tabs still works while the active tab is unresponsive.
+    tabs = str(out["tabs"])
+    assert tabs.startswith("Open tabs (")
+    assert "(unresponsive)" in tabs
+    assert f"{base}/stuck (active)" in tabs
 
-        # Interaction tools fail fast with the liveness probe's timeout; an
-        # id of a tree read before the reads that failed, at once.
-        assert str(out["click"]).startswith("Error clicking element 1: ")
-        assert "get_page_content()" in str(out["click"])
-        assert str(out["press"]).startswith("Error pressing key 'End': ")
-        assert "Timeout" in str(out["press"])
-        assert str(out["scroll"]).startswith("Error scrolling down: ")
-        assert "Timeout" in str(out["scroll"])
-    finally:
-        if worker.is_alive():
-            # The worker is wedged inside Playwright: reap Chromium from
-            # here (the tool kills the recorded browser PID directly).
-            tool.close()
-        srv.shutdown()
-        srv.server_close()
+    # Interaction tools fail fast with the liveness probe's timeout; an
+    # id of a tree read before the reads that failed, at once.
+    assert str(out["click"]).startswith("Error clicking element 1: ")
+    assert "get_page_content()" in str(out["click"])
+    assert str(out["press"]).startswith("Error pressing key 'End': ")
+    assert "Timeout" in str(out["press"])
+    assert str(out["scroll"]).startswith("Error scrolling down: ")
+    assert "Timeout" in str(out["scroll"])
 
 
 def _drive_hostile_title(tool: WebUseTool, base: str, out: dict[str, object]) -> None:
@@ -327,38 +430,23 @@ def _drive_hostile_title(tool: WebUseTool, base: str, out: dict[str, object]) ->
     # which the next call relaunches a fresh browser.
     out["closed"] = tool.close_browser()
     out["recovered"] = tool.go_to_url(f"{base}/ok")
-    out["done"] = True
 
 
 def test_hostile_title_getter_times_out_instead_of_hanging(tmp_path):
-    srv, base = _serve()
     tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
-    out: dict[str, object] = {}
-    worker = threading.Thread(
-        target=_drive, args=(tool, base, out), kwargs={"calls": _drive_hostile_title},
-        daemon=True,
-    )
-    worker.start()
-    worker.join(_JOIN_TIMEOUT_S)
-    try:
-        assert out.get("done") is True, f"tool call hung; progress so far: {sorted(out)}"
-        assert str(out["ok_tree"]).startswith("Page: fine page\n")
-        assert str(out["hostile_nav"]).startswith("Error navigating to ")
-        assert "Timeout" in str(out["hostile_nav"])
-        assert str(out["hostile_text"]).startswith("Error getting page content: ")
-        assert "Timeout" in str(out["hostile_text"])
-        assert float(out["hostile_nav_s"]) < 60  # type: ignore[arg-type]
-        assert float(out["hostile_text_s"]) < 60  # type: ignore[arg-type]
-        tabs = str(out["hostile_tabs"])
-        assert tabs.startswith("Open tabs (")
-        assert f"(unresponsive) - {base}/hostile-title (active)" in tabs
-        assert str(out["closed"]).startswith("Browser closed")
-        assert str(out["recovered"]).startswith("Page: fine page\n")
-    finally:
-        if worker.is_alive():
-            tool.close()
-        srv.shutdown()
-        srv.server_close()
+    base, out = _driven(tool, _drive_hostile_title)
+    assert str(out["ok_tree"]).startswith("Page: fine page\n")
+    assert str(out["hostile_nav"]).startswith("Error navigating to ")
+    assert "Timeout" in str(out["hostile_nav"])
+    assert str(out["hostile_text"]).startswith("Error getting page content: ")
+    assert "Timeout" in str(out["hostile_text"])
+    assert float(out["hostile_nav_s"]) < 60  # type: ignore[arg-type]
+    assert float(out["hostile_text_s"]) < 60  # type: ignore[arg-type]
+    tabs = str(out["hostile_tabs"])
+    assert tabs.startswith("Open tabs (")
+    assert f"(unresponsive) - {base}/hostile-title (active)" in tabs
+    assert str(out["closed"]).startswith("Browser closed")
+    assert str(out["recovered"]).startswith("Page: fine page\n")
 
 
 def _drive_input_wedge(tool: WebUseTool, base: str, out: dict[str, object]) -> None:
@@ -381,56 +469,47 @@ def _drive_input_wedge(tool: WebUseTool, base: str, out: dict[str, object]) -> N
     out["scroll"] = tool.scroll("down", 1)
     out["scroll_s"] = time.monotonic() - t0
     out["recovered"] = tool.go_to_url(f"{base}/ok")
-    out["done"] = True
 
 
 def test_input_wedging_handlers_are_unblocked_by_watchdog(tmp_path):
-    srv, base = _serve()
     tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
     # A tool that has not launched a browser has no recorded PID: the
     # guard arms the driver-kill fallback, cancelled on exit like any other.
     tool._input_hang_watchdog(lambda: None)
-    out: dict[str, object] = {}
-    worker = threading.Thread(
-        target=_drive, args=(tool, base, out), kwargs={"calls": _drive_input_wedge},
-        daemon=True,
-    )
-    worker.start()
-    worker.join(_JOIN_TIMEOUT_S + 60)
-    try:
-        assert out.get("done") is True, f"tool call hung; progress so far: {sorted(out)}"
-        assert str(out["key_tree"]).startswith("Page: keywedge\n")
-        assert str(out["press"]).startswith("Error pressing key 'End': ")
-        assert float(out["press_s"]) < 60  # type: ignore[arg-type]
-        assert str(out["input_tree"]).startswith("Page: inputwedge\n")
-        assert '[1] textbox "box"' in str(out["input_tree"])
-        assert str(out["type"]).startswith("Error typing into element 1: ")
-        assert float(out["type_s"]) < 60  # type: ignore[arg-type]
-        assert str(out["wheel_tree"]).startswith("Page: wheelwedge\n")
-        assert str(out["scroll"]).startswith("Error scrolling down: ")
-        assert float(out["scroll_s"]) < 60  # type: ignore[arg-type]
-        assert str(out["recovered"]).startswith("Page: fine page\n")
-    finally:
-        if worker.is_alive():
-            tool.close()
-        srv.shutdown()
-        srv.server_close()
+    _base, out = _driven(tool, _drive_input_wedge, _JOIN_TIMEOUT_S + 60)
+    assert str(out["key_tree"]).startswith("Page: keywedge\n")
+    assert str(out["press"]).startswith("Error pressing key 'End': ")
+    assert float(out["press_s"]) < 60  # type: ignore[arg-type]
+    assert str(out["input_tree"]).startswith("Page: inputwedge\n")
+    assert '[1] textbox "box"' in str(out["input_tree"])
+    assert str(out["type"]).startswith("Error typing into element 1: ")
+    assert float(out["type_s"]) < 60  # type: ignore[arg-type]
+    assert str(out["wheel_tree"]).startswith("Page: wheelwedge\n")
+    assert str(out["scroll"]).startswith("Error scrolling down: ")
+    assert float(out["scroll_s"]) < 60  # type: ignore[arg-type]
+    assert str(out["recovered"]).startswith("Page: fine page\n")
 
 
-def _drive_jump_wedge(tool: WebUseTool, base: str, out: dict[str, object]) -> None:
-    """Click a button that wedges the page, along a path over an iframe that does not answer."""
+def _drive_jump_wedge(
+    moves: list[dict[str, Any]], tool: WebUseTool, base: str, out: dict[str, object]
+) -> None:
+    """Click a button that wedges the page, from one across an iframe that does not answer.
+
+    *moves* gets an empty entry between the moves of the hover and those of the click.
+    """
     out["tree"] = tool.go_to_url(f"{base}/jumpwedge")
     browser = tool._browser_pid
     assert browser is not None
+    out["hover"] = tool.click(1, "hover")
+    moves.append({})
     t0 = time.monotonic()
-    out["click"] = tool.click(1)
+    out["click"] = tool.click(2)
     out["click_s"] = time.monotonic() - t0
     out["browser_gone"] = _wait_pid_exit(browser, 10.0)
     out["recovered"] = tool.go_to_url(f"{base}/ok")
-    out["done"] = True
 
 
-def test_a_jump_onto_a_wedging_handler_is_unblocked_by_watchdog(tmp_path, monkeypatch):
+def test_a_jump_onto_a_wedging_handler_is_unblocked_by_watchdog(tmp_path):
     """The pointer's jump past an iframe that does not answer is raw input like any other.
 
     A path over such an iframe ends there and the pointer goes straight
@@ -440,28 +519,31 @@ def test_a_jump_onto_a_wedging_handler_is_unblocked_by_watchdog(tmp_path, monkey
     held the pointer, its watchdog went with it, and the page stayed
     wedged in a browser nothing relaunched.  The watchdog must end the
     call, as it does for a path that meets the handler on its way.
+
+    The path is the tool's own: the pointer is put on the button on the
+    left with a hover, and every way from there to the button on the
+    right crosses the iframe.  The moves the tool makes are recorded as
+    they start (a hook on the real ``_pointer_step``).
     """
-    monkeypatch.setattr(web_stealth, "mouse_path", lambda start, end: [_SILENT_IFRAME_CENTRE, end])
-    srv, base = _serve()
+    moves: list[dict[str, Any]] = []
     tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
-    out: dict[str, object] = {}
-    worker = threading.Thread(
-        target=_drive, args=(tool, base, out), kwargs={"calls": _drive_jump_wedge}, daemon=True
-    )
-    worker.start()
-    worker.join(_JOIN_TIMEOUT_S + 60)
-    try:
-        assert out.get("done") is True, f"tool call hung; progress so far: {sorted(out)}"
-        assert '[1] button "Press"' in str(out["tree"])
-        assert str(out["click"]).startswith("Error clicking element 1: ")
-        assert float(out["click_s"]) < 60  # type: ignore[arg-type]
-        assert out["browser_gone"] is True, "the watchdog left the wedged page's browser running"
-        assert str(out["recovered"]).startswith("Page: fine page\n")
-    finally:
-        if worker.is_alive():
-            tool.close()
-        srv.shutdown()
-        srv.server_close()
+    with Pause(WebUseTool._pointer_step.__code__, functools.partial(logged, moves)):
+        calls = functools.partial(_drive_jump_wedge, moves)
+        _base, out = _driven(tool, calls, _JOIN_TIMEOUT_S + 60)
+    assert '[1] button "Start"' in str(out["tree"])
+    assert '[2] button "Press"' in str(out["tree"])
+    assert not str(out["hover"]).startswith("Error"), out["hover"]
+    assert str(out["click"]).startswith("Error clicking element 2: ")
+    assert float(out["click_s"]) < 60  # type: ignore[arg-type]
+    # The click's moves: its path up to the first one over the iframe, then the jump.
+    *path, held, jump = moves[moves.index({}) + 1 :]
+    first, last = _SILENT_IFRAME_XS
+    assert all(move["steps"] == 2 and move["x"] < first for move in path), path
+    assert held["steps"] == 2 and first <= held["x"] <= last, held
+    left, top, right, bottom = _WEDGING_BUTTON
+    assert jump["steps"] == 1 and left <= jump["x"] <= right and top <= jump["y"] <= bottom, jump
+    assert out["browser_gone"] is True, "the watchdog left the wedged page's browser running"
+    assert str(out["recovered"]).startswith("Page: fine page\n")
 
 
 def _drive_input_wedge_without_pid(tool: WebUseTool, base: str, out: dict[str, object]) -> None:
@@ -480,31 +562,16 @@ def _drive_input_wedge_without_pid(tool: WebUseTool, base: str, out: dict[str, o
     out["press"] = tool.press_key("End")
     out["press_s"] = time.monotonic() - t0
     out["recovered"] = tool.go_to_url(f"{base}/ok")
-    out["done"] = True
 
 
 def test_input_watchdog_without_a_browser_pid_kills_the_driver(tmp_path):
-    srv, base = _serve()
     tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
-    out: dict[str, object] = {}
-    worker = threading.Thread(
-        target=_drive, args=(tool, base, out), kwargs={"calls": _drive_input_wedge_without_pid},
-        daemon=True,
-    )
-    worker.start()
-    worker.join(_JOIN_TIMEOUT_S)
-    try:
-        assert out.get("done") is True, f"tool call hung; progress so far: {sorted(out)}"
-        assert str(out["key_tree"]).startswith("Page: keywedge\n")
-        assert out["pid"] is None
-        assert str(out["press"]).startswith("Error pressing key 'End': ")
-        assert float(out["press_s"]) < 60  # type: ignore[arg-type]
-        assert str(out["recovered"]).startswith("Page: fine page\n")
-    finally:
-        if worker.is_alive():
-            tool.close()
-        srv.shutdown()
-        srv.server_close()
+    _base, out = _driven(tool, _drive_input_wedge_without_pid)
+    assert str(out["key_tree"]).startswith("Page: keywedge\n")
+    assert out["pid"] is None
+    assert str(out["press"]).startswith("Error pressing key 'End': ")
+    assert float(out["press_s"]) < 60  # type: ignore[arg-type]
+    assert str(out["recovered"]).startswith("Page: fine page\n")
     # The wedged renderer must go with its browser: on Windows it outlived
     # the killed driver and kept a core busy.
     assert _lingering_browser_processes(tmp_path / "prof") == []
@@ -513,6 +580,83 @@ def test_input_watchdog_without_a_browser_pid_kills_the_driver(tmp_path):
 def _driver_pid(tool: WebUseTool) -> int:
     """The pid of the Node driver behind *tool*'s Playwright."""
     return int(tool._playwright._impl_obj._connection._transport._proc.pid)
+
+
+class _Freeze:
+    """Stop one driver (``SIGSTOP``) and resume it for sure, signalling that process alone.
+
+    :meth:`stop` pins the driver as it stops it: a pidfd, where the
+    kernel has them, names that process for both signals, whoever holds
+    its number later (the tool kills and reaps a driver that does not
+    answer); elsewhere a signal goes to the pid only while it is this
+    process's unreaped child.  The rescue is armed by the stop itself:
+    a timer that resumes the driver *resume_after* seconds into the
+    freeze, for a call that would wait for good.  :meth:`resume`
+    resumes a driver that is stopped, once, on whichever thread asks
+    first; :meth:`end` also ends the rescue, which is joined before the
+    pin is given up.
+    """
+
+    def __init__(self, resume_after: float = 100.0) -> None:
+        self.pid: int | None = None  # the driver, once it was stopped
+        self._pidfd: int | None = None
+        self._asked = False  # a second stop would find the rescue spent
+        self._stopped = False
+        self._lock = threading.Lock()
+        self._rescue = threading.Timer(resume_after, self.resume)
+        self._rescue.daemon = True
+
+    def stop(self, pid: int) -> None:
+        """Stop *pid*, a running child of this process, and arm the rescue.
+
+        A stop that fails (the child was reaped, the rescue cannot start)
+        raises with the freeze ended as by :meth:`end`: the driver running,
+        no rescue, no pin, and ``pid`` set only if the driver was stopped.
+        """
+        with self._lock:
+            assert not self._asked, "a freeze stops one driver, once"
+            self._asked = True
+        try:
+            with self._lock:
+                with contextlib.suppress(AttributeError, OSError):  # no pidfds here
+                    self._pidfd = os.pidfd_open(pid)
+                assert self._signal(pid, signal.SIGSTOP), f"driver {pid} was reaped: none to stop"
+                self.pid = pid
+                self._stopped = True
+            self._rescue.start()
+        except BaseException:
+            self.end()
+            raise
+
+    def resume(self) -> None:
+        """Resume the driver if it is stopped."""
+        with self._lock:
+            if self._stopped:
+                self._stopped = False
+                assert self.pid is not None
+                self._signal(self.pid, signal.SIGCONT)
+
+    def end(self) -> None:
+        """Resume the driver, end the rescue and give up the pin."""
+        self._rescue.cancel()
+        self.resume()
+        if self._rescue.ident is not None:
+            self._rescue.join(30)
+            assert not self._rescue.is_alive(), "the rescue of a frozen driver is still running"
+        with self._lock:
+            if self._pidfd is not None:
+                os.close(self._pidfd)
+                self._pidfd = None
+
+    def _signal(self, pid: int, sig: int) -> bool:
+        """Send *sig* to the driver *pid*; False once it was reaped (nothing is signalled)."""
+        if self._pidfd is None:
+            return signal_unreaped_child(pid, sig)
+        try:
+            signal.pidfd_send_signal(self._pidfd, sig)
+        except ProcessLookupError:  # killed and reaped meanwhile
+            return False
+        return True
 
 
 class _FrozenDriver:
@@ -526,12 +670,16 @@ class _FrozenDriver:
     lands as that coroutine starts (a :class:`Pause` hook acting at its
     entry, once: the hook is told of its resumptions too), so the read
     it belongs to is the one that must time out, after the reads before
-    it answered; without *at* the driver is frozen before the block.  A
-    safety timer resumes the driver *resume_after* seconds into the
-    freeze for an unbounded call.  The tool kills a driver that does not even
-    acknowledge the cancel, so the resume on exit tolerates a pid that
-    is gone.  *also* are further :class:`Pause` hooks, installed with
-    the one of *at* (the helper holds a single monitoring tool id).
+    it answered; without *at* the driver is frozen before the block.
+    ``freeze`` is the :class:`_Freeze` of that driver, whose rescue
+    resumes it *resume_after* seconds into the freeze for an unbounded
+    call.  With *until_its_deadline* the driver answers again as soon as
+    the deadline of the frozen call has cancelled it: asyncio's own
+    ``Timeout._on_timeout`` of the task that runs *at* is watched, and
+    the resume is the loop's next callback after the cancel it makes
+    (``deadline_reached`` says that it came to that).  *also* are
+    further :class:`Pause` hooks, installed with the one of *at* (the
+    helper holds a single monitoring tool id).
     """
 
     def __init__(
@@ -540,42 +688,45 @@ class _FrozenDriver:
         at: Any = None,
         resume_after: float = 100.0,
         also: tuple[Pause, ...] = (),
+        until_its_deadline: bool = False,
     ) -> None:
         self._pid = _driver_pid(tool)
-        self._frozen = False
-        self._pause = (
-            None if at is None else Pauses(Pause(at.__code__, self._freeze_at_entry), *also)
-        )
-        self._resume = threading.Timer(resume_after, self._resume_driver)
-        self._resume.daemon = True
-
-    def _freeze(self) -> None:
-        os.kill(self._pid, signal.SIGSTOP)
-        self._resume.start()
+        self.freeze = _Freeze(resume_after)
+        self.deadline_reached = False
+        self._task: asyncio.Task[Any] | None = None  # the one that runs *at*
+        self._pause = None
+        if at is not None:
+            pauses = [Pause(at.__code__, self._freeze_at_entry), *also]
+            if until_its_deadline:
+                on_timeout = vars(timeouts.Timeout)["_on_timeout"].__code__
+                pauses.append(Pause(on_timeout, self._resume_at_its_deadline))
+            self._pause = Pauses(*pauses)
 
     def _freeze_at_entry(self, entry: dict[str, Any]) -> bool:
-        if not self._frozen:
-            self._frozen = True
-            self._freeze()
+        if self.freeze.pid is None:
+            self._task = asyncio.current_task()
+            self.freeze.stop(self._pid)
         return False
 
-    def _resume_driver(self) -> None:
-        try:
-            os.kill(self._pid, signal.SIGCONT)
-        except OSError:
-            pass
+    def _resume_at_its_deadline(self, entry: dict[str, Any]) -> bool:
+        task = entry["self"]._task
+        if task is self._task and task is not None and not self.deadline_reached:
+            self.deadline_reached = True
+            task.get_loop().call_soon(self.freeze.resume)
+        return False
 
     def __enter__(self) -> None:
         if self._pause is None:
-            self._freeze()
+            self.freeze.stop(self._pid)
         else:
             self._pause.__enter__()
 
     def __exit__(self, *exc: object) -> None:
-        if self._pause is not None:
-            self._pause.__exit__(*exc)
-        self._resume.cancel()
-        self._resume_driver()
+        try:
+            if self._pause is not None:
+                self._pause.__exit__(*exc)
+        finally:
+            self.freeze.end()
 
 
 def _bounded_error(call: Callable[[], str], prefix: str, timeout_ms: int, limit: float) -> str:
@@ -675,9 +826,11 @@ def test_a_failed_read_of_the_tree_leaves_no_ids(tmp_path):
         _add_button(tool, "other")
         driver = _driver_pid(tool)
         snapshot = type(tool._page.locator("body")._impl_obj).aria_snapshot
-        # Stalled for 6.5 s: past the snapshot's deadline (5 s), short of the kill (8 s).
-        with _FrozenDriver(tool, at=snapshot, resume_after=6.5):
+        # Stalled until the snapshot's deadline (5 s) has cancelled it: back before the kill (8 s).
+        frozen = _FrozenDriver(tool, at=snapshot, until_its_deadline=True)
+        with frozen:
             _bounded_error(tool.get_page_content, "Error getting page content: ", 2000, 30)
+        assert frozen.deadline_reached, "the read ended before its deadline cancelled it"
         _refused_untouched(tool)
         assert _driver_pid(tool) == driver, "the driver was killed: nothing was tested"
     finally:
@@ -754,18 +907,11 @@ def test_input_and_navigation_end_when_the_driver_stalls(tmp_path, stalled):
         srv.server_close()
 
 
-def _freeze_first_driver(frozen: list[int], entry: dict[str, Any]) -> bool:
+def _freeze_first_driver(freeze: _Freeze, entry: dict[str, Any]) -> bool:
     """A :class:`Pause` hook on the transport's read loop: SIGSTOP the first driver started."""
-    if not frozen:
-        frozen.append(entry["self"]._proc.pid)
-        os.kill(frozen[0], signal.SIGSTOP)
+    if freeze.pid is None:
+        freeze.stop(entry["self"]._proc.pid)
     return False
-
-
-def _resume(pids: list[int]) -> None:
-    for pid in pids:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGCONT)
 
 
 @posix_only("the driver is frozen with SIGSTOP")
@@ -779,36 +925,31 @@ def test_a_driver_that_stalls_while_starting_fails_the_start(tmp_path):
     srv, base = _serve()
     tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
     transport = importlib.import_module(f"{web_stealth.playwright_package()}._impl._transport")
-    frozen: list[int] = []
-    freeze = functools.partial(_freeze_first_driver, frozen)
-    resume = threading.Timer(60.0, _resume, args=(frozen,))
-    resume.daemon = True
+    freeze = _Freeze(resume_after=60.0)  # armed as the driver is stopped
     try:
-        resume.start()
         t0 = time.monotonic()
-        with Pause(transport.PipeTransport.run.__code__, freeze):
+        hook = functools.partial(_freeze_first_driver, freeze)
+        with Pause(transport.PipeTransport.run.__code__, hook):
             result = tool.go_to_url(f"{base}/ok")
         secs = time.monotonic() - t0
-        assert frozen and secs < 50, f"{secs:.0f}s: {result[:200]!r}"
+        assert freeze.pid is not None and secs < 50, f"{secs:.0f}s: {result[:200]!r}"
         assert result.startswith("Error navigating to "), result[:200]
         assert tool.go_to_url(f"{base}/ok").startswith("Page: fine page\n")
     finally:
-        resume.cancel()
-        _resume(frozen)
+        freeze.end()
         tool.close()
         srv.shutdown()
         srv.server_close()
 
 
-def _freeze_driver_as_it_is_spawned(frozen: list[int], hold: float, entry: dict[str, Any]) -> bool:
+def _freeze_driver_as_it_is_spawned(freeze: _Freeze, hold: float, entry: dict[str, Any]) -> bool:
     """A :class:`Pause` hook on asyncio's process object, made as a spawn returns.
 
     SIGSTOP the first driver spawned, and keep it from the start that
     spawned it for *hold* seconds more.
     """
-    if not frozen:
-        frozen.append(entry["transport"].get_pid())
-        os.kill(frozen[0], signal.SIGSTOP)
+    if freeze.pid is None:
+        freeze.stop(entry["transport"].get_pid())
         time.sleep(hold)
     return False
 
@@ -824,22 +965,18 @@ def test_a_driver_kept_after_the_starts_deadline_is_killed_all_the_same(tmp_path
     monkeypatch.setattr(web_use_tool, "_DRIVER_START_SECS", 2.0)
     srv, base = _serve()
     tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
-    frozen: list[int] = []
-    freeze = functools.partial(_freeze_driver_as_it_is_spawned, frozen, 3.0)
-    resume = threading.Timer(20.0, _resume, args=(frozen,))
-    resume.daemon = True
+    freeze = _Freeze(resume_after=20.0)  # armed as the driver is stopped
     try:
-        resume.start()
         t0 = time.monotonic()
-        with Pause(asyncio.subprocess.Process.__init__.__code__, freeze):
+        hook = functools.partial(_freeze_driver_as_it_is_spawned, freeze, 3.0)
+        with Pause(asyncio.subprocess.Process.__init__.__code__, hook):
             result = tool.go_to_url(f"{base}/ok")
         secs = time.monotonic() - t0
-        assert frozen and secs < 12, f"{secs:.0f}s: {result[:200]!r}"
+        assert freeze.pid is not None and secs < 12, f"{secs:.0f}s: {result[:200]!r}"
         assert result.startswith("Error navigating to "), result[:200]
         assert tool.go_to_url(f"{base}/ok").startswith("Page: fine page\n")
     finally:
-        resume.cancel()
-        _resume(frozen)
+        freeze.end()
         tool.close()
         srv.shutdown()
         srv.server_close()
@@ -875,20 +1012,108 @@ def test_stop_while_the_driver_starts_ends_that_driver(tmp_path):
             signal_unreaped_child(pid, signal.SIGKILL)
 
 
-def _resume_then_let_go(late: Pause, driver: int, wait_until_over: Callable[[], Any]) -> None:
-    """Resume *driver* once its watchdog is held at *late*; let the watchdog go under ``/held``.
+def _resume_then_let_go(
+    srv: _Server, late: Pause, freeze: _Freeze, wait_until_over: Callable[[], object]
+) -> None:
+    """Resume the driver once its watchdog is held at *late*; let the watchdog go under ``/held``.
 
     The other thread of the late-watchdog test: the call the watchdog
     guards ends once the driver answers again, and the watchdog is let
     go only when the next call's request has reached the server, which
-    answers once the watchdog is over (*wait_until_over*).
+    answers once the watchdog is over (*wait_until_over*, which raises
+    when it is not).  A wait that runs out raises too; one that the end
+    of the test woke (``held_cancelled``) is the last thing done.
     """
-    if late.paused.wait(60):
-        os.kill(driver, signal.SIGCONT)
-        if _HELD_ARRIVED.wait(60):
-            late.release()
-            wait_until_over()
-    _HELD_GO.set()
+    try:
+        assert late.paused.wait(60), "the watchdog did not fire"
+        if not srv.held_cancelled.is_set():
+            freeze.resume()
+            assert srv.held_arrived.wait(60), "the next call's request did not arrive"
+            if not srv.held_cancelled.is_set():
+                late.release()
+                wait_until_over()
+    finally:
+        srv.held_go.set()
+
+
+def _its_watchdog_fires(
+    operation: str, fired: list[threading.Thread], entry: dict[str, Any]
+) -> bool:
+    """A :class:`Pause` matching: the watchdog of *operation*, whose thread is noted in *fired*."""
+    if entry["operation"] != operation:
+        return False
+    fired.append(threading.current_thread())
+    return True
+
+
+class _ThreadErrors:
+    """What ended each thread whose ``run`` raised, from now until :meth:`remove`.
+
+    ``threading.excepthook`` is the interpreter's own report of such a
+    thread, made on that thread before it is over: the hook found here
+    is still called, and :meth:`remove` puts it back.
+    """
+
+    def __init__(self) -> None:
+        self.raised: dict[threading.Thread, BaseException] = {}
+        self._outer = threading.excepthook
+        threading.excepthook = self._note
+
+    def _note(self, args: threading.ExceptHookArgs) -> None:
+        if args.thread is not None and args.exc_value is not None:
+            self.raised[args.thread] = args.exc_value
+        self._outer(args)
+
+    def remove(self) -> None:
+        """Put back the hook that was there."""
+        threading.excepthook = self._outer
+
+
+@pytest.fixture
+def thread_errors(request: pytest.FixtureRequest) -> _ThreadErrors:
+    """What ends a thread with an exception while the test runs, for :func:`_joined`."""
+    errors = _ThreadErrors()
+    request.addfinalizer(errors.remove)
+    return errors
+
+
+def _joined(fired: list[threading.Thread], errors: _ThreadErrors) -> None:
+    """Join the watchdog's thread: the one that was held must be over within 30 s.
+
+    A thread that an exception ended is no watchdog that did its work:
+    what it raised (noted in *errors*) is raised again here.
+    """
+    fired[0].join(30)
+    assert not fired[0].is_alive(), "the watchdog is still running"
+    error = errors.raised.get(fired[0])
+    if error is not None:
+        raise error
+
+
+def _end_as_the_task(over: Future[None], task: asyncio.Task[Any]) -> None:
+    """End *over* the way *task* ended: cancelled, with its error, or with nothing."""
+    error = None if task.cancelled() else task.exception()
+    if task.cancelled():
+        over.cancel()
+    elif error is not None:
+        over.set_exception(error)
+    else:
+        over.set_result(None)
+
+
+def _its_recovery_starts(
+    svc: BrowserTabService, tab: str | None, over: Future[None], entry: dict[str, Any]
+) -> bool:
+    """A :class:`Pause` matching: the recovery of *tab* by *svc*, on the daemon's loop.
+
+    *over* ends as the task that runs this recovery does, and no other.
+    """
+    if entry["self"] is not svc or entry["tab_id"] != tab:
+        return False
+    task = asyncio.current_task()
+    assert task is not None
+    task.add_done_callback(functools.partial(_end_as_the_task, over))
+    return True
 
 
 # Per kind of watchdog: where its recovery starts, and the name it logs for the call.
@@ -910,7 +1135,9 @@ _HELD_SCRIPT = (
 
 @posix_only("the driver is frozen with SIGSTOP")
 @pytest.mark.parametrize("kind", list(_WATCHDOGS))
-def test_a_watchdog_that_fired_as_its_call_ended_spares_the_next_call(tmp_path, kind):
+def test_a_watchdog_that_fired_as_its_call_ended_spares_the_next_call(
+    tmp_path, kind, thread_errors
+):
     """A watchdog whose call ended while it fired leaves the next call alone.
 
     Reviews R1 and R2: ``cancel()`` cannot stop a timer whose thread is
@@ -919,16 +1146,19 @@ def test_a_watchdog_that_fired_as_its_call_ended_spares_the_next_call(tmp_path, 
     of the call (a key press, a navigation, a close) is held where its
     recovery starts, then answers again, so the call ends.  The
     watchdog is let go while the next call waits for ``/held``, and is
-    over (its thread joined, the daemon's recovery done) before that is
-    answered: it used to kill the driver or Chromium under the next
-    call, or stop its script.
+    over (its thread joined, the task of the daemon's recovery done
+    without an error) before that is answered: it used to kill the
+    driver or Chromium under the next call, or stop its script.
     """
     srv, base = _serve()
     svc = BrowserTabService(MemoryPrinter(), tmp_path / "tab") if kind == "live" else None
     chrome = _UserChrome(tmp_path / "chrome", f"{base}/ok") if kind == "attached" else None
     tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True, live_browser=svc)
-    _HELD_ARRIVED.clear()
-    _HELD_GO.clear()
+    held, name = _WATCHDOGS[kind]
+    fired: list[threading.Thread] = []
+    over: Future[None] = Future()
+    late: Pause | None = None
+    other: _Helper | None = None
     try:
         if chrome is not None:
             assert tool.attach_to_chrome(chrome.url).startswith("Page: fine page\n")
@@ -945,52 +1175,51 @@ def test_a_watchdog_that_fired_as_its_call_ended_spares_the_next_call(tmp_path, 
             at, call = type(tool._page._impl_obj).goto, functools.partial(tool.go_to_url, base)
         elif kind == "close":
             at, call = type(tool._context._impl_obj).close, tool.close_browser
-        held, name = _WATCHDOGS[kind]
-        fired: list[threading.Thread] = []
-        recovered = threading.Event()
-
-        def its_recovery_starts(entry: dict[str, Any]) -> bool:
-            fired.append(threading.current_thread())  # the last one is the one held
-            return bool(entry.get("operation", name) == name)
-
-        def the_recovery_is_logged(entry: dict[str, Any]) -> bool:
-            recovered.set()
-            return False  # never hold the logging thread, only mark the recovery as over
-
-        def wait_until_over() -> None:
-            if kind == "live":  # its thread is the daemon's loop: the recovery's future is done
-                recovered.wait(30)
-            else:
-                fired[-1].join(30)
-
-        late = Pause(held.__code__, its_recovery_starts)
-        done = Pause(_log_future_error.__code__, the_recovery_is_logged)
-        other = threading.Thread(
-            target=_resume_then_let_go, args=(late, driver, wait_until_over), daemon=True
-        )
+        wait_until_over: Callable[[], object]
+        if svc is None:  # a timer's thread: over once it is joined
+            assert name is not None
+            late = Pause(held.__code__, functools.partial(_its_watchdog_fires, name, fired))
+            wait_until_over = functools.partial(_joined, fired, thread_errors)
+        else:  # a task of the daemon's loop: over once it is done, and its error is raised
+            starts = functools.partial(_its_recovery_starts, svc, tool._live_tab_id(), over)
+            late = Pause(held.__code__, starts)
+            wait_until_over = functools.partial(over.result, 30)
+        frozen = _FrozenDriver(tool, at=at, also=(late,))
+        other = _Helper(_resume_then_let_go, srv, late, frozen.freeze, wait_until_over)
         other.start()
-        with _FrozenDriver(tool, at=at, also=(late, done)):
+        with frozen:
             call()
             assert late.paused.is_set(), "the call ended before its watchdog fired"
             if kind == "live":
                 after = tool.evaluate_script(_HELD_SCRIPT)
             else:
                 after = tool.go_to_url(f"{base}/held")
-            other.join(30)
+            other.ended()
         assert after.startswith("200" if kind == "live" else "Page: fine page\n"), after
-        assert recovered.is_set() if kind == "live" else not fired[-1].is_alive()
+        assert over.done() if kind == "live" else not fired[0].is_alive()
         assert _driver_pid(tool) == driver and pid_alive(driver)
         if kind == "browser":
             assert browser is not None and pid_alive(browser), "the late watchdog killed Chromium"
     finally:
-        _HELD_GO.set()
-        tool.close()
-        if svc is not None:
-            svc.shutdown()
-        if chrome is not None:
-            chrome.stop()
-        srv.shutdown()
-        srv.server_close()
+        # The helper is woken from whichever wait it is in, does nothing more
+        # and is over before the server goes; so is a watchdog still held.
+        srv.held_cancelled.set()
+        if late is not None:
+            late.paused.set()
+            late.release()
+        srv.held_arrived.set()
+        srv.held_go.set()
+        try:
+            if other is not None:
+                other.ended()
+        finally:
+            tool.close()
+            if svc is not None:
+                svc.shutdown()
+            if chrome is not None:
+                chrome.stop()
+            srv.shutdown()
+            srv.server_close()
 
 
 def _drain_once_returned(
@@ -1002,8 +1231,16 @@ def _drain_once_returned(
     os.read(pipe, size)
 
 
+def _is_the_watchdogs_message(record: logging.LogRecord) -> bool:
+    """A filter of the full log sink: the warning of the watchdog that kills the driver."""
+    return record.funcName == _kill_driver.__name__
+
+
 @posix_only("the driver is frozen with SIGSTOP")
-def test_a_finished_navigation_does_not_wait_for_its_watchdogs_log_message(tmp_path):
+@pytest.mark.timeout(600)  # a write to the full pipe that nothing drains would wait for good
+def test_a_finished_navigation_does_not_wait_for_its_watchdogs_log_message(
+    tmp_path, thread_errors
+):
     """A navigation that has ended returns while its watchdog is blocked in the log.
 
     Review R1 of the second round: the watchdog wrote its message
@@ -1013,9 +1250,15 @@ def test_a_finished_navigation_does_not_wait_for_its_watchdogs_log_message(tmp_p
     enters that sink, then answers: the navigation must return its page
     while the watchdog's thread is still in the write, and the
     watchdog, once the pipe is drained, must leave the driver alone.
+
+    Only the watchdog's message goes to the full sink (any other
+    warning of the tool would block its thread there as well), and the
+    sink is installed once the browser runs and the thread that drains
+    it has started.
     """
     srv, base = _serve()
     tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
+    log = logging.getLogger(WebUseTool.__module__)
     reader, writer = os.pipe()
     os.set_blocking(writer, False)
     size = 0
@@ -1025,10 +1268,11 @@ def test_a_finished_navigation_does_not_wait_for_its_watchdogs_log_message(tmp_p
     os.set_blocking(writer, True)
     sink = logging.StreamHandler(os.fdopen(writer, "w"))
     sink.setLevel(logging.WARNING)
-    logging.getLogger(WebUseTool.__module__).addHandler(sink)
+    sink.addFilter(_is_the_watchdogs_message)
     writing: list[threading.Thread] = []
     blocked, returned = threading.Event(), threading.Event()
     out: dict[str, bool] = {}
+    drainer = _Helper(_drain_once_returned, blocked, returned, reader, size, out)
     try:
         assert tool.go_to_url(f"{base}/ok").startswith("Page: fine page\n")
         driver = _driver_pid(tool)
@@ -1036,33 +1280,41 @@ def test_a_finished_navigation_does_not_wait_for_its_watchdogs_log_message(tmp_p
         def message_enters_the_sink(entry: dict[str, Any]) -> bool:
             if entry["self"] is sink and not writing:
                 writing.append(threading.current_thread())
-                os.kill(driver, signal.SIGCONT)
+                frozen.freeze.resume()
                 blocked.set()
             return False
 
         entering = Pause(logging.StreamHandler.emit.__code__, message_enters_the_sink)
-        drainer = threading.Thread(
-            target=_drain_once_returned, args=(blocked, returned, reader, size, out), daemon=True
-        )
+        frozen = _FrozenDriver(tool, at=type(tool._page._impl_obj).goto, also=(entering,))
         drainer.start()
-        with _FrozenDriver(tool, at=type(tool._page._impl_obj).goto, also=(entering,)):
+        log.addHandler(sink)
+        with frozen:
             result = tool.go_to_url(f"{base}/ok")
             still_writing = bool(writing) and writing[0].is_alive()
             returned.set()
-            drainer.join(30)
-            writing[0].join(30)
+            drainer.ended()
         assert out.get("returned_while_blocked") and still_writing, "the call waited for the log"
         assert result.startswith("Page: fine page\n"), result
-        assert not writing[0].is_alive(), "the watchdog did not finish once the pipe was drained"
+        _joined(writing, thread_errors)
         assert tool.go_to_url(f"{base}/ok").startswith("Page: fine page\n")
         assert _driver_pid(tool) == driver and pid_alive(driver)
     finally:
-        logging.getLogger(WebUseTool.__module__).removeHandler(sink)
-        sink.stream.close()
-        os.close(reader)
-        tool.close()
-        srv.shutdown()
-        srv.server_close()
+        # No further message; the reader, woken, empties the pipe, which lets a
+        # thread out of its write.  The pipe is closed once both are over.
+        log.removeHandler(sink)
+        blocked.set()
+        returned.set()
+        try:
+            drainer.ended()
+            if writing:
+                _joined(writing, thread_errors)
+        finally:
+            if not (drainer.is_alive() or any(thread.is_alive() for thread in writing)):
+                sink.stream.close()
+                os.close(reader)
+            tool.close()
+            srv.shutdown()
+            srv.server_close()
 
 
 def _stop_in(thread: int, _entry: dict[str, Any]) -> bool:
@@ -1267,6 +1519,40 @@ def _open_descriptors() -> set[tuple[int, int, int]]:
     return descriptors
 
 
+def _left_open(
+    opened: set[tuple[int, int, int]], within: float = 5.0
+) -> set[tuple[int, int, int]]:
+    """The descriptors that stay open beside *opened*: in every listing of *within* seconds.
+
+    Another thread of the process may have a file open for a moment: the sampler of the
+    machine's load, which the daemon of an earlier test started, reads ``/proc`` every few
+    seconds, and on a busy machine a listing finds it at that.  A leak stays open, so it is
+    in every listing; the wait is taken only when a listing shows a descriptor more.
+    """
+    left = _open_descriptors() - opened
+    deadline = time.monotonic() + within
+    while left and time.monotonic() < deadline:
+        time.sleep(0.02)
+        left &= _open_descriptors()
+    return left
+
+
+@posix_only("the open descriptors of the process are listed in /dev/fd")
+def test_only_a_descriptor_that_stays_open_is_left_open(tmp_path):
+    """A file another thread closes a moment later is no leak; one that stays open is."""
+    path = tmp_path / "read"
+    path.write_text("")
+    opened = _open_descriptors()
+    brief = path.open()
+    closing = threading.Timer(0.2, brief.close)
+    closing.start()
+    assert _left_open(opened) == set()
+    closing.join()
+    with path.open() as kept:
+        status = os.fstat(kept.fileno())
+        assert _left_open(opened, 0.2) == {(kept.fileno(), status.st_dev, status.st_ino)}
+
+
 def _stop_a_start(tool: WebUseTool, hook: Callable[[], Any], stop: type[BaseException]) -> None:
     """Start *tool*'s driver under a new *hook*, which interrupts that start once, with *stop*."""
     began = time.monotonic()
@@ -1346,9 +1632,10 @@ def test_a_stopped_start_gives_back_what_it_opened(stop, stopped_as, caplog):
         opened = _open_descriptors()
         for _ in range(3):
             _stop_a_start(tool, hook, stop)
-        # Compared as sets: what another test's thread closes meanwhile is no leak (F3 of 12-14).
+        # Compared as sets: what another test's thread closes meanwhile is no leak (F3 of 12-14),
+        # nor is what such a thread has open for a moment (:func:`_left_open`).
         # The collection also reports a pending task, which is reported when it is collected.
-        assert _open_descriptors() - opened == set(), "the stopped starts left descriptors open"
+        assert _left_open(opened) == set(), "the stopped starts left descriptors open"
         assert [record.getMessage() for record in caplog.records if record.name == "asyncio"] == []
         tool._start_playwright()
         assert pid_alive(_driver_pid(tool))
@@ -1380,3 +1667,150 @@ def test_stop_while_discarding_a_stalled_driver_loses_neither_process(tmp_path):
         srv.server_close()
     assert _wait_pid_exit(driver, 10.0), "the driver outlived the interrupted discard and close()"
     assert _wait_pid_exit(browser, 10.0), "Chromium outlived the interrupted discard and close()"
+
+
+def _stop_once_held(srv: _Server, thread: int, disarming: threading.Lock) -> None:
+    """Inject a Stop into *thread* once its navigation waits for ``/held``, then answer it.
+
+    No Stop once the navigation is over: ``held_cancelled`` is set under
+    *disarming*, which is held here from the check of it to the injection.
+    """
+    if srv.held_arrived.wait(60):
+        with disarming:
+            if not srv.held_cancelled.is_set():
+                inject_async_exception(thread, ToolCallInterrupted)
+    srv.held_go.set()
+
+
+def _stop_waiting_for_the_page(tool: WebUseTool, srv: _Server) -> None:
+    """Stop *tool*'s navigation while the loop waits in its select for ``/held``."""
+    disarming = threading.Lock()
+    stopper = _Helper(_stop_once_held, srv, threading.get_ident(), disarming)
+    stopper.start()
+    try:
+        with pytest.raises(ToolCallInterrupted):
+            tool.go_to_url(f"{srv.base}/held")
+    finally:
+        # A Stop is injected before this, or never: one that was is raised here, on
+        # this thread, not in what the test does next.
+        assert disarming.acquire(timeout=60), "the stopper is still injecting its Stop"
+        try:
+            srv.held_cancelled.set()
+        finally:
+            disarming.release()
+        srv.held_arrived.set()
+        stopper.ended(60)
+
+
+def _take_the_readers_wakeup(armed: list[bool], entry: dict[str, Any]) -> bool:
+    """A :class:`Pause` hook on ``Handle._run``: the Stop, as the driver's pipe reader is woken.
+
+    The handle is off the loop's queue by then: the Stop takes the wakeup with it.
+    """
+    task = getattr(entry["self"]._callback, "__self__", None)
+    if armed and isinstance(task, asyncio.Task):
+        if getattr(task.get_coro(), "__qualname__", None) == "Connection.run_as_sync":
+            armed.clear()
+            raise ToolCallInterrupted
+    return False
+
+
+def _stop_as_the_reader_wakes(tool: WebUseTool, srv: _Server) -> None:
+    """Stop *tool*'s navigation as the loop runs the wakeup of the driver's pipe reader."""
+    taking = functools.partial(_take_the_readers_wakeup, [True])
+    with Pause(asyncio.events.Handle._run.__code__, taking), pytest.raises(ToolCallInterrupted):
+        tool.go_to_url(f"{srv.base}/ok")
+
+
+def _rescue(loop: asyncio.AbstractEventLoop, rescued: threading.Event) -> None:
+    """Stop *loop* from another thread: the way out of a wait that nothing else ends."""
+    rescued.set()
+    loop.call_soon_threadsafe(loop.stop)
+
+
+@pytest.mark.parametrize("stop", [_stop_waiting_for_the_page, _stop_as_the_reader_wakes])
+def test_a_stop_mid_call_does_not_break_every_later_call(tmp_path, stop):
+    """The next call after a Stop that ended Playwright's event loop relaunches.
+
+    A Stop raised in the sync API's dispatcher greenlet finishes it while
+    the driver process lives on: every later call failed with "driver
+    exited" for the rest of the task, since the dead-driver check looked
+    only at the process.  A Stop landing as the loop runs the handle that
+    wakes the driver's pipe reader takes that wakeup with it: the reader
+    never runs again, and the discard's ``stop()``, which waits for it
+    to see the pipe close, waited for good.  On Windows a Stop landing
+    in the loop's select as the completion port answered takes that
+    report with it (the read of the driver's pipe): the close of the
+    discarded driver's loop, which waits for every report, waited for
+    good.
+
+    The sync API of 1.64 keeps that greenlet and runs the loop again for
+    the next call.  What a ``finally`` of the stopped call does (any
+    call of the sync API, a round trip with a deadline, the release of
+    the mouse button) is refused: it would wait on that reader, or run
+    a loop the Stop left with a navigation under way, which the call
+    after it then took for a sound one and kept.
+    """
+    srv, base = _serve()
+    tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
+    rescued = threading.Event()
+    try:
+        assert tool.go_to_url(f"{base}/ok").startswith("Page: fine page\n")
+        driver = _driver_pid(tool)
+        rescue = threading.Timer(30.0, _rescue, args=(tool._page._loop, rescued))
+        stop(tool, srv)
+        rescue.start()
+        try:
+            with pytest.raises(web_stealth.playwright_api().Error, match="driver exited"):
+                tool._page.title()
+            with pytest.raises(web_stealth.playwright_api().Error, match="driver exited"):
+                _cdp_call(tool._page, functools.partial(tool._page._impl_obj.evaluate, "1"))
+            tool._release_mouse()
+            assert tool.go_to_url(f"{base}/ok").startswith("Page: fine page\n")
+        finally:
+            rescue.cancel()
+        assert not rescued.is_set(), "a call on the stopped driver waited for good"
+        assert _wait_pid_exit(driver, 10.0), "the discarded driver is still running"
+    finally:
+        srv.held_go.set()
+        tool.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def _navigate_then_stop(tool: WebUseTool, srv: _Server) -> asyncio.AbstractEventLoop:
+    """On a worker: navigate, then Stop as the reader wakes; return the driver's event loop."""
+    assert tool.go_to_url(f"{srv.base}/ok").startswith("Page: fine page\n")
+    loop: asyncio.AbstractEventLoop = tool._page._loop
+    _stop_as_the_reader_wakes(tool, srv)
+    return loop
+
+
+async def _close_from_an_asyncio_owner(
+    tool: WebUseTool, srv: _Server
+) -> tuple[asyncio.AbstractEventLoop, int]:
+    """Run the Stop on a worker thread, then close *tool* inside this running loop."""
+    loop = await asyncio.to_thread(_navigate_then_stop, tool, srv)
+    driver = _driver_pid(tool)
+    assert tool.close() == "Browser closed."
+    return loop, driver
+
+
+def test_an_asyncio_owner_closes_a_tool_its_worker_stopped(tmp_path):
+    """A close inside a running loop ends a driver whose dispatcher a Stop on a worker ended.
+
+    ``stop()`` fails off the worker's thread; closing the stopped loop
+    by running it once more raised "Cannot run the event loop while
+    another loop is running", and the tool kept its Playwright.
+    """
+    srv, _base = _serve()
+    tool = WebUseTool(user_data_dir=str(tmp_path / "prof"), headless=True)
+    try:
+        loop, driver = asyncio.run(_close_from_an_asyncio_owner(tool, srv))
+        assert tool._playwright is None
+        assert loop.is_closed()
+        assert _wait_pid_exit(driver, 10.0), "the stopped driver is still running"
+    finally:
+        tool.close()
+        srv.shutdown()
+        srv.server_close()

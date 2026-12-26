@@ -36,6 +36,7 @@ from kiss.core import browser_handoff
 from kiss.core.processes import pid_alive
 from kiss.server import user_browser
 from kiss.server.web_server import RemoteAccessServer
+from kiss.tests.agents.sorcar.conftest import reset_sea_registry
 from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 from kiss.tests.server.pause import Pause
 
@@ -64,16 +65,19 @@ class PrivateStopKeepsUrlFileTest(IsolatedAsyncioTestCase):
     """``stop_async`` removes only a URL file the server itself owns."""
 
     async def asyncSetUp(self) -> None:
+        reset_sea_registry()  # no subscriber that an earlier test of the process left
         self.tmp = Path(tempfile.mkdtemp(prefix="kiss-conc1018-urlfile-"))
-        self._saved = redirect_persistence(self.tmp)
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmp))
         self.url_file = self.tmp / "remote-url.json"
         self.url_file.write_text(URL_CONTENT, encoding="utf-8")
 
-    async def asyncTearDown(self) -> None:
-        restore_persistence(self._saved)
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
     def _server(self) -> RemoteAccessServer:
+        """A server on this test's files, stopped by the cleanup even when the test fails.
+
+        The cleanups run last registered first, so its stop comes before
+        the persistence restore and the removal of the directory.
+        """
         server = RemoteAccessServer(
             host="127.0.0.1",
             port=0,
@@ -81,6 +85,7 @@ class PrivateStopKeepsUrlFileTest(IsolatedAsyncioTestCase):
             local_endpoint_file=self.tmp / "sorcar-local.json",
             work_dir=str(self.tmp),
         )
+        self.addAsyncCleanup(server.stop_async)
         self.assertEqual(server._url_file, self.url_file)
         return server
 
@@ -186,7 +191,8 @@ class PrivateStopKeepsUrlFileTest(IsolatedAsyncioTestCase):
         remove its endpoint file (held there by a :class:`Pause` hook)
         when the process's next daemon binds the port and registers
         its own browser hand-offs.  The first one, which had registered
-        some once, then took them down.
+        some once, then took them down, and stopped the SEA-registry
+        poller that the next daemon had subscribed to.
         """
         first = self._server()
         await first.start_async()
@@ -209,10 +215,13 @@ class PrivateStopKeepsUrlFileTest(IsolatedAsyncioTestCase):
                     browser_handoff._browser_tab_opener,
                     successor._agent_server.browser_tabs.open_for_user,
                 )
+                watcher = sea_commands._watcher_thread
+                self.assertTrue(watcher is not None and watcher.is_alive())
             finally:
                 await successor.stop_async()
         self.assertIsNone(user_browser._daemon)
         self.assertIsNone(browser_handoff._browser_tab_opener)
+        self.assertIsNone(sea_commands._watcher_thread)
 
     async def test_stop_without_mcp_use_builds_no_mcp_manager(self) -> None:
         """D1-F2: the shutdown path disconnects only an EXISTING MCP manager.

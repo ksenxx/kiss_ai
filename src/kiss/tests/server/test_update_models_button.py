@@ -13,32 +13,30 @@ as a detached subprocess logging to
 reports the exit to the clicking window only.
 
 Every test drives the REAL :class:`RemoteAccessServer` over its local
-WSS channel (same harness as
-``test_audit0902_fix2_update_exit_report``) with the updater argv
-pointed at real stub scripts — no mocks or doubles.
+WSS channel (the daemon and the window client of
+:class:`~kiss.tests.server.per_window_harness.PerWindowDaemonTestCase`)
+with the updater argv pointed at real stub scripts — no mocks or doubles.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
+import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase, skipUnless
+from unittest import skipUnless
 
-import kiss.agents.sorcar.persistence as th
+from kiss.core.config import machine_home
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
-from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.local_ws import LocalReader, LocalWriter
 from kiss.tests.server.pause import Pause
+from kiss.tests.server.per_window_harness import PerWindowDaemonTestCase
 
 SUCCEEDING_UPDATER = """
 import sys
@@ -52,12 +50,29 @@ print("boom")
 sys.exit(7)
 """
 
-# Blocks until the test creates the release file, then succeeds.
+# Blocks until the test creates the release file, then succeeds.  The
+# updater runs detached and outlives a killed pytest worker, so it also
+# gives up once {tmpdir} is gone or after two minutes.
 HELD_UPDATER = """
 import pathlib, sys, time
+deadline = time.monotonic() + 120
 while not pathlib.Path({release!r}).exists():
+    if not pathlib.Path({tmpdir!r}).is_dir():
+        sys.exit(5)
+    if time.monotonic() > deadline:
+        sys.exit(6)
     time.sleep(0.05)
 sys.exit(0)
+"""
+
+# Waits for one byte on the FIFO {fifo}.  Opened non-blocking, it never
+# hangs on a FIFO whose writer is already gone (it reads EOF and exits),
+# and it gives up after two minutes.
+FIFO_UPDATER = """
+import os, select
+fd = os.open({fifo!r}, os.O_RDONLY | os.O_NONBLOCK)
+if select.select([fd], [], [], 120)[0]:
+    os.read(fd, 1)
 """
 
 
@@ -68,52 +83,55 @@ def _has_type(reply_type: str) -> Callable[[dict[str, Any]], bool]:
     return _pred
 
 
-class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
-    """The daemon runs the catalog updater and reports its exit."""
+class TestUpdateModelsCommand(PerWindowDaemonTestCase):
+    """The daemon runs the catalog updater and reports its exit.
+
+    The daemon, its windows (``_connect``, ``_send``) and the one-deadline
+    read of their events (``_drain_until``) are the shared harness's.
+    """
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=find_free_port(),
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
-        )
+        await super().asyncSetUp()
         self.log_path = Path(self.tmpdir) / "update_models.log"
         self.server._update_models_log_path = self.log_path
         self.release = Path(self.tmpdir) / "release"
-        await self.server.start_async()
-        self._writers: list[Any] = []
+        # Cleanups run last-registered first: the windows a test opened
+        # close, the updater is reaped, then the harness's own run (the
+        # database comes back and the directory goes).
+        self.addAsyncCleanup(self._reap_updater)
 
-    async def asyncTearDown(self) -> None:
-        self.release.write_text("")
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+    async def _reap_updater(self) -> None:
+        """Stop the server and reap the updater it started.
+
+        The updater is detached by design and outlives ``stop_async``
+        (whose cancelled watcher no longer reaps it).  A spawn still in
+        flight hands its process over first, so the one read here is the
+        last; it is released, and killed if it does not exit.
+        """
         await self.server.stop_async()
-        # The updater is detached by design and may outlive stop_async
-        # (whose cancelled watcher no longer reaps it); wait for the
-        # released stub to exit so it does not outlive the test.
+        await self._wait_until(lambda: not self.server._update_models_starting, "the spawn")
+        self.release.write_text("")
         proc = self.server._update_models_proc
-        if proc is not None:
+        if proc is None:
+            return
+        try:
             await asyncio.to_thread(proc.wait, 10)
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self.saved  # type: ignore[assignment]
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            await asyncio.to_thread(proc.wait, 5)
+
+    async def _wait_until(
+        self, predicate: Callable[[], object], what: str, timeout: float = 10.0,
+    ) -> None:
+        """Poll *predicate* every 20 ms until it is true; fail after *timeout* seconds."""
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"timed out waiting for {what}")
+            await asyncio.sleep(0.02)
+
+    def _held_updater(self) -> str:
+        return HELD_UPDATER.format(release=str(self.release), tmpdir=self.tmpdir)
 
     def _updater_stub(self, body: str) -> None:
         """Point the daemon's updater argv at a real stub script."""
@@ -121,35 +139,8 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
         script.write_text(body)
         self.server._update_models_argv = [sys.executable, str(script)]
 
-    async def _connect(self) -> tuple[Any, Any]:
-        reader, writer = await open_local_connection(
-            self.server, limit=16 * 1024 * 1024,
-        )
-        self._writers.append(writer)
-        return reader, writer
-
-    async def _send(self, writer: Any, cmd: dict[str, Any]) -> None:
-        writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await writer.drain()
-
-    async def _drain_until(
-        self,
-        reader: Any,
-        predicate: Callable[[dict[str, Any]], bool],
-        max_events: int = 100,
-        timeout: float = 10.0,
-    ) -> dict[str, Any]:
-        for _ in range(max_events):
-            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-            assert line, "local connection closed unexpectedly"
-            msg = json.loads(line.decode("utf-8"))
-            assert isinstance(msg, dict)
-            if predicate(msg):
-                return msg
-        raise AssertionError(f"predicate never matched within {max_events} events")
-
     async def _banners_before_probe(
-        self, reader: Any, writer: Any,
+        self, reader: LocalReader, writer: LocalWriter,
     ) -> list[dict[str, Any]]:
         """Return the notice/error events queued on a window before a probe."""
         await self._send(writer, {"type": "activeTasksQuery"})
@@ -163,12 +154,12 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
         return [m for m in seen if m.get("type") in ("notice", "error")]
 
     async def _wait_for_spawn(self) -> asyncio.Task[None]:
-        for _ in range(400):
-            task = self.server._update_models_watch_task
-            if task is not None:
-                return task
-            await asyncio.sleep(0.025)
-        raise AssertionError("updater never spawned")
+        await self._wait_until(
+            lambda: self.server._update_models_watch_task is not None, "the updater's spawn",
+        )
+        task = self.server._update_models_watch_task
+        assert task is not None
+        return task
 
     async def test_success_notifies_the_clicking_window_only(self) -> None:
         self._updater_stub(SUCCEEDING_UPDATER)
@@ -207,7 +198,7 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
         self.assertIn("boom", self.log_path.read_text())
 
     async def test_second_click_while_running_is_refused(self) -> None:
-        self._updater_stub(HELD_UPDATER.format(release=str(self.release)))
+        self._updater_stub(self._held_updater())
         reader_a, writer_a = await self._connect()
 
         await self._send(writer_a, {"type": "updateModels"})
@@ -250,7 +241,7 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
             await self._send(writer_a, {"type": "updateModels"})
             self.assertTrue(await asyncio.to_thread(pause.paused.wait, 30))
             await asyncio.to_thread(self._delivered.wait, 10)
-            self._updater_stub(HELD_UPDATER.format(release=str(self.release)))
+            self._updater_stub(self._held_updater())
             await self._send(writer_b, {"type": "updateModels"})
             second = await self._drain_until(reader_b, _has_type("notice"))
             self.assertIn("already running", str(second.get("text", "")))
@@ -291,11 +282,14 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
         pool = ThreadPoolExecutor()
         loop.set_default_executor(pool)
         pool.shutdown()
-        await self._send(writer_a, {"type": "updateModels"})
-        # The handler sends this notice and submits its spawn in one loop step.
-        first = await self._drain_until(reader_a, _has_type("notice"))
-        self.assertIn("Updating the model catalog", str(first.get("text", "")))
-        loop.set_default_executor(ThreadPoolExecutor())
+        try:
+            await self._send(writer_a, {"type": "updateModels"})
+            # The handler sends this notice and submits its spawn in one loop step.
+            first = await self._drain_until(reader_a, _has_type("notice"))
+            self.assertIn("Updating the model catalog", str(first.get("text", "")))
+        finally:
+            # The cleanups' to_thread calls need a working executor too.
+            loop.set_default_executor(ThreadPoolExecutor())
         await self._send(writer_a, {"type": "updateModels"})
         second = await self._drain_until(reader_a, _has_type("notice"))
         self.assertIn("Updating the model catalog", str(second.get("text", "")))
@@ -313,7 +307,7 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
         """A thread that could not start left the spawn queued: it ran beside the next click's."""
         fifo = Path(self.tmpdir) / "hold"
         os.mkfifo(fifo)
-        self._updater_stub(f"open({str(fifo)!r}, 'rb', 0).read(1)\n")
+        self._updater_stub(FIFO_UPDATER.format(fifo=str(fifo)))
         self._updaters: list[subprocess.Popen[bytes]] = []
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
         with open(fifo, "r+b", buffering=0) as hold:
@@ -328,10 +322,14 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
             finally:
                 hold.write(b"xx")  # a byte lets one stand-in go
                 for updater in self._updaters:
-                    await asyncio.to_thread(updater.wait, 10)
+                    try:
+                        await asyncio.to_thread(updater.wait, 10)
+                    except subprocess.TimeoutExpired:
+                        updater.kill()
+                        await asyncio.to_thread(updater.wait, 5)
 
     async def test_stop_cancels_a_pending_watcher(self) -> None:
-        self._updater_stub(HELD_UPDATER.format(release=str(self.release)))
+        self._updater_stub(self._held_updater())
         reader_a, writer_a = await self._connect()
         await self._send(writer_a, {"type": "updateModels"})
         await self._drain_until(reader_a, _has_type("notice"))
@@ -349,7 +347,7 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
         stop; a watcher created then would poll the detached updater on
         the stopped server's loop for the updater's whole lifetime.
         """
-        self._updater_stub(HELD_UPDATER.format(release=str(self.release)))
+        self._updater_stub(self._held_updater())
         reader_a, writer_a = await self._connect()
         with Pause(
             RemoteAccessServer._spawn_detached.__code__,
@@ -360,10 +358,11 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
             self.assertTrue(await asyncio.to_thread(pause.paused.wait, 30))
             await self.server.stop_async()
             pause.release()
-        for _ in range(80):
-            await asyncio.sleep(0.025)
-            if self.server._update_models_watch_task is not None:
-                break
+        # The done-callback records the process, releases the guard and
+        # decides on the watcher in one loop step.
+        await self._wait_until(
+            lambda: not self.server._update_models_starting, "the spawn's hand-over", 30,
+        )
         self.assertIsNotNone(self.server._update_models_proc, "the released spawn never ran")
         self.assertIsNone(
             self.server._update_models_watch_task,
@@ -372,8 +371,10 @@ class TestUpdateModelsCommand(IsolatedAsyncioTestCase):
 
     async def test_default_argv_targets_the_user_catalog(self) -> None:
         """The production argv runs update_models against $KISS_HOME."""
-        argv = self.server._update_models_argv
-        self.assertEqual(argv[0], sys.executable)
-        self.assertEqual(argv[1:3], ["-m", "kiss.scripts.update_models"])
-        self.assertEqual(argv[3], "--model-info")
-        self.assertTrue(argv[4].endswith("MODEL_INFO.json"))
+        self.assertEqual(
+            self.server._update_models_argv,
+            [
+                sys.executable, "-m", "kiss.scripts.update_models",
+                "--model-info", str(machine_home() / "MODEL_INFO.json"),
+            ],
+        )

@@ -13,11 +13,11 @@ import the shared helpers back from this module.
 The regression these tests guard against is the reverse dependency: if
 any ``kiss.core`` module reaches back into ``kiss.agents.sorcar`` (or
 anywhere else outside core), the core layer stops being a standalone,
-importable foundation.  A purely static AST check is not enough — a
+importable foundation.  The static AST check of the actual imports
+lives in ``test_layering_invariants``; it is not enough on its own — a
 lazy import buried in an ``except`` branch only bites at runtime — so
-the invariant is attacked from three angles:
+this module adds two runtime angles:
 
-* no core source file references the modules that moved out of core;
 * every ``kiss.core`` module is importable in a *fresh interpreter*
   where importing ``kiss.agents`` is made to explode; and
 * the whole core package still imports and does real work with the
@@ -76,6 +76,10 @@ def _run_isolated(*fragments: str) -> subprocess.CompletedProcess[str]:
 
     Returns:
         The completed process, with stdout/stderr captured as text.
+
+    Raises:
+        subprocess.TimeoutExpired: The child ran past 300 s (an import
+            that hangs), so the test fails instead of stranding pytest.
     """
     source = "\n".join(textwrap.dedent(f) for f in fragments)
     return subprocess.run(
@@ -84,6 +88,7 @@ def _run_isolated(*fragments: str) -> subprocess.CompletedProcess[str]:
         text=True,
         check=False,
         cwd=str(SRC_ROOT),
+        timeout=300,
     )
 
 
@@ -95,9 +100,6 @@ import sys
 
 
 class _AgentsBlocker:
-    def find_module(self, fullname, path=None):
-        return self.find_spec(fullname, path)
-
     def find_spec(self, fullname, path=None, target=None):
         if fullname == "kiss.agents" or fullname.startswith("kiss.agents."):
             raise AssertionError(
@@ -108,24 +110,6 @@ class _AgentsBlocker:
 
 sys.meta_path.insert(0, _AgentsBlocker())
 """
-
-
-def test_no_core_source_mentions_the_moved_modules() -> None:
-    """No ``kiss.core`` file may reference the old module paths.
-
-    Catches half-finished moves where a stale ``kiss.core.useful_tools``
-    string survives in a lazy import, a docstring reference, or an
-    ``importlib.import_module`` call.
-    """
-    stale: list[str] = []
-    for path in sorted(CORE_DIR.rglob("*.py")):
-        text = path.read_text(encoding="utf-8")
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            for module in MOVED_MODULES:
-                if f"kiss.core.{module}" in line or f"core/{module}.py" in line:
-                    rel = path.relative_to(SRC_ROOT.parent)
-                    stale.append(f"{rel}:{lineno}: {line.strip()}")
-    assert not stale, "stale references to moved modules:\n" + "\n".join(stale)
 
 
 def test_every_core_module_imports_without_touching_agents() -> None:

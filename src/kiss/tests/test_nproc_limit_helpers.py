@@ -51,9 +51,10 @@ def _nproc_limits() -> tuple[int, int]:
 
 
 def _spawn_child_output() -> str:
-    """Spawn a child interpreter and return what it printed."""
-    child = [sys.executable, "-c", "print('alive')"]
-    return subprocess.run(child, capture_output=True, text=True).stdout.strip()
+    """Spawn a child interpreter (no site hooks) and return what it printed."""
+    child = [sys.executable, "-I", "-S", "-c", "print('alive')"]
+    done = subprocess.run(child, capture_output=True, text=True, timeout=60, check=True)
+    return done.stdout.strip()
 
 
 def test_lowering_block_restores_soft_limit_and_spawning() -> None:

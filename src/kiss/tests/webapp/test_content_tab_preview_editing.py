@@ -28,7 +28,6 @@ test blocks the CDN on purpose to pin the fallback behavior).
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -41,13 +40,16 @@ from kiss.tests.server.test_content_tab_file_links import (
 from kiss.tests.webapp.test_content_tab_editing import (
     _answer,
     _dismiss_toasts,
+    _fresh_file,
     _question,
+    _type_at_end,
     _wait_for_disk,
 )
 from kiss.tests.webapp.test_content_tab_file_links import (
     _inject_file_link,
     browser,  # noqa: F401  (module fixture used by param name)
 )
+from kiss.tests.webapp.test_history_filter_menu import _after_page_timers
 from kiss.tests.webapp.test_result_ls_listing_file_links import _open_page
 
 _MD_SOURCE = "# Alpha Title\n\nhello *world* from markdown\n"
@@ -89,19 +91,18 @@ _OUTSIDE_BAR_JS = """sel => {
 }"""
 
 
-def _fresh_file(harness, name: str, text: str) -> Path:
-    path = Path(harness.work_dir) / name
-    # Byte-exact fixture: the daemon saves the editor text without
-    # newline translation, and the assertions count LF bytes, so the
-    # file must not pick up CRLF from Windows text-mode writes.
-    path.write_text(text, encoding="utf-8", newline="\n")
-    return path
+def _open_preview(page, path: str, link_id: str, *, covered: bool = False) -> None:
+    """Click a link to *path* and wait for its preview iframe.
 
-
-def _open_preview(page, path: str, link_id: str) -> None:
-    """Click a link to *path* and wait for its preview iframe."""
+    The link is put into the transcript, under the welcome page.  Where
+    that page reaches over it (*covered*) the mouse would press what
+    lies on the link, so the click is sent to the link itself.
+    """
     _inject_file_link(page, path, link_id)
-    page.click("#" + link_id)
+    if covered:
+        page.dispatch_event("#" + link_id, "click")
+    else:
+        page.click("#" + link_id)
     page.wait_for_selector(_CONTENT_TAB, timeout=30000)
     page.wait_for_selector(_FRAME, timeout=30000)
 
@@ -114,15 +115,6 @@ def _enter_source_mode(page) -> None:
     page.wait_for_selector(_MONACO + ", " + _FALLBACK, timeout=30000)
     if page.locator(_FALLBACK).count() > 0:
         pytest.skip("Monaco CDN unreachable: no editor to test")
-
-
-def _type_at_end(page, text: str) -> None:
-    page.click(_MONACO + " .view-lines")
-    # Monaco binds "go to end of document" per platform: Ctrl+End on
-    # Linux/Windows, Cmd+Down on macOS (Ctrl+End is unbound there, so
-    # the text would land wherever the click put the cursor).
-    page.keyboard.press("Meta+ArrowDown" if sys.platform == "darwin" else "Control+End")
-    page.keyboard.type(text)
 
 
 def _wait_editor_contains(page, needle: str) -> None:
@@ -250,7 +242,11 @@ class TestMarkdownHtmlEditSource:
                 page.click('[data-font-step="1"]')
             assert page.locator('[data-font-step="1"]').is_disabled()
             path = _fresh_file(harness, "toggle_phone.md", _MD_SOURCE)
-            _open_preview(page, str(path), "lnk-ph")
+            # At this size the cards of the welcome page end under its
+            # box where its greeting takes two lines (Linux's fonts):
+            # they lie on the link's line, and its middle is on a card
+            # or in the gap between two, by the width of the path.
+            _open_preview(page, str(path), "lnk-ph", covered=True)
             _enter_source_mode(page)
             _wait_editor_contains(page, "# Alpha Title")
             _type_at_end(page, "\nphone_line")
@@ -473,7 +469,14 @@ class TestMarkdownHtmlEditSource:
         "    document.dispatchEvent(new KeyboardEvent('keydown',\n"
         "      {key: 's', ctrlKey: true, bubbles: true}));\n"
         "  } catch (_e) {}\n"
+        "  if (++rounds === 24) document.body.dataset.roundsDone = '';\n"
         "}, 50);\n"
+        "var rounds = 0;\n"
+        "// Runs after the bridge's document listener: marks that a real\n"
+        "// key reached the bridge.\n"
+        "addEventListener('keydown', function (e) {\n"
+        "  if (e.isTrusted) document.body.dataset.realKey = '';\n"
+        "});\n"
         "</script></body></html>\n"
     )
 
@@ -509,8 +512,8 @@ class TestMarkdownHtmlEditSource:
             frame.locator("h1", has_text="Hostile Page").wait_for(
                 timeout=30000,
             )
-            # ~24 forgery rounds fire during this window.
-            page.wait_for_timeout(1200)
+            frame.locator("body[data-rounds-done]").wait_for(timeout=30000)
+            _after_page_timers(page, 0)
             assert not any(f.get("type") == "saveFile" for f in sent)
             assert page.locator(_DIRTY_TAB).count() == 1
             assert path.read_text() == self._HOSTILE_HTML
@@ -520,7 +523,8 @@ class TestMarkdownHtmlEditSource:
             # the native getters it captured before page scripts ran.
             frame.locator("body").click()
             page.keyboard.press("x")
-            page.wait_for_timeout(600)
+            frame.locator("body[data-real-key]").wait_for(timeout=30000)
+            _after_page_timers(page, 0)
             assert not any(f.get("type") == "saveFile" for f in sent)
             assert page.locator(_DIRTY_TAB).count() == 1
             assert path.read_text() == self._HOSTILE_HTML
@@ -533,6 +537,8 @@ class TestMarkdownHtmlEditSource:
             )
             # _wait_for_disk never pumps Playwright's event loop; this
             # wait does, flushing the framesent callback into `sent`.
+            # The one save counted also rules out a forged save that
+            # arrived after the negative checks above.
             page.wait_for_function(
                 "() => document.querySelectorAll('.chat-tab.content-tab"
                 ".content-dirty').length === 0",
@@ -560,7 +566,9 @@ class TestMarkdownHtmlEditSource:
         "                       '*', [channel.port2]);\n"
         "    channel.port1.postMessage('save');\n"
         "  });\n"
+        "  if (++rounds === 24) document.body.dataset.roundsDone = '';\n"
         "}, 50);\n"
+        "var rounds = 0;\n"
     )
     _LEAVING_HTML = (
         "<!DOCTYPE html><html><body><h1>Leaving Page</h1><script>\n"
@@ -596,9 +604,10 @@ class TestMarkdownHtmlEditSource:
             page.wait_for_selector(_DIRTY_TAB, timeout=10000)
             _dismiss_toasts(page)
             page.click(_MODE_BTN)  # preview: the page leaves again
-            gone.wait_for(timeout=30000)
-            # ~24 forgery rounds fire during this window.
-            page.wait_for_timeout(1200)
+            page.frame_locator(_FRAME).locator(
+                "body[data-rounds-done]",
+            ).wait_for(timeout=30000)
+            _after_page_timers(page, 0)
             assert not any(f.get("type") == "saveFile" for f in sent)
             assert page.locator(_DIRTY_TAB).count() == 1
             assert path.read_text() == self._LEAVING_HTML
@@ -687,7 +696,7 @@ class TestMarkdownHtmlEditSource:
             assert page.locator(_SAVE_BAR).count() == 1
             assert page.locator(_SAVE_BTN).is_disabled()
             page.keyboard.press("Control+s")
-            page.wait_for_timeout(300)
+            _after_page_timers(page, 0)
             assert not any(f.get("type") == "saveFile" for f in sent)
             _dismiss_toasts(page)
             page.click(_MODE_BTN)  # back to preview

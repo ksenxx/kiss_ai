@@ -27,217 +27,25 @@ Contract locked in by these tests:
 * Once the request opts in, streamed summary deltas flow through
   thinking_callback/token_callback end to end.
 
-Uses a real ThreadingHTTPServer capturing the wire JSON — no mocks,
-patches, fakes, or test doubles.
+Uses the real loopback server of ``test_openai_compatible_model2`` that
+captures the wire JSON — no mocks, patches, fakes, or test doubles.
 """
+
+# ruff: noqa: F811 — every test takes the imported ``capture_server`` fixture.
 
 from __future__ import annotations
 
-import json
-import threading
-from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
-
-import pytest
-
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
-
-
-def _text_response_json(text: str = "ok") -> str:
-    """Return a minimal /v1/responses non-streaming JSON body."""
-    return json.dumps(
-        {
-            "id": "resp_test",
-            "object": "response",
-            "created_at": 0,
-            "model": "gpt-5.5",
-            "parallel_tool_calls": True,
-            "tool_choice": "auto",
-            "tools": [],
-            "output": [
-                {
-                    "type": "message",
-                    "id": "msg_1",
-                    "role": "assistant",
-                    "status": "completed",
-                    "content": [
-                        {"type": "output_text", "text": text, "annotations": []}
-                    ],
-                }
-            ],
-            "usage": {
-                "input_tokens": 5,
-                "input_tokens_details": {"cached_tokens": 2},
-                "output_tokens": 4,
-                "output_tokens_details": {"reasoning_tokens": 1},
-                "total_tokens": 9,
-            },
-        }
-    )
-
-
-def _stream_sse_event(event: str, data: dict[str, Any]) -> bytes:
-    """Format ``event`` + ``data`` as one SSE frame."""
-    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
-
-
-def _reasoning_stream_sse_body(thinking: str, text: str = "answer") -> bytes:
-    """Build a SSE body containing reasoning summary deltas then text."""
-    frames = [
-        _stream_sse_event(
-            "response.reasoning_summary_text.delta",
-            {
-                "type": "response.reasoning_summary_text.delta",
-                "sequence_number": 1,
-                "item_id": "rs_1",
-                "output_index": 0,
-                "summary_index": 0,
-                "delta": thinking,
-            },
-        ),
-        _stream_sse_event(
-            "response.output_text.delta",
-            {
-                "type": "response.output_text.delta",
-                "sequence_number": 2,
-                "item_id": "msg_1",
-                "output_index": 1,
-                "content_index": 0,
-                "delta": text,
-                "logprobs": [],
-            },
-        ),
-        _stream_sse_event(
-            "response.completed",
-            {
-                "type": "response.completed",
-                "sequence_number": 3,
-                "response": {
-                    "id": "resp_r",
-                    "object": "response",
-                    "created_at": 0,
-                    "model": "gpt-5.5",
-                    "parallel_tool_calls": True,
-                    "tool_choice": "auto",
-                    "tools": [],
-                    "output": [
-                        {
-                            "type": "message",
-                            "id": "msg_1",
-                            "role": "assistant",
-                            "status": "completed",
-                            "content": [
-                                {
-                                    "type": "output_text",
-                                    "text": text,
-                                    "annotations": [],
-                                }
-                            ],
-                        }
-                    ],
-                    "usage": {
-                        "input_tokens": 3,
-                        "input_tokens_details": {"cached_tokens": 0},
-                        "output_tokens": 2,
-                        "output_tokens_details": {"reasoning_tokens": 5},
-                        "total_tokens": 10,
-                    },
-                },
-            },
-        ),
-    ]
-    return b"".join(frames)
-
-
-class _CapturingHandler(BaseHTTPRequestHandler):
-    """Captures every POST body and returns a configurable stock response."""
-
-    captured_requests: list[dict[str, Any]] = []
-    next_response_body: bytes = b""
-
-    def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length).decode("utf-8")
-        try:
-            body = json.loads(raw)
-        except json.JSONDecodeError:
-            body = {}
-        self.__class__.captured_requests.append(
-            {"path": self.path, "body": body}
-        )
-
-        streaming = bool(body.get("stream"))
-        payload = self.__class__.next_response_body
-        if not payload:
-            payload = _text_response_json().encode()
-            streaming_payload_is_json = True
-        else:
-            streaming_payload_is_json = False
-        content_type = (
-            "text/event-stream"
-            if streaming and not streaming_payload_is_json
-            else "application/json"
-        )
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        if content_type == "application/json":
-            self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        return
-
-
-@pytest.fixture
-def capture_server() -> Generator[str]:
-    """Spawn an in-process HTTP server that captures requests."""
-    _CapturingHandler.captured_requests = []
-    _CapturingHandler.next_response_body = b""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _CapturingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
-
-
-def _last_body() -> dict[str, Any]:
-    """Convenience: return the last captured JSON body."""
-    assert _CapturingHandler.captured_requests, "no request reached the server"
-    body: dict[str, Any] = _CapturingHandler.captured_requests[-1]["body"]
-    return body
-
-
-def _echo(text: str) -> str:
-    """Echo back ``text`` (test-only tool stub).
-
-    Args:
-        text: The string to echo.
-
-    Returns:
-        The input string unchanged.
-    """
-    return text
-
-
-_ECHO_TOOL_CHAT_SCHEMA: list[dict[str, object]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "echo",
-            "description": "Echo back the given text.",
-            "parameters": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"],
-            },
-        },
-    }
-]
+from kiss.tests.core.models.test_openai_compatible_model2 import (
+    _ECHO_TOOL_CHAT_SCHEMA,
+    _CapturingHandler,
+    _echo,
+    _last_body,
+    _reasoning_stream_sse_body,
+    _text_response_json,
+    capture_server,  # noqa: F401 — pytest fixture
+)
 
 
 class TestReasoningSummaryDefault:

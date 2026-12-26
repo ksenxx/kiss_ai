@@ -20,20 +20,20 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.useful_tools import UsefulTools
 from kiss.tests.conftest import IS_WINDOWS
 from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
+from kiss.tests.server.test_worktree_tools_e2e import discard_if_pending
 
 
 class TestHandoffHygiene(unittest.TestCase):
     def setUp(self) -> None:
+        # Each cleanup is registered as soon as its resource exists, so a
+        # failure later in setUp, or a failing discard, still restores the home.
         self.home = IsolatedKissHome(prefix="kiss-worktree-handoff-")
+        self.addCleanup(self.home.cleanup)
         self.repo = self.home.repo
         self.agent = ChatSorcarAgent("t")
+        self.addCleanup(discard_if_pending, self.agent)
         self.agent.work_dir = str(self.repo)
         self.agent._run_tool_names = frozenset({"create_worktree"})
-
-    def tearDown(self) -> None:
-        if self.agent._wt_pending:
-            self.agent.discard()
-        self.home.cleanup()
 
     def test_continuation_state_names_the_worktree_and_the_written_files(self) -> None:
         self.assertEqual(self.agent._continuation_state(), "")

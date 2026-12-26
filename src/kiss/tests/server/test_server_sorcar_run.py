@@ -6,57 +6,177 @@
 
 Spin up a real :class:`kiss.server.web_server.RemoteAccessServer` on a
 loopback local endpoint and drive the new synchronous
-``kiss.server.sorcar.run`` API against it.  The only replaced boundary
-is the LLM itself: like the other task-runner suites in this
-directory, ``SorcarAgent``'s parent ``run`` is swapped for a stub so
-the daemon's full run pipeline (``run`` command dispatch → worker
-thread → agent wiring → event broadcast → status end) executes for
-real without any model API calls.
+``kiss.server.sorcar.run`` API against it.  The LLM is a loopback
+stand-in model server each test scripts (:class:`_ScriptedModel`), so
+every case runs the real agent: the daemon's full run pipeline (``run``
+command dispatch → worker thread → agent wiring → executor → event
+broadcast → status end) without any model API call.  A daemon-side
+contract the model's requests do not show (the budget, the compaction
+switch, the memory decision) is read where the real agent run is
+entered (:func:`_noted_run`, an entry hook that replaces nothing).
 """
 
 from __future__ import annotations
 
-import asyncio
 import inspect
-import json
 import os
-import shutil
-import tempfile
+import subprocess
+import sys
 import textwrap
 import threading
-import unittest
 import uuid
+from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
+import pytest
 import yaml
 
-from kiss.agents.sorcar import local_endpoint
 from kiss.agents.sorcar import persistence as _persistence
+from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core import user_config
+from kiss.core.base import SYSTEM_PROMPT
+from kiss.core.kiss_agent import KISSAgent
+from kiss.core.models.model_info import calculate_cost
+from kiss.server import agent_state, sorcar
+from kiss.tests.conftest import source_pinned_env
+from kiss.tests.server.conftest import wait_value
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    LocalDaemonTestCase,
+    StandInModelServer,
+    finish_response,
+    request_text,
+    system_text,
+    tool_call_response,
+    tool_names,
+)
+from kiss.tests.server.pause import Pause, logged
+
+# A client run from its cwd (the SEA's directory) naming the SEA relatively.
+_RELATIVE_SEA_CLIENT = """
+import sys
 from kiss.server import sorcar
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import init_repo
+result = sorcar.run(
+    "greet bob", work_dir=sys.argv[1], sea_path="rel_tools.py",
+    endpoint_file=sys.argv[2], timeout=60,
+)
+print(result.success)
+"""
 
 
-def _sea_tools(agent: Any) -> list[Any]:
-    """Return the tools a stubbed run gets from its SEA's ``tools()``.
+class _ScriptedModel:
+    """A stand-in model script: call the given tools in order, then ``finish``.
 
-    The daemon hands ``SorcarAgent.run`` the SEA's ``tools`` method as
-    its ``tools_hook`` (kept on the agent, applied by ``perform_task``
-    to the built-in toolset plus the inherited tools); the stub that
-    replaces the parent ``run`` applies it the way ``perform_task``
-    does, to the inherited tools alone (a stub never builds the
-    built-ins).
-
-    Args:
-        agent: The :class:`SorcarAgent` whose parent ``run`` is stubbed.
+    Every request that comes in is recorded in ``received``, whatever it
+    is.  One whose text carries *marker* (words of the task's prompt) is
+    the task's own: it is recorded in ``requests`` too and answered from
+    the script.  Any other is a side call of the daemon (a commit
+    message) and is answered with a bare ``finish``.
     """
-    tools = list(agent._inherited_tools)
-    hook = agent._tools_hook
-    return hook(tools) if hook is not None else tools
+
+    def __init__(
+        self,
+        calls: list[tuple[str, dict[str, Any]]],
+        summary: str = "done",
+        marker: str = "",
+        usage: tuple[int, int] = (10, 5),
+    ) -> None:
+        """Script one run.
+
+        Args:
+            calls: The ``(tool name, arguments)`` calls to make, one per request.
+            summary: The summary of the ``finish`` call that follows them.
+            marker: Text only the task's own requests carry; empty: every request is its own.
+            usage: The prompt and completion tokens every scripted reply reports.
+        """
+        self.calls = calls
+        self.summary = summary
+        self.marker = marker
+        self.usage = usage
+        self.received: list[dict[str, Any]] = []
+        self.requests: list[dict[str, Any]] = []
+
+    def __call__(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Answer one model request (see the class docstring)."""
+        self.received.append(request)
+        if self.marker not in request_text(request):
+            return finish_response()
+        self.requests.append(request)
+        step = len(self.requests) - 1
+        if step < len(self.calls):
+            reply = tool_call_response(*self.calls[step])
+        else:
+            reply = finish_response(self.summary)
+        prompt_tokens, completion_tokens = self.usage
+        reply["usage"] = {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+        return reply
+
+    def tool_results(self) -> list[str]:
+        """Return the tool results the agent sent back to the model, in call order.
+
+        The agent appends its step status line (``Steps: ...``) to every
+        tool result; only the tool's own text before it is returned.
+        """
+        return [
+            str(message.get("content")).partition("\n\nSteps: ")[0]
+            for message in self.requests[-1]["messages"]
+            if message.get("role") == "tool"
+        ]
+
+    def expected_metrics(self) -> tuple[int, int, float]:
+        """Return the tokens, steps and cost the scripted replies add up to."""
+        steps = len(self.requests)
+        return (
+            steps * sum(self.usage),
+            steps,
+            steps * calculate_cost(STANDIN_MODEL, *self.usage),
+        )
+
+
+def _finish(request: dict[str, Any]) -> dict[str, Any]:
+    """Answer every model request of a run with a ``finish`` call."""
+    return finish_response()
+
+
+def _noted_tools(held: list[dict[str, Any]], frame_locals: dict[str, Any]) -> bool:
+    """Note the tools an agent runs a call with and let it go on: a *matching* of ``Pause``.
+
+    Bound with ``partial`` to the entry of :meth:`KISSAgent._tools_for_call`,
+    which hands the executor the agent's ``function_map`` for the one
+    call: *held* gets a copy of the map as it is then, because the map
+    is the next run's once this one has ended.
+    """
+    held.append(dict(frame_locals["self"].function_map))
+    return False
+
+
+def _noted_run(runs: list[dict[str, Any]], frame_locals: dict[str, Any]) -> bool:
+    """Note what a real agent run is entered with and let it go on: a *matching* of ``Pause``.
+
+    Bound with ``partial`` to the entry of :meth:`RelentlessAgent.run`,
+    the run every daemon task comes down to: *runs* gets its arguments
+    and what the daemon set on the agent before it, read here because
+    ``SorcarAgent.run`` clears some of it (the memory tools) on its way
+    out.
+    """
+    agent = frame_locals["self"]
+    runs.append(
+        frame_locals
+        | {
+            "web_tools": agent._use_web_tools,
+            "is_parallel": agent._is_parallel,
+            "use_memory": agent._use_memory_override,
+            "memory_tools": agent._memory_tools,
+            "base_system_prompt": agent._base_system_prompt,
+        }
+    )
+    return False
 
 
 def _task_chat_id(task_id: str) -> str:
@@ -67,129 +187,86 @@ def _task_chat_id(task_id: str) -> str:
     return ""
 
 
-class SorcarRunApiTest(unittest.TestCase):
+class SorcarRunApiTest(LocalDaemonTestCase):
     """Drive ``kiss.server.sorcar.run`` against a real daemon over its local endpoint."""
 
+    home_prefix = "sorcar_run_api_"
+
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="sorcar_run_api_")
-        self.endpoint_file = str(Path(self.tmpdir) / "sorcar-local.json")
-        self.repo = str(Path(self.tmpdir) / "repo")
-        Path(self.repo).mkdir(parents=True, exist_ok=True)
-        init_repo(self.repo)
-
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved_persistence = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
+        # Every task runs the real agent on the daemon's default model: the
+        # stand-in model on a loopback endpoint, so no credentials are
+        # needed.  Created before ``super().setUp()`` so it outlives the
+        # task threads joined at cleanup.
+        self.respond = _finish  # a test scripts its model here
+        self.model = StandInModelServer(self._respond)
+        self.addCleanup(self.model.stop)
+        super().setUp()
+        self.home.write_config(
+            last_model=STANDIN_MODEL, custom_endpoint=self.model.url, custom_api_key="kiss-test"
         )
-        _persistence._KISS_DIR = kiss_dir
-        _persistence._DB_PATH = kiss_dir / "history.db"
-        self._saved_config_override = (
-            vars(user_config).get("CONFIG_DIR"),
-            vars(user_config).get("CONFIG_PATH"),
+        self.start_daemon()
+
+    def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Answer one stand-in model request with the test's current ``respond``."""
+        return self.respond(request)
+
+    def test_real_run_calls_a_sea_tool_through_the_model(self) -> None:
+        """With no stub, the real agent offers the SEA's tool to the model and runs it.
+
+        The stand-in model calls ``magic_number`` as soon as a request
+        lists it, then finishes with the value the tool returned, so the
+        run's summary proves ``perform_task`` applied the SEA's ``tools``
+        hook and executed the tool; its tokens are the stand-in's usage.
+        """
+        sea_path = self._write_agent_script(
+            "real_tools.py",
+            '''
+            from kiss.agents.seas.base.base_sea import BaseSea
+
+
+            def magic_number() -> str:
+                """Return the magic number."""
+                return "4242"
+
+
+            class Sea(BaseSea):
+                def tools(self, tools):
+                    """Add the magic number tool."""
+                    return tools + [magic_number]
+            ''',
         )
-        user_config.CONFIG_DIR = kiss_dir
-        user_config.CONFIG_PATH = kiss_dir / "config.json"
+        agent_requests: list[dict[str, Any]] = []
 
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True,
+        def respond(request: dict[str, Any]) -> dict[str, Any]:
+            if "magic_number" not in tool_names(request):
+                return finish_response()  # a side call (classifier, commit message)
+            agent_requests.append(request)
+            if "4242" in request_text(request):
+                return finish_response("magic is 4242")
+            return tool_call_response("magic_number", {})
+
+        self.respond = respond
+        result = sorcar.run(
+            "what is the magic number?",
+            work_dir=self.repo,
+            sea_path=sea_path,
+            endpoint_file=self.endpoint_file,
+            timeout=120,
         )
-        self.loop_thread.start()
-        self.server = RemoteAccessServer(
-            local_endpoint_file=self.endpoint_file, work_dir=self.repo,
-        )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_private_async(), self.loop,
-        ).result(timeout=30)
-
-        self._parent_class = cast(Any, SorcarAgent.__mro__[1])
-        self._original_run = self._parent_class.run
-
-    def tearDown(self) -> None:
-        self._parent_class.run = self._original_run
-        from kiss.server import agent_state
-
-        for state in agent_state.snapshot():
-            if state.agent is not None and state.agent._wt_pending:
-                try:
-                    state.agent.discard()
-                except Exception:  # pragma: no cover — best-effort cleanup
-                    pass
-        agent_state.agent_states.clear()
-
-        async def _shutdown() -> None:
-            ws_server = self.server._ws_server
-            if ws_server is not None:
-                ws_server.close()
-                await ws_server.wait_closed()
-            local_endpoint.remove_endpoint_if_owned(
-                self.server._local_endpoint_file, self.server._local_token,
-            )
-            pending = [
-                t for t in asyncio.all_tasks()
-                if t is not asyncio.current_task()
-            ]
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-
-        try:
-            asyncio.run_coroutine_threadsafe(
-                _shutdown(), self.loop,
-            ).result(timeout=5)
-        except Exception:
-            pass
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-
-        close_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_persistence
-        saved_dir, saved_path = self._saved_config_override
-        if saved_dir is None:
-            if "CONFIG_DIR" in vars(user_config):
-                delattr(user_config, "CONFIG_DIR")
-        else:
-            user_config.CONFIG_DIR = saved_dir
-        if saved_path is None:
-            if "CONFIG_PATH" in vars(user_config):
-                delattr(user_config, "CONFIG_PATH")
-        else:
-            user_config.CONFIG_PATH = saved_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        assert result.success is True, result
+        assert "magic is 4242" in result.text
+        assert len(agent_requests) == 2
+        assert result.tokens >= 15 * len(agent_requests)
 
     def test_success_returns_summary_cost_tokens_steps(self) -> None:
-        """A successful task returns the parsed summary and metrics."""
+        """A successful task returns the model's summary and the usage its replies reported.
 
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            self_agent.total_tokens_used = 1234
-            self_agent.budget_used = 0.4567
-            self_agent.total_steps = 7
-            raw = (
-                "success: true\n"
-                "is_continue: false\n"
-                "summary: API test done\n"
-            )
-            printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            if printer is not None:
-                printer.print(
-                    raw,
-                    type="result",
-                    step_count=7,
-                    total_tokens=1234,
-                    cost="$0.4567",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
+        The real agent runs on the scripted stand-in model, whose every
+        reply reports 1200 prompt and 34 completion tokens: the tokens,
+        steps and cost of the result are the ones those replies add up to.
+        """
+        model = _ScriptedModel([], summary="<p>API test done</p>", usage=(1200, 34))
+        self.respond = model
         result = sorcar.run(
             "say hi",
             work_dir=self.repo,
@@ -197,10 +274,11 @@ class SorcarRunApiTest(unittest.TestCase):
             timeout=60,
         )
         assert result.success is True
-        assert result.text == "API test done"
-        assert result.tokens == 1234
-        assert result.steps == 7
-        assert abs(result.cost - 0.4567) < 1e-9
+        assert result.text == "<p>API test done</p>"
+        tokens, steps, cost = model.expected_metrics()
+        assert (tokens, steps) == (1234, 1) and cost > 0
+        assert (result.tokens, result.steps) == (tokens, steps), result
+        assert abs(result.cost - cost) < 1e-9, result
         assert result.task_id
         assert result.chat_id
         assert _task_chat_id(result.task_id) == result.chat_id
@@ -214,39 +292,23 @@ class SorcarRunApiTest(unittest.TestCase):
             endpoint_file=self.endpoint_file,
             timeout=60,
         )
-        assert (both.success, both.text) == (True, "API test done")
-        assert (both.tokens, both.steps) == (2 * 1234, 2 * 7)
-        assert abs(both.cost - 2 * 0.4567) < 1e-9
+        assert (both.success, both.text) == (True, "<p>API test done</p>")
+        assert len(model.requests) == 3
+        assert (both.tokens, both.steps) == (2 * tokens, 2 * steps), both
+        assert abs(both.cost - 2 * cost) < 1e-9, both
         assert both.task_id not in ("", result.task_id)
 
     def test_failure_returns_not_success_with_metrics(self) -> None:
         """A failing agent yields ``success=False`` plus its usage.
 
-        Mirrors :meth:`RelentlessAgent.run`'s error contract: on a
-        non-recoverable failure it broadcasts a terminal ``result``
-        event carrying the error YAML and its usage counters, then
-        returns that YAML to the task runner.
+        The scripted model ends the real agent's run with a failed
+        ``finish``: the terminal ``result`` event carries the failure
+        and the usage counters of the model's reply.
         """
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            self_agent.total_tokens_used = 55
-            self_agent.budget_used = 0.0123
-            self_agent.total_steps = 3
-            raw = "success: false\nis_continue: false\nsummary: boom\n"
-            printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            if printer is not None:
-                printer.print(
-                    raw,
-                    type="result",
-                    step_count=3,
-                    total_tokens=55,
-                    cost="$0.0123",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
+        model = _ScriptedModel(
+            [("finish", {"success": "false", "summary_in_html": "<p>boom</p>"})], usage=(50, 5)
+        )
+        self.respond = model
         result = sorcar.run(
             "explode please",
             work_dir=self.repo,
@@ -254,10 +316,11 @@ class SorcarRunApiTest(unittest.TestCase):
             timeout=60,
         )
         assert result.success is False
-        assert result.text == "boom"
-        assert result.tokens == 55
-        assert result.steps == 3
-        assert abs(result.cost - 0.0123) < 1e-9
+        assert result.text == "<p>boom</p>"
+        tokens, steps, cost = model.expected_metrics()
+        assert (tokens, steps) == (55, 1) and cost > 0
+        assert (result.tokens, result.steps) == (tokens, steps), result
+        assert abs(result.cost - cost) < 1e-9, result
         assert result.task_id
         assert result.chat_id
         assert _task_chat_id(result.task_id) == result.chat_id
@@ -266,37 +329,13 @@ class SorcarRunApiTest(unittest.TestCase):
         """Passing ``chat_id`` runs the task on that chat with context.
 
         The second run must (a) report the SAME ``chat_id`` it was
-        given, (b) persist its task row under that chat, and (c) build
-        its agent prompt from the first task's recorded task/result
-        pair — proving the daemon truly continued the chat rather than
-        minting a fresh session.
+        given, (b) persist its task row under that chat, and (c) send
+        the model a prompt built from the first task's recorded
+        task/result pair — proving the daemon truly continued the chat
+        rather than minting a fresh session.
         """
-        prompts_seen: list[str] = []
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            prompts_seen.append(str(kwargs.get("prompt_template", "")))
-            self_agent.total_tokens_used = 10
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = (
-                "success: true\n"
-                "is_continue: false\n"
-                "summary: first answer marker\n"
-            )
-            printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            if printer is not None:
-                printer.print(
-                    raw,
-                    type="result",
-                    step_count=1,
-                    total_tokens=10,
-                    cost="$0.0010",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
+        model = _ScriptedModel([], summary="first answer marker")
+        self.respond = model
         first = sorcar.run(
             "remember the magic word xyzzy",
             work_dir=self.repo,
@@ -316,9 +355,10 @@ class SorcarRunApiTest(unittest.TestCase):
         assert second.chat_id == first.chat_id
         assert second.task_id and second.task_id != first.task_id
         assert _task_chat_id(second.task_id) == first.chat_id
-        assert len(prompts_seen) == 2
-        assert "remember the magic word xyzzy" in prompts_seen[1]
-        assert "first answer marker" in prompts_seen[1]
+        first_prompt, second_prompt = (request_text(request) for request in model.received)
+        assert "first answer marker" not in first_prompt  # nothing but the first run says it
+        assert "remember the magic word xyzzy" in second_prompt
+        assert "first answer marker" in second_prompt
 
     def _raw_daemon_run(
         self,
@@ -345,42 +385,7 @@ class SorcarRunApiTest(unittest.TestCase):
             The task's last ``result`` event, or ``None`` when the
             task produced none.
         """
-        tab_id = f"raw-{uuid.uuid4().hex}"
-        ws = local_endpoint.connect(Path(self.endpoint_file), open_timeout=60)
-        try:
-            cmd = {
-                "type": "run",
-                "prompt": "raw client task",
-                "tabId": tab_id,
-                "taskId": uuid.uuid4().hex,
-                "workDir": self.repo,
-                "model": "",
-                "seaPath": sea_path,
-                **(extra_cmd or {}),
-            }
-            ws.send(json.dumps(cmd))
-            started = False
-            result_event: dict[str, Any] | None = None
-            while True:
-                event = json.loads(ws.recv(timeout=60))
-                if events_out is not None and event.get("tabId") == tab_id:
-                    events_out.append(event)
-                if event.get("type") == "result":
-                    # Each test runs its task alone on a private
-                    # daemon, so any result event seen here belongs to
-                    # this run (a failure before the agent publishes a
-                    # task-history row is keyed by tabId, a success by
-                    # taskId).
-                    result_event = event
-                    continue
-                if event.get("tabId") != tab_id or event.get("type") != "status":
-                    continue
-                if event.get("running"):
-                    started = True
-                elif started:
-                    return result_event
-        finally:
-            ws.close()
+        return self.raw_run({"seaPath": sea_path, **(extra_cmd or {})}, events_out)
 
     def _write_agent_script(self, name: str, content: str) -> str:
         """Write a SEA under the test tmpdir and return its path.
@@ -400,13 +405,23 @@ class SorcarRunApiTest(unittest.TestCase):
         """The tools returned by the SEA's ``tools()`` become agent tools.
 
         The daemon must import the client-supplied SEA itself
-        (no serialization by the client), hand the run its ``tools()``
-        as the tools hook, and that hook must return every function
-        AS-IS: original
-        object identity semantics (docstring, exact signature
-        including keyword-only markers and the return annotation),
-        native return values (an ``int`` stays an ``int`` — no string
-        round trip), and execution in the daemon's task thread.
+        (no serialization by the client) and the real agent must offer
+        every function its ``tools()`` adds to the model AS-IS, after
+        the built-in tools and in the SEA's order: the docstring and the
+        exact signature (defaults, keyword-only parameters) make the
+        schema the model gets, the model's calls run the functions with
+        the arguments it sent, in the daemon's task thread, and their
+        return values come back as the tool results.
+
+        AS-IS is read off the tools the real agent runs its calls with
+        (its ``function_map``, copied where ``_tools_for_call`` hands it
+        to the executor, nothing replaced): each is the very function
+        the SEA's module defines, with its docstring, its keyword-only
+        marker and its return annotation.  ``magic_number`` notes its
+        own calls and the value it returns: the executor called it
+        once, with the ``int`` the model sent, and the callable the
+        agent held gives its native value back (an ``int`` stays an
+        ``int``; the string round trip is the executor's alone).
         """
         tools_path = self._write_agent_script(
             "my_tools.py",
@@ -428,6 +443,9 @@ class SorcarRunApiTest(unittest.TestCase):
                 return f"21{unit} in {city}{note}"
 
 
+            invocations = []
+
+
             def magic_number(seed: int, factor: int = 2) -> int:
                 """Multiply a seed.
 
@@ -435,7 +453,9 @@ class SorcarRunApiTest(unittest.TestCase):
                     seed: The seed.
                     factor: The factor.
                 """
-                return seed * factor
+                result = seed * factor
+                invocations.append((seed, factor, result))
+                return result
 
 
             def which_thread() -> str:
@@ -451,39 +471,37 @@ class SorcarRunApiTest(unittest.TestCase):
 
             ''',
         )
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            tools = {t.__name__: t for t in _sea_tools(self_agent)}
-            seen["names"] = sorted(tools)
-            temp = tools["get_temperature"]
-            seen["doc"] = inspect.getdoc(temp)
-            seen["signature"] = str(inspect.signature(temp))
-            seen["r1"] = temp("Paris")
-            seen["r2"] = temp(city="Berlin", unit="F", note="!")
-            seen["r3"] = tools["magic_number"](seed=20)
-            seen["thread"] = tools["which_thread"]()
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = "success: true\nis_continue: false\nsummary: tools ok\n"
-            kwargs["printer"].print(
-                raw, type="result", step_count=1, total_tokens=1, cost="$0.0010",
-            )
-            return raw
-
-        self._parent_class.run = stub_run
-        result = sorcar.run(
-            "use my tools",
-            work_dir=self.repo,
-            sea_path=tools_path,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
+        sea_tools = ["get_temperature", "magic_number", "which_thread"]
+        model = _ScriptedModel(
+            [
+                ("get_temperature", {"city": "Paris"}),
+                ("get_temperature", {"city": "Berlin", "unit": "F", "note": "!"}),
+                ("magic_number", {"seed": 20}),
+                ("which_thread", {}),
+            ],
+            summary="<p>tools ok</p>",
+            marker="use my tools",
         )
+        self.respond = model
+        held: list[dict[str, Any]] = []
+        with Pause(KISSAgent._tools_for_call.__code__, partial(_noted_tools, held)):
+            result = sorcar.run(
+                "use my tools",
+                work_dir=self.repo,
+                sea_path=tools_path,
+                endpoint_file=self.endpoint_file,
+                timeout=60,
+            )
         assert result.success is True
-        assert result.text == "tools ok"
-        assert seen["names"] == ["get_temperature", "magic_number", "which_thread"]
-        assert seen["doc"] == (
+        assert result.text == "<p>tools ok</p>"
+        # One copy per call the model made, the ``finish`` included, all of the same tools.
+        registered = held[0]
+        assert len(held) == 5 and all(tools == registered for tools in held), held
+        for name in sea_tools:
+            # The registered object is the SEA module's own function, not a wrapper.
+            assert registered[name].__globals__[name] is registered[name], name
+        assert registered["get_temperature"].__code__.co_filename == tools_path
+        assert inspect.getdoc(registered["get_temperature"]) == (
             "Return the current temperature of a city.\n"
             "\n"
             "Args:\n"
@@ -491,13 +509,42 @@ class SorcarRunApiTest(unittest.TestCase):
             "    unit: Temperature unit to report.\n"
             "    note: Optional note echoed back."
         )
-        assert seen["signature"] == (
+        assert str(inspect.signature(registered["get_temperature"])) == (
             "(city: str, unit: str = 'C', *, note: str = '') -> str"
         )
-        assert seen["r1"] == "21C in Paris"
-        assert seen["r2"] == "21F in Berlin!"
-        assert seen["r3"] == 40
-        assert seen["thread"] != threading.current_thread().name
+        invocations = registered["magic_number"].__globals__["invocations"]
+        (invocation,) = invocations
+        assert invocation == (20, 2, 40) and [type(value) for value in invocation] == [int] * 3
+        # The callable the agent held returns the native value, the one it notes.
+        native = registered["magic_number"](21)
+        assert (type(native), native) == (int, 42) and invocations[-1] == (21, 2, 42)
+        assert invocations[-1][2] is native
+        offered = tool_names(model.requests[0])
+        assert "Bash" in offered and "finish" in offered, offered
+        assert [name for name in offered if name not in ("Bash", "finish")][-3:] == sea_tools
+        (schema,) = [
+            tool["function"]
+            for tool in model.requests[0]["tools"]
+            if tool["function"]["name"] == "get_temperature"
+        ]
+        assert schema["description"] == "Return the current temperature of a city."
+        assert schema["parameters"] == {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "Name of the city to look up."},
+                "unit": {"type": "string", "description": "Temperature unit to report."},
+                "note": {"type": "string", "description": "Optional note echoed back."},
+            },
+            "required": ["city"],
+        }
+        paris, berlin, magic, thread = model.tool_results()
+        assert paris == "21C in Paris"
+        assert berlin == "21F in Berlin!"
+        assert magic == "40"
+        assert thread != threading.current_thread().name
+        tokens, steps, _cost = model.expected_metrics()
+        assert (tokens, steps) == (75, 5)
+        assert (result.tokens, result.steps) == (tokens, steps), result
 
     def test_add_to_tools_selects_exactly_the_returned_functions(self) -> None:
         """The SEA's ``tools()`` alone decides which functions become tools.
@@ -551,21 +598,8 @@ class SorcarRunApiTest(unittest.TestCase):
 
             ''',
         )
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen["names"] = [t.__name__ for t in _sea_tools(self_agent)]
-            seen["append_basic_tools"] = self_agent._append_basic_tools
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = "success: true\nis_continue: false\nsummary: done\n"
-            kwargs["printer"].print(
-                raw, type="result", step_count=1, total_tokens=1, cost="$0.0010",
-            )
-            return raw
-
-        self._parent_class.run = stub_run
+        model = _ScriptedModel([("also_good", {"y": 7}), ("good", {})])
+        self.respond = model
         result = sorcar.run(
             "use the selected tools",
             work_dir=self.repo,
@@ -574,8 +608,11 @@ class SorcarRunApiTest(unittest.TestCase):
             timeout=60,
         )
         assert result.success is True
-        assert seen["names"] == ["also_good", "good"]
-        assert seen["append_basic_tools"] is False
+        # No basic tool (Bash, Read, ...) and no unreturned function is offered.
+        assert [tool_names(request) for request in model.requests] == [
+            ["finish", "also_good", "good"]
+        ] * 3
+        assert model.tool_results() == ["7", "a"]
 
     def test_agent_script_relative_path_resolved_by_client(self) -> None:
         """A relative path is resolved by the CLIENT before sending.
@@ -608,64 +645,34 @@ class SorcarRunApiTest(unittest.TestCase):
 
             ''',
         )
-        seen: dict[str, Any] = {}
+        model = _ScriptedModel([("greet", {"name": "bob"})], marker="greet bob")
+        self.respond = model
+        # Only the client runs in the SEA's directory: the daemon, on this
+        # process's thread, keeps a cwd where the relative name is missing.
+        assert not Path("rel_tools.py").exists()
+        client = subprocess.run(
+            [sys.executable, "-c", _RELATIVE_SEA_CLIENT, self.repo, self.endpoint_file],
+            cwd=self.tmpdir,
+            env=source_pinned_env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert client.stdout.strip() == "True", client
+        assert model.tool_results() == ["hi bob"]
 
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            (tool,) = _sea_tools(self_agent)
-            seen["result"] = tool(name="bob")
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = "success: true\nis_continue: false\nsummary: done\n"
-            kwargs["printer"].print(
-                raw, type="result", step_count=1, total_tokens=1, cost="$0.0010",
-            )
-            return raw
-
-        self._parent_class.run = stub_run
-        old_cwd = os.getcwd()
-        os.chdir(self.tmpdir)
-        try:
-            result = sorcar.run(
-                "greet bob",
-                work_dir=self.repo,
-                sea_path="rel_tools.py",
-                endpoint_file=self.endpoint_file,
-                timeout=60,
-            )
-        finally:
-            os.chdir(old_cwd)
-        assert result.success is True
-        assert seen["result"] == "hi bob"
-
-    def _run_with_agent_script(self, tools_path: str, seen: dict[str, Any]) -> None:
-        """Run one stubbed task with *tools_path* and record its tools.
-
-        Installs a stub agent that appends the received tool names to
-        ``seen["tool_lists"]`` and stores the tools themselves in
-        ``seen["tools"]``, then drives one successful
-        :func:`kiss.server.sorcar.run` with
-        ``sea_path=tools_path``.
+    def _run_with_agent_script(self, tools_path: str, tool: str) -> str:
+        """Run one successful task whose model calls the SEA's *tool*; return the tool's result.
 
         Args:
-            tools_path: Path of the SEA to pass to ``run``.
-            seen: Cross-thread recording dict, mutated in place.
+            tools_path: Path of the SEA to pass to :func:`kiss.server.sorcar.run`.
+            tool: Name of the argument-less SEA tool the scripted model calls.
+
+        Returns:
+            The tool result the real agent sent back to the model.
         """
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            tools = _sea_tools(self_agent)
-            seen.setdefault("tool_lists", []).append([t.__name__ for t in tools])
-            seen["tools"] = tools
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = "success: true\nis_continue: false\nsummary: done\n"
-            kwargs["printer"].print(
-                raw, type="result", step_count=1, total_tokens=1, cost="$0.0010",
-            )
-            return raw
-
-        self._parent_class.run = stub_run
+        model = _ScriptedModel([(tool, {})], marker="use the SEA's tools")
+        self.respond = model
         result = sorcar.run(
             "use the SEA's tools",
             work_dir=self.repo,
@@ -674,6 +681,8 @@ class SorcarRunApiTest(unittest.TestCase):
             timeout=60,
         )
         assert result.success is True
+        (text,) = model.tool_results()
+        return text
 
     def test_edited_agent_script_reloads_fresh_code(self) -> None:
         """A run always sees the SEA's CURRENT code.
@@ -685,49 +694,28 @@ class SorcarRunApiTest(unittest.TestCase):
         compile the source directly, and must not litter the caller's
         directory with ``__pycache__``.
         """
-        tools_path = self._write_agent_script(
-            "editable_tools.py",
-            '''
+        source = '''
             from kiss.agents.seas.base.base_sea import BaseSea
 
             def version() -> str:
                 """Report the SEA version."""
-                return "ONE"
+                return "VERSION"
 
 
             class Sea(BaseSea):
                 def tools(self, tools):
                     """Return the tools the agent may call."""
                     return tools + [version]
-
-
-            ''',
-        )
-        seen: dict[str, Any] = {}
-        self._run_with_agent_script(tools_path, seen)
-        (v1,) = seen["tools"]
-        assert v1() == "ONE"
-        self._write_agent_script(
-            "editable_tools.py",
             '''
-            from kiss.agents.seas.base.base_sea import BaseSea
-
-            def version() -> str:
-                """Report the SEA version."""
-                return "TWO"
-
-
-            class Sea(BaseSea):
-                def tools(self, tools):
-                    """Return the tools the agent may call."""
-                    return tools + [version]
-
-
-            ''',
-        )
-        self._run_with_agent_script(tools_path, seen)
-        (v2,) = seen["tools"]
-        assert v2() == "TWO"
+        tools_path = self._write_agent_script("editable_tools.py", source.replace("VERSION", "ONE"))
+        assert self._run_with_agent_script(tools_path, "version") == "ONE"
+        first = os.stat(tools_path)
+        self._write_agent_script("editable_tools.py", source.replace("VERSION", "TWO"))
+        # The edit lands in the same (mtime, size) a bytecode cache keys on.
+        os.utime(tools_path, ns=(first.st_atime_ns, first.st_mtime_ns))
+        second = os.stat(tools_path)
+        assert (second.st_mtime_ns, second.st_size) == (first.st_mtime_ns, first.st_size)
+        assert self._run_with_agent_script(tools_path, "version") == "TWO"
         assert not (Path(self.tmpdir) / "__pycache__").exists()
 
     def test_misbehaving_tool_getter_fails_task(self) -> None:
@@ -740,9 +728,9 @@ class SorcarRunApiTest(unittest.TestCase):
         the task stops with an ``SeaError`` diagnostic and the
         agent never runs.  A ``tools()`` that raises, returns a
         non-list (e.g. a file path) or non-callable entries is caught
-        when the run builds its toolset (the hook the daemon hands the
-        run raises the diagnostic), so the stubbed run applies the
-        hook the way ``perform_task`` does and must never get past it.
+        when the real run builds its toolset (the hook the daemon hands
+        the run raises the diagnostic), so the run fails before the
+        model is sent a single request, of whatever kind.
         """
         no_sea_class = self._write_agent_script(
             "not_callable_add_to_tools.py",
@@ -804,15 +792,8 @@ class SorcarRunApiTest(unittest.TestCase):
 
             ''',
         )
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen.setdefault("hooks", []).append(self_agent._tools_hook is not None)
-            names = [t.__name__ for t in _sea_tools(self_agent)]
-            seen.setdefault("tool_lists", []).append(names)
-            raise AssertionError("agent must not run with a broken SEA")
-
-        self._parent_class.run = stub_run
+        model = _ScriptedModel([])
+        self.respond = model
         for sea_path, diagnostic in (
             (no_sea_class, "must define exactly one subclass of BaseSea"),
             (bad_profile, "settings()['tool_profile'] must be str, got int"),
@@ -822,27 +803,25 @@ class SorcarRunApiTest(unittest.TestCase):
             assert result_event["success"] is False, f"for {sea_path!r}"
             assert "SeaError" in result_event["text"], f"for {sea_path!r}"
             assert diagnostic in result_event["text"], f"for {sea_path!r}"
-        assert "hooks" not in seen, "the agent must not run with a broken SEA"
-        for sea_path, diagnostic in (
-            (raising_getter, "tools() of SEA"),
-            (raising_getter, "raised: RuntimeError: boom in add_to_tools"),
-            (bad_return, "must return a list of tool callables (not a file path), got str"),
-            (non_callable_entry, "must return a list of tool callables"),
+        assert model.received == [], "the agent must not run with a broken SEA"
+        for sea_path, diagnostics in (
+            (raising_getter, ("tools() of SEA", "raised: RuntimeError: boom in add_to_tools")),
+            (bad_return, ("must return a list of tool callables (not a file path), got str",)),
+            (non_callable_entry, ("must return a list of tool callables",)),
         ):
-            seen.clear()
             events: list[dict[str, Any]] = []
             self._raw_daemon_run(sea_path, events_out=events)
-            assert seen["hooks"] == [True], f"for {sea_path!r}"
-            assert "tool_lists" not in seen, f"the hook must raise for {sea_path!r}"
+            assert model.received == [], f"the hook must raise for {sea_path!r}"
             # The run ends as a failed task (a ``task_error`` event
             # carrying the diagnostic) whose persisted result carries
             # the diagnostic too.
             (end_event,) = [e for e in events if e.get("type") == "task_error"]
-            assert diagnostic in end_event["text"], f"for {sea_path!r}: {end_event!r}"
             (task_id,) = {e["taskId"] for e in events if e.get("type") == "task_settings"}
             (row,) = [r for r in _persistence._load_history() if r["id"] == task_id]
             assert "Task failed" in str(row["result"]), f"for {sea_path!r}: {row!r}"
-            assert diagnostic in str(row["result"]), f"for {sea_path!r}: {row!r}"
+            for diagnostic in diagnostics:
+                assert diagnostic in end_event["text"], f"for {sea_path!r}: {end_event!r}"
+                assert diagnostic in str(row["result"]), f"for {sea_path!r}: {row!r}"
 
     def test_sys_exit_in_agent_script_fails_task_with_diagnostic(self) -> None:
         """A SEA calling ``sys.exit()`` fails the task loudly.
@@ -866,29 +845,24 @@ class SorcarRunApiTest(unittest.TestCase):
                 return ""
             ''',
         )
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen.setdefault("tool_lists", []).append(
-                [t.__name__ for t in kwargs.get("tools") or []],
+        model = _ScriptedModel([])
+        self.respond = model
+        runs: list[dict[str, Any]] = []
+        with Pause(RelentlessAgent.run.__code__, partial(logged, runs)):
+            result = sorcar.run(
+                "use the broken SEA",
+                work_dir=self.repo,
+                sea_path=tools_path,
+                endpoint_file=self.endpoint_file,
+                timeout=60,
             )
-            raise AssertionError("agent must not run with a broken SEA")
-
-        self._parent_class.run = stub_run
-        result = sorcar.run(
-            "use the broken SEA",
-            work_dir=self.repo,
-            sea_path=tools_path,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-        )
         assert result.success is False
         assert "SeaError" in result.text
         assert "SystemExit" in result.text
         # The diagnostic quotes the resolved path with repr() (doubled
         # backslashes on Windows, /private/var on macOS).
         assert repr(str(Path(tools_path).resolve())) in result.text
-        assert "tool_lists" not in seen
+        assert runs == [] and model.received == [], "the agent must not run with a broken SEA"
 
     def test_broken_agent_script_stops_task_with_diagnostic(self) -> None:
         """A broken ``seaPath`` fails the task with a diagnostic error.
@@ -899,7 +873,8 @@ class SorcarRunApiTest(unittest.TestCase):
         must stop the task with a failed result whose text carries the
         loader's diagnostic — never invoke the agent — and stay alive
         for later tasks.  An absent SEA (``None``) still runs
-        the task normally with no extra tools.
+        the task normally with no extra tools: the model is offered
+        the tools of a run that names no SEA.
         """
         raising = self._write_agent_script(
             "raising_tools.py",
@@ -908,40 +883,28 @@ class SorcarRunApiTest(unittest.TestCase):
         broken = self._write_agent_script("broken_tools.py", "def broken(:\n")
         not_py = str(Path(self.tmpdir) / "tools.txt")
         Path(not_py).write_text("not python\n")
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen.setdefault("tool_lists", []).append(
-                [t.__name__ for t in kwargs.get("tools") or []],
-            )
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = "success: true\nis_continue: false\nsummary: done\n"
-            kwargs["printer"].print(
-                raw, type="result", step_count=1, total_tokens=1, cost="$0.0010",
-            )
-            return raw
-
-        self._parent_class.run = stub_run
-        for sea_path, diagnostic in (
-            (42, "path string"),
-            (str(Path(self.tmpdir) / "nowhere.py"), "not an existing"),
-            (self.tmpdir, "not an existing"),
-            (not_py, "not an existing"),
-            (raising, "RuntimeError: boom at import"),
-            (broken, "SyntaxError"),
-        ):
-            result_event = self._raw_daemon_run(sea_path)
-            assert result_event is not None, f"no result for {sea_path!r}"
-            assert result_event["success"] is False, f"for {sea_path!r}"
-            assert "SeaError" in result_event["text"], f"for {sea_path!r}"
-            assert diagnostic in result_event["text"], f"for {sea_path!r}"
-        assert "tool_lists" not in seen
-        result_event = self._raw_daemon_run(None)
+        model = _ScriptedModel([])
+        self.respond = model
+        runs: list[dict[str, Any]] = []
+        with Pause(RelentlessAgent.run.__code__, partial(logged, runs)):
+            for sea_path, diagnostic in (
+                (42, "path string"),
+                (str(Path(self.tmpdir) / "nowhere.py"), "not an existing"),
+                (self.tmpdir, "not an existing"),
+                (not_py, "not an existing"),
+                (raising, "RuntimeError: boom at import"),
+                (broken, "SyntaxError"),
+            ):
+                result_event = self._raw_daemon_run(sea_path)
+                assert result_event is not None, f"no result for {sea_path!r}"
+                assert result_event["success"] is False, f"for {sea_path!r}"
+                assert "SeaError" in result_event["text"], f"for {sea_path!r}"
+                assert diagnostic in result_event["text"], f"for {sea_path!r}"
+            assert runs == [] and model.received == []
+            result_event = self._raw_daemon_run(None)
         assert result_event is not None
         assert result_event["success"] is True
-        assert seen["tool_lists"] == [[]]
+        assert [run["tools"] or [] for run in runs] == [[]]
         result = sorcar.run(
             "still alive?",
             work_dir=self.repo,
@@ -949,94 +912,67 @@ class SorcarRunApiTest(unittest.TestCase):
             timeout=60,
         )
         assert result.success is True
-
-    def test_invalid_sea_path_raises_value_error(self) -> None:
-        """Invalid ``sea_path`` values are rejected before connecting.
-
-        ``endpoint_file`` names a nonexistent file, so reaching the
-        connect stage would raise ``ConnectionError`` instead of the
-        expected ``ValueError`` — proving validation is pre-connect.
-        """
-        missing_endpoint = str(Path(self.tmpdir) / "nowhere.json")
-
-        def a_tool(x: str) -> str:
-            """Echo.
-
-            Args:
-                x: Value to echo.
-            """
-            return x
-
-        cases: list[Any] = [
-            42,
-            [a_tool],
-            str(Path(self.tmpdir) / "nowhere.py"),
-            self.tmpdir,
-            str(Path(self.tmpdir) / "tools.txt"),
-        ]
-        Path(self.tmpdir, "tools.txt").write_text("not python\n")
-        for sea_path in cases:
-            with self.assertRaises(ValueError):
-                sorcar.run(
-                    "hello",
-                    sea_path=sea_path,
-                    endpoint_file=missing_endpoint,
-                    timeout=5,
-                )
+        absent, plain = (tool_names(request) for request in model.received)
+        assert absent == plain and "finish" in plain
 
     def test_per_task_overrides_forwarded(self) -> None:
         """``max_budget`` / ``model_config`` / ``use_web_tools`` /
         ``use_memory`` / ``compaction`` / ``is_parallel`` reach the
-        daemon-built agent."""
-        seen: dict[str, Any] = {}
+        daemon-built agent.
 
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen["max_budget"] = kwargs.get("max_budget")
-            seen["model_config"] = kwargs.get("model_config")
-            seen["compaction"] = kwargs.get("compaction", "MISSING")
-            seen["web_tools"] = getattr(self_agent, "_use_web_tools", None)
-            seen["is_parallel"] = getattr(self_agent, "_is_parallel", None)
-            seen["use_memory"] = getattr(
-                self_agent, "_use_memory_override", "MISSING",
+        The real run shows them: its one request goes to the endpoint
+        ``model_config`` names instead of the daemon's default one, and
+        offers no web tool, no memory tool and no ``run_parallel``.  The
+        budget, the compaction switch and the memory decision (no
+        ``MemoryTools`` built for an explicit False) are read where the
+        real agent run is entered.
+        """
+        default = _ScriptedModel([])
+        self.respond = default
+        named = _ScriptedModel([], summary="<p>from the named endpoint</p>")
+        endpoint = StandInModelServer(named)
+        self.addCleanup(endpoint.stop)
+        runs: list[dict[str, Any]] = []
+        with Pause(RelentlessAgent.run.__code__, partial(_noted_run, runs)):
+            result = sorcar.run(
+                "apply overrides",
+                work_dir=self.repo,
+                endpoint_file=self.endpoint_file,
+                timeout=60,
+                max_budget=2.5,
+                model_config={"base_url": endpoint.url},
+                use_web_tools=False,
+                use_memory=False,
+                compaction=False,
+                is_parallel=False,
             )
-            # Recorded DURING the run, before SorcarAgent.run's finally
-            # clears it: with the explicit False below the memory
-            # decision must have built NO MemoryTools.
-            seen["memory_tools"] = getattr(
-                self_agent, "_memory_tools", "MISSING",
+            # The other value of the switch, in a run of its own on the default endpoint.
+            parallel = sorcar.run(
+                "apply the parallel override",
+                work_dir=self.repo,
+                endpoint_file=self.endpoint_file,
+                timeout=60,
+                is_parallel=True,
             )
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:
-                printer.print(
-                    raw, type="result", step_count=1,
-                    total_tokens=1, cost="$0.0001",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
-        result = sorcar.run(
-            "apply overrides",
-            work_dir=self.repo,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-            max_budget=2.5,
-            model_config={"base_url": "http://localhost:9999/v1"},
-            use_web_tools=False,
-            use_memory=False,
-            compaction=False,
-            is_parallel=True,
-        )
-        assert result.success is True
-        assert seen["max_budget"] == 2.5
-        assert seen["model_config"] == {
-            "base_url": "http://localhost:9999/v1",
-        }
-        assert seen["web_tools"] is False
-        assert seen["is_parallel"] is True
-        assert seen["use_memory"] is False
-        assert seen["memory_tools"] is None
-        assert seen["compaction"] is False
+        assert (result.success, result.text) == (True, "<p>from the named endpoint</p>")
+        assert parallel.success is True
+        run, parallel_run = runs
+        assert parallel_run["is_parallel"] is True
+        assert run["max_budget"] == 2.5
+        assert run["model_config"] == {"base_url": endpoint.url}
+        assert run["web_tools"] is False
+        assert run["is_parallel"] is False
+        assert run["use_memory"] is False
+        assert run["memory_tools"] is None
+        assert run["compaction"] is False
+        (request,) = named.received
+        offered = set(tool_names(request))
+        assert "Bash" in offered
+        assert not offered & {"go_to_url", "memory_search", "run_parallel"}, offered
+        # The first run went to the named endpoint alone: the default one got the second.
+        (request,) = default.received
+        assert "apply the parallel override" in request_text(request)
+        assert "run_parallel" in tool_names(request)
 
     def test_malformed_override_fields_ignored(self) -> None:
         """Malformed override fields fall back to the daemon config.
@@ -1044,46 +980,42 @@ class SorcarRunApiTest(unittest.TestCase):
         The daemon treats the ``run`` command as untrusted input: a
         boolean ``maxBudget``, a non-dict ``modelConfig``, a
         non-boolean ``useWebTools``, and a non-boolean ``useMemory`` are
-        ignored rather than applied or crashing the task thread.
+        ignored rather than applied or crashing the task thread: the
+        real run succeeds on the daemon's default endpoint, with the web
+        tools of the config default.
         """
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen["max_budget"] = kwargs.get("max_budget")
-            seen["model_config"] = kwargs.get("model_config")
-            seen["compaction"] = kwargs.get("compaction", "MISSING")
-            seen["web_tools"] = getattr(self_agent, "_use_web_tools", None)
-            seen["use_memory"] = getattr(
-                self_agent, "_use_memory_override", "MISSING",
+        model = _ScriptedModel([])
+        self.respond = model
+        runs: list[dict[str, Any]] = []
+        with Pause(RelentlessAgent.run.__code__, partial(_noted_run, runs)):
+            result_event = self._raw_daemon_run(
+                "",
+                extra_cmd={
+                    "maxBudget": True,
+                    "modelConfig": "junk",
+                    "useWebTools": "yes",
+                    "useMemory": "yes",
+                    "compaction": "no",
+                },
             )
-            return "success: true\nis_continue: false\nsummary: ok\n"
-
-        self._parent_class.run = stub_run
-        self._raw_daemon_run(
-            "",
-            extra_cmd={
-                "maxBudget": True,
-                "modelConfig": "junk",
-                "useWebTools": "yes",
-                "useMemory": "yes",
-                "compaction": "no",
-            },
-        )
-        assert isinstance(seen["max_budget"], float)
-        assert seen["max_budget"] > 0, "config default budget must apply"
-        assert seen["model_config"] is None or isinstance(
-            seen["model_config"], dict,
+        assert result_event is not None and result_event["success"] is True, result_event
+        (run,) = runs
+        assert isinstance(run["max_budget"], float)
+        assert run["max_budget"] > 0, "config default budget must apply"
+        assert run["model_config"] is None or isinstance(
+            run["model_config"], dict,
         ), "malformed modelConfig must not reach the agent"
-        assert seen["model_config"] != "junk"
-        assert seen["web_tools"] is True, "config default web tools apply"
-        assert seen["use_memory"] is None, (
+        assert run["web_tools"] is True, "config default web tools apply"
+        assert run["use_memory"] is None, (
             "a malformed useMemory means no per-run override — the agent "
             "falls back to the persisted setting"
         )
-        assert seen["compaction"] is True, (
+        assert run["compaction"] is True, (
             "only an explicit false turns compaction off: a malformed value "
             "leaves the run on its default"
         )
+        (request,) = model.received
+        assert "go_to_url" in tool_names(request)
 
     def test_classify_tasks_override_forwarded(self) -> None:
         """The per-run ``classify_tasks`` toggle reaches the classifier.
@@ -1095,31 +1027,14 @@ class SorcarRunApiTest(unittest.TestCase):
         Absent and malformed values mean "no override" (``None``), the
         same untrusted-input contract as ``useWebTools``.  The suite-wide
         ``KISS_DISABLE_TASK_CLASSIFIER=1`` kill switch keeps the real
-        ``classify_task_for_run`` from ever calling a model here, so
-        the full daemon pipeline runs with only the ``run`` stub.
+        ``classify_task_for_run`` (its calls are logged at their entry)
+        from ever calling a model here: the model hears one request a
+        task, the agent's own.
         """
-        seen_enabled: list[Any] = []
-        original_classify = SorcarAgent.classify_task_for_run
-
-        def recording_classify(
-            self_agent: Any, *args: Any, **kwargs: Any,
-        ) -> Any:
-            seen_enabled.append(kwargs.get("enabled"))
-            return original_classify(self_agent, *args, **kwargs)
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:
-                printer.print(
-                    raw, type="result", step_count=1,
-                    total_tokens=1, cost="$0.0001",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
-        SorcarAgent.classify_task_for_run = recording_classify  # type: ignore[assignment,method-assign]
-        try:
+        model = _ScriptedModel([])
+        self.respond = model
+        classified: list[dict[str, Any]] = []
+        with Pause(SorcarAgent.classify_task_for_run.__code__, partial(logged, classified)):
             for override in (False, True):
                 result = sorcar.run(
                     "task with a classification override",
@@ -1139,12 +1054,11 @@ class SorcarRunApiTest(unittest.TestCase):
             assert result.success is True
             # A malformed (non-boolean) classifyTasks is ignored.
             self._raw_daemon_run("", extra_cmd={"classifyTasks": "yes"})
-        finally:
-            SorcarAgent.classify_task_for_run = original_classify  # type: ignore[method-assign]
-        assert seen_enabled == [False, True, None, None], (
+        assert [call["enabled"] for call in classified] == [False, True, None, None], (
             "classify_tasks was not forwarded verbatim on the "
             "run → classify_task_for_run path"
         )
+        assert len(model.received) == 4
 
     def test_persisted_use_web_tools_setting_applies(self) -> None:
         """The settings panel's "Use web tools" checkbox binds the run.
@@ -1155,20 +1069,8 @@ class SorcarRunApiTest(unittest.TestCase):
         on the same daemon must beat the persisted setting.
         """
         user_config.save_config({"use_web_browser": False})
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen["web_tools"] = getattr(self_agent, "_use_web_tools", None)
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:
-                printer.print(
-                    raw, type="result", step_count=1,
-                    total_tokens=1, cost="$0.0001",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
+        model = _ScriptedModel([])
+        self.respond = model
         result = sorcar.run(
             "run under the persisted web-tools setting",
             work_dir=self.repo,
@@ -1176,7 +1078,8 @@ class SorcarRunApiTest(unittest.TestCase):
             timeout=60,
         )
         assert result.success is True
-        assert seen["web_tools"] is False, (
+        (request,) = model.received
+        assert "Bash" in tool_names(request) and "go_to_url" not in tool_names(request), (
             "the persisted use_web_browser=False setting never reached "
             "the agent"
         )
@@ -1189,7 +1092,8 @@ class SorcarRunApiTest(unittest.TestCase):
             timeout=60,
         )
         assert result.success is True
-        assert seen["web_tools"] is True, (
+        (_, request) = model.received
+        assert "go_to_url" in tool_names(request), (
             "the per-run use_web_tools=True override must beat the "
             "persisted setting"
         )
@@ -1205,48 +1109,35 @@ class SorcarRunApiTest(unittest.TestCase):
         caller ``system_instruction``).
         """
         user_config.save_config({"use_memory": False})
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen["use_memory"] = getattr(
-                self_agent, "_use_memory_override", "MISSING",
+        model = _ScriptedModel([])
+        self.respond = model
+        runs: list[dict[str, Any]] = []
+        with Pause(RelentlessAgent.run.__code__, partial(_noted_run, runs)):
+            result = sorcar.run(
+                "run under the persisted memory-off setting",
+                work_dir=self.repo,
+                endpoint_file=self.endpoint_file,
+                timeout=60,
             )
-            seen["memory_tools"] = getattr(
-                self_agent, "_memory_tools", "MISSING",
+            assert result.success is True
+            result = sorcar.run(
+                "run with an explicit per-run memory override",
+                work_dir=self.repo,
+                use_memory=True,
+                endpoint_file=self.endpoint_file,
+                timeout=60,
             )
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:
-                printer.print(
-                    raw, type="result", step_count=1,
-                    total_tokens=1, cost="$0.0001",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
-        result = sorcar.run(
-            "run under the persisted memory-off setting",
-            work_dir=self.repo,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-        )
-        assert result.success is True
-        assert seen["use_memory"] is None
-        assert seen["memory_tools"] is None, (
+            assert result.success is True
+        persisted, overridden = runs
+        persisted_tools, overridden_tools = (tool_names(request) for request in model.received)
+        assert persisted["use_memory"] is None
+        assert persisted["memory_tools"] is None and "memory_search" not in persisted_tools, (
             "the persisted use_memory=False setting never reached the "
             "agent"
         )
-
-        result = sorcar.run(
-            "run with an explicit per-run memory override",
-            work_dir=self.repo,
-            use_memory=True,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-        )
-        assert result.success is True
-        assert seen["use_memory"] is True
-        assert seen["memory_tools"] is not None, (
+        assert "Bash" in persisted_tools
+        assert overridden["use_memory"] is True
+        assert overridden["memory_tools"] is not None and "memory_search" in overridden_tools, (
             "the per-run use_memory=True override must beat the "
             "persisted setting and build the memory tools"
         )
@@ -1254,45 +1145,33 @@ class SorcarRunApiTest(unittest.TestCase):
     def test_custom_system_prompt_replaces_default(self) -> None:
         """A non-empty ``system_prompt`` replaces the SYSTEM.md prompt.
 
-        The custom prompt must become the BASE of the composed system
-        instructions the agent runs with (the default ``SYSTEM_PROMPT``
-        must not appear anywhere in them), and it must be stored on the
-        agent so the ``run_parallel`` fan-out forwards it to
-        sub-agents.
+        The custom prompt must become the BASE of the system
+        instructions the model gets from the real run (the default
+        ``SYSTEM_PROMPT`` must not appear anywhere in them), and it must
+        be stored on the agent so the ``run_parallel`` fan-out forwards
+        it to sub-agents.
         """
-        from kiss.core.base import SYSTEM_PROMPT
-
         custom = (
             "You are a terse haiku-only assistant.\n"
             "Answer every request with a single haiku."
         )
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen["system_prompt"] = kwargs.get("system_prompt")
-            seen["base_system_prompt"] = getattr(
-                self_agent, "_base_system_prompt", None,
+        model = _ScriptedModel([])
+        self.respond = model
+        runs: list[dict[str, Any]] = []
+        with Pause(RelentlessAgent.run.__code__, partial(_noted_run, runs)):
+            result = sorcar.run(
+                "say hi",
+                work_dir=self.repo,
+                endpoint_file=self.endpoint_file,
+                timeout=60,
+                system_prompt=custom,
             )
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:
-                printer.print(
-                    raw, type="result", step_count=1,
-                    total_tokens=1, cost="$0.0001",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
-        result = sorcar.run(
-            "say hi",
-            work_dir=self.repo,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-            system_prompt=custom,
-        )
         assert result.success is True
-        composed = seen["system_prompt"]
-        assert isinstance(composed, str)
+        (run,) = runs
+        (request,) = model.received
+        composed = system_text(request)
+        # The run's own instructions, with the agent's closing rules after them.
+        assert composed.startswith(run["system_prompt"])
         assert composed.startswith(custom), (
             "custom system prompt must be the base of the composed "
             "system instructions"
@@ -1300,63 +1179,41 @@ class SorcarRunApiTest(unittest.TestCase):
         assert SYSTEM_PROMPT not in composed, (
             "the default SYSTEM.md prompt must be replaced, not kept"
         )
-        assert seen["base_system_prompt"] == custom, (
+        assert run["base_system_prompt"] == custom, (
             "the override must be stored on the agent for sub-agent "
             "fan-out"
         )
 
     def test_empty_system_prompt_runs_as_usual(self) -> None:
         """An empty ``system_prompt`` keeps the default SYSTEM.md prompt."""
-        from kiss.core.base import SYSTEM_PROMPT
-
-        seen: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            seen["system_prompt"] = kwargs.get("system_prompt")
-            seen["base_system_prompt"] = getattr(
-                self_agent, "_base_system_prompt", None,
+        model = _ScriptedModel([])
+        self.respond = model
+        runs: list[dict[str, Any]] = []
+        with Pause(RelentlessAgent.run.__code__, partial(_noted_run, runs)):
+            result = sorcar.run(
+                "say hi",
+                work_dir=self.repo,
+                endpoint_file=self.endpoint_file,
+                timeout=60,
             )
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:
-                printer.print(
-                    raw, type="result", step_count=1,
-                    total_tokens=1, cost="$0.0001",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
-        result = sorcar.run(
-            "say hi",
-            work_dir=self.repo,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-        )
         assert result.success is True
-        composed = seen["system_prompt"]
-        assert isinstance(composed, str)
-        assert composed.startswith(SYSTEM_PROMPT)
-        assert seen["base_system_prompt"] == ""
+        (run,) = runs
+        (request,) = model.received
+        assert system_text(request).startswith(SYSTEM_PROMPT)
+        assert run["base_system_prompt"] == ""
 
     def test_malformed_or_blank_system_prompt_uses_default(self) -> None:
         """Non-string or whitespace-only ``systemPrompt`` wire fields
         fall back to the default system prompt instead of crashing."""
-        from kiss.core.base import SYSTEM_PROMPT
-
         for bad in (42, ["x"], {"a": 1}, None, "   \n\t"):
-            seen: dict[str, Any] = {}
-
-            def stub_run(self_agent: Any, **kwargs: Any) -> str:
-                seen["system_prompt"] = kwargs.get("system_prompt")
-                return "success: true\nis_continue: false\nsummary: ok\n"
-
-            self._parent_class.run = stub_run
-            self._raw_daemon_run(None, extra_cmd={"systemPrompt": bad})
-            composed = seen.get("system_prompt")
-            assert isinstance(composed, str), (
+            model = _ScriptedModel([])
+            self.respond = model
+            result_event = self._raw_daemon_run(None, extra_cmd={"systemPrompt": bad})
+            assert result_event is not None and result_event["success"] is True, (
                 f"task must still run for systemPrompt={bad!r}"
             )
-            assert composed.startswith(SYSTEM_PROMPT), (
+            (request,) = model.received
+            assert system_text(request).startswith(SYSTEM_PROMPT), (
                 f"systemPrompt={bad!r} must fall back to the default"
             )
 
@@ -1364,11 +1221,6 @@ class SorcarRunApiTest(unittest.TestCase):
         """The early ``system_prompt`` UI event shows the override text."""
         custom = "Custom base prompt for the early panel."
         events: list[dict[str, Any]] = []
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            return "success: true\nis_continue: false\nsummary: ok\n"
-
-        self._parent_class.run = stub_run
         self._raw_daemon_run(
             None,
             extra_cmd={"systemPrompt": custom},
@@ -1389,36 +1241,20 @@ class SorcarRunApiTest(unittest.TestCase):
         A parent that ran with the override stores it as
         ``_base_system_prompt``; ``run_parallel`` is N daemon ``run_agent``
         dispatches that inherit it (``agent_dispatch``), so every child
-        the daemon builds composes its system prompt on the override.  A
-        parent without an override spawns default-prompt children.
+        the daemon builds composes its system prompt on the override:
+        the system message the model gets from each real child starts
+        with it.  A parent without an override spawns default-prompt
+        children.
         """
-        import threading as _threading
-
         from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-        from kiss.core.base import SYSTEM_PROMPT
-        from kiss.core.models.model_info import get_available_models
 
-        models = get_available_models()
-        if not models:
-            self.skipTest("the daemon accepts a run only with a configured model")
         custom = "You are a security-review sub-agent. Be paranoid."
-        lock = _threading.Lock()
-        composed_prompts: list[str] = []
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            with lock:
-                composed_prompts.append(str(kwargs.get("system_prompt")))
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:
-                printer.print(raw, type="result", step_count=1)
-            return raw
-
-        self._parent_class.run = stub_run
+        model = _ScriptedModel([])
+        self.respond = model
 
         def parent(name: str, base_system_prompt: str) -> ChatSorcarAgent:
             agent = ChatSorcarAgent(name)
-            agent.model_name = models[0]
+            agent.model_name = STANDIN_MODEL
             agent.work_dir = self.repo
             agent._chat_id = ""
             agent._last_task_id = uuid.uuid4().hex
@@ -1440,16 +1276,15 @@ class SorcarRunApiTest(unittest.TestCase):
                 parent("system-prompt-parent", custom), '["child task one", "child task two"]',
             )
             assert len(results) == 2
-            assert len(composed_prompts) == 2
-            for composed in composed_prompts:
+            first, second = (system_text(request) for request in model.received)
+            for composed in (first, second):
                 assert composed.startswith(custom)
                 assert SYSTEM_PROMPT not in composed
 
-            composed_prompts.clear()
             results = fan_out(parent("default-prompt-parent", ""), '["plain child task"]')
             assert len(results) == 1
-            assert len(composed_prompts) == 1
-            assert composed_prompts[0].startswith(SYSTEM_PROMPT)
+            (_, _, plain) = (system_text(request) for request in model.received)
+            assert plain.startswith(SYSTEM_PROMPT)
         finally:
             if saved_endpoint is None:
                 os.environ.pop("KISS_SORCAR_LOCAL", None)
@@ -1466,21 +1301,6 @@ class SorcarRunApiTest(unittest.TestCase):
         view of every ``run()`` call would accumulate in the daemon
         forever, one leaked entry per fresh ``api-{uuid}`` tab.
         """
-        import time as _time
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0
-            self_agent.total_steps = 1
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            if printer is not None:
-                printer.print(raw, type="result", step_count=1)
-            return raw
-
-        self._parent_class.run = stub_run
         result = sorcar.run(
             "say hi",
             work_dir=self.repo,
@@ -1488,31 +1308,55 @@ class SorcarRunApiTest(unittest.TestCase):
             timeout=60,
         )
         assert result.success is True
-
-        from kiss.server import agent_state
-
         # The closeTab is dispatched asynchronously after run() returns.
-        api_states: list[Any] = []
-        api_views: list[str] = []
-        deadline = _time.monotonic() + 10.0
-        while _time.monotonic() < deadline:
-            api_states = [
-                state for state in agent_state.snapshot()
-                if state.tab_id.startswith("api-")
+        wait_value(self._no_api_tab_left, "the api tab's state and chat view to go", timeout=10)
+
+    def _no_api_tab_left(self) -> bool:
+        """Whether the daemon holds neither an ``AgentState`` nor a chat view of an ``api-`` tab."""
+        states = [state for state in agent_state.snapshot() if state.tab_id.startswith("api-")]
+        with self.server._agent_server._state_lock:
+            views = [
+                tab for tab in self.server._agent_server._tab_chat_views if tab.startswith("api-")
             ]
-            with self.server._agent_server._state_lock:
-                api_views = [
-                    tab for tab in self.server._agent_server._tab_chat_views
-                    if tab.startswith("api-")
-                ]
-            if not api_states and not api_views:
-                break
-            _time.sleep(0.05)
-        assert api_states == [], (
-            "api tab AgentState leaked after run(): the client must "
-            "send an explicit closeTab on exit"
+        return not states and not views
+
+    def _answer_noting_api_tabs(
+        self, noted: list[list[dict[str, Any]]], request: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Answer a model request with ``finish``, noting the ``api-`` tabs open meanwhile.
+
+        The run that sent *request* waits for the answer, so its ``api-``
+        tab is still open (``run()`` closes it on exit).
+        """
+        noted.append(
+            [
+                dict(entry)
+                for entry in self.server._agent_server.tab_registry.snapshot()
+                if entry["tabId"].startswith("api-")
+            ]
         )
-        assert api_views == [], "api tab chat view leaked after run()"
+        return finish_response()
+
+    def _api_tab_during_run(self, **run_kwargs: Any) -> dict[str, Any]:
+        """Run one successful task and return its ``api-`` tab entry.
+
+        The tab registry is read while the real agent waits for its
+        model's answer: the run's ``api-`` tab is open then.
+
+        Args:
+            run_kwargs: Keyword arguments for :func:`kiss.server.sorcar.run`.
+
+        Returns:
+            The one ``api-`` tab registry entry seen during the run.
+        """
+        noted: list[list[dict[str, Any]]] = []
+        self.respond = partial(self._answer_noting_api_tabs, noted)
+        result = sorcar.run(
+            "say hi", endpoint_file=self.endpoint_file, timeout=60, **run_kwargs
+        )
+        assert result.success is True
+        ((api_tab,),) = noted  # one request of the run, one api tab open during it
+        return api_tab
 
     def test_scope_work_dir_pins_tab_visibility_scope(self) -> None:
         """``run(scope_work_dir=…)`` records the calling workspace on the tab.
@@ -1524,41 +1368,9 @@ class SorcarRunApiTest(unittest.TestCase):
         informational (every client shows every tab) — and it is
         broadcast to every client in the ``tabs_state`` snapshot.
         """
-        captured: dict[str, Any] = {}
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0
-            self_agent.total_steps = 1
-            # Snapshot the registry WHILE the api- tab is still open
-            # (run() closes it on exit).
-            captured["tabs"] = [
-                dict(entry)
-                for entry in self.server._agent_server.tab_registry.snapshot()
-                if entry["tabId"].startswith("api-")
-            ]
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            if printer is not None:
-                printer.print(raw, type="result", step_count=1)
-            return raw
-
-        self._parent_class.run = stub_run
         scratch = str(Path(self.tmpdir) / "channel_work")
         workspace = str(Path(self.tmpdir) / "caller_workspace")
-        result = sorcar.run(
-            "say hi",
-            work_dir=scratch,
-            scope_work_dir=workspace,
-            endpoint_file=self.endpoint_file,
-            timeout=60,
-        )
-        assert result.success is True
-        api_tabs = captured.get("tabs") or []
-        assert len(api_tabs) == 1, f"expected one api tab, got {api_tabs!r}"
-        entry = api_tabs[0]
+        entry = self._api_tab_during_run(work_dir=scratch, scope_work_dir=workspace)
         # The execution dir stays the scratch dir; the caller's
         # workspace is recorded beside it.
         assert entry["workDir"] == scratch
@@ -1574,7 +1386,6 @@ class SorcarRunApiTest(unittest.TestCase):
         workspace a ``run_agent``-dispatched cron tab was issued from,
         and a script must not disturb the client-sent value.
         """
-        captured: dict[str, Any] = {}
         override_dir = str(Path(self.tmpdir) / "script_work")
         agent_script = Path(self.tmpdir) / "scoped_agent.py"
         agent_script.write_text(
@@ -1585,39 +1396,14 @@ class SorcarRunApiTest(unittest.TestCase):
             f"        return settings | {{'work_dir': {override_dir!r}}}\n"
         )
 
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0
-            self_agent.total_steps = 1
-            # Snapshot AFTER apply_sea re-pinned workDir
-            # (both run on this worker thread before the agent runs).
-            captured["tabs"] = [
-                dict(entry)
-                for entry in self.server._agent_server.tab_registry.snapshot()
-                if entry["tabId"].startswith("api-")
-            ]
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            if printer is not None:
-                printer.print(raw, type="result", step_count=1)
-            return raw
-
-        self._parent_class.run = stub_run
         workspace = str(Path(self.tmpdir) / "caller_workspace")
-        result = sorcar.run(
-            "say hi",
+        # The registry is read after apply_sea re-pinned workDir: it runs on
+        # the task thread before the agent asks its model anything.
+        entry = self._api_tab_during_run(
             work_dir=str(Path(self.tmpdir) / "initial_work"),
             scope_work_dir=workspace,
             sea_path=str(agent_script),
-            endpoint_file=self.endpoint_file,
-            timeout=60,
         )
-        assert result.success is True
-        api_tabs = captured.get("tabs") or []
-        assert len(api_tabs) == 1, f"expected one api tab, got {api_tabs!r}"
-        entry = api_tabs[0]
         assert entry["workDir"] == override_dir, (
             "work_dir() must re-pin the registry workDir"
         )
@@ -1633,7 +1419,6 @@ class SorcarRunApiTest(unittest.TestCase):
         the client-sent ``tabScopeWorkDir`` must survive a SEA class
         that happens to define ``scope_work_dir()``.
         """
-        captured: dict[str, Any] = {}
         agent_script = Path(self.tmpdir) / "scope_agent.py"
         agent_script.write_text(
             "from kiss.agents.seas.base.base_sea import BaseSea\n"
@@ -1643,94 +1428,38 @@ class SorcarRunApiTest(unittest.TestCase):
             f"        return {str(Path(self.tmpdir) / 'script_workspace')!r}\n"
         )
 
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0
-            self_agent.total_steps = 1
-            captured["tabs"] = [
-                dict(entry)
-                for entry in self.server._agent_server.tab_registry.snapshot()
-                if entry["tabId"].startswith("api-")
-            ]
-            raw = "success: true\nis_continue: false\nsummary: ok\n"
-            printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            if printer is not None:
-                printer.print(raw, type="result", step_count=1)
-            return raw
-
-        self._parent_class.run = stub_run
         client_scope = str(Path(self.tmpdir) / "client_workspace")
-        result = sorcar.run(
-            "say hi",
+        entry = self._api_tab_during_run(
             work_dir=str(Path(self.tmpdir) / "scope_exec_work"),
             scope_work_dir=client_scope,
             sea_path=str(agent_script),
-            endpoint_file=self.endpoint_file,
-            timeout=60,
         )
-        assert result.success is True
-        api_tabs = captured.get("tabs") or []
-        assert len(api_tabs) == 1, f"expected one api tab, got {api_tabs!r}"
-        assert api_tabs[0]["scopeWorkDir"] == client_scope, (
+        assert entry["scopeWorkDir"] == client_scope, (
             "the client-sent scope must survive a script-level scope_work_dir()"
         )
 
-    def test_no_daemon_raises_connection_error(self) -> None:
-        """A missing daemon endpoint file raises a helpful ConnectionError."""
-        missing = str(Path(self.tmpdir) / "nowhere.json")
-        with self.assertRaises(ConnectionError):
-            sorcar.run("hello", endpoint_file=missing, timeout=5)
-
-    def test_blank_prompt_raises_value_error(self) -> None:
-        """Blank prompts are rejected before any connection is made."""
-        with self.assertRaises(ValueError):
-            sorcar.run("   ", endpoint_file=self.endpoint_file, timeout=5)
-
-    def _stub_dispatch_run(self) -> None:
-        """Install a parent-run stub that spends a fixed, known amount."""
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            self_agent.total_tokens_used = 500
-            self_agent.budget_used = 0.25
-            self_agent.total_steps = 4
-            raw = (
-                "success: true\n"
-                "is_continue: false\n"
-                "summary: dispatched done\n"
-            )
-            printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            if printer is not None:
-                printer.print(
-                    raw,
-                    type="result",
-                    step_count=4,
-                    total_tokens=500,
-                    cost="$0.2500",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
-
-    def _dispatch_through_daemon(self, parent: Any) -> str:
+    def _dispatch_through_daemon(self, parent: Any) -> tuple[str, _ScriptedModel]:
         """Dispatch a path-mode ``run_agent`` sub-task through the daemon.
+
+        The sub-task is a real run of four steps on the scripted model
+        (three ``number_of_cores`` calls, then ``finish``), each reply
+        reporting 100 prompt and 25 completion tokens.
 
         Args:
             parent: The calling agent passed to ``make_run_agent_tool``
                 (``None`` exercises the no-attribution path).
 
         Returns:
-            The tool's YAML result string.
+            The tool's YAML result string and the model the sub-task ran on.
         """
         from kiss.agents.sorcar import cron_agent
         from kiss.agents.sorcar.agent_dispatch import make_run_agent_tool
 
-        # No model(): the daemon's default model applies (the run
-        # is stubbed, so no model API call ever happens, but the model
-        # name must pass the runner's availability guard).
+        model = _ScriptedModel(
+            [("number_of_cores", {})] * 3, summary="dispatched done", usage=(100, 25)
+        )
+        self.respond = model
+        # No model(): the daemon's default model applies, the stand-in one.
         script = Path(self.tmpdir) / "noop_dispatch_agent.py"
         script.write_text(
             "from kiss.agents.seas.base.base_sea import BaseSea\n"
@@ -1742,7 +1471,7 @@ class SorcarRunApiTest(unittest.TestCase):
         cron_agent._daemon_endpoint_file = self.endpoint_file
         try:
             tool = make_run_agent_tool(self.repo, parent)
-            return tool("do nothing", str(script))
+            return tool("do nothing", str(script)), model
         finally:
             cron_agent._daemon_endpoint_file = saved_endpoint
 
@@ -1753,20 +1482,21 @@ class SorcarRunApiTest(unittest.TestCase):
         cost/tokens/steps (returned by the daemon's terminal ``result``
         event) were discarded, so the calling task's end-of-task cost
         under-reported.  The parent's counters must grow by exactly the
-        sub-task's reported spend.
+        sub-task's reported spend: what its model's replies add up to.
         """
-        self._stub_dispatch_run()
         parent = SorcarAgent("dispatch-parent")
         parent.budget_used = 0.1
         parent.total_tokens_used = 10
         parent.total_steps = 1
 
-        out = self._dispatch_through_daemon(parent)
+        out, model = self._dispatch_through_daemon(parent)
 
         assert "dispatched done" in out
-        assert abs(parent.budget_used - 0.35) < 1e-9
-        assert parent.total_tokens_used == 510
-        assert parent.total_steps == 5
+        tokens, steps, cost = model.expected_metrics()
+        assert (tokens, steps) == (500, 4) and cost > 0
+        assert abs(parent.budget_used - (0.1 + cost)) < 1e-9
+        assert parent.total_tokens_used == 10 + tokens
+        assert parent.total_steps == 1 + steps
 
     def test_run_agent_tool_without_parent_attributes_nothing(self) -> None:
         """Standalone use (no calling agent) still works.
@@ -1774,6 +1504,51 @@ class SorcarRunApiTest(unittest.TestCase):
         ``make_run_agent_tool`` builds the tool with no parent agent;
         the dispatch must succeed without any attribution attempt.
         """
-        self._stub_dispatch_run()
-        out = self._dispatch_through_daemon(None)
+        out, _model = self._dispatch_through_daemon(None)
         assert "dispatched done" in out
+
+
+# The client-side checks below need no daemon: every call names an endpoint
+# file that does not exist, so a check that ran only after connecting would
+# raise ``ConnectionError`` instead of the expected ``ValueError``.
+
+
+def _echo(x: str) -> str:
+    """Echo.
+
+    Args:
+        x: Value to echo.
+    """
+    return x
+
+
+def test_invalid_sea_path_raises_value_error(tmp_path: Path) -> None:
+    """Invalid ``sea_path`` values are rejected before connecting."""
+    (tmp_path / "tools.txt").write_text("not python\n")
+    cases: list[Any] = [
+        42,
+        [_echo],
+        str(tmp_path / "nowhere.py"),
+        str(tmp_path),
+        str(tmp_path / "tools.txt"),
+    ]
+    for sea_path in cases:
+        with pytest.raises(ValueError):
+            sorcar.run(
+                "hello",
+                sea_path=sea_path,
+                endpoint_file=str(tmp_path / "nowhere.json"),
+                timeout=5,
+            )
+
+
+def test_no_daemon_raises_connection_error(tmp_path: Path) -> None:
+    """A missing daemon endpoint file raises a helpful ConnectionError."""
+    with pytest.raises(ConnectionError):
+        sorcar.run("hello", endpoint_file=str(tmp_path / "nowhere.json"), timeout=5)
+
+
+def test_blank_prompt_raises_value_error(tmp_path: Path) -> None:
+    """Blank prompts are rejected before any connection is made."""
+    with pytest.raises(ValueError):
+        sorcar.run("   ", endpoint_file=str(tmp_path / "nowhere.json"), timeout=5)

@@ -38,13 +38,13 @@ from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
 )
 from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
-from kiss.tests.webapp.test_mobile_swipe_hint import PHONE_UA, _open_phone_page
 from kiss.tests.webapp.test_mobile_swipe_screens import (
     _swipe_left,
     _swipe_right,
     _touch_session,
     _wait_screen,
 )
+from kiss.tests.webapp.test_phone_drawer_buttons import PHONE_UA, _open_phone_page
 from kiss.tests.webapp.test_workspace_sections import (
     browser,  # noqa: F401  (module fixture used by param name)
 )
@@ -88,6 +88,17 @@ _SAMPLE_JS = """() => {
     themeColor: document.querySelector('meta[name="theme-color"]').content,
   };
 }"""
+# The daemon tells the page of something: a toast at the top of the page.
+_NOTICE_JS = """() => window.dispatchEvent(new MessageEvent('message', {data: {
+  type: 'notification', id: 'tint-notice', severity: 'info', sticky: true,
+  title: 'A notice', message: 'It lies at the top of the page.',
+}}))"""
+# True once the look that was (the body's classes) has given way to the
+# next one and the page is itself again: the new palette opens over a
+# picture of the old one (a view transition), and until it is open
+# that picture is all a tap or a sample of the page finds.
+_NEW_LOOK_JS = """was => document.body.className !== was
+  && !document.documentElement.matches(':active-view-transition')"""
 _PLAIN = ["none", "none", "none", "none", "1", "visible"]
 _LIGHT = "rgb(248, 250, 252)"
 _SET_STRIP_VISIBILITY_JS = (
@@ -121,11 +132,13 @@ def _top_band(page: Page) -> bytes:
 def test_strip_is_on_top_at_the_sampled_point_whatever_is_on_screen(browser, harness):
     context, page, _frames = _open_phone_page(browser, harness, PHONE_UA)
     try:
-        # The chat, under the notice about swiping (a toast at the top).
+        # The chat, under a notice of the daemon's (a toast at the top).
+        page.evaluate(_NOTICE_JS)
         expect(page.locator(".kiss-notification")).to_be_visible(timeout=30000)
         assert _sampled(page)["colour"] == _LIGHT
         _dismiss_toasts(page)
         _sampled(page)
+        page.tap("#input-drawer-btn[aria-expanded=false]")
         page.tap("#more-btn")
         expect(page.locator("#more-menu")).to_be_visible()
         _sampled(page)
@@ -173,7 +186,9 @@ def test_strip_and_theme_color_follow_the_palette(browser, harness):
         _wait_screen(page, "info")
         seen = [_sampled(page)]
         for button in ("#theme-btn", "#contrast-btn", "#theme-btn", "#contrast-btn"):
+            look = page.evaluate("document.body.className")
             page.tap(button)
+            page.wait_for_function(_NEW_LOOK_JS, arg=look)
             seen.append(_sampled(page))
         assert [palette["colour"] for palette in seen] == [
             _LIGHT,

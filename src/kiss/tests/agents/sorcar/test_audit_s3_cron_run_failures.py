@@ -130,8 +130,8 @@ def test_tick_records_every_due_job_whose_thread_cannot_start(tmp_path: Path) ->
         # The outcome is stamped, and names no task of the daemon.
         assert stored["last_finished_at"] >= stored["last_run_at"]
         assert stored["last_task_id"] == ""
-    # The occurrences were consumed: the job runs again at its next time.
-    assert all(_stored(job_id)["next_run_at"] > time.time() for job_id in (first, second))
+        # The occurrence was consumed: the job runs again one interval after this run.
+        assert stored["next_run_at"] == stored["last_run_at"] + 60, stored
     assert not (tmp_path / "cron" / "runs").exists()
 
 

@@ -113,11 +113,8 @@ def test_conversions_leave_the_files_bash_leaves(
     if converts and "sed -i" in command and not host_sed_is_gnu():
         pytest.skip("needs GNU sed as the oracle")
     oracle, tools_dir = tmp_path / "oracle", tmp_path / "tools"
-    for directory in (oracle, tools_dir):
-        directory.mkdir()
-        (directory / "f").write_text(ORIGINAL)
-    subprocess.run(["bash", "-c", command], cwd=oracle, stdin=subprocess.DEVNULL,
-                   capture_output=True, check=False, timeout=10)
+    tools_dir.mkdir()
+    (tools_dir / "f").write_text(ORIGINAL)
     monkeypatch.setattr(DEFAULT_CONFIG, "bash_detach_seconds", 0)
     tools = UsefulTools(work_dir=str(tools_dir))
     tools.Read(str(tools_dir / "f"))
@@ -126,9 +123,15 @@ def test_conversions_leave_the_files_bash_leaves(
         # Not converted: the shell would run it as written (or the model re-issues it).
         assert not converts, (name, result)
         assert _tree(tools_dir) == {"f": ORIGINAL.encode()}, name
-    else:
-        assert converts, (name, result)
-        assert _tree(tools_dir) == _tree(oracle), (name, result)
+        return
+    assert converts, (name, result)
+    # Converted: the files are those bash leaves (its exit status is no evidence:
+    # some cases end in a command that fails after the write).
+    oracle.mkdir()
+    (oracle / "f").write_text(ORIGINAL)
+    subprocess.run(["bash", "-c", command], cwd=oracle, stdin=subprocess.DEVNULL,
+                   capture_output=True, check=False, timeout=10)
+    assert _tree(tools_dir) == _tree(oracle), (name, result)
 
 
 def test_python_rewrite_names_keep_one_role() -> None:

@@ -12,9 +12,8 @@ No mocks, patches, fakes, or test doubles.
 
 from __future__ import annotations
 
+import functools
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest import TestCase
 
@@ -27,6 +26,12 @@ from kiss.core.models.model import (
 from kiss.core.models.model_info import MODEL_INFO
 from kiss.core.models.openai_compatible_model import (
     OpenAICompatibleModel,
+)
+from kiss.tests.core.models.openai_sse_harness import (
+    Reply,
+    Request,
+    ScriptedOpenAIServer,
+    chat_chunk,
 )
 
 
@@ -62,17 +67,8 @@ class TestGetModel(TestCase):
 
 
 def _noop_callback(token: str) -> None:
-    """No-op token callback for streaming tests."""
+    """No-op token callback: its presence makes the model stream."""
     pass
-
-
-def _make_collector_callback(collector: list[str]):
-    """Create a token callback that collects tokens into a list."""
-
-    def _cb(token: str) -> None:
-        collector.append(token)
-
-    return _cb
 
 
 class TestParseTextBasedToolCalls:
@@ -165,393 +161,161 @@ def _make_chat_response(content: str = "Hello!", tool_calls: list | None = None)
     }
 
 
-def _make_stream_chunks(
-    content: str = "Hello!",
-    tool_calls_deltas: list | None = None,
-) -> list[str]:
-    """Build SSE stream chunks for OpenAI-compatible streaming."""
-    chunks = []
-    chunks.append(
-        json.dumps(
-            {
-                "id": "chatcmpl-test",
-                "object": "chat.completion.chunk",
-                "model": "fake-model",
-                "choices": [
-                    {
-                        "index": 0,
-                        "delta": {"role": "assistant", "content": ""},
-                        "finish_reason": None,
-                    }
-                ],
-            }
-        )
+def _stream_chunk(choices: list[dict[str, Any]], **extra: Any) -> bytes:
+    """Render one Chat Completions stream chunk carrying *choices*."""
+    return chat_chunk(
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "model": "fake-model",
+            "choices": choices,
+            **extra,
+        }
     )
-    for char in content:
-        chunks.append(
-            json.dumps(
-                {
-                    "id": "chatcmpl-test",
-                    "object": "chat.completion.chunk",
-                    "model": "fake-model",
-                    "choices": [{"index": 0, "delta": {"content": char}, "finish_reason": None}],
-                }
-            )
-        )
-    if tool_calls_deltas:
-        for delta in tool_calls_deltas:
-            chunks.append(
-                json.dumps(
-                    {
-                        "id": "chatcmpl-test",
-                        "object": "chat.completion.chunk",
-                        "model": "fake-model",
-                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
-                    }
-                )
-            )
-    chunks.append(
-        json.dumps(
-            {
-                "id": "chatcmpl-test",
-                "object": "chat.completion.chunk",
-                "model": "fake-model",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            }
-        )
-    )
-    chunks.append(
-        json.dumps(
-            {
-                "id": "chatcmpl-test",
-                "object": "chat.completion.chunk",
-                "model": "fake-model",
-                "choices": [],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-            }
-        )
-    )
-    return chunks
 
 
-FAKE_EMBEDDING_RESPONSE = json.dumps(
-    {
-        "object": "list",
-        "data": [{"object": "embedding", "embedding": [0.1, 0.2, 0.3], "index": 0}],
-        "model": "fake-embed",
-        "usage": {"prompt_tokens": 5, "total_tokens": 5},
-    }
-).encode()
+def _stream(*deltas: dict[str, Any]) -> Reply:
+    """A streamed reply: one chunk per delta, then the stop, the usage and ``[DONE]``."""
+    chunks = [_stream_chunk([{"index": 0, "delta": d, "finish_reason": None}]) for d in deltas]
+    chunks.append(_stream_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]))
+    usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    chunks.append(_stream_chunk([], usage=usage))
+    chunks.append(b"data: [DONE]\n\n")
+    return Reply(sse_chunks=chunks)
 
 
-class FakeOpenAIHandler(BaseHTTPRequestHandler):
-    """Handler that simulates OpenAI API responses."""
-
-    response_mode: str = "normal"
-
-    def do_POST(self) -> None:  # noqa: N802
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(content_length)) if content_length else {}
-
-        if self.path == "/v1/chat/completions":
-            stream = body.get("stream", False)
-            if stream:
-                self._handle_stream(body)
-            else:
-                self._handle_non_stream(body)
-        elif self.path == "/v1/embeddings":
-            self._handle_embeddings()
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-    def _handle_non_stream(self, body: dict) -> None:
-        mode = self.__class__.response_mode
-        if mode == "tool_calls":
-            resp = _make_chat_response(
-                content="",
-                tool_calls=[
-                    {
-                        "id": "call_123",
-                        "type": "function",
-                        "function": {
-                            "name": "test_func",
-                            "arguments": '{"x": 42}',
-                        },
-                    }
-                ],
-            )
-        elif mode == "tool_calls_bad_json":
-            resp = _make_chat_response(
-                content="",
-                tool_calls=[
-                    {
-                        "id": "call_bad",
-                        "type": "function",
-                        "function": {
-                            "name": "bad_func",
-                            "arguments": "not-json",
-                        },
-                    }
-                ],
-            )
-        else:
-            resp = _make_chat_response("Hello from server!")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        data = json.dumps(resp).encode()
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def _handle_stream(self, body: dict) -> None:
-        mode = self.__class__.response_mode
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-
-        if mode == "stream_tool_calls":
-            tc_deltas = [
-                {
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "id": "call_s1",
-                            "function": {"name": "test_func", "arguments": ""},
-                        }
-                    ]
-                },
-                {
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "id": None,
-                            "function": {"name": None, "arguments": '{"x":'},
-                        }
-                    ]
-                },
-                {
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "id": None,
-                            "function": {"name": None, "arguments": "42}"},
-                        }
-                    ]
-                },
-            ]
-            chunks = _make_stream_chunks(content="", tool_calls_deltas=tc_deltas)
-        elif mode == "deepseek_tool_calls":
-            tc_json = json.dumps(
-                {"tool_calls": [{"name": "finish", "arguments": {"result": "42"}}]}
-            )
-            chunks = _make_stream_chunks(content=f"<think>reasoning</think>{tc_json}")
-        elif mode == "deepseek":
-            chunks = _make_stream_chunks(content="<think>reasoning</think>The answer is 42")
-        elif mode == "reasoning_content":
-            chunks = []
-            chunks.append(
-                json.dumps(
-                    {
-                        "id": "chatcmpl-test",
-                        "object": "chat.completion.chunk",
-                        "model": "fake-model",
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {
-                                    "role": "assistant",
-                                    "content": "",
-                                    "reasoning_content": "thinking...",
-                                },
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                )
-            )
-            chunks.append(
-                json.dumps(
-                    {
-                        "id": "chatcmpl-test",
-                        "object": "chat.completion.chunk",
-                        "model": "fake-model",
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"content": "Final"},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                )
-            )
-            chunks.append(
-                json.dumps(
-                    {
-                        "id": "chatcmpl-test",
-                        "object": "chat.completion.chunk",
-                        "model": "fake-model",
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    }
-                )
-            )
-            chunks.append(
-                json.dumps(
-                    {
-                        "id": "chatcmpl-test",
-                        "object": "chat.completion.chunk",
-                        "model": "fake-model",
-                        "choices": [],
-                        "usage": {
-                            "prompt_tokens": 10,
-                            "completion_tokens": 5,
-                            "total_tokens": 15,
-                        },
-                    }
-                )
-            )
-        else:
-            chunks = _make_stream_chunks("Hello streamed!")
-
-        for chunk in chunks:
-            self.wfile.write(f"data: {chunk}\n\n".encode())
-            self.wfile.flush()
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
-
-    def _handle_embeddings(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(FAKE_EMBEDDING_RESPONSE)))
-        self.end_headers()
-        self.wfile.write(FAKE_EMBEDDING_RESPONSE)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+def _streamed_text(content: str) -> Reply:
+    """A streamed reply that sends *content* one character per chunk."""
+    return _stream({"role": "assistant", "content": ""}, *({"content": c} for c in content))
 
 
-@pytest.fixture(scope="module")
-def fake_openai_server():
-    """Start a fake OpenAI-compatible server."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAIHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}/v1"
-    server.shutdown()
+def _replying(reply: Reply, _request: Request) -> Reply:
+    """A :class:`ScriptedOpenAIServer` responder, bound with ``partial``: always *reply*."""
+    return reply
+
+
+def _serving(reply: Reply) -> ScriptedOpenAIServer:
+    """A local OpenAI-compatible endpoint that answers every request with *reply*."""
+    return ScriptedOpenAIServer(functools.partial(_replying, reply))
 
 
 class TestOpenAICompatibleModelGenerate:
-    """Test generate() via a fake server (non-streaming and streaming)."""
+    """Test generate() against a local streaming endpoint."""
 
-    def test_generate_deepseek_strips_think_tags(self, fake_openai_server: str) -> None:
+    def test_generate_deepseek_strips_think_tags(self) -> None:
         """Cover the _is_deepseek_reasoning_model branch in generate()."""
-        FakeOpenAIHandler.response_mode = "deepseek"
-        tokens: list[str] = []
-        m = OpenAICompatibleModel(
-            "deepseek/deepseek-r1",
-            base_url=fake_openai_server,
-            api_key="test",
-            token_callback=_make_collector_callback(tokens),
-        )
-        m.initialize("What is 6*7?")
-        content, response = m.generate()
+        with _serving(_streamed_text("<think>reasoning</think>The answer is 42")) as server:
+            m = OpenAICompatibleModel(
+                "deepseek/deepseek-r1",
+                base_url=server.base_url,
+                api_key="test",
+                token_callback=_noop_callback,
+            )
+            m.initialize("What is 6*7?")
+            content, response = m.generate()
         assert "The answer is 42" in content
         assert "<think>" not in content
 
 
 class TestOpenAICompatibleModelGenerateWithTools:
-    """Test generate_and_process_with_tools() via fake server."""
+    """Test generate_and_process_with_tools() against a local endpoint."""
 
-    def test_non_streaming_no_tools(self, fake_openai_server: str) -> None:
-        FakeOpenAIHandler.response_mode = "normal"
-        m = OpenAICompatibleModel("fake-model", base_url=fake_openai_server, api_key="test")
-        m.initialize("Hi")
+    def test_non_streaming_no_tools(self) -> None:
+        with _serving(Reply(json_body=_make_chat_response("Hello from server!"))) as server:
+            m = OpenAICompatibleModel("fake-model", base_url=server.base_url, api_key="test")
+            m.initialize("Hi")
 
-        def dummy() -> str:
-            """Dummy tool."""
-            return "ok"
+            def dummy() -> str:
+                """Dummy tool."""
+                return "ok"
 
-        fc, content, response = m.generate_and_process_with_tools({"dummy": dummy})
+            fc, content, response = m.generate_and_process_with_tools({"dummy": dummy})
         assert fc == []
         assert "Hello from server!" in content
 
-    def test_non_streaming_with_bad_json_tool_calls(self, fake_openai_server: str) -> None:
+    def test_non_streaming_with_bad_json_tool_calls(self) -> None:
         """Cover the JSONDecodeError branch in _parse_tool_calls_from_message."""
-        FakeOpenAIHandler.response_mode = "tool_calls_bad_json"
-        m = OpenAICompatibleModel("fake-model", base_url=fake_openai_server, api_key="test")
-        m.initialize("Call a tool")
+        bad_call = {
+            "id": "call_bad",
+            "type": "function",
+            "function": {"name": "bad_func", "arguments": "not-json"},
+        }
+        reply = Reply(json_body=_make_chat_response(content="", tool_calls=[bad_call]))
+        with _serving(reply) as server:
+            m = OpenAICompatibleModel("fake-model", base_url=server.base_url, api_key="test")
+            m.initialize("Call a tool")
 
-        def bad_func() -> str:
-            """Bad function."""
-            return "ok"
+            def bad_func() -> str:
+                """Bad function."""
+                return "ok"
 
-        fc, content, response = m.generate_and_process_with_tools({"bad_func": bad_func})
+            fc, content, response = m.generate_and_process_with_tools({"bad_func": bad_func})
         assert len(fc) == 1
         assert fc[0]["arguments"] == {}
 
-    def test_deepseek_text_based_tools_with_system_message(self, fake_openai_server: str) -> None:
+    def test_deepseek_text_based_tools_with_system_message(self) -> None:
         """Cover the system message branch in _generate_with_text_based_tools."""
-        FakeOpenAIHandler.response_mode = "deepseek"
-        m = OpenAICompatibleModel(
-            "deepseek/deepseek-r1",
-            base_url=fake_openai_server,
-            api_key="test",
-            model_config={"system_instruction": "Be helpful"},
-            token_callback=_noop_callback,
-        )
-        m.initialize("Question")
+        with _serving(_streamed_text("<think>reasoning</think>The answer is 42")) as server:
+            m = OpenAICompatibleModel(
+                "deepseek/deepseek-r1",
+                base_url=server.base_url,
+                api_key="test",
+                model_config={"system_instruction": "Be helpful"},
+                token_callback=_noop_callback,
+            )
+            m.initialize("Question")
 
-        def finish(result: str) -> str:
-            """Finish."""
-            return result
+            def finish(result: str) -> str:
+                """Finish."""
+                return result
 
-        fc, content, response = m.generate_and_process_with_tools({"finish": finish})
+            fc, content, response = m.generate_and_process_with_tools({"finish": finish})
         assert isinstance(fc, list)
         # The recorded turn drops the <think> block, as generate() does.
         assert m.conversation[-1]["content"] == "The answer is 42"
 
-    def test_deepseek_text_based_tools_with_tool_calls_in_response(
-        self, fake_openai_server: str
-    ) -> None:
+    def test_deepseek_text_based_tools_with_tool_calls_in_response(self) -> None:
         """Cover line 549: function_calls populated in _generate_with_text_based_tools."""
-        FakeOpenAIHandler.response_mode = "deepseek_tool_calls"
-        tokens: list[str] = []
-        m = OpenAICompatibleModel(
-            "deepseek/deepseek-r1",
-            base_url=fake_openai_server,
-            api_key="test",
-            token_callback=_make_collector_callback(tokens),
-        )
-        m.initialize("Call finish tool")
+        tc_json = json.dumps({"tool_calls": [{"name": "finish", "arguments": {"result": "42"}}]})
+        with _serving(_streamed_text(f"<think>reasoning</think>{tc_json}")) as server:
+            m = OpenAICompatibleModel(
+                "deepseek/deepseek-r1",
+                base_url=server.base_url,
+                api_key="test",
+                token_callback=_noop_callback,
+            )
+            m.initialize("Call finish tool")
 
-        def finish(result: str) -> str:
-            """Finish."""
-            return result
+            def finish(result: str) -> str:
+                """Finish."""
+                return result
 
-        fc, content, response = m.generate_and_process_with_tools({"finish": finish})
+            fc, content, response = m.generate_and_process_with_tools({"finish": finish})
         assert len(fc) == 1
         assert fc[0]["name"] == "finish"
         assert "tool_calls" in m.conversation[-1]
         assert "<think>" not in m.conversation[-1]["content"]
 
-    def test_streaming_with_reasoning_content(self, fake_openai_server: str) -> None:
+    def test_streaming_with_reasoning_content(self) -> None:
         """Cover the reasoning_content branch in streaming."""
-        FakeOpenAIHandler.response_mode = "reasoning_content"
-        tokens: list[str] = []
-        m = OpenAICompatibleModel(
-            "fake-model",
-            base_url=fake_openai_server,
-            api_key="test",
-            token_callback=_make_collector_callback(tokens),
+        reply = _stream(
+            {"role": "assistant", "content": "", "reasoning_content": "thinking..."},
+            {"content": "Final"},
         )
-        m.initialize("Think and answer")
+        with _serving(reply) as server:
+            m = OpenAICompatibleModel(
+                "fake-model",
+                base_url=server.base_url,
+                api_key="test",
+                token_callback=_noop_callback,
+            )
+            m.initialize("Think and answer")
 
-        def dummy() -> str:
-            """Dummy."""
-            return "ok"
+            def dummy() -> str:
+                """Dummy."""
+                return "ok"
 
-        fc, content, response = m.generate_and_process_with_tools({"dummy": dummy})
+            fc, content, response = m.generate_and_process_with_tools({"dummy": dummy})
         assert "Final" in content
 
 

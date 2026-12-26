@@ -16,7 +16,6 @@ in the discarded ledger instead of inflating the new task's budget.
 from __future__ import annotations
 
 import functools
-import os
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -28,6 +27,7 @@ import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.merge_conflict_resolver import run_merge_sea
+from kiss.agents.sorcar.relentless_agent import _ledger_totals
 from kiss.agents.sorcar.sorcar_agent import _attribute_sub_usage, _live_agent_usage
 from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.server.parallel_agent_harness import (
@@ -37,24 +37,18 @@ from kiss.tests.server.parallel_agent_harness import (
     StandInModelServer,
     finish_response,
 )
-
-_DISABLE_ENV = "KISS_DISABLE_TASK_CLASSIFIER"
+from kiss.tests.server.pause import Pause
 
 
 @pytest.fixture
-def home() -> Iterator[IsolatedKissHome]:
+def home(monkeypatch: pytest.MonkeyPatch) -> Iterator[IsolatedKissHome]:
     """Isolated ``KISS_HOME`` with the task classifier off."""
-    saved = os.environ.get(_DISABLE_ENV)
-    os.environ[_DISABLE_ENV] = "1"
+    monkeypatch.setenv("KISS_DISABLE_TASK_CLASSIFIER", "1")
     isolated = IsolatedKissHome("kiss-merge-epoch-")
-    isolated.write_config()
     try:
+        isolated.write_config()
         yield isolated
     finally:
-        if saved is None:
-            os.environ.pop(_DISABLE_ENV, None)
-        else:
-            os.environ[_DISABLE_ENV] = saved
         isolated.cleanup()
 
 
@@ -69,11 +63,13 @@ def _parent_at(standin: StandInModelServer, repo: Path) -> ChatSorcarAgent:
 def test_spend_lands_in_the_launching_epoch(home: IsolatedKissHome) -> None:
     """The parent resets for its next task mid-merge: that task is not billed."""
     parent: ChatSorcarAgent | None = None
+    launching: list[Any] = []
 
     def respond(_request: dict[str, Any]) -> dict[str, Any]:
         # The resolver's one model call: meanwhile the parent starts
         # its next task, swapping its usage epoch.
         assert parent is not None
+        launching.append(parent._usage_epoch())
         parent.reset_usage()
         return finish_response("conflict resolved")
 
@@ -83,7 +79,12 @@ def test_spend_lands_in_the_launching_epoch(home: IsolatedKissHome) -> None:
         run_merge_sea(parent, "resolve f.txt", home.repo)
     finally:
         standin.stop()
+    assert len(launching) == 1, "the resolver made no model call"
+    assert parent._usage_epoch() is not launching[0], "the parent's epoch was not reset"
     assert parent.usage_snapshot() == (0.0, 0, 0)
+    # The resolver did spend, and its spend settled in the launching epoch.
+    _budget, tokens, steps = _ledger_totals(launching[0])
+    assert steps >= 1 and tokens > 0
 
 
 def test_spend_is_attributed_without_a_reset(home: IsolatedKissHome) -> None:
@@ -98,14 +99,23 @@ def test_spend_is_attributed_without_a_reset(home: IsolatedKissHome) -> None:
     assert steps >= 1 and tokens > 0
 
 
-def _stop_as_the_resolver_calls(code: CodeType, frame: FrameType, event: str, arg: Any) -> None:
-    """Profile hook: inject the task Stop as ``run_merge_sea`` calls the function of *code*."""
-    if (
-        event == "call" and frame.f_code is code
-        and frame.f_back is not None and frame.f_back.f_code is run_merge_sea.__code__
-    ):
-        sys.setprofile(None)
+def _stop_as_the_resolver_calls(
+    code: CodeType, fired: threading.Event, _frame_locals: dict[str, Any],
+) -> bool:
+    """Inject the task Stop as ``run_merge_sea`` calls the function of *code*, once.
+
+    A *matching* of :class:`Pause` that never pauses: it finds the
+    entered frame of *code* on the calling stack and stops the thread
+    only when ``run_merge_sea`` is its caller.
+    """
+    frame: FrameType | None = sys._getframe(1)
+    while frame is not None and frame.f_code is not code:
+        frame = frame.f_back
+    caller = frame.f_back if frame is not None else None
+    if caller is not None and caller.f_code is run_merge_sea.__code__ and not fired.is_set():
+        fired.set()
         inject_async_exception(threading.get_ident(), KeyboardInterrupt)
+    return False
 
 
 @pytest.mark.parametrize("step", [_live_agent_usage, _attribute_sub_usage])
@@ -125,13 +135,12 @@ def test_a_stop_during_the_accounting_still_closes_the_resolver_tab(
     try:
         parent = _parent_at(standin, home.repo)
         parent.printer = CapturePrinter()
-        sys.setprofile(functools.partial(_stop_as_the_resolver_calls, step.__code__))
-        try:
-            with pytest.raises(KeyboardInterrupt):
-                run_merge_sea(parent, "resolve f.txt", home.repo)
-        finally:
-            sys.setprofile(None)
+        fired = threading.Event()
+        stopping = functools.partial(_stop_as_the_resolver_calls, step.__code__, fired)
+        with Pause(step.__code__, stopping), pytest.raises(KeyboardInterrupt):
+            run_merge_sea(parent, "resolve f.txt", home.repo)
     finally:
         standin.stop()
+    assert fired.is_set(), "run_merge_sea never called the accounting step"
     done = parent.printer.events_of_type("subagentDone")
     assert any(e["tab_id"].endswith("__merge") for e in done), parent.printer.captured

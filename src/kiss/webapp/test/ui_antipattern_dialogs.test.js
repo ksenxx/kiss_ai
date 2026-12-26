@@ -21,10 +21,7 @@ const h = require('./ui_antipattern_harness');
 
 const {test, report} = h.makeRunner();
 
-const FILE_ENTRIES = [
-  {name: 'foo.py', path: h.WD + '/foo.py', isDir: false},
-  {name: 'src', path: h.WD + '/src', isDir: true},
-];
+const {FILE_ENTRIES} = h;
 
 /**
  * Run *body* in a child node process that has a runner's `test` and
@@ -43,10 +40,7 @@ function runProbe(body) {
   });
 }
 
-/** The strip entry of the open file *name*, or null. */
-function fileTab(win, name) {
-  return win.document.querySelector(`.content-tab[aria-label="${name}"]`);
-}
+const {fileTab} = h;
 
 /** The names of the open files, in the strip's order. */
 function openFileNames(win) {
@@ -91,24 +85,7 @@ function fileQuestion(win, prefix, name) {
  */
 async function openFiles(narrow, files, scripts) {
   const ctx = h.makePage({narrow, scripts});
-  h.send(ctx.win, {type: 'configData', config: {work_dir: '/ws/a'}});
-  h.send(ctx.win, {
-    type: 'tabs_state',
-    tabs: [{tabId: 'a1', workDir: '/ws/a', chatId: 'chat-1'}],
-  });
-  for (const name of files) {
-    const path = '/shared/' + name;
-    h.send(ctx.win, {
-      type: 'fileContent',
-      tabId: 'a1',
-      path,
-      name,
-      content: 'v1',
-      version: '1',
-    });
-    // The stubbed editor is created on the next microtask.
-    await h.sleep(0);
-  }
+  await h.openFileTabs(ctx, files);
   h.click(ctx.win, fileTab(ctx.win, files[files.length - 1]));
   return ctx;
 }
@@ -491,37 +468,8 @@ async function main() {
     win.close();
   });
 
-  await test('Save and close saves, then closes on the fileSaved reply', async () => {
-    const ctx = h.makePage();
-    const {win, posted} = ctx;
-    await h.openDirtyContentTab(ctx);
-    const strip = win.document.querySelector('.chat-tab.content-tab');
-    h.click(win, strip.querySelector('.chat-tab-close'));
-    const t = win.document.querySelector(
-      '.inline-question[data-question-id^="close-dirty-"]',
-    );
-    h.click(win, h.questionButton(t, 'Save and close'));
-    const saves = h.ofType(posted, 'saveFile');
-    assert.strictEqual(saves.length, 1, 'one saveFile went out');
-    assert.strictEqual(saves[0].content, 'v1 edited');
-    assert.strictEqual(
-      h.contentTabStrips(win).length,
-      1,
-      'open until the reply',
-    );
-    h.send(win, {
-      type: 'fileSaved',
-      token: saves[0].token,
-      ok: true,
-      version: 'ver-2',
-    });
-    assert.strictEqual(
-      h.contentTabStrips(win).length,
-      0,
-      'closed after the save',
-    );
-    win.close();
-  });
+  // Save and close on a real file (saved to disk, then the tab closes)
+  // is checked in Chromium: tests/webapp/test_content_tab_editing.py.
 
   await test('Save and close keeps the tab (and edits) when the save fails', async () => {
     const ctx = h.makePage();
@@ -770,10 +718,8 @@ async function main() {
       // The docked panel is no drawer to close: its section gives the
       // window back as a panel that does not hold the file.
       else
-        covers['a section of the side panel'] = () =>
-          win.PanelExpand.expand(
-            h.byId(win, 'explorer-tree').closest('.meta-section'),
-          );
+        covers['the Apps section of the side panel'] = () =>
+          win.PanelExpand.expand(h.byId(win, 'meta-launcher-section'));
       for (const [name, cover] of Object.entries(covers)) {
         h.click(win, win.document.querySelector('.content-save-btn'));
         cover();
@@ -992,6 +938,53 @@ async function main() {
     assert.match(res.stdout, /\u2713 quiet\n/, 'the ledger is per test');
     assert.match(res.stdout, /\u2713 handled\n/);
     assert.match(res.stdout, /\nprobe: 2 passed, 2 failed\n$/);
+
+    // Tests overlap: the error a timer of async test 'a' throws, while
+    // 'a' is held and 'b' runs to its end, is a's, not b's.  One thrown
+    // after its test ended, before report() or after it, used to leave
+    // the exit status 0 behind '1 passed, 0 failed'.
+    const overlap = runProbe(
+      'const {win} = h.makePage();' +
+        "const btn = win.document.getElementById('send-btn');" +
+        "btn.addEventListener('click', () => { throw new Error('boom'); });" +
+        '(async () => {' +
+        ' let release;' +
+        " const a = test('a', () => new Promise(done => { release = done;" +
+        '  win.setTimeout(() => h.click(win, btn), 0); }));' +
+        ' await h.sleep(5);' +
+        " test('b', () => {});" +
+        ' release(); await a;' +
+        " report('probe'); })();",
+    );
+    assert.strictEqual(overlap.status, 1, overlap.stdout + overlap.stderr);
+    assert.match(overlap.stdout, /\u2717 a\n {6}Error: uncaught page error:\nError: boom\n/);
+    assert.match(overlap.stdout, /\u2713 b\n/, "a's error is not b's");
+    const late = runProbe(
+      'const {win} = h.makePage();' +
+        "const btn = win.document.getElementById('send-btn');" +
+        "btn.addEventListener('click', () => { throw new Error('boom'); });" +
+        "test('arms', () => { win.setTimeout(() => h.click(win, btn), 0); });" +
+        "report('probe');",
+    );
+    assert.strictEqual(late.status, 1, late.stdout + late.stderr);
+    assert.match(
+      late.stdout,
+      /probe: 1 passed, 0 failed\n\nafter its test had ended, a page raised:\nError: boom\n/,
+    );
+    const beforeReport = runProbe(
+      'const {win} = h.makePage();' +
+        "const btn = win.document.getElementById('send-btn');" +
+        "btn.addEventListener('click', () => { throw new Error('boom'); });" +
+        "test('arms', () => { win.setTimeout(() => h.click(win, btn), 0); });" +
+        // report() itself must fail the run: were it to return, the
+        // probe would end with status 2.
+        "h.sleep(5).then(() => { report('probe'); process.exit(2); });",
+    );
+    assert.strictEqual(beforeReport.status, 1, beforeReport.stdout + beforeReport.stderr);
+    assert.match(
+      beforeReport.stdout,
+      /probe: 1 passed, 0 failed\n\nafter its test had ended, a page raised:\nError: boom\n/,
+    );
   });
 
   // An async test still running when report() is called is not in the

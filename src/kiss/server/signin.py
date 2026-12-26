@@ -34,7 +34,10 @@ then, when the hook exits, ``signinDone`` (broadcast, so the window
 closes in every browser of this daemon) or ``signinError``.
 ``signinPaste`` forwards a pasted redirect URL or code to the hook's
 stdin, for a browser on another machine, whose redirect to the hook's
-loopback port cannot land; ``signinCancel`` ends the login.
+loopback port cannot land; ``signinCancel`` ends the login.  A page
+that lost the connection it clicked on sends the click's ``signinLogin``
+again before it pastes: the running login then answers the connection
+the page has now (:meth:`SigninLogin.start`).
 
 Without the hook, or with a broken one (not executable, non-zero exit,
 bad JSON, slow), the web app shows nothing: a brand's sign-in must never
@@ -52,6 +55,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -70,7 +74,7 @@ from kiss.core.processes import (
     exited_unreaped,
     kill_process_group,
     popen_process_group,
-    run_process_group,
+    run_capped,
     terminate_process_group,
 )
 
@@ -96,11 +100,20 @@ HOOK_EXIT_POLL = 0.05
 """Seconds between the relay's looks, while the ``login`` hook's stdout is silent, at what
 the pipe holds and whether the hook is still running (:func:`_hook_lines`)."""
 
+OUTPUT_LIMIT = 1 << 20
+"""Bytes of a hook's output the daemon holds: ``status``'s whole answer (more is a broken
+hook), and the unfinished line of ``login`` (a line past it keeps its tail, no JSON object)."""
+
 PASTE_LIMIT = 4096
 """Characters of a paste handed to the hook: enough for any redirect URL, less than a pipe holds."""
 
 ENDED_ELSEWHERE = "The sign-in was ended from another window: click a button to start it again."
 """The ``signinError`` of a window whose login another window's click or "Not now" ended."""
+
+OUTCOMES_KEPT = 64
+"""The clicks whose login the daemon remembers having run (:meth:`SigninLogin.start`): more
+than the windows a user has open, and a bound on what a page that clicks without end makes
+the daemon keep."""
 
 Reply = Callable[[dict[str, Any], bool], None]
 """Delivers an event to the window that clicked (``False``) or to every window (``True``)."""
@@ -122,11 +135,25 @@ def _hook_env() -> dict[str, str]:
     return {**child_environ(), "KISS_HOME": str(machine_home())}
 
 
+def _names_one_click(attempt: str) -> bool:
+    """Whether *attempt* is a token no other click has, in any window: a UUID.
+
+    The page makes one for each click (``genTabId`` of ``main.js``).  A
+    page of an earlier version counted its clicks (``signin-1``, alike
+    in every window), and a page that sends no token names nothing.
+    """
+    try:
+        uuid.UUID(attempt)
+    except ValueError:
+        return False
+    return True
+
+
 def _parse(line: str) -> dict[str, Any]:
     """The JSON object on *line*, or ``{}`` when it holds none."""
     try:
         value = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested past the parser's depth
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -177,7 +204,7 @@ def _hook_lines(proc: subprocess.Popen[str]) -> Iterator[str]:
         if unread is not None:
             unread -= len(chunk)
         lines = (pending + chunk).split(b"\n")
-        pending = lines.pop()
+        pending = lines.pop()[-OUTPUT_LIMIT:]
         for line in lines:
             yield line.decode("utf-8", errors="replace")
     if pending:
@@ -241,17 +268,22 @@ def _query_status(hook: Path) -> dict[str, Any] | None:
     a child the hook started must not outlive it.
     """
     try:
-        run = run_process_group([str(hook), "status"], STATUS_TIMEOUT, env=_hook_env())
-    except (OSError, subprocess.SubprocessError) as exc:
+        run = run_capped(
+            [str(hook), "status"], limit=OUTPUT_LIMIT, timeout=STATUS_TIMEOUT, env=_hook_env()
+        )
+    except OSError as exc:
         logger.warning("sign-in hook %s failed: %s", hook, exc)
         return None
-    status = _parse(run.stdout.strip().splitlines()[-1] if run.stdout.strip() else "")
-    if run.returncode != 0 or not status:
+    stdout = run.stdout.decode("utf-8", errors="replace").strip()
+    status = _parse(stdout.splitlines()[-1] if stdout else "")
+    if run.returncode != 0 or run.truncated or not status:
         logger.warning(
-            "sign-in hook %s: status exited %s with %r",
+            "sign-in hook %s: status exited %s (timed out %s, truncated %s) with %r",
             hook,
             run.returncode,
-            run.stdout[-200:],
+            run.timed_out,
+            run.truncated,
+            stdout[-200:],
         )
         return None
     if status.get("logged_in"):
@@ -279,7 +311,8 @@ class SigninLogin:
     leaves two hooks waiting on two loopback ports.  A window whose
     login another window ended is told so (:data:`ENDED_ELSEWHERE`),
     and its pastes never reach the login that replaced its own
-    (:meth:`paste`).
+    (:meth:`paste`).  A login answers the connection of its click, or
+    the one its page has since named the click on again (:meth:`start`).
     """
 
     def __init__(self) -> None:
@@ -291,10 +324,18 @@ class SigninLogin:
         self._provider = ""
         self._attempt = ""
         self._reply: Reply | None = None
+        self._url = ""
+        """The sign-in page ``_proc`` has named (``""``: none yet), under ``_lock``."""
+        self._outcomes: dict[str, dict[str, Any] | None] = {}
+        """The clicks, by the token that names each among every window's, whose login this
+        object has run, oldest first and :data:`OUTCOMES_KEPT` at most, each with the last
+        answer of its hook (``None``: none, the login runs or was ended); under ``_lock``."""
         self._ending: list[threading.Thread] = []
         """The :meth:`_end` threads of ended hooks not yet gone, under ``_lock``."""
         self._closed = False
         """Set by :meth:`close`, under ``_lock``: no :meth:`start` runs a hook any more."""
+        self._announced = 0
+        """The ``signinDone`` announcements made (:meth:`_announce`), counted under ``_lock``."""
 
     def start(self, provider: str, reply: Reply, owner: str = "", attempt: str = "") -> None:
         """Run ``signin login`` *provider*; relay its lines to *reply* from a thread.
@@ -304,7 +345,20 @@ class SigninLogin:
         when the hook fails; ``signinDone`` (``email``) goes to every
         window.  A hook that cannot start, or whose relay thread cannot,
         or that prints no URL first, is a ``signinError`` too.  After
-        :meth:`close` no hook is run, and nothing is sent.
+        :meth:`close` no hook is run, and nothing is sent; nor for a
+        click that waited for the lock while a sign-in was announced:
+        the ``signinDone`` closed its window, so its hook would wait
+        for a paste nobody can give.
+
+        A click this object has run the login of, made again (its
+        *attempt* is a token no other click has), starts nothing: its
+        page lost the connection it clicked on, where the login's
+        answers went, and names the click on the one it has now.  The
+        running login answers *reply* from here on, and names its page
+        again if it has one; a login that is over gives *reply* the
+        last answer of its hook (its ``signinError``, or ``signinDone``)
+        and nothing when it was ended instead: its window pastes into a
+        login that is gone, and is told so then.
 
         Args:
             provider: The provider id from the ``signin`` event.
@@ -318,8 +372,20 @@ class SigninLogin:
                 :meth:`paste` naming another one is not for this login.
         """
         hook = signin_hook()
+        announced = self._announced  # read before the wait for the lock
         with self._lock:
             if self._closed:  # the daemon is shutting down: a hook would outlive it
+                return
+            if announced != self._announced:  # signed in meanwhile: the window is gone
+                return
+            if attempt in self._outcomes:  # the click of a login run here, made again
+                answer = self._outcomes[attempt]
+                if self._proc is not None and attempt == self._attempt:
+                    self._owner, self._reply = owner, reply
+                    url = {"type": "signinUrl", "provider": self._provider, "url": self._url}
+                    answer = url if self._url else None
+                if answer is not None:
+                    reply(answer, False)
                 return
             if hook is None:  # nothing to run: the running login, if any, stays
                 error = {"type": "signinError", "provider": provider, "error": "no sign-in hook"}
@@ -340,17 +406,21 @@ class SigninLogin:
                     errors="replace",  # output that is not UTF-8 is not JSON, not a crash
                     env=_hook_env(),
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:  # ValueError: a NUL in the provider id
                 reply({"type": "signinError", "provider": provider, "error": str(exc)}, False)
                 return
             assert proc.stdin is not None
             os.set_blocking(proc.stdin.fileno(), False)  # see paste()
             self._proc = proc
             self._owner, self._provider, self._reply = owner, provider, reply
-            self._attempt = attempt
+            self._attempt, self._url = attempt, ""
+            if _names_one_click(attempt):
+                self._outcomes[attempt] = None
+                if len(self._outcomes) > OUTCOMES_KEPT:
+                    del self._outcomes[next(iter(self._outcomes))]
         thread = threading.Thread(
             target=self._relay,
-            args=(proc, provider, reply),
+            args=(proc, provider, reply, attempt),
             name="signin-login",
             daemon=True,
         )
@@ -372,7 +442,9 @@ class SigninLogin:
         own login was replaced or has ended, and the paste was on its
         way, or typed into the paste row its window still shows.  So is
         one naming another attempt than the hook's click.  A page that
-        reconnected since its click pastes on a connection that has
+        reconnected since its click names the click again before it
+        pastes (:meth:`start`) and is the login's window from then on;
+        one that does not pastes on a connection that has
         clicked nothing (``owner=""``): it is recognised by the attempt,
         which it must name.  The page names every click by an id no
         other click has, in any window, so the attempt tells the
@@ -497,9 +569,8 @@ class SigninLogin:
         assert proc.stdin is not None
         proc.stdin.close()
         if by and self._owner not in ("", by):
-            assert self._reply is not None
             error = {"type": "signinError", "provider": self._provider, "error": ENDED_ELSEWHERE}
-            self._reply(error, False)
+            self._tell(error)
         if exited:
             return
         try:
@@ -520,8 +591,26 @@ class SigninLogin:
         with self._lock:
             self._ending.remove(threading.current_thread())
 
-    def _relay(self, proc: subprocess.Popen[str], provider: str, reply: Reply) -> None:
+    def _tell(self, event: dict[str, Any]) -> None:
+        """Send *event* to the window the login last started answers (the lock is held)."""
+        assert self._reply is not None
+        self._reply(event, False)
+
+    def _conclude(self, attempt: str, event: dict[str, Any]) -> None:
+        """Send *event*, the last answer of the hook last started, the one of the click
+        *attempt*, to its window, and keep it for that click made again (the lock is held)."""
+        if attempt in self._outcomes:
+            self._outcomes[attempt] = event
+        self._tell(event)
+
+    def _relay(
+        self, proc: subprocess.Popen[str], provider: str, reply: Reply, attempt: str
+    ) -> None:
         """Thread body of :meth:`start`: the hook's first and last lines, as events.
+
+        They go to the window the login answers when they are sent: the
+        one that clicked (*reply*), or the one that click was made again
+        from since (:meth:`start`).
 
         A hook that :meth:`cancel` or a newer :meth:`start` has ended by
         the time a line is read sends nothing: its URL (a dead loopback
@@ -530,19 +619,27 @@ class SigninLogin:
         reply only queues the frame).  Its failure at the end is sent
         the same way: a retry that started between the check and the
         send would otherwise see the old failure reported after its own
-        URL.  A sign-in that succeeded is announced through the status
-        lock (:func:`_signed_in`), outside this one, and whoever ended
-        the hook since: the user is signed in.  The lines are read
-        until the hook's exit (:func:`_hook_lines`), so a helper that
-        outlives it with its stdout cannot hold up the result.
+        URL.  A first line that names no page, and is no verdict either,
+        ends the hook: it would wait for a sign-in the window offers no
+        way to make.  A sign-in that succeeded is announced
+        (:meth:`_announce`) whoever ended the hook since: the user is
+        signed in.  The lines are read until the hook's exit
+        (:func:`_hook_lines`), so a helper that outlives it with its
+        stdout cannot hold up the result.
         """
         assert proc.stdout is not None
         lines = _hook_lines(proc)
         first = _parse(next(lines, ""))
         url = first.get("url")
         with self._lock:
-            if url and self._proc is proc:
-                reply({"type": "signinUrl", "provider": provider, "url": str(url)}, False)
+            if self._proc is proc and url:
+                self._url = str(url)
+                self._tell({"type": "signinUrl", "provider": provider, "url": self._url})
+            elif self._proc is proc and not (first.get("logged_in") or first.get("error")):
+                self._end_locked()
+                error = "the sign-in hook printed no sign-in page"
+                failure = {"type": "signinError", "provider": provider, "error": error}
+                self._conclude(attempt, failure)
         last = first
         for line in lines:
             if line.strip():
@@ -567,9 +664,31 @@ class SigninLogin:
                 if proc.returncode != 0 or not last.get("logged_in"):
                     error = last.get("error") or (
                         f"the sign-in hook exited with status {proc.returncode}"
-                        if url
-                        else "the sign-in hook printed no sign-in page"
                     )
-                    reply({"type": "signinError", "provider": provider, "error": str(error)}, False)
+                    failure = {"type": "signinError", "provider": provider, "error": str(error)}
+                    self._conclude(attempt, failure)
                     return
-        locked_call(_status_lock, _signed_in, reply, str(last.get("email") or ""))
+        locked_call(_status_lock, self._announce, reply, str(last.get("email") or ""), attempt)
+
+    def _announce(self, reply: Reply, email: str, attempt: str) -> None:
+        """End any login still running and tell every window ``signinDone`` (status lock held).
+
+        The window of the click *attempt*, whose login succeeded, gets
+        it again when it names that click once more (:meth:`start`): it
+        may have been without a connection for the announcement.
+
+        A login started since the one that succeeded (another click
+        displaced it, or came after its end) waits for nothing: the
+        ``signinDone`` closes its window too.  The end and the
+        announcement are one step under this lock, so no login started
+        before the announcement outlives it, and a click waiting for the
+        lock meanwhile runs no hook (:meth:`start`).  The order of the two locks
+        (status, then this one, held only briefly) keeps :meth:`close`
+        from ever waiting on a ``status`` run.
+        """
+        with self._lock:
+            self._end_locked()
+            if attempt in self._outcomes:
+                self._outcomes[attempt] = {"type": "signinDone", "email": email}
+            _signed_in(reply, email)
+            self._announced += 1

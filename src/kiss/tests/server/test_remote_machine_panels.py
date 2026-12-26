@@ -21,7 +21,8 @@ by the machine's daemon, the reply stamped ``machine`` and ``forwarded``:
   ``error`` and the ``action``;
 * ``getSpendReport``, ``getRecommendations`` and ``getAppsStatus`` are
   the machine's figures, apps and tips, a ``recommendationClicked`` is
-  recorded in the MACHINE's click record, and an ``appAction`` stops a
+  recorded in the MACHINE's click record, a ``recommendationSeen``
+  deletes the row from the MACHINE's list, and an ``appAction`` stops a
   task channel of the MACHINE's cron store;
 * ``searchSkills`` / ``installSkill`` / ``getSkills`` / ``deleteSkill``
   ask the registry from the MACHINE, check the skill there, install it
@@ -238,6 +239,16 @@ class TestRemoteMachinePanels(RemoteMachineCase):
             (clicked["task"], clicked["position"], clicked["shown"]), ("Run the tests", 2, 2),
         )
         self.assertEqual(feedback.load_feedback(), mine, "this daemon recorded no click")
+        # A row the card has shown is deleted from the machine's list, likewise without a reply.
+        seen = {"type": "recommendationSeen", "task": "Fix the parser"}
+        await self._send({**seen, "machine": "nowhere"})
+        await self._send({**seen, "machine": "box"})
+        for _ in range(100):
+            tips = await self._ask_box({"type": "getRecommendations"}, "recommendations")
+            if tips["tasks"] == ["Run the tests"]:
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual(tips["tasks"], ["Run the tests"])
 
         apps = await self._ask_box({"type": "getAppsStatus"}, "appsStatus")
         self.assertEqual(apps.get("error", ""), "")
@@ -271,8 +282,10 @@ class TestRemoteMachinePanels(RemoteMachineCase):
             await self._send(poll)
             refreshed = await self._ask_box({**poll, "refresh": True}, "appsStatus")
             self.assertEqual(_telegram_accounts(refreshed), ["default"])
+            self.assertIs(refreshed["refresh"], True)
             held.release()
             polled = await self._next("appsStatus", forwarded=True)
+            self.assertIs(polled["refresh"], False)
         again = await self._ask_box(poll, "appsStatus")
         later = [reply["serial"] - refreshed["serial"] for reply in (polled, again)]
         self.assertEqual(later, [1, 2])
@@ -649,8 +662,12 @@ class TestRemoteMachineSkills(RemoteMachineCase):
         # Installed on the machine, not here.
         folder = Path(self.tmpdir) / "remote-home" / "plugins" / "greeter"
         self.assertTrue((folder / "skills" / "hello" / "SKILL.md").is_file())
-        listed = await self._ask_box({"type": "getPackages", **plugin}, "packages")
+        listed = await self._ask_box(
+            {"type": "getPackages", "listGeneration": 4, **plugin}, "packages",
+        )
         self.assertEqual((listed["machine"], listed["kind"]), ("box", "plugin"))
+        # A refresh's list repeats its generation (P258-4).
+        self.assertEqual(listed["listGeneration"], 4)
         self.assertEqual(
             [(package["name"], package["summary"]) for package in listed["packages"]],
             [("greeter", "1 skill")],
@@ -659,7 +676,8 @@ class TestRemoteMachineSkills(RemoteMachineCase):
         self.assertNotIn("forwarded", mine)
         self.assertEqual(mine["packages"], [])
         # The plugin's skill is one of the machine's, and goes with the plugin only.
-        skills = await self._ask_box({"type": "getSkills"}, "skills")
+        skills = await self._ask_box({"type": "getSkills", "listGeneration": 5}, "skills")
+        self.assertEqual(skills["listGeneration"], 5)
         self.assertEqual(
             [(skill["name"], skill["deletable"]) for skill in skills["skills"]],
             [("greeter:hello", False)],

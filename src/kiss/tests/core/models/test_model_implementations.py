@@ -24,7 +24,6 @@ from kiss.core.models.model_info import (
     calculate_cost,
     model,
 )
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 from kiss.tests.conftest import (
     requires_anthropic_api_key,
     requires_gemini_api_key,
@@ -34,31 +33,10 @@ from kiss.tests.core import local_anthropic_server as anthropic_server
 
 
 def _mi_for_test(
-    ctx: int,
-    inp: float,
-    out: float,
-    fc: bool = True,
-    emb: bool = False,
-    gen: bool = True,
-    cr: float | None = None,
-    cw: float | None = None,
-    cw1h: float | None = None,
-    thinking: str | None = None,
+    ctx: int, inp: float, out: float, cr: float | None = None, cw: float | None = None
 ) -> ModelInfo:
-    """Local replacement for the old private ``_mi`` helper.
-
-    The runtime model table now lives in MODEL_INFO.json so the
-    short-syntax ``_mi`` helper is gone, but these tests still want to
-    construct synthetic ``ModelInfo`` instances quickly.
-    """
-    return ModelInfo(ctx, inp, out, fc, emb, gen, cr, cw, cw1h, thinking)
-
-
-MODEL_CONFIGS = [
-    pytest.param("claude-haiku-4-5", "AnthropicModel", "4", marks=requires_anthropic_api_key),
-    pytest.param("gemini-3-flash-preview", "GeminiModel", "6", marks=requires_gemini_api_key),
-    pytest.param("gpt-4.1-mini", "OpenAICompatibleModel", "10", marks=requires_openai_api_key),
-]
+    """A synthetic generation model with function calling and the given prices."""
+    return ModelInfo(ctx, inp, out, True, False, True, cr, cw)
 
 
 @requires_anthropic_api_key
@@ -236,8 +214,8 @@ class TestCachePricing:
             if not name.startswith("claude-"):
                 continue
             # platform.claude.com pricing: Fable/Mythos 5.2 $0.20 on $8 and
-            # Fable/Mythos 5.1 $0.25 on $10 (0.025x), Opus 5.5 $0.20 on $4 and
-            # Sonnet 5.5 $0.10 on $2 (0.05x), every other Claude 0.1x.
+            # Fable/Mythos 5.1 $0.25 on $10 (0.025x), Opus 5.5/5.6 $0.20 on $4 and
+            # Sonnet 5.5/5.6 $0.10 on $2 (0.05x), every other Claude 0.1x.
             read_mult = 0.1
             if name.startswith(
                 (
@@ -248,7 +226,9 @@ class TestCachePricing:
                 )
             ):
                 read_mult = 0.025
-            elif name.startswith(("claude-opus-5-5", "claude-sonnet-5-5")):
+            elif name.startswith(
+                ("claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6")
+            ):
                 read_mult = 0.05
             assert info.cache_read_price_per_1M == pytest.approx(
                 info.input_price_per_1M * read_mult
@@ -419,10 +399,12 @@ class TestCachePricing:
         cache_read = info.cache_read_price_per_1M
         assert cache_read is None or 0 < cache_read <= info.input_price_per_1M
         assert info.cache_write_price_per_1M is None
-        fresh = _mi_for_test(131_072, 0.15, 0.6)
-        _apply_cache_pricing("openrouter/openai/gpt-oss-120b", fresh)
-        assert fresh.cache_read_price_per_1M is None
-        assert fresh.cache_write_price_per_1M is None
+        # Nor under its bare name, as a custom endpoint registers it (it read at half price).
+        for name in ("openrouter/openai/gpt-oss-120b", "gpt-oss-120b"):
+            fresh = _mi_for_test(131_072, 0.15, 0.6)
+            _apply_cache_pricing(name, fresh)
+            assert fresh.cache_read_price_per_1M is None, name
+            assert fresh.cache_write_price_per_1M is None, name
 
     def test_embedding_models_no_cache_pricing(self):
         for name in ("text-embedding-3-small", "text-embedding-3-large", "text-embedding-ada-002"):
@@ -451,11 +433,6 @@ class TestCachePricing:
     def test_apply_cache_pricing_respects_existing_prices(self):
         info = _mi_for_test(1000, 10.0, 20.0, cr=1.0, cw=2.0)
         _apply_cache_pricing("gpt-4o", info)
-        assert info.cache_read_price_per_1M == 1.0
-        assert info.cache_write_price_per_1M == 2.0
-
-    def test_model_info_explicit_cache_prices_override_loop(self):
-        info = _mi_for_test(1000, 10.0, 20.0, cr=1.0, cw=2.0)
         assert info.cache_read_price_per_1M == 1.0
         assert info.cache_write_price_per_1M == 2.0
 

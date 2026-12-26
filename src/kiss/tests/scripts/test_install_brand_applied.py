@@ -34,11 +34,9 @@ Covered:
 
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -48,6 +46,8 @@ from kiss.tests.conftest import find_free_port
 from kiss.tests.scripts.test_install_brand_homes_vscode_notice import (
     STUB_CODE,
     STUB_UV,
+    stop_daemons,
+    wait_for_records,
 )
 from kiss.tests.scripts.test_install_update_lock import (
     STUB_CLOUDFLARED,
@@ -55,30 +55,57 @@ from kiss.tests.scripts.test_install_update_lock import (
     STUB_GIT,
     STUB_UNAME,
     WHITELISTED_TOOLS,
-    _alive,
     _seed_project,
 )
 
 pytest.importorskip("fcntl", reason="POSIX-only: bash install.sh and flock")
 
-# The ``kiss-web`` stub of STUB_UV, made to come up: it writes the
-# endpoint and URL files and listens on KISS_WEB_PORT until the test
-# kills it.
-STUB_UV_UP = STUB_UV.replace(
-    "exec sleep 60\n",
-    'home="${KISS_HOME:-$HOME/.kiss}"\n'
-    "mkdir -p \"$home\"\n"
-    "printf '{\"url\":\"wss://127.0.0.1:1/\",\"token\":\"t\"}' > \"$home/sorcar-local.json\"\n"
-    "printf '{\"loopback\":\"http://127.0.0.1:%s\",\"tunnel\":\"https://up.trycloudflare.com\"}' "
-    '"$KISS_WEB_PORT" > "$home/remote-url.json"\n'
-    'exec "$KISS_TEST_PYTHON" -c \'import os, socket, time\n'
-    "s = socket.socket()\n"
-    "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
-    's.bind(("127.0.0.1", int(os.environ["KISS_WEB_PORT"])))\n'
-    "s.listen()\n"
-    "time.sleep(120)'\n",
+# The ``kiss-web`` stub of STUB_UV, made to come up: it listens on
+# KISS_WEB_PORT and, once it listens, writes the URL and then the
+# endpoint file, as kiss-web does: a port another process holds fails
+# the start instead of passing for it.  It leaves as STUB_UV's daemon
+# does: at its gate (KISS_TEST_STOP, or the ``stop`` mark), on TERM,
+# when its mark folder is gone or after two minutes.  The python itself
+# records its pid in ``daemon`` (once its TERM handler is in place) and,
+# from a ``finally``, in ``daemon-exited``: a start that fails (a port
+# already held) is recorded as exited too, so :func:`stop_daemons` never
+# waits for it.  Everything of STUB_UV's daemon script after its
+# ``daemon-pwd`` record is replaced.
+_DAEMON_HEAD, _DAEMON_REST = STUB_UV.split('pwd >> "$KISS_TEST_MARK_DIR/daemon-pwd"\n', 1)
+_PID_RECORD = 'echo "$$" >> "$KISS_TEST_MARK_DIR/daemon"\n'
+assert _PID_RECORD in _DAEMON_HEAD
+STUB_UV_UP = (
+    _DAEMON_HEAD.replace(_PID_RECORD, "")
+    + 'pwd >> "$KISS_TEST_MARK_DIR/daemon-pwd"\n'
+    + 'exec "$KISS_TEST_PYTHON" -c \'import json, os, signal, socket, sys, time\n'
+    'marks = os.environ["KISS_TEST_MARK_DIR"]\n'
+    "signal.signal(signal.SIGTERM, signal.default_int_handler)\n"
+    "try:\n"
+    '    with open(marks + "/daemon", "a") as started:\n'
+    "        print(os.getpid(), file=started)\n"
+    "    s = socket.socket()\n"
+    "    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+    '    port, home = int(os.environ["KISS_WEB_PORT"]), sys.argv[1]\n'
+    '    s.bind(("127.0.0.1", port))\n'
+    "    s.listen()\n"
+    "    os.makedirs(home, exist_ok=True)\n"
+    '    with open(home + "/remote-url.json", "w") as url:\n'
+    '        json.dump({"loopback": f"http://127.0.0.1:{port}",'
+    ' "tunnel": "https://up.trycloudflare.com"}, url)\n'
+    '    with open(home + "/sorcar-local.json", "w") as endpoint:\n'
+    '        json.dump({"url": "wss://127.0.0.1:1/", "token": "t"}, endpoint)\n'
+    '    stop = os.environ.get("KISS_TEST_STOP") or marks + "/stop"\n'
+    "    deadline = time.monotonic() + 120\n"
+    "    while not os.path.exists(stop) and os.path.isdir(marks)"
+    " and time.monotonic() < deadline:\n"
+    "        time.sleep(0.05)\n"
+    "except KeyboardInterrupt:\n"
+    "    pass\n"
+    "finally:\n"
+    '    with open(marks + "/daemon-exited", "a") as exited:\n'
+    "        print(os.getpid(), file=exited)' \"${KISS_HOME:-$HOME/.kiss}\"\n"
+    + _DAEMON_REST[_DAEMON_REST.index("EOF\n"):]
 )
-assert STUB_UV_UP != STUB_UV
 
 # ``uv sync`` fails for the home named by a ``uv-sync-fails-<home>`` mark.
 STUB_UV_SYNC_FAILS = STUB_UV_UP.replace(
@@ -150,13 +177,8 @@ class BrandAppliedTest(unittest.TestCase):
         # found on PATH outside the project's venv would make the probe
         # refuse and the installer defer the daemon's restart.
         python = sys.executable
-        # Not the kernel's pick (a bind to port 0): the kernel hands the ports of
-        # that range to every other process too, and in a full run one of them
-        # held this port when the stub daemon went to bind it ("Address already
-        # in use"), so the daemon never came up.
-        self.port = find_free_port()
         # No DISPLAY and no systemctl: a remote Linux box whose daemon is
-        # a detached process; the stub daemon listens on a free port.
+        # a detached process; the stub daemon listens on a free port (_run).
         # The start budget is generous: on a loaded machine the stub (a
         # bash wrapper exec'ing python) has taken over 15 s to bind, and
         # the installer's resulting warning lands in ``.install-problems``.
@@ -167,7 +189,6 @@ class BrandAppliedTest(unittest.TestCase):
             "KISS_TEST_RELEASE": str(self.tmp / "release"),
             "KISS_TEST_RELEASE2": str(self.tmp / "release2"),
             "KISS_TEST_PYTHON": python,
-            "KISS_WEB_PORT": str(self.port),
             "KISS_WEB_START_TIMEOUT": "60",
             "KISS_WEBAPP_WAIT_SECS": "10",
             "LANG": "C",
@@ -180,26 +201,44 @@ class BrandAppliedTest(unittest.TestCase):
         self.app = self.brand / "s10s"
         self.legacy = self.brand / "kiss"
 
+        # The gate of the daemons the next run starts (see _stop_daemons).
+        self.stops = 0
+        self.gate = self.marks / "stop-0"
+
     def tearDown(self) -> None:
-        self._stop_daemons()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        try:
+            self._stop_daemons()
+        finally:
+            shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _stop_daemons(self) -> None:
-        daemon = self.marks / "daemon"
-        if not daemon.exists():
-            return
-        for pid in daemon.read_text().split():
-            if _alive(int(pid)):
-                os.kill(int(pid), signal.SIGKILL)
-        daemon.unlink()
-        (self.marks / "daemon-start").unlink(missing_ok=True)
+        """Stop the daemons of the runs so far and forget their marks.
+
+        The next run's daemons get a gate of their own, so the one
+        opened here cannot stop them.
+        """
+        stop_daemons(self.marks, self.gate)
+        for name in ("daemon", "daemon-exited", "daemon-start"):
+            (self.marks / name).unlink(missing_ok=True)
+        self.stops += 1
+        self.gate = self.marks / f"stop-{self.stops}"
 
     def _run(self, extra_env: dict[str, str] | None = None, ok: bool = True) -> str:
-        """Run install.sh non-interactively; return its combined output."""
+        """Run ``install.sh --non-interactive --dev``; return its combined output.
+
+        Each run gets a port leased for it (:func:`find_free_port`, not the
+        kernel's pick, which it hands every other process too), which the
+        daemon it starts binds well within the lease.
+        """
         proc = subprocess.run(
-            ["bash", str(self.project / "install.sh"), "--non-interactive"],
+            ["bash", str(self.project / "install.sh"), "--non-interactive", "--dev"],
             cwd=self.tmp,
-            env={**self.env, **(extra_env or {})},
+            env={
+                **self.env,
+                "KISS_WEB_PORT": str(find_free_port()),
+                "KISS_TEST_STOP": str(self.gate),
+                **(extra_env or {}),
+            },
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -210,12 +249,7 @@ class BrandAppliedTest(unittest.TestCase):
         return out
 
     def _daemon_starts(self) -> list[str]:
-        deadline = time.monotonic() + 10.0
-        path = self.marks / "daemon-start"
-        while not path.exists():
-            self.assertLess(time.monotonic(), deadline, "the daemon was not started")
-            time.sleep(0.05)
-        return path.read_text().splitlines()
+        return wait_for_records(self.marks / "daemon-start", 1)
 
     def _seed_legacy(self, extra: str | None = None) -> None:
         """Lay out an old ~/.s10s/kiss app, with *extra* (a non-installer file) when given."""
@@ -254,6 +288,10 @@ class BrandAppliedTest(unittest.TestCase):
 
         out = self._run()
 
+        # The hook runs in step [5/5], before the daemon restart.
+        hook_at = out.index(f"Running post-install hook {self.brand / 'post-install.d' / 'brand'}")
+        self.assertLess(out.index(">>> [5/5]"), hook_at)
+        self.assertLess(hook_at, out.index("kiss-web is up"))
         self.assertIn(f">>> [1/5] Copying KISS Sorcar to {self.home / '.kiss' / 'kiss'}...", out)
         self.assertIn("Installing into brand home ~/.s10s...", out)
         self.assertIn(f"   Installed into brand home {self.brand}", out)

@@ -31,7 +31,7 @@ from kiss.agents.third_party_agents.googlechat.googlechat_sea import (
     connection_status,
 )
 from kiss.tests.agents.third_party_agents.google_test_utils import TOKEN, GoogleServer, approve
-from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools
+from kiss.tests.agents.third_party_agents.muse_test_utils import auth_tools, finish_tool
 from kiss.tests.agents.third_party_agents.recording_http import (
     RecordingHandler,
     RecordingServer,
@@ -53,9 +53,6 @@ class _ChatHandler(RecordingHandler):
             if ok
             else {"error": {"code": 401, "message": "Invalid Credentials"}},
         )
-
-
-pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
 @pytest.fixture()
@@ -126,7 +123,7 @@ def test_sign_in_flow_builds_the_chat_service(chat) -> None:
     started = json.loads(tools["authenticate_googlechat"]())
     assert started["status"] == "consent_required"
     approve(google, started)
-    assert json.loads(tools["finish_googlechat_auth"]())["ok"] is True
+    assert finish_tool(tools["finish_googlechat_auth"])["ok"] is True
     assert agent._is_authenticated() is True
     result = json.loads(agent._backend.list_spaces())
     assert result["spaces"] == [{"name": "spaces/A", "display_name": "Team", "type": "ROOM"}]
@@ -192,7 +189,7 @@ def test_cron_preflight_status_prefers_a_usable_service_account(chat) -> None:
     path.unlink()
     agent = GoogleChatAgent()
     approve(google, json.loads(auth_tools(agent)["authenticate_googlechat"]()))
-    assert json.loads(auth_tools(agent)["finish_googlechat_auth"]())["ok"] is True
+    assert finish_tool(auth_tools(agent)["finish_googlechat_auth"])["ok"] is True
     assert connection_status() == "ACTIVE"
     google.refresh_status = 503  # Google's token endpoint is down
     assert connection_status() == "UNKNOWN"

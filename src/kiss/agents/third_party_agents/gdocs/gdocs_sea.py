@@ -23,29 +23,27 @@ Usage::
 from __future__ import annotations
 
 import json
-import threading
 from typing import Any
 from urllib.parse import quote
 
 from kiss.agents.seas.base.base_sea import ChannelSea
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
-    ToolMethodBackend,
     channel_main,
     dump_bounded,
 )
-from kiss.agents.third_party_agents._google_oauth import GoogleSession, is_connected
 from kiss.agents.third_party_agents._google_oauth import (
     connection_status as google_connection_status,
 )
+from kiss.agents.third_party_agents._google_oauth import is_connected
 from kiss.agents.third_party_agents._google_workspace_utils import (
+    GoogleRestBackend,
     bad_segment,
     google_auth_prompt,
     make_google_auth_tools,
 )
 
 _SERVICE = "google_docs"
-_TIMEOUT = 30
 
 
 def connection_status() -> str:
@@ -81,18 +79,6 @@ class GdocsSea(ChannelSea):
     def system_prompt(self, system_prompt: str) -> str:
         """Return the channel guidance appended to the run's system prompt."""
         return system_prompt + "\n\n" + GoogleDocsAgent.channel_system_prompt
-
-
-def _escape_drive_query(query: str) -> str:
-    """Escape a value for embedding in a Drive ``q`` single-quoted string.
-
-    Args:
-        query: Raw user-supplied search text.
-
-    Returns:
-        The text with backslashes and single quotes backslash-escaped.
-    """
-    return query.replace("\\", "\\\\").replace("'", "\\'")
 
 
 def _extract_content_text(content: list[Any]) -> list[str]:
@@ -155,67 +141,11 @@ def _extract_tabs_text(tabs: list[Any]) -> list[str]:
     return parts
 
 
-class GoogleDocsChannelBackend(ToolMethodBackend):
-    """Channel backend for the Google Docs REST API.
-
-    Talks to ``docs.googleapis.com`` (and Drive v3 for listing) through
-    a :class:`GoogleSession`, which signs each request with the user's
-    Google token.  Outbound-only: there is no inbound message stream.
-    """
+class GoogleDocsChannelBackend(GoogleRestBackend):
+    """Channel backend for the Google Docs REST API at ``docs.googleapis.com``."""
 
     def __init__(self) -> None:
-        self._http: Any = GoogleSession(_SERVICE)
-        self._base_url: str = "https://docs.googleapis.com/v1"
-        self._drive_base_url: str = "https://www.googleapis.com/drive/v3"
-        self._request_lock = threading.Lock()
-        self._connection_info: str = ""
-
-    def connect(self) -> bool:
-        """Check that Google Docs has a stored Google sign-in.
-
-        Returns:
-            True if a sign-in is stored.
-        """
-        if not is_connected(_SERVICE):
-            self._connection_info = "Google Docs is not connected. Please authenticate first."
-            return False
-        self._connection_info = "Google Docs connected."
-        return True
-
-    def _request(
-        self,
-        method: str,
-        url: str,
-        params: dict[str, Any] | None = None,
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Issue an authenticated Google API request.
-
-        Args:
-            method: HTTP method (``"GET"``, ``"POST"``, or ``"PUT"``).
-            url: Full request URL.
-            params: Optional query parameters.
-            payload: Optional JSON body.
-
-        Returns:
-            ``{"ok": True, "result": <parsed JSON>}`` on success or
-            ``{"ok": False, "error": ...}`` on an HTTP error status.
-        """
-        with self._request_lock:
-            resp = self._http.request(
-                method,
-                url,
-                params=params,
-                json=payload,
-                timeout=_TIMEOUT,
-            )
-        if resp.status_code >= 400:
-            return {"ok": False, "error": f"HTTP {resp.status_code}: {resp.text[:500]}"}
-        try:
-            result: Any = resp.json()
-        except ValueError:
-            result = resp.text
-        return {"ok": True, "result": result}
+        super().__init__(_SERVICE, "Google Docs", "https://docs.googleapis.com/v1")
 
     def _batch_update(self, document_id: str, requests_list: list[Any]) -> dict[str, Any]:
         """POST a ``documents.batchUpdate`` request.
@@ -422,24 +352,7 @@ class GoogleDocsChannelBackend(ToolMethodBackend):
             JSON string with ok status and files (id, name,
             modifiedTime, webViewLink).
         """
-        try:
-            q = "mimeType='application/vnd.google-apps.document'"
-            if query:
-                q += f" and name contains '{_escape_drive_query(query)}'"
-            resp = self._request(
-                "GET",
-                f"{self._drive_base_url}/files",
-                params={
-                    "q": q,
-                    "pageSize": max_results,
-                    "fields": "files(id,name,modifiedTime,webViewLink)",
-                },
-            )
-            if not resp["ok"]:
-                return json.dumps(resp)
-            return dump_bounded({"ok": True, "files": resp["result"].get("files", [])}, indent=None)
-        except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)})
+        return self._list_drive_files("application/vnd.google-apps.document", query, max_results)
 
 
 class GoogleDocsAgent(BaseChannelAgent):

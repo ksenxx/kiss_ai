@@ -30,10 +30,10 @@ without test doubles:
   both at the default and after a save, and reach the requesting
   connection;
 * a partial save touches only that key (``classify_tasks`` and the rest
-  stay as stored);
-* the JSDOM test ``webapp/test/configToggleInit.test.js`` — which
-  drives the real ``chat.html`` + ``main.js`` through the checkbox's
-  init / poll / save paths — passes under ``node``.
+  stay as stored).
+
+The page side (``webapp/test/configToggleInit.test.js``, which drives
+the real ``chat.html`` + ``main.js``) is run by the JavaScript suite.
 
 The browser chat page speaks the same JSON frames over WSS that a
 client speaks over the local endpoint used here; both go through
@@ -44,9 +44,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import subprocess
-from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
 
@@ -58,11 +55,6 @@ from kiss.tests.conftest import clear_classification_cache
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
 from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
 
-_KISS_ROOT = Path(__file__).resolve().parents[2]
-_WEBAPP_DIR = _KISS_ROOT / "webapp"
-_TOGGLE_TEST_JS = _WEBAPP_DIR / "test" / "configToggleInit.test.js"
-_JSDOM_PKG = _WEBAPP_DIR / "node_modules" / "jsdom" / "package.json"
-
 # What main.js's collectConfigForm posts for the unticked / ticked box.
 _UNTICKED_SAVE = {"type": "saveConfig", "config": {"classify_with_decisions": False}}
 _TICKED_SAVE = {"type": "saveConfig", "config": {"classify_with_decisions": True}}
@@ -72,13 +64,15 @@ class TestClassifyWithDecisionsSettingParity(IsolatedAsyncioTestCase):
     """The checkbox's config key reaches the classifier and back."""
 
     async def asyncSetUp(self) -> None:
+        # Each undo is registered as soon as its change is made: cleanups
+        # run (last first) even when asyncSetUp raises or the server stop
+        # fails.
         self.isolated = IsolatedKissHome("kiss-classify-with-decisions-")
-        self._saved_key = config_module.DEFAULT_CONFIG.OPENROUTER_API_KEY
-        self._saved_budget = config_module.DEFAULT_CONFIG.max_budget
-        # The decisions route also needs a key; a placeholder is enough
-        # because nothing here makes a request.
-        config_module.DEFAULT_CONFIG.OPENROUTER_API_KEY = "test-key"
-        clear_classification_cache()
+        self.addCleanup(self.isolated.cleanup)
+        keys = config_module.DEFAULT_CONFIG
+        self.addCleanup(setattr, keys, "OPENROUTER_API_KEY", keys.OPENROUTER_API_KEY)
+        self.addCleanup(setattr, keys, "max_budget", keys.max_budget)
+        self.addCleanup(clear_classification_cache)
 
         certfile = self.isolated.tmpdir / "cert.pem"
         keyfile = self.isolated.tmpdir / "key.pem"
@@ -92,14 +86,14 @@ class TestClassifyWithDecisionsSettingParity(IsolatedAsyncioTestCase):
             url_file=self.isolated.tmpdir / "remote-url.json",
             local_endpoint_file=self.endpoint_file,
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        config_module.DEFAULT_CONFIG.OPENROUTER_API_KEY = self._saved_key
-        config_module.DEFAULT_CONFIG.max_budget = self._saved_budget
+        # The decisions route also needs a key; a placeholder is enough
+        # because nothing here makes a request.  It is set after the
+        # server is built: construction's load_api_keys() refreshes
+        # DEFAULT_CONFIG from the environment and would erase it.
+        keys.OPENROUTER_API_KEY = "test-key"
         clear_classification_cache()
-        self.isolated.cleanup()
 
     async def _request(self, cmd: dict[str, Any]) -> dict[str, Any]:
         """Send *cmd* on a fresh client connection; return its ``configData`` reply."""
@@ -205,27 +199,3 @@ class TestClassifyWithDecisionsSettingParity(IsolatedAsyncioTestCase):
         await self._request({"type": "saveConfig", "config": {"classify_with_decisions": 0}})
         self.assertIs(self._stored()["classify_with_decisions"], False)
         self.assertFalse(decisions_tool_available())
-
-    async def test_jsdom_toggle_test_passes(self) -> None:
-        """The real chat page no longer shows the classify boxes; the other toggles still work."""
-        if shutil.which("node") is None:
-            self.skipTest("node is not available on PATH")
-        if not _JSDOM_PKG.is_file():
-            self.skipTest(
-                f"jsdom is not installed under {_WEBAPP_DIR / 'node_modules'}"
-                " — run `npm ci` there"
-            )
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            ["node", str(_TOGGLE_TEST_JS)],
-            cwd=str(_WEBAPP_DIR),
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        self.assertEqual(
-            proc.returncode,
-            0,
-            f"configToggleInit.test.js failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
-        )
-        self.assertIn("all tests passed", proc.stdout)

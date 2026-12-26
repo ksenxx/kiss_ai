@@ -32,7 +32,7 @@ import pytest
 from google.genai import types
 
 from kiss.core import config as config_module
-from kiss.core.models import model_info
+from kiss.core.models import codex_model, model_info
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.core.models.codex_model import CodexModel
@@ -118,11 +118,15 @@ def test_fail_over_prefers_a_configured_other_family_to_the_twin(
 
 
 def _put_on_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *clis: str) -> None:
-    """Make ``PATH`` hold only the named CLIs, as executables that are looked up and never run."""
+    """Make ``PATH`` hold only the named CLIs, as executables that are looked up and never run.
+
+    The ``codex`` of an installed Codex desktop app is found without ``PATH``: it is hidden too.
+    """
     for cli in clis:
         executable = f"{cli}.cmd" if sys.platform == "win32" else cli
         (tmp_path / executable).touch(mode=0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(codex_model, "_UI_CANDIDATE_PATHS", ())
 
 
 _BEDROCK = "AWS_BEARER_TOKEN_BEDROCK"
@@ -300,7 +304,7 @@ REASONING: dict[str, list[tuple[dict[str, Any], Any]]] = {
         ({"reasoning_effort": None, "thinking_config": {"thinking_level": "low"}}, "LOW"),
         ({"reasoning_effort": "XHIGH"}, "HIGH"),
         ({"reasoning_effort": "Low"}, "LOW"),
-        ({"thinking_config": {"thinking_level": "xhigh"}}, "xhigh"),
+        ({"thinking_config": {"thinking_level": "xhigh"}}, "XHIGH"),
         ({"thinking_config": {"thinking_budget": "0512"}}, 512),
         ({"thinking_config": {"thinkingBudget": 512.0}}, 512),
         (_gemini_body(thinkingLevel="LOW"), "LOW"),
@@ -309,11 +313,11 @@ REASONING: dict[str, list[tuple[dict[str, Any], Any]]] = {
     "gemini-4-neon": [
         ({}, "HIGH"),
         ({"reasoning_effort": "high"}, "HIGH"),
-        ({"reasoning_effort": "xhigh"}, "xhigh"),
-        ({"reasoning_effort": "max"}, "xhigh"),
+        ({"reasoning_effort": "xhigh"}, "XHIGH"),
+        ({"reasoning_effort": "max"}, "XHIGH"),
         ({"reasoning_effort": "low"}, "LOW"),
-        ({"reasoning_effort": "XHIGH"}, "xhigh"),
-        ({"thinking_config": {"thinking_level": "xhigh"}}, "xhigh"),
+        ({"reasoning_effort": "XHIGH"}, "XHIGH"),
+        ({"thinking_config": {"thinking_level": "xhigh"}}, "XHIGH"),
     ],
     "gemini-2.5-flash": [
         ({}, None),
@@ -550,7 +554,7 @@ def test_a_gemini_xhigh_alias_is_one_worker_with_its_model_at_max(endpoints: _En
     refuses sends nothing, whatever it holds.
     """
     max_effort = {"reasoning_effort": "max"}
-    assert endpoints.asked_for("gemini-4-neon-xhigh", {}) == "xhigh"
+    assert endpoints.asked_for("gemini-4-neon-xhigh", {}) == "XHIGH"
     assert endpoints.asked_for("gemini-4-neon-high", {}) == "HIGH"
     assert same_model_and_effort("gemini-4-neon-xhigh", "gemini-4-neon", None, max_effort)
     assert not same_model_and_effort("gemini-4-neon-xhigh", "gemini-4-neon-high")
@@ -585,9 +589,9 @@ def test_an_xhigh_alias_registered_since_the_start_counts_for_adapter_and_check_
     alias = {"alias_of": name, "thinking": "xhigh", "context_length": 1048576}
     prices = {"input_price_per_1M": 0.5, "output_price_per_1M": 3.0}
     (tmp_path / "MY_MODELS.json").write_text(json.dumps({f"{name}-xhigh": alias | prices}))
-    assert endpoints.asked_for(name, xhigh) == "xhigh"
+    assert endpoints.asked_for(name, xhigh) == "XHIGH"
     assert not same_model_and_effort(name, name, xhigh, high)
-    assert endpoints.asked_for(f"{name}-xhigh", {}) == "xhigh"
+    assert endpoints.asked_for(f"{name}-xhigh", {}) == "XHIGH"
     assert same_model_and_effort(f"{name}-xhigh", name, None, xhigh)
 
 

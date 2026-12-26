@@ -39,6 +39,7 @@ import socket
 import struct
 import threading
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
@@ -49,6 +50,7 @@ from urllib3 import connectionpool
 from kiss.agents.third_party_agents.muse_auth import bounded_http
 from kiss.agents.third_party_agents.muse_auth._common import (
     HOST_PORT_RE,
+    MAX_FRAME_BYTES,
     PATH_CREDENTIAL_PLACEHOLDER,
     PROTOCOL_VERSION,
     SURROGATE_PREFIX,
@@ -77,6 +79,16 @@ from kiss.core.file_lock import lock_exclusive, unlock
 
 _HOP_HEADERS = ("connection", "keep-alive", "transfer-encoding", "content-length", "host")
 _UNDECODED_HEADERS = ("content-encoding", "transfer-encoding", "content-length")
+# The largest response body a reply frame can carry: base64 makes it a
+# third larger, and 4 MiB of the frame is left to the response head.
+_MAX_BODY_BYTES = (MAX_FRAME_BYTES - (4 << 20)) // 4 * 3
+_TOO_LARGE = (
+    f"network boundary response is larger than the {_MAX_BODY_BYTES} bytes a reply can carry"
+)
+
+
+class _ResponseTooLargeError(Exception):
+    """A response body is larger than a reply frame can carry (:data:`_MAX_BODY_BYTES`)."""
 
 
 def _valid_host_part(host_part: str) -> bool:
@@ -192,14 +204,11 @@ def _scrub_credential_bytes(body: bytes, value: str, replacement: str) -> bytes:
     Returns:
         The normalized body bytes.
     """
-    if value.encode("latin-1", "ignore") not in body and "%" not in value:
-        # Fast path: the raw value is absent and it has no literal
-        # percent (so a raw substring miss is conclusive only when the
-        # value itself cannot appear pre-encoded).  Fall through to the
-        # regex whenever a percent byte is present, which is where
-        # encoded spellings live.
-        if b"%" not in body:
-            return body
+    if b"%" not in body and value.encode("ascii") not in body:
+        # Fast path: no raw copy, and no percent byte, where every
+        # encoded spelling lives.  (The value is path-splice-safe ASCII
+        # with no percent of its own: valid_credential_path_value.)
+        return body
     decoded = body.decode("latin-1")
     scrubbed = _credential_regex(value).sub(replacement, decoded)
     return scrubbed.encode("latin-1")
@@ -329,6 +338,23 @@ def _spliced_url(
     return url
 
 
+def _same_file(path: Path, st: os.stat_result) -> bool:
+    """Return whether *path* names the file *st* is the status of.
+
+    Args:
+        path: The path to look up.
+        st: Status of a file this process holds open (so its inode
+            number cannot name another file).
+
+    Returns:
+        False when *path* names another file, or none.
+    """
+    try:
+        return os.path.samestat(os.stat(path), st)
+    except OSError:
+        return False
+
+
 def _time_left(deadline: float) -> float:
     """Return the seconds left for the next hop of a boundary request.
 
@@ -385,6 +411,8 @@ def _send_hop(
     Raises:
         requests.Timeout: When *deadline* has passed before the hop
             starts or before its body is whole.
+        _ResponseTooLargeError: When the decoded body grows past
+            :data:`_MAX_BODY_BYTES` (the rest is not read).
     """
     resp = session.request(
         method,
@@ -396,6 +424,7 @@ def _send_hop(
         stream=True,
     )
     pieces: list[bytes] = []
+    size = 0
     # The socket the answer comes on (see _GatedSendMixin.endheaders);
     # none when the hop was sent without the send gate.
     sock: socket.socket | None = getattr(_SEND_GATE, "sock", None)
@@ -411,6 +440,9 @@ def _send_hop(
             piece = resp.raw.read1(1 << 16, decode_content=True)
             if not piece:
                 break
+            size += len(piece)
+            if size > _MAX_BODY_BYTES:
+                raise _ResponseTooLargeError
             pieces.append(piece)
     finally:
         # A body read whole has given its connection back already; one
@@ -600,10 +632,13 @@ class MuseAuthDaemon:
                 request["action"],
                 request["scope"],
                 float(request.get("ttl", 0.0)),
+                pinned=bool(request.get("pinned", False)),
             )
             return {"ok": True, "grant_id": grant_id}
         if op == "revoke":
-            removed = self.sentinel.revoke_grants(request["service"], request.get("action", ""))
+            removed = self.sentinel.revoke_grants(
+                request["service"], request.get("action", ""), request.get("grant_id", ""),
+            )
             return {"ok": True, "removed": removed}
         if op == "http_request":
             return self._boundary(request)
@@ -769,7 +804,14 @@ class MuseAuthDaemon:
                 }
             display_raw = raw_url.replace(surrogate, PATH_CREDENTIAL_PLACEHOLDER)
             display_url = url.replace(surrogate, PATH_CREDENTIAL_PLACEHOLDER)
-        decision = self.sentinel.decide(service, method, display_raw, effective_url=display_url)
+        if time.monotonic() >= deadline:
+            # Out of time before it is sent: spend neither a once grant
+            # nor a token exchange on it.
+            return {"ok": False, "error": "network boundary request failed: out of time"}
+        pinned_grant = (str(request.get("grant_id", "")), str(request.get("grant_action", "")))
+        decision = self.sentinel.decide(
+            service, method, display_raw, effective_url=display_url, pinned_grant=pinned_grant,
+        )
         if decision.verdict != "allow":
             return {"ok": False, "denied": True, "error": decision.reason}
         # Pin the whole request (initial send and every redirect hop) to
@@ -822,7 +864,7 @@ class MuseAuthDaemon:
         }
         if placement == "header":
             out_headers[cred_name] = cred_value
-        else:
+        elif placement == "query":
             # Query-kind: the credential travels in the URL, injected
             # per hop by _execute.  A caller-supplied copy of the
             # parameter must not survive next to the real one.
@@ -840,7 +882,10 @@ class MuseAuthDaemon:
                 cred_value=cred_value,
                 generation=generation,
                 path_surrogate=surrogate if placement == "path" else "",
+                pinned_grant=pinned_grant,
             )
+        except _ResponseTooLargeError:
+            return {"ok": False, "error": _TOO_LARGE}
         except Exception as e:
             if placement in ("query", "path"):
                 # The sent URL carries the (percent-encoded or
@@ -879,6 +924,8 @@ class MuseAuthDaemon:
             }
             reason = _scrub_credential_text(reason, cred_value, surrogate)
             content = _scrub_credential_bytes(content, cred_value, surrogate)
+            if len(content) > _MAX_BODY_BYTES:  # the surrogate is longer than the value
+                return {"ok": False, "error": _TOO_LARGE}
         return {
             "ok": True,
             "status": resp.status_code,
@@ -895,11 +942,13 @@ class MuseAuthDaemon:
         headers: dict[str, str],
         body: bytes | None,
         deadline: float,
-        placement: str = "header",
-        cred_name: str = "Authorization",
-        cred_value: str = "",
-        generation: str | None = None,
-        path_surrogate: str = "",
+        *,
+        placement: str,
+        cred_name: str,
+        cred_value: str,
+        generation: str,
+        path_surrogate: str,
+        pinned_grant: tuple[str, str],
     ) -> requests.Response | str:
         """Execute a request, following redirects with per-hop authorization.
 
@@ -935,6 +984,9 @@ class MuseAuthDaemon:
                 pinned to; redirect hops abort when it changes.
             path_surrogate: For path placement, the surrogate token the
                 URL path references (its splice marker).
+            pinned_grant: The ID and action of the pinned grant the
+                request carries, which alone approves an asked action of
+                that class of a hop.
 
         Returns:
             The final :class:`requests.Response`, or a Sentinel denial
@@ -974,6 +1026,7 @@ class MuseAuthDaemon:
                     cred_value,
                     generation,
                     path_surrogate,
+                    pinned_grant,
                 )
             except _CredentialRotatedError:
                 return (
@@ -984,7 +1037,7 @@ class MuseAuthDaemon:
                 _SEND_GATE.check = _SEND_GATE.sock = None
 
     @contextlib.contextmanager
-    def _generation_gate(self, service: str, generation: str | None, deadline: float) -> Any:
+    def _generation_gate(self, service: str, generation: str, deadline: float) -> Any:
         """Hold the vault lock and re-check a request's pinned generation and its time.
 
         The transport writes the credential-bearing request head inside
@@ -1002,8 +1055,7 @@ class MuseAuthDaemon:
 
         Args:
             service: Connector service name.
-            generation: The vault generation the request is pinned to;
-                ``None`` skips the check (nothing was resolved).
+            generation: The vault generation the request is pinned to.
             deadline: ``time.monotonic()`` value the request must end by.
 
         Raises:
@@ -1015,7 +1067,7 @@ class MuseAuthDaemon:
             None while the vault lock is held.
         """
         with self.vault.locked():
-            if generation is not None and self.vault.generation(service) != generation:
+            if self.vault.generation(service) != generation:
                 raise _CredentialRotatedError(service)
             _time_left(deadline)
             yield
@@ -1032,8 +1084,9 @@ class MuseAuthDaemon:
         placement: str,
         cred_name: str,
         cred_value: str,
-        generation: str | None,
+        generation: str,
         path_surrogate: str,
+        pinned_grant: tuple[str, str],
     ) -> requests.Response | str:
         """Send one authorized request and follow its redirect chain.
 
@@ -1054,132 +1107,134 @@ class MuseAuthDaemon:
             cred_value: The real credential value.
             generation: Vault generation the request is pinned to.
             path_surrogate: Path-placement surrogate splice marker.
+            pinned_grant: The ID and action of the pinned grant the request carries.
 
         Returns:
             The final :class:`requests.Response`, or a Sentinel denial
             reason string when a redirect hop is refused.
         """
-        with session:
-            # For query/path placement the credential is spliced into
-            # the sent URL just before each send; ``url`` itself stays
-            # credential-free (it feeds Sentinel and origin checks).
-            # ``path_token`` remembers the real path credential so
-            # server-echoed copies can be scrubbed out of redirect
-            # targets even on hops not entitled to carry it.
-            path_token = cred_value if placement == "path" else ""
-            # No generation check is needed here: the send gate performs
-            # it under the vault lock at the moment each hop's request
-            # head is written (after DNS/TCP/TLS setup), which closes
-            # both the token-exchange window (resolve_credential can
-            # take a network round-trip) and the connection-setup
-            # window.  The lock is never held across a response wait,
-            # so a peer-triggered rotation cannot deadlock.
-            sent = _spliced_url(url, placement, cred_name, cred_value, path_surrogate)
-            resp = _send_hop(session, method, sent, headers, body, deadline)
-            # The credential stays pinned to the origin of the initially
-            # authorized request for the WHOLE redirect chain: comparing
-            # against the immediately previous hop would let an
-            # allowlisted foreign origin regain the credential with one
-            # extra same-origin redirect (A -> B -> B).
-            first_parsed = urlparse(url)
-            pinned_origin = url_origin(
-                first_parsed.scheme, first_parsed.hostname, first_parsed.port
-            )
-            # Follow up to 5 redirects, re-authorizing each hop.
-            for _hop in range(5):
-                location = resp.headers.get("Location")
-                if not (resp.is_redirect and location):
-                    return resp
-                # Resolve the redirect against the credential-free form
-                # of the current URL, so a relative Location can never
-                # inherit the real credential from the sent URL's path.
-                next_url = requests.compat.urljoin(url, location)  # type: ignore[attr-defined]
-                if placement == "query":
-                    # Never treat a server-echoed (or attacker-chosen)
-                    # copy of the credential parameter as part of the
-                    # redirect target; authorized hops re-inject it.
-                    next_url = strip_url_query_param(next_url, cred_name)
-                if placement == "path" and path_token:
-                    # Same rule for path placement: normalize any echoed
-                    # copy of the real credential (raw or any
-                    # percent-encoded spelling) back to the surrogate
-                    # marker; authorized pinned-origin hops re-inject it.
-                    next_url = _scrub_credential_text(next_url, path_token, path_surrogate)
-                next_parsed = urlparse(next_url)
-                next_host = canonical_host(next_parsed.hostname or "")
-                # Same ORIGIN (scheme, host, and effective port) as the
-                # initially authorized request: the same hostname on
-                # another port is a different server and must re-qualify
-                # through the allowlist.
-                same_host = url_origin(
-                    next_parsed.scheme, next_parsed.hostname, next_parsed.port
-                ) == pinned_origin
-                if resp.status_code in (301, 302, 303) and method not in ("GET", "HEAD"):
-                    method, body = "GET", None
-                headers = dict(headers)
-                # Sentinel (and its audit log) sees path-placed
-                # capability handles redacted, exactly like hop 0 (the
-                # real value was already normalized to the surrogate
-                # above; scrub again as defense in depth).
-                display_next = next_url
-                if placement == "path":
-                    display_next = _scrub_credential_text(
-                        display_next.replace(path_surrogate, PATH_CREDENTIAL_PLACEHOLDER),
-                        path_token,
-                        PATH_CREDENTIAL_PLACEHOLDER,
+        # For query/path placement the credential is spliced into
+        # the sent URL just before each send; ``url`` itself stays
+        # credential-free (it feeds Sentinel and origin checks).
+        # ``path_token`` remembers the real path credential so
+        # server-echoed copies can be scrubbed out of redirect
+        # targets even on hops not entitled to carry it.
+        path_token = cred_value if placement == "path" else ""
+        # No generation check is needed here: the send gate performs
+        # it under the vault lock at the moment each hop's request
+        # head is written (after DNS/TCP/TLS setup), which closes
+        # both the token-exchange window (resolve_credential can
+        # take a network round-trip) and the connection-setup
+        # window.  The lock is never held across a response wait,
+        # so a peer-triggered rotation cannot deadlock.
+        sent = _spliced_url(url, placement, cred_name, cred_value, path_surrogate)
+        resp = _send_hop(session, method, sent, headers, body, deadline)
+        # The credential stays pinned to the origin of the initially
+        # authorized request for the WHOLE redirect chain: comparing
+        # against the immediately previous hop would let an
+        # allowlisted foreign origin regain the credential with one
+        # extra same-origin redirect (A -> B -> B).
+        first_parsed = urlparse(url)
+        pinned_origin = url_origin(first_parsed.scheme, first_parsed.hostname, first_parsed.port)
+        # Follow up to 5 redirects, re-authorizing each hop.
+        for _hop in range(5):
+            location = resp.headers.get("Location")
+            if not (resp.is_redirect and location):
+                return resp
+            # Resolve the redirect against the credential-free form
+            # of the current URL, so a relative Location can never
+            # inherit the real credential from the sent URL's path.
+            next_url = requests.compat.urljoin(url, location)  # type: ignore[attr-defined]
+            if placement == "query":
+                # Never treat a server-echoed (or attacker-chosen)
+                # copy of the credential parameter as part of the
+                # redirect target; authorized hops re-inject it.
+                next_url = strip_url_query_param(next_url, cred_name)
+            if placement == "path" and path_token:
+                # Same rule for path placement: normalize any echoed
+                # copy of the real credential (raw or any
+                # percent-encoded spelling) back to the surrogate
+                # marker; authorized pinned-origin hops re-inject it.
+                next_url = _scrub_credential_text(next_url, path_token, path_surrogate)
+            next_parsed = urlparse(next_url)
+            next_host = canonical_host(next_parsed.hostname or "")
+            # Same ORIGIN (scheme, host, and effective port) as the
+            # initially authorized request: the same hostname on
+            # another port is a different server and must re-qualify
+            # through the allowlist.
+            same_host = url_origin(
+                next_parsed.scheme, next_parsed.hostname, next_parsed.port
+            ) == pinned_origin
+            if resp.status_code in (301, 302, 303) and method not in ("GET", "HEAD"):
+                method, body = "GET", None
+            headers = dict(headers)
+            # Sentinel (and its audit log) sees path-placed
+            # capability handles redacted, exactly like hop 0 (the
+            # real value was already normalized to the surrogate
+            # above; scrub again as defense in depth).
+            display_next = next_url
+            if placement == "path":
+                display_next = _scrub_credential_text(
+                    display_next.replace(path_surrogate, PATH_CREDENTIAL_PLACEHOLDER),
+                    path_token,
+                    PATH_CREDENTIAL_PLACEHOLDER,
+                )
+            if not (same_host or self.sentinel.origin_allowed(service, next_url)):
+                # Cross-host redirect off the allowlist: only bodyless
+                # GET/HEAD hops (download CDNs, signed URLs) may be
+                # followed, and never with the real credential.  A
+                # 307/308 keeps the request body, so following it would
+                # ship content to a host Sentinel denied.
+                self.sentinel.decide(
+                    service, method, display_next, effective_url=display_next,
+                    pinned_grant=pinned_grant,
+                )
+                if method not in ("GET", "HEAD") or body is not None:
+                    return (
+                        f"cross-host redirect to '{next_host}' would carry the request "
+                        f"body off the '{service}' allowlist; refusing to follow it"
                     )
-                if not (same_host or self.sentinel.origin_allowed(service, next_url)):
-                    # Cross-host redirect off the allowlist: only bodyless
-                    # GET/HEAD hops (download CDNs, signed URLs) may be
-                    # followed, and never with the real credential.  A
-                    # 307/308 keeps the request body, so following it would
-                    # ship content to a host Sentinel denied.
-                    self.sentinel.decide(service, method, display_next, effective_url=display_next)
-                    if method not in ("GET", "HEAD") or body is not None:
-                        return (
-                            f"cross-host redirect to '{next_host}' would carry the request "
-                            f"body off the '{service}' allowlist; refusing to follow it"
-                        )
-                    headers.pop(cred_name, None)
+                headers.pop(cred_name, None)
+                cred_value = ""
+            else:
+                decision = self.sentinel.decide(
+                    service, method, display_next, effective_url=display_next,
+                    pinned_grant=pinned_grant,
+                )
+                if decision.verdict != "allow":
+                    return decision.reason
+                # Re-resolve the credential for every authorized
+                # hop, pinned to the request's vault generation: a
+                # rotation landing mid-request aborts the request
+                # instead of shipping either generation's token
+                # under the other generation's host scope.
+                try:
+                    hop = self.vault.resolve_credential(service, generation)
+                except Exception:
+                    return (
+                        f"the '{service}' credential changed mid-request; "
+                        "re-connect the agent backend and retry"
+                    )
+                if hop[:2] != (placement, cred_name):
+                    return (
+                        f"the '{service}' credential changed its placement mid-request; "
+                        "re-connect the agent backend and retry"
+                    )
+                if placement in ("query", "path") and not same_host:
+                    # A URL-placed credential binds to the exact
+                    # origin it was consented for: a separately
+                    # allowlisted sibling origin may be followed,
+                    # but never with the credential spliced into
+                    # its URL.
                     cred_value = ""
                 else:
-                    decision = self.sentinel.decide(
-                        service, method, display_next, effective_url=display_next
-                    )
-                    if decision.verdict != "allow":
-                        return decision.reason
-                    # Re-resolve the credential for every authorized
-                    # hop, pinned to the request's vault generation: a
-                    # rotation landing mid-request aborts the request
-                    # instead of shipping either generation's token
-                    # under the other generation's host scope.
-                    try:
-                        hop = self.vault.resolve_credential(service, generation)
-                    except Exception:
-                        return (
-                            f"the '{service}' credential changed mid-request; "
-                            "re-connect the agent backend and retry"
-                        )
-                    if hop[:2] != (placement, cred_name):
-                        return (
-                            f"the '{service}' credential changed its placement mid-request; "
-                            "re-connect the agent backend and retry"
-                        )
-                    if placement in ("query", "path") and not same_host:
-                        # A URL-placed credential binds to the exact
-                        # origin it was consented for: a separately
-                        # allowlisted sibling origin may be followed,
-                        # but never with the credential spliced into
-                        # its URL.
-                        cred_value = ""
-                    else:
-                        cred_value = hop[2]
-                        if placement == "header":
-                            headers[cred_name] = cred_value
-                url = next_url
-                sent = _spliced_url(url, placement, cred_name, cred_value, path_surrogate)
-                resp = _send_hop(session, method, sent, headers, body, deadline)
-            return resp
+                    cred_value = hop[2]
+                    if placement == "header":
+                        headers[cred_name] = cred_value
+            url = next_url
+            sent = _spliced_url(url, placement, cred_name, cred_value, path_surrogate)
+            resp = _send_hop(session, method, sent, headers, body, deadline)
+        return resp
 
     def _serve_connection(self, conn: socket.socket) -> None:
         """Serve one accepted connection: authenticate, read, reply.
@@ -1189,7 +1244,8 @@ class MuseAuthDaemon:
         """
         with conn:
             # A client sends its single frame immediately after connect;
-            # a timeout stops idle connections from pinning threads.
+            # a deadline for the whole frame stops idle (or trickling)
+            # connections from pinning threads.
             conn.settimeout(120.0)
             if _peer_uid(conn) != os.getuid():
                 # Kernel-authenticated rejection of other users.
@@ -1197,11 +1253,14 @@ class MuseAuthDaemon:
                     send_frame(conn, {"ok": False, "error": "peer uid mismatch"})
                 return
             try:
-                request = recv_frame(conn)
+                request = recv_frame(conn, time.monotonic() + 120.0)
             except Exception as e:
                 with contextlib.suppress(Exception):
                     send_frame(conn, {"ok": False, "error": f"bad frame: {e}"})
                 return
+            # The reply gets a send timeout of its own, not what the
+            # frame's deadline left.
+            conn.settimeout(120.0)
             try:
                 response = self._handle(request)
             except Exception as e:
@@ -1220,8 +1279,9 @@ class MuseAuthDaemon:
         ``<KISS_HOME>/muse_auth/vault`` inside the deleted tree every
         300 s — resurrecting removed ``.kiss-worktrees/kiss_wt-*``
         directories as husks.  The serve loop therefore exits as soon
-        as the state directory is gone; the next client re-spawns a
-        daemon for a home that exists.
+        as the state directory is gone, or its socket file is (or is
+        a successor's); the next client re-spawns a daemon for a home
+        that exists.
         """
         state_dir = muse_auth_dir()
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -1250,7 +1310,7 @@ class MuseAuthDaemon:
             server.bind(str(path))
             os.chmod(path, 0o600)
             server.listen(16)
-            bound_inode = path.stat().st_ino
+            bound = os.stat(path)
         finally:
             unlock(lock_file)
             lock_file.close()
@@ -1268,7 +1328,10 @@ class MuseAuthDaemon:
         slots = threading.BoundedSemaphore(64)
         try:
             while not self._stop.is_set():
-                if not state_dir.is_dir():
+                # A socket file removed, or removed and bound again by a
+                # successor, leaves this daemon unreachable.  (The open
+                # listener keeps its inode from being reused.)
+                if not (state_dir.is_dir() and _same_file(path, bound)):
                     break
                 if time.monotonic() - last_sweep >= 300.0:
                     with contextlib.suppress(Exception):
@@ -1283,9 +1346,13 @@ class MuseAuthDaemon:
                 if self._stop.is_set() or not slots.acquire(blocking=False):
                     conn.close()
                     continue
-                threading.Thread(
-                    target=self._serve_with_slot, args=(conn, slots), daemon=True
-                ).start()
+                try:
+                    threading.Thread(
+                        target=self._serve_with_slot, args=(conn, slots), daemon=True
+                    ).start()
+                except RuntimeError:  # no thread to spare: turn this one away
+                    conn.close()
+                    slots.release()
         finally:
             # Only this daemon's own socket file is removed, and BEFORE
             # the listener closes.  A successor binds only once its
@@ -1295,8 +1362,8 @@ class MuseAuthDaemon:
             # let a successor unlink the dead path and bind its own
             # between the close and this unlink, which then took the
             # successor's live socket down.
-            with contextlib.suppress(OSError):
-                if path.stat().st_ino == bound_inode:
+            if _same_file(path, bound):
+                with contextlib.suppress(OSError):
                     path.unlink()
             server.close()
 

@@ -19,6 +19,7 @@ helper variables and functions are gone by the first prompt.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -26,9 +27,8 @@ import stat
 import subprocess
 import sys
 import threading
-import time
+from functools import partial
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -36,6 +36,7 @@ from kiss.core.processes import find_bash
 from kiss.server import terminal_rc, terminal_tab
 from kiss.server.terminal_rc import BASH_RC, ZSH_ZSHRC, rc_dir, with_persistent_history
 from kiss.server.terminal_tab import TerminalService
+from kiss.tests.server.test_terminal_tab_service import ConnPrinter
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="terminal tabs need a pty",
@@ -62,6 +63,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("ZDOTDIR", raising=False)
     monkeypatch.delenv("HISTFILE", raising=False)
     monkeypatch.delenv("PROMPT_COMMAND", raising=False)
+    monkeypatch.delenv("BASH_ENV", raising=False)  # read by every non-interactive bash
     return home
 
 
@@ -113,11 +115,12 @@ def test_a_stale_rc_file_is_rewritten_and_a_current_one_left_alone(home: Path) -
     rc.write_text("# an older version\n", encoding="utf-8")
     with_persistent_history(["/bin/bash"])
     assert rc.read_text(encoding="utf-8") == BASH_RC
-    before = rc.stat().st_mtime_ns
-    time.sleep(0.01)
+    before = rc.stat()
     with_persistent_history(["/bin/bash"])
-    assert rc.stat().st_mtime_ns == before
-    assert not (rc.parent / "bashrc.tmp").exists()
+    # A rewrite is staged in a sibling and renamed over the file: a new inode.
+    after = rc.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert sorted(p.name for p in rc.parent.iterdir()) == ["bashrc"]
 
 
 def test_a_corrupt_rc_file_is_rewritten(home: Path) -> None:
@@ -169,8 +172,11 @@ def test_a_fifo_in_an_rc_files_place_is_replaced_not_waited_on(
     starter.join(5)
     held = starter.is_alive()
     if held:
-        with open(rc, "w", encoding="utf-8"):
-            pass
+        # Free a starter blocked opening the FIFO for read without waiting
+        # on it: a non-blocking writer open fails at once when no reader
+        # is there, and leaves a regular file that took the FIFO's place intact.
+        with contextlib.suppress(OSError):
+            os.close(os.open(rc, os.O_WRONLY | os.O_NONBLOCK))
         starter.join(5)
     assert not held, "the shell's start waited for a writer of the FIFO"
     assert started and started[0][0] == shell
@@ -195,44 +201,21 @@ def test_unwritable_rc_dir_leaves_the_shell_as_it_is(
 # ----------------------------------------------------------------------
 
 
-class ConnPrinter:
-    """Collects the events the service broadcasts."""
+class PlainPrinter(ConnPrinter):
+    """The shared event collector, read as plain text (no escapes, no carriage returns)."""
 
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-        self.lock = threading.Lock()
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        with self.lock:
-            self.events.append(dict(event))
-
-    def output(self, tab_id: str) -> str:
-        with self.lock:
-            return _plain(
-                "".join(
-                    e["data"] for e in self.events
-                    if e["type"] == "terminalData" and e["tab_id"] == tab_id
-                ),
-            )
-
-    def wait_for(self, predicate: Any, timeout: float = 15.0) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if predicate():
-                return
-            time.sleep(0.02)
-        with self.lock:
-            seen = [(e["type"], e.get("tab_id"), e.get("data", "")) for e in self.events]
-        raise AssertionError(f"timed out waiting for terminal events; got {seen!r}")
+    def plain(self, tab_id: str) -> str:
+        """Return the output of *tab_id* so far, as plain text."""
+        return _plain(self.output(tab_id))
 
     def ran(self, tab_id: str, start: int, marker: str) -> bool:
-        """Whether a command typed when the output was *start* long has run.
+        """Whether a command typed when the plain output was *start* long has run.
 
         The shell echoes the typed line before running it, so *marker*
         may show up in the echo first; the command is done only once the
         prompt is back after the marker.
         """
-        new = self.output(tab_id)[start:]
+        new = self.plain(tab_id)[start:]
         return marker in new and _PROMPT.search(new) is not None
 
 
@@ -240,21 +223,21 @@ class Tabs:
     """Two terminal tabs on one service, with a scratch work dir."""
 
     def __init__(self, work_dir: Path) -> None:
-        self.printer = ConnPrinter()
+        self.printer = PlainPrinter()
         self.svc = TerminalService(self.printer)
         self.work_dir = str(work_dir)
 
     def open(self, tab_id: str) -> None:
         """Open *tab_id* and wait for its first prompt (the line editor is up)."""
         self.svc.open(tab_id, "conn", self.work_dir, 200, 24)
-        self.printer.wait_for(lambda: _PROMPT.search(self.printer.output(tab_id)))
+        self.printer.wait_for(lambda: _PROMPT.search(self.printer.plain(tab_id)))
 
     def run(self, tab_id: str, line: str, marker: str) -> str:
         """Type *line* + Enter; wait until the command has run and printed *marker*."""
-        start = len(self.printer.output(tab_id))
+        start = len(self.printer.plain(tab_id))
         self.svc.input(tab_id, "conn", line + "\n")
         self.printer.wait_for(lambda: self.printer.ran(tab_id, start, marker))
-        return self.printer.output(tab_id)
+        return self.printer.plain(tab_id)
 
     def close(self) -> None:
         self.svc.shutdown()
@@ -289,6 +272,20 @@ def _bash() -> str:
     return bash
 
 
+def _use_shell(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
+    """Make *argv* the shell a terminal tab runs: ``$SHELL``, as the user sets it.
+
+    The tab's real selector must pick that shell; only its platform
+    choice of a login shell (``-l`` on macOS) is set to *argv*'s, which
+    each test needs one way.
+    """
+    monkeypatch.setenv("SHELL", argv[0])
+    chosen = terminal_tab.default_shell()
+    assert chosen[0] == argv[0], f"$SHELL={argv[0]} gave {chosen}"
+    if chosen != argv:
+        monkeypatch.setattr(terminal_tab, "default_shell", partial(list, argv))
+
+
 def _recall_across_tabs(tabs: Tabs, history_file: Path) -> None:
     """Tab B, opened while tab A runs, recalls A's commands with Up."""
     tabs.open("A")
@@ -310,8 +307,7 @@ def test_bash_tab_recalls_the_commands_of_a_tab_still_running(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bash = _bash()
-    monkeypatch.setenv("SHELL", bash)
-    monkeypatch.setattr(terminal_tab, "default_shell", lambda: [bash])
+    _use_shell(monkeypatch, [bash])
     # The user's rc file is read first, and its PROMPT_COMMAND keeps
     # running before every prompt.
     (home / ".bashrc").write_text(
@@ -350,8 +346,7 @@ def test_bash_tabs_opened_together_on_an_empty_history_keep_each_others_commands
     and a third tab recalls them all.  bash before 4.0 takes another
     path for such tabs, which must not rewrite the file."""
     bash = _bash()
-    monkeypatch.setenv("SHELL", bash)
-    monkeypatch.setattr(terminal_tab, "default_shell", lambda: [bash])
+    _use_shell(monkeypatch, [bash])
     tabs = Tabs(home)
     try:
         tabs.open("A")
@@ -376,12 +371,11 @@ def test_bash_array_prompt_command_gets_the_hook_appended(
     bash = _bash()
     version = subprocess.run(
         [bash, "-c", 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'],
-        capture_output=True, text=True, check=True,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=60,
     ).stdout.strip()
     if tuple(int(n) for n in version.split(".")) < (5, 1):
         pytest.skip(f"bash {version} runs only the first element of a PROMPT_COMMAND array")
-    monkeypatch.setenv("SHELL", bash)
-    monkeypatch.setattr(terminal_tab, "default_shell", lambda: [bash])
+    _use_shell(monkeypatch, [bash])
     (home / ".bashrc").write_text(
         "PROMPT_COMMAND=('echo hook-one' 'echo hook-two')\n", encoding="utf-8",
     )
@@ -402,8 +396,7 @@ def test_bash_login_shell_reads_the_login_files_instead(
     home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bash = _bash()
-    monkeypatch.setenv("SHELL", bash)
-    monkeypatch.setattr(terminal_tab, "default_shell", lambda: [bash, "-l"])
+    _use_shell(monkeypatch, [bash, "-l"])
     (home / ".bash_profile").write_text(
         "PROFILE_MARK=user-profile\n. ~/.bashrc\n", encoding="utf-8",
     )
@@ -427,8 +420,7 @@ def test_zsh_tab_recalls_the_commands_of_a_tab_still_running(
 ) -> None:
     zsh = shutil.which("zsh")
     assert zsh
-    monkeypatch.setenv("SHELL", zsh)
-    monkeypatch.setattr(terminal_tab, "default_shell", lambda: [zsh])
+    _use_shell(monkeypatch, [zsh])
     # Without the system files (macOS's /etc/zshrc configures history)
     # no file configures a history file: the usual one, written at once.
     (home / ".zshenv").write_text(
@@ -460,8 +452,7 @@ def test_zsh_login_shell_with_its_own_zdotdir_and_history_file(
 ) -> None:
     zsh = shutil.which("zsh")
     assert zsh
-    monkeypatch.setenv("SHELL", zsh)
-    monkeypatch.setattr(terminal_tab, "default_shell", lambda: [zsh, "-l"])
+    _use_shell(monkeypatch, [zsh, "-l"])
     cfg = home / "cfg"
     cfg.mkdir()
     monkeypatch.setenv("ZDOTDIR", str(cfg))
@@ -501,8 +492,7 @@ def test_zsh_dotfiles_keep_their_scope_and_an_unexported_zdotdir(
 ) -> None:
     zsh = shutil.which("zsh")
     assert zsh
-    monkeypatch.setenv("SHELL", zsh)
-    monkeypatch.setattr(terminal_tab, "default_shell", lambda: [zsh])
+    _use_shell(monkeypatch, [zsh])
     cfg = home / "cfg"
     cfg.mkdir()
     (home / "bin").mkdir()
@@ -537,8 +527,7 @@ def test_zsh_login_shell_whose_zshrc_turns_rcs_off_is_still_cleaned_up(
 ) -> None:
     zsh = shutil.which("zsh")
     assert zsh
-    monkeypatch.setenv("SHELL", zsh)
-    monkeypatch.setattr(terminal_tab, "default_shell", lambda: [zsh, "-l"])
+    _use_shell(monkeypatch, [zsh, "-l"])
     cfg = home / "cfg"
     cfg.mkdir()
     # ~/.zprofile moves ZDOTDIR, so .zshrc comes from the new place;

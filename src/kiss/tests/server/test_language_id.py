@@ -29,9 +29,13 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
+import json
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import wave
 from pathlib import Path
@@ -41,8 +45,17 @@ import pytest
 from kiss.core import config as config_module
 from kiss.core.user_config import DEFAULTS, apply_config_to_env
 from kiss.server import dictation, language_id
-from kiss.server.speech import pcm_to_wav_bytes, transcribe_pcm, trim_trailing_silence
+from kiss.server.speech import (
+    _spoken_language,
+    pcm_to_wav_bytes,
+    transcribe_pcm,
+    trim_trailing_silence,
+)
 from kiss.tests.conftest import has_gemini_api_key, has_openai_api_key
+from kiss.tests.core.models import gemini_sse_harness
+from kiss.tests.core.models.gemini_sse_harness import GeminiScript, chunk, text_part
+from kiss.tests.server.pause import Pause, logged
+from kiss.tests.server.test_voice_dual_check import _tone_pcm
 
 ENGLISH = "Please open the settings page and change the theme to dark."
 HINDI = "मुझे कल सुबह दिल्ली जाना है।"
@@ -76,13 +89,33 @@ def _say(text: str, voice: str) -> bytes:
     with tempfile.TemporaryDirectory() as folder:
         aiff = Path(folder) / "speech.aiff"
         wav = Path(folder) / "speech.wav"
-        subprocess.run(["say", "-v", voice, text, "-o", str(aiff)], check=True)
-        subprocess.run(
+        _run_tool(["say", "-v", voice, text, "-o", str(aiff)], voice)
+        _run_tool(
             ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", str(aiff), str(wav)],
-            check=True,
+            voice,
         )
         with wave.open(str(wav), "rb") as audio:
             return audio.readframes(audio.getnframes())
+
+
+def _run_tool(command: list[str], voice: str) -> None:
+    """Run one audio tool of :func:`_say`, failing the test if it stalls for two minutes."""
+    try:
+        subprocess.run(command, check=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"{command[0]} stalled making the {voice} clip: {command}")
+
+
+def _held(entered: threading.Semaphore, gate: threading.Event, _locals: object) -> bool:
+    """Note a language request's thread, then hold it at its entry until *gate* is set.
+
+    A *matching* of :class:`Pause` bound with ``partial``: it holds
+    every entering thread itself (a Pause holds one only) and returns
+    False, so the thread then runs on unchanged.
+    """
+    entered.release()
+    gate.wait(60)
+    return False
 
 
 @pytest.fixture
@@ -107,6 +140,110 @@ def test_the_setting_lists_the_languages(monkeypatch: pytest.MonkeyPatch) -> Non
     assert language_id.voice_languages() == []
     assert language_id.identify_language(b"", ["hi"]) == "hi"
     assert language_id.identify_language(b"", []) is None
+
+
+@pytest.mark.usefixtures("languages")
+def test_a_language_is_not_asked_for_behind_the_requests_under_way(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Of more utterances at once than there are requests, the rest are the transcriber's to name.
+
+    A local Gemini endpoint answers every request, the transcriptions
+    too, with a Hindi sentence.  The language requests of the first
+    :data:`~kiss.server.language_id.MAX_REQUESTS` utterances are held
+    at their start until one more utterance has been transcribed: that
+    one found every request under way and asked none.  A request that
+    waited for its turn behind those was made, and paid for, after the
+    others were answered.
+    """
+    speech = _tone_pcm(0.5)
+    said = {"text": "कल दिल्ली जाओ", "language": "hi"}
+    more = language_id.MAX_REQUESTS + 1
+    for url, gemini in gemini_sse_harness.serve():
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "GEMINI_API_KEY", "test-key")
+        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", url)
+        gemini.play([chunk([text_part("hi\n" + said["text"])], finish_reason="STOP")], delay=0.2)
+        entered = threading.Semaphore(0)
+        gate = threading.Event()
+        with (
+            Pause(language_id._answer.__code__, functools.partial(_held, entered, gate)),
+            concurrent.futures.ThreadPoolExecutor(more) as callers,
+        ):
+            try:
+                held = [
+                    callers.submit(transcribe_pcm, speech)
+                    for _ in range(language_id.MAX_REQUESTS)
+                ]
+                for _ in range(language_id.MAX_REQUESTS):
+                    assert entered.acquire(timeout=30), "a language request never started"
+                assert callers.submit(transcribe_pcm, speech).result(timeout=60) == said
+            finally:
+                gate.set()
+            assert [future.result(timeout=60) for future in held] == [said] * (more - 1)
+        assert _language_requests(gemini) == language_id.MAX_REQUESTS
+        # The only language a user speaks is not asked for: the one
+        # WAV made of the speech is the transcription's.
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "voice_languages", "bn")
+        encoded: list[dict[str, object]] = []
+        with Pause(pcm_to_wav_bytes.__code__, functools.partial(logged, encoded)):
+            assert transcribe_pcm(speech) == {**said, "language": "bn"}
+        assert len(encoded) == 1
+        assert (_language_requests(gemini), len(gemini.requests)) == (more - 1, 2 * more)
+        # A request that has ended makes room for the next one.
+        monkeypatch.setattr(config_module.DEFAULT_CONFIG, "voice_languages", "en,hi")
+        assert transcribe_pcm(speech) == said
+        assert _language_requests(gemini) == more
+
+
+def _language_requests(gemini: GeminiScript) -> int:
+    """Return how many of the requests *gemini* got ask which language an utterance is in."""
+    return sum("Reply with exactly one tag" in json.dumps(asked) for asked in gemini.requests)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no limit of threads to lower")
+def test_a_request_that_cannot_be_started_holds_no_thread() -> None:
+    """With no thread to be had, a request is not made, then or later, and holds no permit.
+
+    A process that may start no thread (its user's process limit) is
+    asked for more languages than there are requests; each one is
+    ``None``.  A pool queued each of them before it failed to start a
+    thread, and made every one, and paid for it, once a thread could
+    be had.  A user whose threads the limit does not count (root,
+    macOS) prints that and is skipped.
+    """
+    child = (
+        "import functools, resource, threading\n"
+        "from kiss.core import config\n"
+        "from kiss.server import language_id\n"
+        "config.DEFAULT_CONFIG.GEMINI_API_KEY = ''  # each request fails at once, unpaid\n"
+        "from kiss.tests.server.pause import Pause, logged\n"
+        "asked = []\n"
+        "with Pause(language_id.identify_language.__code__, functools.partial(logged, asked)):\n"
+        "    limits = resource.getrlimit(resource.RLIMIT_NPROC)\n"
+        "    resource.setrlimit(resource.RLIMIT_NPROC, (1, limits[1]))\n"
+        "    try:\n"
+        "        threading.Thread(target=int).start()\n"
+        "    except RuntimeError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        print('unlimited')\n"
+        "        raise SystemExit(0)\n"
+        "    refused = [language_id.request_language(b'', ['en', 'hi'])\n"
+        "               for _ in range(language_id.MAX_REQUESTS + 2)]\n"
+        "    resource.setrlimit(resource.RLIMIT_NPROC, limits)\n"
+        "    assert refused == [None] * len(refused), refused\n"
+        "    for _ in range(language_id.MAX_REQUESTS + 1):\n"
+        "        request = language_id.request_language(b'', ['en', 'hi'])\n"
+        "        assert request is not None, 'a request that was not started holds a permit'\n"
+        "        request.result(timeout=60)\n"
+        "assert len(asked) == language_id.MAX_REQUESTS + 1, len(asked)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", child], capture_output=True, text=True, timeout=180,
+    )
+    assert done.returncode == 0, done.stderr
+    if done.stdout.strip() == "unlimited":
+        pytest.skip("this user's threads are not limited")
 
 
 @live
@@ -150,17 +287,12 @@ def test_spoken_commands_come_back_as_said_with_their_language() -> None:
     assert "sorcar" not in result["text"].lower()
 
 
-@live
-@pytest.mark.live_api
-@pytest.mark.usefixtures("languages")
 def test_a_language_that_does_not_come_is_the_transcribers() -> None:
     """When the request for the language never answers, the one the
     transcription agent named is taken, after the request's bound."""
     start = time.monotonic()
-    result = transcribe_pcm(_say(ENGLISH, "Samantha"), spoken=concurrent.futures.Future())
+    assert _spoken_language(concurrent.futures.Future(), "en", ["en", "hi", "bn"]) == "en"
     assert time.monotonic() - start >= language_id.LANGUAGE_ID_TIMEOUT_SECONDS
-    assert result["language"] == "en"
-    assert "settings" in result["text"].lower()
 
 
 @live

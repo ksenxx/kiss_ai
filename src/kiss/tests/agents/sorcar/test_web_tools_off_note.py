@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from kiss.agents.sorcar.skills import discover_skills
 from kiss.agents.sorcar.sorcar_agent import WEB_TOOLS_OFF_NOTE, SorcarAgent
 from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve
 
@@ -96,6 +97,18 @@ def test_review_profile_with_web_tools_off_withholds_browser_and_says_so(
     assert WEB_TOOLS_OFF_NOTE in system
 
 
+@pytest.fixture
+def empty_user_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide every user skills directory (``~/.claude/skills``, ``~/.agents/skills``,
+    ``$KISS_HOME/skills``) behind empty homes of this test."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("KISS_HOME", str(home / ".kiss"))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # what Path.home() reads on Windows
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+
 def _note_tools(request: dict, profile: str) -> set[str]:
     """The tool names the restricted-profile note of *request* promises."""
     note = _system(request).split(f"# Restricted tool profile: {profile}", 1)[1]
@@ -104,18 +117,11 @@ def _note_tools(request: dict, profile: str) -> set[str]:
 
 
 def test_restricted_note_promises_only_tools_that_are_built(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, empty_user_homes: None
 ) -> None:
     """``skills``, ``memory`` and ``decide`` tools exist only when a skill is
     configured, memory is on and the decisions model is usable; the note must
     not list them otherwise (memory is off and no skill exists here)."""
-    # The developer's own ~/.claude/skills and ~/.agents/skills must not
-    # count as "a skill exists here": an empty home stands in for theirs.
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))  # what Path.home() reads on Windows
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     profile = "skills+memory+decide+shell"
     request = _run(tmp_path, web_tools=False, tool_profile=profile)
     names = {t["function"]["name"] for t in request["tools"]} - {"finish"}
@@ -123,12 +129,25 @@ def test_restricted_note_promises_only_tools_that_are_built(
     assert not names & {"skill", "memory_search", "memory_write"}
 
 
-def test_skills_group_with_a_project_skill(tmp_path: Path) -> None:
+def test_skills_group_with_a_project_skill(tmp_path: Path, empty_user_homes: None) -> None:
     (tmp_path / ".kiss" / "skills" / "demo").mkdir(parents=True)
     (tmp_path / ".kiss" / "skills" / "demo" / "SKILL.md").write_text(
         "---\nname: demo\ndescription: A demo skill.\n---\nDo the demo.\n"
     )
     request = _run(tmp_path, web_tools=False, tool_profile="skills")
-    names = {t["function"]["name"] for t in request["tools"]}
-    assert names == {"finish", "skill"}
+    tools = {t["function"]["name"]: t["function"] for t in request["tools"]}
+    assert set(tools) == {"finish", "skill"}
+    # The tool exists because of the skill just written, not another one.
+    found = {name: s.source for name, s in discover_skills(str(tmp_path)).items()
+             if s.source != "bundled"}
+    assert found == {"demo": "project"}
     assert _note_tools(request, "skills") == {"skill"}
+    # What the model is given to call the tool with.
+    assert tools["skill"]["parameters"]["required"] == ["name"]
+    name = tools["skill"]["parameters"]["properties"]["name"]
+    assert name["type"] == "string"
+    # The catalog the model picks the name from: the skill just written.
+    assert "<name>demo</name>" in name["description"]
+    assert "A demo skill." in name["description"]
+    # The whole purpose, which sends the model to that catalog, not its first line only.
+    assert "available_skills" in tools["skill"]["description"]

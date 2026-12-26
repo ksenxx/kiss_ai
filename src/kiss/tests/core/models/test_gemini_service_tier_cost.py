@@ -19,7 +19,6 @@ expected amounts are the cells of Google's page.
 
 from __future__ import annotations
 
-from collections.abc import Generator
 from typing import Any
 
 import httpx
@@ -33,7 +32,6 @@ from kiss.tests.core.models.gemini_sse_harness import (
     GeminiScript,
     chunk,
     function_call_part,
-    serve,
     text_part,
 )
 
@@ -44,12 +42,6 @@ _USAGE = {"promptTokenCount": 2 * _M, "cachedContentTokenCount": _M, "candidates
 # "prompts <= 200k tokens" rates.
 _SHORT = {"promptTokenCount": _M // 5, "cachedContentTokenCount": _M // 10,
           "candidatesTokenCount": _M // 10}
-
-
-@pytest.fixture
-def gemini_endpoint() -> Generator[tuple[str, GeminiScript]]:
-    """A real local Gemini endpoint for one test."""
-    yield from serve()
 
 
 def _billed(
@@ -157,18 +149,24 @@ def test_a_priority_request_served_as_standard_bills_standard(
 
 @pytest.mark.parametrize("newline", ["\r\n", "\n", "\r"])
 @pytest.mark.parametrize("pretty", [False, True])
+@pytest.mark.parametrize("compressed", [False, True])
 def test_the_tier_is_read_however_the_stream_is_framed(
     monkeypatch: pytest.MonkeyPatch,
     gemini_endpoint: tuple[str, GeminiScript],
+    compressed: bool,
     pretty: bool,
     newline: str,
 ) -> None:
-    """An event of several ``data:`` lines, any of the three line ends: the SDK reads them all."""
+    """An event of several ``data:`` lines, any of the three line ends: the SDK reads them all.
+
+    So it does a gzip body, whose bytes on the wire the tap cannot read: the
+    tier is then the one in the usage the SDK parsed (google-genai 3.12.0).
+    """
     for served, asked, dollars in (("standard", "priority", 24.20), ("flex", None, 12.10)):
         usage = dict(_USAGE, serviceTier=served)
         cost = _billed(
             monkeypatch, gemini_endpoint, "gemini-4-carbon", usage, asked=asked,
-            pretty=pretty, newline=newline,
+            pretty=pretty, newline=newline, compressed=compressed,
         )
         assert cost == pytest.approx(dollars)
 
@@ -234,6 +232,10 @@ def test_a_unary_response_names_its_tier_in_a_header() -> None:
             sdk_http_response=types.HttpResponse(headers={"X-Gemini-Service-Tier": value})
         )
         assert model.cost_multiplier_for_response(response) == factor
+    # ... or, without that header, in the usage of its body.
+    usage = types.GenerateContentResponseUsageMetadata(service_tier=types.ServiceTier.FLEX)
+    in_body = types.GenerateContentResponse(usage_metadata=usage)
+    assert model.cost_multiplier_for_response(in_body) == 0.5
     assert model.cost_multiplier_for_response(types.GenerateContentResponse()) == 1.0
     assert model.cost_multiplier_for_response(object()) == 1.0
 

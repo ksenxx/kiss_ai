@@ -92,6 +92,12 @@
   window.acquireTransport = function () {
     return {
       postMessage: daemon.handle,
+      // transport.js: what only the connection that is up may carry
+      // (a terminal's commands); this connection is always up.
+      postLive: function (command) {
+        daemon.handle(command);
+        return true;
+      },
       setState: function () {},
       getState: function () {
         return null;

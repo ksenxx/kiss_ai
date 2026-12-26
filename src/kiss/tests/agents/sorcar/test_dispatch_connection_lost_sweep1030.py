@@ -234,9 +234,18 @@ class _LosingDaemon(_LocalDaemon):
     def __init__(self) -> None:
         self.over = threading.Event()
         self.recoveries = 0
-        # Set once two recoveries wait for their answers: both get it then.
+        # Once armed, set by the second recovery to arrive: the two get their answers then.
         self.paired: asyncio.Event | None = None
+        self._pair_arrivals = 0
         super().__init__("kiss_losing_daemon_")
+
+    def arm_pair(self) -> None:
+        """Hold the next recoveries until two of them have arrived (30 s at most).
+
+        Called with no recovery in flight; arrivals are counted from here.
+        """
+        self._pair_arrivals = 0
+        self.paired = asyncio.Event()
 
     async def _handle(self, ws: ServerConnection) -> None:
         try:
@@ -260,9 +269,13 @@ class _LosingDaemon(_LocalDaemon):
     async def _recover(self, ws: ServerConnection, scope: dict[str, Any]) -> None:
         self.recoveries += 1
         if self.paired is not None:
-            if self.recoveries % 2 == 0:
+            self._pair_arrivals += 1
+            if self._pair_arrivals == 2:
                 self.paired.set()
-            await self.paired.wait()
+            try:
+                await asyncio.wait_for(self.paired.wait(), 30)
+            except TimeoutError:
+                pass  # the other never came: the test's count fails, not its join
         if self.over.is_set():
             events = [_spend(2.0, 400, 4, "usage_info"), _spend(2.0, 400, 4, "result")]
             await ws.send(json.dumps({"type": "task_events", "events": events, **scope}))
@@ -271,6 +284,14 @@ class _LosingDaemon(_LocalDaemon):
         await ws.send(json.dumps(
             {"type": "replayDone", "attached": not self.over.is_set(), **scope},
         ))
+
+
+def _ask_catching(agent_job: Any, job_id: str, errors: list[BaseException]) -> None:
+    """Thread target: one ``agent_job`` call, what it raised kept for the test."""
+    try:
+        agent_job(job_id)
+    except BaseException as e:
+        errors.append(e)
 
 
 def _spend(cost: float, tokens: int, steps: int, kind: str) -> dict[str, Any]:
@@ -311,11 +332,17 @@ def test_a_lost_sub_task_is_settled_once_the_daemon_says_it_is_over(
         assert out.endswith("it MAY STILL BE RUNNING (and spending) on the daemon."), out
         (job,) = live_agent_jobs(parent)
         assert parent.budget_used == pytest.approx(0.5)
-        # No time to ask in, then asked once and not again so soon after.
+        # No time to ask in, then asked once and not again so soon after
+        # ("soon" is an hour here, however slow the machine).  The first
+        # ask has no pause: a never-asked job counts as asked at time 0,
+        # and a host booted less than an hour ago would skip it.
+        monkeypatch.setattr(agent_dispatch, "_SETTLE_PAUSE_SECONDS", 0.0)
         with monkeypatch.context() as no_time:
             no_time.setattr(daemon_client, "_OUTCOME_SECONDS", 0.0)
             assert agent_job(job.job_id) == out and daemon.recoveries == 0
-        assert agent_job(job.job_id) == agent_job(job.job_id) == out and daemon.recoveries == 1
+        assert agent_job(job.job_id) == out and daemon.recoveries == 1
+        monkeypatch.setattr(agent_dispatch, "_SETTLE_PAUSE_SECONDS", 3600.0)
+        assert agent_job(job.job_id) == out and daemon.recoveries == 1
         monkeypatch.setattr(agent_dispatch, "_SETTLE_PAUSE_SECONDS", 0.0)
         # Still running, says the daemon: the job, its gate and its $3.50 stay.
         assert parent._block_finish_with_live_jobs("commit_and_merge", {}) is not None
@@ -325,12 +352,17 @@ def test_a_lost_sub_task_is_settled_once_the_daemon_says_it_is_over(
         assert daemon.recoveries == 3 and live_agent_jobs(parent) == [job]
         # Over, and two calls learn it at once: one of them charges the $1.50 since.
         daemon.over.set()
-        daemon.paired = asyncio.Event()
-        askers = [threading.Thread(target=agent_job, args=(job.job_id,)) for _ in range(2)]
+        daemon.arm_pair()
+        errors: list[BaseException] = []
+        askers = [
+            threading.Thread(target=_ask_catching, args=(agent_job, job.job_id, errors))
+            for _ in range(2)
+        ]
         for asker in askers:
             asker.start()
         for asker in askers:
-            asker.join(30)
+            asker.join(60)
+        assert not any(asker.is_alive() for asker in askers) and errors == []
         assert daemon.recoveries == 5 and parent.budget_used == pytest.approx(2.0)
         assert live_agent_jobs(parent) == []
         assert parent._block_finish_with_live_jobs("finish", {}) is None

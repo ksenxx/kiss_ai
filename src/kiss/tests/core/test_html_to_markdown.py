@@ -12,7 +12,7 @@ Markdown so that every element type and escaping rule is exercised.
 from collections.abc import Iterator
 from html import escape
 from html.parser import HTMLParser
-from time import perf_counter
+from time import thread_time
 
 import pytest
 from markdown_it import MarkdownIt
@@ -318,9 +318,10 @@ def test_many_paragraphs_scale_linearly() -> None:
     paragraph = "<p>" + "short paragraph text " * 8 + "</p>"
     times = []
     for count in (1000, 8000):
-        start = perf_counter()
+        # CPU time of this thread: time it spends descheduled under load is not work.
+        start = thread_time()
         result = html_to_markdown(paragraph * count)
-        times.append(perf_counter() - start)
+        times.append(thread_time() - start)
         assert result.split("\n\n") == [("short paragraph text " * 8).strip()] * count
     # Eight times the input permits 16x time plus scheduler noise, not the
     # previous quadratic 64x. No machine-specific absolute runtime threshold.

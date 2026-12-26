@@ -10,60 +10,29 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
+import math
+import subprocess
+import sys
 import threading
-import uuid
-from collections.abc import Generator
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar import persistence
-from kiss.tests.persistence_helpers import close_db
-
-# ---------------------------------------------------------------------------
-# Fixture: redirect persistence to a temp DB and reset thread-local caches.
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def temp_db(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> Generator[Path]:
-    db_path = tmp_path / "history.db"
-    monkeypatch.setattr(persistence, "_DB_PATH", db_path)
-    close_db()
-    yield db_path
-    close_db()
+from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
+from kiss.tests.conftest import source_pinned_env
+from kiss.tests.persistence_helpers import close_db, legacy_db
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    IsolatedKissHome,
+    StandInModelServer,
+    finish_response,
+)
 
 
-def _make_legacy_db(path: Path) -> None:
-    conn = sqlite3.connect(str(path), isolation_level=None)
-    conn.executescript(
-        """
-        CREATE TABLE task_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp REAL NOT NULL,
-            task TEXT NOT NULL,
-            has_events INTEGER DEFAULT 0,
-            result TEXT DEFAULT '',
-            chat_id CHAR(32) DEFAULT '',
-            extra TEXT DEFAULT ''
-        );
-        CREATE TABLE events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id INTEGER NOT NULL,
-            seq INTEGER NOT NULL,
-            event_json TEXT NOT NULL,
-            timestamp REAL NOT NULL
-        );
-        """
-    )
-    conn.close()
-
-
-# ---------------------------------------------------------------------------
+def _reject_constant(name: str) -> float:
+    """``json.loads`` hook: fail on ``NaN``/``Infinity``, which RFC 8259 forbids."""
+    raise ValueError(f"non-RFC-8259 JSON constant {name}")
 
 
 def test_save_task_extra_empty_subagent_dict_does_not_clear_parent(
@@ -71,20 +40,11 @@ def test_save_task_extra_empty_subagent_dict_does_not_clear_parent(
 ) -> None:
     """A no-op ``{"subagent": {}}`` payload must NOT clear an existing
     parent_task_id."""
-    parent_uuid = uuid.uuid4().hex
     parent_id, _chat = persistence._add_task(
         "parent", "", extra={"model": "x"}
     )
-    child_id, _ = persistence._add_task(
-        "child",
-        "",
-        extra={"subagent": {"parent_task_id": parent_uuid}},
-    )
+    child_id, _ = persistence._add_task("child", "")
     db = persistence._get_db()
-    db.execute(
-        "SELECT parent_task_id FROM task_history WHERE id = ?",
-        (child_id,),
-    ).fetchone()
     persistence._save_task_extra(
         {"subagent": {"parent_task_id": parent_id}},
         task_id=child_id,
@@ -115,8 +75,7 @@ def test_save_task_extra_garbage_subagent_parent_does_not_clear(
     """An invalid parent UUID payload must NOT clear an existing
     parent_task_id (silently mapping non-UUID input to '' would lose
     the row's classification)."""
-    parent_uuid = uuid.uuid4().hex
-    persistence._add_task("parent", "", extra={})
+    parent_uuid, _ = persistence._add_task("parent", "", extra={})
     child_id, _ = persistence._add_task(
         "child",
         "",
@@ -179,8 +138,7 @@ def test_safe_float_handles_raising_eq() -> None:
 def test_save_task_extra_accepts_top_level_parent_task_id(
     temp_db: Path,
 ) -> None:
-    parent_uuid = uuid.uuid4().hex
-    persistence._add_task("parent", "", extra={})
+    parent_uuid, _ = persistence._add_task("parent", "", extra={})
     child_id, _ = persistence._add_task("child", "", extra={})
 
     persistence._save_task_extra(
@@ -216,64 +174,52 @@ def test_save_task_extra_top_level_parent_task_id_validates(
 def test_row_to_extra_json_emits_rfc8259_json_when_cost_is_nan(
     temp_db: Path,
 ) -> None:
+    """A non-finite ``cost`` read back from the row becomes the finite default.
+
+    sqlite3 binds a Python NaN as NULL, so the row is given the text
+    ``'NaN'`` and an infinite REAL literal directly in SQL.
+    """
     persistence._add_task("t", "", extra={"model": "m"})
     db = persistence._get_db()
-    db.execute(
-        "UPDATE task_history SET cost = ? WHERE 1 = 1",
-        (float("nan"),),
-    )
-    db.commit()
-    row = db.execute(persistence._HISTORY_SELECT + "LIMIT 1").fetchone()
-    extra = persistence._row_to_extra_json(row)
-    json.loads(extra)
+    for stored in ("'NaN'", "9e999"):
+        db.execute(f"UPDATE task_history SET cost = {stored}")
+        db.commit()
+        row = db.execute(persistence._HISTORY_SELECT + "LIMIT 1").fetchone()
+        assert not math.isfinite(float(row["cost"]))
+        extra = persistence._row_to_extra_json(row)
+        payload = json.loads(extra, parse_constant=_reject_constant)
+        assert payload["cost"] == 0.0
 
 
 
 def test_migration_logs_dropped_events_with_orphan_task_id(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    temp_db: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    db_path = tmp_path / "legacy.db"
-    _make_legacy_db(db_path)
-    conn = sqlite3.connect(str(db_path), isolation_level=None)
-    conn.execute(
-        "INSERT INTO task_history (timestamp, task) VALUES (1.0, 'a')"
-    )
-    conn.execute(
-        "INSERT INTO events (task_id, seq, event_json, timestamp) "
-        "VALUES (9999, 0, '{}', 1.0)"
-    )
-    conn.close()
-
-    monkeypatch.setattr(persistence, "_DB_PATH", db_path)
-    close_db()
+    with legacy_db(temp_db) as conn:
+        conn.execute(
+            "INSERT INTO task_history (timestamp, task) VALUES (1.0, 'a')"
+        )
+        conn.execute(
+            "INSERT INTO events (task_id, seq, event_json, timestamp) "
+            "VALUES (9999, 0, '{}', 1.0)"
+        )
     with caplog.at_level(logging.WARNING):
         persistence._get_db()
     text = " ".join(r.getMessage() for r in caplog.records)
     assert "event" in text.lower() and (
         "dropped" in text.lower() or "orphan" in text.lower()
     )
-    close_db()
 
 
 
-def test_migration_rejects_non_uuid_string_parent_in_extra(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    db_path = tmp_path / "legacy.db"
-    _make_legacy_db(db_path)
-    conn = sqlite3.connect(str(db_path), isolation_level=None)
-    conn.execute(
-        "INSERT INTO task_history (timestamp, task, extra) "
-        "VALUES (1.0, 'sub', ?)",
-        (json.dumps({"subagent": {"parent_task_id": "123"}}),),
-    )
-    conn.close()
-
-    monkeypatch.setattr(persistence, "_DB_PATH", db_path)
-    close_db()
+def test_migration_rejects_non_uuid_string_parent_in_extra(temp_db: Path) -> None:
+    with legacy_db(temp_db) as conn:
+        conn.execute(
+            "INSERT INTO task_history (timestamp, task, extra) "
+            "VALUES (1.0, 'sub', ?)",
+            (json.dumps({"subagent": {"parent_task_id": "123"}}),),
+        )
     db = persistence._get_db()
     row = db.execute(
         "SELECT parent_task_id FROM task_history LIMIT 1"
@@ -281,62 +227,122 @@ def test_migration_rejects_non_uuid_string_parent_in_extra(
     assert row["parent_task_id"] == "", (
         "Non-UUID string parent must NOT be persisted verbatim."
     )
-    close_db()
 
+
+
+def _bad_callback(task_id: str, chat_id: str) -> None:
+    """An ``_on_task_id_allocated`` callback that always raises."""
+    raise RuntimeError("simulated stale int handler")
 
 
 def test_on_task_id_allocated_callback_logs_on_exception(
-    temp_db: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-
-    def _bad_cb(task_id: Any, chat_id: Any) -> None:
-        raise RuntimeError("simulated stale int handler")
-
-    agent = ChatSorcarAgent("X")
-
-    with caplog.at_level(logging.WARNING):
-        task_id, _chat = persistence._add_task("t", "", extra={})
+    """A raising allocation callback is logged by the run, which still finishes."""
+    env = IsolatedKissHome("kiss-round2-callback-")
+    try:
+        env.write_config(classify_tasks=False)
+        server = StandInModelServer(lambda _request: finish_response("done"))
         try:
-            _bad_cb(task_id, agent._chat_id)
-        except Exception:
-            logging.getLogger(
-                "kiss.agents.sorcar.chat_sorcar_agent"
-            ).warning(
-                "on_task_id_allocated(%r) raised", task_id,
-                exc_info=True,
-            )
-    text = " ".join(r.getMessage() for r in caplog.records)
-    assert "on_task_id_allocated" in text
+            with caplog.at_level(logging.WARNING):
+                result = ChatSorcarAgent("X").run(
+                    prompt_template="say done",
+                    model_name=STANDIN_MODEL,
+                    model_config=server.model_config,
+                    work_dir=str(env.repo),
+                    max_steps=5,
+                    max_sub_sessions=1,
+                    web_tools=False,
+                    _on_task_id_allocated=_bad_callback,
+                )
+        finally:
+            server.stop()
+    finally:
+        env.cleanup()
+    assert "success: true" in result
+    warnings = [
+        r for r in caplog.records
+        if r.name == "kiss.agents.sorcar.chat_sorcar_agent"
+        and "on_task_id_allocated" in r.getMessage()
+    ]
+    assert warnings and warnings[0].exc_info is not None
 
 
 
-def test_close_db_concurrent_with_open_is_safe(temp_db: Path) -> None:
+def _open_across_a_close(opened: threading.Event, closed: threading.Event,
+                         errors: list[BaseException]) -> None:
+    """Open a connection, wait for another thread's ``close_db``, then keep using the DB."""
+    try:
+        persistence._get_db().execute("SELECT 1 FROM task_history LIMIT 1")
+        opened.set()
+        if not closed.wait(10):
+            raise TimeoutError("close_db never ran")
+        for _ in range(50):
+            persistence._get_db().execute("SELECT 1 FROM task_history LIMIT 1")
+    except BaseException as exc:  # pragma: no cover - failure
+        errors.append(exc)
+    finally:
+        persistence._close_thread_db()
+
+
+def _close_after_an_open(opened: threading.Event, closed: threading.Event,
+                         errors: list[BaseException]) -> None:
+    """Wait for another thread's open, then invalidate every connection repeatedly."""
+    try:
+        if not opened.wait(10):
+            raise TimeoutError("the opener never opened")
+        close_db()
+        closed.set()
+        for _ in range(49):
+            close_db()
+    except BaseException as exc:  # pragma: no cover - failure
+        errors.append(exc)
+    finally:
+        closed.set()
+
+
+def _open_close_race(db_path: str) -> None:
+    """Run one opener and one closer thread against the database at *db_path*."""
+    persistence._DB_PATH = Path(db_path)
     persistence._get_db()
     errors: list[BaseException] = []
-
-    def _opener() -> None:
-        try:
-            for _ in range(50):
-                conn = persistence._get_db()
-                conn.execute("SELECT 1 FROM task_history LIMIT 1")
-        except BaseException as exc:  # pragma: no cover - failure
-            errors.append(exc)
-
-    def _closer() -> None:
-        try:
-            for _ in range(50):
-                close_db()
-        except BaseException as exc:  # pragma: no cover - failure
-            errors.append(exc)
-
+    opened, closed = threading.Event(), threading.Event()
     threads = [
-        threading.Thread(target=_opener),
-        threading.Thread(target=_closer),
+        threading.Thread(target=_open_across_a_close, args=(opened, closed, errors), daemon=True),
+        threading.Thread(target=_close_after_an_open, args=(opened, closed, errors), daemon=True),
     ]
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(30)
+    assert not any(t.is_alive() for t in threads), "open/close deadlocked"
+    assert opened.is_set() and closed.is_set()
     assert not errors, f"Concurrent open/close raised: {errors}"
+
+
+_RACE_CHILD = """
+import os, sys, traceback
+from kiss.tests.agents.sorcar.test_review_round2_bugs import _open_close_race
+try:
+    _open_close_race(sys.argv[1])
+except BaseException:
+    traceback.print_exc()
+    sys.stderr.flush()
+    os._exit(1)
+os._exit(0)
+"""
+
+
+def test_close_db_concurrent_with_open_is_safe(tmp_path: Path) -> None:
+    """A connection opened before a ``close_db`` of another thread is replaced, not reused.
+
+    The race runs in a child process: a deadlocked worker keeps
+    ``_init_tables_lock``, which any later ``close_db`` of this process
+    would wait on forever; the child is killed at the timeout instead.
+    """
+    proc = subprocess.run(
+        [sys.executable, "-c", _RACE_CHILD, str(tmp_path / "history.db")],
+        env=source_pinned_env(KISS_HOME=str(tmp_path)),
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

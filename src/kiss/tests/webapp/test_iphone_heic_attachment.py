@@ -28,11 +28,9 @@ HEIF encoder exists.
 
 from __future__ import annotations
 
-import asyncio
 import shutil
 import struct
 import subprocess
-import threading
 import zlib
 from collections.abc import Iterator
 from pathlib import Path
@@ -42,6 +40,7 @@ from playwright.sync_api import Browser, Page, ViewportSize, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.server.test_content_tab_file_links import _ServerHarness
 
 # main.js downscales to this many pixels on the long edge.
 MAX_EDGE = 1568
@@ -149,70 +148,14 @@ def _make_heic(tmp_path: Path) -> Path:
     return heic
 
 
-def _serve(
-    tmp_path: Path,
-    ready: threading.Event,
-    done: threading.Event,
-    state: dict[str, object],
-) -> None:
-    """Run the production RemoteAccessServer until *done* is set."""
-    from kiss.server.web_server import RemoteAccessServer
-    from kiss.tests.local_ws import _generate_self_signed_cert
-
-    certfile = tmp_path / "cert.pem"
-    keyfile = tmp_path / "key.pem"
-    _generate_self_signed_cert(certfile, keyfile)
-
-    async def scenario() -> None:
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=0,
-            work_dir=str(tmp_path),
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=tmp_path / "remote-url.json",
-            local_endpoint_file=tmp_path / "sorcar-local.json",
-        )
-        started = False
-        try:
-            await server.start_async()
-            started = True
-            assert server._ws_server is not None
-            state["port"] = next(iter(server._ws_server.sockets)).getsockname()[1]
-            ready.set()
-            while not done.is_set():
-                await asyncio.sleep(0.02)
-        except BaseException as exc:  # pragma: no cover - defensive
-            state["error"] = exc
-            ready.set()
-        finally:
-            if started:
-                await server.stop_async()
-
-    asyncio.run(scenario())
-
-
 @pytest.fixture
-def remote_port(tmp_path: Path) -> Iterator[int]:
-    """Boot the real remote webapp server and yield its port."""
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_serve, args=(tmp_path, ready, done, state), daemon=True
-    )
-    thread.start()
+def remote_port() -> Iterator[int]:
+    """Boot the real remote webapp server, with a database of its own, and yield its port."""
+    harness = _ServerHarness()
     try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        error = state.get("error")
-        if isinstance(error, BaseException):
-            raise AssertionError("RemoteAccessServer startup failed") from error
-        port = state["port"]
-        assert isinstance(port, int)
-        yield port
+        yield harness.port
     finally:
-        done.set()
-        thread.join(30)
+        harness.stop()
 
 
 def _attach(page: Page, path: Path) -> None:

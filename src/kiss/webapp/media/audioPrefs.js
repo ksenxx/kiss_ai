@@ -202,15 +202,6 @@
   }
 
   /**
-   * The speaker the user chose.
-   *
-   * @returns {string} Its device id; '' for the browser's default one.
-   */
-  function speakerId() {
-    return speaker;
-  }
-
-  /**
    * Choose the speaker the page's speech and sounds play on, for this
    * browser.  The next clip to start plays there, and both lists of
    * the Settings sheet show it.
@@ -291,7 +282,9 @@
    *     that the browser keeps on the speaker of an earlier start.
    */
   function play(player) {
-    return route(player, mutes);
+    // A clip asked for while muted is refused at once: one that waited
+    // for its speaker would sound once the user unmuted meanwhile.
+    return muted ? start(player, mutes) : route(player, mutes);
   }
 
   // play() for a clip asked for at the count of mutes *asked*.
@@ -383,7 +376,5 @@
     micId,
     muted: isMuted,
     play,
-    speaker: speakerId,
-    setSpeaker,
   };
 })(window);

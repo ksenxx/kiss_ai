@@ -90,14 +90,18 @@ function at(root, path) {
  * (the page's own tab id written TAB), and a fan-out panel's memory.
  * The marks of a panel still to be loaded (its class, the piece it
  * asks for) are not written: it is the same panel on both pages.
+ * Nor is the time a panel that still runs has run so far, which the
+ * panel also carries for its header's line (`data-elapsed`).
  */
 function describe(el, page) {
   const waits = el.classList.contains('lazy-unloaded');
+  const runs = el.classList.contains('panel-active');
   const classes = Array.from(el.classList)
     .filter(name => name !== 'lazy-unloaded')
     .sort();
   const attributes = Array.from(el.attributes)
     .filter(a => a.name !== 'class' && !(waits && a.name === 'data-lazy-seg'))
+    .filter(a => !(runs && a.name === 'data-elapsed'))
     .map(a => a.name + '=' + JSON.stringify(a.value.split(page.tabId).join('TAB')))
     .sort();
   const line = [[el.tagName.toLowerCase(), ...classes].join('.'), ...attributes];

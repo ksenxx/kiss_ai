@@ -24,8 +24,7 @@ with a server-side ``statement_timeout`` (default 60s, see
 no statement timeout because long-running DDL is legitimate.
 
 PostgreSQL has no inbound message stream, so this adapter is
-outbound-only: ``poll_messages`` always returns no messages and the
-``--channel`` poll mode is disabled (``main`` passes
+outbound-only: the ``--channel`` poll mode is disabled (``main`` passes
 ``make_backend=None`` to ``channel_main``).
 
 libpq connects from compiled code and fills in what a connection string
@@ -480,46 +479,14 @@ class PostgresChannelBackend(ToolMethodBackend):
 
     Opens a fresh autocommit connection per tool call and closes it via
     a context manager.  Outbound-only: there is no inbound message
-    stream, so :meth:`poll_messages` always returns no messages.
+    stream.
     """
 
     def __init__(self) -> None:
         self._database_uri: str = ""
         self._read_only: bool = True
-        self._connection_info: str = ""
         self._statement_timeout_ms: int = 60000
         self._lock_timeout_ms: int = 60000
-
-    def connect(self) -> bool:
-        """Load the PostgreSQL config from disk.
-
-        Returns:
-            True if a valid config with ``database_uri`` was loaded.
-        """
-        cfg = _config.load()
-        if not cfg:
-            self._connection_info = "No PostgreSQL config found."
-            return False
-        self._database_uri = cfg["database_uri"]
-        self._read_only = _read_only_from_config(cfg)
-        mode = "read-only" if self._read_only else "read-write"
-        self._connection_info = f"PostgreSQL configured ({mode})."
-        return True
-
-    def poll_messages(
-        self, channel_id: str, oldest: str, limit: int = 10
-    ) -> tuple[list[dict[str, Any]], str]:
-        """Return no messages: PostgreSQL has no inbound message stream.
-
-        Args:
-            channel_id: Ignored.
-            oldest: Cursor, returned unchanged.
-            limit: Ignored.
-
-        Returns:
-            ``([], oldest)``.
-        """
-        return [], oldest
 
     def _connect(self, statement_timeout: bool = True) -> psycopg.Connection[Any]:
         """Open a fresh autocommit connection honoring the read-only mode.

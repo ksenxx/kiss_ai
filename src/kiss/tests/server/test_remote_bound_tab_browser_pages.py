@@ -38,10 +38,17 @@ from typing import Any
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import web_stealth
 from kiss.server.remote_tabs import RemoteTab, RemoteTabs
-from kiss.server.remote_views import REOPEN_DELAY, RemoteViewStream
+from kiss.server.remote_views import REOPEN_DELAY, RemoteViews, RemoteViewStream
 from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.pause import Pause, Pauses
 from kiss.tests.server.two_client_harness import TwoClientHarness
+
+OWNERS = {"user": "", "isOwner": True}
+"""What a command carries over a machine's link when the owner of the machine that sends it asks.
+
+The daemons of these tests are signed in nowhere, so their owner has no address.  A command
+that names no user is nobody's: the daemon refuses it.
+"""
 
 _PLAYWRIGHT_CACHE = Path.home() / ".cache" / "ms-playwright"
 SUMMARY = "<p>shown</p>"
@@ -112,6 +119,14 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
         if not _PLAYWRIGHT_CACHE.is_dir():
             self.skipTest("Playwright browsers are not installed")
         super().setUp()
+        try:
+            self._set_up_box()
+        except BaseException:
+            self.tearDown()  # unittest skips it when setUp fails
+            raise
+
+    def _set_up_box(self) -> None:
+        """Start ``box`` and register it from page a, with the two pages connected."""
         # Every resource is released by its own cleanup (after tearDown,
         # last registered first), whether or not the setup got further.
         mach.save_machines([])
@@ -119,8 +134,8 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
         _ShowBrowserModel.released = threading.Event()
         _ShowBrowserModel.calls = 0
         self.model_server = self._serve(_ShowBrowserModel)
-        self.home = self._serve(_Home)
-        self.home_url = f"http://127.0.0.1:{self.home.server_address[1]}/"
+        page_server = self._serve(_Home)  # not ``self.home``: that is the harness's home
+        self.home_url = f"http://127.0.0.1:{page_server.server_address[1]}/"
         saved_env = {k: os.environ.get(k) for k in ("KISS_HEADLESS", "KISS_BROWSER_HOME")}
         self.addCleanup(self._restore_env, saved_env)
         os.environ["KISS_HEADLESS"] = "1"
@@ -143,7 +158,8 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
             "type": "machineAction", "action": "add", "name": "box",
             "address": self.remote.url, "machinePassword": "pw-remote",
         })
-        self.assertEqual(self.wait_event(self.a, "machines")["error"], "")
+        added = self.wait_event(self.a, "machines", action="add", name="box")
+        self.assertEqual(added["error"], "")
 
     def tearDown(self) -> None:
         _ShowBrowserModel.released.set()
@@ -168,6 +184,23 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
     def _views(self) -> Any:
         return self.server._server_api.remote_views
 
+    def _fence(self, *clients: Any) -> None:
+        """Wait until each of *clients* has every frame queued for it so far (a ping's pong)."""
+        for client in clients:
+            before = len(client.of_type("pong"))
+            client.send({"type": "ping"})
+            self.wait_for(
+                lambda: len(client.of_type("pong")) > before, what=f"{client.name}: pong",
+            )
+
+    def _route_done(self, tab_id: str) -> None:
+        """Wait until no command routed for *tab_id* is still pending on any connection."""
+        routes = self.server._server_api._pending_routes
+        self.wait_for(
+            lambda: all(tab != tab_id for _conn, tab in list(routes)),
+            timeout=60, what=f"the routes of {tab_id} done",
+        )
+
     def _submit(self, tab_id: str) -> None:
         self.a.send({
             "type": "submit", "prompt": "Show me", "tabId": tab_id, "machine": "box",
@@ -191,10 +224,15 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
         box = next(m for m in mach.load_machines() if m.name == "box")
         ws = mach.link_for(box).open_connection()
         tab_id = ""
+        deadline = time.monotonic() + 120  # in all: heartbeats do not restart it
         try:
-            ws.send(json.dumps({"type": "browserOpen", "url": url}))
-            for _ in range(500):
-                msg = json.loads(ws.recv(timeout=120))
+            # A stream is told what the machine's pages do once it asked for them.
+            ws.send(json.dumps({"type": "browserList", **OWNERS}))
+            ws.send(json.dumps({"type": "browserOpen", "url": url, **OWNERS}))
+            while (left := deadline - time.monotonic()) > 0:
+                msg = json.loads(ws.recv(timeout=left))
+                if msg.get("type") == "error":
+                    raise AssertionError(f"box refused: {msg.get('text')}")
                 if msg.get("type") == "openBrowserTab" and msg.get("focus"):
                     tab_id = str(msg["tab_id"])
                 elif (
@@ -336,7 +374,10 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
             self.assertTrue(held.paused.wait(60), "the bind announcing")
             b.send({"type": "closeTab", "tabId": "tab-4"})
             self.wait_event(b, "tabMachine", tabId="tab-4", machine="")
-        time.sleep(1.0)
+        # The released bind's route ends; whatever it announced is then queued.
+        self._route_done("tab-4")
+        self.wait_event(a, "tabMachine", tabId="tab-4", machine="")
+        self._fence(a, b)
         for client in (a, b):
             self.assertEqual(
                 [e["machine"] for e in client.of_type("tabMachine", tabId="tab-4")], [""],
@@ -357,15 +398,26 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
         self.wait_event(a, "tabMachine", tabId="tab-7", machine="box")
         c = self.open_client("c")
         c.tab_id = "tab-7"  # the reloading page shows the tab (its frames reach the page)
-        with Pause(
+        unbinding = threading.Event()
+
+        def note_unbind(local: dict[str, Any]) -> bool:
+            if local["tab_id"] == "tab-7":
+                unbinding.set()  # entered: it takes the lock the replay holds next
+            return False
+
+        held = Pause(
             RemoteTabs.deliver_to.__code__, lambda local: '"tabMachines"' in local["text"],
-        ) as held:
+        )
+        with Pauses(held, Pause(RemoteTabs._unbind.__code__, note_unbind)):
             c.ready()
             self.assertTrue(held.paused.wait(60), "the replay about to tell the bindings")
             b.send({"type": "closeTab", "tabId": "tab-7"})
-            time.sleep(1.0)
+            # Well within the hold's 60 s, so the close entered while it held.
+            self.assertTrue(unbinding.wait(30), "the close never reached its unbind")
             self.assertEqual(b.of_type("tabMachine", tabId="tab-7", machine=""), [])
+            held.release()
         self.wait_event(c, "tabMachine", tabId="tab-7", machine="")
+        self.assertFalse(held.expired, "the replay's hold ended before the close came")
         self.assertEqual(
             [
                 e["machines"].get("tab-7", "") if e["type"] == "tabMachines" else e["machine"]
@@ -498,11 +550,28 @@ class RemoteBoundTabBrowserPagesTest(TwoClientHarness):
         self._submit("tab-6")
         self.wait_event(a, "tabMachine", tabId="tab-6", machine="box")
         first = self.wait_for(lambda: views._streams.get("box"), what="the view stream")
-        first._ws.close()
-        self.wait_for(lambda: first.retired, what="the lost stream retired")
-        views.close_all()
-        self.assertEqual(views._bound, {})
-        time.sleep(REOPEN_DELAY + 1.0)
+        reopens: list[threading.Thread] = []
+
+        def hold_reopen(local: dict[str, Any]) -> bool:
+            """Hold the reopen's Timer as it enters ``open_for``, noting its thread."""
+            if local["machine_name"] == "box" and isinstance(
+                threading.current_thread(), threading.Timer,
+            ):
+                reopens.append(threading.current_thread())
+                return True
+            return False
+
+        with Pause(RemoteViews.open_for.__code__, hold_reopen) as held:
+            first._ws.close()
+            self.wait_for(lambda: first.retired, what="the lost stream retired")
+            self.assertTrue(held.paused.wait(REOPEN_DELAY + 30), "the reopen never ran")
+            views.close_all()
+            self.assertEqual(views._bound, {})
+            held.release()
+            reopen = reopens[0]
+            reopen.join(30)
+        self.assertFalse(reopen.is_alive(), "the reopen never returned")
+        self.assertFalse(held.expired, "the reopen's hold ended before close_all")
         self.assertEqual(views._streams, {})
         a.send({"type": "browserOpen", "url": self.home_url, "machine": "box"})
         err = self.wait_event(a, "browserError", timeout=60)

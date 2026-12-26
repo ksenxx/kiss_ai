@@ -26,9 +26,21 @@ from kiss.scripts.update_models import (
 )
 
 
-def _by_name(new_models: list[dict]) -> dict[str, dict]:
-    """Index a ``new_models`` list by model name."""
-    return {m["name"]: m for m in new_models}
+def _cc_current(*names: str) -> dict[str, dict]:
+    """A current MODEL_INFO snapshot containing the given ``cc/*`` entries."""
+    return {
+        name: {
+            "context_length": 200000,
+            "input_price_per_1M": 0.0,
+            "output_price_per_1M": 0.0,
+            "fc": True,
+            "emb": False,
+            "gen": True,
+            "thinking": None,
+            "alias_of": None,
+        }
+        for name in names
+    }
 
 
 def test_every_anthropic_model_gets_a_cc_sibling() -> None:
@@ -56,7 +68,13 @@ def test_cc_entries_are_zero_priced_and_generation_capable() -> None:
     anthropic = {"claude-opus-4-6": {"source": "anthropic"}}
     new_models: list[dict] = []
     _add_claude_code_candidates(anthropic, {}, {}, new_models)
-    for entry in _by_name(new_models).values():
+    assert sorted(m["name"] for m in new_models) == [
+        "cc/claude-opus-4-6",
+        "cc/haiku",
+        "cc/opus",
+        "cc/sonnet",
+    ]
+    for entry in new_models:
         assert entry["input_price_per_1M"] == 0.0
         assert entry["output_price_per_1M"] == 0.0
         assert entry["needs_pricing"] is False
@@ -95,7 +113,7 @@ def test_cc_context_prefers_openrouter_then_catalog_then_default() -> None:
     }
     new_models: list[dict] = []
     _add_claude_code_candidates(anthropic, current, openrouter, new_models)
-    entries = _by_name(new_models)
+    entries = {m["name"]: m for m in new_models}
     assert entries["cc/claude-opus-4-6"]["context_length"] == 500000
     assert entries["cc/claude-sonnet-4-6"]["context_length"] == 300000
     assert entries["cc/claude-haiku-4-5"]["context_length"] == 200000
@@ -105,19 +123,7 @@ def test_cc_context_prefers_openrouter_then_catalog_then_default() -> None:
 def test_cc_candidates_skip_entries_already_in_catalog() -> None:
     """A ``cc/*`` name already in the current catalog is not re-proposed."""
     anthropic = {"claude-opus-4-6": {"source": "anthropic"}}
-    current = {
-        name: {
-            "context_length": 200000,
-            "input_price_per_1M": 0.0,
-            "output_price_per_1M": 0.0,
-            "fc": True,
-            "emb": False,
-            "gen": True,
-            "thinking": None,
-            "alias_of": None,
-        }
-        for name in ("cc/haiku", "cc/opus", "cc/sonnet", "cc/claude-opus-4-6")
-    }
+    current = _cc_current("cc/haiku", "cc/opus", "cc/sonnet", "cc/claude-opus-4-6")
     new_models: list[dict] = []
     _add_claude_code_candidates(anthropic, current, {}, new_models)
     assert new_models == []
@@ -127,23 +133,6 @@ def test_no_cc_candidates_when_anthropic_fetch_is_empty() -> None:
     """Without Anthropic data (e.g. missing API key), no cc/* is proposed."""
     _, new_models = compute_changes({}, {}, {}, {}, {})
     assert not any(m["name"].startswith("cc/") for m in new_models)
-
-
-def _cc_current(*names: str) -> dict[str, dict]:
-    """A current MODEL_INFO snapshot containing the given ``cc/*`` entries."""
-    return {
-        name: {
-            "context_length": 200000,
-            "input_price_per_1M": 0.0,
-            "output_price_per_1M": 0.0,
-            "fc": True,
-            "emb": False,
-            "gen": True,
-            "thinking": None,
-            "alias_of": None,
-        }
-        for name in names
-    }
 
 
 def test_cc_model_gone_from_anthropic_is_deprecated() -> None:
@@ -169,8 +158,11 @@ def test_only_an_eight_digit_date_names_an_anthropic_snapshot() -> None:
     alive, and an ISO-dated name was a snapshot instead of an alias that has none.
     """
     current = _cc_current(
-        "cc/claude-opus-4-6", "claude-opus-4-6", "claude-opus-4-6-2026-01-01",
-        "gpt-5", "gpt-5.5-2026-04-23",
+        "cc/claude-opus-4-6",
+        "claude-opus-4-6",
+        "claude-opus-4-6-2026-01-01",
+        "gpt-5",
+        "gpt-5.5-2026-04-23",
     )
     anthropic = {"claude-opus-4-6-2026-01-02": {"source": "anthropic"}}
     openai = {"gpt-5-2025-08-07": {"source": "openai"}}

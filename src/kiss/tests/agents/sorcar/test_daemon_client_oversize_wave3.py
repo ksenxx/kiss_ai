@@ -11,11 +11,11 @@ first fix wave gave the send of the ``run`` command its own error (the run
 was never sent, so no task runs: a plain ``ConnectionError``, not the
 may-still-be-running ``ConnectionLostError``) and lost the 1009 case on the
 way: a too-big frame that arrived before the send read "closed the
-connection before the task was sent".  ``test_dispatch_timeout.py::
-test_oversize_frame_rejected``, whose stand-in sends the frame without
-waiting for the run, failed whenever the frame won that race.  Both orders
-are landed for sure here, against real local-WSS daemon stand-ins; nothing
-is mocked.
+connection before the task was sent".  A generic regression whose stand-in
+(``test_dispatch_timeout._OversizeFrameDaemon``) sends the frame without
+waiting for the run failed whenever the frame won that race, so it was
+replaced by these two cases: both orders are landed for sure here, against
+real local-WSS daemon stand-ins; nothing is mocked.
 """
 
 from __future__ import annotations

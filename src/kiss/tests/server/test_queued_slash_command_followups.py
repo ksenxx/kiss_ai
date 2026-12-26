@@ -19,24 +19,18 @@ are queued and records every request.
 
 from __future__ import annotations
 
-import asyncio
-import os
-import shutil
-import tempfile
 import textwrap
 import threading
 import time
 from pathlib import Path
 from typing import Any
-from unittest import TestCase
 
 from kiss.agents.sorcar import sea_commands
-from kiss.core.config import kiss_home
 from kiss.server import agent_state
-from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.agents.sorcar.conftest import reset_sea_registry
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
+    LocalDaemonTestCase,
     StandInModelServer,
     finish_response,
 )
@@ -63,11 +57,17 @@ _MARK_SEA = textwrap.dedent(
 
 
 class _HoldingEndpoint:
-    """Stand-in model endpoint: holds the first request until released, records all."""
+    """Stand-in model endpoint: holds the first request until released, records all.
+
+    ``expired`` is set when the hold ended on its own, after a fail-safe
+    longer than any test's whole orchestration: the steering messages
+    were then not queued while the first request was held.
+    """
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self.release = threading.Event()
+        self.expired = False
         self._lock = threading.Lock()
         self.server = StandInModelServer(self._respond)
 
@@ -75,9 +75,14 @@ class _HoldingEndpoint:
         with self._lock:
             self.requests.append(request)
             first = len(self.requests) == 1
-        if first:
-            self.release.wait(60)
+        if first and not self.release.wait(300):
+            self.expired = True
         return finish_response("<p>done</p>")
+
+    def release_first(self) -> None:
+        """Let the held first request go on; fail when its hold already timed out."""
+        assert not self.expired, "the first model request was answered before it was released"
+        self.release.set()
 
     def user_messages(self) -> list[str]:
         """The text of every request's last user message, oldest first."""
@@ -85,55 +90,32 @@ class _HoldingEndpoint:
             return [_last_user_message(r)[0] for r in self.requests]
 
 
-class TestQueuedSlashCommandFollowup(TestCase):
+class TestQueuedSlashCommandFollowup(LocalDaemonTestCase):
     """``<task>/mark ...</task>`` typed mid-run runs ``/mark`` after the run."""
 
+    home_prefix = "kiss-queued-slash-"
+
     def setUp(self) -> None:
-        os.environ.setdefault("KISS_WORKDIR", "/tmp")
-        agent_state.agent_states.clear()
-        self.tmp = Path(tempfile.mkdtemp(prefix="kiss-queued-slash-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.work_dir = self.tmp / "wd"
-        self.work_dir.mkdir()
-        sea = self.tmp / "seas" / "mark" / "mark_sea.py"
-        sea.parent.mkdir(parents=True)
-        sea.write_text(_MARK_SEA, encoding="utf-8")
-        home = kiss_home()
-        home.mkdir(parents=True, exist_ok=True)
-        seas_md = home / "SEAS.md"
-        seas_md.write_text(str(self.tmp / "seas") + "\n", encoding="utf-8")
-        self.addCleanup(reset_sea_registry)
-        self.addCleanup(seas_md.unlink)
-        sea_commands.refresh_registry()
-        assert sea_commands.get_command("mark") == sea.resolve()
+        # Created first, so its listener stops last: after the task threads are joined.
         self.endpoint = _HoldingEndpoint()
         self.addCleanup(self.endpoint.server.stop)
-        self.addCleanup(self.endpoint.release.set)
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
-        self.remote = RemoteAccessServer(
-            local_endpoint_file=self.tmp / "sorcar-local.json",
-            work_dir=str(self.work_dir),
+        super().setUp()
+        # The isolated home's SEAS.md goes with the home.
+        sea = self.home.tmpdir / "seas" / "mark" / "mark_sea.py"
+        sea.parent.mkdir(parents=True)
+        sea.write_text(_MARK_SEA, encoding="utf-8")
+        (self.home.kiss_home / "SEAS.md").write_text(
+            str(sea.parent.parent) + "\n", encoding="utf-8",
         )
-        asyncio.run_coroutine_threadsafe(
-            self.remote.start_private_async(), self.loop,
-        ).result(timeout=30)
-        self.client = _LocalClient(self.tmp / "sorcar-local.json")
-
-    def tearDown(self) -> None:
-        self.endpoint.release.set()
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and any(
-            s.task_thread is not None and s.task_thread.is_alive()
-            for s in agent_state.agent_states.values()
-        ):
-            time.sleep(0.05)
-        self.client.close()
-        asyncio.run_coroutine_threadsafe(
-            self.remote.stop_async(), self.loop,
-        ).result(timeout=60)
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        agent_state.agent_states.clear()
+        self.addCleanup(reset_sea_registry)
+        sea_commands.refresh_registry()
+        assert sea_commands.get_command("mark") == sea.resolve()
+        self.start_daemon()
+        self.client = _LocalClient(Path(self.endpoint_file))
+        # LIFO: the held request is let go and the client closed before
+        # the task threads are joined and the daemon stops.
+        self.addCleanup(self.client.close)
+        self.addCleanup(self.endpoint.release.set)
 
     def _send(self, tab_id: str, prompt: str, **extra: Any) -> None:
         self.client.send({
@@ -146,7 +128,7 @@ class TestQueuedSlashCommandFollowup(TestCase):
             "modelConfig": self.endpoint.server.model_config,
             "classifyTasks": False,
             "useWebTools": False,
-            "workDir": str(self.work_dir),
+            "workDir": self.repo,
             "useWorktree": False,
             "isParallel": False,
             "autoCommit": False,
@@ -183,7 +165,7 @@ class TestQueuedSlashCommandFollowup(TestCase):
                 raise AssertionError("the follow-up was never queued")
             time.sleep(0.02)
             state = agent_state.find_by_tab(tab_id)
-        self.endpoint.release.set()
+        self.endpoint.release_first()
         texts = self._wait_for_requests(2)
         self.assertIn("/mark in sub", texts[1])
         self.assertNotIn("MARKED-BY-SEA", texts[1])
@@ -192,11 +174,7 @@ class TestQueuedSlashCommandFollowup(TestCase):
         """A plain follow-up, ``/mark``, a later follow-up: each in turn, ``/mark`` as its SEA."""
         tab_id = "queued-slash-tab"
         self._send(tab_id, "first task")
-        deadline = time.monotonic() + 30
-        while not self.endpoint.user_messages():
-            if time.monotonic() > deadline:
-                raise AssertionError("the first task never called the model")
-            time.sleep(0.02)
+        self._wait_for_requests(1)
         steering = (
             "<task>plain follow-up</task>",
             "<task>/mark hello from steering</task>",
@@ -206,7 +184,7 @@ class TestQueuedSlashCommandFollowup(TestCase):
         self.client.wait_for("prompt", tab_id, text=f"{steering[0]}\n{steering[1]}")
         self._send(tab_id, steering[2])
         self.client.wait_for("prompt", tab_id, text=steering[2])
-        self.endpoint.release.set()
+        self.endpoint.release_first()
         markers = (
             "first task", "plain follow-up", "MARKED-BY-SEA hello from steering", "after mark",
         )

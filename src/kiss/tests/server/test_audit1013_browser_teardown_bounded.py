@@ -16,8 +16,9 @@ closed the page) kept the lock forever: every later open queued behind it
 and failed after ``_OPEN_TIMEOUT``, and the feature was dead until the
 daemon restarted.
 
-The test does exactly that to a real Chromium and checks that the lock is
-released within the teardown bounds (the browser close gives up, the
+The test does exactly that to a real Chromium, held (:class:`Pause`) at
+the entry of the teardown's ``_end_browser`` while it freezes it, and
+checks that the lock is released within the teardown bounds (the browser close gives up, the
 driver stop kills the frozen browser) and that a new tab opens in a fresh
 browser afterwards.
 """
@@ -25,14 +26,17 @@ browser afterwards.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import os
+import select
 import signal
-import time
 from typing import Any
 
 import pytest
 
-from kiss.server.browser_tab import _TEARDOWN_TIMEOUT
+from kiss.server.browser_tab import _TEARDOWN_TIMEOUT, _end_browser
+from kiss.tests.server.pause import Pause, on_thread
 from kiss.tests.server.test_browser_tab_service import (
     _PLAYWRIGHT_CACHE,
     _events,
@@ -41,27 +45,84 @@ from kiss.tests.server.test_browser_tab_service import (
     page_server,  # noqa: F401 - pytest fixture
 )
 
-
-async def _browser_pid(service: Any) -> int:
-    """The pid of the Chromium browser process behind the service's context."""
-    session = await service._context.browser.new_browser_cdp_session()
-    try:
-        info = await session.send("SystemInfo.getProcessInfo")
-    finally:
-        await session.detach()
-    return next(int(proc["id"]) for proc in info["processInfo"] if proc["type"] == "browser")
+PINNABLE = hasattr(os, "pidfd_open") and os.path.isdir("/proc/self")
+"""Whether a browser can be pinned (:class:`PinnedBrowser`): Linux pidfds and procfs."""
 
 
-def _process_state(pid: int) -> str:
-    """The scheduler state of *pid* from ``/proc`` (``T`` stopped, ``Z`` zombie, ``-`` gone)."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            return f.read().rsplit(")", 1)[1].split()[0]
-    except (FileNotFoundError, ProcessLookupError):  # gone, or reaped between open and read
-        return "-"
+class PinnedBrowser:
+    """The Chromium browser process behind a service's context, pinned by a pidfd.
+
+    Every signal goes through the pidfd: once the browser is reaped it
+    fails (``ProcessLookupError``) instead of reaching a process that
+    reused the pid.  The pidfd turns readable once the browser exited.
+    """
+
+    def __init__(self, pid: int, fd: int) -> None:
+        self.pid = pid
+        self.fd = fd
+
+    def send(self, sig: signal.Signals) -> None:
+        """Send *sig* to the pinned browser."""
+        signal.pidfd_send_signal(self.fd, sig)
+
+    def exited(self) -> bool:
+        """Whether the pinned browser has exited (a zombie or reaped)."""
+        poller = select.poll()  # not ``select.select``: it refuses descriptors past 1023
+        poller.register(self.fd, select.POLLIN)
+        return bool(poller.poll(0))
+
+    def stopped(self) -> bool:
+        """Whether the pinned browser is in the stopped (``T``) state.
+
+        ``/proc/<pid>`` is the pinned browser's as long as the pidfd shows
+        it alive after the read: its pid cannot be reused before it exits.
+        """
+        try:
+            with open(f"/proc/{self.pid}/stat") as f:
+                state = f.read().rsplit(")", 1)[1].split()[0]
+        except (FileNotFoundError, ProcessLookupError):  # reaped between open and read
+            return False
+        return state == "T" and not self.exited()
+
+    def end(self) -> None:
+        """Kill the browser unless it exited, and close the pidfd."""
+        try:
+            if not self.exited():
+                self.send(signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            os.close(self.fd)
+
+
+async def _browser_pid(session: Any) -> int:
+    info = await session.send("SystemInfo.getProcessInfo")
+    return next(int(p["id"]) for p in info["processInfo"] if p["type"] == "browser")
+
+
+async def _pin(service: Any) -> PinnedBrowser:
+    with contextlib.ExitStack() as on_failure:
+        session = await service._context.browser.new_browser_cdp_session()
+        try:
+            pid = await _browser_pid(session)
+            fd = os.pidfd_open(pid)
+            on_failure.callback(os.close, fd)
+            # The live session still names *pid* with the pidfd open: the
+            # pidfd is that browser's, not a process that reused its pid.
+            assert await _browser_pid(session) == pid, "the browser changed while being pinned"
+        finally:
+            await session.detach()
+        on_failure.pop_all()
+    return PinnedBrowser(pid, fd)
+
+
+def pin_browser(service: Any) -> PinnedBrowser:
+    """Pin the Chromium browser behind *service*'s context; :meth:`PinnedBrowser.end` it."""
+    return asyncio.run_coroutine_threadsafe(_pin(service), service._loop).result(30)
 
 
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
+@pytest.mark.skipif(not PINNABLE, reason="needs Linux pidfds and procfs")
 def test_browser_that_never_exits_releases_the_lifecycle_lock(
     daemon: Any, page_server: str
 ) -> None:
@@ -69,22 +130,19 @@ def test_browser_that_never_exits_releases_the_lifecycle_lock(
     service = server.browser_tabs
     server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c1"})
     tab_id = _wait(lambda: _events(printer, "openBrowserTab"), "tab opened", 90)[-1]["tab_id"]
-    pid = asyncio.run_coroutine_threadsafe(_browser_pid(service), service._loop).result(30)
-
-    # Close the only tab.  The page closes at once; its close event starts
-    # the teardown, which sends Browser.close.  The browser is frozen as
-    # soon as the tab is withdrawn: Chromium takes tens of milliseconds to
-    # exit, so it is still alive, and its exit never comes.
-    service.close(tab_id)
-    deadline = time.monotonic() + 30
-    while not _events(printer, "closeBrowserTab", tab_id=tab_id):
-        assert time.monotonic() < deadline, "tab not withdrawn"
-        time.sleep(0.0005)
-    os.kill(pid, signal.SIGSTOP)
+    browser = pin_browser(service)
     try:
-        time.sleep(0.05)
-        assert _process_state(pid) == "T", "the browser exited before it could be frozen"
-        assert service._context is None  # the teardown is under way
+        # Close the only tab.  The page closes; its close event starts the
+        # teardown, held at the entry of ``_end_browser`` (under the
+        # lifecycle lock, before the context close) while the browser is
+        # frozen: its exit on the Browser.close sent next never comes.
+        with Pause(_end_browser.__code__, functools.partial(on_thread, service._thread)) as end:
+            service.close(tab_id)
+            assert end.paused.wait(30), "the teardown never reached _end_browser"
+            assert _events(printer, "closeBrowserTab", tab_id=tab_id), "tab not withdrawn"
+            assert service._context is None and service._launch_lock.locked()
+            browser.send(signal.SIGSTOP)
+            _wait(browser.stopped, "browser frozen", 10)
 
         # The lock is released without the browser's cooperation: the
         # browser close gives up after its bound, and stopping the driver
@@ -95,13 +153,10 @@ def test_browser_that_never_exits_releases_the_lifecycle_lock(
             2 * _TEARDOWN_TIMEOUT + 5,
         )
         assert service._playwright is None and not service._pages
-        _wait(lambda: _process_state(pid) in ("Z", "-"), "frozen browser killed", 5)
+        _wait(browser.exited, "frozen browser killed", 5)
     finally:
-        # Only reached alive when the fix regressed: do not leave it behind.
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        # Only alive here when the fix regressed: do not leave it behind.
+        browser.end()
 
     # A new open launches a fresh browser instead of queueing behind the lock.
     printer.emitted.clear()
@@ -113,6 +168,7 @@ def test_browser_that_never_exits_releases_the_lifecycle_lock(
     )
     assert answered[-1]["type"] == "openBrowserTab", answered[-1]
     assert answered[-1]["tab_id"] != tab_id
-    new_pid = asyncio.run_coroutine_threadsafe(_browser_pid(service), service._loop).result(30)
-    assert new_pid != pid
+    new_browser = pin_browser(service)
+    os.close(new_browser.fd)  # only its pid is looked at: it stays the service's browser
+    assert new_browser.pid != browser.pid
     assert not service._launch_lock.locked()

@@ -51,7 +51,11 @@ class _Origin(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), _Recorder)
         self.seen: list[tuple[str, str]] = []
         self.thread = Thread(target=self.serve_forever, daemon=True)
-        self.thread.start()
+        try:
+            self.thread.start()
+        except BaseException:
+            self.server_close()
+            raise
 
     def url(self, path: str) -> str:
         return f"http://127.0.0.1:{self.server_address[1]}{path}"
@@ -70,12 +74,23 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return kiss_home
 
 
+def _serving() -> Iterator[_Origin]:
+    """One origin for a test, closed when the test ends."""
+    origin = _Origin()
+    try:
+        yield origin
+    finally:
+        origin.close()
+
+
 @pytest.fixture
-def origins() -> Iterator[tuple[_Origin, _Origin]]:
-    first, second = _Origin(), _Origin()
-    yield first, second
-    first.close()
-    second.close()
+def first() -> Iterator[_Origin]:
+    yield from _serving()
+
+
+@pytest.fixture
+def second() -> Iterator[_Origin]:
+    yield from _serving()
 
 
 async def _refuse(*_args: Any) -> Any:
@@ -104,10 +119,7 @@ def _store(cfg: MCPServerConfig, token: str) -> None:
     ))
 
 
-def test_same_name_other_origin_gets_no_token(
-    home: Path, origins: tuple[_Origin, _Origin],
-) -> None:
-    first, second = origins
+def test_same_name_other_origin_gets_no_token(home: Path, first: _Origin, second: _Origin) -> None:
     cfg_first = MCPServerConfig(name="shared", transport="http", url=first.url("/mcp"))
     cfg_second = MCPServerConfig(name="shared", transport="http", url=second.url("/mcp"))
     assert _connection_key(cfg_first) != _connection_key(cfg_second)
@@ -119,8 +131,7 @@ def test_same_name_other_origin_gets_no_token(
     assert first.seen == [("/mcp", "Bearer FIRST-ONLY")]
 
 
-def test_same_origin_other_path_gets_no_token(home: Path, origins: tuple[_Origin, _Origin]) -> None:
-    first, _second = origins
+def test_same_origin_other_path_gets_no_token(home: Path, first: _Origin) -> None:
     cfg_a = MCPServerConfig(name="shared", transport="http", url=first.url("/a/mcp"))
     cfg_b = MCPServerConfig(name="shared", transport="http", url=first.url("/b/mcp"))
     _store(cfg_a, "A-ONLY")
@@ -130,9 +141,8 @@ def test_same_origin_other_path_gets_no_token(home: Path, origins: tuple[_Origin
 
 
 def test_a_name_only_file_from_an_earlier_version_is_sent_nowhere(
-    home: Path, origins: tuple[_Origin, _Origin],
+    home: Path, first: _Origin,
 ) -> None:
-    first, _second = origins
     cfg = MCPServerConfig(name="legacy", transport="http", url=first.url("/mcp"))
     # The token file an earlier version wrote: by name only, no URL recorded.
     legacy = FileTokenStorage("legacy")
@@ -146,9 +156,8 @@ def test_a_name_only_file_from_an_earlier_version_is_sent_nowhere(
 
 
 def test_same_named_servers_keep_separate_files_and_both_stay_signed_in(
-    home: Path, origins: tuple[_Origin, _Origin],
+    home: Path, first: _Origin, second: _Origin,
 ) -> None:
-    first, second = origins
     cfg_first = MCPServerConfig(name="shared", transport="http", url=first.url("/mcp"))
     cfg_second = MCPServerConfig(name="shared", transport="http", url=second.url("/mcp"))
     _store(cfg_first, "FIRST")

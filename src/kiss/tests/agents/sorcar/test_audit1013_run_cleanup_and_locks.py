@@ -32,15 +32,12 @@ from __future__ import annotations
 import dis
 import functools
 import io
-import json
-import os
 import subprocess
 import sys
 import textwrap
 import threading
 import time
 from collections.abc import Callable, Iterator
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
@@ -54,31 +51,18 @@ from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core.locked import locked_call
 from kiss.core.print_to_console import ConsolePrinter
 from kiss.server.json_printer import JsonPrinter
-from kiss.tests.core.test_budget_enforcement_e2e import (
-    _read_body,
-    _send_json,
-    _start_server,
-    _tool_call_response,
-)
+from kiss.tests.agents.sorcar.local_model_server import serve, tool_call_body
+from kiss.tests.conftest import source_pinned_env
 from kiss.tests.lock_injection import hammer
 from kiss.tests.server.conftest import init_repo, run_git
 from kiss.tests.server.parallel_agent_harness import IsolatedKissHome
 
-_CHEAP = (10, 5)
-
-
-class _FinishHandler(BaseHTTPRequestHandler):
-    """Model script: ``finish`` on the first call."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        _read_body(self)
-        arguments = json.dumps({
-            "success": True, "is_continue": False, "summary_in_html": "<p>done</p>",
-        })
-        _send_json(self, _tool_call_response("finish", arguments, *_CHEAP))
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+_FINISH = tool_call_body(
+    "finish",
+    {"success": True, "is_continue": False, "summary_in_html": "<p>done</p>"},
+    10,
+    5,
+)
 
 
 class _CapturePrinter(JsonPrinter):
@@ -95,11 +79,8 @@ class _CapturePrinter(JsonPrinter):
 @pytest.fixture
 def model_url() -> Iterator[str]:
     """A local chat-completions server whose model finishes at once."""
-    server, url = _start_server(_FinishHandler)
-    try:
+    with serve([_FINISH]) as (url, _requests):
         yield url
-    finally:
-        server.shutdown()
 
 
 _FINISH_RUN_CODE = SorcarAgent._finish_run.__code__
@@ -159,6 +140,7 @@ def _run_traced(
     Returns the agent, for the caller's checks on its post-run state.
     """
     agent = SorcarAgent("audit1013-cleanup")
+    previous = sys.gettrace()  # a debugger's or coverage's tracer, restored after
     sys.settrace(tracer)
     try:
         if interrupted:
@@ -167,7 +149,7 @@ def _run_traced(
         else:
             _run(agent, printer, tmp_path, model_url)
     finally:
-        sys.settrace(None)
+        sys.settrace(previous)
     return agent
 
 
@@ -288,23 +270,42 @@ class TestLockedCall:
         agent = RelentlessAgent("audit1013-wait")
         printer = _CapturePrinter()
         agent.printer = printer
-        released_at: list[float] = []
         held = threading.Event()
+        release = threading.Event()
 
         def hold() -> None:
             with TASK_USAGE_LOCK:
                 held.set()
-                time.sleep(0.5)
-                released_at.append(time.monotonic())
+                release.wait(30)
 
-        holder = threading.Thread(target=hold)
-        holder.start()
-        assert held.wait(10), "the holder never took the lock"
-        agent._emit_usage_totals()
-        emitted_at = time.monotonic()
-        holder.join()
+        holder = threading.Thread(target=hold, daemon=True)
+        emitter = threading.Thread(target=agent._emit_usage_totals, daemon=True)
+        try:
+            holder.start()
+            assert held.wait(10), "the holder never took the lock"
+            emitter.start()
+            code = RelentlessAgent._emit_usage_totals.__code__
+            deadline = time.monotonic() + 10
+            while not _runs(emitter, code):
+                assert emitter.is_alive() and time.monotonic() < deadline, printer.events
+                time.sleep(0.01)
+            emitter.join(0.3)  # time to (wrongly) broadcast past the held lock
+            assert printer.events == [], "the usage event went out while the lock was held"
+        finally:
+            release.set()
+            holder.join(10)
+            if emitter.ident is not None:
+                emitter.join(10)
+        assert not holder.is_alive() and not emitter.is_alive(), "a thread hung on the lock"
         assert [e["type"] for e in printer.events] == ["usage_info"]
-        assert emitted_at >= released_at[0]
+
+
+def _runs(thread: threading.Thread, code: Any) -> bool:
+    """Whether a frame running *code* is on *thread*'s stack."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    while frame is not None and frame.f_code is not code:
+        frame = frame.f_back
+    return frame is not None
 
 
 def _init(tmp_path: Path) -> Path:
@@ -323,7 +324,7 @@ def _marker_in_fresh_process(repo: Path, branch: str) -> bool:
             "print(GitWorktreeOps.load_preserve_marker(Path(sys.argv[1]), sys.argv[2]))",
             str(repo), branch,
         ],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True, text=True, timeout=120, env=source_pinned_env(),
     )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip() == "True"
@@ -406,7 +407,7 @@ class TestPreservedWorkSurvivesOwnerExit:
             proc = subprocess.run(
                 [sys.executable, "-c", textwrap.dedent(_OWNER), str(home.repo)],
                 capture_output=True, text=True, cwd=str(home.repo), timeout=180,
-                env=dict(os.environ, KISS_HOME=str(home.kiss_home)),
+                env=source_pinned_env(KISS_HOME=str(home.kiss_home)),
             )
             assert proc.returncode == 0, proc.stdout + proc.stderr
             branch = [ln for ln in proc.stdout.splitlines() if ln.startswith("BRANCH ")][-1][7:]

@@ -198,7 +198,8 @@ function testModeDropdown() {
   // Any other pick is sent at once and its tunnel polled for, the
   // mode in force included: the daemon restarts nothing for it.
   pickMode(win, 'cloudflare');
-  assert.deepStrictEqual(sent(), [{type: 'setTunnelMode', mode: 'cloudflare'}]);
+  assert.deepStrictEqual(sent(), [{type: 'setTunnelMode', mode: 'cloudflare', generation: 2}],
+    'numbered as a poll\'s question is');
   assert.deepStrictEqual([fields.hidden, note.hidden, clock.polls()], [true, true, 1]);
   // The pick is over once its mode is in force.
   pickMode(win, 'kiss-relay');
@@ -209,7 +210,7 @@ function testModeDropdown() {
   // Signed in: the server mode is sent too; a status that was on its
   // way does not snap the dropdown back.
   pickMode(win, 'kiss-relay');
-  assert.deepStrictEqual(sent()[1], {type: 'setTunnelMode', mode: 'kiss-relay'});
+  assert.deepStrictEqual(sent()[1], {type: 'setTunnelMode', mode: 'kiss-relay', generation: 3});
   assert.strictEqual(clock.polls(), 1, 'one poll at a time');
   send(win, SIGNED_IN);
   assert.strictEqual(select.value, 'kiss-relay');
@@ -242,6 +243,58 @@ function testModeDropdown() {
   console.log('  ok - the dropdown sends the mode at once, or waits for the sign-in');
 }
 
+const BROWSER_LOGIN = {type: 'tunnelLogin',
+  browserUrl: 'https://relay.example.com/v1/login/browser?ticket=google-1'};
+
+function testBrowserSignIn() {
+  const {win, posted, blockedTabs} = openTunnelPanel();
+  win.name = 'kiss-app-window';
+  const clock = installClock(win);
+  const line = byId(win, 'tunnel-login-status');
+  const opened = () => ofType(posted, 'openExternal').map(m => m.url);
+  send(win, SIGNED_OUT);
+  send(win, BROWSER_LOGIN);
+  press(win, 'tunnel-login-google');
+  assert.deepStrictEqual(opened(), [], 'only a reply to a click may open a browser');
+  send(win, BROWSER_LOGIN);
+  assert.deepStrictEqual(opened(), [BROWSER_LOGIN.browserUrl]);
+  const link = line.querySelector('a');
+  assert.strictEqual(link.textContent, 'Open sign-in page');
+  assert.doesNotMatch(line.textContent, /code|https:|undefined/i);
+  assert.ok(byId(win, 'tunnel-login-okta').disabled);
+  clock.tick(POLL_MS);
+  send(win, {...SIGNED_OUT, login: 'pending'});
+  send(win, BROWSER_LOGIN);
+  assert.strictEqual(line.querySelector('a'), link, 'a poll keeps the fallback in place');
+  click(win, line.querySelector('.sign-in-card-cancel'));
+  send(win, BROWSER_LOGIN);
+  assert.strictEqual(line.hidden, true);
+  assert.deepStrictEqual(opened(), [BROWSER_LOGIN.browserUrl], 'no second launch on replay');
+
+  press(win, 'tunnel-login-okta');
+  send(win, {...BROWSER_LOGIN, browserUrl: 'javascript:alert(1)'});
+  assert.ok(line.classList.contains('tunnel-login-error'));
+  assert.strictEqual(line.querySelector('a'), null);
+  press(win, 'tunnel-login-okta');
+  send(win, {...BROWSER_LOGIN, generation: 2});
+  assert.ok(/^Starting/.test(line.textContent), 'a stale reply cannot open an earlier login');
+  const okta = 'https://relay.example.com/v1/login/browser?ticket=okta-2';
+  send(win, {...BROWSER_LOGIN, generation: 3, browserUrl: okta});
+  clock.tick(POLL_MS);
+  send(win, {...SIGNED_IN, provider: 'okta'});
+  assert.deepStrictEqual([line.hidden, clock.polls()], [true, 0]);
+  assert.deepStrictEqual(opened(), [BROWSER_LOGIN.browserUrl, okta]);
+
+  pickMode(win, 'kiss-relay');
+  press(win, 'tunnel-server-apply');
+  closeSettings(win);
+  send(win, BROWSER_LOGIN);
+  assert.strictEqual(opened().length, 2, 'a closed sheet cannot launch a browser');
+  assert.strictEqual(blockedTabs.length, 0, 'the app does not also open a tab');
+  win.close();
+  console.log('  ok - the app opens the default browser once per live sign-in');
+}
+
 function testSignIn() {
   const {win, posted} = openTunnelPanel();
   const clock = installClock(win);
@@ -258,7 +311,7 @@ function testSignIn() {
   typeInto(win, 'cfg-tunnel-name', ' typed ');
   press(win, 'tunnel-login-google');
   assert.deepStrictEqual(last(posted, 'startTunnelLogin'), {type: 'startTunnelLogin',
-    provider: 'google', server: 'https://my.example.com', name: 'typed'});
+    provider: 'google', generation: 1, server: 'https://my.example.com', name: 'typed'});
   assert.deepStrictEqual(disabledStates([google, okta]), [[true, 'true'], [true, 'true']]);
   assert.ok(/^Starting/.test(line.textContent));
   // A status meanwhile repaints neither the wait nor the typed boxes.
@@ -314,7 +367,7 @@ function testSignIn() {
   typeInto(win, 'cfg-tunnel-name', ' renamed ');
   press(win, 'tunnel-server-apply');
   assert.deepStrictEqual(last(posted, 'startTunnelLogin'), {type: 'startTunnelLogin',
-    provider: 'google', server: 'https://tunnel.example.com', name: 'renamed'});
+    provider: 'google', generation: 3, server: 'https://tunnel.example.com', name: 'renamed'});
   assert.ok(apply.disabled && /^Starting/.test(line.textContent));
   send(win, {...PROMPT, completeUrl: ''});
   assert.strictEqual(line.querySelector('a').href, PROMPT.url);
@@ -413,7 +466,7 @@ function testSignedOutHoldsTheSubpanelOpen() {
   // the status names a server.
   press(win, 'tunnel-login-okta');
   assert.deepStrictEqual(last(posted, 'startTunnelLogin'),
-    {type: 'startTunnelLogin', provider: 'okta', server: '', name: ''});
+    {type: 'startTunnelLogin', provider: 'okta', generation: 1, server: '', name: ''});
   send(win, PROMPT);
   assert.deepStrictEqual([onShow(win, 'tunnel-login-status'), line.querySelector('code').textContent],
     [true, 'ABCD-EFGH']);
@@ -464,7 +517,7 @@ function testSignOut() {
   // The button asks the machine to forget its sign-in; the reason of
   // the refused pick goes with it.
   click(win, byId(win, 'tunnel-logout'));
-  assert.deepStrictEqual(plain(ofType(posted, 'tunnelLogout')), [{type: 'tunnelLogout'}]);
+  assert.deepStrictEqual(plain(ofType(posted, 'tunnelLogout')).map(m => m.type), ['tunnelLogout']);
   assert.strictEqual(note.hidden, true);
 
   // The machine's answer: nobody is signed in, the sign-in is all
@@ -507,7 +560,7 @@ function testOwnCloudflareTunnel() {
   typeInto(win, 'cfg-tunnel-url', ' https://kiss.example.com ');
   click(win, apply);
   assert.deepStrictEqual(sent(), [{type: 'setTunnelMode', mode: 'cloudflare-named',
-    token: 'tok-123', url: 'https://kiss.example.com'}]);
+    generation: 2, token: 'tok-123', url: 'https://kiss.example.com'}]);
   assert.deepStrictEqual([tokenBox.value, clock.polls()], ['', 1]);
   send(win, {...SIGNED_IN, mode: 'cloudflare-named', tokenSet: true,
     tunnelUrl: 'https://kiss.example.com', url: 'https://kiss.example.com'});
@@ -520,7 +573,7 @@ function testOwnCloudflareTunnel() {
   pickMode(win, 'cloudflare-named');
   click(win, apply);
   assert.deepStrictEqual(sent()[1], {type: 'setTunnelMode', mode: 'cloudflare-named',
-    token: '', url: 'https://kiss.example.com'});
+    generation: 3, token: '', url: 'https://kiss.example.com'});
   send(win, {...SIGNED_IN, error: "Enter the tunnel's token first."});
   assert.deepStrictEqual([select.value, note.textContent, onShow(win, 'tunnel-token-fields')],
     ['cloudflare', "Enter the tunnel's token first.", false]);
@@ -538,7 +591,7 @@ function testOwnCloudflareTunnel() {
   assert.strictEqual(urlBox.value, 'https://kiss.example.com');
   pickMode(win, 'cloudflare-named');
   assert.deepStrictEqual(last(posted, 'setTunnelMode'),
-    {type: 'setTunnelMode', mode: 'cloudflare-named'});
+    {type: 'setTunnelMode', mode: 'cloudflare-named', generation: 5});
   assert.strictEqual(note.hidden, true);
   win.close();
   console.log('  ok - a Cloudflare tunnel of the user\'s own: the token and the address go with the button');
@@ -681,7 +734,7 @@ function testPoll() {
 }
 
 function testMachineSheet() {
-  const {win, posted} = newPage();
+  const {win, posted, blockedTabs} = newPage();
   loadMainCss(win);
   const clock = installClock(win);
   send(win, {type: 'configData', config: {}, machine: 'laptop'});
@@ -723,10 +776,11 @@ function testMachineSheet() {
   // again with its own provider.
   pickMode(win, 'kiss-relay');
   assert.deepStrictEqual(last(posted, 'setTunnelMode'),
-    {type: 'setTunnelMode', mode: 'kiss-relay', machine: 'gpu-box'});
+    {type: 'setTunnelMode', mode: 'kiss-relay', generation: 2, machine: 'gpu-box'});
   press(win, 'tunnel-server-apply');
   assert.deepStrictEqual(last(posted, 'startTunnelLogin'), {type: 'startTunnelLogin',
-    provider: 'okta', server: 'https://tunnel.example.com', name: 'laptop', machine: 'gpu-box'});
+    provider: 'okta', generation: 1, server: 'https://tunnel.example.com', name: 'laptop',
+    machine: 'gpu-box'});
   send(win, PROMPT);
   send(win, {...PROMPT, forwarded: true, machine: 'other'});
   assert.ok(/^Starting/.test(line.textContent), "another machine's code is not the sheet's");
@@ -739,6 +793,28 @@ function testMachineSheet() {
   click(win, line.querySelector('.sign-in-card-cancel'));
   assert.deepStrictEqual(last(posted, 'cancelTunnelLogin'),
     {type: 'cancelTunnelLogin', machine: 'gpu-box'});
+
+  // Here the page is an ordinary browser (jsdom blocks the new tab).
+  // A forwarded browser sign-in still belongs to this user's browser.
+  const beforeClick = blockedTabs.length;
+  press(win, 'tunnel-server-apply');
+  assert.strictEqual(blockedTabs.length, beforeClick + 1, 'reserve a tab during the click');
+  send(win, BROWSER_LOGIN);
+  assert.strictEqual(line.querySelector('a'), null);
+  send(win, fromGpu(BROWSER_LOGIN));
+  assert.strictEqual(line.querySelector('a').href, BROWSER_LOGIN.browserUrl);
+  assert.strictEqual(ofType(posted, 'openExternal').length, 0);
+  assert.strictEqual(blockedTabs.length, beforeClick + 1, 'no second popup on reply');
+  click(win, line.querySelector('.sign-in-card-cancel'));
+
+  // A standalone app requests a browser from the local daemon, not gpu-box.
+  win.name = 'kiss-app-window';
+  press(win, 'tunnel-server-apply');
+  const browserUrl = 'https://relay.example.com/v1/login/browser?ticket=remote';
+  send(win, fromGpu({type: 'tunnelLogin', browserUrl}));
+  assert.deepStrictEqual(last(posted, 'openExternal'), {type: 'openExternal', url: browserUrl});
+  click(win, line.querySelector('.sign-in-card-cancel'));
+  win.name = '';
 
   // gpu-box does not answer: no controls, and no notification.
   send(win, fromGpu({type: 'tunnelStatus', error: 'machine unreachable'}));
@@ -774,7 +850,9 @@ function testMachineSheet() {
   // signed in there.
   send(win, signedIn('https://gpu.tunnel.example.com'));
   click(win, byId(win, 'tunnel-logout'));
-  assert.deepStrictEqual(last(posted, 'tunnelLogout'), {type: 'tunnelLogout', machine: 'gpu-box'});
+  assert.deepStrictEqual(Object.keys(last(posted, 'tunnelLogout')).sort(),
+    ['generation', 'machine', 'type']);
+  assert.strictEqual(last(posted, 'tunnelLogout').machine, 'gpu-box');
   send(win, fromGpu(SIGNED_OUT));
   assert.deepStrictEqual(panelState(win), [true, 'true', 'true']);
 
@@ -865,9 +943,182 @@ function testPageThatCameThroughTheTunnelIsWarned() {
   console.log('  ok - a page that came through the tunnel is told a change cuts it off');
 }
 
+/**
+ * The answers of actions a newer one replaced, as the daemon sends them:
+ * each repeats the number its command carried (0 for none).
+ */
+function testRepliesOfReplacedActions() {
+  const {win, posted} = openTunnelPanel();
+  const clock = installClock(win);
+  const select = byId(win, 'cfg-tunnel-mode');
+  const note = byId(win, 'tunnel-mode-note');
+  const line = byId(win, 'tunnel-login-status');
+  const echo = type => last(posted, type).generation || 0;
+  send(win, SIGNED_IN);
+
+  // "Use this tunnel" with no token, then another pick: the refusal of
+  // the first comes last and is dropped; a poll's URL, the mode's the
+  // pick replaces, ends no poll while the pick's answer is on its way.
+  pickMode(win, 'cloudflare-named');
+  click(win, byId(win, 'tunnel-token-apply'));
+  const refused = echo('setTunnelMode');
+  pickMode(win, 'kiss-relay');
+  const picked = echo('setTunnelMode');
+  clock.tick(POLL_MS);
+  send(win, {...SIGNED_IN, generation: echo('getTunnelStatus')});
+  assert.deepStrictEqual([select.value, clock.polls()], ['kiss-relay', 1]);
+  send(win, {...SIGNED_IN, generation: refused, error: "Enter the tunnel's token first."});
+  assert.deepStrictEqual([select.value, note.textContent], ['kiss-relay', ''],
+    'BUG: an older pick\'s refusal undid the newer pick');
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', generation: picked});
+  clock.tick(POLL_MS);
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', generation: echo('getTunnelStatus')});
+  assert.deepStrictEqual([select.value, clock.polls()], ['kiss-relay', 0]);
+  // The newest pick's refusal is shown.
+  pickMode(win, 'cloudflare');
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', generation: echo('setTunnelMode'),
+    error: 'cloudflared is not installed'});
+  assert.deepStrictEqual([select.value, note.textContent],
+    ['kiss-relay', 'cloudflared is not installed']);
+
+  // A sign-in left behind by closing the sheet, then a new one: the
+  // first one's cancellation, coming after the new code, is dropped.
+  press(win, 'tunnel-server-apply');
+  const replaced = echo('startTunnelLogin');
+  closeSettings(win);
+  openSettings(win);
+  click(win, byId(win, 'internet-access-toggle'));
+  send(win, {...SIGNED_IN, mode: 'kiss-relay'});
+  press(win, 'tunnel-server-apply');
+  send(win, {...PROMPT, generation: echo('startTunnelLogin')});
+  send(win, {type: 'tunnelLogin', generation: replaced, error: 'The sign-in was cancelled.'});
+  assert.ok(line.querySelector('.sign-in-card'), 'BUG: a replaced sign-in took the card');
+  assert.ok(byId(win, 'tunnel-server-apply').disabled);
+
+  // Approved: the boxes the sign-in sent take what the daemon stored,
+  // a box typed in since keeps its text, and so does the address box.
+  click(win, line.querySelector('.sign-in-card-cancel'));
+  typeInto(win, 'cfg-tunnel-url', 'https://typed.example.com');
+  typeInto(win, 'cfg-tunnel-name', 'name-a');
+  press(win, 'tunnel-server-apply');
+  send(win, {...PROMPT, generation: echo('startTunnelLogin')});
+  typeInto(win, 'cfg-tunnel-name', 'name-b');
+  clock.tick(POLL_MS);
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', name: 'name-a', server: 'https://granted.example.com',
+    tunnelUrl: 'https://stored.example.com', generation: echo('getTunnelStatus')});
+  assert.deepStrictEqual(['cfg-tunnel-name', 'cfg-tunnel-server', 'cfg-tunnel-url'].map(
+    id => byId(win, id).value), ['name-b', 'https://granted.example.com', 'https://typed.example.com'],
+  'BUG: the approval reverted text typed after the sign-in was sent');
+  win.close();
+  console.log('  ok - the late answers of replaced picks and sign-ins change nothing');
+}
+
+/**
+ * Press Apply and return the generation of the one new sign-in it
+ * starts; Apply waits for it.
+ */
+function applySignIn(win, posted) {
+  const signIns = () => posted.filter(m => m.type === 'startTunnelLogin');
+  const before = signIns().length;
+  const newest = Math.max(0, ...signIns().map(m => m.generation));
+  press(win, 'tunnel-server-apply');
+  const sent = signIns().slice(before);
+  assert.strictEqual(sent.length, 1, 'Apply starts one sign-in');
+  assert.ok(sent[0].generation > newest, 'the sign-in is numbered anew');
+  assert.ok(
+    byId(win, 'tunnel-server-apply').disabled,
+    'Apply waits for the sign-in',
+  );
+  return sent[0].generation;
+}
+
+/**
+ * A sign-out, a reopened sheet and a mode's answer retire what was on
+ * its way before them: a poll put before the mode was in force, the
+ * mode's answer after a sign-out, a sign-in's code or cancellation.
+ */
+function testWhatASignOutOrAModeAnswerRetires() {
+  const {win, posted} = openTunnelPanel();
+  const clock = installClock(win);
+  const select = byId(win, 'cfg-tunnel-mode');
+  const line = byId(win, 'tunnel-login-status');
+  const echo = type => last(posted, type).generation || 0;
+  send(win, SIGNED_IN);
+
+  // A poll put before the mode's answer reads the mode it replaces:
+  // coming after that answer, it is dropped, and the poll goes on.
+  pickMode(win, 'kiss-relay');
+  const picked = echo('setTunnelMode');
+  clock.tick(POLL_MS);
+  const early = echo('getTunnelStatus');
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', url: '', generation: picked});
+  send(win, {...SIGNED_IN, generation: early});
+  assert.deepStrictEqual([select.value, clock.polls()], ['kiss-relay', 1],
+    'BUG: a poll put before the mode was in force undid it');
+  clock.tick(POLL_MS);
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', url: 'https://laptop.example.com',
+    generation: echo('getTunnelStatus')});
+  assert.strictEqual(clock.polls(), 0);
+
+  // A sign-out while a mode change is on its way: the change's answer,
+  // coming after the sign-out's, does not sign the sheet in again.
+  // A poll that ticks between the sign-out and its answer read the
+  // sheet signed in: it comes last and changes nothing, and the poll
+  // goes on.
+  pickMode(win, 'cloudflare');
+  const pending = echo('setTunnelMode');
+  press(win, 'tunnel-logout');
+  const signedOut = echo('tunnelLogout');
+  clock.tick(POLL_MS);
+  const stale = echo('getTunnelStatus');
+  send(win, {...SIGNED_OUT, mode: 'kiss-relay', generation: signedOut});
+  send(win, {...SIGNED_IN, generation: pending});
+  send(win, {...SIGNED_IN, generation: stale});
+  assert.ok(onShow(win, 'tunnel-login-google'), 'BUG: a pre-sign-out answer signed the sheet in');
+  assert.strictEqual(clock.polls(), 1, 'BUG: a pre-sign-out poll stopped the poll');
+
+  // Signed out, the sign-in leaves the server and name to the machine:
+  // its approval keeps a name typed and never sent.
+  typeInto(win, 'cfg-tunnel-name', 'typed-name');
+  press(win, 'tunnel-login-google');
+  assert.strictEqual(last(posted, 'startTunnelLogin').name, '');
+  send(win, {...PROMPT, generation: echo('startTunnelLogin')});
+  clock.tick(POLL_MS);
+  send(win, {...SIGNED_IN, mode: 'kiss-relay', generation: echo('getTunnelStatus')});
+  assert.strictEqual(byId(win, 'cfg-tunnel-name').value, 'typed-name',
+    'BUG: the approval replaced a name the sign-in never sent');
+
+  // A sign-out before the sign-in's code comes: the buttons work again,
+  // and the sign-in's late cancellation says nothing.
+  const abandoned = applySignIn(win, posted);
+  press(win, 'tunnel-logout');
+  send(win, {...SIGNED_OUT, generation: echo('tunnelLogout')});
+  assert.ok(!line.textContent.includes('Starting the sign-in'), line.textContent);
+  assert.ok(!byId(win, 'tunnel-login-google').disabled, 'BUG: Google waits for a retired sign-in');
+  send(win, {type: 'tunnelLogin', generation: abandoned, error: 'The sign-in was cancelled.'});
+  assert.ok(!line.textContent.includes('cancelled'), 'BUG: a retired sign-in painted its error');
+
+  // Nor does the code of a sign-in the closed sheet left behind come
+  // back on the sheet opened again.
+  send(win, {...SIGNED_IN, mode: 'kiss-relay'});
+  const left = applySignIn(win, posted);
+  closeSettings(win);
+  openSettings(win);
+  click(win, byId(win, 'internet-access-toggle'));
+  send(win, {...SIGNED_IN, mode: 'kiss-relay'});
+  send(win, {...PROMPT, generation: left});
+  assert.ok(!line.querySelector('.sign-in-card'), 'BUG: a left sign-in took the card');
+  assert.ok(!byId(win, 'tunnel-server-apply').disabled);
+  win.close();
+  console.log('  ok - a sign-out, a reopened sheet and a mode answer retire what came before them');
+}
+
 function main() {
   testStatusPaintsTheControls();
+  testRepliesOfReplacedActions();
+  testWhatASignOutOrAModeAnswerRetires();
   testModeDropdown();
+  testBrowserSignIn();
   testSignIn();
   testSignedOutHoldsTheSubpanelOpen();
   testSignOut();

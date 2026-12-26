@@ -28,7 +28,6 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
-import threading
 
 import pytest
 
@@ -39,22 +38,13 @@ from kiss.tests.agents.sorcar.test_history_date_range import (  # noqa: F401
     _restore,
     _set_timestamp,
 )
+from kiss.tests.server.conftest import make_recording_server
+from kiss.tests.server.test_history_scroll_to_task import archive_chat
 
 
 def _make_server() -> tuple[AgentServer, list[dict]]:
     """Create a AgentServer whose broadcasts go into an in-memory list."""
-    server = AgentServer()
-    events: list[dict] = []
-    lock = threading.Lock()
-
-    def capture(event: dict) -> None:
-        ev = server.printer._inject_task_id(event)
-        with server.printer._lock:
-            server.printer._record_event(ev)
-        with lock:
-            events.append(ev)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
+    server, events, _ = make_recording_server(persist=False)
     return server, events
 
 
@@ -106,6 +96,25 @@ class TestHistoryDateRange:
         assert len(hist) == 1
         assert [s["title"] for s in hist[0]["sessions"]] == ["beta task"]
         assert hist[0]["dateRange"] == {"min": 100.0, "max": 200.0}
+
+    def test_the_date_range_of_a_search_covers_its_archived_matches(self) -> None:
+        """The page hides every row dated outside the range it is sent: no match may be.
+
+        A search lists the matches that lie in the archive of the history too
+        (``history_archive``), and they are older than every task of the live database.
+        """
+        archive_chat("needle of last month")
+        th._add_task("needle of today")
+        server, events = _make_server()
+
+        server._get_history(query="needle", offset=0, generation=0)
+
+        (hist,) = [e for e in events if e.get("type") == "history"]
+        # The instant the page's date filter compares (``historyTimestamp`` in main.js).
+        done = [s["endTs"] / 1000 or s["timestamp"] for s in hist["sessions"]]
+        assert len(done) == 2
+        assert hist["dateRange"]["min"] <= min(done)
+        assert hist["dateRange"]["max"] >= max(done)
 
     @pytest.mark.parametrize("column", ["timestamp", "end_ts"])
     @pytest.mark.parametrize("junk", ["9e999", "-9e999", "'abc'", "x'00ff'"])

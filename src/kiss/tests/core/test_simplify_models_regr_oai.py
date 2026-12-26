@@ -7,27 +7,26 @@
 before/after code simplification.
 
 No mocks, patches, fakes, or monkeypatching: every test calls real
-functions and constructs real objects (``types.SimpleNamespace`` instances
-are plain Python objects standing in for SDK response payloads; dict-shaped
-responses are natively supported by the code under test).  No network calls
-are made (``base_url="http://localhost:1"`` is never contacted).
+functions and constructs real objects (dict-shaped responses are natively
+supported by the code under test).  Streams come from a real loopback
+Responses endpoint; ``base_url="http://localhost:1"`` of ``make_v2`` is
+never contacted.
 """
 
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 import pytest
 
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
-from kiss.tests.core.models.test_simplify_models_regr_oai import (  # noqa: F401
-    API_KEY,
-    BASE_URL,
+from kiss.tests.core.models.openai_sse_harness import responses_event
+from kiss.tests.core.models.test_simplify_models_regr_oai import (
     MODEL,
     _dict_response,
     _fc,
     _fco,
+    _serve,
+    _text_delta,
     make_v2,
 )
 
@@ -153,23 +152,26 @@ def test_response_has_message_text_and_failed() -> None:
     assert m.take_partial_usage_response() is None
 
 
-def test_consume_stream_missing_completed_raises() -> None:
-    m = make_v2(token_callback=lambda _t: None)
-    m.initialize("hi")
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta", output_index=0, content_index=0, delta="x"
+_FAILED = responses_event(
+    "response.failed",
+    {"response": {"id": "resp_1", "status": "failed", "error": {"message": "kaboom"}}},
+)
+
+
+@pytest.mark.parametrize(
+    ("stream", "message"),
+    [
+        ((_text_delta(0, "x"),), "without a terminal response.completed"),
+        ((_text_delta(0, "x"), _FAILED), "kaboom"),
+    ],
+    ids=["missing-completed", "failed-event"],
+)
+def test_consume_stream_unfinished_stream_raises(stream: tuple[bytes, ...], message: str) -> None:
+    """A stream that ends early or with ``response.failed`` fails the turn."""
+    with _serve(*stream) as server:
+        m = OpenAICompatibleModel2(
+            MODEL, server.base_url, "test-key", token_callback=lambda _t: None
         )
-    ]
-    with pytest.raises(KISSError):
-        m._consume_stream(events)
-
-
-def test_consume_stream_failed_event_raises() -> None:
-    m = make_v2(token_callback=lambda _t: None)
-    m.initialize("hi")
-    events = [
-        SimpleNamespace(type="response.failed", response=None, error={"message": "kaboom"})
-    ]
-    with pytest.raises(KISSError, match="kaboom"):
-        m._consume_stream(events)
+        m.initialize("hi")
+        with pytest.raises(KISSError, match=message):
+            m.generate()

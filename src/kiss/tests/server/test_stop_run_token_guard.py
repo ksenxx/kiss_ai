@@ -2,7 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""End-to-end tests for the run-token guard of ``_stop_task``.
+"""End-to-end tests for the run-token guard of ``_signal_stop``.
 
 Companion to ``tests/agents/sorcar/test_dispatch_stop_cascade.py``.
 The abort cascade of ``daemon_client.run`` sends
@@ -20,26 +20,23 @@ its run is over is guarded the same way (audit S3-6).
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 import threading
+from pathlib import Path
+
+import pytest
 
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import stop_task
 
 
 class TestStopRunTokenGuard:
     """A token-qualified stop must only hit the run that minted it."""
 
-    def setup_method(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
-        self._saved = redirect_persistence(self._tmpdir)
+    @pytest.fixture(autouse=True)
+    def _server(self, history_db: Path) -> None:
+        """Give each test a server on the temporary history database of ``history_db``."""
         self.server = AgentServer()
-
-    def teardown_method(self) -> None:
-        restore_persistence(self._saved)
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def _register(self, task_id: str, tab_id: str, token: str) -> agent_state.AgentState:
         """Register a running-looking state on *tab_id* with *token*."""
@@ -57,7 +54,7 @@ class TestStopRunTokenGuard:
         """The cascade stop reaches its own still-running task."""
         state = self._register("run-a", "api-guard-1", "tok-a")
         try:
-            self.server._stop_task("api-guard-1", run_token="tok-a")
+            stop_task(self.server, "api-guard-1", run_token="tok-a")
             assert state.stop_event is not None
             assert state.stop_event.is_set()
         finally:
@@ -73,8 +70,8 @@ class TestStopRunTokenGuard:
         tab in the printer first.
         """
         state_b = self._register("run-b", "api-guard-2", "tok-b")
-        self.server.printer.subscribe_tab("run-b", "api-guard-2")
         try:
+            self.server.printer.subscribe_tab("run-b", "api-guard-2")
             self.server._cmd_stop(
                 {"tabId": "api-guard-2", "taskId": "tok-a"},
             )
@@ -110,8 +107,8 @@ class TestStopRunTokenGuard:
             ({"taskId": "tok-a"}, False), ({"taskId": "tok-b"}, True), ({}, True),
         ):
             state_b = self._register("run-b", tab, "tok-b")
-            self.server.tab_registry.open_tab(tab)
             try:
+                self.server.tab_registry.open_tab(tab)
                 self.server._cmd_close_tab({"tabId": tab, **close})
                 published = self.server.tab_registry.has_tab(tab)
                 assert (state_b.frontend_closed, published) == (closes, not closes), close

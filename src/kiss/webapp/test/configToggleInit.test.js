@@ -20,11 +20,7 @@
 
 const assert = require('assert');
 const {makePage, send, click, byId, lastMsg} = require('./simplify2_harness');
-const {
-  openSettings,
-  closeSettings,
-  typeInto,
-} = require('./settings_helpers');
+const {openSettings, closeSettings, typeInto} = require('./settings_helpers');
 
 function typeAndSend(win, text) {
   typeInto(win, 'task-input', text);
@@ -33,6 +29,8 @@ function typeAndSend(win, text) {
 
 function testTogglesInitializedFalseFromConfigData() {
   const {win, posted} = makePage();
+  // chat.html ships the box unticked: tick it so `false` has to untick it.
+  win.document.getElementById('cfg-chrome-bridge').checked = true;
   send(win, {
     type: 'configData',
     config: {
@@ -286,10 +284,18 @@ function testToggleStatePersistedOnSettingsClose() {
     },
     apiKeys: {},
   });
-  assert.strictEqual(summaries.checked, false, 'echoed configData must re-apply');
+  assert.strictEqual(
+    summaries.checked,
+    false,
+    'echoed configData must re-apply',
+  );
   assert.strictEqual(web.checked, false, 'echoed configData must re-apply');
   assert.strictEqual(mem.checked, false, 'echoed configData must re-apply');
-  assert.strictEqual(compaction.checked, false, 'echoed configData must re-apply');
+  assert.strictEqual(
+    compaction.checked,
+    false,
+    'echoed configData must re-apply',
+  );
   win.close();
   console.log('  ok - settings close persists toggle state via saveConfig');
 }
@@ -307,7 +313,7 @@ function testMemoryToggleEditSurvivesLateReplyAndFlushesAlone() {
   // value: an edited box must NOT be repainted.
   send(win, {
     type: 'configData',
-    config: {use_memory: true, use_web_browser: true},
+    config: {use_memory: true, use_web_browser: false},
     apiKeys: {},
   });
   assert.strictEqual(
@@ -315,10 +321,11 @@ function testMemoryToggleEditSurvivesLateReplyAndFlushesAlone() {
     false,
     "a late configData must not overwrite the user's unticked #cfg-use-memory",
   );
-  // An untouched sibling still follows the reply.
+  // An untouched sibling still follows the reply (chat.html ships it
+  // ticked).
   assert.strictEqual(
     win.document.getElementById('cfg-use-web-tools').checked,
-    true,
+    false,
     'the untouched #cfg-use-web-tools must still follow configData',
   );
 
@@ -370,7 +377,10 @@ function testPartialSaveWhenPanelClosedBeforeConfigData({budget, memory}) {
 
   const label = JSON.stringify({budget, memory});
   const save = lastMsg(posted, 'saveConfig');
-  assert.ok(save, `closing the panel after an edit must post saveConfig ${label}`);
+  assert.ok(
+    save,
+    `closing the panel after an edit must post saveConfig ${label}`,
+  );
   // (copied: the posted object belongs to the jsdom realm, whose
   // Object.prototype deepStrictEqual would reject)
   assert.deepStrictEqual(
@@ -381,7 +391,9 @@ function testPartialSaveWhenPanelClosedBeforeConfigData({budget, memory}) {
       `the stored toggle) and memory_dir is never part of the payload ${label}`,
   );
   win.close();
-  console.log(`  ok - a panel closed before configData saves only edits ${label}`);
+  console.log(
+    `  ok - a panel closed before configData saves only edits ${label}`,
+  );
 }
 
 function main() {

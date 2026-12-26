@@ -27,9 +27,12 @@ produces without a test double.
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 from typing import Any
 
 from kiss.agents.sorcar import machines as mach
+from kiss.tests.server.conftest import redirect_persistence, restore_persistence
 from kiss.tests.server.test_remote_tabs import RemoteTabsHarness, _FinishingModel
 
 ASK_LINE = "/ask how many trials are left?"
@@ -37,6 +40,14 @@ ASK_LINE = "/ask how many trials are left?"
 
 class TestRemoteTabInputHistory(RemoteTabsHarness):
     """What the user typed into a bound tab is remembered here, its task stays the machine's."""
+
+    async def asyncSetUp(self) -> None:
+        # A history database of this test's own: another test's run of the
+        # same prompt must not be what the assertions find.
+        history_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, history_dir, ignore_errors=True)
+        self.addCleanup(restore_persistence, redirect_persistence(history_dir))
+        await super().asyncSetUp()
 
     async def _input_history(self) -> list[str]:
         reply = await self._ask({"type": "getInputHistory"}, "inputHistory")
@@ -52,6 +63,7 @@ class TestRemoteTabInputHistory(RemoteTabsHarness):
 
     async def test_prompt_and_ask_line_of_a_bound_tab_are_in_the_history(self) -> None:
         tab = "tab-history"
+        self.assertNotIn("Fan out to a sub-agent", await self._input_history())
         await self._fan_out(tab)  # "Fan out to a sub-agent" runs on box; its sub-agent is held
         await self._send({"type": "appendUserMessage", "tabId": tab, "prompt": ASK_LINE})
         # The echo proves the machine handled the line as a live message

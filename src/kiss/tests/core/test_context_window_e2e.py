@@ -92,7 +92,8 @@ class ShrunkContextMixin(unittest.TestCase):
 
 def _big_text(n_words: int) -> str:
     """Return ``n_words`` words of filler text (~1.3 tokens per word)."""
-    return "context filler words for window overflow testing " * (n_words // 8)
+    words = "context filler words for the window overflow testing".split()
+    return " ".join((words * (n_words // len(words) + 1))[:n_words])
 
 
 

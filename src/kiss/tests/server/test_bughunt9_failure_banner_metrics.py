@@ -37,9 +37,13 @@ from pathlib import Path
 from typing import Any
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.core.models.model_info import get_available_models
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import make_capturing_server
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
 
 
 class TestFailureBannerMetricsAreDeltas(unittest.TestCase):
@@ -47,26 +51,19 @@ class TestFailureBannerMetricsAreDeltas(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt9-metrics-")
-        self.server = AgentServer()
-        self.events: list[dict[str, Any]] = []
-
-        def capture(event: dict[str, Any]) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture  # type: ignore[assignment]
-
-
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(agent_state.agent_states.clear)
+        # A loopback endpoint admits the run on any host, provider or not;
+        # the failing agent never calls it.
+        standin = StandInModelServer(lambda _request: finish_response())
+        self.addCleanup(standin.stop)
+        self.model_config = standin.model_config
+        self.server, self.events = make_capturing_server()
 
     def _result_events(self) -> list[dict[str, Any]]:
         return [e for e in self.events if e.get("type") == "result"]
 
     def test_reused_agent_failure_banner_uses_deltas(self) -> None:
-        available = get_available_models()
-        if not available:
-            self.skipTest("no models available in this environment")
         work_dir = str(Path(self.tmpdir) / "plain")
         Path(work_dir).mkdir()
 
@@ -101,7 +98,8 @@ class TestFailureBannerMetricsAreDeltas(unittest.TestCase):
             "workDir": work_dir,
             "useWorktree": False,
             "autoCommit": False,
-            "model": available[0],
+            "model": STANDIN_MODEL,
+            "modelConfig": self.model_config,
         })
 
         results = self._result_events()

@@ -16,22 +16,21 @@ the parent's model through the same table as ``run_agent``.
 
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import textwrap
-import threading
 from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
 from kiss.server import sorcar
-from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     IsolatedKissHome,
     StandInModelServer,
     finish_response,
     request_text,
+    serve_local_daemon,
     system_text,
     tool_call_response,
     tool_names,
@@ -65,8 +64,8 @@ CHILD_SEA = textwrap.dedent('''
 @pytest.fixture
 def env() -> Iterator[IsolatedKissHome]:
     home = IsolatedKissHome(prefix="kiss-run-parallel-agent-")
-    home.write_config(classify_tasks=False)
     try:
+        home.write_config(classify_tasks=False)
         yield home
     finally:
         home.cleanup()
@@ -76,18 +75,8 @@ def env() -> Iterator[IsolatedKissHome]:
 def daemon(env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     endpoint_file = str(env.tmpdir / "sorcar-local.json")
     monkeypatch.setenv("KISS_SORCAR_LOCAL", endpoint_file)
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
-    server = RemoteAccessServer(local_endpoint_file=endpoint_file, work_dir=str(env.repo))
-    asyncio.run_coroutine_threadsafe(server.start_private_async(), loop).result(timeout=30)
-    try:
+    with serve_local_daemon(endpoint_file, str(env.repo)):
         yield endpoint_file
-    finally:
-        asyncio.run_coroutine_threadsafe(server.stop_async(), loop).result(timeout=15)
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=5)
-        loop.close()
 
 
 def test_run_parallel_children_run_as_the_named_agent_script(
@@ -213,12 +202,16 @@ def test_run_parallel_children_inherit_the_parent_and_a_broken_child_fails_alone
             )
         return finish_response("parent-done")
 
-    child_model = StandInModelServer(child_responder)
-    parent_model = StandInModelServer(parent_responder)
-    (repo / "picky_sea.py").write_text(
-        PICKY_SEA_TEMPLATE.format(model_config=child_model.model_config), encoding="utf-8",
-    )
-    try:
+    # Each listener's stop is registered as it starts, so a later failure
+    # (the second start, the SEA write, the run, a first stop) stops both.
+    with contextlib.ExitStack() as stack:
+        child_model = StandInModelServer(child_responder)
+        stack.callback(child_model.stop)
+        parent_model = StandInModelServer(parent_responder)
+        stack.callback(parent_model.stop)
+        (repo / "picky_sea.py").write_text(
+            PICKY_SEA_TEMPLATE.format(model_config=child_model.model_config), encoding="utf-8",
+        )
         result = sorcar.run(
             "PARENT-TASK fan out to sub-agents",
             work_dir=str(repo),
@@ -229,9 +222,6 @@ def test_run_parallel_children_inherit_the_parent_and_a_broken_child_fails_alone
             endpoint_file=daemon,
             timeout=300,
         )
-    finally:
-        child_model.stop()
-        parent_model.stop()
     assert result.success is True, result
     assert set(children) == {"KID-A"}, children
     child = children["KID-A"]

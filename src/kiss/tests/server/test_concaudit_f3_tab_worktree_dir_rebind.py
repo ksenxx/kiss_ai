@@ -14,21 +14,27 @@ subscription to another task) could land between the snapshot and the
 write, so the OLD task's worktree ended up recorded for the rebound
 tab.  The write now re-checks the subscription under the printer lock,
 and ``cleanup_tab`` drops the entry under that same lock after
-unsubscribing.
+unsubscribing; ``cleanup_tab`` also takes ``delivery_lock``, the lock
+the fan-out holds from its snapshot to the write, so it waits for a
+fan-out in flight.
 
-The window between snapshot and write is a few bytecodes wide and
-cannot be hit deterministically without test doubles; the stale
-interleaving is therefore reproduced by calling the per-tab tracking
-step exactly as the fan-out does, after the rebind has run.  The
-healthy paths (subscribed fan-out copy, directly addressed event,
-cleanup) run end-to-end through ``broadcast``.
+The real interleaving holds a broadcast at its per-tab tracking step
+(:class:`~kiss.tests.server.pause.Pause`) while a second thread rebinds
+the tab.  The stale-id re-check is also asserted on its own by calling
+the tracking step after the rebind, as a fan-out that lost
+``delivery_lock`` would.
 """
 
 from __future__ import annotations
 
+import threading
 import unittest
+from functools import partial
 
+from kiss.core.locked import locked_call
 from kiss.server.web_server import WebPrinter
+from kiss.tests.server.conftest import run_recording
+from kiss.tests.server.pause import Pause, Pauses, noted_taking, on_thread
 
 
 class TestTabWorktreeDirRebind(unittest.TestCase):
@@ -73,6 +79,54 @@ class TestTabWorktreeDirRebind(unittest.TestCase):
         self.assertEqual(
             self.printer.worktree_dir_for_tab("tab-1"),
             "/repo/.kiss-worktrees/new",
+        )
+
+    def _rebind(self) -> None:
+        self.printer.cleanup_tab("tab-1")
+        self.printer.subscribe_tab("task-new", "tab-1")
+
+    def test_rebind_waits_for_fanout_in_flight(self) -> None:
+        errors: list[BaseException] = []
+        old = self._created("/repo/.kiss-worktrees/old")
+        broadcaster = threading.Thread(
+            target=run_recording,
+            args=(partial(self.printer.broadcast, old), errors),
+            daemon=True,
+        )
+        rebinder = threading.Thread(
+            target=run_recording, args=(self._rebind, errors), daemon=True,
+        )
+        tracking = Pause(
+            WebPrinter._track_worktree_event.__code__, partial(on_thread, broadcaster),
+        )
+        taking = threading.Event()
+        delivery = self.printer.delivery_lock
+        asks = Pause(locked_call.__code__, partial(noted_taking, rebinder, delivery, taking))
+        with Pauses(tracking, asks):
+            try:
+                broadcaster.start()
+                self.assertTrue(tracking.paused.wait(10), "fan-out never reached tracking")
+                rebinder.start()
+                # The rebind asks for delivery_lock while the fan-out holds it.
+                self.assertTrue(taking.wait(10), "rebind never asked for delivery_lock")
+                self.assertFalse(delivery.acquire(blocking=False))
+                self.assertEqual(self.printer.worktree_dir_for_tab("tab-1"), "")
+            finally:
+                tracking.release()
+                for thread in (broadcaster, rebinder):
+                    if thread.ident is not None:
+                        thread.join(10)
+        self.assertFalse(broadcaster.is_alive() or rebinder.is_alive())
+        self.assertFalse(tracking.expired)
+        self.assertEqual(errors, [])
+        # The old copy was recorded first, then the rebind retired it.
+        self.assertEqual(self.printer.worktree_dir_for_tab("tab-1"), "")
+        self.printer.broadcast({
+            "type": "worktree_created", "taskId": "task-new",
+            "worktreeDir": "/repo/.kiss-worktrees/new",
+        })
+        self.assertEqual(
+            self.printer.worktree_dir_for_tab("tab-1"), "/repo/.kiss-worktrees/new",
         )
 
     def test_directly_addressed_events_always_record(self) -> None:

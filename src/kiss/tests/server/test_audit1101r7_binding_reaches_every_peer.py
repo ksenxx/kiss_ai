@@ -36,7 +36,7 @@ from typing import Any
 
 from kiss.tests.local_ws import open_local_connection
 from kiss.tests.server.remote_tabs_probe import machine_of
-from kiss.tests.server.test_remote_tabs import RemoteTabsHarness
+from kiss.tests.server.test_remote_tabs import RemoteTabsHarness, _FinishingModel
 
 
 class TestBindingReachesEveryPeer(RemoteTabsHarness):
@@ -51,26 +51,27 @@ class TestBindingReachesEveryPeer(RemoteTabsHarness):
                 + b"\n",
             )
             await writer.drain()
-            for _ in range(50):
-                line = await asyncio.wait_for(reader.readline(), timeout=30.0)
-                if json.loads(line.decode("utf-8")).get("type") == "tabs_state":
-                    break
-            else:
-                self.fail("the other peer never got its tabs_state")
+            async with asyncio.timeout(30.0):  # the snapshot that has the opened tab
+                while True:
+                    told: dict[str, Any] = json.loads((await reader.readline()).decode())
+                    if told.get("type") == "tabs_state" and "tab-other" in {
+                        t["tabId"] for t in told["tabs"]
+                    }:
+                        break
             await self._submit("tab-p", "Say hello", "box")
             await self._run_until_idle("tab-p")
-            for _ in range(200):
-                try:
-                    line = await asyncio.wait_for(reader.readline(), timeout=10.0)
-                except TimeoutError:
-                    self.fail("the binding of tab-p never reached the peer busy with tab-other")
-                msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-                if msg.get("type") == "tabMachine" and msg.get("tabId") == "tab-p":
-                    self.assertEqual(msg["machine"], "box")
-                    return
-            self.fail("200 frames without the binding of tab-p")
+            try:
+                async with asyncio.timeout(30.0):
+                    while True:
+                        msg: dict[str, Any] = json.loads((await reader.readline()).decode())
+                        if msg.get("type") == "tabMachine" and msg.get("tabId") == "tab-p":
+                            break
+            except TimeoutError:
+                self.fail("the binding of tab-p never reached the peer busy with tab-other")
+            self.assertEqual(msg["machine"], "box")
         finally:
             writer.close()
+            await writer.wait_closed()
 
     async def test_a_sub_agent_tab_adopted_by_the_parents_replay_is_bound_before_its_frames(
         self,
@@ -81,27 +82,39 @@ class TestBindingReachesEveryPeer(RemoteTabsHarness):
         must reach it all the same, ahead of the ``openSubagentTab``
         that adopts the tab onto the parent's stream.
         """
-        child_task = (await self._fan_out("tab-p"))["task_id"]
-        await self._send({"type": "closeTab", "tabId": "tab-p"})
-        await self._until("tabs_state")
         tab = "tab-click"
-        await self._send({"type": "openTab", "tabId": tab, "title": "Fan out to a sub-agent"})
-        history = await self._ask({"type": "getHistory", "machine": "box"}, "history")
-        row = next(s for s in history["sessions"] if s["title"] == "Fan out to a sub-agent")
-        await self._send({
-            "type": "resumeSession", "id": row["id"], "taskId": row["task_id"],
-            "tabId": tab, "machine": "box", "title": row["title"],
-        })
-        sub = f"{tab}__sub_{child_task}"
         seen: list[tuple[str, str]] = []
-        for _ in range(300):
-            msg = await self._next()
-            if msg.get("type") == "tabMachine" and msg.get("tabId") == sub:
-                seen.append(("tabMachine", str(msg.get("machine"))))
-            elif msg.get("type") == "openSubagentTab" and msg.get("tab_id") == sub:
-                seen.append(("openSubagentTab", ""))
-                break
-        else:
-            self.fail(f"the parent's replay never announced the sub-agent tab: {seen}")
+        try:
+            # From the submit on, all of it runs below the 120 s fan-out hold, which
+            # starts after the submit.
+            async with asyncio.timeout(100.0):
+                child_task = (await self._fan_out("tab-p", hold=120.0))["task_id"]
+                sub = f"{tab}__sub_{child_task}"
+                await self._send({"type": "closeTab", "tabId": "tab-p"})
+                while "tab-p" in {
+                    t["tabId"] for t in (await self._until("tabs_state"))["tabs"]
+                }:
+                    pass  # an earlier snapshot, taken before the close
+                await self._send({
+                    "type": "openTab", "tabId": tab, "title": "Fan out to a sub-agent",
+                })
+                history = await self._ask({"type": "getHistory", "machine": "box"}, "history")
+                row = next(
+                    s for s in history["sessions"] if s["title"] == "Fan out to a sub-agent"
+                )
+                await self._send({
+                    "type": "resumeSession", "id": row["id"], "taskId": row["task_id"],
+                    "tabId": tab, "machine": "box", "title": row["title"],
+                })
+                while True:
+                    msg = await self._next()
+                    if msg.get("type") == "tabMachine" and msg.get("tabId") == sub:
+                        seen.append(("tabMachine", str(msg.get("machine"))))
+                    elif msg.get("type") == "openSubagentTab" and msg.get("tab_id") == sub:
+                        seen.append(("openSubagentTab", ""))
+                        break
+        except TimeoutError:
+            self.fail(f"the fan-out, close, history and replay outlasted 100 s: {seen}")
+        self.assertFalse(_FinishingModel.sub_agent_expired, "the sub-agent's hold ran out")
         self.assertEqual(seen[0], ("tabMachine", "box"), seen)
         self.assertEqual(machine_of(self.server._server_api.remote_tabs, sub), "box")

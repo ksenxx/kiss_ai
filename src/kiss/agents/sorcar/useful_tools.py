@@ -801,12 +801,12 @@ def _outline(file_path: str, total: int, chars: int, found: int, entries: list[s
 
 _BASH: str | None = find_bash()
 
-# Where a command reaches Git bash on Windows (:func:`_for_whoever`), and the script that runs
-# it: the variable leaves the environment before the command starts.
+# Where a command reaches Git bash on Windows (:func:`_with_env`), and the script that runs
+# it: the variable leaves the environment before the command starts.  No shell variable takes
+# a copy: a bash that inherits ``allexport`` (``SHELLOPTS``) exports every variable it sets,
+# to each program of the command.
 _BASH_COMMAND_ENV = "KISS_BASH_COMMAND"
-_RUN_BASH_COMMAND_ENV = (
-    f'kiss_bash_command=${_BASH_COMMAND_ENV}; unset {_BASH_COMMAND_ENV}; eval "$kiss_bash_command"'
-)
+_RUN_BASH_COMMAND_ENV = f'eval "unset {_BASH_COMMAND_ENV};" "${_BASH_COMMAND_ENV}"'
 
 
 def _popen_kwargs(command: str) -> dict[str, Any]:
@@ -831,6 +831,21 @@ def _popen_kwargs(command: str) -> dict[str, Any]:
         return {"args": command, "shell": True}
     ps = shutil.which("pwsh") or shutil.which("powershell") or "powershell"  # pragma: no cover
     return {"args": [ps, "-NoProfile", "-Command", command]}
+
+
+def _with_env(popen_kwargs: dict[str, Any], env: dict[str, str]) -> dict[str, Any]:
+    """Return *popen_kwargs* (:func:`_popen_kwargs`) with *env* as the command's environment.
+
+    On Windows Git bash gets the command in :data:`_BASH_COMMAND_ENV` of
+    that environment, not as an argument: its MSYS runtime cuts an
+    argument at 8,186 characters and drops one backslash of every two in
+    it before bash runs what is left.
+    """
+    args = popen_kwargs["args"]
+    if sys.platform == "win32" and args[:2] == [_BASH, "-c"]:  # pragma: no cover — Windows
+        env = {**env, _BASH_COMMAND_ENV: args[2]}
+        args = [_BASH, "-c", _RUN_BASH_COMMAND_ENV, *args[3:]]  # $0, $1... of a probe
+    return {**popen_kwargs, "args": args, "env": env}
 
 
 def _truncate_output(output: str, max_chars: int, spilled_to: str = "", dropped: int = 0) -> str:
@@ -869,10 +884,12 @@ def _truncate_output(output: str, max_chars: int, spilled_to: str = "", dropped:
 def _redacted_start(text: str) -> str:
     """Return *text*, the start of something longer, with its secrets replaced, ready to be cut.
 
-    An end of *text* that may be the start of a secret whose rest was
-    not read is left out, the way a
+    An end of *text* that may be the start of a secret of the caller's
+    own whose rest was not read is left out, the way a
     :class:`~kiss.core.secret_redaction.StreamRedactor` holds it back:
-    what is returned shows no part of a secret, cut where it may be.
+    what is returned shows no part of a secret of the caller's own, cut
+    where it may be.  The start of somebody else's secret is left in
+    (see :mod:`kiss.core.secret_redaction`).
     """
     shown: list[str] = []
     StreamRedactor(shown.append).feed(text)
@@ -1406,7 +1423,11 @@ def _search_output(
     (:func:`_start_log_matcher` with ``once``) is run on it as
     :func:`_run_log_matcher` runs a wait's, and the file is removed
     here, on a thread no Stop injection reaches, so a Stop landing
-    anywhere in the task thread's frame leaves no file behind.
+    anywhere in the task thread's frame leaves no file behind.  A
+    spool that cannot be made is a search that found nothing, as a
+    matcher that cannot be launched is: this thread may outlive a
+    stopped task, and a guest's spool is in the guest's home, which
+    takes no file once the guest's store is sealed.
 
     Args:
         output: The text to search.
@@ -1416,7 +1437,11 @@ def _search_output(
         deadline: ``time.monotonic`` time at which the search is ended.
         matched: Set when the child found a match.
     """
-    path, spool = _new_spool()
+    try:
+        path, spool = _new_spool()
+    except OSError:
+        logger.debug("Exception caught", exc_info=True)
+        return
     start = functools.partial(_start_log_matcher, path, regex, True)
     try:
         with spool:
@@ -2064,9 +2089,7 @@ def _for_whoever(
     """Return *popen_kwargs* with the environment of a command, for whoever is current.
 
     For the owner: the command of *popen_kwargs* (:func:`_popen_kwargs`)
-    and :func:`_clean_env`; on Windows Git bash gets the command in
-    :data:`_BASH_COMMAND_ENV`, not as an argument, which its MSYS runtime
-    cuts at 8,186 characters before bash runs what is left.  For a guest of the machine
+    in :func:`_clean_env` (:func:`_with_env`).  For a guest of the machine
     (:mod:`kiss.core.guest`): the command of the sandbox launcher, whose
     policy has *cwd* as the work folder and *private_dir* (a sub-agent's
     folder) as the temp directory and gives the program
@@ -2078,12 +2101,7 @@ def _for_whoever(
             sandbox.
     """
     if not guest.active():
-        owner_env = _clean_env(cwd, private_dir)
-        args = popen_kwargs["args"]
-        if sys.platform == "win32" and args[:2] == [_BASH, "-c"]:  # pragma: no cover — Windows
-            owner_env[_BASH_COMMAND_ENV] = args[2]
-            args = [_BASH, "-c", _RUN_BASH_COMMAND_ENV, *args[3:]]  # $0, $1... of a probe
-        return {**popen_kwargs, "args": args, "env": owner_env}
+        return _with_env(popen_kwargs, _clean_env(cwd, private_dir))
     argv = popen_kwargs["args"]
     if popen_kwargs.get("shell"):  # pragma: no cover — a host without bash
         argv = ["/bin/sh", "-c", argv]
@@ -2717,14 +2735,18 @@ def _tail_lines(path: Path, lines: int, max_chars: int) -> str:
     That cut is made in the line's end with its secrets replaced: made
     before, it left the end of a secret it parted in the report, as did
     the start of the bytes read.  The line's end is therefore read with
-    a lead of twice the longest secret, and what the first half of a
-    lead read whole shows (the end of a secret begun before it, after
-    the bytes left of the character it begins in) is never part of the
-    result.
+    a lead of twice the longest secret of the caller's own, and what the
+    first half of a lead read whole shows (the end of a secret begun
+    before it, after the bytes left of the character it begins in) is
+    never part of the result.  A secret of somebody else does not size
+    the lead: the length of what is shown would tell the caller how long
+    it is, and it is in the caller's log only if the caller's program
+    printed it (:mod:`kiss.core.secret_redaction` holds back for the
+    caller's own secrets alone for the same reason).
     """
     if lines <= 0 or max_chars <= 0:
         return ""
-    longest = max(map(len, _secrets().names), default=0)
+    longest = max(map(len, _secrets().own), default=0)
     try:
         lead, end = _read_end_bytes(path, 4 * max_chars, 8 * longest)
     except OSError as e:
@@ -3392,8 +3414,10 @@ _KEPT_XATTRS = ("user.", "system.posix_acl_access", *_INODE_XATTRS)
 """The extended attributes a rewritten file keeps: the user's own, the ACL and the inode's."""
 
 
-def _xattrs(path: Path) -> dict[str, bytes]:
+def _xattrs(path: Path | int) -> dict[str, bytes]:
     """Return the extended attributes of *path* that a rewrite of it has to keep.
+
+    *path* is a file's name, or the descriptor of one that is open.
 
     Those of :data:`_KEPT_XATTRS`: any other is the file system's own
     (an NFSv4 ACL made from the mode, a layout) and no two files hold
@@ -3413,8 +3437,12 @@ def _xattrs(path: Path) -> dict[str, bytes]:
     return {name: os.getxattr(path, name) for name in names if name.startswith(_KEPT_XATTRS)}
 
 
-def _copy_xattrs(source: Path, target: Path) -> None:
+def _copy_xattrs(source: Path, target: int) -> None:
     """Give *target*, a new file beside *source*, the extended attributes of *source*.
+
+    *target* is the descriptor the new file is open on, not its name:
+    that is whatever stands there by now (in a folder that is shared,
+    a link that a program of another user put in its place).
 
     The ``user.*`` attributes and the POSIX ACL of *target* become
     those of *source*: the ones that differ are set, and an ACL
@@ -3453,7 +3481,10 @@ def _write_file(resolved: Path, content: str, work_dir: str = "", create: bool =
     (``FileExistsError``).  The text then gets its name with
     ``os.link``, which replaces nothing, where the rename below
     replaced a file nobody had read; a write in place opens the file
-    with ``os.O_EXCL``.
+    with ``os.O_EXCL``.  The link is of the temporary file itself, never
+    of what a symbolic link put in its place leads to (``os.link``
+    follows one by default): in a folder that is shared, a program of
+    another user would get a file from elsewhere named in it.
 
     A guest's file (:mod:`kiss.core.guest`) is written in place, opened
     as :func:`_open_regular` opens it for a guest: the temporary file
@@ -3480,7 +3511,10 @@ def _write_file(resolved: Path, content: str, work_dir: str = "", create: bool =
     or not supported the file is written in place too.  Until it has
     them the temporary file of an existing file is its owner's alone:
     made with the mode of a new file, it held the new text of a private
-    file where others could read it.  Any other failure (a full disk)
+    file where others could read it.  It is given them through its
+    descriptor, before it is closed: given to its name, they went to
+    whatever stood there by then, in a folder that is shared a link
+    to a file elsewhere.  Any other failure (a full disk)
     leaves the old text.  The temporary name does not carry the file's:
     a name near the file system's limit leaves no room for a longer
     sibling.
@@ -3502,14 +3536,15 @@ def _write_file(resolved: Path, content: str, work_dir: str = "", create: bool =
     try:
         with open(tmp, "x", encoding="utf-8", newline="", opener=private) as f:
             f.write(content)
-        if st is not None:
-            made = tmp.stat()
-            if (made.st_uid, made.st_gid) != (st.st_uid, st.st_gid):
-                os.chown(tmp, st.st_uid, st.st_gid)
-            _copy_xattrs(resolved, tmp)
-            os.chmod(tmp, stat.S_IMODE(st.st_mode))
+            if st is not None:
+                f.flush()  # a write after them would take a set-user-ID bit off again
+                made = os.fstat(f.fileno())
+                if (made.st_uid, made.st_gid) != (st.st_uid, st.st_gid):
+                    os.fchown(f.fileno(), st.st_uid, st.st_gid)
+                _copy_xattrs(resolved, f.fileno())
+                os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
         if create:
-            os.link(tmp, resolved)
+            os.link(tmp, resolved, follow_symlinks=False)
         else:
             os.replace(tmp, resolved)
     except OSError as error:

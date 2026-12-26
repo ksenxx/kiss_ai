@@ -12,8 +12,10 @@ it runs: a reload of the chat page (a ``resumeSession`` of the parent)
 that announced each finished update again would leave one dead tab per
 periodic update.
 
-Real daemon on a loopback WSS endpoint (:class:`DaemonLocalHarness`); only the LLM
-boundary (``RelentlessAgent.run``) is stubbed.
+Real daemon on a loopback WSS endpoint (:class:`DaemonLocalHarness`)
+running the production agents against a local model endpoint
+(:class:`StandInModelServer`): the parent's calls wait for the test's
+release, the update child's call is answered at once.
 
 The child's own tab (``task-{task}__update-{ms}``) is an id the daemon
 made: no page made it, so it is nobody's in the tab registry, and what
@@ -23,11 +25,18 @@ names a tab that is nobody's goes to the owner's pages.
 from __future__ import annotations
 
 import threading
-import time
+from functools import partial
 from typing import Any
 
 from kiss.agents.sorcar import eta_observations
 from kiss.agents.sorcar import persistence as _persistence
+from kiss.server.server import _subagent_is_done
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+    request_text,
+)
 from kiss.tests.server.test_run_agent_subagent_tab import DaemonLocalHarness
 
 PARENT_TAB_ID = "webtab-updated-1"
@@ -36,50 +45,34 @@ PARENT_MARKER = "long running parent task tu7"
 CHILD_MARKER = eta_observations.TARGET
 
 
-def _result_text() -> str:
-    return (
-        "success: true\nis_continue: false\n"
-        "summary: <h4>Done so far</h4><ul><li>read parser.py</li></ul>\n"
-    )
+def _respond(parent_release: threading.Event, request: dict[str, Any]) -> dict[str, Any]:
+    """Answer the update child at once; hold the parent's call until *parent_release*.
+
+    The child's prompt quotes the parent's (chat context), so the
+    child's marker is tested first.
+    """
+    if not CHILD_MARKER.search(request_text(request)):
+        parent_release.wait(timeout=60)
+        return finish_response("parent done")
+    return finish_response("<h4>Done so far</h4><ul><li>read parser.py</li></ul>")
 
 
 class TaskUpdateSubagentTabClosesTest(DaemonLocalHarness):
     """The task-update child's tab closes when done and stays closed on replay."""
 
-    def _install_stub(  # type: ignore[override]
-        self, parent_release: threading.Event,
-    ) -> None:
-        """Parent blocks on *parent_release*; the task-update child answers at once."""
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            prompt = str(kwargs.get("prompt_template", ""))
-            # The child's prompt quotes the parent's (chat context), so
-            # the child marker is tested first.
-            if not CHILD_MARKER.search(prompt) and PARENT_MARKER in prompt:
-                parent_release.wait(timeout=60)
-            self_agent.total_tokens_used = 5
-            self_agent.budget_used = 0.001
-            self_agent.total_steps = 1
-            raw = _result_text()
-            printer = kwargs.get("printer") or getattr(
-                self_agent, "printer", None,
-            )
-            if printer is not None:  # pragma: no branch
-                printer.print(
-                    raw, type="result", step_count=1,
-                    total_tokens=5, cost="$0.0010",
-                )
-            return raw
-
-        self._parent_class.run = stub_run
-
-    def _start_parent(self, received: list[dict[str, Any]]) -> str:
-        """Run the blocked parent on the viewer's tab; return its task id."""
+    def _start_parent(
+        self, received: list[dict[str, Any]], model_config: dict[str, Any],
+    ) -> str:
+        """Run the parent on the viewer's tab against *model_config*; return its task id."""
         self._send_from_viewer({
             "type": "run",
             "tabId": PARENT_TAB_ID,
             "prompt": PARENT_MARKER,
             "workDir": self.repo,
+            "model": STANDIN_MODEL,
+            "modelConfig": model_config,
+            "classifyTasks": False,
+            "useWebTools": False,
             "useWorktree": False,
             "autoCommit": False,
         })
@@ -124,12 +117,31 @@ class TaskUpdateSubagentTabClosesTest(DaemonLocalHarness):
         assert child_task_id, f"new_tab carries no task id: {new_tab!r}"
         # What the chat page does on ``new_tab``: open the nested tab and
         # attach it to the child's session.
-        self._send_from_viewer({
-            "type": "resumeSession",
-            "taskId": child_task_id,
-            "tabId": f"{PARENT_TAB_ID}__sub_{child_task_id}",
-        })
+        self._resume(received, child_task_id, f"{PARENT_TAB_ID}__sub_{child_task_id}", "child")
         return child_task_id
+
+    def _resume(
+        self, received: list[dict[str, Any]], task_id: str, tab_id: str, replay_id: str,
+    ) -> list[dict[str, Any]]:
+        """Replay *task_id* on *tab_id* as the replay *replay_id*; return that replay's frames.
+
+        The daemon stamps every frame of the answer with *replay_id*
+        and ends it with a ``replayDone`` of it, sent after the replay
+        has walked the task's children: frames of another replay, or
+        of none, are not this one's.
+        """
+        self._send_from_viewer({
+            "type": "resumeSession", "taskId": task_id, "tabId": tab_id, "replayId": replay_id,
+        })
+        done = self._wait_for(
+            lambda: [
+                e for e in list(received)
+                if e.get("type") == "replayDone" and e.get("replayId") == replay_id
+            ],
+            what=f"the end of replay {replay_id}",
+        )
+        assert "error" not in done[0], done[0]
+        return [e for e in list(received) if e.get("replayId") == replay_id]
 
     @staticmethod
     def _events_for_tab(
@@ -145,47 +157,36 @@ class TaskUpdateSubagentTabClosesTest(DaemonLocalHarness):
         received: list[dict[str, Any]],
         parent_task_id: str,
         child_task_id: str,
+        replay_id: str,
     ) -> None:
-        """Replay the parent (what a reload does) and check the child's fate."""
+        """Replay the parent (what a reload does) as *replay_id* and check the child's fate."""
         parent_sub_tab = f"{PARENT_TAB_ID}__sub_{child_task_id}"
-        before = len(received)
-        self._send_from_viewer({
-            "type": "resumeSession",
-            "taskId": parent_task_id,
-            "tabId": PARENT_TAB_ID,
-        })
-        self._wait_for(
-            lambda: [
-                e for e in list(received)[before:]
-                if e.get("type") == "subagentDone"
-                and e.get("tab_id") == parent_sub_tab
-            ],
-            what="subagentDone for the finished task-update child on replay",
-        )
-        # The replay is complete once the parent's transcript arrived;
-        # by then any openSubagentTab for the child would be in too.
-        self._wait_for(
-            lambda: [
-                e for e in list(received)[before:]
-                if e.get("type") == "task_events"
-                and e.get("tabId") == PARENT_TAB_ID
-            ],
-            what="the parent's replayed transcript",
+        frames = self._resume(received, parent_task_id, PARENT_TAB_ID, replay_id)
+        assert [
+            e for e in frames if e.get("type") == "task_events" and e.get("tabId") == PARENT_TAB_ID
+        ], "the replay sent no transcript of the parent"
+        assert self._events_for_tab(frames, "subagentDone", parent_sub_tab), (
+            "the replay did not end the finished task-update child's tab"
         )
         # Only the replay is judged: a viewer that attached while the child
         # still ran was rightly told to open its tab and
         # then to close it, which a child that ends a few milliseconds
         # later (the clean-up of a sub-agent's processes) makes common.
-        assert self._events_for_tab(
-            received[before:], "openSubagentTab", parent_sub_tab,
-        ) == [], "a finished task-update child must not be re-opened"
+        assert self._events_for_tab(frames, "openSubagentTab", parent_sub_tab) == [], (
+            "a finished task-update child must not be re-opened"
+        )
 
     def test_finished_update_child_stays_closed_on_replay(self) -> None:
         """Live ``subagentDone`` closes the tab; every replay repeats it."""
         parent_release = threading.Event()
-        self._install_stub(parent_release)
+        model = StandInModelServer(partial(_respond, parent_release))
+        # Cleanups run in reverse: the parent is released, its run is
+        # joined, and the endpoint it calls stops last.
+        self.addCleanup(model.stop)
+        self.addCleanup(self._join_tasks)
+        self.addCleanup(parent_release.set)
         received = self._open_viewer()
-        parent_task_id = self._start_parent(received)
+        parent_task_id = self._start_parent(received, model.model_config)
         try:
             child_task_id = self._request_update(received)
             child_tab_prefix = f"task-{parent_task_id}__update-"
@@ -223,8 +224,6 @@ class TaskUpdateSubagentTabClosesTest(DaemonLocalHarness):
             )
             # Wait until the child is no longer registered as running;
             # ``_subagent_is_done`` is what decides the replay branch.
-            from kiss.server.server import _subagent_is_done
-
             self._wait_for(
                 lambda: _subagent_is_done(child_task_id),
                 what="the child to leave the agent-state registry",
@@ -232,7 +231,7 @@ class TaskUpdateSubagentTabClosesTest(DaemonLocalHarness):
 
             # 2. Reload while the parent still runs.
             self._assert_replay_closes_child(
-                received, parent_task_id, child_task_id,
+                received, parent_task_id, child_task_id, "while-running",
             )
         finally:
             parent_release.set()
@@ -245,8 +244,8 @@ class TaskUpdateSubagentTabClosesTest(DaemonLocalHarness):
             ),
             what="the parent's result",
         )
-        # 3. Reload / history click after the parent finished.
-        time.sleep(0.05)
+        # 3. Reload / history click once the parent's run has ended.
+        self._join_tasks()
         self._assert_replay_closes_child(
-            received, parent_task_id, child_task_id,
+            received, parent_task_id, child_task_id, "after-the-end",
         )

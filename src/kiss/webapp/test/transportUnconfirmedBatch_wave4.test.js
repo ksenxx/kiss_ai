@@ -25,10 +25,8 @@
 const assert = require('assert');
 const {makeRunner} = require('./ui_antipattern_harness');
 const {
-  newAuthDom,
   bootShim,
-  installFakeWebSocket,
-  installFakeTimers,
+  connectingPage,
   openNextSocket,
   unlock,
   frames,
@@ -36,15 +34,6 @@ const {
 } = require('./transport_page_helpers');
 
 const {test, report} = makeRunner();
-
-/** A page on the real shim at *url*; sockets born CONNECTING, timers recorded. */
-function newPage(url) {
-  const {window} = newAuthDom(url);
-  const sockets = [];
-  installFakeWebSocket(window, sockets, {connecting: true});
-  const timers = installFakeTimers(window);
-  return {window, sockets, timers};
-}
 
 /** Boot the shim into *page*; return its transport. */
 function boot(page) {
@@ -69,7 +58,7 @@ function reconnect(page, n) {
 
 async function main() {
   await test('a held submit runs once when two reconnects in a row lose the pong', async () => {
-    const page = newPage('https://example.test/');
+    const page = connectingPage('https://example.test/');
     const transport = boot(page);
     const {sockets} = page;
     transport.postMessage({type: 'saveConfig', config: {value: 'A'}});
@@ -101,7 +90,7 @@ async function main() {
     'a frame posted while the socket is down stays behind the held ones, ' +
       'and none of them is re-sent once confirmed',
     async () => {
-      const page = newPage('https://example.test/');
+      const page = connectingPage('https://example.test/');
       const transport = boot(page);
       const {sockets} = page;
       transport.postMessage({type: 'saveConfig', config: {value: 'A'}});
@@ -134,7 +123,7 @@ async function main() {
     'a batch left unconfirmed by a password rotation is re-sent with the ' +
       'newly typed password, ahead of the frames held behind it',
     async () => {
-      const page = newPage('http://127.0.0.1:8787/');
+      const page = connectingPage('http://127.0.0.1:8787/');
       page.window.localStorage.setItem(
         'sorcar-remote-pwd',
         'Secret20Chars0000000',
@@ -160,7 +149,7 @@ async function main() {
       transport.postMessage({type: 'getConfig'}); // posted while socket 2 awaits auth_ok
       next.fireMessage({type: 'auth_ok'});
       assert.deepStrictEqual(frames(next).slice(1), [
-        {type: 'auth', password: 'NewPassword000000000', parts: true},
+        {type: 'auth', password: 'NewPassword000000000', parts: true, bundle: true, slices: true},
         {
           password: 'NewPassword000000000',
           type: 'saveConfig',
@@ -192,7 +181,7 @@ async function main() {
     'a submit posted on a closed socket before its onclose runs once ' +
       'across two reconnects that lose the first pong',
     async () => {
-      const page = newPage('https://example.test/');
+      const page = connectingPage('https://example.test/');
       const transport = boot(page);
       const {sockets, window} = page;
       sockets[0].fireOpen();

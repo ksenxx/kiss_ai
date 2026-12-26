@@ -30,16 +30,10 @@ dispatch sends it as each sub-task's ``append_to_prompt``.
 
 from __future__ import annotations
 
-import asyncio
 import textwrap
-import threading
-from collections.abc import Iterator
 from typing import Any
 
-import pytest
-
 from kiss.server import sorcar, task_runner
-from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     IsolatedKissHome,
@@ -48,6 +42,10 @@ from kiss.tests.server.parallel_agent_harness import (
     request_text,
     tool_call_response,
     tool_names,
+)
+from kiss.tests.server.test_run_parallel_agent import (  # noqa: F401 - the shared fixtures
+    daemon,
+    env,
 )
 
 PARENT_SCRIPT = textwrap.dedent('''
@@ -131,40 +129,8 @@ def _last_text(request: dict[str, Any]) -> str:
     return ""
 
 
-@pytest.fixture
-def env(monkeypatch: pytest.MonkeyPatch) -> Iterator[IsolatedKissHome]:
-    """An isolated KISS home whose config disables worktrees and auto-commit."""
-    home = IsolatedKissHome(prefix="kiss-inherit-tools-")
-    home.write_config(classify_tasks=False)
-    try:
-        yield home
-    finally:
-        home.cleanup()
-
-
-@pytest.fixture
-def daemon(env: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """A real local daemon; yields its endpoint file, which ``run_agent`` dispatch uses."""
-    endpoint_file = str(env.tmpdir / "sorcar-local.json")
-    # The parent runs INSIDE the daemon; its ``run_agent`` resolves the
-    # daemon through this variable (there is no cron-recorded endpoint).
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", endpoint_file)
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
-    server = RemoteAccessServer(local_endpoint_file=endpoint_file, work_dir=str(env.repo))
-    asyncio.run_coroutine_threadsafe(server.start_private_async(), loop).result(timeout=30)
-    try:
-        yield endpoint_file
-    finally:
-        asyncio.run_coroutine_threadsafe(server.stop_async(), loop).result(timeout=15)
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=5)
-        loop.close()
-
-
 def test_run_agent_sub_tasks_get_the_parents_add_to_tools(
-    env: IsolatedKissHome, daemon: str,
+    env: IsolatedKissHome, daemon: str,  # noqa: F811 - the imported fixtures
 ) -> None:
     """Three sub-tasks of one ``tools()`` parent: plain, adding, fixed toolset."""
     repo = env.repo

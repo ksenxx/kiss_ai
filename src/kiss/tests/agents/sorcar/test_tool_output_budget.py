@@ -68,7 +68,8 @@ def test_bash_budget_can_be_raised_only_up_to_the_ceiling(tmp_path: Path) -> Non
     failed = tools.Bash("seq 1 20000; exit 3", "fail")
     assert failed.startswith("Error (exit code 3):\n1\n")
     # Tools built without a scratch dir spill into the agents' temp directory itself.
-    spilled = re.search(r"; full output \(\d+ chars\) in (\S+)\] \.\.\.\n", failed)
+    # Captured up to the closing marker: a temp root may contain spaces.
+    spilled = re.search(r"; full output \(\d+ chars\) in (.+?)\] \.\.\.\n", failed)
     assert spilled and Path(spilled[1]).parent == kiss_tmp_dir() / SPILL_DIR, failed
     assert Path(spilled[1]).read_text().splitlines()[-1] == "20000"
     assert list(tmp_path.iterdir()) == []

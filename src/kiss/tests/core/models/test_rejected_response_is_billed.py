@@ -36,13 +36,9 @@ from kiss.tests.core.models.openai_sse_harness import (
     chat_chunk,
     responses_event,
 )
-from kiss.tests.core.models.test_openrouter_reported_cost import (
-    _OPENROUTER_MODEL,
-    _finish_reply,
-)
+from kiss.tests.core.models.test_openrouter_reported_cost import _OPENROUTER_MODEL
 
 _TRUNCATED_COST = 0.004
-_FINISH_COST = 0.0005
 
 
 @pytest.fixture(autouse=True)
@@ -112,15 +108,8 @@ def _run_failing_agent(
     Returns:
         The failed agent and the number of model requests it made.
     """
-    calls: list[str] = []
-
-    def counting(request: Request) -> Reply:
-        """Count the request and answer it with *responder*."""
-        calls.append(request.path)
-        return responder(request)
-
     agent = KISSAgent("rejected-billing")
-    with ScriptedOpenAIServer(counting) as server:
+    with ScriptedOpenAIServer(responder) as server:
         with pytest.raises(KISSError):
             agent.run(
                 model_name=_OPENROUTER_MODEL,
@@ -134,7 +123,7 @@ def _run_failing_agent(
                     **extra_config,
                 },
             )
-    return agent, len(calls)
+        return agent, len(server.requests)
 
 
 @pytest.mark.parametrize(
@@ -206,16 +195,7 @@ def _streamed_truncated_reply(request: Request) -> Reply:
 def test_streamed_truncated_response_is_billed() -> None:
     """The streaming Chat Completions path (token callback set) bills it too."""
     tokens: list[str] = []
-    calls: list[str] = []
-
-    def responder(request: Request) -> Reply:
-        """Stream a truncated answer first, then a streamed-or-plain finish."""
-        calls.append(request.path)
-        if len(calls) == 1:
-            return _streamed_truncated_reply(request)
-        return _finish_reply(request, {"cost": _FINISH_COST})
-
-    with ScriptedOpenAIServer(responder) as server:
+    with ScriptedOpenAIServer(_streamed_truncated_reply) as server:
         model = OpenAICompatibleModel(
             _OPENROUTER_MODEL,
             base_url=server.base_url,
@@ -226,6 +206,7 @@ def test_streamed_truncated_response_is_billed() -> None:
         with pytest.raises(KISSError, match="truncated"):
             model.generate()
         rejected = model.take_partial_usage_response()
+        assert len(server.requests) == 1
     assert model.extract_cost_from_response(rejected) == pytest.approx(_TRUNCATED_COST)
     assert model.extract_input_output_token_counts_from_response(rejected)[:2] == (700, 300)
     assert model.take_partial_usage_response() is None
@@ -240,11 +221,7 @@ def _incomplete_response_body() -> dict:
 
 
 def test_non_streamed_incomplete_responses_call_is_kept() -> None:
-    def responder(request: Request) -> Reply:
-        """Answer every Responses call with a truncated, billed body."""
-        return _truncated_reply(request)
-
-    with ScriptedOpenAIServer(responder) as server:
+    with ScriptedOpenAIServer(_truncated_reply) as server:
         model = OpenAICompatibleModel2(
             _OPENROUTER_MODEL, base_url=server.base_url, api_key="sk-test"
         )

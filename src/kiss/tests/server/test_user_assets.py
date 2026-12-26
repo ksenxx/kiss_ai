@@ -34,7 +34,16 @@ from kiss.tests.conftest import is_root, posix_only
 
 
 def test_ensure_my_injection_seeds_with_default_content(kiss_home: Path) -> None:
-    """When ``~/.kiss/MY_INJECTION.md`` is missing, write the default."""
+    """When ``~/.kiss/MY_INJECTION.md`` is missing, write the default: the test-first trick.
+
+    Locks in the user-facing default file content for the "Inject
+    instruction" panel (``test_inject_panel_order.py`` exercises the
+    full panel pipeline).
+    """
+    assert DEFAULT_MY_INJECTION == (
+        "## Trick\n\nWrite end-to-end 100% coverage tests for the feature first."
+        "  Then implement the feature.\n"
+    )
     result = _ensure_my_injection()
     expected = kiss_home / "MY_INJECTION.md"
     assert result == expected
@@ -82,21 +91,3 @@ def test_ensure_my_injection_falls_back_to_none_when_unwritable(
         assert _ensure_my_injection() is None
     finally:
         readonly_parent.chmod(0o700)
-
-
-def test_ensure_my_injection_default_is_the_test_first_trick(kiss_home: Path) -> None:
-    """``MY_INJECTION.md`` is auto-seeded on first read with the test-first trick.
-
-    Locks in the user-facing default file content for the "Inject
-    instruction" panel.  ``test_inject_panel_order.py`` exercises the
-    full panel pipeline; this test pins the helper contract that backs
-    it.
-    """
-    default_body = (
-        "Write end-to-end 100% coverage tests for the feature first."
-        "  Then implement the feature."
-    )
-    assert DEFAULT_MY_INJECTION == "## Trick\n\n" + default_body + "\n"
-    result = _ensure_my_injection()
-    assert result is not None
-    assert result.read_text() == DEFAULT_MY_INJECTION

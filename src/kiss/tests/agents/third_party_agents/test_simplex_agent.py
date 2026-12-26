@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gc
 import itertools
 import json
 import os
+import re
+import socket
 import stat
 import sys
 import threading
@@ -28,11 +31,16 @@ from typing import Any
 
 import pytest
 from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 from websockets.sync.server import Server, ServerConnection, serve
+from websockets.utils import accept_key
 
-from kiss.agents.third_party_agents._account_inbox import INBOX_FILE, sign_in_id
+from kiss.agents.third_party_agents._account_inbox import INBOX_FILE, account_inbox, sign_in_id
 from kiss.agents.third_party_agents._channel_agent_utils import (
     AccountDeletedError,
+    ChannelConfig,
+    ChannelRunner,
+    config_file_lock,
     load_channel_state,
     save_channel_state,
 )
@@ -40,9 +48,10 @@ from kiss.agents.third_party_agents.simplex.simplex_sea import (
     SimpleXAgent,
     SimpleXChannelBackend,
     _config,
+    _make_backend,
 )
 from kiss.tests.agents.third_party_agents.muse_test_utils import tools_by_name, wait_until
-from kiss.tests.server.pause import Pause, on_thread
+from kiss.tests.server.pause import Pause, Pauses, logged, on_thread
 
 _NEW_CHAT_ITEMS_EVENT: dict[str, Any] = {
     "resp": {
@@ -127,7 +136,7 @@ def _handler(conn: ServerConnection) -> None:
         cmd = frame["cmd"]
         if cmd == "/contacts":
             resp: dict[str, Any] = _CONTACTS_RESP
-        elif cmd.startswith("@'alice'"):
+        elif cmd.startswith(("@'alice' ", "#'team' ")):
             resp = _SEND_OK_RESP
         elif cmd == "/address":
             resp = _CMD_ERROR_RESP
@@ -141,24 +150,30 @@ def _handler(conn: ServerConnection) -> None:
 pytestmark = pytest.mark.usefixtures("isolated_kiss_home")
 
 
-@pytest.fixture
-def simplex_server() -> Iterator[str]:
-    """Start a real sync WebSocket server on a free port; yield its ws URL."""
-    server: Server = serve(_handler, "127.0.0.1", 0)
-    port = server.socket.getsockname()[1]
+@contextlib.contextmanager
+def _serve(handler: Callable[[ServerConnection], None], **options: Any) -> Iterator[str]:
+    """Run a real sync WebSocket server of *handler* on a free port; yield its ws URL."""
+    server: Server = serve(handler, "127.0.0.1", 0, **options)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"ws://127.0.0.1:{port}"
+        yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
     finally:
         server.shutdown()
         thread.join(timeout=5.0)
         assert not thread.is_alive(), "websocket server thread did not exit"
         if sys.platform != "win32":
             # websockets 15 ``Server.shutdown`` writes to its POSIX shutdown
-            # pipe but never closes it: two fds leaked per fixture use.
+            # pipe but never closes it: two fds leaked per server.
             os.close(server.shutdown_watcher)
             os.close(server.shutdown_notifier)
+
+
+@pytest.fixture
+def simplex_server() -> Iterator[str]:
+    """Start the CLI of :func:`_handler` on a free port; yield its ws URL."""
+    with _serve(_handler) as url:
+        yield url
 
 
 def _authenticate(agent: SimpleXAgent, ws_url: str) -> dict[str, Callable[..., str]]:
@@ -242,6 +257,9 @@ def test_end_to_end_over_real_websocket(simplex_server: str) -> None:
         # Send via the LLM tool to a known contact.
         sent = json.loads(tools["send_simplex_message"](contact="alice", text="hi alice"))
         assert sent == {"ok": True}
+        # A group is named as in the CLI's commands, and so is the chat of its messages.
+        sent = json.loads(tools["send_simplex_message"](contact="#team", text="hi team"))
+        assert sent == {"ok": True}
 
         # List contacts through the real /contacts round-trip.
         contacts = json.loads(tools["list_simplex_contacts"]())
@@ -264,7 +282,12 @@ def test_end_to_end_over_real_websocket(simplex_server: str) -> None:
 
         group = messages[1]
         assert group["user"] == "bob"
-        assert group["channel_id"] == "team"
+        assert group["channel_id"] == "#team"
+        backend.send_message(group["channel_id"], "the reply")  # reaches the group
+        # Before group ids had the ``#``: a bare name that is no contact names a group.
+        found = [backend.find_channel(name) for name in ("alice", "team", "#team")]
+        assert found == ["alice", "#team", "#team"]
+        backend.send_message("team", "a reply recorded then")  # @'team' fails, #'team' not
         assert group["thread_ts"] == "43"
 
         # Sent-direction items are never queued, and is_from_bot flags them.
@@ -296,17 +319,22 @@ def test_poll_filters_by_channel(simplex_server: str) -> None:
         # The server handler pushes newChatItems asynchronously after the WS
         # handshake, so retry the poll until the push has been queued.
         polled: list[dict[str, str]] = []
+        with account_inbox(_config) as inbox:  # kept before group ids had the ``#``
+            inbox.append({"channel_id": "team", "direction": "groupRcv", "text": "kept"})
 
-        def _polled_team_message() -> bool:
-            messages, _ = backend.poll_messages("team", "0", limit=10)
+        def _polled_team_messages() -> bool:
+            messages, _ = backend.poll_messages("#team", "0", limit=10)
             polled.extend(messages)
-            return bool(polled)
+            return len(polled) >= 2
 
-        assert wait_until(_polled_team_message, timeout=10.0)
-        assert [m["text"] for m in polled] == ["hi from group"]
+        assert wait_until(_polled_team_messages, timeout=10.0)
+        assert [(m["channel_id"], m["text"]) for m in polled] == [
+            ("#team", "kept"),
+            ("#team", "hi from group"),
+        ]
         # The direct message waits for the poll of its own chat's gateway.
         again, _ = backend.poll_messages("", "0", limit=10)
-        assert len(again) == 1 and again[0]["channel_id"] != "team"
+        assert len(again) == 1 and again[0]["channel_id"] == "alice"
     finally:
         backend.disconnect()
 
@@ -348,48 +376,46 @@ def _event(text: str) -> str:
 class _Cli:
     """A stand-in simplex-chat CLI, the handler of a real WebSocket server.
 
-    It pushes ``pushed`` numbered messages of alice to each new client,
-    ``pause`` seconds apart (``pushed=None``: until the client goes away),
-    and then answers every command with a contact list holding its ``name``.
+    It hangs up on its first ``hang_ups`` clients at once, pushes
+    ``pushed`` numbered messages of alice to each other new client,
+    ``pause`` seconds apart (``pushed=None``: until the client goes away
+    or ``stop`` is set), and then answers every command (kept in
+    ``commands``) with a contact list holding its ``name``.
     """
 
-    def __init__(self, name: str = "cli", pushed: int | None = 0, pause: float = 0.0) -> None:
+    def __init__(
+        self, name: str = "cli", pushed: int | None = 0, pause: float = 0.0, hang_ups: int = 0
+    ) -> None:
         self.name = name
         self.pushed = pushed
         self.pause = pause
+        self.hang_ups = hang_ups
         self.opened = 0
+        self._opening = threading.Lock()  # the server runs a thread per client
+        self.commands: list[str] = []
         self.closed = threading.Event()
+        self.stop = threading.Event()
 
     def __call__(self, conn: ServerConnection) -> None:
-        self.opened += 1
+        with self._opening:
+            self.opened += 1
+            hang_up = self.opened <= self.hang_ups
+        if hang_up:
+            return
         try:
             for n in itertools.count():
-                if n == self.pushed:
+                if n == self.pushed or self.stop.is_set():
                     break
                 conn.send(_event(str(n)))
                 time.sleep(self.pause)
             for raw in conn:
+                frame = json.loads(raw)
+                self.commands.append(frame["cmd"])
                 resp = {"type": "contactsList", "contacts": [{"localDisplayName": self.name}]}
-                conn.send(json.dumps({"corrId": json.loads(raw)["corrId"], "resp": resp}))
+                conn.send(json.dumps({"corrId": frame["corrId"], "resp": resp}))
         except ConnectionClosed:
             pass
         self.closed.set()
-
-
-@contextlib.contextmanager
-def _serve(cli: _Cli, **options: Any) -> Iterator[str]:
-    """Run *cli* on a free port and yield its ws URL (as ``simplex_server`` does)."""
-    server: Server = serve(cli, "127.0.0.1", 0, **options)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
-    finally:
-        server.shutdown()
-        thread.join(timeout=5.0)
-        if sys.platform != "win32":
-            os.close(server.shutdown_watcher)
-            os.close(server.shutdown_notifier)
 
 
 def _poll_one(backend: SimpleXChannelBackend, polled: list[dict[str, Any]]) -> None:
@@ -406,7 +432,8 @@ def test_a_cli_that_keeps_sending_cannot_hold_a_poll(pause: float) -> None:
     are in the account's inbox, where the backend of the next gateway
     tick (a new process) finds them, in order and without a gap.
     """
-    with _serve(_Cli(pushed=None, pause=pause)) as url:
+    cli = _Cli(pushed=None, pause=pause)
+    with _serve(cli) as url:
         _authenticate(SimpleXAgent(), url)
         backend = SimpleXChannelBackend()
         assert backend.connect() is True
@@ -415,17 +442,24 @@ def test_a_cli_that_keeps_sending_cannot_hold_a_poll(pause: float) -> None:
         poll.start()
         try:
             poll.join(timeout=10.0)
-            assert not poll.is_alive(), "the poll is still reading frames"
+            ended = not poll.is_alive()
         finally:
-            backend.disconnect()
+            cli.stop.set()  # a poll still reading has its socket's lock: let it end first
+            poll.join(timeout=10.0)
+            if not poll.is_alive():  # a wedged poll keeps the lock disconnect waits for
+                backend.disconnect()
+    assert ended, "the poll is still reading frames"
     later, _ = SimpleXChannelBackend().poll_messages("alice", "0", limit=1000)
     texts = [m["text"] for m in polled + later]
     assert len(polled) == 1 and later and texts == [str(n) for n in range(len(texts))]
 
 
-def _slow_handshake(conn: ServerConnection, request: Any) -> None:
-    """Hold the opening handshake long enough for two first commands to overlap."""
-    time.sleep(0.3)
+def _held_handshake(
+    entered: threading.Event, go: threading.Event, conn: ServerConnection, request: Any
+) -> None:
+    """Set *entered* and hold the opening handshake until *go* (10 s at most)."""
+    entered.set()
+    go.wait(10.0)
 
 
 def test_commands_share_one_socket_and_follow_the_endpoint() -> None:
@@ -439,15 +473,30 @@ def test_commands_share_one_socket_and_follow_the_endpoint() -> None:
     """
     first, second = _Cli("first", pushed=1), _Cli("second", pushed=1)
     inbox = _config.account_path(INBOX_FILE)
-    with _serve(first, process_request=_slow_handshake) as url_a, _serve(second) as url_b:
+    entered, go = threading.Event(), threading.Event()
+    held = functools.partial(_held_handshake, entered, go)
+    with (
+        _serve(first, process_request=held) as url_a,
+        _serve(second) as url_b,
+        contextlib.ExitStack() as cleanup,  # closes the sockets before the servers stop
+    ):
         agent = SimpleXAgent()
+        cleanup.callback(agent._backend.disconnect)
         tools = _authenticate(agent, url_a)
-        with ThreadPoolExecutor(2) as pool:
+        commands: list[dict[str, Any]] = []
+        send_code = SimpleXChannelBackend._send_cmd.__code__
+        with ThreadPoolExecutor(2) as pool, Pause(send_code, functools.partial(logged, commands)):
             together = [pool.submit(tools["list_simplex_contacts"]) for _ in range(2)]
+            try:  # the first command opens the socket while the second one waits for it
+                assert entered.wait(10.0), "no command opened a socket"
+                assert wait_until(lambda: len(commands) == 2, timeout=10.0)
+            finally:
+                go.set()
         assert [json.loads(f.result())["contacts"] for f in together] == [["first"], ["first"]]
         assert first.opened == 1
         assert inbox.exists()  # the message that ``first`` pushed
         old = SimpleXChannelBackend()
+        cleanup.callback(old.disconnect)
         old._use_endpoint(url_a, sign_in_id(_config))
 
         tools = _authenticate(agent, url_b)
@@ -466,6 +515,7 @@ def test_commands_share_one_socket_and_follow_the_endpoint() -> None:
         assert not inbox.exists()
         assert second.closed.wait(5.0)
         stray = SimpleXChannelBackend()
+        cleanup.callback(stray.disconnect)
         stray._use_endpoint(url_a, "")
         assert json.loads(stray.list_simplex_contacts())["contacts"] == ["first"]
         stray.disconnect()
@@ -481,21 +531,49 @@ def test_two_setups_leave_the_backend_on_the_stored_endpoint() -> None:
     """
     agent = SimpleXAgent()
     tool = tools_by_name(agent)["authenticate_simplex"]
+    urls = [f"ws://127.0.0.1:{port}" for port in (1, 2)]
+    results: dict[str, Any] = {}
     first, second = (
-        threading.Thread(target=tool, args=(f"ws://127.0.0.1:{port}",), daemon=True)
-        for port in (1, 2)
+        threading.Thread(target=_set_up, args=(tool, url, results), daemon=True) for url in urls
     )
-    code = SimpleXChannelBackend._use_endpoint.__code__
-    with Pause(code, functools.partial(on_thread, first)) as pause:
+    asked = threading.Event()
+    held = Pause(SimpleXChannelBackend._use_endpoint.__code__, functools.partial(on_thread, first))
+    with Pauses(held, _asking_for_sign_in_lock(second, asked)):
         first.start()
-        assert pause.paused.wait(10.0)
+        assert held.paused.wait(10.0)
         second.start()
-        second.join(1.0)  # it ends here only where the first setup is not one step
-        pause.release()
+        assert asked.wait(10.0), "the second setup never asked for the sign-in lock"
+        held.release()
         first.join(10.0)
         second.join(10.0)
     assert not first.is_alive() and not second.is_alive()
-    assert agent._backend._ws_url == (_config.load() or {})["ws_url"]
+    assert results == {url: {"ok": True, "message": "SimpleX Chat configured."} for url in urls}
+    assert agent._backend._ws_url == (_config.load() or {})["ws_url"] == urls[1]
+
+
+def _set_up(tool: Callable[[str], str], ws_url: str, results: dict[str, Any]) -> None:
+    """Run the setup *tool* for *ws_url* and keep what it returned under that URL."""
+    results[ws_url] = json.loads(tool(ws_url))
+
+
+def _asks_for_sign_in_lock(
+    thread: threading.Thread, asked: threading.Event, frame_locals: dict[str, Any]
+) -> bool:
+    """Note *thread* asking for the sign-in lock: a *matching* of :class:`Pause`."""
+    lock = _config.account_path("sign_in")
+    if threading.current_thread() is thread and frame_locals.get("path") == lock:
+        asked.set()
+    return False
+
+
+def _asking_for_sign_in_lock(thread: threading.Thread, asked: threading.Event) -> Pause:
+    """Return the :class:`Pause` that sets *asked* once *thread* asks for the sign-in lock.
+
+    The call is noted as it enters ``config_file_lock``, before it waits
+    for the lock that the other operation holds.
+    """
+    lock_code = config_file_lock.__wrapped__.__code__  # type: ignore[attr-defined]
+    return Pause(lock_code, functools.partial(_asks_for_sign_in_lock, thread, asked))
 
 
 def _stopped_tick(state_path: Path) -> list[dict[str, Any]]:
@@ -532,3 +610,187 @@ def test_a_stopped_tick_is_resumed_for_its_endpoint_alone(
     with _serve(_Cli()) as other:
         _authenticate(agent, other)
         assert _stopped_tick(state_path) == []
+
+
+def _is_closed(ws: Any) -> bool:
+    """Tell whether the WebSocket *ws* has seen its connection closed."""
+    return ws.state is State.CLOSED
+
+
+def test_a_connection_the_cli_closed_is_opened_again() -> None:
+    """The command that finds the socket closed fails, and the next one reconnects.
+
+    The closed socket was kept: every later command of the backend
+    failed although the CLI was listening again.
+    """
+    cli = _Cli(hang_ups=1)
+    with _serve(cli) as url:
+        backend = SimpleXChannelBackend()
+        backend._use_endpoint(url, "")
+        with backend._io_lock:
+            ws = backend._socket()
+        assert wait_until(functools.partial(_is_closed, ws), timeout=10.0)
+        failed = json.loads(backend.list_simplex_contacts())
+        assert failed["ok"] is False and "connection closed" in failed["error"]
+        assert json.loads(backend.list_simplex_contacts())["contacts"] == ["cli"]
+        assert cli.opened == 2
+        del backend, ws
+        gc.collect()  # a toolset is dropped without a disconnect: its socket goes with it
+        assert cli.closed.wait(5.0)
+
+
+def _answer_and_read_slowly(listener: socket.socket, done: threading.Event) -> None:
+    """Accept one client, complete its WebSocket handshake, then read 16 KiB at a time.
+
+    A client that does not come or end its handshake in 10 s, or ends it
+    early, or *done*, ends it.
+    """
+    deadline = time.monotonic() + 10.0
+    listener.settimeout(10.0)
+    conn, _ = listener.accept()
+    with conn:
+        request = b""
+        while b"\r\n\r\n" not in request:
+            left = deadline - time.monotonic()
+            if done.is_set() or left <= 0:
+                return
+            conn.settimeout(min(left, 0.1))
+            with contextlib.suppress(TimeoutError):
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                request += chunk
+        found = re.search(rb"sec-websocket-key: *(\S+)", request, re.IGNORECASE)
+        assert found is not None
+        conn.sendall(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\nSec-WebSocket-Accept: "
+            + accept_key(found.group(1).decode()).encode()
+            + b"\r\n\r\n"
+        )
+        conn.settimeout(0.015)
+        while not done.is_set():
+            with contextlib.suppress(TimeoutError):
+                if not conn.recv(16384):
+                    break
+            time.sleep(0.015)
+
+
+def test_a_cli_that_reads_slowly_cannot_hold_a_command() -> None:
+    """A write the CLI does not take in the command's timeout ends then and drops the socket.
+
+    The write had no deadline: it held the socket's lock, and the tool
+    call, as long as the CLI took a little now and then.
+    """
+    done = threading.Event()
+    backend = SimpleXChannelBackend()
+    errors: list[Exception] = []
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        cli = threading.Thread(target=_answer_and_read_slowly, args=(listener, done), daemon=True)
+        backend._use_endpoint(f"ws://127.0.0.1:{listener.getsockname()[1]}", "")
+        command = threading.Thread(
+            target=_record_error, args=(backend, "x" * (16 << 20), errors), daemon=True
+        )
+        cli.start()
+        if sys.platform == "win32":
+            # Winsock takes a whole write at once, whatever its size: the write that
+            # waits for the CLI is the next one, behind the bytes it has yet to read.
+            with pytest.raises(RuntimeError, match="response timeout"):
+                backend._send_cmd("x" * (16 << 20), timeout=0.5)
+        command.start()
+        try:
+            command.join(5.0)
+            # What the command did on its own: the CLI closing its end next ends it too.
+            ended, failed, ws = not command.is_alive(), list(errors), backend._ws
+        finally:
+            done.set()
+            cli.join(10.0)
+            command.join(10.0)
+    assert not cli.is_alive() and not command.is_alive()
+    assert ended, "the write is still blocked"
+    assert len(failed) == 1 and "connection closed" in str(failed[0])
+    assert ws is None
+
+
+def _record_error(backend: SimpleXChannelBackend, cmd: str, errors: list[Exception]) -> None:
+    """Send *cmd* with a short timeout and add what it raised to *errors*."""
+    try:
+        backend._send_cmd(cmd, timeout=0.5)
+    except RuntimeError as e:
+        errors.append(e)
+
+
+def test_an_inbox_that_cannot_keep_does_not_undo_a_command() -> None:
+    """A damaged inbox loses the pushed message, not the answer of the command."""
+    with _serve(_Cli(pushed=1)) as url:
+        agent = SimpleXAgent()
+        tools = _authenticate(agent, url)
+        _config.account_path(INBOX_FILE).write_text("not json", encoding="utf-8")
+        assert json.loads(tools["list_simplex_contacts"]()) == {"ok": True, "contacts": ["cli"]}
+        agent._backend.disconnect()
+
+
+def test_an_undelivered_reply_is_not_resent_through_another_cli(tmp_path: Path) -> None:
+    """A gateway resends a reply it could not send through the same CLI only."""
+    state_path = tmp_path / "gateway.json"
+    first, second = _Cli("first"), _Cli("second")
+    lost = {"channel_id": "alice", "thread_ts": "", "text": "lost", "created": time.time()}
+    with _serve(first) as url_a, _serve(second) as url_b:
+        agent = SimpleXAgent()
+        for url in (url_a, url_b):
+            _authenticate(agent, url)
+            state = load_channel_state(state_path)
+            state["ledger"] = [lost]
+            save_channel_state(state_path, state)
+            runner = ChannelRunner(_make_backend(), "", "SimpleX", state_path=state_path)
+            assert runner.run_once() == 0
+            assert load_channel_state(state_path)["ledger"] == []
+    assert first.commands == ["@'alice' (recovered reply) lost"]
+    assert second.commands == []
+
+
+def _tick(runner: ChannelRunner, ended: threading.Event) -> None:
+    """Run one gateway tick, which a sign-in replaced under it may end; then set *ended*."""
+    with contextlib.suppress(AccountDeletedError):
+        runner.run_once()
+    ended.set()
+
+
+def test_a_reply_is_not_resent_through_a_cli_set_up_while_a_tick_connects(
+    tmp_path: Path,
+) -> None:
+    """The tick that a new setup overtakes as it loads the configuration resends to the old CLI.
+
+    The tick read the old sign-in's id, then the new one's endpoint: the
+    reply recorded for the old CLI went to the new one.
+    """
+    state_path = tmp_path / "gateway.json"
+    first, second = _Cli("first"), _Cli("second")
+    lost = {"channel_id": "alice", "thread_ts": "", "text": "lost", "created": time.time()}
+    with _serve(first) as url_a, _serve(second) as url_b:
+        agent = SimpleXAgent()
+        _authenticate(agent, url_a)
+        assert ChannelRunner(_make_backend(), "", "SimpleX", state_path=state_path).run_once() == 0
+        state = load_channel_state(state_path)
+        state["ledger"] = [lost]
+        save_channel_state(state_path, state)
+        runner = ChannelRunner(_make_backend(), "", "SimpleX", state_path=state_path)
+        ended, asked = threading.Event(), threading.Event()
+        results: dict[str, Any] = {}
+        tick = threading.Thread(target=_tick, args=(runner, ended), daemon=True)
+        tool = tools_by_name(agent)["authenticate_simplex"]
+        setup = threading.Thread(target=_set_up, args=(tool, url_b, results), daemon=True)
+        held = Pause(ChannelConfig.load.__code__, functools.partial(on_thread, tick))
+        with Pauses(held, _asking_for_sign_in_lock(setup, asked)):
+            tick.start()
+            assert held.paused.wait(10.0)
+            setup.start()
+            assert asked.wait(10.0), "the setup never asked for the sign-in lock"
+            held.release()
+            tick.join(10.0)
+            setup.join(10.0)
+        assert not tick.is_alive() and not setup.is_alive()
+    assert ended.is_set() and results[url_b]["ok"] is True
+    assert agent._backend._ws_url == (_config.load() or {})["ws_url"] == url_b
+    assert "@'alice' (recovered reply) lost" in first.commands
+    assert second.commands == []

@@ -16,8 +16,8 @@ executor session's spend into ``agent.budget_used`` /
 ``$0.0000`` / 0 tokens for a task that had burned real money — the
 chat page showed "Cost $0.00".
 
-This test drives a real :class:`RelentlessAgent` against a real
-``ThreadingHTTPServer`` speaking the OpenAI chat-completions protocol.
+This test drives a real :class:`RelentlessAgent` against the scripted
+local chat-completions server (``local_model_server``).
 A registered tool raises ``KeyboardInterrupt`` on its second call —
 exactly how a stop surfaces mid-step (``KISSAgent``'s tool wrapper
 catches only ``(Exception, SystemExit)``, so the interrupt propagates
@@ -26,25 +26,25 @@ like the watchdog's injection). No mocks, patches, fakes, or doubles.
 
 from __future__ import annotations
 
-import ctypes
 import json
 import tempfile
 import threading
-import time
-from collections.abc import Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from kiss.agents.sorcar.relentless_agent import RelentlessAgent
 from kiss.core.models.model_info import calculate_cost
-from kiss.server.task_runner import _subtask_metrics
+from kiss.server.task_runner import _subtask_metrics, inject_keyboard_interrupt
+from kiss.tests.agents.sorcar.local_model_server import (
+    MODEL,
+    ScriptedHandler,
+    serve,
+    tool_call_body,
+)
 
 _PROMPT_TOKENS = 1000
 _COMPLETION_TOKENS = 100
-_MODEL = "gpt-4o-mini"
 
-_http_calls: dict[str, int] = {"count": 0}
 _poke_calls: dict[str, int] = {"count": 0}
 _lock = threading.Lock()
 
@@ -67,78 +67,15 @@ def poke() -> str:
     return "ok"
 
 
-def _poke_response() -> dict:
-    """A chat completion that calls the ``poke`` tool."""
-    return {
-        "id": "chatcmpl-poke",
-        "object": "chat.completion",
-        "model": _MODEL,
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "Poking.",
-                    "tool_calls": [
-                        {
-                            "id": "call_poke",
-                            "type": "function",
-                            "function": {"name": "poke", "arguments": "{}"},
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": _PROMPT_TOKENS,
-            "completion_tokens": _COMPLETION_TOKENS,
-            "total_tokens": _PROMPT_TOKENS + _COMPLETION_TOKENS,
-        },
-    }
-
-
-class _StopUsageHandler(BaseHTTPRequestHandler):
-    """Always answers with a ``poke`` tool call and counts the calls."""
-
-    def do_POST(self) -> None:  # noqa: N802
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length:
-            self.rfile.read(content_length)
-        with _lock:
-            _http_calls["count"] += 1
-        body = json.dumps(_poke_response()).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
-
-
-@pytest.fixture
-def stop_usage_server() -> Generator[str]:
-    """Start a real HTTP server and reset the per-test counters."""
-    with _lock:
-        _http_calls["count"] = 0
-        _poke_calls["count"] = 0
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _StopUsageHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
+def _call_body(name: str, arguments: dict[str, str]) -> bytes:
+    """A chat completion calling tool *name* with this module's token usage."""
+    return tool_call_body(name, arguments, _PROMPT_TOKENS, _COMPLETION_TOKENS)
 
 
 class TestStopPreservesUsageMetrics:
     """A ``KeyboardInterrupt`` exit must keep the run's real usage."""
 
-    def test_interrupt_keeps_cost_tokens_and_steps(
-        self, stop_usage_server: str
-    ) -> None:
+    def test_interrupt_keeps_cost_tokens_and_steps(self) -> None:
         """Interrupt the executor mid-run and verify the counters.
 
         The model answers every call with a ``poke`` tool call; the
@@ -149,33 +86,33 @@ class TestStopPreservesUsageMetrics:
         stopped task's ``result`` event and ``task_history`` row —
         must reflect both calls.
         """
-        agent = RelentlessAgent("stop-preserves-usage")
-        with tempfile.TemporaryDirectory() as td:
-            with pytest.raises(KeyboardInterrupt):
-                agent.run(
-                    model_name=_MODEL,
-                    prompt_template="Keep poking.",
-                    max_steps=50,
-                    max_budget=1.00,
-                    max_sub_sessions=1,
-                    work_dir=td,
-                    verbose=False,
-                    tools=[poke],
-                    model_config={
-                        "base_url": stop_usage_server,
-                        "api_key": "test-key",
-                    },
-                )
-
         with _lock:
-            http_calls = _http_calls["count"]
+            _poke_calls["count"] = 0
+        agent = RelentlessAgent("stop-preserves-usage")
+        with (
+            tempfile.TemporaryDirectory() as td,
+            serve([_call_body("poke", {})]) as (url, requests),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            agent.run(
+                model_name=MODEL,
+                prompt_template="Keep poking.",
+                max_steps=50,
+                max_budget=1.00,
+                max_sub_sessions=1,
+                work_dir=td,
+                verbose=False,
+                tools=[poke],
+                model_config={"base_url": url, "api_key": "test-key"},
+            )
+
+        http_calls = len(requests)
+        with _lock:
             poke_calls = _poke_calls["count"]
         assert poke_calls == 2, "the tool must have been interrupted mid-run"
         assert http_calls >= 2, "the executor must have made paid calls"
 
-        cost_per_call = calculate_cost(
-            _MODEL, _PROMPT_TOKENS, _COMPLETION_TOKENS
-        )
+        cost_per_call = calculate_cost(MODEL, _PROMPT_TOKENS, _COMPLETION_TOKENS)
         expected_cost = http_calls * cost_per_call
         expected_tokens = http_calls * (_PROMPT_TOKENS + _COMPLETION_TOKENS)
 
@@ -193,10 +130,6 @@ class TestStopPreservesUsageMetrics:
         assert steps >= 2, "both completed steps must be counted"
 
 
-_summarizer_started = threading.Event()
-_executor_http_calls: dict[str, int] = {"count": 0}
-
-
 def poke_forever() -> str:
     """No-op tool that always succeeds (keeps the executor looping).
 
@@ -206,133 +139,67 @@ def poke_forever() -> str:
     return "ok"
 
 
-def _poke_forever_response() -> dict:
-    """A chat completion that calls the ``poke_forever`` tool."""
-    return {
-        "id": "chatcmpl-poke-forever",
-        "object": "chat.completion",
-        "model": _MODEL,
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "Poking.",
-                    "tool_calls": [
-                        {
-                            "id": "call_poke_forever",
-                            "type": "function",
-                            "function": {
-                                "name": "poke_forever",
-                                "arguments": "{}",
-                            },
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": _PROMPT_TOKENS,
-            "completion_tokens": _COMPLETION_TOKENS,
-            "total_tokens": _PROMPT_TOKENS + _COMPLETION_TOKENS,
-        },
-    }
+class _StopDuringSummarizerHandler(ScriptedHandler):
+    """Executor calls loop on ``poke_forever``; the summarizer's call is parked.
 
+    The summarizer's request sets :attr:`started` and is answered only
+    once the test sets :attr:`release`: the test injects
+    ``KeyboardInterrupt`` while the agent thread waits for that reply,
+    and the interrupt materializes as the thread resumes running
+    bytecode, inside the summarizer's session.
 
-def _summarizer_finish_response() -> dict:
-    """``finish(result=...)`` (the summarizer's one tool) so the summarizer returns."""
-    args = json.dumps({"result": "summary-from-test"})
-    return {
-        "id": "chatcmpl-sum",
-        "object": "chat.completion",
-        "model": _MODEL,
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "call_fin",
-                            "type": "function",
-                            "function": {"name": "finish", "arguments": args},
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": _PROMPT_TOKENS,
-            "completion_tokens": _COMPLETION_TOKENS,
-            "total_tokens": _PROMPT_TOKENS + _COMPLETION_TOKENS,
-        },
-    }
-
-
-class _StopDuringSummarizerHandler(BaseHTTPRequestHandler):
-    """Executor calls loop on ``poke``; the summarizer call stalls.
-
-    The stall gives the test time to inject ``KeyboardInterrupt`` into
-    the agent thread while the summarizer is mid-request — the interrupt
-    materializes as soon as the thread resumes running bytecode, i.e.
-    inside the summarizer's session.
+    :attr:`gate` makes the handoff atomic: the test injects and sets
+    :attr:`release` under it, and the handler decides under it whether
+    its wait expired (:attr:`expired`, no reply), so an injection is
+    either made while the reply is still withheld or refused.
     """
 
+    started = threading.Event()
+    release = threading.Event()
+    expired = threading.Event()
+    gate = threading.Lock()
+
     def do_POST(self) -> None:  # noqa: N802
-        content_length = int(self.headers.get("Content-Length", 0))
-        body_bytes = self.rfile.read(content_length) if content_length else b""
-        is_summarizer = "Summarizer" in body_bytes.decode(errors="ignore")
-        if is_summarizer:
-            _summarizer_started.set()
-            time.sleep(1.2)
-            payload = _summarizer_finish_response()
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        cls = type(self)
+        with cls.lock:
+            cls.requests.append(json.loads(raw))
+        if b"Summarizer" in raw:
+            cls.started.set()
+            cls.release.wait(timeout=60)
+            with cls.gate:
+                if not cls.release.is_set():
+                    cls.expired.set()
+            if cls.expired.is_set():
+                self.close_connection = True
+                return
+            body = _call_body("finish", {"result": "summary-from-test"})
         else:
-            with _lock:
-                _executor_http_calls["count"] += 1
-            payload = _poke_forever_response()
-        body = json.dumps(payload).encode()
+            body = _call_body("poke_forever", {})
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
 
-
-@pytest.fixture
-def stop_during_summarizer_server() -> Generator[str]:
-    """Start a real HTTP server for the stop-during-summarizer test."""
-    _summarizer_started.clear()
-    with _lock:
-        _executor_http_calls["count"] = 0
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _StopDuringSummarizerHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
+def _is_summarizer(request: dict) -> bool:
+    """Whether a recorded request body is the summarizer's."""
+    return "Summarizer" in json.dumps(request)
 
 
 class TestStopDuringSummarizerPreservesUsage:
     """A stop landing in the failed-session summarizer keeps the spend."""
 
-    def test_interrupt_during_summarizer_keeps_executor_cost(
-        self, stop_during_summarizer_server: str
-    ) -> None:
-        """Inject the stop while the summarizer's model call is stalled.
+    def test_interrupt_during_summarizer_keeps_executor_cost(self) -> None:
+        """Inject the stop while the summarizer's model call is parked.
 
         With ``max_steps=3`` the executor exceeds its step limit, so
         ``perform_task`` enters the summarizer branch. The daemon's
         Stop watchdog injects ``KeyboardInterrupt`` into the agent
         thread with ``PyThreadState_SetAsyncExc`` — this test does
         exactly the same (no mocks) while the summarizer's HTTP call is
-        stalled server-side, so the interrupt lands inside the
+        parked server-side, so the interrupt lands inside the
         summarizer session. Before the fix, the FAILED executor
         session's spend was banked only after the summarizer returned,
         and the interrupt lost it: the stopped task reported only the
@@ -340,16 +207,25 @@ class TestStopDuringSummarizerPreservesUsage:
         """
         agent = RelentlessAgent("stop-during-summarizer")
         outcome: dict[str, BaseException | None] = {"exc": None}
-        thread_ids: dict[str, int] = {}
-        ready = threading.Event()
+        # Set under ``handler.gate``: an injection after it is refused.
+        worker_done = threading.Event()
+        # Fresh events per run: the class-level ones would stay set.
+        handler: type[_StopDuringSummarizerHandler] = type(
+            "Handler",
+            (_StopDuringSummarizerHandler,),
+            {
+                "started": threading.Event(),
+                "release": threading.Event(),
+                "expired": threading.Event(),
+                "gate": threading.Lock(),
+            },
+        )
 
-        def run_agent(td: str) -> None:
+        def run_agent(td: str, url: str) -> None:
             """Run the agent in a worker thread, capturing its exit."""
-            thread_ids["agent"] = threading.get_ident()
-            ready.set()
             try:
                 agent.run(
-                    model_name=_MODEL,
+                    model_name=MODEL,
                     prompt_template="Keep poking.",
                     max_steps=3,
                     max_budget=1.00,
@@ -357,44 +233,45 @@ class TestStopDuringSummarizerPreservesUsage:
                     work_dir=td,
                     verbose=False,
                     tools=[poke_forever],
-                    model_config={
-                        "base_url": stop_during_summarizer_server,
-                        "api_key": "test-key",
-                    },
+                    model_config={"base_url": url, "api_key": "test-key"},
                 )
             except BaseException as exc:  # noqa: BLE001 — capture for asserts
                 outcome["exc"] = exc
+            finally:
+                with handler.gate:
+                    worker_done.set()
 
-        with tempfile.TemporaryDirectory() as td:
-            worker = threading.Thread(target=run_agent, args=(td,))
+        with tempfile.TemporaryDirectory() as td, serve([], handler) as (url, requests):
+            worker = threading.Thread(target=run_agent, args=(td, url))
             worker.start()
-            assert ready.wait(timeout=10), "agent thread never started"
-            assert _summarizer_started.wait(timeout=60), (
-                "the summarizer never called the model — the test cannot "
-                "exercise the stop-during-summarizer path"
-            )
-            # The summarizer's HTTP call is stalled for another second;
-            # inject now, exactly like the daemon's stop watchdog.
-            time.sleep(0.1)
-            res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                ctypes.c_ulong(thread_ids["agent"]),
-                ctypes.py_object(KeyboardInterrupt),
-            )
-            assert res == 1, "async exception injection must hit one thread"
-            worker.join(timeout=60)
+            try:
+                assert handler.started.wait(timeout=60), (
+                    "the summarizer never called the model — the test cannot "
+                    "exercise the stop-during-summarizer path"
+                )
+                # The summarizer's reply waits for ``release``: inject now,
+                # exactly like the daemon's stop watchdog.  Under the gate
+                # the reply cannot be sent and the worker cannot finish.
+                assert worker.ident is not None
+                with handler.gate:
+                    assert not handler.expired.is_set(), "the summarizer gate expired"
+                    assert not worker_done.is_set(), "the worker finished early"
+                    res = inject_keyboard_interrupt(worker.ident)
+                    handler.release.set()
+                assert res == 1, "async exception injection must hit one thread"
+            finally:
+                handler.release.set()
+                worker.join(timeout=60)
             assert not worker.is_alive(), "agent thread must have exited"
 
         assert isinstance(outcome["exc"], KeyboardInterrupt), (
             f"the stop must unwind the agent, got {outcome['exc']!r}"
         )
 
-        with _lock:
-            executor_calls = _executor_http_calls["count"]
+        executor_calls = sum(1 for request in requests if not _is_summarizer(request))
         assert executor_calls >= 3, "the executor must have made paid calls"
 
-        cost_per_call = calculate_cost(
-            _MODEL, _PROMPT_TOKENS, _COMPLETION_TOKENS
-        )
+        cost_per_call = calculate_cost(MODEL, _PROMPT_TOKENS, _COMPLETION_TOKENS)
         executor_cost = executor_calls * cost_per_call
         # The failed session is banked BEFORE the summarizer runs, so
         # the interrupt cannot lose it. The summarizer's own partial

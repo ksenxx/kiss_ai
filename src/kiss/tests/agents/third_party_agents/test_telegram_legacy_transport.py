@@ -27,7 +27,9 @@ temp ``KISS_HOME``.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+import os
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -144,6 +146,42 @@ def test_make_backend_exits_without_config(
     with pytest.raises(SystemExit):
         _make_backend()
     assert "Not authenticated. Run: kiss-telegram -t 'authenticate'" in capsys.readouterr().out
+
+
+def _send_into(send: Callable[[str, str], str], path: str, result: list[str]) -> None:
+    """Append what *send* answers for *path* to chat 42 to *result*."""
+    result.append(send("42", path))
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="no FIFOs on Windows")
+def test_uploads_send_regular_files_and_refuse_a_fifo(
+    isolated_kiss_home: Path, api: BotApiServer, tmp_path: Path
+) -> None:
+    """A photo or document is sent from a regular file; a FIFO is refused without waiting.
+
+    Opening a FIFO for reading used to wait, with no timeout, for a
+    writer: the tool's thread hung inside ``open``.
+    """
+    _config.save({"bot_token": VALID_TOKEN})
+    backend = TelegramChannelBackend()
+    backend._api_base = api.base_url
+    assert backend.connect() is True
+    regular = tmp_path / "photo.png"
+    regular.write_bytes(b"\x89PNG")
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    for send in (backend.send_photo, backend.send_document):
+        assert json.loads(send("42", str(regular)))["ok"] is True
+        assert api.requests[-1]["headers"]["content-type"].startswith("multipart/form-data")
+        before = len(api.requests)
+        result: list[str] = []
+        # A daemon thread: one hung in open must not hold the test process at exit.
+        worker = threading.Thread(target=_send_into, args=(send, str(fifo), result), daemon=True)
+        worker.start()
+        worker.join(5)
+        assert not worker.is_alive()
+        assert json.loads(result[0]) == {"ok": False, "error": f"not a regular file: {fifo}"}
+        assert len(api.requests) == before
 
 
 def test_bot_adapter_multipart_and_error_envelopes(

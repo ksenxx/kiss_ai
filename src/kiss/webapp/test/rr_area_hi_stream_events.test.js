@@ -12,6 +12,10 @@
 // - I-R6: a pending bash-output flush frame (tState.bashRaf) must be
 //   CANCELLED when its panel closes (tool_call / tool_result), not just
 //   zeroed — an orphaned callback fires against the NEXT tool's panel.
+// - P260-1: the flush frames (thinking, words, Bash output) of a
+//   transcript that a clear, a replay or a welcome reset throws away,
+//   on screen or in a hidden tab, must be cancelled with it: run
+//   later, they would ask the daemon about the discarded panel's paths.
 
 'use strict';
 
@@ -23,6 +27,7 @@ const {
   fireTimers,
   queueRaf,
   readyTabId,
+  twoTabs,
 } = require('./simplify2_harness');
 
 // main.js showSpinner() arms the wait spinner 250 ms after a transcript
@@ -175,7 +180,52 @@ function testBashFlushFrameCancelled() {
   console.log('  ok - closing a bash panel cancels its pending flush frame');
 }
 
+/**
+ * Leave a thinking, a words and a Bash-output frame pending for tab
+ * *tabId*, the Bash output naming *path*.
+ * @returns {Array<number>} The ids of the frames left pending.
+ */
+function queueStreamFrames(win, raf, tabId, path) {
+  send(win, {type: 'tool_call', name: 'Bash', command: 'ls', tabId});
+  raf.run();
+  const before = new Set(raf.frames.map(f => f.id));
+  send(win, {type: 'system_output', text: path + '\n', tabId});
+  send(win, {type: 'thinking_start', tabId});
+  send(win, {type: 'thinking_delta', text: 'hmm', tabId});
+  send(win, {type: 'text_delta', text: 'words', tabId});
+  const queued = raf.frames.map(f => f.id).filter(id => !before.has(id));
+  assert.ok(queued.length >= 3, 'three stream frames are pending');
+  return queued;
+}
+
+function testDiscardedTranscriptCancelsItsFrames() {
+  const discards = [
+    ['clear on screen', true, tabId => ({type: 'clear', tabId})],
+    ['replay on screen', true, tabId => ({type: 'task_events', tabId, events: []})],
+    ['clear of a hidden tab', false, tabId => ({type: 'clear', tabId})],
+    ['replay of a hidden tab', false, tabId => ({type: 'task_events', tabId, events: []})],
+    ['welcome of a hidden tab', false, tabId => ({type: 'showWelcome', tabId})],
+  ];
+  for (const [label, onScreen, discard] of discards) {
+    const {win} = makePage();
+    const {first, second} = twoTabs(win);
+    const tabId = onScreen ? second : first;
+    const raf = queueRaf(win);
+    const path = '/tmp/p260/discarded.txt';
+    const queued = queueStreamFrames(win, raf, tabId, path);
+    send(win, discard(tabId));
+    assert.deepStrictEqual(
+      queued.filter(id => raf.frames.some(f => f.id === id)),
+      [],
+      label + ': the discarded transcript left its frames pending',
+    );
+    win.close();
+  }
+  console.log('  ok - a discarded transcript cancels its pending stream frames');
+}
+
 testVoiceMessagesDoNotDisturbTranscript();
 testBashFlushFrameCancelled();
+testDiscardedTranscriptCancelsItsFrames();
 console.log('rr_area_hi_stream_events: all tests passed');
 process.exit(0);

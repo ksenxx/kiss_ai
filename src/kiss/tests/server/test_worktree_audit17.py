@@ -39,205 +39,90 @@ BEFORE ``worktree_done`` is broadcast), and wires it into the
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
-from typing import Any, cast
+
+import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps
 from kiss.server import agent_state
-from kiss.server.server import AgentServer
+from kiss.tests.agents.sorcar.conftest import make_repo
 from kiss.tests.conftest import seed_worktree
+from kiss.tests.server.conftest import make_capturing_server
+from kiss.tests.server.worktree_helpers import seed_pending_worktree
+
+pytestmark = pytest.mark.usefixtures("clean_registry")
 
 
 def _register_state(
-    task_id: str,
-    tab_id: str,
-    agent: ChatSorcarAgent,
-    *,
-    is_task_active: bool = False,
-) -> agent_state.AgentState:
+    task_id: str, tab_id: str, agent: ChatSorcarAgent, *, is_task_active: bool = False,
+) -> None:
     """Register a server-owned AgentState for *tab_id* running *agent*."""
-    state = agent_state.AgentState(
-        task_id,
-        agent=agent,
-        tab_id=tab_id,
-        server_owned=True,
-        is_task_active=is_task_active,
+    agent_state.register(
+        agent_state.AgentState(
+            task_id,
+            agent=agent,
+            tab_id=tab_id,
+            server_owned=True,
+            is_task_active=is_task_active,
+        ),
     )
-    agent_state.register(state)
-    return state
 
 
-def _make_repo(path: Path) -> Path:
-    """Create a minimal git repo with one initial commit."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", str(path)], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        capture_output=True, check=True,
-    )
-    (path / "init.txt").write_text("init\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "init"],
-        capture_output=True, check=True,
-    )
-    return path
-
-
-def _create_wt(
-    repo: Path, branch: str, agent: ChatSorcarAgent,
-) -> GitWorktree:
-    """Create a real git worktree + branch and assign it to *agent*."""
-    slug = branch.replace("/", "_")
-    wt_dir = repo / ".kiss-worktrees" / slug
-    assert GitWorktreeOps.create(repo, branch, wt_dir)
-    GitWorktreeOps.save_original_branch(repo, branch, "main")
-    wt = GitWorktree(
-        repo_root=repo,
-        branch=branch,
-        original_branch="main",
-        wt_dir=wt_dir,
-    )
-    seed_worktree(agent, wt)
-    return wt
-
-
-class _RecordingPrinter:
-    """Concrete printer that records every broadcast call."""
-
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        self.events.append(event)
-
-
-class TestNewChatSimpleBroadcast:
+def test_new_chat_broadcasts_welcome_without_touching_the_agent(tmp_path: Path) -> None:
     """``_new_chat`` on a fresh tab id broadcasts ``showWelcome`` without
     touching the tab's agent.  (Earlier "refuse while a task is running"
     guards were removed because the frontend always mints a new tab id
     per ``newChat`` command, so the backend never observes a tab whose
     previous run is still active.)
     """
+    server, events = make_capturing_server()
+    server.work_dir = str(make_repo(tmp_path / "repo", {"init.txt": "init\n"}))
+    tab_id = "tab-bug71-ok"
+    agent = ChatSorcarAgent("Sorcar")
+    seed_worktree(agent, None)
+    _register_state("task-bug71-ok", tab_id, agent)
 
-    def test_new_chat_regression_allowed_when_no_task(
-        self, tmp_path: Path,
-    ) -> None:
-        """Regression: with no task active, ``showWelcome`` is still
-        broadcast for the tab."""
-        repo = _make_repo(tmp_path / "repo")
+    server._new_chat(tab_id)
 
-        server = AgentServer()
-        server.work_dir = str(repo)
-        printer = _RecordingPrinter()
-        server.printer = cast(Any, printer)
-
-        tab_id = "tab-bug71-ok"
-        agent = ChatSorcarAgent("Sorcar")
-        seed_worktree(agent, None)
-        state = _register_state("task-bug71-ok", tab_id, agent)
-        try:
-            server._new_chat(tab_id)
-            welcome = [
-                e for e in printer.events if e.get("type") == "showWelcome"
-            ]
-            assert welcome, (
-                "Regression: showWelcome must be broadcast when no task "
-                f"is active.  Events: {printer.events}"
-            )
-        finally:
-            agent_state.unregister(state.task_id, state)
+    assert [e.get("tabId") for e in events if e.get("type") == "showWelcome"] == [tab_id], (
+        f"Regression: showWelcome must be broadcast when no task is active.  Events: {events}"
+    )
 
 
-class TestBug72WorktreeActionDuringRunningTask:
-    """``_handle_worktree_action("merge"/"discard")`` must refuse while
-    the tab's own worktree task is still writing to ``wt_dir``."""
+@pytest.mark.parametrize(
+    ("action", "verb", "committed"),
+    [
+        ("merge", "merging", False),
+        ("discard", "discarding", False),
+        ("discard", "discarding", True),
+    ],
+    ids=["merge-uncommitted", "discard-uncommitted", "discard-committed"],
+)
+def test_worktree_action_refused_while_task_active(
+    tmp_path: Path, action: str, verb: str, committed: bool,
+) -> None:
+    """BUG-72 / RACE-3: merge or discard is refused while the tab's own task still runs.
 
-    def test_merge_refused_while_task_active(self, tmp_path: Path) -> None:
-        repo = _make_repo(tmp_path / "repo")
+    The task thread keeps ``is_task_active`` set through its whole
+    post-task cleanup, so a click arriving then must leave the
+    worktree, its directory and the agent's reference to it alone.
+    """
+    repo = make_repo(tmp_path / "repo", {"init.txt": "init\n"})
+    server, _events = make_capturing_server()
+    server.work_dir = str(repo)
+    tab_id = f"tab-bug72-{action}"
+    agent = ChatSorcarAgent("Sorcar")
+    wt = seed_pending_worktree(repo, f"kiss/wt-bug72-{action}", agent, commit=committed)
+    _register_state(f"task-bug72-{action}", tab_id, agent, is_task_active=True)
 
-        server = AgentServer()
-        server.work_dir = str(repo)
-        printer = _RecordingPrinter()
-        server.printer = cast(Any, printer)
+    result = server._handle_worktree_action(action, tab_id)
 
-        tab_id = "tab-bug72-merge"
-        agent = ChatSorcarAgent("Sorcar")
-        wt = _create_wt(repo, "kiss/wt-bug72m-1", agent)
-
-        state = _register_state(
-            "task-bug72-merge", tab_id, agent, is_task_active=True,
-        )
-        assert wt.wt_dir.exists()
-
-        try:
-            result = server._handle_worktree_action("merge", tab_id)
-        finally:
-            agent_state.unregister(state.task_id, state)
-
-        assert result["success"] is False, (
-            "BUG-72: merge must be refused while a worktree task is "
-            f"running.  result={result}"
-        )
-        assert "running" in result["message"].lower() or \
-               "task" in result["message"].lower(), (
-            "BUG-72: merge refusal message should mention running "
-            f"task.  result={result}"
-        )
-
-        assert agent._wt is not None, (
-            "BUG-72: agent.merge() executed and cleared the worktree "
-            "reference despite the task still running."
-        )
-        assert wt.wt_dir.exists(), (
-            "BUG-72: wt_dir was removed by agent.merge() mid-write."
-        )
-
-    def test_discard_refused_while_task_active(
-        self, tmp_path: Path,
-    ) -> None:
-        repo = _make_repo(tmp_path / "repo")
-
-        server = AgentServer()
-        server.work_dir = str(repo)
-        printer = _RecordingPrinter()
-        server.printer = cast(Any, printer)
-
-        tab_id = "tab-bug72-discard"
-        agent = ChatSorcarAgent("Sorcar")
-        wt = _create_wt(repo, "kiss/wt-bug72d-1", agent)
-
-        state = _register_state(
-            "task-bug72-discard", tab_id, agent, is_task_active=True,
-        )
-        assert wt.wt_dir.exists()
-
-        try:
-            result = server._handle_worktree_action("discard", tab_id)
-        finally:
-            agent_state.unregister(state.task_id, state)
-
-        assert result["success"] is False, (
-            "BUG-72: discard must be refused while a worktree task "
-            f"is running.  result={result}"
-        )
-        assert "running" in result["message"].lower() or \
-               "task" in result["message"].lower(), (
-            "BUG-72: discard refusal message should mention running "
-            f"task.  result={result}"
-        )
-
-        assert agent._wt is not None, (
-            "BUG-72: agent.discard() executed and cleared the worktree."
-        )
-        assert wt.wt_dir.exists(), (
-            "BUG-72: wt_dir was removed by agent.discard() mid-write."
-        )
+    assert result == {
+        "success": False,
+        "message": (
+            "A task is still running on this tab. "
+            f"Wait for it to finish (or stop it) before {verb}."
+        ),
+    }
+    assert agent._wt is wt, f"BUG-72: {action} replaced the worktree despite the refusal"
+    assert wt.wt_dir.is_dir(), f"BUG-72: wt_dir was removed by {action} mid-write"

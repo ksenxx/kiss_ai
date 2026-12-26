@@ -22,6 +22,8 @@ requires_claude_cli = pytest.mark.skipif(not _has_claude, reason="claude CLI not
 
 
 @requires_claude_cli
+@pytest.mark.live_cli
+@pytest.mark.usefixtures("claude_live_billing")
 class TestCCModelFinishIntegration:
     """Verify cc/ models can call finish() and produce valid YAML."""
 
@@ -31,7 +33,7 @@ class TestCCModelFinishIntegration:
         m = ClaudeCodeModel("cc/haiku")
         m.initialize(
             "Call the finish function with success=True and "
-            'summary="task done". Do NOT call any other function.'
+            'summary_in_html="task done". Do NOT call any other function.'
         )
         calls, _content, _response = m.generate_and_process_with_tools(
             {"finish": finish}
@@ -52,7 +54,7 @@ class TestCCModelFinishIntegration:
 
         assert isinstance(parsed["success"], bool)
         assert isinstance(parsed["is_continue"], bool)
-        assert isinstance(parsed["summary"], str)
+        assert "task done" in parsed["summary"], parsed  # wrapped in HTML
 
     @pytest.mark.timeout(120)
     def test_finish_without_is_continue_still_works(self) -> None:
@@ -60,7 +62,7 @@ class TestCCModelFinishIntegration:
         m = ClaudeCodeModel("cc/haiku")
         m.initialize(
             "Call the finish function with success=True and "
-            'summary="done". Do NOT pass is_continue. '
+            'summary_in_html="done". Do NOT pass is_continue. '
             "Do NOT call any other function."
         )
         calls, _content, _response = m.generate_and_process_with_tools(
@@ -70,13 +72,15 @@ class TestCCModelFinishIntegration:
         finish_calls = [c for c in calls if c["name"] == "finish"]
         assert finish_calls, f"Expected a finish() call, got: {calls}"
 
-        args = finish_calls[0]["arguments"]
+        args = dict(finish_calls[0]["arguments"])
+        args.pop("is_continue", None)  # the model may pass it anyway
         result = finish(**args)
         parsed = yaml.safe_load(result)
         assert isinstance(parsed, dict)
         assert "success" in parsed
         assert "is_continue" in parsed
         assert parsed["is_continue"] is False
+        assert "done" in parsed["summary"], parsed  # the requested summary, kept
 
 
 def main() -> None:

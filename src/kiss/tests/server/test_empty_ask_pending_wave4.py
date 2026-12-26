@@ -65,8 +65,11 @@ class EmptyAskIsPendingTest(TwoClientHarness):
 
     def tearDown(self) -> None:
         self.stop.set()
-        self.worker.join(timeout=5)
-        super().tearDown()
+        try:
+            if self.worker.ident is not None:
+                self.worker.join(timeout=5)
+        finally:
+            super().tearDown()
 
     def _ask_in_a_tool_call(self) -> None:
         """Play the task's worker thread: ask an empty question in an ``ask_user_question`` call."""

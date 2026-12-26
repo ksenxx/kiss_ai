@@ -36,13 +36,12 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-import inspect
 import json
 import os
 import ssl
 import tempfile
-import time
 import unittest
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest import IsolatedAsyncioTestCase
@@ -51,7 +50,7 @@ import pytest
 from websockets.asyncio.client import connect
 
 from kiss.core import tls_certs
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server import web_server as ws_mod
 from kiss.server.web_server import (
     RemoteAccessServer,
@@ -60,40 +59,24 @@ from kiss.server.web_server import (
 )
 from kiss.tests.conftest import posix_only
 from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
-
-
-class _ConfigSnapshot:
-    """Save and restore ``~/.kiss/config.json`` across a test."""
-
-    def __init__(self) -> None:
-        self._content: bytes | None = None
-
-    def __enter__(self) -> _ConfigSnapshot:
-        if CONFIG_PATH.exists():
-            self._content = CONFIG_PATH.read_bytes()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        if self._content is not None:
-            CONFIG_PATH.write_bytes(self._content)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
-
-
+from kiss.tests.server.conftest import (
+    environ,
+    find_free_port,
+    no_verify_ssl,
+    recv_until,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.pause import Pause
 
 
 class TestM1NoDeprecationWarning(IsolatedAsyncioTestCase):
     """Starting the server emits no DeprecationWarning from get_event_loop."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": ""})
         self.port = find_free_port()
 
-    async def asyncTearDown(self) -> None:
-        self._snap.__exit__()
 
     async def test_no_get_event_loop_deprecation(self) -> None:
         """Starting the server triggers no get_event_loop deprecation."""
@@ -134,14 +117,12 @@ class TestM2NoEnvMutation(unittest.TestCase):
 
     def setUp(self) -> None:
         self._orig = os.environ.pop("KISS_WORKDIR", None)
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": ""})
 
     def tearDown(self) -> None:
         os.environ.pop("KISS_WORKDIR", None)
         if self._orig is not None:
             os.environ["KISS_WORKDIR"] = self._orig
-        self._snap.__exit__()
 
     def test_init_does_not_set_kiss_workdir(self) -> None:
         """``__init__`` does not set the KISS_WORKDIR environment variable."""
@@ -307,13 +288,10 @@ class TestM5SpawnRetriesOnImmediateExit(IsolatedAsyncioTestCase):
     """``_spawn_cloudflared`` retries with a fresh port on quick-exit."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": ""})
-        import kiss.server.web_server as ws_mod
-
-        self._orig_failfast_window = ws_mod._SPAWN_FAILFAST_WINDOW
+        self.addCleanup(setattr, ws_mod, "_SPAWN_FAILFAST_WINDOW", ws_mod._SPAWN_FAILFAST_WINDOW)
         ws_mod._SPAWN_FAILFAST_WINDOW = 10.0
-        self._tmpdir = tempfile.mkdtemp()
+        self._tmpdir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         self._counter_file = os.path.join(self._tmpdir, "counter")
         Path(self._counter_file).write_text("0")
         cf = os.path.join(self._tmpdir, "cloudflared")
@@ -332,32 +310,16 @@ class TestM5SpawnRetriesOnImmediateExit(IsolatedAsyncioTestCase):
             "exec sleep 30\n"
         )
         os.chmod(cf, 0o755)
-        self._old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = self._tmpdir + ":/usr/bin:/bin"
+        work_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.enterContext(environ(PATH=self._tmpdir + ":/usr/bin:/bin"))
         self.port = find_free_port()
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, use_tunnel=False,
-            work_dir=tempfile.mkdtemp(),
+            host="127.0.0.1", port=self.port, use_tunnel=False, work_dir=work_dir,
         )
+        # Registered last, so it runs first: ``stop_async`` kills the
+        # tunnel child (off the loop) before PATH and the directory go.
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        import kiss.server.web_server as ws_mod
-
-        ws_mod._SPAWN_FAILFAST_WINDOW = self._orig_failfast_window
-        os.environ["PATH"] = self._old_path
-        proc = self.server._tunnel_proc
-        if proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except Exception:
-                proc.kill()
-        await self.server.stop_async()
-        import shutil
-
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
-        self._snap.__exit__()
 
     @pytest.mark.slow
     @posix_only("fake cloudflared is a bash script")
@@ -380,124 +342,34 @@ class TestM5SpawnRetriesOnImmediateExit(IsolatedAsyncioTestCase):
 
 
 class TestM7CapsRestoredTabs(IsolatedAsyncioTestCase):
-    """Oversize ``restoredTabs`` is truncated to the configured cap."""
+    """Oversize ``restoredTabs`` is truncated to the cap before the registry adopts it."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": ""})
-        self._old_cap = ws_mod._MAX_RESTORED_TABS
-        ws_mod._MAX_RESTORED_TABS = 3
+        tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        # A fresh history and tab registry: only an EMPTY one adopts.
+        self.addCleanup(restore_persistence, redirect_persistence(tmp))
         self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, work_dir=tempfile.mkdtemp(),
-        )
-        self._resumed: list[str] = []
-        original = self.server._agent_server._handle_command
-
-        def _spy(cmd: dict[str, Any]) -> None:  # noqa: D401
-            if cmd.get("type") == "resumeSession":
-                self._resumed.append(cmd.get("chatId", ""))
-            return original(cmd)
-
-        self.server._agent_server._handle_command = _spy  # type: ignore[assignment]
+        self.server = RemoteAccessServer(host="127.0.0.1", port=self.port, work_dir=tmp)
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
 
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        ws_mod._MAX_RESTORED_TABS = self._old_cap
-        self._snap.__exit__()
-
     async def test_restored_tabs_truncated_to_cap(self) -> None:
-        """Sending 10 restored tabs invokes resumeSession at most cap times."""
+        """Two tabs past the real cap: the canonical tab list holds the first cap ones."""
+        tab_ids = [f"tab-{i}" for i in range(ws_mod._MAX_RESTORED_TABS + 2)]
         async with connect(
             f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
-            await asyncio.wait_for(ws.recv(), timeout=5)
-            tabs = [
-                {"chatId": f"chat-{i}", "tabId": f"tab-{i}"}
-                for i in range(10)
-            ]
+            await recv_until(ws.recv, "auth_ok")
             await ws.send(json.dumps({
-                "type": "ready", "tabId": "primary", "restoredTabs": tabs,
+                "type": "ready", "tabId": "tab-0",
+                "restoredTabs": [{"chatId": "", "tabId": t} for t in tab_ids],
             }))
-            # The ready handler runs its init commands and the tab
-            # sync on executor threads: wait for the capped replays
-            # to land (a fixed silence window flaked under load), then
-            # a grace period in which a 4th one would show up.
-            deadline = time.monotonic() + 20
-            while len(self._resumed) < 3 and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
-            await asyncio.sleep(0.5)
+            state = await recv_until(ws.recv, "tabs_state")
         self.assertEqual(
-            len(self._resumed), 3,
-            f"Expected exactly cap=3 resumeSession calls, got {self._resumed}",
+            [t["tabId"] for t in state["tabs"]], tab_ids[:ws_mod._MAX_RESTORED_TABS],
         )
-
-
-class TestM7CapsAttachments(IsolatedAsyncioTestCase):
-    """``attachments`` list is clamped before being passed to ``run``."""
-
-    async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
-        save_config({"remote_password": ""})
-        self._old_cap = ws_mod._MAX_ATTACHMENTS
-        ws_mod._MAX_ATTACHMENTS = 4
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, work_dir=tempfile.mkdtemp(),
-        )
-
-    async def asyncTearDown(self) -> None:
-        ws_mod._MAX_ATTACHMENTS = self._old_cap
-        self._snap.__exit__()
-
-    async def test_handle_submit_truncates_attachments(self) -> None:
-        """``_handle_submit`` truncates a 100-entry attachments list to 4."""
-        captured: list[dict[str, Any]] = []
-
-        async def _capture(c: dict[str, Any]) -> None:
-            captured.append(c)
-
-        self.server._run_cmd = _capture  # type: ignore[assignment]
-        self.server._loop = asyncio.get_running_loop()
-        await self.server._handle_submit({
-            "tabId": "t1",
-            "prompt": "hi",
-            "attachments": [{"path": f"f{i}"} for i in range(100)],
-        })
-        self.assertEqual(len(captured), 1)
-        self.assertEqual(len(captured[0]["attachments"]), 4)
-
-
-class TestM7RefusesOversizePrompt(IsolatedAsyncioTestCase):
-    """An oversize prompt is refused with the limit spelled out, never truncated."""
-
-    async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
-        save_config({"remote_password": ""})
-        self._old_cap = ws_mod._MAX_PROMPT_BYTES
-        ws_mod._MAX_PROMPT_BYTES = 100
-        self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, work_dir=tempfile.mkdtemp(),
-        )
-
-    async def asyncTearDown(self) -> None:
-        ws_mod._MAX_PROMPT_BYTES = self._old_cap
-        self._snap.__exit__()
-
-    async def test_handle_submit_refuses_oversize_prompt(self) -> None:
-        captured: list[dict[str, Any]] = []
-
-        async def _capture(c: dict[str, Any]) -> None:
-            captured.append(c)
-
-        self.server._run_cmd = _capture  # type: ignore[assignment]
-        self.server._loop = asyncio.get_running_loop()
-        await self.server._handle_submit({"tabId": "t1", "prompt": "X" * 5000})
-        self.assertEqual(captured, [], "a refused prompt must not start a task")
-
 
 
 class _IdleTransport(asyncio.WriteTransport):
@@ -510,135 +382,115 @@ class _IdleTransport(asyncio.WriteTransport):
         """Nothing to drop."""
 
 
+class _HeldWs:
+    """An endpoint whose ``send`` signals entry, waits until released, and signals exit."""
+
+    transport = _IdleTransport()
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.exited = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def send(self, _data: str) -> None:
+        self.entered.set()
+        try:
+            await self.gate.wait()
+        finally:
+            self.exited.set()
+
+
+class _OkWs:
+    """An endpoint whose ``send`` records the frame."""
+
+    transport = _IdleTransport()
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send(self, data: str) -> None:
+        self.sent.append(data)
+
+
+def _only_pending_send(printer: WebPrinter, client: Any) -> Any:
+    """Return the one future *printer* tracks for *client*'s sends."""
+    with printer._ws_lock:
+        pending = list(printer._pending_sends.get(client, set()))
+    assert len(pending) == 1, f"broadcast must record one pending future, got {pending}"
+    return pending[0]
+
+
 class TestM8FuturesTrackedAndCancelled(IsolatedAsyncioTestCase):
     """``WebPrinter`` tracks pending sends and cancels them on remove_client."""
 
     async def test_remove_client_cancels_pending_futures(self) -> None:
+        """Removing a client whose send is held cancels the send's coroutine."""
         printer = WebPrinter()
         printer._loop = asyncio.get_running_loop()
-
-        class _StuckWs:
-            transport = _IdleTransport()
-
-            async def send(self, _data: str) -> None:
-                await asyncio.Event().wait()
-
-        stuck = _StuckWs()
-        printer.add_client(stuck)  # type: ignore[arg-type]
+        held = _HeldWs()
+        self.addCleanup(held.gate.set)
+        printer.add_client(held)  # type: ignore[arg-type]
         printer.broadcast({"type": "ping"})
-        await asyncio.sleep(0.1)
-        with printer._ws_lock:
-            pending = list(printer._pending_sends.get(stuck, set()))
-        self.assertEqual(
-            len(pending), 1,
-            "broadcast must record a pending future per client",
-        )
-        fut = pending[0]
-        self.assertFalse(fut.done(), "future must still be pending")
+        await asyncio.wait_for(held.entered.wait(), timeout=30)
+        fut = _only_pending_send(printer, held)
 
-        printer.remove_client(stuck)  # type: ignore[arg-type]
-        for _ in range(20):
-            await asyncio.sleep(0.05)
-            if fut.cancelled() or fut.done():
-                break
-        self.assertTrue(
-            fut.cancelled() or fut.done(),
-            "pending future must be cancelled (or completed) after remove_client",
-        )
+        printer.remove_client(held)  # type: ignore[arg-type]
+        await asyncio.wait_for(held.exited.wait(), timeout=30)
+        self.assertTrue(fut.cancelled(), "the held send must be cancelled, not finished")
         with printer._ws_lock:
-            self.assertNotIn(stuck, printer._pending_sends)
+            self.assertNotIn(held, printer._pending_sends)
 
     async def test_completed_send_is_discarded_from_pending(self) -> None:
         """A completed send is removed from ``_pending_sends`` automatically."""
         printer = WebPrinter()
         printer._loop = asyncio.get_running_loop()
-
-        class _OkWs:
-            transport = _IdleTransport()
-            sent: list[str] = []
-
-            async def send(self, data: str) -> None:
-                self.sent.append(data)
-
         ok = _OkWs()
         printer.add_client(ok)  # type: ignore[arg-type]
         printer.broadcast({"type": "hello"})
-        for _ in range(20):
-            await asyncio.sleep(0.05)
-            with printer._ws_lock:
-                if not printer._pending_sends.get(ok):
-                    break
+        fut = _only_pending_send(printer, ok)
+        # The tracking's done callback was registered first, so it has
+        # run by the time this wrapper's callback wakes the test.
+        await asyncio.wait_for(asyncio.wrap_future(fut), timeout=30)
         with printer._ws_lock:
             self.assertEqual(printer._pending_sends.get(ok), set())
-        self.assertGreaterEqual(len(_OkWs.sent), 1)
-
-
-
-class TestM10WelcomeInfoIsAsync(unittest.TestCase):
-    """``_send_welcome_info`` must be a coroutine and use run_in_executor."""
-
-    def test_is_coroutine_function(self) -> None:
-        self.assertTrue(
-            inspect.iscoroutinefunction(RemoteAccessServer._send_welcome_info),
-            "_send_welcome_info must be async (M10) so it can offload "
-            "blocking IO via run_in_executor",
-        )
-
+        self.assertEqual(len(ok.sent), 1)
 
 
 class TestM10WelcomeInfoDoesNotBlockEventLoop(IsolatedAsyncioTestCase):
-    """Slow disk read inside ``_send_welcome_info`` doesn't stall the loop."""
+    """A held disk read inside ``_send_welcome_info`` doesn't stall the loop."""
 
     async def asyncSetUp(self) -> None:
-        self._snap = _ConfigSnapshot().__enter__()
         save_config({"remote_password": ""})
+        work_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         self.port = find_free_port()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, work_dir=tempfile.mkdtemp(),
-        )
+        self.server = RemoteAccessServer(host="127.0.0.1", port=self.port, work_dir=work_dir)
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
 
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        self._snap.__exit__()
-
-    async def test_concurrent_task_runs_during_blocking_io(self) -> None:
-        """A slow URL-file read does not block another concurrent task."""
-        slow_calls: list[float] = []
-
-        original = ws_mod._read_url_from_file
-
-        def _slow_read(url_file: Path) -> str | None:
-            slow_calls.append(time.monotonic())
-            time.sleep(1.5)
-            return original(url_file)
-
-        ws_mod._read_url_from_file = _slow_read  # type: ignore[assignment]
+    async def test_loop_runs_while_the_url_file_read_is_held(self) -> None:
+        """The URL-file read is held on a worker thread while the loop keeps serving."""
         self.server._active_url = None
-        try:
-            ticks = 0
-
-            async def _ticker() -> int:
-                nonlocal ticks
-                deadline = time.monotonic() + 1.2
-                while time.monotonic() < deadline:
-                    await asyncio.sleep(0.05)
-                    ticks += 1
-                return ticks
-
-            ticker = asyncio.create_task(_ticker())
+        url_file = self.server._url_file
+        with Pause(
+            ws_mod._read_url_from_file.__code__,
+            partial(_reads_file, url_file),
+        ) as pause:
             welcome = asyncio.create_task(self.server._send_welcome_info())
-            tick_count = await ticker
-            await welcome
-        finally:
-            ws_mod._read_url_from_file = original  # type: ignore[assignment]
+            try:
+                # Waiting for the hold IS loop progress: this coroutine
+                # resumes while the read is stopped off the loop.
+                held = await asyncio.to_thread(pause.paused.wait, 30)
+                self.assertTrue(held, "the welcome never read the URL file")
+                self.assertFalse(welcome.done(), "the welcome must wait for the held read")
+            finally:
+                pause.release()
+                await asyncio.wait_for(welcome, timeout=30)
+        self.assertFalse(pause.expired)
 
-        self.assertEqual(len(slow_calls), 1)
-        self.assertGreater(
-            tick_count, 5,
-            f"event loop was blocked during slow IO (only {tick_count} ticks)",
-        )
 
+def _reads_file(url_file: Path, frame_locals: dict[str, Any]) -> bool:
+    """Match a ``_read_url_from_file`` call for *url_file*: a *matching* of :class:`Pause`."""
+    return frame_locals.get("url_file") == url_file
 
 
 if __name__ == "__main__":

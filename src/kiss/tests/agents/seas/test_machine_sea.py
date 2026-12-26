@@ -31,7 +31,7 @@ from kiss.agents.seas.machine import machine_sea as sea
 from kiss.agents.seas.machine.machine_sea import MachineSea
 from kiss.agents.sorcar import machine_channel, sea_commands
 from kiss.agents.sorcar import machines as mach
-from kiss.server import machine_specs
+from kiss.server import machine_specs, users
 from kiss.server.web_server import _get_local_ips
 from kiss.tests.agents.seas.conftest import run_sea
 from kiss.tests.agents.seas.sea_contract import (
@@ -42,7 +42,8 @@ from kiss.tests.agents.seas.sea_contract import (
 )
 from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
 from kiss.tests.link_stand_in import stand_in
-from kiss.tests.remote_daemon import RemoteDaemon, start_remote_daemon
+from kiss.tests.remote_daemon import RemoteDaemon, require_test_home, start_remote_daemon
+from kiss.tests.server.conftest import sign_in
 from kiss.tests.ssh_server import SSHD, SshServer, start_sshd
 
 # Every test starts with no registered machine (conftest ``empty_machines``).
@@ -112,19 +113,18 @@ def _scripted_pong(
 
 
 def test_sea_methods_follow_the_contract() -> None:
-    """A worker with no built-in tools, the four registry tools, a $1 budget."""
+    """A worker with no built-in tools, the three registry tools, a $1 budget."""
     agent = MachineSea()
     assert_worker_contract(
         sea, agent, {"tool_profile": "none", "locked": ["tool_profile"], "max_budget": 1.0}
     )
     assert agent.system_prompt("ASSEMBLED") == sea.SYSTEM_PROMPT
-    registry_tools = [sea.machine_add, sea.machine_remove, sea.machine_rename, sea.machine_list]
+    registry_tools = [sea.machine_add, sea.machine_remove, sea.machine_list]
     assert agent.tools([]) == registry_tools
     assert agent.tools([print]) == [print, *registry_tools]
     assert "/machine add user@host" in agent.description()
     assert "/machine add <name> <https://url> <password>" in agent.description()
-    assert "/machine rename <name> <new name>" in agent.description()
-    assert "`rename <name> <new name>`" in sea.SYSTEM_PROMPT
+    assert "rename" not in agent.description()
 
 
 def test_tools_add_list_and_remove_against_a_real_daemon(remote: RemoteDaemon) -> None:
@@ -145,25 +145,21 @@ def test_tools_add_list_and_remove_against_a_real_daemon(remote: RemoteDaemon) -
     assert re.search(
         rf"  reachable  {REMOTE_CORES} cores, [\d.]+ [KMGTP]iB RAM, [\d.]+ [KMGTP]iB disk$", listed,
     ), listed
-    assert mach.ping_machine(box, specs=True)["specs"] == _remote_specs()
+    asker = {"user": users.owner_now(), "isOwner": True}
+    assert mach.ping_machine(box, specs=True, asker=asker)["specs"] == _remote_specs()
     assert "specs" not in mach.ping_machine(box)
     assert mach.machine_status(box) == "reachable"
-    # A rename is this machine's alone: the entry keeps its address and its key.
-    assert sea.machine_rename("other", "lab") == (
-        "Not renamed: No machine named 'other' is registered"
+    # Neither an old command nor another add of the same daemon can change its name.
+    with pytest.raises(sea_commands.SeaError, match="Registered machines cannot be renamed"):
+        sea_commands.evaluate_sea([MachineSea()], "rename box lab")
+    assert sea.machine_add("lab", remote.url, "pw") == (
+        "Not registered: This machine is already registered as 'box'. "
+        "Registered machines cannot be renamed."
     )
-    assert sea.machine_rename("box", "not a name").startswith(
-        "Not renamed: Invalid machine name 'not a name'"
-    )
-    assert sea.machine_rename("box", "box") == "Machine 'box' is called that already."
-    assert mach.load_machines() == [mach.Machine("box", remote.url, key=_key(remote))]
-    assert sea.machine_rename("box", "lab") == "Machine 'box' is now called 'lab'."
-    assert mach.load_machines() == [mach.Machine("lab", remote.url, key=_key(remote))]
-    assert sea.machine_list() == (
-        f"{_own_line()}\nlab  {remote.url}  key {fingerprint}  {_reachable()}"
-    )
+    assert mach.load_machines() == [box]
+    assert mach.machine_status(box) == "reachable"
     assert sea.machine_remove("other") == "No machine named 'other' is registered."
-    assert sea.machine_remove("lab") == "Removed machine 'lab'."
+    assert sea.machine_remove("box") == "Removed machine 'box'."
     assert mach.load_machines() == []
 
 
@@ -234,19 +230,50 @@ def test_list_reads_the_specs_a_daemon_answers_or_says_why_not(tmp_path: Path) -
     try:
         # A daemon from before the question answers the ping it knows.
         assert sea.machine_list() == line + "reachable  specs unknown (its daemon is older)"
-        assert [(cmd["type"], cmd["specs"]) for cmd in asked] == [("ping", True)]
+        # The question names who asks: the owner of this machine, which is signed in nowhere.
+        assert [(cmd["type"], cmd["specs"], cmd["user"], cmd["isOwner"]) for cmd in asked] == [
+            ("ping", True, "", True),
+        ]
+        # A question about the specs that names nobody is not sent.  The probe that reads
+        # nothing of the answer is, and names nobody.
+        with pytest.raises(ValueError, match="names the user who asks"):
+            mach.ping_machine(machine, specs=True)
+        assert len(asked) == 1
+        mach.ping_machine(machine)
+        assert [(cmd["specs"], "user" in cmd) for cmd in asked[1:]] == [(False, False)]
+        # A daemon that took the question for somebody who is not its owner tells no specs.
+        fields["user"] = "guest@example.org"
+        assert sea.machine_list() == line + "reachable  specs untold (they are its owner's)"
         fields["specs"] = {"cores": 4, "ram": 0, "disk": 3 * 2**40}
         assert sea.machine_list() == line + "reachable  4 cores, 3 TiB disk"
         fields["specs"] = "not specs"
         assert sea.machine_list() == line + "reachable"
     finally:
         server.shutdown()
-    # A daemon that is gone is listed with the reason, as before.
+    # A daemon that is gone is listed with the reason, as before.  It is not dialled for a
+    # question that names no user: the stamp of an owner alone is no asker.
     try:
         gone, reason = sea.machine_list(), mach.machine_status(machine)
+        with pytest.raises(ValueError, match="names the user who asks"):
+            mach.ping_machine(machine, specs=True, asker={"isOwner": True})
     finally:
         machine.cert_file().unlink()
     assert gone == line + reason and reason != "reachable", gone
+
+
+def test_list_asks_each_machine_for_the_owner_of_this_one(tmp_path: Path) -> None:
+    """A machine tells its specs to its own owner: one of another account refuses the question."""
+    home = require_test_home()
+    sign_in(home, email="me@example.org")
+    sign_in(tmp_path, email="keeper@example.net")
+    theirs = start_remote_daemon(tmp_path, password="pw", env={"KISS_SINGULARITY": "0"})
+    try:
+        sea.machine_add("theirs", theirs.url, "pw")
+        listed = sea.machine_list()
+    finally:
+        theirs.stop()
+        (home / "relay" / "credentials.json").unlink()
+    assert listed.endswith(f"  theirs ({theirs.url}) refused: {users.OWNER_ONLY}"), listed
 
 
 def test_agent_lists_the_machines_and_finishes_with_the_text(
@@ -273,7 +300,7 @@ def test_agent_lists_the_machines_and_finishes_with_the_text(
     for request in agentic:
         names = tool_names(request)
         assert names == {
-            "finish", "machine_add", "machine_remove", "machine_rename", "machine_list",
+            "finish", "machine_add", "machine_remove", "machine_list",
         }, names
         system = system_message(request)
         assert system.startswith(sea.SYSTEM_PROMPT)

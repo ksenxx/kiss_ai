@@ -70,11 +70,21 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, Any, Literal, TypeGuard, cast
 
+from kiss.agents.sorcar import db_files, event_text, events_split
 from kiss.agents.sorcar.chat_summary import (
     _MAX_EPOCH_MS,
     NOT_SUBAGENT,
     launch_ms,
     upsert_chat_summary,
+)
+from kiss.agents.sorcar.db_files import (
+    EVENTS_SCHEMA,
+    TRIPWIRE_DDL,
+    archive_db_path,
+    attach_events_db,
+    events_db_path,
+    events_schema,
+    is_attached,
 )
 from kiss.agents.sorcar.history_columns import (
     ADDED_PROJECT_COLUMNS,
@@ -94,7 +104,7 @@ from kiss.agents.sorcar.history_columns import (
 )
 from kiss.agents.sorcar.task_metadata import (
     has_secret_value,
-    trajectory_has_secret,
+    scan_trajectory,
     write_task_tags,
 )
 from kiss.core import singularity
@@ -672,6 +682,11 @@ INPUT_HISTORY_TEXT_CHARS = 4_000
 
 _OWNER_DIR_NAME = "task-owners"
 
+#: The ``owner`` of a row whose process could publish no liveness marker: no
+#: marker ever bears the name, so the row counts as dead, as a legacy row's
+#: empty owner does, but it is not taken for one (``task_metadata._FINALIZED``).
+_UNTRACKED_OWNER = "untracked"
+
 _owner_state: tuple[str, str, IO[Any]] | None = None
 _owner_state_lock = threading.RLock()
 
@@ -798,7 +813,7 @@ def _owner_is_alive(token: str) -> bool:
         True when the owning process still holds its marker, or the
         marker could not be probed.
     """
-    if not token:
+    if not token or token == _UNTRACKED_OWNER:  # no marker was ever published for it
         return False
     state = _owner_state  # one read: another thread may reset the global
     if state is not None and state[1] == token:
@@ -1073,6 +1088,13 @@ class _LockedConnection(sqlite3.Connection):
     be taken is idle and safe to close from any thread (its owner's
     next statement raises ``ProgrammingError`` instead of crashing);
     one whose lock is held is left to its owner.
+
+    :meth:`close` closes the connection's cursors first.  SQLite keeps
+    a closed handle open for as long as one of its statements is not
+    read to its end (``sqlite3_close_v2``), descriptors and shared
+    ``-shm`` mapping included: a handle that the recovery closed while
+    its owner stood between two rows kept the dead mapping alive, and
+    the connection opened next joined it.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1081,10 +1103,14 @@ class _LockedConnection(sqlite3.Connection):
         #: Whether a call waits for a busy database.  Who sets ``busy_timeout`` to 0 for a
         #: while clears this for as long: :meth:`_with_whole_wait` then leaves the 0 alone.
         self.waits = True
+        #: Weak references to the cursors of this connection that are alive (:meth:`close`).
+        self._cursors: set[weakref.ref[sqlite3.Cursor]] = set()
 
     def cursor(self, factory: Any = None) -> Any:
-        """Return a :class:`_LockedCursor` (or a *factory* cursor)."""
-        return super().cursor(_LockedCursor if factory is None else factory)
+        """Return a :class:`_LockedCursor` (or a *factory* cursor), which :meth:`close` closes."""
+        cursor = super().cursor(_LockedCursor if factory is None else factory)
+        self._cursors.add(weakref.ref(cursor, self._cursors.discard))
+        return cursor
 
     def execute(self, sql: str, parameters: Any = (), /) -> _LockedCursor:
         """Run *sql* on a new locked cursor and return it."""
@@ -1141,9 +1167,22 @@ class _LockedConnection(sqlite3.Connection):
         """Roll back the open transaction under the lock."""
         locked_call(self.lock, super().rollback)
 
+    def _close_with_cursors(self) -> None:
+        """Close the cursors that are alive, then the connection; the caller holds the lock.
+
+        A cursor that is closed ends its statement.  Its owner's next
+        row raises ``ProgrammingError``, as on a closed connection.
+        """
+        for cursor in filter(None, [ref() for ref in tuple(self._cursors)]):
+            try:
+                cursor.close()
+            except sqlite3.Error:  # the connection is closed already
+                logger.debug("Exception caught", exc_info=True)
+        super().close()
+
     def close(self) -> None:
-        """Close the connection; waits for a statement in flight on it."""
-        locked_call(self.lock, super().close)
+        """Close the connection and its cursors; waits for a statement in flight on it."""
+        locked_call(self.lock, self._close_with_cursors)
 
     def __exit__(
         self,
@@ -1166,9 +1205,10 @@ class _LockedConnection(sqlite3.Connection):
 #: connection whose owning thread died without ``_close_thread_db()``
 #: is closed and dropped by :func:`_prune_dead_thread_conns` instead of
 #: being pinned here forever.  Guarded by ``_init_tables_lock``.  Exists
-#: for one purpose: the orphaned-sidecar recovery in
-#: :func:`_recover_orphaned_sidecars` has to close ALL connections to a
-#: database — see :func:`_sidecars_orphaned`.
+#: for the two places that close connections of other threads: the
+#: orphaned-sidecar recovery in :func:`_recover_orphaned_sidecars`,
+#: which has to close ALL connections to a database (see
+#: :func:`_sidecars_orphaned`), and :func:`_let_go_of_events_file`.
 _open_conns: dict[int, tuple[_LockedConnection, threading.Thread, str]] = {}
 
 #: How long :func:`_recover_orphaned_sidecars` waits, in total, for
@@ -1201,6 +1241,7 @@ def _drop_open_conn_locked(key: int) -> None:
     entry = _open_conns.pop(key, None)
     if entry is not None and not _path_has_open_conns(entry[2]):
         _attached_shm.pop(entry[2], None)
+        _attached_events_shm.pop(entry[2], None)
 
 
 def _prune_dead_thread_conns() -> None:
@@ -1227,6 +1268,28 @@ _ShmMapping = tuple[tuple[int, int], tuple[int, int]]
 #: it, so :func:`_sidecars_orphaned` finds that mapping dead.
 _SHM_DELETED: tuple[int, int] = (-2, -2)
 
+#: Per database path: the ``-shm`` of its events file that the connections
+#: in this process are mapped to, as ``(history mapping, events file,
+#: its file id, its -shm id)``.  The events file is a database of its own,
+#: with sidecars of its own that can be unlinked like the history file's
+#: (:func:`_sidecars_orphaned`).  An entry counts while the
+#: ``_attached_shm`` entry of the path is the *history mapping* object it
+#: was recorded with, and goes when that one goes.  Guarded like it.
+_attached_events_shm: dict[str, tuple[_ShmMapping, str, tuple[int, int], tuple[int, int]]] = {}
+
+
+def _shm_replaced(path: str, db_id: tuple[int, int], shm_id: tuple[int, int]) -> bool:
+    """Whether database file *path* is still *db_id* while its ``-shm`` is no longer *shm_id*."""
+    on_disk = _db_file_identity(path + "-shm")
+    if on_disk is _FILE_ID_UNKNOWN or on_disk == shm_id:
+        return False
+    # The -shm differs.  Re-stat the database file AFTER the -shm so a
+    # concurrent deletion of the whole database (db, then -wal, then
+    # -shm — the redirect/delete pattern of the test fixtures) is not
+    # mistaken for an orphaned mapping: a deleted or replaced database
+    # is handled per thread by the identity check in ``_get_db``.
+    return _db_file_identity(path) == db_id
+
 
 def _sidecars_orphaned(
     current_path: str, current_id: tuple[int, int] | None, attached: _ShmMapping,
@@ -1252,6 +1315,11 @@ def _sidecars_orphaned(
     is not the one this process attached to.  A transient ``os.stat``
     failure (:data:`_FILE_ID_UNKNOWN`) proves nothing and is ignored.
 
+    The same holds for the events file attached to every connection
+    (``events.db-wal``/``events.db-shm``, :data:`_attached_events_shm`):
+    the events committed into its unlinked ``-wal`` would be lost the
+    same way.
+
     Args:
         current_path: The active database path.
         current_id: Identity of the database file itself (already
@@ -1264,15 +1332,10 @@ def _sidecars_orphaned(
     db_id, shm_id = attached
     if db_id != current_id:
         return False
-    on_disk = _db_file_identity(current_path + "-shm")
-    if on_disk is _FILE_ID_UNKNOWN or on_disk == shm_id:
-        return False
-    # The -shm differs.  Re-stat the database file AFTER the -shm so a
-    # concurrent deletion of the whole database (db, then -wal, then
-    # -shm — the redirect/delete pattern of the test fixtures) is not
-    # mistaken for an orphaned mapping: a deleted or replaced database
-    # is handled per thread by the identity check in ``_get_db``.
-    return _db_file_identity(current_path) == db_id
+    if _shm_replaced(current_path, db_id, shm_id):
+        return True
+    events = _attached_events_shm.get(current_path)
+    return events is not None and events[0] is attached and _shm_replaced(*events[1:])
 
 
 def _recover_orphaned_sidecars(current_path: str, observed: _ShmMapping) -> None:
@@ -1362,10 +1425,10 @@ def _recover_orphaned_sidecars_locked(current_path: str, observed: _ShmMapping) 
         if path == current_path
     ]
     logger.error(
-        "%s-wal/-shm were deleted or replaced under this process while "
-        "%d connection(s) were open; checkpointing and reconnecting "
-        "every thread (new connections were failing with 'disk I/O "
-        "error' until now)",
+        "%s-wal/-shm, or those of its events file, were deleted or replaced "
+        "under this process while %d connection(s) were open; checkpointing "
+        "and reconnecting every thread (new connections were failing with "
+        "'disk I/O error' until now)",
         current_path,
         len(doomed),
     )
@@ -1408,6 +1471,7 @@ def _recover_orphaned_sidecars_locked(current_path: str, observed: _ShmMapping) 
             "statements finish"
         )
     _attached_shm.pop(current_path, None)
+    _attached_events_shm.pop(current_path, None)
     return True
 
 
@@ -1451,6 +1515,37 @@ def _close_thread_db() -> None:
     _thread_local.file_id = None
     if tl_conn is not None:
         _retire_conn(tl_conn)
+
+
+def _let_go_of_events_file(own: sqlite3.Connection, current_path: str) -> None:
+    """On Windows, have no connection of this process keep the events file open.
+
+    For the events file of a history made one file
+    (:func:`_make_single_file`), which Windows deletes only once no
+    handle has it open.  The calling thread's connection *own* detaches
+    it and stays as it is, with the settings its caller gave it; the
+    connections of the threads that have ended (the event writer, which
+    the caller stopped) and of the other threads to the database at
+    *current_path* are closed, each after the statement in flight on
+    it, and those threads open a new one at their next ``_get_db()``
+    (the generation is bumped).  Elsewhere the file goes while it is
+    open and nothing is done.
+    """
+    if os.name != "nt":
+        return
+    own.execute(f"DETACH DATABASE {EVENTS_SCHEMA}")
+    locked_call(_init_tables_lock, _close_other_conns_locked, own, current_path)
+
+
+def _close_other_conns_locked(own: sqlite3.Connection, current_path: str) -> None:
+    """Body of :func:`_let_go_of_events_file`; the caller holds ``_init_tables_lock``."""
+    _prune_dead_thread_conns()
+    _bump_db_generation()
+    _thread_local.gen = _db_generation  # *own* stays this thread's connection
+    for key, (conn, _owner, path) in list(_open_conns.items()):
+        if path == current_path and conn is not own:
+            _drop_open_conn_locked(key)
+            conn.close()
 
 
 _HISTORY_SELECT = (
@@ -1602,15 +1697,59 @@ _INDEX_DDL: tuple[str, ...] = (
     "ON task_history(chat_id, timestamp)",
     "CREATE INDEX IF NOT EXISTS idx_th_parent_task_id "
     "ON task_history(parent_task_id)",
-    "CREATE INDEX IF NOT EXISTS idx_ev_task_id ON events(task_id)",
+)
+
+_EVENT_INDEX_DDL: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS {schema}.idx_ev_task_id ON events(task_id)",
     # UNIQUE: the database is shared by several processes whose
     # in-memory ``_next_seq_cache`` counters cannot see each other, so
     # a stale counter must FAIL the insert (and force a re-read of
     # ``MAX(seq)``) instead of silently persisting a duplicate
     # ``(task_id, seq)`` pair that misorders replay.
-    "CREATE UNIQUE INDEX IF NOT EXISTS idx_ev_task_seq "
+    "CREATE UNIQUE INDEX IF NOT EXISTS {schema}.idx_ev_task_seq "
     "ON events(task_id, seq)",
 )
+"""The indexes of ``events``, to be created in the schema that holds it (``events_schema``)."""
+
+_EVENT_TABLES_DDL = """
+    -- No foreign key to task_history: the tasks are in the history
+    -- file, and a key cannot cross files.  The writer inserts for a
+    -- task that has a row (_write_event_batch_locked) and a delete
+    -- takes a task's events with it (_delete_task_rows).
+    CREATE TABLE IF NOT EXISTS {schema}.events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        event_json TEXT NOT NULL,
+        timestamp REAL NOT NULL
+    );
+    -- Claimed failed-event journal snapshots whose rows have been
+    -- committed to ``events``.  The marker is inserted in the SAME
+    -- transaction as the rows, so a replayer that dies between the
+    -- commit and the snapshot file's unlink cannot cause the next
+    -- replayer to insert the rows again under fresh seqs (the
+    -- snapshot's unique ``.consumed-<pid>-<uuid>`` claim name is
+    -- the key).  Rows are pruned once the file is really gone.
+    CREATE TABLE IF NOT EXISTS {schema}.replayed_journals (
+        snapshot TEXT PRIMARY KEY,
+        timestamp REAL NOT NULL DEFAULT 0
+    );
+    -- The seqs of the stub transcript of a task that recorded none
+    -- (_write_stub_transcript), written in the transaction of its
+    -- rows.  A journal replay that brings the prompt or the result
+    -- the task did record deletes the stub by them
+    -- (_drop_disproved_stubs).
+    CREATE TABLE IF NOT EXISTS {schema}.stub_transcripts (
+        task_id TEXT PRIMARY KEY,
+        first_seq INTEGER NOT NULL,
+        last_seq INTEGER NOT NULL
+    );
+"""
+"""The tables of the events file (``db_files.EVENT_TABLES``), for the schema that holds them.
+
+The marker and the stub seqs are with the events they are committed
+with: a transaction over two files commits each file on its own.
+"""
 
 
 def _dedupe_event_seqs(conn: sqlite3.Connection) -> None:
@@ -1705,7 +1844,8 @@ def _apply_index_ddl(conn: sqlite3.Connection) -> None:
     Args:
         conn: Connection to create the indexes on.
     """
-    for ddl in _INDEX_DDL:
+    schema = events_schema(conn)
+    for ddl in (*_INDEX_DDL, *(ddl.format(schema=schema) for ddl in _EVENT_INDEX_DDL)):
         try:
             conn.execute(ddl)
         except sqlite3.IntegrityError:
@@ -1713,7 +1853,16 @@ def _apply_index_ddl(conn: sqlite3.Connection) -> None:
 
 
 def _init_tables(conn: sqlite3.Connection) -> None:
-    """Create all tables and indexes."""
+    """Create all tables and indexes.
+
+    The tables of the events go into the events file, which is
+    attached to *conn* here when its opener did not
+    (:func:`~kiss.agents.sorcar.db_files.attach_events_db`), or stay in
+    the history file of a database whose events were not moved out yet
+    (:func:`~kiss.agents.sorcar.db_files.events_schema`).
+    """
+    attach_events_db(conn)
+    conn.executescript(_EVENT_TABLES_DDL.format(schema=events_schema(conn)))
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS task_history (
             id TEXT PRIMARY KEY,
@@ -1757,9 +1906,9 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             -- finish(success=False), 1 for success, NULL when the run
             -- returned no verdict (a crash, a stop, a legacy row).
             success INTEGER,
-            -- 1 when the cron scheduler launched the task (a prompt,
-            -- slash-command or in-chat job) or a sub-task of such a
-            -- run; the CHATS list hides these unless its Cron chip is on.
+            -- 1 for tasks started by the scheduler, an agent or another
+            -- program rather than by a user, and for their sub-tasks.
+            -- The Chats list hides these unless its Cron chip is on.
             is_cron INTEGER DEFAULT 0,
             -- JSON {model: [cost, tokens]} of the task's own LLM calls
             -- (its llm_call events), written with the final cost, so the
@@ -1925,13 +2074,6 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             group_id INTEGER PRIMARY KEY,
             created INTEGER NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id TEXT NOT NULL REFERENCES task_history(id),
-            seq INTEGER NOT NULL,
-            event_json TEXT NOT NULL,
-            timestamp REAL NOT NULL
-        );
         CREATE TABLE IF NOT EXISTS model_usage (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             model TEXT NOT NULL UNIQUE,
@@ -1972,27 +2114,6 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             text TEXT PRIMARY KEY,
             timestamp REAL NOT NULL DEFAULT 0,
             user TEXT NOT NULL DEFAULT ''
-        );
-        -- Claimed failed-event journal snapshots whose rows have been
-        -- committed to ``events``.  The marker is inserted in the SAME
-        -- transaction as the rows, so a replayer that dies between the
-        -- commit and the snapshot file's unlink cannot cause the next
-        -- replayer to insert the rows again under fresh seqs (the
-        -- snapshot's unique ``.consumed-<pid>-<uuid>`` claim name is
-        -- the key).  Rows are pruned once the file is really gone.
-        CREATE TABLE IF NOT EXISTS replayed_journals (
-            snapshot TEXT PRIMARY KEY,
-            timestamp REAL NOT NULL DEFAULT 0
-        );
-        -- The seqs of the stub transcript of a task that recorded none
-        -- (_write_stub_transcript), written in the transaction of its
-        -- rows.  A journal replay that brings the prompt or the result
-        -- the task did record deletes the stub by them
-        -- (_drop_disproved_stubs).
-        CREATE TABLE IF NOT EXISTS stub_transcripts (
-            task_id TEXT PRIMARY KEY,
-            first_seq INTEGER NOT NULL,
-            last_seq INTEGER NOT NULL
         );
         -- The id of every task the user deleted (_delete_task_rows), with
         -- the moment of the deletion.  The task database is synced between
@@ -2085,6 +2206,14 @@ def _init_tables(conn: sqlite3.Connection) -> None:
             layout INTEGER NOT NULL,
             piece TEXT NOT NULL
         );
+        -- The tasks that were brought back from the archive
+        -- (history_archive.ensure_live), with the time: opened again,
+        -- their chat stays in this file for as long as one that was
+        -- just used.  Pruned by the daily pass (history_archive.run).
+        CREATE TABLE IF NOT EXISTS restored_tasks (
+            task_id TEXT PRIMARY KEY,
+            restored_ts REAL NOT NULL
+        );
         -- The scheduled automations of this machine (cron_agent): the
         -- job list, one row per job in list order (rowid), the whole
         -- job record as a JSON object in job and its "id" beside it.
@@ -2103,6 +2232,9 @@ def _init_tables(conn: sqlite3.Connection) -> None:
     # existing table can only be created once the column is there.
     _add_missing_columns(conn)
     _apply_index_ddl(conn)
+    if events_schema(conn) != "main":
+        # No release that knows one file only may create ``events`` here.
+        conn.execute(TRIPWIRE_DDL.format(schema="main"))
 
 
 _ADDED_CHARGE_COLUMNS: tuple[tuple[str, str], ...] = (("settled", "INTEGER NOT NULL DEFAULT 0"),)
@@ -2218,7 +2350,7 @@ def _backfill_task_machines() -> int:
     try:
         try:
             _get_db()  # the migration that adds the column
-            conn = sqlite3.connect(db_path, isolation_level=None, timeout=30.0)
+            conn = db_files.connect(db_path, isolation_level=None, timeout=30.0)
             try:
                 origins = task_origins(conn)
                 with _immediate_txn(conn):
@@ -2521,8 +2653,15 @@ def _get_db() -> sqlite3.Connection:
     at ``_DB_PATH`` once it is set up (:func:`_require_opened_file`);
     otherwise another is opened, :data:`_DB_CONNECT_ATTEMPTS` in all,
     and the last one's :class:`_DbFileReplaced` is the call's.
+
+    Inside ``history_archive.archive_view()`` the calling thread gets
+    that block's read-only connection instead, on which the tables of
+    the archived chats stand for the live ones.
     """
     tl = _thread_local
+    view: sqlite3.Connection | None = getattr(tl, "archive_view", None)
+    if view is not None:
+        return view
     tl_conn: sqlite3.Connection | None = getattr(tl, "conn", None)
     tl_gen: int = getattr(tl, "gen", -1)
     tl_path: str | None = getattr(tl, "path", None)
@@ -2565,6 +2704,7 @@ def _get_db() -> sqlite3.Connection:
 
     _ensure_kiss_dir()
     _adopt_legacy_db_name(current_path)
+    _ensure_events_split(current_path)
     for _retry in range(_DB_CONNECT_ATTEMPTS - 1):
         try:
             return _connect_thread_db(current_path, gen_snapshot)
@@ -2627,6 +2767,16 @@ def _connect_thread_db(current_path: str, gen_snapshot: int) -> sqlite3.Connecti
 _LEGACY_DB_NAME = "sorcar.db"  # the database's name before version 2026.10.2
 
 
+def _is_another_databases(path: Path) -> bool:
+    """Say that the file at *path*, the new name of an events file or an archive, is to go.
+
+    :func:`adopt_legacy_file` asks while the history file is still
+    under its legacy name, and so are its other files: a distinct file
+    that has one of their new names already belongs to another database.
+    """
+    return True
+
+
 def _adopt_legacy_db_name(current_path: str) -> None:
     """Rename a ``sorcar.db`` left by a pre-2026.10.2 install to *current_path*.
 
@@ -2645,9 +2795,37 @@ def _adopt_legacy_db_name(current_path: str) -> None:
     follow even when the database itself was renamed by the deploy
     scripts (``rsorcar``, ``scripts/sync-task-db.sh``), which only
     know about the database and its ``-wal``/``-shm`` sidecars.
+
+    A database that had its events in a file of their own, and an
+    archive, under the legacy name keeps them: those files are renamed
+    first, the history file last, so that nobody opens the database
+    under its new name before what it reads is beside it.  Only with
+    the history file, though: beside a database that keeps its current
+    name, files under the legacy one belong to another database.  A
+    distinct file that has one of the new names already is another
+    database's too and is set aside first (``<name>.stale-<UTC time>``):
+    left there, the renamed database would show that file's events and
+    its own would stay under the legacy name.
     """
     db_file = Path(current_path)
-    adopt_legacy_file(db_file, _LEGACY_DB_NAME, ("-wal", "-shm", ""), stale=is_pre_2026_04_db)
+    legacy_file = db_file.with_name(_LEGACY_DB_NAME)
+    database = ("-wal", "-shm", "")
+    if (
+        legacy_file.is_file()
+        and not legacy_file.is_symlink()
+        and (not db_file.exists() or is_pre_2026_04_db(db_file))
+    ):
+        old_db = archive_db_path(db_file)
+        legacy_old = os.path.basename(archive_db_path(legacy_file))
+        # The legacy names by the rule alone: an adoption that was cut short left a link
+        # under the archive's, and the events file of what it leads to has its new name.
+        for path, legacy in (
+            (events_db_path(old_db), db_files.events_name(legacy_old)),
+            (old_db, legacy_old),
+            (events_db_path(db_file), db_files.events_name(_LEGACY_DB_NAME)),
+        ):
+            adopt_legacy_file(Path(path), legacy, database, stale=_is_another_databases)
+    adopt_legacy_file(db_file, _LEGACY_DB_NAME, database, stale=is_pre_2026_04_db)
     for journal in (".failed_events.jsonl", ".final_results.jsonl"):
         adopt_legacy_file(db_file.with_name(db_file.name + journal), _LEGACY_DB_NAME + journal)
 
@@ -2749,16 +2927,157 @@ def _adopt_legacy_journal_snapshots(conn: sqlite3.Connection | None, current_pat
     return True
 
 
-def _register_new_conn(conn: _LockedConnection, current_path: str) -> None:
-    """Switch *conn* to WAL, create the schema and enter it in :data:`_open_conns`.
+_split_checked: dict[str, tuple[int, int] | None] = {}
+"""The identity each database file had when this process last looked whether its events
+have a file of their own (:func:`_ensure_events_split`)."""
 
-    The caller holds ``_init_tables_lock`` (see :func:`_open_db_connection`).
+_SPLIT_LOCK_TIMEOUT_S = 600.0
+"""Longest wait for another process that is splitting the database.
+
+Its split of a large database keeps the lock for the copy of the
+history tables and :data:`events_split.SPLIT_GRACE_S` after it.
+"""
+
+
+def _ensure_events_split(current_path: str) -> None:
+    """Give the database at *current_path* its events file before a connection opens it.
+
+    A database written by a release that kept the events in
+    ``history.db`` is split here (:mod:`kiss.agents.sorcar.events_split`),
+    once per file and process: the look that tells whether there is
+    work costs two short-lived connections, and nothing once the file
+    is known.  One process at a time works on the files, under the
+    lock file ``<history.db>.split.lock``; a second one waits for it
+    and then finds the work done.
+
+    A split that cannot be made now (another process has the database
+    open, the database refuses) is logged and left for the next
+    process to start: the connection then finds the events where they
+    were, and everything works as it did on one file.
+
+    A history that stays one file (``db_files.SINGLE_FILE_MARKER_TABLE``)
+    is not split; one that was split before it became such takes its
+    archived chats and its events back here, when
+    :func:`_make_single_file` did not finish.
+    """
+    file_id = _db_file_identity(current_path)
+    unknown = file_id is None or file_id is _FILE_ID_UNKNOWN
+    if unknown or _split_checked.get(current_path) == file_id:
+        return
+    join = events_split.events_join_needed(current_path)
+    if join or events_split.events_split_needed(current_path):
+        try:
+            with open(current_path + ".split.lock", "a+", encoding="utf-8") as handle:
+                lock_exclusive(handle, timeout=_SPLIT_LOCK_TIMEOUT_S)
+                if join:
+                    from kiss.agents.sorcar import history_archive
+
+                    # First: a history that holds its events has no way back from the archive.
+                    history_archive.restore_everything(current_path)
+                    events_split.join_events_file(current_path)
+                else:
+                    events_split.split_events(
+                        current_path, _migrate_old_schema_if_needed, events_split.SPLIT_GRACE_S
+                    )
+        except (sqlite3.Error, OSError, TimeoutError):
+            logger.warning(
+                "the events of %s were not moved %s; the next start tries again",
+                current_path, "back" if join else "to their own file", exc_info=True,
+            )
+    _split_checked[current_path] = _db_file_identity(current_path)
+
+
+def _make_single_file() -> None:
+    """Bring the events file and the archive of the active database back into its history file.
+
+    For the caller that just made the history one that stays one file
+    (``db_files.SINGLE_FILE_MARKER_TABLE``, the history vault of the
+    private package): from here on every row of the database is in
+    ``history.db``, which is the file that caller looks after.  The
+    archived chats come back first
+    (:func:`kiss.agents.sorcar.history_archive.restore_everything`),
+    then the tables of the events file
+    (:func:`kiss.agents.sorcar.events_split.join_events`), in one
+    transaction under the write lock; the files that are left empty
+    are deleted.  On a large database both take minutes, once.  On
+    Windows no connection of this process has the events file open by
+    then (:func:`_let_go_of_events_file`).
+
+    A crash on the way is finished by the next process to open the
+    database (:func:`_ensure_events_split`) and by the next run of
+    the archive (``history_archive.run``).
+    """
+    from kiss.agents.sorcar import history_archive
+
+    history_archive.restore_everything()
+    db = _get_db()
+    if not is_attached(db):
+        return
+    _stop_event_writer()  # nothing is left to write to the events file
+    with _rw_lock.write_lock():
+        events_split.join_events(db)
+    _let_go_of_events_file(db, _current_db_path())
+    events_split.remove_db_files(events_db_path(_current_db_path()))
+
+
+def _set_aside_stale_events(current_path: str) -> None:
+    """Rename the events file and the archive of a history file that does not exist.
+
+    The history file about to be created is a new database, and the
+    files beside its name are those of the one that was deleted:
+    attached, the events would be the transcripts of whichever new
+    task gets the id of an old one, and a search would list the chats
+    of the old archive.  Each is kept, never deleted
+    (``events_split.set_aside``).  Called under ``_init_tables_lock``
+    and only while the history file is absent: a file a peer just
+    created has its own files.
+
+    A peer, a thread that is past its own look or another process,
+    creates the history file and its events file at any moment, and
+    its archive later: those new files must stay.  So what is renamed,
+    under the database's lock file (``<history.db>.split.lock``), is
+    what is found there before a second look, under the lock, still
+    finds no history file: an events file and an archive are made only
+    beside a history file, so new ones have theirs there by then, and
+    a file that shows up after that look is one of a peer's new
+    database.  The history file is created, empty, before the lock is
+    released, so that an opener that waited for the lock finds it and
+    renames nothing.  With nothing to rename no lock is taken, and the
+    connection creates the history file as it does for every new
+    database.
+
+    Raises:
+        TimeoutError: When another process keeps the lock file for
+            longer than :data:`_SPLIT_LOCK_TIMEOUT_S`.
+    """
+    if os.path.exists(current_path):
+        return
+    old_path = archive_db_path(current_path)
+    paths = (events_db_path(current_path), old_path, events_db_path(old_path))
+    if not any(map(os.path.exists, paths)):
+        return
+    with open(current_path + ".split.lock", "a+", encoding="utf-8") as handle:
+        lock_exclusive(handle, timeout=_SPLIT_LOCK_TIMEOUT_S)
+        stale = [path for path in paths if os.path.exists(path)]
+        if os.path.exists(current_path):
+            return
+        for path in stale:
+            logger.warning(
+                "%s has no history file; kept as %s", path, events_split.set_aside(path)
+            )
+        # By SQLite, as the connection would: with its mode, and its error where it cannot.
+        sqlite3.connect(current_path).close()
+
+
+def _enter_wal(conn: sqlite3.Connection, schema: str) -> str:
+    """Switch the database *conn* knows as *schema* to WAL and return its journal mode.
+
+    Retried for 30 seconds while another connection holds the file busy.
     """
     wal_deadline = time.monotonic() + 30.0
     while True:
         try:
-            journal_mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
-            break
+            return str(conn.execute(f"PRAGMA {schema}.journal_mode=WAL").fetchone()[0])
         except sqlite3.OperationalError as exc:
             code = getattr(exc, "sqlite_errorcode", None)
             busy = (
@@ -2770,6 +3089,17 @@ def _register_new_conn(conn: _LockedConnection, current_path: str) -> None:
             if not busy or time.monotonic() >= wal_deadline:
                 raise
             time.sleep(0.05)
+
+
+def _register_new_conn(conn: _LockedConnection, current_path: str) -> None:
+    """Switch *conn* to WAL, create the schema and enter it in :data:`_open_conns`.
+
+    Both files of the database are switched: the history file and the
+    events file attached to it.  The caller holds ``_init_tables_lock``
+    (see :func:`_open_db_connection`).
+    """
+    journal_mode = _enter_wal(conn, "main")
+    events_mode = _enter_wal(conn, EVENTS_SCHEMA) if is_attached(conn) else ""
     _migrate_old_schema_if_needed(conn)
     _init_tables(conn)
     # The first live connection is the one that created (or
@@ -2799,7 +3129,56 @@ def _register_new_conn(conn: _LockedConnection, current_path: str) -> None:
         and shm_id is not _FILE_ID_UNKNOWN
         and (first_live or attached is None or attached[0] != db_id)
     ):
-        _attached_shm[current_path] = (db_id, shm_id)
+        _attached_shm[current_path] = mapping = (db_id, shm_id)
+        _record_events_shm(current_path, mapping, events_mode)
+
+
+def _record_events_shm(current_path: str, mapping: _ShmMapping, journal_mode: str) -> None:
+    """Record the ``-shm`` of the events file the process is mapped to since *mapping* was.
+
+    Called under ``_init_tables_lock`` by the connection that recorded
+    *mapping*, once its schema is in place: its events file was read
+    by then, so its ``-shm`` exists unless it was unlinked meanwhile.
+
+    Args:
+        current_path: The history file.
+        mapping: The ``_attached_shm`` entry just recorded for it.
+        journal_mode: The journal mode of the events file on that
+            connection; ``""`` for a history that keeps its events.
+    """
+    _attached_events_shm.pop(current_path, None)
+    if journal_mode != "wal":
+        return
+    events_path = events_db_path(current_path)
+    db_id = _db_file_identity(events_path)
+    shm_id = _db_file_identity(events_path + "-shm")
+    if db_id is None or db_id is _FILE_ID_UNKNOWN or shm_id is _FILE_ID_UNKNOWN:
+        return
+    _attached_events_shm[current_path] = (
+        mapping, events_path, db_id, _SHM_DELETED if shm_id is None else shm_id,
+    )
+
+
+def _install_user_sql(conn: sqlite3.Connection, current_path: str) -> None:
+    """Give *conn* what the SQL of the stores of an installation with several users needs.
+
+    Where the installation has the groups of the chat between users,
+    the SQL of their store runs on a connection to the history; so does
+    the SQL of the store of what its users share with each other.  For
+    every connection that such SQL runs on: the ones of
+    :func:`_get_db` and the one that reads the archive
+    (``history_archive.archive_view``).
+
+    Args:
+        conn: A connection to the history, just opened.
+        current_path: The history file it is on.
+    """
+    groups = singularity.module("userchat.groups_store")
+    if groups is not None:
+        groups.on_connection(conn, current_path)
+    shares = singularity.module("multiuser.shares_store")
+    if shares is not None:
+        shares.on_connection(conn)
 
 
 def _open_db_connection(current_path: str, gen_snapshot: int) -> _LockedConnection:
@@ -2837,6 +3216,8 @@ def _open_db_connection(current_path: str, gen_snapshot: int) -> _LockedConnecti
     # WAL whose salt/checksums do not match is ignored and reset on
     # the first write, so no cleanup is needed for correctness.
     file_id = _db_file_identity(current_path)
+    if file_id is None:
+        locked_call(_init_tables_lock, _set_aside_stale_events, current_path)
     conn = _LockedConnection(current_path, check_same_thread=False, isolation_level=None)
     try:
         # Before the first statement.  The WAL of a handle on a replaced
@@ -2850,16 +3231,11 @@ def _open_db_connection(current_path: str, gen_snapshot: int) -> _LockedConnecti
         # waits one slice of ``_BUSY_TIMEOUT_MS`` (``_wait_out_busy``).
         conn.execute(f"PRAGMA busy_timeout={_BUSY_SLICE_MS}")
         conn.execute("PRAGMA foreign_keys=ON")
+        # The events file, under the name every statement finds its tables by
+        # (none for a history file that keeps the events itself).
+        attach_events_db(conn, current_path)
         conn.row_factory = sqlite3.Row
-        # Where the installation has the groups of the chat between users, the
-        # SQL of their store runs on this connection too; so does the SQL of
-        # the store of what its users share with each other.
-        groups = singularity.module("userchat.groups_store")
-        if groups is not None:
-            groups.on_connection(conn, current_path)
-        shares = singularity.module("multiuser.shares_store")
-        if shares is not None:
-            shares.on_connection(conn)
+        _install_user_sql(conn, current_path)
         locked_call(_init_tables_lock, _register_new_conn, conn, current_path)
         tl.gen = gen_snapshot
         tl.path = current_path
@@ -2876,6 +3252,23 @@ def _open_db_connection(current_path: str, gen_snapshot: int) -> _LockedConnecti
         except sqlite3.Error:
             pass
         raise
+
+
+def _bring_back(chat_id: str = "", task_id: object = "") -> None:
+    """Move chat *chat_id*, or the chat of task *task_id*, back from the archive if it is there.
+
+    Called where a chat is continued or deleted by its id, before its
+    rows are read: the caller then finds them in the live database, as
+    if they had never left (``history_archive.ensure_live``).  One
+    ``stat`` where the database has no archive.
+
+    Args:
+        chat_id: A chat's id, or ``""``.
+        task_id: A task's id, or anything else for none.
+    """
+    from kiss.agents.sorcar import history_archive
+
+    history_archive.ensure_live(chat_id, task_id if isinstance(task_id, str) else "")
 
 
 def _chat_parent_locked(
@@ -2924,9 +3317,9 @@ def _chat_parent_locked(
 def _next_task_parent_among(chat_id: str, loaded_task_id: str, visible: _RowFilter) -> str:
     """Return the task the next task of chat *chat_id* continues, among the rows *visible* keeps.
 
-    :func:`_next_task_parent` for a sender who may not read every task
-    of the chat (someone a single task of it was shared with): their
-    task continues the latest one they may read.  Thread-safe.
+    A sender who may not read every task of the chat (someone a single
+    task of it was shared with) continues the latest one they may read;
+    :data:`_EVERY_ROW` keeps the whole chat.  Thread-safe.
 
     Args:
         chat_id: The chat the next task runs in.
@@ -2938,26 +3331,10 @@ def _next_task_parent_among(chat_id: str, loaded_task_id: str, visible: _RowFilt
         The ``task_history.id`` of the next task's parent, or ``""``
         when the sender may read no task of the chat.
     """
+    _bring_back(chat_id, loaded_task_id)
     db = _get_db()
     with _rw_lock.read_lock():
         return _chat_parent_locked(db, chat_id, loaded_task_id, visible)
-
-
-def _next_task_parent(chat_id: str, loaded_task_id: str = "") -> str:
-    """Return the task the next task of chat *chat_id* continues.
-
-    Args:
-        chat_id: The chat the next task runs in.
-        loaded_task_id: The task the user loaded before running it, if
-            any (see :func:`_chat_parent_locked`).
-
-    Returns:
-        The ``task_history.id`` of the next task's parent in the chat's
-        tree, or ``""`` when the chat has no task yet.
-    """
-    db = _get_db()
-    with _rw_lock.read_lock():
-        return _chat_parent_locked(db, chat_id, loaded_task_id)
 
 
 def _add_task(
@@ -3014,7 +3391,10 @@ def _add_task(
             hex digits, :func:`is_task_history_id`); ``""`` generates
             one.  A caller that must finish the row
             even when interrupted as this call returns (a Stop is raised
-            before the returned id is bound) chooses the id itself.
+            before the returned id is bound) chooses the id itself.  An
+            id that is not fresh is refused (``sqlite3.IntegrityError``):
+            its row is in the table, or lies sealed away under its
+            user's key (the private package's history vault).
         follows: Who sent the task and the rows they may read (a
             lower-cased e-mail address and the :data:`_RowFilter` of
             ``access.visible_tasks_sql``), for the share of a task that
@@ -3025,6 +3405,8 @@ def _add_task(
         ``(task_id, chat_id)`` — the inserted row id and the
         chat session identifier.
     """
+    # A chat that was archived is continued where its tasks are: here.
+    _bring_back(chat_id, task_id)
     db = _get_db()
     payload = dict(extra) if extra else {}
     parent_task_id = _extract_parent_task_id(payload)
@@ -3035,10 +3417,15 @@ def _add_task(
     )
     # Minting the marker is file I/O (first call per home); keep it out
     # of the write lock.
-    owner = _process_owner_token()
+    owner = _process_owner_token() or _UNTRACKED_OWNER
+    # The row of an id the caller chose may lie sealed away under its user's key (the
+    # private package's history vault): the id is taken then, as one in the table is.
+    vault = singularity.module("multiuser.history_vault") if task_id else None
     with _rw_lock.write_lock(), _immediate_txn(db):
         if chat_id == "":
             chat_id = _allocate_chat_id()
+        if vault is not None and vault.moved("task", task_id):
+            raise sqlite3.IntegrityError(f"task_history.id {task_id} is sealed away")
         task_id = task_id or uuid.uuid4().hex
         chat_parent_id = (
             ""
@@ -3101,7 +3488,7 @@ def _task_user(task_id: str, unknown: str = "") -> str:
         row = _get_db().execute(
             "SELECT user FROM task_history WHERE id = ?", (task_id,),
         ).fetchone()
-    return str(row[0] or "") if row is not None else unknown
+    return _safe_str(row[0]) if row is not None else unknown
 
 
 def _allocate_chat_id() -> str:
@@ -3223,6 +3610,7 @@ def _load_history(
     limit: int = 0, offset: int = 0, tag: str = "", *,
     query: str = "", work_dir: str = "", running_task_ids: set[str] | None = None,
     own_only: bool = False, project_id: str = "", visible: _RowFilter = _EVERY_ROW,
+    visible_names: _RowFilter | None = None,
 ) -> list[_HistoryEntry]:
     """Load task history entries (most-recent-first). Thread-safe.
 
@@ -3235,8 +3623,8 @@ def _load_history(
             0 returns all entries (no cap).
         offset: Number of entries to skip before returning results.
         tag: When set, only entries carrying this tag are returned.
-        query: When set, a case-insensitive substring the task text
-            must contain.
+        query: When set, a case-insensitive substring of the task text
+            or the name shown in the chat's header.
         work_dir: When set, only entries whose ``work_dir`` equals it
             (the history panel's WORKDIR dropdown).
         running_task_ids: Tasks to put before completed history, including
@@ -3248,17 +3636,32 @@ def _load_history(
             this project (``chat_summaries.project_id``).
         visible: Only the rows this filter keeps: those the asker may
             see (``access.visible_tasks_sql``).
+        visible_names: Which chat names the asker may search. Without
+            it a restricted task list matches prompts only: a share of
+            one task need not include the name of its chat.
 
     Returns:
         List of history entry dicts with ``id``, ``timestamp``,
         ``task``, ``has_events``, ``result``, and ``chat_id`` keys.
+        A search (*query*) goes on into the archive once the tasks of
+        the live database are listed (:func:`_archived_matches`); an
+        entry found there carries ``archived`` (True).
     """
     query_sql = ""
-    query_params: tuple[str, ...] = ()
+    query_params: tuple[object, ...] = ()
     if query:
         escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        query_sql = "AND task LIKE ? ESCAPE '\\' "
-        query_params = (f"%{escaped}%",)
+        pattern = f"%{escaped}%"
+        if visible_names is None:
+            visible_names = ("AND 0 ", ()) if visible[0] else _EVERY_ROW
+        # Match the displayed name (_chat_summaries), not a summary the user replaced.
+        query_sql = (
+            "AND (task LIKE ? ESCAPE '\\' OR chat_id IN ("
+            "SELECT chat_id FROM chat_summaries "
+            "WHERE COALESCE(NULLIF(user_summary, ''), summary) LIKE ? ESCAPE '\\' "
+            f"{visible_names[0]})) "
+        )
+        query_params = (pattern, pattern, *visible_names[1])
     work_dir_sql = "AND work_dir = ? " if work_dir else ""
     work_dir_params: tuple[str, ...] = (work_dir,) if work_dir else ()
     own_sql = "AND COALESCE(machine, '') = '' " if own_only else ""
@@ -3271,29 +3674,161 @@ def _load_history(
     effective_limit = limit if limit > 0 else -1
     tag_sql, tag_params = _tag_filter_sql(tag)
     order_sql, order_params = _history_order_sql(running_task_ids)
-    # The page's rows are picked first, by rowid, and read whole after:
-    # ordering every row of the table with its texts in tow took three
-    # times as long on a history of 100,000 tasks.
-    sql = (
-        _HISTORY_SELECT
-        + f"WHERE rowid IN (SELECT rowid FROM task_history WHERE {NOT_SUBAGENT} "
+    where_sql = (
+        f"FROM task_history WHERE {NOT_SUBAGENT} "
         + query_sql
         + tag_sql
         + work_dir_sql
         + own_sql
         + project_sql
         + visible[0]
+    )
+    where_params = (
+        *query_params, *tag_params, *work_dir_params, *project_params, *visible[1],
+    )
+    # The page's rows are picked first, by rowid, and read whole after:
+    # ordering every row of the table with its texts in tow took three
+    # times as long on a history of 100,000 tasks.
+    sql = (
+        _HISTORY_SELECT
+        + f"WHERE rowid IN (SELECT rowid {where_sql}"
         + f"ORDER BY {order_sql} LIMIT ? OFFSET ?) ORDER BY {order_sql}"
     )
     # One SELECT, no ``_rw_lock``: see the module docstring.
     rows = db.execute(
-        sql,
-        (
-            *query_params, *tag_params, *work_dir_params, *project_params, *visible[1],
-            *order_params, effective_limit, offset, *order_params,
-        ),
+        sql, (*where_params, *order_params, effective_limit, offset, *order_params),
     ).fetchall()
-    return [_history_row_to_dict(r) for r in rows]
+    entries = [_history_row_to_dict(r) for r in rows]
+    if query and (limit <= 0 or len(entries) < limit):
+        if offset and not entries:
+            # The page starts past the last live match: by how many rows?
+            offset -= min(
+                offset, db.execute("SELECT count(*) " + where_sql, where_params).fetchone()[0],
+            )
+        else:
+            offset = 0
+        entries += _archived_matches(
+            sql, (*where_params, *order_params), limit - len(entries) if limit > 0 else -1,
+            offset, order_params,
+        )
+    return entries
+
+
+def _archived_matches(
+    sql: str, params: tuple[object, ...], limit: int, offset: int, order_params: tuple[str, ...],
+) -> list[_HistoryEntry]:
+    """Run a page query of :func:`_load_history` over the archive of the active database.
+
+    The chats nobody used for a while are in ``history.old.db``
+    (:mod:`kiss.agents.sorcar.history_archive`); a search of prompts
+    and chat names lists them after matches in the live database. The
+    same SQL runs on a connection where ``task_history`` and
+    ``chat_summaries`` are the archive's and the tables that say who
+    may see a row are the live ones.
+
+    Args:
+        sql: The page query, ending in its ``LIMIT ? OFFSET ?`` and the outer order.
+        params: Its parameters up to the limit.
+        limit: The most rows to return; -1 for all.
+        offset: The archived matches to skip.
+        order_params: The parameters of the outer order.
+
+    Returns:
+        The entries, each with ``archived`` set; none when the
+        database has no archive.
+    """
+    from kiss.agents.sorcar import history_archive
+
+    try:
+        with history_archive.archive_view() as view:
+            if view is None:
+                return []
+            rows = view.execute(sql, (*params, limit, offset, *order_params)).fetchall()
+    except sqlite3.Error:
+        # The live matches are listed all the same.
+        logger.warning("the archive of the history could not be searched", exc_info=True)
+        return []
+    entries = [_history_row_to_dict(r) for r in rows]
+    for entry in entries:
+        entry["archived"] = True
+    return entries
+
+
+_archive_reads: tuple[object, dict[str, Any]] = (None, {})
+"""The state the archive was shown in and what :func:`_from_archive` read of every row then."""
+
+
+def _from_archive[T](read: Callable[[_RowFilter], T], rows: _RowFilter) -> T | None:
+    """Return ``read(rows)`` over the tasks that lie in the archive of the history.
+
+    For what is shown of all the work ever done (the Spend subpanel,
+    the dates a search spans): a chat nobody used for a month has left
+    the live database (:mod:`~kiss.agents.sorcar.history_archive`).
+    What lies in the archive changes once a day at most, so what a
+    reader finds over every row (the filter of a machine with one
+    user) is read once for each state the archive is shown in, not
+    once per request.  That state is the archive's own
+    (``history_archive.stamp``) and which of its tasks the live
+    history file holds as well, hidden in the view: a pass and a
+    restore change that with a commit of their own connection to the
+    live file, which changes the ``PRAGMA data_version`` of this
+    process's.  A filter may read what stays in the live database
+    (whom a chat is shared with): with one, the archive is read each
+    time.
+
+    Args:
+        read: A reader of ``task_history`` through :func:`_get_db`.
+        rows: Its row filter.
+
+    Returns:
+        What *read* returned, not to be changed by the caller: the
+        next call may get the same object.  ``None`` for a database
+        without an archive and for one whose archive cannot be read
+        (logged).
+    """
+    from kiss.agents.sorcar import history_archive
+
+    global _archive_reads
+    name = read.__name__
+    # Read before the rows: a commit landing between the two makes the
+    # kept state stale, so the next call reads again.
+    state = _archive_state()
+    if state is None:
+        return None
+    every_row = not rows[0]
+    if every_row and _archive_reads[0] == state and name in _archive_reads[1]:
+        kept: T = _archive_reads[1][name]
+        return kept
+    try:
+        with history_archive.archive_view() as view:
+            if view is None:
+                return None  # no archive: the block would read the live rows again
+            result = read(rows)
+    except sqlite3.Error:
+        logger.warning("the archive of the history could not be read", exc_info=True)
+        return None
+    if every_row:
+        if _archive_reads[0] != state:
+            _archive_reads = (state, {})
+        _archive_reads[1][name] = result
+    return result
+
+
+def _archive_state() -> tuple[object, ...] | None:
+    """Return the state :func:`_from_archive` reads the archive in, ``None`` without an archive.
+
+    It differs once a task has moved between the live history file
+    and the archive: the move commits to the live file on a connection
+    of its own, which changes this thread's ``PRAGMA data_version``.
+    """
+    from kiss.agents.sorcar import history_archive
+
+    stamp = history_archive.stamp()
+    if stamp is None:
+        return None
+    db = _get_db()
+    with _rw_lock.read_lock():
+        return (stamp, db, db.execute("PRAGMA main.data_version").fetchone()[0])
 
 
 def _chat_first_tasks(chat_ids: list[str], visible: _RowFilter = _EVERY_ROW) -> dict[str, str]:
@@ -3342,7 +3877,9 @@ def _chat_first_tasks(chat_ids: list[str], visible: _RowFilter = _EVERY_ROW) -> 
     return {str(r["chat_id"]): _safe_str(r["task"]) for r in rows}
 
 
-def _history_date_range(visible: _RowFilter = _EVERY_ROW) -> tuple[float | None, float | None]:
+def _history_date_range(
+    visible: _RowFilter = _EVERY_ROW, archived: bool = False,
+) -> tuple[float | None, float | None]:
     """Return the first and last task completion times in the history.
 
     Computes the min and max of each task's completion time (launch
@@ -3356,11 +3893,25 @@ def _history_date_range(visible: _RowFilter = _EVERY_ROW) -> tuple[float | None,
     Args:
         visible: Only the rows this filter keeps count: those the
             asker may see (``access.visible_tasks_sql``).
+        archived: Whether the tasks in the archive of the history
+            count too: a search of the prompts lists them, and the
+            page hides a row dated outside the range it is sent.
 
     Returns:
         ``(min_ts, max_ts)`` in epoch seconds, or ``(None, None)``
         when no listable row has a valid time.
     """
+    first, last = _listed_date_range(visible)
+    if archived:
+        old_first, old_last = _from_archive(_listed_date_range, visible) or (None, None)
+        if old_first is not None and old_last is not None:
+            first = old_first if first is None else min(first, old_first)
+            last = old_last if last is None else max(last, old_last)
+    return (first, last)
+
+
+def _listed_date_range(visible: _RowFilter) -> tuple[float | None, float | None]:
+    """Return :func:`_history_date_range` of the tasks the calling thread's connection shows."""
     db = _get_db()
     # One SELECT, no ``_rw_lock``: see the module docstring.
     row = db.execute(
@@ -3520,7 +4071,13 @@ def _spend_by_day_and_model(own: _RowFilter = _EVERY_ROW) -> list[dict[str, obje
     record stands in for it (:func:`_spend_children`), read in the
     rows' snapshot (:func:`_spend_snapshot`).  ``tasks`` counts
     top-level tasks under the model they were started with.  An empty
-    or NULL model is reported as ``"unknown"``.  Thread-safe.
+    or NULL model is reported as ``"unknown"``.  The tasks that were
+    moved to the archive of the history count as the others do
+    (:func:`_from_archive`).  The live tasks and the archived ones are
+    two reads: a chat archived or brought back between them would be
+    in both or in neither, so they are taken again while a commit
+    landed across them (:func:`_archive_state`), :data:`_SPEND_READS`
+    times at most.  Thread-safe.
 
     Args:
         own: Only the spend of the tasks this filter keeps: those the
@@ -3533,10 +4090,51 @@ def _spend_by_day_and_model(own: _RowFilter = _EVERY_ROW) -> list[dict[str, obje
         "tokens": int, "tasks": int}`` dicts in ascending date order;
         a day's models in descending cost order.
     """
+    reads_left = _SPEND_READS
+    while True:
+        state = _archive_state()
+        sums = _spend_sums(own)
+        archived_sums = _from_archive(_spend_sums, own) or {}
+        reads_left -= 1
+        if not reads_left or _archive_state() == state:
+            break
+    for key, archived in archived_sums.items():
+        acc = sums.setdefault(key, [0.0, 0.0, 0])
+        for i, amount in enumerate(archived):
+            acc[i] += amount
+    result: list[dict[str, object]] = [
+        {
+            "date": day,
+            "model": model,
+            "cost": acc[0],
+            "tokens": int(acc[1]),
+            "tasks": int(acc[2]),
+        }
+        for (day, model), acc in sums.items()
+    ]
+    result.sort(key=lambda r: (r["date"], -float(r["cost"]), r["model"]))  # type: ignore[arg-type]
+    return result
+
+
+_SPEND_READS = 3
+"""How many times :func:`_spend_by_day_and_model` reads the live and the archived tasks at most."""
+
+_SpendSums = dict[tuple[str, str], list[float]]
+"""``[cost, tokens, tasks]`` of the top-level tasks of each ``(local day, model)``."""
+
+
+def _spend_sums(own: _RowFilter) -> _SpendSums:
+    """Sum the spend of the top-level tasks *own* keeps, per local day and model.
+
+    Of the tasks the calling thread's connection shows: the live ones,
+    or inside ``history_archive.archive_view()`` the archived ones.
+    See :func:`_spend_by_day_and_model` for how a task's spend is split
+    among the models of its tree.
+    """
     rows, children = _spend_snapshot(
         f"SELECT {_SPEND_COLUMNS} FROM task_history WHERE 1 {own[0]}", tuple(own[1])
     )
-    sums: dict[tuple[str, str], list[float]] = {}  # [cost, tokens, tasks]
+    sums: _SpendSums = {}
     for root in rows:
         if root["p"] or not root["d"]:
             continue
@@ -3551,18 +4149,7 @@ def _spend_by_day_and_model(own: _RowFilter = _EVERY_ROW) -> list[dict[str, obje
             acc[0] += costs.get(model, 0.0)
             acc[1] += tokens.get(model, 0)
         sums[(day, root["m"])][2] += 1
-    result: list[dict[str, object]] = [
-        {
-            "date": day,
-            "model": model,
-            "cost": acc[0],
-            "tokens": int(acc[1]),
-            "tasks": int(acc[2]),
-        }
-        for (day, model), acc in sums.items()
-    ]
-    result.sort(key=lambda r: (r["date"], -float(r["cost"]), r["model"]))  # type: ignore[arg-type]
-    return result
+    return sums
 
 
 _SPEND_COLUMNS = (
@@ -3765,36 +4352,6 @@ def _remote_subtask_ids(machine: str, since: float) -> list[str]:
     return [str(row[0]) for row in rows]
 
 
-def _rename_remote_subtasks_machine(name: str, new_name: str) -> None:
-    """File the sub-agents recorded for the registered machine *name* under *new_name*.
-
-    The machine was renamed.  The records are found by the name the
-    registry has for the machine (:func:`_remote_subtask_ids`): under
-    the old name, the spend they still owe their parents would never
-    be asked of the machine again.
-    """
-    db = _get_db()
-    with _rw_lock.write_lock():
-        db.execute("UPDATE remote_subtasks SET machine = ? WHERE machine = ?", (new_name, name))
-
-
-def _file_remote_subtasks(task_ids: Sequence[str], machine: str) -> None:
-    """File the records of the sub-agents *task_ids* under the registered machine name *machine*.
-
-    A dispatch wrote them under the name it was sent with, and its
-    machine was renamed while they ran.  They are found by their ids,
-    not by that name: it may be another machine's by now, whose own
-    rename has moved them along with its records.
-    """
-    marks = ",".join("?" * len(task_ids))
-    db = _get_db()
-    with _rw_lock.write_lock():
-        db.execute(
-            f"UPDATE remote_subtasks SET machine = ? WHERE task_id IN ({marks})",
-            (machine, *task_ids),
-        )
-
-
 def _charge_remote_subtask(
     task_id: str, cost: float, tokens: int, steps: int, models: object,
 ) -> tuple[str, float, int, int, list[tuple[str, int, float, int]], str, int] | None:
@@ -3834,7 +4391,9 @@ def _charge_remote_subtask(
         :func:`_add_late_task_usage` returns them (the caller banks the
         growth on that row's live agent), and the ``remote_charges`` id
         of the growth that row owes (``0`` when every row is finished);
-        or ``None`` for a task not recorded.
+        or ``None`` for a task not recorded, and for one whose growth is
+        kept for its parent's row, which is sealed away
+        (:func:`_add_late_usage`).
     """
     db = _get_db()
     with _rw_lock.read_lock():
@@ -3871,7 +4430,9 @@ def _charge_remote_subtask(
         running = ""
         charge = 0
         if cost > 0 or tokens > 0 or steps > 0:
-            updated, running = _add_late_usage_locked(db, parent_id, tokens, cost, steps)
+            updated, running, kept = _add_late_usage_locked(db, parent_id, tokens, cost, steps)
+            if kept:
+                return None  # with the record moved up: the growth is charged
             if running:
                 cursor = db.execute(
                     "INSERT INTO remote_charges (task_id, parent_task_id, cost, tokens, steps) "
@@ -4142,7 +4703,10 @@ def tasks_matching(
 ) -> list[dict[str, object]]:
     """List the newest tasks whose id starts with *id_prefix* and that ran the SEA *sea*.
 
-    An empty filter matches every task, sub-agents included.  Thread-safe.
+    An empty filter matches every task, sub-agents included.  A task
+    that is named by its id and lies in the archive of the history
+    comes back with its chat first, as wherever a task is named
+    (:func:`_bring_back`).  Thread-safe.
 
     Args:
         id_prefix: The leading characters of the ``task_history`` id.
@@ -4155,6 +4719,28 @@ def tasks_matching(
         The rows with every typed column (``id``, ``task``, ``result``,
         ``timestamp``, ``success``, ``steps``, ...), newest first.
     """
+    rows = _newest_matching(id_prefix, sea, limit, own)
+    if id_prefix and not rows:
+        from kiss.agents.sorcar import history_archive
+
+        archived: list[dict[str, object]] = []
+        try:
+            with history_archive.archive_view() as view:
+                if view is not None:
+                    archived = _newest_matching(id_prefix, sea, limit, own)
+        except sqlite3.Error:
+            logger.warning("the archive of the history could not be read", exc_info=True)
+        for row in archived:
+            _bring_back(task_id=str(row["id"]))
+        if archived:
+            rows = _newest_matching(id_prefix, sea, limit, own)
+    return rows
+
+
+def _newest_matching(
+    id_prefix: str, sea: str, limit: int, own: _RowFilter
+) -> list[dict[str, object]]:
+    """Return :func:`tasks_matching` of the tasks the calling thread's connection shows."""
     db = _get_db()
     with _rw_lock.read_lock():
         rows = db.execute(
@@ -4916,7 +5502,7 @@ def _settle_swept_charges(
     ).fetchall()
     for charge in unbanked:
         # ``banked``: the row's share keeps this record, not a retained one.
-        updated, _running = _add_late_usage_locked(
+        updated, _running, _kept = _add_late_usage_locked(
             db, task_id, _safe_int(charge["tokens"]), _safe_float(charge["cost"]),
             _safe_int(charge["steps"]), banked=True, key=str(charge["task_id"]),
         )
@@ -5568,8 +6154,9 @@ _TAGS_EDITABLE = (
 
 They are once the row has tags and its task is over: the row has an
 end, or its task is not alive.  Having tags does not say the task is
-over: ``backfill_task_metadata`` tags the row of a running task too,
-and that task's end derives them again.  A row from before ``end_ts``
+over: ``backfill_task_metadata`` tags the row of a running task that
+records no owner (an earlier release's tagged any running task's), and
+that task's end derives them again.  A row from before ``end_ts``
 was recorded, or of a task killed before it wrote one, has tags, no
 end and no task left to write it.
 
@@ -5587,8 +6174,9 @@ def _load_task_tags(task_id: str, active_task_ids: set[str]) -> tuple[list[str],
     """Return the tags of task row *task_id* and whether the user may edit them.  Thread-safe.
 
     A row gets its tags when its task finishes
-    (:func:`_finalize_task_metadata`), or from a metadata backfill
-    while the task still runs.
+    (:func:`_finalize_task_metadata`), when the orphan sweep finalizes
+    it, or from a metadata backfill (``task_metadata._FINALIZED``: a
+    row neither of those is still to write).
 
     Args:
         task_id: Primary key of the ``task_history`` row.
@@ -5611,7 +6199,9 @@ def _load_task_tags(task_id: str, active_task_ids: set[str]) -> tuple[list[str],
     return [tag for tag in _safe_str(row["tags"]).split(",") if tag], bool(row["editable"])
 
 
-def _set_task_tags(task_id: str, tags: list[str], active_task_ids: set[str]) -> bool:
+def _set_task_tags(
+    task_id: str, tags: list[str], active_task_ids: set[str], expected: list[str] | None = None,
+) -> bool:
     """Replace the tags of a finished task row with the set the user edited in Task Info.
 
     Only a row whose tags are editable is written
@@ -5627,24 +6217,33 @@ def _set_task_tags(task_id: str, tags: list[str], active_task_ids: set[str]) -> 
     is written (one inserted since, the row of a task just starting,
     is not), and a task found alive only if it got its end meanwhile.
 
+    An edit made on the tags a page showed names them as *expected*:
+    the row is written only while it still holds them, so two windows
+    editing one task's tags cannot undo each other's edit.
+
     Thread-safe, as :func:`_set_task_flag` is.
 
     Args:
         task_id: Primary key of the ``task_history`` row to update.
         tags: The new tags, at least one, stored comma-joined in this order.
         active_task_ids: Row ids of the tasks this process is running.
+        expected: The tags the row must hold, in the order stored
+            (:func:`_load_task_tags`); ``None`` writes whatever it holds.
 
     Returns:
-        True when the row's tags were editable and are now *tags*, False otherwise.
+        True when the row's tags were editable (and *expected*) and are
+        now *tags*, False otherwise.
     """
     _flush_chat_events(task_id)
     probed = _task_liveness(task_id, active_task_ids)
     db = _get_db()
+    sql = f"UPDATE task_history SET tags = ?, tags_edited = 1 WHERE id = ? AND {_TAGS_EDITABLE}"
+    params: tuple[Any, ...] = (",".join(tags), task_id, *probed)
+    if expected is not None:
+        sql += " AND tags = ?"
+        params += (",".join(expected),)
     with _rw_lock.write_lock():
-        cursor = db.execute(
-            f"UPDATE task_history SET tags = ?, tags_edited = 1 WHERE id = ? AND {_TAGS_EDITABLE}",
-            (",".join(tags), task_id, *probed),
-        )
+        cursor = db.execute(sql, params)
         return (cursor.rowcount or 0) > 0
 
 
@@ -5728,10 +6327,33 @@ def _add_late_task_usage(
         when it is still running), or ``""`` when every row on the
         chain is finished or the chain reaches a missing row.
     """
+    return _add_late_usage(task_id, tokens, cost, steps, banked) or ([], "")
+
+
+def _add_late_usage(
+    task_id: str, tokens: int, cost: float, steps: int, banked: bool = False,
+) -> tuple[list[tuple[str, int, float, int]], str] | None:
+    """:func:`_add_late_task_usage` for a caller that acts when no row took the spend.
+
+    Such a caller banks the spend on a live agent or makes the row.  A
+    row that is sealed away under its user's key (the private
+    package's history vault; no row is on a machine of one user) is
+    not in the history, and is no row to bank for or to make: the
+    charge is kept for it and added when it is back
+    (:func:`_add_late_usage_locked`).
+
+    Returns:
+        What :func:`_add_late_task_usage` returns, or ``None`` when the
+        charge is kept for *task_id*'s sealed row: it is committed, and
+        nothing is left to bank, to make or to publish.
+    """
+    # A task whose chat was archived is charged where its row is: here.
+    _bring_back(task_id=task_id)
     _flush_chat_events(task_id)
     db = _get_db()
     with _rw_lock.write_lock(), _immediate_txn(db):
-        return _add_late_usage_locked(db, task_id, tokens, cost, steps, banked)
+        updated, running, kept = _add_late_usage_locked(db, task_id, tokens, cost, steps, banked)
+    return None if kept else (updated, running)
 
 
 def _add_keyed_task_usage(
@@ -5768,8 +6390,11 @@ def _add_keyed_task_usage(
         :func:`_add_late_task_usage` returns them, and the
         ``remote_charges`` id of what a running ancestor owes (``0``
         without one); or ``None`` when *key* was charged to the finished
-        *task_id* before.
+        *task_id* before, or is kept for a *task_id* that is sealed away
+        (:func:`_add_late_usage`; once for a key).
     """
+    # A task whose chat was archived is charged where its row is: here.
+    _bring_back(task_id=task_id)
     _flush_chat_events(task_id)
     db = _get_db()
     with _rw_lock.write_lock(), _immediate_txn(db):
@@ -5778,7 +6403,11 @@ def _add_keyed_task_usage(
             (task_id, key),
         ).fetchone():
             return None
-        updated, running = _add_late_usage_locked(db, task_id, tokens, cost, steps, key=key)
+        updated, running, kept = _add_late_usage_locked(
+            db, task_id, tokens, cost, steps, key=key,
+        )
+        if kept:
+            return None
         charge = 0
         if updated and running:
             cursor = db.execute(
@@ -5890,8 +6519,8 @@ def _unpublished_keyed_charge(
 
 def _add_late_usage_locked(
     db: sqlite3.Connection, task_id: str, tokens: int, cost: float, steps: int,
-    banked: bool = False, key: str = "",
-) -> tuple[list[tuple[str, int, float, int]], str]:
+    banked: bool = False, key: str = "", origin: str = "",
+) -> tuple[list[tuple[str, int, float, int]], str, bool]:
     """The walk and the updates of :func:`_add_late_task_usage`, in the caller's write transaction.
 
     Each finished row's share is also retained as a settled
@@ -5905,6 +6534,14 @@ def _add_late_usage_locked(
     ledger carries (its finished ancestors' ledgers never did: their
     shares are retained).
 
+    A row of the chain that is sealed away under its user's key (the
+    private package's history vault) is not in the history: the vault
+    keeps what the walk still carries, in this transaction, and goes
+    on with the walk from that row when it is back
+    (``history_vault.keep_charge``), naming the row the spend was for
+    as *origin*.  The daemon has loaded the vault long before a task
+    thread asks for it here.
+
     Args:
         db: The connection holding the write transaction.
         task_id: Primary key of the ``task_history`` row the spend is for.
@@ -5914,10 +6551,16 @@ def _add_late_usage_locked(
         banked: As :func:`_add_late_task_usage` takes it.
         key: The key a retained charge carries in place of *task_id*
             (:func:`_add_keyed_task_usage`), or ``""``.
+        origin: The row the spend was for, where the walk goes on
+            from *task_id*, a row above it; ``""`` where *task_id* is
+            that row.
 
     Returns:
-        ``(updated, running)`` as :func:`_add_late_task_usage` returns them.
+        ``(updated, running, kept)``: the first two as
+        :func:`_add_late_task_usage` returns them, and whether the
+        charge is kept for *task_id*'s own row, which is sealed away.
     """
+    origin = origin or task_id
     updated: list[tuple[str, int, float, int]] = []
     seen: set[str] = set()
     current = task_id
@@ -5928,9 +6571,13 @@ def _add_late_usage_locked(
             (current,),
         ).fetchone()
         if row is None:
-            return updated, ""
+            vault = singularity.module("multiuser.history_vault")
+            kept = vault is not None and vault.keep_charge(
+                db, current, origin, key, tokens, cost, steps, banked,
+            )
+            return updated, "", bool(kept) and current == task_id
         if not _is_finished(row):
-            return updated, current
+            return updated, current, False
         totals = _add_usage_locked(db, current, tokens, cost, steps)
         if totals is not None:  # pragma: no branch — row read just above
             updated.append((current, *totals))
@@ -5938,10 +6585,10 @@ def _add_late_usage_locked(
                 db.execute(
                     "INSERT INTO remote_charges (task_id, parent_task_id, cost, tokens, steps, "
                     "settled) VALUES (?, ?, ?, ?, ?, 1)",
-                    (key or task_id, current, float(cost), int(tokens), int(steps)),
+                    (key or origin, current, float(cost), int(tokens), int(steps)),
                 )
         current = _safe_str(row["parent_task_id"])
-    return updated, ""
+    return updated, "", False
 
 
 def _flag_int(value: object) -> int:
@@ -6166,7 +6813,8 @@ def _scan_finished_trajectory(
     every reader and writer of the daemon and every other process
     writing ``history.db``.  A WAL reader needs neither lock.
 
-    The id of the task's newest event is read BEFORE the scan: an
+    The id of the task's newest event is read BEFORE the scan
+    (:func:`scan_trajectory`): an
     event committed after it (a journal replay by another thread or
     process landing between this scan and the save's transaction) has
     a greater id, and :func:`_write_finished_row` scans those newer
@@ -6178,8 +6826,8 @@ def _scan_finished_trajectory(
         task_id: The finished row's id.
 
     Returns:
-        The newest event id before the scan and the
-        :func:`trajectory_has_secret` verdict, or ``None`` when no
+        The newest event id before the scan and the scan's verdict
+        (:func:`scan_trajectory`), or ``None`` when no
         row has the id (the save then finds none either, or scans under
         its lock should the row appear in between).
     """
@@ -6190,10 +6838,7 @@ def _scan_finished_trajectory(
     ).fetchone()
     if row is None:
         return None
-    (last_event,) = db.execute(
-        "SELECT COALESCE(MAX(id), 0) FROM events WHERE task_id = ?", (task_id,)
-    ).fetchone()
-    return last_event, trajectory_has_secret(db, task_id, row["task"], row["result"])
+    return scan_trajectory(db, task_id, row["task"], row["result"])
 
 
 def _secret_since_scan(
@@ -6354,6 +6999,8 @@ def _record_model_charge(task_id: str, model: str, cost: float, tokens: int, key
         tokens: Its tokens.
         key: The charge's key, unique to the charge.
     """
+    # A task whose chat was archived gets its record where its row is: here.
+    _bring_back(task_id=task_id)
     _flush_chat_events(task_id)
     db = _get_db()
     with _rw_lock.read_lock():
@@ -6472,22 +7119,26 @@ def task_end_ms(task_id: str) -> int:
     return 0 if row is None else _safe_int(row["end_ts"], 0)
 
 
-def task_chat_id(task_id: str) -> str:
+def task_chat_id(task_id: str, visible: _RowFilter = _EVERY_ROW) -> str:
     """Return the id of the chat task *task_id* is in. Thread-safe.
 
     Args:
         task_id: Primary key of the ``task_history`` row.
+        visible: Only a task this filter keeps: one the asker may see
+            (``access.visible_tasks_sql``).
 
     Returns:
         The row's ``chat_id``; ``""`` when the row is missing (the task
-        was deleted, with its chat or alone) or names no chat.
+        was deleted, with its chat or alone), is none *visible* keeps,
+        or names no chat.
     """
     db = _get_db()
     with _rw_lock.read_lock():
         row = db.execute(
-            "SELECT chat_id FROM task_history WHERE id = ?", (task_id,),
+            f"SELECT chat_id FROM task_history WHERE id = ? {visible[0]}",
+            (task_id, *visible[1]),
         ).fetchone()
-    return "" if row is None else str(row["chat_id"] or "")
+    return "" if row is None else _safe_str(row["chat_id"])
 
 
 def task_start_ms(task_id: str) -> int:
@@ -6679,6 +7330,65 @@ def _make_db_private() -> None:
             pass
 
 
+def _project_with_changes(
+    stored: dict[str, Any],
+    name: str,
+    description: str,
+    settings: dict[str, Any] | None,
+    changed: list[Any],
+) -> tuple[str, str, dict[str, Any] | None]:
+    """Return the name, description and settings project *stored* has once a save changed some.
+
+    Args:
+        stored: The project as stored (:func:`_project_row_to_dict`).
+        name: The name the save carries.
+        description: The description the save carries.
+        settings: The settings the save carries; ``None`` for none.
+        changed: What the save changes: ``"name"``, ``"description"``,
+            ``"settings.<key>"`` for a setting and ``"api_keys.<NAME>"``
+            for an API key.  A setting or a key it names and does not
+            carry is the project's no longer; an entry that is none of
+            these names nothing.
+
+    Returns:
+        *name* and *description* where named, else the stored ones,
+        and the stored settings with the named ones as *settings* has
+        them; ``None`` for the settings of a save that carries none.
+        Stored settings that still have ``victory_sound``, the one box
+        there was for both chat sounds, get the two it stands for in
+        its place when the save names one of them: left there, it
+        would speak again for a sound the save drops.
+    """
+    if "name" not in changed:
+        name = stored["name"]
+    if "description" not in changed:
+        description = stored["description"]
+    if settings is None:
+        return name, description, None
+    merged = dict(stored["settings"])
+    sounds = ("send_sound", "finish_sound")
+    if "victory_sound" in merged and any(f"settings.{sound}" in changed for sound in sounds):
+        both = merged.pop("victory_sound")
+        for sound in sounds:
+            merged.setdefault(sound, both)
+    keys = merged.pop("api_keys", None)
+    keys = dict(keys) if isinstance(keys, dict) else {}
+    groups = {"settings": (merged, settings), "api_keys": (keys, settings.get("api_keys", {}))}
+    for entry in changed:
+        group, _, key = str(entry).partition(".")
+        # The keys are named one by one: as a setting they would all go at once.
+        if group not in groups or key == "api_keys":
+            continue
+        kept, carried = groups[group]
+        if key in carried:
+            kept[key] = carried[key]
+        else:
+            kept.pop(key, None)
+    if keys:
+        merged["api_keys"] = keys
+    return name, description, merged
+
+
 def _save_project(
     project_id: str,
     name: str,
@@ -6686,6 +7396,7 @@ def _save_project(
     settings: dict[str, Any] | None,
     is_pinned: bool | None = None,
     user: str = "",
+    changed: list[Any] | None = None,
 ) -> str:
     """Create a project, or replace the name, description and settings of one.
 
@@ -6694,15 +7405,22 @@ def _save_project(
         name: The project's name.
         description: The project's description.
         settings: What the project overrides (replaces the stored
-            object; nothing is merged).  ``None`` leaves the settings
-            of an existing project alone, whichever process saved
-            them last (they are not read and written back), and
-            creates a new one with none.
+            object; nothing is merged unless *changed* says what to
+            write).  ``None`` leaves the settings of an existing
+            project alone, whichever process saved them last (they
+            are not read and written back), and creates a new one
+            with none.
         is_pinned: The project's pin; ``None`` leaves the pin of an
             existing project alone and creates a new one unpinned.
         user: Who creates the project (``""`` = the owner of the
             machine): a new project is theirs.  An existing project
             stays its creator's, whoever saves it.
+        changed: What of an existing project this save changes
+            (:func:`_project_with_changes`): the rest stays as the row
+            has it when the save is written, whichever page or
+            process saved it last.  A page sends the fields its user
+            left alone from a copy of the project that may be older
+            than the row.  ``None`` replaces the three as given.
 
     Returns:
         The id of the project written, or ``""`` when *project_id*
@@ -6710,7 +7428,6 @@ def _save_project(
     """
     db = _get_db()
     now = time.time()
-    blob = None if settings is None else json.dumps(settings, sort_keys=True)
     if settings and settings.get("api_keys"):
         _make_db_private()
     with _rw_lock.write_lock(), _immediate_txn(db):
@@ -6720,16 +7437,24 @@ def _save_project(
                 "INSERT INTO projects (id, name, description, settings, is_pinned, "
                 "created_at, updated_at, user) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    project_id, name, description, blob or "{}", 1 if is_pinned else 0,
-                    now, now, user,
+                    project_id, name, description, json.dumps(settings or {}, sort_keys=True),
+                    1 if is_pinned else 0, now, now, user,
                 ),
             )
             return project_id
+        if changed is not None:
+            row = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if row is None:
+                return ""
+            name, description, settings = _project_with_changes(
+                _project_row_to_dict(row), name, description, settings, changed,
+            )
         updated = db.execute(
             "UPDATE projects SET name = ?, description = ?, settings = COALESCE(?, settings), "
             "updated_at = ?, is_pinned = COALESCE(?, is_pinned) WHERE id = ?",
             (
-                name, description, blob, now,
+                name, description,
+                None if settings is None else json.dumps(settings, sort_keys=True), now,
                 None if is_pinned is None else int(is_pinned), project_id,
             ),
         ).rowcount
@@ -6850,13 +7575,15 @@ def _chat_owners(chat_ids: Collection[str]) -> dict[str, str]:
     (:func:`_add_task`).  A chat that has tasks and no row (a program
     from before the table wrote them into this database) is the user's
     of its oldest task, one that is no sub-agent's when it has such a
-    task: what the row would have said.
+    task: what the row would have said.  The tasks of a chat nobody
+    used for a month lie in the archive
+    (:mod:`~kiss.agents.sorcar.history_archive`), which leaves the row
+    here; a chat without one is looked for there by the same rule (a
+    database put in place of this one brings no row of a chat it holds
+    no task of), and so is not taken for one nobody has started.
 
-    Takes no ``_rw_lock`` (see the module docstring).  The rows and the
-    tasks of the chats that have none are one snapshot: a deferred
-    transaction, begun and ended in this frame as in
-    :func:`_spend_snapshot`.  Not to be called inside a transaction:
-    SQLite refuses the ``BEGIN``.
+    Takes no ``_rw_lock`` (see the module docstring).  Not to be called
+    inside a transaction: SQLite refuses the ``BEGIN``.
 
     Args:
         chat_ids: The chats to look up.
@@ -6869,7 +7596,62 @@ def _chat_owners(chat_ids: Collection[str]) -> dict[str, str]:
     ids = sorted({chat_id for chat_id in chat_ids if chat_id})
     if not ids:
         return {}
-    db = _get_db()
+    owners = _chat_owners_in(_get_db(), ids)
+    unknown = [chat_id for chat_id in ids if chat_id not in owners]
+    # Inside a view of the archive the tasks just read were the archive's.
+    if unknown and getattr(_thread_local, "archive_view", None) is None:
+        owners.update(_archived_chat_owners(unknown))
+    return owners
+
+
+def _archived_chat_owners(ids: list[str]) -> dict[str, str]:
+    """Return whose each chat of *ids* is by the tasks the archive holds of it. Thread-safe.
+
+    For the chats the live database has neither a row nor a task of.
+    One that was brought back since the live database was read is in
+    neither place as read, so what the archive does not know is looked
+    up in the live database once more: a chat is moved by copying it
+    before it is deleted where it was, and is in one of the two then.
+
+    Args:
+        ids: The chats to look up.
+
+    Returns:
+        As :func:`_chat_owners`.  An archive that cannot be read says
+        nothing (logged): no chat can be opened out of it either.
+    """
+    from kiss.agents.sorcar import history_archive
+
+    owners: dict[str, str] = {}
+    try:
+        with history_archive.archive_view() as view:
+            if view is not None:
+                owners = _chat_owners_in(view, ids)
+    except sqlite3.Error:
+        logger.warning("could not look for whose a chat is in the archive", exc_info=True)
+    # Also where no archive was found: one that held the chat a moment ago may be gone,
+    # every chat of it brought back (``history_archive.restore_everything``).
+    moved = [chat_id for chat_id in ids if chat_id not in owners]
+    if moved:
+        owners.update(_chat_owners_in(_get_db(), moved))
+    return owners
+
+
+def _chat_owners_in(db: sqlite3.Connection, ids: list[str]) -> dict[str, str]:
+    """Return whose each chat of *ids* is as *db* shows it.
+
+    The rows and the tasks of the chats that have none are one
+    snapshot: a deferred transaction, begun and ended in this frame as
+    in :func:`_spend_snapshot`.
+
+    Args:
+        db: The connection of this thread (:func:`_get_db`), or a view
+            of the archive (``history_archive.archive_view``).
+        ids: The chats to look up.
+
+    Returns:
+        As :func:`_chat_owners`.
+    """
     try:
         db.execute("BEGIN")
         owners = {
@@ -7226,6 +8008,7 @@ def _delete_task(task_id: str, gone: list[str] | None = None) -> int:
     """
     if not task_id:
         return 0
+    _bring_back(task_id=task_id)
     _flush_chat_events(task_id)
     idle_owners = _idle_owners(_task_tree(task_id))
     db = _get_db()
@@ -7252,6 +8035,7 @@ def _delete_chat(chat_id: str, gone: list[str] | None = None) -> int:
     """
     if not chat_id:
         return 0
+    _bring_back(chat_id)
     _flush_chat_events()
     idle_owners = _idle_owners(_chat_task_tree(chat_id))
     db = _get_db()
@@ -7334,6 +8118,13 @@ def _reset_caches_locked(key: tuple[str, tuple[int, int] | None]) -> bool:
 
 _BATCH_MAX = 256
 _BATCH_WINDOW_S = 0.020
+#: The queue length from which a producer wakes the writer
+#: (:func:`_queue_chat_event`): 1 while the writer waits for a first
+#: event, ``_BATCH_MAX`` while it waits for its batch to fill, and never
+#: while it writes (it looks at the queue again on its own).  Set by the
+#: writer under ``_pending_cond``, before it looks at the queue it then
+#: waits for; read by the producers after their append, without it.
+_writer_wakes_at = 1
 
 
 def _start_event_writer() -> None:
@@ -7397,17 +8188,29 @@ def _take_batch_locked() -> list[tuple[str, str, float, str]]:
 
     Waits up to 0.2 s for a first event, then up to ``_BATCH_WINDOW_S``
     for the batch to fill.  The caller holds ``_pending_cond``.
+
+    Each wait says at what queue length it wants to be ended
+    (``_writer_wakes_at``) before it looks at the queue: an event
+    appended before that look is seen by it, and one appended after it
+    finds the length to wake at.  The events of a stream that arrive
+    inside the window, which are nearly all of them, wake nobody: a
+    wake-up for each took the interpreter from the thread that was
+    sending that very event to its viewers.
     """
+    global _writer_wakes_at
+    _writer_wakes_at = 1
     if not _event_deque:
         _pending_cond.wait(0.2)
     if not _event_deque:
         return []
+    _writer_wakes_at = _BATCH_MAX
     deadline = time.monotonic() + _BATCH_WINDOW_S
     while len(_event_deque) < _BATCH_MAX:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         _pending_cond.wait(remaining)
+    _writer_wakes_at = sys.maxsize
     return list(itertools.islice(_event_deque, _BATCH_MAX))
 
 
@@ -7756,7 +8559,9 @@ def _prune_final_results_journal(sidecar: str) -> None:
                             dropped = True
                 if not dropped and not spills:
                     return
-                kept.sort()
+                # By ts alone: the stable sort keeps equal-ts records in
+                # read order, the last of which _load_final_results takes.
+                kept.sort(key=lambda entry: entry[0])
                 tmp_path = sidecar + ".pruning"
                 with open(tmp_path, "w", encoding="utf-8") as stream:
                     stream.writelines(raw for _ts, raw in kept)
@@ -8688,7 +9493,9 @@ def _queue_chat_event(
     # Build the complete item first: ``json.dumps`` raises TypeError on a
     # non-serialisable value.  The single ``append`` publishes it; the
     # wake-up is best effort (the writer polls every 0.2 s anyway), so a
-    # Stop injected anywhere in here leaves nothing half-done.
+    # Stop injected anywhere in here leaves nothing half-done.  The
+    # writer is woken only by the event it waits for (the first of a
+    # batch, the one that fills it): see ``_take_batch_locked``.
     item = (
         task_id,
         event if isinstance(event, str) else json.dumps(event),
@@ -8697,7 +9504,8 @@ def _queue_chat_event(
     )
     _event_deque.append(item)
     _start_event_writer()
-    locked_call(_pending_cond, _pending_cond.notify_all)
+    if len(_event_deque) >= _writer_wakes_at:
+        locked_call(_pending_cond, _pending_cond.notify_all)
 
 
 @locked(_pending_cond)
@@ -8706,7 +9514,11 @@ def _pending_count() -> int:
     return len(_event_deque)
 
 
-def _flush_chat_events(task_id: str | None = None) -> None:
+class _WriterStalledError(Exception):
+    """No queued event was written for the stall bound of a flush (:func:`_flush_chat_events`)."""
+
+
+def _flush_chat_events(task_id: str | None = None, stall_s: float | None = None) -> None:
     """Block until queued events have been persisted.
 
     Waits on the writer's condition variable rather than polling, and
@@ -8724,11 +9536,27 @@ def _flush_chat_events(task_id: str | None = None) -> None:
             Write ordering only matters within one task, so a caller
             updating task A must not be delayed by a high-volume run
             in task B.  ``None`` waits for every queued event.
+        stall_s: How long the flush waits while no queued event is
+            written; ``None`` waits for as long as the writer takes.
+            The exit's drain sets it where no thread can watch the
+            wait (:func:`_drain_events_at_exit`).  The journal is then
+            left for the next start: its replay waits for the locks
+            of the database, which have no such bound, and the rows
+            in it are on disk already.
+
+    Raises:
+        _WriterStalledError: No queued event was written for *stall_s* seconds.
     """
     target = locked_call(_pending_cond, _flush_target, task_id)
+    popped, since = _events_popped, time.monotonic()
     while target is not None and not locked_call(_pending_cond, _left_the_queue, target):
+        if popped != _events_popped:
+            popped, since = _events_popped, time.monotonic()
+        elif stall_s is not None and time.monotonic() - since >= stall_s:
+            raise _WriterStalledError
         _start_event_writer()
-    _replay_failed_events()
+    if stall_s is None:
+        _replay_failed_events()
 
 
 def _flush_target(task_id: str | None) -> int | None:
@@ -8774,7 +9602,7 @@ def _left_the_queue(target: int) -> bool:
     return False
 
 
-def _stop_event_writer() -> None:
+def _stop_event_writer(stall_s: float | None = None) -> None:
     """Drain and stop the writer thread (at exit, and in the tests' reset).
 
     A producer can enqueue an event *after* the drain below but
@@ -8783,9 +9611,15 @@ def _stop_event_writer() -> None:
     queue after each stopped writer and drains again (starting a fresh
     writer if needed) until nothing is left unfinished, so no queued
     event is ever stranded.
+
+    Args:
+        stall_s: The stall bound of each drain (:func:`_flush_chat_events`).
+
+    Raises:
+        _WriterStalledError: No queued event was written for *stall_s* seconds.
     """
     while True:
-        _flush_chat_events()
+        _flush_chat_events(stall_s=stall_s)
         t, stop = locked_call(_event_writer_lock, _writer_and_stop)
         if t is not None:
             stop.set()
@@ -8823,17 +9657,60 @@ def _forget_writer(t: threading.Thread) -> None:
         _event_writer_thread = None
 
 
+#: How long the exit waits for its drain (:func:`_drain_events_at_exit`) while no queued event
+#: is written: a fifth more than a healthy writer keeps one batch when the database is busy
+#: (four attempts of ``_BUSY_TIMEOUT_MS`` each, then the append to the journal).
+_EXIT_DRAIN_STALL_S = 1.2 * (4 * _BUSY_TIMEOUT_MS / 1000 + _JOURNAL_APPEND_TIMEOUT_S)
+
+
 def _drain_events_at_exit() -> None:
     """``atexit`` hook: flush queued events before interpreter teardown.
 
     The writer is a daemon thread, so a process exiting right after
-    ``JsonPrinter`` enqueued events would otherwise lose them.  Thread
-    creation can fail during interpreter shutdown, hence best-effort.
+    ``JsonPrinter`` enqueued events would otherwise lose them.  The
+    drain runs on a thread of its own, and the exit waits for it only
+    while events leave the queue: a writer inside a write that never
+    returns, or behind a lock nobody releases, costs the exit
+    ``_EXIT_DRAIN_STALL_S`` and the events still queued, not a process
+    that never ends.  Where no thread can be started the drain runs
+    here and keeps that bound itself, in its wait for the writer.
+    """
+    drain = threading.Thread(target=_drain_events, name="kiss-event-drain", daemon=True)
+    try:
+        drain.start()
+    except RuntimeError:
+        stalled = _drain_events(_EXIT_DRAIN_STALL_S)
+    else:
+        popped, since = _events_popped, time.monotonic()
+        while drain.is_alive() and time.monotonic() - since < _EXIT_DRAIN_STALL_S:
+            drain.join(0.05)
+            if popped != _events_popped:
+                popped, since = _events_popped, time.monotonic()
+        stalled = drain.is_alive()
+    if stalled:
+        logger.warning(
+            "no queued event was written for %.0fs: exiting with %d event(s) unwritten",
+            _EXIT_DRAIN_STALL_S, len(_event_deque),
+        )
+
+
+def _drain_events(stall_s: float | None = None) -> bool:
+    """Drain and stop the writer; a failure is logged, since the interpreter is exiting.
+
+    Args:
+        stall_s: The stall bound of the drain (:func:`_flush_chat_events`),
+            for the caller no thread watches.
+
+    Returns:
+        True when the drain gave up: no queued event was written for *stall_s* seconds.
     """
     try:
-        _stop_event_writer()
+        _stop_event_writer(stall_s)
+    except _WriterStalledError:
+        return True
     except Exception:  # pragma: no cover — interpreter shutdown edge
         logger.debug("event drain at exit failed", exc_info=True)
+    return False
 
 
 atexit.register(_drain_events_at_exit)
@@ -8974,6 +9851,33 @@ def _write_stub_transcript(batch: list[tuple[str, str, float, str]]) -> None:
     _write_event_batch(batch, stub=True)
 
 
+#: The rows of a task whose ``seq`` is in a JSON array, as
+#: :func:`_select_event_rows` returns its rows of more bytes than
+#: :data:`MAX_EVENT_ROW_CHARS`: whole when a row has no more
+#: characters than that, and clipped by SQLite otherwise.  A row is
+#: read and its length counted once, in a subquery the planner cannot
+#: merge into the statement (both are ordered, and the ``LIMIT`` keeps
+#: the subquery's order): merged, a row was read and its characters
+#: counted wherever it or its length is named, and such a row has up
+#: to 100 MB of them.  One statement reads them all: a statement per
+#: row gave its buffers back after every row, and getting 4 MB and
+#: more again for the next one cost half as much again.
+_LONG_EVENT_ROWS_SQL = (
+    "SELECT seq, timestamp, "
+    "CASE WHEN size <= ? THEN event_json END AS event_json, size, "
+    "CASE WHEN size > ? AND json_valid(event_json) "
+    "THEN json_extract(event_json, '$.type') END AS big_type, "
+    "CASE WHEN size > ? AND json_valid(event_json) "
+    "THEN substr(json_extract(event_json, '$.text'), 1, ?) END AS big_text, "
+    "CASE WHEN size > ? AND json_valid(event_json) "
+    "AND length(json_remove(event_json, '$.text')) <= ? "
+    "THEN json_remove(event_json, '$.text') END AS big_rest "
+    "FROM (SELECT seq, timestamp, event_json, length(event_json) AS size "
+    "FROM events WHERE task_id = ? AND seq IN (SELECT value FROM json_each(?)) "
+    "ORDER BY seq LIMIT -1) ORDER BY seq"
+)
+
+
 def _select_event_rows(
     db: sqlite3.Connection,
     task_id: str,
@@ -8994,6 +9898,18 @@ def _select_event_rows(
     :func:`_decode_event_rows` replaces the row by a clipped event (or
     a ``system_output`` note naming the event type and size when it
     carried no ``text``).
+    Nearly every row is whole for sure: one of at most
+    :data:`MAX_EVENT_ROW_CHARS` bytes has no more characters than
+    that, and SQLite has a text's size in bytes at hand, where
+    ``length`` reads every character of it (counting them cost more
+    than a third of reading the transcript).  The size is asked for
+    as the length of the text as a BLOB, which every SQLite answers,
+    at no cost for a row it returns (``octet_length``, there from
+    3.43 on, only spares it the reading of a row of more bytes).
+    Only the rows of more bytes are read again, by the statement that
+    counts their characters and clips them
+    (:data:`_LONG_EVENT_ROWS_SQL`); one that is gone by then (another
+    process deleted it) is left out.
 
     Args:
         db: Active database connection.
@@ -9001,20 +9917,30 @@ def _select_event_rows(
         spans: ``(first seq, last seq)`` ranges, ascending and disjoint,
             to read instead of the whole transcript (a part of a
             lazily loaded one: :func:`_load_task_events_by_seq`).
+
+    Returns:
+        The rows.  ``seq``, ``timestamp`` and ``event_json`` are their
+        first three columns (:func:`_decode_event_row` reads the last
+        two by position) and the only ones of a row that is whole.
     """
     sql = (
-        "SELECT seq, timestamp, length(event_json) AS size, "
-        "CASE WHEN length(event_json) <= ? THEN event_json END AS event_json, "
-        "CASE WHEN length(event_json) > ? AND json_valid(event_json) "
-        "THEN json_extract(event_json, '$.type') END AS big_type, "
-        "CASE WHEN length(event_json) > ? AND json_valid(event_json) "
-        "THEN substr(json_extract(event_json, '$.text'), 1, ?) END AS big_text, "
-        "CASE WHEN length(event_json) > ? AND json_valid(event_json) "
-        "AND length(json_remove(event_json, '$.text')) <= ? "
-        "THEN json_remove(event_json, '$.text') END AS big_rest "
+        "SELECT seq, timestamp, "
+        "CASE WHEN length(CAST(event_json AS BLOB)) <= ? THEN event_json END AS event_json "
         "FROM events WHERE task_id = ? "
     )
-    params = (
+    params = (MAX_EVENT_ROW_CHARS, task_id)
+    if spans is None:
+        rows = db.execute(sql + "ORDER BY seq", params).fetchall()
+    else:
+        rows = []
+        for first, last in spans:
+            rows += db.execute(
+                sql + "AND seq BETWEEN ? AND ? ORDER BY seq", (*params, first, last),
+            ).fetchall()
+    long_seqs = [r[0] for r in rows if r[2] is None]
+    if not long_seqs:
+        return rows
+    long_params = (
         MAX_EVENT_ROW_CHARS,
         MAX_EVENT_ROW_CHARS,
         MAX_EVENT_ROW_CHARS,
@@ -9022,15 +9948,26 @@ def _select_event_rows(
         MAX_EVENT_ROW_CHARS,
         MAX_EVENT_REST_CHARS,
         task_id,
+        json.dumps(long_seqs),
     )
-    if spans is None:
-        return db.execute(sql + "ORDER BY seq", params).fetchall()
-    rows: list[sqlite3.Row] = []
-    for first, last in spans:
-        rows += db.execute(
-            sql + "AND seq BETWEEN ? AND ? ORDER BY seq", (*params, first, last),
-        ).fetchall()
-    return rows
+    long_rows = {r[0]: r for r in db.execute(_LONG_EVENT_ROWS_SQL, long_params)}
+    return [
+        long_rows[r[0]] if r[2] is None else r
+        for r in rows
+        if r[2] is not None or r[0] in long_rows
+    ]
+
+
+#: Reads the JSON value a text begins with: returns the value and
+#: where it ends.
+_decode_json = json.JSONDecoder().raw_decode
+
+#: A stored row of at least this many characters keeps its JSON text
+#: on the event it is decoded into (:func:`_decode_event_row`).  Nine
+#: rows in ten are a streamed token's, far shorter: a replay merges
+#: those, and keeping a text costs what writing a few hundred
+#: characters does.
+KEPT_ROW_CHARS = 1024
 
 
 def _decode_event_row(r: sqlite3.Row) -> dict[str, object] | None:
@@ -9043,19 +9980,51 @@ def _decode_event_row(r: sqlite3.Row) -> dict[str, object] | None:
     int conversion limit are plain ``ValueError``, a text nested too
     deep a ``RecursionError``.  Raising on one row hid the task's
     whole transcript.
+
+    A row is nearly always one JSON value and nothing else, which one
+    call of the decoder reads; ``json.loads`` spends half as long
+    again around that call on the row of a streamed token, which most
+    rows are.  Any other text (white space around the value, bytes, a
+    malformed row) is left to ``json.loads``, which decodes or refuses
+    it as before.
+
+    A long row read by that one call keeps its text
+    (:data:`KEPT_ROW_CHARS`): its event is a
+    :class:`~kiss.agents.sorcar.event_text.SerialisedEvent`, which a
+    replay sends as that text with its stamps added, where it wrote
+    the megabytes it had just read twice over.  The text is what
+    ``json.dumps`` wrote for the event (:func:`_queue_chat_event`);
+    one that is not ASCII is not that, and is not kept: a replay
+    counts a text's characters as its bytes.
+
+    Args:
+        r: The row: its second column is the event's ``timestamp``
+            and its third the ``event_json``, ``NULL`` in a row
+            SQLite clipped.
     """
+    timestamp, text = r[1], r[2]
+    ev: dict[str, object]
     try:
-        if r["event_json"] is None:
-            ev = _clipped_event_row(r["big_type"], r["big_text"], r["big_rest"], r["size"])
-            if ev is None:
+        if text is None:
+            clipped = _clipped_event_row(r["big_type"], r["big_text"], r["big_rest"], r["size"])
+            if clipped is None:
                 return None
+            ev = clipped
         else:
-            ev = json.loads(r["event_json"])
-        ev["_timestamp"] = r["timestamp"]
+            try:
+                ev, end = _decode_json(text)
+            except (ValueError, TypeError):
+                ev = json.loads(text)
+            else:
+                if end != len(text):
+                    ev = json.loads(text)
+                elif end >= KEPT_ROW_CHARS and type(ev) is dict and text.isascii():
+                    ev = event_text.holding(ev, text)
+        ev["_timestamp"] = timestamp
     except (ValueError, TypeError, RecursionError):
         logger.debug("Exception caught", exc_info=True)
         return None
-    return cast("dict[str, object]", ev)
+    return ev
 
 
 def _decode_event_rows(event_rows: list[sqlite3.Row]) -> list[dict[str, object]]:

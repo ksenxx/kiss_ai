@@ -10,8 +10,10 @@
 # Run it on a Mac where the Mac package (scripts/build-macos-pkg.sh) or
 # install.sh has finished and the API key of a model provider has been
 # entered in the app's Settings.  It checks that the install recorded no
-# problem, that the app is in ~/Applications and the daemon registered with
-# launchd, then runs two small tasks and checks the files each leaves behind:
+# problem, that a customer's install (one without --dev) left no source
+# code of KISS Sorcar on the Mac, that the app is in ~/Applications and the
+# daemon registered with launchd, then runs two small tasks and checks the
+# files each leaves behind:
 #
 #   1. with the sorcar command in a new login shell, as typed into a new
 #      Terminal window (the agent runs without the daemon): the output of a
@@ -22,8 +24,9 @@
 # A task may spend at most 2 USD.  KISS_CHECK_MODEL names the model to use
 # (default: the best model for the configured API keys).
 #
-# The package ships this file (~/.kiss/kiss_pkg/scripts), and
-# scripts/check-macos-pkg-vm.sh runs it on a clean virtual Mac.
+# scripts/check-macos-pkg-vm.sh copies this file to a clean virtual Mac
+# and runs it there: the package's own copy of it is deleted with the
+# sources the package unpacked.
 
 set -euo pipefail
 
@@ -76,6 +79,18 @@ EOF
 # while the install as a whole succeeds.
 [ ! -s "$HOME/.kiss/.install-problems" ] \
     || fail "the install recorded problems:"$'\n'"$(cat "$HOME/.kiss/.install-problems")"
+# A customer's install (the state directory has no .dev-install, which
+# install.sh --dev writes) leaves no source code of KISS Sorcar: no copy
+# of the sources an installer made, and in the app no Python file other
+# than the version, the one install.sh keeps as text.
+if [ ! -e "$HOME/.kiss/.dev-install" ]; then
+    for copy in "$HOME/.kiss/kiss_ai" "$HOME/.kiss/kiss_pkg"; do
+        [ ! -e "$copy" ] || fail "the install left the source code in $copy"
+    done
+    left="$(find "$APP_DIR" -name .venv -prune -o -name '*.py' -type f \
+        ! -path "$APP_DIR/src/kiss/core/_version.py" -print)"
+    [ -z "$left" ] || fail "the install left source code in the app:"$'\n'"$left"
+fi
 [ -d "$HOME/Applications/KISS Sorcar.app" ] || fail "the KISS Sorcar app is not in ~/Applications"
 launchctl print "gui/$(id -u)/com.kiss.web-server" > /dev/null 2>&1 \
     || fail "the kiss-web daemon is not registered with launchd"

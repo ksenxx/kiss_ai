@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import sys
 import threading
+from functools import partial
 from typing import Any
 
 import pytest
 
+from kiss.tests.conftest import wait_for
 from kiss.tests.server.pause import Pause, Pauses
 
 _traced: list[str] = []
@@ -43,6 +45,29 @@ def _n_is_one(frame_locals: dict[str, Any]) -> bool:
 
 def _never(_frame_locals: dict[str, Any]) -> bool:
     return False
+
+
+def _together(barrier: threading.Barrier, _frame_locals: dict[str, Any]) -> bool:
+    barrier.wait(10)  # both threads are matching at once
+    return True
+
+
+def test_two_threads_matching_at_once_hold_only_one() -> None:
+    """Of two threads that match at the same moment, one is held and the other goes on."""
+    workers = [threading.Thread(target=_step, args=(n,), daemon=True) for n in (1, 2)]
+    with Pause(_step.__code__, partial(_together, threading.Barrier(2))) as pause:
+        try:
+            for worker in workers:
+                worker.start()
+            assert pause.paused.wait(10), "no worker was held"
+            assert wait_for(lambda: any(not w.is_alive() for w in workers), 10)
+            assert sum(worker.is_alive() for worker in workers) == 1
+        finally:
+            pause.release()
+            for worker in workers:
+                if worker.ident is not None:
+                    worker.join(10)
+    assert not any(worker.is_alive() for worker in workers)
 
 
 def test_pause_keeps_pre_existing_trace_hooks() -> None:

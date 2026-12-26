@@ -26,7 +26,6 @@ actual on-disk git repositories (no mocks).
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 from pathlib import Path
 
@@ -35,6 +34,7 @@ from kiss.agents.sorcar.git_worktree import (
     MergeResult,
     _git,
 )
+from kiss.tests.agents.seas.conftest import commit, init_repo
 from kiss.tests.conftest import seed_worktree
 
 PROMPT = "make the history panel occupy 1/4th of the browser screen"
@@ -42,39 +42,20 @@ RESULT = "History panel now occupies 1/4 of the screen; 43 tests green."
 
 
 def _make_repo(path: Path) -> Path:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "T"],
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        check=True,
-    )
+    """Create a git repo on ``main`` with one initial commit at *path*.
+
+    :func:`init_repo` gives it its own identity and ``commit.gpgsign =
+    false``; its worktrees share that config.
+    """
+    init_repo(path)
+    commit(path, "initial", {"README.md": "# Test\n"})
     return path
 
 
 def _create_worktree(repo: Path, branch: str) -> Path:
     """Create a worktree at repo/.kiss-worktrees/<slug>."""
-    slug = branch.replace("/", "_")
-    wt_dir = repo / ".kiss-worktrees" / slug
+    wt_dir = repo / ".kiss-worktrees" / branch.replace("/", "_")
     assert GitWorktreeOps.create(repo, branch, wt_dir)
-    subprocess.run(
-        ["git", "-C", str(wt_dir), "config", "user.email", "t@t.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(wt_dir), "config", "user.name", "T"],
-        check=True,
-    )
     return wt_dir
 
 
@@ -357,12 +338,14 @@ class TestAgentMergeCarriesPromptAndResult:
     even when the agent committed its own work manually.
     """
 
-    def _make_agent(self, repo: Path, branch: str, wt_dir: Path):  # noqa: ANN202
+    def _make_agent(  # noqa: ANN202
+        self, repo: Path, branch: str, wt_dir: Path, with_baseline: bool = True
+    ):
         from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
         from kiss.agents.sorcar.git_worktree import GitWorktree
 
         agent = ChatSorcarAgent("wt-merge-msg-test")
-        baseline = GitWorktreeOps.head_sha(wt_dir)
+        baseline = GitWorktreeOps.head_sha(wt_dir) if with_baseline else None
         seed_worktree(agent, GitWorktree(
             repo_root=repo,
             wt_dir=wt_dir,
@@ -401,16 +384,7 @@ class TestAgentMergeCarriesPromptAndResult:
             repo = _make_repo(Path(tmp) / "repo")
             branch = "kiss/wt-msg-agent-3"
             wt_dir = _create_worktree(repo, branch)
-            from kiss.agents.sorcar.git_worktree import GitWorktree
-
-            agent = self._make_agent(repo, branch, wt_dir)
-            seed_worktree(agent, GitWorktree(
-                repo_root=repo,
-                wt_dir=wt_dir,
-                branch=branch,
-                original_branch="main",
-                baseline_commit=None,
-            ))
+            agent = self._make_agent(repo, branch, wt_dir, with_baseline=False)
             agent_msg = _agent_manual_commit(wt_dir)
             agent._last_user_prompt = PROMPT
             agent._last_result_summary = RESULT

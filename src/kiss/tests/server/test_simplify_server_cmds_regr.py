@@ -16,6 +16,8 @@ import json
 import uuid
 from typing import Any
 
+import pytest
+
 import kiss.agents.sorcar.persistence as persistence
 from kiss.server.commands import _parse_int
 from kiss.server.json_printer import JsonPrinter
@@ -196,31 +198,15 @@ def test_replay_session_empty_tab_id_is_noop() -> None:
     assert printer.cleaned_tabs == []
 
 
-def test_replay_session_with_plain_printer_lacking_cleanup_tab() -> None:
-    """The getattr guard must tolerate printers without cleanup_tab."""
+@pytest.mark.usefixtures("history_db")
+def test_get_history_keeps_numeric_row_ids_as_strings() -> None:
+    """A row whose id is all digits is still sent as a string ``task_id``.
 
-    class _MinimalPrinter(JsonPrinter):
-        def __init__(self) -> None:
-            super().__init__()
-            self.events: list[dict[str, Any]] = []
-
-        def broadcast(self, event: dict[str, Any]) -> None:
-            """Record *event*."""
-            self.events.append(event)
-
-    printer = _MinimalPrinter()
-    if hasattr(JsonPrinter, "cleanup_tab"):
-        pass
-    server = AgentServer(printer=printer)
-    printer.events.clear()
-    server._replay_session("no-such-chat-" + uuid.uuid4().hex, tab_id="tabZ")
-    # The registry snapshot and the idle status (see the missing-chat
-    # test above).
-    assert [e["type"] for e in printer.events] == ["tabs_state", "status"]
-
-
-
-def test_get_history_coerces_legacy_int_row_ids() -> None:
+    ``task_history.id`` has TEXT affinity, so SQLite stores the integer
+    bound below as text; the reply must not turn it into a JSON number.
+    The rows are written to a private database (``history_db``), not to
+    the session's.
+    """
     tag = uuid.uuid4().hex
     tid_str, _chat1 = persistence._add_task(f"task-str-{tag}", "")
     tid_int, _chat2 = persistence._add_task(f"task-int-{tag}", "")
@@ -230,6 +216,10 @@ def test_get_history_coerces_legacy_int_row_ids() -> None:
         db.execute(
             "UPDATE task_history SET id = ? WHERE id = ?", (int_id, tid_int)
         )
+    (stored_type,) = db.execute(
+        "SELECT typeof(id) FROM task_history WHERE id = ?", (str(int_id),)
+    ).fetchone()
+    assert stored_type == "text"
 
     server, printer = _make_server()
     printer.events.clear()

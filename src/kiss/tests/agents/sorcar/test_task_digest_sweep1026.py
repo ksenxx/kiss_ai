@@ -39,33 +39,20 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from kiss.agents.sorcar import persistence, task_digest
 from kiss.tests.agents.sorcar.test_persistence_read_lock_stall import EVENTS, add_heavy_task
-from kiss.tests.persistence_helpers import close_db
 
 #: Upper bound on how long a probe waits for the step it expects to see
 #: before the lock is taken.  Normally a few milliseconds.
 PROBE_TIMEOUT_S = 10.0
-
-
-@pytest.fixture
-def kiss_home(tmp_path: Path) -> Iterator[Path]:
-    """Point persistence at a throwaway KISS_HOME (no owner marker yet) and restore it."""
-    saved = (persistence._KISS_DIR, persistence._DB_PATH)
-    persistence._KISS_DIR = tmp_path
-    persistence._DB_PATH = tmp_path / "history.db"
-    try:
-        yield tmp_path
-    finally:
-        close_db()
-        persistence._KISS_DIR, persistence._DB_PATH = saved
+#: How long the decoder stays parked at most; longer than every probe wait
+#: so the writer's verdict is always taken while the decoder is parked.
+PARK_TIMEOUT_S = 6 * PROBE_TIMEOUT_S
 
 
 def _threads_with_open_conns() -> set[threading.Thread]:
@@ -148,23 +135,29 @@ def test_child_tasks_opens_its_connection_before_the_read_lock(kiss_home: Path) 
 
 
 class _ParkDecoder(logging.Handler):
-    """Park the thread that logs the decoder's "Exception caught" record.
+    """Park the loader thread at the decoder's "Exception caught" record.
 
-    ``entered`` is set from inside ``_decode_event_rows`` (the corrupt
-    row's DEBUG record is emitted there and nowhere else on the load
-    path); the thread then waits for ``resume``.
+    ``entered`` is set from inside ``_decode_event_row`` on the *loader*
+    thread (the corrupt row's DEBUG record); the thread then waits for
+    ``resume`` and, before it leaves the decoder, records in
+    ``writer_seen`` whether the writer had the lock by then: only a
+    writer that got in while the decoder was parked counts.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, loader: threading.Thread, acquired: threading.Event) -> None:
         super().__init__(level=logging.DEBUG)
+        self.loader = loader
+        self.acquired = acquired
         self.entered = threading.Event()
         self.resume = threading.Event()
+        self.writer_seen = False
 
     def emit(self, record: logging.LogRecord) -> None:
         """Signal decoder entry and block until the test resumes the thread."""
-        if record.getMessage() == "Exception caught":
+        if record.funcName == "_decode_event_row" and record.thread == self.loader.ident:
             self.entered.set()
-            self.resume.wait(PROBE_TIMEOUT_S)
+            self.resume.wait(PARK_TIMEOUT_S)
+            self.writer_seen = self.acquired.is_set()
 
 
 def _take_write_lock(acquired: threading.Event) -> None:
@@ -179,28 +172,28 @@ def writer_acquires_while_decoding(load: Callable[[], Any]) -> tuple[bool, Any]:
     Returns ``(writer_got_lock, result)``.  The caller's task must carry
     one undecodable event row so the decoder logs its DEBUG record.
     """
-    park = _ParkDecoder()
-    level_before = persistence.logger.level
-    persistence.logger.setLevel(logging.DEBUG)
-    persistence.logger.addHandler(park)
     result: list[Any] = []
     loader = threading.Thread(target=_collect, args=(load, result))
     acquired = threading.Event()
     writer = threading.Thread(target=_take_write_lock, args=(acquired,))
+    park = _ParkDecoder(loader, acquired)
+    level_before = persistence.logger.level
+    persistence.logger.setLevel(logging.DEBUG)
+    persistence.logger.addHandler(park)
     try:
         loader.start()
         assert park.entered.wait(PROBE_TIMEOUT_S), "the corrupt row never reached the decoder"
         writer.start()
-        writer_got_lock = acquired.wait(2.0)
+        acquired.wait(PROBE_TIMEOUT_S)
     finally:
         park.resume.set()
-        loader.join(PROBE_TIMEOUT_S)
+        loader.join(PARK_TIMEOUT_S)
         if writer.ident is not None:
-            writer.join(PROBE_TIMEOUT_S)
+            writer.join(PARK_TIMEOUT_S)
         persistence.logger.removeHandler(park)
         persistence.logger.setLevel(level_before)
     assert not loader.is_alive() and not writer.is_alive()
-    return writer_got_lock, result[0]
+    return park.writer_seen, result[0]
 
 
 def test_load_task_decodes_outside_the_read_lock(kiss_home: Path) -> None:

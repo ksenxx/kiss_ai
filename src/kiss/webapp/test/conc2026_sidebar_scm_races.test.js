@@ -4,7 +4,7 @@
 // add your name here
 //
 // End-to-end (jsdom) tests for message-ordering races and redundancies
-// in the remote webapp's Explorer / Source Control sidebar
+// in the remote webapp's Explorer and Source Control apps
 // (media/main.js).  Each test asserts the CORRECT behavior:
 //
 // * CAND-1: a successful `move` fsResult arriving after the user Cut a
@@ -32,8 +32,7 @@ const {
   makePage: makeHarnessPage,
   makeRunner,
   byId,
-  showSection,
-  showPane,
+  scmBadge,
   rightClick,
   all,
   menuItem,
@@ -43,9 +42,10 @@ const {
   pinWorkspace,
 } = require('./ui_antipattern_harness');
 
-const {test, report} = makeRunner();
-
+// The runner closes these once each test has ended, pass or fail.
 const pages = [];
+
+const {test, report} = makeRunner({windows: pages});
 
 function makePage() {
   const page = makeHarnessPage();
@@ -363,8 +363,6 @@ async function main() {
     );
     // The workspace changes to another repository.
     pinWorkspace(win, WD2);
-    showSection(win, 'meta-explorer');
-    showPane(win, 'meta-scm-tab');
     const st = ofType(posted, 'gitStatus');
     assert.strictEqual(
       st[st.length - 1].workDir,
@@ -407,10 +405,22 @@ async function main() {
     const taskWt = WD + '/.kiss-worktrees/a';
     const change = n => ({path: 'f' + n + '.py', status: 'M'});
     const worktrees = [
-      {path: WD, name: 'repo', head: SHA_A, branch: 'main', current: true,
-        changes: [change(1), change(2)]},
-      {path: taskWt, name: 'a', head: SHA_A, branch: 'kiss/a', current: false,
-        changes: [1, 2, 3, 4, 5, 6, 7].map(change)},
+      {
+        path: WD,
+        name: 'repo',
+        head: SHA_A,
+        branch: 'main',
+        current: true,
+        changes: [change(1), change(2)],
+      },
+      {
+        path: taskWt,
+        name: 'a',
+        head: SHA_A,
+        branch: 'kiss/a',
+        current: false,
+        changes: [1, 2, 3, 4, 5, 6, 7].map(change),
+      },
     ];
     const status = (token, taskWorktree) => ({
       type: 'gitStatus',
@@ -425,7 +435,7 @@ async function main() {
     const forA = ofType(posted, 'gitStatus').pop();
     assert.strictEqual(forA.tabId, 'a');
     send(win, status(forA.token, taskWt));
-    const badge = byId(win, 'scm-hdr-count');
+    const badge = scmBadge(win);
     assert.strictEqual(badge.textContent, '7', "chat A's task worktree");
     win._testApi.switchToTab('b');
     const forB = ofType(posted, 'gitStatus').pop();
@@ -444,7 +454,6 @@ async function main() {
   });
 
   report('conc2026_sidebar_scm_races');
-  for (const win of pages) win.close();
 }
 
 main().catch(err => {

@@ -36,6 +36,8 @@ import io
 import threading
 import time
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -45,6 +47,19 @@ import kiss.server.speech as speech
 from kiss.core.file_lock import lock_exclusive, unlock
 
 _STALL_WINDOW_SECONDS = 30.0
+
+
+class _LocalServer(http.server.ThreadingHTTPServer):
+    """Loopback HTTP server whose ``server_close`` joins every handler thread."""
+
+    daemon_threads = False  # tracked, so ``server_close`` joins them
+
+    def __init__(
+        self, handler: type[http.server.BaseHTTPRequestHandler], payload: bytes,
+    ) -> None:
+        super().__init__(("127.0.0.1", 0), handler)
+        self.payload = payload
+        self.release = threading.Event()
 
 
 class _StallingHandler(http.server.BaseHTTPRequestHandler):
@@ -57,7 +72,7 @@ class _StallingHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"PK\x03\x04")
         self.wfile.flush()
-        cast(Any, self.server).release.wait(_STALL_WINDOW_SECONDS)
+        cast(_LocalServer, self.server).release.wait(_STALL_WINDOW_SECONDS)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
@@ -67,7 +82,7 @@ class _ZipHandler(http.server.BaseHTTPRequestHandler):
     """Serves ``server.payload`` (a complete zip archive)."""
 
     def do_GET(self) -> None:  # noqa: N802 — http.server API
-        payload = cast(Any, self.server).payload
+        payload = cast(_LocalServer, self.server).payload
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Length", str(len(payload)))
@@ -78,12 +93,27 @@ class _ZipHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def _start_local_server(
-    handler: type[http.server.BaseHTTPRequestHandler],
-) -> http.server.ThreadingHTTPServer:
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd
+@contextmanager
+def _serving(
+    handler: type[http.server.BaseHTTPRequestHandler], payload: bytes = b"",
+) -> Iterator[_LocalServer]:
+    """Serve *handler* on loopback for the block, then stop and join everything.
+
+    The listener is closed even when the serving thread cannot start.
+    On exit a stalled handler is released first, then the serve loop is
+    shut down and its thread joined, and ``server_close`` joins the
+    handler threads (each bounded by :data:`_STALL_WINDOW_SECONDS`).
+    """
+    with _LocalServer(handler, payload) as httpd:
+        serving = threading.Thread(target=httpd.serve_forever, daemon=True)
+        serving.start()
+        try:
+            yield httpd
+        finally:
+            httpd.release.set()
+            httpd.shutdown()  # returns once serve_forever has exited
+            serving.join(timeout=10)
+    assert not serving.is_alive(), "the serving thread did not stop"
 
 
 def _non_lock_leftovers(models_dir: Path) -> list[str]:
@@ -99,15 +129,13 @@ class TestD1DownloadTimeout:
     ) -> None:
         """A stalled server must not wedge the download (or the flock)."""
         monkeypatch.setenv("KISS_VOICE_DOWNLOAD_TIMEOUT", "1")
-        httpd = _start_local_server(_StallingHandler)
-        cast(Any, httpd).release = threading.Event()
-        try:
+        with _serving(_StallingHandler) as httpd:
             url = f"http://127.0.0.1:{httpd.server_address[1]}/m.zip"
             models_dir = tmp_path / "models"
             start = time.monotonic()
             with pytest.raises(OSError):
-                speech._ensure_downloaded_model(
-                    models_dir, "stall-model", url,
+                speech.download_once(
+                    url, models_dir / "stall-model", speech._publish_model_zip,
                 )
             elapsed = time.monotonic() - start
             assert elapsed < 10.0, (
@@ -120,9 +148,6 @@ class TestD1DownloadTimeout:
                     "the download lock was not released"
                 )
                 unlock(lock_file)
-        finally:
-            cast(Any, httpd).release.set()
-            httpd.shutdown()
 
     def test_download_and_extract_still_work(self, tmp_path: Path) -> None:
         """The chunked-copy download must publish an intact model dir."""
@@ -130,26 +155,16 @@ class TestD1DownloadTimeout:
         with zipfile.ZipFile(buf, "w") as zf:
             zf.writestr("ok-model/README", "wave3-d1 payload")
             zf.writestr("ok-model/am/final.mdl", "x" * 4096)
-        httpd = _start_local_server(_ZipHandler)
-        cast(Any, httpd).payload = buf.getvalue()
-        try:
+        with _serving(_ZipHandler, buf.getvalue()) as httpd:
             url = f"http://127.0.0.1:{httpd.server_address[1]}/ok.zip"
             models_dir = tmp_path / "models"
-            model_dir = speech._ensure_downloaded_model(
-                models_dir, "ok-model", url,
+            model_dir = speech.download_once(
+                url, models_dir / "ok-model", speech._publish_model_zip,
             )
             assert model_dir == models_dir / "ok-model"
             assert (model_dir / "README").read_text() == "wave3-d1 payload"
             assert (model_dir / "am" / "final.mdl").read_text() == "x" * 4096
             assert _non_lock_leftovers(models_dir) == ["ok-model"]
-        finally:
-            httpd.shutdown()
-
-
-
-
-
-
 
 
 if __name__ == "__main__":

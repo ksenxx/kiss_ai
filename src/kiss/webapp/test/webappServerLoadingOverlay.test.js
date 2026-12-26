@@ -21,7 +21,7 @@ const {
   overlayText,
   ok,
 } = require('./transport_page_helpers');
-const {captureTimers} = require('./simplify2_harness');
+const {captureTimers, fireCapturedTimers} = require('./simplify2_harness');
 
 const RECONNECTING = 'Reconnecting to KISS Sorcar Server ...';
 
@@ -100,7 +100,7 @@ async function run() {
     const backoff = timers.filter(t => t.ms >= 500 && t.ms < 1000);
     assert.strictEqual(backoff.length, 1, 'onclose arms one 0.5-1 s backoff');
     assert.strictEqual(sockets.length, 1, 'no socket before the backoff fires');
-    backoff[0].cb();
+    fireCapturedTimers(window, backoff);
     assert.strictEqual(sockets.length, 2, 'the backoff opens a 2nd socket');
     ok('onclose reconnects: a 2nd socket is opened');
     window.close();

@@ -26,9 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import shutil
-import tempfile
+import shlex
 import time
 import unittest
 from pathlib import Path
@@ -37,21 +35,13 @@ from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import connect
 
-import kiss.agents.sorcar.persistence as persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree, GitWorktreeOps
-from kiss.core import user_config
 from kiss.server import agent_state
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import seed_worktree
-from kiss.tests.server.conftest import (
-    assert_repo_root,
-    find_free_port,
-    no_verify_ssl,
-    run_git,
-    run_git_checked,
-)
-from kiss.tests.server.parallel_agent_harness import OfflineFastModel
+from kiss.tests.server.conftest import find_free_port, no_verify_ssl, run_git, run_git_checked
+from kiss.tests.server.parallel_agent_harness import IsolatedKissHome, OfflineFastModel
 
 _TAB = "detached-merge-tab"
 _TASK_ID = "task-detached-merge"
@@ -70,24 +60,74 @@ exit 0
 """
 
 
+def install_blocking_hook(repo: Path, hooks: Path, started: Path, release: Path) -> None:
+    """Install in *hooks* a real ``pre-commit`` hook that blocks a commit of *repo*.
+
+    The hook creates *started*, then waits until *release* exists.  The
+    repository's own ``core.hooksPath`` names *hooks*, so a
+    ``core.hooksPath`` of the user's global configuration does not send
+    git to other hooks, and the paths are quoted for the shell.
+    """
+    hooks.mkdir()
+    run_git_checked(repo, "config", "core.hooksPath", str(hooks))
+    block = hooks / "block.sh"
+    block.write_text(_HOOK, encoding="utf-8")
+    script = hooks / "pre-commit"
+    command = shlex.join([str(block), str(started), str(release)])
+    script.write_text(f"#!/bin/sh\nexec {command}\n", encoding="utf-8")
+    script.chmod(0o755)
+    block.chmod(0o755)
+
+
+def release_hook(release: Path) -> None:
+    """Let the hook of :func:`install_blocking_hook` that waits for *release* proceed."""
+    try:
+        release.write_text("go", encoding="utf-8")
+    except OSError:  # pragma: no cover — temp tree already removed
+        pass
+
+
+def pending_worktree_agent(repo: Path, branch: str, filename: str) -> ChatSorcarAgent:
+    """Return an agent holding a real worktree of *repo* on *branch*, *filename* uncommitted."""
+    wt_dir = repo / ".kiss-worktrees" / branch.replace("/", "_")
+    assert GitWorktreeOps.create(repo, branch, wt_dir)
+    assert GitWorktreeOps.save_original_branch(repo, branch, "main")
+    (wt_dir / filename).write_text("agent work\n", encoding="utf-8")
+    agent = ChatSorcarAgent("Sorcar")
+    seed_worktree(agent, GitWorktree(
+        repo_root=repo,
+        branch=branch,
+        original_branch="main",
+        wt_dir=wt_dir,
+    ))
+    return agent
+
+
 class TestWorktreeActionDetached(IsolatedAsyncioTestCase):
     """A ``ping`` sent after a merge is answered while the merge still runs."""
 
     async def asyncSetUp(self) -> None:
-        """Stand up an isolated home, a repo with a dirty worktree, a server."""
-        self.tmp = Path(tempfile.mkdtemp(prefix="kiss-merge-detached-"))
-        self.home = self.tmp / ".kiss"
-        self.home.mkdir(parents=True)
-        self.repo = self.tmp / "repo"
-        self.repo.mkdir()
-        self._enter_isolated_home()
-        self._init_repo()
-        self.hook_started = self.tmp / "hook-started"
-        self.hook_release = self.tmp / "hook-release"
-        self._install_blocking_hook()
-        self.offline = OfflineFastModel()
-        self.offline.__enter__()
-        self.addCleanup(self.offline.__exit__, None, None, None)
+        """Stand up an isolated home, a repo with a dirty worktree, a server.
+
+        Each undo is registered as soon as what it undoes exists, so a
+        setup that fails half-way still restores the process: the cleanups
+        run in reverse, releasing the hook, stopping the server, restoring
+        the credentials and then the home (which also empties the agent
+        registry).
+        """
+        isolated = IsolatedKissHome(prefix="kiss-merge-detached-")
+        self.addCleanup(isolated.cleanup)
+        isolated.write_config()
+        self.home = isolated.kiss_home
+        self.repo = isolated.repo
+        self.hook_started = isolated.tmpdir / "hook-started"
+        self.hook_release = isolated.tmpdir / "hook-release"
+        offline = OfflineFastModel()
+        offline.__enter__()
+        self.addCleanup(offline.__exit__, None, None, None)
+        install_blocking_hook(
+            self.repo, isolated.tmpdir / "hooks", self.hook_started, self.hook_release,
+        )
 
         self.port = find_free_port()
         self.server = RemoteAccessServer(
@@ -98,96 +138,16 @@ class TestWorktreeActionDetached(IsolatedAsyncioTestCase):
             local_endpoint_file=self.home / "test-sorcar-local.json",
             url_file=self.home / "remote_url.txt",
         )
+        self.addAsyncCleanup(self.server.stop_async)
+        # Registered after the stop so it runs before it: shutdown waits
+        # for an active merge, which the blocked hook would hold.
+        self.addCleanup(release_hook, self.hook_release)
         await self.server.start_async()
         self.state = agent_state.AgentState(
             _TASK_ID, tab_id=_TAB, server_owned=True,
         )
-        self.state.agent = self._pending_worktree_agent()
+        self.state.agent = pending_worktree_agent(self.repo, "kiss/wt-merge-detached", _MERGED_FILE)
         agent_state.register(self.state)
-
-    async def asyncTearDown(self) -> None:
-        """Release the hook, stop the server and drop all global state."""
-        self._release_hook()
-        await self.server.stop_async()
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-        self._leave_isolated_home()
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def _enter_isolated_home(self) -> None:
-        """Redirect KISS_HOME, the history DB and the config file."""
-        self._saved_env = os.environ.get("KISS_HOME")
-        os.environ["KISS_HOME"] = str(self.home)
-        self._saved_db = (
-            persistence._DB_PATH, persistence._KISS_DIR,
-        )
-        persistence._KISS_DIR = self.home
-        persistence._DB_PATH = self.home / "history.db"
-        self._saved_cfg = (user_config.CONFIG_DIR, user_config.CONFIG_PATH)
-        user_config.CONFIG_DIR = self.home
-        user_config.CONFIG_PATH = self.home / "config.json"
-        (self.home / "config.json").write_text("{}", encoding="utf-8")
-
-    def _leave_isolated_home(self) -> None:
-        """Undo :meth:`_enter_isolated_home`."""
-        persistence._close_thread_db()
-        (
-            persistence._DB_PATH, persistence._KISS_DIR,
-        ) = self._saved_db
-        user_config.CONFIG_DIR, user_config.CONFIG_PATH = self._saved_cfg
-        if self._saved_env is None:
-            os.environ.pop("KISS_HOME", None)
-        else:
-            os.environ["KISS_HOME"] = self._saved_env
-
-    def _init_repo(self) -> None:
-        """Create a git repo with one commit on ``main``."""
-        run_git_checked(self.repo, "init", "-q", "-b", "main")
-        assert_repo_root(self.repo)
-        run_git_checked(self.repo, "config", "user.email", "test@example.com")
-        run_git_checked(self.repo, "config", "user.name", "Test User")
-        run_git_checked(self.repo, "config", "commit.gpgsign", "false")
-        (self.repo / "README.md").write_text("hello\n", encoding="utf-8")
-        run_git_checked(self.repo, "add", "README.md")
-        run_git_checked(self.repo, "commit", "-q", "-m", "initial")
-
-    def _install_blocking_hook(self) -> None:
-        """Install a real ``pre-commit`` hook that blocks the merge's commit."""
-        hooks = self.repo / ".git" / "hooks"
-        hooks.mkdir(parents=True, exist_ok=True)
-        script = hooks / "pre-commit"
-        script.write_text(
-            f'#!/bin/sh\nexec "{hooks / "block.sh"}" '
-            f'"{self.hook_started}" "{self.hook_release}"\n',
-            encoding="utf-8",
-        )
-        block = hooks / "block.sh"
-        block.write_text(_HOOK, encoding="utf-8")
-        script.chmod(0o755)
-        block.chmod(0o755)
-
-    def _pending_worktree_agent(self) -> ChatSorcarAgent:
-        """Return an agent holding a real worktree with uncommitted work."""
-        branch = "kiss/wt-merge-detached"
-        wt_dir = self.repo / ".kiss-worktrees" / branch.replace("/", "_")
-        assert GitWorktreeOps.create(self.repo, branch, wt_dir)
-        assert GitWorktreeOps.save_original_branch(self.repo, branch, "main")
-        (wt_dir / _MERGED_FILE).write_text("agent work\n", encoding="utf-8")
-        agent = ChatSorcarAgent("Sorcar")
-        seed_worktree(agent, GitWorktree(
-            repo_root=self.repo,
-            branch=branch,
-            original_branch="main",
-            wt_dir=wt_dir,
-        ))
-        return agent
-
-    def _release_hook(self) -> None:
-        """Let the blocking ``pre-commit`` hook proceed."""
-        try:
-            self.hook_release.write_text("go", encoding="utf-8")
-        except OSError:  # pragma: no cover — temp tree already removed
-            pass
 
     @staticmethod
     async def _recv_type(ws: Any, wanted: str, timeout: float) -> dict[str, Any] | None:
@@ -236,7 +196,7 @@ class TestWorktreeActionDetached(IsolatedAsyncioTestCase):
             self.assertFalse(self.hook_release.exists())
             self.assertTrue(still_merging, "the merge finished before the pong")
 
-            self._release_hook()
+            release_hook(self.hook_release)
             result = await self._recv_type(ws, "worktree_result", timeout=60)
             self.assertIsNotNone(result, "the merge never reported its result")
             assert result is not None
@@ -280,7 +240,7 @@ class TestWorktreeActionDetached(IsolatedAsyncioTestCase):
             stopping = asyncio.ensure_future(self.server.stop_async())
             await asyncio.sleep(0.5)
             self.assertFalse(stopping.done(), "shutdown returned mid-merge")
-            self._release_hook()
+            release_hook(self.hook_release)
             await asyncio.wait_for(stopping, timeout=20)
             elapsed = time.monotonic() - started
 

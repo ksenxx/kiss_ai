@@ -19,163 +19,150 @@ The fix serialises {override-state update + broadcast} in the three
 methods with ``_model_pick_lock``, making the last ``modelPick`` on
 the wire always agree with the final membership state.
 
-Real printers only: ``SlowWirePrinter`` is a ``MemoryPrinter`` whose
-transport (the ``broadcast`` hook every production printer overrides)
-models a slow socket send with a tiny sleep — that is the very window
-the production ``WebPrinter`` has; nothing under test is stubbed.
+Real printers only: the agent-side call is held (:class:`Pause`) inside
+that window, and the racing call must be seen waiting for
+``_model_pick_lock`` before the hold is released.
 """
 
 from __future__ import annotations
 
-import random
+import sys
 import threading
 import time
 import unittest
+from collections.abc import Callable
+from functools import partial
+from types import CodeType
 from typing import Any
 
+from kiss.core.locked import locked_call
 from kiss.tests.server._memory_printer import MemoryPrinter
+from kiss.tests.server.pause import Pause, on_thread
+
+_WAIT = 30.0
+_WIRE_CODE = MemoryPrinter.broadcast_model_pick.__code__  # after the state write
+_PICK_WRITE_CODE = MemoryPrinter._remember_agent_model_pick.__code__  # after the snapshot
 
 
-class SlowWirePrinter(MemoryPrinter):
-    """MemoryPrinter with a slow transport, like a real socket send."""
-
-    def broadcast(self, event: dict[str, Any]) -> None:
-        """Append *event* after a short, jittery transport delay.
-
-        The jitter (0-5 ms, like a real socket send under load) is
-        what lets the pre-fix interleaving — restore's wire copy
-        landing between the agent pick's state write and its own wire
-        copy — actually occur within a bounded number of iterations.
-
-        Args:
-            event: The event dictionary to emit.
-        """
-        time.sleep(random.uniform(0.0, 0.005))
-        super().broadcast(event)
-
-
-def _model_picks(printer: MemoryPrinter, tab_id: str) -> list[dict[str, Any]]:
-    """Return the ``modelPick`` events emitted for *tab_id*, in order."""
+def _wire(printer: MemoryPrinter, tab_id: str) -> list[tuple[Any, Any]]:
+    """Return ``(source, model)`` of the ``modelPick`` events emitted for *tab_id*, in order."""
     return [
-        e
+        (e.get("source"), e.get("model"))
         for e in printer.emitted
         if e.get("type") == "modelPick" and e.get("tabId") == tab_id
     ]
 
 
+def _waits_for_model_pick_lock(printer: MemoryPrinter, thread: threading.Thread) -> bool:
+    """True when *thread*'s innermost frame is ``locked_call`` taking ``_model_pick_lock``."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    return (
+        frame is not None
+        and frame.f_code is locked_call.__code__
+        and frame.f_locals.get("lock") is printer._model_pick_lock
+    )
+
+
+def _wait_blocked_on_model_pick_lock(printer: MemoryPrinter, thread: threading.Thread) -> None:
+    """Return once *thread* waits for ``_model_pick_lock``: seen there twice, 50 ms apart.
+
+    A take of a free lock is over in microseconds, so only a thread
+    waiting for the held lock is seen there twice.
+    """
+    deadline = time.monotonic() + _WAIT
+    while time.monotonic() < deadline and thread.is_alive():
+        if _waits_for_model_pick_lock(printer, thread):
+            time.sleep(0.05)
+            if _waits_for_model_pick_lock(printer, thread):
+                return
+        time.sleep(0.01)
+    raise AssertionError("the racing call never waited for _model_pick_lock")
+
+
+def _call_noting_errors(errors: list[BaseException], call: Callable[[], object]) -> None:
+    """Run *call*, appending what it raises to *errors*."""
+    try:
+        call()
+    except BaseException as exc:  # surfaced by _race's assertion
+        errors.append(exc)
+
+
+def _race(
+    printer: MemoryPrinter,
+    held: Callable[[], object],
+    hold_code: CodeType,
+    racing: Callable[[], object],
+) -> None:
+    """Run *held* on a thread held at the entry of *hold_code*, and *racing* meanwhile.
+
+    *racing* must wait for ``_model_pick_lock`` while *held* is held;
+    both threads are released and joined (bounded) on every path.
+    """
+    errors: list[BaseException] = []
+    holder = threading.Thread(target=_call_noting_errors, args=(errors, held), daemon=True)
+    racer = threading.Thread(target=_call_noting_errors, args=(errors, racing), daemon=True)
+    with Pause(hold_code, partial(on_thread, holder)) as pause:
+        try:
+            holder.start()
+            assert pause.paused.wait(_WAIT), "the held call never reached its window"
+            racer.start()
+            _wait_blocked_on_model_pick_lock(printer, racer)
+        finally:
+            pause.release()
+            for thread in (holder, racer):
+                if thread.ident is not None:
+                    thread.join(_WAIT)
+    assert not holder.is_alive() and not racer.is_alive()
+    assert not pause.expired
+    assert errors == []
+
+
 class ModelPickBroadcastOrderTest(unittest.TestCase):
     """Wire order of agent/restore picks matches the override state."""
 
-    def _assert_consistent(
-        self, printer: MemoryPrinter, tab: str, iteration: int,
-    ) -> None:
-        """The last modelPick for *tab* agrees with its membership."""
-        picks = _model_picks(printer, tab)
-        self.assertTrue(picks, f"iteration {iteration}: no modelPick at all")
-        last = picks[-1]
-        member = tab in printer._model_override_tabs
-        if member:
-            self.assertEqual(
-                last.get("source"),
-                "agent",
-                f"iteration {iteration}: tab still overridden but the "
-                f"wire ends with {last!r}",
-            )
-        else:
-            self.assertEqual(
-                last.get("source"),
-                "restore",
-                f"iteration {iteration}: tab restored but the wire ends "
-                f"with the dead agent's pick {last!r}",
-            )
-
     def test_serial_catch_up_then_restore(self) -> None:
         """Baseline: catch-up then restore ends on the user's model."""
-        printer = SlowWirePrinter()
+        printer = MemoryPrinter()
         # Seed the task's override the way a running agent does (no
         # watcher yet, so nothing is broadcast).
         printer.broadcast_agent_model_pick("agent-model", "", "conc2-task")
         printer.subscribe_tab("conc2-task", "tab-serial")
         printer.restore_model_pick("user-model", "tab-serial")
-        picks = _model_picks(printer, "tab-serial")
         self.assertEqual(
-            [(p.get("source"), p.get("model")) for p in picks],
+            _wire(printer, "tab-serial"),
             [("agent", "agent-model"), ("restore", "user-model")],
         )
         self.assertNotIn("tab-serial", printer._model_override_tabs)
 
-    def test_hammer_subscribe_catch_up_vs_restore(self) -> None:
-        """subscribe_tab's catch-up racing restore stays consistent."""
-        printer = SlowWirePrinter()
-        for i in range(120):
-            key, tab = f"conc2-sub-{i}", f"tab-sub-{i}"
-            printer.broadcast_agent_model_pick("agent-model", "", key)
-            barrier = threading.Barrier(2)
+    def test_subscribe_catch_up_vs_restore(self) -> None:
+        """A restore racing subscribe_tab's catch-up waits for its wire copy."""
+        printer = MemoryPrinter()
+        printer.broadcast_agent_model_pick("agent-model", "", "conc2-sub")
+        _race(
+            printer,
+            partial(printer.subscribe_tab, "conc2-sub", "tab-sub"),
+            _WIRE_CODE,
+            partial(printer.restore_model_pick, "user-model", "tab-sub"),
+        )
+        self.assertEqual(
+            _wire(printer, "tab-sub"), [("agent", "agent-model"), ("restore", "user-model")],
+        )
+        self.assertNotIn("tab-sub", printer._model_override_tabs)
 
-            def subscribe(k: str = key, t: str = tab) -> None:
-                barrier.wait()
-                printer.subscribe_tab(k, t)
-
-            def restore(t: str = tab) -> None:
-                barrier.wait()
-                time.sleep(0.001)
-                printer.restore_model_pick("user-model", t)
-
-            t1 = threading.Thread(target=subscribe)
-            t2 = threading.Thread(target=restore)
-            t1.start()
-            t2.start()
-            t1.join()
-            t2.join()
-            self._assert_consistent(printer, tab, i)
-
-    def test_hammer_agent_pick_vs_restore(self) -> None:
-        """broadcast_agent_model_pick racing restore stays consistent."""
-        printer = SlowWirePrinter()
-        for i in range(120):
-            key, tab = f"conc2-agent-{i}", f"tab-agent-{i}"
-            printer.subscribe_tab(key, tab)
-            barrier = threading.Barrier(2)
-
-            def agent_pick(k: str = key, t: str = tab) -> None:
-                barrier.wait()
-                printer.broadcast_agent_model_pick("agent-model", t, k)
-
-            def restore(t: str = tab) -> None:
-                barrier.wait()
-                time.sleep(0.001)
-                printer.restore_model_pick("user-model", t)
-
-            t1 = threading.Thread(target=agent_pick)
-            t2 = threading.Thread(target=restore)
-            t1.start()
-            t2.start()
-            t1.join()
-            t2.join()
-            self._assert_consistent(printer, tab, i)
-
-
-class _ProbePauser:
-    """Seam: pause a named thread inside ``_fanout_targets``.
-
-    Delegates to the real (bound) method — nothing under test is
-    stubbed; the pause models a thread preemption between the pick's
-    target snapshot and its state write, the exact window review
-    finding 4 demonstrated.
-    """
-
-    def __init__(self, printer: MemoryPrinter, thread_name: str) -> None:
-        self.reached = threading.Event()
-        self.release = threading.Event()
-        self._name = thread_name
-        self._real = printer._fanout_targets
-
-    def __call__(self, task_id: Any) -> list[str]:
-        result = self._real(task_id)
-        if threading.current_thread().name == self._name:
-            self.reached.set()
-            assert self.release.wait(10)
-        return result
+    def test_agent_pick_vs_restore(self) -> None:
+        """A restore racing broadcast_agent_model_pick waits for its wire copy."""
+        printer = MemoryPrinter()
+        printer.subscribe_tab("conc2-agent", "tab-agent")
+        _race(
+            printer,
+            partial(printer.broadcast_agent_model_pick, "agent-model", "tab-agent", "conc2-agent"),
+            _WIRE_CODE,
+            partial(printer.restore_model_pick, "user-model", "tab-agent"),
+        )
+        self.assertEqual(
+            _wire(printer, "tab-agent"), [("agent", "agent-model"), ("restore", "user-model")],
+        )
+        self.assertNotIn("tab-agent", printer._model_override_tabs)
 
 
 class ModelPickCleanupRaceTest(unittest.TestCase):
@@ -193,98 +180,37 @@ class ModelPickCleanupRaceTest(unittest.TestCase):
     and the pick refuses a task already in ``_closed_tasks``.
     """
 
-    def _paused_pick(
-        self, printer: MemoryPrinter, seam: _ProbePauser,
-    ) -> tuple[threading.Thread, list[BaseException]]:
-        """Start an agent pick that pauses at the seam; return it."""
-        errors: list[BaseException] = []
-
-        def pick() -> None:
-            try:
-                printer.broadcast_agent_model_pick("agent-model", "", "task")
-            except BaseException as exc:  # pragma: no cover — fail loudly
-                errors.append(exc)
-
-        thread = threading.Thread(target=pick, name="conc2-pick")
-        thread.start()
-        assert seam.reached.wait(5)
-        return thread, errors
-
     def test_cleanup_tab_is_not_resurrected_by_a_paused_pick(self) -> None:
         printer = MemoryPrinter()
         printer.subscribe_tab("task", "tab")
-        seam = _ProbePauser(printer, "conc2-pick")
-        printer._fanout_targets = seam  # type: ignore[method-assign]
-        try:
-            thread, errors = self._paused_pick(printer, seam)
-            cleanup_done = threading.Event()
-
-            def run_tab_cleanup() -> None:
-                printer.cleanup_tab("tab")
-                cleanup_done.set()
-
-            cleanup = threading.Thread(target=run_tab_cleanup)
-            cleanup.start()
-            # The cleanup writer must serialize behind the in-flight
-            # pick instead of interleaving into its window.
-            self.assertFalse(
-                cleanup_done.wait(0.3),
-                "cleanup_tab ran inside the pick's snapshot/write window",
-            )
-            seam.release.set()
-            thread.join(10)
-            cleanup.join(10)
-            self.assertEqual(errors, [])
-            self.assertFalse(cleanup.is_alive())
-            # Serial order pick → cleanup: the cleaned tab stays gone.
-            self.assertNotIn("tab", printer._model_override_tabs)
-            self.assertEqual(printer._fanout_targets("task"), [])
-        finally:
-            seam.release.set()
-            printer._fanout_targets = seam._real  # type: ignore[method-assign]
+        _race(
+            printer,
+            partial(printer.broadcast_agent_model_pick, "agent-model", "", "task"),
+            _PICK_WRITE_CODE,
+            partial(printer.cleanup_tab, "tab"),
+        )
+        # Serial order pick → cleanup: the cleaned tab stays gone.
+        self.assertNotIn("tab", printer._model_override_tabs)
+        self.assertEqual(printer._fanout_targets("task"), [])
 
     def test_cleanup_task_override_is_not_resurrected(self) -> None:
         printer = MemoryPrinter()
         printer.subscribe_tab("task", "tab")
-        seam = _ProbePauser(printer, "conc2-pick")
-        printer._fanout_targets = seam  # type: ignore[method-assign]
-        try:
-            thread, errors = self._paused_pick(printer, seam)
-            cleanup_done = threading.Event()
-
-            def run_task_cleanup() -> None:
-                printer.cleanup_task("task")
-                cleanup_done.set()
-
-            cleanup = threading.Thread(target=run_task_cleanup)
-            cleanup.start()
-            self.assertFalse(
-                cleanup_done.wait(0.3),
-                "cleanup_task ran inside the pick's snapshot/write window",
-            )
-            seam.release.set()
-            thread.join(10)
-            cleanup.join(10)
-            self.assertEqual(errors, [])
-            self.assertFalse(cleanup.is_alive())
-            # Serial order pick → cleanup: the completed task's
-            # override stays gone, and a later subscriber must NOT
-            # catch up to the dead agent's model.
-            self.assertNotIn("task", printer._task_model_override)
-            before = len(printer.emitted)
-            printer.subscribe_tab("task", "later-tab")
-            stale = [
-                e for e in printer.emitted[before:]
-                if e.get("type") == "modelPick"
-                and e.get("tabId") == "later-tab"
-            ]
-            self.assertEqual(
-                stale, [],
-                "a later subscriber caught up to a dead agent's model",
-            )
-        finally:
-            seam.release.set()
-            printer._fanout_targets = seam._real  # type: ignore[method-assign]
+        _race(
+            printer,
+            partial(printer.broadcast_agent_model_pick, "agent-model", "", "task"),
+            _PICK_WRITE_CODE,
+            partial(printer.cleanup_task, "task"),
+        )
+        # Serial order pick → cleanup: the completed task's
+        # override stays gone, and a later subscriber must NOT
+        # catch up to the dead agent's model.
+        self.assertNotIn("task", printer._task_model_override)
+        printer.subscribe_tab("task", "later-tab")
+        self.assertEqual(
+            _wire(printer, "later-tab"), [],
+            "a later subscriber caught up to a dead agent's model",
+        )
 
     def test_pick_after_cleanup_task_never_stores_the_override(self) -> None:
         """A pick that starts AFTER its task was cleaned up must not
@@ -302,14 +228,9 @@ class ModelPickCleanupRaceTest(unittest.TestCase):
             "a closed task's model override was resurrected",
         )
         # A later subscriber must not catch up to the dead model.
-        before = len(printer.emitted)
         printer.subscribe_tab("task", "later-tab")
-        stale = [
-            e for e in printer.emitted[before:]
-            if e.get("type") == "modelPick" and e.get("tabId") == "later-tab"
-        ]
         self.assertEqual(
-            stale, [],
+            _wire(printer, "later-tab"), [],
             "a later subscriber caught up to a dead agent's model",
         )
 

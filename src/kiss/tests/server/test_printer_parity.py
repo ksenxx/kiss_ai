@@ -24,11 +24,6 @@ def _make_printers():
     return console, buf, browser
 
 
-def _drain(browser: JsonPrinter) -> list[dict]:
-    """Stop recording and return all recorded events."""
-    return browser.stop_recording()
-
-
 class TestUnknownTypeParity:
     """An unknown content type prints nothing on either printer."""
 
@@ -37,7 +32,7 @@ class TestUnknownTypeParity:
         console.print("x", type="nonexistent_type")
         browser.print("x", type="nonexistent_type")
         assert buf.getvalue() == ""
-        assert _drain(browser) == []
+        assert browser.stop_recording() == []
 
 
 class TestToolCallContentParity:
@@ -49,7 +44,7 @@ class TestToolCallContentParity:
         console.print("Bash", type="tool_call", tool_input=ti)
         browser.print("Bash", type="tool_call", tool_input=ti)
         out = buf.getvalue()
-        events = _drain(browser)
+        events = browser.stop_recording()
         tc_events = [e for e in events if e["type"] == "tool_call"]
         assert len(tc_events) == 1
         ev = tc_events[0]
@@ -70,7 +65,7 @@ class TestToolCallContentParity:
         console.print("Edit", type="tool_call", tool_input=ti)
         browser.print("Edit", type="tool_call", tool_input=ti)
         out = buf.getvalue()
-        events = _drain(browser)
+        events = browser.stop_recording()
         tc_events = [e for e in events if e["type"] == "tool_call"]
         ev = tc_events[0]
         assert "x = 1" in out
@@ -89,7 +84,7 @@ class TestToolResultContentParity:
         console.print(long_content, type="tool_result", is_error=True, tool_name="Read")
         browser.print(long_content, type="tool_result", is_error=True, tool_name="Read")
         out = buf.getvalue()
-        events = _drain(browser)
+        events = browser.stop_recording()
         tr_events = [e for e in events if e["type"] == "tool_result"]
         assert "... (truncated) ..." in out
         assert "... (truncated) ..." in tr_events[0]["content"]
@@ -107,7 +102,7 @@ class TestResultStatusParity:
         console.print(result, type="result", cost="$0.01", total_tokens=100, step_count=5)
         browser.print(result, type="result", cost="$0.01", total_tokens=100, step_count=5)
         out = buf.getvalue()
-        events = _drain(browser)
+        events = browser.stop_recording()
         r = [e for e in events if e["type"] == "result"][-1]
         assert "Status:" not in out
         assert r["success"] is True
@@ -123,7 +118,7 @@ class TestResultStatusParity:
         console.print(result, type="result", cost="$0.01", total_tokens=100, step_count=5)
         browser.print(result, type="result", cost="$0.01", total_tokens=100, step_count=5)
         out = buf.getvalue()
-        events = _drain(browser)
+        events = browser.stop_recording()
         r = [e for e in events if e["type"] == "result"][-1]
         assert "Status: Continue" in out
         assert "Status: FAILED" not in out
@@ -136,7 +131,7 @@ class TestResultStatusParity:
         console.print(result, type="result", cost="$0.01", total_tokens=100, step_count=5)
         browser.print(result, type="result", cost="$0.01", total_tokens=100, step_count=5)
         out = buf.getvalue()
-        events = _drain(browser)
+        events = browser.stop_recording()
         r = [e for e in events if e["type"] == "result"][-1]
         assert "Status: FAILED" in out
         assert "Status: Continue" not in out
@@ -150,7 +145,7 @@ class TestResultStatusParity:
         console.print(result, type="result", cost="$0.01", total_tokens=100, step_count=7)
         browser.print(result, type="result", cost="$0.01", total_tokens=100, step_count=7)
         out = buf.getvalue()
-        events = _drain(browser)
+        events = browser.stop_recording()
         r = [e for e in events if e["type"] == "result"][-1]
         assert "steps=7" in out
         assert r["step_count"] == 7
@@ -171,7 +166,7 @@ class TestResultOffsetParity:
         console.print(result, type="result", cost="$0.0500", total_tokens=200, step_count=4)
         browser.print(result, type="result", cost="$0.0500", total_tokens=200, step_count=4)
         out = buf.getvalue()
-        events = _drain(browser)
+        events = browser.stop_recording()
         r = [e for e in events if e["type"] == "result"][-1]
         assert r["total_tokens"] == 1200
         assert r["cost"] == "$0.1500"
@@ -185,11 +180,11 @@ class TestTokenCallbackParity:
     """Both printers handle token_callback the same way."""
 
     def test_empty_token_no_broadcast(self):
-        console, _, browser = _make_printers()
+        console, buf, browser = _make_printers()
         console.token_callback("")
         browser.token_callback("")
-        events = _drain(browser)
-        assert len(events) == 0
+        assert buf.getvalue() == ""
+        assert browser.stop_recording() == []
 
 
 class TestFullAgentSequenceParity:
@@ -230,7 +225,7 @@ class TestFullAgentSequenceParity:
         assert "I should read the file first" in out
         assert "I'll fix the bug" in out
 
-        events = _drain(browser)
+        events = browser.stop_recording()
         types = [e["type"] for e in events]
         assert "prompt" in types
         assert "thinking_start" in types

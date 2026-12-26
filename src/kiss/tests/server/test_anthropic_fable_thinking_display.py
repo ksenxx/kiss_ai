@@ -56,8 +56,6 @@ from kiss.server.json_printer import JsonPrinter
 from kiss.tests.core.models.test_anthropic_fable_thinking_display import (  # noqa: F401
     _CAPTURED_REQUESTS,
     _OPENAI_FINISH_TOOL,
-    _fable_thinking_tool_events,
-    _FableHandler,
     fable_server,
 )
 

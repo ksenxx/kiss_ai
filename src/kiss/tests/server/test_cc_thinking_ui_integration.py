@@ -19,6 +19,7 @@ import json
 from kiss.core.models.claude_code_model import ClaudeCodeModel
 from kiss.server.json_printer import JsonPrinter
 from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
+from kiss.tests.core.models.cc_stream_events import cc_stream_events
 
 
 def test_cc_model_streams_thinking_tokens_to_json_printer() -> None:
@@ -36,32 +37,15 @@ def test_cc_model_streams_thinking_tokens_to_json_printer() -> None:
     )
     model.initialize("test")
 
-    events = [
-        {"type": "stream_event", "event": {
-            "type": "content_block_start",
-            "content_block": {"type": "thinking", "thinking": ""}}},
-        {"type": "stream_event", "event": {
-            "type": "content_block_delta",
-            "delta": {"type": "thinking_delta", "thinking": "Let me "}}},
-        {"type": "stream_event", "event": {
-            "type": "content_block_delta",
-            "delta": {"type": "thinking_delta", "thinking": "reason..."}}},
-        {"type": "stream_event", "event": {"type": "content_block_stop"}},
-        {"type": "stream_event", "event": {
-            "type": "content_block_start",
-            "content_block": {"type": "text", "text": ""}}},
-        {"type": "stream_event", "event": {
-            "type": "content_block_delta",
-            "delta": {"type": "text_delta", "text": "Answer"}}},
-        {"type": "stream_event", "event": {"type": "content_block_stop"}},
-        {"type": "assistant", "message": {
-            "id": "msg_abc",
-            "content": [
-                {"type": "thinking", "thinking": "Let me reason..."},
-                {"type": "text", "text": "Answer"},
-            ]}},
-        {"type": "result", "result": "Answer", "usage": {}},
-    ]
+    events = cc_stream_events(["Answer"], thinking=["Let me ", "reason..."])
+    # The CLI also sends the whole message before the ``result``: its
+    # thinking must not close the already streamed block a second time.
+    events.insert(-1, {"type": "assistant", "message": {
+        "id": "msg_abc",
+        "content": [
+            {"type": "thinking", "thinking": "Let me reason..."},
+            {"type": "text", "text": "Answer"},
+        ]}})
     model._parse_stream_events(iter(json.dumps(e) for e in events))
 
     recorded = printer.stop_recording()

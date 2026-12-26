@@ -23,7 +23,9 @@ conflicting launcher launch waits).
 
 from __future__ import annotations
 
+import functools
 import os
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -42,18 +44,36 @@ from kiss.agents.sorcar.channel_workspace import (
 )
 from kiss.core import user_context
 from kiss.core.user_context import UserContext
+from kiss.tests.conftest import wait_for
 
 
 @pytest.fixture(autouse=True)
 def _clean_registry() -> Iterator[None]:
-    """Fail fast on cross-test registry leakage and clean the env var."""
+    """Fail on registry leakage, after retiring the leaked holds so the next test starts clean."""
     assert channel_workspace._ACTIVE_WORKSPACES == {}
     os.environ.pop(WORKSPACE_ENV_VAR, None)
     yield
-    assert channel_workspace._ACTIVE_WORKSPACES == {}, (
-        "a test leaked an active workspace"
-    )
+    # A guest hold a failed test left on this thread goes first: it would
+    # take the owner's exit_workspace of the same name below.
+    channel_workspace._HELD.private = ""
+    leaked = dict(channel_workspace._ACTIVE_WORKSPACES)
+    for workspace, count in leaked.items():
+        for _ in range(count):
+            exit_workspace(workspace)
     os.environ.pop(WORKSPACE_ENV_VAR, None)
+    assert leaked == {}, "a test leaked an active workspace"
+
+
+def _waits_in(thread: threading.Thread, function_name: str) -> bool:
+    """Return whether *thread* is blocked in a ``Condition.wait`` called under *function_name*."""
+    frame = sys._current_frames().get(thread.ident or 0)
+    if frame is None or frame.f_code is not threading.Condition.wait.__code__:
+        return False
+    while frame is not None:
+        if frame.f_code.co_name == function_name:
+            return True
+        frame = frame.f_back
+    return False
 
 
 def test_same_workspace_launches_overlap_freely() -> None:
@@ -69,16 +89,22 @@ def test_same_workspace_launches_overlap_freely() -> None:
             exit_workspace("shared")
 
     threads = [threading.Thread(target=launch, daemon=True) for _ in range(2)]
-    for t in threads:
-        t.start()
-    # Both entered concurrently (the barrier passed) — same-workspace
-    # concurrency is preserved.
-    entered.wait()
-    assert os.environ[WORKSPACE_ENV_VAR] == "shared"
-    release.set()
-    for t in threads:
-        t.join(timeout=30)
-        assert not t.is_alive()
+    try:
+        for t in threads:
+            t.start()
+        # Both entered concurrently (the barrier passed) — same-workspace
+        # concurrency is preserved.
+        entered.wait()
+        assert os.environ[WORKSPACE_ENV_VAR] == "shared"
+    except BaseException:
+        entered.abort()  # a launch still at the barrier stops waiting
+        raise
+    finally:
+        release.set()
+        for t in threads:
+            if t.ident is not None:
+                t.join(timeout=30)
+    assert not any(t.is_alive() for t in threads)
     assert WORKSPACE_ENV_VAR not in os.environ
 
 
@@ -102,34 +128,34 @@ def test_conflicting_enter_waits_for_active_workspace_to_exit() -> None:
     # second observes the FIRST's workspace the whole time the first
     # is active, and publishes its own only after the first exits.
     assert enter_workspace("account-a") is True
-    entered_b = threading.Event()
-    seen_while_waiting: list[str | None] = []
-
-    def launch_b() -> None:
-        assert enter_workspace("account-b", timeout=30) is True
-        entered_b.set()
-        try:
-            assert os.environ[WORKSPACE_ENV_VAR] == "account-b"
-        finally:
-            exit_workspace("account-b")
-
-    thread = threading.Thread(target=launch_b, daemon=True)
+    seen_by_b: list[Any] = []
+    thread = threading.Thread(target=_launch_b, args=(seen_by_b,), daemon=True)
     thread.start()
     try:
-        assert not entered_b.wait(timeout=0.3), (
-            "a conflicting workspace must not be entered while another "
-            "is active"
+        # B is inside the conflict wait (it cannot get past it while A
+        # is active), and has neither entered nor overwritten A's value.
+        assert wait_for(functools.partial(_waits_in, thread, "_enter_workspace_locked"))
+        assert seen_by_b == [], (
+            "a conflicting workspace must not be entered while another is active"
         )
-        seen_while_waiting.append(os.environ.get(WORKSPACE_ENV_VAR))
+        assert os.environ[WORKSPACE_ENV_VAR] == "account-a", (
+            "the waiting launch overwrote the active launch's workspace"
+        )
     finally:
         exit_workspace("account-a")
-    assert entered_b.wait(timeout=30)
-    thread.join(timeout=30)
+        thread.join(timeout=30)
     assert not thread.is_alive()
-    assert seen_while_waiting == ["account-a"], (
-        "the waiting launch overwrote the active launch's workspace"
-    )
+    assert seen_by_b == [True, "account-b"]
     assert WORKSPACE_ENV_VAR not in os.environ
+
+
+def _launch_b(seen: list[Any]) -> None:
+    """Enter ``account-b`` (waiting for a conflicting one), record what it saw, and exit."""
+    entered = enter_workspace("account-b", timeout=30)
+    seen.append(entered)
+    if entered:
+        seen.append(os.environ.get(WORKSPACE_ENV_VAR))
+        exit_workspace("account-b")
 
 
 def test_refcounted_exit_keeps_env_until_last_exit() -> None:
@@ -177,19 +203,23 @@ def test_a_guests_workspace_stays_on_its_thread(tmp_path: Path) -> None:
         )
         for name, guest in (("a", a), ("b", b))
     ]
-    for run in runs:
-        run.start()
     try:
+        for run in runs:
+            run.start()
         # The owner and both guests hold "o", "a" and "b" at once: the
         # exported workspace and the one count are the owner's.
         inside.wait(timeout=30)
         assert (active_workspace(), held_workspace()) == ("o", "o")
         assert os.environ[WORKSPACE_ENV_VAR] == "o"
         assert channel_workspace._ACTIVE_WORKSPACES == {"o": 1}
+    except BaseException:
+        inside.abort()  # a guest still at the barrier stops waiting
+        raise
     finally:
         done.set()
-    for run in runs:
-        run.join(timeout=30)
+        for run in runs:
+            if run.ident is not None:
+                run.join(timeout=30)
     # Each guest read "default" before entering (not the owner's "o"),
     # entered at once, read its own workspace, and released it.
     assert seen == {

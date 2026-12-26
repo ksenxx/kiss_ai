@@ -45,11 +45,21 @@ from unittest import IsolatedAsyncioTestCase
 
 from websockets.asyncio.client import connect
 
-from kiss.core.user_config import CONFIG_PATH, save_config
+from kiss.core.user_config import save_config
 from kiss.server import agent_state
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    no_verify_ssl,
+    redirect_persistence,
+    restore_persistence,
+)
+
+
+def _restore_registry(saved: dict[str, Any]) -> None:
+    """Put the live-state registry back to *saved*."""
+    with agent_state.STATE_LOCK:
+        agent_state.agent_states.clear()
+        agent_state.agent_states.update(saved)
 
 
 def _tab_frames(events: list[dict[str, Any]], tab_id: str) -> list[dict[str, Any]]:
@@ -65,52 +75,26 @@ class TestDeferredReplayResendsRunning(IsolatedAsyncioTestCase):
     """A deferred reconnect replay re-sends the tab's running state."""
 
     async def asyncSetUp(self) -> None:
-        import kiss.agents.sorcar.persistence as _persistence
-
-        self._saved_persistence = (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        )
-        self._persistence_dir = Path(
-            tempfile.mkdtemp(prefix="kiss_deferred_running_test_"),
-        )
-        _persistence._KISS_DIR = self._persistence_dir
-        _persistence._DB_PATH = self._persistence_dir / "history.db"
-
-        self.port = find_free_port()
-        self._orig_config = None
-        if CONFIG_PATH.exists():
-            self._orig_config = CONFIG_PATH.read_text()
+        # Each acquisition registers its undo at once (LIFO), so a failed
+        # constructor or bind still restores everything before it.  The
+        # shared config.json is restored by the autouse config fixture.
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="kiss_deferred_running_test_",
+        )))
+        self.addCleanup(restore_persistence, redirect_persistence(tmp))
+        # The loop's executor threads read this database and keep it open
+        # until they end, which Windows takes as a reason to keep the file:
+        # they are joined once the server has stopped, before the restore.
+        self.addAsyncCleanup(asyncio.get_running_loop().shutdown_default_executor)
         save_config({"remote_password": ""})
-
         with agent_state.STATE_LOCK:
-            self._saved_registry = dict(agent_state.agent_states)
+            self.addCleanup(_restore_registry, dict(agent_state.agent_states))
             agent_state.agent_states.clear()
-
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            work_dir=tempfile.mkdtemp(),
-        )
+        work_dir = tmp / "work"
+        work_dir.mkdir()
+        self.server = RemoteAccessServer(host="127.0.0.1", port=0, work_dir=str(work_dir))
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
-
-    async def asyncTearDown(self) -> None:
-        await self.server.stop_async()
-        with agent_state.STATE_LOCK:
-            agent_state.agent_states.clear()
-            agent_state.agent_states.update(self._saved_registry)
-        if self._orig_config is not None:
-            CONFIG_PATH.write_text(self._orig_config)
-        elif CONFIG_PATH.exists():
-            CONFIG_PATH.unlink()
-
-        import kiss.agents.sorcar.persistence as _persistence
-
-        close_db()
-        (
-            _persistence._DB_PATH,
-            _persistence._KISS_DIR,
-        ) = self._saved_persistence
 
     def _register_state(
         self,
@@ -150,26 +134,38 @@ class TestDeferredReplayResendsRunning(IsolatedAsyncioTestCase):
         return str(task_id), chat_id
 
     async def _ready_replies(
-        self, ready_cmd: dict[str, Any],
+        self, ready_cmd: dict[str, Any], until: dict[str, str],
     ) -> list[dict[str, Any]]:
-        """Auth, send *ready_cmd*, and drain the server's replies."""
+        """Auth, send *ready_cmd*, and collect the replies until every tab's last frame.
+
+        Args:
+            ready_cmd: The ``ready`` command to send.
+            until: Tab id -> the frame type that ends that tab's part of
+                the ``ready`` (``status`` for a tab with no chat,
+                ``replay_deferred`` for a background tab, ``task_events``
+                for the shown one).  The sequence tells every binding and
+                chat-less tab first, then replays the bound tabs in
+                registry order, so the last frame of the last tab also
+                orders every frame the tests prove absent.
+
+        Returns:
+            Every frame received up to the last of those.
+        """
         async with connect(
-            f"wss://127.0.0.1:{self.port}/ws", ssl=no_verify_ssl(),
+            f"wss://127.0.0.1:{self.server.port}/ws", ssl=no_verify_ssl(), proxy=None,
         ) as ws:
             await ws.send(json.dumps({"type": "auth", "password": ""}))
-            resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=30))
             self.assertEqual(resp["type"], "auth_ok")
             await ws.send(json.dumps(ready_cmd))
             events: list[dict[str, Any]] = []
-            # The replays come last, behind several worker-thread hops of
-            # the ready sequence: a 2 s quiet gap ended the drain before
-            # them on a loaded box (2026-11-08), so allow 5 s.
-            for _ in range(200):
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=5)
-                    events.append(json.loads(raw))
-                except TimeoutError:
-                    break
+            pending = dict(until)
+            async with asyncio.timeout(60):
+                while pending:
+                    event = json.loads(await ws.recv())
+                    events.append(event)
+                    if pending.get(event.get("tabId", "")) == event.get("type"):
+                        del pending[event["tabId"]]
             return events
 
     async def test_own_running_task_resends_running_true(self) -> None:
@@ -177,7 +173,10 @@ class TestDeferredReplayResendsRunning(IsolatedAsyncioTestCase):
         _task, _chat = self._register_state("tab-bg", "still running")
         self._register_state("tab-fg", "shown tab", is_task_active=False)
 
-        events = await self._ready_replies({"type": "ready", "tabId": "tab-fg"})
+        events = await self._ready_replies(
+            {"type": "ready", "tabId": "tab-fg"},
+            {"tab-bg": "replay_deferred", "tab-fg": "task_events"},
+        )
 
         frames = _tab_frames(events, "tab-bg")
         self.assertEqual(
@@ -205,7 +204,10 @@ class TestDeferredReplayResendsRunning(IsolatedAsyncioTestCase):
         ))
         server._registry_update_tab("tab-admitted", title="admitted", create=True)
 
-        events = await self._ready_replies({"type": "ready", "tabId": "tab-idle"})
+        events = await self._ready_replies(
+            {"type": "ready", "tabId": "tab-idle"},
+            {"tab-idle": "status", "tab-admitted": "status"},
+        )
 
         idle = _tab_frames(events, "tab-idle")
         self.assertEqual([f["type"] for f in idle], ["status"], idle)
@@ -224,7 +226,10 @@ class TestDeferredReplayResendsRunning(IsolatedAsyncioTestCase):
         own_task, _ = self._register_state("tab-own", "own run", chat_id=chat)
         self._register_state("tab-fg", "shown tab", is_task_active=False)
 
-        events = await self._ready_replies({"type": "ready", "tabId": "tab-fg"})
+        events = await self._ready_replies(
+            {"type": "ready", "tabId": "tab-fg"},
+            {"tab-own": "replay_deferred", "tab-fg": "task_events"},
+        )
 
         frames = _tab_frames(events, "tab-own")
         self.assertEqual(
@@ -261,7 +266,10 @@ class TestDeferredReplayResendsRunning(IsolatedAsyncioTestCase):
             self.assertFalse(state.running())
         self._register_state("tab-fg", "shown tab", is_task_active=False)
 
-        events = await self._ready_replies({"type": "ready", "tabId": "tab-fg"})
+        events = await self._ready_replies(
+            {"type": "ready", "tabId": "tab-fg"},
+            {"tab-merge": "replay_deferred", "tab-fg": "task_events"},
+        )
 
         frames = _tab_frames(events, "tab-merge")
         self.assertEqual(
@@ -282,7 +290,10 @@ class TestDeferredReplayResendsRunning(IsolatedAsyncioTestCase):
         )
         self._register_state("tab-fg", "shown tab", is_task_active=False)
 
-        events = await self._ready_replies({"type": "ready", "tabId": "tab-fg"})
+        events = await self._ready_replies(
+            {"type": "ready", "tabId": "tab-fg"},
+            {"tab-own": "replay_deferred", "tab-fg": "task_events"},
+        )
 
         frames = _tab_frames(events, "tab-own")
         self.assertEqual(
@@ -306,7 +317,9 @@ class TestDeferredReplayResendsRunning(IsolatedAsyncioTestCase):
             "tab-x", chat_id=chat_b, title="finished chat B",
         )
 
-        events = await self._ready_replies({"type": "ready", "tabId": "tab-x"})
+        events = await self._ready_replies(
+            {"type": "ready", "tabId": "tab-x"}, {"tab-x": "task_events"},
+        )
 
         frames = _tab_frames(events, "tab-x")
         self.assertEqual(

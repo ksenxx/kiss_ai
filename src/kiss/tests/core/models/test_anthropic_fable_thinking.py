@@ -29,15 +29,10 @@ The fix (this test verifies both halves):
 
 The test builds real ``AnthropicModel`` instances (no mocks, no
 patches) for ``claude-fable-5`` and ``claude-sonnet-5`` and asserts
-that ``_build_create_kwargs`` now:
-
-* sets ``thinking = {"type": "adaptive", "display": "summarized"}``
-  (``display`` defaults to ``"omitted"`` on fable-5/sonnet-5, which
-  would hide all thinking text),
-* does NOT force ``tool_choice`` (forced tool use silently disables
-  adaptive thinking — see test_anthropic_fable_thinking_display.py), and
-* adds ``interleaved-thinking-2025-05-14`` to the
-  ``anthropic-beta`` extra header.
+that ``_build_create_kwargs`` adds ``interleaved-thinking-2025-05-14``
+to the ``anthropic-beta`` extra header.  The adaptive ``thinking`` dict
+and the unforced ``tool_choice`` are checked for every adaptive catalog
+model in test_anthropic_adaptive_thinking_catalog_regression.py.
 
 It also confirms the ``MODEL_INFO`` flags themselves are wired
 correctly, and that the legacy prefix path still works for older
@@ -101,30 +96,6 @@ class TestClaudeFable5ThinkingConfig:
         """The adapter-side helper honours the JSON flag."""
         assert _uses_adaptive_thinking(_claude_profile("claude-fable-5")) is True
 
-    def test_build_kwargs_sets_thinking_adaptive_for_fable_5(self) -> None:
-        """The Anthropic create call must carry ``thinking=adaptive``.
-
-        Before the fix, the extended-thinking block was skipped
-        entirely for claude-fable-5 because its name did not start
-        with any prefix in the hardcoded allowlist, so ``kwargs``
-        contained no ``thinking`` key at all.
-        """
-        m = AnthropicModel("claude-fable-5", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs()
-        assert kwargs.get("thinking") == {
-            "type": "adaptive",
-            "display": "summarized",
-        }, (
-            f"claude-fable-5 must request adaptive thinking with "
-            f"display='summarized'; got "
-            f"kwargs['thinking']={kwargs.get('thinking')!r}. Without "
-            f"adaptive thinking the model returns encrypted-only reasoning "
-            f"turns that KISSAgent misreads as 'empty response'; without "
-            f"display='summarized' fable-5 defaults to display='omitted' "
-            f"and reveals no thinking text at all."
-        )
-
     def test_build_kwargs_attaches_interleaved_beta_for_fable_5(self) -> None:
         """The Anthropic create call must carry the interleaved-thinking beta."""
         m = AnthropicModel("claude-fable-5", api_key="test-key")
@@ -138,20 +109,6 @@ class TestClaudeFable5ThinkingConfig:
             f"the KISS Sorcar loop cannot route to the Thoughts panel."
         )
 
-    def test_build_kwargs_never_forces_tool_use_for_fable_5_tools(self) -> None:
-        """Agentic fable-5 turns must NOT force ``tool_choice=any``.
-
-        Forced tool use is incompatible with thinking: on adaptive-thinking
-        models the API silently disables thinking for the request
-        ("graceful thinking degradation"), so ``tool_choice={"type":
-        "any"}`` suppressed every thinking block on every agentic fable-5
-        turn.  The default ``tool_choice=auto`` must be used instead.
-        """
-        m = AnthropicModel("claude-fable-5", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs(tools=[_ANTHROPIC_FINISH_TOOL])
-        assert "tool_choice" not in kwargs, kwargs.get("tool_choice")
-
 
 class TestClaudeSonnet5ThinkingConfig:
     """``claude-sonnet-5`` shares the fable-5 gap (no ``sonnet-4`` prefix)."""
@@ -161,27 +118,12 @@ class TestClaudeSonnet5ThinkingConfig:
         assert info.extended_thinking is True
         assert info.adaptive_thinking is True
 
-    def test_build_kwargs_sets_thinking_adaptive_for_sonnet_5(self) -> None:
-        m = AnthropicModel("claude-sonnet-5", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs()
-        assert kwargs.get("thinking") == {
-            "type": "adaptive",
-            "display": "summarized",
-        }, kwargs.get("thinking")
-
     def test_build_kwargs_attaches_interleaved_beta_for_sonnet_5(self) -> None:
         m = AnthropicModel("claude-sonnet-5", api_key="test-key")
         m.conversation = [{"role": "user", "content": "ping"}]
         kwargs = m._build_create_kwargs()
         beta = kwargs.get("extra_headers", {}).get("anthropic-beta", "")
         assert "interleaved-thinking-2025-05-14" in beta, beta
-
-    def test_build_kwargs_never_forces_tool_use_for_sonnet_5_tools(self) -> None:
-        m = AnthropicModel("claude-sonnet-5", api_key="test-key")
-        m.conversation = [{"role": "user", "content": "ping"}]
-        kwargs = m._build_create_kwargs(tools=[_ANTHROPIC_FINISH_TOOL])
-        assert "tool_choice" not in kwargs, kwargs.get("tool_choice")
 
 
 class TestLegacyPrefixPathStillWorks:

@@ -21,14 +21,17 @@ promises by itself.
 
 from __future__ import annotations
 
+import os
 import shutil
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 from kiss.core import pqc
-from kiss.core.machine_keys import machine_keys, machine_sign_key, user_key
+from kiss.core.machine_keys import _SETTLED_NS, machine_keys, machine_sign_key, user_key
 from kiss.tests.conftest import posix_only
 
 KEY_FILES = ["machine.kem", "machine.kem.pub", "machine.sig", "machine.sig.pub"]
@@ -73,6 +76,67 @@ def test_a_key_that_cannot_be_trusted_is_not_returned(machine: Path) -> None:
         machine_sign_key()
     (machine / "moved").rename(public)
     assert machine_sign_key() == own
+
+
+def rewritten_in_place(public: Path) -> None:
+    """Write another key of the same size into the file *public*."""
+    public.write_bytes(pqc.new_sign_key().public)
+
+
+def replaced_by_a_file_of_its_size_and_time(public: Path) -> None:
+    """Put another file under the name *public*: another key, the old size and time of change."""
+    status = public.stat()
+    other = public.with_name("other")
+    other.write_bytes(pqc.new_sign_key().public)
+    other.chmod(0o600)
+    os.utime(other, ns=(status.st_atime_ns, status.st_mtime_ns))
+    os.replace(other, public)
+
+
+def opened_to_the_group(public: Path) -> None:
+    """Let the group read the file *public*."""
+    public.chmod(0o640)
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (rewritten_in_place, pqc.Tampered),
+        (replaced_by_a_file_of_its_size_and_time, pqc.Tampered),
+        pytest.param(
+            opened_to_the_group, PermissionError,
+            marks=posix_only("who else may reach a key is told by file modes"),
+        ),
+    ],
+)
+def test_keys_are_kept_once_their_files_have_settled_until_a_file_changes(
+    machine: Path, change: Callable[[Path], None], error: type[Exception],
+) -> None:
+    """Keys whose files are new are read and proven at every call.  Once the files have
+    settled the keys that were read are kept, and they sign again and again; whatever
+    then changes a file is seen by the very next call, which reads the keys again."""
+    keys = machine / "keys"
+    new = machine_keys(keys)
+    assert machine_keys(keys) == new
+    assert machine_keys(keys) is not new
+    time.sleep(_SETTLED_NS / 1e9 + 0.1)
+    kept = machine_keys(keys)
+    assert kept == new
+    assert machine_keys(keys) is kept
+    assert machine_keys(keys, make=False) is kept
+    assert machine_sign_key() is kept.sign
+    for message in (b"one", b"two"):
+        signature = pqc.sign(kept.sign, message, b"test")
+        assert pqc.verify(kept.sign.public, message, signature, b"test")
+    public = keys / "machine.sig.pub"
+    change(public)
+    with pytest.raises(error, match="machine.sig.pub"):
+        machine_keys(keys)
+    public.chmod(0o600)
+    public.write_bytes(kept.sign.public)
+    again = machine_keys(keys)
+    assert again == kept
+    assert again is not kept
 
 
 def test_a_guests_key_pair_is_made_once_and_is_good_in_its_folder_only(machine: Path) -> None:

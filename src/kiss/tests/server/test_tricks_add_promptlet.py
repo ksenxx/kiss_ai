@@ -14,29 +14,27 @@ including its catalog entry in ``kiss.server.sorcar.API`` and the
 
 from __future__ import annotations
 
-import asyncio
 import concurrent.futures
-import json
 import multiprocessing
 import os
-import shutil
 import stat
-import tempfile
 import threading
+import time
 import unittest
-from pathlib import Path
 from typing import Any
 
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.server import tricks
 from kiss.server.commands import _CommandsMixin, broadcast_to_conn
 from kiss.server.sorcar import API, validate_command
-from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import is_root, posix_only
-from kiss.tests.local_ws import open_local_connection
 from kiss.tests.server.conftest import EntryGate
-
-_BUNDLED = "## Trick\n\nBundled promptlet one.\n\n## Trick\n\nBundled two.\n"
+from kiss.tests.server.promptlet_harness import (
+    TricksCommandHome,
+    TricksEndpoint,
+    TricksHome,
+    queued_on_publish_lock,
+)
 
 
 def _edit_in_sibling(home: str, op: str, start: Any) -> None:
@@ -52,35 +50,24 @@ def _edit_in_sibling(home: str, op: str, start: Any) -> None:
             tricks.append_my_injection_trick(f"{op} {i}")
 
 
-class _TricksHome(unittest.TestCase):
-    """Pin ``KISS_HOME`` and ``KISS_INJECTIONS_PATH`` to temp files."""
+def _reap(siblings: list[Any], start: Any) -> None:
+    """End every started sibling of *siblings* and release its handles.
 
-    def setUp(self) -> None:
-        self._saved = {
-            k: os.environ.get(k) for k in ("KISS_HOME", "KISS_INJECTIONS_PATH")
-        }
-        self.home = Path(tempfile.mkdtemp(prefix="kiss_add_trick_"))
-        self.kiss_dir = self.home / ".kiss"
-        self.kiss_dir.mkdir(parents=True)
-        bundled = self.kiss_dir / "bundled_INJECTIONS.md"
-        bundled.write_text(_BUNDLED, encoding="utf-8")
-        os.environ["KISS_HOME"] = str(self.kiss_dir)
-        os.environ["KISS_INJECTIONS_PATH"] = str(bundled)
-        self.user_file = self.kiss_dir / "MY_INJECTION.md"
-
-    def tearDown(self) -> None:
-        for k, v in self._saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        shutil.rmtree(self.home, ignore_errors=True)
-
-    def user_text(self) -> str:
-        return self.user_file.read_text(encoding="utf-8")
+    Survivors are terminated, then killed; none is left for the
+    interpreter's exit to wait on, nor waiting at the barrier *start*.
+    """
+    start.abort()
+    for sibling in siblings:
+        if sibling.is_alive():
+            sibling.terminate()
+            sibling.join(10)
+        if sibling.is_alive():
+            sibling.kill()
+            sibling.join(10)
+        sibling.close()
 
 
-class TestAppendMyInjectionTrick(_TricksHome):
+class TestAppendMyInjectionTrick(TricksHome):
     """The helper appends one ``## Trick`` section per call."""
 
     def test_seeds_missing_file_then_appends(self) -> None:
@@ -153,7 +140,7 @@ class TestAppendMyInjectionTrick(_TricksHome):
         )
         self.assertEqual(self.user_text(), before)
         self.assertIsNone(tricks.append_my_injection_trick("Fresh.\r\nBody."))
-        self.assertNotIn("\r", self.user_text())
+        self.assertNotIn(b"\r", self.user_file.read_bytes())
         self.assertIn("Fresh.\nBody.", tricks.read_tricks_data()["tricks"])
 
     def test_every_line_break_the_reader_knows_is_stored_as_lf(self) -> None:
@@ -224,14 +211,15 @@ class TestAppendMyInjectionTrick(_TricksHome):
         spawn = multiprocessing.get_context("spawn")
         ops = ("add", "also add", "edit", "delete")
         start = spawn.Barrier(len(ops))
-        siblings = [
-            spawn.Process(target=_edit_in_sibling, args=(str(self.kiss_dir), op, start))
-            for op in ops
-        ]
-        for sibling in siblings:
+        siblings: list[Any] = []
+        self.addCleanup(_reap, siblings, start)
+        for op in ops:
+            sibling = spawn.Process(target=_edit_in_sibling, args=(str(self.kiss_dir), op, start))
             sibling.start()
+            siblings.append(sibling)
+        deadline = time.monotonic() + 120
         for sibling in siblings:
-            sibling.join(120)
+            sibling.join(max(0.0, deadline - time.monotonic()))
         self.assertEqual([sibling.exitcode for sibling in siblings], [0] * len(ops))
         self.assertCountEqual(
             tricks.read_tricks_data()["tricks"][1:-2],
@@ -259,6 +247,7 @@ class TestAppendMyInjectionTrick(_TricksHome):
     @posix_only("directory and file permission bits")
     @unittest.skipIf(is_root(), "root ignores directory permissions")
     def test_unwritable_home_reports_error(self) -> None:
+        # Nothing seeded: the missing file cannot be created.
         mode = self.kiss_dir.stat().st_mode
         self.kiss_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
         try:
@@ -270,34 +259,8 @@ class TestAppendMyInjectionTrick(_TricksHome):
             self.kiss_dir.chmod(mode)
 
 
-class _FakePrinter:
-    def __init__(self) -> None:
-        self.messages: list[dict[str, Any]] = []
-
-    def broadcast(self, msg: dict[str, Any]) -> None:
-        self.messages.append(msg)
-
-
-class _FakeServer(_CommandsMixin):
-    def __init__(self) -> None:
-        self.printer: Any = _FakePrinter()
-        self.work_dir = "/tmp"
-        self._state_lock = threading.RLock()
-
-
-    def last(self, event_type: str) -> dict[str, Any] | None:
-        for msg in reversed(self.printer.messages):
-            if msg.get("type") == event_type:
-                return dict(msg)
-        return None
-
-
-class TestAddTrickCommand(_TricksHome):
+class TestAddTrickCommand(TricksCommandHome):
     """The daemon's ``addTrick`` writes the file and answers the panel."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.server = _FakeServer()
 
     def test_command_is_in_the_catalog_and_handler_table(self) -> None:
         self.assertEqual(API["addTrick"].required, ("text",))
@@ -308,7 +271,7 @@ class TestAddTrickCommand(_TricksHome):
 
     def test_add_writes_file_and_broadcasts_unstamped_list(self) -> None:
         self.server._cmd_add_trick({"text": "Ship it.", "connId": "c1"})
-        msg = self.server.last("tricksData")
+        msg = self.last("tricksData")
         assert msg is not None
         self.assertNotIn(
             "connId", msg, "adds repaint every window, not only the sender"
@@ -323,11 +286,11 @@ class TestAddTrickCommand(_TricksHome):
             ],
         )
         self.assertIn("\n## Trick\n\nShip it.\n", self.user_text())
-        self.assertIsNone(self.server.last("error"))
+        self.assertIsNone(self.last("error"))
 
     def test_rejected_body_answers_sender_with_error(self) -> None:
         self.server._cmd_add_trick({"text": "   ", "connId": "c9"})
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertEqual(err["connId"], "c9")
         self.assertEqual(err["text"], "Promptlet must not be empty")
@@ -336,7 +299,7 @@ class TestAddTrickCommand(_TricksHome):
         # promptlet edit awaiting their own answers).
         self.assertEqual(err["command"], "addTrick")
         # The error is followed by the list on disk, for the sender only.
-        resync = self.server.printer.messages[-1]
+        resync = self.events[-1]
         self.assertEqual(resync["type"], "tricksData")
         self.assertEqual(resync["connId"], "c9")
         self.assertEqual(resync["userCount"], 1)
@@ -344,7 +307,7 @@ class TestAddTrickCommand(_TricksHome):
 
     def test_non_string_text_is_treated_as_empty(self) -> None:
         self.server._cmd_add_trick({"text": 42})
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertNotIn("connId", err)
         self.assertEqual(err["text"], "Promptlet must not be empty")
@@ -354,27 +317,26 @@ class TestAddTrickCommand(_TricksHome):
     @unittest.skipIf(is_root(), "root ignores file permissions")
     def test_os_error_on_write_answers_error_not_crash(self) -> None:
         # The seeded file exists but its directory is not writable: the
-        # seeding step succeeds (it only checks existence), the atomic
-        # rewrite cannot stage its temp file and raises.
+        # seeding step succeeds (it only checks existence), the lock is
+        # taken, and the atomic rewrite cannot stage its temp file.
         self.user_file.write_text(tricks.DEFAULT_MY_INJECTION, encoding="utf-8")
-        self.kiss_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
-        try:
+        with self.read_only_home():
             self.server._cmd_add_trick({"text": "Blocked.", "connId": "c2"})
-        finally:
-            self.kiss_dir.chmod(stat.S_IRWXU)
-        err = self.server.last("error")
+        err = self.last("error")
         assert err is not None
         self.assertEqual(err["connId"], "c2")
         self.assertTrue(
             err["text"].startswith("Could not write ~/.kiss/MY_INJECTION.md: ")
         )
-        resync = self.server.last("tricksData")
+        resync = self.last("tricksData")
         assert resync is not None
         self.assertEqual(resync["connId"], "c2")
         self.assertNotIn("Blocked.", resync["tricks"])
+        self.assertEqual(self.user_text(), tricks.DEFAULT_MY_INJECTION)
 
     def test_an_older_list_is_never_sent_after_a_newer_one(self) -> None:
         """A promptlet deleted while its add still holds the older list stays deleted on screen."""
+        prior_hook = threading.getprofile()
         gate = EntryGate(broadcast_to_conn.__code__)
         parked = gate.start(self.server._cmd_add_trick, {"text": "First."})
         newer = threading.Thread(
@@ -382,87 +344,30 @@ class TestAddTrickCommand(_TricksHome):
         )
         try:
             self.assertTrue(gate.reached.wait(30), "the first add never read the list")
-            threading.setprofile(None)  # only ``parked`` carries the gate
+            threading.setprofile(prior_hook)  # only ``parked`` carries the gate
             newer.start()
-            newer.join(0.5)  # over before the release only when nothing orders the two sends
+            self.assertTrue(
+                queued_on_publish_lock(newer, _CommandsMixin._edit_my_injection),
+                "the delete was not held behind the add's list",
+            )
         finally:
-            threading.setprofile(None)
+            threading.setprofile(prior_hook)
             gate.release.set()
             parked.join(30)
-        newer.join(30)
+            if newer.ident is not None:
+                newer.join(30)
         self.assertFalse(parked.is_alive() or newer.is_alive())
-        msg = self.server.last("tricksData")
+        msg = self.last("tricksData")
         assert msg is not None
         self.assertNotIn("First.", msg["tricks"])
         self.assertEqual(msg["tricks"], tricks.read_tricks_data()["tricks"])
 
 
-class TestAddTrickOverLocalEndpoint(_TricksHome):
+class TestAddTrickOverLocalEndpoint(TricksEndpoint):
     """``addTrick`` travels the real transport: local WSS → catalog → handler."""
 
-    def setUp(self) -> None:
-        super().setUp()
-        self.tmp = tempfile.TemporaryDirectory()
-        self.endpoint_file = os.path.join(self.tmp.name, "sorcar-test-local.json")
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True
-        )
-        self.loop_thread.start()
-        self.server = RemoteAccessServer(
-            local_endpoint_file=self.endpoint_file,
-            url_file=os.path.join(self.tmp.name, "remote-url.json"),
-        )
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_private_async(), self.loop,
-        ).result(timeout=30)
-
-    def tearDown(self) -> None:
-        async def _shutdown() -> None:
-            ws_server = self.server._ws_server
-            if ws_server is not None:
-                ws_server.close()
-                await ws_server.wait_closed()
-
-        concurrent.futures.wait(
-            [asyncio.run_coroutine_threadsafe(_shutdown(), self.loop)],
-            timeout=5,
-        )
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-        self.tmp.cleanup()
-        super().tearDown()
-
-    def _roundtrip(
-        self, cmd: dict[str, Any], want_type: str
-    ) -> dict[str, Any]:
-        async def _talk() -> dict[str, Any]:
-            reader, writer = await open_local_connection(self.endpoint_file)
-            try:
-                writer.write(json.dumps(cmd).encode() + b"\n")
-                await writer.drain()
-                while True:
-                    line = await asyncio.wait_for(
-                        reader.readline(), timeout=10
-                    )
-                    if not line:
-                        raise AssertionError(
-                            f"connection closed before a {want_type!r} event"
-                        )
-                    event: dict[str, Any] = json.loads(line)
-                    if event.get("type") == want_type:
-                        return event
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        return asyncio.run_coroutine_threadsafe(_talk(), self.loop).result(
-            timeout=15
-        )
-
     def test_add_over_the_wire_writes_file_and_returns_list(self) -> None:
-        event = self._roundtrip(
+        event = self.roundtrip(
             {"type": "addTrick", "text": "Over the wire."}, "tricksData"
         )
         self.assertEqual(
@@ -477,14 +382,14 @@ class TestAddTrickOverLocalEndpoint(_TricksHome):
         self.assertIn("\n## Trick\n\nOver the wire.\n", self.user_text())
 
     def test_missing_text_is_rejected_by_the_catalog(self) -> None:
-        event = self._roundtrip({"type": "addTrick"}, "error")
+        event = self.roundtrip({"type": "addTrick"}, "error")
         self.assertEqual(
             event["text"], "Invalid addTrick command: missing text"
         )
         self.assertFalse(self.user_file.exists())
 
     def test_rejected_body_error_reaches_the_sender(self) -> None:
-        event = self._roundtrip({"type": "addTrick", "text": " "}, "error")
+        event = self.roundtrip({"type": "addTrick", "text": " "}, "error")
         self.assertEqual(event["text"], "Promptlet must not be empty")
 
 

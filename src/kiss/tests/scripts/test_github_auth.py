@@ -32,7 +32,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import is_root, posix_only
 
 _ROOT = Path(__file__).resolve().parents[4]
 _COLLECT = _ROOT / "scripts" / "collect-github-auth.sh"
@@ -43,6 +43,10 @@ pytestmark = posix_only("runs the bash collect/install-github-auth.sh scripts")
 # A PATH without the machine's own gh or git: a test must never read the
 # developer's real credentials, nor reach the real GitHub.
 _BARE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+# The machine's own gh, if any: the stand-in hands ``auth setup-git`` to it, which
+# only writes the git configuration of the private HOME (no account, no network).
+_REAL_GH = shutil.which("gh")
 
 # gh, as far as these tests need it to behave.  GH_FAKE_STATUS is the output
 # of ``gh auth status``; GH_FAKE_TOKENS maps an account to its token; every
@@ -67,13 +71,20 @@ case "$sub" in
         [ "$token" = "${GH_FAKE_BAD_TOKEN:-}" ] && { echo "HTTP 401: Bad credentials" >&2; exit 1; }
         # The real gh writes the token it was given into hosts.yml, so the
         # file a second deploy finds is not the one the machine had of its own.
+        # It names the token's account there and its settings say which version
+        # they are: a gh that finds neither asks GitHub whose token it is.
         mkdir -p "$HOME/.config/gh"
-        printf 'github.com:\n    oauth_token: %s\n' "$token" > "$HOME/.config/gh/hosts.yml"
+        printf 'version: "1"\n' > "$HOME/.config/gh/config.yml"
+        printf 'github.com:\n    users:\n        someone:\n            oauth_token: %s\n' "$token" \
+            > "$HOME/.config/gh/hosts.yml"
+        printf '    git_protocol: https\n    oauth_token: %s\n    user: someone\n' "$token" \
+            >> "$HOME/.config/gh/hosts.yml"
         exit 0
         ;;
     "auth setup-git")
         echo "setup-git | $* |" >> "$GH_FAKE_LOG"
-        exit 0
+        [ -n "${GH_REAL:-}" ] || exit 0
+        exec "$GH_REAL" auth setup-git "$@"
         ;;
     "auth status")
         echo "status | $* |" >> "$GH_FAKE_LOG"
@@ -125,6 +136,15 @@ printf '%s' "$code"
 # curl for the installer tests: there is no gh here and none can be fetched.
 _FAILING_CURL = "#!/bin/bash\nexit 1\n"
 
+# The system programs install-github-auth.sh and these tests run on a server
+# with no gh: only these are linked into the test's PATH, so a gh installed in
+# /usr/bin cannot turn the no-gh tests into ones that log in to GitHub.
+_TOOLS_WITHOUT_GH = (
+    "awk", "basename", "bash", "cat", "chmod", "cmp", "cp", "date", "dirname", "git",
+    "grep", "hostname", "ln", "ls", "mkdir", "mktemp", "mv", "python3", "readlink", "rm",
+    "sed", "sh", "tar", "touch", "uname",
+)
+
 # A chmod that cannot change the mode of hosts.yml, which is what that file
 # being owned by somebody else -- root, say -- amounts to.
 _CHMOD_REFUSING_HOSTS_YML = r"""#!/bin/bash
@@ -136,13 +156,17 @@ exec /bin/chmod "$@"
 
 
 def _run(
-    *command: str, env: dict[str, str] | None = None, stdin: str = ""
+    *command: str, env: dict[str, str], stdin: str = ""
 ) -> subprocess.CompletedProcess[str]:
-    """Run a command and capture its output as text.
+    """Run a command in its home directory and capture its output as text.
+
+    Not in the checkout the tests were started in: git reads the settings of
+    the repository it is started in (a ``credential.username`` or a helper of
+    the developer's) on top of those of the private HOME.
 
     Args:
         command: Program and arguments.
-        env: Environment for the command; the caller's when None.
+        env: Environment for the command; its ``HOME`` is where it runs.
         stdin: What the command reads on standard input.
 
     Returns:
@@ -150,7 +174,7 @@ def _run(
     """
     return subprocess.run(
         list(command), capture_output=True, text=True, timeout=300, env=env,
-        input=stdin, check=False)
+        cwd=env["HOME"], input=stdin, check=False)
 
 
 def _write_program(path: Path, text: str) -> None:
@@ -296,9 +320,13 @@ class CollectGithubAuthTest(unittest.TestCase):
         self._logged_in(("ksenxx", "gho_one", True))
         self._github_says(("gho_one", "200", "ksenxx"))
 
-        self._collect()
+        done = self._collect()
 
-        for call in self.curl_args.read_text().splitlines():
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "account ksenxx gho_one\n")
+        calls = self.curl_args.read_text().splitlines()
+        self.assertNotEqual(calls, [])
+        for call in calls:
             self.assertEqual(call.split()[0], "-q", call)
 
     def test_a_token_travels_unchecked_when_github_cannot_be_asked(self) -> None:
@@ -358,10 +386,16 @@ class CollectGithubAuthTest(unittest.TestCase):
         self._logged_in(("ksenxx", "gho_secret", True))
         self._github_says(("gho_secret", "200", "ksenxx"))
 
-        self._collect()
+        done = self._collect()
 
-        self.assertNotIn("gho_secret", self.curl_args.read_text())
-        self.assertNotIn("gho_secret", self.gh_log.read_text())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "account ksenxx gho_secret\n")
+        curl_calls = self.curl_args.read_text()
+        gh_calls = self.gh_log.read_text()
+        self.assertNotEqual(curl_calls, "")
+        self.assertIn("token |", gh_calls)
+        self.assertNotIn("gho_secret", curl_calls)
+        self.assertNotIn("gho_secret", gh_calls)
 
     def test_standard_output_carries_the_payload_and_nothing_else(self) -> None:
         """It is piped into ssh; a stray word would be read as an account."""
@@ -395,6 +429,12 @@ class InstallGithubAuthTest(unittest.TestCase):
             "HOME": str(self.home),
             "GH_FAKE_LOG": str(self.gh_log),
         }
+        if _REAL_GH:
+            self.env.update(
+                GH_REAL=_REAL_GH, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1",
+                GH_NO_EXTENSION_UPDATE_NOTIFIER="1", GH_TELEMETRY="0",
+                GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+            )
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -419,7 +459,11 @@ class InstallGithubAuthTest(unittest.TestCase):
         return calls
 
     def test_each_account_is_logged_in_with_the_token_on_standard_input(self) -> None:
-        """The arguments of a process are readable by everyone on the machine."""
+        """The arguments of a process are readable by everyone on the machine.
+
+        gh makes the last login the active one, so the account that is
+        active here (last in the payload) is logged in last.
+        """
         done = self._install("account other gho_two\naccount ksenxx gho_one\n")
 
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -431,18 +475,36 @@ class InstallGithubAuthTest(unittest.TestCase):
             self.assertIn("--insecure-storage", args)
             self.assertIn("--hostname github.com", args)
 
-    def test_the_account_that_is_active_here_is_active_there(self) -> None:
-        """gh makes the last login the active one, so it goes last."""
-        self._install("account other gho_two\naccount ksenxx gho_one\n")
-
-        self.assertEqual(self._calls("login")[-1][1], "gho_one")
-
     def test_git_is_pointed_at_gh(self) -> None:
-        """Without this a push over https still asks for a password."""
-        self._install("account ksenxx gho_one\n")
+        """Without this a push over https still asks for a password.
 
+        The real gh's setup-git runs, and git then gets the logged-in token from
+        gh rather than from the helper the machine had, which is kept.
+        """
+        if not _REAL_GH:
+            self.skipTest("needs gh, whose setup-git this checks")
+        (self.home / ".gitconfig").write_text(
+            "[credential \"https://github.com\"]\n\thelper = \"!echo password=theirs #\"\n")
+
+        done = self._install("account ksenxx gho_one\n")
+
+        self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(len(self._calls("setup-git")), 1)
         self.assertIn("--hostname github.com", self._calls("setup-git")[0][0])
+        # The fallback, git's own credential store, never ran: the token git
+        # hands back below can only have come from gh.
+        self.assertFalse((self.home / ".git-credentials").exists(), done.stdout)
+        # Asked from the private home: inside the developer's checkout git would
+        # also apply that repository's own configuration (its credential.username).
+        filled = _run("git", "-C", str(self.home), "credential", "fill", env=self.env,
+                      stdin="protocol=https\nhost=github.com\n\n")
+        self.assertEqual(filled.returncode, 0, filled.stderr)
+        self.assertIn("password=gho_one\n", filled.stdout)
+        # From gh: the installer did not fall back to a store of git's own.
+        self.assertFalse((self.home / ".git-credentials").exists(), done.stdout)
+        kept = list(self.kiss.glob("gitconfig-before-sorcar-*"))
+        self.assertEqual(len(kept), 1)
+        self.assertIn("password=theirs", kept[0].read_text())
 
     def test_an_empty_payload_is_a_failure(self) -> None:
         """Doing nothing quietly would be reported as a successful copy."""
@@ -523,6 +585,9 @@ class InstallGithubAuthTest(unittest.TestCase):
         gitconfig = self.home / ".gitconfig"
         gitconfig.write_text("[user]\n\tname = Them\n")
 
+        # The second deploy keeps the copy of what the first one's setup-git
+        # wrote (it is not what is kept yet); from then on nothing changes.
+        self._install("account ksenxx gho_one\n")
         self._install("account ksenxx gho_one\n")
         before = sorted(p.name for p in self.kiss.glob("gitconfig-before-sorcar-*"))
         self._install("account ksenxx gho_one\n")
@@ -557,6 +622,8 @@ class InstallGithubAuthTest(unittest.TestCase):
 
     def test_a_copy_that_cannot_be_made_stops_the_change(self) -> None:
         """"Nothing is overwritten without a copy" is only true if it stops."""
+        if is_root():
+            self.skipTest("root reads a file of mode 000, so the copy cannot fail this way")
         gitconfig = self.home / ".gitconfig"
         gitconfig.write_text("[credential \"https://github.com\"]\n\thelper = theirs\n")
         gitconfig.chmod(0o000)
@@ -621,8 +688,12 @@ class InstallWithoutGhTest(unittest.TestCase):
         self.bin.mkdir()
         # No gh on PATH, and the tarball cannot be fetched either.
         _write_program(self.bin / "curl", _FAILING_CURL)
+        for name in _TOOLS_WITHOUT_GH:
+            real = shutil.which(name, path=_BARE_PATH)
+            self.assertIsNotNone(real, f"{name} is required by this test")
+            (self.bin / name).symlink_to(str(real))
         self.env = {
-            "PATH": f"{self.bin}:{_BARE_PATH}",
+            "PATH": str(self.bin),
             "HOME": str(self.home),
         }
 
@@ -631,7 +702,9 @@ class InstallWithoutGhTest(unittest.TestCase):
 
     def _install(self, payload: str) -> subprocess.CompletedProcess[str]:
         """Run the real installer with a payload on standard input."""
-        return _run("bash", str(_INSTALL), env=self.env, stdin=payload)
+        done = _run("bash", str(_INSTALL), env=self.env, stdin=payload)
+        self.assertIn("gh is not available here", done.stdout, done.stdout + done.stderr)
+        return done
 
     def _helpers(self) -> list[str]:
         """Return the credential helpers configured for github.com."""
@@ -640,9 +713,14 @@ class InstallWithoutGhTest(unittest.TestCase):
         return done.stdout.split()
 
     def _fill(self) -> dict[str, str]:
-        """Ask the real git which credential it would use for github.com."""
-        done = _run("git", "credential", "fill",
-                    env={**self.env, "GIT_TERMINAL_PROMPT": "0"},
+        """Ask the real git which credential it would use for github.com.
+
+        Only the private home may answer: inside the developer's checkout git
+        would also apply that repository's own configuration, and a credential
+        helper in the machine's system-wide configuration would be asked first.
+        """
+        done = _run("git", "-C", str(self.home), "credential", "fill",
+                    env={**self.env, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"},
                     stdin="protocol=https\nhost=github.com\n\n")
         answer = {}
         for line in done.stdout.splitlines():

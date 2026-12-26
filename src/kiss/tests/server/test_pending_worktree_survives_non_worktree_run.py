@@ -17,14 +17,14 @@ back — not by the retire, and not by the orphan-reclaim sweep a later
 
 Everything here is real: a real git repository, a real linked worktree
 created by the agent's own ``create_worktree`` tool, real ``run``
-commands dispatched through ``AgentServer._run_task`` on real worker
-threads, and the real reclaim sweep.  The model is a local stand-in
-endpoint scripting each task's tool calls.
+commands run by ``AgentServer._run_task`` (on the test's thread: it
+returns once the task's final status is out), and the real reclaim
+sweep.  The model is a local stand-in endpoint scripting each task's
+tool calls.
 """
 
 from __future__ import annotations
 
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -50,28 +50,30 @@ class TestPendingWorktreeSurvivesNextRun(unittest.TestCase):
     """The next run must never silently orphan a pending worktree."""
 
     def setUp(self) -> None:
+        # Each step's undo is registered as it is acquired: a later step
+        # that raises still has the earlier ones undone, last first.
         self.home = IsolatedKissHome(prefix="kiss-wt-orphan-")
+        self.addCleanup(self.home.cleanup)
         self.repo = str(self.home.repo)
         self.home.write_config(max_budget=5.0, use_web_browser=False)
-        self.offline = OfflineFastModel()
-        self.offline.__enter__()
+        self.enterContext(OfflineFastModel())
         self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
+        self.addCleanup(self._discard_pending_worktrees)
         self.printer = CapturePrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = self.repo
         # Per task prompt: how many model calls have been answered.
         self.calls: dict[str, int] = {}
 
-    def tearDown(self) -> None:
+    @staticmethod
+    def _discard_pending_worktrees() -> None:
         for state in agent_state.snapshot():
             if state.agent is not None and state.agent._wt_pending:
                 try:
                     state.agent.discard()
                 except Exception:  # pragma: no cover — cleanup best-effort
                     pass
-        self.standin.stop()
-        self.offline.__exit__(None, None, None)
-        self.home.cleanup()
 
     # -- helpers ---------------------------------------------------
 
@@ -102,7 +104,7 @@ class TestPendingWorktreeSurvivesNextRun(unittest.TestCase):
         return finish_response(f"wrote {filename}")
 
     def _run(self, tab_id: str, prompt: str) -> None:
-        """Dispatch a real ``run`` command and wait for it to finish."""
+        """Run a real ``run`` command on this thread: it returns once the task has ended."""
         before = len(self._status_ends(tab_id))
         self.server._run_task({
             "type": "run",
@@ -116,12 +118,9 @@ class TestPendingWorktreeSurvivesNextRun(unittest.TestCase):
             "classifyTasks": False,
             "maxBudget": 5.0,
         })
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            if len(self._status_ends(tab_id)) > before:
-                return
-            time.sleep(0.01)
-        raise AssertionError(f"task on tab {tab_id!r} never finished")
+        assert len(self._status_ends(tab_id)) == before + 1, (
+            f"task on tab {tab_id!r} ended without one final status"
+        )
 
     def _status_ends(self, tab_id: str) -> list[dict[str, Any]]:
         """Recorded ``status running=False`` events for *tab_id*."""

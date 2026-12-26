@@ -53,6 +53,7 @@ from kiss.tests.agents.seas.sea_contract import (
     tool_results,
 )
 from kiss.tests.agents.sorcar.local_model_server import finish_body, tool_call_body
+from kiss.tests.conftest import posix_only
 
 pytestmark = pytest.mark.usefixtures("empty_history")
 
@@ -311,7 +312,7 @@ def test_the_openings_are_listed_and_the_chart_shows_every_fact_of_the_run(
     # of the caption and the three rows.
     fills = [rect.get("fill") for rect in _elements(target, "rect")]
     assert [fills.count(c) for c in (BLUE, RED, GREEN, ORANGE, BROWN, BAND)] == [3, 3, 2, 2, 2, 5]
-    first, second, third = (_elements(target, "rect", fill=BLUE)[i] for i in range(3))
+    first, second, third = _elements(target, "rect", fill=BLUE)
     assert (first.get("x"), first.get("y"), first.get("width")) == ("87.3", "82.0", "155.8")
     assert (second.get("x"), second.get("y"), second.get("height")) == ("87.3", "100.0", "17.4")
     assert third.get("width") == "10"  # the legend swatch
@@ -347,14 +348,30 @@ def test_a_message_reads_as_the_queue_left_it(tmp_path: Path) -> None:
         _said(start, 7, "/ask is it done?") | {"promptIds": ["z"]},
         _read(start, 7, "z"),
         _said(start, 8, "/ask how far?") | {"promptIds": ["q"]},
+        # A message the user deleted from the queue is no input; the one beside it stays.
+        _said(start, 8.5, "delete me") | {"promptIds": ["d"]},
+        _said(start, 8.6, "keep me") | {"promptIds": ["k"]},
+        _read(start, 8.7, "d") | {"deleted": True},
+        # A job the tool detached at its deadline keeps the description of its call; a call
+        # of exactly ten minutes, in milliseconds, is no wait (the minutes subtract to
+        # 10.000000000000004), one a millisecond longer is.
+        _call(start, 9, "Bash", extras={"description": "Build"}),
+        _result(start, 9.1, "Still running after 2s; left running as background job ab12 (pid 9)."),
+        _call(start, 9.2, "bash_job", extras={"job_id": "ab12", "action": "wait"}),
+        _result(start, 20.2),
+        {"type": "tool_call", "name": "Read", "ts": start + 1_320_004},
+        {"type": "tool_result", "content": "", "ts": start + 1_920_004},
+        {"type": "tool_call", "name": "Grep", "ts": start + 1_980_000},
+        {"type": "tool_result", "content": "", "ts": start + 2_580_001},
     ]
-    run = _parent(10, events, start)
+    run = _parent(50, events, start)
     _child(run, start, "Summarise the log", 1, 2)
     target = tmp_path / "queue.svg"
     draw_timeline(run, '{"writers": ["Summarise"]}', str(target))
-    assert _texts(target)[-4:] == [
+    assert _texts(target)[-7:] == [
         "1: user input: both", "2: user input: second", "3: user input: third",
-        "4: user input: /ask is it done?",
+        "4: user input: /ask is it done?", "5: user input: keep me",
+        "6: 11 min in bash_job: Build", "7: 10 min in Grep",
     ]
 
 
@@ -608,15 +625,23 @@ def test_a_chart_drawn_by_two_calls_at_once_is_one_whole_svg_at_every_moment(
     reads the file meanwhile, or after, finds a whole chart, not an emptied or a mixed one."""
     target = tmp_path / "toy.svg"
     longer = {f"{role} of the long-named kind": openings for role, openings in _ROLES.items()}
+    # The two whole charts, each drawn alone first: every read must find one of them.
+    charts: set[str] = set()
+    for roles in (_ROLES, longer):
+        draw_timeline(toy, json.dumps(roles), str(target))
+        charts.add(target.read_text(encoding="utf-8"))
+    assert len(charts) == 2
     done = threading.Event()
     results: tuple[list[str], list[str]] = ([], [])
     writers = [
-        threading.Thread(target=_draw_until, args=(done, said, toy, json.dumps(roles), target))
+        threading.Thread(
+            target=_draw_until, args=(done, said, toy, json.dumps(roles), target), daemon=True
+        )
         for said, roles in zip(results, (_ROLES, longer), strict=True)
     ]
-    for writer in writers:
-        writer.start()
     try:
+        for writer in writers:
+            writer.start()
         deadline = time.monotonic() + 60
         for read in range(1, 201):  # each after a chart more of both calls, while they draw on
             while min(len(said) for said in results) < read:
@@ -624,15 +649,35 @@ def test_a_chart_drawn_by_two_calls_at_once_is_one_whole_svg_at_every_moment(
                 time.sleep(0.001)
             # Windows refuses an open of the name for the moment a call replaces the file:
             # its readers wait that out, and find the chart of before or the one of after
-            ET.fromstring(read_text_waiting_for_writer(target))
+            assert read_text_waiting_for_writer(target) in charts
     finally:
         done.set()
         for writer in writers:
-            writer.join(60)
+            if writer.ident is not None:  # started
+                writer.join(60)
     assert not any(writer.is_alive() for writer in writers)
+    assert target.read_text(encoding="utf-8") in charts
     written = "Timeline written to "
     assert all(said and all(text.startswith(written) for text in said) for said in results)
     assert len(_elements(target, "svg")) == 1 and list(tmp_path.iterdir()) == [target]
+
+
+@posix_only("creating a symlink needs no privilege")
+def test_a_chart_takes_the_place_of_a_link_and_leaves_the_file_it_names_alone(
+    toy: str, tmp_path: Path
+) -> None:
+    """A link stands at the chart's name, put there by whoever else writes the work folder: the
+    chart is the tool's own output, so it replaces the link, and the file elsewhere that the
+    link names keeps its bytes."""
+    elsewhere = tmp_path / "elsewhere" / "notes.txt"
+    elsewhere.parent.mkdir()
+    elsewhere.write_text("kept", encoding="utf-8")
+    target = tmp_path / "work" / "toy.svg"
+    target.parent.mkdir()
+    target.symlink_to(elsewhere)
+    assert draw_timeline(toy, json.dumps(_ROLES), str(target)).startswith("Timeline written to ")
+    assert elsewhere.read_text(encoding="utf-8") == "kept"
+    assert not target.is_symlink() and len(_elements(target, "svg")) == 1
 
 
 def test_a_task_that_cannot_be_drawn_is_refused_and_nothing_is_written(

@@ -14,7 +14,6 @@ started.
 
 from __future__ import annotations
 
-import ctypes
 import os
 import socket
 import stat
@@ -36,6 +35,7 @@ from kiss.agents.seas.install.install_sea import (
 )
 from kiss.agents.sorcar import sea_commands
 from kiss.agents.sorcar.machines import SSH_CONFIG_ENV, Machine, save_machines
+from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.seas.conftest import git, run_sea
 from kiss.tests.agents.seas.sea_contract import (
     assert_worker_contract,
@@ -149,7 +149,7 @@ def test_find_checkout_matches_the_private_repo_in_any_url_form() -> None:
 
 
 def test_every_machine_is_installed_and_failures_are_reported(remotes: Remotes) -> None:
-    """Each ssh machine runs install.sh in its private checkout; the rest say why they failed."""
+    """Each ssh machine runs ``install.sh --dev`` in its private checkout; the rest say why not."""
     ok = make_checkout(remotes.root / "alpha", "kiss", "https://github.com/ksenxx/kiss.git")
     make_checkout(remotes.root / "alpha", "s10s", "https://github.com/SeamlessLabs/s10s.git")
     elsewhere = make_checkout(remotes.root / "beta", "code", "git@github.com:ksenxx/kiss.git")
@@ -168,8 +168,9 @@ def test_every_machine_is_installed_and_failures_are_reported(remotes: Remotes) 
         report = install_on_machines()
 
     assert report.startswith("Installed 1 of 5 machine(s).")
-    assert (remotes.root / "alpha" / "ran").read_text() == f"{ok} --non-interactive\n"
-    assert (remotes.root / "beta" / "ran").read_text() == f"{elsewhere} --non-interactive\n"
+    # A developer's install: one without --dev would delete the checkout.
+    assert (remotes.root / "alpha" / "ran").read_text() == f"{ok} --non-interactive --dev\n"
+    assert (remotes.root / "beta" / "ran").read_text() == f"{elsewhere} --non-interactive --dev\n"
     assert not (remotes.root / "gamma" / "ran").exists()
     assert f"alpha ({alpha.ssh}): ok in {ok}\n" in report
     assert f"beta ({beta.ssh}): FAILED: install.sh exited 3 in {elsewhere}" in report
@@ -202,7 +203,9 @@ def test_named_machines_only_and_the_registry_checks(remotes: Remotes) -> None:
     assert install_on_machines("alpha, nope,zed") == (
         "Not registered: nope, zed (see `/machine list`)."
     )
-    assert install_on_machines(" beta ").startswith("Installed 1 of 1 machine(s).")
+    # A name given twice is one install, not two running at the same time.
+    report = install_on_machines(" beta ,beta")
+    assert report.startswith("Installed 1 of 1 machine(s).") and report.count("beta (") == 1
     assert (remotes.root / "beta" / "ran").exists()
     assert not (remotes.root / "alpha" / "ran").exists()
 
@@ -264,9 +267,9 @@ def _stopped_tool(started: Callable[[], bool]) -> tuple[threading.Thread, list[o
     deadline = time.monotonic() + 60
     while not started() and time.monotonic() < deadline:
         time.sleep(0.05)
-    ctypes.pythonapi.PyThreadState_SetAsyncExc(
-        ctypes.c_ulong(tool.ident or 0), ctypes.py_object(KeyboardInterrupt)
-    )
+    # The production Stop path: an injection that lands inside call_without_injection
+    # (the thread's start, a wait's slice) is deferred to that call's end, not lost.
+    inject_async_exception(tool.ident or 0, KeyboardInterrupt)
     tool.join(15)
     return tool, ended_with
 
@@ -286,7 +289,9 @@ def test_a_stop_ends_the_ssh_in_flight_and_starts_no_install(remotes: Remotes) -
     The Stop is an exception raised in the task thread, which waited for the workers
     inside one blocking call, where none is raised: the run went on until every
     machine was done (an hour at worst), and a checkout search that ended after the
-    Stop was still followed by the install.
+    Stop was still followed by the install.  The window where a Stop lands while the
+    pool's thread start holds its lock cannot be hit on demand; the Stop is injected the
+    way a task's is, which defers it out of such a window.
     """
     # The search asks git for the checkout's origin, and git waits for a writer of the
     # named pipe its configuration includes: the search lasts until the test ends it.

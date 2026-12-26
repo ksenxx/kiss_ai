@@ -33,9 +33,9 @@ the ``_on_task_id_allocated`` hook the task runner uses.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -55,7 +55,7 @@ from kiss.agents.sorcar.persistence import (
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.server.task_runner import inject_keyboard_interrupt
-from kiss.tests.conftest import clear_classification_cache
+from kiss.tests.conftest import clear_classification_cache, source_pinned_env
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
     CapturePrinter,
@@ -78,20 +78,26 @@ def home() -> Iterator[IsolatedKissHome]:
 
 
 @pytest.fixture
-def classifier_on(home: IsolatedKissHome) -> Iterator[None]:
+def classifier_on(home: IsolatedKissHome, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Lift the suite-wide classifier kill switch; use the LLM route."""
-    saved = os.environ.get(_CLASSIFIER_SWITCH)
-    os.environ[_CLASSIFIER_SWITCH] = "0"
-    home.write_config(classify_with_decisions=False)
-    clear_classification_cache()
+    monkeypatch.setenv(_CLASSIFIER_SWITCH, "0")
     try:
+        home.write_config(classify_with_decisions=False)
+        clear_classification_cache()
         yield
     finally:
         clear_classification_cache()
-        if saved is None:
-            os.environ.pop(_CLASSIFIER_SWITCH, None)
-        else:
-            os.environ[_CLASSIFIER_SWITCH] = saved
+
+
+@contextlib.contextmanager
+def _traced(trace: Any) -> Iterator[None]:
+    """Have *trace* follow this thread's calls for the block, then restore the previous one."""
+    previous = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        yield
+    finally:
+        sys.settrace(previous)
 
 
 def _verdict(requests: list[dict[str, Any]], request: dict[str, Any]) -> dict[str, Any]:
@@ -174,14 +180,14 @@ def test_stop_during_setup_still_banks_classifier_spend(home: IsolatedKissHome) 
     """The classifier's paid call lands on the row although ``super().run`` never ran."""
     requests: list[dict[str, Any]] = []
     server = StandInModelServer(functools.partial(_verdict, requests))
-    agent = ChatSorcarAgent("setup-stop")
     raised: list[BaseException] = []
-    # A task thread, as in the daemon: the injected Stop never reaches pytest.
-    worker = threading.Thread(
-        target=_run_until_stopped,
-        args=(agent, str(home.repo), server.model_config, raised),
-    )
     try:
+        agent = ChatSorcarAgent("setup-stop")
+        # A task thread, as in the daemon: the injected Stop never reaches pytest.
+        worker = threading.Thread(
+            target=_run_until_stopped,
+            args=(agent, str(home.repo), server.model_config, raised),
+        )
         worker.start()
         worker.join(timeout=120)
     finally:
@@ -225,19 +231,15 @@ def test_stop_as_the_row_is_allocated_finishes_that_row(home: IsolatedKissHome) 
         return stop_as_the_allocation_returns
 
     agent = ChatSorcarAgent("allocation-stop")
-    sys.settrace(stop_as_the_allocation_returns)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            agent.run(
-                prompt_template="refactor the parser module and update its tests",
-                model_name=STANDIN_MODEL,
-                work_dir=str(home.repo),
-                web_tools=False,
-                use_memory=False,
-                _skip_persistence=True,
-            )
-    finally:
-        sys.settrace(None)
+    with _traced(stop_as_the_allocation_returns), pytest.raises(KeyboardInterrupt):
+        agent.run(
+            prompt_template="refactor the parser module and update its tests",
+            model_name=STANDIN_MODEL,
+            work_dir=str(home.repo),
+            web_tools=False,
+            use_memory=False,
+            _skip_persistence=True,
+        )
     (task_id,) = allocated
     row = _get_db().execute(
         "SELECT result, end_ts FROM task_history WHERE id = ?", (task_id,),
@@ -259,24 +261,20 @@ def test_stop_as_the_base_run_starts_keeps_the_rows_own_settings(home: IsolatedK
     agent's previous run (a new agent's defaults) over the settings the row was created with.
     """
     server = StandInModelServer(_finish)
-    agent = ChatSorcarAgent("base-run-stop")
     try:
+        agent = ChatSorcarAgent("base-run-stop")
         _run_headless(agent, "an earlier task, parallel", home, server)
     finally:
         server.stop()
-    sys.settrace(_stop_as_the_base_run_starts)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            agent.run(
-                prompt_template="a sequential task of another model",
-                model_name="another-model",
-                work_dir=str(home.repo),
-                web_tools=False,
-                use_memory=False,
-                is_parallel=False,
-            )
-    finally:
-        sys.settrace(None)
+    with _traced(_stop_as_the_base_run_starts), pytest.raises(KeyboardInterrupt):
+        agent.run(
+            prompt_template="a sequential task of another model",
+            model_name="another-model",
+            work_dir=str(home.repo),
+            web_tools=False,
+            use_memory=False,
+            is_parallel=False,
+        )
     row = _get_db().execute(
         "SELECT model, is_parallel, result, end_ts FROM task_history WHERE id = ?",
         (agent.last_task_id,),
@@ -288,8 +286,8 @@ def test_stop_as_the_base_run_starts_keeps_the_rows_own_settings(home: IsolatedK
 def test_second_verbose_run_persists_its_task_settings(home: IsolatedKissHome) -> None:
     """``verbose=True`` leaves a console printer on the agent; it is not the next run's."""
     server = StandInModelServer(_finish)
-    agent = ChatSorcarAgent("verbose-rerun")
     try:
+        agent = ChatSorcarAgent("verbose-rerun")
         task_ids = [
             _run_headless(agent, prompt, home, server, verbose=True)
             for prompt in ("first console task", "second console task")
@@ -305,9 +303,9 @@ def test_run_without_printer_leaves_the_previous_printer_alone(
 ) -> None:
     """A run after one with a server printer emits nothing through that printer."""
     server = StandInModelServer(_finish)
-    agent = ChatSorcarAgent("printer-then-none")
-    previous = CapturePrinter()
     try:
+        agent = ChatSorcarAgent("printer-then-none")
+        previous = CapturePrinter()
         _run_headless(agent, "task with a printer", home, server, printer=previous)
         seen = len(previous.captured)
         second = _run_headless(agent, "task without a printer", home, server)
@@ -334,7 +332,7 @@ def test_starting_time_halves_name_the_same_instant() -> None:
     )
     done = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "TZ": "IST-5:30"},
+        env=source_pinned_env(TZ="IST-5:30"),
         capture_output=True,
         text=True,
         timeout=120,

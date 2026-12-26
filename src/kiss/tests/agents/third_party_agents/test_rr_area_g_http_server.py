@@ -21,6 +21,7 @@ import importlib
 import logging
 import queue
 import socket
+import time
 import urllib.request
 from typing import Any
 
@@ -370,11 +371,43 @@ _LISTENERS: dict[str, tuple[str, str, dict[str, Any], str, tuple[Any, ...], str]
         {"_api_key": "test-key", "_bind_host": "127.0.0.1", "_port": 0},
         "_start_server", (), "_server",
     ),
+    "zalo": (
+        "zalo.zalo_sea", "ZaloChannelBackend", {},
+        "_start_webhook_server", (0,), "_webhook_server",
+    ),
+    "weixin": (
+        "weixin.weixin_sea", "WeixinChannelBackend", {"_port": "0"},
+        "_start_callback_server", (), "_callback_server",
+    ),
 }
 
 
+def _started(name: str) -> tuple[Any, Any]:
+    """Return the backend of ``_LISTENERS[name]`` with its listener started, and the listener."""
+    module, cls, attributes, start, arguments, server = _LISTENERS[name]
+    backend = getattr(importlib.import_module(f"kiss.agents.third_party_agents.{module}"), cls)()
+    for attribute, value in attributes.items():
+        setattr(backend, attribute, value)
+    assert getattr(backend, start)(*arguments) is True
+    return backend, getattr(backend, server)
+
+
+def _status(sender: socket.socket) -> int | None:
+    """Return the status of the answer *sender* receives; ``None`` when it is closed unanswered.
+
+    The status line is read whole, however TCP cuts it.  A timeout
+    propagates: a peer that answers nothing has not closed.
+    """
+    with sender.makefile("rb") as reader:
+        line = reader.readline(256)
+    if not line:
+        return None
+    assert line.startswith(b"HTTP/") and line.endswith(b"\n"), line
+    return int(line.split()[1])
+
+
 def _answer(port: int, head: str, body: bytes, sender_done: bool) -> int | None:
-    """POST to the listener on *port* and return its status; ``None`` when it answers none.
+    """POST to the listener on *port* and return its status (see :func:`_status`).
 
     Args:
         port: The listener's port.
@@ -387,11 +420,7 @@ def _answer(port: int, head: str, body: bytes, sender_done: bool) -> int | None:
         sender.sendall(request.encode() + body)
         if sender_done:
             sender.shutdown(socket.SHUT_WR)
-        try:
-            line = sender.recv(64)
-        except TimeoutError:
-            return None
-    return int(line.split()[1]) if line.startswith(b"HTTP/") else None
+        return _status(sender)
 
 
 @pytest.mark.parametrize(
@@ -424,16 +453,42 @@ def test_a_body_of_no_plain_or_kept_length_is_refused_by_every_listener(
     body cut short as a whole one.  They share one reading of the
     header and of the body now (``announced_length``, ``read_body``).
     """
-    module, cls, attributes, start, arguments, server = _LISTENERS[name]
-    backend = getattr(importlib.import_module(f"kiss.agents.third_party_agents.{module}"), cls)()
-    for attribute, value in attributes.items():
-        setattr(backend, attribute, value)
+    backend, server = _started(name)
     try:
-        assert getattr(backend, start)(*arguments) is True
-        port = getattr(backend, server).server_address[1]
-        assert _answer(port, head, body, sender_done) == status
+        assert _answer(server.server_address[1], head, body, sender_done) == status
     finally:
         backend.disconnect()
+
+
+@pytest.mark.parametrize("name", ["zalo", "weixin"])
+def test_a_sender_that_trickles_its_request_is_hung_up_on(name: str) -> None:
+    """A request has one deadline in all, however often its sender sends a byte.
+
+    The deadline is cut to a second; each byte comes well within the
+    time one read may take, which alone held the handler for as long
+    as the sender went on.
+    """
+    backend, server = _started(name)
+    server.RequestHandlerClass.timeout = 1.0
+    answer = None
+    started = time.monotonic()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), 0.2) as sender:
+            sender.sendall(b"POST / HTTP/1.1\r\nX-Slow: ")  # the header never ends
+            for _ in range(40):
+                try:
+                    sender.sendall(b"x")
+                    answer = sender.recv(64)
+                    break
+                except TimeoutError:
+                    continue
+                except OSError:  # hung up on while a byte sent was still unread
+                    answer = b""
+                    break
+    finally:
+        backend.disconnect()
+    assert answer == b""  # nothing was answered
+    assert time.monotonic() - started < 5
 
 
 def test_a_request_still_arriving_as_its_listener_stops_is_not_handled() -> None:
@@ -453,18 +508,21 @@ def test_a_request_still_arriving_as_its_listener_stops_is_not_handled() -> None
     backend = synology_sea.SynologyChatChannelBackend()
     assert backend._start_webhook_server(0) is True
     assert backend._webhook_server is not None
-    port = backend._webhook_server.server_address[1]
-    body = b"text=late&user_id=7"
-    head = f"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(body)}\r\n\r\n"
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sender:
-        sender.sendall(head.encode() + body[:4])
-        assert _answer(port, f"Content-Length: {2 * 1024 * 1024}\r\n", b"", True) == 413
+    try:
+        port = backend._webhook_server.server_address[1]
+        body = b"text=late&user_id=7"
+        head = f"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(body)}\r\n\r\n"
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sender:
+            sender.sendall(head.encode() + body[:4])
+            assert _answer(port, f"Content-Length: {2 * 1024 * 1024}\r\n", b"", True) == 413
+            backend.disconnect()
+            try:
+                sender.sendall(body[4:])
+                status = _status(sender)
+            except ConnectionError:  # the handler had closed the connection
+                status = None
+        assert status != 200
+    finally:
         backend.disconnect()
-        try:
-            sender.sendall(body[4:])
-            status = sender.recv(64).split()[1:2]
-        except OSError:  # the handler had closed the connection
-            status = []
-    assert status != [b"200"]
     with _account_inbox.account_inbox(synology_sea._config) as inbox:
         assert inbox == []

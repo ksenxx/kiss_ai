@@ -33,14 +33,18 @@ import json
 import os
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
-from collections.abc import Callable
 from pathlib import Path
 
 from kiss.server import web_server as ws
-from kiss.tests.conftest import install_fake_cloudflared, posix_only
+from kiss.tests.conftest import (
+    install_fake_cloudflared,
+    posix_only,
+    serve_http,
+    stops_after_stale_readiness,
+    wait_for,
+)
 from kiss.tests.server.conftest import find_free_port
 
 _FAKE_BODY = "import time\ntime.sleep(120)\n"
@@ -82,15 +86,6 @@ class _NoUrlHandler(_HealthyHandler):
         self.wfile.write(data)
 
 
-def _wait_until(predicate: Callable[[], bool], timeout: float = 15.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.05)
-    return bool(predicate())
-
-
 @posix_only("the scan parses ``ps``, which Windows does not have")
 class TestStrayCloudflared(unittest.TestCase):
     """Adoption and cleanup of cloudflared processes absent from the pidfile."""
@@ -103,7 +98,6 @@ class TestStrayCloudflared(unittest.TestCase):
         self.fake = install_fake_cloudflared(self.dir, _FAKE_BODY)
         self.local_port = find_free_port()
         self._procs: list[subprocess.Popen[bytes]] = []
-        self._httpds: list[http.server.HTTPServer] = []
 
     def tearDown(self) -> None:
         ws._CLOUDFLARED_PIDFILE = self._old_pidfile
@@ -111,15 +105,7 @@ class TestStrayCloudflared(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
             p.wait()
-        for h in self._httpds:
-            h.shutdown()
         self._tmp.cleanup()
-
-    def _metrics_server(self, handler: type[_HealthyHandler]) -> int:
-        httpd = http.server.HTTPServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        self._httpds.append(httpd)
-        return int(httpd.server_address[1])
 
     def _spawn_fake(self, metrics_port: int, local_port: int) -> subprocess.Popen[bytes]:
         """Spawn the fake with the argv the product itself uses."""
@@ -135,7 +121,7 @@ class TestStrayCloudflared(unittest.TestCase):
         )
         self._procs.append(proc)
         self.assertTrue(
-            _wait_until(lambda: ws._looks_like_cloudflared(proc.pid)),
+            wait_for(lambda: ws._looks_like_cloudflared(proc.pid), 15),
             "fake cloudflared did not come up",
         )
         return proc
@@ -156,7 +142,7 @@ class TestStrayCloudflared(unittest.TestCase):
             stderr=subprocess.DEVNULL,
         )
         self._procs.append(proc)
-        self.assertTrue(_wait_until(lambda: ws._looks_like_cloudflared(proc.pid)))
+        self.assertTrue(wait_for(lambda: ws._looks_like_cloudflared(proc.pid), 15))
         self.assertEqual(ws._find_cloudflared_forwarding_to(self.local_port), [])
 
     def _spawn_raw(self, *args: str) -> subprocess.Popen[bytes]:
@@ -164,7 +150,7 @@ class TestStrayCloudflared(unittest.TestCase):
             [str(self.fake), *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         self._procs.append(proc)
-        self.assertTrue(_wait_until(lambda: ws._looks_like_cloudflared(proc.pid)))
+        self.assertTrue(wait_for(lambda: ws._looks_like_cloudflared(proc.pid), 15))
         return proc
 
     def test_scan_skips_processes_that_cannot_be_ours(self) -> None:
@@ -204,15 +190,15 @@ class TestStrayCloudflared(unittest.TestCase):
             sorted([(good.pid, 41003), (ipv4.pid, 41017), (ipv6.pid, 41018)]),
         )
         ws._terminate_stray_cloudflared(self.local_port, good.pid)
-        self.assertTrue(_wait_until(lambda: ipv4.poll() is not None, 5))
-        self.assertTrue(_wait_until(lambda: ipv6.poll() is not None, 5))
+        self.assertTrue(wait_for(lambda: ipv4.poll() is not None, 5))
+        self.assertTrue(wait_for(lambda: ipv6.poll() is not None, 5))
         for proc in self._procs:
             if proc not in (ipv4, ipv6):
                 self.assertIsNone(proc.poll(), f"killed a cloudflared not ours: {proc.args!r}")
 
     def test_healthy_stray_is_adopted_without_pidfile(self) -> None:
         """No pidfile at all: the healthy stray is adopted and its URL kept."""
-        metrics_port = self._metrics_server(_HealthyHandler)
+        metrics_port = serve_http(self, _HealthyHandler)
         proc = self._spawn_fake(metrics_port, self.local_port)
 
         result = ws._try_adopt_existing_cloudflared(self.local_port)
@@ -225,7 +211,7 @@ class TestStrayCloudflared(unittest.TestCase):
 
     def test_without_local_port_no_scan_happens(self) -> None:
         """The legacy call without a port still consults only the pidfile."""
-        metrics_port = self._metrics_server(_HealthyHandler)
+        metrics_port = serve_http(self, _HealthyHandler)
         proc = self._spawn_fake(metrics_port, self.local_port)
         self.assertIsNone(ws._try_adopt_existing_cloudflared())
         self.assertIsNone(proc.poll())
@@ -238,7 +224,7 @@ class TestStrayCloudflared(unittest.TestCase):
         ws._cloudflared_pidfile().write_text(json.dumps({
             "pid": dead.pid, "metrics_port": 1, "url": "https://old.trycloudflare.com",
         }))
-        metrics_port = self._metrics_server(_HealthyHandler)
+        metrics_port = serve_http(self, _HealthyHandler)
         proc = self._spawn_fake(metrics_port, self.local_port)
 
         result = ws._try_adopt_existing_cloudflared(self.local_port)
@@ -257,7 +243,7 @@ class TestStrayCloudflared(unittest.TestCase):
         old_port = find_free_port()
         while old_port == self.local_port:
             old_port = find_free_port()
-        old_metrics = self._metrics_server(_HealthyHandler)
+        old_metrics = serve_http(self, _HealthyHandler)
         old = self._spawn_fake(old_metrics, old_port)
         ws._cloudflared_pidfile().write_text(json.dumps({
             "pid": old.pid, "metrics_port": old_metrics, "url": "https://old.trycloudflare.com",
@@ -268,13 +254,13 @@ class TestStrayCloudflared(unittest.TestCase):
             "regression: adopted the recorded tunnel to another local port",
         )
         self.assertTrue(
-            _wait_until(lambda: old.poll() is not None, 5),
+            wait_for(lambda: old.poll() is not None, 5),
             "the declined tunnel to the previous port must be terminated",
         )
 
     def _recorded_tunnel(self, *tunnel_args: str) -> subprocess.Popen[bytes]:
         """Spawn a healthy ``cloudflared tunnel ... *tunnel_args`` and record it in the pidfile."""
-        metrics = self._metrics_server(_HealthyHandler)
+        metrics = serve_http(self, _HealthyHandler)
         proc = self._spawn_raw("tunnel", "--metrics", f"127.0.0.1:{metrics}", *tunnel_args)
         ws._cloudflared_pidfile().write_text(json.dumps({
             "pid": proc.pid, "metrics_port": metrics, "url": "https://old.example.com",
@@ -297,7 +283,7 @@ class TestStrayCloudflared(unittest.TestCase):
             )
             old.wait(timeout=5)  # the declined tunnel is terminated
         # A quick tunnel nobody recorded is no candidate for a named one.
-        stray = self._spawn_fake(self._metrics_server(_HealthyHandler), self.local_port)
+        stray = self._spawn_fake(serve_http(self, _HealthyHandler), self.local_port)
         self.assertIsNone(ws._try_adopt_existing_cloudflared(self.local_port, "the-token"))
         self.assertIsNone(stray.poll())
         named = self._recorded_tunnel("run", "--token", "the-token")
@@ -308,7 +294,7 @@ class TestStrayCloudflared(unittest.TestCase):
     def test_malformed_pidfile_falls_back_to_stray(self) -> None:
         """A pidfile without an integer ``metrics_port`` is skipped, not fatal."""
         ws._cloudflared_pidfile().write_text(json.dumps({"pid": os.getpid()}))
-        metrics_port = self._metrics_server(_HealthyHandler)
+        metrics_port = serve_http(self, _HealthyHandler)
         proc = self._spawn_fake(metrics_port, self.local_port)
         self.assertEqual(
             ws._try_adopt_existing_cloudflared(self.local_port),
@@ -317,12 +303,12 @@ class TestStrayCloudflared(unittest.TestCase):
 
     def test_recorded_pid_is_not_retried_from_the_scan(self) -> None:
         """A declined pidfile pid is terminated once and not re-probed as a stray."""
-        no_url_port = self._metrics_server(_NoUrlHandler)
+        no_url_port = serve_http(self, _NoUrlHandler)
         declined = self._spawn_fake(no_url_port, self.local_port)
         ws._cloudflared_pidfile().write_text(json.dumps({
             "pid": declined.pid, "metrics_port": no_url_port,
         }))
-        healthy_port = self._metrics_server(_HealthyHandler)
+        healthy_port = serve_http(self, _HealthyHandler)
         healthy = self._spawn_fake(healthy_port, self.local_port)
 
         result = ws._try_adopt_existing_cloudflared(self.local_port)
@@ -332,18 +318,18 @@ class TestStrayCloudflared(unittest.TestCase):
             (healthy.pid, healthy_port, "https://stray-tunnel.trycloudflare.com"),
         )
         self.assertTrue(
-            _wait_until(lambda: declined.poll() is not None, 5),
+            wait_for(lambda: declined.poll() is not None, 5),
             "declined pidfile cloudflared must be terminated",
         )
 
     def test_stray_without_url_is_terminated(self) -> None:
         """A stray whose URL cannot be discovered is killed, not adopted."""
-        metrics_port = self._metrics_server(_NoUrlHandler)
+        metrics_port = serve_http(self, _NoUrlHandler)
         proc = self._spawn_fake(metrics_port, self.local_port)
 
         self.assertIsNone(ws._try_adopt_existing_cloudflared(self.local_port))
         self.assertTrue(
-            _wait_until(lambda: proc.poll() is not None, 5),
+            wait_for(lambda: proc.poll() is not None, 5),
             "undiscoverable stray must not be left forwarding to our port",
         )
 
@@ -359,8 +345,8 @@ class TestStrayCloudflared(unittest.TestCase):
 
         ws._terminate_stray_cloudflared(self.local_port, own.pid)
 
-        self.assertTrue(_wait_until(lambda: stray_a.poll() is not None, 5))
-        self.assertTrue(_wait_until(lambda: stray_b.poll() is not None, 5))
+        self.assertTrue(wait_for(lambda: stray_a.poll() is not None, 5))
+        self.assertTrue(wait_for(lambda: stray_b.poll() is not None, 5))
         self.assertIsNone(own.poll(), "our own tunnel was killed")
         self.assertIsNone(elsewhere.poll(), "a tunnel for another port was killed")
         self.assertTrue(
@@ -388,15 +374,22 @@ class TestStrayCloudflared(unittest.TestCase):
 
         ws._terminate_orphan_cloudflared(self.local_port)
 
-        self.assertTrue(_wait_until(lambda: recorded.poll() is not None, 5))
-        self.assertTrue(_wait_until(lambda: stray.poll() is not None, 5))
+        self.assertTrue(wait_for(lambda: recorded.poll() is not None, 5))
+        self.assertTrue(wait_for(lambda: stray.poll() is not None, 5))
         self.assertFalse(ws._cloudflared_pidfile().exists())
 
     def test_empty_password_orphan_cleanup_without_pidfile(self) -> None:
         """No pidfile: the stray alone is found and killed."""
         stray = self._spawn_fake(41010, self.local_port)
         ws._terminate_orphan_cloudflared(self.local_port)
-        self.assertTrue(_wait_until(lambda: stray.poll() is not None, 5))
+        self.assertTrue(wait_for(lambda: stray.poll() is not None, 5))
+
+
+def test_serve_http_cleanup_returns_when_the_announced_connection_is_gone() -> None:
+    """The stand-in endpoint's teardown never waits for a new client."""
+    owner = unittest.TestCase()
+    port = serve_http(owner, _HealthyHandler)
+    assert stops_after_stale_readiness(port, owner.doCleanups)
 
 
 if __name__ == "__main__":

@@ -27,27 +27,16 @@ real stub ``install.sh``.
 from __future__ import annotations
 
 import asyncio
-import json
-import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest import IsolatedAsyncioTestCase
 
-import kiss.agents.sorcar.persistence as th
 from kiss.core.brand import PRODUCT_NAME
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import (
-    LocalReader,
-    LocalWriter,
-    _generate_self_signed_cert,
-    open_local_connection,
-)
-from kiss.tests.server.conftest import find_free_port
+from kiss.tests.local_ws import LocalReader, LocalWriter
+from kiss.tests.server.per_window_harness import PerWindowDaemonTestCase
 
 REFUSAL = "another KISS update is already running (pid 123); exiting."
 
@@ -68,13 +57,17 @@ exit 0
 """
 
 # Blocks until the test creates the release file, then fails.  The stub
-# also gives up once its own directory is gone: it runs detached
-# (``start_new_session=True``) and outlives pytest, so a poll that misses
-# the release file because the tmpdir was already removed must not leave
-# a ``bash ... install.sh`` spinning under systemd forever.
+# also gives up once its own directory is gone, and after two minutes
+# with exit 6: it runs detached (``start_new_session=True``) and outlives
+# pytest, so a pytest worker killed before its cleanup (which leaves the
+# tmpdir in place) must not leave a ``bash ... install.sh`` spinning
+# under systemd forever.
 HELD_INSTALL_SH = """#!/bin/bash
+n=0
 while [ ! -e "{release}" ]; do
     [ -d "{tmpdir}" ] || exit 5
+    n=$((n + 1))
+    [ "$n" -lt 2400 ] || exit 6
     sleep 0.05
 done
 exit 5
@@ -88,59 +81,42 @@ def _has_type(reply_type: str) -> Callable[[dict[str, Any]], bool]:
     return _pred
 
 
-class TestRunUpdateExitReport(IsolatedAsyncioTestCase):
-    """The requesting window learns when the spawned installer fails."""
+class TestRunUpdateExitReport(PerWindowDaemonTestCase):
+    """The requesting window learns when the spawned installer fails.
+
+    The daemon, its windows (``_connect``, ``_send``) and the one-deadline
+    read of their events (``_drain_until``) are the shared harness's.
+    """
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=find_free_port(),
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
-        )
+        await super().asyncSetUp()
         self.install_root = Path(self.tmpdir) / "kiss_ai"
         self.install_root.mkdir()
         self.server._install_root = self.install_root
         self.log_path = Path(self.tmpdir) / "update.log"
         self.server._update_log_path = self.log_path
         self.release = Path(self.tmpdir) / "release"
-        await self.server.start_async()
-        self._writers: list[LocalWriter] = []
+        # Cleanups run last-registered first: the windows a test opened
+        # close, the installer is reaped, then the harness's own run (the
+        # server stops, the database comes back and the directory goes).
+        self.addAsyncCleanup(self._reap_installer)
 
-    async def asyncTearDown(self) -> None:
+    async def _reap_installer(self) -> None:
+        """Release and reap the detached stub BEFORE the tmpdir is removed.
+
+        Otherwise a stub that has not polled yet never sees the release
+        and is orphaned to systemd --user.  Both waits are bounded and
+        run off the loop.
+        """
         self.release.write_text("")
-        # Reap the detached stub BEFORE the tmpdir (and with it the
-        # release file) is removed; otherwise a stub that has not polled
-        # yet never sees the release and is orphaned to systemd --user.
         proc = self.server._update_proc
-        if proc is not None and proc.poll() is None:
-            try:
-                await asyncio.wait_for(asyncio.to_thread(proc.wait, 5), 6)
-            except (TimeoutError, subprocess.TimeoutExpired):
-                proc.kill()
-                proc.wait()
-        for writer in self._writers:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self.saved  # type: ignore[assignment]
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            await asyncio.to_thread(proc.wait, 5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            await asyncio.to_thread(proc.wait, 5)
 
     def _install_stub(self, body: str) -> None:
         script = self.install_root / "install.sh"
@@ -149,33 +125,6 @@ class TestRunUpdateExitReport(IsolatedAsyncioTestCase):
 
     def _held_stub(self) -> str:
         return HELD_INSTALL_SH.format(release=self.release, tmpdir=self.tmpdir)
-
-    async def _connect(self) -> tuple[LocalReader, LocalWriter]:
-        reader, writer = await open_local_connection(
-            self.server, limit=16 * 1024 * 1024,
-        )
-        self._writers.append(writer)
-        return reader, writer
-
-    async def _send(self, writer: LocalWriter, cmd: dict[str, Any]) -> None:
-        writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await writer.drain()
-
-    async def _drain_until(
-        self,
-        reader: LocalReader,
-        predicate: Callable[[dict[str, Any]], bool],
-        max_events: int = 100,
-        timeout: float = 10.0,
-    ) -> dict[str, Any]:
-        for _ in range(max_events):
-            line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-            assert line, "local channel closed unexpectedly"
-            msg = json.loads(line.decode("utf-8"))
-            assert isinstance(msg, dict)
-            if predicate(msg):
-                return msg
-        raise AssertionError(f"predicate never matched within {max_events} events")
 
     async def _banners_before_probe(
         self, reader: LocalReader, writer: LocalWriter,
@@ -196,24 +145,27 @@ class TestRunUpdateExitReport(IsolatedAsyncioTestCase):
         return [m for m in seen if m.get("type") in ("notice", "error")]
 
     async def _wait_for_spawn(self) -> asyncio.Task[None]:
-        """Wait for the watcher task: the "getting installed" notice is
-        sent BEFORE the executor spawns the installer, so the task may not
-        exist yet when the notice arrives."""
-        for _ in range(400):
-            task = self.server._update_watch_task
-            if task is not None:
-                return task
-            await asyncio.sleep(0.025)
-        raise AssertionError("installer never spawned")
+        """Return the watcher task of the spawned installer.
+
+        The "getting installed" notice is sent BEFORE the executor spawns
+        the installer, so the task may not exist yet when the notice
+        arrives; one deadline, :attr:`event_timeout`, covers the wait.
+        """
+        try:
+            async with asyncio.timeout(self.event_timeout):
+                while (task := self.server._update_watch_task) is None:
+                    await asyncio.sleep(0.025)
+        except TimeoutError:
+            raise AssertionError("installer never spawned") from None
+        return task
 
     async def _wait_for_watcher(self) -> None:
-        """Wait until the installer has exited and its watcher has finished."""
+        """Wait until the installer has exited and its watcher has returned.
+
+        A watcher that raised or was cancelled fails the test here.
+        """
         task = await self._wait_for_spawn()
-        for _ in range(400):
-            if task.done():
-                return
-            await asyncio.sleep(0.025)
-        raise AssertionError("update watcher never finished")
+        await asyncio.wait_for(asyncio.shield(task), timeout=10)
 
     async def test_lock_refusal_is_reported_to_the_clicking_window_only(self) -> None:
         self._install_stub(REFUSING_INSTALL_SH)

@@ -76,7 +76,7 @@ const {
   click,
   clickTab,
   byId,
-  ofType,
+  commandsOf: commands,
   lastMsg,
   typeInto,
   stubRaf,
@@ -192,19 +192,24 @@ function runTask(win, tabId, taskId, budget) {
   publish(win, tabId, taskId, budget);
 }
 
+/**
+ * The daemon is back.  It serves one user.  A page that asks it over
+ * the connection who uses the machine (`getUsers`: the page of the
+ * private build does, the released page does not) is answered as the
+ * daemon answers what it has no command for.  Such a page holds the
+ * amount of a running task back until that answer: the task may run
+ * for another user (the private suite sharedTab.test.js).
+ */
+function reconnect(win, posted) {
+  send(win, {type: 'daemonStatus', connected: true});
+  if (commands(posted, 'getUsers').length > 0)
+    send(win, {type: 'error', text: 'Unknown command: getUsers'});
+}
+
 /** Type `text` into the message box and press Send. */
 function sendPrompt(win, text) {
   typeInto(win, byId(win, 'task-input'), text);
   click(win, byId(win, 'send-btn'));
-}
-
-/** The commands of `type` the page posted, as plain objects without the type. */
-function commands(posted, type) {
-  return ofType(posted, type).map(m => {
-    const command = JSON.parse(JSON.stringify(m));
-    delete command.type;
-    return command;
-  });
 }
 
 /**
@@ -214,8 +219,12 @@ function commands(posted, type) {
  * ends the export and leaves the transcript as it was.
  */
 function savedLines(win, posted, tasks) {
+  // Only the frames this press produced count: an earlier export is
+  // never read back for a press that sent none.
+  const from = posted.length;
   click(win, byId(win, 'share-btn'));
-  const asked = lastMsg(posted, 'shareChatTasks');
+  const asked = lastMsg(posted.slice(from), 'shareChatTasks');
+  assert.ok(asked, 'Save chat asks the daemon for the chat tasks');
   send(win, {
     type: 'share_tasks',
     tabId: asked.tabId,
@@ -224,7 +233,8 @@ function savedLines(win, posted, tasks) {
     truncated: false,
     tasks: tasks,
   });
-  const write = lastMsg(posted, 'shareChat');
+  const write = lastMsg(posted.slice(from), 'shareChat');
+  assert.ok(write, 'the answered request writes the page');
   send(win, {
     type: 'share_done',
     ok: false,
@@ -289,7 +299,7 @@ test('the Max budget is a button that opens a box: Enter or leaving the box take
     key(win, box, 'Enter', ime);
   }
   key(win, box, '9');
-  assert.deepStrictEqual([row(win).box, heard], [box, 3]);
+  assert.deepStrictEqual([row(win).box === box, heard], [true, 3]);
   key(win, box, 'Escape');
   // A browser tells a box taken out of the page that it lost the
   // keyboard: what the box held is not taken for that.
@@ -339,8 +349,13 @@ test('what is no amount of dollars above zero is not taken: the box stays and th
     typeInto(win, box, text);
     key(win, box, 'Enter');
     assert.deepStrictEqual(
-      [row(win).box, box.value, row(win).note, doc.activeElement],
-      [box, text, REFUSED, box],
+      [
+        row(win).box === box,
+        row(win).box.value,
+        row(win).note,
+        doc.activeElement === box,
+      ],
+      [true, text, REFUSED, true],
       text,
     );
   }
@@ -351,8 +366,8 @@ test('what is no amount of dollars above zero is not taken: the box stays and th
   // Leaving the box with such a text keeps both; an amount then goes in.
   box.blur();
   assert.deepStrictEqual(
-    [row(win).box, row(win).note, savedAmounts(getState)],
-    [box, REFUSED, {}],
+    [row(win).box === box, row(win).note, savedAmounts(getState)],
+    [true, REFUSED, {}],
   );
   typeInto(win, box, '2.5');
   key(win, box, 'Enter');
@@ -380,7 +395,10 @@ test('what is no amount of dollars above zero is not taken: the box stays and th
   typeInto(win, held, 'much');
   key(win, held, 'Enter');
   typeInto(win, held, '7');
-  assert.deepStrictEqual([row(win).box, row(win).note], [held, REFUSED]);
+  assert.deepStrictEqual(
+    [row(win).box === held, row(win).note],
+    [true, REFUSED],
+  );
   send(win, {
     type: 'status',
     running: true,
@@ -506,7 +524,14 @@ test('an amount taken while the task runs is sent for that task: the value is bu
   const box = openBox(win);
   typeInto(win, box, '50');
   publish(win, tab, 'task-1', 6);
-  assert.deepStrictEqual([row(win).box, box.value], [box, '50']);
+  assert.deepStrictEqual(
+    [
+      row(win).box === box,
+      row(win).box.value,
+      win.document.activeElement === box,
+    ],
+    [true, '50', true],
+  );
   key(win, box, 'Enter');
   assert.deepStrictEqual(commands(posted, 'setTaskBudget'), [
     {taskId: 'task-1', maxBudget: 50},
@@ -846,7 +871,7 @@ test('an amount kept for a starting task is given up when the page loses sight o
   // is not known either.
   startAndType('6');
   send(win, {type: 'daemonStatus', connected: false});
-  send(win, {type: 'daemonStatus', connected: true});
+  reconnect(win, posted);
   publish(win, tab, 'task-5', 5);
   assert.deepStrictEqual(sent(), []);
   // A tab closes, on another surface, with an amount kept.  The answer
@@ -1058,7 +1083,7 @@ test('a chat that is not on screen moves on to its next task as one on screen do
 });
 
 test('a refusal is told in the row; an answer that is not the awaited one is dropped; an outage frees the value', () => {
-  const {win, tab} = makePage();
+  const {win, posted, tab} = makePage();
   runTask(win, tab, 'task-1', 5);
   setBudget(win, '50');
   // Not this task's, not this machine's: the value waits on.
@@ -1087,7 +1112,7 @@ test('a refusal is told in the row; an answer that is not the awaited one is dro
   assert.strictEqual(row(win).busy, true);
   send(win, {type: 'daemonStatus', connected: false});
   assert.deepStrictEqual([row(win).text, row(win).busy], ['$5.00', false]);
-  send(win, {type: 'daemonStatus', connected: true});
+  reconnect(win, posted);
   send(win, {type: 'taskBudget', taskId: 'task-1', maxBudget: 70, error: 'late'});
   assert.deepStrictEqual([row(win).text, row(win).note], ['$5.00', '']);
   // An answer for a task that is no longer the one shown is dropped.

@@ -86,8 +86,13 @@ def test_second_open_is_refused_and_keeps_first_container(
     assert not os.path.exists(first_dir)
 
 
-def test_close_without_shared_volume_and_unremovable_dir() -> None:
-    """``close()`` copes with no shared volume and with an unremovable one."""
+def test_close_without_shared_volume() -> None:
+    """``close()`` copes with a manager that mounted no shared volume.
+
+    The unremovable shared directory that a later ``close()`` retries is
+    ``test_audit0902_fix_sorcar_docker_lifecycle_lock.py``'s
+    ``test_close_retries_removal_of_a_tracked_leftover``.
+    """
     client = docker.from_env()
     before = image_container_ids(client)
     try:
@@ -96,35 +101,13 @@ def test_close_without_shared_volume_and_unremovable_dir() -> None:
         assert plain.host_shared_path is None
         plain.close()
         assert plain.container is None and plain.host_shared_path is None
-
-        mgr = DockerManager(IMAGE)
-        mgr.open()
-        shared = mgr.host_shared_path
-        assert shared is not None
-        locked = os.path.join(shared, "locked")
-        os.mkdir(locked)
-        with open(os.path.join(locked, "f"), "w", encoding="utf-8") as fh:
-            fh.write("x")
-        os.chmod(locked, 0o000)  # rmtree cannot list/remove the entry
-        assert mgr.container is not None
-        mgr.container.kill()  # already gone: the container cannot empty the volume itself
-        try:
-            mgr.close()  # must not raise
-            assert mgr.container is None
-            assert os.path.isdir(shared), "expected the rmtree to have failed"
-            # The leaked directory stays tracked so a later close() can
-            # retry it (review fix #6).
-            assert mgr.host_shared_path == shared
-        finally:
-            os.chmod(locked, 0o700)
-        mgr.close()
-        assert mgr.host_shared_path is None
-        assert not os.path.exists(shared)
     finally:
         remove_new_image_containers(client, before)
 
 
-def test_close_keeps_the_shared_dir_while_the_container_cannot_be_removed() -> None:
+def test_close_keeps_the_shared_dir_while_the_container_cannot_be_removed(
+    refusing_port: int,
+) -> None:
     """The directory a container still mounts survives every retry until the container is gone.
 
     After ``open()`` the SDK handle and the manager's client are pointed
@@ -140,14 +123,16 @@ def test_close_keeps_the_shared_dir_while_the_container_cannot_be_removed() -> N
     manager = DockerManager(IMAGE)
     manager.open()
     owned, shared = manager.container, manager.host_shared_path
-    assert owned is not None and shared is not None
-    with open(os.path.join(shared, "important.txt"), "w", encoding="utf-8") as fh:
-        fh.write("mounted\n")
-    unreachable = docker.DockerClient(
-        base_url="tcp://127.0.0.1:1", version=client.api.api_version,
-    )
-    owned.client = manager.client = unreachable
     try:
+        assert owned is not None and shared is not None
+        with open(os.path.join(shared, "important.txt"), "w", encoding="utf-8") as fh:
+            fh.write("mounted\n")
+        unreachable = docker.DockerClient(
+            base_url=f"tcp://127.0.0.1:{refusing_port}",
+            version=client.api.api_version,
+            timeout=10,
+        )
+        owned.client = manager.client = unreachable
         manager.close()
         assert manager.container is None and manager.container_name == owned.name
         manager.close()  # the retry fails again: the directory must stay mounted
@@ -181,6 +166,8 @@ def test_failed_open_removes_shared_volume_dir(manager: DockerManager) -> None:
     manager.workdir = "/"
     manager.open()
     assert manager.host_shared_path is not None
-    assert os.path.isdir(manager.host_shared_path)
+    shared = manager.host_shared_path
+    assert os.path.isdir(shared)
     manager.close()
-    assert not os.path.exists(manager.host_shared_path or "/nonexistent")
+    assert manager.host_shared_path is None
+    assert not os.path.exists(shared)

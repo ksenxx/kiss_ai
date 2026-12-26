@@ -22,6 +22,8 @@ const {
   click,
   byId,
   ofType,
+  modelLabel: label,
+  pickModel: pick,
 } = require('./simplify2_harness');
 const {
   MACHINES,
@@ -50,26 +52,6 @@ function pickerPage() {
   send(page.win, {type: 'machines', machines: MACHINES, checkedAt: 1});
   send(page.win, {type: 'models', models: MODELS, selected: 'model-a'});
   return page;
-}
-
-/** The model the picker's pill shows. */
-function label(win) {
-  return byId(win, 'model-name').textContent.replace(/\u200e/g, '');
-}
-
-/** Open the picker and click *model*. */
-function pick(win, model) {
-  click(win, byId(win, 'model-btn'));
-  const item = Array.from(
-    win.document.querySelectorAll('#model-list .model-item'),
-  ).find(
-    el =>
-      el
-        .querySelector('.model-item-name')
-        .textContent.replace(/\u200e/g, '') === model,
-  );
-  assert.ok(item, 'the picker offers ' + model);
-  click(win, item);
 }
 
 /**

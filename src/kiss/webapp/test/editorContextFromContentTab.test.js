@@ -25,7 +25,9 @@ const {
   answerReport,
 } = require('./subagent_tab_helpers');
 const {MACHINES} = require('./picked_machine_helpers');
+const {makeRunner} = require('./ui_antipattern_harness');
 
+// The runner closes these once each test has ended, pass or fail.
 const pages = [];
 
 /**
@@ -508,24 +510,7 @@ function testAFileOfAnotherMachineIsNoContextForThisOne() {
     testBrowserTabIsNoEditorContext,
     testAFileOfAnotherMachineIsNoContextForThisOne,
   ];
-  let failures = 0;
-  for (const t of tests) {
-    try {
-      t();
-      console.log('PASS', t.name);
-    } catch (err) {
-      failures += 1;
-      console.error('FAIL', t.name);
-      console.error(err && err.stack ? err.stack : err);
-    }
-  }
-  for (const win of pages) win.close();
-  if (failures > 0) {
-    console.error(failures + ' test(s) failed');
-    process.exitCode = 1;
-  } else {
-    console.log(
-      'All ' + tests.length + ' editorContextFromContentTab tests passed',
-    );
-  }
+  const {test, report} = makeRunner({windows: pages});
+  for (const t of tests) test(t.name, t);
+  report('editorContextFromContentTab');
 }

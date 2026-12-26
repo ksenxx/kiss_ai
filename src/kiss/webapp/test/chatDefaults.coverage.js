@@ -21,10 +21,11 @@
 // (What only a project's panel runs of it is fenced for
 // projects.coverage.js.)
 //
-// The four functional jsdom suites are run in turn and their coverage
+// The five functional jsdom suites are run in turn and their coverage
 // is added up: test/chatFolderRule.test.js (the folder),
-// test/chatWorkDirSelect.test.js (the bottom strip's folder drop-down),
-// test/chatModelRule.test.js (the model) and
+// test/chatWorkDirSelect.test.js (the top strip's folder drop-down),
+// test/chatMachineWorkDirs.test.js (that drop-down for a chat of a
+// registered machine), test/chatModelRule.test.js (the model) and
 // test/chatSharedPicks.test.js (the picks as the daemon keeps them).
 
 'use strict';
@@ -35,11 +36,12 @@ gateRegions({
   testFile: [
     'chatFolderRule.test.js',
     'chatWorkDirSelect.test.js',
+    'chatMachineWorkDirs.test.js',
     'chatModelRule.test.js',
     'chatSharedPicks.test.js',
   ],
   mark: 'chatdefaults',
   label: 'chat defaults',
   everyByte: true,
-  targets: [{file: 'main.js', sourceUrl: 'chatdefaults-main.js', regions: 22}],
+  targets: [{file: 'main.js', sourceUrl: 'chatdefaults-main.js', regions: 25}],
 });

@@ -12,21 +12,32 @@ the answer of the ``/eta`` agent
 answer a user gets with ``/eta <task id>``: what the task has done, and
 the time it has left as that SEA estimates it and corrects it with the
 outcomes of the tasks that have finished so far.  The SEA's script is
-loaded for every update, so a changed script answers the next update
-once it is the daemon's bundled copy: at once where the daemon runs
-from the checkout that was edited, after the next install elsewhere.
+loaded once, when the daemon starts (a script that does not load then
+is loaded by the first update that it loads for), and every update
+runs it as it was then
+(:func:`~kiss.agents.sorcar.sea_commands.load_bundled_sea`):
+the estimate is the daemon's own code, so a script that a later
+install or checkout leaves on disk answers after the daemon's next
+restart, with the modules of its own build, and never with those the
+running daemon imported from the build before it.
 :class:`TaskUpdateRunner` keeps one update per task. The daemon polls
 for running top-level tasks even when no panel is open. The first poll
-starts a run; subsequent polls share the answer for five minutes while
-a page has the task's chat on its screen and for half an hour while
-none has (:meth:`TaskUpdateRunner.seen`), unless the user explicitly
-refreshes it or puts the chat on screen in the place of another. Only
-one run can be in flight per task.
+starts a run; subsequent polls share the answer for as long as it stays
+fresh (:attr:`TaskUpdate.due_at`): as long as the task had run when it
+was asked for, two minutes at least
+(:func:`~kiss.agents.sorcar.eta_aging.fresh_for`), and no longer than
+five minutes while a page has the task's chat on its screen or half an
+hour while none has (:meth:`TaskUpdateRunner.seen`), unless the user
+explicitly refreshes it or puts the chat on screen in the place of
+another. Only one run can be in flight per task.
 
 The time left is the last sentence of the answer.  It is cut out of the
 text the panel shows (:func:`_split_estimate`) and published as three
 finish times (``etaAt``,
-``etaLowAt``, ``etaHighAt``). The sidebar counts down to ``etaAt``.
+``etaLowAt``, ``etaHighAt``) with the instant they count from
+(``etaAskedAt``). The sidebar shows the time left by them as it stands
+now: aged by how long the task has kept running since that instant
+(:mod:`~kiss.agents.sorcar.eta_aging`), not counted down to ``etaAt``.
 
 :func:`run_task_update_sea` runs the agent in-process the way
 :func:`~kiss.agents.sorcar.merge_conflict_resolver.run_merge_sea` runs the merge
@@ -37,18 +48,27 @@ task's; its spend is attributed to the task.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import html
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable, Iterable
 from typing import Any, cast
 
-from kiss.agents.sorcar import time_left
+from kiss.agents.sorcar import eta_aging, time_left
 from kiss.agents.sorcar.eta_observations import PREDICTOR_SEA, instant, target_text
-from kiss.agents.sorcar.persistence import TASK_USAGE_LOCK, task_end_ms, usage_totals_event
+from kiss.agents.sorcar.persistence import (
+    TASK_USAGE_LOCK,
+    task_end_ms,
+    task_start_ms,
+    usage_totals_event,
+)
 from kiss.agents.sorcar.sea_commands import evaluate_sea, load_bundled_sea
-from kiss.core import stop_signal
+from kiss.agents.sorcar.sea_settings import SeaError
+from kiss.core import singularity, stop_signal, user_context
 from kiss.core.locked import _race_delay, locked_call
 from kiss.core.tool_interrupt import call_without_injection
 from kiss.server import agent_state
@@ -56,11 +76,12 @@ from kiss.server.json_printer import stamp_event_ts
 
 log = logging.getLogger(__name__)
 
-# How long an update stays fresh before a poll triggers the next run,
-# while no page has the task's chat on its screen.  A task's first
-# update waits for nothing: its first poll runs it.
-UPDATE_INTERVAL_S = 30 * 60.0
-# How long it stays fresh while a page has the task's chat on its screen.
+# The longest an update stays fresh before a poll triggers the next
+# run, while no page has the task's chat on its screen.  A task's first
+# update waits for nothing: its first poll runs it, and an update of a
+# task's first half hour is fresh for less (``TaskUpdate.due_at``).
+UPDATE_INTERVAL_S = eta_aging.LONGEST_FRESH_S
+# The longest it stays fresh while a page has the task's chat on its screen.
 VISIBLE_UPDATE_INTERVAL_S = 5 * 60.0
 # How long a page's word that it shows a task's chat holds.  The page
 # repeats it every minute (``TASK_SEEN_MS`` in ``media/main.js``): two
@@ -69,13 +90,20 @@ VISIBLE_UPDATE_INTERVAL_S = 5 * 60.0
 VISIBLE_LEASE_S = 150.0
 # USD cap of one run.
 UPDATE_BUDGET_USD = 1.0
+# The serving speed (``run_speed``) of a run nobody waits for: the panel
+# shows the estimate it has, aged, until the answer is in.  The SEA asks
+# for the provider's fast lane, which costs about twice as much for the
+# same answer two seconds sooner (316 runs asked again both ways,
+# 2026-12-21); what the standard rate saves pays for the early runs of a
+# task (``eta_aging.fresh_for``).
+UNHURRIED_SPEED = "standard"
 # Updates of tasks that stopped being polled are dropped after this long.
 _PRUNE_AFTER_S = 3600.0
 # How often a blocked ``_ChildStopEvent.wait`` re-checks the parent's event.
 _PARENT_STOP_POLL_S = 0.1
 
-# ``(parent_agent, task_id, asked_at, stop_event) -> (answer_html, cost_usd)``.
-TaskUpdateSeaRunner = Callable[[Any, str, float, threading.Event], tuple[str, float]]
+# ``(parent_agent, task_id, asked_at, stop_event, awaited) -> (answer_html, cost_usd)``.
+TaskUpdateSeaRunner = Callable[[Any, str, float, threading.Event, bool], tuple[str, float]]
 
 
 @dataclasses.dataclass
@@ -91,21 +119,29 @@ class TaskUpdate:
             that answer gave no estimate or said the time is unknown).
         eta_low_at: The earliest plausible finish (0 = no estimate).
         eta_high_at: The latest plausible finish (0 = no estimate).
+        eta_asked_at: The instant the estimate counts from, the one its
+            run was asked at (0 = no estimate).  A panel ages the
+            estimate from it for as long as the task keeps running
+            (:func:`kiss.agents.sorcar.eta_aging.aged`).
         error: The failure of the last run, ``""`` when it succeeded.
         finished_at: ``time.time()`` when the last run ended (0 = never).
+        fresh_s: The seconds the last run's answer stays fresh from
+            ``finished_at`` on, ``interval`` at most (:attr:`due_at`).
         cost: USD spent by the last run.
         running: Whether a run is in flight.
         polled_at: ``time.time()`` of the last poll (for pruning).
-        interval: How long the update stays fresh, in seconds, as the
-            last poll found it (:meth:`TaskUpdateRunner._interval`).
+        interval: The longest the update stays fresh, in seconds, as
+            the last poll found it (:meth:`TaskUpdateRunner._interval`).
     """
 
     text: str = ""
     eta_at: float = 0.0
     eta_low_at: float = 0.0
     eta_high_at: float = 0.0
+    eta_asked_at: float = 0.0
     error: str = ""
     finished_at: float = 0.0
+    fresh_s: float = 0.0
     cost: float = 0.0
     running: bool = False
     polled_at: float = 0.0
@@ -113,8 +149,16 @@ class TaskUpdate:
 
     @property
     def due_at(self) -> float:
-        """Return the next automatic update time, or zero before the first answer."""
-        return self.finished_at + self.interval if self.finished_at else 0.0
+        """Return the next automatic update time, or zero before the first answer.
+
+        The last run's answer is fresh for ``fresh_s``, the time the
+        task had run when it was asked for, and for ``interval`` at
+        most: a task is asked about again when it is about twice as
+        old, and every ``interval`` once it is older than that.
+        """
+        if not self.finished_at:
+            return 0.0
+        return self.finished_at + min(self.fresh_s, self.interval)
 
     @property
     def sig(self) -> str:
@@ -134,11 +178,15 @@ class TaskUpdate:
         (``running``), so a task that is seconds old does not look like a
         task without an update.  ``dueAt`` (epoch milliseconds) is the
         time before which no unforced run starts, ``0`` until the first
-        run has ended: five minutes after the last run while a page
-        has the task's chat on its screen, half an hour otherwise.
+        run has ended (:attr:`due_at`): as long after the last run as
+        the task had run by it, two minutes at least, and five minutes
+        at most while a page has the task's chat on its screen, half
+        an hour otherwise.
         ``etaAt``, ``etaLowAt`` and ``etaHighAt`` (epoch milliseconds)
         are the estimated finish and its plausible range, all ``0``
-        without an estimate; the panel counts down to them.  Each is
+        without an estimate, and ``etaAskedAt`` is the instant they
+        count from; the panel shows the time left by them, aged by the
+        time the task has kept running since.  Each is
         the millisecond nearest to its time: the float of an instant
         plus a time left may lie just under the millisecond it stands
         for.
@@ -154,6 +202,7 @@ class TaskUpdate:
             "etaAt": round(self.eta_at * 1000),
             "etaLowAt": round(self.eta_low_at * 1000),
             "etaHighAt": round(self.eta_high_at * 1000),
+            "etaAskedAt": round(self.eta_asked_at * 1000),
             "sig": self.sig,
         }
 
@@ -227,7 +276,10 @@ def charge_side_channel_usage(
     are broadcast as its own ``usage_info`` (recorded and persisted),
     so its replayed transcript ends with the cost its row will store.  A task
     with no row at all (a run that persists none) is banked on its
-    live agent like an unfinished one.  The row check and the bank are
+    live agent like an unfinished one; one whose row is sealed away
+    under its user's key has the spend kept for the day the row is back
+    (:func:`~kiss.agents.sorcar.persistence._add_late_usage`), and
+    nothing is banked.  The row check and the bank are
     one section under ``TASK_USAGE_LOCK``, which the task's final save
     holds from reading its counters to writing its row: a save that
     comes first leaves the finished row for the charge to add to, one
@@ -262,9 +314,10 @@ def charge_side_channel_usage(
         epoch: *task_agent*'s usage epoch captured when the side channel
             started (see ``RelentlessAgent._attribute_usage``), or
             ``None`` for its current one.
-        tab_id: A tab that gets *task_id*'s new totals besides the tabs
-            watching the task (whose subscriptions lapse a few minutes
-            after it ends), or ``""``.
+        tab_id: A tab the caller found still showing *task_id* (the tab
+            of its Merge), which gets the task's new totals besides the
+            tabs watching it, also once its subscription lapsed (a few
+            minutes after the task ended), or ``""``.
         key: The key of a charge its caller may make again (a side
             call a stop ended), or ``None``.
     """
@@ -296,7 +349,7 @@ def _charge_locked(
     """
     from kiss.agents.sorcar.persistence import (
         _add_keyed_task_usage,
-        _add_late_task_usage,
+        _add_late_usage,
         _unpublished_keyed_charge,
     )
 
@@ -326,9 +379,10 @@ def _charge_locked(
             return
         updated, running, charge = charged
     else:
-        updated, running = _add_late_task_usage(
-            task_id, tokens, budget, steps, banked=task_agent is None,
-        )
+        added = _add_late_usage(task_id, tokens, budget, steps, banked=task_agent is None)
+        if added is None:
+            return  # kept for the row, which is sealed away: nothing to bank or to publish
+        updated, running = added
     _publish_charge(
         printer, task_agent, task_id, budget, tokens, steps, epoch, tab_id, updated, running,
         charge=charge, key=key,
@@ -351,16 +405,36 @@ def _key_on_ledger(task_agent: Any, epoch: Any, key: str) -> bool:
     return _ledger_totals_and_banked(ledger, key)[3]
 
 
-def _usage_and_stamp(agent: Any) -> tuple[tuple[float, int, int], list[float | int] | None]:
-    """Return *agent*'s live totals and the ledger they rest on (``None`` without one).
+def _publish_live_totals(printer: Any, agent: Any, task_id: str) -> None:
+    """Broadcast *agent*'s live totals as a ``usage_info`` of *task_id*: one read-and-record step.
 
-    Called under the offsets' publish lock (``_OFFSET_PUBLISH_LOCK``).
+    Called under the offsets' publish lock (``_OFFSET_PUBLISH_LOCK``), the
+    state lock and *printer*'s ``delivery_lock``, taken in that order: the
+    printer resolves the task's persisted id under the state lock, which
+    every path takes before a printer's lock (a viewer that attaches holds
+    it while it waits for the delivery lock).  The event carries the ledger the
+    totals rest on (the in-flight session's counters excluded), as a
+    per-step event's stamp: a killed task's orphan recovery adopts this
+    event's totals and reads from the stamp which remote charges they
+    hold (``persistence._usage_event_offsets``).  Every bank holds the
+    publish lock, so none lands between the stamp and the totals.  Every
+    event of the task is recorded under the delivery lock, so a step's
+    ``usage_info`` is recorded wholly before the read (its session's
+    counters are in these totals) or behind this event: with the totals
+    read first and broadcast later, a step recorded in between was
+    followed in the transcript by these lower totals.  A step waits
+    there for this read, which takes no lock, and the record alone,
+    never for a bank.
     """
     from kiss.agents.sorcar.sorcar_agent import _live_agent_usage
 
     snapshot = getattr(agent, "usage_snapshot", None)
     stamp = list(cast("Iterable[float | int]", snapshot())) if callable(snapshot) else None
-    return _live_agent_usage(agent), stamp
+    live_budget, live_tokens, live_steps = _live_agent_usage(agent)
+    event = usage_totals_event(task_id, live_tokens, live_budget, live_steps)
+    if stamp is not None:
+        event["banked"] = stamp
+    printer.broadcast(event)
 
 
 def _publish_charge(
@@ -429,20 +503,11 @@ def _publish_charge(
                 # last one, and both its replayed transcript and a
                 # ``run_agent`` caller waiting on it
                 # (daemon_client.run) take the cost from the latest.
-                (live_budget, live_tokens, live_steps), stamp = locked_call(
-                    _OFFSET_PUBLISH_LOCK, _usage_and_stamp, agent,
+                locked_call(
+                    _OFFSET_PUBLISH_LOCK, locked_call, agent_state.STATE_LOCK,
+                    locked_call, printer.delivery_lock,
+                    _publish_live_totals, printer, agent, running,
                 )
-                event = usage_totals_event(running, live_tokens, live_budget, live_steps)
-                # The ledger these totals rest on (the in-flight session's
-                # counters excluded), as a per-step event's stamp: a killed
-                # task's orphan recovery adopts this event's totals and reads
-                # from the stamp which remote charges they hold
-                # (persistence._usage_event_offsets).  Both are read under
-                # the publish lock every bank holds, so no bank lands
-                # between them.
-                if stamp is not None:
-                    event["banked"] = stamp
-                printer.broadcast(event)
     _publish_rows(
         printer, task_id, tab_id, updated,
         # The spend was banked on the running ancestor above, so a
@@ -451,6 +516,18 @@ def _publish_charge(
         {"cost": budget, "tokens": tokens, "steps": steps} if banked else None,
         key=key,
     )
+
+
+def _broadcast_to_open_tab(printer: Any, event: dict[str, Any], task_id: str, tab_id: str) -> None:
+    """Under ``STATE_LOCK``: broadcast *event* to *task_id*'s tabs, and to *tab_id* unless closed.
+
+    A close marks the tab's state under that lock: one made after the
+    caller looked at the tab either waits for this delivery or is
+    seen by it, so a closed tab is not sent the totals.
+    """
+    state = agent_state.find_by_tab(tab_id) if tab_id else None
+    open_tab = tab_id if state is not None and not state.frontend_closed else ""
+    printer.broadcast_transient(event, task_id=task_id, current_tab=open_tab)
 
 
 def _publish_rows(
@@ -488,8 +565,9 @@ def _publish_rows(
                 event["charge_key"] = key
         stamp_event_ts(event)
         if printer is not None:
-            printer.broadcast_transient(
-                event, task_id=row_id, tab_id=tab_id if row_id == task_id else "",
+            locked_call(
+                agent_state.STATE_LOCK, _broadcast_to_open_tab,
+                printer, event, row_id, tab_id if row_id == task_id else "",
             )
         _append_chat_event(dict(event), task_id=row_id)
     if updated and printer is not None:
@@ -585,7 +663,10 @@ def sync_remote_subtask_usage(printer: Any, machine: Any) -> None:
     """
     from kiss.agents.sorcar.machines import MachineError, link_for
     from kiss.agents.sorcar.persistence import _remote_subtask_ids
+    from kiss.server import users
 
+    # Asked as this machine's owner: a link's command that names no user is nobody's there.
+    asker = {"user": users.owner_now(), "isOwner": True}
     now = time.time()
     full = now - _last_full_sweep.get(machine.name, 0.0) >= REMOTE_USAGE_FULL_SWEEP_S
     ids = _remote_subtask_ids(machine.name, 0.0 if full else now - REMOTE_USAGE_WINDOW_S)
@@ -595,7 +676,7 @@ def sync_remote_subtask_usage(printer: Any, machine: Any) -> None:
         batch = ids[start:start + REMOTE_USAGE_BATCH]
         try:
             reply = link_for(machine).request(
-                {"type": "getTaskUsage", "taskIds": batch}, "taskUsage", errors=True,
+                {"type": "getTaskUsage", "taskIds": batch, **asker}, "taskUsage", errors=True,
             )
         except MachineError as exc:
             log.info("late spend of the sub-agents on %s not synced: %s", machine.name, exc)
@@ -697,7 +778,7 @@ def _bank_remote_charge(agent: Any, charge: int, budget: float, tokens: int, ste
 
 
 def _update_model_config(
-    sea_config: dict[str, Any] | None, inherited: dict[str, Any] | None,
+    sea_config: dict[str, Any] | None, inherited: dict[str, Any] | None, awaited: bool,
 ) -> dict[str, Any] | None:
     """Return the model configuration of an update child: the SEA's laid over the *inherited* one.
 
@@ -705,16 +786,38 @@ def _update_model_config(
     parent's model, else ``None``.  The SEA's configuration
     (``/eta``'s ``run_effort``) is laid over it as a ``/eta`` typed in
     the task's chat has it laid over the model's own
-    (:func:`~kiss.core.models.model.framework_flags_over`).
+    (:func:`~kiss.core.models.model.framework_flags_over`), at
+    :data:`UNHURRIED_SPEED` for a run that is not *awaited*.
     """
     from kiss.core.models.model import framework_flags_over
 
+    if not awaited:
+        sea_config = {**(sea_config or {}), "run_speed": UNHURRIED_SPEED}
     return framework_flags_over(sea_config, inherited) or inherited
+
+
+def _helper(cut: threading.Event) -> contextlib.AbstractContextManager[bool]:
+    """Return the block the update child of this thread runs in; it says whether one may be made.
+
+    A guest's files are sealed by a module of its own
+    (``multiuser.user_store``, :mod:`kiss.core.singularity`), which is
+    told of the child for the block: it sets *cut* to end the child
+    before it locks files that have a key of their user's, and says no
+    for files that are locked.  The owner has no such files (no guest
+    context), and an installation without that module seals none: the
+    block is nothing then.
+    """
+    ctx = user_context.current()
+    stores = None if ctx is None else singularity.module("multiuser.user_store")
+    if ctx is None or stores is None:
+        return contextlib.nullcontext(True)
+    helping: contextlib.AbstractContextManager[bool] = stores.helper(ctx.store, cut)
+    return helping
 
 
 def run_task_update_sea(
     parent_agent: Any, task_id: str, asked_at: float = 0.0,
-    stop_event: threading.Event | None = None,
+    stop_event: threading.Event | None = None, awaited: bool = True,
 ) -> tuple[str, float]:
     """Ask the ``/eta`` agent what *task_id* has done and how long it still needs, in-process.
 
@@ -731,7 +834,8 @@ def run_task_update_sea(
     sub-agents), capped at :data:`UPDATE_BUDGET_USD`, with the parent's
     model unless the script sets one and the script's model
     configuration (its ``run_effort``) laid over the parent's
-    (:func:`_update_model_config`), in the parent's work dir.  Its
+    (:func:`_update_model_config`: at the standard serving rate unless
+    the run is *awaited*), in the parent's work dir.  Its
     prompt names the task and the instant it is asked at, and its row
     carries the SEA's name: that is how
     :mod:`~kiss.agents.sorcar.eta_observations` finds the estimate again
@@ -744,7 +848,9 @@ def run_task_update_sea(
     of the child's loop polls that event), so a stopped task never
     leaves its update child calling the model until its budget cap;
     a Stop on the child's own nested tab sets only the child's event,
-    so the task and its other children keep running.
+    so the task and its other children keep running.  So does the
+    module that locks a guest's files, which ends the guest's update
+    first; files that are locked get none (:func:`_helper`).
 
     Its spend is charged to the task whatever way the run ends.  While
     the task still runs it is banked on *parent_agent*'s live counters,
@@ -771,6 +877,10 @@ def run_task_update_sea(
             asked once more, after everything the update takes from
             the agent was read, and a task no longer on that run is
             left alone.  ``None`` observes no task and asks nothing.
+        awaited: Whether somebody waits for the answer (a task's first
+            update, the panel's refresh button): such a run keeps the
+            serving speed the script asks for, any other runs at
+            :data:`UNHURRIED_SPEED`.
 
     Returns:
         ``(answer, cost)``: the child's ``finish`` summary and the USD
@@ -778,15 +888,37 @@ def run_task_update_sea(
 
     Raises:
         KeyboardInterrupt: The task is no longer on the run of
-            *stop_event*; no child was made.
+            *stop_event*, or the files of the guest it ran for are
+            locked; no child was made.
+        OSError, TimeoutError: Nobody could tell whether the files of
+            that guest are locked (their folder cannot be looked at,
+            or they were being opened or locked for longer than the
+            module that locks them waits); no child was made.
         Exception: Whatever the child's run raised (after the spend was
             attributed), with that spend in USD as its
             ``task_update_cost`` attribute.
+        RuntimeError: The child's run returned a failure (``success:
+            false``: ``SorcarAgent.run`` answers an error of its loop
+            with one, as a child that could not answer does), with that
+            result's text without its markup and the spend likewise.
     """
+    child_stop = _ChildStopEvent(stop_event)
+    with _helper(child_stop) as may_run:
+        if not may_run:
+            raise KeyboardInterrupt
+        return _run_update_child(parent_agent, task_id, asked_at, stop_event, child_stop, awaited)
+
+
+def _run_update_child(
+    parent_agent: Any, task_id: str, asked_at: float,
+    stop_event: threading.Event | None, child_stop: threading.Event, awaited: bool,
+) -> tuple[str, float]:
+    """Make and run the child of :func:`run_task_update_sea`, whose stop event is *child_stop*."""
     from kiss.agents.sorcar.agent_dispatch import model_snapshot
     from kiss.agents.sorcar.chat_sorcar_agent import (
         ChatSorcarAgent,
-        _extract_result_summary,
+        _parse_result,
+        _result_summary_text,
     )
     from kiss.agents.sorcar.sorcar_agent import (
         _live_agent_usage,
@@ -819,7 +951,7 @@ def run_task_update_sea(
     # as the child's own registry state's ``stop_event`` — the event a
     # Stop on the child's nested tab sets, so it must not be the
     # parent's own object.
-    stop_signal.set_thread_stop_event(_ChildStopEvent(stop_event))
+    stop_signal.set_thread_stop_event(child_stop)
     sub_tab_id = f"task-{task_id}__update-{int(time.time() * 1000)}"
     target = target_text(task_id, asked_at or instant(time.time()))
     ask = evaluate_sea([load_bundled_sea("eta")], target, task_id)
@@ -856,6 +988,7 @@ def run_task_update_sea(
             model_config=_update_model_config(
                 ask_settings.get("model_config"),
                 parent_config if model_name == parent_model else None,
+                awaited,
             ),
             system_prompt_hook=ask.system_prompt_hook,
             web_tools=ask_settings["use_web_tools"],
@@ -881,7 +1014,15 @@ def run_task_update_sea(
                     printer, _persisted_task_id(agent), sub_tab_id, model_name,
                     parent_tab_id,
                 )
-    return _extract_result_summary(result), budget
+    parsed = _parse_result(result)
+    answer = _result_summary_text(result, parsed)
+    if parsed and parsed.get("success") is False:
+        # The run's own failure, returned as a result: no report on the
+        # task.  The panel shows an error as text.
+        failure = RuntimeError(" ".join(html.unescape(re.sub(r"<[^>]+>", " ", answer)).split()))
+        failure.task_update_cost = budget  # type: ignore[attr-defined]
+        raise failure
+    return answer, budget
 
 
 class _ChildStopEvent(threading.Event):
@@ -999,9 +1140,14 @@ def _split_estimate(answer: str, asked_at: float) -> tuple[str, tuple[float, flo
 class TaskUpdateRunner:
     """Keeps one :class:`TaskUpdate` per task and schedules the agent runs.
 
+    Making one loads the ``/eta`` script, so the script every update of
+    this process runs is the one on disk when its daemon started; a
+    script that does not load then is the one on disk at the first
+    update it loads for.
+
     Args:
         run_sea: Runs the agent for ``(parent_agent, task_id,
-            asked_at, stop_event)`` and returns ``(answer, cost)``;
+            asked_at, stop_event, awaited)`` and returns ``(answer, cost)``;
             :func:`run_task_update_sea` by default.  A run that raises
             reports its cost as the exception's ``task_update_cost`` (0
             when it has none).
@@ -1020,6 +1166,10 @@ class TaskUpdateRunner:
         # task's chat on its screen (:meth:`seen`), by task id and page.
         self._seen: dict[str, dict[str, float]] = {}
         self._lock = threading.Lock()
+        # A script that does not load now is loaded by the first update
+        # that needs it, which reports what is wrong with it.
+        with contextlib.suppress(SeaError):
+            load_bundled_sea("eta")
 
     def poll(
         self, task_id: str, parent_agent: Any, force: bool = False, start: bool = True,
@@ -1027,12 +1177,16 @@ class TaskUpdateRunner:
         """Return the update for *task_id*, starting a run when one is due.
 
         A run is due while none has ended yet (a task's first poll runs
-        its first update), once the last one ended the task's interval
-        or more ago (:meth:`_interval`: five minutes while a page has
-        its chat on screen, half an hour otherwise), or when *force* is
-        set (the panel's refresh button, or the user putting the chat
-        on screen in the place of another); a run already in flight is
-        never doubled.  None starts for a task that is not running by
+        its first update), once the last one's answer is no longer
+        fresh (:attr:`TaskUpdate.due_at`: after the time the task had
+        run by then, and after the task's interval at most,
+        :meth:`_interval`: five minutes while a page has its chat on
+        screen, half an hour otherwise), or when *force* is set (the
+        panel's refresh button, or the user putting the chat on screen
+        in the place of another); a run already in flight is never
+        doubled.  Somebody waits for a first and for a forced run; any
+        other one is unhurried (:data:`UNHURRIED_SPEED`).
+        None starts for a task that is not running by
         now: one that ended, or was stopped and released, since the
         caller looked (:func:`_run_stop_event`).
 
@@ -1064,7 +1218,7 @@ class TaskUpdateRunner:
                 # it cannot be overtaken.
                 threading.Thread(
                     target=self._run,
-                    args=(task_id, parent_agent, stop_event),
+                    args=(task_id, parent_agent, stop_event, force or not upd.finished_at),
                     name=f"task-update-{task_id[:8]}",
                     daemon=True,
                 ).start()
@@ -1075,8 +1229,8 @@ class TaskUpdateRunner:
         """Return the update *task_id* has, starting no run.
 
         This is what the panel is told of a task whose run is over:
-        nothing more is run for it, so what it has stays fresh for
-        :data:`UPDATE_INTERVAL_S`, whatever page showed its chat last.
+        nothing more is run for it, so what it has stays fresh as it
+        does with its chat on no screen, whatever page showed it last.
 
         Args:
             task_id: The task's persisted id.
@@ -1095,9 +1249,10 @@ class TaskUpdateRunner:
         """Record the word of page *viewer* that it has the chat of *task_id* on its screen, or not.
 
         While the word of any page holds, the task's update is written
-        anew every :data:`VISIBLE_UPDATE_INTERVAL_S` instead of every
-        :data:`UPDATE_INTERVAL_S` (:meth:`_interval`); the poll that
-        follows the word finds an older update due at once.  A word
+        anew every :data:`VISIBLE_UPDATE_INTERVAL_S` at the latest
+        instead of every :data:`UPDATE_INTERVAL_S` (:meth:`_interval`);
+        the poll that follows the word finds an older update due at
+        once.  A word
         holds for :data:`VISIBLE_LEASE_S`: a page repeats it while it
         shows the chat, so one that goes away without saying so (a
         crash, a lost connection) leaves the chat unseen once its last
@@ -1120,7 +1275,7 @@ class TaskUpdateRunner:
                 del self._seen[task_id]
 
     def _interval(self, task_id: str, now: float) -> float:
-        """Return how long an update of *task_id* stays fresh at *now*.
+        """Return the longest an update of *task_id* stays fresh at *now*.
 
         The one place that decides between the two intervals:
         :data:`VISIBLE_UPDATE_INTERVAL_S` while a page's word that it
@@ -1146,10 +1301,14 @@ class TaskUpdateRunner:
             else:
                 del self._seen[tid]
 
-    def _run(self, task_id: str, parent_agent: Any, stop_event: threading.Event) -> None:
+    def _run(
+        self, task_id: str, parent_agent: Any, stop_event: threading.Event, awaited: bool,
+    ) -> None:
         """Thread body: run the agent and record its answer and its estimate."""
         text, cost, error = "", 0.0, ""
         eta = _NO_ESTIMATE
+        # A run that fails is not tried again any sooner than a late one.
+        fresh_s = eta_aging.LONGEST_FRESH_S
         # One clock for the question and its answer: the instant the SEA's
         # prompt names is the one the published times count from.
         asked_at = instant(time.time())
@@ -1158,8 +1317,9 @@ class TaskUpdateRunner:
                 # Stopped since the poll that started this thread:
                 # nothing of the task is read and no child is made.
                 raise KeyboardInterrupt
-            answer, cost = self._run_sea(parent_agent, task_id, asked_at, stop_event)
+            answer, cost = self._run_sea(parent_agent, task_id, asked_at, stop_event, awaited)
             text, eta = _split_estimate(answer, asked_at)
+            fresh_s = eta_aging.fresh_for(asked_at - task_start_ms(task_id) / 1000.0)
         except KeyboardInterrupt as exc:
             # The task (or this update alone) was stopped while the update
             # ran: the child's stop event observes the task's and ends with it.
@@ -1186,10 +1346,12 @@ class TaskUpdateRunner:
                     # A run that answered replaces the estimate even when
                     # its answer has none: an older one would contradict it.
                     upd.eta_low_at, upd.eta_at, upd.eta_high_at = eta
+                    upd.eta_asked_at = asked_at if upd.eta_at else 0.0
                 upd.error = error
                 upd.cost = cost
                 upd.running = False
                 upd.finished_at = time.time()
+                upd.fresh_s = fresh_s
             if self._on_update is not None:
                 try:
                     self._on_update()

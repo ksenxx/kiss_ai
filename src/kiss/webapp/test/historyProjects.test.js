@@ -52,7 +52,11 @@ const {
   chatHeader,
   layOutHistoryList,
 } = require('./history_helpers');
-const {currentDir, errorNotifications} = require('./workdir_helpers');
+const {
+  currentDir,
+  errorNotifications,
+  workDirChecks,
+} = require('./workdir_helpers');
 const {
   windows,
   T,
@@ -67,7 +71,7 @@ const {
   openList,
   streamRequests,
   projectRequests,
-  generation,
+  projectGeneration,
   pageRequest,
   sendStream,
   sendProjectPage,
@@ -86,6 +90,7 @@ const {
   startDrag,
   dropTargets,
   moves,
+  answerMove,
   menuToggles,
 } = require('./historyProjects_helpers');
 
@@ -260,7 +265,7 @@ test('a project is a foldable panel of the list: unfolding lists its chats, its 
     type: 'history',
     project: 'p2',
     limit: PAGE,
-    generation: generation(posted),
+    generation: projectGeneration(posted, 'p2', 0, PAGE),
   });
   assert.strictEqual(shape(win)[1], 'project:p2{No chats yet}');
   // The rows of a project folded since they were asked for are dropped.
@@ -271,9 +276,14 @@ test('a project is a foldable panel of the list: unfolding lists its chats, its 
 
   // "…" is the button of the project's menu, which reads as a chat's:
   // the pin, then the settings (jsdom has no popover to open: the
-  // menu's buttons are pressed where they are).
-  const menu = header.querySelector('.history-project-actions');
-  assert.strictEqual(header.querySelector('.history-project-more').popoverTargetElement, menu);
+  // menu's buttons are pressed where they are).  The pages above drew
+  // the panel anew: its header is the one on screen now.
+  const shown = panelOf(win, 'p1').querySelector('.history-project-header');
+  const menu = shown.querySelector('.history-project-actions');
+  assert.strictEqual(
+    shown.querySelector('.history-project-more').popoverTargetElement,
+    menu,
+  );
   assert.strictEqual(menu.getAttribute('popover'), 'auto');
   assert.deepStrictEqual(
     Array.from(menu.children, b => b.getAttribute('aria-label')),
@@ -774,6 +784,9 @@ test('a project with a running task is listed under Running; the project of the 
     panelOf(win, 'p1').querySelector('.history-project-header'),
   );
   press(win, 'p1', 'history-project-collapse');
+  // The unfold's page is in: news that comes while a page is on its
+  // way waits for it.
+  sendProjectPage(win, posted, 'p1', [running[1], running[3], running[4]]);
 
   // A chat that enters a project is listed under it once its rows
   // came; one that left is listed under its day again.
@@ -849,13 +862,6 @@ test('a project with a running task is listed under Running; the project of the 
   showTask(win, 'c1', 10);
   assert.ok(!panelOf(win, 'p1').classList.contains('history-active-project'));
 });
-
-/** The folders the page asked the daemon to check before taking them, in order. */
-function workDirChecks(posted) {
-  return ofType(posted, 'listDir')
-    .filter(m => String(m.token).startsWith('workdir:'))
-    .map(m => m.path);
-}
 
 test('a chat opened from the list comes on screen in its folder: its project\u2019s default, else the default of Settings; nothing is asked of the daemon', () => {
   const paper = project('p1', 'Paper', {settings: {default_work_dir: '/work/paper'}});
@@ -1097,7 +1103,7 @@ test('a chat dragged by its header onto a project moves into it: the panel under
   // The daemon's word that the chat moved, which every page gets,
   // changes nothing on the page that moved it.
   from = posted.length;
-  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p1'});
+  answerMove(win, posted, 'c4', 'p1');
   assert.strictEqual(posted.length, from);
   // Unfolded, the project lists the chat with its others.
   press(win, 'p1', 'history-project-collapse');
@@ -1117,7 +1123,16 @@ test('a chat dragged by its header onto a project moves into it: the panel under
   assert.strictEqual(shape(win)[1], 'project:p2{chat:c4[task 14]}');
   sendProjectPage(win, posted, 'p2', [STREAM[2]]);
   assert.strictEqual(shape(win)[1], 'project:p2{chat:c4[task 14]}');
-  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p2'});
+  // Another page's move of the chat, which the daemon made before
+  // this one, comes first: the page shows its own move, which the
+  // daemon has yet to answer (P261-9).
+  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p1', moveId: 'other-page'});
+  assert.strictEqual(
+    shape(win)[1],
+    'project:p2{chat:c4[task 14]}',
+    'BUG - another page\u2019s move took the chat',
+  );
+  answerMove(win, posted, 'c4', 'p2');
   sendProjectPage(win, posted, 'p2', [STREAM[0], STREAM[2]]);
   assert.strictEqual(shape(win)[1], 'project:p2{chat:c4[task 14] chat:c3[task 13]}');
 
@@ -1127,9 +1142,43 @@ test('a chat dragged by its header onto a project moves into it: the panel under
   drag(win, panelOf(win, 'p1'), 'drop', startDrag(win, 'c4'));
   drag(win, panelOf(win, 'p2'), 'drop', startDrag(win, 'c4'));
   for (const id of ['p1', 'p2']) {
-    send(win, {type: 'chatProject', chatId: 'c4', projectId: id});
+    answerMove(win, posted, 'c4', id);
     assert.strictEqual(shape(win)[1], 'project:p2{chat:c4[task 14] chat:c3[task 13]}', id);
   }
+
+  // The daemon echoes the moves' ids: a move it reports that names
+  // none (a task's of its chat) is not the answer to the page's.
+  drag(win, panelOf(win, 'p1'), 'drop', startDrag(win, 'c4'));
+  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p2'});
+  assert.strictEqual(shape(win)[1], 'project:p2{chat:c3[task 13]}');
+  answerMove(win, posted, 'c4', 'p1');
+  assert.strictEqual(shape(win)[1], 'project:p2{chat:c3[task 13]}');
+});
+
+test('a daemon older than the page echoes no moveId: its answers are those to the page\u2019s moves of a chat, in their order, and the chat is not held for ever', () => {
+  const {win, posted} = openList([PAPER, SITE], CHAT_PROJECTS, STREAM);
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', PAPER_ROWS);
+  press(win, 'p2', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p2', [STREAM[2]]);
+  drag(win, panelOf(win, 'p1'), 'drop', startDrag(win, 'c4'));
+  drag(win, panelOf(win, 'p2'), 'drop', startDrag(win, 'c4'));
+  const held = shape(win)[1];
+  assert.match(held, /chat:c4/);
+  // The answer to the first move leaves the second shown.
+  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p1'});
+  assert.strictEqual(shape(win)[1], held);
+  // The answer to the second settles it: another page's later move of
+  // the chat shows.
+  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p2'});
+  send(win, {type: 'chatProject', chatId: 'c4', projectId: ''});
+  assert.doesNotMatch(shape(win)[1], /chat:c4/);
+  // A refusal that names no move settles the move too.
+  drag(win, panelOf(win, 'p1'), 'drop', startDrag(win, 'c3'));
+  assert.doesNotMatch(shape(win)[1], /chat:c3/);
+  send(win, {type: 'error', code: 'chat_project_refused', chatId: 'c3', text: 'gone'});
+  send(win, {type: 'chatProject', chatId: 'c3', projectId: 'p2'});
+  assert.match(shape(win)[1], /chat:c3/);
 });
 
 test('a chat is dragged out of its project onto the bar under the list or the rest of the list, and from one project to another: an unfolded panel lists it at once', () => {
@@ -1186,7 +1235,7 @@ test('a chat is dragged out of its project onto the bar under the list or the re
   // daemon's answer to the move, its pages are what the panels list.
   sendProjectPage(win, posted, 'p2', [STREAM[2]]);
   assert.strictEqual(shape(win)[1], 'project:p2{chat:c3[task 13] chat:c2[task 12,task 9]}');
-  send(win, {type: 'chatProject', chatId: 'c2', projectId: 'p2'});
+  answerMove(win, posted, 'c2', 'p2');
   sendProjectPage(win, posted, 'p1', [STREAM[1], STREAM[4]]);
   sendProjectPage(win, posted, 'p2', [STREAM[2], STREAM[3], older]);
   assert.strictEqual(shape(win)[1], 'project:p2{chat:c3[task 13] chat:c2[task 12,task 9]}');
@@ -1358,7 +1407,7 @@ test('a finger held on a chat\u2019s header lifts the chat: its title follows th
   // A chat that is in a project: the bar that takes it out shows once
   // the chat is lifted.  Over nothing of the page no drop shows, and
   // the finger lifted there moves nothing, and is no tap either.
-  send(win, {type: 'chatProject', chatId: 'c4', projectId: 'p1'});
+  answerMove(win, posted, 'c4', 'p1');
   press(win, 'p1', 'history-project-collapse');
   sendProjectPage(win, posted, 'p1', [STREAM[0]].concat(PAPER_ROWS));
   from = posted.length;
@@ -1570,10 +1619,12 @@ test('a move the daemon refuses is undone: a notification says why, and the chat
   drag(win, panelOf(win, 'p1'), 'drop', startDrag(win, 'c4'));
   assert.ok(!shape(win).includes('chat:c4[task 14]'));
   const from = posted.length;
+  const [refused] = ofType(posted, 'setChatProject').slice(-1);
   send(win, {
     type: 'error',
     code: 'chat_project_refused',
     chatId: 'c4',
+    moveId: refused.moveId,
     text: 'This project no longer exists.',
   });
   assert.deepStrictEqual(
@@ -1617,8 +1668,8 @@ test('a move the daemon refuses is undone: a notification says why, and the chat
   assert.deepStrictEqual(shape(win), moved);
   send(win, {type: 'projects', projects: [SITE], chatProjects: {c3: 'p2'}});
   assert.deepStrictEqual(shape(win), moved);
-  send(win, {type: 'chatProject', chatId: 'c2', projectId: 'p2'});
-  send(win, {type: 'chatProject', chatId: 'c3', projectId: ''});
+  answerMove(win, posted, 'c2', 'p2');
+  answerMove(win, posted, 'c3', '');
   assert.deepStrictEqual(shape(win), moved);
 
   // A move whose answer went with the connection that ended is
@@ -1637,11 +1688,13 @@ test('a move the daemon refuses is undone: a notification says why, and the chat
   // transport says which commands it still owes) and are answered as
   // usual: the answer to the first of two does not undo the second.
   send(win, {type: 'daemonStatus', connected: false});
+  const awayFrom = posted.length;
   drag(win, panelOf(win, 'p2'), 'drop', startDrag(win, 'c4'));
   drag(win, bar, 'drop', startDrag(win, 'c4'));
   const away = shape(win);
   assert.ok(away.includes('chat:c4[task 14]'));
-  const owed = ['p2', ''].map(id => ({type: 'setChatProject', chatId: 'c4', projectId: id}));
+  const owed = ofType(posted.slice(awayFrom), 'setChatProject');
+  assert.deepStrictEqual(moves(posted, awayFrom), [['c4', 'p2'], ['c4', '']]);
   send(win, {type: 'daemonStatus', connected: true, unconfirmed: owed});
   for (const move of owed) {
     send(win, Object.assign({}, move, {type: 'chatProject'}));
@@ -1944,8 +1997,20 @@ test('the project a running task unfolded is forgotten with its panel: when the 
           rowByTitle(win, 'task 15'),
           what + ': BUG: the list waits for a release that may never come',
         );
-        // A release that does come moves nothing.
-        touch(win, title, 'touchend', 30, 300, paper);
+        // A release that does come, on the rows the landed page drew,
+        // is not taken and moves nothing.
+        const release = touch(
+          win,
+          chatHeader(win, 'c4').querySelector('.history-chat-title'),
+          'touchend',
+          30,
+          300,
+          panelOf(win, 'p1').querySelector('.history-project-header'),
+        );
+        assert.ok(
+          !release.defaultPrevented,
+          what + ': the late release is taken',
+        );
         assert.deepStrictEqual(moves(posted, from), [], what);
       }
     }

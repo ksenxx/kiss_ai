@@ -46,10 +46,8 @@ servers, real threads, real sockets):
 
 from __future__ import annotations
 
-import json
 import threading
 from collections.abc import Callable, Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx
@@ -76,6 +74,12 @@ from kiss.core.models.model import (
 from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.core.models.stream_abort import DEFAULT_STREAM_STALL_TIMEOUT
+from kiss.tests.core.models.anthropic_sse_harness import (
+    ScriptedAnthropicServer,
+    text_message_stream,
+)
+from kiss.tests.core.models.gemini_sse_harness import GeminiScript, text_part
+from kiss.tests.core.models.gemini_sse_harness import chunk as gemini_chunk
 from kiss.tests.core.models.openai_sse_harness import (
     Reply,
     Request,
@@ -599,38 +603,29 @@ class TestGeminiStreamGeneratorClosed:
     """B-RC2 (Gemini): the mirrored events.close() fix in _stream_turn."""
 
     def test_raising_token_callback_leaves_no_watchdog(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        gemini_endpoint: tuple[str, GeminiScript],
     ) -> None:
         """A raising loop body must not strand the gemini watchdog."""
-        from kiss.tests.core.models.gemini_sse_harness import chunk as gemini_chunk
-        from kiss.tests.core.models.gemini_sse_harness import serve, text_part
-
-        endpoint = serve()
-        base_url, script = next(endpoint)
-        try:
-            monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
-            script.play(
-                [gemini_chunk([text_part("hello")])], after="keepalive"
-            )
-            callback = _RaisingCallback()
-            model = GeminiModel(
-                "gemini-rr-area-b",
-                api_key="test-key",
-                model_config={"stream_stall_timeout": 60},
-                token_callback=callback,
-            )
-            model.initialize("stream then explode")
-            with pytest.raises(RuntimeError, match="printer exploded") as excinfo:
-                model.generate()
-            # The traceback is alive in `excinfo`, so an abandoned
-            # (non-closed) generator could NOT have been collected yet.
-            assert _live_threads("gemini-stream-abort-watchdog") == []
-            assert callback.calls == 1
-            assert excinfo.value is not None
-        finally:
-            script.release.set()
-            for _rest in endpoint:  # run the fixture generator's teardown
-                pass  # pragma: no cover — serve() yields exactly once
+        base_url, script = gemini_endpoint
+        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
+        script.play([gemini_chunk([text_part("hello")])], after="keepalive")
+        callback = _RaisingCallback()
+        model = GeminiModel(
+            "gemini-rr-area-b",
+            api_key="test-key",
+            model_config={"stream_stall_timeout": 60},
+            token_callback=callback,
+        )
+        model.initialize("stream then explode")
+        with pytest.raises(RuntimeError, match="printer exploded") as excinfo:
+            model.generate()
+        # The traceback is alive in `excinfo`, so an abandoned
+        # (non-closed) generator could NOT have been collected yet.
+        assert _live_threads("gemini-stream-abort-watchdog") == []
+        assert callback.calls == 1
+        assert excinfo.value is not None
 
 
 # ---------------------------------------------------------------------------
@@ -731,118 +726,6 @@ class TestAbortableStreamSnapshot:
 # ---------------------------------------------------------------------------
 
 
-def _anthropic_sse(event_type: str, payload: dict[str, Any]) -> bytes:
-    """Render one Anthropic Messages SSE event."""
-    return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n".encode()
-
-
-def _anthropic_success_stream(model_name: str) -> list[bytes]:
-    """A complete one-text-block Anthropic turn."""
-    return [
-        _anthropic_sse(
-            "message_start",
-            {
-                "type": "message_start",
-                "message": {
-                    "id": "msg_rr_b",
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [],
-                    "model": model_name,
-                    "stop_reason": None,
-                    "stop_sequence": None,
-                    "usage": {"input_tokens": 5, "output_tokens": 1},
-                },
-            },
-        ),
-        _anthropic_sse(
-            "content_block_start",
-            {
-                "type": "content_block_start",
-                "index": 0,
-                "content_block": {"type": "text", "text": ""},
-            },
-        ),
-        _anthropic_sse(
-            "content_block_delta",
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "text_delta", "text": "done"},
-            },
-        ),
-        _anthropic_sse(
-            "content_block_stop", {"type": "content_block_stop", "index": 0}
-        ),
-        _anthropic_sse(
-            "message_delta",
-            {
-                "type": "message_delta",
-                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                "usage": {"output_tokens": 4},
-            },
-        ),
-        _anthropic_sse("message_stop", {"type": "message_stop"}),
-    ]
-
-
-class _AnthropicScript:
-    """Per-test policy for the local Anthropic-shaped server."""
-
-    def __init__(self) -> None:
-        self.stall = False
-        self.release = threading.Event()
-
-
-_ANTHROPIC_SCRIPT = _AnthropicScript()
-
-
-class _AnthropicHandler(BaseHTTPRequestHandler):
-    """Serves /v1/messages: a full turn, or message_start then silence."""
-
-    def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
-        """Stream the scripted reply."""
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length)) if length else {}
-        model_name = body.get("model", _MODEL)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        chunks = _anthropic_success_stream(model_name)
-        if _ANTHROPIC_SCRIPT.stall:
-            chunks = chunks[:1]
-        for chunk in chunks:
-            self.wfile.write(chunk)
-            self.wfile.flush()
-        if _ANTHROPIC_SCRIPT.stall:
-            _ANTHROPIC_SCRIPT.release.wait(timeout=60.0)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        """Silence the default stderr access log."""
-
-
-class _DaemonServer(ThreadingHTTPServer):
-    """Threading server whose request threads never block interpreter exit."""
-
-    daemon_threads = True
-    allow_reuse_address = True
-
-
-@pytest.fixture
-def anthropic_server() -> Generator[str]:
-    """Run the local Anthropic-shaped server for one test."""
-    _ANTHROPIC_SCRIPT.stall = False
-    _ANTHROPIC_SCRIPT.release = threading.Event()
-    server = _DaemonServer(("127.0.0.1", 0), _AnthropicHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    _ANTHROPIC_SCRIPT.release.set()
-    server.shutdown()
-    server.server_close()
-    thread.join(timeout=5.0)
-
-
 class TestAnthropicWatchdogOrder:
     """B-RC3: stop-before-flags keeps both outcomes correct and leak-free.
 
@@ -857,38 +740,42 @@ class TestAnthropicWatchdogOrder:
     """
 
     def test_success_path_returns_with_watchdog_disarmed(
-        self, monkeypatch: pytest.MonkeyPatch, anthropic_server: str
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A complete turn returns its text and leaves no watchdog."""
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", anthropic_server)
         tokens: list[str] = []
-        model = AnthropicModel(
-            _MODEL,
-            api_key="k",
-            model_config={"stream_stall_timeout": 30},
-            token_callback=tokens.append,
-        )
-        model.initialize("say done")
-        content, _response = model.generate()
+        with ScriptedAnthropicServer(text_message_stream("done", _MODEL)) as server:
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", server.base_url)
+            model = AnthropicModel(
+                _MODEL,
+                api_key="k",
+                model_config={"stream_stall_timeout": 30},
+                token_callback=tokens.append,
+            )
+            model.initialize("say done")
+            content, _response = model.generate()
         assert content == "done"
         assert tokens == ["done"]
         assert _live_threads("anthropic-stream-abort-watchdog") == []
 
     def test_stall_after_message_start_raises_retryable_timeout(
-        self, monkeypatch: pytest.MonkeyPatch, anthropic_server: str
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Silence after message_start still raises the stall TimeoutError."""
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", anthropic_server)
-        _ANTHROPIC_SCRIPT.stall = True
-        model = AnthropicModel(
-            _MODEL,
-            api_key="k",
-            model_config={"stream_stall_timeout": 1.0},
-            token_callback=lambda tok: None,
-        )
-        model.initialize("stall out")
-        with pytest.raises(TimeoutError, match="stalled"):
-            model.generate()
+        message_start = text_message_stream("done", _MODEL)[:1]
+        # Leaving the server context sets the hold, so the stalled reply
+        # ends however the test does.
+        with ScriptedAnthropicServer(message_start, hold=threading.Event()) as server:
+            monkeypatch.setenv("ANTHROPIC_BASE_URL", server.base_url)
+            model = AnthropicModel(
+                _MODEL,
+                api_key="k",
+                model_config={"stream_stall_timeout": 1.0},
+                token_callback=lambda tok: None,
+            )
+            model.initialize("stall out")
+            with pytest.raises(TimeoutError, match="stalled"):
+                model.generate()
         assert _live_threads("anthropic-stream-abort-watchdog") == []
 
 
@@ -939,11 +826,6 @@ def _effort_rejecting_responder(request: Request) -> Reply:
     return Reply(json_body=_CHAT_BODY)
 
 
-def _accepting_responder(request: Request) -> Reply:
-    """Accept every chat completion, reasoning_effort included."""
-    return Reply(json_body=_CHAT_BODY)
-
-
 class TestEffortVerdictKeyFollowsEndpoint:
     """Reconfiguring base_url must not leak the old endpoint's verdict.
 
@@ -956,11 +838,12 @@ class TestEffortVerdictKeyFollowsEndpoint:
     A's key.
     """
 
+    @pytest.mark.usefixtures("clean_verdicts")
     def test_new_endpoint_is_probed_and_old_verdict_survives(self) -> None:
         """B gets its own optimistic probe; A's rejection stays cached."""
         with (
             ScriptedOpenAIServer(_effort_rejecting_responder) as server_a,
-            ScriptedOpenAIServer(_accepting_responder) as server_b,
+            ScriptedOpenAIServer(_chat_responder) as server_b,
         ):
             model = OpenAICompatibleModel(
                 _MODEL,
@@ -1136,42 +1019,32 @@ class TestGeminiConvertOncePerRequest:
     ]
 
     def _run(
-        self, monkeypatch: pytest.MonkeyPatch, with_tools: bool
+        self, monkeypatch: pytest.MonkeyPatch, endpoint: tuple[str, GeminiScript], with_tools: bool
     ) -> tuple[int, dict[str, Any]]:
         """Run one generation over the long conversation; return count+request."""
-        from kiss.tests.core.models.gemini_sse_harness import (
-            chunk as gemini_chunk,
-        )
-        from kiss.tests.core.models.gemini_sse_harness import serve, text_part
-
-        endpoint = serve()
-        base_url, script = next(endpoint)
-        try:
-            monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
-            script.play([gemini_chunk([text_part("done")], finish_reason="STOP")])
-            model = _ConversionCountingGemini("gemini-rr-area-b", api_key="k")
-            model.initialize("placeholder")
-            model.conversation = [dict(m) for m in self._CONVERSATION]
-            if with_tools:
-                calls, content, _ = model.generate_and_process_with_tools(
-                    {"echo": _echo}
-                )
-                assert (calls, content) == ([], "done")
-            else:
-                content, _ = model.generate()
-                assert content == "done"
-            return model.conversions, script.requests[-1]
-        finally:
-            script.release.set()
-            for _rest in endpoint:
-                pass  # pragma: no cover -- serve() yields exactly once
+        base_url, script = endpoint
+        monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", base_url)
+        script.play([gemini_chunk([text_part("done")], finish_reason="STOP")])
+        model = _ConversionCountingGemini("gemini-rr-area-b", api_key="k")
+        model.initialize("placeholder")
+        model.conversation = [dict(m) for m in self._CONVERSATION]
+        if with_tools:
+            calls, content, _ = model.generate_and_process_with_tools({"echo": _echo})
+            assert (calls, content) == ([], "done")
+        else:
+            content, _ = model.generate()
+            assert content == "done"
+        return model.conversions, script.requests[-1]
 
     @pytest.mark.parametrize("with_tools", [False, True])
     def test_one_conversion_per_request(
-        self, monkeypatch: pytest.MonkeyPatch, with_tools: bool
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        gemini_endpoint: tuple[str, GeminiScript],
+        with_tools: bool,
     ) -> None:
         """Exactly one conversion, and the full conversation still arrives."""
-        conversions, request = self._run(monkeypatch, with_tools)
+        conversions, request = self._run(monkeypatch, gemini_endpoint, with_tools)
         assert conversions == 1
 
         # The single conversion produced the complete request: system

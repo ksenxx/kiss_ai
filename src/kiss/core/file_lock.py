@@ -130,18 +130,23 @@ def lock_exclusive(
     """
     fd = _fileno(target)
     deadline = None if timeout is None else time.monotonic() + timeout
-    while not _try_lock(fd):
+    while True:
+        # Whether a probe is the last one is settled before it is made: a
+        # waiter kept past the deadline after a probe (by *between_probes*,
+        # the scheduler, a signal handler) looks at the lock once more.
+        last = deadline is not None and time.monotonic() >= deadline
+        if _try_lock(fd):
+            return True
         if not blocking:
             return False
         if between_probes is not None:
             between_probes()
+        if last:
+            raise TimeoutError(f"still locked by another process after {timeout:g}s")
         wait = _POLL_INTERVAL
         if deadline is not None:
-            wait = min(wait, deadline - time.monotonic())
-            if wait <= 0:
-                raise TimeoutError(f"still locked by another process after {timeout:g}s")
+            wait = max(0.0, min(wait, deadline - time.monotonic()))
         time.sleep(wait)
-    return True
 
 
 def unlock(target: int | IO[str] | IO[bytes]) -> None:

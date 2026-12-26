@@ -12,17 +12,15 @@ closure is server-only; the file moved here from tests/webapp.
 import re
 
 
-def _build_html() -> str:
-    from kiss.server.web_server import _build_html
-
-    return _build_html()
-
-
 def test_viewport_meta_has_device_width_and_max_scale() -> None:
     """The viewport meta must set width=device-width and maximum-scale=1."""
-    html = _build_html()
-    meta = re.search(r'<meta\s+name="viewport"\s+content="([^"]+)"', html)
+    from kiss.server.web_server import _build_html
+
+    meta = re.search(r'<meta\s+name="viewport"\s+content="([^"]+)"', _build_html())
     assert meta, "viewport meta tag not found"
-    content = meta.group(1)
-    assert "width=device-width" in content
-    assert "maximum-scale=1" in content
+    directives = dict(
+        (key.strip(), value.strip())
+        for key, _, value in (part.partition("=") for part in meta.group(1).split(","))
+    )
+    assert directives.get("width") == "device-width", directives
+    assert float(directives.get("maximum-scale", "nan")) == 1.0, directives

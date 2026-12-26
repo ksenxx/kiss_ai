@@ -51,7 +51,6 @@ thread pool shut down under the task, reaches it.
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import datetime
 import functools
 import json
@@ -65,12 +64,14 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Coroutine
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kiss.agents.sorcar import cron_agent
+from kiss.agents.sorcar import cron_agent, exec_bridge, skill_install
 from kiss.agents.sorcar import persistence as th
 from kiss.agents.sorcar.agent_dispatch import available_channels
 from kiss.agents.third_party_agents import auth_status
@@ -85,14 +86,15 @@ from kiss.tests.agents.sorcar.skill_registry_server import (
     skill_md,
     tarball,
 )
-from kiss.tests.agents.sorcar.test_history_date_range import (
-    _redirect,
-    _restore,
-    _set_timestamp,
-)
+from kiss.tests.agents.sorcar.test_history_date_range import _set_timestamp
 from kiss.tests.local_ws import open_local_connection
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
-from kiss.tests.server.pause import Pause, on_thread
+from kiss.tests.server.conftest import (
+    _stop_loop_thread,
+    _stop_threaded_daemon,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.pause import Pause, Pauses, any_call, noted_on, on_thread
 
 
 def _brave_config() -> Path:
@@ -105,7 +107,7 @@ def _expire_apps_cache() -> None:
     Any earlier test in the process that opened a webapp sidebar may have
     probed within the TTL, and its answer would be served.
     """
-    sidebar_panels._apps_attempted_at = -math.inf
+    sidebar_panels._apps_attempted_at = sidebar_panels._apps_started_at = -math.inf
     sidebar_panels._apps_cache = []
 
 
@@ -114,20 +116,135 @@ def _apply_into(replies: list[dict[str, Any]], *action: str) -> None:
     replies.append(sidebar_panels.app_action(*action))
 
 
-def _restore_when_removed(path: Path, text: str, stop: threading.Event) -> None:
-    """Write *text* back to *path* whenever it is gone, until *stop* is set."""
-    while not stop.wait(0.005):
-        if not path.exists():
-            path.write_text(text)
+def _restore_when_removed(path: Path, text: str, _frame_locals: dict[str, Any]) -> bool:
+    """Write *text* back to *path* if it is gone; never pause (a *matching* of :class:`Pause`)."""
+    if not path.exists():
+        path.write_text(text)
+    return False
 
 
-def _refresh_apps_together(
-    gate: threading.Barrier, replies: list[tuple[float, dict[str, Any]]],
+def _held_for(
+    wanted: dict[str, object], threads: list[threading.Thread], frame_locals: dict[str, Any],
+) -> bool:
+    """Hold the call whose arguments include *wanted*; note its thread in *threads*."""
+    if any(frame_locals.get(key) != value for key, value in wanted.items()):
+        return False
+    threads.append(threading.current_thread())
+    return True
+
+
+def _counted(
+    callers: list[threading.Thread], entered: threading.Semaphore, _frame_locals: dict[str, Any],
+) -> bool:
+    """Count an entry made by one of *callers* in *entered*; never pause."""
+    if threading.current_thread() in callers:
+        entered.release()
+    return False
+
+
+def _refresh_apps(
+    replies: list[tuple[float, dict[str, Any]]], errors: list[BaseException],
+    refresh: bool = True,
 ) -> None:
-    """Ask for a re-probed reply together with *gate*'s other callers; note it and when."""
-    gate.wait()
-    reply = sidebar_panels.apps_reply(refresh=True)
+    """Ask for a reply (re-probed with *refresh*); note it and when it came, or what it raised."""
+    try:
+        reply = sidebar_panels.apps_reply(refresh=refresh)
+    except BaseException as error:  # handed to the test thread, which raises it
+        errors.append(error)
+        return
     replies.append((time.monotonic(), reply))
+
+
+def _unlink_and_refresh(
+    path: Path, replies: list[tuple[float, dict[str, Any]]], errors: list[BaseException],
+) -> None:
+    """Remove *path* (a sign-in), then ask for a re-probed reply as :func:`_refresh_apps`."""
+    path.unlink()
+    _refresh_apps(replies, errors)
+
+
+def _after(
+    event: threading.Event, caller: threading.Thread, _frame_locals: dict[str, Any],
+) -> bool:
+    """Let *caller* in only once *event* is set, 30 seconds at most; never pause."""
+    if threading.current_thread() is caller:
+        event.wait(30)
+    return False
+
+
+def _pool_threads(
+    caller: threading.Thread, threads: list[threading.Thread], frame_locals: dict[str, Any],
+) -> bool:
+    """Note in *threads* those of the pool *caller* shuts down; never pause."""
+    if threading.current_thread() is caller:
+        threads.extend(frame_locals["self"]._threads)
+    return False
+
+
+def _join_all(threads: list[threading.Thread], seconds: float) -> None:
+    """Join *threads* against one deadline *seconds* away; fail if one is still running."""
+    deadline = time.monotonic() + seconds
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    alive = [thread.name for thread in threads if thread.is_alive()]
+    if alive:
+        raise AssertionError(f"still running after {seconds} s: {alive}")
+
+
+def _queued_refreshes(count: int) -> list[tuple[float, dict[str, Any]]]:
+    """Ask *count* threads for a re-probed reply, all asking while a reading holds the apps.
+
+    The apps lock is let go only once every caller has timestamped its
+    request and reached the lock.  Returns each reply and when it came.
+    """
+    replies: list[tuple[float, dict[str, Any]]] = []
+    errors: list[BaseException] = []
+    entered = threading.Semaphore(0)
+    callers = [
+        threading.Thread(target=_refresh_apps, args=(replies, errors), daemon=True)
+        for _ in range(count)
+    ]
+    queued = functools.partial(_counted, callers, entered)
+    started: list[threading.Thread] = []
+    try:
+        with Pause(sidebar_panels._apps_lock_of.__code__, queued), sidebar_panels._apps_lock:
+            for caller in callers:
+                caller.start()
+                started.append(caller)
+            for _ in callers:
+                if not entered.acquire(timeout=30):
+                    raise AssertionError("a caller did not reach the apps lock within 30 s")
+    finally:
+        # Outside the lock, which the callers wait for, and on a failed start too.
+        _join_all(started, 120)
+    if errors:
+        raise errors[0]
+    return replies
+
+
+def _after_a_stale_poll(competitor: threading.Thread) -> None:
+    """Run *competitor* while a poll's probe, done reading the sign-ins, still holds the apps.
+
+    The poll is held once its probe ended (at its read of the gateway
+    jobs, under the apps lock); *competitor* starts then and the poll
+    is let go once *competitor* has reached the apps lock.
+    """
+    _expire_apps_cache()
+    poll = threading.Thread(target=sidebar_panels.apps_status, daemon=True)
+    reached = threading.Event()
+    holding = Pause(sidebar_panels._channel_jobs.__code__, functools.partial(on_thread, poll))
+    asking = Pause(
+        sidebar_panels._apps_lock_of.__code__,
+        functools.partial(noted_on, competitor, reached),
+    )
+    with Pauses(holding, asking):
+        poll.start()
+        if not holding.paused.wait(30):
+            raise AssertionError("the poll did not finish its probe within 30 s")
+        competitor.start()
+        if not reached.wait(30):
+            raise AssertionError("the competing call did not reach the apps lock within 30 s")
+    _join_all([poll, competitor], 120)
 
 
 def _step_wall_clock_back(seconds: float) -> None:
@@ -292,8 +409,8 @@ class TestImportOrder(unittest.TestCase):
 
 
 class TestResolveIp(unittest.TestCase):
-    """The machine row's host lookup runs on its own thread and is waited for at most
-    ``DNS_TIMEOUT_SECONDS``.
+    """The machine row's host lookup runs on a helper thread shared by the lookups of
+    the name, and is waited for at most ``DNS_TIMEOUT_SECONDS``.
 
     A resolver that drops packets (the case the bound exists for) needs
     a black-holed name server, which only a network namespace provides;
@@ -304,6 +421,27 @@ class TestResolveIp(unittest.TestCase):
 
     def test_literal_and_resolvable_hosts(self) -> None:
         self.assertEqual(sidebar_panels._resolve_ip("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(sidebar_panels._resolve_ip("localhost"), "127.0.0.1")
+
+    def test_a_lookup_that_overruns_is_joined_not_repeated(self) -> None:
+        # A resolver that does not answer: the lookup is held past the bound.
+        # Only the lookup of this host is held and counted: one of another
+        # name, from elsewhere in the process, is neither.
+        lookups = exec_bridge._look_up.__code__
+        threads: list[threading.Thread] = []
+        held = functools.partial(_held_for, {"host": "localhost", "port": 0}, threads)
+        entries = []
+        with pytest.MonkeyPatch.context() as patch, Pause(lookups, held) as hanging:
+            patch.setattr(sidebar_panels, "DNS_TIMEOUT_SECONDS", 0.2)
+            for _round in range(3):
+                self.assertEqual(sidebar_panels._resolve_ip("localhost"), "localhost")
+                with exec_bridge._LOOKUPS_LOCK:
+                    entries.append(exec_bridge._LOOKUPS.get(("localhost", 0)))
+            self.assertTrue(hanging.paused.is_set())
+        self.assertIsNotNone(entries[0])
+        self.assertEqual(entries, [entries[0]] * 3)
+        self.assertEqual(len(threads), 1)
+        _join_all(threads, 30)
         self.assertEqual(sidebar_panels._resolve_ip("localhost"), "127.0.0.1")
 
     def test_unresolvable_host_is_returned_as_is(self) -> None:
@@ -338,13 +476,8 @@ class _SpendDbTestCase(unittest.TestCase):
     """Point the persistence DB at an empty temporary ``.kiss`` dir."""
 
     def setUp(self) -> None:
-        self.db_dir = tempfile.mkdtemp()
-        self.saved_db = _redirect(self.db_dir)
-
-    def tearDown(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved_db)
-        shutil.rmtree(self.db_dir, ignore_errors=True)
+        db_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.addCleanup(restore_persistence, redirect_persistence(db_dir))
 
 
 class TestSpendReport(_SpendDbTestCase):
@@ -530,13 +663,33 @@ class TestAuthStatusProbe(_StoreTestCase):
         self.assertIsNone(auth_status.vault_services())
 
     def test_probes_past_the_deadline_are_reported_as_timed_out(self) -> None:
-        statuses = auth_status.all_channel_statuses(timeout=0)
+        # Brave Search's probe is held, so it is still running at the deadline:
+        # the zero-time wait starts only once it is held.  Every thread of the
+        # probes' pool is joined before the store goes, also one that took a
+        # probe and has not entered it yet.
+        me = threading.current_thread()
+        threads: list[threading.Thread] = []
+        workers: list[threading.Thread] = []
+        held = Pause(
+            auth_status.channel_status.__code__,
+            functools.partial(_held_for, {"name": "brave"}, threads),
+        )
+        gate = Pause(wait.__code__, functools.partial(_after, held.paused, me))
+        pool = Pause(
+            ThreadPoolExecutor.shutdown.__code__, functools.partial(_pool_threads, me, workers)
+        )
+        try:
+            with Pauses(held, gate, pool):
+                statuses = auth_status.all_channel_statuses(timeout=0)
+        finally:
+            _join_all(workers, 60)
+        self.assertEqual(len(threads), 1)
+        self.assertIn(threads[0], workers)
         self.assertEqual(len(statuses), len(available_channels()))
-        timed_out = [s for s in statuses if s["error"] == "status check timed out"]
-        self.assertTrue(timed_out)
-        for status in timed_out:
-            self.assertIsNone(status["authenticated"])
-            self.assertIs(status["gateway"], False)
+        brave = {s["name"]: s for s in statuses}["brave"]
+        self.assertEqual(brave["error"], "status check timed out")
+        self.assertIsNone(brave["authenticated"])
+        self.assertIs(brave["gateway"], False)
 
     def test_disconnect_channel_forgets_the_stored_sign_in(self) -> None:
         self.write_brave_key()
@@ -656,6 +809,11 @@ class TestAppsStatus(_StoreTestCase):
             {"id": "gw14", "name": "gw default, quiet", "schedule": "every 1m",
              "command": '2>>"$HOME/gw.log" "$(command -v kiss-telegram)" </dev/null'
                         " --channel -14"},
+            # The CLI polls the last of two chats; with an admin option it polls none.
+            {"id": "gw15", "name": "gw work, chat changed", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-15 --workspace=work --channel -16"},
+            {"id": "gw17", "name": "pending requests", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-17 --list-pending"},
             # No account can be read off these: what follows the tick is not
             # understood, or a word of it only under bash (``sh`` runs it apart),
             # or the shell may put other words in a word's place.
@@ -675,7 +833,7 @@ class TestAppsStatus(_StoreTestCase):
         self.assertEqual(by_name["telegram"]["accounts"], [
             {"name": "default", "channel": {"chats": ["-1", "-7", "-14"], "error": ""}},
             {"name": "work", "channel": {
-                "chats": ["-2", "-3", "-5", "-6", "-13"], "error": "",
+                "chats": ["-2", "-3", "-5", "-6", "-13", "-16"], "error": "",
             }},
         ])
         self.assertEqual(by_name["brave"]["accounts"], [{"name": "default", "channel": None}])
@@ -735,6 +893,9 @@ class TestAppsStatus(_StoreTestCase):
              "command": "kiss-telegram --channel=-4 2>/dev/null --workspace=work --quiet"},
             {"id": "gw5", "name": "gw of a dated log", "schedule": "every 1m",
              "command": 'kiss-telegram --channel=-5 --quiet > "$(date +%F).log"'},
+            # An admin command of the CLI is no gateway: no stop removes it.
+            {"id": "gw6", "name": "approve a pairing", "schedule": "every 1m",
+             "command": "kiss-telegram --channel=-6 --approve=ABC123"},
         ])
         for action, account in (
             ("disconnect", "My Team"), ("stopChannel", "My Team"), ("stopChannel", ""),
@@ -747,7 +908,7 @@ class TestAppsStatus(_StoreTestCase):
             )
         self.assertEqual(
             [job["id"] for job in cron_agent.load_jobs()],
-            ["gw1", "gw2", "gw2r", "gw3", "gw4", "gw5"],
+            ["gw1", "gw2", "gw2r", "gw3", "gw4", "gw5", "gw6"],
         )
         telegram = {a["name"]: a for a in refused["apps"]}["telegram"]
         self.assertEqual([account["name"] for account in telegram["accounts"]], ["default"])
@@ -757,7 +918,8 @@ class TestAppsStatus(_StoreTestCase):
         telegram = {a["name"]: a for a in reply["apps"]}["telegram"]
         self.assertEqual((telegram["authenticated"], telegram["accounts"]), (False, []))
         self.assertEqual(
-            [job["id"] for job in cron_agent.load_jobs()], ["gw2", "gw2r", "gw3", "gw4", "gw5"]
+            [job["id"] for job in cron_agent.load_jobs()],
+            ["gw2", "gw2r", "gw3", "gw4", "gw5", "gw6"],
         )
 
     def test_an_app_action_takes_a_listed_account_whatever_its_name(self) -> None:
@@ -870,6 +1032,15 @@ class TestAppsStatus(_StoreTestCase):
         self.assertFalse(stop.is_alive() or at_the_store.expired)
         self.assertEqual([reply["error"] for reply in replies], [""])
         self.assertEqual([job["command"] for job in cron_agent.load_jobs()], [personal["command"]])
+        # A store held elsewhere for longer than the action waits: the action
+        # gives up with an error (it holds every Connectors reply meanwhile).
+        cron_agent.save_jobs([work])
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(sidebar_panels, "STORE_LOCK_TIMEOUT_SECONDS", 0.3)
+            with cron_agent._jobs_lock(blocking=True):
+                busy = sidebar_panels.app_action("stopChannel", "telegram", "work")
+        self.assertEqual(busy["error"], sidebar_panels.STORE_BUSY)
+        self.assertEqual([job["command"] for job in cron_agent.load_jobs()], [work["command"]])
 
     def test_no_channel_is_stopped_while_the_schedule_cannot_be_read(self) -> None:
         self.connect_telegram("work")
@@ -894,20 +1065,14 @@ class TestAppsStatus(_StoreTestCase):
 
     def test_a_disconnect_reports_an_app_still_found_connected(self) -> None:
         # Another program keeps the sign-in (here one that writes the key
-        # back as soon as it is gone): the probe after the disconnect
-        # finds the app connected again.
+        # back as soon as it is gone, before the probe that follows the
+        # disconnect): that probe finds the app connected again.
         self.write_brave_key()
-        stop = threading.Event()
-        writer = threading.Thread(
-            target=_restore_when_removed,
-            args=(_brave_config(), _brave_config().read_text(), stop),
+        writes_back = functools.partial(
+            _restore_when_removed, _brave_config(), _brave_config().read_text(),
         )
-        writer.start()
-        try:
+        with Pause(auth_status.probe_statuses.__code__, writes_back):
             reply = sidebar_panels.app_action("disconnect", "brave")
-        finally:
-            stop.set()
-            writer.join()
         self.assertEqual(
             reply["error"],
             'The account "default" of Brave Search still shows as connected after the disconnect.',
@@ -917,17 +1082,16 @@ class TestAppsStatus(_StoreTestCase):
     def test_a_disconnect_is_not_answered_by_a_probe_that_began_before_it(self) -> None:
         # A poll's probe under way when the sign-in goes may have read it
         # already: the disconnect waits for that probe, then probes
-        # itself.  Whenever the disconnect begins during the probe.
-        for delay in (0.1, 0.2, 0.3, 0.4):
-            self.write_brave_key()
-            _expire_apps_cache()
-            poll = threading.Thread(target=sidebar_panels.apps_status)
-            poll.start()
-            time.sleep(delay)
-            reply = sidebar_panels.app_action("disconnect", "brave")
-            poll.join()
-            self.assertEqual(reply["error"], "", delay)
-            self.assertIs({a["name"]: a for a in reply["apps"]}["brave"]["authenticated"], False)
+        # itself.  Here the poll's probe has read the sign-in and still
+        # holds the apps when the disconnect asks for them.
+        self.write_brave_key()
+        replies: list[dict[str, Any]] = []
+        _after_a_stale_poll(threading.Thread(
+            target=_apply_into, args=(replies, "disconnect", "brave"), daemon=True,
+        ))
+        (reply,) = replies
+        self.assertEqual(reply["error"], "")
+        self.assertIs({a["name"]: a for a in reply["apps"]}["brave"]["authenticated"], False)
 
     def test_replies_are_numbered_in_the_order_they_were_read(self) -> None:
         # Replies may reach a page in another order than they were made
@@ -961,18 +1125,7 @@ class TestAppsStatus(_StoreTestCase):
         self.write_brave_key()
         before = sidebar_panels.apps_reply()
         _brave_config().unlink()
-        gate = threading.Barrier(4)
-        replies: list[tuple[float, dict[str, Any]]] = []
-        callers = [
-            threading.Thread(target=_refresh_apps_together, args=(gate, replies))
-            for _ in range(4)
-        ]
-        with sidebar_panels._apps_lock:
-            for caller in callers:
-                caller.start()
-            time.sleep(0.3)
-        for caller in callers:
-            caller.join()
+        replies = _queued_refreshes(4)
         cron_agent.save_jobs([
             {"id": "gw1", "name": "gw", "schedule": "every 1m",
              "command": "kiss-slack --channel=C1 --quiet"},
@@ -997,19 +1150,59 @@ class TestAppsStatus(_StoreTestCase):
             {"chats": ["C1"], "error": ""},
         )
 
+    def test_a_poll_queued_behind_a_probe_slower_than_the_ttl_shares_it(self) -> None:
+        # The cache is aged from when the probe ended: a poll that waited
+        # longer than the TTL for a probe is answered by it, and probes no
+        # more (each page queued behind it would wait for one more probe).
+        # The second poll is let go only once it waits for the apps lock.
+        _expire_apps_cache()
+        replies: list[tuple[float, dict[str, Any]]] = []
+        errors: list[BaseException] = []
+        polls = [
+            threading.Thread(target=_refresh_apps, args=(replies, errors, False), daemon=True)
+            for _ in range(2)
+        ]
+        probing = Pause(auth_status.probe_statuses.__code__, any_call)
+        queued = threading.Event()
+        asking = Pause(
+            sidebar_panels._apps_lock_of.__code__, functools.partial(noted_on, polls[1], queued),
+        )
+        started: list[threading.Thread] = []
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(sidebar_panels, "APPS_STATUS_TTL_SECONDS", 1.0)
+            try:
+                with Pauses(probing, asking):
+                    polls[0].start()
+                    started.append(polls[0])
+                    self.assertTrue(probing.paused.wait(30))
+                    time.sleep(1.1)
+                    asked_at = time.monotonic()
+                    polls[1].start()
+                    started.append(polls[1])
+                    self.assertTrue(queued.wait(30))
+            finally:
+                _join_all(started, 120)
+        self.assertFalse(probing.expired)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(replies[0][1]["apps"], replies[1][1]["apps"])
+        self.assertLess(sidebar_panels._apps_started_at, asked_at)
+
     def test_a_refresh_is_not_answered_by_a_probe_that_started_before_it(self) -> None:
         # A poll's probe is under way when a sign-in changes (a sync of
         # KISS Connect wrote or removed it) and the page asks again: the
         # probe read the sign-ins before the change, so the refresh
         # probes again and shows it.
+        # Here the poll's probe has read the sign-in and still holds the
+        # apps when the sign-in goes and the refresh asks.
         self.write_brave_key()
-        _expire_apps_cache()
-        poll = threading.Thread(target=sidebar_panels.apps_status)
-        poll.start()
-        time.sleep(0.1)
-        _brave_config().unlink()
-        reply = sidebar_panels.apps_reply(refresh=True)
-        poll.join()
+        replies: list[tuple[float, dict[str, Any]]] = []
+        errors: list[BaseException] = []
+        _after_a_stale_poll(threading.Thread(
+            target=_unlink_and_refresh, args=(_brave_config(), replies, errors), daemon=True,
+        ))
+        self.assertEqual(errors, [])
+        ((_at, reply),) = replies
         self.assertIs({a["name"]: a for a in reply["apps"]}["brave"]["authenticated"], False)
 
     def test_a_probe_that_fails_keeps_the_apps_and_is_shared_too(self) -> None:
@@ -1021,21 +1214,10 @@ class TestAppsStatus(_StoreTestCase):
         self.write_brave_key()
         shown = sidebar_panels.apps_reply()["apps"]
         _brave_config().unlink()
-        gate = threading.Barrier(4)
-        replies: list[tuple[float, dict[str, Any]]] = []
-        callers = [
-            threading.Thread(target=_refresh_apps_together, args=(gate, replies))
-            for _ in range(4)
-        ]
         with pytest.MonkeyPatch.context() as patch:
             patch.setenv("PYTHONHOME", os.devnull)
             started = time.monotonic()
-            with sidebar_panels._apps_lock:
-                for caller in callers:
-                    caller.start()
-                time.sleep(0.3)
-            for caller in callers:
-                caller.join()
+            replies = _queued_refreshes(4)
             probed_at = sidebar_panels._apps_attempted_at
             failed = sidebar_panels.app_action("disconnect", "brave")
         self.assertLess(started, probed_at)
@@ -1082,29 +1264,38 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
     """
 
     def setUp(self) -> None:
+        # Each cleanup is registered as its resource is taken, so a failed
+        # step undoes the earlier ones in reverse: the daemon stops, then
+        # its loop, then the directory goes and the store comes back.
         super().setUp()
-        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(super().tearDown)
+        tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
         self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.loop_thread.start()
+        loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        loop_thread.start()
+        self.addCleanup(_stop_loop_thread, self.loop, loop_thread)
         self.server = RemoteAccessServer(
-            local_endpoint_file=os.path.join(self.tmp.name, "sorcar-local.json"),
-            url_file=os.path.join(self.tmp.name, "remote-url.json"),
+            local_endpoint_file=os.path.join(tmp, "sorcar-local.json"),
+            url_file=os.path.join(tmp, "remote-url.json"),
         )
+        self.addCleanup(_stop_threaded_daemon, self.server, self.loop)
         asyncio.run_coroutine_threadsafe(
             self.server.start_private_async(), self.loop,
         ).result(timeout=30)
 
     def tearDown(self) -> None:
-        concurrent.futures.wait(
-            [asyncio.run_coroutine_threadsafe(self.server.stop_async(), self.loop)],
-            timeout=30,
-        )
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.loop_thread.join(timeout=5)
-        self.loop.close()
-        self.tmp.cleanup()
-        super().tearDown()
+        """Nothing here: setUp registered every cleanup, the store's restore included."""
+
+    def _run(
+        self, talk: Coroutine[Any, Any, list[dict[str, Any]]], seconds: float,
+    ) -> list[dict[str, Any]]:
+        """Run *talk* on the daemon's loop for at most *seconds*; cancel it if it is not done."""
+        future = asyncio.run_coroutine_threadsafe(talk, self.loop)
+        try:
+            return future.result(timeout=seconds)
+        finally:
+            # A talk that timed out closes its connection (its finally runs).
+            future.cancel()
 
     def _ask(self, *commands: dict[str, Any], replies: int = 0) -> list[dict[str, Any]]:
         """Send *commands* on one connection; return one reply per command, or *replies* of them."""
@@ -1124,7 +1315,43 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
                 writer.close()
                 await writer.wait_closed()
 
-        return asyncio.run_coroutine_threadsafe(_talk(), self.loop).result(timeout=90)
+        return self._run(_talk(), 90)
+
+    def _list_while_installing(
+        self, install: dict[str, Any], listing: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Send *install*, held as it begins, then *listing*, held once it has read the skills.
+
+        The install then ends; its reply is returned first, and, once the
+        listing is let go, the two lists that come after it, in the order
+        they came.  The install's own list may not come before the older one.
+        """
+        installing = Pause(skill_install._install.__code__, any_call)
+        reading = Pause(skill_install._skill_name.__code__, any_call)
+
+        async def _talk() -> list[dict[str, Any]]:
+            reader, writer = await open_local_connection(self.server)
+            loop = asyncio.get_running_loop()
+            try:
+                with Pauses(installing, reading):
+                    for cmd, held in ((install, installing), (listing, reading)):
+                        writer.write(json.dumps(cmd).encode() + b"\n")
+                        await writer.drain()
+                        self.assertTrue(await loop.run_in_executor(None, held.paused.wait, 30))
+                    installing.release()
+                    events = [json.loads(await asyncio.wait_for(reader.readline(), timeout=60))]
+                    with self.assertRaises(TimeoutError, msg="the fresh list overtook the older"):
+                        await asyncio.wait_for(reader.readline(), timeout=1.0)
+                    reading.release()
+                    for _ in range(2):
+                        line = await asyncio.wait_for(reader.readline(), timeout=60)
+                        events.append(json.loads(line))
+                return events
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        return self._run(_talk(), 150)
 
     def test_get_cron_jobs(self) -> None:
         cron_agent.save_jobs([
@@ -1140,7 +1367,11 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         self.assertEqual(event["type"], "appsStatus")
         by_name = {a["name"]: a for a in event["apps"]}
         self.assertIs(by_name["brave"]["authenticated"], True)
-        self.assertEqual(set(event), {"type", "apps", "run", "serial"})
+        # The reply repeats whether it answers a refresh (P258-3).
+        self.assertEqual(set(event), {"type", "apps", "run", "serial", "refresh"})
+        self.assertIs(event["refresh"], True)
+        (polled,) = self._ask({"type": "getAppsStatus"})
+        self.assertIs(polled["refresh"], False)
 
     def test_app_action(self) -> None:
         cron_agent.save_jobs([
@@ -1215,9 +1446,14 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
                 (found,) = self._ask(
                     {"type": "searchSkills", "query": "hello", "generation": 7, **here},
                 )
-                # An install answers with its outcome, then with the folder's fresh list.
-                done, listed = self._ask(
-                    {"type": "installSkill", "id": "acme/tools/hello", **here}, replies=2,
+                # An install answers with its outcome, then with the folder's fresh list,
+                # which lands after a list read while the install ran and delivered after it.
+                done, stale, listed = self._list_while_installing(
+                    {"type": "installSkill", "id": "acme/tools/hello", **here},
+                    {"type": "getSkills", **here},
+                )
+                self.assertEqual(
+                    [skill["name"] for skill in stale["skills"]], ["local-notes"],
                 )
                 (again,) = self._ask({"type": "searchSkills", "query": "hello", **here})
                 (taken,) = self._ask({"type": "installSkill", "id": "acme/tools/hello", **here})
@@ -1271,7 +1507,8 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         # The list names the folder its command did: the page drops another folder's.
         self.assertEqual(
             listed,
-            {"type": "skills", "error": "", "skills": [hello, notes_row], "workDir": str(project)},
+            {"type": "skills", "error": "", "skills": [hello, notes_row], "workDir": str(project),
+             "listGeneration": 0},
         )
         self.assertIs(again["results"][0]["installed"], True)
         self.assertEqual(again["generation"], 0, "an unstamped search is answered with 0")
@@ -1357,7 +1594,7 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
                 install = {"type": "installPackage", **place, **plugin}
                 (done,) = self._ask(install)
                 (listed,) = self._ask({"type": "getPackages", **plugin})
-                (skills,) = self._ask({"type": "getSkills", "workDir": tmp})
+                (skills,) = self._ask({"type": "getSkills", "workDir": tmp, "listGeneration": 2})
                 (again,) = self._ask(search)
                 (taken,) = self._ask({**install, "force": True})
                 (none,) = self._ask({"type": "getPackages", "kind": "extension"})
@@ -1370,7 +1607,7 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
                 # A delete answers with its outcome alone: the page asks for the lists.
                 (deleted,) = self._ask({"type": "deletePackage", "name": "greeter", **plugin})
                 (gone,) = self._ask({"type": "deletePackage", "name": "greeter", **plugin})
-                (after,) = self._ask({"type": "getPackages", **plugin})
+                (after,) = self._ask({"type": "getPackages", "listGeneration": 3, **plugin})
                 # A plugin whose check asks for a review is added by the answer to that review.
                 registry.archives["acme/kit"] = tarball({
                     ".claude-plugin/plugin.json": json.dumps({
@@ -1405,7 +1642,7 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         )
         self.assertEqual(
             listed,
-            {"type": "packages", "kind": "plugin", "error": "", "packages": [{
+            {"type": "packages", "kind": "plugin", "error": "", "listGeneration": 0, "packages": [{
                 "name": "greeter", "description": "Greets the user.", "version": "1.2.0",
                 "source": row["source"], "url": row["url"], "summary": "1 skill", "notes": [],
             }]},
@@ -1415,6 +1652,9 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
             [(skill["name"], skill["source"], skill["deletable"]) for skill in skills["skills"]],
             [("greeter:hello", "plugin", False)],
         )
+        # A refresh's list repeats its generation, an unstamped one 0
+        # (``listed`` above): P258-4.
+        self.assertEqual((skills["listGeneration"], after["listGeneration"]), (2, 3))
         self.assertEqual(
             (asked["status"], unanswered["status"], unanswered["review"], added["status"]),
             ("review", "review", asked["review"], "installed"),
@@ -1426,12 +1666,14 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
             ("error", "The plugin greeter is already installed."),
         )
         self.assertEqual(
-            none, {"type": "packages", "kind": "extension", "packages": [], "error": ""},
+            none,
+            {"type": "packages", "kind": "extension", "packages": [], "error": "",
+             "listGeneration": 0},
         )
         self.assertEqual(
             unknown,
             {"type": "packages", "kind": "theme", "packages": [],
-             "error": "Not a kind of package: an extension or a plugin."},
+             "error": "Not a kind of package: an extension or a plugin.", "listGeneration": 0},
         )
         # A command without its kind, or without the place to install from, is refused.
         self.assertEqual(
@@ -1455,16 +1697,11 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         self.assertEqual(after["packages"], [])
 
     def test_get_spend_report(self) -> None:
-        db_dir = tempfile.mkdtemp()
-        saved_db = _redirect(db_dir)
-        try:
-            key, noon = _noon(2)
-            _spent("claude-fable-5-1", 0.75, 500, noon)
-            (event,) = self._ask({"type": "getSpendReport"})
-        finally:
-            th._close_thread_db()
-            _restore(saved_db)
-            shutil.rmtree(db_dir, ignore_errors=True)
+        db_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.addCleanup(restore_persistence, redirect_persistence(db_dir))
+        key, noon = _noon(2)
+        _spent("claude-fable-5-1", 0.75, 500, noon)
+        (event,) = self._ask({"type": "getSpendReport"})
         self.assertEqual(event, {
             "type": "spendReport",
             "total": {"cost": 0.75, "tokens": 500, "tasks": 1},
@@ -1485,13 +1722,15 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         reply: the click shows in the record the next run reads.  The
         row the user opened and sent is deleted from the stored list:
         the reply lacks it while its task runs and once it completed.
+        ``recommendationSeen`` has no reply either: the row the card
+        has shown is deleted from the stored list.
         """
         from kiss.agents.seas.recommendations import feedback, recommendations_sea
 
         files = (recommendations_sea.recommendations_file(), feedback.feedback_file())
         saved = [path.read_text() if path.exists() else None for path in files]
-        db_dir = tempfile.mkdtemp()
-        saved_db = _redirect(db_dir)
+        db_dir = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.addCleanup(restore_persistence, redirect_persistence(db_dir))
         try:
             for path in files:
                 path.unlink(missing_ok=True)
@@ -1513,10 +1752,25 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
             kept = json.loads(files[0].read_text())["tasks"]
             th._save_task_result("done", task_id=task_id, success=True)
             (done,) = self._ask({"type": "getRecommendations"})
+            seen = {"type": "recommendationSeen"}
+            (unnamed,) = self._ask(seen)
+            (shown,) = self._ask(
+                seen | {"task": fifty[4]}, {"type": "getRecommendations"}, replies=1,
+            )
+            deadline = time.monotonic() + 30
+            while fifty[4] in shown["tasks"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+                (shown,) = self._ask({"type": "getRecommendations"})
+            # A store the daemon cannot write keeps the sentence, and the
+            # command is answered by nothing, not by an error.
+            files[0].parent.chmod(0o555)
+            try:
+                (unwritable,) = self._ask(
+                    seen | {"task": fifty[5]}, {"type": "getRecommendations"}, replies=1,
+                )
+            finally:
+                files[0].parent.chmod(0o755)
         finally:
-            th._close_thread_db()
-            _restore(saved_db)
-            shutil.rmtree(db_dir, ignore_errors=True)
             for path, text in zip(files, saved):
                 if text is None:
                     path.unlink(missing_ok=True)
@@ -1535,13 +1789,39 @@ class TestSidebarPanelCommandsOverLocal(_StoreTestCase):
         self.assertEqual(running, stored | {"tasks": fifty[:2] + fifty[3:]})
         self.assertEqual(kept, fifty[:2] + fifty[3:])
         self.assertEqual(done, running)
+        self.assertEqual(
+            (unnamed["type"], unnamed["text"]),
+            ("error", "Invalid recommendationSeen command: missing task"),
+        )
+        self.assertEqual(shown, stored | {"tasks": fifty[:2] + fifty[3:4] + fifty[5:]})
+        self.assertEqual(unwritable, shown)
 
     def test_an_apps_probe_does_not_hold_up_later_commands(self) -> None:
         """The probe runs in the background: a command sent right after
-        getAppsStatus on the same connection is answered first."""
-        events = self._ask(
-            {"type": "getAppsStatus", "refresh": True}, {"type": "getCronJobs"},
-        )
+        getAppsStatus on the same connection is answered while the probe
+        is still held, and the apps come once it is let go."""
+        probing = Pause(auth_status.probe_statuses.__code__, any_call)
+
+        async def _talk() -> list[dict[str, Any]]:
+            reader, writer = await open_local_connection(self.server)
+            loop = asyncio.get_running_loop()
+            try:
+                with probing:
+                    refresh = {"type": "getAppsStatus", "refresh": True}
+                    writer.write(json.dumps(refresh).encode() + b"\n")
+                    await writer.drain()
+                    self.assertTrue(await loop.run_in_executor(None, probing.paused.wait, 30))
+                    writer.write(json.dumps({"type": "getCronJobs"}).encode() + b"\n")
+                    await writer.drain()
+                    events = [json.loads(await asyncio.wait_for(reader.readline(), timeout=60))]
+                events.append(json.loads(await asyncio.wait_for(reader.readline(), timeout=60)))
+                return events
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        events = self._run(_talk(), 150)
+        self.assertFalse(probing.expired)
         self.assertEqual([e["type"] for e in events], ["cronJobs", "appsStatus"])
 
 

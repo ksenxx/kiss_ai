@@ -32,25 +32,29 @@ The root ``tests/conftest.py`` therefore joins every live sweep thread
 BEFORE each ``unittest.TestCase.tearDown`` body runs, while the
 connection is still valid.  This test pins that guarantee.
 
-The interleaving is made deterministic without any mock: the test body
-holds the real writer lock the sweep needs
-(``persistence._rw_lock.write_lock()``), so the sweep parks *before*
-its first statement; releasing the lock at the end of the test body
-leaves the sweep runnable but unfinished, exactly the window in which
-``tearDown`` used to pull the connection out from under it.
+The interleaving is made deterministic without any mock: a
+:class:`~kiss.tests.server.pause.Pause` holds the sweep thread at the
+entry of its body, and a second hook lets it go only when the harness's
+``join_orphan_sweeps`` starts.  The sweep is therefore still unstarted
+when ``tearDown`` is due, exactly the window in which ``tearDown`` used
+to pull the connection out from under it, however fast the sweep is.
 """
 
 from __future__ import annotations
 
+import functools
 import shutil
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import join_orphan_sweeps
+from kiss.tests.server.pause import Pause, Pauses, any_call
 
 SENTINEL = "Agent Failed Abruptly"
 RECOVERED = "Task terminated unexpectedly (process killed)"
@@ -65,13 +69,16 @@ def _live_sweep_threads() -> list[threading.Thread]:
     ]
 
 
+def _release_at_join(held: Pause, _frame_locals: dict[str, Any]) -> bool:
+    """Let *held* go once the harness starts joining: a *matching* of :class:`Pause`."""
+    held.release()
+    return False
+
+
 class TestOrphanSweepJoinedBeforeTearDown(unittest.TestCase):
     """A test's ``tearDown`` never races the startup orphan sweep."""
 
-    # Large enough that the sweep (one forensics log line plus one
-    # UPDATE row per sentinel) still has work left when the lock is
-    # released, small enough to stay a few milliseconds.
-    BACKLOG = 300
+    BACKLOG = 3
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
@@ -118,25 +125,21 @@ class TestOrphanSweepJoinedBeforeTearDown(unittest.TestCase):
         self,
     ) -> None:
         """The sweep is asynchronous, yet complete by ``tearDown``."""
-        with th._rw_lock.write_lock():
-            self.server = AgentServer()
-            self.assertTrue(
-                _live_sweep_threads(),
-                "AgentServer must sweep orphaned tasks on a background "
-                "thread so startup does not block on the database",
-            )
-            self.assertEqual(
-                th._get_db().execute(
-                    "SELECT COUNT(*) FROM task_history WHERE result = ?",
-                    (SENTINEL,),
-                ).fetchone()[0],
-                self.BACKLOG,
-                "the parked sweep must not have rewritten anything yet",
-            )
-        # The sweep is now runnable but unfinished; tearDown follows
-        # immediately.
+        held = Pause(AgentServer._run_orphan_sweep.__code__, any_call)
+        release = Pause(join_orphan_sweeps.__code__, functools.partial(_release_at_join, held))
+        # Left installed past the body: the harness's join releases the sweep.
+        self.enterContext(Pauses(held, release))
+        self.server = AgentServer()
         self.assertTrue(
-            _live_sweep_threads(),
-            "the released sweep must still be in flight, otherwise this "
-            "test no longer exercises the tearDown race",
+            held.paused.wait(10),
+            "AgentServer must sweep orphaned tasks on a background "
+            "thread so startup does not block on the database",
+        )
+        self.assertEqual(
+            th._get_db().execute(
+                "SELECT COUNT(*) FROM task_history WHERE result = ?",
+                (SENTINEL,),
+            ).fetchone()[0],
+            self.BACKLOG,
+            "the held sweep must not have rewritten anything yet",
         )

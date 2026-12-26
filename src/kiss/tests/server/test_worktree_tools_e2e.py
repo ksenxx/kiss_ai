@@ -12,12 +12,12 @@ worktree for the user's Merge / Discard bar.
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -40,6 +40,7 @@ from kiss.agents.sorcar.sorcar_agent import (
 from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.conftest import posix_only
 from kiss.tests.server.conftest import run_git
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
@@ -62,13 +63,34 @@ def _write(path: str, content: str) -> dict[str, Any]:
     return tool_call_response("Write", {"file_path": path, "content": content})
 
 
+def discard_if_pending(agent: SorcarAgent | None) -> None:
+    """Discard the pending worktrees of *agent*, best effort."""
+    if agent is not None and agent._wt_pending:
+        try:
+            agent.discard()
+        except Exception:  # pragma: no cover — cleanup best-effort
+            pass
+
+
+def discard_pending_worktrees() -> None:
+    """Discard the pending worktrees of every registered agent, best effort."""
+    for state in agent_state.snapshot():
+        discard_if_pending(state.agent)
+
+
 class _ScriptedRun(unittest.TestCase):
-    """A server run of one scripted task agent on an isolated repo."""
+    """A server run of one scripted task agent on an isolated repo.
+
+    Each acquisition registers its cleanup at once, so a failure later
+    in this or a subclass's ``setUp`` still restores the process-wide
+    home and credentials and stops the endpoint.
+    """
 
     script: list[dict[str, Any] | Callable[[], dict[str, Any]]] = []
 
     def setUp(self) -> None:
         self.home = IsolatedKissHome(prefix="kiss-worktree-tools-e2e-")
+        self.addCleanup(self.home.cleanup)
         self.repo = self.home.repo
         (self.repo / "f.txt").write_text("a\nb\nc\n")
         (self.repo / ".gitignore").write_text("tmp/\n")
@@ -76,26 +98,15 @@ class _ScriptedRun(unittest.TestCase):
         run_git(self.repo, "commit", "-qm", "add f and gitignore")
         self.home.write_config(max_budget=5.0, use_web_browser=False)
         self.credentials = _FakeCredentials()
+        self.addCleanup(self.credentials.restore)
         self.requests: list[str] = []
         self._lock = threading.Lock()
         self.standin = StandInModelServer(self._respond)
+        self.addCleanup(self.standin.stop)
+        self.addCleanup(discard_pending_worktrees)
         self.printer = CapturePrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.repo)
-
-    def tearDown(self) -> None:
-        with agent_state.STATE_LOCK:
-            states = list(agent_state.agent_states.values())
-        for state in states:
-            agent = state.agent
-            if agent is not None and getattr(agent, "_wt", None) is not None:
-                try:
-                    agent.discard()
-                except Exception:
-                    pass
-        self.standin.stop()
-        self.credentials.restore()
-        self.home.cleanup()
 
     def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
         """Answer the n-th model call with the n-th scripted tool call."""
@@ -108,13 +119,15 @@ class _ScriptedRun(unittest.TestCase):
             return entry() if callable(entry) else entry
         return finish_response("task done")
 
-    def _run(self) -> None:
+    def _run(
+        self, work_dir: Path | None = None, tab: str = "wt-tools-tab", prompt: str = "add g.txt",
+    ) -> None:
         self.server._run_task({
             "type": "run",
-            "tabId": "wt-tools-tab",
-            "prompt": f"{_MARKER}: add g.txt",
+            "tabId": tab,
+            "prompt": f"{_MARKER}: {prompt}",
             "model": STANDIN_MODEL,
-            "workDir": str(self.repo),
+            "workDir": str(work_dir or self.repo),
             "isParallel": False,
             "useWebTools": False,
             "classifyTasks": False,
@@ -212,7 +225,7 @@ class TestScratchFilesNeedNoWorktree(_ScriptedRun):
 
     def _cat_scratch_log(self) -> dict[str, Any]:
         # as_posix: bash eats the backslashes of a Windows path.
-        command = f"cat {self.note.with_name('log.md').as_posix()}"
+        command = f"cat -- {shlex.quote(self.note.with_name('log.md').as_posix())}"
         return tool_call_response("Bash", {"command": command, "description": "Show the log"})
 
     def _check(self) -> None:
@@ -302,18 +315,7 @@ class TestCreateWorktreeIsIdempotentAndRefusesOutsideARepo(_ScriptedRun):
             _write("note.txt", "hello\n"),
         ]
         self.server.work_dir = str(scratch)
-        self.server._run_task({
-            "type": "run",
-            "tabId": "plain-tab",
-            "prompt": f"{_MARKER}: write note.txt",
-            "model": STANDIN_MODEL,
-            "workDir": str(scratch),
-            "isParallel": False,
-            "useWebTools": False,
-            "classifyTasks": False,
-            "maxBudget": 5.0,
-            "modelConfig": self.standin.model_config,
-        })
+        self._run(work_dir=scratch, tab="plain-tab", prompt="write note.txt")
         self.assertEqual(len(self.requests), 3, [r[-300:] for r in self.requests])
         self.assertIn("not inside a git repository", self.requests[1])
         self.assertIn("Successfully wrote", self.requests[2])
@@ -358,19 +360,12 @@ class TestSequentialRunsOnOneTab(_ScriptedRun):
         self.assertEqual(worktree_changed_files(self.server, "wt-tools-tab"), ["second.txt"])
 
 
-class TestFailedMergeKeepsTheWorktreeUsable(_ScriptedRun):
-    """A rejected merge commit hands the worktree back; a retry merges."""
+class _RejectedMergeRun(_ScriptedRun):
+    """A run whose script installs a pre-commit hook that rejects the merge commit."""
 
     def setUp(self) -> None:
         super().setUp()
         self.hook = self.repo / ".git" / "hooks" / "pre-commit"
-        self.script = [
-            tool_call_response("create_worktree", {}),
-            _write("g.txt", "new\n"),
-            self._install_rejecting_hook,
-            self._remove_hook,
-            finish_response("merged after the retry"),
-        ]
 
     def _install_rejecting_hook(self) -> dict[str, Any]:
         # Rejects commits on the user's branch only: the task branch
@@ -381,6 +376,20 @@ class TestFailedMergeKeepsTheWorktreeUsable(_ScriptedRun):
         )
         self.hook.chmod(self.hook.stat().st_mode | stat.S_IXUSR)
         return tool_call_response("commit_and_merge", {})
+
+
+class TestFailedMergeKeepsTheWorktreeUsable(_RejectedMergeRun):
+    """A rejected merge commit hands the worktree back; a retry merges."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.script = [
+            tool_call_response("create_worktree", {}),
+            _write("g.txt", "new\n"),
+            self._install_rejecting_hook,
+            self._remove_hook,
+            finish_response("merged after the retry"),
+        ]
 
     def _remove_hook(self) -> dict[str, Any]:
         os.unlink(self.hook)
@@ -399,7 +408,7 @@ class TestFailedMergeKeepsTheWorktreeUsable(_ScriptedRun):
         self.assertEqual(list((self.repo / ".kiss-worktrees").glob("kiss_wt-*")), [])
 
 
-class TestFailedMergeFromAnIgnoredSubdirectory(_ScriptedRun):
+class TestFailedMergeFromAnIgnoredSubdirectory(_RejectedMergeRun):
     """Reattaching recreates a work dir that git does not restore.
 
     The task runs in the ignored ``tmp/`` subdirectory of the repo.
@@ -411,7 +420,6 @@ class TestFailedMergeFromAnIgnoredSubdirectory(_ScriptedRun):
     def setUp(self) -> None:
         super().setUp()
         (self.repo / "tmp").mkdir()
-        self.hook = self.repo / ".git" / "hooks" / "pre-commit"
         self.work_dir_after_failure: str | None = None
         self.work_dir_existed = False
         self.script = [
@@ -431,36 +439,14 @@ class TestFailedMergeFromAnIgnoredSubdirectory(_ScriptedRun):
     def _write_tracked_file_next_to_tmp(self) -> dict[str, Any]:
         return _write(str(Path(self._agent().work_dir).parent / "g.txt"), "new\n")
 
-    def _install_rejecting_hook(self) -> dict[str, Any]:
-        self.hook.write_text(
-            "#!/bin/sh\ncase \"$(git symbolic-ref --short HEAD)\" in kiss/wt-*) exit 0;; esac\n"
-            "echo rejected >&2\nexit 1\n"
-        )
-        self.hook.chmod(self.hook.stat().st_mode | stat.S_IXUSR)
-        return tool_call_response("commit_and_merge", {})
-
     def _inspect_work_dir_then_remove_hook(self) -> dict[str, Any]:
         self.work_dir_after_failure = self._agent().work_dir
         self.work_dir_existed = Path(self.work_dir_after_failure).is_dir()
         os.unlink(self.hook)
         return tool_call_response("commit_and_merge", {})
 
-    def _run(self) -> None:
-        self.server._run_task({
-            "type": "run",
-            "tabId": "wt-tools-tab",
-            "prompt": f"{_MARKER}: add g.txt from tmp",
-            "model": STANDIN_MODEL,
-            "workDir": str(self.repo / "tmp"),
-            "isParallel": False,
-            "useWebTools": False,
-            "classifyTasks": False,
-            "maxBudget": 5.0,
-            "modelConfig": self.standin.model_config,
-        })
-
     def test_reattached_work_dir_exists(self) -> None:
-        self._run()
+        self._run(work_dir=self.repo / "tmp", prompt="add g.txt from tmp")
         self.assertEqual(len(self.requests), 5, [r[-300:] for r in self.requests])
         (created,) = self.printer.events_of_type("worktree_created")
         self.assertEqual(
@@ -486,56 +472,63 @@ class TestPreserveMarkerDoesNotWaitForRepoLocks(unittest.TestCase):
     fresh process sees it), and this task's run can finish.
     """
 
-    # The marker write runs one ``git rev-parse``, which a loaded Windows
-    # box has taken most of a second to answer.
-    HOLD_SECONDS = 3.0
+    # How long the holder keeps the locks unless the test releases them:
+    # a marker write that waited for a lock returns only after this.
+    HOLD_SECONDS = 60.0
 
     def setUp(self) -> None:
         self.home = IsolatedKissHome(prefix="kiss-preserve-marker-lock-")
+        self.addCleanup(self.home.cleanup)
         self.repo = self.home.repo
         self.agent = ChatSorcarAgent("wt")
         self.agent.work_dir = str(self.repo)
         self.assertIn("Created worktree", self.agent.create_worktree())
+        self.addCleanup(discard_if_pending, self.agent)
 
-    def tearDown(self) -> None:
-        if self.agent._wt is not None:
-            self.agent.discard()
-        self.home.cleanup()
-
-    def _hold_locks(self, released_at: list[float]) -> None:
+    def _hold_locks(
+        self, acquired: threading.Event, release: threading.Event, released: list[bool],
+    ) -> None:
+        """Hold the three locks until *release* is set; record whether it was."""
         config_lock = self.repo / ".git" / "config.lock"
         config_lock.write_text("")
         try:
             with repo_lock(self.repo), _reclaim_process_lock(self.repo):
-                time.sleep(self.HOLD_SECONDS)
-                released_at.append(time.monotonic())
+                acquired.set()
+                released.append(release.wait(self.HOLD_SECONDS))
         finally:
             config_lock.unlink()
 
     def test_marker_is_written_while_the_locks_are_held(self) -> None:
         wt = self.agent._wt
         assert wt is not None
-        released_at: list[float] = []
-        holder = threading.Thread(target=self._hold_locks, args=(released_at,))
+        acquired, release = threading.Event(), threading.Event()
+        # True: the test released the locks; False: the hold timed out.
+        released: list[bool] = []
+        holder = threading.Thread(
+            target=self._hold_locks, args=(acquired, release, released), daemon=True,
+        )
         holder.start()
-        time.sleep(0.1)  # let the holder take the locks first
-        self.agent._mark_unmerged_worktree_preserved()
-        written_at = time.monotonic()
-        marked = GitWorktreeOps.load_preserve_marker(self.repo, wt.branch)
-        durable = subprocess.run(
-            [
-                sys.executable, "-c",
-                "import sys; from pathlib import Path\n"
-                "from kiss.agents.sorcar.git_worktree import GitWorktreeOps\n"
-                "print(GitWorktreeOps.load_preserve_marker(Path(sys.argv[1]), sys.argv[2]))",
-                str(self.repo), wt.branch,
-            ],
-            capture_output=True, text=True, timeout=120,
-        ).stdout.strip()
-        holder.join()
+        try:
+            self.assertTrue(acquired.wait(30), "the holder never took the locks")
+            self.agent._mark_unmerged_worktree_preserved()
+            marked = GitWorktreeOps.load_preserve_marker(self.repo, wt.branch)
+            durable = subprocess.run(
+                [
+                    sys.executable, "-c",
+                    "import sys; from pathlib import Path\n"
+                    "from kiss.agents.sorcar.git_worktree import GitWorktreeOps\n"
+                    "print(GitWorktreeOps.load_preserve_marker(Path(sys.argv[1]), sys.argv[2]))",
+                    str(self.repo), wt.branch,
+                ],
+                capture_output=True, text=True, timeout=120,
+            ).stdout.strip()
+        finally:
+            release.set()
+            holder.join(30)
+        self.assertFalse(holder.is_alive(), "the lock holder never ended")
+        self.assertEqual(released, [True], "the marker write waited for the held locks")
         self.assertTrue(marked)
         self.assertEqual(durable, "True")
-        self.assertLess(written_at, released_at[0])
 
 
 class TestEmptyWorktreeIsDiscarded(_ScriptedRun):
@@ -560,6 +553,50 @@ class TestEmptyWorktreeIsDiscarded(_ScriptedRun):
         self.assertEqual(list((self.repo / ".kiss-worktrees").iterdir()), [])
         self.assertEqual(run_git(self.repo, "branch", "--list", "kiss/wt-*").stdout.strip(), "")
         self.assertEqual(self.printer.events_of_type("worktree_done"), [])
+
+    def _link_the_lock_then_finish(self) -> dict[str, Any]:
+        """Put a link where the repository's lock file goes, then end the task."""
+        lock = self.repo / ".git" / "kiss-reclaim.lock"
+        lock.unlink(missing_ok=True)
+        os.symlink(self.home.tmpdir / "elsewhere", lock)
+        return finish_response("nothing written")
+
+    def _press_discard(self) -> tuple[bool, str]:
+        """Press the page's Discard for the tab; return what the tab is told."""
+        self.server._handle_command(
+            {"type": "worktreeAction", "action": "discard", "tabId": "wt-tools-tab"}
+        )
+        result = self.printer.events_of_type("worktree_result")[-1]
+        return result["success"], result["message"]
+
+    @posix_only("a link at the lock file's name is refused where a descriptor names its folder")
+    def test_refused_discard_is_told_to_the_tab(self) -> None:
+        """The tab is told of a discard the lock refused, in the words of its Discard button.
+
+        The worktree stays, a resume of the session is told the same
+        and goes on, and the button drops the worktree once the link is
+        gone.  Old code: the refusal was logged, nothing was broadcast,
+        and it ended the resume.
+        """
+        self.script = [tool_call_response("create_worktree", {}), self._link_the_lock_then_finish]
+        self._run()
+        (created,) = self.printer.events_of_type("worktree_created")
+        told = self.printer.events_of_type("worktree_result")
+        self.assertEqual(
+            [(r["action"], r["success"], r["branch"], r["tabId"]) for r in told],
+            [("discard", False, created["branch"], "wt-tools-tab")],
+        )
+        self.assertIn("kiss-reclaim.lock", told[0]["message"])
+        self.assertTrue(Path(created["worktreeDir"]).is_dir())
+        self.assertEqual(self._press_discard(), (False, told[0]["message"]))
+        self.server._emit_pending_worktree("wt-tools-tab")
+        resumed = self.printer.events_of_type("worktree_result")[2:]
+        self.assertEqual(
+            [(r["action"], r["success"], r["branch"], r["message"]) for r in resumed],
+            [("discard", False, created["branch"], told[0]["message"])],
+        )
+        os.unlink(self.repo / ".git" / "kiss-reclaim.lock")
+        self.assertEqual(self._press_discard(), (True, f"Discarded branch '{created['branch']}'."))
 
 
 class TestToolWiring(unittest.TestCase):

@@ -245,6 +245,16 @@ function testPlainUrlsInResultAreLinks() {
     `<p>\u201c${pr}\u201d. \u2018${pr}\u2019, \u00ab${pr}\u00bb and ${pr}\u2026</p>`,
   );
   assert.deepStrictEqual(resultLinks(win), [[pr, pr], [pr, pr], [pr, pr], [pr, pr]]);
+  // A long run of unmatched closers is trimmed in one pass, not one
+  // scan of the address per bracket (which froze the page).  The budget
+  // is this process's CPU time, which a loaded host does not inflate as
+  // it does wall time; the scan per bracket took billions of steps here.
+  const began = process.cpuUsage();
+  sendResult(win, `<p>${pr}(a)${')]}'.repeat(30000)}.</p>`);
+  assert.deepStrictEqual(resultLinks(win), [[pr + '(a)', pr + '(a)']]);
+  const used = process.cpuUsage(began);
+  const cpuMs = (used.user + used.system) / 1000;
+  assert.ok(cpuMs < 2000, `trimmed in linear time (${cpuMs} ms of CPU)`);
   win.close();
 }
 

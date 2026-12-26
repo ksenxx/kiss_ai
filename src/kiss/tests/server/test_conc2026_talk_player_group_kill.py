@@ -38,13 +38,14 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 import unittest
 import uuid
 from pathlib import Path
 
+from kiss.core.processes import pid_alive
 from kiss.server import talk_player
 from kiss.server.talk_player import TalkPlayer
+from kiss.tests.conftest import wait_for
 
 MP3_B64 = base64.b64encode(
     b"ID3\x03\x00fake-mp3-frames-" + bytes(range(64))
@@ -67,49 +68,47 @@ def _python_player(path: Path, body: str) -> str:
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(path))}"
 
 
-def _pid_alive(pid: int) -> bool:
-    """Return ``True`` while *pid* exists (signal 0 probe)."""
+def _lines(path: Path) -> list[str]:
+    """Return the newline-terminated lines of *path* (none while it is missing).
+
+    A shell's ``>>`` creates the file before ``echo`` writes to it: a
+    line still being written is not one yet.
+    """
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+        text = path.read_text()
+    except FileNotFoundError:
+        return []
+    return text.splitlines()[: text.count("\n")]
 
 
-def _wait_for(predicate, timeout: float) -> bool:
-    """Poll *predicate* until true or *timeout* seconds elapse."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.05)
-    return False
+def _restore_env(saved: dict[str, str | None]) -> None:
+    """Put the environment variables of *saved* back as they were."""
+    for key, value in saved.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
 
 
 class _EnvMixin(unittest.TestCase):
-    """Save/restore the player env vars around each test."""
+    """Save/restore the player env vars around each test.
+
+    The players' wrappers sleep a minute at most, so a regression that
+    leaves one running costs no more: no test signals a recorded pid,
+    which may name another process by the time the test ends.
+    """
 
     _ENV_KEYS = ("KISS_SORCAR_PLAY_CMD", "KISS_SORCAR_PLAY_TIMEOUT")
 
     def setUp(self) -> None:
-        """Snapshot the playback environment overrides."""
-        self._saved = {k: os.environ.get(k) for k in self._ENV_KEYS}
-        self._stray_pids: list[int] = []
+        """Restore the playback environment overrides after every other cleanup."""
+        self.addCleanup(_restore_env, {k: os.environ.get(k) for k in self._ENV_KEYS})
 
-    def tearDown(self) -> None:
-        """Restore the environment and reap any surviving children."""
-        for key, value in self._saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        for pid in self._stray_pids:
-            try:
-                os.kill(pid, 9)
-            except (ProcessLookupError, PermissionError):
-                pass
+    def _player(self) -> TalkPlayer:
+        """Return a new player, shut down (its playing group ended) when the test ends."""
+        player = TalkPlayer()
+        self.addCleanup(player.shutdown)
+        return player
 
 
 @unittest.skipUnless(os.name == "posix", "process groups are POSIX-only")
@@ -130,7 +129,7 @@ class TalkPlayerGroupKillTest(_EnvMixin):
         script = tmp / "hanging_player.sh"
         _write_script(
             script,
-            f"sleep 300 &\n"
+            f"sleep 60 &\n"
             f"echo $! >> {shlex.quote(str(pids))}\n"
             f"echo run >> {shlex.quote(str(runs))}\n"
             f"wait\n",
@@ -138,20 +137,19 @@ class TalkPlayerGroupKillTest(_EnvMixin):
         os.environ["KISS_SORCAR_PLAY_CMD"] = shlex.quote(str(script))
         os.environ["KISS_SORCAR_PLAY_TIMEOUT"] = "1"
 
-        player = TalkPlayer()
+        player = self._player()
         player.play(
             {"talkId": uuid.uuid4().hex, "text": "", "audioB64": MP3_B64}
         )
         self.assertTrue(
-            _wait_for(pids.exists, 10.0), "wrapper never started"
+            wait_for(lambda: bool(_lines(pids)), 10.0), "wrapper never started"
         )
-        grandchild = int(pids.read_text().splitlines()[0])
-        self._stray_pids.append(grandchild)
+        grandchild = int(_lines(pids)[0])
 
         # Timeout 1 s + SIGTERM (+5 s SIGKILL grace, unused here:
         # sleep dies on SIGTERM) + slack.
         self.assertTrue(
-            _wait_for(lambda: not _pid_alive(grandchild), 15.0),
+            wait_for(lambda: not pid_alive(grandchild), 15.0),
             "grandchild survived the playback timeout kill — it would "
             "keep the audio device and play over the next clip",
         )
@@ -162,15 +160,9 @@ class TalkPlayerGroupKillTest(_EnvMixin):
             {"talkId": uuid.uuid4().hex, "text": "", "audioB64": MP3_B64}
         )
         self.assertTrue(
-            _wait_for(
-                lambda: runs.exists()
-                and len(runs.read_text().splitlines()) >= 2,
-                20.0,
-            ),
+            wait_for(lambda: len(_lines(runs)) >= 2, 20.0),
             "worker did not play the next clip after a timeout kill",
         )
-        for line in pids.read_text().splitlines():
-            self._stray_pids.append(int(line))
 
     def test_sigkill_escalation_for_term_ignoring_wrapper(self) -> None:
         """A wrapper that traps SIGTERM is SIGKILLed after the grace.
@@ -187,24 +179,23 @@ class TalkPlayerGroupKillTest(_EnvMixin):
             f"trap '' TERM\n"
             f"echo $$ >> {shlex.quote(str(pids))}\n"
             f"i=0\n"
-            f"while [ $i -lt 600 ]; do sleep 1; i=$((i+1)); done\n",
+            f"while [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done\n",
         )
         os.environ["KISS_SORCAR_PLAY_CMD"] = shlex.quote(str(script))
         os.environ["KISS_SORCAR_PLAY_TIMEOUT"] = "1"
 
-        player = TalkPlayer()
+        player = self._player()
         player.play(
             {"talkId": uuid.uuid4().hex, "text": "", "audioB64": MP3_B64}
         )
         self.assertTrue(
-            _wait_for(pids.exists, 10.0), "wrapper never started"
+            wait_for(lambda: bool(_lines(pids)), 10.0), "wrapper never started"
         )
-        wrapper = int(pids.read_text().splitlines()[0])
-        self._stray_pids.append(wrapper)
+        wrapper = int(_lines(pids)[0])
 
         # Timeout 1 s + grace 5 s + slack for the SIGKILL to land.
         self.assertTrue(
-            _wait_for(lambda: not _pid_alive(wrapper), 20.0),
+            wait_for(lambda: not pid_alive(wrapper), 20.0),
             "SIGTERM-ignoring wrapper survived: SIGKILL escalation "
             "never reached its process group",
         )
@@ -229,25 +220,23 @@ class TalkPlayerGroupKillTest(_EnvMixin):
             f"last=$(tail -n 1 {shlex.quote(str(pids))} 2>/dev/null)\n"
             f'[ -n "$last" ] && kill -0 "$last" 2>/dev/null'
             f" && echo $last >> {shlex.quote(str(overlap))}\n"
-            f"sleep 300 &\n"
+            f"sleep 60 &\n"
             f"echo $! >> {shlex.quote(str(pids))}\n",
         )
         os.environ["KISS_SORCAR_PLAY_CMD"] = shlex.quote(str(script))
         os.environ.pop("KISS_SORCAR_PLAY_TIMEOUT", None)
 
-        player = TalkPlayer()
-        self.addCleanup(player.shutdown)
+        player = self._player()
         for _ in range(2):
             player.play({"talkId": uuid.uuid4().hex, "text": "", "audioB64": MP3_B64})
-        _wait_for(lambda: pids.exists() and len(pids.read_text().splitlines()) == 2, 30.0)
-        left = [int(line) for line in pids.read_text().splitlines()]
-        self._stray_pids += left
+        wait_for(lambda: len(_lines(pids)) == 2, 30.0)
+        left = [int(line) for line in _lines(pids)]
         self.assertEqual(len(left), 2, "the two clips never played")
         self.assertFalse(
             overlap.exists(), "the first clip's player still ran when the second clip started"
         )
         self.assertTrue(
-            _wait_for(lambda: not any(map(_pid_alive, left)), 15.0),
+            wait_for(lambda: not any(map(pid_alive, left)), 15.0),
             "a player its wrapper did not wait for outlived the clip",
         )
 
@@ -270,7 +259,7 @@ class TalkPlayerShutdownTest(_EnvMixin):
         record = tmp / "runs"
         script = tmp / "hanging_player.sh"
         _write_script(
-            script, f'sleep 300 &\necho "$$ $! $1" >> {shlex.quote(str(record))}\nwait\n'
+            script, f'sleep 60 &\necho "$$ $! $1" >> {shlex.quote(str(record))}\nwait\n'
         )
         os.environ["KISS_SORCAR_PLAY_CMD"] = shlex.quote(str(script))
         os.environ.pop("KISS_SORCAR_PLAY_TIMEOUT", None)
@@ -280,11 +269,10 @@ class TalkPlayerShutdownTest(_EnvMixin):
         """The wrapper ran once, and neither process nor the clip is left of that run."""
         (line,) = record.read_text().splitlines()
         wrapper, grandchild, clip = line.split(" ", 2)
-        self._stray_pids += [int(wrapper), int(grandchild)]
         self.addCleanup(Path(clip).unlink, missing_ok=True)
-        self.assertFalse(_pid_alive(int(wrapper)), "the playing wrapper outlived its player")
+        self.assertFalse(pid_alive(int(wrapper)), "the playing wrapper outlived its player")
         self.assertTrue(
-            _wait_for(lambda: not _pid_alive(int(grandchild)), 15.0),
+            wait_for(lambda: not pid_alive(int(grandchild)), 15.0),
             "the wrapper's grandchild outlived its player",
         )
         self.assertFalse(os.path.exists(clip), "the temp clip outlived its player")
@@ -298,10 +286,7 @@ class TalkPlayerShutdownTest(_EnvMixin):
         player = talk_player.shared_player()
         for _ in range(2):  # the second clip waits in the queue behind the hung one
             player.play({"talkId": uuid.uuid4().hex, "text": "", "audioB64": MP3_B64})
-        self.assertTrue(
-            _wait_for(lambda: record.exists() and record.read_text().endswith("\n"), 10.0),
-            "wrapper never started",
-        )
+        self.assertTrue(wait_for(lambda: bool(_lines(record)), 10.0), "wrapper never started")
         worker = player._worker
         assert worker is not None
 
@@ -317,12 +302,14 @@ class TalkPlayerShutdownTest(_EnvMixin):
         )
         event = {"talkId": uuid.uuid4().hex, "text": "", "audioB64": MP3_B64}
         self.assertTrue(player.play(event))
+        # Its one worker has ended: nothing the shut-down player admits can play.
         self.assertIs(player._worker, worker)
         fresh = talk_player.shared_player()
         self.assertIsNot(fresh, player)
         fresh.play(event)
-        self.assertTrue(_wait_for(played.exists, 10.0), "the fresh shared player never played")
-        time.sleep(0.3)  # a clip the shut-down player had still admitted would play here too
+        self.assertTrue(
+            wait_for(lambda: bool(_lines(played)), 10.0), "the fresh shared player never played"
+        )
         self.assertEqual(played.read_text(), "run\n")
 
     def test_interpreter_exit_ends_the_playing_group(self) -> None:
@@ -369,11 +356,11 @@ class PlayerResolvedOncePerEventTest(_EnvMixin):
         )
         os.environ["KISS_SORCAR_PLAY_CMD"] = first
 
-        player = TalkPlayer()
+        player = self._player()
         queued_first = player.play(
             {"talkId": uuid.uuid4().hex, "text": "", "audioB64": MP3_B64}
         )
-        self.assertTrue(_wait_for(runs.exists, 10.0), "first player never started")
+        self.assertTrue(wait_for(lambda: bool(_lines(runs)), 10.0), "first player never started")
         # The worker is busy with the first clip: the second waits in
         # the queue, its player already chosen.
         queued_second = player.play(
@@ -382,7 +369,7 @@ class PlayerResolvedOncePerEventTest(_EnvMixin):
         os.environ["KISS_SORCAR_PLAY_CMD"] = second
         gate.write_text("go")
         self.assertTrue(
-            _wait_for(lambda: len(runs.read_text().splitlines()) >= 2, 20.0),
+            wait_for(lambda: len(_lines(runs)) >= 2, 20.0),
             "the second clip never played",
         )
         self.assertEqual(runs.read_text().split(), ["first", "first"])
@@ -393,8 +380,9 @@ class PlayerResolvedOncePerEventTest(_EnvMixin):
         tmp = Path(self.enterContext(_tempdir()))
         runs = tmp / "invocations.log"
         script = _python_player(tmp / "player.py", f"open({str(runs)!r}, 'a').write('run\\n')\n")
+        last = _python_player(tmp / "last.py", f"open({str(runs)!r}, 'a').write('last\\n')\n")
         os.environ["KISS_SORCAR_PLAY_CMD"] = "'unterminated"  # malformed: no player
-        player = TalkPlayer()
+        player = self._player()
         event = {"talkId": uuid.uuid4().hex, "text": "", "audioB64": MP3_B64}
         self.assertFalse(player.play(event))
         self.assertFalse(player.play({"talkId": uuid.uuid4().hex, "text": ""}))
@@ -403,11 +391,17 @@ class PlayerResolvedOncePerEventTest(_EnvMixin):
         # remembered as spoken.
         os.environ["KISS_SORCAR_PLAY_CMD"] = script
         self.assertTrue(player.play(event))
-        self.assertTrue(_wait_for(runs.exists, 10.0), "the re-sent talk never played")
         # Spoken once (the browser client's ``spokenTalkIds`` behaviour):
-        # the repeat is accepted but nothing is queued for it.
+        # the repeat is accepted but nothing is queued for it, so the
+        # next talk queued (its own player, chosen at enqueue) plays
+        # right after the first.
         self.assertTrue(player.play(event))
-        self.assertTrue(player._queue.empty())
+        os.environ["KISS_SORCAR_PLAY_CMD"] = last
+        self.assertTrue(player.play({"talkId": uuid.uuid4().hex, "text": "", "audioB64": MP3_B64}))
+        self.assertTrue(
+            wait_for(lambda: "last" in _lines(runs), 10.0), "the queued talks never played"
+        )
+        self.assertEqual(_lines(runs), ["run", "last"])
 
 
 class PlaybackTimeoutEnvTest(_EnvMixin):

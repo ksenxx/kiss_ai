@@ -20,10 +20,10 @@ that its server was started with, is in ``singularity/office/tests/test_ui_slide
 ``test_ui_slides_compose.py`` and ``test_ui_slides_tweak.py``.
 
 Not reached by any test: a model of KISS Sorcar that refuses a question because it has
-pictures (the editor then asks without them, and with them again once another model is
-picked: ``refused`` and ``sees`` of ``slides-model.js``).  Every model that the key of these
-tests reaches takes pictures; the office's tests show the refusal with the model of an
-office that stands alone.
+pictures (the editor then asks that model without them, and shows pictures to another model
+that is picked, also one picked while the refusal was on its way: ``ask`` and ``sees`` of
+``slides-model.js``).  Every model that the key of these tests reaches takes pictures; the
+office's tests show the refusal with the model of an office that stands alone.
 """
 
 from __future__ import annotations
@@ -31,21 +31,28 @@ from __future__ import annotations
 import contextlib
 import functools
 import re
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.sync_api import Frame, Locator, Page, expect
+from playwright.sync_api import BrowserContext, Frame, Locator, Page, expect
 
 from kiss.server import office_ai
-from kiss.tests.conftest import requires_anthropic_api_key
+from kiss.tests.conftest import (
+    goto_retrying_network_change,
+    requires_anthropic_api_key,
+    wait_for,
+)
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     harness,  # noqa: F401  (module fixture used by param name)
 )
+from kiss.tests.webapp.test_content_tab_editing import _dismiss_toasts
 from kiss.tests.webapp.test_office_ai import (
+    ANSWERED,
     MODEL,
     OTHER,
     ROUTER,
@@ -57,13 +64,17 @@ from kiss.tests.webapp.test_office_ai import (
     _office_frame,
     _open_office,
     _spent,
+    _turn,
     _until,
     routers_picked,
 )
 from kiss.tests.webapp.test_office_tab import (
     BIN,
-    login,  # noqa: F401  (fixture of ``office``)
+    USER,
+    hand_over,
+    login,  # noqa: F401  (fixture of ``office``, and used by param name)
     office,  # noqa: F401  (fixture used by param name)
+    the_tile_opens_the_office,
 )
 from kiss.tests.webapp.test_remote_terminal_tab import (
     _open_page,
@@ -76,10 +87,17 @@ pytestmark = [
     pytest.mark.skipif(
         not BIN, reason="needs OFFICE_BIN_DIR: the kiss-relay and kiss-office binaries"
     ),
+    the_tile_opens_the_office,  # every test opens the office from the tile
 ]
 
 PATIENCE = 180_000  # the milliseconds a model has for one request of the user
-STORED_MODEL = "kiss-office-slides-ai-model"  # where the page keeps the model its user chose
+STORED_MODEL = "kiss-office-slides-ai-model"  # what the page keeps the model its user chose as
+# The name under which the page keeps it: after `name`, the workspace and the user of the page.
+OWN = (
+    "(name) => `${name}/${encodeURIComponent(Office.me.workspace)}"
+    "/${encodeURIComponent(Office.me.user)}`"
+)
+SECOND = "cy@example.com"  # whom the machine is signed in as once it has changed hands
 TITLE = "Tea prices in spring"
 # The presentation editor stands, with its assistant.
 EDITOR = "Boolean(window.OfficeSlides && OfficeSlides.ed && OfficeSlides.ed.parts.ai)"
@@ -149,7 +167,8 @@ def _presentation(page: Page, framed: Frame) -> Locator:
 
 def _stored(framed: Frame) -> str | None:
     """The model that the page keeps as its user's choice; None for Sorcar's choice."""
-    kept: str | None = framed.evaluate("(key) => localStorage.getItem(key)", STORED_MODEL)
+    read = f"(name) => localStorage.getItem(({OWN})(name))"
+    kept: str | None = framed.evaluate(read, STORED_MODEL)
     return kept
 
 
@@ -168,9 +187,9 @@ def _pick(framed: Frame, picker: Locator, name: str) -> None:
 
 
 def _asked(op: str, held: dict[str, Any]) -> bool:
-    """Whether the daemon takes the request *op* of the AI bridge: a *matching* of ``Pause`` at
-    ``office_ai.handle``, bound to *op* with ``partial``.  The daemon is slow with that one
-    request, as a busy one is, and with nothing else."""
+    """Whether the daemon takes the request *op* of the AI bridge: a *matching* of ``Pause``
+    at ``office_ai.handle``, bound to *op* with ``partial``.  The daemon is slow with that
+    one request, as a busy one is, and with nothing else."""
     return bool(held["cmd"].get("op") == op)
 
 
@@ -178,6 +197,41 @@ def _slow(op: str) -> Pause:
     """The daemon held where it takes the first request *op* of the AI bridge, until it is
     released or the block is left."""
     return Pause(office_ai.handle.__code__, functools.partial(_asked, op))
+
+
+# Counts in `pieces` the pieces of an answer that the office's frame has been sent.
+PIECES_SEEN = """() => {
+  window.pieces = 0;
+  addEventListener('message', ({data}) => {
+    pieces += Boolean(data && data.kissOfficeAi === 1 && data.type === 'text');
+  });
+}"""
+
+
+def _piece_by_piece(
+    sent: list[None], go: threading.Event, turn: threading.Semaphore, frame_locals: dict[str, Any]
+) -> bool:
+    """Let the daemon send a piece of a model's answer only on its *turn* (60 s at most), until
+    *go* is set, and count in *sent* the pieces let go: a *matching* of ``Pause`` at
+    ``office_ai._reply``, bound with ``partial``.  It never pauses: every piece waits."""
+    if frame_locals["event"] == "text" and not go.is_set():
+        turn.acquire(timeout=60)
+        sent.append(None)
+    return False
+
+
+def _has(sent: list[None], count: int) -> bool:
+    """Whether *sent* has *count* items: a predicate of ``wait_for``, bound with ``partial``."""
+    return len(sent) >= count
+
+
+# How many elements of the frame the CSS selector `css` names while the office still waits
+# for the answer to its hello, counted in the task that saw it wait; null once it has its
+# answer or gave up (after HELLO_MS of ai.js).
+GREETING = """(css) => Promise.race([
+  Office.ai.ready.then(() => null),
+  new Promise((done) => setTimeout(() => done(document.querySelectorAll(css).length))),
+])"""
 
 
 def _send(page: Page, panel: Locator, text: str) -> None:
@@ -192,6 +246,30 @@ def _ask(page: Page, framed: Frame, panel: Locator, text: str) -> Locator:
     _send(page, panel, text)
     _until(framed, IDLE)
     return panel.locator(".sl-ai-thread")
+
+
+def _next_user(
+    context: BrowserContext,
+    harness: ExplorerHarness,
+    office: str,
+    login: Path,
+    user: str,
+    tmp_path: Path,
+) -> tuple[Page, Frame]:
+    """Sign the machine in as *user*, who opens the Sorcar page and its Office tab in the
+    browser *context* that the user before left: the page and the office's frame.  The
+    office is at the address it had for the user before, so the browser keeps what its
+    pages store in the place where it kept that user's.  The relay, whose state is under
+    *tmp_path*, knows the machine as *user*'s from then on: the office opens on a machine's
+    word for its owner alone."""
+    hand_over(tmp_path, login, user)
+    page = context.new_page()
+    goto_retrying_network_change(page, harness.base_url + "/")
+    page.wait_for_selector("#task-input", state="visible", timeout=30000)
+    _dismiss_toasts(page)
+    framed = _office_frame(page, office)
+    assert framed.evaluate("Promise.all([Office.ai.ready, Office.me.user])") == [True, user]
+    return page, framed
 
 
 def test_a_question_about_a_slide_is_answered_by_the_model_that_sorcar_would_take(
@@ -272,7 +350,7 @@ def test_a_model_that_sorcar_offers_no_more_gives_way_to_sorcars_choice(
         with routers_picked(tmp_path, ROUTERS):
             context, page, framed = _open_office(browser, harness, office)
             stack.callback(context.close)
-            keep = "(key) => localStorage.setItem(key, 'a-model-of-last-year')"
+            keep = f"(name) => localStorage.setItem(({OWN})(name), 'a-model-of-last-year')"
             framed.evaluate(keep, STORED_MODEL)
             panel = _presentation(page, framed)
             picker = panel.get_by_role("button", name="Model of the assistant")
@@ -320,6 +398,55 @@ def test_a_model_chosen_while_sorcar_refuses_the_one_before_is_kept_and_asked(
         assert _stored(framed) == MODEL
 
 
+def test_a_model_that_one_user_chose_is_not_the_choice_of_the_next_user_of_the_browser(
+    browser,
+    harness: ExplorerHarness,
+    office: str,
+    login: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Two users of one browser reach the office at one address, where the browser keeps what
+    the office's pages store in one place. The first chooses a model and leaves. The machine
+    is signed in as the next, who opens the office in that browser: the panel names the model
+    that Sorcar would take, and a question names none to the daemon, although the browser
+    also held a choice under no user's name, as a page left it before a choice had an
+    owner: nobody reads that one, and it is gone. A choice that the next user makes and takes
+    back is that user's alone: the first, back in that browser, finds the model she chose."""
+    monkeypatch.setenv("KISS_MODEL", OTHER)
+    usual = f"Sorcar\u2019s choice ({OTHER})"
+    context, page, framed = _open_office(browser, harness, office)
+    try:
+        picker = _presentation(page, framed).get_by_role("button", name="Model of the assistant")
+        expect(picker).to_have_text(usual)
+        _pick(framed, picker, MODEL)
+        page.close()
+        page, framed = _next_user(context, harness, office, login, SECOND, tmp_path)
+        keep = "([key, model]) => localStorage.setItem(key, model)"
+        framed.evaluate(keep, [STORED_MODEL, MODEL])  # nobody's: no user is named with it
+        panel = _presentation(page, framed)
+        picker = panel.get_by_role("button", name="Model of the assistant")
+        expect(picker).to_have_text(usual)
+        assert framed.evaluate("(key) => localStorage.getItem(key)", STORED_MODEL) is None
+        _listen(page, framed)
+        thread = _ask(page, framed, panel, QUESTION)
+        expect(thread).to_contain_text(re.compile("spring", re.I), timeout=PATIENCE)
+        assert _carried(page, framed) == ([""], [OTHER])
+        expect(picker).to_have_text(usual)
+        _pick(framed, picker, MODEL)
+        picker.click()
+        framed.get_by_role("menuitemradio", name=usual, exact=True).click()
+        expect(picker).to_have_text(usual)
+        assert _stored(framed) is None
+        page.close()
+        page, framed = _next_user(context, harness, office, login, USER, tmp_path)
+        picker = _presentation(page, framed).get_by_role("button", name="Model of the assistant")
+        expect(picker).to_have_text(MODEL)
+        assert _stored(framed) == MODEL
+    finally:
+        context.close()
+
+
 def test_what_is_asked_for_before_sorcar_has_answered_for_its_models_waits_for_the_answer(
     browser, harness: ExplorerHarness, office: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -330,21 +457,25 @@ def test_what_is_asked_for_before_sorcar_has_answered_for_its_models_waits_for_t
     presentation. Once the page has answered, the brief is the one that asks a model, and
     says which; and the start strip has the assistant's way to begin."""
     monkeypatch.setenv("KISS_MODEL", MODEL)
-    context, page = _open_page(browser, harness)
+    # A setup slower than the office's wait (a busy machine) is tried again with a new page:
+    # the office has given up on the hello then, and its answer would not change it.
+    for _attempt in range(3):
+        context, page = _open_page(browser, harness)
+        try:
+            framed = _made_before_hello(page, office)
+        except BaseException:
+            context.close()
+            raise
+        if framed is not None:
+            break
+        context.close()
+    else:
+        pytest.fail("three setups outlasted the ten seconds the office waits for its hello")
     try:
-        with _slow("hello") as hello:
-            framed = _office_frame(page, office)
-            assert hello.paused.wait(10)
-            _made(page, framed)
-            strip = framed.locator(".sl-tools-strip-row")
-            panel = framed.locator(".sl-ai")
-            form = panel.locator(".sl-ai-form")
-            expect(strip).to_have_count(0)
-            page.keyboard.press("Escape")
-            page.keyboard.press("Control+j")
-            expect(panel).to_be_visible()
-            expect(form).to_have_count(0)
-            assert framed.evaluate("Office.ai.available") is False
+        assert framed is not None
+        strip = framed.locator(".sl-tools-strip-row")
+        panel = framed.locator(".sl-ai")
+        form = panel.locator(".sl-ai-form")
         about = form.locator("textarea")
         expect(about).to_be_focused()
         expect(about).to_have_attribute("placeholder", "A topic, or your notes or an outline")
@@ -360,6 +491,30 @@ def test_what_is_asked_for_before_sorcar_has_answered_for_its_models_waits_for_t
         expect(strip.locator(".sl-btn").filter(has_text="Build from notes")).to_have_count(1)
     finally:
         context.close()
+
+
+def _made_before_hello(page: Page, office: str) -> Frame | None:
+    """Open the office of *page* while the daemon holds its hello, make a presentation and
+    open the assistant, and check that nothing of a model is offered meanwhile; the office's
+    frame once the hello is answered, or None when the office gave up waiting for the answer
+    first (the hello is let go then too): a setup slower than its ten seconds."""
+    with _slow("hello") as hello:
+        framed = _office_frame(page, office)
+        assert hello.paused.wait(10)
+        _made(page, framed)
+        strips = framed.evaluate(GREETING, ".sl-tools-strip-row")
+        if strips is None:
+            return None
+        assert strips == 0
+        page.keyboard.press("Escape")
+        page.keyboard.press("Control+j")
+        expect(framed.locator(".sl-ai")).to_be_visible()
+        forms = framed.evaluate(GREETING, ".sl-ai .sl-ai-form")
+        if forms is None:
+            return None
+        assert forms == 0 and framed.evaluate("Office.ai.available") is False
+    assert not hello.expired
+    return framed if framed.evaluate(ANSWERED.format(promise="Office.ai.ready")) else None
 
 
 def test_an_outline_shows_while_the_model_writes_it_and_stop_ends_the_chat_at_the_daemon(
@@ -391,14 +546,30 @@ def test_an_outline_shows_while_the_model_writes_it_and_stop_ends_the_chat_at_th
         # As many slides as the form offers: the model is still writing when the user stops it.
         form.get_by_role("button", name="Slides", exact=True).click()
         framed.get_by_role("menuitemradio", name="30", exact=True).click()
-        panel.get_by_role("button", name="Draft outline").click()
+        # The pieces of the answer are let go one at a time until two slides show; the next
+        # piece waits at the daemon while the user stops, however fast the model writes.
         rows = panel.locator(".sl-ai-row")
-        expect(rows.nth(1)).to_be_visible(timeout=PATIENCE)
-        panel.locator(".sl-ai-entry .sl-ai-stop button").click()
-        _until(framed, IDLE)
-        said = panel.locator(".sl-ai-note .sl-ai-text").last
-        expect(said).to_have_text("Stopped. Nothing was changed.")
-        assert 2 <= rows.count() < 30
+        sent: list[None] = []
+        go, turn = threading.Event(), threading.Semaphore(0)
+        framed.evaluate(PIECES_SEEN)
+        pieces = functools.partial(_piece_by_piece, sent, go, turn)
+        with Pause(office_ai._reply.__code__, pieces):
+            try:
+                panel.get_by_role("button", name="Draft outline").click()
+                while rows.count() < 2:
+                    let_go = len(sent) + 1
+                    turn.release()
+                    assert wait_for(functools.partial(_has, sent, let_go), PATIENCE / 1000)
+                    _until(framed, f"pieces >= {let_go}")
+                    _turn(framed)
+                panel.locator(".sl-ai-entry .sl-ai-stop button").click()
+                _until(framed, IDLE)
+                said = panel.locator(".sl-ai-note .sl-ai-text").last
+                expect(said).to_have_text("Stopped. Nothing was changed.")
+                assert 2 <= rows.count() < 30
+            finally:
+                go.set()
+                turn.release(1000)
         assert _chats_settle_at(0, 10)
     finally:
         context.close()

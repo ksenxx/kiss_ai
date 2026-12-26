@@ -41,11 +41,10 @@ const {
   makePage: makeHarnessPage,
   makeRunner,
   send,
-  sleep,
   click,
   key,
   byId,
-  showPane,
+  showApp,
   ofType,
   menuItem,
   all,
@@ -60,8 +59,9 @@ const {
   pinWorkspace,
 } = require('./ui_antipattern_harness');
 
-const {test, report} = makeRunner();
+// The runner closes the pages a test built when it has ended.
 const pages = [];
+const {test, report} = makeRunner({windows: pages});
 
 function makePage() {
   const page = makeHarnessPage();
@@ -170,7 +170,7 @@ async function main() {
   await test("F1: an earlier job editor's success keeps the newer editor waiting", () => {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
-    showPane(win, 'meta-schedule-tab');
+    showApp(win, 'schedule');
     const jobs = [job('a'), job('b')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -242,7 +242,7 @@ async function main() {
   await test('F1: the same job saved, cancelled, re-opened and saved again', () => {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
-    showPane(win, 'meta-schedule-tab');
+    showApp(win, 'schedule');
     const jobs = [job('a')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -293,7 +293,7 @@ async function main() {
   await test('F1: job update replies arriving out of order answer their own editors', () => {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
-    showPane(win, 'meta-schedule-tab');
+    showApp(win, 'schedule');
     const jobs = [job('slow'), job('quick')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -343,6 +343,7 @@ async function main() {
   await test('2026-11-04 W2 F1: a form is locked while its save is in flight', () => {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
+    showApp(win, 'schedule');
     send(win, {type: 'cronJobs', jobs: [job('a')]});
     const list = byId(win, 'meta-schedule-list');
     click(win, list.querySelector('.sidebar-item-edit'));
@@ -378,7 +379,7 @@ async function main() {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
     setupMachines(win);
-    showPane(win, 'meta-schedule-tab');
+    showApp(win, 'schedule');
     send(win, {type: 'cronJobs', jobs: [job('a')]});
     const list = byId(win, 'meta-schedule-list');
     let form = editJob(win, 0);
@@ -415,7 +416,7 @@ async function main() {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
     setupMachines(win);
-    showPane(win, 'meta-schedule-tab');
+    showApp(win, 'schedule');
     const jobs = [job('a')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -478,7 +479,7 @@ async function main() {
     const {win, posted} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
     setupMachines(win);
-    showPane(win, 'meta-schedule-tab');
+    showApp(win, 'schedule');
     const jobs = [job('a')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -526,6 +527,7 @@ async function main() {
   await test('F1: a disconnect releases the pending saves', () => {
     const {win} = makePage();
     send(win, {type: 'daemonStatus', connected: true});
+    showApp(win, 'schedule');
     const jobs = [job('a')];
     send(win, {type: 'cronJobs', jobs});
     const list = byId(win, 'meta-schedule-list');
@@ -811,34 +813,28 @@ async function main() {
       text: 'foo.py:1: TODO',
       count: 1,
     });
-    const result = win._testApi.openTabs().find(t => t.isContentTab);
+    const result = win._testApi
+      .openTabs()
+      .find(t => t.isContentTab && t.title === 'Search: TODO');
     assert.ok(result, 'the search result tab opened');
     assert.strictEqual(result.rootId, owner, 'in the owning chat');
     assert.strictEqual(win._testApi.getActiveTabId(), current);
   });
 
   await test('F6: a result landing after a chat switch opens in the background', () => {
-    // Stacked layout: a search asked in chat A whose reply lands once
-    // chat B is on screen opens its tab in A's group without taking the
-    // screen from B (as a file of a background task does); the same
-    // reply with A still on screen shows it, and so does one asked for
-    // on A's result while that is on screen, whichever chat it was
-    // reached from.
+    // On a phone, Explorer takes the place of chat A. A reply while
+    // chat B is on screen opens in A's group without taking the screen
+    // from B. With A or one of its results on screen it shows at once,
+    // whichever chat the result was reached from.
     const page = makeHarnessPage({narrow: true});
     pages.push(page.win);
     const {win, posted} = page;
-    // The stacked remote lists the Explorer only while its drawer is
-    // open, and a row of a closed drawer is out of reach (inert): it
-    // asks nothing.
-    const openDrawer = () => {
-      if (!byId(win, 'meta-panel').classList.contains('open'))
-        click(win, byId(win, 'meta-drawer-btn'));
-    };
-    openDrawer();
-    openExplorer(win, posted, [{name: 'src', path: WD + '/src', isDir: true}]);
     const owner = win._testApi.getActiveTabId();
+    openExplorer(win, posted, [{name: 'src', path: WD + '/src', isDir: true}]);
+    const explorer = win._testApi.getActiveTabId();
+    assert.notStrictEqual(explorer, owner, 'Explorer took the screen');
     const search = (query = 'TODO') => {
-      openDrawer();
+      win._testApi.switchToTab(explorer);
       runMenuItem(win, explorerRow(win, WD + '/src'), 'Find in Folder...');
       const input = questionInput(question(win, 'find-in-folder'));
       input.value = query;
@@ -858,7 +854,9 @@ async function main() {
     win._testApi.createNewTab();
     const current = win._testApi.getActiveTabId();
     reply(late);
-    const result = win._testApi.openTabs().find(t => t.isContentTab);
+    const result = win._testApi
+      .openTabs()
+      .find(t => t.isContentTab && t.title === 'Search: TODO');
     assert.ok(result, 'the result tab opened');
     assert.strictEqual(result.rootId, owner, "in A's group");
     assert.strictEqual(
@@ -866,23 +864,25 @@ async function main() {
       current,
       "BUG: chat A's late result took the screen from chat B",
     );
+    const repeated = search();
     win._testApi.switchToTab(owner);
-    reply(search());
+    reply(repeated);
     assert.strictEqual(
       win._testApi.getActiveTabId(),
       result.id,
       'a result for the chat on screen shows',
     );
+    const next = search('FIXME');
     win._testApi.switchToTab(current);
     win._testApi.switchToTab(result.id);
-    reply(search('FIXME'));
+    reply(next);
     const shown = win._testApi
       .openTabs()
       .find(t => t.id === win._testApi.getActiveTabId());
     assert.strictEqual(
       shown.title,
       'Search: FIXME',
-      "a result asked for on A's result, reached from chat B, shows",
+      "a reply while A's result, reached from chat B, is on screen shows",
     );
   });
 
@@ -904,6 +904,7 @@ async function main() {
       runMenuItem(win, openScm(win, posted), 'Open Changes');
       const req = ofType(posted, 'gitShow').pop();
       assert.strictEqual(req.tabId, 'a1', 'setup: chat A asked');
+      const scm = byId(win, 'source-control-app').closest('.kapp-tab-view');
       send(win, {type: 'tabs_state', tabs: tabsOf('b1')});
       assert.ok(
         !win._testApi.openTabs().some(t => t.id === 'a1'),
@@ -922,9 +923,12 @@ async function main() {
           reply,
         ),
       );
-      assert.strictEqual(
-        win._testApi.openTabs().filter(t => t.isContentTab).length,
-        0,
+      assert.deepStrictEqual(
+        Array.from(
+          win._testApi.openTabs().filter(t => t.isContentTab),
+          t => t.id,
+        ),
+        [scm.dataset.tabId],
         'BUG: a closed chat opened a result tab (' +
           (reply.mode || 'patch') +
           ')',
@@ -1035,8 +1039,6 @@ async function main() {
   });
 
   report('audit1101_W2_sidebar_reply_owners');
-  await sleep(0);
-  for (const win of pages) win.close();
 }
 
 main().catch(err => {

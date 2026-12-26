@@ -34,13 +34,12 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import make_capturing_server
+from kiss.tests.server.conftest import join_run_workers, make_capturing_server
 from kiss.tests.server.pause import Pause
 
 
@@ -132,12 +131,18 @@ class TestRunStartWindowPromptLoss(unittest.TestCase):
     """
 
     def setUp(self) -> None:
+        self._earlier_threads = set(threading.enumerate())
         self.tmpdir = tempfile.mkdtemp(prefix="kiss-bughunt2-race-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(agent_state.agent_states.clear)
+        # Runs first: no worker outlives the test into the cleanups above.
+        self.addCleanup(join_run_workers, self._earlier_threads)
         self.server, self.events = make_capturing_server()
 
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _join_submit(self, thread: threading.Thread) -> None:
+        """Join the thread that ran the first submit (it starts the run)."""
+        thread.join(timeout=30)
+        assert not thread.is_alive(), "the first submit never returned"
 
     def test_second_submit_in_start_window_is_queued(self) -> None:
         """The racing prompt must be queued as a follow-up, not dropped."""
@@ -159,6 +164,8 @@ class TestRunStartWindowPromptLoss(unittest.TestCase):
         )
         with Pause(AgentServer._publish_tabs_state.__code__, bool) as gate:
             t1.start()
+            # Before the worker drain of setUp's cleanups, also on a failure.
+            self.addCleanup(self._join_submit, t1)
             assert gate.paused.wait(timeout=30), "first run never published its tab"
             second_cmd = dict(first_cmd)
             second_cmd["prompt"] = "bughunt2 follow-up during start window"
@@ -172,7 +179,7 @@ class TestRunStartWindowPromptLoss(unittest.TestCase):
                 "a second concurrent submit passed the busy guard and "
                 "started a second task"
             )
-        t1.join(timeout=30)
+        self._join_submit(t1)
         assert queued == ["bughunt2 follow-up during start window"], (
             "BUG: a submit landing in the run start window "
             "(task_thread assigned, thread not yet started, "
@@ -192,22 +199,15 @@ class TestRunStartWindowPromptLoss(unittest.TestCase):
         # ever draining the queued prompt, so the runner re-submits it
         # as the tab's next run once the first worker has torn down
         # (a message typed during teardown is never dropped).  Wait for
-        # that second run to finish.
-        deadline = time.time() + 30
-        state = None
-        while time.time() < deadline:
+        # that second run to finish: a worker starts the re-run before
+        # it ends, so joining until none is alive covers both.
+        join_run_workers(self._earlier_threads)
+        with self.server._state_lock:
             state = agent_state.find_by_tab(tab_id)
-            if (
-                state is not None
-                and state.task_thread is None
-                and state.last_user_prompt
-                == "bughunt2 follow-up during start window"
-            ):
-                break
-            time.sleep(0.02)
-        assert state is not None and state.task_thread is None, (
-            "the queued prompt was never re-run after the first run ended"
-        )
+            assert state is not None
+            assert state.last_user_prompt == "bughunt2 follow-up during start window", (
+                "the queued prompt was never re-run after the first run ended"
+            )
 
 
 if __name__ == "__main__":

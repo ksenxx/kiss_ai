@@ -38,6 +38,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -51,6 +52,7 @@ import pytest
 import requests
 
 from kiss.agents.third_party_agents import auth_status
+from kiss.agents.third_party_agents._channel_agent_utils import config_file_lock
 from kiss.agents.third_party_agents.whatsapp import whatsapp_sea
 from kiss.agents.third_party_agents.whatsapp.whatsapp_sea import (
     WhatsAppAgent,
@@ -80,7 +82,8 @@ from kiss.tests.agents.third_party_agents.recording_http import (
     recording_server,
 )
 from kiss.tests.agents.third_party_agents.whatsapp_bridge import bridge_server, make_messages_db
-from kiss.tests.server.pause import Pause, on_thread
+from kiss.tests.conftest import is_root
+from kiss.tests.server.pause import Pause, Pauses, on_thread
 
 # ----------------------------------------------------------------------
 # Fixtures and helpers
@@ -181,14 +184,46 @@ def _fake_bridge(repo: Path, body: str = 'echo "Connected to WhatsApp!"\nsleep 6
 
 
 # A process of its own ``KISS_HOME`` that rebuilds the clone ``argv[1]``; it makes the file
-# ``argv[2]`` when the setup is its next step.
+# ``argv[2]`` when it asks for the lock of the clone's setup.
 _REBUILD = (
     "import sys\n"
+    "from pathlib import Path\n"
+    "from kiss.agents.third_party_agents._channel_agent_utils import config_file_lock\n"
     "from kiss.agents.third_party_agents.whatsapp.whatsapp_sea import WhatsAppAgent\n"
+    "from kiss.tests.server.pause import Pause\n"
+    "clone = Path(sys.argv[1]).resolve()\n"
+    "def asks(frame_locals):\n"
+    "    if frame_locals.get('path') == clone:\n"
+    "        open(sys.argv[2], 'w').close()\n"
+    "    return False\n"
     "tools = {tool.__name__: tool for tool in WhatsAppAgent()._get_auth_tools()}\n"
-    "open(sys.argv[2], 'w').close()\n"
-    "print(tools['authenticate_whatsapp'](repo_dir=sys.argv[1], rebuild=True))\n"
+    "with Pause(config_file_lock.__wrapped__.__code__, asks):\n"
+    "    print(tools['authenticate_whatsapp'](repo_dir=sys.argv[1], rebuild=True))\n"
 )
+
+
+def _asks_for_lifecycle_on(
+    thread: threading.Thread, asked: threading.Event, frame_locals: dict[str, Any]
+) -> bool:
+    """Note *thread*'s call for the bridge lifecycle lock: a *matching* of :class:`Pause`."""
+    if threading.current_thread() is thread and frame_locals.get("path") == _bridge_pid_path():
+        asked.set()
+    return False
+
+
+@contextlib.contextmanager
+def _asking_for_the_lifecycle(thread: threading.Thread, pause: Pause) -> Iterator[threading.Event]:
+    """Install *pause* and yield an event set once *thread* asks for the lifecycle lock.
+
+    The call is noted as it enters ``config_file_lock``, before it waits:
+    the test sees the competitor at the lock *pause*'s thread holds
+    instead of timing it.  Leaving the block releases *pause*.
+    """
+    asked = threading.Event()
+    lock_code = config_file_lock.__wrapped__.__code__  # type: ignore[attr-defined]
+    noting = Pause(lock_code, functools.partial(_asks_for_lifecycle_on, thread, asked))
+    with Pauses(pause, noting):
+        yield asked
 
 
 @pytest.fixture()
@@ -270,6 +305,15 @@ class TestQRExtraction:
         assert "background:#000" in html and "color:#fff" in html
         assert "Linked devices" in html
         assert "http-equiv='refresh'" in html
+        # A rewrite replaces the page whole: a reload that opened it before reads the old page.
+        # Windows refuses to replace a file a reader holds open, so it only rewrites.
+        if os.name == "posix":
+            with page.open(encoding="utf-8") as reload:
+                _write_qr_html("another code")
+                assert reload.read() == html
+        else:
+            _write_qr_html("another code")
+        assert "another code" in page.read_text(encoding="utf-8")
 
 
 # ----------------------------------------------------------------------
@@ -449,6 +493,38 @@ class TestDatabaseTools:
         missing = json.loads(db_backend.get_whatsapp_message_context("zzz"))
         assert missing["ok"] is False
 
+    def test_reads_order_by_instant_across_utc_offsets(self, tmp_path: Path) -> None:
+        """The bridge stores local time with its offset: the tools order by the instant.
+
+        As text every time below sorts the other way round from its instant.
+        """
+        rows = [
+            ("old", _ALICE, _ALICE, "09:50 UTC", "2026-09-10 15:50:00+06:00", 0, ""),
+            ("new", _ALICE, _ALICE, "10:15 UTC", "2026-09-10 15:45:00+05:30", 0, ""),
+            ("g", _GROUP, _ALICE, "10:40 UTC", "2026-09-10 10:40:00+00:00", 0, ""),
+        ]
+        chats = [
+            (_ALICE, "Alice", "2026-09-10 15:45:00+05:30"),
+            (_GROUP, "Family", "2026-09-10 10:40:00+00:00"),
+        ]
+        make_messages_db(tmp_path, chats, rows)
+        backend = WhatsAppChannelBackend(repo_dir=str(tmp_path))
+        listed = json.loads(backend.list_whatsapp_chats())["chats"]
+        assert [(c["name"], c["last_message"]) for c in listed] == [
+            ("Family", "10:40 UTC"),
+            ("Alice", "10:15 UTC"),
+        ]
+        contact_chats = json.loads(backend.get_whatsapp_contact_chats(_ALICE))["chats"]
+        assert [c["name"] for c in contact_chats] == ["Family", "Alice"]
+        last = json.loads(backend.get_whatsapp_last_interaction(_ALICE))["message"]
+        assert last["id"] == "g"
+        messages = json.loads(backend.list_whatsapp_messages(chat_jid=_ALICE))["messages"]
+        assert [m["id"] for m in messages] == ["new", "old"]
+        context = json.loads(backend.get_whatsapp_message_context("old"))
+        assert [m["id"] for m in context["after"]] == ["new"] and context["before"] == []
+        context = json.loads(backend.get_whatsapp_message_context("new"))
+        assert [m["id"] for m in context["before"]] == ["old"] and context["after"] == []
+
     def test_missing_db_reports_pairing_needed(self, tmp_path: Path) -> None:
         backend = WhatsAppChannelBackend(repo_dir=str(tmp_path / "empty"))
         data = json.loads(backend.search_whatsapp_contacts("x"))
@@ -465,9 +541,9 @@ class TestChannelProtocol:
     def test_poll_all_messages_and_cursor(self, db_backend: WhatsAppChannelBackend) -> None:
         messages, cursor = db_backend.poll_messages("", "", limit=10)
         assert [m["id"] for m in messages] == ["m4", "m6", "m1", "m2", "m3", "m5"]
-        # The cursor names the newest row by (timestamp, id), so rows sharing
-        # the newest timestamp are told apart on the next poll.
-        assert cursor == "2026-09-10 11:00:00+00:00|m5"
+        # The cursor names the newest row by its time, id and rowid (its arrival
+        # number), so rows sharing the newest time are told apart on the next poll.
+        assert cursor == "2026-09-10 11:00:00+00:00|m5|5"
 
     def test_poll_filters_by_channel_and_advances_cursor(
         self, db_backend: WhatsAppChannelBackend
@@ -476,13 +552,14 @@ class TestChannelProtocol:
         assert [m["id"] for m in messages] == ["m1", "m2", "m3"]
         # ``user`` is each row's sender, not the chat JID (m2 is the bot's own "me" row).
         assert [m["user"] for m in messages] == [_ALICE, "me", _ALICE]
-        assert cursor == "2026-09-10 10:00:03+00:00|m3"
+        assert cursor == "2026-09-10 10:00:03+00:00|m3|3"
         newer, cursor2 = db_backend.poll_messages(_ALICE, cursor, limit=10)
         assert newer == [] and cursor2 == cursor
-        # A legacy bare-timestamp cursor (persisted before the composite
-        # form) still means "strictly newer than this timestamp".
-        some, _ = db_backend.poll_messages(_ALICE, "2026-09-10 10:00:01+00:00", limit=10)
-        assert [m["id"] for m in some] == ["m2", "m3"]
+        # Cursors of earlier versions, a bare timestamp or ``<timestamp>|<id>``,
+        # still mean "newer than this time" or "than this message".
+        for legacy in ("2026-09-10 10:00:01+00:00", "2026-09-10 10:00:01+00:00|m1"):
+            some, _ = db_backend.poll_messages(_ALICE, legacy, limit=10)
+            assert [m["id"] for m in some] == ["m2", "m3"]
 
     def test_poll_respects_limit_and_media_placeholder(
         self, db_backend: WhatsAppChannelBackend
@@ -526,7 +603,44 @@ class TestChannelProtocol:
         first, cursor = backend.poll_messages("", "0", limit=3)
         second, cursor = backend.poll_messages("", cursor, limit=3)
         assert [m["id"] for m in first + second] == list("abcde")
-        assert cursor == f"{stamp}|e"
+        assert cursor == f"{stamp}|e|5"
+
+    def test_poll_delivers_what_is_stored_after_it_by_instant_and_arrival(
+        self, tmp_path: Path
+    ) -> None:
+        """A message stored after a poll is delivered by the next, whatever its text or id.
+
+        The bridge stores local time with its offset, so a later message can
+        sort below the cursor as text; and WhatsApp ids are random, so a
+        later message of the cursor's second can have the smaller id.
+        """
+        db = make_messages_db(
+            tmp_path,
+            [(_ALICE, "Alice", None)],
+            [("F0AAA", _ALICE, _ALICE, "09:50 UTC", "2026-09-10 15:50:00+06:00", 0, "")],
+        )
+        backend = WhatsAppChannelBackend(repo_dir=str(tmp_path))
+        _, cursor = backend.poll_messages(_ALICE, "", limit=10)
+        later = [
+            ("3EBBB", "09:50 UTC, stored second", "2026-09-10 09:50:00+00:00"),
+            ("0NEW", "10:15 UTC", "2026-09-10 10:15:00+00:00"),
+        ]
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me,"
+                " media_type) VALUES (?, ?, ?, ?, ?, 0, '')",
+                [(msg_id, _ALICE, _ALICE, text, stamp) for msg_id, text, stamp in later],
+            )
+        first, cursor = backend.poll_messages(_ALICE, cursor, limit=1)
+        second, cursor = backend.poll_messages(_ALICE, cursor, limit=1)
+        assert [m["id"] for m in first + second] == ["3EBBB", "0NEW"]
+        assert backend.poll_messages(_ALICE, cursor, limit=10) == ([], cursor)
+        # The first poll of a monitor takes the newest messages by their instant.
+        newest, _ = backend.poll_messages(_ALICE, "0", limit=1)
+        assert [m["id"] for m in newest] == ["0NEW"]
+        # A bare-timestamp cursor compares instants too.
+        since, _ = backend.poll_messages(_ALICE, "2026-09-10 16:00:00+06:00", limit=10)
+        assert [m["id"] for m in since] == ["0NEW"]
 
     def test_poll_without_db_returns_empty(self, tmp_path: Path) -> None:
         backend = WhatsAppChannelBackend(repo_dir=str(tmp_path / "none"))
@@ -683,6 +797,91 @@ class TestRecentMessages:
         backend.messages_db.write_bytes(b"not a database")
         with pytest.raises(sqlite3.DatabaseError, match="not a database"):
             backend.recent_messages(0.0, 10)
+
+
+class TestChat:
+    """The Meetings chat reads the mirror offline and sends through the paired bridge."""
+
+    def test_conversations_by_activity_without_status(self, tmp_path: Path) -> None:
+        channel = "123@newsletter"
+        first = "2026-09-10 03:20:00.75-07:00"
+        second = "2026-09-10 15:50:00.25+05:30"
+        chats = [
+            ("status@broadcast", "Status", "2026-09-11 00:00:00+00:00"),
+            (_ALICE, "Alice", second),
+            (_GROUP, "Family", first),
+            (channel, "News", "2026-09-10 10:19:00+00:00"),
+            (_BOB, None, None),
+        ]
+        post = ("s", "status@broadcast", _ALICE, "my status", first, 0, "")
+        database = make_messages_db(tmp_path, chats, [post])
+        before = database.read_bytes()
+        backend = WhatsAppChannelBackend(repo_dir=str(tmp_path))
+        expected = [
+            {"id": _GROUP, "name": "Family", "kind": "group", "where": "", "time": _epoch(first)},
+            {"id": _ALICE, "name": "Alice", "kind": "direct", "where": "", "time": _epoch(second)},
+            {
+                "id": channel,
+                "name": "News",
+                "kind": "channel",
+                "where": "",
+                "time": _epoch("2026-09-10 10:19:00+00:00"),
+            },
+            {"id": _BOB, "name": "14155550002", "kind": "direct", "where": "", "time": 0.0},
+        ]
+        assert backend.chat_conversations(10) == expected
+        assert backend.chat_conversations(2) == expected[:2]
+        assert backend.chat_messages("status@broadcast", 1) == []
+        assert database.read_bytes() == before
+
+    def test_messages_newest_page_oldest_first_with_contact_names(self, tmp_path: Path) -> None:
+        early = "2026-09-10 15:50:00.25+05:30"
+        late = "2026-09-10 03:20:00.75-07:00"
+        chats = [(_ALICE, "Alice", late), (_GROUP, "Family", late)]
+        rows = [
+            ("old", _GROUP, "555", "no date", None, 0, ""),
+            ("0", _GROUP, None, "no sender", early, 0, ""),
+            ("a", _GROUP, _ALICE, "hello", early, 0, ""),
+            ("c", _GROUP, "me", "thanks", late, 1, ""),
+            ("b", _GROUP, "14155550001", "", late, 0, "image"),
+            ("d", _GROUP, None, None, late, 0, None),
+            ("c", _ALICE, _ALICE, "another chat", late, 0, ""),
+        ]
+        database = make_messages_db(tmp_path, chats, rows)
+        before = database.read_bytes()
+        backend = WhatsAppChannelBackend(repo_dir=str(tmp_path))
+        expected = [
+            {"id": "old", "time": 0.0, "sender": "555", "text": "no date", "mine": False},
+            {"id": "0", "time": _epoch(early), "sender": "", "text": "no sender", "mine": False},
+            {"id": "a", "time": _epoch(early), "sender": "Alice", "text": "hello", "mine": False},
+            {"id": "b", "time": _epoch(late), "sender": "Alice", "text": "[image]", "mine": False},
+            {"id": "c", "time": _epoch(late), "sender": "You", "text": "thanks", "mine": True},
+        ]
+        assert backend.chat_messages(_GROUP, 10) == expected
+        assert backend.chat_messages(_GROUP, 2) == expected[-2:]
+        assert database.read_bytes() == before
+
+    def test_missing_history_raises(self, tmp_path: Path) -> None:
+        backend = WhatsAppChannelBackend(repo_dir=str(tmp_path))
+        with pytest.raises(FileNotFoundError, match="Pair WhatsApp"):
+            backend.chat_conversations(10)
+        with pytest.raises(FileNotFoundError, match="Pair WhatsApp"):
+            backend.chat_messages(_ALICE, 10)
+
+    def test_send_once_with_no_message_in_acknowledgement(self, tmp_path: Path) -> None:
+        with bridge_server({"success": True, "message": "sent"}) as server:
+            backend = WhatsAppChannelBackend(str(tmp_path), server.server_address[1])
+            assert backend.chat_send(_GROUP, "hello\nfamily") is None
+            [request] = server.requests
+            assert (request["method"], request["path"]) == ("POST", "/api/send")
+            assert request["json"] == {"recipient": _GROUP, "message": "hello\nfamily"}
+
+    def test_send_refused(self, tmp_path: Path) -> None:
+        with bridge_server({"success": False, "message": "not on WhatsApp"}) as server:
+            backend = WhatsAppChannelBackend(str(tmp_path), server.server_address[1])
+            with pytest.raises(RuntimeError, match="not on WhatsApp"):
+                backend.chat_send(_BOB, "hello")
+            assert len(server.requests) == 1
 
 
 # ----------------------------------------------------------------------
@@ -911,6 +1110,31 @@ class TestAgentAndAuthTools:
         assert cfg["repo_dir"] == str(tmp_path)
         assert cfg["bridge_port"] == "18042"
 
+    @posix_only
+    def test_authenticate_reports_a_go_that_cannot_start(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A setup command that cannot be started is the tool's JSON error, not an exception.
+
+        A command that outruns its timeout (600 s and more) is the same
+        ``except`` branch; ``run_process_group`` kills its whole group.
+        """
+        bridge = tmp_path / "whatsapp-bridge"
+        bridge.mkdir()
+        (bridge / "main.go").write_text("package main")
+        go = tmp_path / "tools" / "go"
+        go.parent.mkdir()
+        go.write_text(f"#!{tmp_path / 'no-such-interpreter'}\n")
+        go.chmod(0o755)
+        # The only ``go`` of the PATH: a start that fails goes on to the next one there.
+        monkeypatch.setenv("PATH", str(go.parent))
+        result = json.loads(
+            auth_tools(WhatsAppAgent())["authenticate_whatsapp"](repo_dir=str(tmp_path))
+        )
+        assert result["ok"] is False
+        assert result["error"].startswith("Setting up the bridge failed:")
+        assert _config.load() is None
+
     def test_authenticate_clone_failure_reported(self, tmp_path: Path) -> None:
         # A repo path whose parent is an existing *file* makes the
         # `repo.parent.mkdir(...)` before the clone fail; the OSError must
@@ -983,7 +1207,13 @@ class TestAgentAndAuthTools:
             encoding="utf-8",
         )
         _record_bridge(os.getpid())
-        result = json.loads(auth_tools(WhatsAppAgent())["wait_for_whatsapp_pairing"](timeout=3))
+        wait = auth_tools(WhatsAppAgent())["wait_for_whatsapp_pairing"]
+        if os.name == "posix":  # Windows refuses to replace a file a reader holds open
+            with _qr_html_path().open(encoding="utf-8") as reload:
+                result = json.loads(wait(timeout=3))
+                assert _QR_BLOCK in reload.read()  # the page it opened stays whole
+        else:
+            result = json.loads(wait(timeout=3))
         assert result["ok"] is True and "paired" in result["message"]
         assert "linked successfully" in _qr_html_path().read_text(encoding="utf-8")
 
@@ -1099,10 +1329,27 @@ class TestAgentAndAuthTools:
             assert _config.load_metadata() is not None
         assert "Refusing to clear" in message
         assert (tmp_path / "whatsapp-bridge" / "store" / "whatsapp.db").exists()
-        if os.name == "posix" and os.geteuid() != 0:  # where a folder can be closed to its owner
-            # A session paired with nothing saved (the bridge of the default clone) has no
-            # configuration at all: what the tool could not delete is still the answer.
-            _config.clear()
+
+    @posix_only
+    @pytest.mark.skipif(is_root(), reason="root can delete from a folder closed to it")
+    def test_unpairing_without_configuration_answers_what_it_could_not_delete(self) -> None:
+        """A session paired with nothing saved has no configuration at all.
+
+        It is the bridge of the default clone, on the default port, which
+        the test holds refusing (a bridge of the developer's own would
+        answer instead): what the tool could not delete is the answer.
+        """
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as anchor,
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder,
+        ):
+            anchor.bind(("127.0.0.1", 0))
+            anchor.listen(1)
+            try:
+                holder.bind(("127.0.0.1", whatsapp_sea._DEFAULT_BRIDGE_PORT))
+            except OSError:
+                pytest.skip("the default bridge port is in use on this machine")
+            holder.connect(anchor.getsockname())  # every other connect to it is refused
             store = _make_paired_session(WhatsAppChannelBackend().repo_dir).parent
             store.chmod(0o500)
             try:
@@ -1177,16 +1424,17 @@ class TestAgentAndAuthTools:
             answers.append(json.loads(answer)["message"])
 
         threads = [threading.Thread(target=start, daemon=True) for _ in range(2)]
-        held = functools.partial(on_thread, threads[0])
-        with Pause(popen_process_group.__code__, held) as pause:
+        pause = Pause(popen_process_group.__code__, functools.partial(on_thread, threads[0]))
+        with _asking_for_the_lifecycle(threads[1], pause) as asked:
             threads[0].start()
             assert pause.paused.wait(10.0)  # the first is about to launch its bridge
             threads[1].start()
-            threads[1].join(0.5)
+            assert asked.wait(10.0)  # the second waits for the lock the first has
             assert threads[1].is_alive()
             pause.release()
             for thread in threads:
                 thread.join(30.0)
+        assert not any(thread.is_alive() for thread in threads)
         pid = int(launches.read_text(encoding="utf-8"))  # one launch
         assert sorted(answers) == [
             f"Bridge (pid {pid}) is already starting or waiting for its QR scan. Call "
@@ -1251,16 +1499,17 @@ class TestAgentAndAuthTools:
 
         waiter = threading.Thread(target=ask, args=("wait_for_whatsapp_pairing",), daemon=True)
         stopper = threading.Thread(target=ask, args=("stop_whatsapp_bridge",), daemon=True)
-        held = functools.partial(on_thread, waiter)
-        with Pause(whatsapp_sea._owned_bridge_pid.__code__, held) as pause:
+        pause = Pause(whatsapp_sea._owned_bridge_pid.__code__, functools.partial(on_thread, waiter))
+        with _asking_for_the_lifecycle(stopper, pause) as asked:
             waiter.start()
             assert pause.paused.wait(10.0)  # it has read "Connected" and now looks at the bridge
             stopper.start()
-            stopper.join(0.5)
+            assert asked.wait(10.0)  # the stop waits for the lock the look has
             assert stopper.is_alive()
             pause.release()
             for thread in (waiter, stopper):
                 thread.join(30.0)
+        assert not waiter.is_alive() and not stopper.is_alive()
         # The bridge whose log was read was the one that ran; then it was stopped.
         assert answers == {"wait_for_whatsapp_pairing": True, "stop_whatsapp_bridge": True}
 
@@ -1444,13 +1693,14 @@ class TestAgentAndAuthTools:
         (bridge / "main.go").write_text("package main")
         hold, builds = tmp_path / "hold", tmp_path / "builds"
         # A `go` whose build notes its begin and its end, and lasts while `hold` exists:
-        # some 30 seconds at most, so a failed test leaves no build waiting.
+        # some 5 minutes at most, longer than the test waits for both rebuilds to reach
+        # the lock, so a failed test leaves no build waiting.
         go = tmp_path / "tools" / "go"
         go.parent.mkdir()
         go.write_text(
             '#!/bin/sh\n[ "$1" = build ] || exit 0\n'
             f'echo begin >> "{builds}"\nrounds=0\n'
-            f'while [ -e "{hold}" ] && [ $rounds -lt 600 ]; do\n'
+            f'while [ -e "{hold}" ] && [ $rounds -lt 6000 ]; do\n'
             "sleep 0.05\nrounds=$((rounds + 1))\ndone\n"
             f'echo built > "$3"\necho end >> "{builds}"\n'
         )
@@ -1468,18 +1718,21 @@ class TestAgentAndAuthTools:
         rebuilds: list[subprocess.Popen[str]] = []
         try:
             for home in ("one", "two"):
-                at_setup = tmp_path / f"{home}.at-setup"
+                asked = tmp_path / f"{home}.asked"
                 rebuilds.append(
                     subprocess.Popen(
-                        [sys.executable, "-c", _REBUILD, str(tmp_path), str(at_setup)],
+                        [sys.executable, "-c", _REBUILD, str(tmp_path), str(asked)],
                         env={**env, "KISS_HOME": str(tmp_path / home)},
                         stdout=subprocess.PIPE,
                         text=True,
                     )
                 )
-                assert wait_until(at_setup.exists, 60.0)
-            assert wait_until(builds.exists, 30.0)
-            # Both are at the setup: without the lock the second build begins beside the first.
+                assert wait_until(asked.exists, 60.0)
+                if home == "one":
+                    assert wait_until(builds.exists, 60.0)
+            # The second asks for the clone's lock while the first builds under it: without
+            # the lock its build begins beside the first.
+            assert builds.read_text().split() == ["begin"]
             assert not wait_until(second_build_began, 2.0)
         finally:
             hold.unlink(missing_ok=True)
@@ -1488,6 +1741,7 @@ class TestAgentAndAuthTools:
                     rebuild.wait(60.0)
                 except subprocess.TimeoutExpired:
                     rebuild.kill()
+                    rebuild.wait()
         answers = [json.loads(cast(Any, rebuild.stdout).read())["ok"] for rebuild in rebuilds]
         assert answers == [True, True]
         assert builds.read_text().split() == ["begin", "end", "begin", "end"]

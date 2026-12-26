@@ -41,10 +41,8 @@ then verifies that ``_stop_active_agent_tasks`` (a) joins the worker and
 from __future__ import annotations
 
 import gc
-import os
 import queue
 import signal
-import tempfile
 import threading
 import time
 import weakref
@@ -55,28 +53,39 @@ from kiss.agents.sorcar import persistence as _persistence
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
+from kiss.tests.server.conftest import make_unstarted_remote_server
 
 
-def _make_remote_server() -> Any:
-    """Build a :class:`RemoteAccessServer` with no tunnel / sockets bound.
+def _unregister(state: AgentState) -> None:
+    """Take *state* out of the registry, under the id it has by then."""
+    agent_state.unregister(state.task_id, state)
 
-    Constructing the remote server also constructs its owned
-    :class:`AgentServer`, whose ``__init__`` *clears* the process-global
-    ``kiss.server.agent_state`` registry.  Tests must therefore build
-    the remote server FIRST and then run their task through
-    ``remote._agent_server`` so the worker registers into the same
-    registry the shutdown helper later scans — exactly as in production
-    where a single server owns both.
-    """
-    os.environ.setdefault("KISS_WORKDIR", "/tmp")
-    from kiss.server.web_server import RemoteAccessServer
 
-    tmp = tempfile.mkdtemp(prefix="kiss-shutdown-test-")
-    return RemoteAccessServer(
-        use_tunnel=False,
-        url_file=os.path.join(tmp, "url.json"),
-        local_endpoint_file=os.path.join(tmp, "sorcar-local.json"),
-    )
+def _end_run(released: threading.Event, state: AgentState, worker: threading.Thread) -> None:
+    """End the stub run of *state* on *worker*, and its cleanup, before the test is done."""
+    released.set()
+    stop_event = state.stop_event  # a run that ended has dropped it
+    if stop_event is not None:
+        stop_event.set()
+    worker.join(timeout=30)
+    assert not worker.is_alive(), "the task worker outlived its test"
+
+
+def _hold_registry(holds: threading.Event, release: threading.Event) -> None:
+    """Worker body: hold ``STATE_LOCK`` until *release* (30 s at most)."""
+    with agent_state.STATE_LOCK:
+        holds.set()
+        release.wait(timeout=30)
+
+
+def _signal_inside_ws_lock(remote: Any, returned: threading.Event) -> None:
+    """Run the SIGTERM handler as the loop thread would, inside a ``_ws_lock`` section."""
+    with remote._printer._ws_lock:
+        try:
+            remote._handle_shutdown_signal(int(signal.SIGTERM))
+        except KeyboardInterrupt:
+            pass  # No loop is running: the documented fallback.
+        returned.set()
 
 
 def _run_until_stopped(daemon: Any, tab_id: str, admitted: queue.Queue[AgentState]) -> None:
@@ -98,7 +107,7 @@ class TestShutdownStopsActiveTask(TestCase):
         than the ``"Agent Failed Abruptly"`` sentinel.
         """
         tab_id = "shutdown-active-1"
-        remote = _make_remote_server()
+        remote = make_unstarted_remote_server(self)
         daemon = remote._agent_server
         agent = ChatSorcarAgent("Sorcar")
         state = AgentState(
@@ -110,10 +119,11 @@ class TestShutdownStopsActiveTask(TestCase):
         )
         state.user_answer_queue = queue.Queue()
         agent_state.register(state)
-        self.addCleanup(agent_state.agent_states.clear)
+        self.addCleanup(_unregister, state)
 
         captured: dict[str, str] = {}
         entered = threading.Event()
+        released = threading.Event()  # by the test's cleanup only
 
         def fake_run(**kwargs: Any) -> None:
             agent.total_tokens_used = 123
@@ -134,8 +144,10 @@ class TestShutdownStopsActiveTask(TestCase):
             agent._last_task_id = task_id
             captured["id"] = task_id
             entered.set()
+            # Deaf to the stop event, as a wedged LLM call is; the sleep
+            # lets the sweep's KeyboardInterrupt land.
             deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline:
+            while not released.is_set() and time.monotonic() < deadline:
                 time.sleep(0.05)
 
         agent.run = fake_run  # type: ignore[assignment]
@@ -155,6 +167,7 @@ class TestShutdownStopsActiveTask(TestCase):
         )
         state.task_thread = worker
         worker.start()
+        self.addCleanup(_end_run, released, state, worker)
 
         assert entered.wait(timeout=10), "worker never entered agent.run"
         for _ in range(100):
@@ -203,38 +216,30 @@ class TestShutdownStopsActiveTask(TestCase):
         worker waits for the handler's thread, and the daemon never
         shuts down.  The handler must not block on the registry lock.
         """
-        remote = _make_remote_server()
-        printer = remote._printer
-        worker_holds_registry = threading.Event()
-        release_worker = threading.Event()
-        handler_returned = threading.Event()
-
-        def worker() -> None:
-            with agent_state.STATE_LOCK:
-                worker_holds_registry.set()
-                release_worker.wait(timeout=30)
-                printer.broadcast({"type": "status", "running": False, "tabId": "t1"})
-
-        def interrupted_loop_thread() -> None:
-            with printer._ws_lock:
-                assert worker_holds_registry.wait(timeout=10)
-                try:
-                    remote._handle_shutdown_signal(int(signal.SIGTERM))
-                except KeyboardInterrupt:
-                    pass  # No loop is running: the documented fallback.
-                handler_returned.set()
-
-        worker_thread = threading.Thread(target=worker, daemon=True)
-        loop_thread = threading.Thread(target=interrupted_loop_thread, daemon=True)
-        self.addCleanup(worker_thread.join, 5)
-        self.addCleanup(loop_thread.join, 5)
-        worker_thread.start()
-        loop_thread.start()
-        assert worker_holds_registry.wait(timeout=10)
-        release_worker.set()  # The worker now blocks on ``_ws_lock``.
-        assert handler_returned.wait(timeout=5), (
-            "regression: the signal handler blocked on STATE_LOCK while the "
-            "worker holding it waited for the handler thread's _ws_lock"
+        remote = make_unstarted_remote_server(self)
+        holds, release, returned = threading.Event(), threading.Event(), threading.Event()
+        holder = threading.Thread(target=_hold_registry, args=(holds, release), daemon=True)
+        handler = threading.Thread(
+            target=_signal_inside_ws_lock, args=(remote, returned), daemon=True,
+        )
+        # The worker holds the registry for as long as the handler is
+        # given (a broadcasting worker would wait for the handler's
+        # ``_ws_lock``); a handler that waits for the registry returns
+        # only once the worker lets go of it, after the deadline, so
+        # neither thread is left holding a lock.
+        holder.start()
+        try:
+            assert holds.wait(timeout=10)
+            handler.start()
+            in_time = returned.wait(timeout=5)
+        finally:
+            release.set()
+            holder.join(timeout=10)
+        handler.join(timeout=10)
+        assert not holder.is_alive() and not handler.is_alive()
+        assert in_time, (
+            "regression: the signal handler, inside a _ws_lock section, "
+            "blocked on STATE_LOCK held by a worker"
         )
         assert remote._shutdown_initiated
 
@@ -247,7 +252,7 @@ class TestShutdownStopsActiveTask(TestCase):
         worker must already be stopping during that wait, not running on
         unsignalled until the write goes through.
         """
-        remote = _make_remote_server()
+        remote = make_unstarted_remote_server(self)
         stop_event = threading.Event()
         state = AgentState(
             "signalled-before-persist",
@@ -282,7 +287,7 @@ class TestShutdownStopsActiveTask(TestCase):
         interrupted the runs another had admitted and still served, the
         sub-agents of those runs included.
         """
-        stopping, serving = _make_remote_server(), _make_remote_server()
+        stopping, serving = make_unstarted_remote_server(self), make_unstarted_remote_server(self)
         self.addCleanup(agent_state.agent_states.clear)
         admitted: queue.Queue[AgentState] = queue.Queue()
         runs = []
@@ -329,7 +334,7 @@ class TestShutdownStopsActiveTask(TestCase):
         stopped stayed in memory, its printer and its remote server
         with it, for as long as one of its tabs stayed open.
         """
-        remote = _make_remote_server()
+        remote = make_unstarted_remote_server(self)
         self.addCleanup(agent_state.agent_states.clear)
         admitted: queue.Queue[AgentState] = queue.Queue()
         worker = threading.Thread(
@@ -353,5 +358,5 @@ class TestShutdownStopsActiveTask(TestCase):
                 thread = st.task_thread
                 if thread is not None and thread.is_alive():
                     self.skipTest("another test left an active worker running")
-        remote = _make_remote_server()
+        remote = make_unstarted_remote_server(self)
         remote._stop_active_agent_tasks(timeout=1.0)

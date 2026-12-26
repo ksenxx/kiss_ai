@@ -10,12 +10,13 @@ find ``<common>/info/<file>``.  Before the fix it ignored a failed
 so ``ensure_excluded(plain_dir)`` silently created
 ``plain_dir/info/exclude`` — a stray file in a directory that is not a
 repository at all.  The writer now raises ``OSError`` (every caller
-already handles it) and leaves the directory untouched.
+already handles it) and leaves the directory untouched.  The write to a
+real repository is covered by ``test_bughunt6_exclude_nonutf8.py`` and
+``test_worktree_sorcar_agent.py``.
 """
 
 from __future__ import annotations
 
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,16 +35,6 @@ class NonRepoInfoFileTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 GitWorktreeOps.ensure_excluded(plain)
             self.assertEqual(sorted(p.name for p in plain.iterdir()), [])
-
-    def test_ensure_excluded_on_repo_still_writes_exclude(self) -> None:
-        """The happy path is unchanged: a real repo gets the exclude entry."""
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "repo"
-            repo.mkdir()
-            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-            GitWorktreeOps.ensure_excluded(repo)
-            exclude = repo / ".git" / "info" / "exclude"
-            self.assertIn(".kiss-worktrees/", exclude.read_text().splitlines())
 
 
 if __name__ == "__main__":

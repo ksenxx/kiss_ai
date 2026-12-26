@@ -38,11 +38,9 @@ abort path:
 from __future__ import annotations
 
 import asyncio
-import gc
 import json
-import shutil
+import linecache
 import sys
-import tempfile
 import threading
 import time
 import traceback
@@ -52,14 +50,13 @@ from typing import Any
 import pytest
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
-from websockets.sync.client import ClientConnection
 
 from kiss.agents.sorcar import daemon_client
 from kiss.server.task_runner import inject_keyboard_interrupt
-from kiss.tests.local_ws import fake_daemon
+from kiss.tests.local_ws import ThreadedFakeDaemon
 
 
-class _RecordingDaemon:
+class _RecordingDaemon(ThreadedFakeDaemon):
     """A real local-WSS daemon stand-in that records every client command.
 
     Served by :func:`fake_daemon` on an event loop of its own thread, so
@@ -83,28 +80,12 @@ class _RecordingDaemon:
     def __init__(self, mode: str) -> None:
         """Start serving *mode*; returns once the endpoint file is written."""
         self.mode = mode
-        self.endpoint_file = Path(tempfile.mkdtemp(prefix="kiss_cascade_")) / "sorcar-local.json"
         self.commands: list[dict[str, Any]] = []
         self.run_cmd: dict[str, Any] | None = None
         # Set once the recorder saw the client close: every command the
         # client sent before closing is recorded by then.
         self.disconnected = threading.Event()
-        self._ready = threading.Event()
-        self._loop = asyncio.new_event_loop()
-        self._closed = asyncio.Event()
-        self._thread = threading.Thread(
-            target=self._loop.run_until_complete, args=(self._serve(),), daemon=True,
-        )
-        self._thread.start()
-        assert self._ready.wait(10), "the recording daemon never came up"
-
-    async def _serve(self) -> None:
-        """Keep the fake daemon up until :meth:`close`."""
-        async with fake_daemon(
-            self.endpoint_file.parent, self._handle, endpoint_file=self.endpoint_file,
-        ):
-            self._ready.set()
-            await self._closed.wait()
+        super().__init__("kiss_cascade_")
 
     async def _record_commands(self, ws: ServerConnection) -> None:
         """Record every JSON command the client sends on *ws*."""
@@ -169,14 +150,6 @@ class _RecordingDaemon:
             time.sleep(0.02)
         return False
 
-    def close(self) -> None:
-        """Stop serving, close every connection and remove the endpoint folder."""
-        self._loop.call_soon_threadsafe(self._closed.set)
-        self._thread.join(timeout=10)
-        # Before the loop close, which raises if the thread outlived the join.
-        shutil.rmtree(self.endpoint_file.parent, ignore_errors=True)
-        self._loop.close()
-
 
 class TestStopCascadeOnInterrupt:
     """The incident path: parent stopped mid-dispatch → child stopped."""
@@ -213,23 +186,32 @@ class TestStopCascadeOnInterrupt:
         worker = threading.Thread(target=call, daemon=True)
         worker.start()
         try:
-            # Let the client connect and enter its read loop.
-            deadline = time.monotonic() + 5
-            while daemon.run_cmd is None and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert daemon.run_cmd is not None, "client never sent run"
-            time.sleep(0.2)
-            tid = worker.ident
-            assert tid is not None
-            assert inject_keyboard_interrupt(tid) == 1
-            # The abort path ends with ``ws.close()``, whose close
-            # handshake waits up to the library's 10 s close_timeout
-            # when the daemon's loop is slow (a loaded 8-split run).
-            worker.join(timeout=30)
-            assert not worker.is_alive(), (
-                "client wait never aborted; the worker is at:\n"
-                + "".join(traceback.format_stack(sys._current_frames()[tid]))
-            )
+            try:
+                # Let the client connect and enter its read loop.
+                deadline = time.monotonic() + 5
+                while daemon.run_cmd is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert daemon.run_cmd is not None, "client never sent run"
+                tid = worker.ident
+                assert tid is not None
+                deadline = time.monotonic() + 10
+                while not _waits_for_inbox(tid, _inbox_of_run(tid)):
+                    assert time.monotonic() < deadline, "the client never entered its read loop"
+                    time.sleep(0.01)
+                assert inject_keyboard_interrupt(tid) == 1
+            except BaseException:
+                daemon.close()  # end the client's connection before joining it
+                raise
+            finally:
+                # The abort path ends with ``ws.close()``, whose close
+                # handshake waits up to the library's 10 s close_timeout
+                # when the daemon's loop is slow (a loaded 8-split run).
+                worker.join(timeout=30)
+                assert not worker.is_alive(), (
+                    "client wait never aborted; the worker is at:\n"
+                    + "".join(traceback.format_stack(
+                        sys._current_frames().get(worker.ident or 0)))
+                )
             assert isinstance(outcome["exc"], KeyboardInterrupt)
             assert daemon.wait_for_command("stop"), (
                 "the interrupted dispatch never sent a stop for its "
@@ -293,10 +275,11 @@ class TestNoStopOnSuccess:
             )
             assert result.success is True
             assert result.text == "done"
-            assert daemon.wait_for_command("closeTab")
-            assert not any(
-                c.get("type") == "stop" for c in daemon.commands
-            ), "a finished dispatch must not send a stop"
+            # Once the client has gone the recorded commands are final.
+            assert daemon.disconnected.wait(10)
+            assert [c.get("type") for c in daemon.commands] == ["closeTab"], (
+                "a finished dispatch must close its tab and send no stop"
+            )
         finally:
             daemon.close()
 
@@ -327,34 +310,79 @@ class TestConnectionDropStillRaises:
             daemon.close()
 
 
-def _run_capturing(endpoint_file: Path, outcome: dict[str, Any]) -> None:
-    """Run a dispatch with a *cancel* event (0.5 s wakes); store how it ended."""
+def _run_capturing(
+    endpoint_file: Path, outcome: dict[str, Any], cancel: threading.Event,
+) -> None:
+    """Run a dispatch with the *cancel* event (0.5 s wakes); store how it ended."""
     try:
         daemon_client.run(
-            "long child task", endpoint_file=endpoint_file, timeout=60.0,
-            cancel=threading.Event(),
+            "long child task", endpoint_file=endpoint_file, timeout=60.0, cancel=cancel,
         )
         outcome["exc"] = None
     except BaseException as exc:  # noqa: BLE001 — capture for assert
         outcome["exc"] = exc
 
 
-def _new_client_connection(before: list[ClientConnection]) -> ClientConnection:
-    """Return the live websockets client connection not in *before*."""
-    for obj in gc.get_objects():
-        if isinstance(obj, ClientConnection) and all(obj is not old for old in before):
-            return obj
-    raise AssertionError("the client never connected")
-
-
-def _blocked_in_assembler_get(tid: int, assembler: object) -> bool:
-    """Whether thread *tid*'s innermost frame is *assembler*'s ``get``."""
+def _innermost_frames(tid: int) -> list[Any]:
+    """Return the frames of thread *tid*'s stack, innermost first."""
+    frames = []
     frame = sys._current_frames().get(tid)
-    return (
-        frame is not None
-        and frame.f_code.co_name == "get"
-        and frame.f_locals.get("self") is assembler
+    while frame is not None:
+        frames.append(frame)
+        frame = frame.f_back
+    return frames
+
+
+def _inbox_of_run(tid: int) -> Any:
+    """Return the ``_Inbox`` of the ``daemon_client.run`` on thread *tid*, or ``None``."""
+    for frame in _innermost_frames(tid):
+        if frame.f_code is daemon_client.run.__code__:
+            return frame.f_locals.get("inbox")
+    return None
+
+
+def _waits_for_inbox(tid: int, inbox: Any) -> bool:
+    """Whether thread *tid* waits in *inbox*'s ``recv_event``."""
+    return any(
+        f.f_code.co_name == "recv_event" and f.f_locals.get("self") is inbox
+        for f in _innermost_frames(tid)
     )
+
+
+def _pump_blocked_on(assembler: Any) -> bool:
+    """Whether the inbox's frame pump is blocked acquiring *assembler*'s mutex.
+
+    The pump (``_pump_frames``, thread ``sorcar-local-recv``) takes each
+    frame with ``ws.recv()``, whose ``Assembler.get`` acquires the mutex
+    at a ``with self.mutex:`` line; a pump waiting on the frame queue
+    in ``get_next_frame`` instead has not tried the mutex.
+    """
+    for thread in threading.enumerate():
+        frames = _innermost_frames(thread.ident or 0)
+        if (
+            thread.name == "sorcar-local-recv"
+            and frames
+            and frames[0].f_code is type(assembler).get.__code__
+            and frames[0].f_locals.get("self") is assembler
+            and linecache.getline(frames[0].f_code.co_filename, frames[0].f_lineno).strip()
+            == "with self.mutex:"
+        ):
+            return True
+    return False
+
+
+def _pump_meets_run(assembler: Any, tid: int, inbox: Any) -> bool:
+    """Wait up to 0.5 s, the caller holding the mutex, for the pump and the run to meet it.
+
+    False when the pump was waiting on its frame queue as the mutex was
+    taken: no frame reaches it while the mutex is held.
+    """
+    deadline = time.monotonic() + 0.5
+    while not (_pump_blocked_on(assembler) and _waits_for_inbox(tid, inbox)):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 class TestStopWhileReadingAFrame:
@@ -373,40 +401,50 @@ class TestStopWhileReadingAFrame:
     def test_stop_while_waiting_for_the_frame_mutex(self) -> None:
         """The run aborts and sends its ``stop`` though the Stop met the mutex.
 
-        Forces the interleaving with the real objects: the test holds
-        the client connection's assembler mutex until the thread running
-        ``daemon_client.run`` is blocked on it in ``Assembler.get`` (or
-        2 s pass, when only a helper thread reads the socket), injects
-        the Stop into that thread, and releases the mutex.
+        Forces the interleaving with the real objects: the test takes
+        this run's connection from its inbox, holds that connection's
+        assembler mutex until a reader of the connection is blocked on
+        it (the streamed frames keep coming) and the thread running
+        ``daemon_client.run`` waits for its inbox, injects the Stop into
+        that thread, and releases the mutex.
         """
         daemon = _RecordingDaemon(mode="stream")
         outcome: dict[str, Any] = {}
-        before = [o for o in gc.get_objects() if isinstance(o, ClientConnection)]
+        cancel = threading.Event()
         worker = threading.Thread(
-            target=_run_capturing, args=(daemon.endpoint_file, outcome), daemon=True,
+            target=_run_capturing, args=(daemon.endpoint_file, outcome, cancel), daemon=True,
         )
         worker.start()
         try:
-            deadline = time.monotonic() + 5
-            while daemon.run_cmd is None and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert daemon.run_cmd is not None, "client never sent run"
-            assembler = _new_client_connection(before).recv_messages
-            tid = worker.ident
-            assert tid is not None
-            with assembler.mutex:
-                deadline = time.monotonic() + 2
-                while (
-                    not _blocked_in_assembler_get(tid, assembler)
-                    and time.monotonic() < deadline
-                ):
-                    time.sleep(0.01)
-                assert inject_keyboard_interrupt(tid) == 1
-            worker.join(timeout=30)
-            assert not worker.is_alive(), (
-                "the stopped client never finished; the worker is at:\n"
-                + "".join(traceback.format_stack(sys._current_frames()[tid]))
-            )
+            try:
+                deadline = time.monotonic() + 5
+                while daemon.run_cmd is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert daemon.run_cmd is not None, "client never sent run"
+                tid = worker.ident
+                assert tid is not None
+                inbox = _inbox_of_run(tid)
+                assert inbox is not None, "the run never opened its inbox"
+                assembler = inbox.ws.recv_messages
+                deadline = time.monotonic() + 10
+                injected = False
+                while not injected:
+                    assert time.monotonic() < deadline, "the pump and the run never met"
+                    with assembler.mutex:
+                        if _pump_meets_run(assembler, tid, inbox):
+                            assert inject_keyboard_interrupt(tid) == 1
+                            injected = True
+            except BaseException:
+                cancel.set()  # the mutex is released: stop the client, then join it
+                daemon.close()
+                raise
+            finally:
+                worker.join(timeout=30)
+                assert not worker.is_alive(), (
+                    "the stopped client never finished; the worker is at:\n"
+                    + "".join(traceback.format_stack(
+                        sys._current_frames().get(worker.ident or 0)))
+                )
             assert isinstance(outcome["exc"], KeyboardInterrupt)
             assert daemon.wait_for_command("stop")
         finally:

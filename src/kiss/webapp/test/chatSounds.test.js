@@ -42,6 +42,11 @@
 // overrides them for its chats, what their sub-agents ask included;
 // a chat of a registered machine is in no project there either.
 //
+// A phone also gives a short buzz (navigator.vibrate) with a message
+// sent and with a task of the user's that finished, where that sound
+// is on for the chat; a question gives none.  jsdom has no
+// navigator.vibrate: the page is given one that records its calls.
+//
 // The real chat.html + panelCopy.js + api.js + main.js run in jsdom;
 // `Audio` is the recording stub of speech_helpers (jsdom's own play()
 // is unimplemented).  What a browser's own players do with the clips
@@ -58,13 +63,21 @@ const assert = require('assert');
 const harness = require('./simplify2_harness');
 const {makeRunner, toast, toastButton} = require('./ui_antipattern_harness');
 const {installAudio, installRoutedAudio} = require('./speech_helpers');
-const {MACHINES} = require('./settings_helpers');
+const {MACHINES, setBox, otherPageStores} = require('./settings_helpers');
 const {spawnSubagent} = require('./subagent_tab_helpers');
+const {pickProject} = require('./workdir_helpers');
 
 const {send, readyTabId, stubRaf, ofType, plain, flushMicrotasks: settle} = harness;
 // Every page a test builds; the runner closes them when the test has ended.
 const openWindows = [];
 const {test, report} = makeRunner({windows: openWindows});
+// The async tests run one at a time, in the order of the file, after the
+// others: each listens to the rejections of the whole process, and the
+// runner keeps every page open while one runs.
+let inTurn = Promise.resolve();
+function testInTurn(name, fn) {
+  inTurn = inTurn.then(() => test(name, fn));
+}
 
 const URL = '/media/chat-receive.mp3?v=abc123';
 const SEND_URL = '/media/chat-send.mp3?v=abc123';
@@ -76,6 +89,9 @@ const SEND_KEY = 'kissSendSound';
 const FINISH_KEY = 'kissFinishSound';
 // What a browser stored for the one box there was for both sounds.
 const OLD_KEY = 'kissVictorySound';
+// What the browser of a phone says it is.
+const PHONE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1';
 
 /**
  * A chat page with the chat clips configured and the Audio stub
@@ -91,22 +107,29 @@ const OLD_KEY = 'kissVictorySound';
  * players of speech_helpers, which log the speaker they are sent to;
  * `route` is what the browser answers when one is sent to a speaker.
  * `scripts` are the other page scripts it runs: kissSounds.js, which
- * plays the sounds, unless told otherwise.
+ * plays the sounds, unless told otherwise.  `phone` makes the browser
+ * say it is a phone's; `buzzes` is what the page called
+ * navigator.vibrate with, which `vibrate: false` leaves the browser
+ * without.
  */
 function makePage(opts) {
   const {voice = true, audio = true, playResult, url, stored, state, running = true} =
     opts || {};
   const {audioPrefs = false, speaker, route, scripts = ['kissSounds.js']} = opts || {};
+  const {phone = false, vibrate = true} = opts || {};
   let played = [];
+  const buzzes = [];
   const {win, posted, getState} = harness.makePage({
     bodyClass: 'remote-chat',
     url,
+    userAgent: phone ? PHONE_UA : undefined,
     initialState: state,
     extraScripts: (audioPrefs || speaker ? ['audioPrefs.js'] : []).concat(scripts),
     // Names the two scripts for the coverage gates.
     sourceUrl: {'main.js': 'chatsound-main.js', 'kissSounds.js': 'kiss-sounds.js'},
     beforeScripts: w => {
       stubRaf(w);
+      if (vibrate) w.navigator.vibrate = pattern => buzzes.push(pattern);
       if (voice)
         w.__VOICE__ = {
           chatReceiveAudioUrl: URL,
@@ -126,7 +149,7 @@ function makePage(opts) {
   openWindows.push(win);
   const tabId = readyTabId(posted);
   if (running) send(win, {type: 'status', running: true, tabId, taskId: 'task-1'});
-  return {win, posted, played, tabId, getState};
+  return {win, posted, played, tabId, getState, buzzes};
 }
 
 function playedOnce(played, what) {
@@ -235,32 +258,10 @@ test('the copy of a task end sent to a tab viewing the task ends that tab in sil
   assert.strictEqual(viewing().isRunning, false, 'BUG - the copy does not end the viewing tab');
 });
 
-/** Tick or untick the Settings box *id* the way the user does. */
-function setBox(win, id, checked) {
-  const box = win.document.getElementById(id);
-  box.checked = checked;
-  box.dispatchEvent(new win.Event('change', {bubbles: true}));
-}
-
 /** Whether the two Settings boxes are ticked: ["sent", "finished"]. */
 function boxes(win) {
   return ['cfg-send-sound', 'cfg-finish-sound'].map(
     id => win.document.getElementById(id).checked,
-  );
-}
-
-/**
- * Another page of the browser profile stores *value* under *key*: this
- * page hears of it through the `storage` event, as in a browser.
- */
-function otherPageStores(win, key, value) {
-  win.localStorage.setItem(key, value);
-  win.dispatchEvent(
-    new win.StorageEvent('storage', {
-      key,
-      newValue: value,
-      storageArea: win.localStorage,
-    }),
   );
 }
 
@@ -289,23 +290,22 @@ test('the boxes start ticked and follow other pages', () => {
   const {win} = makePage();
   assert.deepStrictEqual(boxes(win), [true, true], 'default on');
   // Another same-origin page unticked "Message sent"...
-  win.localStorage.setItem(SEND_KEY, 'off');
-  win.dispatchEvent(new win.StorageEvent('storage', {key: SEND_KEY, newValue: 'off'}));
+  otherPageStores(win, SEND_KEY, 'off');
   assert.deepStrictEqual(boxes(win), [false, true], 'follows the storage event');
   // ...then "Chat finished".
-  win.localStorage.setItem(FINISH_KEY, 'off');
-  win.dispatchEvent(new win.StorageEvent('storage', {key: FINISH_KEY, newValue: 'off'}));
+  otherPageStores(win, FINISH_KEY, 'off');
   assert.deepStrictEqual(boxes(win), [false, false], 'each box follows its own key');
-  win.dispatchEvent(new win.StorageEvent('storage', {key: 'other', newValue: 'x'}));
+  otherPageStores(win, 'other', 'x');
   assert.deepStrictEqual(boxes(win), [false, false], 'another key changes nothing');
   // It cleared the site's storage: both sounds are back on.
   win.localStorage.clear();
-  win.dispatchEvent(new win.StorageEvent('storage', {key: null}));
+  win.dispatchEvent(
+    new win.StorageEvent('storage', {key: null, storageArea: win.localStorage}),
+  );
   assert.deepStrictEqual(boxes(win), [true, true], 'follows a clear');
   // A page that still has the one box for both, open since before the
   // update, unticks it: no choice was made here for either sound.
-  win.localStorage.setItem(OLD_KEY, 'off');
-  win.dispatchEvent(new win.StorageEvent('storage', {key: OLD_KEY, newValue: 'off'}));
+  otherPageStores(win, OLD_KEY, 'off');
   assert.deepStrictEqual(boxes(win), [false, false], 'follows the one box of an older page');
 });
 
@@ -352,7 +352,7 @@ function gesture(win, type) {
   win.document.dispatchEvent(new win.Event(type, {bubbles: true}));
 }
 
-const last = test('every play() the autoplay policy refuses sounds at the next gesture, in turn', async () => {
+testInTurn('every play() the autoplay policy refuses sounds at the next gesture, in turn', async () => {
   const rejections = [];
   const onRejection = e => rejections.push(e);
   process.on('unhandledRejection', onRejection);
@@ -564,8 +564,7 @@ const last = test('every play() the autoplay policy refuses sounds at the next g
 // here, or on another same-origin page): the deferred queue sounds
 // nothing then, and is dropped with the ones queued after it, so an
 // old finish never plays against the current setting.
-const mutedLate = test('a deferred clip muted before the gesture stays silent', async () => {
-  await last;
+testInTurn('a deferred clip muted before the gesture stays silent', async () => {
   let allowed = false;
   const page = makePage({
     playResult: () =>
@@ -578,8 +577,7 @@ const mutedLate = test('a deferred clip muted before the gesture stays silent', 
   await settle();
   assert.deepStrictEqual(played.map(p => p.playCalls), [1, 1], 'both refused');
   // Muted on another page of this browser profile.
-  win.localStorage.setItem(FINISH_KEY, 'off');
-  win.dispatchEvent(new win.StorageEvent('storage', {key: FINISH_KEY, newValue: 'off'}));
+  otherPageStores(win, FINISH_KEY, 'off');
   assert.deepStrictEqual(boxes(win), [true, false]);
   allowed = true;
   gesture(win, 'pointerdown');
@@ -630,8 +628,7 @@ const mutedLate = test('a deferred clip muted before the gesture stays silent', 
   send(win, {type: 'status', running: true, tabId, taskId: 'task-7'});
   send(win, {type: 'task_done', success: true, tabId});
   await settle();
-  win.localStorage.setItem(SEND_KEY, 'off');
-  win.dispatchEvent(new win.StorageEvent('storage', {key: SEND_KEY, newValue: 'off'}));
+  otherPageStores(win, SEND_KEY, 'off');
   assert.deepStrictEqual(boxes(win), [false, true]);
   allowed = true;
   gesture(win, 'pointerdown');
@@ -646,8 +643,7 @@ const mutedLate = test('a deferred clip muted before the gesture stays silent', 
 // Audit 2026-11-08 (W6 F3): the user agent paused the clip sounding
 // (tab backgrounded, audio focus lost) and no `ended` follows -- the
 // ones queued after it must still sound, as for playTalkAudio.
-const interrupted = test('an interrupted clip passes its turn; a natural end passes it once', async () => {
-  await mutedLate;
+testInTurn('an interrupted clip passes its turn; a natural end passes it once', async () => {
   let allowed = false;
   const page = makePage({
     playResult: () =>
@@ -696,8 +692,7 @@ const interrupted = test('an interrupted clip passes its turn; a natural end pas
 // fetched its emptied source again and passed the turn once more --
 // the third clip sounding over the second.  A rejection of an
 // attempt that is still sounding is a failure as before.
-const pendingPlay = test('the rejection of a retired player\'s pending play() changes nothing', async () => {
-  await interrupted;
+testInTurn('the rejection of a retired player\'s pending play() changes nothing', async () => {
   let allowed = false;
   const page = makePage({
     playResult: player => {
@@ -809,8 +804,7 @@ function finishTask(win, tabId, n) {
   send(win, {type: 'task_done', success: true, tabId, chatId: 'c1'});
 }
 
-const ofProject = test('a project\u2019s own setting overrides this browser\u2019s for the finishes of its chats', async () => {
-  await pendingPlay;
+testInTurn('a project\u2019s own setting overrides this browser\u2019s for the finishes of its chats', async () => {
   let allowed = true;
   let breakNext = false;
   const page = makePage({
@@ -882,8 +876,7 @@ const ofProject = test('a project\u2019s own setting overrides this browser\u201
 // every chat in order, so one that this browser's mute silences can
 // wait ahead of one a project asked for.  The mute takes that player's
 // own turn only: the project's finishes behind it sound, each once.
-const mixedQueue = test('a muted deferred finish does not silence a project\u2019s behind it', async () => {
-  await ofProject;
+testInTurn('a muted deferred finish does not silence a project\u2019s behind it', async () => {
   let allowed = false;
   const page = makePage({
     playResult: () =>
@@ -900,8 +893,7 @@ const mixedQueue = test('a muted deferred finish does not silence a project\u201
   await settle();
   assert.deepStrictEqual(played.map(p => p.playCalls), [1, 1, 1, 1], 'all four refused');
   // Muted on another page of this browser profile.
-  win.localStorage.setItem(FINISH_KEY, 'off');
-  win.dispatchEvent(new win.StorageEvent('storage', {key: FINISH_KEY, newValue: 'off'}));
+  otherPageStores(win, FINISH_KEY, 'off');
   allowed = true;
   gesture(win, 'pointerdown');
   await settle();
@@ -1022,8 +1014,7 @@ function startTask(win, tabId) {
   send(win, {type: 'status', running: true, tabId, taskId: 'task-1'});
 }
 
-const sent = test('each message the composer sends sounds the "sent" clip once', async () => {
-  await mixedQueue;
+testInTurn('each message the composer sends sounds the "sent" clip once', async () => {
   const {win, posted, played, tabId} = makePage({running: false});
   const srcs = () => played.map(p => p.src);
   // Nothing to send, nothing to hear.
@@ -1057,8 +1048,7 @@ const sent = test('each message the composer sends sounds the "sent" clip once',
   assert.strictEqual(played.length, 6, 'not sent, not heard');
 });
 
-const sentMuted = test('a muted browser sends in silence unless the chat\u2019s project asks for the sounds', async () => {
-  await sent;
+testInTurn('a muted browser sends in silence unless the chat\u2019s project asks for the sounds', async () => {
   const {win, played, tabId} = makePage({
     stored: {[SEND_KEY]: 'off', [FINISH_KEY]: 'off'},
     running: false,
@@ -1081,8 +1071,7 @@ const sentMuted = test('a muted browser sends in silence unless the chat\u2019s 
   assert.strictEqual(played.length, 2, 'the project turned them off: ' + JSON.stringify(played));
 });
 
-const sentUnplayable = test('a "sent" clip that cannot play is dropped, without an error', async () => {
-  await sentMuted;
+testInTurn('a "sent" clip that cannot play is dropped, without an error', async () => {
   const rejections = [];
   const onRejection = e => rejections.push(e);
   process.on('unhandledRejection', onRejection);
@@ -1129,8 +1118,72 @@ const sentUnplayable = test('a "sent" clip that cannot play is dropped, without 
   }
 });
 
-const pageMuted = test('the "Mute sounds and speech" button silences the chat sounds, a project\u2019s too, until it is pressed again', async () => {
-  await sentUnplayable;
+// ---- The buzz a phone gives with a chat sound ------------------------------
+
+testInTurn('a phone gives a short buzz with a message sent and with a task of the user\u2019s that finished, where that sound is on for the chat; a question, a replay, a computer and a browser that cannot buzz give none', async () => {
+  // Both sounds on, as a browser starts: felt where they are heard.
+  const {win, tabId, buzzes} = makePage({phone: true, running: false});
+  await typeAndSend(win, 'fix the build');
+  assert.deepStrictEqual(buzzes, [8], 'a task sent');
+  startTask(win, tabId);
+  // A question is heard and is no result: no buzz.  Its answer is a
+  // message sent.
+  ask(win, tabId, 'Which branch?', 'q-1');
+  assert.deepStrictEqual(buzzes, [8], 'a question');
+  await typeAndSend(win, 'main');
+  assert.deepStrictEqual(buzzes, [8, 8], 'an answer');
+  send(win, {type: 'askUserDone', tabId});
+  send(win, {type: 'task_done', success: true, tabId, chatId: 'c1'});
+  assert.deepStrictEqual(buzzes, [8, 8, 8], 'the task finished');
+  // A transcript that is replayed tells nothing new.
+  send(win, {
+    type: 'task_events',
+    tabId,
+    chat_id: 'c1',
+    task_id: '42',
+    task: 'an old task',
+    events: [
+      {type: 'prompt', text: 'an old task'},
+      {type: 'result', text: 'done', success: true},
+      {type: 'task_done', success: true},
+    ],
+  });
+  assert.deepStrictEqual(buzzes, [8, 8, 8], 'a replay');
+  // The chat's project turns its sounds off: neither is felt.
+  putChatInProject(win, 'quiet');
+  await typeAndSend(win, 'one more');
+  finishTask(win, tabId, 2);
+  assert.deepStrictEqual(buzzes, [8, 8, 8], 'the project turned them off');
+
+  // Muted in this browser: no buzz, unless the chat's project asks
+  // for the sounds.
+  const muted = makePage({
+    phone: true,
+    running: false,
+    stored: {[SEND_KEY]: 'off', [FINISH_KEY]: 'off'},
+  });
+  startTask(muted.win, muted.tabId);
+  await typeAndSend(muted.win, 'a message');
+  finishTask(muted.win, muted.tabId, 2);
+  assert.deepStrictEqual(muted.buzzes, [], 'muted here');
+  putChatInProject(muted.win, 'loud');
+  await typeAndSend(muted.win, 'another');
+  finishTask(muted.win, muted.tabId, 3);
+  assert.deepStrictEqual(muted.buzzes, [8, 8], 'the project asks for them');
+
+  // A computer does not buzz, whatever its browser can do; and a
+  // phone whose browser cannot (an iPhone's) sounds as before.
+  const computer = makePage({running: false});
+  const iphone = makePage({phone: true, vibrate: false, running: false});
+  for (const page of [computer, iphone]) {
+    await typeAndSend(page.win, 'a task');
+    finishTask(page.win, page.tabId, 2);
+    assert.deepStrictEqual(page.buzzes, []);
+    assert.deepStrictEqual(page.played.map(p => p.src), [SEND_URL, URL]);
+  }
+});
+
+testInTurn('the "Mute sounds and speech" button silences the chat sounds, a project\u2019s too, until it is pressed again', async () => {
   let allowed = false;
   const {win, played, tabId} = makePage({
     audioPrefs: true,
@@ -1184,8 +1237,7 @@ const pageMuted = test('the "Mute sounds and speech" button silences the chat so
   );
 });
 
-const routed = test('the chat sounds play on the speaker chosen in "Voice and Speech"', async () => {
-  await pageMuted;
+testInTurn('the chat sounds play on the speaker chosen in "Voice and Speech"', async () => {
   const {win, played, tabId} = makePage({speaker: 'spk-headset', running: false});
   startTask(win, tabId);
   await typeAndSend(win, 'a message');
@@ -1335,8 +1387,7 @@ function soundsInProject(page, id, n) {
   return everySoundEvent(page, n);
 }
 
-const eachBox = test('each Settings box mutes its own sound only; both unticked mute all', async () => {
-  await routed;
+testInTurn('each Settings box mutes its own sound only; both unticked mute all', async () => {
   const page = makePage({running: false});
   const {win} = page;
   assert.deepStrictEqual(await everySoundEvent(page, 1), BOTH, 'both boxes ticked');
@@ -1358,8 +1409,7 @@ const eachBox = test('each Settings box mutes its own sound only; both unticked 
   assert.deepStrictEqual(await everySoundEvent(page, 5), BOTH, 'both ticked again');
 });
 
-const oldMute = test('a browser that muted the one box there was starts with both sounds muted', async () => {
-  await eachBox;
+testInTurn('a browser that muted the one box there was starts with both sounds muted', async () => {
   const page = makePage({stored: {[OLD_KEY]: 'off'}, running: false});
   const {win} = page;
   assert.deepStrictEqual(boxes(win), [false, false], 'both boxes start unticked');
@@ -1389,8 +1439,7 @@ const oldMute = test('a browser that muted the one box there was starts with bot
   assert.deepStrictEqual(boxes(noChime.win), [true, false]);
 });
 
-const projectBoxes = test('a project has its say on each sound apart; one saved with the one box keeps it for both', async () => {
-  await oldMute;
+testInTurn('a project has its say on each sound apart; one saved with the one box keeps it for both', async () => {
   const page = makePage({running: false});
   const {win} = page;
   // This browser plays both sounds.  A project that turns one off
@@ -1432,8 +1481,7 @@ const projectBoxes = test('a project has its say on each sound apart; one saved 
   );
 });
 
-const ownSounds = test('a project\u2019s own sound for each, at its own volume, is what its chats play; a sound this page has not got is this browser\u2019s', async () => {
-  await projectBoxes;
+testInTurn('a project\u2019s own sound for each, at its own volume, is what its chats play; a sound this page has not got is this browser\u2019s', async () => {
   const page = makePage({running: false});
   const {played} = page;
   const volumes = () => played.map(p => p.volume);
@@ -1454,13 +1502,6 @@ const ownSounds = test('a project\u2019s own sound for each, at its own volume, 
   assert.deepStrictEqual(await soundsInProject(page, '', 4), BOTH);
   assert.deepStrictEqual(volumes(), [1, 1, 1, 1]);
 });
-
-/** Pick project *id* in the chat header's project drop-down. */
-function pickProject(win, id) {
-  const select = win.document.getElementById('chat-project');
-  select.value = id;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
-}
 
 /** The clips *played* sounded: [its URL, how loud] of each. */
 function sounded(played) {
@@ -1484,8 +1525,7 @@ function goAway(win) {
   return raised;
 }
 
-const ofMachine = test('a new chat sounds as the project picked for it has it, unless its first task goes to a registered machine: that chat is in no project, for its sounds and for what the system tells of it', async () => {
-  await ownSounds;
+testInTurn('a new chat sounds as the project picked for it has it, unless its first task goes to a registered machine: that chat is in no project, for its sounds and for what the system tells of it', async () => {
   // The project picked in the header is the one the first task names.
   const local = makePage({running: false});
   putChatInProject(local.win, '');
@@ -1521,10 +1561,33 @@ const ofMachine = test('a new chat sounds as the project picked for it has it, u
   assert.deepStrictEqual(raised, [
     ['Chat asks a question', 'new chat: Which branch?', 'kiss-chat-' + tabId],
   ]);
+  // Where the pages of the browser agree by Web Locks (which jsdom
+  // has not got: this one answers when the test says), the browser
+  // tells of the other pages later.  A user back at the window by then
+  // is told nothing; one still away is (P261-4).
+  const answers = [];
+  Object.defineProperty(win.navigator, 'locks', {
+    configurable: true,
+    value: {
+      query: () => new Promise(resolve => answers.push(resolve)),
+      request: (name, options, granted) => Promise.resolve(granted({name})),
+    },
+  });
+  const askLate = async (id, back) => {
+    send(win, {type: 'askUserDone', tabId});
+    ask(win, tabId, 'And the tests?', id);
+    win.document.hasFocus = () => back;
+    answers.pop()({held: []});
+    await new Promise(resolve => setTimeout(resolve, 0));
+    win.document.hasFocus = () => false;
+  };
+  await askLate('q-2', true);
+  assert.strictEqual(raised.length, 1, 'BUG - a user back at the window was told on the desktop');
+  await askLate('q-3', false);
+  assert.strictEqual(raised.length, 2, 'a user still away is told');
 });
 
-const ofSubagent = test('what a sub-agent asks, and the answer to it, sound as the project of the chat it works for has them, and the system tells a user who is away of the question as that project has it', async () => {
-  await ofMachine;
+testInTurn('what a sub-agent asks, and the answer to it, sound as the project of the chat it works for has them, and the system tells a user who is away of the question as that project has it', async () => {
   // This browser has a question told on the desktop too, and its user
   // is away from the window whenever the sub-agent asks.
   const page = makePage({stored: {kissDesktopNotices: 'on'}, running: false});
@@ -1635,8 +1698,7 @@ function dismissNotice(win, tabId) {
   );
 }
 
-const told = test('a chat that finishes or fails behind the one on screen is told in a notice that shows it; the one on screen is not', async () => {
-  await ofSubagent;
+testInTurn('a chat that finishes or fails behind the one on screen is told in a notice that shows it; the one on screen is not', async () => {
   const page = twoChats();
   const {win, played, tabId, shown} = page;
   const onScreen = () => win._testApi.getActiveTabId();
@@ -1932,7 +1994,7 @@ test('the Projects page shows a new project this browser\u2019s choices for the 
 // outcome held the ones queued behind it for ever.  A play() that
 // threw was swallowed, and nothing bounded a start whose speaker never
 // answers or whose clip stops loading.
-const stuck = test('a deferred clip whose start has no outcome passes its turn', async () => {
+testInTurn('a deferred clip whose start has no outcome passes its turn', async () => {
   // Refused until the page has had a gesture; then `first` is what
   // the play() of the first player built does.
   let allowed = false;
@@ -1965,30 +2027,24 @@ const stuck = test('a deferred clip whose start has no outcome passes its turn',
   // over; a step of the playback begins that wait again.
   first = () => new Promise(() => {});
   const {win, played} = await twoDeferred();
-  const waits = new Set();
-  const {setTimeout: set, clearTimeout: clear} = win;
-  win.setTimeout = (fn, ms) => {
-    if (ms !== 10000) return set.call(win, fn, ms);
-    waits.add(fn);
-    return fn;
-  };
-  win.clearTimeout = id => {
-    if (!waits.delete(id)) clear.call(win, id);
-  };
+  const timers = harness.recordTimers(win, 10000);
+  const waits = () => timers.filter(t => !t.cleared && !t.fired);
   allowed = true;
   gesture(win, 'pointerdown');
   await settle();
+  const [before] = waits();
   played[0].fire('timeupdate');
-  assert.deepStrictEqual([played.map(p => p.playCalls), waits.size], [[2, 1], 1]);
+  assert.deepStrictEqual([played.map(p => p.playCalls), waits().length], [[2, 1], 1]);
+  assert.ok(before.cleared, 'the step of the playback ends the wait begun with the start');
   // What is heard of each player: its starts, whether it still has
   // its clip (a player that is over has none), its pauses.
   const heard = () => played.map(p => [p.playCalls, p.src !== '', p.pauseCalls]);
   // The wait of the first is over, and that one alone: the second,
   // which starts in its turn, has a wait of its own from then on.
-  [...waits].forEach(over => over());
+  harness.fireTimers(timers.slice());
   await settle();
   assert.deepStrictEqual(
-    [heard(), waits.size],
+    [heard(), waits().length],
     [[[2, false, 1], [2, true, 0]], 1],
     'the second in turn',
   );
@@ -1998,7 +2054,7 @@ const stuck = test('a deferred clip whose start has no outcome passes its turn',
     played[0].fire(late);
     await settle();
     assert.deepStrictEqual(
-      [heard(), waits.size],
+      [heard(), waits().length],
       [[[2, false, 1], [2, true, 0]], 1],
       `a late ${late} of the first`,
     );
@@ -2006,29 +2062,7 @@ const stuck = test('a deferred clip whose start has no outcome passes its turn',
   // The second ends, and its wait.
   played[1].fire('ended');
   await settle();
-  assert.deepStrictEqual([heard()[1], waits.size], [[2, false, 1], 0]);
+  assert.deepStrictEqual([heard()[1], waits().length], [[2, false, 1], 0]);
 });
 
-Promise.all([
-  stuck,
-  last,
-  mutedLate,
-  interrupted,
-  pendingPlay,
-  ofProject,
-  mixedQueue,
-  sent,
-  sentMuted,
-  sentUnplayable,
-  pageMuted,
-  routed,
-  eachBox,
-  oldMute,
-  projectBoxes,
-  ownSounds,
-  ofMachine,
-  ofSubagent,
-  told,
-]).then(() => {
-  report('chatSounds');
-});
+inTurn.then(() => report('chatSounds'));

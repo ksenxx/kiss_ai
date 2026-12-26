@@ -509,16 +509,18 @@ def lock_note(handle: IO[str], shared: bool = False) -> None:
     The same lock as ``kiss.core.file_lock.lock_exclusive`` (``flock`` on
     POSIX, the note's first byte on Windows), so that the autorouter's
     ``log_decision`` and this script's merges take turns on the ledger.
-    Waits for the holder, :data:`LOCK_SECONDS` at most (on Windows the ten
-    tries of ``LK_LOCK``, a second apart); released by :func:`unlock_note`
-    or by closing the file.  *shared* is the lock of a reader: it waits
+    Waits for the holder, :data:`LOCK_SECONDS` at most; released by
+    :func:`unlock_note` or by closing the file.  Windows polls the lock as
+    POSIX does: ``LK_LOCK`` sleeps a second after each of its ten tries and
+    then fails, so two rows logged at once took a second and, of sixteen,
+    five were refused.  *shared* is the lock of a reader: it waits
     for a writer, not for another reader, and a file opened for reading
     only may hold it (over NFS ``flock`` grants the exclusive one to a
     writable file only).
 
     Raises:
         SyncError: When another process still holds the lock at the
-            deadline (``OSError`` on Windows).
+            deadline.
     """
     if fcntl is not None:
         mode = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
@@ -535,7 +537,17 @@ def lock_note(handle: IO[str], shared: bool = False) -> None:
                 time.sleep(0.05)
     elif msvcrt is not None:  # pragma: no cover -- Windows-only branch
         os.lseek(handle.fileno(), 0, os.SEEK_SET)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)  # pyright: ignore[reportAttributeAccessIssue]
+        deadline = time.monotonic() + LOCK_SECONDS
+        while True:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)  # pyright: ignore[reportAttributeAccessIssue]
+                return
+            except PermissionError:  # EACCES: the byte is locked
+                if time.monotonic() >= deadline:
+                    raise SyncError(
+                        f"still locked by another process after {LOCK_SECONDS} s"
+                    ) from None
+                time.sleep(0.05)
 
 
 def unlock_note(handle: IO[str]) -> None:

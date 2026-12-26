@@ -29,42 +29,45 @@ import time
 from pathlib import Path
 
 import kiss.server.web_server as ws
+from kiss.core.utils import atomic_write_text
 from kiss.tests.local_ws import LocalReader, LocalWriter
+from kiss.tests.server.parallel_agent_harness import restore_env
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_update_available_check import _UpdateCheckTestBase
 
 _DAY_MS = 24 * 60 * 60 * 1000
 
 
-class _SnoozeTestBase(_UpdateCheckTestBase):
-    """Update-check harness with the KISS home redirected to a temp dir."""
+def _snooze_cache(until_offset_ms: int, latest: str) -> str:
+    """Return the text of a snooze cache of *latest* that ends *until_offset_ms* from now."""
+    return json.dumps({
+        "snoozeUntilMs": int(time.time() * 1000) + until_offset_ms,
+        "snoozedLatest": latest,
+    })
 
-    PYPI_VERSION = "2099.1.1"
-    PYPI_PAYLOAD: dict[str, object] | None = {
-        "info": {"version": "2099.1.1"},
-    }
+
+class _SnoozeTestBase(_UpdateCheckTestBase):
+    """Update-check harness with the KISS home redirected to a temp dir.
+
+    PyPI reports ``2099.1.1``, the base class's default.
+    """
 
     async def asyncSetUp(self) -> None:
         self._home_tmp = tempfile.mkdtemp(prefix="kiss-snooze-home-")
-        self._saved_kiss_home = os.environ.get("KISS_HOME")
+        self.addCleanup(shutil.rmtree, self._home_tmp, True)
+        self.addCleanup(restore_env, "KISS_HOME", os.environ.get("KISS_HOME"))
         os.environ["KISS_HOME"] = self._home_tmp
+        self._seed_home()
         await super().asyncSetUp()
 
-    async def asyncTearDown(self) -> None:
-        try:
-            await super().asyncTearDown()
-        finally:
-            if self._saved_kiss_home is None:
-                os.environ.pop("KISS_HOME", None)
-            else:
-                os.environ["KISS_HOME"] = self._saved_kiss_home
-            shutil.rmtree(self._home_tmp, ignore_errors=True)
+    def _seed_home(self) -> None:
+        """Write what an earlier daemon run left in the home, before this test's daemon starts."""
 
     def _cache_path(self) -> Path:
         return Path(self._home_tmp) / ".update-check.json"
 
-    def _write_cache(self, data: dict[str, object]) -> None:
-        self._cache_path().write_text(json.dumps(data), encoding="utf-8")
+    def _write_cache(self, text: str) -> None:
+        atomic_write_text(self._cache_path(), text)
 
     async def _snooze(self, writer: LocalWriter, latest: str) -> None:
         writer.write(
@@ -80,31 +83,18 @@ class _SnoozeTestBase(_UpdateCheckTestBase):
         except Exception:
             pass
 
-    async def _wait_for_snoozed(
-        self,
-        reader: LocalReader,
-        want: bool,
-        timeout: float = 15.0,  # 5 s ran out once under a full 80-core suite
-    ) -> dict[str, object]:
+    async def _wait_for_snoozed(self, reader: LocalReader, want: bool) -> dict[str, object]:
         """Read ``update_available`` events until ``snoozed == want``.
 
         The harness shrinks the periodic check interval to 0.2s, so an
         ``update_available`` broadcast queued BEFORE a just-sent
         ``snoozeUpdate`` command can arrive after it; skipping stale
-        events keeps the assertions race-free.
+        events keeps the assertions race-free.  15 s: 5 s ran out once
+        under a full 80-core suite.
         """
-        deadline = asyncio.get_event_loop().time() + timeout
-        while True:
-            remaining = deadline - asyncio.get_event_loop().time()
-            if remaining <= 0:
-                raise AssertionError(
-                    f"no update_available with snoozed={want}",
-                )
-            ev = await self._wait_for_event(
-                reader, "update_available", timeout=remaining,
-            )
-            if ev.get("snoozed") == want:
-                return ev
+        return await self._wait_for_event(
+            reader, "update_available", timeout=15.0, snoozed=want,
+        )
 
 
 class TestSnoozeUpdateCommand(_SnoozeTestBase):
@@ -186,47 +176,46 @@ class TestSnoozeOutranksOlderPublications(_SnoozeTestBase):
     dismissed.  The worker is held inside the real cache check
     (:class:`Pause`); nothing is replaced.  A snooze of an OLDER
     release on disk makes the check compare versions after reading
-    the cache, which is where it is held.
+    the cache, which is where it is held.  The periodic check is
+    stopped first, so the publication held is the one under test, and
+    no newer tick supersedes it.
     """
 
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        await self._wait_until(
+            lambda: self.server._latest_version == "2099.1.1", "the first PyPI check",
+        )
+        check = self.server._version_check_task
+        assert check is not None
+        check.cancel()
+        await asyncio.gather(check, return_exceptions=True)
+
     def _hold_cache_check(self) -> Pause:
-        self._write_cache({
-            "snoozeUntilMs": int(time.time() * 1000) + _DAY_MS,
-            "snoozedLatest": "2099.1.0",
-        })
+        self._write_cache(_snooze_cache(_DAY_MS, "2099.1.0"))
         return Pause(ws._compare_versions.__code__, lambda loc: loc["b"] == "2099.1.0")
 
-    async def _ready_is_handled(self, reader: LocalReader, writer: LocalWriter) -> None:
-        """Return once the daemon has handled the ``ready`` that *writer* sent.
+    async def _assert_no_stale_false(self, reader: LocalReader, writer: LocalWriter) -> None:
+        """Assert that every ``update_available`` *reader* gets before a fresh ``pong`` is snoozed.
 
-        A connection's commands are handled one after another, so the
-        ``pong`` arrives after the ``ready`` handler has returned, its own
-        ``update_available`` catch-up included.  The first
-        ``update_available`` a client reads can be a periodic publication
-        (every 0.2 s here) that overtook that catch-up: on a loaded
-        Windows machine the :class:`Pause` armed next held the catch-up,
-        and the ``snoozeUpdate`` of the same connection waited behind its
-        own ``ready`` until the wait for the snooze ran out.
+        The ``pong`` comes after every publication queued so far.
         """
         writer.write(b'{"type": "ping"}\n')
         await writer.drain()
-        await self._wait_for_event(reader, "pong", timeout=15.0)
-
-    async def _assert_no_stale_false(self, reader: LocalReader) -> None:
-        deadline = asyncio.get_event_loop().time() + 1.0
-        while (remaining := deadline - asyncio.get_event_loop().time()) > 0:
-            try:
-                ev = await self._wait_for_event(reader, "update_available", timeout=remaining)
-            except TimeoutError:
-                return
-            self.assertTrue(ev.get("snoozed"), "an older publication undid the snooze")
+        async with asyncio.timeout(15):
+            while True:
+                msg = json.loads(await reader.readline())
+                if msg.get("type") == "pong":
+                    return
+                if msg.get("type") == "update_available":
+                    self.assertTrue(msg.get("snoozed"), "an older publication undid the snooze")
 
     async def test_global_publication_in_flight_is_dropped_after_a_snooze(self) -> None:
         reader, writer = await self._connect_local()
         try:
             await self._send_ready(writer, "tab-stale-global")
             await self._wait_for_snoozed(reader, False)
-            await self._ready_is_handled(reader, writer)
+            await self._commands_handled(reader, writer)
             with self._hold_cache_check() as pause:
                 old = asyncio.ensure_future(self.server._broadcast_update_available())
                 self.assertTrue(await asyncio.to_thread(pause.paused.wait, 10))
@@ -234,7 +223,7 @@ class TestSnoozeOutranksOlderPublications(_SnoozeTestBase):
                 await self._wait_for_snoozed(reader, True)
                 pause.release()
                 await asyncio.wait_for(old, 10)
-            await self._assert_no_stale_false(reader)
+            await self._assert_no_stale_false(reader, writer)
         finally:
             await self._close(writer)
 
@@ -244,7 +233,7 @@ class TestSnoozeOutranksOlderPublications(_SnoozeTestBase):
         try:
             await self._send_ready(other_writer, "tab-other-window")
             await self._wait_for_snoozed(other_reader, False)
-            await self._ready_is_handled(other_reader, other_writer)
+            await self._commands_handled(other_reader, other_writer)
             with self._hold_cache_check() as pause:
                 # This window's ``ready`` catch-up is the older,
                 # connection-only publication held in flight.
@@ -254,7 +243,8 @@ class TestSnoozeOutranksOlderPublications(_SnoozeTestBase):
                 await self._wait_for_snoozed(other_reader, True)
                 await self._wait_for_snoozed(reader, True)
                 pause.release()
-            await self._assert_no_stale_false(reader)
+            # The ping is handled after the ``ready``, its catch-up included.
+            await self._assert_no_stale_false(reader, writer)
         finally:
             await self._close(writer)
             await self._close(other_writer)
@@ -263,12 +253,18 @@ class TestSnoozeOutranksOlderPublications(_SnoozeTestBase):
 class TestSnoozedStateFromCacheFile(_SnoozeTestBase):
     """A snooze already on disk silences the daemon toast at startup."""
 
+    def _seed_home(self) -> None:
+        cache = {
+            "test_cached_snooze_is_honored": _snooze_cache(_DAY_MS, "2099.1.1"),
+            "test_expired_snooze_resurfaces_toast": _snooze_cache(-1, "2099.1.1"),
+            # Older than PyPI's 2099.1.1.
+            "test_newer_release_breaks_through_snooze": _snooze_cache(_DAY_MS, "2099.1.0"),
+            "test_corrupt_cache_is_ignored_and_overwritten": "not json{",
+        }[self._testMethodName]
+        self._write_cache(cache)
+
     async def test_cached_snooze_is_honored(self) -> None:
         """A snooze recorded by an earlier daemon run gates the toast."""
-        self._write_cache({
-            "snoozeUntilMs": int(time.time() * 1000) + _DAY_MS,
-            "snoozedLatest": "2099.1.1",
-        })
         reader, writer = await self._connect_local()
         try:
             await self._send_ready(writer, "tab-ext-snooze")
@@ -280,10 +276,6 @@ class TestSnoozedStateFromCacheFile(_SnoozeTestBase):
 
     async def test_expired_snooze_resurfaces_toast(self) -> None:
         """After 24 hours the toast comes back."""
-        self._write_cache({
-            "snoozeUntilMs": int(time.time() * 1000) - 1,
-            "snoozedLatest": "2099.1.1",
-        })
         reader, writer = await self._connect_local()
         try:
             await self._send_ready(writer, "tab-expired-snooze")
@@ -295,10 +287,6 @@ class TestSnoozedStateFromCacheFile(_SnoozeTestBase):
 
     async def test_newer_release_breaks_through_snooze(self) -> None:
         """A release newer than the snoozed one must notify anyway."""
-        self._write_cache({
-            "snoozeUntilMs": int(time.time() * 1000) + _DAY_MS,
-            "snoozedLatest": "2099.1.0",  # older than PyPI's 2099.1.1
-        })
         reader, writer = await self._connect_local()
         try:
             await self._send_ready(writer, "tab-breakthrough")
@@ -310,7 +298,6 @@ class TestSnoozedStateFromCacheFile(_SnoozeTestBase):
 
     async def test_corrupt_cache_is_ignored_and_overwritten(self) -> None:
         """A corrupt cache file neither crashes nor snoozes; snooze heals it."""
-        self._cache_path().write_text("not json{", encoding="utf-8")
         reader, writer = await self._connect_local()
         try:
             await self._send_ready(writer, "tab-corrupt")
@@ -331,16 +318,16 @@ class TestSnoozeHelperBranches(_SnoozeTestBase):
         # No cache file at all.
         self.assertFalse(ws._is_update_snoozed("2099.1.1"))
         # JSON that is not an object.
-        self._cache_path().write_text("[1, 2]", encoding="utf-8")
+        self._write_cache("[1, 2]")
         self.assertFalse(ws._is_update_snoozed("2099.1.1"))
         # Non-numeric snoozeUntilMs.
-        self._write_cache({"snoozeUntilMs": "soon", "snoozedLatest": "x"})
+        self._write_cache(json.dumps({"snoozeUntilMs": "soon", "snoozedLatest": "x"}))
         self.assertFalse(ws._is_update_snoozed("2099.1.1"))
         # Non-string snoozedLatest still snoozes (compares as equal).
-        self._write_cache({
+        self._write_cache(json.dumps({
             "snoozeUntilMs": int(time.time() * 1000) + _DAY_MS,
             "snoozedLatest": 7,
-        })
+        }))
         self.assertTrue(ws._is_update_snoozed("2099.1.1"))
 
     async def test_version_less_snooze_suppresses_everything(self) -> None:

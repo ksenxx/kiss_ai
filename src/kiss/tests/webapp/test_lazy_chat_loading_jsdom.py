@@ -392,7 +392,7 @@ class TestLazyReplayMatchesWholeReplay(_DatabaseCase):
                 unread.append(piece)
         return pieces
 
-    def _frame(self) -> dict[str, Any]:
+    def _last_frame(self) -> dict[str, Any]:
         """The ``task_events`` frame the server sent last, without its events."""
         with self._lock:
             frame = dict(own(self.events, "task_events")[-1])
@@ -404,7 +404,7 @@ class TestLazyReplayMatchesWholeReplay(_DatabaseCase):
         task_id, chat_id = self._persist(name, stream)
         first = self._resume(chat_id, task_id)
         return {
-            "name": f"{name}, finished", "running": False, "frame": self._frame(),
+            "name": f"{name}, finished", "running": False, "frame": self._last_frame(),
             "whole": self._resume(chat_id, task_id, lazy=False),
             "first": first, "pieces": self._pieces(first),
         }
@@ -417,7 +417,7 @@ class TestLazyReplayMatchesWholeReplay(_DatabaseCase):
         assert session is not None
         # The frame a page that opens the task is sent, before the task records anything.
         self._resume(chat_id, task_id)
-        frame = self._frame()
+        frame = self._last_frame()
         printer.ensure_recording_for_task(task_id)
         try:
             for ev in stream:

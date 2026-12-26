@@ -29,55 +29,26 @@ mocks, patches, fakes, or test doubles.
 
 from __future__ import annotations
 
-import sys
 import threading
-import types
-from collections.abc import Callable
+import time
+from functools import partial
 
 from kiss.agents.sorcar.relentless_agent import RelentlessAgent
-from kiss.core.kiss_agent import KISSAgent
 from kiss.server.task_runner import _subtask_metrics, _zero_usage_counters
+from kiss.tests.agents.sorcar.test_conc2026_usage_ledger_round5 import _executor_with_spend
+from kiss.tests.server.pause import Pause, on_thread
 
 #: Generous bound for operations that must terminate promptly.
 _WAIT = 30.0
 
 
-def _executor_with_spend(name: str, budget: float, tokens: int, steps: int) -> KISSAgent:
-    """Return a real KISSAgent carrying the given accrued counters."""
-    executor = KISSAgent(name)
-    executor.budget_used = budget
-    executor.total_tokens_used = tokens
-    executor.step_count = steps
-    return executor
-
-
-def _run_paused_at(
-    operation: Callable[[], None],
-    code: types.CodeType,
-    event_kind: str,
-    paused: threading.Event,
-    resume: threading.Event,
-) -> None:
-    """Run *operation*, pausing once at *event_kind* of *code*.
-
-    Models any admitted scheduling delay at an exact execution point;
-    ``sys.settrace`` is thread-local, so only this thread is delayed.
-    """
-    stopped = False
-
-    def trace(frame, event, arg):  # type: ignore[no-untyped-def]
-        nonlocal stopped
-        if frame.f_code is code and event == event_kind and not stopped:
-            stopped = True
-            paused.set()
-            assert resume.wait(timeout=_WAIT)
-        return trace
-
-    sys.settrace(trace)
-    try:
-        operation()
-    finally:
-        sys.settrace(None)
+def _assert_coherent(metrics: tuple[int, float, int]) -> None:
+    """Assert *metrics* is k sessions of exactly (100 tokens, 1.0 cost, 3 steps)."""
+    tokens, cost, steps = metrics
+    assert tokens % 100 == 0, metrics
+    k = tokens // 100
+    assert steps == 3 * k, metrics
+    assert abs(cost - float(k)) < 1e-9, metrics
 
 
 def test_subtask_metrics_never_torn_under_banking_storm() -> None:
@@ -91,32 +62,34 @@ def test_subtask_metrics_never_torn_under_banking_storm() -> None:
     """
     agent = RelentlessAgent("storm-metrics")
     banks_per_thread = 100
-    barrier = threading.Barrier(5)
+    barrier = threading.Barrier(5, timeout=_WAIT)
+    errors: list[BaseException] = []
 
     def storm(worker: int) -> None:
+        try:
+            barrier.wait()
+            for i in range(banks_per_thread):
+                agent._accumulate_usage(_executor_with_spend(f"w{worker}-s{i}", 1.0, 100, 3))
+        except BaseException as exc:  # surfaced by the assertion below
+            errors.append(exc)
+
+    bankers = [threading.Thread(target=storm, args=(w,), daemon=True) for w in range(4)]
+    try:
+        for banker in bankers:
+            banker.start()
         barrier.wait()
-        for i in range(banks_per_thread):
-            agent._accumulate_usage(_executor_with_spend(f"w{worker}-s{i}", 1.0, 100, 3))
-
-    bankers = [threading.Thread(target=storm, args=(w,)) for w in range(4)]
-    for banker in bankers:
-        banker.start()
-    barrier.wait()
-    observed: list[tuple[int, float, int]] = []
-    while any(banker.is_alive() for banker in bankers):
-        observed.append(_subtask_metrics(agent))
-    for banker in bankers:
-        banker.join(timeout=_WAIT)
-        assert not banker.is_alive()
-    observed.append(_subtask_metrics(agent))
-
-    for tokens, cost, steps in observed:
-        assert tokens % 100 == 0, (tokens, cost, steps)
-        k = tokens // 100
-        assert steps == 3 * k, (tokens, cost, steps)
-        assert abs(cost - float(k)) < 1e-9, (tokens, cost, steps)
+        deadline = time.monotonic() + _WAIT
+        while any(banker.is_alive() for banker in bankers) and time.monotonic() < deadline:
+            _assert_coherent(_subtask_metrics(agent))
+    finally:
+        barrier.abort()  # a banker still waiting (a partial start) leaves at once
+        for banker in bankers:
+            if banker.ident is not None:
+                banker.join(timeout=_WAIT)
+    assert not any(banker.is_alive() for banker in bankers)
+    assert errors == []
     total = 4 * banks_per_thread
-    assert observed[-1] == (100 * total, float(total), 3 * total)
+    assert _subtask_metrics(agent) == (100 * total, float(total), 3 * total)
 
 
 def test_subtask_metrics_reads_whole_snapshot_after_attribution() -> None:
@@ -131,30 +104,24 @@ def test_subtask_metrics_reads_whole_snapshot_after_attribution() -> None:
     """
     agent = RelentlessAgent("terminal-reader")
     agent._attribute_usage(1.0, 100, 1)
-    paused = threading.Event()
-    resume = threading.Event()
     outcome: dict[str, tuple[int, float, int]] = {}
 
     def read_metrics() -> None:
         outcome["metrics"] = _subtask_metrics(agent)
 
-    reader = threading.Thread(
-        target=_run_paused_at,
-        args=(
-            read_metrics,
-            RelentlessAgent.usage_snapshot.__code__,
-            "call",
-            paused,
-            resume,
-        ),
-    )
-    reader.start()
-    assert paused.wait(timeout=_WAIT), "reader never reached the snapshot"
-    agent._attribute_usage(2.0, 200, 2)
-    assert agent.usage_snapshot() == (3.0, 300, 3)
-    resume.set()
-    reader.join(timeout=_WAIT)
+    reader = threading.Thread(target=read_metrics, daemon=True)
+    snapshot = RelentlessAgent.usage_snapshot.__code__
+    with Pause(snapshot, partial(on_thread, reader)) as pause:
+        reader.start()
+        try:
+            assert pause.paused.wait(timeout=_WAIT), "reader never reached the snapshot"
+            agent._attribute_usage(2.0, 200, 2)
+            assert agent.usage_snapshot() == (3.0, 300, 3)
+        finally:
+            pause.release()
+            reader.join(timeout=_WAIT)
     assert not reader.is_alive()
+    assert not pause.expired
     assert outcome["metrics"] == (300, 3.0, 3), f"torn terminal metrics: {outcome['metrics']}"
 
 
@@ -186,29 +153,21 @@ def test_zero_usage_counters_reset_is_never_torn_by_attribution() -> None:
     """
     agent = RelentlessAgent("server-reset")
     agent._attribute_usage(5.0, 500, 15)
-    paused = threading.Event()
-    resume = threading.Event()
-
-    resetter = threading.Thread(
-        target=_run_paused_at,
-        args=(
-            lambda: _zero_usage_counters(agent),
-            RelentlessAgent.reset_usage.__code__,
-            "call",
-            paused,
-            resume,
-        ),
-    )
-    resetter.start()
-    assert paused.wait(timeout=_WAIT), "reset never reached the ledger swap"
-    # Nothing is zeroed yet — the pre-fix partial state (5.0, 0, 15)
-    # can no longer exist.
-    assert agent.usage_snapshot() == (5.0, 500, 15)
-    agent._attribute_usage(8.0, 800, 24)
-    assert agent.usage_snapshot() == (13.0, 1300, 39)
-    resume.set()
-    resetter.join(timeout=_WAIT)
+    resetter = threading.Thread(target=_zero_usage_counters, args=(agent,), daemon=True)
+    with Pause(RelentlessAgent.reset_usage.__code__, partial(on_thread, resetter)) as pause:
+        resetter.start()
+        try:
+            assert pause.paused.wait(timeout=_WAIT), "reset never reached the ledger swap"
+            # Nothing is zeroed yet — the pre-fix partial state (5.0, 0, 15)
+            # can no longer exist.
+            assert agent.usage_snapshot() == (5.0, 500, 15)
+            agent._attribute_usage(8.0, 800, 24)
+            assert agent.usage_snapshot() == (13.0, 1300, 39)
+        finally:
+            pause.release()
+            resetter.join(timeout=_WAIT)
     assert not resetter.is_alive()
+    assert not pause.expired
     assert agent.usage_snapshot() == (0.0, 0, 0), (
         f"reset left a mixed state: {agent.usage_snapshot()}"
     )

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import re
-import socket
 import sys
 import time
 from pathlib import Path
@@ -42,12 +41,12 @@ def test_missing_endpoint_file_raises_connection_error_immediately(tmp_path: Pat
     assert time.monotonic() - started < _FAST_SECONDS
 
 
-def test_stale_endpoint_file_raises_connection_error_immediately(tmp_path: Path) -> None:
+def test_stale_endpoint_file_raises_connection_error_immediately(
+    tmp_path: Path, refusing_port: int,
+) -> None:
     """An endpoint whose port nobody listens on is refused, not waited on."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as leftover:
-        leftover.bind(("127.0.0.1", 0))
-        port = leftover.getsockname()[1]
-    # Bound-then-closed: the endpoint file remains, no listener behind it.
+    port = refusing_port
+    # The endpoint file remains, no listener behind it.
     endpoint_file = tmp_path / "stale.json"
     local_endpoint.write_endpoint(
         endpoint_file,

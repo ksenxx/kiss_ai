@@ -562,18 +562,21 @@ def test_fix_publishes_the_rewrite_atomically_under_a_concurrent_loader(tmp_path
     stop = threading.Event()
     failures: list[str] = []
     sizes: list[int] = []
+    first_read = threading.Event()
 
     def load_until_stopped() -> None:
         while not stop.is_set():
-            sizes.append(path.stat().st_size)
             try:
+                sizes.append(path.stat().st_size)
                 load_sea(path)
-            except SeaError as exc:
-                failures.append(str(exc))
+            except Exception as exc:  # a stat error is a torn publish too
+                failures.append(repr(exc))
+            first_read.set()
 
-    reader = threading.Thread(target=load_until_stopped)
+    reader = threading.Thread(target=load_until_stopped, daemon=True)
     reader.start()
     try:
+        assert first_read.wait(30), "the loader never read the script"
         stale = path.with_name("stale.txt")
         for _ in range(300):
             stale.write_text(stale_body, encoding="utf-8")
@@ -584,7 +587,8 @@ def test_fix_publishes_the_rewrite_atomically_under_a_concurrent_loader(tmp_path
                 break
     finally:
         stop.set()
-        reader.join()
+        reader.join(30)
+    assert not reader.is_alive(), "a load stuck on the script being rewritten"
     assert failures == []
     assert sizes and min(sizes) >= fixed_size
     assert path.read_text(encoding="utf-8") == stale_body.replace("classify_tasks", "auto_classify")

@@ -17,7 +17,8 @@
 //   * unchanged bounds are not written again, and a window with no
 //     size (hidden) is not recorded;
 //   * the popup that closes takes back the note that it is being
-//     opened (kissAppWindowOpening, which appWindow.html wrote);
+//     opened (kissAppWindowOpening, which appWindow.html wrote), and
+//     one that reloads notes it anew;
 //   * storage that throws is tolerated;
 //   * any other window (no name: a tab, the Linux app window) is left
 //     alone: nothing saved, nothing listened to.
@@ -62,7 +63,8 @@ const ASK = '/api/app-window-position?bounds=';
  * A jsdom window named `name` with `bounds` and `storage` as its
  * localStorage.  With `polls`, every `setInterval` a script arms is
  * recorded there as `{fn, ms}` instead of running, so a test fires
- * the look itself.
+ * the look itself.  jsdom has no Navigation API: `navigation` is an
+ * EventTarget that navigate() fires the browser's event on.
  */
 function newWindow(name, bounds, storage, polls) {
   const dom = new JSDOM('<!DOCTYPE html><body></body>', {
@@ -72,6 +74,7 @@ function newWindow(name, bounds, storage, polls) {
   });
   const win = dom.window;
   win.name = name;
+  win.navigation = new win.EventTarget();
   setBounds(win, bounds);
   if (storage) {
     Object.defineProperty(win, 'localStorage', {value: storage});
@@ -90,6 +93,17 @@ function makeWindow(name, bounds, storage, polls) {
   const win = newWindow(name, bounds, storage, polls);
   win.eval(SOURCE);
   return win;
+}
+
+/**
+ * The browser starts a navigation of `win` of `navigationType` (a
+ * 'reload', a 'push'), or calls the one under way off (`type`
+ * 'navigateerror').
+ */
+function navigate(win, navigationType, type = 'navigate') {
+  const event = new win.Event(type);
+  event.navigationType = navigationType;
+  win.navigation.dispatchEvent(event);
 }
 
 function setBounds(win, bounds) {
@@ -300,6 +314,11 @@ function testPopupBoundsAreKept() {
   assert.strictEqual(storage.writes, 2, 'a resize is saved');
   assert.strictEqual(storage.values[OPENING], '1', 'the popup may connect yet');
 
+  // A reload that is called off, and a navigation within the page,
+  // leave nothing: hidden then, the window is closing.
+  navigate(win, 'reload');
+  navigate(win, undefined, 'navigateerror');
+  navigate(win, 'push');
   setBounds(win, [10, 20, 640, 480]);
   win.dispatchEvent(new win.Event('pagehide'));
   assert.deepStrictEqual(JSON.parse(storage.values[KEY]).left, 10);
@@ -337,6 +356,16 @@ function testPopupBoundsAreKept() {
   win.dispatchEvent(new win.Event('resize'));
   assert.strictEqual(storage.writes, 4, 'as are bounds without a height');
   win.close();
+
+  // A reload (of a failed asset, of the offline shell) leaves for
+  // another page of the window, which is to connect: the popup notes
+  // anew that it is being opened.
+  const reloading = makeWindow('kiss-app-window', [10, 20, 640, 480], storage);
+  const before = Date.now();
+  navigate(reloading, 'reload');
+  reloading.dispatchEvent(new reloading.Event('pagehide'));
+  assert.ok(Number(storage.values[OPENING]) >= before, 'a reload notes anew');
+  reloading.close();
 }
 
 function testStorageThatThrowsIsTolerated() {
@@ -602,12 +631,14 @@ async function testFullScreenAndAPageOutOfViewAreLeftAlone() {
     await waitFor(() => kept.length, 'the daemon is asked');
     popup.fullScreen = true;
     says({position: [2414, 235], fit: true})(kept[0]);
+    // A question asked from here on is answered, so one too many fails
+    // the count below instead of waiting on a held response.
+    daemon.answer = says({position: [0, 0], fit: true});
     await popup.dealt[0];
     popup.fullScreen = false;
     await lookAtRest(popup);
     assert.strictEqual(popup.asked.length, 1, 'nothing wrong in full screen');
     // A page out of view (minimized, on another desktop) asks when it is back.
-    daemon.answer = says({position: [0, 0], fit: true});
     popup.visibility = 'hidden';
     fire(popup, 'focus');
     popup.look();

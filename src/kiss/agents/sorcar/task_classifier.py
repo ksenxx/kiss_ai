@@ -104,7 +104,7 @@ from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.kiss_agent import KISSAgent, _with_model_call
 from kiss.core.locked import locked_call
 from kiss.core.models.decisions_model import choice
-from kiss.core.user_context import log_text
+from kiss.core.user_context import log_failure, log_text
 
 logger = logging.getLogger(__name__)
 
@@ -768,7 +768,9 @@ def _attempt_classification(
             print_prompts=False,
         )
     except Exception:
-        logger.warning("Task classification attempt failed", exc_info=True)
+        # A provider's error can quote the request, a guest's task: the machine's log gets
+        # the traceback of the owner's attempt, the kind of the error of a guest's.
+        log_failure(logger, "Task classification attempt failed")
     classification = _parse_verdict(result)
     if classification is None and result:
         logger.warning(
@@ -852,15 +854,17 @@ def _attempt_decisions_classification(
         decide = make_decide_tool(None, DEFAULT_DECISIONS_MODEL, model_config, collect)
         result = decide(task, _DECISIONS_QUESTIONS_JSON)
         if result.startswith("Error:"):
-            logger.warning("Decisions task classification failed: %.300s", result)
+            logger.warning("Decisions task classification failed: %s", log_text(result, 300))
         else:
             classification = _verdict_from_decision(json.loads(result).get("answers"))
             if classification is None:
-                logger.warning("Decisions task classifier returned no usable kind: %.300s", result)
+                logger.warning(
+                    "Decisions task classifier returned no usable kind: %s", log_text(result, 300)
+                )
     except Exception:
         # The classifier is best-effort: nothing here may raise into the
         # agent's launch path, whatever the endpoint or the tool returns.
-        logger.warning("Decisions task classification attempt failed", exc_info=True)
+        log_failure(logger, "Decisions task classification attempt failed")
     return classification, sum(cost for cost, _ in spent), sum(tokens for _, tokens in spent)
 
 

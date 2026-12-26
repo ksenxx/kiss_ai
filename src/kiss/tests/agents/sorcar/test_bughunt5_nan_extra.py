@@ -27,10 +27,8 @@ from __future__ import annotations
 
 import json
 import math
-import shutil
-import tempfile
 import time
-from pathlib import Path
+import uuid
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.persistence import (
@@ -39,66 +37,37 @@ from kiss.agents.sorcar.persistence import (
     _save_task_extra,
     _set_task_favorite,
 )
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _set_timestamp(self, task_id: str, ts: float) -> None:
-        db = th._get_db()
-        with th._rw_lock.write_lock():
-            db.execute(
-                "UPDATE task_history SET timestamp = ? WHERE id = ?",
-                (ts, task_id),
-            )
-            db.commit()
-
-    def _raw_extra(self, task_id: str) -> str:
-        """Return synthesized JSON for the row's flat columns."""
-        db = th._get_db()
-        with th._rw_lock.read_lock():
-            row = db.execute(
-                "SELECT * FROM task_history WHERE id = ?", (task_id,),
-            ).fetchone()
-        return th._row_to_extra_json(row) if row else ""
-
-    def _insert_raw_subagent(
-        self, task: str, chat_id: str, parent_task_id: str,
-        cost: float = 0.0,
-    ) -> str:
-        """Insert a subagent row directly via SQL with the given values."""
-        import uuid
-        tid = uuid.uuid4().hex
-        db = th._get_db()
-        with th._rw_lock.write_lock():
-            db.execute(
-                "INSERT INTO task_history "
-                "(id, timestamp, task, chat_id, result, cost, "
-                "parent_task_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (tid, time.time(), task, chat_id, "done", cost,
-                 parent_task_id),
-            )
-            db.commit()
-        return tid
+def _raw_extra(task_id: str) -> str:
+    """Return synthesized JSON for the row's flat columns."""
+    db = th._get_db()
+    with th._rw_lock.read_lock():
+        row = db.execute(
+            "SELECT * FROM task_history WHERE id = ?", (task_id,),
+        ).fetchone()
+    return th._row_to_extra_json(row) if row else ""
 
 
-class TestExtraWritesStayValidJson(_TempDbTestBase):
+def _insert_raw_subagent(
+    task: str, chat_id: str, parent_task_id: str, cost: float = 0.0,
+) -> str:
+    """Insert a subagent row directly via SQL with the given values."""
+    tid = uuid.uuid4().hex
+    db = th._get_db()
+    with th._rw_lock.write_lock():
+        db.execute(
+            "INSERT INTO task_history "
+            "(id, timestamp, task, chat_id, result, cost, "
+            "parent_task_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (tid, time.time(), task, chat_id, "done", cost, parent_task_id),
+        )
+        db.commit()
+    return tid
+
+
+class TestExtraWritesStayValidJson(TempDbTestBase):
     """Non-finite floats must never corrupt the ``extra`` JSON column."""
 
     def test_add_task_nan_cost_writes_valid_json(self) -> None:
@@ -114,7 +83,7 @@ class TestExtraWritesStayValidJson(_TempDbTestBase):
             ).fetchone()
         assert row["model"] == "m"
         assert math.isfinite(row["cost"])
-        raw = self._raw_extra(task_id)
+        raw = _raw_extra(task_id)
         parsed = json.loads(raw)
         assert parsed["model"] == "m"
 
@@ -133,14 +102,14 @@ class TestExtraWritesStayValidJson(_TempDbTestBase):
         assert row["steps"] == 3
         assert row["tokens"] == 0
         assert math.isfinite(row["cost"])
-        raw = self._raw_extra(task_id)
+        raw = _raw_extra(task_id)
         parsed = json.loads(raw)
         assert parsed["steps"] == 3
 
     def test_set_favorite_preserves_validity_with_nested_nan(self) -> None:
         task_id, _ = _add_task("task", extra={"cost": float("nan")})
         assert _set_task_favorite(task_id, True)
-        raw = self._raw_extra(task_id)
+        raw = _raw_extra(task_id)
         parsed = json.loads(raw)
         assert parsed["is_favorite"] is True
         db = th._get_db()
@@ -153,7 +122,7 @@ class TestExtraWritesStayValidJson(_TempDbTestBase):
         assert math.isfinite(row["cost"])
 
 
-class TestSubagentNanExtraConsistency(_TempDbTestBase):
+class TestSubagentNanExtraConsistency(TempDbTestBase):
     """SQL and Python sub-agent detection must agree for NaN extras."""
 
     def test_subagent_row_with_nan_cost_stays_hidden_from_history(self) -> None:
@@ -174,7 +143,7 @@ class TestSubagentNanExtraConsistency(_TempDbTestBase):
         self,
     ) -> None:
         parent_id, chat = _add_task("parent task")
-        sub_id = self._insert_raw_subagent(
+        sub_id = _insert_raw_subagent(
             "subagent row", chat, parent_id, cost=0.1,
         )
 

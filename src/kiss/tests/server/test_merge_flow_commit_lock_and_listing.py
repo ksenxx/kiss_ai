@@ -8,9 +8,9 @@ changes for a clean tree; a pending worktree is listed once when it is
 presented, and a Merge that fails keeps its bar.
 
 Real git repositories, a real :class:`AgentServer`, real threads.  The
-commit-message generator is the real one: the provider keys are blanked
-(one bogus OpenAI key left so a model is picked) and it takes its
-documented fallback path.  :class:`Pause` holds the commit thread at
+commit-message generator is the real one: :class:`OfflineFastModel`
+makes its fast model unreachable, so it takes its documented fallback
+path without any network request.  :class:`Pause` holds the commit thread at
 the generator's entry so the test can act inside the unlocked window.
 The git processes a presentation spawns are counted by a real ``git``
 executable on ``PATH`` that logs its arguments and hands over to the
@@ -20,6 +20,7 @@ installed git.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -32,63 +33,81 @@ from pathlib import Path
 
 from kiss.agents.sorcar import commit_message, git_worktree
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.git_worktree import GitWorktreeOps, repo_lock
-from kiss.core import config as config_module
+from kiss.agents.sorcar.git_worktree import _REPO_SCOPED_GIT_ENV, GitWorktreeOps, repo_lock
 from kiss.server import agent_state, merge_flow
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import is_root, posix_only
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.conftest import (
+    assert_repo_root,
+    redirect_persistence,
+    restore_persistence,
+)
+from kiss.tests.server.parallel_agent_harness import OfflineFastModel
+from kiss.tests.server.pause import Pause, Pauses, on_thread
 from kiss.tests.server.worktree_helpers import worktree_changed_files
 
-_KEY_FIELDS = (
-    "GEMINI_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "OPENROUTER_API_KEY",
-)
+_saved_repo_scoped_env: dict[str, str] = {}
+
+
+def setUpModule() -> None:
+    """Drop a calling hook's ``_REPO_SCOPED_GIT_ENV`` for every git this module runs.
+
+    Under plain ``unittest`` no conftest drops them, and with them set
+    every git call (the fixtures', :func:`assert_repo_root`'s, a probe's)
+    resolves to the hook's repository whatever its working directory.
+    """
+    for name in _REPO_SCOPED_GIT_ENV:
+        value = os.environ.pop(name, None)
+        if value is not None:
+            _saved_repo_scoped_env[name] = value
+
+
+def tearDownModule() -> None:
+    """Put back what :func:`setUpModule` dropped."""
+    os.environ.update(_saved_repo_scoped_env)
+    _saved_repo_scoped_env.clear()
 
 
 def _git(cwd: Path, *args: str) -> str:
+    """Run git in *cwd* and return its stdout."""
     result = subprocess.run(
-        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False,
+        ["git", "-C", str(cwd), *args],
+        capture_output=True, text=True, check=False, timeout=60,
     )
     assert result.returncode == 0, f"git {args}: {result.stderr}"
     return result.stdout
 
 
+def _configure_identity(repo: Path) -> None:
+    """Check *repo* is its own root, then give it a committer and no signing."""
+    assert_repo_root(repo)
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+
+
 def _make_repo(path: Path) -> Path:
     path.mkdir(parents=True)
     _git(path, "init", "-q", "-b", "main")
-    _git(path, "config", "user.email", "t@t")
-    _git(path, "config", "user.name", "t")
+    _configure_identity(path)
     (path / "f.txt").write_text("one\n")
     _git(path, "add", "-A")
     _git(path, "commit", "-qm", "init")
     return path
 
 
-def _set_credentials(values: dict[str, str]) -> None:
-    """Set the live config's provider keys (blank ones send the generator down its fallback)."""
-    for name, value in values.items():
-        setattr(config_module.DEFAULT_CONFIG, name, value)
-
-
-def _blank_provider_keys(test: unittest.TestCase) -> None:
-    """Leave *test* one bogus OpenAI key, so the real generator picks a model and falls back."""
-    saved = {name: getattr(config_module.DEFAULT_CONFIG, name) for name in _KEY_FIELDS}
-    _set_credentials(dict.fromkeys(_KEY_FIELDS, "") | {"OPENAI_API_KEY": "kiss-v6-standin"})
-    test.addCleanup(_set_credentials, saved)
-
-
-def _wait_for(events: list[dict], kind: str, timeout: float = 60.0) -> dict:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        for event in list(events):
-            if event.get("type") == kind:
-                return event
-        time.sleep(0.02)
+def _event(events: list[dict], kind: str) -> dict:
+    """The first *kind* event of *events*, which the finished command already broadcast."""
+    for event in events:
+        if event.get("type") == kind:
+            return event
     raise AssertionError(f"no {kind} event: {[e.get('type') for e in events]}")
+
+
+def _join(thread: threading.Thread) -> None:
+    """Join *thread* within the hold of a :class:`Pause` and fail if it is still running."""
+    thread.join(60)
+    assert not thread.is_alive(), f"{thread.name} did not finish"
 
 
 def _stage_elsewhere_in_the_private_pass(repo: Path, frame_locals: dict) -> bool:
@@ -108,7 +127,7 @@ class _CommitHarness(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.repo = _make_repo(Path(self.tmpdir) / "repo")
         (self.repo / "f.txt").write_text("two\n")
-        _blank_provider_keys(self)
+        self.enterContext(OfflineFastModel())
         self.server = AgentServer()
         self.server.work_dir = str(self.repo)
         self.events: list[dict] = []
@@ -116,18 +135,28 @@ class _CommitHarness(unittest.TestCase):
 
     def _commit_held_at_generator(self) -> tuple[threading.Thread, Pause]:
         """Start a Git Commit and return once its thread waits at the message generator."""
+        thread = threading.Thread(
+            target=self.server._commit_main_tree, args=("tab-v6", str(self.repo)),
+            daemon=True,
+        )
         pause = Pause(
-            commit_message.generate_commit_message_from_diff.__code__, lambda _: True,
+            commit_message.generate_commit_message_from_diff.__code__,
+            partial(on_thread, thread),
         )
         pause.__enter__()
         self.addCleanup(pause.__exit__, None, None, None)
-        thread = threading.Thread(
-            target=self.server._commit_main_tree, args=("tab-v6", str(self.repo)),
-        )
         thread.start()
-        self.addCleanup(thread.join, 120)
+        # Registered last, so run first: a test that failed before
+        # releasing the pause does not wait out its hold in the join.
+        self.addCleanup(self._finish, thread, pause)
         assert pause.paused.wait(30), "the commit never reached the message generator"
         return thread, pause
+
+    def _finish(self, thread: threading.Thread, pause: Pause) -> None:
+        """Release the commit held by *pause*; check it ended, and not past an expired hold."""
+        pause.release()
+        _join(thread)
+        assert not pause.expired, "the test held the commit past the pause's hold"
 
 
 class TestCommitDoesNotHoldRepoLockDuringMessageGeneration(_CommitHarness):
@@ -139,10 +168,9 @@ class TestCommitDoesNotHoldRepoLockDuringMessageGeneration(_CommitHarness):
         acquired = lock.acquire(blocking=False)
         if acquired:
             lock.release()
-        pause.release()
-        thread.join(120)
+        self._finish(thread, pause)
         assert acquired, "repo_lock was held across the commit-message generation"
-        done = _wait_for(self.events, "autocommit_done")
+        done = _event(self.events, "autocommit_done")
         assert done["committed"] is True, done
         assert _git(self.repo, "status", "--porcelain") == ""
 
@@ -151,9 +179,8 @@ class TestCommitDoesNotHoldRepoLockDuringMessageGeneration(_CommitHarness):
         head = _git(self.repo, "rev-parse", "HEAD")
         thread, pause = self._commit_held_at_generator()
         (self.repo / name).write_text("three\n")
-        pause.release()
-        thread.join(120)
-        done = _wait_for(self.events, "autocommit_done")
+        self._finish(thread, pause)
+        done = _event(self.events, "autocommit_done")
         assert done["success"] is False and done["committed"] is False, done
         assert "changed while the commit message" in done["message"], done
         assert _git(self.repo, "rev-parse", "HEAD") == head
@@ -178,9 +205,8 @@ class TestCommitDoesNotHoldRepoLockDuringMessageGeneration(_CommitHarness):
         (self.repo / "f.txt").write_text("staged elsewhere\n")
         _git(self.repo, "add", "f.txt")
         (self.repo / "f.txt").write_text("two\n")
-        pause.release()
-        thread.join(120)
-        done = _wait_for(self.events, "autocommit_done")
+        self._finish(thread, pause)
+        done = _event(self.events, "autocommit_done")
         assert done["success"] is False and done["committed"] is False, done
         assert "changed while the commit message" in done["message"], done
         assert _git(self.repo, "rev-parse", "HEAD") == head
@@ -194,7 +220,7 @@ class TestCommitDoesNotHoldRepoLockDuringMessageGeneration(_CommitHarness):
         stage = partial(_stage_elsewhere_in_the_private_pass, self.repo)
         with Pause(merge_flow._stage_all.__code__, stage):
             self.server._commit_main_tree("tab-v6", str(self.repo))
-        done = _wait_for(self.events, "autocommit_done")
+        done = _event(self.events, "autocommit_done")
         assert done["success"] is False and done["committed"] is False, done
         assert "changed while the commit message" in done["message"], done
         assert _git(self.repo, "rev-parse", "HEAD") == head
@@ -205,9 +231,8 @@ class TestCommitDoesNotHoldRepoLockDuringMessageGeneration(_CommitHarness):
         head = _git(self.repo, "rev-parse", "HEAD")
         thread, pause = self._commit_held_at_generator()
         _git(self.repo, "checkout", "-q", *checkout)
-        pause.release()
-        thread.join(120)
-        done = _wait_for(self.events, "autocommit_done")
+        self._finish(thread, pause)
+        done = _event(self.events, "autocommit_done")
         assert done["success"] is False and done["committed"] is False, done
         assert "changed while the commit message" in done["message"], done
         assert _git(self.repo, "rev-parse", "HEAD") == head
@@ -224,15 +249,15 @@ class TestCommitDoesNotHoldRepoLockDuringMessageGeneration(_CommitHarness):
         thread, pause = self._commit_held_at_generator()
         index_lock = self.repo / ".git" / "index.lock"
         index_lock.write_text("")
-        pause.release()
-        thread.join(120)
+        self._finish(thread, pause)
         index_lock.unlink()
-        done = _wait_for(self.events, "autocommit_done")
+        done = _event(self.events, "autocommit_done")
         assert done["success"] is False and done["committed"] is False, done
         assert done["message"].startswith("Staging failed: "), done
         assert _git(self.repo, "rev-parse", "HEAD") == head
 
     @posix_only("chmod; a read-only directory does not stop writes on Windows")
+    @unittest.skipIf(is_root(), "needs permission bits that deny the owner")
     def test_write_tree_failure_is_reported_as_staging_failure(self) -> None:
         """The index is identified by ``git write-tree``; its failure is a staging failure."""
         head = _git(self.repo, "rev-parse", "HEAD")
@@ -252,9 +277,9 @@ class TestCommitDoesNotHoldRepoLockDuringMessageGeneration(_CommitHarness):
                 target=self.server._commit_main_tree, args=("tab-v6", str(self.repo)),
             )
             thread.start()
-            thread.join(120)
+            _join(thread)
         assert locked == ["write-tree"], "git add -A must have run before write-tree"
-        done = _wait_for(self.events, "autocommit_done")
+        done = _event(self.events, "autocommit_done")
         assert done["success"] is False and done["committed"] is False, done
         assert done["message"].startswith("Staging failed: "), done
         assert "permission" in done["message"], done
@@ -288,9 +313,8 @@ class TestCommitGuardIsExactBeyondThePromptCap(_CommitHarness):
         head = _git(self.repo, "rev-parse", "HEAD")
         thread, pause = self._commit_held_at_generator()
         (self.repo / "z.txt").write_text("later\n")
-        pause.release()
-        thread.join(120)
-        done = _wait_for(self.events, "autocommit_done")
+        self._finish(thread, pause)
+        done = _event(self.events, "autocommit_done")
         assert done["success"] is False and done["committed"] is False, done
         assert "changed while the commit message" in done["message"], done
         assert _git(self.repo, "rev-parse", "HEAD") == head
@@ -300,9 +324,8 @@ class TestCommitGuardIsExactBeyondThePromptCap(_CommitHarness):
         thread, pause = self._commit_held_at_generator()
         _git(self.repo, "commit", "-qam", "elsewhere")
         other = _git(self.repo, "rev-parse", "HEAD")
-        pause.release()
-        thread.join(120)
-        done = _wait_for(self.events, "autocommit_done")
+        self._finish(thread, pause)
+        done = _event(self.events, "autocommit_done")
         assert done["success"] is False and done["committed"] is False, done
         assert "changed while the commit message" in done["message"], done
         assert _git(self.repo, "rev-parse", "HEAD") == other
@@ -318,10 +341,39 @@ class TestStagedChangesAreNeverReportedAsNothingToCommit(_CommitHarness):
         _git(self.repo, "add", "-A")
         assert GitWorktreeOps.staged_diff(self.repo) == "", "git must fail to print the patch"
         self.server._commit_main_tree("tab-v6", str(self.repo))
-        done = _wait_for(self.events, "autocommit_done", timeout=1)
+        done = _event(self.events, "autocommit_done")
         assert done["committed"] is True, done
         assert done["commitMessage"] == commit_message.FALLBACK_SUBJECT, done
         assert _git(self.repo, "status", "--porcelain") == ""
+
+
+class TestModuleRunsUnderAGitHooksRepositoryVariables(unittest.TestCase):
+    """Run from a git hook (``GIT_DIR`` / ``GIT_WORK_TREE`` exported), the module still passes.
+
+    A plain ``unittest`` run has no conftest to drop the variables; the
+    module's own setup must, or :func:`assert_repo_root` sees every
+    fresh repository as the hook's and the fixtures fail closed.
+    """
+
+    def test_a_harness_class_passes_and_leaves_the_hooks_repository_alone(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="kiss-v6-hook-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        other = _make_repo(tmp / "other")
+        head = _git(other, "rev-parse", "HEAD")
+        env = {
+            **os.environ,
+            "GIT_DIR": str(other / ".git"),
+            "GIT_WORK_TREE": str(other),
+            "PYTHONPATH": os.pathsep.join(sys.path),
+        }
+        name = f"{__name__}.{TestStagedChangesAreNeverReportedAsNothingToCommit.__name__}"
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", name],
+            capture_output=True, text=True, env=env, cwd=tmp, timeout=120, check=False,
+        )
+        assert result.returncode == 0, result.stderr[-3000:]
+        assert _git(other, "rev-parse", "HEAD") == head
+        assert _git(other, "status", "--porcelain") == ""
 
 
 _PROBE_MERGE_FLOCK = """
@@ -341,6 +393,11 @@ def _runs(frame_locals: dict, command: str) -> bool:
     return bool(frame_locals.get("args", ())[:1] == (command,))
 
 
+def _runs_on(thread: threading.Thread, command: str, frame_locals: dict) -> bool:
+    """Whether *thread* enters the ``_git`` call running *command* (a :class:`Pause` matching)."""
+    return threading.current_thread() is thread and _runs(frame_locals, command)
+
+
 @posix_only("fcntl.flock probed from a second process")
 class TestCommitHoldsTheMergeLocksAroundEachGitStep(_CommitHarness):
     """Git Commit and a merge in another process or thread never run their git steps together.
@@ -356,7 +413,7 @@ class TestCommitHoldsTheMergeLocksAroundEachGitStep(_CommitHarness):
         """Whether the flock in *git_dir* (probed by a new process) and *main*'s lock are taken."""
         probe = subprocess.run(
             [sys.executable, "-c", _PROBE_MERGE_FLOCK, str(git_dir / "kiss-reclaim.lock")],
-            capture_output=True, text=True, timeout=120, check=True,
+            capture_output=True, text=True, timeout=30, check=True,
         )
         lock = repo_lock(main)
         free = lock.acquire(blocking=False)
@@ -369,44 +426,44 @@ class TestCommitHoldsTheMergeLocksAroundEachGitStep(_CommitHarness):
         tmp = Path(self.tmpdir)
         apart, meta, linked = tmp / "apart", tmp / "meta", tmp / "linked"
         _git(tmp, "init", "-q", "-b", "main", f"--separate-git-dir={meta}", str(apart))
-        _git(apart, "config", "user.email", "t@t")
-        _git(apart, "config", "user.name", "t")
+        _configure_identity(apart)
         _git(apart, "commit", "-q", "--allow-empty", "-m", "init")
         _git(apart, "worktree", "add", "-q", "-b", "side", str(linked))
         (linked / "f.txt").write_text("three\n")
-        staging = Pause(git_worktree._git.__code__, lambda frame: _runs(frame, "add"))
         thread = threading.Thread(
             target=self.server._commit_main_tree, args=("tab-v6", str(linked)),
         )
+        staging = Pause(git_worktree._git.__code__, partial(_runs_on, thread, "add"))
         with staging:
             thread.start()
-            self.addCleanup(thread.join, 120)
+            self.addCleanup(_join, thread)
             assert staging.paused.wait(60), "the commit never reached its git add"
             held = self._merge_locks_held(apart, meta)
             staging.release()
-            thread.join(120)
+            _join(thread)
         assert held == (True, True)
-        assert _wait_for(self.events, "autocommit_done")["committed"] is True
+        assert _event(self.events, "autocommit_done")["committed"] is True
 
     def test_both_git_phases_run_under_the_flock_and_the_main_repo_lock(self) -> None:
         linked = Path(self.tmpdir) / "linked"
         _git(self.repo, "worktree", "add", "-q", "-b", "side", str(linked))
         (linked / "f.txt").write_text("three\n")
-        generating = Pause(
-            commit_message.generate_commit_message_from_diff.__code__, lambda _: True,
-        )
-        staging = Pause(git_worktree._git.__code__, lambda frame: _runs(frame, "add"))
-        restaging = Pause(
-            git_worktree._git.__code__,
-            lambda frame: generating.paused.is_set() and _runs(frame, "add"),
-        )
-        committing = Pause(git_worktree._git.__code__, lambda frame: _runs(frame, "commit"))
         thread = threading.Thread(
             target=self.server._commit_main_tree, args=("tab-v6", str(linked)),
         )
+        generating = Pause(
+            commit_message.generate_commit_message_from_diff.__code__,
+            partial(on_thread, thread),
+        )
+        staging = Pause(git_worktree._git.__code__, partial(_runs_on, thread, "add"))
+        restaging = Pause(
+            git_worktree._git.__code__,
+            lambda frame: generating.paused.is_set() and _runs_on(thread, "add", frame),
+        )
+        committing = Pause(git_worktree._git.__code__, partial(_runs_on, thread, "commit"))
         with Pauses(staging, generating, restaging, committing):
             thread.start()
-            self.addCleanup(thread.join, 120)
+            self.addCleanup(_join, thread)
             for step, pause, held in (
                 ("git add", staging, True),
                 ("message generation", generating, False),
@@ -416,8 +473,8 @@ class TestCommitHoldsTheMergeLocksAroundEachGitStep(_CommitHarness):
                 assert pause.paused.wait(60), f"the commit never reached its {step}"
                 assert self._merge_locks_held(self.repo, self.repo / ".git") == (held, held), step
                 pause.release()
-            thread.join(120)
-        done = _wait_for(self.events, "autocommit_done")
+            _join(thread)
+        done = _event(self.events, "autocommit_done")
         assert done["committed"] is True, done
         assert _git(linked, "status", "--porcelain") == ""
         assert self._merge_locks_held(self.repo, self.repo / ".git") == (False, False)
@@ -476,7 +533,12 @@ class TestTabsOnTheSameRepositoriesTakeTheirLocksInOneOrder(unittest.TestCase):
         self.results[tab] = self.server._handle_worktree_action("nothing", tab)
 
     def test_each_tab_takes_the_two_locks_in_the_same_order(self) -> None:
-        """While this thread holds B's lock, an action that takes A's first shows it taken."""
+        """While this thread holds B's lock, each tab's action takes A's lock and waits for B's.
+
+        ``repo_locks`` orders the keys, so ``a-main`` comes first on both
+        paths: an action that took no lock, or B's before A's, never shows
+        A taken while B is held here.
+        """
         lock_a, lock_b = repo_lock(self.a), repo_lock(self.b)
         assert lock_a is not lock_b
         takes_a_first = {}
@@ -484,10 +546,10 @@ class TestTabsOnTheSameRepositoriesTakeTheirLocksInOneOrder(unittest.TestCase):
             thread = threading.Thread(target=self._detach, args=(tab,), daemon=True)
             with lock_b:
                 thread.start()
-                takes_a_first[tab] = _taken_elsewhere(lock_a, timeout=10)
+                takes_a_first[tab] = _taken_elsewhere(lock_a, timeout=30)
             thread.join(60)
             assert not thread.is_alive(), tab
-        assert takes_a_first["tab-ab"] == takes_a_first["tab-ba"], takes_a_first
+        assert takes_a_first == {"tab-ab": True, "tab-ba": True}, takes_a_first
         assert [self.results[tab]["success"] for tab in ("tab-ab", "tab-ba")] == [True, True]
 
 
@@ -526,7 +588,18 @@ class TestPendingWorktreeIsListedOnce(unittest.TestCase):
         real_git = shutil.which("git")
         assert real_git
         shim = shim_dir / "git"
-        shim.write_text(f'#!/bin/sh\necho "$@" >> {self.log}\nexec {real_git} "$@"\n')
+        # Only the calls about this test's folder are logged: a git run
+        # by another thread for another repository is not this listing's.
+        scope = "|".join(
+            f"*{shlex.quote(str(path))}*"
+            for path in {self.tmpdir, os.path.realpath(self.tmpdir)}
+        )
+        log = shlex.quote(str(self.log))
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'case "$(pwd -P) $*" in {scope}) printf \'%s\\n\' "$*" >> {log};; esac\n'
+            f'exec {shlex.quote(real_git)} "$@"\n'
+        )
         shim.chmod(0o755)
         saved_path = os.environ["PATH"]
         os.environ["PATH"] = f"{shim_dir}{os.pathsep}{saved_path}"
@@ -546,14 +619,12 @@ class TestPendingWorktreeIsListedOnce(unittest.TestCase):
         )
         assert files == ["f.txt", "new.txt"] and listing > 0
         present = self._git_calls(
-            lambda: self.server._present_pending_worktree(
-                "tab-v6-present", discard_if_empty=False,
-            ),
+            lambda: self.server._present_pending_worktree("tab-v6-present"),
         )
         assert present == listing, (present, listing)
         # Every field has a reader: the page (the branches, the tab) or the
         # daemon's file-link fallback (the directories).
-        assert _wait_for(self.events, "worktree_done", timeout=1) == {
+        assert _event(self.events, "worktree_done") == {
             "type": "worktree_done",
             "branch": wt.branch,
             "worktreeDir": str(wt.wt_dir),
@@ -565,7 +636,7 @@ class TestPendingWorktreeIsListedOnce(unittest.TestCase):
 
     def test_merge_refused_by_a_hook_keeps_the_bar_retryable(self) -> None:
         """A failed Merge leaves the worktree pending, so its result must keep the bar."""
-        _blank_provider_keys(self)
+        self.enterContext(OfflineFastModel())
         hook = self.repo / ".git" / "hooks" / "pre-commit"
         hook.parent.mkdir(exist_ok=True)
         hook.write_text("#!/bin/sh\nexit 1\n")
@@ -589,25 +660,19 @@ class TestPendingWorktreeIsListedOnce(unittest.TestCase):
             {"type": "worktreeAction", "action": "merge", "tabId": "tab-v6-present"},
         )
         self.repo.chmod(0o755)
-        result = _wait_for(self.events, "worktree_result", timeout=1)
+        result = _event(self.events, "worktree_result")
         assert result["success"] is False and "Permission denied" in result["message"], result
         assert result.get("retryable") is True, result
         assert self.agent._wt_pending and not self.state.is_merging
 
-    def test_presentation_of_an_unchanged_worktree_emits_nothing(self) -> None:
+    def test_resume_of_an_unchanged_worktree_discards_it_unannounced(self) -> None:
         wt = self.agent._wt
         assert wt is not None
         (wt.wt_dir / "f.txt").write_text("one\n")
         (wt.wt_dir / "new.txt").unlink()
-        listing = self._git_calls(lambda: worktree_changed_files(self.server, "tab-v6-present"))
-        present = self._git_calls(
-            lambda: self.server._present_pending_worktree(
-                "tab-v6-present", discard_if_empty=False,
-            ),
-        )
-        assert present == listing, (present, listing)
+        assert self.server._present_pending_worktree("tab-v6-present") is False
         assert self.events == []
-        assert self.agent._wt_pending
+        assert not self.agent._wt_pending and not wt.wt_dir.exists()
 
     def test_commit_whose_file_was_put_back_uncommitted_is_presented_not_discarded(self) -> None:
         """A task's commit is its work, also with the file as the base has it in index and on disk.
@@ -622,8 +687,8 @@ class TestPendingWorktreeIsListedOnce(unittest.TestCase):
         _git(wt.wt_dir, "commit", "-qam", "task work")
         (wt.wt_dir / "f.txt").write_text("one\n")
         _git(wt.wt_dir, "add", "f.txt")
-        assert self.server._present_pending_worktree("tab-v6-present", discard_if_empty=True)
-        assert _wait_for(self.events, "worktree_done", timeout=1)["branch"] == wt.branch
+        assert self.server._present_pending_worktree("tab-v6-present")
+        assert _event(self.events, "worktree_done")["branch"] == wt.branch
         assert worktree_changed_files(self.server, "tab-v6-present") == ["f.txt"]
         assert self.agent._wt_pending and wt.wt_dir.is_dir()
         assert _git(self.repo, "log", "--format=%s", f"main..{wt.branch}") == "task work\n"
@@ -643,7 +708,7 @@ class TestPendingWorktreeIsListedOnce(unittest.TestCase):
         assert _git(wt.wt_dir, "status", "--porcelain") == ""
         assert _git(wt.wt_dir, "rev-parse", "HEAD") == _git(self.repo, "rev-parse", "main")
         for _probe in ("the first listing", "the listing under the claim"):
-            assert self.server._present_pending_worktree("tab-v6-present", discard_if_empty=True)
+            assert self.server._present_pending_worktree("tab-v6-present")
         assert worktree_changed_files(self.server, "tab-v6-present") == ["f.txt"]
         assert self.agent._wt_pending and wt.wt_dir.is_dir()
         assert _git(self.repo, "log", "--format=%s", f"main..{wt.branch}") == "task work\n"
@@ -663,7 +728,7 @@ class TestPendingWorktreeIsListedOnce(unittest.TestCase):
         _git(wt.wt_dir, "branch", "-m", "renamed-by-the-user")
         [(_, files)] = self.server._list_pending(self.agent)
         assert files is None, files
-        assert self.server._present_pending_worktree("tab-v6-present", discard_if_empty=True)
+        assert self.server._present_pending_worktree("tab-v6-present")
         assert self.agent._wt_pending and wt.wt_dir.is_dir()
 
     @posix_only("a FIFO that blocks git's read of a .gitignore")
@@ -690,7 +755,7 @@ class TestPendingWorktreeIsListedOnce(unittest.TestCase):
         [(_, files)] = self.server._list_pending(self.agent)
         assert files is None, files
         assert self.server._present_pending_worktree("tab-v6-present") is True
-        done = _wait_for(self.events, "worktree_done", timeout=1)
+        done = _event(self.events, "worktree_done")
         assert [row["branch"] for row in done["worktrees"]] == [wt.branch]
         assert self.agent._wt_pending and (wt.wt_dir / "new.txt").exists()
 

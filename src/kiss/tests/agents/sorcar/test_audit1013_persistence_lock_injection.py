@@ -26,30 +26,33 @@ hundreds of injections while two peer threads loop the same path and
 a contender holds the path's condition lock in bursts, so every
 shared lock the path takes is contended, in a child process (a leaked
 lock would wedge the rest of the pytest session).  The writes are
-real: the driver counts the rounds it completed, the only exception
-the workers may raise is the injected interrupt, and the rows and
-events the path wrote are read back from the database afterwards, so
-a hammer that only failed on SQLite would not pass.  Every lock is
-asserted free after, and the process can still connect and close.
+real: every thread counts the rounds it completed itself, the
+interrupted worker must complete rounds of its own after the last
+interrupt, the only exception the workers may raise is the injected
+interrupt, and the rows and events the path wrote are read back from
+the database afterwards, so a hammer that only failed on SQLite would
+not pass.  Every lock is asserted free after, and the process can
+still connect and close.
 """
 
 from __future__ import annotations
 
+import dis
 import gc
 import os
 import sqlite3
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar import persistence
+from kiss.core.locked import locked_call
 from kiss.tests.lock_injection import (
     INJECTIONS,
     Contender,
@@ -57,6 +60,7 @@ from kiss.tests.lock_injection import (
     ignore_thread_interrupt,
     inject,
     lock_is_free,
+    run_in_child,
 )
 from kiss.tests.persistence_helpers import close_db
 
@@ -75,9 +79,13 @@ class _Peer(threading.Thread):
 
 
 class _OwnRounds:
-    """Calls *driver*, counting the rounds completed through this object alone."""
+    """Calls *driver*, counting the rounds completed through this object alone.
 
-    def __init__(self, driver: _TaskRow) -> None:
+    One per thread: a count the threads shared would lose increments,
+    and a peer's rounds would stand in for the interrupted worker's.
+    """
+
+    def __init__(self, driver: _TaskRow | _Events | _Reconnect) -> None:
         self.driver = driver
         self.completed = 0
 
@@ -92,7 +100,6 @@ class _TaskRow:
     contended = persistence._chat_context_cache_lock
 
     def __init__(self) -> None:
-        self.completed = 0
         self.last_task_id = ""
 
     def __call__(self) -> None:
@@ -100,9 +107,8 @@ class _TaskRow:
         persistence._save_task_result("done", task_id, success=True)
         persistence._load_chat_context_text("chat-of-" + task_id)
         self.last_task_id = task_id
-        self.completed += 1
 
-    def verify(self) -> None:
+    def verify(self, completed: int) -> None:
         """The last completed round's row and result are in the database."""
         row = persistence._get_db().execute(
             "SELECT task, result, success FROM task_history WHERE id = ?", (self.last_task_id,),
@@ -116,23 +122,21 @@ class _Events:
     contended = persistence._pending_cond
 
     def __init__(self) -> None:
-        self.completed = 0
         self.task_id, _chat_id = persistence._add_task("audit1013 events", chat_id="")
 
     def __call__(self) -> None:
         persistence._queue_chat_event({"type": "status", "n": 1}, self.task_id)
         persistence._flush_chat_events(self.task_id)
-        self.completed += 1
 
-    def verify(self) -> None:
-        """At least every completed round's event reached the events table."""
+    def verify(self, completed: int) -> None:
+        """The event of each of the *completed* rounds, at least, reached the events table."""
         persistence._flush_chat_events(self.task_id)
         row = persistence._load_chat_events_by_task_id(self.task_id)
         assert row is not None
         events = row["events"]
         assert isinstance(events, list)
         stored = sum(1 for e in events if e.get("type") == "status")
-        assert stored >= self.completed, (stored, self.completed)
+        assert stored >= completed, (stored, completed)
 
 
 class _Reconnect:
@@ -140,15 +144,11 @@ class _Reconnect:
 
     contended = persistence._init_tables_lock
 
-    def __init__(self) -> None:
-        self.completed = 0
-
     def __call__(self) -> None:
         persistence._close_thread_db()
         persistence._get_db().execute("SELECT 1").fetchall()
-        self.completed += 1
 
-    def verify(self) -> None:
+    def verify(self, completed: int) -> None:
         """A fresh handle still answers."""
         assert persistence._get_db().execute("SELECT 1").fetchone()[0] == 1
 
@@ -186,10 +186,25 @@ def _check_connections_closable() -> None:
     ]
     assert not leaked, f"a dead thread left its connection lock held: {leaked}"
     for name, target in (("_rw_lock", _take_write_lock), ("close_db", close_db)):
-        probe = threading.Thread(target=target, daemon=True)
+        errors: list[BaseException] = []
+        probe = threading.Thread(target=_record_error, args=(target, errors), daemon=True)
         probe.start()
         probe.join(20.0)
         assert not probe.is_alive(), f"{name} hung on a leaked lock"
+        if errors:
+            raise errors[0]
+    stale = [
+        key for key, (_c, owner, _p) in persistence._open_conns.items() if not owner.is_alive()
+    ]
+    assert not stale, f"close_db left dead threads' connections open: {stale}"
+
+
+def _record_error(target: Callable[[], object], errors: list[BaseException]) -> None:
+    """Run *target*, keeping what it raises for the test thread to re-raise."""
+    try:
+        target()
+    except BaseException as exc:  # noqa: BLE001 - re-raised on the test thread
+        errors.append(exc)
 
 
 class _UnexpectedErrors:
@@ -203,33 +218,78 @@ class _UnexpectedErrors:
             self.errors.append(f"{args.thread.name if args.thread else '?'}: {args.exc_value!r}")
 
 
-def _hammer_contended(driver: _TaskRow | _Events | _Reconnect) -> None:
+def _running(worker: Hammered) -> Hammered:
+    """Return *worker*, or a fresh thread on its call when an interrupt outside the call ended it.
+
+    A worker its call's own error ended is returned as it is, for the
+    hammer to raise that error.
+    """
+    if worker.is_alive() or worker.error is not None:
+        return worker
+    fresh = Hammered(worker.call)
+    fresh.start()
+    return fresh
+
+
+def _hammer_contended(driver: _TaskRow | _Events | _Reconnect) -> int:
     """Inject ``INJECTIONS`` interrupts into a thread looping *driver*; two peers loop it too.
 
     The peers and a contender on the driver's condition lock make every
     shared lock contended, so the worker's ``acquire()`` blocks and
     receives the interrupt on return, which is the gh-74174 window.
-    They are stopped before the locks are checked.
+    They are stopped before the locks are checked.  As in
+    :func:`kiss.tests.lock_injection.hammer`, nothing is injected while
+    the worker is outside the call (its bootstrap, a restart, its way
+    out): an interrupt there leaks ``threading``'s own registry lock
+    and blocks the next ``Thread.start()`` for good.  Such a slice is
+    not counted; the attempt cap bounds a worker that never reaches the
+    call.
+
+    Returns:
+        The rounds the worker and the peers completed in all, each
+        thread's counted by itself and summed once all are joined.
     """
     previous_hook = threading.excepthook
     unexpected = _UnexpectedErrors()
     threading.excepthook = unexpected
     gc.collect()
     gc.disable()
-    delivered = 0
-    peers: list[threading.Thread] = [_Peer(driver) for _ in range(2)]
+    delivered = attempts = 0
+    own = _OwnRounds(driver)
+    peer_rounds = [_OwnRounds(driver) for _ in range(2)]
+    peers: list[threading.Thread] = [_Peer(rounds) for rounds in peer_rounds]
     peers.append(Contender(driver.contended))
     for peer in peers:
         peer.start()
-    worker = Hammered(driver)
+    worker = Hammered(own)
     worker.start()
+    last: Hammered | None = None  # the thread the latest interrupt went to
     try:
-        for _ in range(INJECTIONS):
+        while delivered < INJECTIONS and attempts < 10 * INJECTIONS and worker.error is None:
+            attempts += 1
             time.sleep(0.0005)
-            if not worker.is_alive():
-                worker = Hammered(driver)
-                worker.start()
-            delivered += inject(worker)
+            worker = _running(worker)
+            if worker.in_call and inject(worker):
+                delivered += 1
+                last = worker
+        # The round in flight at the last interrupt may still be counted
+        # before the interrupt is raised: only a second one was started
+        # and completed after it, by the interrupted path itself.  A
+        # thread its interrupt ended outside the call recovers nothing,
+        # and the rounds of its replacement show nothing before it is
+        # interrupted in turn: the count starts again at that interrupt.
+        recovered = own.completed + 2
+        deadline = time.monotonic() + 20.0
+        while (
+            (worker is not last or own.completed < recovered)
+            and worker.error is None
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.001)
+            worker = _running(worker)
+            if worker is not last and worker.in_call and inject(worker):
+                last = worker
+                recovered = own.completed + 2
         worker.stop.set()
         worker.join(20.0)
         for peer in peers:
@@ -239,19 +299,23 @@ def _hammer_contended(driver: _TaskRow | _Events | _Reconnect) -> None:
     finally:
         gc.enable()
         threading.excepthook = previous_hook
+    if worker.error is not None:
+        raise worker.error
     assert not worker.is_alive(), "the worker hung on a lock"
     assert not any(peer.is_alive() for peer in peers), "a peer hung on a leaked lock"
     assert delivered > INJECTIONS // 2, "the interrupts did not reach the worker"
     assert not unexpected.errors, unexpected.errors
-    assert driver.completed > 0, "the path never completed a round"
+    assert worker is last and own.completed >= recovered, (
+        "the interrupted worker completed no round after the last interrupt"
+    )
     leaked = [name for name, lock in _persistence_locks().items() if not lock_is_free(lock)]
     assert not leaked, f"an interrupt leaked {leaked}"
+    return own.completed + sum(rounds.completed for rounds in peer_rounds)
 
 
 def _redirect_home() -> None:
-    """Point persistence at a fresh database under a temporary home."""
-    home = Path(tempfile.mkdtemp(prefix="audit1013-persist-"))
-    os.environ["KISS_HOME"] = str(home)
+    """Point persistence at a fresh database under the ``KISS_HOME`` the parent made."""
+    home = Path(os.environ["KISS_HOME"])
     persistence._KISS_DIR = home
     persistence._DB_PATH = home / "history.db"
 
@@ -260,24 +324,15 @@ def run_hammer(name: str) -> None:
     """Child-process body: hammer the path *name*, check its writes landed and no lock leaked."""
     _redirect_home()
     driver = _DRIVERS[name]()
-    _hammer_contended(driver)
-    driver.verify()
+    driver.verify(_hammer_contended(driver))
     _check_connections_closable()
 
 
-def _run_in_child(call: str) -> None:
-    """Run the module-level *call* (``"f(args)"``) in a child process; it must exit 0."""
-    proc = subprocess.run(
-        [sys.executable, "-c", f"import {__name__} as m; m.{call}"],
-        capture_output=True, text=True, timeout=240, check=False,
-    )
-    assert proc.returncode == 0, f"{call}: {proc.stderr[-3000:]}"
-
-
 @pytest.mark.parametrize("path", sorted(_DRIVERS))
-def test_persistence_lock_paths(path: str) -> None:
+def test_persistence_lock_paths(path: str, tmp_path: Path) -> None:
     """No persistence site a task thread runs leaks a lock under injection."""
-    _run_in_child(f"run_hammer({path!r})")
+    # The child keeps its database under *tmp_path*, which pytest removes.
+    run_in_child(__name__, f"run_hammer({path!r})", 240, KISS_HOME=str(tmp_path))
 
 
 def run_two_stops(second: str) -> None:
@@ -366,9 +421,11 @@ def run_two_stops(second: str) -> None:
 
 
 @pytest.mark.parametrize("second", ["teardown", "rollback"])
-def test_a_second_stop_while_the_first_unwinds_keeps_the_connection_writable(second: str) -> None:
+def test_a_second_stop_while_the_first_unwinds_keeps_the_connection_writable(
+    second: str, tmp_path: Path
+) -> None:
     """The thread writes on after two stops, the second in the lock's repair or the rollback."""
-    _run_in_child(f"run_two_stops({second!r})")
+    run_in_child(__name__, f"run_two_stops({second!r})", 240, KISS_HOME=str(tmp_path))
 
 
 def run_stop_inside_token_callback() -> None:
@@ -388,16 +445,40 @@ def run_stop_inside_token_callback() -> None:
             target=lock._drop_writer_ref, args=(weakref.ref(token),), daemon=True,
         )
         callback.start()
-        time.sleep(0.2)  # the callback thread is parked in ``acquire``
+        # Held here, the mutex keeps the callback thread in ``acquire`` from
+        # the moment it is seen there until this block is left.
+        deadline = time.monotonic() + 20.0
+        while not _in_acquire_of_locked_call(callback):
+            assert callback.is_alive(), "the callback ended without the mutex"
+            assert time.monotonic() < deadline, "the callback never waited for the mutex"
+            time.sleep(0.001)
         assert inject(callback) == 1
     callback.join(5.0)
     assert not callback.is_alive(), "the callback thread hung"
     assert lock_is_free(lock._mutex), "the stopped callback kept the mutex"
 
 
-def test_a_stop_in_a_token_callback_releases_the_mutex() -> None:
+def _acquire_call_offset() -> int:
+    """Return the offset, in ``locked_call``'s bytecode, of its call of ``lock.acquire``."""
+    instructions = list(dis.get_instructions(locked_call))
+    load = next(i for i, ins in enumerate(instructions) if ins.argval == "acquire")
+    return next(ins.offset for ins in instructions[load:] if ins.opname.startswith("CALL"))
+
+
+def _in_acquire_of_locked_call(thread: threading.Thread) -> bool:
+    """Whether *thread* is inside the ``lock.acquire`` call that ``locked_call`` makes."""
+    assert thread.ident is not None
+    frame = sys._current_frames().get(thread.ident)
+    return (
+        frame is not None
+        and frame.f_code is locked_call.__code__
+        and frame.f_lasti == _acquire_call_offset()
+    )
+
+
+def test_a_stop_in_a_token_callback_releases_the_mutex(tmp_path: Path) -> None:
     """A token callback that takes a stop on its acquire leaves the mutex free."""
-    _run_in_child("run_stop_inside_token_callback()")
+    run_in_child(__name__, "run_stop_inside_token_callback()", 240, KISS_HOME=str(tmp_path))
 
 
 def _connect(path: Path) -> persistence._LockedConnection:

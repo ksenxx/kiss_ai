@@ -8,7 +8,92 @@
        main.js keeps it on the palette on screen. -->
   <meta name="theme-color" content="#f8fafc">
   {{HEAD_SCRIPT}}
+  <!-- The appearance this browser has stored (theme, contrast, text
+       size), put on before the first frame.  The server renders the
+       light palette at the default size and main.js starts after
+       frames have been painted: left to main.js alone, the page
+       flashes white on every load in the dark theme.  The keys and the
+       rules are those of readAppearance, resolveRemoteTheme and
+       applyFontSize in main.js, which applies the same again when it
+       starts; which palette a page wears is stated there once ("The
+       palette rule"), and a page with no theme stored wears the
+       system's.  Ahead of the first style sheet, so that the script
+       waits for none; the body gets its classes the moment the parser
+       creates it (an observer is called back before any frame). -->
+  <script>
+    (function applyStoredAppearance() {
+      'use strict';
+
+      /**
+       * Give the body the stored theme and contrast once the parser
+       * has created it.  The observer's callback, with the two choices
+       * bound ahead of its own arguments; it stops observing at the
+       * first body it finds.
+       */
+      function dressBody(dark, highContrast, _records, observer) {
+        if (!document.body) return;
+        observer.disconnect();
+        document.body.classList.toggle('light-theme', !dark);
+        document.body.classList.toggle('high-contrast', highContrast);
+      }
+
+      /**
+       * The choice stored under *key*, or null where none is stored
+       * or the browser refuses the read.  Each choice is read apart,
+       * as readAppearance in main.js reads it: a read that fails
+       * takes no other choice with it.
+       */
+      function stored(key) {
+        try {
+          return localStorage.getItem(key);
+        } catch (_e) {
+          // No storage for this page, or none for this key: nothing
+          // is stored.
+          return null;
+        }
+      }
+
+      const theme = stored('kissRemoteTheme');
+      const contrast = stored('kissRemoteContrast');
+      const size = stored('kissRemoteFontSize');
+      if (/^(1\d|20)$/.test(size)) {
+        document.documentElement.style.setProperty('--theme-font-size', size + 'px');
+      }
+      const hour = new Date().getHours();
+      const dark = theme === 'dark'
+        || (theme === 'auto' && (hour >= 19 || hour < 7))
+        || (theme !== 'light' && theme !== 'auto'
+          && matchMedia('(prefers-color-scheme: dark)').matches);
+      new MutationObserver(dressBody.bind(null, dark, contrast === 'high')).observe(
+        document.documentElement,
+        {childList: true}
+      );
+    })();
+  </script>
+  <!-- The ring of the loading cover (#kiss-server-loading below) turns
+       with the clock, a turn to each second, as the rings of the app's
+       start pages do (appStart.html, appWindow.html): the cover that
+       takes their place goes on from the angle their ring was at.  The
+       ring is not on the page yet: it is looked for in every frame
+       until it is, and a frame's callback runs before the frame is
+       painted, so the ring is at the clock's angle in its first one.
+       A ring that stands still (prefers-reduced-motion) has no turn to
+       set. -->
+  <script>
+    requestAnimationFrame(function ringOnTheClock() {
+      'use strict';
+      const ring = document.querySelector('.kiss-server-loading-spinner');
+      if (!ring) {
+        requestAnimationFrame(ringOnTheClock);
+        return;
+      }
+      for (const turn of ring.getAnimations()) {
+        turn.startTime = -(performance.timeOrigin % 1000);
+      }
+    });
+  </script>
   <link href="{{STYLE_HREF}}" rel="stylesheet">
+  {{APPS_STYLE_TAGS}}
   <!-- @@singularity:userchat-style@@ -->
   <link id="hljs-theme" href="{{HLJS_CSS_HREF}}" rel="stylesheet">
   <link rel="icon" type="image/svg+xml" href="{{ICON_SVG_HREF}}">
@@ -55,6 +140,43 @@
     </symbol>
   </svg>
   <div id="app" style="display:none;">
+    <!-- The strip along the top of the window, on every surface:
+         "machine > working directory · project" on one line in the
+         middle of the window's top edge, over every pane of the
+         desktop page and over every screen of a phone, where it stays
+         whatever the page shows (main.css #top-strip; a panel that
+         fills the window begins under it).  It is the app's first
+         element, so it is there with the app and with nothing else:
+         not over the loading cover, not over the password view.  The
+         machine drop-down lists this daemon's machine
+         (configData.machine) and the registered machines (the
+         `machines` reply); main.js sends the pick as `machine` with
+         every submit, so it can be changed while a task runs: that
+         task stays put, the next one goes to the pick.  The working
+         directory drop-down lists every directory selected so far
+         (configData.recent_work_dirs) and ends with "Choose ...",
+         which opens a folder picker; a pick becomes the global working
+         directory every surface's next task runs in.  Each drop-down
+         is a button that shows the entry in use (.strip-select-label,
+         renderStripLabel in main.js), ends in the down chevron that
+         its ::after draws (main.css) and opens a list of the page's
+         own under itself, with a search box (media/searchSelect.js).
+         The select next to it is never shown: it holds the entries
+         and the pick, main.js fills it and hears its `change`. -->
+    <div id="top-strip">
+      <!-- The app's icon (the baby face, kiss-icon.png) heads the strip. -->
+      <img id="top-strip-icon" src="{{ICON_PNG_HREF}}" alt="" aria-hidden="true">
+      <span id="chat-machine-wrap" class="strip-select"><button type="button" class="strip-select-btn" title="The machine this chat's next task runs on"><span class="kiss-sr-only">Machine: </span><span class="strip-select-label"></span></button><select id="chat-machine" hidden></select></span>
+      <span id="top-strip-sep" aria-hidden="true" hidden>&gt;</span>
+      <span id="chat-workdir-wrap" class="strip-select"><button type="button" class="strip-select-btn" title="The working directory the next task runs in"><span class="kiss-sr-only">Working directory: </span><span class="strip-select-label"></span></button><select id="chat-workdir" hidden></select></span>
+      <!-- The project of the chat on screen (main.js renderChatProject):
+           shown once a project exists, for a chat that runs on this
+           machine.  A pick moves the chat into that project, whose
+           settings its tasks then run with. -->
+      <span id="chat-project-sep" aria-hidden="true" hidden>&middot;</span>
+      <span id="chat-project-wrap" class="strip-select" hidden><button type="button" class="strip-select-btn" title="The project this chat is in"><span class="kiss-sr-only">Project: </span><span class="strip-select-label"></span></button><select id="chat-project" hidden></select></span>
+    </div>
+
     <!-- The chat on screen is the one picked in the Chats panel: there
          is no row of chat tabs.  The GROUP strip (see renderTabBar in
          main.js) holds the chat on screen with the sub-agents it
@@ -79,7 +201,7 @@
     <!-- What opens at the top of the chat pane, in the flow of the
          chat (a row of its own, which pushes the transcript down
          instead of covering it): the folder picker of the working
-         directory drop-down (#bottom-strip), the sign-in panel and the
+         directory drop-down (#top-strip), the sign-in panel and the
          tips the daemon shows at load (main.js, tips.js).  With
          nothing open it takes no room. -->
     <div id="chat-panels">
@@ -143,13 +265,17 @@
          (taskInfoRows in main.js).
          Task Progress (#meta-info) shows the running task's /eta
          report. The daemon shares each report with the sidebar and
-         updates it every 5 minutes while a page has the task's chat on
-         its screen, every 30 minutes otherwise, when the user presses
+         updates it once it is as old as the task was when it was
+         asked for (two minutes at least: about each time the task is
+         twice as old), and every 5
+         minutes at the latest while a page has the task's chat on its
+         screen, every 30 minutes otherwise, when the user presses
          Refresh, and when the user puts the chat on screen in the place
          of another.
          main.js polls getTaskUpdate while the report is on screen and
-         counts down to the estimated finish in #meta-info-eta between
-         updates.  While there is nothing to
+         shows the time left in #meta-info-eta, aged between updates
+         (agedEta: the finishes the task has already passed are ruled
+         out).  While there is nothing to
          show — no running task — main.js keeps the `visible` class
          off #meta-info: the list is all the line opens to.  So it is
          in compact mode (#compact-btn): the Live card tells the
@@ -201,10 +327,44 @@
          reference via aria-controls="output". -->
     <div id="output" role="tabpanel" aria-label="Chat">
       <div id="welcome">
-        <img id="welcome-logo" class="welcome-logo welcome-logo-light" src="{{WELCOME_LOGO_SRC}}" alt="" width="840" height="657">
-        <img id="welcome-logo-dark" class="welcome-logo welcome-logo-dark" src="{{WELCOME_LOGO_DARK_SRC}}" alt="" width="840" height="657">
-        <h2>Welcome to {{PRODUCT_NAME}}</h2>
-        <p>{{TAGLINE}}</p>
+        <!-- The wordmark follows the chat's machine. -->
+        <img id="welcome-logo" class="welcome-logo welcome-logo-light" src="{{WELCOME_LOGO_SRC}}" alt="{{PRODUCT_NAME}}" width="840" height="657">
+        <img id="welcome-logo-dark" class="welcome-logo welcome-logo-dark" src="{{WELCOME_LOGO_DARK_SRC}}" alt="{{PRODUCT_NAME}}" width="840" height="657">
+        <h2>What would you like to accomplish?</h2>
+        <p class="welcome-lede">From complex objectives to completed outcomes.</p>
+        <!-- onWelcomeChipClick inserts an editable example without sending it. -->
+        <div id="welcome-chips" class="welcome-chips">
+          <button type="button" class="welcome-chip" data-prompt="Build a booking app for a community workshop. Let people reserve and cancel time slots, prevent double bookings, and deliver a working demo with tests and setup instructions.">
+            <span class="welcome-chip-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><polyline points="8 7 3 12 8 17"/><polyline points="16 7 21 12 16 17"/><line x1="13.5" y1="5" x2="10.5" y2="19"/></svg></span>
+            <span class="welcome-chip-title">Build a product</span>
+            <span class="welcome-chip-sub">From idea to production</span>
+          </button>
+          <button type="button" class="welcome-chip" data-prompt="Automate my weekly sales report. Combine the order files in this folder, flag duplicates, and chart sales against last week. Test it on sample data and give me a command I can schedule.">
+            <span class="welcome-chip-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M6.5 10v5a2 2 0 0 0 2 2H14"/></svg></span>
+            <span class="welcome-chip-title">Automate a workflow</span>
+            <span class="welcome-chip-sub">From process to execution</span>
+          </button>
+          <button type="button" class="welcome-chip" data-prompt="Find out why this project's tests fail intermittently. Research the known causes of such failures, reproduce one, fix the root cause, and run the suite repeatedly to verify the fix.">
+            <span class="welcome-chip-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><line x1="15.5" y1="15.5" x2="21" y2="21"/><line x1="10.5" y1="7.5" x2="10.5" y2="13.5"/><line x1="7.5" y1="10.5" x2="13.5" y2="10.5"/></svg></span>
+            <span class="welcome-chip-title">Research and solve a complex problem</span>
+            <span class="welcome-chip-sub">From investigation to validated solution</span>
+          </button>
+          <button type="button" class="welcome-chip" data-prompt="Prepare a launch kit for a neighborhood tool library. Compare three existing programs, estimate startup costs, and deliver a six-week plan, a volunteer checklist, and a printable flyer.">
+            <span class="welcome-chip-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/><line x1="12" y1="12" x2="19" y2="5"/><polyline points="16 5 19 5 19 8"/></svg></span>
+            <span class="welcome-chip-title">Deliver a project</span>
+            <span class="welcome-chip-sub">From objective to completion</span>
+          </button>
+          <button type="button" class="welcome-chip" data-prompt="Make this project's slowest command run faster. Profile it, find the bottlenecks, speed them up without changing the output, and report timings before and after with the tests still passing.">
+            <span class="welcome-chip-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 18a8 8 0 1 1 16 0"/><line x1="12" y1="18" x2="16" y2="11"/><line x1="3" y1="18" x2="21" y2="18"/></svg></span>
+            <span class="welcome-chip-title">Optimize a software</span>
+            <span class="welcome-chip-sub">From profile to measured speedup</span>
+          </button>
+          <button type="button" class="welcome-chip" data-prompt="Train a model that predicts customer churn from the CSV files in this folder. Clean the data, compare a few model types, tune the best one on held-out data, and deliver the trained model with an evaluation report.">
+            <span class="welcome-chip-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="5" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M6.4 7.4l4.2 3.2M6.4 16.6l4.2-3.2M13.4 10.6l4.2-3.2M13.4 13.4l4.2 3.2"/></svg></span>
+            <span class="welcome-chip-title">Train an AI model</span>
+            <span class="welcome-chip-sub">From data to evaluated model</span>
+          </button>
+        </div>
       </div>
     </div>
     <!-- What opens right above the composer, in the flow of the chat
@@ -265,7 +425,7 @@
                  icon is then struck through (renderAutocompleteBtn). -->
             <button id="input-autocomplete-btn" type="button" data-tooltip="Turn off autocomplete" aria-label="Turn off autocomplete" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/><line class="autocomplete-off-mark" x1="4" y1="4" x2="20" y2="20"/></svg></button>
             <button id="input-save-btn" type="button" data-tooltip="Save this prompt to a file" aria-label="Save prompt to a file" style="display:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg></button>
-            <button id="input-clear-btn" aria-label="Clear input" style="display:none;">&times;</button>
+            <button id="input-clear-btn" data-tooltip="Clear input" aria-label="Clear input" style="display:none;">&times;</button>
           </div>
         </div>
         <div id="input-footer">
@@ -277,7 +437,10 @@
                  hides the text box and this row of buttons, all but
                  the button itself, which then brings them back
                  (main.js applyDrawerState). -->
-            <button id="input-drawer-btn" type="button" aria-expanded="true" aria-controls="input-container" data-tooltip="Collapse input panel" aria-label="Collapse input panel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+            <button id="input-drawer-btn" type="button" aria-expanded="true" aria-controls="input-container" data-tooltip="Collapse input panel" aria-label="Collapse input panel">
+              <svg class="collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+              <svg class="chat-bubble" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h10a5 5 0 0 1 5 5v6a5 5 0 0 1-5 5h-7l-6 3v-4a5 5 0 0 1-2-4V8a5 5 0 0 1 5-5Z"/></svg>
+            </button>
             <button id="menu-btn" data-tooltip="Show or hide chats" aria-label="Show or hide chats">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
             </button>
@@ -308,9 +471,10 @@
                   <span class="more-item-label">Inject promptlet</span>
                 </button>
                 <button id="voice-btn" class="toggle-btn more-menu-item" role="menuitem" data-tooltip="Voice trigger: listen for the phrase 'Hey Sorcar'" aria-label="Voice trigger: listen for the phrase 'Hey Sorcar'">
-                  <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></span>
+                  <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="6" x2="8" y2="18"/><line x1="12" y1="3" x2="12" y2="21"/><line x1="16" y1="6" x2="16" y2="18"/><line x1="20" y1="10" x2="20" y2="14"/></svg></span>
                   <span class="more-item-label">Voice trigger</span>
                 </button>
+                <div class="more-menu-sep" role="separator"></div>
                 <button id="share-btn" class="toggle-btn more-menu-item" role="menuitem" data-tooltip="Save chat as reports/chat-&lt;id&gt;.html" aria-label="Save chat as reports/chat-&lt;id&gt;.html">
                   <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg></span>
                   <span class="more-item-label">Save chat</span>
@@ -319,6 +483,7 @@
                   <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></span>
                   <span class="more-item-label">Attach files</span>
                 </button>
+                <div class="more-menu-sep" role="separator"></div>
                 <!-- Act on the folder of the chat on screen, on its
                      machine: #autocommit-btn commits the folder's
                      changes and #create-pr-btn pushes its branch and
@@ -332,6 +497,7 @@
                   <span class="more-item-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg></span>
                   <span class="more-item-label">Create pull request</span>
                 </button>
+                <div class="more-menu-sep" role="separator"></div>
                 <!-- Downloads /webclip.mobileconfig, a signed profile
                      that puts a full-screen icon for the webapp on an
                      iPhone or iPad Home Screen.  Safari on the phone
@@ -363,61 +529,58 @@
               <div id="model-dropdown">
                 <div class="search-wrap">
                   <input type="text" id="model-search" placeholder="Search models..." aria-label="Search models">
-                  <button class="search-clear-btn" id="model-search-clear" aria-label="Clear search" style="display:none;">&times;</button>
+                  <button class="search-clear-btn" id="model-search-clear" data-tooltip="Clear search" aria-label="Clear search" style="display:none;">&times;</button>
                 </div>
+                <!-- What the two numbers of a model's row are; not
+                     shown while the list holds folders (toggleModelDD
+                     in main.js). -->
+                <div class="model-list-caption">Input / output, $ per 1M tokens</div>
                 <div id="model-list"></div>
               </div>
             </div>
             <span id="wait-spinner"></span>
+            <!-- Stop has a slot of its own, whose room is always kept
+                 (the remote stylesheet), so nothing in this row moves
+                 when a task starts or ends.  Send stays beside it while
+                 the task runs: it sends the follow-up to the running
+                 task, and a phone has no other way to send (Enter adds
+                 a line there). -->
+            <span id="stop-slot">
+              <button id="stop-btn" data-tooltip="Stop agent" aria-label="Stop agent" style="display:none;">
+                <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+              </button>
+            </span>
             <button id="send-btn" data-tooltip="Send message" aria-label="Send message">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
             </button>
-            <button id="stop-btn" data-tooltip="Stop agent" aria-label="Stop agent" style="display:none;">
-              <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
-            </button>
           </div>
         </div>
+        <!-- The comet that travels the composer's ring while the task
+             of the chat on screen runs (the remote stylesheet,
+             body.task-running): decoration only. -->
+        <span id="composer-comet" aria-hidden="true"></span>
       </div>
     </div>
 
-    <!-- The strip along the bottom of the window, on every surface:
-         "machine > working directory · project" on one line, under
-         every pane of the desktop page and under the composer of a
-         narrow one.  The machine drop-down lists this daemon's machine
-         (configData.machine) and the registered machines (the
-         `machines` reply); main.js sends the pick as `machine` with
-         every submit, so it can be changed while a task runs: that
-         task stays put, the next one goes to the pick.  The working
-         directory drop-down lists every directory selected so far
-         (configData.recent_work_dirs) and ends with "Choose ...",
-         which opens a folder picker; a pick becomes the global working
-         directory every surface's next task runs in.  Each drop-down
-         is a button that shows the entry in use (.strip-select-label,
-         renderStripLabel in main.js), ends in the down chevron that
-         its ::after draws (main.css) and opens a list of the page's
-         own with a search box (media/searchSelect.js).  The select
-         next to it is never shown: it holds the entries and the pick,
-         main.js fills it and hears its `change`. -->
-    <div id="bottom-strip">
-      <!-- The app's icon (the baby face, kiss-icon.png) heads the strip. -->
-      <img id="bottom-strip-icon" src="{{ICON_PNG_HREF}}" alt="" aria-hidden="true">
-      <span id="chat-machine-wrap" class="strip-select"><button type="button" class="strip-select-btn" title="The machine this chat's next task runs on"><span class="kiss-sr-only">Machine: </span><span class="strip-select-label"></span></button><select id="chat-machine" hidden></select></span>
-      <span id="bottom-strip-sep" aria-hidden="true" hidden>&gt;</span>
-      <span id="chat-workdir-wrap" class="strip-select"><button type="button" class="strip-select-btn" title="The working directory the next task runs in"><span class="kiss-sr-only">Working directory: </span><span class="strip-select-label"></span></button><select id="chat-workdir" hidden></select></span>
-      <!-- The project of the chat on screen (main.js renderChatProject):
-           shown once a project exists, for a chat that runs on this
-           machine.  A pick moves the chat into that project, whose
-           settings its tasks then run with. -->
-      <span id="chat-project-sep" aria-hidden="true" hidden>&middot;</span>
-      <span id="chat-project-wrap" class="strip-select" hidden><button type="button" class="strip-select-btn" title="The project this chat is in"><span class="kiss-sr-only">Project: </span><span class="strip-select-label"></span></button><select id="chat-project" hidden></select></span>
-    </div>
+    <!-- The Stop of a phone's folded composer.  A phone folds the
+         composer away while a task runs, and #stop-btn with it: this
+         button then stands beside the one that unfolds the composer,
+         over the transcript's lower right corner, and a press on it
+         is a press on Stop (main.js stopShownTask).  The remote
+         stylesheet shows its slot exactly while the composer is
+         folded away and the task of the chat on screen runs, and has
+         the button pulse as #stop-btn does while a stop is pending.
+         The slot stands outside #input-area, whose slide (main.js
+         moveRow) clips all it holds: it can fade out while the
+         composer comes back. -->
+    <span id="drawer-stop-slot"><button id="drawer-stop-btn" type="button" aria-label="Stop the task" title="Stop the task"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button></span>
 
     <button type="button" class="pane-grip" data-pane="sidebar" aria-label="Move history panel" aria-describedby="pane-grip-help" title="Drag to move (double-click to reset)"></button>
     <div id="sidebar">
       <button id="sidebar-close" aria-label="Close sidebar">&times;</button>
       <!-- The history panel holds the Chats view only.  The remote
-           webapp's Explorer and Source Control views live in the
-           task-info panel (two of the tabs of #meta-explorer below). -->
+           webapp's Explorer and Source Control views are apps of
+           src/kiss/apps/, opened from the Apps section below. -->
       <div id="sidebar-body">
         <div id="sidebar-views">
       <div id="sidebar-tab-history-panel" class="sidebar-section">
@@ -439,8 +602,8 @@
         <button type="button" id="settings-row" class="sidebar-nav-row" aria-expanded="false" aria-controls="settings-panel"><svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>Settings</span></button>
         <div class="history-search-row">
           <div class="search-wrap">
-            <input type="text" id="history-search" placeholder="Search prompts..." aria-label="Search prompts">
-            <button class="search-clear-btn" id="history-search-clear" aria-label="Clear search" style="display:none;">&times;</button>
+            <input type="text" id="history-search" placeholder="Search chat names and prompts" aria-label="Search chat names and prompts">
+            <button class="search-clear-btn" id="history-search-clear" data-tooltip="Clear search" aria-label="Clear search" style="display:none;">&times;</button>
           </div>
           <!-- Filter and group: every filter of the list and the choice
                between chat panels and a flat list, in the menu below
@@ -466,8 +629,8 @@
             <button type="button" class="fg-option" role="menuitemradio" data-for="hf-favorite" data-checked="0">All</button>
             <button type="button" class="fg-option" role="menuitemradio" data-for="hf-favorite" data-checked="1">Only favorites</button>
           </div>
-          <!-- Off by default: the tasks the cron scheduler launched
-               (history rows with is_cron) stay hidden until it is on. -->
+          <!-- Off by default: tasks started by the scheduler, an agent or a
+               program (history rows with is_cron) stay hidden until it is on. -->
           <button type="button" class="fg-row" data-fg="cron" role="menuitem" aria-haspopup="menu" aria-expanded="false" popovertarget="fg-cron" popovertargetaction="show"><span class="fg-row-name">Cron tasks</span><span class="fg-row-value"></span></button>
           <div id="fg-cron" class="fg-menu fg-submenu" data-fg="cron" popover="auto" role="menu" aria-label="Cron tasks">
             <input type="checkbox" id="hf-cron" hidden>
@@ -534,7 +697,7 @@
               <option value="">All</option>
             </select>
           </div>
-          <!-- Work dir filter: the same directories as the bottom
+          <!-- Work dir filter: the same directories as the top
                strip's working-directory drop-down (the current one,
                then the ones adopted before, newest first).  The
                options arrive as `workDirs` on page one of every
@@ -565,9 +728,10 @@
           </div>
           <!-- @@singularity:history-share-rows@@ -->
         </div>
-        <div id="history-list">
-          <div class="sidebar-empty">No conversations yet</div>
-        </div>
+        <!-- Empty until the daemon's first page of chats: the list
+             says that it has none only once that is known
+             (renderHistory in main.js). -->
+        <div id="history-list"></div>
       </div>
         </div>
       </div>
@@ -586,257 +750,67 @@
            header row whose chevron button collapses it, followed by a
            scrolling body; the .meta-section-resizer after a section
            separates it from the next one and, while both sides are
-           expanded, drags the boundary between them.  By default
-           every expanded section gets an equal share of the height;
-           the last expanded section fills whatever height the others
-           leave.  A .meta-section-pinned section (Recommendations)
-           sits on the bottom strip: its body is as tall as its
-           content, at most an equal share, instead of taking one,
-           and only its own chevron folds or opens it.  Every section
-           starts expanded, except on the first load after an install
-           or an update, which folds every section but the pinned one
+           expanded, drags the boundary between them.  An expanded
+           section gets its data-share of the height (1 where it has
+           none): the Apps section three fourths, Recommendations the rest.
+           Every section starts expanded, and does again on the first
+           load after an install or an update
            (resetMetaSectionsForVersion).  To add a panel, put one
            more <section class="meta-section"> (a unique id, a header
            with a .meta-section-toggle, a .meta-section-body) followed
            by its .meta-section-resizer before #meta-footer. -->
-      <!-- Machines section (#meta-users is the id the scripts and the
-           style sheet know it by): global, not per task, and the
-           panel's first.  Its body is empty
-           here: the module that lists the machines is mounted into it
-           (media/machinesPane.js). -->
       <!-- @@singularity:meta-users@@ -->
-      <section class="meta-section" id="meta-users" aria-label="Machines">
-        <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-machines-pane"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Machines</span></button>
-        </div>
-        <div id="meta-machines-pane" class="meta-section-body"></div>
-      </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Machines section" aria-controls="meta-machines-pane" tabindex="0"></div>
       <!-- @@singularity:meta-users-end@@ -->
-      <!-- Apps · Explorer · Source Control section (remote webapp
-           only; main.js lifts `hidden` under body.remote-chat): the
-           apps that open beside the chat and the two views of the
-           workspace, a tab each (the section keeps the id it had as
-           the Explorer section).  A tabbed section has a
-           tab strip (.meta-tabs) under its header; a tab (.meta-tab)
-           names its pane with aria-controls, and the pane of the
-           picked tab is the one on show, which the metasections block
-           of main.js sees to for every tabbed section.  A pane
-           (.meta-pane) holds what a section of its own would hold
-           under the header: a status line, where it has one, and its
-           scrolling body.  What else is of one pane only (a refresh
-           button of the header) names that pane with data-pane and
-           shows with it.
-           The Apps tab, the first and so the one on show until
-           another is picked, is a grid of tiles (.launcher-grid),
-           each an icon over its name.  #terminal-btn and #browser-btn
+      <!-- Apps section: a home screen of app icons (.launcher-grid),
+           each an icon over its name, three fourths of the panel's height.
+           A tile opens its app in a tab of the content window.
+           #terminal-btn and #browser-btn
            open a tab on the machine and in the folder of the chat on
-           screen.  The four after them stand for the features that
+           screen.  The seven after them stand for the features that
            only the enterprise version has, which each names in
-           data-enterprise (KISS Office, KISS Connect, SDLC, Baby TV):
-           pressed, such a tile says so and where to ask (main.js,
+           data-enterprise (KISS Documents, KISS Presentations, KISS
+           Spreadsheets and KISS Meetings, the four apps of KISS
+           Office, then KISS Connect, SDLC, Baby TV): pressed, such a
+           tile says so and where to ask (main.js,
            onEnterpriseTileClick).  The enterprise version puts its
-           own tiles, which open these features, in their place.
-           The Explorer tab is the workspace's folders and files as an
-           expandable tree (listDir -> dirListing).  A file click goes
-           through openFile, so it opens as a content tab.  The Source
-           Control tab is the working tree's changes (gitStatus) above
-           a graph of the recent commits (gitLog); a commit expands to
-           the files it modified, and the Changes row names the branch
-           the working tree is on (#scm-branch).  The header counts
-           the uncommitted files (#scm-hdr-count) whichever tab is on
-           show, and while the section is folded: it holds nothing
-           else that comes and goes with a tab but the two refresh
-           buttons, one in the place of the other (the Apps tab has
-           nothing to reload, and its header keeps the box of one,
-           unseen: main.css), so picking a tab moves neither the tab
-           strip nor the place where a long title is cut. -->
-      <section class="meta-section" id="meta-explorer" aria-label="Apps &middot; Explorer &middot; Source Control" hidden>
-        <div class="sidebar-hdr meta-section-hdr meta-info-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-launcher explorer-tree scm-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Apps &middot; Explorer &middot; Source Control</span><span id="scm-hdr-count" class="scm-count" title="Uncommitted files"></span></button>
-          <button type="button" id="explorer-refresh" class="meta-section-refresh" data-pane="meta-explorer-pane" title="Refresh explorer" aria-label="Refresh explorer" hidden><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg></button>
-          <button type="button" id="scm-refresh" class="meta-section-refresh" data-pane="meta-scm-pane" title="Refresh source control" aria-label="Refresh source control" hidden><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg></button>
+           own tiles, which open these features, in their place.  The
+           apps of src/kiss/apps (Explorer, Source Control, Machines,
+           Skills, Extensions, Plugins, Connectors, Schedule, Spend)
+           add their icons after these (appKit.js); their windows wait
+           in #app-dock until a tab shows one.  Over the grid, the
+           search box that leaves the tiles whose name holds its text
+           (#meta-launcher-query; main.js, filterLauncherTiles) and
+           the line that says when none is left. -->
+      <section class="meta-section" id="meta-launcher-section" aria-label="Apps" data-share="3">
+        <div class="sidebar-hdr meta-section-hdr">
+          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-launcher"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Apps</span></button>
         </div>
-        <div id="meta-explorer-tabs" class="meta-tabs" role="tablist" aria-label="Apps, explorer and source control">
-          <button type="button" id="meta-launcher-tab" class="meta-tab" role="tab" aria-selected="true" aria-controls="meta-launcher-pane" tabindex="0">Apps</button>
-          <button type="button" id="meta-explorer-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-explorer-pane" tabindex="-1">Explorer</button>
-          <button type="button" id="meta-scm-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-scm-pane" tabindex="-1">Source Control</button>
+        <div id="meta-launcher-search" class="skills-search" role="search">
+          <input type="text" id="meta-launcher-query" placeholder="Search apps" aria-label="Search apps by name" autocomplete="off" spellcheck="false" enterkeyhint="go">
+          <button type="button" id="meta-launcher-query-clear" class="search-clear-btn" aria-label="Clear search" style="display:none;">&times;</button>
         </div>
-        <div id="meta-launcher-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-launcher-tab">
-          <div id="meta-launcher" class="launcher-grid meta-section-body">
+        <div id="meta-launcher-status" class="meta-info-status skills-status" aria-live="polite"></div>
+          <div id="meta-launcher" class="launcher-grid meta-section-body" role="group" aria-label="Apps">
             <button type="button" id="terminal-btn" class="launcher-tile" data-tooltip="Open a terminal on the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open terminal"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="launcher-tile-name">Terminal</span></button>
             <button type="button" id="browser-btn" class="launcher-tile" data-tooltip="Open the browser of the machine running {{PRODUCT_NAME}} as a tab" aria-label="Open browser"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span class="launcher-tile-name">Browser</span></button>
             <!-- @@singularity:view-buttons@@ -->
-            <button type="button" id="office-btn" class="launcher-tile" data-enterprise="KISS Office" data-tooltip="KISS Office (documents and files): in the enterprise version" aria-label="KISS Office"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg><span class="launcher-tile-name">Office</span></button>
+            <button type="button" id="documents-btn" class="launcher-tile" data-enterprise="KISS Documents" data-tooltip="KISS Documents (documents to write and share): in the enterprise version" aria-label="KISS Documents"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/></svg><span class="launcher-tile-name">Documents</span></button>
+            <button type="button" id="presentations-btn" class="launcher-tile" data-enterprise="KISS Presentations" data-tooltip="KISS Presentations (slides to build and present): in the enterprise version" aria-label="KISS Presentations"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v12H3z"/><path d="M12 16v4"/><path d="M8 20h8"/><path d="M7 12l3-3 2.5 2.5L17 8"/></svg><span class="launcher-tile-name">Presentations</span></button>
+            <button type="button" id="spreadsheets-btn" class="launcher-tile" data-enterprise="KISS Spreadsheets" data-tooltip="KISS Spreadsheets (tables, formulas and charts): in the enterprise version" aria-label="KISS Spreadsheets"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/><path d="M8.5 11.5h7v6h-7z"/><path d="M8.5 14.5h7"/><path d="M12 11.5v6"/></svg><span class="launcher-tile-name">Spreadsheets</span></button>
+            <button type="button" id="meetings-btn" class="launcher-tile" data-enterprise="KISS Meetings" data-tooltip="KISS Meetings (messages, calls and meetings with the people of this machine): in the enterprise version" aria-label="KISS Meetings"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-4 3.5V17H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M8.5 8H12a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H8.5a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><path d="M13 10l3.5-1.8v4.6L13 11"/></svg><span class="launcher-tile-name">Meetings</span></button>
+            <button type="button" id="drive-btn" class="launcher-tile" data-enterprise="KISS Drive" data-tooltip="KISS Drive (files and folders): in the enterprise version" aria-label="KISS Drive"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 14l3.5-9h11l3.5 9"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 16.5h.1M10 16.5h.1"/></svg><span class="launcher-tile-name">Drive</span></button>
+            <button type="button" id="calendar-btn" class="launcher-tile" data-enterprise="Calendar" data-tooltip="Calendar (events and meetings): in the enterprise version" aria-label="Calendar"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7.5 3v4m9-4v4M3 10h18M7.5 14h.1M12 14h.1M16.5 14h.1M7.5 17.5h.1M12 17.5h.1"/></svg><span class="launcher-tile-name">Calendar</span></button>
+            <button type="button" id="chat-btn" class="launcher-tile" data-enterprise="Chat" data-tooltip="Chat with other users: in the enterprise version" aria-label="Chat"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 9c0 3.3-3.1 6-7 6a8 8 0 0 1-3-.6L3 16l1.3-3.5A5.4 5.4 0 0 1 3 9c0-3.3 3.1-6 7-6s7 2.7 7 6Z"/><path d="M19.5 10.5A5.1 5.1 0 0 1 20 17l1 4-4-1.7a7.7 7.7 0 0 1-8-2"/></svg><span class="launcher-tile-name">Chat</span></button>
             <button type="button" id="connect-btn" class="launcher-tile" data-enterprise="KISS Connect" data-tooltip="KISS Connect (sign the connectors in): in the enterprise version" aria-label="KISS Connect"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span class="launcher-tile-name">Connect</span></button>
             <button type="button" id="sdlc-btn" class="launcher-tile" data-enterprise="SDLC" data-tooltip="SDLC (one ticket-numbered chat from the first idea to the release): in the enterprise version" aria-label="SDLC"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="6" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="12" r="2.5"/><path d="M7.5 6h3a6 6 0 0 1 6 6"/><path d="M7.5 18h3a6 6 0 0 0 6-6"/></svg><span class="launcher-tile-name">SDLC</span></button>
             <button type="button" id="simpleapp-btn" class="launcher-tile" data-enterprise="Baby TV" data-tooltip="Baby TV (the simple view of {{PRODUCT_NAME}}): in the enterprise version" aria-label="Baby TV"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="7" width="20" height="15" rx="2"/><polyline points="17 2 12 7 7 2"/><line x1="9" y1="12.5" x2="9.01" y2="12.5"/><line x1="15" y1="12.5" x2="15.01" y2="12.5"/><path d="M9 16.5s1.1 1.5 3 1.5 3-1.5 3-1.5"/></svg><span class="launcher-tile-name">Baby TV</span></button>
             <!-- @@singularity:view-buttons-end@@ -->
           </div>
-        </div>
-        <div id="meta-explorer-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-explorer-tab" hidden>
-          <div id="explorer-tree" class="explorer-tree meta-section-body" role="tree" aria-multiselectable="true" aria-label="Workspace files">
-            <div class="sidebar-empty">No workspace folder</div>
-          </div>
-        </div>
-        <div id="meta-scm-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-scm-tab" hidden>
-          <div id="scm-body" class="scm-body meta-section-body">
-            <div class="scm-section">
-              <button type="button" class="scm-section-hdr" aria-expanded="true" aria-controls="scm-changes"><svg class="scm-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Changes</span><span id="scm-branch" class="scm-branch"></span><span id="scm-changes-count" class="scm-count"></span></button>
-              <div id="scm-changes" role="tree" aria-label="Changes">
-                <div class="sidebar-empty">No changes</div>
-              </div>
-            </div>
-            <div class="scm-section">
-              <button type="button" class="scm-section-hdr" aria-expanded="true" aria-controls="scm-graph"><svg class="scm-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Graph</span><span id="scm-graph-count" class="scm-count"></span></button>
-              <div id="scm-graph" role="tree" aria-label="Commit graph">
-                <div class="sidebar-empty">No commits</div>
-              </div>
-            </div>
-          </div>
-        </div>
       </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Apps &middot; Explorer &middot; Source Control section" aria-controls="meta-launcher explorer-tree scm-body" tabindex="0"></div>
-      <!-- Skills · Extensions · Plugins and Connectors ·
-           Schedule · Spend sections: global, not per task (the
-           sidebarpanels block of main.js polls the daemon for them).
-           Skills
-           Extensions Plugins (the #meta-skills section) has a tab for
-           each of the three: the skills, the Gemini CLI extensions
-           and the Claude Code plugins the agent can use.  A tab's
-           pane lists what is there (the `skills` reply to getSkills,
-           `packages` to getPackages), with a delete button on every
-           row the user may delete (deleteSkill -> skillDelete,
-           deletePackage -> packageDelete), under a search of the
-           internet (searchSkills -> skillSearch, searchPackages ->
-           packageSearch), where a found row's + has the daemon check
-           it for vulnerabilities and add it (installSkill ->
-           skillInstall, installPackage -> packageInstall).  Connectors
-           Schedule Spend is described where it is, under this one. -->
-      <section class="meta-section" id="meta-skills" aria-label="Skills &middot; Extensions &middot; Plugins">
-        <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-skills-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Skills &middot; Extensions &middot; Plugins</span></button>
-          <button type="button" id="meta-skills-refresh" class="meta-section-refresh" title="Reload the skills, extensions and plugins" aria-label="Refresh skills, extensions and plugins"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
-        </div>
-        <!-- The tab strip picks the pane on show: the skills, the
-             extensions or the plugins.  It and the search row of the
-             picked tab (data-pane names the pane a row shows with)
-             stay put above the scrolling body, which the three panes
-             share and which holds
-             that tab's pane: what its search found (shown once a
-             search was made) over the list of what is there.  The
-             three search rows and the three panes are alike, with
-             `skills`, `extensions` or `plugins` in their ids. -->
-        <div id="meta-skills-tabs" class="meta-tabs" role="tablist" aria-label="Skills, extensions and plugins">
-          <button type="button" id="meta-skills-tab" class="meta-tab" role="tab" aria-selected="true" aria-controls="meta-skills-pane" tabindex="0">Skills</button>
-          <button type="button" id="meta-extensions-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-extensions-pane" tabindex="-1">Extensions</button>
-          <button type="button" id="meta-plugins-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-plugins-pane" tabindex="-1">Plugins</button>
-        </div>
-        <div id="meta-skills-search" class="skills-search" role="search" data-pane="meta-skills-pane">
-          <input type="text" id="meta-skills-query" placeholder="Search skills on the internet" aria-label="Search skills on the internet" autocomplete="off" spellcheck="false" enterkeyhint="search">
-          <button type="button" id="meta-skills-search-btn" class="skills-search-btn" title="Search skills" aria-label="Search skills"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
-        </div>
-        <div id="meta-extensions-search" class="skills-search" role="search" data-pane="meta-extensions-pane" hidden>
-          <input type="text" id="meta-extensions-query" placeholder="Search extensions or owner/repo" aria-label="Search extensions on the internet, or name a GitHub repository" autocomplete="off" spellcheck="false" enterkeyhint="search">
-          <button type="button" id="meta-extensions-search-btn" class="skills-search-btn" title="Search extensions" aria-label="Search extensions"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
-        </div>
-        <div id="meta-plugins-search" class="skills-search" role="search" data-pane="meta-plugins-pane" hidden>
-          <input type="text" id="meta-plugins-query" placeholder="Search plugins or owner/repo" aria-label="Search plugins on the internet, or name a GitHub repository" autocomplete="off" spellcheck="false" enterkeyhint="search">
-          <button type="button" id="meta-plugins-search-btn" class="skills-search-btn" title="Search plugins" aria-label="Search plugins"><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></button>
-        </div>
-        <div id="meta-skills-body" class="meta-section-body">
-          <div id="meta-skills-pane" role="tabpanel" aria-labelledby="meta-skills-tab">
-            <div id="meta-skills-found" class="skills-found" hidden>
-              <div class="skills-found-hdr"><span id="meta-skills-found-title" class="skills-found-title" aria-live="polite"></span><button type="button" id="meta-skills-clear" class="skills-clear" title="Clear the search results" aria-label="Clear the search results">Clear</button></div>
-              <ul id="meta-skills-results" class="sidebar-panel-list" aria-label="Skills found"></ul>
-            </div>
-            <div id="meta-skills-status" class="meta-info-status skills-status" aria-live="polite">Loading&hellip;</div>
-            <ul id="meta-skills-list" class="sidebar-panel-list" aria-label="Available skills"></ul>
-          </div>
-          <div id="meta-extensions-pane" role="tabpanel" aria-labelledby="meta-extensions-tab" hidden>
-            <div id="meta-extensions-found" class="skills-found" hidden>
-              <div class="skills-found-hdr"><span id="meta-extensions-found-title" class="skills-found-title" aria-live="polite"></span><button type="button" id="meta-extensions-clear" class="skills-clear" title="Clear the search results" aria-label="Clear the search results">Clear</button></div>
-              <ul id="meta-extensions-results" class="sidebar-panel-list" aria-label="Extensions found"></ul>
-            </div>
-            <div id="meta-extensions-status" class="meta-info-status skills-status" aria-live="polite">Loading&hellip;</div>
-            <ul id="meta-extensions-list" class="sidebar-panel-list" aria-label="Added extensions"></ul>
-          </div>
-          <div id="meta-plugins-pane" role="tabpanel" aria-labelledby="meta-plugins-tab" hidden>
-            <div id="meta-plugins-found" class="skills-found" hidden>
-              <div class="skills-found-hdr"><span id="meta-plugins-found-title" class="skills-found-title" aria-live="polite"></span><button type="button" id="meta-plugins-clear" class="skills-clear" title="Clear the search results" aria-label="Clear the search results">Clear</button></div>
-              <ul id="meta-plugins-results" class="sidebar-panel-list" aria-label="Plugins found"></ul>
-            </div>
-            <div id="meta-plugins-status" class="meta-info-status skills-status" aria-live="polite">Loading&hellip;</div>
-            <ul id="meta-plugins-list" class="sidebar-panel-list" aria-label="Added plugins"></ul>
-          </div>
-        </div>
-      </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Skills &middot; Extensions &middot; Plugins section" aria-controls="meta-skills-body" tabindex="0"></div>
-      <!-- Connectors · Schedule · Spend section: three more global
-           subpanels, a tab each (the section keeps the id it had as
-           the Connectors section, which was the Apps one before).
-           Connectors is a grid of the third-party agents' logos
-           (media/connectorLogos.js, a monogram for an agent without
-           one): in its brand's colour when the agent is connected,
-           greyed out when it is not, and then a click on it launches
-           a new task that connects it.  A click on a connected one
-           asks what to do with it in the grid itself, in a box under
-           the logo's row, not in a notification.  The status line
-           names the logo under the pointer.  The search row over it,
-           built as a Skills tab's and shown with the Connectors tab
-           (data-pane), narrows the grid to the agents whose name has
-           the text typed; its × button empties it.  Schedule lists the
-           scheduled cron jobs, each with edit / run / pause / copy /
-           delete buttons.  Its body starts with a line that gives an
-           example of the slash command that schedules a job
-           (.meta-section-example): it scrolls away with the list
-           under it, so it takes none of the panel's height (a body
-           with no more than a row's room shows its rows instead:
-           main.css), and its command inserts itself into the message
-           box on a click, Enter or Space, as an id of the Task Info
-           list does (data-insert-id).  Spend is the task history's
-           all-time cost, a daily cost heatmap (weeks as columns,
-           Monday first, latest week at the right) and cost-by-model
-           bars, which the sidebarpanels block of main.js draws into
-           #meta-spend-graph from the daemon's spendReport reply. -->
-      <section class="meta-section" id="meta-apps" aria-label="Connectors &middot; Schedule &middot; Spend">
-        <div class="sidebar-hdr meta-section-hdr">
-          <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-apps-list meta-schedule-body meta-spend-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Connectors &middot; Schedule &middot; Spend</span></button>
-          <button type="button" id="meta-apps-refresh" class="meta-section-refresh" data-pane="meta-apps-pane" title="Check the connectors' sign-in state again" aria-label="Refresh connectors"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
-          <button type="button" id="meta-schedule-refresh" class="meta-section-refresh" data-pane="meta-schedule-pane" title="Reload the scheduled jobs" aria-label="Refresh schedule" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
-          <button type="button" id="meta-spend-refresh" class="meta-section-refresh" data-pane="meta-spend-pane" title="Reload the spend figures" aria-label="Refresh spend" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path fill="currentColor" d="M14.5 1.5v5h-5z"/></svg></button>
-        </div>
-        <div id="meta-apps-tabs" class="meta-tabs" role="tablist" aria-label="Connectors, schedule and spend">
-          <button type="button" id="meta-apps-tab" class="meta-tab" role="tab" aria-selected="true" aria-controls="meta-apps-pane" tabindex="0">Connectors</button>
-          <button type="button" id="meta-schedule-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-schedule-pane" tabindex="-1">Schedule</button>
-          <button type="button" id="meta-spend-tab" class="meta-tab" role="tab" aria-selected="false" aria-controls="meta-spend-pane" tabindex="-1">Spend</button>
-        </div>
-        <div id="meta-apps-search" class="skills-search" role="search" data-pane="meta-apps-pane">
-          <input type="text" id="meta-apps-query" placeholder="Search connectors" aria-label="Search connectors" autocomplete="off" spellcheck="false" enterkeyhint="search">
-          <button type="button" id="meta-apps-query-clear" class="search-clear-btn" aria-label="Clear search" style="display:none;">&times;</button>
-        </div>
-        <div id="meta-apps-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-apps-tab">
-          <div id="meta-apps-status" class="meta-info-status skills-status" aria-live="polite">Checking&hellip;</div>
-          <ul id="meta-apps-list" class="meta-section-body app-grid"></ul>
-        </div>
-        <div id="meta-schedule-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-schedule-tab" hidden>
-          <div id="meta-schedule-status" class="meta-info-status" aria-live="polite">Loading&hellip;</div>
-          <div id="meta-schedule-body" class="meta-section-body">
-            <div class="meta-section-example">Example: <span class="meta-example-cmd" role="button" tabindex="0" data-insert-id="/cron every weekday at 9am summarize my unread email" data-tooltip="Insert into the message box" aria-label="/cron every weekday at 9am summarize my unread email: insert into the message box">/cron every weekday at 9am summarize my unread email</span></div>
-            <ul id="meta-schedule-list" class="sidebar-panel-list"></ul>
-          </div>
-        </div>
-        <div id="meta-spend-pane" class="meta-pane" role="tabpanel" aria-labelledby="meta-spend-tab" hidden>
-          <div id="meta-spend-status" class="meta-info-status" aria-live="polite">Loading&hellip;</div>
-          <div id="meta-spend-body" class="meta-section-body">
-            <div id="meta-spend-graph"></div>
-          </div>
-        </div>
-      </section>
-      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Connectors &middot; Schedule &middot; Spend section" aria-controls="meta-apps-list meta-schedule-body meta-spend-body" tabindex="0"></div>
-      <!-- Recommendations section: global too, and pinned to the
-           bottom strip (.meta-section-pinned), the panel's free
-           height above it.  The sidebarpanels block of main.js shows
+      <div class="meta-section-resizer" role="separator" aria-orientation="horizontal" aria-label="Resize the Apps section" aria-controls="meta-launcher" tabindex="0"></div>
+      <!-- Recommendations section: global, a fourth of the
+           panel's height under the Apps.  The sidebarpanels block of
+           main.js shows
            the next tasks the 6-hourly /recommendations cron job
            suggested from the last day's task history (the daemon's
            recommendations reply) one at a time, the next one sliding
@@ -844,19 +818,29 @@
            step to the task before and after the one on show.
            Activating the task on show opens a new chat with it in the
            composer.  The chevron of the header folds the card away
-           and brings it back.  Hidden until the machine has
-           answered; from then on it stays, and while there is no
-           task to show the body says why in the card's place: the
+           and brings it back.  While there is no task to show the
+           body says why in the card's place: the
            error of the machine's reply
            (#meta-recommendations-status), else that no run has
            stored one yet or the user ran them all
            (#meta-recommendations-empty), with the command that
            suggests tasks now, which a click inserts into the
-           message box. -->
-      <section class="meta-section meta-section-pinned" id="meta-recommendations" aria-label="Recommendations" hidden>
+           message box.  While the section fills the window (its
+           expand button, media/panelExpand.js) it lists every task,
+           one card under the other, under a search box that leaves
+           the tasks with every word typed (#meta-recommendations-query,
+           with the line that says when none is left); the step
+           buttons are away then and the rotation rests (main.js,
+           onRecommendationsExpand). -->
+      <section class="meta-section" id="meta-recommendations" aria-label="Recommendations" data-share="1">
         <div class="sidebar-hdr meta-section-hdr">
           <button type="button" class="meta-section-toggle" aria-expanded="true" aria-controls="meta-recommendations-body"><svg class="meta-section-chevron" viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg><span>Recommendations</span></button>
         </div>
+        <div id="meta-recommendations-search" class="skills-search" role="search" hidden>
+          <input type="text" id="meta-recommendations-query" placeholder="Search recommendations" aria-label="Search recommendations" autocomplete="off" spellcheck="false" enterkeyhint="search">
+          <button type="button" id="meta-recommendations-query-clear" class="search-clear-btn" aria-label="Clear search" style="display:none;">&times;</button>
+        </div>
+        <div id="meta-recommendations-none" class="meta-info-status skills-status" aria-live="polite"></div>
         <div id="meta-recommendations-body" class="meta-section-body">
           <button type="button" class="recommendation-step" data-step="-1" data-tooltip="Previous recommendation" aria-label="Previous recommendation" disabled><svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>
           <div id="meta-recommendations-status" class="meta-info-status is-error" aria-live="polite"></div>
@@ -891,6 +875,9 @@
         </div>
       </div>
     </div>
+    <!-- The windows of the apps (src/kiss/apps) while no tab shows
+         them: out of the layout, kept with what they show. -->
+    <div id="app-dock" hidden></div>
     <div id="meta-resizer" class="pane-handle" data-pane="meta" role="separator" aria-orientation="vertical" aria-label="Resize side panel" aria-controls="meta-panel" tabindex="0" title="Drag to resize (double-click to reset)"></div>
     <!-- The phone layout's cards (main.js, "The cards follow the
          finger"): the chat and the open file share their place in the
@@ -904,11 +891,11 @@
          The Settings row of the Chats sidebar (#settings-row) opens
          and closes it; its X and Escape close it too. -->
     <div id="settings-panel" role="region" aria-label="Settings">
-      <button id="settings-panel-close" aria-label="Close settings">&times;</button>
+      <button id="settings-panel-close" data-tooltip="Close settings" aria-label="Close settings">&times;</button>
       <div class="sidebar-section">
         <div class="sidebar-hdr">{{PRODUCT_NAME}} Configuration{{VERSION_SUFFIX}}</div>
         <!-- Which machine's settings the form shows: the machine of
-             the bottom strip's drop-down when it is a registered
+             the top strip's drop-down when it is a registered
              remote machine (main.js forwards the form's loads and
              saves there), hidden for this daemon. -->
         <div id="settings-machine" class="settings-machine" hidden></div>
@@ -941,12 +928,12 @@
             <label class="config-label">Max budget per task ($)
               <input type="number" id="cfg-max-budget" min="0" step="1">
             </label>
-            <div class="config-label" id="cfg-default-model-row">Default model
+            <div class="config-label">Default model
               <div class="pick-field">
                 <button type="button" id="cfg-default-model" class="pick-field-btn" aria-haspopup="true" aria-label="Default model" title="The model a chat's tasks run on. A project's default model and the model picked under a chat's text box come before it."></button>
               </div>
             </div>
-            <div class="config-label" id="cfg-default-work-dir-row">Default working directory
+            <div class="config-label">Default working directory
               <div class="pick-field">
                 <button type="button" id="cfg-default-work-dir" class="pick-field-btn" aria-haspopup="true" aria-label="Default working directory" title="The folder a chat's tasks run in. A project's default folder comes before it, and so does the folder picked at the top of a chat that is in no project."></button>
               </div>
@@ -1394,7 +1381,27 @@
          it): while it asks for the remote password it is the page, and
          nothing else of the app is laid out (main.css,
          body.auth-view-open). -->
-{{AUTH_MODAL}}  </div>
+{{AUTH_MODAL}}
+    <!-- The phone's screen switcher: the map of its four full-screen
+         cards (Chats, Agent, Content, Apps), shown under 900px only
+         (the remote stylesheet).  A press turns to that card through the
+         code a swipe uses, and the pill under the buttons stands at
+         its --nav-pos: the index of the card on screen plus, while a
+         finger drags a card, the part of the way it has gone (main.js,
+         syncPhoneNav and onCardDrag).  The Content button is disabled
+         while no file is open, so the bar keeps its four segments. -->
+    <nav id="phone-nav" aria-label="Screens">
+      <span id="phone-nav-pill" aria-hidden="true" style="--nav-pos:1"></span>
+      <button type="button" class="phone-nav-btn" data-screen="chats">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg><span class="phone-nav-label">Chats</span></button>
+      <button type="button" class="phone-nav-btn" data-screen="chat" aria-current="page">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span class="phone-nav-label">Agent</span></button>
+      <button type="button" class="phone-nav-btn" data-screen="file" aria-disabled="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><span class="phone-nav-label">Content</span></button>
+      <button type="button" class="phone-nav-btn" data-screen="info">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span class="phone-nav-label">Apps</span></button>
+    </nav>
+  </div>
 
   <script>window.__BRAND__ = {{BRAND_JSON}};</script>
   <script>window.__HLJS_THEME_CSS__ = {{HLJS_THEME_CSS}};</script>
@@ -1423,7 +1430,7 @@
   <!-- The Projects page (the sidebar's Projects row opens it as a tab):
        one settings panel per project. -->
   <script src="{{PROJECTS_SRC}}"></script>
-  <!-- The brand logos of the Connectors grid (the #meta-apps section). -->
+  <!-- The brand logos of the Connectors grid (the Connectors app). -->
   <script src="{{CONNECTOR_LOGOS_SRC}}"></script>
   <!-- Phone layout of the remote page: a horizontal swipe steps
        between the chats, chat, file and task-info screens. -->
@@ -1442,14 +1449,16 @@
        follows. -->
   <script src="{{KISS_SOUNDS_SRC}}"></script>
   <!-- @@singularity:userchat-scripts@@ -->
-  <!-- The Machines pane (window.MachinesPane), which main.js mounts
-       where the page has a place for it (#meta-machines-pane). -->
-  <script src="{{MACHINES_PANE_SRC}}"></script>
+  <!-- The apps of the Apps panel (src/kiss/apps, in the order of its
+       apps.json): the kit (window.KissApps), then each app, which
+       puts its icon into #meta-launcher and its window into
+       #app-dock, where main.js finds the ids it drives. -->
+  {{APPS_SCRIPT_TAGS}}
   <!-- The autocomplete of the text boxes other than the composer
        (window.TextAutocomplete): main.js gives it its way to the
        daemon and the users' addresses. -->
   <script src="{{TEXT_AUTOCOMPLETE_SRC}}"></script>
-  <!-- The list, with a search box, that a drop-down of the bottom
+  <!-- The list, with a search box, that a drop-down of the top
        strip opens (window.SearchSelect): main.js gives each of the
        three its own. -->
   <script src="{{SEARCH_SELECT_SRC}}"></script>

@@ -25,7 +25,6 @@ const {randomUUID} = require('crypto');
 const {
   makePage: makeChatPage,
   send,
-  readyTabId,
   clickTab,
   sendWorkDir,
   sendTabsState,

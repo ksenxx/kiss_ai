@@ -21,6 +21,8 @@ Branches not covered here, and why (unreachable without test doubles):
 
 from __future__ import annotations
 
+import contextlib
+import http.client
 import http.server
 import json
 import re
@@ -28,10 +30,9 @@ import subprocess
 import threading
 import time
 import urllib.request
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -41,18 +42,15 @@ from kiss.agents.sorcar.web_use_tool import WebUseTool
 from kiss.core.models.model import _tool_summary_and_params
 from kiss.core.processes import kill_process_tree, popen_process_group
 from kiss.server.browser_tab import BrowserTabService
-from kiss.server.standalone_app import playwright_chromium
 from kiss.tests.agents.sorcar.test_chrome_bridge import ExtensionPeer
+from kiss.tests.agents.sorcar.test_web_use_tool_attach_stop_wave2 import (
+    require_playwright_chromium,
+)
 from kiss.tests.server._memory_printer import MemoryPrinter
 
-pytestmark = pytest.mark.skipif(
-    not (Path.home() / ".cache" / "ms-playwright").is_dir(),
-    reason="Playwright browsers not installed",
-)
-
-# How long a page script keeps the renderer busy: longer than the 3 s
-# bound of a CDP round trip, so a Runtime.enable sent meanwhile times out.
-_SPIN_MS = 5000
+# The longest a renderer stays blocked in its request for ``/hold`` when no test lets
+# it go: far beyond the 3 s bound of a CDP round trip, and no page is blocked for good.
+_HOLD_MAX_SECS = 60.0
 
 _PAGES = {
     "/page-a": "<title>page-a</title><p>first tab</p>",
@@ -74,8 +72,9 @@ _PAGES = {
     "/opener": "<title>opener</title><p>opener</p>",
     "/busy": (
         "<title>busy</title><p>busy</p><script>console.log('before');"
-        "function spin(ms) { setTimeout(() => {"
-        " const end = Date.now() + ms; while (Date.now() < end) {} }, 0); }"
+        # A synchronous request blocks the renderer until the server answers it.
+        "function hold() { setTimeout(() => { const request = new XMLHttpRequest();"
+        " request.open('GET', '/hold', false); request.send(); }, 0); }"
         "</script>"
     ),
     "/details": (
@@ -89,8 +88,30 @@ _PAGES = {
 }
 
 
+class _Hold:
+    """One busy interval of a renderer: its request for ``/hold`` is answered on release."""
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()  # the blocked renderer's request has arrived
+        self.release = threading.Event()  # the test lets the request return
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    """The page server; ``hold`` is the busy interval a request for ``/hold`` belongs to."""
+
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _Handler)
+        self.hold = _Hold()
+
+
 class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 — http.server API
+        if self.path == "/hold":
+            hold = cast(_Server, self.server).hold
+            hold.entered.set()
+            hold.release.wait(_HOLD_MAX_SECS)
         body = _PAGES.get(self.path, "<title>missing</title>").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -120,12 +141,7 @@ class _UserChrome:
     """
 
     def __init__(self, profile: Path, first_url: str) -> None:
-        # Asked on a thread of its own: the lookup starts a sync Playwright,
-        # which must not share a thread with the tool's.
-        with ThreadPoolExecutor(1) as pool:
-            executable = pool.submit(playwright_chromium).result(timeout=120)
-        if executable is None:
-            pytest.skip("Playwright's Chromium is not installed")
+        executable = require_playwright_chromium()
         self._profile = profile
         self.url = ""  # set by _answers(), from the port the browser published
         said = profile.with_name(profile.name + ".stderr")
@@ -148,9 +164,14 @@ class _UserChrome:
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,
             )
-        if not _poll(self._answers, 60):
-            # Nobody has this Chrome to stop it yet: it is not left behind, and one that
-            # died is told from one that is slow.
+        try:
+            ready = _poll(self._answers, 60)
+        except BaseException:
+            # Nobody has this Chrome to stop it yet: it is not left behind.
+            self.stop()
+            raise
+        if not ready:
+            # Not left behind either, and one that died is told from one that is slow.
             status = self.proc.poll()
             self.stop()
             state = "still running" if status is None else f"exited with status {status}"
@@ -172,7 +193,7 @@ class _UserChrome:
             port = int((self._profile / "DevToolsActivePort").read_text().split("\n")[0])
             self.url = f"http://127.0.0.1:{port}"
             return bool(self._get("/json/version"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, http.client.HTTPException):
             return False
 
     def tabs(self) -> list[dict[str, Any]]:
@@ -195,17 +216,40 @@ class _UserChrome:
 
 
 @pytest.fixture
-def server() -> Any:
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    httpd.daemon_threads = True
+def httpd() -> Iterator[_Server]:
+    httpd = _Server()
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    yield httpd
+    httpd.hold.release.set()  # a renderer a failed test left blocked
     httpd.shutdown()
     httpd.server_close()
 
 
 @pytest.fixture
+def server(httpd: _Server) -> str:
+    return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+@contextlib.contextmanager
+def _renderer_held(web: WebUseTool, httpd: _Server, start: str) -> Iterator[None]:
+    """Run the block while the renderer of the page script *start* is busy.
+
+    *start* calls the page's ``hold()``.  The block is entered once the renderer's
+    synchronous request has arrived (it is busy by then, however slow the machine) and
+    the renderer is let go when the block is left, or after ``_HOLD_MAX_SECS``.
+    """
+    hold = httpd.hold = _Hold()
+    try:
+        assert web.evaluate_script(start) == "1"
+        assert hold.entered.wait(30), "the renderer did not get busy"
+        yield
+    finally:
+        hold.release.set()
+
+
+@pytest.fixture
 def web(tmp_path: Path) -> Any:
+    require_playwright_chromium()
     tool = WebUseTool(user_data_dir=str(tmp_path / "agent"), headless=True)
     yield tool
     tool.close()
@@ -214,9 +258,11 @@ def web(tmp_path: Path) -> Any:
 @pytest.fixture
 def user_chrome(tmp_path: Path, server: str) -> Any:
     chrome = _UserChrome(tmp_path / "user-chrome", f"{server}/page-a")
-    assert _poll(lambda: any(t["title"] == "page-a" for t in chrome.tabs()))
-    yield chrome
-    chrome.stop()
+    try:
+        assert _poll(lambda: any(t["title"] == "page-a" for t in chrome.tabs()))
+        yield chrome
+    finally:
+        chrome.stop()
 
 
 @pytest.fixture
@@ -239,12 +285,6 @@ def _guidance(tool: WebUseTool) -> str:
     """get_page_content() when it says how to reconnect, else empty."""
     content = tool.get_page_content()
     return content if "attach_to_chrome" in content else ""
-
-
-def _page_shown(tool: WebUseTool) -> str:
-    """get_page_content() when it shows a page (not an error), else empty."""
-    content = tool.get_page_content()
-    return content if content.startswith("Page: ") else ""
 
 
 # -- attach_to_chrome --------------------------------------------------------
@@ -337,8 +377,10 @@ def test_closing_the_driven_tab_never_moves_the_agent_onto_chrome_ui(
         user_chrome.open_tab("chrome://version", "About Version")
         assert _poll(lambda: "] About Version - " in tool.go_to_url("tab:list"))
         user_chrome.close_tab(tab_b)
-        content = _poll(lambda: _page_shown(tool))
-        assert content.startswith("Page: page-a\n"), content
+        # Until Playwright has seen the close, the tool may still show page-b.
+        assert _poll(lambda: tool.get_page_content().startswith("Page: page-a\n")), (
+            tool.get_page_content()
+        )
     finally:
         tool.close()
 
@@ -362,25 +404,30 @@ def test_stealth_pages_see_no_runtime_domain_until_console_messages_are_listed(
 
 
 def test_console_capture_retried_on_a_busy_page_records_each_message_once(
-    web: WebUseTool, server: str
+    web: WebUseTool, server: str, httpd: _Server
 ) -> None:
     """A Runtime.enable that times out on a busy renderer still completes later:
     retrying it must not attach a second session whose listeners record
     every message again."""
     web.go_to_url(f"{server}/opener")
     assert web.evaluate_script("() => { window.popup = window.open('/busy'); return 1; }") == "1"
-    assert _poll(lambda: web.evaluate_script("() => typeof window.popup.spin") == "function"), (
+    assert _poll(lambda: web.evaluate_script("() => typeof window.popup.hold") == "function"), (
         "the popup did not load"
     )
     index = _tab_index(web, "busy")
     # The popup shares the opener's renderer: adopt it while that is busy.
-    assert web.evaluate_script(f"() => {{ window.popup.spin({_SPIN_MS}); return 1; }}") == "1"
-    web.go_to_url(f"tab:{index}")
+    with _renderer_held(web, httpd, "() => { window.popup.hold(); return 1; }"):
+        web.go_to_url(f"tab:{index}")
     # List while the popup's renderer is busy: Runtime.enable times out.
-    assert web.evaluate_script(f"() => {{ spin({_SPIN_MS}); return 1; }}") == "1"
-    web.list_console_messages()
+    with _renderer_held(web, httpd, "() => { hold(); return 1; }"):
+        started = time.monotonic()
+        web.list_console_messages()
+        assert not web._page_records[web._page].console_on, "Runtime.enable did not time out"
+        # The enable was given its whole bound before the renderer is let go.
+        assert time.monotonic() - started >= wut._CDP_CALL_TIMEOUT_SECS
     assert web.evaluate_script("() => { console.log('hello'); return 1; }") == "1"
     listing = web.list_console_messages()
+    assert web._page_records[web._page].console_on
     assert listing.count("[log] before") == 1, listing
     assert listing.count("[log] hello") == 1, listing
 
@@ -418,33 +465,46 @@ def test_wait_for_reads_a_slot_outside_any_shadow_tree(web: WebUseTool, server: 
 # -- use_my_chrome ---------------------------------------------------------------
 
 
-def _answer_late(command: dict[str, Any]) -> Any:
-    """The extension's reply to list_tabs, a moment after the command arrived."""
-    time.sleep(0.3)
-    return [{"id": 1, "title": "Inbox", "url": "https://mail.example/", "active": True}]
-
-
 def test_use_my_chrome_never_waits_less_than_a_second(bridge_state: None) -> None:
     """A zero or negative timeout must not time the command out at once (and
     drop the extension's connection) while the user's Chrome still runs it."""
     bridge = ChromeBridge.instance()
-    peer = ExtensionPeer(bridge.port, bridge.token, _answer_late)
+    budgets: list[tuple[int, float]] = []  # (timeout_ms, arrival time)
+
+    def answer(command: dict[str, Any]) -> Any:
+        budgets.append((command["timeout_ms"], time.monotonic()))
+        return [{"id": 1, "title": "Inbox", "url": "https://mail.example/", "active": True}]
+
+    peer = ExtensionPeer(bridge.port, bridge.token, answer)
+    tool = WebUseTool()
     try:
         for timeout in (0, -5):
-            out = WebUseTool().use_my_chrome("list_tabs", timeout=timeout)
+            started = time.monotonic()
+            out = tool.use_my_chrome("list_tabs", timeout=timeout)
             assert "id=1 [active] Inbox — https://mail.example/" in out, out
             assert bridge.extension_connected
+            # A one-second call gives the extension 700 ms less the time spent before
+            # the frame was written (test_chrome_bridge.py); a half-second one, 250 ms.
+            ms, arrived = budgets[-1]
+            elapsed_ms = (arrived - started) * 1000
+            assert 700 - elapsed_ms - 1 <= ms <= 700, (ms, elapsed_ms)
+        assert len(budgets) == 2, budgets
     finally:
+        tool.close()
         peer.close()
 
 
 def test_use_my_chrome_description_names_no_stock_brand_path(bridge_state: None) -> None:
     """The tool description goes to the model verbatim; the extension's real
     directory and name come from the error returned while none is connected."""
-    _summary, description, _params = _tool_summary_and_params(
-        WebUseTool().use_my_chrome, "use_my_chrome"
-    )
-    assert "~/.kiss" not in description
-    assert "KISS Sorcar" not in description
-    out = WebUseTool().use_my_chrome("list_tabs")
-    assert str(extension_dir()) in out, out
+    tool = WebUseTool()
+    try:
+        _summary, description, _params = _tool_summary_and_params(
+            tool.use_my_chrome, "use_my_chrome"
+        )
+        assert "~/.kiss" not in description
+        assert "KISS Sorcar" not in description
+        out = tool.use_my_chrome("list_tabs")
+        assert str(extension_dir()) in out, out
+    finally:
+        tool.close()

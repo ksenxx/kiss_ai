@@ -21,10 +21,11 @@ const {
   PAPER,
   openList,
   projectRequests,
-  generation,
+  projectGeneration,
   pageRequest,
   sendStream,
   sendProjectPage,
+  answerRequest,
   rowsOf,
   pageOf,
   rowCount,
@@ -48,7 +49,7 @@ test('a panel whose page was a full one ends with "Show more chats"; a refresh a
   pressFilterOption(win, 'group', 'Chat');
   assert.strictEqual(
     byId(win, 'history-list').textContent.trim(),
-    'No conversations yet',
+    'No chats yetPress New and type a task.',
   );
   pressFilterOption(win, 'group', 'Project');
   assert.deepStrictEqual(shape(win), ['sep:Projects', 'project:p1']);
@@ -117,7 +118,7 @@ test('a panel whose page was a full one ends with "Show more chats"; a refresh a
   // The WORKDIR filter narrows a project's rows as it does the list's.
   sendStream(win, posted, [], {workDirs: ['/work/ws', '/work/other']});
   from = posted.length;
-  const unfiltered = generation(posted);
+  const unfiltered = projectGeneration(posted, 'p1', 0, 2 * PAGE + 1);
   selectFilter(win, 'hf-workdir', '/work/other');
   assert.deepStrictEqual(projectRequests(posted, from), [
     pageRequest(posted, 'p1', '/work/other', 0, PAGE),
@@ -155,7 +156,147 @@ test('a panel whose page was a full one ends with "Show more chats"; a refresh a
   send(win, {type: 'projects', projects: [], chatProjects: {}});
   assert.strictEqual(
     byId(win, 'history-list').textContent.trim(),
-    'No conversations yet',
+    'No chats yetPress New and type a task.',
+  );
+});
+
+test("task news neither starves a project's page nor drops a Show more chats on its way", () => {
+  const first = pageOf('a', 1000);
+  const second = pageOf('b', 800);
+  const inPaper = {c1: 'p1', c2: 'p1'};
+  for (const row of first.concat(second)) inPaper[row.id] = 'p1';
+  const {win, posted} = openList([PAPER], inPaper, []);
+  // The unfold's page is on its way while news comes, round after
+  // round, and the list's own page is answered first every time.
+  let from = posted.length;
+  press(win, 'p1', 'history-project-collapse');
+  const asked = projectRequests(posted, from)[0];
+  for (let round = 0; round < 4; round++) {
+    send(win, {type: 'tasks_updated'});
+    sendStream(win, posted, []);
+  }
+  assert.deepStrictEqual(projectRequests(posted, from), [asked], 'the news waits for the page');
+  answerRequest(win, asked, first);
+  assert.strictEqual(rowCount(win, 'p1'), PAGE, 'BUG: the page of an older refresh was dropped');
+  // The news folded into it asks again once it is in.
+  assert.deepStrictEqual(projectRequests(posted, from).slice(1), [
+    pageRequest(posted, 'p1', '', 0, PAGE),
+  ]);
+  sendProjectPage(win, posted, 'p1', first);
+
+  // "Show more chats" on its way when news comes: the refresh after it
+  // asks for the rows it brings too.
+  from = posted.length;
+  click(win, moreRows(win, 'p1'));
+  const showMore = projectRequests(posted, from)[0];
+  from = posted.length;
+  send(win, {type: 'tasks_updated'});
+  sendStream(win, posted, []);
+  assert.deepStrictEqual(projectRequests(posted, from), []);
+  answerRequest(win, showMore, second);
+  assert.strictEqual(rowCount(win, 'p1'), 2 * PAGE);
+  assert.deepStrictEqual(projectRequests(posted, from), [
+    pageRequest(posted, 'p1', '', 0, 2 * PAGE),
+  ]);
+  sendProjectPage(win, posted, 'p1', first.concat(second), 0, 2 * PAGE);
+  assert.strictEqual(rowCount(win, 'p1'), 2 * PAGE, 'BUG: the rows Show more added are gone');
+
+  // A page lost with the connection holds no refresh after it.
+  click(win, moreRows(win, 'p1'));
+  send(win, {type: 'daemonStatus', connected: false});
+  from = posted.length;
+  send(win, {type: 'daemonStatus', connected: true});
+  send(win, {type: 'tasks_updated'});
+  assert.deepStrictEqual(projectRequests(posted, from), [
+    pageRequest(posted, 'p1', '', 0, 2 * PAGE),
+  ]);
+});
+
+test('news after a page waited past the stall asks for the rows that page reaches to', () => {
+  const first = pageOf('a', 1000);
+  const second = pageOf('b', 800);
+  const more = pageOf('c', 600);
+  const inPaper = {c1: 'p1', c2: 'p1'};
+  for (const row of first.concat(second, more)) inPaper[row.id] = 'p1';
+  const {win, posted} = openList([PAPER], inPaper, [], {
+    beforeScripts: w => {
+      const base = w.Date.now();
+      w.skewMs = 0;
+      w.Date.now = () => base + w.skewMs;
+    },
+  });
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', first);
+  let from = posted.length;
+  click(win, moreRows(win, 'p1'));
+  const slow = projectRequests(posted, from)[0];
+  win.skewMs = 31000;
+  from = posted.length;
+  send(win, {type: 'tasks_updated'});
+  assert.deepStrictEqual(projectRequests(posted, from), [
+    pageRequest(posted, 'p1', '', 0, 2 * PAGE),
+  ], 'BUG: the stalled Show more is not asked for again');
+  const retry = projectRequests(posted, from)[0];
+  // Each reply echoes its own request's generation, in the order asked.
+  // The slow page comes first; a Show more pressed at once is on its
+  // way when the refresh's rows come.  They are the given-up ask's, so
+  // news after them still waits for that Show more.
+  answerRequest(win, slow, second);
+  assert.strictEqual(rowCount(win, 'p1'), 2 * PAGE);
+  from = posted.length;
+  click(win, moreRows(win, 'p1'));
+  const third = projectRequests(posted, from)[0];
+  answerRequest(win, retry, first.concat(second));
+  from = posted.length;
+  send(win, {type: 'tasks_updated'});
+  sendStream(win, posted, []);
+  assert.deepStrictEqual(projectRequests(posted, from), [],
+    'BUG: the given-up ask\u2019s reply settled the Show more after it');
+  answerRequest(win, third, more);
+  assert.strictEqual(rowCount(win, 'p1'), 3 * PAGE);
+  assert.deepStrictEqual(projectRequests(posted, from), [
+    pageRequest(posted, 'p1', '', 0, 3 * PAGE),
+  ]);
+});
+
+test('a lost Show more neither keeps its Show more chats nor holds later news', () => {
+  const first = pageOf('a', 1000);
+  const inPaper = {};
+  for (const row of first) inPaper[row.id] = 'p1';
+  const {win, posted} = openList([PAPER], inPaper, [], {
+    beforeScripts: w => {
+      const base = w.Date.now();
+      w.skewMs = 0;
+      w.Date.now = () => base + w.skewMs;
+    },
+  });
+  press(win, 'p1', 'history-project-collapse');
+  sendProjectPage(win, posted, 'p1', first);
+  // The Show more's page is lost; the refresh past the stall asks for
+  // the rows it reached to, and the same rows come back, fewer than
+  // asked for: the project has no more.
+  click(win, moreRows(win, 'p1'));
+  win.skewMs = 31000;
+  let from = posted.length;
+  send(win, {type: 'tasks_updated'});
+  const retry = projectRequests(posted, from)[0];
+  assert.strictEqual(retry.limit, 2 * PAGE);
+  answerRequest(win, retry, first);
+  assert.strictEqual(rowCount(win, 'p1'), PAGE);
+  assert.strictEqual(
+    moreRows(win, 'p1'),
+    null,
+    'BUG: a short page left Show more chats',
+  );
+  // The retry's reply settles the ask the lost page was part of: the
+  // next news asks for the rows at once.
+  from = posted.length;
+  send(win, {type: 'tasks_updated'});
+  sendStream(win, posted, []);
+  assert.deepStrictEqual(
+    projectRequests(posted, from),
+    [pageRequest(posted, 'p1', '', 0, PAGE + 1)],
+    'BUG: the lost page held the news after its retry',
   );
 });
 

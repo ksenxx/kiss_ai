@@ -30,7 +30,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -48,10 +48,16 @@ from kiss.server.server import (
     _replay_events,
 )
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.persistence_helpers import close_db
+from kiss.tests.persistence_helpers import close_db, redirect_db, restore_db
 from kiss.tests.server.test_web_server_tab_mirroring import TabMirroringBase
+
+OWNERS = {"user": "", "isOwner": True}
+"""What a command carries over a machine's link when the owner of the machine that sends it asks.
+
+The daemons of these tests are signed in nowhere, so their owner has no address.  A command
+that names no user is nobody's: the daemon refuses it.
+"""
 
 _PNG_B64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(range(64))).decode()
 _OWN_TYPES = ("trajectory", "lazy_steps", "lazy_gap")
@@ -252,11 +258,8 @@ class _DatabaseCase(TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-lazy-chat-"))
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = self.tmpdir / ".kiss"
-        kiss_dir.mkdir()
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_db, redirect_db(self.tmpdir / ".kiss"))
         self.server = AgentServer()
         self.server.work_dir = str(self.tmpdir)
         self.events: list[dict[str, Any]] = []
@@ -271,11 +274,6 @@ class _DatabaseCase(TestCase):
                 self.events.append(dict(event))
             original(event)
         return capture
-
-    def tearDown(self) -> None:
-        close_db()
-        th._DB_PATH, th._KISS_DIR = self._saved_persistence
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _persist(self, task: str, stream: list[Any], chat_id: str = "") -> tuple[str, str]:
         """Add a finished task with *stream* as its transcript; return (task_id, chat_id).
@@ -301,12 +299,21 @@ class _DatabaseCase(TestCase):
         th._save_task_result(result="done", task_id=task_id)
         return task_id, chat_id
 
-    def _replayed(self, kind: str = "task_events") -> list[dict[str, Any]]:
-        """The events of the last captured *kind* frame."""
+    def _mark(self) -> int:
+        """How many events are captured so far: the cursor of :meth:`_replayed`."""
         with self._lock:
-            frames = own(self.events, kind)
+            return len(self.events)
+
+    def _frame(self, since: int, kind: str = "task_events") -> dict[str, Any]:
+        """The last *kind* frame captured after cursor *since* (a frame of the command checked)."""
+        with self._lock:
+            frames = own(self.events[since:], kind)
         self.assertTrue(frames, f"no {kind} broadcast")
-        return list(frames[-1]["events"])
+        return frames[-1]
+
+    def _replayed(self, since: int, kind: str = "task_events") -> list[dict[str, Any]]:
+        """The events of the last *kind* frame captured after cursor *since*."""
+        return list(self._frame(since, kind)["events"])
 
     def _resume(self, chat_id: str, task_id: str = "", lazy: bool = True) -> list[dict[str, Any]]:
         """What ``resumeSession`` sends tab-1 for the chat (its latest task, or *task_id*)."""
@@ -315,8 +322,9 @@ class _DatabaseCase(TestCase):
             cmd["taskId"] = task_id
         if lazy:
             cmd["lazy"] = True
+        since = self._mark()
         self.server._handle_command(cmd)
-        return self._replayed()
+        return self._replayed(since)
 
 
 class TestLazyReplay(_DatabaseCase):
@@ -416,8 +424,8 @@ class TestLazyReplay(_DatabaseCase):
         )
 
     def test_latest_task_of_a_chat_and_its_neighbour_are_sent_lazily(self) -> None:
+        # Two rows of one timestamp are ordered by insertion (rowid).
         first_id, chat_id = self._persist("first", rich_transcript())
-        time.sleep(0.01)  # the adjacent walk orders the chat's tasks by timestamp
         second_id, _ = self._persist(
             "second", [{"type": "result", "summary": "ok", "success": True}], chat_id,
         )
@@ -425,20 +433,22 @@ class TestLazyReplay(_DatabaseCase):
         # Nothing but a result: no Trajectory panel to open.
         self.assertEqual(kinds(latest), ["task_settings", "result", "lazy_steps"])
         self.assertEqual(own(latest, "lazy_steps"), [{"type": "lazy_steps", "steps": 0}])
+        since = self._mark()
         self.server._handle_command({
             "type": "getAdjacentTask", "tabId": "tab-1", "taskId": second_id,
             "direction": "prev", "lazy": True,
         })
-        neighbour = self._replayed("adjacent_task_events")
+        neighbour = self._replayed(since, "adjacent_task_events")
         self.assertEqual(kinds(neighbour), FINISHED)
         self.assertEqual(
             own(neighbour, "trajectory")[0]["lazy"], {"taskId": first_id, "upto": LAST},
         )
         # A page that does not load in pieces gets the neighbour whole.
+        since = self._mark()
         self.server._handle_command({
             "type": "getAdjacentTask", "tabId": "tab-1", "taskId": second_id, "direction": "prev",
         })
-        self.assertIn("summary", kinds(self._replayed("adjacent_task_events")))
+        self.assertIn("summary", kinds(self._replayed(since, "adjacent_task_events")))
 
     def test_unknown_task_or_summary_has_no_panels(self) -> None:
         task_id, _ = self._persist("rich", rich_transcript())
@@ -618,11 +628,12 @@ class TestCompactOutline(_DatabaseCase):
             printer.broadcast({**ev, "taskId": task_id})
         replays = []
         for compact in (False, True):
+            since = self._mark()
             self.server._handle_command({
                 "type": "resumeSession", "chatId": chat_id, "tabId": "tab-1",
                 "taskId": task_id, "lazy": True, "compact": compact,
             })
-            replays.append(self._replayed())
+            replays.append(self._replayed(since))
         whole, sent = replays
         letters = "".join(ev["kinds"] for ev in own(sent, "lazy_gone"))
         recording = printer.peek_recording_for_task(task_id)
@@ -800,12 +811,12 @@ class TestCompactOutline(_DatabaseCase):
         _old_task, old_chat = self._persist("old", rich_transcript())
         with self._running() as (task_id, chat_id):
             sent = self._compact(task_id, chat_id, rich_transcript()[:30])
+            since = self._mark()
             self.server._handle_command({
                 "type": "resumeSession", "chatId": old_chat, "tabId": "tab-1", "scoped": True,
                 "connId": "conn-1", "lazy": True, "compact": True,
             })
-            with self._lock:
-                frame = own(self.events, "task_events")[-1]
+            frame = self._frame(since)
             self.assertEqual((frame["task_id"], frame["connId"]), (task_id, "conn-1"))
             self.assertEqual(frame["events"], sent)
 
@@ -906,6 +917,10 @@ class TestTranscriptSources(_DatabaseCase):
         that decodes and that no float can hold, whose
         ``OverflowError`` escaped the lazy layout: it counts as none.
         """
+        # The default int conversion limit (4300 digits), whatever
+        # PYTHONINTMAXSTRDIGITS this interpreter was started with.
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(4300)
         number = "9" * 5000
         task_id, _chat_id = self._persist("damaged", [
             b"\xff",
@@ -942,11 +957,12 @@ class TestTranscriptSources(_DatabaseCase):
         """
         task_id, _ = self._persist("rich", rich_transcript())
         watch = _FlushWatch(task_id)
+        previous = sys.getprofile()
         sys.setprofile(watch)
         try:
             stored = lazy_replay.transcript(task_id, [])
         finally:
-            sys.setprofile(None)
+            sys.setprofile(previous)
         self.assertEqual(watch.flushed_for, ["_task_events_stamp"])
         grown = lazy_replay.transcript(task_id, [])
         self.assertEqual(len(grown.plan.lights), len(stored.plan.lights) + 1)
@@ -1076,26 +1092,30 @@ class TestFirstPieceKept(_DatabaseCase):
         self.assertEqual(self._kept(task_id), [])
 
 
+def _restore_config(saved: tuple[Path, Path]) -> None:
+    """Point the user config back at the ``(CONFIG_DIR, CONFIG_PATH)`` *saved*."""
+    vc.CONFIG_DIR, vc.CONFIG_PATH = saved
+
+
 class TestFetchOverTheDaemonAndTheLink(TestCase):
     """``getTaskEvents`` over a real daemon, directly and forwarded to a machine."""
 
     def setUp(self) -> None:
+        # Each undo is registered as soon as its change is made, so a
+        # setUp that fails part-way still undoes what it did; they run
+        # in reverse: machines, daemon, loop, config, database, folder.
         self.tmpdir = Path(tempfile.mkdtemp(prefix="kiss-lazy-chat-daemon-"))
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = self.tmpdir / ".kiss"
-        kiss_dir.mkdir()
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
+        self.addCleanup(restore_db, redirect_db(self.tmpdir / ".kiss"))
+        self.addCleanup(_restore_config, (vc.CONFIG_DIR, vc.CONFIG_PATH))
         vc.CONFIG_DIR = self.tmpdir / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
         # A daemon takes a machine that proves its remote password.
         vc.save_config({"remote_password": "pw-box"})
         certfile, keyfile = self.tmpdir / "cert.pem", self.tmpdir / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=self.port, certfile=str(certfile), keyfile=str(keyfile),
+            host="127.0.0.1", port=0, certfile=str(certfile), keyfile=str(keyfile),
             url_file=self.tmpdir / "remote-url.json",
             local_endpoint_file=self.tmpdir / "sorcar-local.json",
             work_dir=str(self.tmpdir),
@@ -1103,10 +1123,13 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
         self.loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self._thread.start()
-        asyncio.run_coroutine_threadsafe(self.server.start_async(), self.loop).result(60)
+        self.addCleanup(self._close_loop)
+        self.addCleanup(self._on_loop, self.server.stop_async)
+        self._on_loop(self.server.start_async)
+        self.addCleanup(mach.save_machines, [])
         mach.save_machines([])
         self.machine = mach.add_and_introduce(
-            "box", f"https://127.0.0.1:{self.port}", "pw-box",
+            "box", f"https://127.0.0.1:{self.server.port}", "pw-box",
         ).machine
         self.task_id, _ = th._add_task("rich")
         for ev in rich_transcript():
@@ -1114,25 +1137,23 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
         th._flush_chat_events()
         th._save_task_result(result="done", task_id=self.task_id)
 
-    def tearDown(self) -> None:
-        try:
-            mach.save_machines([])
-            asyncio.run_coroutine_threadsafe(self.server.stop_async(), self.loop).result(60)
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self._thread.join(timeout=30)
-            self.loop.close()
-            close_db()
-            th._DB_PATH, th._KISS_DIR = self._saved_persistence
-            vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _on_loop(self, step: Callable[[], Coroutine[Any, Any, None]]) -> None:
+        """Run the coroutine *step* makes on the daemon's loop, for at most a minute."""
+        asyncio.run_coroutine_threadsafe(step(), self.loop).result(60)
+
+    def _close_loop(self) -> None:
+        """Stop the daemon's loop, join its thread (it must end) and close the loop."""
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._thread.join(timeout=30)
+        self.assertFalse(self._thread.is_alive(), "the daemon's loop never stopped")
+        self.loop.close()
 
     def _fetch(self, **fields: Any) -> dict[str, Any]:
         """The daemon's answer to a ``getTaskEvents`` with *fields*."""
         link = mach.link_for(self.machine)
         return link.request(
-            {"type": "getTaskEvents", "taskId": self.task_id, **fields}, "taskEventsPiece",
-            timeout=30,
+            {"type": "getTaskEvents", "taskId": self.task_id, **OWNERS, **fields},
+            "taskEventsPiece", timeout=30,
         )
 
     def test_link_request_answers_the_piece_of_the_panel_opened(self) -> None:
@@ -1189,6 +1210,16 @@ class TestFetchOverTheDaemonAndTheLink(TestCase):
 class TestPageOverTheSocket(TabMirroringBase):
     """A page's lazy replay, its fetch of a panel and its ``ready``, over a real WebSocket."""
 
+    async def _ready_handled(self, ws: Any) -> None:
+        """Wait for the ``tasks_updated`` that ends the daemon's answer to *ws*'s ``ready``.
+
+        The page is noted (whether it loads in pieces) before that
+        answer: a click sent on another connection after it is replayed
+        knowing of this page.
+        """
+        handled = await self._wait_for_event(ws, "tasks_updated")
+        self.assertIsNotNone(handled, "the daemon never finished handling ready")
+
     async def _replay_of(self, ws: Any) -> list[str]:
         """What the next ``task_events`` for tab-t on *ws* holds."""
         replay = await self._wait_for_event(
@@ -1230,6 +1261,7 @@ class TestPageOverTheSocket(TabMirroringBase):
         clicker, mirror = await self._connect_ok(), await self._connect_ok()
         for ws in (clicker, mirror):
             await self._send(ws, {"type": "ready", "tabId": "", "restoredTabs": [], "lazy": True})
+            await self._ready_handled(ws)
         await self._send(clicker, {"type": "openTab", "tabId": "tab-t", "title": "new chat"})
         click = {
             "type": "resumeSession", "chatId": chat_id, "taskId": task_id, "tabId": "tab-t",
@@ -1243,6 +1275,7 @@ class TestPageOverTheSocket(TabMirroringBase):
         # replay is whole, or that page would show the task without its panels.
         older = await self._connect_ok()
         await self._ready(older)
+        await self._ready_handled(older)
         await self._send(clicker, click)
         for ws in (clicker, mirror, older):
             self.assertIn("summary", await self._replay_of(ws))

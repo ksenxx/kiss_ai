@@ -2,6 +2,7 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (the `mcp_session` fixture is imported from test_bughunt9_findings2_review)
 """Bug-hunt 9 (findings-2 audit): mcp_servers, web_use_tool.
 
 End-to-end tests (no mocks/patches/fakes) covering:
@@ -17,13 +18,9 @@ End-to-end tests (no mocks/patches/fakes) covering:
 from __future__ import annotations
 
 import json
-import os
 import sys
-from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-
-import pytest
 
 from kiss.agents.sorcar.mcp_servers import (
     FileTokenStorage,
@@ -34,6 +31,12 @@ from kiss.agents.sorcar.mcp_servers import (
     make_mcp_tools,
 )
 from kiss.agents.sorcar.web_use_tool import WebUseTool
+
+# Its teardown shuts the process-wide MCPManager down, so the stdio
+# servers a test connects do not outlive it.
+from kiss.tests.agents.sorcar.test_bughunt9_findings2_review import (  # noqa: F401
+    mcp_session,
+)
 
 _SERVER_TEMPLATE = '''
 from mcp.server.fastmcp import FastMCP
@@ -62,35 +65,6 @@ def _write_server(tmp_path: Path, file_stem: str, server_name: str,
         encoding="utf-8",
     )
     return script
-
-
-@pytest.fixture
-def real_stdin(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-) -> Iterator[None]:
-    """Give ``sys.stdin`` (and the MCP errlog) a real file descriptor.
-
-    Same environment plumbing as in ``test_sorcar_mcp.py``: pytest's
-    captured std streams have no ``fileno()``, which the MCP stdio
-    transport requires to spawn the real server subprocess.  This is
-    I/O plumbing for running the *real* servers, not a test double.
-    """
-    # ``os.devnull`` has a real descriptor on every platform (Windows has
-    # no pty) and nothing reads stdin while the client talks to the child.
-    stdin_stream = open(os.devnull, encoding="utf-8")
-    errlog = (tmp_path / "mcp_errlog.txt").open("w", encoding="utf-8")
-    monkeypatch.setattr(sys, "stdin", stdin_stream)
-    monkeypatch.setattr(sys, "stderr", errlog)
-
-    from mcp.client.stdio import stdio_client
-
-    wrapped = stdio_client.__wrapped__  # type: ignore[attr-defined]
-    monkeypatch.setattr(wrapped, "__defaults__", (errlog,))
-    try:
-        yield
-    finally:
-        errlog.close()
-        stdin_stream.close()
 
 
 class TestMcpIsolationAndNaming:
@@ -122,7 +96,7 @@ class TestMcpIsolationAndNaming:
         assert wrapper.__name__ == "srv_frac"
 
     def test_same_named_servers_are_isolated(
-        self, tmp_path: Path, real_stdin: object,
+        self, tmp_path: Path, mcp_session: object,
     ) -> None:
         script_a = _write_server(tmp_path, "srv_a", "same", "whoami", "A")
         script_b = _write_server(tmp_path, "srv_b", "same", "whoami", "B")
@@ -159,7 +133,7 @@ class TestMcpIsolationAndNaming:
         assert wrapper_b() == "B"
 
     def test_colliding_tool_names_are_disambiguated(
-        self, tmp_path: Path, real_stdin: object,
+        self, tmp_path: Path, mcp_session: object,
     ) -> None:
         work_dir = tmp_path / "project"
         (work_dir / ".kiss").mkdir(parents=True)

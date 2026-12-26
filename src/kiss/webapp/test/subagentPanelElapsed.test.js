@@ -33,6 +33,7 @@ const {
   makePage: makeChatPage,
   send,
   clickTab: activateTab,
+  readyTabId,
 } = require('./simplify2_harness');
 const {bootParallelRun} = require('./subagent_tab_helpers');
 const {trackWindow, runTests} = require('./workdir_helpers');
@@ -223,7 +224,7 @@ function testLiveSubagentPanelsShowElapsed() {
 // no event ever closed it, so no duration exists.
 function testFinishedReplayOpenPanelDoesNotTick() {
   const {win, posted} = makePage();
-  const tabId = posted.find(m => m.type === 'ready').tabId;
+  const tabId = readyTabId(posted);
   const t0 = new Date(2021, 2, 5, 14, 7).getTime();
   send(win, {
     type: 'task_events',
@@ -311,7 +312,7 @@ function testCloseWithoutTimestampSealsWithoutLabel() {
 // the owner tab is running its own live task.
 function testAdjacentReplayNeverTicks() {
   const {win, posted} = makePage();
-  const tabId = posted.find(m => m.type === 'ready').tabId;
+  const tabId = readyTabId(posted);
   send(win, {type: 'status', running: true, tabId: tabId, startTs: Date.now()});
   send(win, {type: 'prompt', text: 'live task', tabId: tabId, taskId: '77'});
   const t0 = Date.now() - 40000;
@@ -357,7 +358,7 @@ function testAdjacentReplayNeverTicks() {
 // rejoin the live tick.
 function testTerminalEventSealsOpenPanels() {
   const {win, posted} = makePage();
-  const tabId = posted.find(m => m.type === 'ready').tabId;
+  const tabId = readyTabId(posted);
   const t0 = Date.now() - 60000;
   send(win, {type: 'status', running: true, tabId: tabId, startTs: t0});
   send(win, {

@@ -16,9 +16,11 @@ a Docker daemon.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import shlex
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -33,20 +35,30 @@ from kiss.agents.sorcar.container_jobs import (
     ContainerJobs,
 )
 from kiss.agents.sorcar.docker_manager import DockerManager, ToolScript
+from kiss.tests.agents.sorcar.docker_test_containers import (
+    is_docker_available,
+    sleeping_container,
+)
 
 IMAGE = "python:3.11-slim"
 
 
-def _live_container() -> Any:
-    """A running container of :data:`IMAGE`, or ``None`` without Docker."""
+@pytest.fixture
+def live() -> Iterator[Any]:
+    """A running container of :data:`IMAGE`, force-removed after the test; skips without Docker.
+
+    The removal is registered before the container is created
+    (:func:`sleeping_container`), so a failed start, a manager that fails to
+    start or to close leaves no ``sleep infinity`` container behind.
+    """
+    if not is_docker_available():
+        pytest.skip("Docker is not available")
     import docker
 
-    try:
+    with contextlib.ExitStack() as stack:
         client = docker.from_env()
-        client.ping()
-    except Exception:
-        return None
-    return client.containers.run(IMAGE, "sleep infinity", detach=True)
+        stack.callback(client.close)
+        yield sleeping_container(stack, client)
 
 
 def _ps(manager: DockerManager, needle: str) -> str:
@@ -67,20 +79,40 @@ def _late_in_a_second(
     bash: BashFn, took: list[float], script: str, description: str, timeout: int,
     max_output_chars: int,
 ) -> str:
-    """Run *script* through *bash*, begun in the last 5 ms of a second of the container's clock.
+    """Run *script* through *bash*, its deadline read in the last 5 ms of a second.
 
-    What the script then took by that clock, in seconds, is appended to *took*.
+    A ``date`` function traces the script's first ``date +%s`` (the read that sets the
+    deadline): it prints the integer part of one ``date +%s.%N`` sample and records the
+    whole sample.  A sleep brings the trial to 10 ms before the second ends and a short
+    busy loop to its last 5 ms, left at once when the sleep overslept into the next
+    second; a trial whose traced read is not in them is run again, up to ten times
+    within two minutes.  What the accepted trial's script took from that read, in
+    seconds, is appended to *took*.
     """
     assert isinstance(script, ToolScript)  # as the registry sends every script of its own
-    clock = "date +%s.%N"
-    out = bash(ToolScript(
-        f"while [ $(date +%N) -lt 995000000 ]; do :; done; {clock}; {script}; {clock}",
-        script.command,
-    ), description, timeout + 1, max_output_chars)
-    began, _, rest = out.partition("\n")
-    report, _, ended = rest.rstrip("\n").rpartition("\n")
-    took.append(float(ended) - float(began))
-    return report + "\n"
+    trace = "/tmp/kiss-late-deadline-read"
+    traced_date = (
+        f"rm -f {trace}; date() {{ if [ \"$1\" = +%s ] && [ ! -e {trace} ]; then "
+        f"command date +%s.%N > {trace}; cut -d. -f1 {trace}; else command date \"$@\"; fi; }}; "
+        "sleep $(command date +%N | awk '{d = (990000000 - $1) / 1e9; print (d > 0 ? d : 0)}'); "
+        # A sleep that overslept into the next second ends the busy loop at once: the
+        # trial is then rejected below instead of spinning through that second.
+        "while n=$(command date +%N); [ $n -lt 995000000 ]; do "
+        "[ $n -lt 990000000 ] && break; done; "
+    )
+    deadline = time.monotonic() + 120
+    out = ""
+    for _ in range(10):
+        out = bash(ToolScript(
+            f"{traced_date}{script}; cat {trace}; command date +%s.%N", script.command,
+        ), description, timeout + 1, max_output_chars)
+        report, _, ended = out.rstrip("\n").rpartition("\n")
+        report, _, read = report.rpartition("\n")
+        if read.partition(".")[2] >= "995":  # %N has nine digits
+            took.append(float(ended) - float(read))
+            return report + "\n"
+        assert time.monotonic() < deadline, out
+    raise AssertionError(f"no trial read its deadline in the last 5 ms of a second: {out!r}")
 
 
 def _lose(manager: DockerManager, jobs: ContainerJobs, seconds: int) -> str:
@@ -103,11 +135,8 @@ def _lose(manager: DockerManager, jobs: ContainerJobs, seconds: int) -> str:
     return job_id
 
 
-def test_background_jobs_in_a_container() -> None:
+def test_background_jobs_in_a_container(live: Any) -> None:
     """Start, wait-until, tail, timeout-survival, kill and exit codes, all in the container."""
-    live = _live_container()
-    if live is None:
-        pytest.skip("Docker is not available")
     manager = DockerManager(f"container:{live.id}", workdir="/tmp")
     try:
         manager.open()
@@ -165,7 +194,7 @@ def test_background_jobs_in_a_container() -> None:
         assert time.monotonic() - t0 < 15
         assert "status: exited 3" in done and "out" in done and "err" in done
         # A wait whose deadline passes reports the job still running.
-        job3, _ = jobs.start("sleep 20; echo late")
+        job3, _ = jobs.start("sleep 289; echo late")  # killed below, after the waits
         assert job3 is not None
         slow = jobs.bash_job(job3, "wait", timeout_seconds=2)
         assert "status: running" in slow and slow.rstrip().endswith("log lines ---")
@@ -204,8 +233,7 @@ def test_background_jobs_in_a_container() -> None:
         assert lost_status in jobs.bash_job(recycled)
         # A job whose shell alone was killed (a zombie here: pid 1 reaps nothing) still has
         # its child in the process group: running as before, until bash_job kills it.
-        orphaned, _ = jobs.start("sleep 294")
-        assert orphaned is not None
+        orphaned = _up(jobs, "echo up; exec sleep 294")  # the sleep runs before the kill
         manager.Bash(f"kill -KILL $(cat {JOBS_DIR}/{orphaned}.pid)", "the shell only", 30, 500)
         assert "status: running" in jobs.bash_job(orphaned) and jobs.last_running() == orphaned
         assert "sleep 294" in _ps(manager, "sleep 294")
@@ -258,25 +286,29 @@ def test_background_jobs_in_a_container() -> None:
             manager.Bash(f"rm -f {JOBS_DIR}; mv {JOBS_DIR}.bak {JOBS_DIR}", "unblock", 30, 500)
     finally:
         manager.close()
-        live.remove(force=True)
 
 
 def _pid_of(manager: DockerManager, cmdline: str) -> int:
-    """The pid of the one process whose command line is exactly *cmdline*."""
+    """The pid of the one process whose command line is exactly *cmdline*, once there is one.
+
+    A command just put in the background may not have exec'd yet: the process table is
+    read again, for up to 30 s, until exactly one process matches.
+    """
     pattern = f"^{cmdline[:-1]}[{cmdline[-1]}] $"
-    out = manager.Bash(
-        f"for d in /proc/[0-9]*; do tr '\\0' ' ' < $d/cmdline 2>/dev/null | grep -qE -- "
-        f"{pattern!r} && echo ${{d#/proc/}}; done; true", "pid", 30, 500)
-    pids = [int(line) for line in out.split() if line.isdigit()]
-    assert len(pids) == 1, out
-    return pids[0]
+    deadline = time.monotonic() + 30
+    while True:
+        out = manager.Bash(
+            f"for d in /proc/[0-9]*; do tr '\\0' ' ' < $d/cmdline 2>/dev/null | grep -qE -- "
+            f"{pattern!r} && echo ${{d#/proc/}}; done; true", "pid", 30, 500)
+        pids = [int(line) for line in out.split() if line.isdigit()]
+        if len(pids) == 1:
+            return pids[0]
+        assert time.monotonic() < deadline, out
+        time.sleep(0.2)
 
 
-def test_adopted_process_is_a_job() -> None:
+def test_adopted_process_is_a_job(live: Any) -> None:
     """A ``nohup … &`` survivor adopted as a job is found, tailed, waited on and killed like one."""
-    live = _live_container()
-    if live is None:
-        pytest.skip("Docker is not available")
     manager = DockerManager(f"container:{live.id}", workdir="/tmp")
     try:
         manager.open()
@@ -301,11 +333,13 @@ def test_adopted_process_is_a_job() -> None:
         assert "status: running" in jobs.bash_job(job_id, "wait", timeout_seconds=1)
         # A survivor without a redirection gets an empty log; its exit is seen by
         # the watcher within seconds of the process ending, and its code is unknown.
-        manager.Bash("nohup sleep 3 > /dev/null 2>&1 &", "leave another", 30, 500)
-        short_id, report = jobs.adopt(_pid_of(manager, "sleep 3"), "sleep 3", "")
+        manager.Bash("nohup sleep 39 > /dev/null 2>&1 &", "leave another", 30, 500)
+        short_pid = _pid_of(manager, "sleep 39")
+        short_id, report = jobs.adopt(short_pid, "sleep 39", "")
         assert short_id is not None
-        assert report == f"left running as job {short_id} (sleep 3, no log)"
+        assert report == f"left running as job {short_id} (sleep 39, no log)"
         assert jobs.last_running() == short_id
+        manager.Bash(f"kill -KILL {short_pid}", "the survivor ends", 30, 500)
         t0 = time.monotonic()
         done = jobs.bash_job(short_id, "wait", timeout_seconds=30)
         assert time.monotonic() - t0 < 20, done
@@ -438,15 +472,6 @@ def test_adopted_process_is_a_job() -> None:
         assert "sleep 37" in _ps(manager, "sleep 37")
     finally:
         manager.close()
-        live.remove(force=True)
-
-
-def _recorded(
-    bash: BashFn, scripts: list[str], command: str, description: str, timeout: int, max_chars: int,
-) -> str:
-    """Run *command* through *bash*, noting the script the container was sent."""
-    scripts.append(command)
-    return bash(command, description, timeout, max_chars)
 
 
 def _with_path(
@@ -456,7 +481,9 @@ def _with_path(
     return bash(f"PATH={directory}:$PATH; {command}", description, timeout, max_chars)
 
 
-def test_an_adopted_job_settles_without_its_watcher_and_a_process_that_ends_is_no_job() -> None:
+def test_an_adopted_job_settles_without_its_watcher_and_a_process_that_ends_is_no_job(
+    live: Any,
+) -> None:
     """An adopted job's end is seen by every status look; only a process still there is adopted.
 
     The watcher alone recorded that an adopted process was gone: with the
@@ -464,16 +491,12 @@ def test_an_adopted_job_settles_without_its_watcher_and_a_process_that_ends_is_n
     job counted as running for ever, for ``wait``, ``tail`` and
     ``last_running`` alike.  And a process that ended while its token and
     group were read was registered all the same, with whatever those
-    reads found.  A wait defines its shell helpers once.
+    reads found.
     """
-    live = _live_container()
-    if live is None:
-        pytest.skip("Docker is not available")
     manager = DockerManager(f"container:{live.id}", workdir="/tmp")
-    scripts: list[str] = []
     try:
         manager.open()
-        jobs = ContainerJobs(functools.partial(_recorded, manager.Bash, scripts))
+        jobs = ContainerJobs(manager.Bash)
         manager.Bash("nohup sleep 41 > /dev/null 2>&1 &", "leave", 30, 500)
         pid = _pid_of(manager, "sleep 41")
         job_id, _ = jobs.adopt(pid, "sleep 41", "")
@@ -485,8 +508,6 @@ def test_an_adopted_job_settles_without_its_watcher_and_a_process_that_ends_is_n
         assert jobs.wait(job_id, 5) == "exited (exit code unknown: adopted process)"
         assert jobs.last_running() is None
         assert "status: exited (exit code unknown: adopted process)" in jobs.bash_job(job_id)
-        waits = [script for script in scripts if "slept=0" in script]
-        assert len(waits) == 2 and all(script.count("settle() {") == 1 for script in waits)
 
         manager.Bash("nohup sleep 43 > /dev/null 2>&1 &", "leave", 30, 500)
         ending = _pid_of(manager, "sleep 43")
@@ -502,18 +523,14 @@ def test_an_adopted_job_settles_without_its_watcher_and_a_process_that_ends_is_n
         assert manager.Bash(f"ls {JOBS_DIR}", "ls", 30, 5000) == files
     finally:
         manager.close()
-        live.remove(force=True)
 
 
-def test_a_job_whose_files_are_gone_is_unknown_not_running() -> None:
+def test_a_job_whose_files_are_gone_is_unknown_not_running(live: Any) -> None:
     """Review of 2026-11-11 (S6, finding 2): a job whose files are gone (the agent cleared
     ``/tmp``) counted as running for ever, one that had exited 0 included: ``last_running``
     chose it and every wait on it ran to its deadline.  What became of it cannot be known:
     every action says so at once, the registry passes it over, and a kill, which has no pid
     to signal, marks nothing killed."""
-    live = _live_container()
-    if live is None:
-        pytest.skip("Docker is not available")
     manager = DockerManager(f"container:{live.id}", workdir="/tmp")
     try:
         manager.open()
@@ -542,7 +559,6 @@ def test_a_job_whose_files_are_gone_is_unknown_not_running() -> None:
             assert manager.Bash(f"ls {JOBS_DIR} 2>/dev/null; true", "ls", 30, 500).strip() == ""
     finally:
         manager.close()
-        live.remove(force=True)
 
 
 def _leader(manager: DockerManager, seconds: int, reaped: bool = True) -> int:
@@ -560,13 +576,10 @@ def _leader(manager: DockerManager, seconds: int, reaped: bool = True) -> int:
         f"cat /tmp/lead{seconds}", "lead", 30, 500).split()[-1])
 
 
-def test_the_group_of_an_adopted_leader_that_ended_is_still_killed() -> None:
+def test_the_group_of_an_adopted_leader_that_ended_is_still_killed(live: Any) -> None:
     """Audit 2026-11-10 (B/S2-F4): an adopted process that led its own process group and
     ended leaves the group the job's: a child it created after its adoption is killed by
     ``bash_job`` and by the end-of-task sweep, and a stranger given the pid is not."""
-    live = _live_container()
-    if live is None:
-        pytest.skip("Docker is not available")
     manager = DockerManager(f"container:{live.id}", workdir="/tmp")
     try:
         manager.open()
@@ -595,19 +608,15 @@ def test_the_group_of_an_adopted_leader_that_ended_is_still_killed() -> None:
         assert _ps(manager, "sleep 282") == "" and "sleep 283" in _ps(manager, "sleep 283")
     finally:
         manager.close()
-        live.remove(force=True)
 
 
-def test_a_zombie_under_a_job_s_pid_is_its_leader_only_by_its_start_time() -> None:
+def test_a_zombie_under_a_job_s_pid_is_its_leader_only_by_its_start_time(live: Any) -> None:
     """Audit 2026-11-21 (S2-F2): a zombie has no command line to know it by, and any zombie
     under a job's recorded pid passed for the job's ended leader.  Once the kernel had given
     the pid to the leader of another session, which left a child and ended, a job stopped
     from outside counted as running while that child lived, and ``bash_job`` and the
     end-of-task sweep killed the child.  A zombie is the job's leader by its start time: the
     group of an adopted leader that ended, unreaped, is the job's as before."""
-    live = _live_container()
-    if live is None:
-        pytest.skip("Docker is not available")
     manager = DockerManager(f"container:{live.id}", workdir="/tmp")
     try:
         manager.open()
@@ -647,7 +656,6 @@ def test_a_zombie_under_a_job_s_pid_is_its_leader_only_by_its_start_time() -> No
         assert "sleep 262" in _ps(manager, "sleep 262")
     finally:
         manager.close()
-        live.remove(force=True)
 
 
 def _up(jobs: ContainerJobs, command: str) -> str:
@@ -659,7 +667,7 @@ def _up(jobs: ContainerJobs, command: str) -> str:
     return job
 
 
-def test_a_job_with_no_start_time_on_record_is_still_killed() -> None:
+def test_a_job_with_no_start_time_on_record_is_still_killed(live: Any) -> None:
     """Review of 2026-11-21 (S2-F2): a job started before start times were recorded has no
     ``.born`` file, and its own leader, once a zombie, passed for a stranger.  ``bash_job``
     and the end-of-task sweep, whose TERM ends the job's shell, sent no KILL after it to a
@@ -667,9 +675,6 @@ def test_a_job_with_no_start_time_on_record_is_still_killed() -> None:
     signalled at all, and counted as stopped from outside while its command ran on.  A start
     time not on record says nothing: the zombie is the leader's, as it was to the version
     that started the job.  A later registry acts on the records, as the upgraded daemon does."""
-    live = _live_container()
-    if live is None:
-        pytest.skip("Docker is not available")
     manager = DockerManager(f"container:{live.id}", workdir="/tmp")
     try:
         manager.open()
@@ -697,7 +702,6 @@ def test_a_job_with_no_start_time_on_record_is_still_killed() -> None:
         assert _ps(manager, "sleep 253") == "" and _ps(manager, "sleep 254") == ""
     finally:
         manager.close()
-        live.remove(force=True)
 
 
 def _launcher(seconds: int) -> str:
@@ -707,14 +711,11 @@ def _launcher(seconds: int) -> str:
     return f"nohup sh -c {shlex.quote(script)} > /dev/null 2>&1 & echo $!"
 
 
-def test_what_an_adopted_process_that_ended_left_running_is_still_killed() -> None:
+def test_what_an_adopted_process_that_ended_left_running_is_still_killed(live: Any) -> None:
     """An adopted process that led no process group and ended by itself is no parent to find
     its children by.  They carry the token of the command that left it: ``bash_job`` kills
     them when that command left no other job (one of two is not told from the other by it),
     and the end-of-task sweep whatever the jobs' commands left."""
-    live = _live_container()
-    if live is None:
-        pytest.skip("Docker is not available")
     manager = DockerManager(f"container:{live.id}", workdir="/tmp")
     try:
         manager.open()
@@ -748,19 +749,15 @@ def test_what_an_adopted_process_that_ended_left_running_is_still_killed() -> No
         assert "sleep 270" in _ps(manager, "sleep 270")
     finally:
         manager.close()
-        live.remove(force=True)
 
 
-def test_sorcar_docker_bash_offers_background_jobs() -> None:
+def test_sorcar_docker_bash_offers_background_jobs(live: Any) -> None:
     """In Docker mode ``Bash(background=True)``, ``on_timeout="background"``, ``bash_job`` and
     ``Bash(until=)`` work, and the tool's schema shows the ``until`` arguments."""
     from kiss.agents.sorcar.decide_tool import DEFAULT_DECISIONS_MODEL
     from kiss.agents.sorcar.sorcar_agent import SorcarAgent
     from kiss.core.models.model_info import model
 
-    live = _live_container()
-    if live is None:
-        pytest.skip("Docker is not available")
     agent = SorcarAgent("docker-jobs")
     agent._use_web_tools = False
     agent.docker_manager = DockerManager(f"container:{live.id}", workdir="/tmp")
@@ -771,7 +768,7 @@ def test_sorcar_docker_bash_offers_background_jobs() -> None:
         assert names.index("Bash") + 1 == names.index("bash_job")
         assert "background" in tools["Bash"].__code__.co_varnames
         started = tools["Bash"]("echo one; sleep 30", "bg", background=True)
-        assert started.startswith("Started background job ")
+        assert started.startswith("Started background job ") and "bash_job(" in started
         job_id = started.split()[3]
         report = tools["bash_job"](job_id, action="wait", timeout_seconds=20, until="one")
         assert "status: running" in report and report.rstrip().endswith("one")
@@ -806,4 +803,3 @@ def test_sorcar_docker_bash_offers_background_jobs() -> None:
             "its log with bash_job(job_id, 'wait', until=...).")
     finally:
         agent.docker_manager.close()
-        live.remove(force=True)

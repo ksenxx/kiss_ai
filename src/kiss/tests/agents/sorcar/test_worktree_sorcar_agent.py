@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
 import os
 import shutil
 import subprocess
@@ -19,7 +17,6 @@ from types import FrameType
 from typing import Any, cast
 
 import pytest
-from websockets.exceptions import ConnectionClosed
 
 import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar import agent_dispatch, cron_agent
@@ -32,11 +29,16 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import (
     GitWorktreeOps,
     _git,
+    _late_files,
     repo_lock,
 )
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core.locked import locked_call
-from kiss.tests.agents.third_party_agents.recording_daemon import RecordingDaemon
+from kiss.tests.agents.sorcar.conftest import make_repo
+from kiss.tests.agents.third_party_agents.recording_daemon import (
+    HoldingDaemon,
+    serve_recording_daemon,
+)
 from kiss.tests.conftest import posix_only
 
 
@@ -55,68 +57,23 @@ def _restore_db(saved: tuple) -> None:
     (th._DB_PATH, th._KISS_DIR) = saved
 
 
-def _make_repo(path: Path) -> Path:
-    """Create a minimal git repo with one commit and return its path."""
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", str(path)], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "test@test.com"],
-        capture_output=True, check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "Test"],
-        capture_output=True, check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    subprocess.run(["git", "-C", str(path), "add", "."], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True, check=True,
-    )
-    return path
-
-
-def _patch_super_run(return_value: str = "success: true\nsummary: test done\n") -> Any:
-    """Monkey-patch RelentlessAgent.run to skip the LLM call.
-
-    The fake task does what a real one does: it resolves ``work_dir``
-    (``RelentlessAgent._reset``) and calls the agent's
-    ``create_worktree`` tool before its first edit.
-    """
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    original = parent_class.run
-
-    def fake_run(self_agent: Any, **kwargs: object) -> str:
-        self_agent.work_dir = str(Path(str(kwargs.get("work_dir") or ".")).resolve())
-        self_agent.create_worktree()
-        return return_value
-
-    parent_class.run = fake_run
-    return original
-
-
-def _unpatch_super_run(original: Any) -> None:
-    parent_class = cast(Any, SorcarAgent.__mro__[1])
-    parent_class.run = original
-
-
+@pytest.mark.usefixtures("task_creates_worktree")
 class TestChatSorcarAgent:
+    """The LLM call is skipped: the conftest's ``task_creates_worktree`` runs in its place."""
+
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
+        # The repo first: a setup that fails gets no teardown, so the
+        # history database is not redirected before it.
+        self.repo = make_repo(Path(self.tmpdir) / "repo")
         self.db_saved = _redirect_db(self.tmpdir)
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-        self.original_run = _patch_super_run()
 
     def teardown_method(self) -> None:
-        _unpatch_super_run(self.original_run)
         _restore_db(self.db_saved)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _agent(self, chat_id: str | None = None) -> ChatSorcarAgent:
-        agent = ChatSorcarAgent("test")
-        if chat_id:
-            agent.resume_chat_by_id(chat_id)
-        return agent
+    def _agent(self) -> ChatSorcarAgent:
+        return ChatSorcarAgent("test")
 
 
     def test_consecutive_tasks_same_session(self) -> None:
@@ -165,9 +122,8 @@ class TestChatSorcarAgent:
 
 
     def test_super_run_raises(self) -> None:
-        _unpatch_super_run(self.original_run)
         parent_class = cast(Any, SorcarAgent.__mro__[1])
-        orig = parent_class.run
+        fake_run = parent_class.run
 
         def raising_run(self_agent: Any, **kwargs: object) -> str:
             self_agent.work_dir = str(self.repo)
@@ -182,8 +138,7 @@ class TestChatSorcarAgent:
             assert agent._wt_pending
             agent.discard()
         finally:
-            parent_class.run = orig
-            self.original_run = _patch_super_run()
+            parent_class.run = fake_run
 
 
     def test_empty_repo(self) -> None:
@@ -211,24 +166,22 @@ class TestChatSorcarAgent:
         assert ".kiss-worktrees/" in exclude_file.read_text()
 
     def test_worktree_add_failure(self) -> None:
+        """A worktree git cannot add leaves the task in the checkout, with no branch left."""
         agent = self._agent()
-        wt_base = self.repo / ".kiss-worktrees"
-        wt_base.mkdir(exist_ok=True)
-        blocker = wt_base / f"kiss_wt-{agent.chat_id}-99999999999"
-        blocker.write_text("blocker")
-        blocker.unlink()
+        (self.repo / ".kiss-worktrees").write_text("a file where the worktree folder goes")
+        agent.work_dir = str(self.repo)
 
-        import time as t
-        ts = int(t.time())
-        branch_name = f"kiss/wt-{agent.chat_id}-{ts}"
-        slug = branch_name.replace("/", "_")
-        target = wt_base / slug
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "blocker").write_text("x")
+        outcome = agent.create_worktree()
 
+        assert outcome.startswith("No worktree could be created"), outcome
+        assert agent._wt is None
+        # A whole task (whose run calls ``create_worktree``) completes in the checkout.
         result = agent.run(prompt_template="task1", work_dir=str(self.repo))
-        assert "test done" in result
-        shutil.rmtree(wt_base, ignore_errors=True)
+        assert "test done" in result, result
+        assert agent._wt is None and not agent._wt_pending
+        assert Path(agent.work_dir) == self.repo.resolve()
+        assert _git("branch", "--list", "kiss/*", cwd=self.repo).stdout.strip() == ""
+        assert _git("worktree", "list", "--porcelain", cwd=self.repo).stdout.count("worktree ") == 1
 
     def test_run_without_work_dir(self) -> None:
         import os
@@ -302,9 +255,6 @@ class TestChatSorcarAgent:
         assert old_wt_dir.exists()
         (old_wt_dir / "new.txt").write_text("work\n")
 
-        import time as t
-        t.sleep(1.1)
-
         agent._retire_previous_worktree()
         assert agent._wt is None
         agent.run(prompt_template="task2", work_dir=str(self.repo))
@@ -338,6 +288,7 @@ class _PausedPropertyReader(threading.Thread):
         self.property_name = property_name
         self.paused = threading.Event()
         self.release = threading.Event()
+        self.released_in_time = False
         self.outcome: object = None
 
     def _trace(self, frame: FrameType, event: str, arg: object) -> Any:
@@ -350,7 +301,7 @@ class _PausedPropertyReader(threading.Thread):
             and not self.paused.is_set()
         ):
             self.paused.set()
-            self.release.wait(30)
+            self.released_in_time = self.release.wait(30)
         return self._trace
 
     def run(self) -> None:
@@ -376,63 +327,33 @@ def test_worktree_properties_survive_a_merge_between_lookup_and_dereference() ->
     tmpdir = tempfile.mkdtemp()
     agent = SorcarAgent("test-wt-snapshot")
     try:
-        agent.work_dir = str(_make_repo(Path(tmpdir) / "repo"))
+        agent.work_dir = str(make_repo(Path(tmpdir) / "repo"))
         assert agent.create_worktree().startswith("Created worktree")
         wt = agent._wt
         assert wt is not None
         expected = [wt.repo_root, wt.branch, wt.wt_dir, SorcarAgent._wt_work_dir_of(wt)]
         readers = [_PausedPropertyReader(agent, name) for name in _WT_PROPERTIES]
-        for reader in readers:
-            reader.start()
-        for reader in readers:
-            assert reader.paused.wait(30), f"{reader.property_name} never looked _wt up"
-        assert "Successfully merged" in agent.commit_and_merge()
-        assert agent._wt is None
-        for reader in readers:
-            reader.release.set()
-            reader.join(30)
-            assert not reader.is_alive()
+        try:
+            for reader in readers:
+                reader.start()
+            for reader in readers:
+                assert reader.paused.wait(30), f"{reader.property_name} never looked _wt up"
+            assert "Successfully merged" in agent.commit_and_merge()
+            assert agent._wt is None
+            assert all(reader.is_alive() for reader in readers), "a reader resumed before the merge"
+        finally:
+            for reader in readers:
+                reader.release.set()
+            for reader in readers:
+                if reader.ident is not None:
+                    reader.join(30)
+        assert not any(reader.is_alive() for reader in readers)
+        assert all(reader.released_in_time for reader in readers)
         assert [reader.outcome for reader in readers] == expected
     finally:
         if agent._wt_pending:
             agent.discard()
         shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-class _HoldingDaemon(RecordingDaemon):
-    """A daemon stand-in whose sub-task runs until :meth:`release`.
-
-    The ``run_agent(wait="false")`` job of the parent stays live (its
-    result unrecorded) for as long as the test wants: the daemon sends
-    the running status, then the result only once released.
-    """
-
-    def __init__(self) -> None:
-        self.running = threading.Event()
-        self._release = threading.Event()
-        super().__init__()
-
-    async def _handle(self, ws: Any) -> None:
-        try:
-            command = json.loads(await ws.recv())
-        except (ConnectionClosed, ValueError):
-            return
-        self.commands.append(command)
-        tab_id = command.get("tabId", "")
-        try:
-            await ws.send(json.dumps({"type": "status", "running": True, "tabId": tab_id}))
-            self.running.set()
-            await asyncio.get_running_loop().run_in_executor(None, self._release.wait)
-            for event in (self.result, {"type": "status", "running": False}):
-                await ws.send(json.dumps({**event, "tabId": tab_id}))
-            async for line in ws:
-                self.commands.append(json.loads(line))
-        except ConnectionClosed:
-            pass
-
-    def release(self) -> None:
-        """Let the held sub-task finish."""
-        self._release.set()
 
 
 def test_commit_and_merge_is_refused_once_while_a_sub_agent_job_is_live(
@@ -449,11 +370,17 @@ def test_commit_and_merge_is_refused_once_while_a_sub_agent_job_is_live(
     """
     monkeypatch.setenv("KISS_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(tmp_path / "no-daemon.json"))
-    daemon = _HoldingDaemon()
-    monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", str(daemon.endpoint_file))
+    # The context closes the daemon (releasing a held sub-task) however the test ends.
+    with serve_recording_daemon(cron_agent, "_daemon_endpoint_file", HoldingDaemon) as served:
+        assert isinstance(served, HoldingDaemon)
+        _merge_refused_while_a_job_runs(tmp_path, served)
+
+
+def _merge_refused_while_a_job_runs(tmp_path: Path, daemon: HoldingDaemon) -> None:
+    """The body of the test above, run against the served *daemon*."""
     agent = SorcarAgent("test-merge-live-job")
     try:
-        agent.work_dir = str(_make_repo(tmp_path / "repo"))
+        agent.work_dir = str(make_repo(tmp_path / "repo"))
         assert agent.create_worktree().startswith("Created worktree")
         wt = agent._wt
         assert wt is not None
@@ -482,7 +409,6 @@ def test_commit_and_merge_is_refused_once_while_a_sub_agent_job_is_live(
         agent_dispatch.kill_jobs_of(agent)
         if agent._wt_pending:
             agent.discard()
-        daemon.close()
 
 
 def test_a_worktree_made_on_a_retry_guards_the_checkout_the_failed_attempt_left_open(
@@ -494,7 +420,7 @@ def test_a_worktree_made_on_a_retry_guards_the_checkout_the_failed_attempt_left_
     it: a ``Write`` the guard let through would land in the user's
     checkout, beside the worktree the task was told to edit.
     """
-    repo = _make_repo(tmp_path / "second-repo")
+    repo = make_repo(tmp_path / "second-repo")
     readme = {"file_path": str(repo / "README.md")}
     agent = SorcarAgent("test-retried-worktree")
     agent.work_dir = str(tmp_path)
@@ -526,7 +452,7 @@ def test_a_repository_whose_git_dir_takes_no_lock_file_is_edited_in_place(tmp_pa
     A read-only mount of ``.git`` is one: the worktree's setup ran there
     unlocked, and is refused now; the task edits the files in place as before.
     """
-    repo = _make_repo(tmp_path / "read-only-git")
+    repo = make_repo(tmp_path / "read-only-git")
     agent = SorcarAgent("test-unwritable-git-dir")
     agent.work_dir = str(tmp_path)
     agent._run_tool_names = frozenset({"create_worktree"})
@@ -577,26 +503,32 @@ def test_a_write_made_while_the_merge_waits_for_the_repository_lock_is_merged(
     held until the merge asks for it, the file is written, and the
     merge must carry it.
     """
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     agent = SorcarAgent("test-write-during-lock-wait")
     agent.work_dir = str(repo)
+    merge: _MergeBehindRepoLock | None = None
     try:
         assert agent.create_worktree().startswith("Created worktree")
         wt = agent._wt
         assert wt is not None
         lock = repo_lock(repo)
         merge = _MergeBehindRepoLock(agent, lock)
-        with lock:
-            merge.start()
-            assert merge.asked_for_lock.wait(60), merge.outcome
-            (wt.wt_dir / "late.txt").write_text("late")
-        merge.join(120)
+        try:
+            with lock:
+                merge.start()
+                assert merge.asked_for_lock.wait(60), merge.outcome
+                (wt.wt_dir / "late.txt").write_text("late")
+        finally:
+            # Outside the lock: the merge it holds back can end.
+            if merge.ident is not None:
+                merge.join(120)
         assert not merge.is_alive()
         assert "Successfully merged" in str(merge.outcome), merge.outcome
         assert (repo / "late.txt").read_text() == "late"
         assert agent._wt is None and not wt.wt_dir.exists()
     finally:
-        if agent._wt_pending:
+        # A merge still running owns the worktree: discarding it then races it.
+        if agent._wt_pending and not (merge is not None and merge.is_alive()):
             agent.discard()
 
 
@@ -609,7 +541,7 @@ def test_a_file_written_as_the_worktree_is_removed_is_merged(tmp_path: Path) -> 
     reported success (review S13-R1).  Here it is written as git is
     called to remove the worktree.
     """
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     agent = SorcarAgent("test-write-at-removal")
     agent.work_dir = str(repo)
 
@@ -623,11 +555,12 @@ def test_a_file_written_as_the_worktree_is_removed_is_merged(tmp_path: Path) -> 
         assert agent.create_worktree().startswith("Created worktree")
         wt = agent._wt
         assert wt is not None and Path(agent.work_dir) == wt.wt_dir
+        profiler = sys.getprofile()  # a coverage tool's or debugger's, put back after
         sys.setprofile(write_at_removal)
         try:
             outcome = agent.commit_and_merge()
         finally:
-            sys.setprofile(None)
+            sys.setprofile(profiler)
         assert "Successfully merged" in outcome, outcome
         assert (repo / "late.txt").read_text() == "late"
         assert agent._wt is None and not wt.wt_dir.exists()
@@ -644,7 +577,7 @@ def test_a_worktree_git_refuses_to_remove_is_kept_and_not_merged(
     The removal went on to ``--force --force`` and a delete by hand, and
     the merge reported success whatever came of them (review S13-R1).
     """
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     agent = SorcarAgent("test-refused-removal")
     agent.work_dir = str(repo)
     try:
@@ -692,9 +625,9 @@ def test_a_worktree_with_its_submodules_checked_out_is_removed(tmp_path: Path) -
     (review S13-RR1).  The worktree is moved aside and looked at again
     instead; a leftover of an interrupted removal in the way keeps it.
     """
-    repo = _make_repo(tmp_path / "repo")
+    repo = make_repo(tmp_path / "repo")
     allow = ("-c", "protocol.file.allow=always")
-    added = _git(*allow, "submodule", "add", str(_make_repo(tmp_path / "lib")), "lib", cwd=repo)
+    added = _git(*allow, "submodule", "add", str(make_repo(tmp_path / "lib")), "lib", cwd=repo)
     assert added.returncode == 0, added.stderr
     assert _git("commit", "-m", "a submodule", cwd=repo).returncode == 0
     agent = SorcarAgent("test-submodule-worktree")
@@ -709,9 +642,9 @@ def test_a_worktree_with_its_submodules_checked_out_is_removed(tmp_path: Path) -
             hit = (
                 event == "return"
                 and arg == ""
-                and frame.f_code is GitWorktreeOps.status_porcelain.__code__
+                and frame.f_code is _late_files.__code__
                 and caller is not None
-                and caller.f_code.co_name in ("remove_clean", "_remove_moved_aside")
+                and caller.f_code.co_name == "_remove_moved_aside"
             )
         if hit:
             sys.setprofile(None)
@@ -732,11 +665,12 @@ def test_a_worktree_with_its_submodules_checked_out_is_removed(tmp_path: Path) -
             assert "git refused to remove its worktree" in outcome, outcome
             assert (wt.wt_dir / "work.txt").exists() and (stale / "kept").exists()
             shutil.rmtree(stale)
+            profiler = sys.getprofile()  # a coverage tool's or debugger's, put back after
             sys.setprofile(write_late)
             try:
                 outcome = agent.commit_and_merge()
             finally:
-                sys.setprofile(None)
+                sys.setprofile(profiler)
             assert "Successfully merged" in outcome, outcome
             assert (repo / "work.txt").read_text() == when and not wt.wt_dir.exists()
             assert (repo / "late.txt").read_text() == when

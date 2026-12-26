@@ -6,10 +6,12 @@
 """Configuration Pydantic models for KISS agent settings."""
 
 import contextvars
+import filecmp
 import json
 import math
 import os
 import random
+import shutil
 import sqlite3
 import threading
 import time
@@ -123,8 +125,9 @@ sheet shows until the user picks another), both of which the
 
 _artifact_dir: str | None = None
 # Reentrant for ``locked_call``: the first ``get_artifact_dir`` of a
-# daemon runs on a task thread (the trajectory save in ``run``'s
-# ``finally``), where a Stop injection landing right after a plain
+# process can run on a task thread (the trajectory save in ``run``'s
+# ``finally`` of an agent created under ``collecting_trajectories``; no
+# other run saves one), where a Stop injection landing right after a plain
 # ``with``'s ``__enter__`` would leak the lock for every later task.
 _artifact_dir_lock = threading.RLock()
 
@@ -179,6 +182,51 @@ def machine_home() -> Path:
     """
     env = os.environ.get("KISS_HOME")
     return Path(env) if env else Path.home() / HOME_DIR
+
+
+DEV_INSTALL_MARK = ".dev-install"
+"""Basename, in the machine's KISS home, of the file ``install.sh --dev`` writes there."""
+
+
+def dev_install() -> bool:
+    """Return whether KISS Sorcar on this machine is a development install.
+
+    ``install.sh --dev`` writes :data:`DEV_INSTALL_MARK` into the
+    machine's KISS home and keeps the source code; an install without
+    ``--dev`` (a customer's, which keeps the byte-compiled app only)
+    removes it.  A home without the file is therefore a customer's, also
+    one installed before the file existed: what must never reach a
+    customer's machine (the task history and the memory that the
+    ``sync_history_and_memory`` SEA copies between development machines)
+    is decided by this file being there, never by its absence.
+    """
+    return (machine_home() / DEV_INSTALL_MARK).is_file()
+
+
+_machine_paths: dict[tuple[str, ...], Path] = {}
+"""What :func:`machine_path` returned, by the parts it is joined from."""
+
+
+def machine_path(*parts: str) -> Path:
+    """Return ``machine_home().joinpath(*parts)``, the same ``Path`` every time for the same home.
+
+    For a path that is looked at again and again (``config.json`` and
+    the files of the saved login, which a daemon ``stat``s for every
+    frame it is sent): joining a path and making its text costs
+    several times the ``stat``, and a ``Path`` that is kept makes its
+    text once.  The home is found on every call, as :func:`machine_home`
+    finds it.
+
+    Args:
+        parts: The names from the machine home down to the path; none
+            for the home itself.
+    """
+    env = os.environ.get("KISS_HOME")
+    key = (env, *parts) if env else (os.path.expanduser("~"), HOME_DIR, *parts)
+    path = _machine_paths.get(key)
+    if path is None:
+        path = _machine_paths[key] = machine_home().joinpath(*parts)
+    return path
 
 
 def kiss_home() -> Path:
@@ -244,6 +292,29 @@ ADOPTION_LOCK_TIMEOUT = 30.0
 """Seconds :func:`adopt_legacy_file` waits for a concurrent adopter before giving up."""
 
 
+def _leftovers(path: Path, legacy: Path, suffixes: tuple[str, ...]) -> list[str]:
+    """Return the *suffixes* of the files under *path*'s name that are not *legacy*'s own.
+
+    None when *path* is a hard link of *legacy* (an adoption that stopped
+    half-way); else each file there that is neither a hard link nor a
+    byte copy of its legacy counterpart (what an adoption that stopped
+    half-way left on POSIX and on Windows): a distinct file, or the WAL
+    of a deleted one, which SQLite would replay over the adopted
+    database.
+    """
+    if _hard_linked(path, legacy):
+        return []
+    found = []
+    for suffix in suffixes:
+        target = path.with_name(path.name + suffix)
+        source = legacy.with_name(legacy.name + suffix)
+        if not target.exists() or _hard_linked(target, source):
+            continue
+        if not (source.is_file() and filecmp.cmp(target, source, shallow=False)):
+            found.append(suffix)
+    return found
+
+
 def adopt_legacy_file(
     path: Path,
     legacy_name: str,
@@ -282,7 +353,9 @@ def adopt_legacy_file(
     below).  Not on Windows: SQLite there names the WAL after the path
     it was given, so a link would have the two versions write two WALs
     over one database file; the old version is restarted anyway, so
-    nothing is left behind and the files are simply renamed.
+    nothing is left behind: the sidecars are copied, the main file is
+    renamed, and only then are the old sidecars dropped, so an adoption
+    that stopped half-way still has every file under the old name.
     Concurrent adopters serialise on a lock file next to *path*, and the
     one that arrives second finds nothing left to do.  The lock is
     skipped only once the adoption is visibly done -- the legacy name is
@@ -298,7 +371,11 @@ def adopt_legacy_file(
     way to ``<path>.stale-<UTC time>`` -- kept, never deleted, and never
     put over a file that has one of those names already -- before
     the legacy file is renamed over its name.  Without *stale*, or when
-    it answers ``False``, two distinct files are left as they are.
+    it answers ``False``, two distinct files are left as they are.  A
+    sidecar under the new name whose file is gone (the WAL of a deleted
+    database, which SQLite would replay over the adopted one) is set
+    aside the same way, unless it is a link or a copy of the legacy
+    file's own that an adoption that stopped half-way left there.
 
     Args:
         path: The file's current location.
@@ -341,30 +418,33 @@ def adopt_legacy_file(
             return
         held = _wal_held_open(legacy) if "-wal" in suffixes and os.name != "nt" else None
         try:
-            if path.exists() and not _hard_linked(path, legacy):
+            leftovers = _leftovers(path, legacy, suffixes)
+            if leftovers:
                 stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
                 # Not over the leftover an adoption of the same second set aside.
                 set_aside = _free_name(path.with_name(f"{path.name}.stale-{stamp}"), suffixes)
-                for suffix in suffixes:
-                    source = path.with_name(path.name + suffix)
-                    if source.exists():
-                        os.replace(source, set_aside.with_name(set_aside.name + suffix))
+                for suffix in leftovers:
+                    os.replace(
+                        path.with_name(path.name + suffix),
+                        set_aside.with_name(set_aside.name + suffix),
+                    )
             for suffix in suffixes:
                 source = legacy.with_name(legacy.name + suffix)
                 target = path.with_name(path.name + suffix)
                 if os.name == "nt":
-                    if source.exists():
+                    if source.exists() and suffix:
+                        shutil.copyfile(source, target)
+                    elif source.exists():
                         os.replace(source, target)
                 elif source.exists() and not _hard_linked(source, target):
                     _link_over(source, target)
-            if os.name == "nt":
-                return
-            link = legacy.with_name(legacy.name + ".link")
-            # Staged like the hard links (:func:`_link_over`): beside what has the name.
-            if not (link.is_symlink() and os.readlink(link) == path.name):
-                link = _free_name(link)
-                os.symlink(path.name, link)
-            os.replace(link, legacy)
+            if os.name != "nt":
+                link = legacy.with_name(legacy.name + ".link")
+                # Staged like the hard links (:func:`_link_over`): beside what has the name.
+                if not (link.is_symlink() and os.readlink(link) == path.name):
+                    link = _free_name(link)
+                    os.symlink(path.name, link)
+                os.replace(link, legacy)
             for suffix in suffixes:
                 if suffix:
                     legacy.with_name(legacy.name + suffix).unlink(missing_ok=True)

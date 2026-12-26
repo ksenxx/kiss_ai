@@ -35,8 +35,9 @@
 # 8. Create GitHub release
 # 9. Publish to PyPI, building the sdist and wheel from the public release
 #    commit (never the working checkout), so no excluded path is uploaded
-# 10. Run ./install.sh so this machine ends up running the version it just
-#     released (non-interactive, without opening the webapp); the
+# 10. Run ./install.sh --dev so this machine ends up running the version it
+#     just released (non-interactive, without opening the webapp; a
+#     developer's install, which keeps this checkout); the
 #     nothing-to-release exit in step 3 runs it too before exiting
 # 11. Restore stashed changes
 
@@ -1021,15 +1022,17 @@ warn_unrewritable_public_refs() {
     print_warn "that reference them, then ask GitHub Support to garbage-collect the repo."
 }
 
-# Run ./install.sh on this machine, non-interactively and without launching an
-# webapp, so the machine that ran the release ends up running this checkout.
+# Run ./install.sh --dev on this machine, non-interactively and without
+# launching an webapp, so the machine that ran the release ends up running
+# this checkout.  --dev: a developer's install; one without it would delete
+# the checkout the release is made from.
 # Called from every successful exit of main() — the full release and the
 # nothing-to-release path — while the pre-release stash is still held, so the
 # install always builds from the clean tree. A failure propagates (set -e) and
 # the EXIT trap restores the stash.
 run_local_install() {
-    print_step "Running ./install.sh to install this checkout locally..."
-    KISS_SKIP_LAUNCH=1 bash ./install.sh --non-interactive
+    print_step "Running ./install.sh --dev to install this checkout locally..."
+    KISS_SKIP_LAUNCH=1 bash ./install.sh --non-interactive --dev
     print_info "Local install completed"
 }
 

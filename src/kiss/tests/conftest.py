@@ -51,8 +51,10 @@ import http.server
 import json
 import os
 import random
+import re
 import shutil
 import socket
+import socketserver
 import stat
 import subprocess
 import sys
@@ -62,6 +64,7 @@ import threading
 import time
 import unittest
 from collections.abc import Awaitable, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -142,7 +145,10 @@ def _seed_voice_models(test_home: str, real_home: Path) -> None:
     test_models.mkdir()
     for entry in real_models.iterdir():
         if not entry.name.startswith("."):
-            (test_models / entry.name).symlink_to(entry)
+            try:
+                (test_models / entry.name).symlink_to(entry)
+            except OSError:  # Windows without the symlink privilege: download instead
+                return
 
 
 def _remove_test_kiss_home(home: str, owner_pid: int, tmp_root: str | None = None) -> None:
@@ -285,6 +291,10 @@ def _make_session_tmp_root() -> tuple[str | None, int | None]:
     POSIX only: Windows has no ``flock`` to tell a dead owner, and its
     260-character path limit leaves no room for a longer temp prefix.
 
+    The root is named by its real path: macOS's temp dir lies behind the
+    ``/var`` link, and the worktree code opens a repository only through
+    folders with no link on the way (``git_worktree._opened``).
+
     Returns:
         The root and the descriptor that holds its lock, or two Nones.
     """
@@ -292,7 +302,7 @@ def _make_session_tmp_root() -> tuple[str | None, int | None]:
         return None, None
     import fcntl
 
-    parent = tempfile.gettempdir()
+    parent = os.path.realpath(tempfile.gettempdir())
     _sweep_stale_session_tmp_roots(parent)
     root = tempfile.mkdtemp(prefix=_SESSION_TMP_PREFIX, dir=parent)
     staged = os.path.join(root, ".lock.staged")
@@ -326,6 +336,7 @@ from kiss.core.kiss_error import KISSError  # noqa: E402
 from kiss.core.processes import suppress_error_dialogs  # noqa: E402
 from kiss.server.helpers import media_bytes, media_dirs  # noqa: E402
 from kiss.tests import subprocess_reaper  # noqa: E402
+from kiss.tests.server.pause import Pause  # noqa: E402
 
 # A pytest process launched from a hidden window (the Windows full-suite
 # driver) inherits an error mode under which CreateProcess of a corrupt
@@ -606,6 +617,20 @@ def wait_for(predicate: Callable[[], bool], timeout: float = 30.0) -> bool:
     return True
 
 
+def in_call(thread: threading.Thread, name: str) -> bool:
+    """Return whether *thread*'s stack is inside a call of the Python function *name*.
+
+    A test that must know a thread reached a blocking step (a lock it
+    waits for, a request it is serving) polls this with :func:`wait_for`.
+    """
+    frame = sys._current_frames().get(thread.ident or 0)
+    while frame is not None:
+        if frame.f_code.co_name == name:
+            return True
+        frame = frame.f_back
+    return False
+
+
 AMBIENT_AWS_ENV_VARS = (
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
@@ -733,6 +758,61 @@ def occupy_loopback_port(port: int) -> Iterator[None]:
         blocker.bind(("127.0.0.1", port))
         blocker.listen(1)
         yield
+
+
+@pytest.fixture
+def refusing_port() -> Iterator[int]:
+    """A localhost TCP port that refuses every connect for the whole test (:func:`refused_port`)."""
+    with refused_port() as port:
+        yield port
+
+
+@contextlib.contextmanager
+def refused_port() -> Iterator[int]:
+    """A localhost TCP port on which every connect is refused while the context is open.
+
+    The port is the local end of an *established* loopback connection
+    (``holder`` connected to ``anchor``) that lives for the whole test.  A
+    SYN from any other peer matches neither that connection nor a listener,
+    so the kernel answers RST at once (``ECONNREFUSED``); and because the
+    port is in use, no other socket can bind it or be handed it by
+    ``bind(0)`` meanwhile -- unlike the bind/close/reuse-the-number pattern,
+    which races with concurrent tests.
+
+    A socket that is merely bound and never listening -- the earlier
+    version of this fixture -- is refused only on Linux: macOS silently
+    drops SYNs aimed at a CLOSED-state socket, so connects timed out
+    instead and every "unreachable server" test failed there.
+    """
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as anchor,
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder,
+    ):
+        anchor.bind(("127.0.0.1", 0))
+        anchor.listen(1)
+        holder.bind(("127.0.0.1", 0))
+        holder.connect(anchor.getsockname())
+        yield int(holder.getsockname()[1])
+
+
+def source_pinned_env(**extra: str) -> dict[str, str]:
+    """The environment for a child ``python`` that must import this checkout's ``kiss``.
+
+    Prepends the source root of the imported ``kiss`` package to
+    ``PYTHONPATH`` (keeping any entries already there), so a child started
+    from a worktree does not import another checkout's editable install.
+
+    Args:
+        extra: Variables to set or override in the child's environment.
+
+    Returns:
+        A copy of ``os.environ`` with the pinned ``PYTHONPATH`` and *extra*.
+    """
+    import kiss
+
+    src = str(Path(kiss.__file__).resolve().parents[1])
+    path = os.environ.get("PYTHONPATH", "")
+    return {**os.environ, "PYTHONPATH": src + (os.pathsep + path if path else ""), **extra}
 
 
 @contextlib.contextmanager
@@ -889,6 +969,20 @@ TRANSIENT_REPLACE_READ_ERRORS: tuple[type[OSError], ...] = (
 HOT_READER_PAUSE = 0.002
 
 
+def _shell_and_python_word(text: str) -> str:
+    """Quote *text* as one ``sh`` word that is also a Python string expression.
+
+    Adjacent quoted pieces concatenate in both languages.  Every character
+    sits in single quotes (literal to ``sh``) except a backslash, written
+    ``"\\\\"``, and a single quote, written ``"'"``: inside double quotes
+    both languages read those as the same one character.
+    """
+    pieces = {"\\": '"\\\\"', "'": '"\'"'}
+    return "".join(
+        pieces.get(chunk, f"'{chunk}'") for chunk in re.split(r"([\\'])", text) if chunk
+    )
+
+
 def install_cli_script(script: Path, source: str) -> Path:
     """Write the Python program *source* to *script* as a stand-in CLI.
 
@@ -916,6 +1010,12 @@ def install_cli_script(script: Path, source: str) -> Path:
     """
     if IS_WINDOWS and source.startswith("#!"):
         source = f"#!{Path(sys.executable).as_posix()}\n{source.partition(chr(10))[2]}"
+    elif source.startswith(f"#!{sys.executable}\n") and any(c.isspace() for c in sys.executable):
+        # The kernel splits a shebang at its first blank and drops trailing
+        # ones, so this interpreter cannot be named there: /bin/sh runs the
+        # exec line, which Python reads as a string expression.
+        program = source.partition("\n")[2]
+        source = f'#!/bin/sh\n"exec" {_shell_and_python_word(sys.executable)} "$0" "$@"\n{program}'
     script.write_text(source, encoding="utf-8", newline="\n")
     script.chmod(0o755)
     if not IS_WINDOWS:
@@ -923,6 +1023,33 @@ def install_cli_script(script: Path, source: str) -> Path:
     shim = script.with_name(script.name + ".cmd")
     shim.write_text(f'@"{sys.executable}" "%~dp0{script.name}" %*\n', encoding="utf-8")
     return shim
+
+
+@contextlib.contextmanager
+def cli_printing(name: str, events: list[dict[str, Any]]) -> Iterator[None]:
+    """Put a stand-in CLI *name* first on ``PATH`` that prints *events*, for the block.
+
+    For a test that scripts what a CLI answers: the adapter finds the
+    stand-in by its usual lookup and starts it with the command line it
+    built; it reads its prompt to EOF, prints *events* one JSON line
+    each and exits 0.
+
+    Args:
+        name: The executable the adapter looks for (``"claude"``, ``"codex"``).
+        events: The events of the CLI's JSON stream, in order.
+    """
+    stream = "\n".join(json.dumps(event) for event in events) + "\n"
+    source = (
+        f"#!{sys.executable}\nimport sys\nsys.stdin.buffer.read()\nsys.stdout.write({stream!r})\n"
+    )
+    path = os.environ.get("PATH", "")
+    with tempfile.TemporaryDirectory() as directory:
+        install_cli_script(Path(directory) / name, source)
+        os.environ["PATH"] = f"{directory}{os.pathsep}{path}"
+        try:
+            yield
+        finally:
+            os.environ["PATH"] = path
 
 
 def read_browser_launches(home: Path) -> list[list[str]]:
@@ -1019,6 +1146,71 @@ def install_fake_cloudflared(directory: Path, body: str) -> Path:
     return fake
 
 
+def serve_http(
+    test: unittest.TestCase, handler: type[http.server.BaseHTTPRequestHandler],
+) -> int:
+    """Serve *handler* on a free loopback port for the rest of *test*; return the port.
+
+    A stand-in endpoint (a cloudflared metrics server ...) that never
+    blocks the teardown: every request is answered on a thread of its own,
+    a client that stalls mid-request is dropped after 10 s, and the
+    cleanup stops the server, closes its socket and joins its thread.
+    The listener's accept has a deadline too: the connection ``select``
+    announced may be gone when the serving loop accepts it, and an accept
+    with no deadline would then block ``shutdown``.
+    """
+    bounded = type(handler.__name__, (handler,), {"timeout": 10})
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), bounded)
+    httpd.socket.settimeout(0.5)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    test.addCleanup(thread.join, 10)
+    test.addCleanup(httpd.server_close)
+    test.addCleanup(httpd.shutdown)
+    return int(httpd.server_address[1])
+
+
+def _serving_on(
+    port: int, found: list[socketserver.TCPServer], frame_locals: dict[str, Any],
+) -> bool:
+    """``Pause`` matcher: the serving loop of the server on *port*, about to accept."""
+    server = frame_locals.get("self")
+    if isinstance(server, socketserver.TCPServer) and server.server_address[1] == port:
+        found.append(server)
+        return True
+    return False
+
+
+def stops_after_stale_readiness(port: int, stop: Callable[[], object]) -> bool:
+    """Whether *stop* ends the server on *port* within 5 s once its announced connection is gone.
+
+    The serving loop is held where ``select`` has announced a connection and
+    ``get_request`` is about to accept it; another accept takes that
+    connection first, and the loop goes on before *stop* runs.  An accept
+    with no deadline then blocks ``shutdown`` until another client
+    connects: such a client rescues *stop* afterwards, so a server without
+    the deadline fails the caller's assertion instead of hanging the test.
+    """
+    found: list[socketserver.TCPServer] = []
+    hold = Pause(
+        socketserver.TCPServer.get_request.__code__, functools.partial(_serving_on, port, found),
+    )
+    stopper = threading.Thread(target=stop, daemon=True)
+    try:
+        with hold, socket.create_connection(("127.0.0.1", port), timeout=5):
+            assert hold.paused.wait(10), "the serving loop never accepted"
+            found[0].socket.accept()[0].close()
+            hold.release()
+            stopper.start()
+            stopper.join(5)
+            return not stopper.is_alive()
+    finally:
+        if stopper.is_alive():
+            with contextlib.suppress(OSError):
+                socket.create_connection(("127.0.0.1", port), timeout=5).close()
+            stopper.join(10)
+
+
 class PageServer(http.server.ThreadingHTTPServer):
     """A web server for a page that opens many connections at once.
 
@@ -1053,6 +1245,69 @@ def write_media(root: Path) -> None:
             (media / source.name).write_bytes(media_bytes(source.name))
 
 
+_STAND_IN_DEVICES = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]
+"""The Chromium switches that give a page a microphone and a camera that are no device."""
+
+_MICROPHONE_ANSWERED = """() => Promise.race([
+  navigator.mediaDevices.getUserMedia({audio: true}).then(() => true, () => true),
+  new Promise((resolve) => setTimeout(resolve, 30000, false)),
+])"""
+"""Whether the page that asks for the microphone gets an answer, a stream or a refusal, in 30 s."""
+
+
+def _empty_page(route) -> None:
+    """Answer the request of the Playwright *route* with an empty page."""
+    route.fulfill(content_type="text/html", body="")
+
+
+@functools.cache
+def _stand_in_microphone_answers() -> bool:
+    """Whether headless Chromium answers a page that asks for its stand-in microphone.
+
+    Asked once a process: each suite that takes this conftest over has a
+    fixture :func:`stand_in_microphone` of its own.
+    """
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        page = playwright.chromium.launch(args=_STAND_IN_DEVICES).new_page()
+        # Only a page of a secure origin may ask for a microphone.
+        page.route("https://microphone.test/", _empty_page)
+        page.goto("https://microphone.test/")
+        return bool(page.evaluate(_MICROPHONE_ANSWERED))
+
+
+@pytest.fixture(scope="session")
+def stand_in_microphone() -> None:
+    """Skip the test on a Mac where Chromium does not hand its stand-in microphone to a page.
+
+    A page under test gets its microphone from Chromium's stand-in device
+    (``--use-fake-device-for-media-stream``).  On macOS Chromium opens the
+    default input device of the machine as well, to read its format
+    (``AudioManagerMac::GetInputStreamParameters``), and macOS answers
+    that once somebody at the screen has said whether the program that
+    started the tests (a terminal, the daemon) may use the microphone.
+    Until then the page's ``getUserMedia`` stays unanswered and a test
+    that waits for the microphone times out, whatever the page does
+    (Chromium 156, full-suite run of 2026-12-25: the tests were started
+    by the ``kiss-web`` daemon, which macOS had no answer for).
+
+    A test that needs the stand-in microphone asks for this fixture:
+    ``@pytest.mark.usefixtures("stand_in_microphone")``.
+    """
+    if sys.platform != "darwin":
+        return
+    # On a thread of its own: the test may hold a Playwright already, and a thread runs one.
+    with ThreadPoolExecutor(max_workers=1) as probe:
+        answers = probe.submit(_stand_in_microphone_answers).result()
+    if not answers:
+        pytest.skip(
+            "Chromium did not hand its stand-in microphone to a page in 30 s: macOS holds the"
+            " request until somebody at the screen answers whether the program that started"
+            " the tests may use the microphone (System Settings > Privacy & Security > Microphone)"
+        )
+
+
 def goto_retrying_network_change(page, url: str, **goto_kwargs) -> None:
     """Navigate the Playwright *page* to *url*, retrying ``ERR_NETWORK_CHANGED``.
 
@@ -1066,7 +1321,7 @@ def goto_retrying_network_change(page, url: str, **goto_kwargs) -> None:
     The same event can also strike the remote webapp's self-reload: when
     one of the page's scripts fails to load, the guard in
     ``media/assetLoadGuard.js`` reloads the page (up to three times
-    per 30 s), and when a reload's own document request is aborted too,
+    in a row), and when a reload's own document request is aborted too,
     Chromium shows its error page
     (``chrome-error://chromewebdata/``, an empty DOM). ``page.goto`` tracked
     the first navigation and returns normally, so the caller's first
@@ -1160,6 +1415,27 @@ def reload_retrying_network_change(page, **reload_kwargs) -> None:
     _navigate_retrying_network_change(
         page, functools.partial(page.reload, **reload_kwargs), page.url
     )
+
+
+_TWO_FRAMES_JS = """() => {
+  window.__kissTwoFrames = false;
+  requestAnimationFrame(() => requestAnimationFrame(() => { window.__kissTwoFrames = true; }));
+}"""
+
+
+def wait_two_frames(page, timeout_ms: int = 10000) -> None:
+    """Return once the Playwright *page* has drawn two more frames.
+
+    A page sizes what changed in the frame after the change, so two
+    frames see it laid out.  Waited for with a deadline: ``page.evaluate``
+    of a promise has none, and the suite runs with no test timeout.
+
+    Args:
+        page: A ``playwright.sync_api.Page``.
+        timeout_ms: How long to wait for the frames, in milliseconds.
+    """
+    page.evaluate(_TWO_FRAMES_JS)
+    page.wait_for_function("window.__kissTwoFrames === true", timeout=timeout_ms)
 
 
 def _navigate_retrying_network_change(page, navigate: Callable[[], object], label: str) -> None:
@@ -1269,9 +1545,6 @@ def pytest_addoption(parser):
         default=DEFAULT_MODEL,
         help=f"Model name to test (default: {DEFAULT_MODEL})",
     )
-
-
-collect_ignore = ["run_all_models_test.py"]
 
 
 def join_orphan_sweeps() -> None:
@@ -1482,19 +1755,33 @@ def _offline_memory_embeddings(
     key.
 
     A daemon started by the test copies the keys from the environment
-    into ``DEFAULT_CONFIG`` (``user_config._refresh_config``), which
-    blanks this one there; the undo puts it back with the variable, so
-    a later live test still finds it.
+    into ``DEFAULT_CONFIG``, which blanks this one there until the test
+    ends (:func:`_config_keys_given_back`).
     """
-    from kiss.core.config import DEFAULT_CONFIG
-
     node = request.node
     if node.get_closest_marker("live_api") is not None:
         return
     if requires_openai_api_key.mark in node.iter_markers("skipif"):
         return
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setattr(DEFAULT_CONFIG, "OPENAI_API_KEY", DEFAULT_CONFIG.OPENAI_API_KEY)
+
+
+@pytest.fixture(autouse=True)
+def _config_keys_given_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give ``DEFAULT_CONFIG`` back, when the test ends, the provider keys it holds now.
+
+    A daemon started by a test copies the keys from the environment into
+    ``DEFAULT_CONFIG`` (``user_config._refresh_config``).  A test that
+    hides a key gets the variable back from ``monkeypatch``; the config
+    kept the blank, and a live test later in the same process asked its
+    provider without a key.  What is recorded here is undone last, after
+    whatever the test itself patched.
+    """
+    from kiss.core.config import DEFAULT_CONFIG
+    from kiss.core.user_config import API_KEY_ENV_VARS
+
+    for name in API_KEY_ENV_VARS:
+        monkeypatch.setattr(DEFAULT_CONFIG, name, getattr(DEFAULT_CONFIG, name))
 
 
 @pytest.fixture(autouse=True)
@@ -1535,6 +1822,41 @@ def _isolated_default_workdir(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
     shutil.rmtree(default_dir, ignore_errors=True)
 
 
+@functools.cache
+def _claude_cli_gap(cli: str) -> str:
+    """Return what the ``claude`` CLI at *cli* lacks to run a ``cc/`` turn (``""``: nothing).
+
+    The CLI itself is asked, in one process for each CLI of a session: it
+    gets the command line of a turn, with every option the adapter passes
+    (the system prompt file and the effort level too), and an empty
+    prompt.  It reads its options before it looks for the prompt, so a
+    CLI older than one of them answers ``error: unknown option
+    '--safe-mode'`` (up to 2.1.168; the option came with 2.1.169) where
+    one that knows them all answers that it got no input.  Neither asks a
+    model.  ``claude --help`` cannot tell the two apart: it wins over an
+    unknown option, and it does not list the options the CLI hides
+    (``--thinking-display``).
+    """
+    from kiss.core.models.claude_code_model import ClaudeCodeModel
+
+    turn = ClaudeCodeModel("cc/haiku", {"system_instruction": "probe", "reasoning_effort": "low"})
+    turn.initialize("")
+    try:
+        turn.generate()
+    except KISSError as refusal:
+        unknown = re.search(r"unknown option '(.+?)'", str(refusal))
+        if unknown is not None:
+            version = subprocess.run(
+                [cli, "--version"], capture_output=True, text=True, check=False, timeout=20,
+            )
+            return (
+                f"the installed claude CLI is {version.stdout.strip()} and does not know the"
+                f" option {unknown.group(1)} that a cc/ turn passes"
+                " (`claude update` installs a CLI that does)"
+            )
+    return ""
+
+
 @pytest.fixture
 def claude_live_billing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make a live ``cc/`` test bill whatever this host can pay with.
@@ -1544,13 +1866,27 @@ def claude_live_billing(monkeypatch: pytest.MonkeyPatch) -> None:
     host without that login the test falls back to the API key by turning
     the switch off for its duration, and skips when there is no key either
     (the ``live_cli`` contract: never fail on the developer's credentials).
+
+    A key the CLI saved at an earlier ``/login`` is no subscription
+    either, and ``claude auth status`` reports it whether or not a turn
+    can still use it ("Not logged in" for one that cannot): the exported
+    key is billed in its place.
+
+    No credential runs a turn on a CLI that does not know an option the
+    turn passes: the test skips, naming the CLI's version and the option
+    (:func:`_claude_cli_gap`).
     """
     from kiss.core.config import DEFAULT_CONFIG
     from kiss.core.models.claude_code_model import claude_auth_status
 
-    if claude_auth_status()["loggedIn"]:
+    cli = shutil.which("claude")
+    if cli is not None and (gap := _claude_cli_gap(cli)):
+        pytest.skip(gap)
+    status = claude_auth_status()
+    exported = bool(os.environ.get("ANTHROPIC_API_KEY"))
+    if status["loggedIn"] and not (exported and status["authMethod"] == "api_key"):
         return
-    if not os.environ.get("ANTHROPIC_API_KEY"):
+    if not exported:
         pytest.skip("claude is not logged in and ANTHROPIC_API_KEY is not set")
     monkeypatch.setattr(DEFAULT_CONFIG, "claude_code_use_subscription", False)
 
@@ -1615,7 +1951,10 @@ def _isolated_shared_config() -> Iterator[None]:
       land in its isolated home, e.g.
       ``test_ntfy_topic_isolation.py``) silently writes into the
       session-shared file instead.  Overrides that did not exist before
-      a test are therefore deleted after it, restoring laziness.
+      a test are therefore deleted after it, restoring laziness.  The
+      undo of ``monkeypatch.setattr(user_config, "CONFIG_PATH", ...)``
+      materializes one too, so it runs before this fixture ends
+      (:func:`monkeypatch`).
 
     * **Direct writes.**  Any test that writes the shared file without
       restoring it.  The file's byte content is snapshotted before each
@@ -1672,6 +2011,27 @@ def _isolated_shared_config() -> Iterator[None]:
                 shared.write_bytes(saved_content)
         except OSError:
             pass
+
+
+@pytest.fixture
+def monkeypatch(
+    _isolated_shared_config: None, monkeypatch: pytest.MonkeyPatch
+) -> pytest.MonkeyPatch:
+    """Return pytest's ``monkeypatch``, set up after :func:`_isolated_shared_config`.
+
+    Fixtures end in the reverse order of their setup, so the undo runs
+    before that fixture deletes the ``CONFIG_DIR``/``CONFIG_PATH``
+    overrides of the test.  The undo puts back the value that
+    ``monkeypatch.setattr`` read through the lazy attribute, as a module
+    global.  Run after the deletion (the autouse fixtures above ask for
+    ``monkeypatch`` before that fixture is set up), it pinned the path
+    for every later test of the process: ``CONFIG_PATH`` to the file
+    under a ``CONFIG_DIR`` that the test had redirected first.
+
+    Returns:
+        The ``monkeypatch`` of the test.
+    """
+    return monkeypatch
 
 
 @pytest.fixture(autouse=True)
@@ -1779,6 +2139,10 @@ def add_numbers(a: int, b: int) -> str:
     return str(a + b)
 
 
+_CONFIGURED = pytest.StashKey[bool]()
+"""Set on a config :func:`pytest_configure` has run for (``singularity/tests`` registers it too)."""
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Keep every git call of the session inside the session's temp roots.
 
@@ -1800,6 +2164,10 @@ def pytest_configure(config: pytest.Config) -> None:
         config: The pytest configuration (for ``--basetemp``).
     """
     from kiss.agents.sorcar.git_worktree import _REPO_SCOPED_GIT_ENV
+
+    if _CONFIGURED in config.stash:
+        return
+    config.stash[_CONFIGURED] = True
 
     for name in _REPO_SCOPED_GIT_ENV:
         os.environ.pop(name, None)
@@ -1864,3 +2232,4 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         return
     with contextlib.suppress(OSError):
         record_durations(_session_durations_path(), _test_file_seconds)
+    _test_file_seconds.clear()  # recorded: a second registration of this hook has nothing to do

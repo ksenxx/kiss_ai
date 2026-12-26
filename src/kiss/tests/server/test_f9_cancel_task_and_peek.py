@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import select
 import shutil
 import socket
 import tempfile
@@ -47,6 +48,7 @@ class TestCancelTaskPropagatesOwnCancellation(IsolatedAsyncioTestCase):
     async def test_outer_cancellation_is_not_swallowed(self) -> None:
         """An outer task cancelled while awaiting ``_cancel_task`` stops there."""
         inner_unwinding = asyncio.Event()
+        release_inner = asyncio.Event()
         ran_past = False
 
         async def _slow_to_unwind() -> None:
@@ -54,7 +56,7 @@ class TestCancelTaskPropagatesOwnCancellation(IsolatedAsyncioTestCase):
                 await asyncio.sleep(30)
             except asyncio.CancelledError:
                 inner_unwinding.set()
-                await asyncio.sleep(0.3)
+                await release_inner.wait()
                 raise
 
         async def _outer() -> None:
@@ -65,12 +67,20 @@ class TestCancelTaskPropagatesOwnCancellation(IsolatedAsyncioTestCase):
         inner = asyncio.create_task(_slow_to_unwind())
         await asyncio.sleep(0)
         outer = asyncio.create_task(_outer())
-        await inner_unwinding.wait()
-        outer.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await outer
-        self.assertTrue(outer.cancelled(), "the outer task swallowed its own cancellation")
-        self.assertFalse(ran_past, "the outer task ran on past _cancel_task")
+        try:
+            await asyncio.wait_for(inner_unwinding.wait(), 10)
+            # The inner task is still unwinding (held on release_inner)
+            # when the outer cancellation arrives.
+            outer.cancel()
+            done, _ = await asyncio.wait({outer}, timeout=10)
+            self.assertEqual(done, {outer}, "the outer task did not stop on its cancellation")
+            self.assertTrue(outer.cancelled(), "the outer task swallowed its own cancellation")
+            self.assertFalse(ran_past, "the outer task ran on past _cancel_task")
+        finally:
+            release_inner.set()
+            inner.cancel()
+            outer.cancel()
+            await asyncio.wait({inner, outer}, timeout=10)
 
     async def test_inner_cancellation_alone_is_swallowed(self) -> None:
         """Without an outer cancellation the helper returns normally."""
@@ -167,10 +177,20 @@ class TestPeekFirstByteBlocking(TestCase):
         self.assertEqual(web_server._peek_first_byte_blocking(server_side), b"")
 
     def test_nothing_arriving_times_out_to_empty(self) -> None:
-        server_side, _peer = self._pair()
+        server_side, peer = self._pair()
+        # The transport's socket is non-blocking, as asyncio leaves it.
+        server_side.setblocking(False)
         saved = web_server._SNIFF_TIMEOUT_SECONDS
         web_server._SNIFF_TIMEOUT_SECONDS = 0.2
         self.addCleanup(setattr, web_server, "_SNIFF_TIMEOUT_SECONDS", saved)
         self.assertEqual(web_server._peek_first_byte_blocking(server_side), b"")
-        # The original socket is untouched: still open and non-timing-out.
-        self.assertIsNone(server_side.gettimeout())
+        # The original socket is still open and non-blocking, and still reads.
+        self.assertEqual(server_side.gettimeout(), 0.0)
+        if os.name == "posix":  # A Winsock handle is no CRT file descriptor.
+            self.assertFalse(os.get_blocking(server_side.fileno()))
+        with self.assertRaises(BlockingIOError):
+            server_side.recv(1)
+        peer.sendall(b"x")
+        readable, _, _ = select.select([server_side], [], [], 10)
+        self.assertEqual(readable, [server_side])
+        self.assertEqual(server_side.recv(1), b"x")

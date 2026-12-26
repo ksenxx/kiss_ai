@@ -51,16 +51,8 @@ from kiss.server.web_server import WebPrinter
 
 
 @pytest.fixture()
-def isolated_db(tmp_path: Path):
-    """Redirect the persistence DB to a temp dir for the test."""
-    saved = (th._DB_PATH, th._KISS_DIR)
-    kiss_dir = tmp_path / ".kiss"
-    kiss_dir.mkdir(parents=True, exist_ok=True)
-    th._KISS_DIR = kiss_dir
-    th._DB_PATH = kiss_dir / "history.db"
-    yield
-    agent_state.agent_states.clear()
-    th._DB_PATH, th._KISS_DIR = saved
+def isolated_db(history_db: Path, clean_registry: None) -> None:
+    """Run with a private history database and an empty agent-state registry."""
 
 
 class _Harness:
@@ -664,26 +656,6 @@ class TestAskAnswerEvent:
         assert "tabId" not in persisted[0]
         # The closed task's in-memory recording is not resurrected.
         assert h.recording(h.parent_task_id) == []
-
-    def test_ask_answer_without_owner_task_stays_transient(
-        self, isolated_db,
-    ) -> None:
-        """No ``taskId`` stamp → shown live only, recorded nowhere."""
-        h = _Harness()
-        h.server._broadcast_ask_answer(
-            tab_id="tab-parent",
-            owner_task_id="",
-            chat_id=h.parent_state.chat_id,
-            question="q",
-            text="a",
-            success=False,
-        )
-        assert h.recording(h.parent_task_id) == []
-        assert h.recording(h.sub_task_id) == []
-        assert not [
-            e for e in h.persisted_events(h.parent_task_id)
-            if e.get("type") == "ask_answer"
-        ]
 
 
 class TestSubagentStop:

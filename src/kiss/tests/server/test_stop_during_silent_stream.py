@@ -9,7 +9,7 @@ task ``709ebce3`` in ``~/.kiss/history.db``, 5 Aug 2026):
 
 * A sub-agent issued an Anthropic request at 04:58:34 that returned
   response headers and then delivered NOTHING for 178 seconds.
-* The user pressed Stop repeatedly.  ``AgentServer._stop_task`` set the
+* The user pressed Stop repeatedly.  ``AgentServer._signal_stop`` set the
   task's stop event every time, but the flag is only read when the agent
   emits something (``JsonPrinter.print`` / ``token_callback``), and the
   forced ``KeyboardInterrupt`` cannot be delivered to a thread parked in
@@ -38,17 +38,20 @@ can only be explained by the stop, never by the stall watchdog.
 
 from __future__ import annotations
 
+import functools
 import json
 import threading
 import time
-from collections.abc import Callable, Generator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from typing import Any
 
 import pytest
 
 from kiss.core.models.anthropic_model import AnthropicModel
 from kiss.server.json_printer import JsonPrinter
+from kiss.tests.agents.sorcar.local_model_server import ScriptedHandler, serve
+from kiss.tests.persistence_helpers import keep_leftover_worker, retire_when_drained
 
 _MODEL = "claude-stop-under-test"
 # Far above the test deadline: the stall watchdog must never be what
@@ -120,25 +123,24 @@ def _thinking_prefix(model_name: str) -> list[bytes]:
 
 
 class _SilentState:
-    """Per-test policy for the local Anthropic-compatible server."""
+    """The policy and signals of one silent server (one per fixture)."""
 
     def __init__(self) -> None:
+        self.url = ""
         self.mode = "silent"
+        #: Releases every handler; set before the server is torn down.
         self.stop = threading.Event()
-        self.serving = threading.Event()
-
-    def reset(self) -> None:
-        """Restore the default policy (headers, then total silence)."""
-        self.mode = "silent"
-        self.stop = threading.Event()
+        #: Set once a handler has sent everything it ever will.
         self.serving = threading.Event()
 
 
-_STATE = _SilentState()
+class _SilentHandler(ScriptedHandler):
+    """Answers /v1/messages with headers and then no events at all.
 
+    ``state`` is bound per server by :func:`_serve_silent`.
+    """
 
-class _SilentHandler(BaseHTTPRequestHandler):
-    """Answers /v1/messages with headers and then no events at all."""
+    state: _SilentState
 
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", 0))
@@ -146,31 +148,38 @@ class _SilentHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        if _STATE.mode == "think_then_silent":
+        if self.state.mode == "think_then_silent":
             for chunk in _thinking_prefix(body.get("model", _MODEL)):
                 self.wfile.write(chunk)
             self.wfile.flush()
-        _STATE.serving.set()
-        _STATE.stop.wait(timeout=120.0)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+        self.state.serving.set()
+        self.state.stop.wait(timeout=120.0)
 
 
-class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
+def _serve_silent(handler: type[_SilentHandler]) -> Iterator[_SilentState]:
+    """Serve *handler* with a state of its own for one fixture; release and drain it after.
+
+    :func:`local_model_server.serve` bounds every read, closes the
+    listener and joins the serving thread and every handler; the
+    handlers wait on this server's own ``stop``, set when the test ends.
+    That drain waits for every turn a test left running
+    (:func:`retire_when_drained`), so a late turn still finds its endpoint.
+    """
+    state = _SilentState()
+    bound = type(handler.__name__, (handler,), {"state": state})
+    served = ExitStack()
+    state.url, _requests = served.enter_context(serve([], bound))
+    try:
+        yield state
+    finally:
+        state.stop.set()
+        retire_when_drained(served.close)
 
 
 @pytest.fixture
-def silent_server() -> Generator[str]:
+def silent_server() -> Iterator[_SilentState]:
     """A local Anthropic endpoint that accepts a request and goes quiet."""
-    _STATE.reset()
-    server = _DaemonThreadingHTTPServer(("127.0.0.1", 0), _SilentHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}"
-    _STATE.stop.set()
-    server.shutdown()
+    yield from _serve_silent(_SilentHandler)
 
 
 def _make_model(
@@ -180,7 +189,7 @@ def _make_model(
     thinking_callback: Callable[[bool], None] | None = None,
 ) -> AnthropicModel:
     """Build a model through the real ``initialize()`` code path."""
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", server_url)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", server_url.removesuffix("/v1"))
     model = AnthropicModel(
         _MODEL,
         api_key="test-key",
@@ -192,90 +201,94 @@ def _make_model(
     return model
 
 
-def _unwound_after_stop(worker: threading.Thread, pressed: threading.Event) -> bool:
-    """Whether *worker* finished within :data:`_DEADLINE` of the Stop click.
+class _Thinking:
+    """A ``thinking_callback`` that records its calls and signals the first start."""
 
-    The deadline has to start when Stop is pressed, which is what the
-    assertions claim to measure.  Joining from the worker's *start*
-    instead silently spends part of the budget on whatever the local
-    server took to accept the request, so a correct unwind fails on a
-    loaded machine.
+    def __init__(self) -> None:
+        self.calls: list[bool] = []
+        #: Set once the client has opened the thinking bracket.
+        self.started = threading.Event()
 
-    Args:
-        worker: The thread running the model turn.
-        pressed: Set by the presser the moment Stop is requested.
+    def __call__(self, on: bool) -> None:
+        self.calls.append(on)
+        if on:
+            self.started.set()
 
-    Returns:
-        ``True`` when the turn unwound in time.
+
+def _run_turn(
+    turn: Callable[[], object], stop_event: threading.Event, outcome: dict[str, Any],
+) -> None:
+    """Run *turn* with *stop_event* bound as ``task_runner`` binds it.
+
+    Records the exception the turn raised under ``"error"`` and the
+    monotonic time it unwound at under ``"done"``.
     """
-    if not pressed.wait(timeout=_DEADLINE):
-        return False
-    worker.join(_DEADLINE)
-    return not worker.is_alive()
+    printer = JsonPrinter()
+    printer._thread_local.stop_event = stop_event
+    try:
+        turn()
+    except BaseException as exc:  # noqa: BLE001 — reported to the test
+        outcome["error"] = exc
+    finally:
+        printer._thread_local.stop_event = None
+        outcome["done"] = time.monotonic()
 
 
 def _call_with_stop(
-    model: AnthropicModel,
-    stop_event: threading.Event,
-    stop_after: float = 0.5,
+    turn: Callable[[], object], ready: threading.Event, server: _SilentState,
 ) -> tuple[BaseException | None, float]:
-    """Run one model turn, requesting a stop while the stream is silent.
+    """Run one model *turn* and press Stop once it is parked on the silent stream.
 
-
-    Binds *stop_event* the way ``task_runner`` binds it — by assigning
-    ``JsonPrinter._thread_local.stop_event`` on the calling thread — then
-    presses Stop from another thread once the server has the request.
-
-    Args:
-        model: The model whose turn to run.
-        stop_event: The event the simulated Stop click sets.
-        stop_after: Seconds to wait after the server is serving before
-            setting the event.
+    The turn runs on a worker thread with its own stop event bound (by
+    assigning ``JsonPrinter._thread_local.stop_event``, as
+    ``task_runner`` does).  This thread waits for *ready* (the server
+    sent all it will, or the client opened its thinking bracket), sets
+    the stop event and gives the worker :data:`_DEADLINE` seconds to
+    unwind.  Whatever happens, the stop is set and *server* releases its
+    handlers before the worker is joined, so no turn outlives the test.
 
     Returns:
-        The exception the call raised (``None`` when it returned) and the
-        seconds elapsed between the stop request and the call unwinding.
+        The exception the turn raised (``None`` when it returned) and the
+        seconds from the Stop to the moment the worker unwound.
     """
-    printer = JsonPrinter()
+    stop_event = threading.Event()
     outcome: dict[str, Any] = {}
-    stopped_at: dict[str, float] = {}
-    pressed = threading.Event()
-
-    def target() -> None:
-        printer._thread_local.stop_event = stop_event
-        try:
-            outcome["result"] = model.generate_and_process_with_tools(
-                {}, tools_schema=[_FINISH_TOOL],
-            )
-        except BaseException as exc:  # noqa: BLE001 — reported to the test
-            outcome["error"] = exc
-        finally:
-            printer._thread_local.stop_event = None
-
-    def presser() -> None:
-        _STATE.serving.wait(timeout=_DEADLINE)
-        time.sleep(stop_after)
-        stopped_at["t"] = time.monotonic()
-        stop_event.set()
-        pressed.set()
-
-    worker = threading.Thread(target=target, daemon=True)
+    worker = threading.Thread(target=_run_turn, args=(turn, stop_event, outcome), daemon=True)
     worker.start()
-    threading.Thread(target=presser, daemon=True).start()
-    if not _unwound_after_stop(worker, pressed):
-        pytest.fail(
-            f"model call still running {_DEADLINE}s after Stop — the stop "
-            f"event is not reaching the stream (pre-fix behaviour)"
-        )
-    elapsed = time.monotonic() - stopped_at.get("t", time.monotonic())
-    return outcome.get("error"), elapsed
+    try:
+        assert ready.wait(_DEADLINE), f"the turn did not reach the silent stream in {_DEADLINE}s"
+        pressed = time.monotonic()
+        stop_event.set()
+        worker.join(_DEADLINE)
+        if worker.is_alive():
+            pytest.fail(
+                f"model call still running {_DEADLINE}s after Stop — the stop "
+                f"event is not reaching the stream (pre-fix behaviour)"
+            )
+    finally:
+        stop_event.set()
+        server.stop.set()
+        worker.join(_DEADLINE)
+        if worker.is_alive():  # its server stays open, the next test waits for it
+            keep_leftover_worker(worker)
+        # Checked even when an assertion above fired (it stays chained), so
+        # no turn is left running into the fixture's teardown unreported.
+        assert not worker.is_alive(), f"the turn still runs {_DEADLINE}s after its cleanup"
+    return outcome.get("error"), outcome["done"] - pressed
+
+
+def _anthropic_turn(model: AnthropicModel) -> Callable[[], object]:
+    """Return the tool-calling turn Sorcar's agentic loop makes on *model*."""
+    return functools.partial(
+        model.generate_and_process_with_tools, {}, tools_schema=[_FINISH_TOOL],
+    )
 
 
 class TestStopAbortsSilentStream:
     """A Stop during a quiet request must unblock the agent at once."""
 
     def test_stop_unblocks_silent_stream_quickly(
-        self, monkeypatch: pytest.MonkeyPatch, silent_server: str,
+        self, monkeypatch: pytest.MonkeyPatch, silent_server: _SilentState,
     ) -> None:
         """The production wedge: headers arrive, then nothing.
 
@@ -283,13 +296,15 @@ class TestStopAbortsSilentStream:
         ignoring the stop event, which is what made the button look
         dead for three minutes.
         """
-        model = _make_model(monkeypatch, silent_server)
-        error, elapsed = _call_with_stop(model, threading.Event())
+        model = _make_model(monkeypatch, silent_server.url)
+        error, elapsed = _call_with_stop(
+            _anthropic_turn(model), silent_server.serving, silent_server,
+        )
         assert isinstance(error, KeyboardInterrupt), f"got {error!r}"
         assert elapsed < 5.0, f"stop took {elapsed:.1f}s to land"
 
     def test_stop_is_not_reported_as_a_retryable_stall(
-        self, monkeypatch: pytest.MonkeyPatch, silent_server: str,
+        self, monkeypatch: pytest.MonkeyPatch, silent_server: _SilentState,
     ) -> None:
         """A user stop must not look like a transient provider stall.
 
@@ -297,38 +312,42 @@ class TestStopAbortsSilentStream:
         reusing the stall error here would re-ask the model and keep the
         stopped task alive.
         """
-        model = _make_model(monkeypatch, silent_server)
-        error, _elapsed = _call_with_stop(model, threading.Event())
+        model = _make_model(monkeypatch, silent_server.url)
+        error, _elapsed = _call_with_stop(
+            _anthropic_turn(model), silent_server.serving, silent_server,
+        )
         assert not isinstance(error, TimeoutError)
         assert "stop" in str(error).lower()
 
     def test_stop_mid_thinking_closes_the_thinking_bracket(
-        self, monkeypatch: pytest.MonkeyPatch, silent_server: str,
+        self, monkeypatch: pytest.MonkeyPatch, silent_server: _SilentState,
     ) -> None:
         """A stop after thinking started must close the bracket.
 
         Otherwise the UI keeps rendering everything as "thinking" after
         the task has already ended.
         """
-        _STATE.mode = "think_then_silent"
-        thinking: list[bool] = []
+        silent_server.mode = "think_then_silent"
+        thinking = _Thinking()
         tokens: list[str] = []
         model = _make_model(
             monkeypatch,
-            silent_server,
+            silent_server.url,
             token_callback=tokens.append,
-            thinking_callback=thinking.append,
+            thinking_callback=thinking,
         )
-        error, _elapsed = _call_with_stop(model, threading.Event())
+        error, _elapsed = _call_with_stop(
+            _anthropic_turn(model), thinking.started, silent_server,
+        )
         assert isinstance(error, KeyboardInterrupt), f"got {error!r}"
         assert "Let me think…" in "".join(tokens)
-        assert thinking == [True, False]
+        assert thinking.calls == [True, False]
 
     def test_unstopped_silent_stream_still_stalls_out(
-        self, monkeypatch: pytest.MonkeyPatch, silent_server: str,
+        self, monkeypatch: pytest.MonkeyPatch, silent_server: _SilentState,
     ) -> None:
         """Watching the stop event must not disarm the stall watchdog."""
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", silent_server)
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", silent_server.url.removesuffix("/v1"))
         model = AnthropicModel(
             _MODEL,
             api_key="test-key",
@@ -367,7 +386,7 @@ def _openai_reasoning_chunk() -> bytes:
     return f"data: {json.dumps(payload)}\n\n".encode()
 
 
-class _OpenAISilentHandler(BaseHTTPRequestHandler):
+class _OpenAISilentHandler(_SilentHandler):
     """Sends one reasoning chunk, then never speaks again."""
 
     def do_POST(self) -> None:  # noqa: N802
@@ -379,23 +398,14 @@ class _OpenAISilentHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(_openai_reasoning_chunk())
         self.wfile.flush()
-        _STATE.serving.set()
-        _STATE.stop.wait(timeout=120.0)
-
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-        pass
+        self.state.serving.set()
+        self.state.stop.wait(timeout=120.0)
 
 
 @pytest.fixture
-def openai_silent_server() -> Generator[str]:
+def openai_silent_server() -> Iterator[_SilentState]:
     """A local OpenAI endpoint that starts thinking and then goes quiet."""
-    _STATE.reset()
-    server = _DaemonThreadingHTTPServer(("127.0.0.1", 0), _OpenAISilentHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{server.server_port}/v1"
-    _STATE.stop.set()
-    server.shutdown()
+    yield from _serve_silent(_OpenAISilentHandler)
 
 
 class TestStopAbortsSilentOpenAIStream:
@@ -407,19 +417,19 @@ class TestStopAbortsSilentOpenAIStream:
     provider.
     """
 
-    def _run(self, server_url: str) -> tuple[BaseException | None, list[bool]]:
+    def _run(self, server: _SilentState) -> tuple[BaseException | None, list[bool]]:
         """Stop a wedged tool-calling turn, returning its error/callbacks."""
         from kiss.core.models.openai_compatible_model import (
             OpenAICompatibleModel,
         )
 
-        thinking: list[bool] = []
+        thinking = _Thinking()
         model = OpenAICompatibleModel(
             "gpt-stop-under-test",
-            base_url=server_url,
+            base_url=server.url,
             api_key="test-key",
             token_callback=lambda _t: None,
-            thinking_callback=thinking.append,
+            thinking_callback=thinking,
         )
         model.initialize("Use one browser profile in web_use_tool.py.")
 
@@ -427,46 +437,19 @@ class TestStopAbortsSilentOpenAIStream:
             """Dummy tool."""
             return "ok"
 
-        printer = JsonPrinter()
-        stop_event = threading.Event()
-        outcome: dict[str, Any] = {}
-
-        def target() -> None:
-            printer._thread_local.stop_event = stop_event
-            try:
-                model.generate_and_process_with_tools({"dummy": dummy})
-            except BaseException as exc:  # noqa: BLE001 — reported below
-                outcome["error"] = exc
-            finally:
-                printer._thread_local.stop_event = None
-
-        pressed = threading.Event()
-
-        def presser() -> None:
-            _STATE.serving.wait(timeout=_DEADLINE)
-            time.sleep(0.5)
-            stop_event.set()
-            pressed.set()
-
-        worker = threading.Thread(target=target, daemon=True)
-        worker.start()
-        threading.Thread(target=presser, daemon=True).start()
-        if not _unwound_after_stop(worker, pressed):
-            pytest.fail(
-                f"tool-calling turn still running {_DEADLINE}s after Stop — "
-                f"the 1800s client timeout is holding the agent"
-            )
-        return outcome.get("error"), thinking
+        turn = functools.partial(model.generate_and_process_with_tools, {"dummy": dummy})
+        error, _elapsed = _call_with_stop(turn, thinking.started, server)
+        return error, thinking.calls
 
     def test_stop_unblocks_the_tool_calling_stream(
-        self, openai_silent_server: str,
+        self, openai_silent_server: _SilentState,
     ) -> None:
         """The agentic path must abort, not wait out the client timeout."""
         error, _thinking = self._run(openai_silent_server)
         assert isinstance(error, KeyboardInterrupt), f"got {error!r}"
 
     def test_stop_closes_the_thinking_bracket(
-        self, openai_silent_server: str,
+        self, openai_silent_server: _SilentState,
     ) -> None:
         """A stop mid-thinking must not leave the UI stuck in "thinking"."""
         _error, thinking = self._run(openai_silent_server)

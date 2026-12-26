@@ -65,6 +65,7 @@ def _run(
     ]
     escaped = ""
     with serve(script) as (url, requests):
+        previous = sys.gettrace()  # a coverage or debugger tracer is handed back afterwards
         sys.settrace(stop_at_summarizer_bank)
         try:
             agent.run(
@@ -81,7 +82,7 @@ def _run(
         except (KeyboardInterrupt, KISSError) as exc:
             escaped = type(exc).__name__
         finally:
-            sys.settrace(None)
+            sys.settrace(previous)
         assert len(requests) == 3, "two executor calls and one summarizer call"
     assert fired == interrupt_summarizer_bank
     assert summarizer_usage[2] == 1 and summarizer_usage[0] > 0, summarizer_usage

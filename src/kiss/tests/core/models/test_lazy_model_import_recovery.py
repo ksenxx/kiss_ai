@@ -32,12 +32,13 @@ after the shadow is removed.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from kiss.tests.conftest import source_pinned_env
 
 _MISSING = "kiss_nonexistent_dep_xyz"
 
@@ -63,9 +64,10 @@ try:
     out["factory"] = "constructed"
 except BaseException as exc:
     out["factory"] = type(exc).__name__
-    out["factory_message"] = str(exc)
+    out["message"] = str(exc)
     cause = exc.__cause__
     out["cause"] = None if cause is None else f"{type(cause).__name__}: {cause}"
+out["cached"] = "AnthropicModel" in vars(models)
 
 # The environment heals: the shadow goes away and the real SDK is
 # importable again, with no interpreter restart.
@@ -91,11 +93,9 @@ def shadow_anthropic(tmp_path: Path) -> Path:
 
 def _probe(shadow: Path) -> dict[str, object]:
     """Run the probe in a real child process and return its report."""
-    env = dict(os.environ)
-    env.pop("PYTHONPATH", None)
     proc = subprocess.run(
         [sys.executable, "-c", _PROBE, str(shadow)],
-        env=env,
+        env=source_pinned_env(),
         capture_output=True,
         text=True,
         timeout=180,
@@ -108,28 +108,26 @@ def _probe(shadow: Path) -> dict[str, object]:
 class TestFailedLazyImportIsNotCached:
     """A failed SDK import must not poison the process forever."""
 
-    def test_import_recovers_once_the_environment_heals(
+    def test_import_error_is_reported_with_its_cause_then_recovers(
         self, shadow_anthropic: Path,
     ) -> None:
-        """The second access must succeed after the broken shadow is gone."""
-        report = _probe(shadow_anthropic)
-
-        assert report["second_access"] is True, (
-            "kiss.core.models cached the failed import as None, so the "
-            "class can never be loaded again without restarting"
-        )
-
-    def test_in_sdk_import_error_is_reported_with_its_cause(
-        self, shadow_anthropic: Path,
-    ) -> None:
-        """The real ImportError must reach the user, not just "not installed"."""
+        """The real ImportError reaches the user, and a later access succeeds."""
         report = _probe(shadow_anthropic)
 
         assert report["first_access"] == f"ImportError: No module named '{_MISSING}'"
         assert report["factory"] == "KISSError"
+        message = report["message"]
+        assert isinstance(message, str)
+        assert "Anthropic SDK not installed." in message, message
+        assert f"import failed: No module named '{_MISSING}'" in message, message
+        assert report["cached"] is False, "the failed import was cached in the module"
         cause = report["cause"]
         assert isinstance(cause, str) and _MISSING in cause, (
             f"the KISSError lost the underlying ImportError: cause={cause!r}"
+        )
+        assert report["second_access"] is True, (
+            "kiss.core.models cached the failed import as None, so the "
+            "class can never be loaded again without restarting"
         )
 
 
@@ -147,7 +145,7 @@ class TestLazyImportStillWorks:
         """A name outside the lazy table must raise ``AttributeError``."""
         import kiss.core.models as models
 
-        with pytest.raises(AttributeError):
+        with pytest.raises(AttributeError, match="has no attribute"):
             models.NoSuchModel  # noqa: B018
 
 

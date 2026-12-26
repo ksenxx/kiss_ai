@@ -24,70 +24,45 @@ styling and suppresses adjacent-task loading.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
 from typing import Any
 
+import pytest
+
 import kiss.agents.sorcar.persistence as th
-from kiss.server import agent_state
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.tests.server.conftest import make_capturing_server
+from kiss.tests.server.test_subagent_history_click import register_running, seed_subagent_row
 
 
+def _register_parent_and_sub(chat_id: str) -> None:
+    """Register a live parent ``100`` and its live sub-agent ``200`` in *chat_id*."""
+    register_running("100", chat_id=chat_id, tab_id="tab-parent")
+    sub_state = register_running(
+        "200", chat_id=chat_id, tab_id="tab-parent__sub_0", parent_task_id="100",
+    )
+    assert sub_state.is_subagent is True
+
+
+def _attached(server: AgentServer, chat_id: str, tab_id: str, **kwargs: Any) -> bool:
+    """Attach *tab_id* as a viewer of *chat_id*'s running task; whether one was found."""
+    return server._attach_viewer_to_running_chat(chat_id, tab_id, **kwargs)[0] is not None
+
+
+@pytest.mark.usefixtures("clean_registry")
 class TestReattachRunningChatTaskIdDisambiguation:
     """``_attach_viewer_to_running_chat`` with ``task_id`` must match the
     sub-agent's state — not the parent's — even though they share
     ``chat_id``."""
 
-    def setup_method(self) -> None:
-        agent_state.agent_states.clear()
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-
     def test_task_id_disambiguates_sub_from_parent(self) -> None:
         server = AgentServer()
-        subs: list[tuple[Any, str]] = []
+        _register_parent_and_sub("shared-chat")
 
-        def _stub_subscribe(task_id: Any, tab_id: str, headless: bool = False) -> None:
-            subs.append((task_id, tab_id))
+        assert _attached(server, "shared-chat", "tab-history-click", task_id="200")
+        assert server.printer.tasks_for_tab("tab-history-click") == ["200"]
 
-        server.printer.subscribe_tab = _stub_subscribe  # type: ignore[assignment]
-
-        try:
-            parent_state = agent_state.AgentState(
-                "100",
-                chat_id="shared-chat",
-                tab_id="tab-parent",
-                server_owned=True,
-                is_task_active=True,
-            )
-            agent_state.register(parent_state)
-
-            sub_state = agent_state.AgentState(
-                "200",
-                chat_id="shared-chat",
-                tab_id="tab-parent__sub_0",
-                parent_task_id="100",
-                is_task_active=True,
-            )
-            agent_state.register(sub_state)
-            assert sub_state.is_subagent is True
-
-            ok = server._attach_viewer_to_running_chat(
-                "shared-chat", "tab-history-click", task_id="200",
-            )[0] is not None
-            assert ok is True
-            assert subs == [("200", "tab-history-click")]
-
-            subs.clear()
-            ok2 = server._attach_viewer_to_running_chat(
-                "shared-chat", "tab-fresh-viewer",
-            )[0] is not None
-            assert ok2 is True
-            assert subs == [("100", "tab-fresh-viewer")]
-        finally:
-            agent_state.agent_states.clear()
+        assert _attached(server, "shared-chat", "tab-fresh-viewer")
+        assert server.printer.tasks_for_tab("tab-fresh-viewer") == ["100"]
 
     def test_subagent_row_does_not_fall_back_to_parent(self) -> None:
         """A sub-agent row whose own run has already ended (no
@@ -96,31 +71,12 @@ class TestReattachRunningChatTaskIdDisambiguation:
         events into the parent's chat.
         """
         server = AgentServer()
-        subs: list[tuple[Any, str]] = []
-        server.printer.subscribe_tab = (  # type: ignore[assignment]
-            lambda task_id, tab_id, headless=False: subs.append((task_id, tab_id))
+        register_running("100", chat_id="chat-A", tab_id="tab-parent")
+
+        assert not _attached(
+            server, "chat-A", "tab-history-click", task_id="999", is_subagent=True,
         )
-
-        try:
-            parent_state = agent_state.AgentState(
-                "100",
-                chat_id="chat-A",
-                tab_id="tab-parent",
-                server_owned=True,
-                is_task_active=True,
-            )
-            agent_state.register(parent_state)
-
-            ok = server._attach_viewer_to_running_chat(
-                "chat-A",
-                "tab-history-click",
-                task_id="999",
-                is_subagent=True,
-            )[0] is not None
-            assert ok is False
-            assert subs == []
-        finally:
-            agent_state.agent_states.clear()
+        assert server.printer.tasks_for_tab("tab-history-click") == []
 
     def test_regular_row_falls_back_to_chat_id(self) -> None:
         """A regular task row whose run has already finished (no
@@ -129,102 +85,41 @@ class TestReattachRunningChatTaskIdDisambiguation:
         behavior for chat resumes.
         """
         server = AgentServer()
-        subs: list[tuple[Any, str]] = []
-        server.printer.subscribe_tab = (  # type: ignore[assignment]
-            lambda task_id, tab_id, headless=False: subs.append((task_id, tab_id))
-        )
+        register_running("100", chat_id="chat-A", tab_id="tab-parent")
 
-        try:
-            parent_state = agent_state.AgentState(
-                "100",
-                chat_id="chat-A",
-                tab_id="tab-parent",
-                server_owned=True,
-                is_task_active=True,
-            )
-            agent_state.register(parent_state)
-
-            ok = server._attach_viewer_to_running_chat(
-                "chat-A", "tab-history-click", task_id="999",
-            )[0] is not None
-            assert ok is True
-            assert subs == [("100", "tab-history-click")]
-        finally:
-            agent_state.agent_states.clear()
+        assert _attached(server, "chat-A", "tab-history-click", task_id="999")
+        assert server.printer.tasks_for_tab("tab-history-click") == ["100"]
 
 
+@pytest.mark.usefixtures("history_db", "clean_registry")
 class TestReplaySessionSubscribesRunningSubagent:
     """End-to-end: clicking a still-running sub-agent in the history
     sidebar (``_replay_session(chat_id, tab_id, task_id=sub_id)``)
     subscribes the new tab to the sub-agent's live event stream."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
-        agent_state.agent_states.clear()
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
     def test_history_click_subscribes_subagent_stream(self) -> None:
         chat_id = "chat-multi-view"
         parent_id, _ = th._add_task("parent", chat_id=chat_id)
-        sub_id, _ = th._add_task("sub-task body", chat_id=chat_id)
-        th._append_chat_event(
-            {"type": "text_delta", "text": "live"},
-            task_id=sub_id,
-        )
-        th._save_task_extra(
-            {
-                "model": "m",
-                "work_dir": "/tmp",
-                "version": "v",
-                "tokens": 0,
-                "cost": 0.0,
-                "is_parallel": False,
-                "is_worktree": False,
-                "subagent": {"parent_task_id": parent_id},
-            },
-            task_id=sub_id,
+        sub_id = seed_subagent_row(
+            parent_task_id=parent_id, chat_id=chat_id, description="sub-task body",
         )
 
-        server = AgentServer()
-        events: list[dict[str, Any]] = []
-        server.printer.broadcast = events.append  # type: ignore[assignment]
-        subs: list[tuple[Any, str]] = []
-        server.printer.subscribe_tab = (  # type: ignore[assignment]
-            lambda task_id, tab_id, headless=False: subs.append((task_id, tab_id))
-        )
+        server, events = make_capturing_server()
 
-        parent_state = agent_state.AgentState(
-            str(parent_id),
-            chat_id=chat_id,
-            tab_id="tab-parent",
-            server_owned=True,
-            is_task_active=True,
-        )
-        agent_state.register(parent_state)
-
-        sub_state = agent_state.AgentState(
-            str(sub_id),
-            chat_id=chat_id,
-            tab_id="tab-parent__sub_0",
+        register_running(str(parent_id), chat_id=chat_id, tab_id="tab-parent")
+        register_running(
+            str(sub_id), chat_id=chat_id, tab_id="tab-parent__sub_0",
             parent_task_id=str(parent_id),
-            is_task_active=True,
         )
-        agent_state.register(sub_state)
 
         new_tab_id = "tab-history-click"
         server._replay_session(
             chat_id=chat_id, tab_id=new_tab_id, task_id=sub_id,
         )
 
-        sub_keys = {str(k) for k, t in subs if t == new_tab_id}
-        assert str(sub_id) in sub_keys
-        assert str(parent_id) not in sub_keys
+        viewed = server.printer.tasks_for_tab(new_tab_id)
+        assert str(sub_id) in viewed
+        assert str(parent_id) not in viewed
 
         types = [e.get("type") for e in events]
         assert "openSubagentTab" in types

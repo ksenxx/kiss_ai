@@ -106,6 +106,8 @@ from collections.abc import Callable
 from typing import Any
 
 from kiss.agents.sorcar.machines import Machine, MachineError, load_machines
+from kiss.core import user_context
+from kiss.server import users
 from kiss.server.frame_flow import FrameFlow
 from kiss.server.machine_stream import MachineStream
 from kiss.server.terminal_tab import GRACE_SECONDS
@@ -159,18 +161,6 @@ def registered_machine(name: str) -> Machine | None:
     of :mod:`kiss.server.remote_tabs` are keyed by the machine's name.
     """
     return next((m for m in load_machines() if m.name == name), None)
-
-
-def registered_name(machine: Machine) -> str:
-    """The name the registry has now for *machine* (its own when it is registered no more).
-
-    A rename leaves a machine its key, and the address it is dialled
-    at while it has no key.
-    """
-    known = machine.key or machine.address()
-    return next(
-        (m.name for m in load_machines() if (m.key or m.address()) == known), machine.name,
-    )
 
 
 def _shows(cmd: dict[str, Any]) -> bool:
@@ -248,7 +238,23 @@ class RemoteViewStream(MachineStream):
         self.flows: dict[str, FrameFlow[str]] = {}
         self.seen: set[str] | None = set()
         self.send_lock = threading.Lock()
-        super().__init__(machine, owner, f"remote-views-{machine.name}")
+        super().__init__(machine, owner, f"remote-views-{machine.name}", views=True)
+
+    def _frame(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        """*cmd* as the machine's daemon gets it: naming whose it is (``user``).
+
+        A client's command was stamped where it was dispatched.  What
+        this daemon sends over the stream itself (the ``browserList``
+        of :meth:`request_pages`, the ``browserFrameAck`` of a frame,
+        the ``browserViewport`` and the ``terminalClose`` of a viewer
+        that left, the answers of the stream's host) is this machine's
+        owner's, on whose surfaces the machine's pages are shown: a
+        frame that names nobody is taken by the machine for its own
+        owner's, and this machine's owner may be a guest there.
+        """
+        frame = super()._frame(cmd)
+        frame.setdefault("user", users.owner_now())
+        return frame
 
     def request_pages(self) -> None:
         """Ask the machine for the pages its browser has open (``browserList``).
@@ -270,6 +276,15 @@ class RemoteViewStream(MachineStream):
         be a page of the machine here (``browser__1@other@machine``),
         and two daemons with a stream to each other would hand it back
         and forth without end, a tab more on every surface each time.
+
+        A machine shows the pages of its browser to its owner alone:
+        where this daemon's owner is a guest it refuses what the stream
+        asks of them (:data:`users.OWNER_ONLY
+        <kiss.server.users.OWNER_ONLY>`).  The refusal names no
+        command, and every such command of the stream is refused alike:
+        whoever waited longest for a page is told the reason, as when
+        the machine's browser could not open one; nobody, when no
+        ``browserOpen`` waits (the stream's own ``browserList``).
         """
         if "machine" in msg:
             return
@@ -280,6 +295,9 @@ class RemoteViewStream(MachineStream):
             self._relay_snapshot(msg)
         elif kind in BROWSER_EVENTS:
             self._relay_browser(kind, msg)
+        elif kind == "error" and msg.get("text") == users.OWNER_ONLY:
+            refused = {"type": "browserError", "tab_id": "", "text": users.OWNER_ONLY}
+            self._relay_browser("browserError", refused)
         elif kind == "error" and msg.get("text") == _PAGES_UNKNOWN:
             # No snapshot is coming: nothing to hold back for it.
             with self.lock:
@@ -571,28 +589,6 @@ class RemoteViews:
         if stream is not None:
             self.close_if_idle(stream)
 
-    def rename_machine(self, name: str, new_name: str) -> None:
-        """The registered machine *name* is called *new_name* now: its chat tabs stay bound to it.
-
-        The pages its stream shows carry the old name in their ids
-        (:func:`namespaced`), so that stream ends as one whose
-        registration changed does (:meth:`_stream_for`), and the
-        terminals shown from the machine end with it: they have no
-        stream of their own.  A stream under the new name is opened
-        for the tabs still bound.  Blocking, for a machine that
-        stopped answering as long as the link lets a close and a
-        handshake take (:meth:`open_for`).
-        """
-        with self._lock:
-            stream = self._streams.get(name)
-            for tab_id, bound in self._bound.items():
-                if bound == name:
-                    self._bound[tab_id] = new_name
-        if stream is not None:
-            self.dropped(stream, lost=True, text=f"{name}: the machine registry changed")
-            stream.close()
-        self.open_for(new_name)
-
     def route(self, cmd: dict[str, Any]) -> bool:
         """Send *cmd* to its machine when it addresses a remote terminal or page.
 
@@ -841,9 +837,11 @@ class RemoteViews:
         and delivered under every stream's lock, so no close or open
         relayed meanwhile is told out of order.  The machines are the
         owner's, and so is what their pages show: a guest's connection
-        is told nothing.
+        is told nothing, and neither is a connection whose ``ready`` is
+        a guest's (another daemon's, which names the user of each
+        command it forwards; the calling code runs for that guest).
         """
-        if conn_id in self._backend._printer.guest_conns:
+        if conn_id in self._backend._printer.guest_conns or user_context.current() is not None:
             return
         with self._lock, contextlib.ExitStack() as held:
             tabs: list[dict[str, Any]] = []

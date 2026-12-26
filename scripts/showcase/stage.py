@@ -40,6 +40,12 @@ FADE_FRAMES = 3
 RIPPLE_FRAMES = 6
 # Characters typed in one frame: a fast typist.
 KEYS_PER_FRAME = 2
+# Seconds of real time a pane has to follow a turn of the wheel (``Film.scroll``).
+SCROLL_TIMEOUT_S = 5
+# True in the chat page while it blends no two pictures of itself (a view transition,
+# with which it puts a panel over the window or back in its place): during a blend
+# the pointer hits the page's root, and a click or a turn of the wheel is lost.
+BLEND_OVER = "!document.documentElement.matches(':active-view-transition')"
 # The film starts this long after ``world.NOW``, when the page was
 # loaded (the clock stands still while it loads): the timers the page
 # started at load have fired, and the 30 seconds after which it first
@@ -398,16 +404,54 @@ class Film:
             self.frame()
         self.ripple_phase = 1.0
 
-    def type(self, text: str) -> None:
-        """Type ``text`` into the focused element, ``KEYS_PER_FRAME`` characters a frame."""
-        for start in range(0, len(text), KEYS_PER_FRAME):
-            self.page.keyboard.type(text[start : start + KEYS_PER_FRAME])
+    def type(self, text: str, keys: int = KEYS_PER_FRAME) -> None:
+        """Type ``text`` into the focused element.
+
+        Args:
+            text: What is typed.
+            keys: Characters typed in one frame; more than ``KEYS_PER_FRAME``
+                is a time lapse of a long text being typed.
+        """
+        for start in range(0, len(text), keys):
+            self.page.keyboard.type(text[start : start + keys])
             self.frame()
 
     def press(self, key: str) -> None:
         """Press one key (Playwright's key names) and photograph the frame after."""
         self.page.keyboard.press(key)
         self.frame()
+
+    def scroll(self, pane: Locator, pixels: int, ms: int) -> None:
+        """Turn the mouse wheel over the pointer until ``pane`` has scrolled by ``pixels``.
+
+        Every frame turns the wheel a little further and is photographed
+        once the pane has followed, which it does a moment after the
+        wheel's event: that wait is off the film.  So is the wait for a
+        blend of the page to end (``BLEND_OVER``), before the first turn.
+
+        Args:
+            pane: The element of the chat page that scrolls, under the
+                pointer, with at least ``pixels`` left to scroll.
+            pixels: How far it scrolls: down if positive, up if negative.
+            ms: Film time the scroll takes.
+
+        Raises:
+            TimeoutError: The pane did not follow the wheel.
+        """
+        self.settle(BLEND_OVER)
+        top: float = pane.evaluate("pane => pane.scrollTop")
+        steps = frames_in(ms)
+        turned = 0
+        for step in range(1, steps + 1):
+            turn = round(pixels * ease(step / steps)) - turned
+            turned += turn
+            self.page.mouse.wheel(0, turn)
+            deadline = time.monotonic() + SCROLL_TIMEOUT_S
+            while abs(pane.evaluate("pane => pane.scrollTop") - top - turned) >= 1:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"the wheel did not scroll {pane} by {turned} pixels")
+                self.page.wait_for_timeout(10)
+            self.frame()
 
     def zoom(self, camera: Camera, ms: int) -> None:
         """Move the camera; the pointer stays on the spot of the window it is on.

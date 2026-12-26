@@ -42,12 +42,15 @@ from kiss.agents.sorcar.docker_tools import DockerTools
 from kiss.agents.sorcar.exec_bridge import ExecBridge
 from kiss.benchmarks.terminal_bench.exec_bridge_server import ExecBridgeServer
 from kiss.core.tool_verdict import ALLOW, Verdict, refuse
-from kiss.tests.agents.seas.test_coding_sea_evidence_gate import LocalEnvironment, _close, _Loop
+from kiss.tests.agents.seas.test_coding_sea_evidence_gate import (
+    LocalEnvironment,
+    _close,
+    local_shell,
+)
 from kiss.tests.agents.sorcar.docker_test_containers import IMAGE, is_docker_available
 from kiss.tests.agents.sorcar.test_audit1101r2_sorcar_a_append_mode import AppendWhen
 from kiss.tests.agents.sorcar.test_docker_parity_2026_10_31 import _Harness
-
-pytestmark = pytest.mark.skipif(not is_docker_available(), reason="Docker daemon is not running")
+from kiss.tests.loop_thread import LoopThread
 
 #: The bridge's fetch and store scripts (``base64 -w0``, ``mv -T``, ``stat -c``) are those of
 #: the GNU/busybox coreutils of the Linux sandboxes it serves; macOS's BSD tools reject them,
@@ -62,7 +65,12 @@ APPEND = "cat >> {path} <<'EOF'\nrequested\nEOF"
 
 @pytest.fixture(scope="module")
 def env() -> Iterator[DockerManager]:
-    """One container of :data:`IMAGE` working in ``/tmp`` for the whole module."""
+    """One container of :data:`IMAGE` working in ``/tmp`` for the whole module.
+
+    Its tests are skipped where no Docker daemon runs; the bridge's test needs none.
+    """
+    if not is_docker_available():
+        pytest.skip("Docker daemon is not running")
     manager = DockerManager(IMAGE, workdir="/tmp", mount_shared_volume=False)
     manager.open()
     try:
@@ -251,10 +259,11 @@ def test_an_append_whose_file_vanished_recreates_it_with_the_body(
     assert env.pending_append is None
 
 
+@local_shell
 @gnu_coreutils_only
 def test_the_bridge_settles_its_pending_append_the_same_way(tmp_path: Path) -> None:
     """``ExecBridge`` (a remote environment through the real bridge server) keeps every append."""
-    loop = _Loop()
+    loop = LoopThread()
     server = ExecBridgeServer(LocalEnvironment(str(tmp_path)), loop.loop)
     try:
         with ExecBridge(f"exec:{server.url}") as bridge, ExecBridge(f"exec:{server.url}") as other:

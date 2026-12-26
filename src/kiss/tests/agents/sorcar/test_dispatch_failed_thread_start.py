@@ -23,14 +23,13 @@ test double stands in for ``Thread.start``.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, source_pinned_env
 
 _CHILD = r"""
 import json, resource, threading, sys
@@ -70,7 +69,7 @@ print(json.dumps(report))
 @posix_only("RLIMIT_NPROC is a POSIX resource limit")
 def test_failed_thread_start_leaves_no_registered_job(tmp_path: Path) -> None:
     """``launch_agent_job`` re-raises the thread error and the registry stays empty."""
-    env = {**os.environ, "KISS_HOME": str(tmp_path / "home")}
+    env = source_pinned_env(KISS_HOME=str(tmp_path / "home"))
     proc = subprocess.run(
         [sys.executable, "-c", _CHILD], capture_output=True, text=True, timeout=120,
         env=env, cwd=str(tmp_path),

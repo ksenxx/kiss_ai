@@ -20,25 +20,30 @@ daemon's lifetime) and its launch failed on the profile the leaked
 browser still held.
 
 The test drives the service's private loop directly: it starts the real
-launch, cancels it the moment the coroutine chain is suspended inside
-``_mask_headless_user_agent`` (observed through ``cr_await``, no test
-double) and checks that the driver is gone and a following open works.
+launch, cancels it from the loop as the launch enters
+``_mask_headless_user_agent`` (observed with :class:`Pause`, no test
+double; the cancel lands at the mask's first suspension) and checks
+that the driver is gone and a following open works.
 """
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import os
 import signal
 import sys
-import time
+import threading
 from typing import Any
 
 import pytest
 
+from kiss.server.browser_tab import BrowserTabService
 from kiss.tests.server.conftest import ensure_loop
-from kiss.tests.server.test_audit1005_browser_tab_lifecycle import _driver_processes
+from kiss.tests.server.pause import Pause
+from kiss.tests.server.test_audit1005_browser_tab_lifecycle import (
+    _driver_processes,
+    _suspended_in,  # noqa: F401 - re-exported for test_browser_tab_sweep1026
+)
 from kiss.tests.server.test_browser_tab_service import (
     _PLAYWRIGHT_CACHE,
     _events,
@@ -48,59 +53,43 @@ from kiss.tests.server.test_browser_tab_service import (
 )
 
 
-def _suspended_in(task: asyncio.Task[Any], name: str) -> bool:
-    """Return True when *task*'s coroutine chain is awaiting inside the coroutine *name*."""
-    coro: Any = task.get_coro()
-    while coro is not None:
-        code = getattr(coro, "cr_code", None)
-        if code is not None and code.co_name == name:
-            return True
-        coro = getattr(coro, "cr_await", None)
-    return False
+class _CancelInMask:
+    """One real launch, cancelled from the loop the first time it enters the user-agent mask.
 
-
-def _launch_cancelled_in_mask(service: Any, stalled: bool) -> bool:
-    """Start one real launch and cancel it inside the user-agent mask.
-
-    With *stalled* the launch's driver is stopped (``SIGSTOP``) first, for good.
-
-    Returns:
-        True when the cancellation landed inside ``_mask_headless_user_agent``;
-        False when the launch *succeeded* before the mask was observed (the
-        caller tears the browser down and tries again).
-
-    Raises:
-        Exception: Whatever a launch that failed on its own raised; a
-            broken browser install must fail the test, not skip it.
+    The *matching* of a :class:`Pause` on ``_mask_headless_user_agent``:
+    it runs on the service's loop thread as the mask starts, schedules
+    the launch task's cancellation for the moment the mask's step
+    suspends (and, with *stall*, stops the driver through its process
+    handle first), and lets the mask go on.
     """
-    loop = ensure_loop(service)
-    future = asyncio.run_coroutine_threadsafe(service._launch(), loop)
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        if future.done():
-            future.result()
+
+    def __init__(self, service: Any, stall: bool) -> None:
+        self.service = service
+        self.stall = stall
+        self.task: asyncio.Task[Any] | None = None
+        self.driver: asyncio.subprocess.Process | None = None
+        self.fired = threading.Event()
+
+    async def run(self) -> Any:
+        """Launch on the service's loop and return the launch's result."""
+        task = self.task = asyncio.ensure_future(self.service._launch())
+        return await task
+
+    def __call__(self, _frame_locals: dict[str, Any]) -> bool:
+        if self.task is None or self.fired.is_set():
             return False
-        task = next(
-            (
-                t
-                for t in asyncio.all_tasks(loop)
-                if getattr(t.get_coro(), "cr_code", None) is service._launch.__code__
-            ),
-            None,
-        )
-        # The launch waits for its steps in a task of their own (``_within``).
-        if task is not None and any(
-            _suspended_in(step, "_mask_headless_user_agent") for step in asyncio.all_tasks(loop)
-        ):
-            if stalled:
-                driver = service._playwright._impl_obj._connection._transport._proc.pid
-                os.kill(driver, signal.SIGSTOP)
-            loop.call_soon_threadsafe(task.cancel)
-            with pytest.raises(concurrent.futures.CancelledError):
-                future.result(30)
-            return True
-        time.sleep(0.0005)
-    raise AssertionError("the launch neither finished nor reached the user-agent mask")
+        if self.stall:
+            driver = self.driver = self.service._playwright._impl_obj._connection._transport._proc
+            driver.send_signal(signal.SIGSTOP)
+        self.task.get_loop().call_soon(self.task.cancel)
+        self.fired.set()
+        return False
+
+
+def _kill_if_running(proc: asyncio.subprocess.Process) -> None:
+    """Kill *proc* unless it has exited (on its loop, which reaps it)."""
+    if proc.returncode is None:
+        proc.kill()
 
 
 @pytest.mark.skipif(not _PLAYWRIGHT_CACHE.is_dir(), reason="Playwright browsers not installed")
@@ -120,23 +109,22 @@ def test_an_open_cancelled_in_the_user_agent_mask_stops_the_driver_and_frees_the
     server, printer = daemon
     service = server.browser_tabs
     drivers_before = _driver_processes()
+    loop = ensure_loop(service)
+    cancel = _CancelInMask(service, stalled)
+    try:
+        with Pause(BrowserTabService._mask_headless_user_agent.__code__, cancel):
+            with pytest.raises(concurrent.futures.CancelledError):
+                asyncio.run_coroutine_threadsafe(cancel.run(), loop).result(60)
+        assert cancel.fired.is_set(), "the launch ended without reaching the user-agent mask"
 
-    caught = False
-    for _attempt in range(5):
-        if _launch_cancelled_in_mask(service, stalled):
-            caught = True
-            break
-        # The mask window was missed: drop this browser and try again.
-        loop = service._loop
-        assert loop is not None
-        asyncio.run_coroutine_threadsafe(service._teardown(announce=False), loop).result(30)
-    if not caught:
-        pytest.skip("the user-agent mask was never observed suspended (machine too fast)")
-
-    # The abandoned launch took its driver (and the browser it launched) with it.
-    assert service._context is None
-    assert service._playwright is None
-    _wait(lambda: _driver_processes() == drivers_before, "driver exit")
+        # The abandoned launch took its driver (and the browser it launched) with it.
+        assert service._context is None
+        assert service._playwright is None
+        _wait(lambda: _driver_processes() == drivers_before, "driver exit")
+    finally:
+        # Only alive when the fix regressed: a stopped driver must not outlive the test.
+        if cancel.driver is not None:
+            loop.call_soon_threadsafe(_kill_if_running, cancel.driver)
 
     # The profile is free again: the next open launches and streams a tab.
     server._handle_command({"type": "browserOpen", "url": page_server, "connId": "c1"})

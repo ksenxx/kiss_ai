@@ -25,7 +25,6 @@ from __future__ import annotations
 import os
 import shutil
 import stat
-import subprocess
 import tempfile
 import threading
 import time
@@ -37,26 +36,13 @@ import kiss.agents.sorcar.persistence as th
 from kiss.agents.sorcar.git_worktree import GitWorktreeOps
 from kiss.agents.sorcar.persistence import _add_task, _prefix_match_tasks
 from kiss.agents.sorcar.skills import parse_frontmatter
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase, git, make_repo
 from kiss.tests.conftest import posix_only
-from kiss.tests.persistence_helpers import close_db
-
-
-def _run_git(*args: str, cwd: Path) -> None:
-    subprocess.run(
-        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True,
-    )
 
 
 def _make_repo(root: Path) -> Path:
-    repo = root / "repo"
-    repo.mkdir()
-    _run_git("init", "-q", cwd=repo)
-    _run_git("config", "user.email", "t@t", cwd=repo)
-    _run_git("config", "user.name", "t", cwd=repo)
-    (repo / "a.txt").write_text("hello\n")
-    _run_git("add", "-A", cwd=repo)
-    _run_git("commit", "-q", "-m", "init", cwd=repo)
-    return repo
+    """Create ``<root>/repo`` with ``a.txt`` committed."""
+    return make_repo(root / "repo", {"a.txt": "hello\n"})
 
 
 def _install_failing_status_git(shim_dir: Path) -> dict[str, str]:
@@ -80,25 +66,6 @@ def _install_failing_status_git(shim_dir: Path) -> dict[str, str]:
     env = dict(os.environ)
     env["PATH"] = f"{shim_dir}:{env['PATH']}"
     return env
-
-
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
 @posix_only("shebang git shim on PATH cannot shadow git.exe on Windows")
@@ -150,11 +117,11 @@ class TestCopyDirtySubmodule:
         sub = _make_repo(self.tmp)  # creates self.tmp / "repo"
         sub = sub.rename(self.tmp / "sub")
         repo = _make_repo(self.tmp)
-        _run_git(
-            "-c", "protocol.file.allow=always",
-            "submodule", "add", str(sub), "mod", cwd=repo,
+        git(
+            repo, "-c", "protocol.file.allow=always",
+            "submodule", "add", str(sub), "mod",
         )
-        _run_git("commit", "-q", "-m", "add submodule", cwd=repo)
+        git(repo, "commit", "-q", "-m", "add submodule")
         # Dirty a tracked file inside the submodule working tree.
         (repo / "mod" / "a.txt").write_text("submodule dirty content\n")
 
@@ -176,7 +143,7 @@ class TestCopyDirtySubmodule:
         repo = _make_repo(self.tmp)
         embedded = repo / ".kiss-worktrees" / "kiss_wt-test-1"
         embedded.mkdir(parents=True)
-        _run_git("init", "-q", cwd=embedded)
+        git(embedded, "init", "-q")
         (embedded / "inner.txt").write_text("agent worktree file\n")
 
         wt = self.tmp / "wt"
@@ -204,7 +171,7 @@ class TestUnicodeRobustness:
         assert parse_frontmatter(bad) is None  # skipped, not raised
 
 
-class TestPrefixMatchDistinct(_TempDbTestBase):
+class TestPrefixMatchDistinct(TempDbTestBase):
     """S2-03: duplicates must not crowd out older distinct matches."""
 
     def test_distinct_matches_beyond_duplicate_window(self) -> None:
@@ -223,7 +190,7 @@ class TestPrefixMatchDistinct(_TempDbTestBase):
         assert {f"fix bug variant {i}" for i in range(7)} <= set(out)
 
 
-class TestStopEventWriterDrainsLateEnqueues(_TempDbTestBase):
+class TestStopEventWriterDrainsLateEnqueues(TempDbTestBase):
     """S2-01: events enqueued during stop must still be persisted."""
 
     def test_no_stranded_events_after_stop(self) -> None:

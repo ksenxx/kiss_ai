@@ -7,7 +7,7 @@
 // media/chat.html + media/main.js, fed the events the daemon emits.
 //
 // * A chat in no project runs in its own pick in the drop-down of the
-//   bottom strip, else in the "Default working directory" of Settings
+//   top strip, else in the "Default working directory" of Settings
 //   (the daemon's `work_dir`).  A chat in a project runs in the
 //   project's default folder, its own or else the one of Settings: a
 //   folder picked in the strip has no say there.  The strip shows the
@@ -71,6 +71,11 @@ const {
   rootRows,
   answerWorkDirCheck,
   answerListing,
+  workDirChecks,
+  project,
+  pickProject,
+  pressSend,
+  submitPrompt,
 } = require('./workdir_helpers');
 const {MACHINES} = require('./settings_helpers');
 
@@ -93,20 +98,8 @@ const CONFIG = {
   ],
 };
 
-/** A project as the daemon's `projects` event lists it. */
-function project(id, name, settings) {
-  return {
-    id,
-    name,
-    description: '',
-    settings: settings || {},
-    isPinned: false,
-    createdAt: NOW - 1000,
-    updatedAt: NOW - 1000,
-  };
-}
-const PAPER = project('p1', 'Paper', {default_work_dir: '/work/paper'});
-const SITE = project('p2', 'Site');
+const PAPER = project('p1', 'Paper', {default_work_dir: '/work/paper'}, NOW);
+const SITE = project('p2', 'Site', {}, NOW);
 
 /**
  * A remote-chat page that has the daemon's settings; `desktop` gives it
@@ -142,22 +135,6 @@ function openPage(opts) {
   return page;
 }
 
-/** Type `text` in the composer and press Send. */
-function pressSend(win, text) {
-  typeInto(win, byId(win, 'task-input'), text);
-  click(win, byId(win, 'send-btn'));
-}
-
-/** Send `text` and return the `submit` the page posted for it. */
-function submit(win, posted, text) {
-  const before = ofType(posted, 'submit').length;
-  pressSend(win, text);
-  const sent = ofType(posted, 'submit');
-  assert.strictEqual(sent.length, before + 1, 'one submit is posted');
-  assert.strictEqual(sent[before].prompt, text);
-  return sent[before];
-}
-
 /** The folder whose files the composer's `@` picker asks the daemon for. */
 function mentionFolder(win, posted) {
   typeInto(win, byId(win, 'task-input'), '@');
@@ -170,20 +147,6 @@ function mentionFolder(win, posted) {
 function finishTask(win, tabId, chatId, task) {
   send(win, {type: 'task_events', events: [], task, tabId, chat_id: chatId});
   send(win, {type: 'task_done', tabId});
-}
-
-/** Pick project `id` in the strip's project drop-down. */
-function pickProject(win, id) {
-  const select = byId(win, 'chat-project');
-  select.value = id;
-  select.dispatchEvent(new win.Event('change', {bubbles: true}));
-}
-
-/** The folder checks (`listDir` with a `workdir:` token) posted so far. */
-function folderChecks(posted) {
-  return ofType(posted, 'listDir').filter(m =>
-    String(m.token).startsWith('workdir:'),
-  );
 }
 
 /** Pick `dir` in the strip and have the daemon list it. */
@@ -234,7 +197,7 @@ test('on a first installation the home directory is the folder selected in the s
     stripButton(win, 'chat-workdir').title,
     'The next task runs in /home/u',
   );
-  assert.strictEqual(submit(win, posted, 'hello').workDir, '/home/u');
+  assert.strictEqual(submitPrompt(win, posted, 'hello').workDir, '/home/u');
 });
 
 test('a chat in no project runs in its own pick, else the default of Settings; a chat in a project runs in its project\u2019s folder, its own or else the default of Settings, whatever was picked in the strip; the strip shows it and the submit carries it', () => {
@@ -245,7 +208,7 @@ test('a chat in no project runs in its own pick, else the default of Settings; a
   // No pick and no project: the default of Settings, on this machine.
   const first = win._testApi.getActiveTabId();
   assert.deepStrictEqual(stripShows(win), ['', '/home/u']);
-  const one = submit(win, posted, 'one');
+  const one = submitPrompt(win, posted, 'one');
   assert.deepStrictEqual([one.machine, one.workDir], ['', '/home/u']);
   finishTask(win, first, 'c1', 'one');
 
@@ -263,7 +226,7 @@ test('a chat in no project runs in its own pick, else the default of Settings; a
   assert.deepStrictEqual(ofType(posted, 'saveConfig'), []);
   // The default the chat left is still on offer.
   assert.ok(optionLabels(win).includes('/home/u'));
-  assert.strictEqual(submit(win, posted, 'two').workDir, '/work/other');
+  assert.strictEqual(submitPrompt(win, posted, 'two').workDir, '/work/other');
   finishTask(win, first, 'c1', 'two');
 
   // A new chat put in Paper: the project's folder, at once and without
@@ -271,7 +234,7 @@ test('a chat in no project runs in its own pick, else the default of Settings; a
   win._testApi.createNewTab();
   const tabId = win._testApi.getActiveTabId();
   assert.strictEqual(currentDir(win), '/home/u');
-  const asked = folderChecks(posted).length;
+  const asked = workDirChecks(posted).length;
   pickProject(win, 'p1');
   assert.strictEqual(currentDir(win), '/work/paper');
   assert.deepStrictEqual(optionLabels(win), [
@@ -281,8 +244,8 @@ test('a chat in no project runs in its own pick, else the default of Settings; a
     '/work/third',
     'Choose ...',
   ]);
-  assert.strictEqual(folderChecks(posted).length, asked, 'nothing is asked');
-  const third = submit(win, posted, 'three');
+  assert.strictEqual(workDirChecks(posted).length, asked, 'nothing is asked');
+  const third = submitPrompt(win, posted, 'three');
   assert.deepStrictEqual(
     [third.workDir, third.projectId],
     ['/work/paper', 'p1'],
@@ -290,7 +253,7 @@ test('a chat in no project runs in its own pick, else the default of Settings; a
   finishTask(win, tabId, 'c2', 'three');
   send(win, {type: 'chatProject', chatId: 'c2', projectId: 'p1'});
   assert.strictEqual(currentDir(win), '/work/paper');
-  const fourth = submit(win, posted, 'four');
+  const fourth = submitPrompt(win, posted, 'four');
   assert.strictEqual(fourth.workDir, '/work/paper');
   assert.ok(!('projectId' in fourth), 'the daemon has the chat\u2019s project');
   finishTask(win, tabId, 'c2', 'four');
@@ -298,7 +261,7 @@ test('a chat in no project runs in its own pick, else the default of Settings; a
   // default of Settings.
   pickProject(win, 'p2');
   assert.strictEqual(currentDir(win), '/home/u');
-  assert.strictEqual(submit(win, posted, 'five').workDir, '/home/u');
+  assert.strictEqual(submitPrompt(win, posted, 'five').workDir, '/home/u');
 
   // The chat that has a pick is put in Paper: the pick has no say
   // there, and the daemon, which keeps it with the tab, is told nothing.
@@ -306,18 +269,18 @@ test('a chat in no project runs in its own pick, else the default of Settings; a
   assert.strictEqual(currentDir(win), '/work/other');
   pickProject(win, 'p1');
   assert.strictEqual(currentDir(win), '/work/paper');
-  assert.strictEqual(submit(win, posted, 'six').workDir, '/work/paper');
+  assert.strictEqual(submitPrompt(win, posted, 'six').workDir, '/work/paper');
   finishTask(win, first, 'c1', 'six');
-  const moved = project('p1', 'Paper', {default_work_dir: '/work/third'});
+  const moved = project('p1', 'Paper', {default_work_dir: '/work/third'}, NOW);
   send(win, {type: 'projects', projects: [moved, SITE]});
   assert.strictEqual(currentDir(win), '/work/third');
-  assert.strictEqual(submit(win, posted, 'seven').workDir, '/work/third');
+  assert.strictEqual(submitPrompt(win, posted, 'seven').workDir, '/work/third');
   finishTask(win, first, 'c1', 'seven');
   assert.deepStrictEqual(toldPicks(posted), {[first]: '/work/other'});
   // Taken out of the project, the chat is in its own pick again.
   pickProject(win, '');
   assert.strictEqual(currentDir(win), '/work/other');
-  assert.strictEqual(submit(win, posted, 'eight').workDir, '/work/other');
+  assert.strictEqual(submitPrompt(win, posted, 'eight').workDir, '/work/other');
   finishTask(win, first, 'c1', 'eight');
 
   // Picking the folder the defaults give drops the pick: the chat
@@ -325,7 +288,7 @@ test('a chat in no project runs in its own pick, else the default of Settings; a
   pickFolder(win, posted, '/home/u');
   assert.strictEqual(currentDir(win), '/home/u');
   assert.deepStrictEqual(toldPicks(posted), {}, 'the daemon is told so');
-  assert.strictEqual(submit(win, posted, 'nine').workDir, '/home/u');
+  assert.strictEqual(submitPrompt(win, posted, 'nine').workDir, '/home/u');
 });
 
 test('"Choose ..." picks a folder for the chat on screen through the folder dialog', () => {
@@ -350,14 +313,17 @@ test('"Choose ..." picks a folder for the chat on screen through the folder dial
   assert.strictEqual(currentDir(win), '/home/u/chosen');
   assert.deepStrictEqual(toldPicks(posted), {[tabId]: '/home/u/chosen'});
   assert.deepStrictEqual(ofType(posted, 'setWorkDir'), []);
-  assert.strictEqual(submit(win, posted, 'go').workDir, '/home/u/chosen');
+  assert.strictEqual(submitPrompt(win, posted, 'go').workDir, '/home/u/chosen');
 });
 
 // The page with media/searchSelect.js, as chat.html loads it.  A list
 // follows its select through a MutationObserver, whose records a
 // browser delivers once the code that changed the select has returned:
-// `await flushMicrotasks()` is that moment here.
-test('the folder drop-down is its button, the select is never shown: the button reads the folder in use and says where the next task runs, a press opens the list of the folders and asks the daemon for them again, a pick in the list is the chat\u2019s, and the button is locked with the select while the chat is in a project, the open list closing with the lock', async () => {
+// `await flushMicrotasks()` is that moment here.  The case is async: it
+// runs in the chain at the end of the file, after the synchronous ones.
+const DROP_DOWN_CASE =
+  'the folder drop-down is its button, the select is never shown: the button reads the folder in use and says where the next task runs, a press opens the list of the folders and asks the daemon for them again, a pick in the list is the chat\u2019s, and the button is locked with the select while the chat is in a project, the open list closing with the lock';
+async function dropDownCase() {
   const {win, posted} = openPage({lists: true});
   send(win, {type: 'machines', machines: MACHINES, checkedAt: 1});
   send(win, {type: 'projects', projects: [PAPER, SITE], chatProjects: {}});
@@ -483,7 +449,29 @@ test('the folder drop-down is its button, the select is never shown: the button 
   await flushMicrotasks();
   assert.ok(!open(), 'the lock closed the list');
   assert.deepStrictEqual(shows(), [true, true, '/home/u', LOCKED + ': /home/u']);
-});
+}
+
+/**
+ * Resolve once *win* shows an error notification, or after *ms* of the
+ * real clock.  The watchdog is armed after the page's own timers, so a
+ * page timer due earlier always fires before it: no earlier poll of
+ * ours can read the deadline as passed while the page's is still due.
+ */
+function errorNotificationOrTimeout(win, ms) {
+  return new Promise(resolve => {
+    const observer = new win.MutationObserver(check);
+    const watchdog = setTimeout(done, ms);
+    observer.observe(win.document.body, {childList: true, subtree: true});
+    function check() {
+      if (errorNotifications(win).length) done();
+    }
+    function done() {
+      clearTimeout(watchdog);
+      observer.disconnect();
+      resolve();
+    }
+  });
+}
 
 test('two chats keep their own folders across tab switches and, through the daemon, a reload; the Explorer, Task Info and the @ picker browse the folder of the chat on screen', () => {
   const before = openPage({desktop: true});
@@ -516,11 +504,11 @@ test('two chats keep their own folders across tab switches and, through the daem
   ]);
   assert.strictEqual(byId(win, 'meta-workdir').textContent, '/work/other');
   assert.strictEqual(mentionFolder(win, posted), '/work/other');
-  assert.strictEqual(submit(win, posted, 'in one').workDir, '/work/other');
+  assert.strictEqual(submitPrompt(win, posted, 'in one').workDir, '/work/other');
   win._testApi.switchToTab(two);
   assert.strictEqual(currentDir(win), '/work/third');
   assert.strictEqual(mentionFolder(win, posted), '/work/third');
-  assert.strictEqual(submit(win, posted, 'in two').workDir, '/work/third');
+  assert.strictEqual(submitPrompt(win, posted, 'in two').workDir, '/work/third');
   // The daemon was told each tab's folder, and keeps them with the tabs.
   assert.deepStrictEqual(toldPicks(posted), {
     [one]: '/work/other',
@@ -550,10 +538,10 @@ test('two chats keep their own folders across tab switches and, through the daem
   after.win._testApi.switchToTab(one);
   assert.strictEqual(currentDir(after.win), '/work/other');
   assert.strictEqual(
-    submit(after.win, after.posted, 'back in one').workDir,
+    submitPrompt(after.win, after.posted, 'back in one').workDir,
     '/work/other',
   );
-  assert.deepStrictEqual(folderChecks(after.posted), [], 'nothing is asked');
+  assert.deepStrictEqual(workDirChecks(after.posted), [], 'nothing is asked');
   assert.deepStrictEqual(ofType(after.posted, 'pickWorkDir'), [], 'nor told');
 });
 
@@ -577,7 +565,7 @@ test('a chat without a pick follows a default that changes; a chat with a pick d
   assert.deepStrictEqual(explorerAfterListing(win, posted, '/work/third'), [
     '/work/third',
   ]);
-  assert.strictEqual(submit(win, posted, 'follow').workDir, '/work/third');
+  assert.strictEqual(submitPrompt(win, posted, 'follow').workDir, '/work/third');
   win._testApi.switchToTab(picked);
   assert.strictEqual(currentDir(win), '/work/other');
   win._testApi.switchToTab(inPaper);
@@ -598,14 +586,14 @@ test('a chat without a pick follows a default that changes; a chat with a pick d
   assert.strictEqual(currentDir(win), '/work/other');
   assert.deepStrictEqual(explorerShows(win), ['/work/other']);
   assert.strictEqual(ofType(posted, 'listDir').length, asked, 'nothing moves');
-  assert.strictEqual(submit(win, posted, 'stay').workDir, '/work/other');
+  assert.strictEqual(submitPrompt(win, posted, 'stay').workDir, '/work/other');
   win._testApi.switchToTab(follower);
   assert.strictEqual(currentDir(win), '/work/fourth');
 
   // A project's default changes: its chats without a pick follow, and
   // a chat taken out of the project is back on the default of Settings.
   win._testApi.switchToTab(inPaper);
-  const moved = project('p1', 'Paper', {default_work_dir: '/work/moved'});
+  const moved = project('p1', 'Paper', {default_work_dir: '/work/moved'}, NOW);
   send(win, {type: 'projects', projects: [moved, SITE]});
   assert.strictEqual(currentDir(win), '/work/moved');
   assert.deepStrictEqual(explorerAfterListing(win, posted, '/work/moved'), [
@@ -712,7 +700,7 @@ test('a question that reaches the chat while its prompt waits for the folder end
   // The question brings its chat on screen; the user comes back.
   send(win, {type: 'askUser', question: 'Approve?', tabId: asked});
   win._testApi.switchToTab(holder);
-  const check = folderChecks(posted).pop();
+  const check = workDirChecks(posted).pop();
   send(win, {
     type: 'dirListing',
     token: check.token,
@@ -854,7 +842,7 @@ test('a tab that comes to show another chat is on that chat\u2019s defaults once
   const tabId = win._testApi.getActiveTabId();
   pickFolder(win, posted, '/work/other');
   const told = lastMsg(posted, 'pickWorkDir');
-  assert.strictEqual(submit(win, posted, 'mine').workDir, '/work/other');
+  assert.strictEqual(submitPrompt(win, posted, 'mine').workDir, '/work/other');
   // The chat the tab's own task made keeps the pick: the daemon binds
   // the tab to it and lists the pick as before.
   const row = {tabId, title: 'mine', workDir: '/work/other'};
@@ -881,7 +869,7 @@ test('a tab that comes to show another chat is on that chat\u2019s defaults once
     chat_id: 'c-older',
   });
   assert.strictEqual(currentDir(win), '/home/u');
-  assert.strictEqual(submit(win, posted, 'next').workDir, '/home/u');
+  assert.strictEqual(submitPrompt(win, posted, 'next').workDir, '/home/u');
 });
 
 test('a chat of a registered machine runs on that machine, in the folder the strip shows for it: a pick there is that machine\u2019s, and the submit names the machine and that folder as the machine\u2019s', () => {
@@ -901,7 +889,7 @@ test('a chat of a registered machine runs on that machine, in the folder the str
   });
   assert.strictEqual(currentDir(win), '/gpu/ws');
   pick(win, '/gpu/data');
-  const check = folderChecks(posted).pop();
+  const check = workDirChecks(posted).pop();
   assert.deepStrictEqual([check.path, check.machine], ['/gpu/data', 'gpu-box']);
   send(win, {
     type: 'dirListing',
@@ -930,7 +918,7 @@ test('a chat of a registered machine runs on that machine, in the folder the str
     token: lastMsg(posted, 'setWorkDir').token,
   });
   assert.deepStrictEqual(stripShows(win), ['gpu-box', '/gpu/data']);
-  const sent = submit(win, posted, 'train');
+  const sent = submitPrompt(win, posted, 'train');
   // `workDir` would be a path of this machine: the folder on gpu-box
   // goes as `machineWorkDir`, which the daemon forwards as the task's.
   assert.deepStrictEqual(
@@ -965,6 +953,7 @@ test('a terminal opened from a chat starts in that chat\u2019s folder, and the p
     ['src/a.py in /home/u', 'src/b.py in /work/other'],
   );
 })
+  .then(() => test(DROP_DOWN_CASE, dropDownCase))
   // Review of W4-6 (W4-R3): the closed chat's check once more on the
   // page's own clock, no timer fired by hand.  The check of the chat
   // that is left, started after it, is the control: once its ten
@@ -979,9 +968,7 @@ test('a terminal opened from a chat starts in that chat\u2019s folder, and the p
       sendTabsState(win, [{tabId: first}]);
       assert.strictEqual(api.getActiveTabId(), first);
       pick(win, '/work/other');
-      const deadline = Date.now() + 15000;
-      while (!errorNotifications(win).length && Date.now() < deadline)
-        await new Promise(resolve => setTimeout(resolve, 100));
+      await errorNotificationOrTimeout(win, 15000);
       assert.deepStrictEqual(
         errorNotifications(win).map(t => /'(\/work\/\w+)'/.exec(t)[1]),
         ['/work/other'],

@@ -28,7 +28,6 @@ rules went, the page always carries that body class.
 from __future__ import annotations
 
 import re
-import threading
 from pathlib import Path
 
 import pytest
@@ -36,7 +35,7 @@ from playwright.sync_api import sync_playwright
 
 from kiss.server.web_server import PRODUCT_NAME, _build_html
 from kiss.tests.conftest import goto_retrying_network_change
-from kiss.tests.webapp.test_codex_task_panel_style import _start_live_server
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
 
 MEDIA_DIR = Path(__file__).resolve().parents[2] / "webapp" / "media"
 
@@ -97,19 +96,7 @@ def test_live_brand_accent_and_menu_items(tmp_path: Path) -> None:
     accent_match = re.search(r"#[0-9a-f]{6}", example)
     assert accent_match is not None, "the documented brand example names a hex --accent"
     accent = accent_match.group(0)
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server, args=(tmp_path, ready, done, state), daemon=True
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError("RemoteAccessServer startup failed") from startup_error
-        port = state["port"]
+    with live_remote_server(tmp_path) as port:
         with sync_playwright() as p:
             browser = p.chromium.launch(args=["--ignore-certificate-errors"])
             try:
@@ -138,10 +125,6 @@ def test_live_brand_accent_and_menu_items(tmp_path: Path) -> None:
                 dark = page.evaluate(_PROBE_JS)
             finally:
                 browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
 
     assert light["light"] is True, light
     assert light["accent"] == accent, light

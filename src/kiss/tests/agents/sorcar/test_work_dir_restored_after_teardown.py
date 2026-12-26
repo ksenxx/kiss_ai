@@ -18,7 +18,6 @@ every path that preserves the directory.
 from __future__ import annotations
 
 import shutil
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -29,6 +28,7 @@ from kiss.agents.sorcar import sorcar_agent as wta_mod
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree
 from kiss.agents.sorcar.sorcar_agent import _WorktreeCleanupOutcome
+from kiss.tests.agents.sorcar.conftest import git, make_repo
 from kiss.tests.conftest import seed_worktree
 from kiss.tests.server.parallel_agent_harness import (
     STANDIN_MODEL,
@@ -40,28 +40,15 @@ from kiss.tests.server.parallel_agent_harness import (
 )
 
 
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
-
-
 def _make_repo_with_worktree(root: Path) -> tuple[Path, Path, str]:
     """A ``main`` repo with a ``pkg/`` subdirectory and one ``kiss/wt-*`` worktree."""
     repo = root / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
-    _git(repo, "config", "user.email", "t@t")
-    _git(repo, "config", "user.name", "t")
-    (repo / "pkg").mkdir()
-    (repo / "pkg" / "mod.py").write_text("x = 1\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-q", "-m", "init")
+    (repo / "pkg").mkdir(parents=True)
+    make_repo(repo, {"pkg/mod.py": "x = 1\n"})
     branch = "kiss/wt-1700000000-deadbeef"
     wt_dir = repo / ".kiss-worktrees" / "kiss_wt-1700000000-deadbeef"
     wt_dir.parent.mkdir()
-    _git(repo, "worktree", "add", "-q", "-b", branch, str(wt_dir), "main")
+    git(repo, "worktree", "add", "-q", "-b", branch, str(wt_dir), "main")
     return repo.resolve(), wt_dir.resolve(), branch
 
 
@@ -134,7 +121,7 @@ class TestWorkDirRestoredWhenWorktreeRemoved:
         assert not wt_dir.exists()
         assert agent.work_dir == str(repo / "pkg")
         assert not (repo / "pkg" / "new.py").exists()
-        assert _git(repo, "show", f"{branch}:pkg/new.py") == "y = 2"
+        assert git(repo, "show", f"{branch}:pkg/new.py") == "y = 2\n"
 
     def test_merge_restores_work_dir(
         self, tmp_path: Path, no_llm_commit_message: None,
@@ -171,7 +158,7 @@ class TestWorkDirRestoredWhenWorktreeRemoved:
         assert outcome is _WorktreeCleanupOutcome.COMMITTED_AND_REMOVED
 
         assert agent.work_dir == str(repo / "pkg")
-        assert "kiss_wt-" not in _git(repo, "worktree", "list")
+        assert "kiss_wt-" not in git(repo, "worktree", "list")
 
 
 class TestWorkDirUntouchedWhenWorktreeKept:

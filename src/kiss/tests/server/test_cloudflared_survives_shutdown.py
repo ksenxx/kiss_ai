@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -316,18 +317,24 @@ class TestCloudflaredSurvivesKissWebShutdown(unittest.TestCase):
     def _wait_for_line(
         proc: subprocess.Popen[str], needle: str, timeout: float,
     ) -> bool:
-        """Block until *proc* prints a stdout line containing *needle*."""
+        """Wait up to *timeout* seconds for *proc* to print *needle* on stdout.
+
+        Reads the raw pipe through ``select`` so a silent but live process
+        cannot block past the deadline; end of file returns False at once.
+        """
         deadline = time.monotonic() + timeout
         assert proc.stdout is not None
-        while time.monotonic() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                if proc.poll() is not None:
-                    return False
-                continue
-            if needle in line:
-                return True
-        return False
+        fd = proc.stdout.fileno()
+        seen = b""
+        while needle.encode() not in seen:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                return False
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return False
+            seen += chunk
+        return True
 
 
 _FAKE_CLOUDFLARED = (

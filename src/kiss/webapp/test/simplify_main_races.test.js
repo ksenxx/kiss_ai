@@ -20,21 +20,19 @@
 //   reported to the daemon under its root chat,
 // * an Edit diff of thousands of lines renders without freezing.
 
-/* global require, setImmediate */
+/* global require */
 'use strict';
 
 const assert = require('assert');
 const h = require('./ui_antipattern_harness');
-const {lastMsg: lastOfType, sendTabsState} = require('./simplify2_harness');
-
-/**
- * Let a `fileContent` reply settle: with the harness's stubbed Monaco,
- * ensureMonaco() resolves at once and the editor is created in the next
- * microtask, which one macrotask turn drains.
- */
-function settleFileContent() {
-  return new Promise(r => setImmediate(r));
-}
+// settleFileContent lets a `fileContent` reply settle: with the
+// harness's stubbed Monaco, ensureMonaco() resolves at once and the
+// editor is created in the next microtask, which one check phase drains.
+const {
+  lastMsg: lastOfType,
+  sendTabsState,
+  flushMicrotasks: settleFileContent,
+} = require('./simplify2_harness');
 
 const {test, report} = h.makeRunner();
 
@@ -284,8 +282,7 @@ async function openDirtyTab(ctx) {
       {tabId: 'a1', workDir: h.WD, chatId: 'chat-1'},
       {tabId: 'b1', workDir: h.WD, chatId: 'chat-2'},
     ]);
-    // The stacked remote lists the Explorer only while its drawer is open.
-    h.click(win, h.byId(win, 'meta-drawer-btn'));
+    // Opening Explorer from the drawer puts its tab in the content pane.
     h.openExplorer(win, posted, [
       {name: 'src', path: h.WD + '/src', isDir: true},
     ]);
@@ -295,6 +292,10 @@ async function openDirtyTab(ctx) {
     h.key(win, box, 'Enter');
     const req = lastOfType(posted, 'fsAction');
     assert.strictEqual(req.action, 'findInFolder');
+    // On a phone the request can name the Explorer tab itself. The
+    // owning chat, not a content tab, is reported on reconnect.
+    const sender = win._testApi.openTabs().find(t => t.id === req.tabId);
+    assert.strictEqual(sender.rootId, 'a1', 'a1 asked for the search');
     // The user switches to b1 (the Chats panel's pick) before the reply
     // lands; the reply echoes the tab the request was sent as.
     win._testApi.switchToTab('b1');
@@ -309,12 +310,20 @@ async function openDirtyTab(ctx) {
     });
     // The result opens in the background (the user is reading b1 now)
     // in the group of the chat that asked.
-    const result = win._testApi.openTabs().find(t => t.isContentTab);
-    assert.ok(result, 'the result tab opened');
+    const results = h.fileTabs(win);
+    assert.strictEqual(results.length, 1, 'one result tab opened');
+    const [result] = results;
+    assert.strictEqual(result.contentPath, `search://${h.WD}/src?q=needle`);
     assert.strictEqual(result.rootId, 'a1', "in a1's group");
     assert.strictEqual(win._testApi.getActiveTabId(), 'b1', 'b1 stays');
     win._testApi.switchToTab(result.id);
-    assert.strictEqual(h.all(win, '.chat-tab.content-tab').length, 1);
+    const tabs = h.all(win, '.chat-tab.content-tab');
+    assert.strictEqual(tabs.length, 2, 'Explorer and the search result');
+    assert.strictEqual(
+      tabs.find(t => t.getAttribute('aria-selected') === 'true').dataset.tabId,
+      result.id,
+      'the search result is on screen',
+    );
     // The result tab is on screen, reached from b1: the `ready` sent
     // after an outage names b1, the chat a swipe back returns to.
     h.send(win, {type: 'daemonStatus', connected: false, reconnecting: true});
@@ -331,7 +340,7 @@ async function openDirtyTab(ctx) {
     h.send(win, {type: 'daemonStatus', connected: true, reconnecting: true});
     assert.strictEqual(
       lastOfType(posted, 'ready').tabId,
-      req.tabId,
+      sender.rootId,
       'the result tab is owned by the chat that asked',
     );
     win.close();

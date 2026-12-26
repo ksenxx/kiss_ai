@@ -21,7 +21,6 @@ process.
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -34,10 +33,11 @@ import pytest
 
 import kiss.agents.sorcar.persistence as th
 from kiss.core import guest, singularity, user_context
-from kiss.server import access, agent_state, tunnel_backends, user_store
+from kiss.server import access, agent_state, user_store
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
 from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.relay_login import sign_in
 
 ANN = "ann@example.org"
 """An address that is not the owner's.
@@ -198,13 +198,7 @@ WAIT_S = 60.0
 
 def _sign_in(email: str) -> None:
     """Sign the machine in as *email*: leave in its home what a login at the tunnel server saves."""
-    saved = {
-        "relay": tunnel_backends.DEFAULT_RELAY_URL, "name": "box", "email": email,
-        "token": "tenant-token",
-    }
-    folder = Path(os.environ["KISS_HOME"]) / "relay"
-    folder.mkdir(exist_ok=True)
-    (folder / "credentials.json").write_text(json.dumps(saved))
+    sign_in(os.environ["KISS_HOME"], email=email)
 
 
 def the_owner_has_the_address_the_machine_is_signed_in_with() -> None:

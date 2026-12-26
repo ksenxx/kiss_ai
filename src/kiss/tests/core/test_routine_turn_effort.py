@@ -26,24 +26,7 @@ from kiss.core.printer import Printer
 from kiss.core.tool_verdict import ALLOW, Verdict, refuse
 from kiss.tests.core import local_anthropic_server as anthropic_server
 from kiss.tests.core.models.test_bedrock_claude import _OPUS, _bedrock_server, _set_aws
-
-
-class CapturePrinter(Printer):
-    """Records every event; no token callback, so the scripted model is not asked to stream."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.events: list[dict[str, Any]] = []
-        self.token_callback = None  # type: ignore[method-assign,assignment]
-
-    def print(self, content: Any, type: str = "text", **kwargs: Any) -> None:  # noqa: A002
-        self.events.append({"type": type, "content": content, **kwargs})
-
-    def token_callback(self, token: str) -> None:  # type: ignore[no-redef]
-        pass
-
-    def reset(self) -> None:
-        pass
+from kiss.tests.core.test_failover_other_family_2026_10_31 import CapturePrinter
 
 
 def summary(description: str) -> str:
@@ -138,10 +121,29 @@ def test_routine_turns_run_at_the_configured_effort(monkeypatch: pytest.MonkeyPa
     # effort, the catalog ``thinking`` level of the base entry.
     assert efforts == ["high", "low", "high", "low"]
     calls = [e for e in printer.events if e["type"] == "llm_call"]
-    assert [(c["routine"], c["effort"]) for c in calls] == [
-        (False, ""), (True, "low"), (False, ""), (True, "low"),
+    assert [(c["routine"], c["effort"], c["lowered"]) for c in calls] == [
+        (False, "", False), (True, "low", True), (False, "", False), (True, "low", True),
     ]
     assert "reasoning_effort" not in agent.model.model_config, "the override was restored"
+
+
+def test_a_routine_turn_resent_after_a_rate_limit_stays_lowered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Audit P185-4: the resend after a 429 back-off is the same routine request."""
+    monkeypatch.setattr(DEFAULT_CONFIG, "routine_turn_effort", "low")
+    limited = {"error": "Rate-limited upstream, retry shortly", "status": 429}
+    # Two 429s: the SDK's own retry, then the loop's back-off and resend.
+    script = [_SCRIPT[0], limited, limited, _SCRIPT[3]]
+    printer = CapturePrinter()
+    with anthropic_server.serve(script) as (url, requests):
+        _run(monkeypatch, url, len(script), printer)
+    steps = [r for r in requests if r.get("stream")]
+    assert [r["output_config"]["effort"] for r in steps] == ["high", "low", "low", "low"]
+    calls = [e for e in printer.events if e["type"] == "llm_call"]
+    assert [(c["routine"], c["effort"], c["lowered"]) for c in calls] == [
+        (False, "", False), (True, "low", True),
+    ]
 
 
 def test_no_override_without_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -154,7 +156,7 @@ def test_no_override_without_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = [e for e in printer.events if e["type"] == "llm_call"]
     # The routine turns are still marked, so cost_report can measure them.
     assert [c["routine"] for c in calls] == [False, True, False, True]
-    assert all(c["effort"] == "" for c in calls)
+    assert all(c["effort"] == "" and not c["lowered"] for c in calls)
 
 
 def test_run_effort_sets_every_turn_and_routine_effort_still_wins(

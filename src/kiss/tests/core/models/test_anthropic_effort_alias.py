@@ -245,3 +245,100 @@ def test_harbor_prefixed_alias_keeps_openrouter_twin() -> None:
     )
     assert openrouter_twin("openai/gpt-6.1-sol-xhigh") == "openrouter/openai/gpt-6.1-sol-xhigh"
     assert openrouter_twin("openrouter/anthropic/claude-opus-5.5") is None
+
+
+# ---------------------------------------------------------------------------
+# Opus 5.6 on every route, and Claude aliases the catalog does not list
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("level", ANTHROPIC_EFFORT_LEVELS)
+@pytest.mark.parametrize(
+    ("alias", "wire_id"),
+    [
+        ("claude-opus-5-6", "claude-opus-5-6"),
+        ("bedrock/global.anthropic.claude-opus-5-6", "global.anthropic.claude-opus-5-6"),
+        ("bedrock/us.anthropic.claude-opus-5-6", "us.anthropic.claude-opus-5-6"),
+        # A Claude model newer than the catalog: no entry, base or alias.
+        ("claude-opus-5-7", "claude-opus-5-7"),
+        ("bedrock/global.anthropic.claude-opus-5-7", "global.anthropic.claude-opus-5-7"),
+    ],
+)
+def test_claude_alias_sends_base_id_adaptive_thinking_and_level(
+    alias: str, wire_id: str, level: str
+) -> None:
+    """``-{level}`` on any Claude name is its effort, listed in the catalog or not.
+
+    An unlisted alias went out as ``claude-opus-5-7-high`` (404) with
+    thinking off; a Bedrock one as its base without thinking or effort.
+    """
+    bedrock = alias.startswith("bedrock/")
+    m = AnthropicModel(f"{alias}-{level}", api_key="sk-test", bedrock=bedrock)
+    m.initialize(_PROMPT)
+    kwargs = m._build_create_kwargs()
+    assert kwargs["model"] == wire_id
+    assert kwargs["output_config"] == {"effort": level}
+    assert kwargs["thinking"]["type"] == "adaptive"
+    if bedrock:
+        # Bedrock caches through explicit breakpoints only: the last block's.
+        assert "cache_control" not in kwargs
+        assert kwargs["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    else:
+        assert kwargs["cache_control"] == {"type": "ephemeral"}
+
+
+def test_claude_alias_level_reads_a_level_only_off_a_claude_name() -> None:
+    """No Claude id ends in a level; other vendors' ids may (``o3-mini-high``)."""
+    from kiss.core.models.model_info import _strip_thinking_alias, claude_alias_level
+
+    o3_alias = "openrouter/openai/o3-mini-high"
+    assert _strip_thinking_alias(o3_alias) == o3_alias
+    assert _strip_thinking_alias("claude-opus-5-7-medium") == "claude-opus-5-7"
+    assert claude_alias_level("openrouter/openai/o3-mini-high") == ""
+    assert claude_alias_level("cc/claude-opus-5-7-max") == "max"
+    assert claude_alias_level("openrouter/anthropic/claude-opus-5.7-low") == "low"
+    assert claude_alias_level("claude-opus-5-7") == ""
+    assert claude_alias_level("bedrock/us.anthropic.claude-opus-5-6-v1-xhigh") == "xhigh"
+    # Before generation 5 the ladders are partial and the catalog lists them.
+    for old in ("claude-haiku-4-5-high", "claude-opus-4-5-max"):
+        assert claude_alias_level(old) == ""
+        assert _strip_thinking_alias(old) == old
+    assert claude_alias_level("claude-opus-4-6-xhigh") == ""
+    # A name registered as a model id of its own is no alias.
+    entry = {"context_length": 1000, "input_price_per_1M": 1.0, "output_price_per_1M": 1.0}
+    assert claude_alias_level("claude-opus-5-8-high", {"claude-opus-5-8-high": entry}) == ""
+
+
+def test_unlisted_claude_aliases_at_two_levels_are_two_efforts() -> None:
+    """The fan-out guard tells unlisted aliases apart by the level the adapters send."""
+    from kiss.core.models.model_families import same_model_and_effort
+
+    assert not same_model_and_effort("claude-opus-5-7-low", "claude-opus-5-7-max")
+    assert not same_model_and_effort("cc/claude-opus-5-7-low", "cc/claude-opus-5-7-max")
+    assert same_model_and_effort("claude-opus-5-7-high", "claude-opus-5-7-high")
+
+
+def test_unlisted_claude_aliases_on_claude_code_and_openrouter() -> None:
+    """``cc/`` gets ``--effort`` on the base id, OpenRouter ``reasoning_effort`` on it."""
+    from kiss.core.models.claude_code_model import ClaudeCodeModel
+    from kiss.core.models.openai_compatible_model import OpenAICompatibleModel
+
+    for name, base, level in [
+        ("cc/claude-opus-5-6-xhigh", "claude-opus-5-6", "xhigh"),
+        ("cc/claude-opus-5-7-high", "claude-opus-5-7", "high"),
+    ]:
+        cc = ClaudeCodeModel(name)
+        cc.initialize(_PROMPT)
+        args = cc._build_cli_args()
+        assert args[args.index("--model") + 1] == base
+        assert args[args.index("--effort") + 1] == level
+    router = OpenAICompatibleModel(
+        "openrouter/anthropic/claude-opus-5.7-low",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="sk-test",
+    )
+    router.initialize(_PROMPT)
+    kwargs = router._build_chat_kwargs(router.conversation)
+    assert kwargs["model"] == "anthropic/claude-opus-5.7"
+    assert kwargs["reasoning_effort"] == "low"
+    assert kwargs["extra_body"]["cache_control"] == {"type": "ephemeral"}

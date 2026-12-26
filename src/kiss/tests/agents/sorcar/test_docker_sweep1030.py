@@ -56,12 +56,8 @@ pytestmark = [
 @pytest.fixture(scope="module")
 def env() -> Iterator[DockerManager]:
     """A manager on a fresh container of :data:`IMAGE`."""
-    manager = DockerManager(IMAGE)
-    manager.open()
-    try:
+    with DockerManager(IMAGE) as manager:
         yield manager
-    finally:
-        manager.close()
 
 
 def _listed_execs(env: DockerManager) -> set[str]:

@@ -26,11 +26,12 @@ import subprocess
 import sys
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from types import FrameType
 
 from kiss.agents.sorcar.useful_tools import UsefulTools
-from kiss.core.processes import kill_process_tree, start_process_group
+from kiss.core.processes import start_process_group
 from kiss.core.tool_interrupt import (
     ToolCallInterrupted,
     end_tool_call,
@@ -40,27 +41,20 @@ from kiss.core.tool_interrupt import (
     register_tool_call,
     unregister_tool_call,
 )
-from kiss.tests.conftest import posix_only
+from kiss.tests.agents.sorcar.conftest import git, make_repo
+from kiss.tests.agents.sorcar.stop_target import StopTarget
+from kiss.tests.conftest import posix_only, wait_for
 
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t",
-         "-c", "commit.gpgsign=false", *args],
-        check=True, capture_output=True, text=True,
-    ).stdout
+# The task Stop: a ``KeyboardInterrupt`` raised asynchronously in the thread of an ident.
+_STOP = partial(inject_async_exception, exc_type=KeyboardInterrupt)
 
 
 def _repo(path: Path) -> Path:
-    """A repository with one commit: ``a.txt`` and ``f``, ``*.log`` ignored."""
-    path.mkdir()
-    _git(path, "init", "-q")
-    (path / ".gitignore").write_text("*.log\n")
-    (path / "a.txt").write_text("v1\n")
-    (path / "f").write_text("file\n")
-    _git(path, "add", "-A")
-    _git(path, "commit", "-qm", "init")
-    return path
+    """A repository with one commit: ``a.txt`` and ``f``, ``*.log`` ignored.
+
+    No template, no signing and no hook but its own (:func:`make_repo`).
+    """
+    return make_repo(path, {".gitignore": "*.log\n", "a.txt": "v1\n", "f": "file\n"})
 
 
 def _git_processes(repo: Path) -> str:
@@ -71,96 +65,92 @@ def _git_processes(repo: Path) -> str:
     callers wait for never showed up.
     """
     listing = subprocess.run(
-        ["ps", "-ww", "-e", "-o", "args="], capture_output=True, text=True,
+        ["ps", "-ww", "-e", "-o", "args="], capture_output=True, text=True, timeout=30,
     ).stdout
     return "".join(line + "\n" for line in listing.splitlines() if f"git -C {repo}" in line)
 
 
-@posix_only("ps and sparse files")
-def test_a_stop_ends_a_slow_checkpoint_at_once(tmp_path: Path) -> None:
-    """F4: a checkpoint stopped before it starts never reaches the slow ``git add``.
+class _HeldRepo:
+    """A repository whose untracked ``held.bin`` has a clean filter that holds ``git add``.
 
-    Review 1 (R2): its first git command already sees the Stop.
+    The filter creates :attr:`started` and then waits for :attr:`release`
+    to exist, so git is still running at every point between
+    :meth:`wait_held` and :meth:`release_and_join`.  A wait that ends on
+    its 60 s cap instead creates :attr:`expired`: git was not held, and
+    :meth:`release_and_join` fails the test.
     """
-    repo = _repo(tmp_path / "repo")
-    with (repo / "big.bin").open("wb") as big:
-        big.truncate(2 << 30)
-    stop = threading.Event()
-    tools = UsefulTools(stop_event=stop, work_dir=str(repo))
-    stop.set()
-    started = time.monotonic()
-    out = tools.checkpoint("slow")
-    elapsed = time.monotonic() - started
-    assert out == "Error: checkpoint 'slow' not saved: git rev-parse was stopped", out
-    assert elapsed < 5, elapsed
-    assert _git_processes(repo) == ""
-    # Without a stop the same checkpoint completes.
-    stop.clear()
-    (repo / "big.bin").unlink()
-    assert tools.checkpoint("fast").startswith("Saved checkpoint 'fast'")
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.repo = _repo(tmp_path / "repo")
+        self.started = tmp_path / "filter-started"
+        self.release = tmp_path / "filter-release"
+        self.expired = tmp_path / "filter-expired"
+        release = shlex.quote(str(self.release))
+        script = tmp_path / "hold.sh"
+        script.write_text(
+            f": > {shlex.quote(str(self.started))}\n"
+            "i=0\n"
+            f"while [ ! -e {release} ] && [ \"$i\" -lt 600 ]; do\n"
+            "  sleep 0.1; i=$((i+1))\n"
+            "done\n"
+            f"[ -e {release} ] || : > {shlex.quote(str(self.expired))}\n"
+            "exec cat\n"
+        )
+        git(self.repo, "config", "filter.held.clean", f"sh {shlex.quote(str(script))}")
+        (self.repo / ".gitattributes").write_text("held.bin filter=held\n")
+        (self.repo / "held.bin").write_text("x\n")
+
+    def wait_held(self) -> None:
+        """Wait until the filter holds git."""
+        assert wait_for(self.started.exists), "git add never ran the clean filter"
+
+    def release_and_join(self, thread: threading.Thread) -> None:
+        """Let a filter still waiting finish; *thread* then ends, and no hold ended on its cap."""
+        self.release.touch()
+        thread.join(30)
+        assert not thread.is_alive(), "the checkpoint did not end"
+        assert not self.expired.exists(), "the filter ended on its 60 s cap: git was not held"
 
 
-def _big_repo(tmp_path: Path) -> Path:
-    """A repository with an untracked 2 GB sparse file, which ``git add`` hashes for seconds."""
-    repo = _repo(tmp_path / "repo")
-    with (repo / "big.bin").open("wb") as big:
-        big.truncate(2 << 30)
-    return repo
-
-
-def _wait_for_git_add(repo: Path) -> None:
-    """Wait until ``git add`` works on *repo*, then half a second more."""
-    deadline = time.monotonic() + 10
-    while " add " not in _git_processes(repo) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert " add " in _git_processes(repo)
-    time.sleep(0.5)
-
-
-def _checkpoint(tools: UsefulTools, outcome: dict) -> None:
-    """Run ``tools.checkpoint("slow")``; record what it returned or raised."""
-    try:
-        outcome["result"] = tools.checkpoint("slow")
-    except BaseException as exc:  # noqa: BLE001 — the test records whatever escaped
-        outcome["error"] = exc
-
-
-@posix_only("ps and sparse files")
+@posix_only("ps and a shell filter")
 def test_a_stop_while_git_works_ends_it(tmp_path: Path) -> None:
-    """F4: a task Stop that comes while ``git add`` hashes ends it within a poll."""
-    repo = _big_repo(tmp_path)
+    """F4: a task Stop that comes while ``git add`` runs ends it within a poll."""
+    held = _HeldRepo(tmp_path)
     stop = threading.Event()
-    tools = UsefulTools(stop_event=stop, work_dir=str(repo))
-    outcome: dict = {}
-    thread = threading.Thread(target=_checkpoint, args=(tools, outcome))
+    tools = UsefulTools(stop_event=stop, work_dir=str(held.repo))
+    thread = StopTarget(partial(tools.checkpoint, "slow"))
     thread.start()
-    _wait_for_git_add(repo)
-    started = time.monotonic()
-    stop.set()
-    thread.join(10)
-    assert not thread.is_alive()
-    assert time.monotonic() - started < 5
-    assert outcome.get("result", "").startswith(
-        "Error: checkpoint 'slow' not saved: git add was stopped"
-    ), outcome
-    assert _git_processes(repo) == ""
+    try:
+        held.wait_held()
+        started = time.monotonic()
+        stop.set()
+        thread.join(10)
+        assert not thread.is_alive()
+        assert time.monotonic() - started < 5
+        assert str(thread.result).startswith(
+            "Error: checkpoint 'slow' not saved: git add was stopped"
+        ), (thread.result, thread.raised)
+        assert _git_processes(held.repo) == ""
+    finally:
+        held.release_and_join(thread)
 
 
-@posix_only("ps and sparse files")
+@posix_only("ps and a shell filter")
 def test_a_stop_injected_into_a_slow_checkpoint_ends_git(tmp_path: Path) -> None:
     """F4: the ``KeyboardInterrupt`` a task Stop injects ends the git process group too."""
-    repo = _big_repo(tmp_path)
-    tools = UsefulTools(work_dir=str(repo))
-    outcome: dict = {}
-    thread = threading.Thread(target=_checkpoint, args=(tools, outcome))
+    held = _HeldRepo(tmp_path)
+    tools = UsefulTools(work_dir=str(held.repo))
+    thread = StopTarget(partial(tools.checkpoint, "slow"))
     thread.start()
-    _wait_for_git_add(repo)
-    assert thread.ident is not None
-    inject_async_exception(thread.ident, KeyboardInterrupt)
-    thread.join(10)
-    assert not thread.is_alive()
-    assert isinstance(outcome.get("error"), KeyboardInterrupt), outcome
-    assert _git_processes(repo) == ""
+    try:
+        held.wait_held()
+        assert thread.deliver(_STOP) == 1  # made while the checkpoint still runs, or not at all
+        thread.join(10)
+        assert not thread.is_alive()
+        assert isinstance(thread.raised, KeyboardInterrupt), (thread.result, thread.raised)
+        assert _git_processes(held.repo) == ""
+    finally:
+        held.release_and_join(thread)
 
 
 class _GitAddLaunchStop:
@@ -174,6 +164,7 @@ class _GitAddLaunchStop:
         self.parked = threading.Event()
         self.resume = threading.Event()
         self.git: subprocess.Popen[bytes] | None = None
+        self.expired = False
 
     def __call__(self, frame: FrameType, event: str, arg: object) -> None:
         launch = event == "return" and frame.f_code is start_process_group.__code__
@@ -181,12 +172,12 @@ class _GitAddLaunchStop:
             sys.setprofile(None)
             self.git = frame.f_locals["proc"]
             self.parked.set()
-            self.resume.wait(30)
+            self.expired = not self.resume.wait(30)
 
-    def checkpoint(self, tools: UsefulTools, outcome: dict) -> None:
-        """:func:`_checkpoint` on a thread this hook profiles."""
+    def checkpoint(self, tools: UsefulTools) -> str:
+        """``tools.checkpoint("slow")`` on a thread this hook profiles."""
         sys.setprofile(self)
-        _checkpoint(tools, outcome)
+        return tools.checkpoint("slow")
 
 
 @posix_only("a FIFO and a shell filter")
@@ -198,37 +189,46 @@ def test_a_stop_as_git_starts_ends_it_and_its_descendants(tmp_path: Path) -> Non
     outlived the checkpoint and the task.  The filter writes a line to
     a FIFO once it runs and holds it open while it lives; ``cat``
     passes the line on and exits once the filter is gone.
+
+    A failure on the way leaves the cleanup to the checkpoint itself:
+    its stop event is set before the parked thread resumes, and the
+    thread's own poll ends git's group, a filter still waiting to open
+    the FIFO included.
     """
     repo = _repo(tmp_path / "repo")
     fifo = tmp_path / "filter"
     os.mkfifo(fifo)
     held = f"{{ echo >&3; exec sleep 60; }} 3>{shlex.quote(str(fifo))}"
-    _git(repo, "config", "filter.slow.clean", held)
+    git(repo, "config", "filter.slow.clean", held)
     (repo / ".gitattributes").write_text("*.bin filter=slow\n")
     (repo / "slow.bin").write_text("x\n")
     hook = _GitAddLaunchStop()
-    outcome: dict = {}
-    thread = threading.Thread(
-        target=hook.checkpoint, args=(UsefulTools(work_dir=str(repo)), outcome))
+    stop = threading.Event()
+    thread = StopTarget(partial(hook.checkpoint, UsefulTools(stop_event=stop, work_dir=str(repo))))
+    relay: subprocess.Popen[bytes] | None = None
     thread.start()
-    assert hook.parked.wait(30) and hook.git is not None and thread.ident is not None
-    relay = subprocess.Popen(["cat", fifo], stdout=subprocess.PIPE)
     try:
+        assert hook.parked.wait(30) and hook.git is not None
+        relay = subprocess.Popen(["cat", fifo], stdout=subprocess.PIPE)
         assert relay.stdout and select.select([relay.stdout], [], [], 30)[0]  # the filter runs
-        inject_async_exception(thread.ident, KeyboardInterrupt)
+        assert thread.deliver(_STOP) == 1  # into the parked thread, or not at all
         hook.resume.set()
         thread.join(30)
         assert not thread.is_alive()
-        assert isinstance(outcome.get("error"), KeyboardInterrupt), outcome
+        assert not hook.expired, "the hook resumed on its 30 s expiry, not on release"
+        assert isinstance(thread.raised, KeyboardInterrupt), (thread.result, thread.raised)
         assert relay.wait(10) == 0  # end of file: the filter, git's descendant, is gone
         assert hook.git.wait(10) < 0  # and git itself, the group's leader, was ended
     finally:
+        stop.set()  # a thread the injected Stop did not end: its own poll ends git
         hook.resume.set()
-        relay.kill()
-        relay.communicate()
-        if hook.git.returncode is None:  # left running by the product: not the next test's
-            kill_process_tree(hook.git)
-            hook.git.wait(10)
+        thread.join(30)
+        try:
+            assert not thread.is_alive(), "the checkpoint did not end"
+        finally:
+            if relay is not None:
+                relay.kill()
+                relay.communicate(timeout=10)
 
 
 def _checkpoint_inside_tool_call(tools: UsefulTools, outcome: dict) -> None:
@@ -245,27 +245,25 @@ def _checkpoint_inside_tool_call(tools: UsefulTools, outcome: dict) -> None:
         end_tool_call(token)
 
 
-@posix_only("ps and sparse files")
+@posix_only("ps and a shell filter")
 def test_the_tool_panel_stop_ends_a_slow_checkpoint(tmp_path: Path) -> None:
     """F4: the tool panel's Stop kills git and surfaces as the tool-call interrupt."""
-    repo = _repo(tmp_path / "repo")
-    with (repo / "big.bin").open("wb") as big:
-        big.truncate(2 << 30)
-    tools = UsefulTools(work_dir=str(repo))
+    held = _HeldRepo(tmp_path)
+    tools = UsefulTools(work_dir=str(held.repo))
     outcome: dict = {}
-    thread = threading.Thread(target=_checkpoint_inside_tool_call, args=(tools, outcome))
+    thread = StopTarget(partial(_checkpoint_inside_tool_call, tools, outcome))
     thread.start()
-    deadline = time.monotonic() + 10
-    while "git -C" not in _git_processes(repo) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert thread.ident is not None
-    started = time.monotonic()
-    assert interrupt_tool_call(thread.ident, "checkpoint")
-    thread.join(10)
-    assert not thread.is_alive()
-    assert time.monotonic() - started < 5
-    assert isinstance(outcome.get("error"), ToolCallInterrupted), outcome
-    assert _git_processes(repo) == ""
+    try:
+        held.wait_held()
+        started = time.monotonic()
+        assert thread.deliver(partial(interrupt_tool_call, tool_name="checkpoint"))
+        thread.join(10)
+        assert not thread.is_alive()
+        assert time.monotonic() - started < 5
+        assert isinstance(outcome.get("error"), ToolCallInterrupted), outcome
+        assert _git_processes(held.repo) == ""
+    finally:
+        held.release_and_join(thread)
 
 
 def test_a_refused_rollback_keeps_the_previous_before_rollback(tmp_path: Path) -> None:

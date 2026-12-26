@@ -18,11 +18,13 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import threading
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from kiss.agents.seas.base.base_sea import ChannelSea
+from kiss.agents.third_party_agents._account_inbox import sign_in_change
 from kiss.agents.third_party_agents._channel_agent_utils import (
     BaseChannelAgent,
     ChannelConfig,
@@ -128,6 +130,7 @@ class SMSChannelBackend(ToolMethodBackend):
     def __init__(self) -> None:
         self._client: Any = None
         self._from_number: str = ""
+        self._sender_lock = threading.Lock()
         self._connection_info: str = ""
 
     def connect(self) -> bool:
@@ -139,14 +142,28 @@ class SMSChannelBackend(ToolMethodBackend):
         try:
             from twilio.rest import Client
 
-            self._client = Client(cfg["account_sid"], cfg["auth_token"])
-            self._from_number = cfg["from_number"]
+            self._publish(Client(cfg["account_sid"], cfg["auth_token"]), cfg["from_number"])
             self._client.api.accounts(cfg["account_sid"]).fetch()
             self._connection_info = f"Authenticated with Twilio account {cfg['account_sid']}"
             return True
         except Exception as e:
             self._connection_info = f"Twilio auth failed: {e}"
             return False
+
+    def _sender(self) -> tuple[Any, str]:
+        """Return the Twilio client and the number it sends from, as one pair.
+
+        :meth:`_publish` replaces both under the same lock, so one
+        account's client never goes with another account's number.
+        """
+        with self._sender_lock:
+            return self._client, self._from_number
+
+    def _publish(self, client: Any, from_number: str) -> None:
+        """Make *client* and *from_number* the pair :meth:`_sender` returns, as one step."""
+        with self._sender_lock:
+            self._client = client
+            self._from_number = from_number
 
     def poll_messages(
         self, channel_id: str, oldest: str, limit: int = 10
@@ -180,12 +197,13 @@ class SMSChannelBackend(ToolMethodBackend):
             Tuple of (messages oldest first, updated cursor); ``([],
             oldest)`` when Twilio could not be asked.
         """
-        if not self._client:  # pragma: no branch
+        client, from_number = self._sender()
+        if not client:  # pragma: no branch
             return [], oldest
         try:
             cursor, _, before = oldest.partition("/")
             after, seen = _split_cursor(cursor)
-            kwargs: dict[str, Any] = {"to": self._from_number, "limit": limit}
+            kwargs: dict[str, Any] = {"to": from_number, "limit": limit}
             if channel_id:
                 kwargs["from_"] = channel_id
             if after:
@@ -193,7 +211,7 @@ class SMSChannelBackend(ToolMethodBackend):
                 kwargs["date_sent_after"] = datetime.fromtimestamp(after, UTC)
             if before:
                 kwargs["date_sent_before"] = datetime.fromtimestamp(float(before), UTC)
-            listed = self._client.messages.list(**kwargs)
+            listed = client.messages.list(**kwargs)
             messages: list[dict[str, Any]] = []
             for msg in reversed(listed):
                 if msg.date_sent is None:
@@ -229,8 +247,9 @@ class SMSChannelBackend(ToolMethodBackend):
 
     def send_message(self, channel_id: str, text: str, thread_ts: str = "") -> None:
         """Send an SMS."""
-        if self._client:  # pragma: no branch
-            self._client.messages.create(to=channel_id, from_=self._from_number, body=text)
+        client, from_number = self._sender()
+        if client:  # pragma: no branch
+            client.messages.create(to=channel_id, from_=from_number, body=text)
 
     def is_from_bot(self, msg: dict[str, Any]) -> bool:
         """Check if message is from the bot's number."""
@@ -246,9 +265,10 @@ class SMSChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status and message SID.
         """
-        assert self._client is not None
+        client, from_number = self._sender()
+        assert client is not None
         try:
-            msg = self._client.messages.create(to=to, from_=self._from_number, body=body)
+            msg = client.messages.create(to=to, from_=from_number, body=body)
             return json.dumps({"ok": True, "sid": msg.sid, "status": msg.status})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -264,10 +284,11 @@ class SMSChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status and message SID.
         """
-        assert self._client is not None
+        client, from_number = self._sender()
+        assert client is not None
         try:
-            msg = self._client.messages.create(
-                to=to, from_=self._from_number, body=body, media_url=[media_url]
+            msg = client.messages.create(
+                to=to, from_=from_number, body=body, media_url=[media_url]
             )
             return json.dumps({"ok": True, "sid": msg.sid})
         except Exception as e:
@@ -408,11 +429,11 @@ class SMSChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status and message SID.
         """
-        assert self._client is not None
+        client, from_number = self._sender()
+        assert client is not None
         try:
             to_wa = to if to.startswith("whatsapp:") else f"whatsapp:{to}"
-            from_wa = f"whatsapp:{self._from_number}"
-            msg = self._client.messages.create(to=to_wa, from_=from_wa, body=body)
+            msg = client.messages.create(to=to_wa, from_=f"whatsapp:{from_number}", body=body)
             return json.dumps({"ok": True, "sid": msg.sid})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -428,9 +449,10 @@ class SMSChannelBackend(ToolMethodBackend):
         Returns:
             JSON string with ok status and call SID.
         """
-        assert self._client is not None
+        client, from_number = self._sender()
+        assert client is not None
         try:
-            call = self._client.calls.create(to=to, from_=self._from_number, url=url, method=method)
+            call = client.calls.create(to=to, from_=from_number, url=url, method=method)
             return json.dumps({"ok": True, "sid": call.sid, "status": call.status})
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})
@@ -524,8 +546,8 @@ class SMSAgent(BaseChannelAgent):
             try:
                 from twilio.rest import Client
 
-                self._backend._client = Client(cfg["account_sid"], cfg["auth_token"])
-                self._backend._from_number = cfg.get("from_number", "")
+                client = Client(cfg["account_sid"], cfg["auth_token"])
+                self._backend._publish(client, cfg.get("from_number", ""))
             except Exception:
                 pass
 
@@ -588,15 +610,15 @@ class SMSAgent(BaseChannelAgent):
 
                 client = Client(account_sid.strip(), auth_token.strip())
                 client.api.accounts(account_sid.strip()).fetch()
-                agent._backend._client = client
-                agent._backend._from_number = from_number.strip()
-                _config.save(
-                    {
-                        "account_sid": account_sid.strip(),
-                        "auth_token": auth_token.strip(),
-                        "from_number": from_number.strip(),
-                    }
-                )
+                with sign_in_change(_config):  # saved, then published, as one step
+                    _config.save(
+                        {
+                            "account_sid": account_sid.strip(),
+                            "auth_token": auth_token.strip(),
+                            "from_number": from_number.strip(),
+                        }
+                    )
+                    agent._backend._publish(client, from_number.strip())
                 return json.dumps({"ok": True, "message": "Twilio credentials saved."})
             except Exception as e:
                 return json.dumps({"ok": False, "error": str(e)})
@@ -607,9 +629,9 @@ class SMSAgent(BaseChannelAgent):
             Returns:
                 Status message.
             """
-            _config.clear()
-            agent._backend._client = None
-            agent._backend._from_number = ""
+            with sign_in_change(_config):
+                _config.clear()
+                agent._backend._publish(None, "")
             return "SMS authentication cleared."
 
         return [check_sms_auth, authenticate_sms, clear_sms_auth]
@@ -624,8 +646,7 @@ def _make_backend() -> SMSChannelBackend:
         sys.exit(1)
     from twilio.rest import Client
 
-    backend._client = Client(cfg["account_sid"], cfg["auth_token"])
-    backend._from_number = cfg.get("from_number", "")
+    backend._publish(Client(cfg["account_sid"], cfg["auth_token"]), cfg.get("from_number", ""))
     return backend
 
 

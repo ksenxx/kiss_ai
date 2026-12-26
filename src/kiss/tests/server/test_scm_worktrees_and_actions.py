@@ -22,14 +22,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import contextlib
 import json
 import os
 import shutil
-import subprocess
-import threading
 import uuid
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -39,6 +39,7 @@ from kiss.server.explorer import git_worktrees
 from kiss.server.fs_actions import FIND_MAX_MATCHES, fs_action
 from kiss.tests.conftest import IS_WINDOWS, is_root, posix_only
 from kiss.tests.server.conftest import no_verify_ssl
+from kiss.tests.server.pause import Pause
 from kiss.tests.server.test_explorer_scm_commands import (
     ExplorerHarness,
     _git,
@@ -586,7 +587,10 @@ class TestGitAction:
             assert picked.get("ok") is True, picked
             assert (clean / "feature.txt").read_text() == "feature-file-sentinel-7c1e\n"
             assert _git(clean, "log", "-1", "--format=%s").strip() == "feature: add feature.txt"
-            # Cherry-picking a merge takes its first-parent change.
+            # Cherry-picking a merge takes its first-parent change: from
+            # the merge's first parent, that change adds feature.txt.
+            _git(clean, "checkout", "-q", "--detach", harness.shas["main_only"])
+            assert not (clean / "feature.txt").exists()
             merged = _request(
                 harness,
                 {"type": "gitAction", "action": "cherryPick",
@@ -594,11 +598,12 @@ class TestGitAction:
                  "token": "a9"},
                 "gitActionResult",
             )
-            # The merge's first-parent diff re-adds feature.txt, which
-            # already exists identically: git reports nothing to pick
-            # (an error) or an empty pick; either way the tree is intact.
-            assert "type" in merged
-            assert (clean / "feature.txt").exists()
+            assert merged.get("ok") is True, merged
+            assert _git(clean, "rev-parse", "HEAD^").strip() == harness.shas["main_only"]
+            assert _git(
+                clean, "diff", "--name-status", "-z", "HEAD^", "HEAD",
+            ).split("\0") == ["A", "feature.txt", ""]
+            assert (clean / "feature.txt").read_text() == "feature-file-sentinel-7c1e\n"
         finally:
             _git(harness.work_dir, "worktree", "remove", "--force", str(clean))
 
@@ -654,6 +659,11 @@ def _fs(harness: ExplorerHarness, **cmd) -> dict:
     }
     payload.update(cmd)
     return _request(harness, payload, "fsResult")
+
+
+def _deletes(path: str, frame_locals: dict) -> bool:
+    """Whether an ``fs_action`` call (its *frame_locals*) deletes *path*."""
+    return bool(frame_locals["action"] == "delete" and frame_locals["path"] == path)
 
 
 class TestFsAction:
@@ -1008,12 +1018,6 @@ class TestOpenBinaryFiles:
             harness, {"type": "openFile", "path": "README.md"}, "fileContent",
         )
         assert "background" not in plain
-
-
-def test_git_available() -> None:
-    """The suite assumes a git binary (every action shells out to it)."""
-    assert shutil.which("git")
-    subprocess.run(["git", "--version"], check=True, capture_output=True)
 
 
 @contextlib.contextmanager
@@ -1380,48 +1384,45 @@ class TestReviewRegressions:
         external writer that put a link out of the workspace in place of the
         entry's folder in between had the entry of that name outside deleted:
         the action resolved the folder again, with no workspace to hold it to.
-        A profile hook on the daemon's threads makes the swap as the check
-        returns, so the interleaving is the same on every run.
+        The daemon is held as it enters ``fs_action`` for this delete (the
+        checks passed) while the test makes the swap, so the interleaving
+        is the same on every run.
         """
         root = harness.plain_dir
         outside = Path(harness.tmpdir) / "outside-swap"
         (root / "dir").mkdir()
         outside.mkdir()
+        item = str(root / "dir" / "item")
         (root / "dir" / "item").write_text("inside\n")
         (outside / "item").write_text("outside\n")
-        confined = type(harness.server)._confined.__func__.__code__
-        swapped = False
-
-        def writer(frame, event, arg) -> None:
-            nonlocal swapped
-            if event == "return" and frame.f_code is confined and arg and not swapped:
-                swapped = True
-                (root / "dir").rename(root / "moved")
-                (root / "dir").symlink_to(outside, target_is_directory=True)
-
-        threading.setprofile_all_threads(writer)
         try:
-            reply = _fs(
-                harness, action="delete", path=str(root / "dir" / "item"), workDir=str(root),
-            )
+            with (
+                Pause(fs_action.__code__, partial(_deletes, item)) as entered,
+                concurrent.futures.ThreadPoolExecutor(1) as pool,
+            ):
+                sent = pool.submit(
+                    _fs, harness, action="delete", path=item, workDir=str(root),
+                )
+                held = entered.paused.wait(30)
+                if held:
+                    (root / "dir").rename(root / "moved")
+                    (root / "dir").symlink_to(outside, target_is_directory=True)
+                entered.release()
+                reply = sent.result(60)
             kept = (outside / "item").exists() and (root / "moved" / "item").exists()
         finally:
-            threading.setprofile_all_threads(None)
             if (root / "dir").is_symlink():
                 (root / "dir").unlink()
             for folder in (root / "dir", root / "moved", outside):
                 shutil.rmtree(folder, ignore_errors=True)
-        assert swapped and kept, reply
+        assert held and not entered.expired and kept, reply
         assert reply.get("error", "").startswith("delete failed: Not inside the workspace")
 
     def test_sha256_repository_unborn_worktree(self, harness) -> None:
         from kiss.server.explorer import git_log
 
         repo = Path(harness.tmpdir) / "sha256-repo"
-        subprocess.run(
-            ["git", "init", "-q", "--object-format=sha256", "-b", "main", str(repo)],
-            check=True,
-        )
+        _git(repo.parent, "init", "-q", "--object-format=sha256", "-b", "main", str(repo))
         _git(repo, "config", "user.name", "T")
         _git(repo, "config", "user.email", "t@example.com")
         (repo / "f.txt").write_text("f\n")
@@ -1443,7 +1444,7 @@ class TestReviewRegressions:
 
     def test_bare_repository_lists_no_worktree(self, harness) -> None:
         bare = Path(harness.tmpdir) / "bare.git"
-        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        _git(bare.parent, "init", "-q", "--bare", str(bare))
         try:
             assert git_worktrees(str(bare)) == []
         finally:

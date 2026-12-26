@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -28,7 +29,9 @@ from typing import Any
 import pytest
 
 from kiss.agents.sorcar.git_worktree import _git
+from kiss.core.processes import signal_unreaped_child
 from kiss.core.tool_interrupt import ToolCallInterrupted, inject_async_exception
+from kiss.tests.agents.sorcar.conftest import git
 from kiss.tests.server.conftest import init_repo
 
 pytestmark = pytest.mark.skipif(
@@ -38,29 +41,44 @@ pytestmark = pytest.mark.skipif(
 UNENCODABLE = "bad\ud800message"  # a lone high surrogate: no UTF-8 form, not an escape
 
 
-def _live_gits(marker: Path) -> list[int]:
-    """Pids of running (not zombie) processes whose command line names *marker*."""
+def _live_gits(repo: Path) -> list[int]:
+    """Pids of this process's running (not zombie) children that are ``_git``'s git in *repo*.
+
+    The whole argv must match exactly (the executable, its
+    ``-c core.quotepath=false``, ``-C <repo>`` and the ``hash-object --stdin``
+    every test here runs), so no other child of the test process, not even
+    another git command on the same repo, is ever taken for one and killed.
+    """
+    wanted = b"\0".join([
+        b"git", b"-c", b"core.quotepath=false", b"-C", os.fsencode(repo),
+        b"hash-object", b"--stdin", b"",
+    ])
     found = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
         try:
             cmdline = Path(f"/proc/{entry}/cmdline").read_bytes()
-            state = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except (OSError, IndexError):
+            state, ppid = Path(f"/proc/{entry}/stat").read_bytes().rsplit(b")", 1)[1].split()[:2]
+        except (OSError, ValueError):
             continue  # exited while being read
-        if os.fsencode(str(marker)) in cmdline and state != "Z":
+        if int(ppid) == os.getpid() and state != b"Z" and cmdline == wanted:
             found.append(int(entry))
     return found
 
 
 def _kill_all(pids: list[int]) -> None:
-    """Kill what a broken ``_git`` left behind, so a failing run leaves no stray git."""
+    """Kill and reap what a broken ``_git`` left behind, so a failing run leaves no stray git.
+
+    Each pid is an unreaped child of this process, so it names that git
+    until it is reaped here; one another thread reaped first is skipped.
+    """
     for pid in pids:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if signal_unreaped_child(pid, signal.SIGKILL):
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
 
 
 class _StopOncePrepared:
@@ -94,8 +112,20 @@ def test_valid_input_still_reaches_git(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     result = _git("hash-object", "--stdin", cwd=repo, input="hello\n")
     assert result.returncode == 0
-    assert result.stdout.strip() == "ce013625030ba8dba906f756967f9e9ca394464a"
+    (tmp_path / "hello.txt").write_bytes(b"hello\n")
+    assert result.stdout.strip() == git(repo, "hash-object", str(tmp_path / "hello.txt")).strip()
     assert _live_gits(repo) == []
+    # The matcher sees such a git while it waits for its stdin (Popen
+    # returns once the child has exec'd git).
+    waiting = subprocess.Popen(
+        ["git", "-c", "core.quotepath=false", "-C", str(repo), "hash-object", "--stdin"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        assert _live_gits(repo) == [waiting.pid]
+    finally:
+        waiting.communicate(b"", timeout=30)
 
 
 def test_unencodable_input_starts_no_git(tmp_path: Path) -> None:

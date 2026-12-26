@@ -127,6 +127,24 @@ def _run(
     return agent
 
 
+def _job_threads() -> set[threading.Thread]:
+    """The dispatch job threads of this process (``new_agent_job`` names them)."""
+    return {t for t in threading.enumerate() if t.name.startswith("agent-job-")}
+
+
+def _unsettled_job_threads(earlier: set[threading.Thread], timeout: float) -> list[str]:
+    """Join the job threads started since *earlier*; return the names of those still alive.
+
+    ``kill_jobs_of`` forgets a job that outlives the end-of-run grace, so
+    the thread that settles its late spend into the row is found by name.
+    """
+    deadline = time.monotonic() + timeout
+    threads = _job_threads() - earlier
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    return sorted(thread.name for thread in threads if thread.is_alive())
+
+
 def _wait_for_row_cost(task_id: str, at_least: float, timeout: float = 10.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     while True:
@@ -148,10 +166,16 @@ def test_job_settling_after_the_row_was_saved_is_added_to_the_row(
     spend, and only then does the job thread settle.  A caller without
     a server printer (a CLI run) has a row all the same: its late spend
     used to go to the in-memory ledger only, which nothing reads again.
+    The late job's thread is joined before the stand-ins close, on a
+    failing run too, so it never writes a row after ``env`` restored
+    the history database.
     """
+    earlier = _job_threads()
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
     monkeypatch.setenv("KISS_DISABLE_TASK_CLASSIFIER", "1")
     monkeypatch.setattr(agent_dispatch, "_JOB_END_GRACE_SECONDS", 0.2)
+    script = env.repo / "helper.py"
+    script.write_text(_HELPER_SEA)
     confirm_gate = threading.Event()
     daemon = _StopConfirmingDaemon(confirm_delay=0.5, confirm_gate=confirm_gate, stopped_result={
         "type": "result", "taskId": "task-stopped-1", "success": False,
@@ -159,8 +183,6 @@ def test_job_settling_after_the_row_was_saved_is_added_to_the_row(
         "total_tokens": _STOPPED_TOKENS, "step_count": _STOPPED_STEPS,
     })
     monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
-    script = env.repo / "helper.py"
-    script.write_text(_HELPER_SEA)
     _RunAgentThenFinishHandler.requests = 0
     _RunAgentThenFinishHandler.script = str(script)
     srv, url = _start_server(_RunAgentThenFinishHandler)
@@ -179,9 +201,15 @@ def test_job_settling_after_the_row_was_saved_is_added_to_the_row(
         row = _wait_for_row_cost(task_id, own_cost + _STOPPED_COST - 1e-6)
     finally:
         confirm_gate.set()
-        agent_dispatch.kill_jobs_of(None)
+        unsettled = _unsettled_job_threads(earlier, 10.0)
         srv.shutdown()
+        srv.server_close()
         daemon.close()
+        # A job still unsettled lost its daemon just now and ends: a failing
+        # run, which never reaches the assertion below, leaves none running.
+        left_running = _unsettled_job_threads(earlier, 10.0)
+        assert not left_running, f"job threads outlived the stand-ins by 10s: {left_running}"
+    assert not unsettled, f"job threads still settling after 10s: {unsettled}"
     assert row["cost"] == pytest.approx(own_cost + _STOPPED_COST, abs=1e-6), row
     assert row["tokens"] == own_tokens + _STOPPED_TOKENS
     assert row["steps"] == own_steps + _STOPPED_STEPS
@@ -207,10 +235,10 @@ def test_child_finishing_during_the_run_publishes_the_folded_totals(
     """
     monkeypatch.setattr(cron_agent, "_daemon_endpoint_file", None)
     monkeypatch.setenv("KISS_DISABLE_TASK_CLASSIFIER", "1")
-    daemon = _SlowFinishDaemon(delay=0.2)  # result: $0.0100 / 5 tokens / 1 step
-    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
     script = env.repo / "helper.py"
     script.write_text(_HELPER_SEA)
+    daemon = _SlowFinishDaemon(delay=0.2)  # result: $0.0100 / 5 tokens / 1 step
+    monkeypatch.setenv("KISS_SORCAR_LOCAL", str(daemon.endpoint_file))
     _WaitingRunAgentHandler.requests = 0
     _WaitingRunAgentHandler.script = str(script)
     srv, url = _start_server(_WaitingRunAgentHandler)
@@ -218,8 +246,8 @@ def test_child_finishing_during_the_run_publishes_the_folded_totals(
     try:
         agent = _run(env, printer, url)
     finally:
-        agent_dispatch.kill_jobs_of(None)
         srv.shutdown()
+        srv.server_close()
         daemon.close()
     task_id = agent.last_task_id
     row = _row(task_id)
@@ -268,17 +296,17 @@ def test_charge_racing_the_final_save_is_never_lost(
     printer = CapturePrinter()
     agent = ChatSorcarAgent("late-dispatch-race")
     charged = threading.Event()
+    cancelled = threading.Event()
 
     def charge_when_the_run_ends() -> None:
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
+        # Charges only on seeing the trigger; never after the test gave up.
+        while not cancelled.wait(0.001):
             with printer._capture_lock:
                 types = [e.get("type") for e in printer.captured]
             if "result" in types and types[-1] == "usage_info":
-                break
-            time.sleep(0.001)
-        printer.charge_task_usage(agent, agent.last_task_id, 2.0, 20, 2)
-        charged.set()
+                printer.charge_task_usage(agent, agent.last_task_id, 2.0, 20, 2)
+                charged.set()
+                return
 
     charger = threading.Thread(target=charge_when_the_run_ends, daemon=True)
     charger.start()
@@ -298,9 +326,12 @@ def test_charge_racing_the_final_save_is_never_lost(
             model_config={"base_url": url, "api_key": "test-key"},
         )
         assert charged.wait(30.0), "the charge never fired"
-        charger.join(5.0)
     finally:
+        cancelled.set()
+        charger.join(5.0)
         srv.shutdown()
+        srv.server_close()
+    assert not charger.is_alive(), "the charger outlived the test"
     task_id = agent.last_task_id
     row = _row(task_id)
     budget, tokens, steps = agent.usage_snapshot()

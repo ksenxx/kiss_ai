@@ -11,33 +11,40 @@ analyzer correctly identifies redundant tests at the method level.
 import os
 import subprocess
 import sys
-import tempfile
+from pathlib import Path
+
+import coverage
 
 from kiss.scripts.redundancy_analyzer import _method_name, analyze_redundancy
 
+# What the pytest running this module is told through its environment, which the nested
+# pytest must not inherit: options that deselect its tests, or no plugin autoload (no
+# pytest-cov).
+_PYTEST_CONTROLS = ("PYTEST_ADDOPTS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_PLUGINS")
 
-def _create_coverage_db(test_code: str, source_code: str) -> str:
-    """Create a real coverage database with dynamic contexts.
+
+def _create_coverage_db(folder: Path, test_code: str, source_code: str) -> str:
+    """Run *test_code* in *folder* under pytest-cov with dynamic contexts.
 
     Returns the path to the .coverage file.
     """
-    tmpdir = tempfile.mkdtemp()
-    source_file = os.path.join(tmpdir, "source_mod.py")
-    test_file = os.path.join(tmpdir, "test_source.py")
-    cov_file = os.path.join(tmpdir, ".coverage")
-
-    with open(source_file, "w") as f:
-        f.write(source_code)
-
-    with open(test_file, "w") as f:
-        f.write(test_code)
-
+    (folder / "source_mod.py").write_text(source_code)
+    (folder / "test_source.py").write_text(test_code)
+    cov_file = folder / ".coverage"
+    env = {name: value for name, value in os.environ.items() if name not in _PYTEST_CONTROLS}
+    # The sys.monitoring core, coverage's default on this Python, records a line only the
+    # first time any test runs it, so every later context would come out empty.
+    env["COVERAGE_CORE"] = "ctrace"
     result = subprocess.run(
         [
             sys.executable,  # the venv interpreter; a bare "python" has no pytest on Windows
             "-m",
             "pytest",
-            test_file,
+            "test_source.py",
+            "-p",
+            "no:cacheprovider",
+            "-o",
+            "addopts=",
             "--cov=source_mod",
             "--cov-branch",
             "--cov-context=test",
@@ -46,16 +53,23 @@ def _create_coverage_db(test_code: str, source_code: str) -> str:
         ],
         capture_output=True,
         text=True,
-        cwd=tmpdir,
-        env={**os.environ, "COVERAGE_FILE": cov_file},
-        timeout=30,
+        cwd=folder,
+        env={**env, "COVERAGE_FILE": str(cov_file)},
+        timeout=60,
     )
     assert result.returncode == 0, f"Tests failed:\n{result.stdout}\n{result.stderr}"
-    assert os.path.exists(cov_file), f"Coverage file not created at {cov_file}"
+    assert cov_file.exists(), f"Coverage file not created at {cov_file}"
+    return str(cov_file)
+
+
+def _empty_coverage_db(folder: Path) -> str:
+    """Write a coverage database that measured nothing, for the LCOV-only cases."""
+    cov_file = str(folder / ".coverage")
+    coverage.CoverageData(basename=cov_file).write()
     return cov_file
 
 
-def test_lcov_typescript_and_javascript_coverage_redundancy():
+def test_lcov_typescript_and_javascript_coverage_redundancy(tmp_path: Path) -> None:
     """LCOV records for *.ts/*.js files participate in redundancy.
 
     ``test_subset`` covers a strict subset of the lines and branches
@@ -64,13 +78,8 @@ def test_lcov_typescript_and_javascript_coverage_redundancy():
     as redundant even though no Python source file is involved beyond
     the empty .coverage database.
     """
-    tmpdir = tempfile.mkdtemp()
-    cov_file = _create_coverage_db(
-        source_code="x = 1\n",
-        test_code="def test_noop():\n    assert True\n",
-    )
-
-    lcov_path = os.path.join(tmpdir, "browser.info")
+    cov_file = _empty_coverage_db(tmp_path)
+    lcov_path = tmp_path / "browser.info"
     with open(lcov_path, "w") as f:
         f.write(
             "TN:test_superset\n"
@@ -99,26 +108,21 @@ def test_lcov_typescript_and_javascript_coverage_redundancy():
             "end_of_record\n"
         )
 
-    redundant = analyze_redundancy(cov_file, lcov_files=[lcov_path])
+    redundant = analyze_redundancy(cov_file, lcov_files=[str(lcov_path)])
     assert "test_subset" in redundant
     assert "test_superset" not in redundant
     assert "test_unique" not in redundant
 
 
-def test_lcov_not_taken_branches_and_unhit_lines_ignored():
+def test_lcov_not_taken_branches_and_unhit_lines_ignored(tmp_path: Path) -> None:
     """``DA:line,0``, ``BRDA:...,-`` and ``FNDA:0,name`` are not items.
 
     A test whose LCOV record contains only zero-hit / not-taken
-    entries contributes nothing to the analysis and is therefore
-    redundant.
+    entries has no items, so it is not a method of the analysis at
+    all and is never reported.
     """
-    tmpdir = tempfile.mkdtemp()
-    cov_file = _create_coverage_db(
-        source_code="x = 1\n",
-        test_code="def test_noop():\n    assert True\n",
-    )
-
-    lcov_path = os.path.join(tmpdir, "browser.info")
+    cov_file = _empty_coverage_db(tmp_path)
+    lcov_path = tmp_path / "browser.info"
     with open(lcov_path, "w") as f:
         f.write(
             "TN:test_real\n"
@@ -135,21 +139,15 @@ def test_lcov_not_taken_branches_and_unhit_lines_ignored():
             "end_of_record\n"
         )
 
-    redundant = analyze_redundancy(cov_file, lcov_files=[lcov_path])
-    assert "test_empty" not in set(redundant) - {"test_empty"}
+    redundant = analyze_redundancy(cov_file, lcov_files=[str(lcov_path)])
     assert "test_empty" not in redundant
     assert "test_real" not in redundant
 
 
-def test_lcov_default_test_name_from_filename():
+def test_lcov_default_test_name_from_filename(tmp_path: Path) -> None:
     """Records without a ``TN:`` use the LCOV file's stem as the name."""
-    tmpdir = tempfile.mkdtemp()
-    cov_file = _create_coverage_db(
-        source_code="x = 1\n",
-        test_code="def test_noop():\n    assert True\n",
-    )
-
-    lcov_path = os.path.join(tmpdir, "playwright_run.info")
+    cov_file = _empty_coverage_db(tmp_path)
+    lcov_path = tmp_path / "playwright_run.info"
     with open(lcov_path, "w") as f:
         f.write(
             "SF:/proj/src/handler.ts\n"
@@ -162,19 +160,17 @@ def test_lcov_default_test_name_from_filename():
             "end_of_record\n"
         )
 
-    redundant = analyze_redundancy(cov_file, lcov_files=[lcov_path])
+    redundant = analyze_redundancy(cov_file, lcov_files=[str(lcov_path)])
     assert "playwright_run" in redundant
     assert "other" not in redundant
 
 
-def test_the_smallest_method_goes_first_and_a_removal_keeps_the_next_one():
+def test_the_smallest_method_goes_first_and_a_removal_keeps_the_next_one(
+    tmp_path: Path,
+) -> None:
     """Equal-sized methods are taken by name; what they covered alone with a third keeps it."""
-    tmpdir = tempfile.mkdtemp()
-    cov_file = _create_coverage_db(
-        source_code="x = 1\n",
-        test_code="def test_noop():\n    assert True\n",
-    )
-    lcov_path = os.path.join(tmpdir, "browser.info")
+    cov_file = _empty_coverage_db(tmp_path)
+    lcov_path = tmp_path / "browser.info"
     covered = {"t_d": (2, 3), "t_c": (1, 2), "t_b": (1,), "t_a": (1,)}
     with open(lcov_path, "w") as f:
         for test, lines in covered.items():
@@ -182,36 +178,53 @@ def test_the_smallest_method_goes_first_and_a_removal_keeps_the_next_one():
             f.writelines(f"DA:{line},1\n" for line in lines)
             f.write("end_of_record\n")
 
-    redundant = analyze_redundancy(cov_file, lcov_files=[lcov_path])
+    redundant = analyze_redundancy(cov_file, lcov_files=[str(lcov_path)])
     # Line 1 is covered three times: t_a and t_b go, which leaves it to t_c alone.
     assert [test for test in redundant if test in covered] == ["t_a", "t_b"]
 
 
-def test_setup_teardown_arcs_grouped_with_method():
+def test_setup_teardown_arcs_grouped_with_method(tmp_path: Path) -> None:
     """Setup/teardown arcs are merged into the method's arc set.
 
-    This is the key fix: a method is only redundant if ALL its arcs
-    (from run + setup + teardown) are covered by other methods.
+    A method is only redundant if ALL its arcs (from run + setup +
+    teardown) are covered by other methods.  ``test_run`` shares its
+    run with ``test_add`` and its setup with ``test_positive``, and its
+    teardown alone takes the negative branch: grouped, it covers both
+    others and stays.  Phases analyzed apart would report ``|run`` or
+    ``|setup`` contexts; setup and teardown left out would keep
+    ``test_positive``.
     """
     source = """\
 def add(a, b):
     return a + b
+
+def sign(x):
+    if x > 0:
+        return 1
+    return -1
 """
     tests = """\
-from source_mod import add
+from source_mod import add, sign
 
-class TestWithSetup:
+class TestGrouped:
     def setup_method(self):
-        self.value = add(1, 2)
+        sign(1)
 
-    def test_value(self):
-        assert self.value == 3
+    def test_run(self):
+        assert add(1, 2) == 3
 
-def test_standalone():
+    def teardown_method(self):
+        sign(-1)
+
+def test_add():
     assert add(1, 2) == 3
+
+def test_positive():
+    assert sign(1) == 1
 """
-    cov_file = _create_coverage_db(tests, source)
+    cov_file = _create_coverage_db(tmp_path, tests, source)
     redundant = analyze_redundancy(cov_file)
+    assert redundant == ["test_source.py::test_add", "test_source.py::test_positive"]
     _verify_coverage_preserved(cov_file, redundant)
 
 

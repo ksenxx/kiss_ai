@@ -458,10 +458,16 @@ def test_cached_verdict_round_trips_per_tree_and_mode(
     assert check.cached_verdict("f1", True) is None
 
 
-def _save_verdicts(log: str, times: int) -> None:
-    """Save *times* verdicts of the tree ``f1`` that carry *log*."""
-    for _ in range(times):
-        check.save_verdict("f1", True, 0, log)
+# A check ending in another process: 300 saves of the tree ``f1`` into the cache argv[1]
+# names, each carrying the log argv[2].
+_SAVE_VERDICTS = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "from kiss.scripts import check\n"
+    "check.CACHE_FILE = Path(sys.argv[1])\n"
+    "for _ in range(300):\n"
+    "    check.save_verdict('f1', True, 0, sys.argv[2])\n"
+)
 
 
 @posix_only("Windows refuses the rename over a cache a reader holds open")
@@ -479,13 +485,24 @@ def test_checks_ending_together_each_publish_a_whole_verdict(
     os.link(cache, tmp_path / "earlier")
     check.save_verdict("f1", True, 0, logs[0])
     assert json.loads((tmp_path / "earlier").read_text())["exit_code"] == 1, "rewritten in place"
-    writers = [threading.Thread(target=_save_verdicts, args=(log, 300)) for log in logs]
-    for writer in writers:
-        writer.start()
-    seen = []
-    while any(writer.is_alive() for writer in writers):
-        seen.append(check.cached_verdict("f1", True))
-    assert all(verdict is not None and verdict["log"] in logs for verdict in seen)
+    # Writers in processes of their own, which name this cache and are killed at the
+    # deadline: a stuck save fails the test, and none outlives it to write anywhere else.
+    writers = [
+        subprocess.Popen([sys.executable, "-c", _SAVE_VERDICTS, str(cache), log])
+        for log in logs
+    ]
+    torn = 0
+    deadline = time.monotonic() + 120
+    try:
+        while any(w.poll() is None for w in writers) and time.monotonic() < deadline:
+            verdict = check.cached_verdict("f1", True)
+            torn += verdict is None or verdict["log"] not in logs
+    finally:
+        for writer in writers:
+            writer.kill()
+            writer.wait()
+    assert [w.returncode for w in writers] == [0, 0], "a verdict save never finished"
+    assert torn == 0, f"{torn} reads found no whole verdict"
     assert [entry.name for entry in cache.parent.iterdir()] == [cache.name], "staging files left"
     # A cache that cannot be replaced (a directory has its name) costs the save, not the check.
     cache.unlink()

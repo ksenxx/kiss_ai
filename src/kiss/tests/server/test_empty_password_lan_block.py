@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import ipaddress
 import json
 import shutil
 import socket
@@ -73,31 +72,30 @@ from kiss.server import sorcar as sorcar_api
 from kiss.server import web_server as ws_mod
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.conftest import posix_only
-from kiss.tests.server.conftest import FORWARDED_VISITOR, find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    FORWARDED_VISITOR,
+    find_free_port,
+    lan_ip,
+    no_verify_ssl,
+)
 
 _PASSWORD = "correct-horse-battery-staple"
 _PASSWORD2 = "a-different-password"
 _PASSWORD3 = "yet-another-password"
 
 
-def _lan_ip() -> str | None:
-    """Return a non-loopback IP of this machine, or None if it has none.
+# The probes go straight to the daemon: an ambient HTTPS_PROXY must not
+# carry them (the proxy, not the daemon, would answer).
+_DIRECT = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    urllib.request.HTTPSHandler(context=no_verify_ssl()),
+)
 
-    Uses the connected-UDP-socket trick (no packet is actually sent) to
-    learn the source address the OS would use for outbound traffic.
-    Connecting to that address from this same machine produces a real
-    TCP connection whose peer address is non-loopback — exactly what a
-    LAN client would look like to the server.
-    """
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("192.0.2.1", 9))  # TEST-NET-1; nothing is sent.
-            ip = str(sock.getsockname()[0])
-    except OSError:
-        return None
-    if ipaddress.ip_address(ip).is_loopback:
-        return None
-    return ip
+
+def _status_line(sock: socket.socket) -> str:
+    """Read the response status line from *sock* (up to its CRLF, at most 1 KiB)."""
+    with sock.makefile("rb") as reader:
+        return reader.readline(1024).rstrip(b"\r\n").decode()
 
 
 class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
@@ -110,11 +108,12 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
         if CONFIG_PATH.exists():
             self._orig_config = CONFIG_PATH.read_text()
         save_config({"remote_password": ""})
+        self._tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
         self._server = RemoteAccessServer(
             host="0.0.0.0",
             port=self._port,
-            work_dir=tempfile.mkdtemp(),
+            work_dir=str(self._tmp),
             use_tunnel=False,
         )
         await self._server.start_async()
@@ -131,7 +130,7 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
 
     def _require_lan_ip(self) -> str:
         """Return this machine's non-loopback IP or skip the test."""
-        ip = _lan_ip()
+        ip = lan_ip()
         if ip is None:
             self.skipTest("machine has no non-loopback interface")
         return ip
@@ -142,9 +141,7 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
 
         def fetch() -> int:
             try:
-                with urllib.request.urlopen(
-                    url, context=no_verify_ssl(), timeout=10,
-                ) as resp:
+                with _DIRECT.open(url, timeout=10) as resp:
                     return int(resp.status)
             except urllib.error.HTTPError as exc:
                 return int(exc.code)
@@ -169,7 +166,7 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
                         b"HEAD /api/jobs HTTP/1.1\r\n"
                         b"Host: kiss\r\n\r\n"
                     )
-                    return tls.recv(1024).split(b"\r\n")[0].decode()
+                    return _status_line(tls)
 
         return await asyncio.to_thread(probe)
 
@@ -181,7 +178,7 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
         password.
         """
         return await connect(
-            f"wss://{host}:{self._port}/ws", ssl=no_verify_ssl(),
+            f"wss://{host}:{self._port}/ws", ssl=no_verify_ssl(), proxy=None,
             additional_headers=FORWARDED_VISITOR if forwarded else None,
         )
 
@@ -236,7 +233,7 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
         def probe(host: str) -> str:
             with socket.create_connection((host, self._port), 10) as raw:
                 raw.sendall(request)
-                return raw.recv(4096).split(b"\r\n")[0].decode()
+                return _status_line(raw)
 
         self.assertIn("400", await asyncio.to_thread(probe, ip))
         self.assertIn("200", await asyncio.to_thread(probe, "127.0.0.1"))
@@ -332,7 +329,9 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
         :meth:`ServerApi.authenticate` bound to the running
         ``RemoteAccessServer`` — over a dedicated real TCP WebSocket
         from the LAN address with the password already empty: the gate
-        must fire before any credential frame is read.
+        must fire before any credential frame is read.  No frame is
+        sent, so only that gate can answer within the 5 s bound (the
+        post-receive check would wait 30 s for a frame).
         """
         ip = self._require_lan_ip()
         api = self._server._server_api
@@ -343,14 +342,7 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
 
         async with websockets.serve(handshake, "0.0.0.0", 0) as srv:
             port = srv.sockets[0].getsockname()[1]  # type: ignore[index]
-            async with connect(f"ws://{ip}:{port}/") as ws:
-                # The gate refuses the peer as soon as the handshake
-                # starts — possibly before this frame is sent, in which
-                # case the send fails on the already-closed socket.
-                with contextlib.suppress(Exception):
-                    await ws.send(
-                        json.dumps({"type": "auth", "password": ""})
-                    )
+            async with connect(f"ws://{ip}:{port}/", proxy=None) as ws:
                 raw = await asyncio.wait_for(ws.recv(), timeout=5)
                 self.assertEqual(json.loads(raw).get("type"), "error")
                 with self.assertRaises(
@@ -380,9 +372,7 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
         # it, and this test must not touch a real deployment's
         # cloudflared bookkeeping.
         orig_pidfile = ws_mod._CLOUDFLARED_PIDFILE
-        ws_mod._CLOUDFLARED_PIDFILE = (
-            Path(tempfile.mkdtemp()) / "cloudflared.pid"
-        )
+        ws_mod._CLOUDFLARED_PIDFILE = self._tmp / "cloudflared.pid"
         try:
             server.use_tunnel = True
             server._tunnel_proc = proc
@@ -419,7 +409,7 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
         ``cloudflared`` satisfies the identity check that guards the
         kill against recycled PIDs.
         """
-        tmp = Path(tempfile.mkdtemp())
+        tmp = self._tmp
         sleep_bin = shutil.which("sleep")
         assert sleep_bin is not None
         fake = tmp / "cloudflared"
@@ -457,4 +447,3 @@ class TestEmptyPasswordLanBlock(IsolatedAsyncioTestCase):
             ws_mod._CLOUDFLARED_PIDFILE = orig_pidfile
             if proc.poll() is None:
                 proc.kill()
-            shutil.rmtree(tmp, ignore_errors=True)

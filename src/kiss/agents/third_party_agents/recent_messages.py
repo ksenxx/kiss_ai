@@ -74,6 +74,7 @@ from typing import Any
 
 from kiss.agents.sorcar.agent_dispatch import available_channels
 from kiss.agents.sorcar.channel_workspace import use_workspace
+from kiss.agents.sorcar.sea_commands import caller_runs_connector
 from kiss.agents.third_party_agents.auth_status import (
     _account_names,
     _agent,
@@ -272,7 +273,10 @@ def all_channel_messages(
 
     Every channel has a worker of its own, so a slow one keeps no other
     from being read; the worker reads the channel's accounts one after
-    the other (:func:`_channel_sections`).
+    the other (:func:`_channel_sections`).  For a guest of the machine
+    the channels are those a guest may run
+    (:func:`~kiss.agents.sorcar.sea_commands.caller_runs_connector`):
+    no other is built or asked.
 
     Args:
         since: Epoch seconds; only messages newer than it are read.
@@ -286,7 +290,7 @@ def all_channel_messages(
         One dict per signed-in channel account with a reader (see
         :func:`channel_messages`), in channel-name order.
     """
-    names = available_channels()
+    names = [name for name in available_channels() if caller_runs_connector(name)]
     read: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
     pool = ThreadPoolExecutor(max_workers=max(len(names), 1))
     futures = [pool.submit(_channel_sections, name, since, limit, read[name]) for name in names]

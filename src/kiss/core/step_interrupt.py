@@ -142,7 +142,7 @@ def request(thread_ident: int) -> bool:
     """
     marks = list(_SCOPES.get(thread_ident, ()))
     for mark in marks:
-        mark.set()
+        mark.set()  # by a command handler, a thread no Stop is injected into
     return bool(marks)
 
 
@@ -152,11 +152,29 @@ def requested() -> bool:
     return mark is not None and mark.is_set()
 
 
+def stop_event() -> threading.Event:
+    """Return the event that ends a wait of the calling thread between two model calls.
+
+    The run's Stop and, in an agent loop, a request to end its step: a
+    wait for a provider to take a request again ends on either, and the
+    loop's next step reads what the user typed (a Force) or raises the
+    Stop.  An event nobody sets when there is neither.
+    """
+    run = stop_signal.get_thread_stop_event()
+    mark = _mark()
+    if mark is None:
+        return run or threading.Event()
+    return _CallStop(mark, run)
+
+
 def withdraw() -> None:
     """Forget a request made of the calling thread's agent loop."""
     mark = _mark()
     if mark is not None:
-        mark.clear()
+        # The task's thread makes this call and its Stop is injected:
+        # raised as ``clear`` takes the mark's lock, it would leave that
+        # lock held and the next :func:`request` blocked on it.
+        call_without_injection(mark.clear)
 
 
 @contextlib.contextmanager

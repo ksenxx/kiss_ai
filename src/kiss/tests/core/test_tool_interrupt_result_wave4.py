@@ -64,9 +64,17 @@ class _FinishAtSliceTimeout:
         self.worker = threading.Thread(target=self._work, name="finish-at-slice-timeout")
 
     def _work(self) -> None:
-        """Finish the future once released."""
-        if self.release.wait(10):
-            self.finish(self.future)
+        """Finish the future once released, or fail it if the hook never released it.
+
+        A pending future would leave a wait with no deadline waiting for good
+        (the hook displaced by another tracer, the worker's own error).
+        """
+        try:
+            if self.release.wait(10):
+                self.finish(self.future)
+        finally:
+            if not self.future.done():
+                self.future.set_exception(RuntimeError("the trace hook never finished the future"))
             self.finished.set()
 
     def trace(self, frame: FrameType, event: str, arg: Any) -> Any:

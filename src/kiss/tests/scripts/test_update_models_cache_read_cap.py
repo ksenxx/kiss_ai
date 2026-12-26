@@ -125,13 +125,24 @@ def test_a_sound_sheet_is_stored_as_listed(pricing: dict[str, Any]) -> None:
 
 
 def test_a_router_listed_without_a_price_is_left_alone() -> None:
-    """OpenRouter lists ``openrouter/auto`` at "-1" per token: no price, so nothing to cap at."""
-    assert mod._openrouter_price_fields({"prompt": "-1", "completion": "-1"}) == {
-        "input_price_per_1M": -1_000_000.0,
-        "output_price_per_1M": -1_000_000.0,
-    }
+    """OpenRouter lists ``openrouter/auto`` at "-1" per token: no price, so nothing to cap at.
+
+    Its sheet is the unpriced marker, whatever cache rates come with the "-1", and so is
+    one whose base price is missing, blank, infinite or out of the loader's range.
+    """
+    unpriced = {"input_price_per_1M": -1.0, "output_price_per_1M": -1.0}
+    assert mod._openrouter_price_fields({"prompt": "-1", "completion": "-1"}) == unpriced
     listed = {"prompt": "-1", "completion": "-1", "input_cache_read": "0.0000001"}
-    assert mod._openrouter_price_fields(listed) == _uncapped(listed)
+    assert mod._openrouter_price_fields(listed) == unpriced
+    for prompt in (None, "", "1e309", "nan", "2e7"):
+        assert mod._openrouter_price_fields({"prompt": prompt, "completion": "0.000001"}) == (
+            unpriced
+        )
+    # An optional rate the loader would refuse is dropped; the sheet keeps its base prices.
+    sheet = mod._openrouter_price_fields(
+        {"prompt": "0.000001", "completion": "0.000002", "input_cache_write": "-1"}
+    )
+    assert sheet == {"input_price_per_1M": 1.0, "output_price_per_1M": 2.0}
 
 
 def test_cache_reads_are_capped_in_the_price_regime_they_apply_in() -> None:

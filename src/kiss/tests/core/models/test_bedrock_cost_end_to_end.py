@@ -33,12 +33,13 @@ from urllib.parse import unquote
 
 import pytest
 
-from kiss.core import config as config_module
 from kiss.core.kiss_agent import KISSAgent
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.model_info import (
     MODEL_INFO,
+    _build_model_info_entry,
     _lookup_model_info,
+    _normalize_entry,
     _seed_new_custom_entry,
     bedrock_catalog_name,
     bedrock_model_id,
@@ -48,8 +49,8 @@ from kiss.core.models.model_info import (
 from kiss.core.printer import Printer, cost_fields
 from kiss.tests.core.models.anthropic_sse_harness import ScriptedAnthropicServer, sse
 from kiss.tests.core.models.test_bedrock_claude import (
-    _AWS_FIELDS,
     _BEDROCK_CONTENT_TYPE,
+    _set_aws,
     bedrock_stream,
 )
 
@@ -57,6 +58,32 @@ _INPUT = 100_000
 _OUTPUT = 10_000
 _CACHE_READ = 400_000
 _CACHE_WRITE = 200_000
+
+# Catalog entries of Bedrock-only Claude models Bedrock has retired:
+# input and output USD per 1M tokens.
+_RETIRED_BEDROCK_ONLY = {
+    "bedrock/global.anthropic.claude-sonnet-4-20250514-v1:0": (3.0, 15.0),
+    "bedrock/us.anthropic.claude-3-haiku-20240307-v1:0": (0.25, 1.25),
+}
+
+
+def register_retired_bedrock_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put the retired Bedrock-only entries back in the catalog for one test.
+
+    Each entry gets the load-time price rules the catalog's own entries get
+    (cache prices, Bedrock premium), so it bills as it did when shipped.
+
+    Args:
+        monkeypatch: The test's monkeypatch, which removes the entries again.
+    """
+    for name, (input_price, output_price) in _RETIRED_BEDROCK_ONLY.items():
+        info = _build_model_info_entry({
+            "context_length": 200_000,
+            "input_price_per_1M": input_price,
+            "output_price_per_1M": output_price,
+        })
+        _normalize_entry(name, info)
+        monkeypatch.setitem(MODEL_INFO, name, info)
 
 
 def _finish_turn(usage: dict[str, Any]) -> list[bytes]:
@@ -153,23 +180,14 @@ class _RecordingPrinter(Printer):
 
 def _run_bedrock_turn(
     monkeypatch: pytest.MonkeyPatch, model: str, usage: dict[str, Any]
-) -> tuple[KISSAgent, dict[str, Any]]:
+) -> tuple[KISSAgent, dict[str, Any], str]:
     """Run one ``finish`` turn of a real agent on Bedrock reporting *usage*.
 
     Returns:
-        The agent and the ``usage_info`` event it emitted.
+        The agent, the ``usage_info`` event it emitted and the URL path the
+        SDK requested.
     """
-    agent, event, _ = _run_bedrock_turn_on_wire(monkeypatch, model, usage)
-    return agent, event
-
-
-def _run_bedrock_turn_on_wire(
-    monkeypatch: pytest.MonkeyPatch, model: str, usage: dict[str, Any]
-) -> tuple[KISSAgent, dict[str, Any], str]:
-    """As :func:`_run_bedrock_turn`, also returning the URL path the SDK requested."""
-    for field in _AWS_FIELDS:
-        monkeypatch.setattr(config_module.DEFAULT_CONFIG, field, "")
-    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "AWS_BEARER_TOKEN_BEDROCK", "bearer-token")
+    _set_aws(monkeypatch, AWS_BEARER_TOKEN_BEDROCK="bearer-token")
     printer = _RecordingPrinter()
     with ScriptedAnthropicServer(
         chunks=bedrock_stream(_finish_turn(usage)), content_type=_BEDROCK_CONTENT_TYPE
@@ -254,7 +272,7 @@ def test_bedrock_turn_is_billed_at_the_published_rates(
     monkeypatch: pytest.MonkeyPatch, model: str, expected: float
 ) -> None:
     """Budget, per-call usage and the UI event all match the Bedrock price table."""
-    agent, event = _run_bedrock_turn(monkeypatch, model, _usage())
+    agent, event, _ = _run_bedrock_turn(monkeypatch, model, _usage())
     usage = agent.last_call_usage
     assert usage is not None
     assert usage["input_tokens"] == _INPUT
@@ -293,10 +311,10 @@ def test_us_profile_costs_exactly_ten_percent_more_than_global(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The geographic premium is applied once, to the whole turn."""
-    global_agent, _ = _run_bedrock_turn(
+    global_agent, _, _ = _run_bedrock_turn(
         monkeypatch, "bedrock/global.anthropic.claude-opus-4-6-v1", _usage()
     )
-    us_agent, _ = _run_bedrock_turn(
+    us_agent, _, _ = _run_bedrock_turn(
         monkeypatch, "bedrock/us.anthropic.claude-opus-4-6-v1", _usage()
     )
     assert us_agent.budget_used == pytest.approx(1.1 * global_agent.budget_used)
@@ -311,7 +329,7 @@ def test_haiku_5_5_long_prompt_uses_the_long_context_rates(
     $2.75 out, $0.055 cache read, $0.6875 5m cache write.
     """
     usage = _usage(input_tokens=60_000, output_tokens=5_000, cache_read=50_000, cache_write=10_000)
-    agent, event = _run_bedrock_turn(monkeypatch, "bedrock/us.anthropic.claude-haiku-5-5", usage)
+    agent, event, _ = _run_bedrock_turn(monkeypatch, "bedrock/us.anthropic.claude-haiku-5-5", usage)
     expected = _published(0.55, 2.75, 0.055, 0.6875, usage)
     _check_event(event, agent, "bedrock/us.anthropic.claude-haiku-5-5", expected, 50_000)
 
@@ -321,7 +339,7 @@ def test_haiku_5_5_short_prompt_uses_the_standard_rates(
 ) -> None:
     """At or below 100K prompt tokens Haiku 5.5 bills the base rates ($0.11 / $0.55 US)."""
     usage = _usage(input_tokens=60_000, output_tokens=5_000, cache_read=30_000, cache_write=10_000)
-    agent, event = _run_bedrock_turn(monkeypatch, "bedrock/us.anthropic.claude-haiku-5-5", usage)
+    agent, event, _ = _run_bedrock_turn(monkeypatch, "bedrock/us.anthropic.claude-haiku-5-5", usage)
     expected = _published(0.11, 0.55, 0.011, 0.1375, usage)
     _check_event(event, agent, "bedrock/us.anthropic.claude-haiku-5-5", expected, 30_000)
 
@@ -332,7 +350,7 @@ def test_cache_write_without_a_ttl_split_bills_the_one_hour_rate(
     """A cache write Bedrock does not attribute to a TTL is billed at 2x input, never less."""
     usage = _usage()
     del usage["cache_creation"]
-    agent, event = _run_bedrock_turn(
+    agent, event, _ = _run_bedrock_turn(
         monkeypatch, "bedrock/global.anthropic.claude-opus-4-6-v1", usage
     )
     assert agent.last_call_usage is not None
@@ -357,7 +375,7 @@ def test_inference_profile_arn_is_priced_and_sent_verbatim(
     model = "bedrock/" + _OPUS_ARN + "-high"
     assert bedrock_model_id(model) == _OPUS_ARN
     assert bedrock_catalog_name(model) == "claude-opus-4-6-high"
-    agent, event, path = _run_bedrock_turn_on_wire(monkeypatch, model, _usage())
+    agent, event, path = _run_bedrock_turn(monkeypatch, model, _usage())
     assert unquote(path) == f"/model/{_OPUS_ARN}/invoke-with-response-stream"
     _check_event(event, agent, model, _published(5.5, 27.5, 0.55, 6.875))
 
@@ -398,9 +416,11 @@ def test_any_profile_prefix_resolves_to_its_claude_entry(
 @pytest.mark.parametrize(
     ("model", "sibling"),
     [
-        # Sonnet 4 is listed only under its global profile; Claude 3 Haiku
+        # Sonnet 4 was listed only under its global profile; Claude 3 Haiku
         # only under its US profile (both at the base rate, since Bedrock
-        # charges no premium on models older than Claude 4.5).
+        # charges no premium on models older than Claude 4.5).  Bedrock has
+        # retired both, and the catalog holds no other Bedrock-only Claude
+        # model, so the test registers the entries the catalog had.
         (
             "bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
             "bedrock/global.anthropic.claude-sonnet-4-20250514-v1:0",
@@ -419,6 +439,7 @@ def test_other_profile_of_a_bedrock_only_model_is_priced_by_its_sibling(
     monkeypatch: pytest.MonkeyPatch, model: str, sibling: str
 ) -> None:
     """A profile the catalog lacks bills like the listed profile of the same model."""
+    register_retired_bedrock_entries(monkeypatch)
     assert bedrock_catalog_name(model) == sibling
     usage = _usage()
     expected = calculate_cost(sibling, _INPUT, _OUTPUT, _CACHE_READ, _CACHE_WRITE)
@@ -427,7 +448,7 @@ def test_other_profile_of_a_bedrock_only_model_is_priced_by_its_sibling(
         _seed_new_custom_entry(model)["input_price_per_1M"]
         == MODEL_INFO[sibling].input_price_per_1M
     )
-    agent, event = _run_bedrock_turn(monkeypatch, model, usage)
+    agent, event, _ = _run_bedrock_turn(monkeypatch, model, usage)
     _check_event(event, agent, model, expected)
 
 

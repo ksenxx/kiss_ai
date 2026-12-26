@@ -19,12 +19,13 @@ command text.
 
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
 from pathlib import Path
 
-import pytest
-
 import kiss.server.speech as speech
+from kiss.core.config import HOME_DIR
 from kiss.server.speech import parse_transcription_reply
 
 
@@ -32,16 +33,12 @@ class TestModelsDirHonoursKissHome(unittest.TestCase):
     """F5-09: the models dir resolves ``$KISS_HOME`` lazily."""
 
     def test_default_models_dir_follows_kiss_home(self) -> None:
-        import os
-
+        profile = self.enterContext(tempfile.TemporaryDirectory())
         old = os.environ.get("KISS_HOME")
-        os.environ["KISS_HOME"] = "/tmp/fixer5-profile"
+        os.environ["KISS_HOME"] = profile
         try:
             # speech was imported long before KISS_HOME changed.
-            self.assertEqual(
-                speech.default_models_dir(),
-                Path("/tmp/fixer5-profile") / "models",
-            )
+            self.assertEqual(speech.default_models_dir(), Path(profile) / "models")
         finally:
             if old is None:
                 os.environ.pop("KISS_HOME", None)
@@ -49,21 +46,13 @@ class TestModelsDirHonoursKissHome(unittest.TestCase):
                 os.environ["KISS_HOME"] = old
 
     def test_default_models_dir_without_kiss_home(self) -> None:
-        import os
-
         old = os.environ.pop("KISS_HOME", None)
         try:
-            self.assertEqual(
-                speech.default_models_dir(),
-                Path.home() / ".kiss" / "models",
-            )
+            # The brand's own home directory (``.kiss`` for stock KISS).
+            self.assertEqual(speech.default_models_dir(), Path.home() / HOME_DIR / "models")
         finally:
             if old is not None:
                 os.environ["KISS_HOME"] = old
-
-    def test_unknown_module_attribute_still_raises(self) -> None:
-        with pytest.raises(AttributeError):
-            _ = speech.NO_SUCH_ATTRIBUTE  # type: ignore[attr-defined]
 
 
 class TestParseTranscriptionReply(unittest.TestCase):

@@ -265,6 +265,23 @@ class TestSlackTools:
         assert "error" in result
         assert len(invalid_auth_server.requests) > before
 
+    def test_malformed_blocks_answer_ok_false(self, invalid_auth_server: RecordingServer) -> None:
+        """Blocks that are not JSON give the tools' ok:false answer, with no request sent."""
+        backend = SlackChannelBackend()
+        backend._client = WebClient(
+            token="xoxb-test", base_url=f"{invalid_auth_server.base_url}/", retry_handlers=[]
+        )
+        bad = '[{"type": "section",}]'
+        before = len(invalid_auth_server.requests)
+        for result in (
+            backend.post_message("C1", "hi", blocks=bad),
+            backend.update_message("C1", "1.0", "hi", blocks=bad),
+        ):
+            answer = json.loads(result)
+            assert answer["ok"] is False
+            assert answer["error"].startswith("blocks is not valid JSON")
+        assert len(invalid_auth_server.requests) == before
+
 
 class TestSlackAgent:
     """Tests for SlackAgent construction and tool integration."""

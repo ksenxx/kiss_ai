@@ -13,17 +13,20 @@ handling).  The tests that read the chat page's frontend source
 No mocks — uses real functions from the server module.
 """
 
+import os
 import shutil
-import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.agents.sorcar.git_worktree import GitWorktree
+from kiss.core.models import model_info
 from kiss.core.models.model_info import MODEL_INFO, get_model_provider
 from kiss.server import agent_state
 from kiss.server.agent_state import AgentState
@@ -31,6 +34,13 @@ from kiss.server.file_index import FileIndexRegistry
 from kiss.server.helpers import model_vendor
 from kiss.server.server import AgentServer
 from kiss.tests.conftest import seed_worktree
+from kiss.tests.server.conftest import init_repo, run_git_checked
+from kiss.tests.server.parallel_agent_harness import (
+    IsolatedKissHome,
+    StandInModelServer,
+    finish_response,
+    restore_env,
+)
 
 pytestmark = pytest.mark.usefixtures("clean_registry")
 
@@ -191,56 +201,17 @@ class TestNewChatBroadcastsShowWelcome(unittest.TestCase):
         assert welcome_events[0]["tabId"] == "tab-1"
 
 
-class TestLastActiveFile(unittest.TestCase):
-    """Test that _last_active_file is stored from run commands."""
-
-    def setUp(self) -> None:
-        self.server = AgentServer()
-
-
-
-
-
-
-class TestCompleteFromActiveFile(unittest.TestCase):
-    """Test chained identifier extraction and matching from active file content."""
-
-    def setUp(self) -> None:
-        self.server = AgentServer()
-        self.events: list[dict] = []
-
-        def capture_broadcast(event: dict) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture_broadcast  # type: ignore[assignment]
-
-
-
-
-
-
-
-
-
-
-class TestWorktreeServerIntegration(unittest.TestCase):
-    """Integration tests for worktree support in AgentServer."""
+class _RepoServerCase(unittest.TestCase):
+    """An ``AgentServer`` working in a fresh git repository on ``main``."""
 
     def _git(self, *args: str) -> None:
-        subprocess.run(
-            ["git", *args], cwd=self.repo, capture_output=True, check=True,
-        )
+        run_git_checked(self.repo, *args)
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.repo = Path(self.tmpdir) / "repo"
-        self.repo.mkdir()
-        self._git("init", "-b", "main")
-        self._git("config", "user.email", "test@test.com")
-        self._git("config", "user.name", "Test")
-        (self.repo / "file.txt").write_text("hello")
-        self._git("add", ".")
-        self._git("commit", "-m", "init")
+        init_repo(self.repo)
 
         self.server = AgentServer()
         self.server.work_dir = str(self.repo)
@@ -251,8 +222,9 @@ class TestWorktreeServerIntegration(unittest.TestCase):
 
         self.server.printer.broadcast = capture_broadcast  # type: ignore[assignment]
 
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+class TestWorktreeServerIntegration(_RepoServerCase):
+    """Integration tests for worktree support in AgentServer."""
 
     def test_handle_worktree_action_merge(self) -> None:
         """Merge action calls agent.merge() and returns result."""
@@ -292,7 +264,7 @@ class TestWorktreeServerIntegration(unittest.TestCase):
         assert after_agent._wt_branch is None
 
     def test_worktree_action_command_routing(self) -> None:
-        """worktreeAction command is routed to _handle_worktree_action."""
+        """worktreeAction merge broadcasts worktree_progress, then one successful result."""
         self._git("checkout", "-b", "kiss/route-test")
         (self.repo / "route.txt").write_text("route content")
         self._git("add", ".")
@@ -308,21 +280,8 @@ class TestWorktreeServerIntegration(unittest.TestCase):
         wt_events = [e for e in self.events if e["type"] == "worktree_result"]
         assert len(wt_events) == 1
         assert wt_events[0]["success"] is True
-
-    def test_merge_broadcasts_progress_before_result(self) -> None:
-        """Merge action broadcasts worktree_progress before worktree_result."""
-        self._git("checkout", "-b", "kiss/progress-test")
-        (self.repo / "progress.txt").write_text("progress content")
-        self._git("add", ".")
-        self._git("commit", "-m", "add progress")
-        self._git("checkout", "main")
-
-        state = _register_wt_state(
-            "0", agent=ChatSorcarAgent("Sorcar"),
-        )
-        _set_agent_wt(state.agent, self.repo, "kiss/progress-test", "main")
-
-        self.server._handle_command({"type": "worktreeAction", "action": "merge", "tabId": "0"})
+        assert "Successfully merged" in wt_events[0]["message"]
+        assert (self.repo / "route.txt").read_text() == "route content"
         progress_events = [e for e in self.events if e["type"] == "worktree_progress"]
         assert len(progress_events) == 1
         assert "Generating commit message" in progress_events[0]["message"]
@@ -369,24 +328,51 @@ class TestMergeGuard(unittest.TestCase):
         errors = [e for e in self.events if e["type"] == "error"]
         assert any("merge is in progress" in e["text"] for e in errors)
 
-    @pytest.mark.slow
+    def _local_model(self) -> tuple[str, Path, list[dict[str, Any]]]:
+        """Register a ``MY_MODELS`` entry served by a stand-in endpoint answering ``finish``.
+
+        Returns the model name, the isolated scratch repository and the
+        list the endpoint records every request it receives into.
+        """
+        home = IsolatedKissHome("kiss-merge-guard-")
+        self.addCleanup(home.cleanup)
+        home.write_config()
+        self.addCleanup(
+            restore_env, "KISS_DISABLE_TASK_CLASSIFIER",
+            os.environ.get("KISS_DISABLE_TASK_CLASSIFIER"),
+        )
+        os.environ["KISS_DISABLE_TASK_CLASSIFIER"] = "1"
+        self.addCleanup(setattr, model_info, "USER_MY_MODELS_PATH", model_info.USER_MY_MODELS_PATH)
+        model_info.USER_MY_MODELS_PATH = home.kiss_home / "MY_MODELS.json"
+        requests: list[dict[str, Any]] = []
+
+        def respond(request: dict[str, Any]) -> dict[str, Any]:
+            requests.append(request)
+            return finish_response("<p>OK</p>")
+
+        endpoint = StandInModelServer(respond)
+        self.addCleanup(endpoint.stop)
+        name = "merge-guard-local-model"
+        assert model_info.save_custom_model(
+            name, endpoint=endpoint.url, api_key="kiss-test-key",
+        ) is None
+        self.addCleanup(model_info.delete_custom_model, name)
+        return name, home.repo, requests
+
     def test_merging_does_not_block_other_tabs(self) -> None:
         """A merge on one tab does not block tasks on other tabs.
 
-        The admitted task runs against the live default model, so the
-        prompt must leave it nothing to clarify: on 2026-09-23 the prompt
-        ``"test"`` made the model call ``ask_user_question``, and with no
-        user on the tab ``_await_user_response`` blocked the test until
-        the 600 s timeout.
+        The admitted task runs at a local stand-in endpoint that answers
+        ``finish`` at once, so no live account is needed.
         """
+        model, repo, requests = self._local_model()
         _register_wt_state("5", is_merging=True)
         self.events.clear()
-        prompt = (
-            "Call the finish tool right now with success=true and the summary "
-            "'<p>OK</p>'. Do not ask the user anything and do not call any "
-            "other tool."
-        )
-        self.server._run_task_inner({"prompt": prompt, "model": "", "tabId": "99"})
+        self.server._run_task_inner({
+            "prompt": "merge guard other tab", "model": model, "tabId": "99",
+            "workDir": str(repo), "useWorktree": False, "useWebTools": False,
+        })
+        assert [r.get("model") for r in requests] == [model], requests
         errors = [e for e in self.events if e["type"] == "error"]
         assert not any(
             "merge is in progress" in e.get("text", "") for e in errors
@@ -401,99 +387,52 @@ class TestMergeGuard(unittest.TestCase):
         assert done and done[-1].get("success") is True, self.events
 
 
-class TestWorktreeActionExceptionHandling(unittest.TestCase):
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="a read-only .git directory needs POSIX permissions and a non-root user",
+)
+class TestWorktreeActionExceptionHandling(_RepoServerCase):
     """Regression: worktree actions must always broadcast worktree_result,
     even when the action raises an exception.
 
     Root cause: _handle_worktree_action was called without try/except in
-    _handle_command, so a RuntimeError from wt.merge() (e.g. when _wt is
-    None) would prevent the worktree_result broadcast, causing the chat
-    page to hang for the 120s timeout.
+    _handle_command, so an exception from the merge or discard would
+    prevent the worktree_result broadcast, causing the chat page to hang
+    for the 120s timeout.
+
+    The pending worktree here is real, and the repository's ``.git``
+    directory is read-only, so the action raises
+    ``GitDirUnwritableError`` when it takes the repository's reclaim
+    lock: the raise reaches the catch of ``_cmd_worktree_action``.
     """
 
-    def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.repo = Path(self.tmpdir) / "repo"
-        self.repo.mkdir()
-        subprocess.run(
-            ["git", "init", "-b", "main"], cwd=self.repo, capture_output=True, check=True,
-        )
-        subprocess.run(
-            ["git", "config", "user.email", "test@test.com"],
-            cwd=self.repo, capture_output=True, check=True,
-        )
-        subprocess.run(
-            ["git", "config", "user.name", "Test"],
-            cwd=self.repo, capture_output=True, check=True,
-        )
-        (self.repo / "file.txt").write_text("hello")
-        subprocess.run(
-            ["git", "add", "."], cwd=self.repo, capture_output=True, check=True,
-        )
-        subprocess.run(
-            ["git", "commit", "-m", "init"],
-            cwd=self.repo, capture_output=True, check=True,
-        )
-
-        self.server = AgentServer()
-        self.server.work_dir = str(self.repo)
-        self.events: list[dict] = []
-
-        def capture_broadcast(event: dict) -> None:
-            self.events.append(event)
-
-        self.server.printer.broadcast = capture_broadcast  # type: ignore[assignment]
-
-    def tearDown(self) -> None:
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _act_on_readonly_git(self, action: str) -> list[dict]:
+        """Run *action* on a pending worktree of a repository whose ``.git`` is read-only."""
+        branch = f"kiss/exc-{action}"
+        self._git("branch", branch)
+        state = _register_wt_state("0", agent=ChatSorcarAgent("Sorcar"))
+        _set_agent_wt(state.agent, self.repo, branch, "main")
+        git_dir = self.repo / ".git"
+        git_dir.chmod(0o555)
+        try:
+            self.server._handle_command({"type": "worktreeAction", "action": action, "tabId": "0"})
+        finally:
+            git_dir.chmod(0o755)
+        return [e for e in self.events if e["type"] == "worktree_result"]
 
     def test_merge_exception_still_broadcasts_result(self) -> None:
-        """worktree_result is broadcast even when merge raises RuntimeError."""
-        _register_wt_state("0", agent=ChatSorcarAgent("Sorcar"))
-        self.server._handle_command({"type": "worktreeAction", "action": "merge", "tabId": "0"})
-        results = [e for e in self.events if e["type"] == "worktree_result"]
+        """worktree_result is broadcast even when merge raises."""
+        results = self._act_on_readonly_git("merge")
         assert len(results) == 1
         assert results[0]["success"] is False
-        assert results[0]["message"]
+        assert "cannot create the repository lock" in results[0]["message"]
 
     def test_discard_exception_still_broadcasts_result(self) -> None:
-        """worktree_result is broadcast even when discard raises RuntimeError."""
-        _register_wt_state("0", agent=ChatSorcarAgent("Sorcar"))
-        self.server._handle_command({"type": "worktreeAction", "action": "discard", "tabId": "0"})
-        results = [e for e in self.events if e["type"] == "worktree_result"]
+        """worktree_result is broadcast even when discard raises."""
+        results = self._act_on_readonly_git("discard")
         assert len(results) == 1
         assert results[0]["success"] is False
-
-    def test_successful_merge_still_works(self) -> None:
-        """Normal merge flow still works after the try/except addition."""
-        subprocess.run(
-            ["git", "checkout", "-b", "kiss/exc-test"],
-            cwd=self.repo, capture_output=True,
-        )
-        (self.repo / "new.txt").write_text("new content")
-        subprocess.run(
-            ["git", "add", "."], cwd=self.repo, capture_output=True,
-        )
-        subprocess.run(
-            ["git", "commit", "-m", "add new"],
-            cwd=self.repo, capture_output=True,
-        )
-        subprocess.run(
-            ["git", "checkout", "main"],
-            cwd=self.repo, capture_output=True,
-        )
-
-        state = _register_wt_state(
-            "0", agent=ChatSorcarAgent("Sorcar"),
-        )
-        _set_agent_wt(state.agent, self.repo, "kiss/exc-test", "main")
-
-        self.server._handle_command({"type": "worktreeAction", "action": "merge", "tabId": "0"})
-        results = [e for e in self.events if e["type"] == "worktree_result"]
-        assert len(results) == 1
-        assert results[0]["success"] is True
-
-
+        assert "cannot create the repository lock" in results[0]["message"]
 
 
 if __name__ == "__main__":

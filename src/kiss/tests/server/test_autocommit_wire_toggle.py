@@ -68,6 +68,9 @@ _PLAIN_MARKER = "K2-PLAIN-RUN"
 
 _MARKERS = (_WRITE_MARKER, _PLAIN_MARKER)
 
+#: The one tab every run of this module uses.
+_TAB = "k2-tab"
+
 
 class _FakeCredentials:
     """Blank every real provider key, leaving one unusable OpenAI key.
@@ -138,18 +141,23 @@ class _WorktreeRunnerHarness(unittest.TestCase):
     """A real server + agent + git repo + local model endpoint."""
 
     def setUp(self) -> None:
-        self.home = IsolatedKissHome(prefix="kiss-k2-")
-        self.repo = self.home.repo
-        self.home.write_config(max_budget=5.0, use_web_browser=False)
-        self.credentials = _FakeCredentials()
-        self.calls: list[tuple[str, str]] = []
-        self._calls_lock = threading.Lock()
-        self.standin = StandInModelServer(self._respond)
+        home = IsolatedKissHome(prefix="kiss-k2-")
+        self.addCleanup(home.cleanup)
+        self.repo = home.repo
+        home.write_config(max_budget=5.0, use_web_browser=False)
+        self.addCleanup(_FakeCredentials().restore)
+        self.steps: dict[str, int] = {}
+        self._steps_lock = threading.Lock()
+        standin = StandInModelServer(self._respond)
+        self.addCleanup(standin.stop)
+        self.model_config = standin.model_config
         self.printer = CapturePrinter()
         self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.repo)
+        self.addCleanup(self._discard_pending_work)
 
-    def tearDown(self) -> None:
+    def _discard_pending_work(self) -> None:
+        """Discard every worktree a registered agent still holds."""
         with agent_state.STATE_LOCK:
             states = list(agent_state.agent_states.values())
         for state in states:
@@ -159,9 +167,6 @@ class _WorktreeRunnerHarness(unittest.TestCase):
                     agent.discard()
                 except Exception:
                     pass
-        self.standin.stop()
-        self.credentials.restore()
-        self.home.cleanup()
 
     def _respond(self, request: dict[str, Any]) -> dict[str, Any]:
         """Script the agent per run.
@@ -172,11 +177,9 @@ class _WorktreeRunnerHarness(unittest.TestCase):
         once by the worktree gate, the second passes).  A plain run
         just finishes.
         """
-        text = request_text(request)
         marker = _current_run_marker(request)
-        with self._calls_lock:
-            self.calls.append((marker, text))
-            step = sum(1 for m, _ in self.calls if m == marker)
+        with self._steps_lock:
+            step = self.steps[marker] = self.steps.get(marker, 0) + 1
         if marker == _WRITE_MARKER and step == 1:
             return tool_call_response("create_worktree", {})
         if marker == _WRITE_MARKER and step == 2:
@@ -187,33 +190,33 @@ class _WorktreeRunnerHarness(unittest.TestCase):
                     "description": "create the file the user never merges",
                 },
             )
-        if _FAIL_MARKER in text:
+        if _FAIL_MARKER in request_text(request):
             return tool_call_response(
                 "finish",
                 {"success": "false", "summary_in_html": "k2 failed"},
             )
         return finish_response("k2 done")
 
-    def _run(self, prompt: str, *, tab_id: str = "k2-tab") -> None:
+    def _run(self, prompt: str) -> None:
         """Drive one real run through the real task runner, and block."""
         self.server._run_task(
             {
                 "type": "run",
-                "tabId": tab_id,
+                "tabId": _TAB,
                 "prompt": prompt,
                 "model": STANDIN_MODEL,
                 "workDir": str(self.repo),
                 "isParallel": False,
                 "useWebTools": False,
                 "maxBudget": 5.0,
-                "modelConfig": self.standin.model_config,
+                "modelConfig": self.model_config,
             },
         )
 
-    def _tab_agent(self, tab_id: str = "k2-tab") -> Any:
-        """Return the live agent the runner created for *tab_id*."""
+    def _tab_agent(self) -> Any:
+        """Return the live agent the runner created for the test tab."""
         with agent_state.STATE_LOCK:
-            state = agent_state.find_by_tab(tab_id)
+            state = agent_state.find_by_tab(_TAB)
         assert state is not None, "the runner never registered a state"
         return state.agent
 
@@ -263,13 +266,13 @@ class TestPendingWorktreeIsOfferedNotMerged(_WorktreeRunnerHarness):
         done = [
             event
             for event in self.printer.events_of_type("worktree_done")
-            if event.get("tabId") == "k2-tab"
+            if event.get("tabId") == _TAB
         ]
         self.assertEqual(
             len(done), 1, f"expected one worktree_done bar for the tab, got {done}",
         )
         self.assertEqual(done[0].get("branch"), branch)
-        self.assertIn(_PUBLISHED_FILE, worktree_changed_files(self.server, "k2-tab"))
+        self.assertIn(_PUBLISHED_FILE, worktree_changed_files(self.server, _TAB))
 
     def test_failed_run_leaves_worktree_pending(self) -> None:
         """A task that reports failure keeps its half-done work pending."""
@@ -310,19 +313,7 @@ class TestNextRunParksThePendingWorktree(_WorktreeRunnerHarness):
             getattr(agent, "_wt_pending", False),
             "the retired worktree is still pending on the agent",
         )
-
-
-class TestRetireWarningReachesTheUser(_WorktreeRunnerHarness):
-    """K2-2: the "your work is only on kiss/wt-*" warning must arrive."""
-
-    def test_retire_warning_is_broadcast_to_the_tab(self) -> None:
-        """Retiring a pending worktree must tell the user where it went."""
-        _agent, branch, _wt_dir = self._leave_pending_worktree(
-            f"{_WRITE_MARKER}: create the file",
-        )
-
-        self._run(f"{_PLAIN_MARKER}: second run on the same tab")
-
+        # K2-2: the "your work is only on kiss/wt-*" warning must arrive.
         warnings = [
             event
             for event in self.printer.events_of_type("warning")
@@ -335,7 +326,7 @@ class TestRetireWarningReachesTheUser(_WorktreeRunnerHarness):
             "subscribed and dropped by the printer fan-out",
         )
         self.assertTrue(
-            all(event.get("tabId") == "k2-tab" for event in warnings),
+            all(event.get("tabId") == _TAB for event in warnings),
             f"a retire warning must be stamped with the tab id: {warnings}",
         )
 

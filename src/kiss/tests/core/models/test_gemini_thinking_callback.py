@@ -232,8 +232,8 @@ class TestGeminiThinkingLevel:
         # catalog lists with an -xhigh alias (gemini-4-neon), else high.
         for model_name, top in (
             ("gemini-4-argon", "HIGH"),
-            ("gemini-4-neon", "xhigh"),
-            ("gemini-4-neon-low", "xhigh"),
+            ("gemini-4-neon", "XHIGH"),
+            ("gemini-4-neon-low", "XHIGH"),
         ):
             for effort in ("xhigh", "max"):
                 sent, _, _ = _sent_thinking_config(
@@ -312,10 +312,10 @@ class TestGeminiThinkingLevel:
         ladder = ("low", "medium", "high", "xhigh")
         assert update_models._thinking_scale_for("gemini-4-argon") == ladder
         assert update_models._thinking_scale_for("openrouter/google/gemini-4-argon") == ladder
-        gemini_endpoint.refuse_levels = {"xhigh"}
+        gemini_endpoint.refuse_levels = {"XHIGH"}
         assert update_models.detect_thinking_level("gemini-4-argon") == "high"
         sent = [r["generationConfig"]["thinkingConfig"] for r in gemini_endpoint.requests]
         assert sent == [
-            {"include_thoughts": True, "thinking_level": "xhigh"},
+            {"include_thoughts": True, "thinking_level": "XHIGH"},
             {"include_thoughts": True, "thinking_level": "HIGH"},
         ]

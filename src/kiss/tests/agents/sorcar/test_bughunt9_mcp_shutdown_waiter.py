@@ -29,6 +29,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -38,13 +39,18 @@ _PROMPT_DEADLINE = 30.0
 
 
 @pytest.mark.slow
-def test_shutdown_unblocks_stuck_connect_waiter() -> None:
+def test_shutdown_unblocks_stuck_connect_waiter(tmp_path: Path) -> None:
     """A connect() blocked on a silent server returns promptly on shutdown."""
+    spawned = tmp_path / "spawned"
     config = MCPServerConfig(
         name="silent",
         transport="stdio",
         command=sys.executable,
-        args=("-c", "import time; time.sleep(120)"),
+        args=(
+            "-c",
+            "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(120)",
+            str(spawned),
+        ),
     )
     manager = MCPManager()
     elapsed: list[float] = []
@@ -60,10 +66,16 @@ def test_shutdown_unblocks_stuck_connect_waiter() -> None:
 
     waiter = threading.Thread(target=do_connect, daemon=True)
     waiter.start()
-    time.sleep(2.0)
-    assert waiter.is_alive(), "connect() should still be blocked mid-handshake"
-
-    manager.shutdown()
+    try:
+        # The silent child exists, so connect() is mid-handshake.
+        deadline = time.monotonic() + _PROMPT_DEADLINE
+        while not spawned.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert spawned.exists(), "the silent server was never spawned"
+        assert waiter.is_alive(), "connect() should still be blocked mid-handshake"
+    finally:
+        # Always kills the silent child, even when an assertion above fails.
+        manager.shutdown()
     waiter.join(timeout=_PROMPT_DEADLINE)
     assert not waiter.is_alive(), (
         "connect() stayed blocked after shutdown — the waiter was left to "

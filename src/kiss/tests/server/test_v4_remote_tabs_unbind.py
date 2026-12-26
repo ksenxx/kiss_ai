@@ -37,26 +37,54 @@ from pathlib import Path
 from typing import Any
 
 from kiss.server.remote_tabs import RemoteTabs
-from kiss.tests.local_ws import open_local_connection
+from kiss.tests.conftest import source_pinned_env
+from kiss.tests.local_ws import LocalReader, open_local_connection
 from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.remote_tabs_probe import machine_of
 from kiss.tests.server.test_remote_tabs import RemoteTabsHarness, _FinishingModel
 
 
+def _is(msg: dict[str, Any], kind: str, tab: str, fields: dict[str, Any]) -> bool:
+    """Whether *msg* is a *kind* frame of *tab* (``tabId`` or ``tab_id``) with *fields*."""
+    return (
+        msg.get("type") == kind
+        and tab in (msg.get("tabId"), msg.get("tab_id"))
+        and all(msg.get(key) == value for key, value in fields.items())
+    )
+
+
+async def _read_to(
+    reader: LocalReader, kind: str, tab: str, timeout: float = 180, **fields: Any,
+) -> list[dict[str, Any]]:
+    """The frames *reader* yields up to the first *kind* one of *tab* with *fields*.
+
+    One deadline bounds the whole read: the daemon's heartbeats keep each
+    read short, so a frame that never comes fails in *timeout* seconds.
+    """
+    seen: list[dict[str, Any]] = []
+    async with asyncio.timeout(timeout):
+        while not seen or not _is(seen[-1], kind, tab, fields):
+            line = await reader.readline()
+            assert line, "local connection closed"
+            seen.append(json.loads(line.decode("utf-8")))
+    return seen
+
+
 class TestUnbindEndsSubAgentTabs(RemoteTabsHarness):
     """``newChat`` / a re-bind / a joining resume on a bound root tab."""
 
+    async def asyncSetUp(self) -> None:
+        # Both machines import this checkout's kiss, whatever PYTHONPATH
+        # the suite inherited: their child runs from a temporary home.
+        self.remote_env = {"PYTHONPATH": source_pinned_env()["PYTHONPATH"]}
+        await super().asyncSetUp()
+
     async def _collect_until_unbound(self, tab: str) -> list[dict[str, Any]]:
-        """Collect frames up to the ``tabMachine`` "" that ends *tab*'s binding."""
-        seen: list[dict[str, Any]] = []
-        for _ in range(400):
-            msg = await self._next()
-            seen.append(msg)
-            if msg.get("type") == "tabMachine" and msg.get("tabId") == tab:
-                self.assertEqual(msg["machine"], "")
-                return seen
-        raise AssertionError("the tab was never unbound")
+        """Collect frames up to the ``tabMachine`` that ends *tab*'s binding."""
+        seen = await _read_to(self.reader, "tabMachine", tab)
+        self.assertEqual(seen[-1]["machine"], "")
+        return seen
 
     async def test_new_chat_on_the_bound_tab_ends_its_sub_agent_tabs(self) -> None:
         """The sub-agent tab a surface opened and resumed ends on ``newChat``."""
@@ -72,6 +100,7 @@ class TestUnbindEndsSubAgentTabs(RemoteTabsHarness):
         seen = await self._collect_until_unbound(tab)
         types = [(m["type"], m.get("tabId") or m.get("tab_id")) for m in seen]
         self.assertEqual(types.count(("subagentDone", sub_tab)), 1, types)
+        self.assertFalse(_FinishingModel.sub_agent_expired, "the sub-agent ended on its own")
         self.assertEqual(machine_of(remote_tabs, tab), "")
         self.assertEqual(machine_of(remote_tabs, sub_tab), "")
         self.assertEqual(remote_tabs._unbinds, {}, "no bind in flight: nothing counted")
@@ -95,19 +124,14 @@ class TestUnbindEndsSubAgentTabs(RemoteTabsHarness):
         tab = "tab-rebind-parent"
         new_tab = await self._fan_out(tab)
         announced = f"{tab}__sub_{new_tab['task_id']}"
+        self.assertTrue(await asyncio.to_thread(_FinishingModel.sub_agent_held.wait, 60))
 
         await self._submit(tab, "Say hello", "box2")
-        seen: list[dict[str, Any]] = []
-        for _ in range(400):
-            msg = await self._next()
-            seen.append(msg)
-            if msg.get("type") == "tabMachine" and msg.get("tabId") == tab \
-                    and msg.get("machine") == "box2":
-                break
-        else:
-            raise AssertionError("the tab was never re-bound")
+        seen = await _read_to(self.reader, "tabMachine", tab, machine="box2")
         types = [(m["type"], m.get("tabId") or m.get("tab_id")) for m in seen]
         self.assertEqual(types.count(("subagentDone", announced)), 1, types)
+        # Not the child's own end: its model call is held until released.
+        self.assertFalse(_FinishingModel.sub_agent_expired, "the sub-agent ended on its own")
         self.assertEqual(machine_of(self.server._server_api.remote_tabs, tab), "box2")
         _FinishingModel.released.set()
         await self._run_until_idle(tab)
@@ -129,14 +153,7 @@ class TestUnbindEndsSubAgentTabs(RemoteTabsHarness):
         # The sub-agent's transcript reaches the joined tab, which stays
         # shown as the machine's: the join announces the stream's
         # machine (box again), never a ``tabMachine`` "".
-        seen: list[dict[str, Any]] = []
-        for _ in range(400):
-            msg = await self._next()
-            seen.append(msg)
-            if msg.get("type") == "task_events" and msg.get("tabId") == first:
-                break
-        else:
-            raise AssertionError("the sub-agent's transcript never reached the joined tab")
+        seen = await _read_to(self.reader, "task_events", first)
         self.assertIs(remote_tabs._tabs[first], stream_b, "the tab joined the other stream")
         self.assertTrue(stream_a.retired, "the first stream was retired")
         self.assertEqual(remote_tabs._views._bound.get(first), None)
@@ -148,12 +165,7 @@ class TestUnbindEndsSubAgentTabs(RemoteTabsHarness):
         self.assertLess(types.index(("tabMachine", first)), types.index(("task_events", first)))
         # Then the sub-agent's end.
         _FinishingModel.released.set()
-        for _ in range(400):
-            msg = await self._next()
-            if msg.get("type") == "subagentDone" and msg.get("tab_id") == first:
-                break
-        else:
-            raise AssertionError("the sub-agent's end never reached the joined tab")
+        await _read_to(self.reader, "subagentDone", first)
         self.assertEqual(machine_of(remote_tabs, other), "box")
 
     async def test_stand_down_counter_is_kept_only_while_a_bind_connects(self) -> None:
@@ -167,8 +179,10 @@ class TestUnbindEndsSubAgentTabs(RemoteTabsHarness):
         await self._run_until_idle(tab)
         self.assertEqual(remote_tabs._unbinds, {})
         self.assertEqual(remote_tabs._connecting, {})
-        await self._send({"type": "closeTab", "tabId": tab})
-        await self._until("tabs_state")
+        await self._send({"type": "closeTab", "tabId": tab, "ack": "close-counted"})
+        async with asyncio.timeout(180):  # the snapshot of this close, not an earlier one
+            while "close-counted" not in (await self._until("tabs_state")).get("acks", []):
+                pass
         self.assertEqual(machine_of(remote_tabs, tab), "")
         self.assertEqual(remote_tabs._unbinds, {})
 
@@ -239,14 +253,9 @@ class TestUnbindEndsSubAgentTabs(RemoteTabsHarness):
                    "machine": "box"}
             writer2.write(json.dumps(cmd).encode("utf-8") + b"\n")
             await writer2.drain()
-            for _ in range(400):
-                line = await asyncio.wait_for(reader2.readline(), 60)
-                assert line, "second connection closed"
-                msg = json.loads(line.decode("utf-8"))
-                if msg.get("type") == "task_events" and msg.get("tabId") == child:
-                    break
-            else:
-                raise AssertionError("the child never replayed on its new stream")
+            # Well inside the hold's own 60 s, which would end the window unseen.
+            await _read_to(reader2, "task_events", child, timeout=45)
+            self.assertFalse(hold.expired, "the retirement went on before the rebind")
             rebound = remote_tabs._tabs[child]
             self.assertIsNot(rebound, old)
             self.assertFalse(rebound.retired)

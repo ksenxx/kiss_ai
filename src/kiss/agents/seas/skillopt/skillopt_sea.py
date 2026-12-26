@@ -98,9 +98,11 @@ import math
 import os
 import queue
 import re
+import secrets
 import shutil
 import string
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -166,10 +168,16 @@ class Target(ABC):
     kind = ""
 
     def __init__(self, path: Path) -> None:
-        """Bind the target to *path* (resolved; must exist)."""
+        """Bind the target to *path* (resolved; must exist) and read it.
+
+        ``source`` is the file as read now: every text, candidate and
+        proposal of the target is made from it, so a run scores and
+        proposes one version of the file, whatever edits it meanwhile.
+        """
         self.path = Path(path).resolve()
         if not self.path.is_file():
             raise ValueError(f"target file not found: {self.path}")
+        self.source = self.path.read_text(encoding="utf-8")
 
     @abstractmethod
     def text(self) -> str:
@@ -203,9 +211,20 @@ class Target(ABC):
         return self.path.with_name(self.path.name + ".proposed")
 
     def write_proposal(self, text: str) -> Path:
-        """Write the full file carrying *text* to :meth:`proposal_path` and return it."""
+        """Write the full file carrying *text* to :meth:`proposal_path` and return it.
+
+        A link standing at that name is replaced by the file, never written
+        through: it may name the target itself, and whoever else writes the
+        target's folder could have the proposal written over a file elsewhere.
+
+        Raises:
+            ValueError: When the target file changed since it was read: the
+                proposal, made from the file as read, would undo that change.
+        """
+        if self.path.read_text(encoding="utf-8") != self.source:
+            raise ValueError(f"{self.path} changed during the run; run again on the new file")
         path = self.proposal_path()
-        atomic_write_text(path, self.render(text), create_mode=0o666)
+        atomic_write_text(path, self.render(text), create_mode=0o666, follow_symlink=False)
         return path
 
 
@@ -216,7 +235,7 @@ class SkillTarget(Target):
 
     def text(self) -> str:
         """Return the file content."""
-        return self.path.read_text(encoding="utf-8")
+        return self.source
 
     def render(self, text: str) -> str:
         """The file is the text."""
@@ -318,17 +337,13 @@ class SeaTarget(Target):
 
     kind = "sea"
 
-    def _source(self) -> str:
-        return self.path.read_text(encoding="utf-8")
-
     def text(self) -> str:
         """Return the prompt constant's value."""
-        return str(_prompt_constant(ast.parse(self._source())).value)
+        return str(_prompt_constant(ast.parse(self.source)).value)
 
     def render(self, text: str) -> str:
         """Return the file with the prompt constant replaced by *text*."""
-        source = self._source()
-        return _splice(source, _prompt_constant(ast.parse(source)), text)
+        return _splice(self.source, _prompt_constant(ast.parse(self.source)), text)
 
     def candidate_name(self) -> str:
         """``foo_sea.py`` -> ``foo_candidate.py`` (never a ``*_sea.py`` name)."""
@@ -341,7 +356,7 @@ class SeaTarget(Target):
             candidate = self.render(text)
             compile(candidate, str(self.path), "exec")
             if _fingerprint(candidate, _prompt_constant) != _fingerprint(
-                self._source(), _prompt_constant
+                self.source, _prompt_constant
             ):
                 return "candidate changes code outside the system_prompt() constant"
         except (SyntaxError, ValueError) as exc:
@@ -451,20 +466,16 @@ class ConstantTarget(Target):
             raise ValueError(f"constant name must be an identifier, not {constant!r}")
         self.constant = constant
 
-    def _source(self) -> str:
-        return self.path.read_text(encoding="utf-8")
-
     def _find(self, tree: ast.Module) -> ast.Constant:
         return _constant_node(tree, self.constant)
 
     def text(self) -> str:
         """Return the constant's value."""
-        return str(self._find(ast.parse(self._source())).value)
+        return str(self._find(ast.parse(self.source)).value)
 
     def render(self, text: str) -> str:
         """Return the module with the constant replaced by *text*."""
-        source = self._source()
-        return _splice(source, self._find(ast.parse(source)), text)
+        return _splice(self.source, self._find(ast.parse(self.source)), text)
 
     def candidate_name(self) -> str:
         """``foo.py`` -> ``foo_candidate.py``."""
@@ -482,7 +493,7 @@ class ConstantTarget(Target):
         try:
             candidate = self.render(text)
             compile(candidate, str(self.path), "exec")
-            if _fingerprint(candidate, self._find) != _fingerprint(self._source(), self._find):
+            if _fingerprint(candidate, self._find) != _fingerprint(self.source, self._find):
                 return f"candidate changes code outside the {self.constant} constant"
         except (SyntaxError, ValueError) as exc:
             return f"candidate does not compile: {exc}"
@@ -640,7 +651,10 @@ def load_rollouts(path: Path) -> list[Rollout]:
 
 def plain_text(result: str) -> str:
     """Strip HTML tags and entities from a rollout result."""
-    return html.unescape(re.sub(r"<[^>]+>", "", result))
+    # A tag ends at a ">": scanning only up to the last one keeps a run of "<" with no
+    # ">" after it from being retried to the end of the text at every "<" (quadratic).
+    end = result.rfind(">") + 1
+    return html.unescape(re.sub(r"<[^>]+>", "", result[:end]) + result[end:])
 
 
 def verify(task: EvalTask, result: str, success: bool, work_dir: Path) -> tuple[bool, str]:
@@ -649,8 +663,15 @@ def verify(task: EvalTask, result: str, success: bool, work_dir: Path) -> tuple[
     missing = [e for e in task.expect if e not in text]
     if missing:
         return False, f"missing expected text: {missing!r}"
-    if task.expect_regex and not re.search(task.expect_regex, text):
-        return False, f"regex {task.expect_regex!r} did not match"
+    if task.expect_regex:
+        search = _bounded(
+            f"expect_regex {task.expect_regex!r}",
+            json.dumps([task.expect_regex, text]),
+            args=[sys.executable, "-P", "-c", _REGEX_SEARCH],
+        )
+        search.check_returncode()
+        if search.stdout.strip() != "True":
+            return False, f"regex {task.expect_regex!r} did not match"
     if task.check:
         env = {**child_environ(), "RESULT": text, "SUCCESS": "1" if success else "0"}
         proc = _shell(task.check, work_dir, env)
@@ -734,27 +755,41 @@ def _failure(step: str, exc: Exception) -> str:
     return STOPPED if stop_signal.stop_requested() else f"{step}: {type(exc).__name__}: {exc}"
 
 
+_REGEX_SEARCH = "import json, re, sys; p, t = json.load(sys.stdin); print(bool(re.search(p, t)))"
+"""The child that searches a task's ``expect_regex`` in a result: ``[pattern, text]`` on stdin.
+
+In a process of its own: a pattern that backtracks for minutes holds the
+GIL, so no thread of this process could stop it, nor see a Stop."""
+
+
 def _shell(
     command: str, work_dir: Path, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run a task's ``setup`` or ``check`` *command* in *work_dir*; return it with its output.
 
-    The command runs in a process group of its own, and the wait looks
-    at the calling thread's Stop every :data:`STOP_POLL_SECONDS`: at the
-    Stop, or after :data:`SHELL_SECONDS`, the command is killed together
+    Under the shell of the ``Bash`` tool, bounded as :func:`_bounded` says.
+    """
+    return _bounded(command, None, **_popen_kwargs(command), cwd=work_dir, env=env)
+
+
+def _bounded(name: str, stdin: str | None, **popen: Any) -> subprocess.CompletedProcess[str]:
+    """Run the child *popen* describes, fed *stdin*; return it with its output.
+
+    The child runs in a process group of its own, and the wait looks at
+    the calling thread's Stop every :data:`STOP_POLL_SECONDS`: at the
+    Stop, or after :data:`SHELL_SECONDS`, the child is killed together
     with everything it started.  After a Stop it is not started at all.
 
     Raises:
-        subprocess.TimeoutExpired: When the command was killed, or was
-            not started because of the Stop.
-        OSError: When the command could not be started.
+        subprocess.TimeoutExpired: When the child (*name* in the error)
+            was killed, or was not started because of the Stop.
+        OSError: When the child could not be started.
     """
     if stop_signal.stop_requested():  # since the caller looked: its mkdir, its regex
-        raise subprocess.TimeoutExpired(command, SHELL_SECONDS)
+        raise subprocess.TimeoutExpired(name, SHELL_SECONDS)
     with popen_process_group(
-        **_popen_kwargs(command),
-        cwd=work_dir,
-        env=env,
+        **popen,
+        stdin=None if stdin is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -763,12 +798,13 @@ def _shell(
         deadline = time.monotonic() + SHELL_SECONDS
         while True:
             try:
-                stdout, stderr = proc.communicate(timeout=STOP_POLL_SECONDS)
+                stdout, stderr = proc.communicate(stdin, timeout=STOP_POLL_SECONDS)
                 return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
             except subprocess.TimeoutExpired as exc:
+                stdin = None  # a later slice goes on feeding it: it takes no new input
                 if stop_signal.stop_requested() or time.monotonic() >= deadline:
                     kill_process_tree(proc)
-                    exc.timeout = SHELL_SECONDS  # the command's, not the last slice's
+                    exc.cmd, exc.timeout = name, SHELL_SECONDS  # not the last slice's
                     raise
 
 
@@ -841,8 +877,9 @@ def run_rollout(
     it; a ``prompt_suffix`` the defaults name is appended after that and
     recorded on the run so the target's ``run_agent`` sub-tasks inherit it.
 
-    A task whose ``setup`` fails, whose agent crashes or whose check cannot
-    run is a failed rollout, not an exception: the batch's other rollouts,
+    A task whose work directory or ``setup`` fails, whose prompt the
+    target cannot shape, whose agent crashes or whose check cannot run is
+    a failed rollout, not an exception: the batch's other rollouts,
     and what they spent, are not lost with it.  So is one the calling
     thread's Stop (:mod:`kiss.core.stop_signal`) ended, which keeps what
     its agent spent, or kept from starting.  The agent is appended to
@@ -853,20 +890,24 @@ def run_rollout(
 
     if stop_signal.stop_requested():
         return _unrun(task, STOPPED)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    if task.setup:
-        try:
+    try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if task.setup:
             _shell(task.setup, work_dir).check_returncode()
-        except Exception as exc:  # noqa: BLE001 - a setup that fails is a failed rollout
-            return _unrun(task, _failure("setup failed", exc))
-        if stop_signal.stop_requested():  # while the setup ran: no agent starts after it
-            return _unrun(task, STOPPED)
+    except Exception as exc:  # noqa: BLE001 - a setup that fails is a failed rollout
+        return _unrun(task, _failure("setup failed", exc))
+    if task.setup and stop_signal.stop_requested():  # no agent starts after it
+        return _unrun(task, STOPPED)
     kwargs: dict[str, Any] = {"web_tools": False, "is_parallel": False, "use_memory": False}
     kwargs.update(defaults or {})
-    kwargs.update(target.rollout_kwargs())
-    prompt_suffix = str(kwargs.pop("prompt_suffix", ""))
-    prompt_fn = kwargs.pop("prompt", None)
-    prompt = (str(prompt_fn(task.prompt)) if callable(prompt_fn) else task.prompt) + prompt_suffix
+    try:
+        kwargs.update(target.rollout_kwargs())
+        prompt_suffix = str(kwargs.pop("prompt_suffix", ""))
+        prompt_fn = kwargs.pop("prompt", None)
+        prompt = str(prompt_fn(task.prompt)) if callable(prompt_fn) else task.prompt
+    except Exception as exc:  # noqa: BLE001 - so is a target that cannot shape the task
+        return _unrun(task, _failure("rollout could not start", exc))
+    prompt += prompt_suffix
     if stop_signal.stop_requested():  # while the target's prompt() ran: no agent starts after it
         return _unrun(task, STOPPED)
     record = _TrajectoryRecorder(
@@ -991,10 +1032,27 @@ def _live_lease(work_root: Path) -> Path:
     return work_root.with_name(work_root.name + ".live")
 
 
-def _release_when_done(futures: list[Future[Rollout]], lease: contextlib.ExitStack) -> None:
-    """Close *lease* once the last of *futures* is done; the body of a thread of its own."""
-    wait(futures)
-    lease.close()
+class _Lease:
+    """The lock on ``<work_root>.live`` a batch holds until the last of *futures* is done.
+
+    Released by the done callback of that future, on whatever thread
+    finishes it: no thread waits for it.
+    """
+
+    def __init__(self, work_root: Path, futures: list[Future[Rollout]]) -> None:
+        self.left = set(futures)
+        self.guard = threading.Lock()
+        self.lock = contextlib.ExitStack()
+        self.lock.enter_context(exclusive_file_lock(_live_lease(work_root)))
+        for future in futures:
+            future.add_done_callback(self.done)
+
+    def done(self, future: Future[Rollout]) -> None:
+        """Note that *future* is done; release the lock when it was the last."""
+        with self.guard:
+            self.left.discard(future)
+            if not self.left:
+                self.lock.close()
 
 
 def _batch_over(halt: _BatchStop, futures: list[Future[Rollout]]) -> bool:
@@ -1058,11 +1116,12 @@ class InProcessEnv(Env):
             ]
         finally:
             halt.set()  # whatever ended the wait, no rollout starts behind it
+            with contextlib.suppress(queue.Empty):
+                while True:  # nor is one waiting for a worker: none may take it
+                    jobs.get_nowait()[0].cancel()
             left = [future for future in futures if not future.done()]
             if left:
-                lease = contextlib.ExitStack()
-                lease.enter_context(exclusive_file_lock(_live_lease(work_root)))
-                threading.Thread(target=_release_when_done, args=(left, lease), daemon=True).start()
+                _Lease(work_root, left)
 
 
 def make_env(spec: dict[str, Any] | None, defaults: dict[str, Any]) -> Env:
@@ -1214,9 +1273,10 @@ def _clip(text: str, limit: int) -> str:
     """Return *text* when it fits *limit*, else its head and tail around an omission mark."""
     if len(text) <= limit:
         return text
+    limit = max(limit, 0)
     head = int(limit * 0.6)
-    tail = limit - head
-    return f"{text[:head]}\n  [... {len(text) - limit} characters omitted ...]\n{text[-tail:]}"
+    tail = len(text) - (limit - head)
+    return f"{text[:head]}\n  [... {len(text) - limit} characters omitted ...]\n{text[tail:]}"
 
 
 def _format_trajectories(
@@ -1235,7 +1295,7 @@ def _format_trajectories(
 
 
 def _format_patches(patches: list[Patch]) -> str:
-    return json.dumps([asdict(p) for p in patches], indent=1) if patches else "(none)"
+    return json.dumps([asdict(p) for p in patches], indent=1)
 
 
 def _distinct(patches: list[Patch]) -> list[Patch]:
@@ -1335,6 +1395,35 @@ def _file_id(path: Path) -> list[int] | None:
     return [info.st_ino, info.st_mtime_ns]
 
 
+_RUN_MARK = ".skillopt_run"
+"""The file in a round directory that names the run that made it (:func:`_run_mark`)."""
+
+
+def _run_mark(run: str) -> str:
+    """Return the line that says the run whose mark (state ``run``) is *run* made a file.
+
+    The first line of the run's log and the text of the :data:`_RUN_MARK`
+    of each of its round directories.
+    """
+    return f"skillopt run {run}\n"
+
+
+def _made_by(path: Path, run: str) -> bool:
+    """Whether *path* is the log or round directory the run marked *run* made there.
+
+    Not a link, nor whatever was put in its place since: it carries no mark,
+    or another run's.
+    """
+    try:
+        if path.is_symlink():
+            return False
+        mark = path / _RUN_MARK if path.is_dir() else path
+        with mark.open(encoding="utf-8", errors="replace") as fh:
+            return fh.readline() == _run_mark(run)
+    except OSError:
+        return False
+
+
 class Optimizer:
     """Runs SkillOpt rounds for one target and eval set, persisting state in ``out_dir``."""
 
@@ -1367,7 +1456,7 @@ class Optimizer:
                     [
                         self.target.kind,
                         cfg.constant,
-                        self.target.path.read_text(encoding="utf-8"),
+                        self.target.source,
                         asdict(evals),
                     ],
                     sort_keys=True,
@@ -1382,14 +1471,20 @@ class Optimizer:
             "total_cost": 0.0,
             # What the run made in ``out_dir``: its log and its round directories, by name.
             "made": [],
+            # What each of them carries to say so (:func:`_made_by`): a run that goes on
+            # from another's state takes its mark, as it takes on its log and rounds.
+            "run": secrets.token_hex(16),
         }
         saved = self._earlier_state()
         if saved is not None:
             if not cfg.fresh and all(saved.get(key) == self.state[key] for key in _RESUME_KEYS):
+                # A state of before the record, or the marks, were kept: nothing is its own.
+                saved.setdefault("made", [])
+                saved.setdefault("run", self.state["run"])
                 self.state = saved
-                self.state.setdefault("made", [])  # a state of before the record was kept
                 self._open_log(self.state["made"])
                 return
+            self.state["run"] = saved.get("run", self.state["run"])
             # Another run's rounds are not this run's: its work directories would be graded again.
             self._discard_earlier_run(saved)
         # The earlier run's log goes on, unless this run starts fresh.
@@ -1423,14 +1518,17 @@ class Optimizer:
         proposal it published for this target.  Nothing is the run's by
         its name alone: a ``round_01`` or a ``log.txt`` the record does
         not list (someone else's, or of a version that kept no record)
-        stays, and so does a proposal that is not the very file that
-        run wrote (another run's for the same target, the same text
-        included).  A round directory in which a rollout of that run
-        still works (:func:`_in_use`) stays too, on this run's record:
-        a later run removes it.
+        stays, as does what was put in the place of what it made, and so
+        does a proposal that is not the very file that run wrote (another
+        run's for the same target, the same text included).  A round
+        directory in which a rollout of that run still works
+        (:func:`_in_use`) stays too, on this run's record: a later run
+        removes it.
         """
         for name in saved.get("made", []):
             path = self.cfg.out_dir / str(name)
+            if not _made_by(path, self.state["run"]):
+                continue
             if _ROUND_DIR.fullmatch(str(name)):
                 if _in_use(path):
                     self.state["made"].append(name)
@@ -1456,12 +1554,15 @@ class Optimizer:
         file is there (made exclusively: never a file someone else put
         there meanwhile).
         """
-        name = next((str(n) for n in earlier if _LOG_FILE.fullmatch(str(n))), "")
+        out_dir, run = self.cfg.out_dir, self.state["run"]
+        logs = (str(n) for n in earlier if _LOG_FILE.fullmatch(str(n)))
+        name = next((n for n in logs if _made_by(out_dir / n, run)), "")
         tries = 1
         while not name:
             name = "log.txt" if tries == 1 else f"log_{tries}.txt"
             try:
-                (self.cfg.out_dir / name).open("x", encoding="utf-8").close()
+                with (out_dir / name).open("x", encoding="utf-8") as fh:
+                    fh.write(_run_mark(run))
             except FileExistsError:
                 name, tries = "", tries + 1
         self.log_path = self.cfg.out_dir / name
@@ -1487,9 +1588,11 @@ class Optimizer:
             except FileExistsError:
                 tries += 1
                 name = f"round_{k + 1:02d}_try{tries}"
+        round_dir = self.cfg.out_dir / name
+        (round_dir / _RUN_MARK).write_text(_run_mark(self.state["run"]), encoding="utf-8")
         self.state["made"].append(name)
         self._save()
-        return self.cfg.out_dir / name
+        return round_dir
 
     # -- helpers ---------------------------------------------------------
 
@@ -1501,7 +1604,13 @@ class Optimizer:
 
     def _save(self) -> None:
         # Whole or not at all: ``status`` reads the file while a run writes it.
-        atomic_write_text(self.state_path, json.dumps(self.state, indent=1), create_mode=0o666)
+        # In place of a link at its name, never through it, as the proposal is.
+        atomic_write_text(
+            self.state_path,
+            json.dumps(self.state, indent=1),
+            create_mode=0o666,
+            follow_symlink=False,
+        )
 
     def _spend(
         self,
@@ -1768,11 +1877,12 @@ class Optimizer:
         summary["candidate_score"] = cand_score
         summary["candidate_results"] = {r.task_id: r.passed for r in cand_rollouts}
         if cand_score > best_score:
+            # Published first: a candidate whose proposal is not written is not the best.
+            proposal = self.target.write_proposal(candidate_text)
             summary["accepted"] = True
             summary["reason"] = f"accepted: {cand_score:.3f} > {best_score:.3f}"
             self.state["best_text"] = candidate_text
             self.state["best_score"] = cand_score
-            proposal = self.target.write_proposal(candidate_text)
             self.state["proposal"] = str(proposal)
             self.state["published"] = _file_id(proposal)
         else:
@@ -1786,22 +1896,26 @@ class Optimizer:
 
     def report(self) -> dict[str, Any]:
         """Return the run's report: scores per round, the diff, and the proposal path."""
-        original = self.state["original_text"]
-        best = self.state["best_text"]
-        diff = _diff(original, best)
-        return {
-            "target": str(self.target.path),
-            "kind": self.target.kind,
-            "tasks": len(self.tasks),
-            "rounds_done": self.state["rounds_done"],
-            "best_score": self.state["best_score"],
-            "improved": best != original,
-            "proposal": self.state.get("proposal", ""),
-            "total_cost": round(float(self.state["total_cost"]), 4),
-            "rounds": self.state["history"],
-            "diff": diff,
-            "out_dir": str(self.cfg.out_dir),
-        }
+        return _report(self.state, self.cfg.out_dir)
+
+
+def _report(state: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    """Return the report of the run whose state (``state.json`` in *out_dir*) is *state*."""
+    original = state["original_text"]
+    best = state["best_text"]
+    return {
+        "target": state["target"],
+        "kind": state["kind"],
+        "tasks": len(state["task_ids"]) if "task_ids" in state else "?",
+        "rounds_done": state["rounds_done"],
+        "best_score": state["best_score"],
+        "improved": best != original,
+        "proposal": state.get("proposal", ""),
+        "total_cost": round(float(state["total_cost"]), 4),
+        "rounds": state["history"],
+        "diff": _diff(original, best),
+        "out_dir": str(out_dir),
+    }
 
 
 def _diff(original: str, best: str) -> str:
@@ -1983,23 +2097,7 @@ def status(out_dir: str) -> str:
         text = (Path(out_dir).expanduser() / "state.json").read_text(encoding="utf-8")
     except FileNotFoundError:  # also one a ``fresh`` run removed a moment ago
         return f"no state.json under {out_dir}"
-    state = json.loads(text)
-    diff = _diff(state["original_text"], state["best_text"])
-    return format_report(
-        {
-            "target": state["target"],
-            "kind": state["kind"],
-            "tasks": "?",
-            "rounds_done": state["rounds_done"],
-            "best_score": state["best_score"],
-            "improved": state["best_text"] != state["original_text"],
-            "proposal": state.get("proposal", ""),
-            "total_cost": float(state["total_cost"]),
-            "rounds": state["history"],
-            "diff": diff,
-            "out_dir": str(Path(out_dir).expanduser()),
-        }
-    )
+    return format_report(_report(json.loads(text), Path(out_dir).expanduser()))
 
 
 # --------------------------------------------------------------------------

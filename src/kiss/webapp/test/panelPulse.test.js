@@ -28,18 +28,47 @@ const {
 } = require('./simplify2_harness');
 const {installTokenisedCss, cssRule} = require('./designTokens');
 
+// Every page made; the runner closes them as each test ends.
+const windows = [];
+const {test, report} = require('./ui_antipattern_harness').makeRunner({windows});
+
 /** A fresh desktop remote page. */
 function makePage() {
   const {win} = makeHarnessPage({
     bodyClass: 'remote-chat',
     beforeScripts: win => stubDesktop(win, true),
   });
+  windows.push(win);
   return {win};
 }
 
-const TESTS = [];
-function test(name, fn) {
-  TESTS.push({name, fn});
+/**
+ * The computed `animation` of the header of an active Thoughts panel
+ * and of the name on an active tool call's line (the first part of the
+ * line the sheen passes over), both rendered by the page on *win*.
+ */
+function activeHeaderAnimations(win) {
+  const tab = win._testApi.getActiveTabId();
+  const out = byId(win, 'output');
+  send(win, {type: 'status', running: true, tabId: tab, startTs: 1000});
+  send(win, {type: 'thinking_start', tabId: tab, ts: 1000});
+  send(win, {type: 'thinking_delta', text: 'hmm', tabId: tab});
+  const thoughts = out.querySelector('.llm-panel.panel-active > .llm-panel-hdr');
+  assert.ok(thoughts, 'the Thoughts panel is active while the model thinks');
+  const animations = [win.getComputedStyle(thoughts).animation];
+  send(win, {type: 'thinking_end', tabId: tab});
+  send(win, {type: 'tool_call', name: 'Bash', command: 'sleep 1', tabId: tab, ts: 1000});
+  const call = out.querySelector('.tc.panel-active > .tc-h > .tc-h-name');
+  assert.ok(call, 'the call is active until its result');
+  animations.push(win.getComputedStyle(call).animation);
+  return animations;
+}
+
+/** Whether a stylesheet of *win* defines the keyframes *name*. */
+function hasKeyframes(win, name) {
+  return [...win.document.styleSheets].some(sheet =>
+    [...sheet.cssRules].some(rule => rule.type === win.CSSRule.KEYFRAMES_RULE && rule.name === name),
+  );
 }
 
 test('a tool-call panel starts folded and pulses until its result', () => {
@@ -87,7 +116,6 @@ test('a tool-call panel starts folded and pulses until its result', () => {
   );
   assert.strictEqual(name.textContent, 'Bash');
   assert.strictEqual(prev.textContent, 'list files');
-  win.close();
 });
 
 test('the Thoughts panel pulses while the model thinks and writes', () => {
@@ -119,7 +147,6 @@ test('the Thoughts panel pulses while the model thinks and writes', () => {
     !panel.classList.contains('panel-active'),
     'the next event ends it',
   );
-  win.close();
 });
 
 test('a Question panel starts open, a fan-out panel folded; the task end stops every pulse', () => {
@@ -179,7 +206,6 @@ test('a Question panel starts open, a fan-out panel folded; the task end stops e
   });
   assert.strictEqual(rp.dataset.timeDone, '1', 'the result seals it');
   assert.ok(rp.querySelector('.panel-elapsed'), 'with its duration');
-  win.close();
 });
 
 test('a copied running panel reads the tool name as one word', () => {
@@ -197,7 +223,6 @@ test('a copied running panel reads the tool name as one word', () => {
   assert.ok(win.PanelCopy, 'panelCopy.js loaded');
   const copied = win.PanelCopy.getRawText(tc.querySelector(':scope > .tc-h'));
   assert.strictEqual(copied.split('\n')[0], 'Bash', 'copied as a word');
-  win.close();
 });
 
 test('replaying a finished task leaves no header pulsing', () => {
@@ -218,7 +243,6 @@ test('replaying a finished task leaves no header pulsing', () => {
   const O = byId(win, 'output');
   assert.ok(O.querySelector('.tc'), 'the call replayed');
   assert.strictEqual(O.querySelectorAll('.panel-active').length, 0);
-  win.close();
 });
 
 function computedOf(win, id) {
@@ -236,31 +260,21 @@ test('the stylesheets carry the pulse and the machine strip', () => {
   });
   const body = win.document.body;
   assert.ok(body.classList.contains('remote-desktop'));
-  // The strip along the bottom of the window ("machine > directory"):
-  // a breadcrumb from the window's left edge, in the body colour at the
-  // medium weight, on the last row of the panes' grid.
-  const strip = computedOf(win, 'bottom-strip');
-  assert.strictEqual(strip.justifyContent, 'start');
+  // The strip along the top of the window ("machine > directory"):
+  // a breadcrumb in the middle of the window, in the body colour at the
+  // medium weight, on the first row of the panes' grid.
+  const strip = computedOf(win, 'top-strip');
+  assert.strictEqual(strip.justifyContent, 'center');
   assert.strictEqual(strip.fontWeight, '500');
   assert.strictEqual(strip.color, 'var(--fg)');
-  assert.strictEqual(strip.gridArea, 'bottom');
-  // The pulse: an active panel's header text, tool call and Thoughts
-  // alike, breathes.
-  send(win, {type: 'tool_call', name: 'Bash', command: 'sleep 1', ts: 1000});
-  const active = byId(win, 'output').querySelector('.tc.panel-active');
-  assert.ok(active, 'the call is active until its result');
-  assert.ok(
-    /^panel-pulse\b/.test(win.getComputedStyle(active.querySelector('.tc-h')).animation),
-    'the tool-call header pulses',
-  );
-  const thoughts = win.document.createElement('div');
-  thoughts.className = 'panel-active';
-  thoughts.innerHTML = '<div class="llm-panel-hdr">Thoughts</div>';
-  win.document.body.appendChild(thoughts);
-  assert.ok(
-    /^panel-pulse\b/.test(win.getComputedStyle(thoughts.firstChild).animation),
-    'the Thoughts header pulses too',
-  );
+  assert.strictEqual(strip.gridArea, 'top');
+  // The pulse: a sheen passes over an active panel's header line, tool
+  // call and Thoughts alike (the parts of a tool call's line dip one
+  // after the other, its name first).
+  for (const animation of activeHeaderAnimations(win)) {
+    assert.ok(/^line-sheen\b/.test(animation), 'the header pulses: ' + animation);
+  }
+  assert.ok(hasKeyframes(win, 'line-sheen'), 'the sheen it names is defined');
   // The machine drop-down is gone while empty: its span takes no room
   // (the select in it is never shown; the button beside it is what a
   // known name is read on).
@@ -270,29 +284,21 @@ test('the stylesheets carry the pulse and the machine strip', () => {
   assert.strictEqual(byId(win, 'chat-machine').options.length, 1);
   assert.strictEqual(computedOf(win, 'chat-machine-wrap').display, 'flex');
   assert.strictEqual(computedOf(win, 'chat-machine').display, 'none');
-  win.close();
-
-  // The pulse holds still under prefers-reduced-motion, a media feature
-  // jsdom cannot be put into; that one rule is read from the text.
-  const main = fs.readFileSync(path.join(MEDIA, 'main.css'), 'utf8');
-  assert.ok(/@keyframes panel-pulse/.test(main));
-  assert.ok(/animation:\s*none/.test(cssRule(main, '.panel-active > .tc-h')));
 });
 
-async function main() {
-  let failed = 0;
-  for (const {name, fn} of TESTS) {
-    try {
-      await fn();
-      console.log('  ok - ' + name);
-    } catch (e) {
-      failed++;
-      console.log('  FAIL - ' + name);
-      console.log('      ' + (e.stack || e.message));
-    }
+test('the pulse holds still under prefers-reduced-motion', () => {
+  // The rule that stills the sheen also stills the node on the rail, a
+  // pseudo-element, and jsdom applies no rule whose selector list names
+  // one: that rule is read from the text, for the line of a tool call
+  // and for the Thoughts header.  That nothing moves in a browser is
+  // shown by src/kiss/tests/webapp/test_reduced_motion.py.
+  const main = fs.readFileSync(path.join(MEDIA, 'main.css'), 'utf8');
+  for (const selector of [
+    '.panel-active > .tc-h > :is(.tc-h-name, .collapse-preview, .tc-summary-hint, .tc-question-hint)',
+    '.panel-active > .llm-panel-hdr',
+  ]) {
+    assert.ok(/animation:\s*none/.test(cssRule(main, selector)), selector);
   }
-  console.log(`${TESTS.length - failed} passed, ${failed} failed`);
-  if (failed) process.exit(1);
-}
+});
 
-main();
+report('panelPulse');

@@ -2,119 +2,267 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
-"""Regression tests for the thinking panel UI behaviour in ``main.js``.
+"""End-to-end check, in Chromium, that streamed thinking stays on screen.
 
-The bug (as reported by the user): when the ``cc/*`` model is used the
-browser UI would collapse the thinking panel on ``thinking_end`` and show a
-``Thinking (click to expand)`` bar instead of the streamed thinking tokens.
+The bug (as reported by the user): with a ``cc/*`` model the chat page
+collapsed the thinking panel on ``thinking_end`` and showed a
+``Thinking (click to expand)`` bar instead of the streamed thinking
+tokens.
 
-These tests enforce two invariants of the page JavaScript:
+The page is the one a real daemon serves (``daemon_window`` of
+``test_history_failed_red_cross``), and the task typed into it runs on
+a stand-in model server of this module (:class:`HeldStreamServer`).
+Its answer streams reasoning tokens, then a sentence of text, then the
+call of ``finish``, and stops after each of the first two until the
+test lets it go on.  The daemon's model adapter turns the reasoning
+tokens into ``thinking_start`` and ``thinking_delta`` and, when the
+text begins, closes the block with ``thinking_end`` ahead of the
+``text_delta`` (``_consume_chat_stream`` of
+``openai_compatible_model.py``).  So the page is read while the
+thinking streams, and again once the sentence that follows
+``thinking_end`` is on screen and the task still runs: the thinking
+text must be visible, with no collapse label.  Compact mode (on by
+default, it folds every panel into a one-line summary) is turned off
+first, by its line of the "..." menu, as the bug is of the full
+transcript.
 
-1. The ``Thinking (click to expand)`` label MUST NOT appear anywhere in
-   ``main.js`` — the user explicitly said it "MUST not be shown".
+Each read waits for the daemon first and then for the page.  The
+daemon has ``DAEMON_S`` to send the frame that carries the text, as
+its start delays the task's first model call (``await_frame`` returns
+once the browser has the frame); from then on the page has ``PAGE_MS``
+to show the text.
 
-2. The ``thinking_end`` handler MUST NOT hide the streamed content by
-   adding the ``hidden`` CSS class to ``.cnt``; the panel must stay
-   expanded so the user keeps seeing the streamed tokens.
-
-The tests operate on the JavaScript source (no mocks, no DOM shims).
-They complement the Python-side integration tests in
-``src/kiss/tests/core/models/test_cc_thinking_ui_integration.py`` which
-verify that ``thinking_start`` / ``thinking_delta`` / ``thinking_end``
-events are broadcast in the correct order with real streaming tokens.
+The Python-side order of the ``thinking_*`` events is covered by
+``src/kiss/tests/core/models/test_cc_thinking_ui_integration.py``.
 """
 
 from __future__ import annotations
 
-import re
+import contextlib
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from typing import Any
 
-MAIN_JS = (
-    Path(__file__).parent.parent.parent
-    / "webapp"
-    / "media"
-    / "main.js"
+from playwright.sync_api import Browser, Page
+
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
+from kiss.tests.webapp.test_history_failed_red_cross import (
+    DAEMON_S,
+    PAGE_MS,
+    await_frame,
+    daemon_browser,  # noqa: F401  (module fixture used by param name)
+    daemon_window,
+    received_so_far,
+    start_task,
 )
 
+_TOKEN = "weighing the ledger migration options"
+_SENTENCE = "The ledger moves in two steps."
 
-def _read_main_js() -> str:
-    assert MAIN_JS.is_file(), f"main.js not found at {MAIN_JS}"
-    return MAIN_JS.read_text()
+# How long a held stream waits for the test to let it go on.  While it
+# is held the test waits once for the daemon (``DAEMON_S``, for the
+# frame of the held delta) and once for the page (``PAGE_MS``): twice
+# ``DAEMON_S`` covers both.
+_HELD_S = 2 * DAEMON_S
+
+# The streamed thinking text as the reader sees it.
+_THINK_PROBE = """() => {
+  const el = document.querySelector('#output .think');
+  if (!el) return null;
+  const style = getComputedStyle(el);
+  return {
+    text: el.textContent,
+    visible: el.checkVisibility({visibilityProperty: true}),
+    height: el.getBoundingClientRect().height,
+    display: style.display,
+    output: document.getElementById('output').textContent,
+  };
+}"""
+
+# Keep what the reader sees of the thinking text once the page has dealt with the
+# ``thinking_end`` of the tab handed in.  ``transport.js`` hands ``main.js`` every frame
+# as a ``message`` event of the window, and this listener stands behind the page's own:
+# the look is taken after the page's work on ``thinking_end`` and before the page is
+# handed the frame that follows it.
+_NOTE_AT_THINKING_END_JS = f"""tabId => {{
+  window.__atThinkingEnd = null;
+  window.addEventListener('message', event => {{
+    const data = event.data;
+    if (data && data.type === 'thinking_end' && data.tabId === tabId)
+      window.__atThinkingEnd = ({_THINK_PROBE})();
+  }});
+}}"""
 
 
-def _extract_thinking_end_case(src: str) -> str:
-    """Return the source of the ``case 'thinking_end':`` branch.
+def _chunk(choices: list[dict[str, Any]], usage: dict[str, int] | None = None) -> bytes:
+    """One event of a Chat Completions stream that carries *choices* and *usage*."""
+    body = {
+        "id": "chatcmpl-kiss-test", "object": "chat.completion.chunk", "created": 0,
+        "model": STANDIN_MODEL, "choices": choices, "usage": usage,
+    }
+    return b"data: " + json.dumps(body).encode() + b"\n\n"
 
-    The body runs until (but not including) the next ``case '`` label or
-    the closing ``}`` of the ``switch`` — whichever comes first.  The
-    test only needs the body to exist and to have been narrowed down to
-    the thinking_end arm, so we extract up to the first ``break;``.
+
+def _delta(delta: dict[str, Any], finish_reason: str | None = None) -> bytes:
+    """The stream event that moves the answer's only choice on by *delta*."""
+    return _chunk([{"index": 0, "delta": delta, "finish_reason": finish_reason}])
+
+
+def _finish(_request: dict[str, Any]) -> dict[str, Any]:
+    """The tool call that ends every answer of a :class:`HeldStreamServer`: ``finish``."""
+    return finish_response("done")
+
+
+class _HeldStreamHandler(BaseHTTPRequestHandler):
+    """Streams the answer of a :class:`HeldStreamServer` to every request."""
+
+    def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
+        """Stream each held delta, wait for its event, then stream the responder's tool call.
+
+        A wait lasts ``_HELD_S`` at most, so a test that never sets an
+        event keeps no request open for longer.
+        """
+        request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        completion = self.server.responder(request)  # type: ignore[attr-defined]
+        choice = completion["choices"][0]
+        call = choice["message"]["tool_calls"][0]
+        # A daemon that is stopped while its stream is held has closed the socket.
+        with contextlib.suppress(OSError):
+            for delta, released in self.server.held:  # type: ignore[attr-defined]
+                self.wfile.write(_delta(delta))
+                released.wait(_HELD_S)
+            self.wfile.write(_delta({"tool_calls": [{"index": 0, **call}]}))
+            self.wfile.write(_delta({}, choice["finish_reason"]))
+            self.wfile.write(_chunk([], completion["usage"]))
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        """Silence the default stderr access log."""
+
+
+class HeldStreamServer(StandInModelServer):
+    """A stand-in model server whose answer is a stream that the test holds open.
+
+    Every request is answered with the same stream: the held deltas in
+    turn, then the call of ``finish``.  After each delta the stream
+    stops until the event paired with it is set, so a test reads the
+    page while the answer is half sent.
     """
-    m = re.search(r"case\s+'thinking_end':\s*(.*?)break;", src, re.DOTALL)
-    assert m, "could not locate case 'thinking_end': in main.js"
-    return m.group(1)
+
+    handler_class = _HeldStreamHandler
+
+    def __init__(self, held: list[tuple[dict[str, Any], threading.Event]]) -> None:
+        """Start the server on a free loopback port.
+
+        Args:
+            held: The deltas of the answer's only choice, in order, each
+                with the event that lets the stream go on after it.
+        """
+        super().__init__(_finish)
+        self._server.held = held  # type: ignore[attr-defined]
 
 
-def test_main_js_does_not_contain_click_to_expand_label() -> None:
-    """The ``Thinking (click to expand)`` label is forbidden in main.js.
+@contextlib.contextmanager
+def streaming_task(
+    browser: Browser, home: Path, deltas: list[dict[str, Any]],
+) -> Iterator[tuple[Page, list[str], str, list[threading.Event]]]:
+    """Start a task whose answer streams *deltas*, in the full transcript of a daemon's page.
 
-    The ban is scoped to the thinking panel: the label must not be
-    attached to the thinking UI (``Thinking (click to expand)``) and the
-    ``thinking_start`` / ``thinking_delta`` / ``thinking_end`` handlers
-    must never set it.  The unrelated ``summary`` tool panel legitimately
-    shows a "(click to expand)" header hint (see
-    ``src/kiss/webapp/test/summaryHeaderExpandHint.test.js``), so a
-    blanket substring ban over all of main.js would be wrong.
+    The page is the one a daemon with the home *home* serves, 1280 x 900,
+    with compact mode turned off by its line of the "..." menu.  The
+    task typed into it runs on a :class:`HeldStreamServer`: its answer
+    stops after each of *deltas* until the test sets that delta's event,
+    and ends with the call of ``finish``.
+
+    The daemon sends the page the task's events with the id of the tab
+    the task runs in, the tab on screen.  For the task's update it also
+    asks a sub-agent what the task has done so far; the sub-agent runs
+    on the same model server and gets the same answer, so the daemon
+    sends the same events once more, with the id of the sub-agent's own
+    tab (``<tab id>__sub_<task id>``), which is not on screen.
+
+    Yields:
+        The page, once the task is sent; the frames its daemon has sent
+        it (the list grows; ``await_frame`` reads it); the id of the
+        task's tab, by which ``await_frame`` tells the task's events
+        from the sub-agent's; and the events, one for each of *deltas*
+        in order.  When the block ends every event is set and the page,
+        the daemon and the server are stopped.
     """
-    src = _read_main_js()
-    assert "Thinking (click to expand)" not in src, (
-        "main.js still contains the forbidden 'Thinking (click to expand)' "
-        "label. The user explicitly said this bar MUST NOT be shown — the "
-        "thinking panel must stay expanded with the streamed tokens."
-    )
-    for case in ("thinking_start", "thinking_delta", "thinking_end"):
-        m = re.search(rf"case\s+'{case}':\s*(.*?)break;", src, re.DOTALL)
-        if m is None:
-            continue
-        assert "click to expand" not in m.group(1), (
-            f"the {case} handler sets a 'click to expand' label — the "
-            "thinking panel must stay expanded with the streamed tokens."
-        )
+    events = [threading.Event() for _ in deltas]
+    server = HeldStreamServer(list(zip(deltas, events, strict=True)))
+    try:
+        with daemon_window(
+            browser, home, [], model_url=server.url, width=1280, height=900,
+        ) as (page, _sent, received):
+            page.click("#more-btn", timeout=PAGE_MS)
+            page.click("#compact-btn", timeout=PAGE_MS)
+            assert page.evaluate(
+                "() => document.body.classList.contains('compact-mode-on')") is False
+            tab_id = page.evaluate("() => window._testApi.getActiveTabId()")
+            start_task(page, "plan the ledger migration")
+            yield page, received, tab_id, events
+    finally:
+        for event in events:
+            event.set()
+        server.stop()
 
 
-def test_thinking_end_handler_does_not_hide_content() -> None:
-    """``thinking_end`` must keep the ``.think`` text visible.
+def test_thinking_text_stays_visible_after_thinking_end(
+    daemon_browser: Browser, tmp_path: Path,  # noqa: F811
+) -> None:
+    """The streamed thinking tokens are visible while they stream and
+    stay visible, uncollapsed, once ``thinking_end`` arrives."""
+    deltas = [{"reasoning_content": _TOKEN}, {"content": _SENTENCE}]
+    with streaming_task(daemon_browser, tmp_path / "daemon", deltas) as (
+        page, received, tab_id, events,
+    ):
+        # The daemon's part: it starts the task, whose first model call
+        # streams the reasoning.
+        await_frame(page, received, "thinking_delta", tabId=tab_id, text=_TOKEN)
+        page.wait_for_function(
+            "(t) => (document.querySelector('#output .think') || {}).textContent === t",
+            arg=_TOKEN, timeout=PAGE_MS)
+        streaming = page.evaluate(_THINK_PROBE)
+        assert streaming["visible"] and streaming["height"] > 0, streaming
 
-    Concretely: it must not add the ``hidden`` class and must not set
-    a ``(click to expand)`` label.  The panel stays expanded so the
-    streamed thinking tokens remain on screen.
-    """
-    src = _read_main_js()
-    body = _extract_thinking_end_case(src)
+        page.evaluate(_NOTE_AT_THINKING_END_JS, tab_id)
+        seen = received_so_far(page, received)
+        events[0].set()
+        # The daemon's part: the stream goes on, the daemon closes the
+        # thinking block and sends the sentence behind it.
+        await_frame(page, received, "thinking_end", seen, tabId=tab_id)
+        # The page's part: what it shows once it has dealt with ``thinking_end``,
+        # with no answer text yet (the look is the listener's, see above).
+        page.wait_for_function("() => window.__atThinkingEnd", timeout=PAGE_MS)
+        ended = page.evaluate("() => window.__atThinkingEnd")
+        assert ended["text"] == _TOKEN, ended
+        assert ended["visible"] and ended["height"] > 0, ended
+        assert ended["display"] != "none", ended
+        assert "click to expand" not in ended["output"], ended
+        assert _SENTENCE not in ended["output"], ended
 
-    assert "hidden" not in body, (
-        "thinking_end handler still hides the .cnt element "
-        "(found 'hidden' in the case body). Panel must stay expanded."
-    )
-    assert "click to expand" not in body, (
-        "thinking_end handler still sets a 'click to expand' label."
-    )
-    assert "collapsed" not in body, (
-        "thinking_end handler still flips the arrow to the collapsed state."
-    )
-
-
-def test_thinking_start_handler_creates_expanded_panel() -> None:
-    """Sanity: ``thinking_start`` still creates the visible ``.think`` text block.
-
-    Confirms the streaming deltas have somewhere to append to: the
-    plain text block inside the Thoughts panel (no header, no ``.cnt``
-    box of its own).
-    """
-    src = _read_main_js()
-    m = re.search(r"case\s+'thinking_start':\s*(.*?)break;", src, re.DOTALL)
-    assert m, "could not locate case 'thinking_start':"
-    body = m.group(1)
-    assert "thinkEl" in body
-    assert "mkEl('div', 'think')" in body, "thinking_start must create the .think block"
-    assert "add('hidden')" not in body
+        # The sentence behind it leaves the thinking text as it is.  The
+        # page draws the sentence as Markdown while it streams: one
+        # paragraph, whose text ends with the line break of its block.
+        await_frame(page, received, "text_delta", seen, tabId=tab_id, text=_SENTENCE)
+        page.wait_for_function(
+            "(t) => ((document.querySelector('#output .txt') || {}).textContent || '')"
+            ".trim() === t",
+            arg=_SENTENCE, timeout=PAGE_MS)
+        ended = page.evaluate(_THINK_PROBE)
+        assert ended["text"] == _TOKEN, ended
+        assert ended["visible"] and ended["height"] > 0, ended
+        assert ended["display"] != "none", ended
+        assert "click to expand" not in ended["output"], ended

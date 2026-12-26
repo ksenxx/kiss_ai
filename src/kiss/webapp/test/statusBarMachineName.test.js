@@ -13,7 +13,7 @@
 'use strict';
 
 const assert = require('assert');
-const {makePage, send} = require('./simplify2_harness');
+const {makePage, send, byId} = require('./simplify2_harness');
 
 function testMachineNameLandsInTheStatusBar() {
   const {win} = makePage();
@@ -21,7 +21,7 @@ function testMachineNameLandsInTheStatusBar() {
   assert.ok(el, '#status-machine must exist in the status bar');
   assert.strictEqual(
     el.closest('#tab-status-bar'),
-    win.document.getElementById('tab-status-bar'),
+    byId(win, 'tab-status-bar'),
     'the machine name lives in the tokens/cost/steps bar',
   );
   assert.strictEqual(el.textContent, '', 'empty until the daemon reports');

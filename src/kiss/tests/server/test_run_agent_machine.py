@@ -33,6 +33,7 @@ on the planned command without a daemon.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import functools
 import ipaddress
@@ -48,6 +49,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import AsyncIterator, Callable
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -57,18 +59,24 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from kiss.agents.sorcar import machine_channel
+from kiss.agents.sorcar import db_files, machine_channel
 from kiss.agents.sorcar import machines as mach
-from kiss.agents.sorcar.local_endpoint import LOCAL_ENDPOINT_ENV
+from kiss.agents.sorcar.local_endpoint import LOCAL_ENDPOINT_ENV, call_off_thread
 from kiss.core import user_config as vc
 from kiss.core.config import kiss_home
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
-from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
+from kiss.tests.conftest import find_free_port, source_pinned_env
+from kiss.tests.local_ws import (
+    LocalReader,
+    LocalWriter,
+    _generate_self_signed_cert,
+    open_local_connection,
+)
 from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.parallel_agent_harness import restore_env
 from kiss.tests.server.pause import Pause
 from kiss.tests.server.remote_tabs_probe import machine_of
+from kiss.tests.server.test_remote_tabs import machine_tabs
 
 CHILD_SUMMARY = "<p>Hello from the box sub-agent</p>"
 PARENT_SUMMARY = "<p>The box answered</p>"
@@ -95,7 +103,7 @@ def _default_script(machine: str) -> list[dict[str, Any]]:
     """The one round trip: delegate, the child finishes, the caller finishes."""
     return [
         _run_agent(task=CHILD_TASK, machine=machine),
-        _finish(CHILD_SUMMARY, pause=2.0),  # the sub-agent: a viewer can attach meanwhile
+        _finish(CHILD_SUMMARY, pause=0.1),  # the sub-agent: held until a viewer has it
         _finish(PARENT_SUMMARY),
     ]
 
@@ -106,36 +114,55 @@ class _DelegatingModel(BaseHTTPRequestHandler):
     Both daemons share it, so the script interleaves the local task's
     answers and its remote sub-agents' (a sub-agent's call comes while
     its caller waits).  An ``agent_job`` call is completed with the job
-    id of the last ``run_agent`` notice the model was shown.  The tool
-    results the model was given are kept, so a test can read what the
-    calling model saw, and so is every request body (``requests``: its
-    messages and the tools offered).  The counter is per test.
+    id of the last ``run_agent`` notice the model was shown.  A request
+    whose first user message holds a key of ``by_task`` gets that key's
+    answer instead, and takes no turn of the script: siblings that run
+    at once get their own answers whichever asks first, and before or
+    after their caller's next call.  The tool results the model was given
+    are kept, so a test can read what the calling model saw, and so is
+    every request body (``requests``: its messages and the tools
+    offered).  The counter is per test.
     """
 
     script: list[dict[str, Any]] = []
+    by_task: dict[str, dict[str, Any]] = {}
     calls = 0
     tool_results: list[str] = []
     requests: list[dict[str, Any]] = []
-    # Clear while a test's late surface attaches: an answer that pauses for a
-    # viewer then waits for that viewer, however slow the daemon under test is.
+    # Clear while a test holds the sub-agent's answer for a viewer: an answer
+    # that pauses then waits until the test sets it (its handshake's end, or
+    # its clean-up).  ``hold`` outlasts every wait of a test (600 s at most);
+    # an answer still held then is an HTTP 400 (no client retries it), which
+    # fails the run, not the scripted completion.
     attached = threading.Event()
     attached.set()
+    hold = 900
+    # The deadline of every read and write on a connection: one that never
+    # sends its whole request is dropped, not waited for by the only thread.
+    timeout = 10
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         pass
 
     def do_POST(self) -> None:  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0) or 0)))
-        _DelegatingModel.calls += 1
         _DelegatingModel.requests.append(body)
         for message in body.get("messages", []):
             if message.get("role") == "tool":
                 _DelegatingModel.tool_results.append(str(message.get("content", "")))
-        script = _DelegatingModel.script
-        answer = script[min(_DelegatingModel.calls, len(script)) - 1]
+        asked = next(
+            (str(m.get("content")) for m in body.get("messages", []) if m.get("role") == "user"),
+            "",
+        )
+        answer = next((a for text, a in _DelegatingModel.by_task.items() if text in asked), None)
+        if answer is None:
+            _DelegatingModel.calls += 1
+            script = _DelegatingModel.script
+            answer = script[min(_DelegatingModel.calls, len(script)) - 1]
         time.sleep(answer["pause"])
-        if answer["pause"]:
-            _DelegatingModel.attached.wait(60)
+        if answer["pause"] and not _DelegatingModel.attached.wait(_DelegatingModel.hold):
+            self.send_error(400, "the held answer was never released")
+            return
         tool_calls = []
         for index, (name, arguments) in enumerate(answer["calls"]):
             if name == "agent_job":
@@ -180,22 +207,30 @@ def _entry(name: str, url: str = "", ssh: str = "") -> mach.Machine:
     return mach.Machine(name=name, url=url, ssh=ssh, key=key)
 
 
-def _machine_state() -> tuple[list[mach.Machine], dict[str, tuple[str, str]], str | None]:
-    """The registry, the host names learnt of its machines and the text of their file."""
+def _machine_state() -> tuple[
+    list[mach.Machine], dict[str, tuple[str, str]], set[str], str | None,
+]:
+    """The registry, the host names learnt of its machines (and those owed a save), their file."""
     hosts_file = kiss_home() / mach.HOSTS_FILE
+    with mach._hosts_lock:
+        hosts, unsaved = dict(mach._hosts), set(mach._unsaved_hosts)
     return (
-        mach.load_machines(), dict(mach._hosts),
+        mach.load_machines(), hosts, unsaved,
         hosts_file.read_text() if hosts_file.exists() else None,
     )
 
 
 def _restore_machine_state(
-    registry: list[mach.Machine], hosts: dict[str, tuple[str, str]], hosts_text: str | None,
+    registry: list[mach.Machine], hosts: dict[str, tuple[str, str]], unsaved: set[str],
+    hosts_text: str | None,
 ) -> None:
     """Put back what :func:`_machine_state` returned."""
     mach.save_machines(registry)
-    mach._hosts.clear()
-    mach._hosts.update(hosts)
+    with mach._hosts_lock:
+        mach._hosts.clear()
+        mach._hosts.update(hosts)
+        mach._unsaved_hosts.clear()
+        mach._unsaved_hosts.update(unsaved)
     hosts_file = kiss_home() / mach.HOSTS_FILE
     if hosts_text is None:
         hosts_file.unlink(missing_ok=True)
@@ -214,7 +249,7 @@ def _remote_rows(home: Path) -> list[tuple[str, str]]:
 
 def _remote_results(home: Path, task_id: str) -> list[dict[str, Any]]:
     """The ``result`` events in the transcript the remote daemon's history keeps of *task_id*."""
-    with closing(sqlite3.connect(home / "history.db")) as db:
+    with closing(db_files.connect(home / "history.db")) as db:
         events = [
             json.loads(event)
             for (event,) in db.execute(
@@ -224,9 +259,56 @@ def _remote_results(home: Path, task_id: str) -> list[dict[str, Any]]:
     return [event for event in events if event.get("type") == "result"]
 
 
-def _moves_a_dispatch_record(frame_locals: dict[str, Any]) -> bool:
-    """Match the move of the records of one dispatch, not that of all a renamed machine has."""
-    return frame_locals.get("task_ids") is not None
+def _serve_model(add_cleanup: Callable[..., Any]) -> HTTPServer:
+    """Serve :class:`_DelegatingModel` on a free loopback port; *add_cleanup* stops it.
+
+    One request at a time, so the script's order is the order the
+    calls came in.  Nothing holds the serving thread for good, so the
+    cleanup's ``shutdown``, which waits for the serving loop, returns:
+    each connection has a deadline (:attr:`_DelegatingModel.timeout`),
+    and so does the listener, for a connection gone between the loop's
+    ``select`` and its ``accept``.
+    """
+    server = HTTPServer(("127.0.0.1", 0), _DelegatingModel)
+    add_cleanup(server.server_close)
+    server.socket.settimeout(0.5)
+    thread = threading.Thread(target=server.serve_forever, name="scripted-model", daemon=True)
+    thread.start()
+    add_cleanup(_joined, thread)
+    add_cleanup(server.shutdown)
+    return server
+
+
+def _joined(thread: threading.Thread) -> None:
+    """Wait for *thread* to end; fail if it has not within 30 s."""
+    thread.join(30)
+    assert not thread.is_alive(), f"{thread.name} still runs"
+
+
+async def _write(writer: LocalWriter, cmd: dict[str, Any]) -> None:
+    """Send *cmd* as one line on *writer*, failing after a minute rather than waiting on."""
+    writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
+    await asyncio.wait_for(writer.drain(), 60)
+
+
+# The ``timeout`` of the tests' ``daemon_client.run`` calls: it bounds the
+# wait, a lost connection's reconnects included.
+_CALL_SECONDS = 300
+
+
+async def _settled(running: asyncio.Future[Any]) -> None:
+    """Wait for the client call *running* to end; fail if it outlives its own bounds.
+
+    The wait does not cancel *running*: cancelling the future of an
+    executor job leaves its thread running, while the clean-up closes
+    what it talks to.  The bound is the call's ``timeout`` plus the
+    grace of a ``cancel`` stop and some slack.
+    """
+    from kiss.agents.sorcar.daemon_client import _STOP_CONFIRM_GRACE_SECONDS
+
+    bound = _CALL_SECONDS + _STOP_CONFIRM_GRACE_SECONDS + 40
+    done, _ = await asyncio.wait({running}, timeout=bound)
+    assert done, "the client call outlived its timeout and its stop"
 
 
 def _sent_to_the_box(frame_locals: dict[str, Any]) -> bool:
@@ -253,16 +335,14 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
         # machine and no host name learnt.
         self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
         self.addCleanup(_restore_machine_state, *_machine_state())
-        _restore_machine_state([], {}, None)
+        _restore_machine_state([], {}, set(), None)
         _DelegatingModel.script = _default_script("box")
+        _DelegatingModel.by_task = {}
         _DelegatingModel.calls = 0
         _DelegatingModel.tool_results = []
         _DelegatingModel.requests = []
-        self.model_port = find_free_port()
-        self.model_server = HTTPServer(("127.0.0.1", self.model_port), _DelegatingModel)
-        self.addCleanup(self.model_server.server_close)
-        threading.Thread(target=self.model_server.serve_forever, daemon=True).start()
-        self.addCleanup(self.model_server.shutdown)
+        self.model_server = _serve_model(self.addCleanup)
+        self.model_port = self.model_server.server_port
         endpoint = f"http://127.0.0.1:{self.model_port}/v1"
         self.model = "gpt-4o-mini"
         config = {"custom_endpoint": endpoint, "custom_api_key": "k", "max_budget": 100}
@@ -300,29 +380,46 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
         })
         # The add's own answer, not the push of the registry watch (the same
         # type with no action), which on a loaded machine comes first.
-        added = await self._next()
-        while added.get("type") != "machines" or added.get("action") != "add":
-            added = await self._next()
+        added = await anext(
+            m async for m in self._frames("the add's answer")
+            if m.get("type") == "machines" and m.get("action") == "add"
+        )
         self.assertEqual(added["error"], "")
 
     async def _send(self, cmd: dict[str, Any]) -> None:
-        self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-        await self.writer.drain()
+        await _write(self.writer, cmd)
 
-    async def _next(self, timeout: float = 90.0) -> dict[str, Any]:
-        line = await asyncio.wait_for(self.reader.readline(), timeout=timeout)
-        assert line, "local connection closed"
-        msg: dict[str, Any] = json.loads(line.decode("utf-8"))
-        return msg
+    async def _frames(
+        self, what: str, budget: float = 300.0, reader: LocalReader | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Yield the frames of *reader* (this test's connection) for *budget* seconds.
+
+        The deadline is the whole wait's, not each frame's: the daemon's
+        heartbeats and registry pushes would renew a per-frame one for
+        ever.  Running out fails the test, naming *what* it waited for
+        and the last frames read.
+        """
+        stream = reader or self.reader
+        deadline = time.monotonic() + budget
+        last: list[str] = []
+        while True:
+            try:
+                line = await asyncio.wait_for(
+                    stream.readline(), timeout=max(deadline - time.monotonic(), 0),
+                )
+            except TimeoutError:
+                self.fail(f"no {what} within {budget:.0f} s; the last frames: {last}")
+            assert line, "local connection closed"
+            msg: dict[str, Any] = json.loads(line.decode("utf-8"))
+            last = [*last[-4:], f"{msg.get('type')} {msg.get('tabId') or msg.get('tab_id')}"]
+            yield msg
 
     async def _ask(self, cmd: dict[str, Any], reply_type: str) -> dict[str, Any]:
         """Send *cmd* and return the first *reply_type* message."""
         await self._send(cmd)
-        for _ in range(300):
-            msg = await self._next()
-            if msg.get("type") == reply_type:
-                return msg
-        raise AssertionError(f"no {reply_type} reply")
+        return await anext(
+            m async for m in self._frames(f"{reply_type} reply") if m.get("type") == reply_type
+        )
 
     async def _titles(self, machine: str) -> list[str]:
         """The chat titles of *machine*'s history page."""
@@ -331,16 +428,23 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
 
     async def _delegate(
         self, tab: str, late: bool = False, prompt: str = "Delegate to box", work_dir: str = "",
+        expect: int = 1,
     ) -> tuple[list[dict[str, Any]], str]:
-        """Run *prompt* on *tab* in *work_dir*; answer the relayed ``new_tab`` as a chat page does.
+        """Run *prompt* on *tab* in *work_dir*; answer each relayed ``new_tab`` as a chat page does.
 
-        With *late*, a surface connects while the sub-agent runs and
-        what it was told is kept in ``self.late`` (see :meth:`_late_surface`).
+        A scripted answer with a pause is held until this client got
+        the transcript (``task_events``) of *expect* sub-agents: a
+        ``resumeSession`` that reaches the box after the run ended is
+        told the end alone, which no sleep can rule out.  With *late*, a
+        surface connects while the first sub-agent runs, before that
+        release, and what it was told is kept in ``self.late`` (see
+        :meth:`_late_surface`).  An *expect* of 0, for a run whose
+        sub-agent is refused, holds no answer.
 
-        Returns the frames seen until the tab went idle and the
+        Returns the frames seen until the tab went idle and the first
         sub-agent tab id this client opened ("" when no ``new_tab`` came).
         """
-        if late:  # the sub-agent's answer waits for the late surface
+        if expect:
             _DelegatingModel.attached.clear()
             self.addCleanup(_DelegatingModel.attached.set)
         await self._send({
@@ -348,22 +452,31 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
             "model": self.model, "workDir": work_dir or self.tmpdir,
         })
         seen: list[dict[str, Any]] = []
-        child = ""
-        for _ in range(2000):
-            msg = await self._next()
+        children: dict[str, str] = {}  # task id -> the tab this client opened
+        replayed: set[str] = set()
+        async for msg in self._frames("end of the calling task", budget=600):
             seen.append(msg)
-            if msg.get("type") == "new_tab" and not child:
+            kind = msg.get("type")
+            if kind == "new_tab" and not children:
                 self.assertEqual(msg["parent_tab_id"], tab)
-                child = f"{tab}__sub_{msg['task_id']}"
+            if (
+                kind == "new_tab" and msg["parent_tab_id"] == tab
+                and msg["task_id"] not in children
+            ):
+                children[msg["task_id"]] = f"{tab}__sub_{msg['task_id']}"
                 await self._send({
-                    "type": "resumeSession", "taskId": msg["task_id"], "tabId": child,
+                    "type": "resumeSession", "taskId": msg["task_id"],
+                    "tabId": children[msg["task_id"]],
                 })
-                if late:
+                if late and len(children) == 1:
                     self.late = await self._late_surface(tab, msg["task_id"])
+            elif kind == "task_events" and msg.get("tabId") in children.values():
+                replayed.add(msg["tabId"])
+                if len(replayed) >= expect:
                     _DelegatingModel.attached.set()
-            if msg.get("type") == "status" and msg.get("tabId") == tab and not msg["running"]:
-                return seen, child
-        raise AssertionError("the calling task never went idle")
+            if kind == "status" and msg.get("tabId") == tab and not msg["running"]:
+                return seen, next(iter(children.values()), "")
+        raise AssertionError("unreachable: _frames fails the test when it runs out")
 
     async def _until_ended(self, seen: list[dict[str, Any]], child: str) -> None:
         """Read on, into *seen*, until the sub-agent tab *child* is told its end (``subagentDone``).
@@ -375,12 +488,12 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
         core).  The stream relays the box's end, or, retired before it
         came, ends the tab itself.
         """
-        deadline = time.monotonic() + 60
-        while ("subagentDone", child) not in [(m["type"], m.get("tab_id")) for m in seen]:
-            try:
-                seen.append(await self._next(timeout=deadline - time.monotonic()))
-            except TimeoutError:
-                self.fail(f"the sub-agent tab {child} was never told its end")
+        if ("subagentDone", child) in [(m["type"], m.get("tab_id")) for m in seen]:
+            return
+        async for msg in self._frames(f"end of the sub-agent tab {child}", budget=60):
+            seen.append(msg)
+            if (msg["type"], msg.get("tab_id")) == ("subagentDone", child):
+                return
 
     async def _late_surface(self, tab: str, task_id: str) -> dict[str, dict[str, Any]]:
         """Connect a surface, send ``ready``, open the running sub-agent's tab as it would.
@@ -391,23 +504,19 @@ class TwoDaemonsCase(IsolatedAsyncioTestCase):
         reader, writer = await open_local_connection(self.server)
         child = f"{tab}__late_{task_id}"
         try:
-            writer.write(json.dumps({"type": "ready", "restoredTabs": []}).encode() + b"\n")
-            await writer.drain()
+            await _write(writer, {"type": "ready", "restoredTabs": []})
             seen: dict[str, dict[str, Any]] = {}
-            for _ in range(400):
-                line = await asyncio.wait_for(reader.readline(), timeout=90.0)
-                msg = json.loads(line.decode("utf-8"))
+            async for msg in self._frames("late surface's replay", budget=120, reader=reader):
                 kind = str(msg.get("type"))
                 if kind == "new_tab" and msg.get("parent_tab_id") == tab and "new_tab" not in seen:
                     seen["new_tab"] = msg
-                    writer.write(json.dumps({
+                    await _write(writer, {
                         "type": "resumeSession", "taskId": msg["task_id"], "tabId": child,
-                    }).encode() + b"\n")
-                    await writer.drain()
+                    })
                 elif kind == "task_events" and msg.get("tabId") == child:
                     seen["task_events"] = msg
                     return seen
-            raise AssertionError(f"incomplete late replay: {sorted(seen)}")
+            raise AssertionError("unreachable: _frames fails the test when it runs out")
         finally:
             writer.close()
 
@@ -471,14 +580,7 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         # registry, not in the remote's.
         tabs = await self._ask({"type": "ready", "tabId": tab}, "tabs_state")
         self.assertEqual([t["tabId"] for t in tabs["tabs"]], [tab])
-        box = next(m for m in mach.load_machines() if m.name == "box")
-        # A minute to answer, not a request's usual 8 s: a daemon's first
-        # ``ready`` loads the model backends and every SEA script before it
-        # sends ``tabs_state`` (10.3 s measured on a busy machine).
-        remote_tabs = await asyncio.to_thread(
-            mach.link_for(box).request, {"type": "ready"}, "tabs_state", 60,
-        )
-        self.assertEqual(remote_tabs["tabs"], [])
+        self.assertEqual(await machine_tabs(self.remote.home), [])
         # The task is the remote daemon's: its history has the row (nested
         # under the local caller's task id), ours has only the caller.
         local_titles = await self._titles(mach.LOCAL_MACHINE)
@@ -487,6 +589,13 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         self.assertEqual(
             _remote_rows(self.remote.home), [(CHILD_TASK, caller["settings"]["task_id"])],
         )
+        # The parent ID nests the tab here but names no row on the box.
+        # An ordinary (unscheduled) run_agent dispatch is automatic there.
+        with closing(sqlite3.connect(self.remote.home / "history.db")) as db:
+            self.assertEqual(
+                db.execute("SELECT is_cron FROM task_history WHERE task = ?", (CHILD_TASK,))
+                .fetchone(), (1,),
+            )
         # The dispatcher's tab was unbound when the call returned.
         remote = self.server._server_api.remote_tabs
         for _ in range(40):
@@ -507,46 +616,40 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         seen, _child = await self._delegate(tab)
         await self._late_spend_reaches_the_caller(seen, tab, "box")
 
-    async def test_a_machine_renamed_while_its_sub_agent_runs_is_asked_its_late_spend(self) -> None:
-        """The fold is recorded under the name the machine has once the sub-agent returns.
-
-        The dispatch kept the name it was sent with.  Renamed while the
-        sub-agent ran, the machine was followed (the records under its
-        old name moved to the new one) before this record existed: it
-        was filed under a name that is no machine's, and the spend the
-        box added to the row later was never asked of it.
-        """
-        await self._renamed_around_the_return("tab-renamed-mid-run", ["box", "lab"])
-
-    async def test_a_machine_renamed_again_as_its_record_is_moved_is_asked_its_late_spend(
-        self,
-    ) -> None:
-        """The record follows a rename that lands between the name read and the record's move.
-
-        The name was read once.  Renamed again before the record was
-        moved to the name read, the machine was followed while the
-        record was under its first name still, and the record ended
-        under the second, which is no machine's.
-        """
-        await self._renamed_around_the_return("tab-renamed-twice", ["box", "lab", "desk"])
-
     async def test_a_name_given_to_another_machine_since_it_was_read_runs_no_sub_agent(
         self,
     ) -> None:
         """A sub-agent is not run on a machine that got the name after the dispatch read it.
 
-        The bind looked the name up again: with the machine renamed and
-        its name given to another in between, the sub-agent ran on that
-        one, and its record then followed the first machine's rename.
+        If the machine is removed and replaced before the bind looks up
+        the name again, the new machine must not get the task.
         """
         from kiss.agents.sorcar import daemon_client
+
+        await self._name_reused_while(daemon_client.run.__code__, "tab-name-reused")
+
+    async def test_a_name_given_to_another_machine_since_the_plan_runs_no_sub_agent(
+        self,
+    ) -> None:
+        """The machine the plan resolved is the one the run is bound to.
+
+        The dispatch looked the name up a second time after the plan had
+        resolved it: the name given to another machine in between, the
+        sub-agent ran on that one.
+        """
+        from kiss.agents.sorcar import agent_dispatch
+
+        await self._name_reused_while(agent_dispatch.dispatch_result.__code__, "tab-plan-reused")
+
+    async def _name_reused_while(self, code: Any, tab: str) -> None:
+        """Give the box's name to another machine while the dispatch is held at *code*."""
         from kiss.agents.sorcar import persistence as th
 
-        self.addCleanup(_restore_machine_state, *_machine_state())
+        # The registry this rewrites is put back by the set-up's cleanup,
+        # which runs once both daemons have stopped watching it.
         count = "SELECT COUNT(*) FROM remote_subtasks"
         before = th._get_db().execute(count).fetchone()[0]
-        tab = "tab-name-reused"
-        with Pause(daemon_client.run.__code__, _sent_to_the_box) as sending:
+        with Pause(code, _sent_to_the_box) as sending:
             await self._send({
                 "type": "submit", "prompt": "Delegate to box", "tabId": tab,
                 "model": self.model, "workDir": self.tmpdir,
@@ -554,69 +657,16 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
             self.assertTrue(await asyncio.to_thread(sending.paused.wait, 60))
             box = next(m for m in mach.load_machines() if m.name == "box")
             mach.save_machines([
-                mach.Machine(name="lab", url=box.url, ssh=box.ssh, key=box.key),
                 mach.Machine(name="box", url=box.url, ssh=box.ssh, key=_entry("spare").key),
             ])
             sending.release()
             seen: list[dict[str, Any]] = []
-            for _ in range(2000):
-                seen.append(await self._next())
-                msg = seen[-1]
+            async for msg in self._frames("end of the calling task", budget=600):
+                seen.append(msg)
                 if msg.get("type") == "status" and msg.get("tabId") == tab and not msg["running"]:
                     break
-            else:
-                self.fail("the calling task never went idle")
         self.assertIn("box names another machine than when the task was sent", str(seen))
         self.assertEqual(th._get_db().execute(count).fetchone()[0], before)
-
-    async def _renamed_around_the_return(self, tab: str, names: list[str]) -> None:
-        """Rename the box along *names* around the return of the sub-agent the task of *tab* runs.
-
-        Once while the sub-agent runs, and once more, when *names* has
-        a third, while the dispatch is held where it moves its record
-        to the second.  The record and the late spend are then checked
-        under the last.
-        """
-        from kiss.agents.sorcar import persistence as th
-
-        _DelegatingModel.attached.clear()  # the sub-agent's answer waits for the rename
-        self.addCleanup(_DelegatingModel.attached.set)
-        seen: list[dict[str, Any]] = []
-        renames = [
-            {"type": "machineAction", "action": "rename", "name": name, "newName": new_name}
-            for name, new_name in zip(names, names[1:])
-        ]
-        with Pause(th._file_remote_subtasks.__code__, _moves_a_dispatch_record) as move:
-            await self._send({
-                "type": "submit", "prompt": "Delegate to box", "tabId": tab,
-                "model": self.model, "workDir": self.tmpdir,
-            })
-            sent = 0  # the renames asked for: the answer to the last names names[sent - 1]
-            for _ in range(2000):
-                msg = await self._next()
-                kind = msg.get("type")
-                if kind == "new_tab" and not sent:
-                    # The sub-agent runs on the box by now.
-                    await self._send(renames[0])
-                    sent = 1
-                elif (
-                    kind == "machines" and msg.get("action")
-                    and sent and msg.get("name") == names[sent - 1]
-                ):
-                    self.assertEqual(msg["error"], "")
-                    _DelegatingModel.attached.set()
-                    if sent < len(renames):
-                        self.assertTrue(await asyncio.to_thread(move.paused.wait, 60))
-                        await self._send(renames[sent])
-                        sent += 1
-                    else:
-                        move.release()
-                seen.append(msg)
-                if kind == "status" and msg.get("tabId") == tab and not msg["running"]:
-                    break
-            else:
-                self.fail("the calling task never went idle")
-        await self._late_spend_reaches_the_caller(seen, tab, names[-1])
 
     async def _late_spend_reaches_the_caller(
         self, seen: list[dict[str, Any]], tab: str, machine: str,
@@ -655,16 +705,12 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
             (parent_id,),
         ).fetchone()
         self.assertEqual(tuple(record), (child_id, machine, self.model, pytest.approx(child_cost)))
-        env = dict(os.environ, KISS_HOME=str(self.remote.home))
-        env["PYTHONPATH"] = os.pathsep.join(
-            os.path.abspath(p) for p in env.get("PYTHONPATH", "").split(os.pathsep) if p
-        )
         await asyncio.to_thread(subprocess.run, [
             sys.executable, "-c",
             "import sys; from kiss.agents.sorcar.persistence import _add_late_task_usage; "
             "assert _add_late_task_usage(sys.argv[1], 25, 0.25, 1)[1] == ''",
             child_id,
-        ], env=env, check=True)
+        ], env=source_pinned_env(KISS_HOME=str(self.remote.home)), check=True, timeout=120)
 
         async def refresh() -> None:
             await self._ask({"type": "getHistory"}, "history")
@@ -682,31 +728,46 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         """``daemon_client.run(machine=...)`` from outside a task: a top-level remote tab."""
         from kiss.agents.sorcar import daemon_client
 
-        _DelegatingModel.script = [_finish(CHILD_SUMMARY, pause=2.0)]
+        # The answer is held until the tab was seen: the run cannot end first.
+        _DelegatingModel.script = [_finish(CHILD_SUMMARY, pause=0.1)]
+        _DelegatingModel.attached.clear()
+        self.addCleanup(_DelegatingModel.attached.set)
         endpoint_file = Path(self.tmpdir) / "sorcar-local.json"
+        stop = threading.Event()
         running = asyncio.get_running_loop().run_in_executor(
             None, functools.partial(
                 daemon_client.run, "Top-level on box", machine="box", model=self.model,
-                endpoint_file=endpoint_file,
+                endpoint_file=endpoint_file, timeout=_CALL_SECONDS, cancel=stop,
             ),
         )
-        # While it runs, every surface shows the dispatcher's tab, bound
-        # to the box (the registry entry a local run publishes).
-        api_tab = ""
-        registry = self.server._agent_server.tab_registry
-        for _ in range(100):
-            api_tab = next(
-                (t["tabId"] for t in registry.snapshot() if t["tabId"].startswith("api-")), "",
-            )
-            if api_tab:
-                break
-            await asyncio.sleep(0.1)
-        self.assertTrue(api_tab, "the run's tab was published")
-        self.assertEqual(machine_of(self.server._server_api.remote_tabs, api_tab), "box")
-        result = await running
+        try:
+            # While it runs, every surface shows the dispatcher's tab, bound
+            # to the box (the registry entry a local run publishes).
+            api_tab = ""
+            registry = self.server._agent_server.tab_registry
+            for _ in range(600):
+                api_tab = next(
+                    (t["tabId"] for t in registry.snapshot() if t["tabId"].startswith("api-")),
+                    "",
+                )
+                if api_tab:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertTrue(api_tab, "the run's tab was published")
+            self.assertEqual(machine_of(self.server._server_api.remote_tabs, api_tab), "box")
+        except BaseException:
+            stop.set()  # a failing test stops the run, not leaves it to its timeout
+            raise
+        finally:
+            _DelegatingModel.attached.set()
+            await _settled(running)
+        result = running.result()
         self.assertTrue(result.success)
         self.assertIn(CHILD_SUMMARY, result.text)
         self.assertEqual(_remote_rows(self.remote.home), [("Top-level on box", "")])
+        history = await self._ask({"type": "getHistory", "machine": "box"}, "history")
+        session = next(s for s in history["sessions"] if s["title"] == "Top-level on box")
+        self.assertTrue(session["is_cron"])
         # The call's closeTab took the tab out of the registry and unbound it.
         published = [api_tab]
         for _ in range(100):
@@ -727,7 +788,10 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         from kiss.agents.sorcar import daemon_client, local_endpoint
         from kiss.tests.agents.sorcar.test_daemon_client_reconnect_2026_10_31 import _TcpRelay
 
-        _DelegatingModel.script = [_finish(CHILD_SUMMARY, pause=5.0)]
+        # The answer is held until the link was cut and the caller is back.
+        _DelegatingModel.script = [_finish(CHILD_SUMMARY, pause=0.1)]
+        _DelegatingModel.attached.clear()
+        self.addCleanup(_DelegatingModel.attached.set)
         endpoint = local_endpoint.read_endpoint(Path(self.tmpdir) / "sorcar-local.json")
         assert endpoint is not None
         port = urlsplit(endpoint.url).port
@@ -738,81 +802,97 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         local_endpoint.write_endpoint(relay_file, dataclasses.replace(
             endpoint, url=endpoint.url.replace(f":{port}", f":{relay.port}"),
         ))
+        started, stop = threading.Event(), threading.Event()
         running = asyncio.get_running_loop().run_in_executor(
             None, functools.partial(
                 daemon_client.run, "Top-level on box", machine="box", model=self.model,
-                endpoint_file=relay_file, reconnect_seconds=15.0,
+                endpoint_file=relay_file, reconnect_seconds=60.0, timeout=_CALL_SECONDS,
+                running=started, cancel=stop,
             ),
         )
-        # The machine's task is in its model call, so the caller has the
-        # run's first frames (its chat among them) when the link drops.
-        for _ in range(300):
-            if _DelegatingModel.calls:
-                break
-            await asyncio.sleep(0.1)
-        await asyncio.sleep(1.0)
-        relay.cut()
-        result = await running
+        try:
+            # The caller was told the run started, and the machine's task is
+            # in its model call, held there: the caller has the run's first
+            # frames (its chat among them) when the link drops.
+            self.assertTrue(await asyncio.to_thread(started.wait, 120), "the run never started")
+            for _ in range(1200):
+                if _DelegatingModel.calls:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertTrue(_DelegatingModel.calls, "the machine's task never asked the model")
+            relay.cut()
+            for _ in range(1200):
+                if relay.accepted >= 2:
+                    break
+                await asyncio.sleep(0.1)
+            self.assertEqual(relay.accepted, 2, "the caller never reconnected")
+        except BaseException:
+            stop.set()  # a failing test stops the run, not leaves it to its timeout
+            raise
+        finally:
+            _DelegatingModel.attached.set()
+            await _settled(running)
+        result = running.result()
         self.assertTrue(result.success)
         self.assertIn(CHILD_SUMMARY, result.text)
         self.assertEqual(relay.accepted, 2)
 
     async def test_two_sub_agents_on_the_machine_keep_their_own_tabs(self) -> None:
         """Siblings on one machine: each stream relays its own run's new_tab, not the other's."""
+        # Each sibling gets its own answer whichever asks first, held until
+        # this client has both transcripts.
+        summaries = {"First on box": "<p>first done</p>", "Second on box": "<p>second done</p>"}
+        _DelegatingModel.by_task = {
+            task: _finish(text, pause=0.1) for task, text in summaries.items()
+        }
         _DelegatingModel.script = [
             {"pause": 0.0, "calls": [
                 ("run_agent", {"task": "First on box", "machine": "box", "wait": "false"}),
                 ("run_agent", {"task": "Second on box", "machine": "box"}),
             ]},
-            _finish("<p>first done</p>", pause=1.0),
-            _finish("<p>second done</p>", pause=3.0),
             {"pause": 0.0, "calls": [("agent_job", {"action": "wait"})]},
             _finish(PARENT_SUMMARY),
         ]
         tab = "tab-two"
-        await self._send({
-            "type": "submit", "prompt": "Delegate twice", "tabId": tab,
-            "model": self.model, "workDir": self.tmpdir,
-        })
-        seen: list[dict[str, Any]] = []
-        children: dict[str, str] = {}  # task id -> the tab this client opened
-        for _ in range(4000):
-            msg = await self._next()
-            seen.append(msg)
-            if msg.get("type") == "new_tab" and msg["task_id"] not in children:
-                self.assertEqual(msg["parent_tab_id"], tab)
-                child = f"{tab}__sub_{msg['task_id']}"
-                children[msg["task_id"]] = child
-                await self._send({
-                    "type": "resumeSession", "taskId": msg["task_id"], "tabId": child,
-                })
-            if msg.get("type") == "status" and msg.get("tabId") == tab and not msg["running"]:
-                break
+        seen, _first = await self._delegate(tab, prompt="Delegate twice", expect=2)
+        children = {
+            m["task_id"]: f"{tab}__sub_{m['task_id']}" for m in seen if m["type"] == "new_tab"
+        }
         self.assertEqual(len(children), 2, f"two new_tabs expected, got {children}")
-        # Each child's transcript, result and end reached its own tab: the
-        # second's stream outlived the first's retirement.
+        with closing(sqlite3.connect(self.remote.home / "history.db")) as db:
+            rows = dict(db.execute("SELECT id, task FROM task_history").fetchall())
+        self.assertEqual(sorted(rows.values()), sorted(summaries))
+        # Each child's transcript, result and end reached its own tab, and
+        # its sibling's did not: the second's stream outlived the first's
+        # retirement.
         for task_id, child in children.items():
+            await self._until_ended(seen, child)
+            task = rows[task_id]
             frames = [m for m in seen if m.get("tabId") == child]
             replay = next(m for m in frames if m["type"] == "task_events")
-            self.assertEqual(replay["taskId"] if "taskId" in replay else task_id, task_id)
-            text = json.dumps(frames)
-            self.assertTrue(
-                "<p>first done</p>" in text or "<p>second done</p>" in text,
-                f"no result on {child}: {[m['type'] for m in frames]}",
+            self.assertEqual((replay["task_id"], replay["task"]), (task_id, task))
+            # Held until both replays came, the result streams live, once.
+            self.assertEqual(
+                [(m.get("taskId"), m.get("summary")) for m in frames if m["type"] == "result"],
+                [(task_id, summaries[task])],
             )
-            await self._until_ended(seen, child)
+            text = json.dumps(frames)
+            (other,) = set(summaries) - {task}
+            self.assertIn(summaries[task], text, f"no result on {child}")
+            self.assertNotIn(summaries[other], text, f"{other}'s output on {child}")
+            self.assertEqual(
+                [str(r.get("summary")) for r in _remote_results(self.remote.home, task_id)],
+                [summaries[task]],
+            )
         results = [t for t in _DelegatingModel.tool_results if "machine=box" in t]
         self.assertTrue(any("first done" in t for t in results), results)
         self.assertTrue(any("second done" in t for t in results), results)
-        self.assertEqual(
-            sorted(t for t, _ in _remote_rows(self.remote.home)), ["First on box", "Second on box"],
-        )
 
     async def test_a_command_runs_as_the_machines_copy(self) -> None:
         """``agent="sh"``: the remote resolves the command itself (``seaCommand``)."""
         _DelegatingModel.script = [
             _run_agent(task="echo hi", agent="sh", machine="box"),
-            _finish(CHILD_SUMMARY, pause=1.0),
+            _finish(CHILD_SUMMARY, pause=0.1),  # held until this client has the transcript
             _finish(PARENT_SUMMARY),
         ]
         tab = "tab-sh"
@@ -929,7 +1009,7 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         """
         _DelegatingModel.script = [
             _run_agent(task=CHILD_TASK, machine="box"),
-            {"pause": 1.0, "calls": [
+            {"pause": 0.1, "calls": [  # held until this client has the transcript
                 ("finish", {"success": False, "summary_in_html": "<p>Could not say hi</p>"}),
             ]},
             _finish(PARENT_SUMMARY),
@@ -942,6 +1022,7 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
         )
         self.assertIn("success: false", tool_result)
         self.assertIn("Could not say hi", tool_result)
+        await self._until_ended(seen, child)
         child_results = [
             m for m in seen if m["type"] == "result" and m.get("tabId") == child
         ]
@@ -985,7 +1066,7 @@ class TestRunAgentOnMachine(TwoDaemonsCase):
     async def test_an_unregistered_machine_is_refused_before_running(self) -> None:
         _DelegatingModel.script = _default_script("nowhere")
         tab = "tab-nowhere"
-        seen, child = await self._delegate(tab)
+        seen, child = await self._delegate(tab, expect=0)
         self.assertEqual(child, "", "nothing ran anywhere")
         tool_result = next(
             (t for t in _DelegatingModel.tool_results if "not a registered machine" in t), "",
@@ -1009,16 +1090,27 @@ def test_a_two_daemons_test_leaves_the_machine_state_as_found() -> None:
             self.assertEqual(mach._hosts, {
                 "box": (mach.local_machine_name(), mach.load_machines()[0].address()),
             })
+            self.assertEqual(mach._unsaved_hosts, set())
 
     found = _machine_state()
-    earlier = _entry("earlier", url="https://127.0.0.1:1")
+    # An earlier ``box`` at another address whose host name is owed a save
+    # (its write failed): the test's own ``box``, saved, is owed none, and
+    # the earlier one is owed it again after.
+    earlier = _entry("box", url="https://127.0.0.1:1")
     mach.save_machines([earlier])
     mach.note_host(earlier, "earlier-host")
+    with mach._hosts_lock:
+        mach._unsaved_hosts.add("box")
     before = _machine_state()
     try:
         result = unittest.TestResult()
         _Registered("test_only_box_is_known").run(result)
-        assert (result.errors + result.failures, _machine_state()) == ([], before)
+        assert result.errors + result.failures == []
+        # Checked directly too, not only through the helpers under test;
+        # other machines known before this test stay as they were.
+        assert mach._hosts.get("box") == ("earlier-host", earlier.address())
+        assert "box" in mach._unsaved_hosts
+        assert _machine_state() == before
     finally:
         _restore_machine_state(*found)
 
@@ -1117,16 +1209,32 @@ def test_find_machine_by_name_or_host() -> None:
     assert mach.machine_host(mach.Machine(name="bad", url="https://[fe80::1")) == ""
 
 
+def _own_addresses(hostname: str) -> set[str]:
+    """This host's addresses from DNS and ``hostname -I``; a source that cannot answer adds none.
+
+    Each lookup is bounded: the resolver takes no timeout of its own, and
+    ``hostname -I`` is Linux's only.
+    """
+    own: set[str] = set()
+    with contextlib.suppress(OSError, TimeoutError):
+        resolved = call_off_thread(functools.partial(socket.getaddrinfo, hostname, None), 10)
+        own.update(str(info[4][0]) for info in resolved)
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        own.update(subprocess.run(
+            ["hostname", "-I"], capture_output=True, text=True, check=False, timeout=10,
+        ).stdout.split())
+    return own
+
+
 def test_is_local_machine() -> None:
     hostname = socket.gethostname()
     local = ["localhost", "LOCALHOST", "127.0.0.1", "127.1.2.3", "::1", "[::1]", hostname,
-             hostname.upper(), mach.local_machine_name(), mach.LOCAL_MACHINE, socket.getfqdn()]
+             hostname.upper(), mach.local_machine_name(), mach.LOCAL_MACHINE]
+    with contextlib.suppress(TimeoutError):  # no resolver answer: the name is not checked
+        local.append(call_off_thread(socket.getfqdn, 10))
     assert [t for t in local if not mach.is_local_machine(t)] == []
     # Every interface address (DNS or not), in any spelling.
-    own = {info[4][0] for info in socket.getaddrinfo(hostname, None)}
-    own.update(subprocess.run(
-        ["hostname", "-I"], capture_output=True, text=True, check=False,
-    ).stdout.split())
+    own = _own_addresses(hostname)
     spellings = {str(ipaddress.ip_address(a)) for a in own} | {
         a.exploded for a in map(ipaddress.ip_address, own)
     }

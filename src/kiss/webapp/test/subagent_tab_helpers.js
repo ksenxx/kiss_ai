@@ -9,7 +9,7 @@
 // evals media/main.js into chat.html).
 
 const assert = require('assert');
-const {send, ofType} = require('./simplify2_harness');
+const {send, ofType, readyTabId} = require('./simplify2_harness');
 
 /** Every sub-agent tab rendered in the tab bar, in DOM order. */
 function subagentTabEls(win) {
@@ -28,24 +28,11 @@ function toolPanel(win, toolName) {
   return null;
 }
 
-/** The first run_parallel tool-call panel, or null. */
-function runParallelPanel(win) {
-  return toolPanel(win, 'run_parallel');
-}
-
-/**
- * Click *panel*'s header chevron (collapse or expand it).
- *
- * @param {object} win The page window.
- * @param {Element} panel The `.ev.tc` panel element.
- * @param {Function} [drain] Called after the click, for pages on the real
- *   transport that collect the frames the click sent.
- */
-function togglePanel(win, panel, drain) {
+/** Click *panel*'s header chevron (collapse or expand it). */
+function togglePanel(win, panel) {
   panel
     .querySelector('.tc-h')
     .dispatchEvent(new win.MouseEvent('click', {bubbles: true}));
-  if (drain) drain();
 }
 
 /**
@@ -78,15 +65,13 @@ function openSubTabIds(win) {
 }
 
 /**
- * The default `deliver(msg)` for *page*: `send`, then (for a transport
+ * Play daemon frame *msg* on *page*: `send`, then (for a transport
  * client from `transport_page_helpers.makeWebappClient`) `drain()`, so
  * the frames the message provoked are in `posted` for the caller.
  */
-function deliverTo(page) {
-  return msg => {
-    send(page.win, msg);
-    if (page.drain) page.drain();
-  };
+function deliver(page, msg) {
+  send(page.win, msg);
+  if (page.drain) page.drain();
 }
 
 /**
@@ -96,11 +81,7 @@ function deliverTo(page) {
  * the backend drives the page: `status running`, the run_parallel
  * `tool_call`, then `new_tab` + `openSubagentTab` per sub-agent.
  *
- * @param {{deliver?: Function, declared?: number, replay?: boolean}}
- *   [opts] `deliver(msg)` replaces `send(win, msg)` for a page fed
- *   through a transport shim; `declared` is how many tasks the
- *   run_parallel call lists (default *n*: a run may spawn fewer
- *   children than it declared); `replay` follows every
+ * @param {{replay?: boolean}} [opts] `replay` follows every
  *   `openSubagentTab` with the child's (empty) `task_events` transcript,
  *   the way the daemon does, which binds the tab to its task id.
  * @returns {{win: object, posted: Array<object>, parentId: string,
@@ -108,27 +89,25 @@ function deliverTo(page) {
  */
 function bootParallelRun(n, page, opts) {
   const {win, posted} = page;
-  const {deliver = deliverTo(page), declared = n, replay = false} = opts || {};
+  const replay = !!(opts && opts.replay);
   if (page.drain) page.drain();
-  const ready = posted.find(m => m.type === 'ready');
-  assert.ok(ready && ready.tabId, 'the page must post ready with a tabId');
-  const parentId = ready.tabId;
+  const parentId = readyTabId(posted);
 
-  deliver({
+  deliver(page, {
     type: 'status',
     running: true,
     tabId: parentId,
     startTs: Date.now(),
   });
   const taskNames = [];
-  for (let i = 0; i < declared; i++) taskNames.push('sub ' + (i + 1));
-  deliver({
+  for (let i = 0; i < n; i++) taskNames.push('sub ' + (i + 1));
+  deliver(page, {
     type: 'tool_call',
     name: 'run_parallel',
     tabId: parentId,
     extras: {tasks: JSON.stringify(taskNames)},
   });
-  const panel = runParallelPanel(win);
+  const panel = toolPanel(win, 'run_parallel');
   assert.ok(panel, 'run_parallel tool_call must render a .ev.tc panel');
 
   const taskIds = [];
@@ -136,12 +115,10 @@ function bootParallelRun(n, page, opts) {
   for (let i = 0; i < n; i++) {
     const taskId = 'sub-task-' + (i + 1);
     taskIds.push(taskId);
-    const tabId = spawnSubagent(page, parentId, taskId, 'sub ' + (i + 1), i, {
-      deliver,
-    });
+    const tabId = spawnSubagent(page, parentId, taskId, 'sub ' + (i + 1), i);
     subTabIds.push(tabId);
     if (replay) {
-      deliver({
+      deliver(page, {
         type: 'task_events',
         tabId,
         task: 'sub ' + (i + 1),
@@ -245,6 +222,17 @@ function stripContentTabEls(win) {
   );
 }
 
+/** The tab id of the active entry of the tab strip, or null. */
+function stripActive(win) {
+  const el = win.document.querySelector('#tab-list .chat-tab.active');
+  return el ? el.dataset.tabId : null;
+}
+
+/** Whether the tab strip (`#tab-bar`) is on view. */
+function stripShown(win) {
+  return win.document.getElementById('tab-bar').style.display !== 'none';
+}
+
 /** The tab-bar element of tab *tabId*, or null. */
 function tabEl(win, tabId) {
   return win.document.querySelector(
@@ -281,19 +269,39 @@ function chatSurfaceVisible(win) {
   return !!out && out.style.display !== 'none';
 }
 
-function touchEvent(win, type, target, points, changed) {
+/** One finger's touch event of *type* on *target* at x (y is 100). */
+function touch(win, type, target, x) {
+  const at = [{clientX: x, clientY: 100}];
+  const lifted = type === 'touchend' || type === 'touchcancel';
   const e = new win.Event(type, {bubbles: true, cancelable: true});
-  Object.defineProperty(e, 'touches', {value: points});
-  Object.defineProperty(e, 'changedTouches', {value: changed || points});
+  Object.defineProperty(e, 'touches', {value: lifted ? [] : at});
+  Object.defineProperty(e, 'changedTouches', {value: at});
   target.dispatchEvent(e);
+}
+
+/**
+ * A fast one-finger drag across *target* from x = *from* to x = *to*;
+ * *during* runs before the finger lifts.  The page's clock stands still
+ * for the gesture: mobileSwipe.js times a touch with `Date.now`, and a
+ * stalled run between two events would turn the drag into a slow one.
+ */
+function swipe(win, target, from, to, during) {
+  const running = win.Date.now;
+  const at = running.call(win.Date);
+  win.Date.now = () => at;
+  try {
+    touch(win, 'touchstart', target, from);
+    touch(win, 'touchmove', target, to);
+    if (during) during();
+    touch(win, 'touchend', target, to);
+  } finally {
+    win.Date.now = running;
+  }
 }
 
 /** The user swipes left on the chat: the file screen comes on view. */
 function swipeLeftToFileScreen(win) {
-  const page = win.document.getElementById('output');
-  touchEvent(win, 'touchstart', page, [{clientX: 300, clientY: 100}]);
-  touchEvent(win, 'touchmove', page, [{clientX: 100, clientY: 100}]);
-  touchEvent(win, 'touchend', page, [], [{clientX: 100, clientY: 100}]);
+  swipe(win, win.document.getElementById('output'), 300, 100);
 }
 
 /**
@@ -307,16 +315,15 @@ function swipeLeftToFileScreen(win) {
  * @param {string} taskId The sub-agent's task id.
  * @param {string} desc The tab's description.
  * @param {number} idx The child's index in its fan-out.
- * @param {object} [opts] `deliver(msg)` plays a daemon frame (default
- *   `deliverTo(page)`); `extra` adds fields to the `openSubagentTab`
+ * @param {object} [opts] `extra` adds fields to the `openSubagentTab`
  *   frame.
  * @returns {string} The sub-agent's tab id.
  */
 function spawnSubagent(page, parentId, taskId, desc, idx, opts) {
   const {win, posted} = page;
-  const {deliver = deliverTo(page), extra = {}} = opts || {};
+  const extra = (opts && opts.extra) || {};
   const before = posted.length;
-  deliver({
+  deliver(page, {
     type: 'new_tab',
     task_id: taskId,
     parent_tab_id: parentId,
@@ -335,6 +342,7 @@ function spawnSubagent(page, parentId, taskId, desc, idx, opts) {
       'EVERY sub-agent)',
   );
   deliver(
+    page,
     Object.assign(
       {
         type: 'openSubagentTab',
@@ -385,7 +393,6 @@ module.exports = {
   openSubTabIds,
   subagentTabEls,
   toolPanel,
-  runParallelPanel,
   togglePanel,
   finishFanOut,
   bootParallelRun,
@@ -396,11 +403,15 @@ module.exports = {
   contentTabs,
   contentTabFor,
   stripContentTabEls,
+  stripActive,
+  stripShown,
   tabEl,
   reportFrames,
   visibleSrcdoc,
   activeTabId,
   chatSurfaceVisible,
+  touch,
+  swipe,
   swipeLeftToFileScreen,
   spawnSubagent,
 };

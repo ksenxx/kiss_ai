@@ -34,116 +34,72 @@ opened the chat BEFORE the task started:
 4. A tab that navigated away (``newChat``) or closed (``closeTab``)
    must STOP receiving streams for chats it no longer displays.
 
-The agent stack is real (``ChatSorcarAgent.run`` →
-``ChatSorcarAgent.run`` → task-id allocation → printer subscription);
-only the innermost LLM-driven ``run`` (the grandparent of
-``SorcarAgent``) is replaced so no model call happens.  The captured
-``broadcast`` mirrors :meth:`WebPrinter.broadcast` fan-out exactly:
-explicit-``tabId`` events pass verbatim and task events are duplicated
-once per subscribed tab, each copy stamped with the viewer's tab id.
+The agent stack is real (``ChatSorcarAgent.run`` → task-id allocation
+→ printer subscription → the agent loop) down to the model call,
+which a local stand-in answers with one line of text and ``finish``;
+the run streams that text as a ``text_delta``.  The server's
+printer is a :class:`MemoryPrinter`, whose ``broadcast`` mirrors
+:meth:`WebPrinter.broadcast` fan-out: explicit-``tabId`` events pass
+verbatim and task events are duplicated once per subscribed tab, each
+copy stamped with the viewer's tab id.
 """
 
 from __future__ import annotations
 
 import shutil
 import tempfile
-import threading
 import unittest
-from typing import Any, cast
-
-import yaml
+from typing import Any
 
 import kiss.agents.sorcar.persistence as th
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent
-from kiss.core.models.model_info import get_available_models
 from kiss.server import agent_state
 from kiss.server.server import AgentServer
+from kiss.tests.server._memory_printer import MemoryPrinter
 from kiss.tests.server.conftest import (
     init_repo,
     redirect_persistence,
     restore_persistence,
-    restore_sorcar_parent_run,
 )
+from kiss.tests.server.parallel_agent_harness import (
+    STANDIN_MODEL,
+    StandInModelServer,
+    finish_response,
+)
+from kiss.tests.server.test_autocommit_wire_toggle import _FakeCredentials
 
 _LIVE_TEXT = "live-follow-up-delta"
 
 
-def _make_server() -> tuple[AgentServer, list[dict[str, Any]], threading.Lock]:
-    """Create a ``AgentServer`` whose broadcasts mirror ``WebPrinter``.
+def _say_live_text_and_finish(request: dict[str, Any]) -> dict[str, Any]:
+    """Answer a run's model call with ``_LIVE_TEXT`` and ``finish``.
 
-    Events with an explicit ``tabId`` are captured verbatim; events
-    with a (thread-local) task id are recorded, persisted, and fanned
-    out once per subscribed tab with the viewer's ``tabId`` stamped —
-    exactly the dispatch that decides which frontend tabs (across all
-    connected windows) see a task's stream.
+    The real run streams the text to its task's subscribers as one
+    ``text_delta``, so the tests can observe exactly which tabs the
+    live stream fans out to.
     """
-    server = AgentServer()
-    events: list[dict[str, Any]] = []
-    lock = threading.Lock()
-    printer = server.printer
-
-    def capture(event: dict[str, Any]) -> None:
-        if "tabId" in event:
-            with lock:
-                events.append(event)
-            return
-        ev = printer._inject_task_id(event)
-        if not ev.get("taskId"):
-            with lock:
-                events.append(ev)
-            return
-        with printer._lock:
-            printer._record_event(ev)
-        printer._persist_event(ev)
-        for tab_id in printer._fanout_targets(ev.get("taskId")):
-            with lock:
-                events.append({**ev, "tabId": tab_id})
-
-    printer.broadcast = capture  # type: ignore[assignment]
-    return server, events, lock
-
-
-def _patch_grandparent_run() -> Any:
-    """Replace the LLM-driven grandparent ``run`` with a stub.
-
-    ``ChatSorcarAgent.run`` and ``ChatSorcarAgent.run`` (which owns
-    task-id allocation and printer subscription — the code under test)
-    stay REAL; only the innermost agent loop is stubbed.  The stub
-    broadcasts one ``text_delta`` so the tests can observe exactly
-    which tabs the live stream fans out to.
-    """
-    parent = cast(Any, SorcarAgent.__mro__[1])
-    original = parent.run
-
-    def _run_proxy(self_agent: Any, **kwargs: Any) -> str:
-        printer = kwargs.get("printer") or getattr(self_agent, "printer", None)
-        if printer is not None:
-            printer.broadcast({"type": "text_delta", "text": _LIVE_TEXT})
-        return str(yaml.dump({"success": True, "summary": "done"}))
-
-    parent.run = _run_proxy
-    return original
+    response = finish_response()
+    response["choices"][0]["message"]["content"] = _LIVE_TEXT
+    return response
 
 
 class TestChatViewerLiveStream(unittest.TestCase):
     """Tabs that opened a chat must receive later tasks' live streams."""
 
     def setUp(self) -> None:
-        models = get_available_models()
-        if not models:
-            self.skipTest("no model API key configured")
-        self.model = models[0]
+        # Each undo is registered as soon as its resource exists: cleanups
+        # run (last first) even when setUp raises.
         self.tmpdir = tempfile.mkdtemp()
-        self.saved = redirect_persistence(self.tmpdir)
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.addCleanup(th._close_thread_db)
+        self.addCleanup(agent_state.agent_states.clear)
+        # A blank-but-one key set makes the stand-in's model name available.
+        self.addCleanup(_FakeCredentials().restore)
+        self.standin = StandInModelServer(_say_live_text_and_finish)
+        self.addCleanup(self.standin.stop)
         init_repo(self.tmpdir)
-        self.server, self.events, self.lock = _make_server()
-        self.original_run = _patch_grandparent_run()
-
-    def tearDown(self) -> None:
-        restore_sorcar_parent_run(self.original_run)
-        agent_state.agent_states.clear()
-        restore_persistence(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.printer = MemoryPrinter()
+        self.server = AgentServer(printer=self.printer)
 
     def _tab_state(self, tab_id: str) -> agent_state.AgentState:
         state = agent_state.find_by_tab(tab_id)
@@ -152,7 +108,8 @@ class TestChatViewerLiveStream(unittest.TestCase):
 
     def _run_and_wait(self, tab_id: str, prompt: str) -> None:
         self.server._handle_command({
-            "type": "run", "prompt": prompt, "model": self.model,
+            "type": "run", "prompt": prompt, "model": STANDIN_MODEL,
+            "modelConfig": self.standin.model_config, "classifyTasks": False,
             "workDir": self.tmpdir, "tabId": tab_id, "autoCommit": True,
         })
         t = self._tab_state(tab_id).task_thread
@@ -161,8 +118,7 @@ class TestChatViewerLiveStream(unittest.TestCase):
         assert not t.is_alive()
 
     def _events_since(self, idx: int) -> list[dict[str, Any]]:
-        with self.lock:
-            return list(self.events[idx:])
+        return self.printer.emitted[idx:]
 
     def _live_delta_tab_ids(self, since: int) -> set[str]:
         return {
@@ -203,7 +159,7 @@ class TestChatViewerLiveStream(unittest.TestCase):
             f"one chat must be bound to exactly one tab, got {bound}"
         )
 
-        mark = len(self.events)
+        mark = len(self.printer.emitted)
         self._run_and_wait(tab_b, "follow-up task")
 
         post = self._events_since(mark)
@@ -230,7 +186,7 @@ class TestChatViewerLiveStream(unittest.TestCase):
 
         # A run from the DISPLACED tab starts a fresh chat — it never
         # rebinds (and never duplicates) the moved chat.
-        mark = len(self.events)
+        mark = len(self.printer.emitted)
         self._run_and_wait(tab_a, "unrelated task")
         new_chat = self._tab_state(tab_a).chat_id
         assert new_chat and new_chat != chat_id, (
@@ -262,7 +218,7 @@ class TestChatViewerLiveStream(unittest.TestCase):
             f"one chat must be bound to exactly one tab, got {bound}"
         )
 
-        mark = len(self.events)
+        mark = len(self.printer.emitted)
         self._run_and_wait(tab_c, "follow-up task")
         delta_tabs = self._live_delta_tab_ids(mark)
         assert tab_c in delta_tabs, (
@@ -294,9 +250,11 @@ class TestChatViewerLiveStream(unittest.TestCase):
             "taskId": sub_task_id, "tabId": tab_d,
         })
 
-        mark = len(self.events)
+        mark = len(self.printer.emitted)
         self._run_and_wait(tab_a, "follow-up task")
-        assert tab_d not in self._live_delta_tab_ids(mark), (
+        delta_tabs = self._live_delta_tab_ids(mark)
+        assert tab_a in delta_tabs, "the follow-up run streamed nothing to its own tab"
+        assert tab_d not in delta_tabs, (
             "sub-agent row viewer must not be fed the parent's stream"
         )
 
@@ -311,7 +269,7 @@ class TestChatViewerLiveStream(unittest.TestCase):
         self.server._handle_command({"type": "newChat", "tabId": tab_b})
         self.server._handle_command({"type": "closeTab", "tabId": tab_c})
 
-        mark = len(self.events)
+        mark = len(self.printer.emitted)
         self._run_and_wait(tab_a, "follow-up task")
         delta_tabs = self._live_delta_tab_ids(mark)
         assert tab_a in delta_tabs

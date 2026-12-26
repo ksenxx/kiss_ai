@@ -11,8 +11,9 @@ prefix, and an unconfirmed transcript is rejected as a false wake
 
 The end-to-end tests call the REAL :func:`transcribe_pcm` — real
 :class:`KISSAgent`, real OpenAI client, real HTTP — against a local
-canned server standing in for the chat-completions endpoint with a
-fixed reply, so the tests can steer the transcript exactly:
+stand-in for the chat-completions endpoint with a fixed reply
+(``test_dictation.SpeechApi``), so the tests can steer the transcript
+exactly:
 
 - a transcript that starts with the wake word yields the text with
   the wake word cut;
@@ -34,17 +35,16 @@ transcript shapes gpt-audio produces for "Hey Sorcar" ("Hey Sorcar,",
 from __future__ import annotations
 
 import base64
-import http.server
+import contextlib
 import io
 import json
 import math
-import os
 import struct
-import threading
 import unittest
 import wave
 from typing import Any
 
+from kiss.core import config as config_module
 from kiss.server.speech import (
     SAMPLE_RATE,
     levenshtein,
@@ -52,6 +52,7 @@ from kiss.server.speech import (
     split_wake_prefix,
     transcribe_pcm,
 )
+from kiss.tests.server.conftest import environ
 
 
 class TestLevenshtein(unittest.TestCase):
@@ -232,69 +233,8 @@ class TestSplitWakePrefix(unittest.TestCase):
         )
 
 
-class CannedOpenAiServer:
-    """A local HTTP stand-in for the chat-completions endpoint.
-
-    Real HTTP served to the real OpenAI client; every POST is answered
-    with one fixed assistant reply, and each request body is kept for
-    inspection (the WAV attached proves what audio was transcribed).
-    """
-
-    def __init__(self, reply_text: str) -> None:
-        self.request_bodies: list[bytes] = []
-        server = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802 — http.server API
-                length = int(self.headers.get("Content-Length", "0"))
-                server.request_bodies.append(self.rfile.read(length))
-                body = json.dumps({
-                    "id": "chatcmpl-canned",
-                    "object": "chat.completion",
-                    "created": 0,
-                    "model": "gpt-audio",
-                    "choices": [{
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": server._reply_text,
-                        },
-                        "finish_reason": "stop",
-                    }],
-                    "usage": {
-                        "prompt_tokens": 1,
-                        "completion_tokens": 1,
-                        "total_tokens": 2,
-                    },
-                }).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 — http.server API
-                pass
-
-        self._reply_text = reply_text
-        self._httpd = http.server.ThreadingHTTPServer(
-            ("127.0.0.1", 0), Handler
-        )
-        self.port = int(self._httpd.server_address[1])
-        self._thread = threading.Thread(
-            target=self._httpd.serve_forever, daemon=True
-        )
-        self._thread.start()
-
-    def close(self) -> None:
-        """Shut the server down and join its thread."""
-        self._httpd.shutdown()
-        self._httpd.server_close()
-        self._thread.join(timeout=5)
-
-
-def _attached_wav_pcm(request_body: bytes) -> bytes:
-    """Return the s16le PCM of the ``input_audio`` WAV in a request."""
+def _attached_wav_pcm(request_body: str | bytes) -> bytes:
+    """Return the s16le PCM of the ``input_audio`` WAV in a JSON request body."""
     payload = json.loads(request_body)
     datas: list[str] = []
 
@@ -320,11 +260,11 @@ def _attached_wav_pcm(request_body: bytes) -> bytes:
         return wf.readframes(wf.getnframes())
 
 
-def _tone_pcm(seconds: float) -> bytes:
-    """Return *seconds* of a clearly audible 440Hz tone (s16le PCM)."""
+def _tone_pcm(seconds: float, amplitude: int = 12000) -> bytes:
+    """Return *seconds* of a clearly audible 440Hz tone of peak *amplitude* (s16le PCM)."""
     count = int(seconds * SAMPLE_RATE)
     frames = [
-        int(12000 * math.sin(2 * math.pi * 440 * i / SAMPLE_RATE))
+        int(amplitude * math.sin(2 * math.pi * 440 * i / SAMPLE_RATE))
         for i in range(count)
     ]
     return struct.pack(f"<{count}h", *frames)
@@ -332,6 +272,12 @@ def _tone_pcm(seconds: float) -> bytes:
 
 class TestDualCheckEndToEnd(unittest.TestCase):
     """The real transcription agent against a canned transcription API."""
+
+    def setUp(self) -> None:
+        # No listed language (KISS_VOICE_LANGUAGES): only gpt-audio, on the local API.
+        config = config_module.DEFAULT_CONFIG
+        self.addCleanup(setattr, config, "voice_languages", config.voice_languages)
+        config.voice_languages = ""
 
     def _transcribe(
         self,
@@ -341,26 +287,30 @@ class TestDualCheckEndToEnd(unittest.TestCase):
         wake_agreed: bool = False,
         keep_wake_word: bool = False,
     ) -> tuple[dict[str, Any], list[bytes]]:
-        """Run ``transcribe_pcm`` on *pcm* with the API answering *reply_text*."""
-        canned = CannedOpenAiServer(reply_text)
-        saved = {k: os.environ.get(k) for k in ("OPENAI_BASE_URL", "OPENAI_API_KEY")}
-        os.environ["OPENAI_BASE_URL"] = f"http://127.0.0.1:{canned.port}/v1"
-        os.environ["OPENAI_API_KEY"] = "sk-kiss-dual-check-test"
+        """Run ``transcribe_pcm`` on *pcm* with the API answering *reply_text*.
+
+        A failed API call is raised (``raise_failure``), so an empty
+        result is the dual check's verdict, not a lost request.
+        """
+        # Imported here: test_dictation imports this module's helpers.
+        from kiss.tests.server.test_dictation import SpeechApi
+
+        api = SpeechApi(written=reply_text)
         try:
-            result = transcribe_pcm(
-                pcm,
-                expect_wake_prefix=expect_wake_prefix,
-                wake_agreed=wake_agreed,
-                keep_wake_word=keep_wake_word,
-            )
+            with environ(
+                OPENAI_BASE_URL=f"http://127.0.0.1:{api.port}/v1",
+                OPENAI_API_KEY="sk-kiss-dual-check-test",
+            ):
+                result = transcribe_pcm(
+                    pcm,
+                    expect_wake_prefix=expect_wake_prefix,
+                    wake_agreed=wake_agreed,
+                    keep_wake_word=keep_wake_word,
+                    raise_failure=True,
+                )
         finally:
-            for key, value in saved.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-            canned.close()
-        return result, canned.request_bodies
+            api.close()
+        return result, api.chats
 
     def test_confirmed_wake_prefix_is_cut_from_the_speech(self) -> None:
         result, bodies = self._transcribe(
@@ -370,10 +320,11 @@ class TestDualCheckEndToEnd(unittest.TestCase):
         self.assertEqual(len(bodies), 1)
 
     def test_unconfirmed_transcript_is_rejected_as_false_wake(self) -> None:
-        result, _bodies = self._transcribe(
+        result, bodies = self._transcribe(
             "en\nplease open the editor.", _tone_pcm(1.0),
         )
         self.assertEqual(result, {"text": "", "language": None})
+        self.assertEqual(len(bodies), 1)
 
     def test_without_the_flag_the_transcript_is_kept_verbatim(self) -> None:
         result, _bodies = self._transcribe(
@@ -409,13 +360,15 @@ class TestDualCheckEndToEnd(unittest.TestCase):
         self.assertEqual(result, {"text": "Hello everyone.", "language": "fr"})
         # Without that agreement it is a false wake, like the Russian
         # and Bengali background talk accepted on 2026-11-08.
-        result, _bodies = self._transcribe("ru\nOh, my toy fell down.", _tone_pcm(1.0))
+        result, bodies = self._transcribe("ru\nOh, my toy fell down.", _tone_pcm(1.0))
         self.assertEqual(result, {"text": "", "language": None})
+        self.assertEqual(len(bodies), 1)
         # Agreement never rescues an English transcript without the word.
-        result, _bodies = self._transcribe(
+        result, bodies = self._transcribe(
             "en\nPlease open the editor.", _tone_pcm(1.0), wake_agreed=True,
         )
         self.assertEqual(result, {"text": "", "language": None})
+        self.assertEqual(len(bodies), 1)
 
     def test_the_handed_in_audio_is_what_gets_transcribed(self) -> None:
         pcm = _tone_pcm(1.0)
@@ -428,6 +381,31 @@ class TestDualCheckEndToEnd(unittest.TestCase):
         )
         self.assertEqual(result, {"text": "", "language": None})
         self.assertEqual(bodies, [])
+
+    def test_the_one_user_of_a_machine_is_told_the_words_that_were_not_used(self) -> None:
+        # The log of a machine with one user is that user's own: a transcript that
+        # is retried or dropped is named on stderr word for word, as it always was.
+        # (What a guest of a machine said is not: singularity's test_guest_voice.)
+        refusal = "Please provide the audio, and I will transcribe and translate it accordingly."
+        for reply, expect_wake_prefix, told in (
+            (
+                refusal, False,
+                f"transcription attempt 1 returned a refusal-shaped hallucination: {refusal!r}\n"
+                f"transcription attempt 2 returned a refusal-shaped hallucination: {refusal!r}\n",
+            ),
+            (
+                "en\nplease open the editor.", True,
+                "wake word not confirmed by the transcript; rejecting the utterance: "
+                "'please open the editor.'\n",
+            ),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                _result, bodies = self._transcribe(
+                    reply, _tone_pcm(1.0), expect_wake_prefix=expect_wake_prefix,
+                )
+            self.assertEqual(len(bodies), 2 if reply == refusal else 1)
+            self.assertIn(told, stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -35,7 +35,6 @@ import base64
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import unittest
 import wave
@@ -46,30 +45,35 @@ from unittest import IsolatedAsyncioTestCase
 import pytest
 from websockets.asyncio.client import ClientConnection, connect
 
-import kiss.agents.sorcar.persistence as th
-import kiss.core.user_config as vc
+from kiss.server import dictation
 from kiss.server.speech import (
+    MODEL_NAME,
+    SPK_MODEL_NAME,
     VOICE_DEBUG_KEEP,
+    default_models_dir,
+    ensure_model,
+    ensure_spk_model,
     save_voice_recording,
     update_voice_recording_info,
     voice_debug_dir,
 )
-from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.local_ws import _generate_self_signed_cert
 from kiss.tests.server.conftest import (
-    find_free_port,
     no_verify_ssl,
+    recv_until,
     redirect_persistence,
     restore_persistence,
+    start_tls_daemon,
 )
+from kiss.tests.server.pause import Pause, any_call
 from kiss.tests.server.test_dictation import _grown, _until, use_speech_api
 from kiss.tests.server.test_voice_dual_check import _tone_pcm
+from kiss.tests.server.test_voice_speaker_id import FAST, PLAIN, SLOW, voice
+from kiss.tests.server.voice_tts import HAVE_MAC_TTS, _say_wav
 
-HAVE_MAC_TTS = bool(shutil.which("say")) and bool(shutil.which("afconvert"))
 HAVE_OPENAI_KEY = bool(os.environ.get("OPENAI_API_KEY"))
 
 
-def _tts_pcm_base64(directory: Path, text: str) -> str:
+async def _tts_pcm_base64(directory: Path, text: str) -> str:
     """Speak *text* with macOS TTS and return base64 16kHz s16le PCM.
 
     This is the exact payload the browser-mode voice.js posts after
@@ -79,21 +83,18 @@ def _tts_pcm_base64(directory: Path, text: str) -> str:
     trims trailing silence before the transcription-agent call, so
     the padded payload also exercises that trimming).
     """
-    pcm = _tts_pcm(directory, "speech", text)
+    pcm = await _tts_pcm(directory, "speech", text)
     pcm += b"\x00" * (2 * 2 * 16000)
     return base64.b64encode(pcm).decode("ascii")
 
 
-def _tts_pcm(directory: Path, name: str, text: str) -> bytes:
-    """Return 16kHz mono s16le PCM of *text* spoken by macOS TTS."""
-    aiff = directory / f"{name}.aiff"
-    wav = directory / f"{name}.wav"
-    subprocess.run(["say", text, "-o", str(aiff)], check=True)
-    subprocess.run(
-        ["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1",
-         str(aiff), str(wav)],
-        check=True,
-    )
+async def _tts_pcm(directory: Path, name: str, text: str) -> bytes:
+    """Return 16kHz mono s16le PCM of *text* spoken by macOS TTS.
+
+    The synthesis runs on a worker thread: the event loop goes on
+    serving the daemon meanwhile.
+    """
+    wav = await asyncio.to_thread(_say_wav, directory, name, text)
     with wave.open(str(wav), "rb") as wf:
         return wf.readframes(wf.getnframes())
 
@@ -102,29 +103,15 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
     """A remote-web client's post-wake speech must be transcribed."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-web-voice-")
-        self.saved = redirect_persistence(self.tmpdir)
-        self._orig_cfg_dir = vc.CONFIG_DIR
-        self._orig_cfg_path = vc.CONFIG_PATH
-        vc.CONFIG_DIR = Path(self.tmpdir) / "config"
-        vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
-
-        certfile = Path(self.tmpdir) / "cert.pem"
-        keyfile = Path(self.tmpdir) / "key.pem"
-        _generate_self_signed_cert(certfile, keyfile)
-
-        self.port = find_free_port()
-        self.url = f"wss://127.0.0.1:{self.port}/ws"
+        # Each cleanup is registered as soon as its step is done, so a
+        # failing step still undoes the ones before it (in reverse).
+        self.tmpdir = self.enterContext(tempfile.TemporaryDirectory(
+            prefix="kiss-web-voice-", ignore_cleanup_errors=True,
+        ))
+        self.addCleanup(restore_persistence, redirect_persistence(self.tmpdir))
+        self.server, _ = await start_tls_daemon(self, "kiss-web-voice-daemon-")
+        self.url = f"wss://127.0.0.1:{self.server.port}/ws"
         self.ctx = no_verify_ssl()
-        self.server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=self.port,
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=Path(self.tmpdir) / "remote-url.json",
-            local_endpoint_file=Path(self.tmpdir) / "sorcar-local.json",
-        )
-        await self.server.start_async()
         self._sockets: list[ClientConnection] = []
 
     async def asyncTearDown(self) -> None:
@@ -133,12 +120,6 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
                 await ws.close()
             except Exception:
                 pass
-        await self.server.stop_async()
-        th._close_thread_db()
-        restore_persistence(self.saved)
-        vc.CONFIG_DIR = self._orig_cfg_dir
-        vc.CONFIG_PATH = self._orig_cfg_path
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     async def _connect_ok(self) -> ClientConnection:
         """Open + successfully authenticate one WSS connection."""
@@ -311,11 +292,8 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
             {"round": 3, "audio": rest},
         ):
             await ws.send(json.dumps({"type": "voiceStream", **piece}))
-        partials: list[dict[str, Any]] = []
-        while len(partials) < 2:
-            told = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
-            if told.get("type") == "voicePartial":
-                partials.append(told)
+        async with asyncio.timeout(15):  # one budget, however many other frames come
+            partials = [await recv_until(ws.recv, "voicePartial") for _ in range(2)]
         self.assertEqual(partials, [
             {"type": "voicePartial", "round": 3, "text": "Soccer"},
             {"type": "voicePartial", "round": 3, "text": "Soccer practice"},
@@ -354,6 +332,130 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
             (len(api.transcriptions), len(api.chats)), (1, 1), "nothing more was asked for",
         )
 
+    async def test_speech_queued_for_a_page_that_has_gone_is_dropped(self) -> None:
+        """Speech that waits its turn behind a dictation goes with its page.
+
+        The page goes while its dictation is transcribed: the wake
+        command and the dictation it sent after it are then neither
+        kept, transcribed nor answered when their turn comes.  The
+        speech API is a local stand-in.
+        """
+        patch = pytest.MonkeyPatch()
+        self.addCleanup(patch.undo)
+        patch.setenv("KISS_HOME", str(Path(self.tmpdir) / "home"))
+        api = use_speech_api(self, heard={"text": "Hello.", "languages": [{"code": "en"}]})
+        audio = base64.b64encode(_tone_pcm(1.0)).decode("ascii")
+        # The page goes while its wake command is being kept.
+        ws = await self._connect_ok()
+        with Pause(save_voice_recording.__code__, any_call) as keeping:
+            await ws.send(json.dumps({"type": "voiceTranscribe", "audio": audio}))
+            await _until(keeping.paused.is_set, "the command is being kept")
+            await ws.close()
+            await _until(self._no_clients, "the page has gone")
+        await _until(lambda: not self.server._server_api._pending_voice, "its turn ended")
+        self.assertEqual((len(api.transcriptions), len(api.chats)), (0, 0))
+
+        # The dictation's words are held back until the page has gone.
+        api.heard_gate.clear()
+        self.addCleanup(api.heard_gate.set)
+        ws = await self._connect_ok()
+        await ws.send(json.dumps({
+            "type": "voiceTranscribe", "audio": audio, "dictation": True, "round": 1,
+        }))
+        await _grown(api.transcriptions, 1, "the dictation is asked for")
+        await ws.send(json.dumps({"type": "voiceTranscribe", "audio": audio}))
+        await ws.send(json.dumps({
+            "type": "voiceTranscribe", "audio": audio, "dictation": True, "round": 2,
+        }))
+        await ws.close()
+        await _until(self._no_clients, "the page has gone")
+        api.heard_gate.set()
+        await _until(lambda: not self.server._server_api._pending_voice, "their turns came")
+        self.assertEqual(len(list(voice_debug_dir().glob("*.wav"))), 2, "the first two alone")
+        self.assertEqual(len(api.transcriptions), 1)
+
+    def _no_clients(self) -> bool:
+        printer = self.server._printer
+        with printer._ws_lock:
+            return not (printer._local_clients or printer._remote_clients)
+
+    async def test_speech_not_written_down_in_time_is_answered_as_no_words(self) -> None:
+        """A command whose words come too late for the page is answered as none, in time.
+
+        The page waits a minute for its answer and its later speech
+        waits behind this one, so the daemon gives it up first.  The
+        speech API is a local stand-in that takes its time.
+        """
+        patch = pytest.MonkeyPatch()
+        self.addCleanup(patch.undo)
+        patch.setattr(dictation, "REPLY_DEADLINE_SECONDS", 0.5)
+        use_speech_api(self, written="en\nopen the editor", written_delay=5.0)
+        ws = await self._connect_ok()
+        audio = base64.b64encode(_tone_pcm(1.0)).decode("ascii")
+        started = asyncio.get_running_loop().time()
+        msg = await self._voice_speech_reply(ws, audio, timeout=15)
+        self.assertEqual((msg["text"], msg["language"], msg["speaker"]), ("", None, None))
+        self.assertLess(asyncio.get_running_loop().time() - started, 3.0)
+        # Nor does keeping it hold the answer up.
+        with Pause(save_voice_recording.__code__, any_call):
+            started = asyncio.get_running_loop().time()
+            msg = await self._voice_speech_reply(ws, audio, timeout=15)
+            self.assertEqual(msg["text"], "")
+            self.assertLess(asyncio.get_running_loop().time() - started, 3.0)
+
+    async def test_the_voices_of_the_one_user_are_numbered_as_they_are_first_heard(self) -> None:
+        """A command comes back with the number of its voice: 1, 2, 3 in the order of first words.
+
+        The speech-to-text is a local stand-in, the speaker model runs
+        for real on a spoken sentence at three speeds, three people to
+        it.  (A machine with guests numbers each user's voices apart:
+        singularity's ``test_guest_voice``.)  The models are fetched
+        before the first command: a speaker not known when the answer
+        is due is answered as none, and a download may take that long.
+        """
+        for ensure in (ensure_model, ensure_spk_model):
+            await asyncio.to_thread(ensure, default_models_dir())
+        use_speech_api(self, written="en\nopen the settings page")
+        ws = await self._connect_ok()
+        heard = []
+        for speed in (SLOW, FAST, SLOW, PLAIN, FAST):
+            audio = base64.b64encode(voice(speed)).decode("ascii")
+            msg = await self._voice_speech_reply(ws, audio, timeout=120)
+            heard.append((msg["text"], msg["speaker"]))
+        self.assertEqual(heard, [("open the settings page", n) for n in (1, 2, 1, 3, 2)])
+
+    async def test_a_speaker_model_that_does_not_load_costs_the_speaker_numbers_alone(self) -> None:
+        """The words come back without a speaker; the model is tried once, and the log says why.
+
+        (No test reaches a recognizer that raises on an utterance, the
+        other way to lose the numbers: no audio was found to make the
+        loaded one raise.)
+        """
+        models = Path(self.tmpdir) / "home" / "models"
+        (models / SPK_MODEL_NAME).mkdir(parents=True)
+        (models / MODEL_NAME).symlink_to(ensure_model(default_models_dir()))
+        patch = pytest.MonkeyPatch()
+        self.addCleanup(patch.undo)
+        patch.setenv("KISS_HOME", str(models.parent))
+        use_speech_api(self, written="en\nopen the editor")
+        first, second = await self._connect_ok(), await self._connect_ok()
+        audio = base64.b64encode(_tone_pcm(1.0)).decode("ascii")
+        with self.assertLogs("kiss.server.web_server", level="ERROR") as logged:
+            # Two at once: the one that waits for the model does not load it again.
+            heard = [
+                *await asyncio.gather(
+                    self._voice_speech_reply(first, audio, timeout=60),
+                    self._voice_speech_reply(second, audio, timeout=60),
+                ),
+                await self._voice_speech_reply(first, audio, timeout=60),
+            ]
+        for msg in heard:
+            self.assertEqual((msg["text"], msg["speaker"]), ("open the editor", None))
+        (told,) = logged.output
+        self.assertIn("voice speaker identification failed\nTraceback (most recent call", told)
+        self.assertIn("Failed to create a speaker model", told)
+        self.assertTrue(self.server._voice_speaker_broken)
+
     @pytest.mark.live_api
     @unittest.skipUnless(
         HAVE_MAC_TTS, "requires macOS `say` and `afconvert`",
@@ -370,7 +472,7 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
         requires the real gpt-audio transcription to return the words.
         """
         ws = await self._connect_ok()
-        audio_b64 = _tts_pcm_base64(
+        audio_b64 = await _tts_pcm_base64(
             Path(self.tmpdir), "open the readme file",
         )
         msg = await self._voice_speech_reply(ws, audio_b64, timeout=180)
@@ -404,9 +506,9 @@ class WebVoiceTranscribeTest(IsolatedAsyncioTestCase):
         (empty text).
         """
         ws = await self._connect_ok()
-        wake_pcm = _tts_pcm(Path(self.tmpdir), "wake", "Hey Sorcar")
+        wake_pcm = await _tts_pcm(Path(self.tmpdir), "wake", "Hey Sorcar")
         gap = b"\x00" * (2 * 16000)
-        command_pcm = _tts_pcm(
+        command_pcm = await _tts_pcm(
             Path(self.tmpdir), "command", "open the readme file",
         )
         wake_samples = (len(wake_pcm) + len(gap)) // 2

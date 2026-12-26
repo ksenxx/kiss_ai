@@ -170,6 +170,13 @@ async function main() {
   await test('auto-folded panels keep aria-expanded in sync', () => {
     const {win} = h.makePage();
     const tab = startRun(win);
+    // A failed result standing alone opens as its own panel; the work
+    // that follows folds it.
+    stream(win, tab, [{type: 'tool_result', is_error: true, content: 'failure'}]);
+    const failed = panels(win).find(p => p.classList.contains('err'));
+    const failedHeader = failed.querySelector('.collapse-header');
+    assert.ok(!failed.classList.contains('collapsed'), 'the failure opens');
+    assert.strictEqual(failedHeader.getAttribute('aria-expanded'), 'true');
     stream(win, tab, [
       {type: 'tool_call', name: 'Read', path: 'src/one.py'},
       {type: 'tool_result', content: 'one'},
@@ -178,11 +185,9 @@ async function main() {
       {type: 'tool_call', name: 'Write', path: 'src/three.py'},
       {type: 'tool_result', content: 'three'},
     ]);
+    assert.ok(failed.classList.contains('collapsed'), 'the failure folds');
+    assert.strictEqual(failedHeader.getAttribute('aria-expanded'), 'false');
     const ps = panels(win);
-    assert.ok(
-      ps.some(p => p.classList.contains('collapsed')),
-      'some folded',
-    );
     for (const p of ps) {
       const header = p.querySelector('.collapse-header');
       assert.strictEqual(

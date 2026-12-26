@@ -102,6 +102,8 @@ class TestMachineBrand(RemoteTabsHarness):
             {
                 "type": "brandLogos", "machine": "box",
                 "logo": _data_url(BRAND_ICON_PNG), "logoDark": _data_url(DARK_LOGO_PNG),
+                # The version of these very pictures, which the page keeps them as.
+                "digest": brand["logos"],
             },
         )
         # Asked without a machine, a daemon answers with its own.
@@ -112,6 +114,7 @@ class TestMachineBrand(RemoteTabsHarness):
                 "type": "brandLogos",
                 "logo": _data_url((MEDIA_DIR / "welcome-logo.png").read_bytes()),
                 "logoDark": _data_url((MEDIA_DIR / "welcome-logo-dark.png").read_bytes()),
+                "digest": own["logos"],
             },
         )
 

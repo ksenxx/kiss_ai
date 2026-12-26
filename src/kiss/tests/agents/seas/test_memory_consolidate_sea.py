@@ -326,7 +326,13 @@ def test_a_reply_that_cannot_be_used_leaves_the_family_for_another_run(
     runs: list[tuple[bytes, list[bytes], str]] = [
         (text_body("Here is the page you asked for."), [], "the merge reply could not be used"),
         (refused, [], "the merge reply could not be used"),
+        # Padded headers and no body: the pattern that read replies took seconds on this one.
+        (text_body(f"TITLE:{' ' * 1000}\nSUMMARY:{' ' * 1000}\n"), [],
+         "the merge reply could not be used"),
         (merged("pg"), [text_body("I have no questions.")],
+         "no questions could be written to check the merge"),
+        # A question or an answer that is no text, or blank, is none (a number failed the run).
+        (merged("pg"), [text_body('[{"q": 1, "a": "x"}, {"q": "Port?", "a": " "}, {"q": ["a"]}]')],
          "no questions could be written to check the merge"),
         (merged("pg"), [one, cut], "the check reply could not be used"),
         (merged("pg"), [QUESTIONS, text_body("[not json]")], "the check reply could not be used"),

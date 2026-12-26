@@ -31,14 +31,13 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Generator
 from types import FrameType
 from typing import Any
 
 import pytest
 
 from kiss.core import stop_signal
-from kiss.core.models.model_families import same_model_and_effort
+from kiss.core.models.model_families import _model_and_effort, same_model_and_effort
 from kiss.core.models.model_info import model as build_model
 from kiss.core.models.openai_compatible_model import (
     _ADAPTIVE_TOOL_EFFORT_VERDICTS,
@@ -50,6 +49,7 @@ from kiss.tests.core.models.openai_sse_harness import (
     Request,
     ScriptedOpenAIServer,
 )
+from kiss.tests.server.pause import Pause
 
 _REJECTING_MODEL = "reject-me"
 _ACCEPTING_MODEL = "accept-me"
@@ -118,7 +118,6 @@ class _PerModelPolicy:
                 to be in flight at the same time.
         """
         self.barrier = barrier
-        self.reject_delay = 0.0
         self.probes = 0
         self.lock = threading.Lock()
 
@@ -136,8 +135,6 @@ class _PerModelPolicy:
             if self.barrier is not None and first_round:
                 self.barrier.wait(timeout=_DEADLINE)
         if model_name == _REJECTING_MODEL and has_effort and has_tools:
-            if self.reject_delay:
-                threading.Event().wait(self.reject_delay)
             return Reply(status=400, json_body=_rejection_body())
         return Reply(json_body=_ok_body(model_name))
 
@@ -184,16 +181,6 @@ def _efforts_by_model(server: ScriptedOpenAIServer) -> list[tuple[str, bool]]:
         (str(r.body.get("model", "")), "reasoning_effort" in r.body)
         for r in server.requests
     ]
-
-
-@pytest.fixture
-def clean_verdicts() -> Generator[None]:
-    """Run with an empty verdict cache and leave it empty afterwards."""
-    before = dict(_ADAPTIVE_TOOL_EFFORT_VERDICTS)
-    _ADAPTIVE_TOOL_EFFORT_VERDICTS.clear()
-    yield
-    _ADAPTIVE_TOOL_EFFORT_VERDICTS.clear()
-    _ADAPTIVE_TOOL_EFFORT_VERDICTS.update(before)
 
 
 @pytest.mark.usefixtures("clean_verdicts")
@@ -251,22 +238,138 @@ class TestVerdictIsPerModel:
         assert _ADAPTIVE_TOOL_EFFORT_VERDICTS[(base_url, _REJECTING_MODEL)] is False
         assert _ADAPTIVE_TOOL_EFFORT_VERDICTS[(base_url, _ACCEPTING_MODEL)] is True
 
+    def test_a_model_named_by_extra_body_has_its_own_verdict(self) -> None:
+        """The verdict is the wire model's: ``extra_body.model``, which the SDK sends."""
+        with ScriptedOpenAIServer(_PerModelPolicy()) as server:
+            configs = {
+                wire: {
+                    "base_url": server.base_url,
+                    "api_key": "test-key",
+                    "reasoning_effort": "high",
+                    "extra_body": {"model": wire},
+                }
+                for wire in (_REJECTING_MODEL, _ACCEPTING_MODEL)
+            }
+            for config in configs.values():
+                turn = build_model("gateway", model_config=config)
+                assert isinstance(turn, OpenAICompatibleModel)
+                turn.initialize("Do the thing.")
+                _run(turn)
+            observed = _efforts_by_model(server)
+            base_url = server.base_url
+        assert observed == [
+            (_REJECTING_MODEL, True),
+            (_REJECTING_MODEL, False),
+            (_ACCEPTING_MODEL, True),
+        ], observed
+        assert _ADAPTIVE_TOOL_EFFORT_VERDICTS == {
+            (base_url, _REJECTING_MODEL): False,
+            (base_url, _ACCEPTING_MODEL): True,
+        }
+        for wire, config in configs.items():
+            low = config | {"reasoning_effort": "low"}
+            same = same_model_and_effort("gateway", "gateway", config, low)
+            assert same is (wire == _REJECTING_MODEL), wire
+
+    @pytest.mark.parametrize("change", ["extra_body", "extra_body.model", "base_url"])
+    def test_the_verdict_is_on_the_request_sent_not_the_adapter_now(self, change: str) -> None:
+        """A configuration changed while a request is in flight keys no verdict of it.
+
+        The key was read from the adapter's fields when the reply came,
+        so the rejection of ``reject-me`` was recorded for ``accept-me``;
+        an ``extra_body`` edited in place reached the request itself, and
+        an endpoint changed after the client was built filed the verdict
+        under the endpoint the request never went to.
+        """
+        with ScriptedOpenAIServer(_PerModelPolicy()) as server, ScriptedOpenAIServer(
+            _PerModelPolicy()
+        ) as other:
+            config = {
+                "base_url": server.base_url,
+                "api_key": "test-key",
+                "reasoning_effort": "high",
+                "extra_body": {"model": _REJECTING_MODEL},
+            }
+            turn = build_model("gateway", model_config=config)
+            assert isinstance(turn, OpenAICompatibleModel)
+            turn.initialize("Do the thing.")
+            worker = threading.Thread(target=_run, args=(turn,), daemon=True)
+            built = (
+                OpenAICompatibleModel._config_request_params
+                if change == "base_url"
+                else OpenAICompatibleModel._create_chat_completion_adaptive
+            )
+            with Pause(built.__code__, lambda _locals: True) as in_flight:
+                worker.start()
+                assert in_flight.paused.wait(_DEADLINE), "the request was never built"
+                if change == "extra_body":
+                    turn.model_config["extra_body"] = {"model": _ACCEPTING_MODEL}
+                elif change == "extra_body.model":
+                    turn.model_config["extra_body"]["model"] = _ACCEPTING_MODEL
+                else:
+                    turn.base_url = other.base_url
+                in_flight.release()
+                worker.join(_DEADLINE)
+            assert not worker.is_alive()
+            observed = _efforts_by_model(server)
+            assert other.requests == []
+            base_url = server.base_url
+        assert observed == [(_REJECTING_MODEL, True), (_REJECTING_MODEL, False)], observed
+        assert _ADAPTIVE_TOOL_EFFORT_VERDICTS == {(base_url, _REJECTING_MODEL): False}
+
+
+@pytest.mark.usefixtures("clean_verdicts")
+def test_a_verdict_learned_during_a_comparison_leaves_a_model_equal_to_itself() -> None:
+    """One comparison reads an endpoint's verdict once, for both of its sides.
+
+    The dispatch check compares a caller with its sub-agent while the
+    turns of their siblings run.  Read once per side, a rejection a turn
+    recorded in between kept the effort in the first key and dropped it
+    from the second: one model under one configuration was two workers.
+    The comparison after it reads the verdict anew.
+    """
+    sides: list[str] = []
+    answers: list[bool] = []
+
+    def second_side(frame_locals: dict[str, Any]) -> bool:
+        """Hold the comparison once its first side is read."""
+        sides.append(frame_locals["model_name"])
+        return len(sides) == 2
+
+    with ScriptedOpenAIServer(_PerModelPolicy()) as server:
+        high = {"base_url": server.base_url, "api_key": "test-key", "reasoning_effort": "high"}
+
+        def compare() -> None:
+            answers.append(same_model_and_effort(_REJECTING_MODEL, _REJECTING_MODEL, high, high))
+
+        comparison = threading.Thread(target=compare, daemon=True)
+        with Pause(_model_and_effort.__code__, second_side) as between_the_sides:
+            comparison.start()
+            assert between_the_sides.paused.wait(_DEADLINE), "the second side was never read"
+            _run(_make_model(server.base_url, _REJECTING_MODEL))  # learns the rejection
+            between_the_sides.release()
+            comparison.join(_DEADLINE)
+        assert _ADAPTIVE_TOOL_EFFORT_VERDICTS[(server.base_url, _REJECTING_MODEL)] is False
+        assert answers == [True]
+        low = high | {"reasoning_effort": "low"}
+        assert same_model_and_effort(_REJECTING_MODEL, _REJECTING_MODEL, high, low)
+
 
 @pytest.mark.usefixtures("clean_verdicts")
 class TestConcurrentProbesDoNotClobber:
     """Two subagents probing at once must not overwrite each other."""
 
     def test_parallel_probes_keep_their_own_verdicts(self) -> None:
-        """The exact interleaving from the audit, forced with a barrier.
+        """The interleaving from the audit, forced with a barrier.
 
-        Both probes are held in the handler until both have arrived, and
-        the rejection is then answered last so that its cache write is
-        the one that lands after the success.  With a single ``base_url``
-        key that made the endpoint look incapable, and the accepting
-        model silently lost ``reasoning_effort`` from then on.
+        Both probes are held in the handler until both have arrived, so
+        both verdicts are written while the other probe is in flight.
+        With a single ``base_url`` key whichever write landed last won,
+        and when that was the rejection the accepting model silently
+        lost ``reasoning_effort`` from then on.  Each pair must end with
+        its own verdict whatever order the writes landed in.
         """
         policy = _PerModelPolicy(barrier=threading.Barrier(2))
-        policy.reject_delay = 0.4
         errors: list[BaseException] = []
 
         with ScriptedOpenAIServer(policy) as server:
@@ -288,6 +391,10 @@ class TestConcurrentProbesDoNotClobber:
                 thread.join(timeout=_DEADLINE)
                 assert not thread.is_alive()
             assert not errors, errors
+            assert _ADAPTIVE_TOOL_EFFORT_VERDICTS == {
+                (server.base_url, _REJECTING_MODEL): False,
+                (server.base_url, _ACCEPTING_MODEL): True,
+            }
 
             # The follow-up turn is what the audit says goes wrong: the
             # accepting model must still be sending its effort.
@@ -361,11 +468,13 @@ def test_a_stopped_turn_records_its_verdict_under_the_endpoint_it_was_sent_to() 
     """
     held = threading.Event()
     resume = threading.Event()
+    resume_timed_out = threading.Event()
 
     def hold_the_verdict(frame: FrameType, event: str, _arg: object) -> None:
         if event == "call" and frame.f_code is _rejects_effort_value.__code__:
             held.set()
-            resume.wait(_DEADLINE)
+            if not resume.wait(_DEADLINE):
+                resume_timed_out.set()
 
     def accept_everything(request: Request) -> Reply:
         return Reply(json_body=_ok_body(str(request.body.get("model", ""))))
@@ -386,26 +495,44 @@ def test_a_stopped_turn_records_its_verdict_under_the_endpoint_it_was_sent_to() 
             except BaseException as exc:  # noqa: BLE001 - reported to the test
                 outcome["error"] = exc
 
+        turn = threading.Thread(target=stopped_turn, daemon=True)
+        threads_before = set(threading.enumerate())
+        previous_profile = threading.getprofile()
         threading.setprofile(hold_the_verdict)
         try:
-            turn = threading.Thread(target=stopped_turn, daemon=True)
-            turn.start()
-            assert held.wait(_DEADLINE), "the old endpoint's rejection never reached the worker"
-            stop.set()
-            turn.join(_DEADLINE)
+            try:
+                turn.start()
+                assert held.wait(_DEADLINE), (
+                    "the old endpoint's rejection never reached the worker"
+                )
+                stop.set()
+                turn.join(_DEADLINE)
+            finally:
+                threading.setprofile(previous_profile)
+            assert not turn.is_alive(), "the Stop did not end the turn"
+            assert isinstance(outcome.get("error"), KeyboardInterrupt), f"got {outcome!r}"
+
+            model.base_url = new.base_url
+            _run(model)
+            assert _ADAPTIVE_TOOL_EFFORT_VERDICTS.get((new.base_url, _REJECTING_MODEL)) is True
         finally:
-            threading.setprofile(None)
-        assert not turn.is_alive(), "the Stop did not end the turn"
-        assert isinstance(outcome.get("error"), KeyboardInterrupt), f"got {outcome!r}"
-
-        model.base_url = new.base_url
-        _run(model)
-        assert _ADAPTIVE_TOOL_EFFORT_VERDICTS.get((new.base_url, _REJECTING_MODEL)) is True
-
-        resume.set()
-        for worker in threading.enumerate():
-            if worker.name == "model-blocking-request":
+            # However the test ends, no held worker outlives the servers
+            # to write into the next test's verdict cache.
+            stop.set()
+            resume.set()
+            turn.join(_DEADLINE)
+            # Listed once the turn has ended, so it can start no more: its
+            # start() is shielded from the Stop, so every worker it started
+            # is listed here unless it has already finished.
+            workers = [
+                thread
+                for thread in threading.enumerate()
+                if thread.name == "model-blocking-request" and thread not in threads_before
+            ]
+            for worker in workers:
                 worker.join(_DEADLINE)
+        assert not resume_timed_out.is_set(), "the held worker resumed on its own deadline"
+        assert not any(worker.is_alive() for worker in workers)
         assert _ADAPTIVE_TOOL_EFFORT_VERDICTS.get((old.base_url, _REJECTING_MODEL)) is False
         assert _ADAPTIVE_TOOL_EFFORT_VERDICTS.get((new.base_url, _REJECTING_MODEL)) is True
         assert _efforts_by_model(new) == [(_REJECTING_MODEL, True)]

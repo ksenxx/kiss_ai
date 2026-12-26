@@ -5,11 +5,12 @@
 """Integration tests for RelentlessAgent with actual LLM calls for 100% branch coverage."""
 
 import functools
-import http.server
-import json
+import os
+import subprocess
+import sys
 import tempfile
-import threading
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -24,25 +25,21 @@ from kiss.agents.sorcar.relentless_agent import (
     WORK_DIR_LINE,
     RelentlessAgent,
     finish,
+    resolve_work_dir,
 )
 from kiss.core.config import agents_md_path
 from kiss.core.kiss_error import KISSError
+from kiss.core.kiss_tmp import kiss_tmp_dir
 from kiss.core.models.model import strip_system_cache_break
+from kiss.core.printer import Printer
 from kiss.core.utils import read_bytes_waiting_for_writer
-from kiss.tests.conftest import requires_gemini_api_key
+from kiss.tests.agents.sorcar.conftest import AGENTS_MD
+from kiss.tests.agents.sorcar.docker_test_containers import is_docker_available
+from kiss.tests.agents.sorcar.local_model_server import serve, tool_call_body
+from kiss.tests.conftest import refused_port
 from kiss.tests.server.pause import Pause
 
-TEST_MODEL = "gemini-2.5-flash"
-
-
-def _docker_available() -> bool:
-    try:
-        import docker
-
-        docker.from_env().ping()
-        return True
-    except Exception:
-        return False
+requires_docker = unittest.skipUnless(is_docker_available(), "Docker daemon not available")
 
 
 class TestTemplateConstants(unittest.TestCase):
@@ -101,161 +98,17 @@ class TestFinish(unittest.TestCase):
         self.assertTrue(parsed["is_continue"])
 
 
-@requires_gemini_api_key
-@unittest.skipUnless(_docker_available(), "Docker daemon not available")
-class TestRunBranches(unittest.TestCase):
-    @pytest.mark.slow
-    def test_with_docker(self) -> None:
-        """Test the Docker path in run()."""
-        agent = RelentlessAgent("Docker-Test")
-        with tempfile.TemporaryDirectory() as td:
-            result = agent.run(
-                model_name=TEST_MODEL,
-                prompt_template=(
-                    "IMMEDIATELY call finish(success=True, is_continue=False, "
-                    "summary_in_html='docker test done'). Do NOT call any other tool first."
-                ),
-                max_steps=5,
-                max_budget=1.0,
-                max_sub_sessions=3,
-                work_dir=td,
-                docker_image="ubuntu:latest",
-                verbose=False,
-            )
-        parsed = yaml.safe_load(result)
-        summary = (parsed or {}).get("summary", "")
-        if "429" in summary or "RESOURCE_EXHAUSTED" in summary:
-            self.skipTest("Gemini API rate-limited (429)")
-        self.assertTrue(parsed["success"])
-        self.assertIsNone(agent.docker_manager)
-
-
-@requires_gemini_api_key
-@unittest.skipUnless(_docker_available(), "Docker daemon not available")
-class TestDockerStreamCallback(unittest.TestCase):
-    """Test that docker_stream callback is invoked (covers line 292)."""
-
-    @pytest.mark.slow
-    def test_stream_callback_invoked(self) -> None:
-        from kiss.core.print_to_console import ConsolePrinter
-
-        agent = RelentlessAgent("DockerStream")
-        printer = ConsolePrinter()
-
-        def docker_cmd(command: str) -> str:
-            """Run a shell command inside the Docker container.
-
-            Args:
-                command: The shell command to execute.
-
-            Returns:
-                The command output as a string.
-            """
-            return str(agent.docker_manager.Bash(command, "docker cmd"))
-
-        with tempfile.TemporaryDirectory() as td:
-            result = agent.run(
-                model_name=TEST_MODEL,
-                prompt_template=(
-                    "First call docker_cmd(command='echo streamed_output'), "
-                    "then IMMEDIATELY call "
-                    "finish(success=True, is_continue=False, summary_in_html='streamed'). "
-                    "Do NOT call any other tool."
-                ),
-                tools=[docker_cmd],
-                max_steps=5,
-                max_budget=1.0,
-                max_sub_sessions=3,
-                work_dir=td,
-                docker_image="ubuntu:latest",
-                printer=printer,
-            )
-        parsed = yaml.safe_load(result)
-        summary = (parsed or {}).get("summary", "")
-        if "429" in summary or "RESOURCE_EXHAUSTED" in summary:
-            self.skipTest("Gemini API rate-limited (429)")
-        self.assertTrue(parsed["success"])
-
-
-def _start_openai_server(
-    responses: list[dict], requests: list[dict] | None = None
-) -> tuple[http.server.HTTPServer, int]:
-    """Start a fake OpenAI-compatible server returning *responses* in order.
-
-    The last response is repeated once the list is exhausted.  When
-    *requests* is given, every request body is appended to it (parsed) so
-    tests can inspect the prompts the agent actually sent.
-    """
-    call_count = [0]
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            content_length = int(self.headers.get("Content-Length", 0))
-            request = json.loads(self.rfile.read(content_length))
-            if requests is not None:
-                requests.append(request)
-            idx = min(call_count[0], len(responses) - 1)
-            call_count[0] += 1
-            body = json.dumps(responses[idx]).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            pass
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, port
-
-
-def _make_tool_call_response(name: str, arguments: dict, call_id: str = "call_1") -> dict:
-    """Build a fake OpenAI chat completion whose only content is one tool call."""
-    return {
-        "id": "chatcmpl-test",
-        "object": "chat.completion",
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "id": call_id,
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": json.dumps(arguments),
-                            },
-                        }
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": 10,
-            "completion_tokens": 10,
-            "total_tokens": 20,
-        },
-    }
-
-
-def _continue(summary: str) -> dict:
+def _continue(summary: str) -> bytes:
     """A ``finish`` call that hands the task to the next sub-session."""
-    return _make_tool_call_response(
-        "finish", {"success": False, "is_continue": True, "summary_in_html": summary}
+    return tool_call_body(
+        "finish", {"success": False, "is_continue": True, "summary_in_html": summary}, 10
     )
 
 
-def _succeed(summary: str) -> dict:
+def _succeed(summary: str) -> bytes:
     """A terminal, successful ``finish`` call."""
-    return _make_tool_call_response(
-        "finish", {"success": True, "is_continue": False, "summary_in_html": summary}
+    return tool_call_body(
+        "finish", {"success": True, "is_continue": False, "summary_in_html": summary}, 10
     )
 
 
@@ -264,17 +117,48 @@ def note(text: str) -> str:
     return f"noted: {text}"
 
 
-_NOTE = _make_tool_call_response("note", {"text": "working"}, call_id="call_note")
+_NOTE = tool_call_body("note", {"text": "working"}, 10)
+
+
+class _StreamRecorder(Printer):
+    """Records the text of every ``bash_stream`` event."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.streamed: list[str] = []
+        self.token_callback = None  # type: ignore[method-assign,assignment]
+
+    def print(self, content: Any, type: str = "text", **kwargs: Any) -> None:  # noqa: A002
+        if type == "bash_stream":
+            self.streamed.append(str(content))
+
+    def token_callback(self, token: str) -> None:  # type: ignore[no-redef]
+        return None
+
+    def reset(self) -> None:
+        return None
+
+
+def _remove_container(client: Any, name: str) -> None:
+    """Force-remove the container *name* if it exists."""
+    import docker.errors
+
+    try:
+        client.api.remove_container(name, force=True)
+    except docker.errors.NotFound:
+        pass
 
 
 def _run_scripted(
-    responses: list[dict],
+    responses: list[bytes],
     *,
     max_sub_sessions: int = 10,
     docker_image: str | None = None,
     work_dir: str | None = None,
     requests: list[dict] | None = None,
     agent: RelentlessAgent | None = None,
+    tools: list[Any] | None = None,
+    printer: Printer | None = None,
 ) -> str:
     """Drive the ``run`` of *agent* (a fresh ``RelentlessAgent`` by default) against a fake
     server replaying *responses*.
@@ -282,14 +166,13 @@ def _run_scripted(
     Returns the run's YAML result; exceptions from the run propagate.  The
     request bodies the agent sent are appended to *requests* when given
     (so they can be inspected even after a raise).  *work_dir* defaults to
-    a fresh temporary directory.  The ``note`` tool is available so a
+    a fresh temporary directory.  *tools* defaults to ``[note]`` so a
     scripted session can make a real tool call before it calls ``finish``.
     """
-    server, port = _start_openai_server(responses, requests)
-    try:
-        agent = agent or RelentlessAgent("ScriptedTest")
-        with tempfile.TemporaryDirectory() as td:
-            result = agent.run(
+    agent = agent or RelentlessAgent("ScriptedTest")
+    with serve(responses) as (base_url, served), tempfile.TemporaryDirectory() as td:
+        try:
+            return agent.run(
                 model_name="gpt-4o-mini",
                 prompt_template="Do multi-step work.",
                 max_steps=5,
@@ -298,15 +181,13 @@ def _run_scripted(
                 work_dir=work_dir or td,
                 docker_image=docker_image,
                 verbose=False,
-                tools=[note],
-                model_config={
-                    "base_url": f"http://127.0.0.1:{port}/v1",
-                    "api_key": "sk-test",
-                },
+                printer=printer,
+                tools=[note] if tools is None else tools,
+                model_config={"base_url": base_url, "api_key": "sk-test"},
             )
-    finally:
-        server.shutdown()
-    return result
+        finally:
+            if requests is not None:
+                requests.extend(served)
 
 
 def _system_prompt(request: dict) -> str:
@@ -325,67 +206,23 @@ class TestMultiSessionSummaryMerge(unittest.TestCase):
         ``TestZeroProgressGuard``), and two of those in a row would stop the
         run before the final session.
         """
-        server, port = _start_openai_server(
-            [_NOTE, _continue("did A"), _NOTE, _continue("did B"), _succeed("did C")]
+        result = _run_scripted(
+            [_NOTE, _continue("did A"), _NOTE, _continue("did B"), _succeed("did C")],
+            max_sub_sessions=5,
         )
-        try:
-            agent = RelentlessAgent("MergeTest")
-            with tempfile.TemporaryDirectory() as td:
-                result = agent.run(
-                    model_name="gpt-4o-mini",
-                    prompt_template="Do multi-step work.",
-                    max_steps=5,
-                    max_budget=1.0,
-                    max_sub_sessions=5,
-                    work_dir=td,
-                    verbose=False,
-                    tools=[note],
-                    model_config={
-                        "base_url": f"http://127.0.0.1:{port}/v1",
-                        "api_key": "sk-test",
-                    },
-                )
-            parsed = yaml.safe_load(result)
-            assert parsed["success"] is True
-            summary = parsed["summary"]
-            assert "<h3>Previous Session 1</h3>" in summary
-            assert "did A" in summary
-            assert "<h3>Previous Session 2</h3>" in summary
-            assert "did B" in summary
-            assert "<h3>Final Session</h3>" in summary
-            assert "did C" in summary
-            assert summary.index("did A") < summary.index("did B") < summary.index(
-                "did C"
-            )
-        finally:
-            server.shutdown()
+        parsed = yaml.safe_load(result)
+        assert parsed["success"] is True
+        summary = parsed["summary"]
+        assert "<h3>Previous Session 1</h3>" in summary
+        assert "<h3>Previous Session 2</h3>" in summary
+        assert "<h3>Final Session</h3>" in summary
+        assert summary.index("did A") < summary.index("did B") < summary.index("did C")
 
     def test_single_session_summary_unchanged(self) -> None:
         """Single-session success does not add Session headers."""
-        server, port = _start_openai_server([_succeed("all done")])
-        try:
-            agent = RelentlessAgent("SingleTest")
-            with tempfile.TemporaryDirectory() as td:
-                result = agent.run(
-                    model_name="gpt-4o-mini",
-                    prompt_template="Do one-step work.",
-                    max_steps=5,
-                    max_budget=1.0,
-                    max_sub_sessions=5,
-                    work_dir=td,
-                    verbose=False,
-                    model_config={
-                        "base_url": f"http://127.0.0.1:{port}/v1",
-                        "api_key": "sk-test",
-                    },
-                )
-            parsed = yaml.safe_load(result)
-            assert parsed["success"] is True
-            assert parsed["summary"] == "<p>all done</p>"
-            assert "<h3>Previous Session" not in parsed["summary"]
-            assert "<h3>Final Session" not in parsed["summary"]
-        finally:
-            server.shutdown()
+        parsed = yaml.safe_load(_run_scripted([_succeed("all done")], max_sub_sessions=5))
+        assert parsed["success"] is True
+        assert parsed["summary"] == "<p>all done</p>"
 
 
 class TestZeroProgressGuard(unittest.TestCase):
@@ -535,6 +372,7 @@ def _removes(path: Path, removed: list[Path], frame_locals: dict[str, Any]) -> b
 class TestStandingInstructions(unittest.TestCase):
     """The user's ``AGENTS.md`` in the system prompt."""
 
+    @pytest.mark.usefixtures("agents_md")
     def test_file_removed_between_the_check_and_the_read_is_absent(self) -> None:
         """A run whose ``AGENTS.md`` is removed as it starts goes on without it.
 
@@ -542,21 +380,49 @@ class TestStandingInstructions(unittest.TestCase):
         two (a ``/forget`` of the last instruction, a user's ``rm``) ended the task with
         ``FileNotFoundError`` before its first model call.
         """
-        path = agents_md_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("Always answer in French.\n", encoding="utf-8")
-        self.addCleanup(path.unlink, missing_ok=True)
+        path = agents_md_path()  # holds AGENTS_MD; the fixture restores what was there
         requests: list[dict] = []
         _run_scripted([_succeed("done")], requests=requests)
-        self.assertIn("Always answer in French.", _system_prompt(requests[0]))
+        self.assertIn(AGENTS_MD, _system_prompt(requests[0]))
         removed: list[Path] = []
         code = read_bytes_waiting_for_writer.__code__
         with Pause(code, functools.partial(_removes, path, removed)):
             result = _run_scripted([_succeed("done")], requests=requests)
         self.assertEqual(removed, [path])  # there as the run started, gone at the read
         self.assertTrue(yaml.safe_load(result)["success"])
-        self.assertNotIn("Always answer in French.", _system_prompt(requests[1]))
+        self.assertNotIn(AGENTS_MD, _system_prompt(requests[1]))
         self.assertIn("- Current process PID:", _system_prompt(requests[1]))
+
+
+class TestDefaultWorkDir(unittest.TestCase):
+    """A run given no ``work_dir`` works in a folder of its process in the agents' temp dir."""
+
+    def test_default_is_per_process_under_kiss_tmp(self) -> None:
+        """``None`` and ``""`` name ``<kiss-tmp>/workdir-<pid>-<random>/kiss_workdir``.
+
+        Not under ``.kiss.artifacts``; the same for every run of a process
+        and another one for another process, as the old job folder was.
+        """
+        default = Path(resolve_work_dir(None))
+        self.assertEqual(resolve_work_dir(""), str(default))
+        self.assertEqual(default.name, "kiss_workdir")
+        self.assertEqual(default.parent.parent, kiss_tmp_dir().resolve())
+        self.assertTrue(default.parent.name.startswith(f"workdir-{os.getpid()}-"))
+        self.assertNotIn(".kiss.artifacts", default.parts)
+        other = subprocess.run(
+            [sys.executable, "-c", _PRINT_DEFAULT_WORK_DIR],
+            capture_output=True, text=True, timeout=120, check=True,
+        ).stdout.split()
+        self.assertEqual(Path(other[1]).name, "kiss_workdir")
+        self.assertTrue(Path(other[1]).parent.name.startswith(f"workdir-{other[0]}-"))
+        self.assertNotEqual(Path(other[1]), default)
+
+
+_PRINT_DEFAULT_WORK_DIR = (
+    "import os\n"
+    "from kiss.agents.sorcar.relentless_agent import resolve_work_dir\n"
+    "print(os.getpid(), resolve_work_dir(None))\n"
+)
 
 
 class TestWorkDirLine(unittest.TestCase):
@@ -571,26 +437,55 @@ class TestWorkDirLine(unittest.TestCase):
         self.assertIn(expected, _system_prompt(requests[0]))
 
     @pytest.mark.slow
-    @unittest.skipUnless(_docker_available(), "Docker daemon not available")
+    @requires_docker
     def test_container_run_names_the_mounted_work_dir(self) -> None:
         """A container started from an image names the work dir: it is bind-mounted there.
 
         The container's tools see ``work_dir`` at its host path (and start
-        in it), so the line points the model at files it can reach.
+        in it), so the line points the model at files it can reach.  The
+        run drops its manager once the container is gone.
         """
         requests: list[dict] = []
+        agent = RelentlessAgent("DockerTest")
         with tempfile.TemporaryDirectory() as td:
-            _run_scripted(
+            result = _run_scripted(
                 [_succeed("done")], work_dir=td, docker_image="ubuntu:latest",
-                requests=requests,
+                requests=requests, agent=agent,
             )
             expected = WORK_DIR_LINE.format(work_dir=Path(td).resolve())
+        self.assertTrue(yaml.safe_load(result)["success"])
+        self.assertIsNone(agent.docker_manager)
         prompt = _system_prompt(requests[0])
         self.assertIn(expected, prompt)
         self.assertIn("- Current process PID:", prompt)
 
     @pytest.mark.slow
-    @unittest.skipUnless(_docker_available(), "Docker daemon not available")
+    @requires_docker
+    def test_container_output_streams_to_the_printer(self) -> None:
+        """A command run in the container streams its output as ``bash_stream`` events."""
+        agent = RelentlessAgent("DockerStream")
+        printer = _StreamRecorder()
+
+        def docker_cmd(command: str) -> str:
+            """Run a shell command inside the Docker container.
+
+            Args:
+                command: The shell command to execute.
+
+            Returns:
+                The command output as a string.
+            """
+            return str(agent.docker_manager.Bash(command, "docker cmd"))
+
+        _run_scripted(
+            [tool_call_body("docker_cmd", {"command": "echo streamed_output"}, 10),
+             _succeed("streamed")],
+            docker_image="ubuntu:latest", agent=agent, tools=[docker_cmd], printer=printer,
+        )
+        self.assertIn("streamed_output", "".join(printer.streamed))
+
+    @pytest.mark.slow
+    @requires_docker
     def test_attached_container_without_the_mount_names_its_own_work_dir(self) -> None:
         """An attached ``container:<id>`` that does not mount the work dir names its own.
 
@@ -605,55 +500,44 @@ class TestWorkDirLine(unittest.TestCase):
         """
         import docker
 
-        container = docker.from_env().containers.run(
-            "ubuntu:latest", command="sleep infinity", detach=True, working_dir="/srv/job",
+        client = docker.from_env(timeout=60)
+        self.addCleanup(client.close)
+        # Named before it is created, so the cleanup removes it even when the
+        # run call fails after creating it; the sleep bounds a leaked one.
+        name = f"kiss-test-attached-{uuid.uuid4().hex}"
+        self.addCleanup(_remove_container, client, name)
+        container = client.containers.run(
+            "ubuntu:latest", command="sleep 600", detach=True, working_dir="/srv/job",
+            name=name,
         )
-        try:
-            requests: list[dict] = []
-            with tempfile.TemporaryDirectory() as td:
-                _run_scripted(
-                    [_succeed("done")], work_dir=td,
-                    docker_image=f"container:{container.id}", requests=requests,
-                )
-                host_work_dir = str(Path(td).resolve())
-            prompt = _system_prompt(requests[0])
-            self.assertIn("- Work dir: /srv/job, inside the container that your shell", prompt)
-            self.assertIn("describe this machine, not the container.\n", prompt)
-            self.assertNotIn(host_work_dir, prompt)
-            self.assertIn("- Current process PID:", prompt)
-        finally:
-            container.remove(force=True)
+        requests: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            _run_scripted(
+                [_succeed("done")], work_dir=td,
+                docker_image=f"container:{container.id}", requests=requests,
+            )
+            host_work_dir = str(Path(td).resolve())
+        prompt = _system_prompt(requests[0])
+        self.assertIn("- Work dir: /srv/job, inside the container that your shell", prompt)
+        self.assertIn("describe this machine, not the container.\n", prompt)
+        self.assertNotIn(host_work_dir, prompt)
+        self.assertIn("- Current process PID:", prompt)
 
 
 class TestNonRetryableModelErrors(unittest.TestCase):
     """Test that non-retryable model errors return finish(False, False, cause)."""
 
-    def _start_fake_server(self, status: int, body: dict) -> tuple:
-        """Start a fake HTTP server that returns the given status and JSON body."""
-        response_body = json.dumps(body).encode()
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(response_body)))
-                self.end_headers()
-                self.wfile.write(response_body)
-
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                pass
-
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        return server, port
-
     @pytest.mark.slow
     def test_connection_error_returns_immediately(self) -> None:
-        """Connection error (unreachable server) returns finish(False, False, cause)."""
+        """Connection error (unreachable server) returns finish(False, False, cause).
+
+        The port is held for the whole run, so no other process can answer
+        on it, and every connect is refused (:func:`refused_port`: macOS
+        drops the SYNs to a port that is only bound).  An uncatalogued
+        model name has no fail-over to a live provider.
+        """
         agent = RelentlessAgent("ConnError")
-        with tempfile.TemporaryDirectory() as td:
+        with refused_port() as port, tempfile.TemporaryDirectory() as td:
             result = agent.run(
                 model_name="test-model",
                 prompt_template="Do something.",
@@ -663,13 +547,14 @@ class TestNonRetryableModelErrors(unittest.TestCase):
                 work_dir=td,
                 verbose=False,
                 model_config={
-                    "base_url": "http://127.0.0.1:1/v1",
+                    "base_url": f"http://127.0.0.1:{port}/v1",
                     "api_key": "sk-invalid",
                 },
             )
         parsed = yaml.safe_load(result)
         assert parsed["success"] is False
         assert parsed["is_continue"] is False
+        assert "ConnectionRefusedError" in parsed["summary"]
 
 
 if __name__ == "__main__":

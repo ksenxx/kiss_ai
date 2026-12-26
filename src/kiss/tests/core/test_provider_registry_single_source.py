@@ -30,6 +30,7 @@ real routing functions do — restoring everything in ``finally``.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Generator
 
 import pytest
@@ -98,12 +99,6 @@ class TestRegistryIsTheOnlyRoutingTable:
         assert type(m).__name__ == "OpenAICompatibleModel"
         assert getattr(m, "base_url") == registered_vendor.base_url  # noqa: B009
 
-    def test_provider_label_comes_from_the_registry(
-        self, registered_vendor: OpenAICompatibleProvider,
-    ) -> None:
-        """``get_model_provider`` must not need its own prefix table."""
-        assert get_model_provider(_VENDOR_MODEL) == registered_vendor.label
-
     def test_model_is_offered_in_the_picker(
         self, registered_vendor: OpenAICompatibleProvider,
     ) -> None:
@@ -116,6 +111,34 @@ class TestRegistryIsTheOnlyRoutingTable:
         """Provider routing and credential lookup must both see the vendor."""
         assert get_model_provider(_VENDOR_MODEL) == registered_vendor.label
         assert mi._configured_providers()[registered_vendor.label] is True
+
+    def test_a_kept_label_is_the_one_of_the_tables_as_they_are(
+        self, registered_vendor: OpenAICompatibleProvider,
+    ) -> None:
+        """``get_model_provider`` keeps the labels it found, for the tables it found them in.
+
+        Tables that route a name elsewhere answer for it at once, each
+        of the two, and the first ones again once they are back.  The
+        labels kept are bounded: a name asked about after that many is
+        routed as any other.
+        """
+        with_vendor, natives = mi.OPENAI_COMPATIBLE_PROVIDERS, mi._NATIVE_PROVIDERS
+        names = (_VENDOR_MODEL, "claude-of-no-catalog")
+        assert [get_model_provider(name) for name in names] == ["ZZVendor", "Anthropic"]
+        try:
+            taker = dataclasses.replace(registered_vendor, prefixes=("claude-",))
+            mi.OPENAI_COMPATIBLE_PROVIDERS = (taker, *with_vendor)
+            assert [get_model_provider(name) for name in names] == ["ZZVendor", "ZZVendor"]
+            mi.OPENAI_COMPATIBLE_PROVIDERS = with_vendor[:-1]  # the vendor is gone
+            mi._NATIVE_PROVIDERS = (("zzvendor-", "Gemini", "GEMINI_API_KEY"), *natives)
+            assert [get_model_provider(name) for name in names] == ["Gemini", "Anthropic"]
+            for number in range(mi._PROVIDER_LABELS_KEPT):
+                assert get_model_provider(f"made-up-{number}") == "Unknown"
+            assert len(mi._provider_labels[2]) == mi._PROVIDER_LABELS_KEPT
+            assert get_model_provider("zzvendor-asked-last") == "Gemini"
+        finally:
+            mi.OPENAI_COMPATIBLE_PROVIDERS, mi._NATIVE_PROVIDERS = with_vendor, natives
+        assert [get_model_provider(name) for name in names] == ["ZZVendor", "Anthropic"]
 
 
 if __name__ == "__main__":  # pragma: no cover - manual run

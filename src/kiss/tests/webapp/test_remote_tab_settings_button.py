@@ -14,118 +14,23 @@ of the strip under the task-info panel.  It is a row of the Chats panel
 row and over the search box; the menu (``#more-btn`` / ``#more-menu``)
 keeps mic, share, attach and the Home Screen item.
 
-Static tests pin the CSS wiring (the menu surface and item rules exist
-in ``remote-codex.css``); the live test boots the production
-``RemoteAccessServer`` + headless Chromium and asserts the Settings
-row renders in the panel at a clickable size with a visible gear icon
-before its name, and that clicking it opens the settings panel and
-closes an open "..." menu.
+The live test boots the production ``RemoteAccessServer`` + headless
+Chromium and asserts, on computed styles, that the "..." menu is a
+rounded, elevated surface whose items have touch padding and a hover
+fill, that the Settings row renders in the panel at a clickable size
+with a visible gear icon before its name, and that clicking it opens
+the settings panel and closes the open "..." menu.
 """
 
 from __future__ import annotations
 
-import asyncio
-import re
-import threading
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 from kiss.tests.conftest import goto_retrying_network_change
-from kiss.tests.webapp.design_tokens import inline_design_tokens
-
-MEDIA_DIR = (
-    Path(__file__).resolve().parents[2] / "webapp" / "media"
-)
-CODEX_CSS = MEDIA_DIR / "remote-codex.css"
-
-
-def _find_rule(css: str, selector: str) -> str:
-    """Union of declaration bodies of every ``body.remote-chat``-scoped
-    rule for *selector*, or fail."""
-    pattern = (
-        r"body\.remote-chat[^{,]*"
-        + re.escape(selector)
-        + r"\s*(?:,[^{]*)?\{([^}]*)\}"
-    )
-    bodies = re.findall(pattern, css)
-    assert bodies, f"body.remote-chat scoped rule for {selector!r} missing"
-    return "\n".join(bodies)
-
-
-def test_remote_codex_defines_more_menu_surface() -> None:
-    """remote-codex.css must restyle the "..." menu as a floating
-    surface (rounded, elevated, on the remote palette)."""
-    css = CODEX_CSS.read_text(encoding="utf-8")
-    rule = _find_rule(css, "#more-menu")
-    assert "border-radius" in rule, rule
-    assert "background" in rule, rule
-    assert "box-shadow" in rule, rule
-
-
-def test_remote_codex_styles_more_menu_items() -> None:
-    """remote-codex.css must give the menu items comfortable touch
-    padding and a hover treatment."""
-    css = inline_design_tokens(CODEX_CSS.read_text(encoding="utf-8"))
-    rule = _find_rule(css, ".more-menu-item")
-    m_pad = re.search(r"padding:\s*(\d+)px", rule)
-    assert m_pad and int(m_pad.group(1)) >= 6, (
-        ".more-menu-item needs touch-friendly padding; " f"got: {rule!r}"
-    )
-    hover = _find_rule(css, ".more-menu-item:hover:not(:disabled)")
-    assert "background" in hover, hover
-
-
-def _start_live_server(
-    tmp_path: Path,
-    ready: threading.Event,
-    done: threading.Event,
-    state: dict[str, object],
-) -> None:
-    """Boot the production ``RemoteAccessServer`` until *done* is set.
-
-    Stores the bound ephemeral port in ``state['port']`` (or the
-    startup exception in ``state['error']``) and sets *ready*.
-    """
-    from kiss.server.web_server import RemoteAccessServer
-    from kiss.tests.local_ws import _generate_self_signed_cert
-
-    certfile = tmp_path / "cert.pem"
-    keyfile = tmp_path / "key.pem"
-    _generate_self_signed_cert(certfile, keyfile)
-
-    async def scenario() -> None:
-        server = RemoteAccessServer(
-            host="127.0.0.1",
-            port=0,
-            work_dir=str(tmp_path),
-            certfile=str(certfile),
-            keyfile=str(keyfile),
-            url_file=tmp_path / "remote-url.json",
-            local_endpoint_file=tmp_path / "sorcar-local.json",
-        )
-        started = False
-        try:
-            await server.start_async()
-            started = True
-            assert server._ws_server is not None
-            state["port"] = next(
-                iter(server._ws_server.sockets)
-            ).getsockname()[1]
-            ready.set()
-            while not done.is_set():
-                await asyncio.sleep(0.02)
-        except BaseException as exc:  # pragma: no cover - defensive
-            state["error"] = exc
-            ready.set()
-        finally:
-            if started:
-                await server.stop_async()
-
-
-    asyncio.run(scenario())
-
+from kiss.tests.webapp.test_codex_task_panel_style import live_remote_server
 
 _MEASURE_JS = r"""
 (() => {
@@ -151,6 +56,11 @@ _MEASURE_JS = r"""
     hasItem: true,
     hasSvg: true,
     menuOpen: menu.classList.contains('open'),
+    menuRadius: parseFloat(getComputedStyle(menu).borderTopLeftRadius),
+    menuBackground: getComputedStyle(menu).backgroundColor,
+    menuShadow: getComputedStyle(menu).boxShadow,
+    menuItemPadding: parseFloat(
+      getComputedStyle(menu.querySelector('.more-menu-item')).paddingTop),
     tag: item.tagName,
     aboveId: above.id,
     belowClass: below.className,
@@ -188,24 +98,7 @@ def test_live_settings_row_in_the_chats_panel(
     real clickable button as wide as the Projects row it stands under,
     with a visible gear before its name; clicking it opens the settings
     panel and closes the "..." menu left open."""
-    ready = threading.Event()
-    done = threading.Event()
-    state: dict[str, object] = {}
-    thread = threading.Thread(
-        target=_start_live_server,
-        args=(tmp_path, ready, done, state),
-        daemon=True,
-    )
-    thread.start()
-    try:
-        assert ready.wait(30), "RemoteAccessServer failed to start"
-        startup_error = state.get("error")
-        if isinstance(startup_error, BaseException):
-            raise AssertionError(
-                "RemoteAccessServer startup failed"
-            ) from startup_error
-        port = state["port"]
-
+    with live_remote_server(tmp_path) as port:
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 args=["--ignore-certificate-errors"]
@@ -225,6 +118,16 @@ def test_live_settings_row_in_the_chats_panel(
                 page.click("#more-btn")
                 page.wait_for_selector("#more-menu.open", state="visible")
                 measured = page.evaluate(_MEASURE_JS)
+                item = page.locator(
+                    "#more-menu .more-menu-item:not(:disabled):visible"
+                ).first
+                rest_background = item.evaluate(
+                    "e => getComputedStyle(e).backgroundColor"
+                )
+                item.hover()
+                expect(item).not_to_have_css(
+                    "background-color", rest_background
+                )
                 page.click("#settings-row")
                 page.wait_for_selector(
                     "#settings-panel.open", state="attached"
@@ -232,20 +135,18 @@ def test_live_settings_row_in_the_chats_panel(
                 after = page.evaluate(_MEASURE_JS)
             finally:
                 browser.close()
-    finally:
-        done.set()
-        thread.join(timeout=30)
-    assert not thread.is_alive(), "RemoteAccessServer failed to stop"
-    thread_error = state.get("error")
-    if isinstance(thread_error, BaseException):
-        raise AssertionError(
-            "RemoteAccessServer thread failed"
-        ) from thread_error
 
     assert measured["hasMenu"] and measured["hasItem"], repr(measured)
     assert measured["menuOpen"], (
         'clicking "..." must open the overflow menu; ' + repr(measured)
     )
+    # The menu is a floating surface on the remote palette, its items
+    # have touch padding and a hover fill.
+    assert measured["menuRadius"] > 0, repr(measured)
+    assert measured["menuBackground"] != "rgba(0, 0, 0, 0)", repr(measured)
+    assert measured["menuShadow"] != "none", repr(measured)
+    assert measured["menuItemPadding"] >= 6, repr(measured)
+    assert rest_background == "rgba(0, 0, 0, 0)", rest_background
     assert measured["hasSvg"], (
         "the Settings row must contain a gear SVG child; "
         + repr(measured)

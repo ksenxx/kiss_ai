@@ -415,6 +415,18 @@ class _Daemon(LocalDaemonTestCase):
         )
         return found[0]
 
+    def idle(self, page: Client, runs: int) -> None:
+        """Wait until *page*'s tab has been told its *runs*-th run is over.
+
+        A ``result`` or ``task_done`` precedes the run's persistence and
+        the release of its tab; a command that needs the tab idle (a new
+        run, a message that must not steer the old one) waits for this.
+        """
+        self.until(
+            lambda: len(page.of_type("status", running=False, tabId=page.tab_id)) == runs,
+            f"the end of run {runs} on {page.name}",
+        )
+
     def send(self, page: Client, kind: str, text: str, files: list[Any], **fields: Any) -> None:
         """Send *text* with *files* from *page*: a ``submit`` or an ``appendUserMessage``."""
         page.send({
@@ -535,6 +547,7 @@ class TestSentFilesOverTheDaemon(_Daemon):
         # name) is announced like any other: its panel shows its files.
         self.send(a, "submit", "no such model", [SHOT, SPEC], model="no-such-model")
         self.wait(a, "result")
+        self.idle(a, 1)
         self.assertEqual([e.get("taskId") for e in a.of_type("attachments")], [None])
         self.assertEqual(_page_shows(a.tab_id, list(a.events)), [["no such model", *sent]])
         # A SEA that pins the run's chat has the tab cleared a second
@@ -551,6 +564,7 @@ class TestSentFilesOverTheDaemon(_Daemon):
         self.send(a, "run", "pinned chat", [SHOT, SPEC], seaPath=str(script))
         recorded = self.wait(a, "attachments", taskId=self.row("pinned chat"))
         self.until(lambda: len(a.of_type("result")) == 2, "the end of the pinned run")
+        self.idle(a, 2)
         frames = list(a.events)
         clears = [e.get("chat_id") for e in frames if e.get("type") == "clear"]
         self.assertEqual(clears[-1], "sea-pinned-chat")
@@ -625,6 +639,7 @@ class TestSentFilesOverTheDaemon(_Daemon):
             self.wait(a, "prompt", text="one more thing")
         rerun = self.row("one more thing")
         self.until(lambda: len(a.of_type("task_done")) == 2, "the end of the re-run")
+        self.idle(a, 2)
         named = [{**SHOWN["images"][0], "path": path} for path in ("late.png", "")]
         (recorded,) = self.persisted(rerun, "attachments")
         self.assertEqual(_shown(recorded), {"images": named})

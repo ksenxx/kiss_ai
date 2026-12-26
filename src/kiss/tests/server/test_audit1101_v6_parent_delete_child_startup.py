@@ -25,75 +25,53 @@ it replaces no code.
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from kiss.agents.sorcar.persistence import _add_task, _load_history, _task_tree
-from kiss.server import agent_state
-from kiss.server.agent_state import AgentState
 from kiss.server.server import AgentServer
+from kiss.tests.server.conftest import EntryGate, admitted
 
 DEADLINE_S = 15.0
 
 
-class _EntryGate:
-    """A profile hook that parks the thread entering *code* until released."""
-
-    def __init__(self, code: Any) -> None:
-        self.code = code
-        self.entered = threading.Event()
-        self.release = threading.Event()
-
-    def __call__(self, frame: Any, event: str, arg: Any) -> None:
-        if event == "call" and frame.f_code is self.code:
-            self.entered.set()
-            assert self.release.wait(DEADLINE_S), "gate timed out"
-            sys.setprofile(None)
-
-
-def _admit_gated(server: AgentServer, cmd: dict[str, Any]) -> tuple[_EntryGate, AgentState]:
-    """Admit *cmd* through ``_cmd_run`` with its worker parked at ``_run_task``'s entry."""
-    gate = _EntryGate(server._run_task.__func__.__code__)  # type: ignore[attr-defined]
-    threading.setprofile(gate)
+def _profiled(
+    gate: EntryGate, delete: Callable[[dict[str, Any]], None], cmd: dict[str, Any],
+) -> None:
+    """Run ``delete(cmd)`` with *gate* as this thread's profiler, then restore the previous one."""
+    previous = sys.getprofile()
+    sys.setprofile(gate)
     try:
-        server._cmd_run(cmd)
-        assert gate.entered.wait(DEADLINE_S), "the worker never reached _run_task"
+        delete(cmd)
     finally:
-        threading.setprofile(None)
-    state = agent_state.agent_states[cmd["_state_key"]]
-    assert state.task_thread is not None and state.task_thread.is_alive()
-    return gate, state
+        sys.setprofile(previous)
 
 
-def _finish_gated(gate: _EntryGate, state: AgentState) -> None:
-    """Stop the parked run and let its worker finish."""
-    if state.stop_event is not None:
-        state.stop_event.set()
-    thread = state.task_thread
-    gate.release.set()
-    if thread is not None:
-        thread.join(DEADLINE_S)
-        assert not thread.is_alive(), "the worker did not finish"
-
-
-def _delete_gated(
+@contextlib.contextmanager
+def _deleting(
     server: AgentServer, delete: Callable[[dict[str, Any]], None], cmd: dict[str, Any],
-) -> tuple[_EntryGate, threading.Thread]:
-    """Run ``delete(cmd)`` on a thread parked at ``_delete_history``'s entry."""
-    gate = _EntryGate(server._delete_history.__func__.__code__)  # type: ignore[attr-defined]
-    threading.setprofile(gate)
+) -> Iterator[tuple[EntryGate, threading.Thread]]:
+    """Run ``delete(cmd)`` on a thread held at ``_delete_history``'s entry; join it on exit.
+
+    A profile hook of that thread alone, so the ``sys.monitoring`` pause of
+    :func:`admitted` stays free for the runs admitted meanwhile.
+    """
+    gate = EntryGate(server._delete_history.__func__.__code__)  # type: ignore[attr-defined]
+    thread = threading.Thread(target=_profiled, args=(gate, delete, cmd), daemon=True)
     try:
-        thread = threading.Thread(target=delete, args=(cmd,), daemon=True)
         thread.start()
-        assert gate.entered.wait(DEADLINE_S), "the delete never reached _delete_history"
+        assert gate.reached.wait(DEADLINE_S), "the delete never reached _delete_history"
+        yield gate, thread
     finally:
-        threading.setprofile(None)
-    return gate, thread
+        gate.release.set()
+        thread.join(DEADLINE_S)
+    assert not thread.is_alive(), "the delete did not finish"
 
 
 def _run_help_child(server: AgentServer, tmp_path: Path, parent_id: str, chat_id: str) -> str:
@@ -102,11 +80,8 @@ def _run_help_child(server: AgentServer, tmp_path: Path, parent_id: str, chat_id
         "type": "run", "tabId": "help-child-tab", "prompt": "/sh help", "chatId": chat_id,
         "parentTaskId": parent_id, "parentTabId": "parent-tab", "workDir": str(tmp_path),
     }
-    server._cmd_run(cmd)
-    thread = agent_state.agent_states[cmd["_state_key"]].task_thread
-    assert thread is not None
-    thread.join(DEADLINE_S)
-    assert not thread.is_alive(), "the /sh help child did not finish"
+    with admitted(server, cmd, stop=False):
+        pass  # the worker is held until here: a fast child cannot retire its handle first
     tree = _task_tree(parent_id)
     assert len(tree) == 2 and tree[0] == parent_id, tree
     return tree[1]
@@ -146,8 +121,7 @@ def test_delete_task_is_refused_while_its_child_is_still_starting(tmp_path: Path
     """The child's state names its parent from admission on; the parent row survives."""
     parent_id, chat_id = _add_task("finished parent", chat_id="")
     server, events, lock = _server()
-    gate, state = _admit_gated(server, _child_cmd(tmp_path, parent_id, chat_id, "child-tab"))
-    try:
+    with admitted(server, _child_cmd(tmp_path, parent_id, chat_id, "child-tab")) as state:
         assert state.running()
 
         server._cmd_delete_task({"taskId": parent_id, "tabId": "chats", "connId": "c1"})
@@ -158,10 +132,6 @@ def test_delete_task_is_refused_while_its_child_is_still_starting(tmp_path: Path
         ]
         assert state.parent_task_id == parent_id, "the child's state does not name its parent"
         assert state.is_subagent
-    finally:
-        _finish_gated(gate, state)
-        for s in agent_state.snapshot():
-            agent_state.unregister(s.task_id, s)
 
 
 def test_delete_chat_is_refused_while_a_child_of_its_task_is_still_starting(
@@ -172,10 +142,9 @@ def test_delete_chat_is_refused_while_a_child_of_its_task_is_still_starting(
     server, events, lock = _server()
     # The child is admitted into a chat of its own: only its parent id
     # ties it to the chat being deleted.
-    gate, state = _admit_gated(
+    with admitted(
         server, _child_cmd(tmp_path, parent_id, "child-own-chat", "child-tab-2"),
-    )
-    try:
+    ) as state:
         assert state.chat_id != chat_id
 
         server._cmd_delete_chat({"chatId": chat_id, "tabId": "chats", "connId": "c2"})
@@ -184,10 +153,6 @@ def test_delete_chat_is_refused_while_a_child_of_its_task_is_still_starting(
         assert _notices(events, lock) == [
             "Cannot delete the chat: its task is still running. Stop it first.",
         ]
-    finally:
-        _finish_gated(gate, state)
-        for s in agent_state.snapshot():
-            agent_state.unregister(s.task_id, s)
 
 
 @pytest.mark.parametrize("what", ["task", "chat"])
@@ -209,28 +174,20 @@ def test_delete_sees_a_sub_task_admitted_after_it_read_the_tree(
         delete, cmd = server._cmd_delete_task, {"taskId": root_id}
     else:
         delete, cmd = server._cmd_delete_chat, {"chatId": chat_id}
-    gate, deleting = _delete_gated(server, delete, {**cmd, "tabId": "chats", "connId": "c3"})
-    grand: tuple[_EntryGate, AgentState] | None = None
-    try:
+    with _deleting(server, delete, {**cmd, "tabId": "chats", "connId": "c3"}) as (
+        gate, deleting,
+    ):
         child_id = _run_help_child(server, tmp_path, root_id, chat_id)
-        grand = _admit_gated(
-            server, _child_cmd(tmp_path, child_id, "grandchild-own-chat", "grandchild-tab"),
-        )
-        assert grand[1].running() and grand[1].parent_task_id == child_id
-        gate.release.set()
-        deleting.join(DEADLINE_S)
-        assert not deleting.is_alive()
+        grandchild = _child_cmd(tmp_path, child_id, "grandchild-own-chat", "grandchild-tab")
+        with admitted(server, grandchild) as grand:
+            assert grand.running() and grand.parent_task_id == child_id
+            gate.release.set()
+            deleting.join(DEADLINE_S)
+            assert not deleting.is_alive()
 
-        assert _row(root_id) is not None, f"the {what} was deleted under a running grandchild"
-        assert _task_tree(root_id) == [root_id, child_id], "the grandchild's parent was deleted"
-        assert _notices(events, lock) == [
-            f"Cannot delete the {what}: its task is still running. Stop it first.",
-        ]
-        assert server._history_deletes == 0
-    finally:
-        gate.release.set()
-        deleting.join(DEADLINE_S)
-        if grand is not None:
-            _finish_gated(*grand)
-        for s in agent_state.snapshot():
-            agent_state.unregister(s.task_id, s)
+            assert _row(root_id) is not None, f"the {what} was deleted under a running grandchild"
+            assert _task_tree(root_id) == [root_id, child_id], "the grandchild's parent was deleted"
+            assert _notices(events, lock) == [
+                f"Cannot delete the {what}: its task is still running. Stop it first.",
+            ]
+            assert server._history_deletes == 0

@@ -89,6 +89,7 @@ def test_docker_note_omits_worktree_and_checkpoint_tools(tmp_path: Path) -> None
         request = _run_and_capture(SorcarAgent("docker-note"), tmp_path, docker_image=IMAGE)
     finally:
         remove_new_image_containers(client, before)
+        client.close()
     noted, sent = _noted_and_sent(request)
     assert not {"checkpoint", "rollback", "create_worktree", "commit_and_merge"} & sent
     assert noted == sent

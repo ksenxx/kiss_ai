@@ -32,45 +32,28 @@ Contract locked in here:
   ``main.js`` posts ``autocommitAction`` with tab id and work dir.
 
 No mocks, patches, fakes, or test doubles: real git repositories and
-a real ``AgentServer``.  The commit-message LLM helper falls back to
-``"kiss: auto-commit agent work"`` when no model is reachable, so the
-commit itself is always real.
+a real ``AgentServer``.  No provider is reachable
+(:class:`OfflineFastModel`), so the commit-message helper takes its
+fallback ``"kiss: auto-commit agent work"`` and no paid request is
+made; the commit itself is always real.
 """
 
 from __future__ import annotations
 
-import shutil
-import subprocess
-import tempfile
 import time
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
 
-from kiss.server import agent_state
+from kiss.agents.sorcar.commit_message import FALLBACK_SUBJECT
 from kiss.server.server import AgentServer
 from kiss.server.sorcar import API
+from kiss.tests.conftest import nproc_limit_lowered_to_one, thread_start_can_be_starved
+from kiss.tests.server.conftest import init_repo, run_git_checked
+from kiss.tests.server.parallel_agent_harness import CapturePrinter, OfflineFastModel
 
 _DONE_TIMEOUT_S = 120.0
-
-
-def _git(cwd: str | Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", *args], cwd=str(cwd), capture_output=True, text=True,
-        check=False,
-    )
-    assert result.returncode == 0, f"git {args}: {result.stderr}"
-    return result.stdout
-
-
-def _make_repo(path: Path) -> None:
-    """Create a git repo with one initial commit at *path*."""
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-q")
-    _git(path, "config", "user.email", "t@t")
-    _git(path, "config", "user.name", "t")
-    (path / "f.txt").write_text("one\n")
-    _git(path, "add", "-A")
-    _git(path, "commit", "-qm", "init")
 
 
 class TestGitCommitCommandCatalog(unittest.TestCase):
@@ -89,18 +72,36 @@ class TestGitCommitCommandEndToEnd(unittest.TestCase):
     """Dispatching ``autocommitAction`` commits the tab's tree."""
 
     def setUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp(prefix="kiss-gitcommit-btn-")
+        # Cleanups run in reverse: the press threads are drained first,
+        # then the provider credentials come back, and the repository
+        # goes last, once no worker can still write it.
+        self.tmpdir = self.enterContext(TemporaryDirectory(prefix="kiss-gitcommit-btn-"))
+        self.enterContext(OfflineFastModel())
         self.repo = Path(self.tmpdir) / "repo"
-        _make_repo(self.repo)
-        self.server = AgentServer()
+        init_repo(self.repo)
+        self.printer = CapturePrinter()
+        self.server = AgentServer(printer=self.printer)
         self.server.work_dir = str(self.repo)
-        self.events: list[dict] = []
-        self.server.printer.broadcast = self.events.append  # type: ignore[assignment]
+        self.addCleanup(self._wait_presses_released)
         self.tab_id = "t-gitcommit-btn"
 
-    def tearDown(self) -> None:
-        agent_state.agent_states.clear()
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        """Every event the server broadcast so far."""
+        with self.printer._capture_lock:
+            return list(self.printer.captured)
+
+    def _claims(self) -> set[str]:
+        """The tabs whose Git Commit or Create PR press is still in flight."""
+        with self.server._state_lock:
+            return self.server._autocommit_tabs | self.server._pr_tabs
+
+    def _wait_presses_released(self) -> None:
+        """Wait until no press thread holds a claim; fail if one outlives the deadline."""
+        deadline = time.monotonic() + _DONE_TIMEOUT_S
+        while self._claims() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self._claims(), set(), "a press thread outlived the test")
 
     def _dispatch(self, work_dir: str | None = None) -> None:
         self.server._handle_command({
@@ -109,24 +110,27 @@ class TestGitCommitCommandEndToEnd(unittest.TestCase):
             "workDir": str(self.repo) if work_dir is None else work_dir,
         })
 
-    def _wait_done(self, count: int = 1) -> list[dict]:
+    def _wait_done(self) -> list[dict[str, Any]]:
+        """Wait for the press's ``autocommit_done`` and for its thread to release the tab.
+
+        The event is sent from inside the job; the claim is released
+        only after the job returns, so the event alone is no barrier.
+        """
         deadline = time.monotonic() + _DONE_TIMEOUT_S
         while time.monotonic() < deadline:
-            done = [
-                e for e in self.events if e.get("type") == "autocommit_done"
-            ]
-            if len(done) >= count:
+            done = self.printer.events_of_type("autocommit_done")
+            if done and self.tab_id not in self._claims():
                 return done
             time.sleep(0.05)
         raise AssertionError(
-            f"no autocommit_done after {_DONE_TIMEOUT_S}s: {self.events}",
+            f"no released autocommit_done after {_DONE_TIMEOUT_S}s: {self.events}",
         )
 
     def test_dirty_tree_is_committed(self) -> None:
         """The button's command stages and commits real changes."""
-        (self.repo / "f.txt").write_text("one\ntwo\n")
+        (self.repo / "seed.txt").write_text("seed\ntwo\n")
         (self.repo / "new.txt").write_text("brand new\n")
-        before = _git(self.repo, "rev-parse", "HEAD").strip()
+        before = run_git_checked(self.repo, "rev-parse", "HEAD").strip()
 
         self._dispatch()
         done = self._wait_done()
@@ -136,12 +140,14 @@ class TestGitCommitCommandEndToEnd(unittest.TestCase):
         self.assertTrue(done[0]["committed"], done[0])
         self.assertEqual(done[0]["tabId"], self.tab_id)
         self.assertTrue(done[0]["message"].startswith("Committed: "), done[0])
-        after = _git(self.repo, "rev-parse", "HEAD").strip()
+        after = run_git_checked(self.repo, "rev-parse", "HEAD").strip()
         self.assertNotEqual(before, after, "a new commit must exist")
-        status = _git(self.repo, "status", "--porcelain", "-uall")
+        status = run_git_checked(self.repo, "status", "--porcelain", "-uall")
         self.assertEqual(status.strip(), "", "working tree must be clean")
-        shown = _git(self.repo, "show", "--stat", "--format=%B", "HEAD")
+        shown = run_git_checked(self.repo, "show", "--stat", "--format=%B", "HEAD")
         self.assertIn("new.txt", shown)
+        # No model was asked: the subject is the offline fallback.
+        self.assertTrue(shown.startswith(FALLBACK_SUBJECT), shown)
         progress = [
             e for e in self.events if e.get("type") == "autocommit_progress"
         ]
@@ -169,13 +175,13 @@ class TestGitCommitCommandEndToEnd(unittest.TestCase):
 
     def test_clean_tree_is_a_noop(self) -> None:
         """A clean tree reports "Nothing to commit." and no new commit."""
-        before = _git(self.repo, "rev-parse", "HEAD").strip()
+        before = run_git_checked(self.repo, "rev-parse", "HEAD").strip()
         self._dispatch()
         done = self._wait_done()
         self.assertTrue(done[0]["success"], done[0])
         self.assertFalse(done[0]["committed"], done[0])
         self.assertEqual(done[0]["message"], "Nothing to commit.")
-        self.assertEqual(before, _git(self.repo, "rev-parse", "HEAD").strip())
+        self.assertEqual(before, run_git_checked(self.repo, "rev-parse", "HEAD").strip())
 
     def test_non_git_dir_reports_failure(self) -> None:
         """A non-git working directory fails cleanly."""
@@ -189,12 +195,13 @@ class TestGitCommitCommandEndToEnd(unittest.TestCase):
 
     def test_duplicate_clicks_are_dropped_while_in_flight(self) -> None:
         """A second click during an in-flight autocommit is ignored."""
-        (self.repo / "f.txt").write_text("one\ntwo\n")
+        (self.repo / "seed.txt").write_text("seed\ntwo\n")
         with self.server._state_lock:
             self.server._autocommit_tabs.add(self.tab_id)
         try:
+            # The refusal is decided before any thread starts: nothing
+            # can still be on its way.
             self._dispatch()
-            time.sleep(0.3)
             self.assertEqual(
                 [e for e in self.events if e.get("type", "").startswith(
                     "autocommit",
@@ -202,7 +209,7 @@ class TestGitCommitCommandEndToEnd(unittest.TestCase):
                 [],
                 "a duplicate click must be dropped silently",
             )
-            status = _git(self.repo, "status", "--porcelain", "-uall")
+            status = run_git_checked(self.repo, "status", "--porcelain", "-uall")
             self.assertNotEqual(
                 status.strip(), "",
                 "the dropped duplicate must not have committed anything",
@@ -217,7 +224,7 @@ class TestGitCommitCommandEndToEnd(unittest.TestCase):
 
     def test_duplicate_click_is_refused_on_its_own_connection(self) -> None:
         """A click that lost to an in-flight commit hears so, on its connection alone."""
-        (self.repo / "f.txt").write_text("one\ntwo\n")
+        (self.repo / "seed.txt").write_text("seed\ntwo\n")
         with self.server._state_lock:
             self.server._autocommit_tabs.add(self.tab_id)
         try:
@@ -225,7 +232,6 @@ class TestGitCommitCommandEndToEnd(unittest.TestCase):
                 "type": "autocommitAction", "tabId": self.tab_id,
                 "workDir": str(self.repo), "connId": "conn-dup",
             })
-            time.sleep(0.3)
         finally:
             with self.server._state_lock:
                 self.server._autocommit_tabs.discard(self.tab_id)
@@ -238,8 +244,33 @@ class TestGitCommitCommandEndToEnd(unittest.TestCase):
             }],
             "the refusal goes to the clicking connection; no toast is broadcast",
         )
-        status = _git(self.repo, "status", "--porcelain", "-uall")
+        status = run_git_checked(self.repo, "status", "--porcelain", "-uall")
         self.assertNotEqual(status.strip(), "", "the refused duplicate committed nothing")
+
+    def test_a_press_whose_thread_cannot_start_is_answered(self) -> None:
+        """A Git Commit or Create PR that cannot start its thread says so on its connection.
+
+        The ``RuntimeError`` of ``Thread.start`` only reached the
+        command loop's log: the button spun until its failsafe and a
+        daemon link waited out its request.
+        """
+        if not thread_start_can_be_starved():
+            self.skipTest("RLIMIT_NPROC cannot starve Thread.start on this host")
+        (self.repo / "seed.txt").write_text("seed\ntwo\n")
+        with nproc_limit_lowered_to_one():
+            for kind in ("autocommitAction", "createPrAction"):
+                self.server._handle_command({
+                    "type": kind, "tabId": self.tab_id, "workDir": str(self.repo),
+                    "connId": "conn-starved",
+                })
+        replies = [(e["type"], e["success"], e["connId"]) for e in self.events]
+        self.assertEqual(
+            replies,
+            [("autocommit_done", False, "conn-starved"), ("pr_done", False, "conn-starved")],
+        )
+        for event in self.events:
+            self.assertIn("could not start", event["message"])
+        self.assertEqual(self.server._autocommit_tabs | self.server._pr_tabs, set())
 
 
 if __name__ == "__main__":

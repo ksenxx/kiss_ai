@@ -18,15 +18,15 @@ whose timeout kills the direct child only: the grandchild lived on.
 F2 (detached) -- a grandchild that moved into its own session is beyond
 the group's reach and keeps the pipes open.  The probe must still return
 once the stand-in itself is reaped: ``subprocess.run`` parked until the
-grandchild closed the pipes, a minute later.  The test kills that
-grandchild itself.
+grandchild closed the pipes, a minute later.  The test then releases
+that grandchild (every grandchild waits on a release file).
 
 Stop -- ``run_process_group`` kills the child on *any* exception raised
 while it waits, not only on the timeout: a Stop (KeyboardInterrupt, an
 injected exception) that landed in the wait used to propagate with the
-child still running.  A ``SIGALRM`` handler raises in the main thread
-while the call waits for a sleeping child; the exception propagates and
-the child is dead and reaped.
+child still running.  The ``between_slices`` callback raises once the
+sleeping child is up; the exception propagates and the child is dead
+and reaped.
 
 F3 -- ``codex_cli_env`` read ``DEFAULT_CONFIG.codex_use_subscription``
 twice; a settings save flipping it between the reads produced an
@@ -37,27 +37,26 @@ loop; no environment may hold both.
 Liveness is judged by *termination*, not by ``pid_alive``: a killed
 grandchild is a zombie until its new parent waits for it, and under a
 ``PR_SET_CHILD_SUBREAPER`` ancestor that never does, ``os.kill(pid, 0)``
-reports it alive forever.  On Linux the test makes itself the subreaper
-for the probe's duration, so the orphan becomes its child and is reaped
-here explicitly.
+reports it alive forever.  Each probe runs in a throwaway Python process
+that, on Linux, makes itself the subreaper: every orphan of the probe,
+including a grandchild the timeout killed before anyone recorded its
+pid, becomes that process's child, and it reaps all of its children,
+bounded, before it reports.
 """
 
-import contextlib
-import ctypes
-import os
-import signal
+import json
+import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from kiss.core.config import DEFAULT_CONFIG
-from kiss.core.models.claude_code_model import claude_auth_status
-from kiss.core.models.codex_model import codex_auth_status, codex_cli_env
+from kiss.core.models.codex_model import codex_cli_env
 from kiss.core.processes import pid_alive, run_process_group
 from kiss.tests.conftest import install_cli_script, posix_only
 
@@ -70,148 +69,165 @@ PROBE_TIMEOUT = 2.0
 MAX_PROBE_TIMEOUT = 16.0
 # Slack for the kill and the reap of the stand-in after the timeout.
 RETURN_GRACE = 2.0
-# A killed grandchild is a zombie until its new parent reaps it.
+# A killed grandchild is a zombie until its new parent reaps it; a released
+# one exits within a poll.
 REAP_WAIT = 3.0
+# The probe process's whole run: every attempt, the checks and the reaping.
+RUNNER_TIMEOUT = 120.0
 
-_PR_SET_CHILD_SUBREAPER = 36
-
-# The stand-in CLI: starts a grandchild that inherits stdout/stderr and
-# sleeps, records the grandchild's pid, and waits for it (so the stand-in
+# The stand-in CLI: starts a grandchild that inherits stdout/stderr,
+# records the grandchild's pid, and waits for it (so the stand-in
 # itself never answers the probe).  ``detached`` moves the grandchild
 # into its own session, out of the stand-in's process group.
 _HANGING_CLI = """#!/usr/bin/env python3
 import pathlib, subprocess, sys
-child = subprocess.Popen(
-    [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session={detached!r}
-)
+child = subprocess.Popen([sys.executable, "-c", {grandchild!r}], start_new_session={detached!r})
 pathlib.Path({pid_path!r}).write_text(str(child.pid))
 child.wait()
 """
 
+# The grandchild runs until the probe process creates the release file, at
+# most 60 s: nothing ever signals a pid.
+_GRANDCHILD = (
+    "import pathlib, time\n"
+    "deadline = time.monotonic() + 60\n"
+    "while time.monotonic() < deadline and not pathlib.Path({release!r}).exists():\n"
+    "    time.sleep(0.05)\n"
+)
 
-def _adopt_orphans(enabled: bool) -> None:
-    """Make this process the parent of every descendant whose parent dies (Linux only)."""
-    if sys.platform == "linux":
-        ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_CHILD_SUBREAPER, int(enabled), 0, 0, 0)
+# The probe process: argv is the CLI name, the stand-in's bin dir, the
+# grandchild pid file, the release file, "detached" or "", and the report
+# file.  It probes with a doubling timeout until the stand-in recorded its
+# grandchild, checks that grandchild, releases every grandchild and reaps
+# all of its children (on Linux every orphan below it is one), then writes
+# a JSON report for the test to assert on.
+_PROBE_RUNNER = """
+import ctypes, json, os, sys, time
+from pathlib import Path
+
+from kiss.core.config import DEFAULT_CONFIG
+from kiss.core.models import codex_model
+from kiss.core.models.claude_code_model import claude_auth_status
+from kiss.core.processes import pid_alive
+
+name, bin_dir, pid_file, release, detached, report = sys.argv[1:7]
+if sys.platform == "linux":
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+os.environ["PATH"] = bin_dir + os.pathsep + os.environ["PATH"]
+DEFAULT_CONFIG.claude_code_use_subscription = True
+codex_model._UI_CANDIDATE_PATHS = ()
+probe = claude_auth_status if name == "claude" else codex_model.codex_auth_status
 
 
-def _terminated(pid: int) -> bool:
-    """Whether *pid* has exited: already reaped, or a zombie its parent has not waited for."""
+def terminated(pid):
     if not pid_alive(pid):
         return True
     try:
-        with open(f"/proc/{pid}/stat") as stat:  # Linux; elsewhere a zombie reads as alive
+        with open(f"/proc/{{pid}}/stat") as stat:  # Linux; elsewhere a zombie reads as alive
             return stat.read().rpartition(")")[2].split()[0] == "Z"
     except OSError:
         return False
 
 
-def _kill_and_reap(pid: int) -> None:
-    """Kill *pid* if it still runs, then reap it when it is a child of this process."""
-    with contextlib.suppress(OSError):
-        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-    with contextlib.suppress(OSError):  # not (or no longer) a child of this process
-        os.waitpid(pid, 0)
+def reap_all(deadline):
+    if sys.platform == "win32":
+        return True  # no orphan is adopted there; a released grandchild exits on its own
+    while True:
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0]:
+                continue
+        except ChildProcessError:
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
 
 
-class _HangingCli:
-    """A stand-in *name* on PATH whose grandchild holds the pipes."""
-
-    def __init__(
-        self, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, detached: bool
-    ) -> None:
-        bin_dir = tmp_path / "bin"
-        bin_dir.mkdir()
-        self.pid_path = tmp_path / "grandchild.pid"
-        source = _HANGING_CLI.format(pid_path=str(self.pid_path), detached=detached)
-        install_cli_script(bin_dir / name, source)
-        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-
-    def has_grandchild(self) -> bool:
-        """Whether the stand-in got as far as recording its grandchild's pid."""
-        return self.pid_path.exists() and self.pid_path.read_text() != ""
-
-    def grandchild_pid(self) -> int:
-        """The pid the stand-in recorded."""
-        return int(self.pid_path.read_text())
-
-    def grandchild_terminated(self) -> bool:
-        """Whether the grandchild has exited (polled up to ``REAP_WAIT``)."""
-        pid = self.grandchild_pid()
-        deadline = time.monotonic() + REAP_WAIT
-        while not _terminated(pid):
-            if time.monotonic() > deadline:
-                return False
-            time.sleep(0.05)
-        return True
-
-    def cleanup(self) -> None:
-        """Kill and reap a grandchild the probe left behind, so it does not outlive the test."""
-        if self.has_grandchild():
-            _kill_and_reap(self.grandchild_pid())
-
-
-def _probe_with_hanging_cli(
-    name: str,
-    probe: Callable[[float], dict[str, Any]],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    detached: bool = False,
-) -> dict[str, Any]:
-    """Run *probe* against a hanging stand-in; assert it is bounded and leaves nothing behind."""
-    cli = _HangingCli(name, tmp_path, monkeypatch, detached)
-    _adopt_orphans(True)
-    try:
-        timeout = PROBE_TIMEOUT
-        while True:
-            started = time.monotonic()
-            status = probe(timeout)
-            elapsed = time.monotonic() - started
-            assert elapsed < timeout + RETURN_GRACE, f"probe took {elapsed:.2f}s"
-            if cli.has_grandchild():
-                break
-            assert timeout < MAX_PROBE_TIMEOUT, "the stand-in never recorded its grandchild"
-            timeout *= 2
+out = {{"attempts": []}}
+try:
+    timeout = {first_timeout!r}
+    while True:
+        started = time.monotonic()
+        out["status"] = probe(timeout)
+        out["attempts"].append([timeout, time.monotonic() - started])
+        if Path(pid_file).exists() and Path(pid_file).read_text():
+            break
+        if timeout >= {max_timeout!r}:
+            break
+        timeout *= 2
+    if Path(pid_file).exists() and Path(pid_file).read_text():
+        pid = int(Path(pid_file).read_text())
         if detached:
-            assert pid_alive(cli.grandchild_pid()), "a detached grandchild is beyond the group"
+            out["grandchild_alive"] = pid_alive(pid)
         else:
-            assert cli.grandchild_terminated(), "the grandchild holding the pipes survived"
-    finally:
-        cli.cleanup()
-        _adopt_orphans(False)
+            deadline = time.monotonic() + {reap_wait!r}
+            while not terminated(pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            out["grandchild_alive"] = not terminated(pid)
+finally:
+    Path(release).touch()
+    out["all_reaped"] = reap_all(time.monotonic() + {reap_wait!r})
+    Path(report).write_text(json.dumps(out))
+"""
+
+
+def _probe_with_hanging_cli(name: str, tmp_path: Path, detached: bool = False) -> dict[str, Any]:
+    """Probe *name* against a hanging stand-in; assert it is bounded and leaves nothing behind."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pid_path = tmp_path / "grandchild.pid"
+    release_path = tmp_path / "release"
+    report_path = tmp_path / "report.json"
+    grandchild = _GRANDCHILD.format(release=str(release_path))
+    source = _HANGING_CLI.format(grandchild=grandchild, pid_path=str(pid_path), detached=detached)
+    install_cli_script(bin_dir / name, source)
+    runner = _PROBE_RUNNER.format(
+        first_timeout=PROBE_TIMEOUT, max_timeout=MAX_PROBE_TIMEOUT, reap_wait=REAP_WAIT
+    )
+    args = [name, str(bin_dir), str(pid_path), str(release_path), "detached" if detached else ""]
+    done = subprocess.run(
+        [sys.executable, "-c", runner, *args, str(report_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=RUNNER_TIMEOUT,
+    )
+    assert done.returncode == 0, done.stderr
+    report = json.loads(report_path.read_text())
+    for timeout, elapsed in report["attempts"]:
+        assert elapsed < timeout + RETURN_GRACE, f"probe took {elapsed:.2f}s"
+    assert "grandchild_alive" in report, "the stand-in never recorded its grandchild"
+    if detached:
+        assert report["grandchild_alive"], "a detached grandchild is beyond the group"
+    else:
+        assert not report["grandchild_alive"], "the grandchild holding the pipes survived"
+    assert report["all_reaped"], "a grandchild of the probe was left unreaped"
+    status: dict[str, Any] = report["status"]
     assert status["installed"] is True
     assert "error" in status
     return status
 
 
-def test_claude_auth_status_kills_the_grandchild_holding_the_pipes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_claude_auth_status_kills_the_grandchild_holding_the_pipes(tmp_path: Path) -> None:
     """F1: the Claude probe returns within its timeout and its whole group is gone."""
-    monkeypatch.setattr(DEFAULT_CONFIG, "claude_code_use_subscription", True)
-    status = _probe_with_hanging_cli("claude", claude_auth_status, tmp_path, monkeypatch)
+    status = _probe_with_hanging_cli("claude", tmp_path)
     assert "failed" in status["error"]
     assert "timed out" in status["error"]
 
 
-def test_codex_auth_status_kills_the_grandchild_holding_the_pipes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_codex_auth_status_kills_the_grandchild_holding_the_pipes(tmp_path: Path) -> None:
     """F2: the Codex probe returns within its timeout and its whole group is gone."""
-    monkeypatch.setattr("kiss.core.models.codex_model._UI_CANDIDATE_PATHS", ())
-    status = _probe_with_hanging_cli("codex", codex_auth_status, tmp_path, monkeypatch)
+    status = _probe_with_hanging_cli("codex", tmp_path)
     assert "timed out" in status["error"]
 
 
 @posix_only("start_new_session moves the grandchild out of the group")
 def test_codex_auth_status_returns_while_a_detached_grandchild_holds_the_pipes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """F2 (detached): the probe does not wait for pipes a grandchild outside the group keeps."""
-    monkeypatch.setattr("kiss.core.models.codex_model._UI_CANDIDATE_PATHS", ())
-    status = _probe_with_hanging_cli(
-        "codex", codex_auth_status, tmp_path, monkeypatch, detached=True
-    )
+    status = _probe_with_hanging_cli("codex", tmp_path, detached=True)
     assert "timed out" in status["error"]
 
 
@@ -219,37 +235,42 @@ class _StopError(Exception):
     """Stands in for the exception a Stop raises in a waiting task thread."""
 
 
-def _raise_stop(signum: int, frame: Any) -> None:
-    raise _StopError
+class _StopOnceReady:
+    """``between_slices`` callback: raises a Stop once the child has published its pid."""
+
+    def __init__(self, pid_path: Path) -> None:
+        self.pid_path = pid_path
+        self.raised_at = 0.0
+
+    def __call__(self) -> None:
+        if self.pid_path.exists():  # published by a rename: complete once it exists
+            self.raised_at = time.monotonic()
+            raise _StopError
 
 
-# Seconds the child gets to start and record its pid before the wait is interrupted.
-INTERRUPT_AFTER = 1.0
-
-
-@posix_only("SIGALRM interrupts the wait in the main thread")
+@posix_only("the reaped child's pid is checked with POSIX semantics")
 def test_run_process_group_kills_the_child_when_its_wait_is_interrupted(tmp_path: Path) -> None:
-    """Stop: an exception raised while the call waits leaves no running child behind."""
+    """Stop: an exception raised while the call waits leaves no running child behind.
+
+    The Stop is raised only once the child is up and waiting, so the
+    interruption always lands in the wait under test, never in the spawn.
+    """
     pid_path = tmp_path / "child.pid"
     program = (
-        "import os, pathlib, time; "
-        f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid())); time.sleep(60)"
+        "import os, pathlib, time\n"
+        f"staged = pathlib.Path({str(pid_path) + '.tmp'!r})\n"
+        "staged.write_text(str(os.getpid()))\n"
+        f"staged.replace({str(pid_path)!r})\n"
+        "time.sleep(60)\n"
     )
-    previous = signal.signal(signal.SIGALRM, _raise_stop)
-    signal.setitimer(signal.ITIMER_REAL, INTERRUPT_AFTER)
-    started = time.monotonic()
-    try:
-        with pytest.raises(_StopError):
-            run_process_group([sys.executable, "-c", program], timeout=30)
-        elapsed = time.monotonic() - started
-        pid = int(pid_path.read_text())
-        assert elapsed < INTERRUPT_AFTER + RETURN_GRACE, f"call took {elapsed:.2f}s"
-        assert not pid_alive(pid), "the child outlived the interrupted wait"
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
-        if pid_path.exists():
-            _kill_and_reap(int(pid_path.read_text()))
+    stop = _StopOnceReady(pid_path)
+    # run_process_group owns the child on every path: it returns or raises
+    # only once the child is reaped, so nothing is left to kill here.
+    with pytest.raises(_StopError):
+        run_process_group([sys.executable, "-c", program], timeout=30, between_slices=stop)
+    elapsed = time.monotonic() - stop.raised_at
+    assert elapsed < RETURN_GRACE, f"the teardown took {elapsed:.2f}s"
+    assert not pid_alive(int(pid_path.read_text())), "the child outlived the interrupted wait"
 
 
 @pytest.fixture

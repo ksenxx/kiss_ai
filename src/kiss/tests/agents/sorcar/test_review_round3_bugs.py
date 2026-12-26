@@ -14,26 +14,13 @@ assert the FIXED behavior; running them on the pre-fix source raises
 from __future__ import annotations
 
 import json
-import sqlite3
 import uuid
-from collections.abc import Generator
 from pathlib import Path
 
 import pytest
 
 from kiss.agents.sorcar import persistence
-from kiss.tests.persistence_helpers import close_db
-
-
-@pytest.fixture
-def temp_db(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> Generator[Path]:
-    db_path = tmp_path / "history.db"
-    monkeypatch.setattr(persistence, "_DB_PATH", db_path)
-    close_db()
-    yield db_path
-    close_db()
+from kiss.tests.persistence_helpers import legacy_db
 
 
 def test_save_task_extra_top_level_parent_task_id_garbage_does_not_clear(
@@ -72,34 +59,15 @@ def test_save_task_extra_rejects_both_parent_and_subagent_keys(
         )
 
 
-def test_migration_handles_non_finite_extra_cost(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_migration_handles_non_finite_extra_cost(temp_db: Path) -> None:
     """A legacy DB with ``cost=NaN`` (encoded as 'NaN') must migrate cleanly."""
     from kiss.agents.sorcar import persistence as P
 
-    db_path = tmp_path / "history.db"
-    monkeypatch.setattr(P, "_DB_PATH", db_path)
-    close_db()
-    conn = sqlite3.connect(str(db_path))
-    conn.execute(
-        "CREATE TABLE task_history (id INTEGER PRIMARY KEY, "
-        "timestamp REAL NOT NULL, task TEXT NOT NULL, "
-        "has_events INTEGER DEFAULT 0, result TEXT DEFAULT '', "
-        "chat_id CHAR(32) DEFAULT '', extra TEXT DEFAULT '')"
-    )
-    conn.execute(
-        "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "task_id INTEGER NOT NULL, seq INTEGER NOT NULL, "
-        "event_json TEXT NOT NULL, timestamp REAL NOT NULL)"
-    )
-    bad_extra = '{"cost": NaN, "tokens": 7}'
-    conn.execute(
-        "INSERT INTO task_history (id, timestamp, task, extra) "
-        "VALUES (1, 1.0, 'old', ?)", (bad_extra,)
-    )
-    conn.commit()
-    conn.close()
+    with legacy_db(temp_db) as conn:
+        conn.execute(
+            "INSERT INTO task_history (id, timestamp, task, extra) "
+            "VALUES (1, 1.0, 'old', ?)", ('{"cost": NaN, "tokens": 7}',)
+        )
 
     db = P._get_db()
     rows = db.execute(
@@ -148,15 +116,6 @@ def test_row_to_extra_json_emits_all_typed_columns(
         assert k in payload, f"missing key {k!r}"
 
 
-def test_recover_orphaned_tasks_uses_placeholders() -> None:
-    """Structural check: SQL is built with ``?`` placeholders, not f-strings."""
-    src = Path(
-        "src/kiss/agents/sorcar/persistence.py"
-    ).read_text(encoding="utf-8")
-    assert "'\" + str(t).replace(\"'\", \"''\") + \"'\"" not in src
-    assert "WHERE rowid IN ({placeholders}) AND result = ?" in src
-
-
 def test_shutdown_persist_in_flight_works_with_uuid_str(
     temp_db: Path,
 ) -> None:
@@ -177,26 +136,34 @@ def test_shutdown_persist_in_flight_works_with_uuid_str(
     assert "interrupted" in row["result"].lower()
 
 
-def test_migration_reprobes_inside_transaction() -> None:
-    """Structural: the migration body contains a second ``PRAGMA table_info`` call after BEGIN IMMEDIATE."""
-    src = Path(
-        "src/kiss/agents/sorcar/persistence.py"
-    ).read_text(encoding="utf-8")
-    begin_idx = src.find("BEGIN IMMEDIATE")
-    assert begin_idx != -1
-    after_begin = src[begin_idx:]
-    assert "PRAGMA table_info(task_history)" in after_begin, (
-        "Migration must re-probe table_info inside the write transaction"
-    )
+def _first(statements: list[str], prefix: str, start: int) -> int:
+    """Index of the first of *statements* from *start* on that begins with *prefix*."""
+    return next(i for i in range(start, len(statements)) if statements[i].lstrip().startswith(prefix))
 
 
-def test_migration_drop_table_inside_transaction() -> None:
-    src = Path(
-        "src/kiss/agents/sorcar/persistence.py"
-    ).read_text(encoding="utf-8")
-    begin_idx = src.find("BEGIN IMMEDIATE")
-    drop_idx = src.find("DROP TABLE IF EXISTS task_history__new")
-    assert begin_idx != -1 and drop_idx != -1
-    assert drop_idx > begin_idx, (
-        "DROP TABLE preamble must occur AFTER BEGIN IMMEDIATE"
-    )
+def test_migration_reprobes_and_drops_inside_its_transaction(temp_db: Path) -> None:
+    """The schema re-probe and the leftover-table DROP run inside ``BEGIN IMMEDIATE``.
+
+    Foreign keys are off for the whole transaction and back on after
+    it, and the migrated tables pass ``PRAGMA foreign_key_check``.
+    The statements are those SQLite actually ran on a real legacy DB.
+    """
+    with legacy_db(temp_db) as conn:
+        conn.execute("INSERT INTO task_history (timestamp, task) VALUES (1.0, 'old')")
+        conn.execute(
+            "INSERT INTO events (task_id, seq, event_json, timestamp) VALUES (1, 0, '{}', 1.0)"
+        )
+        ran: list[str] = []
+        conn.set_trace_callback(ran.append)
+        assert persistence._migrate_old_schema_if_needed(conn) is True
+        conn.set_trace_callback(None)
+        assert not conn.in_transaction
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
+
+    fk_off = _first(ran, "PRAGMA foreign_keys=OFF", 0)
+    begin = _first(ran, "BEGIN IMMEDIATE", fk_off)
+    reprobe = _first(ran, "PRAGMA table_info(task_history)", begin)
+    drop = _first(ran, "DROP TABLE IF EXISTS task_history__new", begin)
+    commit = _first(ran, "COMMIT", max(reprobe, drop))
+    _first(ran, "PRAGMA foreign_keys=ON", commit)

@@ -73,14 +73,7 @@ from kiss.tests.core.models.test_anthropic_stream_stall_timeout import (  # noqa
     _MODEL,
     _STALL_TIMEOUT,
     _STATE,
-    _DaemonThreadingHTTPServer,
-    _finish_tool_stream,
-    _message_start,
     _run_bounded,
-    _sse,
-    _StallHandler,
-    _StallState,
-    _thinking_block_prefix,
     stall_server,
 )
 

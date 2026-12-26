@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import os
 import shutil
 import unittest
 from functools import partial
@@ -115,7 +114,6 @@ def _replace_account(second_only: bool, frame_locals: dict[str, Any]) -> bool:
     return False
 
 
-@pytest.mark.usefixtures("isolated_kiss_home")
 class TestSignalRunnerForeignSender(unittest.TestCase):
     """The real runner tick must neither act on nor reply about foreign mail."""
 
@@ -131,10 +129,12 @@ class TestSignalRunnerForeignSender(unittest.TestCase):
         self._sends = tmp / "sends.log"
         self._spool.write_text("", encoding="utf-8")
         self._state_path = tmp / "channel_state.json"
-        self.addCleanup(os.environ.pop, "KISS_TEST_SPOOL", None)
-        os.environ["KISS_TEST_SPOOL"] = str(self._spool)
-        self.addCleanup(os.environ.pop, "KISS_TEST_SENDS", None)
-        os.environ["KISS_TEST_SENDS"] = str(self._sends)
+        # The caller's values come back afterwards, and a send succeeds
+        # unless a test says otherwise, whatever the caller's environment.
+        self._env = self.enterContext(pytest.MonkeyPatch.context())
+        self._env.setenv("KISS_TEST_SPOOL", str(self._spool))
+        self._env.setenv("KISS_TEST_SENDS", str(self._sends))
+        self._env.setenv("KISS_TEST_SEND_EXIT", "0")
         _config.save({"phone_number": "+1BOT"})  # loaded by the runner's connect()
         self._backend = SignalChannelBackend()
         # The daemon stand-in the runner's real ``_launch_task`` reaches:
@@ -362,8 +362,7 @@ class TestSignalRunnerForeignSender(unittest.TestCase):
         The tick looked before the first attempt only: the retry, a second
         later, went out under the name the two accounts share.
         """
-        self.addCleanup(os.environ.pop, "KISS_TEST_SEND_EXIT", None)
-        os.environ["KISS_TEST_SEND_EXIT"] = "1"
+        self._env.setenv("KISS_TEST_SEND_EXIT", "1")
         batch = _envelope("+1AAA", 721, "old") + "\n"
         self._tick_of_a_replaced_account(SignalChannelBackend.send_message.__code__, False, batch)
         self.assertEqual(len(self._daemon.launched_prompts), 1)

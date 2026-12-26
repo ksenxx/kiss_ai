@@ -25,8 +25,8 @@ from __future__ import annotations
 
 import contextlib
 import json
-import subprocess
-import sys
+import shlex
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -41,15 +41,15 @@ from kiss.benchmarks.terminal_bench.exec_bridge_server import ExecBridgeServer
 from kiss.core.tool_verdict import ToolRedirect
 from kiss.tests.agents.seas.test_coding_sea_evidence_gate import (
     LocalEnvironment,
-    _Loop,
-    _no_reaper_thread,
+    _close,
 )
 from kiss.tests.agents.sorcar.test_docker_parity_2026_10_31 import (
-    GROWING_LOG,
-    fetch_while_it_grows,
+    assert_fetch_refuses_growth,
+    growing_wc,
 )
 from kiss.tests.agents.sorcar.test_exec_bridge_stop_and_guards import _bridge
-from kiss.tests.conftest import host_sed_is_gnu, posix_only, wait_for
+from kiss.tests.conftest import host_sed_is_gnu, posix_only
+from kiss.tests.loop_thread import LoopThread
 
 local_shell = posix_only("the bridged local environment runs sh commands")
 needs_gnu_sed = pytest.mark.skipif(not host_sed_is_gnu(), reason="needs GNU sed as the oracle")
@@ -70,23 +70,46 @@ class _NoCdpath(_OwnCdpath):
     cdpath = ""
 
 
+class _GrowingWc(LocalEnvironment):
+    """A local environment whose shells find first the ``wc`` of the ``bin`` beside its workdir."""
+
+    async def exec(self, command: str, timeout_sec: int | None = None, **_: Any) -> Any:
+        bin_dir = shlex.quote(str(Path(self.cwd).parent / "bin"))
+        return await super().exec(f"export PATH={bin_dir}:\"$PATH\"; {command}", timeout_sec)
+
+
+@contextlib.contextmanager
+def serving(environment: LocalEnvironment) -> Iterator[ExecBridgeServer]:
+    """A bridge server for *environment* whose requests and reapers end before its loop.
+
+    What is made before the server starts is undone if it does not; once
+    it serves, ``_close`` joins its requests, then its reapers, and closes
+    the loop whatever they did.
+    """
+    with contextlib.ExitStack() as unstarted:
+        unstarted.callback(environment.kill_all)
+        loop = LoopThread()
+        unstarted.callback(loop.close)
+        server = ExecBridgeServer(environment, loop.loop)
+        unstarted.pop_all()
+    try:
+        yield server
+    finally:
+        _close(server, loop)
+
+
 @contextlib.contextmanager
 def _bridge_in(
     workdir: Path, environment: type[LocalEnvironment] = LocalEnvironment,
 ) -> Iterator[ExecBridge]:
     """An entered bridge to a local *environment* working in *workdir*."""
-    loop = _Loop()
-    server = ExecBridgeServer(environment(str(workdir)), loop.loop)
-    try:
-        # ``workdir`` is the host-side directory the agent passes; the
-        # environment's own working directory is another one.
-        with ExecBridge(f"exec:{server.url}", workdir="/host/side", volumes={}) as bridge:
-            yield bridge
-    finally:
-        server.environment.kill_all()
-        assert wait_for(_no_reaper_thread, 10)
-        server.close()
-        loop.close()
+    # ``workdir`` is the host-side directory the agent passes; the
+    # environment's own working directory is another one.
+    with (
+        serving(environment(str(workdir))) as server,
+        ExecBridge(f"exec:{server.url}", workdir="/host/side", volumes={}) as bridge,
+    ):
+        yield bridge
 
 
 @pytest.fixture
@@ -146,14 +169,22 @@ def test_bash_refuses_the_rewrites_a_docker_task_refuses(
         bridge.read_bytes(str(data), max_bytes=1)
     with pytest.raises(OSError, match="cannot read "):
         bridge.read_bytes(str(workdir / "missing.txt"))
+
+
+@local_shell
+def test_the_fetch_refuses_a_file_that_grew_after_its_count(tmp_path: Path) -> None:
+    """A file appended to between the fetch's count and its read is refused for the extra byte."""
+    workdir = tmp_path / "app"
+    workdir.mkdir()
     log = workdir / "growing.log"
-    grower = subprocess.Popen([sys.executable, "-c", GROWING_LOG, str(log)])
-    try:
-        assert wait_for(log.exists, 10)
-        fetch_while_it_grows(bridge.read_bytes, str(log))
-    finally:
-        grower.kill()
-        grower.wait()
+    log.write_text("log\n")
+    wc = shutil.which("wc")
+    assert wc is not None
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "wc").write_text(growing_wc(wc, str(log)))
+    (tmp_path / "bin" / "wc").chmod(0o755)
+    with _bridge_in(workdir, _GrowingWc) as bridge:
+        assert_fetch_refuses_growth(bridge.read_bytes, str(log))
 
 
 @local_shell
@@ -170,7 +201,8 @@ def test_the_rest_of_a_compound_rewrite_is_the_redirects_follow_up(
         "Write", {"file_path": str(workdir / "app" / "f.txt"), "content": "v\n"},
     )
     assert copy.value.followup == ("Bash", {
-        "command": f"cd {workdir / 'app'} && cat f.txt", "description": "copy, show",
+        "command": f"cd {shlex.quote(str(workdir / 'app'))} && cat f.txt",
+        "description": "copy, show",
         "timeout_seconds": 45, "max_output_chars": 900,
     })
     assert not (workdir / "app" / "f.txt").exists()
@@ -255,7 +287,9 @@ def test_run_commands_parallel_refuses_them_too(bridged: tuple[Path, ExecBridge]
     victim = workdir / "other" / "deep" / "victim"
     victim.write_text("ORIGINAL\n")
     report = bridge.run_commands_parallel(
-        json.dumps([f"cd {workdir}/link/../deep; cat > victim <<'EOF'\nowned\nEOF"]),
+        json.dumps([
+            f"cd {shlex.quote(str(workdir))}/link/../deep; cat > victim <<'EOF'\nowned\nEOF",
+        ]),
     )
     assert report.startswith("1 commands: 0 succeeded, 1 failed, 0 timed out."), report
     assert "REFUSED: the command did not run: it writes " in report
@@ -294,7 +328,7 @@ def test_a_cd_before_a_delete_is_judged_by_the_cdpath_of_the_environment(
     (work / "sub" / "junk").write_text("junk")
     monkeypatch.delenv("CDPATH", raising=False)
     with _bridge_in(work, _OwnCdpath) as bridge:
-        landed = bridge.Bash("cd w && pwd -P", "where bash lands").split()[-1]
+        landed = bridge.Bash("cd w && pwd -P", "where bash lands").splitlines()[-1]
         assert Path(landed).resolve() == work.resolve()
         assert bridge.Bash("cd w && rm -rf *", "wipe") == DESTRUCTIVE_VERDICT
         assert DESTRUCTIVE_VERDICT in bridge.run_commands_parallel('["cd w && rm -rf ./*"]')
@@ -331,7 +365,7 @@ def test_a_cd_before_a_delete_is_judged_by_the_cdpath_of_the_environment(
 
 @local_shell
 def test_a_python_rewrite_importing_a_module_of_the_environment_is_no_edit(
-    bridged: tuple[Path, ExecBridge],
+    bridged: tuple[Path, ExecBridge], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A python rewrite is its Edit only while its imports are the library's where it runs.
 
@@ -340,11 +374,14 @@ def test_a_python_rewrite_importing_a_module_of_the_environment_is_no_edit(
     environment, as Docker asks its container (audit 2026-11-12, B4).
     """
     workdir, bridge = bridged
+    # The environment's shells inherit this process's environment: PYTHONSAFEPATH would
+    # drop the directory a stdin program searches first.
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
     target = workdir / "a.py"
     target.write_text("x = 1\n")
-    program = (f"import json\ns = open('{target}').read()\ns = s.replace('x', 'y')\n"
-               f"open('{target}', 'w').write(s)\n")
-    command = f"cd {workdir} && python3 - <<'EOF'\n{program}EOF"
+    program = (f"import json\ns = open({str(target)!r}).read()\ns = s.replace('x', 'y')\n"
+               f"open({str(target)!r}, 'w').write(s)\n")
+    command = f"cd {shlex.quote(str(workdir))} && python3 - <<'EOF'\n{program}EOF"
     with pytest.raises(ToolRedirect) as edit:
         bridge.Bash(command, "rewrite")
     assert (edit.value.name, edit.value.arguments["file_path"]) == ("Edit", str(target))
@@ -355,7 +392,8 @@ def test_a_python_rewrite_importing_a_module_of_the_environment_is_no_edit(
     # Nor is a rewrite an Edit when the environment's shell does not find its program: as
     # written it fails with status 127 and leaves the file alone.  The bridge asked nobody
     # and made the Edit (audit 2026-11-12 round 2, B4 #5); the Docker manager asks its container.
-    sed = bridge.Bash(f"/nowhere/sed -i 's/v1/v2/' {workdir / 'data.txt'}", "sed")
+    sed = bridge.Bash(f"/nowhere/sed -i 's/v1/v2/' {shlex.quote(str(workdir / 'data.txt'))}",
+                      "sed")
     assert sed.endswith("\n[exit code: 127]") and (workdir / "data.txt").read_text() == "v1\n", sed
 
 

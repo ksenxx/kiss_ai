@@ -38,26 +38,26 @@ def _xhigh_pairs() -> list[tuple[str, str]]:
     return pairs
 
 
+# Every alias marked ``alias_of`` (which the guard below requires of each
+# ``-xhigh`` entry) is already priced against its base on the mixed,
+# cache-write and long-context profiles by
+# ``test_thinking_level_alias_runtime.test_every_alias_costs_exactly_like_its_base``;
+# these are the single-dimension profiles it does not run.
 _TOKEN_PROFILES: tuple[tuple[int, int, int, int, int], ...] = (
     # (input, output, cache_read, cache_write, cache_write_1h)
     (0, 0, 0, 0, 0),
-    (1_000, 500, 0, 0, 0),
-    (1_000, 1_000, 1_000, 0, 0),
     (1_000_000, 0, 0, 0, 0),
     (0, 1_000_000, 0, 0, 0),
     (0, 0, 1_000_000, 0, 0),
-    (0, 0, 0, 1_000_000, 0),
-    (0, 0, 0, 0, 1_000_000),
-    # Above the 272k OpenAI long-context threshold, in every dimension at once.
-    (250_000, 250_000, 250_000, 0, 0),
-    (1_000_000, 1_000_000, 1_000_000, 0, 0),
 )
 
 
 def test_xhigh_alias_catalog_is_non_empty() -> None:
-    """Sanity guard: the parity tests below need at least one alias to run."""
+    """Sanity guard: aliases exist, and each is marked as an alias of its base."""
     pairs = _xhigh_pairs()
     assert pairs, "MODEL_INFO has no -xhigh aliases to validate"
+    for base, alias in pairs:
+        assert MODEL_INFO[alias].alias_of == base, alias
 
 
 @pytest.mark.parametrize(("base", "alias"), _xhigh_pairs())

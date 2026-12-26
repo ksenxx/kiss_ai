@@ -271,7 +271,7 @@ def host_name() -> str:
     return socket.gethostname().strip().split(".")[0] or "localhost"
 
 
-def task_origins(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+def task_origins(conn: sqlite3.Connection, user: str | None = None) -> list[tuple[str, str]]:
     """Return ``(host, task id)`` for the unstamped rows whose first events name another host.
 
     A row a history sync copied in before ``machine`` existed reads ''
@@ -282,12 +282,14 @@ def task_origins(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     ``(task_id, seq)`` index (``seq`` 0 and 1), but the system prompts
     are large, so on a history of several GB this takes about a minute:
     it is not a :data:`COLUMN_BACKFILLS` entry, which runs inside the
-    migration's write transaction, and the caller runs it on a thread of
-    its own.  A row whose events name no host, or this host, is left out.
+    migration's write transaction, and the daemon, which asks for every
+    row, runs it on a thread of its own.  A row whose events name no
+    host, or this host, is left out.
     An event a foreign writer stored as a BLOB is read as its text.
 
     Args:
         conn: Connection to the database; only read.
+        user: The ``user`` whose rows alone are looked at; ``None`` for every row.
 
     Returns:
         ``(short host name, task id)`` pairs, one per task.
@@ -299,9 +301,9 @@ def task_origins(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     for task_id, settings_host, info_host in conn.execute(
         f"SELECT t.id, {after_marker}, {after_marker}"
         f" FROM {TASK_TABLE} t JOIN events e ON e.task_id = t.id AND e.seq <= 1"
-        " WHERE COALESCE(t.machine, '') = ''",
+        " WHERE COALESCE(t.machine, '') = ''" + ("" if user is None else " AND t.user = ?"),
         (SETTINGS_HOST_MARKER, len(SETTINGS_HOST_MARKER),
-         MACHINE_INFO_MARKER, len(MACHINE_INFO_MARKER)),
+         MACHINE_INFO_MARKER, len(MACHINE_INFO_MARKER), *([] if user is None else [user])),
     ):
         if settings_host:
             text = settings_host.split('"', 1)[0]

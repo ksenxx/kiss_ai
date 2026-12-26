@@ -27,11 +27,9 @@ PATH shim and a real second process; nothing is mocked.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
-import subprocess
-import sys
 import tempfile
-import textwrap
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -46,34 +44,17 @@ from kiss.agents.sorcar.git_worktree import (
     inside_kiss_worktree,
 )
 from kiss.core.kiss_error import KISSError
+from kiss.tests.agents.sorcar.conftest import make_repo
+from kiss.tests.agents.sorcar.test_audit1019_f4_interruptible_locks import flock_held_by_child
 from kiss.tests.conftest import posix_only
-
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-
-
-def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
-    _git(path, "config", "user.email", "t@t.com")
-    _git(path, "config", "user.name", "T")
-    (path / "README.md").write_text("# repo\n")
-    _git(path, "add", ".")
-    _git(path, "commit", "-qm", "initial")
-    return path
+from kiss.tests.server.conftest import run_git_checked as _git
 
 
 @pytest.fixture
 def repo() -> Iterator[Path]:
     tmp = tempfile.mkdtemp(prefix="audit1020-b2-")
     try:
-        yield _make_repo(Path(tmp) / "repo")
+        yield make_repo(Path(tmp) / "repo")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -128,7 +109,9 @@ def _git_shim(log: Path) -> Path:
     shim_dir = log.parent / "bin"
     shim_dir.mkdir()
     shim = shim_dir / "git"
-    shim.write_text(f'#!/bin/sh\necho "$@" >> {log}\nexec {real_git} "$@"\n')
+    shim.write_text(
+        f'#!/bin/sh\necho "$@" >> {shlex.quote(str(log))}\nexec {shlex.quote(real_git)} "$@"\n'
+    )
     shim.chmod(0o755)
     return shim_dir
 
@@ -196,32 +179,10 @@ def test_lock_timeout_names_a_busy_peer(repo: Path, monkeypatch: pytest.MonkeyPa
     git_common = _git_common_dir(repo)
     assert git_common is not None
     lock_path = git_common / "kiss-reclaim.lock"
-    holder = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            textwrap.dedent(f"""
-            import fcntl, sys
-            f = open({str(lock_path)!r}, "a+")
-            fcntl.flock(f, fcntl.LOCK_EX)
-            print("held", flush=True)
-            sys.stdin.readline()
-        """),
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+    with flock_held_by_child(lock_path):
         with pytest.raises(KISSError, match="still using this repository.*retry later"):
             with _reclaim_process_lock(repo):
                 pass
-    finally:
-        assert holder.stdin is not None
-        holder.stdin.write("\n")
-        holder.stdin.close()
-        holder.wait(timeout=10)
     with open(lock_path, "a+") as probe:
         fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(probe, fcntl.LOCK_UN)

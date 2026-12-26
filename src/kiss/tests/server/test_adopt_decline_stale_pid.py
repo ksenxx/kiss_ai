@@ -47,16 +47,29 @@ from pathlib import Path
 from typing import Any
 
 from kiss.server import web_server as ws
-from kiss.tests.conftest import posix_only
+from kiss.tests.conftest import posix_only, serve_http, wait_for
 
 # A sibling daemon publishing its tunnel's record into the pidfile named
-# by argv[1]; prints ``publishing`` once imported, just before the write.
+# by argv[1].  Once imported it creates the file argv[2] and waits (60 s
+# at most) for the file argv[3] before the write; it creates the file
+# argv[4] once a probe of the write's lock found it held by another.
 _PUBLISH_FROM_SIBLING = """
-import sys
+import sys, time
 from pathlib import Path
+from kiss.core import file_lock
 from kiss.server import web_server as ws
 ws._CLOUDFLARED_PIDFILE = Path(sys.argv[1])
-print("publishing", flush=True)
+Path(sys.argv[2]).touch()
+deadline = time.monotonic() + 60
+while not Path(sys.argv[3]).exists():
+    if time.monotonic() > deadline:
+        sys.exit("the test never released the publication")
+    time.sleep(0.01)
+def announce_the_contended_lock(frame, event, arg):
+    if event == "return" and frame.f_code is file_lock._try_lock.__code__ and arg is False:
+        sys.setprofile(None)
+        Path(sys.argv[4]).touch()
+sys.setprofile(announce_the_contended_lock)
 ws._save_cloudflared_pidfile(222, 2222, "https://successor.trycloudflare.com")
 """
 
@@ -160,42 +173,69 @@ class _MetricsHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+# Threads a case left running past their join, each case's with its folder
+# and the pidfile path it replaced: no later case moves the path or deletes
+# the folder under them, and the path is restored once they have ended.
+_LEFT_RUNNING: list[
+    tuple[list[threading.Thread], tempfile.TemporaryDirectory[str], Path | None]
+] = []
+
+
 class TestAdoptDeclineStalePid(unittest.TestCase):
     """A reused (non-cloudflared) PID in the pidfile must not be killed."""
 
+    thread_join_timeout = 30.0
+
     def setUp(self) -> None:
+        if any(t.is_alive() for threads, _, _ in _LEFT_RUNNING for t in threads):
+            raise AssertionError("a thread of an earlier case still resolves its pidfile path")
+        while _LEFT_RUNNING:  # the earliest case's path is restored last
+            _, folder, ws._CLOUDFLARED_PIDFILE = _LEFT_RUNNING.pop()
+            folder.cleanup()
+        # The oldest cleanup, so it runs last: a thread or process a test
+        # left (and its cleanups ended) cannot touch the real pidfile.
+        self._threads: list[threading.Thread] = []
         self._tmp = tempfile.TemporaryDirectory()
-        self._old_pidfile = ws._CLOUDFLARED_PIDFILE
+        self.addCleanup(self._restore_pidfile_path, ws._CLOUDFLARED_PIDFILE)
         ws._CLOUDFLARED_PIDFILE = Path(self._tmp.name) / "cloudflared.pid"
         self._procs: list[subprocess.Popen[bytes]] = []
-        self._httpds: list[http.server.HTTPServer] = []
+        self.addCleanup(self._kill_procs)
 
-    def tearDown(self) -> None:
-        ws._CLOUDFLARED_PIDFILE = self._old_pidfile
+    def _restore_pidfile_path(self, path: Path | None) -> None:
+        """Put the pidfile path back to *path* and delete the folder once the test's threads end.
+
+        A thread still running after its 30 s join would resolve the
+        restored path for its unlink or write: the path and the folder
+        stay the test's, the test fails and the next case's ``setUp``
+        refuses to run until that thread has ended.
+        """
+        # A thread whose start failed (ident None) never runs and is not joined.
+        started = [thread for thread in self._threads if thread.ident is not None]
+        for thread in started:
+            thread.join(self.thread_join_timeout)
+        alive = [thread for thread in started if thread.is_alive()]
+        if alive:
+            _LEFT_RUNNING.append((alive, self._tmp, path))
+            raise AssertionError(f"pidfile path left at the test's, threads still run: {alive}")
+        ws._CLOUDFLARED_PIDFILE = path
+        self._tmp.cleanup()
+
+    def _kill_procs(self) -> None:
         for p in self._procs:
             if p.poll() is None:
                 p.kill()
                 p.wait()
-        for h in self._httpds:
-            h.shutdown()
-        self._tmp.cleanup()
 
     def _start_unhealthy_metrics_server(self) -> int:
         """Start a real metrics server reporting readyConnections=0."""
-        httpd = http.server.HTTPServer(("127.0.0.1", 0), _MetricsHandler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        self._httpds.append(httpd)
-        return httpd.server_address[1]
+        return serve_http(self, _MetricsHandler)
 
     def _start_healthy_metrics_server(self, hostname: str) -> int:
         """Start a real metrics server of a ready tunnel advertising *hostname*."""
         handler = type("_Healthy", (_MetricsHandler,), {
             "ready_connections": 1, "hostname": hostname,
         })
-        httpd = http.server.HTTPServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        self._httpds.append(httpd)
-        return httpd.server_address[1]
+        return serve_http(self, handler)
 
     def test_healthy_metrics_port_does_not_adopt_a_recycled_pid(self) -> None:
         """A21-4 (audit 2026-11-07): the identity check applies to a healthy candidate too.
@@ -204,7 +244,7 @@ class TestAdoptDeclineStalePid(unittest.TestCase):
         tunnel's URL as ours and watch an unrelated process."""
         port = self._start_healthy_metrics_server("someone-elses.trycloudflare.com")
         self._write_pidfile(os.getpid(), port)
-        local_port = 1 + max(h.server_address[1] for h in self._httpds)
+        local_port = port + 1
 
         result = ws._try_adopt_existing_cloudflared(local_port)
 
@@ -316,7 +356,11 @@ class TestAdoptDeclineStalePid(unittest.TestCase):
         Returns the thread and the event that lets it go on.  While it
         is held, the record was read and compared and the unlink has
         not run: the window a successor's publication used to fall in.
+        Whether the hold ended by that event (not by its 30 s timeout)
+        lands in :attr:`gate_opened`; a cleanup lets the thread go on,
+        and the path's restoration waits for it.
         """
+        self.gate_opened: list[bool] = []
         code = ws._unlink_cloudflared_pidfile.__code__
         lines, first = inspect.getsourcelines(ws._unlink_cloudflared_pidfile)
         unlink_line = first + next(
@@ -331,7 +375,7 @@ class TestAdoptDeclineStalePid(unittest.TestCase):
                 and getattr(frame, "f_lineno", 0) == unlink_line and not held.is_set()
             ):
                 held.set()
-                go.wait(30)
+                self.gate_opened.append(go.wait(30))
             return _trace
 
         def _retire() -> None:
@@ -342,12 +386,16 @@ class TestAdoptDeclineStalePid(unittest.TestCase):
                 sys.settrace(None)
 
         thread = threading.Thread(target=_retire, daemon=True)
+        self._threads.append(thread)
         self.addCleanup(go.set)
         thread.start()
         self.assertTrue(held.wait(10), "the retirement never reached its unlink")
         return thread, go
 
     def _assert_successor_record_kept(self) -> None:
+        self.assertEqual(
+            self.gate_opened, [True], "the retirement's hold timed out before the test let it go",
+        )
         record = ws._load_cloudflared_pidfile()
         self.assertEqual(
             (record or {}).get("pid"), 222, f"the successor's record was deleted: {record}",
@@ -364,45 +412,62 @@ class TestAdoptDeclineStalePid(unittest.TestCase):
             args=(222, 2222, "https://successor.trycloudflare.com"),
             daemon=True,
         )
+        self._threads.append(publisher)
         publisher.start()
-        publisher.join(0.5)
-        self.assertTrue(
-            publisher.is_alive(), "the publication did not wait for the retirement",
-        )
-        go.set()
-        retirement.join(10)
-        publisher.join(10)
+        try:
+            publisher.join(0.5)
+            self.assertTrue(
+                publisher.is_alive(), "the publication did not wait for the retirement",
+            )
+        finally:
+            go.set()
+            retirement.join(10)
+            publisher.join(10)
         self.assertFalse(retirement.is_alive() or publisher.is_alive())
         self._assert_successor_record_kept()
 
     def test_a_sibling_daemons_publication_waits_for_the_retirement(self) -> None:
         """The exclusion is a file lock: a sibling daemon's publication waits too."""
         ws._save_cloudflared_pidfile(111, 1111, "https://retired.trycloudflare.com")
-        retirement, go = self._start_retirement_held_at_unlink(111)
-        sibling = subprocess.Popen(
-            [sys.executable, "-c", _PUBLISH_FROM_SIBLING, str(ws._cloudflared_pidfile())],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        self._procs.append(sibling)
-        assert sibling.stdout is not None
-        if sibling.stdout.readline().strip() != b"publishing":
-            go.set()
-            self.fail(
-                "the sibling never got to publish: "
-                f"{sibling.communicate(timeout=30)[1].decode(errors='replace')}",
+        folder = Path(self._tmp.name)
+        ready, release, errors = folder / "ready", folder / "release", folder / "sibling.err"
+        attempting = folder / "attempting"
+        # The sibling is started (and imported) before the retirement is
+        # held, so the hold's timeout does not run during its start.
+        with errors.open("wb") as stderr:
+            sibling = subprocess.Popen(
+                [sys.executable, "-c", _PUBLISH_FROM_SIBLING, str(ws._cloudflared_pidfile()),
+                 str(ready), str(release), str(attempting)],
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
             )
-        try:
-            sibling.wait(0.5)
-        except subprocess.TimeoutExpired:
-            pass
-        self.assertIsNone(
-            sibling.poll(), "the sibling's publication did not wait for the retirement",
+        self._procs.append(sibling)
+        self.assertTrue(
+            wait_for(lambda: ready.exists() or sibling.poll() is not None, 60)
+            and ready.exists(),
+            f"the sibling never got ready: {errors.read_text(errors='replace')}",
         )
-        go.set()
-        retirement.join(10)
-        _out, err = sibling.communicate(timeout=30)
-        self.assertEqual(sibling.returncode, 0, err.decode(errors="replace"))
+        retirement, go = self._start_retirement_held_at_unlink(111)
+        release.touch()
+        try:
+            # Well within the hold's 30 s: the sibling's probe of the lock
+            # failed, as the retirement holds it.
+            self.assertTrue(
+                wait_for(lambda: attempting.exists() or sibling.poll() is not None, 20)
+                and attempting.exists(),
+                f"the sibling never found the lock held: {errors.read_text(errors='replace')}",
+            )
+            try:
+                sibling.wait(0.5)
+            except subprocess.TimeoutExpired:
+                pass
+            self.assertIsNone(
+                sibling.poll(), "the sibling's publication did not wait for the retirement",
+            )
+        finally:
+            go.set()
+            retirement.join(10)
+        self.assertEqual(sibling.wait(30), 0, errors.read_text(errors="replace"))
         self._assert_successor_record_kept()
 
     def test_similarly_named_process_survives(self) -> None:
@@ -509,6 +574,57 @@ class TestAdoptDeclineStalePid(unittest.TestCase):
             ws._cloudflared_pidfile().exists(),
             "pidfile of the declined cloudflared was not unlinked",
         )
+
+
+def test_the_pidfile_path_waits_for_every_started_thread() -> None:
+    """A thread that never started does not block the restore; one left running pins the path.
+
+    While a case's thread still runs, its pidfile path and folder stay and
+    the next case refuses to start; once it has ended the next case puts
+    the original path back first.
+    """
+    release = threading.Event()
+
+    class Case(TestAdoptDeclineStalePid):
+        thread_join_timeout = 0.2
+
+        def test_unstarted_thread(self) -> None:
+            self._threads.append(threading.Thread(target=int))
+
+        def test_thread_left_running(self) -> None:
+            thread = threading.Thread(target=release.wait, args=(30,), daemon=True)
+            self._threads.append(thread)
+            thread.start()
+
+        def test_nothing(self) -> None:
+            pass
+
+    original = ws._CLOUDFLARED_PIDFILE
+    try:
+        unstarted = unittest.TestResult()
+        Case("test_unstarted_thread").run(unstarted)
+        assert unstarted.wasSuccessful(), unstarted.errors + unstarted.failures
+        assert ws._CLOUDFLARED_PIDFILE == original
+
+        left = unittest.TestResult()
+        Case("test_thread_left_running").run(left)
+        assert len(left.failures) == 1, left.errors + left.failures
+        pinned = ws._CLOUDFLARED_PIDFILE
+        assert pinned is not None and pinned != original and pinned.parent.is_dir()
+        blocked = unittest.TestResult()
+        Case("test_nothing").run(blocked)
+        assert "still resolves its pidfile path" in str(blocked.failures), blocked.failures
+        assert ws._CLOUDFLARED_PIDFILE == pinned and pinned.parent.is_dir()
+    finally:
+        release.set()
+        for threads, _, _ in _LEFT_RUNNING:
+            for thread in threads:
+                thread.join(10)
+    after = unittest.TestResult()
+    Case("test_nothing").run(after)
+    assert after.wasSuccessful(), after.errors + after.failures
+    assert not pinned.parent.exists()
+    assert ws._CLOUDFLARED_PIDFILE == original
 
 
 if __name__ == "__main__":

@@ -72,6 +72,7 @@ from kiss.agents.third_party_agents._account_inbox import (
     sign_in_id,
 )
 from kiss.agents.third_party_agents._backend_utils import (
+    DeadlineRequestHandler,
     ThreadedHTTPServer,
     announced_length,
     drain_request_body,
@@ -301,8 +302,8 @@ class WebhookChannelBackend(InboxBackend):
         """Bind and start the webhook HTTP server on the configured port."""
         backend = self
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
+        class Handler(DeadlineRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - http.server naming
                 self.unread_body_length: int | None = None
                 status = backend._handle_request(self)
                 self.send_response(status)

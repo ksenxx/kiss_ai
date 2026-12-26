@@ -54,11 +54,13 @@ from kiss.core.brand import render_brand
 from kiss.core.config import DEFAULT_CONFIG
 from kiss.core.models import anthropic_model
 from kiss.core.tool_verdict import ALLOW, refuse
+from kiss.server.json_printer import JsonPrinter
 from kiss.server.task_update import run_task_update_sea
-from kiss.tests.agents.seas.conftest import persist_task
+from kiss.tests.agents.seas.conftest import persist_task, registered
 from kiss.tests.agents.seas.sea_contract import assert_worker_contract
 from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve
 from kiss.tests.core import local_anthropic_server as anthropic_server
+from kiss.tests.server.pause import Pause, any_call
 
 # Every test starts with an empty SEA registry and an empty task history
 # (conftest ``reset_registry`` / ``empty_history``): the correction reads
@@ -110,19 +112,21 @@ def _finished_task_with_estimate(now: float) -> None:
 def _scored(
     now: float, factors: tuple[float, ...], age_days: float = 0.05, copies: int = 200,
     sea: str = "", elapsed_s: float = 60.0, children: tuple[int, int] = (0, 0),
+    machine: str = "",
 ) -> list[dict[str, Any]]:
     """Return scored estimates whose real time left was each of *factors* times the agent's.
 
     The agent said 5, 10 and 20 minutes; every (size, factor) pair is
-    there *copies* times, its task ran the SEA *sea*, had run
-    *elapsed_s* seconds when asked, had started the first and still
-    ran the second number of *children*, and ended *age_days* days
-    before *now*.
+    there *copies* times, its task ran the SEA *sea* on *machine*, had
+    run *elapsed_s* seconds when asked, had started the first and
+    still ran the second number of *children*, and ended *age_days*
+    days before *now*.
     """
     ended_at = now - age_days * 86400.0
     return [
         {"best_s": size, "actual_s": size * factor, "ended_at": ended_at, "sea": sea,
-         "elapsed_s": elapsed_s, "children": children[0], "children_running": children[1]}
+         "elapsed_s": elapsed_s, "children": children[0], "children_running": children[1],
+         "machine": machine}
         for size in (300.0, 600.0, 1200.0)
         for factor in factors
     ] * copies
@@ -247,11 +251,13 @@ def test_llm_call_hook_adds_the_task_context_to_the_prompt_once_a_run() -> None:
         sent = sea.llm_call_hook([system, {"role": "user", "content": content}])
         assert sent == [system, {"role": "user", "content": added}]
         assert sea.task_id == task_id and "Count the stars" in shown
+        # The history the answer's estimate is corrected by is being read meanwhile.
+        assert sea.history is not None and sea.history.result() == eta_sea._estimates_of_caller()
         later = [{"role": "user", "content": f"again {target}"}]
         assert sea.llm_call_hook(later) == later
     unnamed = [{"role": "user", "content": "no target"}, {"role": "user", "content": 7}]
     sea = EtaSea()
-    assert sea.llm_call_hook(unnamed) == unnamed and sea.task_id == ""
+    assert sea.llm_call_hook(unnamed) == unnamed and sea.task_id == "" and sea.history is None
 
 
 def test_task_context_shows_the_task_as_it_stood_at_the_asked_instant() -> None:
@@ -361,12 +367,28 @@ def test_corrected_learns_from_the_tasks_that_had_ended_by_the_asked_instant() -
     task_id = _running_task(now - 3000)
     prior = _prior(420.0)
     assert sea.corrected(task_id, now, _AGENT) == pytest.approx(prior)
+    # A run reads the history while its model answers: the hook returns, and the model is
+    # asked, with the read still out (held here before its query).  The next run starts
+    # without that read.
+    run = EtaSea()
+    run.prompt(target_text(task_id, now))
+    asked = [{"role": "user", "content": target_text(task_id, now)}]
+    with Pause(eta_sea._estimates_of_caller.__code__, any_call) as read:
+        run.llm_call_hook(asked)
+        assert read.paused.wait(10) and run.history is not None and not run.history.done()
+    assert run.tools([]) == [run.task_context] and run.history is None
+    run.llm_call_hook(asked)
+    assert run.history.result() == []
 
     # One task that had 30 minutes left where 7 were estimated moves the most likely value
     # towards 30 minutes by its share: the prior counts as PRIOR_WEIGHT such tasks.
     _finished_task_with_estimate(now)
     moved = prior.best * (1800.0 / prior.best) ** (1 / (1 + eta_sea.PRIOR_WEIGHT))
     assert sea.corrected(task_id, now, _AGENT).best == pytest.approx(moved, rel=0.01)
+    # The run corrects with the history it read when its model was asked, which that task
+    # is not in, and takes that read once: a later correction reads the history anew.
+    assert run.corrected(task_id, now, _AGENT) == pytest.approx(prior) and run.history is None
+    assert run.corrected(task_id, now, _AGENT).best == pytest.approx(moved, rel=0.01)
     # An estimate asked before that task ended cannot know how it went.
     assert sea.corrected(task_id, now - 2000, _AGENT) == pytest.approx(prior)
     # A correction that is no estimate (here: of numbers that are none) is not used.
@@ -378,7 +400,7 @@ def test_calibrate_follows_the_scored_estimates_and_forgets_old_ones() -> None:
     """No history: the prior line.  Recent history: its line and its spread.  Old: nothing."""
     sea, now = EtaSea(), 1_800_000_000.0
     known = {"best_s": 600.0, "asked_at": now, "sea": "", "elapsed_s": 60.0,
-             "children": 0, "children_running": 0}
+             "children": 0, "children_running": 0, "machine": ""}
     assert sea.calibrate(known, []) == pytest.approx(_prior(600.0))
 
     # 1800 estimates whose real time left was 3 times the agent's, give or take a factor of 2:
@@ -416,12 +438,41 @@ def test_calibrate_follows_the_scored_estimates_and_forgets_old_ones() -> None:
     assert unseen.low == pytest.approx(60.0, rel=0.1)
     assert unseen.high == pytest.approx(unseen.best * 2, rel=0.1)
 
+    # Tasks on another machine whose real time left was 10 times the agent's, give or take a
+    # factor of 10: counting a tenth each, they leave this machine's most likely value alone
+    # next to its own exact estimates, and its range holds
+    # theirs too.  An estimate on their machine follows them.
+    exact_here = _scored(now, (1.0,), copies=100)
+    elsewhere = exact_here + _scored(now, (1.0, 10.0, 100.0), copies=100, machine="vm-b")
+    here = sea.calibrate(known, elsewhere)
+    assert here.best == pytest.approx(600.0, rel=0.05)
+    assert here.high > 5 * sea.calibrate(known, exact_here).high
+    assert sea.calibrate(known | {"machine": "vm-b"}, elsewhere).best == pytest.approx(
+        6000.0, rel=0.05,
+    )
+    # The range's ends come from every machine: a few long tasks elsewhere widen it.
+    few = exact_here + _scored(now, (100.0,), copies=20, machine="vm-b")
+    assert sea.calibrate(known, few).high > 5 * sea.calibrate(known, exact_here).high
+    # Another machine's tasks still count a tenth: with none of its kind here, a kind's
+    # most likely value follows that machine's.
+    other_kind = _scored(now, (1.0,), copies=400) + _scored(
+        now, (10.0,), copies=100, sea="/x", machine="vm-b",
+    )
+    assert sea.calibrate(known | {"sea": "/x"}, other_kind).best == pytest.approx(6000.0, rel=0.05)
+    # An observation of an older build has no machine: it counts as this history's own,
+    # the estimate to correct too, next to another machine's, which still count a tenth.
+    bare = {k: v for k, v in known.items() if k != "machine"}
+    unmarked = [{k: v for k, v in one.items() if k != "machine"} for one in exact_here]
+    tenfold = _scored(now, (10.0,), copies=300, machine="vm-b")
+    assert sea.calibrate(bare, unmarked + tenfold) == sea.calibrate(known, exact_here + tenfold)
+    assert sea.calibrate(bare, unmarked + tenfold).best == pytest.approx(600.0, rel=0.05)
+
     # The agent's one-minute and 60-hour estimates were exact and its one-hour ones 4 times too
     # low: no line says so, the scored estimates of about the same size do.
     turned_out = ((60.0, 1.0), (3600.0, 4.0), (216000.0, 1.0))
     bent = [
         {"best_s": size, "actual_s": size * factor, "ended_at": now - 3600.0, "sea": "",
-         "elapsed_s": 60.0, "children": 0, "children_running": 0}
+         "elapsed_s": 60.0, "children": 0, "children_running": 0, "machine": ""}
         for size, factor in turned_out
     ] * 300
     for size, factor in turned_out:
@@ -448,7 +499,7 @@ def test_calibrate_follows_the_scored_estimates_and_forgets_old_ones() -> None:
     # 10-minute estimate stays narrow where the 40-minute ones would already count for it.
     uneven = [
         {"best_s": size, "actual_s": size * factor, "ended_at": now - 3600.0, "sea": "",
-         "elapsed_s": 60.0, "children": 0, "children_running": 0}
+         "elapsed_s": 60.0, "children": 0, "children_running": 0, "machine": ""}
         for size, factor in ((600.0, 1.0), (600.0, 1.0), (2400.0, 0.1), (2400.0, 10.0))
     ] * 300
     narrow = sea.calibrate(known, uneven)
@@ -462,7 +513,7 @@ def test_calibrate_follows_the_scored_estimates_and_forgets_old_ones() -> None:
     # The range always holds its most likely value, also where a year caps them (an agent's
     # 30 and 400 days).
     histories: list[list[dict[str, Any]]] = [
-        [], tripling, old, sooner, later, mixed, bent, staged, phased, uneven,
+        [], tripling, old, sooner, later, mixed, elsewhere, bent, staged, phased, uneven,
     ]
     for best_s in (0.0, 600.0, 30 * 86400.0, 400 * 86400.0):
         for past in histories:
@@ -503,7 +554,9 @@ def test_a_panel_update_asks_at_the_seas_effort_whatever_its_task_runs_at(
 ) -> None:
     """On a model that takes a reasoning effort the update is asked at the SEA's, and at its speed.
 
-    The parent's own configuration names another effort and is left as it was.
+    The parent's own configuration names another effort and is left as it was.  An update
+    nobody waits for (the panel's scheduled one) is asked at the same effort, but at the
+    standard speed.
     """
     monkeypatch.setattr(anthropic_model, "_NO_FAST_MODE", set())
     parent, task_id = _parent_mid_run(tmp_path, anthropic_server.MODEL)
@@ -511,14 +564,17 @@ def test_a_panel_update_asks_at_the_seas_effort_whatever_its_task_runs_at(
     answer = {"success": True, "is_continue": False, "summary_in_html": _ANSWER}
     told = anthropic_server.tool_use_message("finish", answer, 800, "toolu_1")
     monkeypatch.setattr(DEFAULT_CONFIG, "ANTHROPIC_API_KEY", "local")
-    with anthropic_server.serve([told]) as (url, requests):
+    with anthropic_server.serve([told, told]) as (url, requests):
         monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
         text, _cost = run_task_update_sea(parent, task_id)
-    [asked] = [request for request in requests if request.get("stream")]
+        unhurried, _cost = run_task_update_sea(parent, task_id, awaited=False)
+    asked, later = [request for request in requests if request.get("stream")]
     assert asked["output_config"]["effort"] == eta_sea.EFFORT == "low"
     assert asked["speed"] == eta_sea.SPEED == "fast"
+    assert later["output_config"]["effort"] == eta_sea.EFFORT
+    assert "speed" not in later
     assert parent.model_config == {"reasoning_effort": "high"}
-    assert time_left.split(text).agent == _AGENT
+    assert time_left.split(text).agent == time_left.split(unhurried).agent == _AGENT
 
 
 def test_a_panel_update_is_an_eta_run_whose_estimate_is_corrected_and_kept(tmp_path: Path) -> None:
@@ -534,19 +590,27 @@ def test_a_panel_update_is_an_eta_run_whose_estimate_is_corrected_and_kept(tmp_p
     """
     parent, task_id = _parent_mid_run(tmp_path, MODEL)
     script = [finish_body(_ANSWER, prompt_tokens=800), finish_body(_ANSWER, prompt_tokens=900)]
-    asked_at = instant(time.time())
-    with serve(script) as (url, requests):
-        parent.model_config = {"base_url": url, "api_key": "local"}
-        text, _cost = run_task_update_sea(parent, task_id, asked_at)
-        between = instant(time.time())
-        reminded, _cost = run_task_update_sea(parent, task_id)
-        assert parent.model_config == {"base_url": url, "api_key": "local"}
+    printer = JsonPrinter()
+    printer.adopt_thread_binding(task_id)
+    with registered(parent, task_id):
+        printer.token_callback("Rounds left: 3.")
+        asked_at = instant(time.time())
+        with serve(script) as (url, requests):
+            parent.model_config = {"base_url": url, "api_key": "local"}
+            text, _cost = run_task_update_sea(parent, task_id, asked_at)
+            between = instant(time.time())
+            printer.print("summary", type="tool_call", tool_input={
+                "description": "Two reviews finished.", "rounds_left": 1,
+            })
+            reminded, _cost = run_task_update_sea(parent, task_id)
+            assert parent.model_config == {"base_url": url, "api_key": "local"}
     ended = instant(time.time())
 
     calls = [request for request in requests if request.get("tools")]
     assert len(calls) == 2
-    for call in calls:
+    for call, count in zip(calls, (3, 1), strict=True):
         asked = str(call["messages"])
+        assert f"Rounds still planned: {count} (" in asked
         assert eta_sea.CONTEXT_HEADING.strip() in asked and "Parent task prompt" in asked
         assert "reasoning_effort" not in call and "service_tier" not in call
         assert "run_effort" not in json.dumps(call) and "run_speed" not in json.dumps(call)

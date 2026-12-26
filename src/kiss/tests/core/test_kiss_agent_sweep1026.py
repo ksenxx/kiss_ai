@@ -59,17 +59,13 @@ class _StopFromToolCallEventPrinter(Printer):
         super().__init__()
         self.events: list[dict[str, Any]] = []
         self.accepted: bool | None = None
-        self.token_callback = None  # type: ignore[method-assign,assignment]
 
     def print(self, content: Any, type: str = "text", **kwargs: Any) -> None:  # noqa: A002
         self.events.append({"type": type, "content": content, **kwargs})
         if type == "tool_call":
             self.accepted = interrupt_tool_call(threading.get_ident(), content, kwargs["call_id"])
 
-    def token_callback(self, token: str) -> None:  # type: ignore[no-redef]
-        pass
-
-    def reset(self) -> None:
+    def token_callback(self, token: str) -> None:
         pass
 
 

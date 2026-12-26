@@ -22,13 +22,12 @@ first cut of the ``settings()`` contract:
   SEA task instead of the raw ``/xxx text`` the user typed.
 
 The daemon tests drive a real daemon (:class:`DaemonRunApiHarness`)
-with a stub executor loop; nothing is mocked.
+whose model is the harness's scripted stand-in; nothing is replaced.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,11 +43,10 @@ from kiss.agents.sorcar.sea_settings import (
     resolve_settings,
 )
 from kiss.core.config import kiss_home
-from kiss.core.kiss_agent import KISSAgent
-from kiss.server import agent_state, sorcar
-from kiss.tests.agents.sorcar.conftest import reset_sea_registry
+from kiss.server import sorcar
+from kiss.tests.agents.sorcar.conftest import reset_sea_registry, seed_seas_md
+from kiss.tests.server.parallel_agent_harness import request_text, tool_names
 from kiss.tests.server.test_append_basic_tools import DaemonRunApiHarness
-from kiss.tests.server.test_sea_command_dispatch import _seed_seas_md
 
 
 class _RaisingStr(str):
@@ -248,16 +246,6 @@ def _history_tasks() -> list[str]:
     return [str(r["task"]) for r in rows]
 
 
-def _probe_tool(note: str) -> str:
-    """Record *note*; the parent script under test adds this tool to its run."""
-    return note
-
-
-def _child_tool(note: str) -> str:
-    """Record *note*; the child script under test adds this tool to its run."""
-    return note
-
-
 class SeaSettingsDaemonRegressionTest(DaemonRunApiHarness):
     """Daemon-level regressions: tool-profile whitespace, channel work dir, history row."""
 
@@ -267,119 +255,98 @@ class SeaSettingsDaemonRegressionTest(DaemonRunApiHarness):
         self.addCleanup(reset_sea_registry)
         self.addCleanup((kiss_home() / "SEAS.md").unlink, missing_ok=True)
 
-    def _record_runs(
-        self, runs: list[dict[str, Any]], on_run: Callable[[str, str], None] | None = None,
-    ) -> None:
-        """Replace the executor LLM loop with a stub recording tools and the api tab.
+    def _noted_session(self, frame_locals: dict[str, Any]) -> bool:
+        """Note a session's task and the folders of the API tabs open as it starts.
 
-        *on_run*, when given, is called inside the stub with the task's
-        id and prompt before the stub returns, so a test can dispatch a
-        child task while its parent is still running.
+        A *matching* of ``Pause`` at the entry of the real executor, which goes on.
         """
-        registry = self.server._agent_server.tab_registry
-
-        def stub_run(self_agent: Any, **kwargs: Any) -> str:
-            if kwargs.get("is_agentic") is False:
-                return ""
-            arguments = dict(kwargs.get("arguments") or {})
-            self_agent.total_tokens_used = 1
-            self_agent.budget_used = 0.0001
-            self_agent.step_count = 1
-            if "task_description" not in arguments:
-                return "result: prior progress\n"
-            prompt = str(arguments["task_description"])
-            runs.append({
-                "prompt": prompt,
-                "tool_names": [t.__name__ for t in (kwargs.get("tools") or [])],
+        if frame_locals["is_agentic"]:
+            assert self._calls is not None
+            registry = self.server._agent_server.tab_registry
+            self._calls.append({
+                "prompt": frame_locals["arguments"]["task_description"],
                 "work_dirs": [
                     str(entry["workDir"]) for entry in registry.snapshot()
                     if entry["tabId"].startswith("api-")
                 ],
             })
-            if on_run is not None:
-                # ``self_agent`` is the inner executor the running
-                # ``SorcarAgent`` (the state's ``agent``) delegates to.
-                task_ids = [
-                    str(task_id) for task_id, state in agent_state.agent_states.items()
-                    if getattr(state.agent, "_current_executor", None) is self_agent
-                ]
-                assert len(task_ids) == 1, task_ids
-                on_run(task_ids[0], prompt)
-            raw = "success: true\nis_continue: false\nsummary: agent ok\n"
-            printer = kwargs.get("printer")
-            if printer is not None:  # pragma: no branch
-                printer.print(
-                    raw, type="result", step_count=1, total_tokens=1, cost="$0.0001",
-                )
-            return raw
-
-        KISSAgent.run = stub_run  # type: ignore[assignment,method-assign]
+        return False
 
     def test_none_profile_with_whitespace_strips_the_run_to_the_script_tools(self) -> None:
         """``toolProfile=" none "`` behaves like ``"none"``: no built-in, no inherited tools.
 
-        A parent whose script adds ``_probe_tool`` dispatches, while it
-        runs, a child with ``inheritTools`` and the padded profile; the
-        child's script adds ``_child_tool``.  The child must get exactly
-        its own tool plus ``finish`` — the inherited ``_probe_tool`` is
-        what an unstripped profile let through.
+        A parent whose script adds ``probe_tool`` is told by the model to
+        call it, and the tool dispatches, while the parent runs, a child
+        with ``inheritTools`` and the padded profile; the child's script
+        adds ``child_tool``.  The child must get exactly its own tool plus
+        ``finish`` — the inherited ``probe_tool`` is what an unstripped
+        profile let through.
         """
-        parent = Path(self.tmpdir) / "probe_agent.py"
-        parent.write_text(
-            """
-from kiss.agents.seas.base.base_sea import BaseSea
+        child = self._write_py(
+            "child_agent.py",
+            '''
+            from kiss.agents.seas.base.base_sea import BaseSea
 
-class Sea(BaseSea):
-    def tools(self, tools):
-        from kiss.tests.server.test_sea_settings_regressions import _probe_tool
-        return tools + [_probe_tool]
-""",
+
+            def child_tool() -> str:
+                """Say nothing: the tool the child's script adds."""
+                return ""
+
+
+            class Sea(BaseSea):
+                def tools(self, tools):
+                    return tools + [child_tool]
+            ''',
         )
-        child = Path(self.tmpdir) / "child_agent.py"
-        child.write_text(
-            """
-from kiss.agents.seas.base.base_sea import BaseSea
+        parent = self._write_py(
+            "probe_agent.py",
+            f'''
+            from kiss.agents.seas.base.base_sea import BaseSea
+            from kiss.server import agent_state, sorcar
 
-class Sea(BaseSea):
-    def tools(self, tools):
-        from kiss.tests.server.test_sea_settings_regressions import _child_tool
-        return tools + [_child_tool]
-""",
+
+            def probe_tool() -> str:
+                """Dispatch the child while this task runs, and say how it ended."""
+                result = sorcar.run(
+                    "CHILD", work_dir={self.repo!r},
+                    sea_path={child!r}, tool_profile=" none ",
+                    parent_task_id=agent_state.current_agent().last_task_id, inherit_tools=True,
+                    endpoint_file={self.endpoint_file!r}, timeout=60,
+                )
+                return f"the child ended with success={{result.success}}"
+
+
+            class Sea(BaseSea):
+                def tools(self, tools):
+                    return tools + [probe_tool]
+            ''',
         )
         runs: list[dict[str, Any]] = []
-        child_results: list[Any] = []
-
-        def dispatch_child(task_id: str, prompt: str) -> None:
-            if "PARENT" not in prompt:
-                return
-            child_results.append(sorcar.run(
-                "CHILD", work_dir=self.repo,
-                sea_path=str(child), tool_profile=" none ",
-                parent_task_id=task_id, inherit_tools=True,
-                endpoint_file=self.endpoint_file, timeout=60,
-            ))
-
-        self._record_runs(runs, dispatch_child)
+        self._record_sessions(runs)
+        self.recording_model.script = [("probe_tool", {})]
         result = sorcar.run(
             "PARENT", work_dir=self.repo,
-            sea_path=str(parent),
+            sea_path=parent,
             endpoint_file=self.endpoint_file, timeout=120,
         )
         assert result.success is True, result
-        assert len(child_results) == 1 and child_results[0].success is True, child_results
-        by_prompt = {run["prompt"]: run for run in runs}
-        assert set(by_prompt) == {"# Task\nPARENT", "# Task\nCHILD"}, runs
+        assert sorted(run["prompt"] for run in runs) == ["# Task\nCHILD", "# Task\nPARENT"], runs
+        # The model was asked by the parent, by the child that the parent's tool
+        # dispatched, and by the parent again, which then held the child's outcome.
+        asked, child_asked, told = self.recording_model.executor_requests
+        assert "# Task\nPARENT" in request_text(asked), request_text(asked)
+        assert "# Task\nCHILD" in request_text(child_asked), request_text(child_asked)
+        assert "the child ended with success=True" in request_text(told), request_text(told)
         # The parent runs the built-in toolset plus its own tool.
-        parent_tools = by_prompt["# Task\nPARENT"]["tool_names"]
-        assert "_probe_tool" in parent_tools and "Bash" in parent_tools, parent_tools
+        parent_tools = tool_names(asked)
+        assert "probe_tool" in parent_tools and "Bash" in parent_tools, parent_tools
         # The child's padded ``none`` profile keeps out both the
-        # built-ins and the parent's ``_probe_tool``.
-        child_tools = by_prompt["# Task\nCHILD"]["tool_names"]
-        assert sorted(child_tools) == ["_child_tool", "finish"], child_tools
+        # built-ins and the parent's ``probe_tool``.
+        assert sorted(tool_names(child_asked)) == ["child_tool", "finish"], tool_names(child_asked)
 
     def test_channel_sea_slash_command_runs_in_the_channel_scratch_dir(self) -> None:
         """``/chan text`` works in ``~/.kiss/channel_work``, as ``run_agent`` would."""
-        _seed_seas_md(
+        seed_seas_md(
             Path(self.tmpdir) / "user-seas", "chan",
             """
 from kiss.agents.seas.base.base_sea import ChannelSea
@@ -390,7 +357,7 @@ class Sea(ChannelSea):
 """,
         )
         runs: list[dict[str, Any]] = []
-        self._record_runs(runs)
+        self._record_sessions(runs)
         result = sorcar.run(
             "/chan say hi", work_dir=self.repo,
             endpoint_file=self.endpoint_file, timeout=60,
@@ -403,9 +370,10 @@ class Sea(ChannelSea):
         assert runs[0]["work_dirs"] == [scratch], runs[0]
         assert Path(scratch).is_dir()
 
-    def test_plain_sea_slash_command_keeps_the_project_dir(self) -> None:
-        """A plain SEA's slash run stays in the calling project."""
-        _seed_seas_md(
+    def test_plain_sea_slash_command_keeps_the_project_dir_and_the_raw_prompt(self) -> None:
+        """A plain SEA's slash run stays in the calling project; its persisted row reads
+        ``/plain do it`` once the run has ended, not ``do it``."""
+        seed_seas_md(
             Path(self.tmpdir) / "user-seas", "plain",
             """
 from kiss.agents.seas.base.base_sea import BaseSea
@@ -416,31 +384,11 @@ class Sea(BaseSea):
 """,
         )
         runs: list[dict[str, Any]] = []
-        self._record_runs(runs)
+        self._record_sessions(runs)
         result = sorcar.run(
             "/plain do it", work_dir=self.repo,
             endpoint_file=self.endpoint_file, timeout=60,
         )
         assert result.success is True, result
         assert runs[0]["work_dirs"] == [self.repo], runs[0]
-
-    def test_slash_run_history_row_keeps_the_raw_prompt_after_the_run(self) -> None:
-        """The persisted row reads ``/plain do it`` once the run has ended, not ``do it``."""
-        _seed_seas_md(
-            Path(self.tmpdir) / "user-seas", "plain",
-            """
-from kiss.agents.seas.base.base_sea import BaseSea
-
-class Sea(BaseSea):
-    def description(self):
-        return 'plain'
-""",
-        )
-        runs: list[dict[str, Any]] = []
-        self._record_runs(runs)
-        result = sorcar.run(
-            "/plain do it", work_dir=self.repo,
-            endpoint_file=self.endpoint_file, timeout=60,
-        )
-        assert result.success is True, result
         assert _history_tasks() == ["/plain do it"], _history_tasks()

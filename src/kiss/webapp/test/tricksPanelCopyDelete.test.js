@@ -168,22 +168,26 @@ async function runPanel() {
     rows(doc).map(r => r.querySelectorAll('.sidebar-item-delete').length),
     [1, 1, 0, 0],
   );
-  // ...and the row can be deleted again once the daemon accepts it
-  click(win, rows(doc)[1].querySelector('.sidebar-item-delete'));
-  click(win, rows(doc)[1].querySelector('.sidebar-confirm-yes'));
+  // ...and the row can be deleted again once the daemon accepts it.  A
+  // filtered list deletes the right promptlet: the first row shown is
+  // the second of the full list (the filter and its clear button are
+  // pinned by tricksPanelSearchAdd.test.js).
+  input(win, doc.getElementById('tricks-search'), 'two');
+  assert.deepStrictEqual(texts(doc), ['Mine two']);
+  click(win, rows(doc)[0].querySelector('.sidebar-item-delete'));
+  click(win, rows(doc)[0].querySelector('.sidebar-confirm-yes'));
   assert.deepStrictEqual(
     posted.filter(m => m.type === 'deleteTrick').map(m => m.text),
     ['Mine two', 'Mine two'],
   );
+  doc.getElementById('tricks-search-clear').click();
   assert.deepStrictEqual(texts(doc), [
     'Mine one',
     'Bundled alpha',
     'Bundled beta',
   ]);
 
-  // --- a filtered list deletes the right promptlet (index into the full
-  // list); the filter and its clear button are pinned by
-  // tricksPanelSearchAdd.test.js
+  // --- the last promptlet of the user's own goes from a filtered list too
   input(win, doc.getElementById('tricks-search'), 'mine');
   assert.deepStrictEqual(texts(doc), ['Mine one']);
   click(win, rows(doc)[0].querySelector('.sidebar-item-delete'));

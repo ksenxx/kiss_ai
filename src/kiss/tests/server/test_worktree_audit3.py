@@ -11,17 +11,40 @@ worktree is created the way a task does it, through the agent's own
 
 from __future__ import annotations
 
-import shutil
-import subprocess
-import tempfile
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.git_worktree import _git
 from kiss.server import agent_state
-from kiss.tests.server.conftest import redirect_persistence, restore_persistence
+from kiss.server.server import AgentServer
+from kiss.tests.agents.sorcar.conftest import git, make_repo
+from kiss.tests.server.conftest import (
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
+)
 from kiss.tests.server.worktree_helpers import worktree_changed_files
+
+
+@pytest.fixture
+def repo(tmp_path: Path, clean_registry: None) -> Iterator[Path]:
+    """A committed repository, run with a private database.
+
+    The repository is built before any global is changed, so a failed
+    git setup leaves nothing to restore.
+    """
+    repo = make_repo(
+        tmp_path / "repo", {"README.md": "# Test\n", "fileA.txt": "original A\n"},
+    )
+    saved = redirect_persistence(tmp_path)
+    try:
+        yield repo
+    finally:
+        restore_persistence(saved)
 
 
 def _attach_worktree_state(
@@ -51,42 +74,8 @@ def _create_worktree(agent: ChatSorcarAgent, repo: Path) -> None:
     assert result.startswith("Created worktree"), result
 
 
-def _make_repo(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", str(path)], capture_output=True, check=True)
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.email", "test@test.com"],
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "config", "user.name", "Test"],
-        capture_output=True,
-        check=True,
-    )
-    (path / "README.md").write_text("# Test\n")
-    (path / "fileA.txt").write_text("original A\n")
-    subprocess.run(
-        ["git", "-C", str(path), "add", "."], capture_output=True, check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(path), "commit", "-m", "initial"],
-        capture_output=True,
-        check=True,
-    )
-    return path
-
-
-def _make_server(repo: Path) -> tuple:
-    from kiss.server.server import AgentServer
-
-    server = AgentServer()
-    events: list[dict] = []
-
-    def capture(event: dict) -> None:
-        events.append(event)
-
-    server.printer.broadcast = capture  # type: ignore[assignment]
+def _make_server(repo: Path) -> tuple[AgentServer, list[dict[str, Any]]]:
+    server, events = make_capturing_server()
     server.work_dir = str(repo)
     return server, events
 
@@ -96,15 +85,9 @@ class TestBug8Fix:
     actually changed, even when the original branch has advanced.
     """
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.db_saved = redirect_persistence(self.tmpdir)
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        restore_persistence(self.db_saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _repo(self, repo: Path) -> None:
+        self.repo = repo
 
     def test_changed_files_excludes_unrelated_after_main_advances(self) -> None:
         """Only agent-modified files appear, not unrelated files from main."""
@@ -123,14 +106,17 @@ class TestBug8Fix:
         assert original_branch is not None
 
         tmp_wt = self.repo / ".kiss-worktrees" / "tmp_advance"
-        _git("worktree", "add", "-b", "tmp-advance", str(tmp_wt), cwd=self.repo)
+        git(self.repo, "worktree", "add", "-b", "tmp-advance", str(tmp_wt))
         (tmp_wt / "unrelated_file.txt").write_text("unrelated content\n")
-        _git("add", "-A", cwd=tmp_wt)
-        _git("commit", "-m", "advance with unrelated file", cwd=tmp_wt)
-        _git("worktree", "remove", str(tmp_wt), "--force", cwd=self.repo)
-        _git("checkout", original_branch, cwd=self.repo)
-        _git("merge", "--ff-only", "tmp-advance", cwd=self.repo)
-        _git("branch", "-d", "tmp-advance", cwd=self.repo)
+        git(tmp_wt, "add", "-A")
+        git(tmp_wt, "commit", "-q", "-m", "advance with unrelated file")
+        git(self.repo, "worktree", "remove", str(tmp_wt), "--force")
+        git(self.repo, "checkout", "-q", original_branch)
+        git(self.repo, "merge", "-q", "--ff-only", "tmp-advance")
+        git(self.repo, "branch", "-d", "tmp-advance")
+        assert git(self.repo, "show", f"{original_branch}:unrelated_file.txt") == (
+            "unrelated content\n"
+        ), "the original branch did not advance"
 
         changed = worktree_changed_files(server, "0")
 
@@ -166,15 +152,9 @@ class TestBug8Fix:
 class TestBug9Fix:
     """After fix, presenting a worktree does NOT commit its changes."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.db_saved = redirect_persistence(self.tmpdir)
-        self.repo = _make_repo(Path(self.tmpdir) / "repo")
-
-    def teardown_method(self) -> None:
-        agent_state.agent_states.clear()
-        restore_persistence(self.db_saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    @pytest.fixture(autouse=True)
+    def _repo(self, repo: Path) -> None:
+        self.repo = repo
 
     def test_present_pending_worktree_does_not_commit(self) -> None:
         """_present_pending_worktree must not auto-commit."""
@@ -193,12 +173,7 @@ class TestBug9Fix:
 
         server._present_pending_worktree("0")
 
-        r = subprocess.run(
-            ["git", "-C", str(self.repo), "rev-list", "--count",
-             f"{original}..{branch}"],
-            capture_output=True, text=True,
-        )
-        assert r.stdout.strip() == "0", (
+        assert git(self.repo, "rev-list", "--count", f"{original}..{branch}").strip() == "0", (
             "BUG-9 FIX: _present_pending_worktree must not auto-commit"
         )
 

@@ -11,9 +11,11 @@ lists.  Every row has the shape of the daemon reply that carries it
 installers under ``src/kiss/agents/sorcar``); ``daemon_panels.js`` adds
 what a reply repeats of its command.
 
-The sections show the machine the bottom strip names, and in the
-showcase that is always Maya's laptop, which serves the page: the rows
-are the laptop's (see :func:`build`).
+The sections show the machine the bottom strip names: Maya's laptop,
+which serves the page, and while the chat of a task she sent to a
+registered machine is open, that machine.  The rows are the laptop's
+(see :func:`build`), and the showcase has no others: the sections of a
+registered machine show the same rows (``daemon_panels.js``).
 """
 
 from __future__ import annotations
@@ -134,6 +136,20 @@ def _machines() -> list[dict[str, Any]]:
         for (name, login, _what), ip in zip(world.MACHINES, REMOTE_IPS, strict=True)
     ]
     return [laptop, *registered]
+
+
+def _work_dirs(name: str) -> dict[str, Any]:
+    """Return the fields of ``sidebar_panels.machine_work_dirs`` for the machine ``name``.
+
+    It works in its checkout of the store's repository, the one folder
+    picked there, and its config names no task budget.
+    """
+    folder = world.LINUX_STOREFRONT if name in world.LINUX_MACHINES else world.STOREFRONT
+    return {
+        "workDir": folder,
+        "recentWorkDirs": [{"path": folder, "ts": world.NOW.timestamp() - 86400}],
+        "maxBudget": None,
+    }
 
 
 # ---- Connectors ----
@@ -611,7 +627,9 @@ def build() -> dict[str, Any]:
         ``machines`` and ``appsStatus`` replies, ``skills``,
         ``extension`` and ``plugin`` the rows the three tabs list,
         ``projectSkills`` the skills of a repository by its folder,
-        ``spend`` and ``recommendations`` the fields of those two replies.
+        ``spend`` and ``recommendations`` the fields of those two replies,
+        ``machineWorkDirs`` the fields of the ``machineWorkDirs`` reply of
+        each registered machine.
     """
     return {
         "registry": {
@@ -620,6 +638,7 @@ def build() -> dict[str, Any]:
         },
         "jobs": _jobs(),
         "machines": _machines(),
+        "machineWorkDirs": {name: _work_dirs(name) for name, _login, _what in world.MACHINES},
         "apps": _apps(),
         "skills": SKILLS,
         "projectSkills": PROJECT_SKILLS,

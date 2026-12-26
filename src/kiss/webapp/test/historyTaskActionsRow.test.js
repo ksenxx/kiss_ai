@@ -36,12 +36,21 @@ const {
   makeSession,
   historyRow,
   rowByTitle,
+  freezeClock,
 } = require('./history_helpers');
 
 const ICON_PX = 12;
+// The page's clock, frozen: a time left reads the same however long
+// the host takes between dating a fixture and rendering it.
+const NOW = 1_700_000_000_000;
 
 function makePage() {
-  return makeChatPage({beforeScripts: win => loadRemoteCss(win, true)});
+  return makeChatPage({
+    beforeScripts: win => {
+      loadRemoteCss(win, true);
+      freezeClock(win, NOW);
+    },
+  });
 }
 
 function px(value) {
@@ -163,7 +172,7 @@ function testPanelHasSubtitleAndMenu(win) {
   }
   assert.strictEqual(
     row.querySelector('.sidebar-item-sub').textContent,
-    'done · this machine',
+    'done',
     'an imported row without a finish time does not invent one',
   );
   console.log('  ok - a task panel shows its subtitle and a "…" menu');
@@ -235,7 +244,7 @@ function testRunningTimeAndMachine() {
       parent_task_id: 'task-0',
       max_budget: 12.5,
       sea: 'write_paper',
-      etaAt: Date.now() + 90 * 1000,
+      etaAt: NOW + 90 * 1000,
       machine: 'worker',
     }),
   ]);

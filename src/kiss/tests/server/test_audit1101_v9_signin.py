@@ -41,22 +41,29 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import inspect
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kiss.core.processes import exited_unreaped, terminate_process_group
+from kiss.core.processes import exited_unreaped, pid_alive, terminate_process_group
 from kiss.server import signin
 from kiss.server.signin import SIGNIN_HOOK, SigninLogin, send_signin
-from kiss.tests.conftest import nproc_limit_lowered_to_one, posix_only, thread_start_can_be_starved
+from kiss.tests.conftest import (
+    nproc_limit_lowered_to_one,
+    posix_only,
+    thread_start_can_be_starved,
+    wait_for,
+)
+from kiss.tests.core.test_terminate_process_group import _is_zombie
 from kiss.tests.server.test_signin_window import forget_status
 
 pytestmark = posix_only("the stub hooks are scripts with a shebang")
@@ -89,23 +96,26 @@ if sys.argv[1:2] == ["login"]:
 print('{{"logged_in": false}}')
 """
 
-# ``status`` starts a child that sleeps, records its pid, and sleeps
-# itself past the daemon's deadline.
-_SLOW_STATUS_HOOK = f"""#!{sys.executable}
-import os, subprocess, sys, time
-if sys.argv[1:2] == ["status"]:
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    with open(os.path.join(os.environ["KISS_HOME"], "child.pid"), "w") as fh:
-        fh.write(str(child.pid))
-    time.sleep(60)
-print('{{"logged_in": false}}')
+# ``status`` starts a child that sleeps, records its pid (whole: renamed
+# into place), and sleeps itself past the daemon's deadline.  Both expire
+# on their own, so a regression leaks nothing for long.
+_SLOW_STATUS_HOOK = """#!/bin/sh
+case "$1" in
+  status)
+    sleep 60 &
+    echo $! > "$KISS_HOME/child.pid.tmp" && mv "$KISS_HOME/child.pid.tmp" "$KISS_HOME/child.pid"
+    exec sleep 60 ;;
+esac
+echo '{"logged_in": false}'
 """
 
 
 # ``login`` prints its URL, starts a helper in its own group (the hook
-# itself, re-run as ``helper``: it notes a SIGTERM in a file and leaves),
-# records the helper's pid, and exits 0 with its success line once the
-# test creates ``finish``.
+# itself, re-run as ``helper``), and exits 0 with its success line once
+# the test creates ``finish``.  The helper notes a SIGTERM in a file and
+# leaves; once its handler is in it publishes its pid (renamed into
+# place), answers each ``ping`` with a ``pong``, and leaves at ``stop``
+# (or after a minute), noting ``helper-gone``.
 _EXITING_WITH_HELPER_HOOK = f"""#!{sys.executable}
 import os, signal, subprocess, sys, time
 home = os.environ["KISS_HOME"]
@@ -114,13 +124,21 @@ if sys.argv[1:2] == ["helper"]:
         open(os.path.join(home, "helper-signalled"), "w").close()
         sys.exit(0)
     signal.signal(signal.SIGTERM, noted)
-    while True:
-        time.sleep(0.05)
+    with open(os.path.join(home, "helper.pid.tmp"), "w") as fh:
+        fh.write(str(os.getpid()))
+    os.replace(os.path.join(home, "helper.pid.tmp"), os.path.join(home, "helper.pid"))
+    deadline = time.monotonic() + 60
+    try:
+        while time.monotonic() < deadline and not os.path.exists(os.path.join(home, "stop")):
+            if os.path.exists(os.path.join(home, "ping")):
+                open(os.path.join(home, "pong"), "w").close()
+            time.sleep(0.02)
+    finally:
+        open(os.path.join(home, "helper-gone"), "w").close()
+    sys.exit(0)
 if sys.argv[1:2] == ["login"]:
     print('{{"url": "http://127.0.0.1:1/login"}}', flush=True)
-    helper = subprocess.Popen([sys.executable, sys.argv[0], "helper"])
-    with open(os.path.join(home, "helper.pid"), "w") as fh:
-        fh.write(str(helper.pid))
+    subprocess.Popen([sys.executable, sys.argv[0], "helper"])
     while not os.path.exists(os.path.join(home, "finish")):
         time.sleep(0.02)
     print('{{"logged_in": true, "email": "me@example.com"}}', flush=True)
@@ -136,10 +154,10 @@ esac
 echo '{"logged_in": false}'
 """
 
-# ``login`` prints its URL, then ignores SIGTERM for a minute.
+# ``login`` ignores SIGTERM, prints its URL, then sleeps for a minute.
 _STUBBORN_HOOK = """#!/bin/sh
 case "$1" in
-  login) echo '{"url": "http://127.0.0.1:1/login"}'; trap "" TERM; exec sleep 60 ;;
+  login) trap "" TERM; echo '{"url": "http://127.0.0.1:1/login"}'; exec sleep 60 ;;
 esac
 echo '{"logged_in": false}'
 """
@@ -185,25 +203,14 @@ def _install_hook(home: Path, body: str) -> Path:
     return hook
 
 
-def _alive(pid: int) -> bool:
-    """Whether a process with *pid* exists (a zombie counts as alive)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _wait_until(condition: Callable[[], bool], seconds: float = 10.0) -> bool:
-    """Poll *condition* for up to *seconds*; True once it holds."""
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if condition():
-            return True
-        time.sleep(0.01)
-    return condition()
+def _waits_for_the_start_lock(thread: threading.Thread) -> bool:
+    """Whether *thread* is parked at the ``with self._lock:`` of :meth:`SigninLogin.start`."""
+    lines, first = inspect.getsourcelines(SigninLogin.start)
+    at = first + next(i for i, line in enumerate(lines) if "with self._lock:" in line)
+    frame = sys._current_frames().get(thread.ident or 0)
+    return frame is not None and frame.f_code is SigninLogin.start.__code__ and (
+        frame.f_lineno == at
+    )
 
 
 def _relay_threads() -> list[threading.Thread]:
@@ -233,34 +240,45 @@ def test_a_replaced_logins_failure_is_not_reported_after_the_retrys_url(home: Pa
     _install_hook(home, _FAILING_THEN_WAITING_HOOK)
     events: list[Event] = []
     delivering, release = threading.Event(), threading.Event()
+    released_in_time: list[bool] = []
 
     def reply(event: Event, broadcast: bool) -> None:
         # The window's queue, held up once: the old hook's failure is at
         # the door while the user clicks again.
         if event.get("error") == "OLD FAILURE" and not delivering.is_set():
             delivering.set()
-            release.wait(10)
+            released_in_time.append(release.wait(10))
         events.append(event)
 
     def new_url_delivered() -> bool:
         return any(str(e.get("url", "")).endswith("/new") for e in events)
 
     login = SigninLogin()
+    retry = threading.Thread(target=login.start, args=("test", reply))
     try:
         login.start("test", reply)
         assert delivering.wait(10), events
-        retry = threading.Thread(target=login.start, args=("test", reply))
+        # The failure is being delivered under the login's lock, which
+        # start() takes: a retry cannot get in until it has been sent.
+        unlocked = login._lock.acquire(blocking=False)
+        if unlocked:
+            login._lock.release()
+        assert not unlocked, "the old failure is delivered without the login's lock"
         retry.start()
+        assert wait_for(lambda: _waits_for_the_start_lock(retry), 10.0), "the retry never tried"
         # Before the fix the retry went through here and its URL was
         # delivered while the old failure was still held up.
-        _wait_until(new_url_delivered, 1.0)
+        assert not wait_for(new_url_delivered, 1.0), events
         release.set()
         retry.join(10)
         assert not retry.is_alive()
-        assert _wait_until(new_url_delivered), events
+        assert wait_for(new_url_delivered, 10.0), events
     finally:
         release.set()
+        if retry.ident is not None:
+            retry.join(10)
         login.shutdown()
+    assert released_in_time == [True], "the old failure's hold ran out on its own"
     assert [(e["type"], e.get("url", e.get("error"))) for e in events] == [
         ("signinUrl", "http://127.0.0.1:1/old"),
         ("signinError", "OLD FAILURE"),
@@ -275,12 +293,16 @@ def test_hook_output_that_is_not_utf8_ends_the_login_with_an_error(home: Path) -
     login = SigninLogin()
     try:
         login.start("test", lambda event, broadcast: events.append(event))
-        assert _wait_until(lambda: not _relay_threads()), "the relay thread did not finish"
+        # The relay ends the hook on its line, maybe before the hook's own
+        # exit: then an end thread sees it out after a SIGTERM.
+        assert wait_for(lambda: not _relay_threads() and not login._ending, 10.0), (
+            "the relay or end thread did not finish"
+        )
         assert [e["type"] for e in events] == ["signinError"], events
         assert events[0]["error"] == "the sign-in hook printed no sign-in page"
         assert login._proc is None
         (proc,) = _hook_processes(hook)
-        assert proc.returncode == 1
+        assert proc.returncode in (1, -signal.SIGTERM)
         assert proc.stdin is not None and proc.stdin.closed
         assert proc.stdout is not None and proc.stdout.closed
     finally:
@@ -310,24 +332,26 @@ def test_an_end_after_the_hooks_exit_signals_its_group_nothing(home: Path) -> No
         assert signin._status_cache is not None
         login.start("test", reply, "window-a")
         assert url_seen.wait(10), events
-        assert _wait_until(lambda: pid_file.exists() and pid_file.read_text() != "")
-        helper_pid = int(pid_file.read_text())
+        assert wait_for(pid_file.exists, 10.0), "the helper did not install its handler"
         proc = login._proc
         assert proc is not None
         with login._lock:  # once it has seen the hook exit, the relay parks on this lock to reap it
             (home / "finish").touch()
-            assert _wait_until(lambda: exited_unreaped(proc)), "the hook did not exit"
+            assert wait_for(lambda: exited_unreaped(proc), 10.0), "the hook did not exit"
             assert login._proc is proc
             login._end_locked("window-b")  # what cancel() and a start() do under the lock
             assert login._ending == [], "an end thread was started for a reaped hook"
-        assert _wait_until(lambda: not _relay_threads() and not login._ending)
+        assert wait_for(lambda: not _relay_threads() and not login._ending, 10.0)
         assert proc.returncode == 0
         assert login._proc is None
+        # A signal sent before the ping is handled before the helper sees it.
+        (home / "ping").touch()
+        assert wait_for((home / "pong").exists, 10.0), "the hook's helper did not survive the end"
         assert not (home / "helper-signalled").exists(), "the reaped hook's group was signalled"
-        assert _alive(helper_pid), "the hook's helper did not survive the end"
     finally:
-        with contextlib.suppress(OSError, ValueError):
-            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        (home / "stop").touch()
+        if pid_file.exists():
+            wait_for((home / "helper-gone").exists, 10.0)
         login.shutdown()
     assert [(e["type"], e["everyone"]) for e in events] == [
         ("signinUrl", False),
@@ -355,7 +379,7 @@ def test_a_cancelled_hook_is_reaped_by_the_thread_that_signals_its_group_alone(
     _install_hook(home, _WAITING_HOOK)
     events: list[Event] = []
     url_seen = threading.Event()
-    reaped_before_signal: list[int | None] = []
+    reaped_before_signal: list[tuple[int | None, bool]] = []
 
     def reply(event: Event, broadcast: bool) -> None:
         events.append(event)
@@ -368,9 +392,11 @@ def test_a_cancelled_hook_is_reaped_by_the_thread_that_signals_its_group_alone(
             and threading.current_thread().name == "signin-end"
             and frame.f_code is terminate_process_group.__code__
         ):
-            for relay in _relay_threads():
+            relays = _relay_threads()
+            for relay in relays:
                 relay.join(10)
-            reaped_before_signal.append(frame.f_locals["proc"].returncode)
+            relay_outlived = any(relay.is_alive() for relay in relays)
+            reaped_before_signal.append((frame.f_locals["proc"].returncode, relay_outlived))
 
     login = SigninLogin()
     threading.setprofile(hold_end_until_the_relay_is_gone)
@@ -380,11 +406,11 @@ def test_a_cancelled_hook_is_reaped_by_the_thread_that_signals_its_group_alone(
         proc = login._proc
         assert proc is not None
         login.cancel()
-        assert _wait_until(lambda: not login._ending and not _relay_threads())
+        assert wait_for(lambda: not login._ending and not _relay_threads(), 10.0)
     finally:
         threading.setprofile(None)
         login.shutdown()
-    assert reaped_before_signal == [None], (
+    assert reaped_before_signal == [(None, False)], (
         "the relay reaped the hook before its group was signalled"
     )
     # The close of its stdin (EOF on ``read``) races the SIGTERM sent right
@@ -450,35 +476,29 @@ def test_a_cancel_whose_end_thread_cannot_start_still_ends_the_hook(home: Path) 
         assert login._ending == []
         assert login._proc is None
         login.shutdown()
-        assert _wait_until(lambda: not _relay_threads())
+        assert wait_for(lambda: not _relay_threads(), 10.0)
     finally:
         if proc.poll() is None:  # forgotten alive (the bug): not left to run out its minute
             os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            proc.wait(10)
         login.shutdown()
     assert [e["type"] for e in events] == ["signinUrl"], events
     assert proc.stdin is not None and proc.stdin.closed
     assert proc.stdout is not None and proc.stdout.closed
 
 
-def test_status_hook_timeout_ends_the_hooks_descendants(
-    home: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_status_hook_timeout_ends_the_hooks_descendants(home: Path) -> None:
     """A ``status`` hook killed at the deadline takes the child it started with it."""
-    monkeypatch.setattr(signin, "STATUS_TIMEOUT", 1.0)
     _install_hook(home, _SLOW_STATUS_HOOK)
     events: list[Event] = []
     pid_file = home / "child.pid"
-    try:
-        started = time.monotonic()
-        send_signin(events.append)
-        assert 1.0 <= time.monotonic() - started < 10.0
-        assert events == []
-        pid = int(pid_file.read_text())
-        assert _wait_until(lambda: not _alive(pid), 5.0), "the hook's child outlived the deadline"
-    finally:
-        if pid_file.exists():
-            try:
-                os.kill(int(pid_file.read_text()), 9)
-            except (OSError, ValueError):
-                pass
+    started = time.monotonic()
+    send_signin(events.append)
+    assert signin.STATUS_TIMEOUT <= time.monotonic() - started < signin.STATUS_TIMEOUT + 9.0
+    assert events == []
+    assert pid_file.exists(), "the hook never recorded its child"
+    pid = int(pid_file.read_text())
+    # The orphan is init's to reap: an exited one may stay a zombie for a while.
+    assert wait_for(lambda: not pid_alive(pid) or _is_zombie(pid), 5.0), (
+        "the hook's child outlived the deadline"
+    )

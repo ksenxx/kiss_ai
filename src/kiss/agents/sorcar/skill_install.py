@@ -40,6 +40,7 @@ from kiss.agents.sorcar.skills import (
     _parse_skill_file,
     discover_skills,
     skill_dirs,
+    user_skill_refusal,
     user_skills_dir,
 )
 from kiss.core.file_lock import exclusive_file_lock
@@ -384,11 +385,29 @@ def _installed(name: str, approved: bool) -> str:
     return f"Installed {name}: the security check passed."
 
 
+def _not_loaded(name: str) -> str:
+    """Return why the skill *name* is not installed where the agent would not load it, else ``""``.
+
+    The user's skills folder, or a link in the skill's place, is where
+    another user of this machine can write
+    (:func:`~kiss.agents.sorcar.skills.user_skill_refusal`): the agent
+    is given no skill from there, and a skill staged there could be
+    changed after its check.
+    """
+    refusal = user_skill_refusal(name)
+    return f"{name} was not installed. {refusal}" if refusal else ""
+
+
 def _install(skill: str, source: str, name: str, review: str, work_dir: str) -> dict[str, Any]:
     """Install the skill *name* of repository *source* (the body of :func:`install_reply`)."""
     listed = skills_reply(work_dir)
     if listed["error"]:
         return _reply(skill, "error", name, listed["error"], [])
+    # Asked before anything is fetched or made there, and before the name
+    # is looked for: a link that is not followed is no skill of that name.
+    refused = _not_loaded(name)
+    if refused:
+        return _reply(skill, "error", name, refused, [])
     dest = user_skills_dir() / name
     # A name the agent already has, from any source, is what a search
     # row calls installed: the new skill would replace it unasked.
@@ -418,10 +437,14 @@ def _install(skill: str, source: str, name: str, review: str, work_dir: str) -> 
             message = "The skill's SKILL.md cannot be read or has no description."
         if not status:
             with _changing(wait=True):
-                # The check took a while: a skill that got the name from
+                # The check took a while: the folder may have been handed to
+                # another user since, and a skill that got the name from
                 # another source since would be replaced unasked, or hide
                 # the new one.
-                if name in _discover(work_dir):
+                refused = _not_loaded(name)
+                if refused:
+                    status, message = "error", refused
+                elif name in _discover(work_dir):
                     status, message = "error", taken
                 else:
                     # Fails when a file or a directory with files took the name
@@ -439,7 +462,12 @@ def install_reply(skill: str, review: str, work_dir: str) -> dict[str, Any]:
     staging directory inside the user's skills directory (same file
     system, never seen by skill discovery), checked there, and renamed
     to ``<user skills>/<name>`` only when the check allows it; the
-    staging directory is removed whatever happens.
+    staging directory is removed whatever happens.  Where another user
+    of this machine can write that directory, or where a link in the
+    skill's place leads, the agent loads no skill: nothing is fetched
+    or put there, and the reply says what the loader says of the place
+    (:func:`_not_loaded`, asked first and once more as the skill is
+    put in place).
 
     Args:
         skill: The registry id, ``owner/repo/skill``.
@@ -459,8 +487,9 @@ def install_reply(skill: str, review: str, work_dir: str) -> dict[str, Any]:
         findings) or ``error`` (not a GitHub skill id, a name the
         agent already has or that is being installed, too many
         installs at once, a failed download, a skills directory that
-        cannot be written, the check could not run, a ``SKILL.md`` the
-        agent could not load); ``findings`` are the check's, the most
+        cannot be written or that another user can write, the check
+        could not run, a ``SKILL.md`` the agent could not load);
+        ``findings`` are the check's, the most
         severe first.  A ``review`` reply also has ``review``, which
         names the files it is about for the request that answers it.
     """

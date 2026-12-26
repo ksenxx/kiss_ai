@@ -40,7 +40,7 @@
 (function () {
   'use strict';
 
-  const PDFJS_ROOT = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.3.289/';
+  const PDFJS_ROOT = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/';
   const PDFJS_BUILD = PDFJS_ROOT + 'legacy/build/';
   const ZOOM_STEP = 1.25;
   const MIN_SCALE = 0.2;
@@ -149,6 +149,14 @@
     return node;
   }
 
+  /**
+   * *node* was just put on the page: it fades in where the page has
+   * its presence helper (window.KissPresence of media/main.js).
+   */
+  function come(node) {
+    if (window.KissPresence) window.KissPresence.come(node);
+  }
+
   function clamp(value, lo, hi) {
     return Math.min(hi, Math.max(lo, value));
   }
@@ -191,8 +199,9 @@
     const zoomIn = el('button', 'pdf-zoom-in', '+');
     zoomIn.type = 'button';
     zoomIn.title = 'Zoom in (Ctrl/Cmd +)';
-    // "Loading…", then "Page [N] of M": N is the page under the view's
-    // middle, in a field that jumps to the page typed into it on Enter.
+    // "Loading…", then "Page [N] of M", which fades in: N is the page
+    // under the view's middle, in a field that jumps to the page typed
+    // into it on Enter.
     const status = el('span', 'pdf-status', 'Loading\u2026');
     const pageInput = el('input', 'pdf-page-input');
     pageInput.type = 'text';
@@ -281,11 +290,13 @@
         'Cannot display ' + name + ': ' + String(err),
       );
       scroller.replaceChildren(note);
+      come(note);
       if (opts.downloadUrl) {
         const link = el('a', 'content-binary-note', 'Download ' + name);
         link.href = opts.downloadUrl;
         link.download = name;
         scroller.appendChild(link);
+        come(link);
       }
     }
 
@@ -479,6 +490,20 @@
     }
 
     /**
+     * *canvas*, just drawn, is *entry*'s picture from here on.  The
+     * first picture of a page fades in; one that takes the place of
+     * another (a zoom) is there at once, or goes on with the fade
+     * that one was coming with.
+     */
+    function putCanvas(entry, canvas) {
+      const before = entry.canvas;
+      entry.canvas = canvas;
+      entry.box.replaceChildren(canvas);
+      if (!before) come(canvas);
+      else if (window.KissPresence) window.KissPresence.follow(canvas, before);
+    }
+
+    /**
      * Draw *entry*'s page at the current scale unless a canvas or a
      * draw in flight already has it; a draw in flight at another scale
      * is cancelled first, so it cannot land after a newer zoom.
@@ -511,8 +536,7 @@
           if (state.stopped || entry.renderTask !== task) return;
           entry.renderTask = null;
           entry.renderedScale = scale;
-          entry.canvas = canvas;
-          entry.box.replaceChildren(canvas);
+          putCanvas(entry, canvas);
         },
         err => {
           // Cancelled by a newer render or by dispose: nothing to show.
@@ -524,16 +548,16 @@
           entry.renderTask = null;
           entry.canvas = null;
           entry.renderedScale = 0;
-          entry.box.replaceChildren(
-            el(
-              'div',
-              'content-binary-note',
-              'Cannot display page ' +
-                (Number(entry.box.dataset.pageIndex) + 1) +
-                ': ' +
-                String(err),
-            ),
+          const note = el(
+            'div',
+            'content-binary-note',
+            'Cannot display page ' +
+              (Number(entry.box.dataset.pageIndex) + 1) +
+              ': ' +
+              String(err),
           );
+          entry.box.replaceChildren(note);
+          come(note);
         },
       );
     }
@@ -562,33 +586,27 @@
      * page under it (the gaps and padding between pages do not scale,
      * so scaling the raw scroll offset would drift).  *draw* false only
      * re-sizes the boxes (a pinch in progress stretches the old
-     * canvases; the final draw comes when the fingers lift).
+     * canvases; the final draw comes when the fingers lift).  Nothing
+     * zooms before the pages are there: their arrival sets the scale
+     * that fits the width.
      */
     function setScale(scale, fitWidth, focusX, focusY, draw) {
-      if (state.stopped) return;
+      if (state.stopped || !state.pages.length) return;
       scale = clamp(scale, MIN_SCALE, MAX_SCALE);
       const fx = focusX === undefined ? scroller.clientWidth / 2 : focusX;
       const fy = focusY === undefined ? scroller.clientHeight / 2 : focusY;
       const x = scroller.scrollLeft + fx;
       const y = scroller.scrollTop + fy;
-      let anchor = null;
-      for (const entry of state.pages) {
-        const offset = boxOffset(entry);
-        anchor = {
-          entry,
-          dx: (x - offset.left) / state.scale,
-          dy: (y - offset.top) / state.scale,
-        };
-        if (y < offset.top + entry.box.offsetHeight) break;
-      }
+      const entry = state.pages[pageAt(y) - 1];
+      const before = boxOffset(entry);
+      const dx = (x - before.left) / state.scale;
+      const dy = (y - before.top) / state.scale;
       state.scale = scale;
       state.fitWidth = fitWidth;
       layout();
-      if (anchor) {
-        const offset = boxOffset(anchor.entry);
-        scroller.scrollLeft = offset.left + anchor.dx * scale - fx;
-        scroller.scrollTop = offset.top + anchor.dy * scale - fy;
-      }
+      const after = boxOffset(entry);
+      scroller.scrollLeft = after.left + dx * scale - fx;
+      scroller.scrollTop = after.top + dy * scale - fy;
       if (draw !== false) renderVisible();
       // The page under the middle can change without a scroll event
       // (the boxes grew or shrank around a clamped scroll offset).
@@ -626,7 +644,9 @@
     }
 
     function onTouchStart(ev) {
-      if (ev.touches.length !== 2) return;
+      // A pinch begun before the pages are there would scale from the
+      // scale they replace (see setScale).
+      if (ev.touches.length !== 2 || !state.pages.length) return;
       const rect = scroller.getBoundingClientRect();
       state.pinch = {
         startDistance: touchDistance(ev.touches),
@@ -799,9 +819,11 @@
           });
           state.scale = fitWidthScale();
           layout();
+          come(pagesBox);
           // Room for the largest page number plus the field's padding.
           pageInput.style.width = String(pages.length).length + 2 + 'ch';
           status.replaceChildren('Page ', pageInput, ' of ' + pages.length);
+          come(status);
           updatePageIndicator();
           state.resizeObserver = new ResizeObserver(onResize);
           state.resizeObserver.observe(scroller);

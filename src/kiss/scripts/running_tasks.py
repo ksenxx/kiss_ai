@@ -17,6 +17,13 @@ nothing: a database accumulates thousands of rows with no end time,
 left by tasks that were interrupted or crashed months ago, and refusing
 to deploy because of those would mean never deploying again.
 
+The events are read from where the database keeps them: the file itself
+(a database of an earlier release, a snapshot, a delta), or the events
+file beside it (``events.db`` beside ``history.db``) once the web app has
+split the database in two.  The archive beside those (``history.old.db``)
+is not read: a chat is moved there when nobody has used it for weeks, and
+never with a task that is running.
+
 Usage:
     python3 running_tasks.py DATABASE [WINDOW_SECONDS] [--unfinished]
 
@@ -54,19 +61,26 @@ into a remote ``python3`` over ssh.
 from __future__ import annotations
 
 import os
+import queue
 import sqlite3
 import stat
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import Any
 
 DEFAULT_WINDOW = 300.0
 TASK_TABLE = "task_history"
 EVENT_TABLE = "events"
+# The schema name the events file of a database split in two is attached under.
+EVENTS_SCHEMA = "evdb"
 SQLITE_MAGIC = b"SQLite format 3\x00"
 # The result the web app writes into a task's row when the task starts
 # (``persistence._add_task``) and replaces when it ends.
 UNFINISHED_RESULT = "Agent Failed Abruptly"
+OPEN_TIMEOUT = 30.0
+"""Seconds the opening of the database may take, as long as the connection waits for a lock."""
 
 
 def _open_without_waiting(path: str, flags: int) -> int:
@@ -86,7 +100,8 @@ def is_sqlite_file(path: str) -> bool | None:
         that an open for reading would wait on) or its header is not
         SQLite's -- none of those can be holding a running task, whatever
         else is wrong with it; None when the file is there but cannot be
-        read, which says nothing about what it holds.
+        read, which says nothing about what it holds: why it cannot is
+        said on stderr.
     """
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):
@@ -99,8 +114,223 @@ def is_sqlite_file(path: str) -> bool | None:
             return handle.read(len(SQLITE_MAGIC)) == SQLITE_MAGIC
     except (FileNotFoundError, NotADirectoryError):
         return False
-    except OSError:
+    except OSError as error:
+        print(f"running_tasks: {path}: {error.strerror}", file=sys.stderr)
         return None
+
+
+def _opened(uri: str, **options: Any) -> sqlite3.Connection:
+    """Connect by the ``file:`` URI *uri* and read the database, which opens its files."""
+    connection: sqlite3.Connection = sqlite3.connect(uri, uri=True, **options)
+    try:
+        connection.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.Error:
+        connection.close()
+        raise
+    return connection
+
+
+def _lacks_its_wal(path: str) -> bool:
+    """Tell whether *path* is a WAL database with no ``-wal`` file and no journal to roll back."""
+    path = os.path.realpath(path)  # SQLite keeps both beside the file a link leads to
+    try:
+        with open(path, "rb") as file:
+            header = file.read(20)
+    except OSError:
+        return False
+    return header[18:] == b"\x02\x02" and not (
+        os.path.lexists(path + "-wal") or os.path.lexists(path + "-journal")
+    )
+
+
+def _connect_read_only(path: str, **options: Any) -> sqlite3.Connection:
+    """Open the database file *path* read-only and read it, which opens its WAL.
+
+    SQLite reads a WAL database through its ``-wal`` file, and a read-only
+    connection creates an empty one where there is none: the last program
+    to close the database deleted it.  The SQLite of the ``python3`` a Mac
+    comes with does not, and cannot open such a database ("unable to open
+    database file"), which says nothing about the database.  There a
+    connection that may write reads once, which has SQLite create the file,
+    and is closed once the read-only one is open beside it.  It runs
+    nothing else and is not the last to close, so it folds no ``-wal`` in
+    and deletes none; and it is opened only where there is no ``-wal``
+    whose rows it could move and no journal it could roll back.  Same
+    helper as in ``legacy_task_db.py``, ``db_fingerprint.py`` and
+    ``scripts/sync-task-db.sh``: each is piped alone into a remote
+    ``python3 -`` and can import none of the others.
+
+    Args:
+        path: The database file.
+        **options: For :func:`sqlite3.connect`.
+
+    Raises:
+        sqlite3.DatabaseError: The file is no database, or a damaged one.
+        sqlite3.OperationalError: It cannot be opened or read now (it is
+            locked, say).
+    """
+    uri = Path(path).absolute().as_uri()
+    try:
+        return _opened(uri + "?mode=ro", **options)
+    except sqlite3.OperationalError:
+        if not _lacks_its_wal(path):
+            raise
+    # Only with a SQLite whose read-only connection creates no ``-wal`` (a Mac's own
+    # python3); test_db_helper_scripts.py runs this file under it.
+    creator = _opened(uri + "?mode=rw", **options)  # pragma: no cover
+    try:  # pragma: no cover
+        return _opened(uri + "?mode=ro", **options)
+    finally:  # pragma: no cover
+        creator.close()
+
+
+def _attach_read_only(con: sqlite3.Connection, path: str, schema: str) -> None:
+    """Attach the database file *path* to *con* as *schema*, read-only.
+
+    An ``ATTACH`` opens and reads the file it names, so it fails where a
+    read-only connection does (:func:`_connect_read_only`) and is helped
+    the same way: the file is attached beside a connection that may write
+    and has read once, which is closed once the file is attached.
+
+    Args:
+        con: The connection to attach the file to.
+        path: The database file.
+        schema: The name *con* is to know it by.
+
+    Raises:
+        sqlite3.DatabaseError: The file is no database, or a damaged one.
+        sqlite3.OperationalError: It cannot be opened or read now.
+    """
+    uri = Path(path).absolute().as_uri()
+    attach = f"ATTACH DATABASE ? AS {schema}"
+    try:
+        con.execute(attach, (uri + "?mode=ro",))
+        return
+    except sqlite3.OperationalError:
+        if not _lacks_its_wal(path):
+            raise
+    creator = _opened(uri + "?mode=rw")  # pragma: no cover — as in _connect_read_only
+    try:  # pragma: no cover
+        con.execute(attach, (uri + "?mode=ro",))
+    finally:  # pragma: no cover
+        creator.close()
+
+
+def _connect_into(
+    path: str,
+    heartbeat: bool,
+    opened: queue.Queue[tuple[sqlite3.Connection, str] | None],
+    history_open: threading.Event,
+) -> None:
+    """Open the database at *path* read-only and put ``(connection, events table)`` on *opened*.
+
+    The events table is looked for (:func:`_events_table`) only with
+    *heartbeat*, and is ``""`` without it.  None is put when a file of the
+    database cannot be opened or read, and SQLite's reason is said on stderr.
+    *history_open* is set once the history file is open: what is still
+    being opened after that is its events file.
+    """
+    try:
+        con = _connect_read_only(path, timeout=OPEN_TIMEOUT, check_same_thread=False)
+    except sqlite3.Error as error:
+        print(f"running_tasks: {path}: {error}", file=sys.stderr)
+        opened.put(None)
+        return
+    history_open.set()
+    try:
+        opened.put((con, _events_table(con, path) if heartbeat else ""))
+    except sqlite3.Error as error:
+        con.close()
+        print(f"running_tasks: {path}: {error}", file=sys.stderr)
+        opened.put(None)
+
+
+def _connect_in_time(path: str, heartbeat: bool) -> tuple[sqlite3.Connection, str] | None:
+    """Open the database at *path* read-only; None when it cannot be opened.
+
+    SQLite opens a file by its name again, after :func:`is_sqlite_file`
+    looked at it, and the open of a named pipe put there meanwhile waits
+    for a writer that never comes.  So the files are opened on a thread of
+    their own, the history file and with *heartbeat* the events file
+    beside it, and that thread is given up on once one of them is no
+    longer a database, or after :data:`OPEN_TIMEOUT` seconds: the answer
+    is then that nobody can tell, said on stderr, and a thread waiting on
+    a pipe ends with the process.
+
+    Returns:
+        The connection and the name of the events table, as
+        :func:`_connect_into` puts them.
+    """
+    files = [path]
+    beside = events_file(path)
+    if heartbeat and is_sqlite_file(beside):
+        files.append(beside)
+    opened: queue.Queue[tuple[sqlite3.Connection, str] | None] = queue.Queue()
+    history_open = threading.Event()
+    threading.Thread(
+        target=_connect_into, args=(path, heartbeat, opened, history_open), daemon=True
+    ).start()
+    deadline = time.monotonic() + OPEN_TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            return opened.get(timeout=0.05)
+        except queue.Empty:
+            gone = [file for file in files if not is_sqlite_file(file)]
+            if gone:
+                print(f"running_tasks: {gone[0]}: no longer a database", file=sys.stderr)
+                return None
+    waited_on = beside if history_open.is_set() else path
+    print(f"running_tasks: {waited_on}: not opened in {OPEN_TIMEOUT:g} seconds", file=sys.stderr)
+    return None
+
+
+def events_file(history: str) -> str:
+    """Return the events file of the history file *history*, which need not exist.
+
+    Named as the web app names it (``kiss.agents.sorcar.db_files.events_db_path``):
+    ``events`` in place of a leading ``history`` (``history.db`` has
+    ``events.db``), ``.events`` after any other name (``sorcar.db.events``),
+    in the directory of the file itself when *history* is a symbolic link.
+    """
+    path = Path(os.path.realpath(history)) if os.path.islink(history) else Path(history)
+    if path.name.startswith("history"):
+        return str(path.with_name("events" + path.name[len("history") :]))
+    return str(path.with_name(path.name + ".events"))
+
+
+def _events_table(con: sqlite3.Connection, path: str) -> str:
+    """Return the name *con* knows the ``events`` table of the database at *path* by.
+
+    A database in one file holds the table itself; an events file found
+    beside such a file belongs to another database and is not looked at.
+    A database split in two has the table in its events file, which is
+    attached here, read-only like *con*.
+
+    Args:
+        con: Read-only connection to the history file, opened by URI.
+        path: Path of the history file.
+
+    Returns:
+        The table's name with its schema; empty when there are no events to
+        go by: no events file, a file that is no database by its header
+        (:func:`is_sqlite_file`), or a database without the table.
+
+    Raises:
+        sqlite3.Error: If the events file may be a database but cannot be
+            read: it may hold the heartbeat of a running task.
+    """
+    holds = "SELECT 1 FROM {}.sqlite_master WHERE type = 'table' AND name = ?"
+    if con.execute(holds.format("main"), (EVENT_TABLE,)).fetchone():
+        return f"main.{EVENT_TABLE}"
+    beside = events_file(path)
+    if is_sqlite_file(beside) is False:
+        return ""
+    try:
+        _attach_read_only(con, beside, EVENTS_SCHEMA)
+    except sqlite3.Error as error:
+        raise type(error)(f"{beside}: {error}") from error
+    held = con.execute(holds.format(EVENTS_SCHEMA), (EVENT_TABLE,)).fetchone()
+    return f"{EVENTS_SCHEMA}.{EVENT_TABLE}" if held else ""
 
 
 def running_tasks(
@@ -160,10 +390,11 @@ def _query(
     """Run the running-task query, widened to placeholder rows when asked.
 
     The query is built from what the database has: a database without
-    the ``events`` table, or without the ``end_ts``, ``result`` or
-    ``timestamp`` columns, cannot hold a task that is running or
-    unfinished in a way anyone could tell, so the answer is that none
-    is -- only a database that cannot be read answers None.
+    the ``events`` table (:func:`_events_table`), or without the
+    ``end_ts``, ``result`` or ``timestamp`` columns, cannot hold a task
+    that is running or unfinished in a way anyone could tell, so the
+    answer is that none is -- only a database that cannot be read
+    answers None.
     """
     path = os.path.expanduser(database)
     header = is_sqlite_file(path)
@@ -172,10 +403,10 @@ def _query(
     if not header:
         return []
     moment = time.time() if now is None else now
-    try:
-        con = sqlite3.connect(f"{Path(path).absolute().as_uri()}?mode=ro", uri=True, timeout=30.0)
-    except sqlite3.Error:
+    opened = _connect_in_time(path, heartbeat=window > 0)
+    if opened is None:
         return None
+    con, events = opened
     try:
         tables = {
             str(row[0])
@@ -199,13 +430,13 @@ def _query(
             candidates.append('t."result" = :placeholder')
             tests.append('t."result" = :placeholder')
             params["placeholder"] = UNFINISHED_RESULT
-        if EVENT_TABLE in tables and window > 0:
+        if events:
             # The maximum, not the last event stored: a journal replayed
             # late stores older events behind fresher ones.
             tests.append(f'({ended} AND MAX(e."timestamp") > :cutoff)')
             params["cutoff"] = moment - window
             newest = f'COALESCE(MAX(e."timestamp"), {started})'
-            source = f'{TASK_TABLE} t LEFT JOIN {EVENT_TABLE} e ON e."task_id" = t."id"'
+            source = f'{TASK_TABLE} t LEFT JOIN {events} e ON e."task_id" = t."id"'
         else:
             newest = started
             source = f"{TASK_TABLE} t"

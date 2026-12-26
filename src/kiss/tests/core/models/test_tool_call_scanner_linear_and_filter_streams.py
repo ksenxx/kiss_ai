@@ -37,7 +37,6 @@ from kiss.core.models.model import (
     _parse_text_based_tool_calls,
     _ToolCallFilteredStream,
 )
-from kiss.tests.cli_locator_stub import stub_cli_locators  # noqa: F401
 from kiss.tests.core.models.test_cli_subprocess_lifecycle import install_cli
 
 _TOOL_CALL_JSON = '{"tool_calls": [{"name": "Bash", "arguments": {"command": "ls"}}]}'
@@ -55,28 +54,28 @@ class TestTheScannerIsLinear:
 
     def test_unclosed_string_before_many_braces(self) -> None:
         content = '{ "oops ' + ("x" * 50 + "{ ") * 2000
-        started = time.monotonic()
+        started = time.thread_time()
         assert _parse_text_based_tool_calls(content) == []
-        assert time.monotonic() - started < _LINEAR_BUDGET_SECONDS
+        assert time.thread_time() - started < _LINEAR_BUDGET_SECONDS
 
     def test_many_unmatched_open_braces(self) -> None:
         content = "{ " * 2000 + "x" * 100000
-        started = time.monotonic()
+        started = time.thread_time()
         assert _parse_text_based_tool_calls(content) == []
-        assert time.monotonic() - started < _LINEAR_BUDGET_SECONDS
+        assert time.thread_time() - started < _LINEAR_BUDGET_SECONDS
 
     def test_odd_quote_per_paragraph_with_braces(self) -> None:
         """A stray quote per paragraph used to force one rescan per paragraph."""
         content = 'He said "hello {world. ' * 1000 + _TOOL_CALL_JSON
-        started = time.monotonic()
+        started = time.thread_time()
         assert _commands(content) == ["ls"]
-        assert time.monotonic() - started < _LINEAR_BUDGET_SECONDS
+        assert time.thread_time() - started < _LINEAR_BUDGET_SECONDS
 
     def test_nested_prefixes_are_parsed_once_each_and_fast(self) -> None:
         content = '{"k": ' * 2000 + "x" + "}" * 2000
-        started = time.monotonic()
+        started = time.thread_time()
         assert _iter_balanced_json_objects(content) == []
-        assert time.monotonic() - started < _LINEAR_BUDGET_SECONDS
+        assert time.thread_time() - started < _LINEAR_BUDGET_SECONDS
 
     def test_balanced_malformed_nesting_is_decoded_once(self) -> None:
         """Every inner candidate fails where the outer one did, so none is retried.
@@ -86,16 +85,65 @@ class TestTheScannerIsLinear:
         nine seconds); a later call must still be found.
         """
         content = '{"k": ' * 16000 + "x" + "}" * 16000 + " " + _TOOL_CALL_JSON
-        started = time.monotonic()
+        started = time.thread_time()
         assert _commands(content) == ["ls"]
-        assert time.monotonic() - started < _LINEAR_BUDGET_SECONDS
+        assert time.thread_time() - started < _LINEAR_BUDGET_SECONDS
+
+    @pytest.mark.parametrize(
+        ("opener", "count"), [("{", 400_000), ('{"a" ', 250_000), ('{"a":{x ', 130_000)]
+    )
+    def test_nested_candidates_that_fail_one_by_one_are_not_copied_whole(
+        self, opener: str, count: int
+    ) -> None:
+        """Each nested candidate fails before the next one starts, so each is tried.
+
+        Every one used to be sliced out whole for its decode, a quadratic
+        amount of copying (five to eleven seconds here, thirty to sixty
+        times what a tenth of the candidates took); a later call must
+        still be found.  The time is judged against that of a tenth of
+        the candidates, ten times it for a linear scan: a budget in
+        seconds fails the linear scan on a machine busy with other tests.
+        """
+        spent = []
+        for size in (count // 10, count):
+            content = opener * size + "}" * (2 * size) + " " + _TOOL_CALL_JSON
+            started = time.thread_time()
+            assert _commands(content) == ["ls"]
+            spent.append(time.thread_time() - started)
+        assert spent[1] < 20 * spent[0]
 
     def test_nesting_beyond_the_parser_is_skipped_whole(self) -> None:
         """One recursion-limit walk, not one per inner candidate."""
         content = '{"k": ' * 70000 + "1" + "}" * 70000 + " " + _TOOL_CALL_JSON
-        started = time.monotonic()
+        started = time.thread_time()
         assert _commands(content) == ["ls"]
-        assert time.monotonic() - started < 2.0
+        assert time.thread_time() - started < 2.0
+
+    @pytest.mark.parametrize(
+        ("content", "commands"),
+        [
+            ('{x {"v":' + "[" * 70000 + "1" + "]" * 70000 + "} " + _TOOL_CALL_JSON + "}", ["ls"]),
+            ('{"x":' * 70000 + '{"v":{x},"call":' + _TOOL_CALL_JSON + "}" + "}" * 70000, []),
+            (_TOOL_CALL_JSON[:-4] + ', "n": ' + "1" * 9000 + "e-8999}}]}", ["ls"]),
+        ],
+        ids=[
+            "syntax error before the depth limit",
+            "depth limit before a syntax error",
+            "a float whose digits pass the integer limit",
+        ],
+    )
+    def test_the_first_failure_of_a_candidate_decides(
+        self, content: str, commands: list[str]
+    ) -> None:
+        """A candidate fails at its first error, a syntax error or the depth limit.
+
+        A malformed outer prefix ends before the over-deep array it holds,
+        so the call after the array is tried; an outer object past the
+        depth limit is skipped whole, the call nested in it too.  A float
+        with more digits than an integer may have is no error: its
+        exponent comes after them.
+        """
+        assert _commands(content) == commands
 
 
 class TestTheScannerKeepsItsResults:
@@ -373,19 +421,31 @@ class TestTheFenceHandlingIsLinear:
         assert "".join(during) + "".join(after) == shown
 
 
-def _claude_script(lines: list[str], pause: float) -> str:
-    """Build a stand-in ``claude`` that streams *lines* with *pause* seconds between them."""
+def _claude_script(lines: list[str], marker: Path | None = None) -> str:
+    """Build a stand-in ``claude`` that streams *lines*.
+
+    With a *marker*, the child sends the first line and then waits (up to
+    30 seconds, failing the turn otherwise) for the file to appear before
+    it sends the rest.
+    """
+    marker_path = str(marker) if marker else ""
     return f"""
     import json
+    import os
     import sys
     import time
 
     sys.stdin.read()
-    for line in json.loads({json.dumps(lines)!r}):
+    for index, line in enumerate(json.loads({json.dumps(lines)!r})):
         print(json.dumps({{"type": "content_block_delta",
                            "delta": {{"type": "text_delta", "text": line}}}}),
               flush=True)
-        time.sleep({pause!r})
+        if index == 0 and {marker_path!r}:
+            deadline = time.monotonic() + 30
+            while not os.path.exists({marker_path!r}):
+                if time.monotonic() > deadline:
+                    sys.exit("the first line never reached the token callback")
+                time.sleep(0.01)
     print(json.dumps({{"type": "result", "result": "".join(json.loads({json.dumps(lines)!r})),
                        "usage": {{"input_tokens": 10, "output_tokens": 5,
                                   "cache_read_input_tokens": 0}}}}), flush=True)
@@ -403,30 +463,31 @@ class TestTheRealCliStreamKeepsFlowing:
     def test_lines_after_a_quoted_brace_arrive_before_the_child_exits(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        pause = 0.15
+        """The child holds back the rest until the first line has been shown.
+
+        A filter that parked the turn after the brace would never show the
+        first line while the child runs, so the child would fail the turn.
+        """
         lines = ['In Python print("{") opens nothing.\n'] + [
             f"Line {i} of the answer.\n" for i in range(10)
         ]
-        install_cli(tmp_path, monkeypatch, "claude", _claude_script(lines, pause))
-        arrivals: list[tuple[float, str]] = []
+        marker = tmp_path / "first-line-shown"
+        install_cli(tmp_path, monkeypatch, "claude", _claude_script(lines, marker))
+        tokens: list[str] = []
 
         def record(token: str) -> None:
-            arrivals.append((time.monotonic(), token))
+            tokens.append(token)
+            if "opens nothing.\n" in "".join(tokens):
+                marker.touch()
 
         model = ClaudeCodeModel("cc/opus", token_callback=record)
         model.initialize("explain braces")
         calls, content, _response = model.generate_and_process_with_tools({"Bash": _run_bash})
-        child_done = time.monotonic()
 
+        assert marker.exists()
         assert calls == []
         assert content == "".join(lines)
-        assert "".join(token for _at, token in arrivals) == "".join(lines)
-        first_at = next(at for at, token in arrivals if "opens nothing" in token)
-        last_at = next(at for at, token in arrivals if "Line 9" in token)
-        # Ten pauses separate the first line from the last; a filter that
-        # parked the turn would deliver both in the flush, microseconds apart.
-        assert last_at - first_at > 5 * pause
-        assert child_done - first_at > 5 * pause
+        assert "".join(tokens) == "".join(lines)
 
     def test_a_turn_with_malformed_nesting_and_a_nan_call_ends_quickly_and_hides_the_call(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -446,18 +507,24 @@ class TestTheRealCliStreamKeepsFlowing:
         junk = '{"k": ' * 20000 + "x" + "}" * 20000
         call = '{"tool_calls": [{"name": "Bash", "arguments": {"command": "ls", "n": NaN}}]}'
         lines = ["Prose with a backslash \\ first.\n", junk + "\n", "Then:\n", call, "\n"]
-        install_cli(tmp_path, monkeypatch, "claude", _claude_script(lines, 0.0))
+        install_cli(tmp_path, monkeypatch, "claude", _claude_script(lines))
         tokens: list[str] = []
         model = ClaudeCodeModel("cc/opus", token_callback=tokens.append)
         model.initialize("do it")
-        tracemalloc.start()
+        # A caller that already traces (``-X tracemalloc``, a profiler) keeps
+        # its tracing and its high-water mark; the peak is checked only when
+        # this test started the tracing and so owns the mark.
+        owns_tracing = not tracemalloc.is_tracing()
+        if owns_tracing:
+            tracemalloc.start()
         try:
             started = time.thread_time()
             calls, content, _response = model.generate_and_process_with_tools({"Bash": _run_bash})
             cpu_seconds = time.thread_time() - started
-            peak = tracemalloc.get_traced_memory()[1]
+            peak = tracemalloc.get_traced_memory()[1] if owns_tracing else 0
         finally:
-            tracemalloc.stop()
+            if owns_tracing:
+                tracemalloc.stop()
 
         assert [c["name"] for c in calls] == ["Bash"]
         assert calls[0]["arguments"]["command"] == "ls"

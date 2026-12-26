@@ -16,28 +16,35 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
 import pytest
-from websockets.asyncio.client import connect
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.datastructures import Headers
+from websockets.http11 import Request, Response
 
-import kiss.agents.sorcar.persistence as th
 import kiss.core.user_config as vc
 from kiss.server import file_links, web_server
 from kiss.server.web_server import RemoteAccessServer
 from kiss.tests.local_ws import _generate_self_signed_cert
-from kiss.tests.persistence_helpers import close_db
-from kiss.tests.server.conftest import find_free_port, no_verify_ssl
+from kiss.tests.server.conftest import (
+    EntryGate,
+    no_verify_ssl,
+    redirect_persistence,
+    restore_persistence,
+)
 
 _PY_SOURCE = 'def greet(name):\n    return "hello " + name\n'
 
@@ -52,22 +59,39 @@ _HTML_SOURCE = (
 _MD_SOURCE = "# KISS-MD-TITLE\n\nSome **bold** words.\n"
 
 
+def _restore_config_paths(saved: tuple[Path, Path]) -> None:
+    """Point ``user_config`` back at the config dir and file of *saved*."""
+    vc.CONFIG_DIR, vc.CONFIG_PATH = saved
+
+
 class _ServerHarness:
-    """A real RemoteAccessServer running on a background event loop."""
+    """A real RemoteAccessServer running on a background event loop.
+
+    Every acquisition (temp dir, persistence and config redirects, loop
+    thread, executor, server) registers its undo on ``_cleanup`` as soon
+    as it is made, so a construction that fails half-way, and a
+    :meth:`stop` whose first step fails, still undo all of it.
+    """
 
     def __init__(self) -> None:
+        self._cleanup = contextlib.ExitStack()
+        try:
+            self._start()
+        except BaseException:
+            self._cleanup.close()
+            raise
+
+    def _start(self) -> None:
+        """Acquire everything, each undo registered on ``_cleanup`` right after it."""
         # Canonical (symlink-free): the daemon reports paths it has
         # resolved (fileContent/fileSaved, git worktree roots), so a
         # symlinked temp dir (macOS /var -> /private/var) would make
         # the paths tests compare differ from the ones they created.
         self.tmpdir = os.path.realpath(tempfile.mkdtemp(prefix="kiss-content-tab-"))
+        self._cleanup.callback(shutil.rmtree, self.tmpdir, ignore_errors=True)
         tmp = Path(self.tmpdir)
-        self._saved_persistence = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = tmp / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        self._saved_cfg = (vc.CONFIG_DIR, vc.CONFIG_PATH)
+        self._cleanup.callback(restore_persistence, redirect_persistence(tmp))
+        self._cleanup.callback(_restore_config_paths, (vc.CONFIG_DIR, vc.CONFIG_PATH))
         vc.CONFIG_DIR = tmp / "config"
         vc.CONFIG_PATH = vc.CONFIG_DIR / "config.json"
 
@@ -83,57 +107,72 @@ class _ServerHarness:
         certfile = tmp / "cert.pem"
         keyfile = tmp / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
-        self.port = find_free_port()
-        self.base_url = f"https://127.0.0.1:{self.port}"
-        self.ws_url = f"wss://127.0.0.1:{self.port}/ws"
+        # Port 0: the server binds an ephemeral port and records it.
         self.server = RemoteAccessServer(
             host="127.0.0.1",
-            port=self.port,
+            port=0,
             certfile=str(certfile),
             keyfile=str(keyfile),
             url_file=tmp / "remote-url.json",
             local_endpoint_file=tmp / "sorcar-local.json",
             work_dir=str(self.work_dir),
         )
+        self._thread = threading.Thread(target=self._loop_forever, daemon=True)
         self.loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(
-            target=self.loop.run_forever, daemon=True,
-        )
+        self._cleanup.callback(self._stop_loop)  # at once: a failed start closes the loop
         self._thread.start()
-        asyncio.run_coroutine_threadsafe(
-            self.server.start_async(), self.loop,
-        ).result(60)
+        # The worker threads are joined before the loop closes, as
+        # ``asyncio.run`` joins them for the real daemon: work a
+        # connection started in the loop's default executor
+        # (``asyncio.to_thread``, e.g. the Connectors status probe a
+        # page asks for) would otherwise outlive the harness.
+        self._cleanup.callback(self._run_factory, self.loop.shutdown_default_executor)
+        self._cleanup.callback(self._stop_server)
+        self.run(self.server.start_async())
+        self.port = self.server.port
+        self.base_url = f"https://127.0.0.1:{self.port}"
+        self.ws_url = f"wss://127.0.0.1:{self.port}/ws"
 
-    def run(self, coro: Coroutine[Any, Any, dict]) -> dict:
-        """Run *coro* on the server loop and return its result."""
-        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(60)
+    def run[T](self, coro: Coroutine[Any, Any, T]) -> T:
+        """Run *coro* on the server loop and return its result; cancel it after 60 s."""
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        try:
+            return future.result(60)
+        finally:
+            future.cancel()  # a no-op once it finished
+
+    def _run_factory(self, factory: Callable[[], Coroutine[Any, Any, Any]]) -> None:
+        """Run the coroutine *factory* makes on the server loop."""
+        self.run(factory())
+
+    def _stop_server(self) -> None:
+        """Stop the daemon ``server`` is now: a test may have replaced the first one."""
+        self.run(self.server.stop_async())
+
+    def _loop_forever(self) -> None:
+        """The loop thread's body: run the server loop until it is stopped."""
+        self.loop.run_forever()
+
+    def _stop_loop(self) -> None:
+        """Stop the loop and join its thread, when it started, then close the loop.
+
+        A thread that outlives the join raises instead: closing a
+        running loop would raise anyway.
+        """
+        if self._thread.ident is not None:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self._thread.join(timeout=30)
+            if self._thread.is_alive():
+                raise AssertionError("the harness loop thread did not stop within 30 s")
+        self.loop.close()
 
     def stop(self) -> None:
         """Stop the server, join its loop's worker threads, stop the loop, restore the globals.
 
-        The worker threads are joined before the loop closes, as
-        ``asyncio.run`` joins them for the real daemon: work a
-        connection started in the loop's default executor
-        (``asyncio.to_thread``, e.g. the Connectors status probe a
-        page asks for) would otherwise outlive the harness.
+        Every step runs even when an earlier one fails; the failure is
+        raised afterwards.
         """
-        try:
-            try:
-                asyncio.run_coroutine_threadsafe(
-                    self.server.stop_async(), self.loop,
-                ).result(60)
-            finally:
-                asyncio.run_coroutine_threadsafe(
-                    self.loop.shutdown_default_executor(), self.loop,
-                ).result(60)
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self._thread.join(timeout=30)
-            self.loop.close()
-            close_db()
-            th._DB_PATH, th._KISS_DIR = self._saved_persistence
-            vc.CONFIG_DIR, vc.CONFIG_PATH = self._saved_cfg
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self._cleanup.close()
 
 
 @pytest.fixture(scope="module")
@@ -186,21 +225,40 @@ def test_harness_stop_joins_the_work_its_loop_started_in_threads() -> None:
     assert joined.is_set(), "the harness closed its loop over work running in its executor"
 
 
-async def _ws_request(harness: _ServerHarness, payload: dict) -> dict:
-    """Authenticate over wss:// , send *payload*, return the
-    ``fileContent`` reply."""
+async def _recv_type(ws: ClientConnection, reply_type: str) -> dict:
+    """Return the next *reply_type* frame of *ws*, skipping the others, within 30 s."""
+    async with asyncio.timeout(30):
+        while True:
+            msg: dict = json.loads(await ws.recv())
+            if msg.get("type") == reply_type:
+                return msg
+
+
+async def _authed(ws: ClientConnection) -> None:
+    """Authenticate *ws* with the harness's empty password."""
+    await ws.send(json.dumps({"type": "auth", "password": ""}))
+    await _recv_type(ws, "auth_ok")
+
+
+async def _ws_requests(
+    harness: _ServerHarness, payloads: list[dict], reply_type: str,
+) -> list[dict]:
+    """Authenticate over wss://, send every payload on ONE connection,
+    return the *reply_type* replies in order (one per payload)."""
     async with connect(harness.ws_url, ssl=no_verify_ssl()) as ws:
-        await ws.send(json.dumps({"type": "auth", "password": ""}))
-        while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-            if msg.get("type") == "auth_ok":
-                break
-        await ws.send(json.dumps(payload))
-        while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), 30))
-            if msg.get("type") == "fileContent":
-                reply: dict = msg
-                return reply
+        await _authed(ws)
+        replies: list[dict] = []
+        for payload in payloads:
+            await ws.send(json.dumps(payload))
+            replies.append(await _recv_type(ws, reply_type))
+        return replies
+
+
+async def _ws_request(
+    harness: _ServerHarness, payload: dict, reply_type: str = "fileContent",
+) -> dict:
+    """Authenticate over wss://, send *payload*, return its *reply_type* reply."""
+    return (await _ws_requests(harness, [payload], reply_type))[0]
 
 
 def _http_get(
@@ -213,6 +271,21 @@ def _http_get(
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers), exc.read()
+
+
+def _answer_file_link_gated(
+    server: RemoteAccessServer, url: str, gate: EntryGate, answers: list[Response],
+) -> None:
+    """Answer a no-Range GET of the /file/ link *url* on this thread, held by *gate*.
+
+    The gate is this thread's profile hook alone, so no other thread's
+    hook is touched; the answer is appended to *answers*.
+    """
+    sys.setprofile(gate)
+    try:
+        answers.append(server._file_link_response(url, Request(url, Headers())))
+    finally:
+        sys.setprofile(None)
 
 
 class TestOpenFileBackend:
@@ -387,8 +460,20 @@ class TestOpenFileBackend:
                 harness, reply["url"] + "?download=1", {"Accept-Encoding": "gzip"},
             )
             assert (status, headers.get("Content-Encoding"), len(body)) == (200, None, 2_500_000)
+            # An HTML page has a far higher cap (it opens read-only in
+            # the preview frame), but one: past it, it is too large too.
+            page = harness.work_dir / "big.html"
+            with page.open("wb") as f:  # text head, then a hole of zeros
+                f.write(b"<p>" * 4096)
+                f.truncate(web_server._OPEN_PREVIEW_MAX_BYTES + 1)
+            reply = self._request(harness, {"type": "openFile", "path": str(page)})
+            assert (reply["error"], reply["tooLarge"]) == (
+                f"File too large to display: {page}", True,
+            )
+            assert "content" not in reply
         finally:
             big.unlink()
+            (harness.work_dir / "big.html").unlink(missing_ok=True)
 
     def test_video_streams_from_its_file_link(self, harness) -> None:
         """A video's reply carries no bytes but a /file/ link that answers
@@ -440,6 +525,25 @@ class TestOpenFileBackend:
             status, headers, body = _http_get(harness, url, {"Range": "bytes=0-"})
             assert (status, len(body)) == (206, web_server._FILE_LINK_CHUNK_BYTES)
             assert (_http_get(harness, url)[0], reply["noDownload"]) == (413, True)
+            # A file that outgrows the cap between the answer's fstat and
+            # its read is refused too, not read whole: the answer is held
+            # at its first call after the fstat while the file grows.
+            clip.write_bytes(data)
+            url = self._request(harness, {"type": "openFile", "path": str(clip)})["url"]
+            gate = EntryGate(file_links.counts_bytes.__code__)
+            answers: list[Response] = []
+            worker = threading.Thread(
+                target=_answer_file_link_gated, args=(harness.server, url, gate, answers),
+            )
+            worker.start()
+            try:
+                assert gate.reached.wait(30)
+                with clip.open("r+b") as f:
+                    f.truncate(web_server._FILE_LINK_WHOLE_MAX_BYTES + 1)
+            finally:
+                gate.release.set()
+                worker.join(60)
+            assert [answer.status_code for answer in answers] == [413]
             # Only the most recent links are kept.
             for _ in range(file_links.MAX_LINKS):
                 self._request(harness, {"type": "openFile", "path": str(clip)})

@@ -35,8 +35,8 @@ Covered:
 
 import json
 import os
+import select
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -53,18 +53,18 @@ from kiss.tests.scripts.test_install_update_lock import (
     STUB_GIT,
     STUB_UNAME,
     WHITELISTED_TOOLS,
-    _alive,
     _seed_project,
 )
 
-pytest.importorskip("fcntl", reason="POSIX-only: bash install.sh and flock")
+fcntl = pytest.importorskip("fcntl", reason="POSIX-only: bash install.sh and flock")
 
 # ``python`` answers the runtime-home import with KISS_HOME (what the
 # real kiss.core.config does), keeps the remote password of KISS_HOME's
 # config.json or sets it as ``pw-<home name>`` when there is none (the
 # keep-unless-empty rule of the real module) and otherwise runs the real
 # interpreter.  ``kiss-web`` records how it was started and lingers like
-# a daemon until the test kills it.
+# a daemon until its gate opens (KISS_TEST_STOP, or the ``stop`` mark;
+# see :func:`stop_daemons`), its folder is removed or a minute is over.
 STUB_UV = """#!/bin/bash
 case "$1" in
     --version) echo "uv 0.9.0 (test stub)" ;;
@@ -93,7 +93,12 @@ EOF
 echo "$$" >> "$KISS_TEST_MARK_DIR/daemon"
 echo "KISS_HOME=${KISS_HOME:-unset} APP=$0" >> "$KISS_TEST_MARK_DIR/daemon-start"
 pwd >> "$KISS_TEST_MARK_DIR/daemon-pwd"
-exec sleep 60
+stop="${KISS_TEST_STOP:-$KISS_TEST_MARK_DIR/stop}" n=0
+trap 'stop=/' TERM
+while [ ! -e "$stop" ] && [ -d "$KISS_TEST_MARK_DIR" ] && [ $((n += 1)) -le 1200 ]; do
+    sleep 0.05
+done
+echo "$$" >> "$KISS_TEST_MARK_DIR/daemon-exited"
 EOF
         chmod 755 "$app/.venv/bin/python" "$app/.venv/bin/kiss-web"
         ;;
@@ -105,11 +110,13 @@ HOOK = """#!/bin/bash
 echo "KISS_HOME=$KISS_HOME APP=$KISS_APP_DIR" >> "$KISS_TEST_MARK_DIR/hooks"
 """
 
-# The editor CLI (``KISS_CODE_CLI``): records every call; an uninstall
+# The editor CLI (``KISS_CODE_CLI``): records every call (in ``code``, and
+# which editor made it in ``editors``); an uninstall
 # succeeds, removing the extension directories, unless the test leaves a
 # ``code-fails`` mark, when it fails like a CLI with no window to talk to.
 STUB_CODE = """#!/bin/bash
 echo "$*" >> "$KISS_TEST_MARK_DIR/code"
+echo "${0##*/} $1" >> "$KISS_TEST_MARK_DIR/editors"
 [ ! -e "$KISS_TEST_MARK_DIR/code-fails" ] || exit 1
 if [ "$1" = --uninstall-extension ]; then
     /bin/rm -rf "$HOME"/.vscode/extensions/"$2"-* "$HOME"/.vscode-server/extensions/"$2"-*
@@ -145,6 +152,42 @@ NOTICE_UNINSTALL = "Uninstall it from the Extensions view of VS Code (ksenxx.kis
 NOTICE_URL = "Use the web app instead: http://127.0.0.1:8787"
 NOTICE_FILE = "VSCODE-EXTENSION-REMOVED.txt"
 PASSWORD_HINT = "Type it in the web app on another device; it is also shown in Settings."
+
+
+def wait_for_records(path: Path, count: int) -> list[str]:
+    """The records (newline-ended lines) of *path* once it has *count* of them, within 10 s.
+
+    A call the installer detaches lands a moment after the run exits, and
+    its ``echo >> file`` makes the file before it writes the line: a line
+    without its newline yet is not a record.
+    """
+    deadline = time.monotonic() + 10.0
+    while True:
+        records = (path.read_text() if path.exists() else "").split("\n")[:-1]
+        if len(records) >= count:
+            return records
+        assert time.monotonic() < deadline, f"{path} never had {count} records: {records}"
+        time.sleep(0.05)
+
+
+def _pids(path: Path) -> set[str]:
+    """The pids recorded in mark *path* (none when it is missing)."""
+    return set(path.read_text().split()) if path.exists() else set()
+
+
+def stop_daemons(marks: Path, gate: Path) -> None:
+    """Open *gate* to STUB_UV's daemons; wait, 30 s at most, until each has said it exited.
+
+    A daemon records its pid in the ``daemon`` mark and, on its way out,
+    in ``daemon-exited``.  None is signalled: the pid of one that has
+    exited may be a stranger's.  One that has not recorded its pid yet
+    finds the gate open when it gets there.
+    """
+    gate.touch()
+    deadline = time.monotonic() + 30.0
+    while not _pids(marks / "daemon") <= _pids(marks / "daemon-exited"):
+        assert time.monotonic() < deadline, "a stub daemon did not leave at its gate"
+        time.sleep(0.05)
 
 
 class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
@@ -209,20 +252,25 @@ class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
         self.log = self.home / ".kiss" / "install.log"
 
     def tearDown(self) -> None:
-        daemon = self.marks / "daemon"
-        if daemon.exists():
-            for pid in daemon.read_text().split():
-                if _alive(int(pid)):
-                    os.kill(int(pid), signal.SIGKILL)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        try:
+            stop_daemons(self.marks, self.marks / "stop")
+        finally:
+            shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _run(self, extra_env: dict[str, str] | None = None, cwd: Path | None = None) -> str:
-        """Run install.sh non-interactively from *cwd* (the scratch
-        directory by default); return its combined output."""
+    def _run(
+        self,
+        extra_env: dict[str, str] | None = None,
+        cwd: Path | None = None,
+        pass_fds: tuple[int, ...] = (),
+    ) -> str:
+        """Run install.sh non-interactively, as a developer's install, from
+        *cwd* (the scratch directory by default), handing it *pass_fds*;
+        return its combined output."""
         proc = subprocess.run(
-            ["bash", str(self.project / "install.sh"), "--non-interactive"],
+            ["bash", str(self.project / "install.sh"), "--non-interactive", "--dev"],
             cwd=cwd or self.tmp,
             env={**self.env, **(extra_env or {})},
+            pass_fds=pass_fds,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -259,11 +307,7 @@ class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
         waiting for it, so the stub's mark can land a moment after
         ``_run`` (macOS spawns it visibly later than Linux does).
         """
-        deadline = time.monotonic() + 10.0
-        while not self._marks("daemon-start"):
-            self.assertLess(time.monotonic(), deadline, "the daemon was not started")
-            time.sleep(0.05)
-        return self._marks("daemon-start")
+        return self._wait_mark("daemon-start", 1)
 
     def test_brand_homes_get_a_nested_pass_and_the_branded_daemon_is_restarted(self) -> None:
         brandx = self._brand_home("brandx")
@@ -633,11 +677,7 @@ class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
     def _wait_mark(self, name: str, count: int) -> list[str]:
         """The lines of mark *name* once it has *count* of them (a call the
         installer detaches lands a moment after it exits)."""
-        deadline = time.monotonic() + 10.0
-        while len(self._marks(name)) < count:
-            self.assertLess(time.monotonic(), deadline, f"mark {name} never reached {count}")
-            time.sleep(0.05)
-        return self._marks(name)
+        return wait_for_records(self.marks / name, count)
 
     def test_installed_extension_is_uninstalled_and_the_web_app_told(self) -> None:
         # The retired extension's own Update button: a VS Code terminal
@@ -704,11 +744,38 @@ class BrandHomesAndVscodeNoticeTest(unittest.TestCase):
             os.symlink(self.stubs / "code", self.stubs / name)
         ext = self.home / ".vscode" / "extensions" / "ksenxx.kiss-sorcar-2026.10.12"
         ext.mkdir(parents=True)
-        out = self._run({"KISS_SKIP_LAUNCH": "1", "TERM_PROGRAM": "vscode"})
+        # Every process of the run, the detached opens too, inherits the
+        # write end of a pipe (above fds 3 and 9, which install.sh uses):
+        # its EOF says they have all exited, so every record is written.
+        done, inherited = os.pipe()
+        writer = fcntl.fcntl(inherited, fcntl.F_DUPFD, 20)
+        os.close(inherited)
+        try:
+            out = self._run(
+                {"KISS_SKIP_LAUNCH": "1", "TERM_PROGRAM": "vscode"}, pass_fds=(writer,)
+            )
+        finally:
+            os.close(writer)
+        try:
+            ready = select.select([done], [], [], 10.0)[0]
+            self.assertTrue(ready and os.read(done, 1) == b"", "a detached editor did not exit")
+        finally:
+            os.close(done)
         self.assertIn(f"*  {NOTICE_REMOVED}", out)
-        calls = self._wait_mark("code", 5)
-        self.assertEqual(calls[:4], ["--uninstall-extension ksenxx.kiss-sorcar"] * 4)
-        self.assertEqual(calls[4], f"--reuse-window {self.home / '.kiss' / NOTICE_FILE}")
+        # The uninstalls run in order before the one detached open: the
+        # whole lists, so a second open fails.
+        calls = self._marks("code")
+        self.assertEqual(
+            calls,
+            ["--uninstall-extension ksenxx.kiss-sorcar"] * 4
+            + [f"--reuse-window {self.home / '.kiss' / NOTICE_FILE}"],
+        )
+        editors = self._marks("editors")
+        every_editor = ("code", "code-insiders", "cursor", "code-server")
+        self.assertEqual(
+            sorted(editors[:4]), sorted(f"{name} --uninstall-extension" for name in every_editor)
+        )
+        self.assertEqual(editors[4:], ["code --reuse-window"])
         self.assertTrue((self.home / ".kiss" / ".extension-updated").is_file())
 
     def test_no_editor_cli_leaves_the_notice_file_and_flag(self) -> None:

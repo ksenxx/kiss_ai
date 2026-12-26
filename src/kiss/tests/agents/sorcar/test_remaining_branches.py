@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import tempfile
 import threading
 from pathlib import Path
 
@@ -26,26 +25,14 @@ from kiss.agents.sorcar.useful_tools import (
     _truncate_output,
 )
 from kiss.agents.sorcar.web_use_tool import WebUseTool
+from kiss.core.config import DEFAULT_CONFIG
+from kiss.core.models.model import Attachment
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
+from kiss.tests.agents.sorcar.local_model_server import MODEL, finish_body, serve
 
 
-class TestPersistenceBranches:
+class TestPersistenceBranches(TempDbTestBase):
     """Cover remaining branches in persistence.py."""
-
-    def setup_method(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
-        kiss_dir = Path(self._tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved = (th._DB_PATH, th._KISS_DIR)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache()
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        (th._DB_PATH, th._KISS_DIR) = self._saved
-        th._invalidate_chat_context_cache()
-        import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def test_chat_context_text_cache_hits_and_invalidates(self) -> None:
         """_load_chat_context_text caches and is invalidated by writes."""
@@ -149,14 +136,20 @@ class TestUsefulToolsBranches:
         stop = threading.Event()
         done = threading.Event()
         process = subprocess.Popen(
-            [sys.executable, "-c", "pass"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            [sys.executable, "-c", "pass"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
-        process.wait()
+        try:
+            process.wait(timeout=30)
+        finally:
+            process.kill()
+            process.wait()
         done.set()
-        t = threading.Thread(target=_stop_monitor, args=(stop, process, done))
+        t = threading.Thread(target=_stop_monitor, args=([stop], process, done), daemon=True)
         t.start()
         t.join(timeout=5)
         assert not t.is_alive()
+        assert not stop.is_set()
 
 
 class TestSorcarAgentBranches:
@@ -175,22 +168,8 @@ class TestSorcarAgentBranches:
             agent.web_use_tool.close()
 
 
-class TestChatSorcarAgentBranches:
+class TestChatSorcarAgentBranches(TempDbTestBase):
     """Cover remaining branches in chat_sorcar_agent.py."""
-
-    def setup_method(self) -> None:
-        self._tmpdir = tempfile.mkdtemp()
-        kiss_dir = Path(self._tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self._saved = (th._DB_PATH, th._KISS_DIR)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        (th._DB_PATH, th._KISS_DIR) = self._saved
-        import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def test_build_chat_prompt_entry_without_result(self) -> None:
         """build_chat_prompt skips result when entry has no result (line 84->82)."""
@@ -215,36 +194,6 @@ class TestWebUseToolBranches:
         tool._check_for_new_tab()
 
 
-class TestSorcarAgentDockerBranch:
-    """Cover docker_manager truthy branch in _get_tools (lines 64-67)."""
-
-    def test_get_tools_with_docker_manager(self) -> None:
-        """When docker_manager is truthy, DockerTools are used."""
-        agent = SorcarAgent("test")
-
-        class FakeDockerManager:
-            stop_event = None
-
-            def Bash(self, cmd: str, desc: str) -> str:  # noqa: N802
-                return "docker output"
-
-            def run_commands_parallel(self, commands: str) -> str:
-                return "docker parallel output"
-
-            def read_bytes(self, path: str) -> bytes:
-                return b""
-
-        agent.docker_manager = FakeDockerManager()
-        tools = agent._get_tools()
-        assert callable(tools[0])
-        tool_names = [getattr(t, "__name__", getattr(t, "__func__", t).__name__) for t in tools]
-        assert "Read" in tool_names
-        assert "Edit" in tool_names
-        assert "Write" in tool_names
-        if agent.web_use_tool:
-            agent.web_use_tool.close()
-
-
 class TestWebUseToolTruncation:
     """Cover _get_ax_tree truncation branch (line 157)."""
 
@@ -256,7 +205,7 @@ class TestWebUseToolTruncation:
         html_file.write_text(f"<html><body>{buttons}</body></html>")
         tool = WebUseTool(headless=True)
         try:
-            tool.go_to_url(f"file://{html_file}")
+            tool.go_to_url(html_file.resolve().as_uri())
             result = tool._get_ax_tree()
             assert "[truncated]" in result
         finally:
@@ -274,9 +223,11 @@ class TestWebUseToolNewTab:
         )
         tool = WebUseTool(headless=True)
         try:
-            assert '- [1] link "Open New":' in tool.go_to_url(f"file://{html_file}")
-            result = tool.click(1)
-            assert "Error" not in result or "Page:" in result
+            assert '- [1] link "Open New":' in tool.go_to_url(html_file.resolve().as_uri())
+            assert "URL: about:blank" in tool.click(1)
+            tabs = tool.go_to_url("tab:list")
+            assert tabs.startswith("Open tabs (2):"), tabs
+            assert tabs.splitlines()[2].endswith("about:blank (active)"), tabs
         finally:
             tool.close()
 
@@ -292,7 +243,7 @@ class TestWebUseToolEmptyNameLocator:
         )
         tool = WebUseTool(headless=True)
         try:
-            assert tool.go_to_url(f"file://{html_file}").endswith("\n\n- [1] button")
+            assert tool.go_to_url(html_file.resolve().as_uri()).endswith("\n\n- [1] button")
             assert tool.click(1).startswith("Page: pressed\n")
         finally:
             tool.close()
@@ -301,21 +252,96 @@ class TestWebUseToolEmptyNameLocator:
 class TestSorcarAgentAttachmentNoParts:
     """Cover the 'if parts' False branch (line 190->199)."""
 
-    def test_run_with_unknown_attachment_type(self) -> None:
-        """Attachment with unknown mime type produces no parts, so if parts: is False."""
-        from kiss.core.models.model import Attachment
-
-        agent = SorcarAgent("test")
-        try:
-            agent.run(
+    def test_run_with_unknown_attachment_type(self, tmp_path: Path) -> None:
+        """A text attachment is saved and named, without the inline-content instruction."""
+        with serve([finish_body("<p>ok</p>", prompt_tokens=500)]) as (url, requests):
+            result = SorcarAgent("test").run(
                 prompt_template="test task",
-                model_name="nonexistent-model",
-                attachments=[
-                    Attachment(data=b"data", mime_type="text/plain"),
-                ],
+                model_name=MODEL,
+                max_steps=2,
+                max_budget=1.0,
+                model_config={"base_url": url, "api_key": "local"},
+                work_dir=str(tmp_path),
+                use_memory=False,
+                verbose=False,
+                attachments=[Attachment(data=b"data", mime_type="text/plain")],
             )
-        except Exception:
-            pass
+        assert "success: true" in result
+        prompt = json.dumps(requests[0]["messages"])
+        assert "The attached files are saved at: " in prompt
+        assert "User attached" not in prompt
+
+    @pytest.mark.parametrize(
+        ("mime_types", "summary"),
+        [
+            (["image/png"], "1 image(s)"),
+            (["application/pdf"], "1 PDF(s)"),
+            (["image/png", "image/jpeg"], "2 image(s)"),
+            (["image/png", "application/pdf"], "1 image(s), 1 PDF(s)"),
+        ],
+    )
+    def test_run_names_attachment_counts_in_prompt(
+        self, tmp_path: Path, mime_types: list[str], summary: str,
+    ) -> None:
+        """Images and PDFs are counted per kind in the prompt the model receives."""
+        attachments = [Attachment(data=b"x", mime_type=m) for m in mime_types]
+        with serve([finish_body("<p>ok</p>", prompt_tokens=500)]) as (url, requests):
+            SorcarAgent("test").run(
+                prompt_template="test task",
+                model_name=MODEL,
+                max_steps=2,
+                max_budget=1.0,
+                model_config={"base_url": url, "api_key": "local"},
+                work_dir=str(tmp_path),
+                use_memory=False,
+                verbose=False,
+                attachments=attachments,
+            )
+        prompt = json.dumps(requests[0]["messages"])
+        assert f"User attached {summary}. " in prompt
+        assert "The attached files are saved at: " in prompt
+
+    @pytest.mark.parametrize(
+        ("order", "editor_line"),
+        [
+            (False, "The path of the file open in the editor is /src/open.py"),
+            (True, "- File open in the editor: /src/open.py"),
+        ],
+        ids=["no-order-lever", "order-lever"],
+    )
+    def test_image_attachment_keeps_the_editor_context(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        order: bool,
+        editor_line: str,
+    ) -> None:
+        """An attached image leaves the open editor file in the system prompt.
+
+        The editor path goes where the cache-order lever puts it, in the
+        system prompt only; the user message carries the attachment count
+        and where the files are saved.
+        """
+        monkeypatch.setattr(DEFAULT_CONFIG, "cache_prompt_order", order)
+        with serve([finish_body("<p>ok</p>", prompt_tokens=500)]) as (url, requests):
+            SorcarAgent("test").run(
+                prompt_template="test task",
+                model_name=MODEL,
+                max_steps=2,
+                max_budget=1.0,
+                model_config={"base_url": url, "api_key": "local"},
+                work_dir=str(tmp_path),
+                use_memory=False,
+                verbose=False,
+                attachments=[Attachment(data=b"x", mime_type="image/png")],
+                current_editor_file="/src/open.py",
+            )
+        messages = requests[0]["messages"]
+        system = json.dumps([m for m in messages if m["role"] == "system"])
+        user = json.dumps([m for m in messages if m["role"] == "user"])
+        assert editor_line in system and "/src/open.py" not in user
+        assert "User attached 1 image(s). " in user
+        assert "The attached files are saved at: " in user
 
 
 class TestWebUseToolResolveLocatorDuplicateOccurrences:
@@ -335,7 +361,7 @@ class TestWebUseToolResolveLocatorDuplicateOccurrences:
         )
         tool = WebUseTool(headless=True)
         try:
-            tree = tool.go_to_url(f"file://{html_file}")
+            tree = tool.go_to_url(html_file.resolve().as_uri())
             assert tree.endswith('\n\n- button "Submit"\n- [1] button "Submit"'), tree
             assert tool._resolve_locator(1).is_visible()
             assert tool.click(1).startswith("Page: visible twin\n")

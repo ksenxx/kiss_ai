@@ -24,12 +24,14 @@ which is exactly the case nothing else bounds.
 from __future__ import annotations
 
 import math
+import socket
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from functools import partial
 from typing import Any
 
-import httpcore
+import httpcore2
 import httpx
 import openai
 import pytest
@@ -37,16 +39,15 @@ import pytest
 from kiss.core import stop_signal
 from kiss.core.kiss_error import KISSError
 from kiss.core.models.openai_compatible_model import (
-    _ADAPTIVE_TOOL_EFFORT_LOCK,
     OpenAICompatibleModel,
+    _call_into,
     _tool_effort_verdict,
 )
 from kiss.core.models.openai_compatible_model2 import OpenAICompatibleModel2
 from kiss.tests.core.models.openai_sse_harness import Reply, Request, ScriptedOpenAIServer
-from kiss.tests.server.pause import Pause, Pauses
+from kiss.tests.server.pause import Pause, Pauses, noted_on
 
 _MODEL = "gpt-blocking-under-test"
-_STOP_AFTER = 0.3
 # Generous next to the 0.1 s stop poll; far below the 1800 s client timeout.
 _UNWIND_WITHIN = 3.0
 _WORKER_THREAD = "model-blocking-request"
@@ -98,12 +99,16 @@ def _json_reply(path: str) -> dict[str, Any]:
 class _SilentThenPromptGateway:
     """Never answer the first request (not even a status line); answer every later one at once.
 
-    ``release`` lets the fixture free the handler thread parked on the
-    first request when the test is over.
+    ``first_held`` is set once the first request has claimed the held
+    reply (the server logs a request before its reply is chosen, so a
+    Stop on that log could let the next turn's request claim it);
+    ``release`` lets the fixture free the handler thread parked on it
+    when the test is over.
     """
 
     def __init__(self) -> None:
         self.release = threading.Event()
+        self.first_held = threading.Event()
         self._first = True
 
     def __call__(self, request: Request) -> Reply:
@@ -112,6 +117,7 @@ class _SilentThenPromptGateway:
         body = _json_reply(request.path)
         if self._first:
             self._first = False
+            self.first_held.set()
             return Reply(headers_gate=self.release, json_body=body)
         return Reply(json_body=body)
 
@@ -150,50 +156,85 @@ class _StopAsReplyLandsGateway:
         return Reply(json_body=_json_reply(request.path))
 
 
-class _HeldEffortRejectionGateway:
-    """Answer the first request with a 400 ``reasoning_effort`` rejection whose handling is held.
+def _reject_the_tools_probe(request: Request) -> Reply:
+    """Answer a tools request with the 400 the adaptive path retries without the effort.
 
-    The rejection is the one ``_create_chat_completion_adaptive`` retries
-    without the effort.  Its bytes cannot be held back until after the
-    Stop (the abort shuts the socket down, so a later reply never reaches
-    the worker); instead the verdict-cache lock the worker takes right
-    after receiving the 400 is held, which parks the worker between the
-    rejection and its retry.  ``release`` lets the test choose when the
-    retry may proceed.
+    Every other request is answered at once.
+    """
+    if request.body.get("tools"):
+        error = {"error": {"message": "reasoning_effort is not supported with tools"}}
+        return Reply(status=400, json_body=error)
+    return Reply(json_body=_json_reply(request.path))
+
+
+class _WorkerOf:
+    """A :class:`Pause` matcher on :func:`_call_into` noting the worker of the request under *stop*.
+
+    It never pauses: ``thread`` is that worker once it started and
+    ``outcome`` the dict it stores its reply in, so no other request
+    still running (another test's) is mistaken for this one.
+    """
+
+    def __init__(self, stop: threading.Event) -> None:
+        self._stop = stop
+        self.thread: threading.Thread | None = None
+        self.outcome: dict[str, Any] = {}
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        """Note the worker started with *stop*; never pause it."""
+        if frame_locals["stop_event"] is self._stop:
+            self.thread = threading.current_thread()
+            self.outcome = frame_locals["outcome"]
+        return False
+
+    def published(self) -> bool:
+        """Wait at most ``_UNWIND_WITHIN`` for the worker to store a reply; return if it did."""
+        deadline = time.monotonic() + _UNWIND_WITHIN
+        while "response" not in self.outcome and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return "response" in self.outcome
+
+
+def _joined(thread: threading.Thread | None) -> bool:
+    """Join *thread*, if any, for at most ``_UNWIND_WITHIN``; return whether it has ended."""
+    if thread is not None:
+        thread.join(_UNWIND_WITHIN)
+    return thread is None or not thread.is_alive()
+
+
+class _StopSeenOnceTheReplyIsStored(threading.Event):
+    """A stop event the turn's thread sees set only once its request's worker stored the reply.
+
+    The server sets it right before writing the reply, so the turn's
+    thread, woken by the Stop, waits here while ``worker`` (hooked on
+    :func:`_call_into`) receives and stores that reply: the turn always
+    ends with the Stop set and the reply stored, however late the server
+    gets to write it.
     """
 
     def __init__(self) -> None:
-        self.release = threading.Event()
-        self._held = threading.Event()
-        self._first = True
+        super().__init__()
+        self._caller = threading.current_thread()
+        self.worker = _WorkerOf(self)
 
-    def _hold_verdict_lock(self) -> None:
-        """Own the verdict-cache lock until ``release`` fires."""
-        with _ADAPTIVE_TOOL_EFFORT_LOCK:
-            self._held.set()
-            self.release.wait(_UNWIND_WITHIN * 3)
-
-    def __call__(self, request: Request) -> Reply:
-        """Return the 400 (once the lock is held) for the first request, a prompt reply later."""
-        if self._first:
-            self._first = False
-            assert "reasoning_effort" in request.body, "the probe must carry the effort"
-            threading.Thread(target=self._hold_verdict_lock, daemon=True).start()
-            assert self._held.wait(_UNWIND_WITHIN)
-            error = {
-                "error": {
-                    "message": "reasoning_effort is not supported with tools",
-                    "type": "invalid_request_error",
-                }
-            }
-            return Reply(status=400, json_body=error)
-        return Reply(json_body=_json_reply(request.path))
+    def is_set(self) -> bool:
+        """On the turn's thread, once set, wait (bounded) for the worker to store the reply."""
+        if not super().is_set():
+            return False
+        if threading.current_thread() is self._caller:
+            assert self.worker.published(), "the worker never stored the reply the Stop came with"
+        return True
 
 
 class _TimedStop(threading.Event):
-    """A stop event that records when it was set (``set_at``, a monotonic time)."""
+    """A stop event that records when it was set (``set_at``, a monotonic time).
+
+    ``missed`` is True when :func:`_set_when` set it on its fallback
+    because the condition it waited for never held.
+    """
 
     set_at: float | None = None
+    missed = False
 
     def set(self) -> None:
         """Record the time, then set the event."""
@@ -202,9 +243,9 @@ class _TimedStop(threading.Event):
 
 
 def _run_with_stop(
-    call: Callable[[], Any], stop: threading.Event, stop_after: float | None
+    call: Callable[[], Any], stop: threading.Event
 ) -> tuple[BaseException | None, float]:
-    """Run *call* under *stop*, fired *stop_after* seconds in if given; return (error, elapsed).
+    """Run *call* under *stop*; return (error, elapsed).
 
     *elapsed* runs from the Stop when *stop* is a :class:`_TimedStop`
     that fired (how long the request took to reach the server is not
@@ -214,21 +255,29 @@ def _run_with_stop(
     started = time.monotonic()
     error: BaseException | None = None
     try:
-        if stop_after is not None:
-            threading.Timer(stop_after, stop.set).start()
         call()
     except BaseException as caught:  # noqa: BLE001 - the error is the result
         error = caught
     finally:
         stop_signal.set_thread_stop_event(None)
-    if isinstance(stop, _TimedStop) and stop.set_at is not None:
-        started = stop.set_at
+    if isinstance(stop, _TimedStop):
+        assert not stop.missed, "the Stop fired on its fallback: its condition never held"
+        if stop.set_at is not None:
+            started = stop.set_at
     return error, time.monotonic() - started
 
 
 def _worker_threads() -> list[threading.Thread]:
     """Return the live worker threads carrying a blocking model request."""
     return [t for t in threading.enumerate() if t.name == _WORKER_THREAD]
+
+
+def _workers_ended() -> bool:
+    """Wait at most ``_UNWIND_WITHIN`` for those workers to end; return whether they did."""
+    deadline = time.monotonic() + _UNWIND_WITHIN
+    while _worker_threads() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return not _worker_threads()
 
 
 def _stop_when(condition: Callable[[], bool]) -> threading.Event:
@@ -244,66 +293,85 @@ def _stop_when(condition: Callable[[], bool]) -> threading.Event:
     return stop
 
 
-def _set_when(condition: Callable[[], bool], event: threading.Event) -> None:
-    """Set *event* once *condition* holds, polling every 10 ms for at most 10 s."""
+def _set_when(condition: Callable[[], bool], event: _TimedStop) -> None:
+    """Set *event* once *condition* holds, polling every 10 ms; after 10 s set it ``missed``."""
     deadline = time.monotonic() + 10
-    while not condition() and time.monotonic() < deadline:
+    while not (held := condition()) and time.monotonic() < deadline:
         time.sleep(0.01)
+    event.missed = not held
     event.set()
 
 
-def _on_the_worker(_frame_locals: dict[str, Any]) -> bool:
-    """Whether the thread entering a :class:`Pause` hook is the request's worker."""
-    return threading.current_thread().name == _WORKER_THREAD
+class _HeldWorkerOf:
+    """A :class:`Pause` matcher holding the request worker that handles a reply of *server*.
 
+    For a hooked function with a ``response`` argument (building an
+    error, processing a reply).  ``thread`` is that worker, once held; a
+    request to any other server goes on.
+    """
 
-def _first_entry(_frame_locals: dict[str, Any]) -> bool:
-    """A :class:`Pause` matcher: hold the first thread that enters the hooked function."""
-    return True
-
-
-class _WorkerEntry:
-    """A :class:`Pause` matcher that never pauses: ``entered`` is set once the worker enters."""
-
-    def __init__(self) -> None:
-        self.entered = threading.Event()
+    def __init__(self, server: Any) -> None:
+        self._port = httpx.URL(server.base_url).port
+        self.thread: threading.Thread | None = None
 
     def __call__(self, frame_locals: dict[str, Any]) -> bool:
-        """Note the request's worker entering the hooked code, and let it go on."""
-        if _on_the_worker(frame_locals):
-            self.entered.set()
-        return False
+        """Hold (and note) the request worker handling a reply from the server's port."""
+        current = threading.current_thread()
+        if current.name != _WORKER_THREAD or frame_locals["response"].url.port != self._port:
+            return False
+        self.thread = current
+        return True
+
+
+class _ConnectingTo:
+    """A :class:`Pause` matcher holding the connector thread that opens a connection to *port*.
+
+    ``thread`` is that thread, once it entered the hooked connect.
+    """
+
+    def __init__(self, port: int | None) -> None:
+        self._port = port
+        self.thread: threading.Thread | None = None
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        """Hold (and note) the ``model-connect`` thread connecting to the port."""
+        current = threading.current_thread()
+        if current.name != "model-connect" or frame_locals.get("port") != self._port:
+            return False
+        self.thread = current
+        return True
 
 
 def _assert_unwound_promptly(server: Any, error: BaseException | None, elapsed: float) -> None:
     """The pending request was torn down as the user's Stop, within seconds, and not retried."""
     assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
     assert elapsed < _UNWIND_WITHIN, f"Stop took {elapsed:.2f}s to unwind the pending request"
-    deadline = time.monotonic() + _UNWIND_WITHIN
-    while _worker_threads() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not _worker_threads(), "the aborted request is still blocked on its worker thread"
+    assert _workers_ended(), "the aborted request is still blocked on its worker thread"
     assert len(server.requests) == 1, "the SDK retried the request the user stopped"
 
 
 @pytest.fixture
-def silent_server() -> Any:
-    """A scripted server that never answers its first request and answers the rest at once."""
+def silent_gateway() -> Generator[_SilentThenPromptGateway]:
+    """The gateway of ``silent_server``; frees its held request once the test is over."""
     gateway = _SilentThenPromptGateway()
-    with ScriptedOpenAIServer(gateway) as scripted:
-        yield scripted
+    yield gateway
     gateway.release.set()
 
 
+@pytest.fixture
+def silent_server(silent_gateway: _SilentThenPromptGateway) -> Any:
+    """A scripted server that never answers its first request and answers the rest at once."""
+    with ScriptedOpenAIServer(silent_gateway) as scripted:
+        yield scripted
+
+
 def test_chat_completions_text_turn_unwinds_while_the_request_is_pending(
-    silent_server: Any,
+    silent_server: Any, silent_gateway: _SilentThenPromptGateway
 ) -> None:
     """``_stream_text`` without a callback: the Stop interrupts the silent request."""
     model = OpenAICompatibleModel(_MODEL, base_url=silent_server.base_url, api_key="k")
     model.initialize("Say something.")
-    error, elapsed = _run_with_stop(
-        model.generate, _stop_when(lambda: bool(silent_server.requests)), None
-    )
+    error, elapsed = _run_with_stop(model.generate, _stop_when(silent_gateway.first_held.is_set))
     _assert_unwound_promptly(silent_server, error, elapsed)
     assert model.take_partial_usage_response() is None, "nothing arrived, nothing to bill"
     # The transport is still usable: the next turn gets a fresh connection.
@@ -312,34 +380,31 @@ def test_chat_completions_text_turn_unwinds_while_the_request_is_pending(
 
 
 def test_chat_completions_tools_turn_unwinds_while_the_request_is_pending(
-    silent_server: Any,
+    silent_server: Any, silent_gateway: _SilentThenPromptGateway
 ) -> None:
     """The adaptive tools path without a callback is interrupted the same way."""
     model = OpenAICompatibleModel(_MODEL, base_url=silent_server.base_url, api_key="k")
     model.initialize("Use the finish tool.")
     error, elapsed = _run_with_stop(
         lambda: model.generate_and_process_with_tools({}, tools_schema=_TOOLS_SCHEMA),
-        _stop_when(lambda: bool(silent_server.requests)),
-        None,
+        _stop_when(silent_gateway.first_held.is_set),
     )
     _assert_unwound_promptly(silent_server, error, elapsed)
 
 
-def test_responses_turn_unwinds_while_the_request_is_pending(silent_server: Any) -> None:
+def test_responses_turn_unwinds_while_the_request_is_pending(
+    silent_server: Any, silent_gateway: _SilentThenPromptGateway
+) -> None:
     """v2's ``_request_response`` without a callback is interrupted the same way."""
     model = OpenAICompatibleModel2(_MODEL, base_url=silent_server.base_url, api_key="k")
     model.initialize("Say something.")
-    error, elapsed = _run_with_stop(
-        model.generate, _stop_when(lambda: bool(silent_server.requests)), None
-    )
+    error, elapsed = _run_with_stop(model.generate, _stop_when(silent_gateway.first_held.is_set))
     _assert_unwound_promptly(silent_server, error, elapsed)
     assert model.generate()[0] == "late but complete"
     assert len(silent_server.requests) == 2
 
 
-def test_a_stop_while_the_connection_is_set_up_never_sends_the_request(
-    silent_server: Any,
-) -> None:
+def test_a_stop_while_the_connection_is_set_up_never_sends_the_request() -> None:
     """A Stop that lands before the request's connection is up: the request never goes out.
 
     The request's TCP connect is held at its entry (as a slow address
@@ -349,20 +414,27 @@ def test_a_stop_while_the_connection_is_set_up_never_sends_the_request(
     pool the abort walked; the backend closes it with nothing written
     on it, so the provider never sees (nor bills) the stopped request
     and the worker ends at once instead of waiting on the provider until
-    the client timeout.
+    the client timeout.  The provider is a bare listener, so the test
+    reads what arrives on that late connection itself.
     """
-    model = OpenAICompatibleModel2(_MODEL, base_url=silent_server.base_url, api_key="k")
-    model.initialize("Say something.")
-    with Pause(httpcore.SyncBackend.connect_tcp.__code__, _first_entry) as connecting:
-        error, _elapsed = _run_with_stop(
-            model.generate, _stop_when(connecting.paused.is_set), None
-        )
-    assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
-    deadline = time.monotonic() + _UNWIND_WITHIN
-    while _worker_threads() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not _worker_threads(), "the stopped request's worker still waits on the provider"
-    assert silent_server.requests == [], "the stopped request reached the provider"
+    with socket.create_server(("127.0.0.1", 0)) as provider:
+        provider.settimeout(_UNWIND_WITHIN)
+        port = provider.getsockname()[1]
+        model = OpenAICompatibleModel2(_MODEL, base_url=f"http://127.0.0.1:{port}/v1", api_key="k")
+        model.initialize("Say something.")
+        connector = _ConnectingTo(port)
+        with Pause(httpcore2.SyncBackend.connect_tcp.__code__, connector) as connecting:
+            error, _elapsed = _run_with_stop(model.generate, _stop_when(connecting.paused.is_set))
+        assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
+        assert _workers_ended(), "the stopped request's worker still waits on the provider"
+        # The released connector opens its late connection and closes it unused.
+        assert connector.thread is not None
+        connector.thread.join(_UNWIND_WITHIN)
+        assert not connector.thread.is_alive(), "the abandoned connect never ended"
+        late, _address = provider.accept()
+        with late:
+            late.settimeout(_UNWIND_WITHIN)
+            assert late.recv(1) == b"", "the stopped request reached the provider"
 
 
 def _ignore_token(_token: str) -> None:
@@ -391,7 +463,7 @@ def test_a_turn_stopped_before_its_request_is_dispatched_sends_nothing(
             token_callback=_ignore_token if streamed else None,
         )
         model.initialize("Say something.")
-        error, _elapsed = _run_with_stop(model.generate, stop, None)
+        error, _elapsed = _run_with_stop(model.generate, stop)
     assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
     assert server.requests == [], "the stopped turn's request was sent"
     assert model.take_partial_usage_response() is None, "nothing was sent, nothing to bill"
@@ -407,7 +479,7 @@ def test_a_stop_landing_with_the_reply_is_still_a_stop() -> None:
     with ScriptedOpenAIServer(_StopAsReplyLandsGateway(stop)) as server:
         model = OpenAICompatibleModel(_MODEL, base_url=server.base_url, api_key="k")
         model.initialize("Say something.")
-        error, _elapsed = _run_with_stop(model.generate, stop, None)
+        error, _elapsed = _run_with_stop(model.generate, stop)
         assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
         assert len(server.requests) == 1
         billed = model.take_partial_usage_response()
@@ -418,40 +490,44 @@ def test_a_stop_landing_with_the_reply_is_still_a_stop() -> None:
 def test_a_reply_landing_as_the_stop_wakes_the_waiter_is_billed() -> None:
     """The reply written the instant the Stop fires is recorded for the usage drain.
 
-    The server sets the Stop and writes the reply right after it, so the
-    worker stores the reply while the waiting thread is waking up.  The
-    turn is still a Stop, but the provider billed the reply, so it must
-    come back from ``take_partial_usage_response`` instead of being
-    dropped by a waiter that never looked at the finished worker.
+    The server sets the Stop and writes the reply right after it; the
+    waiting thread sees the Stop only once the worker stored the reply
+    (:class:`_StopSeenOnceTheReplyIsStored`).  The turn is still a Stop,
+    but the provider billed the reply, so it must come back from
+    ``take_partial_usage_response`` instead of being dropped by a waiter
+    that never looked at the finished worker.
     """
-    stop = threading.Event()
+    stop = _StopSeenOnceTheReplyIsStored()
     with ScriptedOpenAIServer(_StopAsReplyLandsGateway(stop)) as server:
         model = OpenAICompatibleModel(_MODEL, base_url=server.base_url, api_key="k")
         model.initialize("Say something.")
-        error, _elapsed = _run_with_stop(model.generate, stop, None)
+        try:
+            with Pause(_call_into.__code__, stop.worker):
+                error, _elapsed = _run_with_stop(model.generate, stop)
+        finally:
+            assert _joined(stop.worker.thread), "the worker that stored the reply is still around"
         assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
         assert len(server.requests) == 1
-        assert not _worker_threads(), "the worker that stored the reply is still around"
         billed = model.take_partial_usage_response()
         assert billed is not None, "the reply that landed with the Stop was billed but lost"
         assert model.extract_input_output_token_counts_from_response(billed)[0] == 5
 
 
+@pytest.mark.usefixtures("clean_verdicts")
 def test_an_abandoned_adaptive_probe_never_retries_through_the_next_turns_client() -> None:
     """A stopped tools turn whose 400 is handled later does not re-send itself.
 
     The adaptive tools path probes with ``reasoning_effort`` attached and
     retries once without it when the endpoint answers 400.  Here the
-    worker is parked on the 400 until after the Stop unwound the turn and
-    the next turn built a fresh client: the abandoned worker must not run
-    its retry through that client, so the server sees the probe, the
-    next turn and nothing else.  The Stop lands once the worker holds
-    the 400 (it builds the SDK's status error), not merely once the
-    server got the probe: a Stop before the 400 arrives would skip the
-    rejection path this test is about.
+    worker is held as it builds the 400's error until after the Stop
+    unwound the turn and the next turn built a fresh client: the
+    abandoned worker must not run its retry through that client, so the
+    server sees the probe, the next turn and nothing else.  The Stop
+    lands once the worker holds the 400, not merely once the server got
+    the probe: a Stop before the 400 arrives would skip the rejection
+    path this test is about.
     """
-    gateway = _HeldEffortRejectionGateway()
-    with ScriptedOpenAIServer(gateway) as server:
+    with ScriptedOpenAIServer(_reject_the_tools_probe) as server:
         model = OpenAICompatibleModel(
             _MODEL,
             base_url=server.base_url,
@@ -459,32 +535,30 @@ def test_an_abandoned_adaptive_probe_never_retries_through_the_next_turns_client
             model_config={"reasoning_effort": "high"},
         )
         model.initialize("Use the finish tool.")
-        rejected = _WorkerEntry()
-        with Pause(openai.APIStatusError.__init__.__code__, rejected):
-            error, elapsed = _run_with_stop(
-                lambda: model.generate_and_process_with_tools({}, tools_schema=_TOOLS_SCHEMA),
-                _stop_when(rejected.entered.is_set),
-                None,
-            )
-        assert rejected.entered.is_set(), "the worker never got the 400"
-        assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
-        assert elapsed < _UNWIND_WITHIN
-        assert len(server.requests) == 1
-        # The next turn rebuilds the client and completes normally.
-        assert model.generate()[0] == "late but complete"
-        assert len(server.requests) == 2
-        # Now the stopped turn's worker gets to act on its 400.
-        gateway.release.set()
-        deadline = time.monotonic() + _UNWIND_WITHIN
-        while _worker_threads() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not _worker_threads(), "the abandoned probe is still running"
+        probe = _HeldWorkerOf(server)
+        try:
+            with Pause(openai.APIStatusError.__init__.__code__, probe) as held:
+                error, elapsed = _run_with_stop(
+                    lambda: model.generate_and_process_with_tools({}, tools_schema=_TOOLS_SCHEMA),
+                    _stop_when(held.paused.is_set),
+                )
+                assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
+                assert elapsed < _UNWIND_WITHIN
+                assert len(server.requests) == 1
+                # The next turn rebuilds the client and completes normally.
+                assert model.generate()[0] == "late but complete"
+                assert len(server.requests) == 2
+        finally:
+            # Leaving the Pause, even on a failure, lets the stopped turn's
+            # worker act on its 400: it ends before the verdicts are restored.
+            assert _joined(probe.thread), "the abandoned probe is still running"
         assert len(server.requests) == 2, "the stopped turn retried through the next turn's client"
         assert all("reasoning_effort" in r.body for r in server.requests if r.body.get("tools")), (
             "a retry without the effort was sent"
         )
 
 
+@pytest.mark.usefixtures("clean_verdicts")
 def test_an_abandoned_probe_records_its_verdict_under_its_own_endpoint() -> None:
     """A stopped probe's 400 is a verdict on the endpoint it was sent to, not the next one.
 
@@ -508,18 +582,18 @@ def test_an_abandoned_probe_records_its_verdict_under_its_own_endpoint() -> None
         model.initialize("Use the finish tool.")
         # The worker is held as it builds the 400's error, before the
         # adaptive wrapper acts on it.
-        with Pause(openai.APIStatusError.__init__.__code__, _on_the_worker) as held:
-            error, _elapsed = _run_with_stop(
-                lambda: model.generate_and_process_with_tools({}, tools_schema=_TOOLS_SCHEMA),
-                _stop_when(held.paused.is_set),
-                None,
-            )
-            assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
-            model.base_url = new.base_url
-        deadline = time.monotonic() + _UNWIND_WITHIN
-        while _worker_threads() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not _worker_threads(), "the abandoned probe is still running"
+        probe = _HeldWorkerOf(old)
+        try:
+            with Pause(openai.APIStatusError.__init__.__code__, probe) as held:
+                error, _elapsed = _run_with_stop(
+                    lambda: model.generate_and_process_with_tools({}, tools_schema=_TOOLS_SCHEMA),
+                    _stop_when(held.paused.is_set),
+                )
+                assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
+                model.base_url = new.base_url
+        finally:
+            # Also on a failure: the probe ends before the verdicts are restored.
+            assert _joined(probe.thread), "the abandoned probe is still running"
         assert _tool_effort_verdict((old.base_url, model._api_model_name)) is False
         assert _tool_effort_verdict((new.base_url, model._api_model_name)) is None
         model.generate_and_process_with_tools({}, tools_schema=_TOOLS_SCHEMA)
@@ -544,7 +618,7 @@ def test_a_turn_nobody_stopped_still_completes() -> None:
     with ScriptedOpenAIServer(_StopAsReplyLandsGateway(threading.Event())) as server:
         model = OpenAICompatibleModel(_MODEL, base_url=server.base_url, api_key="k")
         model.initialize("Say something.")
-        error, _elapsed = _run_with_stop(model.generate, threading.Event(), None)
+        error, _elapsed = _run_with_stop(model.generate, threading.Event())
         assert error is None, f"the unstopped turn failed: {error!r}"
         assert model.conversation[-1]["content"] == "late but complete"
         assert model.take_partial_usage_response() is None
@@ -589,15 +663,12 @@ def test_a_trickling_reply_is_cut_at_the_request_deadline(
                 except BaseException as caught:  # noqa: BLE001 - the error is the result
                     error = caught
             else:
-                error, _ = _run_with_stop(model.generate, stop, None)
+                error, _ = _run_with_stop(model.generate, stop)
             elapsed = time.monotonic() - started
             assert isinstance(error, TimeoutError) and "exceeded" in str(error), repr(error)
             assert timeout <= elapsed < cut_by, f"the trickling request ran {elapsed:.2f}s"
             assert server.client_disconnected.wait(_UNWIND_WITHIN), "the cut request kept reading"
-            deadline = time.monotonic() + _UNWIND_WITHIN
-            while _worker_threads() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert not _worker_threads(), "the cut request is still blocked on its worker thread"
+            assert _workers_ended(), "the cut request is still blocked on its worker thread"
             assert model.take_partial_usage_response() is None, "nothing arrived, nothing to bill"
         assert len(server.requests) == 2, "the SDK retried the cut request"
     gateway.release.set()
@@ -632,7 +703,7 @@ def test_a_timeout_that_gives_no_finite_deadline_is_refused(streamed: bool, read
 
 
 class _ReplyStoredInTheStopCheck:
-    """A :class:`Pause` matcher that never pauses: it lets the worker *held* store its reply.
+    """A :class:`Pause` matcher that never pauses: it lets *worker*, held by *held*, go on.
 
     The turn's own thread enters ``stop_signal.stop_requested`` between
     ``_blocking_request``'s look for a billed reply and its decision on
@@ -640,8 +711,9 @@ class _ReplyStoredInTheStopCheck:
     its reply and ended before the check returns (``stored``).
     """
 
-    def __init__(self, held: Pause) -> None:
+    def __init__(self, held: Pause, worker: _HeldWorkerOf) -> None:
         self._held = held
+        self._worker = worker
         self._caller = threading.current_thread()
         self.stored = False
 
@@ -649,10 +721,7 @@ class _ReplyStoredInTheStopCheck:
         """Release the held worker and wait for it to end; never pause the caller."""
         if threading.current_thread() is self._caller and self._held.paused.is_set():
             self._held.release()
-            deadline = time.monotonic() + _UNWIND_WITHIN
-            while _worker_threads() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.stored = not _worker_threads()
+            self.stored = _joined(self._worker.thread)
         return False
 
 
@@ -673,13 +742,47 @@ def test_a_reply_stored_after_the_request_was_given_up_is_not_handed_out_unbille
             _MODEL, base_url=server.base_url, api_key="k", model_config={"timeout": 0.3}
         )
         model.initialize("Say something.")
-        held = Pause(openai.OpenAI._process_response.__code__, _on_the_worker)
-        check = _ReplyStoredInTheStopCheck(held)
-        with Pauses(held, Pause(stop_signal.stop_requested.__code__, check)):
-            with pytest.raises(TimeoutError, match="exceeded"):
-                model.generate()
+        worker = _HeldWorkerOf(server)
+        held = Pause(openai.OpenAI._process_response.__code__, worker)
+        check = _ReplyStoredInTheStopCheck(held, worker)
+        try:
+            with Pauses(held, Pause(stop_signal.stop_requested.__code__, check)):
+                with pytest.raises(TimeoutError, match="exceeded"):
+                    model.generate()
+        finally:
+            assert _joined(worker.thread), "the request's worker never ended"
         assert check.stored, "the reply was not stored inside the caller's stop check"
         assert len(server.requests) == 1
+
+
+class _GraceJoinOf:
+    """A :class:`Pause` matcher on ``Thread.join`` marking the waiter's join after the abort.
+
+    It never pauses.  Once the waiter (the thread that built it) entered
+    the abort (``aborted``), its next join of *worker*'s thread is the
+    grace join that keeps a reply landing during the abort: there it lets
+    the held worker go (``go``) and waits until that worker stored its
+    reply (``reached``).
+    """
+
+    def __init__(self, worker: _WorkerOf) -> None:
+        self.worker = worker
+        self.aborted = threading.Event()
+        self.go = threading.Event()
+        self.reached = False
+        self._caller = threading.current_thread()
+
+    def __call__(self, frame_locals: dict[str, Any]) -> bool:
+        """At the waiter's first join of the worker after the abort, release it and wait."""
+        if (
+            threading.current_thread() is self._caller
+            and self.aborted.is_set()
+            and frame_locals["self"] is self.worker.thread
+            and not self.go.is_set()
+        ):
+            self.go.set()
+            self.reached = self.worker.published()
+        return False
 
 
 def test_a_reply_landing_as_the_abort_runs_is_billed() -> None:
@@ -692,31 +795,42 @@ def test_a_reply_landing_as_the_abort_runs_is_billed() -> None:
     waiter only looked at the outcome when the worker had already exited.
     """
     model = OpenAICompatibleModel(_MODEL, base_url="http://127.0.0.1:9", api_key="k")
-    aborted = threading.Event()
-    original_abort = model._abort_pending_request
-
-    def abort_then_let_the_reply_land() -> None:
-        original_abort()
-        aborted.set()
-
     reply = object()
+    stop = threading.Event()
+    grace = _GraceJoinOf(_WorkerOf(stop))
 
     def create(**_kwargs: Any) -> Any:
-        assert aborted.wait(_UNWIND_WITHIN), "the Stop never aborted the pending request"
+        # The Stop lands while the request is out, on the running worker,
+        # which has the reply in hand once the waiter has aborted the client.
+        stop.set()
+        assert grace.go.wait(_UNWIND_WITHIN), "the waiter never joined the worker after the abort"
         return reply
 
-    model._abort_pending_request = abort_then_let_the_reply_land  # type: ignore[method-assign]
-    error, elapsed = _run_with_stop(
-        lambda: model._blocking_request(create, {}), threading.Event(), _STOP_AFTER
+    hooks = Pauses(
+        Pause(_call_into.__code__, grace.worker),
+        Pause(
+            OpenAICompatibleModel._abort_pending_request.__code__,
+            partial(noted_on, threading.current_thread(), grace.aborted),
+        ),
+        Pause(threading.Thread.join.__code__, grace),
     )
+    try:
+        with hooks:
+            error, elapsed = _run_with_stop(lambda: model._blocking_request(create, {}), stop)
+    finally:
+        grace.go.set()
+        assert _joined(grace.worker.thread), "the request's worker never ended"
     assert isinstance(error, KeyboardInterrupt), f"the stopped turn returned {error!r}"
     assert elapsed < _UNWIND_WITHIN
+    assert grace.reached, "the reply was not stored during the join after the abort"
     assert model.take_partial_usage_response() is reply, (
         "the reply that landed as the abort ran was billed but lost"
     )
 
 
-def test_a_stopped_delegated_responses_turn_leaves_a_usable_client(silent_server: Any) -> None:
+def test_a_stopped_delegated_responses_turn_leaves_a_usable_client(
+    silent_server: Any, silent_gateway: _SilentThenPromptGateway
+) -> None:
     """Stopping a tools turn delegated to the Responses API does not poison the next turn.
 
     The delegate sends through this model's own SDK client.  The abort
@@ -734,8 +848,7 @@ def test_a_stopped_delegated_responses_turn_leaves_a_usable_client(silent_server
     model.initialize("Use the finish tool.")
     error, elapsed = _run_with_stop(
         lambda: model.generate_and_process_with_tools({}, tools_schema=_TOOLS_SCHEMA),
-        _stop_when(lambda: bool(silent_server.requests)),
-        None,
+        _stop_when(silent_gateway.first_held.is_set),
     )
     _assert_unwound_promptly(silent_server, error, elapsed)
     assert silent_server.requests[0].path == "/v1/responses", "the turn was not delegated"
@@ -775,9 +888,7 @@ def test_a_delegated_reply_kept_at_the_deadline_leaves_a_usable_client() -> None
 
         def land_the_reply_then_abort() -> None:
             gateway.release.set()
-            deadline = time.monotonic() + _UNWIND_WITHIN
-            while _worker_threads() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            _workers_ended()
             abort()
 
         delegate._abort_pending_request = land_the_reply_then_abort  # type: ignore[method-assign]
@@ -808,15 +919,12 @@ def test_a_reply_stored_before_a_forced_interrupt_is_billed() -> None:
 
     class _InterruptedPoll(threading.Event):
         def is_set(self) -> bool:
-            if not _worker_threads():  # the look before the request is dispatched
+            if worker.thread is None:  # the look before the request is dispatched
                 return False
-            # Let the worker finish (it stores the reply and exits), then
-            # interrupt the waiter in its poll.
+            # Let the worker store the reply, then interrupt the waiter in
+            # its poll.
             waiting.set()
-            deadline = time.monotonic() + _UNWIND_WITHIN
-            while _worker_threads() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert not _worker_threads(), "the worker never stored its reply"
+            assert worker.published(), "the worker never stored its reply"
             raise KeyboardInterrupt
 
     def create(**_kwargs: Any) -> Any:
@@ -824,15 +932,16 @@ def test_a_reply_stored_before_a_forced_interrupt_is_billed() -> None:
         return reply
 
     model = OpenAICompatibleModel(_MODEL, base_url="http://127.0.0.1:9", api_key="k")
-    stop_signal.set_thread_stop_event(_InterruptedPoll())
+    poll = _InterruptedPoll()
+    worker = _WorkerOf(poll)
+    stop_signal.set_thread_stop_event(poll)
     try:
-        with pytest.raises(KeyboardInterrupt):
+        with Pause(_call_into.__code__, worker), pytest.raises(KeyboardInterrupt):
             model._blocking_request(create, {})
     finally:
         stop_signal.set_thread_stop_event(None)
-    deadline = time.monotonic() + _UNWIND_WITHIN
-    while _worker_threads() and time.monotonic() < deadline:
-        time.sleep(0.05)
+        waiting.set()
+        assert _joined(worker.thread), "the request's worker never ended"
     assert model.take_partial_usage_response() is reply, (
         "the reply stored before the forced interrupt was billed but lost"
     )

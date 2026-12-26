@@ -28,6 +28,7 @@ into them, and :func:`load_api_keys` imports the machine's store only.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
 import math
@@ -45,7 +46,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from kiss.core import config as config_module
-from kiss.core import key_store, model_access, user_context
+from kiss.core import key_store, model_access, singularity, user_context
 from kiss.core.brand import HOME_DIR
 from kiss.core.config import (
     DEFAULT_MAX_BUDGET,
@@ -53,6 +54,7 @@ from kiss.core.config import (
     _env_flag,
     kiss_home,
     machine_home,
+    machine_path,
 )
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.locked import locked_call
@@ -108,8 +110,13 @@ def _config_dir() -> Path:
 
 def _config_path() -> Path:
     """Return the ``config.json`` path: test override or lazy resolution."""
-    override = globals().get("CONFIG_PATH")
-    return override if override is not None else _config_dir() / "config.json"
+    overrides = globals()
+    path: Path | None = overrides.get("CONFIG_PATH")
+    if path is not None:
+        return path
+    if overrides.get("CONFIG_DIR") is not None:
+        return _config_dir() / "config.json"
+    return machine_path("config.json")
 
 
 def __getattr__(name: str) -> Path:
@@ -132,6 +139,11 @@ DEFAULTS: dict[str, Any] = {
     # Settings panel.  Empty: no password, so the daemon admits
     # loopback clients only.
     "remote_password": "",
+    # A hosted machine (one that other people sign in to): the pages of
+    # everybody but its owner show no Update or Reset Server control.
+    # The daemon refuses those, and reboots, to a non-owner on every
+    # machine.  Set in config.json only.
+    "hosted_machine": False,
     # Pre-run task classification (kiss.agents.sorcar.task_classifier):
     # one model call (a decisions model, or a single-call KISSAgent on
     # the run's model) decides is_simple (lite system prompt).
@@ -384,8 +396,10 @@ def _read_stored_config(cfg_path: Path, strict: bool = False) -> dict[str, Any]:
     so both agree on what "unreadable" means: a missing file, an
     ``OSError``, or any ``ValueError`` from decoding — invalid JSON
     (``json.JSONDecodeError``) and invalid UTF-8 (``UnicodeDecodeError``)
-    alike.  The file is user-editable, so both kinds of junk happen; a
-    top-level value that is not a JSON object is ignored too.
+    alike — and a file nested deeper than JSON is decoded
+    (``RecursionError``).  The file is user-editable, so every kind of
+    junk happens; a top-level value that is not a JSON object is ignored
+    too.
 
     With *strict*, an ``OSError`` other than a missing file (a
     ``PermissionError`` on a chmod-000 file, an I/O error) propagates:
@@ -396,16 +410,32 @@ def _read_stored_config(cfg_path: Path, strict: bool = False) -> dict[str, Any]:
     read's ``FileNotFoundError`` alone, never by an existence precheck:
     ``Path.exists()`` answers ``False`` for a link into a directory the
     process may not traverse, and that file is unreadable, not absent.
-    A named pipe or a device at *cfg_path* is unreadable too, and is not
-    opened to be read: a pipe nobody writes to held the reader, and the
-    writer with the settings lock, for good.
+    A named pipe or a device at *cfg_path* is unreadable too; it is
+    opened without waiting and nothing is read of it: a pipe nobody
+    writes to held the reader, and the writer with the settings lock,
+    for good.
+
+    Where several users work on this machine (the private package), a
+    file that another of them can write would set every setting of the
+    owner's.  So a *cfg_path* that is a link, or that is not the
+    machine's settings file itself (the file its link names, which a
+    writer reads), is unreadable too where the private package says so
+    (``multiuser.project_files.settings_refusal``): a
+    ``PermissionError`` with its sentence.  It is asked once the bytes
+    are read: a place that is nobody else's then held nothing of
+    theirs when it was read.  The settings file in the machine home
+    costs one ``lstat``.
     """
     try:
         # Waits out a concurrent ``save_config`` replace on Windows, so
         # the reader does not fall back to an empty config mid-swap.
         raw = read_bytes_waiting_for_writer(cfg_path, regular_only=True)
+        if cfg_path.is_symlink() or cfg_path != _config_path():
+            private = singularity.module("multiuser.project_files")
+            if private is not None and (refusal := private.settings_refusal(str(cfg_path))):
+                raise PermissionError(refusal)
         stored = json.loads(raw.decode("utf-8"))
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RecursionError) as exc:
         if strict and isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
             raise
         logger.debug("Failed to read config %s", cfg_path, exc_info=True)
@@ -683,7 +713,7 @@ def _save_config_locked(
 MAX_RECENT_WORK_DIRS = 30
 
 
-def recent_work_dirs() -> list[dict[str, Any]]:
+def recent_work_dirs(stored: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Return the working directories opened so far, most recent first.
 
     Read from the ``recent_work_dirs`` key of ``config.json`` (written
@@ -692,8 +722,15 @@ def recent_work_dirs() -> list[dict[str, Any]]:
     directory was last adopted as a working directory.  Entries whose
     directory no longer exists, and malformed entries from a hand-edited
     file, are skipped.
+
+    Args:
+        stored: The settings a caller has just read (:func:`load_config`),
+            which then holds the key as the file does; ``None`` reads
+            the file.
     """
-    return _parse_recent_work_dirs(_read_stored_config(_config_path()))
+    if stored is None:
+        stored = _read_stored_config(_config_path())
+    return _parse_recent_work_dirs(stored)
 
 
 def _parse_recent_work_dirs(stored: dict[str, Any]) -> list[dict[str, Any]]:
@@ -756,6 +793,45 @@ def record_recent_work_dir(path: str, extra: dict[str, Any] | None = None) -> No
         locked_call(
             _config_lock, _save_config_locked, sanitize_config(extra or {}), False, recent
         )
+
+
+def replace_work_dir(path: str, replacing: str) -> bool:
+    """Store *path* as ``work_dir``, as :func:`record_recent_work_dir` does, unless it was moved.
+
+    For an adoption decided on an earlier look at the work folder
+    (*replacing*): a folder that this or another daemon on this
+    ``KISS_HOME`` stored since is kept.  The stored value is compared
+    in the locked write that replaces it.
+
+    Args:
+        path: The directory to adopt.
+        replacing: The work folder the adoption was decided on.
+
+    Returns:
+        False when the stored ``work_dir`` names a folder other than
+        *replacing* and *path*; nothing was written then.
+
+    Raises:
+        TimeoutError: another process held ``.config.lock`` for longer
+            than :data:`_LOCK_TIMEOUT_S`; nothing was written.
+        OSError: ``config.json`` exists but could not be read; nothing
+            was written.
+    """
+    return bool(locked_call(
+        _config_lock, _save_config_locked, {}, False,
+        path if os.path.isdir(path) else None,
+        change=functools.partial(_work_dir_unless_moved, path, replacing),
+    ))
+
+
+def _work_dir_unless_moved(path: str, replacing: str, stored: dict[str, Any]) -> dict[str, Any]:
+    """Return the ``work_dir`` entry *path*; none when *stored* names a folder but *replacing*."""
+    folder = stored.get("work_dir")
+    if isinstance(folder, str) and folder and os.path.normpath(folder) not in {
+        os.path.normpath(replacing), os.path.normpath(path),
+    }:
+        return {}
+    return {"work_dir": path}
 
 
 def _fold_default_work_dir_locked() -> None:
@@ -2713,7 +2789,9 @@ def build_model_config(cfg: dict[str, Any]) -> dict[str, Any] | None:
         A model_config dict with ``base_url`` and optionally
         ``extra_headers``, or ``None`` if no custom endpoint is set, or
         the caller is a guest it is not shared with
-        (:func:`kiss.core.model_access.custom_model_usable`).
+        (:func:`kiss.core.model_access.custom_model_usable`).  What a
+        guest is returned is the owner's, lent from here on
+        (:func:`kiss.core.user_context.handed_out`).
     """
     endpoint = cfg.get("custom_endpoint", "")
     if not endpoint or not model_access.custom_model_usable(_custom_endpoint_name(endpoint)):
@@ -2725,7 +2803,7 @@ def build_model_config(cfg: dict[str, Any]) -> dict[str, Any] | None:
     headers = _parse_custom_headers(cfg.get("custom_headers", ""))
     if headers:
         result["extra_headers"] = headers
-    return result
+    return user_context.handed_out(result)
 
 
 def load_api_keys_readonly() -> None:

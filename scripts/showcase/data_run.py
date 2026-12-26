@@ -23,14 +23,15 @@ import os
 import subprocess
 import sys
 import tempfile
-from functools import lru_cache
+import zlib
+from functools import cache
 from html import escape
 from itertools import pairwise
-from operator import itemgetter
+from operator import attrgetter, itemgetter
 from pathlib import Path
 from typing import Any
 
-from showcase import data_content, data_history, world
+from showcase import data_build, data_content, data_history, world
 
 from kiss.agents.seas.timeline import chart, history, timeline_sea
 from kiss.agents.sorcar.chat_summary import summarize_chat
@@ -468,8 +469,15 @@ class _Spend:
         return self.totals()
 
     def subagent(self, task_id: int, usage: Event) -> tuple[int, float, int]:
-        """Take what sub-agent ``task_id`` has spent by its ``usage`` event; return the totals."""
-        self.subagents[task_id] = (usage["total_tokens"], usage["cost_usd"], usage["total_steps"])
+        """Take what sub-agent ``task_id`` has spent so far; return the totals.
+
+        Args:
+            task_id: The sub-agent's task.
+            usage: Its latest ``usage_info`` event, or its ``result``
+                event, which holds the totals of its last step.
+        """
+        steps = usage["step_count"] if usage["type"] == "result" else usage["total_steps"]
+        self.subagents[task_id] = (usage["total_tokens"], usage["cost_usd"], steps)
         return self.totals()
 
     def totals(self) -> tuple[int, float, int]:
@@ -513,7 +521,7 @@ def _main(subagents: list[_Timeline]) -> _Timeline:
     spend.step()
     progress = sorted(
         ((step["at"], sub.task_id, event) for sub in subagents for step in sub.steps
-         for event in step["events"] if event["type"] == "usage_info"),
+         for event in step["events"] if event["type"] in ("usage_info", "result")),
         key=itemgetter(0),
     )
     for at, task_id, usage in progress:
@@ -666,20 +674,34 @@ def _stored(line: _Timeline, start: int, end: int) -> list[Event]:
 
 
 class _Totals:
-    """A history row's totals, spread over the ``usage_info`` events of its task's transcript."""
+    """A history row's totals, spread over the ``usage_info`` events of its task's transcript.
+
+    What a sub-agent spent is the task's own from its report on
+    (``collect``), as the daemon counts it; the rest is spread evenly.
+    """
 
     def __init__(self, row: Event) -> None:
         self.row = row
         self.events: list[Event] = []
+        # The tokens, dollars and steps of the sub-agents that have reported,
+        # and that sum as it stood at each usage event.
+        self.collected = (0, 0.0, 0)
+        self.held: list[tuple[int, float, int]] = []
 
     def usage(self) -> Event:
         """Return the next ``usage_info`` event of the task; ``fill`` gives it its numbers."""
         event: Event = {"type": "usage_info"}
         self.events.append(event)
+        self.held.append(self.collected)
         return event
 
+    def collect(self, tokens: int, cost: float, steps: int) -> None:
+        """Count what a sub-agent that has just reported spent: the next usage events hold it."""
+        held = self.collected
+        self.collected = (held[0] + tokens, held[1] + cost, held[2] + steps)
+
     def fill(self, finished: bool) -> None:
-        """Give the usage events growing shares of the row's totals.
+        """Give the usage events the sub-agents' spending by then and growing shares of the rest.
 
         Args:
             finished: The task has a result, whose step spends the last
@@ -687,11 +709,13 @@ class _Totals:
         """
         row = self.row
         parts = len(self.events) + finished
-        for part, event in enumerate(self.events, start=1):
+        tokens, cost, steps = self.collected
+        for part, (event, held) in enumerate(zip(self.events, self.held, strict=True), start=1):
             share = part / parts
             event.update(_usage(
-                round(row["tokens"] * share), round(row["cost"] * share, 4),
-                max(1, round(row["steps"] * share)), row["max_budget"],
+                held[0] + round((row["tokens"] - tokens) * share),
+                round(held[1] + (row["cost"] - cost) * share, 4),
+                max(1, held[2] + round((row["steps"] - steps) * share)), row["max_budget"],
             ))
 
 
@@ -921,6 +945,358 @@ def _checkout(row: Event) -> _Timeline:
     return line
 
 
+# ---- The long build: one prompt, its sub-agents dispatched and awaited, a pull request ----
+
+# What the task has spent when it is done: its sub-agents' share as each of them
+# reports, the rest spread over its steps (``_Totals``).
+ADMIN_TOTALS = {
+    "tokens": data_build.TOKENS, "cost": data_build.COST, "steps": data_build.STEPS,
+    "max_budget": world.ADMIN_BUDGET,
+}
+# The background jobs of the two runs of the whole suite.
+SUITE_JOBS = ("j3f8a1c20", "j9d24e7b6")
+SUITE_COMMAND = "uv run pytest tests/admin -q -n 16"
+
+
+def _wait(line: _Timeline, second: float) -> float:
+    """Return the seconds from the present of ``line`` to ``second`` of its story: one at least."""
+    return max(second - line.clock, 1.0)
+
+
+def _job(agent: data_build.Agent) -> str:
+    """Return the id of the job ``run_agent`` started ``agent`` as."""
+    return f"agent-{zlib.crc32(agent.text.encode()):08x}"
+
+
+def _passed(second: float) -> int:
+    """Return how many tests the sub-agents done by ``second`` of the build have added."""
+    return sum(agent.tests for agent in data_build.AGENTS if agent.end * 3600 <= second)
+
+
+def _digest(area: str, passed: int) -> str:
+    """Return the ``summary`` the build writes when ``area`` is done and ``passed`` tests pass."""
+    mine = [agent for agent in data_build.AGENTS if agent.area == area]
+    broken = sum(agent.findings for agent in mine if agent.role == data_build.TEST)
+    found = sum(agent.findings for agent in mine if agent.role == data_build.REVIEW)
+    fixer = mine[-1]
+    return (
+        f"- **{area.capitalize()}** is done: {len(mine)} sub-agents.\n"
+        f"- The testers broke {broken} things and fixed them.\n"
+        f"- The review had {found} findings: {fixer.tests} fixed, each with a test, "
+        f"{fixer.findings} answered with evidence.\n"
+        f"- {passed:,} tests pass on the branch so far."
+    )
+
+
+def _suite(line: _Timeline, totals: _Totals, job: str, start: float, end: float, what: str) -> None:
+    """Add a run of the whole suite as a background job, waited for from ``start`` to ``end``."""
+    line.tool("suite", _wait(line, start - 10), 2.0, [
+        _call("Bash", description=what, command=SUITE_COMMAND, extras={"background": "True"}),
+        _done("Bash", f"Started background job {job}. Block on it with bash_job."),
+        totals.usage(),
+    ])
+    line.add("suite", _wait(line, start), [
+        _call("bash_job", extras={"job_id": job, "action": "wait"}),
+    ], fixed=True)
+    line.add("suite", _wait(line, end), [
+        _done("bash_job", f"Job {job}: exited with code 0\n{data_build.TESTS:,} passed"),
+        totals.usage(),
+    ])
+
+
+def _closed(line: _Timeline, totals: _Totals, area: str, worktree: str) -> None:
+    """Add what the build does when the last sub-agent of ``area`` has reported.
+
+    After the research it writes the design; after an area it runs the
+    tests and sums the area up.  The last round is closed by ``_shipped``.
+    """
+    if area == data_build.STUDY:
+        path = f"{worktree}/{data_build.DESIGN_FILE}"
+        line.tool("design", 2400.0, 1.0, [
+            _call("Write", path=path, lang="markdown", content=data_build.DESIGN),
+            _done("Write", f"Successfully wrote {len(data_build.DESIGN)} characters to {path}",
+                  path=path),
+            totals.usage(),
+        ])
+    elif area != data_build.WHOLE:
+        passed = _passed(line.clock)
+        line.tool("verify", 60.0, 360.0, [
+            _call("run_commands_parallel", description=f"Run the tests of {area}, a split a core"),
+            _done("run_commands_parallel", f"16 commands, all exit 0: {passed:,} passed"),
+            totals.usage(),
+        ])
+        line.tool("summary", 20.0, 0.3, [
+            _call("summary", description=_digest(area, passed)), _done("summary"), totals.usage(),
+        ])
+
+
+# Once the shell is built the task serves its branch on the build machine and shows
+# Maya the page, which gains an area whenever one is built: what it says then, and
+# the job of its development server.
+SERVED = (
+    "The shell is built. I am serving the branch on this machine and showing it in a "
+    "Browser tab, so you can look in at any time: the page gains an area whenever one "
+    "is built."
+)
+SERVE_JOB = "j51c07ae9"
+
+
+def _admin_page(second: float) -> str:
+    """Return the admin as a web tool reads it back at ``second`` of the build."""
+    admin = data_content.browser_page("admin")
+    _shell, *areas = data_build.built(second / 3600)
+    names = ("Home", *(area.capitalize() for area in areas))
+    return _page(admin["url"], admin["title"], (
+        '- navigation "Areas":',
+        *(f'  - [{n}] button "{name}"' for n, name in enumerate(names, 1)),
+        "- main:",
+        '  - heading "Good morning, Maya" [level=1]',
+        "  - text: Signed in as Owner",
+    ))
+
+
+def _served(line: _Timeline, totals: _Totals) -> None:
+    """Add the development server of the build and its page, shown in a Browser tab.
+
+    The film opens the tab between the steps ``show`` and ``shown``, as
+    the real tool does between its call and its result.
+    """
+    line.say("serve", 30.0, "text", SERVED)
+    line.tool("serve", 2.0, 4.0, [
+        _call("Bash", description="Serve the branch on the build machine", command="make dev",
+              extras={"background": "True"}),
+        _done("Bash", f"Started background job {SERVE_JOB}. Block on it with bash_job."),
+        totals.usage(),
+    ])
+    line.tool("serve", 2.0, 3.0, [
+        _call("go_to_url", extras={"url": world.ADMIN_URL}),
+        _done("go_to_url", _admin_page(line.clock)), totals.usage(),
+    ])
+    line.add("show", 1.0, [_call("show_browser", extras={"visible": "True"})], pause=0)
+    line.add("shown", 2.5, [
+        _done("show_browser", _admin_page(line.clock)), totals.usage(),
+    ], pause=0, fixed=True)
+
+
+def _shipped(line: _Timeline, totals: _Totals, worktree: str) -> None:
+    """Add the end of the build: its page put away, the suite twice, the merge, the pull request."""
+    line.add("hide", 30.0, [_call("show_browser", extras={"visible": "False"})], pause=0)
+    line.add("hidden", 2.5, [
+        _done("show_browser", _admin_page(line.clock)), totals.usage(),
+    ], pause=0, fixed=True)
+    base = (world.ADMIN_MINUTES - data_build.TAIL) * 60
+    first, second = (
+        (base + start * 60, base + end * 60, what)
+        for start, end, what in (data_build.SUITE, data_build.MERGED_SUITE)
+    )
+    _suite(line, totals, SUITE_JOBS[0], *first)
+    line.tool("summary", 60.0, 0.3, [
+        _call("summary", description=_digest(data_build.WHOLE, data_build.TESTS)),
+        _done("summary"), totals.usage(),
+    ])
+    merge_start, merge_end = (base + minute * 60 for minute in data_build.MERGE)
+    line.tool("merge", _wait(line, merge_start), merge_end - merge_start, [
+        _call("commit_and_merge"),
+        _done("commit_and_merge", (
+            f"Successfully merged branch 'kiss/{Path(worktree).name.removeprefix('kiss_')}' into "
+            f"'{world.ADMIN_BRANCH}'. The work dir is {world.LINUX_STOREFRONT} again."
+        )),
+        totals.usage(),
+    ])
+    _suite(line, totals, SUITE_JOBS[1], *second)
+    line.tool("pr", _wait(line, base + data_build.TAIL * 60 - 12.2), 6.0, [
+        _call("Bash", description="Push the branch and open the pull request",
+              command=f"git push -u origin {world.ADMIN_BRANCH} && gh pr create --base main --fill"),
+        _output(
+            f"branch '{world.ADMIN_BRANCH}' set up to track 'origin/{world.ADMIN_BRANCH}'.\n"
+            f"Creating pull request for {world.ADMIN_BRANCH} into main in "
+            f"{world.USER}/storefront\n\n{data_build.PR_URL}\n"
+        ),
+        _done("Bash"), totals.usage(),
+    ])
+    totals.fill(finished=True)
+    line.add("result", 6.0, [
+        _finished(data_build.RESULT, data_build.TOKENS, data_build.COST, data_build.STEPS),
+    ], pause=1500)
+    line.add("done", 0.2, [
+        {"type": "task_done", "success": True, "startTs": "@start", "endTs": "@now",
+         "subagent": False, "cron": False, "chatId": world.ADMIN_CHAT_ID},
+        {"type": "followup_suggestion", "text": data_build.FOLLOWUP},
+        {"type": "status", "running": False},
+    ], pause=1500)
+
+
+def _admin_settings(task_id: int, model: str, parent: int | None = None) -> Event:
+    """Return the ``task_settings`` event of the build or of one of its sub-agents.
+
+    They run on the build machine, in the store's repository there.
+    """
+    event = _settings(
+        task_id, world.ADMIN_CHAT_ID, world.LINUX_STOREFRONT, parent, model, world.ADMIN_BUDGET,
+    )
+    event["settings"]["host"] = world.BUILD_MACHINE
+    return event
+
+
+def _hand(task_id: int, agent: data_build.Agent, start: float) -> _Timeline:
+    """Return the timeline of one sub-agent of the build: its tab opens, hours later it reports.
+
+    Args:
+        task_id: The sub-agent's task.
+        agent: Its place in the schedule.
+        start: When, in seconds of the story, ``run_agent`` has started it.
+    """
+    line = _Timeline(str(task_id), task_id, start)
+    line.add("subagents", 0.6, [
+        _admin_settings(task_id, data_build.MODELS[agent.role], world.ADMIN_TASK_ID),
+    ], pause=0)
+    # A second before the task itself is told of the report.
+    line.add(f"subagent-done-{task_id}", agent.end * 3600 - 1.0 - line.clock, [
+        _finished(f"<p>{escape(agent.report)}</p>", *data_build.spent(agent)),
+        {"type": "task_done", "success": True, "startTs": "@start", "endTs": "@now",
+         "subagent": True, "cron": False, "chatId": world.ADMIN_CHAT_ID},
+        {"type": "status", "running": False},
+        {"type": "subagentDone", "tab_id": "@tab", "task_id": str(task_id), "tabId": ""},
+    ], pause=0)
+    return line
+
+
+def _admin() -> list[_Timeline]:
+    """Return the timelines of the long build: the task's own, then its sub-agents'.
+
+    They are made from ``data_build.AGENTS``: the task dispatches each
+    sub-agent when its hours begin and is told of its report when they
+    end, so what the film plays agrees with the chart of the chat's
+    Timeline line (``data_build.run``).  A step ``look-<hour>`` with no
+    event stands where the film looks in (``data_build.LOOKS``): the
+    film cuts to it, and the progress report on show then is of that hour.
+    """
+    name = f"wt-{world.NOW_MS // 1000 + 460}-8a41c9e2"
+    worktree = f"{world.LINUX_STOREFRONT}/.kiss-worktrees/kiss_{name}"
+    line = _Timeline("main", world.ADMIN_TASK_ID, 0.0)
+    totals = _Totals(ADMIN_TOTALS)
+    hands = []
+    line.add("start", 0.5, [_admin_settings(world.ADMIN_TASK_ID, world.MODEL)])
+    line.say("thinking", 1.0, "thinking", data_build.THOUGHT)
+    line.say("plan", 2.0, "text", data_build.PLAN)
+    line.tool("branch", 3.0, 1.1, [
+        _call("Bash", description="Start the branch of the build",
+              command=f"git switch -c {world.ADMIN_BRANCH}"),
+        _output(f"Switched to a new branch '{world.ADMIN_BRANCH}'\n"), _done("Bash"),
+        totals.usage(),
+    ])
+    line.tool("branch", 2.0, 1.1, [
+        _call("create_worktree"),
+        _done("create_worktree", (
+            f"Created worktree {worktree} on branch 'kiss/{name}' (from "
+            f"'{world.ADMIN_BRANCH}'). The work dir is now {worktree}: relative paths and "
+            "Bash commands use it. Call commit_and_merge when the work is complete and "
+            "verified."
+        )),
+        totals.usage(),
+    ])
+    agents = data_build.AGENTS
+    closing = {agent.area: agent for agent in sorted(agents, key=attrgetter("end"))}
+    shell = max(
+        (a for a in agents if a.area == data_build.SHELL[0] and a.role == data_build.BUILD),
+        key=attrgetter("end"),
+    )
+    moments = sorted(
+        [(agent.start * 3600, False, n) for n, agent in enumerate(agents)]
+        + [(agent.end * 3600, True, n) for n, agent in enumerate(agents)]
+    )
+    looks = list(data_build.LOOKS)
+    for second, reported, n in moments:
+        while looks and looks[0] * 3600 < second:
+            hour = looks.pop(0)
+            line.add(f"look-{hour}", _wait(line, hour * 3600), [], pause=0)
+        agent = agents[n]
+        task_id = world.ADMIN_TASK_ID + 1 + n
+        if not reported:
+            line.tool("dispatch", _wait(line, second), 2.0, [
+                _call("run_agent", description=f"{agent.role.capitalize()}: {agent.part}",
+                      extras={"task": agent.text, "model": data_build.MODELS[agent.role],
+                              "wait": "false"}),
+                _done("run_agent", f"Started {_job(agent)}. Collect its result with agent_job."),
+                {"type": "new_tab", "task_id": task_id, "parent_tab_id": "@tab", "taskId": ""},
+                totals.usage(),
+            ])
+            hands.append(_hand(task_id, agent, line.clock))
+            continue
+        line.add("report", min(20.0, _wait(line, second) / 2), [
+            _call("agent_job", extras={"job_id": "", "action": "wait_any"}),
+        ], fixed=True)
+        totals.collect(*data_build.spent(agent))
+        line.add("report", _wait(line, second), [
+            _done("agent_job", f"{_job(agent)} is done.\n{agent.report}"), totals.usage(),
+        ])
+        if agent is shell:
+            _served(line, totals)
+        if closing[agent.area] is agent:
+            _closed(line, totals, agent.area, worktree)
+    _shipped(line, totals, worktree)
+    return [line, *hands]
+
+
+# The steps of the build that change what a progress report says of it, and the film's looks.
+REPORTED = frozenset({
+    "dispatch", "report", "design", "verify", "suite", "merge", "pr",
+    *(f"look-{hour}" for hour in data_build.LOOKS),
+})
+# The film cuts through the build's days, so its daemon writes the build's
+# reports two minutes apart at most: the one on show after a cut is of that hour.
+ADMIN_UPDATE_INTERVAL_S = 120
+
+
+def _admin_reports(steps: list[Event]) -> list[Event]:
+    """Return the progress reports of the build, each with the index of the step it holds from.
+
+    A report says what the schedule has of its step's hour
+    (``data_build.progress``) and how long the task still runs.  The
+    film moves the clock to a step's time before it plays the step
+    (``storyboard.story``), and the chat asks for the progress as the
+    clock moves: the report of a step is the one to write by then, so
+    it holds from the step before its own.
+    """
+    total = world.ADMIN_MINUTES * 60
+    return [
+        {"fromStep": index - 1, "cost": 0.0131, "etaS": round(total - step["at"]),
+         "etaLowS": round((total - step["at"]) * 0.9),
+         "etaHighS": round((total - step["at"]) * 1.2),
+         "content": data_build.progress(step["at"] / 3600)}
+        for index, step in enumerate(steps)
+        if step["tab"] == "main" and step["phase"] in REPORTED
+    ]
+
+
+def _admin_script() -> dict[str, Any]:
+    """Return the script of the build, which a submit of ``world.ADMIN_TASK`` plays."""
+    lines = _admin()
+    steps = _live(lines)
+    listing = _listing(
+        world.ADMIN_TASK_ID, world.ADMIN_CHAT_ID, world.ADMIN_TASK, world.LINUX_STOREFRONT,
+        world.MODEL,
+        {"tags": "work,coding,testing,review,research,docs", "tokens": data_build.TOKENS,
+         "cost": data_build.COST, "steps": data_build.STEPS},
+        world.ADMIN_BUDGET,
+    )
+    # The Chats sidebar names the registered machine a chat's tasks ran on.
+    listing["row"].update(
+        machine=world.BUILD_MACHINE,
+        machine_url=data_history.MACHINE_URLS[world.BUILD_MACHINE],
+    )
+    return {
+        "taskId": world.ADMIN_TASK_ID, "chatId": world.ADMIN_CHAT_ID,
+        "workDir": world.LINUX_STOREFRONT, "model": world.MODEL,
+        "subagents": {
+            hand.tab: agent.text for hand, agent in zip(lines[1:], data_build.AGENTS, strict=True)
+        },
+        "steps": steps, "updates": _admin_reports(steps),
+        "firstUpdateS": FIRST_UPDATE_S, "updateIntervalS": ADMIN_UPDATE_INTERVAL_S,
+        "answer": "", "listing": listing, "files": {},
+    }
+
+
 # What ``ls`` prints in each working directory, by the directory's name.
 LISTINGS = {
     "storefront": "README.md\npyproject.toml\nstorefront\ntests\nuv.lock\n",
@@ -928,14 +1304,12 @@ LISTINGS = {
     "finance": "invoices\nreconciliation\nstatements\n",
     world.USER: "Desktop\nDocuments\nDownloads\nwork\n",
 }
-GENERIC_QUESTION = "This step cannot be undone. Go ahead?"
 
 
 def _generic(row: Event) -> _Timeline:
     """Return a short timeline for the task of history row ``row``, built from its text.
 
-    A task the row says is running has no result yet; one that waits
-    for an answer ends in its question.
+    A task the row says is running has no result yet.
     """
     folder = row["work_dir"].rsplit("/", 1)[-1]
     line = _Timeline("main", int(row["task_id"]), 0.0)
@@ -952,12 +1326,7 @@ def _generic(row: Event) -> _Timeline:
     ])
     if row["is_running"]:
         totals.fill(finished=False)
-        if row["awaiting_answer"]:
-            line.add("question", 5.0, [
-                _call("ask_user_question", extras={"question": GENERIC_QUESTION}),
-            ])
-        else:
-            line.say("work", 5.0, "text", "Working through the request step by step.")
+        line.say("work", 5.0, "text", "Working through the request step by step.")
     elif row["failed"]:
         _row_end(line, row, totals, (
             "<p>The task stopped before it was finished: a step failed and retrying it "
@@ -1057,7 +1426,9 @@ DOCKS_RESULT = (
     "receipt is in <code>Documents/receipts</code>.</li></ul>"
 )
 # What the docks task's row says once it has finished: told yes, it takes eight more steps.
-DOCKS_ENDED = {"tokens": 250_000, "cost": 0.79, "steps": 20, "tags": "work,shopping,browsing"}
+DOCKS_ENDED: Event = {
+    "tokens": 250_000, "cost": 0.79, "steps": 20, "tags": "work,shopping,browsing",
+}
 DOCKS_STEPS_ANSWERED = 8
 CHECKOUT_URL = "https://www.bestbuy.com/checkout/r/fast-track"
 ORDERED_URL = "https://www.bestbuy.com/checkout/r/thank-you"
@@ -1233,9 +1604,12 @@ MERGE_TEXT = "Resolve the merge conflict in storefront/payments/__init__.py"
 TIMELINE_ROLES = {role: [tag] for role, tag in TAGS.items()}
 
 
-def _wallet_run() -> history.Run:
-    """Return what the chart shows of the wallet task's run: its text and its eight sub-agents."""
-    rows: list[Event] = data_history.build()["rows"]
+def _wallet_run(rows: list[Event]) -> history.Run:
+    """Return what the chart shows of the wallet task's run: its text and its eight sub-agents.
+
+    Args:
+        rows: The rows of the Chats history, the wallet task's among them.
+    """
     prompt = next(row["title"] for row in rows if row["task_id"] == WALLET_TASK_ID)
     agents = [
         history.Agent(history.mask(f"{TAGS[role]} {text}"), start, end, True, role)
@@ -1271,10 +1645,9 @@ TIMELINE_STEPS = ((6_100, 0.0021, 1), (13_400, 0.0046, 2), (19_800, 0.0068, 3))
 TIMELINE_BUDGET = 2.0
 
 
-def _timeline() -> _Timeline:
-    """Return the timeline of the ``/timeline`` task: the agents listed, then the chart."""
+def _timeline(run: history.Run) -> _Timeline:
+    """Return the timeline of the ``/timeline`` task about ``run``: its agents, then the chart."""
     line = _Timeline("main", TIMELINE_TASK_ID, 0.0)
-    run = _wallet_run()
     # timeline_sea.py: TimelineSEA.settings locks the tool profile and sets the budget.
     line.add("start", 0.3, [_settings(
         TIMELINE_TASK_ID, TIMELINE_CHAT_ID, world.STOREFRONT, model=world.FAST_MODEL,
@@ -1357,7 +1730,7 @@ def _task(row: Event, line: _Timeline) -> Event:
     """
     return {
         "task": row["title"], "chatId": row["id"], "running": row["is_running"],
-        "question": GENERIC_QUESTION if row["awaiting_answer"] else "",
+        "question": "",
         "startTs": row["startTs"],
         "extra": json.dumps({
             "model": row["model"], "work_dir": row["work_dir"],
@@ -1369,10 +1742,14 @@ def _task(row: Event, line: _Timeline) -> Event:
     }
 
 
-def _offsite_tasks() -> dict[str, Event]:
-    """Return the offsite task and its sub-agents as stored tasks: the live script, finished."""
+def _offsite_tasks(lines: list[_Timeline]) -> dict[str, Event]:
+    """Return the offsite task and its sub-agents as stored tasks: the live script, finished.
+
+    Args:
+        lines: The timelines of the offsite task and its sub-agents (``_offsite``).
+    """
     tasks = {}
-    for line in _offsite():
+    for line in lines:
         result = next(e for step in line.steps for e in step["events"] if e["type"] == "result")
         row = {
             "task_id": str(line.task_id), "id": world.OFFSITE_CHAT_ID, "is_running": False,
@@ -1390,11 +1767,15 @@ def _offsite_tasks() -> dict[str, Event]:
     return tasks
 
 
-@lru_cache(maxsize=1)
-def _stored_tasks() -> dict[str, Event]:
-    """Return every stored task, keyed by task id: the history rows' and the offsite's."""
-    tasks = _offsite_tasks()
-    for row in data_history.build()["rows"]:
+def _stored_tasks(offsite: list[_Timeline], rows: list[Event]) -> dict[str, Event]:
+    """Return every stored task, keyed by task id: the history rows' and the offsite's.
+
+    Args:
+        offsite: The timelines of the offsite task and its sub-agents.
+        rows: The rows of the Chats history.
+    """
+    tasks = _offsite_tasks(offsite)
+    for row in rows:
         build_line = STORED_LINES.get(row["task_id"], _generic)
         tasks[row["task_id"]] = _task(row, build_line(row))
     tasks[DOCKS_TASK_ID]["question"] = DOCKS_QUESTION
@@ -1443,12 +1824,6 @@ def _listing(
     }
 
 
-def _docks_row() -> Event:
-    """Return the purchasing task's history row."""
-    rows: list[Event] = data_history.build()["rows"]
-    return next(row for row in rows if row["task_id"] == DOCKS_TASK_ID)
-
-
 def _sequel(line: _Timeline) -> list[Event]:
     """Return the steps of ``line`` as ``daemon_run.js`` plays a stored task's sequel.
 
@@ -1463,8 +1838,29 @@ def _sequel(line: _Timeline) -> list[Event]:
     ]
 
 
+def _timelines(rows: list[Event], wallet: history.Run) -> dict[str, str]:
+    """Return the chart of the Timeline line of each chat of the history, by task id.
+
+    The chart is the product's (``timeline_sea.run_timeline``); it is
+    empty for a task that dispatched no sub-agent, as the daemon's is.
+
+    Args:
+        rows: The rows of the Chats history.
+        wallet: The wallet task's run (``_wallet_run``).
+    """
+    charts = {row["task_id"]: "" for row in rows}
+    for run in (wallet, data_build.run()):
+        charts[run.task_id] = timeline_sea.run_timeline(run)
+    return charts
+
+
+@cache
 def build() -> dict[str, Any]:
     """Return the area's data, read by ``daemon_run.js`` as ``window.__daemon.data.run``.
+
+    The data is fixed, and laying the stored tasks out runs a subprocess,
+    so it is built once per process for every still and film; callers
+    must not change it.
 
     Returns:
         ``live``: the offsite task's script (``steps``) with what the
@@ -1472,11 +1868,17 @@ def build() -> dict[str, Any]:
         ``stored``: every stored task by task id, in the pieces of a lazy
         replay (``first``, ``outline``, ``segments``); ``sequels``: by task
         id, the steps a stored task that waits for an answer takes once
-        it has one (``_sequel``).
+        it has one (``_sequel``); ``timelines``: by task id, the chart of
+        the chat's Timeline line (``_timelines``).
     """
-    steps = _live(_offsite())
-    usage = _offsite_tasks()[str(world.OFFSITE_TASK_ID)]["usage"]
-    timeline = _live([_timeline()])
+    rows: list[Event] = data_history.build()["rows"]
+    offsite = _offsite()
+    stored = _stored_tasks(offsite, rows)
+    steps = _live(offsite)
+    usage = stored[str(world.OFFSITE_TASK_ID)]["usage"]
+    wallet = _wallet_run(rows)
+    timeline = _live([_timeline(wallet)])
+    docks = next(row for row in rows if row["task_id"] == DOCKS_TASK_ID)
     tokens, cost, step_count = TIMELINE_STEPS[-1]
     return {
         "live": {
@@ -1494,6 +1896,7 @@ def build() -> dict[str, Any]:
         },
         # The tasks a submit of their exact text plays instead of the offsite's.
         "scripts": {
+            world.ADMIN_TASK: _admin_script(),
             TIMELINE_PROMPT: {
                 "taskId": TIMELINE_TASK_ID, "chatId": TIMELINE_CHAT_ID,
                 "workDir": world.STOREFRONT, "model": world.FAST_MODEL, "subagents": {},
@@ -1506,12 +1909,13 @@ def build() -> dict[str, Any]:
                     {"tags": "work,coding", "tokens": tokens, "cost": cost, "steps": step_count},
                     TIMELINE_BUDGET,
                 ),
-                "files": {f"{world.STOREFRONT}/{TIMELINE_SVG}": chart.render(_wallet_run())},
+                "files": {f"{world.STOREFRONT}/{TIMELINE_SVG}": chart.render(wallet)},
             },
         },
         # The files the stored tasks wrote.
         "files": {NEWSLETTER: NEWSLETTER_HTML},
+        "timelines": _timelines(rows, wallet),
         # What the docks task does once it is told yes: played by the film (demo.py).
-        "sequels": {DOCKS_TASK_ID: _sequel(_docks_answered(_docks_row()))},
-        "stored": _stored_tasks(),
+        "sequels": {DOCKS_TASK_ID: _sequel(_docks_answered(docks))},
+        "stored": stored,
     }

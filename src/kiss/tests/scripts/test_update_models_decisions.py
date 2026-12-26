@@ -16,20 +16,23 @@ model.  The live probe itself runs against OpenRouter when
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 
 import kiss.scripts.update_models as mod
@@ -85,20 +88,54 @@ DECISIONS_LISTING = {
 }
 
 
-class _ModelsListingHandler(BaseHTTPRequestHandler):
-    """Serve ``/api/v1/models`` and its ``?output_modalities=decisions`` variant."""
+class _LoopbackServer(ThreadingHTTPServer):
+    """A loopback HTTP server whose requests can neither stall it nor its shutdown.
 
-    text_listing: dict[str, Any] = TEXT_LISTING
-    decisions_listing: dict[str, Any] = DECISIONS_LISTING
+    Each request runs on a daemon thread of its own, under a socket
+    timeout: a client that stops in the middle of a request costs that
+    thread its timeout, not the serving loop or the test's cleanup.
+    """
+
+    daemon_threads = True
+
+    def get_request(self) -> tuple[socket.socket, Any]:
+        """Accept a connection and bound every read and write on it to ten seconds."""
+        connection, address = super().get_request()
+        connection.settimeout(10)
+        return connection, address
+
+
+@contextmanager
+def _loopback_server(handler: type[BaseHTTPRequestHandler]) -> Iterator[str]:
+    """Serve *handler* on a free loopback port; yield ``http://127.0.0.1:<port>``."""
+    with _LoopbackServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+class _ModelsListingHandler(BaseHTTPRequestHandler):
+    """Serve ``/api/v1/models`` and its ``?output_modalities=decisions`` variant.
+
+    :func:`_listing_server` gives each server a subclass of its own that
+    holds its two listings.
+    """
+
+    text_listing: dict[str, Any]
+    decisions_listing: dict[str, Any]
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return
 
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
         if "output_modalities=decisions" in self.path:
-            listing = _ModelsListingHandler.decisions_listing
+            listing = self.decisions_listing
         else:
-            listing = _ModelsListingHandler.text_listing
+            listing = self.text_listing
         payload = json.dumps(listing).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -112,20 +149,27 @@ def _listing_server(
     text_listing: dict[str, Any] = TEXT_LISTING,
     decisions_listing: dict[str, Any] = DECISIONS_LISTING,
 ) -> Iterator[str]:
-    _ModelsListingHandler.text_listing = text_listing
-    _ModelsListingHandler.decisions_listing = decisions_listing
-    server = HTTPServer(("127.0.0.1", 0), _ModelsListingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/api/v1/models"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    """Serve the two OpenRouter listings on loopback; yield the text listing's URL."""
+    listings = {"text_listing": text_listing, "decisions_listing": decisions_listing}
+    with _loopback_server(type("_Listings", (_ModelsListingHandler,), listings)) as base:
+        yield f"{base}/api/v1/models"
+
+
+def _loopback_bypass() -> dict[str, str]:
+    """The ``NO_PROXY`` variables that exempt loopback from every proxy of the environment.
+
+    An ambient ``HTTP_PROXY`` would otherwise carry the loopback requests
+    to a proxy; a refused one turns the expected listing or 401 into a
+    connection error, which a probe reports as the same "no verdict".
+    """
+    hosts = ("127.0.0.1,localhost", os.environ.get("no_proxy"), os.environ.get("NO_PROXY"))
+    bypass = ",".join(filter(None, hosts))
+    return {"NO_PROXY": bypass, "no_proxy": bypass}
 
 
 def _point_fetch_at(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    for name, value in _loopback_bypass().items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setattr(mod, "OPENROUTER_MODELS_URL", url)
     monkeypatch.setattr(
         mod, "OPENROUTER_DECISIONS_MODELS_URL", f"{url}?output_modalities=decisions"
@@ -201,6 +245,17 @@ def test_catalogued_decisions_model_is_not_deprecated(monkeypatch: pytest.Monkey
     deprecated = find_deprecated_models(current, fetched, {}, {}, {})
     assert deprecated == [
         {"name": "openrouter/typesafe/jev-0.9", "reason": "not in OpenRouter API"}
+    ]
+
+    # A decisions model whose probe failed has every capability off and no ``dec``: it
+    # read as a text model, so the text listing alone retired it while the decisions
+    # listing was down.  Such a row is retired only when both listings are up.
+    disabled = {JEV: {**current[JEV], "gen": False, "emb": False, "fc": False, "dec": False}}
+    text_only = {"openrouter/openai/gpt-4o": {"decisions": False}}
+    assert find_deprecated_models(disabled, text_only, {}, {}, {}) == []
+    both = {**text_only, JEV_PINNED: {"decisions": True}}
+    assert find_deprecated_models(disabled, both, {}, {}, {}) == [
+        {"name": JEV, "reason": "not in OpenRouter API"}
     ]
 
 
@@ -421,7 +476,72 @@ def test_current_model_info_exposes_dec_flag() -> None:
     assert current[JEV]["gen"] is False
 
 
-@pytest.mark.skipif(not os.environ.get("OPENROUTER_API_KEY"), reason="OPENROUTER_API_KEY not set")
+_needs_openrouter_key = pytest.mark.skipif(
+    not os.environ.get("OPENROUTER_API_KEY"), reason="OPENROUTER_API_KEY not set"
+)
+
+
+class _RejectedKeyHandler(BaseHTTPRequestHandler):
+    """Answer every decisions request as OpenRouter answers an unknown key (HTTP 401).
+
+    :func:`_rejecting_endpoint` gives each server a subclass of its own whose
+    ``seen`` collects the path and ``Authorization`` header of every request.
+    """
+
+    seen: list[tuple[str, str]]
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
+        return
+
+    def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
+        self.seen.append((self.path, self.headers.get("Authorization", "")))
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        payload = b'{"error": {"message": "User not found.", "code": 401}}'
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+@contextmanager
+def _rejecting_endpoint() -> Iterator[tuple[str, list[tuple[str, str]]]]:
+    """Serve :class:`_RejectedKeyHandler` on loopback; yield its URL and its ``seen`` list."""
+    seen: list[tuple[str, str]] = []
+    with _loopback_server(type("_Rejecting", (_RejectedKeyHandler,), {"seen": seen})) as base:
+        yield base, seen
+
+
+_INVALID_KEY = "sk-or-invalid"
+# What the rejecting endpoint sees of one decisions probe sent with the invalid key.
+_REJECTED_PROBE = ("/alpha/decisions", f"Bearer {_INVALID_KEY}")
+
+
+@contextmanager
+def _openrouter_rejecting_the_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[list[tuple[str, str]]]:
+    """Configure a key OpenRouter does not know and send the decisions probe to a local 401.
+
+    ``test_decisions`` builds the real adapter at OpenRouter's fixed URL;
+    it is pointed at a loopback server instead, with everything else of
+    the probe (key lookup, adapter, error classification) real.  Yields the
+    server's ``seen`` list.
+    """
+    from kiss.core.models import decisions_model
+
+    for name, value in _loopback_bypass().items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OPENROUTER_API_KEY", _INVALID_KEY)
+    with _rejecting_endpoint() as (base, seen), monkeypatch.context() as local:
+        local.setattr(
+            decisions_model, "DecisionsModel", functools.partial(DecisionsModel, base_url=base)
+        )
+        yield seen
+
+
+@pytest.mark.live_api
+@_needs_openrouter_key
 def test_live_decisions_probe_drives_capabilities(capsys: pytest.CaptureFixture[str]) -> None:
     """The decisions probe passes against OpenRouter and short-circuits the text probes."""
     caps = probe_capabilities(JEV_PINNED, verbose=True, decisions=True)
@@ -436,37 +556,57 @@ def test_live_decisions_probe_drives_capabilities(capsys: pytest.CaptureFixture[
     assert "dec=Y" in capsys.readouterr().out
 
 
-@pytest.mark.skipif(not os.environ.get("OPENROUTER_API_KEY"), reason="OPENROUTER_API_KEY not set")
-def test_live_decisions_probe_tells_a_verdict_from_endpoint_trouble(
+@pytest.mark.live_api
+@_needs_openrouter_key
+def test_live_decisions_probe_fails_an_unknown_model() -> None:
+    """An unknown model (HTTP 400 from OpenRouter) is a failed probe, not endpoint trouble."""
+    assert probe_decisions("openrouter/typesafe/does-not-exist-0.0") is False
+
+
+def test_a_rejected_key_is_no_verdict_on_a_decisions_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An unknown model (HTTP 400) is a failed probe; a rejected key (HTTP 401) is no verdict."""
-    assert probe_decisions("openrouter/typesafe/does-not-exist-0.0") is False
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-invalid")
-    assert probe_decisions(JEV) is None
+    """A rejected key (HTTP 401) says nothing about the model: the probe answers None."""
+    with _openrouter_rejecting_the_key(monkeypatch) as seen:
+        assert probe_decisions(JEV) is None
+    assert seen == [_REJECTED_PROBE]
 
 
-def test_a_refused_connection_is_no_verdict_on_a_decisions_model() -> None:
+def test_a_refused_connection_is_no_verdict_on_a_decisions_model(refusing_port: int) -> None:
     """The adapter wraps httpx's connection error in a ``KISSError``; the probe looks through it.
 
-    The endpoint is a free loopback port, so the real transport is
-    refused at once: no HTTP status, no vendor reply, nothing about the
-    model -- ``dec`` must keep its stored value.  (A port bound but not
-    listening is refused on Linux only; macOS drops the SYN and the
-    connect times out.)
+    The endpoint is a loopback port held by an established connection
+    (``refusing_port``), so the real transport is refused at once: no
+    HTTP status, no vendor reply, nothing about the model -- ``dec``
+    must keep its stored value.
     """
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    down = DecisionsModel(JEV, base_url=f"http://127.0.0.1:{port}", api_key="k")
-    with pytest.raises(KISSError) as caught:
-        down.decide("The parcel arrived crushed.", {"damaged": noul("Was it damaged?")})
+    down = DecisionsModel(JEV, base_url=f"http://127.0.0.1:{refusing_port}", api_key="k")
+    try:
+        with pytest.raises(KISSError) as caught:
+            down.decide("The parcel arrived crushed.", {"damaged": noul("Was it damaged?")})
+    finally:
+        down.close()
     assert isinstance(caught.value.__cause__, httpx.ConnectError)
     assert mod._is_inconclusive_probe_error(caught.value) is True
 
+    # OpenRouter's "Provider returned error" arrives as its own HTTP 400, wrapped by the
+    # adapter: the upstream failed, so it is no verdict either.  Any other 400 is one.
+    import openai
 
-@pytest.mark.skipif(not os.environ.get("OPENROUTER_API_KEY"), reason="OPENROUTER_API_KEY not set")
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    for message, inconclusive in (("Provider returned error", True), ("bad schema", False)):
+        reply = httpx2.Response(400, request=request, json={"error": {"message": message}})
+        try:
+            try:
+                raise openai.BadRequestError(message, response=reply, body=None)
+            except openai.BadRequestError as err:
+                raise KISSError("decide failed") from err
+        except KISSError as wrapped:
+            assert mod._is_inconclusive_probe_error(wrapped) is inconclusive, message
+
+
+@pytest.mark.live_api
+@_needs_openrouter_key
 def test_live_probe_new_models_keeps_decisions_and_drops_dead_candidates() -> None:
     """The new-model gate keeps Jev, skips CLI candidates, and drops one that answers nothing."""
     candidates: list[dict[str, Any]] = [
@@ -494,50 +634,87 @@ _JEV_ENTRY = {
 }
 
 
-def _retest_decisions_catalog(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...]
-) -> Path:
-    """Run ``--test-existing --verbose`` on a catalog of decisions entries; return its path.
+# The real ``main()`` in a fresh interpreter, because the runtime catalog is read at import.
+# It sets URLs only: the OpenRouter and Codex listings', and, when a probe endpoint is given,
+# the decisions probe's (its adapter has OpenRouter's URL as a fixed default).
+_RETEST_DECISIONS_CHILD = """
+import functools, sys
+import kiss.scripts.update_models as mod
+from kiss.core.models import decisions_model
 
-    Only decisions entries are in the catalog, so no text model is probed;
-    the local listing server lists exactly those entries (so none is new
-    or retired), the probe itself goes wherever ``OPENROUTER_API_KEY``
-    lets it.
+probe_endpoint, listing = sys.argv.pop(), sys.argv.pop()
+mod.OPENROUTER_MODELS_URL = mod._CODEX_MODELS_JSON_URL = listing
+mod.OPENROUTER_DECISIONS_MODELS_URL = listing + "?output_modalities=decisions"
+if probe_endpoint:
+    decisions_model.DecisionsModel = functools.partial(
+        decisions_model.DecisionsModel, base_url=probe_endpoint
+    )
+mod.main()
+"""
+
+
+def _retest_decisions_catalog(
+    tmp_path: Path,
+    names: tuple[str, ...],
+    entry: dict[str, Any] = _JEV_ENTRY,
+    kind: str = "decisions",
+    key: str = "",
+    probe_endpoint: str = "",
+) -> tuple[Path, str]:
+    """Run the real ``--test-existing --verbose`` on a catalog file of decisions entries.
+
+    The updater runs in a child with no vendor key but *key* as its
+    ``OPENROUTER_API_KEY``, a home of its own, no AWS credentials and
+    loopback exempt from proxies.  It loads the catalog file, lists
+    OpenRouter from a loopback server that names exactly those entries in
+    its *kind* listing (so none is new or retired), and sends the decisions
+    probe to *probe_endpoint* (default: OpenRouter).  Only decisions entries
+    are in the catalog, so no text model is probed.
+
+    Returns:
+        The catalog's path and the updater's output.
     """
+    from kiss.tests.scripts.test_update_models_responses_api import _keyless_env
+
     target = tmp_path / "MODEL_INFO.json"
-    target.write_text(json.dumps(dict.fromkeys(names, _JEV_ENTRY)))
+    target.write_text(json.dumps(dict.fromkeys(names, entry)))
     listing = {
         "data": [_or_model(name.removeprefix("openrouter/"), "0.000000042", "0") for name in names]
     }
-    monkeypatch.setattr(mod, "MODEL_INFO_PATH", target)
-    monkeypatch.setattr(mod, "README_PATH", tmp_path / "README.md")
-    for fetcher in (
-        "fetch_anthropic",
-        "fetch_gemini",
-        "fetch_openai",
-        "fetch_bedrock",
-    ):
-        monkeypatch.setattr(mod, fetcher, lambda verbose=False: {})
-    monkeypatch.setattr(mod, "fetch_codex_supported_slugs", lambda verbose=False: set())
-    snapshot = {**_JEV_ENTRY, "thinking": None, "alias_of": None, "use_responses_api": None}
-    monkeypatch.setattr(
-        mod, "get_current_model_info", lambda: {name: dict(snapshot) for name in names}
-    )
-    monkeypatch.setattr(sys, "argv", ["update_models.py", "--test-existing", "--verbose"])
-    with _listing_server(text_listing={"data": []}, decisions_listing=listing) as url:
-        _point_fetch_at(monkeypatch, url)
-        mod.main()
-    return target
+    listings: dict[str, dict[str, Any]] = {
+        "text_listing": {"data": []},
+        "decisions_listing": {"data": []},
+    }
+    listings[f"{kind}_listing"] = listing
+    env = {
+        **_keyless_env(tmp_path / "home", target),
+        **_loopback_bypass(),
+        "AWS_SHARED_CREDENTIALS_FILE": str(tmp_path / "aws-credentials"),
+        "AWS_CONFIG_FILE": str(tmp_path / "aws-config"),
+    }
+    if key:
+        env["OPENROUTER_API_KEY"] = key
+    with _listing_server(**listings) as url:
+        done = subprocess.run(
+            [
+                *(sys.executable, "-c", _RETEST_DECISIONS_CHILD, "--model-info", str(target)),
+                *("--test-existing", "--verbose", url, probe_endpoint),
+            ],
+            env=env,
+            check=True,
+            timeout=300,
+            capture_output=True,
+            text=True,
+        )
+    return target, done.stdout
 
 
-@pytest.mark.skipif(not os.environ.get("OPENROUTER_API_KEY"), reason="OPENROUTER_API_KEY not set")
-def test_main_test_existing_drops_dec_when_probe_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+@pytest.mark.live_api
+@_needs_openrouter_key
+def test_main_test_existing_drops_dec_when_probe_fails(tmp_path: Path) -> None:
     """``--test-existing`` clears ``dec`` from an entry OpenRouter rejects for good (HTTP 400)."""
     gone = "openrouter/typesafe/does-not-exist-0.0"
-    target = _retest_decisions_catalog(tmp_path, monkeypatch, (gone,))
-    out = capsys.readouterr().out
+    target, out = _retest_decisions_catalog(tmp_path, (gone,), key=os.environ["OPENROUTER_API_KEY"])
     assert f"{gone}: dec changed True -> False" in out
     assert "dec=N" in out
     written = json.loads(target.read_text())
@@ -546,14 +723,13 @@ def test_main_test_existing_drops_dec_when_probe_fails(
     assert written[gone]["gen"] is False
 
 
-@pytest.mark.skipif(not os.environ.get("OPENROUTER_API_KEY"), reason="OPENROUTER_API_KEY not set")
-def test_main_test_existing_keeps_dec_when_the_key_is_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_main_test_existing_keeps_dec_when_the_key_is_rejected(tmp_path: Path) -> None:
     """A rejected key (HTTP 401) says nothing about the models: ``dec`` survives the retest."""
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-invalid")
-    target = _retest_decisions_catalog(tmp_path, monkeypatch, (JEV, JEV_PINNED))
-    out = capsys.readouterr().out
+    with _rejecting_endpoint() as (endpoint, seen):
+        target, out = _retest_decisions_catalog(
+            tmp_path, (JEV, JEV_PINNED), key=_INVALID_KEY, probe_endpoint=endpoint
+        )
+    assert seen == [_REJECTED_PROBE] * 2
     assert f"{JEV}: probe inconclusive, stored capabilities kept" in out
     assert "dec=?" in out
     assert "changed" not in out
@@ -561,34 +737,48 @@ def test_main_test_existing_keeps_dec_when_the_key_is_rejected(
     assert written[JEV]["dec"] is True and written[JEV_PINNED]["dec"] is True
 
 
-def test_main_test_existing_keeps_dec_without_a_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """With no OpenRouter key configured the decisions probe never runs and ``dec`` is kept."""
-    from kiss.core import config as config_module
+def test_main_test_existing_keeps_dec_without_a_key(tmp_path: Path) -> None:
+    """With no OpenRouter key configured the decisions probe never runs and ``dec`` is kept.
 
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "")
-    target = _retest_decisions_catalog(tmp_path, monkeypatch, (JEV,))
-    out = capsys.readouterr().out
+    An entry whose ``dec`` an earlier retest cleared still gets the decisions probe while
+    the decisions listing names it: the text probe cannot reach it, so the flag would
+    never come back.
+    """
+    target, out = _retest_decisions_catalog(tmp_path, (JEV,))
     assert f"{JEV}: probe inconclusive, stored capabilities kept" in out
     assert "changed" not in out
     assert json.loads(target.read_text())[JEV]["dec"] is True
+    cleared = {k: v for k, v in _JEV_ENTRY.items() if k != "dec"}
+    target, out = _retest_decisions_catalog(tmp_path, (JEV,), cleared)
+    assert "dec=?" in out
+    assert f"{JEV}: probe inconclusive, stored capabilities kept" in out
+    assert "dec" not in json.loads(target.read_text())[JEV]
+    # The listing decides, the stale flag does not: a model OpenRouter now lists as a
+    # text model gets the text probe although its row still says ``dec``, whose answer
+    # (no decisions model) needs no key.
+    target, out = _retest_decisions_catalog(tmp_path, (JEV,), kind="text")
+    assert "dec=N gen=?" in out and f"{JEV}: dec changed True -> False" in out
+    assert "dec" not in json.loads(target.read_text())[JEV]
 
 
 def test_a_model_without_a_key_is_reported_untested_at_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Audit SC1: with no key to send no probe runs, yet the pauses between the probes were
-    slept all the same: a second per model, minutes for a listing of another vendor's models."""
+    slept all the same: a second per model, minutes for a listing of another vendor's models.
+
+    Ten models used to take at least ten seconds; the bound leaves half of
+    that to a loaded machine, after a first call has loaded every lookup.
+    """
     from kiss.core import config as config_module
-    from kiss.core.models import model_info  # noqa: F401 - loaded before the clock starts
 
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setattr(config_module.DEFAULT_CONFIG, "OPENROUTER_API_KEY", "")
-    started = time.monotonic()
     caps = mod.test_model_capabilities("openrouter/openai/gpt-5.5")
-    assert time.monotonic() - started < 0.9
+    started = time.monotonic()
+    for _ in range(10):
+        assert mod.test_model_capabilities("openrouter/openai/gpt-5.5") == caps
+    assert time.monotonic() - started < 5
     assert caps == {
         "dec": False,
         "gen": None,

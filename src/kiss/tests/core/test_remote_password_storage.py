@@ -21,7 +21,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -49,8 +48,10 @@ def _run_module(home: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
-def test_install_prints_the_password_it_stored_and_later_installs_keep_it() -> None:
-    home = Path(tempfile.mkdtemp())
+def test_install_prints_the_password_it_stored_and_later_installs_keep_it(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path
     config = home / "config.json"
     config.write_text(json.dumps({"max_budget": 42}))
 
@@ -104,11 +105,11 @@ def test_install_prints_the_password_it_stored_and_later_installs_keep_it() -> N
 @pytest.mark.skipif(
     os.name != "posix" or os.geteuid() == 0, reason="needs a file mode root cannot bypass",
 )
-def test_an_unreadable_config_is_left_alone() -> None:
+def test_an_unreadable_config_is_left_alone(tmp_path: Path) -> None:
     # A config.json that exists but cannot be read must not be replaced
     # by one holding only a fresh password: the module fails instead
     # (install.sh then warns and carries on) and the file is untouched.
-    home = Path(tempfile.mkdtemp())
+    home = tmp_path
     config = home / "config.json"
     config.write_text(json.dumps({"remote_password": "hidden", "max_budget": 5}))
     config.chmod(0)

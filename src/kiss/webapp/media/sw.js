@@ -3,7 +3,7 @@
 // Koushik Sen (ksen@berkeley.edu)
 // add your name here
 
-/* global self, caches, AbortController, Headers, Response, __KISS_SW_SHELL__ */
+/* global self, caches, AbortController, Headers, Response, TextDecoder, __KISS_SW_SHELL__ */
 
 // Service worker of the KISS Sorcar remote webapp.  It keeps the app
 // shell — the page and the /media assets it loads — available when the
@@ -25,7 +25,10 @@
 //     is served instead (tagged with a <meta name="kiss-offline-shell">
 //     so it reloads itself once the server answers again) and the
 //     network answer, if it arrives within NAV_ABORT_MS, refreshes the
-//     cache.
+//     cache, unless a later navigation's answer is cached already or
+//     the page names a /media asset this worker's shell lacks (a page
+//     of an upgraded server: only the new worker's install, all or
+//     nothing, may replace the shell it belongs to).
 //   * everything else (/ws, /api/*, /trajectories, the voice model) is
 //     not intercepted.
 (function () {
@@ -37,6 +40,14 @@
   const APP_PAGE = '/';
   const NAV_TIMEOUT_MS = 4000;
   const NAV_ABORT_MS = 30000;
+  const MEDIA_URL_RE = /\/media\/[A-Za-z0-9_.-]+\?v=[0-9a-f]+/g;
+
+  // Navigations to the app page, numbered as they start; the number of
+  // the one whose answer the cache holds; and the last write of the
+  // page, which the next one waits for.
+  let navigations = 0;
+  let cachedNavigation = 0;
+  let pageWrite = Promise.resolve();
 
   function putInCache(key, response) {
     return caches.open(CACHE_NAME).then(cache => cache.put(key, response));
@@ -44,6 +55,31 @@
 
   function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms, null));
+  }
+
+  // Whether every /media asset the page *html* names is in the shell.
+  function fitsShell(html) {
+    return (html.match(MEDIA_URL_RE) || []).every(
+      url => SHELL.urls.indexOf(url) >= 0,
+    );
+  }
+
+  // Cache *response*, the page of navigation number *navigation*, unless
+  // the cache holds the page of a later one: the answer of a request
+  // that stalled must not replace a newer page, but may fill a cache
+  // emptied meanwhile.  Writes are made one after the other.
+  function cachePage(navigation, response) {
+    pageWrite = pageWrite
+      .then(() => caches.open(CACHE_NAME))
+      .then(cache =>
+        cache.match(APP_PAGE).then(cached => {
+          if (cached && navigation < cachedNavigation) return null;
+          cachedNavigation = navigation;
+          return cache.put(APP_PAGE, response);
+        }),
+      )
+      .catch(() => null);
+    return pageWrite;
   }
 
   function isStaleShellCache(name) {
@@ -64,11 +100,34 @@
     });
   }
 
+  // The server's page as a response made of the bytes read from it:
+  // the browser gets the page in one piece.  The server's own response,
+  // read on a copy and then handed over, reached the page's parser as a
+  // stream this worker had to pump, 30 ms behind its first byte.  The
+  // body was decoded on the way in, so the length the server named for
+  // its encoded form goes, as in markOffline.
+  function wholePage(response, body) {
+    const headers = new Headers(response.headers);
+    headers.delete('content-length');
+    return new Response(body, {
+      status: 200,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+
   // Network first for the app page.  `network` settles with the server's
-  // response once its body is complete (read on a copy): a link that
+  // response once its body is complete: a link that
   // stalls or breaks after the headers has delivered no page, and the
   // start of one, handed to the browser, never loads the scripts that
-  // reconnect.  The race below gives up on it after NAV_TIMEOUT_MS (or
+  // reconnect.  A page (status 200) is answered and cached as
+  // wholePage; any other answer (an error page, a redirect, which
+  // has no status to copy) is read on a copy and passed on as it came.
+  // Only a page with something in it is cached: an empty 200 or a 204
+  // in the cached page's place would be a blank screen the next time
+  // the network is away.  And only one that fits this worker's shell,
+  // by cachePage, which keeps the page of the latest navigation.
+  // The race below gives up on it after NAV_TIMEOUT_MS (or
   // on error / 5xx) and serves the cached page.  The worker is kept alive
   // until the network answers so the cached page is refreshed even when
   // the timeout already answered the navigation.  A request that has
@@ -80,6 +139,7 @@
   // of the cached page would wait behind the request the worker gave up
   // on, time out as well, and leave the page on its cached copy.
   function networkFirstPage(event) {
+    const navigation = ++navigations;
     let refresh = null;
     const stalled = new AbortController();
     const giveUp = setTimeout(() => stalled.abort(), NAV_ABORT_MS);
@@ -87,15 +147,20 @@
       cache: 'no-store',
       signal: stalled.signal,
     })
-      .then(response =>
-        response
+      .then(response => {
+        if (response.status === 200) {
+          return response.arrayBuffer().then(body => {
+            if (body.byteLength && fitsShell(new TextDecoder().decode(body))) {
+              refresh = cachePage(navigation, wholePage(response, body));
+            }
+            return wholePage(response, body);
+          });
+        }
+        return response
           .clone()
           .arrayBuffer()
-          .then(() => {
-            if (response.ok) refresh = putInCache(APP_PAGE, response.clone());
-            return response;
-          }),
-      )
+          .then(() => response);
+      })
       .finally(() => clearTimeout(giveUp));
     event.waitUntil(network.then(() => refresh).catch(() => null));
     const usable = network

@@ -81,7 +81,7 @@ function announceSubagent(win, parentId, fields) {
 }
 
 /** The tool_call event a parent emits for *toolName* spawning one child. */
-function spawnCall(toolName, parentId, parentTask) {
+function spawnCall(toolName, parentId) {
   const extras =
     toolName === 'run_parallel'
       ? {tasks: JSON.stringify(['child job'])}
@@ -90,7 +90,7 @@ function spawnCall(toolName, parentId, parentTask) {
     type: 'tool_call',
     name: toolName,
     extras,
-    taskId: parentTask,
+    taskId: PARENT_TASK,
     tabId: parentId,
   };
 }
@@ -109,7 +109,7 @@ function liveChildFinishes(toolName) {
     startTs: Date.now(),
     taskId: PARENT_TASK,
   });
-  send(win, spawnCall(toolName, parentId, PARENT_TASK));
+  send(win, spawnCall(toolName, parentId));
   const panel = toolPanel(win, toolName);
   assert.ok(panel, toolName + ' tool_call must render a panel');
 
@@ -182,7 +182,7 @@ function replayFinishedParent(toolName) {
     tabId: parentId,
     events: [
       {type: 'prompt', text: 'parent'},
-      spawnCall(toolName, parentId, PARENT_TASK),
+      spawnCall(toolName, parentId),
       {
         type: 'tool_result',
         tool_name: toolName,
@@ -284,7 +284,7 @@ function runAgentNoChildDoesNotStealNextSpawn() {
   });
   // A run_agent call that never dispatched: the tool returns an error
   // string (is_error false -- the tool itself answered) with no child.
-  send(win, spawnCall('run_agent', parentId, PARENT_TASK));
+  send(win, spawnCall('run_agent', parentId));
   send(win, {
     type: 'tool_result',
     tool_name: 'run_agent',
@@ -294,7 +294,7 @@ function runAgentNoChildDoesNotStealNextSpawn() {
     tabId: parentId,
   });
 
-  send(win, spawnCall('run_parallel', parentId, PARENT_TASK));
+  send(win, spawnCall('run_parallel', parentId));
   const before = posted.length;
   send(win, {
     type: 'new_tab',
@@ -347,7 +347,7 @@ function runAgentMultiChildDispatchLive() {
     startTs: Date.now(),
     taskId: PARENT_TASK,
   });
-  send(win, spawnCall('run_agent', parentId, PARENT_TASK));
+  send(win, spawnCall('run_agent', parentId));
 
   // Child 1 runs and finishes: its tab closes while the dispatch is
   // still running.
@@ -593,7 +593,7 @@ function doneUnderfilledRunParallelDoesNotStealLiveRunAgentChild() {
     startTs: Date.now(),
     taskId: PARENT_TASK,
   });
-  send(win, spawnCall('run_parallel', parentId, PARENT_TASK));
+  send(win, spawnCall('run_parallel', parentId));
   send(win, {
     type: 'tool_result',
     tool_name: 'run_parallel',
@@ -602,7 +602,7 @@ function doneUnderfilledRunParallelDoesNotStealLiveRunAgentChild() {
     taskId: PARENT_TASK,
     tabId: parentId,
   });
-  send(win, spawnCall('run_agent', parentId, PARENT_TASK));
+  send(win, spawnCall('run_agent', parentId));
   const before = posted.length;
   send(win, {
     type: 'new_tab',
@@ -659,7 +659,7 @@ function freshReconnectShowsRunningChild(toolName) {
     startTs: T0,
     taskId: PARENT_TASK,
   });
-  const call = spawnCall(toolName, parentId, PARENT_TASK);
+  const call = spawnCall(toolName, parentId);
   call.ts = T0 + 1000;
   send(win, {
     type: 'task_events',

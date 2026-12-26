@@ -25,7 +25,8 @@ Only the standard library plus PyYAML (already a project dependency) is used.
 import os
 import re
 import uuid
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,7 +34,7 @@ from typing import Any
 
 import yaml
 
-from kiss.core import user_context
+from kiss.core import guest, user_context
 from kiss.core.file_lock import exclusive_file_lock
 from kiss.core.utils import (
     atomic_write_text,
@@ -64,11 +65,12 @@ MUTATION_LOCK_TIMEOUT = 60.0
 FRONTMATTER_KEYS = ("title", "uuid", "summary", "created", "updated")
 
 # Who wrote a page and on what evidence: ``task`` is the task that last
-# wrote it (its events are in history.db), ``writer`` is ``agent`` or the
-# kind of maintenance job, ``verified`` is when an agent holding the
-# evidence last wrote it (unlike ``updated``, a job's rewrite does not
-# move it: see :func:`evidence_time`), ``sources`` is where its facts come
-# from and ``review_after`` is the date after which they need re-verifying.
+# wrote it (its events are in events.db, or in events.old.db once its chat
+# is archived), ``writer`` is ``agent`` or the kind of maintenance job,
+# ``verified`` is when an agent holding the evidence last wrote it (unlike
+# ``updated``, a job's rewrite does not move it: see :func:`evidence_time`),
+# ``sources`` is where its facts come from and ``review_after`` is the date
+# after which they need re-verifying.
 PROVENANCE_KEYS = ("task", "writer", "verified", "sources", "review_after")
 
 # Provenance set by the writing code alone (``MemoryDir.write(extra=...)``):
@@ -272,8 +274,58 @@ def render_page(frontmatter: dict[str, Any], body: str) -> str:
     return f"---\n{yaml_text}---\n{text}"
 
 
+@contextmanager
+def _lock_in_store(store: Path | None, lock_path: Path) -> Iterator[bool]:
+    """Hold the lock file *lock_path* of a memory, with the store the memory is in held open.
+
+    The lock file of a guest's memory is a file of the guest's store,
+    and taking it makes it, with the folders above it.  The store is
+    held first, for as long as the lock is (:func:`kiss.core.guest.store_open`):
+    one that is closed is left as it is, and the block does not run.
+    The lock file is closed before the store is let go, whatever ends
+    the block: a Stop of the thread that arrives as the lock is taken
+    or given back too.  One case is left: a Stop that arrives just as
+    the ``with`` of this very block is entered or left ends nothing of
+    it.  The lock stays held and the store too until the Stop is
+    dropped, and a later writer of the memory waits for the lock
+    meanwhile (:data:`MUTATION_LOCK_TIMEOUT` at most).  A Stop that is
+    kept for longer than its thread lives leaves the lock file open
+    after the store was let go: a seal of the store meanwhile deletes
+    the file, which holds no text.
+    For the owner's memory (*store* is ``None``) there is no store to hold.
+
+    Args:
+        store: The store the memory is in (:attr:`MemoryDir.store`).
+        lock_path: The lock file of the memory.
+
+    Yields:
+        ``True``, as :func:`~kiss.core.file_lock.exclusive_file_lock` does.
+
+    Raises:
+        TimeoutError: The lock is still held after :data:`MUTATION_LOCK_TIMEOUT`.
+        OSError: *store* is closed (a ``FileNotFoundError``) or cannot be held.
+    """
+    with guest.store_open(store):
+        lock = exclusive_file_lock(lock_path, timeout=MUTATION_LOCK_TIMEOUT)
+        try:
+            with lock as locked:
+                yield locked
+        finally:
+            # A Stop that arrived as the lock was entered or left skipped its
+            # ``with``: the lock is still held then, and is given back here.
+            lock.gen.close()
+
+
 class MemoryDir:
     """A flat directory of memory pages with safe, validated file access.
+
+    ``store`` is the store of the guest whose memory this is, ``None``
+    for the owner's: the one of the context the directory is made in.
+    A guest's store is sealed while nobody uses it, so whatever makes
+    or changes a file of the memory later holds that store open
+    meanwhile, on whichever thread (:func:`kiss.core.guest.store_open`),
+    and so does the index while it lists the pages and reads one
+    (:meth:`VectorIndex.sync <kiss.core.memoryfield.index.VectorIndex.sync>`).
 
     Args:
         root: Directory that holds the pages. Created on first write.
@@ -293,6 +345,7 @@ class MemoryDir:
                 f"Memory directory {self.root} is not inside the store of {ctx.user}: "
                 "a guest's memory is kept in their own store."
             )
+        self.store = None if ctx is None else ctx.store
 
     def page_path(self, name: str) -> Path:
         """Return the on-disk path of page *name*, validating the name.
@@ -423,6 +476,9 @@ class MemoryDir:
             TimeoutError: If another process holds the memory's lock past
                 :data:`MUTATION_LOCK_TIMEOUT`; nothing is written.
             PageChangedError: If the page is not *expected*; nothing is written.
+            OSError: If the memory is a guest's whose store is closed (a
+                ``FileNotFoundError``) or cannot be held; nothing is
+                written (:func:`_lock_in_store`).
         """
         path = self.page_path(name)
         tombstone = self._tombstone_dir() / path.stem
@@ -507,9 +563,11 @@ class MemoryDir:
         the tombstone, W unlinks the tombstone), and two writes of one page
         could lose an update between reading the old frontmatter and
         publishing the new page.  Entering raises ``TimeoutError`` when
-        the lock is still held after :data:`MUTATION_LOCK_TIMEOUT`.
+        the lock is still held after :data:`MUTATION_LOCK_TIMEOUT`, and
+        an ``OSError`` when the memory is a guest's whose store is
+        closed or cannot be held (:func:`_lock_in_store`).
         """
-        return exclusive_file_lock(Path(f"{self.root}.lock"), timeout=MUTATION_LOCK_TIMEOUT)
+        return _lock_in_store(self.store, Path(f"{self.root}.lock"))
 
     def _tombstone_dir(self) -> Path:
         """Return the tombstone directory, refusing one that is a symlink."""
@@ -541,13 +599,16 @@ class MemoryDir:
                 members' in its archive).
 
         Raises:
-            FileNotFoundError: If the page does not exist.
+            FileNotFoundError: If the page does not exist, or the memory
+                is a guest's whose store is closed (:func:`_lock_in_store`).
             ValueError: If the name is invalid, or the tombstone directory is
                 a symlink -- a write through it would land outside the
                 memory; the page is then kept.
             TimeoutError: If another process holds the memory's lock past
                 :data:`MUTATION_LOCK_TIMEOUT`; the page is then kept.
             PageChangedError: If the page is not *expected*; it is then kept.
+            OSError: If the memory is a guest's whose store cannot be
+                held; the page is then kept (:func:`_lock_in_store`).
         """
         path = self.page_path(name)
         tombstone = self._tombstone_dir() / path.stem

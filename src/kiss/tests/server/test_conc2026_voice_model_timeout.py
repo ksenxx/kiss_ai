@@ -24,6 +24,7 @@ override read at call time by ``speech.download_timeout_seconds``.
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import os
 import socket
@@ -34,6 +35,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -44,16 +46,21 @@ from kiss.core.file_lock import lock_exclusive, unlock
 from kiss.server import speech
 from kiss.tests.local_ws import make_test_tls
 
+_SOCKET_TIMEOUT = 10.0
+"""Bound of every accept and read of the test servers."""
 
-def _trickle(listener: socket.socket, head: bytes, tail: bytes, stop: threading.Event) -> None:
+
+def _trickle(listener: socket.socket, stop: threading.Event, head: bytes, tail: bytes) -> None:
     """Serve one connection of *listener*: *head* at once, then *tail* a byte every 0.05 s."""
     try:
         conn, _ = listener.accept()
-    except OSError:  # listener closed at cleanup
+    except OSError:  # accept timed out: nobody connected
         return
     with conn:
+        conn.settimeout(_SOCKET_TIMEOUT)
         try:
-            conn.recv(65536)  # the request
+            if not conn.recv(65536):  # the request, or the cleanup's wake-up
+                return
             conn.sendall(head)
             for i in range(len(tail)):
                 if stop.wait(0.05):
@@ -61,6 +68,30 @@ def _trickle(listener: socket.socket, head: bytes, tail: bytes, stop: threading.
                 conn.sendall(tail[i : i + 1])
         except OSError:  # the download gave up: what the tests want
             return
+
+
+def _black_hole(
+    listener: socket.socket, stop: threading.Event, accepted: list[socket.socket],
+) -> None:
+    """Accept one connection of *listener* into *accepted*; never reply to it."""
+    try:
+        conn, _ = listener.accept()
+    except OSError:  # accept timed out: nobody connected
+        return
+    if stop.is_set():  # the cleanup's wake-up
+        conn.close()
+    else:
+        accepted.append(conn)
+
+
+def _stop_server(listener: socket.socket, stop: threading.Event, thread: threading.Thread) -> None:
+    """Stop *thread* serving *listener*: wake a pending accept, join, close."""
+    stop.set()
+    with contextlib.suppress(OSError):  # nothing listens any more: no accept to wake
+        socket.create_connection(listener.getsockname(), 1).close()
+    thread.join(_SOCKET_TIMEOUT)
+    listener.close()
+    assert not thread.is_alive(), "a test server thread outlived its test"
 
 
 def _assert_download_lock_released(cache: Path) -> None:
@@ -74,50 +105,47 @@ class TestVoiceModelDownloadTimeout(unittest.TestCase):
     """A stalled download errors out instead of wedging the lock holder."""
 
     def setUp(self) -> None:
-        self._saved_url = ws.VOICE_MODEL_URL
-        self._saved_timeout = os.environ.get("KISS_VOICE_DOWNLOAD_TIMEOUT")
-        self._saved_total = os.environ.get("KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT")
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.enterContext(pytest.MonkeyPatch.context()).setenv("KISS_HOME", self._tmp.name)
+        # Every setting the download reads, restored when the test ends
+        # (also those a test changes through ``os.environ`` later): no
+        # inherited total deadline, and loopback never goes to a proxy.
+        environ = self.enterContext(pytest.MonkeyPatch.context())
+        environ.setattr(ws, "VOICE_MODEL_URL", ws.VOICE_MODEL_URL)
+        environ.setenv("KISS_HOME", self._tmp.name)
+        environ.setenv("KISS_VOICE_DOWNLOAD_TIMEOUT", "1")
+        # setenv first: delenv of an absent key records no undo, and the
+        # tests below assign this key through ``os.environ``.
+        environ.setenv("KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT", "")
+        environ.delenv("KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT")
+        environ.setenv("no_proxy", "127.0.0.1,localhost")
+        environ.setenv("NO_PROXY", "127.0.0.1,localhost")
         self.cache = ws._voice_model_cache_path()
         self.cache.parent.mkdir()
-        os.environ["KISS_VOICE_DOWNLOAD_TIMEOUT"] = "1"
 
-    def tearDown(self) -> None:
-        ws.VOICE_MODEL_URL = self._saved_url
-        if self._saved_timeout is None:
-            os.environ.pop("KISS_VOICE_DOWNLOAD_TIMEOUT", None)
-        else:
-            os.environ["KISS_VOICE_DOWNLOAD_TIMEOUT"] = self._saved_timeout
-        if self._saved_total is None:
-            os.environ.pop("KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT", None)
-        else:
-            os.environ["KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT"] = self._saved_total
+    def _serve(self, target: Callable[..., None], *args: object) -> socket.socket:
+        """Run ``target(listener, stop, *args)`` on a fresh loopback listener until cleanup."""
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(_SOCKET_TIMEOUT)
+        stop = threading.Event()
+        thread = threading.Thread(target=target, args=(listener, stop, *args), daemon=True)
+        thread.start()
+        self.addCleanup(_stop_server, listener, stop, thread)
+        return listener
 
     def test_black_holed_download_errors_instead_of_hanging(self) -> None:
         """A server that accepts and never replies cannot wedge the lock."""
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.addCleanup(listener.close)
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
-        port = listener.getsockname()[1]
         accepted: list[socket.socket] = []
 
-        def black_hole() -> None:
-            try:
-                conn, _ = listener.accept()
-            except OSError:  # listener closed at cleanup
-                return
-            accepted.append(conn)  # keep the connection open, send nothing
-
-        acceptor = threading.Thread(target=black_hole, daemon=True)
-        acceptor.start()
         def close_accepted() -> None:
             for c in accepted:
                 c.close()
 
+        # Registered first, so it runs after the server thread is joined.
         self.addCleanup(close_accepted)
+        port = self._serve(_black_hole, accepted).getsockname()[1]
         ws.VOICE_MODEL_URL = f"http://127.0.0.1:{port}/model.tar.gz"
 
         result: list[object] = []
@@ -134,6 +162,7 @@ class TestVoiceModelDownloadTimeout(unittest.TestCase):
             "connection while holding _voice_model_lock",
         )
         self.assertEqual(result, [None])
+        self.assertEqual(len(accepted), 1, "the download never reached the black hole")
         self.assertFalse(self.cache.exists())
         # The lock was released: a follow-up caller is not convoyed.
         _assert_download_lock_released(self.cache)
@@ -207,8 +236,6 @@ class TestVoiceModelDownloadTimeout(unittest.TestCase):
         """
         os.environ["KISS_VOICE_DOWNLOAD_TIMEOUT"] = "1"
         os.environ["KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT"] = "0.5"
-        stop_sending = threading.Event()
-        self.addCleanup(stop_sending.set)
         environ = self.enterContext(pytest.MonkeyPatch.context())
         slow = b"x" * 200  # a byte every 0.05 s: 10 s of framing, 20 deadlines' worth
         proxy_reply = b"HTTP/1.1 200 Connection established\r\n"
@@ -217,14 +244,7 @@ class TestVoiceModelDownloadTimeout(unittest.TestCase):
             (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"5;ext=" + slow + b"\r\n"),
             (proxy_reply, b"X-Proxy: " + slow + b"\r\n\r\n"),
         ):
-            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.addCleanup(listener.close)
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-            port = listener.getsockname()[1]
-            threading.Thread(
-                target=_trickle, args=(listener, at_once, trickled, stop_sending), daemon=True,
-            ).start()
+            port = self._serve(_trickle, at_once, trickled).getsockname()[1]
             url = f"http://127.0.0.1:{port}/model.tar.gz"
             if at_once is proxy_reply:  # the listener is the proxy the environment names
                 environ.setenv("https_proxy", f"http://127.0.0.1:{port}")
@@ -247,20 +267,9 @@ class TestVoiceModelDownloadTimeout(unittest.TestCase):
         deadline is asked to watch is closed unused, there and then.
         """
         os.environ["KISS_VOICE_DOWNLOAD_TIMEOUT"] = "1"
-        stop_sending = threading.Event()
-        self.addCleanup(stop_sending.set)
         head = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n"
         tail = b"X-Slow: " + b"x" * 200 + b"\r\n\r\n"  # 10 s of headers, a byte per read
-        listeners = []
-        for _ in range(2):
-            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.addCleanup(listener.close)
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-            threading.Thread(
-                target=_trickle, args=(listener, head, tail, stop_sending), daemon=True,
-            ).start()
-            listeners.append(listener)
+        listeners = [self._serve(_trickle, head, tail) for _ in range(2)]
         # A connection made as the deadline fired: the deadline is asked to watch it afterwards.
         deadline = http_deadline.Deadline(60)
         self.addCleanup(deadline.close)
@@ -299,18 +308,8 @@ class TestVoiceModelDownloadTimeout(unittest.TestCase):
         """
         os.environ["KISS_VOICE_DOWNLOAD_TIMEOUT"] = "5"
         os.environ["KISS_VOICE_DOWNLOAD_TOTAL_TIMEOUT"] = "0.5"
-        stop_sending = threading.Event()
-        self.addCleanup(stop_sending.set)
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.addCleanup(listener.close)
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
         # The header of a 16 KiB TLS record, then its bytes one by one: 10 s of handshake.
-        threading.Thread(
-            target=_trickle,
-            args=(listener, b"", b"\x16\x03\x03\x40\x00" + b"x" * 200, stop_sending),
-            daemon=True,
-        ).start()
+        listener = self._serve(_trickle, b"", b"\x16\x03\x03\x40\x00" + b"x" * 200)
         started = time.monotonic()
         with self.assertRaises(TimeoutError):
             speech._download_url_to_file(
@@ -323,7 +322,10 @@ class TestVoiceModelDownloadTimeout(unittest.TestCase):
         self.addCleanup(full.close)
         full.bind(("127.0.0.1", 0))
         full.listen(0)
-        self.addCleanup(socket.create_connection(full.getsockname()).close)
+        try:
+            self.addCleanup(socket.create_connection(full.getsockname(), 1).close)
+        except OSError:
+            self.skipTest("a listen queue of one cannot be filled here")
         try:
             socket.create_connection(full.getsockname(), 0.3).close()
         except TimeoutError:

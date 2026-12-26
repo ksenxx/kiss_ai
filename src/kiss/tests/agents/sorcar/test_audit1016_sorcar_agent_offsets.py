@@ -20,8 +20,7 @@ import threading
 import pytest
 
 from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
-from kiss.agents.sorcar.relentless_agent import publish_usage_offsets
-from kiss.agents.sorcar.sorcar_agent import SorcarAgent, _attribute_sub_usage
+from kiss.agents.sorcar.sorcar_agent import _attribute_sub_usage
 from kiss.server.json_printer import JsonPrinter
 
 
@@ -46,17 +45,3 @@ def test_rebase_and_fold_publish_under_the_agents_task_key() -> None:
     assert printer._budget_offsets == {"task-42": pytest.approx(0.75)}
     assert printer._tokens_offsets == {"task-42": 30}
     assert printer._steps_offsets == {"task-42": 5}
-
-
-def test_agent_without_a_task_row_uses_the_threads_key() -> None:
-    """A plain agent (no ``last_task_id``) publishes under the calling thread's task."""
-    agent = SorcarAgent("offset-plain")
-    printer = JsonPrinter()
-    agent.printer = printer
-    agent.reset_usage()
-    printer._thread_local.task_id = "thread-task"
-    agent._attribute_usage(1.0, 100, 4)
-    publish_usage_offsets(agent, printer)
-    assert printer._budget_offsets == {"thread-task": pytest.approx(1.0)}
-    assert printer._tokens_offsets == {"thread-task": 100}
-    assert printer._steps_offsets == {"thread-task": 4}

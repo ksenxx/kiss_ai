@@ -107,21 +107,25 @@ class _LatePromptPrinter(JsonPrinter):
         self.server: AgentServer | None = None
         self.late_prompt = ""
         self.worker: threading.Thread | None = None
-        self._submitted = False
+        self.started = threading.Event()  # set once ``worker`` is
 
     def broadcast(self, event: dict[str, Any]) -> None:
-        """Record *event*; on the first ``status running:true`` queue the late prompt."""
+        """Record *event*; on the first ``status running:true`` note the worker.
+
+        That status is sent on the run's own thread; with a ``server`` set
+        the late prompt is queued there too.
+        """
         self.events.append(dict(event))
         super().broadcast(event)
         if (
             event.get("type") == "status"
             and event.get("running") is True
-            and not self._submitted
-            and self.server is not None
+            and not self.started.is_set()
         ):
-            self._submitted = True
             self.worker = threading.current_thread()
-            self.server._cmd_run({"tabId": _TAB, "prompt": self.late_prompt})
+            self.started.set()
+            if self.server is not None:
+                self.server._cmd_run({"tabId": _TAB, "prompt": self.late_prompt})
 
 
 @pytest.fixture(autouse=True)
@@ -152,23 +156,24 @@ def _isolate(tmp_path: Path) -> Iterator[Path]:
         home.cleanup()
 
 
-def _wait_idle() -> None:
-    """Wait until no worker thread is installed on the tab (joining each in turn)."""
-    deadline = time.time() + _WAIT_S
-    while time.time() < deadline:
+def _wait_idle(printer: _LatePromptPrinter) -> None:
+    """Join the tab's first worker (*printer*'s), then each run it re-dispatched, in turn.
+
+    A worker re-dispatches what its run left from its own ``finally``, and
+    ``_cmd_run`` starts the follow-up's thread before it returns: once a
+    worker has ended, the tab's ``task_thread`` is its started successor
+    or None.
+    """
+    deadline = time.monotonic() + _WAIT_S
+    assert printer.started.wait(_WAIT_S), "the run never started"
+    thread = printer.worker
+    while thread is not None:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        assert not thread.is_alive(), "worker thread did not finish"
         with agent_state.STATE_LOCK:
             st = agent_state.find_by_tab(_TAB)
-            thread = st.task_thread if st is not None else None
-        if thread is not None:
-            thread.join(timeout=max(0.0, deadline - time.time()))
-            assert not thread.is_alive(), "worker thread did not finish"
-            continue
-        time.sleep(0.3)
-        with agent_state.STATE_LOCK:
-            st = agent_state.find_by_tab(_TAB)
-            if st is None or st.task_thread is None:
-                return
-    raise AssertionError("tab never went idle")
+            successor = st.task_thread if st is not None else None
+        thread = None if successor is thread else successor
 
 
 def test_followup_after_slash_run_is_a_plain_run(
@@ -191,7 +196,7 @@ def test_followup_after_slash_run_is_a_plain_run(
         "model": _UNKNOWN_MODEL,
         "classifyTasks": False,
     })
-    _wait_idle()
+    _wait_idle(printer)
     # Both runs ended on the runner's no-model exit: the first (the
     # slash command) and the re-dispatched follow-up.
     results = [e for e in printer.events if e.get("type") == "result"]
@@ -239,11 +244,7 @@ def test_followup_of_a_tab_closed_since_its_run_ended_starts_no_task(tmp_path: P
         assert agent_state.find_by_tab(_TAB) is None, "the idle tab's state outlived its close"
         closed_at = len(printer.events)
         redispatch.release()
-        worker = printer.worker
-        assert worker is not None
-        worker.join(_WAIT_S)
-        assert not worker.is_alive(), "the first run's thread never ended"
-    _wait_idle()
+        _wait_idle(printer)
     since_close = printer.events[closed_at:]
     started = [e for e in since_close if e.get("type") in ("clear", "result") or e.get("running")]
     assert started == [], started
@@ -294,6 +295,8 @@ def test_a_script_leaves_alone_the_tab_published_again_meanwhile(
     publication it is).  The script then puts the run on a chat and a
     folder of its own: the tab's row, its view and its transcript stay
     as published, and the run goes on unseen on the script's chat.
+    The tab opened again empty keeps the view of the run it was closed
+    at for as long as that run goes on, and nothing of it afterwards.
     """
     _register_override_sea(tmp_path)
     printer = _LatePromptPrinter()
@@ -318,10 +321,11 @@ def test_a_script_leaves_alone_the_tab_published_again_meanwhile(
         opened, opened_at = _row(server), len(printer.events)
         viewed = server._tab_chat_views.get(_TAB)
         script.release()
-    _wait_idle()
+    _wait_idle(printer)
     assert opened["chatId"] == shown
     assert _row(server) == opened
-    assert server._tab_chat_views.get(_TAB) == viewed != "a1213-script-chat"
+    assert viewed != "a1213-script-chat"
+    assert server._tab_chat_views.get(_TAB) == (None if meanwhile == "reopened" else viewed)
     assert state.chat_id == "a1213-script-chat"
     cleared = [
         e for e in printer.events[opened_at:] if e.get("type") == "clear" and e.get("tabId") == _TAB
@@ -329,10 +333,17 @@ def test_a_script_leaves_alone_the_tab_published_again_meanwhile(
     assert cleared == [], cleared
 
 
-def _stop_at_return_of(code: CodeType, frame: FrameType, event: str, _arg: object) -> None:
-    """A thread's profile function: the runner's Stop, injected as it returns from *code*."""
+def _stop_at_return_of(
+    code: CodeType, stopped: list[threading.Thread], frame: FrameType, event: str, _arg: object
+) -> None:
+    """A thread's profile function: the runner's Stop, injected as it returns from *code*.
+
+    The thread it is injected into is appended to *stopped* first: the
+    interrupt may be raised on this function's next instruction.
+    """
     if event == "return" and frame.f_code is code:
         sys.setprofile(None)
+        stopped.append(threading.current_thread())
         inject_stop(threading.current_thread())
 
 
@@ -356,14 +367,20 @@ def test_a_run_stopped_as_its_script_s_chat_is_published_is_on_that_chat(
     _register_override_sea(tmp_path)
     printer = _LatePromptPrinter()
     server = AgentServer(printer=printer)
-    threading.setprofile(functools.partial(_stop_at_return_of, publication.__code__))
+    stopped: list[threading.Thread] = []
+    previous = threading.getprofile()
+    threading.setprofile(functools.partial(_stop_at_return_of, publication.__code__, stopped))
     try:
         _start_override_run(server, tmp_path)
     finally:
-        threading.setprofile(None)
+        threading.setprofile(previous)
     state = agent_state.find_by_tab(_TAB)
     assert state is not None
-    _wait_idle()
+    _wait_idle(printer)
+    # The Stop landed on the run's own thread, once, and stopped the run.
+    assert stopped == [printer.worker]
+    results = [str(e.get("text", "")) for e in printer.events if e.get("type") == "result"]
+    assert results == ["Task stopped by user"], results
     assert _row(server)["chatId"] == "a1213-script-chat"
     assert server._tab_chat_views.get(_TAB) == state.chat_id == "a1213-script-chat"
     told = [e["tabs"] for e in printer.events if e.get("type") == "tabs_state"]

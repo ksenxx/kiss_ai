@@ -10,13 +10,10 @@ const {
   makePage,
   send,
   readyTabId: initialTabId,
+  // Chat tabs have no row of their own: the open tabs are read back
+  // through the test API (a background root is not on the group strip).
+  tabRecord,
 } = require('./simplify2_harness');
-
-// Chat tabs have no row of their own: the open tabs are read back
-// through the test API (a background root is not on the group strip).
-function tabRecord(win, tabId) {
-  return win._testApi.openTabs().find(t => t.id === tabId) || null;
-}
 
 function testPhantomSubagentTabNotMaterialised() {
   const {win} = makePage();

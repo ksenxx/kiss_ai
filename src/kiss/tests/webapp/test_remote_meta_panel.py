@@ -2,6 +2,8 @@
 # Contributors:
 # Koushik Sen (ksen@berkeley.edu)
 # add your name here
+# ruff: noqa: F811  (module fixtures imported from
+#   kiss.tests.webapp.remote_static_page are used by param name)
 """End-to-end tests for the docked side panel of the remote webapp and
 for the Task Info line of its chat.
 
@@ -47,17 +49,16 @@ to a real browser.
 
 from __future__ import annotations
 
-import functools
-import http.server
-import threading
-from collections.abc import Iterator
-from pathlib import Path
-
 import pytest
-from playwright.sync_api import Browser, Page, sync_playwright
+from playwright.sync_api import Browser, Page
 
-from kiss.server.web_server import _build_html
-from kiss.tests.conftest import PageServer, goto_retrying_network_change, write_media
+from kiss.tests.conftest import goto_retrying_network_change
+from kiss.tests.webapp.remote_static_page import (  # noqa: F401
+    PREPARE_JS,
+    browser,
+    open_desktop_page,
+    remote_url,
+)
 
 # Widths at or above the 900px desktop breakpoint.
 DESKTOP_WIDTHS = (900, 1280, 1920)
@@ -65,26 +66,6 @@ DESKTOP_WIDTHS = (900, 1280, 1920)
 # The docked panels' share of the browser window (--sidebar-default-w
 # and --meta-panel-w are both 20vw in remote-codex.css).
 PANEL_FRACTION = 0.2
-
-# main.js only reveals #app once the websocket handshake succeeds,
-# which never happens against a static server; an !important rule
-# beats the inline re-hiding (see test_remote_desktop_layout.py).
-# The rule names the display the stylesheet gives #app: a column,
-# and on the desktop page the grid whose columns are the panes.
-_PREPARE_JS = """
-() => {
-  const style = document.createElement('style');
-  style.textContent = `
-    #app { display: flex !important; }
-    @media (width >= 900px) {
-      body.remote-chat.remote-desktop #app { display: grid !important; }
-    }
-    #kiss-server-loading { display: none !important; }
-    #auth-modal { display: none !important; }
-  `;
-  document.head.appendChild(style);
-}
-"""
 
 _META_LAYOUT_JS = """
 () => {
@@ -152,51 +133,9 @@ _READ_MIRROR_JS = """
 """
 
 
-def _serve(directory: Path) -> Iterator[str]:
-    """Serve ``directory`` over HTTP on an ephemeral port; yield its URL."""
-    handler = functools.partial(
-        http.server.SimpleHTTPRequestHandler,
-        directory=str(directory),
-    )
-    httpd = PageServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{httpd.server_address[1]}/index.html"
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(timeout=5)
-
-
-@pytest.fixture(scope="module")
-def remote_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Serve the real remote HTML page plus the real media assets."""
-    root = tmp_path_factory.mktemp("remote-webapp")
-    (root / "index.html").write_text(_build_html(), encoding="utf-8")
-    write_media(root)
-    yield from _serve(root)
-
-
-@pytest.fixture(scope="module")
-def browser() -> Iterator[Browser]:
-    """Launch one headless Chromium for the whole module."""
-    with sync_playwright() as pw:
-        chromium = pw.chromium.launch()
-        try:
-            yield chromium
-        finally:
-            chromium.close()
-
-
 def _open_desktop_page(browser: Browser, url: str, width: int) -> Page:
     """Open the remote page at ``width`` in desktop mode."""
-    page = browser.new_page(viewport={"width": width, "height": 900})
-    goto_retrying_network_change(page, url)
-    page.wait_for_selector("body.remote-desktop", state="attached")
-    page.evaluate(_PREPARE_JS)
-    page.wait_for_selector("#meta-panel", state="visible")
-    return page
+    return open_desktop_page(browser, url, width, "#meta-panel")
 
 
 # A task on screen, as a run brings one: the daemon echoes the task's
@@ -224,6 +163,12 @@ def _open_task_info(page: Page) -> None:
     header.click()
     assert header.get_attribute("aria-expanded") == "true"
     page.wait_for_selector("#meta-list", state="visible")
+    # The line opens as a move (settleFold of main.js): what it holds is
+    # uncovered from the header down as the rows under it give way, and
+    # takes a press where it shows.  It shows whole when that is over.
+    page.wait_for_function(
+        "() => !document.getElementById('task-info-body').getAnimations().length"
+    )
 
 
 @pytest.mark.parametrize("width", DESKTOP_WIDTHS)
@@ -513,12 +458,16 @@ def _open_mobile_page(browser: Browser, url: str) -> Page:
     page = browser.new_page(
         viewport={"width": _MOBILE_WIDTH, "height": 900},
     )
-    goto_retrying_network_change(page, url)
-    page.wait_for_selector("body.remote-chat", state="attached")
-    page.evaluate(_PREPARE_JS)
-    page.wait_for_function(
-        "() => !document.body.classList.contains('remote-desktop')"
-    )
+    try:
+        goto_retrying_network_change(page, url)
+        page.wait_for_selector("body.remote-chat", state="attached")
+        page.evaluate(PREPARE_JS)
+        page.wait_for_function(
+            "() => !document.body.classList.contains('remote-desktop')"
+        )
+    except BaseException:
+        page.close()
+        raise
     return page
 
 
@@ -593,13 +542,16 @@ def test_mobile_drawer_slides_in_from_the_right_and_dismisses(
         )
         assert layout["btnExpanded"] == "true", layout
         assert layout["focusedId"] == "meta-close", layout
-        # The button ends 12px from the card's right edge and starts
-        # 16px under its top.
+        # The button lies over the end of the first section's bar: it
+        # ends 8px from the card's right edge and starts 16px under the
+        # top strip, where the card begins.
         close = page.get_by_role("button", name="Close side panel").bounding_box()
-        assert close is not None
-        assert [_MOBILE_WIDTH - close["x"] - close["width"], close["y"]] == pytest.approx(
-            [12, 16], abs=1,
-        ), close
+        strip = page.locator("#top-strip").bounding_box()
+        assert close is not None and strip is not None
+        assert [
+            _MOBILE_WIDTH - close["x"] - close["width"],
+            close["y"] - strip["y"] - strip["height"],
+        ] == pytest.approx([8, 16], abs=1), (close, strip)
 
         # Dismissal 1: the drawer's own close button.
         page.click("#meta-close")

@@ -20,35 +20,13 @@ No mocks, patches, fakes, or test doubles.
 from __future__ import annotations
 
 import json
-import shutil
 import sqlite3
-import tempfile
 import time
-from pathlib import Path
 
 import pytest
 
 import kiss.agents.sorcar.persistence as th
-from kiss.tests.persistence_helpers import close_db
-
-
-class _TempDbTestBase:
-    """Fresh temp SQLite DB per test, fully restored after."""
-
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
-        th._invalidate_chat_context_cache("")
-
-    def teardown_method(self) -> None:
-        close_db()
-        th._invalidate_chat_context_cache("")
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+from kiss.tests.agents.sorcar.conftest import TempDbTestBase
 
 
 class TestSafeCoercers:
@@ -72,7 +50,7 @@ class TestSafeCoercers:
         assert th._safe_float("3.25") == 3.25
 
 
-class TestLegacySchemaMigration(_TempDbTestBase):
+class TestLegacySchemaMigration(TempDbTestBase):
     """Old INTEGER-id schema is ported in place, indexes included."""
 
     def _make_legacy_db(self) -> sqlite3.Connection:
@@ -154,7 +132,7 @@ class TestLegacySchemaMigration(_TempDbTestBase):
         conn.close()
 
 
-class TestAddTaskAndExtra(_TempDbTestBase):
+class TestAddTaskAndExtra(TempDbTestBase):
     """Parent-id shapes, NaN sanitisation, and error paths."""
 
     def test_add_task_nan_cost_and_uuid_ids(self) -> None:
@@ -232,7 +210,7 @@ class TestAddTaskAndExtra(_TempDbTestBase):
         assert [tuple(row) for row in stored] == [(kept,) * 4] * 2
 
 
-class TestShutdownPersist(_TempDbTestBase):
+class TestShutdownPersist(TempDbTestBase):
     """Pre-emptive sentinel rewrite touches only sentinel rows."""
 
     def test_rewrites_only_sentinel_rows(self) -> None:
@@ -264,17 +242,18 @@ class TestShutdownPersist(_TempDbTestBase):
         assert results[t2] == "Agent Failed Abruptly"
 
 
-class TestPrefixMatch(_TempDbTestBase):
+class TestPrefixMatch(TempDbTestBase):
     """GLOB-escaped prefix matching, dedup, most-recent-first."""
 
     def test_prefix_match(self) -> None:
         th._add_task("fix the bug")
-        time.sleep(0.01)
         th._add_task("fix the bug")
-        time.sleep(0.01)
-        th._add_task("fix the docs")
-        time.sleep(0.01)
+        docs, _ = th._add_task("fix the docs")
         th._add_task("weird [*] chars?")
+        # The most recent use orders the matches: make it unambiguous, not clock-dependent.
+        th._get_db().execute(
+            "UPDATE task_history SET timestamp = timestamp + 60 WHERE id = ?", (docs,)
+        )
         assert th._prefix_match_tasks("fix the") == [
             "fix the docs", "fix the bug",
         ]
@@ -284,7 +263,7 @@ class TestPrefixMatch(_TempDbTestBase):
         assert th._prefix_match_tasks("fix", limit=0) == []
 
 
-class TestChatContextCache(_TempDbTestBase):
+class TestChatContextCache(TempDbTestBase):
     """Cache round-trip and invalidation on add/save."""
 
     def test_cache_invalidation(self) -> None:
@@ -299,7 +278,7 @@ class TestChatContextCache(_TempDbTestBase):
         )
 
 
-class TestNonFiniteColumns(_TempDbTestBase):
+class TestNonFiniteColumns(TempDbTestBase):
     """A non-finite number in a row never reaches the ``extra`` JSON of a history entry."""
 
     def test_nan_never_reaches_json(self) -> None:

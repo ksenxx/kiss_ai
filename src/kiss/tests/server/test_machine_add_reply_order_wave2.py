@@ -29,8 +29,8 @@ from unittest import IsolatedAsyncioTestCase
 
 from kiss.agents.sorcar import machines as mach
 from kiss.server.web_server import RemoteAccessServer
-from kiss.tests.conftest import find_free_port
 from kiss.tests.local_ws import _generate_self_signed_cert, open_local_connection
+from kiss.tests.remote_daemon import forget_machines
 
 
 def _silent_listener() -> socket.socket:
@@ -50,34 +50,33 @@ class TestMachineAddReplyOrder(IsolatedAsyncioTestCase):
     """A daemon with a stalled machine ``mute``, an add target, and a local client."""
 
     async def asyncSetUp(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        root = Path(self.tmpdir)
+        # Each cleanup is registered as its resource is made, so a failed
+        # set-up unwinds what it made (cleanups run last-registered first).
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
         self.target = _silent_listener()  # the add's address; closed to fail the add
+        self.addCleanup(self.target.close)
         self.mute = _silent_listener()  # registered; every ping of it stalls
+        self.addCleanup(self.mute.close)
         certfile = root / "cert.pem"
         keyfile = root / "key.pem"
         _generate_self_signed_cert(certfile, keyfile)
         # Registered before the daemon starts, so its registry watcher
         # sees no change (and pings nothing) during the test.
         mute = mach.Machine(name="mute", url=_url(self.mute), password="pw")
+        self.addCleanup(forget_machines)
         mute.cert_file().parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(certfile, mute.cert_file())  # pinned: the link really connects
         mach.save_machines([mute])
         self.server = RemoteAccessServer(
-            host="127.0.0.1", port=find_free_port(), certfile=str(certfile),
+            host="127.0.0.1", port=0, certfile=str(certfile),
             keyfile=str(keyfile), url_file=root / "remote-url.json",
             local_endpoint_file=root / "sorcar-local.json",
         )
+        self.addAsyncCleanup(self.server.stop_async)
         await self.server.start_async()
         self.reader, self.writer = await open_local_connection(self.server)
-
-    async def asyncTearDown(self) -> None:
-        self.writer.close()
-        self.target.close()
-        self.mute.close()
-        await self.server.stop_async()
-        mach.save_machines([])
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.addAsyncCleanup(self.writer.wait_closed)
+        self.addCleanup(self.writer.close)
 
     async def _send(self, cmd: dict[str, Any]) -> None:
         self.writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
@@ -97,12 +96,15 @@ class TestMachineAddReplyOrder(IsolatedAsyncioTestCase):
         # Named after the address's host: it waits for the add.
         await self._send({"type": "getMachineWorkDirs", "machine": "127.0.0.1"})
         await self._send({"type": "ping"})
-        while (await self._next())["type"] != "pong":
-            pass
-        self.target.close()  # the add fails now; its reply then pings "mute"
+        # The three replies in the order they come, under one deadline: the
+        # add waits on the target until the pong closes it.
         order: list[str] = []
-        while len(order) < 2:
-            msg = await self._next()
-            if msg["type"] == "machineWorkDirs" or msg.get("action") == "add":
-                order.append(msg["type"])
-        self.assertEqual(order, ["machines", "machineWorkDirs"])
+        async with asyncio.timeout(120):
+            while len(order) < 3:
+                msg = await self._next()
+                if msg["type"] in ("pong", "machineWorkDirs") or msg.get("action") == "add":
+                    order.append(msg["type"])
+                if msg["type"] == "pong":
+                    self.target.close()  # the add fails now; its reply then pings "mute"
+        self.assertEqual(order[0], "pong", "the add ended before the target closed")
+        self.assertEqual(order, ["pong", "machines", "machineWorkDirs"])

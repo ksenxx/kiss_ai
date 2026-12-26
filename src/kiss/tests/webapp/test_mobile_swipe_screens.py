@@ -20,10 +20,10 @@ screen, or a selecting drag, one in the composer, or one that began on
 an open panel (the settings), is not a swipe; the same drag beside the
 panel is one.
 
-The file screen's tab bar lists the open files, terminals and browser
-pages and nothing else, also when there is only one.  A swipe right
+The file screen's tab bar lists the open files, apps, terminals and
+browser pages and nothing else, also when there is only one.  A swipe right
 from it goes back to the chat that was on screen before it (its machine
-in the strip under the composer, its task in the transcript), whichever
+in the strip along the top, its task in the transcript), whichever
 chat the tab was opened from.  Stop and "Save chat", which stay on the
 file screen, act on that same chat.
 
@@ -34,7 +34,9 @@ the same touch events and native scrolling a finger would.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import functools
 import http.server
 import os
@@ -47,7 +49,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from kiss.agents.sorcar import machines as mach
 from kiss.agents.sorcar import persistence, web_stealth
-from kiss.server.browser_tab import _mouse_params
+from kiss.server.browser_tab import BrowserTabService, _mouse_params
 from kiss.tests.remote_daemon import start_remote_daemon
 from kiss.tests.server.test_explorer_scm_commands import (
     harness,  # noqa: F401  (module fixture used by param name)
@@ -265,9 +267,12 @@ def _press_app_tile(page, tile_id: str) -> None:
     page.click(f"#{tile_id}")
 
 
-def _open_file_from_drawer(page, name: str) -> None:
-    """Open *name* from the Explorer inside the task-info drawer; the
-    drawer closes and the file is the active tab."""
+def _open_file_from_drawer(page, name: str, shown: bool = True) -> None:
+    """Launch Explorer from the drawer and leave just the file tabs open.
+
+    *shown*: wait until the file is drawn, by its editor, the plain
+    viewer or its preview.
+    """
     if _screen(page) != "info":
         page.click("#meta-drawer-btn")
         _wait_screen(page, "info")
@@ -275,17 +280,25 @@ def _open_file_from_drawer(page, name: str) -> None:
     page.wait_for_selector(".explorer-row.is-file", timeout=15000)
     _explorer_row(page, name).click()
     _wait_screen(page, "file")
-    page.wait_for_selector(
-        _VIEW + ".monaco-editor, " + _VIEW + ".content-code-fallback, "
-        + _VIEW + ".content-html-frame",
-        timeout=30000,
-    )
+    if shown:
+        page.wait_for_selector(
+            _VIEW + ".monaco-editor, " + _VIEW + ".content-code-fallback, "
+            + _VIEW + ".content-html-frame",
+            timeout=30000,
+        )
+    # Explorer now has a tab of its own. Close it, not the file it opened.
+    page.click("#tab-list .content-tab:not(.active)[aria-label='Explorer'] .chat-tab-close")
+    page.wait_for_selector("#app-dock #explorer-app", state="attached")
 
 
 def _open_mobile(browser, harness):
     context, page, _ = _open_page_mobile(browser, harness)
-    _dismiss_toasts(page)
-    return context, page, _touch_session(page)
+    try:
+        _dismiss_toasts(page)
+        return context, page, _touch_session(page)
+    except BaseException:
+        context.close()
+        raise
 
 
 def _redraw_under_the_finger(page) -> None:
@@ -709,8 +722,8 @@ def _finger_scrolls_tabs(page, cdp, sel: str, x: float, y: float) -> bool:
 def test_a_finger_scrolls_the_tabs_from_anywhere_in_their_row(browser, harness):
     """On a phone or tablet the box that scrolls a row of tabs is as
     tall as a finger needs, not as a tab.  On the phone it reaches from
-    the window's top edge to the row's hairline, on the chat screen and
-    on the file screen: a finger that goes down on its first or last
+    the strip along the screen's top to the row's hairline, on the chat
+    screen and on the file screen: a finger that goes down on its first or last
     pixel rows, at its end, or right beside the button that lies
     against it on the file screen, the "x" of the file's pane (Chromium
     gives that button the touch), scrolls the tabs and turns no card.
@@ -719,7 +732,7 @@ def test_a_finger_scrolls_the_tabs_from_anywhere_in_their_row(browser, harness):
     the content pane's are each such a box from top to hairline."""
     context, page, _, _ = _open_phone_page(browser, harness)
     try:
-        page.wait_for_selector("#task-input", state="visible", timeout=30000)
+        page.wait_for_selector("#input-drawer-btn", state="visible", timeout=30000)
         page.wait_for_function("document.body.classList.contains('remote-mobile')")
         _dismiss_toasts(page)
         cdp = _touch_session(page)
@@ -734,9 +747,8 @@ def test_a_finger_scrolls_the_tabs_from_anywhere_in_their_row(browser, harness):
                 "type": "openSubagentTab", "tab_id": f"{chat}__sub{n}", "parent_tab_id": chat,
                 "description": f"child number {n}", "task_id": f"sub{n}", "isSubagentTab": True,
             })
-        pad = page.evaluate(
-            "parseFloat(getComputedStyle(document.getElementById('app')).paddingTop)"
-        )
+        # The row of the chat's tabs has opened (main.js: openTabStrip).
+        page.wait_for_function("() => !document.getElementById('tab-bar').getAnimations().length")
         for screen in ("chat", "file"):
             if screen == "file":
                 for n in range(8):
@@ -747,7 +759,9 @@ def test_a_finger_scrolls_the_tabs_from_anywhere_in_their_row(browser, harness):
             _wait_screen(page, screen)
             seen = page.evaluate(_TAB_ROW_JS, "#tab-list")
             left, top, right, bottom = seen["list"]
-            assert top == 0 and bottom - top >= _FINGER + pad, seen
+            strip_end = page.evaluate(
+                "() => document.getElementById('top-strip').getBoundingClientRect().bottom")
+            assert top == strip_end > 0 and bottom - top >= _FINGER, (seen, strip_end)
             assert bottom == pytest.approx(seen["row"][3] - seen["hairline"], abs=0.5), seen
             fills = page.locator(":is(#app, #content-tab-bar) > .kiss-expand-btn:visible")
             assert fills.count() == 0
@@ -759,8 +773,8 @@ def test_a_finger_scrolls_the_tabs_from_anywhere_in_their_row(browser, harness):
             if screen == "file":
                 near = page.locator("#content-tab-bar > .content-pane-close").bounding_box()
                 assert near["x"] == pytest.approx(right + 4, abs=0.5), (near, seen)
-                end = (right - 3, 5)
-            for x, y in ((right - 60, 2), (right - 60, bottom - 2), end):
+                end = (right - 3, top + 5)
+            for x, y in ((right - 60, top + 2), (right - 60, bottom - 2), end):
                 assert _finger_scrolls_tabs(page, cdp, "#tab-list", x, y), (screen, x, y)
             assert _screen(page) == screen
 
@@ -859,11 +873,15 @@ def box(harness):
         Path(harness.tmpdir) / "box-home", password="pw-box",
         seed=[{"chat_id": "box-chat", "task": "Box task", "result": "done"}],
     )
-    mach.save_machines([])
-    mach.add_and_introduce("box", daemon.url, "pw-box")
-    yield daemon
-    daemon.stop()
-    mach.save_machines([])
+    try:
+        mach.save_machines([])
+        mach.add_and_introduce("box", daemon.url, "pw-box")
+        yield daemon
+    finally:
+        try:
+            daemon.stop()
+        finally:
+            mach.save_machines([])
 
 
 # A page 3000px wide: red up to x = 100, green beyond.  Its top third is
@@ -945,23 +963,38 @@ def band_page(harness):
     saved = {k: os.environ.get(k) for k in ("KISS_HEADLESS", "KISS_BROWSER_HOME")}
     os.environ["KISS_HEADLESS"] = "1"
     os.environ["KISS_BROWSER_HOME"] = f"http://127.0.0.1:{httpd.server_address[1]}/"
-    yield os.environ["KISS_BROWSER_HOME"]
-    # The browser goes before the display it draws on.  It exits with
-    # its last tab; the service stays, for the next test's browser.
-    service = harness.server._agent_server.browser_tabs
-    for opened in service.open_events():
-        service.close(opened["tab_id"])
-    deadline = time.monotonic() + 30
-    while service._context is not None and time.monotonic() < deadline:
-        time.sleep(0.05)
-    web_stealth.stop_virtual_display()
-    for key, value in saved.items():
-        if value is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = value
-    httpd.shutdown()
-    httpd.server_close()
+    try:
+        yield os.environ["KISS_BROWSER_HOME"]
+        # The browser goes before the display it draws on.  It exits with
+        # its last tab; the service stays, for the next test's browser.
+        service = harness.server._agent_server.browser_tabs
+        for opened in service.open_events():
+            service.close(opened["tab_id"])
+        deadline = time.monotonic() + 30
+        while service._context is not None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert service._context is None, "the browser did not close with its last tab"
+        if service._loop is not None:
+            # The teardown forgets the context first and ends the browser
+            # after, under the launch lock: the lock is free once it has.
+            asyncio.run_coroutine_threadsafe(
+                _launch_lock_free(service), service._loop
+            ).result(timeout=30)
+        web_stealth.stop_virtual_display()
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        httpd.shutdown()
+        httpd.server_close()
+
+
+async def _launch_lock_free(service: BrowserTabService) -> None:
+    """Return once no lifecycle step of *service* (a teardown) holds its launch lock."""
+    async with service._launch_lock:
+        pass
 
 
 def _bar(page) -> list[str] | None:
@@ -970,6 +1003,18 @@ def _bar(page) -> list[str] | None:
         return None
     labels: list[str] = page.locator("#tab-list .chat-tab .chat-tab-label").all_inner_texts()
     return labels
+
+
+# What the hint of the browser tab's address field needs in its font,
+# and the room the field has for it: a longer hint is cut.
+_HINT_ROOM_JS = """() => {
+  const field = document.querySelector('.browser-url');
+  const style = getComputedStyle(field);
+  const pen = document.createElement('canvas').getContext('2d');
+  pen.font = [style.fontStyle, style.fontWeight, style.fontSize, style.fontFamily].join(' ');
+  const edges = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+  return {needs: pen.measureText(field.placeholder).width, has: field.clientWidth - edges};
+}"""
 
 
 def _seed_chat(harness, chat_id: str, task: str) -> None:
@@ -999,8 +1044,8 @@ def _pick_chat(page, cdp, chat_id: str, task: str, machine: str = "") -> None:
 
 
 def _chat_on_screen(page) -> tuple[str, str]:
-    """The chat screen as the user reads it: the machine the strip under
-    the composer names and the task the transcript opens with."""
+    """The chat screen as the user reads it: the machine the strip along
+    the top names and the task the transcript opens with."""
     shown = page.locator("#chat-machine-wrap .strip-select-label")
     assert shown.is_visible()
     machine = shown.inner_text()
@@ -1061,7 +1106,8 @@ def test_a_lone_browser_tab_has_its_bar_and_swipes_back_from_its_page(
     screen and still has its bar.  A swipe right on the streamed page
     goes back to the chat swiped from while what is under the finger
     (the document, or a strip of it that scrolls on its own) stands at
-    its left edge; scrolled sideways, the finger scrolls it back."""
+    its left edge; scrolled sideways, the finger scrolls it back.  The
+    hint of its address field is whole in the room the bar leaves it."""
     _seed_chat(harness, "alpha-chat", "Alpha task")
     _seed_chat(harness, "beta-chat", "Beta task")
     context, page, cdp = _open_mobile(browser, harness)
@@ -1074,6 +1120,8 @@ def test_a_lone_browser_tab_has_its_bar_and_swipes_back_from_its_page(
         _wait_band(page, _DOCUMENT_DOWN, "red")
         bar = _bar(page)
         assert bar is not None and len(bar) == 1
+        hint = page.evaluate(_HINT_ROOM_JS)
+        assert 0 < hint["needs"] <= hint["has"], hint
         box = page.locator(".browser-screen").bounding_box()
         assert box is not None
         for down in (_DOCUMENT_DOWN, _STRIP_DOWN):
@@ -1286,9 +1334,11 @@ def test_a_press_while_resized_frames_load_lands_where_the_picture_shows_it(brow
     would be; once the image shows the last frame, a press is mapped
     through that one.  The forwarded events are replayed on the page the
     frames are pictures of, the way the daemon replays them."""
-    remote = browser.new_page(viewport={"width": 640, "height": 480})
-    viewer = browser.new_page()
-    try:
+    with contextlib.ExitStack() as pages:
+        remote = browser.new_page(viewport={"width": 640, "height": 480})
+        pages.callback(remote.close)
+        viewer = browser.new_page()
+        pages.callback(viewer.close)
         remote.set_content(_BUTTON_PAGE)
         frames = []
         for width, height in ((640, 480), (1280, 960), (960, 720)):
@@ -1318,9 +1368,6 @@ def test_a_press_while_resized_frames_load_lands_where_the_picture_shows_it(brow
         for event in events:
             cdp.send("Input.dispatchMouseEvent", _mouse_params(event))
         assert remote.evaluate("window.hits") == 2, events
-    finally:
-        viewer.close()
-        remote.close()
 
 
 # ---- The streamed picture on a screen of two device pixels per CSS pixel ----
@@ -1415,5 +1462,204 @@ def test_the_streamed_picture_has_the_pixels_of_the_screen_that_shows_it(
         assert all(
             high == 2 * tall for wide, high, across, tall in pictures if wide == 2 * across
         ), pictures
+    finally:
+        context.close()
+
+
+# Start recording in ``window.browserSeen``: whether the Browser tab's
+# view had its "Connecting..." line in the task that put the view into
+# the page, and how many fades ran on its error bar in the task that
+# first showed the bar.
+_WATCH_BROWSER_VIEW_JS = """() => {
+  const seen = window.browserSeen = {};
+  new MutationObserver(records => {
+    for (const record of records) {
+      const bar = record.target;
+      if (record.type === 'attributes') {
+        if ('errorFades' in seen || !bar.matches('.browser-error')) continue;
+        if (bar.style.display !== 'none') seen.errorFades = bar.getAnimations().length;
+        continue;
+      }
+      for (const node of record.addedNodes) {
+        if (node.nodeType !== 1 || 'lineAtOpen' in seen) continue;
+        const view = node.closest('.browser-view') || node.querySelector('.browser-view');
+        if (view) seen.lineAtOpen = !!view.querySelector('.browser-placeholder');
+      }
+    }
+  }).observe(
+    document, {childList: true, subtree: true, attributes: true, attributeFilter: ['style']});
+}"""
+
+
+def test_a_failed_address_keeps_its_reason_and_the_tab_opens_without_a_flash(
+    browser, harness, band_page,
+):
+    """The Browser tab does not open with "Connecting to the browser..."
+    (the line comes when the view has waited 300 ms for its first
+    picture: until then it showed for three frames and was gone).  The
+    daemon's word on why an address failed comes with a fade and stays
+    over the browser's own error page, whose state used to wipe it two
+    frames later, until a page is loaded."""
+    context, page, sent = _open_page(browser, harness)
+    try:
+        _dismiss_toasts(page)
+        page.evaluate(_WATCH_BROWSER_VIEW_JS)
+        page.click("#browser-btn")
+        _wait_shown(page, "p.scale === 1")
+        page.fill(".browser-url", "http://127.0.0.1:1/")
+        page.press(".browser-url", "Enter")
+        page.wait_for_function(
+            "document.querySelector('.browser-url').value.startsWith('chrome-error:')",
+            timeout=60000,
+        )
+        bar = page.locator(".browser-error")
+        bar.wait_for(state="visible", timeout=30000)
+        page.wait_for_timeout(500)
+        assert "net::ERR_" in bar.inner_text()
+        assert page.evaluate("window.browserSeen") == {"lineAtOpen": False, "errorFades": 1}
+        page.fill(".browser-url", band_page)
+        page.press(".browser-url", "Enter")
+        bar.wait_for(state="hidden", timeout=30000)
+    finally:
+        context.close()
+
+
+# What the Browser tab's "Connecting..." line and its error bar show
+# now: the line is ``gone`` (not in the page, or not drawn), ``leaving``
+# or ``shown``, and whether a fade runs on it; the bar's display, its
+# text, and whether a fade runs on it.
+_LINE_AND_BAR_JS = """() => {
+  const line = document.querySelector('.browser-placeholder');
+  const bar = document.querySelector('.browser-error');
+  const drawn = line && getComputedStyle(line).display !== 'none';
+  return [
+    !drawn ? 'gone' : 'leaving' in line.dataset ? 'leaving' : 'shown',
+    !!line && line.getAnimations().length > 0,
+    bar.style.display, bar.textContent, bar.getAnimations().length > 0,
+  ];
+}"""
+
+# The daemon's *events* arrive in one task.  Over the frames of the next
+# 300 ms: the highest opacity the "Connecting..." line is seen at, and
+# in how many of them the error bar is drawn with no text in it.
+_LINE_AFTER_JS = """async events => {
+  for (const data of events) window.dispatchEvent(new MessageEvent('message', {data}));
+  const bar = document.querySelector('.browser-error');
+  let most = 0;
+  let bare = 0;
+  for (const until = performance.now() + 300; performance.now() < until;) {
+    await new Promise(requestAnimationFrame);
+    const line = document.querySelector('.browser-placeholder');
+    if (line && getComputedStyle(line).display !== 'none') {
+      most = Math.max(most, Number(getComputedStyle(line).opacity));
+    }
+    if (getComputedStyle(bar).display !== 'none' && !bar.textContent) bare++;
+  }
+  return [most, bare];
+}"""
+
+# The daemon's event *data* arrives, and what it has fade on the error
+# bar (kept in ``window.barFades``) fades a hundredth as fast: the fade
+# is still under way when the next step of the test reaches the page.
+# What the line and the bar show then.
+_DELIVER_AND_SLOW_THE_BAR_JS = f"""data => {{
+  ({_DELIVER_JS})(data);
+  window.barFades = document.querySelector('.browser-error').getAnimations();
+  for (const fade of window.barFades) fade.playbackRate = 0.01;
+  return ({_LINE_AND_BAR_JS})();
+}}"""
+
+_TWO_FRAMES_JS = (
+    "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+)
+
+# When the page is hidden (headless Chromium calls a page hidden only
+# while it is being left), keep whether it was and what the error bar
+# says then.
+_KEEP_THE_HIDDEN_BAR_JS = """() => document.addEventListener('visibilitychange', () => {
+  sessionStorage.setItem('hidden bar', JSON.stringify(
+    [document.hidden, document.querySelector('.browser-error').textContent]));
+})"""
+
+
+def test_the_connecting_line_and_the_error_bar_leave_by_a_fade_and_stay_gone(browser, harness):
+    """The Browser tab's "Connecting to the browser..." shows while the
+    view has waited for a first picture and no error says why none
+    comes.  It fades out when an error comes and in again when the
+    error is cleared (it was switched off and on in one frame), and the
+    first picture ends it for good: the state that comes with a first
+    picture after an error used to bring the line back over the picture
+    for 100 ms.  The bar of a cleared error is hidden at once; its
+    picture fades out with its text, which is gone with it (the reason
+    stayed readable in the hidden bar), also when the fade does not
+    run to its end: a system that asks for less motion meanwhile cuts
+    it short, and the reason stayed in the hidden bar for good.
+    Nothing listens to a fade that is over, however it ended, and a
+    page that is hidden while the bar fades has the reason no longer
+    (it kept it until it was looked at again)."""
+    context, page, _ = _open_page(browser, harness)
+    try:
+        _dismiss_toasts(page)
+        tab = "browser__line"
+        look = f"({_LINE_AND_BAR_JS})()"
+        deliver_and_look = f"data => {{ ({_DELIVER_JS})(data); return {look}; }}"
+        still = f"(() => {{ const seen = {look}; return !seen[1] && !seen[4]; }})()"
+        frame = {
+            "type": "browserFrame", "tab_id": tab, "width": 1400, "height": 900,
+            "data": base64.b64encode(page.screenshot(type="jpeg")).decode(),
+        }
+        loaded = {"type": "browserState", "tab_id": tab, "url": "https://example.test/"}
+        page.evaluate(_DELIVER_JS, {"type": "openBrowserTab", "tab_id": tab, "focus": True})
+        page.locator(".browser-placeholder").wait_for()
+        seen = []
+        for event in (
+            {"type": "browserError", "tab_id": tab, "text": "reason"},
+            {"type": "browserState", "tab_id": tab, "url": "chrome-error://chromewebdata/"},
+            loaded,
+            {"type": "browserError", "tab_id": tab, "text": "again"},
+        ):
+            page.wait_for_function(still)
+            seen.append(page.evaluate(deliver_and_look, event))
+        page.wait_for_function(still)
+        seen.append(page.evaluate(_LINE_AFTER_JS, [frame, loaded]))
+        page.wait_for_function(still)
+        seen.append(page.evaluate(look))
+        assert seen == [
+            ["leaving", True, "", "reason", True],
+            ["gone", False, "", "reason", False],
+            ["shown", True, "none", "reason", True],
+            ["leaving", True, "", "again", True],
+            [0, 0],
+            ["gone", False, "none", "", False],
+        ]
+
+        page.evaluate(_DELIVER_JS, {"type": "browserError", "tab_id": tab, "text": "reason"})
+        page.wait_for_function(still)
+        leaving = page.evaluate(_DELIVER_AND_SLOW_THE_BAR_JS, loaded)
+        assert leaving[2:] == ["none", "reason", True], leaving
+        page.emulate_media(reduced_motion="reduce")
+        page.wait_for_function(still)
+        page.evaluate(_TWO_FRAMES_JS)
+        assert page.evaluate(look)[2:] == ["none", "", False]
+        cdp = context.new_cdp_session(page)
+        fades = page.evaluate("window.barFades.length")
+        listened = []
+        for index in range(fades):
+            fade = cdp.send("Runtime.evaluate", {"expression": f"window.barFades[{index}]"})
+            listeners = cdp.send(
+                "DOMDebugger.getEventListeners", {"objectId": fade["result"]["objectId"]},
+            )
+            listened += [listener["type"] for listener in listeners["listeners"]]
+        assert fades and listened == []
+        page.emulate_media(reduced_motion="no-preference")
+        _wait_picture(page, 1400)
+
+        page.evaluate(_DELIVER_JS, {"type": "browserError", "tab_id": tab, "text": "reason"})
+        page.wait_for_function(still)
+        leaving = page.evaluate(_DELIVER_AND_SLOW_THE_BAR_JS, loaded)
+        assert leaving[2:] == ["none", "reason", True], leaving
+        page.evaluate(_KEEP_THE_HIDDEN_BAR_JS)
+        page.reload()
+        assert page.evaluate("JSON.parse(sessionStorage.getItem('hidden bar'))") == [True, ""]
     finally:
         context.close()

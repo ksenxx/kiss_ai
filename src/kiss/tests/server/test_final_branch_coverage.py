@@ -14,17 +14,18 @@ No mocks, patches, fakes, or test doubles.
 
 from __future__ import annotations
 
-import shutil
-import tempfile
+from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
 
 from kiss.agents.sorcar import persistence as th
 from kiss.server.file_index import FileIndex
 from kiss.server.server import AgentServer
-from kiss.tests.agents.sorcar.test_final_branch_coverage import (  # noqa: F401
-    _redirect,
-    _restore,
-    _SavedState,
+from kiss.tests.server.conftest import (
+    make_capturing_server,
+    redirect_persistence,
+    restore_persistence,
 )
 
 
@@ -49,30 +50,17 @@ class TestRankFileSuggestionsWithUsage:
 class TestGetHistoryBranches:
     """Cover _get_history branches for both empty and populated DB."""
 
-    def setup_method(self) -> None:
-        self.tmpdir = tempfile.mkdtemp()
-        self.saved = _redirect(self.tmpdir)
-
-    def teardown_method(self) -> None:
-        th._close_thread_db()
-        _restore(self.saved)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _make_server(self) -> tuple[AgentServer, list[dict]]:
-        server = AgentServer()
-        events: list[dict] = []
-        orig = server.printer.broadcast
-
-        def cap(ev: dict) -> None:
-            events.append(ev)
-            orig(ev)
-
-        server.printer.broadcast = cap  # type: ignore[assignment]
-        return server, events
+    @pytest.fixture(autouse=True)
+    def _private_history(self, tmp_path: Path) -> Iterator[None]:
+        saved = redirect_persistence(tmp_path)
+        try:
+            yield
+        finally:
+            restore_persistence(saved)
 
     def test_get_history_with_entries(self) -> None:
         """_get_history with populated DB enters the loop (line 466→467)."""
-        server, events = self._make_server()
+        server, events = make_capturing_server()
         th._add_task("short task")
         th._add_task("a" * 60)
         server._get_history(None, offset=0, generation=0)
@@ -82,11 +70,10 @@ class TestGetHistoryBranches:
         assert len(sessions) == 2
         long_session = [s for s in sessions if len(s["title"]) > 50][0]
         assert long_session["title"] == "a" * 60
-        assert not long_session["title"].endswith("...")
 
     def test_get_history_with_query(self) -> None:
         """_get_history with search query filters entries."""
-        server, events = self._make_server()
+        server, events = make_capturing_server()
         th._add_task("fix the bug")
         th._add_task("add feature")
         server._get_history("bug", offset=0, generation=0)

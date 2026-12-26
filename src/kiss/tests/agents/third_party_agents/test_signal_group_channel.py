@@ -25,12 +25,10 @@ import base64
 import json
 import os
 import signal
-import sys
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import CodeType
 from typing import Any
 
 import pytest
@@ -57,6 +55,7 @@ from kiss.core.tool_interrupt import inject_async_exception
 from kiss.tests.agents.third_party_agents.conftest import install_cli_on_path
 from kiss.tests.agents.third_party_agents.recording_daemon import serve_recording_daemon
 from kiss.tests.conftest import is_root, posix_only, wait_for
+from kiss.tests.server.pause import Pause, Pauses
 
 OWNER = "+1BOT"
 GROUP = base64.b64encode(bytes(range(32))).decode()
@@ -268,9 +267,13 @@ class TestSignalGroupGateway(unittest.TestCase):
         self._sends = tmp / "sends.log"
         self._spool.write_text("", encoding="utf-8")
         self._state_path = tmp / "channel_state.json"
-        self._setenv("KISS_TEST_SPOOL", str(self._spool))
-        self._setenv("KISS_TEST_SENDS", str(self._sends))
-        self._setenv("KISS_TEST_GROUP", GROUP)
+        # Every value the stand-in reads is this test's: the earlier ones come back after it.
+        self._env = self.enterContext(pytest.MonkeyPatch.context())
+        for flag in ("LOCKED", "UNREADABLE", "FLOOD", "STALL"):
+            self._env.delenv(f"KISS_TEST_{flag}", raising=False)
+        self._env.setenv("KISS_TEST_SPOOL", str(self._spool))
+        self._env.setenv("KISS_TEST_SENDS", str(self._sends))
+        self._env.setenv("KISS_TEST_GROUP", GROUP)
         _config.save({"phone_number": OWNER})
         self._received = _config.path.parent / "received"
         self._backend = SignalChannelBackend()
@@ -293,11 +296,6 @@ class TestSignalGroupGateway(unittest.TestCase):
             state_path=self._state_path,
         )
 
-    def _setenv(self, key: str, value: str) -> None:
-        """Set the environment variable *key* for the rest of the test."""
-        self.addCleanup(os.environ.pop, key, None)
-        os.environ[key] = value
-
     def _spool_lines(self, *items: dict[str, object]) -> None:
         self._spool.write_text("".join(json.dumps(i) + "\n" for i in items), encoding="utf-8")
 
@@ -308,6 +306,19 @@ class TestSignalGroupGateway(unittest.TestCase):
     def _has_printed(self) -> bool:
         """Whether a file in ``received/`` holds something."""
         return any(capture.stat().st_size for capture in self._captures())
+
+    def _printed_first(self, _frame_locals: dict[str, Any]) -> bool:
+        """Wait for the stand-in to print, and let the call on: a *matching* of ``Pause``.
+
+        Held at the entry of ``_ended_by_itself``, a short deadline counts from
+        a signal-cli that has printed, however long its interpreter took to start.
+        """
+        self.assertTrue(wait_for(self._has_printed, 60), "signal-cli never printed")
+        return False
+
+    def _deadline_after_printing(self) -> Pause:
+        """Return a ``Pause`` that starts each ``receive`` deadline once the stand-in printed."""
+        return Pause(signal_sea._ended_by_itself.__code__, self._printed_first)
 
     def _poll_with_state(self, limit: int) -> tuple[list[str], dict[str, Any]]:
         """Poll the group as a tick does; return the texts delivered and the channel state."""
@@ -452,9 +463,10 @@ class TestSignalGroupGateway(unittest.TestCase):
     def test_receive_stopped_at_the_deadline_keeps_what_it_printed(self) -> None:
         """The envelopes a killed ``receive`` had printed were consumed: they are served."""
         self._spool_lines(_sync(400, "before the stall", GROUP), _data("+1AAA", 401, "direct"))
-        self._setenv("KISS_TEST_STALL", "1")
+        self._env.setenv("KISS_TEST_STALL", "1")
         self._backend._RECEIVE_DEADLINE = 1
-        self.assertEqual(self._runner(GROUP).run_once(), 1)
+        with self._deadline_after_printing():
+            self.assertEqual(self._runner(GROUP).run_once(), 1)
         self.assertIn("before the stall", self._daemon.launched_prompts[0])
         self.assertEqual(self._sent()[0][-2:], ["-g", GROUP])
         self.assertEqual([e["text"] for e in self._kept()], ["direct"])
@@ -472,7 +484,7 @@ class TestSignalGroupGateway(unittest.TestCase):
         confirmed = Path(self._tmpdir, "confirmed")
         self._spool_lines(_data("+1AAA", 500, "direct"), _sync(501, "before the flood", GROUP))
         self._backend._RECEIVE_DEADLINE = 4
-        self._setenv("KISS_TEST_FLOOD", str(confirmed))
+        self._env.setenv("KISS_TEST_FLOOD", str(confirmed))
         delivered, state = self._poll_with_state(limit=50)
         handled = delivered + [e["text"] for e in state["pending_envelopes"]]
         written = confirmed.stat().st_size
@@ -532,11 +544,12 @@ class TestSignalGroupGateway(unittest.TestCase):
         self.assertEqual(self._runner(GROUP).run_once(), 1)
         self.assertEqual(self._captures(), [])
 
-    def _interrupt_first_entry(self, code: CodeType, offset: int) -> None:
-        """``sys.monitoring`` callback: count the entries of ``_end_group``, interrupt the first."""
+    def _interrupt_first_entry(self, _frame_locals: dict[str, Any]) -> bool:
+        """Count the entries of ``_end_group``, interrupt the first: a *matching* of Pause."""
         self._entries += 1
         if self._entries == 1:
             raise KeyboardInterrupt  # raised in ``_end_group``, before it has ended anything
+        return False
 
     def _ended_and_kept(self, printed: dict[str, object]) -> None:
         """Check that the stand-in is gone and that its file, removed here, holds *printed*."""
@@ -553,7 +566,7 @@ class TestSignalGroupGateway(unittest.TestCase):
         signal-cli that ran into the deadline: it is ended at a second attempt.
         """
         task = _sync(800, "printed before the interrupt", GROUP)
-        self._setenv("KISS_TEST_STALL", "1")
+        self._env.setenv("KISS_TEST_STALL", "1")
         self._backend.connect()
         self._spool_lines(task)
         with ThreadPoolExecutor(1) as pool:
@@ -567,21 +580,14 @@ class TestSignalGroupGateway(unittest.TestCase):
         self._spool_lines(task)
         self._backend._RECEIVE_DEADLINE = 1
         self._entries = 0
-        monitoring, ending = sys.monitoring, signal_sea._end_group.__code__
-        entered = monitoring.events.PY_START
-        hook = "kiss.tests interrupt the ending of signal-cli"
-        tool = next(i for i in range(6) if monitoring.get_tool(i) is None)
-        try:  # from before the hook is installed: it is removed however far that got
-            monitoring.use_tool_id(tool, hook)
-            monitoring.register_callback(tool, entered, self._interrupt_first_entry)
-            monitoring.set_local_events(tool, ending, entered)
-            with self.assertRaises(KeyboardInterrupt):
-                self._backend.poll_messages(GROUP, "0")
-        finally:
-            if monitoring.get_tool(tool) == hook:
-                monitoring.set_local_events(tool, ending, 0)
-                monitoring.register_callback(tool, entered, None)
-                monitoring.free_tool_id(tool)
+        with (
+            Pauses(
+                self._deadline_after_printing(),
+                Pause(signal_sea._end_group.__code__, self._interrupt_first_entry),
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self._backend.poll_messages(GROUP, "0")
         self.assertEqual(self._entries, 2)  # the interrupted one, and the second attempt
         self._ended_and_kept(task)
 
@@ -610,7 +616,7 @@ class TestSignalGroupGateway(unittest.TestCase):
         if is_root():
             self.skipTest("root reads whatever the file modes say")
         self._spool_lines(_sync(950, "unreadable", GROUP))
-        self._setenv("KISS_TEST_UNREADABLE", "1")
+        self._env.setenv("KISS_TEST_UNREADABLE", "1")
         self.assertEqual(self._runner(GROUP).run_once(), 0)
         (kept,) = self._captures()
         kept.chmod(0o600)
@@ -624,12 +630,12 @@ class TestSignalGroupGateway(unittest.TestCase):
         self._received.mkdir(parents=True, exist_ok=True)
         self.addCleanup(self._received.chmod, 0o700)
         self._spool_lines(_sync(960, "once", GROUP))
-        self._setenv("KISS_TEST_LOCKED", str(self._received))
+        self._env.setenv("KISS_TEST_LOCKED", str(self._received))
         self.assertEqual(self._runner(GROUP).run_once(), 1)
         (kept,) = self._captures()
         self.assertEqual(json.loads(kept.read_bytes()), _sync(960, "once", GROUP))
         self._received.chmod(0o700)
-        del os.environ["KISS_TEST_LOCKED"]
+        self._env.delenv("KISS_TEST_LOCKED")
         self.assertEqual(self._runner(GROUP).run_once(), 0)
         self.assertEqual((self._captures(), len(self._daemon.launched_prompts)), ([kept], 1))
 
@@ -727,14 +733,14 @@ class TestSignalGroupGateway(unittest.TestCase):
         self._backend.connect()
         result = json.loads(self._backend.create_group("FAIL"))
         self.assertEqual(result, {"ok": False, "error": "Failed to create group"})
-        os.environ["KISS_TEST_GROUP"] = "not-an-id"
+        self._env.setenv("KISS_TEST_GROUP", "not-an-id")
         result = json.loads(self._backend.create_group("odd"))
         self.assertEqual(result, {"ok": True, "group_id": "not-an-id", "name": "odd"})
         # Output that is not JSON: the id is taken from the text, when it holds one.
-        os.environ["KISS_TEST_GROUP"] = GROUP
+        self._env.setenv("KISS_TEST_GROUP", GROUP)
         result = json.loads(self._backend.create_group("PLAIN"))
         self.assertEqual(result, {"ok": True, "group_id": GROUP, "name": "PLAIN"})
-        os.environ["KISS_TEST_GROUP"] = ""
+        self._env.setenv("KISS_TEST_GROUP", "")
         result = json.loads(self._backend.create_group("PLAIN"))
         warning = "group created; find its id with list_groups"
         self.assertEqual(result, {"ok": True, "warning": warning})

@@ -40,7 +40,7 @@ _TRAILING_STOPWORDS = frozenset(
     "which into onto than then so if it its".split()
 )
 _STRIP_CHARS = "\"'`*#()[]{}<>,:;"
-_URL = re.compile(r"^<?https?://([^/\s<>|]+)")
+_URL = re.compile(r"^<?https?://(?:[^/\s<>|?#@]*@)?([^/\s<>|?#@]+)")  # host, no credentials
 _GREETINGS = frozenset({"hi", "hello", "hey", "thanks", "ok", "okay"})
 _MAX_WORD_CHARS = 40
 
@@ -77,9 +77,7 @@ def _text(value: object) -> str:
 def _summary_word(token: str) -> str:
     """Normalise one whitespace-delimited token: URLs become their host, long tokens are cut."""
     url = _URL.match(token)
-    if url:
-        return url.group(1)
-    word = token.strip(_STRIP_CHARS).rstrip(".!?")
+    word = url.group(1) if url else token.strip(_STRIP_CHARS).rstrip(".!?")
     if len(word) > _MAX_WORD_CHARS:
         return word[: _MAX_WORD_CHARS - 1] + "…"
     return word

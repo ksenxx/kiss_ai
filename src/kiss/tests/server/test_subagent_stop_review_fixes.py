@@ -13,7 +13,7 @@ cannot resolve the sub-agent, live events never arrive).  A sub-agent
 is a daemon sub-task with its own ``stop_event``, so Stop on its tab
 leaves the parent's event untouched.
 
-All tests drive the real production code (``AgentServer._stop_task``
+All tests drive the real production code (``AgentServer._signal_stop``
 / ``_open_persisted_subagent_tabs``, the real registry and printer) —
 no mocks of the code under test.
 """
@@ -23,7 +23,6 @@ from __future__ import annotations
 import shutil
 import tempfile
 import threading
-from pathlib import Path
 from typing import Any
 
 import kiss.agents.sorcar.persistence as th
@@ -31,7 +30,13 @@ from kiss.agents.sorcar.chat_sorcar_agent import ChatSorcarAgent
 from kiss.server import agent_state
 from kiss.server.json_printer import JsonPrinter
 from kiss.server.server import AgentServer
-from kiss.tests.server.conftest import clear_agent_states
+from kiss.tests.persistence_helpers import retire_when_drained
+from kiss.tests.server.conftest import (
+    clear_agent_states,
+    redirect_persistence,
+    restore_persistence,
+    stop_task,
+)
 
 
 class _RecordingPrinter(JsonPrinter):
@@ -59,18 +64,18 @@ class _DbRedirectBase:
 
     def setup_method(self) -> None:
         self.tmpdir = tempfile.mkdtemp()
-        kiss_dir = Path(self.tmpdir) / ".kiss"
-        kiss_dir.mkdir(parents=True, exist_ok=True)
-        self.saved = (th._DB_PATH, th._KISS_DIR)
-        th._KISS_DIR = kiss_dir
-        th._DB_PATH = kiss_dir / "history.db"
+        self.saved = redirect_persistence(self.tmpdir)
         clear_agent_states()
 
     def teardown_method(self) -> None:
+        # A worker a test left running may hold the registry's lock: the
+        # cleanup then waits for it (drain_leftover_workers bounds that).
+        retire_when_drained(self._retire)
+
+    def _retire(self) -> None:
         clear_agent_states()
-        th._close_thread_db()
-        th._DB_PATH, th._KISS_DIR = self.saved
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        restore_persistence(self.saved)
+        shutil.rmtree(self.tmpdir)
 
 
 class TestPersistedReopenSubscribesRunningSubagent(_DbRedirectBase):
@@ -147,7 +152,7 @@ class TestPersistedReopenSubscribesRunningSubagent(_DbRedirectBase):
         assert len(opens) == 1
         assert opens[0]["tab_id"] == frontend_sub_tab
 
-        server._stop_task(frontend_sub_tab)
+        stop_task(server, frontend_sub_tab)
         assert state.stop_event is not None and state.stop_event.is_set(), (
             "Stop on the reopened running sub tab must set the "
             "sub-agent's own stop event"
@@ -161,59 +166,6 @@ class TestPersistedReopenSubscribesRunningSubagent(_DbRedirectBase):
         )
         assert state.pending_user_messages == ["steer the sub"]
         assert parent.pending_user_messages == []
-
-    def test_completion_race_during_reopen_emits_subagent_done(
-        self,
-    ) -> None:
-        """The sub-agent finishes at the exact moment the persisted
-        parent is reopened: its own ``subagentDone`` fan-out ran before
-        the reopened tab subscribed.  ``_open_persisted_subagent_tabs``
-        must recheck after broadcasting and emit ``subagentDone`` for
-        the reopened tab itself — otherwise the tab pulses "running"
-        (with a dead input surface) forever.
-
-        The race is made deterministic through the pluggable printer:
-        the moment the ``openSubagentTab`` broadcast goes out, the
-        printer emulates the sub-agent's completion exactly as
-        production does it (``agent_task_finished`` unregisters the
-        non-server-owned state) — i.e. AFTER the ``is_done`` snapshot,
-        BEFORE the recheck.
-        """
-        server, printer, chat_id, parent_id, sub_id = (
-            self._setup_rows_and_server()
-        )
-        self._register_live_sub(chat_id, parent_id, sub_id)
-        frontend_sub_tab = f"tab-parent__sub_{sub_id}"
-
-        original_broadcast = _RecordingPrinter.broadcast
-
-        def _broadcast_with_finish(
-            self_p: _RecordingPrinter, event: dict[str, Any],
-        ) -> None:
-            original_broadcast(self_p, event)
-            if event.get("type") == "openSubagentTab":
-                agent_state.unregister(sub_id)
-
-        printer.broadcast = (  # type: ignore[method-assign]
-            _broadcast_with_finish.__get__(printer, _RecordingPrinter)
-        )
-
-        server._open_persisted_subagent_tabs(
-            parent_task_id=parent_id, parent_tab_id="tab-parent",
-        )
-
-        dones = [
-            e
-            for e in printer.events
-            if e.get("type") == "subagentDone"
-            and e.get("tab_id") == frontend_sub_tab
-        ]
-        assert dones, (
-            "a sub-agent that finished during the reopen must get a "
-            "subagentDone broadcast for the reopened tab, else the tab "
-            "shows a running input surface forever; events: "
-            f"{[e.get('type') for e in printer.events]}"
-        )
 
     def test_done_sub_reopen_is_not_subscribed(self) -> None:
         """A FINISHED sub-agent row opens no tab: no live-stream

@@ -34,6 +34,7 @@ from kiss.agents.sorcar.agent_dispatch import RunOptions, _run_agent, dispatch_r
 from kiss.agents.sorcar.run_config import note_pinned, run_config_line
 from kiss.agents.sorcar.sorcar_agent import SorcarAgent
 from kiss.core.models.model_info import get_available_models
+from kiss.tests.server.parallel_agent_harness import restore_env
 from kiss.tests.server.test_run_agent_subagent_tab import DaemonLocalHarness
 
 
@@ -106,11 +107,13 @@ class RunConfigEchoTest(DaemonLocalHarness):
     """The ``ran:`` line and the persisted record, through the real daemon."""
 
     def setUp(self) -> None:
-        super().setUp()
-        self._saved_env = os.environ.get("KISS_SORCAR_LOCAL")
-        os.environ["KISS_SORCAR_LOCAL"] = str(self.endpoint_file)
+        # Skipped before anything is set up; each later change is undone
+        # by a cleanup registered as it is made.
         if not get_available_models():
             self.skipTest("the daemon accepts a run only with a configured model")
+        super().setUp()
+        self.addCleanup(restore_env, "KISS_SORCAR_LOCAL", os.environ.get("KISS_SORCAR_LOCAL"))
+        os.environ["KISS_SORCAR_LOCAL"] = str(self.endpoint_file)
         self.sea = Path(self.tmpdir) / "echo_sea.py"
         self.sea.write_text(SEA_SOURCE)
         self.plain_sea = Path(self.tmpdir) / "plain_sea.py"
@@ -124,13 +127,6 @@ class Sea(BaseSea):
         self.locked_sea = Path(self.tmpdir) / "locked_sea.py"
         self.locked_sea.write_text(LOCKED_SEA_SOURCE)
         self._stub_model()
-
-    def tearDown(self) -> None:
-        if self._saved_env is None:
-            os.environ.pop("KISS_SORCAR_LOCAL", None)
-        else:
-            os.environ["KISS_SORCAR_LOCAL"] = self._saved_env
-        super().tearDown()
 
     def _stub_model(self) -> None:
         """Stub the LLM boundary: every run succeeds at once with a fixed summary."""

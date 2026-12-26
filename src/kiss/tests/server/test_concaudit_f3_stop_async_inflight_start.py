@@ -30,6 +30,9 @@ so ``_stop_tunnel`` later found nothing to kill: the process the
 docstring promises not to leak outlived the stopped server.  The
 second test holds the fake at its URL line until the watchdog stand-in
 is being cancelled, i.e. inside that window.
+
+The fake exits on its own once the test's cleanup writes its ``quit``
+marker: no cleanup signals a bare pid that may have been reused.
 """
 
 from __future__ import annotations
@@ -50,26 +53,53 @@ from kiss.tests.conftest import install_fake_cloudflared
 _FAILFAST_WINDOW = 10.0
 
 
-class TestStopAsyncKillsInFlightTunnelStart(unittest.IsolatedAsyncioTestCase):
-    """A cloudflared spawned after ``_stop_tunnel`` ran must be killed."""
+def _fake_body(tmp_dir: Path, held: bool) -> str:
+    """Source of a fake cloudflared that records its pid and runs until ``quit``.
 
-    async def test_no_tunnel_published_or_alive_after_stop(self) -> None:
+    The pid is written to a temporary name and renamed, so a reader never
+    sees a partly written file.  A *held* fake prints its URL line only
+    once ``release`` (or ``quit``) exists; otherwise it prints no URL.
+    """
+    gate = (
+        "while not (d / 'release').exists() and not (d / 'quit').exists():\n"
+        "    time.sleep(0.02)\n"
+        "sys.stderr.write('INF https://held-start.trycloudflare.com\\n')\n"
+        if held else
+        "sys.stderr.write('INF registering, no url yet\\n')\n"
+    )
+    return (
+        "import os, pathlib, sys, time\n"
+        f"d = pathlib.Path({str(tmp_dir)!r})\n"
+        "(d / 'pid.tmp').write_text(str(os.getpid()))\n"
+        "os.replace(d / 'pid.tmp', d / 'fake-cloudflared.pid')\n"
+        + gate
+        + "sys.stderr.flush()\n"
+        "deadline = time.monotonic() + 300\n"
+        "while not (d / 'quit').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n"
+    )
+
+
+class TestStopAsyncInFlightTunnelStart(unittest.IsolatedAsyncioTestCase):
+    """A cloudflared started around ``stop_async`` is killed, never leaked."""
+
+    def _server_with_fake(self, held: bool) -> tuple[RemoteAccessServer, Path]:
+        """Install the fake on PATH and return a server with its temp dir.
+
+        The cleanups run in reverse: the fake is told to quit first (its
+        start thread then returns), then the test's tasks are cancelled
+        and awaited and a tunnel the server still owns is stopped.
+        """
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         tmp_dir = Path(tmp.name)
-        pid_marker = tmp_dir / "fake-cloudflared.pid"
-        install_fake_cloudflared(
-            tmp_dir,
-            "import os, pathlib, sys, time\n"
-            f"pathlib.Path({str(pid_marker)!r}).write_text(str(os.getpid()))\n"
-            "sys.stderr.write('INF registering, no url yet\\n')\n"
-            "sys.stderr.flush()\n"
-            "time.sleep(300)\n",
-        )
+        install_fake_cloudflared(tmp_dir, _fake_body(tmp_dir, held))
         old_path = os.environ.get("PATH", "")
         os.environ["PATH"] = f"{tmp_dir}{os.pathsep}{old_path}"
         self.addCleanup(os.environ.__setitem__, "PATH", old_path)
-
+        old_pidfile = web_server._CLOUDFLARED_PIDFILE
+        web_server._CLOUDFLARED_PIDFILE = tmp_dir / "cloudflared.pid"
+        self.addCleanup(setattr, web_server, "_CLOUDFLARED_PIDFILE", old_pidfile)
         server = RemoteAccessServer(
             use_tunnel=False,
             url_file=tmp_dir / "remote-url.json",
@@ -77,6 +107,30 @@ class TestStopAsyncKillsInFlightTunnelStart(unittest.IsolatedAsyncioTestCase):
         )
         server._agent_server.use_private_tab_registry(tmp_dir / "tabs.json")
         server._loop = asyncio.get_running_loop()
+        self._tasks: list[asyncio.Task[None]] = []
+        self.addAsyncCleanup(self._settle, server)
+        self.addCleanup((tmp_dir / "quit").write_text, "")
+        return server, tmp_dir
+
+    async def _settle(self, server: RemoteAccessServer) -> None:
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.wait(self._tasks, timeout=30)
+        if server._tunnel_proc is not None:
+            await asyncio.to_thread(server._stop_tunnel)
+
+    async def _child_pid(self, tmp_dir: Path) -> int:
+        """Wait until the fake runs and return its pid."""
+        pid_marker = tmp_dir / "fake-cloudflared.pid"
+        deadline = time.monotonic() + 10
+        while not pid_marker.exists():
+            self.assertLess(time.monotonic(), deadline, "fake cloudflared never started")
+            await asyncio.sleep(0.02)
+        return int(pid_marker.read_text())
+
+    async def test_no_tunnel_published_or_alive_after_stop(self) -> None:
+        server, tmp_dir = self._server_with_fake(held=False)
         production_window = web_server._SPAWN_FAILFAST_WINDOW
         web_server._SPAWN_FAILFAST_WINDOW = _FAILFAST_WINDOW
         self.addCleanup(
@@ -84,31 +138,17 @@ class TestStopAsyncKillsInFlightTunnelStart(unittest.IsolatedAsyncioTestCase):
         )
         # Stand in for the watchdog tick that (re)starts the tunnel;
         # stop_async cancels this task exactly like the real watchdog.
-        server._watchdog_task = asyncio.create_task(
-            server._restart_tunnel_url(),
-        )
-        # Wait until the fake cloudflared is running, i.e. the spawn is
-        # inside its fail-fast window and _tunnel_proc is still unset.
-        # Poll for parseable *content*, not mere existence: write_text
-        # creates the file empty before writing, so an existence check
-        # can win the race and read ''.
-        deadline = time.monotonic() + 10
-        pid_text = ""
-        while time.monotonic() < deadline:
-            if pid_marker.exists():
-                pid_text = pid_marker.read_text().strip()
-                if pid_text.isdigit():
-                    break
-            await asyncio.sleep(0.02)
-        self.assertTrue(pid_text.isdigit(), "fake cloudflared never started")
-        child_pid = int(pid_text)
-        self.addCleanup(self._kill, child_pid)
+        server._watchdog_task = asyncio.create_task(server._restart_tunnel_url())
+        self._tasks.append(server._watchdog_task)
+        # The fake runs: the spawn is inside its fail-fast window and
+        # _tunnel_proc is still unset.
+        child_pid = await self._child_pid(tmp_dir)
         self.assertIsNone(server._tunnel_proc)
 
-        await server.stop_async()
+        await asyncio.wait_for(server.stop_async(), 60)
 
-        # Give the still-running executor start time to finish its
-        # fail-fast window and reach the publish point.
+        # Give the still-running start time to finish its fail-fast
+        # window and reach the publish point.
         deadline = time.monotonic() + _FAILFAST_WINDOW + 5
         while pid_alive(child_pid) and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
@@ -121,50 +161,13 @@ class TestStopAsyncKillsInFlightTunnelStart(unittest.IsolatedAsyncioTestCase):
             "cloudflared spawned during shutdown must be killed, not leaked",
         )
 
-    @staticmethod
-    def _kill(pid: int) -> None:
-        try:
-            os.kill(pid, 9)
-        except OSError:  # already gone (Windows raises a plain OSError)
-            pass
-
-
-class TestStopAsyncStopsATunnelPublishedMeanwhile(unittest.IsolatedAsyncioTestCase):
-    """A start completing while ``stop_async`` runs is stopped, not detached."""
-
     async def test_tunnel_published_during_stop_is_killed(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        tmp_dir = Path(tmp.name)
-        pid_marker = tmp_dir / "fake-cloudflared.pid"
-        release = tmp_dir / "release"
-        install_fake_cloudflared(
-            tmp_dir,
-            "import os, pathlib, sys, time\n"
-            f"pathlib.Path({str(pid_marker)!r}).write_text(str(os.getpid()))\n"
-            f"while not pathlib.Path({str(release)!r}).exists():\n"
-            "    time.sleep(0.02)\n"
-            "sys.stderr.write('INF https://held-start.trycloudflare.com\\n')\n"
-            "sys.stderr.flush()\n"
-            "time.sleep(300)\n",
-        )
-        old_path = os.environ.get("PATH", "")
-        os.environ["PATH"] = f"{tmp_dir}{os.pathsep}{old_path}"
-        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
-        old_pidfile = web_server._CLOUDFLARED_PIDFILE
-        web_server._CLOUDFLARED_PIDFILE = tmp_dir / "cloudflared.pid"
-        self.addCleanup(setattr, web_server, "_CLOUDFLARED_PIDFILE", old_pidfile)
-
-        server = RemoteAccessServer(
-            use_tunnel=False,
-            url_file=tmp_dir / "remote-url.json",
-            local_endpoint_file=tmp_dir / "sorcar-local.json",
-        )
-        server._agent_server.use_private_tab_registry(tmp_dir / "tabs.json")
-        server._loop = asyncio.get_running_loop()
+        server, tmp_dir = self._server_with_fake(held=True)
         # The watchdog's tunnel check, mid-start.
         restart = asyncio.create_task(server._restart_tunnel_url())
         server._tunnel_check_task = restart
+        self._tasks.append(restart)
+        published_in_window: list[bool] = []
 
         async def _watchdog_stand_in() -> None:
             try:
@@ -173,26 +176,24 @@ class TestStopAsyncStopsATunnelPublishedMeanwhile(unittest.IsolatedAsyncioTestCa
                 # stop_async has latched the flag and awaits this
                 # unwinding: the held start completes now and the check
                 # task runs past its await before stop_async resumes.
-                release.write_text("")
-                await asyncio.wait({restart})
+                (tmp_dir / "release").write_text("")
+                await asyncio.wait({restart}, timeout=30)
+                published_in_window.append(
+                    restart.done() and server._tunnel_proc is not None,
+                )
                 raise
 
         server._watchdog_task = asyncio.create_task(_watchdog_stand_in())
-        deadline = time.monotonic() + 10
-        pid_text = ""
-        while time.monotonic() < deadline:
-            if pid_marker.exists():
-                pid_text = pid_marker.read_text().strip()
-                if pid_text.isdigit():
-                    break
-            await asyncio.sleep(0.02)
-        self.assertTrue(pid_text.isdigit(), "fake cloudflared never started")
-        child_pid = int(pid_text)
-        self.addCleanup(TestStopAsyncKillsInFlightTunnelStart._kill, child_pid)
+        self._tasks.append(server._watchdog_task)
+        child_pid = await self._child_pid(tmp_dir)
 
-        await server.stop_async()
+        await asyncio.wait_for(server.stop_async(), 60)
 
-        self.assertTrue(restart.done())
+        self.assertEqual(
+            published_in_window, [True],
+            "the held start did not publish its tunnel inside stop_async's window",
+        )
+        self.assertIsNone(restart.exception())
         self.assertIsNone(server._tunnel_proc)
         self.assertFalse(
             pid_alive(child_pid),
